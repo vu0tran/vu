@@ -159,6 +159,7 @@ type Rest:
   ret: Int = -1     # its first statement that returns or fails (-1: none)
   br: Bool = false  # the current statement runs once: not a loop (outer_last)
   fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
+  flast: {Str: Int} = {}  # each name's last statement mentioning it whole, and each "r.f" its last mentioning r.f (count_names_f)
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -353,6 +354,14 @@ type G:
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  # Consumed parameters (oc_prepare): a function -> the read-only Str parameters (bits) its body keeps
+  # (stores, returns, passes on to be kept); a call moving such arguments in calls its copy taking them
+  # 'own' (fn_f__O<bits>), which keeps them without copying
+  oc_mask: {Str: Int} = {}
+  oc_base: {Str: Str} = {}   # copy -> the function it copies
+  oc_live: Bool = false      # (while build's queue runs: a copy asked for later would never be made)
+  oc_off: Bool = false       # (VU_OC=0)
+  fr_off: Bool = false       # (VU_FLD_REST=0: fld_rest_last off)
   # Lent lists (see c4_stmt.vu): a function returning a list of plain values whose every return is a
   # slice of a read-only parameter's list, [], or a call to another such function (vl_prepare)
   vl_ok: {Str: Bool} = {}
@@ -2482,6 +2491,9 @@ fn str_last_use_f(g: G, v: Int, fld: Bool) -> Bool:
   let r = g.rest[g.rest.len - 1]
   if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   if r.cur.get(name, 0) > 1 and not (fld and name in r.fpok): return false
+  # (a field left empty has no moved state for a loop to check: not in a while's condition, which runs
+  # again, nor any statement that may)
+  if fld and not r.br: return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
 # Whether Str local v, declared in a block around the current one, is never used again from here:
@@ -2509,7 +2521,23 @@ fn fld_last_use(g: G, p: Place) -> Bool:
   if p.n32 != "" or p.bits != "" or p.nlw != "": return false
   let path = soft_path(g, v, p.code)
   if not path.startswith(".f_") or find_byte(path, '[', 0) >= 0 or p.code != g.vars[v].cname + path: return false
-  return str_last_use_f(g, v, true)
+  if str_last_use_f(g, v, true): return true
+  var e1 = find_byte(path, '.', 3)
+  if e1 < 0: e1 = path.len
+  return fld_rest_last(g, v, path[3..e1])
+
+# Whether struct local v, mentioned again later in its block, is never mentioned there whole (passed,
+# moved, returned, a method called on it, captured) nor its field f1: a Str field under f1 can move out
+# here, the rest of the block reading only its other fields (Rest.flast, count_names_f).
+fn fld_rest_last(g: G, v: Int, f1: Str) -> Bool:
+  if g.rest.len == 0 or g.scopes.len == 0 or g.fr_off: return false
+  let name = g.vars[v].name
+  let r = g.rest[g.rest.len - 1]
+  if r.flast.len == 0 or not (name in r.want): return false
+  if r.flast.get(name, -1) > r.idx or r.flast.get(name + "." + f1, -1) > r.idx: return false
+  if r.cur.get(name, 0) > 1 and not (name in r.fpok): return false
+  if not r.br: return false
+  return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)

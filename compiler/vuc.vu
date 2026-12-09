@@ -4531,6 +4531,7 @@ type Rest:
   ret: Int = -1     # its first statement that returns or fails (-1: none)
   br: Bool = false  # the current statement runs once: not a loop (outer_last)
   fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
+  flast: {Str: Int} = {}  # each name's last statement mentioning it whole, and each "r.f" its last mentioning r.f (count_names_f)
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -4725,6 +4726,14 @@ type G:
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  # Consumed parameters (oc_prepare): a function -> the read-only Str parameters (bits) its body keeps
+  # (stores, returns, passes on to be kept); a call moving such arguments in calls its copy taking them
+  # 'own' (fn_f__O<bits>), which keeps them without copying
+  oc_mask: {Str: Int} = {}
+  oc_base: {Str: Str} = {}   # copy -> the function it copies
+  oc_live: Bool = false      # (while build's queue runs: a copy asked for later would never be made)
+  oc_off: Bool = false       # (VU_OC=0)
+  fr_off: Bool = false       # (VU_FLD_REST=0: fld_rest_last off)
   # Lent lists (see c4_stmt.vu): a function returning a list of plain values whose every return is a
   # slice of a read-only parameter's list, [], or a call to another such function (vl_prepare)
   vl_ok: {Str: Bool} = {}
@@ -6854,6 +6863,9 @@ fn str_last_use_f(g: G, v: Int, fld: Bool) -> Bool:
   let r = g.rest[g.rest.len - 1]
   if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   if r.cur.get(name, 0) > 1 and not (fld and name in r.fpok): return false
+  # (a field left empty has no moved state for a loop to check: not in a while's condition, which runs
+  # again, nor any statement that may)
+  if fld and not r.br: return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
 # Whether Str local v, declared in a block around the current one, is never used again from here:
@@ -6881,7 +6893,23 @@ fn fld_last_use(g: G, p: Place) -> Bool:
   if p.n32 != "" or p.bits != "" or p.nlw != "": return false
   let path = soft_path(g, v, p.code)
   if not path.startswith(".f_") or find_byte(path, '[', 0) >= 0 or p.code != g.vars[v].cname + path: return false
-  return str_last_use_f(g, v, true)
+  if str_last_use_f(g, v, true): return true
+  var e1 = find_byte(path, '.', 3)
+  if e1 < 0: e1 = path.len
+  return fld_rest_last(g, v, path[3..e1])
+
+# Whether struct local v, mentioned again later in its block, is never mentioned there whole (passed,
+# moved, returned, a method called on it, captured) nor its field f1: a Str field under f1 can move out
+# here, the rest of the block reading only its other fields (Rest.flast, count_names_f).
+fn fld_rest_last(g: G, v: Int, f1: Str) -> Bool:
+  if g.rest.len == 0 or g.scopes.len == 0 or g.fr_off: return false
+  let name = g.vars[v].name
+  let r = g.rest[g.rest.len - 1]
+  if r.flast.len == 0 or not (name in r.want): return false
+  if r.flast.get(name, -1) > r.idx or r.flast.get(name + "." + f1, -1) > r.idx: return false
+  if r.cur.get(name, 0) > 1 and not (name in r.fpok): return false
+  if not r.br: return false
+  return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
@@ -6946,6 +6974,11 @@ fn all_text(e: Node) -> Bool:
   for k in e.kids:
     if k.k != "text": return false
   return true
+
+# a field chain on a name: r.f, r.f.g
+fn fld_chain(e: Node) -> Bool:
+  if e.k != "field" or e.kids.len == 0: return false
+  return e.kids[0].k == "name" or fld_chain(e.kids[0])
 
 # the literal ""
 fn empty_text(e: Node) -> Bool:
@@ -7804,6 +7837,20 @@ fn str_op(var g: G, e: Node) -> CT:
     if empty_text(e.kids[1]): side = 0
     elif empty_text(e.kids[0]): side = 1
     if side >= 0 and probe_type(&g, e.kids[side]) == "Str":
+      # (a local at its last use, mentioned once in the statement: moved, as move_place does)
+      # (not where from_json may have made views, jview_scan: its rules take x + "" for a copy)
+      let sx = e.kids[side]
+      if sx.k == "name" and g.jview.len == 0 and g.rest.len > 0 and last_use(&g, sx) >= 0 and g.rest[g.rest.len - 1].cur.get(sx.name, 0) <= 1:
+        let sp = place(&g, sx)
+        if sp.ok and sp.ty == "Str":
+          read_check(g, sp, e.line)
+          return CT(move_place(&g, sp, e.line), "Str")
+      # (a field of a local struct that its block never reads again: moved out, fld_moves)
+      if fld_chain(e.kids[side]) and g.jview.len == 0:
+        let fp = place(&g, e.kids[side])
+        if fp.ok and fld_moves(g, fp):
+          read_check(g, fp, e.line)
+          return CT(move_place(&g, fp, e.line), "Str")
       let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op == "==" or e.op == "!=":
@@ -11245,7 +11292,7 @@ fn once_call(var g: G, e: Node, name: Str, own r: CT) -> CT:
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
   # (main runs once, as the program starts: its last drops are the program's end, exit_drop)
   if name == "main": err(g, e.line, "main can't be called: it runs once, when the program starts; move what it does into a function both can call")
-  let params = copy_params(g.fns[name].params)
+  var params = copy_params(g.fns[name].params)
   var ret = g.fns[name].ret + ""
   if g.fns[name].fails:
     if not allow_throw:
@@ -11273,6 +11320,15 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         if v >= 0 and g.vars[v].nlw != "": nlm[j] = true
   for j, _ in nlm: g.nl_args[j] = true
   if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
+  # (arguments that move into parameters the function keeps: its copy taking them 'own', oc_prepare)
+  var cn = name + ""
+  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
+    let om = oc_args(&g, e, name)
+    if om != 0:
+      let oc = oc_copy(&g, name, om)
+      if oc != "":
+        cn = oc + ""
+        params = copy_params(g.fns[oc].params)
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -11329,7 +11385,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vl_done[name] = true
       g.vl_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
-  return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
+  return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once
 # for each set of them, like kspec's copies): those parameters take the list and its width.
@@ -13598,6 +13654,26 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
     if k.kids.len > 0: count_names(k, want, &counts)
     elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
 
+# count_names, and in fc the mentions of a counted name that are the root of a field chain (r.f, r.f.g,
+# r.f.m(...)), outside a closure or task: fc[r] how many, fc["r.f"] how many under its first field r.f
+# (a method called on r itself, r.m(...), reads it whole). stmts keeps for each name the last statement
+# that mentions it whole, and for each r.f the last that mentions it (Rest.flast): a Str field no later
+# statement mentions moves out at its last use even when the struct is used again (fld_rest_last).
+# fw: the names followed so (struct locals, and the names the block declares: fld_want)
+fn count_names_f(e: Node, want: {Str: Bool}, fw: {Str: Bool}, var counts: {Str: Int}, var fc: {Str: Int}, lam: Bool):
+  if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
+  let lam2 = lam or e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn"
+  for i in 0..e.kids.len:
+    let k = e.kids[i]
+    if k.kids.len > 0:
+      if k.k == "field" and k.kids[0].k == "name" and k.kids[0].name in fw and not lam2 and not (e.k == "call" and i == 0):
+        let rn = k.kids[0].name
+        fc[rn] = fc.get(rn, 0) + 1
+        let fk = rn + "." + k.name
+        fc[fk] = fc.get(fk, 0) + 1
+      count_names_f(k, want, fw, &counts, &fc, lam2)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
+
 # The names statement st mentions more than once (counts), each time as a different part of the value
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
 # the value's last use (fld_last_use) is then read by no other mention. Not inside a closure or a task,
@@ -13676,6 +13752,20 @@ fn block_ret(b: Node) -> Int:
   for i in 0..b.kids.len:
     if b.kids[i].k == "return" or b.kids[i].k == "fail": return i
   return -1
+
+# The names of want whose Str fields fld_rest_last may move: those block b declares, and the owned
+# struct locals in scope
+fn fld_want(g: G, b: Node, want: {Str: Bool}) -> {Str: Bool}:
+  var fw: {Str: Bool} = {}
+  for st in b.kids:
+    if st.name != "" and st.name in want: fw[st.name] = true
+    for nm in st.names:
+      if nm in want: fw[nm] = true
+  for nm, _ in want:
+    if nm in fw: continue
+    let v = lookup(g, nm)
+    if v >= 0 and g.vars[v].kind == "local" and tkind(g, g.vars[v].ty) == "struct": fw[nm] = true
+  return fw
 
 fn rest_want(g: G, b: Node) -> {Str: Bool}:
   var want: {Str: Bool} = {}
@@ -14301,12 +14391,23 @@ fn stmts(var g: G, b: Node) -> Bool:
   let want = rest_want(g, b)
   var last: {Str: Int} = {}
   var all_counts: [{Str: Int}] = []
+  var flast: {Str: Int} = {}
+  var fw: {Str: Bool} = {}
+  if not g.lean and not g.fr_off: fw = fld_want(g, b, want)
   for i in 0..b.kids.len:
     var counts: {Str: Int} = {}
-    count_names(b.kids[i], want, &counts)
+    if fw.len == 0: count_names(b.kids[i], want, &counts)
+    else:
+      var fc: {Str: Int} = {}
+      count_names_f(b.kids[i], want, fw, &counts, &fc, false)
+      for nm, c in counts:
+        if c > fc.get(nm, 0): flast[nm] = i
+      for fk, _ in fc:
+        if find_byte(fk, '.', 0) >= 0: flast[fk] = i
     for nm, _ in counts: last[nm] = i
     all_counts.push(counts)
   g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
+  swap(&flast, &g.rest[g.rest.len - 1].flast)
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -16111,7 +16212,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     var r = GR("", "", no_place())
     if pe >= 0: r = gen(&g, e.kids[pe], ty)
     else: r = gen(&g, e, ty)
-    if r.p.ok and r.ty == "Str" and (ty == "" or ty == "Str") and str_copies(g, r.p):
+    if r.p.ok and r.ty == "Str" and (ty == "" or ty == "Str") and str_copies(g, r.p) and not (pe >= 0 and g.jview.len == 0 and fld_moves(g, r.p)):
       # let x = a string kept elsewhere (a field, an element, a borrowed variable, or a local used
       # again): x points to it instead of copying it. If what it points into is about to change (or
       # be moved) while x is in scope, x takes its own copy just before (soft_copy); a hidden local
@@ -27396,6 +27497,126 @@ fn gen_rs_copies(var g: G, items: [Node], var ri: Int):
     g.sigs.push("static inline void fn_" + name + "__rs(" + np + ")")
     g.bodies.push(body)
 
+# ---- Consumed parameters
+# A read-only Str parameter that the body keeps (returns it, puts it in a struct, an enum value or a
+# list, assigns it, var x = it, pushes it, or passes it to an own parameter or to another function that
+# keeps it) is copied there on every call. A call whose argument for it can move (a local Str at its
+# last use, a Str field moved out at its struct's last use, a string made on the spot) calls instead
+# the copy of the function taking those parameters 'own' (fn_f__O<bits>, made once per set of bits, by
+# build's queue as kspec's copies are): the string moves in, and the body keeps it without a copy (it
+# drops it where it doesn't). Not for generic, failing, extern or exported functions, nor ones taking
+# a function (kspec's copies), nor --memo builds.
+const OC_MAX_NODES = 400
+
+fn oc_prepare(var g: G, items: [Node]):
+  var cands: [Int] = []
+  var pss: [{Str: Int}] = []
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii or g.fns[it.name].fails: continue
+    var ps: {Str: Int} = {}
+    var ok = true
+    let fps = g.fns[it.name].params
+    for j in 0..fps.len:
+      let k = tkind(g, fps[j].ty)
+      if k == "fn" or k == "lfn": ok = false
+      if fps[j].ty == "Str" and not fps[j].is_own and not fps[j].is_var and not fps[j].is_const and j < 30 and not node_declares(it.kids[1], fps[j].name): ps[fps[j].name] = j
+    # (nor one memo may cache, whose calls of the copy would miss the cache: memo_why's shape)
+    if g.memo != "" and memo_ret_ok(g.fns[it.name].ret):
+      var mk = true
+      for pa in fps:
+        if pa.is_var or pa.is_own or not memo_key_ok(pa.ty): mk = false
+      if mk: ok = false
+    # (small functions only: a copy of a big one costs more C than the copy it saves is worth)
+    if not ok or ps.len == 0 or node_count(it.kids[1], 0) > OC_MAX_NODES: continue
+    cands.push(ii)
+    pss.push(ps)
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 10:
+    changed = false
+    rounds += 1
+    for ci in 0..cands.len:
+      let it = items[cands[ci]]
+      var m = 0
+      oc_walk(g, it.kids[1], pss[ci], &m)
+      if m != g.oc_mask.get(it.name, 0):
+        g.oc_mask[it.name] = m
+        changed = true
+  var none: [Str] = []
+  for nm, m in g.oc_mask:
+    if m == 0: none.push(nm + "")
+  for nm in none: g.oc_mask.remove(nm)
+
+fn oc_bit(ps: {Str: Int}, x: Node) -> Int:
+  if x.k == "name" and x.name in ps: return 1 << ps[x.name]
+  # (p + "", the way Vu code copies a string it keeps: moved when p is its own)
+  if x.k == "bin" and x.op == "+" and x.kids.len == 2:
+    if empty_text(x.kids[1]): return oc_bit(ps, x.kids[0])
+    if empty_text(x.kids[0]): return oc_bit(ps, x.kids[1])
+  return 0
+
+fn oc_walk(g: G, e: Node, ps: {Str: Int}, var m: Int):
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return
+  if e.k == "return" and e.kids.len == 1: m = m | oc_bit(ps, e.kids[0])
+  elif e.k == "list":
+    for x in e.kids: m = m | oc_bit(ps, x)
+  elif e.k == "assign" and e.op == "=" and e.kids.len == 2: m = m | oc_bit(ps, e.kids[1])
+  elif e.k == "let" and e.flag and e.kids.len == 1: m = m | oc_bit(ps, e.kids[0])
+  elif e.k == "call" and e.kids.len > 1:
+    let c = e.kids[0]
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.k != "arg" or a.kids.len != 1: continue
+      let b = oc_bit(ps, a.kids[0])
+      if b == 0: continue
+      var keeps = false
+      if c.k == "name" and c.name in g.structs: keeps = true
+      elif c.k == "name" and c.name in g.fns and not (c.name in g.gfn_nodes) and i - 1 < g.fns[c.name].params.len:
+        let pa = g.fns[c.name].params[i - 1]
+        keeps = pa.ty == "Str" and (pa.is_own or (g.oc_mask.get(c.name, 0) >> (i - 1)) & 1 == 1)
+      elif c.k == "field" and c.kids.len > 0:
+        keeps = c.name == "push" or c.name == "insert" or c.name == "append" or (c.kids[0].k == "name" and c.kids[0].name in g.enums)
+      if keeps: m = m | b
+  for k in e.kids:
+    if k.kids.len > 0: oc_walk(g, k, ps, &m)
+
+# The bits of function name's consumed parameters (g.oc_mask) whose arguments in call e can move in: a
+# local Str at its last use, mentioned once in the statement; a Str field moved out at its struct's
+# last use (fld_moves); a string made by the argument (a call, a + or an interpolated string).
+fn oc_args(var g: G, e: Node, name: Str) -> Int:
+  let m = g.oc_mask[name]
+  var out = 0
+  let np = g.fns[name].params.len
+  for j in 0..np:
+    if (m >> j) & 1 == 0 or j + 1 >= e.kids.len: continue
+    let arg = e.kids[j + 1]
+    if arg.k != "arg" or arg.op == "default" or arg.name != "" or arg.kids.len != 1: continue
+    let a = arg.kids[0]
+    # (a local or a field may hold a view of from_json's text, jview_scan, whose rules let a borrowing
+    # callee read it: not moved where there may be views)
+    if a.k == "name":
+      if g.jview.len == 0 and last_use(&g, a) >= 0 and g.rest[g.rest.len - 1].cur.get(a.name, 0) <= 1: out = out | (1 << j)
+    elif fld_chain(a) and g.jview.len == 0:
+      let p = place(&g, a)
+      if p.ok and p.ty == "Str" and fld_moves(g, p): out = out | (1 << j)
+    elif (a.k == "call" or (a.k == "bin" and a.op == "+") or (a.k == "str" and not all_text(a))) and probe_type(&g, a) == "Str": out = out | (1 << j)
+  return out
+
+# Function name's copy taking the parameters in bits m 'own' (made once; "" when the name is taken)
+fn oc_copy(var g: G, name: Str, m: Int) -> Str:
+  let cn = name + "__O{m}"
+  if cn in g.fns: return cn + "" if g.oc_base.get(cn, "") == name else ""
+  var ps = copy_params(g.fns[name].params)
+  for j in 0..ps.len:
+    if (m >> j) & 1 == 1: ps[j].is_own = true
+  g.fns[cn] = FnInfo(ps, g.fns[name].ret + "", g.fns[name].fails, g.fns[name].line, g.fns[name].item)
+  g.kbase[cn] = name + ""
+  g.oc_base[cn] = name + ""
+  g.fn_queue.push(cn + "")
+  return cn
+
 # Lent strings (see c4_stmt.vu): a function returning Str (not failing, not generic) with a return of
 # a string inside a parameter that isn't own (return p.name, return t.names[i] + "")
 fn vr_prepare(var g: G, items: [Node]):
@@ -29404,12 +29625,14 @@ fn build(var g: G, items: [Node]) -> [Str]:
     rs_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
+    if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
     wp_prepare(&g, items)
     bp_prepare(&g, items)
     field_ranges(&g, items)
   if not g.lean: pre_scan(&g, items)
   var qi = 0
+  g.oc_live = g.oc_mask.len > 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
     qi += 1
@@ -29434,6 +29657,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
       g.fj_main = false
       if name in g.fj_fns: gen_fjs_fn(&g, items, name)
       if name in g.len_spec: gen_len_fn(&g, items, name)
+  g.oc_live = false
   g.pre = []
   g.pre_of = {}
   # the tried copies of functions that tried loops call (they may call more)
@@ -30660,6 +30884,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   swap(&g.self_free, &self_free)
   g.sf_check = os.env("VU_SF_CHECK") == "1"
   g.pre_check = os.env("VU_PRE_CHECK") == "1"
+  # (VU_OC=0: no copies taking consumed parameters 'own'; VU_FLD_REST=0: a Str field moves only at its
+  # struct's last use: to measure)
+  g.oc_off = os.env("VU_OC") == "0"
+  g.fr_off = os.env("VU_FLD_REST") == "0"
   # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
   if not versions:
     g.vdepth = 1000
@@ -30696,6 +30924,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
       g2.pm_off = g.pm_off
+      g2.oc_off = g.oc_off
+      g2.fr_off = g.fr_off
       swap(&g2.pm_prev, &g.pm_pick)   # (each parallel map as the first pass picked it: s_parmap)
       if not versions:
         g2.vdepth = 1000
@@ -31312,6 +31542,8 @@ fn memo_c_base(g: G, cname: Str) -> Str:
   if cname.startswith("fn_"): b = cname[3..cname.len]
   elif cname.startswith("fnb_"): b = cname[4..cname.len]
   else: return ""
+  # (a copy taking parameters 'own' does what its function does: oc_copy)
+  if b in g.oc_base: return g.oc_base[b] + ""
   while not (b in g.fns):
     let k = find_last(b, "__")
     if k <= 0: return ""
@@ -31402,7 +31634,7 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
           break
   var out: {Str: Str} = {}
   for name, fi in g.fns:
-    if fi.item < 0 or items[fi.item].k != "fn": continue
+    if fi.item < 0 or items[fi.item].k != "fn" or name in g.oc_base: continue
     let op = items[fi.item].op + ""
     if op == "extern" or op == "export" or name == "main": continue
     var why = ""

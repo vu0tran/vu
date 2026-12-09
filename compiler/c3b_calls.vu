@@ -1187,7 +1187,7 @@ fn once_call(var g: G, e: Node, name: Str, own r: CT) -> CT:
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
   # (main runs once, as the program starts: its last drops are the program's end, exit_drop)
   if name == "main": err(g, e.line, "main can't be called: it runs once, when the program starts; move what it does into a function both can call")
-  let params = copy_params(g.fns[name].params)
+  var params = copy_params(g.fns[name].params)
   var ret = g.fns[name].ret + ""
   if g.fns[name].fails:
     if not allow_throw:
@@ -1215,6 +1215,15 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         if v >= 0 and g.vars[v].nlw != "": nlm[j] = true
   for j, _ in nlm: g.nl_args[j] = true
   if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
+  # (arguments that move into parameters the function keeps: its copy taking them 'own', oc_prepare)
+  var cn = name + ""
+  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
+    let om = oc_args(&g, e, name)
+    if om != 0:
+      let oc = oc_copy(&g, name, om)
+      if oc != "":
+        cn = oc + ""
+        params = copy_params(g.fns[oc].params)
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -1271,7 +1280,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vl_done[name] = true
       g.vl_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
-  return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
+  return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once
 # for each set of them, like kspec's copies): those parameters take the list and its width.

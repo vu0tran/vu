@@ -1,0 +1,56 @@
+# attack: moves into own copies and field moves next to views: a soft view of the field made first, a slice view of a local passed beside it, recursion passing its own parameter on, arguments with effects in order, & of another field after a move, swap of another field
+# expect: output ty4-long-enough-for-the-heap;slice-source-long-enough-for-the-heap-1slice;deep-2;n1n22;code3-long-enough-for-the-heap#n3ty3-long-enough-for-the-heap;code4-long-enough-for-the-heapcode1-long-enough-for-the-heapcode1-long-enough-for-the-heap#ty1-long-enough-for-the-heap
+type T:
+  a: Str
+  b: Str
+
+type R:
+  code: Str
+  ty: Str
+
+fn mk(a: Str, b: Str) -> T:
+  return T(a, b)
+
+fn keep(own s: Str) -> Str:
+  return s + "#"
+
+fn deep(s: Str, n: Int) -> T:
+  if n == 0: return T(s, "")
+  return deep(s, n - 1)
+
+fn bump(var x: Int) -> Str:
+  x += 1
+  return "n{x}"
+
+fn rr(i: Int) -> R:
+  return R("code{i}-long-enough-for-the-heap", "ty{i}-long-enough-for-the-heap")
+
+fn main():
+  var out: [Str] = []
+  # a soft view of a field made first, the field passed own later: the view keeps its bytes
+  let r = rr(1)
+  let c0 = r.code + ""
+  let c1 = keep(r.code)
+  out.push(c0 + c1 + r.ty)
+  # a slice view of a local, then the local moved into the copy with the view as the other argument
+  let s = "slice-source-long-enough-for-the-heap-{out.len}"
+  let v = s[0..5]
+  let t = mk(s, v)
+  out.push(t.a + t.b)
+  # recursion passing its own parameter on
+  let d = deep("deep-{out.len}", 4)
+  out.push(d.a)
+  # arguments with effects, in the order written
+  var k = 0
+  let t2 = mk(bump(&k), bump(&k))
+  out.push(t2.a + t2.b + "{k}")
+  # &r.f of another field after the move
+  var r3 = rr(3)
+  let m3 = keep(r3.code)
+  out.push(m3 + bump(&k) + r3.ty)
+  # a field moved, then the struct's other field passed by &
+  var r4 = rr(4)
+  let m4 = r4.code + ""
+  swap(&r4.ty, &out[0])
+  out.push(m4 + r4.ty)
+  print(";".join(out))
