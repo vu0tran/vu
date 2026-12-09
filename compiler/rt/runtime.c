@@ -4138,6 +4138,9 @@ VU_PICK_FN(vu_pick_str, vu_str, VU_LT_STR)
 /* Map hashing: SipHash-1-3 with a random key per run, so an attacker who controls the keys can't
    make them all collide (hash flooding). Iteration order is insertion order, so it doesn't leak. */
 VU_G uint64_t vu_sip_k0, vu_sip_k1;
+/* vu_hash_int's four words, each the per-run key xored with its constant, made once by vu_seed_init:
+   computing them in every hash cost 16 instructions of constants on arm64 (vtsc's SharedMap reads). */
+VU_G uint64_t vu_hk[4];
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;
@@ -5587,6 +5590,10 @@ static void vu_seed_init(void) {
     if (getrandom(k, sizeof k, 0) != (ssize_t)sizeof k) { k[0] = (uint64_t)time(NULL); k[1] = (uint64_t)(uintptr_t)&k; }
     vu_sip_k0 = k[0];
     vu_sip_k1 = k[1];
+    vu_hk[0] = k[0] ^ 0xa0761d6478bd642fULL;
+    vu_hk[1] = k[1] ^ 0xe7037ed1a0b428dbULL;
+    vu_hk[2] = 0x8ebc6af09c88c6e3ULL;
+    vu_hk[3] = k[0] ^ 0x589965cc75374cc3ULL;
 }
 #define VU_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
@@ -5621,8 +5628,8 @@ VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
 #ifdef __SIZEOF_INT128__
 static inline uint64_t vu_mum(uint64_t a, uint64_t b) { __uint128_t p = (__uint128_t)a * b; return (uint64_t)p ^ (uint64_t)(p >> 64); }
 static inline uint64_t vu_hash_int(int64_t v) {
-    uint64_t h = vu_mum((uint64_t)v ^ vu_sip_k0 ^ 0xa0761d6478bd642fULL, vu_sip_k1 ^ 0xe7037ed1a0b428dbULL);
-    return vu_mum(h ^ 0x8ebc6af09c88c6e3ULL, vu_sip_k0 ^ 0x589965cc75374cc3ULL);
+    uint64_t h = vu_mum((uint64_t)v ^ vu_hk[0], vu_hk[1]);
+    return vu_mum(h ^ vu_hk[2], vu_hk[3]);
 }
 #else
 static inline uint64_t vu_hash_int(int64_t v) { return vu_siphash((const uint8_t *)&v, 8); }

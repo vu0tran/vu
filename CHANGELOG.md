@@ -14043,3 +14043,50 @@ coordinator); Linux/gcc wasn't measured.
 - `vu_atexit` has 8 slots; a 9th returns -1 (the glue must check it).
 - The find index keeps one table per call site for the program's life (about 4n + 4·2^bits bytes for
   n bytes of text); the count table n/16 bytes.
+
+## Round 18A: SharedMap reads, the Int hash's keys made once (branch vu-r18a)
+
+Target: vtsc's SharedMap reads (`tcache` at ts/tyops.vu:19 and the other `SharedMap[Int, Int]`
+caches). Measured first (an instrumented vtsc, 3000-file gx run, --jobs 1): 1.50 M `get` and 67 k
+`add` with Int keys, 66 k `get` and 34 k `add` with Str keys, 2.95 slots probed per read (linear
+probing at up to 3/4 load: about what that load gives). A SharedMap read already takes no lock
+(one acquire load of the shard's array, then acquire loads of the hash words while probing), so
+there's no locking to remove, and a per-thread cache in front would cost about as much as the probe
+it saves. What a read did spend was the hash: `vu_hash_int` xored the per-run key with four 64-bit
+constants on every call, and on arm64 each constant is four instructions (`mov` + 3 `movk`), 16 of
+the hash's ~40.
+
+- **The keys are made once.** `vu_seed_init` computes the four words (`vu_hk[4]`: each key xored
+  with its constant) and `vu_hash_int` uses them. Every hash value is the same as before (same
+  keying, same hash-flooding resistance); it applies to every user of `vu_hash_int` (SharedMap Int
+  keys, and Int-key maps once they switch to it after long probes).
+- Tried and not kept: a one-multiply hash for SharedMap Int keys (`(k ^ key) * 2^64/phi`, folded):
+  -0.65% on vtsc, but keys that differ only in their top bits all land in one shard at one slot
+  whatever the random key is, and a lock-free table has no cheap way to switch hashes the way
+  Int-key maps do. Not safe.
+
+Measuring note: the bench harness runs vtsc without `VU_THREADS=1`, and its instruction counts
+then vary by up to ±4% (idle pool threads); with `VU_THREADS=1` they're stable to about 0.1%.
+The vtsc numbers below are with `VU_THREADS=1`.
+
+| workload | base (2749843b) | new | |
+|---|---|---|---|
+| vtsc (VU_THREADS=1, median of 5) | 5.1752G | 5.1443G | -0.60% |
+| vtsc (hand-patched C, 5 fixed seeds) | 5.3071G | 5.2870G | -0.38% |
+| vuc_check | 1.4654G | 1.4590G | -0.44% (noise range) |
+| vlint1 | 2.0694G | 2.0684G | -0.05% |
+| vgolint | 9.2285G | 9.2258G | -0.03% |
+| vjq | 0.8065G | 0.8066G | +0.00% |
+| binarytrees | 1.2806G | 1.2811G | +0.04% |
+| json | 2.3373G | 2.3268G | -0.45% (noise range) |
+
+(bench/run.py, 5 alternated runs unless noted.) Every output's md5 is the base's.
+
+### Attack rounds
+
+1. 4900_smap_hash_tasks: six tasks adding and reading one `SharedMap[Int, Int]` at once, with keys
+   differing only in their high bits (`j << 50`, `j << 54` wrapping), negatives, 0, -1 and both
+   extremes; every read must see the single value its key has (expected values from a Python
+   model). Passed, also under TSan (`CC=clang ./vu build --tsan`, `__tsan_init` linked; 787, 788,
+   789 and 4705 also clean under TSan). `run_quick.sh smap shared map memo task`: 237 passed.
+   Nothing found.
