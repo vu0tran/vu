@@ -36,7 +36,9 @@ one() {
       got=$(cd "$work" && timeout ${VU_TARGETED_TIMEOUT:-20} ./prog $args 2>&1); rc=$?
       if [ $rc -eq 101 ] && printf '%s' "$got" | grep -qF "$want"; then ok=1; why="stopped safely: $(printf '%s' "$got" | grep -m1 panic)"
       elif [ $rc -eq 0 ]; then ok=0; why="RAN TO COMPLETION (should have stopped): $(printf '%s' "$got" | head -1)"
-      else ok=0; why="exit $rc: $(printf '%s' "$got" | grep -m1 'ERROR\|panic\|runtime error' | cut -c1-150)"; fi
+      # (a sanitizer's line first: one at the exit comes after the panic's, which hid it in CI)
+      else ok=0; printf '%s\n' "$got" > "$work/err"
+        why="exit $rc: $( { grep -m1 'Sanitizer\|runtime error' "$work/err" || grep -m1 panic "$work/err"; } | cut -c1-150)$(where "$work/err")"; fi
     fi
   elif [ "$kind" = reject ]; then
     if [ $code -eq 1 ] && printf '%s' "$out" | grep -qF "$want"; then ok=1; why="rejected: $(printf '%s' "$out" | head -1 | sed 's/^[^:]*:[0-9]*: error: //')"

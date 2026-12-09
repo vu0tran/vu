@@ -1,0 +1,19 @@
+# attack: a parallel unordered loop whose pass 70000 runs a while and then eprints (which jumps out of a chunk on the pool, to run again in order), while the loop's own thread is in pass 180000's long chunk: a worker runs pass 70000's chunk again in the caller's place, the note is written once, and the caller goes on after it to the loop's end
+# expect: output done true
+fn term(i: Int) -> Float:
+  var x = float(i % 1000) * 0.001 + 0.5
+  if i == 70000:
+    for k in 0..200000000:
+      x = x * 0.75 + 0.125
+    if x > 0.0: eprint("note {i}")
+  var steps = 12
+  if i == 180000: steps = 600000000
+  for k in 0..steps:
+    x = x * 0.75 + 0.125
+  return x
+
+fn main():
+  var s = 0.0
+  unordered for i in 0..250000:
+    s += term(i)
+  print("done {s > 0.0}")
