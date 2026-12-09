@@ -1,0 +1,604 @@
+# attack: 64 functions walking lists of three plain structs, so the struct-of-arrays analysis walks them on the par pool: A kept as lists (loops reading different fields), B ruled out by the 60th function (a swap of two elements), C by the 4th (a list literal of C); the sums as in order
+# expect: output 7085134 -55571875
+type A:
+  x, y: Int
+  z: Int
+  w: Int
+
+type B:
+  u, v: Int
+
+type C:
+  p, q: Int
+
+fn f0(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 0 - bs[i].v
+  return s
+
+fn f1(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 1 + xs[i].z
+  return s
+
+fn f2(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 2 + xs[i].x
+  return s
+
+fn f3(cs: [C]) -> Int:
+  var d = [C(1, 2)]
+  for c in cs: d.push(c)
+  var s = 0
+  for i in 0..d.len:
+    s += d[i].p * 4 + d[i].q
+  return s
+
+fn f4(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 4 + xs[i].y
+  return s
+
+fn f5(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 5 - bs[i].v
+  return s
+
+fn f6(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 6 + xs[i].x
+  return s
+
+fn f7(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 7
+  return s
+
+fn f8(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 8 + xs[i].y
+  return s
+
+fn f9(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 9 + xs[i].z
+  return s
+
+fn f10(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 10 - bs[i].v
+  return s
+
+fn f11(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 11 + xs[i].w
+  return s
+
+fn f12(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 12 + xs[i].y
+  return s
+
+fn f13(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 13 + xs[i].z
+  return s
+
+fn f14(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 14
+  return s
+
+fn f15(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 15 - bs[i].v
+  return s
+
+fn f16(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 16 + xs[i].y
+  return s
+
+fn f17(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 17 + xs[i].z
+  return s
+
+fn f18(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 18 + xs[i].x
+  return s
+
+fn f19(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 19 + xs[i].w
+  return s
+
+fn f20(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 20 - bs[i].v
+  return s
+
+fn f21(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 21
+  return s
+
+fn f22(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 22 + xs[i].x
+  return s
+
+fn f23(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 23 + xs[i].w
+  return s
+
+fn f24(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 24 + xs[i].y
+  return s
+
+fn f25(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 25 - bs[i].v
+  return s
+
+fn f26(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 26 + xs[i].x
+  return s
+
+fn f27(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 27 + xs[i].w
+  return s
+
+fn f28(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 28
+  return s
+
+fn f29(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 29 + xs[i].z
+  return s
+
+fn f30(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 30 - bs[i].v
+  return s
+
+fn f31(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 31 + xs[i].w
+  return s
+
+fn f32(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 32 + xs[i].y
+  return s
+
+fn f33(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 33 + xs[i].z
+  return s
+
+fn f34(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 34 + xs[i].x
+  return s
+
+fn f35(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 35 - bs[i].v
+  return s
+
+fn f36(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 36 + xs[i].y
+  return s
+
+fn f37(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 37 + xs[i].z
+  return s
+
+fn f38(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 38 + xs[i].x
+  return s
+
+fn f39(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 39 + xs[i].w
+  return s
+
+fn f40(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 40 - bs[i].v
+  return s
+
+fn f41(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 41 + xs[i].z
+  return s
+
+fn f42(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 42
+  return s
+
+fn f43(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 43 + xs[i].w
+  return s
+
+fn f44(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 44 + xs[i].y
+  return s
+
+fn f45(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 45 - bs[i].v
+  return s
+
+fn f46(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 46 + xs[i].x
+  return s
+
+fn f47(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 47 + xs[i].w
+  return s
+
+fn f48(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 48 + xs[i].y
+  return s
+
+fn f49(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 49
+  return s
+
+fn f50(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 50 - bs[i].v
+  return s
+
+fn f51(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].w * 51 + xs[i].w
+  return s
+
+fn f52(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].x * 52 + xs[i].y
+  return s
+
+fn f53(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 53 + xs[i].z
+  return s
+
+fn f54(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 54 + xs[i].x
+  return s
+
+fn f55(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 55 - bs[i].v
+  return s
+
+fn f56(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 56
+  return s
+
+fn f57(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 57 + xs[i].z
+  return s
+
+fn f58(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 58 + xs[i].x
+  return s
+
+fn f59(bs: [B]) -> Int:
+  var e: [B] = []
+  for b in bs: e.push(b)
+  e.swap(0, e.len - 1)
+  var s = 0
+  for i in 0..e.len:
+    s += e[i].u * (i + 1) + e[i].v
+  return s
+
+fn f60(bs: [B]) -> Int:
+  var s = 0
+  for i in 0..bs.len:
+    s += bs[i].u * 60 - bs[i].v
+  return s
+
+fn f61(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].y * 61 + xs[i].z
+  return s
+
+fn f62(xs: [A]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i].z * 62 + xs[i].x
+  return s
+
+fn f63(cs: [C]) -> Int:
+  var s = 0
+  for c in cs:
+    s += c.p + c.q * 63
+  return s
+fn main():
+  var xs: [A] = []
+  var bs: [B] = []
+  var cs: [C] = []
+  for i in 0..37:
+    xs.push(A(i * 3 + 1, i * 5 + 2, i * 7 + 3, i * 11 + 4))
+    bs.push(B(i * 2 + 1, i * 13 + 5))
+    cs.push(C(i + 9, i * 4 + 1))
+  var t = 0
+  var h = 0
+  let r0 = f0(bs)
+  t += r0
+  h = (h * 31 + r0) % 1000000007
+  let r1 = f1(xs)
+  t += r1
+  h = (h * 31 + r1) % 1000000007
+  let r2 = f2(xs)
+  t += r2
+  h = (h * 31 + r2) % 1000000007
+  let r3 = f3(cs)
+  t += r3
+  h = (h * 31 + r3) % 1000000007
+  let r4 = f4(xs)
+  t += r4
+  h = (h * 31 + r4) % 1000000007
+  let r5 = f5(bs)
+  t += r5
+  h = (h * 31 + r5) % 1000000007
+  let r6 = f6(xs)
+  t += r6
+  h = (h * 31 + r6) % 1000000007
+  let r7 = f7(cs)
+  t += r7
+  h = (h * 31 + r7) % 1000000007
+  let r8 = f8(xs)
+  t += r8
+  h = (h * 31 + r8) % 1000000007
+  let r9 = f9(xs)
+  t += r9
+  h = (h * 31 + r9) % 1000000007
+  let r10 = f10(bs)
+  t += r10
+  h = (h * 31 + r10) % 1000000007
+  let r11 = f11(xs)
+  t += r11
+  h = (h * 31 + r11) % 1000000007
+  let r12 = f12(xs)
+  t += r12
+  h = (h * 31 + r12) % 1000000007
+  let r13 = f13(xs)
+  t += r13
+  h = (h * 31 + r13) % 1000000007
+  let r14 = f14(cs)
+  t += r14
+  h = (h * 31 + r14) % 1000000007
+  let r15 = f15(bs)
+  t += r15
+  h = (h * 31 + r15) % 1000000007
+  let r16 = f16(xs)
+  t += r16
+  h = (h * 31 + r16) % 1000000007
+  let r17 = f17(xs)
+  t += r17
+  h = (h * 31 + r17) % 1000000007
+  let r18 = f18(xs)
+  t += r18
+  h = (h * 31 + r18) % 1000000007
+  let r19 = f19(xs)
+  t += r19
+  h = (h * 31 + r19) % 1000000007
+  let r20 = f20(bs)
+  t += r20
+  h = (h * 31 + r20) % 1000000007
+  let r21 = f21(cs)
+  t += r21
+  h = (h * 31 + r21) % 1000000007
+  let r22 = f22(xs)
+  t += r22
+  h = (h * 31 + r22) % 1000000007
+  let r23 = f23(xs)
+  t += r23
+  h = (h * 31 + r23) % 1000000007
+  let r24 = f24(xs)
+  t += r24
+  h = (h * 31 + r24) % 1000000007
+  let r25 = f25(bs)
+  t += r25
+  h = (h * 31 + r25) % 1000000007
+  let r26 = f26(xs)
+  t += r26
+  h = (h * 31 + r26) % 1000000007
+  let r27 = f27(xs)
+  t += r27
+  h = (h * 31 + r27) % 1000000007
+  let r28 = f28(cs)
+  t += r28
+  h = (h * 31 + r28) % 1000000007
+  let r29 = f29(xs)
+  t += r29
+  h = (h * 31 + r29) % 1000000007
+  let r30 = f30(bs)
+  t += r30
+  h = (h * 31 + r30) % 1000000007
+  let r31 = f31(xs)
+  t += r31
+  h = (h * 31 + r31) % 1000000007
+  let r32 = f32(xs)
+  t += r32
+  h = (h * 31 + r32) % 1000000007
+  let r33 = f33(xs)
+  t += r33
+  h = (h * 31 + r33) % 1000000007
+  let r34 = f34(xs)
+  t += r34
+  h = (h * 31 + r34) % 1000000007
+  let r35 = f35(bs)
+  t += r35
+  h = (h * 31 + r35) % 1000000007
+  let r36 = f36(xs)
+  t += r36
+  h = (h * 31 + r36) % 1000000007
+  let r37 = f37(xs)
+  t += r37
+  h = (h * 31 + r37) % 1000000007
+  let r38 = f38(xs)
+  t += r38
+  h = (h * 31 + r38) % 1000000007
+  let r39 = f39(xs)
+  t += r39
+  h = (h * 31 + r39) % 1000000007
+  let r40 = f40(bs)
+  t += r40
+  h = (h * 31 + r40) % 1000000007
+  let r41 = f41(xs)
+  t += r41
+  h = (h * 31 + r41) % 1000000007
+  let r42 = f42(cs)
+  t += r42
+  h = (h * 31 + r42) % 1000000007
+  let r43 = f43(xs)
+  t += r43
+  h = (h * 31 + r43) % 1000000007
+  let r44 = f44(xs)
+  t += r44
+  h = (h * 31 + r44) % 1000000007
+  let r45 = f45(bs)
+  t += r45
+  h = (h * 31 + r45) % 1000000007
+  let r46 = f46(xs)
+  t += r46
+  h = (h * 31 + r46) % 1000000007
+  let r47 = f47(xs)
+  t += r47
+  h = (h * 31 + r47) % 1000000007
+  let r48 = f48(xs)
+  t += r48
+  h = (h * 31 + r48) % 1000000007
+  let r49 = f49(cs)
+  t += r49
+  h = (h * 31 + r49) % 1000000007
+  let r50 = f50(bs)
+  t += r50
+  h = (h * 31 + r50) % 1000000007
+  let r51 = f51(xs)
+  t += r51
+  h = (h * 31 + r51) % 1000000007
+  let r52 = f52(xs)
+  t += r52
+  h = (h * 31 + r52) % 1000000007
+  let r53 = f53(xs)
+  t += r53
+  h = (h * 31 + r53) % 1000000007
+  let r54 = f54(xs)
+  t += r54
+  h = (h * 31 + r54) % 1000000007
+  let r55 = f55(bs)
+  t += r55
+  h = (h * 31 + r55) % 1000000007
+  let r56 = f56(cs)
+  t += r56
+  h = (h * 31 + r56) % 1000000007
+  let r57 = f57(xs)
+  t += r57
+  h = (h * 31 + r57) % 1000000007
+  let r58 = f58(xs)
+  t += r58
+  h = (h * 31 + r58) % 1000000007
+  let r59 = f59(bs)
+  t += r59
+  h = (h * 31 + r59) % 1000000007
+  let r60 = f60(bs)
+  t += r60
+  h = (h * 31 + r60) % 1000000007
+  let r61 = f61(xs)
+  t += r61
+  h = (h * 31 + r61) % 1000000007
+  let r62 = f62(xs)
+  t += r62
+  h = (h * 31 + r62) % 1000000007
+  let r63 = f63(cs)
+  t += r63
+  h = (h * 31 + r63) % 1000000007
+  print("{t} {h}")

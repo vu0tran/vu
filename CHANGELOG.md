@@ -13298,3 +13298,154 @@ Not done:
 - `wp_prepare`'s rounds: each round's later functions see the round's earlier updates.
 - Parsing modules in parallel: the lexer and parser stop the process at the first error (`report`).
 - Linux/gcc wasn't measured. The full gate was left to the coordinator.
+
+## Round 16B: more of the compiler on the pool (branch vu-r16b)
+
+The goal was the wall time of `vu check` (the language server's check), `vu build`, `vu build
+--release` and `vu run` on big programs. Round 15C left the emit's per-function work on the pool;
+what was still on one thread was measured first (instrumented compiler, `check`, milliseconds):
+
+| | vuc.vu | vgolint | vlint | vtsc |
+|---|---|---|---|---|
+| lex | 14 | 14 | 48 | 28 |
+| parse | 29 | 34 | 103 | 58 |
+| resolve module names (`res_items`) | 7 | 14 | 44 | 23 |
+| check (`build`, lean) | 102 | 128 | 378 | 208 |
+
+vuc.vu is one file of 35,000 lines; the other three are 31–94 modules. In a release build of vlint
+(sampled), `gen_fn_node` was 68% of the main thread, `soa_analyze` 8% (`soa_check` and then
+`soa_loops`), `wp_prepare`'s rounds 3.6%.
+
+### Modules parsed in parallel, with the first error the same
+
+Lexing and parsing are per file, and each module's node ids (`k << 32`) and lines (`k << 24`) were
+already its own. What stood in the way was `report`, which prints and stops the process: two threads
+finding errors would print in either order, and a walk in order would have stopped at a different one.
+
+- **Waves.** `load_program` finds modules a wave at a time: it follows the imports of the files parsed
+  so far, in order (each new file read, numbered and checked as before), then lexes and parses the new
+  files together (`parse_mods`), then follows their imports. The numbering is the walk's (a file's
+  imports are followed in file order, which is the breadth-first order the walk in order gave), so ids,
+  lines and the files' order are unchanged.
+- **The walk's errors are kept, not reported, until the wave is parsed.** The walk stops at its first
+  error (a bad module name, a file that can't be read, invalid UTF-8, two modules of one name, the
+  128th module...), keeping its message; the files it found before that error are parsed, a parse error
+  among them is reported first, and then the walk's. That's the order a walk that parses each file as
+  soon as it's found reports in.
+- **Quiet parses.** On the pool a file is parsed quietly (`Parser.quiet`): an error isn't reported but
+  marks the parse dead, and the parse winds down. Every error site (`perr`, 72 of them, and the
+  lexer's and `"""` expansion's) returns at once; every loop over tokens and the recursive descents
+  (`parse_stmt`, `parse_expr`, `parse_block`, `parse_type`, `parse_unary`, `parse_primary`) stop on a
+  dead parse; the token reads (`at`, `at_op`, `at_kw`, `cur_line`) are clamped at the end of the file;
+  the parser's rewrites of loops (parallel forms, `unordered`) are skipped. A dead parse's result is
+  thrown away: the first file in the wave's order whose quiet parse died is parsed again on the calling
+  thread, as before, and that reports its error exactly as a parse in order does. (If it didn't, the
+  compiler panics rather than go on.)
+- **Names resolved in parallel too.** Each file's imports are checked in order up to the first error
+  (kept, as above); the files before it are resolved together (`res_mods`, quiet: `Res.quiet` marks an
+  error and resolution goes on), the first file whose resolution found an error is resolved again in
+  order, which reports it, and then the import error is. Resolving a file again after a quiet pass that
+  resolved part of it gives the same first error: a name resolved once resolves to itself again (a
+  module's names carry its prefix, and names in a file can't contain `__`), and the declarations the
+  checks look at aren't changed by resolution.
+- **Small programs start no threads.** A wave (or the resolution) runs on the pool only with two files
+  or more and 4,000 lines or more (`PARSE_PAR_MIN`); otherwise it runs on the calling thread, not
+  quietly, as before. A one-file program has no waves at all.
+- `VU_PARSE=par` puts every wave on the pool; `VU_PARSE=check` parses every file (the main file too)
+  quietly first and panics if the quiet parse found an error the parse in order didn't (for tests).
+
+### soa_analyze's walks on the pool
+
+`soa_check` changed the whole `Soa` (the expression-type map included). Its per-function state now
+lives in a `SoaW` of its own (the candidates the walk rules out, the `okid` nodes, the par-loop state,
+the function's `[P]` variables), and the walk only reads `Soa`. Each function's walk (`soa_fn_marks`)
+runs on the pool (48 functions or more), and the marks are added in order afterwards. A function's walk
+reads `Soa.bad` as it was before the functions were walked, not with the earlier functions' marks; that
+changes nothing: a mark rules out only the candidate whose `[P]` the node has (`soa_of` returns that
+candidate or nothing), so the union of every function's marks is the same either way, and the `okid`
+nodes are a function's own. The struct and enum checks that don't read `Soa.bad` (`soa_foreign`,
+`soa_bad_types`, `soa_fields_ok`) run first. The same for `soa_choose`'s `soa_loops`: each function's
+loop entries are found on their own (`SoaL`) and added to `Soa.loops` in function order.
+
+### Not done
+
+- **Checking function bodies in parallel for `vu check`** (two thirds of a check). It's blocked by the
+  same thing parsing was, but over the whole checker: an error is `report`, which stops the process
+  from deep inside `gen`, and the checker has no quiet mode to unwind with. The parser's quiet mode
+  took 72 error sites, 33 loops and six entry guards in 3,400 lines, checked by thousands of mutated
+  programs; the checker and generator are 25,000 lines whose functions index the tree assuming it was
+  checked. On top of that each worker would need its own copy of `G` (Round 15C lists the 95 fields
+  that change from one function to the next), and some errors depend on what earlier functions did.
+  What would make it possible is unwinding: a pass of a `par for` that panics or exits caught on its
+  thread and run again in order, as the parallel unordered loops and element loops already do
+  (`vu_ap_jmp`). For explicit `par for` loops that would be a change to the language's semantics
+  (and to the C of every program with one), so it wasn't made here.
+- `wp_prepare`'s rounds (3.6%): a fixpoint where each round's later functions see its earlier updates.
+- vuc.vu, a single file, gets nothing from waves; parsing it in parts would need node ids that don't
+  depend on the parts (ids appear in generated names, `parelem__OK<id>`).
+
+### Measured
+
+The machine was shared (load 2–7). Wall: median of 15–21 alternated runs (`perf_counter`); CPU and
+instructions: median of 7–11 (`/usr/bin/time -l`), the pool's threads included. Base: main + Rounds
+15A, 15B and 15C, built by build.sh.
+
+| `vu check` | base | new | CPU | instructions |
+|---|---|---|---|---|
+| vuc.vu | 0.169 s | 0.169 s | 0.15 → 0.15 s | 1.464 → 1.478 G |
+| vgolint | 0.213 s | 0.171 s (−20%) | 0.20 → 0.25 s | 1.839 → 1.901 G |
+| vlint | 0.626 s | 0.507 s (−19%) | 0.61 → 0.71 s | 5.583 → 5.702 G |
+| vtsc | 0.336 s | 0.282 s (−16%) | 0.33 → 0.37 s | 3.147 → 3.237 G |
+| vlint `--json --index` (the language server) | 0.623 s | 0.510 s (−18%) | | |
+
+| emit (`--emit-c`, `CC=true`, `VU_MEMO=off`) | release base | release new | debug base | debug new |
+|---|---|---|---|---|
+| vuc.vu | 0.48 s | 0.48 s | | |
+| vgolint | 0.68 s | 0.59 s (−13%) | 0.26 s | 0.22 s (−15%) |
+| vlint | 1.66 s | 1.41 s (−15%) | 0.76 s | 0.64 s (−16%) |
+| vtsc | 1.54 s | 1.43 s (−7%) | 0.42 s | 0.37 s (−12%) |
+
+| rebuild, every part cached (real C compiler) | base | new |
+|---|---|---|
+| vuc.vu `--release` | 0.59 s | 0.59 s |
+| vgolint `--release` | 0.80 s | 0.71 s |
+| vlint `--release` | 1.90 s | 1.65 s |
+| vtsc `--release` | 1.94 s | 1.80 s |
+| vlint (`vu build`) | 2.16 s | 1.84 s |
+
+Instructions go up 1–3% (the pool's threads waiting, the quiet parse's checks); vuc.vu's check, with
+no modules, pays 1% for the parser's clamps and dead checks. Debug emit is what `vu run` does before
+the C compiler.
+
+### Verification
+
+- **Same output, six ways.** For every program in tests/targeted, selfhost, modules, memo, net and
+  examples (2,054): the md5 of `check`'s output and exit code, of `check --json`'s, of the release and
+  debug C, and of both builds' messages. The base compiler, the new compiler, the new compiler with
+  `VU_THREADS=1`, with `VU_PARSE=par`, the new seed built with plain `cc` (the par loops in order), and
+  (check and `--json` only) `VU_PARSE=check`: identical, all 2,054. For vuc.vu, vgolint, vlint and
+  vtsc: release C, debug C, `check`, `check --checks` and `check --json --index`, identical the same
+  ways.
+- **Nondeterminism.** The big four's release C, `check` and `check --checks`, 10 times each with the
+  default thread count and `VU_THREADS` 2, 3, 4 and 16 mixed: one md5 each, equal to the base's. The
+  error cases below, 5 more times with `VU_THREADS` 2, 3 and 16.
+- **TSan.** The compiler built with `CC=clang ./vu build --tsan`, run on the big four (check and release
+  emit, default, `VU_PARSE=par`, `VU_THREADS=3`) and on the error cases below: no reports, the same C.
+  TSan was active: a missing suppressions file made it abort before running.
+- **Quiet parses against mutated programs.** Every program above and every module of the big programs,
+  mutated at random (a character or line deleted, duplicated, swapped, truncated, a token or brackets
+  inserted, indentation changed: 9,000 single files checked with `VU_PARSE=check`, 3,000 multi-module
+  programs with one or two mutated files under `VU_PARSE=par`), compared with the base compiler's output
+  and exit code: identical in every case, no panic and no hang. A quarter of them had syntax errors, the
+  rest type errors or none.
+- build.sh reached its fixed point; the seed compiles with `-fbracket-depth=254`.
+- New tests:
+  - 4550: 64 functions over lists of three plain structs (one split, one ruled out by the 4th function,
+    one by the 60th), so `soa_analyze`'s walks run on the pool. Expected values from a Python model.
+  - tests/run_modules.py: nine generated programs of six modules (about 8,000 lines) parsed and
+    resolved on the pool: one that runs, and errors in several files (parse errors in two modules; a
+    lexer error after a parse error; a parse error in the first wave before a bad import in the second;
+    a bad import in main before a module with a parse error, and the other way round; resolution errors
+    in two modules; a resolution error before another file's import error, and the other way round).
+    Each is checked as built, with `VU_PARSE=par` and with `VU_THREADS=1`: the same message, the first
+    a walk in order reports (the base compiler reports the same).

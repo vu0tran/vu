@@ -91,6 +91,81 @@ with open(os.path.join(sub, 'helper.vu'), 'w') as f:
 rc, out, err = run(VU + ['run', os.path.join('proj', 'app.vu')], cwd=work)
 check('modules are found next to the importing file, not the current folder', rc == 0 and out == '2\n', err)
 
+# Modules parsed and resolved on the par pool (load_program's waves, parse_mods, res_mods): five big
+# modules found by main (one wave) and one found by m1 (the next), each a few thousand lines. Errors in
+# several files: the one reported is the first a walk in order (each file parsed when it's found,
+# then each file's imports checked and its names resolved, in order) stops at, whatever thread found
+# what. Each case checked as built (the pool for big waves), with every wave on the pool (VU_PARSE=par)
+# and on one thread (VU_THREADS=1).
+def wave_prog(name, edits=None, main_imports=None):
+    d = os.path.join(work, name)
+    os.makedirs(d)
+    mods = {f'm{k}': k for k in range(1, 6)}
+    mods['w1'] = 6
+    files = {}
+    expect = 0
+    for m, k in mods.items():
+        ls = []
+        if m == 'm1': ls.append('import w1')
+        ls.append('')
+        for i in range(1, 221):
+            ls += [f'fn f{i}(x: Int) -> Int:', f'  var y = x * {i}', '  if y > 1000: y = y % 997', f'  return y + {k}', '']
+        ls.append('fn total() -> Int:')
+        ls.append('  var t = 0')
+        for i in range(1, 221):
+            ls.append(f'  t += f{i}({i + k})')
+            y = (i + k) * i
+            if y > 1000: y = y % 997
+            if m != 'w1': expect += y + k
+        if m == 'm1':
+            ls.append('  t += w1.total()')
+        ls.append('  return t')
+        files[m] = ls
+    w = sum(((i + 6) * i % 997 if (i + 6) * i > 1000 else (i + 6) * i) + 6 for i in range(1, 221))
+    expect += w
+    imps = main_imports or [f'm{k}' for k in range(1, 6)]
+    files['main'] = [f'import {m}' for m in imps] + ['', 'fn main():', '  var t = 0'] + [f'  t += {m}.total()' for m in imps if m in mods] + ['  print("{t}")']
+    for (m, line, text) in (edits or []):
+        if line == 0: files[m].insert(0, text)
+        else: files[m][line - 1] = text
+    for m, ls in files.items():
+        with open(os.path.join(d, m + '.vu'), 'w') as f:
+            f.write('\n'.join(ls) + '\n')
+    return d, expect
+
+def wave_case(title, want, edits=None, main_imports=None):
+    d, expect = wave_prog(f'wave{len(os.listdir(work))}', edits, main_imports)
+    outs = []
+    for env in [{}, {'VU_PARSE': 'par'}, {'VU_THREADS': '1'}]:
+        if want is None:
+            rc, out, err = run(VU + ['run', 'main.vu'], cwd=d, env=env)
+            outs.append((rc, out, err))
+        else:
+            rc, out, err = run(VU + ['check', 'main.vu'], cwd=d, env=env)
+            outs.append((rc, out, err))
+    if want is None:
+        check(title, all(o == (0, f'{expect}\n', '') for o in outs), str(outs)[:500])
+    else:
+        check(title, all(o == outs[0] for o in outs) and outs[0][0] == 1 and want in outs[0][2], str(outs)[:500])
+
+wave_case('big modules on the pool: the program runs as in order', None)
+wave_case('parse errors in two modules: the first found is reported', 'm2.vu:700: error:',
+          [('m2', 700, '  return y +'), ('m4', 30, '  return y +')])
+wave_case('a lexer error in a later module, a parse error in an earlier one', 'm2.vu:800: error:',
+          [('m3', 50, '\tvar y = 1'), ('m2', 800, 'fn ()')])
+wave_case('a parse error in the first wave before a bad import in the second', 'm4.vu:10: error:',
+          [('m4', 10, '  return y +'), ('m1', 0, 'import nothere_mod')])
+wave_case('a bad import in main before a module with a parse error', "main.vu:3: error: module 'nothere_mod'",
+          [('m3', 10, '  return y +')], ['m1', 'm2', 'nothere_mod', 'm3', 'm4', 'm5'])
+wave_case('a parse error in a module before a bad import in main', 'm2.vu:13: error:',
+          [('m2', 13, '  var y = x *')], ['m1', 'm2', 'nothere_mod', 'm3', 'm4', 'm5'])
+wave_case("names resolved on the pool: two modules' errors, the first file's reported", "m2.vu:604: error: module 'm1' isn't imported",
+          [('m3', 504, '  return m1.f1(y)'), ('m2', 604, '  return m1.f2(y)')])
+wave_case("a resolution error before a later file's import error", "m2.vu:604: error: module 'm1' isn't imported",
+          [('m4', 0, 'from m1 import nothere'), ('m2', 604, '  return m1.f2(y)')])
+wave_case("an import error before a later file's resolution error", "m2.vu:1: error: module 'm1' has no 'nothere'",
+          [('m2', 0, 'from m1 import nothere'), ('m4', 604, '  return m1.f2(y)')])
+
 # The module limit: the file index lives in the top bits of a 32-bit location, so 127 modules at most.
 for n, ok in [(127, True), (128, False)]:
     big = os.path.join(work, f'many{n}')

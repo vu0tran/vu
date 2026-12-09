@@ -45,23 +45,31 @@ type Soa:
   cname: {Str: Str}       # P -> its cold struct (P_cold)
   cpart: {Str: Str}       # P -> the list struct's field holding the cold part (soa_cold)
   fns: {Str: Bool}        # the program's functions, structs, variants: callees a [P] may go to
-  touch: {Str: Int}       # while measuring a loop: "P|field" -> 1
   cost_aos: {Str: Int}    # P -> what its loops cost as one list
   loops: {Str: [Str]}     # P -> each loop's weight and fields: "w|f1,f2"
-  par: Int = 0            # inside a par loop's body
   nid: Int = 0            # ids for the nodes the rewrite makes (negative, below the checker's own)
   nt: Int = 0             # temporaries made (soa__t<n>, soa__i<n>)
-  xvars: {Str: Str} = {}  # while measuring: a for loop's variable over a [P] -> P
   mode: Str = ""          # VU_SOA: "full" or "hotcold" forces that layout where the rewrite is possible
-  pvars: {Str: Str} = {}  # in the function being checked: a variable whose type has [P] in it -> P
-  okid: {Int: Bool} = {}
   subp: {Str: Str} = {}   # while rewriting a for loop's body: its variable -> P, when only x.f is used
   subb: {Str: Node} = {}  # ... -> the list it goes through
   subi: {Str: Str} = {}   # ... -> the index variable
-  pctr: Str = ""          # the counter of the par loop being checked
-  pw: [Str] = []          # the split lists its body writes elements of
   generic: {Str: Bool} = {} # the generic functions' names
   parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
+
+# A function's walk (soa_check), on its own: the candidates it rules out (marks), and its state.
+# (soa_of, on the walk, reads Soa.bad as it was before the functions were walked: a mark rules out only
+# the candidate whose [P] the node has, so the candidates every function's walk rules out together are
+# the same whether or not a walk sees the marks of those before it, and each walk can run on its own)
+type SoaW:
+  marks: {Str: Bool} = {}
+  okid: {Int: Bool} = {}  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
+  par: Int = 0            # inside a par loop's body
+  pctr: Str = ""          # the counter of the par loop being checked
+  pw: [Str] = []          # the split lists its body writes elements of
+  pvars: {Str: Str} = {}  # a variable whose type has [P] in it -> P
+
+fn soa_wmark(var w: SoaW, p: Str):
+  if p != "": w.marks[p] = true
 
 # Every file's items take part: load_program has already given every name and type its full name
 # (geo__P, [geo__P]) wherever it's written, so the rewrite sees one program.
@@ -199,7 +207,7 @@ fn soa_any(items: [Node]) -> Bool:
   return false
 
 fn soa_new() -> Soa:
-  return Soa([], {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+  return Soa([], {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
 
 # Which candidates are split, and how; whether any is.
 fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str]) -> Bool:
@@ -252,23 +260,41 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
     for p in soa_mentions(s, t): soa_mark(&s, p)
   # (once every candidate is ruled out, the answer is no: marks are never taken back)
   if soa_all_bad(s): return false
-  for it in items:
+  var fis: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
     if not soa_main_item(it):
       soa_foreign(&s, it)
       continue
     if it.k == "fn" and (it.op == "extern" or it.op == "export"): soa_bad_types(&s, it)
     elif it.k == "impl" or it.k == "interface" or it.k == "iface" or it.k == "extern" or it.k == "const": soa_bad_types(&s, it)
     elif it.k == "type" or it.k == "enum": soa_fields_ok(&s, it)
-    if it.k == "fn":
-      if soa_all_bad(s): return false
-      s.pvars = {}
-      soa_pvars(&s, it)
-      soa_check(&s, it, "", blank_node())
+    if it.k == "fn": fis.push(ii)
+  if soa_all_bad(s): return false
+  # each function's walk (soa_fn_marks), on the par pool for PAR_MIN functions or more
+  var ms: [[Str]] = []
+  for i in 0..fis.len: ms.push([])
+  if fis.len < PAR_MIN:
+    for i in 0..fis.len: ms[i] = soa_fn_marks(s, items[fis[i]])
+  else:
+    par for i in 0..fis.len:
+      ms[i] = soa_fn_marks(s, items[fis[i]])
+  for i in 0..fis.len:
+    for p in ms[i]: soa_mark(&s, p)
   if soa_all_bad(s): return false
   soa_choose(&s, items)
   for p in s.cands:
     if not (p in s.bad): return true
   return false
+
+fn soa_fn_marks(s: Soa, it: Node) -> [Str]:
+  var w = SoaW()
+  soa_pvars(s, &w, it)
+  soa_check(s, &w, it, "", blank_node())
+  var out: [Str] = []
+  for p in s.cands:
+    if p in w.marks: out.push(p + "")
+  return out
 
 fn soa_all_bad(s: Soa) -> Bool:
   for p in s.cands:
@@ -322,35 +348,35 @@ fn soa_fields_ok(var s: Soa, it: Node):
 # The variables a function declares whose type has a [P] in it (parameters, typed lets, lets of such a
 # value, loop variables over a list of them): any use of one that the first pass didn't type (code
 # it generated another way) rules P out, as the rewrite would miss it.
-fn soa_pvars(var s: Soa, n: Node):
+fn soa_pvars(s: Soa, var w: SoaW, n: Node):
   if n.k == "if" and n.op == "parmap":
-    soa_pvars(&s, n.kids[1])
+    soa_pvars(s, &w, n.kids[1])
     return
   if n.k == "param" or n.k == "let":
     var t = n.ty + ""
     if n.k == "let" and t == "" and n.kids.len > 0: t = s.ety.get(n.kids[0].id, "")
-    for q in soa_mentions(s, t): s.pvars[n.name] = q + ""
+    for q in soa_mentions(s, t): w.pvars[n.name] = q + ""
   if n.k == "each" and n.kids.len > 0:
     let en = n.name2 if n.name2 != "" else n.name
-    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): s.pvars[en] = q + ""
-  for k in n.kids: soa_pvars(&s, k)
+    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): w.pvars[en] = q + ""
+  for k in n.kids: soa_pvars(s, &w, k)
 
-fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
+fn soa_check(s: Soa, var w: SoaW, n: Node, ctx: Str, up: Node):
   # (a parallel map, parmap_wrap in c1_front.vu: judged by its loop as written, which the first pass
   # typed whichever form it compiled; soa_stmt keeps the parallel form only where the rewrite leaves
   # that loop as it is)
   if n.k == "if" and n.op == "parmap":
-    soa_check(&s, n.kids[1], "if", n)
+    soa_check(s, &w, n.kids[1], "if", n)
     return
-  if n.k == "name" and n.name in s.pvars and not (n.id in s.ety): soa_mark(&s, s.pvars[n.name] + "")
+  if n.k == "name" and n.name in w.pvars and not (n.id in s.ety): soa_wmark(&w, w.pvars[n.name] + "")
   # a generic function made a value at a type with [P] in it (its instance isn't one of the copies)
   if n.k == "name" and n.name in s.generic and ctx != "callee":
-    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_mark(&s, q)
+    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_wmark(&w, q)
   let p = soa_of(s, n)
-  if p != "" and not soa_ok_in(s, n, ctx, up): soa_mark(&s, p)
+  if p != "" and not soa_ok_in(s, w, n, ctx, up): soa_wmark(&w, p)
   # a list literal making a [P] with elements, or [v] * n
-  if p != "" and n.k == "list" and n.kids.len > 0: soa_mark(&s, p)
-  if n.k == "bin" and p != "": soa_mark(&s, p)
+  if p != "" and n.k == "list" and n.kids.len > 0: soa_wmark(&w, p)
+  if n.k == "bin" and p != "": soa_wmark(&w, p)
   if n.k == "index":
     let q = soa_of(s, n.kids[0])
     if q != "":
@@ -358,50 +384,50 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
       var gather = true
       if ctx == "field" and soa_is_field(s, q, up.name): gather = false
       if ctx == "store": gather = false
-      if ctx == "ref" or ctx == "field": soa_mark(&s, q)   # (&ps[i], or a method called on an element)
-      if not soa_simple(n.kids[0]) or not soa_simple(n.kids[1]): soa_mark(&s, q)
+      if ctx == "ref" or ctx == "field": soa_wmark(&w, q)   # (&ps[i], or a method called on an element)
+      if not soa_simple(n.kids[0]) or not soa_simple(n.kids[1]): soa_wmark(&w, q)
       # in a par loop: e a variable indexed by the loop's counter (each part is then swapped out
       # into a variable of its own for the loop, which rule 6 lets each iteration own an element of)
       # (a list the body only reads is an outside value, read at any index)
-      if s.par > 0 and (n.kids[0].k != "name" or has_str(s.pw, n.kids[0].name)) and (n.kids[0].k != "name" or n.kids[1].k != "name" or n.kids[1].name != s.pctr): soa_mark(&s, q)
-      if gather and ctx == "field": soa_mark(&s, q)
+      if w.par > 0 and (n.kids[0].k != "name" or has_str(w.pw, n.kids[0].name)) and (n.kids[0].k != "name" or n.kids[1].k != "name" or n.kids[1].name != w.pctr): soa_wmark(&w, q)
+      if gather and ctx == "field": soa_wmark(&w, q)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "" and (n.flag or not soa_simple(n.kids[0])): soa_mark(&s, q)
+    if q != "" and (n.flag or not soa_simple(n.kids[0])): soa_wmark(&w, q)
   if n.k == "exprstmt" and n.kids[0].k == "call" and n.kids[0].kids[0].k == "field":
     # e.push(v), e.pop(), e.reserve(n), e.truncate(n) as statements: made per part
     let c = n.kids[0]
     let r = c.kids[0].kids[0]
     let q = soa_of(s, r)
     if q != "" and soa_list_method(c.kids[0].name) == 1:
-      s.okid[r.id] = true
-      if not soa_simple(r): soa_mark(&s, q)
+      w.okid[r.id] = true
+      if not soa_simple(r): soa_wmark(&w, q)
       for i in 1..c.kids.len:
-        if c.kids[i].name != "": soa_mark(&s, q)
+        if c.kids[i].name != "": soa_wmark(&w, q)
   if n.k == "call":
     let f = n.kids[0]
     if f.k == "field":
       let q = soa_of(s, f.kids[0])
-      if q != "" and soa_list_method(f.name) == 2: soa_mark(&s, q)
+      if q != "" and soa_list_method(f.name) == 2: soa_wmark(&w, q)
     if f.k == "name" and not (f.name in s.fns) and not s.ety.get(f.id, "").startswith("<") and f.name != "swap" and f.name != "share":
       # a built-in function given a value with [P] in its type reads what's in it
       for i in 1..n.kids.len:
         if n.kids[i].kids.len > 0:
-          for q in soa_mentions(s, s.ety.get(n.kids[i].kids[0].id, "")): soa_mark(&s, q)
+          for q in soa_mentions(s, s.ety.get(n.kids[i].kids[0].id, "")): soa_wmark(&w, q)
   var saved_ctr = ""
   var saved_pw: [Str] = []
   if n.k == "range" and n.is_par:
-    s.par += 1
-    saved_ctr = s.pctr + ""
-    s.pctr = n.name + ""
-    saved_pw = copy_strs(s.pw)
-    var w: [Str] = []
-    soa_par_written(s, n.kids[n.kids.len - 1], &w)
-    s.pw = w
+    w.par += 1
+    saved_ctr = w.pctr + ""
+    w.pctr = n.name + ""
+    saved_pw = copy_strs(w.pw)
+    var pw: [Str] = []
+    soa_par_written(s, n.kids[n.kids.len - 1], &pw)
+    w.pw = pw
   # (the first kid's context worked out once; the others' is n.k)
   for i in 0..n.kids.len:
     if i > 0:
-      soa_check(&s, n.kids[i], n.k, n)
+      soa_check(s, &w, n.kids[i], n.k, n)
       continue
     var kc = n.k + ""
     if n.k == "index": kc = "base"
@@ -409,19 +435,19 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
     if n.k == "assign" and n.op == "=" and n.kids[0].k == "index": kc = "store"
     if n.k == "call": kc = "callee"
     if n.k == "each": kc = "iter"
-    soa_check(&s, n.kids[i], kc, n)
+    soa_check(s, &w, n.kids[i], kc, n)
   if n.k == "range" and n.is_par:
-    s.par -= 1
-    s.pctr = saved_ctr
-    s.pw = saved_pw
+    w.par -= 1
+    w.pctr = saved_ctr
+    w.pw = saved_pw
 
 fn soa_is_field_of(s: Soa, f: Node) -> Bool:
   let q = soa_of(s, f.kids[0].kids[0])
   return q != "" and soa_is_field(s, q, f.name)
 
 # Whether a [P] value n may stand where it is (ctx: the kind of node holding it, up: that node).
-fn soa_ok_in(s: Soa, n: Node, ctx: Str, up: Node) -> Bool:
-  if n.id in s.okid: return true
+fn soa_ok_in(s: Soa, w: SoaW, n: Node, ctx: Str, up: Node) -> Bool:
+  if n.id in w.okid: return true
   if ctx == "base": return true                                  # e[i] (checked at the index)
   if ctx == "iter": return soa_simple(n)                         # for x in e
   if ctx == "field": return up.name == "len" or soa_list_method(up.name) == 0   # e.len, user methods
@@ -440,8 +466,23 @@ fn soa_list_method(m: Str) -> Int:
 
 fn soa_choose(var s: Soa, items: [Node]):
   s.loops = {}
-  for it in items:
-    if it.k == "fn" and soa_main_item(it): soa_loops(&s, it, 0)
+  # each function's loops (soa_fn_loops), on the par pool for PAR_MIN functions or more, then their
+  # entries in order
+  var fis: [Int] = []
+  for ii in 0..items.len:
+    if items[ii].k == "fn" and soa_main_item(items[ii]): fis.push(ii)
+  var rs: [SoaL] = []
+  for i in 0..fis.len: rs.push(SoaL())
+  if fis.len < PAR_MIN:
+    for i in 0..fis.len: rs[i] = soa_fn_loops(s, items[fis[i]])
+  else:
+    par for i in 0..fis.len:
+      rs[i] = soa_fn_loops(s, items[fis[i]])
+  for i in 0..fis.len:
+    for j in 0..rs[i].ps.len:
+      let p = rs[i].ps[j]
+      if not (p in s.loops): s.loops[p] = []
+      s.loops[p].push(rs[i].ls[j] + "")
   for p in copy_strs(s.cands):
     if p in s.bad: continue
     let fs = copy_strs(s.flds[p])
@@ -543,71 +584,82 @@ fn soa_branchy(n: Node) -> Int:
 
 # Each loop's weight and the fields of each P it reads per element (a loop that pushes to a [P], as
 # one filling it, isn't counted).
-fn soa_loops(var s: Soa, n: Node, depth: Int):
+# A function's loops measured (soa_choose), on its own: each loop's entry for s.loops, in order, with
+# its candidate (ps[i] gets ls[i]), and the walk's state.
+type SoaL:
+  ps: [Str] = []
+  ls: [Str] = []
+  touch: {Str: Int} = {}   # while measuring a loop: "P|field" -> 1
+  xvars: {Str: Str} = {}   # while measuring: a for loop's variable over a [P] -> P
+
+fn soa_fn_loops(s: Soa, it: Node) -> SoaL:
+  var w = SoaL()
+  soa_loops(s, &w, it, 0)
+  return w
+
+fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
   if n.k == "if" and n.op == "parmap":
-    soa_loops(&s, n.kids[1], depth)
+    soa_loops(s, &w, n.kids[1], depth)
     return
   var d = depth
   if n.k == "range" or n.k == "each" or n.k == "while":
-    s.touch = {}
-    s.xvars = {}
+    w.touch = {}
+    w.xvars = {}
     var pushes = false
     if n.k == "each":
       let q = soa_of(s, n.kids[0])
-      if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
-    for k in n.kids: soa_touch(&s, k, &pushes)
+      if q != "": w.xvars[(n.name2 if n.name2 != "" else n.name)] = q
+    for k in n.kids: soa_touch(s, &w, k, &pushes)
     if not pushes:
-      var w = 1
-      for i in 0..depth: w *= 4
+      var wt = 1
+      for i in 0..depth: wt *= 4
       var br = ""
       if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|b"
       if n.k == "range" and n.is_par: br = "|p"
-      # (the candidates the loop touched, from s.touch's keys "P|f", in s.cands' order)
+      # (the candidates the loop touched, from w.touch's keys "P|f", in s.cands' order)
       var tp: {Str: Bool} = {}
-      for key, _ in s.touch: tp[key[0..find_byte(key, '|', 0)]] = true
+      for key, _ in w.touch: tp[key[0..find_byte(key, '|', 0)]] = true
       for p in copy_strs(s.cands):
         if not (p in tp): continue
         var used: [Str] = []
         for f in copy_strs(s.flds[p]):
-          if (p + "|" + f) in s.touch: used.push(f + "")
+          if (p + "|" + f) in w.touch: used.push(f + "")
         if used.len > 0:
-          var l: [Str] = []
-          if p in s.loops: l = copy_strs(s.loops[p])
-          l.push("{w}|" + ",".join(used) + br)
-          s.loops[p] = l
+          w.ps.push(p + "")
+          w.ls.push("{wt}|" + ",".join(used) + br)
     d += 1
-  for k in n.kids: soa_loops(&s, k, d)
+  for k in n.kids: soa_loops(s, &w, k, d)
 
-fn soa_all_fields(var s: Soa, p: Str):
-  for f in copy_strs(s.flds[p]): s.touch[p + "|" + f] = 1
+fn soa_all_fields(s: Soa, var w: SoaL, p: Str):
+  for f in copy_strs(s.flds[p]): w.touch[p + "|" + f] = 1
 
-fn soa_touch(var s: Soa, n: Node, var pushes: Bool):
+fn soa_touch(s: Soa, var w: SoaL, n: Node, var pushes: Bool):
   if n.k == "if" and n.op == "parmap":
-    soa_touch(&s, n.kids[1], &pushes)
+    soa_touch(s, &w, n.kids[1], &pushes)
     return
   if n.k == "return": return   # (runs once, not on every pass)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
+    if q != "": w.xvars[(n.name2 if n.name2 != "" else n.name)] = q
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index":
     let q = soa_of(s, n.kids[0].kids[0])
     if q != "" and soa_is_field(s, q, n.name):
-      s.touch[q + "|" + n.name] = 1
-      soa_touch(&s, n.kids[0].kids[1], &pushes)
+      w.touch[q + "|" + n.name] = 1
+      soa_touch(s, &w, n.kids[0].kids[1], &pushes)
       return
-  if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in s.xvars:
-    let q = s.xvars[n.kids[0].name] + ""
+  if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in w.xvars:
+    let q = w.xvars[n.kids[0].name] + ""
     if soa_is_field(s, q, n.name):
-      s.touch[q + "|" + n.name] = 1
+      w.touch[q + "|" + n.name] = 1
       return
   if n.k == "index":
     let q = soa_of(s, n.kids[0])
-    if q != "": soa_all_fields(&s, q)
-  if n.k == "name" and n.name in s.xvars:
-    let q = s.xvars[n.name] + ""
-    soa_all_fields(&s, q)
+    if q != "": soa_all_fields(s, &w, q)
+  if n.k == "name" and n.name in w.xvars:
+    let q = w.xvars[n.name] + ""
+    soa_all_fields(s, &w, q)
   if n.k == "call" and n.kids[0].k == "field" and n.kids[0].name == "push" and soa_of(s, n.kids[0].kids[0]) != "": pushes = true
-  for k in n.kids: soa_touch(&s, k, &pushes)
+  for k in n.kids: soa_touch(s, &w, k, &pushes)
 
 # ---- the rewrite
 

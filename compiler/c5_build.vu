@@ -3561,6 +3561,9 @@ type Res:
   # (only read to tell a local from a module's name) aren't kept
   plain: Bool = false
   live: {Str: Int} = {}   # each name in scopes: in how many of them (one lookup for res_local)
+  # (quiet, on the par pool: an error isn't reported but sets bad, and resolution goes on: res_mods)
+  quiet: Bool = false
+  bad: Bool = false
 
 fn res_local(r: Res, name: Str) -> Bool:
   return name in r.live
@@ -3583,7 +3586,7 @@ fn is_builtin_type_name(n: Str) -> Bool:
   return n == "Int" or n == "Float" or n == "Bool" or n == "Byte" or n == "Str" or n == "Fs" or n == "Net" or n == "Os" or n == "Ffi" or n == "Conn" or n == "Listener" or n == "Chan"
 
 # The names in a type (a string like {Str: [geo.Point]}) renamed for this file.
-fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
+fn res_ty(var r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
   if t == "" or t[0] == '~': return t
   # (in a plain file every name stands for itself: only a module's name, before a dot, is looked at)
   if r.plain and find_byte(t, '.', 0) < 0: return t
@@ -3602,9 +3605,17 @@ fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
     if dot >= 0:
       let mod = n[0..dot]
       let nm = n[dot + 1..n.len]
-      if not (mod in r.alias): report(ctx, line, "unknown module '" + mod + "' (write 'import " + mod + "' at the top of the file)")
+      if not (mod in r.alias):
+        if not r.quiet: report(ctx, line, "unknown module '" + mod + "' (write 'import " + mod + "' at the top of the file)")
+        r.bad = true
+        out += n
+        continue
       let mi = r.alias[mod]
-      if not (nm in all_own[mi]): report(ctx, line, "module '" + mod + "' has no '" + nm + "'")
+      if not (nm in all_own[mi]):
+        if not r.quiet: report(ctx, line, "module '" + mod + "' has no '" + nm + "'")
+        r.bad = true
+        out += n
+        continue
       out += all_own[mi][nm]
     elif is_builtin_type_name(n) or n in r.tps: out += n
     else:
@@ -3615,7 +3626,9 @@ fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
 
 fn res_declare(var r: Res, ctx: Ctx, name: Str, line: Int):
   if r.plain: return
-  if name in r.alias: report(ctx, line, "'" + name + "' is the name of an imported module; use a different name")
+  if name in r.alias:
+    if not r.quiet: report(ctx, line, "'" + name + "' is the name of an imported module; use a different name")
+    r.bad = true
   if not (name in r.scopes[r.scopes.len - 1]): r.live[name] = r.live.get(name, 0) + 1
   r.scopes[r.scopes.len - 1][name] = true
 
@@ -3627,7 +3640,7 @@ fn res_block(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var b: Node):
 fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
   let k = st.k
   if k == "let":
-    st.ty = res_ty(r, all_own, ctx, st.ty, st.line)
+    st.ty = res_ty(&r, all_own, ctx, st.ty, st.line)
     res_expr(&r, all_own, ctx, &st.kids[0])
     res_declare(&r, ctx, st.name, st.line)
   elif k == "exprstmt" or k == "return" or k == "fail" or k == "spawn":
@@ -3691,12 +3704,12 @@ fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
       if not res_local(r, e.name): e.name = r.frm[e.name] + ""
     return
   if e.k == "typearg":
-    e.ty = res_ty(r, all_own, ctx, e.ty, e.line)
+    e.ty = res_ty(&r, all_own, ctx, e.ty, e.line)
     return
   if e.k == "lambda":
     for pi in 0..e.kids[0].kids.len:
-      e.kids[0].kids[pi].ty = res_ty(r, all_own, ctx, e.kids[0].kids[pi].ty, e.kids[0].kids[pi].line)
-    e.ret = res_ty(r, all_own, ctx, e.ret, e.line)
+      e.kids[0].kids[pi].ty = res_ty(&r, all_own, ctx, e.kids[0].kids[pi].ty, e.kids[0].kids[pi].line)
+    e.ret = res_ty(&r, all_own, ctx, e.ret, e.line)
     for pi in 0..e.kids[0].kids.len:
       if e.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &e.kids[0].kids[pi].kids[0])
     r.scopes.push({})
@@ -3711,21 +3724,25 @@ fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
   if e.k == "field" and e.kids[0].k == "name" and e.kids[0].name in r.alias and not res_local(r, e.kids[0].name):
     let base = e.kids[0].name + ""
     let mi = r.alias[base]
-    if not (e.name in all_own[mi]): report(ctx, e.line, "module '" + base + "' has no '" + e.name + "'")
+    if not (e.name in all_own[mi]):
+      if not r.quiet: report(ctx, e.line, "module '" + base + "' has no '" + e.name + "'")
+      r.bad = true
+      return
     e.k = "name"
     e.name = all_own[mi][e.name] + ""
     e.kids = []
     return
   if e.k == "field" and e.kids[0].k == "name" and e.kids[0].name in r.modules and not res_local(r, e.kids[0].name) and res_key(r, e.kids[0].name) == "":
-    report(ctx, e.line, "module '" + e.kids[0].name + "' isn't imported in this file; add 'import " + e.kids[0].name + "' at the top")
+    if not r.quiet: report(ctx, e.line, "module '" + e.kids[0].name + "' isn't imported in this file; add 'import " + e.kids[0].name + "' at the top")
+    r.bad = true
   for i in 0..e.kids.len: res_expr(&r, all_own, ctx, &e.kids[i])
 
 # A function's types and body (an interface's signatures have no body; nor do extern functions).
 fn res_fn(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var f: Node):
   for pi in 0..f.kids[0].kids.len:
-    f.kids[0].kids[pi].ty = res_ty(r, all_own, ctx, f.kids[0].kids[pi].ty, f.kids[0].kids[pi].line)
-  f.ret = res_ty(r, all_own, ctx, f.ret, f.line)
-  if f.name2 != "": f.name2 = res_ty(r, all_own, ctx, f.name2, f.line)
+    f.kids[0].kids[pi].ty = res_ty(&r, all_own, ctx, f.kids[0].kids[pi].ty, f.kids[0].kids[pi].line)
+  f.ret = res_ty(&r, all_own, ctx, f.ret, f.line)
+  if f.name2 != "": f.name2 = res_ty(&r, all_own, ctx, f.name2, f.line)
   # (parameters' defaults: constants, named where the function is written)
   for pi in 0..f.kids[0].kids.len:
     if f.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &f.kids[0].kids[pi].kids[0])
@@ -3738,12 +3755,12 @@ fn res_fn(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var f: Node):
   r.live = {}
 
 # The bounds on an item's type parameters ("T=Shape;U=geo.Show"), with the interfaces renamed.
-fn res_bounds(r: Res, all_own: [{Str: Str}], ctx: Ctx, bounds: Str, line: Int) -> Str:
+fn res_bounds(var r: Res, all_own: [{Str: Str}], ctx: Ctx, bounds: Str, line: Int) -> Str:
   if bounds == "": return ""
   var out: [Str] = []
   for part in bounds.split(";"):
     let eq = find_byte(part, '=', 0)
-    out.push(part[0..eq + 1] + res_ty(r, all_own, ctx, part[eq + 1..part.len], line))
+    out.push(part[0..eq + 1] + res_ty(&r, all_own, ctx, part[eq + 1..part.len], line))
   return join(out, ";")
 
 fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
@@ -3753,7 +3770,7 @@ fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
     for tp in its[ii].names:
       if k == "fn" or k == "type" or k == "enum": r.tps[tp] = true
     if (k == "fn" or k == "type" or k == "enum") and its[ii].names.len > 0:
-      its[ii].ty = res_bounds(r, all_own, ctx, its[ii].ty, its[ii].line)
+      its[ii].ty = res_bounds(&r, all_own, ctx, its[ii].ty, its[ii].line)
     if k == "fn":
       res_fn(&r, all_own, ctx, &its[ii])
     elif k == "iface":
@@ -3761,21 +3778,21 @@ fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
       for tp in its[ii].names: r.tps[tp] = true
       for fi in 0..its[ii].kids.len: res_fn(&r, all_own, ctx, &its[ii].kids[fi])
     elif k == "impl":
-      its[ii].name = res_ty(r, all_own, ctx, its[ii].name, its[ii].line)
-      its[ii].ty = res_ty(r, all_own, ctx, its[ii].ty, its[ii].line)
+      its[ii].name = res_ty(&r, all_own, ctx, its[ii].name, its[ii].line)
+      its[ii].ty = res_ty(&r, all_own, ctx, its[ii].ty, its[ii].line)
       for fi in 0..its[ii].kids.len:
         r.tps = {}
         res_fn(&r, all_own, ctx, &its[ii].kids[fi])
     elif k == "type":
       for fi in 0..its[ii].kids.len:
-        its[ii].kids[fi].ty = res_ty(r, all_own, ctx, its[ii].kids[fi].ty, its[ii].kids[fi].line)
+        its[ii].kids[fi].ty = res_ty(&r, all_own, ctx, its[ii].kids[fi].ty, its[ii].kids[fi].line)
         if its[ii].kids[fi].kids.len > 0: res_expr(&r, all_own, ctx, &its[ii].kids[fi].kids[0])
     elif k == "enum":
       for vi in 0..its[ii].kids.len:
         for fi in 0..its[ii].kids[vi].kids.len:
-          its[ii].kids[vi].kids[fi].ty = res_ty(r, all_own, ctx, its[ii].kids[vi].kids[fi].ty, its[ii].kids[vi].kids[fi].line)
+          its[ii].kids[vi].kids[fi].ty = res_ty(&r, all_own, ctx, its[ii].kids[vi].kids[fi].ty, its[ii].kids[vi].kids[fi].line)
     elif k == "const":
-      if its[ii].ty != "": its[ii].ty = res_ty(r, all_own, ctx, its[ii].ty, its[ii].line)
+      if its[ii].ty != "": its[ii].ty = res_ty(&r, all_own, ctx, its[ii].ty, its[ii].line)
       res_expr(&r, all_own, ctx, &its[ii].kids[0])
 
 # ============================================================================ defaults and named arguments
@@ -4085,13 +4102,22 @@ fn norm_path(p: Str) -> Str:
   if body == "": return "."
   return body
 
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}) -> [Node]:
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
   var prefix_of: {Str: Str} = {}  # a module name -> the path of the module that has it
   var imp_map: [{Str: Int}] = [{}]   # each file: the modules its imports name
   var owners = [-1]                  # each file: the package it's in (-1 the program, -2 std)
+  if pmode == 2:
+    # (VU_PARSE=check: the main file's quiet parse, thrown away; if it found an error, the parse in
+    # order reports it, and the process stops before the panic)
+    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true)
+    if q.dead:
+      let qt = lex(ctx, src, 0, 0)
+      var qp = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), qt, 0, 0, 0, plain)
+      let qi = parse_program(&qp)
+      panic("vuc: a quiet parse of " + ctx.path + " found an error the parse in order didn't ({qi.len} items)")
   let toks = lex(ctx, src, 0, 0)
   var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
   items.push(parse_program(&p0))
@@ -4114,78 +4140,116 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
     mi[0].v = "(library)"   # (not in vu check --index)
     move_nodes(&mi, &items[0])
   let main_name = stem_of(ctx.path)
+  # The modules, found a wave at a time: the imports of the files parsed so far are followed in order
+  # (new files read, numbered and checked as they're found), then the new files are lexed and parsed,
+  # on the par pool when there's enough of them (parse_mods). The first error is the one a walk in
+  # order (each file parsed as soon as it's found) would report: the walk stops at its first error
+  # (derr), the files found before it are parsed, a parse error among them is reported first (in the
+  # files' order: parse_mods), and then the walk's.
   var fi = 0
+  var pend_path: [Str] = []
+  var pend_src: [Str] = []
   while fi < items.len:
-    for ii in 0..items[fi].len:
-      if items[fi][ii].k != "import" or items[fi][ii].name in imp_map[fi]: continue
-      let iname = items[fi][ii].name + ""
-      let iline = items[fi][ii].line
-      let c0 = iname[0]
-      if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')): report(files[fi], iline, "a module's name starts with a letter, so '" + iname + "' can't be imported")
-      if iname == main_name and owners[fi] == -1: report(files[fi], iline, "'" + iname + "' is the main file, which other files can't import")
-      # next to the importing file; else one of its packages (vu.pkg); else the standard library
-      let d = dir_of(files[fi].path)
-      var mpath = iname + ".vu"
-      if d != "": mpath = join_path(d, iname + ".vu")
-      var mowner = owners[fi]
-      if not fs.exists(mpath):
-        var pi = -1
-        if owners[fi] == -1 and iname in main_deps: pi = main_deps[iname]
-        if owners[fi] >= 0 and iname in pkgs[owners[fi]].deps: pi = pkgs[owners[fi]].deps[iname]
-        if pi >= 0:
-          # the package's file is named after it (pg.vu in .../pg), or after the name it's imported as
-          mpath = join_path(pkgs[pi].dir, pkgs[pi].name + ".vu")
-          if not fs.exists(mpath) and iname != pkgs[pi].name: mpath = join_path(pkgs[pi].dir, iname + ".vu")
-          mowner = pi
-          if not fs.exists(mpath):
-            var names = pkgs[pi].name + ".vu"
-            if iname != pkgs[pi].name: names += " or " + iname + ".vu"
-            report(files[fi], iline, "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top")
-        else:
-          let spath = join_path(stdd, iname + ".vu")
-          if fs.exists(spath):
-            mpath = spath
-            mowner = -2
+    var derr_f = -1
+    var derr_line = 0
+    var derr_msg = ""
+    while fi < items.len and derr_f < 0:
+      for ii in 0..items[fi].len:
+        if items[fi][ii].k != "import" or items[fi][ii].name in imp_map[fi]: continue
+        let iname = items[fi][ii].name + ""
+        let iline = items[fi][ii].line
+        derr_line = iline
+        let c0 = iname[0]
+        if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')):
+          derr_msg = "a module's name starts with a letter, so '" + iname + "' can't be imported"
+          break
+        if iname == main_name and owners[fi] == -1:
+          derr_msg = "'" + iname + "' is the main file, which other files can't import"
+          break
+        # next to the importing file; else one of its packages (vu.pkg); else the standard library
+        let d = dir_of(files[fi].path)
+        var mpath = iname + ".vu"
+        if d != "": mpath = join_path(d, iname + ".vu")
+        var mowner = owners[fi]
+        if not fs.exists(mpath):
+          var pi = -1
+          if owners[fi] == -1 and iname in main_deps: pi = main_deps[iname]
+          if owners[fi] >= 0 and iname in pkgs[owners[fi]].deps: pi = pkgs[owners[fi]].deps[iname]
+          if pi >= 0:
+            # the package's file is named after it (pg.vu in .../pg), or after the name it's imported as
+            mpath = join_path(pkgs[pi].dir, pkgs[pi].name + ".vu")
+            if not fs.exists(mpath) and iname != pkgs[pi].name: mpath = join_path(pkgs[pi].dir, iname + ".vu")
+            mowner = pi
+            if not fs.exists(mpath):
+              var names = pkgs[pi].name + ".vu"
+              if iname != pkgs[pi].name: names += " or " + iname + ".vu"
+              derr_msg = "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top"
+              break
           else:
-            match fs.read(mpath):
-              ok(t): report(files[fi], iline, "module '" + iname + "' can't be read")
-              err(e): report(files[fi], iline, "module '" + iname + "': " + e)
-      if mpath in index:
-        imp_map[fi][iname] = index[mpath]
-        continue
-      if iname in prefix_of and prefix_of[iname] != mpath:
-        report(files[fi], iline, "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)")
-      let k = files.len
-      if k > 127: report(files[fi], iline, "a program can have at most 127 modules")
-      var msrc = ""
-      match fs.read(mpath):
-        ok(text): msrc = text
-        err(e): report(files[fi], iline, "module '" + iname + "': " + e)
-      let bad = utf8_error(msrc)
-      if bad >= 0:
-        var bl = 1
-        for bi in 0..bad:
-          if msrc[bi] == '\n': bl += 1
-        report(files[fi], iline, "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8")
-      msrc = replace_all(msrc, "\r\n", "\n")
-      if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
-      if too_many_lines(msrc): report(files[fi], iline, "module '" + iname + "' has more than 16,777,215 lines")
-      index[mpath] = k
-      prefix_of[iname] = mpath + ""
-      imp_map[fi][iname] = k
-      imp_map.push({})
-      owners.push(mowner)
-      let mctx = Ctx(mpath, split_lines(msrc), ctx.json)
-      mod_names.push(iname + "")
-      let mtoks = lex(mctx, msrc, 0, k << 24)
-      # node ids must be unique across files: the caches are keyed by them
-      var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
-      items.push(parse_program(&pm))
-      ndef += pm.ndef
-      np_note(pm, &named, &self_free)
-      files.push(Ctx(pm.ctx.path + "", [], pm.ctx.json))
-      swap(&files[files.len - 1].lines, &pm.ctx.lines)
-    fi += 1
+            let spath = join_path(stdd, iname + ".vu")
+            if fs.exists(spath):
+              mpath = spath
+              mowner = -2
+            else:
+              match fs.read(mpath):
+                ok(t): derr_msg = "module '" + iname + "' can't be read"
+                err(e): derr_msg = "module '" + iname + "': " + e
+              break
+        if mpath in index:
+          imp_map[fi][iname] = index[mpath]
+          continue
+        if iname in prefix_of and prefix_of[iname] != mpath:
+          derr_msg = "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)"
+          break
+        let k = items.len + pend_path.len
+        if k > 127:
+          derr_msg = "a program can have at most 127 modules"
+          break
+        var msrc = ""
+        var rerr = ""
+        match fs.read(mpath):
+          ok(text): msrc = text
+          err(e): rerr = "module '" + iname + "': " + e
+        if rerr != "":
+          derr_msg = rerr
+          break
+        let bad = utf8_error(msrc)
+        if bad >= 0:
+          var bl = 1
+          for bi in 0..bad:
+            if msrc[bi] == '\n': bl += 1
+          derr_msg = "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8"
+          break
+        msrc = replace_all(msrc, "\r\n", "\n")
+        if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
+        if too_many_lines(msrc):
+          derr_msg = "module '" + iname + "' has more than 16,777,215 lines"
+          break
+        index[mpath] = k
+        prefix_of[iname] = mpath + ""
+        imp_map[fi][iname] = k
+        imp_map.push({})
+        owners.push(mowner)
+        mod_names.push(iname + "")
+        pend_path.push(mpath + "")
+        pend_src.push(msrc)
+      if derr_msg != "": derr_f = fi
+      else: fi += 1
+    if pend_path.len > 0:
+      let k0 = items.len
+      var got = parse_mods(pend_path, pend_src, k0, ctx.json, plain, pmode)
+      for j in 0..got.len:
+        var its: [Node] = []
+        swap(&its, &got[j].items)
+        items.push(its)
+        ndef += got[j].ndef
+        for id in got[j].named_fns: named[id] = true
+        for id in got[j].self_free: self_free[id] = true
+        files.push(Ctx(pend_path[j] + "", [], ctx.json))
+        swap(&files[files.len - 1].lines, &got[j].lines)
+      pend_path = []
+      pend_src = []
+    if derr_f >= 0: report(files[derr_f], derr_line, derr_msg)
   # what each file may receive: everything for the program and std ("std" marks std, which may also
   # make an Ffi to call its own C), the vu.pkg grant for a package
   for o in owners:
@@ -4217,6 +4281,13 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         for vn in items[k][ii].kids:
           if not (vn.name in table): table[vn.name] = prefix + vn.name
     own.push(table)
+  # Each file's imports checked, in order, up to the first error (ierr_k); the files before it resolved
+  # (res_items), on the par pool when they're big enough (res_mods); then the import error is reported.
+  # That's the first error a walk in order (each file checked and resolved before the next) reports.
+  var rs: [Res] = []
+  var ierr_k = items.len
+  var ierr_line = 0
+  var ierr_msg = ""
   for k in 0..items.len:
     var alias: {Str: Int} = {}
     var frm: {Str: Str} = {}
@@ -4224,28 +4295,42 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       if imp.k != "import": continue
       var m = k
       if imp.name in imp_map[k]: m = imp_map[k][imp.name]
+      ierr_line = imp.line
       if not imp.flag:
-        if imp.name in own[k]: report(files[k], imp.line, "'" + imp.name + "' is both an imported module and a name defined in this file")
+        if imp.name in own[k]:
+          ierr_msg = "'" + imp.name + "' is both an imported module and a name defined in this file"
+          break
         alias[imp.name] = m
         continue
       for a in imp.names:
-        if not (a in own[m]): report(files[k], imp.line, "module '" + imp.name + "' has no '" + a + "'")
-        if a in own[k]: report(files[k], imp.line, "'" + a + "' is already defined in this file")
-        if a in frm and frm[a] != own[m][a]: report(files[k], imp.line, "'" + a + "' is imported from two modules")
+        if not (a in own[m]):
+          ierr_msg = "module '" + imp.name + "' has no '" + a + "'"
+          break
+        if a in own[k]:
+          ierr_msg = "'" + a + "' is already defined in this file"
+          break
+        if a in frm and frm[a] != own[m][a]:
+          ierr_msg = "'" + a + "' is imported from two modules"
+          break
         frm[a] = own[m][a] + ""
+      if ierr_msg != "": break
+    if ierr_msg != "":
+      ierr_k = k
+      break
     var mods: {Str: Int} = {}
     for mk, mv in prefix_of: mods[mk] = index[mv]
     let rplain = k == 0 and alias.len == 0 and frm.len == 0 and mods.len == 0
-    var r = Res({}, copy_names(own[k]), alias, frm, [], mods, rplain)
-    res_items(&r, own, files[k], &items[k])
-    if k > 0:
-      for ii in 0..items[k].len:
-        let ik = items[k][ii].k
-        if ik == "fn" or ik == "type" or ik == "enum" or ik == "const" or ik == "exttype" or ik == "iface": items[k][ii].name = own[k][items[k][ii].name] + ""
-        if ik == "iface":
-          for si in 0..items[k][ii].kids.len: items[k][ii].kids[si].name = own[k][items[k][ii].kids[si].name] + ""
-        if ik == "enum":
-          for vi in 0..items[k][ii].kids.len: items[k][ii].kids[vi].name = own[k][items[k][ii].kids[vi].name] + ""
+    rs.push(Res({}, copy_names(own[k]), alias, frm, [], mods, rplain))
+  res_mods(&rs, own, files, &items, pmode)
+  if ierr_k < items.len: report(files[ierr_k], ierr_line, ierr_msg)
+  for k in 1..items.len:
+    for ii in 0..items[k].len:
+      let ik = items[k][ii].k
+      if ik == "fn" or ik == "type" or ik == "enum" or ik == "const" or ik == "exttype" or ik == "iface": items[k][ii].name = own[k][items[k][ii].name] + ""
+      if ik == "iface":
+        for si in 0..items[k][ii].kids.len: items[k][ii].kids[si].name = own[k][items[k][ii].kids[si].name] + ""
+      if ik == "enum":
+        for vi in 0..items[k][ii].kids.len: items[k][ii].kids[vi].name = own[k][items[k][ii].kids[vi].name] + ""
   # Each file after the files it imports (depth first from the main file), so a constant or type from
   # a module is known by the time the code importing it is checked.
   var deps: [[Int]] = []
@@ -4275,6 +4360,94 @@ fn np_note(p: Parser, var named: {Int: Bool}, var self_free: {Int: Bool}):
   for id in p.named_fns: named[id] = true
   for id in p.self_free: self_free[id] = true
 
+# A module's file lexed and parsed (load_program): its items, what np_items and gen_fn_node read from
+# its parser, and its lines; dead: a quiet parse found an error (Parser.quiet).
+type ModParse:
+  items: [Node]
+  ndef: Int
+  named_fns: [Int]
+  self_free: [Int]
+  lines: [Str]
+  dead: Bool = false
+
+# (a wave with fewer lines than this is parsed on the calling thread: small programs start no threads)
+const PARSE_PAR_MIN = 4000
+
+# The files paths[j] (module k0 + j), each lexed and parsed with node ids from (k0 + j) << 32 and
+# lines numbered from (k0 + j) << 24, as load_program would one at a time. With PARSE_PAR_MIN lines
+# or more, on the par pool, quietly (Parser.quiet): then the first file whose parse found an error
+# (in the list's order, as files parsed one at a time would stop at) is parsed again, in order, which
+# reports it. pmode (VU_PARSE, for tests): 1 the pool for any number of files, 2 a quiet parse of every
+# file first, on this thread, checked against the parse in order.
+fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode: Int) -> [ModParse]:
+  var res: [ModParse] = []
+  var nl = 0
+  for j in 0..paths.len:
+    res.push(ModParse([], 0, [], [], []))
+    nl += count_lines(srcs[j])
+  if pmode == 2:
+    for j in 0..paths.len:
+      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      if q.dead: panic("vuc: a quiet parse of " + paths[j] + " found an error the parse in order didn't")
+    return res
+  if pmode == 0 and (paths.len < 2 or nl < PARSE_PAR_MIN):
+    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+    return res
+  par for j in 0..paths.len:
+    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
+  for j in 0..paths.len:
+    if res[j].dead:
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      panic("vuc: the parse in order of " + paths[j] + " found no error where the quiet one did")
+  return res
+
+fn count_lines(s: Str) -> Int:
+  return s.count("\n")
+
+fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool) -> ModParse:
+  let mctx = Ctx(path + "", split_lines(src), json)
+  let mtoks = lex_q(mctx, src, 0, k << 24, quiet)
+  if mtoks.len == 0: return ModParse([], 0, [], [], [], true)
+  # node ids must be unique across files: the caches are keyed by them
+  var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
+  pm.quiet = quiet
+  var r = ModParse(parse_program(&pm), pm.ndef, [], [], [])
+  r.dead = pm.dead
+  swap(&r.named_fns, &pm.named_fns)
+  swap(&r.self_free, &pm.self_free)
+  swap(&r.lines, &pm.ctx.lines)
+  return r
+
+# The names in files 0..rs.len resolved (res_items, with rs[k] for file k): on the par pool when they
+# have PARSE_PAR_MIN lines or more (or pmode 1, VU_PARSE=par), quietly (Res.quiet); then the first
+# file (in order) whose resolution found an error is resolved again in order, which reports it. Its
+# items may be resolved in part by then, which changes nothing: a name resolved once is resolved to
+# itself again (a module's names have its prefix, and a name in a file can't contain "__").
+fn res_mods(var rs: [Res], own: [{Str: Str}], files: [Ctx], var items: [[Node]], pmode: Int):
+  var nl = 0
+  for k in 0..rs.len: nl += files[k].lines.len
+  if (pmode != 1 and nl < PARSE_PAR_MIN) or rs.len < 2:
+    for k in 0..rs.len: res_items(&rs[k], own, files[k], &items[k])
+    return
+  var bad = [false] * rs.len
+  par for k in 0..rs.len:
+    bad[k] = res_quiet(&rs[k], own, files[k], &items[k])
+  for k in 0..rs.len:
+    if bad[k]:
+      rs[k].quiet = false
+      rs[k].bad = false
+      rs[k].tps = {}
+      rs[k].scopes = []
+      rs[k].live = {}
+      res_items(&rs[k], own, files[k], &items[k])
+      panic("vuc: resolving " + files[k].path + " in order found no error where the quiet pass did")
+
+fn res_quiet(var r: Res, own: [{Str: Str}], ctx: Ctx, var its: [Node]) -> Bool:
+  r.quiet = true
+  res_items(&r, own, ctx, &its)
+  return r.bad
+
 fn visit_file(deps: [[Int]], k: Int, var seen: [Bool], var order: [Int]):
   if seen[k]: return
   seen[k] = true
@@ -4299,7 +4472,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   var file_caps: [Str] = []
   # (with every parallel map off, the parser makes no parallel forms for the generator to skip)
   var self_free: {Int: Bool} = {}
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free)
+  # (VU_PARSE, for tests: "par" parses every wave of modules on the pool, "check" checks quiet parses)
+  let pv = os.env("VU_PARSE")
+  let pmode = 1 if pv == "par" else (2 if pv == "check" else 0)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
@@ -5501,7 +5677,7 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0)
   write(pure_text(items, files, stdd, verbose))
   return 0
 
@@ -5735,7 +5911,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0)
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []
