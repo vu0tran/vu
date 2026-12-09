@@ -15496,3 +15496,12 @@ noise of a machine shared with another agent's clang builds: min cycles 0.527 / 
 Nothing moved beyond about 1% either way, so the line-aligned starts don't pay: Round 22H's size slope
 is about how many bytes the walks touch, not where a node starts. The bench set wasn't run (the
 change can't move instructions, and the compiler emit was the case it was meant for).
+
+## Round 22D: fewer Str-key map lookups in the compiler's emit (measured, not kept)
+
+Str-key map code is about 13.5% of the compiler's release-emit samples on vuc_frozen.vu, but spread thin: the
+largest callers are `count_names_f` 1.13%, `lookup` 1.11% (417K calls), `oc_refs` 0.88%, `stmts` 0.62% and
+`wp_prepare` 0.6%. A lookup costs 25–70 instructions, so 1.5% would need about a million fewer. `wp_prepare`
+with Int callee ids built to a fixed point and gave -0.3% (median of 9), with identical C; a cache in `lookup`
+could give at most about 0.4%. Neither was kept. Instruction counts of one binary varied up to about 1%
+between batches here, so differences under 0.5% need 9 or more runs.
