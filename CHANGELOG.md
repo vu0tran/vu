@@ -14591,3 +14591,60 @@ flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a 
 So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
 measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
 costing vgolint 0.5-3%.
+
+## Round 20G: two flaky panics in parallel work (branch vu-r20g)
+
+Three panic tests failed now and then in CI's `core (ubuntu-24.04)` job, never locally:
+1711_fj_panic_order and 4652_oc_panic_par with exit 1 instead of 101 (the panic's line right, so
+something reported after it), 1182_autopar_hang_after_panic with a timeout. The CI log kept only the
+panic's line. A diagnostic branch (vu-r20g-diag) ran the `--san` builds in loops on ubuntu-24.04,
+12 at a time on the runner's 4 cores, printing everything a bad run wrote; macOS never showed either
+(5,000 runs of each, ASan and TSan: Apple's clang has no LeakSanitizer, and the second bug needs a
+thread delayed by milliseconds).
+
+**Found: LeakSanitizer at a panic's exit, after a worker's panic jumped (1711).** The report:
+`Direct leak of 32 byte(s)`, the list literal `[1, 2]` of line 13, allocated on a pool thread in
+`vu_fj_exec`. The calls in order fail first on the loop's own thread, which reported, read
+`vu_ap_lost` as 0 and called `exit(101)`; a queued call on another thread failed a moment later,
+was caught (`siglongjmp` out of its frames), and set `vu_ap_lost` too late: the leak check at the
+exit found the list its abandoned frames held. Now a chunk about to be jumped out of
+(`vu_ap_lose`, in `vu_report` and `vu_ap_effect`) stores `vu_ap_lost` and then reads
+`vu_reporter`; the thread that ends the process takes `vu_reporter` and then reads `vu_ap_lost`
+(seq_cst on both sides). Either the ending thread sees the loss and exits without the leak check,
+as before, or the chunk sees the end coming and waits for it with its frames intact (not when it is
+the ending thread itself: an exit function's loop).
+
+**Found: the loop's own thread stuck in a chunk a loop in order never reaches (1182).** A parallel
+unordered loop's caller takes chunks too. When the failing pass's thread is delayed (a loaded
+machine, or a pass that runs a while before it panics), the caller can take pass 180000's chunk
+(10^12 steps) before the failure is noted, and only the caller ran the failing chunk again, so the
+program hung. With the failing pass made slow (5180_ap_caller_stuck_after_panic) it hung every time
+with 2 threads. Now the caller notes the chunk it runs (`cc`, stored before it reads `fail`), and a
+worker that catches a chunk's panic while the caller is in a later chunk waits for the chunks before
+the failing one and runs it again itself, uncaught (`vu_ap_rerun`): its panic stops the program.
+If it passes there (an exit or eprint that jumped out the first time), the caller, when back, goes
+on after it (`rr`: whoever claims it first runs it, the other waits).
+
+**Not found: 4652.** Its panic is on main, after a `par for` of four passes; no worker panics, so
+neither bug above applies. 7,200 runs of the old runtime's `--san` build on the CI runner and 1,200
+of the new one never failed. What reported after the panic stays unknown. To see it next time,
+`run_targeted.sh` now shows a panic test's first sanitizer line (and where it points) before the
+panic's line.
+
+Measured on the CI runner (ubuntu-24.04, gcc, `--san`, 2 x 300 runs each, VU_THREADS 2-8, 12
+programs at once), bad runs old → new: 1711 13 → 0 (each an LSan leak report), 5181 (a variant
+whose right half's last leaves all fail, near the moment the left half fails) 84 → 0, 1182 7 → 0
+(timeouts), 4652 0 → 0; 5180 3 of 6 → 0 of 20.
+
+Attack rounds:
+- Round 1 (new tests 5180-5182, on macOS, release, `--san`, `--debug`, TSan, 2-8 threads): two
+  failing passes, the earlier one slow, with the caller in the long chunk: the earlier one's panic.
+  `exit(7)` in the slow pass: exit code 7. `eprint` in the slow pass with the caller in a 0.6 s
+  chunk: the worker's rerun passed (seen with a print in the emitted C), the note written once, the
+  loop's result the same as on one thread. The `--debug` backtrace of 5180 is the one on one thread.
+  TSan: no reports. Found nothing.
+- Not fixed, found on the way: an Int sum or search (`vu_par_run_try`, chunks through `vu_rt_one`)
+  whose failing pass is slow while another thread runs a later pass that never ends hangs, since the
+  loop as written runs again only after every thread has left the job (sumslow in the scratchpad:
+  5 runs of 5 with 2 and 4 threads). In order it stops at the panic. The fix needs those reruns not to
+  wait for later chunks; left for a round of its own.

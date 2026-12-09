@@ -371,6 +371,7 @@ VU_FTL(vu_pst, vu_ps)
 VU_G int vu_ap_lost;
 /* the thread that is reporting a panic or ending the process (vu_report_lock), 0 for none */
 VU_G uintptr_t vu_reporter;
+VU_G __thread char vu_tid;   /* its address identifies the thread */
 /* A chunk about to be jumped out of (a panic, exit or eprint caught by vu_ap_jmp) notes the memory as
    lost first, then looks whether the process is already ending; if it is, the thread waits for the
    end instead, its frames (and what they hold) left as they are. The thread that ends the process
@@ -380,7 +381,8 @@ VU_G uintptr_t vu_reporter;
    exit, reported what the abandoned frames held (CHANGELOG, Round 20G). */
 static inline void vu_ap_lose(void) {
     __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&vu_reporter, __ATOMIC_SEQ_CST)) for (;;) pause();
+    uintptr_t r = __atomic_load_n(&vu_reporter, __ATOMIC_SEQ_CST);
+    if (r && r != (uintptr_t)&vu_tid) for (;;) pause();   /* (not the ending thread itself: an exit function's loop) */
 }
 __attribute__((noreturn)) static void vu_exit101(void) {
     if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { fflush(NULL); _exit(101); }
@@ -612,7 +614,6 @@ static const char *vu_file_of(int loc) { loc = vu_loc(loc); return vu_files ? vu
 static void vu_ploc(int loc) { loc = vu_loc(loc); vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(loc & 0xFFFFFF); }
 /* One report at a time. A thread that panics while another is reporting waits for the process to
    exit; the thread already reporting (re-entered by a signal) carries on. (vu_reporter: above) */
-VU_G __thread char vu_tid;   /* its address identifies the thread */
 VU_ONCE void vu_report_lock(void);
 #ifndef VU_PART
 VU_ONCE void vu_report_lock(void) {
