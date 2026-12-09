@@ -15341,3 +15341,37 @@ Attack rounds:
 
 Not checked: Linux and gcc's speed (the gain is from clang's inlining choices on macOS; gcc 14 was
 only checked for output), and the full gate (left to the coordinator).
+
+## Round 22F: comparing one Str with many literals (branch vu-r22f, measured, nothing changed)
+
+Round 22D's profile of the compiler emitting C (release, `VU_THREADS=1 CC=true vuc build
+vuc_frozen.vu --release`, 4.37-4.42 G instructions) put 14.6% of samples in the inlined
+`vu_str_eq_lit`, mostly `e.k == "..."` on node kinds. Measured on the compiler's own C (Apple clang 21,
+`-O3 -mcpu=native -DVU_PAR`), before changing the compiler:
+
+- **Counts.** A counting build: 116.0 M literal compares per run, 83.2 M of them stopping at the length
+  test and 32.8 M reaching the bytes. Spread over 4,847 call sites; the busiest site has 0.98 M. By
+  function: `pf_count` 6.6%, `tkind` 6.2%, `nn_walk` 4.5%, `fp_walk` 4.0%, `ef_decls` 3.3%; almost all
+  on `(*v_e).f_k` of a Node parameter.
+- **clang already dispatches chains.** In `pf_count` (8 compares on `e.k`, not an elif chain: ifs with
+  calls between) and `tkind` (a chain of returns on a Str parameter), the machine code loads the length
+  once, branches on it (`cmp x8, #3/#4/#5/#6`), loads the bytes once and tests each literal with a
+  `cmp`+`ccmp` pair on two words. A switch on the length emitted by vuc would give the same code. The
+  inline helper is already minimal for each size class (one load for 1, 2, 4 and 8 bytes, two
+  overlapping loads otherwise), and reading a whole word past `len` isn't safe for views at the end of
+  a buffer.
+- **Classify once per function** (hand-patched into 151 functions, 570 compares: the kind of a
+  read-only Node parameter matched against that function's literals once at entry, each compare an
+  Int test): no change beyond noise (4.4126 -> 4.3971 and 4.3653 -> 4.3802 G, median of 5, two
+  batches; the same C emitted).
+- **An Int kind on Node, emulated** (a `uint8_t` kind id in the struct's padding, so Node stays 256
+  bytes, computed on first use and cleared at every write of `.k`; 2,272 compares replaced; the same
+  C emitted): +5.3% instructions (4.366 -> 4.598 G) and +4% cycles. 0.98 M first uses cost about
+  100 M instructions; the rest is the extra test per compare, which also stops clang's length
+  dispatch. With the kind set at construction (the compiler-source refactor) the estimate is about
+  break-even: a 32-bit kind in place of the length-then-word test saves at most about 4 instructions
+  on the 32.8 M compares that reach the bytes (3%), and loses the merged dispatch. A first try with
+  an `int32_t` field (Node 264 bytes) was +9%: Node's size must stay a power of two.
+
+The 14.6% is mostly the first touch of a node (its `k` is the first field read), which no compare
+representation removes. Nothing changed; the experiment's scripts are not in the repository.
