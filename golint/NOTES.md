@@ -15,7 +15,7 @@ this file says where things are. Keep it current when you move things.
 | `main.vu` | the CLI (`go list`'s build context and `go env` asked as two tasks while main walks the folders: `go_output`, `walk_roots`), `run`/`linters`/`config`/`cache` commands, workers, the per-package result cache (`spec_keys`: a package's key covers its sources and the lib hashes of its in-module imports; entries `p<key>` in the `vgolint3` format with a counts line) |
 | `cfg.vu`, `doc.vu`, `rx.vu` | golangci-lint's config file (YAML/TOML/JSON into one tree), Go regexps |
 | `load.vu`, `pkg.vu` | finding packages as `go list ./...` does; a package's files and issues |
-| `scan.vu`, `parse.vu`, `ast.vu`, `resolve.vu` | the Go scanner, parser, flat tree, go/parser's object resolution |
+| `scan.vu`, `parse.vu`, `ast.vu`, `resolve.vu` | the Go scanner, parser, flat tree, go/parser's object resolution. An imported package's files are parsed with `skip` (tc.parse_src, add_src): function bodies skipped, and a composite literal with its type written keeps no elements (`[...]T` keeps them, for its length): nothing reads an imported package's values |
 | `tc.vu` | the type checker: `expr(&g, fs, pi, fi, n, hint)` gives an expression's type, `obj_type`, `under`, `core`, `type_str`, `load_pkg` (keyed by import path; in an external test `x_test`'s run, `x [test]` for x with its test files and `p [x.test]` for a package importing x, as go test recompiles them: `imports_xtest`); imported packages' cache on disk (`read_dep`, `ensure_file`, `# ---- the imported packages' cache`) |
 | `vet.vu`, `printf.vu` | govet's analyzers; `vet.Walk` (all nodes and parents of a package, shared with staticcheck) |
 | `sc.vu` | staticcheck's AST checks; `run` (`# ---- the driver`) calls each check; sections `# ---- CODE: what`. SA1000's pattern comes from `ir_const` (a constant, or a local the IR lifts to one) |
@@ -161,4 +161,27 @@ id column (`ok`, `otype`, `odecl`, `opkg`, `oname`, `oorig`, the type columns, `
 node) is indexed by a worker-global Int, and types are interned per worker (`tc.intern`, compared by
 id); a shared table would need two-part ids or a per-worker translation at every read across 30,000
 lines of checker and linters, and the gain is bounded by the declarations' 0.45 G at -j 10.
+
+Round 21D (measured on the bench workload, `bench/run.py`, 5 runs): where the -j 10 extra goes now.
+Time samples (`vu build --profile`, -j 1 against -j 10): the imported files' parsing is shared already
+(`dast`); what each worker repeats of an imported file is `add_parsed` (ast.append: 24 samples at -j 1,
+86 at -j 10) and only a little checking (`collect_file` 0 to 8); the rest of the gap is the in-module
+bodies and facts above (`ssa.pk_facts` from bodies, `sc_g4.sa5012`, `sc_g3.nil_func`). Appending every
+imported file twice (a throwaway patch) cost +0.04 G at -j 1 but +0.27 G at -j 10: at -j 10 most of a
+copy's cost is the memory it touches (page reclaims 28,700 at -j 1, 59,700 at -j 10, each a few
+thousand kernel instructions, which `instructions retired` counts). The copies were mostly tables:
+package-level composite literals (x/tools' internal/stdlib manifest, 740 KB, copied by 5 workers;
+unicode's tables), whose elements nothing reads. Dropping them from imported trees: 3.22 M to 2.52 M
+nodes in the 10 workers, page reclaims 59,700 to about 51,000, -j 10 10.42 to 10.04 G, -j 1 9.18 to
+9.02 G. Skipping function literals' bodies in imported trees as well measured within the noise (not
+kept).
+
+Sharing the checked declarations themselves, considered again: a base `tc.Prog` built once and copied
+into each worker (`copy(base)`: the ids then agree) needs the base before any worker starts, i.e. serial
+after `go list` (GOROOT, the tags), and it can't know which packages and files the workers will ask for
+until they read their imports; the copy costs each worker the memory it touches, which is most of what
+the duplication costs. What would make it cheap is a list (and so an Ast or a Prog) that starts as a
+frozen shared prefix and grows privately: reads index the shared part or the own part transparently,
+`push` goes to the own part (a frozen base Prog every worker extends without copying). Vu's `Shared`
+values are read-only and `copy` is deep, so today it's either copied or not extendable.
 

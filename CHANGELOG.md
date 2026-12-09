@@ -14982,3 +14982,50 @@ reports at -j 10, 4 and 1, on variants.sh and on the fix run (no Archer on macOS
 What's left of the serial start is `go list` itself (about 30 ms: the go command found on PATH
 switching to the module's toolchain). Caching the build context would have to key on everything
 that changes it (the go binary, GO* environment, go.mod's toolchain line, go env's file); not done.
+
+## Round 21D: vgolint's workers copy less of the imported packages (branch vu-r21d)
+
+The goal was sharing imported packages' type-checked results between vgolint's workers (-j 10 does
+about 1.2 G more instructions than -j 1 on the bench workload, `run --no-cache --no-config
+--default=standard ./...` in perf/xtools, md5 dbb0d775). Load from another agent was 13-21 throughout.
+
+**Where the gap is.** Time samples (`--profile`, -j 1 against -j 10): parsing the imported files is
+shared already (the `dast` Memo); what each worker repeats per imported file is copying its tree into
+its own `tc.Prog` (`add_parsed`/`ast.append`: 24 samples at -j 1, 86 at -j 10), while checking its
+declarations repeats little (`collect_file` 0 to 8 samples); the rest is the in-module bodies and facts
+NOTES.md describes. A throwaway patch appending every imported file twice cost +0.04 G at -j 1 and
++0.27 G at -j 10: the copies' cost is mostly the memory they touch (page reclaims 28,700 at -j 1 and
+59,700 at -j 10; `instructions retired` counts the kernel's). And the trees copied were largely
+package-level tables: x/tools' internal/stdlib manifest (740 KB of composite literal, copied by 5
+workers), unicode's tables, the like.
+
+**The change (golint/parse.vu).** An imported package's files are parsed for their declarations
+(`skip`); now a composite literal whose type is written keeps no elements there either (its type is
+the literal's type; nothing reads an imported package's values; `[...]T` keeps them, as they give its
+length). The imported packages' disk cache format is `vgolint-dep4` (its trees changed). The 10
+workers' trees: 3.22 M to 2.52 M nodes.
+
+Measured: instructions (bench/run.py, 5 runs) -j 1 9.177 to 9.024 G (-1.67%), -j 10 10.423 to
+10.041 G (-3.66%), ranges apart; with the imported packages' cache on and warm (what a user's second
+run does; 3 runs) -j 1 8.42 to 8.30 G, -j 10 10.28 to 9.83 G, and the cache 41 to 33 MB. Wall
+(alternated medians, load about 15): -j 10 254.6 to 243.7 ms (-4.3%, 21 each), -j 4 370.3 to
+360.9 ms (-2.5%, 11), -j 1 1070 to 1067 ms (7, within noise).
+
+Checked: output byte-identical to 21C's binary (stdout, stderr, exit code) at -j 1 and -j 10, with
+`--default=standard` and `--default=all`, on x/tools and eight modules from the module cache (x/crypto,
+x/net, x/exp, x/mod, x/image, zap, fx, BurntSushi/toml: about 60,000 issue lines), and on a module
+written for it (an imported package's `[...]T`, `[N]T`, keyed, nested, generic, anonymous-struct, map
+and pointer literals, read through `len`, selectors, calls and ranges); md5 dbb0d775 at -j 1, 4 and
+10; `tools/variants.sh` passes; with the disk cache, cold and warm runs give the same output.
+ThreadSanitizer (`CC=clang`, checked active): no reports at -j 1, 4, 10, on variants.sh and on cold and
+warm cached runs. Tried and dropped: skipping function literals' bodies in imported trees as well
+(within the noise).
+
+**Not done: sharing the checked declarations.** Every object, type and node id is a worker-global Int,
+so a shared table needs ids every worker agrees on. The way that keeps them, a base `tc.Prog` built
+once and deep-copied into each worker, needs the base before the workers start (serially, after `go
+list`), can't know which files the workers will want before they read their imports, and the copy
+costs each worker the memory it touches, which is most of what the duplication costs now. What would
+help from the language: a list that starts as a frozen shared prefix and grows privately (reads go to
+either part, pushes to the private one), so a frozen base Prog could be extended by every worker
+without copying. Details in golint/NOTES.md.
