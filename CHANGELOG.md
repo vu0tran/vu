@@ -15136,3 +15136,78 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22L: what a loop's own test proves about its index (branch vu-r22l; the ConstraintElimination flag not turned on)
+
+Round 22I found that turning off clang's ConstraintElimination pass (`-mllvm
+-enable-constraint-elimination=false`) saves 6-7% of a cold release build's clang time, but costs
+vknip +0.5% and the json example +1.0% at run time. Where (asm of the parts, with and without the
+pass, Apple clang 21):
+
+- vknip, `report.width`: the second `s[i]` of the pass (after `if s[i] == 27:` with an inlined
+  `is_sgr` call in a branch that ends in `continue`) kept its `i >= len` comparison. The `i < 0`
+  test stays with and without the pass; `i += 1` is unchecked with both.
+- json: no index check at all. The pass drops the `end <= len` half of slice checks: `out +=
+  s[start..i]` in `quote` (a `for i in 0..s.len` loop), `out += p.src[start..p.pos]` in `text`
+  (after `if p.pos >= n: fail`), and the sign tests of `start` (`start = i + 1` from an earlier pass)
+  in `quote`.
+
+**The compiler now proves the while-loop shape itself** (`lt_facts` in c3_expr.vu, per function,
+release builds). In `while i < X.len:` (also `while i < X.len and ...:`, whose later parts are covered
+too) and `for i in a..X.len:`, with X a local or parameter the loop doesn't resize (no assignment to X
+but to its elements, no `&X`, no method called on it, not named in a closure) and i bound once and in
+no closure (a range counter: not bound again in its body), `i < X.len` holds along the body until an
+assignment to i (a branch ending in break, continue, return or fail doesn't reach what follows it;
+if/elif/else join). There:
+
+- `X[i]` is read or written without a check when i is never negative (the nn rule, plus `i = e`
+  inside `if e > 0:` / `if e >= 0:` for an e bound once by let; for a range, a start >= 0);
+- `i += 1` can't overflow (i < X.len <= the largest Int);
+- `X[a..i]` tells the C compiler `i <= X.len` (`if (i > len) __builtin_unreachable()`), which drops
+  that half of the slice's check (the rest stays).
+
+Every mark follows from the test the loop just made, so no check that could fail is removed. Not in a
+tried copy (`g.spec`), not in debug builds or `vu check` (so `vu check --checks` still lists these
+checks). Not user-visible: SPEC unchanged.
+
+Run time, instructions retired (bench/run.py, 5 runs, M1 Max shared with another agent; same md5s):
+
+| program | base-r21 | range facts (CE on) | range facts + CE off |
+|---|---|---|---|
+| vuc_check | 1.4466G | -0.05% | -0.06% |
+| vtsc | 5.4626G | +0.06% | +0.15% (first series -0.08%) |
+| vlint1 | 2.0717G | -0.05% | +0.10% (first series -0.03%) |
+| vgolint | 9.1150G | -0.04% | -0.03% |
+| vjq | 0.8164G | -0.09% | -0.06% |
+| bt, nbody, fannkuch, nsieve, mandel, spectral, render | | within 0.05% | within 0.05% |
+| vknip (one thread, 7 runs) | 930.6M | -0.34% | **-0.38%** (22I's CE off: +0.48%) |
+| json example (21 runs, two series) | 2.31-2.34G | +0.13%, +0.18% | **+0.8%, +0.95%** (22I's: +0.9%) |
+
+vjq_dot and the json example read a 65 MB file and vary by 2-4% from run to run (kernel work; fixing
+the hash seed with an interposed `getentropy` didn't help), so they took 21 alternated runs with
+medians and minimums. vknip's loss is gone (it is now faster than base with the pass off). json's
+isn't: the range facts cover `quote`'s slice end but not `text` (a field, `p.pos`, after an
+`if ... fail`) nor `quote`'s `start` sign tests (start <= i is a relation between two variables), so
+**the flag stays off** (not added to c5_build.vu): json would lose 0.8-0.95%. The facts are kept: vknip
+-0.34% with the pass on, nothing else past 0.1%, json +0.13/+0.18% (under the 0.2% bar, close to the
+noise). Cold build time: unchanged by the facts (not measured again; 22I's numbers for the flag stand).
+
+Attack rounds:
+
+1. Tests 5400-5410: the counter decreased before the read, the list popped in the body, a read after
+   `i += 1`, a counter from a parameter that may be negative, nested loops on different lists, the
+   string reassigned shorter, `i = e` without a guard, a guard on a var changed after the test, a slice
+   whose start passes its end, a closure naming the string; and scanners whose checks go (width with
+   escape sequences, a word splitter, quoting, elif/continue/break/match, list writes). Each panic test
+   stops at the same line with the same message as the old compiler (`run --release`, stdout, stderr
+   and exit compared). Found nothing.
+2. The json example's `quote` got no facts: any interpolation in the body (`"{c}"`) made the parallel
+   forms copy the loop, so its counter was bound twice and the once-bound rule refused it. Fixed: a
+   range counter only needs not to be bound again inside its own body. Tests 5411 (a range starting
+   below 0: the read stays checked) and 5412 (range loops with interpolation and slices ending at the
+   counter).
+3. 22C's old-vs-new method over tests/targeted: 189 of 1,371 programs' release C changed; all 189
+   built and ran (release) with the same stdout, stderr and exit code under both compilers (36 of
+   them panic). Targeted tests matching loop/index/bounds/oob/while/overflow/slice/scan/range/quote/
+   str_: 308 passed. try.sh on the new tests: sanitizers clean, same output, no C warnings (gcc-14
+   with try.sh's flags: the same one warning old and new on a sample).

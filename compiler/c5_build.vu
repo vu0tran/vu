@@ -639,6 +639,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       g.nn_len = nn_lens(node.kids[1], g.nn)
       if pi >= 0 and g.pre_check and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field:
         if not same_bmap(g.nn, g.pre[pi].nn) or not same_smap(g.nn_len, g.pre[pi].nn_len): panic("vuc: pre_scan's nn wrong for " + name)
+    # (what each while and range loop's own test proves about its index: lt_facts in c3_expr.vu)
+    if not g.lean: g.lt_ids = lt_facts(g, node.kids[1], params)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -672,6 +674,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.known = {}
   g.nn = {}
   g.nn_len = {}
+  g.lt_ids = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)

@@ -1,0 +1,13 @@
+# attack: a while counter decreased in the body before the read (the index check stays and fires at -1)
+# expect: panic index -1 out of bounds for a string of length 3
+fn f(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    n += int(s[i])
+    i -= 1
+    n += int(s[i])
+  return n
+
+fn main():
+  print("{f("abc")}")

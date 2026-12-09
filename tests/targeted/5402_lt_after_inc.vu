@@ -1,0 +1,11 @@
+# attack: s[i] read after i += 1 in the same pass (past the end on the last pass)
+# expect: panic index 4 out of bounds for a string of length 4
+fn main():
+  let s = "abcd"
+  var i = 0
+  var t = 0
+  while i < s.len:
+    t += int(s[i])
+    i += 1
+    t += int(s[i])
+  print("{t}")

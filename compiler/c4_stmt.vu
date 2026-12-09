@@ -3148,7 +3148,8 @@ fn s_assign(var g: G, n: Node) -> Bool:
       pure_index(&g, rhs.kids[2])
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(n.line)})", "~void")
+      let hc = lt_hi(&g, rhs, b.code, hi.code)
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hc + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       return false
     if append_fused(&g, n, p.code): return false
@@ -3181,7 +3182,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
   var fname = ""
   if p.ty == "Int": fname = int_op(op)
   elif p.ty == "Byte": fname = byte_op(op)
-  if fname != "" and p.ty == "Int" and n.id in g.plain_idx and (op == "+" or op == "-"):
+  if fname != "" and p.ty == "Int" and (n.id in g.plain_idx or g.lt_ids.get(n.id, 0) == 2) and (op == "+" or op == "-"):
     # an accumulator the loop around it checked once (see vaccum)
     let sv = n32_wrap(&g, p, "*" + pp + " " + op + " " + tv, n.line)
     emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = " + sv + "; }}")

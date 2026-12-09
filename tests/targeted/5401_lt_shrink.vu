@@ -1,0 +1,12 @@
+# attack: the list shrunk in the body (pop) before xs[i]: no fact, the check fires
+# expect: panic index 2 out of bounds for a list of length 2
+fn main():
+  var xs = [1, 2, 3, 4]
+  var i = 0
+  var t = 0
+  while i < xs.len:
+    if i == 2: xs.pop()
+    if i == 2: xs.pop()
+    t += xs[i]
+    i += 1
+  print("{t}")

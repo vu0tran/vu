@@ -1,0 +1,11 @@
+# attack: s[a..i] under i < s.len with a > i on some pass: the rest of the slice check stays
+# expect: panic slice 3..2 out of bounds for a string of length 5
+fn main():
+  let s = "abcde"
+  var i = 0
+  var out = ""
+  while i < s.len:
+    out += s[0..i]
+    if i == 2: out += s[3..i]
+    i += 1
+  print(out)

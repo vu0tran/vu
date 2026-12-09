@@ -1,0 +1,15 @@
+# attack: i = e without a test that e > 0 (e may be negative): i isn't known >= 0, the check stays
+# expect: panic index -1 out of bounds for a string of length 6
+fn step(s: Str, i: Int) -> Int:
+  if s[i] == 'x': return -1
+  return i + 1
+
+fn main():
+  let s = "abcxef"
+  var i = 0
+  var t = 0
+  while i < s.len:
+    t += int(s[i])
+    let e = step(s, i)
+    i = e
+  print("{t}")
