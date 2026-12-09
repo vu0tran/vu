@@ -14090,3 +14090,16 @@ The vtsc numbers below are with `VU_THREADS=1`.
    model). Passed, also under TSan (`CC=clang ./vu build --tsan`, `__tsan_init` linked; 787, 788,
    789 and 4705 also clean under TSan). `run_quick.sh smap shared map memo task`: 237 passed.
    Nothing found.
+
+## Round 18: the part cache no longer prunes a folder a build is using
+
+Two `vu build`s of different programs at the same time could break each other. A split build keeps the parts
+of the 16 programs built last, and each program's folder got its time stamp only when its build ended.
+A second build pruning the cache could therefore remove the folder of a build still compiling into it:
+the C compiler then failed with "unable to rename temporary ... No such file or directory". This happened
+to the benchmark harness, which builds 14 programs at once while another agent builds.
+
+Now a program's folder is stamped when its build starts as well as when it ends, and pruning never removes
+a folder stamped in the last 10 minutes. Checked by hand: in a cache with 20 old folders and 3 stamped a
+minute earlier, one split build removed only the 4 oldest, kept the 3 recent ones and its own, and the
+program ran correctly.

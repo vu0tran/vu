@@ -7122,6 +7122,9 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   if home != "": slot = home + "/vu/parts/" + sha256(abs + "\n" + fkey).hex()[0..32]
   let fresh = not fs.exists(slot)
   fs.mkdir(slot) else 0
+  # (stamped now as well as at the end: another build pruning the cache meanwhile skips a folder stamped in
+  # the last 10 minutes, so it can't remove this one while its parts are being compiled into it)
+  fs.write(slot + "/info", abs + "\n{os.time()}") else 0
   let pdir = work + "/parts"
   fs.mkdir(pdir) else 0
   fs.write(pdir + "/head.h", head) else 0
@@ -7228,7 +7231,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
         if o.endswith("/" + n): used = true
       if not used: fs.remove(slot + "/" + n) else 0
   fs.write(slot + "/info", abs + "\n{os.time()}") else 0
-  if fresh: prune_parts(fs, home + "/vu/parts")
+  if fresh: prune_parts(fs, home + "/vu/parts", os.time())
   return rc
 
 # Part i of a split build (split_build): its object file in the cache, named by the hash of what it's
@@ -7259,19 +7262,22 @@ fn sp_job(fs: Fs, i: Int, src: Str, hkey: Str, glue: Str, slot: Str, pdir: Str, 
   fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
   return SpJob(obj, src.count("\n"))
 
-# The split builds' folders: the 16 programs built last, and none whose source file is gone.
-fn prune_parts(fs: Fs, dir: Str):
+# The split builds' folders: the 16 programs built last, and none whose source file is gone; never one
+# stamped in the last 10 minutes (now: os.time()), which a build running at the same time may be using.
+fn prune_parts(fs: Fs, dir: Str, now: Float):
   let names = fs.list(dir) else return
   var slots: [Str] = []
   var times: [Float] = []
   for n in names:
     let slot = dir + "/" + n.replace("/", "")
     let lines = (fs.read(slot + "/info") else "").split("\n")
-    if lines.len < 2 or not fs.exists(lines[0]):
-      if lines.len >= 2: remove_dir(fs, slot)
+    let t = (float(lines[1]) else 0.0) if lines.len >= 2 else 0.0
+    if lines.len < 2 or now - t < 600.0: continue
+    if not fs.exists(lines[0]):
+      remove_dir(fs, slot)
       continue
     slots.push(slot)
-    times.push(float(lines[1]) else 0.0)
+    times.push(t)
   var left = slots.len
   while left > 16:
     var k = -1
