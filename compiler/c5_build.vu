@@ -306,6 +306,177 @@ fn etext(g: G, n: Str) -> Str:
     cases.push("case {k}: " + join(parts, " ") + " break;")
   return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (v->tag) {{ " + join(cases, " ") + " default: break; }} return s; }}"
 
+# ---- What gen_fn_node finds in a function's body before generating it (round 15C)
+# For each plain function in build's queue (not a generic instance, an extern or a copy), the facts
+# gen_fn_node works out from its body alone are found before the queue is generated, on the par pool's
+# threads: whether a let reads from_json (jview_scan), whether the body names the function (its stack
+# budget), the map keys looked up twice (hc_names_of), the lists' element ranges and the lets
+# (elem_facts) and the never-negative Ints (nn_names, nn_lens). Each reads only the body, the
+# parameters and what build's preparations left in g, which the queue doesn't change: g's consts and
+# functions (by name), the functions the range proofs follow and the fields' ranges. elem_facts also
+# reads the names in scope, which at a function's start are the aggregate consts its body names: a
+# function naming one works it out in place. What may change by the time the function is generated
+# (whether a field is named len, the unordered loops' lane copies) is kept with the facts and checked
+# then, and they're worked out in place when it differs.
+type PreFn:
+  jz: Bool                 # a let reads from_json
+  self_ref: Bool           # the body names the function
+  hc: {Str: Bool}
+  ef_ok: Bool              # elem_iv and lets found (no aggregate const named)
+  elem_iv: {Str: IV}
+  lets: {Str: Node}
+  nn_ok: Bool
+  lenf: Bool               # g.len_field nn was found with
+  nn: {Str: Bool}
+  nn_len: {Str: Str}
+
+# (a whole-program pass with fewer functions than this runs on the calling thread: it doesn't start the
+# pool's threads, and small programs run no par loop at all)
+const PAR_MIN = 48
+
+fn pre_scan(var g: G, items: [Node]):
+  g.pre = []
+  g.pre_of = {}
+  var nodes: [Int] = []
+  var names: [Str] = []
+  for qi in 0..g.fn_queue.len:
+    let name = g.fn_queue[qi]
+    if name in g.fn_inst or name in g.pre_of or not (name in g.fns): continue
+    let ii = g.fns[name].item
+    if ii < 0 or items[ii].op == "extern" or items[ii].k != "fn" or items[ii].kids.len < 2 or items[ii].name != name: continue
+    g.pre_of[name] = names.len
+    nodes.push(ii)
+    names.push(name + "")
+  # (at a function's start no name is in scope but its aggregate consts: g.live as gen_fn_node leaves
+  # it then, so lookup finds nothing)
+  g.scopes = []
+  g.live = {}
+  let ef_on = g.elem_iv.len == 0 and not g.unord_lanes
+  let nn_on = not g.c_off
+  # (nn_expr reads g.len_field: as gen_fn_node will find it, which pre_take checks)
+  let lenf = len_field_of(g)
+  g.len_field = lenf
+  var res: [PreFn] = []
+  for i in 0..names.len: res.push(PreFn(false, false, {}, false, {}, {}, false, false, {}, {}))
+  if names.len < PAR_MIN:
+    for i in 0..names.len: res[i] = pre_one(g, items[nodes[i]], names[i], ef_on, nn_on, lenf)
+  else:
+    par for i in 0..names.len:
+      res[i] = pre_one(g, items[nodes[i]], names[i], ef_on, nn_on, lenf)
+  swap(&g.pre, &res)
+
+fn pre_one(g: G, node: Node, name: Str, ef_on: Bool, nn_on: Bool, lenf: Bool) -> PreFn:
+  let body = node.kids[1]
+  var r = PreFn(jz_any(body), mentions_name(body, name), hc_names_of(body), false, {}, {}, false, lenf, {}, {})
+  if ef_on:
+    var named = false
+    if g.agg_consts.len > 0:
+      var ns: {Str: Bool} = {}
+      collect_names(body, &ns)
+      for n, t in g.agg_consts:
+        if n in ns: named = true
+    if not named:
+      var iv: {Str: IV} = {}
+      var lets: {Str: Node} = {}
+      ef_compute(g, body, &iv, &lets)
+      swap(&r.elem_iv, &iv)
+      swap(&r.lets, &lets)
+      r.ef_ok = true
+  if nn_on:
+    r.nn = nn_names(g, body, g.fns[name].params)
+    r.nn_len = nn_lens(body, r.nn)
+    r.nn_ok = true
+  return r
+
+# gen_fn_node's elem_facts and hc_names_of, from pre_scan's entry pi when it holds
+fn pre_take(var g: G, pi: Int, node: Node, params: [Param]):
+  if g.pre[pi].ef_ok and not g.unord_lanes and not g.pre_check:
+    var iv: {Str: IV} = {}
+    swap(&iv, &g.pre[pi].elem_iv)
+    g.elem_iv = iv
+    var lets: {Str: Node} = {}
+    swap(&lets, &g.pre[pi].lets)
+    g.fn_lets = lets
+    var hc: {Str: Bool} = {}
+    swap(&hc, &g.pre[pi].hc)
+    g.hc_names = hc
+    return
+  elem_facts(&g, node.kids[1])
+  g.hc_names = hc_names_of(node.kids[1])
+  if g.pre_check:
+    let nm = node.name
+    if g.pre[pi].ef_ok and not g.unord_lanes:
+      if not same_ivmap(g.elem_iv, g.pre[pi].elem_iv) or not same_nmap(g.fn_lets, g.pre[pi].lets): panic("vuc: pre_scan's elem facts wrong for " + nm)
+    if not same_bmap(g.hc_names, g.pre[pi].hc): panic("vuc: pre_scan's hc names wrong for " + nm)
+    if g.pre[pi].self_ref != mentions_name(node.kids[1], node.name): panic("vuc: pre_scan's self_ref wrong for " + nm)
+    var cands: [Node] = []
+    jz_lets(node.kids[1], &cands)
+    if g.pre[pi].jz != (cands.len > 0): panic("vuc: pre_scan's jz wrong for " + nm)
+
+# whether a let in n reads from_json, outside closures and nested functions (jz_lets finds them)
+fn jz_any(n: Node) -> Bool:
+  if n.k == "lambda" or n.k == "fnstmt": return false
+  if n.k == "let" and n.kids.len == 1 and n.kids[0].kids.len > 0 and (n.kids[0].k == "try" or n.kids[0].k == "orelse"):
+    let c = n.kids[0].kids[0]
+    if c.k == "call" and c.kids.len > 0 and c.kids[0].k == "name" and c.kids[0].name == "from_json": return true
+  for c in n.kids:
+    if jz_any(c): return true
+  return false
+
+# whether some struct, enum or generic type has a field named len (gen_fn_node's g.len_field)
+fn len_field_of(g: G) -> Bool:
+  for sn, si in g.structs:
+    for f in si.fields:
+      if f.name == "len": return true
+  for en, ei in g.enums:
+    for v in ei.variants:
+      for f in v.fields:
+        if f.name == "len": return true
+  for tn2, tnode in g.gtype_nodes:
+    if node_names_len(tnode): return true
+  return false
+
+# (VU_PRE_CHECK: maps compared in order)
+fn same_bmap(a: {Str: Bool}, b: {Str: Bool}) -> Bool:
+  if a.len != b.len: return false
+  var ka: [Str] = []
+  for k, v in a: ka.push(k + "")
+  var i = 0
+  for k, v in b:
+    if k != ka[i] or v != a[k]: return false
+    i += 1
+  return true
+
+fn same_smap(a: {Str: Str}, b: {Str: Str}) -> Bool:
+  if a.len != b.len: return false
+  var ka: [Str] = []
+  for k, v in a: ka.push(k + "")
+  var i = 0
+  for k, v in b:
+    if k != ka[i] or v != a[k]: return false
+    i += 1
+  return true
+
+fn same_ivmap(a: {Str: IV}, b: {Str: IV}) -> Bool:
+  if a.len != b.len: return false
+  var ka: [Str] = []
+  for k, v in a: ka.push(k + "")
+  var i = 0
+  for k, v in b:
+    if k != ka[i] or v.ok != a[k].ok or v.lo != a[k].lo or v.hi != a[k].hi or not same_strs(v.deps, a[k].deps): return false
+    i += 1
+  return true
+
+fn same_nmap(a: {Str: Node}, b: {Str: Node}) -> Bool:
+  if a.len != b.len: return false
+  var ka: [Str] = []
+  for k, v in a: ka.push(k + "")
+  var i = 0
+  for k, v in b:
+    if k != ka[i] or v.id != a[k].id or v.k != a[k].k or v.kids.len != a[k].kids.len: return false
+    i += 1
+  return true
+
 fn gen_fn(var g: G, items: [Node], name: Str):
   let ii = g.fns[name].item
   if ii < 0:
@@ -329,6 +500,10 @@ fn node_names_len(e: Node) -> Bool:
   return false
 
 fn gen_fn_node(var g: G, node: Node, name: Str):
+  # (the facts pre_scan found for this function, when build's queue generates it: -1 otherwise, and for
+  # the copies and functions this one makes)
+  let pi = g.pre_cur
+  g.pre_cur = -1
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
   let params = copy_params(g.fns[name].params)
   let ret = g.fns[name].ret
@@ -345,14 +520,17 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.elem_iv = {}
     g.fn_lets = {}
     g.hc_names = {}
+  elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
   else: jview_scan(&g, node, params)
   g.scopes = []
   g.live = {}
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
   if not g.lean:
-    elem_facts(&g, node.kids[1])
-    g.hc_names = hc_names_of(node.kids[1])
+    if pi >= 0: pre_take(&g, pi, node, params)
+    else:
+      elem_facts(&g, node.kids[1])
+      g.hc_names = hc_names_of(node.kids[1])
   g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
@@ -380,7 +558,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # (a function whose body has no name spelled like its own can't name itself: not walked in a lean
   # build, where no pass makes functions or renames calls before this)
   let sf = g.lean and g.memo == "" and node.id in g.self_free
-  if node.kids.len > 1 and not sf and mentions_name(node.kids[1], node.name): g.stack_budget = 256
+  if pi >= 0 and not g.pre_check:
+    if g.pre[pi].self_ref: g.stack_budget = 256
+  elif node.kids.len > 1 and not sf and mentions_name(node.kids[1], node.name): g.stack_budget = 256
   if sf and g.sf_check and node.kids.len > 1 and mentions_name(node.kids[1], node.name): panic("vuc: self_free wrong for " + node.name)
   g.cur_kbase = g.kbase.get(name, "")
   if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
@@ -438,8 +618,18 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
         if node_names_len(tnode): lf = true
       g.len_field = lf
       g.len_field_known = true
-    g.nn = nn_names(g, node.kids[1], params)
-    g.nn_len = nn_lens(node.kids[1], g.nn)
+    if pi >= 0 and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field and not g.pre_check:
+      var nn: {Str: Bool} = {}
+      swap(&nn, &g.pre[pi].nn)
+      g.nn = nn
+      var nl: {Str: Str} = {}
+      swap(&nl, &g.pre[pi].nn_len)
+      g.nn_len = nl
+    else:
+      g.nn = nn_names(g, node.kids[1], params)
+      g.nn_len = nn_lens(node.kids[1], g.nn)
+      if pi >= 0 and g.pre_check and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field:
+        if not same_bmap(g.nn, g.pre[pi].nn) or not same_smap(g.nn_len, g.pre[pi].nn_len): panic("vuc: pre_scan's nn wrong for " + name)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -523,15 +713,23 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
   var roots: [Int] = []
   var vals: [Int] = []
   var has_par = false
+  # (each body scanned on its own, on the par pool's threads when there are many, and the roots and
+  # values put together in the bodies' order)
+  var rts: [[Int]] = []
+  var vls: [[Int]] = []
   for i in 0..n:
-    var refs: [Int] = []
-    if i < nf:
-      c_refs(g.bodies[i], ids, pats, &refs, &vals)
-      if par_roots(g.bodies[i], ids, pats, &roots): has_par = true
-    elif i - nf in g.lam_bodies:
-      c_refs(g.lam_bodies[i - nf], ids, pats, &refs, &vals)
-      if par_roots(g.lam_bodies[i - nf], ids, pats, &roots): has_par = true
-    edges[i] = refs
+    rts.push([])
+    vls.push([])
+  var hp = [false] * n
+  if n < PAR_MIN:
+    for i in 0..n: hp[i] = ffi_scan(g, i, nf, ids, pats, &edges[i], &vls[i], &rts[i])
+  else:
+    par for i in 0..n:
+      hp[i] = ffi_scan(g, i, nf, ids, pats, &edges[i], &vls[i], &rts[i])
+  for i in 0..n:
+    if hp[i]: has_par = true
+    for r in rts[i]: roots.push(r)
+    for v in vls[i]: vals.push(v)
   if has_par:
     for v in vals: roots.push(v)
     for o in outside:
@@ -551,6 +749,17 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
     if not reached[i] and mark in g.bodies[i]: g.bodies[i] = g.bodies[i].replace(mark, "\n    VU_FFI_OFF;")
   for k in 1..nlam + 1:
     if k in g.lam_bodies and not reached[nf + k] and mark in g.lam_bodies[k]: g.lam_bodies[k] = g.lam_bodies[k].replace(mark, "\n    VU_FFI_OFF;")
+
+# ffi_reach's scan of body i (a function's, or past nf a closure's): what it names into refs and vals,
+# its par loops' roots into roots, and whether it has a par loop
+fn ffi_scan(g: G, i: Int, nf: Int, ids: {Str: Int}, pats: [Str], var refs: [Int], var vals: [Int], var roots: [Int]) -> Bool:
+  if i < nf:
+    c_refs(g.bodies[i], ids, pats, &refs, &vals)
+    return par_roots(g.bodies[i], ids, pats, &roots)
+  if i - nf in g.lam_bodies:
+    c_refs(g.lam_bodies[i - nf], ids, pats, &refs, &vals)
+    return par_roots(g.lam_bodies[i - nf], ids, pats, &roots)
+  return false
 
 # The functions a function's par loops' bodies name (the block after each "#pragma omp parallel"), and
 # whether it has one.
@@ -661,7 +870,21 @@ fn onecall_prepare(var g: G, items: [Node]):
   if not ("main" in g.fns) or g.fns["main"].item < 0: return
   var refs: {Str: Int} = {}
   var fields: {Str: Bool} = {}
-  for it in items: oc_refs(it, &refs, &fields)
+  if items.len < PAR_MIN:
+    for it in items: oc_refs(it, &refs, &fields)
+  else:
+    # (each item counted on its own, on the par pool's threads, and the counts added: only a name's
+    # count and whether a field is named are read below, not the maps' order)
+    var rs: [{Str: Int}] = []
+    var fs: [{Str: Bool}] = []
+    for i in 0..items.len:
+      rs.push({})
+      fs.push({})
+    par for i in 0..items.len:
+      oc_refs(items[i], &rs[i], &fs[i])
+    for i in 0..items.len:
+      for n, c in rs[i]: refs[n] = refs.get(n, 0) + c
+      for n, b in fs[i]: fields[n] = true
   var cand: {Str: Bool} = {}
   var lasts: {Str: Bool} = {}
   for name, f in g.fns:
@@ -1092,32 +1315,23 @@ fn wp_prepare(var g: G, items: [Node]):
   var pms: [{Str: Int}] = []
   var sts: [[[Str]]] = []   # each function's own paths for each parameter, cut (wp_cut)
   var dyns: [[WpCall]] = []
-  for ii in fis:
-    let it = items[ii]
+  # (each function walked on its own, on the par pool's threads when there are many: wp_one)
+  var ones: [WpOne] = []
+  for fi in 0..fis.len: ones.push(WpOne({}, [], []))
+  if fis.len < PAR_MIN:
+    for fi in 0..fis.len: ones[fi] = wp_one(g, items[fis[fi]])
+  else:
+    par for fi in 0..fis.len:
+      ones[fi] = wp_one(g, items[fis[fi]])
+  for fi in 0..fis.len:
     var pm: {Str: Int} = {}
-    for j in 0..g.fns[it.name].params.len:
-      let pa = g.fns[it.name].params[j]
-      if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
-    var st: {Str: Bool} = {}
-    var dy: [WpCall] = []
-    wp_walk(g, it.kids[1], pm, &st, &dy)
-    var per: [[Str]] = []
-    for j in 0..g.fns[it.name].params.len:
-      let pre = "{j}|"
-      var ps: [Str] = []
-      for k, _ in st:
-        if k.startswith(pre): ps.push(wp_cut(k[pre.len..k.len], 6))
-      per.push(ps)
-    # (the same call written many times reads the same paths: one is enough)
-    var seen: {Str: Bool} = {}
-    var dy1: [WpCall] = []
-    for d in dy:
-      let key = "{d.j}|{d.cut}|" + d.p + "|" + d.k
-      if key in seen: continue
-      seen[key] = true
-      dy1.push(WpCall(d.k + "", d.j, d.p + "", d.cut))
+    swap(&pm, &ones[fi].pm)
     pms.push(pm)
+    var per: [[Str]] = []
+    swap(&per, &ones[fi].per)
     sts.push(per)
+    var dy1: [WpCall] = []
+    swap(&dy1, &ones[fi].dyn)
     dyns.push(dy1)
   # (a function is worked out again only when a path list its calls read changed since it last was:
   # the same lists as walking every function each round, in the same rounds)
@@ -1229,6 +1443,38 @@ fn wp_prepare(var g: G, items: [Node]):
           wpi[k] = nowi
           kst[k] = stamp
           changed = true
+
+# One function's part of wp_prepare: its var parameters' indexes, the paths its body writes under each
+# (cut), and its calls that pass one on (each once).
+type WpOne:
+  pm: {Str: Int}
+  per: [[Str]]
+  dyn: [WpCall]
+
+fn wp_one(g: G, it: Node) -> WpOne:
+  var pm: {Str: Int} = {}
+  for j in 0..g.fns[it.name].params.len:
+    let pa = g.fns[it.name].params[j]
+    if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
+  var st: {Str: Bool} = {}
+  var dy: [WpCall] = []
+  wp_walk(g, it.kids[1], pm, &st, &dy)
+  var per: [[Str]] = []
+  for j in 0..g.fns[it.name].params.len:
+    let pre = "{j}|"
+    var ps: [Str] = []
+    for k, _ in st:
+      if k.startswith(pre): ps.push(wp_cut(k[pre.len..k.len], 6))
+    per.push(ps)
+  # (the same call written many times reads the same paths: one is enough)
+  var seen: {Str: Bool} = {}
+  var dy1: [WpCall] = []
+  for d in dy:
+    let key = "{d.j}|{d.cut}|" + d.p + "|" + d.k
+    if key in seen: continue
+    seen[key] = true
+    dy1.push(WpCall(d.k + "", d.j, d.p + "", d.cut))
+  return WpOne(pm, per, dy1)
 
 # Write paths interned (wp_prepare): each path's id, its text, and the ids of the paths it is under
 # (its prefixes that end before a '.', "" aside)
@@ -1473,12 +1719,27 @@ fn len_prepare(var g: G, items: [Node]):
     if f.ret in lens and lens[f.ret] != one: lens[f.ret] = -1
     else: lens[f.ret] = one
   # and list literals of structs given to variables (var bodies = [Body(...), ...])
+  # (each function walked on its own, on the par pool's threads when there are many)
+  var lis: [Int] = []
   for name, f in g.fns:
     if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
     if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    lis.push(f.item)
+  var ltys: [[Str]] = []
+  var lls: [[Int]] = []
+  for k in 0..lis.len:
+    ltys.push([])
+    lls.push([])
+  if lis.len < PAR_MIN:
+    for k in 0..lis.len: len_literals(g, items[lis[k]].kids[1], &ltys[k], &lls[k])
+  else:
+    par for k in 0..lis.len:
+      len_literals(g, items[lis[k]].kids[1], &ltys[k], &lls[k])
+  for li in 0..lis.len:
     var tys: [Str] = []
+    swap(&tys, &ltys[li])
     var ls: [Int] = []
-    len_literals(g, items[f.item].kids[1], &tys, &ls)
+    swap(&ls, &lls[li])
     for i in 0..tys.len:
       var one = ls[i]
       if one < 2 or one > 16: one = -1
@@ -2150,13 +2411,25 @@ fn sk_index(key: Str) -> Int:
 fn thread_scan(var g: G, items: [Node]):
   var calls: {Str: [Str]} = {}
   var found: {Str: Bool} = {}
+  # (each function walked on its own, on the par pool's threads when there are many)
+  var names: [Str] = []
+  var iis: [Int] = []
   for name, f in g.fns:
-    var own = true
+    names.push(name + "")
+    iis.push(f.item)
+  var owns = [true] * names.len
+  var css: [[Str]] = []
+  for i in 0..names.len: css.push([])
+  if names.len < PAR_MIN:
+    for i in 0..names.len: owns[i] = thr_one(g, items, iis[i], &css[i])
+  else:
+    par for i in 0..names.len:
+      owns[i] = thr_one(g, items, iis[i], &css[i])
+  for i in 0..names.len:
+    found[names[i]] = owns[i]
     var cs: [Str] = []
-    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
-      own = thr_walk(g, items[f.item], &cs)
-    found[name] = own
-    calls[name] = cs
+    swap(&cs, &css[i])
+    calls[names[i]] = cs
   swap(&found, &g.thr)
   var changed = true
   while changed:
@@ -2168,6 +2441,10 @@ fn thread_scan(var g: G, items: [Node]):
           g.thr[name] = true
           changed = true
           break
+
+fn thr_one(g: G, items: [Node], ii: Int, var cs: [Str]) -> Bool:
+  if ii >= 0 and ii < items.len and items[ii].op != "extern": return thr_walk(g, items[ii], &cs)
+  return true
 
 fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
   if e.k == "if" and e.op == "parmap":
@@ -2777,6 +3054,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     wp_prepare(&g, items)
     bp_prepare(&g, items)
     field_ranges(&g, items)
+  if not g.lean: pre_scan(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -2796,10 +3074,14 @@ fn build(var g: G, items: [Node]) -> [Str]:
       swap(&saved, &g.tenv)
     else:
       g.fj_main = true
+      g.pre_cur = g.pre_of.get(name, -1)
       gen_fn(&g, items, name)
+      g.pre_cur = -1
       g.fj_main = false
       if name in g.fj_fns: gen_fjs_fn(&g, items, name)
       if name in g.len_spec: gen_len_fn(&g, items, name)
+  g.pre = []
+  g.pre_of = {}
   # the tried copies of functions that tried loops call (they may call more)
   # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
@@ -4023,6 +4305,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   swap(&g.file_caps, &file_caps)
   swap(&g.self_free, &self_free)
   g.sf_check = os.env("VU_SF_CHECK") == "1"
+  g.pre_check = os.env("VU_PRE_CHECK") == "1"
   # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
   if not versions:
     g.vdepth = 1000
@@ -4463,22 +4746,43 @@ fn pure_scan(items: [Node]) -> PureScan:
         if m.k == "fn" and m.kids.len >= 2:
           if not (m.name in ps.methods): ps.methods[m.name] = []
           ps.methods[m.name].push(it.ty + "." + m.name)
-  for it in items:
+  # (the functions and methods, item and kid; each walked on its own, on the par pool's threads when
+  # there are many, and put together in order)
+  var tis: [Int] = []
+  var tms: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
     if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
-      var cs: [Str] = []
-      ps.why0.push(pure_one(it, ps, &cs))
-      ps.calls.push(cs)
+      tis.push(ii)
+      tms.push(-1)
       ps.fns[it.name] = ps.names.len
       ps.names.push(it.name + "")
     elif it.k == "impl":
-      for m in it.kids:
+      for mi in 0..it.kids.len:
+        let m = it.kids[mi]
         if m.k != "fn" or m.kids.len < 2: continue
-        var cs: [Str] = []
-        ps.why0.push(pure_one(m, ps, &cs))
-        ps.calls.push(cs)
+        tis.push(ii)
+        tms.push(mi)
         ps.fns[it.ty + "." + m.name] = ps.names.len
         ps.names.push(it.ty + "." + m.name)
+  var whys: [Str] = []
+  var calls: [[Str]] = []
+  for t in 0..tis.len:
+    whys.push("")
+    calls.push([])
+  if tis.len < PAR_MIN:
+    for t in 0..tis.len: whys[t] = pure_one_of(items, tis[t], tms[t], ps, &calls[t])
+  else:
+    par for t in 0..tis.len:
+      whys[t] = pure_one_of(items, tis[t], tms[t], ps, &calls[t])
+  swap(&calls, &ps.calls)
+  swap(&ps.why0, &whys)
   return ps
+
+# pure_one of item ii (mi -1), or of its kid mi (a method)
+fn pure_one_of(items: [Node], ii: Int, mi: Int, ps: PureScan, var cs: [Str]) -> Str:
+  if mi < 0: return pure_one(items[ii], ps, &cs)
+  return pure_one(items[ii].kids[mi], ps, &cs)
 
 fn copy_strmap(m: {Str: Str}) -> {Str: Str}:
   var r: {Str: Str} = {}

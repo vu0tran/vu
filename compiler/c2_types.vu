@@ -480,6 +480,12 @@ type G:
   pf_vt: [Str] = []         # its C value type
   pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)
   live: {Str: Int} = {}     # each name's variable in the innermost scope declaring it (lookup, scope_set)
+  # (what gen_fn_node finds in a plain function's body before generating it, worked out for the queue's
+  # functions on the par pool before the queue is generated: pre_scan in c5_build.vu)
+  pre: [PreFn] = []
+  pre_of: {Str: Int} = {}   # function -> its entry in pre
+  pre_cur: Int = -1         # the entry for the function build's queue is generating now (-1: none)
+  pre_check: Bool = false   # (VU_PRE_CHECK=1: each entry checked against working it out in place, for tests)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
