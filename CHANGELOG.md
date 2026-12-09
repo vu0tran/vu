@@ -15136,3 +15136,69 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22K: a narrow list's element stores always inlined (branch vu-r22k)
+
+The question: which benchmark is furthest from the same algorithm in plain C, and why. Each of the
+seven examples against a C version (bench/*.c, and a scratch nbody.c), all with Vu's release flags
+(`-O3 -fno-stack-protector -mcpu=native -fwrapv -fno-math-errno -fno-trapping-math
+-ffp-contract=off`), Apple clang 21, one thread, macOS M1 Max, instructions retired:
+
+| program | Vu | C | Vu / C |
+|---|---|---|---|
+| binarytrees 18 | 2.83 G | 28.6 G (malloc per node) | 0.10 |
+| fannkuch 10 | 1.336 G | 1.157 G (bench/fk.c: 32-bit ints on the stack) | 1.15 |
+| nbody 5,000,000 | 0.874 G | 1.527 G | 0.57 |
+| nsieve 11 | 0.643 G | 0.647 G | 0.99 |
+| spectralnorm 2000 | 1.216 G | 1.229 G | 0.99 |
+| mandelbrot 4000 | 3.250 G | 3.660 G | 0.89 |
+| render 128 16 | 1.348 G | 1.306 G | 1.03 |
+
+fannkuch was the gap. Against the same C with 64-bit ints in malloc'd arrays and 64-bit indexes
+(what Vu's `[Int]` is), fannkuch 11 took 16.34 G against 13.41 G (+22%), 2.11 s against 2.02 s user.
+Its flip loop's machine code was the C's (8 instructions a swap, the bounds check hoisted); the
+difference was around it. Hand-patched C measured each part: the overflow checks 0.73 G, the
+bounds checks left 1.41 G (both required), and the rest came from the lists living in memory:
+`main` has a copy of its loop for each width of its three narrow `[Int]`s (15 copies), and in the
+copies that never run clang left `vu_nset_u` out of line: 83 calls taking `&v_perm1`, `&v_count`.
+One call taking a list's address keeps that list's header in memory in the whole function, so the
+hot copy reloaded lengths and buffers from the stack after every store and every `memmove`.
+`VU_NL_OUT` (which passes a copy of the header to out-of-line calls) was there to prevent exactly
+this, and its comment assumed the fast paths were always inlined; `vu_nget`, `vu_nset_u`,
+`vu_nset`, `vu_vf_nget`, `vu_npop`, `vu_nl_settle`, `vu_nrep` and `vu_nl_free` were only `inline`.
+
+The change (`compiler/rt/runtime.c`): those are `always_inline` now. Inlining every store also
+inlined `vu_nset_u`'s general way (two switches on the width) into the 390 `vu_nsetk_u` sites of
+the copies, which doubled clang's time on fannkuch's C (1.39 -> 2.91 s, measured on the emitted C)
+for no speed. That way (taken only once a list widened in a loop's copy that guessed its width) is
+now `vu_nset_slow`, out of line on a copy of the header: 1.80 s, the same speed.
+
+Measured (median of 5, alternated, machine shared with another agent's builds):
+
+| | before | after | C, 64-bit (scratch) | C, bench/fk.c |
+|---|---|---|---|---|
+| fannkuch 11, instructions | 16.344 G | 15.096 G (-7.6%) | 13.405 G | 14.677 G |
+| fannkuch 11, user time | 2.11 s | 2.04 s (-3.3%) | 2.02 s | 2.10 s |
+| `vu build --release examples/fannkuch.vu`, user | 2.12 s | 2.42 s | | |
+
+So fannkuch now runs within 1% of the 64-bit C's time (and faster than bench/fk.c's 32-bit one);
+the instructions left over it are the overflow and bounds checks, which the language requires.
+bench/run.py against base-r21 (3 runs; 5 for the examples): fannkuch 10 -8.0%, json -0.5%,
+binarytrees -0.14%, vuc_check, vtsc, vlint1, vgolint, vjq, vknip, nbody, nsieve, spectral, render
+within +-0.10%; mandel +0.18% once, then -0.00% (7 runs: its machine code is unchanged). Every
+output's md5 is the same. vgolint's release build: 90-91 s user against 92-98 s before (noise,
+not a gain). gcc 14 builds fannkuch and the narrow-list tests (1380, 2062, 5290) with the same output.
+
+Attack rounds:
+- Round 1 (5290-5293): three narrow `[Int]`s at every width in one function, widened by stores in
+  loops that read the others, a reversal and a rotation in place, a `var` parameter that widens one;
+  a store past the end of a 1-byte list with a value that would widen it (the bounds panic, on the
+  store's line, nothing written); reads at -1 in a loop of reversals; a pop past empty. Found
+  nothing (try.sh each: ASan/UBSan/LSan the same, no C warnings; panic lines checked by hand).
+- Round 2 (5294, after `vu_nset_slow`): a loop's copy that guessed 1 byte, its list widened to 2, 4
+  and 8 bytes in the loop, the out-of-line store reached at each (52 `vu_nsetk` sites in its C), a
+  second list read and stored in the same loop. Found nothing.
+- `tests/run_quick.sh 529 nl_ narrow oob pop list_ widen`: 100 passed.
+
+Not checked: Linux and gcc's speed (the gain is from clang's inlining choices on macOS; gcc 14 was
+only checked for output), and the full gate (left to the coordinator).

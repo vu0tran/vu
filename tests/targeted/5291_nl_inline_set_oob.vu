@@ -1,0 +1,12 @@
+# attack: a store past the end of an [Int] kept narrow (1 byte, 2^20 long) whose value would also widen it: the bounds check comes first, on the store's line, with the list's length, nothing widened or written
+# expect: panic index 1048576 out of bounds for a list of length 1048576
+fn main():
+  var xs = [0] * (1 << 20)
+  var k = 0
+  for i in 0..xs.len:
+    xs[i] = i % 100
+    k += xs[i]
+  print("{k}")
+  let j = xs.len
+  xs[j] = 5000000000
+  print("{xs[0]}")
