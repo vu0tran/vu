@@ -1,0 +1,19 @@
+# attack: several tasks on different threads, each with a line in print's buffer, released at the same moment, all panic at once: one report, the first panic's message, and the panicking threads never flush stdout's buffer together (only the one that reports does, ThreadSanitizer on Linux saw two flushes race: Round 22A)
+# expect: panic index 7 out of bounds for a list of length 2
+fn boom(id: Int, own go: Chan[Int], own done: Chan[Int]):
+  var h = id
+  for k in 0..2000: h = (h * 31 + k) & 1023
+  print("task {id} {h}")
+  let k = go.recv() else return
+  let xs = [1, 2]
+  done.send(xs[k + id - id])
+
+fn main() throws:
+  print("start")
+  let go: Chan[Int] = chan(16)
+  let done: Chan[Int] = chan(16)
+  for i in 0..8:
+    spawn boom(i, go, done)
+  for _ in 0..8: go.send(7)
+  let v = done.recv()?
+  print("{v}")

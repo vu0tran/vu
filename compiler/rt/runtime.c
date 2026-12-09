@@ -438,8 +438,24 @@ VU_G size_t vu_olen, vu_ocap;
 #define VU_OLOCK() ((void)0)
 #define VU_OUNLOCK() ((void)0)
 #else
+/* (ThreadSanitizer on Linux doesn't see flockfile, glibc's own lock: the buffer's accesses under it
+   are told to it as an acquire and a release on stdout, in TSan builds only) */
+#if defined(__SANITIZE_THREAD__)
+#define VU_TSAN_OLOCK 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define VU_TSAN_OLOCK 1
+#endif
+#endif
+#ifdef VU_TSAN_OLOCK
+void __tsan_acquire(void *addr);
+void __tsan_release(void *addr);
+#define VU_OLOCK() (flockfile(stdout), __tsan_acquire(stdout))
+#define VU_OUNLOCK() (__tsan_release(stdout), funlockfile(stdout))
+#else
 #define VU_OLOCK() flockfile(stdout)
 #define VU_OUNLOCK() funlockfile(stdout)
+#endif
 #endif
 static void vu_oflush(void) {
     VU_OLOCK();
@@ -704,12 +720,28 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
     vu_pflush();
 }
 #endif
+/* Before a panic's report: what print buffered goes out first, flushed by the thread that reports
+   (vu_report_lock taken first, as exit does), never by one that won't: a par loop's chunk jumps out
+   (vu_report) and runs again in order on the loop's thread, which flushes; a thread that panics while
+   another reports waits in vu_report_lock without touching the buffer. Two pool threads panicking
+   at once both flushed before (stdout's lock kept them apart, but ThreadSanitizer on Linux doesn't
+   see flockfile, glibc's own lock, and reported a race in vu_oflush: Round 22A). A library's panic
+   (vu_lib_on) jumps back to its caller, so it flushes as before, without the lock. */
+#ifndef VU_PART
+static void vu_fail_flush(void) {
+#if defined(VU_PAR) && !defined(_OPENMP)
+    if (vu_ap_jmp) return;
+#endif
+    if (!vu_lib_on()) vu_report_lock();
+    vu_oflush();
+}
+#endif
 __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_fail(int line, const char *fmt, ...);
 #ifndef VU_PART
 __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_fail(int line, const char *fmt, ...) {
     va_list ap;
     char small[512];
-    vu_oflush();
+    vu_fail_flush();
     va_start(ap, fmt);
     int n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
@@ -726,7 +758,7 @@ __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_fail(int line, const c
 __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_panic(int line, const char *msg, int64_t n);
 #ifndef VU_PART
 __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_panic(int line, const char *msg, int64_t n) {
-    vu_oflush();
+    vu_fail_flush();
     vu_report(msg, (size_t)(n > 1000000 ? 1000000 : n), line);
     vu_exit101();
 }
@@ -735,8 +767,8 @@ __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_panic(int line, const 
 VU_ONCE int vu_uncaught(const char *msg, size_t n);
 #ifndef VU_PART
 VU_ONCE int vu_uncaught(const char *msg, size_t n) {
-    vu_oflush();
     vu_report_lock();
+    vu_oflush();
     if (vu_json) { vu_pstr("{\"type\": \"error\", \"message\": "); vu_pjson(msg, n); vu_pstr("}\n"); }
     else { vu_pstr("error: "); vu_pput(msg, n); vu_pput("\n", 1); }
     vu_pflush();

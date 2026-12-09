@@ -15136,3 +15136,32 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22A: two threads panicking at once flushed stdout together (branch vu-r22a)
+
+ThreadSanitizer on Linux CI reported a race in `vu_oflush` (called from `vu_fail` on two threads)
+in 1711 and 5181, 7 or 8 runs of 12, before round 21 too. Two causes, both in `rt/runtime.c`:
+
+- Every panic flushed print's buffer first, before `vu_report` decided whether this thread reports
+  at all. A par loop's chunk (parallel recursion's workers included) then jumps out and runs again in
+  order on the loop's thread, which flushes anyway, and a second thread panicking while another
+  reports waits forever in `vu_report_lock`. Now `vu_fail` and `vu_panic` flush in `vu_fail_flush`:
+  nothing in a chunk, otherwise after `vu_report_lock` (as `exit` already did), so only the thread
+  that reports flushes. A library's panic (it jumps back to its caller) still flushes, without the
+  lock. `vu_uncaught` takes the lock before flushing too.
+- stdout's lock around the buffer (`flockfile`) is glibc's own lock, which ThreadSanitizer doesn't
+  intercept on Linux, so the buffer's accesses looked unsynchronized to it. In TSan builds only,
+  `VU_OLOCK`/`VU_OUNLOCK` also tell TSan of an acquire and a release on `stdout`.
+
+Reproduced on macOS (whose TSan does see `flockfile`, so 1711 and 5181 were clean here: 0 of 20
+each) by patching the emitted C's `VU_OLOCK` into an inline-assembly spinlock TSan can't see, as
+glibc's: 1711 with 4 threads reported the race in 14 of 20 runs (two pool threads in `vu_fail`,
+the CI report's stacks); with the panic path's change alone 0 of 20 (1711 and 5181, 2, 4 and 8
+threads), and with the annotation alone 0 of 20. New test 5183 (eight tasks, each with a line in the
+buffer, all panic at once; a `spawn` test, so CI runs it under TSan): under the simulated glibc lock
+it reports races in 18 to 20 of 20 runs, from tasks printing at once (a report Linux CI would have
+made for any concurrent prints from tasks), and none with the annotation; on macOS's TSan 0 of 45.
+
+Output of a panicking program unchanged (the first panic's message, then what was printed before it:
+1711, 5181, 5183 checked). print's hot path is the same C outside TSan builds: vjq 0.8128G -> 0.8127G
+instructions, json 2.3211G -> 2.3182G (3 runs, outputs identical).
