@@ -1341,7 +1341,22 @@ static void *vu_bump(size_t n, size_t al) {
 /* a Shared value's value, writable: only while this is its only handle (no other task can see it) */
 #define VU_SHUNIQ(p, line) ({ __typeof__(p) vu_shu_ = (p); if (__atomic_load_n(&vu_shu_->refs, __ATOMIC_ACQUIRE) != 1) vu_panic(line, "a Shared value's .unique used while it has other handles", sizeof "a Shared value's .unique used while it has other handles" - 1); vu_shu_; })
 /* move: copy the value out and zero the source so its later drop is a no-op */
+#if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)
+/* (ASan builds: a copy of each thread's last 16 moved values (their first 32 bytes, where a Str's or a
+   list's pointer is), so that LeakSanitizer finds them at a panic's exit. A value moved into a function
+   that then panics before storing it (idx(s, 3) panicking in xs[i] after `a` moved into a struct
+   literal's temporary) is dead to the C compiler at the call that never returns: gcc kept it in no
+   register and no stack slot, and the panic was reported as a leak (targeted 4652 on Linux, after
+   unrelated code changed gcc's register choice). Cleared when main returns, so a value leaked after a
+   move is still reported at a normal exit.) */
+VU_G __thread struct vu_mv_slot { unsigned char b[32]; } vu_mv_keep[16];
+VU_G __thread unsigned vu_mv_k;
+#define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memcpy(&vu_mv_keep[vu_mv_k++ & 15], &vu_mv_, sizeof(x) < 32 ? sizeof(x) : 32); memset(&(x), 0, sizeof(x)); vu_mv_; })
+#define VU_MV_KEEP_CLEAR() memset(vu_mv_keep, 0, sizeof vu_mv_keep)
+#else
 #define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memset(&(x), 0, sizeof(x)); vu_mv_; })
+#define VU_MV_KEEP_CLEAR() ((void)0)
+#endif
 
 /* Str: an owned byte string. cap == 0 means the bytes are static text that is never freed;
    the first change copies them into an owned buffer. cap == -1 is a view of another string's bytes
@@ -5942,12 +5957,12 @@ static void vu_prof_start(void) {
     setitimer(ITIMER_PROF, &it, NULL);
 }
 #endif
-VU_X28_FN(static, void *, vu_main_thread, (void *arg), (arg)) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
+VU_X28_FN(static, void *, vu_main_thread, (void *arg), (arg)) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); VU_MV_KEEP_CLEAR(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
 #if defined(VU_ONE_THREAD) && defined(__linux__)
 #include <ucontext.h>
 #include <sys/mman.h>
 VU_G ucontext_t vu_uc_main, vu_uc_vu;   /* (the start's context and main's, see vu_start) */
-static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
+static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); VU_MV_KEEP_CLEAR(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
 #endif
 static void vu_seed_init(void);
 static void vu_guard_init(void *top);

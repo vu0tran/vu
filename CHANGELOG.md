@@ -16590,3 +16590,12 @@ followed by a line break token, so the parser didn't recognize it as skipped and
 expression" in 26 scenario checks (fixed: no line break after the placeholder). (2) My own scenario's
 first edits held a literal backslash-n where a line break was meant (a test mistake: the edit made a lex
 error on both sides).
+
+**Fixed (CI, Linux):** targeted/4652_oc_panic_par failed on main after Round 24 with a LeakSanitizer
+report at the panic: a Str moved into `idx` and then into a struct literal's temporary, the panic coming
+from `xs[i]` before the literal was stored. The temporary is dead to gcc at a call that never returns,
+so gcc kept it in no register or stack slot, and LeakSanitizer couldn't find it at the panic's exit.
+Nothing about moves changed; another change made gcc choose registers differently. ASan builds now keep a
+copy of each thread's last 16 moved values (their first 32 bytes) in a thread-local ring, cleared when
+main returns, so a value leaked after a move is still reported at a normal exit. Release builds are
+unchanged (VU_MV is the same macro). Not reproducible on this Mac (no LeakSanitizer); checked by Linux CI.
