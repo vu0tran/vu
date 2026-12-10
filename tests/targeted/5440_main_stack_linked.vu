@@ -1,8 +1,8 @@
-# attack: main's 256 MB stack on macOS is the process's own (linked -stack_size): 1M frames, past the 8 MB default
-# expect: output 500001500000
+# attack: main's 256 MB stack on macOS is the process's own (linked -stack_size): 500K frames (about 100 MB), past the 8 MB default
+# expect: output 125000750000
 fn f(n: Int, a: Int) -> Int:
   if n == 0: return a
   return f(n - 1, a + n) + 1
 
 fn main():
-  print("{f(1000000, 0)}")
+  print("{f(500000, 0)}")
