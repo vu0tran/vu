@@ -35,6 +35,10 @@ type Parser:
   # with a named argument; and the functions whose body has no name token spelled as their own name)
   ndef: Int = 0
   named: Int = 0
+  # (vu check --state, Round 25A: a file unchanged since the last check that found nothing, whose
+  # top-level functions' bodies an incremental check never reads: the bodies of its ordinary
+  # (non-generic) top-level functions are skipped, not parsed: parse_fn)
+  skel: Bool = false
   named_fns: [Int] = []
   self_free: [Int] = []
   # (a module parsed on the par pool, load_program's parse_mods: an error isn't reported (report stops
@@ -782,7 +786,7 @@ fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
     if bad: return []
   var lines = split_lines(full)
   var dep = 0
-  return lex_lines(ctx, &lines, at_line, base, quiet, 0, full.len, &dep)
+  return lex_lines(ctx, &lines, at_line, base, quiet, 0, full.len, &dep, false)
 
 # A big file's tokens in parts, for parse_split: its lines (after expand_triple) are split before a
 # line that starts with "fn " once the part so far has `part` lines or more (and the rest part / 2),
@@ -793,21 +797,22 @@ fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
 # last are pushed onto done, the last returned. When a part found an error or ends inside brackets,
 # the file is lexed in order instead, unsplit (which reports the error). check (VU_PARSE=split): the
 # tokens compared with the lexer's in order.
-fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool, var done: [[Tok]]) -> [Tok]:
-  if part <= 0: return lex_q(ctx, src, 0, base, quiet)
+# skel: the bodies of top-level ordinary functions skipped (Parser.skel, lex_lines).
+fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool, var done: [[Tok]], skel: Bool) -> [Tok]:
+  if part <= 0 and not skel: return lex_q(ctx, src, 0, base, quiet)
   var bad = false
   let full = expand_triple(ctx, src, base, quiet, &bad)
   if bad: return []
   var lines = split_lines(full)
   var cuts: [Int] = []
-  if lines.len >= 2 * part:
+  if part > 0 and lines.len >= 2 * part:
     var last = 0
     for li in 0..lines.len:
       if li - last >= part and lines.len - li >= part / 2 and lines[li].startswith("fn "):
         cuts.push(li)
         last = li
   var dep = 0
-  if cuts.len == 0: return lex_lines(ctx, &lines, 0, base, quiet, 0, full.len, &dep)
+  if cuts.len == 0: return lex_lines(ctx, &lines, 0, base, quiet, 0, full.len, &dep, skel)
   var chunks: [[Str]] = []
   var bases: [Int] = []
   var ends: [Int] = []
@@ -827,14 +832,14 @@ fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool,
   var deps = [0] * chunks.len
   let per = full.len / chunks.len
   par for j in 0..chunks.len:
-    res[j] = lex_lines(ctx, &chunks[j], 0, bases[j], true, ends[j], per, &deps[j])
+    res[j] = lex_lines(ctx, &chunks[j], 0, bases[j], true, ends[j], per, &deps[j], skel)
   var ok = true
   for j in 0..res.len:
     if res[j].len == 0 or (j < res.len - 1 and deps[j] != 0): ok = false
   if check:
     var rl = split_lines(full)
     var rd = 0
-    let rt = lex_lines(ctx, &rl, 0, base, true, 0, full.len, &rd)
+    let rt = lex_lines(ctx, &rl, 0, base, true, 0, full.len, &rd, skel)
     if ok:
       var k = 0
       for j in 0..res.len:
@@ -845,7 +850,7 @@ fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool,
       if k != rt.len: panic("vuc: the split lex of " + ctx.path + " has {k} tokens, the lex in order {rt.len}")
   if not ok:
     var ls = split_lines(full)
-    return lex_lines(ctx, &ls, 0, base, quiet, 0, full.len, &dep)
+    return lex_lines(ctx, &ls, 0, base, quiet, 0, full.len, &dep, skel)
   for j in 0..res.len - 1:
     var t: [Tok] = []
     swap(&t, &res[j])
@@ -857,10 +862,20 @@ fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool,
 # The tokens of lines (moved out of the list), numbered from base + 1 (or all at_line); end_line (if not
 # 0): the line of the closing DEDENTs and the EOF; nbytes: about the text's length; depth_out: the
 # brackets still open at the end.
-fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int) -> [Tok]:
+# skel (Round 25A: a file unchanged since the last check that found nothing, Parser.skel): the body of
+# a top-level ordinary function (a line at column 0 outside brackets starting `fn ` or `export fn `,
+# with no type parameters, whose signature's lines end with its ':') makes no tokens but an INDENT, one
+# op token "..." on the body's last line that has a token (the line vu check --index gives as the
+# function's end), and its DEDENT: its lines are only scanned for brackets (skip_scan), to the next
+# line at column 0 outside brackets, which ends it as it ends the block.
+fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int, skel: Bool) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
   var depth = 0
+  var in_sig = false   # (skel) the lines of a top-level ordinary function's signature
+  var skipping = false # (skel) a body's lines
+  var sdepth = 0       # (skel) the brackets open in the body skipped
+  var slast = 0        # (skel) the last line of it that has a token
   # (about one token for every 4 to 7 bytes of source)
   toks.reserve(nbytes / 4 + 8)
   for li in 0..lines.len:
@@ -872,6 +887,13 @@ fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, e
     if line.len > 0 and is_space(line[line.len - 1]): line = rstrip(line)
     var b0 = 0
     while b0 < line.len and (line[b0] == ' ' or line[b0] == '\t'): b0 += 1
+    if skipping:
+      if sdepth > 0 or b0 > 0 or b0 == line.len or line[b0] == '#':
+        if skip_scan(line, b0, &sdepth): slast = ln
+        continue
+      skipping = false
+      if slast > 0: toks.push(Tok("op", "...", slast))
+    if skel and depth == 0 and b0 == 0 and skel_fn_line(line): in_sig = true
     if depth == 0:
       if b0 == line.len or line[b0] == '#': continue
       if tab_before(line, b0):
@@ -1009,7 +1031,17 @@ fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, e
     if depth == 0 and toks.len > 0:
       let lk = toks[toks.len - 1].k
       if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", ln))
-  depth_out = depth
+    if in_sig and depth == 0:
+      in_sig = false
+      let n = toks.len
+      if n >= 2 and toks[n - 1].k == "NL" and toks[n - 2].k == "op" and toks[n - 2].v == ":":
+        skipping = true
+        sdepth = 0
+        slast = 0
+        indents.push(indents[indents.len - 1] + 1)
+        toks.push(Tok("INDENT", "", ln))
+  if skipping and slast > 0: toks.push(Tok("op", "...", slast))
+  depth_out = depth + (sdepth if skipping else 0)
   var last_line = base + lines.len
   if at_line > 0: last_line = at_line
   if end_line > 0: last_line = end_line
@@ -1021,6 +1053,65 @@ fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, e
     toks.push(Tok("DEDENT", "", last_line))
   toks.push(Tok("EOF", "", last_line))
   return toks
+
+# (lex_lines, skel) Whether a line at column 0 starts a top-level function with no type parameters.
+fn skel_fn_line(line: Str) -> Bool:
+  var i = 0
+  if line.startswith("export fn "): i = 10
+  elif line.startswith("fn "): i = 3
+  else: return false
+  while i < line.len and line[i] == ' ': i += 1
+  if i >= line.len or not is_name_start(line[i]): return true
+  while i < line.len and is_name_char(line[i]): i += 1
+  while i < line.len and line[i] == ' ': i += 1
+  return i >= line.len or line[i] != '['
+
+# (lex_lines, skel) A body's line passed over: the brackets it opens and closes counted in d, as the
+# lexer counts them (outside strings, characters and comments); whether it has a token.
+fn skip_scan(line: Str, b0: Int, var d: Int) -> Bool:
+  var pos = b0
+  var any = false
+  while pos < line.len:
+    let c = line[pos]
+    if c == ' ' or c == '\t':
+      pos += 1
+      continue
+    if c == '#': break
+    any = true
+    if c == 'r':
+      let re = raw_end(line, pos)
+      if re > 0:
+        pos = re
+        continue
+    if is_name_start(c):
+      pos += 1
+      while pos < line.len and is_name_char(line[pos]): pos += 1
+      continue
+    if c == '"':
+      let se = scan_string(line, pos)
+      if se > 0:
+        pos = se
+        continue
+      var j = pos + 1
+      while j < line.len and line[j] != '"':
+        if line[j] == '\\':
+          if j + 1 >= line.len: break
+          j += utf8_len(line[j + 1]) + 1
+        else: j += 1
+      pos = j + 1
+      continue
+    if c == '\'':
+      var j = pos + 1
+      if j < line.len and line[j] != '\'' and line[j] != '\\': j += utf8_len(line[j])
+      elif j + 1 < line.len and line[j] == '\\': j += 1 + utf8_len(line[j + 1])
+      else: j = -1
+      if j > 0 and j < line.len and line[j] == '\'':
+        pos = j + 1
+        continue
+    if c == '(' or c == '[' or c == '{': d += 1
+    elif c == ')' or c == ']' or c == '}': d = max(0, d - 1)
+    pos += 1
+  return any
 
 fn desc(t: Tok) -> Str:
   if t.k == "NL": return "end of line"
@@ -1131,7 +1222,7 @@ fn parse_program(var p: Parser) -> [Node]:
   var items: [Node] = []
   while not p.dead and not at(p, "EOF"):
     if at_kw(p, "fn"):
-      let it = parse_fn(&p)
+      let it = parse_fn_top(&p, true)
       items.push(it)
     elif at_kw(p, "type"):
       let it = parse_type_decl(&p)
@@ -1142,7 +1233,7 @@ fn parse_program(var p: Parser) -> [Node]:
     elif at(p, "name") and pv(p, 0, "export") and pk(p, 1, "kw") and pv(p, 1, "fn"):
       # export fn: also a plain C function of the same name (vu build --lib)
       skip(&p)
-      var it = parse_fn(&p)
+      var it = parse_fn_top(&p, true)
       it.op = "export"
       items.push(it)
     elif at(p, "name") and pv(p, 0, "extern") and pk(p, 1, "str"):
@@ -1183,8 +1274,8 @@ fn parse_program(var p: Parser) -> [Node]:
 # of a top-level item never looks past the end of its last line (its NL, then the DEDENTs that close
 # its blocks). Each part after the first counts its node ids from 0, and its fn sets fbase as in order
 # (every part starts with a fn), so the names counted from fbase are the same; its ids are then moved up
-# by the ids the parts before it made, with the two kinds of names that hold an absolute id ($cN, a
-# comprehension's list, and __op__X_N, an operator's function). When any part finds an error, the
+# by the ids the parts before it made, with the names that hold an absolute id ($cN, a comprehension's
+# list). When any part finds an error, the
 # tokens are joined again and the file parsed in order, which reports it (or, quiet, marks the parse
 # dead) as before. VU_PARSE=split splits every file at every top-level fn and checks the result against
 # the parse in order (for tests).
@@ -1200,6 +1291,7 @@ fn parse_split(var p: Parser, var heads: [[Tok]], check: Bool) -> [Node]:
     else: swap(&t, &p.toks)
     var q = Parser(Ctx(p.ctx.path + "", [], p.ctx.json), t, 0, 0, p.depth, p.plain)
     q.quiet = true
+    q.skel = p.skel
     if j == 0:
       q.nid = p.nid
       q.fbase = p.fbase
@@ -1274,10 +1366,6 @@ fn renum_node(var n: Node, off: Int):
   if n.id > 0: n.id += off
   if n.name.len > 2 and n.name[0] == '$' and n.name[1] == 'c' and is_digit(n.name[2]):
     n.name = "$c{(int(n.name[2..n.name.len]) else 0) + off}"
-  elif n.k == "fn" and n.name.startswith("__op__"):
-    var u = n.name.len - 1
-    while u > 0 and n.name[u] != '_': u -= 1
-    n.name = n.name[0..u + 1] + "{(int(n.name[u + 1..n.name.len]) else 0) + off}"
   for var c in n.kids: renum_node(&c, off)
 
 # The items as text, every field of every node (VU_PARSE=split's comparison).
@@ -1659,16 +1747,22 @@ fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
   return ps
 
 fn parse_fn(var p: Parser) -> Node:
+  return parse_fn_top(&p, false)
+
+# top: a top-level function (parse_program), whose body p.skel may skip. The body block's ival is the
+# line (packed with its file) of the body's last token, what vu check --index gives as its end.
+fn parse_fn_top(var p: Parser, top: Bool) -> Node:
   p.fbase = p.nid
   let ln = take_line(&p)
   var f = new_node(&p, "fn", ln)
   if at(p, "op") and op_word(p.toks[min(p.i, p.toks.len - 1)].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
-    f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+    # (numbered by its line, which holds its file: the same however many nodes came before it)
+    f.name = "__op__" + op_word(take_v(&p)) + "_{f.line}"
   elif at_op(p, "=="):
     # fn ==(a: V, b: V) -> Bool: a type's own equality, used instead of comparing field by field
     skip(&p)
-    f.name = "__op__eq_{f.id}"
+    f.name = "__op__eq_{f.line}"
   else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
@@ -1686,11 +1780,49 @@ fn parse_fn(var p: Parser) -> Node:
   f.kids.push(ps)
   let named0 = p.named
   let body0 = p.i
-  let body = parse_block(&p)
+  var body = blank_node()
+  if top and p.skel and f.names.len == 0 and at_op(p, ":"): body = skip_body(&p)
+  else: body = parse_block(&p)
+  # (the last token before its NL and DEDENTs)
+  var e = p.i - 1
+  while e > body0 and (p.toks[e].k == "NL" or p.toks[e].k == "DEDENT" or p.toks[e].k == "INDENT" or p.toks[e].k == "EOF"): e -= 1
+  if e > body0 and e < p.toks.len: body.ival = p.toks[e].line
   f.kids.push(body)
   if p.named > named0: p.named_fns.push(f.id)
   if not f.name.startswith("__op__") and not names_tok(p, body0, f.name): p.self_free.push(f.id)
   return f
+
+# A body skipped (Parser.skel): its tokens passed over, to the DEDENT that closes it (or the NL that
+# ends a body on the signature's line), and an empty block in its place. A body whose tokens don't
+# have that shape is parsed, which reports what's wrong.
+fn skip_body(var p: Parser) -> Node:
+  let at0 = p.i
+  skip(&p)
+  var b = new_node(&p, "block", cur_line(p))
+  if at(p, "NL"):
+    skip(&p)
+    if not at(p, "INDENT"):
+      p.i = at0
+      return parse_block(&p)
+    var d = 0
+    while p.i < p.toks.len:
+      let k = p.toks[p.i].k
+      if k == "INDENT": d += 1
+      elif k == "DEDENT":
+        d -= 1
+        if d == 0:
+          p.i += 1
+          return b
+      elif k == "EOF": break
+      p.i += 1
+    p.i = at0
+    return parse_block(&p)
+  while p.i < p.toks.len and p.toks[p.i].k != "NL" and p.toks[p.i].k != "EOF" and p.toks[p.i].k != "INDENT" and p.toks[p.i].k != "DEDENT": p.i += 1
+  if p.i < p.toks.len and p.toks[p.i].k == "NL":
+    p.i += 1
+    return b
+  p.i = at0
+  return parse_block(&p)
 
 # whether a name token in p.toks[a..p.i] is spelled name, or a string's text holds it (an
 # interpolation's tokens are lexed when the string is parsed)
@@ -32271,7 +32403,7 @@ fn norm_path(p: Str) -> Str:
 
 # bufs: texts read in place of files (vu check --buffer, the language server's unsaved text), by
 # norm_path of the file's path.
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int, bufs: {Str: Str}) -> [Node]:
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int, bufs: {Str: Str}, var sk: SkelLoad) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
@@ -32281,15 +32413,23 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   if pmode == 2:
     # (VU_PARSE=check: the main file's quiet parse, thrown away; if it found an error, the parse in
     # order reports it, and the process stops before the panic)
-    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true, pmode)
+    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true, pmode, "*", "")
     if q.dead:
       let qt = lex(ctx, src, 0, 0)
       var qp = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), qt, 0, 0, 0, plain)
       let qi = parse_program(&qp)
       panic("vuc: a quiet parse of " + ctx.path + " found an error the parse in order didn't ({qi.len} items)")
   var heads: [[Tok]] = []
-  let toks = lex_parts(ctx, src, 0, false, split_part(pmode), pmode == 3, &heads)
+  var skel0 = false
+  if sk.on:
+    sk.hashes.push(src_hash(ctx.path, "*", src))
+    skel0 = skel_want(sk, ctx.path, sk.hashes[0])
+    if skel0:
+      sk.used = true
+      sk.nskel += 1
+  let toks = lex_parts(ctx, src, 0, false, split_part(pmode), pmode == 3, &heads, skel0)
   var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
+  p0.skel = skel0
   items.push(parse_split(&p0, &heads, pmode == 3))
   var ndef = p0.ndef
   var named: {Int: Bool} = {}
@@ -32319,6 +32459,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   var fi = 0
   var pend_path: [Str] = []
   var pend_src: [Str] = []
+  var pend_caps: [Str] = []
   while fi < items.len:
     var derr_f = -1
     var derr_line = 0
@@ -32406,12 +32547,22 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         mod_names.push(iname + "")
         pend_path.push(mpath + "")
         pend_src.push(msrc)
+        pend_caps.push(grant_of(pkgs, mowner))
       if derr_msg != "": derr_f = fi
       else: fi += 1
     if pend_path.len > 0:
       let k0 = items.len
-      var got = parse_mods(pend_path, pend_src, k0, ctx.json, plain, pmode)
+      var want: [Str] = []
+      for j in 0..pend_path.len:
+        if not sk.on: want.push("")
+        elif norm_path(pend_path[j]) == sk.focus: want.push("-")
+        else: want.push(sk.want.get(pend_path[j], "-") + "")
+      var got = parse_mods(pend_path, pend_src, k0, ctx.json, plain, pmode, pend_caps, want)
       for j in 0..got.len:
+        if sk.on: sk.hashes.push(got[j].hash + "")
+        if got[j].skel:
+          sk.used = true
+          sk.nskel += 1
         var its: [Node] = []
         swap(&its, &got[j].items)
         items.push(its)
@@ -32422,13 +32573,17 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         swap(&files[files.len - 1].lines, &got[j].lines)
       pend_path = []
       pend_src = []
+      pend_caps = []
     if derr_f >= 0: report(files[derr_f], derr_line, derr_msg)
+  # (bodies skipped: unless the check will be incremental, the whole program is loaded again, before
+  # any name is resolved, so every error is the one a whole load finds; the errors found so far (a
+  # file's text, its parse, its imports) don't depend on what other files hold)
+  if sk.used and not skel_ok(sk, files, items, owners, pkgs):
+    sk.redo = true
+    return []
   # what each file may receive: everything for the program and std ("std" marks std, which may also
   # make an Ffi to call its own C), the vu.pkg grant for a package
-  for o in owners:
-    if o == -2: file_caps.push("std")
-    elif o < 0: file_caps.push("*")
-    else: file_caps.push(pkgs[o].name + ":" + ",".join(pkgs[o].caps))
+  for o in owners: file_caps.push(grant_of(pkgs, o))
   var own: [{Str: Str}] = []
   for k in 0..items.len:
     var prefix = ""
@@ -32527,6 +32682,47 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   np_items(&all, files, ndef, named)
   return all
 
+# A file's grants as file_caps holds them: "*" the program, "std", or the vu.pkg grant of package o.
+fn grant_of(pkgs: [Pkg], o: Int) -> Str:
+  if o == -2: return "std"
+  if o < 0: return "*"
+  return pkgs[o].name + ":" + ",".join(pkgs[o].caps)
+
+# (an incremental check's loading, Round 25A) A file is parsed without its ordinary functions' bodies
+# (Parser.skel) when it isn't the focus and its text (with its path and grants) is the text of the last
+# check that found nothing; skel_ok then says whether the check will be incremental (inc_begin's
+# test, made before names are resolved); if not, the program is loaded again, whole.
+type SkelLoad:
+  on: Bool = false            # --state given: every file's text hashed (hashes, for inc_begin)
+  focus: Str = ""             # norm_path of the focus
+  want: {Str: Str} = {}       # the last check's files: path -> its text's hash
+  old: [IncFile] = []         # the last check's files, in order
+  hashes: [Str] = []
+  used: Bool = false          # some file parsed without bodies
+  nskel: Int = 0              # how many
+  redo: Bool = false          # ... and the check won't be incremental: load again
+
+fn text_hash(path: Str, caps: Str, lines: [Str]) -> Str:
+  return sha256(path + "\n" + caps + "\n" + "\n".join(lines)).hex()
+
+# text_hash of the text src, whose lines are split_lines(src) (the same hash, without joining them)
+fn src_hash(path: Str, caps: Str, src: Str) -> Str:
+  return sha256(path + "\n" + caps + "\n" + src).hex()
+
+fn skel_want(sk: SkelLoad, path: Str, h: Str) -> Bool:
+  if norm_path(path) == sk.focus: return false
+  return path in sk.want and sk.want[path] == h
+
+fn skel_ok(sk: SkelLoad, files: [Ctx], items: [[Node]], owners: [Int], pkgs: [Pkg]) -> Bool:
+  if sk.old.len != files.len or sk.hashes.len != files.len: return false
+  var fo = -1
+  for fi in 0..files.len:
+    if files[fi].path != sk.old[fi].path or grant_of(pkgs, owners[fi]) != sk.old[fi].caps: return false
+    if norm_path(files[fi].path) == sk.focus: fo = fi
+    elif sk.hashes[fi] != sk.old[fi].text: return false
+  if fo < 0: return false
+  return face_hash(files[fo].path, grant_of(pkgs, owners[fo]), files[fo].lines, items[fo], fo) == sk.old[fo].face
+
 # what a file's parser saw for np_items (named arguments) and gen_fn_node (functions that can't name
 # themselves)
 fn np_note(p: Parser, var named: {Int: Bool}, var self_free: {Int: Bool}):
@@ -32542,6 +32738,8 @@ type ModParse:
   self_free: [Int]
   lines: [Str]
   dead: Bool = false
+  hash: Str = ""      # text_hash, when asked for (want)
+  skel: Bool = false  # parsed without bodies
 
 # (a wave with fewer lines than this is parsed on the calling thread: small programs start no threads)
 const PARSE_PAR_MIN = 4000
@@ -32552,7 +32750,9 @@ const PARSE_PAR_MIN = 4000
 # (in the list's order, as files parsed one at a time would stop at) is parsed again, in order, which
 # reports it. pmode (VU_PARSE, for tests): 1 the pool for any number of files, 2 a quiet parse of every
 # file first, on this thread, checked against the parse in order.
-fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode: Int) -> [ModParse]:
+# caps, want: each file's grants, and "" (no hash), "-" (hashed, parsed whole) or the hash of the text
+# whose file is parsed without bodies (SkelLoad).
+fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode: Int, caps: [Str], want: [Str]) -> [ModParse]:
   var res: [ModParse] = []
   var nl = 0
   for j in 0..paths.len:
@@ -32560,18 +32760,18 @@ fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode
     nl += count_lines(srcs[j])
   if pmode == 2:
     for j in 0..paths.len:
-      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode)
-      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
+      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode, caps[j], want[j])
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode, caps[j], want[j])
       if q.dead: panic("vuc: a quiet parse of " + paths[j] + " found an error the parse in order didn't")
     return res
   if pmode == 0 and (paths.len < 2 or nl < PARSE_PAR_MIN):
-    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
+    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode, caps[j], want[j])
     return res
   par for j in 0..paths.len:
-    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode)
+    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode, caps[j], want[j])
   for j in 0..paths.len:
     if res[j].dead:
-      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode, caps[j], want[j])
       panic("vuc: the parse in order of " + paths[j] + " found no error where the quiet one did")
   return res
 
@@ -32582,16 +32782,22 @@ fn count_lines(s: Str) -> Int:
 fn split_part(pmode: Int) -> Int:
   return 1 if pmode == 3 else SPLIT_PART
 
-fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool, pmode: Int) -> ModParse:
+fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool, pmode: Int, caps: Str, want: Str) -> ModParse:
   let mctx = Ctx(path + "", split_lines(src), json)
+  var h = ""
+  if want != "": h = src_hash(path, caps, src)
   var heads: [[Tok]] = []
-  let mtoks = lex_parts(mctx, src, k << 24, quiet, split_part(pmode), pmode == 3, &heads)
+  let skel = want != "" and want != "-" and h == want
+  let mtoks = lex_parts(mctx, src, k << 24, quiet, split_part(pmode), pmode == 3, &heads, skel)
   if mtoks.len == 0: return ModParse([], 0, [], [], [], true)
   # node ids must be unique across files: the caches are keyed by them
   var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
   pm.quiet = quiet
+  pm.skel = skel
   var r = ModParse(parse_split(&pm, &heads, pmode == 3), pm.ndef, [], [], [])
   r.dead = pm.dead
+  r.hash = h
+  r.skel = pm.skel
   swap(&r.named_fns, &pm.named_fns)
   swap(&r.self_free, &pm.self_free)
   swap(&r.lines, &pm.ctx.lines)
@@ -32653,7 +32859,21 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # (VU_PARSE, for tests: "par" parses every wave of modules on the pool, "check" checks quiet parses)
   let pv = os.env("VU_PARSE")
   let pmode = 1 if pv == "par" else (2 if pv == "check" else (3 if pv == "split" else 0))
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode, inc.bufs)
+  var sk = skel_begin(fs, inc, ctx.path)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode, inc.bufs, &sk)
+  if sk.redo:
+    # (the check won't be incremental: the program loaded again, every body parsed)
+    if os.env("VU_INC_TRACE") == "1": eprint("vu: load: again, whole (the check is not incremental)")
+    files = []
+    file_caps = []
+    self_free = {}
+    sk.want = {}
+    sk.hashes = []
+    sk.used = false
+    sk.nskel = 0
+    sk.redo = false
+    items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode, inc.bufs, &sk)
+  elif sk.used and os.env("VU_INC_TRACE") == "1": eprint("vu: load: the bodies of {sk.nskel} of {files.len} files skipped")
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
@@ -32686,7 +32906,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   var inc_files: [IncFile] = []
-  if inc.focus != "" or inc.state != "": inc_files = inc_begin(fs, os, &g, items, inc)
+  if inc.focus != "" or inc.state != "": inc_files = inc_begin(fs, os, &g, items, inc, sk.hashes)
   # (the C is put together after the rewrite below, only if there is none: Round 18C)
   g.c_later = soa and check_report == "" and g.ety_on
   var clines = build(&g, items)
@@ -33876,7 +34096,8 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0, {})
+  var sk0 = SkelLoad()
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0, {}, &sk0)
   write(pure_text(items, files, stdd, verbose))
   return 0
 
@@ -33898,18 +34119,23 @@ type IncOpts:
 
 type IncFile:
   path, caps, text, face: Str
+  tface: Str = ""   # text_face: the declarations found from the text alone (Round 25A)
 
 fn inc_text_hash(g: G, fi: Int) -> Str:
   var caps = ""
   if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
-  return sha256(g.files[fi].path + "\n" + caps + "\n" + "\n".join(g.files[fi].lines)).hex()
+  return text_hash(g.files[fi].path, caps, g.files[fi].lines)
 
 # A hash of file fi's declarations: its lines without the bodies of its ordinary functions. A body is
 # taken from the line of its first statement (after the whole signature) to the line before the next
 # line that starts at column 0 (a top-level item, a comment, or a line inside brackets or a long string
 # there, which only ends the body sooner: more text in the hash, never less).
 fn inc_face(g: G, items: [Node], fi: Int) -> Str:
-  let lines = g.files[fi].lines
+  var caps = ""
+  if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
+  return face_hash(g.files[fi].path, caps, g.files[fi].lines, items, fi)
+
+fn face_hash(path: Str, caps: Str, lines: [Str], items: [Node], fi: Int) -> Str:
   var skip: [Bool] = []
   for i in 0..lines.len: skip.push(false)
   for it in items:
@@ -33927,27 +34153,79 @@ fn inc_face(g: G, items: [Node], fi: Int) -> Str:
   var keep: [Str] = []
   for i in 0..lines.len:
     if not skip[i]: keep.push(lines[i] + "")
-  var caps = ""
-  if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
-  return sha256(g.files[fi].path + "\n" + caps + "\n" + "\n".join(keep)).hex()
+  return sha256(path + "\n" + caps + "\n" + "\n".join(keep)).hex()
 
 fn inc_read(fs: Fs, inc: IncOpts, root: Str, var old: [IncFile]) -> Str:
   let text = fs.read(inc.state) else ""
   if text == "": return "no state from a check that found nothing"
   let ls = text.split("\n")
-  if ls.len < 3 or ls[0] != "vu-check-state 1\t" + inc.mode: return "a state from another kind of check"
+  if ls.len < 3 or ls[0] != "vu-check-state 2\t" + inc.mode: return "a state from another kind of check"
   if ls[1] != root: return "a state from another program"
   for i in 2..ls.len:
     if ls[i] == "": continue
     let f = ls[i].split("\t")
-    if f.len != 4: return "a damaged state"
-    old.push(IncFile(f[0] + "", f[1] + "", f[2] + "", f[3] + ""))
+    if f.len != 5: return "a damaged state"
+    var o = IncFile(f[0] + "", f[1] + "", f[2] + "", f[3] + "")
+    o.tface = f[4] + ""
+    old.push(o)
   return ""
+
+# What loading needs to skip unchanged files' bodies (SkelLoad): the last check's files, from the state.
+fn skel_begin(fs: Fs, inc: IncOpts, root: Str) -> SkelLoad:
+  var sk = SkelLoad()
+  if inc.state == "": return sk
+  sk.on = true
+  if inc.focus == "": return sk
+  sk.focus = norm_path(inc.focus)
+  var old: [IncFile] = []
+  if inc_read(fs, inc, root, &old) != "": return sk
+  # (the focus's declarations, found from its text alone, compared before anything is loaded: when
+  # they changed, the check won't be incremental, and every file is parsed whole at once)
+  var ft = ""
+  if sk.focus in inc.bufs: ft = inc.bufs[sk.focus] + ""
+  else: ft = fs.read(inc.focus) else ""
+  var same = false
+  for o in old:
+    if norm_path(o.path) == sk.focus and o.tface != "" and text_face(o.path, o.caps, split_lines(replace_all(ft, "\r\n", "\n"))) == o.tface: same = true
+  if not same: return sk
+  for o in old: sk.want[o.path] = o.text + ""
+  swap(&sk.old, &old)
+  return sk
+
+# A hash of a file's declarations found from its text alone (the language server's state, to tell
+# before loading whether a check can be incremental: SkelLoad): its lines without the bodies of its
+# top-level functions with no type parameters whose signature ends its line with ':' (from the line
+# after it to the line before the next line at column 0 outside brackets), as lex_lines skips them.
+fn text_face(path: Str, caps: Str, lines: [Str]) -> Str:
+  var keep: [Str] = []
+  var d = 0
+  var sig = false
+  var skipping = false
+  for l in lines:
+    var b0 = 0
+    while b0 < l.len and (l[b0] == ' ' or l[b0] == '\t'): b0 += 1
+    if skipping:
+      if d > 0 or b0 > 0 or b0 == l.len:
+        skip_scan(l, b0, &d)
+        continue
+      skipping = false
+    keep.push(l + "")
+    if d == 0 and b0 == 0 and skel_fn_line(l): sig = true
+    skip_scan(l, b0, &d)
+    if sig and d == 0:
+      sig = false
+      var e = l.len
+      let h = find_byte(l, '#', 0)
+      if h >= 0: e = h
+      while e > 0 and (l[e - 1] == ' ' or l[e - 1] == '\t'): e -= 1
+      if e > 0 and l[e - 1] == ':': skipping = true
+  return sha256(path + "\n" + caps + "\n" + "\n".join(keep)).hex()
 
 # Called after collect: decides whether only the focus's functions are generated (g.only_file), and
 # returns every file's hashes (the declarations' hash only where it's known: from the state, for a file
 # whose text hasn't changed, or computed for the focus).
-fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts) -> [IncFile]:
+# (hashes: each file's text hash, from loading, or [])
+fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts, hashes: [Str]) -> [IncFile]:
   var fo = -1
   if inc.focus != "":
     let want = norm_path(inc.focus)
@@ -33963,10 +34241,14 @@ fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts) -> [IncFile]
   for fi in 0..g.files.len:
     var caps = ""
     if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
-    var e = IncFile(g.files[fi].path + "", caps, inc_text_hash(g, fi), "")
+    var e = IncFile(g.files[fi].path + "", caps, "", "")
+    if hashes.len == g.files.len: e.text = hashes[fi] + ""
+    else: e.text = inc_text_hash(g, fi)
     if e.path in by_path:
       let o = old[by_path[e.path]]
-      if o.text == e.text and o.caps == e.caps: e.face = o.face + ""
+      if o.text == e.text and o.caps == e.caps:
+        e.face = o.face + ""
+        e.tface = o.tface + ""
     if "\t" in e.path or "\n" in e.path or "\t" in caps or "\n" in caps: why = "a file's path or grants hold a tab or a line break"
     cur.push(e)
   if why == "" and fo < 0: why = "no focus in the program"
@@ -33988,11 +34270,12 @@ fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts) -> [IncFile]
 # The check found nothing: the program as it is now is the next check's base.
 fn inc_save(fs: Fs, g: G, items: [Node], inc: IncOpts, var cur: [IncFile]):
   if cur.len != g.files.len: return
-  var out: [Str] = ["vu-check-state 1\t" + inc.mode, g.files[0].path + ""]
+  var out: [Str] = ["vu-check-state 2\t" + inc.mode, g.files[0].path + ""]
   for fi in 0..cur.len:
     if "\t" in cur[fi].path or "\n" in cur[fi].path or "\t" in cur[fi].caps or "\n" in cur[fi].caps: return
     if cur[fi].face == "": cur[fi].face = inc_face(g, items, fi)
-    out.push(cur[fi].path + "\t" + cur[fi].caps + "\t" + cur[fi].text + "\t" + cur[fi].face)
+    if cur[fi].tface == "": cur[fi].tface = text_face(cur[fi].path, cur[fi].caps, g.files[fi].lines)
+    out.push(cur[fi].path + "\t" + cur[fi].caps + "\t" + cur[fi].text + "\t" + cur[fi].face + "\t" + cur[fi].tface)
   fs.write(inc.state, "\n".join(out) + "\n") else 0
 
 fn index_text(g: G, items: [Node]) -> Str:
@@ -34034,7 +34317,10 @@ fn index_text(g: G, items: [Node]) -> Str:
         if ps.len > 0: vs += "(" + join(ps, ", ") + ")"
         fields.push(vs)
     if k == "enum" or k == "type": k = "type"
-    out.push(to_json(IndexEntry(k, name, mod, g.files[fi].path + "", ln, ln + max_line(it) - lnum(it.line), sig, "\n".join(docs), fields)))
+    # (a function ends at its body's last token, which parse_fn keeps: a body skipped has no nodes)
+    var end = ln + max_line(it) - lnum(it.line)
+    if it.k == "fn" and it.kids.len >= 2 and it.kids[1].k == "block" and it.kids[1].ival > 0: end = lnum(it.kids[1].ival)
+    out.push(to_json(IndexEntry(k, name, mod, g.files[fi].path + "", ln, end, sig, "\n".join(docs), fields)))
   for e in g.index: out.push(to_json(e))
   return "\n".join(out) + "\n"
 
@@ -34224,7 +34510,8 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0, {})
+  var sk0 = SkelLoad()
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0, {}, &sk0)
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []

@@ -16456,3 +16456,65 @@ default): no difference (my own test texts had syntax mistakes at first: `by` as
 arguments written `k=4`; fixed, not findings). run_quick (generic, stdin, os_, module: 62) passed.
 run_modules.sh: the checks pass; its run-time cases fail on this Mac with or without the change
 (AddressSanitizer: detect_leaks is not supported on this platform).
+
+## Round 25A: `vu lsp` doesn't parse unchanged files' function bodies (branch vu-r25a)
+
+Round 24H made an edit inside a function body check only the edited file's functions, but every check still
+lexed, parsed and resolved all of the program's files: for vlint, 2.4 of the 2.5 G instructions left per
+edit. A profile of that check: parsing bodies 57% (`parse_fn`), lexing 13%, `index_text` 11% (its end
+lines walked every function's tree), resolving 7%.
+
+- **Bodies skipped in unchanged files.** With `--state`, a file other than the focus whose text (with its
+  path and grants) is the text of the last check that found nothing is lexed and parsed without the bodies
+  of its top-level ordinary functions (no type parameters; a signature whose lines end with its `:`): the
+  lexer passes over a body's lines counting only brackets (outside strings, characters and comments) to
+  the next line at column 0 outside brackets, and gives the parser an INDENT, one placeholder token on the
+  body's last line that has a token, and the DEDENT; the parser leaves an empty block. Why that's the whole
+  check's answer when the check is incremental: such a file was lexed, parsed and resolved without error
+  against the same declarations last time, and an incremental check never generates another file's
+  functions (Round 24H). Generic functions, impl blocks, one-line functions and the focus are parsed whole.
+- **When the check won't be incremental, nothing was skipped.** Before loading, the focus's declarations
+  are compared from its text alone (a second hash in the state, `vu-check-state 2`: its lines without
+  those bodies); if they changed, every file is parsed whole at once. After the files are parsed (before any
+  name is resolved), Round 24H's test is made again on what was loaded (same files, same grants, every other
+  file's text, the focus's declarations from its parse); if it fails, the program is loaded again, whole
+  (`VU_INC_TRACE=1` prints `vu: load: again`). The errors found before that point (a file's text, its
+  parse, its imports) don't depend on other files' bodies, so the first error is the one a whole load
+  finds. In the random replays below, 30 of 2,115 checks loaded again (another file edited and not yet clean, or
+  the text test passing where the parse's didn't).
+- **Names and end lines that no longer depend on node counts.** An operator's function was named by its
+  node id (`__op__add_N`), which skipping bodies changes: it's named by its (packed) line now, and the split
+  parse no longer renumbers it. The index's end line of a function is its body's last token's line (kept
+  by the parser), not the largest line of a node in it: the same with a body skipped, and no tree walk.
+- **Measured** (macOS, M1 Max, load 17-21 from other sessions; per-edit latency in `vu lsp`, a statement
+  added to a random function body, 7 edits per run, 3 alternated runs of base and new: median of each
+  run's median, all three runs within 5 ms; instructions of one incremental `vuc check`, median of 5):
+
+  | edit in (vlint program) | Round 24H | Round 25A | instructions |
+  |---|---|---|---|
+  | ts/vlint.vu | 161 ms | **76 ms (-53%)** | 2.47 -> 0.89 G (-64%) |
+  | ts/chk.vu (22,241 lines) | 224 ms | **159 ms (-29%)** | 3.04 -> 1.77 G (-42%) |
+  | ts/rules.vu | 182 ms | **106 ms (-42%)** | 2.66 -> 1.18 G (-56%) |
+  | ts/scan.vu | 154 ms | **68 ms (-56%)** | 2.44 -> 0.84 G (-65%) |
+
+  Against the whole check before Round 24H (about 520 ms), an edit in vlint.vu now takes 15% of it. An edit
+  that changes the focus's declarations (a function added): 5.81 G before, 5.80 G now (the first version of
+  this round loaded without bodies first and then again: +8.6%, so the text test came in). What's left in
+  vlint.vu's 0.89 G: lexing the other files (skipping), splitting their text into lines twice (15%:
+  `parse_mod` and `lex_parts` each split it), the focus's parse and functions, `collect`.
+
+**Tests.** `tests/lsp_replay.py` counts the checks that skipped bodies and those loaded again, and a new
+scenario edits beside a module whose bodies are skipped: lines at column 0 inside brackets and inside a
+`"""` string, brackets and `#` inside strings, a raw string and characters holding brackets, a comment at
+column 0 in a body, a signature over two lines, one-line, generic and operator functions, an exported
+function in the main file, and a file that ends without a line break; it fails if fewer than 4 of its
+checks skipped bodies. run_tools.py 63 passed; run_quick (op, eq, parse, lex, index: 288) passed;
+run_selfhost.sh as before (r22_13_chain_20000 fails on this Mac with or without the change).
+
+**Attack rounds.** (1) Random replays, each incremental check compared with a whole one: tests/modules
+seeds 1-4 (1,882 checks, 1,405 incremental, 26 loaded again), vlint seeds 1-2 (40 edits each: 94 checks),
+golint (40 edits), vtsc (chk, parse, bind, vtsc.vu: 40 edits), compiler/vuc.vu (40 edits), the scenarios
+(58): no difference. (2) The skipped-bodies scenario above (12 checks: 4 incremental with lib.vu skipped,
+edits to lib.vu's bodies and declarations, a type error in the main file against each kind of lib
+function): no difference. My first version of the scenario exported a function from the module, which
+the language forbids (a test mistake, not a finding).

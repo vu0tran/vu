@@ -24,11 +24,20 @@ VUC = os.environ.get('VUC', os.path.join(ROOT, 'compiler', 'vuc'))
 FN = re.compile(r'^(export )?fn (\w+)(\[)?')
 
 
+SKIPS = 0  # checks that skipped unchanged files' bodies (Round 25A)
+RELOADS = 0  # checks that skipped unchanged files' bodies, then loaded the program again whole (Round 25A)
+
+
 def run(args):
     env = dict(os.environ, VU_INC_TRACE='1')
     r = subprocess.run([VUC] + args, capture_output=True, text=True, env=env, timeout=600)
     trace = [l for l in r.stderr.splitlines() if l.startswith('vu: check: ')]
-    err = '\n'.join(l for l in r.stderr.splitlines() if not l.startswith('vu: check: '))
+    # ('vu: load: ...': loaded again, whole, after the bodies of unchanged files were skipped: Round 25A)
+    err = '\n'.join(l for l in r.stderr.splitlines() if not l.startswith('vu: check: ') and not l.startswith('vu: load: '))
+    global RELOADS
+    global SKIPS
+    RELOADS += sum(1 for l in r.stderr.splitlines() if l.startswith('vu: load: again'))
+    SKIPS += sum(1 for l in r.stderr.splitlines() if l.startswith('vu: load: the bodies of'))
     return r.stdout, err, r.returncode, (trace[0][11:] if trace else '')
 
 
@@ -180,7 +189,27 @@ class Replay:
 # scenario is files, then edits of one file's buffer in turn ('=' at the start of an edit: saved too).
 LIB = 'type Box:\n  v: Int\n\nfn get(b: Box) -> Int:\n  return b.v\n\nfn first[T](xs: [T]) -> T:\n  return xs[0]\n\nfn add_all[T](xs: [T], z: T) -> T:\n  var s = z\n  for x in xs: s = s + x\n  return s\n'
 MAIN = 'import lib\n\nfn use(b: lib.Box) -> Int:\n  return lib.get(b) + lib.first([1, 2])\n\nfn main():\n  let b = lib.Box(1)\n  print("{use(b)}")\n'
+# (Round 25A) an unchanged file's bodies are skipped by the lexer and the parser: bodies with lines at column
+# 0 inside brackets and long strings, brackets and '#' inside strings, raw strings and characters, a comment at
+# column 0, a signature over two lines, one-line, generic and operator functions, an exported one in the main
+# file, and a file that ends without a line break
+LIB_SKIP = '# a module whose bodies the lexer passes over while it hasn\'t changed\ntype P:\n  a: Int\n\nfn tricky(x: Int) -> Int:\n  let xs = [\n1, 2,\n3]\n  let s = "# not a comment ( [ {{"\n  let r = r"(("\n  let c = \'(\'\n  let q = \'"\'\n  let t = "{xs.len} {"(" + ")"}"\n# a comment at column 0 inside the body\n  let u = """\nline at column 0 (\n  ]\n"""\n  return x + xs.len + s.len + r.len + t.len + u.len + int(c) + int(q)\n\nfn multi(a: Int,\n    b: {Str: Int} = {}) -> Int:\n  return a + b.len\n\nfn one(x: Int) -> Int: return x * 2\n\nfn pick[T](xs: [T], i: Int) -> T:\n  return xs[i]\n\nfn -(a: P, b: P) -> P:\n  return P(a.a - b.a)\n\nfn exported(x: Int) -> Int:\n  return x + 1\n\nfn last(x: Int) -> Int:\n  if x > 0:\n    return x\n  return 0'
+MAIN_SKIP = 'import lib\nfrom lib import P\nfn main():\n  let a = lib.tricky(1) + lib.multi(2) + lib.one(3) + lib.pick([4], 0) + lib.exported(5) + lib.last(6)\n  let p = P(3) - P(1)\n  print("{a} {p.a}")\n\nexport fn twice(x: Int) -> Int:\n  let ys = [\nx,\nx]\n  return ys[0] + ys[1]\n'
+
 SCENARIOS = [
+    # (Round 25A) edits beside a file whose bodies are skipped
+    ('bodies skipped in an unchanged file', {'lib.vu': LIB_SKIP, 'main.vu': MAIN_SKIP}, 'main.vu', [
+        ('main.vu', MAIN_SKIP.replace('  print("{a} {p.a}")', '  let z = lib.multi(1, b: {"k": 1})\n  print("{a} {p.a} {z}")')),
+        ('main.vu', MAIN_SKIP.replace('lib.one(3)', 'lib.one("x")')),
+        ('main.vu', MAIN_SKIP.replace('lib.pick([4], 0)', '(lib.pick(["a"], 0) + 1)')),
+        ('main.vu', MAIN_SKIP.replace('P(3) - P(1)', 'P(3) - 1')),
+        ('main.vu', MAIN_SKIP.replace('  return ys[0] + ys[1]', '  return ys[0] + ys[1] + lib.tricky(x)')),
+        ('lib.vu', LIB_SKIP.replace('  return a + b.len', '  return a + b.len + one(a)')),
+        ('main.vu', MAIN_SKIP.replace('lib.last(6)', 'lib.last(6) + lib.multi(7)')),
+        ('lib.vu', LIB_SKIP.replace('3]\n', '3, "x"]\n')),
+        ('main.vu', MAIN_SKIP),
+        ('lib.vu', LIB_SKIP + '\n'),
+        ('main.vu', MAIN_SKIP.replace('lib.last(6)', 'lib.last("6")'))]),
     # a generic instance first made by the edited body: its error is in the other file's generic body
     ('new instance erroring in another file', {'lib.vu': LIB, 'main.vu': MAIN}, 'main.vu', [
         ('main.vu', MAIN.replace('print("{use(b)}")', 'print("{use(b)} {lib.add_all([true], false)}")')),
@@ -254,6 +283,7 @@ def scenarios(verbose):
             rootp = os.path.join(work, root)
             texts = dict(files)
             bad = []
+            skips0 = SKIPS
             for i, (f, text) in enumerate([(root, files[root])] + edits):
                 texts[f] = text
                 open(buf, 'w').write(text)
@@ -265,6 +295,8 @@ def scenarios(verbose):
                 incs += inc[3].startswith('incremental')
                 if verbose: print(f'    {name} #{i} {f}: {inc[3][:40]} | {(ref[1].splitlines() or [""])[0][:140]}')
                 if inc[:3] != ref[:3]: bad.append((i, f, inc, ref))
+            # (the scenario aimed at skipped bodies must skip some)
+            if 'bodies skipped' in name and SKIPS - skips0 < 4: bad.append((0, root, ('', 'no bodies skipped', 0, ''), ('', '', 0, '')))
             diffs += len(bad)
             print(f'{"ok  " if not bad else "FAIL"} scenario {name}: {len(edits) + 1} checks, {len(bad)} differences')
             for i, f, inc, ref in bad[:2]:
@@ -325,7 +357,7 @@ def main():
         total['checks'] += c
         total['errors'] += rep.errors
     print(f'replay: {total["checks"]} checks ({total["incremental"]} incremental, {total["errors"]} with an error), '
-          f'{total["diffs"]} differences')
+          f'{total["diffs"]} differences, {SKIPS} with bodies skipped, {RELOADS} loaded again')
     sys.exit(1 if total['diffs'] else 0)
 
 
