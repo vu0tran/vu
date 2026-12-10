@@ -35,6 +35,12 @@ type Parser:
   # with a named argument; and the functions whose body has no name token spelled as their own name)
   ndef: Int = 0
   named: Int = 0
+  # (vu check --state, Round 25A: a file unchanged since the last check that found nothing, whose
+  # top-level functions' bodies an incremental check never reads: the bodies of its ordinary
+  # (non-generic) top-level functions are skipped, not parsed: parse_fn)
+  skel: Bool = false
+  # (the bodies skipped: the lines of their INDENT and DEDENT, two numbers each (file line numbers))
+  skipped: [Int] = []
   named_fns: [Int] = []
   self_free: [Int] = []
   # (a module parsed on the par pool, load_program's parse_mods: an error isn't reported (report stops
@@ -782,7 +788,7 @@ fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
     if bad: return []
   var lines = split_lines(full)
   var dep = 0
-  return lex_lines(ctx, &lines, at_line, base, quiet, 0, full.len, &dep)
+  return lex_lines(ctx, &lines, at_line, base, quiet, 0, full.len, &dep, false, {})
 
 # A big file's tokens in parts, for parse_split: its lines (after expand_triple) are split before a
 # line that starts with "fn " once the part so far has `part` lines or more (and the rest part / 2),
@@ -793,21 +799,22 @@ fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
 # last are pushed onto done, the last returned. When a part found an error or ends inside brackets,
 # the file is lexed in order instead, unsplit (which reports the error). check (VU_PARSE=split): the
 # tokens compared with the lexer's in order.
-fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool, var done: [[Tok]]) -> [Tok]:
-  if part <= 0: return lex_q(ctx, src, 0, base, quiet)
+# skel: the bodies of top-level ordinary functions skipped (Parser.skel, lex_lines).
+fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool, var done: [[Tok]], skel: Bool, only: {Int: Bool}) -> [Tok]:
+  if part <= 0 and not skel: return lex_q(ctx, src, 0, base, quiet)
   var bad = false
   let full = expand_triple(ctx, src, base, quiet, &bad)
   if bad: return []
   var lines = split_lines(full)
   var cuts: [Int] = []
-  if lines.len >= 2 * part:
+  if part > 0 and lines.len >= 2 * part:
     var last = 0
     for li in 0..lines.len:
       if li - last >= part and lines.len - li >= part / 2 and lines[li].startswith("fn "):
         cuts.push(li)
         last = li
   var dep = 0
-  if cuts.len == 0: return lex_lines(ctx, &lines, 0, base, quiet, 0, full.len, &dep)
+  if cuts.len == 0: return lex_lines(ctx, &lines, 0, base, quiet, 0, full.len, &dep, skel, only)
   var chunks: [[Str]] = []
   var bases: [Int] = []
   var ends: [Int] = []
@@ -827,14 +834,14 @@ fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool,
   var deps = [0] * chunks.len
   let per = full.len / chunks.len
   par for j in 0..chunks.len:
-    res[j] = lex_lines(ctx, &chunks[j], 0, bases[j], true, ends[j], per, &deps[j])
+    res[j] = lex_lines(ctx, &chunks[j], 0, bases[j], true, ends[j], per, &deps[j], skel, only)
   var ok = true
   for j in 0..res.len:
     if res[j].len == 0 or (j < res.len - 1 and deps[j] != 0): ok = false
   if check:
     var rl = split_lines(full)
     var rd = 0
-    let rt = lex_lines(ctx, &rl, 0, base, true, 0, full.len, &rd)
+    let rt = lex_lines(ctx, &rl, 0, base, true, 0, full.len, &rd, skel, only)
     if ok:
       var k = 0
       for j in 0..res.len:
@@ -845,7 +852,7 @@ fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool,
       if k != rt.len: panic("vuc: the split lex of " + ctx.path + " has {k} tokens, the lex in order {rt.len}")
   if not ok:
     var ls = split_lines(full)
-    return lex_lines(ctx, &ls, 0, base, quiet, 0, full.len, &dep)
+    return lex_lines(ctx, &ls, 0, base, quiet, 0, full.len, &dep, skel, only)
   for j in 0..res.len - 1:
     var t: [Tok] = []
     swap(&t, &res[j])
@@ -857,10 +864,22 @@ fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool,
 # The tokens of lines (moved out of the list), numbered from base + 1 (or all at_line); end_line (if not
 # 0): the line of the closing DEDENTs and the EOF; nbytes: about the text's length; depth_out: the
 # brackets still open at the end.
-fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int) -> [Tok]:
+# skel (Round 25A: a file unchanged since the last check that found nothing, Parser.skel): the body of
+# a top-level ordinary function (a line at column 0 outside brackets starting `fn ` or `export fn `,
+# with no type parameters, whose signature's lines end with its ':') makes no tokens but an INDENT, one
+# SKIP token on the body's last line that has a token (the line vu check --index gives as the
+# function's end), and its DEDENT: its lines are only scanned for brackets (skip_scan), to the next
+# line at column 0 outside brackets, which ends it as it ends the block. only (if not empty): only the
+# bodies whose signature ends on one of these lines (Round 25C: the focus's unchanged bodies).
+fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int, skel: Bool, only: {Int: Bool}) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
   var depth = 0
+  var in_sig = false   # (skel) the lines of a top-level ordinary function's signature
+  var skipping = false # (skel) a body's lines
+  var sdepth = 0       # (skel) the brackets open in the body skipped
+  var slast = 0        # (skel) the last line of it that has a token
+  var sind = false     # (skel) its INDENT not given yet: it's on its first line that has a token
   # (about one token for every 4 to 7 bytes of source)
   toks.reserve(nbytes / 4 + 8)
   for li in 0..lines.len:
@@ -872,6 +891,18 @@ fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, e
     if line.len > 0 and is_space(line[line.len - 1]): line = rstrip(line)
     var b0 = 0
     while b0 < line.len and (line[b0] == ' ' or line[b0] == '\t'): b0 += 1
+    if skipping:
+      if sdepth > 0 or b0 > 0 or b0 == line.len or line[b0] == '#':
+        if skip_scan(line, b0, &sdepth):
+          slast = ln
+          if sind:
+            toks.push(Tok("INDENT", "", ln))
+            sind = false
+        continue
+      skipping = false
+      if sind: toks.push(Tok("INDENT", "", ln))
+      if slast > 0: toks.push(Tok("SKIP", "", slast))
+    if skel and depth == 0 and b0 == 0 and skel_fn_line(line): in_sig = true
     if depth == 0:
       if b0 == line.len or line[b0] == '#': continue
       if tab_before(line, b0):
@@ -1009,18 +1040,88 @@ fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, e
     if depth == 0 and toks.len > 0:
       let lk = toks[toks.len - 1].k
       if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", ln))
-  depth_out = depth
+    if in_sig and depth == 0:
+      in_sig = false
+      let n = toks.len
+      if n >= 2 and toks[n - 1].k == "NL" and toks[n - 2].k == "op" and toks[n - 2].v == ":" and (only.len == 0 or lnum(ln) in only):
+        skipping = true
+        sdepth = 0
+        slast = 0
+        indents.push(indents[indents.len - 1] + 1)
+        sind = true
+  if skipping and sind: toks.push(Tok("INDENT", "", last_line_of(base, lines.len, at_line, end_line)))
+  if skipping and slast > 0: toks.push(Tok("SKIP", "", slast))
+  depth_out = depth + (sdepth if skipping else 0)
   var last_line = base + lines.len
   if at_line > 0: last_line = at_line
   if end_line > 0: last_line = end_line
   if toks.len > 0:
     let lk = toks[toks.len - 1].k
-    if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", last_line))
+    if lk != "NL" and lk != "INDENT" and lk != "DEDENT" and lk != "SKIP": toks.push(Tok("NL", "", last_line))
   while indents.len > 1:
     indents.pop()
     toks.push(Tok("DEDENT", "", last_line))
   toks.push(Tok("EOF", "", last_line))
   return toks
+
+# (lex_lines, skel) Whether a line at column 0 starts a top-level function with no type parameters.
+fn skel_fn_line(line: Str) -> Bool:
+  var i = 0
+  if line.startswith("export fn "): i = 10
+  elif line.startswith("fn "): i = 3
+  else: return false
+  while i < line.len and line[i] == ' ': i += 1
+  if i >= line.len or not is_name_start(line[i]): return true
+  while i < line.len and is_name_char(line[i]): i += 1
+  while i < line.len and line[i] == ' ': i += 1
+  return i >= line.len or line[i] != '['
+
+# (lex_lines, skel) A body's line passed over: the brackets it opens and closes counted in d, as the
+# lexer counts them (outside strings, characters and comments); whether it has a token.
+fn skip_scan(line: Str, b0: Int, var d: Int) -> Bool:
+  var pos = b0
+  var any = false
+  while pos < line.len:
+    let c = line[pos]
+    if c == ' ' or c == '\t':
+      pos += 1
+      continue
+    if c == '#': break
+    any = true
+    if c == 'r':
+      let re = raw_end(line, pos)
+      if re > 0:
+        pos = re
+        continue
+    if is_name_start(c):
+      pos += 1
+      while pos < line.len and is_name_char(line[pos]): pos += 1
+      continue
+    if c == '"':
+      let se = scan_string(line, pos)
+      if se > 0:
+        pos = se
+        continue
+      var j = pos + 1
+      while j < line.len and line[j] != '"':
+        if line[j] == '\\':
+          if j + 1 >= line.len: break
+          j += utf8_len(line[j + 1]) + 1
+        else: j += 1
+      pos = j + 1
+      continue
+    if c == '\'':
+      var j = pos + 1
+      if j < line.len and line[j] != '\'' and line[j] != '\\': j += utf8_len(line[j])
+      elif j + 1 < line.len and line[j] == '\\': j += 1 + utf8_len(line[j + 1])
+      else: j = -1
+      if j > 0 and j < line.len and line[j] == '\'':
+        pos = j + 1
+        continue
+    if c == '(' or c == '[' or c == '{': d += 1
+    elif c == ')' or c == ']' or c == '}': d = max(0, d - 1)
+    pos += 1
+  return any
 
 fn desc(t: Tok) -> Str:
   if t.k == "NL": return "end of line"
@@ -1131,7 +1232,7 @@ fn parse_program(var p: Parser) -> [Node]:
   var items: [Node] = []
   while not p.dead and not at(p, "EOF"):
     if at_kw(p, "fn"):
-      let it = parse_fn(&p)
+      let it = parse_fn_top(&p, true)
       items.push(it)
     elif at_kw(p, "type"):
       let it = parse_type_decl(&p)
@@ -1142,7 +1243,7 @@ fn parse_program(var p: Parser) -> [Node]:
     elif at(p, "name") and pv(p, 0, "export") and pk(p, 1, "kw") and pv(p, 1, "fn"):
       # export fn: also a plain C function of the same name (vu build --lib)
       skip(&p)
-      var it = parse_fn(&p)
+      var it = parse_fn_top(&p, true)
       it.op = "export"
       items.push(it)
     elif at(p, "name") and pv(p, 0, "extern") and pk(p, 1, "str"):
@@ -1183,8 +1284,8 @@ fn parse_program(var p: Parser) -> [Node]:
 # of a top-level item never looks past the end of its last line (its NL, then the DEDENTs that close
 # its blocks). Each part after the first counts its node ids from 0, and its fn sets fbase as in order
 # (every part starts with a fn), so the names counted from fbase are the same; its ids are then moved up
-# by the ids the parts before it made, with the two kinds of names that hold an absolute id ($cN, a
-# comprehension's list, and __op__X_N, an operator's function). When any part finds an error, the
+# by the ids the parts before it made, with the names that hold an absolute id ($cN, a comprehension's
+# list). When any part finds an error, the
 # tokens are joined again and the file parsed in order, which reports it (or, quiet, marks the parse
 # dead) as before. VU_PARSE=split splits every file at every top-level fn and checks the result against
 # the parse in order (for tests).
@@ -1200,6 +1301,7 @@ fn parse_split(var p: Parser, var heads: [[Tok]], check: Bool) -> [Node]:
     else: swap(&t, &p.toks)
     var q = Parser(Ctx(p.ctx.path + "", [], p.ctx.json), t, 0, 0, p.depth, p.plain)
     q.quiet = true
+    q.skel = p.skel
     if j == 0:
       q.nid = p.nid
       q.fbase = p.fbase
@@ -1237,6 +1339,7 @@ fn parse_split(var p: Parser, var heads: [[Tok]], check: Bool) -> [Node]:
     p.named += parts[j].named
     for id in parts[j].named_fns: p.named_fns.push(id + offs[j])
     for id in parts[j].self_free: p.self_free.push(id + offs[j])
+    for x in parts[j].skipped: p.skipped.push(x)
   let last = parts.len - 1
   p.nid = parts[last].nid + offs[last]
   p.fbase = parts[last].fbase + offs[last]
@@ -1274,10 +1377,6 @@ fn renum_node(var n: Node, off: Int):
   if n.id > 0: n.id += off
   if n.name.len > 2 and n.name[0] == '$' and n.name[1] == 'c' and is_digit(n.name[2]):
     n.name = "$c{(int(n.name[2..n.name.len]) else 0) + off}"
-  elif n.k == "fn" and n.name.startswith("__op__"):
-    var u = n.name.len - 1
-    while u > 0 and n.name[u] != '_': u -= 1
-    n.name = n.name[0..u + 1] + "{(int(n.name[u + 1..n.name.len]) else 0) + off}"
   for var c in n.kids: renum_node(&c, off)
 
 # The items as text, every field of every node (VU_PARSE=split's comparison).
@@ -1659,16 +1758,22 @@ fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
   return ps
 
 fn parse_fn(var p: Parser) -> Node:
+  return parse_fn_top(&p, false)
+
+# top: a top-level function (parse_program), whose body p.skel may skip. The body block's ival is the
+# line (packed with its file) of the body's last token, what vu check --index gives as its end.
+fn parse_fn_top(var p: Parser, top: Bool) -> Node:
   p.fbase = p.nid
   let ln = take_line(&p)
   var f = new_node(&p, "fn", ln)
   if at(p, "op") and op_word(p.toks[min(p.i, p.toks.len - 1)].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
-    f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+    # (numbered by its line, which holds its file: the same however many nodes came before it)
+    f.name = "__op__" + op_word(take_v(&p)) + "_{f.line}"
   elif at_op(p, "=="):
     # fn ==(a: V, b: V) -> Bool: a type's own equality, used instead of comparing field by field
     skip(&p)
-    f.name = "__op__eq_{f.id}"
+    f.name = "__op__eq_{f.line}"
   else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
@@ -1686,11 +1791,43 @@ fn parse_fn(var p: Parser) -> Node:
   f.kids.push(ps)
   let named0 = p.named
   let body0 = p.i
-  let body = parse_block(&p)
+  var body = blank_node()
+  if top and p.skel and f.names.len == 0 and lexer_skipped(p): body = skip_body(&p)
+  else: body = parse_block(&p)
+  # (the last token before its NL and DEDENTs; a dead parse may stand past the last token)
+  var e = min(p.i, p.toks.len) - 1
+  while e > body0 and (p.toks[e].k == "NL" or p.toks[e].k == "DEDENT" or p.toks[e].k == "INDENT" or p.toks[e].k == "EOF"): e -= 1
+  if e > body0 and e < p.toks.len: body.ival = p.toks[e].line
   f.kids.push(body)
   if p.named > named0: p.named_fns.push(f.id)
   if not f.name.startswith("__op__") and not names_tok(p, body0, f.name): p.self_free.push(f.id)
   return f
+
+# Whether the lexer skipped the body that starts here (lex_lines, skel): ':' NL INDENT, the SKIP token
+# on its last line that has one, DEDENT.
+fn lexer_skipped(p: Parser) -> Bool:
+  let i = p.i
+  if i + 4 >= p.toks.len: return false
+  return p.toks[i].k == "op" and p.toks[i].v == ":" and p.toks[i + 1].k == "NL" and p.toks[i + 2].k == "INDENT" and p.toks[i + 3].k == "SKIP" and p.toks[i + 4].k == "DEDENT"
+
+# A body the lexer skipped (Parser.skel): its tokens passed over, an empty block marked "(skipped)" in
+# its place, with its first line that has a token (its INDENT's) in prec; and the lines of its ':'
+# and its DEDENT noted (Parser.skipped).
+fn skip_body(var p: Parser) -> Node:
+  p.skipped.push(lnum(p.toks[p.i].line))
+  skip(&p)
+  var b = new_node(&p, "block", cur_line(p))
+  b.v = "(skipped)"
+  b.prec = p.toks[p.i + 1].line
+  p.skipped.push(lnum(p.toks[p.i + 3].line))
+  p.i += 4
+  return b
+
+# (lex_lines) the line of the closing DEDENTs and the EOF
+fn last_line_of(base: Int, n: Int, at_line: Int, end_line: Int) -> Int:
+  if end_line > 0: return end_line
+  if at_line > 0: return at_line
+  return base + n
 
 # whether a name token in p.toks[a..p.i] is spelled name, or a string's text holds it (an
 # interpolation's tokens are lexed when the string is parsed)
