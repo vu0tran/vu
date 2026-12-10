@@ -16518,3 +16518,72 @@ golint (40 edits), vtsc (chk, parse, bind, vtsc.vu: 40 edits), compiler/vuc.vu (
 edits to lib.vu's bodies and declarations, a type error in the main file against each kind of lib
 function): no difference. My first version of the scenario exported a function from the module, which
 the language forbids (a test mistake, not a finding).
+
+## Round 25B: `vu check` doesn't join each function's C (branch vu-r25b)
+
+A profile of a whole `vu check` of vlint put 10.7% of its samples on one line: each function's C lines
+joined into one string (`g.bodies`), which a check never reads (it stops before the C is put together:
+`build` returns early when `c_off`). With `c_off` the body is no longer joined (an empty string keeps
+`g.bodies` in step with `g.sigs`). Instructions / cycles of `vuc check`, 3 alternated runs each (load
+16-21): vlint 5.66 -> 5.57 G (-1.7%), cycles 2.42 -> 2.33 G (-3.5%); the compiler 1.59 -> 1.56 G (-2.2%),
+cycles 0.70 -> 0.68 G (-3.5%); golint 1.87 -> 1.84 G (-1.6%). (The sample share overstated it: most of
+that line's time was freeing the lines, which still happens.)
+
+## Round 25C: `vu lsp` skips the edited file's unchanged function bodies too (branch vu-r25b)
+
+After Round 25A, an edit in a big file still parsed and generated all of that file's functions: in
+ts/chk.vu (22,241 lines) parsing was 30% of the check and generating its functions 27%.
+
+- **The focus's unchanged bodies.** After a check that found nothing, the state keeps a second file
+  (`STATE.fns`): for each top-level ordinary function of the focus whose body is found from the text
+  (`fn_regions`: as the lexer skips it, from the line after its signature's `:` to the next line at
+  column 0 outside brackets; a body that reaches the end of the file isn't listed), a hash of its first
+  signature line and its body's lines, the line of its `fn`, and its index entries (its variables, as
+  hover and completion read them). When the next check's focus is the same file and its declarations
+  are the same (the text test of Round 25A), the bodies whose hash is in the file are skipped by the
+  lexer and the parser, aren't generated, and their index entries are given again in their place,
+  moved by as many lines as the function moved. Why that's the whole check's answer: such a body
+  checked clean against the same declarations last time, and a function is checked against
+  declarations only (Round 24H); its variables' lines move with it and their types come from it and the
+  declarations. Each body the lexer skipped must end on the line its region was hashed to (checked
+  from its INDENT and DEDENT); if one doesn't, the program is loaded again, whole.
+- **The skipped body's first line.** The lexer gives a skipped body's INDENT on its first line that has a
+  token, as for a body it reads, and the parser keeps that line: the declarations' hash of Round 24H
+  (`inc_face`) starts a body at its first statement's line.
+- **Fixed (from Round 25A):** the end line of a function (its body's last token) was read past the end of
+  the tokens when a quiet parse had died there: `vu check` panicked (index out of bounds) on a syntax error
+  in a big file (or any file with `VU_PARSE=split`) instead of reporting it. Found by the replays below:
+  both the incremental and the whole check panicked alike, so the comparison passed; tests/lsp_replay.py
+  now counts a panic in either as a difference. New selfhost case r25_01_dead_parse_end.vu.
+- **Measured** (instructions of one incremental `vuc check` after a statement is added to one function's
+  body, the state of the check before the edit restored before each of 5 runs, median; load 12-21):
+
+  | edit in (vlint program) | Round 25A | Round 25C |
+  |---|---|---|
+  | ts/chk.vu (a function 30% and 70% down) | 1.83 G | **0.97 G (-47%)** |
+  | ts/rules.vu (9,942 lines) | 1.21 G | **0.88 G (-27%)** |
+  | ts/vlint.vu (2,478 lines) | 0.90 G | 0.83 G (-8%) |
+  | ts/scan.vu (1,460 lines) | 0.85 G | 0.82 G (-4%) |
+
+  Per-edit latency in `vu lsp` (Round 24H's lspbench: 7 edits per run, edits accumulating, 3 alternated
+  runs of 25A and 25C while a gate ran, load 15-17; median of the runs' medians): ts/chk.vu 181 -> **99 ms
+  (-45%)**, ts/rules.vu 118 -> **83 ms (-30%)**, ts/vlint.vu 84 -> 76 ms (-10%), ts/scan.vu 75 -> 72 ms.
+  Since Round 24H (156-225 ms per edit), and against the whole check before it (about 520 ms), an edit in
+  any of these files now takes 72-99 ms. An edit that changes a declaration, or switches files, costs what
+  it did (no `.fns` for that file: every body of the focus parsed).
+
+**Tests.** A replay scenario edits a file whose own bodies are skipped: functions moved down by lines
+added to an earlier body, an error typed and fixed in one body, a body with a line at column 0 inside
+brackets, a closure, a generic function, the last function (reaching the end of the file), a switch to
+another file and back; it fails unless at least 4 of its checks skipped some of the edited file's bodies.
+The replays print how many checks skipped some of the edited file's own bodies.
+
+**Attack rounds.** (1) Random replays, every incremental check compared with a whole one and a panic in
+either counted as a difference: tests/modules seeds 1-4 (1,882 checks), vlint seeds 1-2 (94; 36 of 40
+incremental ones skipped some of the edited file's bodies), golint, vtsc, compiler/vuc.vu (40 edits
+each), the scenarios (70): no difference. The first runs found two things: the panic above (whole and
+incremental checks alike), and, in my first version, a skipped body that reached the end of the file was
+followed by a line break token, so the parser didn't recognize it as skipped and reported "expected an
+expression" in 26 scenario checks (fixed: no line break after the placeholder). (2) My own scenario's
+first edits held a literal backslash-n where a line break was meant (a test mistake: the edit made a lex
+error on both sides).

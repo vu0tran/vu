@@ -24,6 +24,7 @@ VUC = os.environ.get('VUC', os.path.join(ROOT, 'compiler', 'vuc'))
 FN = re.compile(r'^(export )?fn (\w+)(\[)?')
 
 
+FSKIPS = 0  # ... and some of the focus's own (Round 25C)
 SKIPS = 0  # checks that skipped unchanged files' bodies (Round 25A)
 RELOADS = 0  # checks that skipped unchanged files' bodies, then loaded the program again whole (Round 25A)
 
@@ -38,6 +39,8 @@ def run(args):
     global SKIPS
     RELOADS += sum(1 for l in r.stderr.splitlines() if l.startswith('vu: load: again'))
     SKIPS += sum(1 for l in r.stderr.splitlines() if l.startswith('vu: load: the bodies of'))
+    global FSKIPS
+    FSKIPS += sum(1 for l in r.stderr.splitlines() if l.startswith('vu: load: the bodies of') and not l.endswith(' 0 of the focus\'s'))
     return r.stdout, err, r.returncode, (trace[0][11:] if trace else '')
 
 
@@ -85,7 +88,10 @@ class Replay:
         mode = inc[3].split(' ')[0]
         self.modes[mode if mode in self.modes else 'none'] = self.modes.get(mode if mode in self.modes else 'none', 0) + 1
         if inc[2] != 0: self.errors += 1
-        same = inc[:3] == ref[:3]
+        # (the compiler panicking is never the answer, even when both checks do)
+        same = inc[:3] == ref[:3] and 'panic:' not in inc[1] and 'panic:' not in ref[1]
+        if not same and os.environ.get('VU_REPLAY_KEEP'):
+            shutil.copy(self.buf, os.path.join(os.environ['VU_REPLAY_KEEP'], f'{len(self.diffs)}_{os.path.basename(focus)}'))
         if self.verbose or not same:
             first = (ref[1].splitlines() or [''])[0][:150]
             print(f'  {"ok  " if same else "DIFF"} {label} [{os.path.basename(focus)}] {inc[3][:70]} | {first}')
@@ -196,7 +202,26 @@ MAIN = 'import lib\n\nfn use(b: lib.Box) -> Int:\n  return lib.get(b) + lib.firs
 LIB_SKIP = '# a module whose bodies the lexer passes over while it hasn\'t changed\ntype P:\n  a: Int\n\nfn tricky(x: Int) -> Int:\n  let xs = [\n1, 2,\n3]\n  let s = "# not a comment ( [ {{"\n  let r = r"(("\n  let c = \'(\'\n  let q = \'"\'\n  let t = "{xs.len} {"(" + ")"}"\n# a comment at column 0 inside the body\n  let u = """\nline at column 0 (\n  ]\n"""\n  return x + xs.len + s.len + r.len + t.len + u.len + int(c) + int(q)\n\nfn multi(a: Int,\n    b: {Str: Int} = {}) -> Int:\n  return a + b.len\n\nfn one(x: Int) -> Int: return x * 2\n\nfn pick[T](xs: [T], i: Int) -> T:\n  return xs[i]\n\nfn -(a: P, b: P) -> P:\n  return P(a.a - b.a)\n\nfn exported(x: Int) -> Int:\n  return x + 1\n\nfn last(x: Int) -> Int:\n  if x > 0:\n    return x\n  return 0'
 MAIN_SKIP = 'import lib\nfrom lib import P\nfn main():\n  let a = lib.tricky(1) + lib.multi(2) + lib.one(3) + lib.pick([4], 0) + lib.exported(5) + lib.last(6)\n  let p = P(3) - P(1)\n  print("{a} {p.a}")\n\nexport fn twice(x: Int) -> Int:\n  let ys = [\nx,\nx]\n  return ys[0] + ys[1]\n'
 
+# (Round 25C) the edited file's own unchanged bodies skipped, their variables given again in the index
+MAIN_FOCUS = 'import lib\n\nfn twice(x: Int) -> Int:\n  let f = fn(y: Int) -> Int => y * 2\n  var acc = 0\n  for i in 0..x:\n    acc += f(i)\n  return acc\n\nfn pick[T](xs: [T], i: Int) -> T:\n  let n = xs.len\n  return xs[i % n]\n\nfn table() -> [Int]:\n  let t = [\n1, 2,\n3]\n  var out: [Int] = []\n  for v in t: out.push(v * lib.k())\n  return out\n\nfn label(n: Int) -> Str:\n  let s = "n={n} # not a comment"\n  if n > 2:\n    let big = s + "!"\n    return big\n  return s\n\nfn main():\n  let a = twice(3)\n  let b = pick([4, 5], 1)\n  let t = table()\n  print("{a} {b} {t.len} " + label(a))\n'
+LIB_FOCUS = 'fn k() -> Int:\n  return 3\n'
+
 SCENARIOS = [
+    # (Round 25C) edits in a file whose other bodies are skipped: functions moved by lines added above them,
+    # a body edited and fixed, comments, a closure, a generic function, a body with a line at column 0 in
+    # brackets, the last function (its body reaches the end of the file: never skipped)
+    ('the focus: its own unchanged bodies', {'lib.vu': LIB_FOCUS, 'main.vu': MAIN_FOCUS}, 'main.vu', [
+        ('main.vu', MAIN_FOCUS.replace('  var acc = 0\n', '  var acc = 0\n  let w = x + 1\n  acc += w\n')),
+        ('main.vu', MAIN_FOCUS.replace('  var acc = 0\n', '  var acc = 0\n  let w = x + 1\n  acc += w\n').replace('    let big = s + "!"', '    let big = s + 1')),
+        ('main.vu', MAIN_FOCUS.replace('  var acc = 0\n', '  var acc = 0\n  let w = x + 1\n  acc += w\n').replace('    let big = s + "!"', '    let big = s + "?"')),
+        ('main.vu', MAIN_FOCUS.replace('  var acc = 0\n', '  var acc = 0\n  let w = x + 1\n  acc += w\n').replace('1, 2,\n3]', '1, 2,\n3, 4]')),
+        ('main.vu', MAIN_FOCUS.replace('  var acc = 0\n', '  var acc = 0\n  let w = x + 1\n  acc += w\n').replace('  print("{a} {b} {t.len} " + label(a))', '  let c = twice(b)\n  print("{a} {b} {c} {t.len} " + label(a))')),
+        ('main.vu', MAIN_FOCUS),
+        ('main.vu', MAIN_FOCUS.replace('    let big = s + "!"', '    let big = s + "!" + "!"')),
+        ('lib.vu', LIB_FOCUS.replace('  return 3', '  return 4')),
+        ('main.vu', MAIN_FOCUS.replace('  let f = fn(y: Int) -> Int => y * 2', '  let f = fn(y: Int) -> Int => y * 3')),
+        ('main.vu', MAIN_FOCUS.replace('  let f = fn(y: Int) -> Int => y * 2', '  let f = fn(y: Int) -> Int => y * "3"')),
+        ('main.vu', MAIN_FOCUS.replace('  return acc', '  return acc + lib.k()'))]),
     # (Round 25A) edits beside a file whose bodies are skipped
     ('bodies skipped in an unchanged file', {'lib.vu': LIB_SKIP, 'main.vu': MAIN_SKIP}, 'main.vu', [
         ('main.vu', MAIN_SKIP.replace('  print("{a} {p.a}")', '  let z = lib.multi(1, b: {"k": 1})\n  print("{a} {p.a} {z}")')),
@@ -284,6 +309,7 @@ def scenarios(verbose):
             texts = dict(files)
             bad = []
             skips0 = SKIPS
+            fskips0 = FSKIPS
             for i, (f, text) in enumerate([(root, files[root])] + edits):
                 texts[f] = text
                 open(buf, 'w').write(text)
@@ -294,9 +320,10 @@ def scenarios(verbose):
                 checks += 1
                 incs += inc[3].startswith('incremental')
                 if verbose: print(f'    {name} #{i} {f}: {inc[3][:40]} | {(ref[1].splitlines() or [""])[0][:140]}')
-                if inc[:3] != ref[:3]: bad.append((i, f, inc, ref))
+                if inc[:3] != ref[:3] or 'panic:' in inc[1] or 'panic:' in ref[1]: bad.append((i, f, inc, ref))
             # (the scenario aimed at skipped bodies must skip some)
             if 'bodies skipped' in name and SKIPS - skips0 < 4: bad.append((0, root, ('', 'no bodies skipped', 0, ''), ('', '', 0, '')))
+            if 'own unchanged bodies' in name and FSKIPS - fskips0 < 4: bad.append((0, root, ('', 'no bodies of the focus skipped', 0, ''), ('', '', 0, '')))
             diffs += len(bad)
             print(f'{"ok  " if not bad else "FAIL"} scenario {name}: {len(edits) + 1} checks, {len(bad)} differences')
             for i, f, inc, ref in bad[:2]:
@@ -357,7 +384,7 @@ def main():
         total['checks'] += c
         total['errors'] += rep.errors
     print(f'replay: {total["checks"]} checks ({total["incremental"]} incremental, {total["errors"]} with an error), '
-          f'{total["diffs"]} differences, {SKIPS} with bodies skipped, {RELOADS} loaded again')
+          f'{total["diffs"]} differences, {SKIPS} with bodies skipped ({FSKIPS} some of the edited file\'s), {RELOADS} loaded again')
     sys.exit(1 if total['diffs'] else 0)
 
 

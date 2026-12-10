@@ -491,6 +491,11 @@ type G:
   index_file: Int = 0
   index_mute: Bool = false   # generating a generic instance, or a copy after the functions: not indexed
   index: [IndexEntry] = []
+  # (Round 25C) the focus's functions whose bodies were skipped, unchanged: their index entries from the
+  # last check, moved to their lines now (by the line of their 'fn'); and each focus function's entries
+  # in index (from, to), for the next check's state
+  inc_restore: {Int: [IndexEntry]} = {}
+  fn_ix: {Int: [Int]} = {}
   # generic interfaces (interface Store[T]): the template, which template each function name belongs
   # to, and the instances made (Store__G3_Int...). An instance's functions are in ifns as "INST::name".
   giface_nodes: {Str: Node} = {}
