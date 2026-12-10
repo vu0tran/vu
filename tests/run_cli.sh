@@ -509,6 +509,18 @@ if [ "$(uname -s)" = Darwin ] && command -v dyld_info >/dev/null 2>&1; then
   : > "$work/cc.log"; VU_SYSLIBS=1 $VU build "$work/ok.vu" -o "$work/sl2" >/dev/null 2>&1
   ! grep -q -- '-lsystem_c' "$work/cc.log"; check "build (macOS): CC set leaves libSystem's binding alone" $? "cc=$(cat "$work/cc.log")"
 fi
+# macOS: main's 256 MB stack is linked in (-stack_size, Round 24B): no pthread_create for it; CC set,
+# --san and VU_MAIN_LINK=0 keep the thread
+if [ "$(uname -s)" = Darwin ]; then
+  env -u CC $VU build "$work/ok.vu" -o "$work/ms1" >/dev/null 2>&1
+  env -u CC VU_MAIN_LINK=0 $VU build "$work/ok.vu" -o "$work/ms0" >/dev/null 2>&1
+  o1=$("$work/ms1" 2>&1); o0=$("$work/ms0" 2>&1)
+  s1=$(otool -l "$work/ms1" | grep -c 'stacksize 268435456'); s0=$(otool -l "$work/ms0" | grep -c 'stacksize 268435456')
+  p1=$(nm -u "$work/ms1" | grep -c '_pthread_create$'); p0=$(nm -u "$work/ms0" | grep -c '_pthread_create$')
+  [ "$o1" = "42" ] && [ "$o0" = "42" ] && [ "$s1" -eq 1 ] && [ "$s0" -eq 0 ] && [ "$p1" -eq 0 ] && [ "$p0" -eq 1 ]; check "build (macOS): main's stack is linked in, no thread for it; VU_MAIN_LINK=0 keeps the thread" $? "out=[$o1/$o0] stack=[$s1/$s0] create=[$p1/$p0]"
+  : > "$work/cc.log"; $VU build "$work/ok.vu" -o "$work/ms2" >/dev/null 2>&1
+  ! grep -q -- '-stack_size' "$work/cc.log"; check "build (macOS): CC set links no stack size" $? "cc=$(cat "$work/cc.log")"
+fi
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

@@ -5714,8 +5714,13 @@ static void vu_guard_init(void *top) {
     static char altstack[1 << 16];
     struct rlimit rl;
     vu_stack_top = (uintptr_t)top;
+#if defined(VU_MAIN_LINKED) && defined(__APPLE__)
+    (void)rl;
+    vu_stack_size = (uintptr_t)256 << 20;   /* (VU_MAIN_STACK, the linked stack, not RLIMIT_STACK's 8 MB: one import fewer) */
+#else
     vu_stack_size = (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) ? (uintptr_t)rl.rlim_cur
                                                                                         : ((uintptr_t)1 << 30);
+#endif
     stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0};
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -5969,6 +5974,13 @@ VU_X28_FN(static, int, vu_start, (int argc, char **argv, int (*fn)(void), const 
             return vu_main_rc;   /* (not reached: vu_main_on_stack exits) */
         }
     }
+#endif
+#if defined(VU_MAIN_LINKED) && defined(__APPLE__)
+    /* (macOS: vu build linked the program with -Wl,-stack_size of VU_MAIN_STACK, so the process's own
+       thread already has the stack, with a guard below it: main runs on it, no second thread. Its
+       pthread_create, pthread_join and attributes were 4 more imports dyld binds at every launch: a
+       hello world 12.23M -> 11.87M instructions. vu_main_thread exits.) */
+    vu_main_thread(NULL);
 #endif
 #ifndef VU_WASI
     pthread_attr_t at;

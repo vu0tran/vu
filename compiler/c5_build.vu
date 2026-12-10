@@ -8391,9 +8391,18 @@ fn main(fs: Fs, os: Os):
   if tsan:
     argl.push("-fsanitize=thread")
     argl.push("-g")
+  # macOS: main's 256 MB stack is the process's own thread's (linked with -Wl,-stack_size below), so
+  # main runs on it and the runtime starts no thread for it (VU_MAIN_LINKED in rt/runtime.c): a hello
+  # world 12.23M -> 11.87M instructions, the imports of pthread_create and its kin gone. Linux sets the
+  # main thread's stack from RLIMIT_STACK, not the binary, and keeps the thread (or one-thread
+  # programs' switch to a stack of their own). Not with CC set (a cross compiler, zig), --lib, --wasm,
+  # or the sanitizers (they keep the tested thread); VU_MAIN_LINK=0 turns it off.
+  let main_link = fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not wasm and not san and not san_pool and not tsan and not static and os.env("VU_MAIN_LINK") != "0"
+  if main_link: argl.push("-DVU_MAIN_LINKED")
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
+  if main_link: argl.push("-Wl,-stack_size,0x10000000")
   # macOS: the C library's functions bound to the libraries that define them, not to libSystem
   # (Round 23C). libSystem only re-exports them, and dyld looks each one up through its re-exported
   # libraries at every launch, about 40,000 instructions an imported function (a C program importing

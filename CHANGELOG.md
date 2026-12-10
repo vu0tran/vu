@@ -16247,3 +16247,68 @@ under the 15% this round looked for. Of a one-shot run, about 12.3 M is any Vu p
 vjq's larger binary before main (Round 23C found why: functions bound through libSystem), and the whole
 compile and run of a small filter about 2.6 M, of which the builtins and `$ENV` are 1.7 M. Building the
 builtins once per process would help `--run-tests` (1.5 M of each test's 1.55 M compile) but not one-shot use.
+
+## Round 24B: main's stack linked in on macOS, no thread to start (branch vu-r24b)
+
+**Where it went.** Round 23C put a Vu hello's cost over a C hello's at 1.5M instructions, 0.46M of
+them the 256 MB-stack thread `main` runs on. Taken apart again (hand-patched C, median of 7,
+`/usr/bin/time -l`): the thread's creation and join themselves are only about 0.06M; the rest is
+that a program which might create it imports `pthread_create`, `pthread_join`,
+`pthread_attr_init` and `pthread_attr_setstacksize`, and dyld binds each import at every launch
+(Round 23C). A hello with `main` called directly and those imports gone: 12.23M -> 11.87M. The size of
+the stack in the binary costs nothing (8 MB to 512 MB linked: 11.86-11.90M).
+
+**The change.** On macOS (without CC set, not `--lib`, `--wasm`, `--static` or the sanitizers),
+`vu build` links with `-Wl,-stack_size,0x10000000` and compiles with `-DVU_MAIN_LINKED`: the kernel
+gives the process's own thread the 256 MB stack (LC_MAIN's stacksize; it isn't capped by the 64 MB
+hard RLIMIT_STACK), with unmapped memory below it, and `vu_start` calls `main` on it. The compiler
+sees `vu_main_thread` never returns, so the thread code and its imports are dropped. The overflow
+check's main-stack window is the linked size instead of RLIMIT_STACK's 8 MB (one import fewer,
+`getrlimit`); the thread's bounds still come from `pthread_get_stack*_np`, which report the linked
+stack (`vu_thread_guard_slow`; it finds `vu_guard_init`'s signal stack and keeps it). Linux sets the
+main thread's stack from RLIMIT_STACK, not the binary, and is unchanged (the thread, or one-thread
+programs' own stack). `VU_MAIN_LINK=0` turns it off. Sanitizer builds keep the thread (ASan and TSan
+have their own stack handling, tested on that path).
+
+**Numbers** (instructions, median of 7; base = the same compiler with VU_MAIN_LINK=0):
+
+| program | before | after |
+|---|---|---|
+| Vu hello (release) | 12.21M | **11.87M** (-2.8%) |
+| `vjq --version` | 17.93M | 17.72M (-1.2%) |
+| `vlint --version` | 19.07M | 18.87M (-1.1%) |
+| `vtsc --version` | 17.32M | 17.10M (-1.3%) |
+| `vgolint --version` | 16.81M | 16.39M (-2.5%) |
+| `vuc --version` | 16.09M | 15.79M (-1.8%) |
+
+(the tools already import `pthread_create` for tasks or par loops, so they save the thread and
+`getrlimit`, not all four imports). bench/run.py, 3 runs: vuc_check -0.23%, vtsc +0.02%, vlint1
++0.12%, vgolint +0.01%, vjq +0.04%, bt +0.43% then +0.17% (5 runs, ranges overlap), json -1.19% then
++0.58% (5 runs, identical ranges: noise); every output identical. Wall time not measured reliably
+(another agent was loading the machine).
+
+**Stack overflow.** The deepest recursion that fits (a two-argument recursive function, bisected):
+16,723,632 frames before and after, release and quick builds, and past it the same
+`panic: stack overflow (recursion too deep)`, exit 101; `--debug` and `--profile` builds the same.
+
+**Attack rounds.**
+1. New targeted tests: 5440 (1M frames on main, past the 8 MB default stack), 5441 (a program with
+   tasks: main 30,000 deep while a task runs). Found, in the tests, not the change: a quick build's
+   frames are bigger (6M frames fit a release build, 1.1M a quick one, 990K with tasks, the same
+   before the change), and under ThreadSanitizer 500,000 frames ran past run_mt's 120 s timeout
+   (killed, exit 137; 30,000: 2.4 s): the depths now fit every build.
+2. Signals now reach the thread running `main` (before, the idle original thread took them): 30
+   SIGTERMs while main writes 300,000 lines to a slow pipe and a task waits on `os.run`: 300,000
+   lines and 16 signals (the channel's capacity), with and without the change. Nothing found.
+
+**Checks.** run_quick panic stack overflow recurs exit par spawn signal atexit deep task memo:
+458/458; 5440 5441 pass. tests/run_cli.sh with two new macOS checks (the stack is linked and no
+`pthread_create` is imported, VU_MAIN_LINK=0 keeps it; CC set links no stack size): 83 passed, 1
+failed (`build --static`, as before: macOS has no static libc). tests/run_debug.py: 37/37.
+tests/run_ffi.py: 28 passed, 32 failed, every failure AddressSanitizer's "detect_leaks is not
+supported on this platform", as before. tests/run_mt.sh: 120 passed, 2 failed: 754_http_ssrf (doesn't build: CC=clang finds no OpenSSL headers, as before) and 5441 at its first depth (above; at 30,000 its TSan build runs clean, checked by hand). The gate wasn't run.
+
+**Pre-main** (Round 23C's 0.41M): what's left there is the binary's imports (26 for a hello, against
+a C hello's 2) and the one thread-local variable (`vu_tid`, `__tlv_bootstrap`); taking
+`pthread_get_stack*_np` out of the main thread's path (its bounds from `vu_start`'s frame) saved
+nothing measurable while `vu_thread_guard_slow` stays reachable (11.86-11.89M), so it wasn't done.
