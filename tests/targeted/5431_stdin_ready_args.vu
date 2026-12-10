@@ -1,0 +1,4 @@
+# attack: os.stdin_ready takes at most one argument
+# expect: reject os.stdin_ready(wait) takes at most one argument
+fn main(os: Os):
+  print("{os.stdin_ready(0.1, 0.2)}")

@@ -1989,7 +1989,7 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:), give a default for nil: (x else default), or read the field as an optional: x?." + name)
   if k == "list": err(g, line, "lists have .len and .push(x), not ." + name)
   if bt == "Str": err(g, line, "strings have .len, not ." + name)
-  if bt == "Os": err(g, line, "Os has the methods .run(args), .output(args), .env(name), .read_stdin(n), .clock(), .time(), .sleep(seconds) and .signals()")
+  if bt == "Os": err(g, line, "Os has the methods .run(args), .output(args), .env(name), .read_stdin(n), .stdin_ready(wait), .clock(), .time(), .sleep(seconds) and .signals()")
   if bt == "Net": err(g, line, "Net has the methods .listen(port), .accept(listener), .connect(host, port), .recv(conn), .send(conn, data), .port(listener), .tls_connect(host, port) and .tls_listen(port, cert:, key:)")
   if k == "cap": err(g, line, tn(bt) + " has the methods .read(path), .write(path, data), .list(dir), .mkdir(path), .exists(path), .remove(path), .rename(from, to) and .temp_dir()")
   if k == "enum": err(g, line, "a " + bt + " has no fields to read directly; use match to see which variant it is")

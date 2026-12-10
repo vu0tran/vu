@@ -15931,3 +15931,319 @@ tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the 
 `detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
 compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
 The gate wasn't run.
+
+## Round 23D: quick builds' shadow stack through x28, so clang's GlobalISel keeps every function (branch vu-r23d)
+
+Measured first: a cold `vu run` (the edit-and-test loop's quick build, `-O0` without `-g`, split into
+parts of about 3,000 lines with a precompiled header) of vlint spent 34 s of its 44 s of CPU in clang,
+1.3 s in the front end and 0.1 s linking. The precompiled header leaves each part a fixed cost of only
+0.13 G instructions; `-ftime-report` on a part showed 80% of clang's time in machine code generation,
+and 45% in SelectionDAG's instruction selection, although ARM64's selector at `-O0` is GlobalISel. With
+`-mllvm -global-isel-abort=2` clang said why: GlobalISel gave up on every function ("cannot select ...
+llvm.threadlocal.address"), after translating it, and SelectionDAG compiled it again. The thread-local
+is `vu_top`, the shadow call stack's top that every function's VU_ENTER reads and writes; Apple clang 21's
+GlobalISel can't select a thread-local's address on macOS.
+
+The change (rt/runtime.c): when x28 holds the thread's table of VU_FTL addresses (VU_FTL_X28: macOS ARM64,
+a program on several threads with no C code of its own, which is what quick builds of the big programs
+are), `vu_top` is one more VU_FTL (slot 7, a load through x28) and `vu_top` a macro for `(*vu_top_p())`.
+No function then falls back (0 fallbacks over 40 of vlint's parts). Elsewhere (Linux, one-thread programs,
+programs linking C) nothing changes. Release builds have no VU_TRACE, so they're unchanged.
+
+**Numbers** (Apple M1 Max shared with other sessions; cold = empty XDG_CACHE_HOME, `vu run` of the program
+with an unknown flag, both compilers built from their seeds the same way; 3 alternated runs, median; CPU is
+user + sys):
+
+| cold `vu run` | wall before | wall after | CPU before | CPU after |
+|---|---|---|---|---|
+| vlint (ts/vlint.vu) | 8.07 s | **6.67 s** (-17%) | 43.9 s | 35.6 s (-19%) |
+| vtsc (ts/vtsc.vu) | 4.46 s | **4.03 s** (-10%) | 22.1 s | 18.1 s (-18%) |
+| the compiler (compiler/vuc.vu) | 2.71 s | **2.37 s** (-13%) | 14.1 s | 10.9 s (-23%) |
+| vgolint (golint/main.vu) | 3.21 s | **3.04 s** (-5%) | 15.9 s | 13.3 s (-17%) |
+
+One part of the compiler (3,137 lines): 2.38 -> 1.64 G instructions in clang. `vu build --debug` (two runs,
+the machine busier): vuc 16.4-16.8 -> 13.4 s of user time, vlint 48.8-49.5 -> 41.4 s, vlint's wall 9.0-9.2 ->
+8.0 s. An edit inside one function and `vu run` again: unchanged (vlint 1.8-2.0 s, vuc 0.75-1.0 s); the
+edited function is in a small part of its own (sp_hot), and the front end is most of it. A debug-built vuc
+checking vuc.vu: 8.66 -> 8.72 G instructions (+0.7%). Quick builds' frames are about 8% larger with
+GlobalISel's code: recursion reaches 8% fewer levels before the stack overflow panic (1,525,254 -> 1,398,149
+on main's 256 MB stack in test 2609; 47,660 -> 43,688 in a task).
+
+Tried, and not kept:
+- `-mllvm -global-isel=0` (FastISel): clang's work halved (vlint's cold CPU 34.8 -> 22.0 s user, wall -19%),
+  but the debug-built vuc ran 17% more instructions (8.66 -> 10.14 G checking vuc.vu).
+- `-mllvm -global-isel=0 -mllvm -fast-isel=false` (SelectionDAG only, the fallback's code without the wasted
+  GlobalISel pass): 11% less user time, runtime -2%; less than the change above.
+- Part size: not the lever, since the precompiled header makes a part's fixed cost 0.13 G against 1.5-2.4 G
+  for its code. Unexamined: vlint's 9 s of system time in a cold quick build (process starts, the 9 MB
+  precompiled header mapped by each of 323 parts).
+
+**Checks.** tests/run_debug.py 37/37; tests/run_cli.sh 78 passed, 1 failed (the known macOS `--static`).
+run_quick panic, task, spawn, trace, stack: 158/158 (release and sanitizer builds, which have no VU_TRACE).
+Attack: the 320 targeted programs with tasks, channels or par loops built with `vu run` by the old and the
+new compiler, stdout, stderr and exit codes compared: 9 differed, 6 by the recursion depth above, 3 by
+which task reports first (5183, 3316, 771: the old compiler's builds vary the same way between runs). The
+full gate was not run; Linux isn't affected (VU_FTL_X28 is macOS ARM64 only) and wasn't run.
+
+## Round 23F: a quick build's parts compiled several to a clang process (branch vu-r23f)
+
+Measured first, where a cold `vu run` of vlint (322 parts of about 1,700 lines of C, median; 498,000 lines)
+spends its 8.7-9.5 s of system time: not in the front end (a kept build, nothing compiled: 0.22 s) but in
+the parts' jobs. Replayed alone (the jobs' scripts kept from a build, run by `xargs -P 10` again with the
+objects removed): 3.8 s wall, 24.7 s user, 8.3 s system. Each part was four process starts: the job's
+`sh`, macOS's `/usr/bin/cc` (xcrun's shim, which execs the toolchain's clang: 1.9 s of system and 1.4 s of
+user time over the parts), clang, and `mv` for the object. A clang process alone costs about 6 ms of
+system time with the precompiled header mapped (50 runs on an empty file: 5 ms without it, 2 ms for
+`--version`); run one part at a time, the parts' clang took 4.0 s of system time, half of it this fixed
+cost and half page faults that grow with the part's code. Replays of the same parts, cd + clang only
+(no `sh` job logic, no `mv`): one part per process 6.4-6.5 s system through the shim, 5.4-5.6 s calling
+the toolchain's clang; 2 parts per process 4.1-4.4 s, 4 parts 3.5-3.7 s, 8 parts 3.1-3.2 s, with wall
+3.6-4.0 s at one part and 2.8-3.2 s at 4 or 8.
+
+The change (`sp_batches`, c5_build.vu): with clang and the precompiled header, the parts that need
+compiling go to clang several at a time (`clang ... -include-pch H -c a.c b.c c.c`: clang's in-process cc1
+compiles them one after the other, with one process start). Batches are filled biggest part first, closed
+at a quarter of an even share of the lines per core (at most 6,000 lines, 8 parts), so an edit's rebuild,
+which compiles one or two small parts, is still one part per process. The batch runs in the cache's folder:
+each part's C is named by its object's key (`<key>.c`), clang names the object after it and writes it
+through a temporary file it renames, so the `mv` goes and a build of the same program at the same time
+still finds only whole objects. The flags' relative paths (`-iquote .` for extern C) are made relative to
+the folder the build started in (`"$w"/'.'`), and a `--debug` build gets `-fdebug-compilation-dir="$w"`,
+so the objects are byte for byte the ones before (checked: vlint's 322 quick objects; the compiler's 80 in
+three builds at once into one cache; a debug build's DW_AT_comp_dir). A precompiled header clang refuses
+(junk, another clang) makes the batch compile again with the header itself, as one part did. gcc, a
+relative cache folder (XDG_CACHE_HOME=relcache), part 0 (extern C) and the table of line bases keep their
+own jobs as before; `VU_SPLIT_BATCH=off` turns batching off, `VU_SPLIT_BATCH_LINES` sets the size (for
+measuring: 2,000 lines took 6.1-6.4 s of system time against 4.5-4.8 s at 6,000; larger values are capped at 6,000).
+
+**Numbers** (Apple M1 Max shared with another agent's builds, load 9-10; cold = empty XDG_CACHE_HOME,
+`vu run` with an unknown flag, both compilers built from their seeds the same way; 3 alternated runs, the
+middle one; vtsc and vgolint 1 run here, 2 earlier at load 15-17 agreeing):
+
+| cold `vu run` | wall before | wall after | user before | user after | sys before | sys after |
+|---|---|---|---|---|---|---|
+| vlint (ts/vlint.vu) | 6.12 s | **5.20 s** (-15%) | 26.98 | 24.41 | 8.72 | **4.34** |
+| vtsc (ts/vtsc.vu) | 3.52 s | **3.15 s** (-11%) | 13.73 | 12.50 | 4.22 | 2.17 |
+| vgolint (golint/main.vu) | 2.58 s | **2.32 s** (-10%) | 9.89 | 8.83 | 3.39 | 1.72 |
+| the compiler (compiler/vuc.vu) | 2.20 s | 2.16 s (-2%) | 8.54 | 8.11 | 2.23 | 1.36 |
+
+`vu build --debug` of vlint (2 runs, load 15-25): wall 8.17-8.49 -> 7.21-7.30 s, system 10.1-10.2 -> 6.6-6.7 s.
+An edit inside one function and `vu run` again (3 each): vlint 1.97-2.03 s before, 1.86-2.02 s after;
+the compiler 0.78-0.95 s before, 0.75-0.94 s after (unchanged: one small part, one process, as before).
+The compiler gains little: 80 parts, and its front end is most of its wall.
+
+Tried, and not kept: calling the toolchain's clang instead of `/usr/bin/cc` (xcrun's shim): with one part per
+process it saved 1.9 s of system time and 0.3 s of wall on vlint, but batching leaves 4x fewer starts (4 parts
+per process: 3.65-3.94 s system through the shim against 3.51-3.67 s direct), and finding the toolchain and
+its SDK (SDKROOT) is a process of its own on every build.
+
+**Checks.** tests/run_split.sh 27 passed (1,403 programs split and whole the same); tests/run_debug.py 37/37;
+tests/run_cli.sh 78 passed, 1 failed (the known macOS `--static`); `run_quick.sh split build run pch` 62/62.
+Attack (one round): junk in place of the precompiled header for vlint (extern C, glue headers found
+through `-iquote .` after the change of folder): built, and its 322 objects are the base compiler's from
+the same junk; a relative XDG_CACHE_HOME: built (no batching); three cold builds of the compiler at once
+into one cache: all exit 0, the 80 objects the base's, no temporary files left; a `--debug` build: the
+objects' compilation folder the build's. Nothing found. Not run: Linux (gcc builds don't batch: no
+precompiled header; clang on Linux batches the same way, untested here), the full gate.
+## Round 23C: C library functions bound past libSystem on macOS (branch vu-r23c)
+
+**Where a program's fixed cost goes** (macOS 26.6, M-series, `/usr/bin/time -l`, median of 7). A C
+hello (`puts`) costs 10.7M instructions retired; a release-built Vu hello 12.2M; `vjq --version`
+(1.2 MB, exits while parsing its arguments) 17.6M. Taken apart by hand-patching the C:
+
+- A Vu hello's own 1.5M: 0.41M before main (a bigger binary, two constructors, more imports), 0.46M
+  the thread main runs on (its 256 MB stack), 0.12M the stack guard (sigaltstack, two sigactions),
+  0.07M the hash seed (getentropy), the rest printing and exit.
+- vjq's extra 5.75M is all before main: the same binary with `main` returning at once costs 16.9M.
+  Not code size (a C program with 590 KB of code: +0.0M), not page faults (255 both), not
+  dead-stripping, stripping, or the old fixup format (each within 0.1M). It's **imports**: vjq calls
+  148 C library functions, and each is bound at launch through libSystem, which only re-exports the
+  libraries that define them (libsystem_c, _m, _kernel, _pthread, ...): dyld looks each one up
+  through the re-exports, about 40,000 instructions a function. A C program taking the addresses of
+  the same 143 functions: 16.6M instructions to start; bound to the libraries that define them,
+  11.8M. Lazy binding (`-mmacosx-version-min=11`) doesn't help (dyld binds lazy pointers at launch
+  too); `-flat_namespace` is worse than direct (14.7M) and changes what names mean.
+
+**The change** (c5_build.vu): on macOS, without CC set, not `--lib` or the sanitizers, the link adds
+`-L/usr/lib/system -lsystem_c -lsystem_m -lsystem_kernel -lsystem_pthread -lsystem_malloc
+-lsystem_platform -lsystem_info` before `-lm`. The linker binds each function to the first library
+that has it, so the binary names libsystem_c and the others directly; libSystem stays linked (its
+initializer runs as before). The -L is resolved under the SDK root the C compiler passes, so it's
+the SDK the program is built with (this machine has a 15.5 SDK in the command line tools and a
+27.2 one in Xcode: no path is hard-coded). Linux is unchanged.
+
+**Numbers** (instructions, median of 7, base = origin/vu-faster22's compiler; wall: batches of 60
+runs, best of 5):
+
+| program | before | after |
+|---|---|---|
+| `vjq --version` | 17.87M, 3.16 ms | **12.79M** (-28%), **2.77 ms** (-12%) |
+| `vlint --version` | 18.94M | **13.67M** (-28%) |
+| `vtsc --version` | 17.25M | **12.87M** (-25%) |
+| `vgolint --version` | 16.52M | **12.66M** (-23%) |
+| `vuc --version` | 15.90M | **12.63M** (-21%) |
+| Vu hello | 12.21M, 2.55 ms | **11.60M** (-5%), 2.51 ms (noise) |
+| `vu run hello.vu`, kept (vuc's own start-up; the same kept binary) | 33.4M | **29.5M** (-12%) |
+
+A C hello is 10.7M, so a Vu hello's cost over C drops from 1.5M to 0.9M; most of the rest is the
+256 MB-stack thread (0.46M), not touched here. Page faults +7 to +8 (the extra load commands).
+bench/run.py (base-f22b vs r23c, 3 runs): vuc_check -0.58%, vtsc -0.08%, vlint1 -0.28%, vjq
+-0.66%, bt -0.19%, json -0.10%, every output identical (vgolint's input folder, scratchpad/perf/xtools,
+was gone: not run).
+
+**Risk.** A binary now names the library each function was in when it was linked. If a later macOS
+moved a function to another of these libraries without leaving it where it was, a binary built
+before the upgrade would stop at launch (dyld: symbol not found) until rebuilt. Not seen; the
+libraries chosen are the long-standing homes of what Vu's runtime calls. A binary already needs the
+macOS it was built on or later (the default deployment target).
+
+**Checks.** run_quick panic exit par signal spawn atexit: 320/320. tests/run_cli.sh with two new
+macOS checks (a VU_SYSLIBS=1 build binds libsystem_c and runs; a default build binds only libSystem; CC set adds
+nothing): 80 passed, 1 failed, the same `build --static` failure as before (macOS has no static
+libc). tests/run_mt.sh: 120 passed, 1 failed (754_http_ssrf: its `CC=clang --tsan` build finds no
+OpenSSL headers, since CC set skips Homebrew's paths; neither CC builds nor TSan builds use the new
+flags). tests/run_ffi.py: 28 passed, 32 failed, every failure AddressSanitizer's "detect_leaks is not
+supported on this platform" (sanitizer builds, unchanged). The gate wasn't run.
+
+Made opt-in before merging (`VU_SYSLIBS=1`), not the default: the libraries under libSystem are Apple's
+implementation detail, so a binary bound to them could fail to start on a later macOS that moved a
+function, and released tools run on other machines. The numbers above are with `VU_SYSLIBS=1`.
+## Round 23G: `vu lsp` answers over a live pipe, and checks a burst of changes once (branch vu-r23g)
+
+Measured `vu lsp`'s latency per edit on the big programs with a Python client that waits for each
+answer, as an editor does (didOpen, then didChange edits in a function, timing each until its
+publishDiagnostics).
+
+- **Found first: `vu lsp` never answered an editor.** `print`/`write` keep standard output in a buffer
+  when it isn't a terminal, and nothing wrote it out before the server waited for more input: the
+  answer to `initialize` stayed in the buffer, and an editor waits for it before sending anything
+  else. (run_tools.py sent every message at once and read the output at exit, so it never saw this.)
+  `os.read_stdin(n)` now writes out what's buffered before it waits (runtime.c, one `vu_oflush`).
+- **Where an edit's time goes.** Each check is a fresh `vuc check --json --index` of the buffer (written
+  next to the file): ts/vlint.vu 513-519 ms median per edit (its `vu check` alone 450-520 ms on the
+  same machine), chk.vu opened alone 66 ms, compiler/vuc.vu 167 ms. Nothing in the server is
+  slow: parsing the 9,703 index lines and answering cost a few ms; hover and definition 0.1-0.4 ms
+  (from the stored index). The check is all of it: load (lex, parse, resolve) about 100-130 of
+  vlint's ~470 ms with threads, build (one thread) the rest (Round 22N). Keeping parsed modules
+  between checks would need the check in the server's process (it ends with `exit`, and every
+  error ends it) and could save at most the load's 20-25%; not done.
+- **A burst of changes is checked once.** With full sync an editor sends the whole text on every key;
+  the server checked every one in turn, so diagnostics fell further behind the more one typed. Now
+  a change only marks its document: the checks run when no whole message is waiting (read with the
+  new `os.stdin_ready(wait)`, a poll), the 5 ms after the last message brought nothing, and no
+  message is half read (a vlint change is ~100 KB, more than a pipe holds). A request (hover,
+  definition, completion, formatting, shutdown) and exit have the pending checks run first, so
+  answers come from the text they're asked about and in their order; closing a document drops its
+  pending check. Every check is still a fresh `vu check` of the text as it is then.
+- **`os.stdin_ready()`, `os.stdin_ready(wait)`**: whether `os.read_stdin(n)` would return at once
+  (input waiting, or its end), without waiting or for at most `wait` seconds (SPEC).
+
+**Measured** (macOS, 10 cores, machine shared with another agent; base: origin/main 71b8425e with only
+the flush fix, since without it no client gets an answer):
+
+| ts/vlint.vu | base | new |
+|---|---|---|
+| 15 changes 150 ms apart: last change to its diagnostics (5 alternated runs, median) | 5,818 ms (5,658-5,970) | 962 ms (884-1,035) |
+| checks run for those 15 changes | 15 | 6 |
+| one change at a time (9 edits, 3 alternated runs, medians) | 513-519 ms | 520-531 ms |
+
+A single change waits the 5 ms grace (+6 ms on the fastest edit, 6 -> 12 ms; medians within noise, about
++1-2%); chk.vu 66 -> 72 ms, vuc.vu 167 -> 191 ms in one run each (noisy). Per-edit latency for one
+change at a time did not drop: the 25% this round asked for isn't there without an incremental
+check. Diagnostics (md5 over every edit's) identical for vlint and chk.vu.
+
+**Tests.** run_tools.py (vu lsp) 31 -> 53: the old cases now talk to the server as an editor does
+(one change, then its answer; an all-at-once client would get one check of the last text), and new
+ones: changes sent together checked once as the last (with a `$/cancelRequest` between them), hover
+after unchecked changes answered from the last text after its diagnostics, a document closed before
+its check cleared without one, changes left at the end of input checked; and a session where every
+publish is compared with a fresh `vu check --json` of the same text: a module gaining the export a
+program calls (saved), an import changed to another module, the module itself opened and an error
+typed in it, the error saved (named at the top of the importer), fixed, the module deleted and
+added again, then definition into it. run_cli.sh: a program's `write` before `os.read_stdin(n)`
+reaches a live pipe (the base compiler's never does), and `os.stdin_ready` with and without a wait.
+targeted 5430-5433 (`stdin_ready`'s argument errors, its kinds of wait, a struct method of that
+name). Attack rounds: (1) the first coalescing let a change split across pipe reads start a check
+with only part of the burst read (11-14 checks for 15 changes): fixed by not checking while a message
+is half read, and the 5 ms grace; (2) notifications other than changes (`$/cancelRequest`,
+`initialized`) ran the pending checks early: now only requests and exit do; (3) my own test
+expected a module opened alone to check clean; `vu check` of a module says it has no main, before
+and after (a limit of the server, unchanged). run_quick (543, stdin, os_: 10) passed.
+## Round 23B: Int-key map lookups and inserts (branch vu-r23b, measured, nothing changed)
+
+A fast round on vtsc's Int-key maps (base 0824023d, origin/vu-faster22). Measured first, on vtsc's C
+built by hand with the release flags (`VU_SPLIT=off --emit-c`, then the same clang command), counters
+in the map templates' instances, and Instruments' Time Profiler (8 runs, 3,264 samples, folded symbols
+mapped back with `nm`).
+
+- **Where the time is.** Map code is about 9% of the samples: the hashed find 3.7%, inserts 2.3%,
+  rebuilding tables (`vu_mrehash`) about 2%. In instructions it's less: 7.0 M hashed lookups (4.7 M of
+  them `{Int: Int}`) and 1.65 M inserts against 5.1-5.6 G instructions, at about 40 instructions for a
+  hit in the first group.
+- **The probes are already short.** 82% of hashed lookups end in their first group of 8 control
+  bytes, 1.5% of tag matches are false, 70% of hits are in the key's own bucket. Keys are node ids
+  (under 2^16: 30%), ids under 2^32 (20%), and `(s << 32) | t` pairs (31%, rel.vu's relation cache):
+  not dense, so the hash and the probe sequence matter, and the one-multiplication hash is already
+  cheap (the multiply, a rotate and the tag).
+- **Table sizes.** The biggest are the relation cache (2^16-2^18 buckets of 16 bytes) and
+  `{Int: {Int: Int}}` scopes (2^16 buckets of 152 bytes, the inner map's header in the bucket, at
+  3/8 load: 10 MB); 1.3 M lookups find an empty map (`nidx` 0) and pay a call for it.
+
+Tried by hand on the emitted C (median of 9 alternated runs, the same md5 3280f65b):
+
+| variant | instructions | cycles |
+|---|---|---|
+| the key's own bucket read before the group (both loads at once, so a hit there waits on one miss, not two) | -0.24% | **+2.05%** (+1.76% in 7 more runs) |
+| an empty map's lookup answered inline, the value's place returned by the out-of-line find, the hash's constant loaded with the per-run key | -0.30% | +0.09% |
+| the hash's constant loaded with the per-run key alone | +0.10% | +0.04% |
+
+Counted, not built: 850,000 inserts come right after a missed lookup of the same key in the same map
+(742,000 of them `{Int: Int}`, mostly rel.vu's `get(key, -1)` then `rel_cache[key] = 1`); skipping the
+second probe saves about 20 instructions each, about 0.3% of vtsc, and the lines are warm by then. A
+SoA layout or a smaller bucket changes nothing for the hits (the key and value share a line already).
+
+So nothing here reaches the round's 1.5% on vtsc: the probe is short and what costs cycles is the
+first touch of a big table's lines, which reading more at once made worse. Not measured: vgolint (its
+Int-key maps are the same templates; the round stopped on vtsc's numbers).
+## Round 23E: walking each statement once for `count_names` and `pf_count` (branch vu-r23e, measured, nothing changed)
+
+`stmts` walks every statement of a block whole, nested blocks included, for `count_names`/`count_names_f`
+(the names each statement mentions) and for `pf_count` (probe fusion's pairs), and every nested block
+walks its own statements again: about 2.2-2.4 visits a node (Round 22N). Measured on the build.sh compiler
+at vu-faster22 (0824023d), `VU_THREADS=1 CC=true`, instructions, release emit (`--release --emit-c`) and
+`vu check`, median of 3 (5 for the last three columns; scratchpad r23e: `m.sh`, `exp/`):
+
+| | base | count walk twice | `pf_count` twice | + a bottom-up summary pass |
+|---|---|---|---|---|
+| emit bench/inputs/vuc_frozen.vu | 4.117 G | +3.5% | +1.5% | +3.7% |
+| emit ts/vtsc.vu | 14.116 G | +3.3% | +1.9% | +3.4% |
+| emit ts/vlint.vu | 14.313 G | +2.9% | +1.5% | +3.0% |
+| check ts/vlint.vu | 5.476 G | +4.0% | 0 (lean: no probe fusion) | +5.1% |
+
+So the whole count walk is 3-4% and `pf_count` 1.5-1.9%; the repeated part (about 55% of the visits)
+is at most about 1.6-2.0% and 0.8-1.0%, before any cost of reusing the outer walk's work.
+
+**Tried (potential only).** The exact way to walk once: the outer block's walk keeps, for every statement
+of a nested block, its counts of all names (unfiltered: each block's `want` depends on the scopes when that
+block is generated, and `count_names_f`'s field paths on its `fw`), merged upward into the outer counts,
+and the nested block filters the kept counts instead of walking. That pass alone (per-statement Str-key
+maps, merged at each level, kept by node id; results thrown away, added to the base) costs +3.0-3.7% on
+emit and +5.1% on check: as much as the walks it would replace, before the filtering. The walk's cost is
+its Str-key map operations, and a summary per statement needs at least as many. For `pf_count` there's no
+cheap test either: `pf_chain` takes any `xs[i]` as a pair, so nearly every loop has one, and a nested
+block's count can reach 2 (a pair opens) from one mention in a loop, so the outer counts can't rule a
+block out. Keeping anything by node id would also need care: some statements are generated from copies
+that keep their ids but are changed (`unordered_sums` turns a name operand into an `int`), so a
+summary kept from the outer walk could be stale.
+
+**Nothing kept**: at most about 2.5% on emit and 2% on check with no overhead, and the measured overhead of
+the exact scheme is larger than that.
+
+## Round 23A: vjq's one-shot startup (measured, not changed)
+
+A vjq with no builtins and no `$ENV` at all (a ceiling for parsing builtins lazily) starts in 8.4% fewer
+instructions than vjq today (`vjq '.a' tiny.json`: 20.29 M → 18.58 M; wall 3.89 → 3.53 ms median of 300),
+under the 15% this round looked for. Of a one-shot run, about 12.3 M is any Vu process on this Mac, 5.3 M
+vjq's larger binary before main (Round 23C found why: functions bound through libSystem), and the whole
+compile and run of a small filter about 2.6 M, of which the builtins and `$ENV` are 1.7 M. Building the
+builtins once per process would help `--run-tests` (1.5 M of each test's 1.55 M compile) but not one-shot use.

@@ -592,28 +592,60 @@ fn first_param_is(sig: Str, b: Str, t: Str) -> Bool:
   let pt = rest[c + 1..e].strip()
   return pt == b or pt == t
 
+# A message's length in buf (headers, a blank line, then Content-Length bytes of JSON): 0 when it
+# hasn't all arrived, -1 when its headers have no Content-Length.
+fn lsp_frame(buf: Str) -> Int:
+  let end = buf.find("\r\n\r\n")
+  if end < 0: return 0
+  var n = -1
+  for hl in buf[0..end].split("\r\n"):
+    if hl.lower().startswith("content-length:"): n = int(hl[15..hl.len].strip()) else -1
+  if n < 0: return -1
+  if buf.len < end + 4 + n: return 0
+  return end + 4 + n
+
+# Checks the documents changed since their last check (in the order they changed), each as it is now.
+fn lsp_flush(fs: Fs, os: Os, self_exe: Str, docs: {Str: Str}, var pending: [Str], var index: {Str: [IndexEntry]}):
+  for u in pending:
+    if u in docs: lsp_check(fs, os, self_exe, u, docs[u], &index)
+  pending = []
+
+# Changes are checked when nothing else has arrived: a document changed again while a check ran (typing,
+# with full sync a change per key) is checked once, as it is now, not once per change (Round 23G: 15
+# changes 150 ms apart on ts/vlint.vu: the last one's diagnostics came 5.1 s after it, as 15 checks
+# ran in turn). A request (and exit) has the pending checks run first, so hover, definition and
+# completion read the index of the text they're asked about, and answers keep their order.
 fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
   var buf = ""
   var docs: {Str: Str} = {}
   var index: {Str: [IndexEntry]} = {}
+  var pending: [Str] = []
+  var ended = false
   while true:
-    # one message: headers, a blank line, then Content-Length bytes of JSON
-    var end = buf.find("\r\n\r\n")
-    while end < 0:
+    # what has arrived already is read without waiting
+    while not ended and os.stdin_ready():
       let more = os.read_stdin(65536) else ""
-      if more.len == 0: return 0
-      buf += more
-      end = buf.find("\r\n\r\n")
-    var n = -1
-    for hl in buf[0..end].split("\r\n"):
-      if hl.lower().startswith("content-length:"): n = int(hl[15..hl.len].strip()) else -1
-    if n < 0: return 1
-    while buf.len < end + 4 + n:
+      if more.len == 0: ended = true
+      else: buf += more
+    let fl = lsp_frame(buf)
+    if fl == 0:
+      # nothing whole has arrived: check what changed, then wait for more (not while a message is
+      # half here: a change is often more than the pipe holds, and its rest is on its way; and not
+      # before 5 ms without input, the editor's writes between two messages)
+      if pending.len > 0 and buf.len == 0 and not (not ended and os.stdin_ready(0.005)):
+        lsp_flush(fs, os, self_exe, docs, &pending, &index)
+        continue
+      if ended: return 0
       let more = os.read_stdin(65536) else ""
-      if more.len == 0: return 0
-      buf += more
-    let body = buf[end + 4..end + 4 + n]
-    buf = buf[end + 4 + n..buf.len]
+      if more.len == 0: ended = true
+      else: buf += more
+      continue
+    if fl < 0:
+      lsp_flush(fs, os, self_exe, docs, &pending, &index)
+      return 1
+    let end = buf.find("\r\n\r\n")
+    let body = buf[end + 4..fl]
+    buf = buf[fl..buf.len]
     var id_json = "null"
     match from_json(body, LspMsg):
       ok(m):
@@ -621,12 +653,15 @@ fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
         var method = ""
         if mm = m.method: method = mm + ""
         if method == "": continue
+        let change = method == "textDocument/didOpen" or method == "textDocument/didChange" or method == "textDocument/didSave"
+        # (a request, and exit: what changed is checked first; a notification ($/cancelRequest) waits)
+        if m.id != nil or method == "exit": lsp_flush(fs, os, self_exe, docs, &pending, &index)
         if method == "initialize":
           lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"vu\"}}}}}}")
         elif method == "shutdown":
           lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":null}}")
         elif method == "exit": return 0
-        elif method == "textDocument/didOpen" or method == "textDocument/didChange" or method == "textDocument/didSave":
+        elif change:
           if p = m.params:
             if td = p.textDocument:
               var text = ""
@@ -635,11 +670,15 @@ fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
               if cs = p.contentChanges:
                 if cs.len > 0: text = cs[cs.len - 1].text + ""
               docs[td.uri] = text + ""
-              lsp_check(fs, os, self_exe, td.uri, text, &index)
+              if not (td.uri in pending): pending.push(td.uri + "")
         elif method == "textDocument/didClose":
           if p = m.params:
             if td = p.textDocument:
               let _ = docs.remove(td.uri)
+              var rest: [Str] = []
+              for u in pending:
+                if u != td.uri: rest.push(u + "")
+              pending = rest
               lsp_send(to_json(LspNote("2.0", "textDocument/publishDiagnostics", LspDiagParams(td.uri + "", []))))
         elif method == "textDocument/formatting":
           var edits: [LspEdit] = []

@@ -2771,7 +2771,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
       if nargs_of(e) != 0: err(g, e.line, ".share() takes no arguments")
       let sb = bw_begin(&g, f.kids[0], "")
       return bw_end(&g, f.kids[0], sb, "VU_SHUP(" + sb.code + ")", sb.ty)
-    if fname == "run" or fname == "env" or fname == "clock" or fname == "time" or fname == "sleep" or fname == "signals" or ((fname == "output" or fname == "read_stdin") and probe_type(&g, f.kids[0]) == "Os"): return os_call(&g, e, false)
+    if fname == "run" or fname == "env" or fname == "clock" or fname == "time" or fname == "sleep" or fname == "signals" or ((fname == "output" or fname == "read_stdin" or fname == "stdin_ready") and probe_type(&g, f.kids[0]) == "Os"): return os_call(&g, e, false)
     if is_net_method(fname) and probe_type(&g, f.kids[0]) == "Net": return net_call(&g, e, false)
     if is_chan_method(fname) and is_chan_expr(&g, f.kids[0]): return chan_method(&g, e, false)
     if fname == "temp_dir": return fs_call(&g, e, false)

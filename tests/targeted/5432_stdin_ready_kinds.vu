@@ -1,0 +1,8 @@
+# attack: os.stdin_ready with a literal Int wait, a Float, and none, and as a condition (input is /dev/null or ended: ready)
+# expect: output ok
+fn main(os: Os):
+  let a = os.stdin_ready()
+  let b = os.stdin_ready(0.0)
+  let c = os.stdin_ready(0)
+  if a == b and b == c: print("ok")
+  else: print("differ")

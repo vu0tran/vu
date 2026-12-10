@@ -7539,6 +7539,10 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   var dbg = false
   for a in cflags:
     if a.startswith("-g"): dbg = true
+  # (clang with the precompiled header: the parts compiled several to a process (sp_batches); each part's C
+  # is named by its object's key, and clang, run in the cache's folder, writes the object there itself,
+  # through a temporary file it renames. Paths must be absolute, since the job changes folder)
+  let bat = pch != "" and slot.startswith("/") and pdir.startswith("/") and os.env("VU_SPLIT_BATCH") != "off"
   # (the table of line bases, which needs nothing from the header, compiled alone)
   let itab = parts.len + 1
   if tab != "":
@@ -7546,13 +7550,13 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     made.push(SpJob("", 0))
   par for i in 0..made.len:
     if i == itab:
-      made[i] = sp_job(fs, i, "/* the functions' line bases */\n" + parts[i - 1], hkey, glue, slot, pdir, tag, cmd0, "")
+      made[i] = sp_job(fs, i, "/* the functions' line bases */\n" + parts[i - 1], hkey, glue, slot, pdir, tag, cmd0, "", false)
     else:
       var src = "#define VU_PART0 1\n#include \"head.h\"\n" + part0
       if i > 0 and pch != "": src = "/* after the precompiled header */\n" + parts[i - 1]
       elif i > 0: src = "#define VU_PART 1\n#include \"head.h\"\n" + parts[i - 1]
       if not dbg: src = sp_nolines(src)
-      made[i] = sp_job(fs, i, src, hkey, glue, slot, pdir, tag, cmd0, pch)
+      made[i] = sp_job(fs, i, src, hkey, glue, slot, pdir, tag, cmd0, pch, bat and i > 0)
   for i in 0..made.len:
     if made[i].err != "":
       # (the whole C isn't written first in a split build: a temporary folder that's full shows here)
@@ -7582,10 +7586,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     job_size.sort()
     var list = ""
     if job0 and not pch_job: list += pdir + "/job0.sh\n"
-    var k2 = job_size.len - 1
-    while k2 >= 0:
-      list += pdir + "/job{job_size[k2] % 1000000}.sh\n"
-      k2 -= 1
+    if bat: list += sp_batches(fs, os, made, job_size, cflags, pch, pdir, slot, dbg, ncpu)
+    else:
+      var k2 = job_size.len - 1
+      while k2 >= 0:
+        list += pdir + "/job{job_size[k2] % 1000000}.sh\n"
+        k2 -= 1
     fs.write(pdir + "/order", list) else 0
     var drive = "r=0; "
     if pch_job:
@@ -7627,18 +7633,22 @@ type SpJob:
   obj: Str
   lines: Int
   err: Str = ""
+  c: Str = ""   # (batched: the C file, named as its object, with no job of its own: sp_batches)
 
-fn sp_job(fs: Fs, i: Int, src: Str, hkey: Str, glue: Str, slot: Str, pdir: Str, tag: Str, cmd0: Str, pch: Str) -> SpJob:
+fn sp_job(fs: Fs, i: Int, src: Str, hkey: Str, glue: Str, slot: Str, pdir: Str, tag: Str, cmd0: Str, pch: Str, bat: Bool) -> SpJob:
   var kin = hkey + src
   if i == 0: kin += glue
-  let obj = slot + "/" + sha256(kin).hex()[0..40] + ".o"
+  let key = sha256(kin).hex()[0..40]
+  let obj = slot + "/" + key + ".o"
   if fs.exists(obj): return SpJob(obj, -1)
-  let c = pdir + "/p{i}.c"
+  var c = pdir + "/p{i}.c"
+  if bat: c = pdir + "/" + key + ".c"
   var werr = ""
   match fs.write(c, src):
     ok: werr = ""
     err(e): werr = e + ""
   if werr != "": return SpJob(obj, -1, werr)
+  if bat: return SpJob(obj, src.count("\n"), "", c)
   let tmp = obj + "." + tag
   let io = "-c " + shq(c) + " -o " + shq(tmp)
   var cmd = cmd0 + io
@@ -7652,6 +7662,68 @@ fn sp_job(fs: Fs, i: Int, src: Str, hkey: Str, glue: Str, slot: Str, pdir: Str, 
   cmd += " && mv " + shq(tmp) + " " + shq(obj)
   fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
   return SpJob(obj, src.count("\n"))
+
+# The jobs of a split build with clang and a precompiled header (split_build), biggest first (job_size:
+# lines * 1000000 + part, ascending): parts batched into one clang process each, a batch closed at
+# about a quarter of an even share of the lines per core (at most 8 parts, 6,000 lines), so the last
+# batches still spread over the cores. A process start, the shell's and clang's (through macOS's cc,
+# a second exec), and the precompiled header's mapping cost each part about 25 ms of CPU, much of it
+# system time: vlint's 322 parts of about 1,700 lines took 8.3 s of system time. Returns the order
+# file's lines: the batches' scripts, and the jobs that aren't batched (the table of line bases).
+# The batch runs in the cache's folder (slot), where clang names each object after its C file and
+# writes it through a temporary file it renames, so another build of the same parts at the same time
+# finds whole objects; the flags' relative paths (-iquote .) are made relative to the folder the build
+# started in, and so is a debugging build's compilation folder.
+fn sp_batches(fs: Fs, os: Os, made: [SpJob], job_size: [Int], cflags: [Str], pch: Str, pdir: Str, slot: Str, dbg: Bool, ncpu: Int) -> Str:
+  var total = 0
+  for js in job_size: total += js / 1000000
+  var cap = total / (max(ncpu, 1) * 4)
+  # (VU_SPLIT_BATCH_LINES: the batches' size, for measuring)
+  let bl = int(os.env("VU_SPLIT_BATCH_LINES")) else 0
+  if bl > 0: cap = bl
+  cap = min(cap, 6000)
+  var cc = ""
+  var prev = ""
+  for a in cflags:
+    var b = shq(a)
+    if not a.startswith("/") and (prev == "-iquote" or prev == "-I" or prev == "-isystem" or prev == "-idirafter" or prev == "-include"): b = "\"$w\"/" + shq(a)
+    elif a.startswith("-I") and a.len > 2 and a[2] != '/': b = "-I\"$w\"/" + shq(a[2..a.len])
+    cc += b + " "
+    prev = a + ""
+  if dbg: cc += "-fdebug-compilation-dir=\"$w\" "
+  cc += "-DVU_PART "
+  var list = ""
+  var seen: {Str: Bool} = {}
+  var nb = 0
+  var ins = ""
+  var n = 0
+  var lines = 0
+  var k = job_size.len - 1
+  while k >= -1:
+    var i = -1
+    if k >= 0: i = job_size[k] % 1000000
+    let flush = ins != "" and (k < 0 or n >= 8 or lines >= cap or made[i].c == "")
+    if flush:
+      let er = shq(pdir + "/b{nb}.err")
+      let io = " -c" + ins + " 2>" + er
+      let inc = cc + "-include " + shq(pdir + "/head.h") + io
+      var cmd = "w=$PWD; cd " + shq(slot) + " || exit 1; if [ -f " + shq(pch) + " ]; then " + cc + "-include-pch " + shq(pch) + io + "; r=$?; if [ $r -ne 0 ] && grep -qiE 'pch|precompiled|ast file' " + er + "; then rm -f " + shq(pch) + "; " + inc + "; r=$?; fi; else " + inc + "; r=$?; fi; cat " + er + " >&2; [ $r -eq 0 ]"
+      fs.write(pdir + "/b{nb}.sh", cmd + "\n") else 0
+      list += pdir + "/b{nb}.sh\n"
+      nb += 1
+      ins = ""
+      n = 0
+      lines = 0
+    if k >= 0:
+      if made[i].c == "": list += pdir + "/job{i}.sh\n"
+      # (two parts with the same C: one object, compiled once)
+      elif not (made[i].c in seen):
+        seen[made[i].c] = true
+        ins += " " + shq(made[i].c)
+        n += 1
+        lines += made[i].lines
+    k -= 1
+  return list
 
 # The split builds' folders: the 16 programs built last, and none whose source file is gone; never one
 # stamped in the last 10 minutes (now: os.time()), which a build running at the same time may be using.
@@ -8322,6 +8394,20 @@ fn main(fs: Fs, os: Os):
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
+  # macOS: the C library's functions bound to the libraries that define them, not to libSystem
+  # (Round 23C). libSystem only re-exports them, and dyld looks each one up through its re-exported
+  # libraries at every launch, about 40,000 instructions an imported function (a C program importing
+  # 143: 16.6M instructions to start, 11.8M bound directly). vjq --version 17.6M -> 12.7M, a hello
+  # world 12.2M -> 11.7M. The -L is under the SDK's root (the -syslibroot the C compiler passes),
+  # the SDK the program is built with, which says where each function is. Before -lm (libSystem):
+  # the linker binds a function to the first library that has it. libSystem stays linked (its
+  # initializer runs as before). Not with CC set (a cross compiler, zig), --lib, or the sanitizers
+  # (their runtimes intercept the C library). Only with VU_SYSLIBS=1: the libraries under libSystem
+  # are Apple's implementation detail, and a binary bound to them could fail to start on a macOS that
+  # moved a function elsewhere, so binaries for other machines (released tools) keep libSystem.
+  if fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not san and not san_pool and not tsan and os.env("VU_SYSLIBS") == "1":
+    argl.push("-L/usr/lib/system")
+    for l in ["system_c", "system_m", "system_kernel", "system_pthread", "system_malloc", "system_platform", "system_info"]: argl.push("-l" + l)
   argl.push("-lm")
   if "ssl" in links:
     for f in openssl_flags(fs, os): argl.push(f)

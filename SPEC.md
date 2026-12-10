@@ -949,7 +949,12 @@ covers the rest of the outside world:
   Reading it a line at a time with the `stdio` module needs no capability: standard input and
   output are the program's own streams.
 - `os.read_stdin(n)` reads up to n bytes of standard input as they arrive (`""` at its end); it
-  can fail. (`print` and `write` need no capability; reading input does.)
+  can fail. What `print` and `write` have buffered is written out before it waits, so the other
+  side of a pipe sees an answer before it sends more. (`print` and `write` need no capability;
+  reading input does.)
+- `os.stdin_ready()` says whether `os.read_stdin(n)` would return at once (input is waiting, or it
+  has ended), without waiting; `os.stdin_ready(0.01)` waits up to that many seconds for input. A
+  server over stdio can take in what came while it worked.
 - `os.env("CC")` returns an environment variable, or `""` when it isn't set.
 - `os.clock()` returns seconds from a monotonic clock, as a Float, for timing.
 - `os.time()` returns the wall-clock time: seconds since 1970-01-01 00:00 UTC, as a Float (see
