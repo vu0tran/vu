@@ -133,7 +133,9 @@ orebuild() {  # name, the most parts it may compile
   local n=$(( $(nobj) - n0 )); echo "the compiler, optimized: $1: $n parts, $t s (cold $t5 s)"
   [ $rc -eq 0 ] && [ $n -le $2 ]; check "an optimized rebuild after $1 compiles at most $2 parts" $? "rc=$rc, $n parts $(head -3 "$work/e7")"
 }
-lq="fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:"
+# (lex_lines: lex_q is a small wrapper since Round 22P, copied into its callers' parts, so editing it
+# rebuilds those parts too)
+lq="fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int) -> [Tok]:"
 edit "$work/c3/vuc.vu" "$lq" "$lq
   var unused_a = 1
   unused_a += 1
