@@ -8330,8 +8330,10 @@ fn main(fs: Fs, os: Os):
   # the SDK the program is built with, which says where each function is. Before -lm (libSystem):
   # the linker binds a function to the first library that has it. libSystem stays linked (its
   # initializer runs as before). Not with CC set (a cross compiler, zig), --lib, or the sanitizers
-  # (their runtimes intercept the C library). VU_SYSLIBS=0 turns it off.
-  if fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not san and not san_pool and not tsan and os.env("VU_SYSLIBS") != "0":
+  # (their runtimes intercept the C library). Only with VU_SYSLIBS=1: the libraries under libSystem
+  # are Apple's implementation detail, and a binary bound to them could fail to start on a macOS that
+  # moved a function elsewhere, so binaries for other machines (released tools) keep libSystem.
+  if fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not san and not san_pool and not tsan and os.env("VU_SYSLIBS") == "1":
     argl.push("-L/usr/lib/system")
     for l in ["system_c", "system_m", "system_kernel", "system_pthread", "system_malloc", "system_platform", "system_info"]: argl.push("-l" + l)
   argl.push("-lm")

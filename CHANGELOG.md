@@ -15957,7 +15957,7 @@ hello (`puts`) costs 10.7M instructions retired; a release-built Vu hello 12.2M;
 that has it, so the binary names libsystem_c and the others directly; libSystem stays linked (its
 initializer runs as before). The -L is resolved under the SDK root the C compiler passes, so it's
 the SDK the program is built with (this machine has a 15.5 SDK in the command line tools and a
-27.2 one in Xcode: no path is hard-coded). `VU_SYSLIBS=0` turns it off. Linux is unchanged.
+27.2 one in Xcode: no path is hard-coded). Linux is unchanged.
 
 **Numbers** (instructions, median of 7, base = origin/vu-faster22's compiler; wall: batches of 60
 runs, best of 5):
@@ -15985,9 +15985,13 @@ libraries chosen are the long-standing homes of what Vu's runtime calls. A binar
 macOS it was built on or later (the default deployment target).
 
 **Checks.** run_quick panic exit par signal spawn atexit: 320/320. tests/run_cli.sh with two new
-macOS checks (a build binds libsystem_c and runs; VU_SYSLIBS=0 binds only libSystem; CC set adds
+macOS checks (a VU_SYSLIBS=1 build binds libsystem_c and runs; a default build binds only libSystem; CC set adds
 nothing): 80 passed, 1 failed, the same `build --static` failure as before (macOS has no static
 libc). tests/run_mt.sh: 120 passed, 1 failed (754_http_ssrf: its `CC=clang --tsan` build finds no
 OpenSSL headers, since CC set skips Homebrew's paths; neither CC builds nor TSan builds use the new
 flags). tests/run_ffi.py: 28 passed, 32 failed, every failure AddressSanitizer's "detect_leaks is not
 supported on this platform" (sanitizer builds, unchanged). The gate wasn't run.
+
+Made opt-in before merging (`VU_SYSLIBS=1`), not the default: the libraries under libSystem are Apple's
+implementation detail, so a binary bound to them could fail to start on a later macOS that moved a
+function, and released tools run on other machines. The numbers above are with `VU_SYSLIBS=1`.
