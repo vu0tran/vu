@@ -25,5 +25,5 @@ n=$(wc -l < "$work/jobs")
 t=$SECONDS
 # each job gets its own output file; failures are the suites' business
 awk -v w="$work" '{ printf "%s -o %s/o%d >/dev/null 2>&1\n", $0, w, NR }' "$work/jobs" |
-  xargs -P "$(nproc)" -d '\n' -I{} bash -c '{}; true'
+  tr '\n' '\0' | xargs -0 -P "$(nproc)" -I{} bash -c '{}; true'   # (-0: macOS's xargs has no -d)
 echo "$n builds in $((SECONDS - t)) s on $(nproc) cores"

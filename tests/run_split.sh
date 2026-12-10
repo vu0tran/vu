@@ -46,7 +46,10 @@ one() {  # a program: the same with and without splitting
   if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')"; fi
 }
 export -f one; export VU RUNOPT SPLIT_LINES
-progs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
+# SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith; shard 1 also runs the checks
+# after the programs
+shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
+progs=$( (grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu) | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
 res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/runs")
 n=$(echo "$res" | grep -c '^ok')
@@ -56,12 +59,14 @@ echo "split and whole the same: $n programs"
 # optimized, in parts of 40 lines, where a part gets copies of the small functions of other parts it
 # calls (split_link): the tests written for that (3000-3049) and every 25th of the others
 if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
-  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0')
+  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
   res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/oruns")
   n=$(echo "$res" | grep -c '^ok')
   bad=$(echo "$res" | grep '^FAIL')
-  [ -z "$bad" ] && [ "$n" -ge 40 ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
+  [ -z "$bad" ] && [ "$n" -ge $((40 / sn)) ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 fi
+
+if [ "$si" -gt 1 ]; then echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit; fi
 
 # programs that call C (extern blocks), in parts of 40 lines: the glue is in part 0 only, with the
 # functions that call it, so its own state (a count of live handles, kept by two modules) is the
