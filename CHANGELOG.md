@@ -16247,3 +16247,82 @@ under the 15% this round looked for. Of a one-shot run, about 12.3 M is any Vu p
 vjq's larger binary before main (Round 23C found why: functions bound through libSystem), and the whole
 compile and run of a small filter about 2.6 M, of which the builtins and `$ENV` are 1.7 M. Building the
 builtins once per process would help `--run-tests` (1.5 M of each test's 1.55 M compile) but not one-shot use.
+
+## Round 24H: `vu lsp` checks only the edited file when only function bodies changed (branch vu-r24h)
+
+Round 23G found every edit's latency was the whole check (ts/vlint.vu ~0.52 s); Round 24G's survey put
+re-checking only the edited module first among what's left. **Found first: for a file without `fn main`
+the language server never checked function bodies at all.** It checked the buffer as a program of its
+own (`.vulsp_chk.vu`), which stops at collect with "no 'fn main():' found" (or "'chk' is the main file,
+which other files can't import"): a type error typed in ts/chk.vu was never shown, and hover had no index.
+24G's per-module ceilings (chk.vu 0.69 G, rules.vu 0.45 G, scan.vu 0.04 G) were those aborted checks; a
+check of chk.vu that reaches its bodies has to load all of vlint.
+
+- **A module is checked in its program.** A document without `fn main` is checked in the program of the
+  first open document with one whose last index lists items from it (it imports it, directly or not);
+  otherwise alone as before. The buffer's text reaches the check with `vu check --buffer FILE TEXTFILE`
+  (any file of the program, the main file included, read from TEXTFILE instead), and `--focus FILE` makes
+  the index that file's: its variables, its items with no module name. So hover, definition and completion
+  work in modules now. Other files are read from disk, as before.
+- **Incremental check (`--state FILE`).** After a check that found no error, the state file holds every
+  loaded file's path, package grants, a SHA-256 of its text and one of its declarations (its lines without
+  the bodies of its top-level non-generic functions: from the first statement's line to the line before
+  the next line at column 0, so comments, blank lines and a body's lines at column 0 only make the
+  declarations bigger). The next check loads, resolves and collects the whole program as always (so every
+  error those phases find is found the same), then: if the program has the same files, every file but the
+  focus has the same text, and the focus has the same declarations, only the focus's functions are
+  generated, with the generic instances they use; else everything. Why that's the whole check's answer: a
+  function is checked against what it uses' declarations (signatures, types, consts, generic functions'
+  bodies, impl blocks: all in the declarations' hash), never another function's body (checked in the
+  checker: collect reads signatures only; cross-function analyses (purity, threads, specializations) run
+  only in non-lean builds, never in `vu check --index`, and produce no errors; consts can't call
+  functions); so every other function checks clean as in the last check, the focus's functions are
+  generated in the same order, and an instance that errors can only be one the last check never made,
+  queued in the same relative order. A clean incremental check writes the state too (it is a clean
+  program). Generic instances and the copies made after the functions are no longer indexed (their
+  variables were indexed again per instance: a hover inside a generic function showed one instance's
+  type); `VU_INC_TRACE=1` prints which kind of check ran and why.
+- **Measured** (macOS, M1 Max, shared machine; per-edit latency in `vu lsp` from didChange to its
+  diagnostics, a statement added to a random function's body, 7 edits per run, 3 alternated runs, median
+  of the runs' medians; instructions of the `vuc check` subprocess, median of 5 alternated runs):
+
+  | edit in (vlint program) | base (origin/main) | whole check (`VU_LSP_INC=0`) | incremental | instructions base -> incremental |
+  |---|---|---|---|---|
+  | ts/vlint.vu | 518 ms | 526 ms | **156 ms (-70%)** | 5.68 -> 2.49 G (-56%) |
+  | ts/chk.vu (22,241 lines) | (66 ms, bodies never checked) | 529 ms | **225 ms (-57%)** | 5.68 -> 3.07 G (-46%) |
+  | ts/rules.vu | (bodies never checked) | 529 ms | **177 ms (-67%)** | 5.68 -> 2.68 G (-53%) |
+  | ts/scan.vu | (bodies never checked) | 521 ms | **150 ms (-71%)** | 5.68 -> 2.45 G (-57%) |
+
+  The rest is loading (lexing, parsing and resolving all 60 files, parallel) and collect, about 2.4 G; the
+  hashes cost about 0.08 G. A whole check with a state costs +0.8-1.3% instructions (texts hashed), the
+  first one +1.6% (every file's declarations hashed). Checks of files with no open main file: unchanged.
+- **Not done:** skipping the parse or resolution of unchanged files' bodies (the next 1-2 G; needs their
+  items without bodies, and index entries' end lines kept), keeping the checker alive between edits, and
+  substituting every open buffer (other files are read from disk, as before). The state lives in the
+  server's own temporary folder and assumes the compiler doesn't change during a session.
+
+**Tests.** run_tools.py 53 -> 63: a session (a main file and a module: the module opened is checked in the
+program, body edits, an error typed and fixed, a signature changed so the main file breaks, a generic
+body edited, hover and definition in the module) whose every answer must equal a session with
+`VU_LSP_INC=0`, with the kinds of check it ran (full, incremental x4, full, incremental x2, full,
+incremental) and its folder removed at exit; and `tests/lsp_replay.py`, which replays edits (statements
+and type errors added to bodies, lines deleted and doubled, literals and names changed, `return`s and
+calls added, signatures changed, functions and imports added, generic bodies edited, saved, switching
+files) on a copy of a program and compares each incremental check's stdout, stderr and status with a check
+without the state: every tests/modules program (8 edits each), 8 scenarios, and vlint (16 edits).
+
+**Attack rounds.** (1) Random replays: tests/modules with seeds 1-4 (1,882 checks, 1,405 incremental),
+vlint with seeds 1-2 (40 + 60 edits: 91 incremental), golint (40 edits), compiler/vuc.vu (40 edits, 44
+incremental), vtsc (chk, parse, bind, vtsc.vu: 40 edits): no difference. (2) Scenarios aimed at what could
+tie a function's check to another function's body: a body that first makes a generic instance whose body
+errors in the other file (Bool, Float and struct arguments to a generic `+`), instances shared and then
+dropped, a local named like the other file's type (the error names its line) and every line of the
+module moved, operators defined in a module (one-line and block bodies) used in the main file, an
+interface implemented in an impl block, closures and named functions as values, recursion, a named
+argument and default, a task spawned from a body, enum matches and a boxed struct result, and
+declarations edited around unchanged bodies (a comment above a function, a signature split over lines,
+a one-line function, a column-0 comment and a `"""` string holding `fn` inside a body, a field with a
+default): no difference (my own test texts had syntax mistakes at first: `by` as a name, named
+arguments written `k=4`; fixed, not findings). run_quick (generic, stdin, os_, module: 62) passed.
+run_modules.sh: the checks pass; its run-time cases fail on this Mac with or without the change
+(AddressSanitizer: detect_leaks is not supported on this platform).
