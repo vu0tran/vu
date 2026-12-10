@@ -10,9 +10,11 @@
 cd "$(dirname "$0")" || exit 1
 [ -x vuc ] || ./bootstrap.sh || exit 1
 export VU_STD="$(cd .. && pwd)/std"
-# (no loops on threads by themselves in the compiler: its C must build with bootstrap.sh's plain cc
-# command, without the pool's -DVU_PAR -pthread, and it runs on one thread)
-export VU_PARMAP=off
+# (of the loops that go on threads by themselves, only element loops in the compiler (Round 26A: vu
+# check's functions, pcheck): its C must build with bootstrap.sh's plain cc command, without the pool's
+# -DVU_PAR -pthread, where an element loop's chunks run in order (rt/runtime.c, "no pool of Vu's own");
+# parallel maps, sums, searches and pipelines would need the pool)
+export VU_PARMAP_OFF=pm,pr,pf,pp
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 ./vuc run ../tools/gen_runtime.vu || exit 1
 cat c1_front.vu c2_types.vu c3_expr.vu c3b_calls.vu c4_stmt.vu c4b_soa.vu c4c_tile.vu c4d_scan.vu c5_build.vu c6_pkg.vu c7_fmt.vu runtime_gen.vu > vuc.vu

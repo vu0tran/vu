@@ -5696,6 +5696,21 @@ static inline int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *)) 
 static inline void vu_fj_join(vu_fj_task *t, int m, vu_fj_site *s) { (void)t; (void)m; (void)s; }
 static inline void vu_fj_timed(vu_fj_site *s, uint64_t t0) { (void)s; (void)t0; }
 #endif
+#if !(defined(VU_PAR) && !defined(_OPENMP))
+/* (no pool of Vu's own, as in the compiler's seed built by a plain cc: a loop that goes to threads by
+   itself runs its chunks one after another on this thread, which is the loop as written. The element
+   loops' C calls these; parallel maps, sums and searches also need the pool's own functions) */
+typedef void (*vu_par_fn)(void *, uint64_t, uint64_t);
+static inline int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, uint64_t *dtp) { (void)top; *dtp = 0; if (cnt) fn(ctx, 0, cnt); return 0; }
+static inline void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) { (void)top; if (cnt) fn(ctx, 0, cnt); }
+static inline void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) { (void)top; (void)ck; if (cnt) fn(ctx, 0, cnt); }
+static inline int64_t vu_pm_nch(int64_t a, int64_t b) {
+    if (b <= a) return 0;
+    uint64_t s = (uint64_t)b - (uint64_t)a;
+    if (s > ((uint64_t)1 << 40)) return 1;
+    return (int64_t)((s - 1) / 4096 + 1);
+}
+#endif
 #ifdef VU_WASI
 static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }
 #else

@@ -1320,7 +1320,8 @@ fn nl_spec(var g: G, name: Str, m: {Int: Bool}) -> Str:
 # Copies of a function aren't made from inside a copy of the same function (closures written in its
 # body are new in each copy, which would make copies without end), and there are at most 400.
 fn kspec(var g: G, name: Str, params: [Param], codes: [Str], pre: [Str]) -> Str:
-  if not (name in g.fns) or name == "main" or g.spec or g.index_on: return ""
+  # (and not in vu check, whose C is thrown away: a copy would only check its body again)
+  if not (name in g.fns) or name == "main" or g.spec or g.index_on or g.c_off: return ""
   var key = ""
   var binds: [Str] = []
   for i in 0..params.len:
