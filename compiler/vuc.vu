@@ -38392,7 +38392,10 @@ fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
   let code = lsp_serve(fs, os, self_exe, &ses)
   if ses.dir != "":
     fs.remove(ses.dir + "/buffer.vu") else 0
-    for r, k in ses.states: fs.remove(ses.dir + "/state{k}") else 0
+    for r, k in ses.states:
+      fs.remove(ses.dir + "/state{k}") else 0
+      # (the state's functions of the edited file, Round 25C: fns_save in c5_build.vu)
+      fs.remove(ses.dir + "/state{k}.fns") else 0
     fs.remove(ses.dir) else 0
   return code
 

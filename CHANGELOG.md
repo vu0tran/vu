@@ -16576,7 +16576,10 @@ ts/chk.vu (22,241 lines) parsing was 30% of the check and generating its functio
 added to an earlier body, an error typed and fixed in one body, a body with a line at column 0 inside
 brackets, a closure, a generic function, the last function (reaching the end of the file), a switch to
 another file and back; it fails unless at least 4 of its checks skipped some of the edited file's bodies.
-The replays print how many checks skipped some of the edited file's own bodies.
+The replays print how many checks skipped some of the edited file's own bodies. run_tools.py 63
+passed (its test that the server's folder is gone at exit failed at first: the server didn't remove the
+new `.fns` files; it does now); run_selfhost.sh as before plus the new case (r22_13_chain_20000 fails on
+this Mac with or without the change).
 
 **Attack rounds.** (1) Random replays, every incremental check compared with a whole one and a panic in
 either counted as a difference: tests/modules seeds 1-4 (1,882 checks), vlint seeds 1-2 (94; 36 of 40
