@@ -15931,3 +15931,117 @@ tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the 
 `detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
 compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
 The gate wasn't run.
+
+## Round 23D: quick builds' shadow stack through x28, so clang's GlobalISel keeps every function (branch vu-r23d)
+
+Measured first: a cold `vu run` (the edit-and-test loop's quick build, `-O0` without `-g`, split into
+parts of about 3,000 lines with a precompiled header) of vlint spent 34 s of its 44 s of CPU in clang,
+1.3 s in the front end and 0.1 s linking. The precompiled header leaves each part a fixed cost of only
+0.13 G instructions; `-ftime-report` on a part showed 80% of clang's time in machine code generation,
+and 45% in SelectionDAG's instruction selection, although ARM64's selector at `-O0` is GlobalISel. With
+`-mllvm -global-isel-abort=2` clang said why: GlobalISel gave up on every function ("cannot select ...
+llvm.threadlocal.address"), after translating it, and SelectionDAG compiled it again. The thread-local
+is `vu_top`, the shadow call stack's top that every function's VU_ENTER reads and writes; Apple clang 21's
+GlobalISel can't select a thread-local's address on macOS.
+
+The change (rt/runtime.c): when x28 holds the thread's table of VU_FTL addresses (VU_FTL_X28: macOS ARM64,
+a program on several threads with no C code of its own, which is what quick builds of the big programs
+are), `vu_top` is one more VU_FTL (slot 7, a load through x28) and `vu_top` a macro for `(*vu_top_p())`.
+No function then falls back (0 fallbacks over 40 of vlint's parts). Elsewhere (Linux, one-thread programs,
+programs linking C) nothing changes. Release builds have no VU_TRACE, so they're unchanged.
+
+**Numbers** (Apple M1 Max shared with other sessions; cold = empty XDG_CACHE_HOME, `vu run` of the program
+with an unknown flag, both compilers built from their seeds the same way; 3 alternated runs, median; CPU is
+user + sys):
+
+| cold `vu run` | wall before | wall after | CPU before | CPU after |
+|---|---|---|---|---|
+| vlint (ts/vlint.vu) | 8.07 s | **6.67 s** (-17%) | 43.9 s | 35.6 s (-19%) |
+| vtsc (ts/vtsc.vu) | 4.46 s | **4.03 s** (-10%) | 22.1 s | 18.1 s (-18%) |
+| the compiler (compiler/vuc.vu) | 2.71 s | **2.37 s** (-13%) | 14.1 s | 10.9 s (-23%) |
+| vgolint (golint/main.vu) | 3.21 s | **3.04 s** (-5%) | 15.9 s | 13.3 s (-17%) |
+
+One part of the compiler (3,137 lines): 2.38 -> 1.64 G instructions in clang. `vu build --debug` (two runs,
+the machine busier): vuc 16.4-16.8 -> 13.4 s of user time, vlint 48.8-49.5 -> 41.4 s, vlint's wall 9.0-9.2 ->
+8.0 s. An edit inside one function and `vu run` again: unchanged (vlint 1.8-2.0 s, vuc 0.75-1.0 s); the
+edited function is in a small part of its own (sp_hot), and the front end is most of it. A debug-built vuc
+checking vuc.vu: 8.66 -> 8.72 G instructions (+0.7%). Quick builds' frames are about 8% larger with
+GlobalISel's code: recursion reaches 8% fewer levels before the stack overflow panic (1,525,254 -> 1,398,149
+on main's 256 MB stack in test 2609; 47,660 -> 43,688 in a task).
+
+Tried, and not kept:
+- `-mllvm -global-isel=0` (FastISel): clang's work halved (vlint's cold CPU 34.8 -> 22.0 s user, wall -19%),
+  but the debug-built vuc ran 17% more instructions (8.66 -> 10.14 G checking vuc.vu).
+- `-mllvm -global-isel=0 -mllvm -fast-isel=false` (SelectionDAG only, the fallback's code without the wasted
+  GlobalISel pass): 11% less user time, runtime -2%; less than the change above.
+- Part size: not the lever, since the precompiled header makes a part's fixed cost 0.13 G against 1.5-2.4 G
+  for its code. Unexamined: vlint's 9 s of system time in a cold quick build (process starts, the 9 MB
+  precompiled header mapped by each of 323 parts).
+
+**Checks.** tests/run_debug.py 37/37; tests/run_cli.sh 78 passed, 1 failed (the known macOS `--static`).
+run_quick panic, task, spawn, trace, stack: 158/158 (release and sanitizer builds, which have no VU_TRACE).
+Attack: the 320 targeted programs with tasks, channels or par loops built with `vu run` by the old and the
+new compiler, stdout, stderr and exit codes compared: 9 differed, 6 by the recursion depth above, 3 by
+which task reports first (5183, 3316, 771: the old compiler's builds vary the same way between runs). The
+full gate was not run; Linux isn't affected (VU_FTL_X28 is macOS ARM64 only) and wasn't run.
+
+## Round 23F: a quick build's parts compiled several to a clang process (branch vu-r23f)
+
+Measured first, where a cold `vu run` of vlint (322 parts of about 1,700 lines of C, median; 498,000 lines)
+spends its 8.7-9.5 s of system time: not in the front end (a kept build, nothing compiled: 0.22 s) but in
+the parts' jobs. Replayed alone (the jobs' scripts kept from a build, run by `xargs -P 10` again with the
+objects removed): 3.8 s wall, 24.7 s user, 8.3 s system. Each part was four process starts: the job's
+`sh`, macOS's `/usr/bin/cc` (xcrun's shim, which execs the toolchain's clang: 1.9 s of system and 1.4 s of
+user time over the parts), clang, and `mv` for the object. A clang process alone costs about 6 ms of
+system time with the precompiled header mapped (50 runs on an empty file: 5 ms without it, 2 ms for
+`--version`); run one part at a time, the parts' clang took 4.0 s of system time, half of it this fixed
+cost and half page faults that grow with the part's code. Replays of the same parts, cd + clang only
+(no `sh` job logic, no `mv`): one part per process 6.4-6.5 s system through the shim, 5.4-5.6 s calling
+the toolchain's clang; 2 parts per process 4.1-4.4 s, 4 parts 3.5-3.7 s, 8 parts 3.1-3.2 s, with wall
+3.6-4.0 s at one part and 2.8-3.2 s at 4 or 8.
+
+The change (`sp_batches`, c5_build.vu): with clang and the precompiled header, the parts that need
+compiling go to clang several at a time (`clang ... -include-pch H -c a.c b.c c.c`: clang's in-process cc1
+compiles them one after the other, with one process start). Batches are filled biggest part first, closed
+at a quarter of an even share of the lines per core (at most 6,000 lines, 8 parts), so an edit's rebuild,
+which compiles one or two small parts, is still one part per process. The batch runs in the cache's folder:
+each part's C is named by its object's key (`<key>.c`), clang names the object after it and writes it
+through a temporary file it renames, so the `mv` goes and a build of the same program at the same time
+still finds only whole objects. The flags' relative paths (`-iquote .` for extern C) are made relative to
+the folder the build started in (`"$w"/'.'`), and a `--debug` build gets `-fdebug-compilation-dir="$w"`,
+so the objects are byte for byte the ones before (checked: vlint's 322 quick objects; the compiler's 80 in
+three builds at once into one cache; a debug build's DW_AT_comp_dir). A precompiled header clang refuses
+(junk, another clang) makes the batch compile again with the header itself, as one part did. gcc, a
+relative cache folder (XDG_CACHE_HOME=relcache), part 0 (extern C) and the table of line bases keep their
+own jobs as before; `VU_SPLIT_BATCH=off` turns batching off, `VU_SPLIT_BATCH_LINES` sets the size (for
+measuring: 2,000 lines took 6.1-6.4 s of system time against 4.5-4.8 s at 6,000; larger values are capped at 6,000).
+
+**Numbers** (Apple M1 Max shared with another agent's builds, load 9-10; cold = empty XDG_CACHE_HOME,
+`vu run` with an unknown flag, both compilers built from their seeds the same way; 3 alternated runs, the
+middle one; vtsc and vgolint 1 run here, 2 earlier at load 15-17 agreeing):
+
+| cold `vu run` | wall before | wall after | user before | user after | sys before | sys after |
+|---|---|---|---|---|---|---|
+| vlint (ts/vlint.vu) | 6.12 s | **5.20 s** (-15%) | 26.98 | 24.41 | 8.72 | **4.34** |
+| vtsc (ts/vtsc.vu) | 3.52 s | **3.15 s** (-11%) | 13.73 | 12.50 | 4.22 | 2.17 |
+| vgolint (golint/main.vu) | 2.58 s | **2.32 s** (-10%) | 9.89 | 8.83 | 3.39 | 1.72 |
+| the compiler (compiler/vuc.vu) | 2.20 s | 2.16 s (-2%) | 8.54 | 8.11 | 2.23 | 1.36 |
+
+`vu build --debug` of vlint (2 runs, load 15-25): wall 8.17-8.49 -> 7.21-7.30 s, system 10.1-10.2 -> 6.6-6.7 s.
+An edit inside one function and `vu run` again (3 each): vlint 1.97-2.03 s before, 1.86-2.02 s after;
+the compiler 0.78-0.95 s before, 0.75-0.94 s after (unchanged: one small part, one process, as before).
+The compiler gains little: 80 parts, and its front end is most of its wall.
+
+Tried, and not kept: calling the toolchain's clang instead of `/usr/bin/cc` (xcrun's shim): with one part per
+process it saved 1.9 s of system time and 0.3 s of wall on vlint, but batching leaves 4x fewer starts (4 parts
+per process: 3.65-3.94 s system through the shim against 3.51-3.67 s direct), and finding the toolchain and
+its SDK (SDKROOT) is a process of its own on every build.
+
+**Checks.** tests/run_split.sh 27 passed (1,403 programs split and whole the same); tests/run_debug.py 37/37;
+tests/run_cli.sh 78 passed, 1 failed (the known macOS `--static`); `run_quick.sh split build run pch` 62/62.
+Attack (one round): junk in place of the precompiled header for vlint (extern C, glue headers found
+through `-iquote .` after the change of folder): built, and its 322 objects are the base compiler's from
+the same junk; a relative XDG_CACHE_HOME: built (no batching); three cold builds of the compiler at once
+into one cache: all exit 0, the 80 objects the base's, no temporary files left; a `--debug` build: the
+objects' compilation folder the build's. Nothing found. Not run: Linux (gcc builds don't batch: no
+precompiled header; clang on Linux batches the same way, untested here), the full gate.
