@@ -372,17 +372,54 @@ fn uri_path(uri: Str) -> Str:
     i += 1
   return out
 
-fn lsp_check(fs: Fs, os: Os, self_exe: Str, uri: Str, text: Str, var index: {Str: [IndexEntry]}):
+# The server's own files (Round 24H): the edited text, given to vu check with --buffer, and for each
+# program, the state of its last check that found nothing (--state), so that an edit inside function
+# bodies is checked incrementally (inc_begin in c5_build.vu).
+type LspSes:
+  dir: Str              # a folder of its own ("" if none could be made: then every check is whole)
+  states: {Str: Int}    # a program's main file -> the number of its state file
+
+fn has_main(text: Str) -> Bool:
+  return text.startswith("fn main(") or "\nfn main(" in text
+
+# The main file of the program a document is checked in: itself if it has a main function; else the
+# first open document with one whose last index (its last check that found nothing) lists items from
+# this file (it imports it); else "" (checked alone, as `vu check` of the file would).
+fn lsp_root(docs: {Str: Str}, index: {Str: [IndexEntry]}, uri: Str, path: Str, text: Str) -> Str:
+  if has_main(text): return path + ""
+  let want = norm_path(path)
+  for u, t in docs:
+    if u == uri or not has_main(t) or not (u in index): continue
+    for e in index[u]:
+      if e.file != "" and norm_path(e.file) == want: return uri_path(u)
+  return ""
+
+fn lsp_check(fs: Fs, os: Os, self_exe: Str, uri: Str, text: Str, docs: {Str: Str}, var index: {Str: [IndexEntry]}, var ses: LspSes):
   let path = uri_path(uri)
-  let d = dir_of(path)
-  let tmp = join_path_or(d, ".vulsp_" + stem_of(path) + ".vu")
+  var root = ""
+  if ses.dir != "": root = lsp_root(docs, index, uri, path, text)
+  # (checked alone: a copy beside the file, so its imports resolve)
+  var tmp = join_path_or(dir_of(path), ".vulsp_" + stem_of(path) + ".vu")
+  var args: [Str] = [self_exe + "", "check", "--json", "--index", tmp + ""]
+  if root != "":
+    tmp = ses.dir + "/buffer.vu"
+    if not (root in ses.states): ses.states[root] = ses.states.len
+    let st = ses.dir + "/state{ses.states[root]}"
+    args = [self_exe + "", "check", "--json", "--index", "--focus", path + "", "--buffer", path + "", tmp + ""]
+    # (VU_LSP_INC=0, for tests: every check whole)
+    if os.env("VU_LSP_INC") != "0":
+      args.push("--state")
+      args.push(st + "")
+    args.push(root + "")
   var diags: [LspDiag] = []
   match fs.write(tmp, text):
     ok:
-      let out = os.output([self_exe + "", "check", "--json", "--index", tmp + ""]) else ""
-      fs.remove(tmp) else 0
+      let out = os.output(args) else ""
+      if root == "": fs.remove(tmp) else 0
+      let here = norm_path(path)
       var entries: [IndexEntry] = []
       for line in out.split("\n"):
+        if line.startswith("vu: check: "): eprint("vu lsp: " + line[11..line.len])
         if not line.startswith("{{"): continue
         if line.startswith("{{\"k\":"):
           var e2 = from_json(line, IndexEntry) else continue
@@ -395,7 +432,7 @@ fn lsp_check(fs: Fs, os: Os, self_exe: Str, uri: Str, text: Str, var index: {Str
             if l = c.line: ln = max(0, l - 1)
             var msg = c.message + ""
             if f = c.file:
-              if f != tmp and f != "":
+              if f != tmp and f != "" and norm_path(f) != here:
                 msg = "in " + f + ": " + msg
                 ln = 0
             diags.push(LspDiag(LspRange(LspPos(ln, 0), LspPos(ln, 1000)), 1, "vu", msg))
@@ -605,9 +642,9 @@ fn lsp_frame(buf: Str) -> Int:
   return end + 4 + n
 
 # Checks the documents changed since their last check (in the order they changed), each as it is now.
-fn lsp_flush(fs: Fs, os: Os, self_exe: Str, docs: {Str: Str}, var pending: [Str], var index: {Str: [IndexEntry]}):
+fn lsp_flush(fs: Fs, os: Os, self_exe: Str, docs: {Str: Str}, var pending: [Str], var index: {Str: [IndexEntry]}, var ses: LspSes):
   for u in pending:
-    if u in docs: lsp_check(fs, os, self_exe, u, docs[u], &index)
+    if u in docs: lsp_check(fs, os, self_exe, u, docs[u], docs, &index, &ses)
   pending = []
 
 # Changes are checked when nothing else has arrived: a document changed again while a check ran (typing,
@@ -616,6 +653,15 @@ fn lsp_flush(fs: Fs, os: Os, self_exe: Str, docs: {Str: Str}, var pending: [Str]
 # ran in turn). A request (and exit) has the pending checks run first, so hover, definition and
 # completion read the index of the text they're asked about, and answers keep their order.
 fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
+  var ses = LspSes(fs.temp_dir() else "", {})
+  let code = lsp_serve(fs, os, self_exe, &ses)
+  if ses.dir != "":
+    fs.remove(ses.dir + "/buffer.vu") else 0
+    for r, k in ses.states: fs.remove(ses.dir + "/state{k}") else 0
+    fs.remove(ses.dir) else 0
+  return code
+
+fn lsp_serve(fs: Fs, os: Os, self_exe: Str, var ses: LspSes) -> Int:
   var buf = ""
   var docs: {Str: Str} = {}
   var index: {Str: [IndexEntry]} = {}
@@ -633,7 +679,7 @@ fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
       # half here: a change is often more than the pipe holds, and its rest is on its way; and not
       # before 5 ms without input, the editor's writes between two messages)
       if pending.len > 0 and buf.len == 0 and not (not ended and os.stdin_ready(0.005)):
-        lsp_flush(fs, os, self_exe, docs, &pending, &index)
+        lsp_flush(fs, os, self_exe, docs, &pending, &index, &ses)
         continue
       if ended: return 0
       let more = os.read_stdin(65536) else ""
@@ -641,7 +687,7 @@ fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
       else: buf += more
       continue
     if fl < 0:
-      lsp_flush(fs, os, self_exe, docs, &pending, &index)
+      lsp_flush(fs, os, self_exe, docs, &pending, &index, &ses)
       return 1
     let end = buf.find("\r\n\r\n")
     let body = buf[end + 4..fl]
@@ -655,7 +701,7 @@ fn lsp_main(fs: Fs, os: Os, self_exe: Str) -> Int:
         if method == "": continue
         let change = method == "textDocument/didOpen" or method == "textDocument/didChange" or method == "textDocument/didSave"
         # (a request, and exit: what changed is checked first; a notification ($/cancelRequest) waits)
-        if m.id != nil or method == "exit": lsp_flush(fs, os, self_exe, docs, &pending, &index)
+        if m.id != nil or method == "exit": lsp_flush(fs, os, self_exe, docs, &pending, &index, &ses)
         if method == "initialize":
           lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"vu\"}}}}}}")
         elif method == "shutdown":

@@ -2044,6 +2044,9 @@ vu check --checks file.vu   # also: the index and overflow checks each loop stil
                             # look in an index, and the pure calls a loop makes once (for the loop, or once
                             # a pass)
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
+vu check --json --index --focus lib.vu --buffer lib.vu text.vu --state st main.vu
+                            # (the language server's check) main.vu's program with lib.vu's text read from
+                            # text.vu, lib.vu's variables indexed, and incremental: see vu lsp
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module
 vu def NAME file.vu         # where NAME is defined (file:line: its first line), in every module loaded
@@ -2130,7 +2133,14 @@ build. `VU_SYS_PCH=off` goes without.
   with the release builds' `-O3`; the frames made vgolint's run 1.08x slower (single-threaded, user
   time) and a loop calling a two-push function 1.17x.
 - **`vu lsp`** speaks the Language Server Protocol on standard input and output: the compiler's
-  error for each open file (re-checked on every change), and formatting with `vu fmt`.
+  error for each open file (re-checked on every change), and formatting with `vu fmt`. A file without
+  `fn main` is checked in the program of an open main file that imports it (else alone, as `vu check`
+  of it would). After a check that found nothing, an edit only inside the bodies of one file's ordinary
+  (non-generic) functions has only that file's functions checked again (`vu check --state`): every
+  other function is checked against declarations, which haven't changed. Any other change (a
+  signature, a type, a const, a generic function, an import, another file, a file added or removed)
+  checks everything. Either way the answer is the one a whole check gives (ts/vlint.vu: 0.55 s -> 0.15-
+  0.23 s per edit).
 - **Other machines**: Vu runs on Linux on x86-64 and ARM64 (`tests/run_arm64.sh` runs the test
   programs under qemu); `CC=aarch64-linux-gnu-gcc VU_MARCH= vu build ...` cross-compiles. The runtime
   also has a macOS port (kqueue in place of epoll) that compiles and links for macOS on x86-64 and

@@ -73,8 +73,9 @@ def lsp(messages):
 
 class Session:
     """One vu lsp spoken to as an editor does: a message, then (wait_diag, wait_id) its answer."""
-    def __init__(self):
-        self.p = subprocess.Popen(VU + ['lsp'], cwd=T, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    def __init__(self, extra=None, stderr=None):
+        self.p = subprocess.Popen(VU + ['lsp'], cwd=T, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                  env=dict(env, **(extra or {})))
         self.watch = threading.Timer(300, self.p.kill)   # (a server that never answers fails, not hangs)
         self.watch.start()
         self.send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
@@ -344,6 +345,63 @@ check('lsp: definition into the module after it came back', d31.get('uri', '').e
 check('lsp: the session ends with status 0', ses.close() == 0)
 left = sorted(f for f in os.listdir(T) if f.startswith(('.vulsp_', '.fresh_')))
 check('lsp: no temporary copies left', left == [], left)
+
+# Round 24H: a module is checked in the program of an open main file that imports it, and an edit inside
+# function bodies only (after a check that found nothing) checks that file alone (vu check --state). Every
+# answer of a session doing that must be the one a session checking everything every time gives.
+open(os.path.join(T, 'inc_lib.vu'), 'w').write(lib0 := 'type Box:\n  v: Int\n\n# Twice the value.\nfn twice(b: Box) -> Int:\n'
+                                                 '  let d = b.v * 2\n  return d\n\nfn first[T](xs: [T]) -> T:\n  return xs[0]\n')
+main0 = 'import inc_lib\nfn main():\n  let b = inc_lib.Box(3)\n  let n = inc_lib.twice(b)\n  print("{n} {inc_lib.first([1, 2])}")\n'
+iuri, luri = 'file://' + os.path.join(T, 'inc_main.vu'), 'file://' + os.path.join(T, 'inc_lib.vu')
+open(os.path.join(T, 'inc_main.vu'), 'w').write(main0)
+steps24 = [
+    ('the main file opened', iuri, main0, 'textDocument/didOpen'),
+    ('the module opened: checked in that program', luri, lib0, 'textDocument/didOpen'),
+    ('a body edited in the module', luri, lib0.replace('b.v * 2', 'b.v * 3'), None),
+    ('an error typed in its body', luri, lib0.replace('let d = b.v * 2', 'let d: Str = b.v * 2'), None),
+    ('the error fixed', luri, lib0, None),
+    ('a signature changed: the main file breaks', luri, lib0.replace('fn twice(b: Box)', 'fn twice(b: Box, k: Int)'), None),
+    ('the signature back', luri, lib0, None),
+    ("the main file's body edited", iuri, main0 + '  print("x")\n', None),
+    ("a generic function's body edited", luri, lib0.replace('xs[0]', 'xs[1]'), None),
+    ('an error in a body after that', luri, lib0.replace('xs[0]', 'xs[1]').replace('return d', 'return "d"'), None),
+]
+queries = [('textDocument/hover', luri, pos(5, 7)), ('textDocument/definition', iuri, pos(3, 18)),
+           ('textDocument/hover', iuri, pos(3, 18)), ('textDocument/completion', luri, pos(5, 12))]
+def session24(extra):
+    errf = tempfile.TemporaryFile()
+    s = Session(extra, errf)
+    out = []
+    for name, u, text, method in steps24:
+        out.append(got(s.change(u, text, method or 'textDocument/didChange')))
+        if name == 'the error fixed':
+            for k, (meth, qu, qp) in enumerate(queries):
+                s.send({'jsonrpc': '2.0', 'id': 40 + k, 'method': meth, 'params': {'textDocument': {'uri': qu}, 'position': qp}})
+                out.append(s.wait_id(40 + k).get('result'))
+    code = s.close()
+    errf.seek(0)
+    return out, code, errf.read().decode()
+inc, inc_code, inc_err = session24({'VU_INC_TRACE': '1'})
+whole, whole_code, _ = session24({'VU_LSP_INC': '0', 'VU_INC_TRACE': '1'})
+modes = [l.split(' ')[2] for l in inc_err.splitlines() if l.startswith('vu lsp: ')]
+check('lsp 24H: every answer equals a session checking everything', inc == whole and inc_code == whole_code == 0, (inc, whole))
+check('lsp 24H: the module opened is checked in the program (no "no main")', inc[1] == [], inc[1])
+check('lsp 24H: an error typed in a module body, at its line', len(inc[3]) == 1 and inc[3][0][0] == 5 and 'Str' in inc[3][0][1], inc[3])
+check('lsp 24H: a signature change reports the main file that breaks', len(inc[9]) == 1 and inc[9][0][0] == 0 and 'inc_main.vu' in inc[9][0][1], inc[9])
+check("lsp 24H: hover on a module's variable, definition into the module", 'd: Int' in str(inc[5]) and
+      (inc[6] or {}).get('uri', '').endswith('/inc_lib.vu') and inc[6]['range']['start']['line'] == 4, inc[5:7])
+check('lsp 24H: the error after a generic body edit (checked whole)', len(inc[13]) == 1 and inc[13][0][0] == 6, inc[13])
+check('lsp 24H: body edits checked alone, the rest whole', modes == ['full', 'incremental', 'incremental', 'incremental', 'incremental',
+      'full', 'incremental', 'incremental', 'full', 'incremental'], (modes, inc_err[-600:]))
+left = [d for d in os.listdir(tmp) if not os.listdir(os.path.join(tmp, d)) == ['a.txt']]
+check('lsp 24H: its folder (the buffer, the states) is gone', left == [], left)
+# the replay: random and realistic edits on tests/modules' programs and on vlint, incremental against whole
+r = subprocess.run([sys.executable, os.path.join(HERE, 'lsp_replay.py'), '--modules', '--scenarios'], capture_output=True, text=True, timeout=1200)
+check('lsp 24H: replayed edits on tests/modules: incremental checks equal whole ones', r.returncode == 0 and ' 0 differences' in r.stdout,
+      r.stdout[-1500:] + r.stderr[-500:])
+r = subprocess.run([sys.executable, os.path.join(HERE, 'lsp_replay.py'), '--vlint', '--steps', '16'], capture_output=True, text=True, timeout=1200)
+check('lsp 24H: replayed edits on vlint (chk, rules, scan, ast, vlint.vu): equal', r.returncode == 0 and ' 0 differences' in r.stdout and
+      ' 0 incremental' not in r.stdout, r.stdout[-1500:] + r.stderr[-500:])
 
 # a body cut short, and garbage: the server ends without hanging
 p = subprocess.run(VU + ['lsp'], cwd=T, input=b'Content-Length: 500\r\n\r\n{"jsonrpc"', capture_output=True, env=env, timeout=30)
