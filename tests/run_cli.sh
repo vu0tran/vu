@@ -240,6 +240,31 @@ printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"
 
+# os.read_stdin(n) writes out what print and write buffered before it waits (a server over a pipe,
+# as vu lsp is: the other side waits for the answer before sending more), and os.stdin_ready(wait)
+# says whether input waits, without waiting or for at most wait seconds (Round 23G)
+printf 'fn main(os: Os):\n  write("ready\\n")\n  while true:\n    let s = os.read_stdin(100) else ""\n    if s.len == 0: break\n    write("got {s.len}\\n")\n' > "$work/echo.vu"
+printf 'fn main(os: Os):\n  print("{os.stdin_ready()} {os.stdin_ready(0.2)}")\n  let s = os.read_stdin(100) else ""\n  let t0 = os.clock()\n  let r = os.stdin_ready(5.0)\n  print("{s} {r} {os.clock() - t0 < 4.0}")\n' > "$work/ready.vu"
+$VU build "$work/echo.vu" -o "$work/echo" >/dev/null 2>&1 && $VU build "$work/ready.vu" -o "$work/ready" >/dev/null 2>&1
+out=$(python3 - "$work/echo" "$work/ready" <<'PY'
+import subprocess, sys, select, time
+def line(p, t=10):
+    if not select.select([p.stdout], [], [], t)[0]: return 'TIMEOUT'
+    return p.stdout.readline().decode().strip()
+p = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+a = line(p)
+p.stdin.write(b'abc'); p.stdin.flush()
+b = line(p)
+p.stdin.close(); p.wait(10)
+q = subprocess.Popen([sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+c = line(q)
+q.stdin.write(b'hi'); q.stdin.flush(); time.sleep(0.3); q.stdin.close()
+d = line(q); q.wait(10)
+print(a, b, p.returncode, '|', c, '|', d, q.returncode)
+PY
+)
+[ "$out" = "ready got 3 0 | false false | hi true true 0" ]; check "os.read_stdin(n) writes out buffered output before it waits; os.stdin_ready(wait)" $? "out=[$out]"
+
 # --wasm refuses what WebAssembly (WASI) can't do, before any C compiler runs
 printf 'fn main(net: Net) throws:\n  let c = net.connect("x", 1)?\n' > "$work/wn.vu"
 : > "$work/cc.log"; out=$($VU build --wasm "$work/wn.vu" -o "$work/wn.wasm" 2>&1); rc=$?

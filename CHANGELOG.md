@@ -16108,3 +16108,64 @@ supported on this platform" (sanitizer builds, unchanged). The gate wasn't run.
 Made opt-in before merging (`VU_SYSLIBS=1`), not the default: the libraries under libSystem are Apple's
 implementation detail, so a binary bound to them could fail to start on a later macOS that moved a
 function, and released tools run on other machines. The numbers above are with `VU_SYSLIBS=1`.
+## Round 23G: `vu lsp` answers over a live pipe, and checks a burst of changes once (branch vu-r23g)
+
+Measured `vu lsp`'s latency per edit on the big programs with a Python client that waits for each
+answer, as an editor does (didOpen, then didChange edits in a function, timing each until its
+publishDiagnostics).
+
+- **Found first: `vu lsp` never answered an editor.** `print`/`write` keep standard output in a buffer
+  when it isn't a terminal, and nothing wrote it out before the server waited for more input: the
+  answer to `initialize` stayed in the buffer, and an editor waits for it before sending anything
+  else. (run_tools.py sent every message at once and read the output at exit, so it never saw this.)
+  `os.read_stdin(n)` now writes out what's buffered before it waits (runtime.c, one `vu_oflush`).
+- **Where an edit's time goes.** Each check is a fresh `vuc check --json --index` of the buffer (written
+  next to the file): ts/vlint.vu 513-519 ms median per edit (its `vu check` alone 450-520 ms on the
+  same machine), chk.vu opened alone 66 ms, compiler/vuc.vu 167 ms. Nothing in the server is
+  slow: parsing the 9,703 index lines and answering cost a few ms; hover and definition 0.1-0.4 ms
+  (from the stored index). The check is all of it: load (lex, parse, resolve) about 100-130 of
+  vlint's ~470 ms with threads, build (one thread) the rest (Round 22N). Keeping parsed modules
+  between checks would need the check in the server's process (it ends with `exit`, and every
+  error ends it) and could save at most the load's 20-25%; not done.
+- **A burst of changes is checked once.** With full sync an editor sends the whole text on every key;
+  the server checked every one in turn, so diagnostics fell further behind the more one typed. Now
+  a change only marks its document: the checks run when no whole message is waiting (read with the
+  new `os.stdin_ready(wait)`, a poll), the 5 ms after the last message brought nothing, and no
+  message is half read (a vlint change is ~100 KB, more than a pipe holds). A request (hover,
+  definition, completion, formatting, shutdown) and exit have the pending checks run first, so
+  answers come from the text they're asked about and in their order; closing a document drops its
+  pending check. Every check is still a fresh `vu check` of the text as it is then.
+- **`os.stdin_ready()`, `os.stdin_ready(wait)`**: whether `os.read_stdin(n)` would return at once
+  (input waiting, or its end), without waiting or for at most `wait` seconds (SPEC).
+
+**Measured** (macOS, 10 cores, machine shared with another agent; base: origin/main 71b8425e with only
+the flush fix, since without it no client gets an answer):
+
+| ts/vlint.vu | base | new |
+|---|---|---|
+| 15 changes 150 ms apart: last change to its diagnostics (5 alternated runs, median) | 5,818 ms (5,658-5,970) | 962 ms (884-1,035) |
+| checks run for those 15 changes | 15 | 6 |
+| one change at a time (9 edits, 3 alternated runs, medians) | 513-519 ms | 520-531 ms |
+
+A single change waits the 5 ms grace (+6 ms on the fastest edit, 6 -> 12 ms; medians within noise, about
++1-2%); chk.vu 66 -> 72 ms, vuc.vu 167 -> 191 ms in one run each (noisy). Per-edit latency for one
+change at a time did not drop: the 25% this round asked for isn't there without an incremental
+check. Diagnostics (md5 over every edit's) identical for vlint and chk.vu.
+
+**Tests.** run_tools.py (vu lsp) 31 -> 53: the old cases now talk to the server as an editor does
+(one change, then its answer; an all-at-once client would get one check of the last text), and new
+ones: changes sent together checked once as the last (with a `$/cancelRequest` between them), hover
+after unchecked changes answered from the last text after its diagnostics, a document closed before
+its check cleared without one, changes left at the end of input checked; and a session where every
+publish is compared with a fresh `vu check --json` of the same text: a module gaining the export a
+program calls (saved), an import changed to another module, the module itself opened and an error
+typed in it, the error saved (named at the top of the importer), fixed, the module deleted and
+added again, then definition into it. run_cli.sh: a program's `write` before `os.read_stdin(n)`
+reaches a live pipe (the base compiler's never does), and `os.stdin_ready` with and without a wait.
+targeted 5430-5433 (`stdin_ready`'s argument errors, its kinds of wait, a struct method of that
+name). Attack rounds: (1) the first coalescing let a change split across pipe reads start a check
+with only part of the burst read (11-14 checks for 15 changes): fixed by not checking while a message
+is half read, and the 5 ms grace; (2) notifications other than changes (`$/cancelRequest`,
+`initialized`) ran the pending checks early: now only requests and exit do; (3) my own test
+expected a module opened alone to check clean; `vu check` of a module says it has no main, before
+and after (a limit of the server, unchanged). run_quick (543, stdin, os_: 10) passed.

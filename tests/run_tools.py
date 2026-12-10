@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VU = os.environ.get('VU', f'{HERE}/../vu').split()
@@ -70,26 +71,99 @@ def lsp(messages):
     return msgs, p.returncode, p.stderr.decode()
 
 
+class Session:
+    """One vu lsp spoken to as an editor does: a message, then (wait_diag, wait_id) its answer."""
+    def __init__(self):
+        self.p = subprocess.Popen(VU + ['lsp'], cwd=T, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        self.watch = threading.Timer(300, self.p.kill)   # (a server that never answers fails, not hangs)
+        self.watch.start()
+        self.send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
+        self.init = self.wait_id(1)
+
+    def send(self, m):
+        b = json.dumps(m).encode()
+        self.p.stdin.write(b'Content-Length: %d\r\n\r\n' % len(b) + b)
+        self.p.stdin.flush()
+
+    def recv(self):
+        head = b''
+        while not head.endswith(b'\r\n\r\n'):
+            c = self.p.stdout.read(1)
+            if not c: raise EOFError('vu lsp ended')
+            head += c
+        return json.loads(self.p.stdout.read(int(head.split(b':')[1])))
+
+    def wait_diag(self):
+        while True:
+            m = self.recv()
+            if m.get('method') == 'textDocument/publishDiagnostics': return m['params']
+
+    def wait_id(self, i):
+        while True:
+            m = self.recv()
+            if m.get('id') == i: return m
+
+    def change(self, u, text, method='textDocument/didChange'):
+        if method == 'textDocument/didOpen':
+            self.send({'jsonrpc': '2.0', 'method': method, 'params': {'textDocument': {'uri': u, 'languageId': 'vu', 'version': 1, 'text': text}}})
+        else:
+            self.send({'jsonrpc': '2.0', 'method': method, 'params': {'textDocument': {'uri': u, 'version': 2}, 'contentChanges': [{'text': text}]}})
+        return self.wait_diag()
+
+    def close(self):
+        self.send({'jsonrpc': '2.0', 'id': 99, 'method': 'shutdown'})
+        self.wait_id(99)
+        self.send({'jsonrpc': '2.0', 'method': 'exit'})
+        code = self.p.wait(timeout=60)
+        self.watch.cancel()
+        return code
+
+
+def fresh(path, text):
+    """The diagnostics a fresh `vu check --json` gives for text as the file at path (in its folder, so
+    its imports resolve), in the form vu lsp publishes them: (line, message)."""
+    tmpf = os.path.join(os.path.dirname(path), '.fresh_' + os.path.basename(path))
+    open(tmpf, 'w').write(text)
+    r = subprocess.run(VU + ['check', '--json', tmpf], cwd=T, capture_output=True, text=True, env=env, timeout=300)
+    os.remove(tmpf)
+    out = []
+    for line in (r.stdout + r.stderr).splitlines():
+        if not line.startswith('{'): continue
+        c = json.loads(line)
+        ln, msg, f = max(0, (c.get('line') or 1) - 1), c['message'], c.get('file') or ''
+        if f not in (tmpf, ''): msg, ln = 'in ' + f + ': ' + msg, 0
+        out.append((ln, msg))
+    return out
+
+
+def got(params): return [(d['range']['start']['line'], d['message']) for d in params['diagnostics']]
+
+
 uri = 'file://' + os.path.join(T, 'edit.vu')
 bad = 'fn main():\n  let x = 1\n  print(y)\n'
 good = 'fn main():\n  let x = 1\n  print("{x}")\n'
 messy = 'fn main( ):\n    let x=1+2\n    print( "{x}" )\n'
-msgs, code, err = lsp([
-    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
-    {'jsonrpc': '2.0', 'method': 'initialized', 'params': {}},
-    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': bad}}},
-    {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri, 'version': 2}, 'contentChanges': [{'text': good}]}},
-    {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri, 'version': 3}, 'contentChanges': [{'text': messy}]}},
+# (an editor waits for each answer: a change sent with others still unread is checked only as the last)
+ses = Session()
+caps = ses.init.get('result', {}).get('capabilities', {})
+ses.send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+diags = [ses.change(uri, bad, 'textDocument/didOpen')['diagnostics'], ses.change(uri, good)['diagnostics']]
+diags.append(ses.change(uri, messy)['diagnostics'])
+for m in [
     {'jsonrpc': '2.0', 'id': 2, 'method': 'textDocument/formatting', 'params': {'textDocument': {'uri': uri}, 'options': {'tabSize': 2, 'insertSpaces': True}}},
     {'jsonrpc': '2.0', 'id': 3, 'method': 'textDocument/rename', 'params': {}},
     {'jsonrpc': '2.0', 'id': 'str', 'method': 'textDocument/rename', 'params': {}},
     {'jsonrpc': '2.0', 'method': 'textDocument/didClose', 'params': {'textDocument': {'uri': uri}}},
     {'jsonrpc': '2.0', 'id': 4, 'method': 'shutdown'},
-    {'jsonrpc': '2.0', 'method': 'exit'},
-])
+]: ses.send(m)
+msgs = []
+while not msgs or msgs[-1].get('id') != 4: msgs.append(ses.recv())
+msgs.insert(0, ses.init)
+ses.send({'jsonrpc': '2.0', 'method': 'exit'})
+code, err = ses.p.wait(timeout=60), ''
+ses.watch.cancel()
+diags += [m['params']['diagnostics'] for m in msgs if m.get('method') == 'textDocument/publishDiagnostics']
 by_id = {m.get('id'): m for m in msgs if 'id' in m}
-diags = [m['params']['diagnostics'] for m in msgs if m.get('method') == 'textDocument/publishDiagnostics']
-caps = by_id.get(1, {}).get('result', {}).get('capabilities', {})
 check('lsp: initialize offers full sync and formatting', caps.get('textDocumentSync') == 1 and caps.get('documentFormattingProvider'), by_id.get(1))
 check('lsp: an error on open, at its line', len(diags) >= 1 and len(diags[0]) == 1 and diags[0][0]['range']['start']['line'] == 2 and
       "'y'" in diags[0][0]['message'], diags[:1])
@@ -119,10 +193,10 @@ src = ('import geo\n'                      # 0
 broken = src + '  print(nope)\n'
 def pos(line, ch): return {'line': line, 'character': ch}
 td = {'uri': uri}
-msgs, code, err = lsp([
-    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
-    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': src}}},
-    {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri, 'version': 2}, 'contentChanges': [{'text': broken}]}},
+ses = Session()
+ses.change(uri, src, 'textDocument/didOpen')
+ses.change(uri, broken)
+for m in [
     {'jsonrpc': '2.0', 'id': 10, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(8, 5)}},     # st.gr|ow
     {'jsonrpc': '2.0', 'id': 11, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(8, 3)}},     # s|t
     {'jsonrpc': '2.0', 'id': 12, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(10, 15)}},   # geo.manh|attan
@@ -131,10 +205,10 @@ msgs, code, err = lsp([
     {'jsonrpc': '2.0', 'id': 15, 'method': 'textDocument/completion', 'params': {'textDocument': td, 'position': pos(8, 5)}},  # st.|
     {'jsonrpc': '2.0', 'id': 16, 'method': 'textDocument/completion', 'params': {'textDocument': td, 'position': pos(10, 14)}},  # geo.|
     {'jsonrpc': '2.0', 'id': 17, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(10, 39)}},  # st.it|ems
-    {'jsonrpc': '2.0', 'method': 'exit'},
-])
-by_id = {m.get('id'): m for m in msgs if 'id' in m}
-caps = by_id.get(1, {}).get('result', {}).get('capabilities', {})
+]: ses.send(m)
+by_id = {i: ses.wait_id(i) for i in range(10, 18)}
+caps = ses.init.get('result', {}).get('capabilities', {})
+ses.close()
 def hv(i): return (((by_id.get(i) or {}).get('result') or {}).get('contents') or {}).get('value', '')
 check('lsp: offers hover, definition and completion', caps.get('hoverProvider') and caps.get('definitionProvider') and caps.get('completionProvider'), caps)
 check('lsp: hover on a method shows its signature and comment, with the file broken since', 'fn grow(var s: Stack, v: Int)' in hv(10) and 'Pushes twice.' in hv(10), hv(10))
@@ -187,6 +261,90 @@ msgs, code, err = lsp([
 ])
 diags = [m['params']['diagnostics'] for m in msgs if m.get('method') == 'textDocument/publishDiagnostics']
 check("lsp: an error in an imported module names that file", diags and diags[0] and 'helper.vu' in diags[0][0]['message'], diags)
+# Changes that arrive together (typed while a check ran) are checked once, as the last of them
+msgs, code, err = lsp([
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': good}}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri, 'version': 2}, 'contentChanges': [{'text': good + '  print(z1)\n'}]}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri, 'version': 3}, 'contentChanges': [{'text': good + '  print(z2)\n'}]}},
+    {'jsonrpc': '2.0', 'method': '$/cancelRequest', 'params': {'id': 5}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didSave', 'params': {'textDocument': {'uri': uri}}},
+    {'jsonrpc': '2.0', 'method': 'exit'},
+])
+diags = [m['params']['diagnostics'] for m in msgs if m.get('method') == 'textDocument/publishDiagnostics']
+check('lsp: changes sent together are checked once, as the last', len(diags) == 1 and len(diags[0]) == 1 and "'z2'" in diags[0][0]['message'], diags)
+# ... and a request after them is answered from the last text's check (the pending check runs first)
+src2 = 'fn twice(n: Int) -> Int:\n  return n * 2\nfn main():\n  print("{twice(2)}")\n'
+msgs, code, err = lsp([
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': good}}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri, 'version': 2}, 'contentChanges': [{'text': src2}]}},
+    {'jsonrpc': '2.0', 'id': 30, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(3, 12)}},
+    {'jsonrpc': '2.0', 'method': 'exit'},
+])
+by_id = {m.get('id'): m for m in msgs if 'id' in m}
+kinds = [m.get('method') or m.get('id') for m in msgs]
+check('lsp: hover after unchecked changes reads the last text, after its diagnostics', 'fn twice(n: Int) -> Int' in hv(30) and
+      kinds == [1, 'textDocument/publishDiagnostics', 30], (hv(30), kinds))
+# closing a document whose change wasn't checked yet: no check, its diagnostics cleared
+msgs, code, err = lsp([
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': bad}}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didClose', 'params': {'textDocument': {'uri': uri}}},
+    {'jsonrpc': '2.0', 'method': 'exit'},
+])
+diags = [m['params']['diagnostics'] for m in msgs if m.get('method') == 'textDocument/publishDiagnostics']
+check('lsp: a document closed before its check is cleared, not checked', diags == [[]], diags)
+# input that ends with changes unchecked: they're checked before the server ends
+msgs, code, err = lsp([
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': bad}}},
+])
+diags = [m['params']['diagnostics'] for m in msgs if m.get('method') == 'textDocument/publishDiagnostics']
+check('lsp: changes left when the input ends are checked', len(diags) == 1 and len(diags[0]) == 1 and code == 0, (diags, code))
+
+# Every answer is the one a fresh `vu check` gives for that text, with the files around it as they are
+# now: a module's exports, the imports, an error in another module, a module deleted and added again
+mainp, modp, mod2p = os.path.join(T, 'app.vu'), os.path.join(T, 'part.vu'), os.path.join(T, 'part2.vu')
+muri, puri = 'file://' + mainp, 'file://' + modp
+open(modp, 'w').write('fn f() -> Int:\n  return 1\n')
+open(mod2p, 'w').write('fn g() -> Int:\n  return 2\n')
+app_f = 'import part\nfn main():\n  print("{part.f()}")\n'
+app_g = 'import part\nfn main():\n  print("{part.f() + part.g()}")\n'
+app_2 = 'import part2\nfn main():\n  print("{part2.g()}")\n'
+ses = Session()
+steps = []
+def step(name, u, path, text, method='textDocument/didChange'):
+    d = ses.change(u, text, method)
+    want = fresh(path, text)
+    steps.append(name)
+    check('lsp: ' + name + ' (as a fresh check)', d['uri'] == u and got(d) == want, (got(d), want))
+    return got(d)
+d0 = step('a program importing a module', muri, mainp, app_f, 'textDocument/didOpen')
+d1 = step('a call of a function the module lacks', muri, mainp, app_g)
+open(modp, 'w').write('fn f() -> Int:\n  return 1\nfn g() -> Int:\n  return 2\n')
+d2 = step('the module exporting it now (saved)', muri, mainp, app_g, 'textDocument/didSave')
+check('lsp: an export appearing clears the error', d0 == [] and len(d1) == 1 and d2 == [], (d0, d1, d2))
+d3 = step('an import changed to another module', muri, mainp, app_2)
+d4 = step('the module open (checked alone, as vu check would), an error typed in it', puri, modp, 'fn f() -> Int:\n  return "x"\n', 'textDocument/didOpen')
+open(modp, 'w').write('fn f() -> Int:\n  return "x"\nfn g() -> Int:\n  return 2\n')
+d5 = step('the error saved: the program importing it', muri, mainp, app_g)
+check("lsp: another module's error is named at the top", len(d5) == 1 and 'part.vu' in d5[0][1] and d5[0][0] == 0, d5)
+open(modp, 'w').write('fn f() -> Int:\n  return 1\nfn g() -> Int:\n  return 2\n')
+d6 = step("the module fixed: the importer's error is gone", muri, mainp, app_g, 'textDocument/didSave')
+os.remove(modp)
+d7 = step('the module deleted', muri, mainp, app_g)
+check('lsp: a deleted module is an error', d6 == [] and len(d7) == 1, (d6, d7))
+open(modp, 'w').write('fn f() -> Int:\n  return 1\nfn g() -> Int:\n  return 2\n')
+d8 = step('the module added again', muri, mainp, app_g, 'textDocument/didSave')
+check('lsp: a module added again clears the error', d8 == [], d8)
+ses.send({'jsonrpc': '2.0', 'id': 31, 'method': 'textDocument/definition', 'params': {'textDocument': {'uri': muri}, 'position': pos(2, 27)}})
+d31 = ses.wait_id(31).get('result') or {}
+check('lsp: definition into the module after it came back', d31.get('uri', '').endswith('/part.vu') and d31.get('range', {}).get('start', {}).get('line') == 2, d31)
+check('lsp: the session ends with status 0', ses.close() == 0)
+left = sorted(f for f in os.listdir(T) if f.startswith(('.vulsp_', '.fresh_')))
+check('lsp: no temporary copies left', left == [], left)
+
 # a body cut short, and garbage: the server ends without hanging
 p = subprocess.run(VU + ['lsp'], cwd=T, input=b'Content-Length: 500\r\n\r\n{"jsonrpc"', capture_output=True, env=env, timeout=30)
 check('lsp: input that ends mid-message ends the server', p.returncode in (0, 1), p.returncode)

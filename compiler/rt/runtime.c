@@ -45,6 +45,7 @@ static ssize_t getrandom(void *buf, size_t n, unsigned flags) {
 #include <sys/resource.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <poll.h>
 #endif
 #include <dirent.h>
 #include <sys/stat.h>
@@ -6579,7 +6580,9 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
     return true;
 #endif
 }
-/* os.read_stdin(n): up to n bytes from standard input, as they arrive; "" at its end. */
+/* os.read_stdin(n): up to n bytes from standard input, as they arrive; "" at its end. What print and
+   write have buffered is written out first: a program reading its input as it arrives (a server over
+   stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
 static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
     (void)os;
@@ -6598,6 +6601,7 @@ static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
 static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     (void)os;
     if (n < 1 || n > (1 << 26)) { *err = vu_errf("os.read_stdin(%lld): it reads 1 to 67,108,864 bytes", (long long)n); return false; }
+    vu_oflush();
     vu_str s = {0};
     vu_str_reserve(&s, n);
     for (;;) {
@@ -6609,6 +6613,23 @@ static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     }
     *out = s;
     return true;
+}
+/* os.stdin_ready(wait): whether os.read_stdin(n) would return at once (bytes waiting, or the input's
+   end), waiting at most `wait` seconds for it (vu lsp: a document's changes typed while a check ran
+   are read before the next check) */
+static bool vu_os_stdin_ready(vu_cap os, double wait) {
+    (void)os;
+#ifdef VU_WASI
+    (void)wait;
+    return false;
+#else
+    vu_oflush();
+    int ms = !(wait > 0) ? 0 : wait > 86400.0 ? 86400000 : (int)(wait * 1000.0 + 0.5);
+    struct pollfd pf = {0, POLLIN, 0};
+    int r;
+    do r = poll(&pf, 1, ms); while (r < 0 && errno == EINTR);
+    return r > 0;
+#endif
 }
 static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
     (void)os;
