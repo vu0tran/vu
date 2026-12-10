@@ -1,0 +1,15 @@
+# attack: a program with tasks: main recurses 30,000 deep (deeper is slow under TSan) on the process's own thread while a task runs, then reads its result
+# expect: output 450045000 200030000
+fn f(n: Int, a: Int) -> Int:
+  if n == 0: return a
+  return f(n - 1, a + n) + 1
+
+fn worker(own c: Chan[Int]):
+  c.send(f(20000, 0))
+
+fn main():
+  let c: Chan[Int] = chan(1)
+  spawn worker(c)
+  let a = f(30000, 0)
+  let b = c.recv() else 0
+  print("{a} {b}")

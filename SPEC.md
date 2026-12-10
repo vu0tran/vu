@@ -872,7 +872,8 @@ fn count(t: Tree) -> Int:      # at most 1 per node: count's adds into n are not
   return n
 ```
 
-`main` runs on a thread with a 256 MB stack, so deep recursion (a recursive-descent parser,
+`main` runs with a 256 MB stack (on macOS the process's own thread's, set when the program is linked;
+on Linux a thread or a stack of its own), so deep recursion (a recursive-descent parser,
 a compiler walking a deep tree) has room before it reaches that limit.
 
 Freed tree nodes go to a per-thread, per-type free list and are reused by later
