@@ -15931,3 +15931,56 @@ tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the 
 `detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
 compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
 The gate wasn't run.
+
+## Round 23D: quick builds' shadow stack through x28, so clang's GlobalISel keeps every function (branch vu-r23d)
+
+Measured first: a cold `vu run` (the edit-and-test loop's quick build, `-O0` without `-g`, split into
+parts of about 3,000 lines with a precompiled header) of vlint spent 34 s of its 44 s of CPU in clang,
+1.3 s in the front end and 0.1 s linking. The precompiled header leaves each part a fixed cost of only
+0.13 G instructions; `-ftime-report` on a part showed 80% of clang's time in machine code generation,
+and 45% in SelectionDAG's instruction selection, although ARM64's selector at `-O0` is GlobalISel. With
+`-mllvm -global-isel-abort=2` clang said why: GlobalISel gave up on every function ("cannot select ...
+llvm.threadlocal.address"), after translating it, and SelectionDAG compiled it again. The thread-local
+is `vu_top`, the shadow call stack's top that every function's VU_ENTER reads and writes; Apple clang 21's
+GlobalISel can't select a thread-local's address on macOS.
+
+The change (rt/runtime.c): when x28 holds the thread's table of VU_FTL addresses (VU_FTL_X28: macOS ARM64,
+a program on several threads with no C code of its own, which is what quick builds of the big programs
+are), `vu_top` is one more VU_FTL (slot 7, a load through x28) and `vu_top` a macro for `(*vu_top_p())`.
+No function then falls back (0 fallbacks over 40 of vlint's parts). Elsewhere (Linux, one-thread programs,
+programs linking C) nothing changes. Release builds have no VU_TRACE, so they're unchanged.
+
+**Numbers** (Apple M1 Max shared with other sessions; cold = empty XDG_CACHE_HOME, `vu run` of the program
+with an unknown flag, both compilers built from their seeds the same way; 3 alternated runs, median; CPU is
+user + sys):
+
+| cold `vu run` | wall before | wall after | CPU before | CPU after |
+|---|---|---|---|---|
+| vlint (ts/vlint.vu) | 8.07 s | **6.67 s** (-17%) | 43.9 s | 35.6 s (-19%) |
+| vtsc (ts/vtsc.vu) | 4.46 s | **4.03 s** (-10%) | 22.1 s | 18.1 s (-18%) |
+| the compiler (compiler/vuc.vu) | 2.71 s | **2.37 s** (-13%) | 14.1 s | 10.9 s (-23%) |
+| vgolint (golint/main.vu) | 3.21 s | **3.04 s** (-5%) | 15.9 s | 13.3 s (-17%) |
+
+One part of the compiler (3,137 lines): 2.38 -> 1.64 G instructions in clang. `vu build --debug` (two runs,
+the machine busier): vuc 16.4-16.8 -> 13.4 s of user time, vlint 48.8-49.5 -> 41.4 s, vlint's wall 9.0-9.2 ->
+8.0 s. An edit inside one function and `vu run` again: unchanged (vlint 1.8-2.0 s, vuc 0.75-1.0 s); the
+edited function is in a small part of its own (sp_hot), and the front end is most of it. A debug-built vuc
+checking vuc.vu: 8.66 -> 8.72 G instructions (+0.7%). Quick builds' frames are about 8% larger with
+GlobalISel's code: recursion reaches 8% fewer levels before the stack overflow panic (1,525,254 -> 1,398,149
+on main's 256 MB stack in test 2609; 47,660 -> 43,688 in a task).
+
+Tried, and not kept:
+- `-mllvm -global-isel=0` (FastISel): clang's work halved (vlint's cold CPU 34.8 -> 22.0 s user, wall -19%),
+  but the debug-built vuc ran 17% more instructions (8.66 -> 10.14 G checking vuc.vu).
+- `-mllvm -global-isel=0 -mllvm -fast-isel=false` (SelectionDAG only, the fallback's code without the wasted
+  GlobalISel pass): 11% less user time, runtime -2%; less than the change above.
+- Part size: not the lever, since the precompiled header makes a part's fixed cost 0.13 G against 1.5-2.4 G
+  for its code. Unexamined: vlint's 9 s of system time in a cold quick build (process starts, the 9 MB
+  precompiled header mapped by each of 323 parts).
+
+**Checks.** tests/run_debug.py 37/37; tests/run_cli.sh 78 passed, 1 failed (the known macOS `--static`).
+run_quick panic, task, spawn, trace, stack: 158/158 (release and sanitizer builds, which have no VU_TRACE).
+Attack: the 320 targeted programs with tasks, channels or par loops built with `vu run` by the old and the
+new compiler, stdout, stderr and exit codes compared: 9 differed, 6 by the recursion depth above, 3 by
+which task reports first (5183, 3316, 771: the old compiler's builds vary the same way between runs). The
+full gate was not run; Linux isn't affected (VU_FTL_X28 is macOS ARM64 only) and wasn't run.

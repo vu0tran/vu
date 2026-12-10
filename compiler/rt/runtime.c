@@ -303,7 +303,18 @@ VU_G bool vu_json;   /* report panics as JSON (vu run --json, or VU_PANIC=json a
 /* (tp: where vu_top is, for --profile builds: a thread-local's address is a function call on macOS,
    so a frame looks it up once, on entry, and leaves through it) */
 typedef struct vu_frame { const char *name; int loc; struct vu_frame *prev; struct vu_frame **tp; } vu_frame;
+/* (with VU_FTL_X28, a quick build's vu_top is one more VU_FTL, a load through x28. As a __thread
+   variable, its address in every function was llvm.threadlocal.address, which clang's GlobalISel (ARM64's
+   instruction selector at -O0) can't select on macOS: it gave up on each function and SelectionDAG
+   compiled it again, a third of a quick build's clang time (Round 23D); and each access was a call of
+   _tlv_get_addr) */
+#if defined(VU_TRACE) && defined(VU_FTL_X28)
+#define VU_FTLX_vu_top 7
+VU_FTL(vu_frame *, vu_top)
+#define vu_top (*vu_top_p())
+#else
 VU_G VU_TL vu_frame *vu_top;
+#endif
 static inline void vu_leave(vu_frame *f) { vu_top = f->prev; }
 /* x.sin(), y.atan2(x), x.pow(y)...: the C math library's functions, called through pointers the
    compiler can't see through. Otherwise it computes some itself (pow(x, 2.0) as x * x, constant
