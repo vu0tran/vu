@@ -16205,3 +16205,36 @@ SoA layout or a smaller bucket changes nothing for the hits (the key and value s
 So nothing here reaches the round's 1.5% on vtsc: the probe is short and what costs cycles is the
 first touch of a big table's lines, which reading more at once made worse. Not measured: vgolint (its
 Int-key maps are the same templates; the round stopped on vtsc's numbers).
+## Round 23E: walking each statement once for `count_names` and `pf_count` (branch vu-r23e, measured, nothing changed)
+
+`stmts` walks every statement of a block whole, nested blocks included, for `count_names`/`count_names_f`
+(the names each statement mentions) and for `pf_count` (probe fusion's pairs), and every nested block
+walks its own statements again: about 2.2-2.4 visits a node (Round 22N). Measured on the build.sh compiler
+at vu-faster22 (0824023d), `VU_THREADS=1 CC=true`, instructions, release emit (`--release --emit-c`) and
+`vu check`, median of 3 (5 for the last three columns; scratchpad r23e: `m.sh`, `exp/`):
+
+| | base | count walk twice | `pf_count` twice | + a bottom-up summary pass |
+|---|---|---|---|---|
+| emit bench/inputs/vuc_frozen.vu | 4.117 G | +3.5% | +1.5% | +3.7% |
+| emit ts/vtsc.vu | 14.116 G | +3.3% | +1.9% | +3.4% |
+| emit ts/vlint.vu | 14.313 G | +2.9% | +1.5% | +3.0% |
+| check ts/vlint.vu | 5.476 G | +4.0% | 0 (lean: no probe fusion) | +5.1% |
+
+So the whole count walk is 3-4% and `pf_count` 1.5-1.9%; the repeated part (about 55% of the visits)
+is at most about 1.6-2.0% and 0.8-1.0%, before any cost of reusing the outer walk's work.
+
+**Tried (potential only).** The exact way to walk once: the outer block's walk keeps, for every statement
+of a nested block, its counts of all names (unfiltered: each block's `want` depends on the scopes when that
+block is generated, and `count_names_f`'s field paths on its `fw`), merged upward into the outer counts,
+and the nested block filters the kept counts instead of walking. That pass alone (per-statement Str-key
+maps, merged at each level, kept by node id; results thrown away, added to the base) costs +3.0-3.7% on
+emit and +5.1% on check: as much as the walks it would replace, before the filtering. The walk's cost is
+its Str-key map operations, and a summary per statement needs at least as many. For `pf_count` there's no
+cheap test either: `pf_chain` takes any `xs[i]` as a pair, so nearly every loop has one, and a nested
+block's count can reach 2 (a pair opens) from one mention in a loop, so the outer counts can't rule a
+block out. Keeping anything by node id would also need care: some statements are generated from copies
+that keep their ids but are changed (`unordered_sums` turns a name operand into an `int`), so a
+summary kept from the outer walk could be stale.
+
+**Nothing kept**: at most about 2.5% on emit and 2% on check with no overhead, and the measured overhead of
+the exact scheme is larger than that.
