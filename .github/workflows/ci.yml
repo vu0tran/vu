@@ -25,7 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-        group: [core, services, mcp, fetch, split]
+        # (the targeted tests and the split builds are the longest steps: each runs as 3 jobs, so the run
+        # takes as long as the longest of the others, not their sum)
+        group: [core, services, mcp, fetch, split, targeted2, targeted3, split2, split3]
         exclude:
           - os: macos-15
             group: fetch
@@ -73,8 +75,9 @@ jobs:
           ./vu run examples/nbody.vu 1000
           ./vu run --release examples/fannkuch.vu 8
       - name: Targeted tests
-        if: matrix.group == 'core'
+        if: matrix.group == 'core' || startsWith(matrix.group, 'targeted')
         run: |
+          case "${{ matrix.group }}" in core) export SHARD=1/3 ;; targeted2) export SHARD=2/3 ;; targeted3) export SHARD=3/3 ;; esac
           # (AddressSanitizer is slow on the ARM runners: two allocation-heavy tests take 40-50 s there
           # with it, 0.08 s without; measured in CI. They get more time there.)
           [ "${{ runner.arch }}" = ARM64 ] && export VU_TARGETED_TIMEOUT=120
@@ -176,8 +179,9 @@ jobs:
 
       # ---- split
       - name: Split builds against whole ones
-        if: matrix.group == 'split'
+        if: startsWith(matrix.group, 'split')
         run: |
+          case "${{ matrix.group }}" in split) export SHARD=1/3 ;; split2) export SHARD=2/3 ;; split3) export SHARD=3/3 ;; esac
           tests/run_split.sh > split.log 2>&1 && ok=1 || ok=0
           tail -6 split.log
           msg=$(grep '^FAIL' split.log | head -5 | cut -c1-900 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')

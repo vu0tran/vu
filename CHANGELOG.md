@@ -16247,3 +16247,212 @@ under the 15% this round looked for. Of a one-shot run, about 12.3 M is any Vu p
 vjq's larger binary before main (Round 23C found why: functions bound through libSystem), and the whole
 compile and run of a small filter about 2.6 M, of which the builtins and `$ENV` are 1.7 M. Building the
 builtins once per process would help `--run-tests` (1.5 M of each test's 1.55 M compile) but not one-shot use.
+
+## Round 24B: main's stack linked in on macOS, no thread to start (branch vu-r24b)
+
+**Where it went.** Round 23C put a Vu hello's cost over a C hello's at 1.5M instructions, 0.46M of
+them the 256 MB-stack thread `main` runs on. Taken apart again (hand-patched C, median of 7,
+`/usr/bin/time -l`): the thread's creation and join themselves are only about 0.06M; the rest is
+that a program which might create it imports `pthread_create`, `pthread_join`,
+`pthread_attr_init` and `pthread_attr_setstacksize`, and dyld binds each import at every launch
+(Round 23C). A hello with `main` called directly and those imports gone: 12.23M -> 11.87M. The size of
+the stack in the binary costs nothing (8 MB to 512 MB linked: 11.86-11.90M).
+
+**The change.** On macOS (without CC set, not `--lib`, `--wasm`, `--static` or the sanitizers),
+`vu build` links with `-Wl,-stack_size,0x10000000` and compiles with `-DVU_MAIN_LINKED`: the kernel
+gives the process's own thread the 256 MB stack (LC_MAIN's stacksize; it isn't capped by the 64 MB
+hard RLIMIT_STACK), with unmapped memory below it, and `vu_start` calls `main` on it. The compiler
+sees `vu_main_thread` never returns, so the thread code and its imports are dropped. The overflow
+check's main-stack window is the linked size instead of RLIMIT_STACK's 8 MB (one import fewer,
+`getrlimit`); the thread's bounds still come from `pthread_get_stack*_np`, which report the linked
+stack (`vu_thread_guard_slow`; it finds `vu_guard_init`'s signal stack and keeps it). Linux sets the
+main thread's stack from RLIMIT_STACK, not the binary, and is unchanged (the thread, or one-thread
+programs' own stack). `VU_MAIN_LINK=0` turns it off. Sanitizer builds keep the thread (ASan and TSan
+have their own stack handling, tested on that path).
+
+**Numbers** (instructions, median of 7; base = the same compiler with VU_MAIN_LINK=0):
+
+| program | before | after |
+|---|---|---|
+| Vu hello (release) | 12.21M | **11.87M** (-2.8%) |
+| `vjq --version` | 17.93M | 17.72M (-1.2%) |
+| `vlint --version` | 19.07M | 18.87M (-1.1%) |
+| `vtsc --version` | 17.32M | 17.10M (-1.3%) |
+| `vgolint --version` | 16.81M | 16.39M (-2.5%) |
+| `vuc --version` | 16.09M | 15.79M (-1.8%) |
+
+(the tools already import `pthread_create` for tasks or par loops, so they save the thread and
+`getrlimit`, not all four imports). bench/run.py, 3 runs: vuc_check -0.23%, vtsc +0.02%, vlint1
++0.12%, vgolint +0.01%, vjq +0.04%, bt +0.43% then +0.17% (5 runs, ranges overlap), json -1.19% then
++0.58% (5 runs, identical ranges: noise); every output identical. Wall time not measured reliably
+(another agent was loading the machine).
+
+**Stack overflow.** The deepest recursion that fits (a two-argument recursive function, bisected):
+16,723,632 frames before and after, release and quick builds, and past it the same
+`panic: stack overflow (recursion too deep)`, exit 101; `--debug` and `--profile` builds the same.
+
+**Attack rounds.**
+1. New targeted tests: 5440 (1M frames on main, past the 8 MB default stack), 5441 (a program with
+   tasks: main 30,000 deep while a task runs). Found, in the tests, not the change: a quick build's
+   frames are bigger (6M frames fit a release build, 1.1M a quick one, 990K with tasks, the same
+   before the change), and under ThreadSanitizer 500,000 frames ran past run_mt's 120 s timeout
+   (killed, exit 137; 30,000: 2.4 s): the depths now fit every build.
+2. Signals now reach the thread running `main` (before, the idle original thread took them): 30
+   SIGTERMs while main writes 300,000 lines to a slow pipe and a task waits on `os.run`: 300,000
+   lines and 16 signals (the channel's capacity), with and without the change. Nothing found.
+
+**Checks.** run_quick panic stack overflow recurs exit par spawn signal atexit deep task memo:
+458/458; 5440 5441 pass. tests/run_cli.sh with two new macOS checks (the stack is linked and no
+`pthread_create` is imported, VU_MAIN_LINK=0 keeps it; CC set links no stack size): 83 passed, 1
+failed (`build --static`, as before: macOS has no static libc). tests/run_debug.py: 37/37.
+tests/run_ffi.py: 28 passed, 32 failed, every failure AddressSanitizer's "detect_leaks is not
+supported on this platform", as before. tests/run_mt.sh: 120 passed, 2 failed: 754_http_ssrf (doesn't build: CC=clang finds no OpenSSL headers, as before) and 5441 at its first depth (above; at 30,000 its TSan build runs clean, checked by hand). The gate wasn't run.
+
+**Pre-main** (Round 23C's 0.41M): what's left there is the binary's imports (26 for a hello, against
+a C hello's 2) and the one thread-local variable (`vu_tid`, `__tlv_bootstrap`); taking
+`pthread_get_stack*_np` out of the main thread's path (its bounds from `vu_start`'s frame) saved
+nothing measurable while `vu_thread_guard_slow` stays reachable (11.86-11.89M), so it wasn't done.
+## Round 24E: fewer C imports for programs on one thread (branch vu-r24e)
+
+**Where it went.** After 24B a Vu hello still imported 26 C functions (a C hello: 2), and a C program
+taking the addresses of the same 26 costs what the Vu hello costs (12.05M against 12.08M; with none,
+11.19M): what's left of a hello's cost over C is dyld binding imports (Round 23C), about 34,000
+instructions each here. Each import was traced to what references it and removed by hand from the
+emitted C first, measured one at a time (median of 7): stdio's locks (flockfile, funlockfile) -0.03M,
+the waits for another thread's report (pause) -0.03M, the thread's stack bounds
+(pthread_get_stackaddr_np, _stacksize_np, pthread_self) -0.18M, reading VU_PANIC (getenv, strcmp)
+-0.05M, the hash key (getentropy, time) -0.09M, the thread-local `vu_tid` (__tlv_bootstrap) -0.04M.
+Not kept: atexit replaced by a destructor (clang makes that a `__cxa_atexit` import; flushing at every
+exit path instead measured nothing), and putc's `__swbuf` replaced by fwrite (0.00M: not every
+import costs the same).
+
+**The change.**
+- `VU_SOLO` (rt/runtime.c): a program whose Vu code runs on one thread (VU_ONE_THREAD: no tasks, par
+  loops, exported functions or thread-starting glue) and isn't profiled, WASI or OpenMP. Its only other
+  threads are the sort kernels' workers (vu_kpar), which never print, allocate or panic. There
+  flockfile/funlockfile are no-ops, `vu_tid` is a plain static (so the report lock's "another thread
+  is reporting" branch, which waited with pause(), can't be taken: `VU_PARK()` is `_exit(101)`), and
+  VU_PANIC is read from the environment after argv's NULL, as libc's start finds it for getenv (first
+  match, same answers: checked for the name alone, longer names, a longer value, an empty one).
+- On macOS with main's linked stack (24B), a VU_SOLO program's only guarded thread is the process's
+  own: its bounds are vu_guard_init's (main's frame and the linked 256 MB) instead of
+  `pthread_get_stack*_np` (the top differs by vu_start's frame, a few hundred bytes; the overflow
+  check already allows 1 MB, and the memo cache's depth check reads a 64th of the stack).
+- `VU_NO_SEED` (c5_build.vu, build_c): when no C outside the runtime's own text mentions the hashing
+  functions or the key (`vu_hash_int`, `vu_siphash`, `vu_fhash`, `vu_lix`, `vu_sip_k`, `vu_hk`: maps,
+  sets, SharedMap, memo tables and list searches' indexes all reach the key through these), and there
+  are no extern C files, the per-run key isn't made. A program that hashes anything makes it as before,
+  random every run (SPEC: hash flooding). Every program, not only one-thread ones, on every platform.
+
+**Numbers** (instructions, median of 7, three alternated rounds; base = origin/vu-r24b's compiler):
+
+| program | imports | before | after |
+|---|---|---|---|
+| Vu hello | 26 -> 15 | 12.02M | **11.61M** (-3.4%) |
+| a sieve (one thread, a [Bool]) | 36 -> 25 | 12.49M | **12.06M** (-3.4%) |
+| a `{Str: Int}` map (one thread: keeps the key) | 35 -> 26 | 12.65M | **12.33M** (-2.5%) |
+| examples/binarytrees (par loops) | 56 -> 54 | | (the key: it hashes nothing) |
+| `vjq --version` (tasks, maps) | 150 -> 150 | 17.72M | 17.72M |
+
+A C hello is 10.97M on the same runs, so a hello's cost over C drops from 1.05M to 0.64M. The tools
+(vjq, vlint, vtsc, vgolint, vuc) use tasks or par loops and maps: their imports are all reachable,
+and nothing here changes them. bench/run.py (r24b vs r24e, 3 runs): vuc_check +0.32% then +0.05% (5
+runs; the binary is byte-identical to the base's), vtsc -0.07%, vlint1 +0.04%, vgolint +0.08%, vjq
++0.06%, bt +0.05%, json -0.30%; vuc, vtsc and vlint byte-identical, every output identical.
+
+**Not done.** The ~4% the round asked for isn't there for vjq --version: what it imports it can call.
+Making cold imports lazy (dlsym at first use) or binding past libSystem (23C, opt-in) are the only
+levers left there. A hello's remaining 15 imports are stdio (fwrite, fflush, ___stdoutp, __swbuf,
+vsnprintf for panics' messages), isatty (stdout's buffering), the stack guard (sigaltstack,
+sigaction), malloc, memcpy, strlen, write, exit, _exit and atexit.
+
+**Tests.** run_cli.sh: VU_PANIC=json read by a one-thread program as getenv would (all platforms), and
+on macOS a one-thread program imports none of flockfile, getenv, getentropy, pthread_self,
+pthread_get_stacksize_np, pause or __tlv_bootstrap while one with a map imports getentropy: 85 passed,
+1 failed (`build --static`, as before). Targeted 5450 (a one-thread program's stack overflow after
+20,000 buffered lines: the same panic; the buffered lines are lost at an overflow before and after,
+the handler can't flush stdio) and 5451 (a recursion 100,000 deep with the memo cache's depth check,
+then a map). Attack round 1: my own tests' mistakes (5451's expected value), nothing in the change.
+run_quick panic stack overflow recurs exit map set_ signal atexit spawn memo lix solo deep env:
+389/389. tests/run_debug.py 37/37. tests/run_mt.sh 121 passed, 1 failed (754_http_ssrf: no OpenSSL
+headers with CC=clang, as before). Linux builds weren't run here (no Docker): the Linux paths changed
+are VU_SOLO's (no-op stdio locks, the static `vu_tid`, VU_PANIC from after argv, which glibc's start
+reads the same way) and VU_NO_SEED; the stack-bounds change is macOS-only. The gate wasn't run.
+## Round 24H: `vu lsp` checks only the edited file when only function bodies changed (branch vu-r24h)
+
+Round 23G found every edit's latency was the whole check (ts/vlint.vu ~0.52 s); Round 24G's survey put
+re-checking only the edited module first among what's left. **Found first: for a file without `fn main`
+the language server never checked function bodies at all.** It checked the buffer as a program of its
+own (`.vulsp_chk.vu`), which stops at collect with "no 'fn main():' found" (or "'chk' is the main file,
+which other files can't import"): a type error typed in ts/chk.vu was never shown, and hover had no index.
+24G's per-module ceilings (chk.vu 0.69 G, rules.vu 0.45 G, scan.vu 0.04 G) were those aborted checks; a
+check of chk.vu that reaches its bodies has to load all of vlint.
+
+- **A module is checked in its program.** A document without `fn main` is checked in the program of the
+  first open document with one whose last index lists items from it (it imports it, directly or not);
+  otherwise alone as before. The buffer's text reaches the check with `vu check --buffer FILE TEXTFILE`
+  (any file of the program, the main file included, read from TEXTFILE instead), and `--focus FILE` makes
+  the index that file's: its variables, its items with no module name. So hover, definition and completion
+  work in modules now. Other files are read from disk, as before.
+- **Incremental check (`--state FILE`).** After a check that found no error, the state file holds every
+  loaded file's path, package grants, a SHA-256 of its text and one of its declarations (its lines without
+  the bodies of its top-level non-generic functions: from the first statement's line to the line before
+  the next line at column 0, so comments, blank lines and a body's lines at column 0 only make the
+  declarations bigger). The next check loads, resolves and collects the whole program as always (so every
+  error those phases find is found the same), then: if the program has the same files, every file but the
+  focus has the same text, and the focus has the same declarations, only the focus's functions are
+  generated, with the generic instances they use; else everything. Why that's the whole check's answer: a
+  function is checked against what it uses' declarations (signatures, types, consts, generic functions'
+  bodies, impl blocks: all in the declarations' hash), never another function's body (checked in the
+  checker: collect reads signatures only; cross-function analyses (purity, threads, specializations) run
+  only in non-lean builds, never in `vu check --index`, and produce no errors; consts can't call
+  functions); so every other function checks clean as in the last check, the focus's functions are
+  generated in the same order, and an instance that errors can only be one the last check never made,
+  queued in the same relative order. A clean incremental check writes the state too (it is a clean
+  program). Generic instances and the copies made after the functions are no longer indexed (their
+  variables were indexed again per instance: a hover inside a generic function showed one instance's
+  type); `VU_INC_TRACE=1` prints which kind of check ran and why.
+- **Measured** (macOS, M1 Max, shared machine; per-edit latency in `vu lsp` from didChange to its
+  diagnostics, a statement added to a random function's body, 7 edits per run, 3 alternated runs, median
+  of the runs' medians; instructions of the `vuc check` subprocess, median of 5 alternated runs):
+
+  | edit in (vlint program) | base (origin/main) | whole check (`VU_LSP_INC=0`) | incremental | instructions base -> incremental |
+  |---|---|---|---|---|
+  | ts/vlint.vu | 518 ms | 526 ms | **156 ms (-70%)** | 5.68 -> 2.49 G (-56%) |
+  | ts/chk.vu (22,241 lines) | (66 ms, bodies never checked) | 529 ms | **225 ms (-57%)** | 5.68 -> 3.07 G (-46%) |
+  | ts/rules.vu | (bodies never checked) | 529 ms | **177 ms (-67%)** | 5.68 -> 2.68 G (-53%) |
+  | ts/scan.vu | (bodies never checked) | 521 ms | **150 ms (-71%)** | 5.68 -> 2.45 G (-57%) |
+
+  The rest is loading (lexing, parsing and resolving all 60 files, parallel) and collect, about 2.4 G; the
+  hashes cost about 0.08 G. A whole check with a state costs +0.8-1.3% instructions (texts hashed), the
+  first one +1.6% (every file's declarations hashed). Checks of files with no open main file: unchanged.
+- **Not done:** skipping the parse or resolution of unchanged files' bodies (the next 1-2 G; needs their
+  items without bodies, and index entries' end lines kept), keeping the checker alive between edits, and
+  substituting every open buffer (other files are read from disk, as before). The state lives in the
+  server's own temporary folder and assumes the compiler doesn't change during a session.
+
+**Tests.** run_tools.py 53 -> 63: a session (a main file and a module: the module opened is checked in the
+program, body edits, an error typed and fixed, a signature changed so the main file breaks, a generic
+body edited, hover and definition in the module) whose every answer must equal a session with
+`VU_LSP_INC=0`, with the kinds of check it ran (full, incremental x4, full, incremental x2, full,
+incremental) and its folder removed at exit; and `tests/lsp_replay.py`, which replays edits (statements
+and type errors added to bodies, lines deleted and doubled, literals and names changed, `return`s and
+calls added, signatures changed, functions and imports added, generic bodies edited, saved, switching
+files) on a copy of a program and compares each incremental check's stdout, stderr and status with a check
+without the state: every tests/modules program (8 edits each), 8 scenarios, and vlint (16 edits).
+
+**Attack rounds.** (1) Random replays: tests/modules with seeds 1-4 (1,882 checks, 1,405 incremental),
+vlint with seeds 1-2 (40 + 60 edits: 91 incremental), golint (40 edits), compiler/vuc.vu (40 edits, 44
+incremental), vtsc (chk, parse, bind, vtsc.vu: 40 edits): no difference. (2) Scenarios aimed at what could
+tie a function's check to another function's body: a body that first makes a generic instance whose body
+errors in the other file (Bool, Float and struct arguments to a generic `+`), instances shared and then
+dropped, a local named like the other file's type (the error names its line) and every line of the
+module moved, operators defined in a module (one-line and block bodies) used in the main file, an
+interface implemented in an impl block, closures and named functions as values, recursion, a named
+argument and default, a task spawned from a body, enum matches and a boxed struct result, and
+declarations edited around unchanged bodies (a comment above a function, a signature split over lines,
+a one-line function, a column-0 comment and a `"""` string holding `fn` inside a body, a field with a
+default): no difference (my own test texts had syntax mistakes at first: `by` as a name, named
+arguments written `k=4`; fixed, not findings). run_quick (generic, stdin, os_, module: 62) passed.
+run_modules.sh: the checks pass; its run-time cases fail on this Mac with or without the change
+(AddressSanitizer: detect_leaks is not supported on this platform).

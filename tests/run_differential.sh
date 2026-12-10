@@ -4,8 +4,42 @@
 # A difference means the generated C depends on undefined or unspecified behavior somewhere.
 cd "$(dirname "$0")"
 # The compiler under test: ../vu (compiler/vuc) by default, or another build of it (VU=/path/to/vuc).
-VU=${VU:-"$PWD/../vu"}
-work=$(mktemp -d); pass=0; fail=0; warn=0
+export VU=${VU:-"$PWD/../vu"}
+self="$PWD/run_differential.sh"
+# One program ("FILE|ARGS"): prints DIFF/WARN lines, then OK or BAD, built and run in a folder of its own.
+one() {
+  local entry=$1 f args ref="" same=1 out w work key
+  f=${entry%%|*}; args=${entry#*|}; work=$(mktemp -d)
+  local why="" n=0
+  # (each build its own file: macOS kills a signed program whose file was overwritten in place since
+  # it last ran, exit 137 with no output, which a load-dependent fraction of reruns hit)
+  for mode in "" "--debug" "CLANG" "--malloc"; do
+    n=$((n+1))
+    if [ "$mode" = CLANG ]; then CC=clang $VU build "$f" -o "$work/p$n" >"$work/e" 2>&1 || { same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break; }
+    else $VU build "$f" $mode -o "$work/p$n" >"$work/e" 2>&1 || { same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break; }; fi
+    (cd "$work" && OMP_NUM_THREADS=3 timeout 60 ./p$n $args > "$work/o" 2>&1; echo "exit $?" >> "$work/o")
+    out=$(md5sum < "$work/o")
+    if [ -z "$ref" ]; then ref=$out; cp "$work/o" "$work/o0"
+    elif [ "$out" != "$ref" ]; then same=0; why="[$mode] output: $(diff "$work/o0" "$work/o" | head -c 300 | tr '\n' ' ')"; fi
+  done
+  $VU build "$f" --emit-c "$work/c.c" -o "$work/p" >/dev/null 2>&1
+  # -Wno-infinite-recursion: that warning describes the Vu program (a function that can only end
+  # through exit() really never returns), not a mistake in the generated C.
+  # (the count depends only on the C and gcc: cached under their hash next to the binaries)
+  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
+  if [ -n "$key" ] && [ -f "$key" ]; then w=$(cat "$key"); touch "$key"
+  else
+    w=$(gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
+          -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -O2 -c "$work/c.c" -o /dev/null 2>&1 | grep -c 'warning:')
+    [ -n "$key" ] && echo "$w" > "$key.$$" && mv "$key.$$" "$key"
+  fi
+  rm -rf "$work"
+  if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; fi
+  if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; echo "      $why"; fi
+}
+if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
+
+work=$(mktemp -d)
 progs=()
 for f in valid/*.vu; do progs+=("$f|"); done
 for f in targeted/*.vu; do
@@ -16,22 +50,25 @@ progs+=("../examples/binarytrees.vu|12" "../examples/nbody.vu|10000" "../example
         "../examples/render.vu|48 4")
 python3 json/gen.py 100 99 "$work/doc.json"
 progs+=("../examples/json.vu|$work/doc.json 1")
+# SHARD=I/N checks every Nth program from the Ith (the gate runs the suite as N shards side by side);
+# VU_DIFF_JOBS programs at a time (default one per core)
+shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
+jobs=${VU_DIFF_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
+mkdir -p "$work/res"
+i=0
 for entry in "${progs[@]}"; do
-  f=${entry%%|*}; args=${entry#*|}; ref=""; same=1
-  for mode in "" "--debug" "CLANG" "--malloc"; do
-    if [ "$mode" = CLANG ]; then CC=clang $VU build "$f" -o "$work/p" >/dev/null 2>&1 || { same=0; break; }
-    else $VU build "$f" $mode -o "$work/p" >/dev/null 2>&1 || { same=0; break; }; fi
-    out=$(cd "$work" && OMP_NUM_THREADS=3 timeout 60 ./p $args 2>&1 | md5sum)
-    [ -z "$ref" ] && ref=$out
-    [ "$out" = "$ref" ] || same=0
-  done
-  $VU build "$f" --emit-c "$work/c.c" -o "$work/p" >/dev/null 2>&1
-  # -Wno-infinite-recursion: that warning describes the Vu program (a function that can only end
-  # through exit() really never returns), not a mistake in the generated C.
-  w=$(gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
-        -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -O2 -c "$work/c.c" -o /dev/null 2>&1 | grep -c 'warning:')
-  if [ "$w" -gt 0 ]; then warn=$((warn+1)); echo "WARN  $f ($w warnings)"; fi
-  if [ $same -eq 1 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "DIFF  $f"; fi
+  i=$((i+1)); [ $(( (i - 1) % sn + 1 )) -eq "$si" ] || continue
+  printf '%s\0%s\0' "$entry" "$work/res/$i"
+done | xargs -0 -n 2 -P "$jobs" "$self" --one
+pass=0; fail=0; warn=0
+i=0
+for entry in "${progs[@]}"; do
+  i=$((i+1)); [ $(( (i - 1) % sn + 1 )) -eq "$si" ] || continue
+  r=$(cat "$work/res/$i" 2>/dev/null)
+  [ -n "$r" ] || r="DIFF  ${entry%%|*} (the runner itself failed)"
+  echo "$r" | grep -v '^OK'
+  echo "$r" | grep -q '^WARN' && warn=$((warn+1))
+  if echo "$r" | grep -q '^OK'; then pass=$((pass+1)); else fail=$((fail+1)); fi
 done
 rm -rf "$work"
 echo "$pass identical across builds, $fail different, $warn with C warnings"

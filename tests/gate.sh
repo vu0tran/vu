@@ -23,7 +23,9 @@ export VU_CACHE=${VU_CACHE-$HOME/.cache/vu-gate}
 jobs=${GATE_JOBS:-$(nproc)}
 # the gate runs suites side by side already: the suites that would run their own parts side by side
 # (CI uses that) run them one at a time here
-export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-1} VU_FETCH_JOBS=${VU_FETCH_JOBS:-1}
+export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-1} VU_FETCH_JOBS=${VU_FETCH_JOBS:-1} VU_DIFF_JOBS=${VU_DIFF_JOBS:-1}
+# the two longest suites run as this many shards each, so they don't finish long after the rest
+shards=${GATE_SHARDS:-8}
 out=$(mktemp -d); stamp="$out/stamp"; : > "$stamp"
 trap 'rm -rf "$out"' EXIT
 if [ -n "$VU_CACHE" ]; then
@@ -39,20 +41,42 @@ if [ -n "$VU_CACHE" ]; then
 fi
 
 # suite NAME: runs it, keeping its output, exit status and time
+# (NAME@IofN: shard I of N, as SHARD=I/N)
 suite() {
-  local t=$SECONDS
-  ./"$1" > "$out/$1.log" 2>&1
+  local t=$SECONDS name=${1%@*} sh=""
+  [ "$name" != "$1" ] && sh=${1#*@} && sh=${sh/of//}
+  SHARD=$sh ./"$name" > "$out/$1.log" 2>&1
   echo $? > "$out/$1.rc"; echo $((SECONDS - t)) > "$out/$1.t"
 }
 export -f suite; export out
 
 # side by side, longest first (times from a gate on 2 cores)
-together=(run_differential.sh run_targeted.sh run_arm64.sh run_fmt.sh run_loops.sh run_tile.sh run_selfhost.sh run_macos.sh run_json.sh
+sharded=(run_differential.sh run_targeted.sh)
+together=()
+for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
+together+=(run_arm64.sh run_fmt.sh run_loops.sh run_tile.sh run_selfhost.sh run_macos.sh run_json.sh
           run_zlib.sh run_debug.sh run_re.sh run_re_inner.sh run_modules.sh run_tests.sh run_ffi.sh run_crypto.sh run_text.sh run_path.sh
           run_cli_std.sh run_pkg.sh run_cli.sh run_tools.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_split.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_pure.sh)
 # alone: servers and clients over real sockets, threads, memory and timing measurements
 alone=(run_net.sh run_tls.sh run_http.sh run_web.sh run_h2.sh run_ws.sh run_pg.sh run_pg_hostile.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh run_mt.sh run_memory.sh run_speedup.sh run_memo.sh)
 printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
+# a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
+for s in "${sharded[@]}"; do
+  rc=0; t=0; a=0; b=0; c=0
+  for i in $(seq 1 "$shards"); do
+    f="$out/$s@${i}of$shards"
+    grep -a -v -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null
+    last=$(grep -a -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null | tail -1)
+    set -- $(echo "$last" | grep -oE '[0-9]+' | tr '\n' ' ') 0 0 0
+    a=$((a + $1)); b=$((b + $2)); c=$((c + $3))
+    r=$(cat "$f.rc" 2>/dev/null || echo 1); [ "$r" -ne 0 ] && rc=$r
+    [ -z "$last" ] && rc=1
+    x=$(cat "$f.t" 2>/dev/null || echo 0); [ "$x" -gt "$t" ] && t=$x
+  done > "$out/$s.log"
+  if [ $s = run_differential.sh ]; then echo "$a identical across builds, $b different, $c with C warnings" >> "$out/$s.log"
+  else echo "$a passed, $b failed" >> "$out/$s.log"; fi
+  echo $rc > "$out/$s.rc"; echo $t > "$out/$s.t"
+done
 for s in "${alone[@]}"; do suite "$s"; done
 
 fail=0

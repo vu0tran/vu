@@ -3497,7 +3497,10 @@ fn build(var g: G, items: [Node]) -> [Str]:
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
     qi += 1
+    # (an incremental check: only the edited file's functions, and the generic instances they use)
+    if g.only_file >= 0 and not (name in g.fn_inst) and g.fns[name].line >> 24 != g.only_file: continue
     if name in g.fn_inst:
+      g.index_mute = true
       var saved: {Str: Str} = {}
       swap(&saved, &g.tenv)
       let tmpl = g.fn_inst[name].tmpl + ""
@@ -3509,6 +3512,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
       g.note = " (in " + d + ", used on line {lnum(g.inst_line[name])})"
       gen_fn(&g, items, name)
       g.note = ""
+      g.index_mute = false
       swap(&saved, &g.tenv)
     else:
       g.fj_main = true
@@ -3519,6 +3523,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
       if name in g.fj_fns: gen_fjs_fn(&g, items, name)
       if name in g.len_spec: gen_len_fn(&g, items, name)
   g.oc_live = false
+  g.index_mute = true
   g.pre = []
   g.pre_of = {}
   # the tried copies of functions that tried loops call (they may call more)
@@ -3553,6 +3558,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
 fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
+  let rt_at = out.len
   out.push(rt_runtime())
   # (a par for in C built without Vu's pool, -DVU_PAR, as bootstrap.sh builds the compiler's own seed
   # with a plain cc command: its chunks run in order on the calling thread)
@@ -3956,6 +3962,17 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
   twin_drops(&out)
   out.push("")
+  # A program none of whose C hashes (no map, set, SharedMap or memo table, no list search's index: what
+  # reads the per-run hash key) doesn't make that key: getentropy is then an import fewer, which dyld
+  # binds at every launch on macOS (Round 24E). Read from the C itself, everything but the runtime's
+  # own text (whose hashing functions are only reached through these names), so a new kind of table
+  # can't be missed (extern C files, included by name, aren't read: a program with any makes the key).
+  var hashes = g.has_extern
+  for i in 0..out.len:
+    if i != rt_at and not hashes:
+      for pat in ["vu_hash_int", "vu_siphash", "vu_fhash", "vu_lix", "vu_sip_k", "vu_hk"]:
+        if not hashes and out[i].find(pat, 0) >= 0: hashes = true
+  if not hashes: out[rt_at] = "#define VU_NO_SEED 1   /* (nothing hashes: no per-run key to make) */\n" + out[rt_at]
   return out
 
 # ============================================================================ driver
@@ -4549,7 +4566,9 @@ fn norm_path(p: Str) -> Str:
   if body == "": return "."
   return body
 
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int) -> [Node]:
+# bufs: texts read in place of files (vu check --buffer, the language server's unsaved text), by
+# norm_path of the file's path.
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int, bufs: {Str: Str}) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
@@ -4619,7 +4638,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         var mpath = iname + ".vu"
         if d != "": mpath = join_path(d, iname + ".vu")
         var mowner = owners[fi]
-        if not fs.exists(mpath):
+        if not fs.exists(mpath) and not (bufs.len > 0 and norm_path(mpath) in bufs):
           var pi = -1
           if owners[fi] == -1 and iname in main_deps: pi = main_deps[iname]
           if owners[fi] >= 0 and iname in pkgs[owners[fi]].deps: pi = pkgs[owners[fi]].deps[iname]
@@ -4655,9 +4674,12 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
           break
         var msrc = ""
         var rerr = ""
-        match fs.read(mpath):
-          ok(text): msrc = text
-          err(e): rerr = "module '" + iname + "': " + e
+        let bkey = norm_path(mpath)
+        if bufs.len > 0 and bkey in bufs: msrc = bufs[bkey] + ""
+        else:
+          match fs.read(mpath):
+            ok(text): msrc = text
+            err(e): rerr = "module '" + iname + "': " + e
         if rerr != "":
           derr_msg = rerr
           break
@@ -4915,7 +4937,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float, inc: IncOpts) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -4928,7 +4950,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # (VU_PARSE, for tests: "par" parses every wave of modules on the pool, "check" checks quiet parses)
   let pv = os.env("VU_PARSE")
   let pmode = 1 if pv == "par" else (2 if pv == "check" else (3 if pv == "split" else 0))
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode, inc.bufs)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
@@ -4960,6 +4982,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   memo_setup(&g, memo)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
+  var inc_files: [IncFile] = []
+  if inc.focus != "" or inc.state != "": inc_files = inc_begin(fs, os, &g, items, inc)
   # (the C is put together after the rewrite below, only if there is none: Round 18C)
   g.c_later = soa and check_report == "" and g.ety_on
   var clines = build(&g, items)
@@ -5034,6 +5058,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # vu check ends here (fin): the process stops before this function's tree and tables are freed one
   # by one as it returns, which was 2.4% of the compiler checking itself
   if fin:
+    if inc.state != "": inc_save(fs, g, items, inc, &inc_files)
     if fin_write: write(check_report)
     if fin_time:
       let fe = 1000.0 * (os.clock() - t0)
@@ -6148,11 +6173,125 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0, {})
   write(pure_text(items, files, stdd, verbose))
   return 0
 
 # vu check --index: one JSON object per line, for the language server (completion, hover, definition).
+# ---- incremental checks (vu check --state, Round 24H)
+# The language server checks the whole program on every edit. When the last check of the program found
+# no error, and since then only one file (the focus) has changed, and only inside the bodies of its
+# ordinary (non-generic) functions, the other files' functions check as they did: a function is checked
+# against the declarations of what it uses (signatures, types, consts, generic functions' bodies), never
+# against another function's body. Then only the focus's functions are generated (with the generic
+# instances they use); loading, resolving and collecting stay whole, so every error those find is found
+# as before. --state FILE keeps, for the last check that found nothing, every file's path, its package
+# grants, a hash of its text and a hash of its declarations (its text without those bodies).
+type IncOpts:
+  bufs: {Str: Str}   # norm_path of a file -> the text read in its place (--buffer)
+  focus: Str         # --focus: the file edited (the index lists its variables)
+  state: Str         # --state: the state file
+  mode: Str          # what the check reports besides errors ("index", ...): kept in the state
+
+type IncFile:
+  path, caps, text, face: Str
+
+fn inc_text_hash(g: G, fi: Int) -> Str:
+  var caps = ""
+  if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
+  return sha256(g.files[fi].path + "\n" + caps + "\n" + "\n".join(g.files[fi].lines)).hex()
+
+# A hash of file fi's declarations: its lines without the bodies of its ordinary functions. A body is
+# taken from the line of its first statement (after the whole signature) to the line before the next
+# line that starts at column 0 (a top-level item, a comment, or a line inside brackets or a long string
+# there, which only ends the body sooner: more text in the hash, never less).
+fn inc_face(g: G, items: [Node], fi: Int) -> Str:
+  let lines = g.files[fi].lines
+  var skip: [Bool] = []
+  for i in 0..lines.len: skip.push(false)
+  for it in items:
+    if it.line >> 24 != fi or it.k != "fn" or it.names.len > 0 or it.op == "extern" or it.kids.len < 2: continue
+    let body = it.kids[1]
+    if body.kids.len == 0 or body.kids[0].line >> 24 != fi: continue
+    let a = lnum(body.kids[0].line)
+    if a <= lnum(it.line) or a > lines.len: continue
+    var b = a
+    while b < lines.len:
+      let t = lines[b]
+      if t.len > 0 and t[0] != ' ' and t[0] != '\t': break
+      b += 1
+    for l in a - 1..b: skip[l] = true
+  var keep: [Str] = []
+  for i in 0..lines.len:
+    if not skip[i]: keep.push(lines[i] + "")
+  var caps = ""
+  if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
+  return sha256(g.files[fi].path + "\n" + caps + "\n" + "\n".join(keep)).hex()
+
+fn inc_read(fs: Fs, inc: IncOpts, root: Str, var old: [IncFile]) -> Str:
+  let text = fs.read(inc.state) else ""
+  if text == "": return "no state from a check that found nothing"
+  let ls = text.split("\n")
+  if ls.len < 3 or ls[0] != "vu-check-state 1\t" + inc.mode: return "a state from another kind of check"
+  if ls[1] != root: return "a state from another program"
+  for i in 2..ls.len:
+    if ls[i] == "": continue
+    let f = ls[i].split("\t")
+    if f.len != 4: return "a damaged state"
+    old.push(IncFile(f[0] + "", f[1] + "", f[2] + "", f[3] + ""))
+  return ""
+
+# Called after collect: decides whether only the focus's functions are generated (g.only_file), and
+# returns every file's hashes (the declarations' hash only where it's known: from the state, for a file
+# whose text hasn't changed, or computed for the focus).
+fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts) -> [IncFile]:
+  var fo = -1
+  if inc.focus != "":
+    let want = norm_path(inc.focus)
+    for fi in 0..g.files.len:
+      if norm_path(g.files[fi].path) == want: fo = fi
+    if fo >= 0: g.index_file = fo
+  var cur: [IncFile] = []
+  if inc.state == "": return cur
+  var old: [IncFile] = []
+  var why = inc_read(fs, inc, g.files[0].path, &old)
+  var by_path: {Str: Int} = {}
+  for i in 0..old.len: by_path[old[i].path] = i
+  for fi in 0..g.files.len:
+    var caps = ""
+    if fi < g.file_caps.len: caps = g.file_caps[fi] + ""
+    var e = IncFile(g.files[fi].path + "", caps, inc_text_hash(g, fi), "")
+    if e.path in by_path:
+      let o = old[by_path[e.path]]
+      if o.text == e.text and o.caps == e.caps: e.face = o.face + ""
+    if "\t" in e.path or "\n" in e.path or "\t" in caps or "\n" in caps: why = "a file's path or grants hold a tab or a line break"
+    cur.push(e)
+  if why == "" and fo < 0: why = "no focus in the program"
+  if why == "" and old.len != cur.len: why = "the program's files changed"
+  if why == "":
+    for i in 0..cur.len:
+      if why != "": break
+      if cur[i].path != old[i].path or cur[i].caps != old[i].caps: why = "the program's files changed"
+      elif i != fo and cur[i].text != old[i].text: why = cur[i].path + " changed"
+  if why == "":
+    if cur[fo].face == "": cur[fo].face = inc_face(g, items, fo)
+    if cur[fo].face != old[fo].face: why = "the declarations of " + cur[fo].path + " changed"
+  if why == "": g.only_file = fo
+  if os.env("VU_INC_TRACE") == "1":
+    if why == "": eprint("vu: check: incremental (" + cur[fo].path + ")")
+    else: eprint("vu: check: full (" + why + ")")
+  return cur
+
+# The check found nothing: the program as it is now is the next check's base.
+fn inc_save(fs: Fs, g: G, items: [Node], inc: IncOpts, var cur: [IncFile]):
+  if cur.len != g.files.len: return
+  var out: [Str] = ["vu-check-state 1\t" + inc.mode, g.files[0].path + ""]
+  for fi in 0..cur.len:
+    if "\t" in cur[fi].path or "\n" in cur[fi].path or "\t" in cur[fi].caps or "\n" in cur[fi].caps: return
+    if cur[fi].face == "": cur[fi].face = inc_face(g, items, fi)
+    out.push(cur[fi].path + "\t" + cur[fi].caps + "\t" + cur[fi].text + "\t" + cur[fi].face)
+  fs.write(inc.state, "\n".join(out) + "\n") else 0
+
 fn index_text(g: G, items: [Node]) -> Str:
   var out: [Str] = []
   for it in items:
@@ -6177,7 +6316,7 @@ fn index_text(g: G, items: [Node]) -> Str:
       docs.push(doc[di] + "")
       di -= 1
     var mod = ""
-    if fi > 0: mod = stem_of(g.files[fi].path)
+    if fi != g.index_file: mod = stem_of(g.files[fi].path)
     let name = bare_name(it.name)
     var fields: [Str] = []
     if k == "type" and it.name in g.structs:
@@ -6382,7 +6521,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0, {})
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []
@@ -8024,6 +8163,7 @@ fn main(fs: Fs, os: Os):
   var checks = false
   var index = false
   var caps = false
+  var inc = IncOpts({}, "", "", "")
   var path = ""
   var prog_args: [Str] = []
   var pgo_runs: [Str] = []
@@ -8077,6 +8217,24 @@ fn main(fs: Fs, os: Os):
     elif a == "--caps" and cmd == "check":
       caps = true
       i += 1
+    elif (a == "--focus" or a == "--state") and cmd == "check":
+      if i + 1 >= argv.len:
+        eprint("vu: " + a + " needs a value")
+        exit(2)
+      if a == "--focus": inc.focus = argv[i + 1] + ""
+      else: inc.state = argv[i + 1] + ""
+      i += 2
+    elif a == "--buffer" and cmd == "check":
+      # --buffer FILE TEXTFILE: FILE's text is TEXTFILE's (an editor's unsaved text)
+      if i + 2 >= argv.len:
+        eprint("vu: --buffer needs the file and the file holding its text")
+        exit(2)
+      match fs.read(argv[i + 2]):
+        ok(t): inc.bufs[norm_path(argv[i + 1])] = t
+        err(e):
+          eprint("vu: " + e)
+          exit(2)
+      i += 3
     elif a == "--debug" or a == "--release" or a == "--json" or a == "--malloc" or a == "--san" or a == "--san-pool" or a == "--tsan" or a == "--time" or a == "--static" or a == "--wasm" or a == "--profile":
       if a == "--debug": debug = true
       elif a == "--profile": profile = true
@@ -8110,11 +8268,14 @@ fn main(fs: Fs, os: Os):
     eprint("vu: --memo-train makes a profile and --memo-use reads one: give one of them")
     exit(2)
   var src = ""
-  match fs.read(path):
-    ok(text): src = text
-    err(e):
-      fail_early(path, json, 0, e)
-      exit(2)
+  let pkey = norm_path(path)
+  if pkey in inc.bufs: src = inc.bufs[pkey] + ""
+  else:
+    match fs.read(path):
+      ok(text): src = text
+      err(e):
+        fail_early(path, json, 0, e)
+        exit(2)
   var memo = ""
   if memo_instr: memo = "train"
   elif memo_any:
@@ -8163,6 +8324,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
+  inc.mode = report + ""
   # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
   # (nor the parallel forms of loops: checking takes each loop as written, which the forms only copy;
   # a debug build has none either, as it has no parallel recursion: its C compiled quickly matters more)
@@ -8180,7 +8342,7 @@ fn main(fs: Fs, os: Os):
   # (vu check --index, the language server's check on every edit, too: the index is the front end's)
   let plain_check = cmd == "check" and (report == "" or report == "index")
   let lean = plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile)
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", plain_check, lean, os.env("VU_PF") != "0", os, cmd == "check", checks or index or caps, timing, t0)
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", plain_check, lean, os.env("VU_PF") != "0", os, cmd == "check", checks or index or caps, timing, t0, inc)
   let t1 = os.clock()
   # (vu check has ended in compile_source, fin: every error comes from the front end, so stopping
   # there gives the full answer without gcc)
@@ -8391,9 +8553,18 @@ fn main(fs: Fs, os: Os):
   if tsan:
     argl.push("-fsanitize=thread")
     argl.push("-g")
+  # macOS: main's 256 MB stack is the process's own thread's (linked with -Wl,-stack_size below), so
+  # main runs on it and the runtime starts no thread for it (VU_MAIN_LINKED in rt/runtime.c): a hello
+  # world 12.23M -> 11.87M instructions, the imports of pthread_create and its kin gone. Linux sets the
+  # main thread's stack from RLIMIT_STACK, not the binary, and keeps the thread (or one-thread
+  # programs' switch to a stack of their own). Not with CC set (a cross compiler, zig), --lib, --wasm,
+  # or the sanitizers (they keep the tested thread); VU_MAIN_LINK=0 turns it off.
+  let main_link = fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not wasm and not san and not san_pool and not tsan and not static and os.env("VU_MAIN_LINK") != "0"
+  if main_link: argl.push("-DVU_MAIN_LINKED")
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
+  if main_link: argl.push("-Wl,-stack_size,0x10000000")
   # macOS: the C library's functions bound to the libraries that define them, not to libSystem
   # (Round 23C). libSystem only re-exports them, and dyld looks each one up through its re-exported
   # libraries at every launch, about 40,000 instructions an imported function (a C program importing

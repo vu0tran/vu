@@ -509,6 +509,39 @@ if [ "$(uname -s)" = Darwin ] && command -v dyld_info >/dev/null 2>&1; then
   : > "$work/cc.log"; VU_SYSLIBS=1 $VU build "$work/ok.vu" -o "$work/sl2" >/dev/null 2>&1
   ! grep -q -- '-lsystem_c' "$work/cc.log"; check "build (macOS): CC set leaves libSystem's binding alone" $? "cc=$(cat "$work/cc.log")"
 fi
+# macOS: main's 256 MB stack is linked in (-stack_size, Round 24B): no pthread_create for it; CC set,
+# --san and VU_MAIN_LINK=0 keep the thread
+if [ "$(uname -s)" = Darwin ]; then
+  env -u CC $VU build "$work/ok.vu" -o "$work/ms1" >/dev/null 2>&1
+  env -u CC VU_MAIN_LINK=0 $VU build "$work/ok.vu" -o "$work/ms0" >/dev/null 2>&1
+  o1=$("$work/ms1" 2>&1); o0=$("$work/ms0" 2>&1)
+  s1=$(otool -l "$work/ms1" | grep -c 'stacksize 268435456'); s0=$(otool -l "$work/ms0" | grep -c 'stacksize 268435456')
+  p1=$(nm -u "$work/ms1" | grep -c '_pthread_create$'); p0=$(nm -u "$work/ms0" | grep -c '_pthread_create$')
+  [ "$o1" = "42" ] && [ "$o0" = "42" ] && [ "$s1" -eq 1 ] && [ "$s0" -eq 0 ] && [ "$p1" -eq 0 ] && [ "$p0" -eq 1 ]; check "build (macOS): main's stack is linked in, no thread for it; VU_MAIN_LINK=0 keeps the thread" $? "out=[$o1/$o0] stack=[$s1/$s0] create=[$p1/$p0]"
+  : > "$work/cc.log"; $VU build "$work/ok.vu" -o "$work/ms2" >/dev/null 2>&1
+  ! grep -q -- '-stack_size' "$work/cc.log"; check "build (macOS): CC set links no stack size" $? "cc=$(cat "$work/cc.log")"
+fi
+
+# A program on one thread reads VU_PANIC from the environment itself (VU_SOLO, Round 24E): the same
+# answers getenv gave, for the name alone, a longer name, a longer value and an empty one
+printf 'fn main():\n  let xs = [1, 2]\n  print("{xs[arg(1, 5)]}")\n' > "$work/pj.vu"
+$VU build "$work/pj.vu" -o "$work/pj" >/dev/null 2>&1
+e1=$(VU_PANIC=json "$work/pj" 2>&1); r1=$?
+e2=$(env XVU_PANIC=json VU_PANICX=json "$work/pj" 2>&1)
+e3=$(VU_PANIC=jsonx "$work/pj" 2>&1)
+e4=$(VU_PANIC= "$work/pj" 2>&1)
+[ $r1 -eq 101 ] && [ "${e1:0:1}" = "{" ] && [ "${e2:0:6}" = "panic:" ] && [ "${e3:0:6}" = "panic:" ] && [ "${e4:0:6}" = "panic:" ]; check "run: VU_PANIC=json read by a one-thread program as getenv would" $? "rc=$r1 [$e1] [$e2] [$e3] [$e4]"
+# macOS: a one-thread program imports no stdio locks, thread-local, stack bounds or getenv, and one
+# with no map makes no hash key (getentropy); a map brings it back (Round 24E)
+if [ "$(uname -s)" = Darwin ]; then
+  printf 'fn main():\n  var m: {Str: Int} = {}\n  m["k"] = arg(1, 7)\n  print("{m["k"]}")\n' > "$work/hm.vu"
+  env -u CC $VU build "$work/ok.vu" -o "$work/so1" >/dev/null 2>&1
+  env -u CC $VU build "$work/hm.vu" -o "$work/so2" >/dev/null 2>&1
+  o1=$("$work/so1" 2>&1); o2=$("$work/so2" 2>&1)
+  u1=$(nm -u "$work/so1" | grep -cE '^_(flockfile|getenv|getentropy|pthread_self|pthread_get_stacksize_np|pause)$|tlv_bootstrap')
+  g2=$(nm -u "$work/so2" | grep -c '^_getentropy$')
+  [ "$o1" = "42" ] && [ "$o2" = "7" ] && [ "$u1" -eq 0 ] && [ "$g2" -eq 1 ]; check "build (macOS): a one-thread program's imports trimmed; a map makes the hash key" $? "out=[$o1/$o2] imports=[$u1] entropy=[$g2]"
+fi
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
