@@ -15931,3 +15931,63 @@ tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the 
 `detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
 compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
 The gate wasn't run.
+
+## Round 23C: C library functions bound past libSystem on macOS (branch vu-r23c)
+
+**Where a program's fixed cost goes** (macOS 26.6, M-series, `/usr/bin/time -l`, median of 7). A C
+hello (`puts`) costs 10.7M instructions retired; a release-built Vu hello 12.2M; `vjq --version`
+(1.2 MB, exits while parsing its arguments) 17.6M. Taken apart by hand-patching the C:
+
+- A Vu hello's own 1.5M: 0.41M before main (a bigger binary, two constructors, more imports), 0.46M
+  the thread main runs on (its 256 MB stack), 0.12M the stack guard (sigaltstack, two sigactions),
+  0.07M the hash seed (getentropy), the rest printing and exit.
+- vjq's extra 5.75M is all before main: the same binary with `main` returning at once costs 16.9M.
+  Not code size (a C program with 590 KB of code: +0.0M), not page faults (255 both), not
+  dead-stripping, stripping, or the old fixup format (each within 0.1M). It's **imports**: vjq calls
+  148 C library functions, and each is bound at launch through libSystem, which only re-exports the
+  libraries that define them (libsystem_c, _m, _kernel, _pthread, ...): dyld looks each one up
+  through the re-exports, about 40,000 instructions a function. A C program taking the addresses of
+  the same 143 functions: 16.6M instructions to start; bound to the libraries that define them,
+  11.8M. Lazy binding (`-mmacosx-version-min=11`) doesn't help (dyld binds lazy pointers at launch
+  too); `-flat_namespace` is worse than direct (14.7M) and changes what names mean.
+
+**The change** (c5_build.vu): on macOS, without CC set, not `--lib` or the sanitizers, the link adds
+`-L/usr/lib/system -lsystem_c -lsystem_m -lsystem_kernel -lsystem_pthread -lsystem_malloc
+-lsystem_platform -lsystem_info` before `-lm`. The linker binds each function to the first library
+that has it, so the binary names libsystem_c and the others directly; libSystem stays linked (its
+initializer runs as before). The -L is resolved under the SDK root the C compiler passes, so it's
+the SDK the program is built with (this machine has a 15.5 SDK in the command line tools and a
+27.2 one in Xcode: no path is hard-coded). `VU_SYSLIBS=0` turns it off. Linux is unchanged.
+
+**Numbers** (instructions, median of 7, base = origin/vu-faster22's compiler; wall: batches of 60
+runs, best of 5):
+
+| program | before | after |
+|---|---|---|
+| `vjq --version` | 17.87M, 3.16 ms | **12.79M** (-28%), **2.77 ms** (-12%) |
+| `vlint --version` | 18.94M | **13.67M** (-28%) |
+| `vtsc --version` | 17.25M | **12.87M** (-25%) |
+| `vgolint --version` | 16.52M | **12.66M** (-23%) |
+| `vuc --version` | 15.90M | **12.63M** (-21%) |
+| Vu hello | 12.21M, 2.55 ms | **11.60M** (-5%), 2.51 ms (noise) |
+| `vu run hello.vu`, kept (vuc's own start-up; the same kept binary) | 33.4M | **29.5M** (-12%) |
+
+A C hello is 10.7M, so a Vu hello's cost over C drops from 1.5M to 0.9M; most of the rest is the
+256 MB-stack thread (0.46M), not touched here. Page faults +7 to +8 (the extra load commands).
+bench/run.py (base-f22b vs r23c, 3 runs): vuc_check -0.58%, vtsc -0.08%, vlint1 -0.28%, vjq
+-0.66%, bt -0.19%, json -0.10%, every output identical (vgolint's input folder, scratchpad/perf/xtools,
+was gone: not run).
+
+**Risk.** A binary now names the library each function was in when it was linked. If a later macOS
+moved a function to another of these libraries without leaving it where it was, a binary built
+before the upgrade would stop at launch (dyld: symbol not found) until rebuilt. Not seen; the
+libraries chosen are the long-standing homes of what Vu's runtime calls. A binary already needs the
+macOS it was built on or later (the default deployment target).
+
+**Checks.** run_quick panic exit par signal spawn atexit: 320/320. tests/run_cli.sh with two new
+macOS checks (a build binds libsystem_c and runs; VU_SYSLIBS=0 binds only libSystem; CC set adds
+nothing): 80 passed, 1 failed, the same `build --static` failure as before (macOS has no static
+libc). tests/run_mt.sh: 120 passed, 1 failed (754_http_ssrf: its `CC=clang --tsan` build finds no
+OpenSSL headers, since CC set skips Homebrew's paths; neither CC builds nor TSan builds use the new
+flags). tests/run_ffi.py: 28 passed, 32 failed, every failure AddressSanitizer's "detect_leaks is not
+supported on this platform" (sanitizer builds, unchanged). The gate wasn't run.

@@ -473,6 +473,17 @@ if command -v clang >/dev/null 2>&1; then
   out=$(env -u CC PATH="$work/p1:/usr/bin:/bin" VU_RUN_CACHE=off $VU run "$work/ok.vu" 2>&1)
   [ "$out" = "42" ]; check "run: a folder named clang on PATH isn't taken for clang" $? "out=[$out]"
 fi
+# macOS: a program's C library functions are bound to the libraries that define them (libsystem_c...),
+# not looked up through libSystem at every launch (Round 23C); VU_SYSLIBS=0 and CC keep libSystem
+if [ "$(uname -s)" = Darwin ] && command -v dyld_info >/dev/null 2>&1; then
+  env -u CC $VU build "$work/ok.vu" -o "$work/sl1" >/dev/null 2>&1
+  env -u CC VU_SYSLIBS=0 $VU build "$work/ok.vu" -o "$work/sl0" >/dev/null 2>&1
+  o1=$("$work/sl1" 2>&1); o0=$("$work/sl0" 2>&1)
+  d1=$(dyld_info -fixups "$work/sl1" | grep -c 'bind  libsystem_c/'); d0=$(dyld_info -fixups "$work/sl0" | grep -c 'bind  libsystem_')
+  [ "$o1" = "42" ] && [ "$o0" = "42" ] && [ "$d1" -gt 0 ] && [ "$d0" -eq 0 ]; check "build (macOS): C library functions bound to their own libraries; VU_SYSLIBS=0 binds libSystem" $? "out=[$o1/$o0] binds=[$d1/$d0]"
+  : > "$work/cc.log"; $VU build "$work/ok.vu" -o "$work/sl2" >/dev/null 2>&1
+  ! grep -q -- '-lsystem_c' "$work/cc.log"; check "build (macOS): CC set leaves libSystem's binding alone" $? "cc=$(cat "$work/cc.log")"
+fi
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
