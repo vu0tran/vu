@@ -485,6 +485,11 @@ type G:
   reports: [RepLoop] = []
   # vu check --index (the language server): the main file's variables as they're declared
   index_on: Bool = false
+  # vu check --state (an incremental check, Round 24H): the only file whose functions are generated
+  # (-1: every file); --focus: the file whose variables the index lists (0: the main file)
+  only_file: Int = -1
+  index_file: Int = 0
+  index_mute: Bool = false   # generating a generic instance, or a copy after the functions: not indexed
   index: [IndexEntry] = []
   # generic interfaces (interface Store[T]): the template, which template each function name belongs
   # to, and the instances made (Store__G3_Int...). An instance's functions are in ifns as "INST::name".
@@ -2095,7 +2100,7 @@ fn declare(var g: G, v: Int):
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
+  if g.index_on and not g.index_mute and name != "_" and g.vars[v].line >> 24 == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
