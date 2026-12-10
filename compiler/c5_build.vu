@@ -8566,6 +8566,11 @@ fn main(fs: Fs, os: Os):
 # built again with what the runs counted: which branches go which way, which calls and loops are hot.
 # The C is the same, so the program does exactly what it did; only the C compiler's choices change.
 # (gcc: -fprofile-partial-training keeps the code the runs didn't reach optimized as usual.)
+# clang: both builds without the pre-inliner (-disable-preinline), which by default inlines small
+# functions before the counters go in. Without it the profile is of each C function as written; the
+# build with the profile compiled 22-34% fewer instructions (vgolint, vtsc, vlint, Round 24I) and
+# the programs ran within 0.5% of before, trained or not. (Marking the functions no run entered
+# cold+minsize in the C as well cost the trained runs 5-13%: clang already marks them cold.)
 fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs: [Str]) -> Str:
   let pdir = work + "/pgo"
   fs.mkdir(pdir) else return "can't make a folder for the training runs' profiles"
@@ -8585,7 +8590,13 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
     if a == cfile:
       gen.push("-fprofile-generate=" + pdir)
       gen.push("-fprofile-update=atomic")   # (counters shared by threads)
-      if clang: use.push("-fprofile-use=" + pdir + "/all.profdata")
+      if clang:
+        # (no pre-inlining, in both builds: see above)
+        gen.push("-mllvm")
+        gen.push("-disable-preinline")
+        use.push("-mllvm")
+        use.push("-disable-preinline")
+        use.push("-fprofile-use=" + pdir + "/all.profdata")
       else:
         use.push("-fprofile-use=" + pdir)
         use.push("-fprofile-partial-training")

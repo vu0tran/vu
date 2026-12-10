@@ -2054,7 +2054,9 @@ vu build file.vu [-o out]   # optimized native binary
 vu build --lib file.vu      # a shared library of its export fn functions, and a C header
   --profile  report where the CPU time went, at exit (also for run)
   --pgo ARGS profile-guided: build with counters, run with ARGS (repeatable; through sh, in this
-             folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata)
+             folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata;
+             clang: no pre-inlining in either build, so code no run entered is compiled cold and the
+             final build is 22-34% less clang work; measured off the trained path: within 0.5%)
   --memo-train ARGS  adaptive memoization (repeatable, like --pgo): built with every function that
              could be cached counted, run with ARGS, built again with a cache for the functions whose
              repeated calls cost clearly more than looking them up (see Adaptive memoization)

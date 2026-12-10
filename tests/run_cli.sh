@@ -355,6 +355,13 @@ printf 'fn main():\n  var t = 0\n  for i in 0..arg(1, 10) * 1000:\n    if i %% 3
   && grep -q -- '-fprofile-generate=' "$work/cc.log" && grep -q -- '-fprofile-use=' "$work/cc.log" && grep -q -- '-O3' "$work/cc.log" \
   && [ "$(ls "$work/pgo")" = "$(printf 'p\np.vu\ntrained.txt')" ]
 check "build --pgo: two training runs, then a binary built with their profile (and nothing left behind)" $? "rc=$rc out=[$out] trained=[$(cat "$work/pgo/trained.txt" 2>/dev/null)] files=[$(ls "$work/pgo" | tr '\n' ' ')] cc=$(cat "$work/cc.log")"
+# (clang: both builds without the pre-inliner; code the training never entered still runs right)
+printf 'fn fib(n: Int) -> Int:\n  return n if n < 2 else fib(n - 1) + fib(n - 2)\n\nfn rare(n: Int) -> Str:\n  var xs: [Int] = []\n  for i in 0..n: xs.push(fib(i %% 20) * (i + 1))\n  var s = ""\n  var t = 0\n  for x in xs:\n    t += x\n    if x %% 5 == 0: s += "{x %% 97},"\n  return "{t} {s.len} {s[0..12]}"\n\nfn main():\n  if arg(1, 0) == 1: print(rare(arg(2, 10)))\n  else:\n    var c = 0\n    for i in 0..arg(2, 10): c += i * i %% 13\n    print("{c}")\n' > "$work/pgo/u.vu"
+: > "$work/cc.log"; out=$(cd "$work/pgo" && $VU build u.vu -o u --pgo "0 1000" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$("$work/pgo/u" 0 1000)" = 6005 ] && [ "$("$work/pgo/u" 1 500)" = "70700250 559 0,15,30,49,2" ] \
+  && { ! $real_cc --version 2>/dev/null | grep -q clang || [ "$(grep -c -- '-disable-preinline' "$work/cc.log")" = 2 ]; }
+check "build --pgo: a function the training never entered gives the same result (clang: no pre-inlining in either build)" $? "rc=$rc out=[$out] u=[$("$work/pgo/u" 1 500 2>&1)] cc=$(cat "$work/cc.log")"
+rm -f "$work/pgo/u" "$work/pgo/u.vu"
 out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo "5; exit 127" 2>&1); rc=$?
 [ $rc -eq 3 ] && [ "$out" = 'vu: the training run --pgo "5; exit 127" failed (exit status 127)' ] && [ ! -e "$work/pgo/q" ]; check "build --pgo: a training run that fails stops the build" $? "rc=$rc out=[$out]"
 start=$(date +%s); out=$(cd "$work/pgo" && VU_PGO_TIMEOUT=2 $VU build p.vu -o q --pgo "5; sleep 31" 2>&1); rc=$?; took=$(( $(date +%s) - start ))

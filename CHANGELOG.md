@@ -16247,3 +16247,55 @@ under the 15% this round looked for. Of a one-shot run, about 12.3 M is any Vu p
 vjq's larger binary before main (Round 23C found why: functions bound through libSystem), and the whole
 compile and run of a small filter about 2.6 M, of which the builtins and `$ENV` are 1.7 M. Building the
 builtins once per process would help `--run-tests` (1.5 M of each test's 1.55 M compile) but not one-shot use.
+
+## Round 24I: `--pgo` builds without clang's pre-inliner (branch vu-r24i)
+
+Round 24G found 30-65% of release clang time in functions the bench workloads never run, and that
+marking them `cold,minsize` in the C cut clang time 16-33%. `vu build --pgo` already runs training, so
+this round tried that there. What it found instead: with clang, both `--pgo` builds now pass
+`-mllvm -disable-preinline`. By default clang inlines small functions before it puts the counters in
+(the "pre-inliner"); without it, each C function is profiled as written, every function the training
+never entered gets an exact zero entry count (clang then marks it `cold` itself), and the final build
+does far less work. gcc's builds are unchanged.
+
+Measured (macOS arm64, Apple clang 21, a machine other sessions loaded: clang instructions with
+`-fintegrated-cc1`, the kept C and profile of each program's `--pgo` build compiled again; run times are
+instructions, median of 3 alternated runs, `bench/run.py`, every md5 the same). Training: each program's
+bench workload (vgolint on xtools `-j 1`, vtsc on gx, vlint on `vtests probes` with one thread).
+
+| final (profile-use) build | today | no pre-inliner | plain release, no profile |
+|---|---|---|---|
+| vgolint | 652.2 G, 77.7 s user | **509.8 G (-21.8%)**, 66.5 s | 506.2 G |
+| vtsc | 730.4 G, 93.3 s | **479.8 G (-34.3%)**, 63.8 s | 588.0 G |
+| vlint | 1376.0 G, 166.8 s | **950.5 G (-30.9%)**, 123.9 s | 1239.8 G |
+
+(The counted build gets cheaper too: vgolint 84-93 s -> 73.5 s user end to end, the final one 76-81 ->
+59.6 s, same output.) Objects 17-18% smaller (vlint 26.1 -> 21.6 MB). So today's `--pgo` final build
+cost 11-28% more clang than a plain release build; now it costs about the same or less.
+
+Run time, today -> no pre-inliner: vgolint 8.388 -> 8.367 G (-0.24%), vtsc 4.782 -> 4.807 G (**+0.52%**;
+a second build with the same flags 4.828 G, so about +0.5-1%), vlint1 1.912 -> 1.916 G (+0.23%), and
+off the trained path, vlint `--type-aware vtests` (7% of its calls in functions vlint1 never runs)
+4.260 -> 4.253 G (-0.17%). vtsc is just past the 0.3% this round allowed; it's kept for a third less
+clang time.
+
+What was measured and not taken:
+- **`cold,minsize` on the never-entered functions' definitions (the 24G idea).** With the pre-inliner
+  on, a function given `cold` in the C is no longer pre-inlined where the training build inlined it,
+  so its callers' control flow no longer matches the profile: vtsc had 541 functions with "hash
+  mismatch" (their profile dropped), the trained run +10.5% instructions, vgolint +7.6%. Without the
+  pre-inliner there were no mismatches (the zero sets are exact: the same with
+  `-pgo-instrument-entry`) and the attribute still cut clang a further 2.9% (vtsc), 4.4% (vgolint),
+  8.5% (vlint), but the trained runs got slower: vtsc +10.5%, vgolint +4.9-5.3%, vlint1 +3.3%;
+  vlint type-aware +1.4%. Not taken; why the attribute costs hot code I didn't pin down.
+- clang's own `-mllvm -pgo-cold-func-opt=minsize` (with the pre-inliner): vgolint -1.6% clang;
+  `=optnone`: -16.8% (vtsc -23.6%, vlint -36.6%), trained run +0.33% (vgolint), off-path not measured;
+  removing the pre-inliner gives most of that without optnone's risk off the trained path.
+- A first try trained vgolint and vlint with VU_THREADS=1 while their bench runs use threads: every
+  `par` body's threaded copy counted zero and became cold (vgolint +7.6% with the attribute). A
+  training run should run the program as it will be run.
+
+Tests: run_cli.sh's `--pgo` checks pass, plus a new one: a program trained on one path gives the right
+result on a path the training never entered (a recursive function, a list, string building), and with
+clang both builds carry `-disable-preinline`. run_cli.sh: 82 passed, 1 failed (`build --static`: macOS has no static linking; Round 23C's notes report the same failure). The compiler's own `--pgo` build
+(release.sh, `VU_PGO=1`) wasn't measured.
