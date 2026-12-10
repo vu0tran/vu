@@ -8394,6 +8394,20 @@ fn main(fs: Fs, os: Os):
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
+  # macOS: the C library's functions bound to the libraries that define them, not to libSystem
+  # (Round 23C). libSystem only re-exports them, and dyld looks each one up through its re-exported
+  # libraries at every launch, about 40,000 instructions an imported function (a C program importing
+  # 143: 16.6M instructions to start, 11.8M bound directly). vjq --version 17.6M -> 12.7M, a hello
+  # world 12.2M -> 11.7M. The -L is under the SDK's root (the -syslibroot the C compiler passes),
+  # the SDK the program is built with, which says where each function is. Before -lm (libSystem):
+  # the linker binds a function to the first library that has it. libSystem stays linked (its
+  # initializer runs as before). Not with CC set (a cross compiler, zig), --lib, or the sanitizers
+  # (their runtimes intercept the C library). Only with VU_SYSLIBS=1: the libraries under libSystem
+  # are Apple's implementation detail, and a binary bound to them could fail to start on a macOS that
+  # moved a function elsewhere, so binaries for other machines (released tools) keep libSystem.
+  if fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not san and not san_pool and not tsan and os.env("VU_SYSLIBS") == "1":
+    argl.push("-L/usr/lib/system")
+    for l in ["system_c", "system_m", "system_kernel", "system_pthread", "system_malloc", "system_platform", "system_info"]: argl.push("-l" + l)
   argl.push("-lm")
   if "ssl" in links:
     for f in openssl_flags(fs, os): argl.push(f)
