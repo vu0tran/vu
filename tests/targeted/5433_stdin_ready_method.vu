@@ -1,0 +1,9 @@
+# attack: a struct method named stdin_ready is still the struct's
+# expect: output 7
+type S:
+  n: Int
+fn stdin_ready(s: S) -> Int:
+  return s.n
+fn main():
+  let s = S(7)
+  print("{s.stdin_ready()}")

@@ -1,0 +1,4 @@
+# attack: os.stdin_ready(wait) takes seconds as a Float, not a Str
+# expect: reject expected Float, found Str
+fn main(os: Os):
+  print("{os.stdin_ready("1")}")

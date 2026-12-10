@@ -76,6 +76,15 @@ fn os_call(var g: G, e: Node, handled: Bool) -> CT:
   if name == "clock" or name == "time":
     if n > 0: err(g, e.line, "os." + name + "() takes no arguments")
     return CT("vu_os_" + name + "(" + code + ")", "Float")
+  if name == "stdin_ready":
+    # os.stdin_ready(wait = 0.0): whether input is waiting (or has ended), within wait seconds
+    if n > 1: err(g, e.line, "os.stdin_ready(wait) takes at most one argument, the seconds to wait")
+    var wc = "0.0"
+    if n == 1:
+      let w = value(&g, e.kids[1].kids[0], "Float")
+      if w.ty != "Float": err(g, e.line, "os.stdin_ready(wait) takes a Float (seconds), not " + tn(w.ty))
+      wc = w.code
+    return CT("vu_os_stdin_ready(" + code + ", " + wc + ")", "Bool")
   if name == "signals":
     if n > 0: err(g, e.line, "os.signals() takes no arguments")
     g.uses_tasks = true
