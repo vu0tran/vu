@@ -16238,3 +16238,12 @@ summary kept from the outer walk could be stale.
 
 **Nothing kept**: at most about 2.5% on emit and 2% on check with no overhead, and the measured overhead of
 the exact scheme is larger than that.
+
+## Round 23A: vjq's one-shot startup (measured, not changed)
+
+A vjq with no builtins and no `$ENV` at all (a ceiling for parsing builtins lazily) starts in 8.4% fewer
+instructions than vjq today (`vjq '.a' tiny.json`: 20.29 M → 18.58 M; wall 3.89 → 3.53 ms median of 300),
+under the 15% this round looked for. Of a one-shot run, about 12.3 M is any Vu process on this Mac, 5.3 M
+vjq's larger binary before main (Round 23C found why: functions bound through libSystem), and the whole
+compile and run of a small filter about 2.6 M, of which the builtins and `$ENV` are 1.7 M. Building the
+builtins once per process would help `--run-tests` (1.5 M of each test's 1.55 M compile) but not one-shot use.
