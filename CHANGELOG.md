@@ -15931,3 +15931,40 @@ tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the 
 `detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
 compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
 The gate wasn't run.
+
+## Round 23B: Int-key map lookups and inserts (branch vu-r23b, measured, nothing changed)
+
+A fast round on vtsc's Int-key maps (base 0824023d, origin/vu-faster22). Measured first, on vtsc's C
+built by hand with the release flags (`VU_SPLIT=off --emit-c`, then the same clang command), counters
+in the map templates' instances, and Instruments' Time Profiler (8 runs, 3,264 samples, folded symbols
+mapped back with `nm`).
+
+- **Where the time is.** Map code is about 9% of the samples: the hashed find 3.7%, inserts 2.3%,
+  rebuilding tables (`vu_mrehash`) about 2%. In instructions it's less: 7.0 M hashed lookups (4.7 M of
+  them `{Int: Int}`) and 1.65 M inserts against 5.1-5.6 G instructions, at about 40 instructions for a
+  hit in the first group.
+- **The probes are already short.** 82% of hashed lookups end in their first group of 8 control
+  bytes, 1.5% of tag matches are false, 70% of hits are in the key's own bucket. Keys are node ids
+  (under 2^16: 30%), ids under 2^32 (20%), and `(s << 32) | t` pairs (31%, rel.vu's relation cache):
+  not dense, so the hash and the probe sequence matter, and the one-multiplication hash is already
+  cheap (the multiply, a rotate and the tag).
+- **Table sizes.** The biggest are the relation cache (2^16-2^18 buckets of 16 bytes) and
+  `{Int: {Int: Int}}` scopes (2^16 buckets of 152 bytes, the inner map's header in the bucket, at
+  3/8 load: 10 MB); 1.3 M lookups find an empty map (`nidx` 0) and pay a call for it.
+
+Tried by hand on the emitted C (median of 9 alternated runs, the same md5 3280f65b):
+
+| variant | instructions | cycles |
+|---|---|---|
+| the key's own bucket read before the group (both loads at once, so a hit there waits on one miss, not two) | -0.24% | **+2.05%** (+1.76% in 7 more runs) |
+| an empty map's lookup answered inline, the value's place returned by the out-of-line find, the hash's constant loaded with the per-run key | -0.30% | +0.09% |
+| the hash's constant loaded with the per-run key alone | +0.10% | +0.04% |
+
+Counted, not built: 850,000 inserts come right after a missed lookup of the same key in the same map
+(742,000 of them `{Int: Int}`, mostly rel.vu's `get(key, -1)` then `rel_cache[key] = 1`); skipping the
+second probe saves about 20 instructions each, about 0.3% of vtsc, and the lines are warm by then. A
+SoA layout or a smaller bucket changes nothing for the hits (the key and value share a line already).
+
+So nothing here reaches the round's 1.5% on vtsc: the probe is short and what costs cycles is the
+first touch of a big table's lines, which reading more at once made worse. Not measured: vgolint (its
+Int-key maps are the same templates; the round stopped on vtsc's numbers).
