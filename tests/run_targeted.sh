@@ -90,17 +90,20 @@ if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
 # afterwards, so the others' load doesn't count in their timings. The report keeps the files' order.
 jobs=${VU_TARGETED_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 res=$(mktemp -d); mkdir -p "$res/targeted"
+# SHARD=I/N runs every Nth test from the Ith (the gate runs the suite as N shards side by side)
+shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
+mine() { [ "$sn" = 1 ] || [ $(( $(printf '%s' "$1" | cksum | cut -d' ' -f1) % sn + 1 )) -eq "$si" ]; }
 for f in targeted/${ONLY:-*}.vu; do   # ONLY=5[12]*_iface* runs some
-  [ -f "$f" ] || continue
+  [ -f "$f" ] && mine "$f" || continue
   if sed -n 2p "$f" | grep -q '^# expect: compile '; then continue; fi
   printf '%s\n' "$f"
 done | xargs -P "$jobs" -I{} sh "$self" --one {} "$res/{}.out"
 for f in targeted/${ONLY:-*}.vu; do
-  [ -f "$f" ] || continue
+  [ -f "$f" ] && mine "$f" || continue
   if sed -n 2p "$f" | grep -q '^# expect: compile '; then one "$f" > "$res/$f.out"; fi
 done
 for f in targeted/${ONLY:-*}.vu; do
-  [ -f "$f" ] || continue
+  [ -f "$f" ] && mine "$f" || continue
   if [ -s "$res/$f.out" ]; then cat "$res/$f.out"
   else printf 'FAIL  %s\n      attack: \n      result: NO RESULT (the runner itself failed)\n' "$f"; fi
 done > "$res/all"
