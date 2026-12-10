@@ -1,6 +1,12 @@
 #!/bin/sh
 # The Vu compiler (compiler/vuc). The first run builds it from compiler/vuc_seed.c with the C compiler.
 #   ./vu run FILE.vu   ./vu check FILE.vu   ./vu build FILE.vu -o OUT   (./vu with no arguments: help)
-here="$(cd "$(dirname "$0")" && pwd)"
+# (its folder from $0 without a subshell and dirname when $0 names one: 3-4 ms of a kept vu run;
+# made absolute with $PWD, which the shell checked against the current folder when it started)
+case "$0" in
+  /*) here="${0%/*}" ;;
+  */*) here="$PWD/${0%/*}" ;;
+  *) here="$(cd "$(dirname "$0")" && pwd)" ;;
+esac
 [ -x "$here/compiler/vuc" ] || "$here/compiler/bootstrap.sh" || exit 1
 exec "$here/compiler/vuc" "$@"

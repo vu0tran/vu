@@ -55,13 +55,14 @@ fn count_names_f(e: Node, want: {Str: Bool}, fw: {Str: Bool}, var counts: {Str: 
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
 # the value's last use (fld_last_use) is then read by no other mention. Not inside a closure or a task,
 # which may take the whole value.
-fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
+fn fp_ok(g: G, st: Node, counts: {Str: Int}) -> {Str: Bool}:
   var paths: {Str: [Str]} = {}
   var bad: {Str: Bool} = {}
-  # (only the names mentioned more than once can be in the answer: the walk follows just those)
+  # (only the names mentioned more than once can be in the answer, and only those fp_may keeps are
+  # ever asked about: the walk follows just those; the answer for one name doesn't depend on the others)
   var multi: {Str: Int} = {}
   for nm, c in counts:
-    if c > 1: multi[nm] = c
+    if c > 1 and fp_may(g, nm): multi[nm] = c
   fp_walk(st, multi, &paths, &bad)
   var ok: {Str: Bool} = {}
   for nm, ps in paths:
@@ -74,6 +75,20 @@ fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
       a += 1
     if good: ok[nm] = true
   return ok
+
+# Whether fpok may be asked about name: only for an owned local struct whose Str field moves out
+# (fld_last_use, fld_rest_last). A name in scope now names the same variable for the whole statement
+# (declare refuses a second one, except over a const), so a parameter, binding, capture or view, or a
+# local of a type with no fields, is never asked about. Names not in scope yet ($ names of hoisted
+# tries, or declared inside the statement) and consts are kept.
+fn fp_may(g: G, name: Str) -> Bool:
+  let v = lookup(g, name)
+  if v < 0: return true
+  let k = g.vars[v].kind
+  if k == "const": return true
+  if k != "local": return false
+  let t = g.vars[v].ty
+  return not (t == "Int" or t == "Str" or t == "Bool" or t == "Float" or t == "Byte" or t.startswith("[") or t.startswith("{{"))
 
 # whether field path x is p or a path under it (p.a, p.a.b)
 fn path_under(x: Str, p: Str) -> Bool:
@@ -853,9 +868,10 @@ fn stmts(var g: G, b: Node) -> Bool:
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
     var multi = false
-    for _, c in counts:
-      if c > 1: multi = true
-    if multi and not g.lean: g.rest[g.rest.len - 1].fpok = fp_ok(st, counts)
+    if not g.lean:
+      for nm, c in counts:
+        if c > 1 and not multi and fp_may(g, nm): multi = true
+    if multi: g.rest[g.rest.len - 1].fpok = fp_ok(g, st, counts)
     elif g.rest[g.rest.len - 1].fpok.len > 0: g.rest[g.rest.len - 1].fpok = {}
     g.rest[g.rest.len - 1].cur = counts
     # VU_AT records the line for panic backtraces (quick builds only; nothing in optimized builds).
@@ -2774,7 +2790,9 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
     let lo = value(&g, e.kids[1], "Int")
     let hi = value(&g, e.kids[2], "Int")
     if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
-    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)});")
+    let hc = lt_hi(&g, e, b.code, hi.code)
+    let lc = lt_lo(&g, e, lo.code, hi.code)
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)});")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -3148,7 +3166,9 @@ fn s_assign(var g: G, n: Node) -> Bool:
       pure_index(&g, rhs.kids[2])
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(n.line)})", "~void")
+      let hc = lt_hi(&g, rhs, b.code, hi.code)
+      let lc = lt_lo(&g, rhs, lo.code, hi.code)
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       return false
     if append_fused(&g, n, p.code): return false
@@ -3181,7 +3201,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
   var fname = ""
   if p.ty == "Int": fname = int_op(op)
   elif p.ty == "Byte": fname = byte_op(op)
-  if fname != "" and p.ty == "Int" and n.id in g.plain_idx and (op == "+" or op == "-"):
+  if fname != "" and p.ty == "Int" and (n.id in g.plain_idx or g.lt_ids.get(n.id, 0) == 2) and (op == "+" or op == "-"):
     # an accumulator the loop around it checked once (see vaccum)
     let sv = n32_wrap(&g, p, "*" + pp + " " + op + " " + tv, n.line)
     emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = " + sv + "; }}")

@@ -1,0 +1,16 @@
+# attack: nested loops on different lists: the inner list indexed by the outer counter, and the outer by the inner one
+# expect: panic index 2 out of bounds for a list of length 2
+fn main():
+  let a = [10, 20, 30, 40]
+  let b = [1, 2]
+  var i = 0
+  var t = 0
+  while i < a.len:
+    var j = 0
+    while j < b.len:
+      t += a[j] + b[j]
+      j += 1
+    t += a[i]
+    t += b[i]
+    i += 1
+  print("{t}")

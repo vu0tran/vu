@@ -1,0 +1,51 @@
+# attack: a function with three [Int]s at every width (one 2^20 long, narrow from the start) whose element stores, reads and widenings are all inlined: stores that widen a list in the middle of loops that read the others, a reversal in place, rotations, and a list given to a var parameter that widens it, read back after every change
+# expect: output 1048576 -3 70000 5000000000 | 128 -32769 | 10 9 8 7 6 5 4 3 2 1 0 | 1 2 3 4 0 | 2147483648 1048576 | -132 425005949742
+fn widen_at(var xs: [Int], i: Int, v: Int):
+  xs[i] = v
+
+fn main():
+  let n = 1 << 20
+  var out = ""
+  var big = [0] * n
+  var small = [0] * 11
+  var mid = [1] * n
+  for i in 0..11:
+    small[i] = i
+  # widen big step by step while small is read
+  big[0] = small[10] - 13
+  big[1] = 70000
+  big[2] = 5000000000
+  out = out + "{big.len} {big[0]} {big[1]} {big[2]} | "
+  # mid widened by stores inside a loop that reads big
+  var acc = 0
+  for i in 0..256:
+    mid[i] = i
+    acc += big[i % 3]
+  mid[3] = -32769
+  out = out + "{mid[128]} {mid[3]} | "
+  # reverse small in place (fannkuch's flip)
+  var lo = 0
+  var hi = small.len - 1
+  while lo < hi:
+    let t = small[lo]
+    small[lo] = small[hi]
+    small[hi] = t
+    lo += 1
+    hi -= 1
+  var s = ""
+  for x in small:
+    s = s + "{x} "
+  out = out + s
+  # rotate the first five left by one
+  var r = [0, 1, 2, 3, 4]
+  let first = r[0]
+  for i in 0..4:
+    r[i] = r[i + 1]
+  r[4] = first
+  out = out + "| {r[0]} {r[1]} {r[2]} {r[3]} {r[4]} | "
+  widen_at(&big, 5, 2147483648)
+  out = out + "{big[5]} {big.len} | "
+  var t2 = 0
+  for i in 0..256:
+    t2 += mid[i]
+  print(out + "{t2} {acc}")

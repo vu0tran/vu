@@ -1,0 +1,14 @@
+# attack: after the guard, a call given &p moves p.pos past the end (and one given &p.src shortens it): the slice checks stay
+# expect: panic slice 0..9 out of bounds for a string of length 6
+type P:
+  src: Str
+  pos: Int
+
+fn bump(var p: P):
+  p.pos += 6
+
+fn main():
+  var p = P("abcdef", 3)
+  if p.pos >= p.src.len: return
+  bump(&p)
+  print(p.src[0..p.pos])

@@ -1,0 +1,12 @@
+# attack: a closure that names the string: no facts for that loop (reads past the end still stop)
+# expect: panic index 3 out of bounds for a string of length 3
+fn main():
+  let s = "abc"
+  var i = 0
+  var t = 0
+  while i < s.len:
+    let f = fn(k: Int) => k + s.len
+    t += int(s[i]) + f(1)
+    i += 1
+    t += int(s[i])
+  print("{t}")

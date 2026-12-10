@@ -1,0 +1,90 @@
+# attack: scanners whose reads the loop's test proves (width with escape sequences, a word splitter with a conjunct test, a quoting loop with slices, list writes): same results
+# expect: output 5 3 0 the|quick|brown|fox "a\"b\\c\"" 4/3/11/7 1/2/10/3 3,4,8,9,14,23,25,31
+fn is_sgr(s: Str, i: Int) -> Int:
+  if i + 1 < s.len and s[i + 1] == '[':
+    var j = i + 2
+    while j < s.len and s[j] != 'm': j += 1
+    if j < s.len: return j + 1
+  return 0
+
+fn width(s: Str) -> Int:
+  var n = 0
+  var i = 0
+  while i < s.len:
+    if s[i] == 27:
+      let e = is_sgr(s, i)
+      if e > 0:
+        i = e
+        continue
+    if (s[i] & 0xC0) != 0x80: n += 1
+    i += 1
+  return n
+
+fn words(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    while i < s.len and s[i] == ' ': i += 1
+    let st = i
+    while i < s.len and s[i] != ' ': i += 1
+    if i > st: out.push(s[st..i])
+  return out
+
+fn quote(s: Str) -> Str:
+  var out = "\""
+  var start = 0
+  for i in 0..s.len:
+    let c = s[i]
+    if c == '"' or c == '\\':
+      out += s[start..i]
+      out += "\\"
+      out += s[i..i + 1]
+      start = i + 1
+  out += s[start..s.len]
+  return out + "\""
+
+fn classify(s: Str) -> Str:
+  var a = 0
+  var d = 0
+  var o = 0
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c >= 'a' and c <= 'z': a += 1
+    elif c >= '0' and c <= '9':
+      d += 1
+      if s[i] == '9':
+        i += 1
+        continue
+    else:
+      o += 1
+      if c == '!': break
+    match s[i]:
+      'q': o += 10
+      _: o += 0
+    i += 1
+  return "{a}/{d}/{o}/{i}"
+
+fn prefix_sums(var xs: [Int]):
+  var i = 1
+  while i < xs.len:
+    xs[i] += xs[i - 1]
+    xs[i] = xs[i] * 1
+    i += 1
+
+fn main():
+  let esc = str([27])
+  var parts: [Str] = []
+  parts.push("{width("ab" + esc + "[31mcd" + esc + "[0mé")}")
+  parts.push("{width(esc + "[" + "x")}")
+  parts.push("{width("")}")
+  parts.push("|".join(words("  the quick  brown fox ")))
+  parts.push(quote("a\"b\\c\""))
+  parts.push(classify("ab12q9x!zz"))
+  parts.push(classify("99q"))
+  var xs = [3, 1, 4, 1, 5, 9, 2, 6]
+  prefix_sums(&xs)
+  var ys: [Str] = []
+  for x in xs: ys.push("{x}")
+  parts.push(",".join(ys))
+  print(" ".join(parts))

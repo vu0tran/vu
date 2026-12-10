@@ -639,6 +639,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       g.nn_len = nn_lens(node.kids[1], g.nn)
       if pi >= 0 and g.pre_check and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field:
         if not same_bmap(g.nn, g.pre[pi].nn) or not same_smap(g.nn_len, g.pre[pi].nn_len): panic("vuc: pre_scan's nn wrong for " + name)
+    # (what each while and range loop's own test proves about its index: lt_facts in c3_expr.vu)
+    if not g.lean: g.lt_ids = lt_facts(g, node.kids[1], params)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -672,6 +674,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.known = {}
   g.nn = {}
   g.nn_len = {}
+  g.lt_ids = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)
@@ -4556,15 +4559,16 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   if pmode == 2:
     # (VU_PARSE=check: the main file's quiet parse, thrown away; if it found an error, the parse in
     # order reports it, and the process stops before the panic)
-    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true)
+    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true, pmode)
     if q.dead:
       let qt = lex(ctx, src, 0, 0)
       var qp = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), qt, 0, 0, 0, plain)
       let qi = parse_program(&qp)
       panic("vuc: a quiet parse of " + ctx.path + " found an error the parse in order didn't ({qi.len} items)")
-  let toks = lex(ctx, src, 0, 0)
+  var heads: [[Tok]] = []
+  let toks = lex_parts(ctx, src, 0, false, split_part(pmode), pmode == 3, &heads)
   var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
-  items.push(parse_program(&p0))
+  items.push(parse_split(&p0, &heads, pmode == 3))
   var ndef = p0.ndef
   var named: {Int: Bool} = {}
   np_note(p0, &named, &self_free)
@@ -4831,32 +4835,37 @@ fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode
     nl += count_lines(srcs[j])
   if pmode == 2:
     for j in 0..paths.len:
-      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
-      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
       if q.dead: panic("vuc: a quiet parse of " + paths[j] + " found an error the parse in order didn't")
     return res
   if pmode == 0 and (paths.len < 2 or nl < PARSE_PAR_MIN):
-    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
     return res
   par for j in 0..paths.len:
-    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
+    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode)
   for j in 0..paths.len:
     if res[j].dead:
-      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
       panic("vuc: the parse in order of " + paths[j] + " found no error where the quiet one did")
   return res
 
 fn count_lines(s: Str) -> Int:
   return s.count("\n")
 
-fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool) -> ModParse:
+# (the lines a part of a split file has at least: lex_parts; VU_PARSE=split splits at every fn)
+fn split_part(pmode: Int) -> Int:
+  return 1 if pmode == 3 else SPLIT_PART
+
+fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool, pmode: Int) -> ModParse:
   let mctx = Ctx(path + "", split_lines(src), json)
-  let mtoks = lex_q(mctx, src, 0, k << 24, quiet)
+  var heads: [[Tok]] = []
+  let mtoks = lex_parts(mctx, src, k << 24, quiet, split_part(pmode), pmode == 3, &heads)
   if mtoks.len == 0: return ModParse([], 0, [], [], [], true)
   # node ids must be unique across files: the caches are keyed by them
   var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
   pm.quiet = quiet
-  var r = ModParse(parse_program(&pm), pm.ndef, [], [], [])
+  var r = ModParse(parse_split(&pm, &heads, pmode == 3), pm.ndef, [], [], [])
   r.dead = pm.dead
   swap(&r.named_fns, &pm.named_fns)
   swap(&r.self_free, &pm.self_free)
@@ -4918,7 +4927,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   var self_free: {Int: Bool} = {}
   # (VU_PARSE, for tests: "par" parses every wave of modules on the pool, "check" checks quiet parses)
   let pv = os.env("VU_PARSE")
-  let pmode = 1 if pv == "par" else (2 if pv == "check" else 0)
+  let pmode = 1 if pv == "par" else (2 if pv == "check" else (3 if pv == "split" else 0))
   var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
@@ -6443,6 +6452,20 @@ fn fail_early(path: Str, json: Bool, line: Int, msg: Str):
   elif line > 0: eprint(path + ":{line}: error: " + msg)
   else: eprint("vu: " + msg)
 
+# Whether a program named NAME is in a folder of $PATH (an empty entry is the current folder), as
+# `command -v` finds it, without starting a shell (that was 4-5 ms of a kept `vu run`'s 22). Any
+# entry that isn't a folder counts (it can't tell an executable file). No PATH: the shell's default.
+fn on_path(fs: Fs, os: Os, name: Str) -> Bool:
+  let path = os.env("PATH")
+  if path == "": return (os.output(["sh", "-c", "command -v \"$0\"", name]) else "").strip() != ""
+  for d in path.split(":"):
+    var p = name + ""
+    if d != "": p = d + "/" + name
+    if fs.exists(p):
+      match fs.list(p):
+        ok(xs): continue
+        err(e): return true
+  return false
 
 # The CPU a -march=native build is made for, for the keys of kept binaries and objects: a binary
 # made on one machine can stop with "illegal instruction" on another (a cloud VM moved to a newer
@@ -8151,7 +8174,7 @@ fn main(fs: Fs, os: Os):
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
     # gcc (bench/rebuild). (Not for par loops, whose OpenMP clang may lack, or the sanitizers.)
     if quick and not uses_par and not san and not san_pool and not tsan and not wasm and not lib:
-      if nesting(csrc) < 200 and (os.output(["sh", "-c", "command -v clang"]) else "").strip() != "": cc = "clang"
+      if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
   var argl = [cc, "-std=gnu11", "-fwrapv", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", "-w"]
   # clang stops at 256 nested brackets, which a long chain of operators passes (a + b + ... in
   # 20,000 terms: tests/selfhost/r22_13); macOS's cc is clang. (Past a few thousand, clang's parser
@@ -8229,6 +8252,21 @@ fn main(fs: Fs, os: Os):
     if is_clang and x86_host(os):
       argl.push("-mllvm")
       argl.push("-force-ordered-reductions")
+    # clang's ConstraintElimination pass is off for big programs (Round 22O; those a quick build splits:
+    # 6,000 lines of C past the header): 6-7% of their optimized build's clang time, and what it proved
+    # in Vu's C (a loop's index in range, a slice's ends) the compiler now proves itself (lt_facts in
+    # c3_expr.vu), so none of them ran slower without it. Small programs keep it: their builds are short,
+    # and the json example ran 0.1-0.25% slower without it (its quote loop laid out differently, no
+    # check left). The option is clang's since version 13 (gcc has no -mllvm). VU_CE=1 keeps the pass
+    # in every program, VU_CE=0 turns it off in every program.
+    if is_clang and os.env("VU_CE") != "1":
+      var big = split or os.env("VU_CE") == "0"
+      if not big:
+        let pat = csrc.find("\n/* vu-parts */\n", 0)
+        big = pat >= 0 and csrc[pat..csrc.len].count("\n") >= 6000
+      if big:
+        argl.push("-mllvm")
+        argl.push("-enable-constraint-elimination=false")
     # VU_MARCH picks the CPU to optimize for (default native); empty for a cross compiler (CC=aarch64-linux-gnu-gcc)
     var march = "native"
     if os.env("VU_MARCH") != "" or os.env("CC").endswith("-gcc"): march = os.env("VU_MARCH")

@@ -1,0 +1,26 @@
+# attack: range loops up to s.len with interpolation, slices ending at the counter, and a loop the parallel forms may copy: same results
+# expect: output "\u0001x\"y\\z\u001f" a98.ab99.abc100. ""
+fn quote(s: Str) -> Str:
+  var out = "\""
+  var start = 0
+  for i in 0..s.len:
+    let c = s[i]
+    if c == '"' or c == '\\' or c < 32:
+      out += s[start..i]
+      if c == '"': out += "\\\""
+      elif c == '\\': out += "\\\\"
+      else: out += "\\u{int(c):04x}"
+      start = i + 1
+  out += s[start..s.len]
+  return out + "\""
+
+fn heads(s: Str) -> Str:
+  var out = ""
+  for i in 1..s.len:
+    out += s[0..i]
+    out += "{s[i]}."
+  return out
+
+fn main():
+  let t = str([1]) + "x\"y\\z" + str([31])
+  print(quote(t) + " " + heads("abcd") + " " + quote(""))

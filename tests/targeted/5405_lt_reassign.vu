@@ -1,0 +1,12 @@
+# attack: the string reassigned (shorter) in the body before s[i]
+# expect: panic index 2 out of bounds for a string of length 2
+fn main():
+  var s = "abcdef"
+  var i = 0
+  var t = 0
+  while i < s.len:
+    t += int(s[i])
+    if i == 2: s = "xy"
+    t += int(s[i])
+    i += 1
+  print("{t}")

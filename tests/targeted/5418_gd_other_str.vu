@@ -1,0 +1,16 @@
+# attack: a guard on one string's length and a slice of another, and a guard on a field of another struct: the slice checks stay
+# expect: panic slice 0..3 out of bounds for a string of length 2
+type P:
+  src: Str
+  pos: Int
+
+fn main():
+  let s = "ab"
+  let t = "hello"
+  let p = P("abcdef", 4)
+  let q = P("xy", 0)
+  var i = 3
+  if p.pos >= p.src.len: return
+  print(q.src[0..q.pos])
+  if i >= t.len: return
+  print(s[0..i])

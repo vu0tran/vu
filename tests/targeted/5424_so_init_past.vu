@@ -1,0 +1,10 @@
+# attack: a slice start that begins past the range's start: the slice check stays
+# expect: panic slice 3..0 out of bounds for a string of length 4
+fn main():
+  let s = "abcd"
+  var out = ""
+  var start = 3
+  for i in 0..s.len:
+    out += s[start..i]
+    start = i + 1
+  print(out)

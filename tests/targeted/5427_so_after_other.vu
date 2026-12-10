@@ -1,0 +1,13 @@
+# attack: the loop runs over one string and the tail slice takes another, shorter one: the slice check stays
+# expect: panic slice 7..3 out of bounds for a string of length 3
+fn main():
+  let t = "abcdef,"
+  let s = "xyz"
+  var out = ""
+  var start = 0
+  for i in 0..t.len:
+    if t[i] == ',':
+      out += t[start..i]
+      start = i + 1
+  out += s[start..s.len]
+  print(out)

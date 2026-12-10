@@ -1,0 +1,11 @@
+# attack: a slice start that trails the counter, but set to i + 2 (so it can pass i): the slice check stays
+# expect: panic slice 3..2 out of bounds for a string of length 5
+fn main():
+  let s = "a,,bc"
+  var out = ""
+  var start = 0
+  for i in 0..s.len:
+    if s[i] == ',':
+      out += s[start..i]
+      start = i + 2
+  print(out)

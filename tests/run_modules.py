@@ -166,6 +166,65 @@ wave_case("a resolution error before a later file's import error", "m2.vu:604: e
 wave_case("an import error before a later file's resolution error", "m2.vu:1: error: module 'm1' has no 'nothere'",
           [('m2', 0, 'from m1 import nothere'), ('m4', 604, '  return m1.f2(y)')])
 
+# Big files lexed and parsed in parts on the pool (Round 22P: lex_parts, parse_split): a file of 4,800
+# lines is cut before the lines starting with "fn " at lines 1501 and 3001 (parts of 1,500 lines at
+# least). Errors at and around the cuts: the one reported is the lexer's and parser's in order. Each case
+# checked as built, split at every fn and checked against the parse in order (VU_PARSE=split), with
+# every wave on the pool (VU_PARSE=par) and on one thread (VU_THREADS=1).
+def big_lines(n=800, add=1):
+    ls = []
+    for i in range(1, n + 1):
+        ls += [f'fn f{i}(x: Int) -> Int:', f'  var y = x * {i}', '  if y > 1000: y = y % 997', f'  return y + {add}', '']
+    ls += ['fn total() -> Int:', '  var t = 0'] + [f'  t += f{i}({i})' for i in range(1, n + 1)] + ['  return t']
+    return ls
+
+def big_total(n=800, add=1):
+    return sum((i * i % 997 if i * i > 1000 else i * i) + add for i in range(1, n + 1))
+
+def split_case(title, want, edits=None, mods=None):
+    d = os.path.join(work, f'split{len(os.listdir(work))}')
+    os.makedirs(d)
+    files = {'big': big_lines()}
+    for m in (mods or []): files[m] = big_lines(800, 2)
+    files['big'] = [f'import {m}' for m in (mods or [])] + files['big']
+    files['big'] += ['', 'fn main():', '  print("{total()' + ''.join(f' + {m}.total()' for m in (mods or [])) + '}")']
+    for (m, line, text) in (edits or []):
+        files[m][line - 1] = text
+    for m, ls in files.items():
+        with open(os.path.join(d, m + '.vu'), 'w') as f:
+            f.write('\n'.join(ls) + '\n')
+    outs = []
+    for env in [{}, {'VU_PARSE': 'split'}, {'VU_PARSE': 'par'}, {'VU_THREADS': '1'}]:
+        outs.append(run(VU + (['run', 'big.vu'] if want is None else ['check', 'big.vu']), cwd=d, env=env))
+    if want is None:
+        expect = big_total() + sum(big_total(800, 2) for m in (mods or []))
+        check(title, all(o == (0, f'{expect}\n', '') for o in outs), str(outs)[:500])
+    else:
+        check(title, all(o == outs[0] for o in outs) and outs[0][0] == 1 and want in outs[0][2], str(outs)[:500])
+
+split_case('a big file in parts: the program runs as in order', None)
+split_case('a big file and two big modules in parts: the program runs as in order', None, mods=['m1', 'm2'])
+split_case('a parse error on the last line before a cut', "big.vu:1499: error: expected an expression, found end of line",
+           [('big', 1499, '  return y +')])
+split_case('parse errors on a cut line and in a later part: the first reported', "big.vu:1501: error: expected ')', found '->'",
+           [('big', 1501, 'fn f301(x: Int -> Int:'), ('big', 3004, '  return y +')])
+split_case('a bracket open over a cut: the parts are lexed again in order', "big.vu:1501: error: expected '(', found 'f301'",
+           [('big', 1499, '  return max(y,')])
+split_case('a bracket open over a cut, closed after it', "big.vu:1501: error: expected '(', found 'f301'",
+           [('big', 1499, '  return y + (1 +'), ('big', 1502, '  )')])
+split_case('a lexer error in a later part before a parse error in an earlier one', "big.vu:3002: error: indent with spaces, not tabs",
+           [('big', 1499, '  return y +'), ('big', 3002, '\tvar y = x')])
+split_case('top-level code just before a cut', "big.vu:1500: error: expected 'fn', 'type', 'const', 'interface', 'impl', 'import', 'extern' or 'export fn' at top level",
+           [('big', 1500, 'print(1)')])
+split_case('a parse error in a big module in parts before one in a later module', "m1.vu:3004: error: expected an expression, found end of line",
+           [('m1', 3004, '  return y +'), ('m2', 4, '  return y +')], mods=['m1', 'm2'])
+split_case('a tuple type error in a later part after a parse error in an earlier one', "big.vu:1499: error: expected an expression, found end of line",
+           [('big', 1499, '  return y +'), ('big', 3002, '  var y: (Int,) = x')])
+split_case("a tuple type error in a later module after a parse error in a big module's last part", "m1.vu:3004: error: expected an expression, found end of line",
+           [('m1', 3004, '  return y +'), ('m2', 2, '  var y: (Int,) = x')], mods=['m1', 'm2'])
+split_case('an unclosed """ string before a cut', 'big.vu:1498: error: this """ string isn\'t closed',
+           [('big', 1498, '  let s = """')])
+
 # The module limit: the file index lives in the top bits of a 32-bit location, so 127 modules at most.
 for n, ok in [(127, True), (128, False)]:
     big = os.path.join(work, f'many{n}')

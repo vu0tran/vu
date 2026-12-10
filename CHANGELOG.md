@@ -15030,6 +15030,28 @@ help from the language: a list that starts as a frozen shared prefix and grows p
 either part, pushes to the private one), so a frozen base Prog could be extended by every worker
 without copying. Details in golint/NOTES.md.
 
+## Round 22B: pipelines' chunks without the push loop's fallback over 2^32 passes (measured, not done)
+
+21F's suggested next step: refuse (or run in order) pipelines over 2^32 passes so that the chunks'
+fused push loop (`for i in clo..chi: q.push(f(i))`, room made once) could drop its second copy, the
+plain loop with `vu_push` kept for over 2^32 passes. Measured first by hand: every release build's C
+(through a CC wrapper) with that test made `if (1)` in each pipeline chunk function, so clang drops
+the fallback, then __text compared with vu-faster21's (builds are deterministic: a rebuild matched it
+byte for byte). The wrapper changed 20 chunk loops in vknip, 18 in vlint and 7 each in vgolint and vtsc:
+
+| program | __text before | without the fallback | change |
+|---|---|---|---|
+| vknip | 8,795,136 | 8,787,232 | -0.09% |
+| vgolint | 6,244,284 | 6,236,348 | -0.13% |
+| vtsc | 7,750,424 | 7,748,888 | -0.02% |
+| vlint | 14,693,828 | 14,688,068 | -0.04% |
+
+The fallback is small because clang doesn't inline the callee into it a second time: it is a call and
+a `vu_push` (vgolint's largest saving is 956 bytes, `printer.intersperse_comments`'s chunk; vknip's
+5,324 bytes, `extract.ffind`'s). Far under the 2% that would pay for a run-time check and a new
+behavior at the boundary, so nothing was changed in the compiler. Cold build time wasn't measured (the
+size change bounds it). What makes a pipeline big is the callee inlined into its chunk once, which
+this can't remove.
 ## Round 21F: pipelines compiled once more, and vjq's split parts (tried, not kept)
 
 Branch vu-r21f (3cea95e1) made each pipeline a single loop that falls back to the call in order inside
@@ -15136,3 +15158,776 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22H: Node's field order and size (branch vu-r22h, measured, nothing changed)
+
+Round 22F put most of the `e.k == "..."` samples on the first touch of a node. Measured here by
+hand-editing the `struct T_Node` of the compiler's own release C (r22c source, Apple clang 21,
+`-O3 -mcpu=native -DVU_PAR`), the compiler then emitting `bench/inputs/vuc_frozen.vu`
+(`VU_THREADS=1 CC=true`), alternated runs, medians; the emitted C identical in every variant.
+Node is 256 bytes: seven Strs and two lists of 24, four Ints, five Bools; `k` at 0, `kids` at 200.
+
+| variant (release emit, 9 runs) | instructions | cycles |
+|---|---|---|
+| as it is | 4.051 G | 1.698 G |
+| k, line, id, kids in the first 64 bytes | 4.052 G | 1.680 G (-1.0%) |
+| k, kids, id, line first, then name, the Ints and Bools, rarer Strs last | 4.056 G | 1.722 G (+1.4%) |
+
+`vu check` (7 runs) and a debug emit (5 runs) of the same file: both orders within -0.2% to +1.6%
+cycles of the current one. List storage comes from the size-class pools, 16-byte aligned, so a node
+starts anywhere in a cache line and spans four or five lines whatever the order: the order moves
+cycles by about 1%, both ways, under the 2% this round asked for.
+
+Size (7 runs each): 64 bytes of padding (320) cost +4.8% instructions and +8% cycles, 256 bytes
+(512) +8.5% and +23%; `line` and `prec` as Int32 (248 bytes, no field removed) +4% cycles with
+instructions unchanged, as Round 22F's 264 was. So size matters, but only a cut to a multiple of 64
+could pay: 192 bytes needs about three Str or list fields out of Node (name2, ret and names are set
+together on functions and parallel loops, so they can't share storage), which is a side table read
+at hundreds of sites in the compiler, and node copies would have to keep it in step. Not attempted;
+the +64-byte slope suggests at most about 5% instructions and 8% cycles for it.
+
+## Round 22C: the field-path walk only for names it can be asked about (branch vu-r22c)
+
+A fast round on the compiler's own work in release emit (`CC=true VU_THREADS=1 vuc build --release
+P --emit-c`). Profiles (xctrace Time Profiler on the r21 compiler emitting vuc_frozen.vu, folded
+symbols resolved with `nm`; and `vu build --profile` of the compiler, 6 runs) are flat: Str-key map
+operations about 12.6% of samples together, spread over dozens of callers; about ten whole-tree walks
+of 1-2% each (`jz_any`, `fr_from_json`, `len_literals`, `pure_walk`, `ph_calls`, `oc_refs`,
+`thr_walk`: each about 530 K calls, one per node); `count_names` 3.8%. Potentials measured on the
+emitted C by running one analysis twice (instructions, median of 3): `fp_ok` +2.8%, `pf_count` (probe
+fusion's per-statement counts) +2.1%, `ety_put` +0.5%, `jz_any` +0.2%.
+
+**Changed** (c4_stmt.vu): `stmts` runs `fp_ok` for every statement that mentions some name more than
+once, and `fp_ok` walks the whole statement (nested blocks included, which their own `stmts` walk
+again) to find which of those names are mentioned each time as a different field path. Its answer
+(`Rest.fpok`) is only read by `fld_last_use` and `fld_rest_last`, for an owned local struct whose Str
+field moves out. Now a name is followed only when `fp_may` says it can be asked about: not when it
+names a parameter, binding, capture, view or loop variable, or a local Int, Str, Bool, Float, Byte,
+list or map. A name in scope names the same variable for the whole statement (`declare` refuses a
+second one, except over a const), the variables' kind and type never change after `new_var`, and the
+answer for one name doesn't depend on the others in the walk; names not in scope yet (hoisted `$`
+names, names declared inside the statement) and consts are still followed. With no name left, the
+walk is skipped. In the compiler's own source most repeated names are parameters (`g`, `n`, `e`).
+
+| release emit, `VU_THREADS=1`, median of 3 | before | after | |
+|---|---|---|---|
+| ts/vtsc.vu | 13.796 G | 13.430 G | -2.6% |
+| ts/vlint.vu | 14.286 G | 13.967 G | -2.2% |
+| golint/main.vu | 5.882 G | 5.809 G | -1.2% |
+| compiler/vuc.vu (r21) | 4.189 G | 4.090 G | -2.4% |
+| bench/inputs/vuc_frozen.vu | 4.011 G | 3.937 G | -1.9% |
+
+Before and after are the r21 and the new vuc.vu built by the same compiler (VU_PARMAP=off,
+VU_MEMO=off, as build.sh does). With default threads, vuc_frozen.vu: about 4.07 G -> 3.97 G (3 runs;
+wall time too noisy on a shared machine to show it). `vu check` and debug builds are unchanged
+(`fp_ok` doesn't run in lean mode): vuc_frozen check 1.423 -> 1.424 G, debug emit within 0.3% on all
+four.
+
+Identical output: the release C and the stderr of all 1,894 tests/targeted programs (the ones that are
+refused included), the 59 tests/modules programs, examples/*.vu, and vtsc, vlint, golint/main.vu and
+vuc.vu, byte for byte, old compiler against new. **Attack round:** 5220_fpok_kinds (Str fields of
+struct locals moved at their last use in statements that also mention parameters twice, a local
+shadowing a const, a match binding, a closure's capture, a loop variable, an `own` argument);
+try.sh clean; its C equals the old compiler's. Found nothing. run_quick on fld_, str_move,
+last_use, field_move, fpok, move_: 32 passed.
+
+Not done: `pf_count` (+2.1% when doubled) walks every statement for probe-fusion pairs whether or not
+the block has any; a cheap test for "no `in` or index by a name below" needs a per-node summary that
+the in-place statement rewrites (hoisted tries) would have to keep current.
+## Round 22A: two threads panicking at once flushed stdout together (branch vu-r22a)
+
+ThreadSanitizer on Linux CI reported a race in `vu_oflush` (called from `vu_fail` on two threads)
+in 1711 and 5181, 7 or 8 runs of 12, before round 21 too. Two causes, both in `rt/runtime.c`:
+
+- Every panic flushed print's buffer first, before `vu_report` decided whether this thread reports
+  at all. A par loop's chunk (parallel recursion's workers included) then jumps out and runs again in
+  order on the loop's thread, which flushes anyway, and a second thread panicking while another
+  reports waits forever in `vu_report_lock`. Now `vu_fail` and `vu_panic` flush in `vu_fail_flush`:
+  nothing in a chunk, otherwise after `vu_report_lock` (as `exit` already did), so only the thread
+  that reports flushes. A library's panic (it jumps back to its caller) still flushes, without the
+  lock. `vu_uncaught` takes the lock before flushing too.
+- stdout's lock around the buffer (`flockfile`) is glibc's own lock, which ThreadSanitizer doesn't
+  intercept on Linux, so the buffer's accesses looked unsynchronized to it. In TSan builds only,
+  `VU_OLOCK`/`VU_OUNLOCK` also tell TSan of an acquire and a release on `stdout`.
+
+Reproduced on macOS (whose TSan does see `flockfile`, so 1711 and 5181 were clean here: 0 of 20
+each) by patching the emitted C's `VU_OLOCK` into an inline-assembly spinlock TSan can't see, as
+glibc's: 1711 with 4 threads reported the race in 14 of 20 runs (two pool threads in `vu_fail`,
+the CI report's stacks); with the panic path's change alone 0 of 20 (1711 and 5181, 2, 4 and 8
+threads), and with the annotation alone 0 of 20. New test 5183 (eight tasks, each with a line in the
+buffer, all panic at once; a `spawn` test, so CI runs it under TSan): under the simulated glibc lock
+it reports races in 18 to 20 of 20 runs, from tasks printing at once (a report Linux CI would have
+made for any concurrent prints from tasks), and none with the annotation; on macOS's TSan 0 of 45.
+
+Output of a panicking program unchanged (the first panic's message, then what was printed before it:
+1711, 5181, 5183 checked). print's hot path is the same C outside TSan builds: vjq 0.8128G -> 0.8127G
+instructions, json 2.3211G -> 2.3182G (3 runs, outputs identical).
+## Round 22E: vlint's module record cache written without a rename when a package has no file (branch vu-r22e)
+
+A profile of the bench's vlint1 (`vlint --threads=1 vtests probes`, the bench's cache folder empty
+on every run; 12 Time Profiler runs, 2,300 samples) put half the samples in the kernel: opening
+2,611 files, listing 1,202 folders, and `lmod.save_cache` (5.3% of the samples) writing 69 package
+files of module records. On this machine those calls are dear in instructions retired (which counts
+the kernel's): measured with C loops, open+close of a file 118 K instructions, a folder listed
+(opendir, readdir, closedir) 223 K, a stat 12 K, a file created 560 K, a 2 KB write 160 K, a rename
+680 K. The opens and listings are each made once (every linted file is read once, `take_text`), and
+the user-space rest is flat (the scanner's `next` about 7% of samples, its table reads already
+without checks in the machine code), so the one call that could go was the rename: `save_cache`
+wrote each package's file to a temporary name and renamed it, 1.4 M instructions a file.
+
+Now a package whose file the run didn't find (`load_pkgc` read no lines) is written in place with
+`O_CREAT|O_EXCL` (`lcache.write_new`, glue `vl_write_new` in lcache_glue.c; a failed write removes
+the file). If the file exists by then (another vlint wrote it) the old way is taken: a temporary
+file and a rename. A reader of a part-written file (a concurrent vlint, or one after a crash) sees
+whole lines and misses on the cut one: `load_pkgc` skips a line without a tab, and a cut stat or
+JSON never matches or parses, so the file is re-parsed, and the next save rewrites the package's
+file whole.
+
+**Numbers** (bench/run.py, instructions retired, median of 5 for vlint1 and 3 for the others; md5
+of the output the same):
+
+| workload | base-r21 | 22E | change |
+|---|---|---|---|
+| vlint1 (6e01feca) | 2.0809 G | 2.0277 G | -2.56% |
+| vlint, all threads | 2.1642 G | 2.1093 G | -2.54% |
+| vlint --type-aware, 1 thread | 4.3670 G | 4.3613 G | -0.13% (noise) |
+
+Only vlint changed (the compiler and runtime didn't), so the other programs weren't rebuilt. A run
+with the cache already written writes nothing, before and after: the gain is a first run's (or one
+after vlint is rebuilt, whose cache folder is new).
+
+**Checks.** The cache files written are byte for byte the base's (diff of the modrec folders), and a
+second run on them prints the same. A package file cut in the middle of a line and another left
+empty: the output is the same and both files are rewritten as before (the empty one through the
+rename). Five rounds of two vlint processes (one thread and all threads) on one empty cache folder at
+once, then a third run: the same output from all three, 69 files the same as a lone run's, no
+temporary files left. run_quick (fs_, ffi): 10 passed. Not measured on Linux, where a rename is
+cheap; the write saved there is one rename a package.
+## Round 22K: a narrow list's element stores always inlined (branch vu-r22k)
+
+The question: which benchmark is furthest from the same algorithm in plain C, and why. Each of the
+seven examples against a C version (bench/*.c, and a scratch nbody.c), all with Vu's release flags
+(`-O3 -fno-stack-protector -mcpu=native -fwrapv -fno-math-errno -fno-trapping-math
+-ffp-contract=off`), Apple clang 21, one thread, macOS M1 Max, instructions retired:
+
+| program | Vu | C | Vu / C |
+|---|---|---|---|
+| binarytrees 18 | 2.83 G | 28.6 G (malloc per node) | 0.10 |
+| fannkuch 10 | 1.336 G | 1.157 G (bench/fk.c: 32-bit ints on the stack) | 1.15 |
+| nbody 5,000,000 | 0.874 G | 1.527 G | 0.57 |
+| nsieve 11 | 0.643 G | 0.647 G | 0.99 |
+| spectralnorm 2000 | 1.216 G | 1.229 G | 0.99 |
+| mandelbrot 4000 | 3.250 G | 3.660 G | 0.89 |
+| render 128 16 | 1.348 G | 1.306 G | 1.03 |
+
+fannkuch was the gap. Against the same C with 64-bit ints in malloc'd arrays and 64-bit indexes
+(what Vu's `[Int]` is), fannkuch 11 took 16.34 G against 13.41 G (+22%), 2.11 s against 2.02 s user.
+Its flip loop's machine code was the C's (8 instructions a swap, the bounds check hoisted); the
+difference was around it. Hand-patched C measured each part: the overflow checks 0.73 G, the
+bounds checks left 1.41 G (both required), and the rest came from the lists living in memory:
+`main` has a copy of its loop for each width of its three narrow `[Int]`s (15 copies), and in the
+copies that never run clang left `vu_nset_u` out of line: 83 calls taking `&v_perm1`, `&v_count`.
+One call taking a list's address keeps that list's header in memory in the whole function, so the
+hot copy reloaded lengths and buffers from the stack after every store and every `memmove`.
+`VU_NL_OUT` (which passes a copy of the header to out-of-line calls) was there to prevent exactly
+this, and its comment assumed the fast paths were always inlined; `vu_nget`, `vu_nset_u`,
+`vu_nset`, `vu_vf_nget`, `vu_npop`, `vu_nl_settle`, `vu_nrep` and `vu_nl_free` were only `inline`.
+
+The change (`compiler/rt/runtime.c`): those are `always_inline` now. Inlining every store also
+inlined `vu_nset_u`'s general way (two switches on the width) into the 390 `vu_nsetk_u` sites of
+the copies, which doubled clang's time on fannkuch's C (1.39 -> 2.91 s, measured on the emitted C)
+for no speed. That way (taken only once a list widened in a loop's copy that guessed its width) is
+now `vu_nset_slow`, out of line on a copy of the header: 1.80 s, the same speed.
+
+Measured (median of 5, alternated, machine shared with another agent's builds):
+
+| | before | after | C, 64-bit (scratch) | C, bench/fk.c |
+|---|---|---|---|---|
+| fannkuch 11, instructions | 16.344 G | 15.096 G (-7.6%) | 13.405 G | 14.677 G |
+| fannkuch 11, user time | 2.11 s | 2.04 s (-3.3%) | 2.02 s | 2.10 s |
+| `vu build --release examples/fannkuch.vu`, user | 2.12 s | 2.42 s | | |
+
+So fannkuch now runs within 1% of the 64-bit C's time (and faster than bench/fk.c's 32-bit one);
+the instructions left over it are the overflow and bounds checks, which the language requires.
+bench/run.py against base-r21 (3 runs; 5 for the examples): fannkuch 10 -8.0%, json -0.5%,
+binarytrees -0.14%, vuc_check, vtsc, vlint1, vgolint, vjq, vknip, nbody, nsieve, spectral, render
+within +-0.10%; mandel +0.18% once, then -0.00% (7 runs: its machine code is unchanged). Every
+output's md5 is the same. vgolint's release build: 90-91 s user against 92-98 s before (noise,
+not a gain). gcc 14 builds fannkuch and the narrow-list tests (1380, 2062, 5290) with the same output.
+
+Attack rounds:
+- Round 1 (5290-5293): three narrow `[Int]`s at every width in one function, widened by stores in
+  loops that read the others, a reversal and a rotation in place, a `var` parameter that widens one;
+  a store past the end of a 1-byte list with a value that would widen it (the bounds panic, on the
+  store's line, nothing written); reads at -1 in a loop of reversals; a pop past empty. Found
+  nothing (try.sh each: ASan/UBSan/LSan the same, no C warnings; panic lines checked by hand).
+- Round 2 (5294, after `vu_nset_slow`): a loop's copy that guessed 1 byte, its list widened to 2, 4
+  and 8 bytes in the loop, the out-of-line store reached at each (52 `vu_nsetk` sites in its C), a
+  second list read and stored in the same loop. Found nothing.
+- `tests/run_quick.sh 529 nl_ narrow oob pop list_ widen`: 100 passed.
+
+Not checked: Linux and gcc's speed (the gain is from clang's inlining choices on macOS; gcc 14 was
+only checked for output), and the full gate (left to the coordinator).
+
+## Round 22F: comparing one Str with many literals (branch vu-r22f, measured, nothing changed)
+
+Round 22D's profile of the compiler emitting C (release, `VU_THREADS=1 CC=true vuc build
+vuc_frozen.vu --release`, 4.37-4.42 G instructions) put 14.6% of samples in the inlined
+`vu_str_eq_lit`, mostly `e.k == "..."` on node kinds. Measured on the compiler's own C (Apple clang 21,
+`-O3 -mcpu=native -DVU_PAR`), before changing the compiler:
+
+- **Counts.** A counting build: 116.0 M literal compares per run, 83.2 M of them stopping at the length
+  test and 32.8 M reaching the bytes. Spread over 4,847 call sites; the busiest site has 0.98 M. By
+  function: `pf_count` 6.6%, `tkind` 6.2%, `nn_walk` 4.5%, `fp_walk` 4.0%, `ef_decls` 3.3%; almost all
+  on `(*v_e).f_k` of a Node parameter.
+- **clang already dispatches chains.** In `pf_count` (8 compares on `e.k`, not an elif chain: ifs with
+  calls between) and `tkind` (a chain of returns on a Str parameter), the machine code loads the length
+  once, branches on it (`cmp x8, #3/#4/#5/#6`), loads the bytes once and tests each literal with a
+  `cmp`+`ccmp` pair on two words. A switch on the length emitted by vuc would give the same code. The
+  inline helper is already minimal for each size class (one load for 1, 2, 4 and 8 bytes, two
+  overlapping loads otherwise), and reading a whole word past `len` isn't safe for views at the end of
+  a buffer.
+- **Classify once per function** (hand-patched into 151 functions, 570 compares: the kind of a
+  read-only Node parameter matched against that function's literals once at entry, each compare an
+  Int test): no change beyond noise (4.4126 -> 4.3971 and 4.3653 -> 4.3802 G, median of 5, two
+  batches; the same C emitted).
+- **An Int kind on Node, emulated** (a `uint8_t` kind id in the struct's padding, so Node stays 256
+  bytes, computed on first use and cleared at every write of `.k`; 2,272 compares replaced; the same
+  C emitted): +5.3% instructions (4.366 -> 4.598 G) and +4% cycles. 0.98 M first uses cost about
+  100 M instructions; the rest is the extra test per compare, which also stops clang's length
+  dispatch. With the kind set at construction (the compiler-source refactor) the estimate is about
+  break-even: a 32-bit kind in place of the length-then-word test saves at most about 4 instructions
+  on the 32.8 M compares that reach the bytes (3%), and loses the merged dispatch. A first try with
+  an `int32_t` field (Node 264 bytes) was +9%: Node's size must stay a power of two.
+
+The 14.6% is mostly the first touch of a node (its `k` is the first field read), which no compare
+representation removes. Nothing changed; the experiment's scripts are not in the repository.
+## Round 22G: vgolint -j 1's system calls, tree growth and short blank runs (branch vu-r22g, measured, nothing changed)
+
+A fast round on the bench's vgolint workload (`run --no-cache --no-config --default=standard -j 1
+./...` in perf/xtools, md5 dbb0d775, about 9.05 G instructions). Time Profiler, 6 runs, 6,018 samples:
+flat as Round 19C found; the largest are `scan.next` 5.3%, `__open` 5.1% (from `vu_fs_read`), memmove
+5.0% (realloc and `vu_str_dup_g`), opendir's open 1.9%; Int-key map lookups about 3.3%, list growth
+(`vu_grow_L_Int`, mostly the parser's AST columns) 2.6% inclusive, `vu_mset_M3_IntBool` 2.7%.
+
+**System calls** (counted with a DYLD interpose library): 2,327 opens (one read each, 21 MB), 686 folder
+listings, 15 stats. Measured with C loops on the same paths: open+close 134 K instructions a file (an
+`openat` from the folder's descriptor is no cheaper: path lookup is about 15 K, a stat), a listing about
+190 K. So opens are about 0.31 G (3.4%) and listings about 0.13 G; every file is opened once except 31
+files whose build constraints are read twice, and 259 of the 686 listings repeat a folder (the walk
+lists `./x`, loading lists `x` again): about 0.05 G (0.55%) to save. Page reclaims (26,100, about
+0.19 G) are the peak footprint touched once, not churn. Nothing here reaches 1.5%.
+
+**Tried:**
+- The AST columns reserved up front for a parsed file (`parse_src`: src.len / 30 nodes, `parse_full`:
+  src.len / 6, from measured densities of 33.7 and 6.2 bytes a node): -0.06% (noise). Growth copies
+  are memmove, cheap in instructions.
+- The scan pass (c4d_scan.vu) entering its 16-byte blocks only when the first two positions hold
+  (87.5% of blank runs in x/tools' Go source are one byte long): vgolint +0.51% (9.0411 to 9.0865 G,
+  ranges apart), vlint1 +0.41%. The scalar pass that then takes the one byte, plus the block test
+  redone at the next position, costs as much as the block did. Dropped.
+## Round 22I: clang's ConstraintElimination pass on split builds (branch vu-r22i, measured, nothing kept)
+
+Where clang's CPU goes on a cold `vu build --release` (empty cache: `XDG_CACHE_HOME` pointed at a
+scratch folder; cc1 instructions with `-fintegrated-cc1` through a logging `CC` wrapper, summed over
+the parts; `-ftime-trace` on every part; Apple clang 21, M1 Max shared with other agents). vgolint:
+734 G over 76 jobs, the biggest part 32 G, so flat as Round 19D found. Of 110 s in clang, the front
+end is 5 s, the optimizer 63 s (InstCombine 11.5, GVN 5.9, ConstraintElimination 5.8, the inliner's
+own work 4.2), code generation 41 s.
+
+- **Functions emitted but never called:** none. Every extern function in the parts is referenced; 2
+  static ones (25 lines) aren't, and clang never emits those.
+- **The same static function compiled in several parts** (the header's map, list and runtime
+  templates, measured as each one's optimizer and code-generation time beyond its first copy): 13.5 s
+  in all (12%), but nearly all of it is functions clang inlines somewhere. Those it inlined at under
+  10% of their call sites (the candidates for `VU_ONCE`) add up to 4.0 s (3.7%), and 1.6 s of that is
+  the Int-key `mset`s that Round 12C kept inline on purpose (vgolint +0.3% when compiled once); the
+  never-inlined ones, 0.8 s. Under 3% left: not pursued.
+- **ConstraintElimination off** (`-mllvm -enable-constraint-elimination=false`): the one big lever.
+  Cold release builds, cc1 instructions summed (biggest part):
+
+  | program | with the pass | without | |
+  |---|---|---|---|
+  | vgolint | 734.0 G (32.4) | 683.9 G (29.9) | -6.8% |
+  | vtsc | 945.8 G (90.3) | 888.6 G (81.4) | -6.0% |
+  | vknip | 942.6 G (73.1) | 881.1 G (64.5) | -6.5% |
+  | vlint | 1,752.1 G (88.8) | 1,648.5 G (81.1) | -5.9% |
+
+  At run time (bench/run.py, base-r21 against the flag on every split build; same md5s): vuc_check
+  +0.09%, vucb +0.12%, vtsc +0.11%, vlint1 +0.05%, vgolint +0.09%, vjq +0.21%, vjq_dot -0.30%,
+  fannkuch 0.00% (5 runs each), the other examples within 0.1%. But vknip ran +0.52% on one thread
+  (7 alternated runs, medians 932.9 M → 937.8 M; +0.15 to +0.64% in four bench series), and the json
+  example, a one-file build, +0.98% (7 runs on one thread). Bisected by parts (the flag in some
+  parts only): all of vknip's loss is in one part, `report.table`/`report.width` and their parallel
+  chunks: a `while i < s.len` scan that reads `s[i]` and moves `i` by `i += 1` or `i = e` after
+  `if e > 0`. Only ConstraintElimination proves `0 <= i < len` there (and that `n += 1`, `i += 1`
+  can't overflow), so without it those index and overflow checks stay. json's parser is the same
+  shape. Not kept: both are over the 0.2% bar, and the shape is common in Vu's scanners. Raising
+  the pass's cap instead (`-constraint-elimination-max-rows=20`, default 500) saved only 2.6% of
+  vknip's build.
+
+What would let it go: the compiler proving those loops' indexes itself (a `while` counter that
+starts at 0 or more, only grows, and is compared with `len` before each read), which would also help
+gcc builds. Not done here; nothing in the compiler changed.
+## Round 22J: pool buffers aligned to cache lines (branch vu-r22j, measured, nothing changed)
+
+Round 22H found Node (256 bytes) starting anywhere in a cache line: a list's buffer up to 1,024 bytes
+is carved from a 64 KB slab right after its 16-byte header, so every buffer of a size that is a
+multiple of 64 sits at 16 mod 64. Measured here by hand-patching the compiler's own release C (r21
+source, Apple clang 21, `-O3 -mcpu=native -DVU_PAR`), the compiler then emitting
+`bench/inputs/vuc_frozen.vu` (`VU_THREADS=1 CC=true`), alternated runs, medians; the emitted C
+identical in every variant. This machine's `hw.cachelinesize` is 128.
+
+Variants: the slab's first buffer at offset 64 when the size is a multiple of 64 (c64); at 128 when it
+is a multiple of 128 (c128); c64 plus `vu_bump` (boxes) aligning 64-multiple sizes to 64 (b64). A
+counter on the `[Node]` grow and first-buffer sites confirmed the patch: 397,404 of the 405,685 Node
+buffers moved from 16 mod 128 to 64 (c64) or 0 (c128); the other 8,279 are malloc'd (over 1,024 bytes,
+already 512-aligned by macOS's allocator). No Node is boxed.
+
+| release emit, 2 x 9 runs | instructions | cycles | peak RSS |
+|---|---|---|---|
+| as it is | 4.191 / 4.161 G | 1.831 / 1.875 G | 286 MB |
+| c64 | 4.191 / 4.164 G | 1.835 / 1.899 G | 284 MB |
+| c128 | 4.192 / 4.167 G | 1.836 / 1.875 G | 285 MB |
+| b64 | 4.179 / 4.169 G | 1.834 / 1.878 G | 283 MB |
+
+`vu check` of the same file (7 runs): 0.545 G cycles as it is, 0.544 c128, 0.534 b64 (-2%, inside the
+noise of a machine shared with another agent's clang builds: min cycles 0.527 / 0.531 / 0.531).
+Nothing moved beyond about 1% either way, so the line-aligned starts don't pay: Round 22H's size slope
+is about how many bytes the walks touch, not where a node starts. The bench set wasn't run (the
+change can't move instructions, and the compiler emit was the case it was meant for).
+
+## Round 22D: fewer Str-key map lookups in the compiler's emit (measured, not kept)
+
+Str-key map code is about 13.5% of the compiler's release-emit samples on vuc_frozen.vu, but spread thin: the
+largest callers are `count_names_f` 1.13%, `lookup` 1.11% (417K calls), `oc_refs` 0.88%, `stmts` 0.62% and
+`wp_prepare` 0.6%. A lookup costs 25–70 instructions, so 1.5% would need about a million fewer. `wp_prepare`
+with Int callee ids built to a fixed point and gave -0.3% (median of 9), with identical C; a cache in `lookup`
+could give at most about 0.4%. Neither was kept. Instruction counts of one binary varied up to about 1%
+between batches here, so differences under 0.5% need 9 or more runs.
+
+## Round 22M: Node's rare fields out of line (branch vu-r22m, measured, nothing changed)
+
+Round 22H estimated that cutting Node from 256 to 192 bytes might save about 5% instructions and 8%
+cycles on the compiler's release emit of `bench/inputs/vuc_frozen.vu`. Measured here first.
+
+**How often each field is set**, counted by a walk over every node at the start and end of `build`
+(release emit of vuc_frozen.vu; the same at both points): 470,525 nodes; `name` 190,313, `kids`
+285,462, `op` 62,439, `v` 23,476, bools (any) 11,778, `ival` 9,207, `ty` 5,904, `name2` 4,238,
+`ret` 1,845, `names` 921, `prec` 17 (not -1). `vu check` of the same file: 323,225 nodes, the same
+order. So `name2`, `ret` and `names` (24 bytes each) are set on under 1% of nodes, and `ival` and
+`prec` on 2%.
+
+**The potential, hand-patched in the compiler's own release C** (r22c source, Apple clang 21,
+`-O3 -mcpu=native -DVU_PAR`; the compiler then emitting vuc_frozen.vu, `VU_THREADS=1 CC=true`):
+Node's `f_ret` renamed with clang's diagnostics as the guide (68 sites; eight structs have an `f_ret`),
+then the moved fields put in a `struct T_NodeX` reached by one pointer in Node, every access through
+a `#define f_name2 f_x->name2` macro, the 18 constructors through a helper that allocates the side
+struct from a never-freed per-thread bump arena (the cheapest form: every node gets one), and the drop
+freeing its strings. Variants: name2, ret, names moved (Node 192 bytes, "p3"); also ival and prec,
+padded to 192 ("p5L"). The emitted C was identical in all of them (release and debug, md5).
+
+| release emit | instructions | cycles (median) | cycles (min) |
+|---|---|---|---|
+| batch 1, 9 runs: as it is / p3 | 4.047 / 4.127 G (+2.0%) | 1.701 / 1.622 G (-4.7%) | 1.676 / 1.614 G (-3.7%) |
+| batch 2, 9 runs: as it is / p3 / p5L | 4.206 / 4.321 / 4.304 G | 2.033 / 1.843 / 1.927 G | 1.697 / 1.650 / 1.642 G (-2.7 / -3.2%) |
+| batch 3, 11 runs: as it is / p3 / p5L | 4.204 / 4.320 (+2.8%) / 4.336 G (+3.1%) | 1.801 / 1.762 (-2.2%) / 1.766 G (-2.0%) | 1.786 / 1.731 (-3.1%) / 1.720 G (-3.7%) |
+
+`vu check` (9 runs, two batches): instructions +1.3 to +1.4%, cycles -1.7 to -2.8%. Debug emit (7
+runs): instructions +1.5%, cycles -0.6 to -1.7%. Batches 2 and 3 ran with a load average of 50-80
+(other agents' clang builds); even the instruction counts moved between batches (4.05 vs 4.20 G for
+the same binary), so only the differences within a batch mean anything.
+
+**Verdict: doesn't pay.** The smaller Node saves 2-5% cycles on release emit (about 3% at the
+minimum), 2-3% on check and about 1% on debug, but even this cheapest form costs 2-3% more
+instructions (the allocation per node and the extra load on every access). A real version in the
+compiler's source would cost more than the patch: a side struct created on first write needs a nil
+test on every read and getters that copy the Str (`n.x?.name2 else ""`), or, created eagerly, a
+pool allocation and free per node and a bounds check per access (`n.xs[0].name2`, a one-element list,
+since a non-optional struct field is stored inline); and about 400 field uses to rewrite, with
+`ret` and `names` shared with other structs (FnInfo, Sig, TNest, PureScan...). Under the ~3% cycles
+this round asked for once that is counted; not attempted. The scripts (field counts, the clang-guided
+rename, the patch) are in the session scratchpad, not the repository.
+## Round 22L: what a loop's own test proves about its index (branch vu-r22l; the ConstraintElimination flag not turned on)
+
+Round 22I found that turning off clang's ConstraintElimination pass (`-mllvm
+-enable-constraint-elimination=false`) saves 6-7% of a cold release build's clang time, but costs
+vknip +0.5% and the json example +1.0% at run time. Where (asm of the parts, with and without the
+pass, Apple clang 21):
+
+- vknip, `report.width`: the second `s[i]` of the pass (after `if s[i] == 27:` with an inlined
+  `is_sgr` call in a branch that ends in `continue`) kept its `i >= len` comparison. The `i < 0`
+  test stays with and without the pass; `i += 1` is unchecked with both.
+- json: no index check at all. The pass drops the `end <= len` half of slice checks: `out +=
+  s[start..i]` in `quote` (a `for i in 0..s.len` loop), `out += p.src[start..p.pos]` in `text`
+  (after `if p.pos >= n: fail`), and the sign tests of `start` (`start = i + 1` from an earlier pass)
+  in `quote`.
+
+**The compiler now proves the while-loop shape itself** (`lt_facts` in c3_expr.vu, per function,
+release builds). In `while i < X.len:` (also `while i < X.len and ...:`, whose later parts are covered
+too) and `for i in a..X.len:`, with X a local or parameter the loop doesn't resize (no assignment to X
+but to its elements, no `&X`, no method called on it, not named in a closure) and i bound once and in
+no closure (a range counter: not bound again in its body), `i < X.len` holds along the body until an
+assignment to i (a branch ending in break, continue, return or fail doesn't reach what follows it;
+if/elif/else join). There:
+
+- `X[i]` is read or written without a check when i is never negative (the nn rule, plus `i = e`
+  inside `if e > 0:` / `if e >= 0:` for an e bound once by let; for a range, a start >= 0);
+- `i += 1` can't overflow (i < X.len <= the largest Int);
+- `X[a..i]` tells the C compiler `i <= X.len` (`if (i > len) __builtin_unreachable()`), which drops
+  that half of the slice's check (the rest stays).
+
+Every mark follows from the test the loop just made, so no check that could fail is removed. Not in a
+tried copy (`g.spec`), not in debug builds or `vu check` (so `vu check --checks` still lists these
+checks). Not user-visible: SPEC unchanged.
+
+Run time, instructions retired (bench/run.py, 5 runs, M1 Max shared with another agent; same md5s):
+
+| program | base-r21 | range facts (CE on) | range facts + CE off |
+|---|---|---|---|
+| vuc_check | 1.4466G | -0.05% | -0.06% |
+| vtsc | 5.4626G | +0.06% | +0.15% (first series -0.08%) |
+| vlint1 | 2.0717G | -0.05% | +0.10% (first series -0.03%) |
+| vgolint | 9.1150G | -0.04% | -0.03% |
+| vjq | 0.8164G | -0.09% | -0.06% |
+| bt, nbody, fannkuch, nsieve, mandel, spectral, render | | within 0.05% | within 0.05% |
+| vknip (one thread, 7 runs) | 930.6M | -0.34% | **-0.38%** (22I's CE off: +0.48%) |
+| json example (21 runs, two series) | 2.31-2.34G | +0.13%, +0.18% | **+0.8%, +0.95%** (22I's: +0.9%) |
+
+vjq_dot and the json example read a 65 MB file and vary by 2-4% from run to run (kernel work; fixing
+the hash seed with an interposed `getentropy` didn't help), so they took 21 alternated runs with
+medians and minimums. vknip's loss is gone (it is now faster than base with the pass off). json's
+isn't: the range facts cover `quote`'s slice end but not `text` (a field, `p.pos`, after an
+`if ... fail`) nor `quote`'s `start` sign tests (start <= i is a relation between two variables), so
+**the flag stays off** (not added to c5_build.vu): json would lose 0.8-0.95%. The facts are kept: vknip
+-0.34% with the pass on, nothing else past 0.1%, json +0.13/+0.18% (under the 0.2% bar, close to the
+noise). Cold build time: unchanged by the facts (not measured again; 22I's numbers for the flag stand).
+
+Attack rounds:
+
+1. Tests 5400-5410: the counter decreased before the read, the list popped in the body, a read after
+   `i += 1`, a counter from a parameter that may be negative, nested loops on different lists, the
+   string reassigned shorter, `i = e` without a guard, a guard on a var changed after the test, a slice
+   whose start passes its end, a closure naming the string; and scanners whose checks go (width with
+   escape sequences, a word splitter, quoting, elif/continue/break/match, list writes). Each panic test
+   stops at the same line with the same message as the old compiler (`run --release`, stdout, stderr
+   and exit compared). Found nothing.
+2. The json example's `quote` got no facts: any interpolation in the body (`"{c}"`) made the parallel
+   forms copy the loop, so its counter was bound twice and the once-bound rule refused it. Fixed: a
+   range counter only needs not to be bound again inside its own body. Tests 5411 (a range starting
+   below 0: the read stays checked) and 5412 (range loops with interpolation and slices ending at the
+   counter).
+3. 22C's old-vs-new method over tests/targeted: 189 of 1,371 programs' release C changed; all 189
+   built and ran (release) with the same stdout, stderr and exit code under both compilers (36 of
+   them panic). Targeted tests matching loop/index/bounds/oob/while/overflow/slice/scan/range/quote/
+   str_: 308 passed. try.sh on the new tests: sanitizers clean, same output, no C warnings (gcc-14
+   with try.sh's flags: the same one warning old and new on a sample).
+
+## Round 22N: `vu check` by phase (branch vu-r22n, measured, nothing changed)
+
+`vu check` of the four big programs, by phase rather than by function. Base: vu-faster22 at 06687e4b,
+compiler from build.sh; `VU_THREADS=1` instructions 5.54 G (ts/vlint.vu), 3.11 G (ts/vtsc.vu), 1.82 G
+(golint/main.vu), 1.49 G (compiler/vuc.vu); default threads the same within 1-2%, wall 0.52, 0.29,
+0.17, 0.16 s. Phase times from a scratch vuc with clocks around load_program, collect and build (and
+counters in it, so a little slower than the real one), ms, one thread / default threads:
+
+| | load (lex, parse, resolve) | collect | build |
+|---|---|---|---|
+| ts/vlint.vu | 235 / 97-130 | 9 | 455 / 470 |
+| ts/vtsc.vu | 124 / 65 | 3 | 240 |
+| golint/main.vu | (not split) / 29 | 2 | 155 |
+| compiler/vuc.vu (one file) | 56 / 56 | 2 | 117 |
+
+xctrace (vlint, one thread, 3 runs, 1,898 samples): build 62% (gen_fn_node 61%), load 36% (parsing
+25%, resolution 7.5%), collect 1.5%. **No phase redoes work:** a counting vuc found every function
+generated once (vlint 6,258 gen_fn_node calls, 6,258 names), statements generated once (125,067 `stmt`
+calls for 124,026 ids; the repeats are loop copies and if-chains), expressions 3% more than once
+(494,596 `gen` calls, 480,031 ids: `probe_type` on `==` operands), each module parsed and resolved
+once, `ct` 0.9% and `tkind` 3.1% inclusive. The largest repeated walk is `count_names`: its visits are
+2.2-2.4 times the nodes of the functions' bodies (vlint 2.52 M visits, 1.12 M nodes), since each
+block walks its statements and every block inside them; with its whole cost about 4% (Round 20B), the
+repeated part is about 2%, before the cost of keeping per-node summaries. Nothing reached the 3% this
+round asked for, so nothing changed.
+
+**Where wall time could still go, measured:** with threads, load is parallel per module but the
+largest file is its critical path: ts/chk.vu (22,241 lines) is 39 of vlint's 97 ms of load and 31 of
+vtsc's 65; compiler/vuc.vu, one file, is lexed (15 ms) and parsed (30 ms) on one thread. A file's
+tokens split at its top-level `fn`s and the parts parsed on the pool could save about 20 ms of
+vlint's 520 ms wall (4%), 15 of vtsc's 290 (5%) and 25 of vuc.vu's 155 (15%), with instructions about
+the same. It needs node ids renumbered after the parts are parsed (ids are sequential per file;
+`$cN` and `__op__X_N` names carry absolute ids, the parallel forms' names are relative to the
+function) and a fallback to the parse in order when a part finds an error; larger than a fast round.
+The serial gaps between waves (reading the files, `utf8_error`, `too_many_lines`, which splits every
+module into lines only to count them) are about 12 ms of vlint's load.
+
+## Round 22P: a big file lexed and parsed in parts on the pool (branch vu-r22p)
+
+Round 22N found the largest file the critical path of `vu check`'s load: ts/chk.vu (22,241 lines)
+is 39 of vlint's 97 ms of load, and compiler/vuc.vu (35,000 lines, one file) is lexed and parsed on
+one thread. Now a file of 3,000 lines or more is cut into parts of at least 1,500 lines
+(`SPLIT_PART`), each starting at a line that starts with `fn `, and the parts are lexed and parsed on
+the par pool; the tokens, nodes, ids, emitted C and diagnostics are the ones the lexer and parser in
+order make.
+
+- **Lexing (`lex_parts`).** `"""` strings are expanded first, on the whole file, as before (they then
+  take one line, and their other lines are blank). A line at column 0 outside brackets closes every
+  block, so a part that ends outside brackets leaves the lexer in the state the next part starts in:
+  each part but the last must end so (checked after the parts are lexed); its closing DEDENTs and its
+  EOF carry the line of the cut, where the lexer in order puts those DEDENTs. A part that ends inside
+  brackets (a `fn` line inside an open call) or found an error has the whole file lexed again in
+  order, which reports the error.
+- **Parsing (`parse_split`).** Every part after the first starts with a top-level `fn`, which sets
+  `fbase`, so the names counted from it (the parallel forms', `tup__N`) come out the same; its node
+  ids count from 0 and are then moved up by the ids of the parts before it (`renum_node`), with the
+  two kinds of names that hold an absolute id: `$cN` (a comprehension's list) and `__op__X_N` (an
+  operator's function), and the ids `named_fns` and `self_free` keep. A part that finds an error (parts
+  are parsed quietly) has the tokens joined again and the file parsed in order, which reports it.
+- A big module inside a wave (parse_mods' `par for`) is split too: its inner `par for` runs on the
+  thread parsing the module, and the pool's idle threads take its parts once the wave's other files
+  are done.
+- `VU_PARSE=split` (for tests) cuts every file before every line starting with `fn `, lexes and parses
+  every file in order as well, and panics if the tokens or any field of any node differ.
+- **Found on the way (a bug since Round 16's parallel parse):** a tuple type of one element or more
+  than 16 (`(Int,)`) was reported by `tuple_ty` directly, even from a quiet parse on the pool: a module
+  with one, in a wave after a module with an earlier parse error, was reported first (on one thread
+  too). It now goes through `perr`.
+
+**Measured** (macOS, 10 cores; base: vu-faster22 at 37a99174, built as build.sh builds; the
+machine shared with another agent, so 11 alternated runs, median and min, wall ms):
+
+| `vuc check` | base median / min | new median / min | |
+|---|---|---|---|
+| ts/vlint.vu | 541 / 529 | 508 / 498 | -6.1% / -5.9% |
+| ts/vtsc.vu | 288 / 285 | 278 / 262 | -3.4% / -7.9% |
+| golint/main.vu | 169 / 164 | 164 / 160 | -3.1% / -2.9% |
+| compiler/vuc.vu | 172 / 169 | 146 / 142 | -14.6% / -15.9% |
+
+Two earlier series of 11 gave vlint -5.5%/-6.1%, vtsc -7.2%/-8.2%, golint -2.9%/-3.1%, vuc.vu
+-11.9%/-16.5% (medians). Release emit (`build --release --emit-c`, `CC=true`), the same way: vlint
+-7.2% median / -2.7% min (noisy), vtsc -4.3% / -4.5%, golint -2.3% / -2.5%, vuc.vu -9.6% / -10.4%.
+A first version that split the token list after lexing (moving every token into its part) and lexed
+on one thread gained less (vuc.vu -7.7%) for 2.5-3.6% more instructions; cutting in the lexer moves
+no token.
+
+Instructions retired (`vuc check`, two runs each): one thread +0.5% (vlint), +1.0% (vtsc), +0.4%
+(golint), +0.9% (vuc.vu); default threads +1.1%, +1.1%, +0.5%, +2.7% (the pool's threads waiting for
+parts; the renumbering walk is about 1.5% of vuc.vu's one-thread count, measured by doing it twice).
+
+**Same results.** The C of vlint, vtsc, golint and vuc.vu (release emit) is byte-identical from the
+base compiler, the new one, and the new one with `VU_PARSE=split`. Over tests/targeted (1,914 files),
+tests/modules (59) and tests/selfhost (136): `vuc check`'s stdout, stderr and exit code identical
+from the base compiler, the new one and the new one with `VU_PARSE=split` (no panic from its
+comparison). The compiler builds itself to a fixed point.
+
+**Attack rounds.**
+1. Errors at and around cuts, as selfhost edge cases (p22_01-14, also run with `VU_PARSE=split` by
+   run_selfhost.sh now): a bracket open over a `fn` line, a closure's `fn (x: Int) =>` at column 0
+   inside a call, a `"""` string holding `fn` lines, an unclosed `"""`, top-level code between fns, a
+   parse error on the line before a cut and on a cut line, a tab after a parse error, a bad dedent,
+   comments with `fn` at column 0, export fn and const between fns, an unclosed parenthesis at the end,
+   blank lines between DEDENTs; and operators, comprehensions, named defaults, recursion and tuples in
+   later parts (ids and names renumbered). Found nothing in the split; `VU_PARSE=split` over
+   tests/targeted found the tuple-type report (2714_tuple_reject_one: the message printed without its
+   source line, reported from a part).
+2. Big files by default (run_modules.py, 12 cases: a 4,800-line file and 4,800-line modules, checked
+   as built, with `VU_PARSE=split`, `par` and `VU_THREADS=1`): the program runs; errors before, on and
+   after cuts, over cuts in brackets, a lexer error after a parse error, a parse error in a big module
+   before a later module's, and the tuple type error after an earlier error in the same file and in a
+   later module. Found the tuple type bug again in the base compiler (m2's tuple error reported
+   before m1's parse error, on one thread too); fixed. Round 3 (the whole comparison again after the
+   fix): nothing.
+
+run_quick (tuple, compr, parse, unordered, named, op_: 125 tests) passed. run_selfhost: everything but
+r22_13_chain_20000, whose clang (Apple clang 21) crashes with an illegal instruction on this machine
+with the base compiler too. run_modules: the 12 new cases and every generated case pass; the 44
+tests/modules programs fail here only because macOS ASan has no leak detection (the suite is for the
+gate's Linux).
+
+## Round 22Q: vjq looks for modules with stat before realpath (branch vu-r22q)
+
+A fast round. Profiled the bench's vtsc (`--jobs 1`, VU_THREADS=1, 800 Time Profiler samples) and
+vjq (`-L modules --run-tests jq.test`, 8 runs, 540 samples), base b6c4bdec (Round 22P), ranked by
+self time with system calls. vtsc is as flat as Round 20F found it: `open`+`read` of its 3,000 files
+16% (one open, fstat, read and close a file, already minimal), Int-key map probes about 10% (folded
+into `<deduplicated_symbol>`, misses on the header), the scanner and checker spread under 2% a
+function; no runtime helper or emitted pattern over 1%. In vjq the compile of each test dominates
+(parsing the builtins 41%, resolving them 18%, as jq does per test), the lexer's code already
+vectorized; but 7.2% of the samples were in `getattrlist`, under `realpath` in `mods.find_lib`.
+Counted: 1,427 realpath calls for 447 tests, three per compile: every program looks for `~/.jq`
+(`load_home`), and find_lib resolved each of its three candidates (`X.jq`, `X/jq/main.jq`,
+`X/X.jq`) before stat said it isn't there. macOS's realpath makes a getattrlist call per folder.
+
+Now find_lib stats each candidate as written and resolves only the one found. stat follows links as
+the kernel does when realpath's result is opened, so the verdict (found, ENOENT, another errno) is
+the same; a path realpath can't resolve was stat'ed as written before too. Measured potential (the
+change itself, built by hand first): the same.
+
+**Numbers** (bench/run.py, instructions retired, median of 5; only vjq changed, no compiler or
+runtime change, so the other programs weren't rebuilt):
+
+| workload | base-f22p | 22Q | change |
+|---|---|---|---|
+| vjq (6af58a27) | 0.8126 G | 0.7618 G | -6.25% |
+| vjq_dot (a0d9342f, no module) | 3.1179 G | 3.1187 G | +0.03% (noise, 7 runs; spread 3.10-3.24) |
+
+A program with no imports saves its three `~/.jq` realpaths (a few hundred thousand instructions on
+this Mac), within vjq_dot's noise.
+
+**Checks.** jq/test.sh: jq.test 447/447, man 224/224, onig 40/40, base64 7/7, optional 3/3. The
+module differential test against jq 1.7.1 (tools/mod_test.py): 172/172 before and after. Attack
+round 1 (cases added to tests/mods/cases.txt, 24, with new fixtures): a search folder that is a
+symlink, `lnk/../real` and `deep/x/up/..` through a link, a module that is a link, a dangling link
+as a module and as a search entry, a file as a search folder (ENOTDIR), `~/.jq` as a link to a file
+and as a folder with `main.jq`, HOME a link and a file, `get_search_list` and `modulemeta` through a
+link: 196/196 the same as jq, before and after. A search folder without read permission (mode 000,
+not committed: git keeps no mode 000) also the same. Found nothing.
+## Round 22O: ConstraintElimination off for big programs, with two more facts (branch vu-r22o)
+
+Round 22I found clang's ConstraintElimination pass 6-7% of a cold release build's clang time; Round
+22L's loop facts fixed vknip's loss without it, but the json example still ran 0.8-0.95% slower. The
+asm of json with and without the pass (Apple clang 21) showed what was left: the `end <= len` half of
+`out += p.src[start..p.pos]` in `text` (after `if p.pos >= n: fail`, n = `p.src.len`), and in `quote`
+the `start >= 0` and `start <= i` tests of `s[start..i]` (`start = i + 1` on an earlier pass) and of
+the tail `s[start..s.len]`. A patched C file with those as `__builtin_unreachable` hints compiled
+without the pass to the same `text` and a shorter `quote` than with it. Data.json has 1.49M strings
+and 4.1M backslashes, about 2 checks each: the 15-19M instructions (0.7-0.8%) json had lost.
+
+**Route 1, the compiler proves them** (c3_expr.vu, release builds; marks as slice bits in `g.lt_ids`):
+
+- **Guards that leave** (`gd_*`): after `if P >= N:` (or `N <= P`, or either side of an `or`) whose
+  block always leaves (break, continue, return, fail), with P a variable or a chain of fields and N
+  `Y.len` or a name bound by `let n = Y.len`, `P < Y.len` holds in the statements that follow in the
+  same block (if/else branches joined) until one may change P or Y: an assignment to either, to a
+  field of either or to what holds them, a `&` of those, a method called on them, a closure, a task.
+  A statement that may change anything gets no marks (a hoisted `?` runs before the rest). Loop
+  bodies start with nothing known. The roots are bound once and in no closure. `Y[a..P]` there gets
+  its end hinted (`lt_hi`, as 22L's).
+- **A start that trails a range's counter** (`so_*`): `var st = c` and later in the same block `for
+  i in a..b:` (c, a literals, 0 <= c <= a; the loop as written inside a parallel form's wrapper
+  counts, its copies' assignments too), every assignment to st in the function `st = i + 1` in that
+  loop, no `&st`: `0 <= st <= i` at the top of each pass until st is set. `s[st..i]` gets
+  `if (st < 0 || st > i) __builtin_unreachable()` (`lt_lo`). After the loop, when c is 0, the loop
+  runs to `X.len` and nothing in it resizes X, `0 <= st <= X.len` too: `X[st..X.len]` in the
+  statements that follow until one sets st or may resize X.
+- Hints go on `s[a..b]` values, `out += s[a..b]` and `let v = s[a..b]` views (vu_str_view: the
+  `let w = p.src[start..p.pos]` of a word scanner wasn't covered by 22L either).
+
+**Route 2, the pass off where it pays** (c5_build.vu): `-mllvm -enable-constraint-elimination=false`
+for release builds with clang (the name has "clang", or macOS's `cc`) of programs of 6,000 or more
+lines of C past the header (those a build splits, or would split: the same count with `--emit-c` or
+`--pgo`). Small programs keep the pass: their builds are short, and json, a one-file build, still ran
+0.1-0.25% slower without it (4 series of 21 runs) with no check left: the asm of `quote` differs only
+in where clang rematerializes three vector constants (on the per-escape path instead of after the
+calls), which hinting or calling an unchecked append (tried on the C by hand) didn't change. `VU_CE=1`
+keeps the pass everywhere, `VU_CE=0` turns it off everywhere. Not counting unproven loop checks per
+part: with the facts, no big program lost run time with the pass off in every part, so there was
+nothing to keep it for. The option exists since clang 13 (Homebrew's llvm@19 takes it too; Linux's
+clang 18 not tried here); gcc builds are unchanged.
+
+Cold release builds (empty cache; cc1 instructions with `-fintegrated-cc1` through a logging `CC`,
+summed over the parts, biggest part in parentheses; 22I's cold.sh), the new compiler with `VU_CE=1`
+against without:
+
+| program | with the pass | without | |
+|---|---|---|---|
+| vgolint | 732.4 G (32.4) | 682.9 G (29.9) | -6.76% |
+| vtsc | 944.9 G (89.3) | 888.2 G (81.5) | -6.00% |
+| vknip | 942.9 G (73.3) | 883.4 G (66.9) | -6.31% |
+| vlint | 1,752.0 G (89.1) | 1,649.6 G (81.6) | -5.84% |
+| the compiler (vuc.vu) | 845.5 G (42.9) | 796.3 G (41.7) | -5.82% |
+
+Run time, instructions retired (bench/run.py against base-f22, origin/vu-faster22; same md5s
+everywhere; M1 Max shared with another agent): vuc_check +0.04%, vtsc +0.09% (+0.08% in a first
+series), vknip +0.10% (-0.02%), vlint1 +0.04% (+0.02%), vgolint +0.01% (-0.05%), vjq +0.01%
+(+0.02%), 5 runs each; vucb -0.40%, +0.24%, +0.24% in three series (11 runs of the same two binaries
+alternated by hand: -0.29%: it varies by about 1% run to run); vjq_dot -0.08%, +0.28%, +0.01% (21
+runs each); fannkuch **-0.72%** (it is past 6,000 lines with its par runtime: the pass is off), bt
+-0.06%, nbody, nsieve, mandel, spectral, render within 0.03%; json (pass on) +0.01% and +0.10% in two
+series of 21. With the pass off in json too it was +0.11%, +0.25%, +0.17%, +0.21%.
+
+Attack rounds:
+
+1. Tests 5413-5425: a guarded field changed before the slice, the string field set shorter in a
+   branch, a stale `let n = s.len` after s was set shorter, a `&p` call between, guards that don't
+   leave (and an `and` guard), a guard on one string and a slice of another (and of another struct),
+   a guard before a loop that moves the index; a start set to `i + 2`, a start set before an outer
+   loop, a start read after it was set in the same pass, a start that begins past the range's
+   start, a start given with `&`; and scanners where the facts apply (a quoter with interpolation, a
+   splitter, a word parser over a struct). Every panic test stops at the same line with the same
+   message as the old compiler (release builds, stdout, stderr and exit compared). Found no wrong
+   mark; found two missed ones: `let w = p.src[a..p.pos]` views weren't hinted (fixed), and quote's
+   loop inside a parallel form's wrapper got no start fact (the wrapper is now looked through).
+2. The asm of json showed `quote`'s tail `s[start..s.len]` still checked: the after-loop fact added.
+   Tests 5426-5428 (the string set shorter before a second tail slice, a tail slice of another
+   string than the loop's, tails after break/continue/empty strings): same results; found nothing.
+3. 22C's old-vs-new method over tests/targeted: 9 of 1,393 programs' release C changed (the new
+   tests, 22L's scanners, the std json module's quote); all 9 built and ran with the same stdout,
+   stderr and exit code under both compilers. run_quick on split/build/slice/oob/while/json/quote/
+   scan (192 passed) and _so_/_gd_/_lt_/index/range/loop/str_/overflow/bounds (250 passed). try.sh
+   on the new tests: sanitizers clean, same output, no C warnings.
+
+## Round 22R: a kept `vu run` without three process starts (branch vu-r22r)
+
+Measured end to end on this M1 Max (wall, the machine shared; `examples/json.vu` as the medium
+program, a two-line hello, `tests/tools/calc_test.vu` for `vu test`; the cache in a scratch
+`XDG_CACHE_HOME`):
+
+| command | wall |
+|---|---|
+| `vu check json.vu` | 15-18 ms |
+| `vu run hello.vu`, binary kept (the common case for scripts) | 20 ms |
+| `vu run json.vu`, binary kept | 22.5 ms |
+| `vu run hello.vu`, nothing kept (precompiled header kept) | 0.36-0.39 s |
+| `vu run hello.vu`, empty cache (makes the precompiled header too) | 0.50 s |
+| `vu run json.vu` after an edit | 0.41 s |
+| `vu build --debug json.vu` | 0.19 s |
+| `vu build json.vu` (optimized) | 0.57 s |
+| `vu test calc_test.vu` (6 tests) | 0.42 s |
+
+A one-line edit that only adds a comment doesn't change the C, so `vu run` still finds its binary.
+
+**Where the first run goes.** Of the 0.37 s of a hello that isn't kept, 0.12 s is the front end,
+clang and the link (`vu build --debug`: 0.12 s), and 0.24 s is macOS checking the new binary the first
+time it runs: a two-line C program built with `cc` pays 0.14-0.25 s at its first run and 0.00 after,
+and a copy pays again, as does a `dlopen`ed library that's new. That's most of a first `vu run` and of
+`vu test`, and Vu can't avoid it; it isn't charged for terminals listed under Privacy & Security >
+Developer Tools. (Writing the new binary over a file that was already checked, keeping its inode,
+skips the check here, but that is going around a system security check, so it isn't done.)
+
+**Where a kept run goes** (loops of 100 runs; the loop alone 1.7-2.1 ms a run): `vuc check hello.vu`
+3.3 ms, running the kept binary 2.6 ms, and the rest process starts: the `./vu` script's
+`$(cd "$(dirname "$0")" && pwd)` (a subshell and `dirname`, 3-4 ms), `sh -c "command -v clang"` to
+choose clang for a quick build (4-5 ms), `pwd` for a relative path's slot (about 4 ms) and `uname -sm`
+for the x28 register (about 2 ms).
+
+**Changed.**
+- `./vu` takes its folder from `$0` with `${0%/*}` (made absolute with the shell's `$PWD`, which the
+  shell checks against the current folder when it starts); `$0` without a slash still uses `dirname`.
+- `on_path` (c5_build.vu) looks for clang in `$PATH`'s folders with `fs.exists` instead of starting a
+  shell; an entry that's a folder is skipped. It can't tell an executable file from another one, where
+  `command -v` can (a non-executable file named clang on PATH would now be taken). No PATH: the shell,
+  as before. The choice, the flags and so the run cache's keys are the same (checked: the same key
+  for hello from the old and the new compiler).
+
+**Numbers** (loops of 100, alternated, three rounds each; wall, since what's saved is process starts):
+
+| | before | after |
+|---|---|---|
+| `vu run hello.vu`, kept | 20.0-20.7 ms | **12.8-12.9 ms** (-36%) |
+| `vu run json.vu`, kept | 22.4-23.2 ms | **15.0-15.7 ms** (-33%) |
+| `vu check json.vu` (t.sh, 7 runs, median) | 18 ms | 14 ms |
+| `vu run hello.vu`, nothing kept / `vu build --debug json.vu` / `vu test` | 0.39 s / 0.195 s / 0.44 s | 0.39 s / 0.193 s / 0.44 s (noise) |
+
+Not done: the `pwd` (Vu has no `os.cwd()`; `$PWD` from the environment can be stale when a parent
+such as Python's `subprocess` changes folder, and a wrong slot could let two programs share one) and
+`uname` (the target can differ from the compiler's own under Rosetta). Together about 6 ms more.
+
+**Checks.** tests/run_cli.sh with five new checks (the script found by an absolute path, a relative
+path from another folder, and with a stale `PWD=/`, each importing std; a quick build without CC
+uses the first clang on PATH, through a stand-in that logs; a folder named clang on PATH is skipped):
+78 passed, 1 failed, the same failure as before the change (`build --static`: macOS has no static
+libc). tests/run_tools.py (vu test, vu lsp) 33/33. run_quick (module, run_, cache) 8/8.
+tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the failures are
+`detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
+compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
+The gate wasn't run.

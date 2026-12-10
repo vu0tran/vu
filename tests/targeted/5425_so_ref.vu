@@ -1,0 +1,14 @@
+# attack: a slice start given with & to a function that moves it: the slice check stays
+# expect: panic slice 6..1 out of bounds for a string of length 3
+fn bump(var x: Int):
+  x += 5
+
+fn main():
+  let s = "abc"
+  var out = ""
+  var start = 0
+  for i in 0..s.len:
+    out += s[start..i]
+    start = i + 1
+    bump(&start)
+  print(out)

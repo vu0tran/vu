@@ -1,0 +1,13 @@
+# attack: the counter starts from a parameter that may be negative: i < s.len holds, i >= 0 doesn't
+# expect: panic index -2 out of bounds for a string of length 5
+fn scan(s: Str, from: Int) -> Int:
+  var i = from
+  var t = 0
+  while i < s.len:
+    t += int(s[i])
+    i += 1
+  return t
+
+fn main():
+  print("{scan("hello", 1)}")
+  print("{scan("hello", -2)}")

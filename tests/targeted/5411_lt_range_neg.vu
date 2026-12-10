@@ -1,0 +1,11 @@
+# attack: a range loop up to s.len that starts below 0: i < s.len holds but i >= 0 doesn't (the read checks)
+# expect: panic index -1 out of bounds for a string of length 3
+fn f(s: Str, a: Int) -> Int:
+  var t = 0
+  for i in a..s.len:
+    t += int(s[i])
+  return t
+
+fn main():
+  print("{f("abc", 0)}")
+  print("{f("abc", 0 - 1)}")

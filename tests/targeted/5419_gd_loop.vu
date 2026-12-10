@@ -1,0 +1,11 @@
+# attack: a guard before a loop that moves the index (the fact must not reach the loop's body), and a guard in a loop body whose later passes moved it
+# expect: panic slice 0..7 out of bounds for a string of length 5
+fn main():
+  let s = "hello"
+  var i = 1
+  if i >= s.len: return
+  var k = 0
+  while k < 4:
+    print(s[0..i])
+    i += 2
+    k += 1

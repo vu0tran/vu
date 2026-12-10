@@ -90,17 +90,21 @@ fn find_lib(var it: It, m: Mods, rel: Str, search: [V], suffix: Str, lib_origin:
   var sl = rel.len - 1
   while sl >= 0 and rel[sl] != '/': sl -= 1
   if sl >= 0: bname = rel[sl..rel.len]
+  # jq resolves each candidate (realpath) and then stats it; vjq stats the path as written and
+  # resolves only the one found. stat follows the same links the kernel would, so the verdict is
+  # the same, and a miss (the ~/.jq every program looks for, a search folder without the module)
+  # costs one stat instead of a realpath too (a getattrlist call per folder of the path on macOS).
   for sp in chain:
     if sp == "": continue
-    var t = nat.vjq_realpath(it.ffi, sp + "/" + rel + suffix)
+    var t = sp + "/" + rel + suffix
     var e = nat.vjq_stat_errno(it.ffi, t)
     if e == ENOENT:
-      t = nat.vjq_realpath(it.ffi, sp + "/" + rel + "/jq/main" + suffix)
+      t = sp + "/" + rel + "/jq/main" + suffix
       e = nat.vjq_stat_errno(it.ffi, t)
     if e == ENOENT:
-      t = nat.vjq_realpath(it.ffi, sp + "/" + rel + "/" + bname + suffix)
+      t = sp + "/" + rel + "/" + bname + suffix
       e = nat.vjq_stat_errno(it.ffi, t)
-    if e == 0: return t
+    if e == 0: return nat.vjq_realpath(it.ffi, t)
   if xerr != "": err[0] = "module not found: " + rel + " (" + xerr + ")"
   else: err[0] = "module not found: " + rel
   return ""

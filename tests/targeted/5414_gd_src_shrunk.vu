@@ -1,0 +1,15 @@
+# attack: the guard holds for the old p.src, then p.src is set shorter (and in a branch): the slice check stays
+# expect: panic slice 1..4 out of bounds for a string of length 2
+type P:
+  src: Str
+  pos: Int
+
+fn main():
+  var p = P("hello", 4)
+  if p.pos >= p.src.len: return
+  var out = ""
+  out += p.src[1..p.pos]
+  if p.pos > 1:
+    p.src = "ab"
+  out += p.src[1..p.pos]
+  print(out)

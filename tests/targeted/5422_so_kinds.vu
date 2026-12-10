@@ -1,0 +1,11 @@
+# attack: a slice start read after it was set to i + 1 in the same pass: the slice check stays
+# expect: panic slice 2..1 out of bounds for a string of length 4
+fn main():
+  let s = "axbx"
+  var out = ""
+  var start = 0
+  for i in 0..s.len:
+    if s[i] == 'x':
+      start = i + 1
+      out += s[start..i]
+  print(out)

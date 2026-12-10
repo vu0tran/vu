@@ -1,0 +1,18 @@
+# attack: reads of a narrow [Int] (2 bytes after a store widened it) at -1 and past the end, in a fannkuch-like loop of reversals: each read checked on its own line, the first bad one reported
+# expect: panic index -1 out of bounds for a list of length 1048576
+fn main():
+  var xs = [0] * (1 << 20)
+  xs[7] = 300
+  var lo = 0
+  var hi = 9
+  while lo < hi:
+    let t = xs[lo]
+    xs[lo] = xs[hi]
+    xs[hi] = t
+    lo += 1
+    hi -= 1
+  print("{xs[2]}")
+  var i = 3
+  while i >= -1:
+    print("{xs[i]}")
+    i -= 1
