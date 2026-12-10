@@ -1,0 +1,14 @@
+# attack: a one-thread program's thread bounds come from main's frame (VU_SOLO on macOS): a cached recursive function 100,000 deep (the cache's depth check reads those bounds), and a map's lookups after it (the per-run hash key is made)
+# expect: output 4999950000 50 388031
+fn tri(n: Int) -> Int:
+  if n == 0: return 0
+  return tri(n - 1) + n
+
+fn main():
+  let t = tri(99999)
+  var m: {Int: Int} = {}
+  for i in 0..50: m[i * 7919] = i * i
+  var s = 0
+  for k, v in m:
+    if v == 2401: s = k
+  print("{t} {m.len} {s}")

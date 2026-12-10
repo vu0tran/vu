@@ -1,0 +1,8 @@
+# attack: a one-thread program (VU_SOLO: no stdio locks, stack bounds from main's frame, no hash key) prints 20,000 lines to its buffer, then recurses past its stack: the panic is still the overflow's
+# expect: panic stack overflow
+fn down(n: Int, s: Str) -> Int:
+  return down(n + 1, s) + n
+
+fn main():
+  for i in 0..20000: print("line {i}")
+  print("{down(0, "x")}")

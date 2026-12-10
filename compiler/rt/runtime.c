@@ -108,6 +108,16 @@ VU_G char **vu_argv;
 #else
 #define VU_TL __thread
 #endif
+/* VU_SOLO: the process has one thread that does anything but plain C over plain memory (vu_kpar's
+   workers never print, allocate or panic). Then stdio's locks, the thread-local that identifies a
+   reporting thread and the waits for another thread's report aren't needed, and neither are the C
+   functions behind them: on macOS dyld binds every imported function at each launch, about 35,000
+   instructions apiece (Round 23C), and a hello world's 26 imports were most of its cost over C's. */
+#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_PAR) && !defined(VU_WASI)
+#define VU_SOLO 1
+#define flockfile(f) ((void)(f))
+#define funlockfile(f) ((void)(f))
+#endif
 /* VU_FTL(T, name): a thread-local T, reached by name##_p(), for the state touched on every allocation,
    free, nested drop and task switch. On macOS a __thread variable's address is a call to
    _tlv_get_addr (12 instructions, two of them branches through registers). On arm64 macOS each
@@ -384,7 +394,14 @@ VU_FTL(vu_pst, vu_ps)
 VU_G int vu_ap_lost;
 /* the thread that is reporting a panic or ending the process (vu_report_lock), 0 for none */
 VU_G uintptr_t vu_reporter;
+#ifdef VU_SOLO
+VU_G char vu_tid;   /* (one thread) */
+/* (another thread's report or exit to wait for: none) */
+#define VU_PARK() _exit(101)
+#else
 VU_G __thread char vu_tid;   /* its address identifies the thread */
+#define VU_PARK() for (;;) pause()
+#endif
 /* A chunk about to be jumped out of (a panic, exit or eprint caught by vu_ap_jmp) notes the memory as
    lost first, then looks whether the process is already ending; if it is, the thread waits for the
    end instead, its frames (and what they hold) left as they are. The thread that ends the process
@@ -395,7 +412,7 @@ VU_G __thread char vu_tid;   /* its address identifies the thread */
 static inline void vu_ap_lose(void) {
     __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_SEQ_CST);
     uintptr_t r = __atomic_load_n(&vu_reporter, __ATOMIC_SEQ_CST);
-    if (r && r != (uintptr_t)&vu_tid) for (;;) pause();   /* (not the ending thread itself: an exit function's loop) */
+    if (r && r != (uintptr_t)&vu_tid) VU_PARK();   /* (not the ending thread itself: an exit function's loop) */
 }
 __attribute__((noreturn)) static void vu_exit101(void) {
     if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { fflush(NULL); _exit(101); }
@@ -649,7 +666,7 @@ VU_ONCE void vu_report_lock(void) {
     uintptr_t me = (uintptr_t)&vu_tid, expected = 0;
     if (__atomic_compare_exchange_n(&vu_reporter, &expected, me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
     if (expected == me) return;
-    for (;;) pause();
+    VU_PARK();
 }
 #endif
 #define VU_MAX_TRACE 12
@@ -4249,7 +4266,14 @@ __attribute__((cold, noinline)) VU_ONCE void vu_thread_guard_slow(void) {
     pthread_attr_t at;
     void *addr;
     size_t sz;
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(VU_SOLO) && defined(VU_MAIN_LINKED)
+    /* (the only thread that comes here is the process's own, with the stack vu build linked in, whose
+       top vu_guard_init took from vu_start's frame and which has its signal stack: three imports fewer) */
+    (void)at; (void)addr; (void)sz;
+    vu_t_hi = vu_stack_top;
+    vu_t_lo = vu_stack_top - vu_stack_size;
+    return;
+#elif defined(__APPLE__)
     /* macOS gives the top of the stack and its size */
     (void)at; (void)addr;
     sz = pthread_get_stacksize_np(pthread_self());
@@ -4939,7 +4963,7 @@ VU_ONCE void vu_ap_park(void) {
     vu_ap_jmp = NULL;
     __atomic_add_fetch(&a->parked, 1, __ATOMIC_SEQ_CST);
     vu_ap_failed(a, vu_ap_c);
-    for (;;) pause();
+    VU_PARK();
 }
 #endif
 /* (under vu_par_mu) a wait for vu_par_done, timed: a worker parked by a stack overflow can't signal */
@@ -5941,10 +5965,24 @@ VU_X28_FN(static, int, vu_start, (int argc, char **argv, int (*fn)(void), const 
 #ifdef VU_JSON_PANIC
     vu_json = true;
 #else
+#ifdef VU_SOLO
+    /* (VU_PANIC read from the environment as getenv would, which libc's start puts after argv's NULL:
+       getenv and strcmp are then two imports fewer, VU_SOLO above) */
+    for (char **e = argv + argc + 1; *e; e++) {
+        const char *v = *e, *n = "VU_PANIC=";
+        while (*n && *v == *n) { v++; n++; }
+        if (*n) continue;
+        vu_json = v[0] == 'j' && v[1] == 's' && v[2] == 'o' && v[3] == 'n' && !v[4];
+        break;
+    }
+#else
     const char *pj = getenv("VU_PANIC");
     vu_json = pj && strcmp(pj, "json") == 0;
 #endif
+#endif
+#ifndef VU_NO_SEED
     vu_seed_init();
+#endif
 #ifndef VU_WASI
     /* Output to a file or a pipe is kept in vu_obuf, 64 KB at a time (see vu_out) */
     if (!isatty(1)) { vu_ocap = VU_OBUF; atexit(vu_oflush_atexit); }

@@ -3553,6 +3553,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
 fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
+  let rt_at = out.len
   out.push(rt_runtime())
   # (a par for in C built without Vu's pool, -DVU_PAR, as bootstrap.sh builds the compiler's own seed
   # with a plain cc command: its chunks run in order on the calling thread)
@@ -3956,6 +3957,17 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
   twin_drops(&out)
   out.push("")
+  # A program none of whose C hashes (no map, set, SharedMap or memo table, no list search's index: what
+  # reads the per-run hash key) doesn't make that key: getentropy is then an import fewer, which dyld
+  # binds at every launch on macOS (Round 24E). Read from the C itself, everything but the runtime's
+  # own text (whose hashing functions are only reached through these names), so a new kind of table
+  # can't be missed (extern C files, included by name, aren't read: a program with any makes the key).
+  var hashes = g.has_extern
+  for i in 0..out.len:
+    if i != rt_at and not hashes:
+      for pat in ["vu_hash_int", "vu_siphash", "vu_fhash", "vu_lix", "vu_sip_k", "vu_hk"]:
+        if not hashes and out[i].find(pat, 0) >= 0: hashes = true
+  if not hashes: out[rt_at] = "#define VU_NO_SEED 1   /* (nothing hashes: no per-run key to make) */\n" + out[rt_at]
   return out
 
 # ============================================================================ driver
