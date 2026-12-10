@@ -10,12 +10,17 @@ self="$PWD/run_differential.sh"
 one() {
   local entry=$1 f args ref="" same=1 out w work key
   f=${entry%%|*}; args=${entry#*|}; work=$(mktemp -d)
+  local why="" n=0
+  # (each build its own file: macOS kills a signed program whose file was overwritten in place since
+  # it last ran, exit 137 with no output, which a load-dependent fraction of reruns hit)
   for mode in "" "--debug" "CLANG" "--malloc"; do
-    if [ "$mode" = CLANG ]; then CC=clang $VU build "$f" -o "$work/p" >/dev/null 2>&1 || { same=0; break; }
-    else $VU build "$f" $mode -o "$work/p" >/dev/null 2>&1 || { same=0; break; }; fi
-    out=$(cd "$work" && OMP_NUM_THREADS=3 timeout 60 ./p $args 2>&1 | md5sum)
-    [ -z "$ref" ] && ref=$out
-    [ "$out" = "$ref" ] || same=0
+    n=$((n+1))
+    if [ "$mode" = CLANG ]; then CC=clang $VU build "$f" -o "$work/p$n" >"$work/e" 2>&1 || { same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break; }
+    else $VU build "$f" $mode -o "$work/p$n" >"$work/e" 2>&1 || { same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break; }; fi
+    (cd "$work" && OMP_NUM_THREADS=3 timeout 60 ./p$n $args > "$work/o" 2>&1; echo "exit $?" >> "$work/o")
+    out=$(md5sum < "$work/o")
+    if [ -z "$ref" ]; then ref=$out; cp "$work/o" "$work/o0"
+    elif [ "$out" != "$ref" ]; then same=0; why="[$mode] output: $(diff "$work/o0" "$work/o" | head -c 300 | tr '\n' ' ')"; fi
   done
   $VU build "$f" --emit-c "$work/c.c" -o "$work/p" >/dev/null 2>&1
   # -Wno-infinite-recursion: that warning describes the Vu program (a function that can only end
@@ -30,7 +35,7 @@ one() {
   fi
   rm -rf "$work"
   if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; fi
-  if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; fi
+  if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; echo "      $why"; fi
 }
 if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
 
