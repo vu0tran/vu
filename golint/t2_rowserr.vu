@@ -1,0 +1,163 @@
+# rowserrcheck (github.com/golangci/rowserrcheck v0.0.0-20260419091836-c5f79b8a11ba, passes/rowserr)
+# over the package's SSA: calls returning a Rows (of database/sql and the `packages` setting's) whose
+# result never reaches a call of Err. Ported with its quirks (a rows value passed to any function of
+# the package with a body counts as checked).
+
+import tc
+import pkg
+import gossa
+import sc_g3
+import t2
+import t2_noctx
+from gossa import S, V_FUNC, V_PARAM, V_FREEVAR, V_GLOBAL, V_BUILTIN, I_PHI, I_CALL, I_DEFER, I_STORE, I_MAKECLOSURE, I_UNOP, I_FIELDADDR
+
+type R:
+  rows_t: Int       # *Rows
+  iface: Int        # Rows's underlying interface, 0
+  depth: Int
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, pkgs: [Str], var out: [pkg.Issue]):
+  var all: [Str] = []
+  for x in pkgs: all.push(x + "")
+  all.push("database/sql")
+  let pi = s.pi
+  let imps = t2_noctx.imports(g, pi)
+  let funcs = t2.src_funcs(g, s)
+  var seen: {Int: Bool} = {}
+  for path in all:
+    # (Prog.ImportedPackage: the direct imports; the package itself isn't importable)
+    var ppi = -1
+    if path in imps: ppi = g.bypath.get(path, -1)
+    if ppi < 0: continue
+    let o = tc.scope_get(&g, fs, ppi, "Rows")
+    if o < 0 or g.ok[o] != tc.O_TYPE: continue
+    let nt = tc.obj_type(&g, fs, o)
+    if nt <= 0 or g.tk[nt] != tc.TY_NAMED: continue
+    var r = R(tc.ptr_to(&g, nt), 0, 0)
+    let u = tc.under(&g, fs, nt)
+    if u > 0 and g.tk[u] == tc.TY_IFACE: r.iface = u
+    for f in funcs:
+      var ref_fn = false
+      for t in gossa.sig_results(&g, fs, s.fns[f].sig):
+        if gossa.identical(&g, fs, t, r.rows_t): ref_fn = true
+      if ref_fn: continue
+      for b in s.fns[f].blocks:
+        let ins = s.bins[b]
+        for i in 0..ins.len:
+          r.depth = 0
+          # (the same diagnostic twice, from a package listed twice, is reported once)
+          if missing(&g, fs, s, &r, b, i) and not (ins[i] in seen):
+            seen[ins[i]] = true
+            out.push(pkg.Issue(s.fns[f].file, s.vpos[ins[i]], "rowserrcheck", "rows.Err must be checked", out.len))
+
+fn is_rows(var g: tc.Prog, fs: Fs, r: R, t: Int) -> Bool:
+  if t <= 0: return false
+  if gossa.identical(&g, fs, t, r.rows_t): return true
+  return r.iface > 0 and sc_g3.implements(&g, fs, t, r.iface)
+
+fn refs(s: S, v: Int) -> [Int]:
+  var out: [Int] = []
+  if not gossa.has_refs(s, v): return out
+  for x in s.refs[v]:
+    if not s.vdead[x]: out.push(x)
+  return out
+
+# errCallMissing
+fn missing(var g: tc.Prog, fs: Fs, s: S, var r: R, b: Int, i: Int) -> Bool:
+  let c = s.bins[b][i]
+  if s.vk[c] != I_CALL: return false
+  var hit = false
+  for t in result_types(g, s.vt[c]):
+    if is_rows(&g, fs, r, t): hit = true
+  if not hit: return false
+  if r.depth > 50: return false
+  r.depth += 1
+  for cref in refs(s, c):
+    let val = rows_val(&g, fs, s, r, cref)
+    if val < 0: continue
+    if not gossa.has_refs(s, val): return false
+    let rr = refs(s, val)
+    if rr.len == 0: continue
+    for x in rr:
+      if err_called(&g, fs, s, &r, x): return false
+  return true
+
+fn result_types(g: tc.Prog, t: Int) -> [Int]:
+  if t <= 0: return []
+  if g.tk[t] == tc.TY_TUPLE: return tc.tlist(g, t)
+  return [t]
+
+# getRowsVal
+fn rows_val(var g: tc.Prog, fs: Fs, s: S, r: R, x: Int) -> Int:
+  let kd = s.vk[x]
+  if kd == I_CALL:
+    let ops = s.vops[x]
+    if ops.len == 2 and ops[1] >= 0 and is_rows(&g, fs, r, s.vt[ops[1]]): return ops[1]
+    return -1
+  if not gossa.is_value_kind(kd): return -1
+  if is_rows(&g, fs, r, s.vt[x]): return x
+  return -1
+
+fn err_called(var g: tc.Prog, fs: Fs, s: S, var r: R, x: Int) -> Bool:
+  let kd = s.vk[x]
+  if kd == I_PHI:
+    for y in refs(s, x):
+      if err_called(&g, fs, s, &r, y): return true
+  elif kd == I_STORE:
+    let addr = s.vops[x][0]
+    if not gossa.has_refs(s, addr): return false
+    for a in refs(s, addr):
+      if s.vk[a] == I_MAKECLOSURE:
+        let fv = s.vops[a][0]
+        let called = closure_called(s, a)
+        if called_in(&g, fs, s, &r, s.vi[fv], called): return true
+      elif s.vk[a] == I_UNOP:
+        for y in refs(s, a):
+          if err_called(&g, fs, s, &r, y): return true
+  elif kd == I_CALL:
+    if is_err_call(g, s, x): return true
+    let fv = s.vops[x][0]
+    if s.vi[x] < 0 and fv >= 0 and s.vk[fv] == V_FUNC:
+      let f = s.vi[fv]
+      for b in s.fns[f].blocks:
+        for i in 0..s.bins[b].len:
+          if not missing(&g, fs, s, &r, b, i): return true
+  elif kd == I_FIELDADDR:
+    for y in refs(s, x):
+      if s.vk[y] != I_UNOP: continue
+      for z in refs(s, y):
+        if is_err_call(g, s, z): return true
+  return false
+
+# Value.Name() (what isErrCall compares with "Err"); "" for registers and constants
+fn simple_name(s: S, v: Int) -> Str:
+  if v < 0: return ""
+  let kd = s.vk[v]
+  if kd == V_FUNC: return s.fns[s.vi[v]].name
+  if kd == V_PARAM or kd == V_FREEVAR or kd == V_GLOBAL or kd == V_BUILTIN: return s.vs[v]
+  return ""
+
+fn is_err_call(g: tc.Prog, s: S, x: Int) -> Bool:
+  let kd = s.vk[x]
+  if kd != I_CALL and kd != I_DEFER: return false
+  if simple_name(s, s.vops[x][0]) == "Err": return true
+  if s.vi[x] >= 0 and g.oname[s.vi[x]] == "Err": return true
+  return false
+
+fn closure_called(s: S, c: Int) -> Bool:
+  for y in refs(s, c):
+    if s.vk[y] == I_CALL or s.vk[y] == I_DEFER: return true
+  return false
+
+# calledInFunc
+fn called_in(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int, called: Bool) -> Bool:
+  for b in s.fns[f].blocks:
+    let ins = s.bins[b]
+    for i in 0..ins.len:
+      let x = ins[i]
+      if s.vk[x] == I_UNOP:
+        for y in refs(s, x):
+          if s.vk[y] == I_CALL and simple_name(s, s.vops[y][0]) == "Err" and called: return true
+      else:
+        if missing(&g, fs, s, &r, b, i) or not called: return false
+  return false
