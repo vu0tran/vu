@@ -16900,6 +16900,72 @@ on some runs) is a guess that fits the failures (only on Linux x86-64, only some
 run_quick on 76 panic and leak tests, try.sh on 4652 (ASan clean, same output); CI on Linux is the
 real check.
 
+## vgolint: golangci-lint's `fmt` and its formatters gofumpt, gci and golines (branch vgl-fmt)
+
+golangci-lint 2.14.0's formatters, in `fmt`, in `run` ("File is not properly formatted") and in
+`run --fix`, byte for byte as its release binary:
+
+- **`vgolint fmt`** (`fmtcmd.vu`): golangci-lint's flags and help (`-c`, `--no-config`, `-E`,
+  `-d/--diff`, `--diff-colored`, `--stdin`), the walk, `formatters.exclusions` (paths, warn-unused,
+  generated), parse-error warnings, exit codes. The formatters run as golangci-lint's MetaFormatter
+  runs them (`metafmt.vu`: gofmt, gofumpt, goimports, swaggo, gci, golines, each with its
+  `formatters.settings`); `run --fix` formats the files it changes with the same chain.
+- **gofumpt** v0.12.0 (`gofumpt.vu`): its rules, `module-path`, `extra-rules` (and the deprecation
+  warning golangci-lint prints, once in `fmt` and twice in `run`), `extra.*`, the Go version from
+  `run.go`, else the nearest go.mod's toolchain or go line, else `go env GOVERSION`.
+- **gci** v0.13.7 (`gci.vu`): sections (with the tail golangci-lint's config decoding leaves from its
+  default `[standard, default]`), `custom-order`, `no-lex-order`, `localmodule`, gci's own import
+  parser and its quirks (a tie between equally specific sections drops the imports), its errors.
+- **golines** v0.15.0 (`golines.vu`): the annotation rounds, golines' line breaks for calls,
+  parameters, composite literals, case lists, `&&`/`||` and method chains, struct tag alignment and
+  comment shortening. golines edits a dave/dst tree; here its line breaks become text edits of the
+  annotated source, which is parsed and printed again. What dst's restorer does to comments had to
+  be reproduced where it shows: a comment it makes a statement's End decoration (a hanging indent,
+  or no decoration point after it) brings its own line break, so an empty line appears after the
+  break golines adds; a same-line comment moved under a value spec lines up as its Comment field,
+  under other nodes it stays indented; annotations take their node's column; doc comments aren't
+  reformatted in a round unless the file has an import block (go/format.Node then prints it twice).
+- The Go parser's errors as go/parser words them (scanner errors for numbers, escapes, runes,
+  illegal characters, NUL and BOM; "expected X, found Y"), since formatters print them.
+
+**Measured** (`fmt -d` over copies of x/tools v0.50.0, x/net v0.59.0, x/crypto v0.57.0 and x/mod
+v0.41.0, 2370 files): identical output, stderr and exit code under 15 configs (gofmt; goimports;
+gofumpt plain, with all extras, at Go 1.12; gci default, custom order with three sections, seven sections with
+localmodule outside a module (the same error); gofmt, gofumpt, goimports and gci together; golines default, 80/tab
+8/shorten-comments, 120 without tag or chain changes, 60 with shorten-comments, 60 after the four
+others; no formatter). `run` text, JSON and `--fix` identical on
+each module with gofumpt, gci, golines and all formatters. Instructions retired, golangci-lint then
+vgolint: gofmt 10.9 G / 5.4 G, goimports 69.5 G / 11.7 G, gofumpt 23.4 G / 11.7 G, gci 22.5 G /
+6.5 G, golines 91.4 G / 24.4 G (6.0 s / 2.0 s), all five 313.7 G / 77.0 G (34.3 s / 6.4 s; the
+machine was shared, so the wall times are rough). `tools/fixtest.sh`: 7 of 7 (new cases gofumpt,
+gci, golines, expected files written by golangci-lint).
+
+Attack rounds:
+1. `fmt` on hand-made modules (every flag, bad flags and configs, help, colors, stdin, generated
+   files, parse errors): the parser hung on `x := 1 + y := 2` and on `import`, `package`, `)` or `]`
+   where a statement goes (an error didn't stop the token loop); errors at end of file were placed a
+   line too far; scanner errors were missing or worded differently: fixed.
+2. gofumpt and gci over the corpus and their testdata: `run --fix` failed offline with "go list
+   returned no import names" (test dependencies not downloaded: now `go list -e`); `sections:
+   [standard]` didn't keep golangci-lint's default tail; the `extra-rules` warning was missing; gci
+   was still listed as not implemented in `run`: fixed.
+3. golines over the corpus (723 files changed by the default settings): 471 identical at first; the
+   rest were dst's behaviour above, one at a time, until all 723 and then the other four settings
+   were identical.
+4. golines' 25 testdata files and 9 hand-written cases (tags, interfaces, generics, comments in
+   argument lists, CRLF, an empty file, a parse error, Unicode, build lines) under five settings: an
+   annotation before a closing brace attaches to the End of the field before it (golines' HasTail),
+   which wasn't followed; go/parser's ", found X" was missing from four of its messages: fixed.
+5. 4 more hand-written cases (comments around every kind of break, if/for/switch headers, sends,
+   unary operators, labels, raw strings with annotation-like lines, generics' struct tags) under
+   the five settings, and one of them with two earlier ones under six more (max-len 1, 0, -5 with
+   tab-len -2, and 100000; 30 with tab-len 0; 40 with tab-len 1): nothing found.
+
+Not done or not the same: swaggo (an enabled swaggo is skipped with a warning); goimports in `fmt`
+doesn't add missing imports or remove unused ones (gofumpt's testdata with goimports enabled
+differs for that); a file that doesn't parse gets only go/parser's first error, without "(and N
+more errors)". Not checked: Windows, and code outside the four modules and the cases above.
+
 ## vgolint: gocritic (branch vgl-gocritic)
 
 gocritic as golangci-lint 2.14.0 runs it (go-critic v0.15.0), the fourth most enabled linter vgolint
@@ -17195,3 +17261,134 @@ warnings); run_quick.sh on panic, trace, line, module and debug (93 passed); run
 passed (on macOS with `detect_leaks=0`, which macOS ASan doesn't support); run_debug.py 37 passed;
 run_tools.py 63 passed; run_cli.sh 85 passed and 1 failed (`build --static`, which macOS can't link).
 Not run: the gate, gdb (not installed here), and Linux.
+
+## vgolint: golangci-lint's `fmt` and its formatters gofumpt, gci and golines (branch vgl-fmt)
+
+
+## vgolint: the remaining drop-in gaps (branch vgl-misc)
+
+vgl-fmt and vgl-gocritic merged, then six parts: goimports' import fixing, gocritic's two regexp
+checkers, the swaggo formatter, go/parser's error recovery, the `formatters`/`migrate`/`custom`
+commands, and typecheck issues in every run. Everything below is compared with golangci-lint
+2.14.0 (darwin-arm64) byte for byte: stdout, stderr, exit status, files written, JSON.
+
+### goimports: imports.Process's fixes
+
+`fmt`, `run` and `run --fix` now remove unused imports and add missing ones as x/tools v0.50.0's
+fix.go does with golangci-lint's settings (impfix.vu, impenv.vu, stdsyms.vu): the three passes,
+the standard library manifest, sibling files' globals and imports, the module resolver (go env,
+go list -m, roots nearest first: GOROOT, main modules, dependencies, the whole module cache; vendor,
+workspace and GOPATH modes from the same code), candidates by distance, path length and path, the
+first with every symbol; astutil's AddNamedImport/DeleteNamedImport with their comment handling.
+Before, goimports only gave the result for code that compiles (package names from the type
+checker). Formatters' issues in cgo files are reported too, as golangci-lint reports them with cgo
+on: positions in cgo's output (the JSON offset counts cgo's header and `import "C"`'s rewrite), no
+fixes; `run --fix` formats those files.
+
+Not done or not the same: swaggo (an enabled swaggo is skipped with a warning); goimports in `fmt`
+doesn't add missing imports or remove unused ones (gofumpt's testdata with goimports enabled
+differs for that); a file that doesn't parse gets only go/parser's first error, without "(and N
+more errors)". Not checked: Windows, and code outside the four modules and the cases above.
+
+- x/tools' own imports test sources (150 files, 882 diff lines), 20 hand-written cases, 360 package
+  folders from the module cache with imports dropped, thinned or padded (953 files): `fmt -d`
+  identical but for ties golangci-lint breaks by Go map order (text/template vs html/template,
+  go/scanner vs text/scanner, runtime/pprof vs net/http/pprof, encoding/json vs encoding/json/v2: a
+  different pick on each of its runs; vgolint takes the manifest's order). A copy of x/tools v0.50.0
+  with 136 files' imports dropped or thinned: 2,410 diff lines identical but one such tie; `run
+  --fix` on it: identical files and output. `run` text and JSON, `run --fix`: identical on tools/impcases,
+  tools/fmtcases (all formatters), the hand-written cases; `tools/fixtest.sh` 9 of 9.
+- Speed: `fmt -d` on that x/tools copy, golangci-lint 2,351.6 G instructions (109.4 s: it scans the
+  module cache again for each file missing an import), vgolint 57.8 G (4.7 s: one IEnv per run or
+  worker keeps the scan). `run` with goimports alone on x/tools as published: 6.41-6.69 G before,
+  6.83 G after; the standard set 9.85 G both.
+
+### gocritic: badRegexp and regexpSimplify (branch vgl-misc-regex, merged)
+
+quasilyte/regex/syntax ported (gc_rx.vu) with both checkers; gocritic's repeated diagnostics at one
+position kept once; tc folds `string(rune(N))` constants. Against an oracle built from the pinned
+sources: 220,000 patterns through the parser, about 480,000 through the checkers, identical;
+against golangci-lint: go-critic's testdata (199 issues), 2,790 patterns harvested from the module
+cache (564 issues) and 12,000 random patterns, identical. x/tools with gocritic `enable-all`
+7.130 G to 7.168 G (+0.5%). Five attack rounds in the fork; the last found nothing. Not done:
+patterns of 64 KiB or more (golangci-lint crashes there).
+
+### swaggo (branch vgl-misc-swaggo, merged)
+
+golangci-lint's swaggoswag formatter (swaggo.vu): Swag attribute comments aligned through
+text/tabwriter, then imports.Process, in `fmt`, `run` and `run --fix`, including the analyzer's diff
+of the file's slice after its in-place edits (go/printer's buffer capacity), its run error, and
+cgo files. 15 of 15 testdata files, 528 real files, `fmt -d` on a corpus identical (59,810 lines),
+`run`/JSON/`--fix` identical on generated modules and x/mod. Six attack rounds in the fork; the
+last found nothing.
+
+### Parse errors: go/parser's recovery (branch vgl-misc-perr, merged)
+
+perr.vu ports go/scanner and go/parser 1.27 with every error path (the same-line discard, the
+bailout after 10 errors, advance's sync sets, `//line` positions), errors only. Formatter warnings
+in `fmt`, `fmt -d`, `--stdin` and `run --fix`, and the package-clause failure, print go/parser's
+list ("... (and N more errors)"). fparse now rejects what go/parser rejects ('=' in an expression,
+imports after declarations, misplaced '...', missing type constraints, non-letter Unicode in
+identifiers). 36,000 mutated module-cache files and 230 hand-written ones: error lists identical to
+go/parser's in plain, AllErrors and PackageClauseOnly modes; warnings of all six formatters
+identical on 4,900 broken files. `fmt -d` on x/tools (1,286 files): +0.7% instructions. Attack
+rounds: (1) five fparse acceptance gaps; (2) file names in gofmt, goimports, gci and swaggo
+messages, golines' fragment parse, the package-clause message; (3) a wrapped `//line` number; (4)
+nothing.
+
+### Commands (branch vgl-misc-cmds, merged)
+
+`migrate`, `formatters`, `custom`, `completion`, and golangci-lint's help text and cobra's errors
+for every command. `migrate` on golangci-lint's 163 testdata inputs: identical (stdout, stderr,
+exit code, output file, backup name and mode) in yaml, toml and json output and with
+`--skip-validation`; 141 adversarial configs identical but the order of several schema errors,
+random in golangci-lint. CLI cases: 105 of 108 (the version string, the older `linters` list).
+`custom` checks `.custom-gcl.yml` exactly, then stops before the clone and build with an error
+saying so. Seven attack rounds, each found something (duration messages, U+2028 folding,
+float-to-int saturation, an emitter bug after empty `{}`, NEL folding, timestamps, JSON NaN/Inf,
+encoding/json's errors, YAML duplicate keys and escapes, TOML redefinitions, YAML tags and BOM);
+the parser fixes also apply to `run`. After the merge: `--no-cache` and the hidden debug commands
+had become unknown to cobra's parsing; both fixed.
+
+### typecheck issues in every run
+
+golangci-lint reports a package it can't load or parse as `typecheck` issues even when its linters
+only parse (revive, misspell, formatters), and then nothing else. vgolint did that only in strict
+runs, through `go list -export`, and otherwise printed its own `typechecking error` line with exit
+code 7. Now: a file that doesn't parse gives go/parser's errors (perr) as typecheck issues in every
+run, two package names in a folder go list's error, and the run reports those issues alone; when a
+linter loads types (golangci-lint's `WithLoadForGoAnalysis` list) the go command's compile errors
+for those packages are added. Strict runs ask `go list -e -export` only when such a linter is on
+(before, a formatters-only CI run compiled and reported compile errors golangci-lint doesn't), and
+read each package's Error and DepsErrors as go/packages does: test variants (an error in a test
+file), positioned load errors, import cycles, missing modules (`could not import`), a broken
+dependency outside the patterns, build constraints (logged). Cases under revive alone, misspell
+alone, the standard set and gofmt alone, strict and not (18 case folders): 125 of 144 identical;
+of the 19 left, 11 are compile errors, import cycles and missing modules in runs that don't ask the
+go command (not strict, or only parsing linters), 8 a `//line` directive in a broken file. With several broken packages golangci-lint reports a different subset on each run
+(its runner cancels the rest when one fails); vgolint reports all.
+
+Attack rounds on the goimports and typecheck parts (mine):
+
+1. Stdlib, siblings, module deps, outside a module (`imp-debug` against `fmt -d`): identical.
+2. x/tools' test sources, 20 adversarial cases, `run`/JSON/`--fix`: cgo files reported by every
+   formatter in golangci-lint (vgolint skipped them; the reason given in the code was wrong on a
+   native build: with cgo on they're analyzed through cgo's output); `run --fix` then failed with
+   "missing source hash" for an issue without fixes. Both fixed.
+3. 360 mangled package folders: parse error messages ("(and N more errors)", "missing ',' in
+   composite literal"), handed to the perr fork; the rest map-order ties.
+4. Typecheck cases: source lines of broken files printed from parse.vu's truncated line table;
+   load errors from strict go list printed raw; the dependency/test-variant forms; a symbolic link
+   in the working directory (go's $PWD) making paths `../../..`. Fixed.
+5. The x/tools copy (fmt -d, --fix): one map-order tie, nothing else.
+6. Local prefixes with gci after goimports, dot and renamed imports, an import line gci's own
+   output can't parse (`"fmt" /* c */ ; "os"`): golangci-lint fails the run with gci's error
+   (exit 3, no fixes applied); vgolint dropped the error. Fixed (`gci_issues` returns it as a run
+   error).
+7. The same cases (map-order ties only) and the three corpora again (`fmt -d`, 7,748 diff lines,
+   identical): nothing found.
+
+Not checked or not done: GOPATH mode and vendored modules beyond a few cases; x/tools' module index
+(golangci-lint 2.14.0 didn't create one in these runs); `//line` directives in typecheck issues
+(golangci-lint warns it can't read the named file); non-strict compile errors, import cycles and
+missing modules; cgo's errors from go list in syntax-only runs.

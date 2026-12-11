@@ -449,7 +449,7 @@ fn intersperse_comments(var p: Pr, t: FT, next: Ps, tok: Int) -> Int:
       cts.push(t.s[at(t, gl, i)] + "")
     var changed = false
     let first = at(t, gl, 0)
-    if tok != T_IDENT and p.last_tok != K_IMPORT and pos_for(t, t.p0[first]).col == 1 and same_ps(pos_for(t, fparse.nend(t, g) + 1), next):
+    if not t.nodoc and tok != T_IDENT and p.last_tok != K_IMPORT and pos_for(t, t.p0[first]).col == 1 and same_ps(pos_for(t, fparse.nend(t, g) + 1), next):
       var nts: [Str] = []
       let did = doccmt.format_doc(cts, &nts)
       changed = true
@@ -2051,6 +2051,91 @@ fn fprint(var t: FT) -> Str:
   build_lmap(&t)
   return trim_text(tabwriter(fprint_raw(t)))
 
+# The sizes of the writes go/printer's trimmer makes to its output (a bytes.Buffer) printing t:
+# the tabwriter writes each cell's text on its own (write0), and the trimmer writes the text of
+# each write it gets in pieces (at spaces, line breaks and escapes), keeping only the pending
+# spaces between writes. (Callers work out the Buffer's capacity from them.)
+fn fprint_writes(var t: FT) -> [Int]:
+  build_lmap(&t)
+  var marks: [Int] = []
+  let tw = tabwriter_marked(fprint_raw(t), true, &marks)
+  var out: [Int] = []
+  var space = 0
+  var at = 0
+  var k = 0
+  while at < tw.len:
+    var end = tw.len
+    if k < marks.len:
+      if marks[k] > at: end = marks[k]
+      else:
+        end = marks[k + 1]
+        k += 2
+    trim_write(tw, at, end, &space, &out)
+    at = end
+  return out
+
+# trimmer.Write(data[a..b]) from its inSpace state (where every Write leaves it): the sizes written
+fn trim_write(data: Str, a: Int, b: Int, var space: Int, var out: [Int]):
+  var state = 0
+  var m = a
+  var i = a
+  while i < b:
+    let c = data[i]
+    if state == 0:
+      if c == 9 or c == 32 or c == 11: space += 1
+      elif c == 10 or c == 12:
+        space = 0
+        out.push(1)
+      elif c == 255:
+        out.push(space)
+        state = 1
+        m = i + 1
+      else:
+        out.push(space)
+        state = 2
+        m = i
+    elif state == 1:
+      if c == 255:
+        out.push(i - m)
+        space = 0
+        state = 0
+    else:
+      if c == 9 or c == 32 or c == 11:
+        out.push(i - m)
+        space = 1
+        state = 0
+      elif c == 10 or c == 12:
+        out.push(i - m)
+        space = 0
+        state = 0
+        out.push(1)
+      elif c == 255:
+        out.push(i - m)
+        state = 1
+        m = i + 1
+    i += 1
+  if state != 0:
+    out.push(b - m)
+    space = 0
+
+# go/format.Node for a statement, declaration or expression: printed without the file's comments
+# (go/printer then uses the nodes' own), through the tabwriter and the trimmer
+fn fprint_node(var t: FT, n: Int) -> Str:
+  build_lmap(&t)
+  var p = new_pr(false)
+  next_comment(&p, t)
+  let k = t.k[n]
+  if k >= BADSTMT and k <= RANGE:
+    if k == LABELED: p.indent = 1
+    stmt(&p, t, n, false)
+  elif k == GENDECL or k == FUNCDECL or k == BADDECL: decl(&p, t, n)
+  else: expr(&p, t, n)
+  p.isemi = false
+  flush(&p, t, Ps(INFINITY, INFINITY, 0), T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return trim_text(tabwriter(out))
+
 # the printer's output before the tabwriter and the trimmer
 fn fprint_raw(t: FT) -> Str:
   var p = new_pr(false)
@@ -2157,6 +2242,8 @@ type TW:
   lstart: [Int]     # each line's first cell
   widths: [Int]
   out: Str
+  mark: Bool = false
+  marks: [Int] = []   # (when mark: each cell text write0 as its start and end in out)
   minw: Int = 0      # (tabwriter_fprint: printer.Fprint's own tabwriter: minwidth 8, padchar '\t', no TabIndent)
   tabpad: Bool = false
 
@@ -2196,10 +2283,15 @@ fn tw_write_lines(var w: TW, line0: Int, line1: Int, csize: Int):
         if j < w.widths.len: tw_padding(&w, width, w.widths[j], use_tabs)
       else:
         use_tabs = false
+        if w.mark: w.marks.push(w.out.len)
         w.out += w.src[st..st + size]
+        if w.mark: w.marks.push(w.out.len)
         if j < w.widths.len: tw_padding(&w, width, w.widths[j], false)
     if i + 1 == w.lstart.len:
-      if csize > 0: w.out += w.src[w.cstart..w.cstart + csize]
+      if csize > 0:
+        if w.mark: w.marks.push(w.out.len)
+        w.out += w.src[w.cstart..w.cstart + csize]
+        if w.mark: w.marks.push(w.out.len)
     else: w.out += "\n"
 
 fn tw_format(var w: TW, line0_: Int, line1: Int, csize: Int):
@@ -2253,8 +2345,19 @@ fn tabwriter_fprint(own s: Str) -> Str:
   return tabwriter_mode(s, 8, true)
 
 fn tabwriter_mode(own s: Str, minw: Int, tabpad: Bool) -> Str:
+  var marks: [Int] = []
+  return tabwriter_full(s, minw, tabpad, false, &marks)
+
+# (mark: marks gets the cell texts' writes, as start and end offsets in the output)
+fn tabwriter_marked(own s: Str, mark: Bool, var marks: [Int]) -> Str:
+  return tabwriter_full(s, 0, false, mark, &marks)
+
+fn tabwriter_full(own s: Str, minw: Int, tabpad: Bool, mark: Bool, var marks: [Int]) -> Str:
   let ln = s.len
-  var w = TW(s, 0, 0, false, [], [0], [], "", minw, tabpad)
+  var w = TW(s, 0, 0, false, [], [0], [], "")
+  w.minw = minw
+  w.tabpad = tabpad
+  w.mark = mark
   w.out.reserve(ln + ln / 4)
   var i = 0
   while i < ln:
@@ -2283,6 +2386,7 @@ fn tabwriter_mode(own s: Str, minw: Int, tabpad: Bool) -> Str:
       continue
     i += utf8_size(w.src, i, ln)
   tw_flush(&w, ln)
+  swap(&marks, &w.marks)
   var out = ""
   swap(&out, &w.out)
   return out

@@ -815,9 +815,18 @@ fn file_issues(src: Str, fi: Int, simplify: Bool, rules: [Rule], var out: [pkg.I
   var err = ""
   let res = format(src, simplify, rules, &err)
   if err.len > 0: return err
-  if res == src: return ""
-  let chs = changes_of(diff(src, res))
-  # token.File's lines (none starting at the end)
+  issues_of(src, res, fi, "gofmt", &out)
+  return ""
+
+# A formatter's issues for a file whose formatted text is res (none when it's the same)
+fn issues_of(src: Str, res: Str, fi: Int, linter: Str, var out: [pkg.Issue]):
+  diff_issues(src, src, res, fi, linter, &out)
+
+# The same with the diff taken from old (what the analyzer's slice holds: swaggo writes into it)
+# and the positions from the file's text src.
+fn diff_issues(src: Str, old: Str, res: Str, fi: Int, linter: Str, var out: [pkg.Issue]):
+  if res == old: return
+  let chs = changes_of(diff(old, res))
   var starts: [Int] = [0]
   for i in 0..src.len:
     if src[i] == '\n' and i + 1 < src.len: starts.push(i + 1)
@@ -830,5 +839,4 @@ fn file_issues(src: Str, fi: Int, simplify: Bool, rules: [Rule], var out: [pkg.I
     var endo = src.len
     if c.to < lc: endo = starts[c.to] - 1
     let fix = pkg.text_fix(start, endo, "\n".join(c.lines), "")
-    out.push(pkg.Issue(fi, start, "gofmt", "File is not properly formatted", 0, -1, "", false, fix))
-  return ""
+    out.push(pkg.Issue(fi, start, linter + "", "File is not properly formatted", 0, -1, "", false, fix))

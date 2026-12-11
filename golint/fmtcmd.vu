@@ -1,0 +1,528 @@
+# `golangci-lint fmt` (v2.14.0: pkg/commands/fmt.go and pkg/goformat/runner.go): the formatters
+# config (formatters.enable, or -E/--enable instead of it; formatters.settings and
+# formatters.exclusions), the arguments walked as filepath.Walk walks them (vendor, testdata,
+# node_modules and dot folders skipped), generated files left alone (formatters.exclusions.generated,
+# lax by default), each file formatted with the MetaFormatter and rewritten, or with --diff printed as
+# a unified diff (--diff-colored: through chroma's diff lexer and 8-colour terminal formatter, as
+# golangci-lint does), or with --stdin standard input formatted to standard output.
+
+import perr
+import cfg
+import doc
+import rx
+import scan
+import gofmt
+import goimports
+import impenv
+import fparse
+import metafmt
+import gci
+
+type FOpts:
+  config: Str
+  no_config: Bool
+  enable: [Str]
+  has_enable: Bool
+  diff: Bool
+  colored: Bool
+  stdin: Bool
+  args: [Str]
+  help: Bool
+
+fn fail_cmd(msg: Str):
+  eprint("Error: " + msg)
+  eprint("The command is terminated due to an error: " + msg)
+  exit(3)
+
+fn print_help():
+  print("Format Go source files.")
+  print("")
+  print("Usage:")
+  print("  golangci-lint fmt [flags]")
+  print("")
+  print("Flags:")
+  print("  -c, --config PATH      Read config from file path PATH")
+  print("      --no-config        Don't read config file")
+  print("  -E, --enable strings   Enable specific formatter")
+  print("  -d, --diff             Display diffs instead of rewriting files")
+  print("      --diff-colored     Display diffs instead of rewriting files (with colors)")
+  print("      --stdin            Use standard input for piping source files")
+  print("")
+  print("Global Flags:")
+  print("      --color string   Use color when printing; can be 'always', 'auto', or 'never' (default \"auto\")")
+  print("  -h, --help           Help for a command")
+  print("  -v, --verbose        Verbose output")
+
+fn parse_bool(v: Str, var ok: Bool) -> Bool:
+  ok = true
+  if v in ["1", "t", "T", "TRUE", "true", "True"]: return true
+  if v in ["0", "f", "F", "FALSE", "false", "False"]: return false
+  ok = false
+  return false
+
+fn long_of(c: Str) -> Str:
+  if c == "c": return "config"
+  if c == "E": return "enable"
+  if c == "d": return "diff"
+  if c == "h": return "help"
+  if c == "v": return "verbose"
+  return ""
+
+fn short_of(name: Str) -> Str:
+  if name == "config": return "c"
+  if name == "enable": return "E"
+  if name == "diff": return "d"
+  if name == "help": return "h"
+  if name == "verbose": return "v"
+  return ""
+
+fn is_bool(name: Str) -> Bool:
+  return name in ["no-config", "diff", "diff-colored", "stdin", "help", "verbose"]
+
+fn flag_label(name: Str) -> Str:
+  let sh = short_of(name)
+  if sh.len > 0: return "-" + sh + ", --" + name
+  return "--" + name
+
+fn set_flag(var o: FOpts, name: Str, val: Str):
+  if is_bool(name):
+    var ok = false
+    let b = parse_bool(val, &ok)
+    if not ok: fail_cmd("invalid argument \"" + val + "\" for \"" + flag_label(name) + "\" flag: strconv.ParseBool: parsing \"" + val + "\": invalid syntax")
+    if name == "no-config": o.no_config = b
+    elif name == "diff": o.diff = b
+    elif name == "diff-colored": o.colored = b
+    elif name == "stdin": o.stdin = b
+    elif name == "help": o.help = b
+    return
+  if name == "config": o.config = val + ""
+  elif name == "enable":
+    if not o.has_enable: o.enable = []
+    o.has_enable = true
+    if val.len > 0:
+      for x in val.split(","): o.enable.push(x + "")
+  elif name == "color":
+    if not (val in ["always", "auto", "never"]):
+      eprint("level=fatal msg=\"invalid value \\\"" + val + "\\\" for --color; must be 'always', 'auto', or 'never'\"")
+      exit(1)
+
+# pflag's parsing of fmt's flags
+fn parse_flags(argv: [Str], start: Int) -> FOpts:
+  var o = FOpts("", false, [], false, false, false, false, [], false)
+  var i = start
+  var only_args = false
+  while i < argv.len:
+    let a = argv[i]
+    i += 1
+    if only_args or a == "-" or not a.startswith("-"):
+      o.args.push(a + "")
+      continue
+    if a == "--":
+      only_args = true
+      continue
+    if a.startswith("--"):
+      var name = a[2..a.len]
+      var val = ""
+      var has_val = false
+      let eq = name.find("=")
+      if eq >= 0:
+        val = name[eq + 1..name.len]
+        name = name[0..eq]
+        has_val = true
+      if not is_bool(name) and not (name in ["config", "enable", "color"]): fail_cmd("unknown flag: --" + name)
+      if is_bool(name):
+        if not has_val: val = "true"
+      elif not has_val:
+        if i >= argv.len: fail_cmd("flag needs an argument: --" + name)
+        val = argv[i] + ""
+        i += 1
+      set_flag(&o, name, val)
+      continue
+    # shorthand flags, several bool ones may share a dash
+    var j = 1
+    while j < a.len:
+      let c = a[j..j + 1]
+      let name = long_of(c)
+      if name.len == 0: fail_cmd("unknown shorthand flag: '" + c + "' in " + a)
+      if is_bool(name):
+        if j + 1 < a.len and a[j + 1] == '=':
+          set_flag(&o, name, a[j + 2..a.len])
+          j = a.len
+        else:
+          set_flag(&o, name, "true")
+          j += 1
+        continue
+      var val = ""
+      if j + 1 < a.len:
+        val = a[j + 1..a.len]
+        if val.startswith("="): val = val[1..val.len]
+      else:
+        if i >= argv.len: fail_cmd("flag needs an argument: '" + c + "' in -" + c)
+        val = argv[i] + ""
+        i += 1
+      set_flag(&o, name, val)
+      j = a.len
+  return o
+
+# ---- the generated file matcher (pkg/result/processors/exclusion_generated_file_matcher.go)
+
+# go/parser with PackageClauseOnly: the error (as go/parser's ErrorList prints it), or "" and the
+# comments it read (start, end pairs)
+fn package_clause(src: Str, path: Str, var cms: [Int]) -> Str:
+  var sc = scan.scanner(src + "", {})
+  scan.next(&sc)
+  var ok = sc.tok == scan.K_PACKAGE
+  scan.next(&sc)
+  ok = ok and sc.tok == scan.T_IDENT
+  scan.next(&sc)
+  ok = ok and sc.tok == scan.T_SEMI
+  if sc.tok == scan.T_SEMI: scan.next(&sc)
+  # (anything wrong, or bytes go/scanner rejects in what was read (NUL, invalid UTF-8, a byte
+  # order mark after the start): go/parser's own errors, perr.vu, from PackageClauseOnly's parse)
+  var i = 0
+  let e = sc.i
+  while ok and i < e:
+    let b = src[i]
+    if b == 0: ok = false
+    elif b >= 0x80:
+      var w = 1
+      let r = perr.decode(src, i, &w)
+      if (r == 0xFFFD and w == 1) or (r == 0xFEFF and i > 0): ok = false
+      i += w
+      continue
+    i += 1
+  if not ok or sc.bad.len > 0:
+    let es = perr.errors_mode(src, path, false, true)
+    if es.len > 0: return perr.list_text(es)
+  i = 0
+  while i + 2 < sc.comments.len + 1 and i < sc.comments.len:
+    cms.push(sc.comments[i])
+    cms.push(sc.comments[i + 1])
+    i += 3
+  return ""
+
+# the comment's text without CRs (go/scanner's)
+fn ctext(src: Str, st: Int, en0: Int) -> Str:
+  var en = en0
+  let t = src[st..en]
+  if not ("\r" in t): return t
+  if t.startswith("//"):
+    if t.endswith("\r"): return t[0..t.len - 1]
+    return t
+  return t.replace("\r", "")
+
+# ast.CommentGroup.Text's lines for one comment (directives dropped)
+fn text_lines(c: Str) -> Str:
+  var body = ""
+  if c.startswith("//"):
+    body = c[2..c.len]
+    if body.len > 0 and body[0] == ' ': body = body[1..body.len]
+    elif body.len > 0 and is_directive(body): return ""
+  else: body = c[2..c.len - 2]
+  var out: [Str] = []
+  for l in body.split("\n"): out.push(l.rstrip(" \t\n\r"))
+  return "\n".join(out)
+
+fn is_directive(c: Str) -> Bool:
+  if c.startswith("line ") or c.startswith("extern ") or c.startswith("export "): return true
+  let colon = c.find(":")
+  if colon <= 0 or colon + 1 >= c.len: return false
+  for i in 0..colon + 2:
+    if i == colon: continue
+    let b = c[i]
+    if not ((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')): return false
+  return true
+
+fn lower_ascii(s: Str) -> Str:
+  var b = bytes(s)
+  for i in 0..b.len:
+    if b[i] >= 'A' and b[i] <= 'Z': b[i] = b[i] + 32
+  return b.take_str()
+
+# IsGeneratedFile: err set when the package clause doesn't parse
+fn is_generated(src: Str, path: Str, mode: Str, var err: Str) -> Bool:
+  if mode == "disable": return false
+  var cms: [Int] = []
+  let e = package_clause(src, path, &cms)
+  if e.len > 0:
+    err = "failed to parse file: " + e
+    return false
+  if mode == "strict":
+    # ast.IsGenerated: a comment before the package clause with a line "// Code generated ... DO NOT EDIT."
+    let pk = package_pos(src)
+    var i = 0
+    while i < cms.len:
+      if cms[i] > pk: break
+      let t = ctext(src, cms[i], cms[i + 1])
+      if "// Code generated " in t:
+        for l in t.split("\n"):
+          if l.startswith("// Code generated ") and l.endswith(" DO NOT EDIT.") and l.len >= 31: return true
+      i += 2
+    return false
+  var i = 0
+  while i < cms.len:
+    let t = lower_ascii(text_lines(ctext(src, cms[i], cms[i + 1])))
+    if "code generated" in t or "do not edit" in t or "autogenerated file" in t or "* generated by: swagger codegen " in t: return true
+    i += 2
+  return false
+
+fn package_pos(src: Str) -> Int:
+  var sc = scan.scanner(src + "", {})
+  scan.next(&sc)
+  return sc.ts
+
+# ---- diffs
+
+# rogpeppe/go-internal's diff.Diff
+fn patch(old_name: Str, old: Str, new_name: Str, new: Str) -> Str:
+  return "diff " + old_name + " " + new_name + "\n--- " + old_name + "\n+++ " + new_name + "\n" + gofmt.diff(old, new)
+
+# quick.Highlight(patch, "diff", "terminal", "native")
+fn colored(p0: Str) -> Str:
+  let E = chr(27)
+  var p = p0 + ""
+  if not p.endswith("\n"): p += "\n"
+  var out = ""
+  var i = 0
+  while i < p.len:
+    var j = p.find("\n", i)
+    if j < 0: j = p.len - 1
+    var body_end = j
+    if body_end > i and p[body_end - 1] == '\r': body_end -= 1
+    let line = p[i..j]
+    var esc = "{E}[37m"
+    if line.startswith(" "): esc = "{E}[37m"
+    elif line == "---": esc = "{E}[1m{E}[37m"
+    elif line.startswith("+"): esc = "{E}[32m"
+    elif line.startswith("-"): esc = "{E}[1m{E}[31m"
+    elif line.startswith("@"): esc = "{E}[4m{E}[1m{E}[37m"
+    elif line.startswith("diff") or line.startswith("Index") or line.startswith("index"): esc = "{E}[1m{E}[1m{E}[37m"
+    elif line.startswith("="): esc = "{E}[1m{E}[1m{E}[37m"
+    elif line.startswith("!"): esc = "{E}[1m{E}[37m"
+    elif line.startswith("< "): esc = "{E}[1m{E}[31m"
+    elif line.startswith("> "): esc = "{E}[32m"
+    elif is_normal_cmd(line): esc = "{E}[4m{E}[1m{E}[37m"
+    if body_end > i: out += esc + p[i..body_end] + E + "[0m"
+    out += p[body_end..j + 1]
+    i = j + 1
+  return out
+
+# \d+(,\d+)?(a|c|d)\d+(,\d+)?\n
+fn is_normal_cmd(l: Str) -> Bool:
+  var i = 0
+  let n = l.len
+  var st = i
+  while i < n and l[i] >= '0' and l[i] <= '9': i += 1
+  if i == st: return false
+  if i < n and l[i] == ',':
+    i += 1
+    st = i
+    while i < n and l[i] >= '0' and l[i] <= '9': i += 1
+    if i == st: return false
+  if i >= n or not (l[i] == 'a' or l[i] == 'c' or l[i] == 'd'): return false
+  i += 1
+  st = i
+  while i < n and l[i] >= '0' and l[i] <= '9': i += 1
+  if i == st: return false
+  if i < n and l[i] == ',':
+    i += 1
+    st = i
+    while i < n and l[i] >= '0' and l[i] <= '9': i += 1
+    if i == st: return false
+  return i == n
+
+# ---- the walk
+
+fn skip_dir(name: Str) -> Bool:
+  if name in ["vendor", "testdata", "node_modules"]: return true
+  return name.startswith(".") and name != "."
+
+fn base_name(p: Str) -> Str:
+  if p == "/": return "/"
+  var q = p + ""
+  while q.len > 1 and q.endswith("/"): q = q[0..q.len - 1]
+  let i = cfg.rfind_slash(q)
+  if i < 0: return q
+  return q[i + 1..q.len]
+
+fn join(dir: Str, name: Str) -> Str:
+  if dir == ".": return cfg.clean_path(name)
+  return cfg.clean_path(dir + "/" + name)
+
+# filepath.Walk's order: the files to format under root (an error stops it)
+fn walk(fs: Fs, lstat: fn(Str) -> Int, root: Str, var files: [Str], var err: Str):
+  let kind = lstat(root)
+  if kind == 0:
+    err = "lstat " + root + ": no such file or directory"
+    return
+  walk1(fs, lstat, root, kind, &files, &err)
+
+fn walk1(fs: Fs, lstat: fn(Str) -> Int, path: Str, kind: Int, var files: [Str], var err: Str):
+  let name = base_name(path)
+  if kind == 2:
+    if skip_dir(name): return
+    let raw = fs.list(path) else []
+    var names: [Str] = []
+    for n in raw:
+      if n.endswith("/"): names.push(n[0..n.len - 1])
+      else: names.push(n + "")
+    names.sort()
+    for n in names:
+      let child = join(path, n)
+      let k = lstat(child)
+      if k == 0: continue
+      walk1(fs, lstat, child, k, &files, &err)
+      if err.len > 0: return
+    return
+  if name.startswith(".") or not name.endswith(".go"): return
+  files.push(path + "")
+
+# cleanArgs
+fn clean_args(args: [Str]) -> [Str]:
+  if args.len == 0: return ["."]
+  var out: [Str] = []
+  for a in args: out.push(cfg.clean_path(a.replace("...", "")))
+  return out
+
+fn gq(s: Str) -> Str:
+  var out = "\""
+  let hex = "0123456789abcdef"
+  for i in 0..s.len:
+    let b = s[i]
+    if b == '"': out += "\\\""
+    elif b == '\\': out += "\\\\"
+    elif b == '\n': out += "\\n"
+    elif b == '\t': out += "\\t"
+    elif b == '\r': out += "\\r"
+    elif b < 32 or b == 127:
+      let v = int(b)
+      out += "\\x" + hex[v >> 4..(v >> 4) + 1] + hex[v & 15..(v & 15) + 1]
+    else: out += s[i..i + 1]
+  return out + "\""
+
+fn warn(msg: Str):
+  eprint("level=warning msg=" + gq(msg))
+
+fn flush_warns(var ws: [Str]):
+  for w in ws: warn(w)
+  ws = []
+
+# The command. names: goimports' package names, asked of the go command when goimports is on.
+fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(Str, Str) -> Bool, gomod_go: Str):
+  let o = parse_flags(argv, 2)
+  if o.help:
+    print_help()
+    return
+  var f = cfg.new_flags()
+  f.config = o.config + ""
+  f.no_config = o.no_config
+  f.fmt_mode = true
+  if o.args.len > 0: f.first_arg = o.args[0] + ""
+  if o.has_enable:
+    f.fmt_enable = []
+    for x in o.enable: f.fmt_enable.push(x + "")
+    f.has_fmt_enable = true
+  var c = cfg.new_cfg()
+  c.cwd = cwd + ""
+  let err = cfg.load(fs, &c, f, os.env("HOME"), gomod_go)
+  if err.len > 0:
+    if err.startswith("!"): fail_cmd(err[1..err.len])
+    fail_cmd("can't load config: " + err)
+  let rel_mode = doc.str_of(c.d, doc.at(c.d, c.d.root, "run.relative-path-mode"), "")
+  if rel_mode == "gitroot":
+    let r = os.output(["git", "rev-parse", "--show-toplevel"]) else ""
+    if r.strip().len > 0: c.base = r.strip()
+  elif rel_mode == "gomod":
+    let r = os.output(["go", "env", "GOMOD"]) else ""
+    if r.strip().len > 0 and r.strip() != "/dev/null": c.base = cfg.dir_of(r.strip())
+  var enabled: [Str] = []
+  for n in c.fmt_enabled: enabled.push(n + "")
+  var skipped: [Str] = []
+  for n in enabled:
+    if not metafmt.implemented(n) and not (n in skipped): skipped.push(n + "")
+  if skipped.len > 0:
+    let strict = os.env("VGOLINT_REQUIRE_ALL").len > 0 or os.env("CI") in ["true", "1"]
+    if strict:
+      eprint("level=error msg=\"[vgolint] VGOLINT_REQUIRE_ALL: not implemented: " + ", ".join(skipped) + "\"")
+      exit(3)
+    if os.env("VGOLINT_QUIET").len == 0: eprint("level=warning msg=\"[vgolint] formatters not implemented yet, skipped: " + ", ".join(skipped) + "\"")
+  if "gci" in enabled:
+    metafmt.gci_env(&c, fs, os)
+    let ge = metafmt.gci_opts(c).err
+    if ge.len > 0: fail_cmd("failed to create meta-formatter: gci: creating formatter: " + ge)
+  if "gofumpt" in enabled and metafmt.fumpt_warning(c).len > 0: eprint(metafmt.fumpt_warning(c))
+  var fc = metafmt.fcfg(c, enabled)
+  let gen = doc.str_of(c.d, doc.at(c.d, c.d.root, "formatters.exclusions.generated"), "")
+  var warns: [Str] = []
+  if o.stdin:
+    let input = os.read_stdin() else ""
+    var gerr = ""
+    let g = is_generated(input, "<standard input>", gen, &gerr)
+    if gerr.len > 0: fail_cmd("failed to process files: " + gerr)
+    if g:
+      write(input)
+      return
+    var env = impenv.new_env(cwd)
+    let out = metafmt.format(fc, "<standard input>", input, &env, fs, os, &warns)
+    flush_warns(&warns)
+    write(out)
+    return
+  # formatters.exclusions.paths, against the path relative to the base path
+  let pats = doc.strs_of(c.d, doc.at(c.d, c.d.root, "formatters.exclusions.paths"))
+  var rxs: [rx.Rx] = []
+  var counts: [Int] = []
+  for p in pats:
+    let e = rx.check(p)
+    if e.len > 0: fail_cmd("build walk options: compile path pattern " + gq(p) + ": " + e)
+    rxs.push(rx.compile(p))
+    counts.push(0)
+  let base = cfg.abs_path(cwd, c.base)
+  var exit_code = 0
+  let roots = clean_args(o.args)
+  var all_files: [[Str]] = []
+  var all_errs: [Str] = []
+  for root in roots:
+    var files: [Str] = []
+    var werr = ""
+    walk(fs, lstat, root, &files, &werr)
+    all_files.push(files)
+    all_errs.push(werr)
+    if werr.len > 0: break
+  var env = impenv.new_env(cwd)
+  for ri0 in 0..all_files.len:
+    let files = all_files[ri0]
+    let werr = all_errs[ri0]
+    for path in files:
+      if rxs.len > 0:
+        let rel = cfg.rel_path(base, cfg.abs_path(cwd, path))
+        var hit = false
+        for ri in 0..rxs.len:
+          if rx.matches(rxs[ri], rel):
+            counts[ri] += 1
+            hit = true
+            break
+        if hit: continue
+      let input = fs.read(path) else ""
+      if not fs.exists(path): fail_cmd("failed to process files: open " + path + ": no such file or directory")
+      var gerr = ""
+      let g = is_generated(input, path, gen, &gerr)
+      if gerr.len > 0:
+        flush_warns(&warns)
+        fail_cmd("failed to process files: " + gerr)
+      if g: continue
+      let out = metafmt.format(fc, path, input, &env, fs, os, &warns)
+      flush_warns(&warns)
+      if out == input: continue
+      if o.diff or o.colored:
+        let pt = patch(path + ".orig", input, path, out)
+        if o.colored: write(colored(pt))
+        else: write(pt)
+        exit_code = 1
+        continue
+      if not wfile(path, out): fail_cmd("failed to process files: open " + path + ": permission denied")
+    if werr.len > 0: fail_cmd("failed to process files: " + werr)
+  let warn_unused = doc.bool_of(c.d, doc.at(c.d, c.d.root, "formatters.exclusions.warn-unused"), false)
+  if warn_unused:
+    for ri in 0..pats.len:
+      if counts[ri] == 0: warn("The pattern " + gq(pats[ri]) + " match no issues")
+  if exit_code != 0: exit(exit_code)

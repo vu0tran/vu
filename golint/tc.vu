@@ -3079,7 +3079,10 @@ fn const_val(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, iota: Int, depth: In
       let u = under(&g, fs, t)
       if u <= 0 or g.tk[u] != TY_BASIC: return cv_none()
       let x = const_val(&g, fs, pi, fi, args[0], iota, depth + 1)
-      if (u == B_STRING) and x.k == 1: return cv_none()
+      if (u == B_STRING) and x.k == 1:
+        # (string(r) of an integer constant: r's UTF-8, or U+FFFD for a value that isn't a rune)
+        if x.i < 0 or x.i > 0x10FFFF or (x.i >= 0xD800 and x.i <= 0xDFFF): return Cv(2, 0, chr(0xFFFD))
+        return Cv(2, 0, chr(x.i))
       return x
     if fm == M_BUILTIN:
       var o = g.pk[pi].use[fun]
