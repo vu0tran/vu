@@ -7,6 +7,9 @@ import cfg
 import doc
 import scan
 import vet
+import fparse
+import gosec
+import gossa
 
 # ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
 
@@ -257,3 +260,42 @@ fn write_fields(t: ast.Ast, l: Int, sep: Str, iface: Bool, var b: [Str]):
       continue
     if named: b.push(" ")
     write_expr(t, ty, &b)
+
+# ---- gostaticanalysis/comment's IgnorePos: offsets of the nodes (go/ast's CommentMap on the file)
+# whose comment groups hold "//lint:ignore CHECK[,CHECK...] reason" naming check
+
+fn lint_ignores(src: Str, check: Str) -> {Int: Bool}:
+  var out: {Int: Bool} = {}
+  if src.find("lint:ignore") < 0: return out
+  var err = ""
+  let t = fparse.parse(src, &err)
+  if t.root < 0: return out
+  for pr in gosec.comment_map(t):
+    var hit = false
+    for c0 in t.ls[t.a[pr[1]]]:
+      let c = t.s[c0]
+      if not c.startswith("//"): continue
+      let txt = c[2..c.len].strip().split(" ")
+      if txt.len < 3 or txt[0] != "lint:ignore": continue
+      for ck in txt[1].split(","):
+        if ck == check: hit = true
+    if hit: out[fparse.npos(t, pr[0]) - 1] = true
+  return out
+
+# ---- buildssa's SrcFuncs: each function declaration of the package (files in order), then its
+# anonymous functions, preorder
+
+fn src_funcs(g: tc.Prog, s: gossa.S) -> [Int]:
+  let pi = s.pi
+  var funcs: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
+      if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
+      let o = gossa.obj(g, pi, gossa.nb(g, pi, d))
+      if o < 0 or not (o in s.fbyobj): continue
+      add_anons(s, s.fbyobj[o], &funcs)
+  return funcs
+
+fn add_anons(s: gossa.S, f: Int, var out: [Int]):
+  out.push(f)
+  for a in s.fns[f].anons: add_anons(s, a, &out)

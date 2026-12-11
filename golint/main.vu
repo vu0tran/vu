@@ -245,13 +245,15 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
   let ssa_dump = g.env.get("VGOLINT_SSA_DUMP", "") != ""
   let want_nil = want_vet and vet_enabled(c, "nilness", gover)
   let want_uw = want_vet and vet_enabled(c, "unusedwrite", gover)
-  if want_up or want_nil or want_uw or (cfg.is_enabled(c, "bodyclose") and bodyclose.wanted(g, pi)):
+  let want_t2 = tail2.ssa_wanted(c)
+  if want_up or want_nil or want_uw or want_t2 or (cfg.is_enabled(c, "bodyclose") and bodyclose.wanted(g, pi)):
     var ss = gossa.build_pkg(&g, fs, pi, gover, g.env.get("VGOLINT_SSA_DUMP", "") != "nonr", p.srcs, want_up or ssa_dump, not ssa_dump)
     if ssa_dump: eprint(gossa.dump(&g, fs, ss))
     if want_nil or want_uw: vet_ssa.run(&g, fs, ss, p.srcs, want_nil, want_uw, &issues)
     if cfg.is_enabled(c, "bodyclose"):
       let bs = cfg.lsettings(c, "bodyclose")
       bodyclose.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, bs, "check-consumption"), false), &issues)
+    if want_t2: tail2.run_ssa(&g, fs, &ss, p, c, &issues)
     if cfg.is_enabled(c, "unparam"):
       let us = cfg.lsettings(c, "unparam")
       unparam.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, us, "check-exported"), false), &kw, &issues)
