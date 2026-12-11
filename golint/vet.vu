@@ -9,7 +9,7 @@ import format
 import resolve
 import printf
 from scan import T_ASSIGN, T_DEFINE, T_LOR, T_LAND, T_EQL, T_NEQ, T_SHL, T_SHR, T_SHL_ASSIGN, T_SHR_ASSIGN, T_ARROW, T_STRING
-from scan import K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH, K_VAR, K_CONST
+from scan import K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH, K_VAR, K_CONST, K_IMPORT
 
 const ANALYZERS = "appends asmdecl assign atomic atomicalign bools buildtag cgocall composites copylocks deepequalerrors defers directive errorsas fieldalignment findcall framepointer hostport httpmux httpresponse ifaceassert inline loopclosure lostcancel nilfunc nilness printf reflectvaluecompare shadow shift sigchanyzer slog sortslice stdmethods stdversion stringintconv structtag testinggoroutine tests timeformat unmarshal unreachable unsafeptr unusedresult unusedwrite waitgroup"
 
@@ -25,6 +25,346 @@ fn report(g: tc.Prog, var v: V, n: Int, analyzer: Str, msg: Str):
 fn report_at(g: tc.Prog, var v: V, fi: Int, pos: Int, analyzer: Str, msg: Str):
   let r = 1000 + v.ranks.get(analyzer, 99)
   v.out.push(pkg.Issue(fi, pos, "govet", analyzer + ": " + msg, r))
+
+fn report_fix(g: tc.Prog, var v: V, n: Int, analyzer: Str, msg: Str, fix: Str):
+  let pi = v.pi
+  report_at_fix(g, &v, g.pk[pi].t.file[n], g.pk[pi].t.pos[n], analyzer, msg, fix)
+
+fn report_at_fix(g: tc.Prog, var v: V, fi: Int, pos: Int, analyzer: Str, msg: Str, fix: Str):
+  let r = 1000 + v.ranks.get(analyzer, 99)
+  v.out.push(pkg.Issue(fi, pos, "govet", analyzer + ": " + msg, r, -1, "", false, fix))
+
+# ---- refactor.AddImport (shared with vet_inline)
+
+fn vpar(par: [Int], n: Int) -> Int:
+  if n <= 0 or n >= par.len: return -1
+  return par[n]
+
+# The names a position in the linted package sees declared inside its function (lexical scopes), with
+# the object each is bound to; and whether a name is bound at package level.
+fn ai_locals_at(g: tc.Prog, pi: Int, par: [Int], n: Int) -> {Str: Int}:
+  let t = g.pk[pi].t
+  var out: {Str: Int} = {}
+  # (the outermost function around n)
+  var f = -1
+  var x = n
+  while x > 0:
+    if t.k[x] == ast.N_FUNCDECL or t.k[x] == ast.N_FUNCLIT: f = x
+    x = vpar(par, x)
+  if f <= 0: return out
+  let pos = t.pos[n]
+  for y in sub(g, pi, f):
+    if t.k[y] != ast.N_IDENT: continue
+    let o = g.pk[pi].use[y] if y < g.pk[pi].use.len else -1
+    if o < 0 or g.onode[o] != y: continue
+    let k = g.ok[o]
+    if k != tc.O_VAR and k != tc.O_CONST and k != tc.O_TYPE: continue
+    if t.pos[y] >= pos: continue
+    # (its scope: the nearest enclosing block-like node, which must contain n)
+    var s = vpar(par, y)
+    var in_type = false
+    while s > 0:
+      let sk = t.k[s]
+      if sk == ast.N_STRUCTTYPE or sk == ast.N_IFACETYPE: in_type = true
+      if sk == ast.N_BLOCK or sk == ast.N_IF or sk == ast.N_FOR or sk == ast.N_RANGE or sk == ast.N_SWITCH or sk == ast.N_TYPESWITCH or sk == ast.N_CASE or sk == ast.N_COMM or sk == ast.N_FUNCLIT or sk == ast.N_FUNCDECL: break
+      s = vpar(par, s)
+    if in_type or s <= 0: continue
+    if t.pos[s] <= pos and pos < t.end[s]: out[t.names[t.s[y]] + ""] = o
+  return out
+
+# caller.lookup(name): the object name is bound to at n (a local, a package-level object, an import
+# of n's file), -1 if none but the universe.
+fn ai_lookup_at(var g: tc.Prog, fs: Fs, pi: Int, locals: {Str: Int}, n: Int, name: Str) -> Int:
+  if name in locals: return locals[name]
+  if name in g.pk[pi].scope: return g.pk[pi].scope[name]
+  let fi = g.pk[pi].t.file[n]
+  for im in ai_imps_of(g, pi, fi):
+    if ai_import_name(&g, fs, pi, fi, im) == name: return -2 - im
+  return -1
+
+# The local name an import spec gives its package ("" for one that can't be found).
+fn ai_import_name(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, im: Int) -> Str:
+  let known = ai_import_name0(g, pi, fi, im)
+  if known != "": return known
+  let path = ai_import_path(g, pi, im)
+  # (the package's own name, loaded)
+  let dpi = tc.load_pkg(&g, fs, path, g.pk[pi].std)
+  if dpi >= 0: return g.pk[dpi].name + ""
+  return ""
+
+fn ai_import_name0(g: tc.Prog, pi: Int, fi: Int, im: Int) -> Str:
+  let t = g.pk[pi].t
+  if t.a[im] >= 0: return t.names[t.s[t.a[im]]] + ""
+  let path = ai_import_path(g, pi, im)
+  for k, v in g.pk[pi].iname[fi]:
+    if v >= 0 and g.pk[v].path == path: return k + ""
+  return ""
+
+fn ai_imps_of(g: tc.Prog, pi: Int, fi: Int) -> [Int]:
+  var out: [Int] = []
+  for x in g.pk[pi].imps[fi]: out.push(x)
+  return out
+
+fn ai_import_path(g: tc.Prog, pi: Int, im: Int) -> Str:
+  let t = g.pk[pi].t
+  let lit = t.names[t.s[t.b[im]]] + ""
+  return lit[1..lit.len - 1]
+
+fn ai_maybe_std(path: Str) -> Bool:
+  var sl = path.find("/")
+  if sl < 0: sl = path.len
+  return path[0..sl].find(".") < 0 and path != "testdata"
+
+fn ai_base_of(path: Str) -> Str:
+  let i = path.rfind("/")
+  if i < 0: return path + ""
+  return path[i + 1..path.len]
+
+# refactor.AddImportEdits: where and what to insert in the caller's file
+fn ai_add_import_edit(g: tc.Prog, p: pkg.Pkg, pi: Int, fi: Int, name: Str, path: Str, var ps: [Int], var es: [Int], var texts: [Str]):
+  let t = g.pk[pi].t
+  var text = go_quote(path)
+  if name != "": text = name + " " + text
+  let root = g.pk[pi].roots[fi]
+  let decls = ast.items(t, t.c[root])
+  var pos = 0
+  if decls.len > 0:
+    let d0 = decls[0]
+    let src = p.srcs[fi]
+    let before = ai_lead_comment(p, fi, t.pos[d0])
+    if t.k[d0] == ast.N_GENDECL and t.f[d0] == K_IMPORT and t.s[d0] == 1:
+      let specs = ast.items(t, t.a[d0])
+      if ai_maybe_std(path) and specs.len > 0:
+        let first = specs[0]
+        pos = t.pos[first]
+        if not ai_maybe_std(t.names[t.s[t.b[first]]] + ""): text += "\n"
+        text += "\n\t"
+      else:
+        pos = t.end[d0] - 1
+        text = "\t" + text + "\n"
+    else:
+      pos = before
+      text = "import " + text + "\n\n"
+  else:
+    pos = p.srcs[fi].len
+    text = "import " + text + "\n\n"
+  ps.push(pos)
+  es.push(pos)
+  texts.push(text)
+
+# Where the lead comment (go/parser's Doc) of the declaration at pos starts (pos if it has none)
+fn ai_lead_comment(p: pkg.Pkg, fi: Int, pos: Int) -> Int:
+  let cm = p.comments[fi]
+  # (the comments between the token before pos and pos)
+  var last = -1
+  var k = 0
+  while k + 2 < cm.len and cm[k] < pos:
+    last = k
+    k += 3
+  if last < 0: return pos
+  let te = cm[last + 2]
+  var first = last
+  while first >= 3 and cm[first - 1] == te: first -= 3
+  let prevline = pkg.line_of(p.lines[fi], te - 1)
+  var i = first
+  var endline = -1
+  if pkg.line_of(p.lines[fi], cm[i]) == prevline:
+    endline = pkg.line_of(p.lines[fi], cm[i])
+    while i <= last and pkg.line_of(p.lines[fi], cm[i]) <= endline:
+      endline = pkg.line_of(p.lines[fi], cm[i + 1] - 1)
+      i += 3
+  endline = -1
+  var gstart = -1
+  while i <= last:
+    gstart = cm[i]
+    endline = pkg.line_of(p.lines[fi], cm[i])
+    while i <= last and pkg.line_of(p.lines[fi], cm[i]) <= endline + 1:
+      endline = pkg.line_of(p.lines[fi], cm[i + 1] - 1)
+      i += 3
+  if gstart >= 0 and endline + 1 == pkg.line_of(p.lines[fi], pos): return gstart
+  return pos
+
+# refactor.AddImport: the prefix to use for pkgpath at n, with the edits adding an import if needed
+fn ai_add_import(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, par: [Int], n: Int, preferred: Str, path: Str, var ps: [Int], var es: [Int], var texts: [Str], member: Str = "") -> Str:
+  let fi = g.pk[pi].t.file[n]
+  let locals = ai_locals_at(g, pi, par, n)
+  for im in ai_imps_of(g, pi, fi):
+    if ai_import_path(g, pi, im) != path: continue
+    let name = ai_import_name(&g, fs, pi, fi, im)
+    # (a dot import serves when member, unshadowed, comes from the file's scope)
+    if name == "." and member != "" and not (member in locals) and not (member in g.pk[pi].scope): return ""
+    if name == "." or name == "_" or name == "": continue
+    if ai_lookup_at(&g, fs, pi, locals, n, name) == -2 - im: return name + "."
+  var newname = preferred + ""
+  var i = 0
+  while ai_lookup_at(&g, fs, pi, locals, n, newname) != -1 or newname in ["true", "false", "nil", "iota", "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover", "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr"]:
+    newname = preferred + "{i}"
+    i += 1
+  let prefix = newname + "."
+  var ename = newname + ""
+  if newname == preferred and newname == ai_base_of(path): ename = ""
+  ai_add_import_edit(g, p, pi, fi, ename, path, &ps, &es, &texts)
+  return prefix
+
+# The start of the doc comment above offset pos (pos itself if none).
+fn ai_doc_start(src: Str, pos: Int) -> Int:
+  var ls = pos
+  while ls > 0 and src[ls - 1] != '\n': ls -= 1
+  var first = pos
+  while ls > 0:
+    var pe = ls - 1
+    var ps = pe
+    while ps > 0 and src[ps - 1] != '\n': ps -= 1
+    let line = src[ps..pe]
+    let st = line.strip(" \t\r")
+    if not st.startswith("//"): break
+    var k = 0
+    while k < line.len and (line[k] == ' ' or line[k] == '\t'): k += 1
+    first = ps + k
+    ls = ps
+  return first
+
+# ---- refactor.DeleteStmt
+
+# The first offset at or after i that isn't a space or in a comment
+fn skip_space(src: Str, i0: Int) -> Int:
+  var i = i0
+  while i < src.len:
+    let c = src[i]
+    if c == ' ' or c == '\t' or c == '\n' or c == '\r': i += 1
+    elif c == '/' and i + 1 < src.len and src[i + 1] == '/':
+      while i < src.len and src[i] != '\n': i += 1
+    elif c == '/' and i + 1 < src.len and src[i + 1] == '*':
+      i += 2
+      while i + 1 < src.len and not (src[i] == '*' and src[i + 1] == '/'): i += 1
+      i += 2
+    else: return i
+  return i
+
+# A case or comm clause's colon
+fn clause_colon(t: ast.Ast, src: Str, c: Int) -> Int:
+  var from = t.pos[c] + 7
+  let x = t.a[c]
+  if x > 0:
+    if t.k[c] == ast.N_CASE:
+      let xs = ast.items(t, x)
+      if xs.len > 0: from = t.end[xs[xs.len - 1]]
+    else: from = t.end[x]
+  elif src[t.pos[c]..t.pos[c] + 4] == "case": from = t.pos[c] + 4
+  return skip_space(src, from)
+
+# filterPos over comments cs (start, end pairs): (l, r, ok)
+fn filter_pos(cs: [Int], start: Int, end: Int) -> [Int]:
+  var l = end
+  var r = -1
+  var ok = 0
+  var k = 0
+  while k + 1 < cs.len:
+    if cs[k] > start and cs[k] < l:
+      l = cs[k]
+      ok = 1
+    if cs[k + 1] <= end and cs[k + 1] > r:
+      r = cs[k + 1]
+      ok = 1
+    k += 2
+  return [l, r, ok]
+
+# refactor.DeleteStmt: the range that removes statement s ([] when it doesn't know s's context);
+# par is each node's parent
+fn delete_stmt(g: tc.Prog, p: pkg.Pkg, pi: Int, par: [Int], s: Int) -> [Int]:
+  let t = g.pk[pi].t
+  let fi = t.file[s]
+  let src = p.srcs[fi]
+  let sp = t.pos[s]
+  let se = t.end[s]
+  let sl = pkg.line_of(p.lines[fi], sp)
+  let el = pkg.line_of(p.lines[fi], se)
+  # (the comments before and after s on its lines)
+  var lc: [Int] = []
+  var rc: [Int] = []
+  let cm = p.comments[fi]
+  var k = 0
+  while k + 2 < cm.len:
+    let cs = cm[k]
+    let ce = cm[k + 1]
+    k += 3
+    if pkg.line_of(p.lines[fi], ce) < sl: continue
+    if pkg.line_of(p.lines[fi], cs) > el: break
+    if pkg.line_of(p.lines[fi], ce) == sl and ce <= sp:
+      lc.push(cs)
+      lc.push(ce)
+    elif pkg.line_of(p.lines[fi], cs) == el and cs >= se:
+      rc.push(cs)
+      rc.push(ce)
+  var lsyn = -1
+  var rsyn = -1
+  var lstmt = -1
+  var rstmt = -1
+  var left = -1
+  var right = -1
+  var in_list = false
+  let pa = par[s] if s < par.len else -1
+  if pa <= 0: return []
+  let pk = t.k[pa]
+  if pk == ast.N_BLOCK:
+    left = t.pos[pa]
+    right = t.end[pa] - 1
+    in_list = true
+  elif pk == ast.N_CASE or pk == ast.N_COMM:
+    if pk == ast.N_COMM and t.a[pa] == s: return []
+    left = clause_colon(t, src, pa)
+    right = t.end[par[pa]] - 1
+    in_list = true
+  elif pk == ast.N_FOR:
+    left = t.pos[pa]
+    right = t.pos[t.d[pa]]
+    let init = t.a[pa]
+    let cond = t.b[pa]
+    let post = t.c[pa]
+    if init > 0 and cond > 0 and s == init and pkg.line_of(p.lines[fi], t.pos[cond]) == el: rstmt = t.pos[cond]
+    elif post > 0 and cond > 0 and s == post and pkg.line_of(p.lines[fi], t.end[cond]) == sl: lstmt = t.end[cond]
+  elif pk == ast.N_IF:
+    if s == t.d[pa]: return []
+    if s == t.a[pa]:
+      left = t.pos[pa]
+      right = t.pos[t.c[pa]]
+  elif pk == ast.N_SWITCH or pk == ast.N_TYPESWITCH:
+    if pk == ast.N_TYPESWITCH and s == t.b[pa]: return []
+    left = t.pos[pa]
+    right = t.pos[t.c[pa]]
+  else: return []
+  if left >= 0 and pkg.line_of(p.lines[fi], left) == sl: lsyn = left
+  if right >= 0 and pkg.line_of(p.lines[fi], right) == el: rsyn = right
+  if in_list:
+    var body = t.a[pa]
+    if pk != ast.N_BLOCK: body = t.b[pa]
+    let xs = ast.items(t, body)
+    var idx = -1
+    for i in 0..xs.len:
+      if xs[i] == s: idx = i
+    if idx > 0:
+      if pkg.line_of(p.lines[fi], t.end[xs[idx - 1]]) == sl: lstmt = t.end[xs[idx - 1]]
+    elif idx == 0 and pk == ast.N_COMM and t.a[pa] > 0:
+      if pkg.line_of(p.lines[fi], t.end[t.a[pa]]) == sl: lstmt = t.end[t.a[pa]]
+    if idx >= 0 and idx + 1 < xs.len:
+      if pkg.line_of(p.lines[fi], t.pos[xs[idx + 1]]) == el: rstmt = t.pos[xs[idx + 1]]
+  var le = sp
+  if lstmt >= 0: le = sp
+  elif lsyn >= 0:
+    let f = filter_pos(lc, lsyn, sp)
+    if f[2] == 1: le = f[0]
+  else:
+    while le >= 0 and pkg.line_of(p.lines[fi], le) == sl: le -= 1
+    le += 1
+  var re = se
+  if rstmt >= 0: re = se
+  elif rsyn >= 0:
+    let f = filter_pos(rc, se, rsyn)
+    if f[2] == 1: re = f[1]
+  else:
+    while src.len >= re and pkg.line_of(p.lines[fi], re) == el: re += 1
+    if lsyn >= 0 or lstmt >= 0: re -= 1
+  return [le, re]
 
 # All nodes of the package's files in ast.Inspect order.
 fn preorder(t: ast.Ast, roots: [Int]) -> [Int]:
@@ -404,7 +744,7 @@ fn is_map_index(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
   let u = tc.under(&g, fs, t)
   return u > 0 and g.tk[u] == tc.TY_MAP
 
-fn assign(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
+fn assign(var g: tc.Prog, fs: Fs, var v: V, p: pkg.Pkg, nodes: [Int], par: [Int]):
   let pi = v.pi
   for n in nodes:
     if g.pk[pi].t.k[n] != ast.N_ASSIGN or g.pk[pi].t.f[n] != T_ASSIGN: continue
@@ -412,14 +752,57 @@ fn assign(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
     let rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
     if lhs.len != rhs.len: continue
     var exprs: [Str] = []
+    # (the edits removing each run of self-assigned pairs, with the commas between)
+    var ps: [Int] = []
+    var es: [Int] = []
+    var run_l = -1
+    var run_r = -1
     for i in 0..lhs.len:
       let l = lhs[i]
       let r = rhs[i]
-      if has_side_effects(g, pi, l) or has_side_effects(g, pi, r) or is_map_index(&g, fs, pi, l): continue
-      if g.pk[pi].t.k[l] != g.pk[pi].t.k[r]: continue
-      let le = format.expr(g.pk[pi].t, l)
-      if le == format.expr(g.pk[pi].t, r): exprs.push(le)
-    if exprs.len > 0: report(g, &v, n, "assign", "self-assignment of " + ", ".join(exprs))
+      var is_self = false
+      if not (has_side_effects(g, pi, l) or has_side_effects(g, pi, r) or is_map_index(&g, fs, pi, l)) and g.pk[pi].t.k[l] == g.pk[pi].t.k[r]:
+        let le = format.expr(g.pk[pi].t, l)
+        if le == format.expr(g.pk[pi].t, r):
+          exprs.push(le)
+          is_self = true
+      if is_self:
+        if run_l < 0:
+          if i > 0:
+            run_l = g.pk[pi].t.end[lhs[i - 1]]
+            run_r = g.pk[pi].t.end[rhs[i - 1]]
+          else:
+            run_l = g.pk[pi].t.pos[l]
+            run_r = g.pk[pi].t.pos[r]
+      elif run_l >= 0:
+        var end_l = g.pk[pi].t.end[lhs[i - 1]]
+        var end_r = g.pk[pi].t.end[rhs[i - 1]]
+        if run_l == g.pk[pi].t.pos[lhs[0]]:
+          end_l = g.pk[pi].t.pos[l]
+          end_r = g.pk[pi].t.pos[r]
+        ps.push(run_l)
+        es.push(end_l)
+        ps.push(run_r)
+        es.push(end_r)
+        run_l = -1
+        run_r = -1
+    if run_l >= 0:
+      ps.push(run_l)
+      es.push(g.pk[pi].t.end[lhs[lhs.len - 1]])
+      ps.push(run_r)
+      es.push(g.pk[pi].t.end[rhs[rhs.len - 1]])
+    if exprs.len == 0: continue
+    if exprs.len == lhs.len:
+      ps = []
+      es = []
+      let d = delete_stmt(g, p, pi, par, n)
+      if d.len == 2:
+        ps.push(d[0])
+        es.push(d[1])
+    var texts: [Str] = []
+    for _ in 0..ps.len: texts.push("")
+    let fix = pkg.fixes_json([pkg.fix_obj("Remove self-assignment", ps, es, texts)])
+    report_fix(g, &v, n, "assign", "self-assignment of " + ", ".join(exprs), fix)
 
 # ---- bools
 
@@ -532,42 +915,50 @@ fn is_panic_call(g: tc.Prog, pi: Int, s: Int) -> Bool:
   if g.pk[pi].scope.get("panic", -1) == o: return g.pk[pi].t.file[g.onode[o]] != g.pk[pi].t.file[fun]
   return false
 
-fn find_dead(var g: tc.Prog, var v: V, var d: Dead, s: Int):
+fn find_dead(var g: tc.Prog, var v: V, var d: Dead, p: pkg.Pkg, par: [Int], s: Int):
   if s <= 0: return
   let pi = v.pi
   let k = g.pk[pi].t.k[s]
   if k == ast.N_LABELED and g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[s]]] in d.has_goto: d.reachable = true
   if not d.reachable and k != ast.N_EMPTY:
-    report(g, &v, s, "unreachable", "unreachable code")
+    let ds = delete_stmt(g, p, pi, par, s)
+    var dps: [Int] = []
+    var des: [Int] = []
+    if ds.len == 2:
+      dps.push(ds[0])
+      des.push(ds[1])
+    var dts: [Str] = []
+    for _ in 0..dps.len: dts.push("")
+    report_fix(g, &v, s, "unreachable", "unreachable code", pkg.fixes_json([pkg.fix_obj("Remove", dps, des, dts)]))
     d.reachable = true
   if k == ast.N_BLOCK:
-    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[s]): find_dead(&g, &v, &d, x)
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[s]): find_dead(&g, &v, &d, p, par, x)
   elif k == ast.N_BRANCH:
     let tok = g.pk[pi].t.f[s]
     if tok == K_BREAK or tok == K_GOTO or tok == K_FALLTHROUGH or tok == K_CONTINUE: d.reachable = false
   elif k == ast.N_EXPRSTMT:
     if is_panic_call(g, pi, s): d.reachable = false
   elif k == ast.N_FOR:
-    find_dead(&g, &v, &d, g.pk[pi].t.d[s])
+    find_dead(&g, &v, &d, p, par, g.pk[pi].t.d[s])
     d.reachable = g.pk[pi].t.b[s] > 0 or s in d.has_break
   elif k == ast.N_IF:
-    find_dead(&g, &v, &d, g.pk[pi].t.c[s])
+    find_dead(&g, &v, &d, p, par, g.pk[pi].t.c[s])
     if g.pk[pi].t.d[s] > 0:
       let r = d.reachable
       d.reachable = true
-      find_dead(&g, &v, &d, g.pk[pi].t.d[s])
+      find_dead(&g, &v, &d, p, par, g.pk[pi].t.d[s])
       d.reachable = d.reachable or r
     else: d.reachable = true
-  elif k == ast.N_LABELED: find_dead(&g, &v, &d, g.pk[pi].t.b[s])
+  elif k == ast.N_LABELED: find_dead(&g, &v, &d, p, par, g.pk[pi].t.b[s])
   elif k == ast.N_RANGE:
-    find_dead(&g, &v, &d, g.pk[pi].t.d[s])
+    find_dead(&g, &v, &d, p, par, g.pk[pi].t.d[s])
     d.reachable = true
   elif k == ast.N_RETURN: d.reachable = false
   elif k == ast.N_SELECT:
     var any = false
     for c in ast.items(g.pk[pi].t, g.pk[pi].t.a[s]):
       d.reachable = true
-      for x in ast.items(g.pk[pi].t, g.pk[pi].t.b[c]): find_dead(&g, &v, &d, x)
+      for x in ast.items(g.pk[pi].t, g.pk[pi].t.b[c]): find_dead(&g, &v, &d, p, par, x)
       any = any or d.reachable
     d.reachable = any or s in d.has_break
   elif k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
@@ -576,11 +967,11 @@ fn find_dead(var g: tc.Prog, var v: V, var d: Dead, s: Int):
     for c in ast.items(g.pk[pi].t, g.pk[pi].t.c[s]):
       if g.pk[pi].t.a[c] < 0: has_default = true
       d.reachable = true
-      for x in ast.items(g.pk[pi].t, g.pk[pi].t.b[c]): find_dead(&g, &v, &d, x)
+      for x in ast.items(g.pk[pi].t, g.pk[pi].t.b[c]): find_dead(&g, &v, &d, p, par, x)
       any = any or d.reachable
     d.reachable = any or s in d.has_break or not has_default
 
-fn unreachable(var g: tc.Prog, var v: V, nodes: [Int]):
+fn unreachable(var g: tc.Prog, var v: V, p: pkg.Pkg, nodes: [Int], par: [Int]):
   let pi = v.pi
   for n in nodes:
     let k = g.pk[pi].t.k[n]
@@ -592,7 +983,7 @@ fn unreachable(var g: tc.Prog, var v: V, nodes: [Int]):
     var d = Dead({}, {}, {}, -1, true)
     find_labels(g, pi, &d, body)
     d.reachable = true
-    find_dead(&g, &v, &d, body)
+    find_dead(&g, &v, &d, p, par, body)
 
 # ---- unusedresult
 
@@ -734,10 +1125,63 @@ fn shift(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
 fn basic_name(var g: tc.Prog, fs: Fs, t: Int) -> Str:
   if t <= 0: return ""
   if g.tk[t] == tc.TY_BASIC: return tc.type_str(&g, fs, t, "")
-  if g.tk[t] == tc.TY_NAMED: return g.oname[g.ta[t]] + ""
+  if g.tk[t] == tc.TY_NAMED or g.tk[t] == tc.TY_TPARAM: return g.oname[g.ta[t]] + ""
   return ""
 
-fn stringintconv(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
+# Whether method m has a pointer receiver
+fn recv_is_ptr(g: tc.Prog, m: Int) -> Bool:
+  let pi = g.opkg[m]
+  if pi < 0: return false
+  let d = g.odecl[m]
+  if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL: return false
+  let recv = g.pk[pi].t.a[d]
+  if recv < 0: return false
+  var rt = g.pk[pi].t.b[ast.item(g.pk[pi].t, recv, 0)]
+  while g.pk[pi].t.k[rt] == ast.N_PAREN: rt = g.pk[pi].t.a[rt]
+  return g.pk[pi].t.k[rt] == ast.N_STAR
+
+# typeparams.StructuralTerms' types for a type parameter (none for one constraining nothing), else t
+fn structural_types(var g: tc.Prog, fs: Fs, t: Int) -> [Int]:
+  var out: [Int] = []
+  if g.tk[t] != tc.TY_TPARAM:
+    out.push(t)
+    return out
+  let c = g.tb[t]
+  if c <= 0: return out
+  let cu = tc.under(&g, fs, c)
+  var terms: [Int] = []
+  if cu > 0 and g.tk[cu] == tc.TY_IFACE: iface_terms(&g, fs, cu, &terms, 0)
+  elif cu > 0 and g.tk[cu] == tc.TY_UNION:
+    for x in tc.tlist(g, cu): terms.push(x)
+  else: terms.push(c)
+  for x in terms:
+    if not (x in out): out.push(x)
+  return out
+
+fn iface_terms(var g: tc.Prog, fs: Fs, u: Int, var out: [Int], depth: Int):
+  if depth > 10 or g.tb[u] <= 0: return
+  for e in tc.tlist(g, g.tb[u]):
+    let eu = tc.under(&g, fs, e)
+    if eu <= 0: continue
+    if g.tk[eu] == tc.TY_IFACE: iface_terms(&g, fs, eu, &out, depth + 1)
+    elif g.tk[eu] == tc.TY_UNION:
+      for x in tc.tlist(g, eu): out.push(x)
+    else: out.push(e)
+
+# stringintconv's describe: typ (in the type set of in_t, named in_name) with its underlying type
+fn describe(var g: tc.Prog, fs: Fs, typ: Int, in_t: Int, in_name: Str) -> Str:
+  var name = in_name + ""
+  if typ != in_t: name = basic_name(&g, fs, typ)
+  if name == "": return ""
+  var pars: [Str] = []
+  let tu = tc.under(&g, fs, typ)
+  let un = basic_name(&g, fs, tu)
+  if un != "" and un != name: pars.push(un)
+  if typ != in_t and in_name != "" and in_name != name: pars.push("in " + in_name)
+  if pars.len > 0: name += " (" + ", ".join(pars) + ")"
+  return name
+
+fn stringintconv(var g: tc.Prog, fs: Fs, var v: V, p: pkg.Pkg, nodes: [Int], par: [Int]):
   let pi = v.pi
   for n in nodes:
     if g.pk[pi].t.k[n] != ast.N_CALL: continue
@@ -749,22 +1193,70 @@ fn stringintconv(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
     elif g.pk[pi].t.k[fun] == ast.N_SELECTOR: tobj = g.pk[pi].use[g.pk[pi].t.b[fun]]
     if tobj < 0 or g.ok[tobj] != tc.O_TYPE: continue
     let t = tc.obj_type(&g, fs, tobj)
-    if t <= 0 or g.tk[t] == tc.TY_TPARAM: continue
-    if tc.under(&g, fs, t) != tc.B_STRING: continue
-    let vt = ty(g, pi, args[0])
-    if vt <= 0 or g.tk[vt] == tc.TY_TPARAM: continue
-    let vu = tc.under(&g, fs, vt)
-    if not (vu >= tc.B_INT and vu <= tc.B_UINTPTR or vu == tc.B_UINT_): continue
-    if vu == tc.B_UINT8 or vu == tc.B_INT32 or vu == tc.B_URUNE: continue
-    var target = g.oname[tobj] + ""
-    let tun = tc.under(&g, fs, t)
-    let tu = basic_name(&g, fs, tun)
-    if tu.len > 0 and tu != target: target += " (" + tu + ")"
-    var source = basic_name(&g, fs, vt)
-    if source.len == 0: continue
-    let su = basic_name(&g, fs, vu)
-    if su.len > 0 and su != source: source += " (" + su + ")"
-    report(g, &v, n, "stringintconv", "conversion from " + source + " to " + target + " yields a string of one rune, not a string of digits")
+    if t <= 0: continue
+    # (T0: a type in T's type set with underlying type string)
+    let ttypes = structural_types(&g, fs, t)
+    var t0 = -1
+    for tt in ttypes:
+      if tc.under(&g, fs, tt) == tc.B_STRING:
+        t0 = tt
+        break
+    if t0 < 0: continue
+    var vt = ty(g, pi, args[0])
+    if vt <= 0: continue
+    # (a type parameter is never a constant's type: the argument has its default type)
+    if g.tk[t] == tc.TY_TPARAM: vt = tc.default_type(vt)
+    # (V0: an integer type other than byte or rune in V's type set)
+    let vtypes = structural_types(&g, fs, vt)
+    var v0 = -1
+    for x in vtypes:
+      let xu = tc.under(&g, fs, x)
+      if not (xu >= tc.B_INT and xu <= tc.B_UINTPTR or xu == tc.B_UINT_): continue
+      if xu == tc.B_UINT8 or xu == tc.B_INT32 or xu == tc.B_URUNE: continue
+      v0 = x
+      break
+    if v0 < 0: continue
+    var to_rune = true
+    for x in vtypes:
+      let xu = tc.under(&g, fs, x)
+      if not (xu >= tc.B_INT and xu <= tc.B_FLOAT64 or xu == tc.B_UINT_ or xu == tc.B_URUNE or xu == tc.B_UFLOAT): to_rune = false
+    let tname = g.oname[tobj] + ""
+    let target = describe(&g, fs, t0, t, tname)
+    let vname = basic_name(&g, fs, vt)
+    let source = describe(&g, fs, v0, vt, vname)
+    if target == "" or source == "": continue
+    # (the fixes: fmt.Sprint(x) unless x's type has methods, and string(rune(x)))
+    var objs: [Str] = []
+    var nmeth = 0
+    if g.tk[v0] == tc.TY_NAMED:
+      for m in tc.methods_of(&g, fs, g.ta[v0]):
+        if not recv_is_ptr(g, m): nmeth += 1
+    let a = args[0]
+    if ttypes.len == 1 and vtypes.len == 1 and nmeth == 0:
+      var ps: [Int] = []
+      var es: [Int] = []
+      var texts: [Str] = []
+      let prefix = ai_add_import(&g, fs, p, pi, par, a, "fmt", "fmt", &ps, &es, &texts, "Sprint")
+      if t0 == tc.B_STRING:
+        ps.push(g.pk[pi].t.pos[fun])
+        es.push(g.pk[pi].t.end[fun])
+        texts.push(prefix + "Sprint")
+      else:
+        let lp = skip_space(p.srcs[g.pk[pi].t.file[n]], g.pk[pi].t.end[fun]) + 1
+        let rp = g.pk[pi].t.end[n] - 1
+        ps.push(lp)
+        es.push(lp)
+        texts.push(prefix + "Sprint(")
+        ps.push(rp)
+        es.push(rp)
+        texts.push(")")
+      objs.push(pkg.fix_obj("Format the number as a decimal", ps, es, texts))
+    let ap = g.pk[pi].t.pos[a]
+    let ae = g.pk[pi].t.end[a]
+    if to_rune: objs.push(pkg.fix_obj("Convert a single rune to a string", [ap, ae], [ap, ae], ["rune(", ")"]))
+    var fix = ""
+    if objs.len > 0: fix = pkg.fixes_json(objs)
+    report_fix(g, &v, n, "stringintconv", "conversion from " + source + " to " + target + " yields a string of one rune, not a string of digits", fix)
 
 # ---- timeformat
 
@@ -784,7 +1276,8 @@ fn timeformat(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
     let bad = cv.s.find("2006-02-01")
     if bad < 0: continue
     if g.pk[pi].t.k[a] == ast.N_BASICLIT:
-      report_at(g, &v, g.pk[pi].t.file[a], g.pk[pi].t.pos[a] + bad + 1, "timeformat", "2006-02-01 should be 2006-01-02")
+      let tp = g.pk[pi].t.pos[a] + bad + 1
+      report_at_fix(g, &v, g.pk[pi].t.file[a], tp, "timeformat", "2006-02-01 should be 2006-01-02", pkg.text_fix(tp, tp + 10, "2006-01-02", "Replace 2006-02-01 with 2006-01-02"))
     else: report(g, &v, a, "timeformat", "2006-02-01 should be 2006-01-02")
 
 # ---- the driver
@@ -803,7 +1296,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   var nodes: [Int] = []
   swap(&nodes, &w.nodes)
   appends(&g, &v, nodes)
-  assign(&g, fs, &v, nodes)
+  assign(&g, fs, &v, p, nodes, w.parent)
   atomic(&g, &v, nodes)
   bools(&g, fs, &v, nodes)
   composites(&g, fs, &v, nodes)
@@ -816,13 +1309,13 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   shift(&g, fs, &v, nodes)
   sigchanyzer(&g, &v, p, nodes)
   stdmethods(&g, fs, &v, nodes)
-  stringintconv(&g, fs, &v, nodes)
+  stringintconv(&g, fs, &v, p, nodes, w.parent)
   structtag(&g, fs, &v, p, nodes)
   testinggoroutine(&g, fs, &v, p, roots)
   tests(&g, fs, &v, p)
   timeformat(&g, fs, &v, nodes)
   unmarshal(&g, fs, &v, nodes)
-  unreachable(&g, &v, nodes)
+  unreachable(&g, &v, p, nodes, w.parent)
   unusedresult(&g, fs, &v, nodes)
   swap(&nodes, &w.nodes)
   for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
@@ -1358,7 +1851,9 @@ fn sigchanyzer(var g: tc.Prog, var v: V, p: pkg.Pkg, nodes: [Int]):
       if builtin_callee(g, pi, a) == "make" and g.pk[pi].t.k[g.pk[pi].t.a[a]] == ast.N_IDENT: continue
       cd = a
     if cd <= 0 or ast.count(g.pk[pi].t, g.pk[pi].t.b[cd]) != 1: continue
-    report(g, &v, n, "sigchanyzer", "misuse of unbuffered os.Signal channel as argument to signal.Notify")
+    # (the fix prints the call with a second argument, 1, as format.Node does)
+    let nt = format.expr(g.pk[pi].t, g.pk[pi].t.a[cd]) + "(" + format.expr(g.pk[pi].t, ast.item(g.pk[pi].t, g.pk[pi].t.b[cd], 0)) + ", 1)"
+    report_fix(g, &v, n, "sigchanyzer", "misuse of unbuffered os.Signal channel as argument to signal.Notify", pkg.text_fix(g.pk[pi].t.pos[cd], g.pk[pi].t.end[cd], nt, "Change to buffer channel"))
 
 fn unmarshal(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
   let pi = v.pi

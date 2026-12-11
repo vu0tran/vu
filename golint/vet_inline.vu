@@ -56,21 +56,7 @@ fn doc_has_fix(src: Str, pos: Int) -> Bool:
 
 # The start of the doc comment above offset pos (pos itself if none).
 fn doc_start(src: Str, pos: Int) -> Int:
-  var ls = pos
-  while ls > 0 and src[ls - 1] != '\n': ls -= 1
-  var first = pos
-  while ls > 0:
-    var pe = ls - 1
-    var ps = pe
-    while ps > 0 and src[ps - 1] != '\n': ps -= 1
-    let line = src[ps..pe]
-    let st = line.strip(" \t\r")
-    if not st.startswith("//"): break
-    var k = 0
-    while k < line.len and (line[k] == ' ' or line[k] == '\t'): k += 1
-    first = ps + k
-    ls = ps
-  return first
+  return vet.ai_doc_start(src, pos)
 
 # The source of the file declaring object o, and its file index ("" when unknown).
 fn obj_src(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o: Int) -> Str:
@@ -158,74 +144,25 @@ fn edits_json(label: Str, ps: [Int], es: [Int], texts: [Str]) -> Str:
 # The names a position in the linted package sees declared inside its function (lexical scopes), with
 # the object each is bound to; and whether a name is bound at package level.
 fn locals_at(g: tc.Prog, cx: Cx, n: Int) -> {Str: Int}:
-  let pi = cx.pi
-  let t = g.pk[pi].t
-  var out: {Str: Int} = {}
-  # (the outermost function around n)
-  var f = -1
-  var x = n
-  while x > 0:
-    if t.k[x] == ast.N_FUNCDECL or t.k[x] == ast.N_FUNCLIT: f = x
-    x = par(cx, x)
-  if f <= 0: return out
-  let pos = t.pos[n]
-  for y in vet.sub(g, pi, f):
-    if t.k[y] != ast.N_IDENT: continue
-    let o = g.pk[pi].use[y] if y < g.pk[pi].use.len else -1
-    if o < 0 or g.onode[o] != y: continue
-    let k = g.ok[o]
-    if k != tc.O_VAR and k != tc.O_CONST and k != tc.O_TYPE: continue
-    if t.pos[y] >= pos: continue
-    # (its scope: the nearest enclosing block-like node, which must contain n)
-    var s = par(cx, y)
-    var in_type = false
-    while s > 0:
-      let sk = t.k[s]
-      if sk == ast.N_STRUCTTYPE or sk == ast.N_IFACETYPE: in_type = true
-      if sk == ast.N_BLOCK or sk == ast.N_IF or sk == ast.N_FOR or sk == ast.N_RANGE or sk == ast.N_SWITCH or sk == ast.N_TYPESWITCH or sk == ast.N_CASE or sk == ast.N_COMM or sk == ast.N_FUNCLIT or sk == ast.N_FUNCDECL: break
-      s = par(cx, s)
-    if in_type or s <= 0: continue
-    if t.pos[s] <= pos and pos < t.end[s]: out[nm(t, y)] = o
-  return out
+  return vet.ai_locals_at(g, cx.pi, cx.parent, n)
 
 # caller.lookup(name): the object name is bound to at n (a local, a package-level object, an import
 # of n's file), -1 if none but the universe.
 fn lookup_at(var g: tc.Prog, fs: Fs, cx: Cx, locals: {Str: Int}, n: Int, name: Str) -> Int:
-  if name in locals: return locals[name]
-  let pi = cx.pi
-  if name in g.pk[pi].scope: return g.pk[pi].scope[name]
-  let fi = g.pk[pi].t.file[n]
-  for im in imps_of(g, pi, fi):
-    if import_name(&g, fs, pi, fi, im) == name: return -2 - im
-  return -1
+  return vet.ai_lookup_at(&g, fs, cx.pi, locals, n, name)
 
 # The local name an import spec gives its package ("" for one that can't be found).
 fn import_name(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, im: Int) -> Str:
-  let known = import_name0(g, pi, fi, im)
-  if known != "": return known
-  let path = import_path(g, pi, im)
-  # (the package's own name, loaded)
-  let dpi = tc.load_pkg(&g, fs, path, g.pk[pi].std)
-  if dpi >= 0: return g.pk[dpi].name + ""
-  return ""
+  return vet.ai_import_name(&g, fs, pi, fi, im)
 
 fn import_name0(g: tc.Prog, pi: Int, fi: Int, im: Int) -> Str:
-  let t = g.pk[pi].t
-  if t.a[im] >= 0: return nm(t, t.a[im])
-  let path = import_path(g, pi, im)
-  for k, v in g.pk[pi].iname[fi]:
-    if v >= 0 and g.pk[v].path == path: return k + ""
-  return ""
+  return vet.ai_import_name0(g, pi, fi, im)
 
 fn imps_of(g: tc.Prog, pi: Int, fi: Int) -> [Int]:
-  var out: [Int] = []
-  for x in g.pk[pi].imps[fi]: out.push(x)
-  return out
+  return vet.ai_imps_of(g, pi, fi)
 
 fn import_path(g: tc.Prog, pi: Int, im: Int) -> Str:
-  let t = g.pk[pi].t
-  let lit = nm(t, t.b[im])
-  return lit[1..lit.len - 1]
+  return vet.ai_import_path(g, pi, im)
 
 # packagepath.CanImport
 fn can_import(from: Str, to: Str) -> Bool:
@@ -241,70 +178,21 @@ fn can_import(from: Str, to: Str) -> Bool:
   return true
 
 fn maybe_std(path: Str) -> Bool:
-  var sl = path.find("/")
-  if sl < 0: sl = path.len
-  return path[0..sl].find(".") < 0 and path != "testdata"
+  return vet.ai_maybe_std(path)
 
 fn base_of(path: Str) -> Str:
-  let i = path.rfind("/")
-  if i < 0: return path + ""
-  return path[i + 1..path.len]
+  return vet.ai_base_of(path)
 
 # refactor.AddImportEdits: where and what to insert in the caller's file
 fn add_import_edit(g: tc.Prog, p: pkg.Pkg, pi: Int, fi: Int, name: Str, path: Str, var ps: [Int], var es: [Int], var texts: [Str]):
-  let t = g.pk[pi].t
-  var text = go_quote(path)
-  if name != "": text = name + " " + text
-  let root = g.pk[pi].roots[fi]
-  let decls = its(t, t.c[root])
-  var pos = 0
-  if decls.len > 0:
-    let d0 = decls[0]
-    let src = p.srcs[fi]
-    let before = doc_start(src, t.pos[d0])
-    if t.k[d0] == ast.N_GENDECL and t.f[d0] == K_IMPORT and t.s[d0] == 1:
-      let specs = its(t, t.a[d0])
-      if maybe_std(path) and specs.len > 0:
-        let first = specs[0]
-        pos = t.pos[first]
-        if not maybe_std(nm(t, t.b[first])): text += "\n"
-        text += "\n\t"
-      else:
-        pos = t.end[d0] - 1
-        text = "\t" + text + "\n"
-    else:
-      pos = before
-      text = "import " + text + "\n\n"
-  else:
-    pos = p.srcs[fi].len
-    text = "import " + text + "\n\n"
-  ps.push(pos)
-  es.push(pos)
-  texts.push(text)
+  vet.ai_add_import_edit(g, p, pi, fi, name, path, &ps, &es, &texts)
 
 fn go_quote(s: Str) -> Str:
   return vet.go_quote(s)
 
 # refactor.AddImport: the prefix to use for pkgpath at n, with the edits adding an import if needed
 fn add_import(var g: tc.Prog, fs: Fs, p: pkg.Pkg, cx: Cx, n: Int, preferred: Str, path: Str, var ps: [Int], var es: [Int], var texts: [Str]) -> Str:
-  let pi = cx.pi
-  let fi = g.pk[pi].t.file[n]
-  let locals = locals_at(g, cx, n)
-  for im in imps_of(g, pi, fi):
-    if import_path(g, pi, im) != path: continue
-    let name = import_name(&g, fs, pi, fi, im)
-    if name == "." or name == "_" or name == "": continue
-    if lookup_at(&g, fs, cx, locals, n, name) == -2 - im: return name + "."
-  var newname = preferred + ""
-  var i = 0
-  while lookup_at(&g, fs, cx, locals, n, newname) != -1 or newname in ["true", "false", "nil", "iota", "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover", "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr"]:
-    newname = preferred + "{i}"
-    i += 1
-  let prefix = newname + "."
-  var ename = newname + ""
-  if newname == preferred and newname == base_of(path): ename = ""
-  add_import_edit(g, p, pi, fi, ename, path, &ps, &es, &texts)
-  return prefix
+  return vet.ai_add_import(&g, fs, p, cx.pi, cx.parent, n, preferred, path, &ps, &es, &texts)
 
 # withinTestOf: a use in x_test.go of something declared in x.go, or in TestX/ExampleX/... of the
 # same package

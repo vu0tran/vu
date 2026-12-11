@@ -47,7 +47,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   stdversion(&g, fs, &v, p, roots)
   unsafeptr(&g, fs, &v, nodes)
   waitgroup(&g, &v, nodes)
-  for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank))
+  for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
 
 # ---- helpers
 
@@ -451,7 +451,63 @@ fn hostport_check(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, e: Int, dial
   if dial > 0:
     let dfi = g.pk[pi].t.file[dial]
     suffix = " (passed to net.Dial at L{line_at(p, dfi, g.pk[pi].t.pos[dial])})"
-  vet.report(g, &v, farg, "hostport", "address format " + vet.go_quote(cv.s) + " does not work with IPv6" + suffix)
+  # (the fix: net.JoinHostPort, with a numeric port made a string)
+  let fun = g.pk[pi].t.a[e]
+  var ps = [g.pk[pi].t.pos[fun], g.pk[pi].t.pos[farg]]
+  var es = [g.pk[pi].t.end[fun], g.pk[pi].t.pos[args[1]]]
+  var texts = ["net.JoinHostPort", ""]
+  if cv.s == "%s:%d":
+    let port = args[2]
+    var kport = -1
+    if k(g, pi, port) == ast.N_BASICLIT and g.pk[pi].t.f[port] == T_INT: kport = parse_int0(g.pk[pi].t.names[g.pk[pi].t.s[port]])
+    if kport >= 0:
+      ps.push(g.pk[pi].t.pos[port])
+      es.push(g.pk[pi].t.end[port])
+      texts.push("\"{kport}\"")
+    else:
+      ps.push(g.pk[pi].t.pos[port])
+      es.push(g.pk[pi].t.pos[port])
+      texts.push("fmt.Sprintf(\"%d\", ")
+      ps.push(g.pk[pi].t.end[port])
+      es.push(g.pk[pi].t.end[port])
+      texts.push(")")
+  vet.report_fix(g, &v, farg, "hostport", "address format " + vet.go_quote(cv.s) + " does not work with IPv6" + suffix, pkg.fixes_json([pkg.fix_obj("Replace fmt.Sprintf with net.JoinHostPort", ps, es, texts)]))
+
+# strconv.ParseInt(s, 0, 64) of a Go integer literal, -1 if it fails
+fn parse_int0(lit: Str) -> Int:
+  var s = ""
+  for i in 0..lit.len:
+    if lit[i] != '_': s += lit[i..i + 1]
+  if s.len == 0: return -1
+  var base = 10
+  var i = 0
+  if s.len > 1 and s[0] == '0':
+    let c = s[1]
+    if c == 'x' or c == 'X':
+      base = 16
+      i = 2
+    elif c == 'o' or c == 'O':
+      base = 8
+      i = 2
+    elif c == 'b' or c == 'B':
+      base = 2
+      i = 2
+    else:
+      base = 8
+      i = 1
+  if i >= s.len: return -1
+  var v = 0
+  while i < s.len:
+    let c = s[i]
+    var d = 99
+    if c >= '0' and c <= '9': d = int(c) - 48
+    elif c >= 'a' and c <= 'f': d = int(c) - 87
+    elif c >= 'A' and c <= 'F': d = int(c) - 55
+    if d >= base: return -1
+    if v > (9223372036854775807 - d) / base: return -1
+    v = v * base + d
+    i += 1
+  return v
 
 fn hostport(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, nodes: [Int]):
   let pi = v.pi

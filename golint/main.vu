@@ -186,8 +186,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     for f in 0..p.gen.len: p.gen[f] = false
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
-  # (revive's rules read go/parser's object resolution, which ineffassign computes when it runs)
-  if cfg.is_enabled(c, "revive") and p.pobj.len == 0:
+  # (revive's rules and govet's sigchanyzer and testinggoroutine read go/parser's object resolution,
+  # which ineffassign computes when it runs)
+  if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet")) and p.pobj.len == 0:
     var r = resolve.new_res(p.t.k.len)
     for fi in 0..p.roots.len: resolve.resolve_file(p.t, &r, p.roots[fi])
     for x in r.obj: p.pobj.push(x)
@@ -386,6 +387,23 @@ fn gq(s: Str) -> Str:
     else: out += s[i..i + 1]
   return out + "\""
 
+# A parse error "OFFSET: msg" of src as go/scanner prints it ("LINE:COL: msg")
+fn parse_err_lc(src: Str, err: Str) -> Str:
+  let c = err.find(": ")
+  if c <= 0: return err + ""
+  var off = 0
+  for i in 0..c:
+    let d = err[i]
+    if d < '0' or d > '9': return err + ""
+    off = off * 10 + int(d) - 48
+  var line = 1
+  var ls = 0
+  for i in 0..off:
+    if i < src.len and src[i] == '\n':
+      line += 1
+      ls = i + 1
+  return "{line}:{off - ls + 1}" + err[c..err.len]
+
 fn fix_warning(msg: Str):
   let q = gq("[runner] " + msg)
   eprint("level=warning msg=" + q)
@@ -490,16 +508,24 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
           if e.end > src.len: fail path + ": invalid suggested range"
         text = apply_edits(src, all)
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
+    # (MetaFormatter.Format: a formatter that fails is skipped with a warning, its input kept)
+    let ap = cfg.abs_path(c.cwd, path)
     var err = ""
     if fmask == 0:
-      text = gofmt.format(text, false, [], &err)
-      if err != "": fail path + ": " + err
+      let out = gofmt.format(text, false, [], &err)
+      if err != "": fix_warning("(fmt) formatting file " + ap + ": " + parse_err_lc(text, err))
+      else: text = out
     if (fmask & 1) != 0:
-      text = gofmt.format(text, simplify, rules, &err)
-      if err != "": fail path + ": " + err
+      err = ""
+      let out = gofmt.format(text, simplify, rules, &err)
+      if err.startswith("parsing pattern") or err.startswith("parsing replacement"): fail path + ": " + err
+      if err != "": fix_warning("(gofmt) formatting file " + ap + ": " + ap + ":" + parse_err_lc(text, err))
+      else: text = out
     if (fmask & 2) != 0:
-      text = goimports.process(text, local, names, &err)
-      if err != "": fail path + ": " + err
+      err = ""
+      let out = goimports.process(text, local, names, &err)
+      if err != "": fix_warning("(goimports) formatting file " + ap + ": " + ap + ":" + parse_err_lc(text, err))
+      else: text = out
     if text != src: replacements[path] = text
   # every file's new text made before any file is replaced
   for path, text in replacements:

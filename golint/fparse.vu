@@ -416,9 +416,9 @@ fn expect2(var p: FP, tok: Int) -> Int:
   next(&p)
   return pos
 
-fn expect_closing(var p: FP, tok: Int) -> Int:
+fn expect_closing(var p: FP, tok: Int, ctx: Str) -> Int:
   if p.tok != tok and p.tok == T_SEMI and p.auto:
-    error(&p, "missing ',' before newline")
+    error(&p, "missing ',' before newline in " + ctx)
     next(&p)
   return expect(&p, tok)
 
@@ -436,10 +436,12 @@ fn expect_semi(var p: FP) -> Int:
   error(&p, "expected ';', found '" + scan.tok_str(p.tok) + "'")
   return -1
 
-fn at_comma(var p: FP, follow: Int) -> Bool:
+fn at_comma(var p: FP, follow: Int, ctx: Str) -> Bool:
   if p.tok == T_COMMA: return true
   if p.tok != follow:
-    error(&p, "missing ','")
+    var msg = "missing ','"
+    if p.tok == T_SEMI and p.auto: msg += " before newline"
+    error(&p, msg + " in " + ctx)
     return true
   return false
 
@@ -734,7 +736,7 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
       types.push(ty)
       if nm >= 0 and ty >= 0: named += 1
       if ty >= 0: typed += 1
-    if not at_comma(&p, closing): break
+    if not at_comma(&p, closing, "parameter list"): break
     next(&p)
   var params: [Int] = []
   if names.len == 0: return params
@@ -835,15 +837,15 @@ fn method_spec(var p: FP) -> Int:
         error(&p, "interface method must have no type parameters")
         return -1
       var list: [Int] = [x2]
-      if at_comma(&p, T_RBRACK):
+      if at_comma(&p, T_RBRACK, "type argument list"):
         p.lev += 1
         next(&p)
         while p.tok != T_RBRACK and p.tok != T_EOF:
           list.push(parse_type(&p))
-          if not at_comma(&p, T_RBRACK): break
+          if not at_comma(&p, T_RBRACK, "type argument list"): break
           next(&p)
         p.lev -= 1
-      let rbrack = expect_closing(&p, T_RBRACK)
+      let rbrack = expect_closing(&p, T_RBRACK, "type argument list")
       typ = pack_index(&p, x, lbrack, list, rbrack)
     elif p.tok == T_LPAREN:
       let params = parameters(&p, false)
@@ -964,10 +966,10 @@ fn type_instance(var p: FP, typ: Int) -> Int:
   var list: [Int] = []
   while p.tok != T_RBRACK and p.tok != T_EOF:
     list.push(parse_type(&p))
-    if not at_comma(&p, T_RBRACK): break
+    if not at_comma(&p, T_RBRACK, "type argument list"): break
     next(&p)
   p.lev -= 1
-  let closing = expect_closing(&p, T_RBRACK)
+  let closing = expect_closing(&p, T_RBRACK, "type argument list")
   if list.len == 0:
     error(&p, "expected type argument list")
     return typ
@@ -1114,10 +1116,10 @@ fn call_or_conversion(var p: FP, fun: Int) -> Int:
     if p.tok == T_ELLIPSIS:
       ellipsis = p.pos
       next(&p)
-    if not at_comma(&p, T_RPAREN): break
+    if not at_comma(&p, T_RPAREN, "argument list"): break
     next(&p)
   p.lev -= 1
-  let rparen = expect_closing(&p, T_RPAREN)
+  let rparen = expect_closing(&p, T_RPAREN, "argument list")
   let n = node(&p.t, CALL)
   p.t.a[n] = fun
   p.t.p0[n] = lparen
@@ -1149,10 +1151,10 @@ fn literal_value(var p: FP, typ: Int) -> Int:
   if p.tok != T_RBRACE:
     while p.tok != T_RBRACE and p.tok != T_EOF:
       elts.push(element(&p))
-      if not at_comma(&p, T_RBRACE): break
+      if not at_comma(&p, T_RBRACE, "composite literal"): break
       next(&p)
   p.lev -= 1
-  let rbrace = expect_closing(&p, T_RBRACE)
+  let rbrace = expect_closing(&p, T_RBRACE, "composite literal")
   let n = node(&p.t, COMPOSITE)
   p.t.a[n] = typ
   p.t.p0[n] = lbrace
