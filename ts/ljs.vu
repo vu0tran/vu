@@ -501,7 +501,7 @@ fn np_rules(kind: Int) -> [Str]:
 # The rules that run natively (kind 0: the React Compiler's ErrorCategory order, rmore10.rule_ids;
 # "" where the port has none)
 fn np_native(kind: Int) -> [Str]:
-  if kind == 0: return ["hooks", "capitalized-calls", "static-components", "use-memo", "void-use-memo", "", "memo-dependencies", "incompatible-library", "immutability", "globals", "refs", "exhaustive-effect-dependencies", "set-state-in-effect", "no-deriving-state-in-effects", "error-boundaries", "purity", "set-state-in-render", "invariant", "todo", "syntax", "unsupported-syntax", "", "", "rule-suppression"]
+  if kind == 0: return ["hooks", "capitalized-calls", "static-components", "use-memo", "void-use-memo", "preserve-manual-memoization", "memo-dependencies", "incompatible-library", "immutability", "globals", "refs", "exhaustive-effect-dependencies", "set-state-in-effect", "no-deriving-state-in-effects", "error-boundaries", "purity", "set-state-in-render", "invariant", "todo", "syntax", "unsupported-syntax", "", "", "rule-suppression"]
   if kind == 1: return ["control-has-associated-label", "interactive-supports-focus", "no-interactive-element-to-noninteractive-role", "no-noninteractive-element-interactions", "no-noninteractive-element-to-interactive-role", "no-onchange", "label-has-for"]
   return np_rules(2)
 

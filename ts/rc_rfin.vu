@@ -1,0 +1,1031 @@
+# The React Compiler's late reactive-function passes (oxc_react_compiler 1.90.0,
+# react_compiler_reactive_scopes/): propagate_early_returns, prune_unused_lvalues,
+# promote_used_temporaries, extract_scope_declarations_from_destructuring, rename_variables and
+# prune_hoisted_contexts, on the table-based reactive function of rc_rf.vu. Each Rust pass walks
+# the tree with ReactiveFunctionVisitor or ReactiveFunctionTransform (visitors.rs); here each
+# pass has its own walk, in the trait's order (term_items gives a terminal's places, values and
+# blocks in either order: the visitor's For visits its loop block before the update, the
+# transform's after). A pass's Err is rc_env.throw: the walk stops and the caller checks e.failed.
+
+import rc_hir
+import rc_env
+import rc_ops
+import rc_rf
+import rc_diags
+import rc_shapes
+from rc_hir import Sp, Place, InstrValue, Elem
+from rc_env import Env
+from rc_rf import RF, RStmt, RInstr, RVal, RTerm
+
+# ---- shared
+
+const TI_PLACE = 0
+const TI_VALUE = 1
+const TI_BLOCK = 2
+
+# a terminal's place (kind TI_PLACE), value (TI_VALUE: x an RVal) or block (TI_BLOCK: x a block)
+type TItem:
+  kind: Int
+  place: Place
+  x: Int
+
+fn ti_p(p: Place) -> TItem:
+  return TItem(TI_PLACE, p, -1)
+
+fn ti_v(v: Int) -> TItem:
+  return TItem(TI_VALUE, rc_hir.place(-1, rc_hir.nosp()), v)
+
+fn ti_b(b: Int) -> TItem:
+  return TItem(TI_BLOCK, rc_hir.place(-1, rc_hir.nosp()), b)
+
+# traverse_terminal's order: the visitor's (transform false) or the transform's (true)
+fn term_items(t: RTerm, transform: Bool) -> [TItem]:
+  var out: [TItem] = []
+  match t:
+    rc_rf.TBreak(_, _, _): return out
+    rc_rf.TContinue(_, _, _): return out
+    rc_rf.TReturn(v, _): out.push(ti_p(v))
+    rc_rf.TThrow(v, _): out.push(ti_p(v))
+    rc_rf.TFor(init, test, upd, lb, _, _):
+      out.push(ti_v(init))
+      out.push(ti_v(test))
+      if transform:
+        if upd >= 0: out.push(ti_v(upd))
+        out.push(ti_b(lb))
+      else:
+        out.push(ti_b(lb))
+        if upd >= 0: out.push(ti_v(upd))
+    rc_rf.TForOf(init, test, lb, _, _, _, _):
+      out.push(ti_v(init))
+      out.push(ti_v(test))
+      out.push(ti_b(lb))
+    rc_rf.TForIn(init, lb, _, _, _, _):
+      out.push(ti_v(init))
+      out.push(ti_b(lb))
+    rc_rf.TDoWhile(lb, _, test, _):
+      out.push(ti_b(lb))
+      out.push(ti_v(test))
+    rc_rf.TWhile(test, lb, _, _):
+      out.push(ti_v(test))
+      out.push(ti_b(lb))
+    rc_rf.TIf(test, c, _, a, _, _):
+      out.push(ti_p(test))
+      out.push(ti_b(c))
+      if a >= 0: out.push(ti_b(a))
+    rc_rf.TSwitch(test, cases, _):
+      out.push(ti_p(test))
+      for c in cases:
+        if c.has_test: out.push(ti_p(c.test))
+        if c.block >= 0: out.push(ti_b(c.block))
+    rc_rf.TLabel(b, _, _): out.push(ti_b(b))
+    rc_rf.TTry(b, _, hb, bind, h, _, _):
+      out.push(ti_b(b))
+      if hb: out.push(ti_p(bind))
+      out.push(ti_b(h))
+  return out
+
+fn stmt_items(rf: RF, sid: Int, transform: Bool) -> [TItem]:
+  return term_items(rf.terms[rf.stmts[sid].x], transform)
+
+fn unnamed(e: Env, id: Int) -> Bool:
+  return e.identifiers[id].name_kind == 0
+
+fn decl_of(e: Env, id: Int) -> Int:
+  return e.identifiers[id].declaration_id
+
+fn no_place() -> Place:
+  return rc_hir.place(-1, rc_hir.nosp())
+
+# a value block's child values and sequence instructions (each_... order)
+fn val_children(rf: RF, v: Int, var subs: [Int], var ins: [Int]):
+  match rf.vals[v]:
+    rc_rf.VInstr(_): return
+    rc_rf.VLogical(_, l, r):
+      subs.push(l)
+      subs.push(r)
+    rc_rf.VCond(t, c, a):
+      subs.push(t)
+      subs.push(c)
+      subs.push(a)
+    rc_rf.VSeq(xs, _, val):
+      for x in xs: ins.push(x)
+      subs.push(val)
+    rc_rf.VOpt(val, _): subs.push(val)
+
+fn func_of(rf: RF, v: Int) -> Int:
+  match rf.vals[v]:
+    rc_rf.VInstr(iv): return rc_ops.value_func(iv)
+    _: return -1
+  return -1
+
+# ======== propagate_early_returns (ReactiveFunctionTransform)
+
+const EARLY_RETURN_SENTINEL = "react.early_return_sentinel"
+
+type PER:
+  within: Bool = false
+  has: Bool = false
+  value: Int = -1
+  sp: Sp = Sp(-1, -1)
+  label: Int = -1
+
+fn propagate_early_returns(var rf: RF, var e: Env):
+  var st = PER()
+  let body = rf.body
+  per_block(&rf, &e, body, &st)
+
+fn per_block(var rf: RF, var e: Env, b: Int, var st: PER):
+  var out: [Int] = []
+  for sid in rc_rf.block_stmts(rf, b):
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_SCOPE:
+      per_scope(&rf, &e, sid, &st)
+      out.push(sid)
+    elif k == rc_rf.ST_PRUNED:
+      let blk = rf.stmts[sid].block
+      per_block(&rf, &e, blk, &st)
+      out.push(sid)
+    elif k == rc_rf.ST_TERM:
+      var ret = false
+      var rv = no_place()
+      if st.within:
+        match rf.terms[rf.stmts[sid].x]:
+          rc_rf.TReturn(v, _):
+            ret = true
+            rv = v
+          _: nop()
+      if ret:
+        let sp = rv.sp
+        if not st.has:
+          let id = rc_env.next_identifier_id(&e)
+          promote_temporary(&e, id)
+          let label = rc_env.next_block_id(&e)
+          st.has = true
+          st.value = id
+          st.sp = sp
+          st.label = label
+        let lv = rc_hir.LValue(Place(st.value, rc_hir.EF_CAPTURE, true, sp), rc_hir.IK_REASSIGN)
+        let vi = rc_rf.add_val(&rf, rc_rf.VInstr(rc_hir.StoreLocal(lv, rv, sp)))
+        let ii = rc_rf.add_instr(&rf, RInstr(0, false, no_place(), vi, sp))
+        out.push(rc_rf.instr_stmt(&rf, ii))
+        let ti = rc_rf.add_term(&rf, rc_rf.TBreak(st.label, 0, rc_rf.TK_LABELED))
+        var tsp = sp
+        if tsp.s < 0: tsp = Sp(0, 0)
+        out.push(rc_rf.add_stmt(&rf, RStmt(kind: rc_rf.ST_TERM, x: ti, sp: tsp)))
+      else:
+        let items = stmt_items(rf, sid, true)
+        for it in items:
+          if it.kind == TI_BLOCK: per_block(&rf, &e, it.x, &st)
+        out.push(sid)
+    else:
+      out.push(sid)
+  rf.blocks[b] = out
+
+fn per_scope(var rf: RF, var e: Env, sid: Int, var parent: PER):
+  let scope = rf.stmts[sid].scope
+  if e.scopes[scope].has_early_return: return
+  var inner = PER(true, parent.has, parent.value, parent.sp, parent.label)
+  let blk = rf.stmts[sid].block
+  per_block(&rf, &e, blk, &inner)
+  if inner.has:
+    if not parent.within: apply_early_return_to_scope(&rf, &e, sid, inner)
+    else:
+      parent.has = true
+      parent.value = inner.value
+      parent.sp = inner.sp
+      parent.label = inner.label
+
+fn gen_place(id: Int) -> Place:
+  return Place(id, rc_hir.EF_UNKNOWN, false, rc_hir.nosp())
+
+fn gen_instr(var rf: RF, has_lv: Bool, lv: Place, own v: InstrValue) -> Int:
+  let vi = rc_rf.add_val(&rf, rc_rf.VInstr(v))
+  let ii = rc_rf.add_instr(&rf, RInstr(0, has_lv, lv, vi, rc_hir.nosp()))
+  return rc_rf.instr_stmt(&rf, ii)
+
+fn apply_early_return_to_scope(var rf: RF, var e: Env, sid: Int, er: PER):
+  let scope = rf.stmts[sid].scope
+  e.scopes[scope].has_early_return = true
+  e.scopes[scope].early_return_value = er.value
+  e.scopes[scope].early_return_sp = er.sp
+  e.scopes[scope].early_return_label = er.label
+  e.scopes[scope].decl_ids.push(er.value)
+  e.scopes[scope].decls.push(rc_hir.ScopeDecl(er.value, scope))
+  let sentinel_temp = rc_env.next_identifier_id(&e)
+  let symbol_temp = rc_env.next_identifier_id(&e)
+  let for_temp = rc_env.next_identifier_id(&e)
+  let arg_temp = rc_env.next_identifier_id(&e)
+  let ns = rc_hir.nosp()
+  var b: [Int] = []
+  b.push(gen_instr(&rf, true, gen_place(symbol_temp), rc_hir.LoadGlobal(rc_hir.NonLocal(rc_hir.NL_GLOBAL, "Symbol", "", ""), ns)))
+  b.push(gen_instr(&rf, true, gen_place(for_temp), rc_hir.PropertyLoad(gen_place(symbol_temp), rc_hir.PropLit(false, "for", 0.0), false, ns, ns)))
+  b.push(gen_instr(&rf, true, gen_place(arg_temp), rc_hir.Primitive(rc_hir.Prim(4, false, 0.0, EARLY_RETURN_SENTINEL), ns)))
+  let args = [Elem(0, gen_place(arg_temp), ns)]
+  b.push(gen_instr(&rf, true, gen_place(sentinel_temp), rc_hir.MethodCall(gen_place(symbol_temp), gen_place(for_temp), args, ns)))
+  let lv = rc_hir.LValue(Place(er.value, rc_hir.EF_COND_MUTATE, true, ns), rc_hir.IK_LET)
+  b.push(gen_instr(&rf, false, no_place(), rc_hir.StoreLocal(lv, gen_place(sentinel_temp), ns)))
+  let orig = rf.stmts[sid].block
+  let ti = rc_rf.add_term(&rf, rc_rf.TLabel(orig, ns, 0))
+  b.push(rc_rf.add_stmt(&rf, RStmt(kind: rc_rf.ST_TERM, x: ti, has_label: true, label: er.label, implicit: false, sp: Sp(0, 0))))
+  let nb = rc_rf.new_block(&rf)
+  rf.blocks[nb] = b
+  rf.stmts[sid].block = nb
+
+fn promote_temporary(var e: Env, id: Int):
+  let d = e.identifiers[id].declaration_id
+  e.identifiers[id].name_kind = 2
+  e.identifiers[id].name = "#t{d}"
+
+# ======== prune_unused_lvalues (ReactiveFunctionVisitor, then a rewrite)
+
+fn prune_unused_lvalues(var rf: RF, var e: Env):
+  var lv: Set[Int] = {}
+  pul_block(rf, e, rf.body, &lv)
+  if lv.len > 0:
+    let body = rf.body
+    null_unused_lvalues(&rf, e, body, lv)
+
+fn pul_block(rf: RF, e: Env, b: Int, var s: Set[Int]):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: pul_instr(rf, e, rf.stmts[sid].x, &s)
+    elif k == rc_rf.ST_SCOPE or k == rc_rf.ST_PRUNED: pul_block(rf, e, rf.stmts[sid].block, &s)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_PLACE: s.remove(decl_of(e, it.place.identifier))
+        elif it.kind == TI_VALUE: pul_value(rf, e, it.x, &s)
+        else: pul_block(rf, e, it.x, &s)
+
+fn pul_instr(rf: RF, e: Env, i: Int, var s: Set[Int]):
+  pul_value(rf, e, rf.instrs[i].value, &s)
+  if rf.instrs[i].has_lvalue:
+    let id = rf.instrs[i].lvalue.identifier
+    if unnamed(e, id): s.add(decl_of(e, id))
+
+fn pul_value(rf: RF, e: Env, v: Int, var s: Set[Int]):
+  match rf.vals[v]:
+    rc_rf.VInstr(iv):
+      for p in rc_ops.value_operands(iv, e): s.remove(decl_of(e, p.identifier))
+      return
+    _: nop()
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  # (a sequence's instructions come before its value; the other kinds have no instructions)
+  for x in ins: pul_instr(rf, e, x, &s)
+  for x in subs: pul_value(rf, e, x, &s)
+
+fn null_unused_lvalues(var rf: RF, e: Env, b: Int, s: Set[Int]):
+  for sid in rc_rf.block_stmts(rf, b):
+    let k = rf.stmts[sid].kind
+    let x = rf.stmts[sid].x
+    let blk = rf.stmts[sid].block
+    if k == rc_rf.ST_INSTR: null_instr(&rf, e, x, s)
+    elif k == rc_rf.ST_SCOPE or k == rc_rf.ST_PRUNED: null_unused_lvalues(&rf, e, blk, s)
+    else:
+      let items = stmt_items(rf, sid, false)
+      for it in items:
+        if it.kind == TI_VALUE: null_value(&rf, e, it.x, s)
+        elif it.kind == TI_BLOCK: null_unused_lvalues(&rf, e, it.x, s)
+
+fn null_instr(var rf: RF, e: Env, i: Int, s: Set[Int]):
+  if rf.instrs[i].has_lvalue:
+    if decl_of(e, rf.instrs[i].lvalue.identifier) in s: rf.instrs[i].has_lvalue = false
+  let v = rf.instrs[i].value
+  null_value(&rf, e, v, s)
+
+fn null_value(var rf: RF, e: Env, v: Int, s: Set[Int]):
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: null_instr(&rf, e, x, s)
+  for x in subs: null_value(&rf, e, x, s)
+
+# ======== promote_used_temporaries
+
+# State: tags and promoted are declaration ids; pruned maps a pruned scope's declaration (its
+# declaration id) to the active scopes where it was declared and whether it's used outside them
+type PS:
+  tags: Set[Int] = {}
+  promoted: Set[Int] = {}
+  pruned_scopes: {Int: [Int]} = {}
+  pruned_used: {Int: Bool} = {}
+  hook_results: Set[Int] = {}       # (oxlint 1.94) hook calls' results, by declaration
+  hook_used: [Int] = []             # hook results read inside a scope
+
+fn promote_identifier(id: Int, var ps: PS, var e: Env):
+  let d = e.identifiers[id].declaration_id
+  e.identifiers[id].name_kind = 2
+  if d in ps.tags: e.identifiers[id].name = "#T{d}"
+  else: e.identifiers[id].name = "#t{d}"
+  ps.promoted.add(d)
+
+fn promote_used_temporaries(var rf: RF, var e: Env):
+  var ps = PS()
+  var active: [Int] = []
+  collect_promotable_block(rf, e, rf.body, &ps, &active)
+  let hu = rc_rf.copy_ints(ps.hook_used)
+  ps.hook_used = []
+  for id in hu:
+    if unnamed(e, id): promote_identifier(id, &ps, &e)
+  for p in rf.params:
+    if unnamed(e, p.place.identifier): promote_identifier(p.place.identifier, &ps, &e)
+  promote_temporaries_block(rf, rf.body, &ps, &e)
+  var consts: Set[Int] = {}
+  var globals: Set[Int] = {}
+  for p in rf.params: consts.add(p.place.identifier)
+  var inter: {Int: Bool} = {}
+  promote_interposed_block(rf, rf.body, &ps, &inter, &consts, &globals, &e)
+  for p in rf.params: promote_all_instances_place(p.place, &ps, &e)
+  promote_all_instances_block(rf, rf.body, &ps, &e)
+
+fn collect_promotable_block(rf: RF, e: Env, b: Int, var ps: PS, var active: [Int]):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: collect_promotable_instruction(rf, e, rf.stmts[sid].x, &ps, &active)
+    elif k == rc_rf.ST_SCOPE:
+      active.push(rf.stmts[sid].scope)
+      collect_promotable_block(rf, e, rf.stmts[sid].block, &ps, &active)
+      active.pop()
+    elif k == rc_rf.ST_PRUNED:
+      for d in e.scopes[rf.stmts[sid].scope].decls:
+        let did = decl_of(e, d.identifier)
+        ps.pruned_scopes[did] = rc_rf.copy_ints(active)
+        ps.pruned_used[did] = false
+      collect_promotable_block(rf, e, rf.stmts[sid].block, &ps, &active)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_PLACE: collect_promotable_place(e, it.place, &ps, active)
+        elif it.kind == TI_VALUE: collect_promotable_value(rf, e, it.x, &ps, &active)
+        else: collect_promotable_block(rf, e, it.x, &ps, &active)
+
+fn collect_promotable_instruction(rf: RF, e: Env, i: Int, var ps: PS, var active: [Int]):
+  collect_promotable_value(rf, e, rf.instrs[i].value, &ps, &active)
+  if not rf.instrs[i].has_lvalue: return
+  var hook = -1
+  match rf.vals[rf.instrs[i].value]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.CallExpression(c, _, _): hook = c.identifier
+        rc_hir.MethodCall(_, p, _, _): hook = p.identifier
+        _: nop()
+    _: nop()
+  if hook >= 0 and rc_shapes.hook_kind_of(e.reg, e.types[e.identifiers[hook].type_]) >= 0: ps.hook_results.add(decl_of(e, rf.instrs[i].lvalue.identifier))
+
+fn collect_promotable_place(e: Env, p: Place, var ps: PS, active: [Int]):
+  if active.len == 0: return
+  let did = decl_of(e, p.identifier)
+  if did in ps.hook_results: ps.hook_used.push(p.identifier)
+  if did in ps.pruned_scopes:
+    let last = active[active.len - 1]
+    var found = false
+    for s in ps.pruned_scopes[did]:
+      if s == last: found = true
+    if not found: ps.pruned_used[did] = true
+
+fn collect_promotable_value(rf: RF, e: Env, v: Int, var ps: PS, var active: [Int]):
+  match rf.vals[v]:
+    rc_rf.VInstr(iv):
+      for p in rc_ops.value_operands(iv, e): collect_promotable_place(e, p, &ps, active)
+      match iv:
+        rc_hir.JsxExpression(builtin, _, tag, _, _, _, _, _, _, _, _):
+          if not builtin: ps.tags.add(decl_of(e, tag.identifier))
+        _: nop()
+      return
+    _: nop()
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: collect_promotable_instruction(rf, e, x, &ps, &active)
+  for x in subs: collect_promotable_value(rf, e, x, &ps, &active)
+
+fn promote_temporaries_block(rf: RF, b: Int, var ps: PS, var e: Env):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: promote_temporaries_value(rf, rf.instrs[rf.stmts[sid].x].value, &ps, &e)
+    elif k == rc_rf.ST_SCOPE:
+      let sc = rf.stmts[sid].scope
+      var ids: [Int] = []
+      for d in e.scopes[sc].dependencies: ids.push(d.identifier)
+      for d in e.scopes[sc].decls: ids.push(d.identifier)
+      for id in ids:
+        if unnamed(e, id): promote_identifier(id, &ps, &e)
+      promote_temporaries_block(rf, rf.stmts[sid].block, &ps, &e)
+    elif k == rc_rf.ST_PRUNED:
+      let sc = rf.stmts[sid].scope
+      var ids: [Int] = []
+      for d in e.scopes[sc].decls: ids.push(d.identifier)
+      for id in ids:
+        let did = decl_of(e, id)
+        if unnamed(e, id) and ps.pruned_used.get(did, false): promote_identifier(id, &ps, &e)
+      promote_temporaries_block(rf, rf.stmts[sid].block, &ps, &e)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_VALUE: promote_temporaries_value(rf, it.x, &ps, &e)
+        elif it.kind == TI_BLOCK: promote_temporaries_block(rf, it.x, &ps, &e)
+
+fn promote_temporaries_value(rf: RF, v: Int, var ps: PS, var e: Env):
+  if rc_rf.is_instr_val(rf, v):
+    let f = func_of(rf, v)
+    if f >= 0: visit_hir_function_for_promotion(f, &ps, &e)
+    return
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: promote_temporaries_value(rf, rf.instrs[x].value, &ps, &e)
+  for x in subs: promote_temporaries_value(rf, x, &ps, &e)
+
+fn visit_hir_function_for_promotion(f: Int, var ps: PS, var e: Env):
+  var params: [Int] = []
+  for p in e.functions[f].params: params.push(p.place.identifier)
+  for id in params:
+    if unnamed(e, id): promote_identifier(id, &ps, &e)
+  var nested: [Int] = []
+  for bid in e.functions[f].body.order:
+    for iid in e.functions[f].body.blocks[bid].instructions:
+      let g = rc_ops.value_func(e.functions[f].instructions[iid].value)
+      if g >= 0: nested.push(g)
+  for g in nested: visit_hir_function_for_promotion(g, &ps, &e)
+
+# inter: an unnamed lvalue -> whether it needs promotion (InterState; its key is its own id)
+fn promote_interposed_block(rf: RF, b: Int, var ps: PS, var inter: {Int: Bool}, var consts: Set[Int], var globals: Set[Int], var e: Env):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: promote_interposed_instruction(rf, rf.stmts[sid].x, &ps, &inter, &consts, &globals, &e)
+    elif k == rc_rf.ST_SCOPE or k == rc_rf.ST_PRUNED: promote_interposed_block(rf, rf.stmts[sid].block, &ps, &inter, &consts, &globals, &e)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_PLACE: promote_interposed_place(it.place, &ps, inter, consts, &e)
+        elif it.kind == TI_VALUE: promote_interposed_value(rf, it.x, &ps, &inter, &consts, &globals, &e)
+        else: promote_interposed_block(rf, it.x, &ps, &inter, &consts, &globals, &e)
+
+fn promote_interposed_place(p: Place, var ps: PS, inter: {Int: Bool}, consts: Set[Int], var e: Env):
+  let id = p.identifier
+  if id in inter:
+    if inter[id] and unnamed(e, id) and not (id in consts): promote_identifier(id, &ps, &e)
+
+fn interposed_operands(rf: RF, v: Int, var ps: PS, inter: {Int: Bool}, consts: Set[Int], var e: Env):
+  for p in rc_rf.val_operands(rf, v, e): promote_interposed_place(p, &ps, inter, consts, &e)
+
+fn is_const_kind(k: Int) -> Bool:
+  return k == rc_hir.IK_CONST or k == rc_hir.IK_HOISTED_CONST
+
+# instruction kinds for promote_interposed_instruction
+const PI_STORE = 0        # calls, stores, updates, destructures
+const PI_DECLARE = 1
+const PI_LOAD = 2
+const PI_PROPERTY_LOAD = 3
+const PI_LOAD_GLOBAL = 4
+const PI_OTHER = 5
+
+fn promote_interposed_instruction(rf: RF, i: Int, var ps: PS, var inter: {Int: Bool}, var consts: Set[Int], var globals: Set[Int], var e: Env):
+  let v = rf.instrs[i].value
+  if not rc_rf.is_instr_val(rf, v):
+    promote_interposed_value(rf, v, &ps, &inter, &consts, &globals, &e)
+    return
+  let has_lv = rf.instrs[i].has_lvalue
+  let lid = rf.instrs[i].lvalue.identifier
+  var cat = PI_OTHER
+  var const_store = false
+  var other = -1        # the load's place, the property load's object, the declared place
+  var kind = -1
+  var pat_ops: [Place] = []
+  var method_prop = -1
+  match rf.vals[v]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.CallExpression(_, _, _): cat = PI_STORE
+        rc_hir.MethodCall(_, p, _, _):
+          cat = PI_STORE
+          method_prop = p.identifier
+        rc_hir.Await(_, _): cat = PI_STORE
+        rc_hir.PropertyStore(_, _, _, _, _, _): cat = PI_STORE
+        rc_hir.PropertyDelete(_, _, _, _): cat = PI_STORE
+        rc_hir.ComputedStore(_, _, _, _): cat = PI_STORE
+        rc_hir.ComputedDelete(_, _, _): cat = PI_STORE
+        rc_hir.PostfixUpdate(_, _, _, _): cat = PI_STORE
+        rc_hir.PrefixUpdate(_, _, _, _): cat = PI_STORE
+        rc_hir.StoreGlobal(_, _, _): cat = PI_STORE
+        rc_hir.StoreLocal(lv, _, _):
+          cat = PI_STORE
+          kind = lv.kind
+          other = lv.place.identifier
+        rc_hir.StoreContext(lv, _, _):
+          cat = PI_STORE
+          kind = lv.kind
+          other = lv.place.identifier
+        rc_hir.Destructure(pat, k, _, _):
+          cat = PI_STORE
+          if is_const_kind(k): pat_ops = rc_ops.pattern_operands(pat)
+        rc_hir.DeclareContext(lv, _):
+          cat = PI_DECLARE
+          kind = lv.kind
+          other = lv.place.identifier
+        rc_hir.DeclareLocal(lv, _):
+          cat = PI_DECLARE
+          kind = lv.kind
+          other = lv.place.identifier
+        rc_hir.LoadContext(p, _, _):
+          cat = PI_LOAD
+          other = p.identifier
+        rc_hir.LoadLocal(p, _):
+          cat = PI_LOAD
+          other = p.identifier
+        rc_hir.PropertyLoad(o, _, _, _, _):
+          cat = PI_PROPERTY_LOAD
+          other = o.identifier
+        rc_hir.ComputedLoad(o, _, _):
+          cat = PI_PROPERTY_LOAD
+          other = o.identifier
+        rc_hir.LoadGlobal(_, _): cat = PI_LOAD_GLOBAL
+        _: nop()
+    _: nop()
+  if cat == PI_STORE:
+    if other >= 0 and is_const_kind(kind):
+      consts.add(other)
+      const_store = true
+    if pat_ops.len > 0:
+      for p in pat_ops: consts.add(p.identifier)
+      const_store = true
+    if method_prop >= 0: consts.add(method_prop)
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+    if not const_store and (not has_lv or not unnamed(e, lid)):
+      var keys: [Int] = []
+      for k in inter: keys.push(k)
+      for k in keys: inter[k] = true
+    if has_lv and unnamed(e, lid): inter[lid] = false
+  elif cat == PI_DECLARE:
+    if is_const_kind(kind): consts.add(other)
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+  elif cat == PI_LOAD:
+    if has_lv and unnamed(e, lid):
+      if other in consts: consts.add(lid)
+      inter[lid] = false
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+  elif cat == PI_PROPERTY_LOAD:
+    if has_lv:
+      if other in globals:
+        globals.add(lid)
+        consts.add(lid)
+      if unnamed(e, lid): inter[lid] = false
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+  elif cat == PI_LOAD_GLOBAL:
+    if has_lv: globals.add(lid)
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+  else:
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+
+fn promote_interposed_value(rf: RF, v: Int, var ps: PS, var inter: {Int: Bool}, var consts: Set[Int], var globals: Set[Int], var e: Env):
+  if rc_rf.is_instr_val(rf, v):
+    interposed_operands(rf, v, &ps, inter, consts, &e)
+    return
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: promote_interposed_instruction(rf, x, &ps, &inter, &consts, &globals, &e)
+  for x in subs: promote_interposed_value(rf, x, &ps, &inter, &consts, &globals, &e)
+
+fn promote_all_instances_place(p: Place, var ps: PS, var e: Env):
+  promote_all_instances_id(p.identifier, &ps, &e)
+
+fn promote_all_instances_id(id: Int, var ps: PS, var e: Env):
+  if unnamed(e, id) and (decl_of(e, id) in ps.promoted): promote_identifier(id, &ps, &e)
+
+fn promote_all_instances_block(rf: RF, b: Int, var ps: PS, var e: Env):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: promote_all_instances_instruction(rf, rf.stmts[sid].x, &ps, &e)
+    elif k == rc_rf.ST_SCOPE or k == rc_rf.ST_PRUNED:
+      promote_all_instances_block(rf, rf.stmts[sid].block, &ps, &e)
+      promote_all_instances_scope_identifiers(rf.stmts[sid].scope, &ps, &e)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_PLACE: promote_all_instances_place(it.place, &ps, &e)
+        elif it.kind == TI_VALUE: promote_all_instances_value(rf, it.x, &ps, &e)
+        else: promote_all_instances_block(rf, it.x, &ps, &e)
+
+fn promote_all_instances_scope_identifiers(sc: Int, var ps: PS, var e: Env):
+  var ids: [Int] = []
+  for d in e.scopes[sc].decls: ids.push(d.identifier)
+  for d in e.scopes[sc].dependencies: ids.push(d.identifier)
+  for r in e.scopes[sc].reassignments: ids.push(r)
+  for id in ids: promote_all_instances_id(id, &ps, &e)
+
+fn promote_all_instances_instruction(rf: RF, i: Int, var ps: PS, var e: Env):
+  if rf.instrs[i].has_lvalue: promote_all_instances_place(rf.instrs[i].lvalue, &ps, &e)
+  promote_all_instances_value(rf, rf.instrs[i].value, &ps, &e)
+
+fn promote_all_instances_value(rf: RF, v: Int, var ps: PS, var e: Env):
+  if rc_rf.is_instr_val(rf, v):
+    for p in rc_rf.val_operands(rf, v, e): promote_all_instances_place(p, &ps, &e)
+    let f = func_of(rf, v)
+    if f >= 0:
+      var params: [Int] = []
+      for p in e.functions[f].params: params.push(p.place.identifier)
+      for id in params: promote_all_instances_id(id, &ps, &e)
+    return
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: promote_all_instances_instruction(rf, x, &ps, &e)
+  for x in subs: promote_all_instances_value(rf, x, &ps, &e)
+
+# ======== extract_scope_declarations_from_destructuring (ReactiveFunctionTransform)
+
+fn extract_scope_declarations_from_destructuring(var rf: RF, var e: Env):
+  var declared: Set[Int] = {}
+  for p in rf.params: declared.add(decl_of(e, p.place.identifier))
+  let body = rf.body
+  esd_block(&rf, &e, body, &declared)
+
+fn esd_block(var rf: RF, var e: Env, b: Int, var declared: Set[Int]):
+  var out: [Int] = []
+  for sid in rc_rf.block_stmts(rf, b):
+    let k = rf.stmts[sid].kind
+    let blk = rf.stmts[sid].block
+    if k == rc_rf.ST_INSTR:
+      for x in esd_instruction(&rf, &e, sid, &declared): out.push(x)
+    elif k == rc_rf.ST_SCOPE:
+      let sc = rf.stmts[sid].scope
+      for d in e.scopes[sc].decls: declared.add(decl_of(e, d.identifier))
+      esd_block(&rf, &e, blk, &declared)
+      out.push(sid)
+    elif k == rc_rf.ST_PRUNED:
+      esd_block(&rf, &e, blk, &declared)
+      out.push(sid)
+    else:
+      let items = stmt_items(rf, sid, true)
+      for it in items:
+        if it.kind == TI_BLOCK: esd_block(&rf, &e, it.x, &declared)
+      out.push(sid)
+  rf.blocks[b] = out
+
+# transform_instruction: the statements that replace this one (itself, then the stores)
+fn esd_instruction(var rf: RF, var e: Env, sid: Int, var declared: Set[Int]) -> [Int]:
+  let i = rf.stmts[sid].x
+  let v = rf.instrs[i].value
+  var is_destr = false
+  var ops: [Place] = []
+  var dsp = rc_hir.nosp()
+  match rf.vals[v]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.Destructure(pat, _, _, sp):
+          is_destr = true
+          ops = rc_ops.pattern_operands(pat)
+          dsp = sp
+        _: nop()
+    _: nop()
+  var extra: [Int] = []
+  if is_destr:
+    var reassigned: Set[Int] = {}
+    var has_declaration = false
+    for p in ops:
+      if decl_of(e, p.identifier) in declared: reassigned.add(p.identifier)
+      else: has_declaration = true
+    if not has_declaration:
+      set_destructure(&rf, v, true, [])
+    elif reassigned.len > 0:
+      var nps: [Place] = []
+      var originals: [Place] = []
+      var temps: [Place] = []
+      for p in ops:
+        if not (p.identifier in reassigned):
+          nps.push(p)
+          continue
+        let t = rc_env.next_identifier_id(&e)
+        let d = e.identifiers[t].declaration_id
+        e.identifiers[t].type_ = e.identifiers[p.identifier].type_
+        e.identifiers[t].sp = p.sp
+        e.identifiers[t].name_kind = 2
+        e.identifiers[t].name = "#t{d}"
+        let tp = Place(t, p.effect, p.reactive, rc_hir.nosp())
+        nps.push(tp)
+        originals.push(p)
+        temps.push(tp)
+      set_destructure(&rf, v, false, nps)
+      let iid = rf.instrs[i].id
+      let isp = rf.instrs[i].sp
+      for k in 0..originals.len:
+        let st = rc_hir.StoreLocal(rc_hir.LValue(originals[k], rc_hir.IK_REASSIGN), temps[k], dsp)
+        let sv = rc_rf.add_val(&rf, rc_rf.VInstr(st))
+        extra.push(rc_rf.add_instr(&rf, RInstr(iid, false, no_place(), sv, isp)))
+  update_declared_from_instruction(rf, e, i, &declared)
+  for x in extra: update_declared_from_instruction(rf, e, x, &declared)
+  var out = [sid]
+  for x in extra: out.push(rc_rf.instr_stmt(&rf, x))
+  return out
+
+# reassign: the destructure's kind becomes Reassign; else its pattern's places become ps
+fn set_destructure(var rf: RF, v: Int, reassign: Bool, ps: [Place]):
+  match var rf.vals[v]:
+    rc_rf.VInstr(iv):
+      match var iv:
+        rc_hir.Destructure(pat, k, _, _):
+          if reassign: k = rc_hir.IK_REASSIGN
+          else:
+            var i0 = 0
+            rc_ops.set_pattern_operands(&pat, ps, &i0)
+        _: nop()
+    _: nop()
+
+fn update_declared_from_instruction(rf: RF, e: Env, i: Int, var declared: Set[Int]):
+  match rf.vals[rf.instrs[i].value]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.DeclareContext(lv, _):
+          if lv.kind != rc_hir.IK_REASSIGN: declared.add(decl_of(e, lv.place.identifier))
+        rc_hir.StoreContext(lv, _, _):
+          if lv.kind != rc_hir.IK_REASSIGN: declared.add(decl_of(e, lv.place.identifier))
+        rc_hir.DeclareLocal(lv, _):
+          if lv.kind != rc_hir.IK_REASSIGN: declared.add(decl_of(e, lv.place.identifier))
+        rc_hir.StoreLocal(lv, _, _):
+          if lv.kind != rc_hir.IK_REASSIGN: declared.add(decl_of(e, lv.place.identifier))
+        rc_hir.Destructure(pat, k, _, _):
+          if k != rc_hir.IK_REASSIGN:
+            for p in rc_ops.pattern_operands(pat): declared.add(decl_of(e, p.identifier))
+        _: nop()
+    _: nop()
+
+# ======== rename_variables (ReactiveFunctionVisitor)
+
+# Scopes: seen maps a declaration id to its new name; stack holds a name -> declaration id map
+# per block. (The Rust returns the names used, plus the globals, for codegen's
+# context.add_new_reference only: lint mode has no use for them, so nothing is returned.)
+type RN:
+  seen: {Int: Str} = {}
+  stack: [{Str: Int}] = []
+  globals: Set[Str] = {}
+
+fn rename_variables(var rf: RF, var e: Env):
+  var s = RN()
+  s.stack.push({})
+  collect_globals_block(rf, e, rf.body, &s.globals)
+  s.stack.push({})
+  for p in rf.params: rn_visit_identifier(&s, e, p.place.identifier)
+  rn_block(rf, e, rf.body, &s)
+  s.stack.pop()
+  for id in 0..e.identifiers.len:
+    if e.identifiers[id].name_kind != 0:
+      let d = e.identifiers[id].declaration_id
+      if d in s.seen:
+        e.identifiers[id].name = s.seen[d] + ""
+        e.identifiers[id].name_kind = 1
+
+fn rn_lookup(s: RN, n: Str) -> Bool:
+  var i = s.stack.len - 1
+  while i >= 0:
+    if n in s.stack[i]: return true
+    i -= 1
+  return false
+
+fn rn_visit_identifier(var s: RN, e: Env, id: Int):
+  let nk = e.identifiers[id].name_kind
+  if nk == 0: return
+  let d = e.identifiers[id].declaration_id
+  if d in s.seen: return
+  let orig = e.identifiers[id].name + ""
+  let is_temp = nk == 2 and orig.startswith("#t")
+  let is_jsx = nk == 2 and orig.startswith("#T")
+  var k = 0
+  var n = orig + ""
+  if is_temp:
+    n = "t{k}"
+    k += 1
+  elif is_jsx:
+    n = "T{k}"
+    k += 1
+  while rn_lookup(s, n) or (n in s.globals):
+    if is_temp: n = "t{k}"
+    elif is_jsx: n = "T{k}"
+    else: n = orig + "$" + "{k}"
+    k += 1
+  s.seen[d] = n + ""
+  s.stack[s.stack.len - 1][n] = d
+
+# visit_block: a new name scope around the block
+fn rn_block(rf: RF, e: Env, b: Int, var s: RN):
+  s.stack.push({})
+  rn_traverse_block(rf, e, b, &s)
+  s.stack.pop()
+
+fn rn_traverse_block(rf: RF, e: Env, b: Int, var s: RN):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: rn_instr(rf, e, rf.stmts[sid].x, &s)
+    elif k == rc_rf.ST_SCOPE:
+      for d in e.scopes[rf.stmts[sid].scope].decls: rn_visit_identifier(&s, e, d.identifier)
+      rn_block(rf, e, rf.stmts[sid].block, &s)
+    elif k == rc_rf.ST_PRUNED: rn_traverse_block(rf, e, rf.stmts[sid].block, &s)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_PLACE: rn_visit_identifier(&s, e, it.place.identifier)
+        elif it.kind == TI_VALUE: rn_value(rf, e, it.x, &s)
+        else: rn_block(rf, e, it.x, &s)
+
+fn rn_instr(rf: RF, e: Env, i: Int, var s: RN):
+  if rf.instrs[i].has_lvalue: rn_visit_identifier(&s, e, rf.instrs[i].lvalue.identifier)
+  let v = rf.instrs[i].value
+  for p in rc_rf.val_lvalues(rf, v): rn_visit_identifier(&s, e, p.identifier)
+  rn_value(rf, e, v, &s)
+
+fn rn_value(rf: RF, e: Env, v: Int, var s: RN):
+  if rc_rf.is_instr_val(rf, v):
+    for p in rc_rf.val_operands(rf, v, e): rn_visit_identifier(&s, e, p.identifier)
+    let f = func_of(rf, v)
+    if f >= 0: rn_hir_function(e, f, &s)
+    return
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: rn_instr(rf, e, x, &s)
+  for x in subs: rn_value(rf, e, x, &s)
+
+# visit_hir_function with rename's visit_value (which visits a nested function itself). The
+# default visit_hir_function then visits each nested function a second time: that visit renames
+# nothing (every named identifier is seen by then, and it opens no name scope), so it's skipped.
+fn rn_hir_function(e: Env, f: Int, var s: RN):
+  for p in e.functions[f].params: rn_visit_identifier(&s, e, p.place.identifier)
+  for bid in e.functions[f].body.order:
+    for iid in e.functions[f].body.blocks[bid].instructions:
+      rn_visit_identifier(&s, e, e.functions[f].instructions[iid].lvalue.identifier)
+      for p in rc_ops.value_lvalues(e.functions[f].instructions[iid].value): rn_visit_identifier(&s, e, p.identifier)
+      for p in rc_ops.value_operands(e.functions[f].instructions[iid].value, e): rn_visit_identifier(&s, e, p.identifier)
+      let g = rc_ops.value_func(e.functions[f].instructions[iid].value)
+      if g >= 0: rn_hir_function(e, g, &s)
+    for p in rc_ops.term_operands(e.functions[f].body.blocks[bid].terminal): rn_visit_identifier(&s, e, p.identifier)
+
+fn collect_globals_block(rf: RF, e: Env, b: Int, var g: Set[Str]):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_INSTR: collect_globals_value(rf, e, rf.instrs[rf.stmts[sid].x].value, &g)
+    elif k == rc_rf.ST_SCOPE or k == rc_rf.ST_PRUNED: collect_globals_block(rf, e, rf.stmts[sid].block, &g)
+    else:
+      for it in stmt_items(rf, sid, false):
+        if it.kind == TI_VALUE: collect_globals_value(rf, e, it.x, &g)
+        elif it.kind == TI_BLOCK: collect_globals_block(rf, e, it.x, &g)
+
+fn collect_globals_value(rf: RF, e: Env, v: Int, var g: Set[Str]):
+  match rf.vals[v]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.LoadGlobal(binding, _): g.add(binding.name + "")
+        _: nop()
+      let f = rc_ops.value_func(iv)
+      if f >= 0: collect_globals_hir_function(e, f, &g)
+      return
+    _: nop()
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  for x in ins: collect_globals_value(rf, e, rf.instrs[x].value, &g)
+  for x in subs: collect_globals_value(rf, e, x, &g)
+
+fn collect_globals_hir_function(e: Env, f: Int, var g: Set[Str]):
+  for bid in e.functions[f].body.order:
+    for iid in e.functions[f].body.blocks[bid].instructions:
+      match e.functions[f].instructions[iid].value:
+        rc_hir.LoadGlobal(binding, _): g.add(binding.name + "")
+        _: nop()
+      let h = rc_ops.value_func(e.functions[f].instructions[iid].value)
+      if h >= 0: collect_globals_hir_function(e, h, &g)
+
+# ======== prune_hoisted_contexts (ReactiveFunctionTransform)
+
+# uninitialized: identifier -> UNINIT_UNKNOWN, or Func { definition } (UNINIT_FUNC_NONE when the
+# definition is None; Rust never sets Some here)
+const UNINIT_UNKNOWN = -2
+const UNINIT_FUNC_NONE = -1
+
+type PH:
+  active: [Set[Int]] = []
+  uninitialized: {Int: Int} = {}
+
+fn prune_hoisted_contexts(var rf: RF, var e: Env):
+  var st = PH()
+  let body = rf.body
+  ph_block(&rf, &e, body, &st)
+
+fn ph_block(var rf: RF, var e: Env, b: Int, var st: PH):
+  var out: [Int] = []
+  for sid in rc_rf.block_stmts(rf, b):
+    if e.failed: return
+    let k = rf.stmts[sid].kind
+    let blk = rf.stmts[sid].block
+    if k == rc_rf.ST_INSTR:
+      if ph_instruction(&rf, &e, sid, &st): out.push(sid)
+    elif k == rc_rf.ST_SCOPE:
+      ph_scope(&rf, &e, sid, &st)
+      out.push(sid)
+    elif k == rc_rf.ST_PRUNED:
+      ph_block(&rf, &e, blk, &st)
+      out.push(sid)
+    else:
+      let items = stmt_items(rf, sid, true)
+      for it in items:
+        if e.failed: return
+        if it.kind == TI_PLACE: ph_place(&e, it.place, st)
+        elif it.kind == TI_VALUE: ph_value(rf, &e, it.x, st)
+        else: ph_block(&rf, &e, it.x, &st)
+      out.push(sid)
+  if e.failed: return
+  rf.blocks[b] = out
+
+fn ph_scope(var rf: RF, var e: Env, sid: Int, var st: PH):
+  let sc = rf.stmts[sid].scope
+  var ids: Set[Int] = {}
+  for id in e.scopes[sc].decl_ids: ids.add(id)
+  for d in e.scopes[sc].decls: st.uninitialized[d.identifier] = UNINIT_UNKNOWN
+  st.active.push(ids)
+  let blk = rf.stmts[sid].block
+  ph_block(&rf, &e, blk, &st)
+  if e.failed: return
+  st.active.pop()
+  for d in e.scopes[sc].decls: st.uninitialized.remove(d.identifier)
+
+fn ph_find_in_active_scopes(st: PH, id: Int) -> Bool:
+  for s in st.active:
+    if id in s: return true
+  return false
+
+fn ph_place(var e: Env, p: Place, st: PH):
+  if p.identifier in st.uninitialized:
+    let u = st.uninitialized[p.identifier]
+    if u != UNINIT_UNKNOWN and u != p.identifier:
+      rc_env.throw(&e, rc_diags.todo_prune_hoisted_contexts_rewrite_hoisted_function_references(p.sp))
+
+fn ph_value(rf: RF, var e: Env, v: Int, st: PH):
+  if rc_rf.is_instr_val(rf, v):
+    for p in rc_rf.val_operands(rf, v, e):
+      ph_place(&e, p, st)
+      if e.failed: return
+    return
+  var subs: [Int] = []
+  var ins: [Int] = []
+  val_children(rf, v, &subs, &ins)
+  # (a sequence's instructions go through visit_instruction, not transform_instruction)
+  for x in ins:
+    ph_value(rf, &e, rf.instrs[x].value, st)
+    if e.failed: return
+  for x in subs:
+    ph_value(rf, &e, x, st)
+    if e.failed: return
+
+fn convert_hoisted_lvalue_kind(k: Int) -> Int:
+  if k == rc_hir.IK_HOISTED_LET: return rc_hir.IK_LET
+  if k == rc_hir.IK_HOISTED_CONST: return rc_hir.IK_CONST
+  if k == rc_hir.IK_HOISTED_FUNCTION: return rc_hir.IK_FUNCTION
+  return -1
+
+# transform_instruction: false when the instruction is removed
+fn ph_instruction(var rf: RF, var e: Env, sid: Int, var st: PH) -> Bool:
+  let i = rf.stmts[sid].x
+  let v = rf.instrs[i].value
+  let isp = rf.instrs[i].sp
+  var dc = false
+  var sc = false
+  var kind = -1
+  var lid = -1
+  match rf.vals[v]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.DeclareContext(lv, _):
+          dc = true
+          kind = lv.kind
+          lid = lv.place.identifier
+        rc_hir.StoreContext(lv, _, _):
+          sc = true
+          kind = lv.kind
+          lid = lv.place.identifier
+        _: nop()
+    _: nop()
+  if dc:
+    let nh = convert_hoisted_lvalue_kind(kind)
+    if nh >= 0:
+      if nh == rc_hir.IK_FUNCTION and (lid in st.uninitialized): st.uninitialized[lid] = UNINIT_FUNC_NONE
+      return false
+  if sc and kind != rc_hir.IK_REASSIGN:
+    if ph_find_in_active_scopes(st, lid):
+      if kind == rc_hir.IK_LET or kind == rc_hir.IK_CONST: set_store_context_reassign(&rf, v)
+      elif kind == rc_hir.IK_FUNCTION:
+        if lid in st.uninitialized:
+          if st.uninitialized[lid] == UNINIT_UNKNOWN:
+            rc_env.throw(&e, rc_diags.invariant_prune_hoisted_contexts_unexpected_hoisted_function(isp))
+            return true
+          st.uninitialized.remove(lid)
+      else:
+        rc_env.throw(&e, rc_diags.todo_prune_hoisted_contexts_unexpected_kind(isp))
+        return true
+  ph_value(rf, &e, v, st)
+  return true
+
+fn set_store_context_reassign(var rf: RF, v: Int):
+  match var rf.vals[v]:
+    rc_rf.VInstr(iv):
+      match var iv:
+        rc_hir.StoreContext(lv, _, _): lv.kind = rc_hir.IK_REASSIGN
+        _: nop()
+    _: nop()
+
+fn nop():
+  return

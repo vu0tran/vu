@@ -1,0 +1,304 @@
+# ValidatePreservedManualMemoization (oxc_react_compiler 1.90.0, react_compiler_validation/
+# validate_preserved_manual_memoization.rs): on the reactive function, checks that each
+# useMemo/useCallback (the StartMemoize..FinishMemoize range drop_manual_memoization left) is still
+# memoized: its dependencies' scopes completed before it, its value is in a completed scope, and
+# the scopes inside it depend only on what the source's dependency list names. Names follow the
+# Rust source.
+
+import rc_hir
+import rc_env
+import rc_ops
+import rc_rf
+from rc_hir import Sp, Place, InstrValue, ManualMemoDep, DepPathEntry, ScopeDep, Pattern
+from rc_env import Env, Diag, Lab
+from rc_rf import RF
+
+# ManualMemoBlockState
+type MMS:
+  reassign_keys: [Int] = []
+  reassign: {Int: [Int]} = {}     # declaration -> identifiers (a set, insertion ordered)
+  sp: Sp = Sp(-1, -1)
+  callee_sp: Sp = Sp(-1, -1)
+  deps_sp: Sp = Sp(-1, -1)
+  decls: {Int: Bool} = {}
+  has_deps: Bool = false
+  deps: [ManualMemoDep] = []
+  id: Int = -1
+
+type VS:
+  has_mm: Bool = false
+  mm: MMS = MMS()
+  scopes: {Int: Bool} = {}
+  pruned: {Int: Bool} = {}
+  temps: {Int: ManualMemoDep} = {}
+
+fn validate_preserved_manual_memoization(rf: RF, var e: Env):
+  var st = VS()
+  visit_block(rf, rf.body, &st, &e)
+
+fn is_named(e: Env, id: Int) -> Bool:
+  return e.identifiers[id].name_kind == 1
+
+fn visit_block(rf: RF, b: Int, var st: VS, var e: Env):
+  for s in rf.blocks[b]:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR: visit_instruction(rf, rf.stmts[s].x, &st, &e)
+    elif k == rc_rf.ST_TERM: visit_terminal(rf, rf.stmts[s].x, &st, &e)
+    elif k == rc_rf.ST_SCOPE: visit_scope(rf, s, &st, &e)
+    else:
+      visit_block(rf, rf.stmts[s].block, &st, &e)
+      st.pruned[rf.stmts[s].scope] = true
+
+fn visit_terminal(rf: RF, t: Int, var st: VS, var e: Env):
+  match rf.terms[t]:
+    rc_rf.TIf(_, c, _, a, _, _):
+      visit_block(rf, c, &st, &e)
+      if a >= 0: visit_block(rf, a, &st, &e)
+    rc_rf.TSwitch(_, cases, _):
+      for c in cases:
+        if c.block >= 0: visit_block(rf, c.block, &st, &e)
+    rc_rf.TFor(_, _, _, lb, _, _): visit_block(rf, lb, &st, &e)
+    rc_rf.TForOf(_, _, lb, _, _, _, _): visit_block(rf, lb, &st, &e)
+    rc_rf.TForIn(_, lb, _, _, _, _): visit_block(rf, lb, &st, &e)
+    rc_rf.TWhile(_, lb, _, _): visit_block(rf, lb, &st, &e)
+    rc_rf.TDoWhile(lb, _, _, _): visit_block(rf, lb, &st, &e)
+    rc_rf.TLabel(b, _, _): visit_block(rf, b, &st, &e)
+    rc_rf.TTry(b, _, _, _, h, _, _):
+      visit_block(rf, b, &st, &e)
+      visit_block(rf, h, &st, &e)
+    _: nop()
+
+fn visit_scope(rf: RF, s: Int, var st: VS, var e: Env):
+  visit_block(rf, rf.stmts[s].block, &st, &e)
+  let sid = rf.stmts[s].scope
+  if st.has_mm and st.mm.has_deps:
+    let n = e.scopes[sid].dependencies.len
+    for i in 0..n:
+      let dep = rc_hir.cp_dep(e.scopes[sid].dependencies[i])
+      validate_inferred_dep(dep, st, &e)
+  st.scopes[sid] = true
+  for m in e.scopes[sid].merged: st.scopes[m] = true
+
+fn visit_instruction(rf: RF, i: Int, var st: VS, var e: Env):
+  record_temporaries(rf, i, &st, &e)
+  let ins = rf.instrs[i]
+  match rf.vals[ins.value]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.StartMemoize(mid, has_deps, deps, deps_sp, invalid, callee_sp, _):
+          if st.has_mm: return
+          if invalid: return
+          var mm = MMS()
+          mm.sp = ins.sp
+          mm.callee_sp = callee_sp
+          mm.deps_sp = deps_sp
+          mm.has_deps = has_deps
+          if has_deps:
+            for d in deps: mm.deps.push(cp_mdep(d))
+          mm.id = mid
+          st.mm = mm
+          st.has_mm = true
+          if has_deps:
+            for d in deps:
+              if d.global: continue
+              let sid = e.identifiers[d.value.identifier].scope
+              if sid >= 0 and not (sid in st.scopes) and not (sid in st.pruned): rc_env.record_diagnostic(&e, preserve_memo_mutated_dependency(d.value.sp))
+        rc_hir.FinishMemoize(mid, decl, pruned, _):
+          if not st.has_mm: return
+          if st.mm.id != mid:
+            st.has_mm = false
+            st.mm = MMS()
+            return
+          var mm = MMS()
+          swap(&mm, &st.mm)
+          st.has_mm = false
+          let usp = sp_or(sp_or(sp_or(mm.callee_sp, mm.deps_sp), mm.sp), decl.sp)
+          var cbs = Sp(-1, -1)
+          if mm.sp.s >= 0 and mm.sp.s < mm.sp.e: cbs = Sp(mm.sp.s, mm.sp.s + 1)
+          if not pruned:
+            let did = decl.identifier
+            if e.identifiers[did].scope < 0:
+              let dk = e.identifiers[did].declaration_id
+              var check: [Int] = []
+              if dk in mm.reassign:
+                for x in mm.reassign[dk]: check.push(x)
+              else: check.push(did)
+              for id in check:
+                if is_unmemoized(id, st.scopes, e): rc_env.record_diagnostic(&e, preserve_memo_unmemoized(usp, cbs))
+            elif is_unmemoized(did, st.scopes, e): rc_env.record_diagnostic(&e, preserve_memo_unmemoized(usp, cbs))
+        rc_hir.StoreLocal(lv, v, _):
+          if st.has_mm and lv.kind == rc_hir.IK_REASSIGN:
+            add_reassign(&st.mm, e.identifiers[lv.place.identifier].declaration_id, v.identifier)
+        rc_hir.LoadLocal(p, _):
+          if st.has_mm and ins.has_lvalue:
+            let lid = ins.lvalue.identifier
+            if e.identifiers[p.identifier].scope >= 0 and e.identifiers[lid].scope < 0:
+              add_reassign(&st.mm, e.identifiers[lid].declaration_id, p.identifier)
+        _: nop()
+    _: nop()
+
+fn add_reassign(var mm: MMS, dk: Int, id: Int):
+  if not (dk in mm.reassign):
+    mm.reassign[dk] = []
+    mm.reassign_keys.push(dk)
+  for x in mm.reassign[dk]:
+    if x == id: return
+  mm.reassign[dk].push(id)
+
+fn sp_or(a: Sp, b: Sp) -> Sp:
+  if a.s >= 0: return a
+  return b
+
+fn cp_mdep(d: ManualMemoDep) -> ManualMemoDep:
+  return ManualMemoDep(d.global, d.name + "", d.value, d.constant, rc_hir.cp_path(d.path), d.sp)
+
+fn local_dep(p: Place, own path: [DepPathEntry], sp: Sp) -> ManualMemoDep:
+  return ManualMemoDep(false, "", p, false, path, sp)
+
+fn record_temporaries(rf: RF, i: Int, var st: VS, var e: Env):
+  let has_lv = rf.instrs[i].has_lvalue
+  let lv = rf.instrs[i].lvalue
+  if has_lv and lv.identifier in st.temps: return
+  if has_lv and is_named(e, lv.identifier) and st.has_mm: st.mm.decls[e.identifiers[lv.identifier].declaration_id] = true
+  record_deps_in_value(rf, rf.instrs[i].value, &st, &e)
+  if has_lv: st.temps[lv.identifier] = local_dep(lv, [], lv.sp)
+
+fn record_deps_in_value(rf: RF, v: Int, var st: VS, var e: Env):
+  match rf.vals[v]:
+    rc_rf.VSeq(instrs, _, val):
+      for x in instrs: visit_instruction(rf, x, &st, &e)
+      record_deps_in_value(rf, val, &st, &e)
+    rc_rf.VOpt(val, _): record_deps_in_value(rf, val, &st, &e)
+    rc_rf.VCond(t, c, a):
+      record_deps_in_value(rf, t, &st, &e)
+      record_deps_in_value(rf, c, &st, &e)
+      record_deps_in_value(rf, a, &st, &e)
+    rc_rf.VLogical(_, l, r):
+      record_deps_in_value(rf, l, &st, &e)
+      record_deps_in_value(rf, r, &st, &e)
+    rc_rf.VInstr(iv):
+      if not st.has_mm: return
+      match iv:
+        rc_hir.StoreLocal(lv, _, _): record_store(lv.place, &st, e)
+        rc_hir.StoreContext(lv, _, _): record_store(lv.place, &st, e)
+        rc_hir.Destructure(pat, _, _, _):
+          for p in rc_ops.pattern_operands(pat): record_store(p, &st, e)
+        _: nop()
+
+fn record_store(p: Place, var st: VS, e: Env):
+  st.mm.decls[e.identifiers[p.identifier].declaration_id] = true
+  if is_named(e, p.identifier): st.temps[p.identifier] = local_dep(p, [], p.sp)
+
+fn is_unmemoized(id: Int, scopes: {Int: Bool}, e: Env) -> Bool:
+  let sid = e.identifiers[id].scope
+  if sid < 0: return false
+  return not (sid in scopes)
+
+# ---- compareDeps / validateInferredDep
+
+const CD_OK = 0
+const CD_ROOT = 1
+const CD_PATH = 2
+const CD_SUBPATH = 3
+const CD_REF = 4
+
+fn has_current(path: [DepPathEntry]) -> Bool:
+  for x in path:
+    if not x.property.is_num and x.property.s == "current": return true
+  return false
+
+fn compare_deps(inferred: ManualMemoDep, source: ManualMemoDep) -> Int:
+  var roots_equal = false
+  if inferred.global and source.global: roots_equal = inferred.name == source.name
+  elif not inferred.global and not source.global: roots_equal = inferred.value.identifier == source.value.identifier
+  if not roots_equal: return CD_ROOT
+  var n = inferred.path.len
+  if source.path.len < n: n = source.path.len
+  var is_subpath = true
+  for i in 0..n:
+    if not rc_hir.plit_eq(inferred.path[i].property, source.path[i].property):
+      is_subpath = false
+      break
+    elif inferred.path[i].optional != source.path[i].optional: return CD_PATH
+  if is_subpath and (source.path.len == inferred.path.len or (inferred.path.len >= source.path.len and not has_current(inferred.path))): return CD_OK
+  if is_subpath:
+    if has_current(source.path) or has_current(inferred.path): return CD_REF
+    return CD_SUBPATH
+  return CD_PATH
+
+fn ident_print_name(e: Env, id: Int) -> Str:
+  if e.identifiers[id].name_kind == 0: return "[unnamed]"
+  return e.identifiers[id].name + ""
+
+fn path_str(path: [DepPathEntry], with_optional: Bool) -> Str:
+  var out = ""
+  for x in path:
+    if with_optional and x.optional: out = out + "?."
+    else: out = out + "."
+    out = out + x.property.s
+  return out
+
+fn print_manual_memo_dependency(d: ManualMemoDep, e: Env) -> Str:
+  var root = ""
+  if d.global: root = d.name + ""
+  else: root = ident_print_name(e, d.value.identifier)
+  return root + path_str(d.path, true)
+
+fn result_description(r: Int) -> Str:
+  if r == CD_OK: return "Dependencies equal"
+  if r == CD_ROOT or r == CD_PATH: return "Inferred different dependency than source"
+  if r == CD_REF: return "Differences in ref.current access"
+  return "Inferred less specific property than source"
+
+fn validate_inferred_dep(dep: ScopeDep, st: VS, var e: Env):
+  let did = dep.identifier
+  var nd = local_dep(rc_hir.place(-1, rc_hir.nosp()), [], rc_hir.nosp())
+  if did in st.temps:
+    let t = st.temps[did]
+    var path = rc_hir.cp_path(t.path)
+    for x in dep.path: path.push(DepPathEntry(rc_hir.PropLit(x.property.is_num, x.property.s, x.property.num), x.computed, x.optional, x.sp))
+    nd = ManualMemoDep(t.global, t.name + "", t.value, t.constant, path, t.sp)
+  else:
+    if not is_named(e, did): return
+    let isp = e.identifiers[did].sp
+    nd = local_dep(Place(did, rc_hir.EF_READ, false, isp), rc_hir.cp_path(dep.path), isp)
+  if not nd.global:
+    if e.identifiers[nd.value.identifier].declaration_id in st.mm.decls: return
+  var err = -1
+  for sd in st.mm.deps:
+    let r = compare_deps(nd, sd)
+    if r == CD_OK: return
+    if r > err: err = r
+  var extra = ""
+  if is_named(e, did):
+    let dep_str = ident_print_name(e, did) + path_str(dep.path, true)
+    var srcs: [Str] = []
+    for sd in st.mm.deps: srcs.push(print_manual_memo_dependency(sd, e))
+    var desc = "Inferred dependency not present in source"
+    if err >= 0: desc = result_description(err)
+    extra = "The inferred dependency was `" + dep_str + "`, but the source dependencies were [" + ", ".join(srcs) + "]. " + desc
+  let description = "React Compiler has skipped optimizing this component because the existing manual memoization could not be preserved. The inferred dependencies did not match the manually specified dependencies, which could cause the value to change more or less frequently than expected. " + extra
+  rc_env.record_diagnostic(&e, preserve_memo_inferred_dependencies(description.strip(), st.mm.deps_sp, sp_or(dep.sp, nd.sp), st.mm.sp))
+
+# ---- diagnostics (diagnostics.rs)
+
+fn preserve_memo_mutated_dependency(span: Sp) -> Diag:
+  return rc_env.with_label(rc_env.with_help(rc_env.diag(rc_env.EC_PRESERVE_MANUAL_MEMO, "Existing memoization could not be preserved"), "React Compiler has skipped optimizing this component because the existing manual memoization could not be preserved. This dependency may be mutated later, which could cause the value to change unexpectedly"), span, "This dependency may be modified later")
+
+fn preserve_memo_unmemoized(span: Sp, cbs: Sp) -> Diag:
+  var d = rc_env.with_label(rc_env.with_help(rc_env.diag(rc_env.EC_PRESERVE_MANUAL_MEMO, "Existing memoization could not be preserved"), "React Compiler could not prove that this useMemo/useCallback remains memoized. Fix related React Compiler errors inside the callback first. If manual memoization is not required for semantics, remove it; otherwise restructure the callback to avoid values that invalidate memoization"), span, "Manual memoization is not preserved here")
+  if cbs.s >= 0 and (span.s < 0 or cbs.e <= span.s or cbs.s >= span.e): d = rc_env.and_label(d, cbs, "Manual memoization callback starts here")
+  return d
+
+fn preserve_memo_inferred_dependencies(description: Str, deps_sp: Sp, inferred_sp: Sp, fallback_sp: Sp) -> Diag:
+  var d = rc_env.with_help(rc_env.diag(rc_env.EC_PRESERVE_MANUAL_MEMO, "Existing memoization could not be preserved"), description)
+  let primary = sp_or(sp_or(deps_sp, inferred_sp), fallback_sp)
+  if primary.s >= 0:
+    var text = "Could not preserve existing manual memoization"
+    if deps_sp.s >= 0: text = "This dependency list does not match the dependencies inferred from the callback"
+    d = rc_env.with_label(d, primary, text)
+  if inferred_sp.s >= 0 and not (inferred_sp.s == primary.s and inferred_sp.e == primary.e): d = rc_env.and_label(d, inferred_sp, "This dependency is inferred here")
+  return d
+
+fn nop():
+  return

@@ -1,0 +1,1239 @@
+# Reactive scope pruning and merging (oxc_react_compiler 1.90.0 react_compiler_reactive_scopes/):
+# prune_non_escaping_scopes, prune_non_reactive_dependencies, prune_unused_scopes,
+# merge_reactive_scopes_that_invalidate_together and prune_always_invalidating_scopes, on the
+# table-based reactive function of rc_rf.vu. Rust's visitors (ReactiveFunctionVisitor,
+# ReactiveFunctionTransform, visitors.rs) become an explicit walk in each pass, in the trait's order
+# (the two differ for For: the visitor visits the loop block before the update, the transform after).
+
+import rc_hir
+import rc_env
+import rc_ops
+import rc_rf
+import rc_diags
+import rc_gdefs
+import rc_shapes
+from rc_hir import Sp, Place, InstrValue, Ty, ScopeDep
+from rc_env import Env
+from rc_rf import RF, RTerm
+
+# ---- shared helpers
+
+# a terminal's parts in visiting order: kind 0 a value (id an RVal), 1 a block, 2 a place (id an
+# index into places). transform: ReactiveFunctionTransform's order, else ReactiveFunctionVisitor's.
+type TP:
+  kinds: [Int] = []
+  ids: [Int] = []
+  places: [Place] = []
+
+fn tp_add(var tp: TP, k: Int, id: Int):
+  tp.kinds.push(k)
+  tp.ids.push(id)
+
+fn tp_place(var tp: TP, p: Place):
+  tp.kinds.push(2)
+  tp.ids.push(tp.places.len)
+  tp.places.push(p)
+
+fn term_parts(t: RTerm, transform: Bool) -> TP:
+  var tp = TP()
+  match t:
+    rc_rf.TReturn(v, _): tp_place(&tp, v)
+    rc_rf.TThrow(v, _): tp_place(&tp, v)
+    rc_rf.TFor(init, test, upd, lb, _, _):
+      tp_add(&tp, 0, init)
+      tp_add(&tp, 0, test)
+      if transform:
+        if upd >= 0: tp_add(&tp, 0, upd)
+        tp_add(&tp, 1, lb)
+      else:
+        tp_add(&tp, 1, lb)
+        if upd >= 0: tp_add(&tp, 0, upd)
+    rc_rf.TForOf(init, test, lb, _, _, _, _):
+      tp_add(&tp, 0, init)
+      tp_add(&tp, 0, test)
+      tp_add(&tp, 1, lb)
+    rc_rf.TForIn(init, lb, _, _, _, _):
+      tp_add(&tp, 0, init)
+      tp_add(&tp, 1, lb)
+    rc_rf.TDoWhile(lb, _, test, _):
+      tp_add(&tp, 1, lb)
+      tp_add(&tp, 0, test)
+    rc_rf.TWhile(test, lb, _, _):
+      tp_add(&tp, 0, test)
+      tp_add(&tp, 1, lb)
+    rc_rf.TIf(test, c, _, a, _, _):
+      tp_place(&tp, test)
+      tp_add(&tp, 1, c)
+      if a >= 0: tp_add(&tp, 1, a)
+    rc_rf.TSwitch(test, cases, _):
+      tp_place(&tp, test)
+      for cs in cases:
+        if cs.has_test: tp_place(&tp, cs.test)
+        if cs.block >= 0: tp_add(&tp, 1, cs.block)
+    rc_rf.TLabel(b, _, _): tp_add(&tp, 1, b)
+    rc_rf.TTry(b, _, hb, binding, h, _, _):
+      tp_add(&tp, 1, b)
+      if hb: tp_place(&tp, binding)
+      tp_add(&tp, 1, h)
+    _: return tp
+  return tp
+
+fn stmt_term_parts(rf: RF, s: Int, transform: Bool) -> TP:
+  return term_parts(rf.terms[rf.stmts[s].x], transform)
+
+fn is_return(rf: RF, s: Int) -> Bool:
+  match rf.terms[rf.stmts[s].x]:
+    rc_rf.TReturn(_, _): return true
+    _: return false
+  return false
+
+# the type slot of an identifier
+fn tix(e: Env, id: Int) -> Int:
+  return e.identifiers[id].type_
+
+fn decl_of(e: Env, id: Int) -> Int:
+  return e.identifiers[id].declaration_id
+
+fn fn_shape_is(t: Ty, sh: Str) -> Bool:
+  match t:
+    rc_hir.TFunction(s, has, _, _): return has and s == sh
+    _: return false
+  return false
+
+fn obj_shape_is(t: Ty, sh: Str) -> Bool:
+  match t:
+    rc_hir.TObject(s, has): return has and s == sh
+    _: return false
+  return false
+
+fn is_primitive_type(t: Ty) -> Bool:
+  match t:
+    rc_hir.TPrimitive: return true
+    _: return false
+  return false
+
+fn is_use_ref_type(t: Ty) -> Bool:
+  return obj_shape_is(t, rc_gdefs.BUILT_IN_USE_REF_ID)
+
+# env.has_no_alias_signature
+fn has_no_alias_signature(e: Env, id: Int) -> Bool:
+  let s = rc_shapes.function_signature(e.reg, e.types[tix(e, id)])
+  return s.len > 0 and s[0].no_alias
+
+# env.get_hook_kind_for_id(..).is_some()
+fn is_set_state_id(e: Env, id: Int) -> Bool:
+  match e.types[tix(e, id)]:
+    rc_hir.TFunction(sh, has, _, _): return has and sh == rc_gdefs.BUILT_IN_SET_STATE_ID
+    _: return false
+  return false
+
+fn is_hook_id(e: Env, id: Int) -> Bool:
+  return rc_shapes.hook_kind_of(e.reg, e.types[tix(e, id)]) >= 0
+
+fn iset_add(var xs: [Int], x: Int):
+  for y in xs:
+    if y == x: return
+  xs.push(x)
+
+fn ints_has(xs: [Int], x: Int) -> Bool:
+  for y in xs:
+    if y == x: return true
+  return false
+
+fn instr_lvalue_id(rf: RF, i: Int) -> Int:
+  if rf.instrs[i].has_lvalue: return rf.instrs[i].lvalue.identifier
+  return -1
+
+# ======== prune_non_escaping_scopes
+
+# MemoizationLevel
+const ML_MEMOIZED = 0
+const ML_CONDITIONAL = 1
+const ML_UNMEMOIZED = 2
+const ML_NEVER = 3
+
+fn join_aliases(k1: Int, k2: Int) -> Int:
+  if k1 == ML_MEMOIZED or k2 == ML_MEMOIZED: return ML_MEMOIZED
+  if k1 == ML_CONDITIONAL or k2 == ML_CONDITIONAL: return ML_CONDITIONAL
+  if k1 == ML_UNMEMOIZED or k2 == ML_UNMEMOIZED: return ML_UNMEMOIZED
+  return ML_NEVER
+
+# IdentifierNode (dependencies and scopes are insertion-ordered sets)
+type INode:
+  level: Int = 3
+  memoized: Bool = false
+  deps: [Int] = []
+  scopes: [Int] = []
+  seen: Bool = false
+
+# CollectState (identifiers: declaration id -> its node's slot in nodes; scopes: scope id -> its
+# slot in sdeps/sseen; escaping_values an insertion-ordered set)
+type CS:
+  definitions: {Int: Int} = {}
+  ident: {Int: Int} = {}
+  nodes: [INode] = []
+  scope: {Int: Int} = {}
+  sdeps: [[Int]] = []
+  sseen: [Bool] = []
+  escaping: [Int] = []
+  escaping_set: {Int: Bool} = {}
+  stack: [Int] = []
+
+# declare: a fresh node (replacing any)
+fn cs_declare(var cs: CS, id: Int):
+  if id in cs.ident:
+    cs.nodes[cs.ident[id]] = INode()
+    return
+  cs.ident[id] = cs.nodes.len
+  cs.nodes.push(INode())
+
+# the node of a declaration, made when missing (Rust's `entry().or_insert_with`; where Rust
+# `expect`s it instead, a missing node would panic there: this makes one)
+fn cs_node(var cs: CS, id: Int) -> Int:
+  if id in cs.ident: return cs.ident[id]
+  let n = cs.nodes.len
+  cs.ident[id] = n
+  cs.nodes.push(INode())
+  return n
+
+fn cs_resolve(cs: CS, id: Int) -> Int:
+  return cs.definitions.get(id, id)
+
+fn cs_escape(var cs: CS, decl: Int):
+  if not (decl in cs.escaping_set):
+    cs.escaping_set[decl] = true
+    cs.escaping.push(decl)
+
+fn get_place_scope(e: Env, id: Int, ident: Int) -> Int:
+  let s = e.identifiers[ident].scope
+  if s < 0: return -1
+  if rc_hir.range_contains(e.scopes[s].range, id): return s
+  return -1
+
+fn cs_visit_operand(var cs: CS, e: Env, id: Int, place_ident: Int, identifier: Int):
+  let sid = get_place_scope(e, id, place_ident)
+  if sid < 0: return
+  if not (sid in cs.scope):
+    var deps: [Int] = []
+    for d in e.scopes[sid].dependencies: deps.push(decl_of(e, d.identifier))
+    cs.scope[sid] = cs.sdeps.len
+    cs.sdeps.push(deps)
+    cs.sseen.push(false)
+  let n = cs_node(&cs, identifier)
+  iset_add(&cs.nodes[n].scopes, sid)
+
+# LValueMemoization lists (lids/llev) and the rvalues (identifier ids)
+type MI:
+  lids: [Int] = []
+  llev: [Int] = []
+  rids: [Int] = []
+
+fn mi_lv(var mi: MI, id: Int, level: Int):
+  mi.lids.push(id)
+  mi.llev.push(level)
+
+fn mi_opt_lv(var mi: MI, has_lv: Bool, lv: Int, level: Int):
+  if has_lv: mi_lv(&mi, lv, level)
+
+fn compute_pattern_lvalues(p: rc_hir.Pattern, var mi: MI):
+  if p.is_object:
+    for x in p.props:
+      if x.spread: mi_lv(&mi, x.place.identifier, ML_MEMOIZED)
+      else: mi_lv(&mi, x.place.identifier, ML_CONDITIONAL)
+  else:
+    for x in p.items:
+      if x.kind == 0: mi_lv(&mi, x.place.identifier, ML_CONDITIONAL)
+      elif x.kind == 1: mi_lv(&mi, x.place.identifier, ML_MEMOIZED)
+
+# the calls' and allocations' shared shapes (kind 0: callee first then mutable operands; 1: mutable
+# operands then the lvalue)
+fn call_inputs(e: Env, v: InstrValue, callee: Int, has_lv: Bool, lv: Int, var mi: MI):
+  mi_opt_lv(&mi, has_lv, lv, ML_MEMOIZED)
+  if has_no_alias_signature(e, callee): return
+  let ops = rc_ops.value_operands(v, e)
+  for op in ops:
+    if rc_hir.effect_mutable(op.effect): mi_lv(&mi, op.identifier, ML_MEMOIZED)
+  for op in ops: mi.rids.push(op.identifier)
+
+fn alloc_inputs(e: Env, v: InstrValue, has_lv: Bool, lv: Int, var mi: MI):
+  let ops = rc_ops.value_operands(v, e)
+  for op in ops:
+    if rc_hir.effect_mutable(op.effect): mi_lv(&mi, op.identifier, ML_MEMOIZED)
+  mi_opt_lv(&mi, has_lv, lv, ML_MEMOIZED)
+  for op in ops: mi.rids.push(op.identifier)
+
+# memoize_jsx_elements = !enable_forest (true); force_memoize_primitives = enable_forest ||
+# enable_preserve_existing_memoization_guarantees (true)
+fn compute_instruction_memoization_inputs(e: Env, v: InstrValue, has_lv: Bool, lv: Int) -> MI:
+  var mi = MI()
+  var kind = -1
+  var callee = -1
+  match v:
+    rc_hir.JsxExpression(builtin, _, tag, props, has_children, children, _, _, _, _, _):
+      if not builtin: mi.rids.push(tag.identifier)
+      for p in props: mi.rids.push(p.place.identifier)
+      if has_children:
+        for c in children: mi.rids.push(c.identifier)
+      mi_opt_lv(&mi, has_lv, lv, ML_MEMOIZED)
+    rc_hir.JsxFragment(children, _, _, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_MEMOIZED)
+      for c in children: mi.rids.push(c.identifier)
+    rc_hir.TSEnumDeclaration(_, _): mi_opt_lv(&mi, has_lv, lv, ML_NEVER)
+    rc_hir.NextPropertyOf(_, _), rc_hir.Debugger(_), rc_hir.LoadGlobal(_, _), rc_hir.MetaProperty(_, _, _), rc_hir.Primitive(_, _), rc_hir.JSXText(_, _): kind = 0
+    rc_hir.StartMemoize(_, _, _, _, _, _, _), rc_hir.FinishMemoize(_, _, _, _): kind = 0
+    rc_hir.ComputedDelete(_, _, _), rc_hir.PropertyDelete(_, _, _, _), rc_hir.TemplateLiteral(_, _, _): kind = 0
+    rc_hir.BinaryExpression(_, _, _, _), rc_hir.UnaryExpression(_, _, _): kind = 0
+    rc_hir.Await(inner, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(inner.identifier)
+    rc_hir.TypeCastExpression(inner, _, _, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(inner.identifier)
+    rc_hir.IteratorNext(it, col, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(it.identifier)
+      mi.rids.push(col.identifier)
+    rc_hir.GetIterator(col, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(col.identifier)
+    rc_hir.LoadLocal(p, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(p.identifier)
+    rc_hir.LoadContext(p, _, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(p.identifier)
+    rc_hir.DeclareContext(dl, _):
+      mi_lv(&mi, dl.place.identifier, ML_MEMOIZED)
+      mi_opt_lv(&mi, has_lv, lv, ML_UNMEMOIZED)
+    rc_hir.DeclareLocal(dl, _):
+      mi_lv(&mi, dl.place.identifier, ML_UNMEMOIZED)
+      mi_opt_lv(&mi, has_lv, lv, ML_UNMEMOIZED)
+    rc_hir.PrefixUpdate(ul, _, uv, _):
+      mi_lv(&mi, ul.identifier, ML_CONDITIONAL)
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(uv.identifier)
+    rc_hir.PostfixUpdate(ul, _, uv, _):
+      mi_lv(&mi, ul.identifier, ML_CONDITIONAL)
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(uv.identifier)
+    rc_hir.StoreLocal(sl, sv, _):
+      mi_lv(&mi, sl.place.identifier, ML_CONDITIONAL)
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(sv.identifier)
+    rc_hir.StoreContext(sl, sv, _):
+      mi_lv(&mi, sl.place.identifier, ML_MEMOIZED)
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(sv.identifier)
+    rc_hir.StoreGlobal(_, sv, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_UNMEMOIZED)
+      mi.rids.push(sv.identifier)
+    rc_hir.Destructure(pat, _, dv, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      compute_pattern_lvalues(pat, &mi)
+      mi.rids.push(dv.identifier)
+    rc_hir.ComputedLoad(o, _, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(o.identifier)
+    rc_hir.PropertyLoad(o, _, _, _, _):
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(o.identifier)
+    rc_hir.ComputedStore(o, _, sv, _):
+      mi_lv(&mi, o.identifier, ML_CONDITIONAL)
+      mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+      mi.rids.push(sv.identifier)
+    rc_hir.TaggedTemplateExpression(tag, _, _, _, _):
+      kind = 1
+      callee = tag.identifier
+    rc_hir.CallExpression(c, _, _):
+      kind = 1
+      callee = c.identifier
+    rc_hir.MethodCall(_, p, _, _):
+      kind = 1
+      callee = p.identifier
+    rc_hir.RegExpLiteral(_, _, _), rc_hir.ArrayExpression(_, _), rc_hir.NewExpression(_, _, _), rc_hir.ObjectExpression(_, _): kind = 2
+    rc_hir.PropertyStore(_, _, _, _, _, _), rc_hir.ObjectMethod(_, _), rc_hir.FunctionExpression(_, _, _, _, _, _): kind = 2
+  if kind == 0:
+    mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+    for op in rc_ops.value_operands(v, e): mi.rids.push(op.identifier)
+  elif kind == 1: call_inputs(e, v, callee, has_lv, lv, &mi)
+  elif kind == 2: alloc_inputs(e, v, has_lv, lv, &mi)
+  return mi
+
+fn compute_memoization_inputs(rf: RF, e: Env, var cs: CS, id: Int, vid: Int, has_lv: Bool, lv: Int) -> MI:
+  var subs: [Int] = []
+  var seq: [Int] = []
+  var is_instr = false
+  match rf.vals[vid]:
+    rc_rf.VCond(_, c, a):
+      subs.push(c)
+      subs.push(a)
+    rc_rf.VLogical(_, l, r):
+      subs.push(l)
+      subs.push(r)
+    rc_rf.VSeq(instrs, _, inner):
+      seq = rc_rf.copy_ints(instrs)
+      subs.push(inner)
+    rc_rf.VOpt(inner, _): subs.push(inner)
+    rc_rf.VInstr(_): is_instr = true
+  if is_instr:
+    match rf.vals[vid]:
+      rc_rf.VInstr(iv): return compute_instruction_memoization_inputs(e, iv, has_lv, lv)
+      _: return MI()
+  for i in seq:
+    visit_value_for_memoization(rf, e, &cs, rf.instrs[i].id, rf.instrs[i].value, rf.instrs[i].has_lvalue, rf.instrs[i].lvalue.identifier)
+  var mi = MI()
+  for sv in subs:
+    let sub = compute_memoization_inputs(rf, e, &cs, id, sv, false, -1)
+    for r in sub.rids: mi.rids.push(r)
+  mi_opt_lv(&mi, has_lv, lv, ML_CONDITIONAL)
+  return mi
+
+fn visit_value_for_memoization(rf: RF, e: Env, var cs: CS, id: Int, vid: Int, has_lv: Bool, lv: Int):
+  let mi = compute_memoization_inputs(rf, e, &cs, id, vid, has_lv, lv)
+  var rops: [Int] = []
+  for r in mi.rids: rops.push(cs_resolve(cs, decl_of(e, r)))
+  for k in 0..mi.rids.len: cs_visit_operand(&cs, e, id, mi.rids[k], rops[k])
+  for k in 0..mi.lids.len:
+    let lid = mi.lids[k]
+    let lvalue_id = cs_resolve(cs, decl_of(e, lid))
+    let n = cs_node(&cs, lvalue_id)
+    cs.nodes[n].level = join_aliases(cs.nodes[n].level, mi.llev[k])
+    for op in rops:
+      if op == lvalue_id: continue
+      iset_add(&cs.nodes[n].deps, op)
+    cs_visit_operand(&cs, e, id, lid, lvalue_id)
+  var hook_args: [Place] = []
+  var hook_callee = -1
+  match rf.vals[vid]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.LoadLocal(p, _):
+          if has_lv: cs.definitions[decl_of(e, lv)] = decl_of(e, p.identifier)
+        rc_hir.CallExpression(c, args, _):
+          # (oxlint 1.94: a value passed to a state setter escapes: it comes back from useState)
+          if is_set_state_id(e, c.identifier):
+            for a in args: cs_escape(&cs, decl_of(e, a.place.identifier))
+          else:
+            hook_callee = c.identifier
+            for a in args: hook_args.push(a.place)
+        rc_hir.MethodCall(_, p, args, _):
+          hook_callee = p.identifier
+          for a in args: hook_args.push(a.place)
+        _: rc_rf.nop()
+    _: rc_rf.nop()
+  if hook_callee >= 0 and is_hook_id(e, hook_callee) and not has_no_alias_signature(e, hook_callee):
+    for p in hook_args: cs_escape(&cs, decl_of(e, p.identifier))
+
+# CollectDependenciesVisitor: visit_value (traverse_value: a sequence's instructions go to the
+# overridden visit_instruction; places are ignored)
+fn cd_visit_value(rf: RF, e: Env, var cs: CS, vid: Int):
+  var subs: [Int] = []
+  var seq: [Int] = []
+  match rf.vals[vid]:
+    rc_rf.VCond(t, c, a):
+      subs.push(t)
+      subs.push(c)
+      subs.push(a)
+    rc_rf.VLogical(_, l, r):
+      subs.push(l)
+      subs.push(r)
+    rc_rf.VSeq(instrs, _, inner):
+      seq = rc_rf.copy_ints(instrs)
+      subs.push(inner)
+    rc_rf.VOpt(inner, _): subs.push(inner)
+    rc_rf.VInstr(_): return
+  for i in seq: visit_value_for_memoization(rf, e, &cs, rf.instrs[i].id, rf.instrs[i].value, rf.instrs[i].has_lvalue, rf.instrs[i].lvalue.identifier)
+  for s in subs: cd_visit_value(rf, e, &cs, s)
+
+fn cd_visit_block(rf: RF, e: Env, var cs: CS, b: Int):
+  for s in rf.blocks[b]:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR:
+      let i = rf.stmts[s].x
+      visit_value_for_memoization(rf, e, &cs, rf.instrs[i].id, rf.instrs[i].value, rf.instrs[i].has_lvalue, rf.instrs[i].lvalue.identifier)
+    elif k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, false)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 0: cd_visit_value(rf, e, &cs, tp.ids[j])
+        elif tp.kinds[j] == 1: cd_visit_block(rf, e, &cs, tp.ids[j])
+      if is_return(rf, s):
+        match rf.terms[rf.stmts[s].x]:
+          rc_rf.TReturn(v, _):
+            let decl = decl_of(e, v.identifier)
+            cs_escape(&cs, decl)
+            let n = cs_node(&cs, decl)
+            for sc in rc_rf.copy_ints(cs.stack): iset_add(&cs.nodes[n].scopes, sc)
+          _: rc_rf.nop()
+    elif k == rc_rf.ST_SCOPE:
+      let sid = rf.stmts[s].scope
+      for rid in e.scopes[sid].reassignments:
+        let n = cs_node(&cs, decl_of(e, rid))
+        for sc in rc_rf.copy_ints(cs.stack): iset_add(&cs.nodes[n].scopes, sc)
+        iset_add(&cs.nodes[n].scopes, sid)
+      cs.stack.push(sid)
+      cd_visit_block(rf, e, &cs, rf.stmts[s].block)
+      cs.stack.pop()
+    else: cd_visit_block(rf, e, &cs, rf.stmts[s].block)
+
+# compute_memoized_identifiers' visit (false: an invariant was thrown)
+fn cm_visit(var cs: CS, var e: Env, id: Int, force_memoize: Bool, var memoized: {Int: Bool}, var out: Bool) -> Bool:
+  if not (id in cs.ident):
+    rc_env.throw(&e, rc_diags.invariant_expected_node_all_identifiers(id))
+    return false
+  let n = cs.ident[id]
+  if cs.nodes[n].seen:
+    out = cs.nodes[n].memoized
+    return true
+  cs.nodes[n].seen = true
+  cs.nodes[n].memoized = false
+  let deps = rc_rf.copy_ints(cs.nodes[n].deps)
+  var has_memoized_dependency = false
+  for d in deps:
+    var m = false
+    if not cm_visit(&cs, &e, d, false, &memoized, &m): return false
+    if m: has_memoized_dependency = true
+  let level = cs.nodes[n].level
+  if level == ML_MEMOIZED or (level == ML_CONDITIONAL and (has_memoized_dependency or force_memoize)) or (level == ML_UNMEMOIZED and force_memoize):
+    cs.nodes[n].memoized = true
+    memoized[id] = true
+    let scopes = rc_rf.copy_ints(cs.nodes[n].scopes)
+    for sc in scopes:
+      if not force_memoize_scope_dependencies(&cs, &e, sc, &memoized): return false
+  out = cs.nodes[n].memoized
+  return true
+
+fn force_memoize_scope_dependencies(var cs: CS, var e: Env, id: Int, var memoized: {Int: Bool}) -> Bool:
+  if not (id in cs.scope):
+    rc_env.throw(&e, rc_diags.invariant_expected_node_all_scopes())
+    return false
+  let k = cs.scope[id]
+  if cs.sseen[k]: return true
+  cs.sseen[k] = true
+  let deps = rc_rf.copy_ints(cs.sdeps[k])
+  for d in deps:
+    var m = false
+    if not cm_visit(&cs, &e, d, true, &memoized, &m): return false
+  return true
+
+fn compute_memoized_identifiers(var cs: CS, var e: Env) -> {Int: Bool}:
+  var memoized: {Int: Bool} = {}
+  let escaping = rc_rf.copy_ints(cs.escaping)
+  for v in escaping:
+    var m = false
+    if not cm_visit(&cs, &e, v, false, &memoized, &m): return memoized
+  return memoized
+
+# PruneScopesTransform's state: pruned scopes, reassignments (declaration -> identifiers)
+type PST:
+  pruned: {Int: Bool} = {}
+  reassign: {Int: [Int]} = {}
+
+fn pst_reassign(var st: PST, decl: Int, id: Int):
+  if not (decl in st.reassign): st.reassign[decl] = []
+  iset_add(&st.reassign[decl], id)
+
+fn ps_transform_instruction(var rf: RF, e: Env, var st: PST, i: Int):
+  let vid = rf.instrs[i].value
+  var kind = 0
+  var a = -1
+  var b = -1
+  match rf.vals[vid]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.StoreLocal(sl, sv, _):
+          if sl.kind == rc_hir.IK_REASSIGN:
+            kind = 1
+            a = sl.place.identifier
+            b = sv.identifier
+        rc_hir.LoadLocal(p, _):
+          kind = 2
+          a = p.identifier
+        rc_hir.FinishMemoize(_, decl, _, _):
+          kind = 3
+          a = decl.identifier
+        _: rc_rf.nop()
+    _: rc_rf.nop()
+  if kind == 1: pst_reassign(&st, decl_of(e, a), b)
+  elif kind == 2:
+    let has_scope = e.identifiers[a].scope >= 0
+    let lvalue_no_scope = rf.instrs[i].has_lvalue and e.identifiers[rf.instrs[i].lvalue.identifier].scope < 0
+    if has_scope and lvalue_no_scope: pst_reassign(&st, decl_of(e, rf.instrs[i].lvalue.identifier), a)
+  elif kind == 3:
+    var set_pruned = false
+    if e.identifiers[a].scope < 0:
+      let did = decl_of(e, a)
+      var decls = [a]
+      if did in st.reassign: decls = rc_rf.copy_ints(st.reassign[did])
+      var all = true
+      for d in decls:
+        let sc = e.identifiers[d].scope
+        if not (sc < 0 or sc in st.pruned): all = false
+      if all: set_pruned = true
+    else:
+      if e.identifiers[a].scope in st.pruned: set_pruned = true
+    if set_pruned: set_finish_pruned(&rf, vid)
+
+fn set_finish_pruned(var rf: RF, vid: Int):
+  match var rf.vals[vid]:
+    rc_rf.VInstr(iv):
+      match var iv:
+        rc_hir.FinishMemoize(_, _, pruned, _): pruned = true
+        _: rc_rf.nop()
+    _: rc_rf.nop()
+
+# the transform's traverse_block for PruneScopesTransform
+fn ps_block(var rf: RF, e: Env, var st: PST, memoized: {Int: Bool}, b: Int):
+  let stmts = rc_rf.block_stmts(rf, b)
+  var out: [Int] = []
+  for s in stmts:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR:
+      ps_transform_instruction(&rf, e, &st, rf.stmts[s].x)
+      out.push(s)
+    elif k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, true)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 1: ps_block(&rf, e, &st, memoized, tp.ids[j])
+      out.push(s)
+    elif k == rc_rf.ST_PRUNED:
+      ps_block(&rf, e, &st, memoized, rf.stmts[s].block)
+      out.push(s)
+    else:
+      let sb = rf.stmts[s].block
+      ps_block(&rf, e, &st, memoized, sb)
+      let sid = rf.stmts[s].scope
+      if (e.scopes[sid].decls.len == 0 and e.scopes[sid].reassignments.len == 0) or e.scopes[sid].has_early_return:
+        out.push(s)
+        continue
+      var has_memoized_output = false
+      for d in e.scopes[sid].decls:
+        if decl_of(e, d.identifier) in memoized: has_memoized_output = true
+      for r in e.scopes[sid].reassignments:
+        if decl_of(e, r) in memoized: has_memoized_output = true
+      if has_memoized_output: out.push(s)
+      else:
+        st.pruned[sid] = true
+        for x in rf.blocks[sb]: out.push(x)
+        rf.blocks[sb] = []
+  rf.blocks[b] = out
+
+fn prune_non_escaping_scopes(var rf: RF, var e: Env):
+  let sid = rf.self_id
+  prune_non_escaping_scopes_self(&rf, &e, sid)
+
+# self_id: the function's self binding (Rust's func.self_binding), -1 none
+fn prune_non_escaping_scopes_self(var rf: RF, var e: Env, self_id: Int):
+  var cs = CS()
+  if self_id >= 0: cs_declare(&cs, decl_of(e, self_id))
+  for p in rf.params: cs_declare(&cs, decl_of(e, p.place.identifier))
+  cd_visit_block(rf, e, &cs, rf.body)
+  let memoized = compute_memoized_identifiers(&cs, &e)
+  if e.failed: return
+  var st = PST()
+  ps_block(&rf, e, &st, memoized, rf.body)
+
+# ======== prune_non_reactive_dependencies
+
+fn is_stable_type(t: Ty) -> Bool:
+  return fn_shape_is(t, rc_gdefs.BUILT_IN_SET_STATE_ID) or fn_shape_is(t, rc_gdefs.BUILT_IN_SET_ACTION_STATE_ID) or fn_shape_is(t, rc_gdefs.BUILT_IN_DISPATCH_ID) or is_use_ref_type(t) or fn_shape_is(t, rc_gdefs.BUILT_IN_START_TRANSITION_ID) or fn_shape_is(t, rc_gdefs.BUILT_IN_SET_OPTIMISTIC_ID)
+
+fn cr_place(var st: {Int: Bool}, p: Place):
+  if p.reactive: st[p.identifier] = true
+
+# CollectVisitor (visit_place and visit_lvalue: a reactive place's identifier)
+fn cr_value(rf: RF, e: Env, var st: {Int: Bool}, vid: Int):
+  var subs: [Int] = []
+  var seq: [Int] = []
+  var is_instr = false
+  match rf.vals[vid]:
+    rc_rf.VCond(t, c, a):
+      subs.push(t)
+      subs.push(c)
+      subs.push(a)
+    rc_rf.VLogical(_, l, r):
+      subs.push(l)
+      subs.push(r)
+    rc_rf.VSeq(instrs, _, inner):
+      seq = rc_rf.copy_ints(instrs)
+      subs.push(inner)
+    rc_rf.VOpt(inner, _): subs.push(inner)
+    rc_rf.VInstr(_): is_instr = true
+  if is_instr:
+    for p in rc_rf.val_operands(rf, vid, e): cr_place(&st, p)
+    return
+  for i in seq: cr_instr(rf, e, &st, i)
+  for s in subs: cr_value(rf, e, &st, s)
+
+fn cr_instr(rf: RF, e: Env, var st: {Int: Bool}, i: Int):
+  if rf.instrs[i].has_lvalue: cr_place(&st, rf.instrs[i].lvalue)
+  for p in rc_rf.val_lvalues(rf, rf.instrs[i].value): cr_place(&st, p)
+  cr_value(rf, e, &st, rf.instrs[i].value)
+
+fn cr_block(rf: RF, e: Env, var st: {Int: Bool}, b: Int):
+  for s in rf.blocks[b]:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR: cr_instr(rf, e, &st, rf.stmts[s].x)
+    elif k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, false)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 0: cr_value(rf, e, &st, tp.ids[j])
+        elif tp.kinds[j] == 1: cr_block(rf, e, &st, tp.ids[j])
+        else: cr_place(&st, tp.places[tp.ids[j]])
+    elif k == rc_rf.ST_SCOPE: cr_block(rf, e, &st, rf.stmts[s].block)
+    else:
+      cr_block(rf, e, &st, rf.stmts[s].block)
+      let sid = rf.stmts[s].scope
+      for j in 0..e.scopes[sid].decls.len:
+        let did = e.scopes[sid].decls[j].identifier
+        let t = e.types[tix(e, did)]
+        let stable_ref = is_use_ref_type(t) and not (did in st)
+        if not is_primitive_type(t) and not stable_ref: st[e.scopes[sid].decl_ids[j]] = true
+
+fn collect_reactive_identifiers(rf: RF, e: Env) -> {Int: Bool}:
+  var st: {Int: Bool} = {}
+  cr_block(rf, e, &st, rf.body)
+  return st
+
+# PruneVisitor.visit_instruction (after traverse_instruction)
+fn pr_instr(rf: RF, e: Env, var st: {Int: Bool}, i: Int):
+  pr_value(rf, e, &st, rf.instrs[i].value)
+  let has_lv = rf.instrs[i].has_lvalue
+  let lv = rf.instrs[i].lvalue.identifier
+  match rf.vals[rf.instrs[i].value]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.LoadLocal(p, _):
+          if has_lv and p.identifier in st: st[lv] = true
+        rc_hir.StoreLocal(sl, sv, _):
+          if sv.identifier in st:
+            st[sl.place.identifier] = true
+            if has_lv: st[lv] = true
+        rc_hir.Destructure(pat, _, dv, _):
+          if dv.identifier in st:
+            for op in rc_ops.pattern_operands(pat):
+              if is_stable_type(e.types[tix(e, op.identifier)]): continue
+              st[op.identifier] = true
+            if has_lv: st[lv] = true
+        rc_hir.PropertyLoad(o, _, _, _, _):
+          if has_lv:
+            if o.identifier in st and not is_stable_type(e.types[tix(e, lv)]): st[lv] = true
+        rc_hir.ComputedLoad(o, p, _):
+          if has_lv and (o.identifier in st or p.identifier in st): st[lv] = true
+        _: rc_rf.nop()
+    _: rc_rf.nop()
+
+# the transform's traverse_value: a sequence's instructions go to visit_instruction
+fn pr_value(rf: RF, e: Env, var st: {Int: Bool}, vid: Int):
+  var subs: [Int] = []
+  var seq: [Int] = []
+  match rf.vals[vid]:
+    rc_rf.VCond(t, c, a):
+      subs.push(t)
+      subs.push(c)
+      subs.push(a)
+    rc_rf.VLogical(_, l, r):
+      subs.push(l)
+      subs.push(r)
+    rc_rf.VSeq(instrs, _, inner):
+      seq = rc_rf.copy_ints(instrs)
+      subs.push(inner)
+    rc_rf.VOpt(inner, _): subs.push(inner)
+    rc_rf.VInstr(_): return
+  for i in seq: pr_instr(rf, e, &st, i)
+  for s in subs: pr_value(rf, e, &st, s)
+
+fn pr_block(rf: RF, var e: Env, var st: {Int: Bool}, b: Int):
+  for s in rf.blocks[b]:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR: pr_instr(rf, e, &st, rf.stmts[s].x)
+    elif k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, true)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 0: pr_value(rf, e, &st, tp.ids[j])
+        elif tp.kinds[j] == 1: pr_block(rf, &e, &st, tp.ids[j])
+    elif k == rc_rf.ST_PRUNED: pr_block(rf, &e, &st, rf.stmts[s].block)
+    else:
+      pr_block(rf, &e, &st, rf.stmts[s].block)
+      let sid = rf.stmts[s].scope
+      var keep: [ScopeDep] = []
+      var deps: [ScopeDep] = []
+      swap(&deps, &e.scopes[sid].dependencies)
+      for j in 0..deps.len:
+        if deps[j].identifier in st:
+          var d = ScopeDep(-1, false, [], rc_hir.nosp())
+          swap(&d, &deps[j])
+          keep.push(d)
+      swap(&keep, &e.scopes[sid].dependencies)
+      if e.scopes[sid].dependencies.len > 0:
+        for d in e.scopes[sid].decls: st[d.identifier] = true
+        for r in e.scopes[sid].reassignments: st[r] = true
+
+fn prune_non_reactive_dependencies(var rf: RF, var e: Env):
+  var st = collect_reactive_identifiers(rf, e)
+  pr_block(rf, &e, &st, rf.body)
+
+# ======== prune_unused_scopes
+
+fn has_own_declaration(e: Env, sid: Int) -> Bool:
+  for d in e.scopes[sid].decls:
+    if d.scope == sid: return true
+  return false
+
+fn pu_block(var rf: RF, e: Env, var has_return: Bool, b: Int):
+  let stmts = rc_rf.block_stmts(rf, b)
+  for s in stmts:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, true)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 1: pu_block(&rf, e, &has_return, tp.ids[j])
+      if is_return(rf, s): has_return = true
+    elif k == rc_rf.ST_PRUNED: pu_block(&rf, e, &has_return, rf.stmts[s].block)
+    elif k == rc_rf.ST_SCOPE:
+      var scope_return = false
+      pu_block(&rf, e, &scope_return, rf.stmts[s].block)
+      let sid = rf.stmts[s].scope
+      if not scope_return and e.scopes[sid].reassignments.len == 0 and (e.scopes[sid].decls.len == 0 or not has_own_declaration(e, sid)):
+        rf.stmts[s].kind = rc_rf.ST_PRUNED
+
+fn prune_unused_scopes(var rf: RF, var e: Env):
+  var has_return = false
+  pu_block(&rf, e, &has_return, rf.body)
+
+# ======== merge_reactive_scopes_that_invalidate_together
+
+# FindLastUsageVisitor: the latest order each declaration is read at
+fn lu_place(e: Env, var lu: {Int: Int}, id: Int, p: Place):
+  let d = decl_of(e, p.identifier)
+  if not (d in lu) or id > lu[d]: lu[d] = id
+
+fn lu_value(rf: RF, e: Env, var lu: {Int: Int}, id: Int, vid: Int):
+  var subs: [Int] = []
+  var seq: [Int] = []
+  var sid = id
+  var is_instr = false
+  match rf.vals[vid]:
+    rc_rf.VCond(t, c, a):
+      subs.push(t)
+      subs.push(c)
+      subs.push(a)
+    rc_rf.VLogical(_, l, r):
+      subs.push(l)
+      subs.push(r)
+    rc_rf.VSeq(instrs, seq_id, inner):
+      seq = rc_rf.copy_ints(instrs)
+      subs.push(inner)
+      sid = seq_id
+    rc_rf.VOpt(inner, _): subs.push(inner)
+    rc_rf.VInstr(_): is_instr = true
+  if is_instr:
+    for p in rc_rf.val_operands(rf, vid, e): lu_place(e, &lu, id, p)
+    return
+  for i in seq: lu_value(rf, e, &lu, rf.instrs[i].id, rf.instrs[i].value)
+  for s in subs: lu_value(rf, e, &lu, sid, s)
+
+fn lu_block(rf: RF, e: Env, var lu: {Int: Int}, b: Int):
+  for s in rf.blocks[b]:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR:
+      let i = rf.stmts[s].x
+      lu_value(rf, e, &lu, rf.instrs[i].id, rf.instrs[i].value)
+    elif k == rc_rf.ST_TERM:
+      let tid = rc_rf.term_id(rf.terms[rf.stmts[s].x])
+      let tp = stmt_term_parts(rf, s, false)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 0: lu_value(rf, e, &lu, tid, tp.ids[j])
+        elif tp.kinds[j] == 1: lu_block(rf, e, &lu, tp.ids[j])
+        else: lu_place(e, &lu, tid, tp.places[tp.ids[j]])
+    else: lu_block(rf, e, &lu, rf.stmts[s].block)
+
+type MT:
+  last_usage: {Int: Int} = {}
+  temporaries: {Int: Int} = {}
+
+fn are_equal_paths(a: [rc_hir.DepPathEntry], b: [rc_hir.DepPathEntry]) -> Bool:
+  if a.len != b.len: return false
+  for i in 0..a.len:
+    if not rc_hir.plit_eq(a[i].property, b[i].property) or a[i].optional != b[i].optional: return false
+  return true
+
+fn are_equal_dependencies(a: [ScopeDep], b: [ScopeDep], e: Env) -> Bool:
+  if a.len != b.len: return false
+  for x in a:
+    let ad = decl_of(e, x.identifier)
+    var found = false
+    for y in b:
+      if ad == decl_of(e, y.identifier) and are_equal_paths(x.path, y.path):
+        found = true
+        break
+    if not found: return false
+  return true
+
+fn is_always_invalidating_type(t: Ty) -> Bool:
+  match t:
+    rc_hir.TObject(sh, has):
+      if not has: return false
+      return sh == rc_gdefs.BUILT_IN_ARRAY_ID or sh == rc_gdefs.BUILT_IN_OBJECT_ID or sh == rc_gdefs.BUILT_IN_FUNCTION_ID or sh == rc_gdefs.BUILT_IN_JSX_ID
+    rc_hir.TFunction(_, _, _, _): return true
+    _: return false
+  return false
+
+fn scope_is_eligible_for_merging(sid: Int, e: Env) -> Bool:
+  if e.scopes[sid].dependencies.len == 0: return true
+  for d in e.scopes[sid].decls:
+    if is_always_invalidating_type(e.types[tix(e, d.identifier)]): return true
+  return false
+
+fn can_merge_scopes(cur: Int, next: Int, e: Env, temps: {Int: Int}) -> Bool:
+  if e.scopes[cur].reassignments.len > 0 or e.scopes[next].reassignments.len > 0: return false
+  if are_equal_dependencies(e.scopes[cur].dependencies, e.scopes[next].dependencies, e): return true
+  var cdeps: [ScopeDep] = []
+  for d in e.scopes[cur].decls: cdeps.push(ScopeDep(d.identifier, true, [], rc_hir.nosp()))
+  if are_equal_dependencies(cdeps, e.scopes[next].dependencies, e): return true
+  if e.scopes[next].dependencies.len == 0: return false
+  for dep in e.scopes[next].dependencies:
+    if dep.path.len > 0: return false
+    if not is_always_invalidating_type(e.types[tix(e, dep.identifier)]): return false
+    let dd = decl_of(e, dep.identifier)
+    var any = false
+    for d in e.scopes[cur].decls:
+      let x = decl_of(e, d.identifier)
+      if x == dd or temps.get(dd, -1) == x: any = true
+    if not any: return false
+  return true
+
+fn can_merge_constant_scope_in_manual_memo(cur: Int, next: Int, e: Env) -> Bool:
+  return e.scopes[cur].dependencies.len == 0 and e.scopes[cur].reassignments.len == 0 and e.scopes[next].dependencies.len > 0 and e.scopes[next].reassignments.len == 0
+
+fn push_dependency(var deps: [ScopeDep], own d: ScopeDep, e: Env):
+  let dd = decl_of(e, d.identifier)
+  for x in deps:
+    if decl_of(e, x.identifier) == dd and are_equal_paths(x.path, d.path): return
+  deps.push(d)
+
+# the scope cur, without dependencies, takes those of next, the intervening statements' values
+# traced back to their inputs
+fn inherit_dependencies(rf: RF, cur: Int, next: Int, var e: Env, temps: {Int: Int}, inter: [Int]):
+  var cur_decls: [Int] = []
+  for d in e.scopes[cur].decls: cur_decls.push(decl_of(e, d.identifier))
+  var deps: [ScopeDep] = []
+  for d in e.scopes[next].dependencies: deps.push(rc_hir.cp_dep(d))
+  var k = inter.len - 1
+  while k >= 0:
+    let s = inter[k]
+    k -= 1
+    if rf.stmts[s].kind != rc_rf.ST_INSTR: continue
+    let ins = rf.stmts[s].x
+    let vid = rf.instrs[ins].value
+    if not rc_rf.is_instr_val(rf, vid): continue
+    var lvd = -1
+    if rf.instrs[ins].has_lvalue: lvd = decl_of(e, rf.instrs[ins].lvalue.identifier)
+    var sld = -1
+    var kind = 0       # 1 LoadLocal/StoreLocal (src), 2 PropertyLoad, 0 other
+    var src = -1
+    var obj = -1
+    var prop = rc_hir.PropLit(false, "", 0.0)
+    var computed = false
+    var psp = rc_hir.nosp()
+    match rf.vals[vid]:
+      rc_rf.VInstr(iv):
+        match iv:
+          rc_hir.StoreLocal(lv, v, _):
+            sld = decl_of(e, lv.place.identifier)
+            kind = 1
+            src = v.identifier
+          rc_hir.LoadLocal(p, _):
+            kind = 1
+            src = p.identifier
+          rc_hir.PropertyLoad(o, pr, c, ps, _):
+            kind = 2
+            obj = o.identifier
+            prop = rc_hir.PropLit(pr.is_num, pr.s + "", pr.num)
+            computed = c
+            psp = ps
+          _: rc_rf.nop()
+      _: rc_rf.nop()
+    # (swap_remove, as the Rust: the last dependency takes the removed one's place)
+    var replaced: [ScopeDep] = []
+    var idx = 0
+    while idx < deps.len:
+      let dd = decl_of(e, deps[idx].identifier)
+      if (lvd >= 0 and dd == lvd) or (sld >= 0 and dd == sld):
+        var last = deps.pop()
+        if idx < deps.len: swap(&last, &deps[idx])
+        replaced.push(last)
+      else: idx += 1
+    for r in replaced:
+      if kind == 1: push_dependency(&deps, ScopeDep(src, r.reactive, rc_hir.cp_path(r.path), r.sp), e)
+      elif kind == 2:
+        var path = [rc_hir.DepPathEntry(rc_hir.PropLit(prop.is_num, prop.s + "", prop.num), computed, false, psp)]
+        for x in r.path: path.push(rc_hir.DepPathEntry(rc_hir.PropLit(x.property.is_num, x.property.s + "", x.property.num), x.computed, x.optional, x.sp))
+        push_dependency(&deps, ScopeDep(obj, r.reactive, path, r.sp), e)
+      else:
+        for p in rc_rf.val_operands(rf, vid, e): push_dependency(&deps, ScopeDep(p.identifier, p.reactive, [], p.sp), e)
+  var kept: [ScopeDep] = []
+  for d in deps:
+    let dd = decl_of(e, d.identifier)
+    var drop = false
+    for c in cur_decls:
+      if c == dd or temps.get(dd, -1) == c: drop = true
+    if not drop: kept.push(rc_hir.cp_dep(d))
+  e.scopes[cur].dependencies = kept
+
+fn are_lvalues_last_used_by_scope(sid: Int, lvalues: [Int], lu: {Int: Int}, e: Env) -> Bool:
+  let end = e.scopes[sid].range.end
+  for l in lvalues:
+    if l in lu and lu[l] >= end: return false
+  return true
+
+fn update_scope_declarations(sid: Int, lu: {Int: Int}, var e: Env):
+  let end = e.scopes[sid].range.end
+  var ids: [Int] = []
+  var ds: [rc_hir.ScopeDecl] = []
+  for j in 0..e.scopes[sid].decls.len:
+    let d = e.scopes[sid].decls[j]
+    let dd = decl_of(e, d.identifier)
+    if not (dd in lu) or lu[dd] >= end:
+      ids.push(e.scopes[sid].decl_ids[j])
+      ds.push(rc_hir.ScopeDecl(d.identifier, d.scope))
+  e.scopes[sid].decl_ids = ids
+  e.scopes[sid].decls = ds
+
+# MergedScope candidates, as parallel lists (scope, from, to)
+type MS:
+  scope: [Int] = []
+  from: [Int] = []
+  to: [Int] = []
+
+# merge_scopes_in_block (false: an invariant was thrown)
+fn merge_scopes_in_block(var rf: RF, var e: Env, var mt: MT, b: Int) -> Bool:
+  var merged = MS()
+  var has_cur = false
+  var c_scope = -1
+  var c_from = 0
+  var c_to = 0
+  var c_lvalues: [Int] = []
+  var in_manual_memo = false
+  let stmts = rc_rf.block_stmts(rf, b)
+  for i in 0..stmts.len:
+    let s = stmts[i]
+    let k = rf.stmts[s].kind
+    var close = false
+    if k == rc_rf.ST_TERM or k == rc_rf.ST_PRUNED: close = true
+    elif k == rc_rf.ST_INSTR:
+      let ins = rf.stmts[s].x
+      # kind: 0 close, 1 a simple read, 2 a StoreLocal
+      var kind = 0
+      var load = -1
+      var st_kind = 0
+      var st_place = -1
+      var st_value = -1
+      match rf.vals[rf.instrs[ins].value]:
+        rc_rf.VInstr(iv):
+          match iv:
+            rc_hir.BinaryExpression(_, _, _, _), rc_hir.ComputedLoad(_, _, _), rc_hir.JSXText(_, _), rc_hir.LoadGlobal(_, _), rc_hir.Primitive(_, _): kind = 1
+            rc_hir.PropertyLoad(_, _, _, _, _), rc_hir.TemplateLiteral(_, _, _), rc_hir.UnaryExpression(_, _, _): kind = 1
+            rc_hir.LoadLocal(p, _):
+              kind = 1
+              load = p.identifier
+            rc_hir.StoreLocal(lv, v, _):
+              kind = 2
+              st_kind = lv.kind
+              st_place = lv.place.identifier
+              st_value = v.identifier
+            rc_hir.StartMemoize(_, _, _, _, _, _, _): in_manual_memo = true
+            rc_hir.FinishMemoize(_, _, _, _): in_manual_memo = false
+            _: kind = 0
+        _: kind = 0
+      if kind == 0: close = true
+      elif kind == 1:
+        if has_cur and rf.instrs[ins].has_lvalue:
+          let did = decl_of(e, rf.instrs[ins].lvalue.identifier)
+          iset_add(&c_lvalues, did)
+          if load >= 0: mt.temporaries[did] = decl_of(e, load)
+      else:
+        if has_cur:
+          if st_kind == rc_hir.IK_CONST:
+            if rf.instrs[ins].has_lvalue: iset_add(&c_lvalues, decl_of(e, rf.instrs[ins].lvalue.identifier))
+            let store_decl = decl_of(e, st_place)
+            iset_add(&c_lvalues, store_decl)
+            let value_decl = decl_of(e, st_value)
+            mt.temporaries[store_decl] = mt.temporaries.get(value_decl, value_decl)
+          else: close = true
+    else:
+      let next = rf.stmts[s].scope
+      if has_cur:
+        # (oxlint 1.94: inside a useMemo, a scope without dependencies merges into the next one)
+        let mcs = in_manual_memo and can_merge_constant_scope_in_manual_memo(c_scope, next, e)
+        if (mcs or can_merge_scopes(c_scope, next, e, mt.temporaries)) and are_lvalues_last_used_by_scope(next, c_lvalues, mt.last_usage, e):
+          if mcs:
+            var inter: [Int] = []
+            for j in c_to..i: inter.push(stmts[j])
+            inherit_dependencies(rf, c_scope, next, &e, mt.temporaries, inter)
+          let ne = e.scopes[next].range.end
+          if ne > e.scopes[c_scope].range.end: e.scopes[c_scope].range.end = ne
+          for j in 0..e.scopes[next].decls.len:
+            let key = e.scopes[next].decl_ids[j]
+            let val = e.scopes[next].decls[j]
+            let nv = rc_hir.ScopeDecl(val.identifier, val.scope)
+            var found = -1
+            for x in 0..e.scopes[c_scope].decl_ids.len:
+              if e.scopes[c_scope].decl_ids[x] == key: found = x
+            if found >= 0: e.scopes[c_scope].decls[found] = nv
+            else:
+              e.scopes[c_scope].decl_ids.push(key)
+              e.scopes[c_scope].decls.push(nv)
+          update_scope_declarations(c_scope, mt.last_usage, &e)
+          c_to = i + 1
+          c_lvalues = []
+          if not scope_is_eligible_for_merging(next, e): close = true
+        else:
+          if c_to > c_from + 1:
+            merged.scope.push(c_scope)
+            merged.from.push(c_from)
+            merged.to.push(c_to)
+          has_cur = false
+          if scope_is_eligible_for_merging(next, e):
+            has_cur = true
+            c_scope = next
+            c_from = i
+            c_to = i + 1
+            c_lvalues = []
+      elif scope_is_eligible_for_merging(next, e):
+        has_cur = true
+        c_scope = next
+        c_from = i
+        c_to = i + 1
+        c_lvalues = []
+    if close and has_cur:
+      if c_to > c_from + 1:
+        merged.scope.push(c_scope)
+        merged.from.push(c_from)
+        merged.to.push(c_to)
+      has_cur = false
+  if has_cur and c_to > c_from + 1:
+    merged.scope.push(c_scope)
+    merged.from.push(c_from)
+    merged.to.push(c_to)
+  if merged.scope.len == 0: return true
+  var next_instructions: [Int] = []
+  var index = 0
+  for m in 0..merged.scope.len:
+    while index < merged.from[m]:
+      next_instructions.push(stmts[index])
+      index += 1
+    let ms = stmts[index]
+    if rf.stmts[ms].kind != rc_rf.ST_SCOPE:
+      rc_env.throw(&e, rc_diags.invariant_merge_consecutive_scopes_expected_scope_at_starting_index())
+      return false
+    index += 1
+    let mb = rf.stmts[ms].block
+    let msid = rf.stmts[ms].scope
+    while index < merged.to[m]:
+      let st = stmts[index]
+      index += 1
+      if rf.stmts[st].kind == rc_rf.ST_SCOPE:
+        let inner = rc_rf.block_stmts(rf, rf.stmts[st].block)
+        for x in inner: rf.blocks[mb].push(x)
+        e.scopes[msid].merged.push(rf.stmts[st].scope)
+      else: rf.blocks[mb].push(st)
+    next_instructions.push(ms)
+  while index < stmts.len:
+    next_instructions.push(stmts[index])
+    index += 1
+  rf.blocks[b] = next_instructions
+  return true
+
+# MergeTransform.visit_block (traverse_block, then merge_scopes_in_block); has_parent/parent: the
+# state (the enclosing scope's dependencies, None outside a scope)
+fn mg_block(var rf: RF, var e: Env, var mt: MT, b: Int, has_parent: Bool, parent: [ScopeDep]):
+  let stmts = rc_rf.block_stmts(rf, b)
+  var out: [Int] = []
+  for s in stmts:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR: out.push(s)
+    elif k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, true)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 1:
+          mg_block(&rf, &e, &mt, tp.ids[j], has_parent, parent)
+          if e.failed: return
+      out.push(s)
+    elif k == rc_rf.ST_PRUNED:
+      mg_block(&rf, &e, &mt, rf.stmts[s].block, has_parent, parent)
+      if e.failed: return
+      out.push(s)
+    else:
+      let sid = rf.stmts[s].scope
+      var scope_deps: [ScopeDep] = []
+      for d in e.scopes[sid].dependencies: scope_deps.push(rc_hir.cp_dep(d))
+      let sb = rf.stmts[s].block
+      mg_block(&rf, &e, &mt, sb, true, scope_deps)
+      if e.failed: return
+      if has_parent and are_equal_dependencies(parent, scope_deps, e):
+        for x in rf.blocks[sb]: out.push(x)
+        rf.blocks[sb] = []
+      else: out.push(s)
+  rf.blocks[b] = out
+  merge_scopes_in_block(&rf, &e, &mt, b)
+
+fn merge_reactive_scopes_that_invalidate_together(var rf: RF, var e: Env):
+  var mt = MT()
+  lu_block(rf, e, &mt.last_usage, rf.body)
+  mg_block(&rf, &e, &mt, rf.body, false, [])
+
+# ======== prune_always_invalidating_scopes
+
+type AIT:
+  always: {Int: Bool} = {}
+  unmemo: {Int: Bool} = {}
+
+fn ai_instruction(rf: RF, var t: AIT, i: Int, within_scope: Bool):
+  let has_lv = rf.instrs[i].has_lvalue
+  let lv = rf.instrs[i].lvalue.identifier
+  match rf.vals[rf.instrs[i].value]:
+    rc_rf.VInstr(iv):
+      match iv:
+        rc_hir.ArrayExpression(_, _), rc_hir.ObjectExpression(_, _), rc_hir.JsxFragment(_, _, _, _), rc_hir.NewExpression(_, _, _):
+          if has_lv:
+            t.always[lv] = true
+            if not within_scope: t.unmemo[lv] = true
+        rc_hir.JsxExpression(_, _, _, _, _, _, _, _, _, _, _):
+          if has_lv:
+            t.always[lv] = true
+            if not within_scope: t.unmemo[lv] = true
+        rc_hir.StoreLocal(sl, sv, _):
+          if sv.identifier in t.always: t.always[sl.place.identifier] = true
+          if sv.identifier in t.unmemo: t.unmemo[sl.place.identifier] = true
+        rc_hir.LoadLocal(p, _):
+          if has_lv:
+            if p.identifier in t.always: t.always[lv] = true
+            if p.identifier in t.unmemo: t.unmemo[lv] = true
+        _: rc_rf.nop()
+    _: rc_rf.nop()
+
+fn ai_block(var rf: RF, e: Env, var t: AIT, b: Int, within_scope: Bool):
+  let stmts = rc_rf.block_stmts(rf, b)
+  for s in stmts:
+    let k = rf.stmts[s].kind
+    if k == rc_rf.ST_INSTR: ai_instruction(rf, &t, rf.stmts[s].x, within_scope)
+    elif k == rc_rf.ST_TERM:
+      let tp = stmt_term_parts(rf, s, true)
+      for j in 0..tp.kinds.len:
+        if tp.kinds[j] == 1: ai_block(&rf, e, &t, tp.ids[j], within_scope)
+    elif k == rc_rf.ST_PRUNED: ai_block(&rf, e, &t, rf.stmts[s].block, within_scope)
+    else:
+      ai_block(&rf, e, &t, rf.stmts[s].block, true)
+      let sid = rf.stmts[s].scope
+      for dep in e.scopes[sid].dependencies:
+        if dep.identifier in t.unmemo:
+          for d in e.scopes[sid].decls:
+            if d.identifier in t.always: t.unmemo[d.identifier] = true
+          for r in e.scopes[sid].reassignments:
+            if r in t.always: t.unmemo[r] = true
+          rf.stmts[s].kind = rc_rf.ST_PRUNED
+          break
+
+fn prune_always_invalidating_scopes(var rf: RF, var e: Env):
+  var t = AIT()
+  ai_block(&rf, e, &t, rf.body, false)
