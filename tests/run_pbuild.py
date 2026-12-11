@@ -14,7 +14,7 @@ gens = [('gen', s) for s in range(1, 5)]
 # the big programs, at the default, optimized and --debug (golint --debug alone once used s.normalize)
 bigs = [('big', root + '/' + f, m) for f in ['ts/vlint.vu', 'ts/vtsc.vu', 'compiler/vuc.vu', 'golint/main.vu'] for m in ['', '--debug']]
 work = bigs + list(files) + gens
-sh = os.environ.get('SHARD', '1/1').split('/')
+sh = (os.environ.get('SHARD') or '1/1').split('/')   # (the gate sets SHARD= for a suite it doesn't shard)
 work = work[int(sh[0]) - 1::int(sh[1])]
 
 def build(f, v, d, m=''):

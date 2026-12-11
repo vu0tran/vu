@@ -16742,3 +16742,14 @@ compiler 4.61 -> 6.04 G and 357 -> 505 MB (the copies of `g`).
    compiler and golint, optimized and `--debug`, at the default; every targeted test, module program
    and example in parts against in order; and 4 generated programs at the default. 2,017 checks, 13 s.
 7. The 2,179-program comparison again, after 5: none differ.
+8. The gate passed run_split.sh with 37 checks instead of about 2,000: the gate runs a suite it doesn't
+   shard with `SHARD=` (empty), run_pbuild.py crashed on it, and run_split.sh took the "10" in the
+   traceback's "base 10" for its count. Now an empty SHARD is the whole suite, a last line that isn't
+   the count is a failure, and every shard of CI's split jobs runs its share (shards 2 and 3 used to
+   exit before the check). run_split.sh again as the gate runs it (`SHARD=`): 2,044 passed, 0 failed.
+
+**Gate** (macOS): the same results as the last gate (gate 54) in every suite but two. run_split.sh is item
+8 above. run_profile.sh failed one check (CPU time in `burn()`: 12 samples). It fails 1 to 3 of its 12 on
+this Mac with the compiler from before this round too (3 runs each), so the sampling is the cause,
+not this change. The rest are the Linux-only checks gate 54 also failed (no `/proc`, no static
+linking, servers on Linux sockets).

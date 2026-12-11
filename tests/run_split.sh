@@ -67,6 +67,16 @@ if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
   [ -z "$bad" ] && [ "$n" -ge $((40 / sn)) ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 fi
 
+# build's queue in parts (pbuild): the C the same as in order, for every program (run_pbuild.py)
+pb=$(SHARD=$shard python3 run_pbuild.py 2>&1)   # (its share of the programs, in every shard)
+echo "$pb" | grep '^FAIL'
+# (a last line that isn't the count, as from a crash, is a failure)
+if last=$(echo "$pb" | tail -1 | grep -E '^[0-9]+ passed, [0-9]+ failed$'); then
+  set -- $(echo "$last" | grep -oE '[0-9]+' | tr '\n' ' ')
+  pass=$((pass + $1)); fail=$((fail + $2))
+else
+  fail=$((fail + 1)); echo "FAIL  run_pbuild.py didn't finish: $(echo "$pb" | tail -3 | tr '\n' ' ')"
+fi
 if [ "$si" -gt 1 ]; then echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit; fi
 
 # programs that call C (extern blocks), in parts of 40 lines: the glue is in part 0 only, with the
@@ -204,10 +214,5 @@ if command -v clang >/dev/null; then
   pok=$?
   [ "$p1" = "23 3" ] && [ "$p2" = "23 3" ] && [ "$p3" = "24 3" ] && [ $pok -eq 0 ]; check "builds go without a precompiled header clang won't take, and make it again" $? "[$p1] [$p2] [$p3] pch remade: $pok"
 fi
-# build's queue in parts (pbuild): the C the same as in order, for every program (run_pbuild.py)
-pb=$(python3 run_pbuild.py 2>&1)
-echo "$pb" | grep '^FAIL'
-set -- $(echo "$pb" | tail -1 | grep -oE '[0-9]+' | tr '\n' ' ') 0 1
-pass=$((pass + $1)); fail=$((fail + $2))
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
