@@ -32,12 +32,15 @@ fn imports_http(g: tc.Prog, pi: Int, fi: Int) -> Bool:
     if tc.unquote(lit) == "net/http": return true
   return false
 
+# the package imports net/http (bodyclose looks for http.Response among its imports)
+fn wanted(g: tc.Prog, pi: Int) -> Bool:
+  for fi in 0..g.pk[pi].imps.len:
+    if imports_http(g, pi, fi): return true
+  return false
+
 fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, consumption: Bool, var issues: [pkg.Issue]):
   let pi = s.pi
-  var any = false
-  for fi in 0..g.pk[pi].imps.len:
-    if imports_http(g, pi, fi): any = true
-  if not any: return
+  if not wanted(g, pi): return
   let hpi = g.bypath.get("net/http", -1)
   if hpi < 0: return
   let ro = tc.scope_get(&g, fs, hpi, "Response")

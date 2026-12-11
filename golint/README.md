@@ -485,12 +485,12 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | unconvert | 132 | yes (fast-math) |
 | revive | 115 | its 23 default rules with their arguments (golangci-lint 2.14.0's revive v1.17.0); not the other 82 |
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
-| bodyclose | 94 | not yet |
+| bodyclose | 94 | yes (check-consumption), on an SSA port of x/tools v0.50.0's go/ssa; a `//bodyclose:handled` directive is read only on the linted package's functions |
 | gocritic | 90 | not yet |
 | gosec | 86 | not yet |
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
-| unparam | 77 | not yet |
+| unparam | 77 | yes (check-exported), on the same SSA; see Not done for its nondeterminism |
 | gofumpt | 74 | not yet |
 | copyloopvar | 68 | yes (check-alias; off below Go 1.22) |
 | nakedret | 66 | yes (max-func-lines) |
@@ -583,7 +583,11 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules; gocritic, gosec, bodyclose, unparam and the rest of the long tail.
+- revive's 82 non-default rules; gocritic, gosec and the rest of the long tail.
+- unparam: where golangci-lint itself varies from run to run, vgolint picks one answer. Two issues
+  at one position (a result that is "always X" and "never used") come out of unparam's unstable
+  sort in either order, so uniq-by-line keeps either; vgolint keeps "always X". A file in the
+  folder that doesn't parse is skipped silently where unparam prints the parse error.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).

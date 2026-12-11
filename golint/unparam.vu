@@ -2,10 +2,8 @@
 # package's SSA (gossa.vu), as golangci-lint 2.14.0 runs it: one package, its own ssa.Program
 # (buildssa), issues "FUNC - MESSAGE" at the parameter's or result's position.
 #
-# What Go's version does and this one doesn't: a call site in a go or defer statement reaching
-# "always receives" panics there (callByPos has no CallExpr at the statement's position): here its
-# argument's text is left out. parser.ParseDir's error on a file of the folder that doesn't parse
-# (printed to stderr) isn't printed.
+# What Go's version does and this one doesn't: parser.ParseDir's error on a file of the folder that
+# doesn't parse (printed to stderr) isn't printed.
 
 import ast
 import tc
@@ -13,7 +11,6 @@ import pkg
 import scan
 import format
 import gossa
-import rx
 import vet
 from gossa import S, V_CONST, V_PARAM, V_FREEVAR, V_GLOBAL, V_FUNC, I_ALLOC, I_PHI, I_CALL, I_BINOP, I_UNOP, I_CHANGETYPE, I_CONVERT, I_CHANGEIFACE, I_MAKEIFACE, I_MAKECLOSURE, I_MAKEMAP, I_SLICE, I_FIELDADDR, I_INDEXADDR, I_LOOKUP, I_SELECT, I_TYPEASSERT, I_EXTRACT
 from gossa import I_RETURN, I_PANIC, I_GO, I_DEFER, I_SEND, I_STORE, I_MAPUPDATE
@@ -197,10 +194,28 @@ fn contains_tparam(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
     return contains_tparam(&g, fs, ut, depth + 1)
   return false
 
-# rxHarmlessCall
-fn harmless(var g: tc.Prog, fs: Fs, s: S, hx: rx.Rx, c: Int) -> Bool:
+# rxHarmlessCall: (?i)\b(log(ger)?|errors)\b|\bf?print|errorf?$ on the callee's String()
+fn harmless(var g: tc.Prog, fs: Fs, s: S, c: Int) -> Bool:
   let v = s.vops[c][0]
-  return rx.matches(hx, gossa.val_string(&g, fs, s, v))
+  return harmless_text(gossa.val_string(&g, fs, s, v).lower())
+
+fn word_byte(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+fn at_boundary(t: Str, i: Int) -> Bool:
+  let before = i > 0 and word_byte(t[i - 1])
+  let after = i < t.len and word_byte(t[i])
+  return before != after
+
+fn harmless_text(t: Str) -> Bool:
+  if t.endswith("error") or t.endswith("errorf"): return true
+  for i in 0..t.len + 1:
+    if not at_boundary(t, i): continue
+    let rest = t[i..t.len]
+    if rest.startswith("print") or rest.startswith("fprint"): return true
+    for w in ["logger", "log", "errors"]:
+      if rest.startswith(w) and at_boundary(t, i + w.len): return true
+  return false
 
 fn value_name(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
   if v < 0: return ""
@@ -214,7 +229,7 @@ fn inserted_store(s: S, i: Int) -> Bool:
   return a >= 0 and s.vk[a] == I_ALLOC and s.refs[a].len == 1
 
 # dummyImpl
-fn dummy_impl(var g: tc.Prog, fs: Fs, s: S, hx: rx.Rx, b: Int) -> Bool:
+fn dummy_impl(var g: tc.Prog, fs: Fs, s: S, b: Int) -> Bool:
   for i in s.bins[b]:
     if inserted_store(s, i): continue
     for v in s.vops[i]:
@@ -226,7 +241,7 @@ fn dummy_impl(var g: tc.Prog, fs: Fs, s: S, hx: rx.Rx, b: Int) -> Bool:
     if kd == I_ALLOC or kd == I_STORE or kd == I_UNOP or kd == I_BINOP or kd == I_MAKEIFACE or kd == I_MAKEMAP or kd == I_EXTRACT or kd == I_INDEXADDR or kd == I_FIELDADDR or kd == I_SLICE or kd == I_LOOKUP or kd == I_CHANGETYPE or kd == I_TYPEASSERT or kd == I_CONVERT or kd == I_CHANGEIFACE: continue
     if kd == I_RETURN or kd == I_PANIC: return true
     if kd == I_CALL:
-      if harmless(&g, fs, s, hx, i): continue
+      if harmless(&g, fs, s, i): continue
       return value_name(&g, fs, s, s.vops[i][0]) == "throw"
     return false
   return false
@@ -269,16 +284,32 @@ fn linknamed(src: Str, pos: Int) -> Bool:
     i = j
   return false
 
-# the function declarations of the folder's files of package pname: receiver type name + "." + name
-fn decl_count(fs: Fs, var u: U, var kw: {Str: Int}, dir: Str, pname: Str, name: Str) -> Int:
+# the function declarations of the folder's files of package pname (parser.ParseDir): receiver type
+# name + "." + name. The package's own files from their trees, the folder's other .go files (left out
+# by build constraints, other packages) by a token scan.
+fn decl_count(g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, var u: U, var kw: {Str: Int}, dir: Str, pname: Str, name: Str) -> Int:
   let key = dir + ":" + pname
   if key in u.decls: return u.decls[key].get(name, 0)
   var count: {Str: Int} = {}
+  var own: {Str: Bool} = {}
+  for fi in 0..p.paths.len:
+    own[p.paths[fi] + ""] = true
+    for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
+      if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
+      var recv = ""
+      let rl = gossa.its(g, pi, gossa.na(g, pi, d))
+      if rl.len > 0:
+        var x = gossa.nb(g, pi, rl[0])
+        while x > 0 and (gossa.k(g, pi, x) == ast.N_STAR or gossa.k(g, pi, x) == ast.N_PAREN or gossa.k(g, pi, x) == ast.N_INDEX): x = gossa.na(g, pi, x)
+        if gossa.k(g, pi, x) == ast.N_IDENT: recv = gossa.nm(g, pi, x) + "."
+      let nm0 = recv + gossa.nm(g, pi, gossa.nb(g, pi, d))
+      count[nm0] = count.get(nm0, 0) + 1
   let names = fs.list(dir) else []
   for nm in names:
     if not nm.endswith(".go"): continue
     var path = dir + "/" + nm
     if dir == ".": path = nm + ""
+    if path in own: continue
     let src = fs.read(path) else continue
     count_decls(src, &kw, pname, &count)
   let r = count.get(name, 0)
@@ -332,7 +363,6 @@ fn count_decls(src: Str, var kw: {Str: Int}, pname: Str, var count: {Str: Int}):
 fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, exported: Bool, var kw: {Str: Int}, var issues: [pkg.Issue]):
   let pi = s.pi
   var u = U({}, {}, {}, {}, {}, {}, {})
-  let hx = rx.compile("(?i)\\b(log(ger)?|errors)\\b|\\bf?print|errorf?$")
   # var _ Iface = value
   var gen: [Bool] = []
   for fi in 0..g.pk[pi].roots.len:
@@ -446,7 +476,7 @@ fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, exported: Bool, var kw: {St
     let name = s.fns[f].name + ""
     if not (exported or pname == "main") and name.find("$") < 0 and is_exported(name): continue
     if gen[s.fns[f].file]: continue
-    check_fn(&g, fs, &s, p, &u, hx, &kw, f, &found)
+    check_fn(&g, fs, &s, p, &u, &kw, f, &found)
   # (sorted by position, as Check does)
   var idx: [Int] = []
   for i in 0..found.len: idx.push(i)
@@ -528,10 +558,11 @@ fn syn_type(g: tc.Prog, pi: Int, n: Int) -> Str:
     return "chan " + e
   return ""
 
-fn check_fn(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var u: U, hx: rx.Rx, var kw: {Str: Int}, f: Int, var found: [pkg.Issue]):
+fn check_fn(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var u: U, var kw: {Str: Int}, f: Int, var found: [pkg.Issue]):
   let pi = s.pi
   let file = s.fns[f].file
-  if dummy_impl(&g, fs, s, hx, s.fns[f].blocks[0]): return
+  var mine: [pkg.Issue] = []
+  if dummy_impl(&g, fs, s, s.fns[f].blocks[0]): return
   if f in u.sign: return
   let fpos = s.vpos[s.fns[f].val]
   if s.fns[f].parent < 0 and gossa.k(g, pi, s.fns[f].node) == ast.N_FUNCDECL and linknamed(p.srcs[file], g.pk[pi].t.pos[s.fns[f].node]): return
@@ -540,21 +571,11 @@ fn check_fn(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var u: U, hx: rx.Rx, v
     if named in u.impl:
       for m in u.impl[named]:
         if m == s.fns[f].name: return
-  # multipleImpls
-  if s.fns[f].parent < 0:
-    let dir = cfg_dir(p.paths[file])
-    var name = s.fns[f].name + ""
-    if has_recv(s, f):
-      let named = find_named(&g, fs, s.fns[f].recv_t)
-      if named >= 0: name = g.oname[named] + "." + name
-    let pkn = g.pk[pi].name + ""
-    if decl_count(fs, &u, &kw, dir, pkn, name) > 1: return
   let params_by = u.params_by.get(f, "")
   let results_by = u.results_by.get(f, "")
   var sites: [Int] = []
   if f in u.sites:
     for x in u.sites[f]: sites.push(x)
-  let fname = gossa.fn_rel(&g, fs, s, f, pi)
   let rts = gossa.sig_results(&g, fs, s.fns[f].sig)
   var rpos: [Int] = []
   var rnames: [Str] = []
@@ -588,7 +609,7 @@ fn check_fn(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var u: U, hx: rx.Rx, v
     let cv = gossa.const_of(s, c)
     if cv.k != 0 and nrets == 1: continue
     let _d = param_desc(&g, fs, pi, i, rnames[i], rts[i], rtn[i])
-    found.push(pkg.Issue(file, rpos[i], "unparam", fname + " - result " + _d + " is always " + gossa.cst_str(s, cv), 0))
+    mine.push(pkg.Issue(file, rpos[i], "unparam", " - result " + _d + " is always " + gossa.cst_str(s, cv), 0))
   if results_by == "" and not all_extract:
     for i in 0..rts.len:
       if rts[i] == g.error_t: continue
@@ -610,23 +631,35 @@ fn check_fn(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var u: U, hx: rx.Rx, v
         count += 1
       if used or count < 2: continue
       let _d = param_desc(&g, fs, pi, i, rnames[i], rts[i], rtn[i])
-      found.push(pkg.Issue(file, rpos[i], "unparam", fname + " - result " + _d + " is never used", 0))
-  if params_by != "": return
-  let params = s.fns[f].params
-  for i in 0..params.len:
-    if i == 0 and has_recv(s, f): continue
-    let par = params[i]
-    let o = s.vi[par]
-    var pname = ""
-    if o >= 0: pname = g.oname[o] + ""
-    if pname == "" or pname[0] == '_': continue
-    let t = s.vt[par]
-    if not contains_tparam(&g, fs, t, 0) and gossa.t_size(&g, fs, t, 0) == 0: continue
-    var reason = "is unused"
-    let cs = always_const(&g, fs, s, sites, f, i)
-    if cs != "": reason = "always receives " + cs
-    elif any_real_use(g, s, f, par, i): continue
-    found.push(pkg.Issue(file, s.vpos[par], "unparam", fname + " - " + pname + " " + reason, 0))
+      mine.push(pkg.Issue(file, rpos[i], "unparam", " - result " + _d + " is never used", 0))
+  if params_by == "":
+    let params = s.fns[f].params
+    for i in 0..params.len:
+      if i == 0 and has_recv(s, f): continue
+      let par = params[i]
+      let o = s.vi[par]
+      var pname = ""
+      if o >= 0: pname = g.oname[o] + ""
+      if pname == "" or pname[0] == '_': continue
+      let t = s.vt[par]
+      if not contains_tparam(&g, fs, t, 0) and gossa.t_size(&g, fs, t, 0) == 0: continue
+      var reason = "is unused"
+      let cs = always_const(&g, fs, s, sites, f, i)
+      if cs != "": reason = "always receives " + cs
+      elif any_real_use(g, s, f, par, i): continue
+      mine.push(pkg.Issue(file, s.vpos[par], "unparam", " - " + pname + " " + reason, 0))
+  # multipleImpls (asked last: only a function with something to report needs the folder read)
+  if mine.len == 0: return
+  if s.fns[f].parent < 0:
+    let dir = cfg_dir(p.paths[file])
+    var name = s.fns[f].name + ""
+    if has_recv(s, f):
+      let named = find_named(&g, fs, s.fns[f].recv_t)
+      if named >= 0: name = g.oname[named] + "." + name
+    let pkn = g.pk[pi].name + ""
+    if decl_count(g, fs, p, pi, &u, &kw, dir, pkn, name) > 1: return
+  let fname = gossa.fn_rel(&g, fs, s, f, pi)
+  for x in mine: found.push(pkg.Issue(x.file, x.pos, "unparam", fname + x.msg, 0))
 
 fn cfg_dir(p: Str) -> Str:
   var i = p.len - 1
@@ -651,7 +684,7 @@ fn always_const(var g: tc.Prog, fs: Fs, s: S, sites: [Int], f: Int, pos: Int) ->
     if c < 0: return ""
     var orig = ""
     let call = s.vnode[site]
-    if s.vk[site] == I_CALL and call > 0 and gossa.k(g, pi, call) == ast.N_CALL:
+    if call > 0 and gossa.k(g, pi, call) == ast.N_CALL:
       let cargs = gossa.its(g, pi, gossa.nb(g, pi, call))
       if orig_pos >= 0 and orig_pos < cargs.len: orig = format.expr(g.pk[pi].t, cargs[orig_pos])
     if seen < 0:
