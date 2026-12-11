@@ -16888,3 +16888,153 @@ Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
 - With them off: 1.231 G -> 1.272 G (+3.3%).
 - The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
 - Not measured on a large real repository.
+
+## vgolint: revive's 82 non-default rules (branch vgl-revive)
+
+All 105 rules of revive v1.17.0 now run as golangci-lint 2.14.0 runs them: the 82 new ones in
+`golint/revive_d.vu` (metrics, files, comments, add-constant), `revive_e.vu` (naming, imports, style,
+struct-tag, epoch-naming), `revive_f.vu` (control flow, identical-*, receivers, defer, deep-exit) and
+`revive_g.vu` (typed calls and API misuse), each with its arguments and its Configure errors.
+
+The driver (`revive.vu`, `revive_core.vu`):
+- `enable-all-rules` takes all 105 rules (it took the defaults); `imports-blacklist` is an alias.
+- golangci-lint's setup errors: an unknown rule name, a rule's bad arguments, a bad `exclude` filter,
+  a nil list element. The error goes to stderr as `[linters_context] setup revive: ...` and into JSON
+  `Report.Error`; revive then reports nothing, and the run exits 7 when nothing else is found.
+- Arguments are decoded as golangci-lint hands them over (YAML to Go values, through TOML): a quoted
+  number is a string, a single value is a list of it.
+- Rules' `exclude` filters (revive's FileFilter, on the absolute file path).
+- The `specify-disable-reason` and `specify-disable-rule` directives.
+- Issues placed by line only (column 0, no offset), and file-length-limit's LineRange ending at 0.
+
+Found on the way, and fixed:
+- revive's own type check: golangci-lint's release binary finds even the standard library only with
+  `GOROOT` set. With it unset nothing imports, which changes var-declaration, context-keys-type and the
+  new typed rules; vgolint follows `GOROOT` (`VGOLINT_REVIVE_STD` overrides), and the cache key
+  includes it.
+- revive leaves generated files out of its package, so names they declare are undefined to it.
+- A composite literal's type doesn't depend on its elements.
+- A package constant or variable without a type is invalid when its value is.
+- go.mod's `go 1.19 // comment` was read with the comment, so the go version was 0. This changed
+  revive's version-gated rules and staticcheck's SA1019 on x/tools.
+- With only syntax-only linters enabled (revive alone, for one), golangci-lint doesn't type-check, so
+  compile errors give no `typecheck` issues; vgolint now does the same.
+- Messages quoting a function literal print its body as go/printer.Fprint does, aligned with tabs.
+
+Built by four workers in parallel, each on its own group and branch (merged here), then checked
+together.
+
+**Checked** against golangci-lint 2.14.0. Compared: text and JSON (JSON `Report.Linters` excluded,
+see below), stderr and exit code, with `--max-issues-per-linter=0 --max-same-issues=0` and
+`uniq-by-line: false`. Every configuration ran twice, with `GOROOT` unset and set.
+
+Eight modules (x/text v0.16.0, x/tools v0.24.0, x/net v0.58.0, x/mod v0.41.0, x/crypto v0.57.0,
+x/sync v0.23.0, x/oauth2 v0.36.0, and a 37-package copy of Go 1.27.3's standard library):
+
+| config | issues (GOROOT unset / set) | result |
+|---|---:|---|
+| all 105 rules | 81,506 / 84,762 | the same, apart from golangci-lint's own random choices (below) |
+| default rules | 4,211 | the same |
+| 35 rules with arguments (`sink.yml`), on six of the modules | 66,132 / 68,208 | the same, apart from one string-format issue that revive attaches to a random file |
+
+- Each rule alone, with one to three argument variants, on x/text, x/tools and x/net: the same.
+- About 45 fixture modules of hand-written cases and over 100 bad-argument cases: the same.
+- golangci-lint's own revive testdata and config: the same.
+- revive's own testdata wasn't run: it is its own module, so it isn't in the module cache.
+
+Where golangci-lint isn't repeatable, vgolint picks one outcome:
+- confusing-naming: which file of a cross-file pair is reported.
+- package-naming: which file is reported.
+- Which file loses epoch-naming, time-equal and inefficient-map-lookup reports to revive's
+  first-caller type-check error.
+- string-format's shared failure callback.
+- The order of issues at one position.
+- A line-only issue's place on its line (golangci-lint's comparator treats column 0 as equal to every
+  column).
+
+**Measured**: x/tools, `run --no-cache`, revive only, instructions retired.
+
+| run | instructions | wall | max RSS |
+|---|---:|---:|---:|
+| default rules, before | 4.11 G | | |
+| default rules, after | 4.14 G | | |
+| all 105 rules, vgolint | 12.8 G | 0.22 s | 0.40 GB |
+| all 105 rules, golangci-lint (empty cache) | 35.1 G | 2.71 s | |
+| default rules, golangci-lint | 19.4 G | 0.87 s | |
+
+Alone, no rule costs more than 0.5 G over a one-rule run (2.85 G).
+
+**Attack rounds** (the workers' and mine; mistakes in our own fixtures aren't counted):
+
+Group d:
+1. package-directory-mismatch used the package folder instead of the file's path. Fixed.
+2. `[~]` arguments and a scalar `arguments` were handled wrongly. Fixed.
+3. add-constant kept a raw string's `\r` in a CRLF file. Fixed.
+4. `//line` directives: found, not fixed.
+5. Non-ASCII package names were garbled in messages. Fixed with strconv.Quote.
+6. Nothing.
+
+Group e:
+1. A go.mod comment hid the go version from use-any. Fixed.
+2. epoch-naming reported without GOROOT, and reported when revive's type check fails. Fixed.
+3. confusing-results and enforce-repeated-arg-type-style ignored comments inside types, which
+   go/printer keeps. Fixed.
+4. struct-tag rejected `1_000` as a float default. Fixed.
+5. struct-tag escaped characters in messages differently from Go. Fixed.
+6. Nothing.
+
+Group f:
+1. Nothing.
+2. The go.mod comment again (redundant-test-main-exit). Fixed.
+3. identical-switch-branches lowercased the key in its error. Fixed.
+4. unnecessary-if printed a function literal as `{...}`. Fixed.
+5. Nothing, three times.
+
+Group g:
+1. string-format's corpus differences: revive's own race, not a vgolint bug.
+2. Eight invalid-value cases in revive's type check:
+   - a call with an unloadable parameter type;
+   - variables assigned from invalid values;
+   - embedded fields of unloadable types;
+   - a map or pointer of an invalid type;
+   - alias names;
+   - inline interface methods;
+   - called function literals;
+   - the type-error order.
+
+   Fixed.
+3. Nothing.
+4. Nothing.
+5. string-format's `"!/"` makes revive panic. vgolint gives a setup error instead.
+
+Merged:
+1. Default rules on the corpus:
+   - var-declaration on generated-file names;
+   - context-keys-type's untyped key when context doesn't import;
+   - every typed rule without GOROOT.
+
+   Fixed.
+2. x/mod: unchecked-type-assertion printed a function literal argument as `{...}`. Fixed.
+3. Function literals with const blocks, struct types or composite literals in messages:
+   - alignment was padded with spaces; fixed (go/printer.Fprint pads with tabs);
+   - a line comment inside one is placed by go/printer at a position-dependent spot; not fixed.
+4. The standard library copy:
+   - var-declaration through a constant whose value is invalid; fixed;
+   - golangci-lint reports a forbidden internal import as `typecheck` even with syntax-only linters;
+     vgolint doesn't (removed from the corpus, listed below).
+5. The 35-rule config on six modules: nothing new.
+6. Severity, enable-default-rules with a new rule, the alias, both enable flags, confidence 0,
+   duplicate and disabled entries: nothing.
+
+**Not checked / not done**:
+- revive's own testdata.
+- `//line` directives.
+- Where a line comment inside a rendered function literal lands.
+- The `"!/"` panic's exit 3 and stack trace.
+- In syntax-only runs, golangci-lint's `typecheck` issues for `go list` load errors and parse errors.
+  These are the same before and after this change.
+- JSON `Report.Linters`: vgolint's list lacks four 2.14.0 linters (clickhouselint, exhaustruct_v5,
+  gomodguard_v2, modernize). This was already the case before this change.
+- staticcheck SA1019 messages keep a trailing space in golangci-lint's JSON but not in vgolint's.
+  This was also already the case.
+- The gate (not run, per instructions).

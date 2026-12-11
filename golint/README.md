@@ -215,6 +215,39 @@ same on those two, `tools/synth`, `tools/fmtcases`, `tools/impcases` (the defaul
 gofmt+goimports and `default: all` configs, text and JSON: 60 runs) and a go 1.21 module stdversion
 reports on.
 
+## revive's 82 other rules (2026-12-11)
+
+Every rule of revive v1.17.0 now runs (`revive_d.vu` .. `revive_g.vu`, 82 rules beside the 23 default
+ones), with each rule's arguments decoded as golangci-lint hands them over (YAML into Go values, then
+TOML: a quoted number is a string, a single value is a list of it, a nil list element fails setup),
+and its Configure errors as golangci-lint's setup error (`[linters_context] setup revive: ...` on
+stderr, revive reporting nothing, exit 7 when nothing else is found, JSON `Report.Error`). Also:
+`enable-all-rules` takes every rule, an unknown rule name fails setup, `imports-blacklist` is
+`imports-blocklist`, rules' `exclude` file filters (matched against the absolute path, as revive gets
+it), the `specify-disable-reason`/`specify-disable-rule` directives, issues placed by line only
+(line-length-limit and others: column 0, no offset) and file-length-limit's empty LineRange.
+
+revive's own type check is what its typed rules see, and it differs from vgolint's: it imports with
+`importer.Default()`, which in golangci-lint's release binaries (built with -trimpath) finds the
+standard library only when `GOROOT` is set; with it unset no import succeeds. vgolint follows
+`GOROOT` (`VGOLINT_REVIVE_STD=1` or `0` overrides, for a golangci-lint built with `go install`).
+revive also leaves generated files out of its package, so what they declare is undefined to it.
+Both change default rules' results too (var-declaration, context-keys-type): fixed.
+
+Checked against golangci-lint 2.14.0 (text and JSON, stderr, exit code; `--max-issues-per-linter=0
+--max-same-issues=0`, `uniq-by-line: false`), with `GOROOT` unset and set: eight modules (x/text,
+x/tools, x/net, x/mod, x/crypto, x/sync, x/oauth2 and a 37-package copy of the standard library),
+all 105 rules on: 81,506 and 84,762 issues, the same but for golangci-lint's own random choices
+above; the default rules: 4,211, the same; a config with arguments for 35 rules on six of them:
+66,132 and 68,208, the same but for one string-format issue revive attaches to a random file. Each
+rule alone with its argument variants on x/text, x/tools and x/net, about 45 fixture modules of
+hand-written cases, and every configurable rule's bad arguments (over 100 setup-error cases): the same. revive's
+testdata isn't in the module cache (its own module), so its fixtures weren't run.
+
+Speed on x/tools (`run --no-cache`, revive only, instructions retired): the default rules 4.11 G
+before and 4.14 G after; all 105 rules 12.8 G and 0.22 s, golangci-lint 35.1 G and 2.71 s with its
+cache empty.
+
 ## goimports, ST1000 and ST1003, a whole monorepo (2026-11-24)
 
 goimports (`goimports.vu`), on the printer: x/tools' own import sorting (not go/ast's: grouping by
@@ -483,7 +516,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | misspell | 145 | yes (locale US/UK, ignore-rules, extra-words, mode) |
 | goimports | 132 | yes (`local-prefixes`), as x/tools v0.50.0 on code that compiles |
 | unconvert | 132 | yes (fast-math) |
-| revive | 115 | its 23 default rules with their arguments (golangci-lint 2.14.0's revive v1.17.0); not the other 82 |
+| revive | 115 | all 105 rules of revive v1.17.0 with their arguments, `exclude` filters, `directives`, severity and confidence (golangci-lint 2.14.0's revive) |
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
 | bodyclose | 94 | not yet |
 | gocritic | 90 | not yet |
@@ -583,7 +616,16 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules; gocritic, gosec, bodyclose, unparam and the rest of the long tail.
+- gocritic, gosec, bodyclose, unparam and the rest of the long tail.
+- revive: where golangci-lint itself isn't repeatable vgolint picks one outcome (confusing-naming's
+  file of a pair, package-naming's file, the file losing type-checking rules' reports to revive's
+  first-caller type error, string-format's shared callback, the order of issues at one position);
+  `//line` directives (golangci-lint moves revive's issues there); a line comment inside a function
+  literal that a message prints (go/printer puts it at a position-dependent place); string-format's
+  `"!/"` argument, which panics in revive (golangci-lint exits 3 with a stack trace; vgolint reports a
+  setup error); in syntax-only runs (every enabled linter syntax-only, as revive alone), `go list`'s
+  load errors (a forbidden internal import) and parse errors aren't golangci-lint's `typecheck`
+  issues.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
