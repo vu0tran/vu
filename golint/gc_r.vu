@@ -534,3 +534,99 @@ fn arg_order(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
     if is_const(&g, fs, c, s) or const_slice(&g, fs, c, s): continue
     if g.pk[pi].t.k[lit] == ast.N_IDENT: continue
     warn(&c, g.pk[pi].t.pos[n], tx(p, g, pi, lit) + " and " + tx(p, g, pi, s) + " arguments order looks reversed")
+
+# ---- emptyStringTest
+
+fn empty_string_test(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_BINARY: continue
+    let l = g.pk[pi].t.a[n]
+    let r = g.pk[pi].t.b[n]
+    let op = g.pk[pi].t.f[n]
+    if not is_ident_call(g, pi, l, "len", 1) or not is_int(g, pi, r, 0): continue
+    let s = cargs(g, pi, l)[0]
+    if not type_is(&g, fs, c, s, "string"): continue
+    if op == T_NEQ or op == T_GTR: warn(&c, g.pk[pi].t.pos[n], "replace `" + tx(p, g, pi, n) + "` with `" + tx(p, g, pi, s) + " != \"\"`")
+    elif op == T_EQL or op == T_LEQ: warn(&c, g.pk[pi].t.pos[n], "replace `" + tx(p, g, pi, n) + "` with `" + tx(p, g, pi, s) + " == \"\"`")
+
+# ---- stringXbytes
+
+# `[]byte($s)` as written: the converted expression, or -1
+fn bytes_conv(g: tc.Prog, pi: Int, n: Int) -> Int:
+  let t = g.pk[pi].t
+  if k(g, pi, n) != ast.N_CALL or t.f[n] == 1 or ast.count(t, t.b[n]) != 1: return -1
+  let f = t.a[n]
+  if k(g, pi, f) != ast.N_ARRAYTYPE or t.a[f] > 0 or not is_ident(g, pi, t.b[f], "byte"): return -1
+  return ast.item(t, t.b[n], 0)
+
+# `string($b)` as written: the converted expression, or -1
+fn string_conv(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if not is_ident_call(g, pi, n, "string", 1): return -1
+  return cargs(g, pi, n)[0]
+
+fn string_x_bytes(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    let kk = g.pk[pi].t.k[n]
+    if kk == ast.N_CALL:
+      if is_ident_call(g, pi, n, "copy", 2):
+        let s = bytes_conv(g, pi, cargs(g, pi, n)[1])
+        if s > 0:
+          warn(&c, g.pk[pi].t.pos[n], "can simplify `[]byte(" + tx(p, g, pi, s) + ")` to `" + tx(p, g, pi, s) + "`")
+          continue
+      if is_ident_call(g, pi, n, "len", 1):
+        let b = string_conv(g, pi, cargs(g, pi, n)[0])
+        if b > 0 and is_bytes(&g, fs, c, b):
+          let sg = "len(" + text(p, g, pi, b) + ")"
+          suggest(&c, g, n, "suggestion: len(" + tx(p, g, pi, b) + ")", sg)
+          continue
+      for pair in [["Match", "MatchString"], ["FindIndex", "FindStringIndex"], ["FindAllIndex", "FindAllStringIndex"]]:
+        let nargs = 2 if pair[0] == "FindAllIndex" else 1
+        let re = method_call(g, pi, n, pair[0], nargs)
+        if re <= 0: continue
+        let as = cargs(g, pi, n)
+        let s = bytes_conv(g, pi, as[0])
+        if s <= 0: break
+        if not type_is(&g, fs, c, re, "*regexp.Regexp") or not type_is(&g, fs, c, s, "string"): break
+        var sg = text(p, g, pi, re) + "." + pair[1] + "(" + text(p, g, pi, s)
+        var msg = "suggestion: " + tx(p, g, pi, re) + "." + pair[1] + "(" + tx(p, g, pi, s)
+        if nargs == 2:
+          sg += ", " + text(p, g, pi, as[1])
+          msg += ", " + tx(p, g, pi, as[1])
+        suggest(&c, g, n, msg + ")", sg + ")")
+        break
+    elif kk == ast.N_BINARY:
+      let op = g.pk[pi].t.f[n]
+      if op != T_EQL and op != T_NEQ: continue
+      let b = string_conv(g, pi, g.pk[pi].t.a[n])
+      if b <= 0: continue
+      let r = g.pk[pi].t.b[n]
+      if lit_key(g, pi, r) == "s":
+        if is_bytes(&g, fs, c, b):
+          let o = "==" if op == T_EQL else "!="
+          suggest(&c, g, n, "suggestion: len(" + tx(p, g, pi, b) + ") " + o + " 0", "len(" + text(p, g, pi, b) + ") " + o + " 0")
+        continue
+      let y = string_conv(g, pi, r)
+      if y > 0 and is_bytes(&g, fs, c, b) and is_bytes(&g, fs, c, y):
+        let neg = "" if op == T_EQL else "!"
+        suggest(&c, g, n, "suggestion: " + neg + "bytes.Equal(" + tx(p, g, pi, b) + ", " + tx(p, g, pi, y) + ")", neg + "bytes.Equal(" + text(p, g, pi, b) + ", " + text(p, g, pi, y) + ")")
+
+# ---- indexAlloc
+
+fn index_alloc(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_call_of(g, pi, n, "strings", "Index", 2): continue
+    let as = cargs(g, pi, n)
+    let x = string_conv(g, pi, as[0])
+    if x <= 0 or not pure(g, pi, x) or not pure(g, pi, as[1]): continue
+    warn(&c, g.pk[pi].t.pos[n], "consider replacing " + tx(p, g, pi, n) + " with bytes.Index(" + tx(p, g, pi, x) + ", []byte(" + tx(p, g, pi, as[1]) + "))")
+
+# whether n's type is identical to []byte
+fn is_bytes(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  let t = ty(&g, fs, c, n)
+  return t > 0 and g.tk[t] == tc.TY_SLICE and g.ta[t] == tc.B_UINT8

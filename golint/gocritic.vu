@@ -10,6 +10,7 @@ import doc
 import gc_core
 import gc_a
 import gc_r
+import gc_b
 from gc_core import C, W
 
 # go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
@@ -82,7 +83,7 @@ fn params_of(name: Str) -> [Str]:
 
 # the checkers vgolint has
 fn implemented(name: Str) -> Bool:
-  return name in ["appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
+  return name in ["builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
 
 type Conf:
   enabled: [Str]        # in name order
@@ -264,6 +265,17 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
   elif name == "typeSwitchVar": gc_a.type_switch_var(g, &x)
   elif name == "underef": gc_a.underef(&g, fs, &x, p)
   elif name == "unlambda": gc_a.unlambda(&g, fs, &x, p)
+  elif name == "hugeParam": gc_b.huge_param(&g, fs, &x)
+  elif name == "rangeValCopy": gc_b.range_copy(&g, fs, &x, p, false)
+  elif name == "rangeExprCopy": gc_b.range_copy(&g, fs, &x, p, true)
+  elif name == "unnamedResult": gc_b.unnamed_result(&g, fs, &x)
+  elif name == "paramTypeCombine": gc_b.param_type_combine(&g, fs, &x, p)
+  elif name == "sloppyReassign": gc_b.sloppy_reassign(g, &x, p)
+  elif name == "importShadow": gc_b.import_shadow(&g, fs, &x)
+  elif name == "builtinShadow": gc_b.builtin_shadow(g, &x)
+  elif name == "octalLiteral": gc_b.octal_literal(g, &x)
+  elif name == "whyNoLint": gc_b.why_no_lint(&x, p)
+  elif name == "commentedOutCode": gc_b.commented_out_code(g, &x, p)
   else:
     # (the rule groups: their reports sorted by message, as go-critic's ruleguard runner sorts them)
     if name == "sloppyLen": gc_r.sloppy_len(&x, g, p)
@@ -278,4 +290,7 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
     elif name == "offBy1": gc_r.off_by1(&g, fs, &x, p)
     elif name == "unslice": gc_r.unslice(&g, fs, &x, p)
     elif name == "argOrder": gc_r.arg_order(&g, fs, &x, p)
+    elif name == "emptyStringTest": gc_r.empty_string_test(&g, fs, &x, p)
+    elif name == "stringXbytes": gc_r.string_x_bytes(&g, fs, &x, p)
+    elif name == "indexAlloc": gc_r.index_alloc(&x, g, p)
     x.ws.sort(by: fn(a, b) => a.msg < b.msg)

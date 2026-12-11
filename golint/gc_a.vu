@@ -308,6 +308,11 @@ fn cl_body(g: tc.Prog, var c: C, n: Int):
       if t.k[sp] != ast.N_VALUESPEC: return
       for id in items(g, c.pi, t.a[sp]): cl_def(g, &c, id)
     return
+  if kk == ast.N_TYPESWITCH:
+    # (x := y.(type) defines no object: types.Info.Defs has nil for x)
+    cl_body(g, &c, t.a[n])
+    cl_body(g, &c, t.c[n])
+    return
   for ch in kids(t, n): cl_body(g, &c, ch)
 
 # whether identifier id defines its object there (types.Info.Defs)

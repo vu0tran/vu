@@ -329,3 +329,80 @@ fn lit_key(g: tc.Prog, pi: Int, n: Int) -> Str:
 fn uty(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Int:
   let t = ty(&g, fs, c, n)
   return under(&g, fs, t)
+
+# ---- sizes (types.SizesFor("gc", "arm64"): 8-byte words); -2 where go-critic's SizeOf isn't ok
+
+fn sizeof_ok(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t > 0 and g.tk[t] == tc.TY_TPARAM: return -2
+  if t > 0 and g.tk[t] == tc.TY_NAMED and g.ta[t] in g.otp and g.otp[g.ta[t]].len > 0: return -2
+  return sizeof(&g, fs, t, 0)
+
+fn basic_size(t: Int) -> Int:
+  if t == tc.B_BOOL or t == tc.B_INT8 or t == tc.B_UINT8: return 1
+  if t == tc.B_INT16 or t == tc.B_UINT16: return 2
+  if t == tc.B_INT32 or t == tc.B_UINT32 or t == tc.B_FLOAT32: return 4
+  if t == tc.B_INT64 or t == tc.B_UINT64 or t == tc.B_FLOAT64 or t == tc.B_COMPLEX64: return 8
+  if t == tc.B_COMPLEX128: return 16
+  if t == tc.B_STRING: return 16
+  return 8
+
+fn sizeof(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  if depth > 50: return -2
+  let u = under(&g, fs, t)
+  if u <= 0: return 8
+  let kk = g.tk[u]
+  if kk == tc.TY_TPARAM or kk == tc.TY_UNION: return -2
+  if kk == tc.TY_BASIC: return basic_size(u)
+  if kk == tc.TY_ARRAY:
+    let n = g.tb[u]
+    if n <= 0: return 0
+    let es = sizeof(&g, fs, g.ta[u], depth + 1)
+    if es < 0: return es
+    return es * n
+  if kk == tc.TY_SLICE: return 24
+  if kk == tc.TY_IFACE: return 16
+  if kk == tc.TY_STRUCT:
+    let fs_ = tc.tlist(g, u)
+    if fs_.len == 0: return 0
+    var offs = 0
+    var last = 0
+    var maxa = 1
+    for i in 0..fs_.len:
+      let ft = tc.obj_type(&g, fs, fs_[i])
+      let a = alignof(&g, fs, ft, depth + 1)
+      if a < 0: return -2
+      if a > maxa: maxa = a
+      offs = (offs + a - 1) / a * a
+      let sz = sizeof(&g, fs, ft, depth + 1)
+      if sz < 0: return sz
+      if i == fs_.len - 1:
+        last = sz
+        if offs > 0 and last == 0: last = 1
+        let total = offs + last
+        return (total + maxa - 1) / maxa * maxa
+      offs += sz
+    return 0
+  return 8
+
+fn alignof(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  if depth > 50: return -2
+  let u = under(&g, fs, t)
+  if u <= 0: return 8
+  let kk = g.tk[u]
+  if kk == tc.TY_TPARAM or kk == tc.TY_UNION: return -2
+  if kk == tc.TY_ARRAY: return alignof(&g, fs, g.ta[u], depth + 1)
+  if kk == tc.TY_STRUCT:
+    var m = 1
+    for f in tc.tlist(g, u):
+      let ft = tc.obj_type(&g, fs, f)
+      let a = alignof(&g, fs, ft, depth + 1)
+      if a < 0: return -2
+      if a > m: m = a
+    return m
+  if kk == tc.TY_SLICE or kk == tc.TY_IFACE: return 8
+  if kk == tc.TY_BASIC:
+    if u == tc.B_STRING: return 8
+    var a = basic_size(u)
+    if u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128: a = a / 2
+    return a
+  return 8
