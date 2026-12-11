@@ -73,6 +73,36 @@ type Src:
 fn new_src() -> Src:
   return Src({}, {})
 
+# As node_text, but as go/format.Node prints a node with an empty FileSet (token.NewFileSet()): no
+# position is known, so nothing breaks lines. expr1 with (prec1, depth) when prec1 >= 0. s must be
+# used only for flat text.
+fn node_text_flat(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int, prec1: Int, depth: Int) -> Str:
+  if not (fi in s.fts):
+    var err = ""
+    var ft = fparse.parse(src, &err)
+    ft.comments = []
+    s.fts[fi] = ft
+  let ik = fi * 1000 + kind
+  if not (ik in s.idx):
+    var ix: {Str: Int} = {}
+    for i in 1..s.fts[fi].k.len:
+      if s.fts[fi].k[i] != kind: continue
+      let k = "{fparse.npos(s.fts[fi], i) - 1}:{fparse.nend(s.fts[fi], i) - 1}"
+      if not (k in ix): ix[k] = i
+    s.idx[ik] = ix
+  let key = "{off}:{end}"
+  if not (key in s.idx[ik]): return ""
+  let n = s.idx[ik][key]
+  if s.fts[fi].size >= 0: s.fts[fi].size = -1
+  var p = printer.new_pr(false)
+  if prec1 >= 0: printer.expr1(&p, s.fts[fi], n, prec1, depth)
+  else: printer.expr(&p, s.fts[fi], n)
+  p.isemi = false
+  printer.flush(&p, s.fts[fi], printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter_mode(out, true))
+
 fn node_text(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int) -> Str:
   if not (fi in s.fts):
     var err = ""

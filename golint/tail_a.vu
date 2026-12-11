@@ -15,7 +15,7 @@ import resyntax
 import vet
 import sc_g1
 import fparse
-from scan import K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ, T_LAND, T_LOR
+from scan import T_MUL, T_MUL_ASSIGN, K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ, T_LAND, T_LOR
 import resolve
 import deprecated
 import tail_b
@@ -23,7 +23,7 @@ import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["asasalint", "bidichk", "canonicalheader", "cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+  return ["asasalint", "bidichk", "canonicalheader", "cyclop", "durationcheck", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -36,6 +36,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "asasalint"): asasalint(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "bidichk"): bidichk(g, &l, p, c)
   if cfg.is_enabled(c, "canonicalheader"): canonicalheader(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "durationcheck"): durationcheck(&g, fs, &l, p)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
@@ -1860,3 +1861,160 @@ fn canonicalheader(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
     else:
       tail_core.report(g, &l, a, pos, "canonicalheader", msg)
 
+
+# ---- durationcheck (charithe/durationcheck v0.0.11)
+# Types are compared by their String(): with aliases kept, a value whose type is written as an alias
+# of time.Duration isn't a Duration to it; tc resolves aliases, so those are reported here.
+
+fn durationcheck(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  var has_time = false
+  for root in p.roots:
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[root]):
+      let pn = g.pk[pi].t.b[im]
+      if pn > 0 and tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[pn]] + "") == "time": has_time = true
+  if not has_time: return
+  var nodes: [Int] = []
+  var stack: [Int] = []
+  for root in p.roots:
+    stack.push(root)
+    while stack.len > 0:
+      let x = stack.pop()
+      let k = g.pk[pi].t.k[x]
+      if (k == ast.N_BINARY and g.pk[pi].t.f[x] == T_MUL) or (k == ast.N_ASSIGN and g.pk[pi].t.f[x] == T_MUL_ASSIGN): nodes.push(x)
+      vet.push_kids(g.pk[pi].t, x, &stack)
+  var src = tail_core.new_src()
+  for n in nodes:
+    let fi = g.pk[pi].t.file[n]
+    var xe = g.pk[pi].t.a[n]
+    var ye = g.pk[pi].t.b[n]
+    let asg = g.pk[pi].t.k[n] == ast.N_ASSIGN
+    if asg:
+      let ls = ast.items(g.pk[pi].t, xe)
+      let rs = ast.items(g.pk[pi].t, ye)
+      if ls.len != 1 or rs.len != 1: continue
+      xe = ls[0]
+      ye = rs[0]
+    let xt = tc.expr(&g, fs, pi, fi, xe, 0)
+    let yt = tc.expr(&g, fs, pi, fi, ye, 0)
+    if not dc_dur(&g, fs, xt) or not dc_dur(&g, fs, yt): continue
+    if dc_alias_expr(&g, fs, pi, xe) or dc_alias_expr(&g, fs, pi, ye): continue
+    if dc_ok_top(&g, fs, pi, xe) or dc_ok_top(&g, fs, pi, ye): continue
+    var text = ""
+    let t = g.pk[pi].t
+    if asg:
+      let xs = tail_core.node_text_flat(&src, p.srcs[fi], fi, dc_fk(t, xe), t.pos[xe], t.end[xe], 0, 2)
+      let ys = tail_core.node_text_flat(&src, p.srcs[fi], fi, dc_fk(t, ye), t.pos[ye], t.end[ye], 1, 2)
+      text = xs + " *= " + ys
+    else: text = tail_core.node_text_flat(&src, p.srcs[fi], fi, fparse.BINARY, t.pos[n], t.end[n], -1, 0)
+    tail_core.report(g, &l, n, g.pk[pi].t.pos[xe], "durationcheck", "Multiplication of durations: `" + text + "`")
+
+fn dc_fk(t: ast.Ast, n: Int) -> Int:
+  let k = t.k[n]
+  if k == ast.N_IDENT: return fparse.IDENT
+  if k == ast.N_BASICLIT: return fparse.BASIC
+  if k == ast.N_SELECTOR: return fparse.SELECTOR
+  if k == ast.N_PAREN: return fparse.PAREN
+  if k == ast.N_CALL: return fparse.CALL
+  if k == ast.N_STAR: return fparse.STAR
+  if k == ast.N_UNARY: return fparse.UNARY
+  if k == ast.N_BINARY: return fparse.BINARY
+  if k == ast.N_COMPOSITE: return fparse.COMPOSITE
+  if k == ast.N_FUNCLIT: return fparse.FUNCLIT
+  if k == ast.N_TYPEASSERT: return fparse.TYPEASSERT
+  if k == ast.N_SLICE: return fparse.SLICE
+  if k == ast.N_INDEX:
+    if ast.count(t, t.b[n]) == 1: return fparse.INDEX
+    return fparse.INDEXLIST
+  return -1
+
+fn dc_dur(var g: tc.Prog, fs: Fs, t0: Int) -> Bool:
+  var t = t0
+  if t <= 0: return false
+  if g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  return tc.type_str(&g, fs, t, "") == "time.Duration"
+
+# not isUnacceptableExpr
+fn dc_ok_top(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_BASICLIT: return true
+  if k == ast.N_CALL: return dc_cast(&g, fs, pi, n)
+  if k == ast.N_IDENT or k == ast.N_BINARY or k == ast.N_UNARY or k == ast.N_SELECTOR or k == ast.N_STAR or k == ast.N_PAREN: return dc_ok(&g, fs, pi, n)
+  if k == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == 1: return dc_ok(&g, fs, pi, n)
+  return false
+
+fn dc_cast(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+  if args.len != 1 or not dc_ok(&g, fs, pi, args[0]): return false
+  let f = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return false
+  let x = g.pk[pi].t.a[f]
+  if g.pk[pi].t.k[x] != ast.N_IDENT or tail_core.nm(g.pk[pi].t, x) != "time": return false
+  return tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Duration"
+
+# isAcceptableNestedExpr
+fn dc_ok(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let k = g.pk[pi].t.k[n]
+  let fi = g.pk[pi].t.file[n]
+  if k == ast.N_BASICLIT: return true
+  if k == ast.N_BINARY: return dc_ok(&g, fs, pi, g.pk[pi].t.a[n]) and dc_ok(&g, fs, pi, g.pk[pi].t.b[n])
+  if k == ast.N_UNARY or k == ast.N_STAR or k == ast.N_PAREN: return dc_ok(&g, fs, pi, g.pk[pi].t.a[n])
+  if k == ast.N_IDENT:
+    if dc_alias_obj(&g, fs, g.pk[pi].use[n]): return true
+    return dc_ok_ident(&g, fs, g.pk[pi].use[n])
+  if k == ast.N_CALL:
+    if dc_cast(&g, fs, pi, n): return true
+    let t = tc.expr(&g, fs, pi, fi, n, 0)
+    return not dc_dur(&g, fs, t)
+  if k == ast.N_SELECTOR:
+    if not dc_ok(&g, fs, pi, g.pk[pi].t.a[n]): return false
+    let _ = tc.expr(&g, fs, pi, fi, n, 0)
+    var o = g.pk[pi].sobj.get(n, -1)
+    if o < 0: o = g.pk[pi].use[g.pk[pi].t.b[n]]
+    if dc_alias_obj(&g, fs, o): return true
+    return dc_ok_ident(&g, fs, o)
+  if k == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == 1:
+    let t = tc.expr(&g, fs, pi, fi, n, 0)
+    return not dc_dur(&g, fs, t)
+  return false
+
+fn dc_ok_ident(var g: tc.Prog, fs: Fs, o: Int) -> Bool:
+  if o < 0 or g.ok[o] == tc.O_PKGNAME: return true
+  let t = tc.obj_type(&g, fs, o)
+  return not dc_dur(&g, fs, t)
+
+# an identifier or a field selector whose variable was declared with an alias of time.Duration (its
+# go/types type is then the Alias, whose String() isn't "time.Duration")
+fn dc_alias_expr(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_IDENT: return dc_alias_obj(&g, fs, g.pk[pi].use[n])
+  if k == ast.N_PAREN or k == ast.N_UNARY: return dc_alias_expr(&g, fs, pi, g.pk[pi].t.a[n])
+  if k == ast.N_BINARY:
+    # the result has the left operand's type, or the right's when the left is untyped
+    let l = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[l] == ast.N_BASICLIT: return dc_alias_expr(&g, fs, pi, g.pk[pi].t.b[n])
+    return dc_alias_expr(&g, fs, pi, l)
+  if k == ast.N_SELECTOR:
+    var o = g.pk[pi].sobj.get(n, -1)
+    if o < 0: o = g.pk[pi].use[g.pk[pi].t.b[n]]
+    return dc_alias_obj(&g, fs, o)
+  return false
+
+fn dc_alias_obj(var g: tc.Prog, fs: Fs, o: Int) -> Bool:
+  if o < 0 or (g.ok[o] != tc.O_VAR and g.ok[o] != tc.O_CONST): return false
+  let dpi = g.opkg[o]
+  let d = g.odecl[o]
+  if dpi < 0 or d < 0 or not g.pk[dpi].target: return false
+  let dk = g.pk[dpi].t.k[d]
+  if dk != ast.N_FIELD and dk != ast.N_VALUESPEC: return false
+  var te = g.pk[dpi].t.b[d]
+  if te <= 0: return false
+  var to = -1
+  if g.pk[dpi].t.k[te] == ast.N_IDENT: to = g.pk[dpi].use[te]
+  elif g.pk[dpi].t.k[te] == ast.N_SELECTOR: to = g.pk[dpi].use[g.pk[dpi].t.b[te]]
+  if to < 0 or g.ok[to] != tc.O_TYPE: return false
+  let tpi = g.opkg[to]
+  let td = g.odecl[to]
+  if tpi < 0 or td < 0 or g.pk[tpi].t.k[td] != ast.N_TYPESPEC: return false
+  return g.pk[tpi].t.f[td] == 1
