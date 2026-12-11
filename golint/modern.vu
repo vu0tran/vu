@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains"]
 
 type Md:
   pi: Int
@@ -118,6 +118,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "slicesclip" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicesclip(&g, fs, &l, p, &md)
   if "slicessort" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "sort") and not within(g.pk[pi].path, "runtime"): slicessort(&g, fs, &l, p, &md)
   if "omitzero" in on: omitzero(&g, fs, &l, p, &md, roots)
+  if "slicescontains" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicescontains(&g, fs, &l, p, &md)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -2335,3 +2336,165 @@ fn testingcontext(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
     var eds = [ed(g.pk[pi].t.pos[asg], g.pk[pi].t.end[asg], g.oname[lhs[0]] + " := " + tname + ".Context()")]
     for e in delete_stmt(g, md, p, dfr): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
     report(&l, fi, g.pk[pi].t.pos[fun], "testingcontext", "context.WithCancel can be modernized using " + tname + ".Context", fix_json("Replace context.WithCancel with " + tname + ".Context", eds))
+
+# ---- slicescontains (a search loop -> slices.Contains / ContainsFunc, go1.21)
+
+# isTrueOrFalse: +1 for the predeclared true, -1 for false, 0 otherwise
+fn true_false(g: tc.Prog, pi: Int, e: Int) -> Int:
+  let t = g.pk[pi].t
+  if e <= 0 or t.k[e] != ast.N_IDENT: return 0
+  let o = g.pk[pi].use[e]
+  if o < 0 or g.opkg[o] >= 0 or g.ok[o] != tc.O_CONST: return 0
+  let n = nm(t, e)
+  if n == "true": return 1
+  if n == "false": return -1
+  return 0
+
+fn ret_true_false(g: tc.Prog, pi: Int, st: Int) -> Int:
+  let t = g.pk[pi].t
+  if st <= 0 or t.k[st] != ast.N_RETURN or ast.count(t, t.a[st]) != 1: return 0
+  return true_false(g, pi, ast.item(t, t.a[st], 0))
+
+fn sc_elem(t: ast.Ast, rng: Int, e: Int) -> Bool:
+  if t.b[rng] > 0 and eq_syntax(t, e, t.b[rng]): return true
+  if t.k[e] == ast.N_INDEX and ast.count(t, t.b[e]) == 1 and eq_syntax(t, t.a[e], t.c[rng]) and eq_syntax(t, ast.item(t, t.b[e], 0), t.a[rng]): return true
+  return false
+
+# Does subtree n use object o?
+fn uses_in(g: tc.Prog, var md: Md, o: Int, n: Int) -> Bool:
+  if o < 0: return false
+  let t = g.pk[md.pi].t
+  for u in obj_uses(g, &md, o):
+    if t.file[u] == t.file[n] and t.pos[u] >= t.pos[n] and t.end[u] <= t.end[n]: return true
+  return false
+
+fn has_branch_or_return(t: ast.Ast, n: Int) -> Bool:
+  var st = [n]
+  while st.len > 0:
+    let x = st.pop()
+    if x <= 0: continue
+    if t.k[x] == ast.N_BRANCH or t.k[x] == ast.N_RETURN: return true
+    vet.push_kids(t, x, &st)
+  return false
+
+# The type an operand of == gets: an untyped one takes the other's (the default type against an interface; nil stays untyped)
+fn cmp_type(var g: tc.Prog, fs: Fs, pi: Int, x: Int, other: Int) -> Int:
+  let xt = ty(&g, fs, pi, x)
+  if not tc.is_untyped(xt): return xt
+  let ot = ty(&g, fs, pi, other)
+  if tc.is_untyped(ot): return xt
+  let ux = unparen(g.pk[pi].t, x)
+  if g.pk[pi].t.k[ux] == ast.N_IDENT and g.pk[pi].use[ux] >= 0 and g.ok[g.pk[pi].use[ux]] == tc.O_NIL: return xt
+  let u = tc.under(&g, fs, ot)
+  if u > 0 and g.tk[u] == tc.TY_IFACE: return tc.default_type(xt)
+  return ot
+
+fn slicescontains(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_RANGE: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 21: continue
+    let key = g.pk[pi].t.a[n]
+    if key <= 0 or g.pk[pi].t.k[key] != ast.N_IDENT or g.pk[pi].t.f[n] != scan.T_DEFINE: continue
+    let rb = ast.items(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.d[n]])
+    if rb.len != 1: continue
+    let xt = ty(&g, fs, pi, g.pk[pi].t.c[n])
+    let ct = tc.core(&g, fs, xt)
+    if ct <= 0 or g.tk[ct] != tc.TY_SLICE: continue
+    let ifs = rb[0]
+    if g.pk[pi].t.k[ifs] != ast.N_IF or g.pk[pi].t.a[ifs] > 0 or g.pk[pi].t.d[ifs] > 0: continue
+    sc_check(&g, fs, &l, p, &md, n, ifs, g.ta[ct])
+
+fn sc_check(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, rng: Int, ifs: Int, telem0: Int):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[rng]
+  let cond = g.pk[pi].t.b[ifs]
+  var fname = ""
+  var arg2 = -1
+  let ck = g.pk[pi].t.k[cond]
+  if ck == ast.N_BINARY and g.pk[pi].t.f[cond] == scan.T_EQL:
+    var elem = -1
+    let cx = g.pk[pi].t.a[cond]
+    let cy = g.pk[pi].t.b[cond]
+    if sc_elem(g.pk[pi].t, rng, cx):
+      fname = "Contains"
+      elem = cx
+      arg2 = cy
+    elif sc_elem(g.pk[pi].t, rng, cy):
+      fname = "Contains"
+      elem = cy
+      arg2 = cx
+    if elem > 0:
+      let te = cmp_type(&g, fs, pi, elem, arg2)
+      let tn = cmp_type(&g, fs, pi, arg2, elem)
+      if te != tn: return
+  elif ck == ast.N_CALL:
+    let cargs = ast.items(g.pk[pi].t, g.pk[pi].t.b[cond])
+    let fun = unparen(g.pk[pi].t, g.pk[pi].t.a[cond])
+    var callee = -1
+    if g.pk[pi].t.k[fun] == ast.N_IDENT: callee = g.pk[pi].use[fun]
+    elif g.pk[pi].t.k[fun] == ast.N_SELECTOR: callee = g.pk[pi].sobj.get(fun, -1)
+    if cargs.len == 1 and sc_elem(g.pk[pi].t, rng, cargs[0]) and callee >= 0 and g.ok[callee] != tc.O_TYPE:
+      let ft = ty(&g, fs, pi, g.pk[pi].t.a[cond])
+      if ft > 0 and g.tk[ft] == tc.TY_FUNC:
+        if tc.is_variadic(g, ft): return
+        let ps = tc.tlist(g, g.ta[ft])
+        if ps.len == 0 or ps[0] != telem0: return
+      fname = "ContainsFunc"
+      arg2 = g.pk[pi].t.a[cond]
+  if fname == "": return
+  let body = g.pk[pi].t.c[ifs]
+  let bl = ast.items(g.pk[pi].t, g.pk[pi].t.a[body])
+  if bl.len == 0: return
+  if not no_effects(g, md, arg2): return
+  let ko = g.pk[pi].use[g.pk[pi].t.a[rng]]
+  var vo = -1
+  if g.pk[pi].t.b[rng] > 0: vo = g.pk[pi].use[g.pk[pi].t.b[rng]]
+  if uses_in(g, &md, ko, body) or uses_in(g, &md, vo, body): return
+  if uses_in(g, &md, ko, arg2) or uses_in(g, &md, vo, arg2): return
+  let rpos = g.pk[pi].t.pos[rng]
+  let rend = g.pk[pi].t.end[rng]
+  let im = add_import(&g, fs, &md, p, fi, "slices", "slices", fname, rpos)
+  let contains = im.prefix + fname + "(" + pformat(g, &md, p, g.pk[pi].t.c[rng]) + ", " + pformat(g, &md, p, arg2) + ")"
+  let last = bl[bl.len - 1]
+  for i in 0..bl.len - 1:
+    if has_branch_or_return(g.pk[pi].t, bl[i]): return
+  var eds: [Ed] = []
+  let lk = g.pk[pi].t.k[last]
+  let bpos = g.pk[pi].t.pos[body]
+  let bend = g.pk[pi].t.end[body]
+  if lk == ast.N_RETURN:
+    let next = siblings(g.pk[pi].t, md.par[rng], rng)[1]
+    var done = false
+    if next > 0:
+      let tv = ret_true_false(g, pi, last)
+      let fv = ret_true_false(g, pi, next)
+      if bl.len == 1 and tv * fv < 0:
+        eds.push(ed_del(rpos, g.pk[pi].t.pos[next]))
+        eds.push(ed(g.pk[pi].t.pos[next], g.pk[pi].t.end[next], "return " + if_str(tv > 0, "", "!") + contains))
+        done = true
+    if not done:
+      eds.push(ed(rpos, bpos, "if " + contains + " "))
+      eds.push(ed_del(bend, rend))
+  elif lk == ast.N_BRANCH and g.pk[pi].t.f[last] == scan.K_BREAK and g.pk[pi].t.a[last] <= 0:
+    if bl.len == 1: return
+    let prev = siblings(g.pk[pi].t, md.par[rng], rng)[0]
+    let a0 = bl[0]
+    var done = false
+    if bl.len == 2 and g.pk[pi].t.k[a0] == ast.N_ASSIGN and g.pk[pi].t.f[a0] == scan.T_ASSIGN and ast.count(g.pk[pi].t, g.pk[pi].t.a[a0]) == 1 and ast.count(g.pk[pi].t, g.pk[pi].t.b[a0]) == 1:
+      let ab = true_false(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[a0], 0))
+      if prev > 0 and g.pk[pi].t.k[prev] == ast.N_ASSIGN and ast.count(g.pk[pi].t, g.pk[pi].t.a[prev]) == 1 and ast.count(g.pk[pi].t, g.pk[pi].t.b[prev]) == 1 and ab != 0:
+        let prhs = ast.item(g.pk[pi].t, g.pk[pi].t.b[prev], 0)
+        if eq_syntax(g.pk[pi].t, ast.item(g.pk[pi].t, g.pk[pi].t.a[prev], 0), ast.item(g.pk[pi].t, g.pk[pi].t.a[a0], 0)) and ab == 0 - true_false(g, pi, prhs):
+          eds.push(ed(g.pk[pi].t.pos[prhs], g.pk[pi].t.end[prhs], if_str(ab < 0, "!", "") + contains))
+          eds.push(ed_del(g.pk[pi].t.end[prhs], rend))
+          done = true
+    if not done:
+      eds.push(ed(rpos, bpos, "if " + contains + " "))
+      eds.push(ed_del(g.pk[pi].t.end[bl[bl.len - 2]], g.pk[pi].t.end[last]))
+      eds.push(ed_del(bend, rend))
+  else: return
+  for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  report(&l, fi, rpos, "slicescontains", "Loop can be simplified using slices." + fname, fix_json("Replace loop by call to slices." + fname, eds))
