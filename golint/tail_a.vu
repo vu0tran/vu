@@ -12,14 +12,16 @@ import exhaustive
 import rx
 import vet
 import sc_g1
-from scan import K_CONST, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ
+import fparse
+from scan import K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["errorlint", "exhaustive", "funlen", "goconst"]
+  return ["err113", "errorlint", "exhaustive", "funlen", "goconst"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
+  if cfg.is_enabled(c, "err113"): err113(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "errorlint"): errorlint.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
@@ -452,3 +454,124 @@ fn gc_visit(var g: tc.Prog, fs: Fs, var x: Gc, p: pkg.Pkg, pi: Int, fi: Int, n: 
         if gc_supported(x, t.f[key]) and (not x.mapkeys or t.f[key] != T_STRING): gc_add(&x, p, fi, t.pos[key], gc_text(g, pi, key), 5)
       elif x.mapkeys and is_map: skip[key] = true
       if gc_lit(g, pi, x, t.b[e]): gc_add(&x, p, fi, t.pos[t.b[e]], gc_text(g, pi, t.b[e]), 5)
+
+# ---- err113 (Djarvur/go-err113 v0.1.1)
+
+fn err113(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int]):
+  let pi = l.pi
+  var src = tail_core.new_src()
+  # the calls that are values of top-level var declarations; the bodies of methods Is on error types
+  var tlds: {Int: Bool} = {}
+  var skip_ranges: [Int] = []   # file, start, end
+  for fi in 0..p.roots.len:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[p.roots[fi]]):
+      let dk = g.pk[pi].t.k[d]
+      if dk == ast.N_GENDECL and g.pk[pi].t.f[d] == K_VAR:
+        for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+          if g.pk[pi].t.c[sp] < 0: continue
+          for v in ast.items(g.pk[pi].t, g.pk[pi].t.c[sp]):
+            if g.pk[pi].t.k[v] == ast.N_CALL: tlds[v] = true
+      elif dk == ast.N_FUNCDECL and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[d]) == "Is":
+        let recv = g.pk[pi].t.a[d]
+        var skip = recv < 0
+        if recv >= 0 and ast.count(g.pk[pi].t, recv) > 0:
+          let rte = g.pk[pi].t.b[ast.item(g.pk[pi].t, recv, 0)]
+          let rt = tc.expr(&g, fs, pi, fi, rte, 0)
+          skip = rt > 0 and tc.implements_error(&g, fs, rt)
+        if skip:
+          skip_ranges.push(fi)
+          skip_ranges.push(g.pk[pi].t.pos[d])
+          skip_ranges.push(g.pk[pi].t.end[d])
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_BINARY: e113_cmp(&g, fs, &l, p, &src, n, skip_ranges)
+    elif k == ast.N_CALL and not (n in tlds): e113_def(&g, fs, &l, p, &src, n)
+
+fn e113_is_error(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let t = tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+  if t <= 0: return false
+  return e113_err_iface(&g, fs, t, 0)
+
+# an interface whose one method is error's Error
+fn e113_err_iface(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t == g.error_t: return true
+  if depth > 10: return false
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return false
+  if tc.tlist(g, u).len > 0: return false
+  let emb = g.tb[u]
+  if emb <= 0: return false
+  let es = tc.tlist(g, emb)
+  if es.len != 1: return false
+  return e113_err_iface(&g, fs, es[0], depth + 1)
+
+fn e113_imported(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Str:
+  if g.pk[pi].t.k[n] != ast.N_IDENT: return ""
+  tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+  let o = g.pk[pi].use[n]
+  if o < 0 or g.ok[o] != tc.O_PKGNAME: return ""
+  let q = g.oaux[o]
+  if q < 0: return ""
+  return g.pk[q].path + ""
+
+fn e113_eof(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  if g.pk[pi].t.k[n] != ast.N_SELECTOR or tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n]) != "EOF": return false
+  return e113_imported(&g, fs, pi, g.pk[pi].t.a[n]) == "io"
+
+fn e113_nil(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let t = tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+  return t == tc.B_UNIL
+
+# rawString
+fn e113_raw(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_IDENT: return tail_core.nm(g.pk[pi].t, n)
+  if k == ast.N_SELECTOR: return e113_raw(g, pi, g.pk[pi].t.a[n]) + "." + tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n])
+  if k == ast.N_CALL: return e113_raw(g, pi, g.pk[pi].t.a[n]) + "()"
+  # (fmt's %s of the node itself: its fields, pointers as addresses; not reproduced)
+  return "?"
+
+fn e113_cmp(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var src: tail_core.Src, n: Int, skip_ranges: [Int]):
+  let pi = l.pi
+  let op = g.pk[pi].t.f[n]
+  if op != T_EQL and op != T_NEQ: return
+  let x = g.pk[pi].t.a[n]
+  let y = g.pk[pi].t.b[n]
+  if e113_nil(&g, fs, pi, x) or e113_nil(&g, fs, pi, y): return
+  if e113_eof(&g, fs, pi, x) or e113_eof(&g, fs, pi, y): return
+  if not e113_is_error(&g, fs, pi, x) and not e113_is_error(&g, fs, pi, y): return
+  let fi = g.pk[pi].t.file[n]
+  let pos = g.pk[pi].t.pos[n]
+  var i = 0
+  while i < skip_ranges.len:
+    if skip_ranges[i] == fi and pos >= skip_ranges[i + 1] and pos < skip_ranges[i + 2]: return
+    i += 3
+  let old = tail_core.node_text(&src, p.srcs[fi], fi, fparse.BINARY, pos, g.pk[pi].t.end[n])
+  var neg = ""
+  if op == T_NEQ: neg = "!"
+  let nw = neg + "errors.Is(" + e113_raw(g, pi, x) + ", " + e113_raw(g, pi, y) + ")"
+  let fix = pkg.text_fix(pos, g.pk[pi].t.end[n], nw, "should replace " + sc_g1.go_quote(old) + " with " + sc_g1.go_quote(nw))
+  tail_core.report_fix(&l, fi, pos, "err113", "do not compare errors directly " + sc_g1.go_quote(old) + ", use " + sc_g1.go_quote(nw) + " instead", fix)
+
+fn e113_def(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var src: tail_core.Src, n: Int):
+  let pi = l.pi
+  let f = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return
+  let path = e113_imported(&g, fs, pi, g.pk[pi].t.a[f])
+  let sel = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f])
+  if path == "errors":
+    if sel != "New": return
+  elif path == "fmt":
+    if sel != "Errorf": return
+    let args = g.pk[pi].t.b[n]
+    if ast.count(g.pk[pi].t, args) > 0:
+      let a0 = ast.item(g.pk[pi].t, args, 0)
+      let fi0 = g.pk[pi].t.file[a0]
+      tc.expr(&g, fs, pi, fi0, a0, 0)
+      let v = tc.const_val(&g, fs, pi, fi0, a0, -1, 0)
+      if v.k == 2 and v.s.find("%w") >= 0: return
+  else: return
+  let fi = g.pk[pi].t.file[n]
+  let pos = g.pk[pi].t.pos[n]
+  let txt = tail_core.node_text(&src, p.srcs[fi], fi, fparse.CALL, pos, g.pk[pi].t.end[n])
+  tail_core.report_fix(&l, fi, pos, "err113", "do not define dynamic errors, use wrapped static errors instead: " + sc_g1.go_quote(txt), "")

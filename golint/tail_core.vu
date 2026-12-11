@@ -6,6 +6,9 @@ import pkg
 import tc
 import cfg
 import doc
+import fparse
+import printer
+import scan
 
 type L:
   pi: Int
@@ -59,3 +62,41 @@ fn line(p: pkg.Pkg, fi: Int, pos: Int) -> Int:
 fn col(p: pkg.Pkg, fi: Int, pos: Int) -> Int:
   let ln = line(p, fi, pos)
   return pos - p.lines[fi][ln - 1] + 1
+
+# ---- printing a node of the source (its fparse kind, start and end offsets) as go/printer.Fprint(w, fset, node) prints it (the file's own
+# positions, no comments, Fprint's default tabwriter). Each file is parsed (fparse) once, when first
+# asked.
+type Src:
+  fts: {Int: fparse.FT}
+  idx: {Int: {Str: Int}}   # file * 1000 + kind -> "start:end" -> node
+
+fn new_src() -> Src:
+  return Src({}, {})
+
+fn node_text(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int) -> Str:
+  if not (fi in s.fts):
+    var err = ""
+    var ft = fparse.parse(src, &err)
+    ft.comments = []
+    printer.build_lmap(&ft)
+    s.fts[fi] = ft
+  # (an index of the file's nodes of that kind)
+  let ik = fi * 1000 + kind
+  if not (ik in s.idx):
+    var ix: {Str: Int} = {}
+    for i in 1..s.fts[fi].k.len:
+      if s.fts[fi].k[i] != kind: continue
+      let k = "{fparse.npos(s.fts[fi], i) - 1}:{fparse.nend(s.fts[fi], i) - 1}"
+      if not (k in ix): ix[k] = i
+    s.idx[ik] = ix
+  let key = "{off}:{end}"
+  if not (key in s.idx[ik]): return ""
+  let n = s.idx[ik][key]
+  var p = printer.new_pr(false)
+  if kind >= fparse.BADSTMT and kind <= fparse.RANGE: printer.stmt(&p, s.fts[fi], n, false)
+  else: printer.expr(&p, s.fts[fi], n)
+  p.isemi = false
+  printer.flush(&p, s.fts[fi], printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter_mode(out, true))
