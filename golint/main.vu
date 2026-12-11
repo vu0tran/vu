@@ -22,6 +22,7 @@ import ssa
 import errcheck
 import unused
 import revive
+import gocritic
 import resolve
 import vet
 import sc
@@ -178,6 +179,7 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false))
   if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues)
   if cfg.is_enabled(c, "revive"): revive.run(&g, fs, pi, p, c, &issues)
+  if cfg.is_enabled(c, "gocritic"): gocritic.run(&g, fs, pi, p, c, gover, &issues)
   let want_vet = cfg.is_enabled(c, "govet")
   let want_sc = cfg.is_enabled(c, "staticcheck")
   var w = vet.Walk([], [])
@@ -1577,17 +1579,31 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     let rc = revive.conf_of(c)
     for nm in rc.order:
       if nm in rc.rules and not revive.implemented(nm): rskip.push(nm + "")
-  if strict and skipped.len + vskip.len + rskip.len > 0:
+  var gskip: [Str] = []
+  if cfg.is_enabled(c, "gocritic"):
+    let gc = gocritic.conf_of(c)
+    for w in gc.warns: eprint("level=warning msg=\"[linters_context] " + w + "\"")
+    if gc.err != "":
+      eprint("level=error msg=\"[linters_context] gocritic: invalid settings: " + gc.err + "\"")
+      exit(3)
+    if gc.run_err != "":
+      eprint("level=warning msg=\"[runner] Can't run linter goanalysis_metalinter: " + gc.run_err + "\"")
+      eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
+      exit(3)
+    gskip = gocritic.skipped(c)
+  if strict and skipped.len + vskip.len + rskip.len + gskip.len > 0:
     var all: [Str] = []
     for n in skipped: all.push(n + "")
     for n in vskip: all.push("govet " + n)
     for n in rskip: all.push("revive " + n)
+    for n in gskip: all.push("gocritic " + n)
     eprint("level=error msg=\"[vgolint] VGOLINT_REQUIRE_ALL: not implemented: " + ", ".join(all) + "\"")
     exit(3)
   if not quiet:
     if skipped.len > 0: eprint("level=warning msg=\"[vgolint] linters not implemented yet, skipped: " + ", ".join(skipped) + "\"")
     if vskip.len > 0: eprint("level=warning msg=\"[vgolint] govet analyzers not implemented yet, skipped: " + ", ".join(vskip) + "\"")
     if rskip.len > 0: eprint("level=warning msg=\"[vgolint] revive rules not implemented yet, skipped: " + ", ".join(rskip) + "\"")
+    if gskip.len > 0: eprint("level=warning msg=\"[vgolint] gocritic checks not implemented yet, skipped: " + ", ".join(gskip) + "\"")
   var package_args: [Str] = []
   if c.tests: package_args.push("-test")
   if c.build_tags.len > 0: package_args.push("-tags=" + ",".join(c.build_tags))

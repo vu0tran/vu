@@ -1,0 +1,1015 @@
+# go-critic v0.15.0's Go checkers that golangci-lint enables by default (diagnostic and style, not
+# experimental, opinionated or performance), one function each, called per file with gc_core.C.
+
+import ast
+import tc
+import pkg
+import format
+import scan
+import sc_g4
+import deprecated
+from gc_core import C, uty, warn, warn_fix, k, nm, is_ident, items, unparen, is_stmt, is_expr, text, node_str, qualified_name, obj_of, pkg_path_of, ty, under, identical, implements, aeq, side_free, sub, pint, pbool, cval
+from scan import T_ASSIGN, T_DEFINE, T_LAND, T_EQL, T_LSS, T_GTR, T_INC, T_AND, T_LOR, T_OR, T_XOR, T_ANDNOT, T_REM, T_NEQ, T_LEQ, T_GEQ, T_QUO, T_SUB, T_STRING, K_BREAK, K_CONST
+
+# ---- walking as go-critic's astwalk does
+
+# The statements of the file's function bodies (WalkerForStmt), in ast.Inspect order.
+fn stmts(g: tc.Prog, c: C) -> [Int]:
+  var out: [Int] = []
+  for i_d in 0..c.bodies.len:
+    let d = c.bodies[i_d]
+    for n in sub(g, c.pi, g.pk[c.pi].t.d[d]):
+      if is_stmt(g.pk[c.pi].t.k[n]): out.push(n)
+  return out
+
+# The expressions of the file's declarations (WalkerForExpr: function declarations with a body and
+# every other declaration).
+fn exprs(g: tc.Prog, c: C) -> [Int]:
+  let t = g.pk[c.pi].t
+  var out: [Int] = []
+  let root = g.pk[c.pi].roots[c.fi]
+  for d in ast.items(t, t.c[root]):
+    if t.k[d] == ast.N_FUNCDECL and t.d[d] <= 0: continue
+    for n in sub(g, c.pi, d):
+      if is_expr(t.k[n]): out.push(n)
+  return out
+
+# children in ast.Walk's order (lists flattened)
+fn kids(t: ast.Ast, n: Int) -> [Int]:
+  var st: [Int] = []
+  vet_push_kids(t, n, &st)
+  var out: [Int] = []
+  var i = st.len - 1
+  while i >= 0:
+    out.push(st[i])
+    i -= 1
+  return out
+
+fn vet_push_kids(t: ast.Ast, n: Int, var stack: [Int]):
+  let kk = t.k[n]
+  if kk == ast.N_LIST:
+    let st = t.a[n]
+    var i = t.b[n] - 1
+    while i >= 0:
+      stack.push(t.L[st + i])
+      i -= 1
+    return
+  push_child(t, t.d[n], &stack)
+  push_child(t, t.c[n], &stack)
+  if kk != ast.N_FILE: push_child(t, t.b[n], &stack)
+  push_child(t, t.a[n], &stack)
+
+fn push_child(t: ast.Ast, ch: Int, var stack: [Int]):
+  if ch <= 0: return
+  if t.k[ch] == ast.N_LIST:
+    let st = t.a[ch]
+    var i = t.b[ch] - 1
+    while i >= 0:
+      stack.push(t.L[st + i])
+      i -= 1
+  else: stack.push(ch)
+
+# ---- appendAssign
+
+fn append_assign(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for s in stmts(g, c):
+    if g.pk[pi].t.k[s] != ast.N_ASSIGN: continue
+    if g.pk[pi].t.f[s] != T_ASSIGN and g.pk[pi].t.f[s] != T_DEFINE: continue
+    let lhs = items(g, pi, g.pk[pi].t.a[s])
+    let rhs = items(g, pi, g.pk[pi].t.b[s])
+    if lhs.len != rhs.len: continue
+    for i in 0..rhs.len:
+      let call = rhs[i]
+      if g.pk[pi].t.k[call] != ast.N_CALL or qualified_name(g, pi, g.pk[pi].t.a[call]) != "append": continue
+      aa_check(&g, fs, &c, lhs[i], call)
+
+fn aa_check(var g: tc.Prog, fs: Fs, var c: C, x: Int, call: Int):
+  let pi = c.pi
+  let as = items(g, pi, g.pk[pi].t.b[call])
+  if as.len == 0: return
+  if g.pk[pi].t.f[call] == 1:
+    for j in 1..as.len:
+      var y = as[j]
+      if g.pk[pi].t.k[y] == ast.N_SLICE: y = g.pk[pi].t.a[y]
+      if aeq(g, pi, x, y): return
+  if g.pk[pi].t.k[x] == ast.N_IDENT:
+    if nm(g, pi, x) == "_": return
+  elif g.pk[pi].t.k[x] == ast.N_INDEX:
+    if g.pk[pi].t.k[as[0]] != ast.N_INDEX: return
+  let y = as[0]
+  let yk = g.pk[pi].t.k[y]
+  if yk == ast.N_SLICE:
+    let xt = ty(&g, fs, c, g.pk[pi].t.a[y])
+    if xt > 0 and g.tk[xt] == tc.TY_ARRAY: return
+    if not aeq(g, pi, x, unparen(g, pi, g.pk[pi].t.a[y])): warn(&c, g.pk[pi].t.pos[call], "append result not assigned to the same slice")
+  elif yk == ast.N_INDEX or yk == ast.N_IDENT or yk == ast.N_SELECTOR:
+    if not aeq(g, pi, x, unparen(g, pi, y)): warn(&c, g.pk[pi].t.pos[call], "append result not assigned to the same slice")
+
+# ---- badCond
+
+fn bad_cond(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_d in 0..c.bodies.len:
+    let d = c.bodies[i_d]
+    for n in sub(g, pi, g.pk[pi].t.d[d]):
+      let kk = g.pk[pi].t.k[n]
+      if kk == ast.N_FOR: bc_for(&g, fs, &c, p, n)
+      elif kk == ast.N_BINARY: bc_expr(&g, fs, &c, p, n)
+
+fn bin_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if k(g, pi, n) == ast.N_BINARY: return n
+  return -1
+
+fn bc_expr(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, cond: Int):
+  let pi = c.pi
+  if g.pk[pi].t.f[cond] != T_LAND: return
+  let lhs = bin_of(g, pi, unparen(g, pi, g.pk[pi].t.a[cond]))
+  let rhs = bin_of(g, pi, unparen(g, pi, g.pk[pi].t.b[cond]))
+  # x < a && x > b, a less than b
+  if lhs > 0 and rhs > 0 and g.pk[pi].t.f[lhs] == T_LSS and g.pk[pi].t.f[rhs] == T_GTR and aeq(g, pi, g.pk[pi].t.a[lhs], g.pk[pi].t.a[rhs]):
+    let a = cval(&g, fs, c, g.pk[pi].t.b[lhs])
+    let b = cval(&g, fs, c, g.pk[pi].t.b[rhs])
+    var less = false
+    if a.k == 1 and b.k == 1: less = a.i < b.i
+    elif a.k == 2 and b.k == 2: less = a.s < b.s
+    elif (a.k == 1 or a.k == 3) and (b.k == 1 or b.k == 3): less = num_of(g, pi, g.pk[pi].t.b[lhs], a) < num_of(g, pi, g.pk[pi].t.b[rhs], b)
+    if less:
+      warn(&c, g.pk[pi].t.pos[cond], "`" + node_str(p, g, pi, cond) + "` condition is always false")
+      return
+  # x == a && x == b
+  if lhs > 0 and rhs > 0 and g.pk[pi].t.f[lhs] == T_EQL and g.pk[pi].t.f[rhs] == T_EQL and aeq(g, pi, g.pk[pi].t.a[lhs], g.pk[pi].t.a[rhs]) and side_free(g, pi, g.pk[pi].t.b[lhs]) and side_free(g, pi, g.pk[pi].t.b[rhs]):
+    warn(&c, g.pk[pi].t.pos[cond], "`" + node_str(p, g, pi, cond) + "` condition is suspicious")
+
+# a numeric constant as a Float (an int's value, or a float literal's text)
+fn num_of(g: tc.Prog, pi: Int, n: Int, v: tc.Cv) -> Float:
+  if v.k == 1: return float(v.i)
+  let x = unparen(g, pi, n)
+  if k(g, pi, x) == ast.N_BASICLIT: return float(nm(g, pi, x).replace("_", "")) else 0.0
+  if k(g, pi, x) == ast.N_UNARY and g.pk[pi].t.f[x] == T_SUB and k(g, pi, g.pk[pi].t.a[x]) == ast.N_BASICLIT:
+    return 0.0 - (float(nm(g, pi, g.pk[pi].t.a[x]).replace("_", "")) else 0.0)
+  return 0.0
+
+fn bc_for(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, st: Int):
+  let pi = c.pi
+  let init = g.pk[pi].t.a[st]
+  if k(g, pi, init) != ast.N_ASSIGN or g.pk[pi].t.f[init] != T_DEFINE: return
+  let lhs = items(g, pi, g.pk[pi].t.a[init])
+  let rhs = items(g, pi, g.pk[pi].t.b[init])
+  if lhs.len != 1 or rhs.len != 1: return
+  if k(g, pi, rhs[0]) != ast.N_BASICLIT or nm(g, pi, rhs[0]) != "0": return
+  # (astcast.ToIdent: a non-identifier is an empty identifier, which equals nothing here)
+  let iter = lhs[0]
+  if g.pk[pi].t.k[iter] != ast.N_IDENT: return
+  let cond = g.pk[pi].t.b[st]
+  if k(g, pi, cond) != ast.N_BINARY: return
+  var i = -1
+  var n = -1
+  var flip = 0
+  if g.pk[pi].t.f[cond] == T_GTR and aeq(g, pi, iter, g.pk[pi].t.a[cond]):
+    i = g.pk[pi].t.a[cond]
+    n = g.pk[pi].t.b[cond]
+    flip = T_LSS
+  elif g.pk[pi].t.f[cond] == T_LSS and aeq(g, pi, iter, g.pk[pi].t.b[cond]):
+    i = g.pk[pi].t.b[cond]
+    n = g.pk[pi].t.a[cond]
+    flip = T_GTR
+  else: return
+  if not side_free(g, pi, n): return
+  let post = g.pk[pi].t.c[st]
+  if k(g, pi, post) != ast.N_INCDEC or g.pk[pi].t.f[post] != T_INC or not aeq(g, pi, iter, i): return
+  if could_be_mutated(&g, fs, c, g.pk[pi].t.d[st], n) or could_be_mutated(&g, fs, c, g.pk[pi].t.d[st], iter): return
+  let s = node_str(p, g, pi, cond)
+  var s2 = s
+  if flip == T_LSS:
+    let j = s.find(">")
+    if j >= 0: s2 = s[0..j] + "<" + s[j + 1..s.len]
+  else:
+    let j = s.rfind("<")
+    if j >= 0: s2 = s[0..j] + ">" + s[j + 1..s.len]
+  warn(&c, g.pk[pi].t.pos[st], "`" + s + "` in loop; probably meant `" + s2 + "`?")
+
+# lintutil.CouldBeMutated
+fn could_be_mutated(var g: tc.Prog, fs: Fs, c: C, body: Int, dst: Int) -> Bool:
+  let pi = c.pi
+  if g.pk[pi].t.k[dst] == ast.N_BASICLIT: return false
+  if not addressable(&g, fs, c, dst) and not map_index(&g, fs, c, dst):
+    # (IsImmutable: a recorded expression that is neither addressable nor assignable)
+    return false
+  let dt = ty(&g, fs, c, dst)
+  if dt > 0 and g.tk[dt] == tc.TY_PTR: return true
+  var obj = -1
+  if g.pk[pi].t.k[dst] == ast.N_IDENT:
+    obj = obj_of(g, pi, dst)
+    if obj < 0: return true
+  for x in sub(g, pi, body):
+    let kk = g.pk[pi].t.k[x]
+    if kk == ast.N_UNARY:
+      if g.pk[pi].t.f[x] == T_AND and is_dst(g, pi, g.pk[pi].t.a[x], dst, obj): return true
+    elif kk == ast.N_ASSIGN:
+      for l in items(g, pi, g.pk[pi].t.a[x]):
+        if is_dst(g, pi, l, dst, obj): return true
+    elif kk == ast.N_INCDEC:
+      if is_dst(g, pi, g.pk[pi].t.a[x], dst, obj): return true
+  return false
+
+fn is_dst(g: tc.Prog, pi: Int, x: Int, dst: Int, obj: Int) -> Bool:
+  if obj >= 0:
+    return k(g, pi, x) == ast.N_IDENT and nm(g, pi, x) == nm(g, pi, dst) and obj_of(g, pi, x) == obj
+  return aeq(g, pi, dst, x)
+
+# whether types.TypeAndValue.Addressable() (a variable: a local or package variable, *p, a slice
+# element, an addressable array's element, a field of an addressable struct or through a pointer)
+fn addressable(var g: tc.Prog, fs: Fs, c: C, x: Int) -> Bool:
+  let pi = c.pi
+  let kk = g.pk[pi].t.k[x]
+  if kk == ast.N_PAREN: return addressable(&g, fs, c, g.pk[pi].t.a[x])
+  if kk == ast.N_IDENT:
+    let o = obj_of(g, pi, x)
+    return o >= 0 and g.ok[o] == tc.O_VAR
+  if kk == ast.N_STAR: return true
+  if kk == ast.N_INDEX:
+    let xt = uty(&g, fs, c, g.pk[pi].t.a[x])
+    if xt <= 0: return false
+    if g.tk[xt] == tc.TY_SLICE: return true
+    if g.tk[xt] == tc.TY_PTR: return true
+    if g.tk[xt] == tc.TY_ARRAY: return addressable(&g, fs, c, g.pk[pi].t.a[x])
+    return false
+  if kk == ast.N_SELECTOR:
+    if g.pk[pi].skind.get(x, 0) == tc.S_PKG:
+      let o = g.pk[pi].sobj.get(x, -1)
+      return o >= 0 and g.ok[o] == tc.O_VAR
+    if g.pk[pi].skind.get(x, 0) != tc.S_FIELD: return false
+    let xt = ty(&g, fs, c, g.pk[pi].t.a[x])
+    let xu = under(&g, fs, xt)
+    if xu > 0 and g.tk[xu] == tc.TY_PTR: return true
+    # (through an embedded pointer field)
+    var path: [Int] = []
+    if x in g.pk[pi].spath:
+      for f0 in g.pk[pi].spath[x]: path.push(f0)
+    for f in path:
+      let ft = tc.obj_type(&g, fs, f)
+      if ft > 0 and g.tk[ft] == tc.TY_PTR: return true
+    return addressable(&g, fs, c, g.pk[pi].t.a[x])
+  return false
+
+fn map_index(var g: tc.Prog, fs: Fs, c: C, x: Int) -> Bool:
+  if g.pk[c.pi].t.k[x] != ast.N_INDEX: return false
+  let xt = uty(&g, fs, c, g.pk[c.pi].t.a[x])
+  return xt > 0 and g.tk[xt] == tc.TY_MAP
+
+# ---- captLocal
+
+fn is_exported(s: Str) -> Bool:
+  if s.len == 0: return false
+  let r = sc_g4.utf8_at(s, 0)[0]
+  if r < 128: return s[0] >= 'A' and s[0] <= 'Z'
+  return upper_rune(r)
+
+# unicode.IsUpper outside ASCII (Latin-1, Greek, Cyrillic and the Latin Extended blocks' capitals)
+fn upper_rune(r: Int) -> Bool:
+  if (r >= 0xC0 and r <= 0xD6) or (r >= 0xD8 and r <= 0xDE): return true
+  if r >= 0x100 and r <= 0x17F: return r % 2 == 0 and r != 0x138
+  if r >= 0x391 and r <= 0x3AB: return r != 0x3A2
+  if r >= 0x400 and r <= 0x42F: return true
+  return false
+
+fn capt_local(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  let params_only = pbool(c, "captlocal.paramsonly", true)
+  for i_d in 0..c.bodies.len:
+    let d = c.bodies[i_d]
+    let ft = g.pk[pi].t.c[d]
+    for f in items(g, pi, g.pk[pi].t.b[ft]):
+      for id in items(g, pi, g.pk[pi].t.a[f]): cl_def(g, &c, id)
+    if g.pk[pi].t.c[ft] >= 0:
+      for f in items(g, pi, g.pk[pi].t.c[ft]):
+        for id in items(g, pi, g.pk[pi].t.a[f]): cl_def(g, &c, id)
+    if g.pk[pi].t.a[d] >= 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[d]) > 0:
+      let r0 = ast.item(g.pk[pi].t, g.pk[pi].t.a[d], 0)
+      if g.pk[pi].t.a[r0] >= 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[r0]) > 0: cl_def(g, &c, ast.item(g.pk[pi].t, g.pk[pi].t.a[r0], 0))
+    if not params_only: cl_body(g, &c, g.pk[pi].t.d[d])
+
+fn cl_def(g: tc.Prog, var c: C, id: Int):
+  if is_exported(nm(g, c.pi, id)): warn(&c, g.pk[c.pi].t.pos[id], "`" + nm(g, c.pi, id) + "' should not be capitalized")
+
+# localDefWalker's body walk: := definitions and var/const declarations (their values not entered)
+fn cl_body(g: tc.Prog, var c: C, n: Int):
+  let t = g.pk[c.pi].t
+  if n <= 0: return
+  let kk = t.k[n]
+  if kk == ast.N_ASSIGN:
+    if t.f[n] != T_DEFINE: return
+    for l in items(g, c.pi, t.a[n]):
+      if t.k[l] == ast.N_IDENT and is_def(g, c.pi, l): cl_def(g, &c, l)
+    return
+  if kk == ast.N_GENDECL:
+    for sp in items(g, c.pi, t.a[n]):
+      if t.k[sp] != ast.N_VALUESPEC: return
+      for id in items(g, c.pi, t.a[sp]): cl_def(g, &c, id)
+    return
+  for ch in kids(t, n): cl_body(g, &c, ch)
+
+# whether identifier id defines its object there (types.Info.Defs)
+fn is_def(g: tc.Prog, pi: Int, id: Int) -> Bool:
+  let o = obj_of(g, pi, id)
+  if o < 0: return false
+  if nm(g, pi, id) == "_": return false
+  return g.onode[o] == id
+
+# ---- caseOrder
+
+fn case_order(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for s in stmts(g, c):
+    if g.pk[pi].t.k[s] != ast.N_TYPESWITCH: continue
+    var ifaces: [Int] = []
+    var inodes: [Int] = []
+    var stop = false
+    for cc in items(g, pi, g.pk[pi].t.c[s]):
+      if stop: break
+      for x in items(g, pi, g.pk[pi].t.a[cc]):
+        var typ = ty(&g, fs, c, x)
+        if typ <= 0 and not is_ident(g, pi, x, "nil"):
+          warn(&c, g.pk[pi].t.pos[cc], "type is not defined " + node_str(p, g, pi, x))
+          stop = true
+          break
+        if is_ident(g, pi, x, "nil"): typ = tc.B_UNIL
+        for j in 0..ifaces.len:
+          if implements(&g, fs, typ, ifaces[j]):
+            warn(&c, g.pk[pi].t.pos[cc], "case " + node_str(p, g, pi, x) + " must go before the " + node_str(p, g, pi, inodes[j]) + " case")
+            break
+        let u = under(&g, fs, typ)
+        if u > 0 and g.tk[u] == tc.TY_IFACE:
+          ifaces.push(typ)
+          inodes.push(x)
+
+# ---- codegenComment
+
+fn codegen_comment(var g: tc.Prog, var c: C, p: pkg.Pkg):
+  let root = g.pk[c.pi].roots[c.fi]
+  let cm = p.comments[c.fi]
+  let gr = deprecated.doc_group(p.srcs[c.fi], cm, g.pk[c.pi].t.pos[root])
+  if gr.len == 0: return
+  var i = gr[0]
+  while i <= gr[1]:
+    let s = p.srcs[c.fi][cm[i]..cm[i + 1]]
+    if bad_codegen(lower_ascii(s)):
+      warn(&c, cm[i], "comment should match `Code generated .* DO NOT EDIT.` regexp")
+      return
+    i += 3
+
+fn lower_ascii(s: Str) -> Str:
+  var b = bytes(s)
+  for i in 0..b.len:
+    if b[i] >= 'A' and b[i] <= 'Z': b[i] = b[i] + 32
+  return b.take_str()
+
+fn bad_codegen(s: Str) -> Bool:
+  if s.find("generated file - do not edit") >= 0 or s.find("generated code - do not edit") >= 0: return true
+  for pre in ["this file was ", "this file is ", "this code was ", "this code is "]:
+    var from = 0
+    while true:
+      let j = s.find(pre, from)
+      if j < 0: break
+      let rest = s[j + pre.len..s.len]
+      if rest.startswith("generated") or rest.startswith("auto generated") or rest.startswith("automatically generated"): return true
+      from = j + 1
+  for pre in ["code in this file was auto", "code in this file is auto"]:
+    var from = 0
+    while true:
+      let j = s.find(pre, from)
+      if j < 0: break
+      let rest = s[j + pre.len..s.len]
+      if rest.startswith(" generated") or rest.startswith("matically generated"): return true
+      from = j + 1
+  return false
+
+# ---- commentFormatting
+
+# go/parser's comment groups of file fi: [first, last] comment indexes (into the triples), in order
+fn cgroups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  while i < cm.len:
+    let gs = i
+    var n = 1
+    if cm[i + 2] > 0 and pkg.line_of(lines, cm[i + 2]) == pkg.line_of(lines, cm[i]): n = 0
+    var endl = pkg.line_of(lines, cm[i + 1])
+    var j = i + 3
+    while j < cm.len and cm[j + 2] == cm[gs + 2] and pkg.line_of(lines, cm[j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[j + 1])
+      j += 3
+    out.push(gs)
+    out.push(j - 3)
+    i = j
+  return out
+
+fn comment_formatting(var c: C, p: pkg.Pkg):
+  let cm = p.comments[c.fi]
+  let src = p.srcs[c.fi]
+  let gs = cgroups(p, c.fi)
+  var gi = 0
+  while gi < gs.len:
+    let a = gs[gi]
+    let b = gs[gi + 1]
+    gi += 2
+    # (runs of // comments; a /* comment is a group of its own and skipped)
+    var run: [Int] = []
+    var i = a
+    while i <= b:
+      if src[cm[i]..cm[i] + 2] == "/*":
+        cf_run(&c, p, run)
+        run = []
+      else: run.push(i)
+      i += 3
+    cf_run(&c, p, run)
+
+fn cf_run(var c: C, p: pkg.Pkg, run: [Int]):
+  let cm = p.comments[c.fi]
+  let src = p.srcs[c.fi]
+  let parts = ["//go:generate ", "//line /", "//nolint ", "//noinspection ", "//region", "//endregion", "//<editor-fold", "//</editor-fold>", "//export ", "///", "//+", "//#", "//-", "//!"]
+  for i in run:
+    let s = strip_cr(src[cm[i]..cm[i + 1]])
+    if s.len <= 3: continue
+    var skip = false
+    for pt in parts:
+      if s.len >= pt.len and lower_ascii(s[0..pt.len]) == lower_ascii(pt):
+        skip = true
+        break
+    if skip: continue
+    if lower_ascii(s) == "//nolint": continue
+    if key_value(s): continue
+    let r = sc_g4.utf8_at(s, 2)[0]
+    if r == 43 or r == 45 or r == 35 or r == 33: continue
+    if is_space_rune(r): continue
+    warn_fix(&c, cm[i], "put a space between `//` and comment text", cm[i], cm[i + 1], "// " + s[2..s.len])
+    return
+
+fn strip_cr(s: Str) -> Str:
+  if s.find("\r") < 0: return s
+  return s.replace("\r", "")
+
+# ^//[\w-]+:.*$
+fn key_value(s: Str) -> Bool:
+  var i = 2
+  while i < s.len and ((s[i] >= 'a' and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z') or (s[i] >= '0' and s[i] <= '9') or s[i] == '_' or s[i] == '-'): i += 1
+  return i > 2 and i < s.len and s[i] == ':'
+
+fn is_space_rune(r: Int) -> Bool:
+  if r == 9 or r == 10 or r == 11 or r == 12 or r == 13 or r == 32 or r == 0x85 or r == 0xA0: return true
+  if r == 0x1680 or (r >= 0x2000 and r <= 0x200A) or r == 0x2028 or r == 0x2029 or r == 0x202F or r == 0x205F or r == 0x3000: return true
+  return false
+
+# ---- defaultCaseOrder
+
+fn default_case_order(g: tc.Prog, var c: C):
+  let t = g.pk[c.pi].t
+  for s in stmts(g, c):
+    if t.k[s] != ast.N_SWITCH: continue
+    let cs = items(g, c.pi, t.c[s])
+    for i in 0..cs.len:
+      if t.a[cs[i]] < 0 and i != 0 and i != cs.len - 1:
+        warn(&c, t.pos[cs[i]], "consider to make `default` case as first or as last case")
+
+# ---- deprecatedComment
+
+# The doc comments go-critic's DocCommentVisitor visits: [first, last] pairs of comment indexes.
+fn doc_comments(g: tc.Prog, c: C, p: pkg.Pkg) -> [Int]:
+  let t = g.pk[c.pi].t
+  let root = g.pk[c.pi].roots[c.fi]
+  var out: [Int] = []
+  for d in ast.items(t, t.c[root]):
+    add_doc(p, c.fi, t.pos[d], &out)
+    if t.k[d] != ast.N_GENDECL: continue
+    let paren = t.s[d] == 1
+    for sp in ast.items(t, t.a[d]):
+      if paren: add_doc(p, c.fi, t.pos[sp], &out)
+      if t.k[sp] == ast.N_TYPESPEC:
+        for x in sub(g, c.pi, t.c[sp]):
+          if t.k[x] == ast.N_STRUCTTYPE or t.k[x] == ast.N_IFACETYPE:
+            for f in ast.items(t, t.a[x]): add_doc(p, c.fi, t.pos[f], &out)
+  return out
+
+fn add_doc(p: pkg.Pkg, fi: Int, pos: Int, var out: [Int]):
+  let gr = deprecated.doc_group(p.srcs[fi], p.comments[fi], pos)
+  if gr.len == 0: return
+  out.push(gr[0])
+  out.push(gr[1])
+
+fn deprecated_comment(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let cm = p.comments[c.fi]
+  let src = p.srcs[c.fi]
+  let docs = doc_comments(g, c, p)
+  let pats = ["this type is deprecated", "this function is deprecated", "[[deprecated]]", "note: deprecated", "deprecated in", "deprecated. use", "deprecated! use", "deprecated use"]
+  let typos = ["Dprecated: ", "Derecated: ", "Depecated: ", "Depekated: ", "Deprcated: ", "Depreated: ", "Deprected: ", "Deprecaed: ", "Deprecatd: ", "Deprecate: ", "Derpecate: ", "Derpecated: ", "Depreacted: "]
+  var di = 0
+  while di < docs.len:
+    let a = docs[di]
+    let b = docs[di + 1]
+    di += 2
+    var prev = ""
+    var i = a
+    while i <= b:
+      let ctext = strip_cr(src[cm[i]..cm[i + 1]])
+      let pos = cm[i]
+      i += 3
+      if ctext.startswith("/*"): continue
+      var raw = ctext
+      if raw.startswith("//"): raw = raw[2..raw.len]
+      let l = raw.strip()
+      if raw.len < 12:
+        prev = l
+        continue
+      let up = upper_ascii(l)
+      if up.startswith("DEPRECATED: ") and not l.startswith("Deprecated: "):
+        warn(&c, pos, "use `Deprecated: ` (note the casing) instead of `" + l[0..12] + "`")
+        break
+      if l.startswith("Deprecated, "):
+        warn(&c, pos, "use `:` instead of `,` in `Deprecated, `")
+        break
+      var hit = false
+      for pat in pats:
+        if l.len >= pat.len and lower_ascii(l[0..pat.len]) == pat:
+          hit = true
+          break
+      if hit:
+        warn(&c, pos, "the proper format is `Deprecated: <text>`")
+        break
+      var typo = false
+      for pt in typos:
+        if up.startswith(upper_ascii(pt)):
+          typo = true
+          break
+      if typo:
+        warn(&c, pos, "typo in `" + l.split(":")[0] + "`; should be `Deprecated`")
+        break
+      if l.startswith("Deprecated: ") and prev != "":
+        warn(&c, pos, "`Deprecated: ` notices should be in a dedicated paragraph, separated from the rest")
+        break
+      prev = l
+
+fn upper_ascii(s: Str) -> Str:
+  var b = bytes(s)
+  for i in 0..b.len:
+    if b[i] >= 'a' and b[i] <= 'z': b[i] = b[i] - 32
+  return b.take_str()
+
+# ---- dupBranchBody
+
+fn dup_branch_body(g: tc.Prog, var c: C):
+  let t = g.pk[c.pi].t
+  for s in stmts(g, c):
+    if t.k[s] != ast.N_IF: continue
+    let e = t.d[s]
+    if e > 0 and t.k[e] == ast.N_BLOCK and aeq(g, c.pi, t.c[s], e): warn(&c, t.pos[s], "both branches in if statement have same body")
+
+# ---- dupCase
+
+fn stmt_str(p: pkg.Pkg, g: tc.Prog, pi: Int, s: Int) -> Str:
+  let t = g.pk[pi].t
+  let kk = t.k[s]
+  if kk == ast.N_EXPRSTMT: return node_str(p, g, pi, t.a[s])
+  if kk == ast.N_SEND: return node_str(p, g, pi, t.a[s]) + " <- " + node_str(p, g, pi, t.b[s])
+  if kk == ast.N_ASSIGN:
+    var l = ""
+    let ls = items(g, pi, t.a[s])
+    for i in 0..ls.len:
+      if i > 0: l += ", "
+      l += node_str(p, g, pi, ls[i])
+    var r = ""
+    let rs = items(g, pi, t.b[s])
+    for i in 0..rs.len:
+      if i > 0: r += ", "
+      r += node_str(p, g, pi, rs[i])
+    return l + " " + scan.tok_str(t.f[s]) + " " + r
+  if kk == ast.N_DEFER: return "defer " + node_str(p, g, pi, t.a[s])
+  return text(p, g, pi, s)
+
+fn dup_case(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for s in stmts(g, c):
+    if t.k[s] == ast.N_SWITCH:
+      var seen: [Int] = []
+      for cc in items(g, pi, t.c[s]):
+        for x in items(g, pi, t.a[cc]):
+          if set_has(g, pi, seen, x): warn(&c, t.pos[x], "'case " + node_str(p, g, pi, x) + "' is duplicated")
+          else: seen.push(x)
+    elif t.k[s] == ast.N_SELECT:
+      var seen: [Int] = []
+      for cc in items(g, pi, t.a[s]):
+        let x = t.a[cc]
+        if x <= 0: continue
+        if set_has(g, pi, seen, x): warn(&c, t.pos[x], "'case " + stmt_str(p, g, pi, x) + "' is duplicated")
+        else: seen.push(x)
+
+fn set_has(g: tc.Prog, pi: Int, seen: [Int], x: Int) -> Bool:
+  for y in seen:
+    if aeq(g, pi, y, x): return true
+  return false
+
+# ---- dupSubExpr
+
+fn dup_sub_expr(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for e in exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_BINARY: continue
+    let op = g.pk[pi].t.f[e]
+    let float_op = op == T_EQL or op == T_NEQ or op == T_LEQ or op == T_GEQ or op == T_QUO or op == T_SUB
+    if not (float_op or op == T_LOR or op == T_LAND or op == T_OR or op == T_AND or op == T_XOR or op == T_LSS or op == T_GTR or op == T_ANDNOT or op == T_REM): continue
+    if float_op:
+      let xt = ty(&g, fs, c, g.pk[pi].t.a[e])
+      if xt == tc.B_FLOAT32 or xt == tc.B_FLOAT64 or xt == tc.B_UFLOAT: continue
+    if side_free(g, pi, e) and aeq(g, pi, g.pk[pi].t.a[e], g.pk[pi].t.b[e]):
+      warn(&c, g.pk[pi].t.pos[e], "suspicious identical LHS and RHS for `" + scan.tok_str(op) + "` operator")
+
+# ---- elseif
+
+fn elseif(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let skip_balanced = pbool(c, "elseif.skipbalanced", true)
+  for s in stmts(g, c):
+    if t.k[s] != ast.N_IF: continue
+    let e = t.d[s]
+    if e <= 0 or t.k[e] != ast.N_BLOCK: continue
+    let es = items(g, pi, t.a[e])
+    if es.len != 1 or t.k[es[0]] != ast.N_IF: continue
+    let inner = es[0]
+    let bs = items(g, pi, t.a[t.c[s]])
+    let balanced = bs.len == 1 and t.k[bs[0]] == ast.N_IF
+    if balanced and skip_balanced: continue
+    if t.d[inner] > 0 or t.a[inner] > 0: continue
+    warn(&c, t.pos[e], "can replace 'else {{if cond {{}}}}' with 'else if cond {{}}'")
+
+# ---- exitAfterDefer
+
+type Ead:
+  defer_stmt: Int
+  stop: Bool
+
+fn exit_after_defer(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let t = g.pk[c.pi].t
+  for i_d in 0..c.bodies.len:
+    let d = c.bodies[i_d]
+    var st = Ead(-1, false)
+    ead_walk(g, &c, p, t.d[d], -1, false, &st)
+
+fn ead_walk(g: tc.Prog, var c: C, p: pkg.Pkg, n: Int, parent: Int, is_else: Bool, var st: Ead):
+  let t = g.pk[c.pi].t
+  if st.stop: return
+  # (pre: an Else branch after a defer, and function literals, aren't entered)
+  if st.defer_stmt > 0 and is_else: return
+  if t.k[n] == ast.N_FUNCLIT: return
+  for ch in kids(t, n):
+    ead_walk(g, &c, p, ch, n, t.k[n] == ast.N_IF and ch == t.d[n], &st)
+    if st.stop: return
+  # (post)
+  if t.k[n] == ast.N_DEFER:
+    st.defer_stmt = n
+  elif t.k[n] == ast.N_CALL:
+    if parent > 0 and t.k[parent] == ast.N_DEFER: return
+    if st.defer_stmt > 0:
+      let q = qualified_name(g, c.pi, t.a[n])
+      if q == "log.Fatal" or q == "log.Fatalf" or q == "log.Fatalln" or q == "os.Exit":
+        let ds = st.defer_stmt
+        let call = t.a[ds]
+        var s = ""
+        if t.k[t.a[call]] == ast.N_FUNCLIT: s = "defer " + format.expr(t, t.a[t.a[call]]) + "{{...}}(...)"
+        else: s = "defer " + node_str(p, g, c.pi, call)
+        warn(&c, t.pos[n], node_str(p, g, c.pi, t.a[n]) + " will exit, and `" + s + "` will not run")
+        st.stop = true
+
+# ---- flagName
+
+fn flag_name(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for e in exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_CALL: continue
+    let f = g.pk[pi].t.a[e]
+    if g.pk[pi].t.k[f] != ast.N_SELECTOR: continue
+    if pkg_path_of(g, pi, g.pk[pi].t.a[f]) != "flag": continue
+    let sym = nm(g, pi, g.pk[pi].t.b[f])
+    let as = items(g, pi, g.pk[pi].t.b[e])
+    var arg = -1
+    if sym in ["Bool", "Duration", "Float64", "String", "Int", "Int64", "Uint", "Uint64"]:
+      if as.len > 0: arg = as[0]
+    elif sym in ["BoolVar", "DurationVar", "Float64Var", "StringVar", "IntVar", "Int64Var", "UintVar", "Uint64Var"]:
+      if as.len > 1: arg = as[1]
+    if arg < 0: continue
+    let cv = cval(&g, fs, c, arg)
+    if cv.k != 2: continue
+    let name = cv.s
+    if name == "": warn(&c, g.pk[pi].t.pos[e], "empty flag name")
+    elif name.startswith("-"): warn(&c, g.pk[pi].t.pos[e], "flag name " + sc_g4.go_quote(name) + " should not start with a hyphen")
+    elif name.find("=") >= 0: warn(&c, g.pk[pi].t.pos[e], "flag name " + sc_g4.go_quote(name) + " should not contain '='")
+    elif name.find(" ") >= 0: warn(&c, g.pk[pi].t.pos[e], "flag name " + sc_g4.go_quote(name) + " contains whitespace")
+
+# ---- ifElseChain
+
+fn if_else_chain(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let min = pint(c, "ifelsechain.minthreshold", 2)
+  for i_d in 0..c.bodies.len:
+    let d = c.bodies[i_d]
+    var visited: {Int: Bool} = {}
+    for s in sub(g, pi, t.d[d]):
+      if t.k[s] != ast.N_IF or s in visited: continue
+      var cur = s
+      var count = 0
+      while true:
+        if t.a[cur] > 0:
+          count = 0
+          break
+        let e = t.d[cur]
+        if e > 0 and t.k[e] == ast.N_IF:
+          cur = e
+          count += 1
+          visited[e] = true
+        elif e > 0 and t.k[e] == ast.N_BLOCK:
+          count += 1
+          break
+        else: break
+      if count >= min: warn(&c, t.pos[s], "rewrite if-else to switch statement")
+
+# ---- mapKey
+
+fn map_key(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for e in exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_COMPOSITE: continue
+    let elts = items(g, pi, g.pk[pi].t.b[e])
+    if elts.len < 2: continue
+    let u = uty(&g, fs, c, e)
+    if u <= 0 or g.tk[u] != tc.TY_MAP: continue
+    let ku = under(&g, fs, g.ta[u])
+    if ku != tc.B_STRING and ku != tc.B_USTRING: continue
+    # whitespace
+    var ws = -1
+    var give_up = false
+    for el in elts:
+      if g.pk[pi].t.k[el] != ast.N_KEYVALUE: continue
+      let key = g.pk[pi].t.a[el]
+      if g.pk[pi].t.k[key] != ast.N_BASICLIT: continue
+      let v = nm(g, pi, key)
+      if v.len < 3: continue
+      let s = v[1..v.len - 1]
+      if s.find(" ") < 0: continue
+      if ws >= 0:
+        give_up = true
+        break
+      if s == " ":
+        give_up = true
+        break
+      let bad = (s.startswith(" ") and not s.startswith("  ")) or (s.endswith(" ") and not s.endswith("  "))
+      if not bad:
+        give_up = true
+        break
+      ws = key
+    if ws >= 0 and not give_up: warn(&c, g.pk[pi].t.pos[ws], "suspicious whitespace in " + nm(g, pi, ws) + " key")
+    # duplicates
+    var seen: [Int] = []
+    for el in elts:
+      if g.pk[pi].t.k[el] != ast.N_KEYVALUE: continue
+      let key = g.pk[pi].t.a[el]
+      if g.pk[pi].t.k[key] == ast.N_BASICLIT: continue
+      if not side_free(g, pi, key): continue
+      if set_has(g, pi, seen, key): warn(&c, g.pk[pi].t.pos[key], "suspicious duplicate " + node_str(p, g, pi, key) + " key")
+      else: seen.push(key)
+
+# ---- newDeref
+
+fn new_deref(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for e in exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_STAR: continue
+    let call = g.pk[pi].t.a[e]
+    if g.pk[pi].t.k[call] != ast.N_CALL or not is_ident(g, pi, g.pk[pi].t.a[call], "new"): continue
+    let as = items(g, pi, g.pk[pi].t.b[call])
+    if as.len == 0: continue
+    var typ = ty(&g, fs, c, as[0])
+    if typ <= 0: typ = tc.type_expr(&g, fs, pi, c.fi, as[0])
+    if typ <= 0 or g.tk[typ] == tc.TY_TPARAM: continue
+    let zv = zero_value(&g, fs, p, pi, unparen(g, pi, as[0]), typ)
+    if zv == "": continue
+    warn(&c, g.pk[pi].t.pos[e], "replace `" + node_str(p, g, pi, e) + "` with `" + zv + "`")
+
+# lintutil.ZeroValueOf, printed
+fn zero_value(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, te: Int, typ: Int) -> Str:
+  let u = under(&g, fs, typ)
+  if u <= 0: return ""
+  let tk = g.tk[u]
+  let ts = callee_str(p, g, pi, te)
+  if tk == tc.TY_BASIC:
+    var zv = ""
+    if (u >= tc.B_INT and u <= tc.B_UINTPTR) or u == tc.B_UINT_ or u == tc.B_URUNE: zv = "0"
+    elif u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_UFLOAT: zv = "0.0"
+    elif u == tc.B_STRING or u == tc.B_USTRING: zv = "\"\""
+    elif u == tc.B_BOOL or u == tc.B_UBOOL: zv = "false"
+    else: return ""
+    if typ == tc.B_BOOL or typ == tc.B_INT or typ == tc.B_FLOAT64 or typ == tc.B_STRING: return zv
+    return ts + "(" + zv + ")"
+  if tk == tc.TY_SLICE or tk == tc.TY_MAP or tk == tc.TY_PTR or tk == tc.TY_IFACE: return ts + "(nil)"
+  if tk == tc.TY_ARRAY or tk == tc.TY_STRUCT: return node_str(p, g, pi, te) + "{{}}"
+  return ""
+
+# an expression printed as a call's function (go/printer's HighestPrec: *T and func types parenthesized)
+fn callee_str(p: pkg.Pkg, g: tc.Prog, pi: Int, f: Int) -> Str:
+  let t = g.pk[pi].t
+  if t.k[f] == ast.N_STAR or t.k[f] == ast.N_FUNCTYPE or (t.k[f] == ast.N_CHANTYPE and t.f[f] == 2): return "(" + node_str(p, g, pi, f) + ")"
+  return node_str(p, g, pi, f)
+
+# ---- singleCaseSwitch
+
+fn single_case_switch(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for s in stmts(g, c):
+    if t.k[s] != ast.N_SWITCH and t.k[s] != ast.N_TYPESWITCH: continue
+    let cs = items(g, pi, t.c[s])
+    if cs.len != 1: continue
+    let cc = cs[0]
+    if has_break(t, cc): continue
+    if t.a[cc] < 0: warn(&c, t.pos[s], "found switch with default case only")
+    elif ast.count(t, t.a[cc]) == 1: warn(&c, t.pos[s], "should rewrite switch statement to if statement")
+
+fn has_break(t: ast.Ast, n: Int) -> Bool:
+  let kk = t.k[n]
+  if kk == ast.N_BRANCH and t.f[n] == K_BREAK: return true
+  if kk == ast.N_FOR or kk == ast.N_RANGE or kk == ast.N_SELECT or kk == ast.N_SWITCH: return false
+  for ch in kids(t, n):
+    if has_break(t, ch): return true
+  return false
+
+# ---- sloppyTypeAssert
+
+fn sloppy_type_assert(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  var comma_ok: {Int: Bool} = {}
+  let root = g.pk[pi].roots[c.fi]
+  for n in sub(g, pi, root):
+    let kk = g.pk[pi].t.k[n]
+    if kk == ast.N_ASSIGN or kk == ast.N_VALUESPEC:
+      let l = g.pk[pi].t.a[n]
+      let r = g.pk[pi].t.b[n] if kk == ast.N_ASSIGN else g.pk[pi].t.c[n]
+      if ast.count(g.pk[pi].t, l) == 2 and ast.count(g.pk[pi].t, r) == 1: comma_ok[unparen(g, pi, ast.item(g.pk[pi].t, r, 0))] = true
+  for e in exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_TYPEASSERT or g.pk[pi].t.b[e] <= 0: continue
+    if e in comma_ok: continue
+    let to = ty(&g, fs, c, e)
+    let from = ty(&g, fs, c, g.pk[pi].t.a[e])
+    if to > 0 and from > 0 and identical(&g, fs, to, from): warn(&c, g.pk[pi].t.pos[e], "type assertion from/to types are identical")
+
+# ---- typeSwitchVar
+
+fn ident_of(g: tc.Prog, pi: Int, x: Int) -> Int:
+  let kk = k(g, pi, x)
+  if kk == ast.N_IDENT: return x
+  if kk == ast.N_SELECTOR: return g.pk[pi].t.b[x]
+  if kk == ast.N_TYPEASSERT or kk == ast.N_STAR or kk == ast.N_SLICE: return ident_of(g, pi, g.pk[pi].t.a[x])
+  if kk == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[x]) == 1: return ident_of(g, pi, g.pk[pi].t.a[x])
+  return -1
+
+fn type_switch_var(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for s in stmts(g, c):
+    if t.k[s] != ast.N_TYPESWITCH: continue
+    let guard = t.b[s]
+    if t.k[guard] == ast.N_ASSIGN: continue
+    let ta = t.a[guard]
+    if t.k[ta] != ast.N_TYPEASSERT: continue
+    let x = t.a[ta]
+    let id = ident_of(g, pi, x)
+    if id < 0: continue
+    let obj = obj_of(g, pi, id)
+    if obj < 0: continue
+    var count = 0
+    for cc in items(g, pi, t.c[s]):
+      let ts = items(g, pi, t.a[cc])
+      if ts.len != 1: continue
+      for st in items(g, pi, t.b[cc]):
+        var found = -1
+        for n in sub(g, pi, st):
+          if t.k[n] == ast.N_TYPEASSERT and t.b[n] > 0 and aeq(g, pi, t.a[n], x) and aeq(g, pi, t.b[n], ts[0]):
+            found = n
+            break
+        if found < 0: continue
+        let fid = ident_of(g, pi, found)
+        if fid >= 0 and obj_of(g, pi, fid) == obj:
+          count += 1
+          break
+    if count > 0:
+      var w = "case"
+      if count > 1: w = "cases"
+      warn(&c, t.pos[s], "{count} " + w + " can benefit from type switch with assignment")
+
+# ---- underef
+
+fn underef(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let skip_recv = pbool(c, "underef.skiprecvderef", true)
+  for e in exprs(g, c):
+    let kk = g.pk[pi].t.k[e]
+    if kk == ast.N_SELECTOR:
+      let par = g.pk[pi].t.a[e]
+      if skip_recv and ptr_recv_method(&g, fs, pi, e): continue
+      if g.pk[pi].t.k[par] != ast.N_PAREN: continue
+      let star = g.pk[pi].t.a[par]
+      if g.pk[pi].t.k[star] != ast.N_STAR: continue
+      if check_star(&g, fs, c, star):
+        warn(&c, g.pk[pi].t.pos[e], "could simplify " + node_str(p, g, pi, e) + " to " + underef_str(p, g, pi, star) + "." + nm(g, pi, g.pk[pi].t.b[e]))
+    elif kk == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[e]) == 1:
+      let par = g.pk[pi].t.a[e]
+      if g.pk[pi].t.k[par] != ast.N_PAREN: continue
+      let star = g.pk[pi].t.a[par]
+      if g.pk[pi].t.k[star] != ast.N_STAR: continue
+      if not check_star(&g, fs, c, star): continue
+      let xt = ty(&g, fs, c, g.pk[pi].t.a[star])
+      if xt > 0 and g.tk[xt] == tc.TY_PTR and g.ta[xt] > 0 and g.tk[g.ta[xt]] == tc.TY_ARRAY:
+        warn(&c, g.pk[pi].t.pos[e], "could simplify " + node_str(p, g, pi, e) + " to " + underef_str(p, g, pi, star) + "[" + node_str(p, g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[e], 0)) + "]")
+
+fn underef_str(p: pkg.Pkg, g: tc.Prog, pi: Int, star: Int) -> Str:
+  let x = g.pk[pi].t.a[star]
+  if g.pk[pi].t.k[x] == ast.N_STAR: return "(" + node_str(p, g, pi, x) + ")"
+  return node_str(p, g, pi, x)
+
+fn ptr_recv_method(var g: tc.Prog, fs: Fs, pi: Int, sel: Int) -> Bool:
+  let o = obj_of(g, pi, sel)
+  if o < 0 or g.ok[o] != tc.O_FUNC: return false
+  let opi = g.opkg[o]
+  if opi < 0: return false
+  let d = g.odecl[o]
+  if d < 0 or g.pk[opi].t.k[d] != ast.N_FUNCDECL: return false
+  let recv = g.pk[opi].t.a[d]
+  if recv < 0 or ast.count(g.pk[opi].t, recv) == 0: return false
+  let rt = g.pk[opi].t.b[ast.item(g.pk[opi].t, recv, 0)]
+  return g.pk[opi].t.k[unparen(g, opi, rt)] == ast.N_STAR
+
+fn check_star(var g: tc.Prog, fs: Fs, c: C, star: Int) -> Bool:
+  let u = uty(&g, fs, c, g.pk[c.pi].t.a[star])
+  if u <= 0 or g.tk[u] != tc.TY_PTR: return false
+  let eu = under(&g, fs, g.ta[u])
+  if eu > 0 and (g.tk[eu] == tc.TY_PTR or g.tk[eu] == tc.TY_IFACE): return false
+  return true
+
+# ---- unlambda
+
+fn is_builtin_name(s: Str) -> Bool:
+  return s in ["any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "true", "false", "iota", "nil", "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "min", "max", "new", "panic", "print", "println", "real", "recover"]
+
+fn unlambda(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for e in exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_FUNCLIT: continue
+    let body = items(g, pi, g.pk[pi].t.a[g.pk[pi].t.b[e]])
+    if body.len != 1 or g.pk[pi].t.k[body[0]] != ast.N_RETURN: continue
+    let rs = items(g, pi, g.pk[pi].t.a[body[0]])
+    if rs.len != 1 or g.pk[pi].t.k[rs[0]] != ast.N_CALL: continue
+    let res = rs[0]
+    let callable = qualified_name(g, pi, g.pk[pi].t.a[res])
+    if callable == "" or is_builtin_name(callable): continue
+    var has_vars = false
+    for x in sub(g, pi, g.pk[pi].t.a[res]):
+      if g.pk[pi].t.k[x] != ast.N_IDENT: continue
+      let o = obj_of(g, pi, x)
+      if o < 0 or g.ok[o] != tc.O_VAR: continue
+      let ot = tc.obj_type(&g, fs, o)
+      let u = under(&g, fs, ot)
+      if not (u > 0 and g.tk[u] == tc.TY_STRUCT):
+        has_vars = true
+        break
+    if has_vars: continue
+    let ft = ty(&g, fs, c, e)
+    let rt = ty(&g, fs, c, g.pk[pi].t.a[res])
+    if ft <= 0 or rt <= 0 or not identical(&g, fs, ft, rt): continue
+    let as = items(g, pi, g.pk[pi].t.b[res])
+    var n = 0
+    var ok = true
+    for f in items(g, pi, g.pk[pi].t.b[g.pk[pi].t.a[e]]):
+      if g.pk[pi].t.k[g.pk[pi].t.b[f]] == ast.N_ELLIPSIS:
+        if g.pk[pi].t.f[res] != 1:
+          ok = false
+          break
+        n += 1
+        continue
+      for id in items(g, pi, g.pk[pi].t.a[f]):
+        if n >= as.len or not aeq(g, pi, id, as[n]):
+          ok = false
+          break
+        n += 1
+      if not ok: break
+    if not ok: continue
+    if len_args(g.pk[pi].t, as) == n: warn(&c, g.pk[pi].t.pos[e], "replace `" + node_str(p, g, pi, e) + "` with `" + callable + "`")
+
+fn len_args(t: ast.Ast, as: [Int]) -> Int:
+  var n = as.len
+  for a in as:
+    if t.k[a] != ast.N_CALL: continue
+    n -= 1
+    n += len_args(t, ast.items(t, t.b[a]))
+  return n

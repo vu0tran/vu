@@ -1,0 +1,331 @@
+# What gocritic's checkers (gc_a.vu, gc_b.vu: go-critic v0.15.0's Go checkers; gc_r.vu: its embedded
+# ruleguard rules) share: the context of one file, warnings, and go-critic's helpers (astequal,
+# typep.SideEffectFree, ruleguard's isPure, qualifiedName, node text as go/printer prints it).
+
+import ast
+import tc
+import pkg
+import format
+import vet
+import gofmt
+import sc_g3
+import sc_g4
+from scan import T_ARROW, T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING
+
+# a warning: its position (byte offset in the file), text, and quick fix (a replacement of from..to;
+# from -1 for none)
+type W:
+  pos: Int
+  msg: Str
+  from: Int = -1
+  to: Int = -1
+  repl: Str = ""
+
+type C:
+  pi: Int
+  fi: Int
+  gover: Int            # the Go version's minor number (go1.22 -> 22)
+  params: {Str: Str}    # "checker.param" (lowercase) -> its value as written
+  ws: [W]
+  nodes: [Int]          # the file's nodes in preorder (ast.Inspect's order)
+  bodies: [Int]         # its function declarations with a body (N_FUNCDECL), in order
+  test: Bool            # a _test.go file
+
+fn warn(var c: C, pos: Int, msg: Str):
+  c.ws.push(W(pos, msg + ""))
+
+fn warn_fix(var c: C, pos: Int, msg: Str, from: Int, to: Int, repl: Str):
+  c.ws.push(W(pos, msg + "", from, to, repl + ""))
+
+fn pint(c: C, key: Str, dflt: Int) -> Int:
+  if not (key in c.params): return dflt
+  return int(c.params[key]) else dflt
+
+fn pbool(c: C, key: Str, dflt: Bool) -> Bool:
+  if not (key in c.params): return dflt
+  let v = c.params[key]
+  if v in ["true", "True", "TRUE", "1", "t", "T"]: return true
+  if v in ["false", "False", "FALSE", "0", "f", "F"]: return false
+  return dflt
+
+# ---- the tree
+
+fn k(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn nm(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn is_ident(g: tc.Prog, pi: Int, n: Int, name: Str) -> Bool:
+  return n > 0 and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.names[g.pk[pi].t.s[n]] == name
+
+fn items(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+fn unparen(g: tc.Prog, pi: Int, n: Int) -> Int:
+  var x = n
+  while x > 0 and g.pk[pi].t.k[x] == ast.N_PAREN: x = g.pk[pi].t.a[x]
+  return x
+
+fn is_stmt(kk: Int) -> Bool:
+  return kk >= ast.N_DECLSTMT and kk <= ast.N_RANGE
+
+fn is_expr(kk: Int) -> Bool:
+  return (kk >= ast.N_FUNCTYPE and kk <= ast.N_ELLIPSIS) or (kk >= ast.N_IDENT and kk <= ast.N_BAD)
+
+# the source text of node n (as ruleguard's nodeText: the file's bytes from n's start to its end)
+fn text(p: pkg.Pkg, g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  return p.srcs[t.file[n]][t.pos[n]..t.end[n]]
+
+# The node printed as go/printer prints it alone (astfmt's %s): on one line when it's on one line in
+# the source; else the snippet is formatted by gofmt's printer in place (its line breaks kept).
+fn node_str(p: pkg.Pkg, g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let src = p.srcs[t.file[n]]
+  var multi = false
+  for i in t.pos[n]..t.end[n]:
+    if src[i] == '\n':
+      multi = true
+      break
+  if not multi:
+    var lit = false
+    for x in sub(g, pi, n):
+      if t.k[x] == ast.N_FUNCLIT:
+        lit = true
+        break
+    if not lit: return format.expr(t, n)
+  let snip = src[t.pos[n]..t.end[n]]
+  var err = ""
+  let pre = "package p\n\nvar _ = "
+  let out = gofmt.format(pre + snip + "\n", false, [], &err)
+  if err.len > 0 or not out.startswith(pre): return format.expr(t, n)
+  var s = out[pre.len..out.len]
+  while s.endswith("\n"): s = s[0..s.len - 1]
+  return s
+
+# qualifiedName: "f" for an identifier, "pkg.f" for a selector of an identifier, else ""
+fn qualified_name(g: tc.Prog, pi: Int, x: Int) -> Str:
+  let kk = k(g, pi, x)
+  if kk == ast.N_IDENT: return nm(g, pi, x)
+  if kk == ast.N_SELECTOR:
+    let a = g.pk[pi].t.a[x]
+    if k(g, pi, a) != ast.N_IDENT: return ""
+    return nm(g, pi, a) + "." + nm(g, pi, g.pk[pi].t.b[x])
+  return ""
+
+fn obj_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n > 0 and g.pk[pi].t.k[n] == ast.N_SELECTOR: return g.pk[pi].sobj.get(n, -1)
+  if n <= 0 or n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+# The import path of the package an identifier names ("" if it isn't a package name).
+fn pkg_path_of(g: tc.Prog, pi: Int, n: Int) -> Str:
+  if k(g, pi, n) != ast.N_IDENT: return ""
+  let o = obj_of(g, pi, n)
+  if o < 0 or g.ok[o] != tc.O_PKGNAME or g.oaux[o] < 0: return ""
+  var path = g.pk[g.oaux[o]].path + ""
+  let sp = path.find(" [")
+  if sp > 0: path = path[0..sp]
+  return path
+
+# Whether n is path.name as gogrep's pkg symbol matches it (a selector whose X is the package
+# imported as path, by its object).
+fn is_sym(g: tc.Prog, pi: Int, n: Int, path: Str, name: Str) -> Bool:
+  if k(g, pi, n) != ast.N_SELECTOR: return false
+  if nm(g, pi, g.pk[pi].t.b[n]) != name: return false
+  return pkg_path_of(g, pi, g.pk[pi].t.a[n]) == path
+
+# A call of path.name (gogrep: the function a package symbol, no `...`), with nargs arguments
+# (-1: any number).
+fn is_call_of(g: tc.Prog, pi: Int, n: Int, path: Str, name: Str, nargs: Int) -> Bool:
+  if k(g, pi, n) != ast.N_CALL or g.pk[pi].t.f[n] == 1: return false
+  if nargs >= 0 and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) != nargs: return false
+  return is_sym(g, pi, g.pk[pi].t.a[n], path, name)
+
+fn cargs(g: tc.Prog, pi: Int, call: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+
+# ---- types
+
+fn ty(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Int:
+  if n <= 0: return 0
+  return tc.expr(&g, fs, c.pi, g.pk[c.pi].t.file[n], n, 0)
+
+fn under(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  return tc.under(&g, fs, t)
+
+fn tstr(var g: tc.Prog, fs: Fs, t: Int) -> Str:
+  return tc.type_str(&g, fs, t, "")
+
+fn identical(var g: tc.Prog, fs: Fs, a: Int, b: Int) -> Bool:
+  return sc_g4.identical(&g, fs, a, b, 0)
+
+# types.Implements(t, the interface type iface)
+fn implements(var g: tc.Prog, fs: Fs, t: Int, iface: Int) -> Bool:
+  let u = under(&g, fs, iface)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return false
+  return sc_g3.implements(&g, fs, t, u)
+
+# The named type path.name (0 if it can't be loaded)
+fn named(var g: tc.Prog, fs: Fs, path: Str, name: Str) -> Int:
+  let pi = tc.load_pkg(&g, fs, path, true)
+  if pi < 0: return 0
+  let o = tc.scope_get(&g, fs, pi, name)
+  if o < 0: return 0
+  return tc.obj_type(&g, fs, o)
+
+fn is_named(var g: tc.Prog, fs: Fs, t: Int, path: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  if g.oname[o] != name: return false
+  let opi = g.opkg[o]
+  if opi < 0: return path == ""
+  var p = g.pk[opi].path + ""
+  let sp = p.find(" [")
+  if sp > 0: p = p[0..sp]
+  return p == path
+
+fn is_basic(var g: tc.Prog, fs: Fs, t: Int, b: Int) -> Bool:
+  return t == b
+
+fn is_float_t(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return t == tc.B_FLOAT32 or t == tc.B_FLOAT64 or t == tc.B_UFLOAT
+
+# The constant value of n, as types.TypeAndValue.Value (k 0: not a constant).
+fn cval(var g: tc.Prog, fs: Fs, c: C, n: Int) -> tc.Cv:
+  if not tc.is_const(&g, fs, c.pi, n): return tc.cv_none()
+  return tc.const_val(&g, fs, c.pi, g.pk[c.pi].t.file[n], n, -1, 0)
+
+fn is_const(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  return tc.is_const(&g, fs, c.pi, n)
+
+# whether x is a type expression (typep.IsTypeExpr)
+fn is_type_expr(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  let kk = k(g, pi, x)
+  if kk == ast.N_STAR or kk == ast.N_PAREN: return is_type_expr(g, pi, g.pk[pi].t.a[x])
+  if kk == ast.N_SELECTOR: return is_type_expr(g, pi, g.pk[pi].t.b[x])
+  if kk == ast.N_IDENT:
+    let o = obj_of(g, pi, x)
+    return o >= 0 and g.ok[o] == tc.O_TYPE
+  return kk == ast.N_FUNCTYPE or kk == ast.N_STRUCTTYPE or kk == ast.N_IFACETYPE or kk == ast.N_ARRAYTYPE or kk == ast.N_MAPTYPE or kk == ast.N_CHANTYPE
+
+# typep.SideEffectFree (soft: indexing and dereferencing allowed)
+fn side_free(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  if x <= 0: return true
+  let t = g.pk[pi].t
+  let kk = t.k[x]
+  if kk == ast.N_STAR or kk == ast.N_PAREN or kk == ast.N_SELECTOR or kk == ast.N_TYPEASSERT: return side_free(g, pi, t.a[x])
+  if kk == ast.N_BINARY: return side_free(g, pi, t.a[x]) and side_free(g, pi, t.b[x])
+  if kk == ast.N_UNARY: return t.f[x] != T_ARROW and side_free(g, pi, t.a[x])
+  if kk == ast.N_BASICLIT or kk == ast.N_IDENT: return true
+  if kk == ast.N_SLICE: return side_free(g, pi, t.a[x]) and side_free(g, pi, t.b[x]) and side_free(g, pi, t.c[x]) and side_free(g, pi, t.d[x])
+  if kk == ast.N_INDEX:
+    if not side_free(g, pi, t.a[x]): return false
+    # (an IndexListExpr isn't in the list)
+    if ast.count(t, t.b[x]) != 1: return false
+    return side_free(g, pi, ast.item(t, t.b[x], 0))
+  if kk == ast.N_COMPOSITE:
+    for e in ast.items(t, t.b[x]):
+      if not side_free(g, pi, e): return false
+    return true
+  if kk == ast.N_CALL:
+    if not is_type_expr(g, pi, t.a[x]): return false
+    for e in ast.items(t, t.b[x]):
+      if not side_free(g, pi, e): return false
+    return true
+  return false
+
+# ruleguard's isPure
+fn pure(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  if x <= 0: return false
+  let t = g.pk[pi].t
+  let kk = t.k[x]
+  if kk == ast.N_STAR or kk == ast.N_PAREN or kk == ast.N_SELECTOR: return pure(g, pi, t.a[x])
+  if kk == ast.N_BINARY: return pure(g, pi, t.a[x]) and pure(g, pi, t.b[x])
+  if kk == ast.N_UNARY: return t.f[x] != T_ARROW and pure(g, pi, t.a[x])
+  if kk == ast.N_BASICLIT or kk == ast.N_IDENT or kk == ast.N_FUNCLIT: return true
+  if kk == ast.N_INDEX:
+    if not pure(g, pi, t.a[x]): return false
+    if ast.count(t, t.b[x]) != 1: return false
+    return pure(g, pi, ast.item(t, t.b[x], 0))
+  if kk == ast.N_COMPOSITE:
+    for e in ast.items(t, t.b[x]):
+      if not pure(g, pi, e): return false
+    return true
+  if kk == ast.N_CALL:
+    if not is_type_expr(g, pi, t.a[x]): return false
+    for e in ast.items(t, t.b[x]):
+      if not pure(g, pi, e): return false
+    return true
+  return false
+
+# ---- astequal
+
+fn aeq(g: tc.Prog, pi: Int, x: Int, y: Int) -> Bool:
+  if x <= 0 or y <= 0: return x <= 0 and y <= 0
+  let t = g.pk[pi].t
+  let kk = t.k[x]
+  if kk != t.k[y]: return false
+  if kk == ast.N_BAD: return false
+  if kk == ast.N_LIST:
+    let n = t.b[x]
+    if n != t.b[y]: return false
+    for i in 0..n:
+      if not aeq(g, pi, t.L[t.a[x] + i], t.L[t.a[y] + i]): return false
+    return true
+  if kk == ast.N_IDENT or kk == ast.N_BASICLIT:
+    return t.f[x] == t.f[y] and t.names[t.s[x]] == t.names[t.s[y]]
+  if kk == ast.N_FIELD:
+    # (names and type; not the tag)
+    return aeq_list(g, pi, t.a[x], t.a[y]) and aeq(g, pi, t.b[x], t.b[y])
+  if kk == ast.N_VALUESPEC or kk == ast.N_TYPESPEC or kk == ast.N_GENDECL or kk == ast.N_EMPTY or kk == ast.N_IMPORT:
+    if kk == ast.N_GENDECL and t.f[x] != t.f[y]: return false
+  elif t.f[x] != t.f[y]: return false
+  if kk == ast.N_IMPORT:
+    return aeq(g, pi, t.a[x], t.a[y]) and aeq(g, pi, t.b[x], t.b[y])
+  if kk == ast.N_CASE:
+    return aeq_list(g, pi, t.a[x], t.a[y]) and aeq_list(g, pi, t.b[x], t.b[y])
+  return aeq_kid(g, pi, t.a[x], t.a[y]) and aeq_kid(g, pi, t.b[x], t.b[y]) and aeq_kid(g, pi, t.c[x], t.c[y]) and aeq_kid(g, pi, t.d[x], t.d[y])
+
+# a child that may be a list: nil and an empty list are the same (go/ast's nil slices)
+fn aeq_kid(g: tc.Prog, pi: Int, x: Int, y: Int) -> Bool:
+  let t = g.pk[pi].t
+  let xl = x > 0 and t.k[x] == ast.N_LIST
+  let yl = y > 0 and t.k[y] == ast.N_LIST
+  if xl or yl: return aeq_list(g, pi, x, y)
+  return aeq(g, pi, x, y)
+
+fn aeq_list(g: tc.Prog, pi: Int, x: Int, y: Int) -> Bool:
+  let t = g.pk[pi].t
+  let nx = ast.count(t, x)
+  if nx != ast.count(t, y): return false
+  for i in 0..nx:
+    if not aeq(g, pi, ast.item(t, x, i), ast.item(t, y, i)): return false
+  return true
+
+# ---- walking
+
+# n's subtree in preorder (ast.Inspect's order, lists flattened)
+fn sub(g: tc.Prog, pi: Int, n: Int) -> [Int]:
+  if n <= 0: return []
+  return vet.sub(g, pi, n)
+
+# A literal's value as gogrep compares it (strconv parsing by kind; "" when it doesn't parse).
+fn lit_key(g: tc.Prog, pi: Int, n: Int) -> Str:
+  if k(g, pi, n) != ast.N_BASICLIT: return ""
+  let f = g.pk[pi].t.f[n]
+  let s = nm(g, pi, n)
+  if f == T_INT:
+    let cv = tc.parse_int_lit(s)
+    if cv.k != 1: return ""
+    return "i{cv.i}"
+  if f == T_STRING: return "s" + tc.unquote(s)
+  if f == T_CHAR: return "c{tc.rune_value(s)}"
+  return "?" + s
+
+fn uty(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Int:
+  let t = ty(&g, fs, c, n)
+  return under(&g, fs, t)

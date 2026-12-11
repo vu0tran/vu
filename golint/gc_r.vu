@@ -1,0 +1,536 @@
+# go-critic v0.15.0's embedded ruleguard rules (checkers/rules/rules.go), each group by hand: its
+# gogrep patterns matched as gogrep matches them (package symbols by the package's object, other
+# names by their text, literals by value, a repeated $x by astequal), its filters, and its messages
+# rendered as ruleguard renders them (a captured node's source text, cut to 100 bytes).
+
+import ast
+import tc
+import pkg
+import scan
+from gc_core import C, W, uty, warn, warn_fix, k, nm, is_ident, items, unparen, text, qualified_name, obj_of, pkg_path_of, is_sym, is_call_of, cargs, ty, under, tstr, is_named, cval, is_const, aeq, pure, lit_key
+from scan import T_ASSIGN, T_DEFINE, T_ADD, T_SUB, T_MUL, T_QUO, T_REM, T_AND, T_OR, T_XOR, T_SHL, T_SHR, T_ANDNOT, T_GEQ, T_LSS, T_LEQ, T_NEQ, T_EQL, T_GTR, T_MUL, T_STRING, T_INT
+
+# ruleguard's truncateText with TruncateLen 100
+fn trunc(s: Str) -> Str:
+  if s.len <= 95: return s
+  return s[0..47] + "<...>" + s[s.len - 48..s.len]
+
+# a captured node's text in a message
+fn tx(p: pkg.Pkg, g: tc.Prog, pi: Int, n: Int) -> Str:
+  return trunc(text(p, g, pi, n))
+
+# the report of a rule with a Suggest: the message, and the matched node replaced by the suggestion
+fn suggest(var c: C, g: tc.Prog, n: Int, msg: Str, repl: Str):
+  let t = g.pk[c.pi].t
+  warn_fix(&c, t.pos[n], msg, t.pos[n], t.end[n], repl)
+
+fn suggest_at(var c: C, pos: Int, end: Int, msg: Str, repl: Str):
+  warn_fix(&c, pos, msg, pos, end, repl)
+
+# whether literal n is the integer v as gogrep's non-strict literal matching sees it
+fn is_int(g: tc.Prog, pi: Int, n: Int, v: Int) -> Bool:
+  return lit_key(g, pi, n) == "i{v}"
+
+# `-1` as written: a unary minus of the literal 1
+fn is_minus1(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  let t = g.pk[pi].t
+  return k(g, pi, n) == ast.N_UNARY and t.f[n] == T_SUB and is_int(g, pi, t.a[n], 1)
+
+# a call whose function is the identifier name (by text), no `...`, with nargs arguments
+fn is_ident_call(g: tc.Prog, pi: Int, n: Int, name: Str, nargs: Int) -> Bool:
+  if k(g, pi, n) != ast.N_CALL or g.pk[pi].t.f[n] == 1: return false
+  if not is_ident(g, pi, g.pk[pi].t.a[n], name): return false
+  return nargs < 0 or ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == nargs
+
+# a method call x.name(...) (any receiver), no `...`, with nargs arguments: the receiver, or -1
+fn method_call(g: tc.Prog, pi: Int, n: Int, name: Str, nargs: Int) -> Int:
+  if k(g, pi, n) != ast.N_CALL or g.pk[pi].t.f[n] == 1: return -1
+  let f = g.pk[pi].t.a[n]
+  if k(g, pi, f) != ast.N_SELECTOR or nm(g, pi, g.pk[pi].t.b[f]) != name: return -1
+  if nargs >= 0 and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) != nargs: return -1
+  return g.pk[pi].t.a[f]
+
+# a selector X.Sel with X the identifier x (by text)
+fn is_sel_text(g: tc.Prog, pi: Int, n: Int, x: Str, sel: Str) -> Bool:
+  if k(g, pi, n) != ast.N_SELECTOR: return false
+  return is_ident(g, pi, g.pk[pi].t.a[n], x) and nm(g, pi, g.pk[pi].t.b[n]) == sel
+
+# a value's int constant (ruleguard's intValueOf): [ok, value]
+fn int_value(var g: tc.Prog, fs: Fs, c: C, n: Int) -> [Int]:
+  let cv = cval(&g, fs, c, n)
+  if cv.k != 1: return [0, 0]
+  return [1, cv.i]
+
+fn type_is(var g: tc.Prog, fs: Fs, c: C, n: Int, s: Str) -> Bool:
+  let t = ty(&g, fs, c, n)
+  if t <= 0: return false
+  return tstr(&g, fs, t) == s
+
+fn is_slice_t(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  let t = ty(&g, fs, c, n)
+  return t > 0 and g.tk[t] == tc.TY_SLICE
+
+# ruleguard's isConstantSlice
+fn const_slice(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  let pi = c.pi
+  if g.pk[pi].t.k[n] == ast.N_CALL:
+    let as = cargs(g, pi, n)
+    if as.len != 1 or g.pk[pi].t.k[as[0]] != ast.N_BASICLIT or g.pk[pi].t.f[as[0]] != T_STRING: return false
+    let ft = ty(&g, fs, c, g.pk[pi].t.a[n])
+    return ft > 0 and g.tk[ft] == tc.TY_SLICE and g.ta[ft] == tc.B_UINT8
+  if g.pk[pi].t.k[n] == ast.N_COMPOSITE:
+    for e in items(g, pi, g.pk[pi].t.b[n]):
+      if not is_const(&g, fs, c, e): return false
+    return true
+  return false
+
+# ---- sloppyLen
+
+fn sloppy_len(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_BINARY: continue
+    let op = t.f[n]
+    let l = t.a[n]
+    if not is_ident_call(g, pi, l, "len", 1) or not is_int(g, pi, t.b[n], 0): continue
+    if op == T_GEQ: warn(&c, t.pos[n], tx(p, g, pi, n) + " is always true")
+    elif op == T_LSS: warn(&c, t.pos[n], tx(p, g, pi, n) + " is always false")
+    elif op == T_LEQ: warn(&c, t.pos[n], tx(p, g, pi, n) + " can be len(" + tx(p, g, pi, cargs(g, pi, l)[0]) + ") == 0")
+
+# ---- valSwap
+
+fn block_lists(g: tc.Prog, c: C) -> [Int]:
+  # (the statement lists gogrep's multi-statement patterns run on: blocks, case and comm clauses)
+  let t = g.pk[c.pi].t
+  var out: [Int] = []
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    let kk = t.k[n]
+    if kk == ast.N_BLOCK: out.push(t.a[n])
+    elif kk == ast.N_CASE or kk == ast.N_COMM: out.push(t.b[n])
+  return out
+
+fn is_assign1(g: tc.Prog, pi: Int, s: Int, tok: Int) -> Bool:
+  let t = g.pk[pi].t
+  return k(g, pi, s) == ast.N_ASSIGN and t.f[s] == tok and ast.count(t, t.a[s]) == 1 and ast.count(t, t.b[s]) == 1
+
+fn lhs0(g: tc.Prog, pi: Int, s: Int) -> Int:
+  return ast.item(g.pk[pi].t, g.pk[pi].t.a[s], 0)
+
+fn rhs0(g: tc.Prog, pi: Int, s: Int) -> Int:
+  return ast.item(g.pk[pi].t, g.pk[pi].t.b[s], 0)
+
+fn val_swap(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for l in block_lists(g, c):
+    let ss = items(g, pi, l)
+    var i = 0
+    while i + 3 <= ss.len:
+      let s0 = ss[i]
+      let s1 = ss[i + 1]
+      let s2 = ss[i + 2]
+      if is_assign1(g, pi, s0, T_DEFINE) and is_assign1(g, pi, s1, T_ASSIGN) and is_assign1(g, pi, s2, T_ASSIGN):
+        let tmp = lhs0(g, pi, s0)
+        let y = rhs0(g, pi, s0)
+        let x = rhs0(g, pi, s1)
+        if aeq(g, pi, lhs0(g, pi, s1), y) and aeq(g, pi, lhs0(g, pi, s2), x) and aeq(g, pi, rhs0(g, pi, s2), tmp):
+          warn(&c, t.pos[s0], "can re-write as `" + tx(p, g, pi, y) + ", " + tx(p, g, pi, x) + " = " + tx(p, g, pi, x) + ", " + tx(p, g, pi, y) + "`")
+          i += 3
+          continue
+      i += 1
+
+# ---- switchTrue
+
+fn switch_true(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_SWITCH or not is_ident(g, pi, t.b[n], "true"): continue
+    if t.a[n] <= 0: warn(&c, t.pos[n], "replace 'switch true {{}}' with 'switch {{}}'")
+    else: warn(&c, t.pos[n], "replace 'switch " + tx(p, g, pi, t.a[n]) + "; true {{}}' with 'switch " + tx(p, g, pi, t.a[n]) + "; {{}}'")
+
+# ---- flagDeref
+
+fn flag_deref(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_STAR: continue
+    let call = t.a[n]
+    if k(g, pi, call) != ast.N_CALL: continue
+    let f = t.a[call]
+    for name in ["Bool", "Duration", "Float64", "Int", "Int64", "String", "Uint", "Uint64"]:
+      if is_sym(g, pi, f, "flag", name):
+        warn(&c, t.pos[n], "immediate deref in " + tx(p, g, pi, n) + " is most likely an error; consider using flag." + name + "Var")
+        break
+
+# ---- wrapperFunc
+
+fn wrapper_func(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let cut_ok = c.gover <= 0 or c.gover >= 18
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    let kk = g.pk[pi].t.k[n]
+    if kk == ast.N_CALL:
+      let m = wf_call(&g, fs, c, n)
+      if m != "": warn(&c, g.pk[pi].t.pos[n], "use " + m + " method in `" + tx(p, g, pi, n) + "`")
+    elif kk == ast.N_BINARY:
+      let op = g.pk[pi].t.f[n]
+      let call = g.pk[pi].t.a[n]
+      let r = g.pk[pi].t.b[n]
+      if not ((op == T_GEQ and is_int(g, pi, r, 0)) or (op == T_NEQ and is_minus1(g, pi, r))): continue
+      for pk in ["strings", "bytes"]:
+        var done = false
+        for pair in [["Index", "Contains"], ["IndexAny", "ContainsAny"], ["IndexRune", "ContainsRune"]]:
+          if is_call_of(g, pi, call, pk, pair[0], 2):
+            let as = cargs(g, pi, call)
+            let s = pk + "." + pair[1] + "(" + text(p, g, pi, as[0]) + ", " + text(p, g, pi, as[1]) + ")"
+            let msg = "suggestion: " + pk + "." + pair[1] + "(" + tx(p, g, pi, as[0]) + ", " + tx(p, g, pi, as[1]) + ")"
+            suggest(&c, g, n, msg, s)
+            done = true
+            break
+        if done: break
+    elif kk == ast.N_IF and cut_ok:
+      wf_if_cut(&c, g, p, n)
+  if cut_ok:
+    for l in block_lists(g, c):
+      wf_cut_list(&c, g, p, l, true)
+      wf_cut_list(&c, g, p, l, false)
+
+fn wf_call(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Str:
+  let pi = c.pi
+  if g.pk[pi].t.f[n] == 1: return ""
+  let as = cargs(g, pi, n)
+  let wg = method_call(g, pi, n, "Add", 1)
+  if wg > 0 and is_minus1(g, pi, as[0]) and type_is(&g, fs, c, wg, "sync.WaitGroup"): return "WaitGroup.Done"
+  let buf = method_call(g, pi, n, "Truncate", 1)
+  if buf > 0 and is_int(g, pi, as[0], 0) and type_is(&g, fs, c, buf, "bytes.Buffer"): return "Buffer.Reset"
+  if is_call_of(g, pi, n, "net/http", "HandlerFunc", 1) and is_sel_text(g, pi, as[0], "http", "NotFound"): return "http.NotFoundHandler"
+  if is_call_of(g, pi, n, "strings", "SplitN", 3) and is_minus1(g, pi, as[2]): return "strings.Split"
+  if is_call_of(g, pi, n, "strings", "Replace", 4) and is_minus1(g, pi, as[3]): return "strings.ReplaceAll"
+  if is_call_of(g, pi, n, "strings", "Map", 2) and is_sel_text(g, pi, as[0], "unicode", "ToTitle"): return "strings.ToTitle"
+  if is_call_of(g, pi, n, "bytes", "SplitN", 3) and is_ident(g, pi, as[0], "b") and bytes_dot(g, pi, as[1]) and is_minus1(g, pi, as[2]): return "bytes.Split"
+  if is_call_of(g, pi, n, "bytes", "Replace", 4) and is_minus1(g, pi, as[3]): return "bytes.ReplaceAll"
+  if is_call_of(g, pi, n, "bytes", "Map", 2):
+    if is_sel_text(g, pi, as[0], "unicode", "ToUpper"): return "bytes.ToUpper"
+    if is_sel_text(g, pi, as[0], "unicode", "ToLower"): return "bytes.ToLower"
+    if is_sel_text(g, pi, as[0], "unicode", "ToTitle"): return "bytes.ToTitle"
+  if is_call_of(g, pi, n, "image/draw", "DrawMask", 7) and is_ident(g, pi, as[4], "nil"):
+    let pt = as[5]
+    if k(g, pi, pt) == ast.N_COMPOSITE and ast.count(g.pk[pi].t, g.pk[pi].t.b[pt]) == 0 and is_sel_text(g, pi, g.pk[pi].t.a[pt], "image", "Point"): return "draw.Draw"
+  return ""
+
+# []byte(".") as written
+fn bytes_dot(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  let t = g.pk[pi].t
+  if k(g, pi, n) != ast.N_CALL or t.f[n] == 1 or ast.count(t, t.b[n]) != 1: return false
+  let f = t.a[n]
+  if k(g, pi, f) != ast.N_ARRAYTYPE or t.a[f] > 0 or not is_ident(g, pi, t.b[f], "byte"): return false
+  return lit_key(g, pi, ast.item(t, t.b[n], 0)) == "s."
+
+# `$i := strings.Index($s, $sep)`: [i, s, sep] or []
+fn index_def(g: tc.Prog, pi: Int, st: Int) -> [Int]:
+  if not is_assign1(g, pi, st, T_DEFINE): return []
+  let call = rhs0(g, pi, st)
+  if not is_call_of(g, pi, call, "strings", "Index", 2): return []
+  let as = cargs(g, pi, call)
+  return [lhs0(g, pi, st), as[0], as[1]]
+
+# $s[:$i]
+fn is_head(g: tc.Prog, pi: Int, n: Int, s: Int, i: Int) -> Bool:
+  let t = g.pk[pi].t
+  return k(g, pi, n) == ast.N_SLICE and t.f[n] == 0 and t.b[n] <= 0 and t.c[n] > 0 and aeq(g, pi, t.a[n], s) and aeq(g, pi, t.c[n], i)
+
+# $s[$i+1:]
+fn is_tail(g: tc.Prog, pi: Int, n: Int, s: Int, i: Int) -> Bool:
+  let t = g.pk[pi].t
+  if k(g, pi, n) != ast.N_SLICE or t.f[n] != 0 or t.b[n] <= 0 or t.c[n] > 0: return false
+  let lo = t.b[n]
+  return aeq(g, pi, t.a[n], s) and k(g, pi, lo) == ast.N_BINARY and t.f[lo] == T_ADD and aeq(g, pi, t.a[lo], i) and is_int(g, pi, t.b[lo], 1)
+
+# `$x, $y = $s[:$i], $s[$i+1:]`: [x, y] or []
+fn cut_pair(g: tc.Prog, pi: Int, st: Int, s: Int, i: Int) -> [Int]:
+  let t = g.pk[pi].t
+  if k(g, pi, st) != ast.N_ASSIGN or t.f[st] != T_ASSIGN: return []
+  let ls = items(g, pi, t.a[st])
+  let rs = items(g, pi, t.b[st])
+  if ls.len != 2 or rs.len != 2: return []
+  if is_head(g, pi, rs[0], s, i) and is_tail(g, pi, rs[1], s, i): return [ls[0], ls[1]]
+  return []
+
+# `$x = $s[:$i]` (head) or `$y = $s[$i+1:]` (tail): the left side or -1
+fn cut_one(g: tc.Prog, pi: Int, st: Int, s: Int, i: Int, head: Bool) -> Int:
+  if not is_assign1(g, pi, st, T_ASSIGN): return -1
+  let r = rhs0(g, pi, st)
+  if head and is_head(g, pi, r, s, i): return lhs0(g, pi, st)
+  if not head and is_tail(g, pi, r, s, i): return lhs0(g, pi, st)
+  return -1
+
+fn cut_msg(p: pkg.Pkg, g: tc.Prog, pi: Int, x: Int, y: Int, s: Int, sep: Int, trunc_it: Bool) -> Str:
+  if trunc_it: return tx(p, g, pi, x) + ", " + tx(p, g, pi, y) + ", _ = strings.Cut(" + tx(p, g, pi, s) + ", " + tx(p, g, pi, sep) + ")"
+  return text(p, g, pi, x) + ", " + text(p, g, pi, y) + ", _ = strings.Cut(" + text(p, g, pi, s) + ", " + text(p, g, pi, sep) + ")"
+
+# `$i := strings.Index($s, $sep); $*_; $x, $y = $s[:$i], $s[$i+1:]` (pair) or
+# `$i := strings.Index($s, $sep); $*_; $x = $s[:$i]; $*_; $y = $s[$i+1:]`: leftmost start, shortest gaps
+fn wf_cut_list(var c: C, g: tc.Prog, p: pkg.Pkg, l: Int, pair: Bool):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let ss = items(g, pi, l)
+  var from = 0
+  while from < ss.len:
+    var found = false
+    var a = from
+    while a < ss.len and not found:
+      let d = index_def(g, pi, ss[a])
+      if d.len == 0:
+        a += 1
+        continue
+      if pair:
+        var b = a + 1
+        while b < ss.len:
+          let xy = cut_pair(g, pi, ss[b], d[1], d[0])
+          if xy.len == 2:
+            let msg = "suggestion: " + cut_msg(p, g, pi, xy[0], xy[1], d[1], d[2], true)
+            suggest_at(&c, t.pos[ss[a]], t.end[ss[b]], msg, cut_msg(p, g, pi, xy[0], xy[1], d[1], d[2], false))
+            found = true
+            from = b + 1
+            break
+          b += 1
+      else:
+        var b = a + 1
+        while b < ss.len and not found:
+          let x = cut_one(g, pi, ss[b], d[1], d[0], true)
+          if x > 0:
+            var e = b + 1
+            while e < ss.len:
+              let y = cut_one(g, pi, ss[e], d[1], d[0], false)
+              if y > 0:
+                let msg = "suggestion: " + cut_msg(p, g, pi, x, y, d[1], d[2], true)
+                suggest_at(&c, t.pos[ss[a]], t.end[ss[e]], msg, cut_msg(p, g, pi, x, y, d[1], d[2], false))
+                found = true
+                from = e + 1
+                break
+              e += 1
+          b += 1
+      if not found: a += 1
+    if not found: break
+
+# `if $i := strings.Index($s, $sep); $i != -1 { $*_; $x, $y = $s[:$i], $s[$i+1:]; $*_ }` and the
+# two-statement and `$i >= 0` forms
+fn wf_if_cut(var c: C, g: tc.Prog, p: pkg.Pkg, n: Int):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  if t.a[n] <= 0 or t.d[n] > 0: return
+  let d = index_def(g, pi, t.a[n])
+  if d.len == 0: return
+  let cond = t.b[n]
+  if k(g, pi, cond) != ast.N_BINARY or not aeq(g, pi, t.a[cond], d[0]): return
+  let op = t.f[cond]
+  if not ((op == T_NEQ and is_minus1(g, pi, t.b[cond])) or (op == T_GEQ and is_int(g, pi, t.b[cond], 0))): return
+  let ss = items(g, pi, t.a[t.c[n]])
+  var x = -1
+  var y = -1
+  for st in ss:
+    let xy = cut_pair(g, pi, st, d[1], d[0])
+    if xy.len == 2:
+      x = xy[0]
+      y = xy[1]
+      break
+  if x < 0:
+    for b in 0..ss.len:
+      let x1 = cut_one(g, pi, ss[b], d[1], d[0], true)
+      if x1 <= 0: continue
+      for e in b + 1..ss.len:
+        let y1 = cut_one(g, pi, ss[e], d[1], d[0], false)
+        if y1 > 0:
+          x = x1
+          y = y1
+          break
+      if x > 0: break
+  if x < 0: return
+  let s1 = "if " + text(p, g, pi, x) + ", " + text(p, g, pi, y) + ", ok = strings.Cut(" + text(p, g, pi, d[1]) + ", " + text(p, g, pi, d[2]) + "); ok {{ ... }}"
+  let m1 = "suggestion: if " + tx(p, g, pi, x) + ", " + tx(p, g, pi, y) + ", ok = strings.Cut(" + tx(p, g, pi, d[1]) + ", " + tx(p, g, pi, d[2]) + "); ok {{ ... }}"
+  suggest(&c, g, n, m1, s1)
+
+# ---- regexpMust
+
+fn regexp_must(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    for pair in [["Compile", "MustCompile"], ["CompilePOSIX", "MustCompilePOSIX"]]:
+      if is_call_of(g, pi, n, "regexp", pair[0], 1):
+        let pat = cargs(g, pi, n)[0]
+        if is_const(&g, fs, c, pat): warn(&c, g.pk[pi].t.pos[n], "for const patterns like " + tx(p, g, pi, pat) + ", use regexp." + pair[1])
+        break
+
+# ---- badCall
+
+fn bad_call(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    var zero = -1
+    if is_call_of(g, pi, n, "strings", "Replace", 4) or is_call_of(g, pi, n, "bytes", "Replace", 4): zero = cargs(g, pi, n)[3]
+    elif is_call_of(g, pi, n, "strings", "SplitN", 3) or is_call_of(g, pi, n, "bytes", "SplitN", 3): zero = cargs(g, pi, n)[2]
+    if zero > 0:
+      let v = int_value(&g, fs, c, zero)
+      if v[0] == 1 and v[1] == 0: warn(&c, g.pk[pi].t.pos[zero], "suspicious arg 0, probably meant -1")
+      continue
+    if is_ident_call(g, pi, n, "append", 1): warn(&c, g.pk[pi].t.pos[n], "no-op append call, probably missing arguments")
+    elif is_call_of(g, pi, n, "path/filepath", "Join", 1): warn(&c, g.pk[pi].t.pos[n], "suspicious Join on 1 argument")
+
+# ---- assignOp
+
+fn assign_op(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_assign1(g, pi, n, T_ASSIGN): continue
+    let x = lhs0(g, pi, n)
+    let r = rhs0(g, pi, n)
+    if k(g, pi, r) != ast.N_BINARY or not aeq(g, pi, t.a[r], x): continue
+    if not pure(g, pi, x): continue
+    let op = t.f[r]
+    let y = t.b[r]
+    let all = tx(p, g, pi, n)
+    let xs = tx(p, g, pi, x)
+    if op == T_ADD and is_int(g, pi, y, 1):
+      warn(&c, t.pos[n], "replace `" + all + "` with `" + xs + "++`")
+      continue
+    if op == T_SUB and is_int(g, pi, y, 1):
+      warn(&c, t.pos[n], "replace `" + all + "` with `" + xs + "--`")
+      continue
+    if op == T_ADD or op == T_SUB or op == T_MUL or op == T_QUO or op == T_REM or op == T_AND or op == T_OR or op == T_XOR or op == T_SHL or op == T_SHR or op == T_ANDNOT:
+      warn(&c, t.pos[n], "replace `" + all + "` with `" + xs + " " + scan.tok_str(op) + "= " + tx(p, g, pi, y) + "`")
+
+# ---- dupArg
+
+fn dup_arg(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_CALL or t.f[n] == 1: continue
+    let as = cargs(g, pi, n)
+    var hit = false
+    for m in ["Equal", "Equals", "Compare", "Cmp"]:
+      let x = method_call(g, pi, n, m, 1)
+      if x > 0 and aeq(g, pi, x, as[0]):
+        if pure(g, pi, x): warn(&c, t.pos[n], "suspicious method call with the same argument and receiver")
+        hit = true
+        break
+    if hit: continue
+    let pair = dup_pair(g, pi, n, as)
+    if pair.len == 2 and aeq(g, pi, as[pair[0]], as[pair[1]]) and pure(g, pi, as[pair[0]]):
+      warn(&c, t.pos[n], "suspicious duplicated args in " + tx(p, g, pi, n))
+
+# which two arguments must be the same $x: [i, j], or [] when the call isn't one of the patterns
+fn dup_pair(g: tc.Prog, pi: Int, n: Int, as: [Int]) -> [Int]:
+  if is_ident_call(g, pi, n, "copy", 2): return [0, 1]
+  let two = [["cmp", "Compare"], ["maps", "Equal"], ["math", "Dim"], ["math", "Max"], ["math", "Min"], ["reflect", "Copy"], ["reflect", "DeepEqual"], ["slices", "Compare"], ["slices", "Equal"], ["strings", "Contains"], ["strings", "Compare"], ["strings", "EqualFold"], ["strings", "HasPrefix"], ["strings", "HasSuffix"], ["strings", "Index"], ["strings", "LastIndex"], ["strings", "Split"], ["strings", "SplitAfter"], ["bytes", "Contains"], ["bytes", "Compare"], ["bytes", "Equal"], ["bytes", "EqualFold"], ["bytes", "HasPrefix"], ["bytes", "HasSuffix"], ["bytes", "Index"], ["bytes", "LastIndex"], ["bytes", "Split"], ["bytes", "SplitAfter"], ["go/types", "Identical"], ["go/types", "IdenticalIgnoreTags"]]
+  for pr in two:
+    if is_call_of(g, pi, n, pr[0], pr[1], 2): return [0, 1]
+  for pr in [["strings", "SplitAfterN"], ["strings", "SplitN"], ["bytes", "SplitAfterN"], ["bytes", "SplitN"]]:
+    if is_call_of(g, pi, n, pr[0], pr[1], 3): return [0, 1]
+  if is_call_of(g, pi, n, "strings", "Replace", 4) or is_call_of(g, pi, n, "bytes", "Replace", 4): return [1, 2]
+  if is_call_of(g, pi, n, "strings", "ReplaceAll", 3) or is_call_of(g, pi, n, "bytes", "ReplaceAll", 3): return [1, 2]
+  if is_call_of(g, pi, n, "image/draw", "Draw", 5): return [0, 2]
+  return []
+
+# ---- offBy1
+
+fn off_by1(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    let kk = g.pk[pi].t.k[n]
+    if kk == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == 1:
+      let x = g.pk[pi].t.a[n]
+      let ix = ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0)
+      if is_ident_call(g, pi, ix, "len", 1) and aeq(g, pi, cargs(g, pi, ix)[0], x) and pure(g, pi, x) and is_slice_t(&g, fs, c, x):
+        let xs = text(p, g, pi, x)
+        suggest(&c, g, n, "index expr always panics; maybe you wanted " + trunc(xs) + "[len(" + trunc(xs) + ")-1]?", xs + "[len(" + xs + ")-1]")
+    elif kk == ast.N_SLICE and g.pk[pi].t.f[n] == 0:
+      let s = g.pk[pi].t.a[n]
+      var ix = -1
+      if g.pk[pi].t.b[n] > 0 and g.pk[pi].t.c[n] <= 0: ix = g.pk[pi].t.b[n]
+      elif g.pk[pi].t.b[n] <= 0 and g.pk[pi].t.c[n] > 0: ix = g.pk[pi].t.c[n]
+      if ix < 0: continue
+      if (is_call_of(g, pi, ix, "strings", "Index", 2) or is_call_of(g, pi, ix, "bytes", "Index", 2)) and aeq(g, pi, cargs(g, pi, ix)[0], s):
+        warn(&c, g.pk[pi].t.pos[n], "Index() can return -1; maybe you wanted to do Index()+1")
+  for l in block_lists(g, c):
+    let ss = items(g, pi, l)
+    # (each of the eight patterns runs over the list on its own: strings or bytes, := or =, [$i:] or [:$i])
+    for pk in ["strings", "bytes"]:
+      for tok in [T_DEFINE, T_ASSIGN]:
+        for low in [true, false]:
+          var i = 0
+          while i + 2 <= ss.len:
+            if ob_pair(&g, fs, &c, p, ss[i], ss[i + 1], pk, tok, low):
+              i += 2
+              continue
+            i += 1
+
+fn ob_pair(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, s0: Int, s1: Int, pk: Str, tok: Int, low: Bool) -> Bool:
+  let pi = c.pi
+  if not is_assign1(g, pi, s0, T_DEFINE) or not is_assign1(g, pi, s1, tok): return false
+  let call = rhs0(g, pi, s0)
+  if not is_call_of(g, pi, call, pk, "Index", 2): return false
+  let i = lhs0(g, pi, s0)
+  let s = cargs(g, pi, call)[0]
+  let r = rhs0(g, pi, s1)
+  if k(g, pi, r) != ast.N_SLICE or g.pk[pi].t.f[r] != 0: return false
+  if low:
+    if g.pk[pi].t.b[r] <= 0 or g.pk[pi].t.c[r] > 0 or not aeq(g, pi, g.pk[pi].t.b[r], i): return false
+  else:
+    if g.pk[pi].t.b[r] > 0 or g.pk[pi].t.c[r] <= 0 or not aeq(g, pi, g.pk[pi].t.c[r], i): return false
+  let slicing = g.pk[pi].t.a[r]
+  if text(p, g, pi, s) != text(p, g, pi, slicing): return false
+  if low: warn(&c, g.pk[pi].t.pos[slicing], "Index() can return -1; maybe you wanted to do " + tx(p, g, pi, s) + "[" + tx(p, g, pi, i) + "+1:]")
+  else: warn(&c, g.pk[pi].t.pos[slicing], "Index() can return -1; maybe you wanted to do " + tx(p, g, pi, s) + "[:" + tx(p, g, pi, i) + "+1]")
+  return true
+
+# ---- unslice
+
+fn unslice(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_SLICE or g.pk[pi].t.f[n] != 0 or g.pk[pi].t.b[n] > 0 or g.pk[pi].t.c[n] > 0: continue
+    let s = g.pk[pi].t.a[n]
+    let st = ty(&g, fs, c, s)
+    if st == tc.B_STRING or (st > 0 and g.tk[st] == tc.TY_SLICE):
+      suggest(&c, g, n, "could simplify " + tx(p, g, pi, n) + " to " + tx(p, g, pi, s), text(p, g, pi, s))
+
+# ---- argOrder
+
+fn arg_order(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    var hit = false
+    for pk in ["strings", "bytes"]:
+      for f in ["HasPrefix", "HasSuffix", "Contains", "TrimPrefix", "TrimSuffix", "Split"]:
+        if is_call_of(g, pi, n, pk, f, 2):
+          hit = true
+          break
+      if hit: break
+    if not hit: continue
+    let as = cargs(g, pi, n)
+    let lit = as[0]
+    let s = as[1]
+    if not (is_const(&g, fs, c, lit) or const_slice(&g, fs, c, lit)): continue
+    if is_const(&g, fs, c, s) or const_slice(&g, fs, c, s): continue
+    if g.pk[pi].t.k[lit] == ast.N_IDENT: continue
+    warn(&c, g.pk[pi].t.pos[n], tx(p, g, pi, lit) + " and " + tx(p, g, pi, s) + " arguments order looks reversed")
