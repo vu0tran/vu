@@ -70,9 +70,22 @@ fn json_str(s: Str) -> Str:
     else: out += str([c])
   return out + "\""
 
-# A line number also says which file it is in: (file index << 24) | line, the main file being 0.
+# A line number also says which file it is in: (file index << LOC_BITS) | line, the main file being 0.
+# The generated C and the runtime keep it in a 32-bit int (rt/runtime.c's VU_LOC_BITS must equal
+# LOC_BITS): 20 bits of line and 11 of file, so a program has at most LOC_FILES modules besides its
+# main file, and a file at most LOC_LINES lines: one fewer than the field holds, since the lexer's
+# end of file is on the line after the last (load_program and compile_source say so when not).
+const LOC_BITS = 20
+const LOC_MASK = 1048575
+const LOC_LINES = 1048574
+const LOC_LINES_TEXT = "1,048,574"   # LOC_LINES, for messages
+const LOC_FILES = 2047
 fn lnum(line: Int) -> Int:
-  return line & 16777215
+  return line & LOC_MASK
+
+# The index of the file a line number is in (0: the main file).
+fn lfile(line: Int) -> Int:
+  return line >> LOC_BITS
 
 # A line number as the generated C passes it to the runtime (a check's report, VU_AT): VU_L(line),
 # which the header defines as the number itself. A split build rewrites them per function, relative
@@ -464,7 +477,7 @@ fn find_sub(s: Str, sub: Str, from: Int) -> Int:
     i += 1
   return -1
 
-# base: the file's index << 24, added to every line (0 for the main file).
+# base: the file's index << LOC_BITS, added to every line (0 for the main file).
 # ---- """ strings: text over several lines
 #
 #   let page = """
