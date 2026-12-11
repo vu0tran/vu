@@ -289,7 +289,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg
     for f in x.out:
       if f.conf < rc.confidence: continue
       let sl = pkg.line_of(lines, f.pos)
-      let el = pkg.line_of(lines, f.endp)
+      let el = 0 if f.endp < 0 else pkg.line_of(lines, f.endp)
       var keep = true
       for iv in ivs:
         if iv.rule == f.rule and ((sl >= iv.from and sl <= iv.to) or (el >= iv.from and el <= iv.to)):
@@ -298,4 +298,5 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg
       # (golangci-lint's LineRange: start to end line; exported's only its start line)
       var re = f.endp
       if f.rule == "exported": re = f.pos
-      if keep: issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, re, rule_sev(c, f.rule), f.zoff))
+      if f.col0 and f.endp < 0: re = -2
+      if keep: issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, re, rule_sev(c, f.rule), f.zoff, "", f.col0))

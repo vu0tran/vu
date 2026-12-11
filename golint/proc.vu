@@ -21,7 +21,7 @@ type Iss:
   sev: Str
   expect: Str      # nolintlint: "" or the linter a directive names ("-" for all), for the JSON report
   order: Int       # position in golangci-lint's processing order within the package
-  lto: Int = 0     # the last line of its LineRange (0: it has none); src then holds the lines from line to lto
+  lto: Int = 0     # the last line of its LineRange (0: it has none; -1: To 0, no source lines); src then holds the lines from line to lto
   fix: Str = ""    # JSON of its SuggestedFixes, "" for none
   source_hash: Str = ""
 
@@ -388,7 +388,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
     var cand: [pkg.Issue] = []
     var ckey: [Int] = []
     for i in idx:
-      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + ""))
+      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].col0))
       ckey.push(issues[i].rank * 1000000 + i)
     var cexp: [Str] = []
     for q in 0..cand.len: cexp.push("")
@@ -442,7 +442,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
             break
       if skip: continue
       if diff and not in_diff(ch, path, line): continue
-      let col = pkg.col_of(p.lines[f], is.pos)
+      let col = 0 if is.col0 else pkg.col_of(p.lines[f], is.pos)
       # (the linter's own severity, unless the severity rules or default replace it; @linter keeps it)
       var sev = is.lsev + ""
       if c.sev_default.len > 0 or c.sev_rules.len > 0:
@@ -464,6 +464,10 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
         lto = pkg.line_of(p.lines[f], is.endp)
         if lto < line: lto = line
         for ln in line + 1..lto + 1: srcs = srcs + "\n" + line_text(p, f, ln)
+      elif is.endp == -2:
+        # (a range ending on line 0, before it starts: golangci-lint shows no source lines)
+        lto = -1
+        srcs = ""
       var off = is.pos
       if is.zoff: off = 0
       if is.fix != "" and source_hash == "": source_hash = sha256(p.srcs[f]).hex()

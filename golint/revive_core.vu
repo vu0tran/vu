@@ -9,6 +9,7 @@ type Fail:
   pos: Int          # byte offsets in the file: start and end of the failure's node
   endp: Int
   zoff: Bool = false  # a position revive makes from a line and column (no offset)
+  col0: Bool = false  # a position with a line only (column 0)
 
 type Ctx:
   pi: Int
@@ -151,3 +152,8 @@ fn agov(d: doc.Doc, n: Int) -> Str:
     for i in 0..d.keys[n].len: ps.push(d.keys[n][i] + ":" + agov(d, d.kids[n][i]))
     return "map[" + " ".join(sorted(ps)) + "]"
   return d.text[n] + ""
+
+# a failure positioned by line only (column 0, no offset): pos is any offset on the start line, endp
+# one on the end line (-1: none, golangci-lint's LineRange To 0)
+fn add_line(var x: Ctx, rule: Str, msg: Str, conf: Float, pos: Int, endp: Int):
+  x.out.push(Fail(rule + "", msg + "", conf, pos, endp, true, true))
