@@ -13,6 +13,7 @@ import resyntax
 import t2
 import gc_core
 import sc_g3
+import sc_g1
 import printers
 from scan import T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_SUB, T_AND, T_NOT, T_INT, T_STRING, T_ASSIGN
 
@@ -938,29 +939,9 @@ fn unwrap_enc(var g: tc.Prog, fs: Fs, x: TL, e: Int, var explicit: Bool) -> Int:
     return unwrap_enc(&g, fs, x, ca[0], &explicit)
   return e
 
-fn go_quote(s: Str) -> Str:
-  var out = "\""
-  for cp in s.codes():
-    if cp == 7: out += "\\a"
-    elif cp == 8: out += "\\b"
-    elif cp == 12: out += "\\f"
-    elif cp == 10: out += "\\n"
-    elif cp == 13: out += "\\r"
-    elif cp == 9: out += "\\t"
-    elif cp == 11: out += "\\v"
-    elif cp == 92: out += "\\\\"
-    elif cp == 34: out += "\\\""
-    elif cp < 32 or cp == 127: out += "\\x" + hex2(cp)
-    else: out += chr(cp)
-  return out + "\""
-
-fn hex2(v: Int) -> Str:
-  let h = "0123456789abcdef"
-  return h[(v >> 4) & 15..((v >> 4) & 15) + 1] + h[v & 15..(v & 15) + 1]
-
 # constant.StringVal's String: quoted, cut to 72 runes with "..."
 fn const_str_string(s: Str) -> Str:
-  let q = go_quote(s)
+  let q = sc_g1.go_quote(s)
   let cs = q.codes()
   if cs.len > 72:
     var out = ""

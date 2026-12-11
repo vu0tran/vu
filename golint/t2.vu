@@ -9,6 +9,7 @@ import scan
 import vet
 import format
 import gofmt
+import gc_core
 
 # ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
 
@@ -290,3 +291,20 @@ fn roots(g: tc.Prog, pi: Int) -> [Int]:
   var out: [Int] = []
   for r in g.pk[pi].roots: out.push(r)
   return out
+
+# The type go/types records for the expression n: an untyped constant gets its default type when it
+# is converted to an interface (an argument to a ...any parameter), and keeps its constant type
+# otherwise; nil stays untyped nil.
+fn rtype(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  let t = ty(&g, fs, pi, n)
+  if t > 0 and tc.is_untyped(t):
+    if t == tc.B_UNIL: return t
+    return tc.default_type(t)
+  let c = gc_core.C(pi, 0, 0, {}, [], [], [], false)
+  if gc_core.untyped(&g, fs, c, n):
+    if t > 0:
+      let u = tc.under(&g, fs, t)
+      if u > 0 and g.tk[u] != tc.TY_IFACE: return t
+    return tc.default_type(gc_core.const_type(&g, fs, c, n))
+  return t

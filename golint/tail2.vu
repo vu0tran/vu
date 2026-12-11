@@ -12,10 +12,11 @@ import t2_nonamed
 import t2_testify
 import t2_thelper
 import t2_parallel
+import t2_perfsprint
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "testifylint", "thelper", "paralleltest"]
+  return ["nonamedreturns", "testifylint", "thelper", "paralleltest", "perfsprint"]
 
 fn wanted(c: cfg.Cfg) -> Bool:
   for n in names():
@@ -27,6 +28,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: v
   if cfg.is_enabled(c, "testifylint"): t2_testify.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "thelper"): t2_thelper.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "paralleltest"): t2_parallel.run(&g, fs, pi, p, c, gover, w, &issues)
+  if cfg.is_enabled(c, "perfsprint"): t2_perfsprint.run(&g, fs, pi, p, c, w, &issues)
 
 # The error running the tail2 linters gives with these settings (golangci-lint stops: "Can't run
 # linter goanalysis_metalinter"), "" for none.
