@@ -29,22 +29,34 @@ this file says where things are. Keep it current when you move things.
 | `depguard.vu` | depguard's rule lists, gobwas/glob matching, allow/deny prefixes |
 | `revive.vu`, `revive_core.vu` | revive's driver: which rules run (`conf_of`), `//revive:disable` directives (`intervals`), the confidence cutoff, issues with a line range (`pkg.Issue.endp` -> `proc.Iss.lto`: printed source lines, JSON `LineRange`) |
 | `revive_a.vu`, `revive_b.vu`, `revive_c.vu` | revive's 23 default rules, one function each: naming and comments (a), control flow (b), errors and types (c); `names()` lists each file's rules |
-| `gocritic.vu` | gocritic's driver: `all_checkers` (go-critic v0.15.0's 108 with their tags), `conf_of` (golangci-lint's choice of checkers and its warnings/errors, params lowercased), `run` (per file, each checker, issues "name: text" with `pkg.text_fix` for fixes), `check` (the dispatcher; rule groups' reports sorted by message) |
+| `gocritic.vu` | gocritic's driver: `all_checkers` (go-critic v0.15.0's 108 with their tags), `conf_of` (golangci-lint's choice of checkers and its warnings/errors, params lowercased), `run` (per file, each checker, issues "name: text" with `pkg.text_fix` for fixes; a diagnostic repeated at the same position and text kept once, as the analysis driver dedupes), `check` (the dispatcher; rule groups' reports sorted by message) |
 | `gc_core.vu` | gocritic's shared helpers: `C` (the file, its nodes, bodies, expressions and statements walked once), `warn`/`warn_fix`, params, types (`ty`, `rec_type`: the type go/types records for an untyped constant), `node_str` (astfmt), `aeq` (astequal), `side_free`, `is_type_expr`, sizes (`sizeof` as gc on arm64) |
 | `gc_a.vu`, `gc_b.vu`, `gc_c.vu`, `gc_d.vu`, `gc_e.vu` | the Go checkers: the 22 default ones (a), the next 14 non-default (b: hugeParam, rangeValCopy, commentedOutCode ...), 21 more (c), appendCombine .. typeUnparen (d), boolExprSimplify on a copied tree (e) |
+| `gc_rx.vu` | quasilyte/regex/syntax (the version go-critic v0.15.0 pins: lexer, Pratt parser, flat tree with spans) and the badRegexp and regexpSimplify checkers on its trees; `vgolint rx-debug FILE` prints the trees of hex-encoded pattern lines, `rx-check` runs both checkers on them; `tools/rxfuzz/` (an oracle program built from the pinned sources, `run.sh`) compares them |
 | `gc_r.vu`, `gc_r2.vu` | the embedded ruleguard rule groups, matched by hand: the default ones (r) and the rest (r2) |
 | `deprecated.vu`, `deprdata.vu` | SA1019's deprecation notices |
 | `proc.vu` | exclusions, nolint, sorting, max-issues: what golangci-lint does with issues; nolintlint's candidates and their fixes |
 | `printers.vu`, `htmltpl.vu` | output formats, byte for byte |
 | `gofmt.vu` | the gofmt formatter as golangci-lint runs it: `format` (parse, rewrite rules, SortImports, simplify, print), the unified diff (`diff`, `tgs`) and golangci-lint's patch-to-issue changes (`changes_of`), `file_issues` (issues with their SuggestedFixes JSON); called from main.vu's `gofmt_issues` |
-| `goimports.vu` | the goimports formatter (x/tools v0.50.0's imports.Process): fix.go's effect on code that compiles (`set_import_names`: unnamed imports whose package name isn't the assumed one get it), `merge_imports`, x/tools' own `sort_imports`/`sort_specs` (groups by `import_group` and LocalPrefix, comments moved after their spec, lines merged), `add_import_spaces`, then gofmt without -s; `pdq_sort` is Go's sort.Sort (not stable: equal specs and comments land where Go puts them); called from main.vu's `goimports_issues`, which takes the package names from the type checker |
-| `fparse.vu` | go/parser for the printer: its own flat tree (`FT`) with every go/ast position (token.Pos: offset + 1), comment groups and lead/line comments as go/parser forms them; `npos`/`nend` are go/ast's Pos/End. Separate from parse.vu, which the linters use |
+| `goimports.vu` | the goimports formatter (x/tools v0.50.0's imports.Process): `process` parses, runs fix.go (`impfix.get_fixes`, `impfix.apply`), then `merge_imports`, x/tools' own `sort_imports`/`sort_specs` (groups by `import_group` and LocalPrefix, comments moved after their spec, lines merged), `add_import_spaces`, then gofmt without -s; `pdq_sort` is Go's sort.Sort (not stable: equal specs and comments land where Go puts them); called from main.vu's `goimports_issues` (one `impenv.IEnv` per worker), metafmt and swaggo |
+| `impfix.vu` | x/tools' internal/imports fix.go: `get_fixes` (its three passes: the file alone with assumed names; siblings' globals and imports, then standard-library candidates; real package names through the resolver, siblings with assumed names, then `add_external`), go/parser's identifier resolution on FT (`resolved_idents`, for the references fix.go collects), `fix_less` (sortFixes), astutil's `add_named_import`/`delete_named_import` (comments, Lparen rules, MergeLine) and `apply` |
+| `impenv.vu` | the ProcessEnv and module resolver goimports works with: `go env` and `go list -m` (`init_env`, `init_resolver`: module, vendor, workspace or GOPATH mode, roots nearest first: GOROOT/src, main modules, dependencies, the whole module cache), the gopathwalk scan (`walk_root`, its skip rules), `canonical` (a folder's import path, version suffixes, replace directives), `load_package_names` (packageDirToName), `dir_exports` (a folder's exported names, parsed with fparse), `resolve_references` (candidates by distance, path length, path; the first that has every symbol); sibling files cached (`other_files`). One IEnv per fmt run or run worker: scans and package names are kept for every file it formats (golangci-lint scans again per file; the answers are the same) |
+| `stdsyms.vu` | the standard library's exported names per package (x/tools v0.50.0's internal/stdlib manifest, its order), generated by `tools/gen_stdsyms.py` |
+| `swaggo.vu` | the swaggo formatter (golangci-lint's swaggoswag: Swag attribute comments aligned through text/tabwriter, then imports.Process); `READ` mode reproduces the analyzer's diff of the file's slice after the in-place edits (go/printer's buffer capacity, `printed_cap`); hidden `swag-debug FILE OUT`, `swag-cap FILE...` |
+| `perr.vu` | go/scanner + go/parser 1.27 with their error recovery, errors only (on FT nodes): `errors`/`errors_mode` (AllErrors, PackageClauseOnly), `list_text` (ErrorList.Error()), `describe`/`describe_source` (fparse's "OFFSET: msg" as go/parser or go/format.Source words it); runs only after fparse failed, for IsGeneratedFile's package clause, and for main.vu's typecheck issues (`parse_failed`, `add_parse_issues`); `tools/perr_cmp.sh` checks it against go/parser; hidden `perr-debug [-a] [-p] [-f] FILE...` |
+| `fparse.vu` | go/parser for the printer: its own flat tree (`FT`) with every go/ast position (token.Pos: offset + 1), comment groups and lead/line comments as go/parser forms them; `npos`/`nend` are go/ast's Pos/End. Separate from parse.vu, which the linters use; it stops at the first error, and rejects whatever go/parser rejects (vgolint perr-debug -f checks that) |
 | `printer.vu` | go/printer (printer.go and nodes.go, function for function), `nodeSize`'s RawFormat printer (it stops once the node can't fit), gobuild.go, text/tabwriter and the trimmer |
 | `gofumpt.vu` | gofumpt v0.12.0 (`format`, `file`: its rules in its order, on fparse's tree and line table; `lang_of`, the Go version from `run.go` or go.mod); the `extra` rules (group-params, clothe-returns); called from main.vu's `gofumpt_issues` |
 | `gci.vu` | gci v0.13.7 as golangci-lint 2.14.0 runs it: sections (`parse_sections`, golangci-lint's default-tail quirk in metafmt's `gci_sections`), `custom-order`, `no-lex-order`, `localmodule` (`go env GOMOD`), the standard list of Go 1.27 (`std_list`); `load_format` is gci's own import parser (its offsets include one byte past each spec), then gofmt without -s |
 | `golines.vu` | golines v0.15.0's shorten.Process: rounds of `annotate` (`//golines:shorten:N` lines), `format_file` (golines' format.go on fparse's tree: `owner`/`tail` are the nodes whose Start/End decorations end with an annotation), then the line breaks it sets turned into text edits (`apply_spaces`) and the file printed; struct tag alignment (`format_struct_tags`, ldez/structtags' parser), `shorten_comments`. dave/dst's restorer is emulated where it shows: comment attachment (`hanging`: comments that become a statement's End decorations; `outer_end_kind`: a same-line comment moved below a value spec lines up as its Comment field), annotations indented as their node, doc comments not reformatted (`FT.nodoc`) unless the file has an import block (go/format.Node prints it twice) |
 | `metafmt.vu` | golangci-lint's MetaFormatter: the formatters' order (gofmt, gofumpt, goimports, swaggo, gci, golines), each one's settings from `formatters.settings` (`fcfg`), `format` applies the enabled ones to one file with golangci-lint's warnings; shared by `fmt` and `run --fix` |
 | `fmtcmd.vu` | `vgolint fmt`: its pflag parsing and help, the walk (filepath.Walk order, vendor/testdata/dot folders skipped), `formatters.exclusions` (paths, generated), `--diff`/`--diff-colored` (chroma's escapes)/`--stdin`, exit codes |
+| `cli.vu`, `clihelp.vu` | cobra/pflag: root pre-parse (help/verbose/color over all argv, unknown short flags), command lookup, flag specs read from the help text (plus vgolint's own `--no-cache` for run), `report` (Error:/usage/terminated, rc 3), `prepare`; help texts and completion scripts generated from the reference binary by `tools/genhelp/genhelp.py`. main.vu's hidden commands (`*-debug`, `rx-check`, `swag-cap`) bypass it |
+| `migcmd.vu` | `migrate`: viper discovery, parse and decode errors, format/version checks, schema validation, backup with the same mode, warnings, output naming, source removal, donation box, `-v` lines |
+| `migrate.vu`, `migdata.vu` | v1 tree (Go number and timestamp parsing, mapstructure decoding with weak typing) to v2 config: conversions generated by `tools/genmigrate` plus hand-written ones (issues, depguard, gocritic, revive, staticcheck...) |
+| `menc.vu` | encoders: yaml.v3's emitter, go-toml v2's encoder, encoding/json (through the YAML round trip) |
+| `jschema.vu`, `schemadata.vu` | the v1 JSON schema (draft 7, santhosh-tekuri's DetailedOutput leaves, keyword locations percent-encoded); schema compacted by `tools/genschema/genschema.py` |
+| `misccmds.vu` | `formatters` (text/JSON) and `custom` (`.custom-gcl` lookup, YAML errors, Validate) |
 | `doccmt.vu` | formatDocComment with go/doc/comment's parser and Printer.Comment (only what changes the text: curly quotes, list and code indentation, headings, link definitions moved to the end) |
 
 To find a check: `grep -n 'SA4006\|"S1002"' *.vu`.
@@ -77,21 +89,41 @@ settings.
 
 ## goimports
 
-- `vgolint imp-debug [-l PREFIXES] [-d] FILE` prints a file as goimports formats it (without the
-  package names of fix.go's third pass, which come from the type checker in `run`).
-- fix.go on code that compiles: every import is used and no reference is missing once the real
-  package names are loaded, so nothing is added or removed; only the third pass's SetImportName
-  can apply (an unnamed import whose package name differs from ImportPathToAssumedName's guess).
-  Not ported: removing unused imports, adding missing ones (stdlib and module candidates), cgo's
-  "C" decls are kept apart as mergeImports does but not tested (vgolint skips cgo packages).
-- The comparison: `tools/imp_mangle.py SEED FRACTION FILES` rewrites import blocks in place
-  (shuffled, regrouped, split into several declarations, comments, duplicate blank imports,
-  aliases, empty blocks); `tools/imp_unalias.py NAMES FILES` drops aliases that equal a package
-  name goimports doesn't assume (NAMES: `go list -deps -f '{{.ImportPath}} {{.Name}}'` lines), so
-  the third pass puts them back; `tools/impcases/` is a module of 33 hand-made cases (cgo, local
-  prefixes, renames, comments); compare with `tools/gofmt_cmp.sh` (pointing it at the binary).
+- `vgolint imp-debug [-l PREFIXES] [-d] FILE` prints a file as goimports formats it, with the
+  working directory's environment (module, module cache), as `fmt` would.
+- fix.go's passes as x/tools v0.50.0 has them (impfix.vu), with the ProcessEnv golangci-lint gives
+  it (impenv.vu): a fresh `go env` / `go list -m` per IEnv, the module resolver's roots (deps under
+  the module cache only add errors x/tools files under "" and ignores, so the module cache scan
+  finds them), no module index. Where golangci-lint iterates Go maps (stdlib candidates of the same
+  name, `addStdlibCandidates`), vgolint takes x/tools' manifest order: ties like text/template vs
+  html/template come out differently from run to run in golangci-lint.
+- Paths: the file's folder comes from the absolute path (`fmt`: the argument as given, `--stdin`:
+  the working directory), distances (`filepath.Rel` separators) from vgolint's getcwd (Go's
+  os.Getwd prefers $PWD: a symbolic link in the working directory can change which of two equally
+  good candidates wins).
+- The comparison: `tools/imp_fixtests.py` writes the Go sources of x/tools' own imports tests as
+  one package each; `tools/imp_corpus.py SEED N OUT` copies N package folders from the module cache
+  and drops, thins or pads their imports; then `fmt -d`, `run` (text, JSON) and `run --fix` with
+  both tools (the scratch scripts fcmp/jcmp/fixcmp do it). `tools/impcases/` (33 cases),
+  `tools/imp_mangle.py`, `tools/imp_unalias.py` as before; `tools/gofmt_cmp.sh` for `run`.
 - The release tags (go1.1 up to the toolchain's) come from `go list`'s build context with the
   other build tags (main.vu, `@gover=` in `c.build_tags`; load.vu `tag_true`).
+
+## typecheck
+
+- golangci-lint's loader parses each file without AllErrors; a package with errors (its own go
+  list errors, parse errors, type errors) is "ill-typed", its errors become `typecheck` issues
+  (pkgerrors: no position means line 1 of GoFiles[0], text ": " + error) and the runner cancels the
+  others, so a run with one reports typecheck issues alone. vgolint: `lint_one` sends a package with
+  a file parse.vu rejects (or two package names: `mixed_packages`) to `parse_failed` (perr's
+  errors), Res.errs `TC_ERR`; run_lint then reports the typecheck issues of every such package
+  alone, plus, when a linter loads types (`cfg.needs_types`), the go command's compile errors of
+  those packages (`require_compiled`).
+- Strict runs (`CI`, `VGOLINT_REQUIRE_ALL`) with a types linter run `go list -e -export` with
+  `compile_tmpl()` (each package's Error and DepsErrors, Go-quoted: `go_strings`), mapped in
+  `require_compiled` as go/packages and golangci-lint map them; `add_parse_issues` adds the parse
+  errors of those packages. `tools/tc_cmp.sh VGOLINT DIR PKG...` compares a case folder under four
+  linter sets, strict and not.
 
 ## Helpers in sc.vu
 
