@@ -1560,8 +1560,9 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   # (cobra's part: the command, its flags, -h, arguments; the hidden *-debug commands are vgolint's)
   var cp = cli.P("", 2, [], [], [], "")
-  if not cmd.endswith("-debug"): cp = cli.prepare(argv)
-  if cp.path == "":
+  let hidden = cmd.endswith("-debug") or cmd in ["rx-check", "swag-cap"]
+  if not hidden: cp = cli.prepare(argv)
+  if cp.path == "" and not hidden:
     if cli.flag(cp, "version") == "true":
       print("golangci-lint has version 2.14.0 built with vgolint (Vu) from vu on 2026-11-24")
       return
