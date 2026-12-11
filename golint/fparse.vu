@@ -634,7 +634,7 @@ fn field_decl(var p: FP) -> Int:
     p.t.p0[typ] = star
     p.t.a[typ] = x
   else:
-    error(&p, "expected field name or embedded type")
+    error(&p, "expected field name or embedded type" + found(p))
     return -1
   var tag = -1
   if p.tok == T_STRING:
@@ -730,7 +730,7 @@ fn param_decl(var p: FP, name: Int, tsets: Bool, var nm: Int) -> Int:
   elif ptok == T_ELLIPSIS:
     return dots_type(&p)
   else:
-    error(&p, "expected ')'")
+    error(&p, "expected ')'" + found(p))
     return -1
   if tsets and p.tok == T_OR and typ >= 0: typ = embedded_elem(&p, typ)
   return typ
@@ -910,7 +910,7 @@ fn embedded_term(var p: FP) -> Int:
   let t = try_ident_or_type(&p)
   if t < 0:
     let pos = p.pos
-    error(&p, "expected ~ term or type")
+    error(&p, "expected ~ term or type" + found(p))
     return bad_expr(&p, pos, p.pos)
   return t
 
@@ -1442,7 +1442,7 @@ fn if_stmt(var p: FP) -> Int:
     elif p.tok == T_LBRACE:
       els = block_stmt(&p)
       expect_semi(&p)
-    else: error(&p, "expected if statement or block")
+    else: error(&p, "expected if statement or block" + found(p))
   else: expect_semi(&p)
   let n = node(&p.t, IF)
   p.t.p0[n] = pos

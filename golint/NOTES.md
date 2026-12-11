@@ -36,6 +36,11 @@ this file says where things are. Keep it current when you move things.
 | `goimports.vu` | the goimports formatter (x/tools v0.50.0's imports.Process): fix.go's effect on code that compiles (`set_import_names`: unnamed imports whose package name isn't the assumed one get it), `merge_imports`, x/tools' own `sort_imports`/`sort_specs` (groups by `import_group` and LocalPrefix, comments moved after their spec, lines merged), `add_import_spaces`, then gofmt without -s; `pdq_sort` is Go's sort.Sort (not stable: equal specs and comments land where Go puts them); called from main.vu's `goimports_issues`, which takes the package names from the type checker |
 | `fparse.vu` | go/parser for the printer: its own flat tree (`FT`) with every go/ast position (token.Pos: offset + 1), comment groups and lead/line comments as go/parser forms them; `npos`/`nend` are go/ast's Pos/End. Separate from parse.vu, which the linters use |
 | `printer.vu` | go/printer (printer.go and nodes.go, function for function), `nodeSize`'s RawFormat printer (it stops once the node can't fit), gobuild.go, text/tabwriter and the trimmer |
+| `gofumpt.vu` | gofumpt v0.12.0 (`format`, `file`: its rules in its order, on fparse's tree and line table; `lang_of`, the Go version from `run.go` or go.mod); the `extra` rules (group-params, clothe-returns); called from main.vu's `gofumpt_issues` |
+| `gci.vu` | gci v0.13.7 as golangci-lint 2.14.0 runs it: sections (`parse_sections`, golangci-lint's default-tail quirk in metafmt's `gci_sections`), `custom-order`, `no-lex-order`, `localmodule` (`go env GOMOD`), the standard list of Go 1.27 (`std_list`); `load_format` is gci's own import parser (its offsets include one byte past each spec), then gofmt without -s |
+| `golines.vu` | golines v0.15.0's shorten.Process: rounds of `annotate` (`//golines:shorten:N` lines), `format_file` (golines' format.go on fparse's tree: `owner`/`tail` are the nodes whose Start/End decorations end with an annotation), then the line breaks it sets turned into text edits (`apply_spaces`) and the file printed; struct tag alignment (`format_struct_tags`, ldez/structtags' parser), `shorten_comments`. dave/dst's restorer is emulated where it shows: comment attachment (`hanging`: comments that become a statement's End decorations; `outer_end_kind`: a same-line comment moved below a value spec lines up as its Comment field), annotations indented as their node, doc comments not reformatted (`FT.nodoc`) unless the file has an import block (go/format.Node prints it twice) |
+| `metafmt.vu` | golangci-lint's MetaFormatter: the formatters' order (gofmt, gofumpt, goimports, swaggo, gci, golines), each one's settings from `formatters.settings` (`fcfg`), `format` applies the enabled ones to one file with golangci-lint's warnings; shared by `fmt` and `run --fix` |
+| `fmtcmd.vu` | `vgolint fmt`: its pflag parsing and help, the walk (filepath.Walk order, vendor/testdata/dot folders skipped), `formatters.exclusions` (paths, generated), `--diff`/`--diff-colored` (chroma's escapes)/`--stdin`, exit codes |
 | `doccmt.vu` | formatDocComment with go/doc/comment's parser and Printer.Comment (only what changes the text: curly quotes, list and code indentation, headings, link definitions moved to the end) |
 
 To find a check: `grep -n 'SA4006\|"S1002"' *.vu`.
@@ -184,6 +189,20 @@ the duplication costs. What would make it cheap is a list (and so an Ast or a Pr
 frozen shared prefix and grows privately: reads index the shared part or the own part transparently,
 `push` goes to the own part (a frozen base Prog every worker extends without copying). Vu's `Shared`
 values are read-only and `copy` is deep, so today it's either copied or not extendable.
+
+## Formatters
+
+- `fmt`, `run` (issues "File is not properly formatted") and `run --fix` all go through metafmt.vu's
+  chain; `run` gives each formatter's issues from `gofmt.issues_of` (the diff of the file against
+  its formatted text).
+- The comparison: `vgolint fmt -d` and golangci-lint's over copies of x/tools v0.50.0, x/net,
+  x/crypto and x/mod (2370 files) per config, then `run` text/JSON and `run --fix` on each module.
+  Two golangci-lint processes can't run at once ("parallel golangci-lint is running"): run the
+  reference ones one after another.
+- golines: when a case differs, print each round's annotated and edited text (a temporary eprint
+  in `format`) and compare with what dst would restore: most differences were in where dst attaches
+  a comment and the column it gives it (go/printer's writeCommentPrefix applies a pending unindent
+  only to a comment aligned with the next token).
 
 ## --fix
 

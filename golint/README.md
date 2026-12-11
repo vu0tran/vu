@@ -395,7 +395,19 @@ it (`golangci-lint cache clean`) before comparing.
 | `version`, `--version` | prints `golangci-lint has version 2.14.0 built with vgolint (Vu) ...` |
 | `config path`, `config verify` | path: supported; verify: loads and validates the config (no JSON-schema check) |
 | `cache clean`, `cache status` | vgolint's own cache |
-| `fmt`, `migrate`, `custom`, `formatters` | not yet |
+| `fmt` | supported (below): gofmt, gofumpt, goimports, gci and golines; not swaggo |
+| `migrate`, `custom`, `formatters` | not yet |
+
+### `fmt`
+
+`-c/--config`, `--no-config`, `-E/--enable` (replaces `formatters.enable`), `-d/--diff`,
+`--diff-colored`, `--stdin`, file and folder arguments; `formatters.settings` and
+`formatters.exclusions` (`paths`, `warn-unused`, `generated: lax|strict|disable`). Files are walked,
+written, diffed (`--diff-colored` with chroma's escapes) and reported as golangci-lint 2.14.0 does:
+the same messages for bad flags and configs, warnings for files that don't parse
+(`(NAME) formatting file PATH: ERR`), exit code 1 when `--diff` found something. The formatters run
+in golangci-lint's order (gofmt, gofumpt, goimports, swaggo, gci, golines) and the same chain
+formats the files `run --fix` changes. An enabled swaggo is skipped with a warning.
 
 ### `run` flags
 
@@ -436,7 +448,12 @@ Bad usage gives golangci-lint's messages and exit code 3 (`unknown flag`, `inval
   disable|settings|exclusions` (`generated: strict|lax|disable`, `presets`, `rules` with
   `path/path-except/text/source/linters`, `paths`, `paths-except`, `warn-unused`),
   `issues.max-*|uniq-by-line|new*|whole-files|fix`, `severity.default|rules`, `formatters.enable|
-  settings|exclusions.paths` (gofmt's `simplify` and `rewrite-rules`). Flags override the file; `-E/-D/--build-tags` append, as in golangci-lint.
+  settings|exclusions` (gofmt's `simplify` and `rewrite-rules`; goimports' `local-prefixes`;
+  gofumpt's `module-path`, `extra-rules` with its deprecation warning, `extra.*`, the language
+  version from `run.go` or go.mod; gci's `sections` with golangci-lint's default tail, `custom-order`,
+  `no-lex-order` (`no-inline-comments` and `no-prefix-comments` are read but, as in gci v0.13.7,
+  change nothing); golines' `max-len`, `tab-len`,
+  `shorten-comments`, `reformat-tags`, `chain-split-dots`). Flags override the file; `-E/-D/--build-tags` append, as in golangci-lint.
 - Validation with golangci-lint's messages: exclusion rules (two conditions, path vs path-except,
   regexps), presets, sort-order, path-mode, relative-path-mode, modules-download-mode, durations,
   severity rules, unknown linters and groups.
@@ -491,7 +508,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
 | unparam | 77 | not yet |
-| gofumpt | 74 | not yet |
+| gofumpt | 74 | yes (v0.12.0: `module-path`, `extra-rules`, `extra`, the Go version) |
 | copyloopvar | 68 | yes (check-alias; off below Go 1.22) |
 | nakedret | 66 | yes (max-func-lines) |
 | asciicheck | 57 | yes |
@@ -499,12 +516,23 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | predeclared | 35 | yes (ignore, qualified-name) |
 | gocyclo | 31 | yes (min-complexity, `//gocyclo:ignore`) |
 
-Also: lll and depguard (as golangci-lint 2.14.0 runs them).
+Also: lll and depguard (as golangci-lint 2.14.0 runs them), and the formatters gci (v0.13.7) and
+golines (v0.15.0) in `run`, `run --fix` and `fmt`.
 
 Enabled linters that vgolint doesn't implement are skipped with one stderr warning
 (`VGOLINT_QUIET=1` silences it); nolintlint then doesn't judge directives naming them.
 
 ## Parity
+
+- Formatters (2026-12-11), `fmt -d` over copies of x/tools v0.50.0, x/net v0.59.0, x/crypto
+  v0.57.0 and x/mod v0.41.0 (2370 files), byte for byte (stdout, stderr, exit code) under each
+  config: gofmt, goimports, gofumpt (plain, all extras, Go 1.12), gci (default; custom order with
+  three sections; seven with localmodule outside a module: the same error), the four together, golines (default; max-len 80 with
+  tab-len 8 and shorten-comments; 120 with reformat-tags and chain-split-dots off; 60 with
+  shorten-comments; 60 after all four other formatters), and no formatter. `run` (text and JSON)
+  and `run --fix` identical on each module with gofumpt, gci, golines and all of them. Also
+  identical: gofumpt's 100 testdata files, gci's 19 cases, golines' 25 testdata files and 15
+  hand-written ones under seven golines settings, and `tools/fixcases` (gofumpt, gci, golines).
 
 - Default linters (`default: standard`), no limits, against golangci-lint 2.5.0 (2026-11-09):
   - golang.org/x/{tools (go, internal, refactor), net, text, crypto, mod, sync}: 3151 of the 3151
@@ -572,6 +600,19 @@ costs the no-change run of x/text 99 ms where one entry took 54. Cached and unca
 the same byte for byte (stdout, stderr, exit code) on the 21 corpus modules under the four
 configs, cold and warm (168 runs), and on x/text, net and dns.
 
+Formatters, `fmt -d` over the 2370 files above (instructions retired by the whole process, one
+run each; wall times on a loaded machine):
+
+| formatters | golangci-lint | vgolint |
+|---|---:|---:|
+| gofmt | 10.9 G | 5.4 G |
+| goimports | 69.5 G | 11.7 G |
+| gofumpt | 23.4 G | 11.7 G |
+| gci | 22.5 G | 6.5 G |
+| golines | 91.4 G (6.0 s) | 24.4 G (2.0 s) |
+| golines, max-len 80, tab-len 8, shorten-comments | 170.6 G (11.3 s) | 40.5 G (3.4 s) |
+| gofmt, gofumpt, goimports, gci, golines (max-len 60) | 313.7 G (34.3 s) | 77.0 G (6.4 s) |
+
 ## Tools
 
 `tools/gd.py` (default linters vs saved golangci-lint findings), `tools/cmp_cfg.py` (any config),
@@ -582,7 +623,9 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 
 ## Not done
 
-- Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
+- The swaggo formatter. In `fmt`, goimports doesn't add missing imports or remove unused ones
+  (as in `run`, it makes the change goimports makes to code that compiles). A file that doesn't
+  parse gets go/parser's first error only, without its "(and N more errors)".
 - revive's 82 non-default rules; gocritic, gosec, bodyclose, unparam and the rest of the long tail.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.

@@ -152,6 +152,7 @@ fn has_multiple_entries(lines: [Str]) -> Bool:
 type Gl:
   o: Opts
   owner: {Int: Bool}      # the nodes whose Start decorations end with an annotation
+  tail: {Int: Bool}       # the nodes whose End decorations do
   before: {Int: Int}      # Before set by golines: 0 none, 1 a new line
   after: {Int: Int}
   tags: {Int: Str}        # struct tags golines aligned
@@ -166,7 +167,7 @@ fn has_recursive(g: Gl, t: FT, n: Int) -> Bool:
   if k == FUNCDECL:
     let ft = t.d[n]
     return ft >= 0 and t.b[ft] >= 0 and has_recursive(g, t, t.b[ft])
-  if k == FIELD: return has_recursive(g, t, t.c[n])
+  if k == FIELD: return n in g.tail or has_recursive(g, t, t.c[n])
   if k == SELECTOR: return has(g, t.b[n]) or has(g, t.a[n])
   if k == CALL:
     if has_recursive(g, t, t.a[n]): return true
@@ -971,6 +972,27 @@ fn owners(t: FT) -> {Int: Bool}:
       if i in first: out[first[i]] = true
   return out
 
+# The nodes whose End decorations end with an annotation: one followed by a closing token (no
+# decoration point before it) attaches back to the End of the outermost node ending before it.
+fn tails(t: FT) -> {Int: Bool}:
+  var out: {Int: Bool} = {}
+  for g in t.comments:
+    for ci in 0..llen(t, t.a[g]):
+      let c = at(t, t.a[g], ci)
+      if not t.s[c].startswith(PREFIX): continue
+      var i = nend(t, c) - 1
+      while i < t.src.len and is_ws(t.src[i]): i += 1
+      if i >= t.src.len or not (t.src[i] == ')' or t.src[i] == ']' or t.src[i] == '}'): continue
+      var p = npos(t, c) - 1
+      var nl = 0
+      while p > 0 and is_ws(t.src[p - 1]):
+        if t.src[p - 1] == '\n': nl += 1
+        p -= 1
+      if p <= 0 or comment_ending(t, p) >= 0: continue
+      let n = outer_end(t, p)
+      if n >= 0: out[n] = true
+  return out
+
 # ---- comments (internal/comments)
 
 fn is_directive_line(l: Str) -> Bool:
@@ -1049,7 +1071,7 @@ fn format(src: Str, o: Opts, var err: Str) -> Str:
       err = line_col_err(content, pe)
       return ""
     index_comments(&t, content)
-    var g = Gl(o, owners(t), {}, {}, {})
+    var g = Gl(o, owners(t), tails(t), {}, {}, {})
     format_file(&g, &t)
     let edited = apply_spaces(g, t)
     var t2 = fparse.parse(edited, &pe)
