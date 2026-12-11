@@ -15,10 +15,12 @@ import scan
 import tail_core
 import fparse
 import printer
+import sc_g3
+import sc_g4
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -34,6 +36,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "funcorder"): funcorder(g, &l, c, nodes)
   if cfg.is_enabled(c, "exptostd"): exptostd(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "fatcontext"): fatcontext(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "gochecksumtype"): gochecksumtype(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -1276,3 +1279,250 @@ fn src_print(src: Str, off: Int, kind: Int, define: Bool, fresh: Bool) -> Str:
   var out = ""
   swap(&out, &p.out)
   return printer.trim_text(printer.tabwriter(out))
+
+# ---- gochecksumtype (alecthomas/go-check-sumtype v0.5.1-0.20260828200218-ae6904d28606)
+
+# A //sumtype:decl: the type's name, its position (Location: "file:line:col") and the error position
+type GstDecl:
+  name: Str
+  fi: Int
+  pos: Int
+  loc: Str
+
+type GstDef:
+  name: Str
+  loc: Str
+  iface: Int
+  variants: [Int]
+
+# The decls of a package's files (findSumTypeDecls): every GenDecl whose doc has a line starting
+# //sumtype:decl names its last type spec
+fn gst_decls(t: ast.Ast, p: pkg.Pkg, c: cfg.Cfg) -> [GstDecl]:
+  var out: [GstDecl] = []
+  var groups: [[Int]] = []
+  for fi in 0..p.paths.len: groups.push(cgroups(p, fi))
+  for n in 0..t.k.len:
+    if t.k[n] != ast.N_GENDECL: continue
+    let fi = t.file[n]
+    if fi < 0 or fi >= p.paths.len: continue
+    let dg = gst_doc(p, fi, groups[fi], t.pos[n])
+    if dg.len == 0: continue
+    var marked = false
+    let cm = p.comments[fi]
+    for k in dg[0]..dg[0] + dg[1]:
+      if p.srcs[fi][cm[3 * k]..cm[3 * k + 1]].startswith("//sumtype:decl"): marked = true
+    if not marked: continue
+    var ts = -1
+    for sp in ast.items(t, t.a[n]):
+      if t.k[sp] == ast.N_TYPESPEC: ts = sp
+    if ts < 0: continue
+    let nm = tail_core.nm(t, t.a[ts])
+    let pos = t.pos[t.a[ts]]
+    let lines = p.lines[fi]
+    let ln = pkg.line_of(lines, pos)
+    let loc = cfg.abs_path(c.cwd, p.paths[fi]) + ":{ln}:{pos - lines[ln - 1] + 1}"
+    out.push(GstDecl(nm, fi, pos, loc))
+  return out
+
+# The doc comment group of a declaration at pos (go/parser's lead comment): [first, count] or []
+fn gst_doc(p: pkg.Pkg, fi: Int, groups: [Int], pos: Int) -> [Int]:
+  let cm = p.comments[fi]
+  var last = -1
+  var gi = 0
+  while gi < groups.len:
+    let k0 = groups[gi]
+    let gend = cm[3 * (k0 + groups[gi + 1] - 1) + 1]
+    if gend > pos: break
+    last = gi
+    gi += 2
+  if last < 0: return []
+  let k0 = groups[last]
+  let cnt = groups[last + 1]
+  let lines = p.lines[fi]
+  # (the comments after the token before the declaration only)
+  for k in k0 + cnt..cm.len / 3:
+    if cm[3 * k] < pos: return []
+  let prev = cm[3 * k0 + 2]
+  if prev > 0 and pkg.line_of(lines, prev) == pkg.line_of(lines, cm[3 * k0]): return []
+  if pkg.line_of(lines, cm[3 * (k0 + cnt - 1) + 1]) + 1 != pkg.line_of(lines, pos): return []
+  return [k0, cnt]
+
+fn gst_scope_names(var g: tc.Prog, fs: Fs, q: Int) -> [Str]:
+  if g.pk[q].lazy:
+    for lf in 0..g.pk[q].lparsed.len: tc.ensure_file(&g, fs, q, lf)
+  var names: [Str] = []
+  for k, _ in g.pk[q].scope: names.push(k + "")
+  names.sort()
+  return names
+
+fn gst_indirect(g: tc.Prog, t: Int) -> Int:
+  var x = t
+  while x > 0 and g.tk[x] == tc.TY_PTR: x = g.ta[x]
+  return x
+
+fn gst_implements(var g: tc.Prog, fs: Fs, t: Int, iu: Int) -> Bool:
+  if sc_g3.implements(&g, fs, t, iu): return true
+  let pt = tc.ptr_to(&g, t)
+  return sc_g3.implements(&g, fs, pt, iu)
+
+# newSumTypeDef for decl d of package q: the def, or an error message (err)
+fn gst_def(var g: tc.Prog, fs: Fs, q: Int, d: GstDecl, var err: Str) -> GstDef:
+  let none = GstDef("", "", 0, [])
+  let o = tc.scope_get(&g, fs, q, d.name)
+  if o < 0:
+    err = "type '" + d.name + "' is not defined"
+    return none
+  let ot = tc.obj_type(&g, fs, o)
+  let iu = tc.under(&g, fs, ot)
+  if g.ok[o] != tc.O_TYPE or iu <= 0 or g.tk[iu] != tc.TY_IFACE:
+    err = "type '" + d.name + "' is not an interface"
+    return none
+  var sealed = false
+  for m in sc_g3.iface_methods(&g, fs, iu, 0):
+    if not is_upper_start(g.oname[m]): sealed = true
+  if not sealed:
+    err = "interface '" + d.name + "' is not sealed (sealing requires at least one unexported method)"
+    return none
+  var vs: [Int] = []
+  for name in gst_scope_names(&g, fs, q):
+    let v = tc.scope_get(&g, fs, q, name)
+    if v < 0 or g.ok[v] != tc.O_TYPE: continue
+    # (an alias is a *types.Alias, not a *types.Named)
+    let vd = g.odecl[v]
+    let vp = g.opkg[v]
+    if vp >= 0 and vd >= 0 and vd < g.pk[vp].t.k.len and g.pk[vp].t.k[vd] == ast.N_TYPESPEC and g.pk[vp].t.f[vd] == 1: continue
+    let ty = tc.obj_type(&g, fs, v)
+    if ty <= 0 or g.tk[ty] != tc.TY_NAMED: continue
+    let tu = tc.under(&g, fs, ty)
+    if sc_g4.identical(&g, fs, tu, iu, 0): continue
+    if tc.tlist(g, ty).len > 0 or g.ta[ty] in g.otp: continue
+    if gst_implements(&g, fs, ty, iu): vs.push(v)
+  return GstDef(d.name + "", d.loc + "", iu, vs)
+
+fn gochecksumtype(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let dflt = tail_core.sbool(c, "gochecksumtype", "default-signifies-exhaustive", true)
+  let shared = tail_core.sbool(c, "gochecksumtype", "include-shared-interfaces", false)
+  var defs: [GstDef] = []
+  for d in gst_decls(g.pk[pi].t, p, c):
+    var err = ""
+    let df = gst_def(&g, fs, pi, d, &err)
+    if err != "":
+      l.out.push(pkg.Issue(d.fi, d.pos, "gochecksumtype", err, l.out.len, -1, "", false, ""))
+      continue
+    defs.push(df)
+  # (the sum types of the direct imports: their facts)
+  var seen: {Int: Bool} = {}
+  var imps: [Int] = []
+  for fi in 0..g.pk[pi].iname.len:
+    for k, _ in g.pk[pi].iname[fi]:
+      let q = g.pk[pi].iname[fi][k]
+      if q >= 0 and q != pi and not (q in seen):
+        seen[q] = true
+        imps.push(q)
+  for q in imps:
+    if g.pk[q].std or g.pk[q].dpi < 0: continue
+    var more = gst_import_defs(&g, fs, q, c)
+    for df in more:
+      var vs: [Int] = []
+      for v in df.variants: vs.push(v)
+      defs.push(GstDef(df.name + "", df.loc + "", df.iface, vs))
+  if defs.len == 0: return
+  var roots: [Int] = []
+  for x in g.pk[pi].roots: roots.push(x)
+  for root in roots:
+    var st = [root]
+    while st.len > 0:
+      let n = st.pop()
+      vet_kids(g.pk[pi].t, n, &st)
+      if g.pk[pi].t.k[n] != ast.N_TYPESWITCH: continue
+      gst_switch(&g, fs, &l, c.cwd, n, defs, dflt, shared)
+
+fn gst_import_defs(var g: tc.Prog, fs: Fs, q: Int, c: cfg.Cfg) -> [GstDef]:
+  var out: [GstDef] = []
+  let di = g.pk[q].dpi
+  var paths: [Str] = []
+  var srcs: [Str] = []
+  var any = false
+  let nf = g.dps[di].value.ixs.len
+  for lf in 0..nf:
+    var src = ""
+    if lf < g.dps[di].value.srcs.len: src = g.dps[di].value.srcs[lf] + ""
+    elif lf < g.dps[di].value.paths.len: src = fs.read(g.dps[di].value.paths[lf]) else ""
+    if src.find("//sumtype:decl") >= 0: any = true
+    srcs.push(src)
+    paths.push((g.dps[di].value.paths[lf] + "") if lf < g.dps[di].value.paths.len else "")
+  if not any: return out
+  var tp = pkg.new_pkg(g.pk[q].dir)
+  var kw = scan.keywords()
+  for i in 0..srcs.len: let _ = pkg.add_file(&tp, paths[i], srcs[i] + "", &kw)
+  for d in gst_decls(tp.t, tp, c):
+    var err = ""
+    let df = gst_def(&g, fs, q, d, &err)
+    if err == "": out.push(df)
+  return out
+
+fn gst_switch(var g: tc.Prog, fs: Fs, var l: L, l_cwd: Str, n: Int, defs: [GstDef], dflt: Bool, shared: Bool):
+  let pi = l.pi
+  let guard = g.pk[pi].t.b[n]
+  var ta = -1
+  if g.pk[pi].t.k[guard] == ast.N_ASSIGN: ta = ast.item(g.pk[pi].t, g.pk[pi].t.b[guard], 0)
+  else: ta = g.pk[pi].t.a[guard]
+  if ta < 0 or g.pk[pi].t.k[ta] != ast.N_TYPEASSERT: return
+  let x = g.pk[pi].t.a[ta]
+  let ty = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, -1)
+  if ty <= 0: return
+  let u = tc.under(&g, fs, ty)
+  var di = -1
+  for i in 0..defs.len:
+    if sc_g4.identical(&g, fs, u, defs[i].iface, 0):
+      di = i
+      break
+  if di < 0: return
+  var cases: [Int] = []
+  var dclause = -1
+  for cl in ast.items(g.pk[pi].t, g.pk[pi].t.c[n]):
+    if g.pk[pi].t.a[cl] < 0:
+      if dclause < 0: dclause = cl
+    else:
+      for e in ast.items(g.pk[pi].t, g.pk[pi].t.a[cl]): cases.push(e)
+  if dflt and dclause >= 0 and not gst_panics(g.pk[pi].t, dclause): return
+  var tys: [Int] = []
+  for e in cases:
+    let et = tc.expr(&g, fs, pi, g.pk[pi].t.file[e], e, -1)
+    tys.push(gst_indirect(g, et))
+  var missing: [Str] = []
+  var vs: [Int] = []
+  for v in defs[di].variants: vs.push(v)
+  for v in vs:
+    let vt0 = tc.obj_type(&g, fs, v)
+    let vt = gst_indirect(g, vt0)
+    var found = false
+    for t2 in tys:
+      if t2 <= 0: continue
+      if sc_g4.identical(&g, fs, vt, t2, 0):
+        found = true
+        break
+      if shared:
+        let t2u = tc.under(&g, fs, t2)
+        if t2u > 0 and g.tk[t2u] == tc.TY_IFACE and gst_implements(&g, fs, vt, t2u):
+          found = true
+          break
+    if found: continue
+    let vu = tc.under(&g, fs, vt)
+    if vu > 0 and g.tk[vu] == tc.TY_IFACE: continue
+    missing.push(g.oname[v] + "")
+  if missing.len == 0: return
+  missing.sort()
+  var msg = "exhaustiveness check failed for sum type " + go_quote(defs[di].name) + " (from " + defs[di].loc + "): missing cases for " + ", ".join(missing)
+  # (golangci-lint's path_shortener)
+  msg = msg.replace(l_cwd + "/", "").replace(l_cwd, "")
+  l.out.push(pkg.Issue(g.pk[pi].t.file[n], g.pk[pi].t.pos[n], "gochecksumtype", msg, l.out.len, -1, "", false, ""))
+
+fn gst_panics(t: ast.Ast, cl: Int) -> Bool:
+  let body = ast.items(t, t.b[cl])
+  if body.len != 1 or t.k[body[0]] != ast.N_EXPRSTMT: return false
+  let e = t.a[body[0]]
+  if t.k[e] != ast.N_CALL: return false
+  let f = t.a[e]
+  return t.k[f] == ast.N_IDENT and tail_core.nm(t, f) == "panic"
