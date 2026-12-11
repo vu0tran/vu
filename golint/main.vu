@@ -363,6 +363,22 @@ fn fix_edits(issue: proc.Iss) -> [Edit] throws:
       out.push(Edit(start, end, text))
   return out
 
+# The fixer's error for the first edit of a linter's fix that ends before it starts ("" for none).
+fn invalid_fix(all: [proc.Iss]) -> Str:
+  for issue in all:
+    if issue.fix == "" or issue.linter in ["gofmt", "goimports", "gofumpt", "gci", "golines", "swaggo"]: continue
+    let d = doc.parse_json("{{" + issue.fix[1..issue.fix.len] + "}}")
+    let fixes = doc.get(d, d.root, "SuggestedFixes")
+    if fixes < 0 or d.kind[fixes] != doc.K_SEQ: continue
+    for fx in d.kids[fixes]:
+      let edits = doc.get(d, fx, "TextEdits")
+      if edits < 0 or d.kind[edits] != doc.K_SEQ: continue
+      for ed in d.kids[edits]:
+        let start = doc.int_of(d, doc.get(d, ed, "Pos"), -1)
+        let end = doc.int_of(d, doc.get(d, ed, "End"), -1)
+        if start > end: return "\"" + issue.linter + "\" suggests invalid fix: pos ({start}) > end ({end})"
+  return ""
+
 # x/tools' diff.SortEdits order (by start, then end: an insertion before a deletion at the same
 # place), exact duplicates dropped; at returns where two edits overlap (-1 for none)
 fn sort_edits(var edits: [Edit], var at: Int):
@@ -2312,7 +2328,11 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
 fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], perrs: [Str], warnings: [Str], fix: Bool, package_args: [Str], tm: Bool, t0: Float) throws:
   # (--fix: what was fixed isn't printed; the rest is, as found before the files changed, as
   # golangci-lint's fixer does)
-  if fix and perrs.len == 0:
+  # (an edit ending before it starts stops the fixer, which then drops every issue)
+  var fix_warn = ""
+  if fix and perrs.len == 0: fix_warn = invalid_fix(all)
+  if fix_warn != "": all = []
+  elif fix and perrs.len == 0:
     let fixed = apply_fixes(fs, os, ffi, c, all, package_args)?
     if fixed.len > 0:
       var rest: [proc.Iss] = []
@@ -2324,6 +2344,7 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   while wi + 1 < warnings.len:
     eprint("level=warning msg=\"[" + warnings[wi] + "] " + warnings[wi + 1].replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
     wi += 2
+  if fix_warn != "": eprint("level=warning msg=\"[runner] Failed to fix issues: " + fix_warn.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
   # run-wide limits, display paths, sorting
   var shown = proc.limit(&all, c)
   for k in 0..shown.len:
