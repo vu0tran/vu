@@ -1,0 +1,679 @@
+# exhaustive (github.com/nishanths/exhaustive v0.13.0) as golangci-lint 2.14.0 runs it: enum switch
+# statements (and, with check: map, map literals keyed by an enum) missing members. An enum is a
+# named integer, float or string type with constants of that type declared in its own scope
+# (findEnums: worked out per package, as the analyzer's facts, for imported packages too). The
+# //exhaustive: directives are read from ast.NewCommentMap's comments of the switch or of the map
+# literal's enclosing nodes (gofmt.comment_map on fparse's tree of the files that have one).
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import rx
+import fparse
+import gofmt
+import deprecated
+import tail_core
+from tail_core import L
+from scan import K_CONST, K_TYPE, T_INT, T_FLOAT
+
+const D_IGNORE = 1
+const D_ENFORCE = 2
+const D_IGN_DCR = 4
+const D_ENF_DCR = 8
+
+# an enum's members, in declaration order
+type Mem:
+  names: [Str]
+  keys: [Int]   # position order: file * 2^32 + offset
+  vals: [Str]   # constant value keys
+
+type Cx:
+  pi: Int
+  parent: [Int]
+  enums: {Int: {Int: Int}}   # package -> enum type object -> index in mems (findEnums done)
+  mems: [Mem]
+  ign_mem: [rx.Rx]
+  ign_type: [rx.Rx]
+  pkg_only: Bool
+  # the target's files' comment maps, for those with a directive: "kind:pos:end" -> comment texts of
+  # each group associated with that node (as lists, in order)
+  cmap: {Str: [[Str]]}
+  out: [Dg]
+  tcm: [[Int]] = []   # the target's comments (pkg.Pkg.comments)
+  tsrc: [Str] = []    # the target's sources that have a directive ("" for the others)
+
+type Dg:
+  fi: Int
+  pos: Int
+  msg: Str
+
+fn run(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let pi = l.pi
+  let s = cfg.lsettings(c, "exhaustive")
+  # (golangci-lint sets each list through flag.Value.Set, which appends to the default ["switch"])
+  var check = ["switch"]
+  let cn = doc.get(c.d, s, "check")
+  if doc.is_set(c.d, cn):
+    let xs = doc.strs_of(c.d, cn)
+    for x in xs:
+      let v = x.strip()
+      if not (v in check): check.push(v + "")
+  let dse = doc.bool_of(c.d, doc.get(c.d, s, "default-signifies-exhaustive"), false)
+  let dcr = doc.bool_of(c.d, doc.get(c.d, s, "default-case-required"), false)
+  let exs = doc.bool_of(c.d, doc.get(c.d, s, "explicit-exhaustive-switch"), false)
+  let exm = doc.bool_of(c.d, doc.get(c.d, s, "explicit-exhaustive-map"), false)
+  var x = Cx(pi, [-1] * g.pk[pi].t.k.len, {}, [], [], [], doc.bool_of(c.d, doc.get(c.d, s, "package-scope-only"), false), {}, [])
+  let im = doc.str_of(c.d, doc.get(c.d, s, "ignore-enum-members"), "")
+  if im != "": x.ign_mem.push(rx.compile(im))
+  let it = doc.str_of(c.d, doc.get(c.d, s, "ignore-enum-types"), "")
+  if it != "": x.ign_type.push(rx.compile(it))
+  for cm in p.comments:
+    var xs: [Int] = []
+    for v in cm: xs.push(v)
+    x.tcm.push(xs)
+  for n in nodes:
+    var st: [Int] = []
+    vet_kids(g, pi, n, &st)
+    for k in st: x.parent[k] = n
+  for fi in 0..p.roots.len:
+    if p.srcs[fi].find("//exhaustive:") >= 0:
+      file_cmap(&x, p.srcs[fi])
+      x.tsrc.push(p.srcs[fi] + "")
+    else: x.tsrc.push("")
+  # (the package's own enums first: their directive errors are reported)
+  enums_of(&g, fs, &x, pi, nodes)
+  if "switch" in check:
+    for n in nodes:
+      if g.pk[pi].t.k[n] == ast.N_SWITCH: switch_check(&g, fs, &x, n, nodes, exs, dse, dcr)
+  if "map" in check:
+    for n in nodes:
+      if g.pk[pi].t.k[n] == ast.N_COMPOSITE: map_check(&g, fs, &x, n, nodes, exm)
+  for d in x.out: tail_core.report_fix(&l, d.fi, d.pos, "exhaustive", d.msg, "")
+
+fn vet_kids(g: tc.Prog, pi: Int, n: Int, var st: [Int]):
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    for i in 0..t.b[n]: st.push(t.L[t.a[n] + i])
+    return
+  for ch in [t.a[n], t.b[n], t.c[n], t.d[n]]:
+    if ch <= 0: continue
+    if k == ast.N_FILE and ch == t.b[n]: continue
+    if t.k[ch] == ast.N_LIST:
+      for i in 0..t.b[ch]: st.push(t.L[t.a[ch] + i])
+    else: st.push(ch)
+
+# ---- directives
+
+fn file_cmap(var x: Cx, src: Str):
+  var err = ""
+  let ft = fparse.parse(src, &err)
+  if err != "": return
+  let assoc = gofmt.comment_map(ft)
+  for i in 0..ft.comments.len:
+    let a = assoc[i]
+    if a < 0: continue
+    let gr = ft.comments[i]
+    var texts: [Str] = []
+    for cm in fparse_items(ft, ft.a[gr]): texts.push(ft.s[cm] + "")
+    var any = false
+    for t in texts:
+      if t.startswith("//exhaustive:"): any = true
+    if not any: continue
+    let key = "{ft.k[a]}:{fparse.npos(ft, a) - 1}:{fparse.nend(ft, a) - 1}"
+    if not (key in x.cmap): x.cmap[key] = []
+    x.cmap[key].push(texts)
+
+fn fparse_items(t: fparse.FT, l: Int) -> [Int]:
+  var out: [Int] = []
+  if l < 0: return out
+  for v in t.ls[l]: out.push(v)
+  return out
+
+# parseDirectives: the set, and the error's text ("" for none)
+fn parse_dirs(groups: [[Str]], var err: Str) -> Int:
+  var out = 0
+  err = ""
+  for texts in groups:
+    for line in texts:
+      if not line.startswith("//exhaustive:"): continue
+      var d = line[13..]
+      for i in 0..d.len:
+        if d[i] == ' ' or d[i] == '\t':
+          d = d[..i]
+          break
+      if d == "ignore": out = out | D_IGNORE
+      elif d == "enforce": out = out | D_ENFORCE
+      elif d == "ignore-default-case-required": out = out | D_IGN_DCR
+      elif d == "enforce-default-case-required": out = out | D_ENF_DCR
+      else:
+        err = "invalid directive " + go_quote(d)
+        return out
+  if (out & 3) == 3: err = "conflicting directives \"ignore\" and \"enforce\""
+  elif (out & 12) == 12: err = "conflicting directives \"ignore-default-case-required\" and \"enforce-default-case-required\""
+  return out
+
+# strconv.Quote
+fn go_quote(s: Str) -> Str:
+  var o = "\""
+  for cp in s.codes():
+    if cp == 34: o += "\\\""
+    elif cp == 92: o += "\\\\"
+    elif cp == 10: o += "\\n"
+    elif cp == 13: o += "\\r"
+    elif cp == 9: o += "\\t"
+    elif cp == 7: o += "\\a"
+    elif cp == 8: o += "\\b"
+    elif cp == 12: o += "\\f"
+    elif cp == 11: o += "\\v"
+    elif cp < 32 or cp == 127: o += "\\x" + hex2(cp)
+    elif cp == 65533: o += "\\ufffd"
+    else: o += chr(cp)
+  return o + "\""
+
+fn hex2(v: Int) -> Str:
+  let h = "0123456789abcdef"
+  return h[v >> 4..(v >> 4) + 1] + h[v & 15..(v & 15) + 1]
+
+fn node_groups(x: Cx, fk: Int, pos: Int, end: Int, var out: [[Str]]):
+  let key = "{fk}:{pos}:{end}"
+  if not (key in x.cmap): return
+  for gr in x.cmap[key]:
+    var texts: [Str] = []
+    for t in gr: texts.push(t + "")
+    out.push(texts)
+
+# the doc comment's texts of the token at pos in file fi of package pi ([] for none) and its start
+fn doc_texts(g: tc.Prog, x: Cx, pi: Int, src: Str, fi: Int, pos: Int, var start: Int) -> [Str]:
+  var out: [Str] = []
+  if pi == x.pi:
+    doc_in(src, x.tcm[fi], pos, &start, &out)
+    return out
+  doc_in(src, g.pk[pi].cmts[fi], pos, &start, &out)
+  return out
+
+fn doc_in(src: Str, cm: [Int], pos: Int, var start: Int, var out: [Str]):
+  let gr = deprecated.doc_group(src, cm, pos)
+  if gr.len == 0: return
+  start = cm[gr[0]]
+  var j = gr[0]
+  while j <= gr[1]:
+    out.push(src[cm[j]..cm[j + 1]])
+    j += 3
+
+# hasIgnoreDecl (its parse error reported for the package being linted)
+fn has_ignore(var x: Cx, g: tc.Prog, pi: Int, src: Str, fi: Int, pos: Int) -> Bool:
+  if src.find("//exhaustive:") < 0: return false
+  var start = 0
+  let texts = doc_texts(g, x, pi, src, fi, pos, &start)
+  if texts.len == 0: return false
+  var err = ""
+  let d = parse_dirs([texts], &err)
+  if err != "":
+    if pi == x.pi: x.out.push(Dg(fi, start, "failed to parse directives: " + err))
+    return false
+  return (d & D_IGNORE) != 0
+
+# ---- enums (findEnums)
+
+fn file_src(g: tc.Prog, x: Cx, pi: Int, fi: Int) -> Str:
+  if pi == x.pi:
+    if fi < x.tsrc.len: return x.tsrc[fi]
+    return ""
+  let di = g.pk[pi].dpi
+  if di >= 0 and g.pk[pi].srcs[fi].len == 0 and fi < g.pk[pi].flf.len and g.pk[pi].flf[fi] >= 0:
+    return tc.src_of(g.dps[di].value, g.pk[pi].flf[fi])
+  return g.pk[pi].srcs[fi]
+
+fn file_order(g: tc.Prog, pi: Int, fi: Int) -> Int:
+  if fi < g.pk[pi].flf.len and g.pk[pi].flf[fi] >= 0: return g.pk[pi].flf[fi]
+  return fi
+
+# the enums of package pi (computed once)
+fn enums_of(var g: tc.Prog, fs: Fs, var x: Cx, pi: Int, nodes: [Int]):
+  if pi in x.enums: return
+  x.enums[pi] = {}
+  if g.pk[pi].lazy:
+    for lf in 0..g.pk[pi].lparsed.len: tc.ensure_file(&g, fs, pi, lf)
+  tc.ensure(&g, pi)
+  let target = pi == x.pi
+  # the top-level declarations, then (the package being linted) those in functions
+  var decls: [Int] = []
+  for r in g.pk[pi].roots:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[r]):
+      if g.pk[pi].t.k[d] == ast.N_GENDECL: decls.push(d)
+  if target:
+    for n in nodes:
+      if g.pk[pi].t.k[n] == ast.N_DECLSTMT: decls.push(g.pk[pi].t.a[n])
+  # findIgnoredTypes
+  var ignored: {Int: Bool} = {}
+  var srcs: {Int: Str} = {}
+  for d in decls:
+    if g.pk[pi].t.f[d] != K_TYPE: continue
+    let fi = g.pk[pi].t.file[d]
+    if not (fi in srcs): srcs[fi] = file_src(g, x, pi, fi)
+    let src = srcs[fi]
+    let dig = has_ignore(&x, g, pi, src, fi, g.pk[pi].t.pos[d])
+    for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+      if not (dig or (g.pk[pi].t.s[d] == 1 and has_ignore(&x, g, pi, src, fi, g.pk[pi].t.pos[sp]))): continue
+      let o = def_obj(g, pi, g.pk[pi].t.a[sp], target)
+      if o >= 0:
+        let t = tc.obj_type(&g, fs, o)
+        if t > 0 and g.tk[t] == tc.TY_NAMED: ignored[g.ta[t]] = true
+  for d in decls:
+    if g.pk[pi].t.f[d] != K_CONST: continue
+    let fi = g.pk[pi].t.file[d]
+    if not (fi in srcs): srcs[fi] = file_src(g, x, pi, fi)
+    let src = srcs[fi]
+    if has_ignore(&x, g, pi, src, fi, g.pk[pi].t.pos[d]): continue
+    for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+      if g.pk[pi].t.s[d] == 1 and has_ignore(&x, g, pi, src, fi, g.pk[pi].t.pos[sp]): continue
+      for id in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+        let name = g.pk[pi].t.names[g.pk[pi].t.s[id]] + ""
+        if name == "_": continue
+        let o = def_obj(g, pi, id, target)
+        if o < 0 or g.ok[o] != tc.O_CONST: continue
+        let t = tc.obj_type(&g, fs, o)
+        if t <= 0 or g.tk[t] != tc.TY_NAMED: continue
+        let tn = g.ta[t]
+        if tn in ignored: continue
+        let u = tc.under(&g, fs, t)
+        if u <= 0 or g.tk[u] != tc.TY_BASIC or not enum_basic(g.ta[u]): continue
+        # tn.Parent() == obj.Parent()
+        if g.opkg[tn] != pi: continue
+        let ts = scope_of(g, x, pi, g.odecl[tn])
+        let cs = scope_of(g, x, pi, sp)
+        if ts != cs: continue
+        if x.pkg_only and ts >= 0: continue
+        if not (tn in x.enums[pi]):
+          x.enums[pi][tn] = x.mems.len
+          x.mems.push(Mem([], [], []))
+        let mi = x.enums[pi][tn]
+        x.mems[mi].names.push(name)
+        x.mems[mi].keys.push(file_order(g, pi, fi) * 4294967296 + g.pk[pi].t.pos[id])
+        x.mems[mi].vals.push(val_key(&g, fs, o))
+
+fn enum_basic(b: Int) -> Bool:
+  return (b >= tc.B_INT and b <= tc.B_UINTPTR) or b == tc.B_FLOAT32 or b == tc.B_FLOAT64 or b == tc.B_STRING
+
+# the object an identifier declares
+fn def_obj(g: tc.Prog, pi: Int, id: Int, target: Bool) -> Int:
+  if target and id < g.pk[pi].use.len and g.pk[pi].use[id] >= 0: return g.pk[pi].use[id]
+  let name = g.pk[pi].t.names[g.pk[pi].t.s[id]] + ""
+  let o = g.pk[pi].scope.get(name, -1)
+  if o >= 0 and g.onode[o] == id: return o
+  return -1
+
+# the block a declaration is in (-1: the package)
+fn scope_of(g: tc.Prog, x: Cx, pi: Int, n: Int) -> Int:
+  if pi != x.pi or n < 0 or n >= x.parent.len: return -1
+  var p = x.parent[n]
+  while p >= 0:
+    let k = g.pk[pi].t.k[p]
+    if k == ast.N_BLOCK or k == ast.N_CASE or k == ast.N_COMM: return p
+    p = x.parent[p]
+  return -1
+
+# a constant's value as a key (constant.Value.ExactString, for equality)
+fn val_key(var g: tc.Prog, fs: Fs, o: Int) -> Str:
+  let v = tc.obj_const(&g, fs, o)
+  return cv_key(v, o)
+
+fn cv_key(v: tc.Cv, o: Int) -> Str:
+  if v.k == 1: return "i{v.i}"
+  if v.k == 2: return "s" + v.s
+  if v.k == 3: return float_key(v.s)
+  if v.k == 4: return "b{v.i}"
+  return "?{o}"
+
+# a float literal's exact value as a key: an integer's as an integer's
+fn float_key(lit: Str) -> Str:
+  if lit.len > 1 and lit[0] == '0' and (lit[1] == 'x' or lit[1] == 'X'): return "x" + lit
+  var digits = ""
+  var exp = 0
+  var seen_dot = false
+  var i = 0
+  while i < lit.len:
+    let c = lit[i]
+    if c == '_':
+      i += 1
+      continue
+    if c == '.':
+      seen_dot = true
+    elif c == 'e' or c == 'E':
+      exp += int(lit[i + 1..].replace("_", "")) else 0
+      break
+    else:
+      digits += chr(int(c))
+      if seen_dot: exp -= 1
+    i += 1
+  # strip leading zeros, then trailing ones into the exponent
+  var a = 0
+  while a < digits.len and digits[a] == '0': a += 1
+  var d = digits[a..]
+  if d.len == 0: return "i0"
+  while d.len > 0 and d[d.len - 1] == '0':
+    d = d[..d.len - 1]
+    exp += 1
+  if exp >= 0 and d.len + exp <= 18:
+    var s = d
+    for _ in 0..exp: s += "0"
+    return "i{int(s) else 0}"
+  return "f{d}e{exp}"
+
+# ---- composing enum types
+
+type Comp:
+  types: [Int]   # enum type objects, in order (duplicates kept)
+  ok: Bool
+
+fn from_type(var g: tc.Prog, fs: Fs, var x: Cx, t: Int, tparam: Bool, var r: Comp, depth: Int):
+  if t <= 0 or depth > 20: return
+  let k = g.tk[t]
+  if k == tc.TY_NAMED:
+    let o = g.ta[t]
+    let tp = g.opkg[o]
+    if tp < 0:
+      r.ok = false
+      return
+    enums_of(&g, fs, &x, tp, [])
+    if o in x.enums[tp]:
+      r.types.push(o)
+      return
+    if tparam:
+      let u = tc.under(&g, fs, t)
+      if u > 0 and g.tk[u] == tc.TY_IFACE:
+        from_iface(&g, fs, &x, u, tparam, &r, depth + 1)
+        return
+    r.ok = false
+    return
+  if k == tc.TY_UNION:
+    for e in tc.tlist(g, t): from_type(&g, fs, &x, e, tparam, &r, depth + 1)
+    return
+  if k == tc.TY_TPARAM:
+    # (the constraint's underlying interface; a constraint written as a type or a union is
+    # interface{T} there)
+    let c = g.tb[t]
+    if c <= 0: return
+    if g.tk[c] == tc.TY_IFACE:
+      from_iface(&g, fs, &x, c, tparam, &r, depth + 1)
+      return
+    if g.tk[c] == tc.TY_NAMED:
+      let cu = tc.under(&g, fs, c)
+      if cu > 0 and g.tk[cu] == tc.TY_IFACE:
+        from_iface(&g, fs, &x, cu, tparam, &r, depth + 1)
+        return
+    from_type(&g, fs, &x, c, tparam, &r, depth + 1)
+    return
+  if k == tc.TY_IFACE:
+    if tparam: from_iface(&g, fs, &x, t, tparam, &r, depth + 1)
+
+fn from_iface(var g: tc.Prog, fs: Fs, var x: Cx, u: Int, tparam: Bool, var r: Comp, depth: Int):
+  let emb = g.tb[u]
+  if emb <= 0: return
+  for e in tc.tlist(g, emb): from_type(&g, fs, &x, e, tparam, &r, depth + 1)
+
+fn composing(var g: tc.Prog, fs: Fs, var x: Cx, t: Int) -> Comp:
+  var r = Comp([], true)
+  let tparam = t > 0 and g.tk[t] == tc.TY_TPARAM
+  from_type(&g, fs, &x, t, tparam, &r, 0)
+  if tparam and r.ok:
+    var kind = -1
+    var good = true
+    var tys: [Int] = []
+    for o in r.types: tys.push(o)
+    for o in tys:
+      let ot = tc.obj_type(&g, fs, o)
+      let u = tc.under(&g, fs, ot)
+      if u <= 0 or g.tk[u] != tc.TY_BASIC:
+        good = false
+        break
+      if kind >= 0 and kind != g.ta[u]:
+        good = false
+        break
+      kind = g.ta[u]
+    r.ok = good
+  return r
+
+# ---- the checklist
+
+type Ck:
+  tys: [Int]      # dedupEnumTypes
+  mt: [Int]       # remaining members: type index, member index in its Mem
+  mm: [Int]
+  live: [Bool]
+
+fn checklist(var g: tc.Prog, x: Cx, r: Comp) -> Ck:
+  var ck = Ck([], [], [], [])
+  for o in r.types:
+    if not (o in ck.tys): ck.tys.push(o)
+  var added: {Str: Bool} = {}
+  for o in r.types:
+    let tp = g.opkg[o]
+    let mi = x.enums[tp][o]
+    let path = g.pk[tp].path + ""
+    let tname = g.oname[o] + ""
+    let ti = index_of(ck.tys, o)
+    for j in 0..x.mems[mi].names.len:
+      let name = x.mems[mi].names[j]
+      if name == "_": continue
+      if not exported(name) and tp != x.pi: continue
+      if re_any(x.ign_mem, path + "." + name): continue
+      if re_any(x.ign_type, path + "." + tname): continue
+      let key = "{o}.{j}"
+      if key in added: continue
+      added[key] = true
+      ck.mt.push(ti)
+      ck.mm.push(j)
+      ck.live.push(true)
+  return ck
+
+fn index_of(xs: [Int], v: Int) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == v: return i
+  return -1
+
+fn exported(name: Str) -> Bool:
+  let cs = name.codes()
+  if cs.len == 0: return false
+  let c = cs[0]
+  if c < 128: return c >= 65 and c <= 90
+  return chr(c).upper() == chr(c) and chr(c).lower() != chr(c)
+
+fn re_any(rs: [rx.Rx], s: Str) -> Bool:
+  for r in rs:
+    if rx.matches(r, s): return true
+  return false
+
+fn found(g: tc.Prog, x: Cx, var ck: Ck, val: Str):
+  for i in 0..ck.mt.len:
+    if not ck.live[i]: continue
+    let o = ck.tys[ck.mt[i]]
+    let mi = x.enums[g.opkg[o]][o]
+    if x.mems[mi].vals[ck.mm[i]] == val: ck.live[i] = false
+
+fn remaining(ck: Ck) -> Int:
+  var n = 0
+  for b in ck.live:
+    if b: n += 1
+  return n
+
+fn type_names(g: tc.Prog, ck: Ck) -> Str:
+  var parts: [Str] = []
+  for o in ck.tys: parts.push(g.pk[g.opkg[o]].name + "." + g.oname[o])
+  return "|".join(parts)
+
+# groupify and diagnosticGroups
+fn groups_text(g: tc.Prog, x: Cx, ck: Ck) -> Str:
+  var idx: [Int] = []
+  for i in 0..ck.mt.len:
+    if ck.live[i]: idx.push(i)
+  # (by type order, then position)
+  idx.sort(by: fn(a, b) => before(g, x, ck, a, b))
+  var gkeys: [Str] = []
+  var gs: [[Int]] = []
+  for i in idx:
+    let v = mval(g, x, ck, i)
+    var gi = -1
+    for k in 0..gkeys.len:
+      if gkeys[k] == v:
+        gi = k
+        break
+    if gi < 0:
+      gkeys.push(v)
+      gs.push([i])
+    else: gs[gi].push(i)
+  var out: [Str] = []
+  for grp in gs:
+    var parts: [Str] = []
+    for i in grp:
+      let o = ck.tys[ck.mt[i]]
+      let mi = x.enums[g.opkg[o]][o]
+      parts.push(g.pk[g.opkg[o]].name + "." + x.mems[mi].names[ck.mm[i]])
+    out.push("|".join(parts))
+  return ", ".join(out)
+
+fn mval(g: tc.Prog, x: Cx, ck: Ck, i: Int) -> Str:
+  let o = ck.tys[ck.mt[i]]
+  let mi = x.enums[g.opkg[o]][o]
+  return x.mems[mi].vals[ck.mm[i]]
+
+fn before(g: tc.Prog, x: Cx, ck: Ck, a: Int, b: Int) -> Bool:
+  if ck.mt[a] != ck.mt[b]: return ck.mt[a] < ck.mt[b]
+  let o = ck.tys[ck.mt[a]]
+  let mi = x.enums[g.opkg[o]][o]
+  return x.mems[mi].keys[ck.mm[a]] < x.mems[mi].keys[ck.mm[b]]
+
+# ---- constant expressions (exprConstVal)
+
+fn unparen(g: tc.Prog, pi: Int, n0: Int) -> Int:
+  var n = n0
+  while n > 0 and g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  return n
+
+fn const_key(var g: tc.Prog, fs: Fs, pi: Int, e0: Int, var ok: Bool) -> Str:
+  ok = false
+  var e = unparen(g, pi, e0)
+  # stripTypeConversions
+  var guard = 0
+  while e > 0 and g.pk[pi].t.k[e] == ast.N_CALL and guard < 100:
+    guard += 1
+    let f = g.pk[pi].t.a[e]
+    let fi = g.pk[pi].t.file[e]
+    let ft = tc.expr(&g, fs, pi, fi, f, 0)
+    if ft <= 0: break
+    if g.pk[pi].emd[f] != tc.M_TYPE: break
+    let args = g.pk[pi].t.b[e]
+    if ast.count(g.pk[pi].t, args) != 1: break
+    e = unparen(g, pi, ast.item(g.pk[pi].t, args, 0))
+  if e <= 0: return ""
+  let k = g.pk[pi].t.k[e]
+  var o = -1
+  if k == ast.N_IDENT:
+    tc.expr(&g, fs, pi, g.pk[pi].t.file[e], e, 0)
+    o = g.pk[pi].use[e]
+  elif k == ast.N_SELECTOR:
+    let xx = unparen(g, pi, g.pk[pi].t.a[e])
+    if xx <= 0 or g.pk[pi].t.k[xx] != ast.N_IDENT: return ""
+    tc.expr(&g, fs, pi, g.pk[pi].t.file[e], e, 0)
+    let xo = g.pk[pi].use[xx]
+    if xo < 0 or g.ok[xo] != tc.O_PKGNAME: return ""
+    o = g.pk[pi].sobj.get(e, -1)
+  else: return ""
+  if o < 0 or g.ok[o] != tc.O_CONST: return ""
+  ok = true
+  return val_key(&g, fs, o)
+
+# ---- switch statements
+
+fn switch_check(var g: tc.Prog, fs: Fs, var x: Cx, sw: Int, nodes: [Int], explicit: Bool, dse: Bool, dcr: Bool):
+  let pi = x.pi
+  let fi = g.pk[pi].t.file[sw]
+  let pos = g.pk[pi].t.pos[sw]
+  var err = ""
+  var groups: [[Str]] = []
+  node_groups(x, fparse.SWITCH, pos, g.pk[pi].t.end[sw], &groups)
+  let dirs = parse_dirs(groups, &err)
+  if err != "": x.out.push(Dg(fi, pos, "failed to parse directives: " + err))
+  if not explicit and (dirs & D_IGNORE) != 0: return
+  if explicit and (dirs & D_ENFORCE) == 0: return
+  var req = dcr
+  if (dirs & D_IGN_DCR) != 0: req = false
+  if (dirs & D_ENF_DCR) != 0: req = true
+  let tag = g.pk[pi].t.b[sw]
+  if tag <= 0: return
+  let t = tc.expr(&g, fs, pi, fi, tag, 0)
+  if t <= 0 or g.pk[pi].emd[tag] != tc.M_VALUE: return
+  let r = composing(&g, fs, &x, t)
+  if not r.ok or r.types.len == 0: return
+  var ck = checklist(&g, x, r)
+  var has_default = false
+  for cc in ast.items(g.pk[pi].t, g.pk[pi].t.c[sw]):
+    let lst = g.pk[pi].t.a[cc]
+    if lst < 0:
+      has_default = true
+      continue
+    for e in ast.items(g.pk[pi].t, lst):
+      var ok = false
+      let v = const_key(&g, fs, pi, e, &ok)
+      if ok: found(g, x, &ck, v)
+  if not has_default and req:
+    x.out.push(Dg(fi, pos, "missing default case in switch of type " + type_names(g, ck)))
+    return
+  if remaining(ck) == 0: return
+  if has_default and dse: return
+  x.out.push(Dg(fi, pos, "missing cases in switch of type " + type_names(g, ck) + ": " + groups_text(g, x, ck)))
+
+# ---- map literals
+
+fn ft_kind(g: tc.Prog, pi: Int, n: Int) -> Int:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_COMPOSITE: return fparse.COMPOSITE
+  if k == ast.N_RETURN: return fparse.RETURN
+  if k == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == 1: return fparse.INDEX
+  if k == ast.N_CALL: return fparse.CALL
+  if k == ast.N_UNARY: return fparse.UNARY
+  if k == ast.N_ASSIGN: return fparse.ASSIGN
+  if k == ast.N_DECLSTMT: return fparse.DECLSTMT
+  if k == ast.N_GENDECL: return fparse.GENDECL
+  if k == ast.N_VALUESPEC: return fparse.VALUESPEC
+  return -1
+
+fn map_check(var g: tc.Prog, fs: Fs, var x: Cx, lit: Int, nodes: [Int], explicit: Bool):
+  let pi = x.pi
+  let te = g.pk[pi].t.a[lit]
+  if te <= 0: return
+  let fi = g.pk[pi].t.file[lit]
+  let lt = tc.expr(&g, fs, pi, fi, lit, 0)
+  if lt <= 0: return
+  var mt = lt
+  if g.tk[mt] == tc.TY_NAMED: mt = tc.under(&g, fs, mt)
+  if mt <= 0 or g.tk[mt] != tc.TY_MAP: return
+  let elts = g.pk[pi].t.b[lit]
+  if ast.count(g.pk[pi].t, elts) == 0: return
+  var groups: [[Str]] = []
+  if x.cmap.len > 0:
+    var n = lit
+    while n >= 0:
+      let fk = ft_kind(g, pi, n)
+      if fk >= 0:
+        node_groups(x, fk, g.pk[pi].t.pos[n], g.pk[pi].t.end[n], &groups)
+      n = x.parent[n]
+  let pos = g.pk[pi].t.pos[lit]
+  var err = ""
+  let dirs = parse_dirs(groups, &err)
+  if err != "": x.out.push(Dg(fi, pos, "failed to parse directives: " + err))
+  if not explicit and (dirs & D_IGNORE) != 0: return
+  if explicit and (dirs & D_ENFORCE) == 0: return
+  let r = composing(&g, fs, &x, g.ta[mt])
+  if not r.ok or r.types.len == 0: return
+  var ck = checklist(&g, x, r)
+  for e in ast.items(g.pk[pi].t, elts):
+    if g.pk[pi].t.k[e] != ast.N_KEYVALUE: continue
+    var ok = false
+    let v = const_key(&g, fs, pi, g.pk[pi].t.a[e], &ok)
+    if ok: found(g, x, &ck, v)
+  if remaining(ck) == 0: return
+  x.out.push(Dg(fi, pos, "missing keys in map of key type " + type_names(g, ck) + ": " + groups_text(g, x, ck)))
