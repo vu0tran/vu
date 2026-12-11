@@ -1,0 +1,364 @@
+# gocritic as golangci-lint 2.14.0 runs go-critic v0.15.0: which checkers its settings enable (and
+# the warnings and errors they give), and the driver: every file, every enabled checker in name
+# order, each checker's warnings as diagnostics ("checker: text", with its quick fix).
+
+import ast
+import tc
+import pkg
+import cfg
+import doc
+import gc_core
+import gc_a
+import gc_r
+import gc_b
+import gc_c
+import gc_r2
+import gc_d
+import gc_e
+from gc_core import C, W
+
+# go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
+fn all_checkers() -> [[Str]]:
+  return [
+    ["appendAssign", "diagnostic"], ["appendCombine", "performance"], ["argOrder", "diagnostic"],
+    ["assignOp", "style"], ["badCall", "diagnostic"], ["badCond", "diagnostic"],
+    ["badLock", "diagnostic experimental"], ["badRegexp", "diagnostic experimental"],
+    ["badSorting", "diagnostic experimental"], ["badSyncOnceFunc", "diagnostic experimental"],
+    ["boolExprSimplify", "style experimental"], ["builtinShadow", "style opinionated"],
+    ["builtinShadowDecl", "diagnostic experimental"], ["captLocal", "style"], ["caseOrder", "diagnostic"],
+    ["codegenComment", "diagnostic"], ["commentFormatting", "style"],
+    ["commentedOutCode", "diagnostic experimental"], ["commentedOutImport", "style experimental"],
+    ["defaultCaseOrder", "style"], ["deferInLoop", "diagnostic experimental"],
+    ["deferUnlambda", "style experimental"], ["deprecatedComment", "diagnostic"],
+    ["docStub", "style experimental"], ["dupArg", "diagnostic"], ["dupBranchBody", "diagnostic"],
+    ["dupCase", "diagnostic"], ["dupImport", "style experimental"], ["dupOption", "diagnostic experimental"],
+    ["dupSubExpr", "diagnostic"], ["dynamicFmtString", "diagnostic experimental"], ["elseif", "style"],
+    ["emptyDecl", "diagnostic experimental"], ["emptyFallthrough", "style experimental"],
+    ["emptyStringTest", "style experimental"], ["equalFold", "performance experimental"],
+    ["evalOrder", "diagnostic experimental"], ["exitAfterDefer", "diagnostic"],
+    ["exposedSyncMutex", "style experimental"], ["externalErrorReassign", "diagnostic experimental"],
+    ["filepathJoin", "diagnostic experimental"], ["flagDeref", "diagnostic"], ["flagName", "diagnostic"],
+    ["hexLiteral", "style experimental"], ["httpNoBody", "style experimental"], ["hugeParam", "performance"],
+    ["ifElseChain", "style"], ["importShadow", "style opinionated"], ["indexAlloc", "performance"],
+    ["initClause", "style opinionated experimental"], ["mapKey", "diagnostic"],
+    ["methodExprCall", "style experimental"], ["nestingReduce", "style opinionated experimental"],
+    ["newDeref", "style"], ["nilValReturn", "diagnostic experimental"],
+    ["octalLiteral", "style experimental opinionated"], ["offBy1", "diagnostic"],
+    ["paramTypeCombine", "style opinionated"], ["preferDecodeRune", "performance experimental"],
+    ["preferFilepathJoin", "style experimental"], ["preferFprint", "performance experimental"],
+    ["preferStringWriter", "performance experimental"], ["preferWriteByte", "performance experimental opinionated"],
+    ["ptrToRefParam", "style opinionated experimental"], ["rangeAppendAll", "diagnostic experimental"],
+    ["rangeExprCopy", "performance"], ["rangeValCopy", "performance"], ["redundantSprint", "style experimental"],
+    ["regexpMust", "style"], ["regexpPattern", "diagnostic experimental"],
+    ["regexpSimplify", "style experimental opinionated"], ["returnAfterHttpError", "diagnostic experimental"],
+    ["ruleguard", "style experimental"], ["singleCaseSwitch", "style"], ["sliceClear", "performance experimental"],
+    ["sloppyLen", "diagnostic"], ["sloppyReassign", "diagnostic experimental"],
+    ["sloppyTypeAssert", "diagnostic"], ["sortSlice", "diagnostic experimental"],
+    ["sprintfQuotedString", "diagnostic experimental"], ["sqlQuery", "diagnostic experimental"],
+    ["stringConcatSimplify", "style experimental"], ["stringXbytes", "performance"],
+    ["stringsCompare", "style experimental"], ["switchTrue", "style"],
+    ["syncMapLoadAndDelete", "diagnostic experimental"], ["timeExprSimplify", "style experimental"],
+    ["todoCommentWithoutDetail", "style opinionated experimental"],
+    ["tooManyResultsChecker", "style opinionated experimental"], ["truncateCmp", "diagnostic experimental"],
+    ["typeAssertChain", "style experimental"], ["typeDefFirst", "style experimental"],
+    ["typeSwitchVar", "style"], ["typeUnparen", "style opinionated"], ["underef", "style"],
+    ["uncheckedInlineErr", "diagnostic experimental"], ["unlabelStmt", "style experimental"],
+    ["unlambda", "style"], ["unnamedResult", "style opinionated experimental"],
+    ["unnecessaryBlock", "style opinionated experimental"], ["unnecessaryDefer", "diagnostic experimental"],
+    ["unslice", "style"], ["valSwap", "style"], ["weakCond", "diagnostic experimental"],
+    ["whyNoLint", "style experimental"], ["wrapperFunc", "style"], ["yodaStyleExpr", "style experimental"],
+    ["zeroByteRepeat", "performance"]]
+
+# a checker's parameters, as go-critic declares them
+fn params_of(name: Str) -> [Str]:
+  if name == "captLocal": return ["paramsOnly"]
+  if name == "commentedOutCode": return ["minLength"]
+  if name == "elseif": return ["skipBalanced"]
+  if name == "hugeParam": return ["sizeThreshold"]
+  if name == "ifElseChain": return ["minThreshold"]
+  if name == "nestingReduce": return ["bodyWidth"]
+  if name == "rangeExprCopy" or name == "rangeValCopy": return ["sizeThreshold", "skipTestFuncs"]
+  if name == "ruleguard": return ["rules", "debug", "failOnError", "failOn", "enable", "disable"]
+  if name == "tooManyResultsChecker": return ["maxResults"]
+  if name == "truncateCmp": return ["skipArchDependent"]
+  if name == "underef": return ["skipRecvDeref"]
+  if name == "unnamedResult": return ["checkExported"]
+  return []
+
+# the checkers vgolint has
+fn implemented(name: Str) -> Bool:
+  return name in ["boolExprSimplify", "appendCombine", "dupOption", "evalOrder", "filepathJoin", "rangeAppendAll", "regexpPattern", "sortSlice", "sqlQuery", "typeUnparen", "yodaStyleExpr", "emptyDecl", "stringsCompare", "timeExprSimplify", "preferDecodeRune", "httpNoBody", "preferFilepathJoin", "zeroByteRepeat", "badSorting", "stringConcatSimplify", "equalFold", "dynamicFmtString", "externalErrorReassign", "sprintfQuotedString", "sliceClear", "exposedSyncMutex", "redundantSprint", "preferStringWriter", "preferWriteByte", "preferFprint", "uncheckedInlineErr", "returnAfterHttpError", "badLock", "deferUnlambda", "syncMapLoadAndDelete", "badSyncOnceFunc", "emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
+
+type Conf:
+  enabled: [Str]        # in name order
+  params: {Str: Str}    # "checker.param", lowercase -> the value as written
+  warns: [Str]          # [linters_context] warnings
+  err: Str              # an invalid-settings error ("" for none)
+  run_err: Str          # the error running it gives (an unknown parameter of an enabled checker)
+
+fn has_tag(tags: Str, t: Str) -> Bool:
+  for x in tags.split(" "):
+    if x == t: return true
+  return false
+
+fn by_tag(t: Str) -> [Str]:
+  var out: [Str] = []
+  for e in all_checkers():
+    if has_tag(e[1], t): out.push(e[0] + "")
+  return out
+
+fn conf_of(c: cfg.Cfg) -> Conf:
+  let d = c.d
+  let s = cfg.lsettings(c, "gocritic")
+  let enabled_checks = doc.strs_of(d, doc.get(d, s, "enabled-checks"))
+  let disabled_checks = doc.strs_of(d, doc.get(d, s, "disabled-checks"))
+  let enabled_tags = doc.strs_of(d, doc.get(d, s, "enabled-tags"))
+  let disabled_tags = doc.strs_of(d, doc.get(d, s, "disabled-tags"))
+  let enable_all = doc.bool_of(d, doc.get(d, s, "enable-all"), false)
+  let disable_all = doc.bool_of(d, doc.get(d, s, "disable-all"), false)
+  var cf = Conf([], {}, [], "", "")
+  var on: {Str: Bool} = {}
+  if enable_all:
+    for e in all_checkers(): on[e[0] + ""] = true
+  elif not disable_all:
+    for e in all_checkers():
+      if not has_tag(e[1], "experimental") and not has_tag(e[1], "opinionated") and not has_tag(e[1], "performance") and not has_tag(e[1], "security"): on[e[0] + ""] = true
+  for t in enabled_tags:
+    for n in by_tag(t): on[n] = true
+  for n in enabled_checks:
+    if n in on:
+      cf.warns.push("gocritic: no need to enable check \\\"" + n + "\\\": it's already enabled")
+      continue
+    on[n + ""] = true
+  for t in disabled_tags:
+    for n in by_tag(t): on.remove(n)
+  for n in disabled_checks:
+    if not (n in on):
+      cf.warns.push("gocritic: no need to disable check \\\"" + n + "\\\": it's already disabled")
+      continue
+    on.remove(n)
+  # (validation, in golangci-lint's order)
+  var names: {Str: Bool} = {}
+  var lnames: {Str: Str} = {}
+  for e in all_checkers():
+    names[e[0] + ""] = true
+    lnames[doc.lower(e[0])] = e[0] + ""
+  var tags: {Str: Bool} = {}
+  for e in all_checkers():
+    for t in e[1].split(" "): tags[t + ""] = true
+  if enable_all and disable_all: cf.err = "enable-all and disable-all options must not be combined"
+  elif enable_all and enabled_tags.len > 0: cf.err = "enable-all and enabled-tags options must not be combined"
+  elif enable_all and enabled_checks.len > 0: cf.err = "enable-all and enabled-checks options must not be combined"
+  elif disable_all and disabled_tags.len > 0: cf.err = "disable-all and disabled-tags options must not be combined"
+  elif disable_all and disabled_checks.len > 0: cf.err = "disable-all and disabled-checks options must not be combined"
+  elif disable_all and enabled_tags.len == 0 and enabled_checks.len == 0: cf.err = "all checks were disabled, but no one check was enabled: at least one must be enabled"
+  if cf.err == "":
+    for t in enabled_tags:
+      if not (t in tags):
+        cf.err = "enabled tag \\\"" + t + "\\\" doesn't exist, see gocritic's documentation"
+        break
+  if cf.err == "":
+    for t in disabled_tags:
+      if not (t in tags):
+        cf.err = "disabled tag \\\"" + t + "\\\" doesn't exist, see gocritic's documentation"
+        break
+  if cf.err == "":
+    for n in enabled_checks:
+      if not (n in names):
+        cf.err = "enabled check \\\"" + n + "\\\" doesn't exist, see gocritic's documentation"
+        break
+  if cf.err == "":
+    for n in disabled_checks:
+      if not (n in names):
+        cf.err = "disabled check \\\"" + n + "\\\" doesn't exist, see gocritic documentation"
+        break
+  var lon: {Str: Bool} = {}
+  for n, _ in on: lon[doc.lower(n)] = true
+  let ps = doc.get(d, s, "settings")
+  if cf.err == "" and ps >= 0 and d.kind[ps] == doc.K_MAP:
+    for i in 0..d.keys[ps].len:
+      let key = doc.lower(d.keys[ps][i])
+      if not (key in lnames):
+        cf.err = "invalid check settings: check \\\"" + key + "\\\" doesn't exist, see gocritic documentation"
+        break
+      if not (key in lon): cf.warns.push(key + ": settings were provided for disabled check \\\"gocritic\\\"")
+  if cf.err == "":
+    for t in disabled_tags:
+      if t in enabled_tags:
+        cf.err = "tag \\\"" + t + "\\\" disabled and enabled at one moment"
+        break
+  if cf.err == "":
+    for n in disabled_checks:
+      if n in enabled_checks:
+        cf.err = "check \\\"" + n + "\\\" disabled and enabled at one moment"
+        break
+  if cf.err == "" and on.len == 0: cf.err = "eventually all checks were disabled: at least one must be enabled"
+  for e in all_checkers():
+    if e[0] in on: cf.enabled.push(e[0] + "")
+  # (the parameters of the enabled checkers; an unknown one fails the run)
+  if ps >= 0 and d.kind[ps] == doc.K_MAP:
+    for ni in 0..cf.enabled.len:
+      let name = cf.enabled[ni] + ""
+      let pn = doc.get(d, ps, name)
+      if pn < 0 or d.kind[pn] != doc.K_MAP: continue
+      let known = params_of(name)
+      var lknown: [Str] = []
+      for x in known: lknown.push(doc.lower(x))
+      for j in 0..d.keys[pn].len:
+        let pk = doc.lower(d.keys[pn][j])
+        if not (pk in lknown):
+          if cf.run_err != "": continue
+          if known.len == 0: cf.run_err = "gocritic: checker " + name + " config param " + pk + " doesn't exist: checker doesn't have params"
+          else: cf.run_err = "gocritic: checker " + name + " config param " + pk + " doesn't exist, all existing: [" + " ".join(sorted(known)) + "]"
+          continue
+        cf.params[doc.lower(name) + "." + pk] = d.text[d.kids[pn][j]] + ""
+  return cf
+
+# The enabled checkers vgolint doesn't have.
+fn skipped(c: cfg.Cfg) -> [Str]:
+  let cf = conf_of(c)
+  var out: [Str] = []
+  for n in cf.enabled:
+    if not active_ok(n, cf): out.push(n + "")
+  return out
+
+# ruleguard without a rules file does nothing (go-critic makes no engine); with one it isn't here
+fn active_ok(n: Str, cf: Conf) -> Bool:
+  if n == "ruleguard": return cf.params.get("ruleguard.rules", "") == ""
+  return implemented(n)
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var issues: [pkg.Issue]):
+  let cf = conf_of(c)
+  var active: [Str] = []
+  for n in cf.enabled:
+    if active_ok(n, cf) and n != "ruleguard": active.push(n + "")
+  if active.len == 0: return
+  var rank = 0
+  for fi in 0..g.pk[pi].roots.len:
+    if fi >= p.srcs.len: break
+    let root = g.pk[pi].roots[fi]
+    var x = C(pi, fi, gover, {}, [], [], [], p.paths[fi].endswith("_test.go"))
+    for pk, pv in cf.params: x.params[pk + ""] = pv + ""
+    x.nodes = gc_core.sub(g, pi, root)
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if g.pk[pi].t.k[d] == ast.N_FUNCDECL and g.pk[pi].t.d[d] > 0: x.bodies.push(d)
+    x.ex = gc_a.exprs_of(g, x)
+    x.st = gc_a.stmts_of(g, x)
+    for name in active:
+      x.ws = []
+      check(&g, fs, &x, p, name)
+      for w in x.ws:
+        var fix = ""
+        if w.from >= 0: fix = pkg.text_fix(w.from, w.to, w.repl, "")
+        issues.push(pkg.Issue(fi, w.pos, "gocritic", name + ": " + w.msg, rank, -1, "", false, fix))
+        rank += 1
+
+fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
+  if name == "appendAssign": gc_a.append_assign(&g, fs, &x)
+  elif name == "badCond": gc_a.bad_cond(&g, fs, &x, p)
+  elif name == "captLocal": gc_a.capt_local(&g, fs, &x)
+  elif name == "caseOrder": gc_a.case_order(&g, fs, &x, p)
+  elif name == "codegenComment": gc_a.codegen_comment(&g, &x, p)
+  elif name == "commentFormatting": gc_a.comment_formatting(&x, p)
+  elif name == "defaultCaseOrder": gc_a.default_case_order(g, &x)
+  elif name == "deprecatedComment": gc_a.deprecated_comment(g, &x, p)
+  elif name == "dupBranchBody": gc_a.dup_branch_body(g, &x)
+  elif name == "dupCase": gc_a.dup_case(g, &x, p)
+  elif name == "dupSubExpr": gc_a.dup_sub_expr(&g, fs, &x)
+  elif name == "elseif": gc_a.elseif(g, &x)
+  elif name == "exitAfterDefer": gc_a.exit_after_defer(g, &x, p)
+  elif name == "flagName": gc_a.flag_name(&g, fs, &x)
+  elif name == "ifElseChain": gc_a.if_else_chain(g, &x)
+  elif name == "mapKey": gc_a.map_key(&g, fs, &x, p)
+  elif name == "newDeref": gc_a.new_deref(&g, fs, &x, p)
+  elif name == "singleCaseSwitch": gc_a.single_case_switch(g, &x)
+  elif name == "sloppyTypeAssert": gc_a.sloppy_type_assert(&g, fs, &x)
+  elif name == "typeSwitchVar": gc_a.type_switch_var(g, &x)
+  elif name == "underef": gc_a.underef(&g, fs, &x, p)
+  elif name == "unlambda": gc_a.unlambda(&g, fs, &x, p)
+  elif name == "emptyFallthrough": gc_c.empty_fallthrough(g, &x)
+  elif name == "hexLiteral": gc_c.hex_literal(g, &x)
+  elif name == "initClause": gc_c.init_clause(g, &x, p)
+  elif name == "nestingReduce": gc_c.nesting_reduce(g, &x)
+  elif name == "ptrToRefParam": gc_c.ptr_to_ref_param(&g, fs, &x, p)
+  elif name == "todoCommentWithoutDetail": gc_c.todo_without_detail(&x, p)
+  elif name == "tooManyResultsChecker": gc_c.too_many_results(g, &x)
+  elif name == "typeAssertChain": gc_c.type_assert_chain(g, &x)
+  elif name == "typeDefFirst": gc_c.type_def_first(g, &x)
+  elif name == "unlabelStmt": gc_c.unlabel_stmt(g, &x)
+  elif name == "unnecessaryBlock": gc_c.unnecessary_block(g, &x)
+  elif name == "unnecessaryDefer": gc_c.unnecessary_defer(&g, fs, &x, p)
+  elif name == "weakCond": gc_c.weak_cond(&g, fs, &x, p)
+  elif name == "deferInLoop": gc_c.defer_in_loop(g, &x)
+  elif name == "nilValReturn": gc_c.nil_val_return(g, &x, p)
+  elif name == "builtinShadowDecl": gc_c.builtin_shadow_decl(g, &x)
+  elif name == "dupImport": gc_c.dup_import(g, &x, p)
+  elif name == "docStub": gc_c.doc_stub(g, &x, p)
+  elif name == "commentedOutImport": gc_c.commented_out_import(g, &x, p)
+  elif name == "methodExprCall": gc_c.method_expr_call(g, &x, p)
+  elif name == "truncateCmp": gc_c.truncate_cmp(&g, fs, &x)
+  elif name == "appendCombine": gc_d.append_combine(g, &x)
+  elif name == "dupOption": gc_d.dup_option(&g, fs, &x, p)
+  elif name == "evalOrder": gc_d.eval_order(&g, fs, &x, p)
+  elif name == "filepathJoin": gc_d.filepath_join(g, &x)
+  elif name == "rangeAppendAll": gc_d.range_append_all(g, &x)
+  elif name == "regexpPattern": gc_d.regexp_pattern(&g, fs, &x)
+  elif name == "sortSlice": gc_d.sort_slice(g, &x, p)
+  elif name == "sqlQuery": gc_d.sql_query(&g, fs, &x, p)
+  elif name == "typeUnparen": gc_d.type_unparen(g, &x, p)
+  elif name == "boolExprSimplify": gc_e.bool_expr_simplify(&g, fs, &x, p)
+  elif name == "hugeParam": gc_b.huge_param(&g, fs, &x)
+  elif name == "rangeValCopy": gc_b.range_copy(&g, fs, &x, p, false)
+  elif name == "rangeExprCopy": gc_b.range_copy(&g, fs, &x, p, true)
+  elif name == "unnamedResult": gc_b.unnamed_result(&g, fs, &x)
+  elif name == "paramTypeCombine": gc_b.param_type_combine(&g, fs, &x, p)
+  elif name == "sloppyReassign": gc_b.sloppy_reassign(g, &x, p)
+  elif name == "importShadow": gc_b.import_shadow(&g, fs, &x)
+  elif name == "builtinShadow": gc_b.builtin_shadow(g, &x)
+  elif name == "octalLiteral": gc_b.octal_literal(g, &x)
+  elif name == "whyNoLint": gc_b.why_no_lint(&x, p)
+  elif name == "commentedOutCode": gc_b.commented_out_code(g, &x, p)
+  else:
+    # (the rule groups: their reports sorted by message, as go-critic's ruleguard runner sorts them)
+    if name == "sloppyLen": gc_r.sloppy_len(&x, g, p)
+    elif name == "valSwap": gc_r.val_swap(&x, g, p)
+    elif name == "switchTrue": gc_r.switch_true(&x, g, p)
+    elif name == "flagDeref": gc_r.flag_deref(&x, g, p)
+    elif name == "wrapperFunc": gc_r.wrapper_func(&g, fs, &x, p)
+    elif name == "regexpMust": gc_r.regexp_must(&g, fs, &x, p)
+    elif name == "badCall": gc_r.bad_call(&g, fs, &x, p)
+    elif name == "assignOp": gc_r.assign_op(&x, g, p)
+    elif name == "dupArg": gc_r.dup_arg(&x, g, p)
+    elif name == "offBy1": gc_r.off_by1(&g, fs, &x, p)
+    elif name == "unslice": gc_r.unslice(&g, fs, &x, p)
+    elif name == "argOrder": gc_r.arg_order(&g, fs, &x, p)
+    elif name == "emptyStringTest": gc_r.empty_string_test(&g, fs, &x, p)
+    elif name == "stringXbytes": gc_r.string_x_bytes(&g, fs, &x, p)
+    elif name == "indexAlloc": gc_r.index_alloc(&x, g, p)
+    elif name == "yodaStyleExpr": gc_r2.yoda_style_expr(&x, g, p)
+    elif name == "emptyDecl": gc_r2.empty_decl(&x, g)
+    elif name == "stringsCompare": gc_r2.strings_compare(&x, g, p)
+    elif name == "timeExprSimplify": gc_r2.time_expr_simplify(&g, fs, &x, p)
+    elif name == "preferDecodeRune": gc_r2.prefer_decode_rune(&g, fs, &x, p)
+    elif name == "httpNoBody": gc_r2.http_no_body(&x, g, p)
+    elif name == "preferFilepathJoin": gc_r2.prefer_filepath_join(&g, fs, &x, p)
+    elif name == "zeroByteRepeat": gc_r2.zero_byte_repeat(&g, fs, &x, p)
+    elif name == "badSorting": gc_r2.bad_sorting(&g, fs, &x, p)
+    elif name == "stringConcatSimplify": gc_r2.string_concat_simplify(&x, g, p)
+    elif name == "equalFold": gc_r2.equal_fold(&x, g, p)
+    elif name == "dynamicFmtString": gc_r2.dynamic_fmt_string(&g, fs, &x, p)
+    elif name == "externalErrorReassign": gc_r2.external_error_reassign(&g, fs, &x)
+    elif name == "sprintfQuotedString": gc_r2.sprintf_quoted_string(&x, g, p)
+    elif name == "sliceClear": gc_r2.slice_clear(&g, fs, &x)
+    elif name == "exposedSyncMutex": gc_r2.exposed_sync_mutex(&x, g)
+    elif name == "redundantSprint": gc_r2.redundant_sprint(&g, fs, &x, p)
+    elif name == "preferStringWriter": gc_r2.prefer_string_writer(&g, fs, &x, p)
+    elif name == "preferWriteByte": gc_r2.prefer_write_byte(&g, fs, &x, p)
+    elif name == "preferFprint": gc_r2.prefer_fprint(&g, fs, &x, p)
+    elif name == "uncheckedInlineErr": gc_r2.unchecked_inline_err(&g, fs, &x, p)
+    elif name == "returnAfterHttpError": gc_r2.return_after_http_error(&x, g)
+    elif name == "badLock": gc_r2.bad_lock(&x, g, p)
+    elif name == "deferUnlambda": gc_r2.defer_unlambda(&g, fs, &x, p)
+    elif name == "syncMapLoadAndDelete": gc_r2.sync_map_load_and_delete(&g, fs, &x, p)
+    elif name == "badSyncOnceFunc": gc_r2.bad_sync_once_func(&x, g, p)
+    x.ws.sort(by: fn(a, b) => a.msg < b.msg)

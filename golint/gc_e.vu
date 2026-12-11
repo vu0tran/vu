@@ -1,0 +1,373 @@
+# go-critic v0.15.0's boolExprSimplify: each boolean binary or unary expression is copied
+# (astcopy.Expr) into a scratch tree, rewritten bottom-up by its six rules (astutil.Apply's post
+# function), and reported when a rule fired, with the copy printed as the suggestion.
+
+import ast
+import tc
+import pkg
+import format
+import gc_a
+from gc_core import C, warn, k, nm, node_str, obj_of, ty, under, sub, is_type_expr
+from scan import T_NOT, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_LAND, T_LOR, T_ADD, T_SUB, T_ARROW
+
+type Bs:
+  u: ast.Ast
+  floats: Bool
+  changed: Bool
+
+fn bool_expr_simplify(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let root = g.pk[pi].roots[c.fi]
+  var par: {Int: Int} = {}
+  let all = sub(g, pi, root)
+  for n in all:
+    for ch in gc_a.kids(g.pk[pi].t, n): par[ch] = n
+  let es = gc_a.exprs(g, c)
+  var sp = -1
+  var se = -1
+  for x in es:
+    let kk = g.pk[pi].t.k[x]
+    if g.pk[pi].t.pos[x] >= sp and g.pk[pi].t.end[x] <= se: continue
+    if kk != ast.N_BINARY and kk != ast.N_UNARY: continue
+    if not bool_typed(&g, fs, c, x, par): continue
+    var st = Bs(ast.new_ast(), has_floats(&g, fs, c, x), false)
+    let y0 = cp(g.pk[pi].t, x, &st.u)
+    let y = simp(&st, y0)
+    if not st.changed: continue
+    warn(&c, g.pk[pi].t.pos[x], "can simplify `" + node_str(p, g, pi, x) + "` to `" + format.expr(st.u, y) + "`")
+    sp = g.pk[pi].t.pos[x]
+    se = g.pk[pi].t.end[x]
+
+# ---- the type go/types records for x: bool, or untyped bool where its context leaves it untyped
+
+fn is_cmp(op: Int) -> Bool:
+  return op == T_EQL or op == T_NEQ or op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ
+
+fn untyped_bool(var g: tc.Prog, fs: Fs, c: C, x: Int) -> Bool:
+  let pi = c.pi
+  let kk = g.pk[pi].t.k[x]
+  if kk == ast.N_PAREN: return untyped_bool(&g, fs, c, g.pk[pi].t.a[x])
+  if kk == ast.N_UNARY: return g.pk[pi].t.f[x] == T_NOT and untyped_bool(&g, fs, c, g.pk[pi].t.a[x])
+  if kk == ast.N_BINARY:
+    let op = g.pk[pi].t.f[x]
+    if is_cmp(op): return true
+    if op == T_LAND or op == T_LOR:
+      let l = g.pk[pi].t.a[x]
+      let r = g.pk[pi].t.b[x]
+      return untyped_bool(&g, fs, c, l) and untyped_bool(&g, fs, c, r)
+    return false
+  if kk == ast.N_IDENT or kk == ast.N_SELECTOR:
+    let o = obj_of(g, pi, x)
+    if o < 0: return false
+    if g.ok[o] == tc.O_CONST: return tc.obj_type(&g, fs, o) == tc.B_UBOOL
+  return false
+
+fn bool_typed(var g: tc.Prog, fs: Fs, c: C, x: Int, par: {Int: Int}) -> Bool:
+  let pi = c.pi
+  let t0 = ty(&g, fs, c, x)
+  if t0 <= 0: return false
+  let u = under(&g, fs, t0)
+  if u != tc.B_BOOL and u != tc.B_UBOOL: return false
+  if not untyped_bool(&g, fs, c, x): return u == tc.B_BOOL
+  # (an untyped bool keeps its type in a condition, under ! && || with untyped operands, and in a
+  # comparison with another untyped operand; any other context converts it to bool)
+  var n = x
+  while n in par:
+    let pn = par[n]
+    let pk = g.pk[pi].t.k[pn]
+    if pk == ast.N_PAREN:
+      n = pn
+      continue
+    if pk == ast.N_UNARY and g.pk[pi].t.f[pn] == T_NOT:
+      n = pn
+      continue
+    if pk == ast.N_BINARY:
+      let op = g.pk[pi].t.f[pn]
+      let other = g.pk[pi].t.b[pn] if g.pk[pi].t.a[pn] == n else g.pk[pi].t.a[pn]
+      if op == T_LAND or op == T_LOR:
+        if not untyped_bool(&g, fs, c, other): return true
+        n = pn
+        continue
+      if is_cmp(op): return not untyped_bool(&g, fs, c, other)
+      return true
+    if (pk == ast.N_IF or pk == ast.N_FOR) and g.pk[pi].t.b[pn] == n: return false
+    if pk == ast.N_LIST and pn in par:
+      # (a case clause's expression of a switch without a tag)
+      let cl = par[pn]
+      if g.pk[pi].t.k[cl] == ast.N_CASE and g.pk[pi].t.a[cl] == pn and cl in par:
+        var sw = par[cl]
+        if g.pk[pi].t.k[sw] == ast.N_LIST and sw in par: sw = par[sw]
+        if g.pk[pi].t.k[sw] == ast.N_SWITCH and g.pk[pi].t.b[sw] <= 0: return false
+    return true
+  return true
+
+fn float_prop(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  let t = ty(&g, fs, c, n)
+  if t <= 0: return false
+  let u = under(&g, fs, t)
+  return u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_UFLOAT
+
+fn has_floats(var g: tc.Prog, fs: Fs, c: C, x: Int) -> Bool:
+  let pi = c.pi
+  let ns = sub(g, pi, x)
+  for n in ns:
+    if g.pk[pi].t.k[n] != ast.N_BINARY: continue
+    let l = g.pk[pi].t.a[n]
+    let r = g.pk[pi].t.b[n]
+    if float_prop(&g, fs, c, l) or float_prop(&g, fs, c, r): return true
+  return false
+
+# ---- the copy
+
+fn cp(t: ast.Ast, n: Int, var u: ast.Ast) -> Int:
+  if n <= 0: return n
+  let kk = t.k[n]
+  if kk == ast.N_LIST:
+    var xs: [Int] = []
+    for it in ast.items(t, n): xs.push(cp(t, it, &u))
+    return ast.list(&u, xs, t.pos[n], t.end[n], t.file[n])
+  let a = cp(t, t.a[n], &u)
+  let b = cp(t, t.b[n], &u)
+  let cc = cp(t, t.c[n], &u)
+  let d = cp(t, t.d[n], &u)
+  let id = ast.node(&u, kk, t.pos[n], t.end[n], t.file[n])
+  u.a[id] = a
+  u.b[id] = b
+  u.c[id] = cc
+  u.d[id] = d
+  u.f[id] = t.f[n]
+  if (kk == ast.N_IDENT or kk == ast.N_BASICLIT) and t.s[n] >= 0: u.s[id] = ast.intern(&u, t.names[t.s[n]])
+  else: u.s[id] = t.s[n]
+  return id
+
+fn ukind(u: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return u.k[n]
+
+fn uunparen(u: ast.Ast, n: Int) -> Int:
+  var x = n
+  while ukind(u, x) == ast.N_PAREN: x = u.a[x]
+  return x
+
+# astcast.ToUnaryExpr(n).Op, ToBinaryExpr(n).Op: 0 for another node
+fn unop(u: ast.Ast, n: Int) -> Int:
+  if ukind(u, n) != ast.N_UNARY: return 0
+  return u.f[n]
+
+fn binop(u: ast.Ast, n: Int) -> Int:
+  if ukind(u, n) != ast.N_BINARY: return 0
+  return u.f[n]
+
+# a binary node's operand (-1, a nil, for another node)
+fn bx(u: ast.Ast, n: Int) -> Int:
+  if ukind(u, n) != ast.N_BINARY: return -1
+  return u.a[n]
+
+fn by_(u: ast.Ast, n: Int) -> Int:
+  if ukind(u, n) != ast.N_BINARY: return -1
+  return u.b[n]
+
+fn lit_value(u: ast.Ast, n: Int) -> Str:
+  if ukind(u, n) != ast.N_BASICLIT: return ""
+  return u.names[u.s[n]]
+
+# astequal.Expr on the copy (nil equals nil)
+fn ueq(u: ast.Ast, x: Int, y: Int) -> Bool:
+  if x <= 0 or y <= 0: return x <= 0 and y <= 0
+  if u.k[x] != u.k[y] or u.f[x] != u.f[y]: return false
+  let kk = u.k[x]
+  if kk == ast.N_LIST:
+    let xs = ast.items(u, x)
+    let ys = ast.items(u, y)
+    if xs.len != ys.len: return false
+    for i in 0..xs.len:
+      if not ueq(u, xs[i], ys[i]): return false
+    return true
+  if kk == ast.N_IDENT or kk == ast.N_BASICLIT:
+    return u.names[u.s[x]] == u.names[u.s[y]]
+  return ueq(u, u.a[x], u.a[y]) and ueq(u, u.b[x], u.b[y]) and ueq(u, u.c[x], u.c[y]) and ueq(u, u.d[x], u.d[y])
+
+# typep.SideEffectFree on the copy, which has no types: a conversion counts only when its type is a
+# type literal (an identifier names no object there)
+fn usafe(u: ast.Ast, x: Int) -> Bool:
+  if x <= 0: return true
+  let kk = u.k[x]
+  if kk == ast.N_STAR or kk == ast.N_PAREN or kk == ast.N_SELECTOR or kk == ast.N_TYPEASSERT: return usafe(u, u.a[x])
+  if kk == ast.N_BINARY: return usafe(u, u.a[x]) and usafe(u, u.b[x])
+  if kk == ast.N_UNARY: return u.f[x] != T_ARROW and usafe(u, u.a[x])
+  if kk == ast.N_BASICLIT or kk == ast.N_IDENT: return true
+  if kk == ast.N_SLICE: return usafe(u, u.a[x]) and usafe(u, u.b[x]) and usafe(u, u.c[x]) and usafe(u, u.d[x])
+  if kk == ast.N_INDEX:
+    if ast.count(u, u.b[x]) != 1: return false
+    return usafe(u, u.a[x]) and usafe(u, ast.item(u, u.b[x], 0))
+  if kk == ast.N_COMPOSITE:
+    for e in ast.items(u, u.b[x]):
+      if not usafe(u, e): return false
+    return true
+  if kk == ast.N_CALL:
+    if not utype_lit(u, u.a[x]): return false
+    for e in ast.items(u, u.b[x]):
+      if not usafe(u, e): return false
+    return true
+  return false
+
+fn utype_lit(u: ast.Ast, x: Int) -> Bool:
+  let kk = ukind(u, x)
+  if kk == ast.N_STAR or kk == ast.N_PAREN: return utype_lit(u, u.a[x])
+  return kk == ast.N_FUNCTYPE or kk == ast.N_STRUCTTYPE or kk == ast.N_IFACETYPE or kk == ast.N_ARRAYTYPE or kk == ast.N_MAPTYPE or kk == ast.N_CHANTYPE
+
+# ---- the rewrite (post-order; a node's replacement is returned)
+
+fn simp(var st: Bs, n: Int) -> Int:
+  if n <= 0: return n
+  if st.u.k[n] == ast.N_LIST:
+    let s0 = st.u.a[n]
+    for i in 0..st.u.b[n]:
+      let it = st.u.L[s0 + i]
+      let r = simp(&st, it)
+      st.u.L[s0 + i] = r
+    return n
+  if st.u.a[n] > 0:
+    let r = simp(&st, st.u.a[n])
+    st.u.a[n] = r
+  if st.u.b[n] > 0:
+    let r = simp(&st, st.u.b[n])
+    st.u.b[n] = r
+  if st.u.c[n] > 0:
+    let r = simp(&st, st.u.c[n])
+    st.u.c[n] = r
+  if st.u.d[n] > 0:
+    let r = simp(&st, st.u.d[n])
+    st.u.d[n] = r
+  return rules(&st, n)
+
+fn rules(var st: Bs, n: Int) -> Int:
+  # doubleNegation
+  if unop(st.u, n) == T_NOT:
+    let n2 = uunparen(st.u, st.u.a[n])
+    if unop(st.u, n2) == T_NOT:
+      st.changed = true
+      return uunparen(st.u, st.u.a[n2])
+  # negatedEquals
+  if binop(st.u, n) == T_EQL and unop(st.u, st.u.a[n]) == T_NOT and unop(st.u, st.u.b[n]) == T_NOT:
+    let l = st.u.a[st.u.a[n]]
+    let r = st.u.a[st.u.b[n]]
+    st.u.a[n] = l
+    st.u.b[n] = r
+    st.changed = true
+    return n
+  # invertComparison
+  if not st.floats and unop(st.u, n) == T_NOT:
+    let cmp = uunparen(st.u, st.u.a[n])
+    let op = binop(st.u, cmp)
+    var nop = 0
+    if op == T_EQL: nop = T_NEQ
+    elif op == T_NEQ: nop = T_EQL
+    elif op == T_LSS: nop = T_GEQ
+    elif op == T_GTR: nop = T_LEQ
+    elif op == T_LEQ: nop = T_GTR
+    elif op == T_GEQ: nop = T_LSS
+    if nop != 0:
+      st.u.f[cmp] = nop
+      st.changed = true
+      return cmp
+  # combineChecks
+  if binop(st.u, n) == T_LOR:
+    let lhs = uunparen(st.u, st.u.a[n])
+    let rhs = uunparen(st.u, st.u.b[n])
+    if ueq(st.u, bx(st.u, lhs), bx(st.u, rhs)) and ueq(st.u, by_(st.u, lhs), by_(st.u, rhs)) and usafe(st.u, bx(st.u, lhs)) and usafe(st.u, by_(st.u, lhs)):
+      let lo = binop(st.u, lhs)
+      let ro = binop(st.u, rhs)
+      var res = 0
+      if lo == T_GTR and ro == T_EQL: res = T_GEQ
+      elif lo == T_EQL and ro == T_GTR: res = T_GEQ
+      elif lo == T_LSS and ro == T_EQL: res = T_LEQ
+      elif lo == T_EQL and ro == T_LSS: res = T_LEQ
+      if res != 0:
+        st.u.f[lhs] = res
+        st.changed = true
+        return lhs
+  # removeIncDec
+  let cop = binop(st.u, n)
+  if cop == T_GTR or cop == T_GEQ or cop == T_LSS or cop == T_LEQ:
+    var lop = T_ADD
+    var rop = T_SUB
+    var repl = T_GEQ
+    if cop == T_GEQ:
+      lop = T_SUB
+      rop = T_ADD
+      repl = T_GTR
+    elif cop == T_LSS:
+      lop = T_SUB
+      rop = T_ADD
+      repl = T_LEQ
+    elif cop == T_LEQ:
+      repl = T_LSS
+    let lhs = st.u.a[n]
+    let rhs = st.u.b[n]
+    if one_way(st.u, lop, lhs, rhs):
+      st.u.a[n] = st.u.a[lhs]
+      st.u.f[n] = repl
+      st.changed = true
+      return n
+    if one_way(st.u, rop, rhs, lhs):
+      st.u.b[n] = st.u.a[rhs]
+      st.u.f[n] = repl
+      st.changed = true
+      return n
+  # foldRanges
+  if not st.floats and ukind(st.u, n) == ast.N_BINARY:
+    let lhs = st.u.a[n]
+    let rhs = st.u.b[n]
+    let lx = bx(st.u, lhs)
+    let rx = bx(st.u, rhs)
+    if usafe(st.u, lx) and usafe(st.u, rx) and ueq(st.u, lx, rx):
+      let c1 = int64val(st.u, by_(st.u, lhs))
+      let c2 = int64val(st.u, by_(st.u, rhs))
+      if c1.len == 1 and c2.len == 1:
+        let lo = binop(st.u, lhs)
+        let ro = binop(st.u, rhs)
+        let diff = c2[0] - c1[0]
+        var res = -1
+        var nop = 0
+        if st.u.f[n] == T_LAND:
+          nop = T_EQL
+          if lo == T_GTR and ro == T_LSS and diff == 2: res = 1
+          elif lo == T_GEQ and ro == T_LSS and diff == 1: res = 0
+          elif lo == T_GTR and ro == T_LEQ and diff == 1: res = 1
+          elif lo == T_GEQ and ro == T_LEQ and diff == 0: res = 0
+        elif st.u.f[n] == T_LOR:
+          nop = T_NEQ
+          if lo == T_LSS and ro == T_GTR and diff == 0: res = 0
+          elif lo == T_LEQ and ro == T_GTR and diff == 1: res = 1
+          elif lo == T_LSS and ro == T_GEQ and diff == 1: res = 0
+          elif lo == T_LEQ and ro == T_GEQ and diff == 2: res = 1
+        if res >= 0:
+          st.u.f[lhs] = nop
+          let ly = st.u.b[lhs]
+          st.u.s[ly] = ast.intern(&st.u, "{c1[0] + res}")
+          st.changed = true
+          return lhs
+  return n
+
+fn one_way(u: ast.Ast, op: Int, x: Int, y: Int) -> Bool:
+  if binop(u, x) != op or lit_value(u, by_(u, x)) != "1": return false
+  if binop(u, y) == op and lit_value(u, by_(u, y)) == "1": return false
+  return true
+
+# strconv.ParseInt(lit.Value, 10, 64) of a basic literal: [value] or []
+fn int64val(u: ast.Ast, x: Int) -> [Int]:
+  let v = lit_value(u, x)
+  if v.len == 0: return []
+  var i = 0
+  var neg = false
+  if v[0] == '+' or v[0] == '-':
+    neg = v[0] == '-'
+    i = 1
+  if i >= v.len or v.len - i > 18: return []
+  var r = 0
+  while i < v.len:
+    if v[i] < '0' or v[i] > '9': return []
+    r = r * 10 + int(v[i]) - 48
+    i += 1
+  return [-r if neg else r]

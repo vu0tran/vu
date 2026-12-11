@@ -41,6 +41,10 @@ this file says where things are. Keep it current when you move things.
 | `depguard.vu` | depguard's rule lists, gobwas/glob matching, allow/deny prefixes |
 | `revive.vu`, `revive_core.vu` | revive's driver: which rules run (`conf_of`), `//revive:disable` directives (`intervals`), the confidence cutoff, issues with a line range (`pkg.Issue.endp` -> `proc.Iss.lto`: printed source lines, JSON `LineRange`) |
 | `revive_a.vu`, `revive_b.vu`, `revive_c.vu` | revive's 23 default rules, one function each: naming and comments (a), control flow (b), errors and types (c); `names()` lists each file's rules |
+| `gocritic.vu` | gocritic's driver: `all_checkers` (go-critic v0.15.0's 108 with their tags), `conf_of` (golangci-lint's choice of checkers and its warnings/errors, params lowercased), `run` (per file, each checker, issues "name: text" with `pkg.text_fix` for fixes), `check` (the dispatcher; rule groups' reports sorted by message) |
+| `gc_core.vu` | gocritic's shared helpers: `C` (the file, its nodes, bodies, expressions and statements walked once), `warn`/`warn_fix`, params, types (`ty`, `rec_type`: the type go/types records for an untyped constant), `node_str` (astfmt), `aeq` (astequal), `side_free`, `is_type_expr`, sizes (`sizeof` as gc on arm64) |
+| `gc_a.vu`, `gc_b.vu`, `gc_c.vu`, `gc_d.vu`, `gc_e.vu` | the Go checkers: the 22 default ones (a), the next 14 non-default (b: hugeParam, rangeValCopy, commentedOutCode ...), 21 more (c), appendCombine .. typeUnparen (d), boolExprSimplify on a copied tree (e) |
+| `gc_r.vu`, `gc_r2.vu` | the embedded ruleguard rule groups, matched by hand: the default ones (r) and the rest (r2) |
 | `deprecated.vu`, `deprdata.vu` | SA1019's deprecation notices |
 | `proc.vu` | exclusions, nolint, sorting, max-issues: what golangci-lint does with issues; nolintlint's candidates and their fixes |
 | `printers.vu`, `htmltpl.vu` | output formats, byte for byte |

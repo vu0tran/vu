@@ -1,0 +1,30 @@
+package fixcase
+
+import (
+	"fmt"
+	"io"
+	"strings"
+)
+
+/*block comment*/
+//go:generate echo
+//	indented
+//
+func k(s, t string, w io.Writer) {
+	_ = s + t
+	fmt.Fprintf(w, "%s-%s",
+		s, t)
+	_ = !strings.EqualFold(s, t) //x
+	_ = fmt.Sprint(s == t)
+	_ = s[:] //nolint:gocritic
+	//   spaced
+	//nolint:revive
+	//export Foo
+	// line x.go:1
+	//#nosec
+	//
+}
+
+func m(s string) string {
+	return fmt.Sprintf("%v", s) //nolint:gocritic
+}

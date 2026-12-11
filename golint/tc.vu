@@ -2159,12 +2159,11 @@ fn expr1(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
     if ln < 0: return slice_of(&g, el)
     var len = -1
     if g.pk[pi].t.k[ln] == ast.N_BASICLIT: len = int(g.pk[pi].t.names[g.pk[pi].t.s[ln]]) else -1
-    elif g.pk[pi].t.k[ln] != ast.N_ELLIPSIS:
-      expr(&g, fs, pi, fi, ln, 0)
-      # (a constant expression's value: arrays [N]T of different N are different types)
-      if is_const(&g, fs, pi, ln):
-        let cv = const_val(&g, fs, pi, fi, ln, -1, 0)
-        if cv.k == 1 and cv.i >= 0: len = cv.i
+    elif g.pk[pi].t.k[ln] != ast.N_ELLIPSIS: expr(&g, fs, pi, fi, ln, 0)
+    # (a constant length that isn't a decimal literal: its value)
+    if len < 0 and g.pk[pi].t.k[ln] != ast.N_ELLIPSIS:
+      let cv = const_val(&g, fs, pi, fi, ln, -1, 0)
+      if cv.k == 1 and cv.i >= 0: len = cv.i
     if el == 0: return 0
     return mk(&g, TY_ARRAY, el, len, 0, [])
   if k == ast.N_MAPTYPE:
