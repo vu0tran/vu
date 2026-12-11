@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "rangeint", "slicesbackward", "stringsseq", "waitgroupgo"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "stringsseq", "waitgroupgo"]
 
 type Md:
   pi: Int
@@ -115,6 +115,9 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "minmax" in on: minmax(&g, fs, &l, p, &md)
   if "waitgroupgo" in on: waitgroupgo(&g, fs, &l, p, &md)
   if "stringsseq" in on: stringsseq(&g, fs, &l, p, &md)
+  if "slicesclip" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicesclip(&g, fs, &l, p, &md)
+  if "reflecttypeassert" in on: reflecttypeassert(&g, fs, &l, p, &md)
+  if "errorsastype" in on: errorsastype(&g, fs, &l, p, &md)
   if "slicesbackward" in on and not within(g.pk[pi].path, "slices"): slicesbackward(&g, fs, &l, p, &md)
 
 # ---- helpers
@@ -461,8 +464,24 @@ fn var_spelled(g: tc.Prog, pi: Int, fi: Int, v: Int) -> Str:
   let d = g.odecl[v]
   if g.opkg[v] != pi or d <= 0 or d >= t.k.len: return ""
   if t.k[d] == ast.N_VALUESPEC or t.k[d] == ast.N_FIELD:
-    if t.b[d] > 0: return spelled_type(g, pi, fi, t.b[d])
+    if t.b[d] > 0: return spelled_deep(g, pi, fi, t.b[d])
   return ""
+
+# spelled_type through *T, []T and map[K]V (with a part keeping its name inside): "" when nothing does
+fn spelled_deep(g: tc.Prog, pi: Int, fi: Int, te0: Int) -> Str:
+  let t = g.pk[pi].t
+  let te = unparen(t, te0)
+  if te <= 0: return ""
+  let k = t.k[te]
+  if k == ast.N_STAR:
+    let s = spelled_deep(g, pi, fi, t.a[te])
+    if s == "": return ""
+    return "*" + s
+  if k == ast.N_ARRAYTYPE and t.a[te] <= 0:
+    let s = spelled_deep(g, pi, fi, t.b[te])
+    if s == "": return ""
+    return "[]" + s
+  return spelled_type(g, pi, fi, te)
 
 # ---- any (interface{} -> any, go1.18)
 
@@ -1663,3 +1682,144 @@ fn in_list(t: ast.Ast, lst: Int, x: Int) -> Bool:
   for y in ast.items(t, lst):
     if y == x: return true
   return false
+
+# ---- slicesclip (x[:len(x):len(x)] -> slices.Clip(x), go1.21)
+
+fn len_of(g: tc.Prog, pi: Int, e: Int, x: Int) -> Bool:
+  let t = g.pk[pi].t
+  if e <= 0 or t.k[e] != ast.N_CALL or ast.count(t, t.b[e]) != 1: return false
+  return builtin_of(g, pi, e) == "len" and eq_syntax(t, ast.item(t, t.b[e], 0), x)
+
+fn slicesclip(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_SLICE: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 21: continue
+    if g.pk[pi].t.f[n] != 1 or g.pk[pi].t.b[n] > 0: continue
+    let x = g.pk[pi].t.a[n]
+    let xt = ty(&g, fs, pi, x)
+    if not is_slice(&g, fs, xt): continue
+    if not (len_of(g, pi, g.pk[pi].t.c[n], x) and len_of(g, pi, g.pk[pi].t.d[n], x) and no_effects(g, md, x)): continue
+    let pos = g.pk[pi].t.pos[n]
+    let im = add_import(&g, fs, &md, p, fi, "slices", "slices", "Clip", pos)
+    let sx = pformat(g, &md, p, x)
+    var eds: [Ed] = []
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    eds.push(ed(pos, g.pk[pi].t.end[n], im.prefix + "Clip(" + sx + ")"))
+    report(&l, fi, pos, "slicesclip", "x[:len(x):len(x)] can be simplified using slices.Clip", fix_json("Replace with slices.Clip(" + sx + ")", eds))
+
+# astutil.UnparenEnclosingCursor: n's outermost enclosing parenthesis (n itself if none)
+fn unparen_up(g: tc.Prog, md: Md, n: Int) -> Int:
+  var x = n
+  while md.par[x] > 0 and g.pk[md.pi].t.k[md.par[x]] == ast.N_PAREN: x = md.par[x]
+  return x
+
+fn named_is(g: tc.Prog, t: Int, path: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  return g.oname[o] == name and vet.obj_pkg_path(g, o) == path
+
+# ---- reflecttypeassert (v.Interface().(T) -> reflect.TypeAssert[T](v), go1.25)
+
+fn reflecttypeassert(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    let o = vet.callee(g, pi, n)
+    if not vet.is_method_named(g, o, "reflect", "Value", "Interface"): continue
+    let sel = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[sel] != ast.N_SELECTOR: continue
+    let xt = ty(&g, fs, pi, g.pk[pi].t.a[sel])
+    if not named_is(g, xt, "reflect", "Value"): continue
+    let op = unparen_up(g, md, n)
+    let as0 = md.par[op]
+    if as0 <= 0 or g.pk[pi].t.k[as0] != ast.N_TYPEASSERT or g.pk[pi].t.a[as0] != op or g.pk[pi].t.b[as0] <= 0: continue
+    let rhs = unparen_up(g, md, as0)
+    let asg = md.par[rhs]
+    if asg <= 0 or g.pk[pi].t.k[asg] != ast.N_ASSIGN or not in_list(g.pk[pi].t, g.pk[pi].t.b[asg], rhs): continue
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[asg]) != 2 or ast.count(g.pk[pi].t, g.pk[pi].t.b[asg]) != 1: continue
+    if g.pk[pi].t.f[asg] != scan.T_ASSIGN and g.pk[pi].t.f[asg] != scan.T_DEFINE: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 25: continue
+    let apos = g.pk[pi].t.pos[as0]
+    let im = add_import(&g, fs, &md, p, fi, "reflect", "reflect", "TypeAssert", apos)
+    let tstr = pformat(g, &md, p, g.pk[pi].t.b[as0])
+    let sx = g.pk[pi].t.a[sel]
+    var eds: [Ed] = []
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    eds.push(ed(apos, g.pk[pi].t.pos[sx], im.prefix + "TypeAssert[" + tstr + "]("))
+    eds.push(ed(g.pk[pi].t.end[sx], g.pk[pi].t.end[as0], ")"))
+    report(&l, fi, apos, "reflecttypeassert", "Interface().(" + tstr + ") can be simplified using reflect.TypeAssert", fix_json("Replace Interface().(" + tstr + ") by reflect.TypeAssert[" + tstr + "]", eds))
+
+# ---- errorsastype (var e *E; if errors.As(err, &e) { -> if e, ok := errors.AsType[*E](err); ok {, go1.26)
+
+fn errorsastype(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    if not is_func(g, vet.callee(g, pi, n), "errors", "As"): continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len < 2: continue
+    let r = eat_can(&g, fs, &md, n)
+    if r.len == 0: continue
+    let v = r[0]
+    let decl = r[1]
+    let ifs = r[2]
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 26: continue
+    let fun = unparen(g.pk[pi].t, g.pk[pi].t.a[n])
+    var as_id = fun
+    if g.pk[pi].t.k[fun] == ast.N_SELECTOR: as_id = g.pk[pi].t.b[fun]
+    let vt = tc.obj_type(&g, fs, v)
+    var errtype = var_spelled(g, pi, fi, v)
+    if errtype == "": errtype = qual_type(&g, fs, pi, fi, vt)
+    let par = md.par[n]
+    let negated = par > 0 and g.pk[pi].t.k[par] == ast.N_UNARY and g.pk[pi].t.a[par] == n
+    let vpos = g.pk[pi].t.pos[g.onode[v]]
+    let ok_name = fresh_name_used(&g, fs, &md, fi, g.pk[pi].t.pos[n], ifs, vpos, "ok")
+    let uses_v = obj_uses(g, &md, v).len > 1
+    var eds: [Ed] = []
+    for e in delete_stmt(g, md, p, decl): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    let cpos = g.pk[pi].t.pos[n]
+    let cend = g.pk[pi].t.end[n]
+    eds.push(ed(cpos, cpos, if_str(uses_v, g.oname[v], "_") + ", " + ok_name + " := "))
+    eds.push(ed(g.pk[pi].t.pos[as_id], g.pk[pi].t.end[as_id], "AsType[" + errtype + "]"))
+    eds.push(ed_del(g.pk[pi].t.end[args[0]], g.pk[pi].t.end[args[1]]))
+    eds.push(ed(cend, cend, "; " + if_str(negated, "!", "") + ok_name))
+    if negated: eds.push(ed_del(g.pk[pi].t.pos[par], g.pk[pi].t.pos[n]))
+    report(&l, fi, g.pk[pi].t.pos[g.pk[pi].t.a[n]], "errorsastype", "errors.As can be simplified using AsType[" + errtype + "]", fix_json("Replace errors.As with AsType[" + errtype + "]", eds))
+
+# canUseErrorsAsType: [v, the var declaration statement, the if statement] or []
+fn eat_can(var g: tc.Prog, fs: Fs, var md: Md, call: Int) -> [Int]:
+  let pi = md.pi
+  var cond = call
+  let p0 = md.par[call]
+  if p0 > 0 and g.pk[pi].t.k[p0] == ast.N_UNARY and g.pk[pi].t.a[p0] == call: cond = p0
+  let ifs = md.par[cond]
+  if ifs <= 0 or g.pk[pi].t.k[ifs] != ast.N_IF or g.pk[pi].t.b[ifs] != cond: return []
+  if g.pk[pi].t.a[ifs] > 0: return []
+  let un = ast.item(g.pk[pi].t, g.pk[pi].t.b[call], 1)
+  if g.pk[pi].t.k[un] != ast.N_UNARY or g.pk[pi].t.f[un] != scan.T_AND: return []
+  let id = g.pk[pi].t.a[un]
+  if g.pk[pi].t.k[id] != ast.N_IDENT: return []
+  let v = g.pk[pi].use[id]
+  if v < 0 or g.ok[v] != tc.O_VAR or g.opkg[v] != pi: return []
+  let def = g.onode[v]
+  if def <= 0 or def >= md.par.len: return []
+  let fi = g.pk[pi].t.file[call]
+  for u in obj_uses(g, &md, v):
+    if not (g.pk[pi].t.file[u] == fi and g.pk[pi].t.pos[u] >= g.pk[pi].t.pos[ifs] and g.pk[pi].t.end[u] <= g.pk[pi].t.end[ifs]): return []
+  let spec = md.par[def]
+  if spec <= 0 or g.pk[pi].t.k[spec] != ast.N_VALUESPEC or not in_list(g.pk[pi].t, g.pk[pi].t.a[spec], def): return []
+  if ast.count(g.pk[pi].t, g.pk[pi].t.a[spec]) != 1 or (g.pk[pi].t.c[spec] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.c[spec]) != 0): return []
+  let gd = md.par[spec]
+  if gd <= 0 or ast.count(g.pk[pi].t, g.pk[pi].t.a[gd]) != 1: return []
+  let ds = md.par[gd]
+  if ds <= 0 or g.pk[pi].t.k[ds] != ast.N_DECLSTMT: return []
+  let vt = tc.obj_type(&g, fs, v)
+  if not tc.implements_error(&g, fs, vt): return []
+  return [v, ds, ifs]
