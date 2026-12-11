@@ -67,9 +67,12 @@ type Cfg:
   d: doc.Doc
   settings: Int        # the linters.settings node
   fsettings: Int       # the formatters.settings node
+  fmt_enabled: [Str]   # formatters.enable (or fmt's -E), as given
+  gci_mod: Str = ""    # gci: the module of the go.mod the go command finds (when localmodule is used)
+  gci_cwd_mod: Str? = nil   # gci: ./go.mod's text
 
 fn new_cfg() -> Cfg:
-  return Cfg("", "", "", "", "", "", 0, "", [], 1, true, "", "", "", "", "", "", "", "", "", true, true, true, true, true, false, [], true, "", "", [], "strict", false, [], [], [], 50, 3, true, "", "", "", false, false, false, "", [], doc.new_doc(), -1, -1)
+  return Cfg("", "", "", "", "", "", 0, "", [], 1, true, "", "", "", "", "", "", "", "", "", true, true, true, true, true, false, [], true, "", "", [], "strict", false, [], [], [], 50, 3, true, "", "", "", false, false, false, "", [], doc.new_doc(), -1, -1, [])
 
 # ---- the linter registry
 
@@ -101,7 +104,7 @@ fn standard() -> [Str]:
 
 # What vgolint implements.
 fn implemented() -> [Str]:
-  return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace"]
+  return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "gofumpt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace"]
 
 # ---- paths
 
@@ -167,9 +170,12 @@ type Flags:
   has_enable_only: Bool
   build_tags: [Str]
   first_arg: Str
+  fmt_mode: Bool       # golangci-lint fmt's loader (formatters only)
+  fmt_enable: [Str]    # fmt's -E, bound to formatters.enable (replacing it)
+  has_fmt_enable: Bool
 
 fn new_flags() -> Flags:
-  return Flags("", false, [], [], [], [], false, [], "")
+  return Flags("", false, [], [], [], [], false, [], "", false, [], false)
 
 # Finds the config file as viper does for golangci-lint: name .golangci, extensions in viper's
 # order, in each search path.
@@ -295,6 +301,10 @@ fn load(fs: Fs, var c: Cfg, f: Flags, home: Str, gomod_go: Str) -> Str:
   for n in disable:
     if n == "typecheck": return "typecheck is not a linter, it cannot be enabled or disabled"
   var formatters = doc.strs_of(d, doc.at(d, r, "formatters.enable"))
+  if f.has_fmt_enable:
+    formatters = []
+    for x in f.fmt_enable: formatters.push(x + "")
+  for x in formatters: c.fmt_enabled.push(x + "")
   # run
   c.timeout = doc.str_of(d, doc.at(d, r, "run.timeout"), "")
   c.concurrency = doc.int_of(d, doc.at(d, r, "run.concurrency"), 0)
@@ -373,6 +383,7 @@ fn load(fs: Fs, var c: Cfg, f: Flags, home: Str, gomod_go: Str) -> Str:
     for x in f.enable_only: enable.push(x + "")
     disable = []
     formatters = []
+    c.fmt_enabled = []
   # validation (Config.Validate, then the linters' names)
   let de = dur_err(c.timeout)
   if de.len > 0: return "can't unmarshal config by viper (flags, file): 1 error(s) decoding:\n\n* error decoding 'run.timeout': " + de
@@ -406,6 +417,8 @@ fn load(fs: Fs, var c: Cfg, f: Flags, home: Str, gomod_go: Str) -> Str:
     if is_formatter(n): return n + " is a formatter"
   for n in disable:
     if is_formatter(n): return n + " is a formatter"
+  for n in formatters:
+    if not is_formatter(n): return n + " is not a formatter"
   for ri in 0..c.sev_rules.len:
     let ru = c.sev_rules[ri]
     if ru.severity.len == 0: return "error in severity rule #{ri}: severity should be set"
@@ -413,6 +426,9 @@ fn load(fs: Fs, var c: Cfg, f: Flags, home: Str, gomod_go: Str) -> Str:
   if c.sev_rules.len > 0 and c.sev_default.len == 0: return "can't set severity rule option: no default severity defined"
   for p in presets:
     preset_rules(p, &c.rules)
+  if f.fmt_mode:
+    swap(&c.d, &d)
+    return ""
   # the linters' names
   var unknown: [Str] = []
   for n in enable:

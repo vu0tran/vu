@@ -645,19 +645,5 @@ fn file_issues(src: Str, fi: Int, local: Str, names: {Str: Str}, var out: [pkg.I
   var err = ""
   let res = process(src, local, names, &err)
   if err.len > 0: return err
-  if res == src: return ""
-  let chs = gofmt.changes_of(gofmt.diff(src, res))
-  var starts: [Int] = [0]
-  for i in 0..src.len:
-    if src[i] == '\n' and i + 1 < src.len: starts.push(i + 1)
-  let lc = starts.len
-  for c in chs:
-    var from = c.from
-    if from > lc: from = lc
-    if from < 1: from = 1
-    let start = starts[from - 1]
-    var endo = src.len
-    if c.to < lc: endo = starts[c.to] - 1
-    let fix = pkg.text_fix(start, endo, "\n".join(c.lines), "")
-    out.push(pkg.Issue(fi, start, "goimports", "File is not properly formatted", 0, -1, "", false, fix))
+  gofmt.issues_of(src, res, fi, "goimports", &out)
   return ""

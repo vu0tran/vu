@@ -1,0 +1,788 @@
+# gofumpt as golangci-lint 2.14.0 runs it: mvdan.cc/gofumpt v0.12.0's format.Source with the
+# options from the gofumpt settings (module-path, extra-rules or extra.group-params,
+# extra.clothe-returns, extra.balance-calls) and the language version from run.go (else go.mod).
+# Source parses the file, simplifies it as gofmt -s does, applies gofumpt's rules (format.File, an
+# astutil.Apply walk that moves positions and edits the file's line table) and prints it with
+# go/format.Node, which (when an import declaration has parentheses) prints, parses again and sorts
+# the imports before printing the result. gofumpt's vendored go/printer is Go 1.27's, so the
+# printer is printer.vu's. GOFUMPT_SPLIT_LONG_LINES (off unless set to "on") isn't ported.
+
+import fparse
+import printer
+import gofmt
+import doccmt
+import pkg
+from fparse import FT, IDENT, BASIC, COMPOSITE, PAREN, SELECTOR, INDEX, INDEXLIST, SLICE, TYPEASSERT, CALL, STAR, UNARY, BINARY, KEYVALUE
+from fparse import ARRAYTYPE, STRUCTTYPE, FUNCTYPE, IFACETYPE, MAPTYPE, CHANTYPE, FIELD, FIELDLIST, DECLSTMT, LABELED, EXPRSTMT, EMPTY, ASSIGN, RETURN, BLOCK, IF, CASE, COMM, FOR
+from fparse import IMPORTSPEC, VALUESPEC, GENDECL, FUNCDECL, FUNCLIT, FILE, COMMENT, GROUP, npos, nend, llen, at
+from scan import K_IMPORT, K_VAR, T_DEFINE, T_ASSIGN, T_INT, T_NEQ
+
+type Opts:
+  lang: Str          # "go1.N" ("" for go1)
+  modpath: Str
+  group_params: Bool
+  clothe_returns: Bool
+  balance_calls: Bool
+
+# The state of format.File's walk (fumpter).
+type Fu:
+  o: Opts
+  block_level: Int
+  ftypes: [Int]      # parentFuncTypes
+  top_ftype: Int
+
+# format.Source: the file in gofumpt's format; err set when it doesn't parse.
+fn format(src: Str, o: Opts, var err: Str) -> Str:
+  var t = fparse.parse(src, &err)
+  if err.len > 0: return ""
+  gofmt.simplify_file(&t)
+  file(&t, o)
+  return node_file(&t)
+
+# go/format.Node for a file: when an import declaration has parentheses, the file is printed, parsed
+# again, its imports sorted, and printed again.
+fn node_file(var t: FT) -> Str:
+  let out = printer.fprint(&t)
+  if not has_unsorted_imports(t): return out
+  var err = ""
+  var t2 = fparse.parse(out, &err)
+  if err.len > 0: return out
+  gofmt.sort_imports(&t2)
+  return printer.fprint(&t2)
+
+fn has_unsorted_imports(t: FT) -> Bool:
+  let dl = t.c[t.root]
+  for i in 0..llen(t, dl):
+    let d = at(t, dl, i)
+    if t.k[d] != GENDECL or t.tok[d] != K_IMPORT: return false
+    if t.p1[d] > 0: return true
+  return false
+
+# goversion.Lang: "go1.22.3" -> "go1.22" ("" when not valid)
+fn lang_of(v: Str) -> Str:
+  if not v.startswith("go1"): return ""
+  if v == "go1": return "go1"
+  if v.len < 5 or v[3] != '.': return ""
+  var i = 4
+  while i < v.len and v[i] >= '0' and v[i] <= '9': i += 1
+  if i == 4: return ""
+  if v[4] == '0' and i > 5: return ""
+  return v[0..i]
+
+fn lang_minor(lang: Str) -> Int:
+  if lang.len <= 4: return 0
+  return int(lang[4..lang.len]) else 0
+
+# ---- token.File's line table
+
+fn line(t: FT, p: Int) -> Int:
+  return fparse.line_of(t, p)
+
+fn line_count(t: FT) -> Int:
+  return t.lines.len
+
+fn merge_line(var t: FT, l: Int):
+  gofmt.merge_line(&t, l)
+
+# addNewline: a line starting at the offset of at (nothing when one does)
+fn add_newline(var t: FT, at_pos: Int):
+  let off = at_pos - 1
+  t.lmap = []
+  var i = 0
+  while i < t.lines.len and t.lines[i] < off: i += 1
+  if i < t.lines.len and t.lines[i] == off: return
+  if off <= 0 or off >= t.size: return
+  var nl: [Int] = []
+  for j in 0..i: nl.push(t.lines[j])
+  nl.push(off)
+  for j in i..t.lines.len: nl.push(t.lines[j])
+  t.lines = nl
+
+fn remove_lines(var t: FT, from0: Int, to0: Int):
+  var from = from0
+  var to = to0
+  while from < to:
+    merge_line(&t, from)
+    to -= 1
+
+fn remove_lines_between(var t: FT, from: Int, to: Int):
+  remove_lines(&t, line(t, from) + 1, line(t, to))
+
+# the comment groups that start in [p1, p2)
+fn comments_between(t: FT, p1: Int, p2: Int) -> [Int]:
+  var out: [Int] = []
+  for g in t.comments:
+    let p = npos(t, g)
+    if p >= p2: break
+    if p >= p1: out.push(g)
+  return out
+
+# the comment of the first group at or after pos that is on pos's line
+fn inline_comment(t: FT, pos: Int) -> Int:
+  for g in t.comments:
+    if npos(t, g) >= pos:
+      let l = line(t, pos)
+      for i in 0..llen(t, t.a[g]):
+        let c = at(t, t.a[g], i)
+        if line(t, t.p0[c]) == l: return c
+      return -1
+  return -1
+
+# ---- regular expressions
+
+fn is_word(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+fn word_end(s: Str, i: Int) -> Bool:
+  return i >= s.len or not is_word(s[i])
+
+# rxCommentDirective, on a comment's text after "//"
+fn is_comment_directive(s: Str) -> Bool:
+  var i = 0
+  while i < s.len and ((s[i] >= 'a' and s[i] <= 'z') or (s[i] >= '0' and s[i] <= '9') or s[i] == '-'): i += 1
+  if i > 0 and i + 1 < s.len and s[i] == ':' and ((s[i + 1] >= 'a' and s[i + 1] <= 'z') or (s[i + 1] >= '0' and s[i + 1] <= '9')): return true
+  if s.startswith("export ") or s.startswith("extern ") or s.startswith("line "): return true
+  if s.startswith("noinspection") and word_end(s, 12): return true
+  if s.startswith("nolint") and word_end(s, 6): return true
+  if s.startswith("#nosec") and word_end(s, 6): return true
+  if s.startswith("NOSONAR") and word_end(s, 7): return true
+  if s.startswith("sysnb") and word_end(s, 5): return true
+  if s.startswith("sys") and word_end(s, 3): return true
+  return false
+
+# rxShebangComment: ^//[^ /].*\bbin/
+fn is_shebang(s: Str) -> Bool:
+  if s.len < 3 or not s.startswith("//") or s[2] == ' ' or s[2] == '/': return false
+  var size = 1
+  let _ = doccmt.rune_at(s, 2, &size)
+  var i = 2 + size
+  while i + 4 <= s.len:
+    if s[i..i + 4] == "bin/" and not is_word(s[i - 1]): return true
+    if s[i] == '\n': return false
+    i += 1
+  return false
+
+# \A0[0-7_]+\z
+fn is_octal_int(v: Str) -> Bool:
+  if v.len < 2 or v[0] != '0': return false
+  for i in 1..v.len:
+    if not ((v[i] >= '0' and v[i] <= '7') or v[i] == '_'): return false
+  return true
+
+fn is_letter_num_space(r: Int) -> Bool:
+  if r < 128:
+    return (r >= 97 and r <= 122) or (r >= 65 and r <= 90) or (r >= 48 and r <= 57) or r == 32 or (r >= 9 and r <= 13)
+  if r == 0xFFFD: return false
+  if r == 0x85 or r == 0xA0: return true
+  let c = chr(r)
+  return c.is_alpha() or c.is_digit() or c.is_space() or c.is_decimal()
+
+# ---- the walk (format.File)
+
+fn file(var t: FT, o0: Opts):
+  var o = Opts(o0.lang + "", o0.modpath + "", o0.group_params, o0.clothe_returns, o0.balance_calls)
+  if o.lang == "": o.lang = "go1"
+  var f = Fu(o, 0, [], -1)
+  apply(&f, &t, -1, -1, -1, t.root)
+
+# The slot of parent holding the node: 0..4 for a..e; li the index when it's a list.
+fn replace(var t: FT, parent: Int, slot: Int, li: Int, x: Int):
+  if parent < 0:
+    t.root = x
+    return
+  if li >= 0:
+    let l = gofmt.slot_of(t, parent, slot)
+    t.ls[l][li] = x
+  else: gofmt.set_slot(&t, parent, slot, x)
+
+fn apply(var f: Fu, var t: FT, parent: Int, slot: Int, li: Int, n: Int):
+  if n < 0: return
+  let k = t.k[n]
+  if k == GROUP or k == COMMENT: return
+  var cur = pre(&f, &t, parent, slot, li, n)
+  if cur != n: replace(&t, parent, slot, li, cur)
+  let ck = t.k[cur]
+  if ck == FUNCDECL:
+    f.top_ftype = t.d[cur]
+    f.ftypes.push(t.d[cur])
+  elif ck == FUNCLIT: f.ftypes.push(t.a[cur])
+  elif ck == BLOCK: f.block_level += 1
+  # the children of the node as it was before pre replaced it
+  if k == FIELD:
+    one(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+    one(&f, &t, n, 2)
+    one(&f, &t, n, 3)
+    one(&f, &t, n, 4)
+  elif k == FIELDLIST or k == BLOCK or k == RETURN: list(&f, &t, n, 0)
+  elif k == fparse.ELLIPSIS or k == PAREN or k == STAR or k == UNARY or k == STRUCTTYPE or k == IFACETYPE or k == CHANTYPE or k == DECLSTMT or k == EXPRSTMT or k == fparse.GO or k == fparse.DEFER or k == fparse.SELECT or k == fparse.INCDEC or k == fparse.BRANCH: one(&f, &t, n, 0)
+  elif k == FUNCLIT or k == SELECTOR or k == INDEX or k == TYPEASSERT or k == BINARY or k == KEYVALUE or k == ARRAYTYPE or k == MAPTYPE or k == fparse.SEND or k == LABELED:
+    one(&f, &t, n, 0)
+    one(&f, &t, n, 1)
+  elif k == COMPOSITE or k == CALL or k == INDEXLIST:
+    one(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+  elif k == SLICE or k == IF or k == FOR or k == fparse.RANGE:
+    if k == fparse.RANGE:
+      one(&f, &t, n, 0)
+      one(&f, &t, n, 1)
+      one(&f, &t, n, 2)
+      one(&f, &t, n, 3)
+    else:
+      one(&f, &t, n, 0)
+      one(&f, &t, n, 1)
+      one(&f, &t, n, 2)
+      one(&f, &t, n, 3)
+  elif k == FUNCTYPE:
+    one(&f, &t, n, 0)
+    one(&f, &t, n, 1)
+    one(&f, &t, n, 2)
+  elif k == ASSIGN:
+    list(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+  elif k == CASE:
+    list(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+  elif k == COMM:
+    one(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+  elif k == fparse.SWITCH or k == fparse.TYPESWITCH:
+    one(&f, &t, n, 0)
+    one(&f, &t, n, 1)
+    one(&f, &t, n, 2)
+  elif k == IMPORTSPEC:
+    one(&f, &t, n, 0)
+    one(&f, &t, n, 1)
+    one(&f, &t, n, 2)
+    one(&f, &t, n, 3)
+  elif k == VALUESPEC:
+    one(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+    one(&f, &t, n, 2)
+    list(&f, &t, n, 3)
+    one(&f, &t, n, 4)
+  elif k == fparse.TYPESPEC or k == FUNCDECL:
+    one(&f, &t, n, 0)
+    one(&f, &t, n, 1)
+    one(&f, &t, n, 2)
+    one(&f, &t, n, 3)
+    one(&f, &t, n, 4)
+  elif k == GENDECL:
+    one(&f, &t, n, 0)
+    list(&f, &t, n, 1)
+  elif k == FILE:
+    one(&f, &t, n, 0)
+    one(&f, &t, n, 1)
+    list(&f, &t, n, 2)
+  post(&f, &t, cur)
+  let pk = t.k[cur]
+  if pk == FUNCDECL or pk == FUNCLIT:
+    if f.ftypes.len > 0: f.ftypes.pop()
+  elif pk == BLOCK: f.block_level -= 1
+
+fn one(var f: Fu, var t: FT, n: Int, slot: Int):
+  apply(&f, &t, n, slot, -1, gofmt.slot_of(t, n, slot))
+
+# applyList: the list is read again before each element (pre may change it)
+fn list(var f: Fu, var t: FT, n: Int, slot: Int):
+  var i = 0
+  while true:
+    let l = gofmt.slot_of(t, n, slot)
+    if i >= llen(t, l): break
+    apply(&f, &t, n, slot, i, at(t, l, i))
+    i += 1
+
+# ---- applyPre
+
+fn pre(var f: Fu, var t: FT, parent: Int, slot: Int, li: Int, n: Int) -> Int:
+  let k = t.k[n]
+  if k == FILE: pre_file(&f, &t, n)
+  elif k == DECLSTMT:
+    let d = t.a[n]
+    if t.k[d] != GENDECL or t.tok[d] != K_VAR or llen(t, t.b[d]) != 1: return n
+    let spec = at(t, t.b[d], 0)
+    if t.c[spec] >= 0: return n
+    var tok = T_ASSIGN
+    var names: [Int] = []
+    for i in 0..llen(t, t.b[spec]):
+      let nm = at(t, t.b[spec], i)
+      names.push(nm)
+      if t.s[nm] != "_": tok = T_DEFINE
+    var vals: [Int] = []
+    for i in 0..llen(t, t.d[spec]): vals.push(at(t, t.d[spec], i))
+    let a = fparse.node(&t, ASSIGN)
+    t.a[a] = fparse.newlist(&t, names)
+    t.b[a] = fparse.newlist(&t, vals)
+    t.tok[a] = tok
+    return a
+  elif k == GENDECL:
+    if t.tok[n] == K_IMPORT and t.p1[n] > 0: join_std_imports(&f, &t, n)
+    remove_parens(&t, n)
+  elif k == IFACETYPE:
+    let ml = t.a[t.a[n]]
+    if llen(t, ml) > 0:
+      let method = at(t, ml, 0)
+      var remove_to = npos(t, method)
+      let cs = comments_between(t, t.p0[n], npos(t, method))
+      if cs.len > 0: remove_to = npos(t, cs[0])
+      remove_lines(&t, line(t, t.p0[n]) + 1, line(t, remove_to))
+  elif k == BLOCK: pre_block(&f, &t, parent, n)
+  elif k == CASE:
+    stmts(&t, t.b[n])
+    let open_line = line(t, t.p0[n])
+    let close_line = line(t, t.p1[n])
+    if open_line == close_line: return n
+    if comments_between(t, t.p0[n], t.p1[n]).len > 0: return n
+    let c = fparse.node(&t, CASE)
+    t.p0[c] = t.p0[n]
+    t.a[c] = t.a[n]
+    t.p1[c] = t.p1[n]
+    if print_length(f, &t, c) > 60: return n
+    remove_lines(&t, open_line, close_line)
+  elif k == COMM: stmts(&t, t.b[n])
+  elif k == FIELDLIST: pre_fields(&f, &t, parent, n)
+  elif k == PAREN:
+    t.a[n] = fparse.unparen(t, t.a[n])
+    if comments_between(t, t.p0[n], t.p1[n]).len == 0 and not keep_parens(t, t.a[n], true): return t.a[n]
+  elif k == BASIC:
+    if lang_minor(f.o.lang) >= 13 and t.tok[n] == T_INT and is_octal_int(t.s[n]):
+      t.s[n] = "0o" + t.s[n][1..t.s[n].len]
+  elif k == ASSIGN:
+    let rhs = t.b[n]
+    if llen(t, rhs) == 1 and comments_between(t, t.p0[n], npos(t, at(t, rhs, 0))).len == 0:
+      if t.k[at(t, rhs, 0)] != BINARY: remove_lines(&t, line(t, t.p0[n]), line(t, npos(t, at(t, rhs, 0))))
+  elif k == RETURN:
+    if llen(t, t.a[n]) > 0 or not f.o.clothe_returns or f.ftypes.len == 0: return n
+    let results = t.c[f.ftypes[f.ftypes.len - 1]]
+    if printer.num_fields(t, results) == 0: return n
+    var names: [Int] = []
+    var blank = false
+    for i in 0..llen(t, t.a[results]):
+      let fd = at(t, t.a[results], i)
+      for j in 0..llen(t, t.b[fd]):
+        let nm = t.s[at(t, t.b[fd], j)] + ""
+        if nm == "_": blank = true
+        if not blank: names.push(fparse.ident_at(&t, t.p0[n], nm))
+    if blank or names.len == 0: return n
+    t.a[n] = fparse.newlist(&t, names)
+  return n
+
+fn pre_file(var f: Fu, var t: FT, n: Int):
+  let dl = t.c[n]
+  for i in 0..llen(t, dl):
+    let d = at(t, dl, i)
+    if t.k[d] == GENDECL: remove_parens(&t, d)
+  # join contiguous lone var/const/import lines
+  var nd: [Int] = []
+  var i = 0
+  var decls: [Int] = []
+  for x in t.ls[dl]: decls.push(x)
+  while i < decls.len:
+    nd.push(decls[i])
+    let start = decls[i]
+    if t.k[start] != GENDECL or is_cgo_import(t, start) or contains_directive(t, t.a[start]):
+      i += 1
+      continue
+    var last_pos = npos(t, start)
+    var merged = false
+    i += 1
+    var stop = false
+    while i < decls.len and not stop:
+      let cont = decls[i]
+      if t.k[cont] != GENDECL or t.tok[cont] != t.tok[start] or t.p1[cont] != 0 or is_cgo_import(t, cont): break
+      if line(t, last_pos) < line(t, npos(t, cont)) - 1:
+        if t.a[cont] < 0: break
+        let cl = t.a[t.a[cont]]
+        for q in 0..llen(t, cl):
+          let cm = at(t, cl, q)
+          if line(t, t.p0[cm]) != line(t, last_pos) + 1 + q or is_comment_directive(trim_slashes(t.s[cm])):
+            stop = true
+            break
+        if stop: break
+      var specs: [Int] = []
+      for x in 0..llen(t, t.b[start]): specs.push(at(t, t.b[start], x))
+      for x in 0..llen(t, t.b[cont]): specs.push(at(t, t.b[cont], x))
+      t.b[start] = fparse.newlist(&t, specs)
+      merged = true
+      var end = nend(t, cont)
+      let c = inline_comment(t, nend(t, cont))
+      if c >= 0: end = nend(t, c)
+      t.p2[start] = end - 1
+      last_pos = npos(t, cont)
+      i += 1
+    if merged and t.tok[start] == K_IMPORT:
+      t.p1[start] = t.p0[start] + 6
+      gofmt.sort_imports(&t)
+  t.ls[dl] = nd
+  # multi-line top-level declarations separated by an empty line
+  var last_multi = false
+  var last_end = nend(t, t.b[n])
+  for di in 0..llen(t, dl):
+    let d = at(t, dl, di)
+    var pos = npos(t, d)
+    var eff_end = last_end
+    let last_end_line = line(t, last_end)
+    for g in comments_between(t, last_end, pos):
+      if line(t, npos(t, g)) != last_end_line:
+        pos = npos(t, g)
+        break
+      eff_end = nend(t, g)
+    var multi = line(t, pos) < line(t, nend(t, d) - 1)
+    if t.k[d] == FUNCDECL and not multi and t.e[d] >= 0 and nend(t, d) - npos(t, d) > 100: multi = true
+    if multi and last_multi and line(t, eff_end) + 1 == line(t, pos): add_newline(&t, eff_end)
+    last_multi = multi
+    last_end = nend(t, d)
+  # comments: a space after // where it's missing
+  for gi in 0..t.comments.len: comment_group(f, &t, t.comments[gi])
+
+fn trim_slashes(s: Str) -> Str:
+  if s.startswith("//"): return s[2..s.len]
+  return s
+
+fn comment_group(f: Fu, var t: FT, g: Int):
+  let l = t.a[g]
+  for i in 0..llen(t, l):
+    let c = at(t, l, i)
+    if line(t, t.p0[c]) == 1 and is_shebang(t.s[c]): return
+    if t.s[c] == "//gofumpt:diagnose" or t.s[c].startswith("//gofumpt:diagnose "):
+      var parts = ["//gofumpt:diagnose", "version:", "v0.12.0 (go1.27.0)", "flags:", "-lang=" + f.o.lang, "-modpath=" + f.o.modpath]
+      var ex: [Str] = []
+      if f.o.group_params: ex.push("group_params")
+      if f.o.clothe_returns: ex.push("clothe_returns")
+      if f.o.balance_calls: ex.push("balance_calls")
+      if ex.len > 0: parts.push("-extra=" + ",".join(ex))
+      t.s[c] = " ".join(parts)
+    let text = t.s[c]
+    if not text.startswith("//"): return
+    let body = text[2..text.len]
+    if is_comment_directive(body): return
+    if body.len == 0: return
+    var size = 0
+    let r = doccmt.rune_at(body, 0, &size)
+    if not is_letter_num_space(r): return
+  if looks_like_code(t, g): return
+  for i in 0..llen(t, l):
+    let c = at(t, l, i)
+    let body = t.s[c][2..t.s[c].len]
+    var size = 0
+    var r = 0xFFFD
+    if body.len > 0: r = doccmt.rune_at(body, 0, &size)
+    if not is_space_rune(r): t.s[c] = "// " + body
+
+fn is_space_rune(r: Int) -> Bool:
+  if r == 32 or (r >= 9 and r <= 13) or r == 0x85 or r == 0xA0: return true
+  if r < 128 or r == 0xFFFD: return false
+  return chr(r).is_space()
+
+# commentGroupLooksLikeCode: the group's text parses as statements, one of them not trivial
+fn looks_like_code(t: FT, g: Int) -> Bool:
+  let src = "package p\nfunc _() {{\n" + gofmt.group_text(t, g) + "}}\n"
+  var err = ""
+  let u = fparse.parse(src, &err)
+  if err.len > 0: return false
+  let dl = u.c[u.root]
+  if llen(u, dl) == 0: return false
+  let fd = at(u, dl, 0)
+  if u.k[fd] != FUNCDECL or u.e[fd] < 0: return false
+  let body = u.a[u.e[fd]]
+  for i in 0..llen(u, body):
+    if not trivial_stmt(u, at(u, body, i)): return true
+  return false
+
+fn trivial_stmt(t: FT, s: Int) -> Bool:
+  let k = t.k[s]
+  if k == EXPRSTMT: return ident_path(t, t.a[s])
+  if k == LABELED: return trivial_stmt(t, t.b[s])
+  if k == EMPTY: return true
+  return false
+
+fn ident_path(t: FT, x: Int) -> Bool:
+  if t.k[x] == IDENT: return true
+  if t.k[x] == SELECTOR: return ident_path(t, t.a[x])
+  return false
+
+fn is_cgo_import(t: FT, d: Int) -> Bool:
+  if t.tok[d] != K_IMPORT or llen(t, t.b[d]) != 1: return false
+  let s = at(t, t.b[d], 0)
+  return gofmt.unquote_path(t.s[t.c[s]]) == "C"
+
+fn contains_directive(t: FT, g: Int) -> Bool:
+  if g < 0: return false
+  for i in 0..llen(t, t.a[g]):
+    if is_comment_directive(trim_slashes(t.s[at(t, t.a[g], i)])): return true
+  return false
+
+# removeParens: "var (\n\tx = 1\n)" without a doc comment into "var x = 1"
+fn remove_parens(var t: FT, d: Int):
+  if t.tok[d] != K_VAR or llen(t, t.b[d]) != 1 or t.p1[d] == 0 or t.a[d] >= 0: return
+  let s = at(t, t.b[d], 0)
+  let spec_pos = npos(t, s)
+  let spec_end = nend(t, s)
+  if comments_between(t, t.p0[d], spec_pos).len > 0: t.p0[d] = spec_pos
+  else: remove_lines(&t, line(t, t.p0[d]), line(t, spec_pos))
+  if comments_between(t, spec_end, t.p2[d]).len > 0: remove_lines(&t, line(t, spec_end) + 1, line(t, t.p2[d]))
+  else: remove_lines(&t, line(t, spec_end), line(t, t.p2[d]))
+  t.p1[d] = 0
+  t.p2[d] = 0
+
+fn pre_block(var f: Fu, var t: FT, parent: Int, n: Int):
+  stmts(&t, t.a[n])
+  let l = t.a[n]
+  let cs = comments_between(t, t.p0[n], t.p1[n])
+  if llen(t, l) == 0 and cs.len == 0:
+    remove_lines_between(&t, t.p0[n], t.p1[n])
+    return
+  var sign = -1
+  var cond = -1
+  if parent >= 0:
+    let pk = t.k[parent]
+    if pk == FUNCDECL: sign = t.d[parent]
+    elif pk == FUNCLIT: sign = t.a[parent]
+    elif pk == IF or pk == FOR: cond = t.b[parent]
+  if llen(t, l) > 1 and sign < 0: return
+  var body_pos = 0
+  var body_end = 0
+  if llen(t, l) > 0:
+    body_pos = npos(t, at(t, l, 0))
+    body_end = nend(t, fparse.last(t, l))
+  if cs.len > 0:
+    let p = npos(t, cs[0])
+    if body_pos <= 0 or p < body_pos: body_pos = p
+    let e = nend(t, cs[cs.len - 1])
+    if body_pos <= 0 or e > body_end: body_end = e
+  remove_lines_between(&t, body_end, t.p1[n])
+  if cond >= 0 and line(t, npos(t, cond)) != line(t, nend(t, cond)): return
+  if sign >= 0:
+    let end_line = line(t, nend(t, sign))
+    if line(t, npos(t, sign)) != end_line:
+      multi_line_fields(&t, t.b[sign], end_line)
+      let res = t.c[sign]
+      if res >= 0 and llen(t, t.a[res]) > 0:
+        let last_res_line = line(t, nend(t, fparse.last(t, t.a[res])))
+        let pr = t.b[sign]
+        let on_params = pr >= 0 and last_res_line == line(t, t.p1[pr])
+        if not on_params: multi_line_fields(&t, res, end_line)
+  remove_lines_between(&t, t.p0[n], body_pos)
+
+fn multi_line_fields(var t: FT, fl: Int, end_line: Int):
+  if fl < 0 or llen(t, t.a[fl]) == 0: return
+  let open_line = line(t, t.p0[fl])
+  let close_line = line(t, t.p1[fl])
+  if open_line == close_line: return
+  let last_end = nend(t, fparse.last(t, t.a[fl]))
+  let last_line = line(t, last_end)
+  let on_close = last_line == close_line
+  let on_sig = last_line == end_line
+  var c_close = false
+  var c_sig = false
+  let cs = comments_between(t, last_end, t.p1[fl])
+  if cs.len > 0:
+    let cl = line(t, nend(t, cs[cs.len - 1]))
+    c_close = cl == close_line
+    c_sig = cl == end_line
+  if (on_close and on_sig) or (c_close and c_sig):
+    t.p1[fl] = t.p1[fl] + 1
+    add_newline(&t, t.p1[fl])
+
+fn pre_fields(var f: Fu, var t: FT, parent: Int, n: Int):
+  let nf = printer.num_fields(t, n)
+  let cs = comments_between(t, npos(t, n), nend(t, n))
+  if nf == 0 and cs.len == 0:
+    remove_lines(&t, line(t, npos(t, n)), line(t, nend(t, n)))
+  else:
+    var body_pos = 0
+    var body_end = 0
+    if nf > 0:
+      body_pos = npos(t, at(t, t.a[n], 0))
+      body_end = nend(t, fparse.last(t, t.a[n]))
+    if cs.len > 0:
+      let p = npos(t, cs[0])
+      if body_pos <= 0 or p < body_pos: body_pos = p
+      let e = nend(t, cs[cs.len - 1])
+      if body_pos <= 0 or e > body_end: body_end = e
+    remove_lines_between(&t, npos(t, n), body_pos)
+    remove_lines_between(&t, body_end, nend(t, n))
+  if not f.o.group_params or parent < 0: return
+  let pk = t.k[parent]
+  if pk == FUNCDECL or pk == FUNCTYPE or pk == IFACETYPE: merge_adjacent_fields(&t, n)
+
+fn merge_adjacent_fields(var t: FT, n: Int):
+  let l = t.a[n]
+  let cnt = llen(t, l)
+  if cnt < 2: return
+  var fields: [Int] = []
+  for i in 0..cnt: fields.push(at(t, l, i))
+  var i = 0
+  for j in 1..cnt:
+    if should_merge(t, fields[i], fields[j]):
+      var names: [Int] = []
+      for q in 0..llen(t, t.b[fields[i]]): names.push(at(t, t.b[fields[i]], q))
+      for q in 0..llen(t, t.b[fields[j]]): names.push(at(t, t.b[fields[j]], q))
+      t.b[fields[i]] = fparse.newlist(&t, names)
+    else:
+      i += 1
+      fields[i] = fields[j]
+  var out: [Int] = []
+  for q in 0..i + 1: out.push(fields[q])
+  t.ls[l] = out
+
+fn should_merge(t: FT, f1: Int, f2: Int) -> Bool:
+  if llen(t, t.b[f1]) == 0 or llen(t, t.b[f2]) == 0: return false
+  if line(t, npos(t, f1)) != line(t, npos(t, f2)): return false
+  let a = t.c[f1]
+  let b = t.c[f2]
+  if t.k[a] != t.k[b]: return false
+  var bs = gofmt.Binds([], [])
+  return gofmt.amatch(t, &bs, false, a, b)
+
+fn keep_parens(t: FT, x: Int, outermost: Bool) -> Bool:
+  let k = t.k[x]
+  if k == COMPOSITE: return true
+  if k == CALL or k == SELECTOR or k == INDEX or k == INDEXLIST or k == SLICE or k == TYPEASSERT: return keep_parens(t, t.a[x], false)
+  if k == BINARY or k == UNARY or k == STAR or k == CHANTYPE or k == ARRAYTYPE or k == MAPTYPE or k == FUNCTYPE or k == IFACETYPE or k == STRUCTTYPE: return outermost
+  return false
+
+fn stmts(var t: FT, l: Int):
+  for i in 1..llen(t, l):
+    let s = at(t, l, i)
+    if t.k[s] != IF: continue
+    let a = at(t, l, i - 1)
+    if t.k[a] != ASSIGN or (t.tok[a] != T_DEFINE and t.tok[a] != T_ASSIGN): continue
+    if not ident_eq(t, fparse.last(t, t.a[a]), "err"): continue
+    let be = t.b[s]
+    if t.k[be] != BINARY or t.a[s] >= 0 or t.d[s] >= 0: continue
+    if t.tok[be] != T_NEQ or not ident_eq(t, t.a[be], "err") or not ident_eq(t, t.b[be], "nil"): continue
+    remove_lines_between(&t, nend(t, a), npos(t, s))
+
+fn ident_eq(t: FT, x: Int, name: Str) -> Bool:
+  return x >= 0 and t.k[x] == IDENT and t.s[x] == name
+
+# joinStdImports: the standard library's imports together at the top of the declaration
+fn join_std_imports(var f: Fu, var t: FT, d: Int):
+  var std: [Int] = []
+  var other: [Int] = []
+  var first_group = true
+  var last_end = npos(t, d)
+  var moved: [Int] = []
+  var prefix = ""
+  let mp = f.o.modpath
+  if mp != "":
+    let sl = mp.find("/")
+    if sl >= 0: prefix = mp[0..sl]
+    else: prefix = mp + ""
+  var specs: [Int] = []
+  for x in t.ls[t.b[d]]: specs.push(x)
+  for i in 0..specs.len:
+    let s = specs[i]
+    let cs = comments_between(t, last_end, npos(t, s))
+    if cs.len > 0: last_end = nend(t, cs[cs.len - 1])
+    if i > 0 and first_group and line(t, npos(t, s)) > line(t, last_end) + 1: first_group = false
+    else: last_end = nend(t, s)
+    let path = gofmt.unquote_path(t.s[t.c[s]])
+    let period = path.find(".")
+    let slash = path.find("/")
+    var is_other = false
+    if period > 0 and (slash < 0 or period < slash): is_other = true
+    elif path.startswith("test/") or path.startswith("example/"): is_other = true
+    elif prefix != "" and (path == prefix or path.startswith(prefix + "/")): is_other = true
+    elif prefix == "" and (path == "" or path.startswith("/")): is_other = true
+    elif not first_group and t.b[s] >= 0: is_other = true
+    elif (not first_group or other.len > 0) and (t.a[s] >= 0 or t.d[s] >= 0): is_other = true
+    if is_other:
+      other.push(s)
+      continue
+    if not first_group or other.len > 0:
+      moved.push(npos(t, s))
+      set_spec_pos(&t, s, npos(t, d))
+    std.push(s)
+  for p in moved:
+    let l = line(t, p)
+    if l < line_count(t): merge_line(&t, l)
+  if std.len > 0 and other.len > 0 and line(t, nend(t, std[std.len - 1])) + 1 >= line(t, npos(t, other[0])):
+    add_newline(&t, npos(t, other[0]) - 1)
+    add_newline(&t, npos(t, other[0]))
+  var all: [Int] = []
+  for s in std: all.push(s)
+  for s in other: all.push(s)
+  t.ls[t.b[d]] = all
+  if moved.len > 0: gofmt.sort_imports(&t)
+
+fn set_spec_pos(var t: FT, s: Int, pos: Int):
+  t.p0[s] = pos
+  if t.b[s] >= 0: t.p0[t.b[s]] = pos
+  let p = t.c[s]
+  t.p0[p] = pos
+  if t.p1[p] > 0: t.p1[p] = pos
+
+# printLength: the node printed with go/format.Node, an inline comment, and 8 per block level
+fn print_length(f: Fu, var t: FT, n: Int) -> Int:
+  var count = printer.fprint_node(&t, n).len
+  let c = inline_comment(t, nend(t, n))
+  if c >= 0: count += 1 + t.s[c].len
+  return count + f.block_level * 8
+
+# ---- applyPost
+
+fn post(var f: Fu, var t: FT, n: Int):
+  let k = t.k[n]
+  if k == COMPOSITE: post_composite(&t, n)
+  elif k == CALL and f.o.balance_calls:
+    let args = t.b[n]
+    if llen(t, args) == 0: return
+    let open_line = line(t, t.p0[n])
+    let close_line = line(t, t.p1[n])
+    if open_line == close_line: return
+    let first_line = line(t, npos(t, at(t, args, 0)))
+    var last_end = nend(t, fparse.last(t, args))
+    let c = inline_comment(t, last_end)
+    if c >= 0: last_end = nend(t, c)
+    let last_line = line(t, last_end)
+    if open_line != first_line and not (close_line != last_line): add_newline(&t, t.p1[n])
+
+fn post_composite(var t: FT, n: Int):
+  let el = t.b[n]
+  let cnt = llen(t, el)
+  if cnt == 0: return
+  let open_line = line(t, t.p0[n])
+  var close_line = line(t, t.p1[n])
+  if open_line == close_line: return
+  var around = false
+  var between = false
+  var last_end = t.p0[n]
+  var last_line = open_line
+  for i in 0..cnt:
+    let e = at(t, el, i)
+    var pos = npos(t, e)
+    let cs = comments_between(t, last_end, pos)
+    if cs.len > 0: pos = npos(t, cs[0])
+    let cur = line(t, pos)
+    if cur > last_line:
+      if i == 0:
+        around = true
+        remove_lines(&t, open_line + 1, cur)
+      else: between = true
+    last_end = nend(t, e)
+    last_line = line(t, last_end)
+  if close_line > last_line: around = true
+  if between or around:
+    let first = at(t, el, 0)
+    if open_line == line(t, npos(t, first)):
+      add_newline(&t, t.p0[n] + 1)
+      close_line = line(t, t.p1[n])
+    let lst = at(t, el, cnt - 1)
+    if close_line == line(t, nend(t, lst)): add_newline(&t, t.p1[n])
+  if not between: return
+  for i1 in 0..cnt - 1:
+    let e1 = at(t, el, i1)
+    let e2 = at(t, el, i1 + 1)
+    if t.k[e1] != COMPOSITE and t.k[e2] != COMPOSITE: continue
+    if line(t, nend(t, e1)) == line(t, npos(t, e2)): add_newline(&t, nend(t, e1))
+
+# ---- golangci-lint's issues (as gofmt's: one per change of the diff)
+
+fn file_issues(src: Str, fi: Int, o: Opts, var out: [pkg.Issue]) -> Str:
+  var err = ""
+  let res = format(src, o, &err)
+  if err.len > 0: return err
+  gofmt.issues_of(src, res, fi, "gofumpt", &out)
+  return ""

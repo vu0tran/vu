@@ -403,16 +403,32 @@ fn error(var p: FP, msg: Str):
   p.sc.i = p.sc.n
   p.sc.semi = false
 
+# token.Token's String, as go/parser's messages quote it
+fn go_tok(k: Int) -> Str:
+  if k == T_IDENT: return "IDENT"
+  if k == T_INT: return "INT"
+  if k == T_FLOAT: return "FLOAT"
+  if k == T_IMAG: return "IMAG"
+  if k == T_CHAR: return "CHAR"
+  if k == T_STRING: return "STRING"
+  return scan.tok_str(k)
+
+# errorExpected's ", found ..." for the current token
+fn found(p: FP) -> Str:
+  if p.tok == T_SEMI and p.auto: return ", found newline"
+  if p.tok >= T_IDENT and p.tok <= T_STRING: return ", found " + tok_text(p)
+  return ", found '" + go_tok(p.tok) + "'"
+
 fn expect(var p: FP, tok: Int) -> Int:
   let pos = p.pos
-  if p.tok != tok: error(&p, "expected '" + scan.tok_str(tok) + "', found '" + scan.tok_str(p.tok) + "'")
+  if p.tok != tok: error(&p, "expected '" + go_tok(tok) + "'" + found(p))
   next(&p)
   return pos
 
 fn expect2(var p: FP, tok: Int) -> Int:
   var pos = 0
   if p.tok == tok: pos = p.pos
-  else: error(&p, "expected '" + scan.tok_str(tok) + "'")
+  else: error(&p, "expected '" + go_tok(tok) + "'" + found(p))
   next(&p)
   return pos
 
@@ -433,7 +449,9 @@ fn expect_semi(var p: FP) -> Int:
       c = p.linec
       next(&p)
     return c
-  error(&p, "expected ';', found '" + scan.tok_str(p.tok) + "'")
+  error(&p, "expected ';'" + found(p))
+  # (go/parser skips ahead; the error has ended the parse, so this reaches EOF)
+  next(&p)
   return -1
 
 fn at_comma(var p: FP, follow: Int) -> Bool:
@@ -488,7 +506,7 @@ fn parse_type(var p: FP) -> Int:
   let typ = try_ident_or_type(&p)
   if typ < 0:
     let pos = p.pos
-    error(&p, "expected type")
+    error(&p, "expected type" + found(p))
     return bad_expr(&p, pos, p.pos)
   return typ
 
@@ -1047,7 +1065,7 @@ fn operand(var p: FP) -> Int:
   let typ = try_ident_or_type(&p)
   if typ >= 0: return typ
   let pos = p.pos
-  error(&p, "expected operand")
+  error(&p, "expected operand" + found(p))
   return bad_expr(&p, pos, p.pos)
 
 fn type_assertion(var p: FP, x: Int) -> Int:
@@ -1066,7 +1084,7 @@ fn type_assertion(var p: FP, x: Int) -> Int:
 fn index_or_slice(var p: FP, x: Int) -> Int:
   let lbrack = expect(&p, T_LBRACK)
   if p.tok == T_RBRACK:
-    error(&p, "expected operand")
+    error(&p, "expected operand" + found(p))
     return x
   p.lev += 1
   var args: [Int] = []
@@ -1643,7 +1661,7 @@ fn parse_stmt(var p: FP) -> Int:
     p.t.tok[n] = 1
     return n
   let pos = p.pos
-  error(&p, "expected statement")
+  error(&p, "expected statement" + found(p))
   let n = node(&p.t, BADSTMT)
   p.t.p0[n] = pos
   p.t.p1[n] = p.pos
@@ -1845,7 +1863,7 @@ fn decl(var p: FP) -> Int:
   let k = p.tok
   if k == K_IMPORT or k == K_CONST or k == K_VAR or k == K_TYPE: return gen_decl(&p, k)
   if k == K_FUNC: return func_decl(&p)
-  error(&p, "expected declaration")
+  error(&p, "expected declaration" + found(p))
   return -1
 
 fn parse_file(var p: FP) -> Int:
@@ -1866,12 +1884,60 @@ fn parse_file(var p: FP) -> Int:
   p.t.c[f] = newlist(&p.t, decls)
   return f
 
+fn byte_error(src: Str, var msg: Str) -> Int:
+  var i = 0
+  let n = src.len
+  while i < n:
+    let c = src[i]
+    if c < 0x80:
+      if c == 0:
+        msg = "illegal character NUL"
+        return i
+      i += 1
+      continue
+    var w = 0
+    var cp = 0
+    if c >= 0xC2 and c <= 0xDF:
+      w = 2
+      cp = int(c) & 31
+    elif c >= 0xE0 and c <= 0xEF:
+      w = 3
+      cp = int(c) & 15
+    elif c >= 0xF0 and c <= 0xF4:
+      w = 4
+      cp = int(c) & 7
+    var ok = w > 0 and i + w <= n
+    if ok:
+      for k in 1..w:
+        if src[i + k] < 0x80 or src[i + k] > 0xBF: ok = false
+        else: cp = (cp << 6) | (int(src[i + k]) & 63)
+    if ok and ((w == 3 and (cp < 0x800 or (cp >= 0xD800 and cp < 0xE000))) or (w == 4 and (cp < 0x10000 or cp > 0x10FFFF))): ok = false
+    if not ok:
+      msg = "illegal UTF-8 encoding"
+      return i
+    if cp == 0xFEFF and i > 0:
+      msg = "illegal byte order mark"
+      return i
+    i += w
+  return -1
+
 # Parses a Go source file; err is set on a syntax error.
 fn parse(src: Str, var err: Str) -> FT:
   var p = FP(scan.scanner(src + "", {}), new_ft(), 0, T_EOF, 0, false, 0, -1, -1, 0, false, "")
   next(&p)
   let root = parse_file(&p)
-  if p.err.len == 0 and p.sc.bad.len > 0: p.err = p.sc.bad + ""
+  # go/parser's errors sorted by position: a scanner error before the parser's first comes first
+  if p.sc.bad.len > 0:
+    var pe = -1
+    if p.err.len > 0: pe = int(p.err.split(":")[0]) else -1
+    if p.err.len == 0 or p.sc.bad_at <= pe: p.err = "{p.sc.bad_at}: " + p.sc.bad
+  # go/scanner's next(): a NUL, bad UTF-8 or a byte order mark past the start, wherever it is
+  var berr = ""
+  let bat = byte_error(src, &berr)
+  if bat >= 0:
+    var pe2 = -1
+    if p.err.len > 0: pe2 = int(p.err.split(":")[0]) else -1
+    if p.err.len == 0 or bat <= pe2: p.err = "{bat}: " + berr
   err = p.err + ""
   var lines: [Int] = []
   for l in p.sc.lines:

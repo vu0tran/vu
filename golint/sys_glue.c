@@ -70,3 +70,32 @@ bool gl_replace(const vu_str *path, const vu_str *src) {
   free(p);
   return ok;
 }
+
+// What lstat says a path is: 0 nothing (or an error), 1 a regular file, 2 a folder, 3 a symbolic
+// link, 4 something else.
+int64_t gl_lstat_kind(const vu_str *path) {
+  char *p = vu_cstr(path);
+  if (!p) return 0;
+  struct stat st;
+  int r = lstat(p, &st);
+  free(p);
+  if (r != 0) return 0;
+  if (S_ISREG(st.st_mode)) return 1;
+  if (S_ISDIR(st.st_mode)) return 2;
+  if (S_ISLNK(st.st_mode)) return 3;
+  return 4;
+}
+
+// os.WriteFile on a file that exists: truncated and written in place (through a link), its
+// permissions kept.
+#include <fcntl.h>
+bool gl_write_file(const vu_str *path, const vu_str *src) {
+  char *p = vu_cstr(path);
+  if (!p) return false;
+  int fd = open(p, O_WRONLY | O_TRUNC | O_CREAT, 0644);
+  free(p);
+  if (fd < 0) return false;
+  bool ok = write(fd, src->data, (size_t)src->len) == src->len;
+  if (close(fd) != 0) ok = false;
+  return ok;
+}

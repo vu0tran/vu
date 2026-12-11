@@ -42,6 +42,10 @@ import rx
 import upstream
 import gofmt
 import goimports
+import gofumpt
+import gci
+import fmtcmd
+import metafmt
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -49,6 +53,8 @@ extern "sys_glue.c":
   fn gl_isatty(ffi: Ffi, fd: Int) -> Bool
   fn gl_ncpu(ffi: Ffi) -> Int
   fn gl_self_exe(ffi: Ffi) -> Str
+  fn gl_lstat_kind(ffi: Ffi, path: Str) -> Int
+  fn gl_write_file(ffi: Ffi, path: Str, src: Str) -> Bool
 
 type Spec:
   dir: Str
@@ -161,6 +167,8 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
   if c.gen_mode == "disable":
     for f in 0..p.gen.len: p.gen[f] = false
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
+  if cfg.is_enabled(c, "gofumpt"): gofumpt_issues(c, p, &issues)
+  if cfg.is_enabled(c, "gci"): gci_issues(c, metafmt.gci_opts(c), p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
   # (revive's rules read go/parser's object resolution, which ineffassign computes when it runs)
   if cfg.is_enabled(c, "revive") and p.pobj.len == 0:
@@ -379,24 +387,16 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
     hashes[issue.path] = issue.source_hash + ""
   for path, _ in to_format:
     if not (path in by_file): files.push(path + "")
-  # the formatters a file is formatted with: those on (gofmt alone when none is)
-  var fmask = 0
-  if cfg.is_enabled(c, "gofmt"): fmask |= 1
-  if cfg.is_enabled(c, "goimports"): fmask |= 2
-  let rules = rewrite_rules(c)
-  let gs = cfg.lsettings(c, "gofmt")
-  let simplify = doc.bool_of(c.d, doc.get(c.d, gs, "simplify"), true)
-  let imports = cfg.lsettings(c, "goimports")
-  let local = ",".join(doc.strs_of(c.d, doc.get(c.d, imports, "local-prefixes")))
-  var names: {Str: Str} = {}
-  if (fmask & 2) != 0 and files.len > 0:
+  # the MetaFormatter: the formatters on (go/format.Source when none is)
+  var fc = metafmt.fcfg(c, c.fmt_enabled)
+  if "goimports" in c.fmt_enabled and files.len > 0:
     var cmd = ["go", "list", "-deps", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
     for arg in package_args: cmd.push(arg + "")
     let packages = os.output(cmd)?
     for line in packages.split("\n"):
       let pair = line.split(" ")
-      if pair.len == 2: names[pair[0]] = pair[1] + ""
-    if names.len == 0: fail "go list returned no import names"
+      if pair.len == 2: fc.pnames[pair[0]] = pair[1] + ""
+    if fc.pnames.len == 0: fail "go list returned no import names"
   var replacements: {Str: Str} = {}
   for path in files:
     let src = fs.read(path)?
@@ -440,16 +440,9 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
           if e.end > src.len: fail path + ": invalid suggested range"
         text = apply_edits(src, all)
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
-    var err = ""
-    if fmask == 0:
-      text = gofmt.format(text, false, [], &err)
-      if err != "": fail path + ": " + err
-    if (fmask & 1) != 0:
-      text = gofmt.format(text, simplify, rules, &err)
-      if err != "": fail path + ": " + err
-    if (fmask & 2) != 0:
-      text = goimports.process(text, local, names, &err)
-      if err != "": fail path + ": " + err
+    var warns: [Str] = []
+    text = metafmt.format(fc, path, text, &warns)
+    if warns.len > 0: fail warns[0]
     if text != src: replacements[path] = text
   # every file's new text made before any file is replaced
   for path, text in replacements:
@@ -468,6 +461,23 @@ fn gofmt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
     if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
     if imports_c(p.t, p.roots[fi]): continue
     gofmt.file_issues(p.srcs[fi], fi, simplify, rules, &issues)
+
+# gofumpt's issues (formatters.settings.gofumpt, the language version from run.go)
+fn gofumpt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
+  let o = metafmt.fumpt_opts(c)
+  for fi in 0..p.paths.len:
+    if c.gen_mode == "strict" and p.strict_gen[fi]: continue
+    if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
+    if imports_c(p.t, p.roots[fi]): continue
+    let _ = gofumpt.file_issues(p.srcs[fi], fi, o, &issues)
+
+# gci's issues
+fn gci_issues(c: cfg.Cfg, o: gci.Opts, p: pkg.Pkg, var issues: [pkg.Issue]):
+  for fi in 0..p.paths.len:
+    if c.gen_mode == "strict" and p.strict_gen[fi]: continue
+    if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
+    if imports_c(p.t, p.roots[fi]): continue
+    let _ = gci.file_issues(p.srcs[fi], fi, p.paths[fi], o, &issues)
 
 # Whether a file imports "C": golangci-lint's formatters see cgo's output for it (its position
 # isn't the .go file's), so they skip it.
@@ -1210,12 +1220,38 @@ fn golist_perm(specs: [Spec], deps: [[Str]]) -> [Int]:
     out.push(i)
   return out
 
+# The package name of each import path, as the go command sees them (goimports' third pass)
+fn import_names(os: Os, paths: [Str]) -> {Str: Str}:
+  var names: {Str: Str} = {}
+  var cmd = ["go", "list", "-e", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
+  for p in paths: cmd.push(p + "")
+  let out = os.output(cmd) else ""
+  for line in out.split("\n"):
+    let pair = line.split(" ")
+    if pair.len == 2 and pair[1].len > 0: names[pair[0]] = pair[1] + ""
+  return names
+
+# run.go's default (detectGoVersionFromGoMod): go.mod's toolchain version, else its go version
 fn gomod_go(fs: Fs) -> Str:
   let text = fs.read("go.mod") else return ""
+  var gov = ""
   for raw in text.split("\n"):
-    let line = raw.strip()
-    if line.startswith("go "): return line[3..line.len].strip()
-  return ""
+    var line = raw.strip()
+    let ci = line.find("//")
+    if ci >= 0: line = line[0..ci].strip()
+    if line.startswith("toolchain ") or line.startswith("toolchain\t"):
+      let v = line[10..line.len].strip()
+      if v.len > 0 and v != "default": return parse_go_version(v)
+    if line.startswith("go ") or line.startswith("go\t"): gov = line[3..line.len].strip()
+  return gov
+
+# parseGoVersion: "go1.24rc1" -> "1.24"
+fn parse_go_version(v: Str) -> Str:
+  var raw = v + ""
+  if raw.startswith("go"): raw = raw[2..raw.len]
+  var i = 0
+  while i < raw.len and ((raw[i] >= '0' and raw[i] <= '9') or raw[i] == '.'): i += 1
+  return raw[0..i]
 
 fn minor_of(v: Str) -> Int:
   var s = v + ""
@@ -1496,6 +1532,32 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     # gofmt formats it, or with -d the changes golangci-lint reports)
     fmt_debug(fs, argv)
     return
+  if cmd == "fmt":
+    let cwd = gl_getcwd(ffi)
+    fmtcmd.run(fs, os, cwd, argv, fn(p: Str) -> Int => gl_lstat_kind(ffi, p), fn(p: Str, text: Str) -> Bool => gl_write_file(ffi, p, text), gomod_go(fs), fn(paths: [Str]) -> {Str: Str} => import_names(os, paths))
+    return
+  if cmd == "fumpt-debug":
+    # (hidden: vgolint fumpt-debug [-l LANG] [-m MODPATH] [-x EXTRA,...] FILE prints the file as
+    # gofumpt formats it)
+    var o = gofumpt.Opts("", "", false, false, false)
+    var i = 2
+    while i + 1 < argv.len - 1 + 1 and i < argv.len - 1:
+      if argv[i] == "-l": o.lang = argv[i + 1] + ""
+      elif argv[i] == "-m": o.modpath = argv[i + 1] + ""
+      elif argv[i] == "-x":
+        for x in argv[i + 1].split(","):
+          if x == "group_params": o.group_params = true
+          if x == "clothe_returns": o.clothe_returns = true
+          if x == "balance_calls": o.balance_calls = true
+      i += 2
+    let src = fs.read(argv[argv.len - 1]) else ""
+    var err = ""
+    let out = gofumpt.format(src, o, &err)
+    if err.len > 0:
+      eprint(err)
+      exit(2)
+    write(out)
+    return
   if cmd == "imp-debug":
     # (hidden: vgolint imp-debug [-l LOCAL-PREFIXES] [-d] FILE prints the file as goimports formats
     # it, without the package names fix.go loads)
@@ -1533,6 +1595,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       exit(3)
     if err.startswith("!"): fail_cmd(err[1..err.len])
     fail_cmd("can't load config: " + err)
+  if "gci" in c.fmt_enabled or cfg.is_enabled(c, "gci"): metafmt.gci_env(&c, fs, os)
   if cmd == "config":
     if sub == "path":
       if c.cfg_file.len == 0:

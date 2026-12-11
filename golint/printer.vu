@@ -2051,6 +2051,24 @@ fn fprint(var t: FT) -> Str:
   build_lmap(&t)
   return trim_text(tabwriter(fprint_raw(t)))
 
+# go/format.Node for a statement, declaration or expression: printed without the file's comments
+# (go/printer then uses the nodes' own), through the tabwriter and the trimmer
+fn fprint_node(var t: FT, n: Int) -> Str:
+  build_lmap(&t)
+  var p = new_pr(false)
+  next_comment(&p, t)
+  let k = t.k[n]
+  if k >= BADSTMT and k <= RANGE:
+    if k == LABELED: p.indent = 1
+    stmt(&p, t, n, false)
+  elif k == GENDECL or k == FUNCDECL or k == BADDECL: decl(&p, t, n)
+  else: expr(&p, t, n)
+  p.isemi = false
+  flush(&p, t, Ps(INFINITY, INFINITY, 0), T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return trim_text(tabwriter(out))
+
 # the printer's output before the tabwriter and the trimmer
 fn fprint_raw(t: FT) -> Str:
   var p = new_pr(false)
