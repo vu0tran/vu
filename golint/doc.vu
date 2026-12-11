@@ -17,9 +17,40 @@ type Doc:
   keys: [[Str]]
   err: Str
   root: Int
+  klines: {Int: [Int]}   # a YAML mapping's keys' lines (0 for keys a merge brought in)
 
 fn new_doc() -> Doc:
-  return Doc([], [], [], [], [], "", -1)
+  return Doc([], [], [], [], [], "", -1, {})
+
+fn kline_push(var d: Doc, n: Int, line: Int):
+  if not (n in d.klines): d.klines[n] = []
+  d.klines[n].push(line)
+
+# Go's %#v of a string (strconv.Quote, for the characters keys hold).
+fn go_quote(s: Str) -> Str:
+  var out = "\""
+  for ch in s.chars():
+    if ch == "\"" or ch == "\\": out += "\\" + ch
+    elif ch == "\n": out += "\\n"
+    elif ch == "\t": out += "\\t"
+    elif ch == "\r": out += "\\r"
+    else: out += ch
+  return out + "\""
+
+# yaml.v3's unique-keys check, in the decoder's order: a mapping with a repeated key reports it
+# (each later copy against each earlier one) and isn't decoded further.
+fn dup_keys(d: Doc, n: Int, var errs: [Str]):
+  if n < 0: return
+  if d.kind[n] == K_MAP and n in d.klines:
+    let ls = d.klines[n]
+    let before = errs.len
+    for i in 0..d.keys[n].len:
+      if i >= ls.len or ls[i] == 0: continue
+      for k in i + 1..d.keys[n].len:
+        if k < ls.len and ls[k] != 0 and d.keys[n][k] == d.keys[n][i]:
+          errs.push("line {ls[k]}: mapping key " + go_quote(d.keys[n][k]) + " already defined at line {ls[i]}")
+    if errs.len > before: return
+  for c in d.kids[n]: dup_keys(d, c, &errs)
 
 fn add(var d: Doc, kind: Int, text: Str) -> Int:
   d.kind.push(kind)
@@ -128,6 +159,14 @@ type Y:
   li: Int          # current line
   anchors: {Str: Int}
   err: Str
+  qerr: Str        # a bad escape in a double-quoted scalar (the scanner stops there, so it wins)
+
+# Records the first bad escape: yaml.v3 names the scalar's line, or the escape's when the scalar
+# starts on the first line.
+fn y_qerr(var y: Y, msg: Str, scalar_line: Int, esc_line: Int):
+  if y.qerr != "": return
+  let line = scalar_line if scalar_line > 1 else esc_line
+  y.qerr = "yaml: " + ("line {line}: " if line > 1 else "") + msg
 
 fn yaml_comment_at(s: Str, i: Int) -> Bool:
   return s[i] == '#' and (i == 0 or s[i - 1] == ' ' or s[i - 1] == '\t')
@@ -150,7 +189,7 @@ fn y_init(src: Str) -> Y:
     lines.push(l)
     if blank: ind.push(-1)
     else: ind.push(i)
-  return Y(lines, ind, 0, {}, "")
+  return Y(lines, ind, 0, {}, "", "")
 
 fn y_skip(var y: Y):
   while y.li < y.lines.len and y.ind[y.li] < 0: y.li += 1
@@ -253,6 +292,11 @@ fn parse_yaml(src: Str) -> Doc:
   y_skip(&y)
   if y.err.len == 0 and y.li < y.lines.len:
     y.err = "yaml: line {y.li + 1}: did not find expected key"
+  if y.qerr != "": y.err = y.qerr + ""
+  if y.err.len == 0:
+    var errs: [Str] = []
+    dup_keys(d, d.root, &errs)
+    if errs.len > 0: y.err = "yaml: unmarshal errors:\n  " + "\n  ".join(errs)
   d.err = y.err + ""
   return d
 
@@ -332,6 +376,7 @@ type QS:
   lead: Str
   trail: Str
   joined: Bool
+  err: Str      # the scanner's error for a bad escape (the scan stops there)
 
 fn qs_break(var st: QS, brk: Str):
   if not st.in_break:
@@ -368,9 +413,32 @@ fn qs_line(var st: QS, s: Str, i0: Int, q: Byte) -> Int:
       st.mark = st.text.len
       return -1
     if q == '"' and s[i] == '\\':
-      st.text += s[i..i + 2]
+      let e = s[i + 1]
+      var w = 0
+      if e == 'x': w = 2
+      elif e == 'u': w = 4
+      elif e == 'U': w = 8
+      elif not (str([e]) in "0abt\tnvfre \"'\\N_LP"):
+        st.err = "found unknown escape character"
+        return -1
+      if w > 0:
+        var v = 0
+        for k in i + 2..i + 2 + w:
+          let h = s[k] if k < s.len else byte(0)
+          var dv = -1
+          if h >= '0' and h <= '9': dv = int(h) - 48
+          elif h >= 'a' and h <= 'f': dv = int(h) - 87
+          elif h >= 'A' and h <= 'F': dv = int(h) - 55
+          if dv < 0:
+            st.err = "did not find expected hexdecimal number"
+            return -1
+          v = v * 16 + dv
+        if (v >= 55296 and v <= 57343) or v > 1114111:
+          st.err = "found invalid Unicode character escape code"
+          return -1
+      st.text += s[i..i + 2 + w]
       st.mark = st.text.len
-      i += 2
+      i += 2 + w
       continue
     if s[i] == q:
       if q == '\'' and i + 1 < s.len and s[i + 1] == '\'':
@@ -386,13 +454,17 @@ fn qs_line(var st: QS, s: Str, i0: Int, q: Byte) -> Int:
 
 fn y_quoted(var y: Y, var d: Doc, l: Int, c: Int) -> Int:
   let q = y.lines[l][c]
-  var st = QS("", 0, false, "", "", false)
+  var st = QS("", 0, false, "", "", false, "")
   var li = l
   var i = c + 1
   var done = false
   while not done and li < y.lines.len:
     let s = y.lines[li]
     if qs_line(&st, s, i, q) >= 0:
+      done = true
+      break
+    if st.err != "":
+      y_qerr(&y, st.err, l + 1, li + 1)
       done = true
       break
     if not st.joined: qs_break(&st, "\n")
@@ -499,6 +571,10 @@ fn y_map(var y: Y, var d: Doc, l: Int, col: Int, parent: Int) -> Int:
       y.li = li + 1
       break
     let key = unquote_key(s[col..kc])
+    if s[col] == '"':
+      var kst = QS("", 0, false, "", "", false, "")
+      qs_line(&kst, s, col + 1, '"')
+      if kst.err != "": y_qerr(&y, kst.err, li + 1, li + 1)
     var c = kc + 1
     while c < s.len and (s[c] == ' ' or s[c] == '\t'): c += 1
     var val = -1
@@ -516,9 +592,11 @@ fn y_map(var y: Y, var d: Doc, l: Int, col: Int, parent: Int) -> Int:
       for i in 0..d.keys[val].len:
         d.keys[n].push(d.keys[val][i] + "")
         d.kids[n].push(d.kids[val][i])
+        kline_push(&d, n, 0)
     else:
       d.keys[n].push(key)
       d.kids[n].push(val)
+      kline_push(&d, n, li + 1)
     y_skip(&y)
     if y.li >= y.lines.len or y.ind[y.li] != col: break
     let t = y.lines[y.li]
@@ -556,6 +634,7 @@ fn y_flow(var y: Y, var d: Doc, var li: Int, var p: Int) -> Int:
       if y.lines[li][p] == close:
         p += 1
         return n
+      let iline = li + 1
       let item = y_flow(&y, &d, &li, &p)
       y_flow_ws(&y, &li, &p)
       if li < y.lines.len and y.lines[li][p] == ':':
@@ -564,6 +643,7 @@ fn y_flow(var y: Y, var d: Doc, var li: Int, var p: Int) -> Int:
         if open == '{':
           d.keys[n].push(d.text[item] + "")
           d.kids[n].push(val)
+          kline_push(&d, n, iline)
         else:
           let m = add(&d, K_MAP, "")
           d.keys[m].push(d.text[item] + "")
@@ -573,14 +653,16 @@ fn y_flow(var y: Y, var d: Doc, var li: Int, var p: Int) -> Int:
         if open == '{':
           d.keys[n].push(d.text[item] + "")
           d.kids[n].push(add(&d, K_NULL, ""))
+          kline_push(&d, n, iline)
         else: d.kids[n].push(item)
       y_flow_ws(&y, &li, &p)
       if li < y.lines.len and y.lines[li][p] == ',': p += 1
     return n
   if open == '"' or open == '\'':
     # a quoted scalar inside a flow collection (one line)
-    var st = QS("", 0, false, "", "", false)
+    var st = QS("", 0, false, "", "", false, "")
     var i = qs_line(&st, s, p + 1, open)
+    if st.err != "": y_qerr(&y, st.err, li + 1, li + 1)
     if i < 0: i = s.len
     let text = st.text + ""
     p = i + 1
@@ -609,14 +691,123 @@ type J:
   s: Str
   i: Int
   err: Str
+  path: [Str]   # the object keys and array indexes down to the value (encoding/json's field stack)
+  terr: Str     # the first UnmarshalTypeError (decoding goes on after one)
 
 fn j_ws(var j: J):
   while j.i < j.s.len and (j.s[j.i] == ' ' or j.s[j.i] == '\t' or j.s[j.i] == '\n' or j.s[j.i] == '\r'): j.i += 1
 
+# The character at s[i] quoted as json/v2's errors do (a Go rune literal; a byte of invalid UTF-8 as
+# '\xNN').
+fn j_quote(s: Str, i: Int) -> Str:
+  let c = s[i]
+  if c == '\'': return "'\\''"
+  if c == '"': return "'\"'"
+  let n = int(c)
+  let hex = "0123456789abcdef"
+  if n == 7: return "'\\a'"
+  if n == 8: return "'\\b'"
+  if n == 9: return "'\\t'"
+  if n == 10: return "'\\n'"
+  if n == 11: return "'\\v'"
+  if n == 12: return "'\\f'"
+  if n == 13: return "'\\r'"
+  if n < 32 or n == 127: return "'\\x" + hex[n / 16..n / 16 + 1] + hex[n % 16..n % 16 + 1] + "'"
+  if n < 128: return "'" + str([c]) + "'"
+  var w = 0
+  if n >= 194 and n <= 223: w = 2
+  elif n >= 224 and n <= 239: w = 3
+  elif n >= 240 and n <= 244: w = 4
+  let ch = s[i..min(i + w, s.len)] if w > 0 else ""
+  if w == 0 or ch.len < w or not ch.is_utf8(): return "'\\x" + hex[n / 16..n / 16 + 1] + hex[n % 16..n % 16 + 1] + "'"
+  var cp = 0
+  for r in ch.codes(): cp = r
+  # (strconv.Quote escapes what unicode.IsPrint rejects: C1 controls, NBSP, format characters, LS/PS)
+  if cp < 161 or cp == 173 or (cp >= 8203 and cp <= 8207) or (cp >= 8232 and cp <= 8238) or (cp >= 8288 and cp <= 8292) or cp == 65279:
+    var h = ""
+    var v = cp
+    for _ in 0..4:
+      h = hex[v % 16..v % 16 + 1] + h
+      v = v / 16
+    return "'\\u" + h + "'"
+  return "'" + ch + "'"
+
+# Sets the first syntax error (the scanner stops at it).
+fn j_fail(var j: J, msg: Str):
+  if j.err.len == 0: j.err = msg
+
+# The error for the byte at j.i (or the end of the input) in a context.
+fn j_bad(var j: J, ctx: Str):
+  if j.i >= j.s.len: j_fail(&j, "unexpected end of JSON input")
+  else: j_fail(&j, "invalid character " + j_quote(j.s, j.i) + " " + ctx)
+
+fn is_d(c: Byte) -> Bool:
+  return c >= '0' and c <= '9'
+
+fn j_string(var j: J) -> Str:
+  # (at the opening quote)
+  var i = j.i + 1
+  while i < j.s.len and j.s[i] != '"':
+    let c = j.s[i]
+    if int(c) < 32:
+      j.i = i
+      j_bad(&j, "in string")
+      return ""
+    if c == '\\':
+      if i + 1 >= j.s.len: break
+      let e = j.s[i + 1]
+      if e == 'u':
+        var k = i + 2
+        while k < i + 6 and k < j.s.len and (is_d(j.s[k]) or (j.s[k] >= 'a' and j.s[k] <= 'f') or (j.s[k] >= 'A' and j.s[k] <= 'F')): k += 1
+        if k < i + 6:
+          if k >= j.s.len: break
+          j_fail(&j, "invalid escape sequence `" + j.s[i..min(i + 6, j.s.len)] + "` in string")
+          return ""
+        i += 6
+        continue
+      if not (e == '"' or e == '\\' or e == '/' or e == 'b' or e == 'f' or e == 'n' or e == 'r' or e == 't'):
+        j_fail(&j, "invalid escape sequence `" + j.s[i..i + 2] + "` in string")
+        return ""
+      i += 2
+      continue
+    i += 1
+  if i >= j.s.len:
+    j.i = i
+    j_fail(&j, "unexpected end of JSON input")
+    return ""
+  let raw = j.s[j.i + 1..i]
+  j.i = i + 1
+  return dq_unescape(raw)
+
+fn j_number(var j: J) -> Str:
+  let st = j.i
+  if j.s[j.i] == '-':
+    j.i += 1
+    if j.i >= j.s.len or not is_d(j.s[j.i]):
+      j_bad(&j, "in numeric literal")
+      return ""
+  if j.s[j.i] == '0': j.i += 1
+  else:
+    while j.i < j.s.len and is_d(j.s[j.i]): j.i += 1
+  if j.i < j.s.len and j.s[j.i] == '.':
+    j.i += 1
+    if j.i >= j.s.len or not is_d(j.s[j.i]):
+      j_bad(&j, "in numeric literal")
+      return ""
+    while j.i < j.s.len and is_d(j.s[j.i]): j.i += 1
+  if j.i < j.s.len and (j.s[j.i] == 'e' or j.s[j.i] == 'E'):
+    j.i += 1
+    if j.i < j.s.len and (j.s[j.i] == '+' or j.s[j.i] == '-'): j.i += 1
+    if j.i >= j.s.len or not is_d(j.s[j.i]):
+      j_bad(&j, "in numeric literal")
+      return ""
+    while j.i < j.s.len and is_d(j.s[j.i]): j.i += 1
+  return j.s[st..j.i]
+
 fn j_value(var j: J, var d: Doc) -> Int:
   j_ws(&j)
   if j.i >= j.s.len:
-    j.err = "unexpected end of JSON input"
+    j_fail(&j, "unexpected end of JSON input")
     return add(&d, K_NULL, "")
   let c = j.s[j.i]
   if c == '{':
@@ -628,15 +819,22 @@ fn j_value(var j: J, var d: Doc) -> Int:
       return n
     while j.err.len == 0:
       j_ws(&j)
-      let k = j_value(&j, &d)
+      if j.i >= j.s.len or j.s[j.i] != '"':
+        j_bad(&j, "looking for beginning of object key string")
+        return n
+      let key = j_string(&j)
+      if j.err.len > 0: return n
       j_ws(&j)
       if j.i >= j.s.len or j.s[j.i] != ':':
-        j.err = "invalid character after object key"
+        j_bad(&j, "after object key")
         return n
       j.i += 1
+      j.path.push(key + "")
       let v = j_value(&j, &d)
-      d.keys[n].push(d.text[k] + "")
+      j.path.pop()
+      d.keys[n].push(key)
       d.kids[n].push(v)
+      if j.err.len > 0: return n
       j_ws(&j)
       if j.i < j.s.len and j.s[j.i] == ',':
         j.i += 1
@@ -644,7 +842,7 @@ fn j_value(var j: J, var d: Doc) -> Int:
       if j.i < j.s.len and j.s[j.i] == '}':
         j.i += 1
         return n
-      j.err = "invalid character after object key:value pair"
+      j_bad(&j, "after object key:value pair")
     return n
   if c == '[':
     let n = add(&d, K_SEQ, "")
@@ -654,8 +852,11 @@ fn j_value(var j: J, var d: Doc) -> Int:
       j.i += 1
       return n
     while j.err.len == 0:
+      j.path.push("{d.kids[n].len}")
       let v = j_value(&j, &d)
+      j.path.pop()
       d.kids[n].push(v)
+      if j.err.len > 0: return n
       j_ws(&j)
       if j.i < j.s.len and j.s[j.i] == ',':
         j.i += 1
@@ -663,35 +864,47 @@ fn j_value(var j: J, var d: Doc) -> Int:
       if j.i < j.s.len and j.s[j.i] == ']':
         j.i += 1
         return n
-      j.err = "invalid character after array element"
+      j_bad(&j, "after array element")
     return n
   if c == '"':
-    var i = j.i + 1
-    while i < j.s.len and j.s[i] != '"':
-      if j.s[i] == '\\': i += 1
-      i += 1
-    let raw = j.s[j.i + 1..min(i, j.s.len)]
-    j.i = i + 1
-    let n = add(&d, K_SCALAR, dq_unescape(raw))
+    let n = add(&d, K_SCALAR, j_string(&j))
     d.quoted[n] = true
     return n
-  var i = j.i
-  while i < j.s.len and not (j.s[i] == ',' or j.s[i] == '}' or j.s[i] == ']' or j.s[i] == ' ' or j.s[i] == '\n' or j.s[i] == '\t' or j.s[i] == '\r'): i += 1
-  let text = j.s[j.i..i]
-  j.i = i
-  if text.len == 0:
-    j.err = "invalid character '{j.s[j.i..j.i + 1]}' looking for beginning of value"
+  if c == 't' or c == 'f' or c == 'n':
+    let word = "true" if c == 't' else ("false" if c == 'f' else "null")
+    for k in 1..word.len:
+      j.i += 1
+      if j.i >= j.s.len or j.s[j.i] != word[k]:
+        j_bad(&j, "in literal " + word + " (expecting " + j_quote(word, k) + ")")
+        return add(&d, K_NULL, "")
     j.i += 1
-    return add(&d, K_NULL, "")
-  if text == "null": return add(&d, K_NULL, "")
-  return add(&d, K_SCALAR, text)
+    if word == "null": return add(&d, K_NULL, "")
+    return add(&d, K_SCALAR, word)
+  if c == '-' or is_d(c):
+    let text = j_number(&j)
+    if j.err.len > 0: return add(&d, K_NULL, "")
+    if j.terr == "":
+      # (a number past float64's range: ParseFloat fails, and encoding/json reports the field)
+      let f = float(text) else 0.0
+      if f > 1.7976931348623157e308 or f < -1.7976931348623157e308:
+        if j.path.len == 0: j.terr = "json: cannot unmarshal number {text} into Go value of type float64"
+        else:
+          # (encoding/json on json/v2: a path ending in an array index isn't called a struct field)
+          let last = j.path[j.path.len - 1]
+          let into = "" if last.len > 0 and last.strip("0123456789") == "" else "Go struct field "
+          j.terr = "json: cannot unmarshal number {text} into " + into + "." + ".".join(j.path) + " of type float64"
+    return add(&d, K_SCALAR, text)
+  j_bad(&j, "looking for beginning of value")
+  return add(&d, K_NULL, "")
 
 fn parse_json(src: Str) -> Doc:
   var d = new_doc()
-  var j = J(src + "", 0, "")
+  var j = J(src + "", 0, "", [], "")
   d.root = j_value(&j, &d)
   j_ws(&j)
-  if j.err.len == 0 and j.i < j.s.len: j.err = "invalid character after top-level value"
+  if j.err.len == 0 and j.i < j.s.len: j_bad(&j, "after top-level value")
+  # (into viper's map, a root that isn't an object fails first)
+  if j.err.len == 0 and d.kind[d.root] == K_MAP: j.err = j.terr + ""
   d.err = j.err + ""
   return d
 
