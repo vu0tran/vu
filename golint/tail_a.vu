@@ -23,7 +23,7 @@ import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+  return ["asasalint", "cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -33,6 +33,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "cyclop"): cyclop(g, &l, p, c)
   if cfg.is_enabled(c, "errname"): errname(&g, fs, &l, p)
+  if cfg.is_enabled(c, "asasalint"): asasalint(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
@@ -1414,3 +1415,260 @@ fn en_valid(s: Str, word: Str, at: Int) -> Bool:
   if at == 1:
     return n == 1 and ws[ws.len - 1] == word
   return n == 1 and ws[0] == word
+
+# ---- asasalint (alingse/asasalint v0.0.11)
+# With Go's type aliases kept (gotypesalias=1), only interface{} written as such is a *types.Interface:
+# any (an alias) never matches. tc gives any and interface{} one type, so where the slices' element
+# types were written is read from the declarations: the parameter's (...interface{}) and the
+# argument's ([]interface{} or ...interface{}, through variables, fields, literals, conversions and
+# calls). Generic functions instantiated with interface{} aren't followed.
+
+fn asasalint(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var ex: [rx.Rx] = []
+  if tail_core.sbool(c, "asasalint", "use-builtin-exclusions", true): ex.push(rx.compile("^(fmt|log|logger|t|)\\.(Print|Fprint|Sprint|Fatal|Panic|Error|Warn|Warning|Info|Debug|Log)(|f|ln)$"))
+  for e in tail_core.sstrs(c, "asasalint", "exclude"):
+    if e != "": ex.push(rx.compile(e))
+  var src = tail_core.new_src()
+  var calls: [Int] = []
+  var stack: [Int] = []
+  for root in p.roots:
+    stack.push(root)
+    while stack.len > 0:
+      let x = stack.pop()
+      if g.pk[pi].t.k[x] == ast.N_CALL: calls.push(x)
+      vet.push_kids(g.pk[pi].t, x, &stack)
+  for n in calls:
+    if g.pk[pi].t.f[n] == 1: continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len == 0: continue
+    let fun = g.pk[pi].t.a[n]
+    let fi = g.pk[pi].t.file[n]
+    let name = as_text(g, &src, p, pi, fi, fun)
+    var skip = false
+    for r in ex:
+      if rx.matches(r, name):
+        skip = true
+        break
+    if skip: continue
+    let last = args[args.len - 1]
+    var sig = ""
+    var f0 = fun
+    while g.pk[pi].t.k[f0] == ast.N_PAREN: f0 = g.pk[pi].t.a[f0]
+    let _ = tc.expr(&g, fs, pi, fi, fun, 0)
+    if g.pk[pi].t.k[f0] == ast.N_IDENT and g.pk[pi].use[f0] >= 0 and g.ok[g.pk[pi].use[f0]] == tc.O_BUILTIN:
+      if tail_core.nm(g.pk[pi].t, f0) != "append" or args.len != 2: continue
+      if not as_arg(&g, fs, pi, args[0], 0): continue
+      let at = tc.expr(&g, fs, pi, fi, args[0], 0)
+      let st = tc.type_str(&g, fs, at, "")
+      sig = "func(" + st + ", ..." + st[2..] + ") " + st
+    else:
+      let ft = tc.expr(&g, fs, pi, fi, fun, 0)
+      if ft <= 0 or g.tk[ft] != tc.TY_FUNC or not tc.is_variadic(g, ft): continue
+      let ps = tc.tlist(g, g.ta[ft])
+      if ps.len == 0 or args.len != ps.len: continue
+      let cf = as_callee(&g, fs, pi, f0)
+      if cf.len == 0: continue
+      let dpi = cf[0]
+      let fty = cf[1]
+      let fields = ast.items(g.pk[dpi].t, g.pk[dpi].t.b[fty])
+      if fields.len == 0: continue
+      let lt = g.pk[dpi].t.b[fields[fields.len - 1]]
+      if lt < 0 or g.pk[dpi].t.k[lt] != ast.N_ELLIPSIS or not as_empty_iface(g, dpi, g.pk[dpi].t.a[lt]): continue
+      sig = as_sig(&g, fs, dpi, fty, ft)
+    if not as_arg(&g, fs, pi, last, 0): continue
+    tail_core.report(g, &l, last, g.pk[pi].t.pos[last], "asasalint", "pass []any as any to func " + name + " " + sig)
+
+fn as_text(g: tc.Prog, var src: tail_core.Src, p: pkg.Pkg, pi: Int, fi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let s = p.srcs[fi][t.pos[n]..t.end[n]]
+  var simple = true
+  for i in 0..s.len:
+    let ch = s[i]
+    if not ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '.' or ch >= 128):
+      simple = false
+      break
+  if simple: return s
+  let k = t.k[n]
+  var fk = -1
+  if k == ast.N_SELECTOR: fk = fparse.SELECTOR
+  elif k == ast.N_PAREN: fk = fparse.PAREN
+  elif k == ast.N_CALL: fk = fparse.CALL
+  elif k == ast.N_FUNCLIT: fk = fparse.FUNCLIT
+  elif k == ast.N_INDEX:
+    fk = fparse.INDEXLIST
+    if ast.count(t, t.b[n]) == 1: fk = fparse.INDEX
+  elif k == ast.N_TYPEASSERT: fk = fparse.TYPEASSERT
+  elif k == ast.N_STAR: fk = fparse.STAR
+  if fk < 0: return s
+  let r = tail_core.node_text(&src, p.srcs[fi], fi, fk, t.pos[n], t.end[n])
+  if r == "": return s
+  return r
+
+fn as_empty_iface(g: tc.Prog, pi: Int, n0: Int) -> Bool:
+  var n = n0
+  while n >= 0 and g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  if n < 0 or g.pk[pi].t.k[n] != ast.N_IFACETYPE: return false
+  return ast.count(g.pk[pi].t, g.pk[pi].t.a[n]) == 0
+
+# a type expression []interface{} (or a variadic parameter's ...interface{})
+fn as_slice_type(g: tc.Prog, pi: Int, n0: Int) -> Bool:
+  var n = n0
+  while n >= 0 and g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  if n < 0: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_ARRAYTYPE and g.pk[pi].t.a[n] < 0: return as_empty_iface(g, pi, g.pk[pi].t.b[n])
+  if k == ast.N_ELLIPSIS: return as_empty_iface(g, pi, g.pk[pi].t.a[n])
+  return false
+
+# whether expression n (of package pi) has the type []interface{} as written in the source
+fn as_arg(var g: tc.Prog, fs: Fs, pi: Int, n: Int, depth: Int) -> Bool:
+  if n < 0 or depth > 8: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_PAREN: return as_arg(&g, fs, pi, g.pk[pi].t.a[n], depth + 1)
+  if k == ast.N_COMPOSITE: return as_slice_type(g, pi, g.pk[pi].t.a[n])
+  if k == ast.N_TYPEASSERT: return as_slice_type(g, pi, g.pk[pi].t.b[n])
+  if k == ast.N_CALL:
+    var f = g.pk[pi].t.a[n]
+    while g.pk[pi].t.k[f] == ast.N_PAREN: f = g.pk[pi].t.a[f]
+    let fi = g.pk[pi].t.file[n]
+    let _ = tc.expr(&g, fs, pi, fi, f, 0)
+    if g.pk[pi].emd[f] == tc.M_TYPE: return as_slice_type(g, pi, f)
+    let cf = as_callee(&g, fs, pi, f)
+    if cf.len == 0: return false
+    let dpi = cf[0]
+    let rl = g.pk[dpi].t.c[cf[1]]
+    if rl < 0: return false
+    let rs = ast.items(g.pk[dpi].t, rl)
+    if rs.len != 1 or ast.count(g.pk[dpi].t, g.pk[dpi].t.a[rs[0]]) > 1: return false
+    return as_slice_type(g, dpi, g.pk[dpi].t.b[rs[0]])
+  var o = -1
+  if k == ast.N_IDENT: o = g.pk[pi].use[n]
+  elif k == ast.N_SELECTOR:
+    let fi = g.pk[pi].t.file[n]
+    let _ = tc.expr(&g, fs, pi, fi, n, 0)
+    o = g.pk[pi].sobj.get(n, -1)
+  if o < 0 or g.ok[o] != tc.O_VAR: return false
+  let dpi = g.opkg[o]
+  let d = g.odecl[o]
+  if dpi < 0 or d < 0: return false
+  let dk = g.pk[dpi].t.k[d]
+  if dk == ast.N_FIELD: return as_slice_type(g, dpi, g.pk[dpi].t.b[d])
+  if dk == ast.N_VALUESPEC:
+    if g.pk[dpi].t.b[d] > 0: return as_slice_type(g, dpi, g.pk[dpi].t.b[d])
+    if dpi != pi: return false
+    return as_rhs(&g, fs, pi, g.pk[dpi].t.a[d], g.pk[dpi].t.c[d], g.onode[o], depth)
+  if dk == ast.N_ASSIGN and dpi == pi: return as_rhs(&g, fs, pi, g.pk[pi].t.a[d], g.pk[pi].t.b[d], g.onode[o], depth)
+  return false
+
+fn as_rhs(var g: tc.Prog, fs: Fs, pi: Int, lhs: Int, rhs: Int, id: Int, depth: Int) -> Bool:
+  if rhs < 0: return false
+  let ls = ast.items(g.pk[pi].t, lhs)
+  let rs = ast.items(g.pk[pi].t, rhs)
+  if ls.len != rs.len: return false
+  for i in 0..ls.len:
+    if ls[i] == id: return as_arg(&g, fs, pi, rs[i], depth + 1)
+  return false
+
+# the package and N_FUNCTYPE declaring the function a call's operand denotes ([] when unknown)
+fn as_callee(var g: tc.Prog, fs: Fs, pi: Int, f: Int) -> [Int]:
+  let k = g.pk[pi].t.k[f]
+  if k == ast.N_FUNCLIT: return [pi, g.pk[pi].t.a[f]]
+  var o = -1
+  if k == ast.N_IDENT: o = g.pk[pi].use[f]
+  elif k == ast.N_SELECTOR:
+    let fi = g.pk[pi].t.file[f]
+    let _ = tc.expr(&g, fs, pi, fi, f, 0)
+    o = g.pk[pi].sobj.get(f, -1)
+  if o < 0: return []
+  let dpi = g.opkg[o]
+  let d = g.odecl[o]
+  if dpi < 0 or d < 0: return []
+  let dt = g.pk[dpi].t
+  let dk = dt.k[d]
+  if g.ok[o] == tc.O_FUNC:
+    if dk == ast.N_FUNCDECL: return [dpi, dt.c[d]]
+    if dk == ast.N_FIELD and dt.b[d] >= 0 and dt.k[dt.b[d]] == ast.N_FUNCTYPE: return [dpi, dt.b[d]]
+    return []
+  if g.ok[o] != tc.O_VAR: return []
+  var te = -1
+  if dk == ast.N_FIELD or dk == ast.N_VALUESPEC: te = dt.b[d]
+  if te > 0:
+    while dt.k[te] == ast.N_PAREN: te = dt.a[te]
+    if dt.k[te] == ast.N_FUNCTYPE: return [dpi, te]
+    return []
+  if dpi != pi: return []
+  # x := func(...) {...}
+  var lhs = -1
+  var rhs = -1
+  if dk == ast.N_ASSIGN:
+    lhs = dt.a[d]
+    rhs = dt.b[d]
+  elif dk == ast.N_VALUESPEC:
+    lhs = dt.a[d]
+    rhs = dt.c[d]
+  if rhs < 0: return []
+  let ls = ast.items(dt, lhs)
+  let rs = ast.items(dt, rhs)
+  if ls.len != rs.len: return []
+  for i in 0..ls.len:
+    if ls[i] == g.onode[o] and dt.k[rs[i]] == ast.N_FUNCLIT: return [pi, dt.a[rs[i]]]
+  return []
+
+# types.Signature.String: parameter names from the declaration, types from the type checker (any
+# kept where it was written)
+fn as_sig(var g: tc.Prog, fs: Fs, dpi: Int, fty: Int, ft: Int) -> Str:
+  let ps = tc.tlist(g, g.ta[ft])
+  let rs = tc.tlist(g, g.tb[ft])
+  var s = "func(" + as_tuple(&g, fs, dpi, g.pk[dpi].t.b[fty], ps, true) + ")"
+  if rs.len == 0: return s
+  let rl = g.pk[dpi].t.c[fty]
+  var named = false
+  if rl >= 0:
+    for f in ast.items(g.pk[dpi].t, rl):
+      if ast.count(g.pk[dpi].t, g.pk[dpi].t.a[f]) > 0: named = true
+  if rs.len == 1 and not named:
+    var te = -1
+    if rl >= 0: te = g.pk[dpi].t.b[ast.items(g.pk[dpi].t, rl)[0]]
+    return s + " " + as_type(&g, fs, dpi, te, rs[0])
+  return s + " (" + as_tuple(&g, fs, dpi, rl, rs, false) + ")"
+
+fn as_tuple(var g: tc.Prog, fs: Fs, dpi: Int, fl: Int, ts: [Int], variadic: Bool) -> Str:
+  var parts: [Str] = []
+  var i = 0
+  if fl >= 0:
+    let fields = ast.items(g.pk[dpi].t, fl)
+    for fx in 0..fields.len:
+      let f = fields[fx]
+      let te = g.pk[dpi].t.b[f]
+      var names: [Str] = []
+      for id in ast.items(g.pk[dpi].t, g.pk[dpi].t.a[f]): names.push(tail_core.nm(g.pk[dpi].t, id))
+      if names.len == 0: names.push("")
+      for nm in names:
+        if i >= ts.len: break
+        var ty = ""
+        if variadic and i == ts.len - 1 and te >= 0 and g.pk[dpi].t.k[te] == ast.N_ELLIPSIS:
+          let st = ts[i]
+          var el = 0
+          if st > 0 and g.tk[st] == tc.TY_SLICE: el = g.ta[st]
+          ty = "..." + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], el)
+        else: ty = as_type(&g, fs, dpi, te, ts[i])
+        if nm != "": parts.push(nm + " " + ty)
+        else: parts.push(ty)
+        i += 1
+  while i < ts.len:
+    parts.push(tc.type_str(&g, fs, ts[i], ""))
+    i += 1
+  return ", ".join(parts)
+
+fn as_type(var g: tc.Prog, fs: Fs, dpi: Int, te0: Int, ty: Int) -> Str:
+  var te = te0
+  while te >= 0 and g.pk[dpi].t.k[te] == ast.N_PAREN: te = g.pk[dpi].t.a[te]
+  if te < 0 or ty <= 0: return tc.type_str(&g, fs, ty, "")
+  let k = g.pk[dpi].t.k[te]
+  let tk = g.tk[ty]
+  if k == ast.N_IDENT and tail_core.nm(g.pk[dpi].t, te) == "any" and ty == g.any_t: return "any"
+  if k == ast.N_ARRAYTYPE and g.pk[dpi].t.a[te] < 0 and tk == tc.TY_SLICE: return "[]" + as_type(&g, fs, dpi, g.pk[dpi].t.b[te], g.ta[ty])
+  if k == ast.N_STAR and tk == tc.TY_PTR: return "*" + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], g.ta[ty])
+  if k == ast.N_MAPTYPE and tk == tc.TY_MAP: return "map[" + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], g.ta[ty]) + "]" + as_type(&g, fs, dpi, g.pk[dpi].t.b[te], g.tb[ty])
+  return tc.type_str(&g, fs, ty, "")
