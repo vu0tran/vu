@@ -1,0 +1,634 @@
+# Whether go/types would spell an expression's basic type "byte" or "rune": its universe has those
+# as Basic types of their own (identical to uint8 and int32, but named so), and a type written as
+# byte, a string's byte or a range over a string's rune keeps that name through what's computed
+# from it. tc folds them into uint8 and int32, so this follows the syntax back to where the type was
+# written: 0 the plain name, 1 byte, 2 rune. (G115's messages name the types.)
+
+import tc
+import ast
+import gossa
+from scan import T_MUL, T_ADD, T_SUB, T_XOR, T_ARROW, T_SHL, T_SHR, T_CHAR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_LAND, T_LOR, T_DEFINE, T_ASSIGN
+
+const MAXD = 24
+
+# a type expression somewhere: package, file, node
+type TE:
+  pi: Int
+  fi: Int
+  n: Int
+
+fn none() -> TE:
+  return TE(-1, -1, -1)
+
+fn kd(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n < 0 or n >= g.pk[pi].t.k.len: return 0
+  return g.pk[pi].t.k[n]
+
+fn obj_at(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n < 0 or n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+fn name_of(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn ety(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n < 0 or n >= g.pk[pi].ety.len: return -1
+  return g.pk[pi].ety[n]
+
+# the type name object a type expression names (an identifier or pkg.Name), or -1
+fn type_name(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n: Int) -> Int:
+  let k = kd(g, pi, n)
+  if k == ast.N_IDENT:
+    let o = obj_at(g, pi, n)
+    if o >= 0: return o
+    return tc.lookup(&g, fs, pi, fi, name_of(g, pi, n))
+  if k == ast.N_SELECTOR:
+    let x = g.pk[pi].t.a[n]
+    if kd(g, pi, x) != ast.N_IDENT: return -1
+    let q = tc.file_import(&g, fs, pi, fi, name_of(g, pi, x))
+    if q < 0: return -1
+    return tc.scope_get(&g, fs, q, name_of(g, pi, g.pk[pi].t.b[n]))
+  return -1
+
+# a type expression with the names of declared types followed to what they're declared as
+fn resolve_te(var g: tc.Prog, fs: Fs, te0: TE) -> TE:
+  var te = te0
+  for _ in 0..MAXD:
+    if te.n < 0: return te
+    let k = kd(g, te.pi, te.n)
+    if k == ast.N_PAREN:
+      te = TE(te.pi, te.fi, g.pk[te.pi].t.a[te.n])
+      continue
+    if k != ast.N_IDENT and k != ast.N_SELECTOR: return te
+    if k == ast.N_IDENT:
+      let nm = name_of(g, te.pi, te.n)
+      if nm == "byte" or nm == "rune": return te
+    let o = type_name(&g, fs, te.pi, te.fi, te.n)
+    if o < 0 or g.ok[o] != tc.O_TYPE: return te
+    let q = g.opkg[o]
+    let d = g.odecl[o]
+    if q < 0 or d < 0 or kd(g, q, d) != ast.N_TYPESPEC: return te
+    te = TE(q, g.ofile[o], g.pk[q].t.c[d])
+  return none()
+
+# the spelling of a type expression's basic type
+fn sp_type(var g: tc.Prog, fs: Fs, te0: TE) -> Int:
+  let te = resolve_te(&g, fs, te0)
+  if te.n < 0 or kd(g, te.pi, te.n) != ast.N_IDENT: return 0
+  let nm = name_of(g, te.pi, te.n)
+  if nm == "byte": return 1
+  if nm == "rune": return 2
+  return 0
+
+# the element type expression of a slice, array, map (its value) or channel type expression, or of a
+# pointer to an array
+fn elem_te(var g: tc.Prog, fs: Fs, te0: TE) -> TE:
+  var te = resolve_te(&g, fs, te0)
+  if te.n < 0: return te
+  var k = kd(g, te.pi, te.n)
+  if k == ast.N_STAR:
+    te = resolve_te(&g, fs, TE(te.pi, te.fi, g.pk[te.pi].t.a[te.n]))
+    if te.n < 0: return te
+    k = kd(g, te.pi, te.n)
+  if k == ast.N_ARRAYTYPE or k == ast.N_MAPTYPE: return TE(te.pi, te.fi, g.pk[te.pi].t.b[te.n])
+  if k == ast.N_CHANTYPE: return TE(te.pi, te.fi, g.pk[te.pi].t.a[te.n])
+  return none()
+
+fn index_in(g: tc.Prog, pi: Int, l: Int, x: Int) -> Int:
+  if l < 0: return -1
+  let xs = ast.items(g.pk[pi].t, l)
+  for i in 0..xs.len:
+    if xs[i] == x: return i
+  return -1
+
+# the type expression of a function object's i-th result
+fn result_te(var g: tc.Prog, fs: Fs, o: Int, i: Int) -> TE:
+  if o < 0 or g.ok[o] != tc.O_FUNC: return none()
+  let q = g.opkg[o]
+  let d = g.odecl[o]
+  if q < 0 or d < 0: return none()
+  var ft = -1
+  if kd(g, q, d) == ast.N_FUNCDECL: ft = g.pk[q].t.c[d]
+  elif kd(g, q, d) == ast.N_FIELD: ft = g.pk[q].t.b[d]
+  if ft < 0 or kd(g, q, ft) != ast.N_FUNCTYPE: return none()
+  let rl = g.pk[q].t.c[ft]
+  if rl < 0: return none()
+  var j = 0
+  for f in ast.items(g.pk[q].t, rl):
+    var n = 1
+    let names = g.pk[q].t.a[f]
+    if names >= 0: n = ast.count(g.pk[q].t, names)
+    if i < j + n: return TE(q, g.ofile[o], g.pk[q].t.b[f])
+    j += n
+  return none()
+
+# the function object a call calls (a declared function or method), or -1
+fn callee(g: tc.Prog, pi: Int, call: Int) -> Int:
+  var f = g.pk[pi].t.a[call]
+  while kd(g, pi, f) == ast.N_PAREN: f = g.pk[pi].t.a[f]
+  if kd(g, pi, f) == ast.N_INDEX: f = g.pk[pi].t.a[f]
+  if kd(g, pi, f) == ast.N_IDENT: return obj_at(g, pi, f)
+  if kd(g, pi, f) == ast.N_SELECTOR:
+    let o = g.pk[pi].sobj.get(f, -1)
+    if o >= 0: return o
+    return obj_at(g, pi, g.pk[pi].t.b[f])
+  return -1
+
+fn is_type_mode(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return n > 0 and n < g.pk[pi].emd.len and g.pk[pi].emd[n] == tc.M_TYPE
+
+# the i-th value of a multi-value expression (a call, or v, ok forms of one value)
+fn sp_multi(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, e0: Int, i: Int, depth: Int) -> Int:
+  var e = e0
+  while kd(g, pi, e) == ast.N_PAREN: e = g.pk[pi].t.a[e]
+  let k = kd(g, pi, e)
+  if k == ast.N_CALL and not is_type_mode(g, pi, g.pk[pi].t.a[e]):
+    let _t1 = result_te(&g, fs, callee(g, pi, e), i)
+    return sp_type(&g, fs, _t1)
+  if i == 0: return sp_expr(&g, fs, pi, fi, e, depth + 1)
+  return 0
+
+# the type expression an expression's type was written as, where it can be found
+fn te_of(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, e0: Int, depth: Int) -> TE:
+  if depth > MAXD: return none()
+  var e = e0
+  while kd(g, pi, e) == ast.N_PAREN: e = g.pk[pi].t.a[e]
+  let k = kd(g, pi, e)
+  if k == ast.N_IDENT:
+    let o = obj_at(g, pi, e)
+    if o >= 0 and g.ok[o] == tc.O_VAR: return var_te(&g, fs, o, depth + 1)
+    return none()
+  if k == ast.N_SELECTOR:
+    let o = g.pk[pi].sobj.get(e, -1)
+    if o >= 0 and g.ok[o] == tc.O_VAR: return var_te(&g, fs, o, depth + 1)
+    if o < 0:
+      let o2 = obj_at(g, pi, g.pk[pi].t.b[e])
+      if o2 >= 0 and g.ok[o2] == tc.O_VAR: return var_te(&g, fs, o2, depth + 1)
+    return none()
+  if k == ast.N_CALL:
+    let f = g.pk[pi].t.a[e]
+    if is_type_mode(g, pi, f): return TE(pi, fi, f)
+    return result_te(&g, fs, callee(g, pi, e), 0)
+  if k == ast.N_COMPOSITE:
+    if g.pk[pi].t.a[e] >= 0: return TE(pi, fi, g.pk[pi].t.a[e])
+    return none()
+  if k == ast.N_INDEX:
+    let _t2 = te_of(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+    return elem_te(&g, fs, _t2)
+  if k == ast.N_SLICE:
+    return te_of(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+  if k == ast.N_STAR:
+    let _t3 = te_of(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+    return elem_ptr(&g, fs, _t3)
+  if k == ast.N_UNARY and g.pk[pi].t.f[e] == T_ARROW:
+    let _t4 = te_of(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+    return elem_te(&g, fs, _t4)
+  if k == ast.N_TYPEASSERT and g.pk[pi].t.b[e] >= 0: return TE(pi, fi, g.pk[pi].t.b[e])
+  return none()
+
+fn elem_ptr(var g: tc.Prog, fs: Fs, te0: TE) -> TE:
+  let te = resolve_te(&g, fs, te0)
+  if te.n < 0 or kd(g, te.pi, te.n) != ast.N_STAR: return none()
+  return TE(te.pi, te.fi, g.pk[te.pi].t.a[te.n])
+
+# a variable's declared type expression (or its initializer's)
+fn var_te(var g: tc.Prog, fs: Fs, o: Int, depth: Int) -> TE:
+  if depth > MAXD: return none()
+  let q = g.opkg[o]
+  let d = g.odecl[o]
+  let id = g.onode[o]
+  if q < 0 or d < 0: return none()
+  let fi = g.ofile[o]
+  let k = kd(g, q, d)
+  if k == ast.N_FIELD: return TE(q, fi, g.pk[q].t.b[d])
+  if k == ast.N_VALUESPEC:
+    if g.pk[q].t.b[d] >= 0: return TE(q, fi, g.pk[q].t.b[d])
+    let i = index_in(g, q, g.pk[q].t.a[d], id)
+    let vl = g.pk[q].t.c[d]
+    if i < 0 or vl < 0: return none()
+    if ast.count(g.pk[q].t, vl) == ast.count(g.pk[q].t, g.pk[q].t.a[d]): return te_of(&g, fs, q, fi, ast.item(g.pk[q].t, vl, i), depth + 1)
+    return none()
+  if k == ast.N_ASSIGN:
+    let i = index_in(g, q, g.pk[q].t.a[d], id)
+    let rl = g.pk[q].t.b[d]
+    if i < 0 or rl < 0: return none()
+    if ast.count(g.pk[q].t, rl) == ast.count(g.pk[q].t, g.pk[q].t.a[d]): return te_of(&g, fs, q, fi, ast.item(g.pk[q].t, rl, i), depth + 1)
+    return none()
+  if k == ast.N_RANGE:
+    if id == g.pk[q].t.b[d]:
+      let xt = te_of(&g, fs, q, fi, g.pk[q].t.c[d], depth + 1)
+      return elem_te(&g, fs, xt)
+  return none()
+
+# a variable's spelling
+fn sp_var(var g: tc.Prog, fs: Fs, o: Int, depth: Int) -> Int:
+  if depth > MAXD: return 0
+  let q = g.opkg[o]
+  let d = g.odecl[o]
+  let id = g.onode[o]
+  if q < 0 or d < 0: return 0
+  let fi = g.ofile[o]
+  let k = kd(g, q, d)
+  if k == ast.N_FIELD: return sp_type(&g, fs, TE(q, fi, g.pk[q].t.b[d]))
+  if k == ast.N_VALUESPEC:
+    if g.pk[q].t.b[d] >= 0: return sp_type(&g, fs, TE(q, fi, g.pk[q].t.b[d]))
+    let i = index_in(g, q, g.pk[q].t.a[d], id)
+    let vl = g.pk[q].t.c[d]
+    if i < 0 or vl < 0: return 0
+    if ast.count(g.pk[q].t, vl) == ast.count(g.pk[q].t, g.pk[q].t.a[d]): return sp_expr(&g, fs, q, fi, ast.item(g.pk[q].t, vl, i), depth + 1)
+    return sp_multi(&g, fs, q, fi, ast.item(g.pk[q].t, vl, 0), i, depth + 1)
+  if k == ast.N_ASSIGN:
+    let i = index_in(g, q, g.pk[q].t.a[d], id)
+    let rl = g.pk[q].t.b[d]
+    if i < 0 or rl < 0: return 0
+    if ast.count(g.pk[q].t, rl) == ast.count(g.pk[q].t, g.pk[q].t.a[d]): return sp_expr(&g, fs, q, fi, ast.item(g.pk[q].t, rl, i), depth + 1)
+    return sp_multi(&g, fs, q, fi, ast.item(g.pk[q].t, rl, 0), i, depth + 1)
+  if k == ast.N_RANGE:
+    let x = g.pk[q].t.c[d]
+    let xt = tc.under(&g, fs, ety(g, q, x))
+    let is_str = xt == tc.B_STRING or xt == tc.B_USTRING
+    if id == g.pk[q].t.a[d]:
+      # (the key: an int index, a map's key, a channel's element, or an integer's type)
+      if is_str: return 0
+      if xt > 0 and g.tk[xt] == tc.TY_BASIC: return sp_expr(&g, fs, q, fi, x, depth + 1)
+      let _t6 = te_of(&g, fs, q, fi, x, depth + 1)
+      let te = resolve_te(&g, fs, _t6)
+      if te.n >= 0 and kd(g, te.pi, te.n) == ast.N_MAPTYPE: return sp_type(&g, fs, TE(te.pi, te.fi, g.pk[te.pi].t.a[te.n]))
+      if te.n >= 0 and kd(g, te.pi, te.n) == ast.N_CHANTYPE: return sp_type(&g, fs, TE(te.pi, te.fi, g.pk[te.pi].t.a[te.n]))
+      return 0
+    if id == g.pk[q].t.b[d]:
+      if is_str: return 2
+      let _x7 = te_of(&g, fs, q, fi, x, depth + 1)
+      let _t7 = elem_te(&g, fs, _x7)
+      return sp_type(&g, fs, _t7)
+  return 0
+
+fn is_untyped_expr(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  let t = ety(g, pi, n)
+  return t > 0 and tc.is_untyped(t)
+
+# an expression's spelling
+fn sp_expr(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, e0: Int, depth: Int) -> Int:
+  if depth > MAXD: return 0
+  var e = e0
+  while kd(g, pi, e) == ast.N_PAREN: e = g.pk[pi].t.a[e]
+  let k = kd(g, pi, e)
+  if k == ast.N_BASICLIT:
+    if g.pk[pi].t.f[e] == T_CHAR: return 2
+    return 0
+  if k == ast.N_IDENT:
+    let o = obj_at(g, pi, e)
+    if o < 0: return 0
+    if g.ok[o] == tc.O_VAR: return sp_var(&g, fs, o, depth + 1)
+    if g.ok[o] == tc.O_CONST: return sp_const(&g, fs, o, depth + 1)
+    return 0
+  if k == ast.N_SELECTOR:
+    var o = g.pk[pi].sobj.get(e, -1)
+    if o < 0: o = obj_at(g, pi, g.pk[pi].t.b[e])
+    if o < 0: return 0
+    if g.ok[o] == tc.O_VAR: return sp_var(&g, fs, o, depth + 1)
+    if g.ok[o] == tc.O_CONST: return sp_const(&g, fs, o, depth + 1)
+    return 0
+  if k == ast.N_CALL:
+    let f = g.pk[pi].t.a[e]
+    if is_type_mode(g, pi, f): return sp_type(&g, fs, TE(pi, fi, f))
+    var uf = f
+    while kd(g, pi, uf) == ast.N_PAREN: uf = g.pk[pi].t.a[uf]
+    if kd(g, pi, uf) == ast.N_IDENT:
+      let bo = obj_at(g, pi, uf)
+      if bo >= 0 and g.ok[bo] == tc.O_BUILTIN:
+        let bn = g.oname[bo]
+        if bn == "min" or bn == "max":
+          # (the operands' type: the first typed one's)
+          for a in ast.items(g.pk[pi].t, g.pk[pi].t.b[e]):
+            if not is_untyped_expr(g, pi, a): return sp_expr(&g, fs, pi, fi, a, depth + 1)
+        return 0
+    let _t8 = result_te(&g, fs, callee(g, pi, e), 0)
+    return sp_type(&g, fs, _t8)
+  if k == ast.N_INDEX:
+    let x = g.pk[pi].t.a[e]
+    let xt = tc.under(&g, fs, ety(g, pi, x))
+    if xt == tc.B_STRING or xt == tc.B_USTRING: return 1
+    let _x9 = te_of(&g, fs, pi, fi, x, depth + 1)
+    let _t9 = elem_te(&g, fs, _x9)
+    return sp_type(&g, fs, _t9)
+  if k == ast.N_STAR:
+    let _x10 = te_of(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+    let _t10 = elem_ptr(&g, fs, _x10)
+    return sp_type(&g, fs, _t10)
+  if k == ast.N_UNARY:
+    let op = g.pk[pi].t.f[e]
+    if op == T_ARROW:
+      let _x11 = te_of(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+      let _t11 = elem_te(&g, fs, _x11)
+      return sp_type(&g, fs, _t11)
+    if op == T_SUB or op == T_ADD or op == T_XOR: return sp_expr(&g, fs, pi, fi, g.pk[pi].t.a[e], depth + 1)
+    return 0
+  if k == ast.N_BINARY:
+    let op = g.pk[pi].t.f[e]
+    if op == T_EQL or op == T_NEQ or op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ or op == T_LAND or op == T_LOR: return 0
+    let a = g.pk[pi].t.a[e]
+    let b = g.pk[pi].t.b[e]
+    if op == T_SHL or op == T_SHR: return sp_expr(&g, fs, pi, fi, a, depth + 1)
+    if is_untyped_expr(g, pi, a) and not is_untyped_expr(g, pi, b): return sp_expr(&g, fs, pi, fi, b, depth + 1)
+    return sp_expr(&g, fs, pi, fi, a, depth + 1)
+  if k == ast.N_TYPEASSERT and g.pk[pi].t.b[e] >= 0: return sp_type(&g, fs, TE(pi, fi, g.pk[pi].t.b[e]))
+  return 0
+
+fn sp_const(var g: tc.Prog, fs: Fs, o: Int, depth: Int) -> Int:
+  let q = g.opkg[o]
+  let d = g.odecl[o]
+  if q < 0 or d < 0 or kd(g, q, d) != ast.N_VALUESPEC: return 0
+  if g.pk[q].t.b[d] >= 0: return sp_type(&g, fs, TE(q, g.ofile[o], g.pk[q].t.b[d]))
+  return 0
+
+# ---- an SSA value's spelling (its type as go/ssa gives it: an index's element type comes from the
+# indexed value's type, a variable's uses are the values stored in it)
+
+type Sp:
+  # (the package's unary and binary expressions by file and operator offset, built on first use)
+  ops: {Int: Int} = {}
+  built: Bool = false
+
+fn skip_to(src: Str, i: Int, c: Byte) -> Int:
+  var j = i
+  while j < src.len:
+    let b = src[j]
+    if b == c: return j
+    if b == '/' and j + 1 < src.len and src[j + 1] == '/':
+      while j < src.len and src[j] != '\n': j += 1
+      continue
+    if b == '/' and j + 1 < src.len and src[j + 1] == '*':
+      j += 2
+      while j + 1 < src.len and not (src[j] == '*' and src[j + 1] == '/'): j += 1
+      j += 2
+      continue
+    j += 1
+  return i
+
+fn build_ops(g: tc.Prog, s: gossa.S, var sp: Sp):
+  sp.built = true
+  let pi = s.pi
+  let t = g.pk[pi].t
+  for n in 0..t.k.len:
+    let k = t.k[n]
+    if k != ast.N_UNARY and k != ast.N_BINARY and k != ast.N_TYPEASSERT and k != ast.N_COMPOSITE and k != ast.N_CALL and k != ast.N_INCDEC and k != ast.N_ASSIGN: continue
+    if k == ast.N_ASSIGN and (t.f[n] == T_ASSIGN or t.f[n] == T_DEFINE): continue
+    let fi = t.file[n]
+    if fi < 0 or fi >= s.srcs.len: continue
+    var pos = t.pos[n]
+    if k == ast.N_TYPEASSERT or k == ast.N_CALL: pos = skip_to(s.srcs[fi], t.end[t.a[n]], '(')
+    if k == ast.N_COMPOSITE:
+      var from = t.pos[n]
+      if t.a[n] >= 0: from = t.end[t.a[n]]
+      pos = skip_to(s.srcs[fi], from, '{')
+    if k == ast.N_BINARY:
+      let src = s.srcs[fi]
+      var j = t.end[t.a[n]]
+      while j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r' or src[j] == ')'): j += 1
+      if j < src.len and src[j] == '/': j = skip_to(src, j, src[j])
+      pos = j
+    sp.ops[fi * 4294967296 + pos] = n
+
+fn op_node(g: tc.Prog, s: gossa.S, var sp: Sp, v: Int) -> Int:
+  if not sp.built: build_ops(g, s, &sp)
+  let f = s.vfn[v]
+  if f < 0 or s.vpos[v] < 0: return -1
+  let fi = s.fns[f].file
+  return sp.ops.get(fi * 4294967296 + s.vpos[v], -1)
+
+# the variable a phi, alloc or load of an alloc stands for
+fn var_of(s: gossa.S, v: Int) -> Int:
+  let f = s.vfn[v]
+  if f < 0: return -1
+  for o, a in s.fns[f].vars:
+    if a == v: return o
+    if s.vk[v] == gossa.I_PHI and s.vpos[a] == s.vpos[v] and s.vpos[v] >= 0 and s.vs[a] == s.vs[v]: return o
+  return -1
+
+# the field object a FieldAddr or Field selects
+fn field_of(var g: tc.Prog, fs: Fs, s: gossa.S, v: Int) -> Int:
+  var t = s.vt[s.vops[v][0]]
+  if s.vk[v] == gossa.I_FIELDADDR: t = tc.deref(&g, fs, t)
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return -1
+  let fl = tc.tlist(g, u)
+  let i = s.vi[v]
+  if i < 0 or i >= fl.len: return -1
+  return fl[i]
+
+fn global_of(s: gossa.S, v: Int) -> Int:
+  for o, gv in s.globals:
+    if gv == v: return o
+  return -1
+
+# the type expression an SSA value's type was written as
+fn ssa_te(var g: tc.Prog, fs: Fs, s: gossa.S, var sp: Sp, v: Int, depth: Int) -> TE:
+  if v < 0 or depth > MAXD: return none()
+  let k = s.vk[v]
+  if k == gossa.V_PARAM:
+    if s.vi[v] >= 0: return var_te(&g, fs, s.vi[v], 0)
+    return none()
+  if k == gossa.I_PHI or k == gossa.I_ALLOC:
+    let o = var_of(s, v)
+    if o >= 0: return var_te(&g, fs, o, 0)
+    if k == gossa.I_ALLOC: return made_te(g, s, &sp, v)
+    return none()
+  if k == gossa.I_MAKESLICE or k == gossa.I_MAKEMAP or k == gossa.I_MAKECHAN: return made_te(g, s, &sp, v)
+  if k == gossa.V_GLOBAL:
+    let o = global_of(s, v)
+    if o >= 0: return var_te(&g, fs, o, 0)
+    return none()
+  if k == gossa.I_FIELDADDR or k == gossa.I_FIELD:
+    let o = field_of(&g, fs, s, v)
+    if o >= 0: return var_te(&g, fs, o, 0)
+    return none()
+  if k == gossa.I_CONVERT or k == gossa.I_CHANGETYPE:
+    let n = s.vnode[v]
+    if n >= 0: return TE(s.pi, g.pk[s.pi].t.file[n], g.pk[s.pi].t.a[n])
+    return none()
+  if k == gossa.I_CALL: return call_result_te(&g, fs, s, &sp, v, 0, depth)
+  if k == gossa.I_EXTRACT:
+    let t = s.vops[v][0]
+    if t >= 0 and s.vk[t] == gossa.I_CALL: return call_result_te(&g, fs, s, &sp, t, s.vi[v], depth)
+    return none()
+  if k == gossa.I_SLICE: return ssa_te(&g, fs, s, &sp, s.vops[v][0], depth + 1)
+  if k == gossa.I_UNOP and s.vi[v] == T_MUL:
+    let x = s.vops[v][0]
+    let xk = s.vk[x]
+    if xk == gossa.I_ALLOC or xk == gossa.V_GLOBAL or xk == gossa.I_FIELDADDR: return ssa_te(&g, fs, s, &sp, x, depth + 1)
+    if xk == gossa.I_INDEXADDR:
+      let ct = ssa_te(&g, fs, s, &sp, s.vops[x][0], depth + 1)
+      return elem_te(&g, fs, ct)
+    let xt = ssa_te(&g, fs, s, &sp, x, depth + 1)
+    return elem_ptr(&g, fs, xt)
+  if k == gossa.I_INDEX or k == gossa.I_LOOKUP:
+    let xt = ssa_te(&g, fs, s, &sp, s.vops[v][0], depth + 1)
+    return elem_te(&g, fs, xt)
+  if k == gossa.I_TYPEASSERT:
+    let n = op_node(g, s, &sp, v)
+    if n >= 0: return TE(s.pi, g.pk[s.pi].t.file[n], g.pk[s.pi].t.b[n])
+    return none()
+  return none()
+
+# an SSA value's spelling: 0 the plain name, 1 byte, 2 rune
+fn ssa_sp(var g: tc.Prog, fs: Fs, s: gossa.S, var sp: Sp, v: Int, depth: Int) -> Int:
+  if v < 0 or depth > MAXD: return 0
+  let k = s.vk[v]
+  if k == gossa.V_PARAM or k == gossa.I_PHI:
+    var o = s.vi[v]
+    if k == gossa.I_PHI: o = var_of(s, v)
+    if o < 0: return 0
+    return sp_var(&g, fs, o, 0)
+  if k == gossa.I_CONVERT or k == gossa.I_CHANGETYPE or k == gossa.I_CALL or k == gossa.I_FIELD:
+    let te = ssa_te(&g, fs, s, &sp, v, depth + 1)
+    if k == gossa.I_CALL and te.n >= 0:
+      let ta = tparam_arg(&g, fs, s, v, te)
+      if ta >= 0: return ssa_sp(&g, fs, s, &sp, ta, depth + 1)
+    if te.n >= 0: return sp_type(&g, fs, te)
+    if k == gossa.I_CALL:
+      let f = s.vops[v][0]
+      if s.vi[v] < 0 and f >= 0 and s.vk[f] == gossa.V_BUILTIN and (s.vs[f] == "min" or s.vs[f] == "max"):
+        for i in 1..s.vops[v].len:
+          let a = s.vops[v][i]
+          if a >= 0 and s.vk[a] != gossa.V_CONST: return ssa_sp(&g, fs, s, &sp, a, depth + 1)
+    return 0
+  if k == gossa.I_EXTRACT:
+    let t = s.vops[v][0]
+    if t >= 0 and s.vk[t] == gossa.I_NEXT:
+      # (range over a string: index, rune)
+      if s.vj[t] == 1:
+        if s.vi[v] == 2: return 2
+        return 0
+      let r = s.vops[t][0]
+      if r < 0 or s.vk[r] != gossa.I_RANGE: return 0
+      let mt = ssa_te(&g, fs, s, &sp, s.vops[r][0], depth + 1)
+      let m = resolve_te(&g, fs, mt)
+      if m.n < 0 or kd(g, m.pi, m.n) != ast.N_MAPTYPE: return 0
+      if s.vi[v] == 1: return sp_type(&g, fs, TE(m.pi, m.fi, g.pk[m.pi].t.a[m.n]))
+      if s.vi[v] == 2: return sp_type(&g, fs, TE(m.pi, m.fi, g.pk[m.pi].t.b[m.n]))
+      return 0
+    let te = ssa_te(&g, fs, s, &sp, v, depth + 1)
+    if te.n >= 0: return sp_type(&g, fs, te)
+    if t >= 0 and s.vk[t] == gossa.I_TYPEASSERT and s.vi[v] == 0:
+      let at = ssa_te(&g, fs, s, &sp, t, depth + 1)
+      return sp_type(&g, fs, at)
+    if t >= 0 and s.vk[t] == gossa.I_LOOKUP or t >= 0 and s.vk[t] == gossa.I_UNOP:
+      if s.vi[v] == 0:
+        let xt = ssa_te(&g, fs, s, &sp, s.vops[t][0], depth + 1)
+        let et = elem_te(&g, fs, xt)
+        return sp_type(&g, fs, et)
+    return 0
+  if k == gossa.I_TYPEASSERT:
+    let at = ssa_te(&g, fs, s, &sp, v, depth + 1)
+    return sp_type(&g, fs, at)
+  if k == gossa.I_INDEX or k == gossa.I_LOOKUP or k == gossa.I_UNOP and s.vi[v] == T_MUL:
+    if k != gossa.I_UNOP:
+      let xu = tc.under(&g, fs, s.vt[s.vops[v][0]])
+      if xu == tc.B_STRING or xu == tc.B_USTRING: return 0
+    if k == gossa.I_UNOP:
+      let x = s.vops[v][0]
+      if x >= 0 and (s.vk[x] == gossa.I_ALLOC or s.vk[x] == gossa.V_GLOBAL or s.vk[x] == gossa.I_FIELDADDR):
+        var o = -1
+        if s.vk[x] == gossa.I_ALLOC: o = var_of(s, x)
+        elif s.vk[x] == gossa.V_GLOBAL: o = global_of(s, x)
+        else: o = field_of(&g, fs, s, x)
+        if o >= 0: return sp_var(&g, fs, o, 0)
+        return 0
+      if x >= 0 and s.vk[x] == gossa.I_INDEXADDR:
+        let ct = ssa_te(&g, fs, s, &sp, s.vops[x][0], depth + 1)
+        let et = elem_te(&g, fs, ct)
+        return sp_type(&g, fs, et)
+    let te = ssa_te(&g, fs, s, &sp, v, depth + 1)
+    return sp_type(&g, fs, te)
+  if k == gossa.I_UNOP and s.vi[v] == T_ARROW:
+    let ct = ssa_te(&g, fs, s, &sp, s.vops[v][0], depth + 1)
+    let et = elem_te(&g, fs, ct)
+    return sp_type(&g, fs, et)
+  if k == gossa.I_UNOP or k == gossa.I_BINOP:
+    let n = op_node(g, s, &sp, v)
+    if n >= 0:
+      let fi = g.pk[s.pi].t.file[n]
+      let nk = kd(g, s.pi, n)
+      if nk == ast.N_INCDEC: return sp_expr(&g, fs, s.pi, fi, g.pk[s.pi].t.a[n], 0)
+      if nk == ast.N_ASSIGN: return sp_expr(&g, fs, s.pi, fi, ast.item(g.pk[s.pi].t, g.pk[s.pi].t.a[n], 0), 0)
+      if nk == ast.N_UNARY or nk == ast.N_BINARY: return sp_expr(&g, fs, s.pi, fi, n, 0)
+    return ssa_sp(&g, fs, s, &sp, s.vops[v][0], depth + 1)
+  return 0
+
+# the i-th result's type expression of what a call calls
+fn call_result_te(var g: tc.Prog, fs: Fs, s: gossa.S, var sp: Sp, call: Int, i: Int, depth: Int) -> TE:
+  if s.vi[call] >= 0: return result_te(&g, fs, s.vi[call], i)
+  let bf = s.vops[call][0]
+  if bf >= 0 and s.vk[bf] == gossa.V_BUILTIN:
+    if s.vs[bf] == "append" and s.vops[call].len > 1: return ssa_te(&g, fs, s, &sp, s.vops[call][1], depth + 1)
+    return none()
+  let ce = gossa.static_callee(s, call)
+  if ce >= 0:
+    if s.fns[ce].obj >= 0: return result_te(&g, fs, s.fns[ce].obj, i)
+    let n = s.fns[ce].node
+    if n >= 0 and kd(g, s.pi, n) == ast.N_FUNCLIT:
+      return ft_result(&g, fs, TE(s.pi, g.pk[s.pi].t.file[n], g.pk[s.pi].t.a[n]), i)
+    return none()
+  let fv = s.vops[call][0]
+  if fv < 0 or s.vk[fv] == gossa.V_BUILTIN: return none()
+  let ft = ssa_te(&g, fs, s, &sp, fv, depth + 1)
+  return ft_result(&g, fs, ft, i)
+
+fn ft_result(var g: tc.Prog, fs: Fs, te0: TE, i: Int) -> TE:
+  let te = resolve_te(&g, fs, te0)
+  if te.n < 0 or kd(g, te.pi, te.n) != ast.N_FUNCTYPE: return none()
+  let q = te.pi
+  let rl = g.pk[q].t.c[te.n]
+  if rl < 0: return none()
+  var j = 0
+  for f in ast.items(g.pk[q].t, rl):
+    var n = 1
+    let names = g.pk[q].t.a[f]
+    if names >= 0: n = ast.count(g.pk[q].t, names)
+    if i < j + n: return TE(q, te.fi, g.pk[q].t.b[f])
+    j += n
+  return none()
+
+# the type written in a composite literal or make call an Alloc, Slice or Make* comes from
+fn made_te(g: tc.Prog, s: gossa.S, var sp: Sp, v: Int) -> TE:
+  let n = op_node(g, s, &sp, v)
+  if n < 0: return none()
+  let fi = g.pk[s.pi].t.file[n]
+  let k = kd(g, s.pi, n)
+  if k == ast.N_COMPOSITE:
+    if g.pk[s.pi].t.a[n] >= 0: return TE(s.pi, fi, g.pk[s.pi].t.a[n])
+    return none()
+  if k == ast.N_CALL:
+    let args = g.pk[s.pi].t.b[n]
+    if args >= 0 and ast.count(g.pk[s.pi].t, args) > 0: return TE(s.pi, fi, ast.item(g.pk[s.pi].t, args, 0))
+  return none()
+
+# a generic function's call whose result is of a type parameter's type: the argument that type was
+# inferred from (an argument of that parameter's type), or -1
+fn tparam_arg(var g: tc.Prog, fs: Fs, s: gossa.S, call: Int, te0: TE) -> Int:
+  let te = resolve_te(&g, fs, te0)
+  if te.n < 0 or kd(g, te.pi, te.n) != ast.N_IDENT: return -1
+  let o = type_name(&g, fs, te.pi, te.fi, te.n)
+  if o < 0 or g.ok[o] != tc.O_TYPE: return -1
+  let ot = g.otype[o]
+  if ot <= 0 or g.tk[ot] != tc.TY_TPARAM: return -1
+  let ce = gossa.static_callee(s, call)
+  if ce < 0 or s.fns[ce].obj < 0: return -1
+  let fo = s.fns[ce].obj
+  let q = g.opkg[fo]
+  let d = g.odecl[fo]
+  if q < 0 or d < 0 or kd(g, q, d) != ast.N_FUNCDECL or g.pk[q].t.a[d] >= 0: return -1
+  let ft = g.pk[q].t.c[d]
+  let nm = name_of(g, te.pi, te.n)
+  var j = 0
+  for f in ast.items(g.pk[q].t, g.pk[q].t.b[ft]):
+    var n = 1
+    let names = g.pk[q].t.a[f]
+    if names >= 0: n = ast.count(g.pk[q].t, names)
+    let pt = g.pk[q].t.b[f]
+    if kd(g, q, pt) == ast.N_IDENT and name_of(g, q, pt) == nm:
+      if 1 + j < s.vops[call].len: return s.vops[call][1 + j]
+      return -1
+    j += n
+  return -1

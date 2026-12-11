@@ -1,0 +1,454 @@
+# gosec v2.29.0's G118 (analyzers/context_propagation.go): a goroutine started with
+# context.Background/TODO in a function that has a request context, a cancel function from
+# context.WithCancel/WithTimeout/WithDeadline never called, and an endless loop of blocking calls
+# with no ctx.Done() guard in a function that has a request context. Issues are kept by position
+# (the first one at a position wins), in no particular order (golangci-lint sorts them).
+
+import tc
+import gossa
+import gs_core
+import gs_ssautil
+from gossa import S, V_FUNC, V_PARAM, V_FREEVAR, V_GLOBAL, I_PHI, I_CALL, I_GO, I_DEFER, I_UNOP, I_CHANGETYPE, I_CONVERT, I_MAKEIFACE, I_MAKECLOSURE, I_EXTRACT, I_STORE, I_FIELDADDR, I_INDEXADDR, I_MAPUPDATE, I_RETURN
+from gs_core import LOW, MEDIUM, HIGH
+from scan import T_MUL
+
+const MAX_DEPTH = 20
+
+fn live_refs(s: S, v: Int) -> [Int]:
+  var out: [Int] = []
+  if v < 0 or v >= s.refs.len: return out
+  for r in s.refs[v]:
+    if not s.vdead[r]: out.push(r)
+  return out
+
+fn is_call_instr(s: S, x: Int) -> Bool:
+  let k = s.vk[x]
+  return k == I_CALL or k == I_GO or k == I_DEFER
+
+# the call's arguments (CallCommon.Args: a static method call's receiver first; an invoke's
+# receiver is its Value, not an argument)
+fn call_args(s: S, c: Int) -> [Int]:
+  var out: [Int] = []
+  let ops = s.vops[c]
+  for i in 1..ops.len: out.push(ops[i])
+  return out
+
+# the import path of a static callee's package ("" when go/ssa gives it no Pkg: bound method
+# wrappers and thunks; the universe)
+fn callee_pkg(g: tc.Prog, s: S, fi: Int) -> Str:
+  if fi < 0: return ""
+  let f = s.fns[fi]
+  if f.synth.startswith("bound method wrapper") or f.synth.startswith("thunk"): return ""
+  if f.obj < 0:
+    if f.synth == "package initializer" or f.parent >= 0 or f.synth == "range-over-func yield": return g.pk[s.pi].path + ""
+    return ""
+  let pk = g.opkg[f.obj]
+  if pk < 0: return ""
+  return g.pk[pk].path + ""
+
+fn callee_name(s: S, fi: Int) -> Str:
+  return s.fns[fi].name + ""
+
+fn static_pkg_name(g: tc.Prog, s: S, c: Int, pkgpath: Str, names: [Str]) -> Bool:
+  let fi = gossa.static_callee(s, c)
+  if fi < 0: return false
+  if callee_pkg(g, s, fi) != pkgpath: return false
+  return s.fns[fi].name in names
+
+# a named type's object name and package path
+fn named_is(g: tc.Prog, t: Int, pkgpath: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  if g.oname[o] != name: return false
+  let pk = g.opkg[o]
+  return pk >= 0 and g.pk[pk].path == pkgpath
+
+fn is_context_type(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if named_is(g, t, "context", "Context"): return true
+  var u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_TPARAM: u = tc.under(&g, fs, g.tb[u])
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return false
+  let ms = gossa.iface_methods(&g, fs, u)
+  if ms.len < 4: return false
+  var n = 0
+  for m in ms:
+    let nm = g.oname[m]
+    if nm == "Done" or nm == "Err" or nm == "Value" or nm == "Deadline": n += 1
+  return n == 4
+
+fn is_http_request_ptr(g: tc.Prog, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_PTR: return false
+  return named_is(g, g.ta[t], "net/http", "Request")
+
+# BaseAnalyzerState.ResolveFuncs (with its closure cache and depth)
+type Rf:
+  cache: {Int: Bool}
+  depth: Int
+
+fn resolve_funcs(s: S, var r: Rf, v: Int, var out: [Int]):
+  if v < 0 or r.depth > MAX_DEPTH: return
+  if v in r.cache: return
+  r.cache[v] = true
+  r.depth += 1
+  let k = s.vk[v]
+  if k == V_FUNC: out.push(s.vi[v])
+  elif k == I_MAKECLOSURE: out.push(s.vi[s.vops[v][0]])
+  elif k == I_PHI:
+    for e in s.vops[v]: resolve_funcs(s, &r, e, &out)
+  elif k == I_CHANGETYPE: resolve_funcs(s, &r, s.vops[v][0], &out)
+  elif k == I_UNOP:
+    if s.vi[v] == T_MUL: resolve_funcs(s, &r, s.vops[v][0], &out)
+  r.depth -= 1
+
+# ---- the checks
+
+fn has_request_context(var g: tc.Prog, fs: Fs, s: S, fi: Int) -> Bool:
+  let sig = s.fns[fi].sig
+  if sig <= 0: return false
+  for t in gossa.sig_params(&g, fs, sig):
+    if is_context_type(&g, fs, t) or is_http_request_ptr(g, t): return true
+  return false
+
+fn is_with_family(g: tc.Prog, s: S, c: Int) -> Bool:
+  return static_pkg_name(g, s, c, "context", ["WithCancel", "WithTimeout", "WithDeadline"])
+
+fn is_background(g: tc.Prog, s: S, c: Int) -> Bool:
+  return static_pkg_name(g, s, c, "context", ["Background", "TODO"])
+
+fn is_request_context_call(g: tc.Prog, s: S, c: Int) -> Bool:
+  if s.vi[c] >= 0: return false
+  let fi = gossa.static_callee(s, c)
+  if fi < 0 or s.fns[fi].name != "Context" or callee_pkg(g, s, fi) != "net/http": return false
+  return is_http_request_ptr(g, s.fns[fi].recv_t)
+
+fn context_values(var g: tc.Prog, fs: Fs, s: S, fi: Int) -> Int:
+  var n = 0
+  for p in s.fns[fi].params:
+    if is_context_type(&g, fs, s.vt[p]): n += 1
+  for b in s.fns[fi].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if not is_call_instr(s, x): continue
+      if is_request_context_call(g, s, x):
+        if s.vk[x] == I_CALL: n += 1
+        continue
+      if not is_with_family(g, s, x): continue
+      if s.vk[x] != I_CALL: continue
+      for r in live_refs(s, x):
+        if s.vk[r] == I_EXTRACT and s.vi[r] == 0: n += 1
+  return n
+
+fn calls_background(g: tc.Prog, s: S, fi: Int) -> Bool:
+  for b in s.fns[fi].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if is_call_instr(s, x) and is_background(g, s, x): return true
+  return false
+
+fn add_issue(var c: gs_ssautil.Ctx, var seen: {Int: Bool}, s: S, fi: Int, pos: Int, msg: Str, sev: Int, conf: Int):
+  if pos < 0: return
+  let key = s.fns[fi].file * 1000000000 + pos
+  if key in seen: return
+  seen[key] = true
+  gs_ssautil.report(&c, s, fi, pos, "G118", msg, sev, conf)
+
+fn unsafe_goroutines(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, var seen: {Int: Bool}, fi: Int, nctx: Int):
+  for b in s.fns[fi].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if s.vk[x] != I_GO: continue
+      var bg = false
+      for a in call_args(s, x):
+        if a >= 0 and s.vk[a] == I_CALL and is_background(g, s, a): bg = true
+      if not bg:
+        var r = Rf({}, 0)
+        var fns: [Int] = []
+        resolve_funcs(s, &r, s.vops[x][0], &fns)
+        for f in fns:
+          if calls_background(g, s, f):
+            bg = true
+            break
+      if bg and nctx > 0: add_issue(&c, &seen, s, fi, s.vpos[x], "Goroutine uses context.Background/TODO while request-scoped context is available", HIGH, MEDIUM)
+
+fn is_cancel_func_type(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_FUNC: return false
+  return tc.tlist(g, g.ta[u]).len == 0 and tc.tlist(g, g.tb[u]).len == 0
+
+fn used_in_call(s: S, c: Int, v: Int) -> Bool:
+  for o in s.vops[c]:
+    if o == v: return true
+  return false
+
+fn recv_of(s: S, fi: Int) -> Int:
+  return s.fns[fi].recv_t
+
+fn lost_cancel(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, var seen: {Int: Bool}, fi: Int):
+  for b in s.fns[fi].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if not is_call_instr(s, x) or not is_with_family(g, s, x): continue
+      if s.vk[x] != I_CALL: continue
+      var cancel = -1
+      for r in live_refs(s, x):
+        if s.vk[r] == I_EXTRACT and s.vi[r] == 1 and is_cancel_func_type(&g, fs, s.vt[r]):
+          cancel = r
+          break
+      if cancel < 0: continue
+      if not cancel_called(&g, fs, s, &c, cancel): add_issue(&c, &seen, s, fi, s.vpos[x], "context cancellation function returned by WithCancel/WithTimeout/WithDeadline is not called", MEDIUM, HIGH)
+
+fn cancel_called(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, v0: Int) -> Bool:
+  var queue: [Int] = [v0]
+  var visited: {Int: Bool} = {}
+  var qi = 0
+  while qi < queue.len:
+    let cur = queue[qi]
+    qi += 1
+    if cur < 0 or cur in visited: continue
+    visited[cur] = true
+    for r in live_refs(s, cur):
+      let k = s.vk[r]
+      if k == I_CALL or k == I_GO or k == I_DEFER:
+        if used_in_call(s, r, cur): return true
+      elif k == I_STORE:
+        if s.vops[r][1] != cur: continue
+        let addr = s.vops[r][0]
+        if addr >= 0 and s.vk[addr] == I_FIELDADDR:
+          if called_via_struct_field(&g, fs, s, &c, addr): return true
+          if struct_field_returned(s, addr): return true
+          if field_called_anywhere(&g, fs, s, &c, addr): return true
+        if addr >= 0 and s.vk[addr] == V_GLOBAL:
+          if global_called_anywhere(s, &c, addr): return true
+        if addr >= 0 and s.vk[addr] == I_INDEXADDR: return true
+        queue.push(addr)
+      elif k == I_MAPUPDATE:
+        if s.vops[r][2] == cur: return true
+      elif k == I_UNOP:
+        if s.vi[r] == T_MUL and s.vops[r][0] == cur: queue.push(r)
+      elif k == I_PHI: queue.push(r)
+      elif k == I_CHANGETYPE or k == I_CONVERT or k == I_MAKEIFACE:
+        if s.vops[r][0] == cur: queue.push(r)
+      elif k == I_MAKECLOSURE:
+        let fv = s.vops[r][0]
+        if fv >= 0 and s.vk[fv] == V_FUNC:
+          let f = s.vi[fv]
+          for i in 1..s.vops[r].len:
+            if s.vops[r][i] == cur and i - 1 < s.fns[f].fvs.len: queue.push(s.fns[f].fvs[i - 1])
+      elif k == I_RETURN:
+        for res in s.vops[r]:
+          if res == cur: return true
+  return false
+
+fn struct_field_returned(s: S, fa: Int) -> Bool:
+  let base = s.vops[fa][0]
+  if base < 0: return false
+  for r in live_refs(s, base):
+    if s.vk[r] != I_UNOP or s.vi[r] != T_MUL: continue
+    for lr in live_refs(s, r):
+      if s.vk[lr] == I_RETURN: return true
+  return false
+
+fn field_called_anywhere(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, fa: Int) -> Bool:
+  let pt = s.vt[s.vops[fa][0]]
+  let idx = s.vi[fa]
+  for f in c.funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_FIELDADDR or s.vi[x] != idx: continue
+        if not gossa.identical(&g, fs, s.vt[s.vops[x][0]], pt): continue
+        if field_value_called(s, x): return true
+  return false
+
+fn global_called_anywhere(s: S, var c: gs_ssautil.Ctx, glob: Int) -> Bool:
+  for f in c.funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_UNOP or s.vi[x] != T_MUL or s.vops[x][0] != glob: continue
+        if value_called(s, x): return true
+  return false
+
+fn value_called(s: S, v0: Int) -> Bool:
+  var queue: [Int] = [v0]
+  var visited: {Int: Bool} = {}
+  var qi = 0
+  while qi < queue.len:
+    let cur = queue[qi]
+    qi += 1
+    if cur < 0 or cur in visited: continue
+    visited[cur] = true
+    for r in live_refs(s, cur):
+      let k = s.vk[r]
+      if k == I_CALL or k == I_GO or k == I_DEFER:
+        if used_in_call(s, r, cur): return true
+      elif k == I_PHI: queue.push(r)
+      elif k == I_STORE:
+        if s.vops[r][1] == cur: queue.push(s.vops[r][0])
+      elif k == I_UNOP or k == I_CHANGETYPE or k == I_CONVERT or k == I_MAKEIFACE:
+        if s.vops[r][0] == cur: queue.push(r)
+      elif k == I_MAKECLOSURE:
+        let fv = s.vops[r][0]
+        if fv >= 0 and s.vk[fv] == V_FUNC:
+          let f = s.vi[fv]
+          for i in 1..s.vops[r].len:
+            if s.vops[r][i] == cur and i - 1 < s.fns[f].fvs.len: queue.push(s.fns[f].fvs[i - 1])
+  return false
+
+fn called_via_struct_field(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, sfa: Int) -> Bool:
+  let idx = s.vi[sfa]
+  let pt = s.vt[s.vops[sfa][0]]
+  for f in c.funcs:
+    if s.fns[f].blocks.len == 0: continue
+    let rt = recv_of(s, f)
+    if rt <= 0 or s.fns[f].parent >= 0 or s.fns[f].synth != "": continue
+    if not gossa.identical(&g, fs, rt, pt): continue
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_FIELDADDR or s.vi[x] != idx: continue
+        if s.fns[f].params.len == 0: continue
+        var seen: {Int: Bool} = {}
+        if not reaches_param(s, s.vops[x][0], s.fns[f].params[0], &seen): continue
+        if field_value_called(s, x): return true
+  return false
+
+fn reaches_param(s: S, v: Int, param: Int, var seen: {Int: Bool}) -> Bool:
+  if v < 0 or v in seen: return false
+  seen[v] = true
+  if v == param: return true
+  let k = s.vk[v]
+  if k == I_UNOP or k == I_FIELDADDR: return reaches_param(s, s.vops[v][0], param, &seen)
+  if k == I_PHI:
+    for e in s.vops[v]:
+      if reaches_param(s, e, param, &seen): return true
+  return false
+
+fn field_value_called(s: S, fa: Int) -> Bool:
+  for u in live_refs(s, fa):
+    if s.vk[u] != I_UNOP or s.vi[u] != T_MUL: continue
+    var queue: [Int] = [u]
+    var visited: {Int: Bool} = {}
+    var qi = 0
+    while qi < queue.len:
+      let cur = queue[qi]
+      qi += 1
+      if cur < 0 or cur in visited: continue
+      visited[cur] = true
+      for r in live_refs(s, cur):
+        let k = s.vk[r]
+        if k == I_CALL or k == I_GO or k == I_DEFER:
+          if used_in_call(s, r, cur): return true
+        elif k == I_PHI: queue.push(r)
+        elif k == I_STORE:
+          if s.vops[r][1] == cur: queue.push(s.vops[r][0])
+        elif k == I_UNOP:
+          if s.vops[r][0] == cur: queue.push(r)
+  return false
+
+# ---- loops without a ctx.Done() guard
+
+fn blocking_call(g: tc.Prog, s: S, c: Int) -> Bool:
+  if s.vi[c] >= 0:
+    let name = g.oname[s.vi[c]]
+    return name in ["Do", "RoundTrip", "QueryContext", "ExecContext", "Read", "Write", "Recv", "Send"]
+  let fi = gossa.static_callee(s, c)
+  if fi < 0: return false
+  let pk = callee_pkg(g, s, fi)
+  if pk == "": return false
+  let name = s.fns[fi].name
+  if pk == "time" and name == "Sleep": return true
+  if pk == "net/http" and name in ["Get", "Head", "Post", "PostForm"]: return true
+  if pk == "database/sql" and name in ["Query", "QueryContext", "Exec", "ExecContext", "Begin", "BeginTx"]: return true
+  if pk == "os" and name in ["ReadFile", "WriteFile", "Open", "OpenFile"]: return true
+  return false
+
+fn done_call(var g: tc.Prog, fs: Fs, s: S, c: Int) -> Bool:
+  if s.vi[c] >= 0:
+    if g.oname[s.vi[c]] != "Done": return false
+    let rv = s.vops[c][0]
+    return rv >= 0 and is_context_type(&g, fs, s.vt[rv])
+  let fi = gossa.static_callee(s, c)
+  if fi < 0 or s.fns[fi].name != "Done": return false
+  let rt = s.fns[fi].recv_t
+  return rt > 0 and is_context_type(&g, fs, rt)
+
+type Tj:
+  index: Int
+  stack: [Int]
+  on: {Int: Bool}
+  idx: {Int: Int}
+  low: {Int: Int}
+  rblocks: [[Int]]
+  rexit: [Bool]
+  rpos: [Int]
+
+fn strong_connect(s: S, var t: Tj, v: Int):
+  t.idx[v] = t.index
+  t.low[v] = t.index
+  t.index += 1
+  t.stack.push(v)
+  t.on[v] = true
+  for w in s.bsucc[v]:
+    if not (w in t.idx):
+      strong_connect(s, &t, w)
+      if t.low[w] < t.low[v]: t.low[v] = t.low[w]
+    elif t.on.get(w, false):
+      if t.idx[w] < t.low[v]: t.low[v] = t.idx[w]
+  if t.low[v] != t.idx[v]: return
+  var scc: [Int] = []
+  var set: {Int: Bool} = {}
+  while true:
+    let n = t.stack.pop()
+    t.on[n] = false
+    scc.push(n)
+    set[n] = true
+    if n == v: break
+  # (a loop: several blocks, or one jumping to itself)
+  var is_loop = scc.len > 1
+  if scc.len == 1:
+    for w in s.bsucc[scc[0]]:
+      if w == scc[0] or w in set: is_loop = true
+  if not is_loop: return
+  var exit = false
+  var pos = -1
+  for b in scc:
+    let ins = gs_ssautil.instrs(s, b)
+    if pos < 0 and ins.len > 0: pos = s.vpos[ins[0]]
+    for w in s.bsucc[b]:
+      if not (w in set):
+        exit = true
+        break
+    if exit: break
+  if pos < 0:
+    for x in gs_ssautil.instrs(s, v):
+      if s.vpos[x] >= 0:
+        pos = s.vpos[x]
+        break
+  t.rblocks.push(scc)
+  t.rexit.push(exit)
+  t.rpos.push(pos)
+
+fn loops_without_guard(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, var seen: {Int: Bool}, fi: Int, nctx: Int):
+  if nctx == 0 or s.fns[fi].blocks.len == 0: return
+  var t = Tj(0, [], {}, {}, {}, [], [], [])
+  for b in s.fns[fi].blocks:
+    if b in t.idx: continue
+    strong_connect(s, &t, b)
+  for i in 0..t.rblocks.len:
+    if t.rexit[i]: continue
+    var guard = false
+    var blocking = false
+    for b in t.rblocks[i]:
+      for x in gs_ssautil.instrs(s, b):
+        if not is_call_instr(s, x): continue
+        if done_call(&g, fs, s, x): guard = true
+        if blocking_call(g, s, x): blocking = true
+    if guard or not blocking: continue
+    add_issue(&c, &seen, s, fi, t.rpos[i], "Long-running loop performs calls without a ctx.Done() cancellation guard", HIGH, LOW)
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var seen: {Int: Bool} = {}
+  var funcs: [Int] = []
+  for f in c.funcs: funcs.push(f)
+  for fi in funcs:
+    if s.fns[fi].blocks.len == 0: continue
+    let req = has_request_context(&g, fs, s, fi)
+    let nctx = context_values(&g, fs, s, fi)
+    if req:
+      unsafe_goroutines(&g, fs, s, &c, &seen, fi, nctx)
+      loops_without_guard(&g, fs, s, &c, &seen, fi, nctx)
+    lost_cancel(&g, fs, s, &c, &seen, fi)

@@ -101,7 +101,7 @@ fn standard() -> [Str]:
 
 # What vgolint implements.
 fn implemented() -> [Str]:
-  var out = ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace"]
+  var out = ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace", "unparam", "bodyclose", "gosec"]
   for n in tail2_names(): out.push(n + "")
   return out
 
@@ -111,6 +111,15 @@ fn tail2_names() -> [Str]:
     "nonamedreturns",
     "prealloc",
     "wrapcheck",
+    "nilerr",
+    "noctx",
+    "tparallel",
+    "rowserrcheck",
+    "sqlclosecheck",
+    "wastedassign",
+    "nilnesserr",
+    "zerologlint",
+    "spancheck",
   ]
 
 # ---- paths

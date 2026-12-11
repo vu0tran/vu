@@ -16981,3 +16981,265 @@ gcc's register choice. Now each copy is followed by an empty `asm volatile` that
 address and clobbers memory: 7 references at each level. The global ring (a guess, wrong) is gone.
 Checked: run_quick on 153 panic, leak and move tests; try.sh on 4652. Not reproduced on Linux here
 (no Linux machine; LeakSanitizer doesn't run on macOS): CI is the check.
+
+
+## vgolint: bodyclose and unparam on a port of go/ssa (branch vgl-bcup)
+
+bodyclose (94 of the 248 surveyed configs enable it) and unparam (77) both read go/ssa, which
+vgolint didn't have. `golint/gossa.vu` is x/tools v0.50.0's SSA builder for the linted package, as
+golangci-lint's buildssa builds it (mode 0, imported packages from types, ctrlflow's noReturn
+facts): builder.go, emit.go, lvalue.go, blockopt.go, dom.go and lift.go function for function, with
+go/types' constant folding where vgolint's checker doesn't keep the values (128-bit integers,
+unsigned wrap, floats, complex, unsafe.Sizeof). On it:
+
+- **unparam** (`unparam.vu`, mvdan.cc/unparam v0.0.0-20260823230713): unused parameters, parameters
+  that always receive one constant (with the argument's source text), results always the same
+  constant and results never used, with every exemption of Check: signatures fixed by a use as a
+  value, interface methods (MakeInterface and `var _ I = v`), dummy bodies, go:linkname, multiple
+  implementations by build tags (the folder's other files), generated files. `check-exported`.
+- **bodyclose** (`bodyclose.vu`, timakin/bodyclose v0.0.0-20260723120731): the isopen walk over the
+  response's referrers (closures, called functions, struct fields, phis, io.Closer conversions,
+  httptest's ResponseRecorder, `//bodyclose:handled`), `check-consumption`.
+
+**Checked** against golangci-lint 2.14.0 (text, JSON, stderr, exit code; `CI=true`):
+- 42 modules: 30 http-heavy ones and Go's standard library copied as modules, and 12 more from the
+  module cache. Without config: bodyclose 306 of 306, unparam 52 of 52. With `check-consumption`
+  and `check-exported`: 345 of 345 and 239 of 239. None extra. The standard library's run without
+  config is left out: golangci-lint reports one typecheck error there and nothing else, from a
+  different package from run to run.
+- Ten hand-made modules of edge cases (124 unparam and 41 bodyclose issues with the settings on):
+  the same, but for one case where golangci-lint itself varies (below).
+- The SSA, against x/tools' `ssadump` on the 30 modules: 20,683 functions the same, 295 different
+  (wrapper names, escape decisions, register order, range-over-func jump variables, init order); none
+  of them changes an issue.
+- The default linters and 11 opt-in ones on the 30 modules: the same output as before the branch
+  (an array type's length from a constant expression is now a known length in the checker).
+
+**Attack rounds** (each module new; vgolint against golangci-lint):
+1. Basic cases of both linters, then the 30 modules: `any` and `byte` printed as `interface{}` and
+   `[]uint8` in "result 0 (T)". go/types keeps alias names. Fixed: these types are printed from the
+   source.
+2. Constants of every kind, closures, method values and expressions, generics, build tags, generated
+   files, linkname, main packages: `fl(3.0 / 2)` was folded as an integer division (1). Fixed: a
+   division is float when its type is.
+3. check-consumption on the modules: 36 extra issues, because the consumer's package (io,
+   bufio, ...) was missed for functions created from types. Fixed.
+4. Lifting-sensitive parameters (reassigned, address taken, captured, used after panic, recursive
+   reuse), rune, uint64, time.Duration and named string constants, range-over-func, select, goto:
+   nothing found in vgolint. golangci-lint itself prints either "result 0 (any) is always 1" or "is
+   never used" for one result from run to run (both at one position; unparam's sort isn't stable;
+   uniq-by-line keeps whichever comes first). vgolint keeps "always 1".
+5. bodyclose: loops, reassignments, captured responses, struct fields, method values, channel
+   sends, conversions to interfaces, `Body` replaced: nothing found.
+6. A constant passed in a `go` or `defer` call: the argument's source text was left out
+   ("always receives 1" where golangci-lint says "K (1)"). Fixed.
+7. The speedups below on everything above: package-level tables were left out of the initializer
+   even when an element becomes an interface value (two extra issues on x/tools: methods then
+   seemed unused). Fixed: such tables stay. Then tables with interface elements of every kind, and
+   the hand-written harmless-call match on 23 callees (log, slog, fmt, errors, look-alike names):
+   nothing found.
+
+**Measured** (instructions retired, median of 5, `run --no-cache --no-config`, on the copies of the
+standard library, x/tools, opensearch-go and x/net):
+- Default linters: 3.79, 2.24, 4.25, 2.35 G, the same as before the branch (no SSA is built).
+- With bodyclose and unparam too: 4.99, 2.69, 4.65, 2.80 G (+32%, +20%, +9%, +19%).
+- Only those two: 2.37, 1.35, 1.24, 1.18 G. golangci-lint for the same two on x/tools, opensearch
+  and x/net: 27.8, 26.8, 25.6 G with its cache empty, 4.2-5.9 G with it warm; wall time 1.1-2.0 s
+  cold, 0.46-0.99 s warm, against vgolint's 0.05-0.11 s.
+- Speedups during the round: SSA only for unparam, or for bodyclose in a package importing net/http
+  (and then without the package initializer); package-level tables of constants left out of the
+  initializer; unparam's harmless-call pattern matched by hand (the regexp was compiled per
+  package; standard library, both linters, 2.82 -> 2.37 G); the folder scan for multiple implementations only for a
+  function with an issue. Together: standard library, both linters 3.31 -> 2.37 G; bodyclose alone
+  2.46 -> 1.18 G.
+
+**Not checked / not done**: a `//bodyclose:handled` directive on a function of another package
+(golangci-lint reads that package's file; vgolint reads only the linted package's); unparam's
+message for a folder file that doesn't parse (it prints the parse error); the user's own
+repositories (nothing here runs on them).
+## vgolint: gosec's AST rules (branch vgl-gosec)
+
+vgolint runs gosec as golangci-lint 2.14.0 runs it (gosec v2.29.0):
+
+- **Rules.** All 39 AST rules, G101-G601, with gosec's messages, positions, severities and
+  confidences. G101's entropy check is a port of zxcvbn-go v1.0.4: its lists and keyboards are
+  generated into `gs_zxdata.vu` by `tools/gen_zx.py`.
+- **Suppressions.** `#nosec` and `//gosec:disable` (rule lists, `--` justifications), found
+  through a port of go/ast's CommentMap. `//nolint:gosec` works as for any linter.
+- **Settings.** `includes`, `excludes`, `severity`, `confidence`, and `config`: G101, G104,
+  G111, G117, the G30x modes and `global` (nosec, show-ignored, audit, `#nosec`,
+  nosec-require-rules, nosec-require-justification). Values count only with the types gosec
+  reads through viper: an unquoted `G301: 0750` is ignored, as it is upstream.
+- **Warnings.** golangci-lint's warning for an invalid severity or confidence, once per package
+  that has a gosec issue.
+- **Not implemented: the 22 SSA analyzers** (G113, G115, G118-G124, G407, G408, G602,
+  G701-G710). They need go/ssa, and vgolint has no SSA builder. A run that leaves any of them
+  enabled says so: a warning normally, exit 3 in strict runs.
+- gosec has no suggested fixes in golangci-lint, so there's nothing for `--fix` to do.
+
+**Checked** against golangci-lint 2.14.0 with `--enable-only gosec`: text, JSON, stderr and exit
+code, leaving out the SSA analyzers' issues.
+- Three corpora:
+  - a subset of x/tools v0.24.0 (`corp`): 240 issues;
+  - std packages that build alone (`stdc`): 144 issues;
+  - x/crypto v0.31.0 (43 packages): 73 issues.
+
+  All three together are 153,731 lines. stdc and x/crypto are identical. corp differs on 4 lines,
+  where two rules fire on one call (G302 and G304 on `os.OpenFile`).
+- Seven test modules (c1-c7) with 12 configs.
+- G101's entropy matches zxcvbn-go's on 80,000 generated strings, including invalid UTF-8.
+
+**Where golangci-lint's output isn't stable.** It varies from run to run in two places,
+confirmed by running it 6-10 times:
+- When several rules fire on one node, gosec runs them in Go map order. So which of G104/G202,
+  G303/G306 or G302/G304 comes first varies, and that decides which one uniq-by-line keeps.
+  vgolint runs them in ID order.
+- `#nosec` ranges are added and looked up in CommentMap's map order. Where an issue's lines
+  overlap several ranges, which range decides varies. The case found was G116's whole-file
+  range: reported on some runs, not on others. vgolint uses source order, which gives one of
+  golangci-lint's outcomes.
+
+**Measured.** Instructions retired, median of 3-5 runs, `--no-cache`, every core. The rows
+without "std" enable only gosec, with the SSA analyzers excluded on both sides:
+
+| corpus | vgolint std | vgolint std+gosec | vgolint gosec | golangci-lint gosec |
+|---|---:|---:|---:|---:|
+| corp | 2.67 G, 0.07 s | 5.66 G, 0.11 s | 4.05 G, 0.09 s | 12.10 G, 0.86 s |
+| stdc | 2.67 G, 0.07 s | 5.16 G, 0.12 s | 3.28 G, 0.08 s | 10.91 G, 0.69 s |
+| x/crypto | 1.61 G, 0.06 s | 3.04 G, 0.08 s | 2.04 G, 0.08 s | 7.05 G, 0.57 s |
+
+golangci-lint ran with an empty cache. With its SSA analyzers on, it used 16.2, 15.1 and 8.2 G.
+- On one core, corp's gosec run is about 1.75 G on top of parsing and type checking (0.68 G).
+  No one rule dominates; G101 is the largest at 0.35 G.
+- The first version used 49.6 G on corp. G101 tried each of its 30 secret patterns as a
+  regular expression on every string, and compiled them again in every package. Now a pattern
+  is tried only when the literal text every match must contain is present, and the patterns are
+  compiled once per worker.
+
+**Attack rounds** (new files each round, against golangci-lint):
+1. c2: G101's names, patterns, entropy and min length; G104 with a custom allow list;
+   G107/G201/G202/G204 with constants, concatenation, closures and package-level variables;
+   G303, G304 after Clean or Join; G305; G402 version constants; G601; nosec variants (rule
+   lists, `--`, `//gosec:disable`, block comments, a doc comment on a function); a generated
+   file; a `_test.go` file. Configs: none and s2-s5. Found nothing but the unstable rule order.
+2. c3 and c4, plus configs r1-r3:
+   - c3: external modules (x/crypto, yaml.v3, BurntSushi/toml) for G106, G406, G506, G507, and
+     G117 across json, xml, yaml and toml, struct tags, `-`, omitempty, marshalers, []byte
+     fields and nesting.
+   - c4: G402 by assignment, `!false`, MinVersion and MaxVersion 0; G107 with shadowed and
+     parameter URLs; G109 across files; G304 through a cleaned package-level variable; G202 on
+     `q = q + v`; G101 on fields, assignments and comparisons; G204 in closures and range
+     loops; G601.
+   - r1-r3: lower-case IDs in includes (ignored, as upstream); severity HIGH; nosec as the
+     string "false"; G101 with a custom pattern; G30x modes `"0644"`, `"0x1ff"` and
+     `"invalid"`; confidence `wrong`; G104 with two functions.
+
+   Found nothing but the unstable rule order.
+3. c5 and c6:
+   - G108 with an import alias; G110 on zip.File.Open and gzip; G111 with a custom pattern;
+     G112 and G114; G116 bidirectional text; G305 in a range over zip files.
+   - nosec on a package doc, a function doc, a block comment before `package`, a declaration,
+     and multi-line calls; `#nosecG304`, `g304`, `G1234`.
+
+   Found the unstable `#nosec` range order above. No vgolint bug.
+4. c7: G401-G405 and G501-G505 with aliased imports (crypto/des as `cr`, math/rand/v2); G403
+   through a constant; G203 with text/template and html/template side by side; G103; G204 on
+   syscall.Exec; G402 cipher suites and SSL 3.0; G301, G302, G306 and G307 modes; G303 with
+   concatenated paths. Found nothing.
+
+**Not checked:**
+- The SSA analyzers (not implemented). In corp they are 133 of golangci-lint's 373 issues
+  (G115 alone is 108). In stdc there are 318 G115 issues and 2 G602.
+- `GOSECGOVERSION`: vgolint takes the Go version from go.mod.
+- zxcvbn's floating point where Go would use FMA. Any difference would be in the last bit
+  before rounding to 3 decimals, and none appeared on the 80,000 strings.
+- Two files' issues on the same line, column and rule in one package.
+
+
+## vgolint: govet's last analyzers and gosec's 22 SSA analyzers (branch vgl-ssa2)
+
+On top of vgl-bcup (the go/ssa port) and vgl-gosec (gosec's AST rules).
+
+- **govet, every analyzer golangci-lint 2.14.0 has:** inline (a default since 2.14.0: `//go:fix
+  inline` functions, constants and aliases; calls in expression and statement context, functions
+  with no results, binding declarations, imports added and removed, conversions where a type would
+  change, printed as go/printer prints them, including its line break after a qualified result
+  type's dot); the non-default atomicalign, deepequalerrors, fieldalignment (its order with
+  sort.Slice's pdqsort, not a stable sort), findcall, httpmux, reflectvaluecompare, shadow (strict),
+  sortslice; nilness and unusedwrite on the SSA. Suggested fixes for assign, unreachable (a port of
+  refactor.DeleteStmt), timeformat, sigchanyzer, stringintconv (both fixes, and type parameters,
+  whose issues were missing), hostport, composites, inline. printf follows wrappers that are
+  function literals assigned to a variable or field.
+- **gosec's SSA analyzers:** G113, G115 and G602 on a port of gosec's range analyzer, the taint
+  engine (G120, G701-G710), G118, G119, G121, G122, G123, G124, G407, G408. The SSA is built as
+  gosec builds it: with the package initializer, and without ctrlflow's facts for other packages
+  (so `os.Exit` doesn't end a block there). `CI=true` no longer warns about gosec rules that didn't
+  run.
+- **Fixed on the way:** gossa crashed on `p.f = 1` through a defined pointer type (`type PT *T`);
+  errcheck lacked v1.20.0's excludes (`crypto/rand.Read`, crypto/sha3's Write and Read);
+  `vet_g6` dropped its analyzers' fixes; go/parser's object resolution ran only with ineffassign or
+  revive on, so sigchanyzer and testinggoroutine missed cases with govet alone; `--fix` stopped
+  with an error where golangci-lint's own fix leaves a file that doesn't parse (it warns and keeps
+  the text).
+
+**Parity** (text, JSON with fixes, stderr, exit code against golangci-lint 2.14.0):
+- govet with every analyzer (`enable-all`, shadow strict, no limits): x/crypto 2,364 lines and
+  x/tools 3,186 the same; x/net the same but for one fieldalignment fix (below). x/net
+  with the default analyzers and all of vall.yml: 63 lines the same; x/crypto 33; x/tools 90 and 93.
+- Probe modules for inline (in1-in7, 396 lines), nilness and unusedwrite (nl1-nl3, the x/tools
+  testdata and new cases), shadow (sh, sh2), fieldalignment (fa, and 40 random structs of 12-60
+  fields in fa2), printf wrappers (pf1), the fixed analyzers (x/tools testdata for each, t1-t8):
+  all the same. `tools/fixtest.sh`: 6 cases pass (new: vetfix).
+- gosec with every rule: x/net 3,288 lines the same; x/crypto and x/tools differ only where
+  golangci-lint differs from run to run (below). gosec's own 165 taint samples, and each analyzer's
+  probe modules (G115/G602 over x/net, x/text, x/image, the standard library: 369, 194, 252, 1,143,
+  283 issues): the same.
+- Default linters plus unparam and bodyclose: x/net, x/crypto, x/tools text the same; JSON differs
+  only by staticcheck's suggested fixes, which vgolint doesn't emit.
+
+**Speed** (instructions retired, `/usr/bin/time -l`, `--no-cache`, cold golangci-lint cache):
+
+| | before (vgl-bcup + vgl-gosec) | now | golangci-lint |
+|---|---:|---:|---:|
+| x/net, gosec all rules | 7.45G | 9.00G | 28.7G |
+| x/net, govet all analyzers | 3.09G | 4.50G | 51.1G |
+| x/tools, gosec all rules | 9.79G | 12.0G | 48.1G |
+| x/tools, govet all analyzers | 3.93G | 5.94G | 56.9G |
+| x/net, default linters | 7.62G | 7.57G | 99.9G |
+
+The new cost is mostly building the SSA (gosec builds its own, with the initializer, so a run with
+gosec and bodyclose or nilness builds it twice).
+
+**Attack rounds:**
+1. inline: void callees, statements in every context, shadowed and reassigned parameters, labels,
+   defer and return. Found: no-result functions weren't inlined; a later strategy overwrote the
+   statement one; binding declarations held substituted parameters. Fixed.
+2. inline conversions: `*T`, `func`, `<-chan` and qualified result types. Found the missing
+   parens and go/printer's line break after `pkg.`. Fixed.
+3. nilness and unusedwrite on x/tools' testdata and new cases. Found a false positive on
+   `x.(fmt.Stringer)` with comma-ok (CoreType has no core type for an interface without terms).
+   Fixed.
+4. gosec analyzers on corpora and gosec's samples (one fork per group). Found the gossa crash on a
+   defined pointer type and errcheck's missing excludes. Fixed.
+5. govet fixes (a separate pass): found `vet_g6` dropping fixes, the object resolution gap,
+   stringintconv on type parameters, `/* */` doc comments before an added import, `--fix` failing on
+   an unparsable result. Fixed.
+6. printf wrappers as function literals (variables, fields, package variables, `:=` with several
+   values, a wrapper that reassigns its format, one that forgets `...`). Found that they weren't
+   followed (x/tools' own nilness.go). Fixed.
+7. govet `enable-all` on the three corpora: found fieldalignment's order for structs of 13 or more
+   fields (a stable sort where Go's is pdqsort). Fixed; 40 random structs then found nothing.
+
+**Upstream nondeterminism** (golangci-lint run several times; vgolint picks one answer): G602's,
+G124's and G123's issues kept in maps; the order of two gosec analyzers or two rules on one line,
+so which one uniq-by-line keeps; overlapping `#nosec` ranges (G104 at one line reported in 1 of 6
+runs).
+
+**Not done / not checked:**
+- fieldalignment's fix for a struct holding a nested struct whose fields have line comments (go/printer
+  scatters them; vgolint drops them): 1 issue of about 1,100 in the corpora.
+- Type aliases in gosec's type checks (vgolint resolves aliases; G119, G121, G123, G124 read the
+  syntax for the common cases); stringintconv names an alias's target.
+- staticcheck's suggested fixes; `GOSECGOVERSION`; taint with yaml sinks; call graphs over 32
+  callers (map order upstream).
+- The `--fix` warning for an unparsable result lists only the first parse error.

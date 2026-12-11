@@ -1,0 +1,190 @@
+# What gosec v2.29.0's net/http SSA analyzers share (G113, G119, G121, G124): collectAnalyzerFunctions,
+# the type tests on net/http's named types, the dependency checker, constants.
+
+import ast
+import tc
+import gossa
+import gs_ssautil
+from gossa import S, V_CONST, V_FUNC, V_PARAM, I_CALL, I_GO, I_DEFER, I_MAKECLOSURE, I_CHANGETYPE, I_MAKEIFACE, I_TYPEASSERT, I_UNOP, I_FIELDADDR, I_FIELD, I_INDEXADDR, I_INDEX, I_SLICE, I_EXTRACT, I_PHI
+
+const MAX_DEPTH = 20
+
+# SrcFuncs, then (breadth first) the functions they make closures of or call statically
+fn collect_functions(s: S, src: [Int]) -> [Int]:
+  var seen: {Int: Bool} = {}
+  var all: [Int] = []
+  for f in src:
+    if not (f in seen):
+      seen[f] = true
+      all.push(f)
+  var i = 0
+  while i < all.len:
+    let f = all[i]
+    i += 1
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        let k = s.vk[x]
+        var callee = -1
+        if k == I_MAKECLOSURE:
+          let fv = s.vops[x][0]
+          if fv >= 0 and s.vk[fv] == V_FUNC: callee = s.vi[fv]
+          if callee >= 0 and not (callee in seen):
+            seen[callee] = true
+            all.push(callee)
+        if k == I_CALL or k == I_GO or k == I_DEFER:
+          let c = gossa.static_callee(s, x)
+          if c >= 0 and not (c in seen):
+            seen[c] = true
+            all.push(c)
+  return all
+
+# a named type's object name and package path ("" when t isn't a named type)
+fn named_is(g: tc.Prog, t: Int, path: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  if o < 0 or g.oname[o] != name: return false
+  let pi = g.opkg[o]
+  return pi >= 0 and g.pk[pi].path == path
+
+fn is_ptr_to(g: tc.Prog, t: Int, path: Str, name: Str) -> Bool:
+  return t > 0 and g.tk[t] == tc.TY_PTR and named_is(g, g.ta[t], path, name)
+
+# T or *T
+fn is_or_ptr_to(g: tc.Prog, t: Int, path: Str, name: Str) -> Bool:
+  if t > 0 and g.tk[t] == tc.TY_PTR: return named_is(g, g.ta[t], path, name)
+  return named_is(g, t, path, name)
+
+fn is_request_ptr(g: tc.Prog, t: Int) -> Bool:
+  return is_ptr_to(g, t, "net/http", "Request")
+
+fn is_header(g: tc.Prog, t: Int) -> Bool:
+  return is_or_ptr_to(g, t, "net/http", "Header")
+
+# a function's receiver type as its Signature.Recv() gives it (0: none)
+fn recv_type(s: S, f: Int) -> Int:
+  return s.fns[f].recv_t
+
+# call.Call.Args: the arguments (a static method call's receiver first; an invoke's receiver is Value)
+fn call_args(s: S, c: Int) -> [Int]:
+  var out: [Int] = []
+  let ops = s.vops[c]
+  for i in 1..ops.len: out.push(ops[i])
+  return out
+
+fn string_const(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
+  if v < 0 or s.vk[v] != V_CONST: return ""
+  let c = gossa.const_of(s, v)
+  if c.k == 3: return c.s + ""
+  return ""
+
+# (value, ok): a bool constant (a zero constant of a boolean type is false)
+fn bool_const(var g: tc.Prog, fs: Fs, s: S, v: Int, var ok: Bool) -> Bool:
+  ok = false
+  if v < 0 or s.vk[v] != V_CONST: return false
+  let c = gossa.const_of(s, v)
+  if c.k == 4:
+    ok = true
+    return c.i != 0
+  if c.k == 0:
+    let u = tc.under(&g, fs, s.vt[v])
+    if u == tc.B_BOOL or u == tc.B_UBOOL:
+      ok = true
+      return false
+  return false
+
+# (value, ok): an int constant
+fn int_const(var g: tc.Prog, fs: Fs, s: S, v: Int, var ok: Bool) -> Int:
+  ok = false
+  if v < 0 or s.vk[v] != V_CONST: return 0
+  let c = gossa.const_of(s, v)
+  if c.k == 1 and not c.big:
+    ok = true
+    return c.i
+  if c.k == 0:
+    let u = tc.under(&g, fs, s.vt[v])
+    if (u >= tc.B_INT and u <= tc.B_UINTPTR) or u == tc.B_UINT_ or u == tc.B_URUNE:
+      ok = true
+      return 0
+  return 0
+
+# dependencyChecker.dependsOnDepth (one checker per question, as valueDependsOn makes)
+type Dep:
+  memo: {Str: Bool} = {}
+  visiting: {Str: Bool} = {}
+
+fn depends_on(s: S, value: Int, target: Int) -> Bool:
+  var d = Dep()
+  return dep(s, &d, value, target, 0)
+
+fn dep(s: S, var d: Dep, value: Int, target: Int, depth: Int) -> Bool:
+  if value < 0 or target < 0 or depth > MAX_DEPTH: return false
+  if value == target: return true
+  let key = "{value},{target}"
+  if key in d.memo: return d.memo[key]
+  if key in d.visiting: return false
+  d.visiting[key] = true
+  var result = false
+  let k = s.vk[value]
+  let ops = s.vops[value]
+  if k == I_CHANGETYPE or k == I_MAKEIFACE or k == I_TYPEASSERT or k == I_UNOP or k == I_FIELDADDR or k == I_FIELD or k == I_EXTRACT:
+    result = dep(s, &d, ops[0], target, depth + 1)
+  elif k == I_INDEXADDR or k == I_INDEX:
+    result = dep(s, &d, ops[0], target, depth + 1) or dep(s, &d, ops[1], target, depth + 1)
+  elif k == I_SLICE:
+    for i in 0..4:
+      if i < ops.len and ops[i] >= 0 and dep(s, &d, ops[i], target, depth + 1):
+        result = true
+        break
+  elif k == I_PHI:
+    for e in ops:
+      if dep(s, &d, e, target, depth + 1):
+        result = true
+        break
+  elif k == I_CALL:
+    for e in ops:
+      if dep(s, &d, e, target, depth + 1):
+        result = true
+        break
+  d.visiting.remove(key)
+  d.memo[key] = result
+  return result
+
+# Whether a parameter's declared type names an alias (go/types keeps aliases in the signature, so
+# gosec's type tests, which don't unalias, fail on *R with "type R = http.Request"; tc resolves them).
+fn param_has_alias(g: tc.Prog, s: S, p: Int) -> Bool:
+  if s.vk[p] != V_PARAM: return false
+  let o = s.vi[p]
+  if o < 0: return false
+  let f = s.vfn[p]
+  if f < 0: return false
+  let node = s.fns[f].node
+  let pi = s.pi
+  if node <= 0: return false
+  let t = g.pk[pi].t
+  var lists: [Int] = []
+  if t.k[node] == ast.N_FUNCDECL:
+    if t.a[node] >= 0: lists.push(t.a[node])
+    lists.push(t.b[t.c[node]])
+  elif t.k[node] == ast.N_FUNCLIT: lists.push(t.b[t.a[node]])
+  else: return false
+  for l in lists:
+    for fld in gossa.its(g, pi, l):
+      for id in gossa.its(g, pi, t.a[fld]):
+        if gossa.obj(g, pi, id) == o: return has_alias(g, pi, t.b[fld], 0)
+  return false
+
+fn has_alias(g: tc.Prog, pi: Int, n: Int, depth: Int) -> Bool:
+  if n <= 0 or depth > 20: return false
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_IDENT or k == ast.N_SELECTOR:
+    let id = t.b[n] if k == ast.N_SELECTOR else n
+    let o = gossa.obj(g, pi, id)
+    if o < 0 or g.ok[o] != tc.O_TYPE: return false
+    let opk = g.opkg[o]
+    let d = g.odecl[o]
+    if opk < 0 or d < 0: return false
+    return g.pk[opk].t.k[d] == ast.N_TYPESPEC and g.pk[opk].t.f[d] == 1
+  if k == ast.N_STAR or k == ast.N_PAREN: return has_alias(g, pi, t.a[n], depth + 1)
+  if k == ast.N_ARRAYTYPE: return has_alias(g, pi, t.b[n], depth + 1)
+  return false

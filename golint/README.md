@@ -517,7 +517,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 
 | linter | configs enabling it | vgolint |
 |---|---:|---|
-| govet | 216 | golangci-lint 2.14.0's default analyzers (`loopclosure` fires only before Go 1.22); not the non-default atomicalign, deepequalerrors, fieldalignment, findcall, httpmux, inline, nilness, reflectvaluecompare, shadow, sortslice, unusedwrite; `enable/disable/enable-all/disable-all` |
+| govet | 216 | all of golangci-lint 2.14.0's analyzers: the defaults (inline among them; `loopclosure` fires only before Go 1.22) and the non-default atomicalign, deepequalerrors, fieldalignment, findcall, httpmux, nilness and unusedwrite (on the SSA), reflectvaluecompare, shadow, sortslice; `enable/disable/enable-all/disable-all`, `settings` (shadow's strict, findcall's name, inline's allow_binding_decl); their suggested fixes |
 | ineffassign | 210 | yes |
 | staticcheck | 206 | all 161 of v0.8.1's checks, as staticcheck v0.8.1 has them; `checks` (globs, `-X`, golangci-lint's defaults), `dot-import-whitelist`, `initialisms` |
 | unused | 196 | yes |
@@ -527,12 +527,12 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | unconvert | 132 | yes (fast-math) |
 | revive | 115 | its 23 default rules with their arguments (golangci-lint 2.14.0's revive v1.17.0); not the other 82 |
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
-| bodyclose | 94 | not yet |
+| bodyclose | 94 | yes (check-consumption), on an SSA port of x/tools v0.50.0's go/ssa; a `//bodyclose:handled` directive is read only on the linted package's functions |
 | gocritic | 90 | 106 of go-critic v0.15.0's 108 checkers (the 34 default ones and 72 more), settings (checks, tags, enable-all/disable-all, per-checker params, golangci-lint's warnings and errors), `//nolint:gocritic`, `--fix`; not badRegexp, regexpSimplify, or ruleguard with a rules file |
-| gosec | 86 | not yet |
+| gosec | 86 | its AST rules G101-G601 (gosec v2.29.0, all 39), `#nosec`/`//gosec:disable` as golangci-lint configures them, `includes`, `excludes`, `severity`, `confidence`, `config` (G101, G104, G111, G117, the G30x modes, `global`); and its 22 SSA analyzers (G113, G115, G118-G124, G407, G408, G602, G701-G710: the range and taint engines on the SSA, built as gosec builds it) |
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
-| unparam | 77 | not yet |
+| unparam | 77 | yes (check-exported), on the same SSA; see Not done for its nondeterminism |
 | gofumpt | 74 | not yet |
 | copyloopvar | 68 | yes (check-alias; off below Go 1.22) |
 | nakedret | 66 | yes (max-func-lines) |
@@ -576,8 +576,18 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   error on stderr and exit code 3; bolt, gopher-lua and synth differ by SA4006/SA4009/SA5011/SA4017,
   testify and websocket by which errcheck issues the 50-per-linter limit keeps; the rest differ only by the unimplemented SSA checks,
   by which issues the limits keep where golangci-lint's own order isn't stable (above), and on
-  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which doesn't run
-  gosec, leaves alone.
+  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which didn't run
+  gosec when this was measured, left alone (not measured again since gosec's AST rules came).
+- bodyclose and unparam (2026-12-11), against golangci-lint 2.14.0, text, JSON, stderr and exit
+  code: 42 modules (30 http-heavy ones and Go's standard library copied as modules, 12 more from the
+  module cache), with no config and with `check-consumption` and `check-exported` on: bodyclose
+  306 of 306 issues by default, 345 of 345 with check-consumption; unparam 52 of 52 and 239 of 239,
+  none extra. The standard library's default run is left out: golangci-lint reports a typecheck
+  error there, from a different package from run to run. Ten hand-made modules of edge cases
+  (124 unparam and 41 bodyclose issues with the settings on): the same, but for unparam's own
+  nondeterminism (Not done).
+  vgolint's SSA itself, against x/tools v0.50.0's `ssadump` on the 30 modules: 20,683 functions the
+  same, 295 different, none of which changes an issue.
 - 16 command-line scenarios (subfolders, path prefix/abs, stats, json/checkstyle/sarif with
   severities, exit code, enable-only, groups, limits, `linters`, tests off, tab) and the diff modes
   (`--new`, `--new-from-rev`, `--whole-files`) against golangci-lint: identical but json's
@@ -625,10 +635,28 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules; gosec, bodyclose, unparam and the rest of the long tail.
+- revive's 82 non-default rules and the rest of the long tail.
+- unparam: where golangci-lint itself varies from run to run, vgolint picks one answer. Two issues
+  at one position (a result that is "always X" and "never used") come out of unparam's unstable
+  sort in either order, so uniq-by-line keeps either; vgolint keeps "always X". A file in the
+  folder that doesn't parse is skipped silently where unparam prints the parse error.
+- gosec: rules that depend on the Go version take it from go.mod; gosec's `GOSECGOVERSION`
+  variable isn't read. Where gosec keeps issues or `#nosec` ranges in a map (G602, G124, G123, the
+  order between two analyzers or two rules on one line, overlapping `#nosec` ranges), golangci-lint
+  picks a different issue of a line from run to run; vgolint picks one. Type aliases: go/types
+  keeps them and gosec's type checks don't see through them; vgolint's checker resolves them, so
+  G119, G121, G123 and G124 read the syntax for the common cases (a parameter or allocation
+  written with the alias), not for an alias reached only through other values.
+- govet: `loopclosure` before Go 1.22. inline's conversion of a call's result to a qualified type
+  (`hash.Hash(x)`) breaks the line after the dot the way go/printer does with positions from the
+  callee's compacted file read in the caller's file set; which file golangci-lint's file set
+  starts with can change that (seen once, with several golangci-lint runs at once), vgolint
+  always breaks. stringintconv names an alias's target where go/types names the alias.
+  fieldalignment's fix for a struct with a nested struct whose fields carry line comments: go/printer
+  prints those comments in odd places (the node is printed with positions from another file set)
+  and vgolint drops them (1 of about 1,100 fieldalignment issues in x/net, x/crypto and x/tools).
 - gocritic's badRegexp and regexpSimplify (they need quasilyte/regex's parser), and ruleguard with a
   rules file (the ruleguard engine); enabling them gives the skipped-linter warning.
-- govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
 - Full suggested-fix coverage. Some native fixes combine upstream edits into one replacement.

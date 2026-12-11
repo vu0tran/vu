@@ -1,0 +1,136 @@
+# noctx (github.com/sonatard/noctx v0.5.1) over the package's SSA: static calls (call, go, defer)
+# of the functions and methods that have a context-taking replacement, when the package imports
+# their package directly (analysisutil.ObjectOf looks them up among pass.Pkg.Imports()).
+
+import tc
+import pkg
+import gossa
+import t2
+from gossa import S, V_FUNC, I_CALL, I_GO, I_DEFER, I_MAKECLOSURE
+
+fn msgs() -> {Str: Str}:
+  let a = "must not be called. use net/http.NewRequestWithContext and (*net/http.Client).Do(*http.Request)"
+  let b = "must not be called. use (*net/http.Client).Do(*http.Request)"
+  return {
+    "net.Listen": "must not be called. use (*net.ListenConfig).Listen",
+    "net.ListenPacket": "must not be called. use (*net.ListenConfig).ListenPacket",
+    "net.Dial": "must not be called. use (*net.Dialer).DialContext",
+    "net.DialTimeout": "must not be called. use (*net.Dialer).DialContext with (*net.Dialer).Timeout",
+    "net.LookupCNAME": "must not be called. use (*net.Resolver).LookupCNAME with a context",
+    "net.LookupHost": "must not be called. use (*net.Resolver).LookupHost with a context",
+    "net.LookupIP": "must not be called. use (*net.Resolver).LookupIPAddr with a context",
+    "net.LookupPort": "must not be called. use (*net.Resolver).LookupPort with a context",
+    "net.LookupSRV": "must not be called. use (*net.Resolver).LookupSRV with a context",
+    "net.LookupMX": "must not be called. use (*net.Resolver).LookupMX with a context",
+    "net.LookupNS": "must not be called. use (*net.Resolver).LookupNS with a context",
+    "net.LookupTXT": "must not be called. use (*net.Resolver).LookupTXT with a context",
+    "net.LookupAddr": "must not be called. use (*net.Resolver).LookupAddr with a context",
+    "net/http.Get": a,
+    "net/http.Head": a,
+    "net/http.Post": a,
+    "net/http.PostForm": a,
+    "(*net/http.Client).Get": b,
+    "(*net/http.Client).Head": b,
+    "(*net/http.Client).Post": b,
+    "(*net/http.Client).PostForm": b,
+    "net/http.NewRequest": "must not be called. use net/http.NewRequestWithContext",
+    "net/http/httptest.NewRequest": "must not be called. use net/http/httptest.NewRequestWithContext",
+    "(*database/sql.DB).Begin": "must not be called. use (*database/sql.DB).BeginTx",
+    "(*database/sql.DB).Exec": "must not be called. use (*database/sql.DB).ExecContext",
+    "(*database/sql.DB).Ping": "must not be called. use (*database/sql.DB).PingContext",
+    "(*database/sql.DB).Prepare": "must not be called. use (*database/sql.DB).PrepareContext",
+    "(*database/sql.DB).Query": "must not be called. use (*database/sql.DB).QueryContext",
+    "(*database/sql.DB).QueryRow": "must not be called. use (*database/sql.DB).QueryRowContext",
+    "(*database/sql.Tx).Exec": "must not be called. use (*database/sql.Tx).ExecContext",
+    "(*database/sql.Tx).Prepare": "must not be called. use (*database/sql.Tx).PrepareContext",
+    "(*database/sql.Tx).Query": "must not be called. use (*database/sql.Tx).QueryContext",
+    "(*database/sql.Tx).QueryRow": "must not be called. use (*database/sql.Tx).QueryRowContext",
+    "(*database/sql.Tx).Stmt": "must not be called. use (*database/sql.Tx).StmtContext",
+    "(*database/sql.Stmt).Exec": "must not be called. use (*database/sql.Conn).ExecContext",
+    "(*database/sql.Stmt).Query": "must not be called. use (*database/sql.Conn).QueryContext",
+    "(*database/sql.Stmt).QueryRow": "must not be called. use (*database/sql.Conn).QueryRowContext",
+    "os/exec.Command": "must not be called. use os/exec.CommandContext",
+    "crypto/tls.Dial": "must not be called. use (*crypto/tls.Dialer).DialContext",
+    "crypto/tls.DialWithDialer": "must not be called. use (*crypto/tls.Dialer).DialContext with NetDialer",
+    "(*crypto/tls.Conn).Handshake": "must not be called. use (*crypto/tls.Conn).HandshakeContext",
+  }
+
+# the package path a table key's function belongs to
+fn key_pkg(key: Str) -> Str:
+  var k = key
+  if k.startswith("(*"): k = k[2..k.len]
+  let d = k.rfind(".")
+  var p = k[0..d]
+  if key.startswith("(*"):
+    let e = p.rfind(".")
+    p = p[0..e]
+  return p
+
+# the package's direct imports (paths)
+fn imports(g: tc.Prog, pi: Int) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  for fi in 0..g.pk[pi].imps.len:
+    for imp in g.pk[pi].imps[fi]:
+      let lit = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[imp]]]
+      out[tc.unquote(lit)] = true
+  return out
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var out: [pkg.Issue]):
+  let pi = s.pi
+  let imps = imports(g, pi)
+  let own = g.pk[pi].name + ""
+  let table = msgs()
+  var any = false
+  # (analysisutil.ObjectOf: a name of a package not imported is looked up in the package itself when
+  # the package's name is that path; FullName is then this package's, which has no message)
+  var own_objs: {Int: Bool} = {}
+  for key in table:
+    let kp = key_pkg(key)
+    if kp in imps: any = true
+    elif kp == own and not key.startswith("("):
+      let o = tc.scope_get(&g, fs, pi, key[kp.len + 1..key.len])
+      if o >= 0 and g.ok[o] == tc.O_FUNC:
+        own_objs[o] = true
+        any = true
+  if not any: return
+  var names: {Int: Str} = {}
+  for f in t2.src_funcs(g, s):
+    for b in s.fns[f].blocks:
+      for ins in s.bins[b]:
+        let kd = s.vk[ins]
+        if kd != I_CALL and kd != I_GO and kd != I_DEFER: continue
+        let cf = static_callee(s, ins)
+        if cf < 0: continue
+        let o = s.fns[cf].obj
+        if o < 0: continue
+        if not (o in names): names[o] = full_name(&g, fs, pi, o)
+        let fname = names[o]
+        if o in own_objs:
+          out.push(pkg.Issue(s.fns[f].file, s.vpos[ins], "noctx", fname + " " + table.get(fname, ""), out.len))
+          continue
+        if not (fname in table): continue
+        if not (key_pkg(fname) in imps): continue
+        out.push(pkg.Issue(s.fns[f].file, s.vpos[ins], "noctx", fname + " " + table[fname], out.len))
+
+fn static_callee(s: S, c: Int) -> Int:
+  if s.vi[c] >= 0: return -1
+  let v = s.vops[c][0]
+  if v < 0: return -1
+  if s.vk[v] == V_FUNC: return s.vi[v]
+  if s.vk[v] == I_MAKECLOSURE:
+    let f = s.vops[v][0]
+    if f >= 0 and s.vk[f] == V_FUNC: return s.vi[f]
+  return -1
+
+# types.Func.FullName: path.Name, or (*path.T).Name / (path.T).Name for a method
+fn full_name(var g: tc.Prog, fs: Fs, pi: Int, o: Int) -> Str:
+  let path = t2.pkg_path(g, g.opkg[o])
+  if not gossa.is_method_obj(g, o): return path + "." + g.oname[o]
+  var rt = gossa.method_recv_type(&g, fs, o)
+  var star = ""
+  if rt > 0 and g.tk[rt] == tc.TY_PTR:
+    star = "*"
+    rt = g.ta[rt]
+  var tn = "?"
+  if rt > 0 and g.tk[rt] == tc.TY_NAMED: tn = g.oname[g.ta[rt]] + ""
+  return "(" + star + path + "." + tn + ")." + g.oname[o]

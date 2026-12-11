@@ -1,0 +1,69 @@
+# gosec v2.29.0's G121 (analyzers/cors_bypass_pattern.go): http.CrossOriginProtection's
+# AddInsecureBypassPattern with an overbroad pattern, or one derived from a request.
+
+import tc
+import gossa
+import gs_ssautil
+import gs_httputil
+from gossa import S, V_CONST, I_CALL, I_GO, I_DEFER, I_CHANGETYPE, I_MAKEIFACE, I_TYPEASSERT, I_PHI
+from gs_core import HIGH, MEDIUM
+
+# extractStringValue: (value, ok)
+fn string_value(var g: tc.Prog, fs: Fs, s: S, v: Int, depth: Int, var ok: Bool) -> Str:
+  ok = false
+  if v < 0 or depth > gs_httputil.MAX_DEPTH: return ""
+  let cv = gs_httputil.string_const(&g, fs, s, v)
+  if cv != "":
+    ok = true
+    return cv
+  let k = s.vk[v]
+  if k == I_CHANGETYPE or k == I_MAKEIFACE or k == I_TYPEASSERT: return string_value(&g, fs, s, s.vops[v][0], depth + 1, &ok)
+  if k == I_PHI:
+    let es = s.vops[v]
+    if es.len == 0: return ""
+    var cand = ""
+    for e in es:
+      var eok = false
+      let val = string_value(&g, fs, s, e, depth + 1, &eok)
+      if not eok: return ""
+      if cand == "":
+        cand = val
+        continue
+      if cand != val: return ""
+    ok = true
+    return cand
+  return ""
+
+fn overbroad(p: Str) -> Bool:
+  let n = p.strip()
+  return n == "" or n == "/" or n == "*" or n == "/*" or n == "/**" or n == ".*" or n == "/.*"
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var seen: {Int: Bool} = {}
+  for f in gs_httputil.collect_functions(s, c.funcs):
+    var req = -1
+    for p in s.fns[f].params:
+      if gs_httputil.is_request_ptr(g, s.vt[p]) and not gs_httputil.param_has_alias(g, s, p):
+        req = p
+        break
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        let k = s.vk[x]
+        if k != I_CALL and k != I_GO and k != I_DEFER: continue
+        let callee = gossa.static_callee(s, x)
+        if callee < 0 or s.fns[callee].name != "AddInsecureBypassPattern": continue
+        let rt = gs_httputil.recv_type(s, callee)
+        if rt <= 0 or not gs_httputil.is_or_ptr_to(g, rt, "net/http", "CrossOriginProtection"): continue
+        let args = gs_httputil.call_args(s, x)
+        if args.len < 2: continue
+        let pos = s.vpos[x]
+        var ok = false
+        let pat = string_value(&g, fs, s, args[1], 0, &ok)
+        if ok:
+          if overbroad(pat) and pos >= 0 and not (pos in seen):
+            seen[pos] = true
+            gs_ssautil.report(&c, s, f, pos, "G121", "Overbroad AddInsecureBypassPattern disables cross-origin protections for too many paths", HIGH, HIGH)
+          continue
+        if req >= 0 and gs_httputil.depends_on(s, args[1], req) and pos >= 0 and not (pos in seen):
+          seen[pos] = true
+          gs_ssautil.report(&c, s, f, pos, "G121", "AddInsecureBypassPattern argument derived from request data can allow bypass of cross-origin protections", HIGH, MEDIUM)

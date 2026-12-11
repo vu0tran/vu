@@ -1,0 +1,134 @@
+# gosec v2.29.0's G124 (analyzers/insecure_cookie.go): an http.Cookie whose stores never set Secure,
+# HttpOnly and SameSite (Lax or Strict) to safe constants.
+
+import ast
+import tc
+import vet
+import gossa
+import gs_ssautil
+import gs_httputil
+from gossa import S, I_STORE, I_FIELDADDR, I_ALLOC
+from gs_core import MEDIUM, HIGH
+
+type Ck:
+  pos: Int
+  fnid: Int
+  sec_set: Bool = false
+  ho_set: Bool = false
+  ss_set: Bool = false
+  sec: Bool = false
+  ho: Bool = false
+  ss: Bool = false
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var cookies: {Int: Ck} = {}
+  var order: [Int] = []
+  for f in gs_httputil.collect_functions(s, c.funcs):
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_STORE: continue
+        let a = s.vops[x][0]
+        if a < 0 or s.vk[a] != I_FIELDADDR: continue
+        let root = s.vops[a][0]
+        let rt = s.vt[root]
+        if not gs_httputil.is_ptr_to(g, rt, "net/http", "Cookie"): continue
+        if gs_httputil.param_has_alias(g, s, root): continue
+        if s.vk[root] == I_ALLOC and alloc_alias(g, s, f, root): continue
+        let st = tc.under(&g, fs, g.ta[rt])
+        if st <= 0 or g.tk[st] != tc.TY_STRUCT: continue
+        let fl = tc.tlist(g, st)
+        if s.vi[a] >= fl.len: continue
+        let name = g.oname[fl[s.vi[a]]]
+        if not (root in cookies):
+          cookies[root] = Ck(s.vpos[root], f)
+          order.push(root)
+        let val = s.vops[x][1]
+        if name == "Secure":
+          cookies[root].sec_set = true
+          var ok = false
+          let bv = gs_httputil.bool_const(&g, fs, s, val, &ok)
+          if ok: cookies[root].sec = bv
+        elif name == "HttpOnly":
+          cookies[root].ho_set = true
+          var ok = false
+          let bv = gs_httputil.bool_const(&g, fs, s, val, &ok)
+          if ok: cookies[root].ho = bv
+        elif name == "SameSite":
+          cookies[root].ss_set = true
+          var ok = false
+          let iv = gs_httputil.int_const(&g, fs, s, val, &ok)
+          if ok and (iv == 2 or iv == 3): cookies[root].ss = true
+  var seen: {Int: Bool} = {}
+  for r in order:
+    let ck = cookies[r]
+    if ck.pos < 0: continue
+    if (ck.sec_set and ck.sec) and (ck.ho_set and ck.ho) and (ck.ss_set and ck.ss): continue
+    if ck.pos in seen: continue
+    seen[ck.pos] = true
+    gs_ssautil.report(&c, s, ck.fnid, ck.pos, "G124", "http.Cookie missing or has insecure Secure, HttpOnly, or SameSite attribute", MEDIUM, HIGH)
+
+# Whether the cookie an Alloc makes has a type written with an alias ("&C{}", "new(C)", "var d C"
+# with "type C = http.Cookie"): go/ssa's Alloc then has type *C, which gosec's test (no Unalias)
+# doesn't take for *http.Cookie.
+fn alloc_alias(g: tc.Prog, s: S, f: Int, a: Int) -> Bool:
+  let node = s.fns[f].node
+  if node <= 0: return false
+  let pi = s.pi
+  let t = g.pk[pi].t
+  let pos = s.vpos[a]
+  if pos < 0: return false
+  let src = s.srcs[s.fns[f].file]
+  let com = s.vs[a]
+  var outer = -1
+  for n in vet.preorder(t, [node]):
+    let k = t.k[n]
+    if com == "complit" and k == ast.N_COMPOSITE:
+      if pos < t.pos[n] or pos >= t.end[n]: continue
+      let te = t.a[n]
+      if te <= 0:
+        # (an elided type: the enclosing literal's element type)
+        if pos == t.pos[n]: return outer > 0 and alias_in(g, pi, outer, 0)
+        continue
+      outer = te
+      if t.end[te] <= pos and src[t.end[te]..pos].strip() == "": return gs_httputil.has_alias(g, pi, te, 0)
+    elif com == "new" and k == ast.N_CALL:
+      let fun = t.a[n]
+      if t.k[fun] != ast.N_IDENT or gossa.nm(g, pi, fun) != "new": continue
+      let args = gossa.its(g, pi, t.b[n])
+      if args.len == 1 and t.end[fun] <= pos and pos < t.pos[args[0]] and src[t.end[fun]..pos].strip() == "": return gs_httputil.has_alias(g, pi, args[0], 0)
+    elif k == ast.N_VALUESPEC:
+      let ids = gossa.its(g, pi, t.a[n])
+      for i in 0..ids.len:
+        if t.pos[ids[i]] != pos: continue
+        if t.b[n] > 0: return gs_httputil.has_alias(g, pi, t.b[n], 0)
+        if t.c[n] >= 0:
+          let vs = gossa.its(g, pi, t.c[n])
+          if i < vs.len: return expr_alias(g, pi, vs[i])
+        return false
+    elif k == ast.N_ASSIGN:
+      let ids = gossa.its(g, pi, t.a[n])
+      for i in 0..ids.len:
+        if t.k[ids[i]] != ast.N_IDENT or t.pos[ids[i]] != pos: continue
+        let vs = gossa.its(g, pi, t.b[n])
+        if i < vs.len and vs.len == ids.len: return expr_alias(g, pi, vs[i])
+        return false
+  return false
+
+# an expression's type is an alias: a composite literal or conversion written with one
+fn expr_alias(g: tc.Prog, pi: Int, e0: Int) -> Bool:
+  var e = e0
+  let t = g.pk[pi].t
+  while e > 0 and t.k[e] == ast.N_PAREN: e = t.a[e]
+  if e <= 0: return false
+  if t.k[e] == ast.N_COMPOSITE: return gs_httputil.has_alias(g, pi, t.a[e], 0)
+  return false
+
+# an alias anywhere in a type expression (an elided literal's type is the enclosing type's element)
+fn alias_in(g: tc.Prog, pi: Int, n: Int, depth: Int) -> Bool:
+  if n <= 0 or depth > 20: return false
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_IDENT or k == ast.N_SELECTOR: return gs_httputil.has_alias(g, pi, n, 0)
+  if k == ast.N_STAR or k == ast.N_PAREN: return alias_in(g, pi, t.a[n], depth + 1)
+  if k == ast.N_ARRAYTYPE or k == ast.N_MAPTYPE: return alias_in(g, pi, t.b[n], depth + 1)
+  return false
