@@ -389,7 +389,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
     var cand: [pkg.Issue] = []
     var ckey: [Int] = []
     for i in idx:
-      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].dofs, issues[i].col0))
+      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].nocol, issues[i].dofs, issues[i].col0))
       ckey.push(issues[i].rank * 1000000 + i)
     var cexp: [Str] = []
     for q in 0..cand.len: cexp.push("")
@@ -402,8 +402,8 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
     var source_hash = ""
     for ci in 0..cand.len:
       let is = cand[ci]
-      let line = pkg.line_of(p.lines[f], is.pos)
-      let src = line_text(p, f, line)
+      let line = 0 if is.nocol == 2 else pkg.line_of(p.lines[f], is.pos)
+      let src = line_text(p, f, line if line > 0 else 1)
       # exclusion rules
       var excluded = false
       for k in 0..c.rules.len:
@@ -443,7 +443,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
             break
       if skip: continue
       if diff and not in_diff(ch, path, line): continue
-      let col = 0 if is.col0 else pkg.col_of(p.lines[f], is.pos)
+      let col = 0 if is.nocol > 0 or is.col0 else pkg.col_of(p.lines[f], is.pos)
       # (the linter's own severity, unless the severity rules or default replace it; @linter keeps it)
       var sev = is.lsev + ""
       if c.sev_default.len > 0 or c.sev_rules.len > 0:
@@ -464,7 +464,8 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
       if is.endp >= 0:
         lto = pkg.line_of(p.lines[f], is.endp)
         if lto < line: lto = line
-        for ln in line + 1..lto + 1: srcs = srcs + "\n" + line_text(p, f, ln)
+        if line > 0:
+          for ln in line + 1..lto + 1: srcs = srcs + "\n" + line_text(p, f, ln)
       elif is.endp == -2:
         # (a range ending on line 0, before it starts: golangci-lint shows no source lines)
         lto = -1

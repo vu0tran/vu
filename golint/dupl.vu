@@ -1,0 +1,785 @@
+# dupl (golangci/dupl at c99c5cf5c202, as golangci-lint 2.14.0 runs it): the package's files as one
+# stream of go/ast node kinds (dupl's own numbering, imports left out), a suffix tree over it (the
+# same Ukkonen construction, so matches come out in the same order), the matches cut into complete
+# syntax units, grouped by the SHA-1 of their kinds, and each group's clones paired in a ring.
+
+import ast
+import pkg
+import tc
+import cfg
+import scan
+import goimports
+import tail_core
+from tail_core import L
+
+const D_BAD = 0
+const D_FILE = 1
+const D_ARRAY = 2
+const D_ASSIGN = 3
+const D_BASICLIT = 4
+const D_BINARY = 5
+const D_BLOCK = 6
+const D_BRANCH = 7
+const D_CALL = 8
+const D_CASE = 9
+const D_CHAN = 10
+const D_COMM = 11
+const D_COMPOSITE = 12
+const D_DECLSTMT = 13
+const D_DEFER = 14
+const D_ELLIPSIS = 15
+const D_EMPTY = 16
+const D_EXPRSTMT = 17
+const D_FIELD = 18
+const D_FIELDLIST = 19
+const D_FOR = 20
+const D_FUNCDECL = 21
+const D_FUNCLIT = 22
+const D_FUNCTYPE = 23
+const D_GENDECL = 24
+const D_GO = 25
+const D_IDENT = 26
+const D_IF = 27
+const D_INCDEC = 28
+const D_INDEX = 29
+const D_INDEXLIST = 30
+const D_IFACE = 31
+const D_KEYVALUE = 32
+const D_LABELED = 33
+const D_MAP = 34
+const D_PAREN = 35
+const D_RANGE = 36
+const D_RETURN = 37
+const D_SELECT = 38
+const D_SELECTOR = 39
+const D_SEND = 40
+const D_SLICE = 41
+const D_STAR = 42
+const D_STRUCT = 43
+const D_SWITCH = 44
+const D_TYPEASSERT = 45
+const D_TYPESPEC = 46
+const D_TYPESWITCH = 47
+const D_UNARY = 48
+const D_VALUESPEC = 49
+
+const MAX_CHILDREN = 10000
+const INF = 2147483647
+
+# The serialized nodes: kind, file, offsets, and how many nodes follow inside it
+type DS:
+  typ: [Int]
+  file: [Int]
+  pos: [Int]
+  end: [Int]
+  owns: [Int]
+
+fn is_space(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\n' or b == '\r'
+
+# The offset of the first ch at or after i, past spaces and comments
+fn next_tok(src: Str, i0: Int, ch: Byte) -> Int:
+  var i = i0
+  while i < src.len:
+    let b = src[i]
+    if b == ch: return i
+    if is_space(b) or b == ';':
+      i += 1
+      continue
+    if b == '/' and i + 1 < src.len and src[i + 1] == '/':
+      while i < src.len and src[i] != '\n': i += 1
+      continue
+    if b == '/' and i + 1 < src.len and src[i + 1] == '*':
+      let e = src.find("*/", i + 2)
+      if e < 0: return -1
+      i = e + 2
+      continue
+    i += 1
+  return -1
+
+type Ser:
+  d: DS
+  fi: Int
+
+fn push(var s: Ser, typ: Int, pos: Int, end: Int) -> Int:
+  s.d.typ.push(typ)
+  s.d.file.push(s.fi)
+  s.d.pos.push(pos)
+  s.d.end.push(end)
+  s.d.owns.push(0)
+  return s.d.typ.len - 1
+
+# A child to serialize: a node (kind 0), a list as a go/ast FieldList (1), or a list as the BlockStmt
+# of a switch or select (2)
+type Kid:
+  k: Int
+  n: Int
+
+fn kid(n: Int) -> Kid:
+  return Kid(0, n)
+
+fn opt(var ks: [Kid], n: Int):
+  if n > 0: ks.push(Kid(0, n))
+
+fn each(var ks: [Kid], t: ast.Ast, l: Int):
+  if l <= 0: return
+  for x in ast.items(t, l): ks.push(Kid(0, x))
+
+fn fl(var ks: [Kid], l: Int):
+  if l > 0: ks.push(Kid(1, l))
+
+# go/ast's End of node n where it differs from the parser's
+fn end_of(t: ast.Ast, src: Str, n: Int) -> Int:
+  let k = t.k[n]
+  if k == ast.N_EMPTY:
+    if t.pos[n] < src.len and src[t.pos[n]] == ';': return t.pos[n] + 1
+    return t.pos[n]
+  if k == ast.N_CASE or k == ast.N_COMM:
+    let body = t.b[n]
+    let c = ast.count(t, body) if body > 0 else 0
+    if c > 0: return end_of(t, src, ast.item(t, body, c - 1))
+    var from = t.pos[n]
+    if t.a[n] > 0:
+      if k == ast.N_CASE and ast.count(t, t.a[n]) > 0: from = t.end[t.a[n]]
+      elif k == ast.N_COMM: from = t.end[t.a[n]]
+    let ci = next_colon(src, from, k == ast.N_CASE and t.a[n] > 0)
+    if ci >= 0: return ci + 1
+  if k == ast.N_FILE:
+    let ds = ast.items(t, t.c[n])
+    if ds.len > 0: return end_of(t, src, ds[ds.len - 1])
+    return t.end[t.a[n]]
+  if k == ast.N_LABELED: return end_of(t, src, t.b[n])
+  if k == ast.N_IF:
+    if t.d[n] > 0: return end_of(t, src, t.d[n])
+    return t.end[t.c[n]]
+  return t.end[n]
+
+fn next_colon(src: Str, from: Int, after_list: Bool) -> Int:
+  var i = from
+  if not after_list:
+    # past the keyword
+    while i < src.len and src[i] >= 'a' and src[i] <= 'z': i += 1
+  return next_tok(src, i, ':')
+
+fn ser(var s: Ser, t: ast.Ast, src: Str, n: Int) -> Int:
+  let k = t.k[n]
+  var ks: [Kid] = []
+  var typ = D_BAD
+  var pos = t.pos[n]
+  if k == ast.N_ARRAYTYPE:
+    typ = D_ARRAY
+    opt(&ks, t.a[n])
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_ASSIGN:
+    typ = D_ASSIGN
+    each(&ks, t, t.b[n])
+    each(&ks, t, t.a[n])
+  elif k == ast.N_BASICLIT: typ = D_BASICLIT
+  elif k == ast.N_BINARY:
+    typ = D_BINARY
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_BLOCK:
+    typ = D_BLOCK
+    each(&ks, t, t.a[n])
+  elif k == ast.N_BRANCH:
+    typ = D_BRANCH
+    opt(&ks, t.a[n])
+  elif k == ast.N_CALL:
+    typ = D_CALL
+    ks.push(kid(t.a[n]))
+    each(&ks, t, t.b[n])
+  elif k == ast.N_CASE:
+    typ = D_CASE
+    each(&ks, t, t.a[n])
+    each(&ks, t, t.b[n])
+  elif k == ast.N_CHANTYPE:
+    typ = D_CHAN
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_COMM:
+    typ = D_COMM
+    opt(&ks, t.a[n])
+    each(&ks, t, t.b[n])
+  elif k == ast.N_COMPOSITE:
+    typ = D_COMPOSITE
+    if t.f[n] != 1: opt(&ks, t.a[n])
+    each(&ks, t, t.b[n])
+  elif k == ast.N_DECLSTMT:
+    typ = D_DECLSTMT
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_DEFER:
+    typ = D_DEFER
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_ELLIPSIS:
+    typ = D_ELLIPSIS
+    opt(&ks, t.a[n])
+  elif k == ast.N_EMPTY: typ = D_EMPTY
+  elif k == ast.N_EXPRSTMT:
+    typ = D_EXPRSTMT
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_FIELD:
+    typ = D_FIELD
+    each(&ks, t, t.a[n])
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_FILE:
+    typ = D_FILE
+    for d in ast.items(t, t.c[n]):
+      if t.k[d] == ast.N_GENDECL and t.f[d] == scan.K_IMPORT: continue
+      ks.push(kid(d))
+  elif k == ast.N_FOR:
+    typ = D_FOR
+    opt(&ks, t.a[n])
+    opt(&ks, t.b[n])
+    opt(&ks, t.c[n])
+    ks.push(kid(t.d[n]))
+  elif k == ast.N_FUNCDECL:
+    typ = D_FUNCDECL
+    fl(&ks, t.a[n])
+    ks.push(kid(t.b[n]))
+    ks.push(kid(t.c[n]))
+    opt(&ks, t.d[n])
+  elif k == ast.N_FUNCLIT:
+    typ = D_FUNCLIT
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_FUNCTYPE:
+    typ = D_FUNCTYPE
+    # (a method's has no func keyword: it starts at its parameters)
+    if not src[pos..src.len].startswith("func"): pos = t.pos[t.b[n]]
+    fl(&ks, t.a[n])
+    fl(&ks, t.b[n])
+    fl(&ks, t.c[n])
+  elif k == ast.N_GENDECL:
+    typ = D_GENDECL
+    each(&ks, t, t.a[n])
+  elif k == ast.N_GO:
+    typ = D_GO
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_IDENT: typ = D_IDENT
+  elif k == ast.N_IF:
+    typ = D_IF
+    opt(&ks, t.a[n])
+    ks.push(kid(t.b[n]))
+    ks.push(kid(t.c[n]))
+    opt(&ks, t.d[n])
+  elif k == ast.N_INCDEC:
+    typ = D_INCDEC
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_INDEX:
+    ks.push(kid(t.a[n]))
+    each(&ks, t, t.b[n])
+    typ = D_INDEX if ast.count(t, t.b[n]) == 1 else D_INDEXLIST
+  elif k == ast.N_IFACETYPE:
+    typ = D_IFACE
+    fl(&ks, t.a[n])
+  elif k == ast.N_KEYVALUE:
+    typ = D_KEYVALUE
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_LABELED:
+    typ = D_LABELED
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_MAPTYPE:
+    typ = D_MAP
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_PAREN:
+    typ = D_PAREN
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_RANGE:
+    typ = D_RANGE
+    opt(&ks, t.a[n])
+    opt(&ks, t.b[n])
+    ks.push(kid(t.c[n]))
+    ks.push(kid(t.d[n]))
+  elif k == ast.N_RETURN:
+    typ = D_RETURN
+    each(&ks, t, t.a[n])
+  elif k == ast.N_SELECT:
+    typ = D_SELECT
+    ks.push(Kid(2, t.a[n]))
+  elif k == ast.N_SELECTOR:
+    typ = D_SELECTOR
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_SEND:
+    typ = D_SEND
+    ks.push(kid(t.a[n]))
+    ks.push(kid(t.b[n]))
+  elif k == ast.N_SLICE:
+    typ = D_SLICE
+    ks.push(kid(t.a[n]))
+    opt(&ks, t.b[n])
+    opt(&ks, t.c[n])
+    opt(&ks, t.d[n])
+  elif k == ast.N_STAR:
+    typ = D_STAR
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_STRUCTTYPE:
+    typ = D_STRUCT
+    fl(&ks, t.a[n])
+  elif k == ast.N_SWITCH:
+    typ = D_SWITCH
+    opt(&ks, t.a[n])
+    opt(&ks, t.b[n])
+    ks.push(Kid(2, t.c[n]))
+  elif k == ast.N_TYPEASSERT:
+    typ = D_TYPEASSERT
+    ks.push(kid(t.a[n]))
+    opt(&ks, t.b[n])
+  elif k == ast.N_TYPESPEC:
+    typ = D_TYPESPEC
+    ks.push(kid(t.a[n]))
+    fl(&ks, t.b[n])
+    ks.push(kid(t.c[n]))
+  elif k == ast.N_TYPESWITCH:
+    typ = D_TYPESWITCH
+    opt(&ks, t.a[n])
+    ks.push(kid(t.b[n]))
+    ks.push(Kid(2, t.c[n]))
+  elif k == ast.N_UNARY:
+    typ = D_UNARY
+    ks.push(kid(t.a[n]))
+  elif k == ast.N_VALUESPEC:
+    typ = D_VALUESPEC
+    each(&ks, t, t.a[n])
+    opt(&ks, t.b[n])
+    each(&ks, t, t.c[n])
+  let me = push(&s, typ, pos, end_of(t, src, n))
+  var count = 0
+  for i in 0..ks.len:
+    if i > MAX_CHILDREN: break
+    count += ser_kid(&s, t, src, ks[i])
+  s.d.owns[me] = count
+  return count + 1
+
+fn ser_kid(var s: Ser, t: ast.Ast, src: Str, kd: Kid) -> Int:
+  if kd.k == 0: return ser(&s, t, src, kd.n)
+  let l = kd.n
+  let me = push(&s, D_FIELDLIST if kd.k == 1 else D_BLOCK, t.pos[l], t.end[l])
+  var count = 0
+  let xs = ast.items(t, l)
+  for i in 0..xs.len:
+    if i > MAX_CHILDREN: break
+    count += ser(&s, t, src, xs[i])
+  s.d.owns[me] = count
+  return count + 1
+
+# ---- the suffix tree (suffixtree.STree)
+
+type ST:
+  data: [Int]
+  trans: [[Int]]
+  link: [Int]
+  ts: [Int]
+  te: [Int]
+  tst: [Int]
+  root: Int
+  aux: Int
+  s: Int
+  start: Int
+  end: Int
+
+fn new_state(var t: ST) -> Int:
+  t.trans.push([])
+  t.link.push(-1)
+  return t.link.len - 1
+
+fn add_tran(var t: ST, s: Int, start: Int, end: Int, r: Int):
+  t.ts.push(start)
+  t.te.push(end)
+  t.tst.push(r)
+  t.trans[s].push(t.ts.len - 1)
+
+fn find_tran(t: ST, s: Int, c: Int) -> Int:
+  for tr in t.trans[s]:
+    if t.data[t.ts[tr]] == c: return tr
+  return -1
+
+fn new_tree() -> ST:
+  var t = ST([], [], [], [], [], [], 0, 0, 0, 0, 0)
+  t.root = new_state(&t)
+  t.aux = new_state(&t)
+  t.link[t.root] = t.aux
+  t.s = t.root
+  return t
+
+fn st_update(var t: ST, tok: Int):
+  t.data.push(tok)
+  update(&t)
+  let cs = canonize(t, t.s, t.start, t.end)
+  t.s = cs[0]
+  t.start = cs[1]
+  t.end += 1
+
+fn update(var t: ST):
+  var oldr = t.root
+  var s = t.s
+  var start = t.start
+  let end = t.end
+  var r = -1
+  while true:
+    let ts = test_and_split(&t, s, start, end - 1)
+    r = ts[0]
+    if ts[1] == 1: break
+    let nr = new_state(&t)
+    add_tran(&t, r, end, INF, nr)
+    if oldr != t.root: t.link[oldr] = r
+    oldr = r
+    let cs = canonize(t, t.link[s], start, end - 1)
+    s = cs[0]
+    start = cs[1]
+  if oldr != t.root: t.link[oldr] = r
+  t.s = s
+  t.start = start
+
+fn test_and_split(var t: ST, s: Int, start: Int, end: Int) -> [Int]:
+  let c = t.data[t.end]
+  if start <= end:
+    let tr = find_tran(t, s, t.data[start])
+    let sp = t.ts[tr] + end - start + 1
+    if t.data[sp] == c: return [s, 1]
+    let ns = new_state(&t)
+    add_tran(&t, ns, sp, t.te[tr], t.tst[tr])
+    t.te[tr] = sp - 1
+    t.tst[tr] = ns
+    return [ns, 0]
+  if s == t.aux or find_tran(t, s, c) >= 0: return [s, 1]
+  return [s, 0]
+
+fn canonize(t: ST, s0: Int, start0: Int, end: Int) -> [Int]:
+  var s = s0
+  var start = start0
+  if s == t.aux:
+    s = t.root
+    start += 1
+  if start > end: return [s, start]
+  var tr = -1
+  while true:
+    if start <= end: tr = find_tran(t, s, t.data[start])
+    if t.te[tr] - t.ts[tr] > end - start: break
+    start += t.te[tr] - t.ts[tr] + 1
+    s = t.tst[tr]
+  return [s, start]
+
+fn w32(x: Int) -> Int:
+  var y = x & 0xFFFFFFFF
+  if y >= 0x80000000: y -= 0x100000000
+  return y
+
+# ---- FindDuplOver: the maximal repeats of at least threshold nodes, in walkTrans's order
+
+type Frame:
+  start: Int    # the transition into it
+  end: Int
+  state: Int
+  length: Int
+  ci: Int
+  keys: [Int]
+  lists: [[Int]]
+
+fn cl_add(var f: Frame, keys: [Int], lists: [[Int]]):
+  for i in 0..keys.len:
+    var at = -1
+    for j in 0..f.keys.len:
+      if f.keys[j] == keys[i]:
+        at = j
+        break
+    if at >= 0:
+      for x in lists[i]: f.lists[at].push(x)
+    else:
+      f.keys.push(keys[i])
+      var cp: [Int] = []
+      for x in lists[i]: cp.push(x)
+      f.lists.push(cp)
+
+fn get_all(f: Frame) -> [Int]:
+  var order: [Int] = []
+  for i in 0..f.keys.len: order.push(i)
+  order.sort(by: fn(a, b) => f.keys[a] < f.keys[b])
+  var ps: [Int] = []
+  for i in order:
+    for x in f.lists[i]: ps.push(x)
+  return ps
+
+type Group:
+  hash: Str
+  frags: [[Int]]
+
+fn find_dupl(var t: ST, d: DS, threshold: Int, var groups: {Str: [[Int]]}):
+  var stack: [Frame] = [Frame(0, 0, t.root, 0, 0, [], [])]
+  while stack.len > 0:
+    let top = stack.len - 1
+    let s = stack[top].state
+    if t.trans[s].len == 0:
+      let start = w32(w32(stack[top].end + 1) - w32(stack[top].length))
+      var ch = 0
+      if start > 0: ch = t.data[start - 1]
+      stack[top].keys = [ch]
+      stack[top].lists = [[start]]
+      done(&stack, threshold, d, &groups)
+      continue
+    let ci = stack[top].ci
+    if ci < t.trans[s].len:
+      stack[top].ci += 1
+      let tr = t.trans[s][ci]
+      let ln = stack[top].length + w32(t.te[tr] - t.ts[tr] + 1)
+      stack.push(Frame(t.ts[tr], t.te[tr], t.tst[tr], ln, 0, [], []))
+      continue
+    let length = stack[top].length
+    if length >= threshold and stack[top].keys.len > 1:
+      let ps = get_all(stack[top])
+      syntax_units(d, ps, length, threshold, &groups)
+    done(&stack, threshold, d, &groups)
+
+fn done(var stack: [Frame], threshold: Int, d: DS, var groups: {Str: [[Int]]}):
+  let f = stack.pop()
+  if stack.len == 0: return
+  if f.length >= threshold: cl_add(&stack[stack.len - 1], f.keys, f.lists)
+
+# ---- FindSyntaxUnits
+
+fn units(d: DS, base: Int, n: Int, threshold: Int) -> [Int]:
+  var idx: [Int] = []
+  var split = false
+  var i = 0
+  while i < n:
+    let o = d.owns[base + i]
+    if o >= n - i:
+      i += 1
+      split = true
+      continue
+    if o + 1 < threshold: split = true
+    else:
+      if split:
+        idx.truncate(0)
+        split = false
+      idx.push(i)
+    i += o + 1
+  return idx
+
+fn is_cyclic(d: DS, base: Int, n: Int, idx: [Int]) -> Bool:
+  let cnt = idx.len
+  if cnt <= 1: return false
+  var alts: [Int] = []
+  for i in 1..cnt / 2 + 1:
+    if cnt % i == 0: alts.push(i)
+  var i = 0
+  while i < idx[cnt / 2]:
+    let ns = base + i + idx[0]
+    var keep: [Int] = []
+    for alt in alts:
+      var ok = true
+      var j = alt
+      while j < cnt:
+        let index = i + idx[j]
+        if index < n:
+          let na = base + index
+          if d.owns[ns] == d.owns[na] and d.typ[ns] == d.typ[na]:
+            j += alt
+            continue
+        elif i >= idx[alt]: return true
+        ok = false
+        break
+      if ok: keep.push(alt)
+    alts = keep
+    if alts.len == 0: return false
+    i += 1
+  return true
+
+fn syntax_units(d: DS, ps: [Int], n: Int, threshold: Int, var groups: {Str: [[Int]]}):
+  if ps.len == 0: return
+  let base = ps[0]
+  var idx = units(d, base, n, threshold)
+  let cnt = idx.len
+  if cnt > 0:
+    let last = idx[cnt - 1]
+    let first_owns = d.owns[base + last]
+    for i in 1..ps.len:
+      if d.owns[ps[i] + last] != first_owns:
+        idx.truncate(cnt - 1)
+        break
+  if idx.len == 0 or is_cyclic(d, base, n, idx): return
+  if idx.len >= 2:
+    let f0 = d.file[base + idx[0]]
+    for i in 1..idx.len:
+      if d.file[base + idx[i]] != f0: return
+  let li = idx[idx.len - 1]
+  var bytes: [Byte] = []
+  for k in idx[0]..li + d.owns[base + li]: bytes.push(byte(d.typ[base + k] & 255))
+  let h = sha1_hex(bytes)
+  if not (h in groups): groups[h] = []
+  for p in ps:
+    var fr: [Int] = []
+    for x in idx: fr.push(p + x)
+    groups[h].push(fr)
+
+# ---- SHA-1
+
+fn rotl(x: Int, n: Int) -> Int:
+  return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+fn sha1_hex(msg: [Byte]) -> Str:
+  var m: [Int] = []
+  for b in msg: m.push(int(b))
+  let bits = msg.len * 8
+  m.push(0x80)
+  while m.len % 64 != 56: m.push(0)
+  var sh = 56
+  while sh >= 0:
+    m.push((bits >> sh) & 255)
+    sh -= 8
+  var h0 = 0x67452301
+  var h1 = 0xEFCDAB89
+  var h2 = 0x98BADCFE
+  var h3 = 0x10325476
+  var h4 = 0xC3D2E1F0
+  var w = [0] * 80
+  var off = 0
+  while off < m.len:
+    for i in 0..16: w[i] = (m[off + 4 * i] << 24) | (m[off + 4 * i + 1] << 16) | (m[off + 4 * i + 2] << 8) | m[off + 4 * i + 3]
+    for i in 16..80: w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+    var a = h0
+    var b = h1
+    var c = h2
+    var dd = h3
+    var e = h4
+    for i in 0..80:
+      var f = 0
+      var k = 0
+      if i < 20:
+        f = (b & c) | ((b ^ 0xFFFFFFFF) & dd)
+        k = 0x5A827999
+      elif i < 40:
+        f = b ^ c ^ dd
+        k = 0x6ED9EBA1
+      elif i < 60:
+        f = (b & c) | (b & dd) | (c & dd)
+        k = 0x8F1BBCDC
+      else:
+        f = b ^ c ^ dd
+        k = 0xCA62C1D6
+      let tmp = (rotl(a, 5) + f + e + k + w[i]) & 0xFFFFFFFF
+      e = dd
+      dd = c
+      c = rotl(b, 30)
+      b = a
+      a = tmp
+    h0 = (h0 + a) & 0xFFFFFFFF
+    h1 = (h1 + b) & 0xFFFFFFFF
+    h2 = (h2 + c) & 0xFFFFFFFF
+    h3 = (h3 + dd) & 0xFFFFFFFF
+    h4 = (h4 + e) & 0xFFFFFFFF
+    off += 64
+  var out = ""
+  let hx = "0123456789abcdef"
+  for v in [h0, h1, h2, h3, h4]:
+    var s = 28
+    while s >= 0:
+      let x = (v >> s) & 15
+      out += hx[x..x + 1]
+      s -= 4
+  return out
+
+# ---- the issues
+
+# blockLines: the lines of offsets from and to-1, counting newlines up to to-1 (a newline counts
+# before its own offset; from past to-1 is line 0)
+fn block_lines(p: pkg.Pkg, fi: Int, from: Int, to: Int) -> [Int]:
+  let src = p.srcs[fi]
+  let ls = p.lines[fi]
+  var brk = src.len
+  var le = 0
+  if to - 1 >= 0 and to - 1 < src.len:
+    brk = to - 1
+    le = pkg.line_of(ls, to - 1)
+    if src[to - 1] == '\n': le += 1
+  var lstart = 0
+  if from >= 0 and from < src.len and from <= brk:
+    lstart = pkg.line_of(ls, from)
+    if src[from] == '\n': lstart += 1
+  return [lstart, le]
+
+fn can_backquote(s: Str) -> Bool:
+  for cp in s.codes():
+    if cp == 96 or cp == 0xFEFF or cp == 0xFFFD: return false
+    if cp < 32 and cp != 9: return false
+    if cp == 127: return false
+  return true
+
+fn go_quote(s: Str) -> Str:
+  var out = "\""
+  for cp in s.codes():
+    if cp == 34: out += "\\\""
+    elif cp == 92: out += "\\\\"
+    elif cp == 10: out += "\\n"
+    elif cp == 9: out += "\\t"
+    elif cp == 13: out += "\\r"
+    elif cp < 32 or cp == 127:
+      let h = "0123456789abcdef"
+      out += "\\x" + h[cp / 16..cp / 16 + 1] + h[cp % 16..cp % 16 + 1]
+    else: out += chr(cp)
+  return out + "\""
+
+fn format_code(code: Str) -> Str:
+  if code.find("`") >= 0: return code + ""
+  if can_backquote(code): return "`" + code + "`"
+  return go_quote(code)
+
+fn dupl(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  let threshold = tail_core.sint(c, "dupl", "threshold", 150)
+  var s = Ser(DS([], [], [], [], []), 0)
+  var files: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    s.fi = fi
+    let _ = ser(&s, t, p.srcs[fi], g.pk[pi].roots[fi])
+    files.push(fi)
+  if s.d.typ.len == 0: return
+  var st = new_tree()
+  for x in s.d.typ: st_update(&st, x)
+  st_update(&st, -1)
+  var groups: {Str: [[Int]]} = {}
+  find_dupl(&st, s.d, threshold, &groups)
+  var keys: [Str] = []
+  for k, _ in groups: keys.push(k)
+  keys.sort()
+  let d = s.d
+  for k in keys:
+    # unique by the first node's file and offset
+    var seen: {Str: Bool} = {}
+    var uniq: [[Int]] = []
+    for fr in groups[k]:
+      let key = "{d.file[fr[0]]}:{d.pos[fr[0]]}"
+      if key in seen: continue
+      seen[key] = true
+      var cp: [Int] = []
+      for x in fr: cp.push(x)
+      uniq.push(cp)
+    if uniq.len <= 1: continue
+    var cf: [Int] = []
+    var cs: [Int] = []
+    var ce: [Int] = []
+    var cpos: [Int] = []
+    for fr in uniq:
+      let f = d.file[fr[0]]
+      cf.push(f)
+      cpos.push(d.pos[fr[0]])
+      let bl = block_lines(p, f, d.pos[fr[0]], d.end[fr[fr.len - 1]])
+      cs.push(bl[0])
+      ce.push(bl[1])
+    var order: [Int] = []
+    for i in 0..uniq.len: order.push(i)
+    goimports.pdq_sort(&order, fn(a, b) => p.paths[cf[a]] < p.paths[cf[b]] or (p.paths[cf[a]] == p.paths[cf[b]] and cs[a] < cs[b]))
+    for oi in 0..order.len:
+      let a = order[oi]
+      let b = order[(oi + 1) % order.len]
+      let to = cfg.shortest_rel(c.cwd, p.paths[cf[b]])
+      let msg = "{cs[a]}-{ce[a]} lines are duplicate of " + format_code(to + ":{cs[b]}-{ce[b]}")
+      var endp = -1
+      let ls = p.lines[cf[a]]
+      if ce[a] >= 1 and ce[a] <= ls.len: endp = ls[ce[a] - 1]
+      l.out.push(pkg.Issue(cf[a], cpos[a], "dupl", msg, l.out.len, endp, "", true, "", 2 if cs[a] == 0 else 1))

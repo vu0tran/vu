@@ -202,7 +202,8 @@ fn json(issues: [proc.Iss], c: cfg.Cfg, warnings: [Str]) -> Str:
     var ws: [Str] = []
     var i = 0
     while i + 1 < warnings.len:
-      ws.push("{{\"Tag\":" + json_str(warnings[i]) + ",\"Text\":" + json_str(warnings[i + 1]) + "}}")
+      if warnings[i] == "": ws.push("{{\"Text\":" + json_str(warnings[i + 1]) + "}}")
+      else: ws.push("{{\"Tag\":" + json_str(warnings[i]) + ",\"Text\":" + json_str(warnings[i + 1]) + "}}")
       i += 2
     rep.push("\"Warnings\":[" + ",".join(ws) + "]")
   var ls: [Str] = []

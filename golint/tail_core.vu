@@ -1,0 +1,132 @@
+# Shared helpers for the long-tail linters (tail_a.vu, tail_b.vu, tail_c.vu): issues, settings, the
+# package's nodes. Each tail file has `names()` (what it implements, also listed in cfg.vu) and `run`.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import fparse
+import printer
+import scan
+
+type L:
+  pi: Int
+  out: [pkg.Issue]
+
+# An issue at pos in node n's file.
+fn report(g: tc.Prog, var l: L, n: Int, pos: Int, linter: Str, msg: Str):
+  let fi = g.pk[l.pi].t.file[n]
+  l.out.push(pkg.Issue(fi, pos, linter, msg, l.out.len))
+
+# An issue in file fi with a SuggestedFixes JSON (pkg.text_fix, "" for none) and an end (-1: none)
+fn report_fix(var l: L, fi: Int, pos: Int, linter: Str, msg: Str, fix: Str):
+  l.out.push(pkg.Issue(fi, pos, linter, msg, l.out.len, -1, "", false, fix))
+
+fn flush(var l: L, var issues: [pkg.Issue]):
+  for is in l.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol))
+
+# ---- settings (linters.settings.NAME.KEY)
+
+fn sset(c: cfg.Cfg, linter: Str, key: Str) -> Int:
+  return doc.get(c.d, cfg.lsettings(c, linter), key)
+
+fn sint(c: cfg.Cfg, linter: Str, key: Str, dflt: Int) -> Int:
+  return doc.int_of(c.d, sset(c, linter, key), dflt)
+
+fn sbool(c: cfg.Cfg, linter: Str, key: Str, dflt: Bool) -> Bool:
+  return doc.bool_of(c.d, sset(c, linter, key), dflt)
+
+fn sstr(c: cfg.Cfg, linter: Str, key: Str, dflt: Str) -> Str:
+  return doc.str_of(c.d, sset(c, linter, key), dflt)
+
+fn sstrs(c: cfg.Cfg, linter: Str, key: Str) -> [Str]:
+  return doc.strs_of(c.d, sset(c, linter, key))
+
+fn sis(c: cfg.Cfg, linter: Str, key: Str) -> Bool:
+  return doc.is_set(c.d, sset(c, linter, key))
+
+# ---- the tree
+
+fn kd(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return t.k[n]
+
+fn nm(t: ast.Ast, n: Int) -> Str:
+  if n <= 0 or t.s[n] < 0: return ""
+  return t.names[t.s[n]] + ""
+
+fn line(p: pkg.Pkg, fi: Int, pos: Int) -> Int:
+  return pkg.line_of(p.lines[fi], pos)
+
+fn col(p: pkg.Pkg, fi: Int, pos: Int) -> Int:
+  let ln = line(p, fi, pos)
+  return pos - p.lines[fi][ln - 1] + 1
+
+# ---- printing a node of the source (its fparse kind, start and end offsets) as go/printer.Fprint(w, fset, node) prints it (the file's own
+# positions, no comments, Fprint's default tabwriter). Each file is parsed (fparse) once, when first
+# asked.
+type Src:
+  fts: {Int: fparse.FT}
+  idx: {Int: {Str: Int}}   # file * 1000 + kind -> "start:end" -> node
+
+fn new_src() -> Src:
+  return Src({}, {})
+
+# As node_text, but as go/format.Node prints a node with an empty FileSet (token.NewFileSet()): no
+# position is known, so nothing breaks lines. expr1 with (prec1, depth) when prec1 >= 0. s must be
+# used only for flat text.
+fn node_text_flat(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int, prec1: Int, depth: Int) -> Str:
+  if not (fi in s.fts):
+    var err = ""
+    var ft = fparse.parse(src, &err)
+    ft.comments = []
+    s.fts[fi] = ft
+  let ik = fi * 1000 + kind
+  if not (ik in s.idx):
+    var ix: {Str: Int} = {}
+    for i in 1..s.fts[fi].k.len:
+      if s.fts[fi].k[i] != kind: continue
+      let k = "{fparse.npos(s.fts[fi], i) - 1}:{fparse.nend(s.fts[fi], i) - 1}"
+      if not (k in ix): ix[k] = i
+    s.idx[ik] = ix
+  let key = "{off}:{end}"
+  if not (key in s.idx[ik]): return ""
+  let n = s.idx[ik][key]
+  if s.fts[fi].size >= 0: s.fts[fi].size = -1
+  var p = printer.new_pr(false)
+  if prec1 >= 0: printer.expr1(&p, s.fts[fi], n, prec1, depth)
+  else: printer.expr(&p, s.fts[fi], n)
+  p.isemi = false
+  printer.flush(&p, s.fts[fi], printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter_fprint(out))
+
+fn node_text(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int) -> Str:
+  if not (fi in s.fts):
+    var err = ""
+    var ft = fparse.parse(src, &err)
+    ft.comments = []
+    printer.build_lmap(&ft)
+    s.fts[fi] = ft
+  # (an index of the file's nodes of that kind)
+  let ik = fi * 1000 + kind
+  if not (ik in s.idx):
+    var ix: {Str: Int} = {}
+    for i in 1..s.fts[fi].k.len:
+      if s.fts[fi].k[i] != kind: continue
+      let k = "{fparse.npos(s.fts[fi], i) - 1}:{fparse.nend(s.fts[fi], i) - 1}"
+      if not (k in ix): ix[k] = i
+    s.idx[ik] = ix
+  let key = "{off}:{end}"
+  if not (key in s.idx[ik]): return ""
+  let n = s.idx[ik][key]
+  var p = printer.new_pr(false)
+  if kind >= fparse.BADSTMT and kind <= fparse.RANGE: printer.stmt(&p, s.fts[fi], n, false)
+  else: printer.expr(&p, s.fts[fi], n)
+  p.isemi = false
+  printer.flush(&p, s.fts[fi], printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter_fprint(out))

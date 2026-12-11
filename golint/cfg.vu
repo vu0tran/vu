@@ -120,9 +120,35 @@ fn needs_types(c: Cfg) -> Bool:
 
 # What vgolint implements.
 fn implemented() -> [Str]:
-  var out = ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gci", "gofmt", "gofumpt", "goimports", "golines", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "swaggo", "unconvert", "whitespace", "unparam", "bodyclose", "gosec"]
+  var out = base_implemented()
+  for n in tail_a(): out.push(n + "")
+  for n in tail_b(): out.push(n + "")
+  for n in tail_c(): out.push(n + "")
   for n in tail2_names(): out.push(n + "")
   return out
+
+# The long-tail linters, as tail_a.names(), tail_b.names(), tail_c.names() list them
+fn tail_a() -> [Str]:
+  return ["asasalint", "bidichk", "canonicalheader", "cyclop", "durationcheck", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+
+
+fn tail_b() -> [Str]:
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword", "decorder", "embeddedstructfieldcheck", "errchkjson", "containedctx"]
+
+
+fn tail_c() -> [Str]:
+  return ["arangolint", "clickhouselint", "ginkgolinter", "grouper", "iface", "inamedparam", "interfacebloat", "intrange", "iotamixing", "ireturn", "loggercheck", "maintidx", "mirror", "modernize", "musttag"]
+
+
+fn tail_names() -> [Str]:
+  var out: [Str] = []
+  for n in tail_a(): out.push(n + "")
+  for n in tail_b(): out.push(n + "")
+  for n in tail_c(): out.push(n + "")
+  return out
+
+fn base_implemented() -> [Str]:
+  return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gci", "gofmt", "gofumpt", "goimports", "golines", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "swaggo", "unconvert", "whitespace", "unparam", "bodyclose", "gosec"]
 
 # The t2_*.vu linters (tail2.names() has them too).
 fn tail2_names() -> [Str]:

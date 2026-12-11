@@ -73,6 +73,7 @@ type Pr:
   limit: Int         # (nodeSize's printer: it stops once its output can't fit in limit bytes)
   dcount: Int
   abort: Bool
+  nodecm: Bool = false  # (go/printer's useNodeComments: a node printed on its own, not a file: Doc and Comment groups come from setComment)
 
 fn new_pr(raw: Bool) -> Pr:
   let e: [Byte] = [255]
@@ -137,6 +138,18 @@ fn next_comment(var p: Pr, t: FT):
       p.cnl = comments_have_newline(t, g)
       return
   p.coff = INFINITY
+
+# setComment (only when printing a lone node: nodecm)
+fn set_comment(var p: Pr, t: FT, g: Int):
+  if g < 0 or not p.nodecm: return
+  if p.coms.len == 0: p.coms.push(g)
+  elif p.cindex < p.coms.len:
+    let _ = flush(&p, t, pos_for(t, t.p0[at(t, t.a[g], 0)]), ILLEGAL)
+    var one = [p.coms[0]]
+    swap(&one, &p.coms)
+  p.coms[0] = g
+  p.cindex = 0
+  if p.coff == INFINITY: next_comment(&p, t)
 
 fn comment_before(p: Pr, next: Ps) -> Bool:
   return p.coff < next.off and (not p.isemi or not p.cnl)
@@ -937,6 +950,7 @@ fn field_list(var p: Pr, t: FT, fields: Int, is_struct: Bool):
       let f = at(t, l, i)
       if i > 0: linebreak(&p, t, line_for(t, npos(t, f)), 1, IGNORE, lines_from(p, slot) > 0)
       var extra = 0
+      set_comment(&p, t, t.a[f])
       record_line(&p, slot)
       if llen(t, t.b[f]) > 0:
         ident_list(&p, t, t.b[f], false)
@@ -955,17 +969,20 @@ fn field_list(var p: Pr, t: FT, fields: Int, is_struct: Bool):
         while extra > 0:
           ws(&p, sep)
           extra -= 1
+        set_comment(&p, t, t.e[f])
     free_slot(&p, slot)
   else:
     let slot = new_slot(&p)
     for i in 0..n:
       let f = at(t, l, i)
       if i > 0: linebreak(&p, t, line_for(t, npos(t, f)), 1, IGNORE, lines_from(p, slot) > 0)
+      set_comment(&p, t, t.a[f])
       record_line(&p, slot)
       if llen(t, t.b[f]) > 0:
         expr(&p, t, at(t, t.b[f], 0))
         signature(&p, t, t.c[f])
       else: expr(&p, t, t.c[f])
+      set_comment(&p, t, t.e[f])
     free_slot(&p, slot)
   ws(&p, UNINDENT)
   ws(&p, FORMFEED)
@@ -1556,6 +1573,7 @@ fn keep_type_column(t: FT, specs: Int) -> [Bool]:
   return m
 
 fn value_spec(var p: Pr, t: FT, s: Int, keep: Bool):
+  set_comment(&p, t, t.a[s])
   ident_list(&p, t, t.b[s], false)
   var extra = 3
   if t.c[s] >= 0 or keep:
@@ -1572,18 +1590,22 @@ fn value_spec(var p: Pr, t: FT, s: Int, keep: Bool):
     while extra > 0:
       ws(&p, VTAB)
       extra -= 1
+    set_comment(&p, t, t.e[s])
 
 fn spec(var p: Pr, t: FT, s: Int, n: Int, do_indent: Bool):
   let k = t.k[s]
   if k == IMPORTSPEC:
+    set_comment(&p, t, t.a[s])
     if t.b[s] >= 0:
       expr(&p, t, t.b[s])
       ws(&p, BLANK)
     let path = t.c[s]
     set_pos(&p, t, t.p0[path])
     plit(&p, t, T_STRING, sanitize_import_path(t.s[path]))
+    set_comment(&p, t, t.d[s])
     set_pos(&p, t, t.p0[s])
   elif k == VALUESPEC:
+    set_comment(&p, t, t.a[s])
     ident_list(&p, t, t.b[s], do_indent)
     if t.c[s] >= 0:
       ws(&p, BLANK)
@@ -1593,7 +1615,9 @@ fn spec(var p: Pr, t: FT, s: Int, n: Int, do_indent: Bool):
       ptok(&p, t, T_ASSIGN)
       ws(&p, BLANK)
       expr_list(&p, t, 0, t.d[s], 1, 0, 0)
+    set_comment(&p, t, t.e[s])
   elif k == TYPESPEC:
+    set_comment(&p, t, t.a[s])
     expr(&p, t, t.b[s])
     if t.c[s] >= 0: parameters(&p, t, t.c[s], TYPE_TPARAM)
     if n == 1: ws(&p, BLANK)
@@ -1602,6 +1626,7 @@ fn spec(var p: Pr, t: FT, s: Int, n: Int, do_indent: Bool):
       ptok(&p, t, T_ASSIGN)
       ws(&p, BLANK)
     expr(&p, t, t.d[s])
+    set_comment(&p, t, t.e[s])
 
 fn hexval(c: Byte) -> Int:
   if c >= '0' and c <= '9': return int(c) - 48
@@ -1698,6 +1723,7 @@ fn sanitize_import_path(v: Str) -> Str:
   return q
 
 fn gen_decl(var p: Pr, t: FT, d: Int):
+  set_comment(&p, t, t.a[d])
   set_pos(&p, t, npos(t, d))
   ptok(&p, t, t.tok[d])
   ws(&p, BLANK)
@@ -2273,7 +2299,7 @@ fn tw_padding(var w: TW, textw: Int, cellw0: Int, use_tabs: Bool):
 # (csize: the size of the line's unterminated last cell, written after the last line)
 fn tw_write_lines(var w: TW, line0: Int, line1: Int, csize: Int):
   for i in line0..line1:
-    var use_tabs = true
+    var use_tabs = not w.tabpad
     let nc = tw_ncells(w, i)
     let base = 4 * w.lstart[i]
     for j in 0..nc:

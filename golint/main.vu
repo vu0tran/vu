@@ -27,6 +27,7 @@ import resolve
 import vet
 import sc
 import sc_g1
+import tail_a
 import sc_g2
 import sc_g3
 import sc_g4
@@ -45,6 +46,8 @@ import printers
 import doc
 import lintersdb
 import lints
+import tail_b
+import tail_core
 import rx
 import upstream
 import gofmt
@@ -307,6 +310,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
       vet.keep_walk(&g, pi, w3)
       tail2.run(&g, fs, pi, p, c, gover, w3, &issues)
   if cfg.is_enabled(c, "copyloopvar") and gover < 22: issues = drop_linter(issues, "copyloopvar")
+  if cfg.is_enabled(c, "intrange") and gover < 22: issues = drop_linter(issues, "intrange")
   # (its exported functions' facts, for the packages importing it: ssa.pk_facts)
   if want_sc and not path.endswith("_test"): ssa.publish(&g, fs, pi, p.test)
   swap(&p.t, &g.pk[pi].t)
@@ -325,7 +329,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   ord.sort(by: fn(a, b) => errcheck_before(p, issues[a], issues[b]))
   for i in ord:
     let is = issues[i]
-    if check_on(c, is, gover): kept.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", rank_of(is), is.endp, is.lsev + "", is.zoff, is.fix + "", is.dofs, is.col0))
+    if check_on(c, is, gover): kept.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", rank_of(is), is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol, is.dofs, is.col0))
   # (the exclusion patterns are compiled when a package first has an issue, or nolint comments to check)
   if not rs_ready and (kept.len > 0 or cfg.is_enabled(c, "nolintlint")):
     rs = proc.compile_all(c, rs.cache.share())
@@ -515,6 +519,22 @@ fn gq(s: Str) -> Str:
       out += "\\x" + hex[v >> 4..(v >> 4) + 1] + hex[v & 15..(v & 15) + 1]
     else: out += s[i..i + 1]
   return out + "\""
+
+# A parse error "OFFSET: msg" as go/scanner prints it ("line:col: msg"; go/parser's ", found ..." and
+# "(and N more errors)" aren't known here)
+fn fmt_err(src: Str, err: Str) -> Str:
+  let i = err.find(": ")
+  if i <= 0: return err
+  let off = int(err[0..i]) else -1
+  if off < 0: return err
+  var line = 1
+  var col = 1
+  for k in 0..min(off, src.len):
+    if src[k] == '\n':
+      line += 1
+      col = 1
+    else: col += 1
+  return "{line}:{col}: " + err[i + 2..err.len]
 
 # A parse error "OFFSET: msg" of src as go/scanner prints it ("LINE:COL: msg")
 fn parse_err_lc(src: Str, err: Str) -> Str:
@@ -764,18 +784,66 @@ fn errcheck_before(p: pkg.Pkg, a: pkg.Issue, b: pkg.Issue) -> Bool:
 fn any_lints(c: cfg.Cfg) -> Bool:
   for n in ["asciicheck", "copyloopvar", "depguard", "dogsled", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "unconvert", "whitespace"]:
     if cfg.is_enabled(c, n): return true
+  for n in cfg.tail_names():
+    if cfg.is_enabled(c, n): return true
   return false
+
+# golangci-lint's printDeprecatedLinterMessages (its map's order: by name here), after the config
+# loader's warnings: tag, text pairs (also the JSON report's Warnings)
+fn deprecated_pairs(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  if tail_core.sstr(c, "goconst", "ignore-strings", "") != "":
+    out.push("config_reader")
+    out.push("The configuration option `linters.settings.goconst.ignore-strings` is deprecated, please use `linters.settings.goconst.ignore-string-values`.")
+  if cfg.is_enabled(c, "exhaustruct"):
+    out.push("")
+    out.push("The linter 'exhaustruct' is deprecated (since v2.13.0) due to: new major version. Replaced by exhaustruct_v5.")
+  if cfg.is_enabled(c, "gomodguard"):
+    out.push("")
+    out.push("The linter 'gomodguard' is deprecated (since v2.12.0) due to: new major version. Replaced by gomodguard_v2.")
+    out.push("")
+    out.push("Suggested new configuration:\n" + unesc_log(gomodguard_suggestion(c)))
+  return out
+
+fn deprecated_warnings(c: cfg.Cfg):
+  let ws = deprecated_pairs(c)
+  var i = 0
+  while i + 1 < ws.len:
+    var tag = ""
+    if ws[i] != "": tag = "[" + ws[i] + "] "
+    eprint("level=warning msg=\"" + tag + ws[i + 1].replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"")
+    i += 2
+
+# (logrus's quoting undone)
+fn unesc_log(s: Str) -> Str:
+  var out: [Byte] = []
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch == '\\' and i + 1 < s.len:
+      let e = s[i + 1]
+      if e == 'n': out.push(10)
+      else: out.push(e)
+      i += 2
+      continue
+    out.push(ch)
+    i += 1
+  return out.take_str()
+
+# gomodguard.Migration's settings for gomodguard_v2, as golangci-lint prints them (YAML, \n escaped)
+fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
+  return tail_b.gomodguard_suggestion(c)
 
 fn drop_linter(issues: [pkg.Issue], name: Str) -> [pkg.Issue]:
   var out: [pkg.Issue] = []
   for is in issues:
-    if is.linter != name: out.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + "", is.dofs, is.col0))
+    if is.linter != name: out.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol, is.dofs, is.col0))
   return out
 
 # golangci-lint's order within a line: linters with their own issue reporters first (by name), then
 # the analyzers' diagnostics, linter by linter (by name), each in its own order.
 fn rank_of(is: pkg.Issue) -> Int:
-  let custom = ["dupl", "errcheck", "gochecksumtype", "gocognit", "goconst", "gocyclo", "gomoddirectives", "gomodguard", "gosec", "nolintlint", "promlinter", "revive", "unconvert", "unused"]
+  let custom = ["dupl", "errcheck", "gochecksumtype", "gocognit", "goconst", "gocyclo", "gomoddirectives", "gomodguard", "gomodguard_v2", "gosec", "nolintlint", "promlinter", "revive", "unconvert", "unused"]
   var local = is.rank
   if is.linter == "govet": local = is.rank - 1000
   elif is.linter == "ineffassign": local = is.rank - 5000
@@ -1919,6 +1987,9 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let fix = doc.bool_of(c.d, doc.at(c.d, c.d.root, "issues.fix"), false)
   if (fix or strict) and os.env("VGOLINT_GOLANGCI_LINT") != "":
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
+  deprecated_warnings(c)
+  tail_b.prepare(os, &c)
+  for e in tail_b.config_errors(c): eprint("level=error msg=\"[linters_context] " + e.replace("\"", "\\\"") + "\"")
   var skipped: [Str] = []
   for n in c.enabled:
     if not (n in cfg.implemented()): skipped.push(n + "")
@@ -1948,10 +2019,15 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
       exit(3)
     gskip = gocritic.skipped(c)
-  let terr = tail2.config_err(c)
+  let terr = tail_a.run_error(c)
   if terr != "":
-    eprint("level=warning msg=" + t2.go_quote("[runner] Can't run linter goanalysis_metalinter: " + terr))
-    eprint("level=error msg=" + t2.go_quote("Running error: can't run linter goanalysis_metalinter\n" + terr))
+    eprint("level=warning msg=" + sc_g1.go_quote("[runner] Can't run linter goanalysis_metalinter: " + terr))
+    eprint("level=error msg=" + sc_g1.go_quote("Running error: can't run linter goanalysis_metalinter\n" + terr))
+    exit(3)
+  let t2cerr = tail2.config_err(c)
+  if t2cerr != "":
+    eprint("level=warning msg=" + t2.go_quote("[runner] Can't run linter goanalysis_metalinter: " + t2cerr))
+    eprint("level=error msg=" + t2.go_quote("Running error: can't run linter goanalysis_metalinter\n" + t2cerr))
     exit(3)
   var sskip: [Str] = []
   if cfg.is_enabled(c, "gosec"): sskip = gosec.missing(c)
@@ -2429,6 +2505,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       add_parse_issues(fs, c, &tci)
       tci = uniq_tc(tci)
       report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), merge_logs(pre_errs, logs), [], false, pkargs, tm, t0)?
+  let modiss = tail_b.module_issues(fs, c, rxc.share(), diff, ch, &tot)
   if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot, &lwarn)?
   else:
     var specs: [Spec] = []
@@ -2652,6 +2729,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if tm: eprint("T packages linted: {os.clock() - t0}")
   for k in 0..results.len:
     for is in results[k]: all.push(proc.dup(is))
+  for is in modiss: all.push(proc.dup(is))
   if tm: eprint("T issues gathered: {os.clock() - t0}")
   if true:
     let cc = c
@@ -2793,7 +2871,14 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   var text_path = c.text_path + ""
   if text_path.len == 0 and not any_fmt: text_path = "stdout"
   if text_path.len > 0: emit(fs, c, text_path, printers.text(shown, c, colors))
-  if c.json_path.len > 0: emit(fs, c, c.json_path, printers.json(shown, c, warnings))
+  if c.json_path.len > 0:
+    var jw = deprecated_pairs(c)
+    for w in warnings: jw.push(w + "")
+    var js = printers.json(shown, c, jw)
+    # (the last error a linter's setup logged: Report.Error)
+    let lerrs = tail_b.config_errors(c)
+    if lerrs.len > 0: js = js[0..js.len - 3] + ",\"Error\":" + printers.json_str(lerrs[lerrs.len - 1]) + "}}}}\n"
+    emit(fs, c, c.json_path, js)
   if c.tab_path.len > 0: emit(fs, c, c.tab_path, printers.tab(shown, c, colors))
   if c.html_path.len > 0: emit(fs, c, c.html_path, printers.html(shown))
   if c.checkstyle_path.len > 0: emit(fs, c, c.checkstyle_path, printers.checkstyle(shown))
@@ -2816,6 +2901,7 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   if tm: eprint("T printed: {os.clock() - t0} at {os.time()}")
   if shown.len > 0: exit(c.issues_exit)
   if perrs.len > 0 or c.rv_err != "": exit(7)
+  if tail_b.config_errors(c).len > 0: exit(7)
   # (as the two above: the program ends without freeing what the run built)
   exit(0)
 

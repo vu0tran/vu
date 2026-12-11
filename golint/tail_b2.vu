@@ -1,0 +1,1057 @@
+# go.mod linters for tail_b: gomoddirectives (ldez/gomoddirectives v0.10.0) and gomodguard_v2
+# (ryancurrah/gomodguard v2.1.3, with the Masterminds/semver v3.5.0 constraints it reads), and the
+# go.mod reader they share (golang.org/x/mod/modfile's syntax: lines, blocks, comments).
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import rx
+import re
+import proc
+import tail_core
+import scan
+import deprecated
+from tail_core import L
+
+# One directive line: its verb (the block's, inside a block), its tokens (without the verb at the
+# top level), where it starts, and the comments modfile gives it (Before, then Suffix; "" for a
+# blank line kept inside a block)
+type GmLine:
+  verb: Str
+  toks: [Str]
+  start: Int
+  comments: [Str]
+  block: Int        # the block's index in GmFile.bcom, -1 for none
+
+type GmFile:
+  lines: [GmLine]
+  bcom: [[Str]]     # each block's own comments (those before its header line)
+
+fn gm_space(c: Byte) -> Bool:
+  return c == ' ' or c == '\t' or c == '\r'
+
+fn gm_punct(c: Byte) -> Bool:
+  return c == '(' or c == ')' or c == '[' or c == ']' or c == '{' or c == '}' or c == ','
+
+# The tokens of one physical line (with their offsets) and its comment ("" for none)
+fn gm_lex(src: Str, st: Int, en: Int, var toks: [Str], var offs: [Int]) -> Str:
+  var i = st
+  while i < en:
+    let c = src[i]
+    if gm_space(c):
+      i += 1
+      continue
+    if c == '/' and i + 1 < en and src[i + 1] == '/': return src[i..en]
+    if gm_punct(c):
+      toks.push(src[i..i + 1])
+      offs.push(i)
+      i += 1
+      continue
+    if c == '"' or c == '`':
+      let s = i
+      i += 1
+      while i < en and src[i] != c:
+        if src[i] == '\\' and c == '"': i += 1
+        i += 1
+      i += 1
+      if i > en: i = en
+      toks.push(src[s..i])
+      offs.push(s)
+      continue
+    let s = i
+    while i < en and not gm_space(src[i]) and not gm_punct(src[i]) and src[i] != '"' and src[i] != '`':
+      if src[i] == '/' and i + 1 < en and src[i + 1] == '/': break
+      i += 1
+    toks.push(src[s..i])
+    offs.push(s)
+  return ""
+
+fn gm_parse(src: Str) -> GmFile:
+  var f = GmFile([], [])
+  var pending: [Str] = []
+  var in_block = false
+  var bverb = ""
+  var bidx = -1
+  var bcomments: [Str] = []
+  var bl_lines = 0
+  var st = 0
+  while st <= src.len:
+    var en = src.find("\n", st)
+    if en < 0: en = src.len
+    var toks: [Str] = []
+    var offs: [Int] = []
+    let com = gm_lex(src, st, en, &toks, &offs)
+    if not in_block:
+      if toks.len == 0:
+        if com == "": pending = []
+        else: pending.push(com)
+      elif toks[toks.len - 1] == "(" and toks.len >= 2:
+        in_block = true
+        bverb = toks[0] + ""
+        f.bcom.push(pending)
+        pending = []
+        bidx = f.bcom.len - 1
+        bcomments = []
+        bl_lines = 0
+      elif toks.len >= 3 and toks[toks.len - 2] == "(" and toks[toks.len - 1] == ")":
+        pending = []
+      else:
+        var cs: [Str] = []
+        for x in pending: cs.push(x + "")
+        if com != "": cs.push(com)
+        var rest: [Str] = []
+        for k in 1..toks.len: rest.push(toks[k] + "")
+        f.lines.push(GmLine(toks[0] + "", rest, offs[0], cs, -1))
+        pending = []
+    else:
+      if toks.len > 0 and toks[0] == ")":
+        in_block = false
+      elif toks.len == 0 and com == "":
+        if (bcomments.len == 0 and bl_lines > 0) or (bcomments.len > 0 and bcomments[bcomments.len - 1] != ""): bcomments.push("")
+      elif toks.len == 0:
+        bcomments.push(com)
+      else:
+        var cs: [Str] = []
+        for x in bcomments: cs.push(x + "")
+        if com != "": cs.push(com)
+        var tk: [Str] = []
+        for x in toks: tk.push(x + "")
+        f.lines.push(GmLine(bverb + "", tk, offs[0], cs, bidx))
+        bcomments = []
+        bl_lines += 1
+    st = en + 1
+  return f
+
+fn gm_unq(s: Str) -> Str:
+  if s.len >= 2 and (s[0] == '"' or s[0] == '`'): return tc.unquote(s)
+  return s + ""
+
+# parseDirectiveComment: the line's comments, else its block's
+fn gm_rationale(f: GmFile, l: GmLine) -> Str:
+  var cs: [Str] = []
+  for x in l.comments: cs.push(x + "")
+  if l.block >= 0 and cs.len == 0:
+    for x in f.bcom[l.block]: cs.push(x + "")
+  var out: [Str] = []
+  for x in cs:
+    if not x.startswith("//"): continue
+    out.push(x[2..x.len].strip())
+  return "\n".join(out)
+
+fn gm_issue(var out: [pkg.Issue], linter: Str, pos: Int, msg: Str):
+  out.push(pkg.Issue(0, pos, linter, msg, out.len, -1, "", true, ""))
+
+fn go_quote_rune(r: Int) -> Str:
+  if r == 39: return "'\\''"
+  if r == 92: return "'\\\\'"
+  if r < 32 or r == 127: return "'\\x{hex2(r)}'"
+  return "'" + chr(r) + "'"
+
+fn hex2(n: Int) -> Str:
+  let d = "0123456789abcdef"
+  return d[n / 16..n / 16 + 1] + d[n % 16..n % 16 + 1]
+
+fn go_quote_str(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn mod_path_ok(r: Int) -> Bool:
+  return r == 45 or r == 46 or r == 95 or r == 126 or (r >= 48 and r <= 57) or (r >= 65 and r <= 90) or (r >= 97 and r <= 122)
+
+fn bad_windows(short: Str) -> Bool:
+  let u = short.upper()
+  if u in ["CON", "PRN", "AUX", "NUL"]: return true
+  if u.len == 4 and (u.startswith("COM") or u.startswith("LPT")) and u[3] >= '0' and u[3] <= '9': return true
+  return false
+
+fn check_elem(elem: Str) -> Str:
+  if elem == "": return "empty path element"
+  var dots = 0
+  for b in bytes(elem):
+    if b == '.': dots += 1
+  if dots == elem.len: return "invalid path element " + go_quote_str(elem)
+  if elem[0] == '.': return "leading dot in path element"
+  if elem[elem.len - 1] == '.': return "trailing dot in path element"
+  for r in elem.codes():
+    if not mod_path_ok(r): return "invalid char " + go_quote_rune(r)
+  var short = elem + ""
+  let di = short.find(".")
+  if di >= 0: short = short[0..di]
+  if bad_windows(short): return go_quote_str(short) + " disallowed as path element component on Windows"
+  return ""
+
+fn split_path_ok(path: Str) -> Bool:
+  if path.startswith("gopkg.in/"):
+    var i = path.len
+    if path.endswith("-unstable"): i -= 9
+    while i > 0 and path[i - 1] >= '0' and path[i - 1] <= '9': i -= 1
+    if i <= 1 or path[i - 1] != 'v' or path[i - 2] != '.': return false
+    let pm = path[i - 2..path.len]
+    if pm.len <= 2 or (pm[2] == '0' and pm != ".v0"): return false
+    return true
+  var i = path.len
+  var dot = false
+  while i > 0 and ((path[i - 1] >= '0' and path[i - 1] <= '9') or path[i - 1] == '.'):
+    if path[i - 1] == '.': dot = true
+    i -= 1
+  if i <= 1 or i == path.len or path[i - 1] != 'v' or path[i - 2] != '/': return true
+  let pm = path[i - 2..path.len]
+  if dot or pm.len <= 2 or pm[2] == '0' or pm == "/v1": return false
+  return true
+
+# module.CheckPath's error ("" for none)
+fn check_mod_path(path: Str) -> Str:
+  var e = ""
+  if path == "": e = "empty string"
+  elif path[0] == '-': e = "leading dash"
+  elif "//" in path: e = "double slash"
+  elif path[path.len - 1] == '/': e = "trailing slash"
+  else:
+    for el in path.split("/"):
+      e = check_elem(el)
+      if e != "": break
+  if e == "":
+    var i = path.find("/")
+    if i < 0: i = path.len
+    let first = path[0..i]
+    if i == 0: e = "leading slash"
+    elif not ("." in first): e = "missing dot in first path element"
+    elif path[0] == '-': e = "leading dash in first path element"
+    else:
+      for r in first.codes():
+        if not ((r >= 97 and r <= 122) or (r >= 48 and r <= 57) or r == 45 or r == 46):
+          e = "invalid char " + go_quote_rune(r) + " in first path element"
+          break
+      if e == "" and not split_path_ok(path): e = "invalid version"
+  if e == "": return ""
+  return "malformed module path " + go_quote_str(path) + ": " + e
+
+# gomoddirectives on the module's go.mod: its issues, file 0 of a one-file package
+fn gomoddirectives(c: cfg.Cfg, src: Str) -> [pkg.Issue]:
+  let L = "gomoddirectives"
+  let f = gm_parse(src)
+  var out: [pkg.Issue] = []
+  let allow_local = tail_core.sbool(c, L, "replace-local", false)
+  let allow_list = tail_core.sstrs(c, L, "replace-allow-list")
+  let allow_all = tail_core.sbool(c, L, "replace-allow-all", false)
+  let retract_ok = tail_core.sbool(c, L, "retract-allow-no-explanation", false)
+  let excl = tail_core.sbool(c, L, "exclude-forbidden", false)
+  let ign = tail_core.sbool(c, L, "ignore-forbidden", false)
+  let tc_forbid = tail_core.sbool(c, L, "toolchain-forbidden", false)
+  let tc_pat = tail_core.sstr(c, L, "toolchain-pattern", "")
+  let tool = tail_core.sbool(c, L, "tool-forbidden", false)
+  let gdb = tail_core.sbool(c, L, "go-debug-forbidden", false)
+  let gv_pat = tail_core.sstr(c, L, "go-version-pattern", "")
+  let modpath = tail_core.sbool(c, L, "check-module-path", false)
+  # checkModulePath
+  if modpath:
+    for l in f.lines:
+      if l.verb == "module" and l.toks.len > 0:
+        let e = check_mod_path(gm_unq(l.toks[0]))
+        if e != "": gm_issue(&out, L, l.start, e)
+        break
+  # checkRetractDirectives
+  if not retract_ok:
+    for l in f.lines:
+      if l.verb == "retract" and gm_rationale(f, l) == "": gm_issue(&out, L, l.start, "a comment is mandatory to explain why the version has been retracted")
+  if excl:
+    for l in f.lines:
+      if l.verb == "exclude": gm_issue(&out, L, l.start, "exclude directive is not allowed")
+  if tool:
+    for l in f.lines:
+      if l.verb == "tool": gm_issue(&out, L, l.start, "tool directive is not allowed")
+  # checkIgnoreDirectives
+  for l in f.lines:
+    if l.verb != "ignore" or l.toks.len == 0: continue
+    for el in clean_path(gm_unq(l.toks[0])).split("/"):
+      if el == ".": continue
+      if el == "vendor" or el == "testdata": gm_issue(&out, L, l.start, "directories named '{el}' are ignored by default")
+      elif el.startswith(".") or el.startswith("_"): gm_issue(&out, L, l.start, "files/directories starting with '.' and '_' are ignored by default")
+  if ign:
+    for l in f.lines:
+      if l.verb == "ignore": gm_issue(&out, L, l.start, "ignore directive is not allowed")
+  # checkReplaceDirectives
+  var seen: {Str: Bool} = {}
+  for l in f.lines:
+    if l.verb != "replace": continue
+    let ai = idx_of(l.toks, "=>")
+    if ai < 1: continue
+    let old = gm_unq(l.toks[0])
+    let ov = gm_unq(l.toks[1]) if ai == 2 else ""
+    let np = gm_unq(l.toks[ai + 1]) if ai + 1 < l.toks.len else ""
+    let nv = gm_unq(l.toks[ai + 2]) if ai + 2 < l.toks.len else ""
+    var reason = ""
+    if not allow_all:
+      if nv.strip() == "":
+        if not allow_local: reason = "local replacement are not allowed: " + old
+      elif not (old in allow_list): reason = "replacement are not allowed: " + old
+    if reason != "":
+      gm_issue(&out, L, l.start, reason)
+      continue
+    if old == np and ov == nv:
+      gm_issue(&out, L, l.start, "the original module and the replacement are identical")
+      continue
+    if (old + ov) in seen: gm_issue(&out, L, l.start, "multiple replacement of the same module")
+    seen[old + ov] = true
+  # checkToolchainDirective
+  for l in f.lines:
+    if l.verb != "toolchain" or l.toks.len == 0: continue
+    if tc_forbid: gm_issue(&out, L, l.start, "toolchain directive is not allowed")
+    elif tc_pat != "":
+      let x = rx.compile(tc_pat)
+      if not rx.matches(x, gm_unq(l.toks[0])): gm_issue(&out, L, l.start, "toolchain directive ({gm_unq(l.toks[0])}) doesn't match the pattern '{tc_pat}'")
+  if gdb:
+    for l in f.lines:
+      if l.verb == "godebug": gm_issue(&out, L, l.start, "godebug directive is not allowed")
+  # checkGoVersionDirectives
+  if gv_pat != "":
+    for l in f.lines:
+      if l.verb != "go" or l.toks.len == 0: continue
+      let x = rx.compile(gv_pat)
+      if not rx.matches(x, gm_unq(l.toks[0])): gm_issue(&out, L, l.start, "go directive ({gm_unq(l.toks[0])}) doesn't match the pattern '{gv_pat}'")
+  return out
+
+# path.Clean
+fn clean_path(p: Str) -> Str:
+  if p == "": return "."
+  let rooted = p.startswith("/")
+  var parts: [Str] = []
+  for el in p.split("/"):
+    if el == "" or el == ".": continue
+    if el == "..":
+      if parts.len > 0 and parts[parts.len - 1] != "..":
+        var np: [Str] = []
+        for k in 0..parts.len - 1: np.push(parts[k] + "")
+        parts = np
+      elif not rooted: parts.push("..")
+      continue
+    parts.push(el + "")
+  let s = "/".join(parts)
+  if rooted: return "/" + s
+  if s == "": return "."
+  return s
+
+# The go.mod issues as a one-file package's (go.mod, relative to the working directory) through the
+# processors: what main adds to the packages' issues
+fn module_issues(fs: Fs, c: cfg.Cfg, own rxc: Memo[Str, rx.Rx], diff: Bool, ch: proc.Changed, var cnt: proc.Counts) -> [proc.Iss]:
+  if not cfg.is_enabled(c, "gomoddirectives"): return []
+  let src = fs.read("go.mod") else return []
+  let issues = gomoddirectives(c, src)
+  if issues.len == 0: return []
+  var p = pkg.new_pkg(".")
+  p.paths.push("go.mod")
+  p.srcs.push(src + "")
+  p.roots.push(-1)
+  var ls = [0]
+  for i in 0..src.len:
+    if src[i] == '\n': ls.push(i + 1)
+  p.lines.push(ls)
+  p.comments.push([])
+  p.gen.push(false)
+  p.strict_gen.push(false)
+  p.lax_gen.push(false)
+  p.hgen.push(false)
+  p.test.push(false)
+  p.bad.push(false)
+  var rs = proc.compile_all(c, rxc)
+  return proc.process_pkg(c, &rs, p, issues, &cnt, diff, ch)
+
+# ---- Masterminds/semver v3.5.0: versions and constraints (what gomodguard_v2 checks)
+
+type SemVer:
+  ok: Bool
+  major: Int
+  minor: Int
+  patch: Int
+  pre: Str
+
+fn sv_num(s: Str) -> Int:
+  var n = 0
+  for b in bytes(s): n = n * 10 + int(b - '0')
+  return n
+
+fn sv_pre_ok(p: Str) -> Bool:
+  for part in p.split("."):
+    if part == "": return false
+    var digits = true
+    for b in bytes(part):
+      if b < '0' or b > '9': digits = false
+      if not ((b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '-'): return false
+    if digits and part.len > 1 and part[0] == '0': return false
+  return true
+
+fn sv_meta_ok(p: Str) -> Bool:
+  for part in p.split("."):
+    if part == "": return false
+    for b in bytes(part):
+      if not ((b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '-'): return false
+  return true
+
+fn sv_digits(s: Str) -> Bool:
+  if s == "": return false
+  for b in bytes(s):
+    if b < '0' or b > '9': return false
+  return s.len == 1 or s[0] != '0'
+
+# NewVersion (v optional, minor and patch optional)
+fn sv_parse(v0: Str) -> SemVer:
+  var bad = SemVer(false, 0, 0, 0, "")
+  var v = v0 + ""
+  if v.startswith("v"): v = v[1..v.len]
+  let pi = v.find("+")
+  var meta = ""
+  if pi >= 0:
+    meta = v[pi + 1..v.len]
+    v = v[0..pi]
+    if not sv_meta_ok(meta): return bad
+  let di = v.find("-")
+  var pre = ""
+  if di >= 0:
+    pre = v[di + 1..v.len]
+    v = v[0..di]
+    if not sv_pre_ok(pre): return bad
+  let parts = v.split(".")
+  if parts.len > 3: return bad
+  for x in parts:
+    if not sv_digits(x): return bad
+  let mi = sv_num(parts[1]) if parts.len > 1 else 0
+  let pa = sv_num(parts[2]) if parts.len > 2 else 0
+  return SemVer(true, sv_num(parts[0]), mi, pa, pre)
+
+fn cmp_i(a: Int, b: Int) -> Int:
+  if a < b: return -1
+  if a > b: return 1
+  return 0
+
+fn pre_part_cmp(s: Str, o: Str) -> Int:
+  if s == o: return 0
+  if s == "": return -1 if o != "" else 1
+  if o == "": return 1
+  let sn = sv_all_digits(s)
+  let on = sv_all_digits(o)
+  if not sn and not on: return 1 if s > o else -1
+  if not on: return -1
+  if not sn: return 1
+  return 1 if sv_num(s) > sv_num(o) else -1
+
+fn sv_all_digits(s: Str) -> Bool:
+  if s == "": return false
+  for b in bytes(s):
+    if b < '0' or b > '9': return false
+  return true
+
+fn pre_cmp(a: Str, b: Str) -> Int:
+  let sp = a.split(".")
+  let op = b.split(".")
+  let n = sp.len if sp.len > op.len else op.len
+  for i in 0..n:
+    let d = pre_part_cmp(sp[i] if i < sp.len else "", op[i] if i < op.len else "")
+    if d != 0: return d
+  return 0
+
+fn sv_cmp(a: SemVer, b: SemVer) -> Int:
+  var d = cmp_i(a.major, b.major)
+  if d != 0: return d
+  d = cmp_i(a.minor, b.minor)
+  if d != 0: return d
+  d = cmp_i(a.patch, b.patch)
+  if d != 0: return d
+  if a.pre == "" and b.pre == "": return 0
+  if a.pre == "": return 1
+  if b.pre == "": return -1
+  return pre_cmp(a.pre, b.pre)
+
+type SvCon:
+  op: Str
+  orig: Str
+  con: SemVer
+  dirty: Bool
+  minor_dirty: Bool
+  patch_dirty: Bool
+
+type SvCons:
+  ok: Bool
+  groups: [[SvCon]]
+  pre: [Bool]
+
+const SV_CV = "v?([0-9|x|X|\\*]+)(\\.[0-9|x|X|\\*]+)?(\\.[0-9|x|X|\\*]+)?(-([0-9A-Za-z\\-]+(\\.[0-9A-Za-z\\-]+)*))?(\\+([0-9A-Za-z\\-]+(\\.[0-9A-Za-z\\-]+)*))?"
+const SV_OPS = "=||!=|>|<|>=|=>|<=|=<|~|~>|\\^"
+
+fn sv_isx(s: Str) -> Bool:
+  return s == "x" or s == "*" or s == "X"
+
+fn sv_grp(m: re.Match, s: Str, k: Int) -> Str:
+  return re.group_text(m, s, k)
+
+fn sv_constraints(c0: Str) -> SvCons:
+  var bad = SvCons(false, [], [])
+  if c0.len > 512: return bad
+  let rr = re.compile("\\s*(" + SV_CV + ")\\s+-\\s+(" + SV_CV + ")\\s*") else return bad
+  var c = c0 + ""
+  for m in re.finditer(rr, c0):
+    c = replace_first(c, c0[m.start..m.end], ">= " + sv_grp(m, c0, 1) + ", <= " + sv_grp(m, c0, 11) + " ")
+  let valid = re.compile("^(\\s*(" + SV_OPS + ")\\s*(" + SV_CV + ")\\s*)((?:\\s+|,\\s*)(" + SV_OPS + ")\\s*(" + SV_CV + ")\\s*)*$") else return bad
+  let find = re.compile("(" + SV_OPS + ")\\s*(" + SV_CV + ")") else return bad
+  let one = re.compile("^\\s*(" + SV_OPS + ")\\s*(" + SV_CV + ")\\s*$") else return bad
+  let ors = c.split("||")
+  if ors.len > 32: return bad
+  var out = SvCons(true, [], [])
+  for v in ors:
+    if re.search(valid, v) == nil: return bad
+    var cs: [Str] = []
+    for m in re.finditer(find, v): cs.push(v[m.start..m.end])
+    if cs.len == 0: cs.push(v + "")
+    var grp: [SvCon] = []
+    var haspre = false
+    for s in cs:
+      if s.len == 0:
+        grp.push(SvCon("", "", SemVer(true, 0, 0, 0, ""), true, false, false))
+        continue
+      let m = re.search(one, s) else return bad
+      let op = sv_grp(m, s, 1)
+      let orig = sv_grp(m, s, 2)
+      let g3 = sv_grp(m, s, 3)
+      let g4 = sv_grp(m, s, 4)
+      let g5 = sv_grp(m, s, 5)
+      let g6 = sv_grp(m, s, 6)
+      var ver = orig + ""
+      var md = false
+      var pd = false
+      var dirty = false
+      if sv_isx(g3) or g3 == "":
+        ver = "0.0.0" + g6
+        dirty = true
+      elif g4 == "" or sv_isx(g4[1..g4.len]):
+        md = true
+        dirty = true
+        ver = g3 + ".0.0" + g6
+      elif g5 == "" or sv_isx(g5[1..g5.len]):
+        dirty = true
+        pd = true
+        ver = g3 + g4 + ".0" + g6
+      let con = sv_parse(ver)
+      if not con.ok: return bad
+      if con.pre != "": haspre = true
+      grp.push(SvCon(op, orig, con, dirty, md, pd))
+    out.groups.push(grp)
+    out.pre.push(haspre)
+  return out
+
+fn sv_cons_str(cs: SvCons) -> Str:
+  var parts: [Str] = []
+  for g in cs.groups:
+    var xs: [Str] = []
+    for c in g: xs.push(c.op + c.orig)
+    parts.push(" ".join(xs))
+  return " || ".join(parts)
+
+fn sv_tilde(v: SemVer, c: SvCon) -> Bool:
+  if sv_cmp(v, c.con) < 0: return false
+  if c.con.major == 0 and c.con.minor == 0 and c.con.patch == 0 and not c.minor_dirty and not c.patch_dirty: return true
+  if v.major != c.con.major: return false
+  if v.minor != c.con.minor and not c.minor_dirty: return false
+  return true
+
+fn sv_check1(v: SemVer, c: SvCon, inc_pre: Bool) -> Bool:
+  if v.pre != "" and not inc_pre: return false
+  let op = c.op
+  if op == "" or op == "=":
+    if c.dirty: return sv_tilde(v, c)
+    return sv_cmp(v, c.con) == 0
+  if op == "!=":
+    if c.dirty:
+      if c.con.major != v.major: return true
+      if c.con.minor != v.minor and not c.minor_dirty: return true
+      if c.minor_dirty: return false
+      if c.con.patch != v.patch and not c.patch_dirty: return true
+      if c.patch_dirty:
+        if v.pre != "" or c.con.pre != "": return pre_cmp(v.pre, c.con.pre) != 0
+        return false
+    return sv_cmp(v, c.con) != 0
+  if op == ">":
+    if not c.dirty: return sv_cmp(v, c.con) == 1
+    if v.major > c.con.major: return true
+    if v.major < c.con.major: return false
+    if c.minor_dirty: return false
+    if c.patch_dirty: return v.minor > c.con.minor
+    return sv_cmp(v, c.con) == 1
+  if op == "<": return sv_cmp(v, c.con) < 0
+  if op == ">=" or op == "=>": return sv_cmp(v, c.con) >= 0
+  if op == "<=" or op == "=<":
+    if not c.dirty: return sv_cmp(v, c.con) <= 0
+    if v.major > c.con.major: return false
+    if v.major == c.con.major and v.minor > c.con.minor and not c.minor_dirty: return false
+    return true
+  if op == "~" or op == "~>": return sv_tilde(v, c)
+  # ^
+  if sv_cmp(v, c.con) < 0: return false
+  if c.con.major > 0 or c.minor_dirty: return v.major == c.con.major
+  if c.con.major == 0 and v.major > 0: return false
+  if c.con.minor > 0 or c.patch_dirty: return v.minor == c.con.minor
+  if c.con.minor == 0 and v.minor > 0: return false
+  return c.con.patch == v.patch
+
+fn sv_check(cs: SvCons, v: SemVer) -> Bool:
+  for i in 0..cs.groups.len:
+    var joy = true
+    for c in cs.groups[i]:
+      if not sv_check1(v, c, cs.pre[i]):
+        joy = false
+        break
+    if joy: return true
+  return false
+
+# ---- gomodguard_v2
+
+type GgRule:
+  module: Str
+  mtype: Str
+  has_ver: Bool
+  ver: SvCons
+  recs: [Str]
+  reason: Str
+  rx: rx.Rx
+
+type GgMod:
+  name: Str
+  reasons: [Str]
+
+fn gg_rules(c: cfg.Cfg, key: Str) -> [GgRule]:
+  var out: [GgRule] = []
+  let s = cfg.lsettings(c, "gomodguard_v2")
+  let n = doc.get(c.d, s, key)
+  if n < 0 or c.d.kind[n] != doc.K_SEQ: return out
+  for k in c.d.kids[n]:
+    let mt = doc.str_of(c.d, doc.get(c.d, k, "match-type"), "")
+    let mod = doc.str_of(c.d, doc.get(c.d, k, "module"), "")
+    let vs = doc.str_of(c.d, doc.get(c.d, k, "version"), "")
+    var cons = SvCons(false, [], [])
+    if vs != "": cons = sv_constraints(vs)
+    out.push(GgRule(mod, mt, vs != "", cons, doc.strs_of(c.d, doc.get(c.d, k, "recommendations")), doc.str_of(c.d, doc.get(c.d, k, "reason"), ""), rx.compile(mod.strip() if mt == "regex" else "^$")))
+  return out
+
+fn gg_match(r: GgRule, name: Str) -> Bool:
+  if r.mtype == "prefix": return name.strip().lower().startswith(r.module.strip().lower())
+  if r.mtype == "regex": return rx.matches(r.rx, name.strip())
+  return name.strip() == r.module.strip()
+
+# ruleIndex.bestMatch: exact, then the longest prefix, then regexes by pattern; the last rule of a
+# module wins (the lookup map)
+fn gg_best(rules: [GgRule], name: Str) -> Int:
+  let tn = name.strip()
+  var best = -1
+  for i in 0..rules.len:
+    if rules[i].mtype != "prefix" and rules[i].mtype != "regex" and rules[i].module.strip() == tn: best = gg_last(rules, i)
+  if best >= 0: return best
+  var bl = -1
+  for i in 0..rules.len:
+    if rules[i].mtype != "prefix": continue
+    let j = gg_last(rules, i)
+    if rules[j].mtype != "prefix": continue
+    if rules[i].module.len > bl and gg_match(rules[j], name):
+      bl = rules[i].module.len
+      best = j
+  if best >= 0: return best
+  var bk = ""
+  for i in 0..rules.len:
+    if rules[i].mtype != "regex": continue
+    let j = gg_last(rules, i)
+    if rules[j].mtype != "regex": continue
+    if (best < 0 or rules[i].module < bk) and gg_match(rules[j], name):
+      bk = rules[i].module + ""
+      best = j
+  return best
+
+fn gg_last(rules: [GgRule], i: Int) -> Int:
+  var j = i
+  for k in i + 1..rules.len:
+    if rules[k].module == rules[i].module: j = k
+  return j
+
+fn gg_block_reason(r: GgRule, ver: Str) -> Str:
+  var sb = ""
+  if r.has_ver: sb = "version `{ver}` is blocked because it does not meet the version constraint `{sv_cons_str(r.ver)}`."
+  let n = r.recs.len
+  if n > 0:
+    if sb.len > 0: sb += " "
+    for i in 0..n:
+      if n == 1: sb += "`{r.recs[i]}` is a recommended module."
+      elif i + 1 != n and i + 1 == n - 1: sb += "`{r.recs[i]}` "
+      elif i + 1 != n: sb += "`{r.recs[i]}`, "
+      else: sb += "and `{r.recs[i]}` are recommended modules."
+  if r.reason != "":
+    var rs = r.reason + ""
+    while rs.endswith("."): rs = rs[0..rs.len - 1]
+    if sb.len > 0: sb += " " + rs + "."
+    else: sb += rs + "."
+  return sb
+
+fn gg_join(a: Str, b: Str) -> Str:
+  if b.startswith("/"): return clean_path(b)
+  return clean_path(a + "/" + b)
+
+# Processor.SetBlockedModules: the modules go.mod requires that are blocked, with their reasons
+# (holes "%s" for the package)
+fn gg_blocked(fs: Fs, c: cfg.Cfg, src: Str) -> [GgMod]:
+  let f = gm_parse(src)
+  let blocked = gg_rules(c, "blocked")
+  let allowed = gg_rules(c, "allowed")
+  var cur = ""
+  for l in f.lines:
+    if l.verb == "module" and l.toks.len > 0: cur = gm_unq(l.toks[0])
+  var out: [GgMod] = []
+  let inlist = "import of package `%s` is blocked because the module is in the blocked modules list."
+  for l in f.lines:
+    if l.verb != "require" or l.toks.len < 2: continue
+    let name = gm_unq(l.toks[0]).strip()
+    let ver = gm_unq(l.toks[1]).strip()
+    var reasons: [Str] = []
+    var bi = gg_best(blocked, name)
+    if bi >= 0:
+      for r in blocked[bi].recs:
+        if cur.strip() == r.strip(): bi = -1
+    var done = false
+    if bi >= 0 and blocked[bi].has_ver:
+      let v = sv_parse(ver)
+      if not v.ok:
+        reasons.push(inlist + " unable to parse version `{ver}`: invalid semantic version")
+        done = true
+      elif not sv_check(blocked[bi].ver, v): bi = -1
+    if not done and bi >= 0:
+      reasons.push(inlist + " " + gg_block_reason(blocked[bi], ver))
+      done = true
+    if not done and allowed.len > 0:
+      var ok = false
+      var wrong = -1
+      let ai = gg_best(allowed, name)
+      if ai >= 0:
+        if not allowed[ai].has_ver: ok = true
+        else:
+          let v = sv_parse(ver)
+          if not v.ok:
+            reasons.push("import of package `%s` is blocked because the module version `{ver}` could not be parsed: invalid semantic version")
+            ok = true
+          elif sv_check(allowed[ai].ver, v): ok = true
+          else: wrong = ai
+      if not ok:
+        if wrong >= 0: reasons.push("import of package `%s` is blocked because version `{ver}` does not meet the allowed version constraint `{sv_cons_str(allowed[wrong].ver)}`.")
+        else: reasons.push("import of package `%s` is blocked because the module is not in the allowed modules list.")
+    if reasons.len > 0: gg_add(&out, name, reasons)
+  if tail_core.sbool(c, "gomodguard_v2", "local-replace-directives", false):
+    for l in f.lines:
+      if l.verb != "replace": continue
+      let ai = idx_of(l.toks, "=>")
+      if ai < 1 or ai + 1 >= l.toks.len or ai + 2 < l.toks.len: continue
+      let np = gm_unq(l.toks[ai + 1])
+      if np == "": continue
+      let old = gm_unq(l.toks[0])
+      let dir = gg_join(c.cwd, np)
+      var at = false
+      let msrc = fs.read(dir + "/go.mod") else ""
+      if msrc != "":
+        let mf = gm_parse(msrc)
+        for ml in mf.lines:
+          if ml.verb == "module" and ml.toks.len > 0 and gm_unq(ml.toks[0]) == old: at = true
+      if not at: gg_add(&out, old, ["import of package `%s` is blocked because the module has a local replace directive."])
+  return out
+
+fn gg_add(var out: [GgMod], name: Str, reasons: [Str]):
+  for i in 0..out.len:
+    if out[i].name == name:
+      for r in reasons: out[i].reasons.push(r + "")
+      return
+  var rs: [Str] = []
+  for r in reasons: rs.push(r + "")
+  out.push(GgMod(name + "", rs))
+
+fn gg_in_module(pk: Str, mod: Str) -> Bool:
+  let pp = pk.split("/")
+  let mp = mod.split("/")
+  var n = 0
+  for i in 0..mp.len:
+    if pp.len > i and pp[i] == mp[i]: n += 1
+  if n != mp.len: return false
+  if pp.len > mp.len:
+    let nx = pp[mp.len]
+    if nx.len >= 2 and nx[0] == 'v' and nx[1] >= '0' and nx[1] <= '9': return false
+  return true
+
+fn gomodguard_v2(fs: Fs, g: tc.Prog, var l: tail_core.L, p: pkg.Pkg, c: cfg.Cfg):
+  let src = fs.read("go.mod") else return
+  let mods = gg_blocked(fs, c, src)
+  if mods.len == 0: return
+  let t = g.pk[l.pi].t
+  for fi in 0..g.pk[l.pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    for im in ast.items(t, t.b[g.pk[l.pi].roots[fi]]):
+      let path = tc.unquote(tail_core.nm(t, t.b[im])).strip()
+      for m in mods:
+        if not gg_in_module(path, m.name): continue
+        for r in m.reasons: l.out.push(pkg.Issue(fi, t.pos[im], "gomodguard_v2", go_sprintf1(r, path), l.out.len, -1, "", false, ""))
+        break
+
+fn idx_of(xs: [Str], x: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == x: return i
+  return -1
+
+fn replace_first(s: Str, old: Str, new: Str) -> Str:
+  let i = s.find(old)
+  if i < 0: return s + ""
+  return s[0..i] + new + s[i + old.len..s.len]
+
+# fmt.Sprintf(format, arg) for one string argument
+fn go_sprintf1(f: Str, arg: Str) -> Str:
+  var out = ""
+  var used = false
+  var i = 0
+  while i < f.len:
+    let c = f[i]
+    if c != '%':
+      let j0 = f.find("%", i)
+      let j = f.len if j0 < 0 else j0
+      out += f[i..j]
+      i = j
+      continue
+    i += 1
+    while i < f.len and (f[i] == '+' or f[i] == '-' or f[i] == '#' or f[i] == ' ' or f[i] == '0'): i += 1
+    while i < f.len and ((f[i] >= '0' and f[i] <= '9') or f[i] == '.'): i += 1
+    if i >= f.len:
+      out += "%!(NOVERB)"
+      break
+    let v = f[i..i + 1]
+    i += 1
+    if v == "%":
+      out += "%"
+      continue
+    if used:
+      out += "%!" + v + "(MISSING)"
+      continue
+    used = true
+    if v == "s" or v == "v": out += arg
+    elif v == "q": out += go_quote_str(arg)
+    else: out += "%!" + v + "(string=" + arg + ")"
+  if not used: out += "%!(EXTRA string=" + arg + ")"
+  return out
+
+# yaml.v3's encoding of a string scalar
+fn yaml_scalar(s: Str) -> Str:
+  if s == "": return "\"\""
+  let lo = s.lower()
+  var plain_other = lo in ["true", "false", "yes", "no", "on", "off", "y", "n", "null", "~"]
+  if not plain_other:
+    var t = s + ""
+    if t.startswith("+") or t.startswith("-"): t = t[1..t.len]
+    var num = t.len > 0
+    var seen_digit = false
+    for b in bytes(t):
+      if b >= '0' and b <= '9': seen_digit = true
+      elif not (b == '.' or b == '_' or b == 'e' or b == 'E' or b == '+' or b == '-'): num = false
+    if num and seen_digit: plain_other = true
+    if lo in [".inf", "-.inf", "+.inf", ".nan"]: plain_other = true
+    if t.startswith("0x") or t.startswith("0o") or t.startswith("0b"):
+      var ok = t.len > 2
+      for b in bytes(t[2..t.len]):
+        if not ((b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F') or b == '_'): ok = false
+      if ok: plain_other = true
+  if "\n" in s or plain_other: return go_quote_str(s)
+  let f = s[0]
+  var quote = s[0..1] in [",", "[", "]", "{{", "}}", "#", "&", "*", "!", "|", ">", "'", "\"", "%", "@", "`"]
+  if (f == '-' or f == '?' or f == ':') and (s.len == 1 or s[1] == ' '): quote = true
+  if f == ' ' or s[s.len - 1] == ' ' or ": " in s or " #" in s or s.endswith(":") or "\t" in s: quote = true
+  if quote: return "'" + s.replace("'", "''") + "'"
+  return s + ""
+
+# gomodguard.Migration's gomodguard_v2 settings, as golangci-lint logs them (YAML, newlines and quotes
+# escaped)
+fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
+  var y = "linters:\n  enable:\n    - gomodguard_v2\n"
+  let s = cfg.lsettings(c, "gomodguard")
+  let mods = doc.strs_of(c.d, doc.at(c.d, s, "allowed.modules"))
+  let doms = doc.strs_of(c.d, doc.at(c.d, s, "allowed.domains"))
+  let bl = doc.at(c.d, s, "blocked.modules")
+  let lrd = doc.bool_of(c.d, doc.at(c.d, s, "blocked.local-replace-directives"), false)
+  var blocked: [Str] = []
+  if bl >= 0 and c.d.kind[bl] == doc.K_SEQ:
+    for m in c.d.kids[bl]:
+      if c.d.kind[m] != doc.K_MAP: continue
+      for i in 0..c.d.keys[m].len:
+        let v = c.d.kids[m][i]
+        var e = "        - module: " + yaml_scalar(c.d.keys[m][i]) + "\n"
+        let recs = doc.strs_of(c.d, doc.get(c.d, v, "recommendations"))
+        if recs.len > 0:
+          e += "          recommendations:\n"
+          for r in recs: e += "            - " + yaml_scalar(r) + "\n"
+        let reason = doc.str_of(c.d, doc.get(c.d, v, "reason"), "")
+        if reason != "": e += "          reason: " + yaml_scalar(reason) + "\n"
+        blocked.push(e)
+  if mods.len == 0 and doms.len == 0 and blocked.len == 0 and not lrd: return esc_log(y)
+  y += "  settings:\n    gomodguard_v2:\n"
+  if mods.len + doms.len > 0:
+    y += "      allowed:\n"
+    for m in mods: y += "        - module: " + yaml_scalar(m) + "\n"
+    for d in doms: y += "        - module: " + yaml_scalar(d + "/.*") + "\n          match-type: regex\n"
+  if blocked.len > 0:
+    y += "      blocked:\n"
+    for e in blocked: y += e
+  if lrd: y += "      local-replace-directives: true\n"
+  return esc_log(y)
+
+fn esc_log(s: Str) -> Str:
+  return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+# ---- decorder (gitlab.com/bosi/decorder v0.4.2)
+
+fn dec_tok(t: ast.Ast, d: Int) -> Str:
+  let f = t.f[d]
+  if f == scan.K_TYPE: return "type"
+  if f == scan.K_CONST: return "const"
+  if f == scan.K_VAR: return "var"
+  if f == scan.K_IMPORT: return "import"
+  return ""
+
+# isToLate: the later kind already seen, "" when none
+fn dec_too_late(order: [Str], counts: {Str: Int}, tok: Str) -> Str:
+  for i in 0..order.len:
+    if order[i] == tok:
+      for j in i + 1..order.len:
+        if counts.get(order[j], 0) > 0: return order[j] + ""
+      return ""
+  return ""
+
+fn dec_name(t: ast.Ast, d: Int) -> Str:
+  for s in ast.items(t, t.a[d]):
+    if t.k[s] == ast.N_VALUESPEC and t.a[s] > 0 and ast.count(t, t.a[s]) > 0: return t.names[t.s[ast.item(t, t.a[s], 0)]] + ""
+  return ""
+
+fn decorder(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "decorder"
+  let t = g.pk[pi].t
+  var order_s = "type,const,var,func"
+  if tail_core.sis(c, LN, "dec-order"): order_s = ",".join(tail_core.sstrs(c, LN, "dec-order"))
+  var order: [Str] = []
+  for x in order_s.split(","): order.push(x.strip())
+  let iuv = tail_core.sbool(c, LN, "ignore-underscore-vars", false)
+  let no_num = tail_core.sbool(c, LN, "disable-dec-num-check", true)
+  var num_off: {Str: Bool} = {}
+  num_off["type"] = tail_core.sbool(c, LN, "disable-type-dec-num-check", false)
+  num_off["const"] = tail_core.sbool(c, LN, "disable-const-dec-num-check", false)
+  num_off["var"] = tail_core.sbool(c, LN, "disable-var-dec-num-check", false)
+  let no_order = tail_core.sbool(c, LN, "disable-dec-order-check", true)
+  let no_init = tail_core.sbool(c, LN, "disable-init-func-first-check", true)
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let nodes = dec_preorder(t, g.pk[pi].roots[fi])
+    if not (no_num and no_order):
+      var counts: {Str: Int} = {}
+      var fstart: [Int] = []
+      var fend: [Int] = []
+      for n in nodes:
+        let k = t.k[n]
+        if k == ast.N_FUNCDECL:
+          fstart.push(t.pos[n])
+          fend.push(t.end[n])
+          counts["func"] = counts.get("func", 0) + 1
+          if not no_order:
+            let late = dec_too_late(order, counts, "func")
+            if late != "": tail_core.report(g, &l, n, t.pos[n], LN, "func must not be placed after " + late + " (desired order: " + order_s + ")")
+          continue
+        if k != ast.N_GENDECL: continue
+        var inside = false
+        for i in 0..fstart.len:
+          if fstart[i] < t.pos[n] and fend[i] > t.pos[n]: inside = true
+        if inside: continue
+        let tok = dec_tok(t, n)
+        if tok == "type" or tok == "const" or tok == "var":
+          if not (iuv and dec_name(t, n) == "_"):
+            counts[tok] = counts.get(tok, 0) + 1
+            if not no_num and not num_off[tok] and counts[tok] > 1: tail_core.report(g, &l, n, t.pos[n], LN, "multiple \"" + tok + "\" declarations are not allowed; use parentheses instead")
+        if not no_order:
+          let late = dec_too_late(order, counts, tok)
+          if late != "": tail_core.report(g, &l, n, t.pos[n], LN, tok + " must not be placed after " + late + " (desired order: " + order_s + ")")
+    if not no_init:
+      var non_init = false
+      for n in nodes:
+        if t.k[n] != ast.N_FUNCDECL: continue
+        if t.a[n] <= 0 and tail_core.nm(t, t.b[n]) == "init":
+          if non_init: tail_core.report(g, &l, n, t.pos[n], LN, "init func must be the first function in file")
+        else: non_init = true
+
+# The file's declarations, function literals' included, in ast.Inspect's order
+fn dec_preorder(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  var st = [root]
+  while st.len > 0:
+    let n = st.pop()
+    let k = t.k[n]
+    if k == ast.N_FUNCDECL or k == ast.N_GENDECL: out.push(n)
+    if k == ast.N_LIST:
+      var i = t.b[n] - 1
+      while i >= 0:
+        st.push(t.L[t.a[n] + i])
+        i -= 1
+      continue
+    for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+      if x > 0: st.push(x)
+  return out
+
+# ---- embeddedstructfieldcheck (manuelarte/embeddedstructfieldcheck v0.4.0)
+
+fn esfc(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "embeddedstructfieldcheck"
+  let t = g.pk[pi].t
+  let empty_line = tail_core.sbool(c, LN, "empty-line", true)
+  let forbid = tail_core.sbool(c, LN, "forbid-mutex", false)
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let src = p.srcs[fi]
+    let cm = p.comments[fi]
+    let ls = p.lines[fi]
+    for st in dec_kind(t, g.pk[pi].roots[fi], ast.N_STRUCTTYPE):
+      var last_emb = -1
+      var first_reg = -1
+      var misplaced = false
+      for f in ast.items(t, t.a[st]):
+        if t.a[f] <= 0 or ast.count(t, t.a[f]) == 0:
+          if forbid:
+            var ty = t.b[f]
+            if t.k[ty] == ast.N_STAR: ty = t.a[ty]
+            if t.k[ty] == ast.N_SELECTOR and t.k[t.a[ty]] == ast.N_IDENT:
+              let pk = tail_core.nm(t, t.a[ty])
+              let sel = tail_core.nm(t, t.b[ty])
+              if pk == "sync" and (sel == "Mutex" or sel == "RWMutex"): tail_core.report(g, &l, ty, t.pos[ty], LN, pk + "." + sel + " should not be embedded")
+          last_emb = f
+          if first_reg >= 0:
+            tail_core.report(g, &l, f, t.pos[f], LN, "embedded fields should be listed before regular fields")
+            misplaced = true
+            break
+        elif first_reg < 0: first_reg = f
+      if misplaced or not empty_line or last_emb < 0 or first_reg < 0: continue
+      let line = pkg.line_of(ls, t.end[last_emb])
+      var at = t.pos[first_reg]
+      let dg = deprecated.doc_group(src, cm, t.pos[first_reg])
+      if dg.len > 0: at = cm[dg[0]]
+      if pkg.line_of(ls, at) != line + 2:
+        let fix = ",\"SuggestedFixes\":[{{\"Message\":\"adding extra line separating embedded fields from regular fields\",\"TextEdits\":[{{\"Pos\":{at},\"End\":{at},\"NewText\":\"" + b64encode("\n\n") + "\"}}]}}]"
+        l.out.push(pkg.Issue(fi, t.pos[last_emb], LN, "there must be an empty line separating embedded fields from regular fields", l.out.len, -1, "", false, fix))
+
+# The file's nodes of kind k in ast.Inspect's order
+fn dec_kind(t: ast.Ast, root: Int, kind: Int) -> [Int]:
+  var out: [Int] = []
+  var st = [root]
+  while st.len > 0:
+    let n = st.pop()
+    let k = t.k[n]
+    if k == kind: out.push(n)
+    if k == ast.N_LIST:
+      var i = t.b[n] - 1
+      while i >= 0:
+        st.push(t.L[t.a[n] + i])
+        i -= 1
+      continue
+    for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+      if x > 0: st.push(x)
+  return out

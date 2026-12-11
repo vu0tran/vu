@@ -1,0 +1,2605 @@
+# Long-tail linters, group c (golangci-lint 2.14.0's pinned versions). names() lists what's ported
+# (cfg.tail_c() has the same list); run calls each enabled one.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import tail_core
+import printers
+import sc_g4
+import vet
+import scan
+import rx
+import resolve
+import format
+import sc_g1
+import sc_g3
+import errcheck
+import ginkgo
+import modern
+from tail_core import L
+from scan import K_CONST, K_VAR, K_TYPE, K_IMPORT
+
+fn names() -> [Str]:
+  return ["arangolint", "clickhouselint", "ginkgolinter", "grouper", "iface", "inamedparam", "interfacebloat", "intrange", "iotamixing", "ireturn", "loggercheck", "maintidx", "mirror", "modernize", "musttag"]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
+  var l = L(pi, [])
+  if cfg.is_enabled(c, "grouper"): grouper(g, &l, p, c)
+  if cfg.is_enabled(c, "iface"): iface(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "inamedparam"): inamedparam(g, &l, c, nodes)
+  if cfg.is_enabled(c, "interfacebloat"): interfacebloat(g, &l, c, nodes)
+  if cfg.is_enabled(c, "intrange"): intrange(&g, fs, &l, p, nodes)
+  if cfg.is_enabled(c, "iotamixing"): iotamixing(g, &l, c, nodes)
+  if cfg.is_enabled(c, "ireturn"): ireturn(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "maintidx"): maintidx(g, &l, p, c)
+  if cfg.is_enabled(c, "loggercheck"): loggercheck(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "mirror"): mirror(&g, fs, &l, p, nodes)
+  if cfg.is_enabled(c, "musttag"): musttag(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "clickhouselint"): clickhouselint(&g, fs, &l, nodes)
+  if cfg.is_enabled(c, "arangolint"): arangolint(&g, fs, &l, p)
+  if cfg.is_enabled(c, "ginkgolinter"): ginkgo.ginkgolinter(&g, fs, &l, p, c)
+  # (modernize without embedlit, whose rewrites need go1.27 files)
+  if cfg.is_enabled(c, "modernize"): modern.modernize(&g, fs, &l, p, c)
+  tail_core.flush(&l, &issues)
+
+# ---- grouper (leonklingele/grouper v1.1.2)
+
+fn grouper(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  for fi in 0..p.roots.len:
+    let decls = ast.items(t, t.c[p.roots[fi]])
+    gr_kind(g, &l, decls, K_CONST, "const", tail_core.sbool(c, "grouper", "const-require-single-const", false), tail_core.sbool(c, "grouper", "const-require-grouping", false), false)
+    gr_kind(g, &l, decls, K_IMPORT, "import", tail_core.sbool(c, "grouper", "import-require-single-import", false), tail_core.sbool(c, "grouper", "import-require-grouping", false), true)
+    gr_kind(g, &l, decls, K_TYPE, "type", tail_core.sbool(c, "grouper", "type-require-single-type", false), tail_core.sbool(c, "grouper", "type-require-grouping", false), false)
+    gr_kind(g, &l, decls, K_VAR, "var", tail_core.sbool(c, "grouper", "var-require-single-var", false), tail_core.sbool(c, "grouper", "var-require-grouping", false), false)
+
+fn gr_kind(g: tc.Prog, var l: L, decls: [Int], tok: Int, word: Str, single: Bool, grouping: Bool, imp: Bool):
+  let t = g.pk[l.pi].t
+  var ds: [Int] = []
+  for d in decls:
+    if t.k[d] == ast.N_GENDECL and t.f[d] == tok: ds.push(d)
+  if ds.len == 0: return
+  if single and ds.len > 1:
+    if imp: tail_core.report(g, &l, ds[1], t.pos[ds[1]], "grouper", "should only use a single 'import' declaration, {ds.len} found")
+    else: tail_core.report(g, &l, ds[1], t.pos[ds[1]], "grouper", "should only use a single global '" + word + "' declaration, {ds.len} found")
+    for i in 2..ds.len: related(g, &l, ds[i], t.pos[ds[i]], "grouper", "grouper", "found here")
+  if grouping:
+    var ung: [Int] = []
+    for d in ds:
+      if t.s[d] != 1: ung.push(d)
+    if ung.len > 0:
+      let d = ung[0]
+      if imp: tail_core.report(g, &l, d, t.pos[d], "grouper", "should only use grouped 'import' declarations")
+      else: tail_core.report(g, &l, d, t.pos[d], "grouper", "should only use grouped global '" + word + "' declarations")
+      for i in 1..ung.len: related(g, &l, ung[i], t.pos[ung[i]], "grouper", "grouper", "found here")
+
+# A diagnostic's related information, as golangci-lint makes an issue of it (in another file: at the
+# diagnostic's own position, which the caller then passes)
+fn related(g: tc.Prog, var l: L, n: Int, pos: Int, linter: Str, analyzer: Str, msg: Str):
+  tail_core.report(g, &l, n, pos, linter, analyzer + "(related information): " + msg)
+
+# ---- inamedparam (macabu/inamedparam v0.2.0)
+
+fn inamedparam(g: tc.Prog, var l: L, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  let skip1 = tail_core.sbool(c, "inamedparam", "skip-single-param", false)
+  for n in nodes:
+    if t.k[n] != ast.N_IFACETYPE: continue
+    for m in ast.items(t, t.a[n]):
+      let ft = t.b[m]
+      if ft <= 0 or t.k[ft] != ast.N_FUNCTYPE: continue
+      if t.a[m] < 0 or ast.count(t, t.a[m]) == 0: continue
+      let mname = tail_core.nm(t, ast.item(t, t.a[m], 0))
+      if skip1 and ast.count(t, t.b[ft]) == 1: continue
+      for prm in ast.items(t, t.b[ft]):
+        if t.a[prm] >= 0 and ast.count(t, t.a[prm]) > 0: continue
+        let ty = t.b[prm]
+        var s = ""
+        if t.k[ty] == ast.N_SELECTOR:
+          if t.k[t.a[ty]] == ast.N_IDENT: s = tail_core.nm(t, t.a[ty]) + "."
+          s = s + tail_core.nm(t, t.b[ty])
+        elif t.k[ty] == ast.N_IDENT: s = tail_core.nm(t, ty)
+        if s != "": tail_core.report(g, &l, prm, t.pos[ty], "inamedparam", "interface method " + mname + " must have named param for type " + s)
+        else: tail_core.report(g, &l, prm, t.pos[ty], "inamedparam", "interface method " + mname + " must have all named params")
+
+# ---- interfacebloat (sashamelentyev/interfacebloat v1.1.0)
+
+fn interfacebloat(g: tc.Prog, var l: L, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  let mx = tail_core.sint(c, "interfacebloat", "max", 10)
+  for n in nodes:
+    if t.k[n] != ast.N_IFACETYPE: continue
+    let k = ast.count(t, t.a[n])
+    if k > mx: tail_core.report(g, &l, n, t.pos[n], "interfacebloat", "the interface has more than {mx} methods: {k}")
+
+# ---- iotamixing (AdminBenni/iota-mixing v1.0.0)
+
+fn iotamixing(g: tc.Prog, var l: L, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  let indiv = tail_core.sbool(c, "iotamixing", "report-individual", false)
+  for d in nodes:
+    if t.k[d] != ast.N_GENDECL or t.f[d] != K_CONST: continue
+    var found = false
+    var valued: [Int] = []
+    for sp in ast.items(t, t.a[d]):
+      if t.k[sp] != ast.N_VALUESPEC: continue
+      var has = false
+      for v in ast.items(t, t.c[sp]):
+        if t.k[v] == ast.N_IDENT and tail_core.nm(t, v) == "iota": has = true
+      if has: found = true
+      elif ast.count(t, t.c[sp]) > 0: valued.push(sp)
+    if not found: continue
+    if indiv:
+      for sp in valued:
+        var names: [Str] = []
+        for x in ast.items(t, t.a[sp]): names.push(tail_core.nm(t, x))
+        tail_core.report(g, &l, sp, t.pos[sp], "iotamixing", ", ".join(names) + " is a const with r-val in same const block as iota. keep iotas in separate const blocks")
+    elif valued.len > 0: tail_core.report(g, &l, d, t.pos[d], "iotamixing", "iota mixing. keep iotas in separate blocks to consts with r-val")
+
+# ---- comments: go/parser's doc and line comments
+
+# The file's comment groups: start, end, first comment's index (in p.comments, /3), number of
+# comments, 1 for a group that starts on the line of the token before it (a line comment's)
+fn cgroups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  while i < cm.len:
+    let gs = i
+    var n = 1
+    var lc = 0
+    if cm[i + 2] > 0 and pkg.line_of(lines, cm[i + 2]) == pkg.line_of(lines, cm[i]):
+      n = 0
+      lc = 1
+    var endl = pkg.line_of(lines, cm[i + 1])
+    var j = i + 3
+    while j < cm.len and cm[j + 2] == cm[gs + 2] and pkg.line_of(lines, cm[j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[j + 1])
+      j += 3
+    out.push(cm[gs])
+    out.push(cm[j - 2])
+    out.push(gs / 3)
+    out.push((j - gs) / 3)
+    out.push(lc)
+    i = j
+  return out
+
+# The doc comment group of the token at pos (its index in groups / 5, -1 for none): the last group
+# ending on the line above it, not a line comment
+fn doc_group(p: pkg.Pkg, fi: Int, groups: [Int], pos: Int) -> Int:
+  let ln = pkg.line_of(p.lines[fi], pos)
+  var k = 0
+  var found = -1
+  while k < groups.len:
+    if groups[k + 1] <= pos and groups[k + 4] == 0 and pkg.line_of(p.lines[fi], groups[k + 1]) == ln - 1:
+      found = k / 5
+    if groups[k] > pos: break
+    k += 5
+  return found
+
+# The line comment group after a node ending at end (-1 for none)
+fn line_group(p: pkg.Pkg, fi: Int, groups: [Int], end: Int) -> Int:
+  let cm = p.comments[fi]
+  var k = 0
+  while k < groups.len:
+    if groups[k + 4] == 1 and cm[groups[k + 2] * 3 + 2] == end: return k / 5
+    k += 5
+  return -1
+
+fn group_texts(p: pkg.Pkg, fi: Int, groups: [Int], gi: Int) -> [Str]:
+  var out: [Str] = []
+  if gi < 0: return out
+  let cm = p.comments[fi]
+  let first = groups[gi * 5 + 2]
+  for j in 0..groups[gi * 5 + 3]:
+    let c = first + j
+    out.push(p.srcs[fi][cm[c * 3]..cm[c * 3 + 1]])
+  return out
+
+# ---- iface (uudashr/iface v1.5.1)
+
+# directive.ShouldIgnore
+fn iface_ignored(texts: [Str], name: Str) -> Bool:
+  for c in texts:
+    let s = c.strip()
+    if s == "//iface:ignore": return true
+    if s.startswith("//iface:ignore="):
+      let v = s[15..s.len].strip()
+      if v == "": return true
+      for x in v.split(","):
+        if x.strip() == name: return true
+      return false
+  return false
+
+type IfSpec:
+  decl: Int
+  spec: Int
+  fi: Int
+
+fn iface(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  var en = tail_core.sstrs(c, "iface", "enable")
+  var names: [Str] = []
+  for x in sorted(en):
+    if names.len == 0 or names[names.len - 1] != x: names.push(x + "")
+  if names.len == 0: names = ["identical"]
+  var groups: [[Int]] = []
+  for fi in 0..p.roots.len: groups.push(cgroups(p, fi))
+  let st = doc.get(c.d, cfg.lsettings(c, "iface"), "settings")
+  for an in names:
+    if an == "identical": if_identical(&g, fs, &l, p, nodes, groups)
+    elif an == "unused": if_unused(&g, fs, &l, p, c, st, nodes, groups)
+    elif an == "unexported": if_unexported(&g, fs, &l, p, nodes, groups)
+    elif an == "unusedmethod": if_unusedmethod(&g, fs, &l, p, c, st, nodes, groups)
+    elif an == "opaque": if_opaque(&g, fs, &l, p, nodes, groups)
+
+fn if_specs(g: tc.Prog, pi: Int, p: pkg.Pkg, nodes: [Int], groups: [[Int]], an: Str) -> [IfSpec]:
+  let t = g.pk[pi].t
+  var out: [IfSpec] = []
+  for d in nodes:
+    if t.k[d] != ast.N_GENDECL or t.f[d] != K_TYPE: continue
+    let fi = t.file[d]
+    if iface_ignored(group_texts(p, fi, groups[fi], doc_group(p, fi, groups[fi], t.pos[d])), an): continue
+    for sp in ast.items(t, t.a[d]):
+      if t.k[sp] != ast.N_TYPESPEC or tail_core.kd(t, t.c[sp]) != ast.N_IFACETYPE: continue
+      if t.s[d] == 1 and iface_ignored(group_texts(p, fi, groups[fi], doc_group(p, fi, groups[fi], t.pos[sp])), an): continue
+      out.push(IfSpec(d, sp, fi))
+  return out
+
+fn if_report(g: tc.Prog, var l: L, n: Int, pos: Int, an: Str, msg: Str, fix: Str):
+  let fi = g.pk[l.pi].t.file[n]
+  tail_core.report_fix(&l, fi, pos, "iface", an + ": " + msg, fix)
+
+fn empty_fix(start: Int, end: Int, label: Str) -> Str:
+  return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[{{\"Pos\":{start},\"End\":{end},\"NewText\":\"\"}}]}}]"
+
+fn if_identical(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int], groups: [[Int]]):
+  let pi = l.pi
+  let specs = if_specs(g, pi, p, nodes, groups, "identical")
+  var pos: {Str: Int} = {}
+  var node: {Str: Int} = {}
+  var typ: {Str: Int} = {}
+  var order: [Str] = []
+  for s in specs:
+    let nid = g.pk[pi].t.a[s.spec]
+    let name = tail_core.nm(g.pk[pi].t, nid)
+    if not (name in pos): order.push(name + "")
+    pos[name + ""] = g.pk[pi].t.pos[nid]
+    node[name + ""] = nid
+    let o = g.pk[pi].use[nid]
+    if o < 0: continue
+    let ot = tc.obj_type(&g, fs, o)
+    let u = tc.under(&g, fs, ot)
+    if u <= 0 or g.tk[u] != tc.TY_IFACE: continue
+    typ[name + ""] = u
+  for a in order:
+    if not (a in typ): continue
+    var others: [Str] = []
+    for b in order:
+      if b == a or not (b in typ): continue
+      if if_ident(&g, fs, typ[a], typ[b]): others.push(b + "")
+    if others.len == 0: continue
+    let os = sorted(others)
+    if_report(g, &l, node[a], pos[a], "identical", "interface '" + a + "' contains identical methods or type constraints with another interface, causing redundancy (see: " + ", ".join(os) + ")", "")
+
+# types.Identical on two interfaces: the same methods and the same type terms
+fn if_ident(var g: tc.Prog, fs: Fs, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if g.ta[a] != g.ta[b]: return false
+  if not sc_g4.identical(&g, fs, a, b, 0): return false
+  var ta: [Int] = []
+  var tb: [Int] = []
+  if_terms(&g, fs, a, &ta, 0)
+  if_terms(&g, fs, b, &tb, 0)
+  if ta.len != tb.len: return false
+  for x in ta:
+    var hit = false
+    for y in tb:
+      if sc_g4.identical(&g, fs, x, y, 0): hit = true
+    if not hit: return false
+  return true
+
+fn if_terms(var g: tc.Prog, fs: Fs, u: Int, var out: [Int], depth: Int):
+  if u <= 0 or depth > 10: return
+  if g.tk[u] == tc.TY_IFACE and g.ta[u] == 1: out.push(u)
+  let emb = g.tb[u]
+  if emb <= 0: return
+  for e in tc.tlist(g, emb):
+    let eu = tc.under(&g, fs, e)
+    if eu > 0 and g.tk[eu] == tc.TY_IFACE: if_terms(&g, fs, eu, &out, depth + 1)
+    else: out.push(e)
+
+fn if_unused(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, st: Int, nodes: [Int], groups: [[Int]]):
+  let pi = l.pi
+  let ex = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, st, "unused"), "exclude"), "")
+  for x in ex.split(","):
+    if x.strip() != "" and x.strip() == pkg_path(g, pi): return
+  let t = g.pk[pi].t
+  let specs = if_specs(g, pi, p, nodes, groups, "unused")
+  var want: {Int: Int} = {}
+  for i in 0..specs.len:
+    let nid = t.a[specs[i].spec]
+    let o = g.pk[pi].use[nid]
+    if o >= 0 and g.ok[o] == tc.O_TYPE: want[o] = i
+  if want.len == 0: return
+  for n in nodes:
+    if t.k[n] != ast.N_IDENT: continue
+    let o = g.pk[pi].use[n]
+    if o >= 0 and o in want and g.onode[o] != n: want.remove(o)
+    let o2 = g.pk[pi].etn.get(n, -1)
+    if o2 >= 0 and o2 in want: want.remove(o2)
+  for o, _w in want:
+    let s = specs[want[o]]
+    let d = s.decl
+    let fi = s.fi
+    var start = t.pos[s.spec]
+    var end = t.end[s.spec]
+    if ast.count(t, t.a[d]) == 1:
+      start = t.pos[d]
+      let dg = doc_group(p, fi, groups[fi], t.pos[d])
+      if dg >= 0: start = groups[fi][dg * 5]
+      end = t.end[d]
+    else:
+      let dg = doc_group(p, fi, groups[fi], t.pos[s.spec])
+      if dg >= 0: start = groups[fi][dg * 5]
+    let nid = t.a[s.spec]
+    if_report(g, &l, nid, t.pos[nid], "unused", "interface '" + g.oname[o] + "' is declared but not used within the package", empty_fix(start, end, "Remove the unused interface declaration"))
+
+# go/types' Package.Path() of the package being linted (an external test's ends in _test)
+fn pkg_path(g: tc.Prog, pi: Int) -> Str:
+  var s = g.pk[pi].path + ""
+  let sp = s.find(" [")
+  if sp > 0: s = s[0..sp]
+  return s
+
+fn if_unusedmethod(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, st: Int, nodes: [Int], groups: [[Int]]):
+  let pi = l.pi
+  let ex = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, st, "unusedmethod"), "exclude"), "")
+  for x in ex.split(","):
+    if x.strip() != "" and x.strip() == pkg_path(g, pi): return
+  let t = g.pk[pi].t
+  let specs = if_specs(g, pi, p, nodes, groups, "unusedmethod")
+  var want: {Int: Int} = {}
+  var iname: {Int: Str} = {}
+  var generic: {Int: Bool} = {}
+  for s in specs:
+    let fi = s.fi
+    for f in ast.items(t, t.a[t.c[s.spec]]):
+      if tail_core.kd(t, t.b[f]) != ast.N_FUNCTYPE or t.a[f] < 0: continue
+      if iface_ignored(group_texts(p, fi, groups[fi], doc_group(p, fi, groups[fi], t.pos[f])), "unusedmethod"): continue
+      if iface_ignored(group_texts(p, fi, groups[fi], line_group(p, fi, groups[fi], t.end[f])), "unusedmethod"): continue
+      let o = g.pk[pi].use[ast.item(t, t.a[f], 0)]
+      if o < 0: continue
+      want[o] = f
+      iname[o] = tail_core.nm(t, t.a[s.spec])
+      # (a generic interface's selections give instantiated methods, never these objects)
+      if t.b[s.spec] >= 0: generic[o] = true
+  if want.len == 0: return
+  for n in nodes:
+    if t.k[n] != ast.N_SELECTOR: continue
+    let k = g.pk[pi].skind.get(n, 0)
+    if k != tc.S_METHOD and k != tc.S_MEXPR: continue
+    var o = g.pk[pi].sobj.get(n, -1)
+    if o < 0: continue
+    if o in want and not (o in generic): want.remove(o)
+  for o, _w in want:
+    let f = want[o]
+    let fi = t.file[f]
+    var start = t.pos[f]
+    let dg = doc_group(p, fi, groups[fi], t.pos[f])
+    if dg >= 0: start = groups[fi][dg * 5]
+    var end = t.end[f]
+    let lg = line_group(p, fi, groups[fi], t.end[f])
+    if lg >= 0: end = groups[fi][lg * 5 + 1]
+    if_report(g, &l, f, t.pos[f], "unusedmethod", "method '" + g.oname[o] + "()' is declared on interface '" + iname[o] + "' but not used within the package", empty_fix(start, end, "Remove the unused method"))
+
+fn if_unexported(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int], groups: [[Int]]):
+  let pi = l.pi
+  var decls: [Int] = []
+  for d in nodes:
+    if g.pk[pi].t.k[d] == ast.N_FUNCDECL: decls.push(d)
+  for d in decls:
+    let fi = g.pk[pi].t.file[d]
+    if iface_ignored(group_texts(p, fi, groups[fi], doc_group(p, fi, groups[fi], g.pk[pi].t.pos[d])), "unexported"): continue
+    var recv = ""
+    let rl = g.pk[pi].t.a[d]
+    if rl >= 0 and ast.count(g.pk[pi].t, rl) > 0:
+      var rt = g.pk[pi].t.b[ast.item(g.pk[pi].t, rl, 0)]
+      if tail_core.kd(g.pk[pi].t, rt) == ast.N_STAR: rt = g.pk[pi].t.a[rt]
+      let ty = tc.expr(&g, fs, pi, fi, rt, 0)
+      if ty > 0: recv = qstr(&g, fs, ty, pi)
+    let name = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[d])
+    if not is_exported(name): continue
+    let ft = g.pk[pi].t.c[d]
+    let ps = ast.items(g.pk[pi].t, g.pk[pi].t.b[ft])
+    for prm in ps: if_check(&g, fs, &l, fi, g.pk[pi].t.b[prm], name, recv, "parameter")
+    let rs = g.pk[pi].t.c[ft]
+    if rs < 0: continue
+    let rl2 = ast.items(g.pk[pi].t, rs)
+    for r in rl2: if_check(&g, fs, &l, fi, g.pk[pi].t.b[r], name, recv, "return value")
+
+fn if_check(var g: tc.Prog, fs: Fs, var l: L, fi: Int, x: Int, fname: Str, recv: Str, role: Str):
+  let pi = l.pi
+  var e = x
+  while e > 0:
+    let k = g.pk[pi].t.k[e]
+    if k == ast.N_STAR: e = g.pk[pi].t.a[e]
+    elif k == ast.N_ELLIPSIS: e = g.pk[pi].t.a[e]
+    elif k == ast.N_ARRAYTYPE: e = g.pk[pi].t.b[e]
+    elif k == ast.N_INDEX: e = g.pk[pi].t.a[e]
+    elif k == ast.N_CHANTYPE: e = g.pk[pi].t.a[e]
+    elif k == ast.N_MAPTYPE: e = g.pk[pi].t.b[e]
+    else: break
+  if e <= 0 or g.pk[pi].t.k[e] != ast.N_IDENT: return
+  let nm = tail_core.nm(g.pk[pi].t, e)
+  if is_exported(nm): return
+  let it = tc.expr(&g, fs, pi, fi, e, 0)
+  if it <= 0: return
+  if it == g.error_t or it == g.any_t: return
+  let u = tc.under(&g, fs, it)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return
+  var kind = "function"
+  var name = fname + ""
+  if recv != "":
+    kind = "method"
+    name = recv + "." + fname
+  var ts = ""
+  if g.pk[pi].t.k[x] == ast.N_ELLIPSIS:
+    let et = tc.expr(&g, fs, pi, fi, g.pk[pi].t.a[x], 0)
+    ts = "..." + qstr(&g, fs, et, pi)
+  else:
+    let xt = tc.expr(&g, fs, pi, fi, x, 0)
+    ts = qstr(&g, fs, xt, pi)
+  tail_core.report(g, &l, e, g.pk[pi].t.pos[e], "iface", "unexported: unexported interface '" + ts + "' used as " + role + " in exported " + kind + " '" + name + "'")
+
+# types.TypeString with a qualifier: the package's own types unqualified, others by package name
+fn qstr(var g: tc.Prog, fs: Fs, t: Int, pi: Int) -> Str:
+  if t <= 0: return "invalid type"
+  let k = g.tk[t]
+  if k == tc.TY_NAMED:
+    let o = g.ta[t]
+    var s = g.oname[o] + ""
+    let op = g.opkg[o]
+    if op >= 0 and op != pi and pkg_path(g, op) != pkg_path(g, pi): s = g.pk[op].name + "." + s
+    let args = tc.tlist(g, t)
+    if args.len > 0:
+      s += "["
+      for i in 0..args.len:
+        if i > 0: s += ", "
+        s += qstr(&g, fs, args[i], pi)
+      s += "]"
+    return s
+  if k == tc.TY_PTR: return "*" + qstr(&g, fs, g.ta[t], pi)
+  if k == tc.TY_SLICE: return "[]" + qstr(&g, fs, g.ta[t], pi)
+  if k == tc.TY_ARRAY: return "[{g.tb[t]}]" + qstr(&g, fs, g.ta[t], pi)
+  if k == tc.TY_MAP: return "map[" + qstr(&g, fs, g.ta[t], pi) + "]" + qstr(&g, fs, g.tb[t], pi)
+  if k == tc.TY_CHAN:
+    let e = qstr(&g, fs, g.ta[t], pi)
+    if g.tb[t] == 1: return "chan<- " + e
+    if g.tb[t] == 2: return "<-chan " + e
+    return "chan " + e
+  let path = g.pk[pi].path + ""
+  return tc.type_str(&g, fs, t, path)
+
+fn is_exported(s: Str) -> Bool:
+  if s.len == 0: return false
+  let c = s[0]
+  if c >= 'A' and c <= 'Z': return true
+  if int(c) < 128: return false
+  let cs = s.codes()
+  return cs.len > 0 and chr(cs[0]).is_upper()
+
+# ---- iface's opaque analyzer
+
+# What go/types' TypeOf(n) gives, as the map key opaque uses: named, basic and type parameter types are
+# one value each; a composite type is a new value per expression, except one read from a variable's,
+# field's or function result's declaration
+fn op_key(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n0: Int, t: Int, idx: Int) -> Str:
+  if t <= 0: return "invalid"
+  if tc.is_untyped(t) and t != tc.B_UNIL: return "T{tc.default_type(t)}"
+  let k = g.tk[t]
+  if k == tc.TY_NAMED or k == tc.TY_BASIC or k == tc.TY_TPARAM: return "T{t}"
+  var n = n0
+  while g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  let nk = g.pk[pi].t.k[n]
+  if nk == ast.N_IDENT:
+    let o = g.pk[pi].use[n]
+    if o >= 0: return "O{o}"
+  elif nk == ast.N_SELECTOR:
+    let o = g.pk[pi].sobj.get(n, -1)
+    if o >= 0 and g.pk[pi].skind.get(n, 0) == tc.S_FIELD: return "O{o}"
+    if o >= 0 and g.pk[pi].skind.get(n, 0) == tc.S_PKG: return "O{o}"
+  elif nk == ast.N_CALL:
+    let o = vet.callee(g, pi, n)
+    if o >= 0 and g.pk[pi].t.k[g.pk[pi].t.a[n]] != ast.N_INDEX: return "C{o}:{idx}"
+  return "N{n}:{idx}"
+
+fn if_opaque(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int], groups: [[Int]]):
+  let pi = l.pi
+  var decls: [Int] = []
+  for d in nodes:
+    let t = g.pk[pi].t
+    if t.k[d] != ast.N_FUNCDECL or t.a[d] >= 0 or t.d[d] <= 0 or t.c[t.c[d]] < 0: continue
+    let fi = t.file[d]
+    if iface_ignored(group_texts(p, fi, groups[fi], doc_group(p, fi, groups[fi], t.pos[d])), "opaque"): continue
+    decls.push(d)
+  for d in decls: op_func(&g, fs, &l, d)
+
+fn op_func(var g: tc.Prog, fs: Fs, var l: L, d: Int):
+  let pi = l.pi
+  let fi = g.pk[pi].t.file[d]
+  let res = ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].t.c[d]])
+  var named: {Int: Int} = {}
+  var has_iface = false
+  var idx = 0
+  var rtypes: [Int] = []
+  for r in res:
+    let nl = g.pk[pi].t.a[r]
+    var cnt = 0
+    if nl >= 0: cnt = ast.count(g.pk[pi].t, nl)
+    for j in 0..cnt:
+      let o = g.pk[pi].use[ast.item(g.pk[pi].t, nl, j)]
+      if o >= 0 and g.ok[o] == tc.O_VAR: named[o] = idx
+      idx += 1
+    if cnt == 0: idx += 1
+    let rt = tc.expr(&g, fs, pi, fi, g.pk[pi].t.b[r], 0)
+    rtypes.push(rt)
+    if not has_iface:
+      let u = tc.under(&g, fs, rt)
+      has_iface = rt > 0 and u > 0 and g.tk[u] == tc.TY_IFACE
+  if not has_iface: return
+  let out = idx
+  var sets: [{Str: Int}] = []
+  for _ in 0..out: sets.push({})
+  # (ast.Inspect over the body: function literals and return statements' insides skipped)
+  var st = [g.pk[pi].t.d[d]]
+  while st.len > 0:
+    let n = st.pop()
+    if n <= 0: continue
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_FUNCLIT: continue
+    if k == ast.N_ASSIGN and g.pk[pi].t.f[n] == scan.T_ASSIGN:
+      let lhs = ast.items(g.pk[pi].t, g.pk[pi].t.a[n])
+      let rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+      for i in 0..lhs.len:
+        let x = lhs[i]
+        if g.pk[pi].t.k[x] != ast.N_IDENT: continue
+        let o = g.pk[pi].use[x]
+        if o < 0 or not (o in named): continue
+        let ri = named[o]
+        if rhs.len == 1:
+          let tt = tc.expr(&g, fs, pi, fi, rhs[0], 0)
+          if tt > 0 and g.tk[tt] == tc.TY_TUPLE:
+            let xs = tc.tlist(g, tt)
+            if i < xs.len and not (xs[i] == tc.B_UNIL):
+              let key = op_key(&g, fs, pi, fi, rhs[0], xs[i], i)
+              sets[ri][key] = xs[i]
+          elif tt > 0:
+            var ty = tt
+            if i > 0: ty = tc.B_BOOL
+            if ty != tc.B_UNIL:
+              let key = op_key(&g, fs, pi, fi, rhs[0], ty, i)
+              sets[ri][key] = ty
+        elif i < rhs.len:
+          let tt = tc.expr(&g, fs, pi, fi, rhs[i], 0)
+          if tt > 0 and tt != tc.B_UNIL:
+            let key = op_key(&g, fs, pi, fi, rhs[i], tt, 0)
+            sets[ri][key] = tt
+    elif k == ast.N_RETURN:
+      let rs = ast.items(g.pk[pi].t, g.pk[pi].t.a[n])
+      for i in 0..rs.len:
+        let x = rs[i]
+        let xk = g.pk[pi].t.k[x]
+        let tt = tc.expr(&g, fs, pi, fi, x, 0)
+        if xk == ast.N_CALL:
+          if tt > 0 and g.tk[tt] == tc.TY_TUPLE:
+            let xs = tc.tlist(g, tt)
+            for j in 0..xs.len:
+              if j < out:
+                let key = op_key(&g, fs, pi, fi, x, xs[j], j)
+                sets[j][key] = xs[j]
+          elif i < out:
+            let key = op_key(&g, fs, pi, fi, x, tt, 0)
+            sets[i][key] = tt
+        elif xk == ast.N_IDENT:
+          let o = g.pk[pi].use[x]
+          if o >= 0 and o in named: continue
+          if tt != tc.B_UNIL and i < out:
+            let key = op_key(&g, fs, pi, fi, x, tt, 0)
+            sets[i][key] = tt
+        elif i < out:
+          let key = op_key(&g, fs, pi, fi, x, tt, 0)
+          sets[i][key] = tt
+      continue
+    vet.push_kids(g.pk[pi].t, n, &st)
+  var next = 0
+  for ri in 0..res.len:
+    let r = res[ri]
+    let nl = g.pk[pi].t.a[r]
+    var cnt = 1
+    if nl >= 0 and ast.count(g.pk[pi].t, nl) > 0: cnt = ast.count(g.pk[pi].t, nl)
+    let cur = next
+    next += cnt
+    let typ = rtypes[ri]
+    let u = tc.under(&g, fs, typ)
+    if typ <= 0 or u <= 0 or g.tk[u] != tc.TY_IFACE: continue
+    if typ == g.error_t or typ == g.any_t: continue
+    if g.tk[typ] != tc.TY_NAMED and g.tlen[u] == 0 and g.tb[u] <= 0 and g.ta[u] == 0: continue
+    if not same_pkg(g, pi, typ): continue
+    if sets[cur].len != 1: continue
+    var stt = 0
+    for _k, v in sets[cur]: stt = v
+    if tc.is_untyped(stt) and stt != tc.B_UNIL: stt = tc.default_type(stt)
+    if stt <= 0: continue
+    let su = tc.under(&g, fs, stt)
+    if su > 0 and g.tk[su] == tc.TY_IFACE: continue
+    if stt == tc.B_UNIL: continue
+    if g.tk[stt] == tc.TY_NAMED and su > 0 and g.tk[su] == tc.TY_FUNC: continue
+    var rname = tc.type_str(&g, fs, typ, "")
+    rname = rm_prefix(rname)
+    var sname = tc.type_str(&g, fs, stt, "")
+    if same_pkg(g, pi, stt): sname = rm_prefix(sname)
+    let fname = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[d])
+    let te = g.pk[pi].t.b[r]
+    let tp = g.pk[pi].t.pos[te]
+    let msg = "'" + fname + "' function return '" + rname + "' interface at the " + nth(cur) + " result, abstract a single concrete implementation of '" + sname + "'"
+    if_report(g, &l, te, tp, "opaque", msg, pkg.text_fix(tp, g.pk[pi].t.end[te], sname, "Replace the interface return type with the concrete type"))
+
+fn nth(i: Int) -> Str:
+  if i == 0: return "1st"
+  if i == 1: return "2nd"
+  if i == 2: return "3rd"
+  return "{i + 1}th"
+
+fn same_pkg(g: tc.Prog, pi: Int, t: Int) -> Bool:
+  if t <= 0: return false
+  if g.tk[t] == tc.TY_PTR: return same_pkg(g, pi, g.ta[t])
+  if g.tk[t] != tc.TY_NAMED: return false
+  let op = g.opkg[g.ta[t]]
+  return op == pi
+
+fn rm_prefix(s: Str) -> Str:
+  if s.len == 0: return s
+  if s[0] == '*': return "*" + rm_prefix(s[1..s.len])
+  var i = s.len - 1
+  while i >= 0 and s[i] != '.': i -= 1
+  if i >= 0: return s[i + 1..s.len]
+  return s
+
+# ---- intrange (ckaznocha/intrange v0.3.1)
+
+fn op_str(op: Int) -> Str:
+  let ops = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "&^"]
+  if op >= scan.T_ADD and op <= scan.T_ANDNOT: return ops[op - scan.T_ADD] + ""
+  if op == scan.T_LAND: return "&&"
+  if op == scan.T_LOR: return "||"
+  if op == scan.T_EQL: return "=="
+  if op == scan.T_NEQ: return "!="
+  if op == scan.T_LSS: return "<"
+  if op == scan.T_GTR: return ">"
+  if op == scan.T_LEQ: return "<="
+  if op == scan.T_GEQ: return ">="
+  return "?"
+
+fn is_int_cast(s: Str) -> Bool:
+  return s in ["int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64"]
+
+fn ir_numlit(t: ast.Ast, x: Int) -> Bool:
+  let k = tail_core.kd(t, x)
+  if k == ast.N_BASICLIT: return t.f[x] == scan.T_INT
+  if k == ast.N_CALL:
+    let f = t.a[x]
+    if tail_core.kd(t, f) != ast.N_IDENT or not is_int_cast(tail_core.nm(t, f)): return false
+    if ast.count(t, t.b[x]) != 1: return false
+    return ir_numlit(t, ast.item(t, t.b[x], 0))
+  return false
+
+fn ir_cmp(t: ast.Ast, x: Int, v: Int) -> Bool:
+  let k = tail_core.kd(t, x)
+  if k == ast.N_BASICLIT:
+    if t.f[x] != scan.T_INT: return false
+    let s = tail_core.nm(t, x)
+    return s == "{v}" or s == "0x{v}" or s == "0X{v}"
+  if k == ast.N_CALL:
+    let f = t.a[x]
+    if tail_core.kd(t, f) != ast.N_IDENT or not is_int_cast(tail_core.nm(t, f)): return false
+    if ast.count(t, t.b[x]) != 1: return false
+    return ir_cmp(t, ast.item(t, t.b[x], 0), v)
+  return false
+
+fn ir_is_ident(t: ast.Ast, x: Int, name: Str) -> Bool:
+  return tail_core.kd(t, x) == ast.N_IDENT and tail_core.nm(t, x) == name
+
+fn ir_is_len(t: ast.Ast, x: Int) -> Bool:
+  return tail_core.kd(t, x) == ast.N_CALL and ir_is_ident(t, t.a[x], "len") and ast.count(t, t.b[x]) == 1
+
+fn ir_nexpr(t: ast.Ast, x: Int) -> Int:
+  let k = tail_core.kd(t, x)
+  if k == ast.N_CALL:
+    if ir_is_len(t, x): return ir_nexpr(t, ast.item(t, t.b[x], 0))
+    return -1
+  if k == ast.N_IDENT or k == ast.N_SELECTOR: return x
+  if k == ast.N_INDEX and ast.count(t, t.b[x]) == 1: return x
+  return -1
+
+# identEqual(a, b)
+fn ir_eq(t: ast.Ast, a: Int, b: Int) -> Bool:
+  if a <= 0 or b <= 0: return false
+  let ka = t.k[a]
+  let kb = t.k[b]
+  if ka == ast.N_IDENT: return kb == ast.N_IDENT and tail_core.nm(t, a) == tail_core.nm(t, b)
+  if ka == ast.N_SELECTOR: return kb == ast.N_SELECTOR and ir_eq(t, t.b[a], t.b[b]) and ir_eq(t, t.a[a], t.a[b])
+  if ka == ast.N_INDEX and ast.count(t, t.b[a]) == 1:
+    if kb == ast.N_INDEX and ast.count(t, t.b[b]) == 1: return ir_eq(t, t.a[a], t.a[b]) and ir_eq(t, ast.item(t, t.b[a], 0), ast.item(t, t.b[b], 0))
+    return ir_eq(t, t.a[a], b)
+  if ka == ast.N_BASICLIT: return kb == ast.N_BASICLIT and tail_core.nm(t, a) == tail_core.nm(t, b)
+  return false
+
+fn ir_str(t: ast.Ast, x: Int, inc: Bool) -> Str:
+  let k = tail_core.kd(t, x)
+  if k == ast.N_CALL:
+    var args = ""
+    let n = ast.count(t, t.b[x])
+    for i in 0..n:
+      if i > 0: args += ", "
+      args += ir_str(t, ast.item(t, t.b[x], i), inc and n == 1)
+    return ir_str(t, t.a[x], false) + "(" + args + ")"
+  if k == ast.N_BASICLIT:
+    let s = tail_core.nm(t, x)
+    if inc and t.f[x] == scan.T_INT:
+      let v = int(s) else -1
+      if v >= 0 and is_decimal(s): return "{v + 1}"
+    return s
+  if k == ast.N_IDENT: return tail_core.nm(t, x)
+  if k == ast.N_SELECTOR: return ir_str(t, t.a[x], false) + "." + ir_str(t, t.b[x], false)
+  if k == ast.N_INDEX:
+    if ast.count(t, t.b[x]) != 1: return ""
+    return ir_str(t, t.a[x], false) + "[" + ir_str(t, ast.item(t, t.b[x], 0), false) + "]"
+  if k == ast.N_BINARY: return ir_str(t, t.a[x], false) + " " + op_str(t.f[x]) + " " + ir_str(t, t.b[x], false)
+  if k == ast.N_STAR: return "*" + ir_str(t, t.a[x], false)
+  return ""
+
+# strconv.Atoi's syntax: an optional sign and decimal digits
+fn is_decimal(s: Str) -> Bool:
+  var i = 0
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'): i = 1
+  if i >= s.len: return false
+  while i < s.len:
+    if s[i] < '0' or s[i] > '9': return false
+    i += 1
+  return true
+
+fn intrange(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int]):
+  let pi = l.pi
+  var fors: [Int] = []
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_FOR or k == ast.N_RANGE: fors.push(n)
+  for n in fors:
+    if g.pk[pi].t.k[n] == ast.N_FOR: ir_for(&g, fs, &l, n)
+    else: ir_range(&g, fs, &l, p, n)
+
+fn ir_for(var g: tc.Prog, fs: Fs, var l: L, n: Int):
+  let pi = l.pi
+  let msg = "for loop can be changed to use an integer range (Go 1.22+)"
+  var init_ident = -1
+  var operand = -1
+  var equiv = false
+  var assign = false
+  var ok = false
+  if true:
+    let t = g.pk[pi].t
+    let init = t.a[n]
+    let cond = t.b[n]
+    let post = t.c[n]
+    if init <= 0 or cond <= 0 or post <= 0: return
+    if t.k[init] != ast.N_ASSIGN: return
+    assign = t.f[init] == scan.T_ASSIGN
+    if ast.count(t, t.a[init]) != 1 or ast.count(t, t.b[init]) != 1: return
+    let id = ast.item(t, t.a[init], 0)
+    if t.k[id] != ast.N_IDENT: return
+    if not ir_cmp(t, ast.item(t, t.b[init], 0), 0): return
+    if t.k[cond] != ast.N_BINARY: return
+    let iname = tail_core.nm(t, id)
+    let op = t.f[cond]
+    if op == scan.T_LSS or op == scan.T_LEQ:
+      if not ir_is_ident(t, t.a[cond], iname): return
+      equiv = op == scan.T_LEQ
+      operand = t.b[cond]
+    elif op == scan.T_GTR or op == scan.T_GEQ:
+      if not ir_is_ident(t, t.b[cond], iname): return
+      equiv = op == scan.T_GEQ
+      operand = t.a[cond]
+    else: return
+    let pk = t.k[post]
+    if pk == ast.N_INCDEC:
+      if t.f[post] != scan.T_INC or not ir_is_ident(t, t.a[post], iname): return
+    elif pk == ast.N_ASSIGN:
+      if ast.count(t, t.a[post]) != 1: return
+      let lh = ast.item(t, t.a[post], 0)
+      if not ir_is_ident(t, lh, iname): return
+      if ast.count(t, t.b[post]) != 1: return
+      let rh = ast.item(t, t.b[post], 0)
+      if t.f[post] == scan.T_ADD_ASSIGN:
+        if not ir_cmp(t, rh, 1): return
+      elif t.f[post] == scan.T_ASSIGN:
+        if t.k[rh] != ast.N_BINARY or t.f[rh] != scan.T_ADD: return
+        let bx = t.a[rh]
+        if t.k[bx] == ast.N_IDENT:
+          if tail_core.nm(t, bx) != iname or not ir_cmp(t, t.b[rh], 1): return
+        elif t.k[bx] == ast.N_BASICLIT:
+          if not ir_cmp(t, bx, 1) or not ir_is_ident(t, t.b[rh], iname): return
+        else: return
+      else: return
+    else: return
+    init_ident = id
+    ok = true
+  if not ok: return
+  # (the body: assignments to the index or n, and reads of the index)
+  var modified = false
+  var accessed = false
+  let nexpr = ir_nexpr(g.pk[pi].t, operand)
+  if true:
+    let t = g.pk[pi].t
+    var st = [t.d[n]]
+    while st.len > 0 and not modified:
+      let x = st.pop()
+      if x <= 0: continue
+      let k = t.k[x]
+      if k == ast.N_ASSIGN:
+        var hit = false
+        for lh in ast.items(t, t.a[x]):
+          if ir_eq(t, lh, init_ident) or ir_eq(t, lh, nexpr): hit = true
+        if hit:
+          modified = true
+          break
+      elif k == ast.N_INCDEC:
+        if ir_eq(t, t.a[x], init_ident) or ir_eq(t, t.a[x], nexpr):
+          modified = true
+          break
+      elif k == ast.N_IDENT:
+        if tail_core.nm(t, x) == tail_core.nm(t, init_ident): accessed = true
+      vet.push_kids(t, x, &st)
+  if modified: return
+  let fi = g.pk[pi].t.file[n]
+  let fpos = g.pk[pi].t.pos[n]
+  if assign:
+    tail_core.report(g, &l, n, fpos, "intrange", msg + "\nBecause the key is not part of the loop's scope, take care to consider side effects.")
+    return
+  let islit = ir_numlit(g.pk[pi].t, operand)
+  if equiv and not islit: return
+  # operandToString
+  var s = ir_str(g.pk[pi].t, operand, equiv and islit)
+  let it = tc.expr(&g, fs, pi, fi, init_ident, 0)
+  var rxs = ""
+  if it == tc.B_INT:
+    if s.len > 5 and s[0..4] == "int(" and s[s.len - 1] == ')': s = s[4..s.len - 1]
+    rxs = s
+  elif s.len > 2 and s[s.len - 1] == ')': rxs = s
+  else:
+    var same = false
+    if g.pk[pi].t.k[operand] == ast.N_IDENT:
+      let ot = tc.expr(&g, fs, pi, fi, operand, 0)
+      same = ot > 0 and (ot == it or tc.is_untyped(ot))
+    if same: rxs = s
+    else: rxs = tc.type_str(&g, fs, it, "") + "(" + s + ")"
+  let iname = tail_core.nm(g.pk[pi].t, init_ident)
+  var rep = "range " + rxs
+  if accessed: rep = iname + " := range " + rxs
+  # (isFunctionOrMethodCall)
+  let t = g.pk[pi].t
+  if t.k[operand] == ast.N_CALL:
+    let f = t.a[operand]
+    var call = true
+    if t.k[f] == ast.N_IDENT and (ir_is_len(t, operand) or is_int_cast(tail_core.nm(t, f))): call = false
+    if call:
+      tail_core.report(g, &l, n, fpos, "intrange", msg + "\nBecause the key is returned by a function or method, take care to consider side effects.")
+      return
+  tail_core.report_fix(&l, fi, fpos, "intrange", msg, pkg.text_fix(t.pos[t.a[n]], t.end[t.c[n]], rep, "Replace loop with `" + rep + "`"))
+
+fn ir_range(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, n: Int):
+  let pi = l.pi
+  var start = 0
+  var uses_key = false
+  var iname = ""
+  var x = -1
+  var arg = -1
+  var fi = 0
+  if true:
+    let t = g.pk[pi].t
+    if t.b[n] > 0: return
+    fi = t.file[n]
+    start = range_kw(p.srcs[fi], t.pos[n] + 3)
+    uses_key = t.a[n] > 0
+    if uses_key:
+      let k = t.a[n]
+      if t.k[k] != ast.N_IDENT: return
+      iname = tail_core.nm(t, k)
+      if iname == "_": uses_key = false
+      start = t.pos[k]
+    x = t.c[n]
+    if x <= 0 or t.k[x] != ast.N_CALL: return
+    if t.k[t.a[x]] != ast.N_IDENT or not ir_is_len(t, x): return
+    arg = ast.item(t, t.b[x], 0)
+    if t.k[arg] != ast.N_IDENT: return
+  let o = g.pk[pi].use[arg]
+  if o < 0: return
+  let ot = tc.obj_type(&g, fs, o)
+  let u = tc.under(&g, fs, ot)
+  if u <= 0 or (g.tk[u] != tc.TY_SLICE and g.tk[u] != tc.TY_ARRAY): return
+  let t2 = g.pk[pi].t
+  let an = tail_core.nm(t2, arg)
+  if uses_key:
+    tail_core.report_fix(&l, fi, start, "intrange", "for loop can be changed to `" + iname + " := range " + an + "`", pkg.text_fix(t2.pos[x], t2.end[x], an, "Replace `len(" + an + ")` with `" + an + "`"))
+    return
+  tail_core.report_fix(&l, fi, start, "intrange", "for loop can be changed to `range " + an + "`", pkg.text_fix(start, t2.end[x], "range " + an, "Replace `len(" + an + ")` with `" + an + "`"))
+
+# The position of the `range` keyword at or after i (skipping comments and spaces)
+fn range_kw(src: Str, i0: Int) -> Int:
+  var i = i0
+  while i + 5 <= src.len:
+    if src[i] == '/' and i + 1 < src.len and src[i + 1] == '/':
+      while i < src.len and src[i] != '\n': i += 1
+    elif src[i] == '/' and i + 1 < src.len and src[i + 1] == '*':
+      i += 2
+      while i + 1 < src.len and not (src[i] == '*' and src[i + 1] == '/'): i += 1
+      i += 2
+    elif src[i..i + 5] == "range": return i
+    else: i += 1
+  return i0
+
+# ---- ireturn (butuzov/ireturn v0.4.1)
+
+fn ireturn_std() -> [Str]:
+  return ["archive/tar","archive/zip","bufio","bytes","cmd/cgo","cmd/fix","cmd/go","cmd/gofmt","cmd/yacc","compress/bzip2","compress/flate","compress/gzip","compress/lzw","compress/zlib","container/heap","container/list","container/ring","crypto","crypto/aes","crypto/cipher","crypto/des","crypto/dsa","crypto/ecdsa","crypto/elliptic","crypto/hmac","crypto/md5","crypto/rand","crypto/rc4","crypto/rsa","crypto/sha1","crypto/sha256","crypto/sha512","crypto/subtle","crypto/tls","crypto/x509","crypto/x509/pkix","database/sql","database/sql/driver","debug/dwarf","debug/elf","debug/gosym","debug/macho","debug/pe","encoding","encoding/ascii85","encoding/asn1","encoding/base32","encoding/base64","encoding/binary","encoding/csv","encoding/gob","encoding/hex","encoding/json","encoding/pem","encoding/xml","errors","expvar","flag","fmt","go/ast","go/build","go/doc","go/format","go/parser","go/printer","go/scanner","go/token","hash","hash/adler32","hash/crc32","hash/crc64","hash/fnv","html","html/template","image","image/color","image/color/palette","image/draw","image/gif","image/jpeg","image/png","index/suffixarray","io","io/ioutil","log","log/syslog","math","math/big","math/cmplx","math/rand","mime","mime/multipart","net","net/http","net/http/cgi","net/http/cookiejar","net/http/fcgi","net/http/httptest","net/http/httputil","net/http/pprof","net/mail","net/rpc","net/rpc/jsonrpc","net/smtp","net/textproto","net/url","os","os/exec","os/signal","os/user","path","path/filepath","reflect","regexp","regexp/syntax","runtime","runtime/cgo","runtime/debug","runtime/pprof","runtime/race","sort","strconv","strings","sync","sync/atomic","syscall","testing","testing/iotest","testing/quick","text/scanner","text/tabwriter","text/template","text/template/parse","time","unicode","unicode/utf16","unicode/utf8","unsafe","cmd/addr2line","cmd/nm","cmd/objdump","cmd/pack","debug/plan9obj","cmd/pprof","go/constant","go/importer","go/types","mime/quotedprintable","runtime/trace","context","net/http/httptrace","plugin","math/bits","crypto/ed25519","hash/maphash","time/tzdata","embed","go/build/constraint","io/fs","runtime/metrics","testing/fstest","debug/buildinfo","net/netip","go/doc/comment","crypto/ecdh","runtime/coverage","cmp","log/slog","maps","slices","testing/slogtest","go/version","math/rand/v2","iter","structs","unique","crypto/fips140","crypto/hkdf","crypto/mlkem","crypto/pbkdf2","crypto/sha3","weak","testing/synctest","crypto/hpke","crypto/mlkem/mlkemtest","testing/cryptotest"]
+
+const IR_EMPTY = 1
+const IR_ANON = 2
+const IR_ERROR = 4
+const IR_NAMED = 8
+const IR_STD = 16
+const IR_GENERIC = 32
+
+type IrCfg:
+  allow: Bool      # an accept list (else a reject list)
+  quick: Int
+  rxs: [rx.Rx]
+
+fn ir_cfg(c: cfg.Cfg) -> IrCfg:
+  var allow = ir_list(tail_core.sstrs(c, "ireturn", "allow"))
+  let reject = ir_list(tail_core.sstrs(c, "ireturn", "reject"))
+  var is_allow = true
+  var lst: [Str] = []
+  if allow.len > 0: lst = allow
+  elif reject.len > 0:
+    is_allow = false
+    lst = reject
+  else: lst = ["empty", "error", "anon", "stdlib"]
+  var q = 0
+  var rxs: [rx.Rx] = []
+  for s in lst:
+    if s == "error": q = q | IR_ERROR
+    elif s == "empty": q = q | IR_EMPTY
+    elif s == "anon": q = q | IR_ANON
+    elif s == "stdlib": q = q | IR_STD
+    elif s == "generic": q = q | IR_GENERIC
+    if rx.check(s) == "": rxs.push(rx.compile(s))
+  return IrCfg(is_allow, q, rxs)
+
+# strings.Join(list, ",") split again and trimmed
+fn ir_list(xs: [Str]) -> [Str]:
+  var out: [Str] = []
+  for s in ",".join(xs).split(","):
+    let t = s.strip()
+    if t != "": out.push(t + "")
+  return out
+
+fn ir_has(c: IrCfg, name: Str, ty: Int) -> Bool:
+  if c.quick & ty > 0: return true
+  if ty & IR_NAMED == 0 and ty & IR_STD == 0: return false
+  for x in c.rxs:
+    if rx.matches(x, name): return true
+  return false
+
+fn ir_std_pkg(std: [Str], name: Str) -> Str:
+  var i = name.len - 1
+  while i >= 0 and name[i] != '.': i -= 1
+  if i < 0: return ""
+  let p = name[0..i]
+  if p in std: return p + ""
+  return ""
+
+fn ireturn(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let pi = l.pi
+  let ic = ir_cfg(c)
+  let std = ireturn_std()
+  var dot: [Str] = []
+  var fns: [Int] = []
+  for n in nodes:
+    let t = g.pk[pi].t
+    let k = t.k[n]
+    if k == ast.N_IMPORT and t.a[n] > 0 and tail_core.nm(t, t.a[n]) == ".":
+      dot.push(tc.unquote(tail_core.nm(t, t.b[n])))
+    elif k == ast.N_FUNCDECL and t.c[t.c[n]] >= 0: fns.push(n)
+  # (imports aren't in the walk: the files' import lists)
+  for fi in 0..p.roots.len:
+    let t = g.pk[pi].t
+    for im in ast.items(t, t.b[p.roots[fi]]):
+      if t.a[im] > 0 and tail_core.nm(t, t.a[im]) == "." and not (tc.unquote(tail_core.nm(t, t.b[im])) in dot): dot.push(tc.unquote(tail_core.nm(t, t.b[im])))
+  for f in fns:
+    let fi = g.pk[pi].t.file[f]
+    var seen: {Str: Bool} = {}
+    let res = ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].t.c[f]])
+    for r in res:
+      let te = g.pk[pi].t.b[r]
+      let k = g.pk[pi].t.k[te]
+      var name = ""
+      var ty = 0
+      var oft = ""
+      if k == ast.N_IFACETYPE:
+        if ast.count(g.pk[pi].t, g.pk[pi].t.a[te]) == 0:
+          name = "interface{{}}"
+          ty = IR_EMPTY
+        else:
+          name = "anonymous interface"
+          ty = IR_ANON
+      elif k == ast.N_IDENT:
+        let t1 = tc.expr(&g, fs, pi, fi, te, 0)
+        let u = tc.under(&g, fs, t1)
+        if t1 <= 0: continue
+        if g.tk[t1] != tc.TY_TPARAM and (u <= 0 or g.tk[u] != tc.TY_IFACE): continue
+        let nm = tail_core.nm(g.pk[pi].t, te)
+        if g.tk[t1] == tc.TY_TPARAM:
+          name = nm
+          ty = IR_GENERIC
+          oft = ir_constraint(&g, fs, pi, g.ta[t1], f)
+        elif nm == "any" and t1 == g.any_t:
+          name = "any"
+          ty = IR_EMPTY
+        elif t1 == g.error_t:
+          name = "error"
+          ty = IR_ERROR
+        else:
+          name = tc.type_str(&g, fs, t1, "")
+          if not ("." in name):
+            ty = IR_GENERIC
+            oft = ir_iface_str(&g, fs, pi, u)
+          elif dot.len > 0 and ir_std_pkg(std, name) != "" and ir_std_pkg(std, name) in dot: ty = IR_STD
+          else: ty = IR_NAMED
+      elif k == ast.N_SELECTOR:
+        let t1 = tc.expr(&g, fs, pi, fi, te, 0)
+        let u = tc.under(&g, fs, t1)
+        if t1 <= 0 or u <= 0 or g.tk[u] != tc.TY_IFACE: continue
+        name = tc.type_str(&g, fs, t1, "")
+        if ir_std_pkg(std, name) != "": ty = IR_STD
+        else: ty = IR_NAMED
+      else: continue
+      if ty == IR_NAMED or ty == IR_STD:
+        # (an alias prints as its own name)
+        let an = ir_alias(g, pi, te)
+        if an != "":
+          name = an
+          if k == ast.N_SELECTOR:
+            if ir_std_pkg(std, name) != "": ty = IR_STD
+            else: ty = IR_NAMED
+          elif dot.len > 0 and ir_std_pkg(std, name) != "" and ir_std_pkg(std, name) in dot: ty = IR_STD
+          else: ty = IR_NAMED
+      let has = ir_has(ic, name, ty)
+      if ic.allow == has: continue
+      let fname = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f])
+      var msg = fname + " returns interface (" + name + ")"
+      if ty == IR_GENERIC:
+        if oft != "": msg = fname + " returns generic interface (" + name + ") of type param " + oft
+        else: msg = fname + " returns generic interface (" + name + ")"
+      if msg in seen: continue
+      seen[msg] = true
+      tail_core.report(g, &l, f, g.pk[pi].t.pos[f], "ireturn", msg)
+
+# The constraint of type parameter o as go/types prints its underlying interface, without
+# "interface{" and "}"
+# the qualified name of the alias type expression te names ("" when not an alias)
+fn ir_alias(g: tc.Prog, pi: Int, te: Int) -> Str:
+  var o = -1
+  let k = g.pk[pi].t.k[te]
+  if k == ast.N_IDENT and te < g.pk[pi].use.len: o = g.pk[pi].use[te]
+  elif k == ast.N_SELECTOR: o = g.pk[pi].sobj.get(te, -1)
+  if o < 0 or g.ok[o] != tc.O_TYPE: return ""
+  let opi = g.opkg[o]
+  let d = g.odecl[o]
+  if opi < 0 or d < 0 or g.pk[opi].t.k[d] != ast.N_TYPESPEC or g.pk[opi].t.f[d] != 1: return ""
+  return g.pk[opi].path + "." + g.oname[o]
+
+fn ir_constraint(var g: tc.Prog, fs: Fs, pi: Int, o: Int, f: Int) -> Str:
+  let opi = g.opkg[o]
+  let d = g.odecl[o]
+  if opi < 0: return ""
+  if d < 0:
+    # a receiver's type parameter: the type's own, at the same index
+    let ce = ir_recv_constraint(g, pi, o, f)
+    if ce.len == 0: return ""
+    return ir_cexpr(&g, fs, ce[0], g.pk[ce[0]].t.file[ce[1]], ce[1])
+  let ce = g.pk[opi].t.b[d]
+  return ir_cexpr(&g, fs, opi, g.pk[opi].t.file[ce], ce)
+
+# [package, constraint expression] of receiver type parameter o of method f, [] if none
+fn ir_recv_constraint(g: tc.Prog, pi: Int, o: Int, f: Int) -> [Int]:
+  let recv = g.pk[pi].t.a[f]
+  if recv < 0 or ast.count(g.pk[pi].t, recv) == 0: return []
+  var rt = vet.unparen(g, pi, g.pk[pi].t.b[ast.item(g.pk[pi].t, recv, 0)])
+  if g.pk[pi].t.k[rt] == ast.N_STAR: rt = vet.unparen(g, pi, g.pk[pi].t.a[rt])
+  if g.pk[pi].t.k[rt] != ast.N_INDEX: return []
+  var idx = -1
+  let xs = ast.items(g.pk[pi].t, g.pk[pi].t.b[rt])
+  for i in 0..xs.len:
+    if g.pk[pi].t.k[xs[i]] == ast.N_IDENT and tail_core.nm(g.pk[pi].t, xs[i]) == g.oname[o]: idx = i
+  let base = g.pk[pi].t.a[rt]
+  if idx < 0 or g.pk[pi].t.k[base] != ast.N_IDENT or base >= g.pk[pi].use.len: return []
+  let to = g.pk[pi].use[base]
+  if to < 0: return []
+  let tpi = g.opkg[to]
+  let d = g.odecl[to]
+  if tpi < 0 or d < 0 or g.pk[tpi].t.k[d] != ast.N_TYPESPEC or g.pk[tpi].t.b[d] < 0: return []
+  var j = 0
+  for fld in ast.items(g.pk[tpi].t, g.pk[tpi].t.b[d]):
+    for _x in ast.items(g.pk[tpi].t, g.pk[tpi].t.a[fld]):
+      if j == idx: return [tpi, g.pk[tpi].t.b[fld]]
+      j += 1
+  return []
+
+fn ir_cexpr(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, ce: Int) -> Str:
+  let k = tail_core.kd(g.pk[pi].t, ce)
+  if k == ast.N_IFACETYPE: return ir_strip(ir_lit(&g, fs, pi, fi, ce))
+  if k == ast.N_BINARY or k == ast.N_UNARY: return ir_terms(&g, fs, pi, fi, ce)
+  if k == ast.N_PAREN: return ir_cexpr(&g, fs, pi, fi, g.pk[pi].t.a[ce])
+  let ct = tc.expr(&g, fs, pi, fi, ce, 0)
+  # (any's interface prints as "interface{}" here, stripped to nothing)
+  if ct == g.any_t or tail_core.nm(g.pk[pi].t, ce) == "any" and k == ast.N_IDENT: return ""
+  if k == ast.N_IDENT and tail_core.nm(g.pk[pi].t, ce) == "comparable": return "comparable"
+  if ct > 0 and g.tk[ct] == tc.TY_NAMED:
+    # (a named interface declared in this package: its literal, else the checker's type)
+    let o = g.ta[ct]
+    let opi = g.opkg[o]
+    let d = g.odecl[o]
+    if opi == pi and d >= 0 and g.pk[pi].t.k[d] == ast.N_TYPESPEC and tail_core.kd(g.pk[pi].t, g.pk[pi].t.c[d]) == ast.N_IFACETYPE:
+      let lit = g.pk[pi].t.c[d]
+      return ir_strip(ir_lit(&g, fs, pi, g.pk[pi].t.file[lit], lit))
+    let u = tc.under(&g, fs, ct)
+    return ir_iface_str(&g, fs, pi, u)
+  return ""
+
+# go/types' Interface.String(): its methods (sorted: exported first, then by name), then embeds
+fn ir_iface_str(var g: tc.Prog, fs: Fs, pi: Int, u: Int) -> Str:
+  if u == g.any_t or u <= 0 or g.tk[u] != tc.TY_IFACE: return ""
+  let ms = tc.tlist(g, u)
+  if ms.len == 0 and g.tb[u] <= 0:
+    if g.ta[u] == 1: return "comparable"
+    return ""
+  var parts: [Str] = []
+  for m in ms:
+    let mt = tc.obj_type(&g, fs, m)
+    parts.push(g.oname[m] + tc.sig_str(&g, fs, mt, ""))
+  parts = ir_sort_methods(parts)
+  if g.tb[u] > 0:
+    for e in tc.tlist(g, g.tb[u]): parts.push(tc.type_str(&g, fs, e, ""))
+  return "; ".join(parts)
+
+fn ir_sort_methods(xs: [Str]) -> [Str]:
+  var ex: [Str] = []
+  var un: [Str] = []
+  for x in xs:
+    if x.len > 0 and x[0] >= 'A' and x[0] <= 'Z': ex.push(x + "")
+    else: un.push(x + "")
+  ex.sort()
+  un.sort()
+  for x in un: ex.push(x)
+  return ex
+
+fn ir_strip(s0: Str) -> Str:
+  var s = s0 + ""
+  if s.startswith("interface{{"): s = s[10..s.len]
+  if s.endswith("}}"): s = s[0..s.len - 1]
+  return s
+
+# An interface literal as go/types prints it: its methods, then its embedded elements
+fn ir_lit(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n: Int) -> Str:
+  var parts: [Str] = []
+  let els = ast.items(g.pk[pi].t, g.pk[pi].t.a[n])
+  for f in els:
+    if g.pk[pi].t.a[f] >= 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[f]) > 0:
+      let mt = tc.expr(&g, fs, pi, fi, g.pk[pi].t.b[f], 0)
+      parts.push(tail_core.nm(g.pk[pi].t, ast.item(g.pk[pi].t, g.pk[pi].t.a[f], 0)) + tc.sig_str(&g, fs, mt, ""))
+  parts = ir_sort_methods(parts)
+  for f in els:
+    if g.pk[pi].t.a[f] < 0 or ast.count(g.pk[pi].t, g.pk[pi].t.a[f]) == 0: parts.push(ir_terms(&g, fs, pi, fi, g.pk[pi].t.b[f]))
+  return "interface{{" + "; ".join(parts) + "}}"
+
+fn ir_terms(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, x: Int) -> Str:
+  let k = tail_core.kd(g.pk[pi].t, x)
+  if k == ast.N_BINARY and g.pk[pi].t.f[x] == scan.T_OR:
+    let a = g.pk[pi].t.a[x]
+    let b = g.pk[pi].t.b[x]
+    return ir_terms(&g, fs, pi, fi, a) + " | " + ir_terms(&g, fs, pi, fi, b)
+  if k == ast.N_UNARY and g.pk[pi].t.f[x] == scan.T_TILDE:
+    let a = g.pk[pi].t.a[x]
+    return "~" + ir_terms(&g, fs, pi, fi, a)
+  if k == ast.N_PAREN: return ir_terms(&g, fs, pi, fi, g.pk[pi].t.a[x])
+  let tt = tc.expr(&g, fs, pi, fi, x, 0)
+  return tc.type_str(&g, fs, tt, "")
+
+# ---- maintidx (yagipy/maintidx v1.0.0)
+
+fn tok_str(op: Int) -> Str:
+  if op == scan.T_ASSIGN: return "="
+  if op == scan.T_DEFINE: return ":="
+  if op >= scan.T_ADD_ASSIGN and op <= scan.T_ANDNOT_ASSIGN: return op_str(op - scan.T_ADD_ASSIGN + scan.T_ADD) + "="
+  if op == scan.T_INC: return "++"
+  if op == scan.T_DEC: return "--"
+  if op == scan.T_NOT: return "!"
+  if op == scan.T_ARROW: return "<-"
+  if op == scan.T_TILDE: return "~"
+  return op_str(op)
+
+fn bump(var m: {Str: Int}, k: Str):
+  m[k] = m.get(k, 0) + 1
+
+fn maintidx(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  let under = tail_core.sint(c, "maintidx", "under", 20)
+  var r = resolve.new_res(t.k.len)
+  for fi in 0..p.roots.len: resolve.resolve_file(t, &r, g.pk[l.pi].roots[fi])
+  for fi in 0..p.roots.len:
+    for d in ast.items(t, t.c[g.pk[l.pi].roots[fi]]):
+      if t.k[d] != ast.N_FUNCDECL: continue
+      var opt: {Str: Int} = {}
+      var opd: {Str: Int} = {}
+      var cyc = 1
+      var mfunc: {Int: Bool} = {}
+      var st = [d]
+      while st.len > 0:
+        let n = st.pop()
+        if n <= 0: continue
+        let k = t.k[n]
+        if k == ast.N_FUNCDECL:
+          if t.a[n] < 0: bump(&opt, tail_core.nm(t, t.b[n]))
+          else: bump(&opt, "()")
+        elif k == ast.N_GENDECL:
+          if t.s[n] == 1: bump(&opt, "()")
+          let f = t.f[n]
+          if f == K_VAR: bump(&opd, "var")
+          elif f == K_CONST: bump(&opd, "const")
+          elif f == K_TYPE: bump(&opd, "type")
+          else: bump(&opd, "import")
+        elif k == ast.N_PAREN or k == ast.N_TYPEASSERT: bump(&opt, "()")
+        elif k == ast.N_INDEX:
+          if ast.count(t, t.b[n]) == 1: bump(&opt, "{{}}")
+        elif k == ast.N_SLICE: bump(&opt, "[]")
+        elif k == ast.N_CALL:
+          bump(&opt, "()")
+          if t.f[n] == 1: bump(&opt, "...")
+        elif k == ast.N_STAR: bump(&opt, "*")
+        elif k == ast.N_UNARY: bump(&opt, tok_str(t.f[n]))
+        elif k == ast.N_BINARY:
+          bump(&opt, tok_str(t.f[n]))
+          if t.f[n] == scan.T_LAND or t.f[n] == scan.T_LOR: cyc += 1
+        elif k == ast.N_KEYVALUE: bump(&opt, ":")
+        elif k == ast.N_BASICLIT: bump(&opd, tail_core.nm(t, n))
+        elif k == ast.N_COMPOSITE: bump(&opt, "{{}}")
+        elif k == ast.N_IDENT:
+          let o = r.obj[n]
+          if o < 0: bump(&opt, tail_core.nm(t, n))
+          elif r.kind[o] != resolve.O_FUN: bump(&opd, tail_core.nm(t, n))
+        elif k == ast.N_ELLIPSIS: bump(&opt, "...")
+        elif k == ast.N_FUNCTYPE:
+          if not (n in mfunc): bump(&opt, "func")
+          bump(&opt, "()")
+        elif k == ast.N_IFACETYPE:
+          for f in ast.items(t, t.a[n]):
+            if t.a[f] >= 0 and ast.count(t, t.a[f]) > 0 and tail_core.kd(t, t.b[f]) == ast.N_FUNCTYPE: mfunc[t.b[f]] = true
+        elif k == ast.N_CHANTYPE:
+          bump(&opt, "chan")
+          if t.f[n] != 0: bump(&opt, "<-")
+        elif k == ast.N_SEND: bump(&opt, "<-")
+        elif k == ast.N_INCDEC: bump(&opt, tok_str(t.f[n]))
+        elif k == ast.N_ASSIGN: bump(&opt, tok_str(t.f[n]))
+        elif k == ast.N_GO: bump(&opt, "go")
+        elif k == ast.N_DEFER: bump(&opt, "defer")
+        elif k == ast.N_RETURN: bump(&opt, "return")
+        elif k == ast.N_BRANCH:
+          let f = t.f[n]
+          if f == scan.K_BREAK: bump(&opd, "break")
+          elif f == scan.K_CONTINUE: bump(&opd, "continue")
+          elif f == scan.K_GOTO: bump(&opd, "goto")
+          else: bump(&opd, "fallthrough")
+        elif k == ast.N_BLOCK: bump(&opt, "{{}}")
+        elif k == ast.N_IF:
+          bump(&opt, "if")
+          if t.d[n] > 0: bump(&opt, "else")
+          cyc += 1
+        elif k == ast.N_SWITCH:
+          bump(&opt, "switch")
+          bump(&opt, "{{}}")
+        elif k == ast.N_TYPESWITCH: bump(&opt, "{{}}")
+        elif k == ast.N_SELECT:
+          bump(&opt, "select")
+          bump(&opt, "{{}}")
+        elif k == ast.N_FOR:
+          bump(&opt, "for")
+          cyc += 1
+        elif k == ast.N_RANGE:
+          bump(&opt, "for")
+          if t.a[n] > 0: bump(&opt, tok_str(t.f[n]))
+          bump(&opt, "range")
+          cyc += 1
+        elif k == ast.N_CASE:
+          if t.a[n] < 0: bump(&opt, "default")
+          else: cyc += 1
+          bump(&opt, ":")
+        elif k == ast.N_COMM:
+          if t.a[n] > 0: cyc += 1
+        vet.push_kids(t, n, &st)
+      var sum = 0
+      for _k, v in opt: sum += v
+      for _k, v in opd: sum += v
+      let vocab = opt.len + opd.len
+      let vol = float(sum) * float(vocab).log2()
+      let fi2 = t.file[d]
+      let loc = tail_core.line(p, fi2, t.end[d]) - tail_core.line(p, fi2, t.pos[d]) + 1
+      let orig = 171.0 - 5.2 * vol.log() - 0.23 * float(cyc) - 16.2 * float(loc).log()
+      var nv = orig * 100.0 / 171.0
+      if nv < 0.0: nv = 0.0
+      let mi = int(nv)
+      if mi < under:
+        tail_core.report(g, &l, d, t.pos[d], "maintidx", "Function name: " + tail_core.nm(t, t.b[d]) + ", Cyclomatic Complexity: {cyc}, Halstead Volume: {vol:.2}, Maintainability Index: {mi}")
+
+# ---- loggercheck (timonwong/loggercheck v0.12.0)
+
+# rulesets: name, package import, rules (receiver type, function name, is-receiver as "1"/"0")
+type LcRule:
+  recv: Str
+  fname: Str
+  is_recv: Bool
+
+type LcSet:
+  name: Str
+  path: Str
+  rules: [LcRule]
+
+fn lc_static() -> [[Str]]:
+  return [
+    ["logr", "(github.com/go-logr/logr.Logger).Error", "(github.com/go-logr/logr.Logger).Info", "(github.com/go-logr/logr.Logger).WithValues"],
+    ["klog", "k8s.io/klog/v2.InfoS", "k8s.io/klog/v2.InfoSDepth", "k8s.io/klog/v2.ErrorS", "(k8s.io/klog/v2.Verbose).InfoS", "(k8s.io/klog/v2.Verbose).InfoSDepth", "(k8s.io/klog/v2.Verbose).ErrorS"],
+    ["zap", "(*go.uber.org/zap.SugaredLogger).With", "(*go.uber.org/zap.SugaredLogger).Debugw", "(*go.uber.org/zap.SugaredLogger).Infow", "(*go.uber.org/zap.SugaredLogger).Warnw", "(*go.uber.org/zap.SugaredLogger).Errorw", "(*go.uber.org/zap.SugaredLogger).DPanicw", "(*go.uber.org/zap.SugaredLogger).Panicw", "(*go.uber.org/zap.SugaredLogger).Fatalw"],
+    ["kitlog", "github.com/go-kit/log.With", "github.com/go-kit/log.WithPrefix", "github.com/go-kit/log.WithSuffix", "(github.com/go-kit/log.Logger).Log"],
+    ["slog", "log/slog.Group", "log/slog.With", "log/slog.Debug", "log/slog.Info", "log/slog.Warn", "log/slog.Error", "log/slog.DebugContext", "log/slog.InfoContext", "log/slog.WarnContext", "log/slog.ErrorContext", "(*log/slog.Logger).With", "(*log/slog.Logger).Debug", "(*log/slog.Logger).Info", "(*log/slog.Logger).Warn", "(*log/slog.Logger).Error", "(*log/slog.Logger).DebugContext", "(*log/slog.Logger).InfoContext", "(*log/slog.Logger).WarnContext", "(*log/slog.Logger).ErrorContext"]]
+
+fn last_dot_or_slash(s: Str) -> Int:
+  var i = s.len - 1
+  while i >= 0:
+    if s[i] == '.' or s[i] == '/': return i
+    i -= 1
+  return -1
+
+# rules.ParseFuncRule: [path, recv, fname, is_recv] (empty list: invalid)
+fn lc_parse(rule: Str) -> [Str]:
+  let ld = last_dot_or_slash(rule)
+  if ld < 0 or rule[ld] == '/': return []
+  let ior = rule[0..ld]
+  let fname = rule[ld + 1..rule.len]
+  if rule.startswith("("):
+    if not ior.endswith(")"): return []
+    var recv = ior[1..ior.len - 1]
+    var ptr = false
+    if recv.startswith("*"):
+      ptr = true
+      recv = recv[1..recv.len]
+    let td = last_dot_or_slash(recv)
+    if td < 0 or recv[td] == '/': return []
+    var rt = recv[td + 1..recv.len]
+    if ptr: rt = "*" + rt
+    return [recv[0..td], rt, fname, "1"]
+  return [ior, "", fname, "0"]
+
+# the rulesets: the static ones, then the custom rules (one "custom" set per package import)
+fn lc_sets(c: cfg.Cfg) -> [LcSet]:
+  var out: [LcSet] = []
+  for st in lc_static():
+    var rs: [LcRule] = []
+    var path = ""
+    for i in 1..st.len:
+      let r = lc_parse(st[i])
+      path = r[0] + ""
+      rs.push(LcRule(r[1] + "", r[2] + "", r[3] == "1"))
+    out.push(LcSet(st[0] + "", path, rs))
+  var order: [Str] = []
+  var byp: {Str: [LcRule]} = {}
+  for line in tail_core.sstrs(c, "loggercheck", "rules"):
+    if line == "" or line.startswith("#"): continue
+    let r = lc_parse(line)
+    if r.len == 0: return out
+    let key = r[0] + ""
+    if not (key in byp):
+      order.push(key + "")
+      byp[key + ""] = []
+    byp[key].push(LcRule(r[1] + "", r[2] + "", r[3] == "1"))
+  for p in order:
+    var rs: [LcRule] = []
+    for r in byp[p]: rs.push(LcRule(r.recv + "", r.fname + "", r.is_recv))
+    out.push(LcSet("custom", p + "", rs))
+  return out
+
+# the type parameter names of the type declared by type-name identifier id, "[T,W]" or ""
+fn lc_tparams(g: tc.Prog, id: Int, pi0: Int) -> Str:
+  let o = g.pk[pi0].use[id] if id < g.pk[pi0].use.len else -1
+  if o < 0: return ""
+  let pi = g.opkg[o]
+  let d = g.odecl[o]
+  if pi < 0 or d < 0 or g.pk[pi].t.k[d] != ast.N_TYPESPEC or g.pk[pi].t.b[d] < 0: return ""
+  var s = "["
+  var first = true
+  for f in ast.items(g.pk[pi].t, g.pk[pi].t.b[d]):
+    for nmx in ast.items(g.pk[pi].t, g.pk[pi].t.a[f]):
+      if not first: s += ","
+      first = false
+      s += tail_core.nm(g.pk[pi].t, nmx)
+  return s + "]"
+
+# rules.receiverTypeOf for method object o ("" for a function)
+fn lc_recv(g: tc.Prog, o: Int) -> Str:
+  let pi = g.opkg[o]
+  let d = g.odecl[o]
+  if pi < 0 or d < 0: return ""
+  let k = g.pk[pi].t.k[d]
+  if k == ast.N_FUNCDECL:
+    let recv = g.pk[pi].t.a[d]
+    if recv < 0 or ast.count(g.pk[pi].t, recv) == 0: return ""
+    var rt = vet.unparen(g, pi, g.pk[pi].t.b[ast.item(g.pk[pi].t, recv, 0)])
+    var star = ""
+    if g.pk[pi].t.k[rt] == ast.N_STAR:
+      star = "*"
+      rt = vet.unparen(g, pi, g.pk[pi].t.a[rt])
+    if g.pk[pi].t.k[rt] == ast.N_INDEX: rt = g.pk[pi].t.a[rt]
+    if g.pk[pi].t.k[rt] != ast.N_IDENT: return ""
+    return star + tail_core.nm(g.pk[pi].t, rt) + lc_tparams(g, rt, pi)
+  if k == ast.N_FIELD:
+    for ts in lc_iface_specs(g, pi):
+      let it = g.pk[pi].t.c[ts]
+      for f in ast.items(g.pk[pi].t, g.pk[pi].t.a[it]):
+        if f == d: return tail_core.nm(g.pk[pi].t, g.pk[pi].t.a[ts]) + lc_tparams(g, g.pk[pi].t.a[ts], pi)
+  return ""
+
+fn lc_iface_specs(g: tc.Prog, pi: Int) -> [Int]:
+  var out: [Int] = []
+  for n in 1..g.pk[pi].t.k.len:
+    if g.pk[pi].t.k[n] == ast.N_TYPESPEC and tail_core.kd(g.pk[pi].t, g.pk[pi].t.c[n]) == ast.N_IFACETYPE: out.push(n)
+  return out
+
+fn vendorless(p: Str) -> Str:
+  var i = p.len - 8
+  while i >= 0:
+    if p[i..i + 8] == "/vendor/": return p[i + 8..p.len]
+    i -= 1
+  return p
+
+fn lc_disabled(c: cfg.Cfg, name: Str) -> Bool:
+  if name == "custom": return false
+  return not tail_core.sbool(c, "loggercheck", name, true)
+
+fn lc_is_string(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return t == tc.B_STRING or (tc.is_untyped(t) and tc.default_type(t) == tc.B_STRING)
+
+# extractValueFromStringArg
+fn lc_strval(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> [Str]:
+  let fi = g.pk[pi].t.file[n]
+  let t = tc.expr(&g, fs, pi, fi, n, 0)
+  if not lc_is_string(&g, fs, t): return []
+  let cv = tc.const_val(&g, fs, pi, fi, n, -1, 0)
+  if cv.k != 2: return []
+  return [cv.s + ""]
+
+fn implements_stringer(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if not tc.has_method(&g, fs, t, "String"): return false
+  var mt = 0
+  let u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_IFACE:
+    let m = tc.iface_method(&g, fs, u, "String")
+    mt = tc.obj_type(&g, fs, m)
+  else:
+    let r = tc.lookup_fm(&g, fs, t, "String")
+    if r.len == 0: return false
+    mt = r[1]
+  if mt <= 0 or g.tk[mt] != tc.TY_FUNC: return false
+  if g.tlen[g.ta[mt]] != 0: return false
+  let rs = tc.tlist(g, g.tb[mt])
+  return rs.len == 1 and rs[0] == tc.B_STRING
+
+fn lc_render(g: tc.Prog, p: pkg.Pkg, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  var s = format.expr(t, n)
+  # (format.expr elides function bodies: a function literal's text from the source instead)
+  if s.find("{{...}}") >= 0:
+    let fi = t.file[n]
+    s = p.srcs[fi][t.pos[n]..t.end[n]]
+  let cs = s.chars()
+  if cs.len <= 20: return s
+  var out = ""
+  for i in 0..17: out += cs[i]
+  return out + "..."
+
+fn loggercheck(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let pi = l.pi
+  let sets = lc_sets(c)
+  let req_key = tail_core.sbool(c, "loggercheck", "require-string-key", false)
+  let no_printf = tail_core.sbool(c, "loggercheck", "no-printf-like", false)
+  for call in nodes:
+    if g.pk[pi].t.k[call] != ast.N_CALL: continue
+    let o = vet.callee(g, pi, call)
+    if o < 0: continue
+    let sig = tc.obj_type(&g, fs, o)
+    if not tc.is_variadic(g, sig): continue
+    if g.pk[pi].t.f[call] == 1: continue
+    let opi = g.opkg[o]
+    if opi < 0: continue
+    let path = vendorless(g.pk[opi].path + "")
+    let fname = g.oname[o] + ""
+    let is_m = vet.is_method(g, o)
+    var checker = ""
+    var found = false
+    for rs in sets:
+      if found: break
+      if rs.path != path or lc_disabled(c, rs.name): continue
+      for r in rs.rules:
+        if r.fname != fname or r.is_recv != is_m: continue
+        if is_m and lc_recv(g, o) != r.recv: continue
+        checker = rs.name + ""
+        found = true
+        break
+    if not found: continue
+    let ps = tc.tlist(g, g.ta[sig])
+    let start = ps.len - 1
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+    if args.len < start: continue
+    let last = ps[start]
+    if g.tk[last] != tc.TY_SLICE: continue
+    let el = g.ta[last]
+    if g.tk[el] != tc.TY_IFACE or g.tlen[el] != 0 or g.tb[el] > 0: continue
+    var kv: [Int] = []
+    for i in start..args.len:
+      let a = args[i]
+      if checker == "slog" or checker == "zap":
+        let ak = g.pk[pi].t.k[a]
+        if ak == ast.N_CALL or ak == ast.N_IDENT:
+          let at = tc.expr(&g, fs, pi, g.pk[pi].t.file[a], a, 0)
+          if at > 0 and g.tk[at] == tc.TY_NAMED and g.oname[g.ta[at]] == ("Attr" if checker == "slog" else "Field"): continue
+      kv.push(a)
+    if kv.len % 2 != 0:
+      tail_core.report(g, &l, kv[0], g.pk[pi].t.pos[kv[0]], "loggercheck", "odd number of arguments passed as key-value pairs for logging")
+    if req_key:
+      var i = 0
+      while i < kv.len:
+        let a = kv[i]
+        let v = lc_strval(&g, fs, pi, a)
+        if v.len == 1:
+          if not lc_ascii(v[0]):
+            tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging keys are expected to be alphanumeric strings, please remove any non-latin characters from " + sc_g1.go_quote(v[0]))
+        else:
+          tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging keys are expected to be inlined constant strings, please replace " + sc_g1.go_quote(lc_render(g, p, pi, a)) + " provided with string")
+        i += 2
+    var j = 1
+    while j < kv.len:
+      let a = kv[j]
+      j += 2
+      let at = tc.expr(&g, fs, pi, g.pk[pi].t.file[a], a, 0)
+      if at <= 0 or g.tk[at] != tc.TY_PTR: continue
+      if not implements_stringer(&g, fs, g.ta[at]) or not implements_stringer(&g, fs, at): continue
+      tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging value may panic when nil because its element type implements fmt.Stringer")
+    if no_printf:
+      for a in args:
+        let v = lc_strval(&g, fs, pi, a)
+        if v.len == 0: continue
+        let sp = lc_printf_like(v[0])
+        if sp.len > 0:
+          tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging message should not use format specifier " + sc_g1.go_quote(sp))
+          break
+
+fn lc_ascii(s: Str) -> Bool:
+  for i in 0..s.len:
+    if int(s[i]) >= 0x80: return false
+  return true
+
+# printf.IsPrintfLike: the first specifier, "" when not printf-like
+fn lc_printf_like(f: Str) -> Str:
+  if f.find("%") < 0: return ""
+  var first = ""
+  var i = 0
+  while i < f.len:
+    if f[i] != '%':
+      i += 1
+      continue
+    let st = lc_verb(f[i..f.len])
+    if st.len == 0: return ""
+    if not lc_printf_arg(st[1], st[2]): return ""
+    if first == "": first = st[0] + ""
+    i += st[0].len
+  return first
+
+# parsePrintfVerb: [directive, verb, flags] or []
+fn lc_verb(f: Str) -> [Str]:
+  var n = 1
+  var flags = ""
+  while n < f.len:
+    let ch = f[n]
+    if ch == '#' or ch == '0' or ch == '+' or ch == '-' or ch == ' ':
+      flags += chr(int(ch))
+      n += 1
+    else: break
+  var pending = false
+  # parseIndex
+  let r1 = lc_index(f, n)
+  if r1[0] == 0: return []
+  if r1[1] != n: pending = true
+  n = r1[1]
+  # parseNum
+  if n < f.len and f[n] == '*':
+    if pending: pending = false
+    n += 1
+  else:
+    while n < f.len and f[n] >= '0' and f[n] <= '9': n += 1
+  # parsePrecision
+  if n < f.len and f[n] == '.':
+    flags += "."
+    n += 1
+    let r2 = lc_index(f, n)
+    if r2[0] == 0: return []
+    if r2[1] != n: pending = true
+    n = r2[1]
+    if n < f.len and f[n] == '*':
+      if pending: pending = false
+      n += 1
+    else:
+      while n < f.len and f[n] >= '0' and f[n] <= '9': n += 1
+  if not pending:
+    let r3 = lc_index(f, n)
+    if r3[0] == 0: return []
+    n = r3[1]
+  if n == f.len: return []
+  let r = sc_g1.utf8_at(f, n)
+  let w = r[1]
+  return [f[0..n + w], f[n..n + w], flags]
+
+# parseIndex at n: [ok, new n]
+fn lc_index(f: Str, n0: Int) -> [Int]:
+  var n = n0
+  if n == f.len or f[n] != '[': return [1, n]
+  n += 1
+  let start = n
+  while n < f.len and f[n] >= '0' and f[n] <= '9': n += 1
+  var ok = true
+  if n == f.len or n == start or f[n] != ']':
+    ok = false
+    let k = f[start..f.len].find("]")
+    if k < 0: return [0, n]
+    n = k + start
+  let digits = f[start..n]
+  let v = int(digits) else -1
+  if not ok or v <= 0 or v > 2147483647: return [0, n]
+  return [1, n + 1]
+
+fn lc_printf_arg(verb: Str, flags: Str) -> Bool:
+  let verbs = ["%", "b", "c", "d", "e", "E", "f", "F", "g", "G", "o", "O", "p", "q", "s", "t", "T", "U", "v", "w", "x", "X"]
+  let fl = ["", " -+.0#", "-", " -+.0", " -+.0#", " -+.0#", " -+.0#", " -+.0#", " -+.0#", " -+.0#", " -+.0#", " -+.0#", "-#", " -+.0#", " -+.0", "-", "-", "-#", " -+.0#", " -+.0#", " -+.0#", " -+.0#"]
+  for i in 0..verbs.len:
+    if verbs[i] == verb:
+      for j in 0..flags.len:
+        if fl[i].find(flags[j..j + 1]) < 0: return false
+      return true
+  return false
+# mirror's violation tables (butuzov/mirror v1.3.3 checkers_*.go), in checker.New's order:
+# kind (F/M), targets, args type, package, alt package, struct, caller, alt caller, args
+fn mirror_tab() -> [[Str]]:
+  return [
+    ["F", "[]byte", "", "bytes", "", "", "NewBuffer", "NewBufferString", "0"],
+    ["F", "string", "", "bytes", "", "", "NewBufferString", "NewBuffer", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "Compare", "Compare", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "Contains", "Contains", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "ContainsAny", "ContainsAny", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "ContainsRune", "ContainsRune", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "Count", "Count", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "EqualFold", "EqualFold", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "HasPrefix", "HasPrefix", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "HasSuffix", "HasSuffix", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "Index", "Index", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "IndexAny", "IndexAny", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "IndexByte", "IndexByte", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "IndexFunc", "IndexFunc", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "IndexRune", "IndexRune", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "LastIndex", "LastIndex", "0,1"],
+    ["F", "[]byte", "", "bytes", "strings", "", "LastIndexAny", "LastIndexAny", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "LastIndexByte", "LastIndexByte", "0"],
+    ["F", "[]byte", "", "bytes", "strings", "", "LastIndexFunc", "LastIndexFunc", "0"],
+    ["M", "[]byte", "", "bytes", "", "Buffer", "Write", "WriteString", "0"],
+    ["M", "string", "", "bytes", "", "Buffer", "WriteString", "Write", "0"],
+    ["M", "string", "rune", "bytes", "", "Buffer", "WriteString", "WriteRune", "0"],
+    ["F", "[]byte", "", "regexp", "", "", "Match", "MatchString", "1"],
+    ["F", "string", "", "regexp", "", "", "MatchString", "Match", "1"],
+    ["M", "[]byte", "", "regexp", "", "Regexp", "Match", "MatchString", "0"],
+    ["M", "string", "", "regexp", "", "Regexp", "MatchString", "Match", "0"],
+    ["M", "[]byte", "", "regexp", "", "Regexp", "FindAllIndex", "FindAllStringIndex", "0"],
+    ["M", "string", "", "regexp", "", "Regexp", "FindAllStringIndex", "FindAllIndex", "0"],
+    ["M", "[]byte", "", "regexp", "", "Regexp", "FindAllSubmatchIndex", "FindAllStringSubmatchIndex", "0"],
+    ["M", "string", "", "regexp", "", "Regexp", "FindAllStringSubmatchIndex", "FindAllSubmatchIndex", "0"],
+    ["M", "[]byte", "", "regexp", "", "Regexp", "FindIndex", "FindStringIndex", "0"],
+    ["M", "string", "", "regexp", "", "Regexp", "FindStringIndex", "FindIndex", "0"],
+    ["M", "[]byte", "", "regexp", "", "Regexp", "FindSubmatchIndex", "FindStringSubmatchIndex", "0"],
+    ["M", "string", "", "regexp", "", "Regexp", "FindStringSubmatchIndex", "FindSubmatchIndex", "0"],
+    ["F", "string", "", "strings", "bytes", "", "Compare", "Compare", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "Contains", "Contains", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "ContainsAny", "ContainsAny", "0"],
+    ["F", "string", "", "strings", "bytes", "", "ContainsRune", "ContainsRune", "0"],
+    ["F", "string", "", "strings", "bytes", "", "Count", "Count", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "EqualFold", "EqualFold", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "HasPrefix", "HasPrefix", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "HasSuffix", "HasSuffix", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "Index", "Index", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "IndexAny", "IndexAny", "0"],
+    ["F", "string", "", "strings", "bytes", "", "IndexByte", "IndexByte", "0"],
+    ["F", "string", "", "strings", "bytes", "", "IndexFunc", "IndexFunc", "0"],
+    ["F", "string", "", "strings", "bytes", "", "IndexRune", "IndexRune", "0"],
+    ["F", "string", "", "strings", "bytes", "", "LastIndex", "LastIndex", "0,1"],
+    ["F", "string", "", "strings", "bytes", "", "LastIndexAny", "LastIndexAny", "0"],
+    ["F", "string", "", "strings", "bytes", "", "LastIndexByte", "LastIndexByte", "0"],
+    ["F", "string", "", "strings", "bytes", "", "LastIndexFunc", "LastIndexFunc", "0"],
+    ["M", "[]byte", "", "strings", "", "Builder", "Write", "WriteString", "0"],
+    ["M", "string", "", "strings", "", "Builder", "WriteString", "Write", "0"],
+    ["M", "string", "rune", "strings", "", "Builder", "WriteString", "WriteRune", "0"],
+    ["M", "[]byte", "", "hash/maphash", "", "Hash", "Write", "WriteString", "0"],
+    ["M", "string", "", "hash/maphash", "", "Hash", "WriteString", "Write", "0"],
+    ["F", "[]byte", "", "hash/maphash", "", "", "Bytes", "String", "1"],
+    ["F", "string", "", "hash/maphash", "", "", "String", "Bytes", "1"],
+    ["M", "[]byte", "", "bufio", "", "Writer", "Write", "WriteString", "0"],
+    ["M", "string", "", "bufio", "", "Writer", "WriteString", "Write", "0"],
+    ["M", "string", "rune", "bufio", "", "Writer", "WriteString", "WriteRune", "0"],
+    ["M", "[]byte", "", "net/http/httptest", "", "ResponseRecorder", "Write", "WriteString", "0"],
+    ["M", "string", "", "net/http/httptest", "", "ResponseRecorder", "WriteString", "Write", "0"],
+    ["M", "[]byte", "", "os", "", "File", "Write", "WriteString", "0"],
+    ["M", "string", "", "os", "", "File", "WriteString", "Write", "0"],
+    ["F", "[]byte", "", "unicode/utf8", "", "", "Valid", "ValidString", "0"],
+    ["F", "string", "", "unicode/utf8", "", "", "ValidString", "Valid", "0"],
+    ["F", "[]byte", "", "unicode/utf8", "", "", "FullRune", "FullRuneInString", "0"],
+    ["F", "string", "", "unicode/utf8", "", "", "FullRuneInString", "FullRune", "0"],
+    ["F", "[]byte", "", "unicode/utf8", "", "", "RuneCount", "RuneCountInString", "0"],
+    ["F", "string", "", "unicode/utf8", "", "", "RuneCountInString", "RuneCount", "0"],
+    ["F", "[]byte", "", "unicode/utf8", "", "", "DecodeLastRune", "DecodeLastRuneInString", "0"],
+    ["F", "string", "", "unicode/utf8", "", "", "DecodeLastRuneInString", "DecodeLastRune", "0"],
+    ["F", "[]byte", "", "unicode/utf8", "", "", "DecodeRune", "DecodeRuneInString", "0"],
+    ["F", "string", "", "unicode/utf8", "", "", "DecodeRuneInString", "DecodeRune", "0"]]
+
+# ---- mirror (butuzov/mirror v1.3.3; golangci runs it with-tests)
+
+fn mi_base(p: Str) -> Str:
+  var i = p.len - 1
+  while i >= 0 and p[i] != '/': i -= 1
+  return p[i + 1..p.len]
+
+fn mi_univ(g: tc.Prog, pi: Int, id: Int, name: Str) -> Bool:
+  if g.pk[pi].t.k[id] != ast.N_IDENT or tail_core.nm(g.pk[pi].t, id) != name: return false
+  let o = g.pk[pi].use[id] if id < g.pk[pi].use.len else -1
+  return o >= 0 and g.opkg[o] < 0
+
+# the violations registered under key (checker.Matches), the struct ones or the functions
+fn mi_matches(tab: [[Str]], key: Str, name: Str) -> [Int]:
+  var out: [Int] = []
+  let cs = "." in key
+  for i in 0..tab.len:
+    let v = tab[i]
+    if v[6] != name: continue
+    let reg = v[3] == key or (v[5] != "" and v[3] + "." + v[5] == key)
+    if not reg: continue
+    if cs == (v[5] == ""): continue
+    out.push(i)
+  return out
+
+# checker.Handle: the converted arguments by index ([] when not all are)
+fn mi_handle(var g: tc.Prog, fs: Fs, pi: Int, v: [Str], call: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+  let want = v[2] if v[2] != "" else ("[]byte" if v[1] == "string" else "string")
+  let idx = v[8].split(",")
+  for s in idx:
+    let i = int(s) else -1
+    if i < 0 or i >= args.len: continue
+    let a = args[i]
+    if g.pk[pi].t.k[a] != ast.N_CALL: continue
+    let f = g.pk[pi].t.a[a]
+    var conv = false
+    if g.pk[pi].t.k[f] == ast.N_ARRAYTYPE: conv = g.pk[pi].t.a[f] < 0 and mi_univ(g, pi, g.pk[pi].t.b[f], "byte")
+    elif g.pk[pi].t.k[f] == ast.N_IDENT: conv = mi_univ(g, pi, f, "string")
+    if not conv: continue
+    if g.pk[pi].t.b[a] < 0 or ast.count(g.pk[pi].t, g.pk[pi].t.b[a]) == 0: continue
+    let a0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[a], 0)
+    let at = tc.expr(&g, fs, pi, g.pk[pi].t.file[a0], a0, 0)
+    var ts = ""
+    if at == tc.B_STRING or at == tc.B_USTRING: ts = "string"
+    elif at == tc.B_INT32 or at == tc.B_URUNE: ts = "rune"
+    elif at > 0 and g.tk[at] == tc.TY_SLICE and g.ta[at] == tc.B_UINT8: ts = "[]byte"
+    if ts != want: continue
+    m[i] = a0
+  if m.len != idx.len: return {}
+  return m
+
+fn mirror(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int]):
+  let pi = l.pi
+  let tab = mirror_tab()
+  # each file's imports: name, path
+  var imps: [[Str]] = []
+  for fi in 0..p.roots.len:
+    var xs: [Str] = []
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[p.roots[fi]]):
+      let path = tc.unquote(tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[im]))
+      var name = mi_base(path)
+      if g.pk[pi].t.a[im] > 0: name = tail_core.nm(g.pk[pi].t, g.pk[pi].t.a[im])
+      xs.push(name)
+      xs.push(path)
+    imps.push(xs)
+  for call in nodes:
+    if g.pk[pi].t.k[call] != ast.N_CALL: continue
+    let fun = g.pk[pi].t.a[call]
+    let fi = g.pk[pi].t.file[call]
+    let fk = g.pk[pi].t.k[fun]
+    if fk == ast.N_SELECTOR:
+      let x = g.pk[pi].t.a[fun]
+      if g.pk[pi].t.k[x] != ast.N_IDENT: continue
+      let pname = tail_core.nm(g.pk[pi].t, x)
+      let name = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[fun])
+      let path = mi_lookup(imps[fi], pname)
+      if path != "":
+        let ms = mi_matches(tab, path, name)
+        if ms.len > 0:
+          let m = mi_handle(&g, fs, pi, tab[ms[0]], call)
+          if m.len > 0: mi_report(g, &l, p, tab[ms[0]], pname, call, m)
+          continue
+      let o = g.pk[pi].use[x] if x < g.pk[pi].use.len else -1
+      if o < 0: continue
+      let ok = g.ok[o]
+      if ok != tc.O_VAR and ok != tc.O_CONST and ok != tc.O_FUNC and ok != tc.O_NIL: continue
+      let xt = tc.expr(&g, fs, pi, fi, x, 0)
+      if xt <= 0: continue
+      var ts = tc.type_str(&g, fs, xt, "")
+      if ts.startswith("*"): ts = ts[1..ts.len]
+      for vi in mi_matches(tab, ts, name):
+        let m = mi_handle(&g, fs, pi, tab[vi], call)
+        if m.len > 0:
+          mi_report(g, &l, p, tab[vi], pname, call, m)
+          break
+    elif fk == ast.N_IDENT:
+      let path = mi_lookup(imps[fi], ".")
+      if path == "": continue
+      let ms = mi_matches(tab, path, tail_core.nm(g.pk[pi].t, fun))
+      if ms.len == 0: continue
+      let m = mi_handle(&g, fs, pi, tab[ms[0]], call)
+      if m.len > 0: mi_report(g, &l, p, tab[ms[0]], "", call, m)
+
+fn mi_lookup(xs: [Str], name: Str) -> Str:
+  var i = 0
+  while i < xs.len:
+    if xs[i] == name: return xs[i + 1] + ""
+    i += 2
+  return ""
+
+fn mi_report(g: tc.Prog, var l: L, p: pkg.Pkg, v: [Str], base: Str, call: Int, m: {Int: Int}):
+  let t = g.pk[l.pi].t
+  var msg = ""
+  if v[0] == "M": msg = "avoid allocations with (*" + mi_base(v[3]) + "." + v[5] + ")." + v[7]
+  else: msg = "avoid allocations with " + mi_base(v[4] if v[4] != "" else v[3]) + "." + v[7]
+  let fi = t.file[call]
+  let whole = format.expr(t, call)
+  var fix = ""
+  # (go/printer keeps the call's line breaks)
+  let one = tail_core.line(p, fi, t.pos[call]) == tail_core.line(p, fi, t.end[call])
+  if one and not ("\n" in whole) and (v[0] == "M" or v[4] == "" or v[4] == v[3]):
+    var s = ""
+    if base != "": s = base + "."
+    s += v[7] + "("
+    let args = ast.items(t, t.b[call])
+    for i in 0..args.len:
+      if i in m: s += format.expr(t, m[i])
+      else: s += format.expr(t, args[i])
+      if i != args.len - 1: s += ", "
+    s += ")"
+    fix = pkg.text_fix(t.pos[call], t.end[call], s, "Fix Issue With")
+  tail_core.report_fix(&l, fi, t.pos[call], "mirror", msg, fix)
+# musttag's builtins (go-simpler.org/musttag v0.14.0 builtins.go): name, tag, arg position, interfaces
+fn mt_builtins() -> [[Str]]:
+  return [
+    ["encoding/json.Marshal", "json", "0", "encoding/json.Marshaler", "encoding.TextMarshaler"],
+    ["encoding/json.MarshalIndent", "json", "0", "encoding/json.Marshaler", "encoding.TextMarshaler"],
+    ["encoding/json.Unmarshal", "json", "1", "encoding/json.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["(*encoding/json.Encoder).Encode", "json", "0", "encoding/json.Marshaler", "encoding.TextMarshaler"],
+    ["(*encoding/json.Decoder).Decode", "json", "0", "encoding/json.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["encoding/xml.Marshal", "xml", "0", "encoding/xml.Marshaler", "encoding.TextMarshaler"],
+    ["encoding/xml.MarshalIndent", "xml", "0", "encoding/xml.Marshaler", "encoding.TextMarshaler"],
+    ["encoding/xml.Unmarshal", "xml", "1", "encoding/xml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["(*encoding/xml.Encoder).Encode", "xml", "0", "encoding/xml.Marshaler", "encoding.TextMarshaler"],
+    ["(*encoding/xml.Decoder).Decode", "xml", "0", "encoding/xml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["(*encoding/xml.Encoder).EncodeElement", "xml", "0", "encoding/xml.Marshaler", "encoding.TextMarshaler"],
+    ["(*encoding/xml.Decoder).DecodeElement", "xml", "0", "encoding/xml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["gopkg.in/yaml.v3.Marshal", "yaml", "0", "gopkg.in/yaml.v3.Marshaler", "encoding.TextMarshaler"],
+    ["gopkg.in/yaml.v3.Unmarshal", "yaml", "1", "gopkg.in/yaml.v3.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["(*gopkg.in/yaml.v3.Encoder).Encode", "yaml", "0", "gopkg.in/yaml.v3.Marshaler", "encoding.TextMarshaler"],
+    ["(*gopkg.in/yaml.v3.Decoder).Decode", "yaml", "0", "gopkg.in/yaml.v3.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["github.com/BurntSushi/toml.Unmarshal", "toml", "1", "github.com/BurntSushi/toml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["github.com/BurntSushi/toml.Decode", "toml", "1", "github.com/BurntSushi/toml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["github.com/BurntSushi/toml.DecodeFS", "toml", "2", "github.com/BurntSushi/toml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["github.com/BurntSushi/toml.DecodeFile", "toml", "1", "github.com/BurntSushi/toml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["(*github.com/BurntSushi/toml.Encoder).Encode", "toml", "0", "encoding.TextMarshaler"],
+    ["(*github.com/BurntSushi/toml.Decoder).Decode", "toml", "0", "github.com/BurntSushi/toml.Unmarshaler", "encoding.TextUnmarshaler"],
+    ["github.com/mitchellh/mapstructure.Decode", "mapstructure", "1"],
+    ["github.com/mitchellh/mapstructure.DecodeMetadata", "mapstructure", "1"],
+    ["github.com/mitchellh/mapstructure.WeakDecode", "mapstructure", "1"],
+    ["github.com/mitchellh/mapstructure.WeakDecodeMetadata", "mapstructure", "1"],
+    ["github.com/jmoiron/sqlx.Get", "db", "1", "database/sql.Scanner"],
+    ["github.com/jmoiron/sqlx.GetContext", "db", "2", "database/sql.Scanner"],
+    ["github.com/jmoiron/sqlx.Select", "db", "1", "database/sql.Scanner"],
+    ["github.com/jmoiron/sqlx.SelectContext", "db", "2", "database/sql.Scanner"],
+    ["github.com/jmoiron/sqlx.StructScan", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Conn).GetContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Conn).SelectContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.DB).Get", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.DB).GetContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.DB).Select", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.DB).SelectContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.NamedStmt).Get", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.NamedStmt).GetContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.NamedStmt).Select", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.NamedStmt).SelectContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Row).StructScan", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Rows).StructScan", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Stmt).Get", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Stmt).GetContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Stmt).Select", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Stmt).SelectContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Tx).Get", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Tx).GetContext", "db", "1", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Tx).Select", "db", "0", "database/sql.Scanner"],
+    ["(*github.com/jmoiron/sqlx.Tx).SelectContext", "db", "1", "database/sql.Scanner"]]
+
+# ---- musttag (go-simpler.org/musttag v0.14.0)
+
+fn mt_cut_vendor(p0: Str) -> Str:
+  var prefix = ""
+  var p = p0 + ""
+  if p.startswith("(*"):
+    prefix = "(*"
+    p = p[2..p.len]
+  elif p.startswith("("):
+    prefix = "("
+    p = p[1..p.len]
+  var i = p.len - 8
+  while i >= 0:
+    if p[i..i + 8] == "/vendor/": return prefix + p[i + 8..p.len]
+    i -= 1
+  if p.startswith("vendor/"): return prefix + p[7..p.len]
+  return prefix + p
+
+# reflect.StructTag.Lookup: [value] or []
+fn struct_tag_lookup(tag: Str, key: Str) -> [Str]:
+  var s = tag + ""
+  while s.len > 0:
+    var i = 0
+    while i < s.len and s[i] == ' ': i += 1
+    s = s[i..s.len]
+    if s.len == 0: break
+    i = 0
+    while i < s.len and s[i] > ' ' and s[i] != ':' and s[i] != '"' and int(s[i]) != 0x7f: i += 1
+    if i == 0 or i + 1 >= s.len or s[i] != ':' or s[i + 1] != '"': break
+    let name = s[0..i]
+    s = s[i + 1..s.len]
+    i = 1
+    while i < s.len and s[i] != '"':
+      if s[i] == '\\': i += 1
+      i += 1
+    if i >= s.len: break
+    let qv = s[0..i + 1]
+    s = s[i + 1..s.len]
+    if key == name:
+      var ok = true
+      let v = sc_g1.go_unquote(qv, &ok)
+      if not ok: break
+      return [v]
+  return []
+
+type MtCx:
+  pi: Int
+  main: Str
+  seen: {Str: Bool}
+  ifaces: [Int]    # the whitelist's interfaces found (underlying types)
+
+fn mt_valid_type(var g: tc.Prog, fs: Fs, var x: MtCx, t: Int, tag: Str) -> Bool:
+  let key = tc.type_str(&g, fs, t, "")
+  if key in x.seen: return true
+  x.seen[key] = true
+  let st = mt_parse_struct(&g, fs, &x, t)
+  if st <= 0: return true
+  return mt_valid_struct(&g, fs, &x, st, tag)
+
+fn mt_parse_struct(var g: tc.Prog, fs: Fs, var x: MtCx, t: Int) -> Int:
+  if t <= 0: return 0
+  for iu in x.ifaces:
+    if sc_g3.implements(&g, fs, t, iu): return 0
+    let pt = tc.ptr_to(&g, t)
+    if sc_g3.implements(&g, fs, pt, iu): return 0
+  let k = g.tk[t]
+  if k == tc.TY_PTR or k == tc.TY_ARRAY or k == tc.TY_SLICE: return mt_parse_struct(&g, fs, &x, g.ta[t])
+  if k == tc.TY_MAP: return mt_parse_struct(&g, fs, &x, g.tb[t])
+  if k == tc.TY_NAMED:
+    let o = g.ta[t]
+    let opi = g.opkg[o]
+    if opi < 0: return 0
+    if not g.pk[opi].path.startswith(x.main): return 0
+    let u = tc.under(&g, fs, t)
+    if u > 0 and g.tk[u] == tc.TY_STRUCT: return u
+    return 0
+  if k == tc.TY_STRUCT: return t
+  return 0
+
+fn mt_valid_struct(var g: tc.Prog, fs: Fs, var x: MtCx, st: Int, tag: Str) -> Bool:
+  for f in tc.tlist(g, st):
+    let name = g.oname[f] + ""
+    if not is_exported(name): continue
+    let fpi = g.opkg[f]
+    let d = g.odecl[f]
+    var tv = ""
+    if fpi >= 0 and d >= 0 and g.pk[fpi].t.k[d] == ast.N_FIELD and g.pk[fpi].t.c[d] > 0:
+      tv = tc.unquote(tail_core.nm(g.pk[fpi].t, g.pk[fpi].t.c[d]))
+    let r = struct_tag_lookup(tv, tag)
+    if r.len == 0 and g.orecv[f] != 1: return false
+    if r.len == 1 and r[0] == "-": continue
+    # (a type spelled through an alias is a *types.Alias, which parseStruct doesn't look into)
+    if fpi >= 0 and d >= 0 and g.pk[fpi].t.k[d] == ast.N_FIELD and mt_via_alias(g, fpi, g.pk[fpi].t.b[d]): continue
+    let ft = tc.obj_type(&g, fs, f)
+    if not mt_valid_type(&g, fs, &x, ft, tag): return false
+  return true
+
+fn musttag(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let pi = l.pi
+  # name -> [tag, arg pos, interfaces...]
+  var funcs: {Str: [Str]} = {}
+  for b in mt_builtins():
+    var v: [Str] = []
+    for i in 1..b.len: v.push(b[i] + "")
+    funcs[b[0] + ""] = v
+  let fl = tail_core.sset(c, "musttag", "functions")
+  if fl >= 0 and c.d.kind[fl] == doc.K_SEQ:
+    for it in c.d.kids[fl]:
+      let nm = doc.str_of(c.d, doc.get(c.d, it, "name"), "")
+      let tg = doc.str_of(c.d, doc.get(c.d, it, "tag"), "")
+      let ap = doc.int_of(c.d, doc.get(c.d, it, "arg-pos"), 0)
+      funcs[nm] = [tg, "{ap}"]
+  var direct: {Str: Int} = {}
+  for fi in 0..g.pk[pi].imps.len:
+    for im in g.pk[pi].imps[fi]:
+      let lit = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[im]]]
+      direct[mt_cut_vendor(lit[1..lit.len - 1])] = 1
+  var res = resolve.new_res(0)
+  var have_res = false
+  for call in nodes:
+    if g.pk[pi].t.k[call] != ast.N_CALL: continue
+    let o = vet.callee(g, pi, call)
+    if o < 0: continue
+    let fname = mt_cut_vendor(errcheck.full_name(&g, fs, o))
+    if not (fname in funcs): continue
+    let fv = funcs[fname]
+    let pos = int(fv[1]) else 0
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+    if args.len <= pos: continue
+    let arg = args[pos]
+    if g.pk[pi].t.k[arg] == ast.N_IDENT:
+      if not have_res:
+        res = resolve.new_res(g.pk[pi].t.k.len)
+        for fi in 0..p.roots.len: resolve.resolve_file(g.pk[pi].t, &res, g.pk[pi].roots[fi])
+        have_res = true
+      if res.obj[arg] < 0: continue
+    let at = tc.expr(&g, fs, pi, g.pk[pi].t.file[arg], arg, 0)
+    if at <= 0: continue
+    if mt_via_alias(g, pi, mt_type_expr(g, pi, arg, 0)): continue
+    var x = MtCx(pi, g.mod_path + "", {}, [])
+    for i in 2..fv.len:
+      let iu = mt_iface(&g, fs, direct, fv[i])
+      if iu > 0: x.ifaces.push(iu)
+    if mt_valid_type(&g, fs, &x, at, fv[0]): continue
+    tail_core.report(g, &l, arg, g.pk[pi].t.pos[arg], "musttag", "the given struct should be annotated with the `" + fv[0] + "` tag")
+
+# the type expression an argument's type was spelled with, where it's plain to see (-1: unknown)
+fn mt_type_expr(g: tc.Prog, pi: Int, n0: Int, depth: Int) -> Int:
+  let n = vet.unparen(g, pi, n0)
+  if n <= 0 or depth > 5: return -1
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_COMPOSITE: return g.pk[pi].t.a[n]
+  if k == ast.N_UNARY and g.pk[pi].t.f[n] == scan.T_AND: return mt_type_expr(g, pi, g.pk[pi].t.a[n], depth + 1)
+  if k == ast.N_IDENT and n < g.pk[pi].use.len:
+    let o = g.pk[pi].use[n]
+    if o < 0 or g.ok[o] != tc.O_VAR or g.opkg[o] != pi: return -1
+    let d = g.odecl[o]
+    if d < 0: return -1
+    if g.pk[pi].t.k[d] == ast.N_VALUESPEC:
+      if g.pk[pi].t.b[d] > 0: return g.pk[pi].t.b[d]
+      let vals = g.pk[pi].t.c[d]
+      if vals > 0 and ast.count(g.pk[pi].t, vals) == 1: return mt_type_expr(g, pi, ast.item(g.pk[pi].t, vals, 0), depth + 1)
+    if g.pk[pi].t.k[d] == ast.N_ASSIGN:
+      let rhs = g.pk[pi].t.b[d]
+      if rhs > 0 and ast.count(g.pk[pi].t, rhs) == 1 and ast.count(g.pk[pi].t, g.pk[pi].t.a[d]) == 1: return mt_type_expr(g, pi, ast.item(g.pk[pi].t, rhs, 0), depth + 1)
+  return -1
+
+# a type expression that names an alias, alone or as the element of pointers, arrays, slices or map values
+fn mt_via_alias(g: tc.Prog, pi: Int, te0: Int) -> Bool:
+  var te = te0
+  while te > 0:
+    let k = g.pk[pi].t.k[te]
+    if k == ast.N_PAREN or k == ast.N_STAR: te = g.pk[pi].t.a[te]
+    elif k == ast.N_ARRAYTYPE: te = g.pk[pi].t.b[te]
+    elif k == ast.N_MAPTYPE: te = g.pk[pi].t.b[te]
+    else: break
+  if te <= 0: return false
+  let k = g.pk[pi].t.k[te]
+  if k == ast.N_INDEX: return ir_alias(g, pi, g.pk[pi].t.a[te]) != ""
+  return (k == ast.N_IDENT or k == ast.N_SELECTOR) and ir_alias(g, pi, te) != ""
+
+# the underlying interface named by "path.Name" when the package imports path (directly, or as an
+# import of a direct import: approximated for the builtins' "encoding" and "database/sql"), else 0
+fn mt_iface(var g: tc.Prog, fs: Fs, direct: {Str: Int}, ip: Str) -> Int:
+  var i = ip.len - 1
+  while i >= 0 and ip[i] != '.': i -= 1
+  if i < 0: return 0
+  let path = ip[0..i]
+  let name = ip[i + 1..ip.len]
+  var ok = path in direct
+  if not ok and path == "encoding":
+    for q in ["encoding/json", "encoding/xml", "encoding/gob", "gopkg.in/yaml.v3", "github.com/BurntSushi/toml"]:
+      if q in direct: ok = true
+  if not ok and path == "database/sql" and "github.com/jmoiron/sqlx" in direct: ok = true
+  if not ok: return 0
+  let q = tc.load_pkg(&g, fs, path, false)
+  if q < 0: return 0
+  let o = tc.scope_get(&g, fs, q, name)
+  if o < 0 or g.ok[o] != tc.O_TYPE: return 0
+  let t = tc.obj_type(&g, fs, o)
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return 0
+  return u
+
+# ---- clickhouselint (ClickHouse/clickhouse-go-linter v1.2.1: chrowserrcheck, chbatchclosecheck)
+
+fn ch_obj(var g: tc.Prog, fs: Fs, pi: Int, x: Int, name: Str) -> Bool:
+  let t = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, 0)
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  let opi = g.opkg[o]
+  return opi >= 0 and g.pk[opi].path == "github.com/ClickHouse/clickhouse-go/v2/lib/driver" and g.oname[o] == name
+
+fn ch_ident(t: ast.Ast, x: Int) -> Str:
+  if x > 0 and t.k[x] == ast.N_IDENT: return tail_core.nm(t, x)
+  return ""
+
+fn clickhouselint(var g: tc.Prog, fs: Fs, var l: L, nodes: [Int]):
+  let pi = l.pi
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    var body = -1
+    if k == ast.N_FUNCDECL: body = g.pk[pi].t.d[n]
+    elif k == ast.N_FUNCLIT: body = g.pk[pi].t.b[n]
+    if body <= 0: continue
+    var rows: {Str: Int} = {}
+    ch_rows(&g, fs, &l, pi, body, body, &rows)
+    for name, pos in rows: ch_rows_report(g, &l, pi, body, name, pos)
+    var bs: {Str: [Int]} = {}
+    ch_batch(&g, fs, &l, pi, body, body, &bs)
+    for name, u in bs: ch_batch_report(g, &l, pi, body, name, u)
+
+fn ch_rows_report(g: tc.Prog, var l: L, pi: Int, at: Int, name: Str, pos: Int):
+  tail_core.report(g, &l, at, pos, "clickhouselint", "chrowserrcheck: clickhouse " + name + ".Err() must be checked after " + name + ".Next()")
+
+fn ch_batch_report(g: tc.Prog, var l: L, pi: Int, at: Int, name: Str, u: [Int]):
+  if u[1] == 0 and u[2] == 0:
+    tail_core.report(g, &l, at, u[0], "clickhouselint", "chbatchclosecheck: clickhouse Batch " + name + " must be closed defensively with defer " + name + ".Close() after successful instantiation")
+
+fn ch_rows(var g: tc.Prog, fs: Fs, var l: L, pi: Int, n: Int, body: Int, var us: {Str: Int}):
+  let k = g.pk[pi].t.k[n]
+  if n != body and k == ast.N_FUNCLIT: return
+  if k == ast.N_ASSIGN:
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+      let name = ch_ident(g.pk[pi].t, x)
+      if name == "": continue
+      if name in us:
+        ch_rows_report(g, &l, pi, n, name, us[name])
+        us.remove(name)
+  elif k == ast.N_CALL:
+    let f = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR:
+      let name = ch_ident(g.pk[pi].t, g.pk[pi].t.a[f])
+      if name != "" and ch_obj(&g, fs, pi, g.pk[pi].t.a[f], "Rows"):
+        let sel = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f])
+        if sel == "Next" and not (name in us): us[name] = g.pk[pi].t.pos[n]
+        elif sel == "Err" and name in us: us.remove(name)
+  for i in 0..resolve.nkids(g.pk[pi].t, n): ch_rows(&g, fs, &l, pi, resolve.kid(g.pk[pi].t, n, i), body, &us)
+
+fn ch_batch(var g: tc.Prog, fs: Fs, var l: L, pi: Int, n: Int, body: Int, var us: {Str: [Int]}):
+  let k = g.pk[pi].t.k[n]
+  if n != body and k == ast.N_FUNCLIT: return
+  if k == ast.N_ASSIGN:
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+      let name = ch_ident(g.pk[pi].t, x)
+      if name == "": continue
+      if name == "_" and ch_obj(&g, fs, pi, x, "Batch"):
+        tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "clickhouselint", "chbatchclosecheck: clickhouse Batch assigned to blank identifier. Connection leak. clickhouse Batch must be instantiated and closed defensively with defer batch.Close() after successful instantiation")
+        continue
+      if name in us:
+        ch_batch_report(g, &l, pi, n, name, us[name])
+        us.remove(name)
+      if ch_obj(&g, fs, pi, x, "Batch"): us[name] = [g.pk[pi].t.pos[n], 0, 0]
+  elif k == ast.N_DEFER:
+    let call = g.pk[pi].t.a[n]
+    let f = g.pk[pi].t.a[call]
+    let fk = g.pk[pi].t.k[f]
+    if fk == ast.N_SELECTOR:
+      let name = ch_ident(g.pk[pi].t, g.pk[pi].t.a[f])
+      if name != "" and name in us and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Close": us[name][1] = 1
+    elif fk == ast.N_FUNCLIT:
+      let ps = g.pk[pi].t.b[g.pk[pi].t.a[f]]
+      if ps < 0 or ast.count(g.pk[pi].t, ps) == 0: ch_closure(g, pi, g.pk[pi].t.b[f], g.pk[pi].t.b[f], &us)
+  elif k == ast.N_RETURN:
+    if g.pk[pi].t.a[n] > 0:
+      for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+        let name = ch_ident(g.pk[pi].t, x)
+        if name != "" and name in us: us[name][2] = 1
+  for i in 0..resolve.nkids(g.pk[pi].t, n): ch_batch(&g, fs, &l, pi, resolve.kid(g.pk[pi].t, n, i), body, &us)
+
+fn ch_closure(g: tc.Prog, pi: Int, n: Int, body: Int, var us: {Str: [Int]}):
+  let k = g.pk[pi].t.k[n]
+  if n != body and k == ast.N_FUNCLIT: return
+  if k == ast.N_CALL:
+    let f = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Close":
+      let name = ch_ident(g.pk[pi].t, g.pk[pi].t.a[f])
+      if name != "" and name in us: us[name][1] = 1
+  for i in 0..resolve.nkids(g.pk[pi].t, n): ch_closure(g, pi, resolve.kid(g.pk[pi].t, n, i), body, &us)
+
+# ---- arangolint (go.augendre.info/arangolint v0.4.0): BeginTransaction without AllowImplicit, and
+# AQL query strings built by concatenation or fmt.Sprintf. Every CallExpr is visited; "prior
+# statements" are those of each enclosing block (innermost first) that start before the call.
+
+const AR_PKG = "github.com/arangodb/go-driver/v2/arangodb"
+
+fn arangolint(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  # (pass.Pkg.Imports(): the first import path ending in the driver's, in file and import order)
+  var dbt = 0
+  var trt = 0
+  var found = false
+  for root in p.roots:
+    if found: break
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[root]):
+      let lit = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[im]]] + ""
+      if lit.len < 2 or not lit[1..lit.len - 1].endswith(AR_PKG): continue
+      found = true
+      let q = tc.load_pkg(&g, fs, lit[1..lit.len - 1], g.pk[pi].std)
+      if q >= 0:
+        dbt = ar_type_named(&g, fs, q, "Database")
+        trt = ar_type_named(&g, fs, q, "Transaction")
+      break
+  var blocks: [Int] = []
+  for root in p.roots: ar_walk(&g, fs, &l, p, root, &blocks, dbt, trt)
+
+fn ar_type_named(var g: tc.Prog, fs: Fs, q: Int, name: Str) -> Int:
+  let o = tc.scope_get(&g, fs, q, name)
+  if o < 0 or g.ok[o] != tc.O_TYPE: return 0
+  return tc.obj_type(&g, fs, o)
+
+fn ar_walk(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, n: Int, var blocks: [Int], dbt: Int, trt: Int):
+  let k = g.pk[l.pi].t.k[n]
+  if k == ast.N_CALL: ar_call(&g, fs, &l, p, n, blocks, dbt, trt)
+  if k == ast.N_BLOCK: blocks.push(n)
+  for i in 0..resolve.nkids(g.pk[l.pi].t, n): ar_walk(&g, fs, &l, p, resolve.kid(g.pk[l.pi].t, n, i), &blocks, dbt, trt)
+  if k == ast.N_BLOCK: blocks.pop()
+
+# types.AssignableTo(v, t) for a receiver type v and the driver's named type t
+fn ar_assignable(var g: tc.Prog, fs: Fs, v: Int, t: Int) -> Bool:
+  if v <= 0 or t <= 0: return false
+  if v == t: return true
+  let ut = tc.under(&g, fs, t)
+  if ut > 0 and g.tk[ut] == tc.TY_IFACE: return sc_g3.implements(&g, fs, v, ut)
+  let uv = tc.under(&g, fs, v)
+  return uv == ut and (g.tk[v] != tc.TY_NAMED or g.tk[t] != tc.TY_NAMED) and g.tk[v] != tc.TY_TPARAM
+
+fn ar_recv_ok(var g: tc.Prog, fs: Fs, pi: Int, x: Int, dbt: Int, trt: Int, trx: Bool) -> Bool:
+  if g.pk[pi].t.k[x] == ast.N_IDENT:
+    let o = ar_obj(g, pi, x)
+    if o >= 0 and g.ok[o] == tc.O_PKGNAME: return false
+  let xt = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, 0)
+  if xt <= 0: return false
+  if ar_assignable(&g, fs, xt, dbt): return true
+  if trx and ar_assignable(&g, fs, xt, trt): return true
+  let s = tc.type_str(&g, fs, xt, "")
+  return s.endswith(AR_PKG + ".Database") or (trx and s.endswith(AR_PKG + ".Transaction"))
+
+fn ar_call(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, call: Int, blocks: [Int], dbt: Int, trt: Int):
+  let pi = l.pi
+  let f = g.pk[pi].t.a[call]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return
+  let name = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f])
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+  let cpos = g.pk[pi].t.pos[call]
+  if name == "BeginTransaction" and args.len == 3 and ar_recv_ok(&g, fs, pi, g.pk[pi].t.a[f], dbt, trt, false):
+    let a = ar_unparen(g.pk[pi].t, args[2])
+    if ar_missing(&g, fs, pi, p, a, blocks, cpos): tail_core.report(g, &l, call, g.pk[pi].t.pos[args[2]], "arangolint", "missing AllowImplicit option")
+  if (name == "Query" or name == "QueryBatch" or name == "ValidateQuery" or name == "ExplainQuery") and ar_recv_ok(&g, fs, pi, g.pk[pi].t.a[f], dbt, trt, true) and args.len > 1:
+    let q = ar_unparen(g.pk[pi].t, args[1])
+    if ar_concat_report(g, pi, p, q, blocks, cpos): tail_core.report(g, &l, call, g.pk[pi].t.pos[q], "arangolint", "query string uses concatenation instead of bind variables")
+
+fn ar_unparen(t: ast.Ast, n: Int) -> Int:
+  var x = n
+  while x > 0 and t.k[x] == ast.N_PAREN: x = t.a[x]
+  return x
+
+# ObjectOf an identifier (-1: none, or not an identifier)
+fn ar_obj(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0 or g.pk[pi].t.k[n] != ast.N_IDENT or n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+# rootIdent: through parens, stars, selectors, single indexes and slices to an identifier
+fn ar_root(t: ast.Ast, n: Int) -> Int:
+  var x = n
+  while x > 0:
+    let k = t.k[x]
+    if k == ast.N_IDENT: return x
+    if k == ast.N_INDEX and ast.count(t, t.b[x]) != 1: return -1
+    if k == ast.N_PAREN or k == ast.N_STAR or k == ast.N_SELECTOR or k == ast.N_INDEX or k == ast.N_SLICE: x = t.a[x]
+    else: return -1
+  return -1
+
+fn ar_is_index(t: ast.Ast, n: Int) -> Bool:
+  return n > 0 and t.k[n] == ast.N_INDEX and ast.count(t, t.b[n]) == 1
+
+fn ar_is_allow(t: ast.Ast, n: Int) -> Bool:
+  return t.k[n] == ast.N_SELECTOR and tail_core.nm(t, t.b[n]) == "AllowImplicit"
+
+# shouldReportMissingAllowImplicit (a: the options argument without parens)
+fn ar_missing(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, a: Int, blocks: [Int], cpos: Int) -> Bool:
+  if g.pk[pi].t.k[a] == ast.N_CALL: return ar_nil_ptr(g, pi, a)
+  return ar_missing1(g, pi, p, a, blocks, cpos)
+
+# (*T)(nil): a conversion of nil to a pointer type. (TypeOf(Fun) is a *types.Pointer only for a
+# star expression: an alias of a pointer type gives a *types.Alias, a defined one a *types.Named.)
+fn ar_nil_ptr(g: tc.Prog, pi: Int, a: Int) -> Bool:
+  let fun = ar_conv_nil(g, pi, a)
+  return fun > 0 and g.pk[pi].t.k[ar_unparen(g.pk[pi].t, fun)] == ast.N_STAR
+
+fn ar_missing1(g: tc.Prog, pi: Int, p: pkg.Pkg, a: Int, blocks: [Int], cpos: Int) -> Bool:
+  let t = g.pk[pi].t
+  let k = t.k[a]
+  if k == ast.N_IDENT:
+    if tail_core.nm(t, a) == "nil": return true
+    return not ar_ident_has(g, pi, p, a, blocks, cpos)
+  if k == ast.N_UNARY:
+    let c = ar_composite(t, a)
+    if c > 0: return c == 1
+    let x = t.a[a]
+    if t.k[x] == ast.N_IDENT: return not ar_ident_has(g, pi, p, x, blocks, cpos)
+    if ar_is_index(t, x): return not ar_scan(g, pi, blocks, cpos, 3, -1, x)
+    return false
+  if k == ast.N_SELECTOR:
+    let x = t.a[a]
+    if ar_is_index(t, x): return not ar_scan(g, pi, blocks, cpos, 3, -1, x)
+    let r = ar_root(t, a)
+    if r < 0: return true
+    let o = ar_obj(g, pi, r)
+    if o < 0: return true
+    return not ar_scan(g, pi, blocks, cpos, 2, o, -1)
+  if ar_is_index(t, a): return not ar_scan(g, pi, blocks, cpos, 3, -1, a)
+  return false
+
+# a call f(nil) with one argument: f (-1: not that shape)
+fn ar_conv_nil(g: tc.Prog, pi: Int, a: Int) -> Int:
+  let t = g.pk[pi].t
+  if t.b[a] <= 0 or ast.count(t, t.b[a]) != 1: return -1
+  let n0 = ast.item(t, t.b[a], 0)
+  if t.k[n0] != ast.N_IDENT or tail_core.nm(t, n0) != "nil": return -1
+  return t.a[a]
+
+fn ar_ident_has(g: tc.Prog, pi: Int, p: pkg.Pkg, id: Int, blocks: [Int], cpos: Int) -> Bool:
+  let o = ar_obj(g, pi, id)
+  if o < 0: return false
+  if ar_scan(g, pi, blocks, cpos, 1, o, -1): return true
+  return ar_pkgvar(g, pi, p, o, 1)
+
+# scanPriorStatements with visitor v: 1 stmtSetsAllowImplicitForObj, 2 setsAllowImplicitForObjectInAssign,
+# 3 setsAllowImplicitForIndex (target idx), 4 stmtAssignsConcatenation
+fn ar_scan(g: tc.Prog, pi: Int, blocks: [Int], cpos: Int, v: Int, o: Int, idx: Int) -> Bool:
+  let t = g.pk[pi].t
+  var i = blocks.len - 1
+  while i >= 0:
+    for s in ast.items(t, t.a[blocks[i]]):
+      if t.pos[s] >= cpos: break
+      if ar_visit(g, pi, s, v, o, idx): return true
+    i -= 1
+  return false
+
+fn ar_visit(g: tc.Prog, pi: Int, s: Int, v: Int, o: Int, idx: Int) -> Bool:
+  if v == 1: return ar_sets(g, pi, s, o)
+  if v == 2: return ar_sel_assign(g, pi, s, o)
+  if v == 3: return ar_sets_index(g, pi, s, idx)
+  return ar_concat_stmt(g, pi, s, o)
+
+fn ar_list_any(g: tc.Prog, pi: Int, lst: Int, v: Int, o: Int) -> Bool:
+  if lst <= 0: return false
+  for s in ast.items(g.pk[pi].t, lst):
+    if ar_visit(g, pi, s, v, o, -1): return true
+  return false
+
+# the statement forms both stmtSetsAllowImplicitForObj (v 1) and stmtAssignsConcatenation (v 4) recurse into
+fn ar_nested(g: tc.Prog, pi: Int, s: Int, v: Int, o: Int) -> Bool:
+  let t = g.pk[pi].t
+  let k = t.k[s]
+  if k == ast.N_IF:
+    if ar_list_any(g, pi, t.a[t.c[s]], v, o): return true
+    let e = t.d[s]
+    if e > 0 and t.k[e] == ast.N_BLOCK: return ar_list_any(g, pi, t.a[e], v, o)
+    if e > 0 and t.k[e] == ast.N_IF: return ar_visit(g, pi, e, v, o, -1)
+    return false
+  if k == ast.N_FOR or k == ast.N_SWITCH:
+    let init = t.a[s]
+    if init > 0 and t.k[init] == ast.N_ASSIGN:
+      if v == 1 and ar_init_has(g, pi, init, o): return true
+      if v == 4 and ar_concat_stmt(g, pi, init, o): return true
+    if k == ast.N_FOR: return ar_list_any(g, pi, t.a[t.d[s]], v, o)
+    for cc in ast.items(t, t.c[s]):
+      if ar_list_any(g, pi, t.b[cc], v, o): return true
+    return false
+  if k == ast.N_RANGE: return ar_list_any(g, pi, t.a[t.d[s]], v, o)
+  return false
+
+fn ar_sets(g: tc.Prog, pi: Int, s: Int, o: Int) -> Bool:
+  let t = g.pk[pi].t
+  let k = t.k[s]
+  if k == ast.N_ASSIGN: return ar_sel_assign(g, pi, s, o) or ar_init_has(g, pi, s, o)
+  if k == ast.N_DECLSTMT: return ar_decl_any(g, pi, t.a[s], o, 1)
+  return ar_nested(g, pi, s, 1, o)
+
+fn ar_sel_assign(g: tc.Prog, pi: Int, s: Int, o: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.k[s] != ast.N_ASSIGN: return false
+  for lhs in ast.items(t, t.a[s]):
+    if not ar_is_allow(t, lhs): continue
+    let r = ar_root(t, t.a[lhs])
+    if r > 0 and ar_obj(g, pi, r) == o: return true
+  return false
+
+# the right side paired with lhs i: Rhs[i] when the counts match, the only one otherwise (-1: none)
+fn ar_rhs(nl: Int, rs: [Int], i: Int) -> Int:
+  if rs.len == nl: return rs[i]
+  if rs.len == 1: return rs[0]
+  return -1
+
+fn ar_init_has(g: tc.Prog, pi: Int, s: Int, o: Int) -> Bool:
+  let t = g.pk[pi].t
+  let ls = ast.items(t, t.a[s])
+  let rs = ast.items(t, t.b[s])
+  for i in 0..ls.len:
+    if t.k[ls[i]] != ast.N_IDENT or ar_obj(g, pi, ls[i]) != o: continue
+    let r = ar_rhs(ls.len, rs, i)
+    if r < 0: continue
+    let c = ar_composite(t, r)
+    if c > 0: return c == 2
+  return false
+
+# compositeAllowsImplicit: 0 not a (&)composite literal, 1 one without an AllowImplicit key, 2 one with it
+fn ar_composite(t: ast.Ast, e: Int) -> Int:
+  var x = ar_unparen(t, e)
+  if t.k[x] == ast.N_UNARY: x = ar_unparen(t, t.a[x])
+  if t.k[x] != ast.N_COMPOSITE: return 0
+  if t.b[x] > 0:
+    for el in ast.items(t, t.b[x]):
+      if t.k[el] == ast.N_KEYVALUE and t.k[t.a[el]] == ast.N_IDENT and tail_core.nm(t, t.a[el]) == "AllowImplicit": return 2
+  return 1
+
+# a var declaration's spec naming o (v 1: with an AllowImplicit composite, 4: built by concatenation)
+fn ar_decl_any(g: tc.Prog, pi: Int, gd: Int, o: Int, v: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.k[gd] != ast.N_GENDECL or t.f[gd] != scan.K_VAR: return false
+  for vs in ast.items(t, t.a[gd]):
+    if t.k[vs] != ast.N_VALUESPEC: continue
+    let names = ast.items(t, t.a[vs])
+    var ti = -1
+    for i in 0..names.len:
+      if ar_obj(g, pi, names[i]) == o:
+        ti = i
+        break
+    if ti < 0: continue
+    var vals: [Int] = []
+    if t.c[vs] > 0: vals = ast.items(t, t.c[vs])
+    var r = -1
+    if ti < vals.len: r = vals[ti]
+    elif vals.len == 1: r = vals[0]
+    if r < 0: continue
+    if v == 1:
+      if ar_composite(t, r) == 2: return true
+    elif ar_is_concat(t, r) or ar_is_sprintf(g, pi, r): return true
+  return false
+
+fn ar_pkgvar(g: tc.Prog, pi: Int, p: pkg.Pkg, o: Int, v: Int) -> Bool:
+  for root in p.roots:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if ar_decl_any(g, pi, d, o, v): return true
+  return false
+
+fn ar_sets_index(g: tc.Prog, pi: Int, s: Int, idx: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.k[s] != ast.N_ASSIGN: return false
+  for lhs in ast.items(t, t.a[s]):
+    if not ar_is_allow(t, lhs): continue
+    let x = t.a[lhs]
+    if ar_is_index(t, x) and ar_same_index(g, pi, x, idx): return true
+    if t.k[x] == ast.N_SELECTOR and ar_is_index(t, t.a[x]) and ar_same_index(g, pi, t.a[x], idx): return true
+  return false
+
+fn ar_same_index(g: tc.Prog, pi: Int, a: Int, b: Int) -> Bool:
+  let t = g.pk[pi].t
+  let ra = ar_root(t, t.a[a])
+  let rb = ar_root(t, t.a[b])
+  if ra < 0 or rb < 0 or ar_obj(g, pi, ra) != ar_obj(g, pi, rb): return false
+  let ia = ar_unparen(t, ast.item(t, t.b[a], 0))
+  let ib = ar_unparen(t, ast.item(t, t.b[b], 0))
+  if t.k[ia] != ast.N_BASICLIT or t.k[ib] != ast.N_BASICLIT or t.f[ia] != scan.T_INT or t.f[ib] != scan.T_INT: return false
+  return t.names[t.s[ia]] == t.names[t.s[ib]]
+
+# ---- the query string
+
+fn ar_concat_report(g: tc.Prog, pi: Int, p: pkg.Pkg, q: Int, blocks: [Int], cpos: Int) -> Bool:
+  let t = g.pk[pi].t
+  if ar_is_concat(t, q) or ar_is_sprintf(g, pi, q): return true
+  if t.k[q] != ast.N_IDENT: return false
+  let o = ar_obj(g, pi, q)
+  if o < 0: return false
+  if ar_scan(g, pi, blocks, cpos, 4, o, -1): return true
+  return ar_pkgvar(g, pi, p, o, 4)
+
+fn ar_strlit(t: ast.Ast, e: Int) -> Bool:
+  let x = ar_unparen(t, e)
+  return t.k[x] == ast.N_BASICLIT and t.f[x] == scan.T_STRING
+
+fn ar_all_lits(t: ast.Ast, e: Int) -> Bool:
+  let x = ar_unparen(t, e)
+  if ar_strlit(t, x): return true
+  if t.k[x] == ast.N_BINARY and t.f[x] == scan.T_ADD: return ar_all_lits(t, t.a[x]) and ar_all_lits(t, t.b[x])
+  return false
+
+fn ar_is_concat(t: ast.Ast, e: Int) -> Bool:
+  let x = ar_unparen(t, e)
+  if t.k[x] != ast.N_BINARY or t.f[x] != scan.T_ADD: return false
+  return not (ar_all_lits(t, t.a[x]) and ar_all_lits(t, t.b[x]))
+
+fn ar_is_sprintf(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  let t = g.pk[pi].t
+  let x = ar_unparen(t, e)
+  if t.k[x] != ast.N_CALL: return false
+  let f = t.a[x]
+  if t.k[f] != ast.N_SELECTOR or tail_core.nm(t, t.b[f]) != "Sprintf": return false
+  let o = ar_obj(g, pi, t.a[f])
+  return o >= 0 and g.ok[o] == tc.O_PKGNAME and g.pk[g.oaux[o]].path == "fmt"
+
+fn ar_concat_stmt(g: tc.Prog, pi: Int, s: Int, o: Int) -> Bool:
+  let t = g.pk[pi].t
+  let k = t.k[s]
+  if k == ast.N_ASSIGN:
+    let ls = ast.items(t, t.a[s])
+    let rs = ast.items(t, t.b[s])
+    for i in 0..ls.len:
+      if t.k[ls[i]] != ast.N_IDENT or ar_obj(g, pi, ls[i]) != o: continue
+      let r = ar_rhs(ls.len, rs, i)
+      if r < 0: continue
+      if ar_is_concat(t, r) or ar_is_sprintf(g, pi, r): return true
+      if t.f[s] == scan.T_ADD_ASSIGN and not ar_strlit(t, r): return true
+    return false
+  if k == ast.N_DECLSTMT: return ar_decl_any(g, pi, t.a[s], o, 4)
+  return ar_nested(g, pi, s, 4, o)

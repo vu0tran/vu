@@ -17750,3 +17750,132 @@ with `uniq-by-line: false`, spancheck with two spans in one function.
 - wsl_v5's empty removal is `"NewText":""`; golangci-lint prints `null` from its cache.
 - `rx.check`'s "missing closing ]" quotes the whole pattern where Go quotes from the `[`
   (config validation; not changed here).
+
+## vgolint: 54 more linters, the first half of golangci-lint's long tail (branch vgl-tail1)
+
+These linters now run as golangci-lint 2.14.0 runs them: arangolint, asasalint, bidichk,
+canonicalheader, clickhouselint, containedctx, cyclop, decorder, dupl, dupword, durationcheck,
+embeddedstructfieldcheck, err113, errchkjson, errname, errorlint, exhaustive, exhaustruct_v5,
+exptostd, fatcontext, forbidigo, forcetypeassert, funcorder, funlen, ginkgolinter,
+gocheckcompilerdirectives, gochecknoglobals, gochecknoinits, gochecksumtype, gocognit, goconst,
+godoclint, godot, godox, goheader, gomoddirectives, gomodguard_v2, goprintffuncname, gosmopolitan,
+grouper, iface, importas, inamedparam, interfacebloat, intrange, iotamixing, ireturn, loggercheck,
+maintidx, makezero, mirror, mnd, modernize (25 of its 26 analyzers) and musttag. They come with
+their settings, suggested fixes and `--fix`, and with golangci-lint's runner errors for bad
+settings: a forbidigo pattern or a godot exclude that isn't a valid regexp exits 3 with Go's error
+text, and an importas config error exits 7. The code is in `tail_a.vu`, `tail_b.vu` and `tail_c.vu`,
+plus one file each for the big ones; NOTES.md maps them.
+
+**How they were checked.** Each linter was compared with golangci-lint (`CI=true --enable-only
+NAME`, issue limits off), looking at text, JSON with its SuggestedFixes, stderr, the exit status
+and the files `--fix` leaves. The inputs were the upstream testdata built as a module,
+adversarial modules, x/tools, x/net, x/crypto, x/text and copies of std, with default settings and
+with variants. Issue counts with default settings, in the order tools / net / crypto / text / std:
+
+| linter | issues |
+|---|---|
+| errorlint | 202 / 276 / 172 / 112 / 35 |
+| exhaustive | 105 / 155 / 6 / 42 / 86 |
+| goconst | 451 / 909 / 139 / 577 / 14 |
+| err113 | 643 / 523 / … / 213 / 115 |
+| gocognit | 243 / 91 / 34 / 68 / 71 |
+| godot | 233 / 142 / 105 / 25 / 52 |
+| cyclop | 588 / 364 / 172 / 194 / 191 |
+| funlen | 436 / 240 / 151 / 121 / 86 |
+
+All of these are the same as golangci-lint's, with these exceptions:
+- err113 on crypto: 10 suggestions differ, because golangci-lint prints Go pointer values there
+  (`errors.Is(&{serverAuthErrors %!s(token.Pos=…`) and vgolint prints `?`.
+- One cgo file's JSON Offset (x/text). This is a general vgolint gap.
+
+The settings variants match as well. Some of them:
+- forbidigo: 9634 / 8822 / 7156 / 2549 / 1295 issues with a broad pattern, and analyze-types.
+- godot `scope: all`: 6209 issues on tools.
+- gocognit `min-complexity: 0`: 3485 / 3145 / 1702 / 1622 / 1045.
+- exhaustruct_v5: 1836 / 3267 / 1031 / 1807.
+- maintidx `under: 100`: 5322 / 5046 / 2444 / 1144 / 1834.
+- modernize: 54 / 330 / 218 / 285 / 36, with identical fixes.
+
+With all 54 linters on at once, the output is the same on all five corpora (7823, 7520, 4076,
+146876 and 1636 issues), apart from the cases listed under "Known differences".
+
+**Speed** (all 54 linters at once, no cache, golangci-lint with an empty cache; instructions
+retired from `/usr/bin/time -l`; the machine was busy, so wall times are rough):
+
+| | golangci-lint | vgolint |
+|---|---|---|
+| x/tools | 87.5 G instructions, 2.6 s, 636 MB | 27.5 G, 1.5 s, 910 MB |
+| x/net | 83.4 G, 2.5 s | 20.7 G, 1.0 s |
+| x/crypto | 49.0 G, 1.6 s | 8.2 G, 0.46 s |
+| x/text | 613 G, 22.5 s, 3.3 GB | 129 G, 3.1 s, 2.2 GB |
+| std copies | 26.4 G, 1.0 s | 4.3 G, 0.18 s |
+
+The default linter set costs what it did before: on net, tools and text, with two runs each
+against a build of origin/main, the output is identical and instructions retired are within
+±1 %.
+
+**Attack rounds and what they found** (each fix was followed by another round, until a round found
+nothing):
+- forbidigo:
+  - identifiers of embedded fields weren't resolved to their type name;
+  - the `(# comment)` message needs Go's regexp syntax tree printed back, so `rxsyn.vu` is a port
+    of regexp/syntax's Parse and String, checked against Go on 29 patterns;
+  - error texts for bad patterns now come from `resyntax.check`.
+- err113: an index into the file's nodes crashed on some files.
+- godot:
+  - EndOfLinePos was off by one on a file's last line;
+  - the package name was missing from the panic lines golangci-lint prints.
+- cyclop: the package average was reported for a cgo package, where golangci-lint drops it.
+- errname: a pointer to an interface counted as implementing error (a tc bug, worked around in
+  errname).
+- asasalint: with aliases kept, only `interface{}` written as such matches (`any` never does), so
+  the parameter and argument types are read from their declarations. A type assertion
+  `v.([]interface{})` was missed at first.
+- durationcheck: go/types keeps an alias of time.Duration in an operand's type, so `a * d` with
+  `a` of an alias type isn't reported. `format.Node` with an empty FileSet prints the expression
+  on one line (`tail_core.node_text_flat`).
+- funlen: only the comment groups that `ast.NewCommentMap` associates with the function count. A
+  group at the end of a body, followed by a blank line, belongs to the next declaration, and
+  counting it changed x/tools' TestCycles from 67 lines to 64.
+- exhaustruct_v5:
+  - each lookup re-read its file and recounted its lines, which took 23 s on x/tools'
+    internal/stdlib (18,000 composite literals); it now takes 1 s;
+  - a crash;
+  - missed type-parameter literals.
+- dupl: issues at column 0 and at line 0.
+- dupword: a fix End on raw strings containing CR.
+- errchkjson: five rounds of type names that go/types keeps (aliases, `any`, type arguments).
+- arangolint: `OptsPtr(nil)` through an alias of a pointer type isn't reported.
+- modernize:
+  - slicesbackward's fresh names;
+  - errorsastype's alias spelling;
+  - reflecttypefor (several);
+  - testingcontext's `_` parameters;
+  - atomictypes' edits in other files;
+  - stringscut's insertion End.
+- No findings after the final round: bidichk, canonicalheader, decorder, embeddedstructfieldcheck,
+  containedctx, and the remaining modernize analyzers.
+
+**Known differences:**
+- golangci-lint varies from run to run in two places, both because they depend on a Go map's
+  order: canonicalheader in a package that uses both `http.Header` and a method named `Header` (in
+  x/net's webdav, 0 or 1 issues; vgolint reports 1), and bidichk's pick when one line holds several
+  dangerous characters.
+- dupl's order of line-0 issues at threshold 1.
+- decorder v0.4.2 has a data race that sometimes crashes golangci-lint.
+- `//line` directives aren't followed (gocognit, cyclop).
+
+**Not done:**
+- contextcheck needs go/ssa with facts from the module's other packages. That is
+  origin/vgl-ssa2's gossa, which builds only the linted package.
+- modernize's embedlit: its rewrites need go1.27 files.
+
+**Found, not fixed:**
+- When every enabled linter only needs syntax, golangci-lint doesn't type-check, but vgolint's
+  strict runs still report compile errors as `typecheck` issues.
+- vgolint's type checker rejects `println(structValue)`.
+
+**Not checked:**
+- arangolint, loggercheck and clickhouselint: there is no upstream testdata or driver in the
+  module cache, so they were checked on stubs.
+- embedlit (above).

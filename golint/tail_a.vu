@@ -1,0 +1,2022 @@
+# Long-tail linters, group a (golangci-lint 2.14.0's pinned versions). names() lists what's ported
+# (cfg.tail_a() has the same list); run calls each enabled one.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import tail_core
+import errorlint
+import exhaustive
+import rx
+import rxsyn
+import resyntax
+import vet
+import sc_g1
+import gofmt
+import fparse
+from scan import T_MUL, T_MUL_ASSIGN, K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ, T_LAND, T_LOR
+import resolve
+import deprecated
+import tail_b
+import doccmt
+from tail_core import L
+
+fn names() -> [Str]:
+  return ["asasalint", "bidichk", "canonicalheader", "cyclop", "durationcheck", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
+  var l = L(pi, [])
+  if cfg.is_enabled(c, "err113"): err113(&g, fs, &l, p, nodes)
+  if cfg.is_enabled(c, "errorlint"): errorlint.run(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "cyclop"): cyclop(g, &l, p, c)
+  if cfg.is_enabled(c, "errname"): errname(&g, fs, &l, p)
+  if cfg.is_enabled(c, "asasalint"): asasalint(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "bidichk"): bidichk(g, &l, p, c)
+  if cfg.is_enabled(c, "canonicalheader"): canonicalheader(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "durationcheck"): durationcheck(&g, fs, &l, p)
+  if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
+  if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
+  if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
+  if cfg.is_enabled(c, "goconst"): goconst(&g, fs, &l, p, c)
+  tail_core.flush(&l, &issues)
+
+# ---- funlen (ultraware/funlen v0.2.0)
+
+fn funlen(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  var lines_lim = tail_core.sint(c, "funlen", "lines", 0)
+  var stmt_lim = tail_core.sint(c, "funlen", "statements", 0)
+  let ign = tail_core.sbool(c, "funlen", "ignore-comments", true)
+  if lines_lim == 0: lines_lim = 60
+  if stmt_lim == 0: stmt_lim = 40
+  for fi in 0..p.roots.len:
+    var groups: [Int] = []
+    var have = false
+    for d in ast.items(t, t.c[p.roots[fi]]):
+      if t.k[d] != ast.N_FUNCDECL or t.d[d] <= 0: continue
+      let name = t.b[d]
+      if stmt_lim > 0:
+        let n = fl_stmts(t, t.a[t.d[d]])
+        if n > stmt_lim:
+          tail_core.report(g, &l, d, t.pos[name], "funlen", "Function '" + tail_core.nm(t, name) + "' has too many statements ({n} > {stmt_lim})")
+          continue
+      if lines_lim > 0:
+        let sl = tail_core.line(p, fi, t.pos[d])
+        let el = tail_core.line(p, fi, t.end[d])
+        var n = el - sl - 1
+        if ign and n > lines_lim:
+          if not have:
+            groups = fl_groups(p.srcs[fi])
+            have = true
+          # the groups ast.NewCommentMap associates with the declaration or a node in it
+          var i = 0
+          while i < groups.len:
+            if groups[i + 3] >= t.pos[d] and groups[i + 4] <= t.end[d] and tail_core.line(p, fi, groups[i]) > sl and tail_core.line(p, fi, groups[i + 1]) < el: n -= groups[i + 2]
+            i += 5
+        if n > lines_lim: tail_core.report(g, &l, d, t.pos[name], "funlen", "Function '" + tail_core.nm(t, name) + "' is too long ({n} > {lines_lim})")
+
+# each comment group of a file: start, end, number of comments, and the start and end of the node
+# ast.NewCommentMap associates it with (groups with none are left out)
+fn fl_groups(src: Str) -> [Int]:
+  var err = ""
+  let ft = fparse.parse(src, &err)
+  var out: [Int] = []
+  let assoc = gofmt.comment_map(ft)
+  for i in 0..ft.comments.len:
+    if i >= assoc.len or assoc[i] < 0: continue
+    let gr = ft.comments[i]
+    out.push(fparse.npos(ft, gr) - 1)
+    out.push(fparse.nend(ft, gr) - 1)
+    out.push(exhaustive.fparse_items(ft, ft.a[gr]).len)
+    out.push(fparse.npos(ft, assoc[i]) - 1)
+    out.push(fparse.nend(ft, assoc[i]) - 1)
+  return out
+
+fn fl_stmts(t: ast.Ast, lst: Int) -> Int:
+  var total = 0
+  for v in ast.items(t, lst):
+    total += 1
+    let k = t.k[v]
+    if k == ast.N_BLOCK: total += fl_stmts(t, t.a[v]) - 1
+    elif k == ast.N_FOR or k == ast.N_RANGE: total += fl_stmts(t, t.a[t.d[v]])
+    elif k == ast.N_IF: total += fl_stmts(t, t.a[t.c[v]])
+    elif k == ast.N_SWITCH or k == ast.N_TYPESWITCH: total += fl_stmts(t, t.c[v])
+    elif k == ast.N_SELECT: total += fl_stmts(t, t.a[v])
+    elif k == ast.N_CASE: total += fl_stmts(t, t.b[v])
+    elif k == ast.N_ASSIGN: total += fl_lit(t, ast.item(t, t.b[v], 0))
+    elif k == ast.N_GO or k == ast.N_DEFER:
+      let call = t.a[v]
+      if call > 0 and t.k[call] == ast.N_CALL: total += fl_lit(t, t.a[call])
+  return total
+
+fn fl_lit(t: ast.Ast, x: Int) -> Int:
+  if x > 0 and t.k[x] == ast.N_FUNCLIT: return fl_stmts(t, t.a[t.b[x]])
+  return 0
+
+# ---- goconst (jgautheron/goconst v1.11.0)
+
+type GcOcc:
+  fi: Int
+  pos: Int
+  line: Int
+  col: Int
+
+type GcConst:
+  name: Str
+  key: Str      # valueKey ("" without eval-const-expressions)
+  o: GcOcc
+
+type Gc:
+  min_len: Int
+  nmin: Int
+  nmax: Int
+  numbers: Bool
+  ign: [rx.Rx]
+  excl: [Bool]          # by type: assignment, binary, case, return, call, compositelit
+  ignfn: {Str: Bool}
+  mapkeys: Bool
+  strs: {Str: [GcOcc]}
+  order: [Str]
+  consts: {Str: [GcConst]}
+  corder: [Str]
+
+fn goconst(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let name = "goconst"
+  var x = Gc(tail_core.sint(c, name, "min-len", 3), tail_core.sint(c, name, "min", 3), tail_core.sint(c, name, "max", 3), tail_core.sbool(c, name, "numbers", false), [], [false, false, false, false, false, false], {}, tail_core.sbool(c, name, "ignore-map-keys", false), {}, [], {}, [])
+  let match_const = tail_core.sbool(c, name, "match-constant", true)
+  let dups = tail_core.sbool(c, name, "find-duplicates", false)
+  let eval = tail_core.sbool(c, name, "eval-const-expressions", false)
+  let min_occ = tail_core.sint(c, name, "min-occurrences", 3)
+  let ign_tests = tail_core.sbool(c, name, "ignore-tests", false)
+  var pats = tail_core.sstrs(c, name, "ignore-string-values")
+  let old = tail_core.sstr(c, name, "ignore-strings", "")
+  if old != "": pats.push(old)
+  if pats.len == 1: x.ign.push(rx.compile(pats[0]))
+  elif pats.len > 1:
+    var parts: [Str] = []
+    for s in pats: parts.push("(" + s + ")")
+    x.ign.push(rx.compile("|".join(parts)))
+  var excl = ["Call"]
+  if tail_core.sis(c, name, "exclude-types"): excl = tail_core.sstrs(c, name, "exclude-types")
+  let ign_calls = tail_core.sbool(c, name, "ignore-calls", true)
+  if not ign_calls and excl.len == 1 and excl[0].lower() == "call": excl = []
+  let tnames = ["assignment", "binary", "case", "return", "call", "compositelit"]
+  for e in excl:
+    for i in 0..6:
+      if e.lower() == tnames[i]: x.excl[i] = true
+  for f in tail_core.sstrs(c, name, "ignore-functions"):
+    let s = f.strip()
+    if s != "": x.ignfn[s + ""] = true
+  for fi in 0..p.roots.len:
+    if ign_tests and p.paths[fi].endswith("_test.go"): continue
+    var stack = [p.roots[fi]]
+    var skip: {Int: Bool} = {}
+    while stack.len > 0:
+      let n = stack.pop()
+      if n in skip: continue
+      gc_visit(&g, fs, &x, p, pi, fi, n, match_const or dups, eval, &skip)
+      vet.push_kids(g.pk[pi].t, n, &stack)
+  # the strings
+  var keys: [Str] = []
+  for s in x.order:
+    if x.strs[s].len >= min_occ: keys.push(s + "")
+  keys.sort()
+  for s in keys:
+    var occ: [GcOcc] = []
+    for o in x.strs[s]: occ.push(GcOcc(o.fi, o.pos, o.line, o.col))
+    occ.sort(by: fn(a, b) => gc_less(p, a, b))
+    var nt = 0
+    var tt = 0
+    for o in occ:
+      if p.paths[o.fi].endswith("_test.go"): tt += 1
+      else: nt += 1
+    var any_c = ""
+    var nt_c = ""
+    if match_const and s in x.consts:
+      var cs: [GcOcc] = []
+      var names: [Str] = []
+      for k in x.consts[s]:
+        cs.push(GcOcc(k.o.fi, k.o.pos, k.o.line, k.o.col))
+        names.push(k.name + "")
+      var idx: [Int] = []
+      for i in 0..cs.len: idx.push(i)
+      idx.sort(by: fn(a, b) => gc_less(p, cs[a], cs[b]))
+      any_c = names[idx[0]] + ""
+      for i in idx:
+        if not p.paths[cs[i].fi].endswith("_test.go"):
+          nt_c = names[i] + ""
+          break
+    var seen: {Int: Bool} = {}
+    for o in occ:
+      if o.fi in seen: continue
+      seen[o.fi] = true
+      let is_test = p.paths[o.fi].endswith("_test.go")
+      var cnt = nt
+      if is_test: cnt = tt
+      if cnt < min_occ: continue
+      var mc = nt_c
+      if is_test and mc == "": mc = any_c
+      var msg = "string " + format_code(s) + " has {cnt} occurrences"
+      if mc == "": msg += ", make it a constant"
+      else: msg += ", but such constant " + format_code(mc) + " already exists"
+      tail_core.report_fix(&l, o.fi, o.pos, name, msg, "")
+  if dups: gc_dups(&x, &l, p)
+
+fn gc_less(p: pkg.Pkg, a: GcOcc, b: GcOcc) -> Bool:
+  if a.fi != b.fi: return p.paths[a.fi] < p.paths[b.fi]
+  if a.line != b.line: return a.line < b.line
+  return a.col < b.col
+
+fn gc_dups(var x: Gc, var l: L, p: pkg.Pkg):
+  # groups by value key (the display value without one), the smallest display value shown
+  var groups: {Str: [GcConst]} = {}
+  var disp: {Str: Str} = {}
+  var gorder: [Str] = []
+  for dv in x.corder:
+    for k in x.consts[dv]:
+      var key = k.key + ""
+      if key == "": key = dv + ""
+      if not (key in groups):
+        groups[key] = []
+        disp[key] = dv + ""
+        gorder.push(key + "")
+      elif dv < disp[key]: disp[key] = dv + ""
+      groups[key].push(GcConst(k.name + "", k.key + "", GcOcc(k.o.fi, k.o.pos, k.o.line, k.o.col)))
+  var keys: [Str] = []
+  for k in gorder:
+    if groups[k].len > 1: keys.push(k + "")
+  keys.sort()
+  for k in keys:
+    for want_test in [false, true]:
+      var cs: [GcConst] = []
+      for cst in groups[k]:
+        if p.paths[cst.o.fi].endswith("_test.go") == want_test: cs.push(GcConst(cst.name + "", "", GcOcc(cst.o.fi, cst.o.pos, cst.o.line, cst.o.col)))
+      var idx: [Int] = []
+      for i in 0..cs.len: idx.push(i)
+      idx.sort(by: fn(a, b) => gc_less(p, cs[a].o, cs[b].o))
+      for j in 1..idx.len:
+        let first = cs[idx[0]]
+        let cur = cs[idx[j]]
+        tail_core.report_fix(&l, cur.o.fi, cur.o.pos, "goconst", "This constant is a duplicate of " + format_code(first.name) + " at " + p.paths[first.o.fi] + ":{first.o.line}:{first.o.col}", "")
+
+# internal.FormatCode: %#q unless the text has a backquote
+fn format_code(s: Str) -> Str:
+  if s.find("`") >= 0: return s
+  if can_backquote(s): return "`" + s + "`"
+  return sc_g1.go_quote(s)
+
+fn can_backquote(s: Str) -> Bool:
+  var i = 0
+  while i < s.len:
+    let r = sc_g1.utf8_at(s, i)
+    if r[1] > 1:
+      if r[0] == 0xFEFF: return false
+    else:
+      if r[0] == 65533 or int(s[i]) >= 0x80: return false
+      if (r[0] < 32 and r[0] != 9) or r[0] == 96 or r[0] == 127: return false
+    i += r[1]
+  return true
+
+fn gc_supported(x: Gc, tok: Int) -> Bool:
+  if tok == T_STRING: return true
+  return x.numbers and (tok == T_INT or tok == T_FLOAT)
+
+fn gc_lit(g: tc.Prog, pi: Int, x: Gc, n: Int) -> Bool:
+  return n > 0 and g.pk[pi].t.k[n] == ast.N_BASICLIT and gc_supported(x, g.pk[pi].t.f[n])
+
+fn gc_text(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn gc_unq(raw: Str) -> Str:
+  if raw.startswith("\"") or raw.startswith("`"): return tc.unquote(raw)
+  return raw
+
+fn rune_count(s: Str) -> Int:
+  var n = 0
+  var i = 0
+  while i < s.len:
+    let r = sc_g1.utf8_at(s, i)
+    n += 1
+    i += r[1]
+  return n
+
+# strconv.ParseInt(s, 0, 0)
+fn gc_parse_int(s0: Str, var ok: Bool) -> Int:
+  ok = false
+  var s = s0
+  var neg = false
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'):
+    neg = s[0] == '-'
+    s = s[1..]
+  if s.len == 0: return 0
+  # underscoreOK
+  var saw = '^'
+  var i = 0
+  var hex = false
+  var base = 10
+  if s.len >= 2 and s[0] == '0':
+    let c = s[1]
+    if c == 'x' or c == 'X':
+      hex = true
+      base = 16
+      i = 2
+      saw = '0'
+    elif c == 'b' or c == 'B':
+      base = 2
+      i = 2
+      saw = '0'
+    elif c == 'o' or c == 'O':
+      base = 8
+      i = 2
+      saw = '0'
+  let digits_from = i
+  var j = i
+  while j < s.len:
+    let c = s[j]
+    j += 1
+    if (c >= '0' and c <= '9') or (hex and ((c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'))):
+      saw = '0'
+      continue
+    if c == '_':
+      if saw != '0': return 0
+      saw = '_'
+      continue
+    if saw == '_': return 0
+    saw = '!'
+  if saw == '_': return 0
+  if base == 10 and s[0] == '0' and s.len > 1: base = 8
+  var v = 0
+  var nd = 0
+  for k in digits_from..s.len:
+    let c = s[k]
+    if c == '_': continue
+    var d = 99
+    if c >= '0' and c <= '9': d = int(c) - 48
+    elif c >= 'a' and c <= 'z': d = int(c) - 87
+    elif c >= 'A' and c <= 'Z': d = int(c) - 55
+    if d >= base: return 0
+    if v > (9223372036854775807 - d) / base: return 0
+    v = v * base + d
+    nd += 1
+  if nd == 0: return 0
+  ok = true
+  if neg: return -v
+  return v
+
+fn gc_add(var x: Gc, p: pkg.Pkg, fi: Int, pos: Int, raw: Str, typ: Int):
+  if x.excl[typ]: return
+  let s = gc_unq(raw)
+  if s.len == 0 or rune_count(s) < x.min_len: return
+  for r in x.ign:
+    if rx.matches(r, s): return
+  if x.nmin != 0 or x.nmax != 0:
+    var ok = false
+    let v = gc_parse_int(s, &ok)
+    if ok and ((x.nmin != 0 and v < x.nmin) or (x.nmax != 0 and v > x.nmax)): return
+  if not (s in x.strs):
+    x.strs[s] = []
+    x.order.push(s + "")
+  let ln = tail_core.line(p, fi, pos)
+  x.strs[s].push(GcOcc(fi, pos, ln, pos - p.lines[fi][ln - 1] + 1))
+
+fn gc_add_const(var x: Gc, p: pkg.Pkg, fi: Int, pos: Int, name: Str, raw: Str, key: Str):
+  let s = gc_unq(raw)
+  if rune_count(s) < x.min_len: return
+  for r in x.ign:
+    if rx.matches(r, s): return
+  if not (s in x.consts):
+    x.consts[s] = []
+    x.corder.push(s + "")
+  let ln = tail_core.line(p, fi, pos)
+  x.consts[s].push(GcConst(name, key, GcOcc(fi, pos, ln, pos - p.lines[fi][ln - 1] + 1)))
+
+fn gc_eval_spec(var g: tc.Prog, fs: Fs, var x: Gc, p: pkg.Pkg, pi: Int, fi: Int, sp: Int):
+  for id in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+    let o = g.pk[pi].use[id]
+    if o < 0 or g.ok[o] != tc.O_CONST: continue
+    let v = tc.obj_const(&g, fs, o)
+    let nm = tail_core.nm(g.pk[pi].t, id)
+    if v.k == 2: gc_add_const(&x, p, fi, g.pk[pi].t.pos[id], nm, sc_g1.go_quote(v.s), "string:" + v.s)
+    elif x.numbers and v.k == 1: gc_add_const(&x, p, fi, g.pk[pi].t.pos[id], nm, "{v.i}", "Int:{v.i}")
+
+fn gc_is_map(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n: Int) -> Bool:
+  let ct = tc.expr(&g, fs, pi, fi, n, 0)
+  if ct > 0:
+    let u = tc.under(&g, fs, ct)
+    return u > 0 and g.tk[u] == tc.TY_MAP
+  let te = g.pk[pi].t.a[n]
+  return te > 0 and g.pk[pi].t.k[te] == ast.N_MAPTYPE
+
+fn gc_visit(var g: tc.Prog, fs: Fs, var x: Gc, p: pkg.Pkg, pi: Int, fi: Int, n: Int, consts: Bool, eval: Bool, var skip: {Int: Bool}):
+  let k0 = g.pk[pi].t.k[n]
+  if k0 == ast.N_GENDECL and eval and consts and g.pk[pi].t.f[n] == K_CONST:
+    for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]): gc_eval_spec(&g, fs, &x, p, pi, fi, sp)
+    return
+  var is_map = false
+  if k0 == ast.N_COMPOSITE and x.mapkeys: is_map = gc_is_map(&g, fs, pi, fi, n)
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_GENDECL:
+    if not consts or t.f[n] != K_CONST: return
+    for sp in ast.items(t, t.a[n]):
+      let names = ast.items(t, t.a[sp])
+      if t.c[sp] < 0: continue
+      let vals = ast.items(t, t.c[sp])
+      for i in 0..vals.len:
+        if i >= names.len: break
+        if gc_lit(g, pi, x, vals[i]): gc_add_const(&x, p, fi, t.pos[names[i]], tail_core.nm(t, names[i]), gc_text(g, pi, vals[i]), "")
+    return
+  if k == ast.N_ASSIGN:
+    for r in ast.items(t, t.b[n]):
+      if gc_lit(g, pi, x, r): gc_add(&x, p, fi, t.pos[r], gc_text(g, pi, r), 0)
+    return
+  if k == ast.N_BINARY:
+    if t.f[n] != T_EQL and t.f[n] != T_NEQ: return
+    if gc_lit(g, pi, x, t.a[n]): gc_add(&x, p, fi, t.pos[t.a[n]], gc_text(g, pi, t.a[n]), 1)
+    if gc_lit(g, pi, x, t.b[n]): gc_add(&x, p, fi, t.pos[t.b[n]], gc_text(g, pi, t.b[n]), 1)
+    return
+  if k == ast.N_CASE:
+    if t.a[n] < 0: return
+    for e in ast.items(t, t.a[n]):
+      if gc_lit(g, pi, x, e): gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 2)
+    return
+  if k == ast.N_RETURN:
+    if t.a[n] < 0: return
+    for e in ast.items(t, t.a[n]):
+      if gc_lit(g, pi, x, e): gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 3)
+    return
+  if k == ast.N_CALL:
+    if x.ignfn.len > 0:
+      let f = t.a[n]
+      var fname = ""
+      if t.k[f] == ast.N_IDENT: fname = tail_core.nm(t, f)
+      elif t.k[f] == ast.N_SELECTOR and t.k[t.a[f]] == ast.N_IDENT: fname = tail_core.nm(t, t.a[f]) + "." + tail_core.nm(t, t.b[f])
+      if fname != "" and fname in x.ignfn: return
+    for e in ast.items(t, t.b[n]):
+      if gc_lit(g, pi, x, e): gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 4)
+    return
+  if k == ast.N_COMPOSITE:
+    for e in ast.items(t, t.b[n]):
+      if gc_lit(g, pi, x, e):
+        gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 5)
+        continue
+      if t.k[e] != ast.N_KEYVALUE: continue
+      let key = t.a[e]
+      if t.k[key] == ast.N_BASICLIT:
+        if gc_supported(x, t.f[key]) and (not x.mapkeys or t.f[key] != T_STRING): gc_add(&x, p, fi, t.pos[key], gc_text(g, pi, key), 5)
+      elif x.mapkeys and is_map: skip[key] = true
+      if gc_lit(g, pi, x, t.b[e]): gc_add(&x, p, fi, t.pos[t.b[e]], gc_text(g, pi, t.b[e]), 5)
+
+# ---- err113 (Djarvur/go-err113 v0.1.1)
+
+fn err113(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int]):
+  let pi = l.pi
+  var src = tail_core.new_src()
+  # the calls that are values of top-level var declarations; the bodies of methods Is on error types
+  var tlds: {Int: Bool} = {}
+  var skip_ranges: [Int] = []   # file, start, end
+  for fi in 0..p.roots.len:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[p.roots[fi]]):
+      let dk = g.pk[pi].t.k[d]
+      if dk == ast.N_GENDECL and g.pk[pi].t.f[d] == K_VAR:
+        for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+          if g.pk[pi].t.c[sp] < 0: continue
+          for v in ast.items(g.pk[pi].t, g.pk[pi].t.c[sp]):
+            if g.pk[pi].t.k[v] == ast.N_CALL: tlds[v] = true
+      elif dk == ast.N_FUNCDECL and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[d]) == "Is":
+        let recv = g.pk[pi].t.a[d]
+        var skip = recv < 0
+        if recv >= 0 and ast.count(g.pk[pi].t, recv) > 0:
+          let rte = g.pk[pi].t.b[ast.item(g.pk[pi].t, recv, 0)]
+          let rt = tc.expr(&g, fs, pi, fi, rte, 0)
+          skip = rt > 0 and tc.implements_error(&g, fs, rt)
+        if skip:
+          skip_ranges.push(fi)
+          skip_ranges.push(g.pk[pi].t.pos[d])
+          skip_ranges.push(g.pk[pi].t.end[d])
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_BINARY: e113_cmp(&g, fs, &l, p, &src, n, skip_ranges)
+    elif k == ast.N_CALL and not (n in tlds): e113_def(&g, fs, &l, p, &src, n)
+
+fn e113_is_error(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let t = tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+  if t <= 0: return false
+  return e113_err_iface(&g, fs, t, 0)
+
+# an interface whose one method is error's Error
+fn e113_err_iface(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t == g.error_t: return true
+  if depth > 10: return false
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return false
+  if tc.tlist(g, u).len > 0: return false
+  let emb = g.tb[u]
+  if emb <= 0: return false
+  let es = tc.tlist(g, emb)
+  if es.len != 1: return false
+  return e113_err_iface(&g, fs, es[0], depth + 1)
+
+fn e113_imported(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Str:
+  if g.pk[pi].t.k[n] != ast.N_IDENT: return ""
+  tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+  let o = g.pk[pi].use[n]
+  if o < 0 or g.ok[o] != tc.O_PKGNAME: return ""
+  let q = g.oaux[o]
+  if q < 0: return ""
+  return g.pk[q].path + ""
+
+fn e113_eof(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  if g.pk[pi].t.k[n] != ast.N_SELECTOR or tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n]) != "EOF": return false
+  return e113_imported(&g, fs, pi, g.pk[pi].t.a[n]) == "io"
+
+fn e113_nil(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let t = tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+  return t == tc.B_UNIL
+
+# rawString
+fn e113_raw(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_IDENT: return tail_core.nm(g.pk[pi].t, n)
+  if k == ast.N_SELECTOR: return e113_raw(g, pi, g.pk[pi].t.a[n]) + "." + tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n])
+  if k == ast.N_CALL: return e113_raw(g, pi, g.pk[pi].t.a[n]) + "()"
+  # (fmt's %s of the node itself: its fields, pointers as addresses; not reproduced)
+  return "?"
+
+fn e113_cmp(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var src: tail_core.Src, n: Int, skip_ranges: [Int]):
+  let pi = l.pi
+  let op = g.pk[pi].t.f[n]
+  if op != T_EQL and op != T_NEQ: return
+  let x = g.pk[pi].t.a[n]
+  let y = g.pk[pi].t.b[n]
+  if e113_nil(&g, fs, pi, x) or e113_nil(&g, fs, pi, y): return
+  if e113_eof(&g, fs, pi, x) or e113_eof(&g, fs, pi, y): return
+  if not e113_is_error(&g, fs, pi, x) and not e113_is_error(&g, fs, pi, y): return
+  let fi = g.pk[pi].t.file[n]
+  let pos = g.pk[pi].t.pos[n]
+  var i = 0
+  while i < skip_ranges.len:
+    if skip_ranges[i] == fi and pos >= skip_ranges[i + 1] and pos < skip_ranges[i + 2]: return
+    i += 3
+  let old = tail_core.node_text(&src, p.srcs[fi], fi, fparse.BINARY, pos, g.pk[pi].t.end[n])
+  var neg = ""
+  if op == T_NEQ: neg = "!"
+  let nw = neg + "errors.Is(" + e113_raw(g, pi, x) + ", " + e113_raw(g, pi, y) + ")"
+  let fix = pkg.text_fix(pos, g.pk[pi].t.end[n], nw, "should replace " + sc_g1.go_quote(old) + " with " + sc_g1.go_quote(nw))
+  tail_core.report_fix(&l, fi, pos, "err113", "do not compare errors directly " + sc_g1.go_quote(old) + ", use " + sc_g1.go_quote(nw) + " instead", fix)
+
+fn e113_def(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var src: tail_core.Src, n: Int):
+  let pi = l.pi
+  let f = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return
+  let path = e113_imported(&g, fs, pi, g.pk[pi].t.a[f])
+  let sel = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f])
+  if path == "errors":
+    if sel != "New": return
+  elif path == "fmt":
+    if sel != "Errorf": return
+    let args = g.pk[pi].t.b[n]
+    if ast.count(g.pk[pi].t, args) > 0:
+      let a0 = ast.item(g.pk[pi].t, args, 0)
+      let fi0 = g.pk[pi].t.file[a0]
+      tc.expr(&g, fs, pi, fi0, a0, 0)
+      let v = tc.const_val(&g, fs, pi, fi0, a0, -1, 0)
+      if v.k == 2 and v.s.find("%w") >= 0: return
+  else: return
+  let fi = g.pk[pi].t.file[n]
+  let pos = g.pk[pi].t.pos[n]
+  let txt = tail_core.node_text(&src, p.srcs[fi], fi, fparse.CALL, pos, g.pk[pi].t.end[n])
+  tail_core.report_fix(&l, fi, pos, "err113", "do not define dynamic errors, use wrapped static errors instead: " + sc_g1.go_quote(txt), "")
+
+# ---- forbidigo (ashanbrown/forbidigo v2.3.1)
+
+type FbPat:
+  src: Str
+  re: rx.Rx
+  pkg: Str
+  pre: rx.Rx
+  msg: Str
+
+type Fb:
+  pats: [FbPat]
+  types: Bool
+  src: tail_core.Src
+  selof: {Int: Int}     # a selector's Sel identifier, while walking under it -> the selector
+
+fn forbidigo(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var x = Fb([], tail_core.sbool(c, "forbidigo", "analyze-types", false), tail_core.new_src(), {})
+  let ex_examples = tail_core.sbool(c, "forbidigo", "exclude-godoc-examples", true)
+  let fl = tail_core.sset(c, "forbidigo", "forbid")
+  if fl >= 0 and c.d.kind[fl] == doc.K_SEQ:
+    for it in c.d.kids[fl]:
+      var pat = ""
+      var pk = ""
+      var msg = ""
+      if c.d.kind[it] == doc.K_MAP:
+        pat = doc.str_of(c.d, doc.get(c.d, it, "pattern"), "")
+        pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+        msg = doc.str_of(c.d, doc.get(c.d, it, "msg"), "")
+      else: pat = doc.str_of(c.d, it, "")
+      x.pats.push(fb_pattern(pat, pk, msg))
+  if x.pats.len == 0: x.pats.push(fb_pattern("^(fmt\\.Print(|f|ln)|print|println)$", "", ""))
+  for fi in 0..p.roots.len:
+    let is_test = p.paths[fi].endswith("_test.go")
+    let root = p.roots[fi]
+    if ex_examples and is_test and fb_whole_example(g, pi, root): continue
+    fb_file(&g, fs, &x, &l, p, fi, root, is_test and ex_examples)
+
+# the error golangci's runner stops with (a forbidigo pattern or godot exclude that doesn't compile), or ""
+fn run_error(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "godot"):
+    for e in tail_core.sstrs(c, "godot", "exclude"):
+      let m = resyntax.check(e)
+      if m != "": return "godot: invalid regexp: " + m
+  if not cfg.is_enabled(c, "forbidigo"): return ""
+  let fl = tail_core.sset(c, "forbidigo", "forbid")
+  if fl < 0 or c.d.kind[fl] != doc.K_SEQ: return ""
+  for it in c.d.kids[fl]:
+    var pat = ""
+    var pk = ""
+    if c.d.kind[it] == doc.K_MAP:
+      pat = doc.str_of(c.d, doc.get(c.d, it, "pattern"), "")
+      pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+    else: pat = doc.str_of(c.d, it, "")
+    let e = resyntax.check(pat)
+    if e != "": return "forbidigo: failed to create linter \"forbidigo\": unable to compile source code pattern `" + pat + "`: " + e
+    if pk != "":
+      let e2 = resyntax.check(pk)
+      if e2 != "": return "forbidigo: failed to create linter \"forbidigo\": unable to compile package pattern `" + pk + "`: " + e2
+  return ""
+
+fn fb_whole_example(g: tc.Prog, pi: Int, root: Int) -> Bool:
+  let t = g.pk[pi].t
+  let decls = ast.items(t, t.c[root])
+  if decls.len <= 1: return false
+  var nex = 0
+  for d in decls:
+    if t.k[d] != ast.N_FUNCDECL or t.a[d] >= 0: continue
+    let fname = tail_core.nm(t, t.b[d])
+    if fname.startswith("Test") or fname.startswith("Benchmark"): return false
+    if fname.startswith("Example"): nex += 1
+  return nex == 1
+
+fn fb_pattern(pat: Str, pk: Str, msg0: Str) -> FbPat:
+  var msg = msg0
+  if pat.find("#") >= 0:
+    let m = rxsyn.comment(pat)
+    if m != "": msg = m
+  var pre = rx.Rx(false, nil)
+  if pk != "": pre = rx.compile(pk)
+  return FbPat(pat, rx.compile(pat), pk, pre, msg)
+
+fn fb_file(var g: tc.Prog, fs: Fs, var x: Fb, var l: L, p: pkg.Pkg, fi: Int, root: Int, skip_examples: Bool):
+  let pi = l.pi
+  var stack = [root]
+  while stack.len > 0:
+    let n = stack.pop()
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_FUNCDECL:
+      if skip_examples and g.pk[pi].t.a[n] < 0 and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n]).startswith("Example"): continue
+      fb_push(g, pi, g.pk[pi].t.d[n], &stack)
+      fb_push(g, pi, g.pk[pi].t.c[n], &stack)
+      continue
+    if k == ast.N_VALUESPEC:
+      fb_push(g, pi, g.pk[pi].t.c[n], &stack)
+      fb_push(g, pi, g.pk[pi].t.b[n], &stack)
+      continue
+    if k == ast.N_IMPORT: continue
+    if k == ast.N_TYPESPEC:
+      fb_push(g, pi, g.pk[pi].t.c[n], &stack)
+      fb_push(g, pi, g.pk[pi].t.b[n], &stack)
+      continue
+    if k == ast.N_FIELD:
+      fb_push(g, pi, g.pk[pi].t.b[n], &stack)
+      continue
+    if k == ast.N_SELECTOR or k == ast.N_IDENT:
+      fb_check(&g, fs, &x, &l, p, fi, n)
+      if k == ast.N_SELECTOR:
+        let xx = g.pk[pi].t.a[n]
+        if g.pk[pi].t.k[xx] != ast.N_IDENT:
+          x.selof[g.pk[pi].t.b[n]] = n
+          stack.push(g.pk[pi].t.b[n])
+          stack.push(xx)
+      continue
+    vet.push_kids(g.pk[pi].t, n, &stack)
+
+fn fb_push(g: tc.Prog, pi: Int, c: Int, var stack: [Int]):
+  if c <= 0: return
+  if g.pk[pi].t.k[c] == ast.N_LIST:
+    var items = ast.items(g.pk[pi].t, c)
+    var i = items.len - 1
+    while i >= 0:
+      stack.push(items[i])
+      i -= 1
+  else: stack.push(c)
+
+fn fb_check(var g: tc.Prog, fs: Fs, var x: Fb, var l: L, p: pkg.Pkg, fi: Int, n: Int):
+  let pi = l.pi
+  var text = ""
+  if g.pk[pi].t.k[n] == ast.N_IDENT: text = tail_core.nm(g.pk[pi].t, n)
+  else:
+    let s = p.srcs[fi][g.pk[pi].t.pos[n]..g.pk[pi].t.end[n]]
+    var simple = true
+    for i in 0..s.len:
+      let ch = s[i]
+      if not ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '.' or ch >= 128):
+        simple = false
+        break
+    if simple: text = s
+    else: text = tail_core.node_text(&x.src, p.srcs[fi], fi, fparse.SELECTOR, g.pk[pi].t.pos[n], g.pk[pi].t.end[n])
+  var texts = [text + ""]
+  var pkg_text = ""
+  if x.types: fb_expand(&g, fs, &x, pi, n, text, &texts, &pkg_text)
+  for pt in x.pats:
+    var hit = false
+    for s in texts:
+      if rx.matches(pt.re, s):
+        hit = true
+        break
+    if not hit: continue
+    if pt.pkg != "" and not rx.matches(pt.pre, pkg_text): continue
+    var expl = " by pattern `" + pt.src + "`"
+    if pt.msg != "": expl = " because " + sc_g1.go_quote(pt.msg)
+    tail_core.report_fix(&l, fi, g.pk[pi].t.pos[n], "forbidigo", "use of `" + text + "` forbidden" + expl, "")
+
+# expandMatchText with type information
+fn fb_expand(var g: tc.Prog, fs: Fs, var x: Fb, pi: Int, n: Int, text: Str, var texts: [Str], var pkg_text: Str):
+  let fi = g.pk[pi].t.file[n]
+  if g.pk[pi].t.k[n] == ast.N_IDENT:
+    var o = -1
+    if n in x.selof:
+      let sx = x.selof[n]
+      tc.expr(&g, fs, pi, fi, sx, 0)
+      o = g.pk[pi].sobj.get(sx, -1)
+    else:
+      tc.expr(&g, fs, pi, fi, n, 0)
+      o = g.pk[pi].use[n]
+      # (definitions aren't uses; an embedded field's identifier uses its type's name)
+      if o >= 0 and g.onode[o] == n:
+        o = g.pk[pi].etn.get(n, -1)
+    if o < 0: return
+    let op = g.opkg[o]
+    if op < 0 or g.ok[o] == tc.O_PKGNAME: return
+    pkg_text = g.pk[op].path + ""
+    if not fb_is_method(g, o):
+      texts.truncate(0)
+      texts.push(g.pk[op].name + "." + text)
+      texts.push(text + "")
+    return
+  # a selector
+  let sx = g.pk[pi].t.a[n]
+  let field = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n])
+  tc.expr(&g, fs, pi, fi, n, 0)
+  var xo = -1
+  if g.pk[pi].t.k[sx] == ast.N_IDENT: xo = g.pk[pi].use[sx]
+  let is_pkg = xo >= 0 and g.ok[xo] == tc.O_PKGNAME
+  if not is_pkg:
+    let xt = tc.expr(&g, fs, pi, fi, sx, 0)
+    var tn = ""
+    var tp = ""
+    if fb_type_name(g, xt, &tn, &tp):
+      texts.truncate(0)
+      texts.push(tn + "." + field)
+      pkg_text = tp
+    else: texts.truncate(0)
+  if xo >= 0:
+    if is_pkg:
+      let q = g.oaux[xo]
+      if q >= 0:
+        pkg_text = g.pk[q].path + ""
+        texts.truncate(0)
+        texts.push(g.pk[q].name + "." + field)
+    elif g.ok[xo] == tc.O_VAR:
+      let vt = tc.obj_type(&g, fs, xo)
+      var tn = ""
+      var tp = ""
+      texts.truncate(0)
+      if fb_type_name(g, vt, &tn, &tp):
+        texts.push(tn + "." + field)
+        pkg_text = tp
+
+fn fb_is_method(g: tc.Prog, o: Int) -> Bool:
+  if g.ok[o] != tc.O_FUNC: return false
+  let d = g.odecl[o]
+  let pi = g.opkg[o]
+  if d < 0 or pi < 0: return false
+  let dk = g.pk[pi].t.k[d]
+  if dk == ast.N_FIELD: return true
+  return dk == ast.N_FUNCDECL and g.pk[pi].t.a[d] >= 0
+
+# typeNameWithPackage
+fn fb_type_name(g: tc.Prog, t0: Int, var name: Str, var path: Str) -> Bool:
+  var t = t0
+  if t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  let op = g.opkg[o]
+  if op < 0:
+    name = g.oname[o] + ""
+    path = ""
+    return true
+  name = g.pk[op].name + "." + g.oname[o]
+  path = g.pk[op].path + ""
+  return true
+
+
+# ---- gocognit (uudashr/gocognit v1.2.1)
+
+type Cog:
+  name: Int          # the function's name identifier
+  nobj: Int          # its object (go/parser's, -1 for methods and init)
+  calc: {Int: Bool}  # logical expressions already counted as part of a larger one
+  elses: {Int: Bool} # if statements that are an else branch
+
+fn gocognit(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  let over = tail_core.sint(c, "gocognit", "min-complexity", 30)
+  for fi in 0..p.roots.len:
+    var r = resolve.new_res(t.k.len)
+    resolve.resolve_file(t, &r, p.roots[fi])
+    for d in ast.items(t, t.c[p.roots[fi]]):
+      if t.k[d] != ast.N_FUNCDECL: continue
+      if cg_ignored(p, fi, t.pos[d]): continue
+      let nm = t.b[d]
+      var x = Cog(nm, r.obj[nm], {}, {})
+      let n = cg_walk(t, r, &x, d, 0)
+      if n <= over: continue
+      var fname = tail_core.nm(t, nm)
+      if t.a[d] >= 0:
+        let rl = ast.items(t, t.a[d])
+        if rl.len > 0: fname = "(" + cg_recv(t, t.b[rl[0]]) + ")." + fname
+      tail_core.report(g, &l, d, t.pos[d], "gocognit", "cognitive complexity {n} of func " + format_code(fname) + " is high (> {over})")
+
+fn cg_ignored(p: pkg.Pkg, fi: Int, pos: Int) -> Bool:
+  let src = p.srcs[fi]
+  let cm = p.comments[fi]
+  let gr = deprecated.doc_group(src, cm, pos)
+  if gr.len == 0: return false
+  var j = gr[0]
+  while j <= gr[1]:
+    if src[cm[j]..cm[j + 1]] == "//gocognit:ignore": return true
+    j += 3
+  return false
+
+fn cg_recv(t: ast.Ast, n: Int) -> Str:
+  if n < 0: return "BADRECV"
+  let k = t.k[n]
+  if k == ast.N_IDENT: return tail_core.nm(t, n)
+  if k == ast.N_STAR: return "*" + cg_recv(t, t.a[n])
+  if k == ast.N_INDEX: return cg_recv(t, t.a[n])
+  return "BADRECV"
+
+fn cg_kids(t: ast.Ast, n: Int, nest: Int, r: resolve.Res, var x: Cog) -> Int:
+  var ks: [Int] = []
+  vet.push_kids(t, n, &ks)
+  var s = 0
+  for k in ks: s += cg_walk(t, r, &x, k, nest)
+  return s
+
+fn cg_opt(t: ast.Ast, r: resolve.Res, var x: Cog, n: Int, nest: Int) -> Int:
+  if n < 0: return 0
+  return cg_walk(t, r, &x, n, nest)
+
+fn cg_walk(t: ast.Ast, r: resolve.Res, var x: Cog, n: Int, nest: Int) -> Int:
+  if n < 0: return 0
+  let k = t.k[n]
+  if k == ast.N_IF:
+    var s = 0
+    if n in x.elses: s = 1
+    else: s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_walk(t, r, &x, t.b[n], nest)
+    s += cg_walk(t, r, &x, t.c[n], nest + 1)
+    let e = t.d[n]
+    if e >= 0:
+      if t.k[e] == ast.N_BLOCK:
+        s += 1
+        s += cg_walk(t, r, &x, e, nest)
+      elif t.k[e] == ast.N_IF:
+        x.elses[e] = true
+        s += cg_walk(t, r, &x, e, nest)
+    return s
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+    var s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_opt(t, r, &x, t.b[n], nest)
+    if t.c[n] >= 0:
+      for cc in ast.items(t, t.c[n]): s += cg_walk(t, r, &x, cc, nest + 1)
+    return s
+  if k == ast.N_SELECT:
+    var s = nest + 1
+    if t.a[n] >= 0:
+      for cc in ast.items(t, t.a[n]): s += cg_walk(t, r, &x, cc, nest + 1)
+    return s
+  if k == ast.N_FOR:
+    var s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_opt(t, r, &x, t.b[n], nest)
+    s += cg_opt(t, r, &x, t.c[n], nest)
+    s += cg_walk(t, r, &x, t.d[n], nest + 1)
+    return s
+  if k == ast.N_RANGE:
+    var s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_opt(t, r, &x, t.b[n], nest)
+    s += cg_walk(t, r, &x, t.c[n], nest)
+    s += cg_walk(t, r, &x, t.d[n], nest + 1)
+    return s
+  if k == ast.N_FUNCLIT:
+    return cg_walk(t, r, &x, t.a[n], nest) + cg_walk(t, r, &x, t.b[n], nest + 1)
+  var s = 0
+  if k == ast.N_BRANCH and t.a[n] >= 0: s = 1
+  elif k == ast.N_BINARY:
+    let op = t.f[n]
+    if (op == T_LAND or op == T_LOR) and not (n in x.calc):
+      var ops: [Int] = []
+      cg_ops(t, &x, n, &ops)
+      var last = -1
+      for o in ops:
+        if o != last:
+          s += 1
+          last = o
+  elif k == ast.N_CALL:
+    let f = t.a[n]
+    if t.k[f] == ast.N_IDENT and r.obj[f] == x.nobj and tail_core.nm(t, f) == tail_core.nm(t, x.name): s = 1
+  return s + cg_kids(t, n, nest, r, &x)
+
+fn cg_ops(t: ast.Ast, var x: Cog, n: Int, var ops: [Int]):
+  x.calc[n] = true
+  if t.k[n] != ast.N_BINARY: return
+  cg_ops(t, &x, t.a[n], &ops)
+  let op = t.f[n]
+  if op == T_LAND or op == T_LOR: ops.push(op)
+  cg_ops(t, &x, t.b[n], &ops)
+
+# ---- godot (tetafro/godot v1.5.6)
+
+type GdC:
+  line0: Int      # its first line (0-based)
+  nl: Int         # how many lines
+  text: Str
+  start: Int      # offset of its first comment
+  sline: Int      # 1-based line and column of it
+  scol: Int
+  decl: Bool
+
+fn godot(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  var scope = tail_core.sstr(c, "godot", "scope", "")
+  if scope == "": scope = "declarations"
+  let period = tail_core.sbool(c, "godot", "period", true)
+  let capital = tail_core.sbool(c, "godot", "capital", false)
+  var excl: [rx.Rx] = []
+  for e in tail_core.sstrs(c, "godot", "exclude"): excl.push(rx.compile(e))
+  for fi in 0..p.roots.len:
+    let cm = p.comments[fi]
+    if cm.len == 0 or not p.paths[fi].endswith(".go"): continue
+    let src = p.srcs[fi]
+    var lines = src.split("\n")
+    var lstart: [Int] = []
+    var off = 0
+    for ln in lines:
+      lstart.push(off)
+      off += ln.len + 1
+    let groups = tail_b.cgroups(p, fi)
+    let decls = ast.items(t, t.c[p.roots[fi]])
+    let pname = tail_core.nm(t, t.a[p.roots[fi]])
+    # declaration comments
+    var dcs: [GdC] = []
+    for d in decls:
+      if t.k[d] != ast.N_GENDECL and t.k[d] != ast.N_FUNCDECL: continue
+      let gr = deprecated.doc_group(src, cm, t.pos[d])
+      if gr.len == 0: continue
+      dcs.push(gd_comment(p, fi, lstart, gr[0] / 3, (gr[1] - gr[0]) / 3 + 1, excl))
+    var cs: [GdC] = []
+    if scope == "declarations" or scope == "toplevel":
+      # comments inside parenthesized declarations, at column 2
+      for d in decls:
+        if t.k[d] != ast.N_GENDECL or t.s[d] != 1: continue
+        let lp = gd_lparen(src, t.pos[d])
+        let rp = t.end[d] - 1
+        var gi = 0
+        while gi < groups.len:
+          let cp = cm[groups[gi] * 3]
+          if cp >= lp and cp <= rp and gd_col(lstart, cp) == 2: cs.push(gd_comment(p, fi, lstart, groups[gi], groups[gi + 1], excl))
+          gi += 2
+    if scope == "declarations":
+      for d in dcs: cs.push(gd_copy(d))
+    elif scope == "toplevel" or scope == "all" or scope == "noinline":
+      var gi = 0
+      while gi < groups.len:
+        let cp = cm[groups[gi] * 3]
+        var take = true
+        let cc = gd_comment(p, fi, lstart, groups[gi], groups[gi + 1], excl)
+        if scope == "toplevel": take = gd_col(lstart, cp) == 1
+        elif scope == "noinline" and cc.nl == 1:
+          take = lines[cc.line0][0..cc.scol - 1].strip() == ""
+        if take: cs.push(cc)
+        gi += 2
+    for d in dcs:
+      for i in 0..cs.len:
+        if cs[i].start == d.start:
+          cs[i].decl = true
+          break
+    # the checks (each may change the file's lines, as godot's do)
+    var iss_line: [Int] = []
+    var iss_col: [Int] = []
+    var iss_off: [Int] = []
+    var iss_msg: [Str] = []
+    var iss_rep: [Str] = []
+    for cc in cs:
+      if period: gd_period(pname, cc, &lines, &iss_line, &iss_col, &iss_off, &iss_msg, &iss_rep)
+      if capital: gd_capital(pname, cc, &lines, &iss_line, &iss_col, &iss_off, &iss_msg, &iss_rep)
+    # sorted by line, then column
+    var keys: [Int] = []
+    for i in 0..iss_line.len: keys.push((iss_line[i] * 1048576 + iss_col[i]) * 1048576 + i)
+    keys.sort()
+    for k in keys:
+      let i = k % 1048576
+      let st = iss_off[i]
+      var en = src.len
+      let nlp = src.find("\n", st)
+      # (goanalysis.EndOfLinePos: the file's end on its last line, the final newline included)
+      if nlp >= 0 and nlp + 1 < src.len: en = nlp
+      tail_core.report_fix(&l, fi, st, "godot", iss_msg[i], pkg.text_fix(st, en, iss_rep[i], ""))
+
+fn gd_copy(c: GdC) -> GdC:
+  return GdC(c.line0, c.nl, c.text + "", c.start, c.sline, c.scol, c.decl)
+
+fn gd_col(lstart: [Int], off: Int) -> Int:
+  let ln = pkg.line_of(lstart, off)
+  return off - lstart[ln - 1] + 1
+
+# the ( after a declaration's keyword
+fn gd_lparen(src: Str, kw: Int) -> Int:
+  var i = kw
+  while i < src.len and src[i] != '(': i += 1
+  return i
+
+fn gd_comment(p: pkg.Pkg, fi: Int, lstart: [Int], k0: Int, n: Int, excl: [rx.Rx]) -> GdC:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  let st = cm[k0 * 3]
+  let en = cm[(k0 + n - 1) * 3 + 1]
+  let fl = pkg.line_of(lstart, st)
+  let ll = pkg.line_of(lstart, en)
+  return GdC(fl - 1, ll - fl + 1, gd_text(src, cm, k0, n, excl), st, fl, st - lstart[fl - 1] + 1, false)
+
+fn gd_text(src: Str, cm: [Int], k0: Int, n: Int, excl: [rx.Rx]) -> Str:
+  if gd_special_block(src[cm[k0 * 3]..cm[k0 * 3 + 1]]): return ""
+  var s = ""
+  for k in k0..k0 + n:
+    var text = src[cm[k * 3]..cm[k * 3 + 1]]
+    var block = false
+    if text.startswith("/*"):
+      block = true
+      text = text[2..]
+      if text.endswith("*/"): text = text[0..text.len - 2]
+    for line0 in text.split("\n"):
+      var line = line0
+      if gd_special_line(line):
+        s += "<godotSpecialReplacer>\n"
+        continue
+      if not block and line.startswith("//"): line = line[2..]
+      var hit = false
+      for r in excl:
+        if rx.matches(r, line):
+          hit = true
+          break
+      if hit:
+        s += "<godotSpecialReplacer>\n"
+        continue
+      s += line + "\n"
+  if s.len == 0: return ""
+  return s[0..s.len - 1]
+
+fn gd_special_block(c: Str) -> Bool:
+  if c.startswith("/*") and (c.find("#include") >= 0 or c.find("#define") >= 0): return true
+  return c.startswith("// Output:") or c.startswith("// Unordered output:")
+
+fn gd_special_line(c0: Str) -> Bool:
+  if c0.startswith("//export "): return true
+  var c = c0
+  if c.startswith("//"): c = c[2..]
+  if c.startswith("/*"): c = c[2..]
+  if c.startswith("  ") or c.startswith(" \t") or c.startswith("\t"): return true
+  c = doccmt.trim_space(c)
+  if gd_tag(c) or gd_hashtag(c) or gd_end_url(c) or c.startswith("+build"): return true
+  return false
+
+# ^\+?[a-z0-9-]+:
+fn gd_tag(c: Str) -> Bool:
+  var i = 0
+  if c.startswith("+"): i = 1
+  let st = i
+  while i < c.len and ((c[i] >= 'a' and c[i] <= 'z') or (c[i] >= '0' and c[i] <= '9') or c[i] == '-'): i += 1
+  return i > st and i < c.len and c[i] == ':'
+
+# ^#[a-z]+($|\s)
+fn gd_hashtag(c: Str) -> Bool:
+  if not c.startswith("#"): return false
+  var i = 1
+  while i < c.len and c[i] >= 'a' and c[i] <= 'z': i += 1
+  if i == 1: return false
+  if i == c.len: return true
+  let ch = c[i]
+  return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or int(ch) == 12 or int(ch) == 11
+
+# [a-z]+://[^\s]+$
+fn gd_end_url(c: Str) -> Bool:
+  var i = c.find("://")
+  while i >= 0:
+    if i > 0 and c[i - 1] >= 'a' and c[i - 1] <= 'z':
+      var j = i + 3
+      var ok = j < c.len
+      while j < c.len:
+        let ch = c[j]
+        if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or int(ch) == 12 or int(ch) == 11:
+          ok = false
+          break
+        j += 1
+      if ok: return true
+    let nx = c.find("://", i + 1)
+    i = nx
+  return false
+
+fn gd_rtrim(s: Str) -> Str:
+  var e = s.len
+  while e > 0:
+    var st = e - 1
+    while st > 0 and (int(s[st]) & 0xc0) == 0x80: st -= 1
+    var size = 0
+    let r = doccmt.rune_at(s, st, &size)
+    if not doccmt.is_space(r): break
+    e = st
+  return s[0..e]
+
+fn gd_period(pkgname: Str, c: GdC, var lines: [Str], var il: [Int], var ic: [Int], var io: [Int], var im: [Str], var ir: [Str]):
+  let tl = c.text.split("\n")
+  var letters = false
+  for r in c.text.codes():
+    if doccmt.is_letter(r):
+      letters = true
+      break
+  if not letters: return
+  var i = tl.len - 1
+  var line = ""
+  while i >= 0:
+    line = gd_rtrim(tl[i])
+    if line != "": break
+    i -= 1
+  if i < 0: return
+  for suf in [".", "?", "!", ".)", "?)", "!)", "。", "？", "！", "。）", "？）", "！）", "<godotSpecialReplacer>"]:
+    if line.endswith(suf): return
+  if i >= c.nl: gd_panic(pkgname, "index out of range [{i}] with length {c.nl}")
+  let orig = lines[c.line0 + i] + ""
+  let col = line.len + 1 + orig.find(tl[i])
+  var off = c.start - (c.scol - 1)
+  for k in 0..i: off += lines[c.line0 + k].len + 1
+  if orig.len < col - 1 or col < 1: return
+  let rep = orig[0..col - 1] + "." + orig[col - 1..]
+  lines[c.line0 + i] = rep + ""
+  il.push(i + c.sline)
+  ic.push(col)
+  io.push(off)
+  im.push("Comment should end in a period")
+  ir.push(rep)
+
+# godot's panics (its byte and rune columns past a line's end, when a comment's text and lines
+# don't line up) stop golangci's run; the stack trace in the first line isn't reproduced
+fn gd_panic(pkgname: Str, what: Str):
+  let e = "godot: package " + sc_g1.go_quote(pkgname) + " (isInitialPkg: true, needAnalyzeSource: true): runtime error: " + what
+  eprint("level=error msg=" + sc_g1.go_quote("[runner] Panic: " + e))
+  eprint("level=warning msg=" + sc_g1.go_quote("[runner] Can't run linter goanalysis_metalinter: goanalysis_metalinter: " + e))
+  eprint("level=error msg=" + sc_g1.go_quote("Running error: can't run linter goanalysis_metalinter\ngoanalysis_metalinter: " + e))
+  exit(3)
+
+fn gd_capital(pkgname: Str, c: GdC, var lines: [Str], var il: [Int], var ic: [Int], var io: [Int], var im: [Str], var ir: [Str]):
+  var text = c.text + ""
+  for ab in ["i.e.", "i. e.", "e.g.", "e. g.", "etc.", "I.e.", "I. e.", "E.g.", "E. g.", "Etc.", "I.E.", "I. E.", "E.G.", "E. G.", "ETC."]:
+    text = text.replace(ab, ab.replace(".", "_"))
+  var state = 3
+  if c.decl: state = 1
+  var pl: [Int] = []
+  var pc: [Int] = []
+  var line = 1
+  var col = 0
+  for r in text.codes():
+    col += 1
+    if r == 10:
+      line += 1
+      col = 0
+      if state == 2: state = 3
+      continue
+    if r == 46 or r == 33 or r == 63:
+      state = 2
+      continue
+    if r == 41 and state == 2: continue
+    if r == 32:
+      if state == 2: state = 3
+      continue
+    if state == 3 and gd_is_lower(r):
+      if line - 1 >= c.nl: gd_panic(pkgname, "index out of range [{line - 1}] with length {c.nl}")
+      let rs = lines[c.line0 + line - 1].codes()
+      if col - 1 > rs.len: gd_panic(pkgname, "slice bounds out of range [:{col - 1}] with capacity {rs.len}")
+      var b = 0
+      for k in 0..col - 1: b += chr(rs[k]).len
+      pl.push(line)
+      pc.push(b + 1)
+    state = 1
+  if pl.len == 0: return
+  let block = lines[c.line0].startswith("/*")
+  for q in 0..pl.len:
+    var pcol = pc[q]
+    if (block and pl[q] == 1) or not block: pcol += 2
+    var off = c.start - (c.scol - 1)
+    for k in 0..pl[q] - 1: off += lines[c.line0 + k].len + 1
+    let column = pcol + c.scol - 1
+    let orig = lines[c.line0 + pl[q] - 1] + ""
+    if column - 1 > orig.len: gd_panic(pkgname, "slice bounds out of range [:{column - 1}] with length {orig.len}")
+    let rcol = orig[0..column - 1].codes().len
+    let ors = orig.codes()
+    if rcol >= ors.len: gd_panic(pkgname, "index out of range [{rcol}] with length {ors.len}")
+    let rep = chr(ors[rcol]).upper()
+    if orig.len < column - 1 + rep.len: continue
+    let nw = orig[0..column - 1] + rep + orig[column - 1 + rep.len..]
+    lines[c.line0 + pl[q] - 1] = nw + ""
+    il.push(pl[q] + c.sline - 1)
+    ic.push(column)
+    io.push(off)
+    im.push("Sentence should start with a capital letter")
+    ir.push(nw)
+
+fn gd_is_lower(r: Int) -> Bool:
+  if r < 128: return r >= 97 and r <= 122
+  return chr(r).is_lower()
+
+# ---- cyclop (bkielbasa/cyclop v1.2.3)
+
+fn cyclop(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  var mx = tail_core.sint(c, "cyclop", "max-complexity", 0)
+  if mx == 0: mx = 10
+  # package-average as a fraction an / ad
+  var an = 0
+  var ad = 1
+  cy_decimal(tail_core.sstr(c, "cyclop", "package-average", "0"), &an, &ad)
+  var sum = 0
+  var count = 0
+  var pkgname = ""
+  var pkgpos = 0
+  var pkgfile = 0
+  var stack: [Int] = []
+  for fi in 0..p.roots.len:
+    let root = p.roots[fi]
+    pkgname = tail_core.nm(t, t.a[root])
+    pkgpos = t.pos[root]
+    pkgfile = root
+    stack.push(root)
+    while stack.len > 0:
+      let n = stack.pop()
+      if t.k[n] == ast.N_FUNCDECL:
+        let comp = cy_complexity(t, n)
+        count += 1
+        sum += comp
+        if comp > mx: tail_core.report(g, &l, n, t.pos[n], "cyclop", "calculated cyclomatic complexity for function " + tail_core.nm(t, t.b[n]) + " is {comp}, max is {mx}")
+      vet.push_kids(t, n, &stack)
+  # (with cgo files the last file is cgo's output, outside the module: golangci drops the issue)
+  var cgo = false
+  for fi in 0..p.roots.len:
+    for im in ast.items(t, t.b[p.roots[fi]]):
+      let pn = t.b[im]
+      if pn > 0 and t.names[t.s[pn]] == "\"C\"": cgo = true
+  if an > 0 and count > 0 and not cgo and sum * ad > an * count:
+    tail_core.report(g, &l, pkgfile, pkgpos, "cyclop", "the average complexity for the package " + pkgname + " is " + cy_f6(sum, count) + ", max is " + cy_f6(an, ad))
+
+fn cy_complexity(t: ast.Ast, f: Int) -> Int:
+  var n = 0
+  var stack = [f]
+  while stack.len > 0:
+    let x = stack.pop()
+    let k = t.k[x]
+    if k == ast.N_FUNCDECL or k == ast.N_IF or k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_CASE or k == ast.N_COMM: n += 1
+    elif k == ast.N_BINARY and (t.f[x] == T_LAND or t.f[x] == T_LOR): n += 1
+    vet.push_kids(t, x, &stack)
+  return n
+
+# a decimal number's text as a fraction (0 when it isn't one)
+fn cy_decimal(s0: Str, var num: Int, var den: Int):
+  let s = s0.strip()
+  num = 0
+  den = 1
+  var seen = false
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch == '.':
+      if seen: return
+      seen = true
+    elif ch >= '0' and ch <= '9':
+      if num > 100000000000: return
+      num = num * 10 + int(ch) - 48
+      if seen: den *= 10
+    else:
+      num = 0
+      den = 1
+      return
+    i += 1
+
+# %f of num/den: six decimals, the last rounded half to even
+fn cy_f6(num: Int, den: Int) -> Str:
+  let scaled = num * 1000000
+  var q = scaled / den
+  let r = scaled % den
+  if r * 2 > den or (r * 2 == den and q % 2 == 1): q += 1
+  let ip = q / 1000000
+  var fp = "{q % 1000000}"
+  while fp.len < 6: fp = "0" + fp
+  return "{ip}." + fp
+
+# ---- errname (Antonboom/errname v1.1.2)
+
+fn errname(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  for fi in 0..p.roots.len:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[p.roots[fi]]):
+      if g.pk[pi].t.k[d] != ast.N_GENDECL: continue
+      for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+        let k = g.pk[pi].t.k[sp]
+        if k == ast.N_VALUESPEC:
+          let names = ast.items(g.pk[pi].t, g.pk[pi].t.a[sp])
+          if names.len != 1: continue
+          let id = names[0]
+          let o = g.pk[pi].use[id]
+          if o < 0: continue
+          let ty = tc.obj_type(&g, fs, o)
+          if ty <= 0 or not tc.implements_error(&g, fs, ty): continue
+          let name = tail_core.nm(g.pk[pi].t, id)
+          if en_valid(name, "err", 0): continue
+          let form = "errXxx" if en_lower(name) else "ErrXxx"
+          tail_core.report(g, &l, sp, g.pk[pi].t.pos[sp], "errname", "the sentinel error name `" + name + "` should conform to the `" + form + "` format")
+        elif k == ast.N_TYPESPEC:
+          let id = g.pk[pi].t.a[sp]
+          let o = g.pk[pi].use[id]
+          if o < 0: continue
+          let ty = tc.obj_type(&g, fs, o)
+          if ty <= 0: continue
+          # (a pointer to an interface has no methods)
+          let u = tc.under(&g, fs, ty)
+          if u > 0 and g.tk[u] == tc.TY_IFACE: continue
+          let pt = tc.ptr_to(&g, ty)
+          if not tc.implements_error(&g, fs, pt): continue
+          let name = tail_core.nm(g.pk[pi].t, id)
+          let tt = g.pk[pi].t.c[sp]
+          let lower = en_lower(name)
+          if tt >= 0 and g.pk[pi].t.k[tt] == ast.N_ARRAYTYPE:
+            if en_valid(name, "errors", 1) or en_valid(name, "error", 1): continue
+            let forms = "`xxxErrors` or `xxxError`" if lower else "`XxxErrors` or `XxxError`"
+            tail_core.report(g, &l, sp, g.pk[pi].t.pos[sp], "errname", "the error type name `" + name + "` should conform to the " + forms + " format")
+          else:
+            if en_valid(name, "error", 1): continue
+            let form = "xxxError" if lower else "XxxError"
+            tail_core.report(g, &l, sp, g.pk[pi].t.pos[sp], "errname", "the error type name `" + name + "` should conform to the `" + form + "` format")
+
+fn en_lower(s: Str) -> Bool:
+  let cs = s.codes()
+  if cs.len == 0: return false
+  return gd_is_lower(cs[0])
+
+fn en_upper(r: Int) -> Bool:
+  if r < 128: return r >= 65 and r <= 90
+  return chr(r).is_upper()
+
+# the name's words (split before each upper-case letter, lower-cased)
+fn en_words(s: Str) -> [Str]:
+  var out: [Str] = []
+  var cur = ""
+  var first = true
+  for r in s.codes():
+    if not first and en_upper(r):
+      out.push(cur.lower())
+      cur = ""
+    cur += chr(r)
+    first = false
+  out.push(cur.lower())
+  return out
+
+# isValidErrorTypeName / isValidErrorVarName: an initialism, or the word once, last (at = 1) or first (at = 0)
+fn en_valid(s: Str, word: Str, at: Int) -> Bool:
+  if s.lower() == s or s.upper() == s: return true
+  let ws = en_words(s)
+  var n = 0
+  for w in ws:
+    if w == word: n += 1
+  if at == 1:
+    return n == 1 and ws[ws.len - 1] == word
+  return n == 1 and ws[0] == word
+
+# ---- asasalint (alingse/asasalint v0.0.11)
+# With Go's type aliases kept (gotypesalias=1), only interface{} written as such is a *types.Interface:
+# any (an alias) never matches. tc gives any and interface{} one type, so where the slices' element
+# types were written is read from the declarations: the parameter's (...interface{}) and the
+# argument's ([]interface{} or ...interface{}, through variables, fields, literals, conversions and
+# calls). Generic functions instantiated with interface{} aren't followed.
+
+fn asasalint(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var ex: [rx.Rx] = []
+  if tail_core.sbool(c, "asasalint", "use-builtin-exclusions", true): ex.push(rx.compile("^(fmt|log|logger|t|)\\.(Print|Fprint|Sprint|Fatal|Panic|Error|Warn|Warning|Info|Debug|Log)(|f|ln)$"))
+  for e in tail_core.sstrs(c, "asasalint", "exclude"):
+    if e != "": ex.push(rx.compile(e))
+  var src = tail_core.new_src()
+  var calls: [Int] = []
+  var stack: [Int] = []
+  for root in p.roots:
+    stack.push(root)
+    while stack.len > 0:
+      let x = stack.pop()
+      if g.pk[pi].t.k[x] == ast.N_CALL: calls.push(x)
+      vet.push_kids(g.pk[pi].t, x, &stack)
+  for n in calls:
+    if g.pk[pi].t.f[n] == 1: continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len == 0: continue
+    let fun = g.pk[pi].t.a[n]
+    let fi = g.pk[pi].t.file[n]
+    let name = as_text(g, &src, p, pi, fi, fun)
+    var skip = false
+    for r in ex:
+      if rx.matches(r, name):
+        skip = true
+        break
+    if skip: continue
+    let last = args[args.len - 1]
+    var sig = ""
+    var f0 = fun
+    while g.pk[pi].t.k[f0] == ast.N_PAREN: f0 = g.pk[pi].t.a[f0]
+    let _ = tc.expr(&g, fs, pi, fi, fun, 0)
+    if g.pk[pi].t.k[f0] == ast.N_IDENT and g.pk[pi].use[f0] >= 0 and g.ok[g.pk[pi].use[f0]] == tc.O_BUILTIN:
+      if tail_core.nm(g.pk[pi].t, f0) != "append" or args.len != 2: continue
+      if not as_arg(&g, fs, pi, args[0], 0): continue
+      let at = tc.expr(&g, fs, pi, fi, args[0], 0)
+      let st = tc.type_str(&g, fs, at, "")
+      sig = "func(" + st + ", ..." + st[2..] + ") " + st
+    else:
+      let ft = tc.expr(&g, fs, pi, fi, fun, 0)
+      if ft <= 0 or g.tk[ft] != tc.TY_FUNC or not tc.is_variadic(g, ft): continue
+      let ps = tc.tlist(g, g.ta[ft])
+      if ps.len == 0 or args.len != ps.len: continue
+      let cf = as_callee(&g, fs, pi, f0)
+      if cf.len == 0: continue
+      let dpi = cf[0]
+      let fty = cf[1]
+      let fields = ast.items(g.pk[dpi].t, g.pk[dpi].t.b[fty])
+      if fields.len == 0: continue
+      let lt = g.pk[dpi].t.b[fields[fields.len - 1]]
+      if lt < 0 or g.pk[dpi].t.k[lt] != ast.N_ELLIPSIS or not as_empty_iface(g, dpi, g.pk[dpi].t.a[lt]): continue
+      sig = as_sig(&g, fs, dpi, fty, ft)
+    if not as_arg(&g, fs, pi, last, 0): continue
+    tail_core.report(g, &l, last, g.pk[pi].t.pos[last], "asasalint", "pass []any as any to func " + name + " " + sig)
+
+fn as_text(g: tc.Prog, var src: tail_core.Src, p: pkg.Pkg, pi: Int, fi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let s = p.srcs[fi][t.pos[n]..t.end[n]]
+  var simple = true
+  for i in 0..s.len:
+    let ch = s[i]
+    if not ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '.' or ch >= 128):
+      simple = false
+      break
+  if simple: return s
+  let k = t.k[n]
+  var fk = -1
+  if k == ast.N_SELECTOR: fk = fparse.SELECTOR
+  elif k == ast.N_PAREN: fk = fparse.PAREN
+  elif k == ast.N_CALL: fk = fparse.CALL
+  elif k == ast.N_FUNCLIT: fk = fparse.FUNCLIT
+  elif k == ast.N_INDEX:
+    fk = fparse.INDEXLIST
+    if ast.count(t, t.b[n]) == 1: fk = fparse.INDEX
+  elif k == ast.N_TYPEASSERT: fk = fparse.TYPEASSERT
+  elif k == ast.N_STAR: fk = fparse.STAR
+  if fk < 0: return s
+  let r = tail_core.node_text(&src, p.srcs[fi], fi, fk, t.pos[n], t.end[n])
+  if r == "": return s
+  return r
+
+fn as_empty_iface(g: tc.Prog, pi: Int, n0: Int) -> Bool:
+  var n = n0
+  while n >= 0 and g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  if n < 0 or g.pk[pi].t.k[n] != ast.N_IFACETYPE: return false
+  return ast.count(g.pk[pi].t, g.pk[pi].t.a[n]) == 0
+
+# a type expression []interface{} (or a variadic parameter's ...interface{})
+fn as_slice_type(g: tc.Prog, pi: Int, n0: Int) -> Bool:
+  var n = n0
+  while n >= 0 and g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  if n < 0: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_ARRAYTYPE and g.pk[pi].t.a[n] < 0: return as_empty_iface(g, pi, g.pk[pi].t.b[n])
+  if k == ast.N_ELLIPSIS: return as_empty_iface(g, pi, g.pk[pi].t.a[n])
+  return false
+
+# whether expression n (of package pi) has the type []interface{} as written in the source
+fn as_arg(var g: tc.Prog, fs: Fs, pi: Int, n: Int, depth: Int) -> Bool:
+  if n < 0 or depth > 8: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_PAREN: return as_arg(&g, fs, pi, g.pk[pi].t.a[n], depth + 1)
+  if k == ast.N_COMPOSITE: return as_slice_type(g, pi, g.pk[pi].t.a[n])
+  if k == ast.N_TYPEASSERT: return as_slice_type(g, pi, g.pk[pi].t.b[n])
+  if k == ast.N_CALL:
+    var f = g.pk[pi].t.a[n]
+    while g.pk[pi].t.k[f] == ast.N_PAREN: f = g.pk[pi].t.a[f]
+    let fi = g.pk[pi].t.file[n]
+    let _ = tc.expr(&g, fs, pi, fi, f, 0)
+    if g.pk[pi].emd[f] == tc.M_TYPE: return as_slice_type(g, pi, f)
+    let cf = as_callee(&g, fs, pi, f)
+    if cf.len == 0: return false
+    let dpi = cf[0]
+    let rl = g.pk[dpi].t.c[cf[1]]
+    if rl < 0: return false
+    let rs = ast.items(g.pk[dpi].t, rl)
+    if rs.len != 1 or ast.count(g.pk[dpi].t, g.pk[dpi].t.a[rs[0]]) > 1: return false
+    return as_slice_type(g, dpi, g.pk[dpi].t.b[rs[0]])
+  var o = -1
+  if k == ast.N_IDENT: o = g.pk[pi].use[n]
+  elif k == ast.N_SELECTOR:
+    let fi = g.pk[pi].t.file[n]
+    let _ = tc.expr(&g, fs, pi, fi, n, 0)
+    o = g.pk[pi].sobj.get(n, -1)
+  if o < 0 or g.ok[o] != tc.O_VAR: return false
+  let dpi = g.opkg[o]
+  let d = g.odecl[o]
+  if dpi < 0 or d < 0: return false
+  let dk = g.pk[dpi].t.k[d]
+  if dk == ast.N_FIELD: return as_slice_type(g, dpi, g.pk[dpi].t.b[d])
+  if dk == ast.N_VALUESPEC:
+    if g.pk[dpi].t.b[d] > 0: return as_slice_type(g, dpi, g.pk[dpi].t.b[d])
+    if dpi != pi: return false
+    return as_rhs(&g, fs, pi, g.pk[dpi].t.a[d], g.pk[dpi].t.c[d], g.onode[o], depth)
+  if dk == ast.N_ASSIGN and dpi == pi: return as_rhs(&g, fs, pi, g.pk[pi].t.a[d], g.pk[pi].t.b[d], g.onode[o], depth)
+  return false
+
+fn as_rhs(var g: tc.Prog, fs: Fs, pi: Int, lhs: Int, rhs: Int, id: Int, depth: Int) -> Bool:
+  if rhs < 0: return false
+  let ls = ast.items(g.pk[pi].t, lhs)
+  let rs = ast.items(g.pk[pi].t, rhs)
+  if ls.len != rs.len: return false
+  for i in 0..ls.len:
+    if ls[i] == id: return as_arg(&g, fs, pi, rs[i], depth + 1)
+  return false
+
+# the package and N_FUNCTYPE declaring the function a call's operand denotes ([] when unknown)
+fn as_callee(var g: tc.Prog, fs: Fs, pi: Int, f: Int) -> [Int]:
+  let k = g.pk[pi].t.k[f]
+  if k == ast.N_FUNCLIT: return [pi, g.pk[pi].t.a[f]]
+  var o = -1
+  if k == ast.N_IDENT: o = g.pk[pi].use[f]
+  elif k == ast.N_SELECTOR:
+    let fi = g.pk[pi].t.file[f]
+    let _ = tc.expr(&g, fs, pi, fi, f, 0)
+    o = g.pk[pi].sobj.get(f, -1)
+  if o < 0: return []
+  let dpi = g.opkg[o]
+  let d = g.odecl[o]
+  if dpi < 0 or d < 0: return []
+  let dt = g.pk[dpi].t
+  let dk = dt.k[d]
+  if g.ok[o] == tc.O_FUNC:
+    if dk == ast.N_FUNCDECL: return [dpi, dt.c[d]]
+    if dk == ast.N_FIELD and dt.b[d] >= 0 and dt.k[dt.b[d]] == ast.N_FUNCTYPE: return [dpi, dt.b[d]]
+    return []
+  if g.ok[o] != tc.O_VAR: return []
+  var te = -1
+  if dk == ast.N_FIELD or dk == ast.N_VALUESPEC: te = dt.b[d]
+  if te > 0:
+    while dt.k[te] == ast.N_PAREN: te = dt.a[te]
+    if dt.k[te] == ast.N_FUNCTYPE: return [dpi, te]
+    return []
+  if dpi != pi: return []
+  # x := func(...) {...}
+  var lhs = -1
+  var rhs = -1
+  if dk == ast.N_ASSIGN:
+    lhs = dt.a[d]
+    rhs = dt.b[d]
+  elif dk == ast.N_VALUESPEC:
+    lhs = dt.a[d]
+    rhs = dt.c[d]
+  if rhs < 0: return []
+  let ls = ast.items(dt, lhs)
+  let rs = ast.items(dt, rhs)
+  if ls.len != rs.len: return []
+  for i in 0..ls.len:
+    if ls[i] == g.onode[o] and dt.k[rs[i]] == ast.N_FUNCLIT: return [pi, dt.a[rs[i]]]
+  return []
+
+# types.Signature.String: parameter names from the declaration, types from the type checker (any
+# kept where it was written)
+fn as_sig(var g: tc.Prog, fs: Fs, dpi: Int, fty: Int, ft: Int) -> Str:
+  let ps = tc.tlist(g, g.ta[ft])
+  let rs = tc.tlist(g, g.tb[ft])
+  var s = "func(" + as_tuple(&g, fs, dpi, g.pk[dpi].t.b[fty], ps, true) + ")"
+  if rs.len == 0: return s
+  let rl = g.pk[dpi].t.c[fty]
+  var named = false
+  if rl >= 0:
+    for f in ast.items(g.pk[dpi].t, rl):
+      if ast.count(g.pk[dpi].t, g.pk[dpi].t.a[f]) > 0: named = true
+  if rs.len == 1 and not named:
+    var te = -1
+    if rl >= 0: te = g.pk[dpi].t.b[ast.items(g.pk[dpi].t, rl)[0]]
+    return s + " " + as_type(&g, fs, dpi, te, rs[0])
+  return s + " (" + as_tuple(&g, fs, dpi, rl, rs, false) + ")"
+
+fn as_tuple(var g: tc.Prog, fs: Fs, dpi: Int, fl: Int, ts: [Int], variadic: Bool) -> Str:
+  var parts: [Str] = []
+  var i = 0
+  if fl >= 0:
+    let fields = ast.items(g.pk[dpi].t, fl)
+    for fx in 0..fields.len:
+      let f = fields[fx]
+      let te = g.pk[dpi].t.b[f]
+      var names: [Str] = []
+      for id in ast.items(g.pk[dpi].t, g.pk[dpi].t.a[f]): names.push(tail_core.nm(g.pk[dpi].t, id))
+      if names.len == 0: names.push("")
+      for nm in names:
+        if i >= ts.len: break
+        var ty = ""
+        if variadic and i == ts.len - 1 and te >= 0 and g.pk[dpi].t.k[te] == ast.N_ELLIPSIS:
+          let st = ts[i]
+          var el = 0
+          if st > 0 and g.tk[st] == tc.TY_SLICE: el = g.ta[st]
+          ty = "..." + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], el)
+        else: ty = as_type(&g, fs, dpi, te, ts[i])
+        if nm != "": parts.push(nm + " " + ty)
+        else: parts.push(ty)
+        i += 1
+  while i < ts.len:
+    parts.push(tc.type_str(&g, fs, ts[i], ""))
+    i += 1
+  return ", ".join(parts)
+
+fn as_type(var g: tc.Prog, fs: Fs, dpi: Int, te0: Int, ty: Int) -> Str:
+  var te = te0
+  while te >= 0 and g.pk[dpi].t.k[te] == ast.N_PAREN: te = g.pk[dpi].t.a[te]
+  if te < 0 or ty <= 0: return tc.type_str(&g, fs, ty, "")
+  let k = g.pk[dpi].t.k[te]
+  let tk = g.tk[ty]
+  if k == ast.N_IDENT and tail_core.nm(g.pk[dpi].t, te) == "any" and ty == g.any_t: return "any"
+  if k == ast.N_ARRAYTYPE and g.pk[dpi].t.a[te] < 0 and tk == tc.TY_SLICE: return "[]" + as_type(&g, fs, dpi, g.pk[dpi].t.b[te], g.ta[ty])
+  if k == ast.N_STAR and tk == tc.TY_PTR: return "*" + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], g.ta[ty])
+  if k == ast.N_MAPTYPE and tk == tc.TY_MAP: return "map[" + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], g.ta[ty]) + "]" + as_type(&g, fs, dpi, g.pk[dpi].t.b[te], g.tb[ty])
+  return tc.type_str(&g, fs, ty, "")
+
+# ---- bidichk (breml/bidichk)
+
+fn bidichk(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let keys = ["left-to-right-embedding", "right-to-left-embedding", "pop-directional-formatting", "left-to-right-override", "right-to-left-override", "left-to-right-isolate", "right-to-left-isolate", "first-strong-isolate", "pop-directional-isolate"]
+  let runes = [0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+  var on: [Bool] = []
+  var any_set = false
+  for k in keys:
+    let b = tail_core.sbool(c, "bidichk", k, false)
+    on.push(b)
+    if b: any_set = true
+  var pats: [Str] = []
+  var names: [Str] = []
+  for i in 0..keys.len:
+    if any_set and not on[i]: continue
+    pats.push(chr(runes[i]))
+    names.push(keys[i].upper())
+  for fi in 0..p.roots.len:
+    let src = p.srcs[fi]
+    for i in 0..pats.len:
+      var st = src.find(pats[i])
+      while st >= 0:
+        tail_core.report(g, &l, p.roots[fi], st, "bidichk", "found dangerous unicode character sequence " + names[i])
+        st = src.find(pats[i], st + pats[i].len)
+
+# ---- canonicalheader (golangci/canonicalheader)
+# The analyzer takes "the" net/http Header object from the first matching entry of
+# TypesInfo.Uses, a map: when the package also uses a method named Header (w.Header()), which
+# object comes first is random and with the method nothing is reported. Here the type (or a field)
+# is taken whenever the package uses one.
+
+fn ch_header_obj(var g: tc.Prog, o: Int) -> Int:
+  # 1: the type or a field named Header of net/http, 2: a method, 0: neither
+  if o < 0 or g.oname[o] != "Header": return 0
+  let opi = g.opkg[o]
+  if opi < 0 or g.pk[opi].path != "net/http": return 0
+  if g.ok[o] == tc.O_FUNC: return 2
+  if g.ok[o] == tc.O_TYPE or g.ok[o] == tc.O_VAR: return 1
+  return 0
+
+# whether method object o is declared with receiver net/http.Header
+fn ch_header_method(g: tc.Prog, o: Int) -> Bool:
+  if o < 0 or g.ok[o] != tc.O_FUNC: return false
+  let opi = g.opkg[o]
+  let d = g.odecl[o]
+  if opi < 0 or d < 0 or g.pk[opi].path != "net/http": return false
+  if g.pk[opi].t.k[d] != ast.N_FUNCDECL or g.pk[opi].t.a[d] < 0: return false
+  let rs = ast.items(g.pk[opi].t, g.pk[opi].t.a[d])
+  if rs.len != 1: return false
+  let rt = g.pk[opi].t.b[rs[0]]
+  return g.pk[opi].t.k[rt] == ast.N_IDENT and tail_core.nm(g.pk[opi].t, rt) == "Header"
+
+fn ch_is_header(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  return ch_header_obj(&g, g.ta[t]) == 1 and g.ok[g.ta[t]] == tc.O_TYPE
+
+fn canonicalheader(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var calls: [Int] = []
+  var found = false
+  var stack: [Int] = []
+  for root in p.roots:
+    stack.push(root)
+    while stack.len > 0:
+      let x = stack.pop()
+      let k = g.pk[pi].t.k[x]
+      if k == ast.N_CALL: calls.push(x)
+      elif not found and k == ast.N_SELECTOR and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[x]) == "Header":
+        let fi = g.pk[pi].t.file[x]
+        let _ = tc.expr(&g, fs, pi, fi, x, 0)
+        var o = g.pk[pi].sobj.get(x, -1)
+        if o < 0: o = g.pk[pi].use[g.pk[pi].t.b[x]]
+        if ch_header_obj(&g, o) == 1: found = true
+      elif not found and k == ast.N_IDENT and tail_core.nm(g.pk[pi].t, x) == "Header":
+        let o = g.pk[pi].use[x]
+        if o >= 0 and g.onode[o] != x and ch_header_obj(&g, o) == 1: found = true
+      vet.push_kids(g.pk[pi].t, x, &stack)
+  if not found: return
+  # exclusions: canonical form -> the wanted spelling
+  var ex: {Str: Str} = {}
+  if tail_core.sbool(c, "canonicalheader", "use-default-exclusions", true):
+    let pairs = "A-IM Accept-CH ALPN AMP-Cache-Transform C-PEP C-PEP-Info Cal-Managed-ID CalDAV-Timezones CDN-Cache-Control CDN-Loop Content-ID Content-MD5 DASL DAV Differential-ID DNT DPoP DPoP-Nonce EDIINT-Features ETag Expect-CT GetProfile HTTP2-Settings IM Include-Referred-Token-Binding-ID Last-Event-ID MIME-Version NEL OData-EntityId OData-Isolation OData-MaxVersion OData-Version Optional-WWW-Authenticate OSCORE OSLC-Core-Version P3P PEP PEP-Info PICS-Label ProfileObject Repeatability-Client-ID Repeatability-Request-ID Sec-GPC Sec-WebSocket-Accept Sec-WebSocket-Extensions Sec-WebSocket-Key Sec-WebSocket-Protocol Sec-WebSocket-Version SetProfile SLUG SoapAction Status-URI TCN TE TTL URI WWW-Authenticate X-Correlation-ID X-DNS-Prefetch-Control X-Real-IP X-Request-ID X-UA-Compatible X-WebKit-CSP X-XSS X-XSS-Protection".split(" ")
+    for w in pairs: ex[sc_g1.canonical_key(w)] = w
+  for e0 in tail_core.sstrs(c, "canonicalheader", "exclusions"):
+    for part in e0.split(","):
+      let e = part.strip()
+      if e != "": ex[sc_g1.canonical_key(e)] = e
+  var res: [resolve.Res] = []
+  var have_res: [Bool] = []
+  for fi in 0..p.roots.len:
+    res.push(resolve.new_res(0))
+    have_res.push(false)
+  for n in calls:
+    let fun = g.pk[pi].t.a[n]
+    let fi = g.pk[pi].t.file[n]
+    let fk = g.pk[pi].t.k[fun]
+    var mname = ""
+    if fk == ast.N_SELECTOR:
+      let _ = tc.expr(&g, fs, pi, fi, fun, 0)
+      let o = g.pk[pi].sobj.get(fun, -1)
+      if not ch_header_method(g, o): continue
+      mname = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[fun])
+    elif fk == ast.N_IDENT:
+      let o = g.pk[pi].use[fun]
+      if o < 0 or g.ok[o] != tc.O_VAR: continue
+      if not have_res[fi]:
+        var r = resolve.new_res(g.pk[pi].t.k.len)
+        resolve.resolve_file(g.pk[pi].t, &r, p.roots[fi])
+        res[fi] = r
+        have_res[fi] = true
+      let did = res[fi].obj[fun]
+      if did < 0: continue
+      let d = res[fi].decl[did]
+      if d < 0 or g.pk[pi].t.k[d] != ast.N_ASSIGN: continue
+      let lhs = ast.items(g.pk[pi].t, g.pk[pi].t.a[d])
+      let rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[d])
+      let want = tail_core.nm(g.pk[pi].t, fun)
+      var ix = -1
+      for i in 0..lhs.len:
+        if g.pk[pi].t.k[lhs[i]] == ast.N_IDENT and tail_core.nm(g.pk[pi].t, lhs[i]) == want: ix = i
+      if ix < 0 or rhs.len <= ix: continue
+      let sel = rhs[ix]
+      if g.pk[pi].t.k[sel] != ast.N_SELECTOR: continue
+      let xid = g.pk[pi].t.a[sel]
+      if g.pk[pi].t.k[xid] != ast.N_IDENT: continue
+      mname = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[sel])
+      let xo = g.pk[pi].use[xid]
+      if xo < 0 or g.ok[xo] != tc.O_VAR: continue
+      let xt = tc.obj_type(&g, fs, xo)
+      if not ch_is_header(&g, fs, xt): continue
+    else: continue
+    if mname != "Get" and mname != "Set" and mname != "Add" and mname != "Del" and mname != "Values": continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len == 0: continue
+    var a = args[0]
+    var stop = false
+    while g.pk[pi].t.k[a] == ast.N_CALL:
+      let cargs = ast.items(g.pk[pi].t, g.pk[pi].t.b[a])
+      if cargs.len == 0:
+        stop = true
+        break
+      let cf = g.pk[pi].t.a[a]
+      if g.pk[pi].t.k[cf] != ast.N_IDENT: break
+      let o = g.pk[pi].use[cf]
+      if o < 0: break
+      if g.ok[o] == tc.O_FUNC:
+        stop = true
+        break
+      if g.ok[o] == tc.O_VAR:
+        let ot = tc.obj_type(&g, fs, o)
+        if ot > 0 and g.tk[ot] == tc.TY_FUNC:
+          stop = true
+          break
+      a = cargs[0]
+    if stop: continue
+    let ak = g.pk[pi].t.k[a]
+    var val = ""
+    var lit = false
+    if ak == ast.N_BASICLIT:
+      if g.pk[pi].t.f[a] != T_STRING: continue
+      let raw = g.pk[pi].t.names[g.pk[pi].t.s[a]] + ""
+      if raw.len < 2: continue
+      val = tc.unquote(raw)
+      if not val.is_utf8(): continue
+      lit = true
+    elif ak == ast.N_IDENT:
+      let o = g.pk[pi].use[a]
+      if o < 0 or g.ok[o] != tc.O_CONST: continue
+      let cv = tc.obj_const(&g, fs, o)
+      if cv.k != 2: continue
+      val = cv.s + ""
+    else: continue
+    var canon = sc_g1.canonical_key(val)
+    if canon in ex: canon = ex[canon] + ""
+    if canon == val: continue
+    let msg = "use " + sc_g1.go_quote(canon) + " instead of " + sc_g1.go_quote(val)
+    let pos = g.pk[pi].t.pos[a]
+    if lit:
+      let raw = g.pk[pi].t.names[g.pk[pi].t.s[a]] + ""
+      let q = raw[0..1]
+      let fix = pkg.text_fix(pos, g.pk[pi].t.end[a], q + canon + q, "should be replaced " + sc_g1.go_quote(val) + " with " + sc_g1.go_quote(canon))
+      tail_core.report_fix(&l, fi, pos, "canonicalheader", msg, fix)
+    else:
+      tail_core.report(g, &l, a, pos, "canonicalheader", msg)
+
+
+# ---- durationcheck (charithe/durationcheck v0.0.11)
+# Types are compared by their String(): with aliases kept, a value whose type is written as an alias
+# of time.Duration isn't a Duration to it; tc resolves aliases, so those are reported here.
+
+fn durationcheck(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  var has_time = false
+  for root in p.roots:
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[root]):
+      let pn = g.pk[pi].t.b[im]
+      if pn > 0 and tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[pn]] + "") == "time": has_time = true
+  if not has_time: return
+  var nodes: [Int] = []
+  var stack: [Int] = []
+  for root in p.roots:
+    stack.push(root)
+    while stack.len > 0:
+      let x = stack.pop()
+      let k = g.pk[pi].t.k[x]
+      if (k == ast.N_BINARY and g.pk[pi].t.f[x] == T_MUL) or (k == ast.N_ASSIGN and g.pk[pi].t.f[x] == T_MUL_ASSIGN): nodes.push(x)
+      vet.push_kids(g.pk[pi].t, x, &stack)
+  var src = tail_core.new_src()
+  for n in nodes:
+    let fi = g.pk[pi].t.file[n]
+    var xe = g.pk[pi].t.a[n]
+    var ye = g.pk[pi].t.b[n]
+    let asg = g.pk[pi].t.k[n] == ast.N_ASSIGN
+    if asg:
+      let ls = ast.items(g.pk[pi].t, xe)
+      let rs = ast.items(g.pk[pi].t, ye)
+      if ls.len != 1 or rs.len != 1: continue
+      xe = ls[0]
+      ye = rs[0]
+    let xt = tc.expr(&g, fs, pi, fi, xe, 0)
+    let yt = tc.expr(&g, fs, pi, fi, ye, 0)
+    if not dc_dur(&g, fs, xt) or not dc_dur(&g, fs, yt): continue
+    if dc_alias_expr(&g, fs, pi, xe) or dc_alias_expr(&g, fs, pi, ye): continue
+    if dc_ok_top(&g, fs, pi, xe) or dc_ok_top(&g, fs, pi, ye): continue
+    var text = ""
+    let t = g.pk[pi].t
+    if asg:
+      let xs = tail_core.node_text_flat(&src, p.srcs[fi], fi, dc_fk(t, xe), t.pos[xe], t.end[xe], 0, 2)
+      let ys = tail_core.node_text_flat(&src, p.srcs[fi], fi, dc_fk(t, ye), t.pos[ye], t.end[ye], 1, 2)
+      text = xs + " *= " + ys
+    else: text = tail_core.node_text_flat(&src, p.srcs[fi], fi, fparse.BINARY, t.pos[n], t.end[n], -1, 0)
+    tail_core.report(g, &l, n, g.pk[pi].t.pos[xe], "durationcheck", "Multiplication of durations: `" + text + "`")
+
+fn dc_fk(t: ast.Ast, n: Int) -> Int:
+  let k = t.k[n]
+  if k == ast.N_IDENT: return fparse.IDENT
+  if k == ast.N_BASICLIT: return fparse.BASIC
+  if k == ast.N_SELECTOR: return fparse.SELECTOR
+  if k == ast.N_PAREN: return fparse.PAREN
+  if k == ast.N_CALL: return fparse.CALL
+  if k == ast.N_STAR: return fparse.STAR
+  if k == ast.N_UNARY: return fparse.UNARY
+  if k == ast.N_BINARY: return fparse.BINARY
+  if k == ast.N_COMPOSITE: return fparse.COMPOSITE
+  if k == ast.N_FUNCLIT: return fparse.FUNCLIT
+  if k == ast.N_TYPEASSERT: return fparse.TYPEASSERT
+  if k == ast.N_SLICE: return fparse.SLICE
+  if k == ast.N_INDEX:
+    if ast.count(t, t.b[n]) == 1: return fparse.INDEX
+    return fparse.INDEXLIST
+  return -1
+
+fn dc_dur(var g: tc.Prog, fs: Fs, t0: Int) -> Bool:
+  var t = t0
+  if t <= 0: return false
+  if g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  return tc.type_str(&g, fs, t, "") == "time.Duration"
+
+# not isUnacceptableExpr
+fn dc_ok_top(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_BASICLIT: return true
+  if k == ast.N_CALL: return dc_cast(&g, fs, pi, n)
+  if k == ast.N_IDENT or k == ast.N_BINARY or k == ast.N_UNARY or k == ast.N_SELECTOR or k == ast.N_STAR or k == ast.N_PAREN: return dc_ok(&g, fs, pi, n)
+  if k == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == 1: return dc_ok(&g, fs, pi, n)
+  return false
+
+fn dc_cast(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+  if args.len != 1 or not dc_ok(&g, fs, pi, args[0]): return false
+  let f = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return false
+  let x = g.pk[pi].t.a[f]
+  if g.pk[pi].t.k[x] != ast.N_IDENT or tail_core.nm(g.pk[pi].t, x) != "time": return false
+  return tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Duration"
+
+# isAcceptableNestedExpr
+fn dc_ok(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let k = g.pk[pi].t.k[n]
+  let fi = g.pk[pi].t.file[n]
+  if k == ast.N_BASICLIT: return true
+  if k == ast.N_BINARY: return dc_ok(&g, fs, pi, g.pk[pi].t.a[n]) and dc_ok(&g, fs, pi, g.pk[pi].t.b[n])
+  if k == ast.N_UNARY or k == ast.N_STAR or k == ast.N_PAREN: return dc_ok(&g, fs, pi, g.pk[pi].t.a[n])
+  if k == ast.N_IDENT:
+    if dc_alias_obj(&g, fs, g.pk[pi].use[n]): return true
+    return dc_ok_ident(&g, fs, g.pk[pi].use[n])
+  if k == ast.N_CALL:
+    if dc_cast(&g, fs, pi, n): return true
+    let t = tc.expr(&g, fs, pi, fi, n, 0)
+    return not dc_dur(&g, fs, t)
+  if k == ast.N_SELECTOR:
+    if not dc_ok(&g, fs, pi, g.pk[pi].t.a[n]): return false
+    let _ = tc.expr(&g, fs, pi, fi, n, 0)
+    var o = g.pk[pi].sobj.get(n, -1)
+    if o < 0: o = g.pk[pi].use[g.pk[pi].t.b[n]]
+    if dc_alias_obj(&g, fs, o): return true
+    return dc_ok_ident(&g, fs, o)
+  if k == ast.N_INDEX and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) == 1:
+    let t = tc.expr(&g, fs, pi, fi, n, 0)
+    return not dc_dur(&g, fs, t)
+  return false
+
+fn dc_ok_ident(var g: tc.Prog, fs: Fs, o: Int) -> Bool:
+  if o < 0 or g.ok[o] == tc.O_PKGNAME: return true
+  let t = tc.obj_type(&g, fs, o)
+  return not dc_dur(&g, fs, t)
+
+# an identifier or a field selector whose variable was declared with an alias of time.Duration (its
+# go/types type is then the Alias, whose String() isn't "time.Duration")
+fn dc_alias_expr(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_IDENT: return dc_alias_obj(&g, fs, g.pk[pi].use[n])
+  if k == ast.N_PAREN or k == ast.N_UNARY: return dc_alias_expr(&g, fs, pi, g.pk[pi].t.a[n])
+  if k == ast.N_BINARY:
+    # the result has the left operand's type, or the right's when the left is untyped
+    let l = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[l] == ast.N_BASICLIT: return dc_alias_expr(&g, fs, pi, g.pk[pi].t.b[n])
+    return dc_alias_expr(&g, fs, pi, l)
+  if k == ast.N_SELECTOR:
+    var o = g.pk[pi].sobj.get(n, -1)
+    if o < 0: o = g.pk[pi].use[g.pk[pi].t.b[n]]
+    return dc_alias_obj(&g, fs, o)
+  return false
+
+fn dc_alias_obj(var g: tc.Prog, fs: Fs, o: Int) -> Bool:
+  if o < 0 or (g.ok[o] != tc.O_VAR and g.ok[o] != tc.O_CONST): return false
+  let dpi = g.opkg[o]
+  let d = g.odecl[o]
+  if dpi < 0 or d < 0 or not g.pk[dpi].target: return false
+  let dk = g.pk[dpi].t.k[d]
+  if dk != ast.N_FIELD and dk != ast.N_VALUESPEC: return false
+  var te = g.pk[dpi].t.b[d]
+  if te <= 0: return false
+  var to = -1
+  if g.pk[dpi].t.k[te] == ast.N_IDENT: to = g.pk[dpi].use[te]
+  elif g.pk[dpi].t.k[te] == ast.N_SELECTOR: to = g.pk[dpi].use[g.pk[dpi].t.b[te]]
+  if to < 0 or g.ok[to] != tc.O_TYPE: return false
+  let tpi = g.opkg[to]
+  let td = g.odecl[to]
+  if tpi < 0 or td < 0 or g.pk[tpi].t.k[td] != ast.N_TYPESPEC: return false
+  return g.pk[tpi].t.f[td] == 1

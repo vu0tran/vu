@@ -1,0 +1,976 @@
+# A model of Go's regexp/syntax: Parse (Perl flags) into its tree and Regexp.String() back, for what
+# linters read from a pattern's tree (forbidigo's "(# comment)" messages). The parser follows Go's
+# simplifications: adjacent literals merged, single-rune classes made literals, alternations factored
+# (common literal prefixes, common leading single-character pieces, runs of single characters merged
+# into a class). Not modeled: Unicode classes (\pL) are kept as written, and case folding beyond
+# ASCII (plus k/K/U+212A and s/S/U+017F).
+
+import sc_g1
+
+# Go's Op numbers (the writer compares them)
+const NOMATCH = 1
+const EMPTY = 2
+const LIT = 3
+const CLASS = 4
+const ANYNL = 5
+const ANY = 6
+const BOL = 7
+const EOL = 8
+const BOT = 9
+const EOT = 10
+const WB = 11
+const NWB = 12
+const CAP = 13
+const STAR = 14
+const PLUS = 15
+const QUEST = 16
+const REP = 17
+const CAT = 18
+const ALT = 19
+
+const MAXR = 1114111
+
+# parser flags
+const PF_I = 1
+const PF_M = 2
+const PF_S = 4
+const PF_U = 8
+
+type T:
+  op: [Int]
+  runes: [[Int]]
+  fold: [Bool]
+  wd: [Bool]        # EOT written as $
+  ng: [Bool]        # non-greedy
+  mn: [Int]
+  mx: [Int]
+  name: [Str]
+  raw: [Str]        # a class kept as written (\pL)
+  subs: [[Int]]
+
+type P:
+  cs: [Int]
+  i: Int
+  flags: Int
+
+fn node(var t: T, op: Int) -> Int:
+  t.op.push(op)
+  t.runes.push([])
+  t.fold.push(false)
+  t.wd.push(false)
+  t.ng.push(false)
+  t.mn.push(0)
+  t.mx.push(0)
+  t.name.push("")
+  t.raw.push("")
+  t.subs.push([])
+  return t.op.len - 1
+
+fn new_t() -> T:
+  return T([], [], [], [], [], [], [], [], [], [])
+
+# forbidigo's extractComment over the pattern's parsed tree
+fn comment(pat: Str) -> Str:
+  var t = new_t()
+  var p = P(pat.codes(), 0, 0)
+  let root = parse_alt(&t, &p)
+  return find_comment(&t, root)
+
+fn find_comment(var t: T, n: Int) -> Str:
+  let subs = copy_ints(t.subs[n])
+  for s in subs:
+    let str = rstring(&t, s)
+    if str.startswith("#"): return str[1..].strip()
+    if t.subs[s].len > 0:
+      let c = find_comment(&t, s)
+      if c != "": return c
+  return ""
+
+fn copy_ints(xs: [Int]) -> [Int]:
+  var o: [Int] = []
+  for x in xs: o.push(x)
+  return o
+
+# ---- parsing
+
+fn peek(p: P, k: Int) -> Int:
+  if p.i + k < p.cs.len: return p.cs[p.i + k]
+  return -1
+
+fn parse_alt(var t: T, var p: P) -> Int:
+  var alts: [Int] = []
+  alts.push(parse_cat(&t, &p))
+  while peek(p, 0) == 124:
+    p.i += 1
+    let a = parse_cat(&t, &p)
+    # (swapVerticalBar: single characters on both sides merge into one class at once)
+    let last = alts[alts.len - 1]
+    if is_char(t, a) and is_char(t, last):
+      if t.op[a] > t.op[last]:
+        merge_char(&t, a, last)
+        alts[alts.len - 1] = a
+      else: merge_char(&t, last, a)
+      continue
+    alts.push(a)
+  if alts.len == 1:
+    clean_alt(&t, alts[0])
+    return push_norm(&t, alts[0], p.flags)
+  for a in alts: clean_alt(&t, a)
+  let ca = collapse_alt(&t, alts)
+  return push_norm(&t, ca, p.flags)
+
+fn parse_cat(var t: T, var p: P) -> Int:
+  var items: [Int] = []
+  while p.i < p.cs.len:
+    let c = p.cs[p.i]
+    if c == 124 or c == 41: break
+    let a = atom(&t, &p)
+    if a < 0: continue
+    var n = push_norm(&t, a, p.flags)
+    # a repetition applies to this piece alone
+    var repeated = false
+    while true:
+      let r = peek(p, 0)
+      var op = 0
+      var mn = 0
+      var mx = 0
+      if r == 42: op = STAR
+      elif r == 43: op = PLUS
+      elif r == 63: op = QUEST
+      elif r == 123:
+        let save = p.i
+        p.i += 1
+        if rep_bounds(&p, &mn, &mx): op = REP
+        else: p.i = save
+      if op == 0: break
+      if op != REP: p.i += 1
+      var ng = false
+      if peek(p, 0) == 63:
+        p.i += 1
+        ng = true
+      if (p.flags & PF_U) != 0: ng = not ng
+      let rn = node(&t, op)
+      t.subs[rn] = [n]
+      t.mn[rn] = mn
+      t.mx[rn] = mx
+      t.ng[rn] = ng
+      n = rn
+      repeated = true
+    if not repeated and items.len > 0:
+      let last = items[items.len - 1]
+      if t.op[n] == LIT and t.op[last] == LIT and t.fold[n] == t.fold[last]:
+        for r in copy_ints(t.runes[n]): t.runes[last].push(r)
+        continue
+    if t.op[n] == CAT:
+      for s in t.subs[n]: items.push(s)
+    else: items.push(n)
+  if items.len == 0: return node(&t, EMPTY)
+  if items.len == 1: return items[0]
+  let n = node(&t, CAT)
+  t.subs[n] = items
+  return n
+
+# {n}, {n,}, {n,m} after the brace; false (and nothing read) when it isn't one
+fn rep_bounds(var p: P, var mn: Int, var mx: Int) -> Bool:
+  var v = read_num(&p)
+  if v < 0: return false
+  mn = v
+  if peek(p, 0) == 44:
+    p.i += 1
+    if peek(p, 0) == 125: mx = -1
+    else:
+      let w = read_num(&p)
+      if w < 0: return false
+      mx = w
+  else: mx = mn
+  if peek(p, 0) != 125: return false
+  p.i += 1
+  return true
+
+fn read_num(var p: P) -> Int:
+  var v = -1
+  while peek(p, 0) >= 48 and peek(p, 0) <= 57:
+    if v < 0: v = 0
+    v = v * 10 + peek(p, 0) - 48
+    p.i += 1
+  return v
+
+fn lit(var t: T, r0: Int, flags: Int) -> Int:
+  let n = node(&t, LIT)
+  var r = r0
+  let f = (flags & PF_I) != 0
+  if f: r = min_fold(r)
+  t.runes[n] = [r]
+  t.fold[n] = f
+  return n
+
+fn min_fold(r: Int) -> Int:
+  if r >= 97 and r <= 122: return r - 32
+  if r == 0x212A: return 75
+  if r == 0x17F: return 83
+  if r < 128: return r
+  let u = chr(r).upper()
+  let l = chr(r).lower()
+  let uc = u.codes()
+  let lc = l.codes()
+  if uc.len == 1 and lc.len == 1:
+    if uc[0] < r and uc[0] <= lc[0]: return uc[0]
+    if lc[0] < r: return lc[0]
+  return r
+
+# an atom; -1 for a flag group "(?i)" (no atom)
+fn atom(var t: T, var p: P) -> Int:
+  let c = p.cs[p.i]
+  if c == 40:
+    p.i += 1
+    var name = ""
+    var capture = true
+    let saved = p.flags
+    if peek(p, 0) == 63:
+      p.i += 1
+      if peek(p, 0) == 80 or peek(p, 0) == 60:
+        if peek(p, 0) == 80: p.i += 1
+        p.i += 1
+        while p.i < p.cs.len and p.cs[p.i] != 62:
+          name += chr(p.cs[p.i])
+          p.i += 1
+        p.i += 1
+      else:
+        var neg = false
+        var f = p.flags
+        while p.i < p.cs.len and p.cs[p.i] != 58 and p.cs[p.i] != 41:
+          let fc = p.cs[p.i]
+          var bit = 0
+          if fc == 105: bit = PF_I
+          elif fc == 109: bit = PF_M
+          elif fc == 115: bit = PF_S
+          elif fc == 85: bit = PF_U
+          elif fc == 45: neg = true
+          if bit != 0:
+            if neg: f = f & (15 - bit)
+            else: f = f | bit
+          p.i += 1
+        if peek(p, 0) == 41:
+          p.i += 1
+          p.flags = f
+          return -1
+        p.i += 1
+        p.flags = f
+        capture = false
+    let inner = parse_alt(&t, &p)
+    if peek(p, 0) == 41: p.i += 1
+    p.flags = saved
+    if not capture: return inner
+    let n = node(&t, CAP)
+    t.subs[n] = [inner]
+    t.name[n] = name
+    return n
+  if c == 91: return parse_class(&t, &p)
+  p.i += 1
+  if c == 46:
+    if (p.flags & PF_S) != 0: return node(&t, ANY)
+    return node(&t, ANYNL)
+  if c == 94:
+    if (p.flags & PF_M) != 0: return node(&t, BOL)
+    return node(&t, BOT)
+  if c == 36:
+    if (p.flags & PF_M) != 0: return node(&t, EOL)
+    let n = node(&t, EOT)
+    t.wd[n] = true
+    return n
+  if c == 92 and p.i < p.cs.len:
+    let e = p.cs[p.i]
+    if e == 65:
+      p.i += 1
+      return node(&t, BOT)
+    if e == 122:
+      p.i += 1
+      return node(&t, EOT)
+    if e == 98:
+      p.i += 1
+      return node(&t, WB)
+    if e == 66:
+      p.i += 1
+      return node(&t, NWB)
+    if e == 81:
+      # \Q...\E: literal text
+      p.i += 1
+      var first = -1
+      while p.i < p.cs.len:
+        if p.cs[p.i] == 92 and peek(p, 1) == 69:
+          p.i += 2
+          break
+        let l = lit(&t, p.cs[p.i], p.flags)
+        p.i += 1
+        if first < 0: first = l
+        else:
+          for r in copy_ints(t.runes[l]): t.runes[first].push(r)
+      if first < 0: return -1
+      return first
+    var rs: [Int] = []
+    var raw = ""
+    if class_escape(&p, &rs, &raw):
+      let n = node(&t, CLASS)
+      if raw != "":
+        t.raw[n] = raw
+        return n
+      var r2 = rs
+      if (p.flags & PF_I) != 0: r2 = add_folds(r2)
+      t.runes[n] = clean(r2)
+      return n
+    return lit(&t, escape_rune(&p), p.flags)
+  return lit(&t, c, p.flags)
+
+# \d \D \s \S \w \W \pX \p{..} \PX: true with the ranges (or the raw text of a Unicode class)
+fn class_escape(var p: P, var rs: [Int], var raw: Str) -> Bool:
+  let e = p.cs[p.i]
+  var base: [Int] = []
+  if e == 100 or e == 68: base = [48, 57]
+  elif e == 115 or e == 83: base = [9, 10, 12, 13, 32, 32]
+  elif e == 119 or e == 87: base = [48, 57, 65, 90, 95, 95, 97, 122]
+  elif e == 112 or e == 80:
+    let st = p.i - 1
+    p.i += 1
+    if peek(p, 0) == 123:
+      while p.i < p.cs.len and p.cs[p.i] != 125: p.i += 1
+    p.i += 1
+    for j in st..p.i:
+      if j < p.cs.len: raw += chr(p.cs[j])
+    return true
+  else: return false
+  p.i += 1
+  if e == 68 or e == 83 or e == 87: rs = negate(clean(base))
+  else: rs = base
+  return true
+
+# the rune of an escape (after the backslash)
+fn escape_rune(var p: P) -> Int:
+  let e = p.cs[p.i]
+  p.i += 1
+  if e == 97: return 7
+  if e == 102: return 12
+  if e == 116: return 9
+  if e == 110: return 10
+  if e == 114: return 13
+  if e == 118: return 11
+  if e >= 48 and e <= 55:
+    var v = e - 48
+    var k = 0
+    while k < 2 and peek(p, 0) >= 48 and peek(p, 0) <= 55:
+      v = v * 8 + peek(p, 0) - 48
+      p.i += 1
+      k += 1
+    return v
+  if e == 120:
+    var v = 0
+    if peek(p, 0) == 123:
+      p.i += 1
+      while p.i < p.cs.len and p.cs[p.i] != 125:
+        v = v * 16 + hexv(p.cs[p.i])
+        p.i += 1
+      p.i += 1
+      return v
+    for k in 0..2:
+      v = v * 16 + hexv(peek(p, 0))
+      p.i += 1
+    return v
+  return e
+
+fn hexv(c: Int) -> Int:
+  if c >= 48 and c <= 57: return c - 48
+  if c >= 97 and c <= 102: return c - 87
+  if c >= 65 and c <= 70: return c - 55
+  return 0
+
+fn posix(name: Str) -> [Int]:
+  if name == "alnum": return [48, 57, 65, 90, 97, 122]
+  if name == "alpha": return [65, 90, 97, 122]
+  if name == "ascii": return [0, 127]
+  if name == "blank": return [9, 9, 32, 32]
+  if name == "cntrl": return [0, 31, 127, 127]
+  if name == "digit": return [48, 57]
+  if name == "graph": return [33, 126]
+  if name == "lower": return [97, 122]
+  if name == "print": return [32, 126]
+  if name == "punct": return [33, 47, 58, 64, 91, 96, 123, 126]
+  if name == "space": return [9, 13, 32, 32]
+  if name == "upper": return [65, 90]
+  if name == "word": return [48, 57, 65, 90, 95, 95, 97, 122]
+  if name == "xdigit": return [48, 57, 65, 70, 97, 102]
+  return []
+
+fn parse_class(var t: T, var p: P) -> Int:
+  p.i += 1
+  var neg = false
+  if peek(p, 0) == 94:
+    neg = true
+    p.i += 1
+  var rs: [Int] = []
+  var first = true
+  var raw = ""
+  while p.i < p.cs.len and (p.cs[p.i] != 93 or first):
+    first = false
+    let c = p.cs[p.i]
+    if c == 91 and peek(p, 1) == 58:
+      # [:name:] or [:^name:]
+      var j = p.i + 2
+      var nneg = false
+      if j < p.cs.len and p.cs[j] == 94:
+        nneg = true
+        j += 1
+      var name = ""
+      while j < p.cs.len and p.cs[j] != 58:
+        name += chr(p.cs[j])
+        j += 1
+      p.i = j + 2
+      var cr = posix(name)
+      if nneg: cr = negate(clean(cr))
+      for r in cr: rs.push(r)
+      continue
+    var lo = c
+    if c == 92:
+      p.i += 1
+      var crs: [Int] = []
+      var craw = ""
+      if class_escape(&p, &crs, &craw):
+        if craw != "": raw += craw
+        for r in crs: rs.push(r)
+        continue
+      lo = escape_rune(&p)
+    else: p.i += 1
+    var hi = lo
+    if peek(p, 0) == 45 and peek(p, 1) != 93 and peek(p, 1) >= 0:
+      p.i += 1
+      let h = p.cs[p.i]
+      if h == 92:
+        p.i += 1
+        hi = escape_rune(&p)
+      else:
+        hi = h
+        p.i += 1
+    rs.push(lo)
+    rs.push(hi)
+  p.i += 1
+  let n = node(&t, CLASS)
+  if raw != "":
+    t.raw[n] = "[" + ("^" if neg else "") + raw + "]"
+    return n
+  var r2 = rs
+  if (p.flags & PF_I) != 0: r2 = add_folds(r2)
+  var cl = clean(r2)
+  if neg: cl = negate(cl)
+  t.runes[n] = cl
+  return n
+
+# Go's push: a one-rune class is a literal; [Aa] a case-folded literal
+fn push_norm(var t: T, n: Int, flags: Int) -> Int:
+  if t.op[n] != CLASS or t.raw[n] != "": return n
+  let rs = copy_ints(t.runes[n])
+  if rs.len == 2 and rs[0] == rs[1]:
+    t.op[n] = LIT
+    t.runes[n] = [rs[0]]
+    t.fold[n] = false
+    return n
+  if rs.len == 4 and rs[0] == rs[1] and rs[2] == rs[3] and rs[0] >= 65 and rs[0] <= 90 and rs[2] == rs[0] + 32 and rs[0] != 75 and rs[0] != 83:
+    t.op[n] = LIT
+    t.runes[n] = [rs[0]]
+    t.fold[n] = true
+    return n
+  return n
+
+# ---- classes: sorted [lo, hi] pairs
+
+fn clean(rs: [Int]) -> [Int]:
+  var pairs: [Int] = []
+  var i = 0
+  while i + 1 < rs.len:
+    var lo = rs[i]
+    var hi = rs[i + 1]
+    if lo > hi:
+      let x = lo
+      lo = hi
+      hi = x
+    pairs.push(lo * 2097152 + hi)
+    i += 2
+  pairs.sort()
+  var o: [Int] = []
+  for k in pairs:
+    let lo = k / 2097152
+    let hi = k % 2097152
+    if o.len > 0 and lo <= o[o.len - 1] + 1:
+      if hi > o[o.len - 1]: o[o.len - 1] = hi
+    else:
+      o.push(lo)
+      o.push(hi)
+  return o
+
+fn negate(rs: [Int]) -> [Int]:
+  var o: [Int] = []
+  var next = 0
+  var i = 0
+  while i + 1 < rs.len:
+    if rs[i] > next:
+      o.push(next)
+      o.push(rs[i] - 1)
+    next = rs[i + 1] + 1
+    i += 2
+  if next <= MAXR:
+    o.push(next)
+    o.push(MAXR)
+  return o
+
+fn add_folds(rs: [Int]) -> [Int]:
+  var o: [Int] = []
+  for r in rs: o.push(r)
+  var i = 0
+  while i + 1 < rs.len:
+    let lo = rs[i]
+    let hi = rs[i + 1]
+    var c = lo
+    while c <= hi and c <= 0x24F:
+      for f in orbit(c):
+        o.push(f)
+        o.push(f)
+      c += 1
+    i += 2
+  return o
+
+# the other runes case folding equates with r
+fn orbit(r: Int) -> [Int]:
+  if r == 75 or r == 107 or r == 0x212A: return [75, 107, 0x212A]
+  if r == 83 or r == 115 or r == 0x17F: return [83, 115, 0x17F]
+  if r >= 65 and r <= 90: return [r + 32]
+  if r >= 97 and r <= 122: return [r - 32]
+  if r < 128: return []
+  var o: [Int] = []
+  let u = chr(r).upper().codes()
+  let l = chr(r).lower().codes()
+  if u.len == 1 and u[0] != r: o.push(u[0])
+  if l.len == 1 and l[0] != r: o.push(l[0])
+  return o
+
+fn folds(r: Int) -> Bool:
+  if r < 65 or r > 0x1e943: return false
+  return orbit(r).len > 0
+
+fn in_class(r: Int, rs: [Int]) -> Bool:
+  var i = 0
+  while i + 1 < rs.len:
+    if r >= rs[i] and r <= rs[i + 1]: return true
+    i += 2
+  return false
+
+# ---- alternation (Go's collapse and factor)
+
+fn is_char(t: T, n: Int) -> Bool:
+  let op = t.op[n]
+  return (op == LIT and t.runes[n].len == 1) or (op == CLASS and t.raw[n] == "") or op == ANYNL or op == ANY
+
+fn clean_alt(var t: T, n: Int):
+  if t.op[n] != CLASS or t.raw[n] != "": return
+  t.runes[n] = clean(t.runes[n])
+  let rs = copy_ints(t.runes[n])
+  if rs.len == 2 and rs[0] == 0 and rs[1] == MAXR:
+    t.op[n] = ANY
+    t.runes[n] = []
+  elif rs.len == 4 and rs[0] == 0 and rs[1] == 9 and rs[2] == 11 and rs[3] == MAXR:
+    t.op[n] = ANYNL
+    t.runes[n] = []
+
+fn collapse_alt(var t: T, subs0: [Int]) -> Int:
+  var subs: [Int] = []
+  for s in subs0:
+    if t.op[s] == ALT:
+      for x in t.subs[s]: subs.push(x)
+    else: subs.push(s)
+  let out = factor(&t, subs)
+  if out.len == 1: return out[0]
+  let n = node(&t, ALT)
+  t.subs[n] = out
+  return n
+
+fn leading_lit(t: T, n0: Int) -> Int:
+  var n = n0
+  if t.op[n] == CAT and t.subs[n].len > 0: n = t.subs[n][0]
+  if t.op[n] == LIT: return n
+  return -1
+
+fn strip_lead(var t: T, n: Int, k: Int) -> Int:
+  if t.op[n] == CAT and t.subs[n].len > 0:
+    let first = t.subs[n][0]
+    let rest = copy_ints(t.runes[first])
+    var nr: [Int] = []
+    for i in k..rest.len: nr.push(rest[i])
+    let nl = node(&t, LIT)
+    let has = nr.len > 0
+    t.runes[nl] = nr
+    t.fold[nl] = t.fold[first]
+    var subs: [Int] = []
+    if has: subs.push(nl)
+    for i in 1..t.subs[n].len: subs.push(t.subs[n][i])
+    if subs.len == 0: return node(&t, EMPTY)
+    if subs.len == 1: return subs[0]
+    let c = node(&t, CAT)
+    t.subs[c] = subs
+    return c
+  let rest = copy_ints(t.runes[n])
+  if rest.len <= k: return node(&t, EMPTY)
+  var nr: [Int] = []
+  for i in k..rest.len: nr.push(rest[i])
+  let nl = node(&t, LIT)
+  t.runes[nl] = nr
+  t.fold[nl] = t.fold[n]
+  return nl
+
+fn leading_piece(t: T, n: Int) -> Int:
+  if t.op[n] == EMPTY: return -1
+  if t.op[n] == CAT and t.subs[n].len > 0:
+    let s = t.subs[n][0]
+    if t.op[s] == EMPTY: return -1
+    return s
+  return n
+
+fn strip_piece(var t: T, n: Int) -> Int:
+  if t.op[n] == CAT and t.subs[n].len >= 2:
+    var subs: [Int] = []
+    for i in 1..t.subs[n].len: subs.push(t.subs[n][i])
+    if subs.len == 1: return subs[0]
+    let c = node(&t, CAT)
+    t.subs[c] = subs
+    return c
+  return node(&t, EMPTY)
+
+fn same(var t: T, a: Int, b: Int) -> Bool:
+  if a < 0 or b < 0: return false
+  if t.op[a] != t.op[b]: return false
+  return rstring(&t, a) == rstring(&t, b) and t.fold[a] == t.fold[b]
+
+fn concat2(var t: T, a: Int, b: Int) -> Int:
+  var subs = [a]
+  if t.op[b] == CAT:
+    for s in t.subs[b]: subs.push(s)
+  else: subs.push(b)
+  let c = node(&t, CAT)
+  t.subs[c] = subs
+  return c
+
+fn factor(var t: T, sub: [Int]) -> [Int]:
+  if sub.len < 2: return copy_ints(sub)
+  # round 1: common leading literal strings
+  var out: [Int] = []
+  var start = 0
+  var str: [Int] = []
+  var sfold = false
+  for i in 0..sub.len + 1:
+    var istr: [Int] = []
+    var ifold = false
+    if i < sub.len:
+      let l = leading_lit(t, sub[i])
+      if l >= 0:
+        istr = copy_ints(t.runes[l])
+        ifold = t.fold[l]
+      if ifold == sfold:
+        var k = 0
+        while k < str.len and k < istr.len and str[k] == istr[k]: k += 1
+        if k > 0:
+          str.truncate(k)
+          continue
+    if i == start + 1: out.push(sub[start])
+    elif i > start + 1:
+      let prefix = node(&t, LIT)
+      t.runes[prefix] = copy_ints(str)
+      t.fold[prefix] = sfold
+      var rest: [Int] = []
+      for j in start..i: rest.push(strip_lead(&t, sub[j], str.len))
+      let suffix = collapse_alt(&t, rest)
+      out.push(concat2(&t, prefix, suffix))
+    start = i
+    str = istr
+    sfold = ifold
+  # round 2: common leading single-character pieces
+  let s2 = out
+  var out2: [Int] = []
+  start = 0
+  var first = -1
+  for i in 0..s2.len + 1:
+    var ifirst = -1
+    if i < s2.len:
+      ifirst = leading_piece(t, s2[i])
+      if first >= 0 and same(&t, first, ifirst) and (is_char(t, first) or (t.op[first] == REP and t.mn[first] == t.mx[first] and is_char(t, t.subs[first][0]))): continue
+    if i == start + 1: out2.push(s2[start])
+    elif i > start + 1:
+      var rest: [Int] = []
+      for j in start..i: rest.push(strip_piece(&t, s2[j]))
+      let suffix = collapse_alt(&t, rest)
+      out2.push(concat2(&t, first, suffix))
+    start = i
+    first = ifirst
+  # round 3: runs of single characters become one class
+  var s3 = out2
+  var out3: [Int] = []
+  start = 0
+  for i in 0..s3.len + 1:
+    if i < s3.len and is_char(t, s3[i]): continue
+    if i == start + 1: out3.push(s3[start])
+    elif i > start + 1:
+      var mx = start
+      for j in start + 1..i:
+        if t.op[s3[mx]] < t.op[s3[j]] or (t.op[s3[mx]] == t.op[s3[j]] and t.runes[s3[mx]].len < t.runes[s3[j]].len): mx = j
+      let x = s3[start]
+      s3[start] = s3[mx]
+      s3[mx] = x
+      let dst = s3[start]
+      for j in start + 1..i: merge_char(&t, dst, s3[j])
+      clean_alt(&t, dst)
+      out3.push(dst)
+    if i < s3.len: out3.push(s3[i])
+    start = i + 1
+  # round 4: runs of empty matches
+  var out4: [Int] = []
+  for i in 0..out3.len:
+    if i + 1 < out3.len and t.op[out3[i]] == EMPTY and t.op[out3[i + 1]] == EMPTY: continue
+    out4.push(out3[i])
+  return out4
+
+fn lit_ranges(t: T, n: Int) -> [Int]:
+  let r = t.runes[n][0]
+  var o = [r, r]
+  if t.fold[n]:
+    for f in orbit(r):
+      o.push(f)
+      o.push(f)
+  return o
+
+fn merge_char(var t: T, dst: Int, src: Int):
+  let dop = t.op[dst]
+  if dop == ANY: return
+  if dop == ANYNL:
+    var m = false
+    if t.op[src] == ANY: m = true
+    elif t.op[src] == CLASS: m = in_class(10, t.runes[src])
+    elif t.op[src] == LIT: m = t.runes[src][0] == 10
+    if m: t.op[dst] = ANY
+    return
+  var add: [Int] = []
+  if t.op[src] == LIT: add = lit_ranges(t, src)
+  elif t.op[src] == CLASS: add = copy_ints(t.runes[src])
+  if dop == LIT:
+    if t.op[src] == LIT and t.runes[src][0] == t.runes[dst][0] and t.fold[src] == t.fold[dst]: return
+    var base = lit_ranges(t, dst)
+    t.op[dst] = CLASS
+    t.fold[dst] = false
+    for r in add: base.push(r)
+    t.runes[dst] = base
+    return
+  var cur = copy_ints(t.runes[dst])
+  for r in add: cur.push(r)
+  t.runes[dst] = cur
+
+# ---- String (calcFlags and writeRegexp)
+
+const F_I = 1
+const F_M = 2
+const F_S = 4
+const F_OFF = 8
+const F_PREC = 16
+const NEG = 5
+
+fn rstring(var t: T, n: Int) -> Str:
+  var fl: {Int: Int} = {}
+  var must = 0
+  var cant = 0
+  calc(&t, n, &fl, &must, &cant)
+  must = must | ((cant & (255 - F_I)) << NEG)
+  if must != 0: must = must | F_OFF
+  var b = ""
+  wr(&t, n, must, &fl, &b)
+  return b
+
+fn calc(var t: T, n: Int, var fl: {Int: Int}, var must: Int, var cant: Int):
+  must = 0
+  cant = 0
+  let op = t.op[n]
+  if op == LIT:
+    for r in t.runes[n]:
+      if folds(r):
+        if t.fold[n]: must = F_I
+        else: cant = F_I
+        return
+    return
+  if op == CLASS:
+    if t.raw[n] != "": return
+    let rs = copy_ints(t.runes[n])
+    var i = 0
+    while i + 1 < rs.len:
+      var lo = rs[i]
+      if lo < 65: lo = 65
+      var hi = rs[i + 1]
+      if hi > 0x24F: hi = 0x24F
+      var r = lo
+      while r <= hi:
+        for f in orbit(r):
+          if not (lo <= f and f <= hi) and not in_class(f, rs):
+            cant = F_I
+            return
+        r += 1
+      i += 2
+    return
+  if op == ANYNL:
+    cant = F_S
+    return
+  if op == ANY:
+    must = F_S
+    return
+  if op == BOL or op == EOL:
+    must = F_M
+    return
+  if op == EOT:
+    if t.wd[n]: cant = F_M
+    return
+  if op == CAP or op == STAR or op == PLUS or op == QUEST or op == REP:
+    calc(&t, t.subs[n][0], &fl, &must, &cant)
+    return
+  if op == CAT or op == ALT:
+    var m = 0
+    var c = 0
+    var all_cant = 0
+    var start = 0
+    var last = 0
+    var did = false
+    let subs = copy_ints(t.subs[n])
+    for i in 0..subs.len:
+      var sm = 0
+      var sc = 0
+      calc(&t, subs[i], &fl, &sm, &sc)
+      if (m & sc) != 0 or (sm & c) != 0:
+        if m != 0: add_span(subs[start], subs[last], m, &fl)
+        m = 0
+        c = 0
+        start = i
+        did = true
+      m = m | sm
+      c = c | sc
+      all_cant = all_cant | sc
+      if sm != 0: last = i
+      if m == 0 and start == i: start += 1
+    if not did:
+      must = m
+      cant = c
+      return
+    if m != 0: add_span(subs[start], subs[last], m, &fl)
+    cant = all_cant
+    return
+
+fn add_span(start: Int, last: Int, f: Int, var fl: {Int: Int}):
+  fl[start] = f
+  fl[last] = fl.get(last, 0) | F_OFF
+
+fn wr(var t: T, n: Int, f0: Int, var fl: {Int: Int}, var b: Str):
+  var f = f0 | fl.get(n, 0)
+  if (f & F_PREC) != 0 and (f & (255 - F_OFF - F_PREC)) != 0 and (f & F_OFF) != 0: f = f & (255 - F_PREC)
+  if (f & (255 - F_OFF - F_PREC)) != 0:
+    b += "(?"
+    if (f & F_I) != 0: b += "i"
+    if (f & F_M) != 0: b += "m"
+    if (f & F_S) != 0: b += "s"
+    if (f & ((F_M | F_S) << NEG)) != 0:
+      b += "-"
+      if (f & (F_M << NEG)) != 0: b += "m"
+      if (f & (F_S << NEG)) != 0: b += "s"
+    b += ":"
+  if (f & F_PREC) != 0: b += "(?:"
+  let op = t.op[n]
+  if op == NOMATCH: b += "[^\\x00-\\x{{10FFFF}}]"
+  elif op == EMPTY: b += "(?:)"
+  elif op == LIT:
+    for r in t.runes[n]: b += esc(r, false)
+  elif op == CLASS:
+    if t.raw[n] != "": b += t.raw[n]
+    else:
+      let rs = copy_ints(t.runes[n])
+      b += "["
+      if rs.len == 0: b += "^\\x00-\\x{{10FFFF}}"
+      elif rs[0] == 0 and rs[rs.len - 1] == MAXR and rs.len > 2:
+        b += "^"
+        var i = 1
+        while i < rs.len - 1:
+          b += pair(rs[i] + 1, rs[i + 1] - 1)
+          i += 2
+      else:
+        var i = 0
+        while i + 1 < rs.len:
+          b += pair(rs[i], rs[i + 1])
+          i += 2
+      b += "]"
+  elif op == ANYNL or op == ANY: b += "."
+  elif op == BOL: b += "^"
+  elif op == EOL: b += "$"
+  elif op == BOT: b += "\\A"
+  elif op == EOT:
+    if t.wd[n]: b += "$"
+    else: b += "\\z"
+  elif op == WB: b += "\\b"
+  elif op == NWB: b += "\\B"
+  elif op == CAP:
+    if t.name[n] != "": b += "(?P<" + t.name[n] + ">"
+    else: b += "("
+    let s = t.subs[n][0]
+    if t.op[s] != EMPTY: wr(&t, s, fl.get(s, 0), &fl, &b)
+    b += ")"
+  elif op == STAR or op == PLUS or op == QUEST or op == REP:
+    let s = t.subs[n][0]
+    var pf = 0
+    if t.op[s] > CAP or (t.op[s] == LIT and t.runes[s].len > 1): pf = F_PREC
+    wr(&t, s, pf, &fl, &b)
+    if op == STAR: b += "*"
+    elif op == PLUS: b += "+"
+    elif op == QUEST: b += "?"
+    else:
+      b += "{{" + "{t.mn[n]}"
+      if t.mx[n] != t.mn[n]:
+        b += ","
+        if t.mx[n] >= 0: b += "{t.mx[n]}"
+      b += "}}"
+    if t.ng[n]: b += "?"
+  elif op == CAT:
+    let subs = copy_ints(t.subs[n])
+    for s in subs:
+      var pf = 0
+      if t.op[s] == ALT: pf = F_PREC
+      wr(&t, s, pf, &fl, &b)
+  elif op == ALT:
+    let subs = copy_ints(t.subs[n])
+    for i in 0..subs.len:
+      if i > 0: b += "|"
+      wr(&t, subs[i], 0, &fl, &b)
+  if (f & F_PREC) != 0: b += ")"
+  if (f & F_OFF) != 0: b += ")"
+
+fn pair(lo: Int, hi: Int) -> Str:
+  var o = esc(lo, lo == 45)
+  if lo != hi:
+    if hi != lo + 1: o += "-"
+    o += esc(hi, hi == 45)
+  return o
+
+fn esc(r: Int, force: Bool) -> Str:
+  if r >= 32 and sc_g1.is_print(r):
+    if force or "\\.+*?()|[]{{}}^$".find(chr(r)) >= 0: return "\\" + chr(r)
+    return chr(r)
+  if r == 7: return "\\a"
+  if r == 12: return "\\f"
+  if r == 10: return "\\n"
+  if r == 13: return "\\r"
+  if r == 9: return "\\t"
+  if r == 11: return "\\v"
+  let h = "0123456789abcdef"
+  var s = ""
+  var v = r
+  while v > 0:
+    s = h[v & 15..(v & 15) + 1] + s
+    v = v >> 4
+  if s == "": s = "0"
+  if r < 256:
+    if s.len == 1: s = "0" + s
+    return "\\x" + s
+  return "\\x{{" + s + "}}"

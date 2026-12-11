@@ -1,0 +1,690 @@
+# errorlint (codeberg.org/polyfloyd/go-errorlint v1.9.0) as golangci-lint 2.14.0 runs it: comparisons
+# and switches on errors, type assertions and type switches on errors, fmt.Errorf without %w; with
+# their SuggestedFixes (the switch rewrites printed as go/printer prints a tree with an empty FileSet).
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import scan
+import vet
+import fparse
+import printer
+import printers
+import resolve
+import tail_core
+from tail_core import L
+
+type Ctx:
+  pi: Int
+  parent: [Int]
+  pobj: [Int]              # go/parser's Ident.Obj (resolve.vu), -1 nil
+  idents: {Int: [Int]}     # object -> identifiers (types.Info Defs and Uses)
+  allowed: {Str: {Str: Bool}}
+  wild: [Str]              # Err, Fun pairs
+
+fn run(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let pi = l.pi
+  let s = cfg.lsettings(c, "errorlint")
+  let errorf = doc.bool_of(c.d, doc.get(c.d, s, "errorf"), true)
+  let multi = doc.bool_of(c.d, doc.get(c.d, s, "errorf-multi"), true)
+  let asserts = doc.bool_of(c.d, doc.get(c.d, s, "asserts"), true)
+  let comparison = doc.bool_of(c.d, doc.get(c.d, s, "comparison"), true)
+  let nn = g.pk[pi].t.k.len
+  var x = Ctx(pi, [-1] * nn, [], {}, default_allowed(), ["syscall.E", "syscall.", "golang.org/x/sys/unix.E", "golang.org/x/sys/unix."])
+  for pr in pairs(c, doc.get(c.d, s, "allowed-errors")):
+    if not (pr[0] in x.allowed): x.allowed[pr[0]] = {}
+    x.allowed[pr[0]][pr[1]] = true
+  for pr in pairs(c, doc.get(c.d, s, "allowed-errors-wildcard")):
+    x.wild.push(pr[0] + "")
+    x.wild.push(pr[1] + "")
+  # parents
+  for n in nodes:
+    var st: [Int] = []
+    vet.push_kids(g.pk[pi].t, n, &st)
+    for k in st: x.parent[k] = n
+  var out: [Diag] = []
+  if comparison: comparisons(&g, fs, &x, p, nodes, &out)
+  if asserts: assertions(&g, fs, &x, p, nodes, &out)
+  if errorf: errorf_calls(&g, fs, &x, p, nodes, multi, &out)
+  # (sort.Sort by Pos: positions are file offsets here, the files in order)
+  var idx: [Int] = []
+  for i in 0..out.len: idx.push(i)
+  idx.sort(key: fn(i) => out[i].fi * 4294967296 + out[i].pos)
+  for i in idx: tail_core.report_fix(&l, out[i].fi, out[i].pos, "errorlint", out[i].msg, out[i].fix)
+
+fn pairs(c: cfg.Cfg, n: Int) -> [[Str]]:
+  var out: [[Str]] = []
+  if n < 0 or c.d.kind[n] != doc.K_SEQ: return out
+  for it in c.d.kids[n]:
+    out.push([doc.str_of(c.d, doc.get(c.d, it, "err"), ""), doc.str_of(c.d, doc.get(c.d, it, "fun"), "")])
+  return out
+
+type Diag:
+  fi: Int
+  pos: Int
+  msg: Str
+  fix: Str
+
+# ---- helpers
+
+fn na(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.a[n]
+fn nb(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.b[n]
+fn nc(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.c[n]
+fn nd(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.d[n]
+fn nf(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.f[n]
+fn nk(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.k[n]
+fn npos(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.pos[n]
+fn nend(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.end[n]
+fn nfile(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.file[n]
+fn its(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+fn cnt(g: tc.Prog, pi: Int, l: Int) -> Int:
+  return ast.count(g.pk[pi].t, l)
+fn itm(g: tc.Prog, pi: Int, l: Int, i: Int) -> Int:
+  return ast.item(g.pk[pi].t, l, i)
+
+fn kd(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn nmof(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn ty(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+
+fn tstr(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Str:
+  let t = ty(&g, fs, pi, n)
+  if t <= 0: return ""
+  return tc.type_str(&g, fs, t, "")
+
+fn is_err_type(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  return tstr(&g, fs, pi, n) == "error"
+
+fn is_nil(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return kd(g, pi, n) == ast.N_IDENT and nmof(g, pi, n) == "nil"
+
+fn src_of(g: tc.Prog, p: pkg.Pkg, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  return p.srcs[t.file[n]][t.pos[n]..t.end[n]]
+
+fn tok_str(op: Int) -> Str:
+  return printer.tok_text(op)
+
+# exprToString
+fn e2s(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let k = kd(g, pi, n)
+  if k == ast.N_IDENT: return nmof(g, pi, n)
+  if k == ast.N_SELECTOR: return e2s(g, pi, t.a[n]) + "." + nmof(g, pi, t.b[n])
+  if k == ast.N_STAR: return "*" + e2s(g, pi, t.a[n])
+  if k == ast.N_UNARY: return tok_str(t.f[n]) + e2s(g, pi, t.a[n])
+  if k == ast.N_BINARY: return e2s(g, pi, t.a[n]) + " " + tok_str(t.f[n]) + " " + e2s(g, pi, t.b[n])
+  if k == ast.N_CALL:
+    var args: [Str] = []
+    for a in ast.items(t, t.b[n]): args.push(e2s(g, pi, a))
+    return e2s(g, pi, t.a[n]) + "(" + ", ".join(args) + ")"
+  if k == ast.N_PAREN: return "(" + e2s(g, pi, t.a[n]) + ")"
+  if k == ast.N_INDEX and ast.count(t, t.b[n]) == 1: return e2s(g, pi, t.a[n]) + "[" + e2s(g, pi, ast.item(t, t.b[n], 0)) + "]"
+  if k == ast.N_BASICLIT: return t.names[t.s[n]] + ""
+  if k == ast.N_TYPEASSERT and t.b[n] > 0: return e2s(g, pi, t.a[n]) + ".(" + e2s(g, pi, t.b[n]) + ")"
+  return "/* complex expression */"
+
+# ContainingFuncDecl is an Is(error) bool method
+fn in_is_func(var g: tc.Prog, fs: Fs, x: Ctx, n: Int) -> Bool:
+  var q = x.parent[n]
+  while q > 0 and nk(g, x.pi, q) != ast.N_FILE and nk(g, x.pi, q) != ast.N_FUNCDECL: q = x.parent[q]
+  if q <= 0 or nk(g, x.pi, q) != ast.N_FUNCDECL: return false
+  if nmof(g, x.pi, nb(g, x.pi, q)) != "Is": return false
+  if na(g, x.pi, q) < 0: return false
+  let ft = nc(g, x.pi, q)
+  if cnt(g, x.pi, nb(g, x.pi, ft)) != 1: return false
+  if tstr(&g, fs, x.pi, nb(g, x.pi, itm(g, x.pi, nb(g, x.pi, ft), 0))) != "error": return false
+  if cnt(g, x.pi, nc(g, x.pi, ft)) != 1: return false
+  return tstr(&g, fs, x.pi, nb(g, x.pi, itm(g, x.pi, nc(g, x.pi, ft), 0))) == "bool"
+
+# ---- the allow list
+
+fn is_allowed_pair(x: Ctx, err: Str, fun: Str) -> Bool:
+  if err in x.allowed and fun in x.allowed[err]: return true
+  var i = 0
+  while i + 1 < x.wild.len:
+    if fun.startswith(x.wild[i + 1]) and err.startswith(x.wild[i]): return true
+    i += 2
+  return false
+
+fn sel_string(var g: tc.Prog, fs: Fs, pi: Int, sel: Int) -> Str:
+  let o = g.pk[pi].sobj.get(sel, -1)
+  if o < 0: return ""
+  let q = g.opkg[o]
+  var path = ""
+  if q >= 0: path = g.pk[q].path + ""
+  return path + "." + g.oname[o]
+
+fn allowed_cmp(var g: tc.Prog, fs: Fs, var x: Ctx, a: Int, b: Int) -> Bool:
+  let pi = x.pi
+  var err_name = ""
+  var calls: [Int] = []
+  for e in [a, b]:
+    let k = kd(g, pi, e)
+    if k == ast.N_SELECTOR: err_name = sel_string(&g, fs, pi, e)
+    elif k == ast.N_IDENT:
+      var seen: {Int: Bool} = {}
+      calls = assigning_calls(&g, fs, &x, e, &seen)
+    elif k == ast.N_CALL: calls.push(e)
+  if err_name == "" or calls.len == 0: return false
+  var names: [Str] = []
+  for ce in calls:
+    let f = na(g, pi, ce)
+    if kd(g, pi, f) != ast.N_SELECTOR: return false
+    let sk = g.pk[pi].skind.get(f, 0)
+    if sk == tc.S_FIELD or sk == tc.S_METHOD or sk == tc.S_MEXPR:
+      let o = g.pk[pi].sobj.get(f, -1)
+      let rt = ty(&g, fs, pi, na(g, pi, f))
+      names.push("(" + tc.type_str(&g, fs, rt, "") + ")." + g.oname[o])
+    else: names.push(sel_string(&g, fs, pi, f))
+  for fnm in names:
+    if not is_allowed_pair(x, err_name, fnm): return false
+  return true
+
+fn ident_index(var g: tc.Prog, var x: Ctx):
+  if x.pobj.len > 0: return
+  let t = g.pk[x.pi].t
+  var r = resolve.new_res(t.k.len)
+  for root in g.pk[x.pi].roots: resolve.resolve_file(t, &r, root)
+  swap(&x.pobj, &r.obj)
+  let use = g.pk[x.pi].use
+  for i in 0..use.len:
+    if i < t.k.len and t.k[i] == ast.N_IDENT and use[i] >= 0:
+      if not (use[i] in x.idents): x.idents[use[i]] = []
+      x.idents[use[i]].push(i)
+
+fn assigning_calls(var g: tc.Prog, fs: Fs, var x: Ctx, subj: Int, var seen: {Int: Bool}) -> [Int]:
+  ident_index(&g, &x)
+  var out: [Int] = []
+  if x.pobj[subj] < 0: return out
+  let pi = x.pi
+  var o = -1
+  if subj < g.pk[pi].use.len: o = g.pk[pi].use[subj]
+  if o in seen: return out
+  seen[o] = true
+  var ids: [Int] = []
+  if o >= 0 and o in x.idents:
+    for i in x.idents[o]:
+      if npos(g, pi, i) != npos(g, pi, subj) or nfile(g, pi, i) != nfile(g, pi, subj): ids.push(i)
+  let sname = nmof(g, pi, subj)
+  for id in ids:
+    let par = x.parent[id]
+    if kd(g, pi, par) != ast.N_ASSIGN: continue
+    let lhs = its(g, pi, na(g, pi, par))
+    let rhs = its(g, pi, nb(g, pi, par))
+    var ae = rhs[0]
+    if lhs.len == rhs.len:
+      for i in 0..lhs.len:
+        if kd(g, pi, lhs[i]) == ast.N_IDENT and nmof(g, pi, lhs[i]) == sname:
+          ae = rhs[i]
+          break
+    let ak = kd(g, pi, ae)
+    if ak == ast.N_CALL: out.push(ae)
+    elif ak == ast.N_IDENT:
+      if x.pobj[ae] == x.pobj[subj]: continue
+      for cx in assigning_calls(&g, fs, &x, ae, &seen): out.push(cx)
+  return out
+
+# ---- comparisons
+
+fn comparisons(var g: tc.Prog, fs: Fs, var x: Ctx, p: pkg.Pkg, nodes: [Int], var out: [Diag]):
+  let pi = x.pi
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_BINARY:
+      let op = g.pk[pi].t.f[n]
+      if op != scan.T_EQL and op != scan.T_NEQ: continue
+      let a = g.pk[pi].t.a[n]
+      let b = g.pk[pi].t.b[n]
+      if is_nil(g, pi, a) or is_nil(g, pi, b): continue
+      let ea = is_err_type(&g, fs, pi, a)
+      let eb = is_err_type(&g, fs, pi, b)
+      if not ea and not eb: continue
+      if allowed_cmp(&g, fs, &x, a, b): continue
+      if in_is_func(&g, fs, x, n): continue
+      var ev = a
+      var te = b
+      if eb and not ea:
+        ev = b
+        te = a
+      var rep = "errors.Is(" + e2s(g, pi, ev) + ", " + e2s(g, pi, te) + ")"
+      if op == scan.T_NEQ: rep = "!" + rep
+      let t = g.pk[pi].t
+      let fix = pkg.text_fix(t.pos[n], t.end[n], rep, "Use errors.Is() to compare errors")
+      out.push(Diag(t.file[n], t.pos[n], "comparing with " + tok_str(op) + " will fail on wrapped errors. Use errors.Is to check for a specific error", fix))
+    elif k == ast.N_SWITCH:
+      let tag = g.pk[pi].t.b[n]
+      if tag <= 0 or not is_err_type(&g, fs, pi, tag): continue
+      var bad = -1
+      let cases = ast.items(g.pk[pi].t, g.pk[pi].t.c[n])
+      for cc in cases:
+        if bad >= 0: break
+        for ce in ast.items(g.pk[pi].t, g.pk[pi].t.a[cc]):
+          if is_nil(g, pi, ce): continue
+          if not allowed_cmp(&g, fs, &x, tag, ce):
+            bad = cc
+            break
+      if bad < 0: continue
+      if in_is_func(&g, fs, x, n): continue
+      var nonnil = false
+      for cc in cases:
+        for ce in ast.items(g.pk[pi].t, g.pk[pi].t.a[cc]):
+          if not is_nil(g, pi, ce): nonnil = true
+      if not nonnil: continue
+      let t = g.pk[pi].t
+      # switch init; { case errors.Is(tag, X): ... }
+      var b = Tx("", [], [], [])
+      glue(&b, "switch ")
+      if t.a[n] > 0:
+        orig(&b, src_of(g, p, pi, t.a[n]))
+        glue(&b, "; ")
+      glue(&b, "{{\n")
+      let tags = src_of(g, p, pi, tag)
+      for cc in cases:
+        if t.a[cc] < 0: glue(&b, "default:\n")
+        else:
+          glue(&b, "case ")
+          var first = true
+          for ce in ast.items(t, t.a[cc]):
+            if not first: glue(&b, ", ")
+            first = false
+            if is_nil(g, pi, ce):
+              orig(&b, tags)
+              glue(&b, " == ")
+              orig(&b, src_of(g, p, pi, ce))
+            else:
+              glue(&b, "errors.Is(")
+              orig(&b, tags)
+              glue(&b, ", ")
+              orig(&b, src_of(g, p, pi, ce))
+              glue(&b, ")")
+          glue(&b, ":\n")
+        orig(&b, body_src(g, p, pi, n, cc))
+        glue(&b, "\n")
+      glue(&b, "}}")
+      let txt = print_fresh(b, "")
+      let fix = pkg.text_fix(t.pos[n], t.end[n], txt, "Convert to errors.Is() for error comparisons")
+      out.push(Diag(t.file[n], t.pos[bad], "switch on an error will fail on wrapped errors. Use errors.Is to check for specific errors", fix))
+
+# A case body's statements as written
+# A case clause's body as written: from after its colon to the next clause (or the switch's closing
+# brace), comments included (the printer keeps declarations' Doc and Comment groups)
+fn body_src(g: tc.Prog, p: pkg.Pkg, pi: Int, sw: Int, cc: Int) -> Str:
+  let t = g.pk[pi].t
+  let src = p.srcs[t.file[cc]]
+  var i = t.pos[cc] + 7
+  let nl = ast.count(t, t.a[cc])
+  if t.a[cc] >= 0 and nl > 0: i = t.end[ast.item(t, t.a[cc], nl - 1)]
+  while i < src.len and src[i] != ':':
+    if src[i] == '/' and i + 1 < src.len and src[i + 1] == '/':
+      while i < src.len and src[i] != '\n': i += 1
+    elif src[i] == '/' and i + 1 < src.len and src[i + 1] == '*':
+      i += 2
+      while i + 1 < src.len and not (src[i] == '*' and src[i + 1] == '/'): i += 1
+      i += 2
+    else: i += 1
+  let start = i + 1
+  var stop = t.end[sw] - 1
+  let cases = ast.items(t, t.c[sw])
+  for k in 0..cases.len:
+    if cases[k] == cc and k + 1 < cases.len: stop = t.pos[cases[k + 1]]
+  if start >= stop: return ""
+  return src[start..stop]
+
+# The text of a statement the fix builds: glue (new nodes, with no position) and original source
+# (positions that an empty FileSet maps to line 0); ren: ranges where identifiers named old get
+# names[i] (errorlint renames them in the tree)
+type Tx:
+  s: Str
+  keep: [Int]
+  ren: [Int]
+  names: [Str]
+
+fn glue(var b: Tx, s: Str):
+  b.s += s
+
+fn orig(var b: Tx, s: Str):
+  b.keep.push(b.s.len)
+  b.s += s
+  b.keep.push(b.s.len)
+
+fn in_ranges(off: Int, r: [Int]) -> Int:
+  var j = 0
+  while j + 1 < r.len:
+    if off >= r[j] and off < r[j + 1]: return j / 2
+    j += 2
+  return -1
+
+# The statement printed as go/printer.Fprint prints it with token.NewFileSet(): node comments only
+# (Doc and Comment groups), new nodes without positions, original ones on line 0
+fn print_fresh(b: Tx, old: Str) -> Str:
+  let pre = "package p\nfunc _() {{\n"
+  let text = pre + b.s + "\n}}\n"
+  var err = ""
+  var ft = fparse.parse(text, &err)
+  if err.len > 0: return b.s
+  var st = -1
+  for i in 0..ft.k.len:
+    if ft.k[i] == fparse.FUNCDECL:
+      let body = ft.e[i]
+      if body >= 0 and fparse.llen(ft, ft.a[body]) > 0: st = fparse.at(ft, ft.a[body], 0)
+      break
+  if st < 0: return b.s
+  let base = pre.len + 1
+  for i in 0..ft.k.len:
+    if ft.k[i] == fparse.IDENT and old != "" and ft.s[i] == old:
+      let r = in_ranges(ft.p0[i] - base, b.ren)
+      if r >= 0: ft.s[i] = b.names[r] + ""
+    if ft.p0[i] > 0 and in_ranges(ft.p0[i] - base, b.keep) < 0: ft.p0[i] = 0
+    if ft.p1[i] > 0 and in_ranges(ft.p1[i] - base, b.keep) < 0 and (ft.k[i] != fparse.BASIC or in_ranges(ft.p1[i] - base - 1, b.keep) < 0): ft.p1[i] = 0
+    if ft.p2[i] > 0 and in_ranges(ft.p2[i] - base, b.keep) < 0: ft.p2[i] = 0
+  ft.comments = []
+  ft.size = -1
+  var pr = printer.new_pr(false)
+  pr.nodecm = true
+  printer.stmt(&pr, ft, st, false)
+  pr.isemi = false
+  printer.flush(&pr, ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &pr.out)
+  return printer.trim_text(printer.tabwriter_fprint(out))
+
+# ---- type assertions and type switches
+
+fn gen_name(orig: Str, tname0: Str) -> Str:
+  if orig != "_": return orig
+  var tn = tname0
+  var i = tn.len - 1
+  while i >= 0 and tn[i] != '.': i -= 1
+  if i >= 0: tn = tn[i + 1..tn.len]
+  if tn.len > 0: return tn[0..1].lower() + tn[1..tn.len]
+  return "anErr"
+
+fn var_decl(name: Str, base: Str, ptr: Bool) -> Str:
+  if ptr: return name + " := &" + base + "{{}}"
+  return "var " + name + " " + base
+
+fn assertions(var g: tc.Prog, fs: Fs, var x: Ctx, p: pkg.Pkg, nodes: [Int], var out: [Diag]):
+  let pi = x.pi
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_TYPEASSERT:
+      let te = g.pk[pi].t.b[n]
+      if te <= 0: continue
+      if not is_err_type(&g, fs, pi, g.pk[pi].t.a[n]): continue
+      if in_is_func(&g, fs, x, n): continue
+      let tt = ty(&g, fs, pi, te)
+      if tt <= 0 or not tc.implements_error(&g, fs, tt): continue
+      let t = g.pk[pi].t
+      let msg = "type assertion on error will fail on wrapped errors. Use errors.As to check for specific errors"
+      let label = "Use errors.As() for type assertions on errors"
+      let target = e2s(g, pi, te)
+      let errx = e2s(g, pi, t.a[n])
+      let ptr = target.startswith("*")
+      var base = target
+      if ptr: base = target[1..target.len]
+      let par = x.parent[n]
+      if kd(g, pi, par) == ast.N_ASSIGN and ast.count(t, t.a[par]) == 2 and kd(g, pi, ast.item(t, t.a[par], 0)) == ast.N_IDENT:
+        let id = ast.item(t, t.a[par], 0)
+        let vn = gen_name(nmof(g, pi, id), base)
+        let ip = x.parent[par]
+        if kd(g, pi, ip) == ast.N_IF and t.a[ip] == par:
+          let rep = var_decl(vn, base, ptr) + "\nif errors.As(" + errx + ", &" + vn + ")"
+          out.push(Diag(t.file[n], t.pos[n], msg, pkg.text_fix(t.pos[ip], t.pos[t.c[ip]], rep, label)))
+          continue
+        var okn = "ok"
+        let o2 = ast.item(t, t.a[par], 1)
+        if kd(g, pi, o2) == ast.N_IDENT and nmof(g, pi, o2) != "_": okn = nmof(g, pi, o2)
+        let rep = var_decl(vn, base, ptr) + "\n" + okn + " := errors.As(" + errx + ", &" + vn + ")"
+        out.push(Diag(t.file[n], t.pos[n], msg, pkg.text_fix(t.pos[par], t.end[par], rep, label)))
+        continue
+      if kd(g, pi, par) == ast.N_IF:
+        let vn = gen_name("target", base)
+        let rep = var_decl(vn, base, ptr) + "\nif errors.As(" + errx + ", &" + vn + ")"
+        out.push(Diag(t.file[n], t.pos[n], msg, pkg.text_fix(t.pos[n], t.end[n], rep, label)))
+        continue
+      let vn = gen_name("target", base)
+      let rep = "func() " + target + " {{\n\t" + var_decl(vn, base, ptr) + "\n\t_ = errors.As(" + errx + ", &" + vn + ")\n\treturn " + vn + "\n}}()"
+      out.push(Diag(t.file[n], t.pos[n], msg, pkg.text_fix(t.pos[n], t.end[n], rep, label)))
+    elif k == ast.N_TYPESWITCH:
+      type_switch(&g, fs, &x, p, n, &out)
+
+fn type_switch(var g: tc.Prog, fs: Fs, var x: Ctx, p: pkg.Pkg, n: Int, var out: [Diag]):
+  let pi = x.pi
+  let guard = nb(g, pi, n)
+  var ta = -1
+  var assign_id = -1
+  if kd(g, pi, guard) == ast.N_EXPRSTMT: ta = na(g, pi, guard)
+  elif kd(g, pi, guard) == ast.N_ASSIGN:
+    ta = itm(g, pi, nb(g, pi, guard), 0)
+    if cnt(g, pi, na(g, pi, guard)) == 1 and kd(g, pi, itm(g, pi, na(g, pi, guard), 0)) == ast.N_IDENT: assign_id = itm(g, pi, na(g, pi, guard), 0)
+  if kd(g, pi, ta) != ast.N_TYPEASSERT: return
+  let errx = na(g, pi, ta)
+  if not is_err_type(&g, fs, pi, errx): return
+  if in_is_func(&g, fs, x, n): return
+  let msg = "type switch on error will fail on wrapped errors. Use errors.As to check for specific errors"
+  var can_fix = true
+  var shadow = false
+  var old = ""
+  if assign_id >= 0:
+    old = nmof(g, pi, assign_id)
+    if e2s(g, pi, errx) == old: can_fix = false
+    else: shadow = true
+  if not can_fix:
+    out.push(Diag(nfile(g, pi, n), npos(g, pi, ta), msg, ""))
+    return
+  let cases = its(g, pi, nc(g, pi, n))
+  var ctypes: [Int] = []
+  for cc in cases:
+    for te in its(g, pi, na(g, pi, cc)):
+      if not is_nil(g, pi, te): ctypes.push(te)
+  var vars: {Int: Str} = {}
+  var vnames: [Str] = []
+  var b = Tx("", [], [], [])
+  glue(&b, "{{\n")
+  for i in 0..ctypes.len:
+    var vn = "errCase{i}"
+    if shadow: vn = old + ""
+    var dup = false
+    for j in 0..i:
+      if vnames[j] == vn: dup = true
+    if dup: vn = vn + "{i}"
+    vars[ctypes[i]] = vn + ""
+    vnames.push(vn + "")
+    glue(&b, "var " + vn + " ")
+    orig(&b, src_of(g, p, pi, ctypes[i]))
+    glue(&b, "\n")
+  glue(&b, "switch {{\n")
+  let es = src_of(g, p, pi, errx)
+  for cc in cases:
+    if na(g, pi, cc) < 0: glue(&b, "default:\n")
+    else:
+      glue(&b, "case ")
+      var first = true
+      for te in its(g, pi, na(g, pi, cc)):
+        if not first: glue(&b, ", ")
+        first = false
+        if is_nil(g, pi, te):
+          orig(&b, es)
+          glue(&b, " == ")
+          orig(&b, src_of(g, p, pi, te))
+        else:
+          glue(&b, "errors.As(")
+          orig(&b, es)
+          glue(&b, ", &" + vars[te] + ")")
+      glue(&b, ":\n")
+    let start = b.s.len
+    orig(&b, body_src(g, p, pi, n, cc))
+    if shadow and na(g, pi, cc) >= 0:
+      let nv = vars.get(itm(g, pi, na(g, pi, cc), 0), "")
+      if nv != old:
+        b.ren.push(start)
+        b.ren.push(b.s.len)
+        b.names.push(nv + "")
+    glue(&b, "\n")
+  glue(&b, "}}\n}}")
+  let txt = print_fresh(b, old)
+  out.push(Diag(nfile(g, pi, n), npos(g, pi, ta), msg, pkg.text_fix(npos(g, pi, n), nend(g, pi, n), txt, "Convert type switch to use errors.As")))
+
+# ---- fmt.Errorf
+
+type Verb:
+  fmt: Str
+  off: Int
+  index: Int
+
+fn parse_verbs(s0: Str, var ok: Bool) -> [Verb]:
+  var out: [Verb] = []
+  var s = s0 + ""
+  var at = 0
+  ok = true
+  while true:
+    # skipToPercent
+    let i = s.find("%")
+    if i < 0: return out
+    s = s[i..s.len]
+    at += i
+    # next() == '%'
+    s = s[1..s.len]
+    at += 1
+    var index = -1
+    var again = false
+    while true:
+      let c = peek(s)
+      if c == '%':
+        s = s[1..s.len]
+        at += 1
+        again = true
+        break
+      if c == '+' or c == '#':
+        s = s[1..s.len]
+        at += 1
+        continue
+      if c == '[':
+        s = s[1..s.len]
+        at += 1
+        let end = s.find("]")
+        if end < 0:
+          ok = false
+          return []
+        let v = int(s[0..end]) else -999999
+        if v == -999999 or not all_digits(s[0..end]):
+          ok = false
+          return []
+        index = v
+        s = s[end + 1..s.len]
+        at += end + 1
+      elif (c >= '0' and c <= '9') or c == '.':
+        while s.len > 0 and ((s[0] >= '0' and s[0] <= '9') or s[0] == '.'):
+          s = s[1..s.len]
+          at += 1
+      elif s.len == 0: return out
+      break
+    if again: continue
+    var f = ""
+    if s.len > 0:
+      f = s[0..1]
+      s = s[1..s.len]
+      at += 1
+    out.push(Verb(f, at - 1, index))
+  return out
+
+fn all_digits(s: Str) -> Bool:
+  var i = 0
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'): i = 1
+  if i >= s.len: return false
+  while i < s.len:
+    if s[i] < '0' or s[i] > '9': return false
+    i += 1
+  return true
+
+fn peek(s: Str) -> Byte:
+  if s.len == 0: return 0
+  return s[0]
+
+fn errorf_calls(var g: tc.Prog, fs: Fs, var x: Ctx, p: pkg.Pkg, nodes: [Int], multi: Bool, var out: [Diag]):
+  let pi = x.pi
+  for n in nodes:
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    let f = g.pk[pi].t.a[n]
+    if kd(g, pi, f) != ast.N_SELECTOR: continue
+    let o = g.pk[pi].sobj.get(f, -1)
+    if o < 0 or g.oname[o] != "Errorf": continue
+    let q = g.opkg[o]
+    if q < 0 or g.pk[q].name != "fmt": continue
+    if not is_err_type(&g, fs, pi, n): continue
+    let args = its(g, pi, nb(g, pi, n))
+    if args.len <= 1: continue
+    let lit = args[0]
+    if nk(g, pi, lit) != ast.N_BASICLIT or nf(g, pi, lit) != scan.T_STRING: continue
+    var ok = true
+    let verbs = parse_verbs(tc.unquote(nmof(g, pi, lit)), &ok)
+    if not ok: continue
+    let rest = args[1..args.len]
+    if not multi:
+      var wraps = 0
+      var i = 0
+      while i < rest.len and i < verbs.len:
+        let a = rest[i]
+        let at = ty(&g, fs, pi, a)
+        if at <= 0 or not tc.implements_error(&g, fs, at):
+          i += 1
+          continue
+        if verbs[i].fmt == "w":
+          wraps += 1
+          if wraps > 1:
+            out.push(Diag(nfile(g, pi, a), npos(g, pi, a), "only one %w verb is permitted per format string", ""))
+            break
+        if wraps == 0:
+          out.push(Diag(nfile(g, pi, a), npos(g, pi, a), "non-wrapping format verb for fmt.Errorf. Use `%w` to format errors", ""))
+          break
+        i += 1
+      continue
+    var first = -1
+    var fixes: [Str] = []
+    var argi = 0
+    for v in verbs:
+      if v.index != -1: argi = v.index
+      else: argi += 1
+      if v.fmt == "w" or v.fmt == "T": continue
+      if argi - 1 >= rest.len or argi - 1 < 0: continue
+      let a = rest[argi - 1]
+      let at = ty(&g, fs, pi, a)
+      if at <= 0 or not tc.implements_error(&g, fs, at): continue
+      if first < 0: first = a
+      var fm = "Use `%w` to format errors"
+      if fixes.len > 0: fm += " ({fixes.len + 1})"
+      let st = npos(g, pi, lit) + v.off + 1
+      fixes.push("{{\"Message\":" + printers.json_str(fm) + ",\"TextEdits\":[{{\"Pos\":{st},\"End\":{st + 1},\"NewText\":\"dw==\"}}]}}")
+    if first >= 0:
+      out.push(Diag(nfile(g, pi, first), npos(g, pi, first), "non-wrapping format verb for fmt.Errorf. Use `%w` to format errors", ",\"SuggestedFixes\":[" + ",".join(fixes) + "]"))
+
+# ---- the default allow list
+
+fn default_allowed() -> {Str: {Str: Bool}}:
+  var m: {Str: {Str: Bool}} = {}
+  let pairs = ["io.EOF", "(*archive/tar.Reader).Next", "io.EOF", "(*archive/tar.Reader).Read", "io.EOF", "(*bufio.Reader).Discard", "io.EOF", "(*bufio.Reader).Peek", "io.EOF", "(*bufio.Reader).Read", "io.EOF", "(*bufio.Reader).ReadByte", "io.EOF", "(*bufio.Reader).ReadBytes", "io.EOF", "(*bufio.Reader).ReadLine", "io.EOF", "(*bufio.Reader).ReadSlice", "io.EOF", "(*bufio.Reader).ReadString", "io.EOF", "(*bufio.Scanner).Scan", "io.EOF", "(*bytes.Buffer).Read", "io.EOF", "(*bytes.Buffer).ReadByte", "io.EOF", "(*bytes.Buffer).ReadBytes", "io.EOF", "(*bytes.Buffer).ReadRune", "io.EOF", "(*bytes.Buffer).ReadString", "io.EOF", "(*bytes.Reader).Read", "io.EOF", "(*bytes.Reader).ReadAt", "io.EOF", "(*bytes.Reader).ReadByte", "io.EOF", "(*bytes.Reader).ReadRune", "io.EOF", "(*bytes.Reader).ReadString", "database/sql.ErrNoRows", "(*database/sql.Row).Scan", "io.EOF", "debug/elf.Open", "io.EOF", "debug/elf.NewFile", "io.EOF", "(io.ReadCloser).Read", "io.EOF", "(io.Reader).Read", "io.EOF", "(io.ReaderAt).ReadAt", "io.EOF", "(*io.LimitedReader).Read", "io.EOF", "(*io.SectionReader).Read", "io.EOF", "(*io.SectionReader).ReadAt", "io.ErrClosedPipe", "(*io.PipeWriter).Write", "io.EOF", "io.ReadAtLeast", "io.ErrShortBuffer", "io.ReadAtLeast", "io.ErrUnexpectedEOF", "io.ReadAtLeast", "io.EOF", "io.ReadFull", "io.ErrUnexpectedEOF", "io.ReadFull", "mime.ErrInvalidMediaParameter", "mime.ParseMediaType", "net/http.ErrServerClosed", "(*net/http.Server).ListenAndServe", "net/http.ErrServerClosed", "(*net/http.Server).ListenAndServeTLS", "net/http.ErrServerClosed", "(*net/http.Server).Serve", "net/http.ErrServerClosed", "(*net/http.Server).ServeTLS", "net/http.ErrServerClosed", "net/http.ListenAndServe", "net/http.ErrServerClosed", "net/http.ListenAndServeTLS", "net/http.ErrServerClosed", "net/http.Serve", "net/http.ErrServerClosed", "net/http.ServeTLS", "io.EOF", "(*os.File).Read", "io.EOF", "(*os.File).ReadAt", "io.EOF", "(*os.File).ReadDir", "io.EOF", "(*os.File).Readdir", "io.EOF", "(*os.File).Readdirnames", "io.EOF", "(*strings.Reader).Read", "io.EOF", "(*strings.Reader).ReadAt", "io.EOF", "(*strings.Reader).ReadByte", "io.EOF", "(*strings.Reader).ReadRune", "context.DeadlineExceeded", "(context.Context).Err", "context.Canceled", "(context.Context).Err", "io.EOF", "(*encoding/json.Decoder).Decode", "io.EOF", "(*encoding/json.Decoder).Token", "io.EOF", "(*encoding/csv.Reader).Read", "io.EOF", "(*mime/multipart.Reader).NextPart", "io.EOF", "(*mime/multipart.Reader).NextRawPart", "mime/multipart.ErrMessageTooLarge", "(*mime/multipart.Reader).ReadForm"]
+  var i = 0
+  while i < pairs.len:
+    if not (pairs[i] in m): m[pairs[i]] = {}
+    m[pairs[i]][pairs[i + 1]] = true
+    i += 2
+  return m

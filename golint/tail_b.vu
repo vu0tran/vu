@@ -1,0 +1,2565 @@
+# Long-tail linters, group b (golangci-lint 2.14.0's pinned versions). names() lists what's ported
+# (cfg.tail_b() has the same list); run calls each enabled one.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import rx
+import re
+import printers
+import resolve
+import format
+import scan
+import tail_core
+import fparse
+import printer
+import sc_g3
+import sc_g4
+import doccmt
+import godoclint_data
+import time
+import tail_b2
+import gosmo_data
+import exstruct
+import dupl
+import dupword
+import errchkjson
+import proc
+from tail_core import L
+
+fn names() -> [Str]:
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword", "decorder", "embeddedstructfieldcheck", "errchkjson", "containedctx"]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
+  var l = L(pi, [])
+  if cfg.is_enabled(c, "gochecknoinits"): gochecknoinits(g, &l, nodes)
+  if cfg.is_enabled(c, "mnd"): mnd(g, &l, p, c, nodes)
+  if cfg.is_enabled(c, "importas"): importas(g, &l, p, c)
+  if cfg.is_enabled(c, "makezero"): makezero(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "forcetypeassert"): forcetypeassert(&g, fs, &l)
+  if cfg.is_enabled(c, "goprintffuncname"): goprintffuncname(g, &l, nodes)
+  if cfg.is_enabled(c, "gocheckcompilerdirectives"): gocheckcompilerdirectives(&l, p)
+  if cfg.is_enabled(c, "gochecknoglobals"): gochecknoglobals(&g, fs, &l, p)
+  if cfg.is_enabled(c, "godox"): godox(&l, p, c)
+  if cfg.is_enabled(c, "funcorder"): funcorder(g, &l, c, nodes)
+  if cfg.is_enabled(c, "exptostd"): exptostd(&g, fs, &l, p, nodes)
+  if cfg.is_enabled(c, "fatcontext"): fatcontext(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "gochecksumtype"): gochecksumtype(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "godoclint"): godoclint(g, fs, &l, p, c)
+  if cfg.is_enabled(c, "goheader"): goheader(g, fs, &l, p, c)
+  if cfg.is_enabled(c, "gomodguard_v2"): tail_b2.gomodguard_v2(fs, g, &l, p, c)
+  if cfg.is_enabled(c, "gosmopolitan"): gosmopolitan(g, &l, c)
+  if cfg.is_enabled(c, "exhaustruct_v5"): exstruct.exhaustruct(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "dupl"): dupl.dupl(g, &l, p, c)
+  if cfg.is_enabled(c, "dupword"): dupword.dupword(g, &l, p, c)
+  if cfg.is_enabled(c, "decorder"): tail_b2.decorder(g, &l, p, c)
+  if cfg.is_enabled(c, "embeddedstructfieldcheck"): tail_b2.esfc(g, &l, p, c)
+  if cfg.is_enabled(c, "errchkjson"): errchkjson.errchkjson(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "containedctx"): errchkjson.containedctx(&g, fs, &l, p)
+  tail_core.flush(&l, &issues)
+
+fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
+  return cfg.abs_path(c.cwd, p.paths[fi])
+
+# ---- gochecknoinits (golangci-lint's own)
+
+fn gochecknoinits(g: tc.Prog, var l: L, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  for n in nodes:
+    if t.k[n] != ast.N_FUNCDECL: continue
+    if tail_core.nm(t, t.b[n]) != "init": continue
+    if t.a[n] >= 0 and fields_count(t, t.a[n]) > 0: continue
+    tail_core.report(g, &l, n, t.pos[n], "gochecknoinits", "don't use `init` function")
+
+# FieldList.NumFields: names, or 1 for an unnamed field
+fn fields_count(t: ast.Ast, lst: Int) -> Int:
+  var n = 0
+  for f in ast.items(t, lst):
+    if t.a[f] >= 0 and ast.count(t, t.a[f]) > 0: n += ast.count(t, t.a[f])
+    else: n += 1
+  return n
+
+# ---- mnd (tommy-muehle/go-mnd v2.5.1)
+
+type Mnd:
+  ign_nums: {Str: Bool}
+  ign_fns: [rx.Rx]
+
+fn mnd_magic(t: ast.Ast, m: Mnd, n: Int) -> Bool:
+  if n <= 0 or t.k[n] != ast.N_BASICLIT: return false
+  if t.f[n] != scan.T_INT and t.f[n] != scan.T_FLOAT: return false
+  return not (t.names[t.s[n]].replace("_", "") in m.ign_nums)
+
+fn mnd_lit(g: tc.Prog, var l: L, m: Mnd, n: Int, check: Str):
+  let t = g.pk[l.pi].t
+  if mnd_magic(t, m, n): tail_core.report(g, &l, n, t.pos[n], "mnd", "Magic number: " + t.names[t.s[n]] + ", in <" + check + "> detected")
+
+fn mnd_bin(g: tc.Prog, var l: L, m: Mnd, n: Int, check: Str):
+  let t = g.pk[l.pi].t
+  if n <= 0 or t.k[n] != ast.N_BINARY: return
+  mnd_lit(g, &l, m, t.a[n], check)
+  mnd_lit(g, &l, m, t.b[n], check)
+
+fn mnd(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  var checks = ["argument", "case", "condition", "operation", "return", "assign"]
+  let cs = tail_core.sstrs(c, "mnd", "checks")
+  if cs.len > 0:
+    checks = []
+    for x in cs:
+      if x != "": checks.push(x + "")
+  var m = Mnd({"0": true, "0.0": true, "1": true, "1.0": true}, [])
+  for x in tail_core.sstrs(c, "mnd", "ignored-numbers"):
+    if x != "": m.ign_nums[x.replace("_", "")] = true
+  for x in ["time.Date", "strconv.FormatInt", "strconv.FormatUint", "strconv.FormatFloat", "strconv.ParseInt", "strconv.ParseUint", "strconv.ParseFloat"]: m.ign_fns.push(rx.compile(x))
+  for x in tail_core.sstrs(c, "mnd", "ignored-functions"):
+    if x != "": m.ign_fns.push(rx.compile(x))
+  var ign_files = [rx.compile("_test.go")]
+  for x in tail_core.sstrs(c, "mnd", "ignored-files"):
+    if x != "": ign_files.push(rx.compile(x))
+  # (each file: whether one of the patterns matches its name)
+  var skip: [Bool] = []
+  for fi in 0..p.paths.len:
+    let name = abs_file(c, p, fi)
+    var sk = false
+    for r in ign_files:
+      if rx.matches(r, name): sk = true
+    skip.push(sk)
+  for check in ["argument", "case", "condition", "operation", "return", "assign"]:
+    if not (check in checks): continue
+    var consts: {Str: Bool} = {}
+    for n in nodes:
+      let k = t.k[n]
+      if skip[t.file[n]]: continue
+      if check == "argument":
+        if k == ast.N_GENDECL and t.f[n] == scan.K_CONST:
+          for sp in ast.items(t, t.a[n]):
+            consts["{t.file[sp]}:{tail_core.line(p, t.file[sp], t.pos[sp])}"] = true
+        elif k == ast.N_CALL:
+          if "{t.file[n]}:{tail_core.line(p, t.file[n], t.pos[n])}" in consts: continue
+          let f = t.a[n]
+          var fname = ""
+          var has = false
+          if t.k[f] == ast.N_SELECTOR and t.k[t.a[f]] == ast.N_IDENT:
+            fname = tail_core.nm(t, t.a[f]) + "." + tail_core.nm(t, t.b[f])
+            has = true
+          elif t.k[f] == ast.N_IDENT:
+            fname = tail_core.nm(t, f)
+            has = true
+          if has:
+            var ign = false
+            for r in m.ign_fns:
+              if rx.matches(r, fname): ign = true
+            if ign: continue
+          for a in ast.items(t, t.b[n]):
+            if t.k[a] == ast.N_BASICLIT: mnd_lit(g, &l, m, a, check)
+            elif t.k[a] == ast.N_BINARY: mnd_bin(g, &l, m, a, check)
+      elif check == "case":
+        if k == ast.N_CASE and t.a[n] >= 0:
+          for x in ast.items(t, t.a[n]):
+            if t.k[x] == ast.N_BASICLIT: mnd_lit(g, &l, m, x, check)
+            elif t.k[x] == ast.N_BINARY: mnd_bin(g, &l, m, x, check)
+      elif check == "condition":
+        if k == ast.N_IF: mnd_bin(g, &l, m, t.b[n], check)
+      elif check == "operation":
+        if k == ast.N_PAREN: mnd_bin(g, &l, m, t.a[n], check)
+        elif k == ast.N_ASSIGN:
+          for x in ast.items(t, t.b[n]):
+            if t.k[x] != ast.N_BINARY: continue
+            mnd_bin(g, &l, m, t.a[x], check)
+            mnd_bin(g, &l, m, t.b[x], check)
+            mnd_bin(g, &l, m, x, check)
+      elif check == "return":
+        if k == ast.N_RETURN:
+          for x in ast.items(t, t.a[n]):
+            if t.k[x] == ast.N_BASICLIT: mnd_lit(g, &l, m, x, check)
+            elif t.k[x] == ast.N_BINARY: mnd_bin(g, &l, m, x, check)
+      elif check == "assign":
+        if k == ast.N_KEYVALUE:
+          let v = t.b[n]
+          if t.k[v] == ast.N_BASICLIT: mnd_lit(g, &l, m, v, check)
+          elif t.k[v] == ast.N_BINARY: mnd_bin(g, &l, m, v, check)
+        elif k == ast.N_ASSIGN:
+          for x in ast.items(t, t.b[n]):
+            if t.k[x] == ast.N_UNARY: mnd_lit(g, &l, m, t.a[x], check)
+            elif t.k[x] == ast.N_BINARY and t.k[t.b[x]] == ast.N_UNARY: mnd_lit(g, &l, m, t.a[t.b[x]], check)
+
+
+# One SuggestedFix with several edits (start, end, text triples), as golangci-lint prints them
+fn fix_json(label: Str, starts: [Int], ends: [Int], texts: [Str]) -> Str:
+  var parts: [Str] = []
+  for i in 0..starts.len:
+    parts.push("{{\"Pos\":{starts[i]},\"End\":{ends[i]},\"NewText\":\"" + b64encode(texts[i]) + "\"}}")
+  return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[" + ",".join(parts) + "]}}]"
+
+# ---- importas (julz/importas v0.2.0)
+
+# The capturing groups' names of a Go pattern, in order ("" for unnamed)
+fn group_names(p: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  var cls = false
+  while i < p.len:
+    let ch = p[i]
+    if ch == '\\':
+      i += 2
+      continue
+    if cls:
+      if ch == ']': cls = false
+    elif ch == '[':
+      cls = true
+      if i + 1 < p.len and p[i + 1] == ']': i += 1
+    elif ch == '(':
+      if i + 1 < p.len and p[i + 1] == '?':
+        var j = i + 2
+        if j < p.len and p[j] == 'P': j += 1
+        if j < p.len and p[j] == '<':
+          let k = p.find(">", j)
+          if k > j: out.push(p[j + 1..k])
+      else: out.push("")
+    i += 1
+  return out
+
+fn is_word(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+# regexp.Expand's template for a match of s
+fn expand(tmpl: Str, s: Str, m: re.Match, names: [Str]) -> Str:
+  var out = ""
+  var i = 0
+  while i < tmpl.len:
+    let ch = tmpl[i]
+    if ch != '$' or i + 1 >= tmpl.len:
+      out += tmpl[i..i + 1]
+      i += 1
+      continue
+    if tmpl[i + 1] == '$':
+      out += "$"
+      i += 2
+      continue
+    var name = ""
+    var j = i + 1
+    var ok = false
+    if tmpl[j] == '{':
+      var k = j + 1
+      while k < tmpl.len and is_word(tmpl[k]): k += 1
+      if k < tmpl.len and tmpl[k] == '}' and k > j + 1:
+        name = tmpl[j + 1..k]
+        j = k + 1
+        ok = true
+    else:
+      var k = j
+      while k < tmpl.len and is_word(tmpl[k]): k += 1
+      if k > j:
+        name = tmpl[j..k]
+        j = k
+        ok = true
+    if not ok:
+      out += "$"
+      i += 1
+      continue
+    i = j
+    var idx = -1
+    var num = true
+    for bi in 0..name.len:
+      if name[bi] < '0' or name[bi] > '9': num = false
+    if num:
+      let v = int(name) else -1
+      if name.len < 10: idx = v
+    else:
+      for gi in 0..names.len:
+        if names[gi] == name:
+          idx = gi + 1
+          break
+    if idx >= 0 and idx <= names.len:
+      if gs = re.group(m, s, idx): out += gs
+  return out
+
+fn importas(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  let no_unaliased = tail_core.sbool(c, "importas", "no-unaliased", false)
+  let no_extra = tail_core.sbool(c, "importas", "no-extra-aliases", false)
+  var rpkgs: [Str] = []
+  var raliases: [Str] = []
+  let al = tail_core.sset(c, "importas", "alias")
+  if al >= 0 and c.d.kind[al] == doc.K_SEQ:
+    for it in c.d.kids[al]:
+      let pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+      if pk == "": continue
+      let a = doc.str_of(c.d, doc.get(c.d, it, "alias"), "")
+      # (aliasList.Set: a value whose last colon is at 0 or 1 is refused)
+      let v = pk + ":" + a
+      var lc = v.len - 1
+      while lc >= 0 and v[lc] != ':': lc -= 1
+      if lc <= 1: continue
+      rpkgs.push(v[0..lc])
+      raliases.push(v[lc + 1..v.len])
+  var rules: [rx.Rx] = []
+  var rnames: [[Str]] = []
+  for x in rpkgs:
+    rules.push(rx.compile("^" + x + "$"))
+    rnames.push(group_names(x))
+  for fi in 0..p.roots.len:
+    for im in ast.items(t, t.b[p.roots[fi]]):
+      let nn = t.a[im]
+      if not no_unaliased and nn <= 0: continue
+      var alias = ""
+      if nn > 0: alias = tail_core.nm(t, nn)
+      if alias == "." or alias.startswith("_"): continue
+      let lit = tail_core.nm(t, t.b[im])
+      let path = tc.unquote(lit)
+      # (cgo's output, which golangci-lint lints, has no import "C")
+      if path == "C": continue
+      var exists = false
+      var required = ""
+      for ri in 0..rules.len:
+        if not rules[ri].ok: continue
+        if r = rules[ri].r:
+          if m = re.search(r, path):
+            exists = true
+            let ms = re.group(m, path, 0) else ""
+            if ms.len == 0: exists = false
+            else: required = expand(raliases[ri], path, m, rnames[ri])
+            break
+      if exists and required != alias:
+        var msg = "import " + go_quote(path) + " imported as " + go_quote(alias) + " but must be " + go_quote(required) + " according to config"
+        if alias == "": msg = "import " + go_quote(path) + " imported without alias but must be with alias " + go_quote(required) + " according to config"
+        tail_core.report_fix(&l, fi, t.pos[im], "importas", msg, ia_edits(g, l.pi, fi, im, path, alias, required, "Use correct alias"))
+      elif not exists and no_extra:
+        tail_core.report_fix(&l, fi, t.pos[im], "importas", "import " + go_quote(path) + " has alias " + go_quote(alias) + " which is not part of config", ia_edits(g, l.pi, fi, im, path, alias, "", "remove alias"))
+
+fn ia_edits(g: tc.Prog, pi: Int, fi: Int, im: Int, path: Str, original: Str, required: Str, label: Str) -> Str:
+  let t = g.pk[pi].t
+  var line = go_quote(path)
+  if required != "": line = required + " " + line
+  var starts = [t.pos[im]]
+  var ends = [t.end[im]]
+  var texts = [line]
+  var repl = required + ""
+  if required == "":
+    let parts = path.split("/")
+    repl = parts[parts.len - 1] + ""
+  # (the identifiers referring to this import's package name: its local name, resolved to a package)
+  let fr = g.pk[pi].roots[fi]
+  var st = [fr]
+  var found: [Int] = []
+  while st.len > 0:
+    let n = st.pop()
+    if t.k[n] == ast.N_SELECTOR:
+      let x = t.a[n]
+      if t.k[x] == ast.N_IDENT:
+        let o = g.pk[pi].use[x]
+        if o >= 0 and g.ok[o] == tc.O_PKGNAME and g.oaux[o] >= 0:
+          let q = g.oaux[o]
+          var pp = g.pk[q].path + ""
+          let sp = pp.find(" ")
+          if sp > 0: pp = pp[0..sp]
+          var want = original + ""
+          if want == "": want = g.pk[q].name + ""
+          if pp == path and tail_core.nm(t, x) == want: found.push(x)
+    push_kids_all(t, n, &st)
+  found.sort()
+  for x in found:
+    var e = t.end[x]
+    var rp = repl + ""
+    if repl == ".":
+      rp = ""
+      e += 1
+    starts.push(t.pos[x])
+    ends.push(e)
+    texts.push(rp)
+  return fix_json(label, starts, ends, texts)
+
+fn import_pkg_name(g: tc.Prog, pi: Int, path: Str) -> Str:
+  if path in g.bypath:
+    let q = g.bypath[path]
+    return g.pk[q].name + ""
+  return ""
+
+fn push_kids_all(t: ast.Ast, n: Int, var st: [Int]):
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    for i in 0..t.b[n]: st.push(t.L[t.a[n] + i])
+    return
+  for x in [t.a[n], t.b[n], t.c[n], t.d[n]]:
+    if x > 0: st.push(x)
+
+# strconv.Quote
+fn go_quote(s: Str) -> Str:
+  var out = "\""
+  for cp in s.codes():
+    if cp == 34: out += "\\\""
+    elif cp == 92: out += "\\\\"
+    elif cp == 7: out += "\\a"
+    elif cp == 8: out += "\\b"
+    elif cp == 12: out += "\\f"
+    elif cp == 10: out += "\\n"
+    elif cp == 13: out += "\\r"
+    elif cp == 9: out += "\\t"
+    elif cp == 11: out += "\\v"
+    elif cp < 32 or cp == 127: out += "\\x" + hex2(cp)
+    else: out += chr(cp)
+  return out + "\""
+
+fn hex2(v: Int) -> Str:
+  let d = "0123456789abcdef"
+  return d[(v >> 4) & 15..((v >> 4) & 15) + 1] + d[v & 15..(v & 15) + 1]
+
+# What the linters' setup logs as errors (golangci-lint goes on): importas's settings
+fn config_errors(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  if not cfg.is_enabled(c, "importas"): return out
+  var pk_seen: {Str: Str} = {}
+  var al_seen: {Str: Str} = {}
+  let al = tail_core.sset(c, "importas", "alias")
+  if al < 0 or c.d.kind[al] != doc.K_SEQ: return out
+  for it in c.d.kids[al]:
+    let pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+    let a = doc.str_of(c.d, doc.get(c.d, it, "alias"), "")
+    if pk == "":
+      out.push("invalid configuration, empty package: pkg=" + pk + " alias=" + a)
+      continue
+    if pk in pk_seen: out.push("invalid configuration, multiple aliases for the same package: pkg=" + pk + " aliases=[" + a + "," + pk_seen[pk] + "]")
+    else: pk_seen[pk] = a + ""
+    if a in al_seen and a != "" and a.find("$") < 0: out.push("invalid configuration, multiple packages with the same alias: alias=" + a + " packages=[" + pk + "," + al_seen[a] + "]")
+    else: al_seen[a] = pk + ""
+    let v = pk + ":" + a
+    var lc = v.len - 1
+    while lc >= 0 and v[lc] != ':': lc -= 1
+    if lc <= 1: out.push("failed to parse configuration: import flag must be of form path:alias")
+  return out
+
+# ---- shared: go/parser's object resolution, comment groups
+
+fn resolution(t: ast.Ast, roots: [Int]) -> resolve.Res:
+  var r = resolve.new_res(t.k.len)
+  for root in roots: resolve.resolve_file(t, &r, root)
+  return r
+
+# go/parser's comment groups of file fi: each group's comments' indexes into p.comments[fi] (start, count)
+fn cgroups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  while i < cm.len:
+    let gs = i
+    var n = 1
+    if cm[i + 2] > 0 and pkg.line_of(lines, cm[i + 2]) == pkg.line_of(lines, cm[i]): n = 0
+    var endl = pkg.line_of(lines, cm[i + 1])
+    var j = i + 3
+    while j < cm.len and cm[j + 2] == cm[gs + 2] and pkg.line_of(lines, cm[j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[j + 1])
+      j += 3
+    out.push(gs / 3)
+    out.push((j - gs) / 3)
+    i = j
+  return out
+
+# CommentGroup.Text of comments k0..k0+n of file fi
+fn group_text(p: pkg.Pkg, fi: Int, k0: Int, n: Int) -> Str:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  var lines: [Str] = []
+  for k in k0..k0 + n:
+    var c = src[cm[3 * k]..cm[3 * k + 1]]
+    if c.startswith("//"):
+      c = c[2..c.len]
+      if c.len > 0 and c[0] == ' ': c = c[1..c.len]
+      elif is_directive(c): continue
+    else: c = c[2..c.len - 2]
+    for ln in c.split("\n"): lines.push(ln.rstrip() + "")
+  # (leading and trailing blank lines dropped, runs of blank lines made one)
+  var out: [Str] = []
+  var n2 = 0
+  for ln in lines:
+    if ln != "" or (n2 > 0 and out[n2 - 1] != ""):
+      out.push(ln + "")
+      n2 += 1
+  while out.len > 0 and out[out.len - 1] == "": let _ = out.pop()
+  if out.len == 0: return ""
+  return "\n".join(out) + "\n"
+
+# go/ast's isDirective: //line, //extern, //export, or [a-z0-9]+:[a-z0-9]
+fn is_directive(c: Str) -> Bool:
+  if c.startswith("line ") or c.startswith("extern ") or c.startswith("export "): return true
+  let col = c.find(":")
+  if col <= 0 or col + 1 >= c.len: return false
+  for i in 0..col:
+    let b = c[i]
+    if not ((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')): return false
+  let b = c[col + 1]
+  return (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')
+
+# ---- makezero (ashanbrown/makezero v2.2.1)
+
+fn makezero(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let always = tail_core.sbool(c, "makezero", "always", false)
+  let pi = l.pi
+  let r = resolution(g.pk[pi].t, g.pk[pi].roots)
+  for fi in 0..g.pk[pi].roots.len:
+    # (the lines where a comment group starting there reads "nozero")
+    var nozero: {Int: Bool} = {}
+    let gr = cgroups(p, fi)
+    var gi = 0
+    while gi < gr.len:
+      let txt = group_text(p, fi, gr[gi], gr[gi + 1])
+      if mz_nozero(txt): nozero[tail_core.line(p, fi, p.comments[fi][3 * gr[gi]])] = true
+      gi += 2
+    var recorded: {Int: Bool} = {}
+    var st = [g.pk[pi].roots[fi]]
+    while st.len > 0:
+      let n = st.pop()
+      let k = g.pk[pi].t.k[n]
+      if k == ast.N_CALL:
+        let f = g.pk[pi].t.a[n]
+        if g.pk[pi].t.k[f] == ast.N_IDENT and tail_core.nm(g.pk[pi].t, f) == "append" and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) > 0:
+          let a0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0)
+          if g.pk[pi].t.k[a0] == ast.N_IDENT and r.obj[a0] >= 0 and (r.obj[a0] in recorded) and not (tail_core.line(p, fi, g.pk[pi].t.pos[f]) in nozero):
+            tail_core.report(g, &l, f, g.pk[pi].t.pos[f], "makezero", "append to slice `" + tail_core.nm(g.pk[pi].t, a0) + "` with non-zero initialized length")
+      elif k == ast.N_ASSIGN:
+        let lhs = ast.items(g.pk[pi].t, g.pk[pi].t.a[n])
+        let rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+        for i in 0..rhs.len:
+          let rr = rhs[i]
+          if g.pk[pi].t.k[rr] != ast.N_CALL: continue
+          let f = g.pk[pi].t.a[rr]
+          if g.pk[pi].t.k[f] != ast.N_IDENT or tail_core.nm(g.pk[pi].t, f) != "make": continue
+          if i >= lhs.len: continue
+          let left = lhs[i]
+          if ast.count(g.pk[pi].t, g.pk[pi].t.b[rr]) != 2: continue
+          let a0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[rr], 0)
+          let a1 = ast.item(g.pk[pi].t, g.pk[pi].t.b[rr], 1)
+          if not mz_is_slice(&g, fs, pi, r, a0): continue
+          if g.pk[pi].t.k[a1] == ast.N_BASICLIT and g.pk[pi].t.f[a1] == scan.T_INT and tail_core.nm(g.pk[pi].t, a1) == "0": continue
+          if always and not (tail_core.line(p, fi, g.pk[pi].t.pos[f]) in nozero):
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "makezero", "slice `" + format.expr(g.pk[pi].t, left) + "` does not have non-zero initial length")
+          if g.pk[pi].t.k[left] == ast.N_IDENT and r.obj[left] >= 0: recorded[r.obj[left]] = true
+      vet_kids(g.pk[pi].t, n, &st)
+
+fn mz_nozero(txt: Str) -> Bool:
+  var i = 0
+  while i < txt.len and (txt[i] == ' ' or (int(txt[i]) >= 9 and int(txt[i]) <= 13)): i += 1
+  if not txt[i..txt.len].startswith("nozero"): return false
+  let j = i + 6
+  if j >= txt.len: return true
+  return not is_word(txt[j])
+
+fn mz_is_slice(var g: tc.Prog, fs: Fs, pi: Int, r: resolve.Res, n0: Int) -> Bool:
+  var n = n0
+  if g.pk[pi].t.k[n] == ast.N_IDENT:
+    let o = r.obj[n]
+    if o < 0:
+      let to = g.pk[pi].use[n]
+      if to < 0: return false
+      let ty = tc.obj_type(&g, fs, to)
+      return mz_slice_type(&g, fs, ty)
+    let d = r.decl[o]
+    if d < 0 or g.pk[pi].t.k[d] != ast.N_TYPESPEC: return false
+    n = g.pk[pi].t.c[d]
+  if g.pk[pi].t.k[n] == ast.N_SELECTOR:
+    var to = g.pk[pi].use[g.pk[pi].t.b[n]]
+    if to < 0: to = g.pk[pi].sobj.get(n, -1)
+    if to < 0: return false
+    let ty = tc.obj_type(&g, fs, to)
+    return mz_slice_type(&g, fs, ty)
+  return g.pk[pi].t.k[n] == ast.N_ARRAYTYPE and g.pk[pi].t.a[n] < 0
+
+fn mz_slice_type(var g: tc.Prog, fs: Fs, ty: Int) -> Bool:
+  if ty <= 0: return false
+  let u = tc.under(&g, fs, ty)
+  return u > 0 and g.tk[u] == tc.TY_SLICE
+
+# vet.push_kids's order without the import: children pushed so they pop in source order
+fn vet_kids(t: ast.Ast, n: Int, var st: [Int]):
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    var i = t.b[n] - 1
+    while i >= 0:
+      st.push(t.L[t.a[n] + i])
+      i -= 1
+    return
+  for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+    if x <= 0: continue
+    if t.k[x] == ast.N_LIST:
+      var i = t.b[x] - 1
+      while i >= 0:
+        st.push(t.L[t.a[x] + i])
+        i -= 1
+    else: st.push(x)
+
+# ---- forcetypeassert (gostaticanalysis/forcetypeassert v0.2.0)
+
+fn is_any_type(var g: tc.Prog, fs: Fs, pi: Int, te: Int) -> Bool:
+  let fi = g.pk[pi].t.file[te]
+  let ty = tc.expr(&g, fs, pi, fi, te, -1)
+  if ty <= 0: return false
+  if ty == g.any_t: return true
+  return g.tk[ty] == tc.TY_IFACE and g.tb[ty] == 0 and tc.tlist(g, ty).len == 0
+
+# The first type assertion in exprs (function literals not entered)
+fn find_assert(t: ast.Ast, exprs: [Int]) -> Int:
+  for e in exprs:
+    var st = [e]
+    while st.len > 0:
+      let n = st.pop()
+      let k = t.k[n]
+      if k == ast.N_FUNCLIT: continue
+      if k == ast.N_TYPEASSERT: return n
+      vet_kids(t, n, &st)
+  return -1
+
+fn forcetypeassert(var g: tc.Prog, fs: Fs, var l: L):
+  let pi = l.pi
+  var roots: [Int] = []
+  for r in g.pk[pi].roots: roots.push(r)
+  for root in roots:
+    var st = [root]
+    while st.len > 0:
+      let n = st.pop()
+      let k = g.pk[pi].t.k[n]
+      var descend = true
+      if k == ast.N_ASSIGN or k == ast.N_VALUESPEC:
+        var lhs_n = 0
+        var rhs: [Int] = []
+        if k == ast.N_ASSIGN:
+          lhs_n = ast.count(g.pk[pi].t, g.pk[pi].t.a[n])
+          rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+        else:
+          lhs_n = ast.count(g.pk[pi].t, g.pk[pi].t.a[n])
+          rhs = ast.items(g.pk[pi].t, g.pk[pi].t.c[n])
+        let tae = find_assert(g.pk[pi].t, rhs)
+        if tae > 0:
+          if rhs.len == 1 and g.pk[pi].t.k[rhs[0]] == ast.N_CALL:
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "right hand must be only type assertion")
+            descend = false
+          elif rhs.len > 1:
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "right hand must be only type assertion")
+            descend = false
+          elif lhs_n != 2 and g.pk[pi].t.b[tae] > 0 and not is_any_type(&g, fs, pi, g.pk[pi].t.b[tae]):
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "type assertion must be checked")
+            descend = false
+          elif lhs_n == 2: descend = false
+      elif k == ast.N_TYPEASSERT:
+        descend = false
+        if g.pk[pi].t.b[n] > 0 and not is_any_type(&g, fs, pi, g.pk[pi].t.b[n]):
+          tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "type assertion must be checked")
+      if descend: vet_kids(g.pk[pi].t, n, &st)
+
+# ---- goprintffuncname (golangci/go-printf-func-name v0.1.1)
+
+fn goprintffuncname(g: tc.Prog, var l: L, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  for n in nodes:
+    if t.k[n] != ast.N_FUNCDECL: continue
+    let ft = t.c[n]
+    if ast.count(t, t.c[ft]) != 0: continue
+    let ps = ast.items(t, t.b[ft])
+    if ps.len < 2: continue
+    let fp = ps[ps.len - 2]
+    let fty = t.b[fp]
+    if t.k[fty] != ast.N_IDENT or tail_core.nm(t, fty) != "string": continue
+    let nms = t.a[fp]
+    if ast.count(t, nms) == 0 or tail_core.nm(t, ast.item(t, nms, ast.count(t, nms) - 1)) != "format": continue
+    let aty = t.b[ps[ps.len - 1]]
+    if t.k[aty] != ast.N_ELLIPSIS: continue
+    let el = t.a[aty]
+    var any = false
+    if t.k[el] == ast.N_IFACETYPE: any = ast.count(t, t.a[el]) == 0
+    elif t.k[el] == ast.N_IDENT: any = tail_core.nm(t, el) == "any"
+    if not any: continue
+    let name = tail_core.nm(t, t.b[n])
+    if name.endswith("f"): continue
+    tail_core.report(g, &l, n, t.pos[n], "goprintffuncname", "printf-like formatting function '" + name + "' should be named '" + name + "f'")
+
+# ---- gocheckcompilerdirectives (4d63.com/gocheckcompilerdirectives v1.4.0)
+
+fn gocheckcompilerdirectives(var l: L, p: pkg.Pkg):
+  let known = ["build", "cgo_dynamic_linker", "cgo_export_dynamic", "cgo_export_static", "cgo_import_dynamic", "cgo_import_static", "cgo_ldflag", "cgo_unsafe_args", "debug", "embed", "fix", "generate", "linkname", "nocheckptr", "noescape", "noinline", "nointerface", "norace", "nosplit", "notinheap", "nowritebarrier", "nowritebarrierrec", "systemstack", "uintptrescapes", "uintptrkeepalive", "wasmimport", "wasmexport", "yeswritebarrierrec"]
+  for fi in 0..p.paths.len:
+    let cm = p.comments[fi]
+    var i = 0
+    while i < cm.len:
+      let text = p.srcs[fi][cm[i]..cm[i + 1]]
+      let pos = cm[i]
+      i += 3
+      if not text.startswith("//"): continue
+      var start = 2
+      var spaces = 0
+      while start + spaces < text.len and text[start + spaces] == ' ': spaces += 1
+      start += spaces
+      if not text[start..text.len].startswith("go:"): continue
+      start += 3
+      let end = text[start..text.len].find(" ")
+      if end <= 0: continue
+      let directive = text[start..start + end]
+      let prefix = text[0..start + end]
+      if spaces > 0: tail_core.report_fix(&l, fi, pos, "gocheckcompilerdirectives", "compiler directive contains space: " + prefix, "")
+      if not (directive in known): tail_core.report_fix(&l, fi, pos, "gocheckcompilerdirectives", "compiler directive unrecognized: " + prefix, "")
+
+# ---- gochecknoglobals (4d63.com/gochecknoglobals v0.2.2)
+
+# Whether a node at n_pos has a //go:embed comment group associated with it by ast.NewCommentMap:
+# the groups after pe (where what comes before ends) and before n_pos, except those that belong to
+# what comes before (starting on its last line, or on the next one with a blank line after them)
+fn embed_above(p: pkg.Pkg, fi: Int, groups: [Int], pe: Int, n_pos: Int) -> Bool:
+  let cm = p.comments[fi]
+  let nl = tail_core.line(p, fi, n_pos)
+  var gi = 0
+  while gi < groups.len:
+    let k0 = groups[gi]
+    let cnt = groups[gi + 1]
+    gi += 2
+    let gs = cm[3 * k0]
+    let gend = cm[3 * (k0 + cnt - 1) + 1]
+    if gend > n_pos: break
+    if gs < pe: continue
+    let prev = cm[3 * k0 + 2]
+    let gl = tail_core.line(p, fi, gs)
+    let gel = tail_core.line(p, fi, gend)
+    if prev > 0:
+      let pl = tail_core.line(p, fi, prev)
+      if pl == gl or (pl + 1 == gl and gel + 1 < nl): continue
+    for k in k0..k0 + cnt:
+      if p.srcs[fi][cm[3 * k]..cm[3 * k + 1]].startswith("//go:embed "): return true
+  return false
+
+fn gochecknoglobals(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let groups = cgroups(p, fi)
+    var pe = 0
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].roots[fi]]):
+      let dpe = pe
+      pe = g.pk[pi].t.end[d]
+      if g.pk[pi].t.k[d] != ast.N_GENDECL or g.pk[pi].t.f[d] != scan.K_VAR: continue
+      if embed_above(p, fi, groups, dpe, g.pk[pi].t.pos[d]): continue
+      for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+        var only = false
+        for v in ast.items(g.pk[pi].t, g.pk[pi].t.c[sp]):
+          if gng_allowed(&g, fs, pi, p, fi, groups, d, v):
+            only = true
+            continue
+          only = false
+          break
+        if only: continue
+        for nn in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+          if gng_allowed(&g, fs, pi, p, fi, groups, d, nn): continue
+          tail_core.report(g, &l, nn, g.pk[pi].t.pos[nn], "gochecknoglobals", tail_core.nm(g.pk[pi].t, nn) + " is a global variable")
+
+fn gng_allowed(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, fi: Int, groups: [Int], d: Int, v: Int) -> Bool:
+  let k = g.pk[pi].t.k[v]
+  if k == ast.N_IDENT:
+    let name = tail_core.nm(g.pk[pi].t, v)
+    if name == "_" or name == "version": return true
+    var prefix = "err"
+    if tail_core.nm(g.pk[pi].t, v).len > 0 and is_upper_start(name): prefix = "Err"
+    if name.startswith(prefix):
+      let o = g.pk[pi].use[v]
+      if o >= 0:
+        let ty = tc.obj_type(&g, fs, o)
+        if ty > 0 and tc.implements_error(&g, fs, ty): return true
+    # (identHasEmbedComment: the identifier's ValueSpec, when the parser resolved it, has the comment;
+    # a declared name's spec is the one its declaration is in)
+    var spe = g.pk[pi].t.pos[d]
+    for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+      var mine = false
+      for nn in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+        if nn == v: mine = true
+      if mine:
+        if g.pk[pi].t.pos[sp] != g.pk[pi].t.pos[d] and embed_above(p, fi, groups, spe, g.pk[pi].t.pos[sp]): return true
+        break
+      spe = g.pk[pi].t.end[sp]
+    return false
+  if k == ast.N_CALL:
+    let f = g.pk[pi].t.a[v]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR: return gng_sel(g.pk[pi].t, f)
+  if k == ast.N_COMPOSITE:
+    let f = g.pk[pi].t.a[v]
+    if f > 0 and g.pk[pi].t.k[f] == ast.N_SELECTOR: return gng_sel(g.pk[pi].t, f)
+  return false
+
+fn gng_sel(t: ast.Ast, f: Int) -> Bool:
+  let x = t.a[f]
+  if t.k[x] != ast.N_IDENT: return false
+  return tail_core.nm(t, x) == "regexp" and tail_core.nm(t, t.b[f]) == "MustCompile"
+
+fn is_upper_start(s: Str) -> Bool:
+  let cs = s.codes()
+  if cs.len == 0: return false
+  return chr(cs[0]).is_upper()
+
+# ---- godox (matoous/godox v1.1.0)
+
+fn godox(var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  var kws = tail_core.sstrs(c, "godox", "keywords")
+  if kws.len == 0: kws = ["TODO", "BUG", "FIXME"]
+  let joined = "/".join(kws)
+  for fi in 0..p.paths.len:
+    let cm = p.comments[fi]
+    var i = 0
+    while i < cm.len:
+      let text = p.srcs[fi][cm[i]..cm[i + 1]]
+      let pos = cm[i]
+      i += 3
+      var body = text + ""
+      if text[1] == '/':
+        body = text[2..text.len]
+        if body.startswith(" "): body = body[1..body.len]
+      elif text[1] == '*': body = text[2..text.len - 2]
+      # (the column right after the comment's first character, on its first line)
+      let at = pos + 1
+      for ln0 in body.split("\n"):
+        var ln = ln0 + ""
+        if ln.endswith("\r"): ln = ln[0..ln.len - 1]
+        let sc = ln.strip()
+        if sc.len < 4: continue
+        for kw in kws:
+          if sc.len < kw.len: continue
+          if not tail_core_eqfold(kw, sc[0..kw.len]): continue
+          if alnum_adjacent(sc[kw.len..sc.len]): continue
+          var shown = sc + ""
+          if sc.len > 40:
+            let cs = sc.codes()
+            if cs.len > 40:
+              var tr = ""
+              for q in 0..40: tr += chr(cs[q])
+              shown = tr + "..."
+            else: shown = sc + "..."
+          tail_core.report_fix(&l, fi, at, "godox", "Line contains " + joined + ": " + go_quote(shown), "")
+          break
+
+fn tail_core_eqfold(a: Str, b: Str) -> Bool:
+  return a.lower() == b.lower()
+
+fn alnum_adjacent(rest: Str) -> Bool:
+  if rest.len == 0: return false
+  let c = rest[0]
+  if c == ':' or c == ' ' or c == '(': return false
+  let cs = rest.codes()
+  if cs.len == 0: return false
+  let ch = chr(cs[0])
+  return ch.is_alpha() or ch.is_digit() or (cs[0] >= 0x80 and ch.is_alnum())
+
+# ---- funcorder (manuelarte/funcorder v0.6.0)
+
+type FoHolder:
+  st: Int
+  ctors: [Int]
+  methods: [Int]
+
+fn fo_ident(t: ast.Ast, e: Int) -> Int:
+  if e <= 0: return -1
+  if t.k[e] == ast.N_STAR: return fo_ident(t, t.a[e])
+  if t.k[e] == ast.N_IDENT: return e
+  return -1
+
+fn fo_q(s: Str) -> Str:
+  return go_quote(s)
+
+fn funcorder(g: tc.Prog, var l: L, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  let f_ctor = tail_core.sbool(c, "funcorder", "constructor", true)
+  let f_meth = tail_core.sbool(c, "funcorder", "struct-method", true)
+  let f_alpha = tail_core.sbool(c, "funcorder", "alphabetical", false)
+  let f_func = tail_core.sbool(c, "funcorder", "function", false)
+  var names: [Str] = []
+  var hs: {Str: FoHolder} = {}
+  var tops: [Int] = []
+  var started = false
+  for ni in 0..nodes.len + 1:
+    let n = -1 if ni == nodes.len else nodes[ni]
+    let k = 0 if n < 0 else t.k[n]
+    if n < 0 or k == ast.N_FILE:
+      if started: fo_analyze(g, &l, t, names, hs, tops, f_ctor, f_meth, f_alpha, f_func)
+      started = true
+      names = []
+      hs = {}
+      tops = []
+      continue
+    if k == ast.N_FUNCDECL:
+      let name = tail_core.nm(t, t.b[n])
+      let recv = t.a[n]
+      if f_func and recv < 0: tops.push(n)
+      # (a constructor: exported, no receiver, named New... or Must..., its first result T or *T)
+      var ctor = -1
+      if recv < 0 and is_upper_start(name) and ast.count(t, t.c[t.c[n]]) > 0:
+        let ln = name.lower()
+        if (ln.startswith("new") and name.len > 3) or (ln.startswith("must") and name.len > 4):
+          ctor = fo_ident(t, t.b[ast.item(t, t.c[t.c[n]], 0)])
+      if ctor > 0:
+        let sn = tail_core.nm(t, ctor)
+        if not (sn in hs):
+          hs[sn] = FoHolder(-1, [], [])
+          names.push(sn + "")
+        hs[sn].ctors.push(n)
+        continue
+      if recv >= 0 and ast.count(t, recv) == 1:
+        let id = fo_ident(t, t.b[ast.item(t, recv, 0)])
+        if id > 0:
+          let sn = tail_core.nm(t, id)
+          if not (sn in hs):
+            hs[sn] = FoHolder(-1, [], [])
+            names.push(sn + "")
+          hs[sn].methods.push(n)
+    elif k == ast.N_TYPESPEC:
+      let sn = tail_core.nm(t, t.a[n])
+      if not (sn in hs):
+        hs[sn] = FoHolder(-1, [], [])
+        names.push(sn + "")
+      hs[sn].st = n
+
+fn fo_analyze(g: tc.Prog, var l: L, t: ast.Ast, names: [Str], hs: {Str: FoHolder}, tops: [Int], f_ctor: Bool, f_meth: Bool, f_alpha: Bool, f_func: Bool):
+  for sn in names:
+    let h = hs[sn]
+    if h.st < 0: continue
+    var ms: [Int] = []
+    for m in h.methods: ms.push(m)
+    ms.sort(key: fn(m) => t.pos[m])
+    let stn = fo_q(sn)
+    if f_ctor:
+      for i in 0..h.ctors.len:
+        let ct = h.ctors[i]
+        let cn = tail_core.nm(t, t.b[ct])
+        if t.pos[ct] < t.pos[h.st]: tail_core.report(g, &l, ct, t.pos[ct], "funcorder", "constructor " + fo_q(cn) + " for struct " + stn + " should be placed after the struct declaration")
+        if ms.len > 0 and t.pos[ct] > t.pos[ms[0]]: tail_core.report(g, &l, ct, t.pos[ct], "funcorder", "constructor " + fo_q(cn) + " for struct " + stn + " should be placed before struct method " + fo_q(tail_core.nm(t, t.b[ms[0]])))
+        if f_alpha and i < h.ctors.len - 1:
+          let nx = tail_core.nm(t, t.b[h.ctors[i + 1]])
+          if cn > nx: tail_core.report(g, &l, h.ctors[i + 1], t.pos[h.ctors[i + 1]], "funcorder", "constructor " + fo_q(nx) + " for struct " + stn + " should be placed before constructor " + fo_q(cn))
+    if f_meth:
+      var last = -1
+      for m in ms:
+        if not is_upper_start(tail_core.nm(t, t.b[m])): continue
+        if last < 0 or t.pos[last] < t.pos[m]: last = m
+      if last >= 0:
+        for m in ms:
+          if is_upper_start(tail_core.nm(t, t.b[m])) or t.pos[m] >= t.pos[last]: continue
+          tail_core.report(g, &l, m, t.pos[m], "funcorder", "unexported method " + fo_q(tail_core.nm(t, t.b[m])) + " for struct " + stn + " should be placed after the exported method " + fo_q(tail_core.nm(t, t.b[last])))
+      if f_alpha:
+        var ex: [Int] = []
+        var un: [Int] = []
+        for m in ms:
+          if is_upper_start(tail_core.nm(t, t.b[m])): ex.push(m)
+          else: un.push(m)
+        for grp in [ex, un]:
+          for i in 0..grp.len - 1:
+            let a = tail_core.nm(t, t.b[grp[i]])
+            let b = tail_core.nm(t, t.b[grp[i + 1]])
+            if a > b: tail_core.report(g, &l, grp[i + 1], t.pos[grp[i + 1]], "funcorder", "method " + fo_q(b) + " for struct " + stn + " should be placed before method " + fo_q(a))
+  if f_func:
+    var last = -1
+    for f in tops:
+      let fnm = tail_core.nm(t, t.b[f])
+      if fnm == "init" or not is_upper_start(fnm): continue
+      if last < 0 or t.pos[f] > t.pos[last]: last = f
+    if last < 0: return
+    for f in tops:
+      let fnm = tail_core.nm(t, t.b[f])
+      if fnm == "init": continue
+      if is_upper_start(fnm) or t.pos[f] >= t.pos[last]: continue
+      tail_core.report(g, &l, f, t.pos[f], "funcorder", "unexported function " + fo_q(fnm) + " should be placed after the exported function " + fo_q(tail_core.nm(t, t.b[last])))
+
+# ---- exptostd (ldez/exptostd v0.4.5)
+
+fn ets_maps(name: Str) -> Str:
+  if name == "Keys": return "slices.AppendSeq(make([]T, 0, len(data)), maps.Keys(data))"
+  if name == "Values": return "slices.AppendSeq(make([]T, 0, len(data)), maps.Values(data))"
+  if name in ["Equal", "EqualFunc", "Clone", "Copy", "DeleteFunc"]: return "maps." + name + "()"
+  if name == "Clear": return "clear()"
+  return ""
+
+fn ets_slices(name: Str) -> Str:
+  if name in ["Equal", "EqualFunc", "Compare", "CompareFunc", "Index", "IndexFunc", "Contains", "ContainsFunc", "Insert", "Delete", "DeleteFunc", "Replace", "Clone", "Compact", "CompactFunc", "Grow", "Clip", "Reverse", "Sort", "SortFunc", "SortStableFunc", "IsSorted", "IsSortedFunc", "Min", "MinFunc", "Max", "MaxFunc", "BinarySearch", "BinarySearchFunc"]: return "slices." + name + "()"
+  return ""
+
+# Whether identifier x names the import of path (types.PkgName, its package's path)
+fn ets_pkg_is(g: tc.Prog, pi: Int, x: Int, path: Str) -> Bool:
+  let o = g.pk[pi].use[x]
+  if o < 0 or g.ok[o] != tc.O_PKGNAME or g.oaux[o] < 0: return false
+  var pp = g.pk[g.oaux[o]].path + ""
+  let sp = pp.find(" ")
+  if sp > 0: pp = pp[0..sp]
+  return pp == path
+
+type Ets:
+  keep: Bool
+  issues: [pkg.Issue]
+
+fn ets_args(t: ast.Ast, call: Int) -> Str:
+  var parts: [Str] = []
+  for a in ast.items(t, t.b[call]): parts.push(format.expr(t, a))
+  var s = ", ".join(parts)
+  if t.f[call] == 1: s += "..."
+  return s
+
+fn ets_call(g: tc.Prog, pi: Int, var l: L, p: pkg.Pkg, call: Int, sel: Int, path: Str, text: Str, gov: Int, var keep: Bool) -> Bool:
+  let t = g.pk[pi].t
+  let x = t.a[sel]
+  if text == "" or 121 > gov or (text.startswith("slices.AppendSeq") and 123 > gov) or not ets_pkg_is(g, pi, x, path):
+    keep = true
+    return false
+  let name = tail_core.nm(t, t.b[sel])
+  let fi = t.file[call]
+  let msg = path + "." + name + "() can be replaced by " + text
+  var fix = ""
+  if (name == "Clear" or name == "Keys" or name == "Values") and path.endswith("maps"):
+    var whole = src_print(p.srcs[fi], t.pos[call], fparse.CALL, false, true)
+    if whole == "": whole = format.expr(t, call)
+    let head = format.expr(t, t.a[call])
+    let rest = whole[head.len..whole.len]
+    if name == "Clear": fix = fix_json("", [t.pos[call]], [t.end[call]], ["clear" + rest])
+    else:
+      var inner = rest
+      if t.f[call] == 1: inner = inner[0..inner.len - 4] + ")"
+      fix = fix_json("", [t.pos[call]], [t.end[call]], ["slices.AppendSeq(make([]FIXME, 0, len" + inner + "), " + whole + ")"])
+  l.out.push(pkg.Issue(fi, t.pos[call], "exptostd", msg, l.out.len, -1, "", false, fix))
+  return true
+
+fn ets_constraint(g: tc.Prog, pi: Int, var l: L, e: Int, gov: Int, var keep: Bool):
+  let t = g.pk[pi].t
+  if e <= 0: return
+  let k = t.k[e]
+  if k == ast.N_SELECTOR:
+    let x = t.a[e]
+    if t.k[x] != ast.N_IDENT: return
+    if not ets_pkg_is(g, pi, x, "golang.org/x/exp/constraints"): return
+    let name = tail_core.nm(t, t.b[e])
+    if name != "Ordered" or 121 > gov:
+      keep = true
+      return
+    let fix = fix_json("", [t.pos[e]], [t.end[e]], ["cmp.Ordered"])
+    l.out.push(pkg.Issue(t.file[e], t.pos[e], "exptostd", "golang.org/x/exp/constraints.Ordered can be replaced by cmp.Ordered", l.out.len, -1, "", false, fix))
+  elif k == ast.N_BINARY:
+    ets_constraint(g, pi, &l, t.a[e], gov, &keep)
+    ets_constraint(g, pi, &l, t.b[e], gov, &keep)
+  elif k == ast.N_UNARY: ets_constraint(g, pi, &l, t.a[e], gov, &keep)
+
+fn exptostd(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int]):
+  let pi = l.pi
+  var gov = tc.go_minor(fs, g.mod_dir)
+  if gov == 0: gov = 666
+  else: gov = int("1{gov}") else 116
+  let t = g.pk[pi].t
+  var imports: {Str: Int} = {}
+  var keep_maps = false
+  var keep_slices = false
+  var keep_cons = false
+  var sl = L(pi, [])
+  for n in nodes:
+    let k = t.k[n]
+    if k == ast.N_CALL:
+      let f = t.a[n]
+      if t.k[f] != ast.N_SELECTOR: continue
+      let x = t.a[f]
+      if t.k[x] != ast.N_IDENT: continue
+      let xn = tail_core.nm(t, x)
+      let sn = tail_core.nm(t, t.b[f])
+      if xn == "maps": let _ = ets_call(g, pi, &l, p, n, f, "golang.org/x/exp/maps", ets_maps(sn), gov, &keep_maps)
+      elif xn == "slices": let _ = ets_call(g, pi, &sl, p, n, f, "golang.org/x/exp/slices", ets_slices(sn), gov, &keep_slices)
+    elif k == ast.N_FUNCDECL:
+      for fl in ast.items(t, t.a[t.c[n]]): ets_constraint(g, pi, &l, t.b[fl], gov, &keep_cons)
+    elif k == ast.N_TYPESPEC:
+      for fl in ast.items(t, t.b[n]): ets_constraint(g, pi, &l, t.b[fl], gov, &keep_cons)
+      let ty = t.c[n]
+      if ty > 0 and t.k[ty] == ast.N_IFACETYPE:
+        for m in ast.items(t, t.a[ty]):
+          let mt = t.b[m]
+          if mt > 0 and (t.k[mt] == ast.N_BINARY or t.k[mt] == ast.N_SELECTOR): ets_constraint(g, pi, &l, mt, gov, &keep_cons)
+  # (the import specs, as the inspector meets them: by file; the last one for a path wins)
+  for root in g.pk[pi].roots:
+    for im in ast.items(t, t.b[root]):
+      let nn = t.a[im]
+      if nn > 0 and tail_core.nm(t, nn) != "": continue
+      let lit = tail_core.nm(t, t.b[im])
+      imports[lit[1..lit.len - 1]] = im
+  ets_import(g, pi, &l, imports, keep_maps, "golang.org/x/exp/maps", "maps")
+  if keep_slices:
+    for is in sl.out: l.out.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", l.out.len, -1, "", false, is.fix + ""))
+  else: ets_import(g, pi, &l, imports, false, "golang.org/x/exp/slices", "slices")
+  ets_import(g, pi, &l, imports, keep_cons, "golang.org/x/exp/constraints", "cmp")
+
+fn ets_import(g: tc.Prog, pi: Int, var l: L, imports: {Str: Int}, keep: Bool, path: Str, std: Str):
+  if keep or not (path in imports): return
+  let t = g.pk[pi].t
+  let im = imports[path]
+  let pn = t.b[im]
+  let lit = tail_core.nm(t, pn)
+  let q = lit[0..1]
+  let fix = fix_json("", [t.pos[pn]], [t.end[pn]], [q + std + q])
+  l.out.push(pkg.Issue(t.file[im], t.pos[im], "exptostd", "Import statement '" + path + "' may be replaced by '" + std + "'", l.out.len, -1, "", false, fix))
+
+# ---- fatcontext (go.augendre.info/fatcontext v0.10.1)
+
+type Fc:
+  pointers: Bool
+  loops: Bool
+  funclits: Bool
+
+fn fatcontext(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let fc = Fc(tail_core.sbool(c, "fatcontext", "check-struct-pointers", false), tail_core.sbool(c, "fatcontext", "check-loops", true), tail_core.sbool(c, "fatcontext", "check-function-literals", true))
+  let pi = l.pi
+  let r = resolution(g.pk[pi].t, g.pk[pi].roots)
+  var roots: [Int] = []
+  for x in g.pk[pi].roots: roots.push(x)
+  for root in roots:
+    # (preorder with each node's ancestors)
+    var st = [root]
+    var depth = [0]
+    var anc: [Int] = []
+    while st.len > 0:
+      let n = st.pop()
+      let d = depth.pop()
+      while anc.len > d: let _ = anc.pop()
+      let k = g.pk[pi].t.k[n]
+      if k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_FUNCLIT or k == ast.N_FUNCDECL:
+        fc_check(&g, fs, &l, p, fc, r, n, anc)
+      anc.push(n)
+      let before = st.len
+      vet_kids(g.pk[pi].t, n, &st)
+      for _ in before..st.len: depth.push(d + 1)
+
+fn fc_check(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, fc: Fc, r: resolve.Res, n: Int, anc: [Int]):
+  let pi = l.pi
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_FUNCLIT and fc_run_once(&g, fs, pi, n, anc): return
+  var body = -1
+  if k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_FUNCDECL: body = g.pk[pi].t.d[n]
+  else: body = g.pk[pi].t.b[n]
+  if body <= 0: return
+  let a = fc_find(&g, fs, pi, r, n, ast.items(g.pk[pi].t, g.pk[pi].t.a[body]))
+  if a < 0: return
+  var cat = ""
+  if k == ast.N_FOR or k == ast.N_RANGE: cat = "nested context in loop"
+  elif fc_pointer(&g, fs, pi, ast.item(g.pk[pi].t, g.pk[pi].t.a[a], 0)): cat = "potential nested context in struct pointer"
+  else: cat = "nested context in function literal"
+  if cat == "nested context in loop" and not fc.loops: return
+  if cat == "nested context in function literal" and not fc.funclits: return
+  if cat == "potential nested context in struct pointer" and not fc.pointers: return
+  var fix = ""
+  if cat != "potential nested context in struct pointer":
+    let t = g.pk[pi].t
+    var ls: [Str] = []
+    for x in ast.items(t, t.a[a]): ls.push(format.expr(t, x))
+    var rs: [Str] = []
+    for x in ast.items(t, t.b[a]): rs.push(format.expr(t, x))
+    var txt = ", ".join(ls) + " := " + ", ".join(rs)
+    let fi = t.file[a]
+    let pr = src_print(p.srcs[fi], t.pos[a], fparse.ASSIGN, true, false)
+    if pr != "": txt = pr
+    fix = ",\"SuggestedFixes\":[{{\"Message\":\"replace `=` with `:=`\",\"TextEdits\":[{{\"Pos\":{t.pos[a]},\"End\":{t.end[a]},\"NewText\":\"" + b64encode(txt) + "\"}}]}}]"
+  l.out.push(pkg.Issue(g.pk[pi].t.file[a], g.pk[pi].t.pos[a], "fatcontext", cat, l.out.len, -1, "", false, fix))
+
+fn fc_run_once(var g: tc.Prog, fs: Fs, pi: Int, lit: Int, anc: [Int]) -> Bool:
+  if anc.len < 1: return false
+  let call = anc[anc.len - 1]
+  if g.pk[pi].t.k[call] != ast.N_CALL: return false
+  var once = false
+  if g.pk[pi].t.a[call] == lit:
+    if anc.len < 2: return false
+    once = g.pk[pi].t.k[anc[anc.len - 2]] == ast.N_DEFER
+  else:
+    let f = g.pk[pi].t.a[call]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Cleanup":
+      let x = g.pk[pi].t.a[f]
+      var ty = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, -1)
+      if ty > 0 and g.tk[ty] == tc.TY_PTR: ty = g.ta[ty]
+      if ty > 0 and g.tk[ty] == tc.TY_NAMED:
+        let o = g.ta[ty]
+        let q = g.opkg[o]
+        if q >= 0 and g.pk[q].path == "testing" and g.oname[o] in ["T", "B", "TB"]: once = true
+  if not once: return false
+  for a in anc:
+    let k = g.pk[pi].t.k[a]
+    if k == ast.N_FOR or k == ast.N_RANGE: return false
+  return true
+
+# getStmtList
+fn fc_list(t: ast.Ast, s: Int) -> [Int]:
+  let k = t.k[s]
+  if k == ast.N_BLOCK: return ast.items(t, t.a[s])
+  if k == ast.N_IF: return ast.items(t, t.a[t.c[s]])
+  if k == ast.N_SWITCH: return ast.items(t, t.c[s])
+  if k == ast.N_CASE or k == ast.N_COMM: return ast.items(t, t.b[s])
+  if k == ast.N_SELECT: return ast.items(t, t.a[s])
+  return []
+
+fn fc_is_ctx(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
+  let ty = tc.expr(&g, fs, pi, g.pk[pi].t.file[e], e, -1)
+  if ty <= 0 or g.tk[ty] != tc.TY_NAMED: return false
+  let o = g.ta[ty]
+  let q = g.opkg[o]
+  return q >= 0 and g.pk[q].path == "context" and g.oname[o] == "Context"
+
+fn fc_find(var g: tc.Prog, fs: Fs, pi: Int, r: resolve.Res, node: Int, stmts: [Int]) -> Int:
+  var reset: {Str: Bool} = {}
+  for s in stmts:
+    let f = fc_find(&g, fs, pi, r, node, fc_list(g.pk[pi].t, s))
+    if f >= 0: return f
+    if g.pk[pi].t.k[s] != ast.N_ASSIGN: continue
+    let lhs0 = ast.item(g.pk[pi].t, g.pk[pi].t.a[s], 0)
+    if tail_core.nm(g.pk[pi].t, lhs0) == "_" and g.pk[pi].t.k[lhs0] == ast.N_IDENT: continue
+    if not fc_is_ctx(&g, fs, pi, lhs0): continue
+    if g.pk[pi].t.f[s] == scan.T_DEFINE: continue
+    var vn = ""
+    if g.pk[pi].t.k[lhs0] == ast.N_IDENT: vn = tail_core.nm(g.pk[pi].t, lhs0)
+    elif g.pk[pi].t.k[lhs0] == ast.N_SELECTOR: vn = format.expr(g.pk[pi].t, lhs0)
+    if fc_empty(g.pk[pi].t, r, ast.item(g.pk[pi].t, g.pk[pi].t.b[s], 0)):
+      if vn != "": reset[vn] = true
+      continue
+    if vn != "" and (vn in reset): continue
+    if fc_pointer(&g, fs, pi, lhs0): return s
+    if fc_within(&g, fs, pi, lhs0, node): continue
+    return s
+  return -1
+
+fn fc_empty(t: ast.Ast, r: resolve.Res, e: Int) -> Bool:
+  if t.k[e] != ast.N_CALL: return false
+  let f = t.a[e]
+  if t.k[f] != ast.N_SELECTOR: return false
+  let x = t.a[f]
+  if t.k[x] != ast.N_IDENT: return false
+  let sn = tail_core.nm(t, t.b[f])
+  if tail_core.nm(t, x) == "context" and (sn == "Background" or sn == "TODO"): return true
+  if sn != "Context": return false
+  let o = r.obj[x]
+  if o < 0: return false
+  let d = r.decl[o]
+  if d < 0 or t.k[d] != ast.N_FIELD: return false
+  var dt = t.b[d]
+  if dt > 0 and t.k[dt] == ast.N_STAR: dt = t.a[dt]
+  if dt <= 0 or t.k[dt] != ast.N_SELECTOR: return false
+  let di = t.a[dt]
+  if t.k[di] != ast.N_IDENT or tail_core.nm(t, di) != "testing": return false
+  return tail_core.nm(t, t.b[dt]) in ["T", "B", "TB"]
+
+# Selection.Indirect for a field selector: x or an embedded field on the way is a pointer
+fn fc_indirect(var g: tc.Prog, fs: Fs, pi: Int, sel: Int) -> Bool:
+  if not (sel in g.pk[pi].skind): return false
+  let sk = g.pk[pi].skind[sel]
+  if sk != tc.S_FIELD and sk != tc.S_METHOD: return false
+  let x = g.pk[pi].t.a[sel]
+  let xt = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, -1)
+  if xt > 0:
+    let u = tc.under(&g, fs, xt)
+    if u > 0 and g.tk[u] == tc.TY_PTR: return true
+  var path: [Int] = []
+  if sel in g.pk[pi].spath:
+    for e in g.pk[pi].spath[sel]: path.push(e)
+  for e in path:
+    let et = tc.obj_type(&g, fs, e)
+    if et > 0:
+      let u = tc.under(&g, fs, et)
+      if u > 0 and g.tk[u] == tc.TY_PTR: return true
+  return false
+
+fn fc_pointer(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
+  if g.pk[pi].t.k[e] != ast.N_SELECTOR: return false
+  return fc_indirect(&g, fs, pi, e)
+
+fn fc_within(var g: tc.Prog, fs: Fs, pi: Int, e0: Int, node: Int) -> Bool:
+  var e = e0
+  while true:
+    let k = g.pk[pi].t.k[e]
+    if k == ast.N_IDENT: break
+    if k == ast.N_INDEX: e = g.pk[pi].t.a[e]
+    elif k == ast.N_SELECTOR:
+      if fc_indirect(&g, fs, pi, e): return false
+      e = g.pk[pi].t.a[e]
+    else: return false
+  let o = g.pk[pi].use[e]
+  if o < 0 or g.ok[o] != tc.O_VAR: return false
+  let dn = g.onode[o]
+  if dn < 0 or g.opkg[o] != pi: return false
+  if dn >= g.pk[pi].t.k.len or g.pk[pi].t.file[dn] != g.pk[pi].t.file[node]: return false
+  return g.pk[pi].t.pos[dn] >= g.pk[pi].t.pos[node] and g.pk[pi].t.pos[dn] < g.pk[pi].t.end[node]
+
+# ---- printing a node as go/printer.Fprint does
+# The node of kind (fparse's) starting at byte offset off in src, printed. define: an assignment printed
+# with := (a copy of it with Tok DEFINE). fresh: as printed with an empty token.FileSet (every position
+# valid but on line 0), else with the file's lines. "" when no such node.
+fn src_print(src: Str, off: Int, kind: Int, define: Bool, fresh: Bool) -> Str:
+  var err = ""
+  var ft = fparse.parse(src, &err)
+  var n = -1
+  for i in 0..ft.k.len:
+    if ft.k[i] == kind and ft.a[i] >= 0 and fparse.npos(ft, i) == off + 1:
+      n = i
+      break
+  if n < 0: return ""
+  if define: ft.tok[n] = scan.T_DEFINE
+  if fresh: ft.size = -1
+  else: printer.build_lmap(&ft)
+  var p = printer.new_pr(false)
+  if kind >= fparse.BADSTMT and kind <= fparse.RANGE: printer.stmt(&p, ft, n, false)
+  else: printer.expr(&p, ft, n)
+  p.isemi = false
+  printer.flush(&p, ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter(out))
+
+# ---- gochecksumtype (alecthomas/go-check-sumtype v0.5.1-0.20260828200218-ae6904d28606)
+
+# A //sumtype:decl: the type's name, its position (Location: "file:line:col") and the error position
+type GstDecl:
+  name: Str
+  fi: Int
+  pos: Int
+  loc: Str
+
+type GstDef:
+  name: Str
+  loc: Str
+  iface: Int
+  variants: [Int]
+
+# The decls of a package's files (findSumTypeDecls): every GenDecl whose doc has a line starting
+# //sumtype:decl names its last type spec
+fn gst_decls(t: ast.Ast, p: pkg.Pkg, c: cfg.Cfg) -> [GstDecl]:
+  var out: [GstDecl] = []
+  var groups: [[Int]] = []
+  for fi in 0..p.paths.len: groups.push(cgroups(p, fi))
+  for n in 0..t.k.len:
+    if t.k[n] != ast.N_GENDECL: continue
+    let fi = t.file[n]
+    if fi < 0 or fi >= p.paths.len: continue
+    let dg = gst_doc(p, fi, groups[fi], t.pos[n])
+    if dg.len == 0: continue
+    var marked = false
+    let cm = p.comments[fi]
+    for k in dg[0]..dg[0] + dg[1]:
+      if p.srcs[fi][cm[3 * k]..cm[3 * k + 1]].startswith("//sumtype:decl"): marked = true
+    if not marked: continue
+    var ts = -1
+    for sp in ast.items(t, t.a[n]):
+      if t.k[sp] == ast.N_TYPESPEC: ts = sp
+    if ts < 0: continue
+    let nm = tail_core.nm(t, t.a[ts])
+    let pos = t.pos[t.a[ts]]
+    let lines = p.lines[fi]
+    let ln = pkg.line_of(lines, pos)
+    let loc = cfg.abs_path(c.cwd, p.paths[fi]) + ":{ln}:{pos - lines[ln - 1] + 1}"
+    out.push(GstDecl(nm, fi, pos, loc))
+  return out
+
+# The doc comment group of a declaration at pos (go/parser's lead comment): [first, count] or []
+fn gst_doc(p: pkg.Pkg, fi: Int, groups: [Int], pos: Int) -> [Int]:
+  let cm = p.comments[fi]
+  var last = -1
+  var gi = 0
+  while gi < groups.len:
+    let k0 = groups[gi]
+    let gend = cm[3 * (k0 + groups[gi + 1] - 1) + 1]
+    if gend > pos: break
+    last = gi
+    gi += 2
+  if last < 0: return []
+  let k0 = groups[last]
+  let cnt = groups[last + 1]
+  let lines = p.lines[fi]
+  # (the comments after the token before the declaration only)
+  for k in k0 + cnt..cm.len / 3:
+    if cm[3 * k] < pos: return []
+  let prev = cm[3 * k0 + 2]
+  if prev > 0 and pkg.line_of(lines, prev) == pkg.line_of(lines, cm[3 * k0]): return []
+  if pkg.line_of(lines, cm[3 * (k0 + cnt - 1) + 1]) + 1 != pkg.line_of(lines, pos): return []
+  return [k0, cnt]
+
+fn gst_scope_names(var g: tc.Prog, fs: Fs, q: Int) -> [Str]:
+  if g.pk[q].lazy:
+    for lf in 0..g.pk[q].lparsed.len: tc.ensure_file(&g, fs, q, lf)
+  var names: [Str] = []
+  for k, _ in g.pk[q].scope: names.push(k + "")
+  names.sort()
+  return names
+
+fn gst_indirect(g: tc.Prog, t: Int) -> Int:
+  var x = t
+  while x > 0 and g.tk[x] == tc.TY_PTR: x = g.ta[x]
+  return x
+
+fn gst_implements(var g: tc.Prog, fs: Fs, t: Int, iu: Int) -> Bool:
+  if sc_g3.implements(&g, fs, t, iu): return true
+  let pt = tc.ptr_to(&g, t)
+  return sc_g3.implements(&g, fs, pt, iu)
+
+# newSumTypeDef for decl d of package q: the def, or an error message (err)
+fn gst_def(var g: tc.Prog, fs: Fs, q: Int, d: GstDecl, var err: Str) -> GstDef:
+  let none = GstDef("", "", 0, [])
+  let o = tc.scope_get(&g, fs, q, d.name)
+  if o < 0:
+    err = "type '" + d.name + "' is not defined"
+    return none
+  let ot = tc.obj_type(&g, fs, o)
+  let iu = tc.under(&g, fs, ot)
+  if g.ok[o] != tc.O_TYPE or iu <= 0 or g.tk[iu] != tc.TY_IFACE:
+    err = "type '" + d.name + "' is not an interface"
+    return none
+  var sealed = false
+  for m in sc_g3.iface_methods(&g, fs, iu, 0):
+    if not is_upper_start(g.oname[m]): sealed = true
+  if not sealed:
+    err = "interface '" + d.name + "' is not sealed (sealing requires at least one unexported method)"
+    return none
+  var vs: [Int] = []
+  for name in gst_scope_names(&g, fs, q):
+    let v = tc.scope_get(&g, fs, q, name)
+    if v < 0 or g.ok[v] != tc.O_TYPE: continue
+    # (an alias is a *types.Alias, not a *types.Named)
+    let vd = g.odecl[v]
+    let vp = g.opkg[v]
+    if vp >= 0 and vd >= 0 and vd < g.pk[vp].t.k.len and g.pk[vp].t.k[vd] == ast.N_TYPESPEC and g.pk[vp].t.f[vd] == 1: continue
+    let ty = tc.obj_type(&g, fs, v)
+    if ty <= 0 or g.tk[ty] != tc.TY_NAMED: continue
+    let tu = tc.under(&g, fs, ty)
+    if sc_g4.identical(&g, fs, tu, iu, 0): continue
+    if tc.tlist(g, ty).len > 0 or g.ta[ty] in g.otp: continue
+    if gst_implements(&g, fs, ty, iu): vs.push(v)
+  return GstDef(d.name + "", d.loc + "", iu, vs)
+
+fn gochecksumtype(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let dflt = tail_core.sbool(c, "gochecksumtype", "default-signifies-exhaustive", true)
+  let shared = tail_core.sbool(c, "gochecksumtype", "include-shared-interfaces", false)
+  var defs: [GstDef] = []
+  for d in gst_decls(g.pk[pi].t, p, c):
+    var err = ""
+    let df = gst_def(&g, fs, pi, d, &err)
+    if err != "":
+      l.out.push(pkg.Issue(d.fi, d.pos, "gochecksumtype", err, l.out.len, -1, "", false, ""))
+      continue
+    defs.push(df)
+  # (the sum types of the direct imports: their facts)
+  var seen: {Int: Bool} = {}
+  var imps: [Int] = []
+  for fi in 0..g.pk[pi].iname.len:
+    for k, _ in g.pk[pi].iname[fi]:
+      let q = g.pk[pi].iname[fi][k]
+      if q >= 0 and q != pi and not (q in seen):
+        seen[q] = true
+        imps.push(q)
+  for q in imps:
+    if g.pk[q].std or g.pk[q].dpi < 0: continue
+    var more = gst_import_defs(&g, fs, q, c)
+    for df in more:
+      var vs: [Int] = []
+      for v in df.variants: vs.push(v)
+      defs.push(GstDef(df.name + "", df.loc + "", df.iface, vs))
+  if defs.len == 0: return
+  var roots: [Int] = []
+  for x in g.pk[pi].roots: roots.push(x)
+  for root in roots:
+    var st = [root]
+    while st.len > 0:
+      let n = st.pop()
+      vet_kids(g.pk[pi].t, n, &st)
+      if g.pk[pi].t.k[n] != ast.N_TYPESWITCH: continue
+      gst_switch(&g, fs, &l, c.cwd, n, defs, dflt, shared)
+
+fn gst_import_defs(var g: tc.Prog, fs: Fs, q: Int, c: cfg.Cfg) -> [GstDef]:
+  var out: [GstDef] = []
+  let di = g.pk[q].dpi
+  var paths: [Str] = []
+  var srcs: [Str] = []
+  var any = false
+  let nf = g.dps[di].value.ixs.len
+  for lf in 0..nf:
+    var src = ""
+    if lf < g.dps[di].value.srcs.len: src = g.dps[di].value.srcs[lf] + ""
+    elif lf < g.dps[di].value.paths.len: src = fs.read(g.dps[di].value.paths[lf]) else ""
+    if src.find("//sumtype:decl") >= 0: any = true
+    srcs.push(src)
+    paths.push((g.dps[di].value.paths[lf] + "") if lf < g.dps[di].value.paths.len else "")
+  if not any: return out
+  var tp = pkg.new_pkg(g.pk[q].dir)
+  var kw = scan.keywords()
+  for i in 0..srcs.len: let _ = pkg.add_file(&tp, paths[i], srcs[i] + "", &kw)
+  for d in gst_decls(tp.t, tp, c):
+    var err = ""
+    let df = gst_def(&g, fs, q, d, &err)
+    if err == "": out.push(df)
+  return out
+
+fn gst_switch(var g: tc.Prog, fs: Fs, var l: L, l_cwd: Str, n: Int, defs: [GstDef], dflt: Bool, shared: Bool):
+  let pi = l.pi
+  let guard = g.pk[pi].t.b[n]
+  var ta = -1
+  if g.pk[pi].t.k[guard] == ast.N_ASSIGN: ta = ast.item(g.pk[pi].t, g.pk[pi].t.b[guard], 0)
+  else: ta = g.pk[pi].t.a[guard]
+  if ta < 0 or g.pk[pi].t.k[ta] != ast.N_TYPEASSERT: return
+  let x = g.pk[pi].t.a[ta]
+  let ty = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, -1)
+  if ty <= 0: return
+  let u = tc.under(&g, fs, ty)
+  var di = -1
+  for i in 0..defs.len:
+    if sc_g4.identical(&g, fs, u, defs[i].iface, 0):
+      di = i
+      break
+  if di < 0: return
+  var cases: [Int] = []
+  var dclause = -1
+  for cl in ast.items(g.pk[pi].t, g.pk[pi].t.c[n]):
+    if g.pk[pi].t.a[cl] < 0:
+      if dclause < 0: dclause = cl
+    else:
+      for e in ast.items(g.pk[pi].t, g.pk[pi].t.a[cl]): cases.push(e)
+  if dflt and dclause >= 0 and not gst_panics(g.pk[pi].t, dclause): return
+  var tys: [Int] = []
+  for e in cases:
+    let et = tc.expr(&g, fs, pi, g.pk[pi].t.file[e], e, -1)
+    tys.push(gst_indirect(g, et))
+  var missing: [Str] = []
+  var vs: [Int] = []
+  for v in defs[di].variants: vs.push(v)
+  for v in vs:
+    let vt0 = tc.obj_type(&g, fs, v)
+    let vt = gst_indirect(g, vt0)
+    var found = false
+    for t2 in tys:
+      if t2 <= 0: continue
+      if sc_g4.identical(&g, fs, vt, t2, 0):
+        found = true
+        break
+      if shared:
+        let t2u = tc.under(&g, fs, t2)
+        if t2u > 0 and g.tk[t2u] == tc.TY_IFACE and gst_implements(&g, fs, vt, t2u):
+          found = true
+          break
+    if found: continue
+    let vu = tc.under(&g, fs, vt)
+    if vu > 0 and g.tk[vu] == tc.TY_IFACE: continue
+    missing.push(g.oname[v] + "")
+  if missing.len == 0: return
+  missing.sort()
+  var msg = "exhaustiveness check failed for sum type " + go_quote(defs[di].name) + " (from " + defs[di].loc + "): missing cases for " + ", ".join(missing)
+  # (golangci-lint's path_shortener)
+  msg = msg.replace(l_cwd + "/", "").replace(l_cwd, "")
+  l.out.push(pkg.Issue(g.pk[pi].t.file[n], g.pk[pi].t.pos[n], "gochecksumtype", msg, l.out.len, -1, "", false, ""))
+
+fn gst_panics(t: ast.Ast, cl: Int) -> Bool:
+  let body = ast.items(t, t.b[cl])
+  if body.len != 1 or t.k[body[0]] != ast.N_EXPRSTMT: return false
+  let e = t.a[body[0]]
+  if t.k[e] != ast.N_CALL: return false
+  let f = t.a[e]
+  return t.k[f] == ast.N_IDENT and tail_core.nm(t, f) == "panic"
+
+# ---- godoclint (godoc-lint/godoc-lint v0.11.4)
+
+const GDL_RULES = "pkg-doc single-pkg-doc require-pkg-doc start-with-name require-doc deprecated require-stdlib-doclink max-len no-unused-link"
+
+# A doc comment group (model.CommentGroup): its comments k0..k0+n of file fi, Text, the rules its
+# //godoclint:disable directives turn off ("*": all)
+type GdlDoc:
+  fi: Int
+  k0: Int
+  n: Int
+  pos: Int
+  text: Str
+  off: [Str]
+
+type GdlDecl:
+  kind: Int        # 1 func, 2 const, 3 var, 4 type
+  name: Str
+  pos: Int
+  is_method: Bool
+  recv: Str
+  doc: Int
+  trailing: Int
+  parent: Int
+  multi_name: Bool
+
+type GdlFile:
+  fi: Int
+  off: [Str]
+  pkgdoc: Int
+  decls: [GdlDecl]
+
+# The rules a text's //godoclint:disable directives turn off (extractDisableDirectivesInComment)
+fn gdl_directives(s: Str) -> [Str]:
+  var out: [Str] = []
+  let all_rules = GDL_RULES.split(" ")
+  for line0 in s.split("\n"):
+    let at = line0.find("//godoclint:disable")
+    if at < 0: continue
+    var rest = line0[at + 19..line0.len]
+    if rest.endswith("\r"): rest = rest[0..rest.len - 1]
+    if rest == "":
+      out.push("*")
+      continue
+    var args = rest.lstrip(" ")
+    if args == "": args = " "
+    for nm in args.strip().split(" "):
+      if nm in all_rules: out.push(nm + "")
+  return out
+
+# The file's top-level orphan comment groups' directives: runs of lines starting with // followed
+# by a blank line or the end
+fn gdl_file_directives(src: Str) -> [Str]:
+  var out: [Str] = []
+  let lines = src.split("\n")
+  var i = 0
+  while i < lines.len:
+    if not lines[i].startswith("//") or i == lines.len - 1:
+      i += 1
+      continue
+    var j = i
+    while j < lines.len - 1 and lines[j].startswith("//"): j += 1
+    # (lines i..j-1 are comment lines, each with its newline; line j is the next)
+    let blank = lines[j] == "" or lines[j] == "\r"
+    if blank:
+      var text = ""
+      for k in i..j: text += lines[k] + "\n"
+      for d in gdl_directives(text): out.push(d)
+    i = j
+  return out
+
+# The lead comment of the token at pos (go/parser's leadComment): the comment group ending on the
+# line before, with only blanks after it. [k0, n] or []
+fn gdl_lead(p: pkg.Pkg, fi: Int, groups: [Int], pos: Int) -> [Int]:
+  let r = gst_doc(p, fi, groups, pos)
+  if r.len == 0: return r
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  let gend = cm[3 * (r[0] + r[1] - 1) + 1]
+  for i in gend..pos:
+    let b = src[i]
+    if b != ' ' and b != '\t' and b != '\n' and b != '\r': return []
+  return r
+
+# The line comment after the token ending at e: a group on the same line, only blanks between
+fn gdl_line_comment(p: pkg.Pkg, fi: Int, groups: [Int], e: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  var gi = 0
+  while gi < groups.len:
+    let k0 = groups[gi]
+    let gs = cm[3 * k0]
+    if gs >= e:
+      for i in e..gs:
+        let b = src[i]
+        if b != ' ' and b != '\t' and b != ';': return []
+      return [k0, groups[gi + 1]]
+    gi += 2
+  return []
+
+fn gdl_add_doc(p: pkg.Pkg, fi: Int, r: [Int], var docs: [GdlDoc]) -> Int:
+  if r.len == 0: return -1
+  for i in 0..docs.len:
+    if docs[i].fi == fi and docs[i].k0 == r[0]: return i
+  let cm = p.comments[fi]
+  var raw: [Str] = []
+  for k in r[0]..r[0] + r[1]: raw.push(p.srcs[fi][cm[3 * k]..cm[3 * k + 1]])
+  docs.push(GdlDoc(fi, r[0], r[1], cm[3 * r[0]], group_text(p, fi, r[0], r[1]), gdl_directives("\n".join(raw))))
+  return docs.len - 1
+
+fn gdl_recv_base(t: ast.Ast, e: Int) -> Str:
+  if e <= 0: return ""
+  let k = t.k[e]
+  if k == ast.N_IDENT: return tail_core.nm(t, e)
+  if k == ast.N_STAR or k == ast.N_INDEX: return gdl_recv_base(t, t.a[e])
+  return ""
+
+fn gdl_inspect(t: ast.Ast, p: pkg.Pkg, root: Int, fi: Int, var docs: [GdlDoc]) -> GdlFile:
+  let groups = cgroups(p, fi)
+  var f = GdlFile(fi, gdl_file_directives(p.srcs[fi]), gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[root]), &docs), [])
+  for d in ast.items(t, t.c[root]):
+    let k = t.k[d]
+    if k == ast.N_FUNCDECL:
+      var recv = ""
+      let rl = t.a[d]
+      if rl >= 0 and ast.count(t, rl) > 0: recv = gdl_recv_base(t, t.b[ast.item(t, rl, 0)])
+      let dc = gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[d]), &docs)
+      f.decls.push(GdlDecl(1, tail_core.nm(t, t.b[d]), t.pos[t.b[d]], rl >= 0, recv, dc, -1, -1, false))
+      continue
+    if k != ast.N_GENDECL: continue
+    let tok = t.f[d]
+    if tok != scan.K_CONST and tok != scan.K_VAR and tok != scan.K_TYPE: continue
+    let kind = 2 if tok == scan.K_CONST else (3 if tok == scan.K_VAR else 4)
+    let specs = ast.items(t, t.a[d])
+    let ddoc = gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[d]), &docs)
+    if t.s[d] != 1:
+      if specs.len == 0: continue
+      let sp = specs[0]
+      let tr = gdl_add_doc(p, fi, gdl_line_comment(p, fi, groups, t.end[sp]), &docs)
+      if kind == 4:
+        f.decls.push(GdlDecl(4, tail_core.nm(t, t.a[sp]), t.pos[t.a[sp]], false, "", ddoc, tr, -1, false))
+      else:
+        let names = ast.items(t, t.a[sp])
+        for id in names: f.decls.push(GdlDecl(kind, tail_core.nm(t, id), t.pos[id], false, "", ddoc, tr, -1, names.len > 1))
+      continue
+    for sp in specs:
+      let sd = gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[sp]), &docs)
+      let tr = gdl_add_doc(p, fi, gdl_line_comment(p, fi, groups, t.end[sp]), &docs)
+      if kind == 4:
+        f.decls.push(GdlDecl(4, tail_core.nm(t, t.a[sp]), t.pos[t.a[sp]], false, "", sd, tr, ddoc, false))
+      else:
+        let names = ast.items(t, t.a[sp])
+        for id in names: f.decls.push(GdlDecl(kind, tail_core.nm(t, id), t.pos[id], false, "", sd, tr, ddoc, names.len > 1))
+  return f
+
+fn gdl_doc_off(d: GdlDoc, rule: Str) -> Bool:
+  return "*" in d.off or rule in d.off
+
+# A file the rule applies to (AnalysisApplicableFiles)
+fn gdl_file_ok(p: pkg.Pkg, f: GdlFile, tests: Bool, rule: Str) -> Bool:
+  if not tests and p.paths[f.fi].endswith("_test.go"): return false
+  return not ("*" in f.off or rule in f.off)
+
+fn gdl_has_deprecated(text: Str) -> Bool:
+  let d = doccmt.parse(text)
+  for b in 0..d.kinds.len:
+    if d.kinds[b] == 1 and d.texts[b].startswith("Deprecated: "): return true
+  return false
+
+fn gdl_exported(dc: GdlDecl) -> Bool:
+  var e = is_upper_start(dc.name)
+  if dc.is_method and dc.recv != "": e = e and is_upper_start(dc.recv)
+  return e
+
+# Printer.Comment of the doc's blocks but code blocks (and headings, when no_headings), without the
+# link definitions
+fn gdl_print(text: Str, no_headings: Bool) -> Str:
+  var d = doccmt.parse(text)
+  var keep: [Int] = []
+  for b in 0..d.kinds.len:
+    if d.kinds[b] == 3 or (no_headings and d.kinds[b] == 2): continue
+    keep.push(b)
+  var out = ""
+  for qi in 0..keep.len:
+    let b = keep[qi]
+    let k = d.kinds[b]
+    if qi > 0:
+      var blank_before = true
+      if k == 4: blank_before = d.fbb[b] or doccmt.blank_between(d, b)
+      if blank_before: out += "\n"
+    if k == 1:
+      let tx = d.texts[b] + ""
+      out += doccmt.linked_text(&d, tx) + "\n"
+    elif k == 2: out += "# " + d.texts[b] + "\n"
+    else:
+      let loose = doccmt.blank_between(d, b)
+      for i in 0..d.inum[b].len:
+        if i > 0 and loose: out += "\n"
+        out += " "
+        if d.inum[b][i] == "": out += " - "
+        else: out += d.inum[b][i] + ". "
+        let np = d.icontent[b][i].len
+        for j in 0..np:
+          if j > 0: out += "\n    "
+          let para = d.icontent[b][i][j] + ""
+          out += doccmt.indent_text(doccmt.linked_text(&d, para), "    ") + "\n"
+  return out
+
+# The doc's link definitions that no text uses
+fn gdl_unused_links(text: Str) -> [Str]:
+  var d = doccmt.parse(text)
+  for b in 0..d.kinds.len:
+    if d.kinds[b] == 1:
+      let tx = d.texts[b] + ""
+      let _ = doccmt.linked_text(&d, tx)
+    elif d.kinds[b] == 4:
+      for ii in 0..d.icontent[b].len:
+        for jj in 0..d.icontent[b][ii].len:
+          let para = d.icontent[b][ii][jj] + ""
+          let _ = doccmt.linked_text(&d, para)
+  var out: [Str] = []
+  for i in 0..d.ltext.len:
+    if not d.lused[i]: out.push(d.ltext[i] + "")
+  return out
+
+fn gdl_match_name(text: Str, sym: Str) -> Bool:
+  var head = text
+  let nl = head.find("\n")
+  if nl >= 0: head = head[0..nl]
+  if head.startswith("\r"): head = head[1..head.len]
+  let sp = head.find(" ")
+  if sp >= 0: head = head[0..sp]
+  let tb = head.find("\t")
+  if tb >= 0: head = head[0..tb]
+  if head == sym: return true
+  let x = rx.compile("^(?:(A|a|AN|An|an|THE|The|the) )?(?P<symbol_name>.+?)\\b")
+  if r = x.r:
+    if m = re.search(r, text):
+      if gs = re.group(m, text, 2): return gs == sym
+  return false
+
+fn gdl_rune_len(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if (int(s[i]) & 0xC0) != 0x80: n += 1
+  return n
+
+type GdlCfg:
+  on: [Str]
+  tests: {Str: Bool}
+  max_len: Int
+  req_public: Bool
+  req_private: Bool
+  swn_private: Bool
+  ignore: [rx.Rx]
+  base: Str          # the folder include and exclude are relative to
+  include: [rx.Rx]
+  has_include: Bool
+  exclude: [rx.Rx]
+
+fn gdl_rules(dset: Str, enable: [Str], disable: [Str]) -> [Str]:
+  var rules: [Str] = []
+  if dset == "all": rules = GDL_RULES.split(" ")
+  elif dset == "basic": rules = ["pkg-doc", "single-pkg-doc", "start-with-name", "deprecated"]
+  for r in enable:
+    if not (r in rules): rules.push(r + "")
+  var on: [Str] = []
+  for r in rules:
+    if not (r in disable): on.push(r + "")
+  return on
+
+# golangci-lint's settings (the base folder's configuration when it has no file of its own)
+fn gdl_cfg_golangci(c: cfg.Cfg) -> GdlCfg:
+  let sn = cfg.lsettings(c, "godoclint")
+  let on = gdl_rules(tail_core.sstr(c, "godoclint", "default", "basic"), tail_core.sstrs(c, "godoclint", "enable"), tail_core.sstrs(c, "godoclint", "disable"))
+  let tests = {"pkg-doc": false, "single-pkg-doc": true, "require-pkg-doc": false, "start-with-name": false, "require-doc": true, "require-stdlib-doclink": true, "max-len": true, "no-unused-link": true}
+  let ml = doc.int_of(c.d, doc.at(c.d, sn, "options.max-len.length"), 77)
+  let rp = not doc.bool_of(c.d, doc.at(c.d, sn, "options.require-doc.ignore-exported"), false)
+  let rv = not doc.bool_of(c.d, doc.at(c.d, sn, "options.require-doc.ignore-unexported"), true)
+  let sw = doc.bool_of(c.d, doc.at(c.d, sn, "options.start-with-name.include-unexported"), false)
+  return GdlCfg(on, tests, ml, rp, rv, sw, [rx.compile("^\\+kubebuilder:")], c.cwd + "", [], false, [])
+
+# A .godoc-lint.yaml (or the other names) configuration file, over godoc-lint's defaults
+fn gdl_cfg_file(src: Str, json: Bool, dir: Str) -> GdlCfg:
+  let d = doc.parse_json(src) if json else doc.parse_yaml(src)
+  let r = d.root
+  let on = gdl_rules(doc.str_of(d, doc.get(d, r, "default"), "basic"), doc.strs_of(d, doc.get(d, r, "enable")), doc.strs_of(d, doc.get(d, r, "disable")))
+  let o = doc.get(d, r, "options")
+  var tests: {Str: Bool} = {}
+  for rule in GDL_RULES.split(" "): tests[rule] = doc.bool_of(d, doc.get(d, o, rule + "/include-tests"), false)
+  let ml = doc.int_of(d, doc.get(d, o, "max-len/length"), 77)
+  let rp = not doc.bool_of(d, doc.get(d, o, "require-doc/ignore-exported"), false)
+  let rv = not doc.bool_of(d, doc.get(d, o, "require-doc/ignore-unexported"), true)
+  let sw = doc.bool_of(d, doc.get(d, o, "start-with-name/include-unexported"), false)
+  var ign: [rx.Rx] = []
+  for x in doc.strs_of(d, doc.get(d, o, "max-len/ignore-patterns")): ign.push(rx.compile(x))
+  var inc: [rx.Rx] = []
+  let ni = doc.get(d, r, "include")
+  for x in doc.strs_of(d, ni): inc.push(rx.compile(x))
+  var exc: [rx.Rx] = []
+  for x in doc.strs_of(d, doc.get(d, r, "exclude")): exc.push(rx.compile(x))
+  return GdlCfg(on, tests, ml, rp, rv, sw, ign, dir + "", inc, ni >= 0 and d.kind[ni] == doc.K_SEQ, exc)
+
+fn gdl_find_file(fs: Fs, dir: Str) -> Str:
+  for nm in [".godoc-lint.yaml", ".godoc-lint.yml", ".godoc-lint.json", ".godoclint.yaml", ".godoclint.yml", ".godoclint.json"]:
+    let src = fs.read(dir + "/" + nm) else continue
+    return nm
+  return ""
+
+# ConfigBuilder.GetConfig for the package's folder: the nearest configuration file up to the
+# working folder, else golangci-lint's settings
+fn gdl_cfg(fs: Fs, c: cfg.Cfg, pkg_dir: Str) -> GdlCfg:
+  let base = c.cwd
+  if pkg_dir == base or pkg_dir.startswith(base + "/"):
+    var path = pkg_dir + ""
+    while path != base:
+      let nm = gdl_find_file(fs, path)
+      if nm != "": return gdl_cfg_file(fs.read(path + "/" + nm) else "", nm.endswith(".json"), path)
+      let k = path.rfind("/")
+      if k <= 0: break
+      path = path[0..k]
+  let nm = gdl_find_file(fs, base)
+  if nm != "": return gdl_cfg_file(fs.read(base + "/" + nm) else "", nm.endswith(".json"), base)
+  return gdl_cfg_golangci(c)
+
+fn gdl_path_ok(gc: GdlCfg, abs: Str) -> Bool:
+  var rel = abs + ""
+  if abs.startswith(gc.base + "/"): rel = abs[gc.base.len + 1..abs.len]
+  for x in gc.exclude:
+    if rx.matches(x, rel): return false
+  if not gc.has_include: return true
+  for x in gc.include:
+    if rx.matches(x, rel): return true
+  return false
+
+fn godoclint(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  if p.paths.len == 0: return
+  let a0 = cfg.abs_path(c.cwd, p.paths[0])
+  let gc = gdl_cfg(fs, c, a0[0..a0.rfind("/")])
+  let on = gc.on
+  let max_len = gc.max_len
+  let req_public = gc.req_public
+  let req_private = gc.req_private
+  let swn_private = gc.swn_private
+  var docs: [GdlDoc] = []
+  var files: [GdlFile] = []
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go") or not gdl_path_ok(gc, cfg.abs_path(c.cwd, p.paths[fi])): continue
+    files.push(gdl_inspect(t, p, g.pk[pi].roots[fi], fi, &docs))
+  if files.len == 0: return
+  let L_ = "godoclint"
+  # pkg-doc
+  if "pkg-doc" in on:
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("pkg-doc", false), "pkg-doc") or f.pkgdoc < 0: continue
+      let d = docs[f.pkgdoc]
+      if gdl_doc_off(d, "pkg-doc"): continue
+      let pn = tail_core.nm(t, t.a[g.pk[pi].roots[f.fi]])
+      if pn == "main" or pn == "main_test" or d.text == "" or gdl_has_deprecated(d.text): continue
+      let want = "Package " + pn
+      var ok = d.text.startswith(want)
+      if ok:
+        let rest = d.text[want.len..d.text.len]
+        ok = rest == "" or rest[0] == ' ' or rest[0] == '\t' or rest[0] == '\r' or rest[0] == '\n'
+      if not ok: l.out.push(pkg.Issue(f.fi, d.pos, L_, "package godoc should start with " + go_quote(want + " "), l.out.len, -1, "", false, ""))
+  if "single-pkg-doc" in on:
+    var byp: {Str: [Int]} = {}
+    var order: [Str] = []
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("single-pkg-doc", false), "single-pkg-doc") or f.pkgdoc < 0: continue
+      let d = docs[f.pkgdoc]
+      if d.text == "" or gdl_doc_off(d, "single-pkg-doc"): continue
+      let pn = tail_core.nm(t, t.a[g.pk[pi].roots[f.fi]])
+      if not (pn in byp):
+        byp[pn] = []
+        order.push(pn + "")
+      byp[pn].push(f.pkgdoc)
+    for pn in order:
+      if byp[pn].len < 2: continue
+      for di in byp[pn]: l.out.push(pkg.Issue(docs[di].fi, docs[di].pos, L_, "package has more than one godoc (" + go_quote(pn) + ")", l.out.len, -1, "", false, ""))
+  if "require-pkg-doc" in on:
+    var byp: {Str: [Int]} = {}
+    var order: [Str] = []
+    for fx in 0..files.len:
+      if not gdl_file_ok(p, files[fx], gc.tests.get("require-pkg-doc", false), "require-pkg-doc"): continue
+      let pn = tail_core.nm(t, t.a[g.pk[pi].roots[files[fx].fi]])
+      if not (pn in byp):
+        byp[pn] = []
+        order.push(pn + "")
+      byp[pn].push(fx)
+    for pn in order:
+      var has = false
+      for fx in byp[pn]:
+        let pd = files[fx].pkgdoc
+        if pd < 0 or docs[pd].text == "" or gdl_doc_off(docs[pd], "require-pkg-doc"): continue
+        has = true
+      if has: continue
+      let f0 = files[byp[pn][0]].fi
+      let nid = t.a[g.pk[pi].roots[f0]]
+      l.out.push(pkg.Issue(f0, t.pos[nid], L_, "package should have a godoc (" + go_quote(pn) + ")", l.out.len, -1, "", false, ""))
+  if "require-doc" in on and (req_public or req_private):
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("require-doc", false), "require-doc"): continue
+      for dc in f.decls:
+        let ex = gdl_exported(dc)
+        if (ex and not req_public) or (not ex and not req_private) or dc.name == "_": continue
+        if dc.doc >= 0 and gdl_doc_off(docs[dc.doc], "require-doc"): continue
+        var has = dc.doc >= 0 and docs[dc.doc].text != ""
+        if dc.kind != 1:
+          has = has or (dc.trailing >= 0 and docs[dc.trailing].text != "") or (dc.parent >= 0 and docs[dc.parent].text != "")
+        if not has: l.out.push(pkg.Issue(f.fi, dc.pos, L_, "symbol should have a godoc (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
+  if "start-with-name" in on:
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("start-with-name", false), "start-with-name"): continue
+      for dc in f.decls:
+        if (not gdl_exported(dc) and not swn_private) or dc.name == "_" or dc.doc < 0: continue
+        let d = docs[dc.doc]
+        if d.text == "" or gdl_doc_off(d, "start-with-name") or dc.multi_name or gdl_has_deprecated(d.text): continue
+        if gdl_match_name(d.text, dc.name): continue
+        l.out.push(pkg.Issue(f.fi, d.pos, L_, "godoc should start with symbol name (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
+  if "deprecated" in on:
+    var seen: {Int: Bool} = {}
+    var ds: [Int] = []
+    for f in files:
+      if not gdl_file_ok(p, f, false, "deprecated"): continue
+      if f.pkgdoc >= 0 and not (f.pkgdoc in seen):
+        seen[f.pkgdoc] = true
+        ds.push(f.pkgdoc)
+      for dc in f.decls:
+        if not is_upper_start(dc.name): continue
+        for x in [dc.parent, dc.doc]:
+          if x >= 0 and not (x in seen):
+            seen[x] = true
+            ds.push(x)
+    for di in ds:
+      let d = docs[di]
+      if gdl_doc_off(d, "deprecated"): continue
+      let pd = doccmt.parse(d.text)
+      for b in 0..pd.kinds.len:
+        if pd.kinds[b] != 1: continue
+        let tx = pd.texts[b]
+        if tx.len < 11 or tx[0..11].lower() != "deprecated:": continue
+        var m = tx[0..11]
+        if tx.len > 11 and tx[11] != '\n':
+          var sz = 0
+          let _ = doccmt.rune_at(tx, 11, &sz)
+          m = tx[0..11 + sz]
+        if m == "Deprecated: ": continue
+        l.out.push(pkg.Issue(d.fi, d.pos, L_, "deprecation note should be formatted as \"Deprecated: \"", l.out.len, -1, "", false, ""))
+        break
+  # (the rules reading every doc of the applicable files)
+  for rule in ["max-len", "no-unused-link", "require-stdlib-doclink"]:
+    if not (rule in on): continue
+    var seen: {Int: Bool} = {}
+    var ds: [Int] = []
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get(rule, false), rule): continue
+      if f.pkgdoc >= 0 and not (f.pkgdoc in seen):
+        seen[f.pkgdoc] = true
+        ds.push(f.pkgdoc)
+      for dc in f.decls:
+        for x in [dc.parent, dc.doc]:
+          if x >= 0 and not (x in seen):
+            seen[x] = true
+            ds.push(x)
+    if rule == "max-len":
+      for di in ds:
+        let d = docs[di]
+        if gdl_doc_off(d, rule): continue
+        let cm = p.comments[d.fi]
+        var cl: [Int] = []
+        var shown: {Str: Bool} = {}
+        for k in d.k0..d.k0 + d.n: cl.push(k)
+        for ln in gdl_print(d.text, false).replace("\r", "").split("\n"):
+          let n = gdl_rune_len(ln)
+          if n <= max_len: continue
+          var ignored = false
+          for x in gc.ignore:
+            if rx.matches(x, ln): ignored = true
+          if ignored: continue
+          var at = d.pos
+          var found = -1
+          for ci in 0..cl.len:
+            let k = cl[ci]
+            if p.srcs[d.fi][cm[3 * k]..cm[3 * k + 1]] == "// " + ln:
+              found = ci
+              break
+          if found >= 0:
+            at = cm[3 * cl[found]]
+            var rest: [Int] = []
+            for ci in 0..cl.len:
+              if ci != found: rest.push(cl[ci])
+            cl = rest
+          # (an identical diagnostic is reported once)
+          let key = "{at} {n}"
+          if key in shown: continue
+          shown[key] = true
+          l.out.push(pkg.Issue(d.fi, at, L_, "godoc line is too long ({n} > {max_len})", l.out.len, -1, "", false, ""))
+    elif rule == "no-unused-link":
+      for di in ds:
+        let d = docs[di]
+        if gdl_doc_off(d, rule) or d.text == "": continue
+        for lt in gdl_unused_links(d.text): l.out.push(pkg.Issue(d.fi, d.pos, L_, "godoc has unused link (" + go_quote(lt) + ")", l.out.len, -1, "", false, ""))
+    elif ds.len > 0:
+      gdl_stdlib(g, &l, p, docs, ds)
+
+# The standard library's packages: path -> [name, then symbol, kind, symbol, kind...]
+fn gdl_stdlib_map() -> {Str: [Str]}:
+  var m: {Str: [Str]} = {}
+  for line in godoclint_data.stdlib_text().split("\n"):
+    let parts = line.split("\t")
+    if parts.len < 3: continue
+    var xs = [parts[1] + ""]
+    if parts[2] != "":
+      for e in parts[2].split(" "):
+        xs.push(e[0..e.len - 1])
+        xs.push(e[e.len - 1..e.len])
+    m[parts[0] + ""] = xs
+  return m
+
+fn gdl_sym_kind(xs: [Str], sym: Str) -> Str:
+  var i = 1
+  while i + 1 < xs.len:
+    if xs[i] == sym: return xs[i + 1]
+    i += 2
+  return ""
+
+fn gdl_is_word(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+fn gdl_is_space(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 12
+
+# potentialDoclinkRE's body at i: (\*?)(ident(/ident)*)\.(\w+)(?:\.(\w+))?\b; [] or [end, pkg, n1, n2]
+fn gdl_link_at(s: Str, i0: Int) -> [Str]:
+  var i = i0
+  if i < s.len and s[i] == '*': i += 1
+  let ps = i
+  while true:
+    if i >= s.len or not ((s[i] >= 'a' and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z') or s[i] == '_'): return []
+    i += 1
+    while i < s.len and gdl_is_word(s[i]): i += 1
+    if i < s.len and s[i] == '/' and i + 1 < s.len and ((s[i + 1] >= 'a' and s[i + 1] <= 'z') or (s[i + 1] >= 'A' and s[i + 1] <= 'Z') or s[i + 1] == '_'):
+      i += 1
+      continue
+    break
+  let pk = s[ps..i]
+  if i >= s.len or s[i] != '.': return []
+  i += 1
+  let n1s = i
+  while i < s.len and gdl_is_word(s[i]): i += 1
+  if i == n1s: return []
+  let n1 = s[n1s..i]
+  var n2 = ""
+  if i + 1 < s.len and s[i] == '.' and gdl_is_word(s[i + 1]):
+    let n2s = i + 1
+    i += 1
+    while i < s.len and gdl_is_word(s[i]): i += 1
+    n2 = s[n2s..i]
+  return ["{i}", pk, n1, n2]
+
+fn gdl_stdlib(g: tc.Prog, var l: L, p: pkg.Pkg, docs: [GdlDoc], ds: [Int]):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  let std = gdl_stdlib_map()
+  var as_map: {Str: Str} = {}
+  var bad: {Str: Bool} = {}
+  for fi in 0..g.pk[pi].roots.len:
+    for im in ast.items(t, t.b[g.pk[pi].roots[fi]]):
+      let path = tc.unquote(tail_core.nm(t, t.b[im]))
+      if not (path in std): continue
+      var name = std[path][0] + ""
+      if t.a[im] > 0:
+        name = tail_core.nm(t, t.a[im])
+        if name == "" or name == "." or name == "_": continue
+      if name in as_map and as_map[name] != path:
+        bad[name + ""] = true
+        continue
+      as_map[name + ""] = path + ""
+  for di in ds:
+    let d = docs[di]
+    if gdl_doc_off(d, "require-stdlib-doclink"): continue
+    let text = gdl_print(d.text, true)
+    var found: {Str: Int} = {}
+    var kinds: {Str: Str} = {}
+    var keys: [Str] = []
+    var i = 0
+    while i < text.len:
+      var r: [Str] = []
+      if i == 0 or text[i - 1] == '\n': r = gdl_link_at(text, i)
+      if r.len == 0 and gdl_is_space(text[i]): r = gdl_link_at(text, i + 1)
+      if r.len == 0:
+        i += 1
+        continue
+      i = int(r[0]) else i + 1
+      var path = r[1] + ""
+      if path in as_map:
+        if path in bad: continue
+        path = as_map[path] + ""
+      if not (path in std): continue
+      var sym = r[2] + ""
+      var orig = r[1] + "." + r[2]
+      if r[3] != "":
+        sym = r[2] + "." + r[3]
+        orig = orig + "." + r[3]
+      let kd = gdl_sym_kind(std[path], sym)
+      if kd == "": continue
+      if not (orig in found):
+        found[orig + ""] = 0
+        kinds[orig + ""] = kd + ""
+        keys.push(orig + "")
+      found[orig] = found[orig] + 1
+    keys.sort()
+    for k in keys:
+      let kd = kinds[k]
+      var title = "symbol"
+      if kd == "t": title = "type"
+      elif kd == "f": title = "function"
+      elif kd == "v": title = "variable"
+      elif kd == "c": title = "constant"
+      elif kd == "m": title = "method"
+      var cnt = ""
+      if found[k] > 1: cnt = " ({found[k]} instances)"
+      l.out.push(pkg.Issue(d.fi, d.pos, "godoclint", "text " + go_quote(k) + " should be replaced with " + go_quote("[" + k + "]") + " to link to stdlib " + title + cnt, l.out.len, -1, "", false, ""))
+
+# What the linters need from the outside world, read once before the run (main): the time (goheader's
+# {{year}}), kept in the config tree
+fn prepare(os: Os, var c: cfg.Cfg):
+  doc.set_path(&c.d, "x-vgolint.now", "{int(os.time())}")
+
+# ---- goheader (denis-tingaikin/go-header v0.5.0)
+
+# A value: regexp or const, its raw text and its value once calculated ("" none)
+type GhVal:
+  is_rx: Bool
+  raw: Str
+  val: Str
+
+fn gh_get(v: GhVal) -> Str:
+  return v.val if v.val != "" else v.raw
+
+# calculateValue: {{name}} replaced by the values' values (err set on an error)
+fn gh_calc(vals: {Str: GhVal}, name: Str, var err: Str, depth: Int) -> Str:
+  var r = vals[name].raw + ""
+  var out = ""
+  while true:
+    let si = r.find("{{{{")
+    if si < 0: break
+    out += r[0..si]
+    let ei = r.find("}}}}")
+    if ei < 0:
+      err = "missed value ending"
+      return ""
+    let sub = r[si + 2..ei].strip().lower()
+    if not (sub in vals):
+      err = "unknown value name " + sub
+      return ""
+    if depth > 50:
+      err = "recursion"
+      return ""
+    let v = gh_calc(vals, sub, &err, depth + 1)
+    if err != "": return ""
+    out += v if v != "" else vals[sub].raw
+    r = r[ei + 2..r.len]
+  return out + r
+
+# A reader of text (goheader.Reader): byte position, location and offset
+type GhR:
+  s: Str
+  pos: Int
+  line: Int
+  col: Int
+  oline: Int
+  ocol: Int
+
+fn ghr_next(var r: GhR):
+  if r.pos >= r.s.len: return
+  if r.s[r.pos] == '\n':
+    r.line += 1
+    r.col = 0
+  else: r.col += 1
+  r.pos += 1
+
+fn ghr_set(var r: GhR, pos: Int):
+  r.pos = pos
+  var x = 0
+  var y = 0
+  let m = pos if pos < r.s.len else r.s.len
+  for i in 0..m:
+    if r.s[i] == '\n':
+      y += 1
+      x = 0
+    else: x += 1
+  r.line = y
+  r.col = x
+
+fn ghr_line_rest(var r: GhR) -> Str:
+  let st = r.pos
+  while r.pos < r.s.len and r.s[r.pos] != '\n': ghr_next(&r)
+  return r.s[st..r.pos]
+
+fn gh_field(var t: GhR) -> Str:
+  ghr_next(&t)
+  ghr_next(&t)
+  let st = t.pos
+  while t.pos < t.s.len and t.s[t.pos] != '}': ghr_next(&t)
+  let name = t.s[st..t.pos].strip().lower()
+  ghr_next(&t)
+  ghr_next(&t)
+  return name
+
+# Analyze: the issue's message and location ([line, position], or [] for none) and fix lines
+fn gh_analyze(tmpl: Str, vals: {Str: GhVal}, header0: Str, slashes: Bool, var line: Int, var col: Int, var has_loc: Bool) -> Str:
+  let header = header0.strip()
+  has_loc = false
+  if header == "": return "Missed header for check"
+  var s = GhR(header, 0, 0, 0, 0, 4 if slashes else 1)
+  var t = GhR(tmpl, 0, 0, 0, 0, 0)
+  while s.pos < s.s.len and t.pos < t.s.len:
+    let tc0 = t.s[t.pos]
+    if tc0 == '{':
+      let name = gh_field(&t)
+      if not (name in vals): return "Template has unknown value: " + name
+      let v = vals[name]
+      line = s.line + s.oline
+      col = s.col + s.ocol
+      has_loc = true
+      if v.is_rx:
+        let x = rx.compile(gh_get(v))
+        let rest = s.s[s.pos..s.s.len]
+        var endp = -1
+        if r = x.r:
+          if m = re.search(r, rest): endp = m.end
+        if endp < 0: return "Pattern " + gh_get(v) + " doesn't match."
+        ghr_set(&s, s.pos + endp)
+      else:
+        let p0 = s.pos
+        let want = gh_get(v)
+        for code in want.codes():
+          let have = int(s.s[s.pos]) if s.pos < s.s.len else 0
+          if code != have:
+            ghr_set(&s, p0)
+            return "Expected:" + want + ", Actual: " + ghr_line_rest(&s)
+          ghr_next(&s)
+      has_loc = false
+      continue
+    if s.s[s.pos] != tc0:
+      line = s.line + s.oline
+      col = s.col + s.ocol
+      has_loc = true
+      let actual = ghr_line_rest(&s)
+      let expected = ghr_line_rest(&t)
+      return "Actual: " + actual + "\nExpected:" + expected
+    ghr_next(&s)
+    ghr_next(&t)
+  if s.pos < s.s.len:
+    line = s.line + s.oline
+    col = s.col + s.ocol
+    has_loc = true
+    return "Unexpected string: " + s.s[s.pos..s.s.len]
+  if t.pos < t.s.len:
+    line = s.line + s.oline
+    col = s.col + s.ocol
+    has_loc = true
+    return "Missed string: " + t.s[t.pos..t.s.len]
+  return ""
+
+# generateFix: [ok, then the expected lines, a separator "\u0000", the actual lines]
+fn gh_fix(tmpl: Str, vals: {Str: GhVal}, header: Str, first: Int, comments: [Str], var expected: [Str], var actual: [Str]) -> Bool:
+  var expect = ""
+  var t = GhR(tmpl, 0, 0, 0, 0, 0)
+  while t.pos < t.s.len:
+    if t.s[t.pos] == '{':
+      let name = gh_field(&t)
+      if not (name in vals): return false
+      var err = ""
+      let v = gh_calc(vals, name, &err, 0)
+      if err != "": return false
+      expect += v if v != "" else vals[name].raw
+      continue
+    expect += t.s[t.pos..t.pos + 1]
+    ghr_next(&t)
+  expected = expect.split("\n")
+  actual = []
+  if first < 0 or not comments[0].startswith("/*"):
+    for i in 0..expected.len: expected[i] = "// " + expected[i]
+    if first >= 0:
+      for x in comments: actual.push(x + "")
+    return true
+  var act = comments[0] + ""
+  let hn = header.find("\n")
+  let first_line = header if hn < 0 else header[0..hn]
+  var start = act.find(first_line)
+  if start < 0: return false
+  let nl = act[0..start].rfind("\n")
+  var n = 0
+  if nl >= 0:
+    actual = act[0..nl].split("\n")
+    var ex2: [Str] = []
+    for x in actual: ex2.push(x + "")
+    for x in expected: ex2.push(x + "")
+    expected = ex2
+    n = actual.len
+    act = act[nl + 1..act.len]
+    start -= nl + 1
+  let prefix = act[0..start]
+  if nl < 0: expected[0] = prefix + expected[0]
+  else:
+    for i in n..expected.len: expected[i] = prefix + expected[i]
+  let hl = header.rfind("\n")
+  let last = header if hl < 0 else header[hl + 1..header.len]
+  let endp = act.find(last)
+  if endp < 0: return false
+  let trailing = act[endp + last.len..act.len]
+  let ti = trailing.find("\n")
+  if ti < 0: expected[expected.len - 1] = expected[expected.len - 1] + trailing
+  else:
+    expected[expected.len - 1] = expected[expected.len - 1] + trailing[0..ti]
+    for x in trailing[ti + 1..trailing.len].split("\n"): expected.push(x + "")
+  for x in act.split("\n"): actual.push(x + "")
+  return true
+
+fn goheader(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  var tmpl = tail_core.sstr(c, "goheader", "template", "")
+  if tmpl == "":
+    let tp = tail_core.sstr(c, "goheader", "template-path", "")
+    if tp == "": return
+    let path = tp.replace("${{base-path}}", c.base).replace("${{config-path}}", c.cfg_dir)
+    let tsrc = fs.read(cfg.abs_path(c.cwd, path)) else return
+    tmpl = tsrc.strip()
+  let now = doc.int_of(c.d, doc.at(c.d, c.d.root, "x-vgolint.now"), 0)
+  let year = time.iso(float(now))[0..4]
+  var vals: {Str: GhVal} = {}
+  vals["year-range"] = GhVal(true, "((20\\d\\d\\-{{{{YEAR}}}})|({{{{YEAR}}}}))", "")
+  vals["year"] = GhVal(false, year, "")
+  let sn = tail_core.sset(c, "goheader", "values")
+  if sn >= 0 and c.d.kind[sn] == doc.K_MAP:
+    for i in 0..c.d.keys[sn].len:
+      let kind = c.d.keys[sn][i]
+      let m = c.d.kids[sn][i]
+      if kind != "const" and kind != "regexp": return
+      if c.d.kind[m] != doc.K_MAP: continue
+      for j in 0..c.d.keys[m].len: vals[c.d.keys[m][j].lower()] = GhVal(kind == "regexp", doc.str_of(c.d, c.d.kids[m][j], ""), "")
+  # (mod-year: the year of the file's last commit upstream; here the current year)
+  vals["mod-year"] = GhVal(false, year, "")
+  vals["mod-year-range"] = GhVal(true, "((20\\d\\d\\-{{{{YEAR}}}})|({{{{YEAR}}}}))", "")
+  var cerr = ""
+  var names: [Str] = []
+  for k, _ in vals: names.push(k + "")
+  for k in names:
+    var err = ""
+    let v = gh_calc(vals, k, &err, 0)
+    if err != "" and cerr == "": cerr = err
+    vals[k].val = v
+  let t = g.pk[l.pi].t
+  for fi in 0..g.pk[l.pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let root = g.pk[l.pi].roots[fi]
+    let pkgpos = t.pos[root]
+    let cm = p.comments[fi]
+    let groups = cgroups(p, fi)
+    var header = ""
+    var first = -1
+    var comments: [Str] = []
+    var slashes = false
+    if cm.len > 0 and cm[0] < pkgpos:
+      first = 0
+      let k1 = groups[1]
+      for k in 0..k1: comments.push(p.srcs[fi][cm[3 * k]..cm[3 * k + 1]])
+      if comments[0].startswith("/*"): header = group_text(p, fi, 0, 1)
+      else:
+        header = group_text(p, fi, 0, k1)
+        slashes = true
+    var line = 0
+    var col = 0
+    var has_loc = false
+    var msg = cerr
+    if msg == "": msg = gh_analyze(tmpl, vals, header, slashes, &line, &col, &has_loc)
+    if msg == "": continue
+    if not has_loc:
+      line = 0
+      col = 0
+    let lines = p.lines[fi]
+    var offset = 0
+    var cline = 1
+    if first >= 0:
+      if not comments[0].startswith("/*"): offset = 1
+      cline = pkg.line_of(lines, cm[0])
+    if col - offset < 0: continue
+    if line >= lines.len: continue
+    let pos = lines[line] + col - offset
+    var fix = ""
+    var expected: [Str] = []
+    var actual: [Str] = []
+    if gh_fix(tmpl, vals, header.strip(), first, comments, &expected, &actual):
+      var cur = actual.len
+      for x in actual: cur += x.len
+      let st = lines[cline - 1]
+      let en = st + cur
+      var text = "\n".join(expected) + "\n"
+      if en == pkgpos: text += "\n"
+      fix = fix_json("", [st], [en], [text])
+    l.out.push(pkg.Issue(fi, pos, "goheader", msg, l.out.len, -1, "", false, fix))
+
+# The go.mod linters' issues (gomoddirectives), once for the run (main adds them to the packages')
+fn module_issues(fs: Fs, c: cfg.Cfg, own rxc: Memo[Str, rx.Rx], diff: Bool, ch: proc.Changed, var cnt: proc.Counts) -> [proc.Iss]:
+  return tail_b2.module_issues(fs, c, rxc, diff, ch, &cnt)
+
+fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
+  return tail_b2.gomodguard_suggestion(c)
+
+# ---- gosmopolitan (xen0n/gosmopolitan v1.3.0; golangci-lint looks at tests)
+
+# The fully qualified name of a call's or composite literal's referent ("" for none)
+fn gsm_fqn(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  var e = -1
+  if k == ast.N_CALL: e = t.a[n]
+  elif k == ast.N_COMPOSITE: e = t.a[n]
+  else: return ""
+  if e <= 0: return ""
+  var id = -1
+  if t.k[e] == ast.N_IDENT: id = e
+  elif t.k[e] == ast.N_SELECTOR: id = t.b[e]
+  if id <= 0: return ""
+  let o = g.pk[pi].use[id]
+  if o < 0: return ""
+  let op = g.opkg[o]
+  if op < 0: return g.oname[o] + ""
+  var pp = g.pk[op].path + ""
+  let sp = pp.find(" ")
+  if sp > 0: pp = pp[0..sp]
+  return pp + "." + g.oname[o]
+
+fn gsm_unquote_fqn(x: Str) -> Str:
+  if x.len == 0 or x[0] != '(': return x + ""
+  let r = x[1..x.len]
+  let i = r.find(")")
+  if i < 0: return r
+  return r[0..i] + r[i + 1..r.len]
+
+fn gosmopolitan(g: tc.Prog, var l: L, c: cfg.Cfg):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  var hatches: {Str: Bool} = {}
+  for h in tail_core.sstrs(c, "gosmopolitan", "escape-hatches"): hatches[gsm_unquote_fqn(h)] = true
+  var scripts = ["Han"]
+  if tail_core.sis(c, "gosmopolitan", "watch-for-scripts"): scripts = tail_core.sstrs(c, "gosmopolitan", "watch-for-scripts")
+  # the watched scripts' ranges: lo, hi, script index
+  var rs: [Int] = []
+  for line in gosmo_data.scripts_text().split("\n"):
+    let parts = line.split(" ")
+    let si = idx_in(scripts, parts[0])
+    if si < 0: continue
+    for k in 1..parts.len:
+      let d = parts[k].find("-")
+      if d < 0:
+        let v = int(parts[k]) else 0
+        rs.push(v)
+        rs.push(v)
+      else:
+        rs.push(int(parts[k][0..d]) else 0)
+        rs.push(int(parts[k][d + 1..parts[k].len]) else 0)
+      rs.push(si)
+  for fi in 0..g.pk[pi].roots.len:
+    var st = [g.pk[pi].roots[fi]]
+    while st.len > 0:
+      let n = st.pop()
+      let k = t.k[n]
+      if k == ast.N_IMPORT or k == ast.N_TYPESPEC: continue
+      let fq = gsm_fqn(g, pi, n)
+      if fq != "" and fq in hatches: continue
+      if k == ast.N_BASICLIT and t.f[n] == scan.T_STRING:
+        let v = t.names[t.s[n]]
+        var off = 0
+        for cp in v.codes():
+          var hit = -1
+          var q = 0
+          while q < rs.len:
+            if cp >= rs[q] and cp <= rs[q + 1]:
+              hit = rs[q + 2]
+              break
+            q += 3
+          if hit >= 0:
+            tail_core.report(g, &l, n, t.pos[n] + off, "gosmopolitan", "string literal contains rune in {scripts[hit]} script")
+            break
+          off += rune_len(cp)
+        continue
+      vet_kids(t, n, &st)
+  if not tail_core.sbool(c, "gosmopolitan", "allow-time-local", false):
+    for fi in 0..g.pk[pi].roots.len:
+      var st = [g.pk[pi].roots[fi]]
+      while st.len > 0:
+        let n = st.pop()
+        if t.k[n] == ast.N_IDENT and tail_core.nm(t, n) == "Local":
+          var o = g.pk[pi].use[n]
+          if o >= 0 and g.opkg[o] >= 0 and g.oname[o] == "Local":
+            var pp = g.pk[g.opkg[o]].path + ""
+            let sp = pp.find(" ")
+            if sp > 0: pp = pp[0..sp]
+            if pp == "time": tail_core.report(g, &l, n, t.pos[n], "gosmopolitan", "usage of time.Local")
+        vet_kids(t, n, &st)
+
+fn idx_in(xs: [Str], x: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == x: return i
+  return -1
+
+fn rune_len(cp: Int) -> Int:
+  if cp < 0x80: return 1
+  if cp < 0x800: return 2
+  if cp < 0x10000: return 3
+  return 4
