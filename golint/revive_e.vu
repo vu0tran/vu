@@ -1,28 +1,723 @@
-# revive rules, group e (mgechev/revive v1.17.0's rule/*.go)
+# revive rules, group e (mgechev/revive v1.17.0's rule/*.go): naming, imports and style.
 # Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
 # rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
 # Configure: the error golangci-lint's setup reports for bad arguments.
+#
+# Walks follow ast.Walk's order over vgolint's flat tree (resolve.kid: a node's children as ast.Walk
+# visits them; lists are not nodes). go/parser's object resolution (ast.Ident.Obj: package-level
+# names only within the file) is resolve.vu's, run per file where a rule needs it.
 
 import ast
 import pkg
 import tc
 import cfg
 import doc
+import rx
+import resyntax
+import format
+import resolve
 import revive_core
+import revive_a
+from scan import T_DEFINE, T_ASSIGN, T_STRING, K_BREAK
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return []
+  return ["confusing-results", "get-return", "duplicated-imports", "redundant-import-alias", "imports-blocklist", "use-any", "bare-return", "flag-parameter", "unexported-naming", "import-alias-naming", "import-shadowing", "enforce-map-style", "enforce-slice-style", "confusing-naming", "enforce-repeated-arg-type-style", "enforce-switch-style"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
-  let _ = d
-  let _ = name
-  let _ = an
-  return ""
+  var e = ""
+  if name == "imports-blocklist":
+    match ib_opts(d, an):
+      ok(v): let _ = v
+      err(m): e = m
+  elif name == "import-alias-naming":
+    match ian_opts(d, an):
+      ok(v): let _ = v
+      err(m): e = m
+  elif name == "enforce-map-style":
+    match style_opt(d, an, "map", ["any", "make", "literal"]):
+      ok(v): let _ = v
+      err(m): e = m
+  elif name == "enforce-slice-style":
+    match style_opt(d, an, "slice", ["any", "make", "literal", "nil"]):
+      ok(v): let _ = v
+      err(m): e = m
+  elif name == "enforce-repeated-arg-type-style":
+    match rat_opts(d, an):
+      ok(v): let _ = v
+      err(m): e = m
+  elif name == "enforce-switch-style":
+    match ess_opts(d, an):
+      ok(v): let _ = v
+      err(m): e = m
+  return e
 
 fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
   let _ = fs
-  let _ = p
-  let _ = c
-  let _ = name
-  let _ = g.pk[x.pi].roots[x.fi]
+  let t = g.pk[x.pi].t
+  let root = g.pk[x.pi].roots[x.fi]
+  let an = x.args.get(name, -1)
+  let d = c.d
+  if name == "confusing-results": confusing_results(t, &x, root)
+  elif name == "get-return": get_return(t, &x, root)
+  elif name == "duplicated-imports": duplicated_imports(t, &x, root)
+  elif name == "redundant-import-alias": redundant_import_alias(t, &x, root)
+  elif name == "imports-blocklist":
+    let o = ib_opts(d, an) else []
+    if o.len > 0: imports_blocklist(t, &x, root, o)
+  elif name == "use-any":
+    if go_at_least(c.go_ver, 18): use_any(t, &x, root)
+  elif name == "bare-return": br_visit(t, &x, root)
+  elif name == "flag-parameter": flag_parameter(t, &x, root)
+  elif name == "unexported-naming": un_visit(t, &x, root)
+  elif name == "import-alias-naming":
+    let o = ian_opts(d, an) else IanOpts(true, "^[a-z][a-z0-9]{{0,}}$", false, "")
+    import_alias_naming(t, &x, root, o)
+  elif name == "import-shadowing": import_shadowing(t, &x, p, root)
+  elif name == "enforce-map-style":
+    let st = style_opt(d, an, "map", ["any", "make", "literal"]) else "any"
+    if st != "any":
+      var stack: [Int] = []
+      ems_visit(t, &x, p, root, st, &stack)
+  elif name == "enforce-slice-style":
+    let st = style_opt(d, an, "slice", ["any", "make", "literal", "nil"]) else "any"
+    if st != "any":
+      var stack: [Int] = []
+      ess_visit(t, &x, p, root, st, &stack)
+  elif name == "confusing-naming": confusing_naming(t, &x, p, g.pk[x.pi].roots)
+  elif name == "enforce-repeated-arg-type-style":
+    let o = rat_opts(d, an) else ["any", "any"]
+    if o[0] != "any" or o[1] != "any": rat_visit(t, &x, root, o[0], o[1])
+  elif name == "enforce-switch-style":
+    let o = ess_opts(d, an) else [false, false]
+    sw_visit(t, &x, root, o[0], o[1])
+
+# ---- helpers
+
+fn nk(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return t.k[n]
+
+fn nm(t: ast.Ast, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn is_ident(t: ast.Ast, n: Int, s: Str) -> Bool:
+  return nk(t, n) == ast.N_IDENT and t.names[t.s[n]] == s
+
+fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
+  revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
+
+fn go_at_least(v: Str, minor: Int) -> Bool:
+  var s = v.strip()
+  if s.startswith("go"): s = s[2..s.len]
+  let parts = s.split(".")
+  let mj = lead_int(parts[0])
+  if mj != 1: return mj > 1
+  if parts.len < 2: return minor <= 0
+  return lead_int(parts[1]) >= minor
+
+fn lead_int(s: Str) -> Int:
+  var v = 0
+  for c in bytes(s):
+    if c < '0' or c > '9': break
+    v = v * 10 + int(c) - 48
+  return v
+
+# Go's %T of an argument as revive sees it (after golangci-lint's TOML round trip)
+fn gotype(d: doc.Doc, n: Int) -> Str:
+  let t = revive_core.atype(d, n)
+  if t == "int": return "int64"
+  if t == "float": return "float64"
+  if t == "list": return "[]interface {{}}"
+  if t == "map": return "map[string]interface {{}}"
+  if t == "null": return "<nil>"
+  return t
+
+
+# A string literal's value (the import paths: plain or raw strings, no escapes to speak of)
+fn lit_value(t: ast.Ast, n: Int) -> Str:
+  return nm(t, n)
+
+fn imports(t: ast.Ast, root: Int) -> [Int]:
+  return ast.items(t, t.b[root])
+
+# ---- confusing-results
+
+fn confusing_results(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    let rl = t.c[t.c[dcl]]
+    if rl < 0 or ast.count(t, rl) <= 1: continue
+    let rs = ast.items(t, rl)
+    if t.a[rs[0]] >= 0 and ast.count(t, t.a[rs[0]]) > 0: continue
+    var last = ""
+    for r in rs:
+      let tn = format.expr(t, t.b[r])
+      if tn == last:
+        add_node(t, &x, "confusing-results", "unnamed results of the same type may be confusing, consider using named results", 1.0, r)
+        break
+      last = tn
+
+# ---- get-return
+
+fn is_getter(name: Str) -> Bool:
+  if not name.upper().startswith("GET"): return false
+  if name.len == 3: return false
+  let c = name[3]
+  return not (c >= 'a' and c <= 'z')
+
+# astutils.getFieldTypeName
+fn field_type_name(t: ast.Ast, n: Int) -> Str:
+  let k = nk(t, n)
+  if k == ast.N_IDENT: return nm(t, n)
+  if k == ast.N_SELECTOR: return field_type_name(t, t.a[n]) + "." + field_type_name(t, t.b[n])
+  if k == ast.N_STAR: return "*" + field_type_name(t, t.a[n])
+  if k == ast.N_INDEX and ast.count(t, t.b[n]) == 1: return field_type_name(t, t.a[n]) + "[" + field_type_name(t, ast.item(t, t.b[n], 0)) + "]"
+  if k == ast.N_ARRAYTYPE: return "[]" + field_type_name(t, t.b[n])
+  if k == ast.N_IFACETYPE: return "interface{{}}"
+  return "UNHANDLED_TYPE"
+
+# astutils.GetTypeNames
+fn type_names(t: ast.Ast, l: Int) -> [Str]:
+  var out: [Str] = []
+  if l < 0: return out
+  for f in ast.items(t, l):
+    let tn = field_type_name(t, t.b[f])
+    let n = ast.count(t, t.a[f]) if t.a[f] >= 0 else 0
+    if n == 0: out.push(tn)
+    else:
+      for _ in 0..n: out.push(tn + "")
+  return out
+
+fn get_return(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    let name = nm(t, t.b[dcl])
+    if not is_getter(name): continue
+    let ft = t.c[dcl]
+    if t.c[ft] >= 0 and ast.count(t, t.c[ft]) > 0: continue
+    let tns = type_names(t, t.b[ft])
+    if tns.len >= 2 and tns[0] == "http.ResponseWriter" and tns[1] == "*http.Request": continue
+    add_node(t, &x, "get-return", "function '" + name + "' seems to be a getter but it does not return any result", 0.8, dcl)
+
+# ---- duplicated-imports, redundant-import-alias, imports-blocklist, import-alias-naming
+
+fn duplicated_imports(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  var seen: {Str: Bool} = {}
+  for imp in imports(t, root):
+    if t.b[imp] <= 0: continue
+    let path = lit_value(t, t.b[imp])
+    if path in seen:
+      add_node(t, &x, "duplicated-imports", "Package " + path + " already imported", 1.0, imp)
+      continue
+    seen[path] = true
+
+fn trim_quotes(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and s[a] == '"': a += 1
+  while b > a and s[b - 1] == '"': b -= 1
+  return s[a..b]
+
+# Go's %q of a string (the alias: an identifier)
+fn go_q(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn redundant_import_alias(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for imp in imports(t, root):
+    if t.a[imp] <= 0 or t.b[imp] <= 0: continue
+    let path = lit_value(t, t.b[imp])
+    let i = path.rfind("/")
+    var pn = ""
+    if i < 0: pn = trim_quotes(path)
+    else: pn = trim_quotes(path[i + 1..path.len])
+    let alias = nm(t, t.a[imp])
+    if pn == alias: add_node(t, &x, "redundant-import-alias", "Import alias " + go_q(alias) + " is redundant", 1.0, imp)
+
+# replaceImportRegexp (/?\*\*/?) replaced with (\W|\w)*
+fn ib_pattern(s: Str) -> Str:
+  var out = ""
+  var i = 0
+  while i < s.len:
+    var j = i
+    if j < s.len and s[j] == '/': j += 1
+    if j + 1 < s.len and s[j] == '*' and s[j + 1] == '*':
+      j += 2
+      if j < s.len and s[j] == '/': j += 1
+      out += "(\\W|\\w)*"
+      i = j
+      continue
+    out += s[i..i + 1]
+    i += 1
+  return "(?m)\"" + out + "\"$"
+
+fn ib_opts(d: doc.Doc, an: Int) -> [Str] throws:
+  var out: [Str] = []
+  for a in revive_core.aitems(d, an):
+    if revive_core.atype(d, a) != "string": fail "invalid argument to the imports-blocklist rule. Expecting a string, got " + gotype(d, a)
+    let s = d.text[a] + ""
+    let pat = ib_pattern(s)
+    let e = resyntax.check(pat)
+    if e != "": fail "invalid argument to the imports-blocklist rule. Expecting " + go_q(s) + " to be a valid regular expression, got: " + e
+    out.push(pat)
+  return out
+
+fn imports_blocklist(t: ast.Ast, var x: revive_core.Ctx, root: Int, pats: [Str]):
+  var rs: [rx.Rx] = []
+  for p in pats: rs.push(rx.compile(p))
+  for imp in imports(t, root):
+    if t.b[imp] <= 0: continue
+    let path = lit_value(t, t.b[imp])
+    for r in rs:
+      if rx.matches(r, path):
+        add_node(t, &x, "imports-blocklist", "should not use the following blocklisted import: " + path, 1.0, imp)
+        break
+
+type IanOpts:
+  has_allow: Bool
+  allow: Str
+  has_deny: Bool
+  deny: Str
+
+fn ian_re(d: doc.Doc, v: Int, which: Str) -> Str throws:
+  if revive_core.atype(d, v) != "string": fail "invalid argument '" + revive_core.agov(d, v) + "' for import-alias-naming " + which + " rule. Expecting string, got " + gotype(d, v)
+  let s = d.text[v] + ""
+  let e = resyntax.check(s)
+  if e != "": fail "invalid argument to the import-alias-naming " + which + " rule. Expecting " + go_q(s) + " to be a valid regular expression, got: " + e
+  return s
+
+fn ian_opts(d: doc.Doc, an: Int) -> IanOpts throws:
+  let it = revive_core.aitems(d, an)
+  var o = IanOpts(false, "", false, "")
+  if it.len == 0: return IanOpts(true, "^[a-z][a-z0-9]{{0,}}$", false, "")
+  let a = it[0]
+  let ty = revive_core.atype(d, a)
+  if ty == "string": o = IanOpts(true, ian_re(d, a, "allowRegexp")?, false, "")
+  elif ty == "map":
+    for i in 0..d.keys[a].len:
+      let k = d.keys[a][i]
+      let v = d.kids[a][i]
+      let nk = revive_core.norm_key(k)
+      if nk == "allowregex":
+        o.allow = ian_re(d, v, "allowRegexp")?
+        o.has_allow = true
+      elif nk == "denyregex":
+        o.deny = ian_re(d, v, "denyRegexp")?
+        o.has_deny = true
+      else: fail "invalid map key for 'import-alias-naming' rule. Expecting 'allowRegex' or 'denyRegex', got " + k
+  else: fail "invalid argument '" + revive_core.agov(d, a) + "' for 'import-alias-naming' rule. Expecting string or map[string]string, got " + gotype(d, a)
+  if not o.has_allow and not o.has_deny:
+    o.has_allow = true
+    o.allow = "^[a-z][a-z0-9]{{0,}}$"
+  return o
+
+fn import_alias_naming(t: ast.Ast, var x: revive_core.Ctx, root: Int, o: IanOpts):
+  let ar = rx.compile(o.allow)
+  let dr = rx.compile(o.deny)
+  for imp in imports(t, root):
+    if t.b[imp] <= 0: continue
+    let al = t.a[imp]
+    if al <= 0: continue
+    let name = nm(t, al)
+    if name == "_" or name == ".": continue
+    if o.has_allow and not rx.matches(ar, name):
+      add_node(t, &x, "import-alias-naming", "import name (" + name + ") must match the regular expression: " + o.allow, 1.0, al)
+    if o.has_deny and rx.matches(dr, name):
+      add_node(t, &x, "import-alias-naming", "import name (" + name + ") must NOT match the regular expression: " + o.deny, 1.0, al)
+
+# ---- use-any
+
+fn use_any(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IFACETYPE and ast.count(t, t.a[n]) == 0:
+    add_node(t, &x, "use-any", "since Go 1.18 'interface{{}}' can be replaced by 'any'", 1.0, n)
+  for i in 0..resolve.nkids(t, n): use_any(t, &x, resolve.kid(t, n, i))
+
+# ---- bare-return
+
+fn br_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL: br_check(t, &x, t.c[n], t.d[n])
+  elif k == ast.N_FUNCLIT: br_check(t, &x, t.a[n], t.b[n])
+  for i in 0..resolve.nkids(t, n): br_visit(t, &x, resolve.kid(t, n, i))
+
+fn br_check(t: ast.Ast, var x: revive_core.Ctx, ft: Int, body: Int):
+  let rl = t.c[ft]
+  if rl < 0 or ast.count(t, rl) == 0 or body <= 0: return
+  let f0 = ast.item(t, rl, 0)
+  if t.a[f0] < 0: return
+  br_find(t, &x, body)
+
+fn br_find(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCLIT: return
+  if k == ast.N_RETURN and ast.count(t, t.a[n]) == 0:
+    add_node(t, &x, "bare-return", "avoid using bare returns, please add return expressions", 1.0, n)
+  for i in 0..resolve.nkids(t, n): br_find(t, &x, resolve.kid(t, n, i))
+
+# ---- flag-parameter
+
+fn flag_parameter(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.d[dcl] <= 0: continue
+    let ft = t.c[dcl]
+    var bp: {Str: Bool} = {}
+    for f in ast.items(t, t.b[ft]):
+      if not is_ident(t, t.b[f], "bool"): continue
+      for id in ast.items(t, t.a[f]): bp[nm(t, id)] = true
+    if bp.len == 0: continue
+    fp_visit(t, &x, t.d[dcl], bp, t.b[ft])
+
+fn fp_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, bp: {Str: Bool}, params: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IF:
+    let u = fp_seek(t, t.b[n], bp)
+    if u > 0:
+      add_node(t, &x, "flag-parameter", "parameter '" + nm(t, u) + "' seems to be a control flag, avoid control coupling", 1.0, params)
+      return
+  for i in 0..resolve.nkids(t, n): fp_visit(t, &x, resolve.kid(t, n, i), bp, params)
+
+fn fp_seek(t: ast.Ast, n: Int, bp: {Str: Bool}) -> Int:
+  if n <= 0: return -1
+  if t.k[n] == ast.N_IDENT and nm(t, n) in bp: return n
+  for i in 0..resolve.nkids(t, n):
+    let r = fp_seek(t, resolve.kid(t, n, i), bp)
+    if r > 0: return r
+  return -1
+
+# ---- unexported-naming
+
+fn un_ids(t: ast.Ast, var x: revive_core.Ctx, ids: [Int]):
+  for id in ids:
+    let s = nm(t, id)
+    if revive_a.is_exported(s):
+      add_node(t, &x, "unexported-naming", "the symbol " + s + " is local, its name should start with a lowercase letter", 1.0, id)
+
+fn un_fields(t: ast.Ast, var x: revive_core.Ctx, l: Int):
+  if l < 0: return
+  var ids: [Int] = []
+  for f in ast.items(t, l):
+    if t.a[f] < 0: continue
+    for id in ast.items(t, t.a[f]): ids.push(id)
+  un_ids(t, &x, ids)
+
+fn un_func(t: ast.Ast, var x: revive_core.Ctx, ft: Int, body: Int):
+  un_fields(t, &x, t.b[ft])
+  un_fields(t, &x, t.c[ft])
+  if body > 0: un_visit(t, &x, body)
+
+fn un_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL:
+    un_func(t, &x, t.c[n], t.d[n])
+    return
+  if k == ast.N_FUNCLIT:
+    un_func(t, &x, t.a[n], t.b[n])
+    return
+  if k == ast.N_ASSIGN:
+    if t.f[n] != T_DEFINE: return
+    var ids: [Int] = []
+    for e in ast.items(t, t.a[n]):
+      if nk(t, e) == ast.N_IDENT: ids.push(e)
+    un_ids(t, &x, ids)
+  elif k == ast.N_DECLSTMT:
+    let gd = t.a[n]
+    if nk(t, gd) != ast.N_GENDECL: return
+    let sl = t.a[gd]
+    if ast.count(t, sl) < 1: return
+    let s0 = ast.item(t, sl, 0)
+    if nk(t, s0) != ast.N_VALUESPEC: return
+    un_ids(t, &x, ast.items(t, t.a[s0]))
+  for i in 0..resolve.nkids(t, n): un_visit(t, &x, resolve.kid(t, n, i))
+
+# ---- import-shadowing
+
+fn is_version(s: Str) -> Bool:
+  if s.len < 2 or (s[0] != 'v' and s[0] != 'V'): return false
+  for i in 1..s.len:
+    if s[i] < '0' or s[i] > '9': return false
+  return true
+
+fn import_name(t: ast.Ast, imp: Int) -> Str:
+  if t.a[imp] > 0: return nm(t, t.a[imp])
+  let path = trim_quotes(lit_value(t, t.b[imp]))
+  let parts = path.split("/")
+  let last = parts[parts.len - 1]
+  if is_version(last) and parts.len >= 2: return parts[parts.len - 2] + ""
+  return last + ""
+
+type IsState:
+  names: {Str: Bool}
+  seen: {Int: Bool}     # declaring identifier (-1: no object) -> reported
+  skip: {Int: Bool}
+  pkgname: Int
+
+fn import_shadowing(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, root: Int):
+  var st = IsState({}, {}, {}, t.a[root])
+  for imp in imports(t, root):
+    if t.b[imp] <= 0: continue
+    st.names[import_name(t, imp)] = true
+  is_visit(t, &x, p, &st, root)
+
+fn is_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, var st: IsState, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_ASSIGN:
+    if t.f[n] != T_DEFINE: return
+  elif k == ast.N_CALL or k == ast.N_IMPORT or k == ast.N_KEYVALUE or k == ast.N_RETURN or k == ast.N_SELECTOR or k == ast.N_STRUCTTYPE: return
+  elif k == ast.N_FUNCDECL:
+    if t.a[n] >= 0: st.skip[t.b[n]] = true
+  elif k == ast.N_IDENT:
+    if n == st.pkgname: return
+    let id = nm(t, n)
+    if id == "_": return
+    var o = -1
+    if n < p.pobj.len: o = p.pobj[n]
+    if id in st.names and not (o in st.seen) and not (n in st.skip):
+      add_node(t, &x, "import-shadowing", "The name '" + id + "' shadows an import name", 1.0, n)
+      st.seen[o] = true
+    return
+  for i in 0..resolve.nkids(t, n): is_visit(t, &x, p, &st, resolve.kid(t, n, i))
+
+# ---- enforce-map-style, enforce-slice-style
+
+fn style_opt(d: doc.Doc, an: Int, what: Str, allowed: [Str]) -> Str throws:
+  let it = revive_core.aitems(d, an)
+  if it.len < 1: return "any"
+  let a = it[0]
+  if revive_core.atype(d, a) != "string": fail "invalid argument '" + revive_core.agov(d, a) + "' for 'enforce-" + what + "-style' rule. Expecting string, got " + gotype(d, a)
+  let s = d.text[a] + ""
+  if s == "": return "any"
+  if s in allowed: return s
+  fail "invalid argument to the enforce-" + what + "-style rule: invalid " + what + " style: " + s + " (expecting one of [" + " ".join(allowed) + "])"
+
+# isMapType / isSliceType: the type expression, or an identifier whose go/parser object is a type spec
+fn style_type(t: ast.Ast, p: pkg.Pkg, n: Int, want: Int, depth: Int) -> Bool:
+  if depth > 50: return false
+  let k = nk(t, n)
+  if want == ast.N_MAPTYPE and k == ast.N_MAPTYPE: return true
+  if want == ast.N_ARRAYTYPE and k == ast.N_ARRAYTYPE: return t.a[n] <= 0
+  if k == ast.N_IDENT:
+    if n >= p.pobj.len: return false
+    let o = p.pobj[n]
+    if o < 0: return false
+    let dcl = p.pdecl[o]
+    if nk(t, dcl) != ast.N_TYPESPEC: return false
+    return style_type(t, p, t.c[dcl], want, depth + 1)
+  return false
+
+fn ems_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int, st: Str, var stack: [Int]):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_COMPOSITE and st == "make":
+    if style_type(t, p, t.a[n], ast.N_MAPTYPE, 0) and ast.count(t, t.b[n]) == 0:
+      add_node(t, &x, "enforce-map-style", "use make(map[type]type) instead of map[type]type{{}}", 1.0, n)
+  elif k == ast.N_CALL and st == "literal":
+    let args = ast.items(t, t.b[n])
+    if is_ident(t, t.a[n], "make") and args.len == 1 and style_type(t, p, args[0], ast.N_MAPTYPE, 0):
+      add_node(t, &x, "enforce-map-style", "use map[type]type{{}} instead of make(map[type]type)", 1.0, args[0])
+  for i in 0..resolve.nkids(t, n): ems_visit(t, &x, p, resolve.kid(t, n, i), st, &stack)
+
+fn nil_msg(t: ast.Ast, parent: Int, instead: Str) -> Str:
+  if nk(t, parent) == ast.N_VALUESPEC: return "use nil slice declaration (e.g. var args []type) instead of " + instead
+  return "use nil slice (e.g. []type(nil)) instead of " + instead
+
+fn ess_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int, st: Str, var stack: [Int]):
+  if n <= 0: return
+  var parent = -1
+  if stack.len > 0: parent = stack[stack.len - 1]
+  let k = t.k[n]
+  if k == ast.N_COMPOSITE and (st == "make" or st == "nil"):
+    if style_type(t, p, t.a[n], ast.N_ARRAYTYPE, 0) and ast.count(t, t.b[n]) == 0:
+      var msg = "use make([]type) instead of []type{{}} (or declare nil slice)"
+      if st == "nil": msg = nil_msg(t, parent, "[]type{{}}")
+      add_node(t, &x, "enforce-slice-style", msg, 1.0, n)
+  elif k == ast.N_CALL and (st == "literal" or st == "nil"):
+    let args = ast.items(t, t.b[n])
+    if is_ident(t, t.a[n], "make") and args.len >= 2 and style_type(t, p, args[0], ast.N_ARRAYTYPE, 0) and zero_lit(t, args[1]) and (args.len <= 2 or zero_lit(t, args[2])):
+      var msg = "use []type{{}} instead of make([]type, 0) (or declare nil slice)"
+      if st == "nil": msg = nil_msg(t, parent, "make([]type, 0)")
+      add_node(t, &x, "enforce-slice-style", msg, 1.0, args[0])
+  stack.push(n)
+  for i in 0..resolve.nkids(t, n): ess_visit(t, &x, p, resolve.kid(t, n, i), st, &stack)
+  let _ = stack.pop()
+
+fn zero_lit(t: ast.Ast, n: Int) -> Bool:
+  return nk(t, n) == ast.N_BASICLIT and nm(t, n) == "0"
+
+# ---- confusing-naming
+#
+# revive keeps the methods seen per package across its files, which it lints concurrently: which of
+# two same-named methods in different files is reported depends on which file ran first. Here the
+# files go in the package's order: file fi sees what files 0..fi-1 declared.
+
+type CnRef:
+  file: Str
+  name: Str
+
+fn struct_name(t: ast.Ast, recv: Int) -> Str:
+  if recv < 0 or ast.count(t, recv) < 1: return "_"
+  var ty = t.b[ast.item(t, recv, 0)]
+  if nk(t, ty) == ast.N_STAR:
+    let e = t.a[ty]
+    if nk(t, e) == ast.N_INDEX and ast.count(t, t.b[e]) == 1 and nk(t, t.a[e]) == ast.N_IDENT: return nm(t, t.a[e])
+    if nk(t, e) == ast.N_IDENT: return nm(t, e)
+    return "_"
+  if nk(t, ty) == ast.N_INDEX and ast.count(t, t.b[ty]) == 1:
+    if nk(t, t.a[ty]) == ast.N_IDENT: return nm(t, t.a[ty])
+    return "_"
+  if nk(t, ty) == ast.N_IDENT: return nm(t, ty)
+  return "_"
+
+fn confusing_naming(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, roots: [Int]):
+  var methods: {Str: {Str: CnRef}} = {}
+  for fi in 0..x.fi + 1:
+    if p.hgen[fi]: continue
+    var dummy = revive_core.Ctx(x.pi, fi, {}, [])
+    if fi == x.fi: cn_visit(t, &x, p, fi, roots[fi], &methods)
+    else: cn_visit(t, &dummy, p, fi, roots[fi], &methods)
+
+fn cn_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, fi: Int, n: Int, var methods: {Str: {Str: CnRef}}):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL:
+    let name = nm(t, t.b[n])
+    if revive_a.is_exported(name) or not revive_a.cgo_exported(t, p, fi, n): cn_method(t, &x, p, fi, struct_name(t, t.a[n]), t.b[n], &methods)
+  elif k == ast.N_TYPESPEC and nk(t, t.c[n]) == ast.N_STRUCTTYPE:
+    cn_fields(t, &x, t.a[t.c[n]], nm(t, t.a[n]))
+  for i in 0..resolve.nkids(t, n): cn_visit(t, &x, p, fi, resolve.kid(t, n, i), &methods)
+
+fn cn_method(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, fi: Int, holder: Str, id: Int, var methods: {Str: {Str: CnRef}}):
+  let name = nm(t, id)
+  if name == "init" and holder == "_": return
+  let up = name.upper()
+  let fname = p.paths[fi]
+  if holder in methods:
+    if up in methods[holder]:
+      let ref = methods[holder][up]
+      var kind = "method"
+      if holder == "_": kind = "function"
+      var fn_ = ref.file + ""
+      if fname == ref.file: fn_ = "the same source file"
+      add_node(t, &x, "confusing-naming", "Method '" + name + "' differs only by capitalization to " + kind + " '" + ref.name + "' in " + fn_, 1.0, id)
+      return
+  else: methods[holder + ""] = {}
+  methods[holder][up] = CnRef(fname + "", name + "")
+
+fn cn_fields(t: ast.Ast, var x: revive_core.Ctx, l: Int, sname: Str):
+  var bl: {Str: Bool} = {}
+  for f in ast.items(t, l):
+    if t.a[f] < 0: continue
+    for id in ast.items(t, t.a[f]):
+      let s = nm(t, id)
+      if s == "_": continue
+      let up = s.upper()
+      if up in bl: add_node(t, &x, "confusing-naming", "Field '" + s + "' differs only by capitalization to other field in the struct type " + sname, 1.0, id)
+      else: bl[up] = true
+
+# ---- enforce-repeated-arg-type-style
+
+fn rat_style(s: Str) -> Str throws:
+  if s == "any" or s == "": return "any"
+  if s == "short" or s == "full": return s + ""
+  fail "invalid argument to the enforce-repeated-arg-type-style rule: invalid repeated arg type style: " + s + " (expecting one of [any short full])"
+
+# [funcArgStyle, funcRetValStyle]
+fn rat_opts(d: doc.Doc, an: Int) -> [Str] throws:
+  var o = ["any", "any"]
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  let a = it[0]
+  let ty = revive_core.atype(d, a)
+  if ty == "string":
+    let st = rat_style(d.text[a])?
+    o = [st + "", st + ""]
+  elif ty == "map":
+    for i in 0..d.keys[a].len:
+      let k = d.keys[a][i]
+      let v = d.kids[a][i]
+      let nk = revive_core.norm_key(k)
+      if nk == "funcargstyle":
+        if revive_core.atype(d, v) != "string": fail "invalid map value type for 'enforce-repeated-arg-type-style' rule. Expecting string, got " + gotype(d, v)
+        o[0] = rat_style(d.text[v])?
+      elif nk == "funcretvalstyle":
+        if revive_core.atype(d, v) != "string": fail "invalid map value '" + revive_core.agov(d, v) + "' for 'enforce-repeated-arg-type-style' rule. Expecting string, got " + gotype(d, v)
+        o[1] = rat_style(d.text[v])?
+      else: fail "invalid map key for 'enforce-repeated-arg-type-style' rule. Expecting 'funcArgStyle' or 'funcRetValStyle', got " + k
+  else: fail "invalid argument '" + revive_core.agov(d, a) + "' for 'import-alias-naming' rule. Expecting string or map[string]string, got " + gotype(d, a)
+  return o
+
+fn rat_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, args: Str, rets: Str):
+  if n <= 0: return
+  if t.k[n] == ast.N_FUNCDECL:
+    let ft = t.c[n]
+    rat_list(t, &x, t.b[ft], args, false)
+    rat_list(t, &x, t.c[ft], rets, true)
+  for i in 0..resolve.nkids(t, n): rat_visit(t, &x, resolve.kid(t, n, i), args, rets)
+
+fn rat_list(t: ast.Ast, var x: revive_core.Ctx, l: Int, style: Str, res: Bool):
+  if l < 0: return
+  let rule = "enforce-repeated-arg-type-style"
+  if style == "full":
+    for f in ast.items(t, l):
+      if t.a[f] >= 0 and ast.count(t, t.a[f]) > 1:
+        add_node(t, &x, rule, ("return" if res else "argument") + " types should not be omitted", 1.0, f)
+  elif style == "short":
+    var prev = -1
+    for f in ast.items(t, l):
+      var ps = ""
+      if prev > 0: ps = format.expr(t, prev)
+      let cs = format.expr(t, t.b[f])
+      let named = t.a[f] >= 0
+      if cs == ps and (named or not res):
+        let what = "return" if res else "argument"
+        add_node(t, &x, rule, "repeated " + what + " type " + go_q(ps) + " can be omitted", 1.0, prev)
+      prev = t.b[f]
+
+# ---- enforce-switch-style
+
+# [allowNoDefault, allowDefaultNotLast]
+fn ess_opts(d: doc.Doc, an: Int) -> [Bool] throws:
+  var o = [false, false]
+  for a in revive_core.aitems(d, an):
+    if revive_core.atype(d, a) != "string": fail "invalid argument for rule enforce-switch-style; expected string but got " + gotype(d, a)
+    let s = d.text[a] + ""
+    let k = revive_core.norm_key(s)
+    if k == "allownodefault": o[0] = true
+    elif k == "allowdefaultnotlast": o[1] = true
+    else: fail "invalid argument " + go_q(s) + " for rule enforce-switch-style; expected \"allowNoDefault\" or \"allowDefaultNotLast\""
+  return o
+
+fn sw_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, no_default: Bool, not_last: Bool):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH: sw_check(t, &x, n, no_default, not_last)
+  for i in 0..resolve.nkids(t, n): sw_visit(t, &x, resolve.kid(t, n, i), no_default, not_last)
+
+fn sw_check(t: ast.Ast, var x: revive_core.Ctx, n: Int, no_default: Bool, not_last: Bool):
+  let cases = ast.items(t, t.c[n])
+  var dflt = -1
+  var last = -1
+  for cc in cases:
+    last = cc
+    if t.a[cc] < 0: dflt = cc
+  if dflt < 0:
+    if no_default: return
+    if not all_jump(t, cases): add_node(t, &x, "enforce-switch-style", "switch must have a default case clause", 1.0, n)
+    return
+  if not_last or dflt == last: return
+  add_node(t, &x, "enforce-switch-style", "default case clause must be the last one", 1.0, dflt)
+
+fn all_jump(t: ast.Ast, cases: [Int]) -> Bool:
+  for cc in cases:
+    let b = t.b[cc]
+    let nb = ast.count(t, b) if b >= 0 else 0
+    if nb == 0: return false
+    let ls = ast.item(t, b, nb - 1)
+    if nk(t, ls) == ast.N_RETURN: continue
+    if nk(t, ls) == ast.N_BRANCH and t.f[ls] == K_BREAK: continue
+    return false
+  return true
