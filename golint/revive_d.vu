@@ -1,0 +1,1354 @@
+# revive rules, group d (mgechev/revive v1.17.0's rule/*.go)
+# Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
+# rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
+# Configure: the error golangci-lint's setup reports for bad arguments.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import revive_core
+import vet
+import scan
+import resolve
+import rx
+import resyntax
+import load
+import sc_g1
+
+# The rules this file has (names() lists only the ones ported so far)
+fn names() -> [Str]:
+  return ["argument-limit", "cyclomatic", "function-result-limit", "max-public-structs", "function-length", "max-control-nesting", "nested-structs", "line-length-limit", "file-length-limit", "comments-density", "banned-characters", "file-header", "filename-format", "empty-lines", "comment-spacings", "redundant-build-tag", "package-directory-mismatch", "package-naming", "add-constant", "cognitive-complexity"]
+
+fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
+  if name == "argument-limit":
+    match al_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "cyclomatic":
+    match cy_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "function-result-limit":
+    match frl_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "max-public-structs":
+    match mps_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "function-length":
+    match fl_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "max-control-nesting":
+    match mcn_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "line-length-limit":
+    match ll_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "file-length-limit":
+    match flen_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "comments-density":
+    match cd_min(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "banned-characters":
+    match bc_list(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "file-header":
+    match fh_header(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "filename-format":
+    match ff_format(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "comment-spacings":
+    match cs_allow(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "package-directory-mismatch":
+    match pdm_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "package-naming":
+    match pn_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "cognitive-complexity":
+    match cc_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "add-constant":
+    match ac_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  return ""
+
+fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
+  let t = g.pk[x.pi].t
+  let root = g.pk[x.pi].roots[x.fi]
+  let an = x.args.get(name, -1)
+  let d = c.d
+  if name == "argument-limit": argument_limit(t, &x, root, al_max(d, an) else 8)
+  elif name == "cyclomatic": cyclomatic(t, &x, root, cy_max(d, an) else 10)
+  elif name == "function-result-limit": function_result_limit(t, &x, root, frl_max(d, an) else 3)
+  elif name == "max-public-structs": max_public_structs(t, &x, root, mps_max(d, an) else 5)
+  elif name == "function-length": function_length(t, p, &x, root, fl_opts(d, an) else [50, 75])
+  elif name == "max-control-nesting": max_control_nesting(t, &x, root, mcn_max(d, an) else 5)
+  elif name == "nested-structs": nested_structs(t, &x, root)
+  elif name == "line-length-limit": line_length_limit(p, &x, ll_opts(d, an) else LlOpts(80, []))
+  elif name == "file-length-limit": file_length_limit(p, &x, flen_opts(d, an) else [0, 0, 0])
+  elif name == "comments-density": comments_density(t, p, &x, root, cd_min(d, an) else 0)
+  elif name == "banned-characters": banned_characters(t, &x, root, bc_list(d, an) else [])
+  elif name == "file-header": file_header(t, p, &x, root, fh_header(d, an) else "")
+  elif name == "filename-format": filename_format(t, p, &x, root, ff_format(d, an) else FF_DEFAULT)
+  elif name == "empty-lines": empty_lines(t, p, &x, root)
+  elif name == "cognitive-complexity": cognitive_complexity(t, &x, root, cc_max(d, an) else 7)
+  elif name == "add-constant": add_constant(t, p.srcs[x.fi], &x, root, ac_opts(d, an) else AcOpts([], [], [], [], 2))
+  elif name == "comment-spacings": comment_spacings(p, &x, cs_allow(d, an) else ["//#nosec"])
+  elif name == "redundant-build-tag": redundant_build_tag(p, &x, c.go_ver)
+  elif name == "package-directory-mismatch": package_directory_mismatch(fs, c.cwd, t, p, &x, root, pdm_opts(d, an) else ["testdata"])
+  elif name == "package-naming": package_naming(fs, g, t, p, &x, root, pn_opts(d, an) else PnOpts(false, "", false, false, false, [], false, false))
+
+fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
+  revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
+
+# ---- argument-limit
+
+fn al_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 8
+  if revive_core.atype(d, it[0]) != "int": fail "invalid value passed as argument number to the \"argument-limit\" rule"
+  return revive_core.aint(d, it[0])
+
+fn argument_limit(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    let ft = t.c[dcl]
+    var n = 0
+    for f in ast.items(t, t.b[ft]): n += ast.count(t, t.a[f])
+    if n <= mx: continue
+    add_node(t, &x, "argument-limit", "maximum number of arguments per function exceeded; max {mx} but got {n}", 1.0, ft)
+
+# ---- helpers
+
+# Go's %T of an argument as revive's messages print it
+fn gotype(d: doc.Doc, n: Int) -> Str:
+  let t = revive_core.atype(d, n)
+  if t == "int": return "int64"
+  if t == "float": return "float64"
+  if t == "list": return "[]interface {{}}"
+  if t == "map": return "map[string]interface {{}}"
+  if t == "null": return "<nil>"
+  return t + ""
+
+fn nk(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return t.k[n]
+
+fn ident_name(t: ast.Ast, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+# Every node under n (n included), in any order
+fn subtree(t: ast.Ast, n: Int) -> [Int]:
+  var out: [Int] = []
+  var stack = [n]
+  while stack.len > 0:
+    let m = stack.pop()
+    out.push(m)
+    vet.push_kids(t, m, &stack)
+  return out
+
+# ---- cyclomatic
+
+fn cy_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 10
+  if revive_core.atype(d, it[0]) != "int": fail "invalid argument for cyclomatic complexity; expected int but got " + gotype(d, it[0])
+  return revive_core.aint(d, it[0])
+
+fn recv_string(t: ast.Ast, e: Int) -> Str:
+  let k = nk(t, e)
+  if k == ast.N_IDENT: return ident_name(t, e)
+  if k == ast.N_STAR: return "*" + recv_string(t, t.a[e])
+  return "BADRECV"
+
+# funcName
+fn func_name(t: ast.Ast, fd: Int) -> Str:
+  let rl = t.a[fd]
+  if rl > 0 and ast.count(t, rl) > 0:
+    let f0 = ast.item(t, rl, 0)
+    return "(" + recv_string(t, t.b[f0]) + ")." + ident_name(t, t.b[fd])
+  return ident_name(t, t.b[fd])
+
+fn cyclomatic(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    var c = 0
+    for n in subtree(t, dcl):
+      let k = t.k[n]
+      if k == ast.N_FUNCDECL or k == ast.N_IF or k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_CASE or k == ast.N_COMM: c += 1
+      elif k == ast.N_BINARY and (t.f[n] == scan.T_LAND or t.f[n] == scan.T_LOR): c += 1
+    if c > mx: add_node(t, &x, "cyclomatic", "function " + func_name(t, dcl) + " has cyclomatic complexity {c} (> max enabled {mx})", 1.0, dcl)
+
+# ---- function-result-limit
+
+fn frl_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 3
+  if revive_core.atype(d, it[0]) != "int": fail "invalid value passed as return results number to the \"function-result-limit\" rule; need int64 but got " + gotype(d, it[0])
+  let v = revive_core.aint(d, it[0])
+  if v < 0: fail "the value passed as return results number to the \"function-result-limit\" rule cannot be negative"
+  return v
+
+# FieldList.NumFields: a field's names, or 1 for an unnamed one
+fn num_fields(t: ast.Ast, l: Int) -> Int:
+  if l <= 0: return 0
+  var n = 0
+  for f in ast.items(t, l):
+    let c = ast.count(t, t.a[f])
+    n += c if c > 0 else 1
+  return n
+
+fn function_result_limit(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    let ft = t.c[dcl]
+    let n = num_fields(t, t.c[ft])
+    if n <= mx: continue
+    add_node(t, &x, "function-result-limit", "maximum number of return results per function exceeded; max {mx} but got {n}", 1.0, ft)
+
+# ---- max-public-structs
+
+fn mps_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 5
+  if revive_core.atype(d, it[0]) != "int": fail "invalid value passed as argument number to the \"max-public-structs\" rule"
+  return revive_core.aint(d, it[0])
+
+# strings.ToUpper(string(name[0])) == string(name[0]): the first byte read as a Latin-1 rune
+fn first_byte_upper(s: Str) -> Bool:
+  if s.len == 0: return false
+  let b = int(s[0])
+  if b >= 97 and b <= 122: return false
+  if b == 181: return false
+  if b >= 224 and b <= 255 and b != 247: return false
+  return true
+
+fn max_public_structs(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  if mx < 1: return
+  var cur = 0
+  for n in subtree(t, root):
+    if t.k[n] == ast.N_TYPESPEC and first_byte_upper(ident_name(t, t.a[n])): cur += 1
+  if cur > mx: add_node(t, &x, "max-public-structs", "you have exceeded the maximum number ({mx}) of public struct declarations", 1.0, root)
+
+# ---- function-length
+
+fn fl_opts(d: doc.Doc, an: Int) -> [Int] throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return [50, 75]
+  if it.len != 2: fail "invalid configuration for \"function-length\" rule, expected 2 arguments but got {it.len}"
+  if revive_core.atype(d, it[0]) != "int": fail "invalid configuration value for max statements in \"function-length\" rule; need int64 but got " + gotype(d, it[0])
+  let ms = revive_core.aint(d, it[0])
+  if ms < 0: fail "the configuration value for max statements in \"function-length\" rule cannot be negative, got {ms}"
+  if revive_core.atype(d, it[1]) != "int": fail "invalid configuration value for max lines in \"function-length\" rule; need int64 but got " + gotype(d, it[1])
+  let ml = revive_core.aint(d, it[1])
+  if ml < 0: fail "the configuration value for max statements in \"function-length\" rule cannot be negative, got {ml}"
+  return [ms, ml]
+
+fn fl_lit(t: ast.Ast, e: Int) -> Int:
+  if nk(t, e) == ast.N_FUNCLIT: return fl_count(t, ast.items(t, t.a[t.b[e]]))
+  return 0
+
+fn fl_count(t: ast.Ast, ss: [Int]) -> Int:
+  var c = 0
+  for s in ss:
+    let k = nk(t, s)
+    if k == ast.N_BLOCK: c += fl_count(t, ast.items(t, t.a[s]))
+    elif k == ast.N_IF:
+      c += 1 + fl_count(t, ast.items(t, t.a[t.c[s]]))
+      if nk(t, t.d[s]) == ast.N_BLOCK: c += fl_count(t, ast.items(t, t.a[t.d[s]]))
+    elif k == ast.N_FOR or k == ast.N_RANGE: c += 1 + fl_count(t, ast.items(t, t.a[t.d[s]]))
+    elif k == ast.N_SWITCH or k == ast.N_TYPESWITCH: c += 1 + fl_count(t, ast.items(t, t.c[s]))
+    elif k == ast.N_SELECT: c += 1 + fl_count(t, ast.items(t, t.a[s]))
+    elif k == ast.N_CASE: c += fl_count(t, ast.items(t, t.b[s]))
+    elif k == ast.N_ASSIGN: c += 1 + fl_lit(t, ast.item(t, t.b[s], 0))
+    elif k == ast.N_GO or k == ast.N_DEFER: c += 1 + fl_lit(t, t.a[t.a[s]])
+    else: c += 1
+  return c
+
+fn function_length(t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int, o: [Int]):
+  let lines = p.lines[x.fi]
+  var out: [revive_core.Fail] = []
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    let body = t.d[dcl]
+    # (an empty or missing body ends the rule for the file, its failures dropped: revive returns nil)
+    if body <= 0 or ast.count(t, t.a[body]) == 0: return
+    if o[0] > 0:
+      let sc = fl_count(t, ast.items(t, t.a[body]))
+      if sc > o[0]: out.push(revive_core.Fail("function-length", "maximum number of statements per function exceeded; max {o[0]} but got {sc}", 1.0, t.pos[dcl], t.end[dcl]))
+    if o[1] > 0:
+      let lc = pkg.line_of(lines, t.end[body]) - pkg.line_of(lines, t.pos[body]) - 1
+      if lc > o[1]: out.push(revive_core.Fail("function-length", "maximum number of lines per function exceeded; max {o[1]} but got {lc}", 1.0, t.pos[dcl], t.end[dcl]))
+  for f in out: revive_core.add(&x, f.rule, f.msg, f.conf, f.pos, f.endp)
+
+# ---- max-control-nesting
+
+fn mcn_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 5
+  if revive_core.atype(d, it[0]) != "int": fail "invalid value passed as argument number to the \"max-control-nesting\" rule"
+  return revive_core.aint(d, it[0])
+
+type Mcn:
+  mx: Int
+  level: Int
+  last: Int
+
+fn max_control_nesting(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  var w = Mcn(mx, 0, -1)
+  mcn_visit(t, &x, &w, root)
+
+fn mcn_fail(t: ast.Ast, var x: revive_core.Ctx, w: Mcn):
+  if w.last > 0: add_node(t, &x, "max-control-nesting", "control flow nesting exceeds {w.mx}", 1.0, w.last)
+  else: revive_core.add(&x, "max-control-nesting", "control flow nesting exceeds {w.mx}", 1.0, 0, 0)
+
+fn mcn_block(t: ast.Ast, var x: revive_core.Ctx, var w: Mcn, b: Int):
+  let old = w.level
+  w.level += 1
+  mcn_visit(t, &x, &w, b)
+  w.level = old
+
+fn mcn_visit(t: ast.Ast, var x: revive_core.Ctx, var w: Mcn, n: Int):
+  if n <= 0: return
+  if w.level > w.mx:
+    mcn_fail(t, &x, w)
+    return
+  let k = t.k[n]
+  if k == ast.N_IF:
+    w.last = n
+    mcn_block(t, &x, &w, t.c[n])
+    if t.d[n] > 0: mcn_block(t, &x, &w, t.d[n])
+    return
+  if k == ast.N_FOR:
+    w.last = n
+    mcn_block(t, &x, &w, t.d[n])
+    return
+  if k == ast.N_CASE or k == ast.N_COMM:
+    w.last = n
+    for s in ast.items(t, t.b[n]): mcn_block(t, &x, &w, s)
+    return
+  if k == ast.N_FUNCLIT:
+    var w2 = Mcn(w.mx, 0, -1)
+    mcn_visit(t, &x, &w2, t.b[n])
+    return
+  for i in 0..resolve.nkids(t, n): mcn_visit(t, &x, &w, resolve.kid(t, n, i))
+
+# ---- nested-structs
+
+fn nested_structs(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  ns_visit(t, &x, root)
+
+fn ns_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_STRUCTTYPE:
+    for f in ast.items(t, t.a[n]): ns_inner(t, &x, f)
+  for i in 0..resolve.nkids(t, n): ns_visit(t, &x, resolve.kid(t, n, i))
+
+fn ns_inner(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_STRUCTTYPE:
+    add_node(t, &x, "nested-structs", "no nested structs are allowed", 1.0, n)
+    return
+  if k == ast.N_ARRAYTYPE:
+    if nk(t, t.b[n]) == ast.N_STRUCTTYPE: add_node(t, &x, "nested-structs", "no nested structs are allowed", 1.0, n)
+    return
+  if k == ast.N_CHANTYPE or k == ast.N_MAPTYPE: return
+  for i in 0..resolve.nkids(t, n): ns_inner(t, &x, resolve.kid(t, n, i))
+
+# ---- line-length-limit, file-length-limit
+
+# bufio.Scanner's lines (ScanLines: a final \r dropped, no empty last line) with their start offsets;
+# it stops at a line longer than its 64 KB buffer
+fn scan_lines(src: Str) -> [[Int]]:
+  var out: [[Int]] = []
+  var i = 0
+  while i < src.len:
+    var j = i
+    while j < src.len and src[j] != '\n': j += 1
+    let full = j - i + (1 if j < src.len else 0)
+    if full > 65536: break
+    var e = j
+    if e > i and src[e - 1] == '\r': e -= 1
+    out.push([i, e])
+    i = j + 1
+  return out
+
+# go's %q of a string (printable ASCII as is)
+# strconv.Quote
+fn go_quote(s: Str) -> Str:
+  return sc_g1.go_quote(s)
+
+type LlOpts:
+  mx: Int
+  ex: [rx.Rx]
+
+fn ll_opts(d: doc.Doc, an: Int) -> LlOpts throws:
+  var o = LlOpts(80, [])
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  let a0 = it[0]
+  let ty = revive_core.atype(d, a0)
+  if ty == "int":
+    let v = revive_core.aint(d, a0)
+    if v < 0: fail "invalid value passed as argument number to the \"line-length-limit\" rule"
+    o.mx = v
+    return o
+  if ty != "map": fail "invalid argument to the \"line-length-limit\" rule: expecting an integer or an options map, got " + gotype(d, a0)
+  for i in 0..d.keys[a0].len:
+    let k = revive_core.norm_key(d.keys[a0][i])
+    let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    if k == "max":
+      if revive_core.atype(d, v) != "int": fail "invalid value for the \"max\" option of the \"line-length-limit\" rule: expecting an integer, got " + gotype(d, v)
+      let m = revive_core.aint(d, v)
+      if m < 0: fail "invalid value passed as argument number to the \"line-length-limit\" rule"
+      o.mx = m
+    elif k == "excludes":
+      if revive_core.atype(d, v) != "list": fail "invalid value for the \"excludes\" option of the \"line-length-limit\" rule: expecting a slice of strings, got " + gotype(d, v)
+      var ex: [rx.Rx] = []
+      for e in d.kids[v]:
+        if revive_core.atype(d, e) != "string": fail "invalid value in the \"excludes\" option of the \"line-length-limit\" rule: expecting a string, got " + gotype(d, e)
+        let pat = d.text[e] + ""
+        if pat == "": fail "invalid value in the \"excludes\" option of the \"line-length-limit\" rule: regular expression must not be empty"
+        let er = resyntax.check(pat)
+        if er != "": fail "invalid value in the \"excludes\" option of the \"line-length-limit\" rule: regexp " + go_quote(pat) + " does not compile: " + er
+        ex.push(rx.compile(pat))
+      o.ex = ex
+  return o
+
+# utf8.RuneCountInString
+fn rune_count(s: Str, a: Int, b: Int) -> Int:
+  var n = 0
+  var i = a
+  while i < b:
+    let c = int(s[i])
+    var w = 1
+    if c >= 0xC2 and c <= 0xDF: w = 2
+    elif c >= 0xE0 and c <= 0xEF: w = 3
+    elif c >= 0xF0 and c <= 0xF4: w = 4
+    var ok = w > 1 and i + w <= b
+    if ok:
+      for k in 1..w:
+        let cc = int(s[i + k])
+        if cc < 0x80 or cc > 0xBF: ok = false
+      if ok and w == 3:
+        let c1 = int(s[i + 1])
+        if (c == 0xE0 and c1 < 0xA0) or (c == 0xED and c1 > 0x9F): ok = false
+      if ok and w == 4:
+        let c1 = int(s[i + 1])
+        if (c == 0xF0 and c1 < 0x90) or (c == 0xF4 and c1 > 0x8F): ok = false
+    if not ok: w = 1
+    n += 1
+    i += w
+  return n
+
+fn line_length_limit(p: pkg.Pkg, var x: revive_core.Ctx, o: LlOpts):
+  let src = p.srcs[x.fi]
+  for ln in scan_lines(src):
+    let a = ln[0]
+    let b = ln[1]
+    var excluded = false
+    if o.ex.len > 0:
+      let line = src[a..b]
+      for r in o.ex:
+        if rx.matches(r, line):
+          excluded = true
+          break
+    if excluded: continue
+    var tabs = 0
+    for i in a..b:
+      if src[i] == '\t': tabs += 1
+    let c = rune_count(src, a, b) + tabs * 3
+    if c > o.mx: revive_core.add_line(&x, "line-length-limit", "line is {c} characters, out of limit {o.mx}", 1.0, a, a)
+
+fn flen_opts(d: doc.Doc, an: Int) -> [Int] throws:
+  var o = [0, 0, 0]
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  let a0 = it[0]
+  if revive_core.atype(d, a0) != "map": fail "invalid argument to the \"file-length-limit\" rule. Expecting a k,v map, got " + gotype(d, a0)
+  for i in 0..d.keys[a0].len:
+    let k = revive_core.norm_key(d.keys[a0][i])
+    let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    let ty = revive_core.atype(d, v)
+    if k == "max":
+      if ty != "int" or revive_core.aint(d, v) < 0: fail "invalid configuration value for max lines in \"file-length-limit\" rule; need positive int64 but got " + gotype(d, v)
+      o[0] = revive_core.aint(d, v)
+    elif k == "skipcomments":
+      if ty != "bool": fail "invalid configuration value for skip comments in \"file-length-limit\" rule; need bool but got " + gotype(d, v)
+      o[1] = 1 if doc.lower(d.text[v]) == "true" else 0
+    elif k == "skipblanklines":
+      if ty != "bool": fail "invalid configuration value for skip blank lines in \"file-length-limit\" rule; need bool but got " + gotype(d, v)
+      o[2] = 1 if doc.lower(d.text[v]) == "true" else 0
+  return o
+
+fn is_space_b(c: Byte) -> Bool:
+  return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 11 or c == 12
+
+fn file_length_limit(p: pkg.Pkg, var x: revive_core.Ctx, o: [Int]):
+  if o[0] <= 0: return
+  let src = p.srcs[x.fi]
+  let ls = scan_lines(src)
+  let all = ls.len
+  var blank = 0
+  for ln in ls:
+    var b = true
+    for i in ln[0]..ln[1]:
+      if not is_space_b(src[i]):
+        b = false
+        break
+    if b: blank += 1
+  var lines = all
+  if o[1] == 1:
+    let cm = p.comments[x.fi]
+    var k = 0
+    while k + 2 < cm.len:
+      let a = cm[k]
+      let e = cm[k + 1]
+      k += 3
+      if e - a < 2: continue
+      if src[a + 1] == '/': lines -= 1
+      elif src[a + 1] == '*':
+        var nl = 0
+        for i in a..e:
+          if src[i] == '\n': nl += 1
+        lines -= nl + 1
+  if o[2] == 1: lines -= blank
+  if lines <= o[0]: return
+  let pos = ls[all - 1][0] if all > 0 else 0
+  revive_core.add_line(&x, "file-length-limit", "file length is {lines} lines, which exceeds the limit of {o[0]}", 1.0, pos, -1)
+
+# ---- comment groups (go/parser's: a line comment group after a token on its line, then groups of
+# comments on adjacent lines)
+
+fn cline(p: pkg.Pkg, fi: Int, off: Int) -> Int:
+  return pkg.line_of(p.lines[fi], off)
+
+# The line a comment ends on (its start line plus the line breaks of a /* */ comment)
+fn cend_line(p: pkg.Pkg, fi: Int, k: Int) -> Int:
+  let cm = p.comments[fi]
+  let e = cm[k * 3 + 1]
+  return cline(p, fi, e - 1 if e > cm[k * 3] else e)
+
+# Each comment group: the indices (into the file's comments) of its comments
+fn comment_groups(p: pkg.Pkg, fi: Int) -> [[Int]]:
+  let cm = p.comments[fi]
+  let n = cm.len / 3
+  var out: [[Int]] = []
+  var i = 0
+  while i < n:
+    let prev = cm[i * 3 + 2]
+    if prev > 0 and cline(p, fi, prev - 1) == cline(p, fi, cm[i * 3]):
+      var gr = [i]
+      var endl = cend_line(p, fi, i)
+      i += 1
+      while i < n and cm[i * 3 + 2] == prev and cline(p, fi, cm[i * 3]) <= endl:
+        gr.push(i)
+        endl = cend_line(p, fi, i)
+        i += 1
+      out.push(gr)
+    while i < n and cm[i * 3 + 2] == prev:
+      var gr = [i]
+      var endl = cend_line(p, fi, i)
+      i += 1
+      while i < n and cm[i * 3 + 2] == prev and cline(p, fi, cm[i * 3]) <= endl + 1:
+        gr.push(i)
+        endl = cend_line(p, fi, i)
+        i += 1
+      out.push(gr)
+  return out
+
+# a comment's text as go/scanner gives it (carriage returns dropped)
+fn ctext(p: pkg.Pkg, fi: Int, k: Int) -> Str:
+  let cm = p.comments[fi]
+  return p.srcs[fi][cm[k * 3]..cm[k * 3 + 1]].replace("\r", "")
+
+fn is_directive(c: Str) -> Bool:
+  if c.startswith("line ") or c.startswith("extern ") or c.startswith("export "): return true
+  let colon = c.find(":")
+  if colon <= 0 or colon + 1 >= c.len: return false
+  for i in 0..colon + 2:
+    if i == colon: continue
+    let b = c[i]
+    if not ((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')): return false
+  return true
+
+# ast.CommentGroup.Text
+fn group_text(p: pkg.Pkg, fi: Int, gr: [Int]) -> Str:
+  var lines: [Str] = []
+  for k in gr:
+    var c = ctext(p, fi, k)
+    var skip = false
+    if c[1] == '/':
+      c = c[2..c.len]
+      if c.len > 0:
+        if c[0] == ' ': c = c[1..c.len]
+        elif is_directive(c): skip = true
+    elif c[1] == '*': c = c[2..c.len - 2]
+    if skip: continue
+    for l in c.split("\n"): lines.push(l.rstrip(" \t\n\r"))
+  var kept: [Str] = []
+  for l in lines:
+    if l != "" or (kept.len > 0 and kept[kept.len - 1] != ""): kept.push(l + "")
+  if kept.len > 0 and kept[kept.len - 1] != "": kept.push("")
+  return "\n".join(kept)
+
+# ---- comments-density
+
+fn cd_min(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 0
+  if revive_core.atype(d, it[0]) != "int": fail "invalid argument for \"comments-density\" rule: argument should be an int, got " + gotype(d, it[0])
+  return revive_core.aint(d, it[0])
+
+# a float64 rounded to the nearest float32 (ties to even)
+fn f32(x: Float) -> Float:
+  if x == 0.0 or x != x: return x
+  var a = x if x > 0.0 else -x
+  var e = 0
+  while a >= 16777216.0:
+    a = a / 2.0
+    e += 1
+  while a < 8388608.0:
+    a = a * 2.0
+    e -= 1
+  var r = a.floor()
+  let fr = a - r
+  if fr > 0.5 or (fr == 0.5 and r.fmod(2.0) == 1.0): r += 1.0
+  var y = r
+  if e > 0: y = y * 2.0.pow(float(e))
+  elif e < 0: y = y / 2.0.pow(float(-e))
+  return y if x > 0.0 else -y
+
+# %.0f: the exact value rounded to an integer, ties to even
+fn fmt0(x: Float) -> Str:
+  var r = x.floor()
+  let fr = x - r
+  if fr > 0.5 or (fr == 0.5 and r.fmod(2.0) != 0.0): r += 1.0
+  return "{int(r)}"
+
+fn comments_density(t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int, mn: Int):
+  var cl = 0
+  for gr in comment_groups(p, x.fi): cl += group_text(p, x.fi, gr).split("\n").len - 1
+  var sc = 0
+  for n in subtree(t, root):
+    let k = t.k[n]
+    if k == ast.N_EXPRSTMT or k == ast.N_ASSIGN or k == ast.N_RETURN or k == ast.N_GO or k == ast.N_DEFER or k == ast.N_BRANCH or k == ast.N_IF or k == ast.N_SWITCH or k == ast.N_TYPESWITCH or k == ast.N_SELECT or k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_CASE or k == ast.N_COMM or k == ast.N_DECLSTMT or k == ast.N_FUNCDECL: sc += 1
+  if sc + cl == 0: return
+  let density = f32(f32(f32(float(cl)) / f32(float(sc + cl))) * 100.0)
+  if density < f32(float(mn)):
+    var ds = fmt0(density)
+    while ds.len < 2: ds = " " + ds
+    add_node(t, &x, "comments-density", "the file has a comment density of " + ds + "% ({cl} comment lines for {sc} code lines) but expected a minimum of {mn}%", 1.0, root)
+
+# ---- banned-characters
+
+fn bc_list(d: doc.Doc, an: Int) -> [Str] throws:
+  var out: [Str] = []
+  for e in revive_core.aitems(d, an):
+    if revive_core.atype(d, e) != "string": fail "invalid argument for the banned-characters rule: expecting a string, got " + gotype(d, e)
+    out.push(d.text[e] + "")
+  return out
+
+fn banned_characters(t: ast.Ast, var x: revive_core.Ctx, root: Int, bl: [Str]):
+  if bl.len == 0: return
+  for n in subtree(t, root):
+    if t.k[n] != ast.N_IDENT: continue
+    let nm = t.names[t.s[n]]
+    for c in bl:
+      if nm.find(c) >= 0: add_node(t, &x, "banned-characters", "banned character found: " + c, 1.0, n)
+
+# ---- file-header
+
+fn fh_header(d: doc.Doc, an: Int) -> Str throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return ""
+  if revive_core.atype(d, it[0]) != "string": fail "invalid argument for \"file-header\" rule: argument should be a string, got " + gotype(d, it[0])
+  return d.text[it[0]] + ""
+
+fn file_header(t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int, h: Str):
+  if h == "": return
+  let gs = comment_groups(p, x.fi)
+  if gs.len > 0:
+    var text = ""
+    for k in gs[0]:
+      var c = ctext(p, x.fi, k)
+      if c.startswith("/*"): c = c[2..c.len - 2]
+      elif c.startswith("//"): c = c[2..c.len]
+      text += c
+    if resyntax.check(h) != "": return
+    if rx.matches(rx.compile(h), text): return
+  add_node(t, &x, "file-header", "the file doesn't have an appropriate header", 1.0, root)
+
+# ---- filename-format
+
+const FF_DEFAULT = "^[_A-Za-z0-9][_A-Za-z0-9-]*\\.go$"
+
+fn ff_format(d: doc.Doc, an: Int) -> Str throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return FF_DEFAULT
+  if it.len > 1: fail "rule \"filename-format\" expects only one argument, got {it.len} " + revive_core.agov(d, an)
+  if revive_core.atype(d, it[0]) != "string": fail "rule \"filename-format\" expects a string argument, got " + revive_core.agov(d, it[0]) + " of type " + gotype(d, it[0])
+  let s = d.text[it[0]] + ""
+  let er = resyntax.check(s)
+  if er != "": fail "rule \"filename-format\" expects a valid regexp argument, got error for " + s + ": " + er
+  return s
+
+fn hex_upper(v: Int) -> Str:
+  let digits = "0123456789ABCDEF"
+  var out = ""
+  var n = v
+  while n > 0:
+    out = digits[n % 16..n % 16 + 1] + out
+    n = n / 16
+  while out.len < 4: out = "0" + out
+  return out
+
+fn filename_format(t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int, f: Str):
+  let path = p.paths[x.fi]
+  let sl = path.rfind("/")
+  let base = path[sl + 1..path.len]
+  if rx.matches(rx.compile(f), base): return
+  var extra = ""
+  for cp in base.codes():
+    if cp <= 127: continue
+    extra += " Non ASCII character " + chr(cp) + " (U+" + hex_upper(cp) + ") found."
+  add_node(t, &x, "filename-format", "Filename " + base + " is not of the format " + f + "." + extra, 1.0, t.a[root])
+
+# ---- empty-lines
+
+fn empty_lines(t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int):
+  let lines = p.lines[x.fi]
+  # (the lines comments are on)
+  var cl: {Int: Bool} = {}
+  let cm = p.comments[x.fi]
+  var k = 0
+  while k + 2 < cm.len:
+    let a = pkg.line_of(lines, cm[k])
+    let b = pkg.line_of(lines, cm[k + 1])
+    for l in a..b + 1: cl[l] = true
+    k += 3
+  for n in subtree(t, root):
+    let kd = t.k[n]
+    var l = -1
+    var node = n
+    if kd == ast.N_BLOCK: l = t.a[n]
+    elif kd == ast.N_SWITCH or kd == ast.N_TYPESWITCH:
+      l = t.c[n]
+      node = l
+    elif kd == ast.N_SELECT:
+      l = t.a[n]
+      node = l
+    else: continue
+    if l <= 0 or ast.count(t, l) == 0: continue
+    let bs = pkg.line_of(lines, t.pos[node])
+    let be = pkg.line_of(lines, t.end[node] - 1)
+    let first = ast.item(t, l, 0)
+    let last = ast.item(t, l, ast.count(t, l) - 1)
+    let fl = pkg.line_of(lines, t.pos[first])
+    if not (fl - (bs + 1) <= 0 or (bs + 1) in cl): add_node(t, &x, "empty-lines", "extra empty line at the start of a block", 1.0, node)
+    let ll = pkg.line_of(lines, t.end[last])
+    if not ((be - 1) - ll <= 0 or (be - 1) in cl): add_node(t, &x, "empty-lines", "extra empty line at the end of a block", 1.0, node)
+
+# ---- comment-spacings
+
+fn cs_allow(d: doc.Doc, an: Int) -> [Str] throws:
+  var out = ["//#nosec"]
+  for e in revive_core.aitems(d, an):
+    if revive_core.atype(d, e) != "string": fail "invalid argument " + revive_core.agov(d, e) + " for comment-spacings; expected string but got " + gotype(d, e)
+    out.push("//" + d.text[e])
+  return out
+
+# isDirectiveComment: ^//(line |extern |export |[a-z0-9]+:[a-z0-9])
+fn directive_comment(c: Str) -> Bool:
+  if not c.startswith("//"): return false
+  let r = c[2..c.len]
+  if r.startswith("line ") or r.startswith("extern ") or r.startswith("export "): return true
+  var i = 0
+  while i < r.len and ((r[i] >= 'a' and r[i] <= 'z') or (r[i] >= '0' and r[i] <= '9')): i += 1
+  if i == 0 or i + 1 >= r.len or r[i] != ':': return false
+  let b = r[i + 1]
+  return (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')
+
+fn comment_spacings(p: pkg.Pkg, var x: revive_core.Ctx, allow: [Str]):
+  let cm = p.comments[x.fi]
+  var k = 0
+  while k * 3 + 2 < cm.len:
+    let c = ctext(p, x.fi, k)
+    let a = cm[k * 3]
+    let e = cm[k * 3 + 1]
+    k += 1
+    if c.len < 3: continue
+    if c[1] == '*' and c[2] == '\n': continue
+    if c[2] == ' ' or c[2] == '\t': continue
+    var ok = false
+    for al in allow:
+      if c.startswith(al):
+        ok = true
+        break
+    if ok or directive_comment(c): continue
+    revive_core.add(&x, "comment-spacings", "no space between comment delimiter and comment text", 1.0, a, e)
+
+# ---- redundant-build-tag
+
+# go/version (internal/gover): a version's parts, or [] if invalid: major, minor, patch, kind, pre
+fn gover_parse(v0: Str) -> [Str]:
+  if not v0.startswith("go"): return []
+  var x = v0[2..v0.len]
+  var out: [Str] = []
+  var i = cut_int(x)
+  if i == 0: return []
+  out.push(x[0..i])
+  x = x[i..x.len]
+  if x == "": return [out[0] + "", "0", "0", "", ""]
+  if x[0] != '.': return []
+  x = x[1..x.len]
+  i = cut_int(x)
+  if i == 0: return []
+  out.push(x[0..i])
+  x = x[i..x.len]
+  if x == "":
+    var pt = ""
+    if cmp_int(out[1], "21") < 0: pt = "0"
+    return [out[0] + "", out[1] + "", pt, "", ""]
+  if x[0] == 'r' or x[0] == 'b':
+    var kind = ""
+    if x.startswith("rc"): kind = "rc"
+    elif x.startswith("beta"): kind = "beta"
+    else: return []
+    let r = x[kind.len..x.len]
+    let j = cut_int(r)
+    if j == 0 or j != r.len: return []
+    return [out[0] + "", out[1] + "", "", kind, r + ""]
+  if x[0] != '.': return []
+  x = x[1..x.len]
+  i = cut_int(x)
+  if i == 0 or i != x.len: return []
+  return [out[0] + "", out[1] + "", x + "", "", ""]
+
+# the length of the decimal number x starts with (no leading zeros), 0 if none
+fn cut_int(x: Str) -> Int:
+  var i = 0
+  while i < x.len and x[i] >= '0' and x[i] <= '9': i += 1
+  if i == 0 or (x[0] == '0' and i != 1): return 0
+  return i
+
+fn cmp_int(a: Str, b: Str) -> Int:
+  if a == b: return 0
+  if a.len < b.len: return -1
+  if a.len > b.len: return 1
+  return -1 if a < b else 1
+
+fn gover_cmp(x: [Str], y: [Str]) -> Int:
+  for i in [0, 1, 2]:
+    let c = cmp_int(x[i] if x.len > 0 else "", y[i] if y.len > 0 else "")
+    if c != 0: return c
+  let kx = x[3] if x.len > 0 else ""
+  let ky = y[3] if y.len > 0 else ""
+  if kx != ky: return -1 if kx < ky else 1
+  return cmp_int(x[4] if x.len > 0 else "", y[4] if y.len > 0 else "")
+
+fn redundant_build_tag(p: pkg.Pkg, var x: revive_core.Ctx, gv: Str):
+  # (the package's Go version as go-version prints it, then version.Lang)
+  let gp = gover_parse("go" + gv)
+  var lang = ""
+  if gp.len > 0: lang = "go" + gp[0] + "." + gp[1]
+  let at121 = gp.len > 0 and (cmp_int(gp[0], "1") > 0 or (gp[0] == "1" and cmp_int(gp[1], "21") >= 0))
+  let lp = gover_parse(lang)
+  for gr in comment_groups(p, x.fi):
+    var has = false
+    for k in gr:
+      let c = ctext(p, x.fi, k)
+      let a = p.comments[x.fi][k * 3]
+      let e = p.comments[x.fi][k * 3 + 1]
+      if c.startswith("//go:build "):
+        has = true
+        let ver = c[11..c.len]
+        let vp = gover_parse(ver)
+        if at121 and vp.len > 0 and gover_cmp(lp, vp) >= 0:
+          revive_core.add(&x, "redundant-build-tag", "The build tag " + go_quote(c) + " is redundant for Go " + lang[2..lang.len] + " and can be removed", 1.0, a, e)
+          return
+        continue
+      if has and c.startswith("// +build"):
+        revive_core.add(&x, "redundant-build-tag", "The build tag \"// +build\" is redundant since Go 1.17 and can be removed", 1.0, a, e)
+        return
+
+# ---- package-directory-mismatch
+
+fn pdm_opts(d: doc.Doc, an: Int) -> [Str] throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return ["testdata"]
+  let a0 = it[0]
+  if revive_core.atype(d, a0) != "map": fail "invalid argument type: expected map[string]any, got " + gotype(d, a0)
+  for i in 0..d.keys[a0].len:
+    let k = d.keys[a0][i]
+    let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    if revive_core.norm_key(k) != "ignoredirectories": fail "unknown argument " + k + " for package-directory-mismatch rule"
+    if revive_core.atype(d, v) != "list": fail "invalid value " + revive_core.agov(d, v) + " for argument " + k + " of rule package-directory-mismatch, expected []string got " + gotype(d, v)
+    var out: [Str] = []
+    for e in d.kids[v]:
+      if revive_core.atype(d, e) != "string": fail "invalid value in " + k + " argument of rule package-directory-mismatch: expected string, got " + gotype(d, e)
+      out.push(d.text[e] + "")
+    return out
+  return []
+
+fn norm_path(s: Str) -> Str:
+  return s.replace("-", "").replace("_", "").replace(".", "")
+
+fn sem_equal(pk: Str, dir: Str) -> Bool:
+  let nd = norm_path(dir)
+  let np = norm_path(pk)
+  return nd == np or nd == "go" + np
+
+fn is_version_path(s: Str) -> Bool:
+  if s.len < 2 or (s[0] != 'v' and s[0] != 'V'): return false
+  for i in 1..s.len:
+    if s[i] < '0' or s[i] > '9': return false
+  return true
+
+fn path_dir(p: Str) -> Str:
+  let i = p.rfind("/")
+  if i < 0: return "."
+  if i == 0: return "/"
+  return p[0..i]
+
+fn path_base(p: Str) -> Str:
+  if p == "/": return "/"
+  let i = p.rfind("/")
+  return p[i + 1..p.len]
+
+# Package.IsMain: a (non-generated) file of the package is package main
+fn pkg_is_main(t: ast.Ast, p: pkg.Pkg) -> Bool:
+  for j in 0..p.roots.len:
+    if not p.hgen[j] and ident_name(t, t.a[p.roots[j]]) == "main": return true
+  return false
+
+fn package_directory_mismatch(fs: Fs, cwd: Str, t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int, ign: [Str]):
+  if pkg_is_main(t, p): return
+  let dp = path_dir(cfg.abs_path(cwd, p.paths[x.fi]))
+  let dn = path_base(dp)
+  for s in ign:
+    if dp.find(s) >= 0: return
+  if dn == "." or dn == "/" or dn == "": return
+  if dn == "internal": return
+  let pn = ident_name(t, t.a[root])
+  if sem_equal(pn, dn): return
+  if fs.exists(dp + "/go.mod") or fs.exists(dp + "/.git"): return
+  let test = p.paths[x.fi].endswith("_test.go")
+  if test:
+    if pn == "main_test": return
+    if sem_equal(pn, dn + "_test"): return
+  var msg = "package name " + go_quote(pn) + " does not match directory name " + go_quote(dn)
+  if is_version_path(dn):
+    let par = path_base(path_dir(dp))
+    if sem_equal(pn, par): return
+    if test and sem_equal(pn, par + "_test"): return
+    msg = "package name " + go_quote(pn) + " does not match directory name " + go_quote(dn) + " or parent directory name " + go_quote(par)
+  add_node(t, &x, "package-directory-mismatch", msg, 1.0, t.a[root])
+
+# ---- package-naming
+
+type PnOpts:
+  skip_conv: Bool
+  conv_rx: Str
+  skip_top: Bool
+  skip_default: Bool
+  check_extra: Bool
+  user_bad: [Str]
+  skip_common: Bool
+  check_all: Bool
+
+fn pn_bool(d: doc.Doc, v: Int, key: Str) -> Bool throws:
+  if revive_core.atype(d, v) != "bool": fail "invalid argument to the package-naming rule: expecting " + key + " to be a boolean, but got " + gotype(d, v)
+  return doc.lower(d.text[v]) == "true"
+
+fn pn_opts(d: doc.Doc, an: Int) -> PnOpts throws:
+  var o = PnOpts(false, "", false, false, false, [], false, false)
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  if it.len > 1: fail "invalid arguments to the package-naming rule: expected at most 1 argument, but got {it.len}"
+  let a0 = it[0]
+  if revive_core.atype(d, a0) != "map": fail "invalid argument to the package-naming rule: expecting a k,v map, but got " + gotype(d, a0)
+  for i in 0..d.keys[a0].len:
+    let k = revive_core.norm_key(d.keys[a0][i])
+    let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    if k == "skipconventionnamecheck": o.skip_conv = pn_bool(d, v, "skipConventionNameCheck")?
+    elif k == "conventionnamecheckregex":
+      if revive_core.atype(d, v) != "string": fail "invalid argument to the package-naming rule: expecting conventionNameCheckRegex to be a string, but got " + gotype(d, v)
+      let rs = d.text[v] + ""
+      if rs == "": fail "invalid argument to the package-naming rule: conventionNameCheckRegex cannot be an empty string"
+      let er = resyntax.check(rs)
+      if er != "": fail "invalid argument to the package-naming rule: invalid regex for conventionNameCheckRegex: " + er
+      o.conv_rx = rs
+    elif k == "skiptoplevelcheck": o.skip_top = pn_bool(d, v, "skipTopLevelCheck")?
+    elif k == "skipdefaultbadnamecheck": o.skip_default = pn_bool(d, v, "skipDefaultBadNameCheck")?
+    elif k == "checkextrabadname": o.check_extra = pn_bool(d, v, "checkExtraBadName")?
+    elif k == "userdefinedbadnames":
+      if revive_core.atype(d, v) != "list": fail "invalid argument to the package-naming rule: expecting userDefinedBadNames of type slice of strings, but got " + gotype(d, v)
+      var j = 0
+      for e in d.kids[v]:
+        if revive_core.atype(d, e) != "string": fail "invalid argument to the package-naming rule: expecting element {j} of userDefinedBadNames to be a string, but got " + revive_core.agov(d, e) + "(" + gotype(d, e) + ")"
+        if d.text[e] == "": fail "invalid argument to the package-naming rule: userDefinedBadNames cannot contain empty string (index {j})"
+        o.user_bad.push(doc.lower(d.text[e]))
+        j += 1
+    elif k == "skipcollisionwithcommonstd": o.skip_common = pn_bool(d, v, "skipCollisionWithCommonStd")?
+    elif k == "checkcollisionwithallstd": o.check_all = pn_bool(d, v, "checkCollisionWithAllStd")?
+  if o.skip_conv and o.conv_rx != "": fail "invalid configuration for package-naming rule: skipConventionNameCheck and conventionNameCheckRegex cannot be both set"
+  if o.skip_common and o.check_all: fail "invalid configuration for package-naming rule: skipCollisionWithCommonStd and checkCollisionWithAllStd cannot be both set"
+  return o
+
+fn common_std(n: Str) -> Str:
+  let m = {"bytes": "bytes", "bufio": "bufio", "flag": "flag", "context": "context", "errors": "errors", "filepath": "path/filepath", "fmt": "fmt", "http": "net/http", "io": "io", "ioutil": "io/ioutil", "json": "encoding/json", "log": "log", "math": "math", "net": "net", "os": "os", "strconv": "strconv", "reflect": "reflect", "regexp": "regexp", "runtime": "runtime", "sort": "sort", "strings": "strings", "sync": "sync", "time": "time", "url": "net/url"}
+  return m.get(n, "")
+
+# The standard library package named n with the smallest path ("" for none): gopackages.Load("std"),
+# internal and vendor packages left out
+fn std_named(fs: Fs, goroot: Str, tags: [Str], n: Str) -> Str:
+  var best = ""
+  var stack = [""]
+  while stack.len > 0:
+    let rel = stack.pop()
+    let dir = goroot + "/src" + ("/" + rel if rel != "" else "")
+    let names = fs.list(dir) else continue
+    var pname = ""
+    for nm in names:
+      if nm.endswith("/"):
+        let b = nm[0..nm.len - 1]
+        if b.startswith(".") or b.startswith("_") or b == "testdata": continue
+        if rel == "" and b == "cmd": continue
+        if b == "internal" or b == "vendor": continue
+        stack.push((rel + "/" if rel != "" else "") + b)
+        continue
+      if pname != "" or not nm.endswith(".go") or nm.endswith("_test.go"): continue
+      if not load.good_name(nm, tags): continue
+      let src = fs.read(dir + "/" + nm) else continue
+      if not load.good_constraints(src, tags): continue
+      pname = pkg_clause(src)
+    if rel != "" and pname == n and (best == "" or rel < best): best = rel + ""
+  return best
+
+# the package clause's name of a Go source
+fn pkg_clause(src: Str) -> Str:
+  var i = 0
+  while i < src.len:
+    let c = src[i]
+    if c == ' ' or c == '\t' or c == '\n' or c == '\r':
+      i += 1
+      continue
+    if c == '/' and i + 1 < src.len and src[i + 1] == '/':
+      while i < src.len and src[i] != '\n': i += 1
+      continue
+    if c == '/' and i + 1 < src.len and src[i + 1] == '*':
+      let e = src.find("*/", i + 2)
+      if e < 0: return ""
+      i = e + 2
+      continue
+    break
+  if not src[i..src.len].startswith("package"): return ""
+  i += 7
+  while i < src.len and (src[i] == ' ' or src[i] == '\t'): i += 1
+  var j = i
+  while j < src.len and (src[j] == '_' or (src[j] >= 'a' and src[j] <= 'z') or (src[j] >= 'A' and src[j] <= 'Z') or (src[j] >= '0' and src[j] <= '9') or int(src[j]) >= 128): j += 1
+  return src[i..j]
+
+fn has_upper_ascii(s: Str) -> Bool:
+  for c in bytes(s):
+    if c >= 'A' and c <= 'Z': return true
+  return false
+
+fn package_naming(fs: Fs, g: tc.Prog, t: ast.Ast, p: pkg.Pkg, var x: revive_core.Ctx, root: Int, o: PnOpts):
+  # (revive checks each folder once for the run: the first of its files it lints, which varies; here
+  # the package's first file, and an external test package only in a folder without another package)
+  var first = -1
+  for j in 0..p.roots.len:
+    if not p.hgen[j]:
+      first = j
+      break
+  if x.fi != first: return
+  let node = t.a[root]
+  let pn = ident_name(t, node)
+  if pn.endswith("_test"):
+    let names = fs.list(p.dir) else []
+    for nm in names:
+      if nm.endswith(".go") and not nm.endswith("_test.go"): return
+  let base = pn[0..pn.len - 5] if pn.endswith("_test") else pn + ""
+  let r = "package-naming"
+  if o.conv_rx != "":
+    if not rx.matches(rx.compile(o.conv_rx), base):
+      add_node(t, &x, r, "package name " + go_quote(pn) + " doesn't match the convention defined by conventionNameCheckRegex", 1.0, node)
+      return
+  elif not o.skip_conv:
+    if base.find("_") >= 0:
+      add_node(t, &x, r, "don't use package name " + go_quote(pn) + " that contains an underscore", 1.0, node)
+      return
+    if has_upper_ascii(base):
+      add_node(t, &x, r, "don't use package name " + go_quote(pn) + " that contains MixedCaps", 1.0, node)
+      return
+  let low = doc.lower(pn)
+  let fdir = path_dir(p.paths[x.fi])
+  if not o.skip_top and low == "pkg" and path_base(fdir) != pn:
+    add_node(t, &x, r, "don't use " + go_quote(pn) + " as a root level package name", 1.0, node)
+    return
+  if not o.skip_default and low in ["common", "interface", "interfaces", "misc", "type", "types", "util", "utils"]:
+    add_node(t, &x, r, "don't use " + go_quote(pn) + " because it is a bad package name according to https://go.dev/blog/package-names#bad-package-names", 1.0, node)
+    return
+  if o.check_extra and low in ["api", "helpers", "miscellaneous", "models", "shared", "utilities"]:
+    add_node(t, &x, r, "don't use " + go_quote(pn) + " because it is a bad package name (extra)", 1.0, node)
+    return
+  if low in o.user_bad:
+    add_node(t, &x, r, "don't use " + go_quote(pn) + " because it is a bad package name (user-defined)", 1.0, node)
+    return
+  if o.check_all:
+    let sp = std_named(fs, g.goroot, g.tags, low)
+    if sp != "": add_node(t, &x, r, "don't use " + go_quote(pn) + " because it conflicts with Go standard library package " + go_quote(sp), 1.0, node)
+  elif not o.skip_common:
+    let sp = common_std(low)
+    if sp != "": add_node(t, &x, r, "don't use " + go_quote(pn) + " because it conflicts with common Go standard library package " + go_quote(sp), 1.0, node)
+
+# ---- add-constant
+
+type AcOpts:
+  ints: [Str]
+  floats: [Str]
+  strs: [Str]
+  ignore: [rx.Rx]
+  limit: Int
+
+fn ac_opts(d: doc.Doc, an: Int) -> AcOpts throws:
+  var o = AcOpts([], [], [], [], 2)
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  let a0 = it[0]
+  if revive_core.atype(d, a0) != "map": fail "invalid argument to the add-constant rule, expecting a k,v map. Got " + gotype(d, a0)
+  for i in 0..d.keys[a0].len:
+    let k = revive_core.norm_key(d.keys[a0][i])
+    let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    let ty = revive_core.atype(d, v)
+    if k == "allowfloats" or k == "allowints" or k == "allowstrs":
+      if ty != "string": fail "invalid argument to the add-constant rule, string expected. Got '" + revive_core.agov(d, v) + "' (" + gotype(d, v) + ")"
+      for e in d.text[v].split(","):
+        if k == "allowfloats": o.floats.push(e + "")
+        elif k == "allowints": o.ints.push(e + "")
+        else: o.strs.push(e + "")
+    elif k == "maxlitcount":
+      if ty != "string": fail "invalid argument to the add-constant rule, expecting string representation of an integer. Got '" + revive_core.agov(d, v) + "' (" + gotype(d, v) + ")"
+      let n = atoi(d.text[v]) else fail "invalid argument to the add-constant rule, expecting string representation of an integer. Got '" + d.text[v] + "'"
+      o.limit = n
+    elif k == "ignorefuncs":
+      if ty != "string": fail "invalid argument to the ignoreFuncs parameter of add-constant rule, string expected. Got '" + revive_core.agov(d, v) + "' (" + gotype(d, v) + ")"
+      for e0 in d.text[v].split(","):
+        let e = e0.strip(" ")
+        if e == "": fail "invalid argument to the ignoreFuncs parameter of add-constant rule, expected regular expression must not be empty"
+        let er = resyntax.check(e)
+        if er != "": fail "invalid argument to the ignoreFuncs parameter of add-constant rule: regexp " + go_quote(e) + " does not compile: " + er
+        o.ignore.push(rx.compile(e))
+  return o
+
+# strconv.Atoi
+fn atoi(s: Str) -> Int throws:
+  var i = 0
+  var neg = false
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'):
+    neg = s[0] == '-'
+    i = 1
+  if i >= s.len: fail "bad"
+  var v = 0
+  while i < s.len:
+    if s[i] < '0' or s[i] > '9': fail "bad"
+    v = v * 10 + int(s[i]) - 48
+    if v > 9223372036854775807 / 10 and i + 1 < s.len: fail "bad"
+    i += 1
+  return -v if neg else v
+
+type Ac:
+  lits: {Str: Int}
+  tags: {Int: Bool}
+  src: Str
+
+fn add_constant(t: ast.Ast, src: Str, var x: revive_core.Ctx, root: Int, o: AcOpts):
+  var w = Ac({}, {}, src)
+  ac_visit(t, &x, &w, o, root)
+
+fn ac_visit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_CALL:
+    ac_func(t, &x, &w, o, n)
+    return
+  if k == ast.N_GENDECL: return
+  if k == ast.N_BASICLIT:
+    if not (n in w.tags): ac_lit(t, &x, &w, o, n)
+  elif k == ast.N_STRUCTTYPE:
+    for f in ast.items(t, t.a[n]):
+      if t.c[f] > 0: w.tags[t.c[f]] = true
+  for i in 0..resolve.nkids(t, n): ac_visit(t, &x, &w, o, resolve.kid(t, n, i))
+
+fn ac_fname(t: ast.Ast, call: Int) -> Str:
+  let f = t.a[call]
+  let k = nk(t, f)
+  if k == ast.N_SELECTOR:
+    let pk = nk(t, t.a[f])
+    if pk == ast.N_IDENT: return ident_name(t, t.a[f]) + "." + ident_name(t, t.b[f])
+    if pk == ast.N_CALL: return "." + ident_name(t, t.b[f])
+    return ""
+  if k == ast.N_IDENT: return ident_name(t, f)
+  return ""
+
+fn ac_func(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, call: Int):
+  let fname = ac_fname(t, call)
+  for a in ast.items(t, t.b[call]):
+    let k = nk(t, a)
+    if k == ast.N_CALL: ac_func(t, &x, &w, o, a)
+    elif k == ast.N_BASICLIT:
+      var ign = false
+      for r in o.ignore:
+        if rx.matches(r, fname):
+          ign = true
+          break
+      if ign: continue
+      ac_lit(t, &x, &w, o, a)
+
+fn ac_lit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
+  let v = t.names[t.s[n]] + ""
+  let kind = t.f[n]
+  if kind == scan.T_INT or kind == scan.T_FLOAT:
+    if kind == scan.T_INT and v in o.ints: return
+    if kind == scan.T_FLOAT and v in o.floats: return
+    add_node(t, &x, "add-constant", "avoid magic numbers like '" + v + "', create a named constant for it", 1.0, n)
+  elif kind == scan.T_STRING:
+    # (BasicLit.Value: the source, a raw string's carriage returns left out as go/scanner does)
+    var sv = w.src[t.pos[n]..t.end[n]]
+    if sv.startswith("`"): sv = sv.replace("\r", "")
+    if sv in o.strs: return
+    let cnt = w.lits.get(sv, 0)
+    if cnt < 0: return
+    w.lits[sv] = cnt + 1
+    if sv == "\"\"" or sv == "``": return
+    if cnt + 1 > o.limit:
+      add_node(t, &x, "add-constant", "string literal " + sv + " appears, at least, {cnt + 1} times, create a named constant for it", 1.0, n)
+      w.lits[sv] = -1
+
+# ---- cognitive-complexity
+
+fn cc_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 7
+  if revive_core.atype(d, it[0]) != "int": fail "invalid argument type for cognitive-complexity, expected int64, got " + gotype(d, it[0])
+  return revive_core.aint(d, it[0])
+
+type Cc:
+  c: Int
+  nest: Int
+  name: Int
+  ops: [Int]
+  sub: Bool
+
+fn cognitive_complexity(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  var r = resolve.new_res(0)
+  var resolved = false
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.d[dcl] <= 0: continue
+    if not resolved:
+      r = resolve.new_res(t.k.len)
+      resolve.resolve_file(t, &r, root)
+      resolved = true
+    var v = Cc(0, 0, t.b[dcl], [], false)
+    cc_visit(t, r.obj, &v, t.d[dcl])
+    if v.c > mx: add_node(t, &x, "cognitive-complexity", "function " + func_name(t, dcl) + " has cognitive complexity {v.c} (> max enabled {mx})", 1.0, dcl)
+
+fn cc_walk(t: ast.Ast, obj: [Int], var v: Cc, inc: Int, targets: [Int]):
+  v.c += inc + v.nest
+  let nest = v.nest
+  v.nest += 1
+  for n in targets: cc_visit(t, obj, &v, n)
+  v.nest = nest
+
+fn cc_visit(t: ast.Ast, obj: [Int], var v: Cc, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_IF:
+    v.c += 1 + v.nest
+    v.nest += 1
+    var e = n
+    while true:
+      cc_visit(t, obj, &v, t.b[e])
+      cc_visit(t, obj, &v, t.c[e])
+      let el = t.d[e]
+      if el <= 0: break
+      if t.k[el] == ast.N_IF:
+        v.c += 1
+        e = el
+        continue
+      cc_visit(t, obj, &v, el)
+      break
+    v.nest -= 1
+    return
+  if k == ast.N_FOR:
+    cc_walk(t, obj, &v, 1, [t.b[n], t.d[n]])
+    return
+  if k == ast.N_RANGE:
+    cc_walk(t, obj, &v, 1, [t.d[n]])
+    return
+  if k == ast.N_SELECT:
+    cc_walk(t, obj, &v, 1, [t.a[n]])
+    return
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+    cc_walk(t, obj, &v, 1, [t.c[n]])
+    return
+  if k == ast.N_FUNCLIT:
+    cc_walk(t, obj, &v, 0, [t.b[n]])
+    return
+  if k == ast.N_BINARY:
+    v.ops = []
+    v.sub = false
+    cc_bin(t, &v, n)
+    return
+  if k == ast.N_BRANCH and t.a[n] > 0: v.c += 1
+  if k == ast.N_CALL and nk(t, t.a[n]) == ast.N_IDENT:
+    let f = t.a[n]
+    let fo = obj[f] if f < obj.len else -1
+    let no = obj[v.name] if v.name < obj.len else -1
+    if fo == no and t.s[f] == t.s[v.name]:
+      v.c += 1
+      return
+  for i in 0..resolve.nkids(t, n): cc_visit(t, obj, &v, resolve.kid(t, n, i))
+
+# binExprComplexity: a run of the same boolean operator counts once, a parenthesis starts a new run
+fn cc_bin(t: ast.Ast, var v: Cc, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  let bop = k == ast.N_BINARY and (t.f[n] == scan.T_LAND or t.f[n] == scan.T_LOR)
+  if bop:
+    if v.ops.len == 0 or v.sub or t.f[n] != v.ops[v.ops.len - 1]:
+      v.c += 1
+      v.sub = false
+    v.ops.push(t.f[n])
+  elif k == ast.N_PAREN: v.sub = true
+  for i in 0..resolve.nkids(t, n): cc_bin(t, &v, resolve.kid(t, n, i))
+  if bop: v.ops.pop()
+  elif k == ast.N_PAREN: v.sub = false

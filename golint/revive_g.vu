@@ -1,0 +1,1556 @@
+# revive rules, group g (mgechev/revive v1.17.0's rule/*.go): calls, types and API misuse
+# Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
+# rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
+# Configure: the error golangci-lint's setup reports for bad arguments.
+#
+# The walks follow ast.Walk's order (resolve.kid). A rule's "return nil" (children not visited) is a
+# walk function that returns without recursing. Expressions quoted in messages are astutils.GoFmt's
+# (format.expr: go/printer on one line).
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import format
+import resolve
+import rx
+import resyntax
+import revive_core
+import revive_f
+import revive_c
+import sc_g1
+import vet
+import re
+from scan import K_CONTINUE, K_VAR, T_STRING, T_INT, T_FLOAT, T_ADD, T_SUB, T_AND, T_DEFINE, T_ASSIGN, T_EQL, T_NEQ
+
+# The rules this file has (names() lists only the ones ported so far)
+fn names() -> [Str]:
+  return ["call-to-gc", "use-errors-new", "waitgroup-by-value", "marshal-receiver", "use-fmt-print", "unsecure-url-scheme", "unnecessary-format", "use-slices-sort", "use-slices-concat", "use-waitgroup-go", "forbidden-call-in-wg-go", "unchecked-type-assertion", "time-date", "string-format", "datarace", "range-val-in-closure", "string-of-int", "atomic", "range-val-address", "time-equal", "inefficient-map-lookup", "unhandled-error"]
+
+fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
+  if name == "unchecked-type-assertion":
+    match uta_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "string-format":
+    match sf_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "unhandled-error":
+    match ue_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  return ""
+
+fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
+  let root = g.pk[x.pi].roots[x.fi]
+  if name == "string-of-int":
+    let bad = bad_vars(&g, fs, x.pi, p, x.fi)
+    soi_walk(&g, fs, &x, root, bad)
+  elif name == "atomic": atomic_walk(g, &x, root, typed_rules_on(x))
+  elif name == "time-equal" or name == "inefficient-map-lookup":
+    if type_check_fails(&g, fs, x, p): return
+    let bad = bad_vars(&g, fs, x.pi, p, x.fi)
+    if name == "time-equal": te_walk(&g, fs, &x, root, bad)
+    else:
+      for b in func_bodies(g.pk[x.pi].t, root): iml_walk(&g, fs, &x, b, bad)
+  elif name == "unhandled-error":
+    let ign = ue_opts(c.d, x.args.get(name, -1)) else []
+    let bad = bad_vars(&g, fs, x.pi, p, x.fi)
+    ue_walk(&g, fs, &x, root, ign, bad, p.srcs[x.fi])
+  elif name == "range-val-address":
+    if not go_at_least(c, 22):
+      let bad = bad_vars(&g, fs, x.pi, p, x.fi)
+      rva_walk(&g, fs, file_objs(g.pk[x.pi].t, p, root), &x, root, bad)
+  else: apply_syn(g, &x, p, name, c)
+
+fn func_bodies(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] == ast.N_FUNCDECL and t.d[dcl] > 0: out.push(t.d[dcl])
+  return out
+
+# go/parser's object resolution for the file (a copy)
+fn file_objs(t: ast.Ast, p: pkg.Pkg, root: Int) -> [Int]:
+  var out: [Int] = []
+  if p.pobj.len == t.k.len:
+    for o in p.pobj: out.push(o)
+    return out
+  var r = resolve.new_res(t.k.len)
+  resolve.resolve_file(t, &r, root)
+  for o in r.obj: out.push(o)
+  return out
+
+# The rules that read only the syntax tree (and go/parser's object resolution)
+fn apply_syn(g: tc.Prog, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
+  let t = g.pk[x.pi].t
+  let root = g.pk[x.pi].roots[x.fi]
+  if name == "call-to-gc": gc_walk(t, &x, root)
+  elif name == "use-errors-new":
+    if not go_at_least(c, 26): uen_walk(t, &x, root)
+  elif name == "waitgroup-by-value": wgv_walk(t, &x, root)
+  elif name == "marshal-receiver": marshal_receiver(t, &x, root)
+  elif name == "use-fmt-print": use_fmt_print(t, &x, root)
+  elif name == "unsecure-url-scheme":
+    if not p.test[x.fi]: uus_walk(t, &x, root)
+  elif name == "unnecessary-format": uf_walk(t, &x, root)
+  elif name == "use-slices-sort":
+    if go_at_least(c, 21): uss_walk(t, &x, root)
+  elif name == "use-slices-concat":
+    if go_at_least(c, 22): usc_walk(t, &x, root)
+  elif name == "use-waitgroup-go":
+    if go_at_least(c, 25):
+      for dcl in ast.items(t, t.c[root]):
+        if t.k[dcl] == ast.N_FUNCDECL and t.d[dcl] > 0: uwg_walk(t, &x, t.d[dcl])
+  elif name == "forbidden-call-in-wg-go":
+    if go_at_least(c, 25):
+      for dcl in ast.items(t, t.c[root]):
+        if t.k[dcl] == ast.N_FUNCDECL and t.d[dcl] > 0: fwg_walk(t, &x, t.d[dcl])
+  elif name == "unchecked-type-assertion":
+    let acc = uta_opts(c.d, x.args.get(name, -1)) else false
+    uta_walk(t, &x, root, acc)
+  elif name == "time-date": td_walk(t, &x, root)
+  elif name == "string-format":
+    let rules = sf_opts(c.d, x.args.get(name, -1)) else []
+    if rules.len > 0: sf_walk(t, &x, root, rules)
+  elif name == "datarace" or name == "range-val-in-closure":
+    if name == "range-val-in-closure" and go_at_least(c, 22): return
+    if p.pobj.len == t.k.len: with_objs(t, p.pobj, &x, root, name, c)
+    else:
+      var r = resolve.new_res(t.k.len)
+      resolve.resolve_file(t, &r, root)
+      with_objs(t, r.obj, &x, root, name, c)
+
+# The rules reading go/parser's object resolution (objs: identifier -> declaring identifier, -1)
+fn with_objs(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, root: Int, name: Str, c: cfg.Cfg):
+  if name == "datarace":
+    let go122 = go_at_least(c, 22)
+    for dcl in ast.items(t, t.c[root]):
+      if t.k[dcl] != ast.N_FUNCDECL or t.d[dcl] <= 0: continue
+      var ret: {Int: Bool} = {}
+      let res = t.c[t.c[dcl]]
+      if res > 0:
+        for f in ast.items(t, res):
+          for id in ast.items(t, t.a[f]): ret[ob(t, objs, id)] = true
+      var rng: {Int: Bool} = {}
+      dr_walk(t, objs, &x, t.d[dcl], &rng, ret, go122)
+  elif name == "range-val-in-closure": rvc_walk(t, objs, &x, root)
+
+# ---- helpers
+
+fn nk(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return t.k[n]
+
+fn nm(t: ast.Ast, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn is_ident(t: ast.Ast, n: Int, s: Str) -> Bool:
+  return nk(t, n) == ast.N_IDENT and t.names[t.s[n]] == s
+
+# astutils.IsPkgDotName
+fn is_pkg_dot(t: ast.Ast, e: Int, pk: Str, name: Str) -> Bool:
+  if nk(t, e) != ast.N_SELECTOR: return false
+  return is_ident(t, t.a[e], pk) and is_ident(t, t.b[e], name)
+
+fn gofmt0(t: ast.Ast, n: Int) -> Str:
+  return format.expr(t, n)
+
+# astutils.GoFmt (file.Render) for a message: a function literal's body printed in full
+fn gofmt(t: ast.Ast, x: revive_core.Ctx, n: Int) -> Str:
+  if x.src == "": return format.expr(t, n)
+  return revive_f.go_fmt_src(t, x.src, n, 0, false)
+
+fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
+  revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
+
+# Package.IsAtLeastGoVersion(1.MINOR), with golangci-lint's go version (run.go or go.mod's)
+fn go_at_least(c: cfg.Cfg, minor: Int) -> Bool:
+  var s = c.go_ver + ""
+  if s.startswith("go"): s = s[2..s.len]
+  let parts = s.split(".")
+  let major = int(parts[0]) else 0
+  if major != 1: return major > 1
+  if parts.len < 2: return minor <= 0
+  var digits = ""
+  for ch in bytes(parts[1]):
+    if ch < '0' or ch > '9': break
+    digits += chr(int(ch))
+  let mi = int(digits) else 0
+  return mi >= minor
+
+fn is_string_lit(t: ast.Ast, n: Int) -> Bool:
+  return nk(t, n) == ast.N_BASICLIT and t.f[n] == T_STRING
+
+fn call_args(t: ast.Ast, call: Int) -> [Int]:
+  return ast.items(t, t.b[call])
+
+# ---- call-to-gc
+
+fn gc_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    if not is_pkg_dot(t, t.a[n], "runtime", "GC"): return
+    add_node(t, &x, "call-to-gc", "explicit call to the garbage collector", 1.0, n)
+  for i in 0..resolve.nkids(t, n): gc_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-errors-new
+
+fn uen_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and is_pkg_dot(t, t.a[n], "fmt", "Errorf") and ast.count(t, t.b[n]) <= 1:
+    add_node(t, &x, "use-errors-new", "replace fmt.Errorf by errors.New", 1.0, n)
+  for i in 0..resolve.nkids(t, n): uen_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- waitgroup-by-value
+
+fn wgv_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_FUNCDECL:
+    for f in ast.items(t, t.b[t.c[n]]):
+      if is_pkg_dot(t, t.b[f], "sync", "WaitGroup"):
+        add_node(t, &x, "waitgroup-by-value", "sync.WaitGroup passed by value, the function will get a copy of the original one", 1.0, f)
+    return
+  for i in 0..resolve.nkids(t, n): wgv_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- marshal-receiver
+
+# typeparams.ReceiverType
+fn receiver_type(t: ast.Ast, fd: Int) -> Str:
+  var e = t.b[ast.item(t, t.a[fd], 0)]
+  if nk(t, e) == ast.N_STAR: e = t.a[e]
+  if nk(t, e) == ast.N_INDEX: e = t.a[e]
+  if nk(t, e) == ast.N_IDENT: return nm(t, e)
+  return "invalid-type"
+
+fn marshal_receiver(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.a[dcl] <= 0 or ast.count(t, t.a[dcl]) == 0: continue
+    let name = nm(t, t.b[dcl])
+    let is_m = name == "MarshalJSON" or name == "MarshalText" or name == "MarshalYAML"
+    let is_u = not is_m and (name == "UnmarshalJSON" or name == "UnmarshalText" or name == "UnmarshalYAML")
+    if not is_m and not is_u: continue
+    let is_ptr = nk(t, t.b[ast.item(t, t.a[dcl], 0)]) == ast.N_STAR
+    var msg = ""
+    if is_m and is_ptr: msg = " method should use a value receiver, not a pointer receiver"
+    elif is_u and not is_ptr: msg = " method should use a pointer receiver, not a value receiver"
+    else: continue
+    add_node(t, &x, "marshal-receiver", receiver_type(t, dcl) + "." + name + msg, 1.0, dcl)
+
+# ---- use-fmt-print
+
+fn use_fmt_print(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  var rp = false
+  var rpl = false
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.a[dcl] > 0: continue
+    let name = nm(t, t.b[dcl])
+    if name == "print": rp = true
+    if name == "println": rpl = true
+  ufp_walk(t, &x, root, rp, rpl)
+
+fn ufp_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int, rp: Bool, rpl: Bool):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    let f = t.a[n]
+    if nk(t, f) != ast.N_IDENT: return
+    let name = nm(t, f)
+    if name == "print":
+      if rp: return
+    elif name == "println":
+      if rpl: return
+    else: return
+    var parts: [Str] = []
+    for a in call_args(t, n): parts.push(gofmt(t, x, a))
+    add_node(t, &x, "use-fmt-print", "avoid using built-in function \"" + name + "\", replace it by \"fmt.F" + name + "(os.Stderr, " + ", ".join(parts) + ")\"", 1.0, n)
+  for i in 0..resolve.nkids(t, n): ufp_walk(t, &x, resolve.kid(t, n, i), rp, rpl)
+
+# ---- unsecure-url-scheme
+
+fn uus_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if is_string_lit(t, n):
+    let raw = nm(t, n)
+    let v = tc.unquote(raw)
+    var scheme = ""
+    var plen = 0
+    if v.startswith("http://"):
+      scheme = "http"
+      plen = 7
+    elif v.startswith("ws://"):
+      scheme = "ws"
+      plen = 5
+    else: return
+    if v.len <= plen: return
+    if v.find("localhost") >= 0 or v.find("127.0.0.1") >= 0 or v.find("0.0.0.0") >= 0 or v.find("//::") >= 0: return
+    add_node(t, &x, "unsecure-url-scheme", "prefer secure protocol " + scheme + "s over " + scheme + " in " + raw, 1.0, n)
+    return
+  for i in 0..resolve.nkids(t, n): uus_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- unnecessary-format
+
+fn uf_spec(name: Str) -> Str:
+  # "POS ALTERNATIVE"
+  if name == "fmt.Appendf": return "1\"fmt.Append\""
+  if name == "fmt.Errorf": return "0\"errors.New\""
+  if name == "fmt.Fprintf": return "1\"fmt.Fprint\""
+  if name == "fmt.Fscanf": return "1\"fmt.Fscan\" or \"fmt.Fscanln\""
+  if name == "fmt.Printf": return "0\"fmt.Print\" or \"fmt.Println\""
+  if name == "fmt.Scanf": return "0\"fmt.Scan\""
+  if name == "fmt.Sprintf": return "0\"fmt.Sprint\" or just the string itself\""
+  if name == "fmt.Sscanf": return "1\"fmt.Sscan\""
+  if name == "trace.Logf": return "2\"trace.Log\""
+  let parts = name.split(".")
+  if parts.len != 2: return ""
+  let r = parts[0]
+  let m = parts[1]
+  if r == "log" or r == "logger":
+    if m == "Fatalf" or m == "Panicf" or m == "Printf": return "0\"" + r + "." + m[0..m.len - 1] + "\""
+  if r == "t" or r == "b" or r == "f":
+    if m == "Errorf" or m == "Fatalf" or m == "Logf" or m == "Skipf": return "0\"" + r + "." + m[0..m.len - 1] + "\""
+  return ""
+
+fn uf_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and ast.count(t, t.b[n]) >= 1:
+    let fname = gofmt(t, x, t.a[n])
+    let spec = uf_spec(fname)
+    if spec != "":
+      let pos = int(spec[0]) - 48
+      let args = call_args(t, n)
+      if args.len > pos and is_string_lit(t, args[pos]) and gofmt(t, x, args[pos]).find("%") < 0:
+        add_node(t, &x, "unnecessary-format", "unnecessary use of formatting function \"" + fname + "\", you can replace it with " + spec[1..spec.len], 0.8, t.a[n])
+  for i in 0..resolve.nkids(t, n): uf_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-slices-sort
+
+fn sort_repl(m: Str) -> Str:
+  if m == "Float64s" or m == "Ints" or m == "Strings": return "Sort"
+  if m == "Slice" or m == "Sort": return "SortFunc"
+  if m == "SliceStable" or m == "Stable": return "SortStableFunc"
+  if m == "Float64sAreSorted" or m == "IntsAreSorted" or m == "StringsAreSorted": return "IsSorted"
+  if m == "IsSorted" or m == "SliceIsSorted": return "IsSortedFunc"
+  return ""
+
+fn uss_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    let f = t.a[n]
+    if nk(t, f) == ast.N_SELECTOR and is_ident(t, t.a[f], "sort"):
+      let m = nm(t, t.b[f])
+      let r = sort_repl(m)
+      if r != "":
+        add_node(t, &x, "use-slices-sort", "replace sort." + m + " by slices." + r, 1.0, n)
+        return
+  for i in 0..resolve.nkids(t, n): uss_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-slices-concat
+
+fn is_variadic_append(t: ast.Ast, call: Int) -> Bool:
+  if nk(t, call) != ast.N_CALL: return false
+  if not is_ident(t, t.a[call], "append") or t.f[call] != 1 or ast.count(t, t.b[call]) != 2: return false
+  return not is_string_lit(t, ast.item(t, t.b[call], 1))
+
+fn is_empty_slice_lit(t: ast.Ast, e: Int) -> Bool:
+  if nk(t, e) != ast.N_COMPOSITE or ast.count(t, t.b[e]) != 0: return false
+  let ty = t.a[e]
+  return nk(t, ty) == ast.N_ARRAYTYPE and t.a[ty] <= 0
+
+# appendedSlices: nil (ok false) or the slices appended
+fn appended_slices(t: ast.Ast, e: Int, var out: [Int]) -> Bool:
+  if not is_variadic_append(t, e): return false
+  let a0 = ast.item(t, t.b[e], 0)
+  let a1 = ast.item(t, t.b[e], 1)
+  if is_empty_slice_lit(t, a0):
+    out.push(a1)
+    return true
+  if not appended_slices(t, a0, &out): return false
+  out.push(a1)
+  return true
+
+fn side_effect_free(t: ast.Ast, e: Int) -> Bool:
+  let k = nk(t, e)
+  if k == ast.N_IDENT or k == ast.N_BASICLIT: return true
+  if k == ast.N_PAREN or k == ast.N_STAR or k == ast.N_SELECTOR: return side_effect_free(t, t.a[e])
+  if k == ast.N_INDEX:
+    # (an IndexExpr has one index; several make an IndexListExpr, which isn't side effect free)
+    if ast.count(t, t.b[e]) != 1: return false
+    return side_effect_free(t, t.a[e]) and side_effect_free(t, ast.item(t, t.b[e], 0))
+  if k == ast.N_SLICE:
+    return side_effect_free(t, t.a[e]) and (t.b[e] <= 0 or side_effect_free(t, t.b[e])) and (t.c[e] <= 0 or side_effect_free(t, t.c[e])) and (t.d[e] <= 0 or side_effect_free(t, t.d[e]))
+  if k == ast.N_CALL:
+    return nk(t, t.a[e]) == ast.N_ARRAYTYPE and ast.count(t, t.b[e]) == 1 and side_effect_free(t, ast.item(t, t.b[e], 0))
+  return false
+
+fn uses_ident(t: ast.Ast, e: Int, name: Str) -> Bool:
+  if e <= 0: return false
+  if is_ident(t, e, name): return true
+  for i in 0..resolve.nkids(t, e):
+    if uses_ident(t, resolve.kid(t, e, i), name): return true
+  return false
+
+fn usc_consecutive(t: ast.Ast, var x: revive_core.Ctx, l: Int):
+  let stmts = ast.items(t, l)
+  var i = 0
+  while i + 1 < stmts.len:
+    let s = stmts[i]
+    let s2 = stmts[i + 1]
+    i += 1
+    if nk(t, s) != ast.N_ASSIGN or t.f[s] != T_DEFINE or ast.count(t, t.a[s]) != 1 or ast.count(t, t.b[s]) != 1: continue
+    let target = ast.item(t, t.a[s], 0)
+    if nk(t, target) != ast.N_IDENT or nm(t, target) == "_": continue
+    var sl: [Int] = []
+    if not appended_slices(t, ast.item(t, t.b[s], 0), &sl) or sl.len != 1: continue
+    let name = nm(t, target)
+    if nk(t, s2) != ast.N_ASSIGN or t.f[s2] != T_ASSIGN or ast.count(t, t.a[s2]) != 1 or ast.count(t, t.b[s2]) != 1: continue
+    if not is_ident(t, ast.item(t, t.a[s2], 0), name): continue
+    let call = ast.item(t, t.b[s2], 0)
+    if not is_variadic_append(t, call) or not is_ident(t, ast.item(t, t.b[call], 0), name): continue
+    let a1 = ast.item(t, t.b[call], 1)
+    if uses_ident(t, a1, name) or not side_effect_free(t, a1): continue
+    add_node(t, &x, "use-slices-concat", "replace consecutive appends by a call to slices.Concat", 0.8, s)
+
+fn usc_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_BLOCK: usc_consecutive(t, &x, t.a[n])
+  elif k == ast.N_CASE or k == ast.N_COMM: usc_consecutive(t, &x, t.b[n])
+  elif k == ast.N_CALL:
+    var sl: [Int] = []
+    if appended_slices(t, n, &sl) and sl.len > 1:
+      var free = true
+      for j in 1..sl.len:
+        if not side_effect_free(t, sl[j]): free = false
+      if free:
+        add_node(t, &x, "use-slices-concat", "replace nested appends by a call to slices.Concat", 0.8, n)
+        for s in sl: usc_walk(t, &x, s)
+        return
+  for i in 0..resolve.nkids(t, n): usc_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-waitgroup-go
+
+fn has_wg_done(t: ast.Ast, n: Int) -> Bool:
+  if n <= 0: return false
+  if t.k[n] == ast.N_CALL and is_pkg_dot(t, t.a[n], "wg", "Done"): return true
+  for i in 0..resolve.nkids(t, n):
+    if has_wg_done(t, resolve.kid(t, n, i)): return true
+  return false
+
+fn go_with_done(t: ast.Ast, s: Int) -> Bool:
+  if nk(t, s) != ast.N_GO: return false
+  let f = t.a[t.a[s]]
+  if nk(t, f) != ast.N_FUNCLIT: return false
+  return has_wg_done(t, t.b[f])
+
+fn find_go_done(t: ast.Ast, s: Int) -> Bool:
+  let k = nk(t, s)
+  if k == ast.N_GO: return go_with_done(t, s)
+  if k == ast.N_FOR or k == ast.N_RANGE:
+    let b = t.d[s]
+    if b <= 0: return false
+    for s2 in ast.items(t, t.a[b]):
+      if go_with_done(t, s2): return true
+  return false
+
+fn uwg_block(t: ast.Ast, var x: revive_core.Ctx, l: Int):
+  let stmts = ast.items(t, l)
+  var i = 0
+  while i < stmts.len:
+    let s = stmts[i]
+    var add = false
+    if nk(t, s) == ast.N_EXPRSTMT and nk(t, t.a[s]) == ast.N_CALL and is_pkg_dot(t, t.a[t.a[s]], "wg", "Add"): add = true
+    if not add:
+      i += 1
+      continue
+    i += 1
+    while i < stmts.len:
+      if find_go_done(t, stmts[i]):
+        add_node(t, &x, "use-waitgroup-go", "replace wg.Add()...go {{...wg.Done()...}} with wg.Go(...)", 1.0, s)
+        break
+      i += 1
+    i += 1
+
+fn uwg_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_BLOCK: uwg_block(t, &x, t.a[n])
+  for i in 0..resolve.nkids(t, n): uwg_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- forbidden-call-in-wg-go
+
+fn forbidden_call(t: ast.Ast, n: Int) -> Bool:
+  if t.k[n] != ast.N_CALL: return false
+  let f = t.a[n]
+  return is_pkg_dot(t, f, "wg", "Done") or is_ident(t, f, "panic") or is_pkg_dot(t, f, "log", "Panic") or is_pkg_dot(t, f, "log", "Panicf") or is_pkg_dot(t, f, "log", "Panicln")
+
+# SeekNode: the first node (pre-order) selected
+fn seek_forbidden(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return -1
+  if forbidden_call(t, n): return n
+  for i in 0..resolve.nkids(t, n):
+    let r = seek_forbidden(t, resolve.kid(t, n, i))
+    if r > 0: return r
+  return -1
+
+fn fwg_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and is_pkg_dot(t, t.a[n], "wg", "Go"):
+    if ast.count(t, t.b[n]) != 1: return
+    let fl = ast.item(t, t.b[n], 0)
+    if nk(t, fl) != ast.N_FUNCLIT: return
+    let fc = seek_forbidden(t, t.b[fl])
+    if fc <= 0: return
+    var callee = gofmt(t, x, fc)
+    let cut = callee.find("(")
+    if cut >= 0: callee = callee[0..cut]
+    add_node(t, &x, "forbidden-call-in-wg-go", "do not call " + callee + " inside wg.Go", 1.0, fc)
+    return
+  for i in 0..resolve.nkids(t, n): fwg_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- unchecked-type-assertion
+
+fn uta_opts(d: doc.Doc, an: Int) -> Bool throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return false
+  let m = it[0]
+  if revive_core.atype(d, m) != "map": fail "unable to get arguments. Expected object of key-value-pairs"
+  var acc = false
+  for i in 0..d.keys[m].len:
+    let k = d.keys[m][i] + ""
+    if revive_core.norm_key(k) != "acceptignoredassertionresult": fail "unknown argument: " + k
+    let v = d.kids[m][i]
+    if revive_core.atype(d, v) != "bool": fail "unable to parse argument '" + k + "'. Expected boolean"
+    acc = doc.lower(d.text[v]) == "true"
+  return acc
+
+fn uta_fail(t: ast.Ast, var x: revive_core.Ctx, e: Int, why: Str):
+  add_node(t, &x, "unchecked-type-assertion", "type cast result is unchecked in " + gofmt(t, x, e) + " - " + why, 1.0, e)
+
+fn uta_require(t: ast.Ast, var x: revive_core.Ctx, e: Int):
+  if nk(t, e) == ast.N_TYPEASSERT and t.b[e] > 0: uta_fail(t, &x, e, "type assertion will panic if not matched")
+
+fn uta_binary(t: ast.Ast, var x: revive_core.Ctx, e: Int):
+  if nk(t, e) == ast.N_BINARY:
+    uta_require(t, &x, t.a[e])
+    uta_require(t, &x, t.b[e])
+
+fn uta_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int, acc: Bool):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_RANGE: uta_require(t, &x, t.c[n])
+  elif k == ast.N_SWITCH:
+    uta_require(t, &x, t.b[n])
+    uta_binary(t, &x, t.b[n])
+  elif k == ast.N_RETURN:
+    for r in ast.items(t, t.a[n]): uta_require(t, &x, r)
+  elif k == ast.N_ASSIGN:
+    if ast.count(t, t.b[n]) > 0:
+      let e = ast.item(t, t.b[n], 0)
+      if nk(t, e) == ast.N_TYPEASSERT and t.b[e] > 0:
+        let nl = ast.count(t, t.a[n])
+        if nl == 1: uta_fail(t, &x, e, "type assertion will panic if not matched")
+        if not acc and nl == 2 and is_ident(t, ast.item(t, t.a[n], 1), "_"): uta_fail(t, &x, e, "type assertion result ignored")
+  elif k == ast.N_IF: uta_binary(t, &x, t.b[n])
+  elif k == ast.N_CASE:
+    for e in ast.items(t, t.a[n]):
+      uta_require(t, &x, e)
+      uta_binary(t, &x, e)
+  elif k == ast.N_SEND: uta_require(t, &x, t.b[n])
+  for i in 0..resolve.nkids(t, n): uta_walk(t, &x, resolve.kid(t, n, i), acc)
+
+# ---- time-date
+
+const TD_OK = 0
+const TD_INVALID = 1
+
+type TdParse:
+  status: Int       # TD_OK, TD_INVALID, or 2: an error with msg
+  val: Int
+  msg: Str          # the notation error ("octal notation", ...)
+
+fn td_month(m: Int) -> Str:
+  let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+  return names[m - 1] + ""
+
+fn td_leap(y: Int) -> Bool:
+  return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+
+fn td_days(y: Int, m: Int) -> Int:
+  if m == 4 or m == 6 or m == 9 or m == 11: return 30
+  if m == 2:
+    if td_leap(y): return 29
+    return 28
+  return 31
+
+fn pad2(v: Int) -> Str:
+  if v >= 0 and v < 10: return "0{v}"
+  if v < 0 and v > -10: return "-0{-v}"
+  return "{v}"
+
+# strconv.ParseInt(s, 0, 64) of a lower-cased Go int literal: -1 status on overflow or bad syntax
+fn parse_int0(s: Str, var ok: Bool) -> Int:
+  var base = 10
+  var b = s.replace("_", "")
+  if b.startswith("0x"):
+    base = 16
+    b = b[2..b.len]
+  elif b.startswith("0b"):
+    base = 2
+    b = b[2..b.len]
+  elif b.startswith("0o"):
+    base = 8
+    b = b[2..b.len]
+  elif b.startswith("0") and b.len > 1:
+    base = 8
+    b = b[1..b.len]
+  if b.len == 0:
+    ok = false
+    return 0
+  var v = 0
+  for c in bytes(b):
+    var dv = 99
+    if c >= '0' and c <= '9': dv = int(c) - 48
+    elif c >= 'a' and c <= 'f': dv = int(c) - 87
+    if dv >= base:
+      ok = false
+      return 0
+    if v > (9223372036854775807 - dv) / base:
+      ok = false
+      return 0
+    v = v * base + dv
+  ok = true
+  return v
+
+# A float literal's value truncated to an integer (int64(f)), decimal or hexadecimal
+fn parse_float_trunc(s: Str, var ok: Bool) -> Int:
+  if s.startswith("0x"):
+    var mant = 0.0
+    var i = 2
+    var frac = 0
+    var seen_dot = false
+    while i < s.len and s[i] != 'p':
+      let c = s[i]
+      if c == '.': seen_dot = true
+      elif c != '_':
+        var dv = 0
+        if c >= '0' and c <= '9': dv = int(c) - 48
+        else: dv = int(c) - 87
+        mant = mant * 16.0 + float(dv)
+        if seen_dot: frac += 4
+      i += 1
+    var e = 0
+    if i < s.len:
+      e = int(s[i + 1..s.len]) else 0
+    var v = mant
+    var ex = e - frac
+    while ex > 0:
+      v = v * 2.0
+      ex -= 1
+    while ex < 0:
+      v = v / 2.0
+      ex += 1
+    ok = true
+    return int(v)
+  if s.find("_") >= 0:
+    ok = false
+    return 0
+  let f = float(s) else -1.0
+  ok = true
+  return int(f)
+
+fn td_parse(t: ast.Ast, bl: Int) -> TdParse:
+  let cur = doc.lower(nm(t, bl))
+  if cur == "0": return TdParse(TD_OK, 0, "")
+  let k = t.f[bl]
+  if k == T_FLOAT:
+    var ok = false
+    let v = parse_float_trunc(cur, &ok)
+    if not ok: return TdParse(TD_INVALID, 0, "")
+    if cur.find("e") >= 0: return TdParse(2, v, "exponential notation")
+    return TdParse(2, v, "float literal")
+  if k != T_INT: return TdParse(TD_INVALID, 0, "")
+  var ok = false
+  let v = parse_int0(cur, &ok)
+  if not ok: return TdParse(TD_INVALID, 0, "")
+  if cur.startswith("0b"): return TdParse(2, v, "binary notation")
+  if cur.startswith("0x"): return TdParse(2, v, "hexadecimal notation")
+  if cur.startswith("0"):
+    if cur.len == 2 and cur[1] >= '0' and cur[1] <= '7': return TdParse(2, v, "octal notation with leading zero")
+    if cur.startswith("00"): return TdParse(2, v, "octal notation with padding zeroes")
+    return TdParse(2, v, "octal notation")
+  if "{v}" != cur: return TdParse(2, v, "alternative notation")
+  return TdParse(TD_OK, v, "")
+
+fn td_fail(t: ast.Ast, var x: revive_core.Ctx, msg: Str, conf: Float, n: Int):
+  add_node(t, &x, "time-date", msg, conf, n)
+
+# checkArgSign: the literal to parse (-1 none)
+fn td_sign(t: ast.Ast, var x: revive_core.Ctx, arg: Int, field: Str) -> Int:
+  if nk(t, arg) == ast.N_BASICLIT: return arg
+  if nk(t, arg) != ast.N_UNARY: return -1
+  let bl = t.a[arg]
+  if nk(t, bl) != ast.N_BASICLIT: return -1
+  let op = t.f[arg]
+  if field == "year" and op == T_SUB: return bl
+  if op == T_SUB: td_fail(t, &x, "time.Date " + field + " argument is negative: " + gofmt(t, x, arg), 0.5, arg)
+  elif op == T_ADD: td_fail(t, &x, "time.Date " + field + " argument contains a useless plus sign: " + gofmt(t, x, arg), 0.8, arg)
+  return -1
+
+fn td_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and ast.count(t, t.b[n]) == 8 and is_pkg_dot(t, t.a[n], "time", "Date"): td_call(t, &x, n)
+  for i in 0..resolve.nkids(t, n): td_walk(t, &x, resolve.kid(t, n, i))
+
+fn td_call(t: ast.Ast, var x: revive_core.Ctx, call: Int):
+  let args = call_args(t, call)
+  if is_ident(t, args[7], "nil"): td_fail(t, &x, "time.Date timezone argument cannot be nil, it would panic on runtime", 1.0, args[7])
+  let fields = ["year", "month", "day", "hour", "minute", "second", "nanosecond"]
+  let mins = [0, 1, 1, 0, 0, 0, 0]
+  let maxs = [0, 12, 31, 23, 59, 60, 999999999]
+  var year = 0
+  var month = 0
+  for pos in 0..7:
+    let arg = args[pos]
+    let field = fields[pos]
+    let bl = td_sign(t, &x, arg, field)
+    if bl < 0: continue
+    let pr = td_parse(t, bl)
+    if pr.status == TD_OK:
+      let v = pr.val
+      if field == "year":
+        year = v
+        continue
+      let mn = mins[pos]
+      var mx = maxs[pos]
+      if field == "month":
+        month = v
+        if v == 0:
+          td_fail(t, &x, "time.Date month argument should not be zero", 1.0, arg)
+          continue
+      elif field == "day":
+        if v == 0:
+          td_fail(t, &x, "time.Date day argument should not be zero", 1.0, arg)
+          continue
+        elif month >= 1 and month <= 12:
+          mx = td_days(year, month)
+          var mname = td_month(month)
+          if month == 2: mname += " {year}"
+          if v > mx:
+            td_fail(t, &x, "time.Date day argument is {v}, but " + mname + " has only {mx} days", 0.8, arg)
+            continue
+        elif month > 12 and month <= 31 and v <= 12:
+          if month <= td_days(year, v):
+            td_fail(t, &x, "time.Date month and day arguments appear to be swapped: {year}-" + pad2(v) + "-" + pad2(month) + " vs {year}-" + pad2(month) + "-" + pad2(v), 0.5, arg)
+      if v < mn or v > mx:
+        td_fail(t, &x, "time.Date " + field + " argument should be between {mn} and {mx}: " + gofmt(t, x, arg), 0.8, arg)
+      continue
+    if pr.status == TD_INVALID: continue
+    var conf = 0.8
+    let repl = "{pr.val}"
+    var instr = "use " + repl + " instead of " + gofmt(t, x, arg)
+    if pr.msg == "octal notation with leading zero": conf = 0.5
+    elif pr.msg == "octal notation with padding zeroes":
+      conf = 1.0
+      var stripped = nm(t, bl)
+      var j = 0
+      while j < stripped.len and stripped[j] == '0': j += 1
+      stripped = stripped[j..stripped.len]
+      if stripped == "": stripped = "0"
+      if stripped != repl: instr = "choose between " + stripped + " and " + repl + " (decimal value of " + stripped + " octal value)"
+    td_fail(t, &x, "use decimal digits for time.Date " + field + " argument: " + pr.msg + " found: " + instr, conf, bl)
+
+# ---- string-format
+
+type SfScope:
+  fname: Str
+  arg: Int
+  field: Str
+
+type SfRule:
+  scopes: [SfScope]
+  re: rx.Rx
+  pattern: Str
+  negated: Bool
+  msg: Str
+
+fn ident_ok(s: Str) -> Bool:
+  if s.len == 0: return false
+  for i in 0..s.len:
+    let c = s[i]
+    let letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+    if not letter and not (i > 0 and c >= '0' and c <= '9'): return false
+  return true
+
+# parseStringFormatScope: NAME(.NAME)?([DIGITS](.NAME)?)?
+fn sf_scope(raw: Str, var sc: SfScope) -> Str:
+  var head = raw + ""
+  var tail = ""
+  let lb = raw.find("[")
+  if lb >= 0:
+    head = raw[0..lb]
+    tail = raw[lb..raw.len]
+  let hp = head.split(".")
+  if hp.len > 2: return "bad"
+  for h in hp:
+    if not ident_ok(h): return "bad"
+  sc.fname = head + ""
+  if tail == "": return ""
+  let rb = tail.find("]")
+  if rb < 0: return "bad"
+  let digits = tail[1..rb]
+  if digits.len == 0: return "bad"
+  for c in bytes(digits):
+    if c < '0' or c > '9': return "bad"
+  let rest = tail[rb + 1..tail.len]
+  if rest != "":
+    if not rest.startswith(".") or not ident_ok(rest[1..rest.len]): return "bad"
+    sc.field = rest[1..rest.len]
+  var dd = digits + ""
+  while dd.len > 1 and dd[0] == '0': dd = dd[1..dd.len]
+  if dd.len > 19 or (dd.len == 19 and dd > "9223372036854775807"): return "atoi"
+  sc.arg = int(dd) else 0
+  return ""
+
+fn sf_opts(d: doc.Doc, an: Int) -> [SfRule] throws:
+  var out: [SfRule] = []
+  let it = revive_core.aitems(d, an)
+  for i in 0..it.len:
+    let a = it[i]
+    if revive_core.atype(d, a) != "list": fail "invalid configuration for string-format: argument is not a slice [argument {i}, option 0]"
+    let g = d.kids[a]
+    if g.len < 2: fail "invalid configuration for string-format: less than two slices found in argument, scope and regex are required [argument {i}, option {g.len - 1}]"
+    var rule: [Str] = []
+    for j in 0..g.len:
+      if revive_core.atype(d, g[j]) != "string": fail "invalid configuration for string-format: unexpected value, string was expected [argument {i}, option {j}]"
+      rule.push(d.text[g[j]] + "")
+    if rule[0] == "": fail "invalid configuration for string-format: empty scope provided [argument {i}, option 0]"
+    if rule[1].len < 2: fail "invalid configuration for string-format: regex is too small (regexes should begin and end with '/') [argument {i}, option 1]"
+    var scopes: [SfScope] = []
+    let raws = rule[0].split(",")
+    for si in 0..raws.len:
+      let rs = raws[si].strip()
+      if rs == "": fail "failed to parse configuration for string-format: empty scope in rule scopes: [argument {i}, option 0, scope index {si}]"
+      var sc = SfScope("", 0, "")
+      let e = sf_scope(rs, &sc)
+      if e == "bad": fail "failed to parse configuration for string-format: unable to parse rule scope [argument {i}, option 0, scope index {si}]"
+      if e == "atoi": fail "failed to parse configuration for string-format: unable to parse argument number in rule scope [argument {i}, option 0, scope index {si}]"
+      scopes.push(sc)
+    let neg = rule[1][0] == '!'
+    var off = 1
+    if neg: off = 2
+    # ("!/": revive slices [2:1] and panics; golangci-lint reports the panic and exits 3)
+    if off > rule[1].len - 1: fail "runtime error: slice bounds out of range [{off}:{rule[1].len - 1}]"
+    let pat = rule[1][off..rule[1].len - 1]
+    if resyntax.check(pat) != "" or rx.check(pat) != "": fail "failed to parse configuration for string-format: unable to compile " + rule[1] + " as regexp [argument {i}, option 1]"
+    var msg = ""
+    if rule.len == 3: msg = rule[2] + ""
+    out.push(SfRule(scopes, rx.compile(pat), pat, neg, msg))
+  return out
+
+fn sf_call_name(t: ast.Ast, call: Int) -> Str:
+  let f = t.a[call]
+  if nk(t, f) == ast.N_IDENT: return nm(t, f)
+  if nk(t, f) == ast.N_SELECTOR:
+    let xx = t.a[f]
+    if nk(t, xx) == ast.N_IDENT: return nm(t, xx) + "." + nm(t, t.b[f])
+    if nk(t, xx) == ast.N_SELECTOR: return nm(t, t.b[xx]) + "." + nm(t, t.b[f])
+  return ""
+
+fn sf_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int, rules: [SfRule]):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    let cn = sf_call_name(t, n)
+    if cn != "":
+      for r in rules:
+        for sc in r.scopes:
+          if sc.fname == cn: sf_apply(t, &x, n, r, sc)
+  for i in 0..resolve.nkids(t, n): sf_walk(t, &x, resolve.kid(t, n, i), rules)
+
+fn sf_apply(t: ast.Ast, var x: revive_core.Ctx, call: Int, r: SfRule, sc: SfScope):
+  let args = call_args(t, call)
+  if args.len <= sc.arg: return
+  let arg = args[sc.arg]
+  var lit = -1
+  if sc.field != "":
+    if nk(t, arg) != ast.N_COMPOSITE: return
+    for el in ast.items(t, t.b[arg]):
+      if nk(t, el) != ast.N_KEYVALUE: continue
+      let key = t.a[el]
+      if nk(t, key) != ast.N_IDENT or nm(t, key) != sc.field: continue
+      let v = t.b[el]
+      if not is_string_lit(t, v): return
+      lit = v
+  else:
+    if not is_string_lit(t, arg): return
+    lit = arg
+  if lit < 0: return
+  let raw = nm(t, lit)
+  let body = raw[1..raw.len - 1]
+  var ok = rx.matches(r.re, body)
+  if r.negated: ok = not ok
+  if ok: return
+  var msg = r.msg + ""
+  if msg == "":
+    if r.negated: msg = "string literal matches user defined regex /" + r.pattern + "/"
+    else: msg = "string literal doesn't match user defined regex /" + r.pattern + "/"
+  add_node(t, &x, "string-format", msg, 1.0, lit)
+
+# ---- datarace
+
+# An identifier's ast.Object as go/parser resolves it: the declaring identifier (a declared "_" has its
+# own), or -1 for none (nil: a "_" used, a field or method name, a name from another file)
+fn ob(t: ast.Ast, objs: [Int], id: Int) -> Int:
+  let _ = t
+  return objs[id]
+
+fn dr_walk(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, var rng: {Int: Bool}, ret: {Int: Bool}, go122: Bool):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_RANGE:
+    if t.d[n] <= 0: return
+    var ids: [Int] = []
+    for e in [t.a[n], t.b[n]]:
+      if nk(t, e) == ast.N_IDENT: ids.push(e)
+    for id in ids: rng[ob(t, objs, id)] = true
+    dr_walk(t, objs, &x, t.d[n], &rng, ret, go122)
+    for id in ids:
+      if ob(t, objs, id) in rng: rng.remove(ob(t, objs, id))
+    return
+  if k == ast.N_GO:
+    let f = t.a[t.a[n]]
+    if nk(t, f) != ast.N_FUNCLIT: return
+    dr_pick(t, objs, &x, t.b[f], rng, ret, go122)
+    return
+  for i in 0..resolve.nkids(t, n): dr_walk(t, objs, &x, resolve.kid(t, n, i), &rng, ret, go122)
+
+fn dr_pick(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, rng: {Int: Bool}, ret: {Int: Bool}, go122: Bool):
+  if n <= 0: return
+  if t.k[n] == ast.N_IDENT:
+    let o = ob(t, objs, n)
+    if o in rng and not go122: add_node(t, &x, "datarace", "datarace: range value " + nm(t, n) + " is captured (by-reference) in goroutine", 1.0, n)
+    elif o in ret: add_node(t, &x, "datarace", "potential datarace: return value " + nm(t, n) + " is captured (by-reference) in goroutine", 0.8, n)
+  for i in 0..resolve.nkids(t, n): dr_pick(t, objs, &x, resolve.kid(t, n, i), rng, ret, go122)
+
+# ---- range-val-in-closure
+
+fn rvc_walk(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  var vars: [Int] = []
+  var body = -1
+  if k == ast.N_RANGE:
+    body = t.d[n]
+    for e in [t.a[n], t.b[n]]:
+      if nk(t, e) == ast.N_IDENT: vars.push(e)
+  elif k == ast.N_FOR:
+    body = t.d[n]
+    let post = t.c[n]
+    if nk(t, post) == ast.N_ASSIGN:
+      for l in ast.items(t, t.a[post]):
+        if nk(t, l) == ast.N_IDENT: vars.push(l)
+    elif nk(t, post) == ast.N_INCDEC:
+      if nk(t, t.a[post]) == ast.N_IDENT: vars.push(t.a[post])
+  if vars.len > 0 and body > 0:
+    let stmts = ast.items(t, t.a[body])
+    if stmts.len > 0:
+      let last = stmts[stmts.len - 1]
+      let lk = nk(t, last)
+      if lk == ast.N_GO or lk == ast.N_DEFER:
+        let f = t.a[t.a[last]]
+        if nk(t, f) == ast.N_FUNCLIT:
+          var vobjs: [Int] = []
+          for v in vars: vobjs.push(ob(t, objs, v))
+          rvc_inspect(t, objs, &x, t.b[f], vobjs)
+  for i in 0..resolve.nkids(t, n): rvc_walk(t, objs, &x, resolve.kid(t, n, i))
+
+fn rvc_inspect(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, vobjs: [Int]):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_KEYVALUE:
+    rvc_inspect(t, objs, &x, t.b[n], vobjs)
+    return
+  if k == ast.N_IDENT:
+    let o = ob(t, objs, n)
+    if o >= 0:
+      for v in vobjs:
+        if v == o: add_node(t, &x, "range-val-in-closure", "loop variable " + nm(t, n) + " captured by func literal", 1.0, n)
+  for i in 0..resolve.nkids(t, n): rvc_inspect(t, objs, &x, resolve.kid(t, n, i), vobjs)
+
+# ---- revive's type check (lint.Package.TypeCheck: go/types with importer.Default(), the package
+# without its generated files; see revive_c.bad_pkg)
+
+# A copy of node n's fields (so a typed rule can hold them while it passes the checker on)
+type Nd:
+  k: Int
+  a: Int
+  b: Int
+  c: Int
+  d: Int
+  f: Int
+  kids: [Int]
+
+fn nd(g: tc.Prog, pi: Int, n: Int) -> Nd:
+  let t = g.pk[pi].t
+  if n <= 0: return Nd(0, -1, -1, -1, -1, 0, [])
+  var kids: [Int] = []
+  for i in 0..resolve.nkids(t, n): kids.push(resolve.kid(t, n, i))
+  return Nd(t.k[n], t.a[n], t.b[n], t.c[n], t.d[n], t.f[n], kids)
+
+fn items_of(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+fn emd_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n > 0 and n < g.pk[pi].emd.len: return g.pk[pi].emd[n]
+  return -1
+
+fn use_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n > 0 and n < g.pk[pi].use.len: return g.pk[pi].use[n]
+  return -1
+
+# Whether revive's type check would give expression n an invalid type: it refers to an import revive
+# couldn't load or to a name declared only in a generated file, or to a variable whose type came from
+# such an expression (bad: those variables, from bad_vars). go/types' own propagation, roughly: a
+# call's type is its function's results, whatever its arguments; a composite literal's is its type's.
+fn inval(var g: tc.Prog, fs: Fs, pi: Int, n: Int, bad: {Int: Bool}) -> Bool:
+  if n <= 0: return false
+  let q = nd(g, pi, n)
+  let k = q.k
+  if k == ast.N_LIST:
+    for e in items_of(g, pi, n):
+      if inval(&g, fs, pi, e, bad): return true
+    return false
+  if k == ast.N_PAREN: return inval(&g, fs, pi, q.a, bad)
+  if k == ast.N_FUNCLIT or k == ast.N_KEYVALUE: return false
+  if k == ast.N_IDENT:
+    let o = use_of(g, pi, n)
+    if o < 0: return false
+    let ok = g.ok[o]
+    if ok == tc.O_PKGNAME: return revive_c.bad_pkg(g, pi, g.oaux[o])
+    if revive_c.bad_pkg(g, pi, g.opkg[o]) or revive_c.gen_obj(g, pi, o) or o in bad: return true
+    if ok == tc.O_FUNC or ok == tc.O_BUILTIN or ok == tc.O_NIL: return false
+    return top_bad(g, pi, vet.ty(g, pi, n))
+  if k == ast.N_SELECTOR:
+    let so = g.pk[pi].sobj.get(n, -1)
+    if revive_c.gen_obj(g, pi, so): return true
+    if so >= 0 and revive_c.bad_pkg(g, pi, g.opkg[so]): return true
+    if inval(&g, fs, pi, q.a, bad): return true
+    # (through embedded fields: one of a type revive couldn't load hides what it promotes)
+    var path: [Int] = []
+    if n in g.pk[pi].spath:
+      for f in g.pk[pi].spath[n]: path.push(f)
+    for f in path:
+      var ft = tc.obj_type(&g, fs, f)
+      if ft > 0 and g.tk[ft] == tc.TY_PTR: ft = g.ta[ft]
+      if top_bad(g, pi, ft): return true
+    if so >= 0 and g.ok[so] == tc.O_FUNC: return false
+    return top_bad(g, pi, vet.ty(g, pi, n))
+  if k == ast.N_COMPOSITE: return inval(&g, fs, pi, q.a, bad)
+  if k == ast.N_CALL:
+    var f = vet.unparen(g, pi, q.a)
+    let md = emd_of(g, pi, f)
+    if md == tc.M_TYPE: return inval(&g, fs, pi, f, bad) or inval(&g, fs, pi, q.b, bad)
+    if md == tc.M_BUILTIN: return inval(&g, fs, pi, q.b, bad)
+    if nd(g, pi, f).k == ast.N_INDEX: f = nd(g, pi, f).a
+    if inval(&g, fs, pi, f, bad): return true
+    let rt = vet.ty(g, pi, n)
+    if rt > 0 and g.tk[rt] == tc.TY_TUPLE: return false
+    return top_bad(g, pi, rt)
+  if top_bad(g, pi, vet.ty(g, pi, n)): return true
+  for c in q.kids:
+    if inval(&g, fs, pi, c, bad): return true
+  return false
+
+# A type revive's check sees as invalid: one named by a package it couldn't load, or declared only
+# in a generated file (types built from one, like *T or []T, are still pointers and slices)
+fn top_bad(g: tc.Prog, pi: Int, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  return revive_c.bad_pkg(g, pi, g.opkg[o]) or revive_c.gen_obj(g, pi, o)
+
+# The variables revive's type check gives an invalid type: declared without a type, from an invalid
+# value (the package's top-level ones, then the file's, in order)
+fn bad_vars(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, fi: Int) -> {Int: Bool}:
+  var bad: {Int: Bool} = {}
+  if not pkg_type_error(&g, fs, pi, p): return bad
+  for pass in 0..2:
+    let _ = pass
+    for f in 0..p.srcs.len:
+      if p.hgen[f]: continue
+      for dcl in items_of(g, pi, nd(g, pi, p.roots[f]).c):
+        let q = nd(g, pi, dcl)
+        if q.k == ast.N_GENDECL and q.f == K_VAR:
+          for sp in items_of(g, pi, q.a): bv_node(&g, fs, pi, sp, &bad)
+  var stack = [p.roots[fi]]
+  while stack.len > 0:
+    let n = stack.pop()
+    if n <= 0: continue
+    let q = nd(g, pi, n)
+    if q.k == ast.N_ASSIGN or q.k == ast.N_VALUESPEC or q.k == ast.N_RANGE: bv_node(&g, fs, pi, n, &bad)
+    var i = q.kids.len - 1
+    while i >= 0:
+      stack.push(q.kids[i])
+      i -= 1
+  return bad
+
+fn bv_mark(g: tc.Prog, pi: Int, id: Int, var bad: {Int: Bool}):
+  if nd(g, pi, id).k != ast.N_IDENT: return
+  let o = use_of(g, pi, id)
+  if o >= 0 and g.onode[o] == id: bad[o] = true
+
+fn bv_node(var g: tc.Prog, fs: Fs, pi: Int, n: Int, var bad: {Int: Bool}):
+  let q = nd(g, pi, n)
+  if q.k == ast.N_VALUESPEC:
+    if q.b > 0: return
+    let names = items_of(g, pi, q.a)
+    let vals = items_of(g, pi, q.c)
+    bv_pairs(&g, fs, pi, names, vals, &bad)
+  elif q.k == ast.N_ASSIGN:
+    if q.f != T_DEFINE: return
+    bv_pairs(&g, fs, pi, items_of(g, pi, q.a), items_of(g, pi, q.b), &bad)
+  elif q.k == ast.N_RANGE:
+    if q.f != T_DEFINE: return
+    if inval(&g, fs, pi, q.c, bad):
+      bv_mark(g, pi, q.a, &bad)
+      bv_mark(g, pi, q.b, &bad)
+
+fn bv_pairs(var g: tc.Prog, fs: Fs, pi: Int, names: [Int], vals: [Int], var bad: {Int: Bool}):
+  if vals.len == 0: return
+  if vals.len == names.len:
+    for i in 0..names.len:
+      if inval(&g, fs, pi, vals[i], bad): bv_mark(g, pi, names[i], &bad)
+  elif vals.len == 1 and inval(&g, fs, pi, vals[0], bad):
+    for nm0 in names: bv_mark(g, pi, nm0, &bad)
+
+# revive's TypeOf(n): the type, or -1 when invalid (or unknown)
+fn rtype(var g: tc.Prog, fs: Fs, pi: Int, n: Int, bad: {Int: Bool}) -> Int:
+  if inval(&g, fs, pi, n, bad): return -1
+  let ty = vet.ty(g, pi, n)
+  if ty <= 0: return -1
+  return ty
+
+# Whether revive's TypeCheck returns an error for the package: an import it can't load (any but
+# unsafe, the standard library only with GOROOT set), or a name declared only in a generated file
+fn pkg_type_error(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg) -> Bool:
+  let t = g.pk[pi].t
+  let _ = fs
+  for fi in 0..p.srcs.len:
+    if p.hgen[fi]: continue
+    for imp in ast.items(t, t.b[p.roots[fi]]):
+      let path = tc.unquote(nm(t, t.b[imp]))
+      if path == "unsafe": continue
+      if path == "C": return true
+      let q = g.bypath.get(path, -1)
+      var std = false
+      if q >= 0: std = g.pk[q].std
+      else: std = path.split("/")[0].find(".") < 0
+      if not std or not revive_c.std_importable(g): return true
+  var anygen = false
+  for h in p.hgen:
+    if h: anygen = true
+  if not anygen: return false
+  for fi in 0..p.srcs.len:
+    if p.hgen[fi]: continue
+    for n in vet.preorder(t, [p.roots[fi]]):
+      let k = t.k[n]
+      if k == ast.N_IDENT and n < g.pk[pi].use.len and revive_c.gen_obj(g, pi, g.pk[pi].use[n]): return true
+      if k == ast.N_SELECTOR and revive_c.gen_obj(g, pi, g.pk[pi].sobj.get(n, -1)): return true
+  return false
+
+# Whether TypeCheck() returns an error to this rule on this file. revive checks the package once, for
+# whichever rule on whichever file asks first (files are linted concurrently, rules in map order), and
+# later calls return nil: so only a lone file with a lone rule that type checks always sees the error.
+# Elsewhere, the likelier outcome is taken: another file or rule got the error.
+fn type_check_fails(var g: tc.Prog, fs: Fs, x: revive_core.Ctx, p: pkg.Pkg) -> Bool:
+  var nf = 0
+  for h in p.hgen:
+    if not h: nf += 1
+  if nf != 1: return false
+  var nr = 0
+  for r in type_checkers():
+    if r in x.args: nr += 1
+  if nr != 1: return false
+  return pkg_type_error(&g, fs, x.pi, p)
+
+fn type_checkers() -> [Str]:
+  return ["context-keys-type", "errorf", "modifies-value-receiver", "epoch-naming", "inefficient-map-lookup", "var-declaration", "time-naming", "unhandled-error", "range-val-address", "unexported-return", "string-of-int", "time-equal"]
+
+# Whether the package's TypesInfo exists when a rule reads it without type checking (atomic): some
+# rule that type checks runs too
+fn typed_rules_on(x: revive_core.Ctx) -> Bool:
+  for r in type_checkers():
+    if r in x.args: return true
+  return false
+
+fn basic_under(var g: tc.Prog, fs: Fs, ty: Int) -> Int:
+  if ty <= 0: return -1
+  let u = tc.under(&g, fs, ty)
+  if u > 0 and u < tc.NBASIC: return u
+  return -1
+
+# isNamedType(typ, pkg, name): a defined type (not an alias) of that package
+fn is_named(g: tc.Prog, ty: Int, path: Str, name: Str) -> Bool:
+  if ty <= 0 or g.tk[ty] != tc.TY_NAMED: return false
+  let o = g.ta[ty]
+  let q = g.opkg[o]
+  return q >= 0 and g.pk[q].path == path and g.oname[o] == name
+
+# Whether a variable's type is written as an alias (go/types then prints the alias's name, so the
+# type's spelling (types.Type.String()) isn't its target's)
+fn alias_typed(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  return names_alias(g, pi, var_type_expr(g, pi, x))
+
+# The type expression a variable x is declared with (-1 if none or not known)
+fn var_type_expr(g: tc.Prog, pi: Int, x: Int) -> Int:
+  let t = g.pk[pi].t
+  if nk(t, x) != ast.N_IDENT: return -1
+  let o = use_of(g, pi, x)
+  if o < 0 or g.ok[o] != tc.O_VAR: return -1
+  let d = g.odecl[o]
+  if g.opkg[o] != pi or d <= 0: return -1
+  if t.k[d] == ast.N_FIELD or t.k[d] == ast.N_VALUESPEC: return t.b[d]
+  return -1
+
+# Whether type expression te names an alias
+fn names_alias(g: tc.Prog, pi: Int, te0: Int) -> Bool:
+  let t = g.pk[pi].t
+  var te = te0
+  while nk(t, te) == ast.N_PAREN: te = t.a[te]
+  var to = -1
+  if nk(t, te) == ast.N_IDENT: to = use_of(g, pi, te)
+  elif nk(t, te) == ast.N_SELECTOR:
+    to = use_of(g, pi, t.b[te])
+    if to < 0: to = g.pk[pi].sobj.get(te, -1)
+  if to < 0 or g.ok[to] != tc.O_TYPE: return false
+  let tq = g.opkg[to]
+  let td = g.odecl[to]
+  if tq < 0 or td < 0: return false
+  return g.pk[tq].t.k[td] == ast.N_TYPESPEC and g.pk[tq].t.f[td] == 1
+
+# Whether the element type of what x ranges over is written as an alias ([]A, map[K]A, [N]A)
+fn elem_alias(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  let t = g.pk[pi].t
+  var te = var_type_expr(g, pi, x)
+  while nk(t, te) == ast.N_PAREN: te = t.a[te]
+  if nk(t, te) == ast.N_ARRAYTYPE or nk(t, te) == ast.N_MAPTYPE: return names_alias(g, pi, t.b[te])
+  if nk(t, te) == ast.N_CHANTYPE: return names_alias(g, pi, t.a[te])
+  return false
+
+# ---- string-of-int
+
+fn soi_walk(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, n: Int, bad: {Int: Bool}):
+  if n <= 0: return
+  let pi = x.pi
+  let q = nd(g, pi, n)
+  if q.k == ast.N_CALL:
+    let args = items_of(g, pi, q.b)
+    if args.len == 1:
+      let ft = rtype(&g, fs, pi, q.a, bad)
+      let fb = basic_under(&g, fs, ft)
+      if fb == tc.B_STRING:
+        let at = rtype(&g, fs, pi, args[0], bad)
+        let ab = basic_under(&g, fs, at)
+        let isint = (ab >= tc.B_INT and ab <= tc.B_UINTPTR) or ab == tc.B_UINT_
+        if isint and ab != tc.B_UINT8 and ab != tc.B_INT32:
+          add_node(g.pk[pi].t, &x, "string-of-int", "dubious conversion of an integer into a string, use strconv.Itoa", 1.0, n)
+  for c in q.kids: soi_walk(&g, fs, &x, c, bad)
+
+# ---- atomic
+
+fn atomic_walk(g: tc.Prog, var x: revive_core.Ctx, n: Int, typed: Bool):
+  if n <= 0: return
+  let t = g.pk[x.pi].t
+  if t.k[n] == ast.N_ASSIGN:
+    let lhs = ast.items(t, t.a[n])
+    let rhs = ast.items(t, t.b[n])
+    if lhs.len != rhs.len: return
+    if lhs.len == 1 and t.f[n] == T_DEFINE: return
+    for i in 0..rhs.len:
+      let call = rhs[i]
+      if nk(t, call) != ast.N_CALL: continue
+      let sel = t.a[call]
+      if nk(t, sel) != ast.N_SELECTOR: continue
+      if typed:
+        let pid = t.a[sel]
+        if nk(t, pid) != ast.N_IDENT: continue
+        let o = g.pk[x.pi].use[pid]
+        if o < 0 or g.ok[o] != tc.O_PKGNAME: continue
+        let q = g.oaux[o]
+        if q < 0 or g.pk[q].path != "sync/atomic": continue
+      let m = nm(t, t.b[sel])
+      if m != "AddInt32" and m != "AddInt64" and m != "AddUint32" and m != "AddUint64" and m != "AddUintptr": continue
+      let left = lhs[i]
+      let args = call_args(t, call)
+      if args.len != 2: continue
+      let arg = args[0]
+      var broken = false
+      if nk(t, arg) == ast.N_UNARY and t.f[arg] == T_AND: broken = gofmt0(t, left) == gofmt0(t, t.a[arg])
+      elif nk(t, left) == ast.N_STAR: broken = gofmt0(t, t.a[left]) == gofmt0(t, arg)
+      if broken: add_node(t, &x, "atomic", "direct assignment to atomic value", 1.0, n)
+  for i in 0..resolve.nkids(t, n): atomic_walk(g, &x, resolve.kid(t, n, i), typed)
+
+# ---- range-val-address
+
+fn rva_walk(var g: tc.Prog, fs: Fs, objs: [Int], var x: revive_core.Ctx, n: Int, bad: {Int: Bool}):
+  if n <= 0: return
+  let pi = x.pi
+  let q = nd(g, pi, n)
+  if q.k == ast.N_RANGE and nd(g, pi, q.b).k == ast.N_IDENT:
+    let v = q.b
+    var star = false
+    let vt = rtype(&g, fs, pi, v, bad)
+    if vt > 0 and g.tk[vt] == tc.TY_PTR and not alias_typed(g, pi, v) and not elem_alias(g, pi, q.c): star = true
+    rva_body(g.pk[pi].t, objs, &x, q.d, star, objs[v], nm(g.pk[pi].t, v))
+  for c in q.kids: rva_walk(&g, fs, objs, &x, c, bad)
+
+fn rva_access(t: ast.Ast, objs: [Int], e: Int, star: Bool, vid: Int) -> Bool:
+  if nk(t, e) != ast.N_UNARY or t.f[e] != T_AND: return false
+  var v = t.a[e]
+  if nk(t, v) != ast.N_IDENT:
+    if nk(t, v) != ast.N_SELECTOR: return false
+    v = t.a[v]
+    if nk(t, v) != ast.N_IDENT: return false
+    if star: return false
+  return objs[v] == vid
+
+fn rva_comp(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, comp: Int, star: Bool, vid: Int, vname: Str):
+  for el in ast.items(t, t.b[comp]):
+    if nk(t, el) != ast.N_KEYVALUE: continue
+    if rva_access(t, objs, t.b[el], star, vid): rva_fail(t, &x, t.b[el], vname)
+
+fn rva_fail(t: ast.Ast, var x: revive_core.Ctx, n: Int, vname: Str):
+  add_node(t, &x, "range-val-address", "suspicious assignment of '" + vname + "'. range-loop variables always have the same address", 1.0, n)
+
+fn rva_body(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, star: Bool, vid: Int, vname: Str):
+  if n <= 0: return
+  if t.k[n] == ast.N_ASSIGN:
+    for e in ast.items(t, t.a[n]):
+      if nk(t, e) != ast.N_INDEX or ast.count(t, t.b[e]) != 1: continue
+      let ix = ast.item(t, t.b[e], 0)
+      if rva_access(t, objs, ix, star, vid): rva_fail(t, &x, ix, vname)
+    for e in ast.items(t, t.b[n]):
+      let k = nk(t, e)
+      if k == ast.N_UNARY:
+        if rva_access(t, objs, e, star, vid): rva_fail(t, &x, e, vname)
+      elif k == ast.N_CALL:
+        if is_ident(t, t.a[e], "append"):
+          for v in call_args(t, e):
+            if nk(t, v) == ast.N_COMPOSITE:
+              rva_comp(t, objs, &x, v, star, vid, vname)
+              continue
+            if rva_access(t, objs, v, star, vid): rva_fail(t, &x, v, vname)
+      elif k == ast.N_COMPOSITE: rva_comp(t, objs, &x, e, star, vid, vname)
+  for i in 0..resolve.nkids(t, n): rva_body(t, objs, &x, resolve.kid(t, n, i), star, vid, vname)
+
+# ---- time-equal
+
+fn te_walk(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, n: Int, bad: {Int: Bool}):
+  if n <= 0: return
+  let pi = x.pi
+  let q = nd(g, pi, n)
+  if q.k == ast.N_BINARY and (q.f == T_EQL or q.f == T_NEQ):
+    let tx = rtype(&g, fs, pi, q.a, bad)
+    let ty = rtype(&g, fs, pi, q.b, bad)
+    if is_named(g, tx, "time", "Time") and is_named(g, ty, "time", "Time"):
+      var neg = ""
+      var op = "=="
+      if q.f == T_NEQ:
+        neg = "!"
+        op = "!="
+      let t = g.pk[pi].t
+      add_node(t, &x, "time-equal", "use " + neg + gofmt(t, x, q.a) + ".Equal(" + gofmt(t, x, q.b) + ") instead of \"" + op + "\" operator", 1.0, n)
+  for c in q.kids: te_walk(&g, fs, &x, c, bad)
+
+# ---- inefficient-map-lookup
+
+fn iml_walk(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, n: Int, bad: {Int: Bool}):
+  if n <= 0: return
+  let pi = x.pi
+  let q = nd(g, pi, n)
+  if q.k == ast.N_BLOCK:
+    for st in items_of(g, pi, q.a):
+      let r = nd(g, pi, st)
+      if r.k != ast.N_RANGE or r.a <= 0: continue
+      if r.b > 0 and not is_ident(g.pk[pi].t, r.b, "_"): continue
+      let mt = rtype(&g, fs, pi, r.c, bad)
+      if mt <= 0 or g.tk[mt] != tc.TY_MAP or alias_typed(g, pi, r.c): continue
+      let t = g.pk[pi].t
+      if nk(t, r.a) != ast.N_IDENT: continue
+      if not iml_key_lookup(t, nm(t, r.a), r.d): continue
+      add_node(t, &x, "inefficient-map-lookup", "inefficient lookup of map key", 1.0, st)
+  for c in q.kids: iml_walk(&g, fs, &x, c, bad)
+
+fn iml_key_lookup(t: ast.Ast, key: Str, body: Int) -> Bool:
+  let stmts = ast.items(t, t.a[body])
+  if stmts.len == 0: return false
+  let s = stmts[0]
+  if nk(t, s) != ast.N_IF: return false
+  let c = t.b[s]
+  if nk(t, c) != ast.N_BINARY: return false
+  if not is_ident(t, t.a[c], key): return false
+  if t.f[c] == T_EQL: return stmts.len == 1
+  if t.f[c] == T_NEQ:
+    let ib = ast.items(t, t.a[t.c[s]])
+    if ib.len < 1: return false
+    return nk(t, ib[0]) == ast.N_BRANCH and t.f[ib[0]] == K_CONTINUE
+  return false
+
+# ---- unhandled-error
+
+fn ue_opts(d: doc.Doc, an: Int) -> [rx.Rx] throws:
+  var out: [rx.Rx] = []
+  for a in revive_core.aitems(d, an):
+    let ty = revive_core.atype(d, a)
+    if ty != "string":
+      var gt = ty
+      if ty == "int": gt = "int64"
+      elif ty == "float": gt = "float64"
+      elif ty == "list": gt = "[]interface {{}}"
+      elif ty == "map": gt = "map[string]interface {{}}"
+      elif ty == "null": gt = "<nil>"
+      fail "invalid argument to the unhandled-error rule. Expecting a string, got " + gt
+    let s = d.text[a].strip(" ")
+    if s == "": fail "invalid argument to the unhandled-error rule, expected regular expression must not be empty"
+    var e = resyntax.check(s)
+    if e == "": e = rx.check(s)
+    if e != "": fail "invalid argument to the unhandled-error rule: regexp " + sc_g1.go_quote(s) + " does not compile: " + e
+    out.push(rx.compile(s))
+  return out
+
+# The function a call calls through a selector (types.Func), -1 for none
+fn ue_func(g: tc.Prog, pi: Int, call: Int) -> Int:
+  let t = g.pk[pi].t
+  let f = t.a[call]
+  if nk(t, f) != ast.N_SELECTOR: return -1
+  var o = g.pk[pi].sobj.get(f, -1)
+  if o < 0 and t.b[f] < g.pk[pi].use.len: o = g.pk[pi].use[t.b[f]]
+  if o < 0 or g.ok[o] != tc.O_FUNC: return -1
+  return o
+
+# types.Func.FullName as revive's check prints it (its package under its name), without ( ) *
+fn ue_full_name(var g: tc.Prog, fs: Fs, pi: Int, call: Int, o: Int) -> Str:
+  let q = g.opkg[o]
+  let name = g.oname[o] + ""
+  if q < 0: return name
+  var path = g.pk[q].path + ""
+  if q == pi: path = g.pk[q].name + ""
+  let ri = recv_info(g, q, g.odecl[o])
+  if ri.len > 0:
+    if ri[0] == "": return path + "." + name
+    var targs = ""
+    if ri[1] == "1":
+      # (the instantiated method: the receiver's type arguments)
+      let cx = nd(g, pi, nd(g, pi, call).a).a
+      var xt = vet.ty(g, pi, cx)
+      if xt > 0 and g.tk[xt] == tc.TY_PTR: xt = g.ta[xt]
+      var parts: [Str] = []
+      if xt > 0 and g.tk[xt] == tc.TY_NAMED:
+        let tl = tc.tlist(g, xt)
+        for a in tl: parts.push(revive_c.rv_str(&g, fs, pi, a))
+      targs = "[" + ", ".join(parts) + "]"
+    return path + "." + ri[0] + targs + "." + name
+  let owner = g.mowner.get(o, -1)
+  # (a method of an interface type literal: go/types prints its receiver as just "interface")
+  if owner < 0 and g.ok[o] == tc.O_FUNC and g.odecl[o] >= 0 and recv_info(g, q, g.odecl[o]).len == 0: return "interface." + name
+  if owner >= 0:
+    let oq = g.opkg[owner]
+    var op = ""
+    if oq >= 0:
+      op = g.pk[oq].path + ""
+      if oq == pi: op = g.pk[oq].name + ""
+      op += "."
+    return op + g.oname[owner] + "." + name
+  return name
+
+# A method declaration's receiver: [type name, "1" if generic]; [""] for a plain function, [] when d
+# isn't a function declaration
+fn recv_info(g: tc.Prog, q: Int, d: Int) -> [Str]:
+  if d < 0: return []
+  let qt = g.pk[q].t
+  if qt.k[d] != ast.N_FUNCDECL: return []
+  let recv = qt.a[d]
+  if recv <= 0 or ast.count(qt, recv) == 0: return [""]
+  var rt = qt.b[ast.item(qt, recv, 0)]
+  while qt.k[rt] == ast.N_PAREN: rt = qt.a[rt]
+  if qt.k[rt] == ast.N_STAR: rt = qt.a[rt]
+  while qt.k[rt] == ast.N_PAREN: rt = qt.a[rt]
+  var gen = "0"
+  if qt.k[rt] == ast.N_INDEX:
+    rt = qt.a[rt]
+    gen = "1"
+  return [qt.names[qt.s[rt]] + "", gen]
+
+# A function literal as astutils.GoFmt prints it (go/printer without positions: every statement on
+# its own line): its header, then each statement's source (gofmt'd, as most is) re-indented
+fn funclit_fmt(t: ast.Ast, src: Str, fl: Int) -> Str:
+  let body = t.b[fl]
+  var head = src[t.pos[fl]..t.pos[body]].strip()
+  var out = head + " {{\n"
+  for st in ast.items(t, t.a[body]):
+    let lines = src_dedent(src, t.pos[st], t.end[st]).split("\n")
+    for l in lines:
+      if l == "": out += "\n"
+      else: out += "\t" + l + "\n"
+  return out + "}}"
+
+# Source text from a to b without the indentation of the line it starts on
+fn src_dedent(src: Str, a: Int, b: Int) -> Str:
+  var ls = a
+  while ls > 0 and src[ls - 1] != '\n': ls -= 1
+  var ind = 0
+  while ls + ind < a and src[ls + ind] == '\t': ind += 1
+  let lines = src[a..b].split("\n")
+  var out = lines[0] + ""
+  for i in 1..lines.len:
+    var l = lines[i] + ""
+    var k = 0
+    while k < ind and k < l.len and l[k] == '\t': k += 1
+    out += "\n" + l[k..l.len]
+  return out
+
+fn ue_ignored(ign: [rx.Rx], name: Str) -> Bool:
+  for x in ign:
+    if not x.ok: continue
+    if r = x.r:
+      var found = 0
+      if m = re.search(r, name): found = (re.group(m, name, 0) else "").len
+      if found == name.len: return true
+    else:
+      if name.len == 0: return true
+  return false
+
+fn ue_walk(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, n: Int, ign: [rx.Rx], bad: {Int: Bool}, src: Str):
+  if n <= 0: return
+  let pi = x.pi
+  let q = nd(g, pi, n)
+  if q.k == ast.N_EXPRSTMT:
+    let call = q.a
+    if nd(g, pi, call).k != ast.N_CALL: return
+    if inval(&g, fs, pi, call, bad): return
+    let ty = vet.ty(g, pi, call)
+    if emd_of(g, pi, call) != tc.M_NOVALUE:
+      if ty <= 0: return
+      if g.tk[ty] == tc.TY_TUPLE:
+        var anyerr = false
+        for e in tc.tlist(g, ty):
+          if e == g.error_t: anyerr = true
+        if anyerr: ue_fail(&g, fs, &x, call, ign, bad, src)
+      elif ty == g.error_t: ue_fail(&g, fs, &x, call, ign, bad, src)
+      else: return
+  for c in q.kids: ue_walk(&g, fs, &x, c, ign, bad, src)
+
+fn ue_fail(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, call: Int, ign: [rx.Rx], bad: {Int: Bool}, src: Str):
+  let pi = x.pi
+  let o = ue_func(g, pi, call)
+  let fun = nd(g, pi, call).a
+  var name = ""
+  if o < 0:
+    if nd(g, pi, fun).k == ast.N_FUNCLIT: name = funclit_fmt(g.pk[pi].t, src, fun)
+    else: name = gofmt(g.pk[pi].t, x, fun)
+  else: name = ue_full_name(&g, fs, pi, call, o).replace("(", "").replace(")", "").replace("*", "")
+  if ue_ignored(ign, name): return
+  # isSafeFprintfToBuffer
+  let args = items_of(g, pi, nd(g, pi, call).b)
+  if o >= 0 and args.len > 0 and g.opkg[o] >= 0 and g.pk[g.opkg[o]].path == "fmt" and g.oname[o] == "Fprintf" and recv_info(g, g.opkg[o], g.odecl[o]) == [""]:
+    let at = rtype(&g, fs, pi, args[0], bad)
+    if at > 0 and g.tk[at] == tc.TY_PTR and (is_named(g, g.ta[at], "bytes", "Buffer") or is_named(g, g.ta[at], "strings", "Builder")): return
+  add_node(g.pk[pi].t, &x, "unhandled-error", "Unhandled error in call to function " + name, 1.0, call)
