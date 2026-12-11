@@ -17,10 +17,11 @@ import t2_sloglint
 import t2_usetesting
 import t2_testpackage
 import t2_testable
+import t2_varnamelen
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "testifylint", "thelper", "paralleltest", "perfsprint", "sloglint", "usetesting", "testpackage", "testableexamples"]
+  return ["nonamedreturns", "testifylint", "thelper", "paralleltest", "perfsprint", "sloglint", "usetesting", "testpackage", "testableexamples", "varnamelen"]
 
 fn wanted(c: cfg.Cfg) -> Bool:
   for n in names():
@@ -37,6 +38,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: v
   if cfg.is_enabled(c, "usetesting"): t2_usetesting.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "testpackage"): t2_testpackage.run(g, pi, p, c, &issues)
   if cfg.is_enabled(c, "testableexamples"): t2_testable.run(g, pi, p, &issues)
+  if cfg.is_enabled(c, "varnamelen"): t2_varnamelen.run(&g, fs, pi, p, c, w, &issues)
 
 # The error running the tail2 linters gives with these settings (golangci-lint stops: "Can't run
 # linter goanalysis_metalinter"), "" for none.
@@ -50,6 +52,9 @@ fn run_err(c: cfg.Cfg) -> Str:
   if cfg.is_enabled(c, "testpackage"):
     let e = t2_testpackage.run_err(c)
     if e != "": return e
+  if cfg.is_enabled(c, "varnamelen"):
+    let e = t2_varnamelen.run_err(c)
+    if e != "": return e
   return ""
 
 # The error golangci-lint stops with while it builds its linters, whether or not they are enabled
@@ -59,4 +64,4 @@ fn build_err(c: cfg.Cfg) -> Str:
 
 # Whether a tail2 linter enabled reads go/parser's object resolution (pkg.Pkg.pobj).
 fn needs_resolve(c: cfg.Cfg) -> Bool:
-  return cfg.is_enabled(c, "sloglint")
+  return cfg.is_enabled(c, "sloglint") or cfg.is_enabled(c, "varnamelen")
