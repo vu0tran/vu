@@ -1,0 +1,42 @@
+# What gosec's SSA analyzers share (gosec v2.29.0's analyzers package as golangci-lint 2.14.0 runs
+# it): the package's SSA as gosec builds it (gossa.vu, ctrlflow without facts), SrcFuncs, and the
+# issues they report (gs_core.GI: a position, no end).
+
+import ast
+import tc
+import gossa
+import gs_core
+from gossa import S
+from gs_core import GI, LOW, MEDIUM, HIGH
+
+type Ctx:
+  pi: Int
+  funcs: [Int]          # SrcFuncs: each declared function, then its anonymous functions (preorder)
+  out: [GI] = []
+
+fn new_ctx(g: tc.Prog, s: S) -> Ctx:
+  let pi = s.pi
+  var funcs: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
+      if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
+      let o = gossa.obj(g, pi, gossa.nb(g, pi, d))
+      if o < 0 or not (o in s.fbyobj): continue
+      add_anons(s, s.fbyobj[o], &funcs)
+  return Ctx(pi, funcs)
+
+fn add_anons(s: S, f: Int, var out: [Int]):
+  out.push(f)
+  for a in s.fns[f].anons: add_anons(s, a, &out)
+
+# newIssue at an instruction's or value's position (nothing when it has none: token.NoPos has no file)
+fn report(var c: Ctx, s: S, fnid: Int, pos: Int, rule: Str, msg: Str, sev: Int, conf: Int):
+  if pos < 0: return
+  c.out.push(GI(rule, msg, sev, conf, s.fns[fnid].file, pos, pos))
+
+# the live instructions of a block
+fn instrs(s: S, b: Int) -> [Int]:
+  var out: [Int] = []
+  for x in s.bins[b]:
+    if not s.vdead[x]: out.push(x)
+  return out

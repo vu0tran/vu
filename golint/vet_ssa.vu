@@ -1,0 +1,404 @@
+# govet's analyzers on the SSA (x/tools v0.50.0's passes/nilness and passes/unusedwrite), over the
+# package's SSA as buildssa builds it (gossa.vu). Neither is on by default in golangci-lint 2.14.0.
+
+import ast
+import tc
+import pkg
+import vet
+import gossa
+from gossa import S, V_CONST, V_FUNC, V_GLOBAL, V_FREEVAR, V_BUILTIN, I_ALLOC, I_CALL, I_GO, I_DEFER, I_FIELDADDR, I_INDEXADDR, I_MAPUPDATE, I_RANGE, I_SLICE, I_STORE, I_TYPEASSERT, I_UNOP, I_SEND, I_PANIC, I_SLICE2PTR, I_IF, I_BINOP, I_EXTRACT, I_CHANGEIFACE, I_MAKEIFACE, I_MAKECHAN, I_MAKECLOSURE, I_MAKEMAP, I_MAKESLICE, I_LOOKUP
+from scan import T_MUL, T_ARROW, T_EQL, T_NEQ, T_NOT, T_ADD, T_LSS
+
+# SrcFuncs: each declared function, then its anonymous functions (preorder)
+fn src_funcs(g: tc.Prog, s: S) -> [Int]:
+  let pi = s.pi
+  var funcs: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
+      if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
+      let o = gossa.obj(g, pi, gossa.nb(g, pi, d))
+      if o < 0 or not (o in s.fbyobj): continue
+      add_anons(s, s.fbyobj[o], &funcs)
+  return funcs
+
+fn add_anons(s: S, f: Int, var out: [Int]):
+  out.push(f)
+  for a in s.fns[f].anons: add_anons(s, a, &out)
+
+fn last_instr(s: S, b: Int) -> Int:
+  let ins = s.bins[b]
+  var i = ins.len - 1
+  while i >= 0:
+    if not s.vdead[ins[i]]: return ins[i]
+    i -= 1
+  return -1
+
+fn live(s: S, b: Int) -> [Int]:
+  var out: [Int] = []
+  for x in s.bins[b]:
+    if not s.vdead[x]: out.push(x)
+  return out
+
+fn vrank(name: Str) -> Int:
+  let v = vet.new_v(0)
+  return 1000 + v.ranks.get(name, 99)
+
+# ---- nilness
+
+const NN_NONNIL = -1
+const NN_UNKNOWN = 0
+const NN_NIL = 1
+
+fn nn_str(n: Int) -> Str:
+  if n == NN_NIL: return "nil"
+  if n == NN_NONNIL: return "non-nil"
+  return "unknown"
+
+type Nl:
+  fi: Int
+  file: Int
+  seen: {Int: Bool}
+  out: [pkg.Issue]
+
+# the type set's terms of a type parameter's constraint (none: any type)
+fn has_terms(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 10: return false
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return false
+  if g.tk[u] == tc.TY_TPARAM: return has_terms(&g, fs, g.tb[u], depth + 1)
+  if g.tk[u] != tc.TY_IFACE: return true
+  if g.tb[u] <= 0: return false
+  for e in tc.tlist(g, g.tb[u]):
+    let eu = tc.under(&g, fs, e)
+    if eu > 0 and g.tk[eu] == tc.TY_IFACE:
+      if has_terms(&g, fs, e, depth + 1): return true
+    else: return true
+  return false
+
+fn nillable(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 10: return false
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return false
+  let k = g.tk[u]
+  if k == tc.TY_TPARAM:
+    # (every term nillable; an empty type set: not)
+    let c = g.tb[u]
+    if c <= 0: return false
+    let cu = tc.under(&g, fs, c)
+    if cu <= 0 or g.tk[cu] != tc.TY_IFACE or g.tb[cu] <= 0: return false
+    var any = false
+    for e in tc.tlist(g, g.tb[cu]):
+      let eu = tc.under(&g, fs, e)
+      if eu > 0 and g.tk[eu] == tc.TY_UNION:
+        for x in tc.tlist(g, eu):
+          any = true
+          if not nillable(&g, fs, x, depth + 1): return false
+      elif eu > 0 and g.tk[eu] != tc.TY_IFACE:
+        any = true
+        if not nillable(&g, fs, e, depth + 1): return false
+    return any
+  if k == tc.TY_BASIC: return u == tc.B_UNSAFEPTR
+  return k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_CHAN or k == tc.TY_MAP or k == tc.TY_FUNC or k == tc.TY_IFACE
+
+fn is_nil_const(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  return gossa.const_of(s, v).k == 0 and nillable(&g, fs, s.vt[v], 0)
+
+fn slice2ptr_len(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Int:
+  let e = gossa.elem_of_ptr(&g, fs, s.vt[v])
+  let u = tc.under(&g, fs, e)
+  if u > 0 and g.tk[u] == tc.TY_ARRAY: return g.tb[u]
+  return 0
+
+fn nilness_of(var g: tc.Prog, fs: Fs, s: S, fv: [Int], fn_: [Int], v: Int) -> Int:
+  if v < 0: return NN_UNKNOWN
+  let k = s.vk[v]
+  if k == I_CHANGEIFACE or k == I_SLICE:
+    let u = nilness_of(&g, fs, s, fv, fn_, s.vops[v][0])
+    if u != NN_UNKNOWN: return u
+  elif k == I_MAKEIFACE:
+    let xt = s.vt[s.vops[v][0]]
+    if not gossa.is_tparam(&g, fs, xt): return NN_NONNIL
+    if has_terms(&g, fs, xt, 0): return NN_NONNIL
+  elif k == I_SLICE2PTR:
+    let nn = nilness_of(&g, fs, s, fv, fn_, s.vops[v][0])
+    if slice2ptr_len(&g, fs, s, v) > 0:
+      if nn == NN_NIL: return NN_UNKNOWN
+      return NN_NONNIL
+    if nn != NN_UNKNOWN: return nn
+  if k == I_ALLOC or k == I_FIELDADDR or k == V_FREEVAR or k == V_FUNC or k == V_GLOBAL or k == I_INDEXADDR or k == I_MAKECHAN or k == I_MAKECLOSURE or k == I_MAKEMAP or k == I_MAKESLICE: return NN_NONNIL
+  if k == V_CONST:
+    if is_nil_const(&g, fs, s, v): return NN_NIL
+    return NN_UNKNOWN
+  for i in 0..fv.len:
+    if fv[i] == v: return fn_[i]
+  return NN_UNKNOWN
+
+fn call_descr(s: S, c: Int) -> Str:
+  let f = s.vops[c][0]
+  if f >= 0:
+    let k = s.vk[f]
+    if k == V_BUILTIN: return "built-in function call"
+    if k == I_MAKECLOSURE: return "static function closure call"
+    if k == V_FUNC:
+      if s.fns[s.vi[f]].recv_t != 0: return "static method call"
+      return "static function call"
+  if s.vi[c] >= 0: return "dynamic method call"
+  return "dynamic function call"
+
+fn nl_report(s: S, var nl: Nl, pos: Int, msg: Str):
+  if pos < 0: return
+  nl.out.push(pkg.Issue(nl.file, pos, "govet", "nilness: " + msg, 0))
+
+fn not_nil(var g: tc.Prog, fs: Fs, s: S, var nl: Nl, fv: [Int], fn_: [Int], instr: Int, v: Int, descr: Str):
+  if nilness_of(&g, fs, s, fv, fn_, v) == NN_NIL: nl_report(s, &nl, s.vpos[instr], descr)
+
+fn is_range_index(var g: tc.Prog, s: S, ia: Int) -> Bool:
+  let incr = s.vops[ia][1]
+  if incr < 0 or s.vk[incr] != I_BINOP or s.vi[incr] != T_ADD: return false
+  let b = s.vblk[incr]
+  if b < 0 or s.bcom[b] != "rangeindex.loop": return false
+  let li = last_instr(s, b)
+  if li < 0 or s.vk[li] != I_IF: return false
+  let cond = s.vops[li][0]
+  if cond < 0 or s.vk[cond] != I_BINOP: return false
+  if s.vops[cond][0] != incr or s.vi[cond] != T_LSS: return false
+  let call = s.vops[cond][1]
+  if call < 0 or s.vk[call] != I_CALL or s.vi[call] >= 0: return false
+  let f = s.vops[call][0]
+  if f < 0 or s.vk[f] != V_BUILTIN or s.vs[f] != "len": return false
+  return s.vops[call].len > 1 and s.vops[call][1] == s.vops[ia][0]
+
+fn nl_visit(var g: tc.Prog, fs: Fs, s: S, var nl: Nl, b: Int, fv: [Int], fn_: [Int]):
+  if b in nl.seen: return
+  nl.seen[b] = true
+  let ins = live(s, b)
+  for x in ins:
+    let k = s.vk[x]
+    let ops = s.vops[x]
+    if k == I_CALL or k == I_GO or k == I_DEFER:
+      let f = ops[0]
+      if not (s.vi[x] >= 0 and f >= 0 and gossa.is_tparam(&g, fs, s.vt[f])):
+        not_nil(&g, fs, s, &nl, fv, fn_, x, f, "nil dereference in " + call_descr(s, x))
+    elif k == I_FIELDADDR: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in field selection")
+    elif k == I_INDEXADDR:
+      let ct = core_type(&g, fs, s.vt[ops[0]])
+      if ct > 0 and g.tk[ct] == tc.TY_PTR: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in array index operation")
+      elif ct > 0 and g.tk[ct] == tc.TY_SLICE:
+        if is_range_index(&g, s, x): not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "range of nil slice")
+        else: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "index of nil slice")
+    elif k == I_MAPUPDATE: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in map update")
+    elif k == I_RANGE: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "range over nil map")
+    elif k == I_SLICE:
+      let u = tc.under(&g, fs, s.vt[ops[0]])
+      if u > 0 and g.tk[u] == tc.TY_PTR: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in slice operation")
+    elif k == I_STORE: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in store")
+    elif k == I_TYPEASSERT:
+      if s.vj[x] != 1: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in type assertion")
+    elif k == I_UNOP:
+      if s.vi[x] == T_MUL: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "nil dereference in load")
+      elif s.vi[x] == T_ARROW: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "receive from nil channel")
+    elif k == I_SEND: not_nil(&g, fs, s, &nl, fv, fn_, x, ops[0], "send to nil channel")
+  for x in ins:
+    let k = s.vk[x]
+    if k == I_PANIC:
+      if nilness_of(&g, fs, s, fv, fn_, s.vops[x][0]) == NN_NIL: nl_report(s, &nl, s.vpos[x], "panic with nil value")
+    elif k == I_SLICE2PTR:
+      if nilness_of(&g, fs, s, fv, fn_, s.vops[x][0]) == NN_NIL and slice2ptr_len(&g, fs, s, x) > 0:
+        nl_report(s, &nl, s.vpos[x], "nil slice being cast to an array of len > 0 will always panic")
+  let kids = s.bkids[b]
+  let li = last_instr(s, b)
+  # (a comparison with nil deciding the branch)
+  if li >= 0 and s.vk[li] == I_IF:
+    let cond = s.vops[li][0]
+    if cond >= 0 and s.vk[cond] == I_BINOP and (s.vi[cond] == T_EQL or s.vi[cond] == T_NEQ):
+      var tsucc = s.bsucc[b][0]
+      var fsucc = s.bsucc[b][1]
+      if s.vi[cond] == T_NEQ:
+        tsucc = s.bsucc[b][1]
+        fsucc = s.bsucc[b][0]
+      let x = s.vops[cond][0]
+      let y = s.vops[cond][1]
+      let xnil = nilness_of(&g, fs, s, fv, fn_, x)
+      let ynil = nilness_of(&g, fs, s, fv, fn_, y)
+      if ynil != NN_UNKNOWN and xnil != NN_UNKNOWN and (xnil == NN_NIL or ynil == NN_NIL):
+        var adj = "impossible"
+        if (xnil == ynil) == (s.vi[cond] == T_EQL): adj = "tautological"
+        let op = "==" if s.vi[cond] == T_EQL else "!="
+        nl_report(s, &nl, s.vpos[cond], adj + " condition: " + nn_str(xnil) + " " + op + " " + nn_str(ynil))
+        let skip = fsucc if xnil == ynil else tsucc
+        for d in kids:
+          if d == skip and s.bpred[d].len == 1: continue
+          nl_visit(&g, fs, s, &nl, d, fv, fn_)
+        return
+      if xnil == NN_NIL or ynil == NN_NIL:
+        # (the facts: the other operand, and what its change-interface conversions came from)
+        var nv: [Int] = []
+        var v = y if xnil == NN_NIL else x
+        nv.push(v)
+        while v >= 0 and s.vk[v] == I_CHANGEIFACE:
+          v = s.vops[v][0]
+          nv.push(v)
+        for d in kids:
+          var fv2: [Int] = []
+          var fn2: [Int] = []
+          for i in 0..fv.len:
+            fv2.push(fv[i])
+            fn2.push(fn_[i])
+          if s.bpred[d].len == 1:
+            if d == tsucc:
+              for w in nv:
+                fv2.push(w)
+                fn2.push(NN_NIL)
+            elif d == fsucc:
+              for w in nv:
+                fv2.push(w)
+                fn2.push(NN_NONNIL)
+          nl_visit(&g, fs, s, &nl, d, fv2, fn2)
+        return
+  # (a type assertion's ok being false: its value is nil)
+  if li >= 0 and s.vk[li] == I_IF:
+    var cond = s.vops[li][0]
+    var fsucc = s.bsucc[b][1]
+    if cond >= 0 and s.vk[cond] == I_UNOP and s.vi[cond] == T_NOT:
+      cond = s.vops[cond][0]
+      fsucc = s.bsucc[b][0]
+    if cond >= 0 and s.vk[cond] == I_EXTRACT and s.vi[cond] == 1:
+      let ta = s.vops[cond][0]
+      if ta >= 0 and s.vk[ta] == I_TYPEASSERT and nillable_assert(&g, fs, s.vi[ta]):
+        for r in s.refs[ta]:
+          if s.vdead[r] or s.vk[r] != I_EXTRACT or s.vi[r] != 0 or s.vops[r][0] != ta: continue
+          for d in kids:
+            if s.bpred[d].len == 1 and d == fsucc:
+              var fv2: [Int] = []
+              var fn2: [Int] = []
+              for i in 0..fv.len:
+                fv2.push(fv[i])
+                fn2.push(fn_[i])
+              fv2.push(r)
+              fn2.push(NN_NIL)
+              nl_visit(&g, fs, s, &nl, d, fv2, fn2)
+  for d in kids: nl_visit(&g, fs, s, &nl, d, fv, fn_)
+
+# typeparams.CoreType: an interface's is its terms' single underlying type (none for an interface
+# without terms: the asserted type of "x.(io.Reader)" has no core type)
+fn core_type(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return 0
+  if g.tk[u] == tc.TY_TPARAM: return core_type(&g, fs, g.tb[u])
+  if g.tk[u] != tc.TY_IFACE: return u
+  var terms: [Int] = []
+  iface_terms(&g, fs, u, &terms, 0)
+  if terms.len == 0: return 0
+  let c = tc.under(&g, fs, terms[0])
+  for x in terms:
+    let xu = tc.under(&g, fs, x)
+    if not gossa.identical(&g, fs, xu, c): return 0
+  return c
+
+fn iface_terms(var g: tc.Prog, fs: Fs, u: Int, var out: [Int], depth: Int):
+  if depth > 10 or g.tb[u] <= 0: return
+  for e in tc.tlist(g, g.tb[u]):
+    let eu = tc.under(&g, fs, e)
+    if eu <= 0: continue
+    if g.tk[eu] == tc.TY_IFACE: iface_terms(&g, fs, eu, &out, depth + 1)
+    elif g.tk[eu] == tc.TY_UNION:
+      for x in tc.tlist(g, eu): out.push(x)
+    else: out.push(e)
+
+fn nillable_assert(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let c = core_type(&g, fs, t)
+  if c <= 0: return false
+  let k = g.tk[c]
+  if k == tc.TY_BASIC: return c == tc.B_UNSAFEPTR
+  return k == tc.TY_PTR or k == tc.TY_MAP or k == tc.TY_FUNC or k == tc.TY_CHAN or k == tc.TY_IFACE or k == tc.TY_SLICE
+
+# a //go:cgo_unsafe_args directive in the doc comment of the function or one around it
+fn cgo_unsafe_args(g: tc.Prog, s: S, srcs: [Str], fi0: Int) -> Bool:
+  var fi = fi0
+  while fi >= 0:
+    let n = s.fns[fi].node
+    if n > 0 and g.pk[s.pi].t.k[n] == ast.N_FUNCDECL:
+      let src = srcs[s.fns[fi].file]
+      var i = g.pk[s.pi].t.pos[n]
+      while i > 0 and src[i - 1] != '\n': i -= 1
+      while i > 0:
+        var j = i - 1
+        while j > 0 and src[j - 1] != '\n': j -= 1
+        let line = src[j..i - 1].strip()
+        if not line.startswith("//"): break
+        if line.startswith("//go:cgo_unsafe_args"):
+          let rest = line[20..line.len]
+          if rest == "" or rest[0] == ' ' or rest[0] == '\t': return true
+        i = j
+    fi = s.fns[fi].parent
+  return false
+
+fn nilness(var g: tc.Prog, fs: Fs, s: S, srcs: [Str], var issues: [pkg.Issue]):
+  for f in src_funcs(g, s):
+    if s.fns[f].blocks.len == 0: continue
+    if cgo_unsafe_args(g, s, srcs, f): continue
+    var nl = Nl(f, s.fns[f].file, {}, [])
+    nl_visit(&g, fs, s, &nl, s.fns[f].blocks[0], [], [])
+    for is in nl.out: issues.push(pkg.Issue(is.file, is.pos, "govet", is.msg + "", vrank("nilness")))
+
+# ---- unusedwrite
+
+fn struct_or_array(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = tc.under(&g, fs, t)
+  return u > 0 and (g.tk[u] == tc.TY_STRUCT or g.tk[u] == tc.TY_ARRAY)
+
+fn has_struct_or_array_type(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  if s.vk[v] == I_ALLOC:
+    let t = s.vt[v]
+    if t > 0 and g.tk[t] == tc.TY_PTR: return struct_or_array(&g, fs, g.ta[t])
+    return false
+  return struct_or_array(&g, fs, s.vt[v])
+
+fn is_dead_store(var g: tc.Prog, fs: Fs, s: S, store: Int, obj: Int, addr: Int) -> Bool:
+  if not has_struct_or_array_type(&g, fs, s, obj): return false
+  for r in s.refs[obj]:
+    if r == store or r == addr or s.vdead[r]: continue
+    let k = s.vk[r]
+    if k == I_CALL or k == I_GO or k == I_DEFER: return false
+    if k == I_FIELDADDR:
+      if s.vops[r][0] == obj and s.vk[addr] == I_FIELDADDR and s.vi[addr] == s.vi[r]: return false
+      continue
+    if k == I_INDEXADDR or k == I_LOOKUP:
+      if s.vops[r][0] == obj: return false
+      continue
+    if k == I_STORE:
+      if s.vops[r][1] == obj: return false
+      continue
+    return false
+  return true
+
+fn unusedwrite(var g: tc.Prog, fs: Fs, s: S, var issues: [pkg.Issue]):
+  let pi = s.pi
+  for fi in 0..g.pk[pi].imps.len:
+    for imp in g.pk[pi].imps[fi]:
+      if tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[imp]]]) == "unsafe": return
+  let rank = vrank("unusedwrite")
+  for f in src_funcs(g, s):
+    for b in s.fns[f].blocks:
+      for x in live(s, b):
+        if s.vk[x] != I_STORE: continue
+        let addr = s.vops[x][0]
+        if addr < 0: continue
+        let ak = s.vk[addr]
+        if ak != I_FIELDADDR and ak != I_INDEXADDR: continue
+        let obj = s.vops[addr][0]
+        if obj < 0 or not is_dead_store(&g, fs, s, x, obj, addr): continue
+        if s.vpos[x] < 0: continue
+        if ak == I_FIELDADDR:
+          let et = gossa.elem_of_ptr(&g, fs, s.vt[obj])
+          let st = core_type(&g, fs, et)
+          if st <= 0 or g.tk[st] != tc.TY_STRUCT: continue
+          let fl = tc.tlist(g, st)
+          if s.vi[addr] >= fl.len: continue
+          issues.push(pkg.Issue(s.fns[f].file, s.vpos[x], "govet", "unusedwrite: unused write to field " + g.oname[fl[s.vi[addr]]], rank))
+        else:
+          issues.push(pkg.Issue(s.fns[f].file, s.vpos[x], "govet", "unusedwrite: unused write to array index " + gossa.val_string(&g, fs, s, s.vops[addr][1]), rank))
+
+fn run(var g: tc.Prog, fs: Fs, s: S, srcs: [Str], nil_on: Bool, uw_on: Bool, var issues: [pkg.Issue]):
+  if nil_on: nilness(&g, fs, s, srcs, &issues)
+  if uw_on: unusedwrite(&g, fs, s, &issues)

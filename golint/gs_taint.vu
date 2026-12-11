@@ -1,0 +1,776 @@
+# gosec v2.29.0's taint engine (taint/taint.go, taint/analyzer.go) and the analyzers built on it
+# (G120, G701-G710, analyzers/*.go's Configs), over the package's SSA as gosec builds it (gossa).
+#
+# Its call graph is cha.CallGraph of a program whose only bodies are the package's (golangci-lint's
+# gosec builds SSA for the package alone: imported functions have no blocks, so taint never looks
+# into them). Only the callers of the package's functions matter (isParameterTainted): static
+# calls, interface calls (every method of a package type implementing the interface; a value
+# method reached through its pointer wrapper counts as called directly), and calls of function
+# values (every function of the package with an identical signature). Upstream walks the callers
+# in a map's order, which matters only past 32 callers of one function.
+
+import ast
+import tc
+import gossa
+import sc_g3
+import gs_core
+import gs_ssautil
+from gossa import S, V_CONST, V_PARAM, V_FREEVAR, V_GLOBAL, V_FUNC, V_BUILTIN, I_ALLOC, I_PHI, I_CALL, I_GO, I_DEFER, I_BINOP, I_UNOP, I_CHANGETYPE, I_CONVERT, I_MAKEIFACE, I_MAKECLOSURE, I_MAKEMAP, I_MAKECHAN, I_MAKESLICE, I_SLICE, I_FIELDADDR, I_INDEXADDR, I_LOOKUP, I_TYPEASSERT, I_EXTRACT, I_RETURN, I_STORE, I_CHANGEIFACE
+from gs_core import LOW, MEDIUM, HIGH
+
+const MAX_DEPTH = 50
+
+type Sink:
+  pkg: Str
+  recv: Str
+  method: Str
+  ptr: Bool
+  args: [Int] = []
+  gidx: [Int] = []      # ArgTypeGuards: argument index -> named type path
+  gty: [Str] = []
+
+type TA:
+  srcs: {Str: Bool}     # every source key ("*net/http.Request", "os.Getenv")
+  fsrcs: {Str: Bool}    # function sources
+  sinks: [Sink]
+  sans: {Str: Bool}
+  cache: {Str: Bool} = {}
+
+# the package's CHA call graph: each function's incoming call sites
+type CG:
+  ins: {Int: [Int]}
+
+fn src(var a: TA, pkg: Str, name: Str, ptr: Bool, isf: Bool):
+  var key = pkg + "." + name
+  if ptr: key = "*" + key
+  a.srcs[key] = true
+  if isf: a.fsrcs[key] = true
+
+fn san_key(pkg: Str, recv: Str, method: Str, ptr: Bool) -> Str:
+  if recv == "": return pkg + "." + method
+  var r = pkg + "." + recv
+  if ptr: r = "*" + r
+  return "(" + r + ")." + method
+
+fn san(var a: TA, pkg: Str, method: Str):
+  a.sans[san_key(pkg, "", method, false)] = true
+
+fn fsink(var a: TA, pkg: Str, method: Str, args: [Int]):
+  var sk = Sink(pkg, "", method, false)
+  for x in args: sk.args.push(x)
+  a.sinks.push(sk)
+
+fn msink(var a: TA, pkg: Str, recv: Str, method: Str, ptr: Bool, args: [Int]):
+  var sk = Sink(pkg, recv, method, ptr)
+  for x in args: sk.args.push(x)
+  a.sinks.push(sk)
+
+fn gsink(var a: TA, pkg: Str, recv: Str, method: Str, ptr: Bool, args: [Int], gi: Int, gt: Str):
+  var sk = Sink(pkg, recv, method, ptr)
+  for x in args: sk.args.push(x)
+  sk.gidx.push(gi)
+  sk.gty.push(gt)
+  a.sinks.push(sk)
+
+fn strconv_sans(var a: TA, names: [Str]):
+  for n in names: san(&a, "strconv", n)
+
+fn common_srcs(var a: TA, url: Bool, values: Bool, getenv: Bool):
+  src(&a, "net/http", "Request", true, false)
+  if url: src(&a, "net/url", "URL", true, false)
+  if values: src(&a, "net/url", "Values", false, false)
+  src(&a, "bufio", "Reader", true, false)
+  src(&a, "bufio", "Scanner", true, false)
+  src(&a, "os", "Args", false, true)
+  if getenv: src(&a, "os", "Getenv", false, true)
+
+# the Configs (analyzers/*.go)
+fn config(id: Str) -> TA:
+  var a = TA({}, {}, [], {})
+  let a1: [Int] = [1]
+  let a2: [Int] = [2]
+  let a0: [Int] = [0]
+  let none: [Int] = []
+  if id == "G701":
+    common_srcs(&a, true, true, true)
+    for r in ["DB", "Tx"]:
+      for m in ["Query", "QueryRow", "Exec", "Prepare"]:
+        msink(&a, "database/sql", r, m, true, a1)
+        msink(&a, "database/sql", r, m + "Context", true, a2)
+  elif id == "G702":
+    common_srcs(&a, false, false, true)
+    fsink(&a, "os/exec", "Command", none)
+    fsink(&a, "os/exec", "CommandContext", none)
+    fsink(&a, "os", "StartProcess", none)
+    fsink(&a, "syscall", "Exec", none)
+    fsink(&a, "syscall", "ForkExec", none)
+    fsink(&a, "syscall", "StartProcess", none)
+  elif id == "G703":
+    common_srcs(&a, true, false, true)
+    src(&a, "os", "ReadFile", false, true)
+    for m in ["Open", "OpenFile", "Create", "ReadFile", "WriteFile", "Remove", "RemoveAll", "Rename", "Mkdir", "MkdirAll", "Stat", "Lstat", "Chmod", "Chown"]: fsink(&a, "os", m, none)
+    for m in ["ReadFile", "WriteFile", "ReadDir"]: fsink(&a, "io/ioutil", m, none)
+    fsink(&a, "path/filepath", "Walk", none)
+    fsink(&a, "path/filepath", "WalkDir", none)
+    fsink(&a, "net/http", "ServeFile", a2)
+    fsink(&a, "net/http", "ServeFileFS", [3])
+    san(&a, "path/filepath", "Base")
+    san(&a, "path/filepath", "Rel")
+    san(&a, "path", "Base")
+    strconv_sans(&a, ["Atoi", "ParseInt", "ParseUint", "ParseFloat", "ParseBool"])
+  elif id == "G704":
+    common_srcs(&a, false, false, true)
+    for m in ["Get", "Post", "Head", "PostForm"]: fsink(&a, "net/http", m, a0)
+    fsink(&a, "net/http", "NewRequest", a1)
+    fsink(&a, "net/http", "NewRequestWithContext", a2)
+    for m in ["Do", "Get", "Post", "Head"]: msink(&a, "net/http", "Client", m, true, a1)
+    fsink(&a, "net", "Dial", a1)
+    fsink(&a, "net", "DialTimeout", a1)
+    fsink(&a, "net", "LookupHost", a0)
+    fsink(&a, "net/http/httputil", "NewSingleHostReverseProxy", a0)
+  elif id == "G705":
+    common_srcs(&a, false, true, false)
+    msink(&a, "net/http", "ResponseWriter", "Write", false, none)
+    let ten: [Int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    for m in ["Fprintf", "Fprint", "Fprintln"]: gsink(&a, "fmt", "", m, false, ten, 0, "net/http.ResponseWriter")
+    gsink(&a, "io", "", "WriteString", false, a1, 0, "net/http.ResponseWriter")
+    for m in ["HTML", "HTMLAttr", "JS", "CSS"]: fsink(&a, "html/template", m, none)
+    san(&a, "html", "EscapeString")
+    for m in ["HTMLEscapeString", "JSEscapeString", "URLQueryEscaper"]: san(&a, "html/template", m)
+    san(&a, "net/url", "QueryEscape")
+    san(&a, "net/url", "PathEscape")
+    san(&a, "encoding/json", "Marshal")
+    san(&a, "encoding/json", "MarshalIndent")
+    strconv_sans(&a, ["Atoi", "Itoa", "ParseInt", "ParseUint", "ParseFloat", "FormatInt", "FormatUint", "FormatFloat"])
+  elif id == "G706":
+    common_srcs(&a, true, false, true)
+    for m in ["Print", "Printf", "Println", "Fatal", "Fatalf", "Fatalln", "Panic", "Panicf", "Panicln"]: fsink(&a, "log", m, none)
+    for m in ["Info", "Warn", "Error", "Debug"]: fsink(&a, "log/slog", m, a0)
+    san(&a, "strings", "ReplaceAll")
+    san(&a, "strconv", "Quote")
+    san(&a, "net/url", "QueryEscape")
+    san(&a, "encoding/json", "Marshal")
+    san(&a, "encoding/json", "MarshalIndent")
+    strconv_sans(&a, ["Atoi", "Itoa", "ParseInt", "ParseUint", "ParseFloat", "FormatInt", "FormatFloat"])
+  elif id == "G707":
+    common_srcs(&a, true, true, true)
+    fsink(&a, "net/smtp", "SendMail", [2, 3])
+    msink(&a, "net/smtp", "Client", "Mail", true, a1)
+    msink(&a, "net/smtp", "Client", "Rcpt", true, a1)
+    san(&a, "net/mail", "ParseAddress")
+    san(&a, "net/mail", "ParseAddressList")
+    a.sans[san_key("net/mail", "AddressParser", "Parse", true)] = true
+    a.sans[san_key("net/mail", "AddressParser", "ParseList", true)] = true
+  elif id == "G708":
+    common_srcs(&a, false, true, true)
+    msink(&a, "text/template", "Template", "Parse", true, a1)
+    gsink(&a, "text/template", "Template", "Execute", true, a2, 1, "net/http.ResponseWriter")
+    gsink(&a, "text/template", "Template", "ExecuteTemplate", true, [3], 1, "net/http.ResponseWriter")
+    san(&a, "html", "EscapeString")
+    san(&a, "html/template", "HTMLEscapeString")
+    san(&a, "html/template", "JSEscapeString")
+    san(&a, "net/url", "QueryEscape")
+    san(&a, "net/url", "PathEscape")
+    strconv_sans(&a, ["Atoi", "Itoa", "ParseInt", "ParseUint", "ParseFloat", "FormatInt", "FormatUint", "FormatFloat"])
+  elif id == "G709":
+    common_srcs(&a, false, true, true)
+    fsink(&a, "encoding/gob", "NewDecoder", a0)
+    fsink(&a, "gopkg.in/yaml.v2", "Unmarshal", a0)
+    fsink(&a, "gopkg.in/yaml.v2", "NewDecoder", a0)
+    fsink(&a, "encoding/xml", "NewDecoder", a0)
+    fsink(&a, "encoding/xml", "Unmarshal", a0)
+    san(&a, "io", "LimitReader")
+    strconv_sans(&a, ["Atoi", "Itoa", "ParseInt", "ParseUint", "ParseFloat"])
+  elif id == "G710":
+    src(&a, "net/http", "Request", true, false)
+    src(&a, "net/url", "URL", true, false)
+    src(&a, "net/url", "Values", false, false)
+    fsink(&a, "net/http", "Redirect", a2)
+    san(&a, "net/url", "PathEscape")
+    san(&a, "net/url", "QueryEscape")
+    strconv_sans(&a, ["Atoi", "Itoa", "ParseInt", "ParseUint", "FormatInt", "FormatUint"])
+  elif id == "G120":
+    src(&a, "net/http", "Request", true, false)
+    msink(&a, "net/http", "Request", "ParseMultipartForm", true, a0)
+  return a
+
+# the rule's description (analyzers.Generate's) and severity (its RuleInfo's; CRITICAL is High)
+fn describe(id: Str) -> Str:
+  if id == "G120": return "Unbounded form parsing in HTTP handlers can cause memory exhaustion"
+  if id == "G701": return "SQL injection via taint analysis"
+  if id == "G702": return "Command injection via taint analysis"
+  if id == "G703": return "Path traversal via taint analysis"
+  if id == "G704": return "SSRF via taint analysis"
+  if id == "G705": return "XSS via taint analysis"
+  if id == "G706": return "Log injection via taint analysis"
+  if id == "G707": return "SMTP command/header injection via taint analysis"
+  if id == "G708": return "Server-side template injection via taint analysis"
+  if id == "G709": return "Unsafe deserialization of untrusted data via taint analysis"
+  return "Open redirect via taint analysis"
+
+fn severity(id: Str) -> Int:
+  if id == "G706": return LOW
+  if id == "G705" or id == "G710" or id == "G120": return MEDIUM
+  return HIGH
+
+fn ids() -> [Str]:
+  return ["G120", "G701", "G702", "G703", "G704", "G705", "G706", "G707", "G708", "G709", "G710"]
+
+# ---- types
+
+fn pkg_path(g: tc.Prog, o: Int) -> Str:
+  if o < 0 or g.opkg[o] < 0: return ""
+  return g.pk[g.opkg[o]].path
+
+fn is_named(g: tc.Prog, t: Int) -> Bool:
+  return t > 0 and g.tk[t] == tc.TY_NAMED
+
+fn is_context(g: tc.Prog, t0: Int) -> Bool:
+  var t = t0
+  while t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if not is_named(g, t): return false
+  let o = g.ta[t]
+  return g.oname[o] == "Context" and pkg_path(g, o) == "context"
+
+fn is_source_type(var g: tc.Prog, fs: Fs, a: TA, t: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 20: return false
+  if tc.type_str(&g, fs, t, "") in a.srcs: return true
+  if is_named(g, t):
+    let o = g.ta[t]
+    if g.opkg[o] >= 0:
+      let key = pkg_path(g, o) + "." + g.oname[o]
+      if key in a.srcs or ("*" + key) in a.srcs: return true
+  if g.tk[t] == tc.TY_PTR: return is_source_type(&g, fs, a, g.ta[t], depth + 1)
+  return false
+
+# ---- calls
+
+fn args_of(s: S, c: Int) -> [Int]:
+  var out: [Int] = []
+  let ops = s.vops[c]
+  for i in 1..ops.len: out.push(ops[i])
+  return out
+
+fn has_blocks(s: S, f: Int) -> Bool:
+  return f >= 0 and s.fns[f].blocks.len > 0
+
+fn has_recv(s: S, f: Int) -> Bool:
+  return s.fns[f].recv_t != 0
+
+# a callee's package, receiver type name and pointerness
+fn fn_pkg(g: tc.Prog, s: S, f: Int) -> Str:
+  let o = s.fns[f].obj
+  if o >= 0 and g.opkg[o] >= 0: return pkg_path(g, o)
+  if o < 0: return g.pk[s.pi].path
+  return ""
+
+fn recv_name(g: tc.Prog, s: S, f: Int, var ptr: Bool) -> Str:
+  ptr = false
+  let rt = s.fns[f].recv_t
+  if rt <= 0: return ""
+  if is_named(g, rt): return g.oname[g.ta[rt]] + ""
+  if g.tk[rt] == tc.TY_PTR:
+    ptr = true
+    if is_named(g, g.ta[rt]): return g.oname[g.ta[g.ta[rt]]] + ""
+  return ""
+
+fn callee_key(g: tc.Prog, s: S, f: Int) -> Str:
+  var ptr = false
+  let rn = recv_name(g, s, f, &ptr)
+  return san_key(fn_pkg(g, s, f), rn, s.fns[f].name, ptr)
+
+fn is_sanitizer(g: tc.Prog, s: S, a: TA, c: Int) -> Bool:
+  if a.sans.len == 0: return false
+  let f = gossa.static_callee(s, c)
+  if f < 0: return false
+  return callee_key(g, s, f) in a.sans
+
+fn is_source_call(g: tc.Prog, s: S, a: TA, c: Int) -> Bool:
+  let f = gossa.static_callee(s, c)
+  if f < 0: return false
+  let o = s.fns[f].obj
+  if o >= 0 and g.opkg[o] < 0: return false
+  return (fn_pkg(g, s, f) + "." + s.fns[f].name) in a.fsrcs
+
+# isSinkCall: the sink's index, -1
+fn sink_of(g: tc.Prog, s: S, a: TA, c: Int) -> Int:
+  var pkg = ""
+  var rn = ""
+  var mn = ""
+  var ptr = false
+  if s.vi[c] >= 0:
+    let x = s.vops[c][0]
+    if x >= 0:
+      let rt = s.vt[x]
+      mn = g.oname[s.vi[c]] + ""
+      if is_named(g, rt):
+        rn = g.oname[g.ta[rt]] + ""
+        pkg = pkg_path(g, g.ta[rt])
+      for i in 0..a.sinks.len:
+        let sk = a.sinks[i]
+        if sk.pkg == pkg and sk.recv == rn and sk.method == mn: return i
+  let f = gossa.static_callee(s, c)
+  if f >= 0:
+    let o = s.fns[f].obj
+    pkg = ""
+    if not (o >= 0 and g.opkg[o] < 0): pkg = fn_pkg(g, s, f)
+    mn = s.fns[f].name + ""
+    rn = recv_name(g, s, f, &ptr)
+  for i in 0..a.sinks.len:
+    let sk = a.sinks[i]
+    if sk.pkg != pkg: continue
+    if sk.recv != "":
+      if sk.recv == rn and sk.method == mn and sk.ptr == ptr: return i
+    elif sk.method == mn and rn == "": return i
+  return -1
+
+fn original_type(s: S, v: Int) -> Int:
+  if s.vk[v] == I_CHANGEIFACE: return original_type(s, s.vops[v][0])
+  if s.vk[v] == I_MAKEIFACE: return s.vt[s.vops[v][0]]
+  return s.vt[v]
+
+fn guards_ok(var g: tc.Prog, fs: Fs, s: S, sk: Sink, args: [Int]) -> Bool:
+  for i in 0..sk.gidx.len:
+    let idx = sk.gidx[i]
+    if idx >= args.len: return false
+    let at = original_type(s, args[idx])
+    let path = sk.gty[i]
+    let dot = path.rfind(".")
+    let ppi = g.bypath.get(path[0..dot], -1)
+    if ppi < 0: return false
+    let o = tc.scope_get(&g, fs, ppi, path[dot + 1..path.len])
+    if o < 0 or g.ok[o] != tc.O_TYPE: return false
+    let req = tc.obj_type(&g, fs, o)
+    let ru = tc.under(&g, fs, req)
+    if ru > 0 and g.tk[ru] == tc.TY_IFACE:
+      let pt = tc.ptr_to(&g, at)
+      if not sc_g3.implements(&g, fs, at, ru) and not sc_g3.implements(&g, fs, pt, ru): return false
+    else:
+      let pr = tc.ptr_to(&g, req)
+      if not gossa.identical(&g, fs, at, req) and not gossa.identical(&g, fs, at, pr): return false
+  return true
+
+# ---- the call graph
+
+fn method_id_ok(g: tc.Prog, m: Int, f: Int, s: S) -> Bool:
+  let o = s.fns[f].obj
+  if o < 0 or g.oname[o] != g.oname[m]: return false
+  if sc_g3.exported_name(g.oname[m]): return true
+  return g.opkg[o] == g.opkg[m]
+
+fn build_cg(var g: tc.Prog, fs: Fs, s: S) -> CG:
+  var cg = CG({})
+  # the candidate callees of interface and dynamic calls (functions with bodies)
+  var methods: [Int] = []
+  var funcs: [Int] = []
+  for f in 0..s.fns.len:
+    if not has_blocks(s, f) or f == s.init_fn: continue
+    if has_recv(s, f):
+      if s.fns[f].obj >= 0: methods.push(f)
+    else: funcs.push(f)
+  var memo: {Str: [Int]} = {}
+  for f in 0..s.fns.len:
+    if not has_blocks(s, f): continue
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        let k = s.vk[x]
+        if k != I_CALL and k != I_GO and k != I_DEFER: continue
+        let sc = gossa.static_callee(s, x)
+        if sc >= 0:
+          add_in(&cg, sc, x)
+          continue
+        let fv = s.vops[x][0]
+        if fv < 0: continue
+        if s.vi[x] >= 0:
+          let m = s.vi[x]
+          let it = s.vt[fv]
+          let key = "I{it}:{m}"
+          if not (key in memo):
+            var cs: [Int] = []
+            let iu = tc.under(&g, fs, it)
+            if iu > 0 and g.tk[iu] == tc.TY_IFACE:
+              for mf in methods:
+                if not method_id_ok(g, m, mf, s): continue
+                let rt = s.fns[mf].recv_t
+                if sc_g3.implements(&g, fs, rt, iu): cs.push(mf)
+                elif g.tk[rt] != tc.TY_PTR:
+                  # (a value method, called through its pointer wrapper)
+                  let pt = tc.ptr_to(&g, rt)
+                  if sc_g3.implements(&g, fs, pt, iu): cs.push(mf)
+            memo[key] = cs
+          for cf in memo[key]: add_in(&cg, cf, x)
+        elif s.vk[fv] != V_BUILTIN:
+          let ft = tc.under(&g, fs, s.vt[fv])
+          let key = "F{ft}"
+          if not (key in memo):
+            var cs: [Int] = []
+            for cf in funcs:
+              if s.fns[cf].sig > 0 and gossa.identical(&g, fs, s.fns[cf].sig, ft): cs.push(cf)
+            memo[key] = cs
+          for cf in memo[key]: add_in(&cg, cf, x)
+  return cg
+
+fn add_in(var cg: CG, f: Int, site: Int):
+  if not (f in cg.ins): cg.ins[f] = []
+  cg.ins[f].push(site)
+
+# ---- isTainted
+
+fn tainted(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, v: Int, f: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if v < 0: return false
+  if depth > MAX_DEPTH: return false
+  if v in vis: return false
+  vis[v] = true
+  let k = s.vk[v]
+  if k == V_CONST: return false
+  let ops = s.vops[v]
+  if k == V_PARAM: return param_tainted(&g, fs, s, &a, cg, v, f, &vis, depth + 1)
+  if k == I_CALL:
+    if is_sanitizer(g, s, a, v): return false
+    if is_source_call(g, s, a, v): return true
+    let args = args_of(s, v)
+    let callee = gossa.static_callee(s, v)
+    if s.vi[v] >= 0:
+      if ops[0] >= 0 and tainted(&g, fs, s, &a, cg, ops[0], f, &vis, depth + 1): return true
+      for x in args:
+        if is_context(g, s.vt[x]): continue
+        if tainted(&g, fs, s, &a, cg, x, f, &vis, depth + 1): return true
+    elif callee >= 0 and has_recv(s, callee):
+      if args.len > 0 and tainted(&g, fs, s, &a, cg, args[0], f, &vis, depth + 1): return true
+      if has_blocks(s, callee):
+        if args_flow_to_return(&g, fs, s, &a, cg, v, callee, f, &vis, depth + 1): return true
+      elif args.len > 1:
+        for i in 1..args.len:
+          if is_context(g, s.vt[args[i]]): continue
+          if tainted(&g, fs, s, &a, cg, args[i], f, &vis, depth + 1): return true
+    if callee >= 0 and not has_recv(s, callee):
+      if has_blocks(s, callee):
+        if args_flow_to_return(&g, fs, s, &a, cg, v, callee, f, &vis, depth + 1): return true
+      else:
+        for x in args:
+          if is_context(g, s.vt[x]): continue
+          if tainted(&g, fs, s, &a, cg, x, f, &vis, depth + 1): return true
+    if s.vi[v] < 0 and ops[0] >= 0 and s.vk[ops[0]] == V_BUILTIN:
+      for x in args:
+        if tainted(&g, fs, s, &a, cg, x, f, &vis, depth + 1): return true
+    return false
+  if k == I_FIELDADDR: return field_access(&g, fs, s, &a, cg, v, f, &vis, depth + 1)
+  if k == I_INDEXADDR or k == I_UNOP or k == I_EXTRACT or k == I_TYPEASSERT or k == I_MAKEIFACE or k == I_SLICE or k == I_CONVERT or k == I_CHANGETYPE or k == I_LOOKUP:
+    return tainted(&g, fs, s, &a, cg, ops[0], f, &vis, depth + 1)
+  if k == I_BINOP:
+    return tainted(&g, fs, s, &a, cg, ops[0], f, &vis, depth + 1) or tainted(&g, fs, s, &a, cg, ops[1], f, &vis, depth + 1)
+  if k == I_PHI:
+    for e in ops:
+      if tainted(&g, fs, s, &a, cg, e, f, &vis, depth + 1): return true
+    return false
+  if k == I_ALLOC:
+    for r in s.refs[v]:
+      if s.vdead[r]: continue
+      if s.vk[r] == I_STORE:
+        if tainted(&g, fs, s, &a, cg, s.vops[r][1], f, &vis, depth + 1): return true
+      if s.vk[r] == I_INDEXADDR:
+        for r2 in s.refs[r]:
+          if s.vdead[r2] or s.vk[r2] != I_STORE: continue
+          if tainted(&g, fs, s, &a, cg, s.vops[r2][1], f, &vis, depth + 1): return true
+    return false
+  if k == I_MAKESLICE:
+    for r in s.refs[v]:
+      if s.vdead[r]: continue
+      if s.vk[r] == I_STORE:
+        if tainted(&g, fs, s, &a, cg, s.vops[r][1], f, &vis, depth + 1): return true
+      if s.vk[r] == I_CALL:
+        for x in args_of(s, r):
+          if x == v: continue
+          if tainted(&g, fs, s, &a, cg, x, f, &vis, depth + 1): return true
+    return false
+  if k == V_GLOBAL:
+    let o = s.vi[v]
+    var path = g.pk[s.pi].path
+    if o >= 0 and g.opkg[o] >= 0: path = pkg_path(g, o)
+    return (path + "." + s.vs[v]) in a.srcs
+  if k == V_FREEVAR: return freevar_tainted(&g, fs, s, &a, cg, v, f, &vis, depth + 1)
+  return false
+
+fn param_tainted(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, p: Int, f: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if depth > MAX_DEPTH: return false
+  var idx = -1
+  let ps = s.fns[f].params
+  for i in 0..ps.len:
+    if ps[i] == p:
+      idx = i
+      break
+  let ckey = "{f}:{idx}"
+  if idx >= 0 and ckey in a.cache: return true
+  var ins: [Int] = []
+  if f in cg.ins:
+    for x in cg.ins[f]: ins.push(x)
+  if is_source_type(&g, fs, a, s.vt[p], 0):
+    if ins.len == 0 or external_callers(s, f):
+      if idx >= 0: a.cache[ckey] = true
+      return true
+  if idx < 0: return false
+  # (upstream stops after 32 callers, taken in a map's order: here every caller is looked at, which
+  # is what upstream does when there are 32 or fewer)
+  for site in ins:
+    let cargs = args_of(s, site)
+    if idx < cargs.len:
+      if tainted(&g, fs, s, &a, cg, cargs[idx], s.vfn[site], &vis, depth + 1):
+        a.cache[ckey] = true
+        return true
+  return false
+
+# mayHaveExternalCallers: an exported package-level function
+fn external_callers(s: S, f: Int) -> Bool:
+  if s.fns[f].recv_t != 0 or s.fns[f].parent >= 0: return false
+  let n = s.fns[f].name
+  return n.len > 0 and sc_g3.exported_name(n)
+
+fn freevar_tainted(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, fv: Int, f: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if depth > MAX_DEPTH: return false
+  let parent = s.fns[f].parent
+  if parent < 0: return false
+  for b in s.fns[parent].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if s.vk[x] != I_MAKECLOSURE: continue
+      let fn0 = s.vops[x][0]
+      if fn0 < 0 or s.vk[fn0] != V_FUNC or s.vi[fn0] != f: continue
+      let fvs = s.fns[f].fvs
+      for i in 1..s.vops[x].len:
+        if i - 1 < fvs.len and fvs[i - 1] == fv: return tainted(&g, fs, s, &a, cg, s.vops[x][i], parent, &vis, depth + 1)
+  return false
+
+fn static_with_blocks(s: S, c: Int) -> Int:
+  let cf = gossa.static_callee(s, c)
+  if cf >= 0 and has_blocks(s, cf): return cf
+  return -1
+
+fn field_access(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, fa: Int, f: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if depth > MAX_DEPTH: return false
+  let x = s.vops[fa][0]
+  let fld = s.vi[fa]
+  if x < 0: return false
+  let xk = s.vk[x]
+  if is_source_type(&g, fs, a, s.vt[x], 0):
+    if xk == V_PARAM: return true
+    return tainted(&g, fs, s, &a, cg, x, f, &vis, depth)
+  if xk == I_CALL:
+    let cf = static_with_blocks(s, x)
+    if cf >= 0: return field_via_call(&g, fs, s, &a, cg, x, fld, cf, f, &vis, depth)
+    return tainted(&g, fs, s, &a, cg, x, f, &vis, depth)
+  if xk == I_EXTRACT:
+    let tup = s.vops[x][0]
+    if tup >= 0 and s.vk[tup] == I_CALL:
+      let cf = static_with_blocks(s, tup)
+      if cf >= 0: return field_via_call(&g, fs, s, &a, cg, tup, fld, cf, f, &vis, depth)
+    return tainted(&g, fs, s, &a, cg, x, f, &vis, depth)
+  if xk == I_ALLOC: return field_of_alloc(&g, fs, s, &a, cg, x, fld, f, &vis, depth)
+  if xk == I_UNOP: return field_on_value(&g, fs, s, &a, cg, s.vops[x][0], fld, f, &vis, depth)
+  if xk == I_PHI:
+    for e in s.vops[x]:
+      if field_on_value(&g, fs, s, &a, cg, e, fld, f, &vis, depth + 1): return true
+    return false
+  if xk == I_FIELDADDR: return field_access(&g, fs, s, &a, cg, x, f, &vis, depth)
+  return tainted(&g, fs, s, &a, cg, x, f, &vis, depth)
+
+fn field_on_value(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, v: Int, fld: Int, f: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if v < 0 or depth > MAX_DEPTH: return false
+  let k = s.vk[v]
+  if k == I_CALL:
+    let cf = static_with_blocks(s, v)
+    if cf >= 0: return field_via_call(&g, fs, s, &a, cg, v, fld, cf, f, &vis, depth)
+    return tainted(&g, fs, s, &a, cg, v, f, &vis, depth)
+  if k == I_EXTRACT:
+    let tup = s.vops[v][0]
+    if tup >= 0 and s.vk[tup] == I_CALL:
+      let cf = static_with_blocks(s, tup)
+      if cf >= 0: return field_via_call(&g, fs, s, &a, cg, tup, fld, cf, f, &vis, depth)
+    return tainted(&g, fs, s, &a, cg, v, f, &vis, depth)
+  if k == I_ALLOC: return field_of_alloc(&g, fs, s, &a, cg, v, fld, f, &vis, depth)
+  if k == I_PHI:
+    if v in vis: return false
+    vis[v] = true
+    for e in s.vops[v]:
+      if field_on_value(&g, fs, s, &a, cg, e, fld, f, &vis, depth + 1): return true
+    return false
+  return tainted(&g, fs, s, &a, cg, v, f, &vis, depth)
+
+# the stores to field fld of an allocation (each store whose address is that field's FieldAddr)
+fn field_stores(s: S, alloc: Int, fld: Int) -> [Int]:
+  var out: [Int] = []
+  for r in s.refs[alloc]:
+    if s.vdead[r] or s.vk[r] != I_FIELDADDR or s.vi[r] != fld: continue
+    for r2 in s.refs[r]:
+      if s.vdead[r2] or s.vk[r2] != I_STORE or s.vops[r2][0] != r: continue
+      out.push(r2)
+  return out
+
+fn field_of_alloc(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, alloc: Int, fld: Int, f: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  for st in field_stores(s, alloc, fld):
+    if tainted(&g, fs, s, &a, cg, s.vops[st][1], f, &vis, depth + 1): return true
+  return false
+
+fn returns_of(s: S, f: Int) -> [Int]:
+  var out: [Int] = []
+  for b in s.fns[f].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if s.vk[x] == I_RETURN: out.push(x)
+  return out
+
+fn field_via_call(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, call: Int, fld: Int, callee: Int, cf: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if depth > MAX_DEPTH or callee < 0: return false
+  if call in vis: return false
+  vis[call] = true
+  if not has_blocks(s, callee):
+    for x in args_of(s, call):
+      if tainted(&g, fs, s, &a, cg, x, cf, &vis, depth): return true
+    return false
+  for ret in returns_of(s, callee):
+    for rv in s.vops[ret]:
+      var seen: {Int: Bool} = {}
+      let al = trace_to_alloc(s, rv, &seen)
+      if al < 0: continue
+      if field_of_alloc_in_callee(&g, fs, s, &a, cg, al, fld, callee, call, cf, &vis, depth + 1): return true
+  return false
+
+fn trace_to_alloc(s: S, v: Int, var seen: {Int: Bool}) -> Int:
+  if v < 0 or v in seen: return -1
+  seen[v] = true
+  let k = s.vk[v]
+  if k == I_ALLOC: return v
+  if k == I_PHI:
+    for e in s.vops[v]:
+      let r = trace_to_alloc(s, e, &seen)
+      if r >= 0: return r
+    return -1
+  if k == I_MAKEIFACE or k == I_CHANGETYPE or k == I_CONVERT or k == I_UNOP: return trace_to_alloc(s, s.vops[v][0], &seen)
+  return -1
+
+fn field_of_alloc_in_callee(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, alloc: Int, fld: Int, callee: Int, call: Int, cf: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if depth > MAX_DEPTH: return false
+  if alloc in vis: return false
+  vis[alloc] = true
+  for st in field_stores(s, alloc, fld):
+    if callee_value(&g, fs, s, &a, cg, s.vops[st][1], callee, call, cf, &vis, depth + 1): return true
+  return false
+
+fn callee_value(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, v: Int, callee: Int, call: Int, cf: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if v < 0 or depth > MAX_DEPTH: return false
+  if v in vis: return false
+  vis[v] = true
+  let k = s.vk[v]
+  if k == V_PARAM:
+    let ps = s.fns[callee].params
+    let cargs = args_of(s, call)
+    for i in 0..ps.len:
+      if ps[i] == v and i < cargs.len: return tainted(&g, fs, s, &a, cg, cargs[i], cf, &vis, depth)
+    return false
+  if k == V_CONST: return false
+  if k == I_CALL:
+    if is_sanitizer(g, s, a, v): return false
+    if is_source_call(g, s, a, v): return true
+    for x in args_of(s, v):
+      if callee_value(&g, fs, s, &a, cg, x, callee, call, cf, &vis, depth + 1): return true
+    return false
+  if k == I_EXTRACT or k == I_CONVERT or k == I_CHANGETYPE or k == I_FIELDADDR or k == I_UNOP: return callee_value(&g, fs, s, &a, cg, s.vops[v][0], callee, call, cf, &vis, depth + 1)
+  if k == I_PHI:
+    for e in s.vops[v]:
+      if callee_value(&g, fs, s, &a, cg, e, callee, call, cf, &vis, depth + 1): return true
+    return false
+  if k == I_BINOP:
+    return callee_value(&g, fs, s, &a, cg, s.vops[v][0], callee, call, cf, &vis, depth + 1) or callee_value(&g, fs, s, &a, cg, s.vops[v][1], callee, call, cf, &vis, depth + 1)
+  return tainted(&g, fs, s, &a, cg, v, callee, &vis, depth)
+
+fn args_flow_to_return(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, call: Int, callee: Int, cf: Int, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if depth > MAX_DEPTH: return false
+  let cargs = args_of(s, call)
+  var tps: {Int: Bool} = {}
+  var any = false
+  let ps = s.fns[callee].params
+  for i in 0..cargs.len:
+    if is_context(g, s.vt[cargs[i]]): continue
+    if tainted(&g, fs, s, &a, cg, cargs[i], cf, &vis, depth):
+      any = true
+      if i < ps.len: tps[ps[i]] = true
+  if not any: return false
+  for ret in returns_of(s, callee):
+    for rv in s.vops[ret]:
+      var seen: {Int: Bool} = {}
+      if reach_params(s, rv, tps, &seen, 0): return true
+  return false
+
+fn reach_params(s: S, v: Int, tps: {Int: Bool}, var vis: {Int: Bool}, depth: Int) -> Bool:
+  if v < 0 or depth > 30 or v in vis: return false
+  vis[v] = true
+  let k = s.vk[v]
+  let ops = s.vops[v]
+  if k == V_PARAM: return v in tps
+  if k == I_ALLOC:
+    for r in s.refs[v]:
+      if s.vdead[r]: continue
+      if s.vk[r] == I_STORE and s.vops[r][0] == v:
+        if reach_params(s, s.vops[r][1], tps, &vis, depth + 1): return true
+      if s.vk[r] == I_FIELDADDR:
+        for r2 in s.refs[r]:
+          if s.vdead[r2] or s.vk[r2] != I_STORE or s.vops[r2][0] != r: continue
+          if reach_params(s, s.vops[r2][1], tps, &vis, depth + 1): return true
+    return false
+  if k == I_CALL:
+    for i in 1..ops.len:
+      if reach_params(s, ops[i], tps, &vis, depth + 1): return true
+    if ops[0] >= 0 and reach_params(s, ops[0], tps, &vis, depth + 1): return true
+    return false
+  if k == I_PHI:
+    for e in ops:
+      if reach_params(s, e, tps, &vis, depth + 1): return true
+    return false
+  if k == I_BINOP: return reach_params(s, ops[0], tps, &vis, depth + 1) or reach_params(s, ops[1], tps, &vis, depth + 1)
+  if k == I_UNOP or k == I_CONVERT or k == I_CHANGETYPE or k == I_MAKEIFACE or k == I_TYPEASSERT or k == I_SLICE or k == I_FIELDADDR or k == I_INDEXADDR or k == I_EXTRACT or k == I_LOOKUP: return reach_params(s, ops[0], tps, &vis, depth + 1)
+  return false
+
+# ---- the analyzer
+
+# the arguments of sink call x to check (none, ok false, when its argument type guards fail)
+fn sink_check(var g: tc.Prog, fs: Fs, s: S, a: TA, si: Int, x: Int, var ok: Bool) -> [Int]:
+  let sk = a.sinks[si]
+  let args = args_of(s, x)
+  var check: [Int] = []
+  if sk.gidx.len > 0 and not guards_ok(&g, fs, s, sk, args):
+    ok = false
+    return check
+  if sk.args.len > 0:
+    for i in sk.args:
+      if i < args.len: check.push(args[i])
+  else:
+    for y in args: check.push(y)
+  return check
+
+fn analyze(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, cg: CG, id: Str):
+  if c.funcs.len == 0: return
+  var a = config(id)
+  let desc = describe(id)
+  let sev = severity(id)
+  var funcs: [Int] = []
+  for f in c.funcs: funcs.push(f)
+  for f in funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_CALL: continue
+        let si = sink_of(g, s, a, x)
+        if si < 0: continue
+        var ok = true
+        let check = sink_check(&g, fs, s, a, si, x, &ok)
+        if not ok: continue
+        for y in check:
+          var vis: {Int: Bool} = {}
+          if tainted(&g, fs, s, &a, cg, y, f, &vis, 0):
+            gs_ssautil.report(&c, s, f, s.vpos[x], id, desc, sev, HIGH)
+            break
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx, on: {Str: Bool}):
+  var any = false
+  for id in ids():
+    if id in on: any = true
+  if not any or c.funcs.len == 0: return
+  let cg = build_cg(&g, fs, s)
+  for id in ids():
+    if id in on: analyze(&g, fs, s, &c, cg, id)

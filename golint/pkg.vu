@@ -45,6 +45,23 @@ fn text_fix(start: Int, end: Int, replacement: Str, label: Str) -> Str:
 fn delete_fix(start: Int, end: Int, label: Str) -> Str:
   return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[{{\"Pos\":{start},\"End\":{end},\"NewText\":null}}]}}]"
 
+# One SuggestedFix's JSON object: edits ps[i]..es[i] -> texts[i] ("" prints as null, as an
+# analyzer's edit with no new text does; no edits print TextEdits null)
+fn fix_obj(label: Str, ps: [Int], es: [Int], texts: [Str]) -> Str:
+  var s = "{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":"
+  if ps.len == 0: return s + "null}}"
+  s += "["
+  for i in 0..ps.len:
+    if i > 0: s += ","
+    var text = "\"" + b64encode(texts[i]) + "\""
+    if texts[i] == "": text = "null"
+    s += "{{\"Pos\":{ps[i]},\"End\":{es[i]},\"NewText\":" + text + "}}"
+  return s + "]}}"
+
+# An issue's SuggestedFixes from fix_obj's objects
+fn fixes_json(objs: [Str]) -> Str:
+  return ",\"SuggestedFixes\":[" + ",".join(objs) + "]"
+
 fn new_pkg(dir: Str) -> Pkg:
   return Pkg(dir + "", "", ast.new_ast(), [], [], [], [], [], [], [], [], [], [], [], [], [])
 

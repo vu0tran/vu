@@ -1,0 +1,184 @@
+# gosec v2.29.0's G115 (analyzers/conversion_overflow.go): an integer conversion that can overflow,
+# unless a constant in range or a range check (gs_range.vu) shows it can't.
+
+import tc
+import gossa
+import gs_ssautil
+import gs_range
+import gs_spell
+import ast
+from gossa import S, V_CONST, I_CONVERT, I_IF, I_PHI
+from gs_range import Ra, II, int_info, u_le, u_lt
+from gs_core import HIGH, MEDIUM
+
+fn basic_name(b: Int) -> Str:
+  let names = ["", "bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr"]
+  if b > 0 and b < names.len: return names[b] + ""
+  return ""
+
+fn is_word(b: Int) -> Bool:
+  return b == tc.B_INT or b == tc.B_UINT or b == tc.B_UINTPTR
+
+fn has_overflow(si: II, di: II) -> Bool:
+  return si.min < di.min or u_lt(di.max, si.max)
+
+# the function's blocks in dominator-tree preorder
+fn dom_preorder(s: S, f: Int) -> [Int]:
+  let bs = s.fns[f].blocks
+  var order = [-1] * bs.len
+  for b in bs:
+    let p = s.bpre[b]
+    if p >= 0 and p < order.len: order[p] = b
+  var out: [Int] = []
+  for b in order:
+    if b >= 0: out.push(b)
+  return out
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var ra = Ra()
+  var msgs: {Int: Str} = {}
+  var sp = gs_spell.Sp()
+  var funcs: [Int] = []
+  for f in c.funcs: funcs.push(f)
+  for f in funcs:
+    gs_range.reset(&ra)
+    for b in dom_preorder(s, f):
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_CONVERT: continue
+        let src = s.vops[x][0]
+        let si = int_info(&g, fs, s.vt[src])
+        if not si.ok: continue
+        let di = int_info(&g, fs, s.vt[x])
+        if not di.ok: continue
+        let sb = gs_range.basic_of(&g, fs, s.vt[src])
+        let db = gs_range.basic_of(&g, fs, s.vt[x])
+        if is_word(sb) and is_word(db): continue
+        if not has_overflow(si, di): continue
+        if safe_conversion(&g, fs, s, &ra, x, di): continue
+        if sb == 0 or db == 0: continue
+        let key = sb * 100 + db
+        if not (key in msgs): msgs[key] = "integer overflow conversion " + spelled(&g, fs, s, &sp, x, sb, true) + " -> " + spelled(&g, fs, s, &sp, x, db, false)
+        let msg = msgs[key] + ""
+        gs_ssautil.report(&c, s, f, s.vpos[x], "G115", msg, HIGH, MEDIUM)
+
+fn safe_conversion(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, x: Int, di: II) -> Bool:
+  let src = s.vops[x][0]
+  if s.vk[src] == V_CONST and const_in_range(&g, fs, s, src, di): return true
+  return has_range_check(&g, fs, s, &ra, src, di, s.vblk[x])
+
+# IsConstantInTypeRange
+fn const_in_range(var g: tc.Prog, fs: Fs, s: S, v: Int, di: II) -> Bool:
+  if not gs_range.const_kind_int(&g, fs, s, v): return false
+  var x = 0
+  if di.signed:
+    let c = gossa.const_of(s, v)
+    if c.k == 1 and c.big: return false
+    if not gs_range.get_i64(&g, fs, s, v, &x): return false
+    return x >= di.min and u_le(x, di.max)
+  if not gs_range.get_u64(&g, fs, s, v, &x): return false
+  return u_le(x, di.max)
+
+fn has_range_check(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v: Int, di: II, block: Int) -> Bool:
+  let r = gs_range.resolve(&g, fs, s, &ra, v, block)
+  if gs_range.explicit_in_range(ra, r, di): return true
+  if s.bpred[block].len > 1:
+    var all = true
+    for p in s.bpred[block]:
+      if not safe_from_pred(&g, fs, s, &ra, v, di, p, block):
+        all = false
+        break
+    if all: return true
+  let definitive = ra.mins[r] and ra.maxs[r]
+  if not ra.rc[r] and not definitive: return false
+  return validate(&g, fs, s, &ra, v, r, di)
+
+fn validate(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v: Int, r: Int, di: II) -> Bool:
+  let minv = ra.minv[r]
+  let maxv = ra.maxv[r]
+  let mins = ra.mins[r]
+  let maxs = ra.maxs[r]
+  let unsigned = gs_range.is_uint(&g, fs, s, v)
+  if not unsigned and mins and maxs and minv > maxv: return true
+  if unsigned and mins and maxs and u_lt(maxv, minv): return true
+  let si = int_info(&g, fs, s.vt[v])
+  if not si.ok: return false
+  if di.signed:
+    if unsigned: return maxs and u_le(maxv, di.max)
+    var min_safe = true
+    if si.min < di.min: min_safe = mins and minv >= di.min
+    var max_safe = true
+    if u_lt(di.max, si.max): max_safe = maxs and maxv <= di.max
+    return min_safe and max_safe
+  if unsigned: return maxs and u_le(maxv, di.max)
+  var min_safe = true
+  if si.min < 0:
+    var bound = 0
+    if ra.rc[r] and maxs and maxv > signed_max(di.size): bound = signed_min(di.size)
+    min_safe = mins and minv >= bound
+  var max_safe = true
+  if u_lt(di.max, si.max): max_safe = maxs and u_le(maxv, di.max)
+  return min_safe and max_safe
+
+fn signed_min(size: Int) -> Int:
+  if size >= 64: return gs_range.MIN_I64
+  return 0 - (1 << (size - 1))
+
+fn signed_max(size: Int) -> Int:
+  if size >= 64: return gs_range.MAX_I64
+  return (1 << (size - 1)) - 1
+
+fn safe_from_pred(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v: Int, di: II, pred: Int, target: Int) -> Bool:
+  var ev = v
+  if s.vk[v] == I_PHI and s.vblk[v] == target:
+    let ps = s.bpred[target]
+    for i in 0..ps.len:
+      if ps[i] == pred and i < s.vops[v].len:
+        ev = s.vops[v][i]
+        break
+  let li = gs_range.last_instr(s, pred)
+  if li >= 0 and s.vk[li] == I_IF:
+    let sc = s.bsucc[pred]
+    for i in 0..sc.len:
+      if sc[i] == target:
+        let r = gs_range.if_edge(&g, fs, s, &ra, li, i == 0, ev)
+        if safe_edge(&g, fs, s, ra, ev, di, r): return true
+  if s.bpred[pred].len == 1:
+    let parent = s.bpred[pred][0]
+    let pl = gs_range.last_instr(s, parent)
+    if pl >= 0 and s.vk[pl] == I_IF:
+      let sc = s.bsucc[parent]
+      for i in 0..sc.len:
+        if sc[i] == pred:
+          let r = gs_range.if_edge(&g, fs, s, &ra, pl, i == 0, ev)
+          if safe_edge(&g, fs, s, ra, ev, di, r): return true
+  return false
+
+fn safe_edge(var g: tc.Prog, fs: Fs, s: S, ra: Ra, v: Int, di: II, r: Int) -> Bool:
+  if not ra.rc[r]: return false
+  let unsigned = gs_range.is_uint(&g, fs, s, v)
+  if di.signed:
+    if unsigned: return ra.maxs[r] and u_le(ra.maxv[r], di.max)
+    return ra.mins[r] and ra.minv[r] >= di.min and ra.maxs[r] and ra.maxv[r] <= di.max
+  if unsigned: return ra.maxs[r] and u_le(ra.maxv[r], di.max)
+  return ra.mins[r] and ra.minv[r] >= 0 and ra.maxs[r] and u_le(ra.maxv[r], di.max)
+
+# a conversion's source or destination basic type's name as go/types has it (byte and rune are
+# basic types of their own there)
+fn spelled(var g: tc.Prog, fs: Fs, s: S, var sp: gs_spell.Sp, x: Int, b: Int, src: Bool) -> Str:
+  let plain = basic_name(b)
+  if b != tc.B_UINT8 and b != tc.B_INT32: return plain
+  var n = 0
+  if src:
+    let xv = s.vops[x][0]
+    let cn = s.vnode[x]
+    if s.vk[xv] == V_CONST and cn >= 0:
+      # (a constant has the type its context gave it: the conversion's operand's)
+      let args = g.pk[s.pi].t.b[cn]
+      if args >= 0 and ast.count(g.pk[s.pi].t, args) > 0: n = gs_spell.sp_expr(&g, fs, s.pi, g.pk[s.pi].t.file[cn], ast.item(g.pk[s.pi].t, args, 0), 0)
+    else: n = gs_spell.ssa_sp(&g, fs, s, &sp, xv, 0)
+  else:
+    let te = gs_spell.ssa_te(&g, fs, s, &sp, x, 0)
+    n = gs_spell.sp_type(&g, fs, te)
+  if n == 1 and b == tc.B_UINT8: return "byte"
+  if n == 2 and b == tc.B_INT32: return "rune"
+  return plain

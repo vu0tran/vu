@@ -1,0 +1,682 @@
+# zxcvbn-go v1.0.4's password entropy (zxcvbn.PasswordStrength(s, []string{}).Entropy), which gosec's
+# G101 compares with its thresholds. Its matchers (five frequency lists, l33t substitutions of them,
+# keyboard walks on four layouts, repeats, sequences, dates with and without separators) and the
+# minimum-entropy cover, ported with their quirks: dictionary matches count runes and the rest
+# bytes, date matches end one past their last byte (so one at the end never counts), and the l33t
+# matcher's extra entropy is added to copies (so it adds nothing). math.Log, Log2 and Pow are Go's
+# own algorithms (Go on arm64 may fuse a multiply and an add where this does not: that changes at
+# most the last bit, before the result is rounded to three decimals).
+
+import tc
+import gs_zxdata
+
+type ZM:
+  i: Int = 0
+  j: Int = 0
+  e: Float = 0.0
+
+fn load(var g: tc.Prog):
+  if g.zx_graphs.len > 0: return
+  for l in [gs_zxdata.list_male(), gs_zxdata.list_female(), gs_zxdata.list_surname(), gs_zxdata.list_english(), gs_zxdata.list_passwords()]:
+    var m: {Str: Int} = {}
+    var r = 1
+    for w in l.split("\n"):
+      m[w.lower()] = r
+      r += 1
+    g.zx_words.push(m)
+  for gr in [gs_zxdata.graph_qwerty(), gs_zxdata.graph_dvorak(), gs_zxdata.graph_keypad(), gs_zxdata.graph_mac_keypad(), gs_zxdata.graph_l33t()]:
+    var m: {Str: [Str]} = {}
+    for line in gr.split("\n"):
+      let f = line.split("\t")
+      var rest: [Str] = []
+      for x in f[1..]: rest.push(x + "")
+      m[f[0]] = rest
+    g.zx_graphs.push(m)
+
+# ---- Go's math
+
+fn frexp_m(x: Float) -> Float:
+  var f = x
+  while f >= 1.0: f = f / 2.0
+  while f < 0.5 and f > 0.0: f = f * 2.0
+  return f
+
+fn frexp_e(x: Float) -> Int:
+  var f = x
+  var e = 0
+  while f >= 1.0:
+    f = f / 2.0
+    e += 1
+  while f < 0.5 and f > 0.0:
+    f = f * 2.0
+    e -= 1
+  return e
+
+fn ldexp(x: Float, e: Int) -> Float:
+  var r = x
+  var k = e
+  while k > 0:
+    r = r * 2.0
+    k -= 1
+  while k < 0:
+    r = r / 2.0
+    k += 1
+  return r
+
+fn go_log(x: Float) -> Float:
+  if x == 0.0: return 0.0 - 1.0 / 0.0
+  let ln2hi = 6.93147180369123816490e-01
+  let ln2lo = 1.90821492927058770002e-10
+  let l1 = 6.666666666666735130e-01
+  let l2 = 3.999999999940941908e-01
+  let l3 = 2.857142874366239149e-01
+  let l4 = 2.222219843214978396e-01
+  let l5 = 1.818357216161805012e-01
+  let l6 = 1.531383769920937332e-01
+  let l7 = 1.479819860511658591e-01
+  var f1 = frexp_m(x)
+  var ki = frexp_e(x)
+  if f1 < 0.70710678118654752440084436210484903928483593768847 / 1.0:
+    f1 = f1 * 2.0
+    ki -= 1
+  let f = f1 - 1.0
+  let kf = float(ki)
+  let s = f / (2.0 + f)
+  let s2 = s * s
+  let s4 = s2 * s2
+  let t1 = s2 * (l1 + s4 * (l3 + s4 * (l5 + s4 * l7)))
+  let t2 = s4 * (l2 + s4 * (l4 + s4 * l6))
+  let rr = t1 + t2
+  let hfsq = 0.5 * f * f
+  return kf * ln2hi - ((hfsq - (s * (hfsq + rr) + kf * ln2lo)) - f)
+
+fn log2(x: Float) -> Float:
+  if x == 0.0: return 0.0 - 1.0 / 0.0
+  let fr = frexp_m(x)
+  let ex = frexp_e(x)
+  if fr == 0.5: return float(ex - 1)
+  return go_log(fr) * (1.0 / 0.693147180559945309417232121458176568075500134360255254120680009) + float(ex)
+
+# math.Pow(x, y) for a whole y >= 0
+fn pow(x: Float, y: Int) -> Float:
+  if y == 0 or x == 1.0: return 1.0
+  if y == 1: return x
+  if x == 0.0: return 0.0
+  var a1 = 1.0
+  var ae = 0
+  var x1 = frexp_m(x)
+  var xe = frexp_e(x)
+  var i = y
+  while i != 0:
+    if xe < -4096 or 4096 < xe:
+      ae += xe
+      break
+    if i & 1 == 1:
+      a1 = a1 * x1
+      ae += xe
+    x1 = x1 * x1
+    xe = xe * 2
+    if x1 < 0.5:
+      x1 = x1 + x1
+      xe -= 1
+    i = i >> 1
+  return ldexp(a1, ae)
+
+fn nck(n0: Float, k: Float) -> Float:
+  if k > n0: return 0.0
+  if k == 0.0: return 1.0
+  var n = n0
+  var r = 1.0
+  var d = 1.0
+  while d <= k:
+    r = r * n
+    r = r / d
+    n = n - 1.0
+    d = d + 1.0
+  return r
+
+fn fmin(a: Float, b: Float) -> Float:
+  if a < b: return a
+  return b
+
+fn round3(v: Float) -> Float:
+  let digit = 1000.0 * v
+  let fl = digit.floor()
+  if digit - fl >= 0.5: return digit.ceil() / 1000.0
+  return fl / 1000.0
+
+# ---- characters
+
+fn is_upper_c(c: Int) -> Bool:
+  if c < 128: return c >= 65 and c <= 90
+  return chr(c).is_upper()
+
+fn is_lower_c(c: Int) -> Bool:
+  if c < 128: return c >= 97 and c <= 122
+  return chr(c).is_lower()
+
+fn is_digit_c(c: Int) -> Bool:
+  if c < 128: return c >= 48 and c <= 57
+  return chr(c).is_decimal()
+
+fn cardinality(s: Str) -> Float:
+  var lower = 0.0
+  var upper = 0.0
+  var digits = 0.0
+  var symbols = 0.0
+  for c in runes(s):
+    if is_lower_c(c): lower = 26.0
+    elif is_digit_c(c): digits = 10.0
+    elif is_upper_c(c): upper = 26.0
+    else: symbols = 33.0
+  return lower + upper + digits + symbols
+
+# Go's UTF-8 decoding (for range, []rune): each rune and its byte offset, an invalid byte as U+FFFD
+fn go_runes(s: Str, var offs: [Int]) -> [Int]:
+  var out: [Int] = []
+  let n = s.len
+  var i = 0
+  while i < n:
+    offs.push(i)
+    let b0 = int(s[i])
+    if b0 < 128:
+      out.push(b0)
+      i += 1
+      continue
+    var need = 0
+    var r = 0
+    var lo = 128
+    var hi = 191
+    if b0 >= 194 and b0 <= 223:
+      need = 1
+      r = b0 & 31
+    elif b0 >= 224 and b0 <= 239:
+      need = 2
+      r = b0 & 15
+      if b0 == 224: lo = 160
+      if b0 == 237: hi = 159
+    elif b0 >= 240 and b0 <= 244:
+      need = 3
+      r = b0 & 7
+      if b0 == 240: lo = 144
+      if b0 == 244: hi = 143
+    else:
+      out.push(65533)
+      i += 1
+      continue
+    var ok = i + need < n
+    if ok:
+      for k in 1..need + 1:
+        let b = int(s[i + k])
+        var l2 = 128
+        var h2 = 191
+        if k == 1:
+          l2 = lo
+          h2 = hi
+        if b < l2 or b > h2:
+          ok = false
+          break
+        r = (r << 6) | (b & 63)
+    if not ok:
+      out.push(65533)
+      i += 1
+      continue
+    out.push(r)
+    i += need + 1
+  return out
+
+fn runes(s: Str) -> [Int]:
+  var offs: [Int] = []
+  return go_runes(s, &offs)
+
+fn lower_rune(c: Int) -> Int:
+  if c < 128:
+    if c >= 65 and c <= 90: return c + 32
+    return c
+  let l = chr(c).lower().codes()
+  if l.len == 1: return l[0]
+  return c
+
+# ---- dictionaries
+
+fn extra_upper(cs: [Int]) -> Float:
+  var any_upper = false
+  for c in cs:
+    if is_upper_c(c):
+      any_upper = true
+      break
+  if not any_upper: return 0.0
+  # ^[A-Z][^A-Z]+$ and ^[A-Z]+$ (the third, ^[^A-Z]+[A-Z]$', can't match)
+  let az0 = cs[0] >= 65 and cs[0] <= 90
+  if az0 and cs.len > 1:
+    var rest = true
+    for c in cs[1..]:
+      if c >= 65 and c <= 90:
+        rest = false
+        break
+    if rest: return 1.0
+  var all = true
+  for c in cs:
+    if c < 65 or c > 90:
+      all = false
+      break
+  if all: return 1.0
+  var cu = 0.0
+  var cl = 0.0
+  for c in cs:
+    if is_upper_c(c): cu = cu + 1.0
+    elif is_lower_c(c): cl = cl + 1.0
+  let tot = cl + cu
+  var poss = 0.0
+  var i = 0.0
+  while i <= fmin(cu, cl):
+    poss = poss + nck(tot, i)
+    i = i + 1.0
+  if poss < 1.0: return 1.0
+  return log2(poss)
+
+fn str_of(cs: [Int], a: Int, b: Int) -> Str:
+  var out = ""
+  for x in a..b: out += chr(cs[x])
+  return out
+
+fn dict_matches(g: tc.Prog, pw: Str, var out: [ZM]):
+  let oc = runes(pw)
+  var lc: [Int] = []
+  for c in oc: lc.push(lower_rune(c))
+  let n = lc.len
+  for i in 0..n:
+    var w = ""
+    for j in i..n:
+      w += chr(lc[j])
+      for m in g.zx_words:
+        if w in m:
+          var e = log2(float(m[w]))
+          if j < oc.len:
+            let part = oc[i..j + 1]
+            e = e + extra_upper(part)
+          out.push(ZM(i, j, e))
+
+# ---- l33t
+
+fn l33t_matches(g: tc.Prog, pw: Str, var out: [ZM]):
+  # the relevant subtable: [key, values...] per key with a value in pw
+  var table: [[Str]] = []
+  let lg = g.zx_graphs[4]
+  for key in sorted(lg_keys(lg)):
+    var row: [Str] = [key + ""]
+    for v in lg[key]:
+      if v != "" and pw.find(v) >= 0: row.push(v + "")
+    if row.len > 1: table.push(row)
+  if table.len == 0: return
+  # values under several keys
+  var seen: {Str: Int} = {}
+  var conflicts: [Str] = []
+  for row in table:
+    for v in row[1..]:
+      if v in seen:
+        if not (v in conflicts): conflicts.push(v + "")
+      else: seen[v] = 1
+  var tables: [[[Str]]] = [table]
+  for c in conflicts:
+    var next: [[[Str]]] = []
+    for t in tables:
+      for row in t:
+        if not in_rest(row, c): continue
+        var nt: [[Str]] = []
+        for r2 in t:
+          var nr: [Str] = [r2[0] + ""]
+          for v in r2[1..]:
+            if v != c or r2[0] == row[0]: nr.push(v + "")
+          if nr.len > 1: nt.push(nr)
+        next.push(nt)
+    tables = next
+  var perms: [Str] = []
+  for t in tables:
+    if t.len == 0: continue
+    # every choice of one value per key
+    var idx: [Int] = []
+    for _r in t: idx.push(1)
+    while true:
+      var w = pw + ""
+      for ri in 0..t.len: w = w.replace(t[ri][idx[ri]], t[ri][0])
+      if not (w in perms): perms.push(w)
+      var p = t.len - 1
+      while p >= 0:
+        idx[p] += 1
+        if idx[p] < t[p].len: break
+        idx[p] = 1
+        p -= 1
+      if p < 0: break
+  for w in perms: dict_matches(g, w, &out)
+
+# ---- keyboards
+
+fn avg_degree(m: {Str: [Str]}) -> Float:
+  var s = 0.0
+  var c = 0.0
+  for k in m:
+    for a in m[k]:
+      s = s + float(a.len)
+      c = c + 1.0
+  return s / c
+
+fn spatial_entropy(g: tc.Prog, gi: Int, l: Int, turns: Int, shifted: Int) -> Float:
+  var s = 0.0
+  var d = 0.0
+  if gi <= 1:
+    s = float(g.zx_graphs[0].len)
+    d = avg_degree(g.zx_graphs[0])
+  else:
+    s = float(g.zx_graphs[2].len)
+    d = avg_degree(g.zx_graphs[2])
+  var poss = 0.0
+  let length = float(l)
+  var i = 2.0
+  while i <= length + 1.0:
+    let pt = fmin(float(turns), i - 1.0)
+    var j = 1.0
+    while j <= pt + 1.0:
+      poss = poss + nck(i - 1.0, j - 1.0) * s * pow(d, int(j))
+      j = j + 1.0
+    i = i + 1.0
+  var e = log2(poss)
+  if shifted > 0:
+    let sf = float(shifted)
+    poss = 0.0
+    let u = length - sf
+    var k = 0.0
+    while k < fmin(sf, u) + 1.0:
+      poss = poss + nck(sf + u, k)
+      k = k + 1.0
+    e = e + log2(poss)
+  return e
+
+fn bstr(b: Byte) -> Str:
+  if int(b) < 128: return chr(int(b))
+  return ""
+
+fn spatial_matches(g: tc.Prog, pw: Str, var out: [ZM]):
+  let n = pw.len
+  for gi in 0..4:
+    let gr = g.zx_graphs[gi]
+    var i = 0
+    while i < n - 1:
+      var j = i + 1
+      var last = -99
+      var turns = 0
+      var shifted = 0
+      while true:
+        let pc = bstr(pw[j - 1])
+        var found = false
+        if j < n and pc != "" and pc in gr:
+          let cc = bstr(pw[j])
+          var dir = -1
+          if cc != "":
+            for adj in gr[pc]:
+              dir += 1
+              let at = adj.find(cc)
+              if at >= 0:
+                found = true
+                if at == 1: shifted += 1
+                if last != dir:
+                  turns += 1
+                  last = dir
+                break
+        if found: j += 1
+        else:
+          if j - i > 2: out.push(ZM(i, j - 1, spatial_entropy(g, gi, j - i, turns, shifted)))
+          i = j
+          break
+
+# ---- repeats and sequences
+
+fn fold_eq(a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if a < 128 and b < 128:
+    var x = a
+    var y = b
+    if x >= 65 and x <= 90: x += 32
+    if y >= 65 and y <= 90: y += 32
+    return x == y
+  return chr(a).lower() == chr(b).lower()
+
+fn repeat_entropy(tok: Str) -> Float:
+  return log2(cardinality(tok) * float(tok.len))
+
+fn repeat_matches(pw: Str, var out: [ZM]):
+  var offs: [Int] = []
+  let cs = go_runes(pw, &offs)
+  if cs.len == 0: return
+  var streak = 1
+  var i = 0
+  var prev = cs[0]
+  for ri in 0..cs.len:
+    i = offs[ri]
+    let c = cs[ri]
+    if ri == 0: continue
+    if fold_eq(c, prev): streak += 1
+    elif streak > 2:
+      let ip = i - streak
+      let jp = i - 1
+      out.push(ZM(ip, jp, repeat_entropy(pw[ip..jp + 1])))
+      streak = 1
+    else: streak = 1
+    prev = c
+  if streak > 2:
+    let ip = i - streak + 1
+    out.push(ZM(ip, i, repeat_entropy(pw[ip..i + 1])))
+
+fn seq_index(seq: Str, b: Byte) -> Int:
+  let s = bstr(b)
+  if s == "": return -1
+  return seq.find(s)
+
+fn sequence_matches(pw: Str, var out: [ZM]):
+  let seqs = ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"]
+  let n = pw.len
+  var i = 0
+  while i < n:
+    var j = i + 1
+    var seq = ""
+    var dir = 0
+    for cand in seqs:
+      let a = seq_index(cand, pw[i])
+      var b = -1
+      if j < n: b = seq_index(cand, pw[j])
+      if a > -1 and b > -1:
+        let d = b - a
+        if d == 1 or d == -1:
+          seq = cand
+          dir = d
+          break
+    if seq != "":
+      while true:
+        var pn = 0
+        var cn = 0
+        if j < n:
+          pn = seq_index(seq, pw[j - 1])
+          cn = seq_index(seq, pw[j])
+        if j == n or cn - pn != dir:
+          if j - i > 2:
+            let tok = pw[i..j]
+            var e = 0.0
+            let f = tok[0]
+            if f != 'a' and f != '1':
+              e = log2(float(seq.len))
+              if int(f) >= 65 and int(f) <= 90: e = e + 1.0
+            if dir != 1: e = e + 1.0
+            out.push(ZM(i, j - 1, e + log2(float(tok.len))))
+          break
+        j += 1
+    i = j
+
+# ---- dates
+
+fn is_d(s: Str, p: Int) -> Bool:
+  return p < s.len and s[p] >= '0' and s[p] <= '9'
+
+fn is_sep(s: Str, p: Int) -> Bool:
+  if p >= s.len: return false
+  let c = s[p]
+  return c == ' ' or c == '\t' or c == '\n' or c == '\r' or int(c) == 12 or c == '-' or c == '/' or c == '\\' or c == '_' or c == '.'
+
+# (19\d{2}|200\d|201\d|\d{2}) at p: its length, or 0
+fn year_at(s: Str, p: Int) -> Int:
+  if p + 3 < s.len and s[p] == '1' and s[p + 1] == '9' and is_d(s, p + 2) and is_d(s, p + 3): return 4
+  if p + 3 < s.len and s[p] == '2' and s[p + 1] == '0' and s[p + 2] == '0' and is_d(s, p + 3): return 4
+  if p + 3 < s.len and s[p] == '2' and s[p + 1] == '0' and s[p + 2] == '1' and is_d(s, p + 3): return 4
+  if is_d(s, p) and is_d(s, p + 1): return 2
+  return 0
+
+# \d{1,2} at p, trying length a: true when it fits
+fn digits_at(s: Str, p: Int, a: Int) -> Bool:
+  for x in p..p + a:
+    if not is_d(s, x): return false
+  return true
+
+# a match of the year-suffix pattern at p: [end, g2 end, g4 start, g4 end, sep2 pos] or []
+fn suffix_at(s: Str, p: Int) -> [Int]:
+  for a in [2, 1]:
+    if not digits_at(s, p, a) or not is_sep(s, p + a): continue
+    let q = p + a + 1
+    for b in [2, 1]:
+      if not digits_at(s, q, b) or not is_sep(s, q + b): continue
+      let y = year_at(s, q + b + 1)
+      if y > 0: return [q + b + 1 + y, p + a, q, q + b, q + b]
+  return []
+
+fn prefix_at(s: Str, p: Int) -> [Int]:
+  # (19\d{2}|200\d|201\d|\d{2}) tries its alternatives in order, each with the rest
+  var ys: [Int] = []
+  if p + 3 < s.len and s[p] == '1' and s[p + 1] == '9' and is_d(s, p + 2) and is_d(s, p + 3): ys.push(4)
+  if p + 3 < s.len and s[p] == '2' and s[p + 1] == '0' and s[p + 2] == '0' and is_d(s, p + 3): ys.push(4)
+  if p + 3 < s.len and s[p] == '2' and s[p + 1] == '0' and s[p + 2] == '1' and is_d(s, p + 3): ys.push(4)
+  if is_d(s, p) and is_d(s, p + 1): ys.push(2)
+  for y in ys:
+    let q = p + y
+    if not is_sep(s, q): continue
+    for a in [2, 1]:
+      if not digits_at(s, q + 1, a) or not is_sep(s, q + 1 + a): continue
+      let r = q + 1 + a + 1
+      for b in [2, 1]:
+        if digits_at(s, r, b): return [r + b, p + y, q + 1, q + 1 + a, q + 1 + a]
+  return []
+
+fn date_entropy(year: Int, sep: Bool) -> Float:
+  var e = 0.0
+  if year < 100: e = log2(31.0 * 12.0 * 100.0)
+  else: e = log2(31.0 * 12.0 * 119.0)
+  if sep: e = e + 2.0
+  return e
+
+fn atoi(s: Str) -> Int:
+  var v = 0
+  for x in 0..s.len: v = v * 10 + int(s[x]) - 48
+  return v
+
+# checkDate's verdict
+fn check_date(d0: Int, m0: Int, year: Int) -> Bool:
+  var day = d0
+  var month = m0
+  if 12 <= month and month <= 31 and day <= 12:
+    let t = day
+    day = month
+    month = t
+  if day > 31 or month > 12: return false
+  return (1900 <= year and year <= 2025) or (0 <= year and year <= 99)
+
+fn date_sep_matches(pw: Str, var out: [ZM]):
+  for pass in 0..2:
+    var p = 0
+    while p < pw.len:
+      var m: [Int] = []
+      if pass == 0: m = suffix_at(pw, p)
+      else: m = prefix_at(pw, p)
+      if m.len == 0:
+        p += 1
+        continue
+      let v = pw[p..m[0]]
+      let i = pw.find(v)
+      let j = i + v.len
+      var day = 0
+      var month = 0
+      var year = 0
+      if pass == 0:
+        month = atoi(pw[p..m[1]])
+        day = atoi(pw[m[2]..m[3]])
+        year = atoi(pw[m[4] + 1..m[0]])
+      else:
+        year = atoi(pw[p..m[1]])
+        day = atoi(pw[m[2]..m[3]])
+        month = atoi(pw[m[4] + 1..m[0]])
+      if check_date(day, month, year): out.push(ZM(i, j, date_entropy(year, true)))
+      p = m[0]
+
+fn date_nosep_matches(pw: Str, var out: [ZM]):
+  let n = pw.len
+  var p = 0
+  while p < n:
+    if not is_d(pw, p):
+      p += 1
+      continue
+    var e = p
+    while e < n and is_d(pw, e) and e - p < 8: e += 1
+    if e - p < 4:
+      p = e
+      continue
+    let v = pw[p..e]
+    p = e
+    let i = pw.find(v)
+    let j = i + v.len
+    var cands: [[Str]] = []
+    if v.len == 6: cands.push([v[2..4], v[4..6], v[0..2]])
+    if v.len == 8:
+      cands.push([v[4..6], v[6..8], v[0..4]])
+      cands.push([v[0..2], v[2..4], v[4..8]])
+    for c in cands:
+      let y = atoi(c[2])
+      if check_date(atoi(c[0]), atoi(c[1]), y): out.push(ZM(i, j, date_entropy(y, false)))
+
+# ---- the cover
+
+fn entropy(var g: tc.Prog, pw: Str) -> Float:
+  if pw in g.zx_ent: return g.zx_ent[pw]
+  load(&g)
+  var ms: [ZM] = []
+  dict_matches(g, pw, &ms)
+  spatial_matches(g, pw, &ms)
+  repeat_matches(pw, &ms)
+  sequence_matches(pw, &ms)
+  l33t_matches(g, pw, &ms)
+  date_sep_matches(pw, &ms)
+  date_nosep_matches(pw, &ms)
+  let n = pw.len
+  var res = 0.0
+  if n > 0:
+    let lc = log2(cardinality(pw))
+    var up: [Float] = []
+    for _x in 0..n: up.push(0.0)
+    for k in 0..n:
+      var prev = 0.0
+      if k > 0: prev = up[k - 1]
+      up[k] = prev + lc
+      for m in ms:
+        if m.j != k: continue
+        var u = 0.0
+        if m.i - 1 >= 0 and m.i - 1 < n: u = up[m.i - 1]
+        let cand = u + m.e
+        if cand < up[k]: up[k] = cand
+    res = round3(up[n - 1])
+  g.zx_ent[pw] = res
+  return res
+
+fn lg_keys(m: {Str: [Str]}) -> [Str]:
+  var out: [Str] = []
+  for k in m: out.push(k + "")
+  return out
+
+fn in_rest(row: [Str], v: Str) -> Bool:
+  for i in 1..row.len:
+    if row[i] == v: return true
+  return false

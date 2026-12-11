@@ -34,6 +34,10 @@ import sc_g5
 import sc_g7
 import vet_g6
 import tail2
+import vet_ns
+import gossa
+import unparam
+import bodyclose
 import cfg
 import proc
 import printers
@@ -44,6 +48,8 @@ import rx
 import upstream
 import gofmt
 import goimports
+import gosec
+import vet_ssa
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -63,6 +69,7 @@ type Res:
   issues: [proc.Iss]
   cnt: proc.Counts
   errs: [Str]
+  warns: [Str] = []   # warnings the linters logged as they ran (golangci-lint's linters_context)
 
 # staticcheck's enabled checks, from linters.settings.staticcheck.checks (golangci-lint's defaults
 # when unset).
@@ -106,11 +113,28 @@ fn sc_dotw(c: cfg.Cfg) -> [Str]:
   return ["simd/archsimd", "github.com/mmcloughlin/avo/build", "github.com/mmcloughlin/avo/operand", "github.com/mmcloughlin/avo/reg"]
 
 fn vet_default(name: Str) -> Bool:
-  return name in ["appends", "asmdecl", "assign", "atomic", "bools", "buildtag", "cgocall", "composites", "copylocks", "defers", "directive", "errorsas", "framepointer", "httpresponse", "ifaceassert", "loopclosure", "lostcancel", "nilfunc", "printf", "shift", "sigchanyzer", "slog", "stdmethods", "stdversion", "stringintconv", "structtag", "testinggoroutine", "tests", "timeformat", "unmarshal", "unreachable", "unsafeptr", "unusedresult", "hostport", "waitgroup"]
+  return name in ["appends", "asmdecl", "assign", "atomic", "bools", "buildtag", "cgocall", "composites", "copylocks", "defers", "directive", "errorsas", "framepointer", "httpresponse", "ifaceassert", "inline", "loopclosure", "lostcancel", "nilfunc", "printf", "shift", "sigchanyzer", "slog", "stdmethods", "stdversion", "stringintconv", "structtag", "testinggoroutine", "tests", "timeformat", "unmarshal", "unreachable", "unsafeptr", "unusedresult", "hostport", "waitgroup"]
 
 # golangci-lint's govet analyzers that vgolint doesn't have (none is on by default)
 fn vet_missing() -> [Str]:
-  return ["atomicalign", "deepequalerrors", "fieldalignment", "findcall", "httpmux", "inline", "nilness", "reflectvaluecompare", "shadow", "sortslice", "unusedwrite"]
+  return []
+
+# the non-default analyzers vgolint runs only when they're on, and their settings (govet's
+# settings.ANALYZER.FLAG, as golangci-lint passes them to the analyzer's flags)
+fn vet_extra(c: cfg.Cfg, gover: Int, var on: {Str: Bool}, var settings: {Str: {Str: Str}}):
+  for a in ["atomicalign", "deepequalerrors", "fieldalignment", "findcall", "httpmux", "inline", "nilness", "reflectvaluecompare", "shadow", "sortslice", "unusedwrite"]:
+    if vet_enabled(c, a, gover): on[a] = true
+  let s = cfg.lsettings(c, "govet")
+  let st = doc.get(c.d, s, "settings")
+  if not doc.is_set(c.d, st): return
+  for a in ["shadow", "findcall", "inline"]:
+    let an = doc.get(c.d, st, a)
+    if not doc.is_set(c.d, an): continue
+    var m: {Str: Str} = {}
+    for f in ["strict", "name", "allow_binding_decl"]:
+      let fv = doc.get(c.d, an, f)
+      if doc.is_set(c.d, fv): m[f] = doc.str_of(c.d, fv, "")
+    settings[a] = m
 
 fn vet_enabled(c: cfg.Cfg, name: Str, gover: Int) -> Bool:
   if name == "loopclosure" and gover >= 22: return false
@@ -164,8 +188,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     for f in 0..p.gen.len: p.gen[f] = false
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
-  # (revive's rules read go/parser's object resolution, which ineffassign computes when it runs)
-  if cfg.is_enabled(c, "revive") and p.pobj.len == 0:
+  # (revive's rules and govet's sigchanyzer and testinggoroutine read go/parser's object resolution,
+  # which ineffassign computes when it runs)
+  if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet")) and p.pobj.len == 0:
     var r = resolve.new_res(p.t.k.len)
     for fi in 0..p.roots.len: resolve.resolve_file(p.t, &r, p.roots[fi])
     for x in r.obj: p.pobj.push(x)
@@ -180,6 +205,8 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false))
   if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues)
   if cfg.is_enabled(c, "revive"): revive.run(&g, fs, pi, p, c, &issues)
+  var gw: [Str] = []
+  if cfg.is_enabled(c, "gosec"): gosec.run(&g, fs, pi, p, c, gover, &issues, &gw)
   if cfg.is_enabled(c, "gocritic"): gocritic.run(&g, fs, pi, p, c, gover, &issues)
   let want_vet = cfg.is_enabled(c, "govet")
   let want_sc = cfg.is_enabled(c, "staticcheck")
@@ -198,6 +225,13 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     if want_vet:
       vet.run(&g, fs, pi, p, &issues, gover, &w)
       vet_g6.run(&g, fs, pi, p, &issues, gover, w.nodes, ip)
+      var von: {Str: Bool} = {}
+      var vset: {Str: {Str: Str}} = {}
+      vet_extra(c, gover, &von, &vset)
+      if von.len > 0:
+        var vv = vet.new_v(pi)
+        vet_ns.run(&g, fs, &vv, p, w.nodes, w.parent, von, vset, "")
+        for is in vv.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
     if want_sc:
       sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c))
       sc_g1.run(&g, fs, pi, p, &issues, gover, &w)
@@ -206,6 +240,21 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
       sc_g4.run(&g, fs, pi, p, &issues, gover, &w)
       sc_g5.run(&g, fs, pi, p, &issues, gover, w.nodes)
       sc_g7.run(&g, fs, pi, p, &issues, gover, w.nodes, sc_inits(c))
+  # (the SSA, for unparam, and for bodyclose in a package importing net/http)
+  let want_up = cfg.is_enabled(c, "unparam")
+  let ssa_dump = g.env.get("VGOLINT_SSA_DUMP", "") != ""
+  let want_nil = want_vet and vet_enabled(c, "nilness", gover)
+  let want_uw = want_vet and vet_enabled(c, "unusedwrite", gover)
+  if want_up or want_nil or want_uw or (cfg.is_enabled(c, "bodyclose") and bodyclose.wanted(g, pi)):
+    var ss = gossa.build_pkg(&g, fs, pi, gover, g.env.get("VGOLINT_SSA_DUMP", "") != "nonr", p.srcs, want_up or ssa_dump, not ssa_dump)
+    if ssa_dump: eprint(gossa.dump(&g, fs, ss))
+    if want_nil or want_uw: vet_ssa.run(&g, fs, ss, p.srcs, want_nil, want_uw, &issues)
+    if cfg.is_enabled(c, "bodyclose"):
+      let bs = cfg.lsettings(c, "bodyclose")
+      bodyclose.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, bs, "check-consumption"), false), &issues)
+    if cfg.is_enabled(c, "unparam"):
+      let us = cfg.lsettings(c, "unparam")
+      unparam.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, us, "check-exported"), false), &kw, &issues)
   if any_lints(c):
     # (the same walk when no file is generated: vet and staticcheck give its lists back as they were)
     if have_w and no_gen: lints.run(&g, fs, pi, p, c, &dict, w.nodes, &issues)
@@ -247,7 +296,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     rs = proc.compile_all(c, rs.cache.share())
     rs_ready = true
   let res = proc.process_pkg(c, &rs, p, kept, &cnt, diff, ch)
-  return Res(0, res, cnt, [])
+  var r = Res(0, res, cnt, [])
+  swap(&r.warns, &gw)
+  return r
 
 fn fmt_debug(fs: Fs, argv: [Str]):
   var simplify = false
@@ -361,6 +412,23 @@ fn gq(s: Str) -> Str:
     else: out += s[i..i + 1]
   return out + "\""
 
+# A parse error "OFFSET: msg" of src as go/scanner prints it ("LINE:COL: msg")
+fn parse_err_lc(src: Str, err: Str) -> Str:
+  let c = err.find(": ")
+  if c <= 0: return err + ""
+  var off = 0
+  for i in 0..c:
+    let d = err[i]
+    if d < '0' or d > '9': return err + ""
+    off = off * 10 + int(d) - 48
+  var line = 1
+  var ls = 0
+  for i in 0..off:
+    if i < src.len and src[i] == '\n':
+      line += 1
+      ls = i + 1
+  return "{line}:{off - ls + 1}" + err[c..err.len]
+
 fn fix_warning(msg: Str):
   let q = gq("[runner] " + msg)
   eprint("level=warning msg=" + q)
@@ -464,16 +532,24 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
           if e.end > src.len: fail path + ": invalid suggested range"
         text = apply_edits(src, all)
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
+    # (MetaFormatter.Format: a formatter that fails is skipped with a warning, its input kept)
+    let ap = cfg.abs_path(c.cwd, path)
     var err = ""
     if fmask == 0:
-      text = gofmt.format(text, false, [], &err)
-      if err != "": fail path + ": " + err
+      let out = gofmt.format(text, false, [], &err)
+      if err != "": fix_warning("(fmt) formatting file " + ap + ": " + parse_err_lc(text, err))
+      else: text = out
     if (fmask & 1) != 0:
-      text = gofmt.format(text, simplify, rules, &err)
-      if err != "": fail path + ": " + err
+      err = ""
+      let out = gofmt.format(text, simplify, rules, &err)
+      if err.startswith("parsing pattern") or err.startswith("parsing replacement"): fail path + ": " + err
+      if err != "": fix_warning("(gofmt) formatting file " + ap + ": " + ap + ":" + parse_err_lc(text, err))
+      else: text = out
     if (fmask & 2) != 0:
-      text = goimports.process(text, local, names, &err)
-      if err != "": fail path + ": " + err
+      err = ""
+      let out = goimports.process(text, local, names, &err)
+      if err != "": fix_warning("(goimports) formatting file " + ap + ": " + ap + ":" + parse_err_lc(text, err))
+      else: text = out
     if text != src: replacements[path] = text
   # every file's new text made before any file is replaced
   for path, text in replacements:
@@ -585,7 +661,7 @@ fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own dsrc: Memo
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
-  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
+  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "VGOLINT_SSA_DUMP"]: g.env[ev] = os.env(ev)
   g.msrc = msrc
   g.dsrc = dsrc
   g.dast = dast
@@ -683,7 +759,7 @@ fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: 
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
-  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
+  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "VGOLINT_SSA_DUMP"]: g.env[ev] = os.env(ev)
   g.mfile = mf.share()
   g.dsrc = dsrc
   g.dast = dast
@@ -763,7 +839,7 @@ fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: 
 # loader shares, and linting them; the results are then put in golist_order's order, from the
 # imports the workers report. (Run_lint reads every file and orders the packages first otherwise:
 # the cache keys need the sources.)
-fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs0: [load.Dir], modpath: Str, goroot: Str, modcache: Str, own ch: proc.Changed, diff: Bool, tm: Bool, t0: Float, mf: Memo[Str, tc.Src], dsrc: Memo[Str, tc.DepPkg], dast: Memo[Str, tc.DepFile], rxc: Memo[Str, rx.Rx], keep: Chan[tc.Prog], facts: SharedMap[Str, Int], pfacts: Memo[Str, {Str: Int}], var results: [[proc.Iss]], var perrs: [Str], var tot: proc.Counts) throws:
+fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs0: [load.Dir], modpath: Str, goroot: Str, modcache: Str, own ch: proc.Changed, diff: Bool, tm: Bool, t0: Float, mf: Memo[Str, tc.Src], dsrc: Memo[Str, tc.DepPkg], dast: Memo[Str, tc.DepFile], rxc: Memo[Str, rx.Rx], keep: Chan[tc.Prog], facts: SharedMap[Str, Int], pfacts: Memo[Str, {Str: Int}], var results: [[proc.Iss]], var perrs: [Str], var tot: proc.Counts, var lwarn: [Str]) throws:
   let c = shc.value
   # (folders in path order, handed out in regions of about the same number of files, the two
   # biggest of each first: see run_lint)
@@ -849,6 +925,7 @@ fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs
       res.push(r)
   for k in golist_perm(specs, deps):
     for e in res[k].errs: perrs.push(e + "")
+    for w in res[k].warns: lwarn.push(w + "")
     add_counts(&tot, res[k].cnt)
     var iss: [proc.Iss] = []
     swap(&iss, &res[k].issues)
@@ -1613,12 +1690,15 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
       exit(3)
     gskip = gocritic.skipped(c)
-  if strict and skipped.len + vskip.len + rskip.len + gskip.len > 0:
+  var sskip: [Str] = []
+  if cfg.is_enabled(c, "gosec"): sskip = gosec.missing(c)
+  if strict and skipped.len + vskip.len + rskip.len + gskip.len + sskip.len > 0:
     var all: [Str] = []
     for n in skipped: all.push(n + "")
     for n in vskip: all.push("govet " + n)
     for n in rskip: all.push("revive " + n)
     for n in gskip: all.push("gocritic " + n)
+    for n in sskip: all.push("gosec " + n)
     eprint("level=error msg=\"[vgolint] VGOLINT_REQUIRE_ALL: not implemented: " + ", ".join(all) + "\"")
     exit(3)
   if not quiet:
@@ -1626,6 +1706,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if vskip.len > 0: eprint("level=warning msg=\"[vgolint] govet analyzers not implemented yet, skipped: " + ", ".join(vskip) + "\"")
     if rskip.len > 0: eprint("level=warning msg=\"[vgolint] revive rules not implemented yet, skipped: " + ", ".join(rskip) + "\"")
     if gskip.len > 0: eprint("level=warning msg=\"[vgolint] gocritic checks not implemented yet, skipped: " + ", ".join(gskip) + "\"")
+    if sskip.len > 0: eprint("level=warning msg=\"[vgolint] gosec analyzers not implemented yet, skipped: " + ", ".join(sskip) + "\"")
   var package_args: [Str] = []
   if c.tests: package_args.push("-test")
   if c.build_tags.len > 0: package_args.push("-tags=" + ",".join(c.build_tags))
@@ -1927,6 +2008,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     hash_feed(&h, exe)
   var all: [proc.Iss] = []
   var warnings: [Str] = []     # tag, text pairs
+  var lwarn: [Str] = []        # the linters' own, as they ran
   var perrs: [Str] = []
   for e in pre_errs: perrs.push(e + "")
   var results: [[proc.Iss]] = []
@@ -1946,7 +2028,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if stream and strict:
     let tci = require_compiled(fs, c, compiled)?
     if tci.len > 0: report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), pre_errs, [], false, pkargs, tm, t0)?
-  if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot)?
+  if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot, &lwarn)?
   else:
     var specs: [Spec] = []
     var srcs: {Str: Str} = {}
@@ -2152,6 +2234,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         var r = rc.recv()?
         let si = pending[r.idx]
         for e in r.errs: perrs.push(e + "")
+        for w in r.warns: lwarn.push(w + "")
         if use_cache and r.errs.len == 0:
           var lines: [Str] = [counts_line(r.cnt)]
           for is in r.issues: lines.push(proc.to_record(is))
@@ -2167,6 +2250,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if tm: eprint("T issues gathered: {os.clock() - t0}")
   if true:
     let cc = c
+    for w in lwarn:
+      warnings.push("linters_context")
+      warnings.push(w + "")
     # warnings, as the processors' Finish methods log them
     if cc.warn_unused:
       for q in 0..cc.paths.len:
