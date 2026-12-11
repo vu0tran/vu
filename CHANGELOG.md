@@ -16889,6 +16889,17 @@ Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
 - The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
 - Not measured on a large real repository.
 
+## LeakSanitizer at a panic: moved values kept in globals too (branch vu-lsan-keep)
+
+targeted/4652 (a panic in a function a Str had just moved into) failed again on ubuntu-24.04 CI, in
+two PRs that don't touch the compiler, with the leak of that Str reported. The copies of the last
+moved values that ASan builds keep for LeakSanitizer (92f5936b) are thread-locals; a second copy now
+goes into a ring of 64 in plain globals, which LeakSanitizer always scans. Not reproduced here
+(LeakSanitizer doesn't run on macOS): the explanation (its static-TLS scan missing the thread-locals
+on some runs) is a guess that fits the failures (only on Linux x86-64, only some runs). Checked:
+run_quick on 76 panic and leak tests, try.sh on 4652 (ASan clean, same output); CI on Linux is the
+real check.
+
 ## vgolint: gocritic (branch vgl-gocritic)
 
 gocritic as golangci-lint 2.14.0 runs it (go-critic v0.15.0), the fourth most enabled linter vgolint
