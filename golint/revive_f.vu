@@ -1,28 +1,1273 @@
-# revive rules, group f (mgechev/revive v1.17.0's rule/*.go)
+# revive rules, group f (mgechev/revive v1.17.0's rule/*.go): control flow and statements
 # Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
 # rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
 # Configure: the error golangci-lint's setup reports for bad arguments.
+#
+# The walks follow ast.Walk's order and pruning over vgolint's flat tree (resolve.kid gives a node's
+# children in ast.Walk's order). go/ast has a BlockStmt where vgolint has none (a switch's or
+# select's body: the list of clauses, whose list node spans the braces).
+#
+# astutils.GoFmt (go/printer with an empty FileSet: no comments, no line breaks from positions) is
+# compared here by structure (skey): two nodes print the same when their trees are the same, names
+# and literals by their text, the parentheses printer.stripParens drops left out. Where a message
+# quotes code, format.expr prints it.
 
 import ast
 import pkg
 import tc
 import cfg
 import doc
+import rx
+import scan
+import format
+import resolve
+import fparse
+import gofmt
+import printer
+import resyntax
 import revive_core
+import revive_b
+import revive_c
+from scan import T_DEFINE, T_ASSIGN, T_LAND, T_LOR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_AND, K_BREAK, K_FALLTHROUGH
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return []
+  return ["early-return", "if-return", "unnecessary-stmt", "useless-break", "useless-fallthrough", "identical-branches", "identical-ifelseif-branches", "identical-ifelseif-conditions", "identical-switch-branches", "identical-switch-conditions", "unnecessary-if", "multiline-if-init", "constant-logical-expr", "bool-literal-in-expr", "optimize-operands-order", "unconditional-recursion", "modifies-parameter", "modifies-value-receiver", "unused-receiver", "defer", "deep-exit", "redundant-test-main-exit"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
-  let _ = d
-  let _ = name
-  let _ = an
+  if name == "identical-switch-branches":
+    match isb_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "unused-receiver":
+    match ur_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  elif name == "defer":
+    match df_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
   return ""
 
 fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
-  let _ = fs
+  if name == "modifies-value-receiver":
+    modifies_value_receiver(&g, fs, &x, g.pk[x.pi].roots[x.fi])
+    return
+  let t = g.pk[x.pi].t
+  let root = g.pk[x.pi].roots[x.fi]
+  let an = x.args.get(name, -1)
+  let d = c.d
+  if name == "early-return":
+    let o = er_opts(d, an)
+    var st = ErSt(o[0], o[1])
+    er_visit(t, &x, root, &st)
+  elif name == "if-return": ir_visit(t, &x, p, root)
+  elif name == "unnecessary-stmt": us_visit(t, &x, root)
+  elif name == "useless-break":
+    var inloop = false
+    ub_visit(t, &x, root, &inloop)
+  elif name == "useless-fallthrough":
+    var cm = CmLazy(false, {})
+    for dcl in fn_bodies(t, root): uf_visit(t, &x, p, &cm, dcl)
+  elif name == "identical-branches":
+    for b in fn_bodies(t, root): ib_visit(t, &x, b)
+  elif name == "identical-ifelseif-branches":
+    for b in fn_bodies(t, root): iebr_root(t, &x, p, b)
+  elif name == "identical-ifelseif-conditions":
+    for b in fn_bodies(t, root): iec_root(t, &x, p, b)
+  elif name == "identical-switch-branches":
+    let allow = isb_opts(d, an) else false
+    for b in fn_bodies(t, root): isb_visit(t, &x, p, b, allow)
+  elif name == "identical-switch-conditions":
+    for b in fn_bodies(t, root): isc_visit(t, &x, p, b)
+  elif name == "unnecessary-if":
+    for b in fn_bodies(t, root): ui_visit(t, &x, p, b)
+  elif name == "multiline-if-init": mi_visit(t, &x, p, root)
+  elif name == "constant-logical-expr": cl_visit(t, &x, root)
+  elif name == "bool-literal-in-expr": bl_visit(t, &x, root)
+  elif name == "optimize-operands-order": oo_visit(t, &x, p, root)
+  elif name == "unconditional-recursion": unconditional_recursion(t, &x, root)
+  elif name == "modifies-parameter":
+    var params: {Str: Bool} = {}
+    mp_visit(t, &x, root, &params)
+  elif name == "unused-receiver":
+    let o = ur_opts(d, an) else UrOpts(rx.compile("^_$"), "^_$", false)
+    unused_receiver(t, &x, p, root, o)
+  elif name == "defer":
+    let allow = df_opts(d, an) else df_all()
+    var kinds = obj_kinds(t, p, root)
+    var st = DfSt(false, false, 0)
+    df_visit(t, &x, p, root, st, allow, &kinds)
+  elif name == "deep-exit": de_visit(t, &x, root, p.test[x.fi])
+  elif name == "redundant-test-main-exit":
+    if p.test[x.fi] and go_at_least(c.go_ver, 15): redundant_test_main_exit(t, &x, root)
+
+# ---- helpers
+
+fn nk(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return t.k[n]
+
+fn nm(t: ast.Ast, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn is_ident(t: ast.Ast, n: Int, s: Str) -> Bool:
+  return nk(t, n) == ast.N_IDENT and t.names[t.s[n]] == s
+
+fn is_pkg_dot(t: ast.Ast, n: Int, pk: Str, name: Str) -> Bool:
+  return nk(t, n) == ast.N_SELECTOR and is_ident(t, t.a[n], pk) and is_ident(t, t.b[n], name)
+
+fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
+  revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
+
+fn line(p: pkg.Pkg, fi: Int, off: Int) -> Int:
+  return pkg.line_of(p.lines[fi], off)
+
+fn unparen(t: ast.Ast, n: Int) -> Int:
+  var m = n
+  while nk(t, m) == ast.N_PAREN: m = t.a[m]
+  return m
+
+# (the version as go.mod gives it: a comment after it is left out)
+fn go_at_least(v: Str, minor: Int) -> Bool:
+  var s = v.strip()
+  if s.startswith("go"): s = s[2..s.len]
+  let parts = s.split(".")
+  let major = lead_int(parts[0])
+  if major != 1: return major > 1
+  if parts.len < 2: return minor <= 0
+  return lead_int(parts[1]) >= minor
+
+fn lead_int(s: Str) -> Int:
+  var v = 0
+  for c in bytes(s):
+    if c < '0' or c > '9': break
+    v = v * 10 + int(c) - 48
+  return v
+
+# The bodies (N_BLOCK) of the file's function declarations that have one
+fn fn_bodies(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] == ast.N_FUNCDECL and t.d[dcl] > 0: out.push(t.d[dcl])
+  return out
+
+fn kids(t: ast.Ast, n: Int) -> [Int]:
+  if n <= 0: return []
+  return resolve.kids(t, n)
+
+# Whether some node of n's subtree (n included) satisfies kind k (astutils.SeekNode by type)
+fn has_kind(t: ast.Ast, n: Int, k: Int) -> Bool:
+  if n <= 0: return false
+  if t.k[n] == k: return true
+  for i in 0..resolve.nkids(t, n):
+    if has_kind(t, resolve.kid(t, n, i), k): return true
+  return false
+
+# astutils.GoFmt of expression n, its binary operator replaced by op (0: kept) and its operands swapped
+# when swap. Without function literals the expression prints on one line (format.expr); a function
+# literal's body is printed as go/printer prints it with an empty FileSet (every position on an
+# unknown line), so here the file's own printer does it, with the positions' lines hidden.
+fn go_fmt(t: ast.Ast, p: pkg.Pkg, fi: Int, n: Int, op: Int, swap: Bool) -> Str:
+  if not has_kind(t, n, ast.N_FUNCLIT):
+    if op == 0 and not swap: return format.expr(t, n)
+    var t2 = copy(t)
+    if op != 0: t2.f[n] = op
+    if swap:
+      t2.a[n] = t.b[n]
+      t2.b[n] = t.a[n]
+    return format.expr(t2, n)
+  var err = ""
+  var ft = fparse.parse(p.srcs[fi], &err)
+  if err != "": return format.expr(t, n)
+  # (the outermost expression spanning n's source)
+  var x = -1
+  for i in 0..ft.k.len:
+    let k = ft.k[i]
+    if k <= 0 or k >= fparse.BADSTMT: continue
+    if fparse.npos(ft, i) - 1 != t.pos[n] or fparse.nend(ft, i) - 1 != t.end[n]: continue
+    if x < 0 or (ft.k[x] != fparse.BINARY and k == fparse.BINARY): x = i
+  if x < 0: return format.expr(t, n)
+  if op != 0: ft.tok[x] = op
+  if swap:
+    let a = ft.a[x]
+    ft.a[x] = ft.b[x]
+    ft.b[x] = a
+  ft.size = -1
+  ft.lmap = []
+  var q = printer.new_pr(false)
+  printer.expr(&q, ft, x)
+  q.isemi = false
+  printer.flush(&q, ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  let out = q.out + ""
+  return printer.trim_text(printer.tabwriter(out))
+
+# ---- structure keys (astutils.GoFmt / NodeHash compared)
+
+fn skey(t: ast.Ast, n: Int) -> Str:
+  var out: [Str] = []
+  skey_into(t, n, &out)
+  return "".join(out)
+
+fn skey_into(t: ast.Ast, n0: Int, var out: [Str]):
+  if n0 <= 0:
+    out.push("-")
+    return
+  let k0 = t.k[n0]
+  if k0 == ast.N_LIST:
+    out.push("[")
+    for it in ast.items(t, n0):
+      skey_into(t, it, &out)
+      out.push(",")
+    out.push("]")
+    return
+  if k0 == ast.N_IDENT or k0 == ast.N_BASICLIT:
+    out.push("({k0}:" + t.names[t.s[n0]] + ":{t.f[n0]})")
+    return
+  out.push("({k0}:{t.s[n0]}")
+  if k0 != ast.N_VALUESPEC: out.push(":{t.f[n0]}")
+  var fl = [t.a[n0], t.b[n0], t.c[n0], t.d[n0]]
+  # (printer.stripParens: an if's, for's or switch's header expression, a range's operand)
+  if k0 == ast.N_IF: fl[1] = strip_parens(t, fl[1])
+  elif k0 == ast.N_FOR: fl[1] = strip_parens(t, fl[1])
+  elif k0 == ast.N_SWITCH: fl[1] = strip_parens(t, fl[1])
+  elif k0 == ast.N_RANGE: fl[2] = strip_parens(t, fl[2])
+  for c in fl:
+    out.push("|")
+    skey_into(t, c, &out)
+  out.push(")")
+
+fn strip_parens(t: ast.Ast, n: Int) -> Int:
+  if nk(t, n) != ast.N_PAREN: return n
+  if comp_with_type_name(t, t.a[n]): return n
+  return strip_parens(t, t.a[n])
+
+fn comp_with_type_name(t: ast.Ast, n: Int) -> Bool:
+  if n <= 0: return false
+  let k = t.k[n]
+  if k == ast.N_PAREN or k == ast.N_FUNCLIT: return false
+  if k == ast.N_COMPOSITE:
+    let ty = t.a[n]
+    if nk(t, ty) == ast.N_IDENT or nk(t, ty) == ast.N_SELECTOR: return true
+  for c in kids(t, n):
+    if comp_with_type_name(t, c): return true
+  return false
+
+# ---- early-return (internal/ifelse, TargetIf)
+
+type ErSt:
+  preserve: Bool
+  jump: Bool
+
+fn er_opts(d: doc.Doc, an: Int) -> [Bool]:
+  var ps = false
+  var jp = false
+  for a in revive_core.aitems(d, an):
+    if revive_core.atype(d, a) != "string": continue
+    let s = revive_core.norm_key(d.text[a])
+    if s == "preservescope": ps = true
+    elif s == "allowjump": jp = true
+  return [ps, jp]
+
+fn er_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, var st: ErSt):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL:
+    if t.d[n] > 0: er_block(t, &x, t.a[t.d[n]], revive_b.BK_RETURN, &st)
+    return
+  if k == ast.N_FUNCLIT:
+    if t.b[n] > 0: er_block(t, &x, t.a[t.b[n]], revive_b.BK_RETURN, &st)
+    return
+  if k == ast.N_FOR or k == ast.N_RANGE:
+    if t.d[n] > 0: er_block(t, &x, t.a[t.d[n]], revive_b.BK_CONTINUE, &st)
+    return
+  if k == ast.N_CASE:
+    er_block(t, &x, t.b[n], revive_b.BK_BREAK, &st)
+    return
+  if k == ast.N_BLOCK:
+    er_block(t, &x, t.a[n], revive_b.BK_REGULAR, &st)
+    return
+  for i in 0..resolve.nkids(t, n): er_visit(t, &x, resolve.kid(t, n, i), &st)
+
+type ErChain:
+  at_end: Bool
+  end_kind: Int
+  has_init: Bool
+  prior: Bool
+
+fn er_block(t: ast.Ast, var x: revive_core.Ctx, l: Int, end_kind: Int, var st: ErSt):
+  let n = ast.count(t, l)
+  for i in 0..n:
+    let s = ast.item(t, l, i)
+    if nk(t, s) != ast.N_IF:
+      er_visit(t, &x, s, &st)
+      continue
+    # (BranchKind's zero value is Empty)
+    var ch = ErChain(false, revive_b.BK_EMPTY, false, false)
+    if i == n - 1:
+      ch.at_end = true
+      ch.end_kind = end_kind
+    er_if(t, &x, s, ch, &st)
+
+fn er_if(t: ast.Ast, var x: revive_core.Ctx, s: Int, ch0: ErChain, var st: ErSt):
+  var ch = ErChain(ch0.at_end, ch0.end_kind, ch0.has_init, ch0.prior)
+  er_block(t, &x, t.a[t.c[s]], ch.end_kind, &st)
+  let ini = t.a[s]
+  if nk(t, ini) == ast.N_ASSIGN and t.f[ini] == T_DEFINE: ch.has_init = true
+  let ib = revive_b.block_branch(t, t.c[s])
+  let el = t.d[s]
+  if el <= 0:
+    if st.jump: er_check(t, &x, s, ch, ib, false, revive_b.Br(revive_b.BK_EMPTY, "", -1), st)
+    return
+  if nk(t, el) == ast.N_IF:
+    if not revive_b.deviates(ib.kind): ch.prior = true
+    er_if(t, &x, el, ch, &st)
+    return
+  er_block(t, &x, t.a[el], ch.end_kind, &st)
+  let eb = revive_b.block_branch(t, el)
+  er_check(t, &x, s, ch, ib, true, eb, st)
+
+# Branch.IsShort: the block's statements (block is the list, -1 for an empty block)
+fn is_short(t: ast.Ast, b: revive_b.Br) -> Bool:
+  if b.block < 0: return true
+  let n = ast.count(t, b.block)
+  if n == 0: return true
+  if n == 1: return short_stmt(t, ast.item(t, b.block, 0))
+  if n == 2: return short_stmt(t, ast.item(t, b.block, 1))
+  return false
+
+fn short_stmt(t: ast.Ast, s: Int) -> Bool:
+  let k = nk(t, s)
+  return not (k == ast.N_BLOCK or k == ast.N_IF or k == ast.N_SWITCH or k == ast.N_TYPESWITCH or k == ast.N_SELECT or k == ast.N_FOR or k == ast.N_RANGE)
+
+# BranchKind.String
+fn kind_str(k: Int) -> Str:
+  if k == revive_b.BK_RETURN: return "return"
+  if k == revive_b.BK_CONTINUE: return "continue"
+  if k == revive_b.BK_BREAK: return "break"
+  if k == revive_b.BK_GOTO: return "goto"
+  if k == revive_b.BK_PANIC: return "panic()"
+  if k == revive_b.BK_EXIT: return "os.Exit()"
+  return ""
+
+# Branch.String
+fn branch_str(b: revive_b.Br) -> Str:
+  if b.kind == revive_b.BK_EMPTY: return "{{ }}"
+  if b.kind == revive_b.BK_REGULAR: return "{{ ... }}"
+  if b.kind == revive_b.BK_PANIC or b.kind == revive_b.BK_EXIT: return "{{ ... " + b.call + "() }}"
+  return "{{ ... " + kind_str(b.kind) + " }}"
+
+fn er_check(t: ast.Ast, var x: revive_core.Ctx, s: Int, ch: ErChain, ib: revive_b.Br, has_else: Bool, eb: revive_b.Br, st: ErSt):
+  if has_else:
+    if not revive_b.deviates(eb.kind): return
+  elif not st.jump or not ch.at_end or not revive_b.deviates(ch.end_kind) or is_short(t, ib): return
+  if ch.prior and ib.kind != revive_b.BK_EMPTY: return
+  if has_else and revive_b.deviates(ib.kind): return
+  if st.preserve and not ch.at_end and (ch.has_init or revive_b.has_decls(t, ib)): return
+  var msg = ""
+  if not has_else: msg = "if c {{ ... }} can be rewritten if !c {{ " + kind_str(ch.end_kind) + " }} ... to reduce nesting"
+  elif ib.kind == revive_b.BK_EMPTY: msg = "if c {{ }} else " + branch_str(eb) + " can be simplified to if !c " + branch_str(eb)
+  else: msg = "if c {{ ... }} else " + branch_str(eb) + " can be simplified to if !c " + branch_str(eb) + " ..."
+  if ch.has_init: msg += " (move short variable declaration to its own line if necessary)"
+  add_node(t, &x, "early-return", msg, 1.0, s)
+
+# ---- if-return
+
+fn ir_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_BLOCK:
+    let l = t.a[n]
+    let cnt = ast.count(t, l)
+    for i in 0..cnt - 1:
+      let s = ast.item(t, l, i)
+      if ir_match(t, p, x.fi, s, ast.item(t, l, i + 1)): add_node(t, &x, "if-return", "redundant if ...; err != nil check, just return error instead.", 0.9, s)
+  for i in 0..resolve.nkids(t, n): ir_visit(t, &x, p, resolve.kid(t, n, i))
+
+fn ir_match(t: ast.Ast, p: pkg.Pkg, fi: Int, s: Int, next: Int) -> Bool:
+  if nk(t, s) != ast.N_IF: return false
+  let body = t.a[t.c[s]]
+  if ast.count(t, body) != 1 or t.d[s] > 0: return false
+  let asg = t.a[s]
+  if nk(t, asg) != ast.N_ASSIGN: return false
+  if ast.count(t, t.a[asg]) != 1 or not (t.f[asg] == T_DEFINE or t.f[asg] == T_ASSIGN): return false
+  let id = ast.item(t, t.a[asg], 0)
+  if nk(t, id) != ast.N_IDENT: return false
+  let name = nm(t, id)
+  let cond = t.b[s]
+  if nk(t, cond) != ast.N_BINARY or t.f[cond] != T_NEQ: return false
+  if not is_ident(t, t.a[cond], name): return false
+  if not is_ident(t, t.b[cond], "nil"): return false
+  let r = ast.item(t, body, 0)
+  if nk(t, r) != ast.N_RETURN or ast.count(t, t.a[r]) != 1: return false
+  if not is_ident(t, ast.item(t, t.a[r], 0), name): return false
+  if nk(t, next) != ast.N_RETURN or ast.count(t, t.a[next]) != 1: return false
+  if not is_ident(t, ast.item(t, t.a[next], 0), "nil"): return false
+  # (containsComments: a comment from the if up to the second return, not "// MATCH ...")
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  var i = 0
+  while i < cm.len:
+    let a = cm[i]
+    if a >= t.pos[next]: break
+    if a >= t.pos[s] and not src[a..cm[i + 1]].startswith("// MATCH "): return false
+    i += 3
+  return true
+
+# ---- unnecessary-stmt
+
+fn us_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL:
+    let body = t.d[n]
+    let ft = t.c[n]
+    if body > 0 and t.c[ft] < 0:
+      let l = t.a[body]
+      let cnt = ast.count(t, l)
+      if cnt > 0:
+        let last = ast.item(t, l, cnt - 1)
+        if nk(t, last) == ast.N_RETURN and ast.count(t, t.a[last]) == 0: add_node(t, &x, "unnecessary-stmt", "omit unnecessary return statement", 1.0, last)
+  elif k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+    let b = t.c[n]
+    if ast.count(t, b) == 1:
+      let cc = ast.item(t, b, 0)
+      if ast.count(t, t.a[cc]) <= 1: add_node(t, &x, "unnecessary-stmt", "switch with only one case can be replaced by an if-then", 1.0, b)
+  elif k == ast.N_CASE:
+    let l = t.b[n]
+    let cnt = ast.count(t, l)
+    if cnt > 0:
+      let last = ast.item(t, l, cnt - 1)
+      if nk(t, last) == ast.N_BRANCH and t.f[last] == K_BREAK and t.a[last] <= 0: add_node(t, &x, "unnecessary-stmt", "omit unnecessary break at the end of case clause", 1.0, last)
+  for i in 0..resolve.nkids(t, n): us_visit(t, &x, resolve.kid(t, n, i))
+
+# ---- useless-break
+
+fn ub_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, var inloop: Bool):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FOR or k == ast.N_RANGE:
+    inloop = true
+    ub_visit(t, &x, t.d[n], &inloop)
+    inloop = false
+    return
+  if k == ast.N_CASE or k == ast.N_COMM:
+    let l = t.b[n]
+    let cnt = ast.count(t, l)
+    if cnt == 0: return
+    let s = ast.item(t, l, cnt - 1)
+    if nk(t, s) == ast.N_BRANCH and t.f[s] == K_BREAK and t.a[s] <= 0:
+      var msg = "useless break in case clause"
+      if inloop: msg += " (WARN: this break statement affects this switch or select statement and not the loop enclosing it)"
+      add_node(t, &x, "useless-break", msg, 1.0, s)
+    return
+  for i in 0..resolve.nkids(t, n): ub_visit(t, &x, resolve.kid(t, n, i), &inloop)
+
+# ---- useless-fallthrough
+
+# the file's comment map, made on first need: the offsets of the fallthrough statements a comment group
+# is associated with (ast.NewCommentMap)
+type CmLazy:
+  done: Bool
+  with: {Int: Bool}
+
+fn cm_has(var cm: CmLazy, p: pkg.Pkg, fi: Int, off: Int) -> Bool:
+  if not cm.done:
+    cm.done = true
+    var err = ""
+    let ft = fparse.parse(p.srcs[fi], &err)
+    if err == "":
+      let assoc = gofmt.comment_map(ft)
+      for a in assoc:
+        if a >= 0 and ft.k[a] == fparse.BRANCH: cm.with[fparse.npos(ft, a) - 1] = true
+  return off in cm.with
+
+fn uf_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, var cm: CmLazy, n: Int):
+  if n <= 0: return
+  if t.k[n] != ast.N_SWITCH:
+    for i in 0..resolve.nkids(t, n): uf_visit(t, &x, p, &cm, resolve.kid(t, n, i))
+    return
+  if t.b[n] <= 0:
+    for i in 0..resolve.nkids(t, n): uf_visit(t, &x, p, &cm, resolve.kid(t, n, i))
+    return
+  let cases = ast.items(t, t.c[n])
+  for i in 0..cases.len - 1:
+    let body = t.b[cases[i]]
+    if ast.count(t, body) != 1: continue
+    let br = ast.item(t, body, 0)
+    if nk(t, br) != ast.N_BRANCH or t.f[br] != K_FALLTHROUGH: continue
+    if t.a[cases[i + 1]] < 0: continue
+    var conf = 1.0
+    if cm_has(&cm, p, x.fi, t.pos[br]): conf = 0.5
+    add_node(t, &x, "useless-fallthrough", "this \"fallthrough\" can be removed by consolidating this case clause with the next one", conf, br)
+    uf_visit(t, &x, p, &cm, cases[i])
+
+# ---- identical-branches
+
+fn ib_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IF and nk(t, t.d[n]) == ast.N_BLOCK:
+    let body = t.c[n]
+    let el = t.d[n]
+    if ast.count(t, t.a[body]) == ast.count(t, t.a[el]) and skey(t, t.a[body]) == skey(t, t.a[el]):
+      add_node(t, &x, "identical-branches", "both branches of the if are identical", 1.0, n)
+    ib_visit(t, &x, body)
+    ib_visit(t, &x, el)
+    return
+  for i in 0..resolve.nkids(t, n): ib_visit(t, &x, resolve.kid(t, n, i))
+
+# ---- identical-ifelseif-branches
+
+# (the chain walker's state: branches stays nil until the first addBranch, which resets
+# hasComplexCondition too)
+type IebSt:
+  br: [Int]
+  fresh: Bool
+  cx: Bool
+
+fn iebr_root(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IF and nk(t, t.d[n]) == ast.N_IF:
+    var st = IebSt([], true, false)
+    iebr_chain(t, &x, p, n, &st)
+    return
+  for i in 0..resolve.nkids(t, n): iebr_root(t, &x, p, resolve.kid(t, n, i))
+
+fn iebr_add(var st: IebSt, b: Int):
+  if st.fresh:
+    st.fresh = false
+    st.br = []
+    st.cx = false
+  st.br.push(b)
+
+fn iebr_chain(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int, var st: IebSt):
+  iebr_root(t, &x, p, t.c[n])
+  if t.a[n] <= 0: iebr_add(&st, t.c[n])
+  if has_kind(t, t.b[n], ast.N_CALL): st.cx = true
+  let el = t.d[n]
+  if el > 0:
+    if t.k[el] == ast.N_IF: iebr_chain(t, &x, p, el, &st)
+    else:
+      iebr_add(&st, el)
+      iebr_root(t, &x, p, el)
+  if st.br.len >= 2:
+    var seen: {Str: Int} = {}
+    for b in st.br:
+      let h = skey(t, t.a[b])
+      let ln = line(p, x.fi, t.pos[b])
+      if h in seen:
+        var conf = 1.0
+        if st.cx: conf = 0.8
+        add_node(t, &x, "identical-ifelseif-branches", "\"if...else if\" chain with identical branches (lines {seen[h]} and {ln})", conf, st.br[0])
+      seen[h] = ln
+  st.br = []
+  st.fresh = false
+  st.cx = false
+
+# ---- identical-ifelseif-conditions
+
+fn iec_root(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IF and nk(t, t.d[n]) == ast.N_IF:
+    var conds: {Str: Int} = {}
+    iec_chain(t, &x, p, n, &conds)
+    return
+  for i in 0..resolve.nkids(t, n): iec_root(t, &x, p, resolve.kid(t, n, i))
+
+fn iec_chain(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int, var conds: {Str: Int}):
+  iec_root(t, &x, p, t.c[n])
+  if t.a[n] <= 0:
+    let ln = line(p, x.fi, t.pos[n])
+    let h = skey(t, t.b[n])
+    if h in conds: add_node(t, &x, "identical-ifelseif-conditions", "\"if...else if\" chain with identical conditions (lines {conds[h]} and {ln})", 1.0, n)
+    else: conds[h] = ln
+  let el = t.d[n]
+  if el > 0:
+    if t.k[el] == ast.N_IF: iec_chain(t, &x, p, el, &conds)
+    else: iec_root(t, &x, p, el)
+  conds = {}
+
+# ---- identical-switch-branches
+
+fn isb_opts(d: doc.Doc, an: Int) -> Bool throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return false
+  let m = it[0]
+  if revive_core.atype(d, m) != "map": fail "invalid argument to the identical-switch-branches rule. Expecting a k,v map, got " + go_type(d, m)
+  var allow = false
+  for i in 0..d.keys[m].len:
+    let k = d.keys[m][i] + ""
+    let v = d.kids[m][i]
+    if revive_core.norm_key(k) == "allowidenticaldefault":
+      if revive_core.atype(d, v) != "bool": fail "invalid configuration value for \"" + k + "\" in identical-switch-branches rule; need bool but got " + go_type(d, v)
+      allow = doc.lower(d.text[v]) == "true"
+    else: fail "invalid argument \"" + k + "\" for rule identical-switch-branches; expected \"allow-identical-default\""
+  return allow
+
+# %T of an argument
+fn go_type(d: doc.Doc, n: Int) -> Str:
+  let t = revive_core.atype(d, n)
+  if t == "int": return "int64"
+  if t == "float": return "float64"
+  if t == "list": return "[]interface {{}}"
+  if t == "map": return "map[string]interface {{}}"
+  if t == "null": return "<nil>"
+  return t
+
+fn isb_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int, allow: Bool):
+  if n <= 0: return
+  if t.k[n] != ast.N_SWITCH or t.b[n] <= 0:
+    for i in 0..resolve.nkids(t, n): isb_visit(t, &x, p, resolve.kid(t, n, i), allow)
+    return
+  var seen: {Str: Int} = {}
+  for cc in ast.items(t, t.c[n]):
+    let body = t.b[cc]
+    let cnt = ast.count(t, body)
+    if cnt > 0:
+      let last = ast.item(t, body, cnt - 1)
+      if nk(t, last) == ast.N_BRANCH and t.f[last] == K_FALLTHROUGH: continue
+    if allow and t.a[cc] < 0:
+      for s in ast.items(t, body): isb_visit(t, &x, p, s, allow)
+      continue
+    let h = skey(t, body)
+    let ln = line(p, x.fi, t.pos[cc])
+    if h in seen: add_node(t, &x, "identical-switch-branches", "\"switch\" with identical branches (lines {seen[h]} and {ln})", 1.0, n)
+    seen[h] = ln
+    for s in ast.items(t, body): isb_visit(t, &x, p, s, allow)
+
+# ---- identical-switch-conditions
+
+fn isc_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] != ast.N_SWITCH or t.b[n] > 0:
+    for i in 0..resolve.nkids(t, n): isc_visit(t, &x, p, resolve.kid(t, n, i))
+    return
+  var seen: {Str: Int} = {}
+  for cc in ast.items(t, t.c[n]):
+    let ln = line(p, x.fi, t.pos[cc])
+    for e in ast.items(t, t.a[cc]):
+      let h = skey(t, e)
+      if h in seen: add_node(t, &x, "identical-switch-conditions", "case clause at line {seen[h]} has the same condition", 1.0, cc)
+      seen[h] = ln
+    isc_visit(t, &x, p, cc)
+
+# ---- unnecessary-if
+
+fn ui_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IF and t.d[n] > 0 and t.a[n] <= 0 and t.k[t.d[n]] == ast.N_BLOCK:
+    let ts = t.a[t.c[n]]
+    let es = t.a[t.d[n]]
+    if ast.count(t, ts) == 1 and ast.count(t, es) == 1:
+      let th = ast.item(t, ts, 0)
+      let el = ast.item(t, es, 0)
+      var rep = ""
+      var tb = false
+      if nk(t, th) == ast.N_RETURN:
+        let tl = single_bool(t, t.a[th])
+        if tl != "" and nk(t, el) == ast.N_RETURN and single_bool(t, t.a[el]) != "":
+          rep = "return"
+          tb = tl == "true"
+      elif nk(t, th) == ast.N_ASSIGN:
+        let tl = single_bool(t, t.b[th])
+        if tl != "" and nk(t, el) == ast.N_ASSIGN:
+          let lhs = go_fmt(t, p, x.fi, ast.item(t, t.a[th], 0), 0, false)
+          if lhs == go_fmt(t, p, x.fi, ast.item(t, t.a[el], 0), 0, false) and single_bool(t, t.b[el]) != "":
+            rep = lhs + " " + scan.tok_str(t.f[th])
+            tb = tl == "true"
+      if rep != "":
+        add_node(t, &x, "unnecessary-if", "replace this conditional by: " + rep + " " + cond_str(t, p, x.fi, t.b[n], not tb), 1.0, n)
+        return
+  for i in 0..resolve.nkids(t, n): ui_visit(t, &x, p, resolve.kid(t, n, i))
+
+fn single_bool(t: ast.Ast, l: Int) -> Str:
+  if ast.count(t, l) != 1: return ""
+  let e = ast.item(t, l, 0)
+  if is_ident(t, e, "true"): return "true"
+  if is_ident(t, e, "false"): return "false"
+  return ""
+
+fn opposite(op: Int) -> Int:
+  if op == T_EQL: return T_NEQ
+  if op == T_GEQ: return T_LSS
+  if op == T_GTR: return T_LEQ
+  if op == T_LEQ: return T_GTR
+  if op == T_LSS: return T_GEQ
+  if op == T_NEQ: return T_EQL
+  return 0
+
+fn cond_str(t: ast.Ast, p: pkg.Pkg, fi: Int, cond: Int, neg: Bool) -> Str:
+  if not neg: return go_fmt(t, p, fi, cond, 0, false)
+  if nk(t, cond) == ast.N_BINARY:
+    let op = opposite(t.f[cond])
+    if op != 0: return go_fmt(t, p, fi, cond, op, false)
+  return "!(" + go_fmt(t, p, fi, cond, 0, false) + ")"
+
+# ---- multiline-if-init
+
+fn mi_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_IF and t.a[n] > 0:
+    let ini = t.a[n]
+    if line(p, x.fi, t.end[ini]) > line(p, x.fi, t.pos[ini]): add_node(t, &x, "multiline-if-init", "if-init statement should not span multiple lines", 1.0, n)
+  for i in 0..resolve.nkids(t, n): mi_visit(t, &x, p, resolve.kid(t, n, i))
+
+# ---- constant-logical-expr
+
+fn cl_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_BINARY:
+    let op = t.f[n]
+    if op == T_LAND or op == T_LOR or op == T_EQL or op == T_LSS or op == T_GTR or op == T_NEQ or op == T_LEQ or op == T_GEQ:
+      if skey(t, t.a[n]) == skey(t, t.b[n]):
+        var msg = "left and right hand-side sub-expressions are the same"
+        if op == T_EQL or op == T_LEQ or op == T_GEQ: msg = "expression always evaluates to true"
+        elif op == T_LSS or op == T_GTR or op == T_NEQ: msg = "expression always evaluates to false"
+        add_node(t, &x, "constant-logical-expr", msg, 1.0, n)
+  for i in 0..resolve.nkids(t, n): cl_visit(t, &x, resolve.kid(t, n, i))
+
+# ---- bool-literal-in-expr
+
+fn bool_lit(t: ast.Ast, n: Int) -> Str:
+  if is_ident(t, n, "true"): return "true"
+  if is_ident(t, n, "false"): return "false"
+  return ""
+
+fn bl_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_BINARY:
+    let op = t.f[n]
+    if op == T_LAND or op == T_LOR or op == T_EQL or op == T_NEQ:
+      var lx = bool_lit(t, t.a[n])
+      if lx == "": lx = bool_lit(t, t.b[n])
+      if lx != "":
+        if (op == T_LAND and lx == "false") or (op == T_LOR and lx == "true"): add_node(t, &x, "bool-literal-in-expr", "Boolean expression seems to always evaluate to " + lx, 1.0, n)
+        else: add_node(t, &x, "bool-literal-in-expr", "omit Boolean literal in expression", 1.0, n)
+  for i in 0..resolve.nkids(t, n): bl_visit(t, &x, resolve.kid(t, n, i))
+
+# ---- optimize-operands-order
+
+fn oo_caller(t: ast.Ast, p: pkg.Pkg, n: Int) -> Bool:
+  if n <= 0: return false
+  if t.k[n] == ast.N_CALL:
+    let f = t.a[n]
+    if nk(t, f) != ast.N_IDENT: return true
+    if nm(t, f) != "len" or (n < p.pobj.len and p.pobj[f] >= 0): return true
+  for i in 0..resolve.nkids(t, n):
+    if oo_caller(t, p, resolve.kid(t, n, i)): return true
+  return false
+
+fn oo_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_BINARY and (t.f[n] == T_LAND or t.f[n] == T_LOR):
+    if oo_caller(t, p, t.a[n]) and not oo_caller(t, p, t.b[n]):
+      add_node(t, &x, "optimize-operands-order", "for better performance '" + go_fmt(t, p, x.fi, n, 0, false) + "' might be rewritten as '" + go_fmt(t, p, x.fi, n, 0, true) + "'", 0.3, n)
+  for i in 0..resolve.nkids(t, n): oo_visit(t, &x, p, resolve.kid(t, n, i))
+
+# ---- unconditional-recursion
+
+type UrSt:
+  recv: Str        # "" none (a function), else the receiver's name ("_" unnamed)
+  name: Str
+  seen_exit: Bool
+  in_go: Bool
+
+fn unconditional_recursion(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.d[dcl] <= 0: continue
+    var recv = ""
+    let rl = t.a[dcl]
+    if rl > 0:
+      recv = "_"
+      if ast.count(t, rl) >= 1:
+        let f0 = ast.item(t, rl, 0)
+        if ast.count(t, t.a[f0]) >= 1: recv = nm(t, ast.item(t, t.a[f0], 0))
+    var st = UrSt(recv, nm(t, t.b[dcl]), false, false)
+    ucr_walk(t, &x, t.d[dcl], &st)
+
+fn ucr_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int, var st: UrSt):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_CALL:
+    for a in ast.items(t, t.b[n]): ucr_walk(t, &x, a, &st)
+    let f = t.a[n]
+    var sel = ""
+    var has_sel = false
+    var fid = -1
+    let fk = nk(t, f)
+    if fk == ast.N_IDENT: fid = f
+    elif fk == ast.N_SELECTOR:
+      if nk(t, t.a[f]) != ast.N_IDENT: return
+      sel = nm(t, t.a[f])
+      has_sel = true
+      fid = t.b[f]
+    elif fk == ast.N_FUNCLIT:
+      ucr_walk(t, &x, t.b[f], &st)
+      return
+    else:
+      for i in 0..resolve.nkids(t, n): ucr_walk(t, &x, resolve.kid(t, n, i), &st)
+      return
+    let recv_eq = (st.recv == "" and not has_sel) or (st.recv != "" and has_sel and st.recv == sel)
+    if not st.seen_exit and recv_eq and nm(t, fid) == st.name: add_node(t, &x, "unconditional-recursion", "unconditional recursive call", 0.8, n)
+    return
+  if k == ast.N_IF:
+    ucr_update(t, t.c[n], &st)
+    ucr_update(t, t.d[n], &st)
+    return
+  if k == ast.N_SELECT:
+    ucr_update(t, t.a[n], &st)
+    return
+  if k == ast.N_RANGE:
+    ucr_update(t, t.d[n], &st)
+    return
+  if k == ast.N_TYPESWITCH or k == ast.N_SWITCH:
+    ucr_update(t, t.c[n], &st)
+    return
+  if k == ast.N_GO:
+    st.in_go = true
+    ucr_walk(t, &x, t.a[n], &st)
+    st.in_go = false
+    return
+  if k == ast.N_FOR:
+    if t.b[n] > 0: return
+  if k == ast.N_FUNCLIT:
+    if not st.in_go: return
+  for i in 0..resolve.nkids(t, n): ucr_walk(t, &x, resolve.kid(t, n, i), &st)
+
+fn ucr_update(t: ast.Ast, n: Int, var st: UrSt):
+  if n <= 0 or st.seen_exit: return
+  st.seen_exit = has_exit(t, n)
+
+fn has_exit(t: ast.Ast, n: Int) -> Bool:
+  if n <= 0: return false
+  let k = t.k[n]
+  if k == ast.N_RETURN: return true
+  if k == ast.N_CALL:
+    let f = t.a[n]
+    if is_ident(t, f, "panic"): return true
+    if nk(t, f) == ast.N_SELECTOR and nk(t, t.a[f]) == ast.N_IDENT:
+      if exit_call(nm(t, t.a[f]), nm(t, t.b[f]), t, t.b[n]): return true
+  for i in 0..resolve.nkids(t, n):
+    if has_exit(t, resolve.kid(t, n, i)): return true
+  return false
+
+# astutils.IsCallToExitFunction
+fn exit_call(pk: Str, f: Str, t: ast.Ast, args: Int) -> Bool:
+  if pk == "os" or pk == "syscall": return f == "Exit"
+  if pk == "log": return f == "Fatal" or f == "Fatalf" or f == "Fatalln" or f == "Panic" or f == "Panicf" or f == "Panicln"
+  if pk == "flag":
+    if f == "Parse": return true
+    if f == "NewFlagSet":
+      if ast.count(t, args) != 2: return false
+      return is_pkg_dot(t, ast.item(t, args, 1), "flag", "ExitOnError")
+  return false
+
+# ---- modifies-parameter
+
+fn mp_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, var params: {Str: Bool}):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL:
+    params = {}
+    for f in ast.items(t, t.b[t.c[n]]):
+      for id in ast.items(t, t.a[f]):
+        if nm(t, id) != "_": params[nm(t, id)] = true
+  elif k == ast.N_INCDEC:
+    let id = t.a[n]
+    if nk(t, id) == ast.N_IDENT: mp_check(t, &x, id, params)
+  elif k == ast.N_ASSIGN:
+    let lhs = ast.items(t, t.a[n])
+    let rhs = ast.items(t, t.b[n])
+    for i in 0..lhs.len:
+      if nk(t, lhs[i]) != ast.N_IDENT: continue
+      if i < rhs.len: mp_modfn(t, &x, rhs[i], params)
+      mp_check(t, &x, lhs[i], params)
+  elif k == ast.N_EXPRSTMT: mp_modfn(t, &x, t.a[n], params)
+  for i in 0..resolve.nkids(t, n): mp_visit(t, &x, resolve.kid(t, n, i), &params)
+
+fn mp_check(t: ast.Ast, var x: revive_core.Ctx, id: Int, params: {Str: Bool}):
+  if params.get(nm(t, id), false): add_node(t, &x, "modifies-parameter", "parameter '" + nm(t, id) + "' seems to be modified", 0.5, id)
+
+fn mp_modfn(t: ast.Ast, var x: revive_core.Ctx, call: Int, params: {Str: Bool}):
+  if nk(t, call) != ast.N_CALL: return
+  let fname = format.expr(t, t.a[call])
+  if fname != "slices.Delete" and fname != "slices.DeleteFunc": return
+  let args = ast.items(t, t.b[call])
+  if args.len == 0: return
+  let id = args[0]
+  if nk(t, id) != ast.N_IDENT: return
+  if not (nm(t, id) in params): return
+  add_node(t, &x, "modifies-parameter", "parameter '" + nm(t, id) + "' seems to be modified by '" + fname + "'", 0.5, call)
+
+# ---- modifies-value-receiver
+
+fn modifies_value_receiver(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, root: Int):
+  let pi = x.pi
+  for dcl in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+    if g.pk[pi].t.k[dcl] != ast.N_FUNCDECL or g.pk[pi].t.a[dcl] <= 0: continue
+    let rl = g.pk[pi].t.a[dcl]
+    if ast.count(g.pk[pi].t, rl) == 0: continue
+    let rf = ast.item(g.pk[pi].t, rl, 0)
+    let rty = g.pk[pi].t.b[rf]
+    if nk(g.pk[pi].t, rty) == ast.N_STAR: continue
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[rf]) < 1: continue
+    let rname = nm(g.pk[pi].t, ast.item(g.pk[pi].t, g.pk[pi].t.a[rf], 0))
+    if rname == "_": continue
+    if mv_skip_type(&g, fs, pi, rty): continue
+    let body = g.pk[pi].t.d[dcl]
+    if body <= 0: continue
+    var mods: [Int] = []
+    mv_mods(g.pk[pi].t, body, rname, &mods)
+    if mods.len == 0: continue
+    if mv_returns(g.pk[pi].t, body, rname): continue
+    for m in mods: add_node(g.pk[pi].t, &x, "modifies-value-receiver", "suspicious assignment to a by-value method receiver", 1.0, m)
+
+# skipType: the receiver type's underlying type, as revive's type check sees it, prints as []... or map[...
+fn mv_skip_type(var g: tc.Prog, fs: Fs, pi: Int, te: Int) -> Bool:
+  let ty = vet_ty(g, pi, te)
+  if ty <= 0: return false
+  return under_kind(&g, fs, pi, ty, 0) == 1
+
+# 1: a slice or map; 0: something else; -1: invalid
+fn under_kind(var g: tc.Prog, fs: Fs, pi: Int, ty: Int, depth: Int) -> Int:
+  if ty <= 0 or depth > 10: return -1
+  let k = g.tk[ty]
+  if k == tc.TY_SLICE or k == tc.TY_MAP: return 1
+  if k != tc.TY_NAMED: return 0
+  let o = g.ta[ty]
+  if revive_c.bad_pkg(g, pi, g.opkg[o]) or revive_c.gen_obj(g, pi, o): return -1
+  if g.opkg[o] == pi:
+    # (a type declared here: its declared type, as revive resolves it)
+    let d = g.odecl[o]
+    if d > 0 and g.pk[pi].t.k[d] == ast.N_TYPESPEC:
+      let te = g.pk[pi].t.c[d]
+      return decl_kind(&g, fs, pi, te, depth + 1)
+  let u = tc.under(&g, fs, ty)
+  if u > 0 and (g.tk[u] == tc.TY_SLICE or g.tk[u] == tc.TY_MAP): return 1
+  return 0
+
+fn decl_kind(var g: tc.Prog, fs: Fs, pi: Int, te: Int, depth: Int) -> Int:
+  let k = nk(g.pk[pi].t, te)
+  if k == ast.N_ARRAYTYPE:
+    if g.pk[pi].t.a[te] <= 0: return 1
+    return 0
+  if k == ast.N_MAPTYPE: return 1
+  if k == ast.N_PAREN:
+    let inner = g.pk[pi].t.a[te]
+    return decl_kind(&g, fs, pi, inner, depth)
+  if k == ast.N_IDENT or k == ast.N_SELECTOR or k == ast.N_INDEX:
+    if revive_c.tainted(&g, fs, pi, te): return -1
+    return under_kind(&g, fs, pi, vet_ty(g, pi, te), depth)
+  return 0
+
+fn vet_ty(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0 or n >= g.pk[pi].ety.len: return -1
+  return g.pk[pi].ety[n]
+
+fn sel_root_name(t: ast.Ast, e: Int) -> Str:
+  if nk(t, e) == ast.N_IDENT: return nm(t, e)
+  return ""
+
+fn mv_mods(t: ast.Ast, n: Int, rname: Str, var out: [Int]):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_INCDEC:
+    let se = t.a[n]
+    if nk(t, se) == ast.N_SELECTOR and sel_root_name(t, t.a[se]) == rname: out.push(n)
+  elif k == ast.N_ASSIGN:
+    for e in ast.items(t, t.a[n]):
+      let ek = nk(t, e)
+      var hit = false
+      if ek == ast.N_SELECTOR:
+        let s = sel_root_name(t, t.a[e])
+        hit = s != "" and s == rname
+      elif ek == ast.N_IDENT: hit = nm(t, e) == rname
+      if hit:
+        out.push(n)
+        break
+  for i in 0..resolve.nkids(t, n): mv_mods(t, resolve.kid(t, n, i), rname, &out)
+
+fn mv_returns(t: ast.Ast, n: Int, rname: Str) -> Bool:
+  if n <= 0: return false
+  if t.k[n] == ast.N_RETURN:
+    for e in ast.items(t, t.a[n]):
+      let ek = nk(t, e)
+      if ek == ast.N_SELECTOR:
+        let s = sel_root_name(t, t.a[e])
+        if s != "" and s == rname: return true
+      elif ek == ast.N_IDENT:
+        if nm(t, e) == rname: return true
+      elif ek == ast.N_UNARY and t.f[e] == T_AND:
+        let s = sel_root_name(t, t.a[e])
+        if s != "" and s == rname: return true
+  for i in 0..resolve.nkids(t, n):
+    if mv_returns(t, resolve.kid(t, n, i), rname): return true
+  return false
+
+# ---- unused-receiver
+
+type UrOpts:
+  allow: rx.Rx
+  src: Str
+  custom: Bool
+
+fn ur_opts(d: doc.Doc, an: Int) -> UrOpts throws:
+  var o = UrOpts(rx.compile("^_$"), "^_$", false)
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  let m = it[0]
+  if revive_core.atype(d, m) != "map": return o
+  for i in 0..d.keys[m].len:
+    if revive_core.norm_key(d.keys[m][i]) != "allowregex": return o
+    let v = d.kids[m][i]
+    if revive_core.atype(d, v) != "string": fail "error configuring [unused-receiver] rule: allowRegex is not string but [" + go_type(d, v) + "]"
+    let s = d.text[v] + ""
+    let e = resyntax.check(s)
+    if e != "": fail "error configuring [unused-receiver] rule: allowRegex is not valid regex [" + s + "]: " + e
+    o = UrOpts(rx.compile(s), s, true)
+  return o
+
+fn unused_receiver(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, root: Int, o: UrOpts):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.a[dcl] <= 0: continue
+    let rl = t.a[dcl]
+    if ast.count(t, rl) == 0: continue
+    let rf = ast.item(t, rl, 0)
+    if ast.count(t, t.a[rf]) < 1: continue
+    let id = ast.item(t, t.a[rf], 0)
+    let name = nm(t, id)
+    if name == "_": continue
+    if rx.matches(o.allow, name): continue
+    let body = t.d[dcl]
+    if body <= 0: continue
+    let ob = p.pobj[id]
+    if ob < 0: continue
+    if ur_used(t, p, body, ob): continue
+    var msg = "method receiver '" + name + "' is not referenced in method's body, consider removing or renaming it as _"
+    if o.custom: msg = "method receiver '" + name + "' is not referenced in method's body, consider removing or renaming it to match " + o.src
+    add_node(t, &x, "unused-receiver", msg, 1.0, id)
+
+fn ur_used(t: ast.Ast, p: pkg.Pkg, n: Int, ob: Int) -> Bool:
+  if n <= 0: return false
+  if t.k[n] == ast.N_IDENT and p.pobj[n] == ob: return true
+  for i in 0..resolve.nkids(t, n):
+    if ur_used(t, p, resolve.kid(t, n, i), ob): return true
+  return false
+
+# ---- defer
+
+type DfSt:
+  in_loop: Bool
+  in_defer: Bool
+  in_lit: Int
+
+fn df_all() -> {Str: Bool}:
+  return {"loop": true, "callchain": true, "methodcall": true, "return": true, "recover": true, "immediaterecover": true}
+
+fn df_opts(d: doc.Doc, an: Int) -> {Str: Bool} throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return df_all()
+  let a0 = it[0]
+  if revive_core.atype(d, a0) != "list": fail "invalid argument '" + revive_core.agov(d, a0) + "' for 'defer' rule. Expecting []string, got " + go_type(d, a0)
+  var allow: {Str: Bool} = {}
+  for s in d.kids[a0]:
+    if revive_core.atype(d, s) != "string": fail "invalid argument '" + revive_core.agov(d, s) + "' for 'defer' rule. Expecting string, got " + go_type(d, s)
+    allow[revive_core.norm_key(d.text[s])] = true
+  return allow
+
+# go/parser's object kinds: declaring identifier -> resolve.O_*
+fn obj_kinds(t: ast.Ast, p: pkg.Pkg, root: Int) -> {Int: Int}:
+  var out: {Int: Int} = {}
+  var stack = [root]
+  while stack.len > 0:
+    let n = stack.pop()
+    if n <= 0: continue
+    if t.k[n] == ast.N_TYPESPEC:
+      out[t.a[n]] = resolve.O_TYP
+      for f in ast.items(t, t.b[n]):
+        for id in ast.items(t, t.a[f]): out[id] = resolve.O_TYP
+    elif t.k[n] == ast.N_FUNCTYPE:
+      for f in ast.items(t, t.a[n]):
+        for id in ast.items(t, t.a[f]): out[id] = resolve.O_TYP
+    for c in kids(t, n): stack.push(c)
   let _ = p
-  let _ = c
-  let _ = name
-  let _ = g.pk[x.pi].roots[x.fi]
+  return out
+
+fn df_fail(t: ast.Ast, var x: revive_core.Ctx, allow: {Str: Bool}, key: Str, msg: Str, conf: Float, n: Int):
+  if allow.get(key, false): add_node(t, &x, "defer", msg, conf, n)
+
+fn df_visit(t: ast.Ast, var x: revive_core.Ctx, p: pkg.Pkg, n: Int, st: DfSt, allow: {Str: Bool}, var kinds: {Int: Int}):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FOR or k == ast.N_RANGE:
+    df_visit(t, &x, p, t.d[n], DfSt(true, st.in_defer, st.in_lit), allow, &kinds)
+    return
+  if k == ast.N_FUNCLIT:
+    df_visit(t, &x, p, t.b[n], DfSt(false, st.in_defer, st.in_lit + 1), allow, &kinds)
+    return
+  if k == ast.N_RETURN:
+    if ast.count(t, t.a[n]) != 0 and st.in_defer and st.in_lit == 1: df_fail(t, &x, allow, "return", "return in a defer function has no effect", 1.0, n)
+  elif k == ast.N_CALL:
+    let rec = is_ident(t, t.a[n], "recover")
+    if not st.in_defer and rec: df_fail(t, &x, allow, "recover", "recover must be called inside a deferred function", 0.8, n)
+    elif st.in_defer and st.in_lit == 0 and rec: df_fail(t, &x, allow, "immediaterecover", "recover must be called inside a deferred function, this is executing recover immediately", 1.0, n)
+    return
+  elif k == ast.N_DEFER:
+    let call = t.a[n]
+    let fun = t.a[call]
+    if is_ident(t, fun, "recover"): df_fail(t, &x, allow, "immediaterecover", "recover must be called inside a deferred function, this is executing recover immediately", 1.0, n)
+    df_visit(t, &x, p, fun, DfSt(false, true, 0), allow, &kinds)
+    for a in ast.items(t, t.b[call]):
+      if nk(t, a) == ast.N_FUNCLIT: continue
+      df_visit(t, &x, p, a, DfSt(false, true, 0), allow, &kinds)
+    if st.in_loop: df_fail(t, &x, allow, "loop", "prefer not to defer inside loops", 1.0, n)
+    let fk = nk(t, fun)
+    if fk == ast.N_CALL: df_fail(t, &x, allow, "callchain", "prefer not to defer chains of function calls", 1.0, fun)
+    elif fk == ast.N_SELECTOR:
+      let id = t.a[fun]
+      if nk(t, id) == ast.N_IDENT:
+        let o = p.pobj[id]
+        if o >= 0 and kinds.get(o, 0) == resolve.O_TYP: df_fail(t, &x, allow, "methodcall", "be careful when deferring calls to methods without pointer receiver", 0.8, fun)
+    return
+  for i in 0..resolve.nkids(t, n): df_visit(t, &x, p, resolve.kid(t, n, i), st, allow, &kinds)
+
+# ---- deep-exit
+
+fn de_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, is_test: Bool):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_FUNCDECL:
+    if de_ignore(t, n, is_test): return
+  elif k == ast.N_EXPRSTMT:
+    let ce = t.a[n]
+    if nk(t, ce) == ast.N_CALL:
+      let fc = t.a[ce]
+      if nk(t, fc) == ast.N_SELECTOR and nk(t, t.a[fc]) == ast.N_IDENT:
+        let pk = nm(t, t.a[fc])
+        let f = nm(t, t.b[fc])
+        let args = t.b[ce]
+        if exit_call(pk, f, t, args):
+          var msg = "calls to " + pk + "." + f + " only in main() or init() functions"
+          if pk == "flag" and f == "Parse": msg += "; move the call or refactor to use flag.NewFlagSet with flag.ContinueOnError"
+          elif pk == "flag" and f == "NewFlagSet" and ast.count(t, args) == 2 and is_pkg_dot(t, ast.item(t, args, 1), "flag", "ExitOnError"): msg = "calls to flag.NewFlagSet with flag.ExitOnError only in main() or init() functions"
+          add_node(t, &x, "deep-exit", msg, 1.0, ce)
+  for i in 0..resolve.nkids(t, n): de_visit(t, &x, resolve.kid(t, n, i), is_test)
+
+fn de_ignore(t: ast.Ast, fd: Int, is_test: Bool) -> Bool:
+  let name = nm(t, t.b[fd])
+  if name == "init" or name == "main": return true
+  if is_test and name == "TestMain": return true
+  if not is_test or not name.startswith("Example"): return false
+  let np = ast.count(t, t.b[t.c[fd]])
+  if name.len == 7: return np == 0
+  let cs = name[7..name.len].codes()
+  if cs.len > 0 and chr(cs[0]).is_lower(): return false
+  return np == 0
+
+# ---- redundant-test-main-exit
+
+fn field_type_name(t: ast.Ast, e: Int) -> Str:
+  let k = nk(t, e)
+  if k == ast.N_IDENT: return nm(t, e)
+  if k == ast.N_SELECTOR: return field_type_name(t, t.a[e]) + "." + field_type_name(t, t.b[e])
+  if k == ast.N_STAR: return "*" + field_type_name(t, t.a[e])
+  if k == ast.N_INDEX and ast.count(t, t.b[e]) == 1: return field_type_name(t, t.a[e]) + "[" + field_type_name(t, ast.item(t, t.b[e], 0)) + "]"
+  if k == ast.N_ARRAYTYPE: return "[]" + field_type_name(t, t.b[e])
+  if k == ast.N_IFACETYPE: return "interface{{}}"
+  return "UNHANDLED_TYPE"
+
+fn type_names(t: ast.Ast, l: Int) -> [Str]:
+  var out: [Str] = []
+  for f in ast.items(t, l):
+    let tn = field_type_name(t, t.b[f])
+    let c = ast.count(t, t.a[f])
+    if t.a[f] < 0 or c == 0:
+      out.push(tn)
+      continue
+    for _ in 0..c: out.push(tn + "")
+  return out
+
+type RtSt:
+  m: Str
+  writes: {Str: Int}
+  runs: {Str: Int}    # name -> end offset of the statement assigning m.Run() to it
+
+fn redundant_test_main_exit(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for fd in ast.items(t, t.c[root]):
+    if t.k[fd] != ast.N_FUNCDECL or t.a[fd] > 0 or t.d[fd] <= 0: continue
+    if nm(t, t.b[fd]) != "TestMain": continue
+    let ft = t.c[fd]
+    if type_names(t, t.c[ft]).len != 0: continue
+    let pn = type_names(t, t.b[ft])
+    if pn.len != 1 or pn[0] != "*testing.M": continue
+    let f0 = ast.item(t, t.b[ft], 0)
+    if ast.count(t, t.a[f0]) != 1: continue
+    var st = RtSt(nm(t, ast.item(t, t.a[f0], 0)), {}, {})
+    let body = t.d[fd]
+    rt_writes(t, body, &st)
+    for s in ast.items(t, t.a[body]): rt_collect(t, s, &st)
+    rt_exits(t, &x, body, st)
+
+fn rt_write(t: ast.Ast, e: Int, var st: RtSt):
+  let id = unparen(t, e)
+  if nk(t, id) != ast.N_IDENT or nm(t, id) == "_": return
+  st.writes[nm(t, id)] = st.writes.get(nm(t, id), 0) + 1
+
+fn rt_writes(t: ast.Ast, n: Int, var st: RtSt):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_ASSIGN:
+    for e in ast.items(t, t.a[n]): rt_write(t, e, &st)
+  elif k == ast.N_VALUESPEC:
+    if ast.count(t, t.c[n]) > 0:
+      for e in ast.items(t, t.a[n]): rt_write(t, e, &st)
+  elif k == ast.N_INCDEC: rt_write(t, t.a[n], &st)
+  elif k == ast.N_UNARY:
+    if t.f[n] == T_AND: rt_write(t, t.a[n], &st)
+  elif k == ast.N_RANGE:
+    rt_write(t, t.a[n], &st)
+    rt_write(t, t.b[n], &st)
+  for i in 0..resolve.nkids(t, n): rt_writes(t, resolve.kid(t, n, i), &st)
+
+fn rt_collect(t: ast.Ast, s: Int, var st: RtSt):
+  var name = -1
+  var value = -1
+  let k = nk(t, s)
+  if k == ast.N_ASSIGN:
+    if ast.count(t, t.a[s]) != 1 or ast.count(t, t.b[s]) != 1 or (t.f[s] != T_ASSIGN and t.f[s] != T_DEFINE): return
+    let l = unparen(t, ast.item(t, t.a[s], 0))
+    if nk(t, l) == ast.N_IDENT: name = l
+    value = ast.item(t, t.b[s], 0)
+  elif k == ast.N_DECLSTMT:
+    let gd = t.a[s]
+    let specs = ast.items(t, t.a[gd])
+    if specs.len != 1: return
+    let vs = specs[0]
+    if nk(t, vs) != ast.N_VALUESPEC: return
+    if ast.count(t, t.a[vs]) != 1 or ast.count(t, t.c[vs]) != 1: return
+    name = ast.item(t, t.a[vs], 0)
+    value = ast.item(t, t.c[vs], 0)
+  else: return
+  if name > 0 and rt_is_run(t, value, st): st.runs[nm(t, name)] = t.end[s]
+
+fn rt_is_run(t: ast.Ast, e: Int, st: RtSt) -> Bool:
+  let ce = unparen(t, e)
+  if nk(t, ce) != ast.N_CALL: return false
+  let se = t.a[ce]
+  if nk(t, se) != ast.N_SELECTOR or nm(t, t.b[se]) != "Run": return false
+  return is_ident(t, unparen(t, t.a[se]), st.m)
+
+fn rt_exits(t: ast.Ast, var x: revive_core.Ctx, n: Int, st: RtSt):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    var pk = ""
+    if is_pkg_dot(t, t.a[n], "os", "Exit"): pk = "os"
+    elif is_pkg_dot(t, t.a[n], "syscall", "Exit"): pk = "syscall"
+    if pk != "" and ast.count(t, t.b[n]) == 1:
+      let a = unparen(t, ast.item(t, t.b[n], 0))
+      var hit = false
+      if nk(t, a) == ast.N_IDENT:
+        let nmv = nm(t, a)
+        hit = nmv in st.runs and st.writes.get(nmv, 0) == 1 and st.runs[nmv] < t.pos[a]
+      else: hit = rt_is_run(t, a, st)
+      if hit: add_node(t, &x, "redundant-test-main-exit", "redundant call to " + pk + ".Exit in TestMain function, the test runner will handle it automatically as of Go 1.15", 1.0, n)
+  for i in 0..resolve.nkids(t, n): rt_exits(t, &x, resolve.kid(t, n, i), st)
