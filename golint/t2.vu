@@ -292,8 +292,9 @@ fn src_funcs(g: tc.Prog, s: gossa.S) -> [Int]:
     for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
       if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
       let o = gossa.obj(g, pi, gossa.nb(g, pi, d))
-      if o < 0 or not (o in s.fbyobj): continue
-      add_anons(s, s.fbyobj[o], &funcs)
+      if o < 0: continue
+      if o in s.fbyobj: add_anons(s, s.fbyobj[o], &funcs)
+      elif o in s.blanks: add_anons(s, s.blanks[o], &funcs)
   return funcs
 
 fn add_anons(s: gossa.S, f: Int, var out: [Int]):

@@ -176,6 +176,8 @@ type S:
   noret_on: Bool = true
   lite: Bool = false           # leave out what no linter reads (package-level tables of constants)
   vnum: [Int] = []             # register numbers (-1: not a register)
+  blanks: {Int: Int} = {}      # (build_blanks) a function named _: its object -> its function
+  blanks_done: Bool = false
 
 # ---- tree helpers
 
@@ -4478,6 +4480,35 @@ fn build_pkg_facts(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, src
     build_body(&g, fs, &s, f)
   number_all(&s)
   return s
+
+# The functions declared with the name _ (go/ssa v0.50 builds them, and buildssa's SrcFuncs has
+# them; build_pkg leaves them out): built after the others, so what the other linters read is
+# unchanged; blanks maps each declaration's object to its function.
+fn build_blanks(var g: tc.Prog, fs: Fs, var s: S):
+  if s.blanks_done: return
+  s.blanks_done = true
+  let pi = s.pi
+  let roots = cp(g.pk[pi].roots)
+  var decls: [Int] = []
+  for fi in 0..roots.len:
+    for d in its(g, pi, nc(g, pi, roots[fi])):
+      if k(g, pi, d) != ast.N_FUNCDECL: continue
+      let id = nb(g, pi, d)
+      let o = obj(g, pi, id)
+      if o < 0 or nm(g, pi, id) != "_": continue
+      s.file = fi
+      let f = new_fn(&s, "_", d, -1, o, tc.obj_type(&g, fs, o), true)
+      s.fns[f].file = fi
+      s.vpos[s.fns[f].val] = npos(g, s, id)
+      if na(g, pi, d) >= 0: s.fns[f].recv_t = method_recv_type(&g, fs, o)
+      if o in g.otp: s.fns[f].tparams = true
+      s.blanks[o] = f
+      decls.push(f)
+  if decls.len == 0: return
+  for f in decls:
+    s.file = s.fns[f].file
+    build_body(&g, fs, &s, f)
+  number_all(&s)
 
 fn build_init(var g: tc.Prog, fs: Fs, var s: S, fi: Int):
   let pi = s.pi
