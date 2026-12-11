@@ -1,0 +1,997 @@
+# exhaustruct_v5 (dev.gaijin.team/go/exhaustruct/v5 v5.2.0): composite literals of structs that leave
+# required fields out, the //exhaustruct: directives (in the package's files and in the files declaring
+# the structs it uses, read from disk; GOROOT's are never read), and the v4 struct tag's migration.
+
+import ast
+import pkg
+import tc
+import cfg
+import rx
+import scan
+import printers
+import sc_g3
+import tail_core
+from tail_core import L
+
+# ---- directives
+
+# The directives a file sets, by target line, and the diagnostics its comments get (offset, message)
+type ExFile:
+  lines: {Int: [Str]}
+  dpos: [Int]
+  dmsg: [Str]
+
+fn ex_comment_body(t: Str) -> Str:
+  if t.startswith("//"): return t[2..t.len]
+  if t.startswith("/*"):
+    var b = t[2..t.len]
+    if b.endswith("*/"): b = b[0..b.len - 2]
+    return b
+  return t + ""
+
+fn ex_valid(d: Str) -> Bool:
+  return d == "ignore" or d == "enforce" or d == "optional"
+
+fn ex_idx_any(s: Str, chars: Str) -> Int:
+  for i in 0..s.len:
+    if chars.find(s[i..i + 1]) >= 0: return i
+  return -1
+
+# directive.Parse: found, the directives, the errors' messages
+fn ex_parse(text: Str, var dirs: [Str], var errs: [Str]) -> Bool:
+  let body = ex_comment_body(text)
+  if not body.startswith("exhaustruct:"): return false
+  let rest = body[12..body.len]
+  var list = rest + ""
+  var prose = ""
+  let idx = ex_idx_any(rest, " \t\n")
+  if idx >= 0:
+    list = rest[0..idx]
+    prose = rest[idx..rest.len]
+  if list == "":
+    errs.push("empty directive")
+    return true
+  var dups = false
+  for part in list.split(","):
+    if part == "": continue
+    if not ex_valid(part):
+      errs.push("unknown directive (directive=" + part + ")")
+      continue
+    if part in dirs:
+      dups = true
+      continue
+    dirs.push(part + "")
+  if dups: errs.push("duplicate directives")
+  if dirs.len == 0 and errs.len == 0: errs.push("empty directive")
+  if list.endswith(","):
+    var p = prose + ""
+    while p.len > 0 and (p[0] == ' ' or p[0] == '\t' or p[0] == '\n'): p = p[1..p.len]
+    let j = ex_idx_any(p, " \t\n,")
+    let w = p[0..j] if j >= 0 else p
+    if ex_valid(w): errs.push("directive after a space is not read (directive=" + w + ")")
+  return true
+
+type ExPD:
+  pos: Int
+  line: Int
+  eline: Int
+  target: Int
+  dirs: [Str]
+
+# parseFileDirectives over a parsed file (file fi of p)
+fn ex_scan(p: pkg.Pkg, fi: Int) -> ExFile:
+  var out = ExFile({}, [], [])
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  let lines = p.lines[fi]
+  let gs = ex_groups(p, fi)
+  var pds: [ExPD] = []
+  var g = 0
+  while g < gs.len:
+    let a = gs[g]
+    let b = gs[g + 1]
+    g += 2
+    var has = false
+    let gend = cm[3 * b + 1]
+    for k in a..b + 1:
+      let st = cm[3 * k]
+      let en = cm[3 * k + 1]
+      var dirs: [Str] = []
+      var errs: [Str] = []
+      if not ex_parse(src[st..en], &dirs, &errs): continue
+      for e in errs:
+        out.dpos.push(st)
+        out.dmsg.push(e)
+      if dirs.len == 0: continue
+      if has:
+        out.dpos.push(st)
+        out.dmsg.push("multiple exhaustruct directives in a single comment group, ignoring")
+        continue
+      has = true
+      pds.push(ExPD(st, pkg.line_of(lines, st), pkg.line_of(lines, en), pkg.line_of(lines, gend) + 1, dirs))
+  if pds.len == 0: return out
+  # (inline directives: the code on the comment's lines)
+  var asked: {Int: Bool} = {}
+  for d in pds:
+    asked[d.line] = true
+    asked[d.eline] = true
+  var code: {Int: Int} = {}
+  let t = p.t
+  var st = [p.roots[fi]]
+  while st.len > 0:
+    let n = st.pop()
+    if t.k[n] != ast.N_LIST:
+      let sl = pkg.line_of(lines, t.pos[n])
+      let el = pkg.line_of(lines, t.end[n])
+      if el != sl and el in asked:
+        if not (el in code) or sl > code[el]: code[el] = sl
+      if sl in asked: code[sl] = sl
+    ex_kids(t, n, &st)
+  for i in 0..pds.len:
+    if pds[i].line in code: pds[i].target = code[pds[i].line]
+    elif pds[i].eline in code: pds[i].target = code[pds[i].eline]
+  # (one directive per target line: the first)
+  var order: [Int] = []
+  for i in 0..pds.len: order.push(i)
+  order.sort(by: fn(x, y) => pds[x].pos < pds[y].pos)
+  for i in order:
+    let tg = pds[i].target
+    if tg in out.lines:
+      out.dpos.push(pds[i].pos)
+      out.dmsg.push("directive ignored, conflicting directive already exists for the same target line")
+      continue
+    var ds: [Str] = []
+    for x in pds[i].dirs: ds.push(x + "")
+    out.lines[tg] = ds
+  return out
+
+fn ex_kids(t: ast.Ast, n: Int, var st: [Int]):
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    var i = t.b[n] - 1
+    while i >= 0:
+      st.push(t.L[t.a[n] + i])
+      i -= 1
+    return
+  for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+    if x <= 0: continue
+    st.push(x)
+
+# go/parser's comment groups: first and last comment index of each
+fn ex_groups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  let n3 = cm.len / 3
+  while i < n3:
+    let gs = i
+    var n = 1
+    if cm[3 * i + 2] > 0 and pkg.line_of(lines, cm[3 * i + 2]) == pkg.line_of(lines, cm[3 * i]): n = 0
+    var endl = pkg.line_of(lines, cm[3 * i + 1])
+    var j = i + 1
+    while j < n3 and cm[3 * j + 2] == cm[3 * gs + 2] and pkg.line_of(lines, cm[3 * j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[3 * j + 1])
+      j += 1
+    out.push(gs)
+    out.push(j - 1)
+    i = j
+  return out
+
+# ---- the run's state
+
+type ExSF:
+  pkg: Str
+  names: [Str]
+  exp: [Bool]
+  enf: [Bool]
+  opt: [Bool]
+  emb: [Int]      # the embedded struct's ExSF key, or -1
+
+type ExItem:
+  name: Str
+  exported: Bool
+  enforced: Bool
+  optional: Bool
+  penf: Bool
+  popt: Bool
+  shadowed: Bool
+  emb: Int        # index of its fields in ExStruct.fs, or -1
+
+type ExFields:
+  pkg: Str
+  items: [ExItem]
+
+type ExStruct:
+  name: Str
+  full: Str
+  pkgname: Str
+  fs: [ExFields]
+  paths: {Str: [Int]}
+  enforced: Bool
+  ignored: Bool
+  optional: Bool
+  penf: Bool
+  pign: Bool
+  popt: Bool
+  allow_empty: Bool
+
+type Ex:
+  files: {Str: ExFile}
+  sfs: {Int: ExSF}
+  enforce: [rx.Rx]
+  ignore: [rx.Rx]
+  optional: [rx.Rx]
+  allow: [rx.Rx]
+
+fn ex_pats(c: cfg.Cfg, key: Str) -> [rx.Rx]:
+  var out: [rx.Rx] = []
+  for p in tail_core.sstrs(c, "exhaustruct_v5", key): out.push(rx.compile("^(?:" + p + ")$"))
+  return out
+
+fn ex_match(ps: [rx.Rx], s: Str) -> Bool:
+  for r in ps:
+    if rx.matches(r, s): return true
+  return false
+
+fn ex_match_except(ps: [rx.Rx], s: Str, ex: Str) -> Bool:
+  for r in ps:
+    if rx.matches(r, s) and not rx.matches(r, ex): return true
+  return false
+
+fn ex_pkgpath(g: tc.Prog, pi: Int) -> Str:
+  var pp = g.pk[pi].path + ""
+  let sp = pp.find(" ")
+  if sp > 0: pp = pp[0..sp]
+  return pp
+
+# The file (path) of node n of package q and its source; "" when it can't be read or is GOROOT's
+fn ex_file_of(g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, q: Int, fi: Int, var src: Str) -> Str:
+  if q == pi:
+    src = p.srcs[fi] + ""
+    return p.paths[fi] + ""
+  let di = g.pk[q].dpi
+  if di < 0 or fi >= g.pk[q].flf.len: return ""
+  let lf = g.pk[q].flf[fi]
+  if lf < 0 or lf >= g.dps[di].value.paths.len: return ""
+  let path = g.dps[di].value.paths[lf] + ""
+  if g.goroot != "" and (path == g.goroot or path.startswith(g.goroot + "/")): return ""
+  src = fs.read(path) else ""
+  if src == "": return ""
+  return path
+
+# The directives at node n's line (n of package q)
+fn ex_lookup(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, q: Int, n: Int) -> [Str]:
+  if n <= 0: return []
+  let fi = g.pk[q].t.file[n]
+  var src = ""
+  let path = ex_file_of(g, fs, p, pi, q, fi, &src)
+  if path == "": return []
+  if not (path in ex.files):
+    var tp = pkg.new_pkg(".")
+    var kw = scan.keywords()
+    if pkg.add_file(&tp, path, src + "", &kw) or true:
+      ex.files[path] = ex_scan(tp, 0)
+  var ls: [Int] = [0]
+  for i in 0..src.len:
+    if src[i] == '\n': ls.push(i + 1)
+  let line = pkg.line_of(ls, g.pk[q].t.pos[n])
+  if line in ex.files[path].lines:
+    var out: [Str] = []
+    for d in ex.files[path].lines[line]: out.push(d + "")
+    return out
+  return []
+
+# resolveStructFields (cached by the struct type)
+fn ex_sf(var ex: Ex, var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, u: Int) -> Int:
+  if u in ex.sfs: return u
+  var sf = ExSF("", [], [], [], [], [])
+  ex.sfs[u] = ExSF("", [], [], [], [], [])
+  for o in tc.tlist(g, u):
+    var oo = o
+    if oo in g.oorig: oo = g.oorig[oo]
+    let q = g.opkg[oo]
+    if sf.pkg == "" and q >= 0: sf.pkg = ex_pkgpath(g, q)
+    let nm = g.oname[oo] + ""
+    sf.names.push(nm)
+    sf.exp.push(ex_exported(nm))
+    var emb = -1
+    if g.orecv[oo] == 1:
+      let ft = tc.obj_type(&g, fs, o)
+      if ft > 0:
+        let fu = tc.under(&g, fs, ft)
+        if fu > 0 and g.tk[fu] == tc.TY_STRUCT: emb = ex_sf(&ex, &g, fs, p, pi, fu)
+    sf.emb.push(emb)
+    var ds: [Str] = []
+    if q >= 0: ds = ex_lookup(&ex, g, fs, p, pi, q, g.onode[oo])
+    sf.enf.push("enforce" in ds)
+    sf.opt.push("optional" in ds)
+  ex.sfs[u] = sf
+  return u
+
+fn ex_exported(nm: Str) -> Bool:
+  if nm.len == 0: return false
+  for cp in nm.codes():
+    if cp >= 65 and cp <= 90: return true
+    if cp < 128: return false
+    let s = chr(cp)
+    return s.upper() == s and s.lower() != s
+  return false
+
+# levelFields: s's fields at one level, and the embedded structs below them (item index, ExSF key)
+fn ex_level(ex: Ex, var s: ExStruct, key: Int, var pend: [Int]) -> Int:
+  let sf = ex.sfs[key]
+  var spath = s.full + ""
+  let li = s.full.rfind(".")
+  if li >= 0: spath = s.full[0..li]
+  let external = sf.pkg != spath
+  var f = ExFields(sf.pkg + "", [])
+  for i in 0..sf.names.len:
+    if external and not sf.exp[i] and sf.emb[i] < 0: continue
+    let fp = s.full + "#" + sf.names[i]
+    f.items.push(ExItem(sf.names[i] + "", sf.exp[i], sf.enf[i], sf.opt[i], ex_match_except(ex.enforce, fp, s.full), ex_match_except(ex.optional, fp, s.full), false, -1))
+    if sf.emb[i] >= 0:
+      pend.push(s.fs.len)
+      pend.push(f.items.len - 1)
+      pend.push(sf.emb[i])
+  s.fs.push(f)
+  return s.fs.len - 1
+
+fn ex_build(ex: Ex, var s: ExStruct, key: Int):
+  var level: [Int] = []
+  let _ = ex_level(ex, &s, key, &level)
+  var opened: {Int: Bool} = {}
+  opened[key] = true
+  while level.len > 0:
+    var occ: {Int: Int} = {}
+    var q = 0
+    while q < level.len:
+      occ[level[q + 2]] = occ.get(level[q + 2], 0) + 1
+      q += 3
+    var next: [Int] = []
+    q = 0
+    while q < level.len:
+      let ow = level[q]
+      let it = level[q + 1]
+      let k = level[q + 2]
+      q += 3
+      if k in opened or occ[k] > 1: continue
+      opened[k] = true
+      let sub = ex_level(ex, &s, k, &next)
+      s.fs[ow].items[it].emb = sub
+    for k, _ in occ: opened[k] = true
+    level = next
+
+fn ex_pkey(pkgpath: Str, name: Str) -> Str:
+  if ex_exported(name): return name + ""
+  return pkgpath + "." + name
+
+# indexPromotion
+fn ex_index(var s: ExStruct):
+  var paths: {Str: [Int]} = {}
+  var blocked: {Str: Bool} = {}
+  # (a level: field set index, then its path)
+  var lv_fs: [Int] = [0]
+  var lv_path: [[Int]] = [[]]
+  while lv_fs.len > 0:
+    var at: {Str: Int} = {}
+    for f in lv_fs:
+      for it in s.fs[f].items:
+        let k = ex_pkey(s.fs[f].pkg, it.name)
+        at[k] = at.get(k, 0) + 1
+    var nfs: [Int] = []
+    var npath: [[Int]] = []
+    for li in 0..lv_fs.len:
+      let f = lv_fs[li]
+      for i in 0..s.fs[f].items.len:
+        var path: [Int] = []
+        for x in lv_path[li]: path.push(x)
+        path.push(i)
+        let k = ex_pkey(s.fs[f].pkg, s.fs[f].items[i].name)
+        let sh = (k in blocked) or at[k] > 1
+        s.fs[f].items[i].shadowed = sh
+        if not sh:
+          var pc: [Int] = []
+          for x in path: pc.push(x)
+          paths[k] = pc
+        if s.fs[f].items[i].emb >= 0:
+          nfs.push(s.fs[f].items[i].emb)
+          npath.push(path)
+    for k, _ in at: blocked[k] = true
+    lv_fs = nfs
+    lv_path = npath
+  s.paths = paths
+
+# ---- the check
+
+fn ex_unreachable(it: ExItem, external: Bool) -> Bool:
+  return it.shadowed or (external and not it.exported)
+
+fn ex_required(s: ExStruct, it: ExItem, external: Bool) -> Bool:
+  if ex_unreachable(it, external): return false
+  if it.enforced: return true
+  if it.optional: return false
+  if it.penf: return true
+  if it.popt: return false
+  if s.optional or s.popt: return false
+  return true
+
+fn ex_opted_out(it: ExItem) -> Bool:
+  return it.optional or it.popt
+
+# keyGroups as a set of paths: "i/j/k" named, and every prefix "i/j/" has children
+fn ex_names(groups: {Str: Bool}, prefix: Str, i: Int) -> Bool:
+  return (prefix + "{i}") in groups
+
+fn ex_has_child(groups: {Str: Bool}, prefix: Str, i: Int) -> Bool:
+  return (prefix + "{i}/") in groups
+
+fn ex_skipped_in(s: ExStruct, f: Int, groups: {Str: Bool}, prefix: Str, haskids: Bool, caller: Str, cnp: Bool, var missing: [Str]):
+  let external = s.fs[f].pkg != caller
+  for i in 0..s.fs[f].items.len:
+    let it = s.fs[f].items[i]
+    if haskids and ex_names(groups, prefix, i): continue
+    if it.name == "_": continue
+    if not ex_required(s, it, external):
+      ex_skipped_under(s, it, groups, prefix + "{i}/", haskids and ex_has_child(groups, prefix, i), caller, external, cnp, &missing)
+      continue
+    if haskids and ex_has_child(groups, prefix, i) and it.emb >= 0:
+      ex_skipped_in(s, it.emb, groups, prefix + "{i}/", true, caller, cnp, &missing)
+      continue
+    missing.push(it.name + "")
+
+fn ex_skipped_under(s: ExStruct, it: ExItem, groups: {Str: Bool}, prefix: Str, haskids: Bool, caller: Str, external: Bool, cnp: Bool, var missing: [Str]):
+  if it.emb < 0 or ex_opted_out(it): return
+  if cnp:
+    ex_skipped_in(s, it.emb, groups, prefix, haskids, caller, cnp, &missing)
+    return
+  if not ex_unreachable(it, external) and ex_requires_below(s, it.emb, caller): missing.push(it.name + "")
+
+fn ex_requires_below(s: ExStruct, f: Int, caller: Str) -> Bool:
+  let external = s.fs[f].pkg != caller
+  for it in s.fs[f].items:
+    if it.name == "_" or ex_unreachable(it, external): continue
+    if ex_required(s, it, external): return true
+    if it.emb >= 0 and not ex_opted_out(it) and ex_requires_below(s, it.emb, caller): return true
+  return false
+
+# Struct.SkippedFields
+fn ex_skipped(s: ExStruct, t: ast.Ast, lit: Int, caller: Str, cnp: Bool) -> [Str]:
+  let elts = ast.items(t, t.b[lit])
+  var missing: [Str] = []
+  let named = elts.len > 0 and t.k[elts[0]] == ast.N_KEYVALUE
+  if named or elts.len == 0:
+    var groups: {Str: Bool} = {}
+    var any = false
+    for e in elts:
+      if t.k[e] != ast.N_KEYVALUE: continue
+      let key = t.a[e]
+      if key <= 0 or t.k[key] != ast.N_IDENT: continue
+      let pk = ex_pkey(caller, tail_core.nm(t, key))
+      if not (pk in s.paths): continue
+      let path = s.paths[pk]
+      if path.len == 1 or (cnp and path.len > 1):
+        var pre = ""
+        for j in 0..path.len - 1:
+          pre += "{path[j]}/"
+          groups[pre] = true
+        groups[pre + "{path[path.len - 1]}"] = true
+        any = true
+    ex_skipped_in(s, 0, groups, "", true, caller, cnp, &missing)
+    return missing
+  let items = s.fs[0].items
+  if elts.len >= items.len: return missing
+  let external = s.fs[0].pkg != caller
+  for i in elts.len..items.len:
+    if ex_required(s, items[i], external): missing.push(items[i].name + "")
+  return missing
+
+# ---- the visitor
+
+fn ex_unparen(t: ast.Ast, e: Int) -> Int:
+  var x = e
+  while x > 0 and t.k[x] == ast.N_PAREN: x = t.a[x]
+  return x
+
+fn ex_is_stmt(k: Int) -> Bool:
+  return k >= 40 and k <= 59
+
+fn ex_carrier(k: Int) -> Bool:
+  return k != ast.N_FILE and k != ast.N_FIELD and k != ast.N_LIST
+
+# enclosingOfLiteral: the parent past parens and &, and the child under it (-1, -1 for none)
+fn ex_enclosing(t: ast.Ast, stack: [Int], var child: Int) -> Int:
+  child = stack[stack.len - 1]
+  var i = stack.len - 1
+  while i > 0:
+    let pn = stack[i - 1]
+    if t.k[pn] == ast.N_LIST:
+      i -= 1
+      continue
+    if t.k[pn] == ast.N_PAREN:
+      child = pn
+      i -= 1
+      continue
+    if t.k[pn] == ast.N_UNARY:
+      if t.f[pn] == scan.T_AND:
+        child = pn
+        i -= 1
+        continue
+      return -1
+    return pn
+  return -1
+
+fn ex_struct_pos_from_expr(t: ast.Ast, e0: Int) -> Int:
+  var e = e0
+  if e > 0 and t.k[e] == ast.N_STAR: e = t.a[e]
+  if e > 0 and t.k[e] == ast.N_STRUCTTYPE: return e
+  return -1
+
+# findAnonymousStructPos: the struct type node that declares an anonymous struct literal's type
+fn ex_anon_pos(t: ast.Ast, stack: [Int]) -> Int:
+  let lit = stack[stack.len - 1]
+  if t.a[lit] > 0 and t.f[lit] != 1:
+    if t.k[t.a[lit]] == ast.N_STRUCTTYPE: return t.a[lit]
+    return -1
+  var mapkey = false
+  var prev = lit
+  var i = stack.len - 2
+  while i >= 0:
+    let pn = stack[i]
+    if t.k[pn] == ast.N_LIST:
+      i -= 1
+      continue
+    if t.k[pn] == ast.N_KEYVALUE:
+      mapkey = t.a[pn] == prev
+      prev = pn
+      i -= 1
+      continue
+    if t.k[pn] == ast.N_COMPOSITE:
+      let ty = t.a[pn]
+      if ty <= 0 or t.f[pn] == 1: return -1
+      if t.k[ty] == ast.N_ARRAYTYPE: return ex_struct_pos_from_expr(t, t.b[ty])
+      if t.k[ty] == ast.N_MAPTYPE: return ex_struct_pos_from_expr(t, t.a[ty] if mapkey else t.b[ty])
+      return -1
+    return -1
+  return -1
+
+fn exhaustruct(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "exhaustruct_v5"
+  var ex = Ex({}, {}, ex_pats(c, "enforce-patterns"), ex_pats(c, "ignore-patterns"), ex_pats(c, "optional-patterns"), ex_pats(c, "allow-empty-patterns"))
+  let allow_empty = tail_core.sbool(c, LN, "allow-empty", false)
+  let allow_ret = tail_core.sbool(c, LN, "allow-empty-returns", false)
+  let allow_decl = tail_core.sbool(c, LN, "allow-empty-declarations", false)
+  let allow_blank = tail_core.sbool(c, LN, "allow-empty-blank-assignments", false)
+  let explicit = tail_core.sbool(c, LN, "explicit-mode", false)
+  let caller = ex_pkgpath(g, pi)
+  let cnp = tc.go_minor(fs, g.mod_dir) >= 27
+  var cache: {Str: ExStruct} = {}
+  # the package's files' directive diagnostics
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let path = p.paths[fi] + ""
+    if not (path in ex.files): ex.files[path] = ex_scan(p, fi)
+    for k in 0..ex.files[path].dpos.len: l.out.push(pkg.Issue(fi, ex.files[path].dpos[k], LN, ex.files[path].dmsg[k] + "", l.out.len, -1, "", false, ""))
+  for stack in ex_collect(g, pi, p):
+    ex_literal(&ex, &g, fs, &l, p, c, &cache, stack, caller, cnp, allow_empty, allow_ret, allow_decl, allow_blank, explicit)
+  ex_tags(g, &l, p, &ex, fs)
+
+# Every composite literal's ancestors (itself last), in preorder
+fn ex_collect(g: tc.Prog, pi: Int, p: pkg.Pkg) -> [[Int]]:
+  let t = g.pk[pi].t
+  var out: [[Int]] = []
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    var st = [g.pk[pi].roots[fi]]
+    var depth = [0]
+    var stack: [Int] = []
+    while st.len > 0:
+      let n = st.pop()
+      let d = depth.pop()
+      while stack.len > d:
+        let _ = stack.pop()
+      stack.push(n)
+      if t.k[n] == ast.N_COMPOSITE:
+        var cp: [Int] = []
+        for x in stack: cp.push(x)
+        out.push(cp)
+      let before = st.len
+      ex_kids(t, n, &st)
+      for _ in before..st.len: depth.push(d + 1)
+  return out
+
+# The type expression of a composite literal (of the target package): its own, or for an elided one,
+# the element type of the literal around it (named slice and map types followed to their
+# declarations); -1 when unknown
+fn ex_type_expr(g: tc.Prog, pi: Int, stack: [Int], at: Int) -> Int:
+  let t = g.pk[pi].t
+  let lit = stack[at]
+  if t.a[lit] > 0 and t.f[lit] != 1: return t.a[lit]
+  var mapkey = false
+  var prev = lit
+  var i = at - 1
+  while i >= 0:
+    let pn = stack[i]
+    if t.k[pn] == ast.N_LIST:
+      i -= 1
+      continue
+    if t.k[pn] == ast.N_KEYVALUE:
+      mapkey = t.a[pn] == prev
+      prev = pn
+      i -= 1
+      continue
+    if t.k[pn] != ast.N_COMPOSITE: return -1
+    var pe = ex_type_expr(g, pi, stack, i)
+    var guard = 0
+    while pe > 0 and guard < 20:
+      guard += 1
+      if t.k[pe] == ast.N_PAREN:
+        pe = t.a[pe]
+        continue
+      if t.k[pe] == ast.N_IDENT:
+        let o = g.pk[pi].use[pe]
+        if o >= 0 and g.ok[o] == tc.O_TYPE and g.opkg[o] == pi and g.odecl[o] > 0 and t.k[g.odecl[o]] == ast.N_TYPESPEC:
+          pe = t.c[g.odecl[o]]
+          continue
+        return -1
+      break
+    if pe <= 0: return -1
+    var el = -1
+    if t.k[pe] == ast.N_ARRAYTYPE: el = t.b[pe]
+    elif t.k[pe] == ast.N_MAPTYPE: el = t.a[pe] if mapkey else t.b[pe]
+    else: return -1
+    if el > 0 and t.k[el] == ast.N_STAR: el = t.a[el]
+    return el
+  return -1
+
+# An alias's type name when the literal's type is one (-1: none)
+fn ex_alias_tn(g: tc.Prog, pi: Int, stack: [Int]) -> Int:
+  let t = g.pk[pi].t
+  var te = ex_type_expr(g, pi, stack, stack.len - 1)
+  if te <= 0: return -1
+  if t.k[te] == ast.N_INDEX: te = t.a[te]
+  var id = te
+  if t.k[te] == ast.N_SELECTOR: id = t.b[te]
+  if t.k[id] != ast.N_IDENT: return -1
+  let o = g.pk[pi].use[id]
+  if o >= 0 and g.ok[o] == tc.O_TYPE and g.odecl[o] > 0:
+    let q = g.opkg[o]
+    if q >= 0 and g.pk[q].t.k[g.odecl[o]] == ast.N_TYPESPEC and g.pk[q].t.f[g.odecl[o]] == 1: return o
+  return -1
+
+fn ex_literal(var ex: Ex, var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, var cache: {Str: ExStruct}, stack: [Int], caller: Str, cnp: Bool, allow_empty: Bool, allow_ret: Bool, allow_decl: Bool, allow_blank: Bool, explicit: Bool):
+  let pi = l.pi
+  let lit = stack[stack.len - 1]
+  let fi = g.pk[pi].t.file[lit]
+  var ty = tc.expr(&g, fs, pi, fi, lit, -1)
+  if ty <= 0: return
+  var tn = ex_alias_tn(g, pi, stack)
+  if tn < 0 and g.tk[ty] == tc.TY_NAMED: tn = g.ta[ty]
+  if g.tk[ty] == tc.TY_PTR:
+    ty = g.ta[ty]
+    if tn < 0 and ty > 0 and g.tk[ty] == tc.TY_NAMED: tn = g.ta[ty]
+  if ty <= 0: return
+  var su = -1
+  var anon_node = -1
+  if g.tk[ty] == tc.TY_NAMED:
+    let ot = tc.obj_type(&g, fs, g.ta[ty])
+    let u = tc.under(&g, fs, ot if ot > 0 else ty)
+    if u <= 0 or g.tk[u] != tc.TY_STRUCT: return
+    su = u
+  elif g.tk[ty] == tc.TY_STRUCT:
+    su = ty
+    if tn < 0: anon_node = ex_anon_pos(g.pk[pi].t, stack)
+  else: return
+  var key = ""
+  if tn >= 0: key = "n{tn}:{su}"
+  else: key = "a{su}:{anon_node}"
+  if not (key in cache):
+    var s = ExStruct("", "", "", [], {}, false, false, false, false, false, false, false)
+    if tn >= 0:
+      let q = g.opkg[tn]
+      s.name = g.oname[tn] + ""
+      s.full = ex_pkgpath(g, q) + "." + s.name
+      s.pkgname = g.pk[q].name + ""
+    else:
+      s.name = "<anonymous>"
+      s.full = caller + ".<anonymous>"
+      s.pkgname = g.pk[pi].name + ""
+    let sk = ex_sf(&ex, &g, fs, p, pi, su)
+    ex_build(ex, &s, sk)
+    ex_index(&s)
+    var ds: [Str] = []
+    if tn >= 0 and g.opkg[tn] >= 0: ds = ex_lookup(&ex, g, fs, p, pi, g.opkg[tn], g.onode[tn])
+    elif tn < 0 and anon_node > 0: ds = ex_lookup(&ex, g, fs, p, pi, pi, anon_node)
+    s.enforced = "enforce" in ds
+    s.ignored = "ignore" in ds
+    s.optional = "optional" in ds
+    s.penf = ex_match(ex.enforce, s.full)
+    s.pign = ex_match(ex.ignore, s.full)
+    s.popt = ex_match(ex.optional, s.full)
+    s.allow_empty = ex_match(ex.allow, s.full)
+    cache[key] = s
+  var child = -1
+  let parent = ex_enclosing(g.pk[pi].t, stack, &child)
+  var err_ret = false
+  if ast.count(g.pk[pi].t, g.pk[pi].t.b[lit]) == 0 and parent > 0 and g.pk[pi].t.k[parent] == ast.N_RETURN and not allow_ret and not allow_empty:
+    err_ret = ex_error_return(&g, fs, pi, parent, lit)
+  let dirs = ex_use_dirs(&ex, g, fs, p, pi, stack)
+  ex_check(g, &l, cache[key], stack, dirs, parent, child, err_ret, caller, cnp, allow_empty, allow_ret, allow_decl, allow_blank, explicit)
+
+fn ex_use_dirs(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, stack: [Int]) -> [Str]:
+  let t = g.pk[pi].t
+  var dirs: [Str] = []
+  var i = stack.len - 1
+  while i >= 0:
+    let nd = stack[i]
+    i -= 1
+    if t.k[nd] == ast.N_LIST: continue
+    if not ex_carrier(t.k[nd]): break
+    for x in ex_lookup(&ex, g, fs, p, pi, pi, nd):
+      if not (x in dirs): dirs.push(x)
+    if ex_is_stmt(t.k[nd]): break
+  return dirs
+
+fn ex_check(g: tc.Prog, var l: L, s: ExStruct, stack: [Int], dirs: [Str], parent: Int, child: Int, err_ret: Bool, caller: Str, cnp: Bool, allow_empty: Bool, allow_ret: Bool, allow_decl: Bool, allow_blank: Bool, explicit: Bool):
+  let t = g.pk[l.pi].t
+  let lit = stack[stack.len - 1]
+  let elts = ast.items(t, t.b[lit])
+  if elts.len == 0:
+    if allow_empty or s.allow_empty: return
+    if parent > 0 and t.k[parent] == ast.N_RETURN:
+      if allow_ret: return
+      if err_ret: return
+    if parent > 0 and allow_decl and ((t.k[parent] == ast.N_ASSIGN and t.f[parent] == scan.T_DEFINE) or t.k[parent] == ast.N_VALUESPEC): return
+    if allow_blank and parent > 0:
+      if t.k[parent] == ast.N_VALUESPEC and t.c[parent] > 0:
+        let vs = ast.items(t, t.c[parent])
+        let ns = ast.items(t, t.a[parent])
+        for k in 0..vs.len:
+          if vs[k] == child and k < ns.len and ex_blank(t, ns[k]): return
+      if t.k[parent] == ast.N_ASSIGN:
+        let rs = ast.items(t, t.b[parent])
+        let ls = ast.items(t, t.a[parent])
+        for k in 0..rs.len:
+          if rs[k] == child and k < ls.len and ex_blank(t, ls[k]): return
+  # shouldCheck
+  if "ignore" in dirs: return
+  if not ("enforce" in dirs):
+    if s.ignored or s.pign: return
+    if not (s.enforced or s.penf) and explicit: return
+  let missing = ex_skipped(s, t, lit, caller, cnp)
+  if missing.len == 0: return
+  let what = "field" if missing.len == 1 else "fields"
+  tail_core.report(g, &l, lit, t.pos[lit], "exhaustruct_v5", s.pkgname + "." + s.name + " is missing {what} " + ", ".join(missing))
+
+fn ex_blank(t: ast.Ast, e: Int) -> Bool:
+  let x = ex_unparen(t, e)
+  return x > 0 and t.k[x] == ast.N_IDENT and tail_core.nm(t, x) == "_"
+
+fn ex_error_return(var g: tc.Prog, fs: Fs, pi: Int, ret: Int, lit: Int) -> Bool:
+  let cands = ex_ret_cands(g, pi, ret, lit)
+  let eu = tc.under(&g, fs, g.error_t)
+  for ri in cands:
+    let rt = tc.expr(&g, fs, pi, g.pk[pi].t.file[ri], ri, -1)
+    if rt > 0 and sc_g3.implements(&g, fs, rt, eu): return true
+  return false
+
+# The results isErrorReturnStatement types, last first
+fn ex_ret_cands(g: tc.Prog, pi: Int, ret: Int, lit: Int) -> [Int]:
+  let t = g.pk[pi].t
+  var out: [Int] = []
+  if t.a[ret] <= 0: return out
+  let rs = ast.items(t, t.a[ret])
+  var k = rs.len - 1
+  while k >= 0:
+    let ri = ex_unparen(t, rs[k])
+    k -= 1
+    if ri == lit: continue
+    if t.k[ri] == ast.N_IDENT and tail_core.nm(t, ri) == "nil": continue
+    if t.k[ri] == ast.N_UNARY and ex_unparen(t, t.a[ri]) == lit: continue
+    out.push(ri)
+  return out
+
+# ---- the v4 struct tag's migration
+
+# reflect.StructTag.Lookup
+fn ex_tag_lookup(tag0: Str, key: Str, var val: Str) -> Bool:
+  var tag = tag0 + ""
+  while tag != "":
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..tag.len]
+    if tag == "": break
+    i = 0
+    while i < tag.len and tag[i] > ' ' and tag[i] != ':' and tag[i] != '"' and tag[i] != 0x7f: i += 1
+    if i == 0 or i + 1 >= tag.len or tag[i] != ':' or tag[i + 1] != '"': break
+    let name = tag[0..i]
+    tag = tag[i + 1..tag.len]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len: break
+    let qv = tag[0..i + 1]
+    tag = tag[i + 1..tag.len]
+    if key == name:
+      val = tc.unquote(qv)
+      return true
+  return false
+
+fn ex_cut_tag(tag: Str, key: Str) -> Str:
+  var kept = ""
+  var written = 0
+  var i = 0
+  while i < tag.len:
+    let es = i
+    var j = i
+    while j < tag.len and tag[j] == ' ': j += 1
+    let ks = j
+    while j < tag.len and tag[j] > ' ' and tag[j] != ':' and tag[j] != '"' and tag[j] != 0x7f: j += 1
+    if j == ks or j + 1 >= tag.len or tag[j] != ':' or tag[j + 1] != '"': break
+    let k = tag[ks..j]
+    var e = j + 2
+    var ok = false
+    while e < tag.len:
+      if tag[e] == '"':
+        ok = true
+        e += 1
+        break
+      if tag[e] == '\\': e += 1
+      e += 1
+    if not ok: break
+    i = e
+    if k == key:
+      kept += tag[written..es]
+      written = i
+  if written == 0: return tag + ""
+  return kept + tag[written..tag.len]
+
+fn ex_can_backquote(s: Str) -> Bool:
+  for cp in s.codes():
+    if cp == 96 or cp == 0xFEFF or cp == 0xFFFD: return false
+    if cp < 32 and cp != 9: return false
+    if cp == 127: return false
+  return true
+
+fn ex_go_quote(s: Str) -> Str:
+  var out = "\""
+  for cp in s.codes():
+    if cp == 34: out += "\\\""
+    elif cp == 92: out += "\\\\"
+    elif cp == 10: out += "\\n"
+    elif cp == 9: out += "\\t"
+    elif cp == 13: out += "\\r"
+    elif cp < 32 or cp == 127:
+      let h = "0123456789abcdef"
+      out += "\\x" + h[cp / 16..cp / 16 + 1] + h[cp % 16..cp % 16 + 1]
+    else: out += chr(cp)
+  return out + "\""
+
+fn ex_remove_tag(lit: Str) -> Str:
+  var tag = tc.unquote(lit)
+  tag = ex_cut_tag(tag, "exhaustruct")
+  while tag.startswith(" "): tag = tag[1..tag.len]
+  while tag.endswith(" "): tag = tag[0..tag.len - 1]
+  if tag == "": return ""
+  if ex_can_backquote(tag): return "`" + tag + "`"
+  return ex_go_quote(tag)
+
+fn ex_space(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\r' or b == '\n'
+
+fn ex_span_blank(src: Str, a: Int, b: Int) -> Bool:
+  if b < a or b > src.len: return false
+  for i in a..b:
+    if not ex_space(src[i]): return false
+  return true
+
+fn ex_line_directive(src: Str, a: Int, b: Int) -> Bool:
+  let s = src[a..b]
+  return s.startswith("//line ") or s.startswith("/*line ")
+
+fn ex_only_line_directive(pre: Str) -> Bool:
+  var s = pre + ""
+  while s.len > 0 and (s[0] == ' ' or s[0] == '\t'): s = s[1..s.len]
+  if not s.startswith("/*line "): return false
+  let r = s[7..s.len]
+  let ci = r.find("*/")
+  if ci < 0: return false
+  var after = r[ci + 2..r.len]
+  while after.len > 0 and (after[0] == ' ' or after[0] == '\t'): after = after[1..after.len]
+  return after.len == 0
+
+# anchorAt: [pos, startsLine, decided, sharesLineDirective]
+fn ex_anchor(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, fi: Int, prev: Int, n: Int, pos: Int) -> [Int]:
+  let ls = p.lines[fi]
+  let src = p.srcs[fi]
+  let ds = ex_lookup(&ex, g, fs, p, pi, pi, n)
+  let decided = ("optional" in ds) or ("enforce" in ds)
+  let line = pkg.line_of(ls, pos)
+  let starts = pkg.line_of(ls, prev) != line
+  var anchor = pos
+  var shares = false
+  let lstart = ls[line - 1]
+  if ex_only_line_directive(src[lstart..pos]):
+    anchor = lstart
+    shares = true
+  elif line > 1:
+    let above = ls[line - 2]
+    if ex_line_directive(src, above, lstart): anchor = above
+  return [anchor, 1 if starts else 0, 1 if decided else 0, 1 if shares else 0]
+
+fn ex_tags(g: tc.Prog, var l: L, p: pkg.Pkg, var ex: Ex, fs: Fs):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let src = p.srcs[fi]
+    let ls = p.lines[fi]
+    var st = [g.pk[pi].roots[fi]]
+    while st.len > 0:
+      let n = st.pop()
+      ex_kids(t, n, &st)
+      if t.k[n] != ast.N_STRUCTTYPE: continue
+      let fields = ast.items(t, t.a[n])
+      for i in 0..fields.len:
+        let f = fields[i]
+        let tag = t.c[f]
+        if tag <= 0: continue
+        let tlit = t.names[t.s[tag]]
+        var value = ""
+        if not ex_tag_lookup(tc.unquote(tlit), "exhaustruct", &value): continue
+        # placement
+        var before = t.pos[n]
+        let bi = src.find("{{", t.pos[n])
+        if bi >= 0: before = bi
+        if i > 0: before = t.end[fields[i - 1]]
+        let fline = pkg.line_of(ls, t.pos[f])
+        let tend = t.end[tag]
+        var rest_blank = false
+        let tl = pkg.line_of(ls, tend)
+        if tl < ls.len: rest_blank = ex_span_blank(src, tend, ls[tl])
+        else: rest_blank = ex_span_blank(src, tend, src.len)
+        let can_append = tl == fline and rest_blank
+        let tyend = t.end[t.b[f]]
+        let gap = not ex_span_blank(src, tyend, t.pos[tag])
+        var anchors: [[Int]] = []
+        if t.a[f] <= 0: anchors.push(ex_anchor(&ex, g, fs, p, pi, fi, before, t.b[f], t.pos[f]))
+        else:
+          var anchored = 0
+          var prev = before
+          for nm in ast.items(t, t.a[f]):
+            let line = pkg.line_of(ls, t.pos[nm])
+            if line != anchored:
+              anchors.push(ex_anchor(&ex, g, fs, p, pi, fi, prev, nm, t.pos[nm]))
+              anchored = line
+            prev = t.end[nm]
+        var moves = false
+        for a in anchors:
+          if a[3] == 1 and a[2] == 0: moves = true
+        var fix = ""
+        if can_append or not moves:
+          let nt = ex_remove_tag(tlit)
+          var start = t.pos[tag]
+          if nt == "" and not gap: start = tyend
+          var starts: [Int] = [start]
+          var ends: [Int] = [tend]
+          var texts: [Str] = [nt]
+          if value == "optional":
+            if can_append:
+              if anchors[0][2] == 0:
+                if nt != "" or start == tyend: texts[0] = nt + " //exhaustruct:optional"
+                else: texts[0] = "//exhaustruct:optional"
+            else:
+              for a in anchors:
+                if a[2] == 1: continue
+                var dl = "//exhaustruct:optional\n"
+                if a[1] == 0: dl = "\n" + dl
+                starts.push(a[0])
+                ends.push(a[0])
+                texts.push(dl)
+          var parts: [Str] = []
+          for k in 0..starts.len:
+            parts.push("{{\"Pos\":{starts[k]},\"End\":{ends[k]},\"NewText\":\"" + b64encode(texts[k]) + "\"}}")
+          fix = ",\"SuggestedFixes\":[{{\"Message\":\"fix\",\"TextEdits\":[" + ",".join(parts) + "]}}]"
+        l.out.push(pkg.Issue(fi, t.pos[tag], "exhaustruct_v5", "struct tag \"exhaustruct\" is not supported anymore, use comment directives", l.out.len, -1, "", false, fix))
