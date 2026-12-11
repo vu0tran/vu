@@ -1,0 +1,172 @@
+# golangci-lint 2.14.0's MetaFormatter (pkg/goformatters/meta_formatter.go): the enabled formatters
+# applied one after the other in its order (gofmt, gofumpt, goimports, swaggo, gci, golines), each
+# formatter's failure a warning that leaves the text as it was; with none enabled, go/format.Source.
+# Used by `fmt` and by `run --fix`.
+
+import perr
+import cfg
+import doc
+import fparse
+import gofmt
+import gofumpt
+import gci
+import golines
+import goimports
+import impenv
+from impenv import IEnv
+import swaggo
+
+type FCfg:
+  names: [Str]          # the enabled formatters, in the MetaFormatter's order
+  simplify: Bool
+  rules: [gofmt.Rule]
+  local: Str
+  fumpt: gofumpt.Opts
+  gci: gci.Opts
+  golines: golines.Opts
+
+fn order() -> [Str]:
+  return ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
+
+# What vgolint formats with.
+fn implemented(n: Str) -> Bool:
+  return n in ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
+
+# The settings node of a formatter: formatters.settings.NAME (the MetaFormatter reads only those,
+# and golangci-lint copies them over the linter settings of every enabled formatter).
+fn fsettings(c: cfg.Cfg, name: Str) -> Int:
+  return doc.get(c.d, c.fsettings, name)
+
+fn go_lang(v: Str) -> Str:
+  if v.startswith("go"): return v + ""
+  return "go" + v
+
+# gofumpt.New's warning for the deprecated extra-rules setting
+fn fumpt_warning(c: cfg.Cfg) -> Str:
+  if not doc.bool_of(c.d, doc.get(c.d, fsettings(c, "gofumpt"), "extra-rules"), false): return ""
+  return "level=warning msg=\"[formatter] gofumpt: `extra-rules` is deprecated, please use `extra.group-params` instead.\""
+
+fn fumpt_opts(c: cfg.Cfg) -> gofumpt.Opts:
+  let s = fsettings(c, "gofumpt")
+  let d = c.d
+  let extra = doc.get(d, s, "extra")
+  let all = doc.bool_of(d, doc.get(d, s, "extra-rules"), false)
+  var o = gofumpt.Opts(gofumpt.lang_of(go_lang(c.go_ver)), doc.str_of(d, doc.get(d, s, "module-path"), ""), false, false, false)
+  o.group_params = all or doc.bool_of(d, doc.get(d, extra, "group-params"), false)
+  o.clothe_returns = all or doc.bool_of(d, doc.get(d, extra, "clothe-returns"), false)
+  o.balance_calls = all or doc.bool_of(d, doc.get(d, extra, "balance-calls"), false)
+  return o
+
+# gci's module paths: the go.mod the go command finds (`go env GOMOD`), and ./go.mod
+fn gci_env(var c: cfg.Cfg, fs: Fs, os: Os):
+  var uses_local = false
+  for x in gci_sections(c):
+    if x.lower() == "localmodule": uses_local = true
+  if uses_local:
+    let gm = (os.output(["go", "env", "GOMOD"]) else "").strip()
+    if gm.len > 0: c.gci_mod = gci.module_path(fs.read(gm) else "")
+  if fs.exists("go.mod"): c.gci_cwd_mod = fs.read("go.mod") else ""
+
+fn gci_sections(c: cfg.Cfg) -> [Str]:
+  # mapstructure decodes the list over the default one in place: a shorter list keeps the
+  # default's tail (["standard"] reads as [standard, default])
+  let dflt = ["standard", "default"]
+  let sn = doc.get(c.d, fsettings(c, "gci"), "sections")
+  if sn < 0: return dflt
+  var out = doc.strs_of(c.d, sn)
+  while out.len < dflt.len: out.push(dflt[out.len] + "")
+  return out
+
+fn gci_opts(c: cfg.Cfg) -> gci.Opts:
+  let s = fsettings(c, "gci")
+  return gci.opts(gci_sections(c), doc.bool_of(c.d, doc.get(c.d, s, "custom-order"), false), doc.bool_of(c.d, doc.get(c.d, s, "no-lex-order"), false), c.gci_mod, c.gci_cwd_mod)
+
+fn golines_opts(c: cfg.Cfg) -> golines.Opts:
+  let s = fsettings(c, "golines")
+  let d = c.d
+  return golines.Opts(doc.int_of(d, doc.get(d, s, "max-len"), 100), doc.int_of(d, doc.get(d, s, "tab-len"), 4), doc.bool_of(d, doc.get(d, s, "shorten-comments"), false), doc.bool_of(d, doc.get(d, s, "reformat-tags"), true), doc.bool_of(d, doc.get(d, s, "chain-split-dots"), true))
+
+fn fcfg(c: cfg.Cfg, enabled: [Str]) -> FCfg:
+  let g = gci_opts(c)
+  var names: [Str] = []
+  for n in order():
+    if n in enabled: names.push(n)
+  let gs = fsettings(c, "gofmt")
+  let simplify = doc.bool_of(c.d, doc.get(c.d, gs, "simplify"), true)
+  var rules: [gofmt.Rule] = []
+  let rr = doc.get(c.d, gs, "rewrite-rules")
+  if rr >= 0 and c.d.kind[rr] == doc.K_SEQ:
+    for it in c.d.kids[rr]: rules.push(gofmt.Rule(doc.str_of(c.d, doc.get(c.d, it, "pattern"), ""), doc.str_of(c.d, doc.get(c.d, it, "replacement"), "")))
+  let local = ",".join(doc.strs_of(c.d, doc.get(c.d, fsettings(c, "goimports"), "local-prefixes")))
+  var go = gci.Opts([], g.err + "")
+  for x in g.sections: go.sections.push(gci.Sec(x.kind + "", x.prefix + ""))
+  return FCfg(names, simplify, rules, local, fumpt_opts(c), go, golines_opts(c))
+
+# go/parser's error for src (perr.vu: every error it finds, "LINE:COL: msg (and N more errors)") for fparse's "OFFSET: msg"
+fn parse_err(src: Str, err: Str) -> Str:
+  return perr.describe(src, "", err)
+
+# the same, src parsed under the name path (gofmt, goimports, swaggo: positions carry the name, and
+# a //line directive's)
+fn parse_err_at(src: Str, path: Str, err: Str) -> Str:
+  if err.len == 0 or err[0] < '0' or err[0] > '9': return path + ":" + err
+  return perr.describe(src, path, err)
+
+# One formatter on src: the result, or err set (as that formatter words it).
+# (printed: a formatter before it succeeded, so src is its output: swaggo's in_place)
+fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var env: IEnv, fs: Fs, os: Os, var err: Str) -> Str:
+  var e = ""
+  var out = ""
+  if name == "gofmt":
+    out = gofmt.format(src, fc.simplify, fc.rules, &e)
+    if e.len > 0: err = parse_err_at(src, path, e)
+  elif name == "gofumpt":
+    out = gofumpt.format(src, fc.fumpt, &e)
+    if e.len > 0: err = parse_err(src, e)
+  elif name == "goimports":
+    out = goimports.process(src, path, fc.local, &env, fs, os, &e)
+    if e.len > 0: err = parse_err_at(src, path, e)
+  elif name == "swaggo":
+    # (imports.LocalPrefix is a global that only goimports' constructor sets)
+    var local = ""
+    if "goimports" in fc.names: local = fc.local + ""
+    var parsed = ""
+    var kept = ""
+    var made = swaggo.CLONE
+    if printed: made = swaggo.PRINTED
+    out = swaggo.format(src, path, made, local, &env, fs, os, &e, &parsed, &kept)
+    if e.len > 0:
+      err = parse_err_at(parsed, path, e)
+      out = kept
+  elif name == "golines":
+    out = golines.format(src, fc.golines, &e)
+    if e.len > 0: err = e + ""
+  elif name == "gci":
+    out = gci.format(src, path, fc.gci, &e)
+    if e.len > 0: err = e + ""
+  else: return src + ""
+  return out
+
+# MetaFormatter.Format: warnings (golangci-lint's messages) appended to warns
+fn format(fc: FCfg, path: Str, src: Str, var env: IEnv, fs: Fs, os: Os, var warns: [Str]) -> Str:
+  if fc.names.len == 0:
+    var e = ""
+    let out = gofmt.format(src, false, [], &e)
+    if e.len > 0:
+      warns.push("(fmt) formatting file " + path + ": " + perr.describe_source(src, e))
+      return src + ""
+    return out
+  var data = src + ""
+  var printed = false
+  for n in fc.names:
+    if not implemented(n): continue
+    var err = ""
+    let out = format_one(fc, n, path, data, printed, &env, fs, os, &err)
+    if err.len > 0:
+      warns.push("(" + n + ") formatting file " + path + ": " + err)
+      # (swaggo's failure leaves its edits in the slice when they fitted: in_place)
+      if n == "swaggo": data = out
+      continue
+    data = out
+    printed = true
+  return data

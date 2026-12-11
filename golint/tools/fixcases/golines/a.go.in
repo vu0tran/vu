@@ -1,0 +1,28 @@
+package gl
+
+import "fmt"
+
+type Config struct {
+	Name string `json:"name" yaml:"name"`
+	LongerField int `json:"longer_field,omitempty" yaml:"longerField"`
+	X bool `yaml:"x" json:"x"`
+}
+
+// Render writes the configuration out in a form that a human can read and check later on.
+func Render(cfg Config, prefix string, suffix string, verbose bool, extra map[string]string) string {
+	if cfg.Name != "" && cfg.LongerField > 0 && verbose && len(extra) > 0 && prefix != suffix {
+		return fmt.Sprintf("%s%s:%d%s", prefix, cfg.Name, cfg.LongerField, suffix) // the common case
+	}
+	return fmt.Sprint(prefix, suffix)
+}
+
+func chain(b *Builder) {
+	b.WithName("first").WithValue(12345).WithOther("something long here").Build()
+}
+
+type Builder struct{}
+
+func (b *Builder) WithName(string) *Builder  { return b }
+func (b *Builder) WithValue(int) *Builder    { return b }
+func (b *Builder) WithOther(string) *Builder { return b }
+func (b *Builder) Build()                    {}

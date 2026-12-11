@@ -1,0 +1,298 @@
+# The swaggo formatter as golangci-lint 2.14.0 runs it: github.com/golangci/swaggoswag (swag's `fmt`
+# code) Formatter.Format. The file is parsed (go/parser with comments); in every comment group, each
+# `//` comment that is a Swag attribute (`^//\s+(@[\S.]+)\s*(.*)`) is rewritten as "//\tATTR\tBODY"
+# (for @param, @success, @failure, @response and @header, each run of spaces and tabs in BODY that
+# isn't inside "...", (...), {...} or [...] becomes one tab) and the group's attribute lines go
+# through text/tabwriter (minwidth 1, tabwidth 4, padding 1, padchar '\t'); the aligned lines replace
+# the comments' text (from Slash to Slash + len(Text)). The result goes through imports.Process with
+# the default options, as goimports runs (LocalPrefix being goimports' global setting).
+
+import fparse
+import goimports
+import impenv
+from impenv import IEnv
+import printer
+from fparse import FT
+
+# The slice swaggo's Format is given, for in_place: os.ReadFile's (the analyzer in `run`),
+# bytes.Clone's (the MetaFormatter's, swaggo being the first formatter), or a formatter's output
+# (go/printer's bytes.Buffer).
+const READ = 0
+const CLONE = 1
+const PRINTED = 2
+
+# The comments' edits applied; err set (go/parser's "OFFSET: msg") when src doesn't parse.
+fn edit(src: Str, var err: Str, var begins: [Int], var ends: [Int], var reps: [Str]) -> Str:
+  let t = fparse.parse(src, &err)
+  if err.len > 0: return ""
+  for g in t.comments:
+    group_edits(t, t.ls[t.a[g]], &begins, &ends, &reps)
+  if begins.len == 0: return src + ""
+  # (comments come in source order: the edits are applied from the highest offset down, as edits.apply)
+  var out = ""
+  var at = 0
+  for i in 0..begins.len:
+    out += src[at..begins[i]] + reps[i]
+    at = ends[i]
+  out += src[at..src.len]
+  return out
+
+# imports.Process after the edits: the swaggo formatter's output; on an error, parsed is the text
+# that failed to parse (the edits can break a file: a form feed in a comment becomes a line break).
+# kept: what the caller's slice (made as `made` says) holds afterwards, as edits.apply writes into it
+# (in_place): the "before" side of the analyzer's diff in `run` (READ, always set), the text the
+# MetaFormatter goes on with when imports.Process fails (CLONE, PRINTED: set on an error).
+fn format(src: Str, filename: Str, made: Int, local: Str, var env: IEnv, fs: Fs, os: Os, var err: Str, var parsed: Str, var kept: Str) -> Str:
+  parsed = src + ""
+  kept = src + ""
+  var begins: [Int] = []
+  var ends: [Int] = []
+  var reps: [Str] = []
+  let edited = edit(src, &err, &begins, &ends, &reps)
+  if err.len > 0: return ""
+  parsed = edited + ""
+  let out = goimports.process(edited, filename, local, &env, fs, os, &err)
+  if begins.len > 0 and (made == READ or err.len > 0):
+    var cap = read_cap(src.len)
+    if made == CLONE: cap = clone_cap(src.len)
+    elif made == PRINTED: cap = printed_cap(src)
+    kept = in_place(src, cap, begins, ends, reps)
+  return out
+
+# The capacity of go/printer's bytes.Buffer after printing src (a formatter's output, which prints
+# the same again): the Buffer grown by the trimmer's writes (Buffer.grow: 64 bytes first, then
+# growSlice's max(len + n, 2 * cap) rounded up to an allocation size).
+fn printed_cap(src: Str) -> Int:
+  var err = ""
+  var t = fparse.parse(src, &err)
+  if err.len > 0: return clone_cap(src.len)
+  var cap = 0
+  var ln = 0
+  for n in printer.fprint_writes(&t):
+    if n == 0 or n <= cap - ln:
+      ln += n
+      continue
+    if cap == 0 and n <= 64: cap = 64
+    else:
+      var c = ln + n
+      if c < 2 * cap: c = 2 * cap
+      cap = clone_cap(c)
+    ln += n
+  return cap
+
+# edits.apply does `append(contents[:begin], append(replacement, contents[end:]...)...)` from the last
+# edit to the first: while the result fits the capacity of the caller's array it is written into it,
+# so the caller's slice (its length unchanged) sees each such result, until one doesn't fit and
+# moves to a new array.
+fn in_place(src: Str, cap: Int, begins: [Int], ends: [Int], reps: [Str]) -> Str:
+  var arr = src + ""
+  var cur = src + ""
+  var i = begins.len - 1
+  while i >= 0:
+    let nc = cur[0..begins[i]] + reps[i] + cur[ends[i]..cur.len]
+    if nc.len > cap: break
+    if nc.len >= arr.len: arr = nc + ""
+    else: arr = nc + arr[nc.len..arr.len]
+    cur = nc
+    i -= 1
+  return arr[0..src.len]
+
+# bytes.Clone's capacity: runtime.roundupsize(n, noscan), the size class of a small allocation, else
+# whole pages
+fn clone_cap(n: Int) -> Int:
+  if n > 32760: return (n + 8191) / 8192 * 8192
+  let classes = [8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576, 27264, 28672, 32768]
+  for c in classes:
+    if c >= n: return c
+  return n
+
+# os.ReadFile's: make([]byte, 0, max(size + 1, 512))
+fn read_cap(n: Int) -> Int:
+  if n + 1 < 512: return 512
+  return n + 1
+
+fn group_edits(t: FT, list: [Int], var begins: [Int], var ends: [Int], var reps: [Str]):
+  var text = ""
+  var idx: [Int] = []
+  for c in list:
+    let s = t.s[c]
+    var attr = ""
+    var body = ""
+    if not swag_comment(s, &attr, &body): continue
+    var line = "//\t" + attr
+    if body.len > 0: line += "\t" + split_comment(attr, body)
+    text += line + "\n"
+    idx.push(c)
+  if idx.len == 0: return
+  let lines = tabwriter(text).split("\n")
+  for i in 0..idx.len:
+    let c = idx[i]
+    let b = t.p0[c] - 1
+    begins.push(b)
+    ends.push(b + t.s[c].len)
+    reps.push(lines[i] + "")
+
+fn is_space(c: Byte) -> Bool:
+  # Go regexp's \s: [\t\n\f\r ]
+  return c == ' ' or c == '\t' or c == '\n' or int(c) == 12 or c == '\r'
+
+# ^\/\/\s+(@[\S.]+)\s*(.*) on a comment's text (a // comment has no newline; `.` matches the rest)
+fn swag_comment(s: Str, var attr: Str, var body: Str) -> Bool:
+  if s.len < 3 or s[0] != '/' or s[1] != '/': return false
+  var i = 2
+  while i < s.len and is_space(s[i]): i += 1
+  if i == 2 or i >= s.len or s[i] != '@': return false
+  let a0 = i
+  i += 1
+  while i < s.len and not is_space(s[i]): i += 1
+  if i == a0 + 1: return false
+  attr = s[a0..i]
+  while i < s.len and is_space(s[i]): i += 1
+  # (.*) stops at a newline: a // comment's text has none
+  var e = i
+  while e < s.len and s[e] != '\n': e += 1
+  body = s[i..e]
+  return true
+
+fn split_tag(attr: Str) -> Bool:
+  return attr.lower() in ["@param", "@success", "@failure", "@response", "@header"]
+
+fn skip_end(c: Byte) -> Byte:
+  if c == '"': return '"'
+  if c == '(': return ')'
+  if c == '{': return '}'
+  if c == '[': return ']'
+  return 0
+
+# splitComment2
+fn split_comment(attr: Str, body0: Str) -> Str:
+  if not split_tag(attr): return body0 + ""
+  var body = body0 + ""
+  var i = 0
+  while i < body.len:
+    let se = skip_end(body[i])
+    if se != 0:
+      let ss = body[i]
+      var n = 1
+      i += 1
+      while i < body.len:
+        if ss != se and body[i] == ss: n += 1
+        elif body[i] == se:
+          n -= 1
+          if n == 0: break
+        i += 1
+    elif body[i] == ' ' or body[i] == '\t':
+      var j = i
+      while j < body.len and (body[j] == ' ' or body[j] == '\t'): j += 1
+      body = body[0..i] + "\t" + body[j..body.len]
+    i += 1
+  return body
+
+# ---- text/tabwriter.NewWriter(buf, 1, 4, 1, '\t', 0)
+#
+# Cells are kept as start, size, width per cell; padding is always tabs (padchar '\t').
+
+type TW:
+  src: Str
+  cstart: Int
+  cwidth: Int
+  cells: [Int]      # start, size, width per cell
+  lstart: [Int]     # each line's first cell
+  widths: [Int]
+  out: Str
+
+fn ncells(w: TW, i: Int) -> Int:
+  if i + 1 < w.lstart.len: return w.lstart[i + 1] - w.lstart[i]
+  return w.cells.len / 3 - w.lstart[i]
+
+fn terminate(var w: TW, size: Int) -> Int:
+  w.cells.push(w.cstart)
+  w.cells.push(size)
+  w.cells.push(w.cwidth)
+  w.cwidth = 0
+  return w.cells.len / 3 - w.lstart[w.lstart.len - 1]
+
+fn padding(var w: TW, textw: Int, cellw0: Int):
+  let cellw = (cellw0 + 3) / 4 * 4
+  let n = cellw - textw
+  for _ in 0..(n + 3) / 4: w.out += "\t"
+
+fn write_lines(var w: TW, line0: Int, line1: Int, csize: Int):
+  for i in line0..line1:
+    let nc = ncells(w, i)
+    let base = 3 * w.lstart[i]
+    for j in 0..nc:
+      let st = w.cells[base + 3 * j]
+      let size = w.cells[base + 3 * j + 1]
+      let width = w.cells[base + 3 * j + 2]
+      if size > 0: w.out += w.src[st..st + size]
+      if j < w.widths.len: padding(&w, width, w.widths[j])
+    if i + 1 == w.lstart.len:
+      if csize > 0: w.out += w.src[w.cstart..w.cstart + csize]
+    else: w.out += "\n"
+
+fn tw_format(var w: TW, line0_: Int, line1: Int, csize: Int):
+  var line0 = line0_
+  let column = w.widths.len
+  var this = line0
+  while this < line1:
+    if column >= ncells(w, this) - 1:
+      this += 1
+      continue
+    write_lines(&w, line0, this, csize)
+    line0 = this
+    var width = 1
+    while this < line1:
+      if column >= ncells(w, this) - 1: break
+      let cw = w.cells[3 * (w.lstart[this] + column) + 2]
+      if cw + 1 > width: width = cw + 1
+      this += 1
+    w.widths.push(width)
+    tw_format(&w, line0, this, csize)
+    w.widths.truncate(w.widths.len - 1)
+    line0 = this
+  write_lines(&w, line0, line1, csize)
+
+fn flush(var w: TW, end: Int):
+  var csize = end - w.cstart
+  if csize > 0:
+    terminate(&w, csize)
+    csize = 0
+  tw_format(&w, 0, w.lstart.len, csize)
+  w.cells.truncate(0)
+  w.lstart.truncate(0)
+  w.lstart.push(0)
+  w.widths.truncate(0)
+  w.cwidth = 0
+
+# (the text comes from comments of a file that parsed: valid UTF-8, so no 0xff escape byte)
+fn tabwriter(s: Str) -> Str:
+  let ln = s.len
+  var w = TW(s + "", 0, 0, [], [0], [], "")
+  var i = 0
+  while i < ln:
+    let c = int(w.src[i])
+    if c == 9 or c == 11 or c == 10 or c == 12:
+      let nc = terminate(&w, i - w.cstart)
+      w.cstart = i + 1
+      if c == 10 or c == 12:
+        w.lstart.push(w.cells.len / 3)
+        if c == 12 or nc == 1: flush(&w, i + 1)
+      i += 1
+      continue
+    w.cwidth += 1
+    if c < 0x80:
+      i += 1
+      continue
+    i += printer_utf8_size(w.src, i, ln)
+  flush(&w, ln)
+  return w.out
+
+fn printer_utf8_size(s: Str, i: Int, b: Int) -> Int:
+  let c = int(s[i])
+  var size = 0
+  if c >= 0xc2 and c <= 0xdf: size = 2
+  elif c >= 0xe0 and c <= 0xef: size = 3
+  elif c >= 0xf0 and c <= 0xf4: size = 4
+  if size == 0 or i + size > b: return 1
+  return size

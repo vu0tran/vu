@@ -2,6 +2,8 @@
 # break after an identifier, a literal, one of break continue fallthrough return, ++ -- ) ] }).
 # Comments are kept as (start, end) pairs for the //nolint and //go:build readers.
 
+import doccmt
+
 const T_EOF = 0
 const T_IDENT = 1
 const T_INT = 2
@@ -193,6 +195,18 @@ fn is_letter(c: Byte) -> Bool:
 fn is_digit(c: Byte) -> Bool:
   return c >= '0' and c <= '9'
 
+# An identifier with non-ASCII bytes: go/scanner takes only Unicode letters (and digits after the
+# first), anything else is an illegal character (invalid UTF-8 is byte_error's).
+fn check_ident(var sc: Scanner, a: Int, b: Int):
+  var i = a
+  while i < b:
+    var w = 1
+    let r = doccmt.rune_at(sc.src, i, &w)
+    if r >= 128 and r != 0xFFFD and not doccmt.is_letter(r) and (i == a or not doccmt.is_digit(r)):
+      set_bad(&sc, i, "illegal character " + char_u(sc.src, i))
+      return
+    i += w
+
 fn set_bad(var sc: Scanner, at: Int, msg: Str):
   if sc.bad.len == 0:
     sc.bad = msg + ""
@@ -271,8 +285,14 @@ fn next(var sc: Scanner):
   sc.ts = st
   let c = sc.src[i]
   if is_letter(c):
+    var hi = c >= 128
     i += 1
-    while i < n and (is_letter(sc.src[i]) or is_digit(sc.src[i])): i += 1
+    while i < n:
+      let b = sc.src[i]
+      if b >= 128: hi = true
+      elif not ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or (b >= '0' and b <= '9')): break
+      i += 1
+    if hi: check_ident(&sc, st, i)
     sc.te = i
     sc.i = i
     let k = kw_at(sc.src, st, i)
@@ -288,12 +308,16 @@ fn next(var sc: Scanner):
     return
   if c == '"':
     i += 1
-    while i < n and sc.src[i] != '"' and sc.src[i] != '\n':
-      if sc.src[i] == '\\': i += 1
+    while true:
+      if i >= n or sc.src[i] == '\n':
+        set_bad(&sc, st, "string literal not terminated")
+        break
+      let ch = sc.src[i]
       i += 1
-    if i >= n or sc.src[i] != '"':
-      set_bad(&sc, st, "string literal not terminated")
-    else: i += 1
+      if ch == '"': break
+      if ch == '\\':
+        var ok = true
+        i = scan_escape(&sc, i, '"', &ok)
     sc.tok = T_STRING
     sc.te = i
     sc.i = i
@@ -313,12 +337,24 @@ fn next(var sc: Scanner):
     return
   if c == '\'':
     i += 1
-    while i < n and sc.src[i] != '\'' and sc.src[i] != '\n':
-      if sc.src[i] == '\\': i += 1
+    var valid = true
+    var count = 0
+    while true:
+      if i >= n or sc.src[i] == '\n':
+        if valid:
+          set_bad(&sc, st, "rune literal not terminated")
+          valid = false
+        break
+      let ch = sc.src[i]
       i += 1
-    if i >= n or sc.src[i] != '\'':
-      set_bad(&sc, st, "rune literal not terminated")
-    else: i += 1
+      if ch == '\'': break
+      count += 1
+      while i < n and sc.src[i] >= 0x80 and sc.src[i] < 0xC0: i += 1
+      if ch == '\\':
+        var ok = true
+        i = scan_escape(&sc, i, '\'', &ok)
+        if not ok: valid = false
+    if valid and count != 1: set_bad(&sc, st, "illegal rune literal")
     sc.tok = T_CHAR
     sc.te = i
     sc.i = i
@@ -456,38 +492,221 @@ fn next(var sc: Scanner):
       w = 2
     else: t = T_OR
   else:
-    set_bad(&sc, st, "invalid character")
+    set_bad(&sc, st, "illegal character " + char_u(sc.src, st))
     t = T_SEMI
   sc.tok = t
   sc.te = i + w
   sc.i = i + w
 
+fn lower(c: Byte) -> Byte:
+  if c >= 'A' and c <= 'Z': return c + 32
+  return c
+
+fn is_hex(c: Byte) -> Bool:
+  return is_digit(c) or (lower(c) >= 'a' and lower(c) <= 'f')
+
+fn at_byte(sc: Scanner, i: Int) -> Byte:
+  if i < sc.n: return sc.src[i]
+  return 0
+
+# go/scanner's digits: the end, and bit 0 (a digit) and bit 1 (a '_') in ds; *invalid set to the
+# first digit >= base (base <= 10)
+fn digits(sc: Scanner, i0: Int, base: Int, var ds: Int, var invalid: Int) -> Int:
+  var i = i0
+  if base <= 10:
+    while i < sc.n and (is_digit(sc.src[i]) or sc.src[i] == '_'):
+      if sc.src[i] == '_': ds |= 2
+      else:
+        if int(sc.src[i] - '0') >= base and invalid < 0: invalid = i
+        ds |= 1
+      i += 1
+  else:
+    while i < sc.n and (is_hex(sc.src[i]) or sc.src[i] == '_'):
+      if sc.src[i] == '_': ds |= 2
+      else: ds |= 1
+      i += 1
+  return i
+
+fn litname(prefix: Byte) -> Str:
+  if prefix == 'x': return "hexadecimal literal"
+  if prefix == 'o' or prefix == '0': return "octal literal"
+  if prefix == 'b': return "binary literal"
+  return "decimal literal"
+
+fn invalid_sep(x: Str) -> Int:
+  var x1: Byte = ' '
+  var d: Byte = '.'
+  var i = 0
+  if x.len >= 2 and x[0] == '0':
+    x1 = lower(x[1])
+    if x1 == 'x' or x1 == 'o' or x1 == 'b':
+      d = '0'
+      i = 2
+  while i < x.len:
+    let p = d
+    d = x[i]
+    if d == '_':
+      if p != '0': return i
+    elif is_digit(d) or (x1 == 'x' and is_hex(d)): d = '0'
+    else:
+      if p == '_': return i - 1
+      d = '.'
+    i += 1
+  if d == '_': return x.len - 1
+  return -1
+
+fn qrune(c: Byte) -> Str:
+  if c == '\'': return "'\\''"
+  if c == '\\': return "'\\\\'"
+  if c < 32 or c >= 127: return "'\\x{hex2(int(c))}'"
+  return "'" + str([c]) + "'"
+
+fn hex2(v: Int) -> Str:
+  let h = "0123456789abcdef"
+  return h[v >> 4..(v >> 4) + 1] + h[v & 15..(v & 15) + 1]
+
+# go/scanner's scanNumber, its first error kept
 fn scan_number(var sc: Scanner, at: Int):
-  let n = sc.n
   var i = at
-  var hex = false
-  var float = false
-  if sc.src[i] == '0' and i + 1 < n and (sc.src[i + 1] == 'x' or sc.src[i + 1] == 'X'):
-    hex = true
-    i += 2
-  while i < n:
-    let c = sc.src[i]
-    if is_digit(c) or is_letter(c):
-      if (c == 'e' or c == 'E') and not hex:
-        float = true
-        if i + 1 < n and (sc.src[i + 1] == '+' or sc.src[i + 1] == '-'): i += 1
-      elif (c == 'p' or c == 'P') and hex:
-        float = true
-        if i + 1 < n and (sc.src[i + 1] == '+' or sc.src[i + 1] == '-'): i += 1
+  var tok = T_INT
+  var base = 10
+  var prefix: Byte = 0
+  var ds = 0
+  var invalid = -1
+  if sc.src[i] != '.':
+    if sc.src[i] == '0':
       i += 1
-    elif c == '.' and not float:
-      # (one fraction: 2.5.F is the float 2.5 and a selector, as go/scanner reads it)
-      float = true
-      i += 1
-    else: break
+      let l = lower(at_byte(sc, i))
+      if l == 'x':
+        i += 1
+        base = 16
+        prefix = 'x'
+      elif l == 'o':
+        i += 1
+        base = 8
+        prefix = 'o'
+      elif l == 'b':
+        i += 1
+        base = 2
+        prefix = 'b'
+      else:
+        base = 8
+        prefix = '0'
+        ds = 1
+    i = digits(sc, i, base, &ds, &invalid)
+  if at_byte(sc, i) == '.':
+    tok = T_FLOAT
+    if prefix == 'o' or prefix == 'b': set_bad(&sc, i, "invalid radix point in " + litname(prefix))
+    i += 1
+    i = digits(sc, i, base, &ds, &invalid)
+  if (ds & 1) == 0: set_bad(&sc, i, litname(prefix) + " has no digits")
+  let e = lower(at_byte(sc, i))
+  if e == 'e' or e == 'p':
+    if e == 'e' and prefix != 0 and prefix != '0': set_bad(&sc, i, qrune(sc.src[i]) + " exponent requires decimal mantissa")
+    elif e == 'p' and prefix != 'x': set_bad(&sc, i, qrune(sc.src[i]) + " exponent requires hexadecimal mantissa")
+    i += 1
+    tok = T_FLOAT
+    if at_byte(sc, i) == '+' or at_byte(sc, i) == '-': i += 1
+    var eds = 0
+    var inv2 = -1
+    i = digits(sc, i, 10, &eds, &inv2)
+    ds |= eds
+    if (eds & 1) == 0: set_bad(&sc, i, "exponent has no digits")
+  elif prefix == 'x' and tok == T_FLOAT: set_bad(&sc, i, "hexadecimal mantissa requires a 'p' exponent")
+  if at_byte(sc, i) == 'i':
+    tok = T_IMAG
+    i += 1
+  let lit = sc.src[at..i]
+  if tok == T_INT and invalid >= 0: set_bad(&sc, invalid, "invalid digit " + qrune(sc.src[invalid]) + " in " + litname(prefix))
+  if (ds & 2) != 0:
+    let k = invalid_sep(lit)
+    if k >= 0: set_bad(&sc, at + k, "'_' must separate successive digits")
   sc.te = i
   sc.i = i
   sc.semi = true
-  if sc.src[i - 1] == 'i': sc.tok = T_IMAG
-  elif float: sc.tok = T_FLOAT
-  else: sc.tok = T_INT
+  sc.tok = tok
+
+fn digit_val(c: Byte) -> Int:
+  if is_digit(c): return int(c - '0')
+  let l = lower(c)
+  if l >= 'a' and l <= 'f': return int(l - 'a') + 10
+  return 16
+
+# go/scanner's scanEscape at i (just past the backslash): where scanning goes on, ok false on an error
+fn scan_escape(var sc: Scanner, i0: Int, quote: Byte, var ok: Bool) -> Int:
+  var i = i0
+  let offs = i0
+  ok = true
+  if i >= sc.n:
+    set_bad(&sc, offs, "escape sequence not terminated")
+    ok = false
+    return i
+  let c = sc.src[i]
+  var n = 0
+  var base = 0
+  var max = 0
+  if c == 'a' or c == 'b' or c == 'f' or c == 'n' or c == 'r' or c == 't' or c == 'v' or c == '\\' or c == quote: return i + 1
+  if c >= '0' and c <= '7':
+    n = 3
+    base = 8
+    max = 255
+  elif c == 'x':
+    i += 1
+    n = 2
+    base = 16
+    max = 255
+  elif c == 'u':
+    i += 1
+    n = 4
+    base = 16
+    max = 0x10FFFF
+  elif c == 'U':
+    i += 1
+    n = 8
+    base = 16
+    max = 0x10FFFF
+  else:
+    set_bad(&sc, offs, "unknown escape sequence")
+    ok = false
+    return i
+  var x = 0
+  while n > 0:
+    if i >= sc.n:
+      set_bad(&sc, i, "escape sequence not terminated")
+      ok = false
+      return i
+    let d = digit_val(sc.src[i])
+    if d >= base:
+      set_bad(&sc, i, "illegal character " + char_u(sc.src, i) + " in escape sequence")
+      ok = false
+      return i
+    x = x * base + d
+    i += 1
+    n -= 1
+  if x > max or (x >= 0xD800 and x < 0xE000):
+    set_bad(&sc, offs, "escape sequence is invalid Unicode code point")
+    ok = false
+  return i
+
+# fmt's %#U of the character at i
+fn char_u(src: Str, i: Int) -> Str:
+  var cp = int(src[i])
+  var w = 1
+  if cp >= 0xF0 and i + 3 < src.len:
+    cp = ((cp & 7) << 18) | ((int(src[i + 1]) & 63) << 12) | ((int(src[i + 2]) & 63) << 6) | (int(src[i + 3]) & 63)
+    w = 4
+  elif cp >= 0xE0 and i + 2 < src.len:
+    cp = ((cp & 15) << 12) | ((int(src[i + 1]) & 63) << 6) | (int(src[i + 2]) & 63)
+    w = 3
+  elif cp >= 0xC0 and i + 1 < src.len:
+    cp = ((cp & 31) << 6) | (int(src[i + 1]) & 63)
+    w = 2
+  let h = "0123456789ABCDEF"
+  var hx = ""
+  var v = cp
+  while v > 0:
+    hx = h[v & 15..(v & 15) + 1] + hx
+    v = v >> 4
+  while hx.len < 4: hx = "0" + hx
+  if cp < 32 or cp == 127 or (cp >= 0x80 and cp < 0xA0): return "U+" + hx
+  return "U+" + hx + " '" + src[i..i + w] + "'"

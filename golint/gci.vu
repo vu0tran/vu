@@ -1,0 +1,293 @@
+# gci as golangci-lint 2.14.0 runs it (pkg/goformatters/gci): github.com/daixiang0/gci v0.13.7's
+# LoadFormat with golangci-lint's own section parser and standard-library list (go1.27.0), the
+# module path from the go.mod the go command finds, then go/format.Source over the result.
+#
+# LoadFormat cuts the file in three: everything before the first import declaration, the import
+# specs (each from its doc comment, or its name or path, to one byte past its line comment or
+# path: token.Pos is an offset plus one, so the slice takes the line break after it too), and
+# everything after the last import declaration (from one byte past its end). It sorts the specs by
+# path then name, puts each in the section that matches it best, and writes "import (", the
+# sections in order (a blank line between non-empty ones, a tab before every spec but the first),
+# ")", with a cgo "C" import kept before the block. Comments in the block that belong to no spec are
+# dropped, as gci drops them.
+
+import perr
+import fparse
+import gofmt
+import pkg
+from fparse import FT, GENDECL, IMPORTSPEC, npos, nend, llen, at
+from scan import K_IMPORT
+
+type Sec:
+  kind: Str       # standard, default, custom, dot, blank, alias, localmodule, newline
+  prefix: Str
+
+type Opts:
+  sections: [Sec]
+  err: Str        # the formatter can't be made (golangci-lint then fails to start)
+
+fn std_list() -> Str:
+  return """
+  archive/tar archive/zip arena bufio bytes cmp compress/bzip2 compress/flate compress/gzip
+  compress/lzw compress/zlib container/heap container/list container/ring context crypto
+  crypto/aes crypto/boring crypto/cipher crypto/des crypto/dsa crypto/ecdh crypto/ecdsa
+  crypto/ed25519 crypto/elliptic crypto/fips140 crypto/hkdf crypto/hmac crypto/hpke crypto/md5
+  crypto/mldsa crypto/mlkem crypto/mlkem/mlkemtest crypto/pbkdf2 crypto/rand crypto/rc4
+  crypto/rsa crypto/sha1 crypto/sha256 crypto/sha3 crypto/sha512 crypto/subtle crypto/tls
+  crypto/tls/fipsonly crypto/x509 crypto/x509/pkix database/sql database/sql/driver
+  debug/buildinfo debug/dwarf debug/elf debug/gosym debug/macho debug/pe debug/plan9obj embed
+  encoding encoding/ascii85 encoding/asn1 encoding/base32 encoding/base64 encoding/binary
+  encoding/csv encoding/gob encoding/hex encoding/json encoding/json/jsontext encoding/json/v2
+  encoding/pem encoding/xml errors expvar flag fmt go/ast go/build go/build/constraint
+  go/constant go/doc go/doc/comment go/format go/importer go/parser go/printer go/scanner
+  go/token go/types go/version hash hash/adler32 hash/crc32 hash/crc64 hash/fnv hash/maphash html
+  html/template image image/color image/color/palette image/draw image/gif image/jpeg image/png
+  index/suffixarray io io/fs io/ioutil iter log log/slog log/syslog maps math math/big math/bits
+  math/cmplx math/rand math/rand/v2 mime mime/multipart mime/quotedprintable net net/http
+  net/http/cgi net/http/cookiejar net/http/fcgi net/http/httptest net/http/httptrace
+  net/http/httputil net/http/pprof net/mail net/netip net/rpc net/rpc/jsonrpc net/smtp
+  net/textproto net/url os os/exec os/signal os/user path path/filepath plugin reflect regexp
+  regexp/syntax runtime runtime/cgo runtime/coverage runtime/debug runtime/metrics runtime/pprof
+  runtime/race runtime/secret runtime/trace slices sort strconv strings structs sync sync/atomic
+  syscall syscall/js testing testing/cryptotest testing/fstest testing/iotest testing/quick
+  testing/slogtest testing/synctest text/scanner text/tabwriter text/template text/template/parse
+  time time/tzdata unicode unicode/utf16 unicode/utf8 unique unsafe uuid weak
+  """
+
+fn std_set() -> {Str: Bool}:
+  var m: {Str: Bool} = {}
+  for p in std_list().split(): m[p] = true
+  return m
+
+fn sec_string(s: Sec) -> Str:
+  if s.kind == "custom": return "prefix(" + s.prefix + ")"
+  return s.kind + ""
+
+fn sec_order(kind: Str) -> Int:
+  if kind == "standard": return 0
+  if kind == "default": return 1
+  if kind == "custom": return 2
+  if kind == "blank": return 3
+  if kind == "dot": return 4
+  if kind == "alias": return 5
+  if kind == "localmodule": return 6
+  return 0
+
+# section.Parse (golangci-lint's): nil (here dflt set) for no strings or an empty one
+fn parse_sections(data: [Str], var dflt: Bool, var err: Str) -> [Sec]:
+  var list: [Sec] = []
+  dflt = false
+  if data.len == 0:
+    dflt = true
+    return list
+  var bad = ""
+  for d in data:
+    let s = d.lower()
+    if s.len == 0:
+      dflt = true
+      return []
+    if s == "default": list.push(Sec("default", ""))
+    elif s == "standard": list.push(Sec("standard", ""))
+    elif s == "newline": list.push(Sec("newline", ""))
+    elif s.startswith("prefix(") and d.len > 8: list.push(Sec("custom", d[7..d.len - 1]))
+    elif s.startswith("commentline(") and d.len > 13: list.push(Sec("custom", d[12..d.len - 1]))
+    elif s == "dot": list.push(Sec("dot", ""))
+    elif s == "blank": list.push(Sec("blank", ""))
+    elif s == "alias": list.push(Sec("alias", ""))
+    elif s == "localmodule": list.push(Sec("localmodule", ""))
+    else: bad += " " + s
+  if bad.len > 0:
+    err = "invalid params:" + bad
+    return []
+  return list
+
+# modfile.ModulePath
+fn module_path(gomod: Str) -> Str:
+  for raw in gomod.split("\n"):
+    var line = raw.strip()
+    if not line.startswith("module"): continue
+    line = line[6..line.len]
+    if line.len > 0 and not (line[0] == ' ' or line[0] == '\t' or line[0] == '"' or line[0] == '/'): continue
+    line = line.strip()
+    let ci = line.find("//")
+    if ci >= 0: line = line[0..ci].strip()
+    if line.startswith("\"") and line.endswith("\"") and line.len >= 2: return line[1..line.len - 1]
+    return line + ""
+  return ""
+
+# YamlConfig.Parse: the sections, sorted by type unless custom-order is set.
+# mod_path: the module of the go.mod the go command finds; cwd_gomod: ./go.mod's text, nil when
+# there's none (LocalModule.Configure reads it when mod_path is empty).
+fn opts(sections: [Str], custom_order: Bool, no_lex_order: Bool, mod_path: Str, cwd_gomod: Str?) -> Opts:
+  var dflt = false
+  var err = ""
+  var secs = parse_sections(sections, &dflt, &err)
+  if err.len > 0: return Opts([], err)
+  if dflt: secs = [Sec("standard", ""), Sec("default", "")]
+  for i in 0..secs.len:
+    if secs[i].kind == "localmodule":
+      if mod_path.len > 0: secs[i].prefix = mod_path + ""
+      elif cwd_gomod == nil: return Opts([], "finding local modules for `localModule` configuration: reading go.mod: open go.mod: no such file or directory")
+      else: secs[i].prefix = module_path(cwd_gomod else "")
+  if not custom_order:
+    # sort.Slice: insertion sort for short lists (stable), as pdqsort does below 12 elements
+    var i = 1
+    while i < secs.len:
+      var j = i
+      while j > 0 and sec_less(secs[j], secs[j - 1], no_lex_order):
+        let tmp = Sec(secs[j].kind + "", secs[j].prefix + "")
+        secs[j] = Sec(secs[j - 1].kind + "", secs[j - 1].prefix + "")
+        secs[j - 1] = tmp
+        j -= 1
+      i += 1
+  return Opts(secs, "")
+
+fn sec_less(a: Sec, b: Sec, no_lex: Bool) -> Bool:
+  if no_lex or a.kind != b.kind: return sec_order(a.kind) < sec_order(b.kind)
+  return sec_string(a) < sec_string(b)
+
+# ---- matching (specificity: class, and a prefix's length)
+
+fn more_specific(ac: Int, al: Int, bc: Int, bl: Int) -> Bool:
+  return ac > bc or (ac == 30 and bc == 30 and al > bl)
+
+fn match_of(s: Sec, path: Str, name: Str, std: {Str: Bool}, var len: Int) -> Int:
+  len = 0
+  if s.kind == "default": return 10
+  if s.kind == "standard":
+    if path in std: return 20
+    return 0
+  if s.kind == "custom":
+    for p0 in s.prefix.split(","):
+      let p = p0.strip()
+      if path.startswith(p):
+        len = p.len
+        return 30
+    return 0
+  if s.kind == "blank":
+    if name == "_": return 40
+    return 0
+  if s.kind == "dot":
+    if name == ".": return 40
+    return 0
+  if s.kind == "alias":
+    if name != "." and name != "_" and name != "": return 40
+    return 0
+  if s.kind == "localmodule":
+    if path == s.prefix or path.startswith(s.prefix + "/"): return 50
+    return 0
+  return 0
+
+type Imp:
+  start: Int
+  end: Int
+  name: Str
+  path: Str
+
+# The file as gci formats it; err set as golangci-lint words it.
+fn format(src: Str, path: Str, o: Opts, var err: Str) -> Str:
+  var pe = ""
+  let t = fparse.parse(src, &pe)
+  if pe.len > 0:
+    err = perr.describe(src, path, pe)
+    return ""
+  let out = load_format(src, t, o, &err)
+  if err.len > 0: return ""
+  var e2 = ""
+  let res = gofmt.format(out, false, [], &e2)
+  if e2.len > 0:
+    err = perr.describe_source(out, e2)
+    return ""
+  return res
+
+fn load_format(src: Str, t: FT, o: Opts, var err: Str) -> Str:
+  var imps: [Imp] = []
+  var head_end = 0
+  var tail_start = 0
+  var c_start = 0
+  var c_end = 0
+  var any = false
+  let dl = t.c[t.root]
+  for di in 0..llen(t, dl):
+    let d = at(t, dl, di)
+    if t.k[d] != GENDECL or t.tok[d] != K_IMPORT: continue
+    if head_end == 0: head_end = npos(t, d) - 1
+    tail_start = nend(t, d)
+    if tail_start > src.len: tail_start = src.len
+    for si in 0..llen(t, t.b[d]):
+      let sp = at(t, t.b[d], si)
+      any = true
+      let lit = t.s[t.c[sp]]
+      if lit == "\"C\"":
+        if t.a[d] >= 0:
+          c_start = npos(t, t.a[d]) - 1
+          if di == 0: head_end = c_start
+        else: c_start = npos(t, d) - 1
+        c_end = nend(t, d)
+        continue
+      var start = 0
+      if t.a[sp] >= 0: start = npos(t, t.a[sp]) - 1
+      elif t.b[sp] >= 0: start = npos(t, t.b[sp]) - 1
+      else: start = npos(t, t.c[sp]) - 1
+      var name = ""
+      if t.b[sp] >= 0: name = t.s[t.b[sp]] + ""
+      var end = nend(t, t.c[sp])
+      if t.d[sp] >= 0: end = nend(t, t.d[sp])
+      imps.push(Imp(start, end, name, lit.strip("\"")))
+  if not any: return src + ""
+  imps.sort(by: fn(a, b) => a.path < b.path or (a.path == b.path and a.name < b.name))
+  if imps.len <= 1: return src + ""
+  # format.Format: each import's best section
+  let std = std_set()
+  var result: {Str: [Int]} = {}
+  var tie = false
+  for ii in 0..imps.len:
+    let im = imps[ii]
+    var best = -1
+    var bc = 0
+    var bl = 0
+    for si in 0..o.sections.len:
+      var l = 0
+      let c = match_of(o.sections[si], im.path, im.name, std, &l)
+      let more_than_mismatch = c > 0
+      let equal_best = not more_specific(c, l, bc, bl) and not more_specific(bc, bl, c, l)
+      if more_than_mismatch and equal_best:
+        tie = true
+        break
+      if more_specific(c, l, bc, bl):
+        best = si
+        bc = c
+        bl = l
+    if tie: break
+    if best < 0:
+      var nm = im.name
+      err = "No section found for Import: &{{{im.start} {im.end} {nm} {im.path}}}"
+      return ""
+    let key = sec_string(o.sections[best])
+    if not (key in result): result[key] = []
+    result[key].push(ii)
+  if tie: result = {}
+  var body = ""
+  var first = true
+  for s in o.sections:
+    let key = sec_string(s)
+    if key in result and result[key].len > 0:
+      if body.len > 0: body += "\n"
+      for ii in result[key]:
+        if first: first = false
+        else: body += "\t"
+        body += src[imps[ii].start..imps[ii].end]
+  var head = src[0..head_end]
+  let tail = src[tail_start..src.len]
+  if c_start != 0: head += src[c_start..c_end] + "\n"
+  head += "import (\n"
+  body += ")\n"
+  return (head + body + tail).replace("\r", "\n")
+
+# The issues: as gofmt's, under gci's name
+fn file_issues(src: Str, fi: Int, path: Str, o: Opts, var out: [pkg.Issue]) -> Str:
+  var err = ""
+  let res = format(src, path, o, &err)
+  if err.len > 0: return err
+  gofmt.issues_of(src, res, fi, "gci", &out)
+  return ""

@@ -1,0 +1,1573 @@
+# golangci-lint 2.14.0's `migrate` (pkg/commands/migrate.go and pkg/commands/internal/migrate): a v1
+# config file read as its fakeloader reads it (yaml.v3 or go-toml into a map, then mapstructure with
+# weak typing into the v1 structs, `decode`), turned into the v2 structs (`to_config`, the
+# conversions of migrate_*.go: the field-copying ones from migdata.vu's table, the others by hand)
+# and written by menc.vu.
+#
+# Values live in one tree (MT): what the file says (raw: yaml.v3's or go-toml's types), the v1
+# structs (K_STRUCT nodes keyed by Go field name) and the v2 ones (the same, tname the v2 type),
+# sharing nodes where the conversion only copies.
+
+import doc
+import migdata
+
+const K_NIL = 0
+const K_BOOL = 1
+const K_INT = 2
+const K_UINT = 3
+const K_FLOAT = 4
+const K_STR = 5
+const K_SEQ = 6
+const K_MAP = 7
+const K_STRUCT = 8
+const K_TIME = 9
+
+type MT:
+  kind: [Int]
+  text: [Str]      # a scalar's value (Int, a Float's shortest text, the string)
+  kids: [[Int]]
+  keys: [[Str]]    # a map's keys; a struct's Go field names
+  tname: [Str]     # a struct's type; a raw Int's Go type ("int" from yaml.v3, "int64" from go-toml)
+  toml: Bool = false
+  errs: [Str] = []
+
+fn new_mt() -> MT:
+  return MT([], [], [], [], [])
+
+fn add(var t: MT, kind: Int, text: Str) -> Int:
+  t.kind.push(kind)
+  t.text.push(text)
+  t.kids.push([])
+  t.keys.push([])
+  t.tname.push("")
+  return t.kind.len - 1
+
+fn put(var t: MT, n: Int, key: Str, v: Int):
+  if v < 0: return
+  for i in 0..t.keys[n].len:
+    if t.keys[n][i] == key:
+      t.kids[n][i] = v
+      return
+  t.keys[n].push(key)
+  t.kids[n].push(v)
+
+fn get(t: MT, n: Int, key: Str) -> Int:
+  if n < 0: return -1
+  for i in 0..t.keys[n].len:
+    if t.keys[n][i] == key: return t.kids[n][i]
+  return -1
+
+# A dotted path of Go field names.
+fn at(t: MT, n: Int, path: Str) -> Int:
+  if path == ".": return n
+  var cur = n
+  for k in path.split("."):
+    cur = get(t, cur, k)
+    if cur < 0: return -1
+  return cur
+
+fn new_struct(var t: MT, tname: Str) -> Int:
+  let n = add(&t, K_STRUCT, "")
+  t.tname[n] = tname
+  return n
+
+fn str_node(var t: MT, s: Str) -> Int:
+  return add(&t, K_STR, s)
+
+fn strs_node(var t: MT, xs: [Str]) -> Int:
+  let n = add(&t, K_SEQ, "")
+  for x in xs: t.kids[n].push(add(&t, K_STR, x))
+  return n
+
+# A []string's values (a v1 node).
+fn strs(t: MT, n: Int) -> [Str]:
+  var out: [Str] = []
+  if n < 0: return out
+  for ik1 in 0..t.kids[n].len:
+    let k = t.kids[n][ik1]
+    out.push(t.text[k] + "")
+  return out
+
+fn deref_str(t: MT, n: Int) -> Str:
+  if n < 0: return ""
+  return t.text[n] + ""
+
+fn deref_bool(t: MT, n: Int) -> Bool:
+  return n >= 0 and t.text[n] == "true"
+
+# ---- Go's number syntax
+
+fn is_digit(c: Byte) -> Bool:
+  return c >= '0' and c <= '9'
+
+fn digit_val(c: Byte) -> Int:
+  if c >= '0' and c <= '9': return int(c) - 48
+  if c >= 'a' and c <= 'z': return int(c) - 87
+  if c >= 'A' and c <= 'Z': return int(c) - 55
+  return 99
+
+fn lower_b(c: Byte) -> Byte:
+  if c >= 'A' and c <= 'Z': return c + 32
+  return c
+
+# strconv's underscoreOK.
+fn underscore_ok(s0: Str) -> Bool:
+  var s = s0
+  if s.len >= 1 and (s[0] == '-' or s[0] == '+'): s = s[1..s.len]
+  var saw = '^'
+  var i = 0
+  var hex = false
+  if s.len >= 2 and s[0] == '0' and (lower_b(s[1]) == 'b' or lower_b(s[1]) == 'o' or lower_b(s[1]) == 'x'):
+    i = 2
+    saw = '0'
+    hex = lower_b(s[1]) == 'x'
+  while i < s.len:
+    let c = s[i]
+    i += 1
+    if is_digit(c) or (hex and lower_b(c) >= 'a' and lower_b(c) <= 'f'):
+      saw = '0'
+      continue
+    if c == '_':
+      if saw != '0': return false
+      saw = '_'
+      continue
+    if saw == '_': return false
+    saw = '!'
+  return saw != '_'
+
+# The decimal digits of a value written in base `base` ("" when a digit is out of range).
+fn to_decimal(s: Str, base: Int) -> Str:
+  # (digits least significant first)
+  var acc: [Int] = [0]
+  for i in 0..s.len:
+    if s[i] == '_': continue
+    let d = digit_val(s[i])
+    if d >= base: return ""
+    var carry = d
+    for k in 0..acc.len:
+      let v = acc[k] * base + carry
+      acc[k] = v % 10
+      carry = v / 10
+    while carry > 0:
+      acc.push(carry % 10)
+      carry = carry / 10
+  var k = acc.len - 1
+  while k > 0 and acc[k] == 0: k -= 1
+  var txt = ""
+  while k >= 0:
+    txt += "{acc[k]}"
+    k -= 1
+  return txt
+
+fn dec_gt(a: Str, b: Str) -> Bool:
+  return a.len > b.len or (a.len == b.len and a > b)
+
+# strconv.ParseUint(s, base, 64): the value's decimal text, "" (invalid syntax) or "range".
+fn parse_uint(s0: Str, base0: Int) -> Str:
+  if s0.len == 0: return ""
+  var s = s0
+  var base = base0
+  if base0 == 0:
+    base = 10
+    if s[0] == '0':
+      if s.len >= 3 and (lower_b(s[1]) == 'b' or lower_b(s[1]) == 'o' or lower_b(s[1]) == 'x'):
+        base = 2 if lower_b(s[1]) == 'b' else (8 if lower_b(s[1]) == 'o' else 16)
+        s = s[2..s.len]
+      else:
+        base = 8
+        s = s[1..s.len]
+  var underscores = false
+  for i in 0..s.len:
+    if s[i] == '_' and base0 == 0:
+      underscores = true
+      continue
+    if digit_val(s[i]) >= base: return ""
+  if underscores and not underscore_ok(s0): return ""
+  let v = to_decimal(s, base)
+  if v == "": return ""
+  if dec_gt(v, "18446744073709551615"): return "range"
+  return v
+
+# strconv.ParseInt(s, base, 64): the value as text, "" (invalid syntax) or "range".
+fn parse_int(s: Str, base: Int) -> Str:
+  if s.len == 0: return ""
+  var neg = false
+  var body = s
+  if s[0] == '+' or s[0] == '-':
+    neg = s[0] == '-'
+    body = s[1..s.len]
+  let u = parse_uint(body, base)
+  if u == "" or u == "range": return u
+  if neg:
+    if dec_gt(u, "9223372036854775808"): return "range"
+    return "0" if u == "0" else "-" + u
+  if dec_gt(u, "9223372036854775807"): return "range"
+  return u
+
+fn parse_bool(s: Str) -> Str:
+  if s in ["1", "t", "T", "TRUE", "true", "True"]: return "true"
+  if s in ["0", "f", "F", "FALSE", "false", "False"]: return "false"
+  return ""
+
+# strconv.ParseFloat for decimal text (and inf/nan): the shortest text of the value, or "" (syntax)
+# or "range".
+fn parse_float(s: Str) -> Str:
+  let l = doc.lower(s)
+  var body = l
+  var sign = ""
+  if body.startswith("+") or body.startswith("-"):
+    if body.startswith("-"): sign = "-"
+    body = body[1..body.len]
+  if body == "inf" or body == "infinity": return sign + "inf"
+  if body == "nan" and sign == "": return "nan"
+  if body.len == 0: return ""
+  var t = body
+  if t.startswith("."): t = "0" + t
+  if t.endswith("."): t = t + "0"
+  t = t.replace(".e", ".0e")
+  for i in 0..t.len:
+    let c = t[i]
+    if not (is_digit(c) or c == '.' or c == 'e' or c == '+' or c == '-'): return ""
+  let f = float(t) else -0.5e-300
+  if f == -0.5e-300: return ""
+  if f > 1.7976931348623157e308: return "range"
+  let v = float(sign + t) else 0.0
+  return "{v}"
+
+# Go's FormatFloat(f, 'g' or 'f', -1, 64) from the shortest text Vu prints.
+fn float_parts(s: Str, var digits: Str, var exp: Int, var neg: Bool):
+  var x = s
+  neg = x.startswith("-")
+  if neg: x = x[1..x.len]
+  var e = 0
+  let ei = x.find("e")
+  if ei >= 0:
+    e = int(x[ei + 1..x.len].replace("+", "")) else 0
+    x = x[0..ei]
+  let dot = x.find(".")
+  var intp = x
+  var frac = ""
+  if dot >= 0:
+    intp = x[0..dot]
+    frac = x[dot + 1..x.len]
+  var ds = intp + frac
+  var dp = intp.len + e
+  while ds.len > 1 and ds[0] == '0':
+    ds = ds[1..ds.len]
+    dp -= 1
+  while ds.len > 1 and ds[ds.len - 1] == '0': ds = ds[0..ds.len - 1]
+  if ds == "0": dp = 1
+  digits = ds
+  exp = dp
+
+fn rep(s: Str, n: Int) -> Str:
+  var out = ""
+  for i in 0..n: out += s
+  return out
+
+# fmt: "g" (FormatFloat 'g' -1: %e from an exponent < -4 or >= 6), "f", or "json" (encoding/json:
+# %e below 1e-6 and from 1e21, "e-07" written "e-7").
+fn go_float(s: Str, fmt: Str) -> Str:
+  if s == "inf": return "+Inf"
+  if s == "-inf": return "-Inf"
+  if s == "nan": return "NaN"
+  var ds = ""
+  var dp = 0
+  var neg = false
+  float_parts(s, &ds, &dp, &neg)
+  let sign = "-" if neg else ""
+  let x = dp - 1
+  if (fmt == "g" and (x < -4 or x >= 6)) or (fmt == "json" and ds != "0" and (x < -6 or x >= 21)):
+    var m = ds[0..1]
+    if ds.len > 1: m += "." + ds[1..ds.len]
+    var es = "{abs(x)}"
+    if es.len < 2 and not (fmt == "json" and x < 0): es = "0" + es
+    return sign + m + "e" + ("-" if x < 0 else "+") + es
+  if ds == "0": return sign + "0"
+  if dp <= 0: return sign + "0." + rep("0", -dp) + ds
+  if dp >= ds.len: return sign + ds + rep("0", dp - ds.len)
+  return sign + ds[0..dp] + "." + ds[dp..ds.len]
+
+# ---- the file as fakeloader reads it
+
+# yaml.v3's resolve() for a plain scalar: the kind and value text.
+fn resolve_plain(s: Str, var kind: Int, var text: Str):
+  kind = K_STR
+  text = s + ""
+  if s in ["true", "True", "TRUE"]:
+    kind = K_BOOL
+    text = "true"
+    return
+  if s in ["false", "False", "FALSE"]:
+    kind = K_BOOL
+    text = "false"
+    return
+  if s in ["", "~", "null", "Null", "NULL"]:
+    kind = K_NIL
+    return
+  if s in [".nan", ".NaN", ".NAN"]:
+    kind = K_FLOAT
+    text = "nan"
+    return
+  if s in [".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF"]:
+    kind = K_FLOAT
+    text = "inf"
+    return
+  if s in ["-.inf", "-.Inf", "-.INF"]:
+    kind = K_FLOAT
+    text = "-inf"
+    return
+  let c = s[0]
+  if c == '.':
+    let f = parse_float(s)
+    if f != "" and f != "range" and not (doc.lower(s) in [".inf", ".nan"]):
+      kind = K_FLOAT
+      text = f
+    return
+  if not (is_digit(c) or c == '+' or c == '-'): return
+  let ts = ts_canon(s)
+  if ts != "":
+    kind = K_TIME
+    text = ts
+    return
+  let plain = s.replace("_", "")
+  let iv = parse_int(plain, 0)
+  if iv != "" and iv != "range":
+    kind = K_INT
+    text = iv
+    return
+  let uv = parse_uint(plain, 0)
+  if uv != "" and uv != "range":
+    kind = K_UINT
+    text = uv
+    return
+  if yaml_style_float(plain):
+    let f = parse_float(plain)
+    if f != "" and f != "range":
+      kind = K_FLOAT
+      text = f
+      return
+  if plain.startswith("0b") or plain.startswith("-0b") or plain.startswith("0o") or plain.startswith("-0o"):
+    let neg = plain.startswith("-")
+    let body = plain[3..plain.len] if neg else plain[2..plain.len]
+    let base = 2 if plain.find("b") >= 0 else 8
+    let v = parse_int(("-" if neg else "") + body, base)
+    if v != "" and v != "range":
+      kind = K_INT
+      text = v
+    elif not neg:
+      let u = parse_uint(body, base)
+      if u != "" and u != "range":
+        kind = K_UINT
+        text = u
+
+# ^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$
+fn yaml_style_float(s: Str) -> Bool:
+  var i = 0
+  if i < s.len and (s[i] == '-' or s[i] == '+'): i += 1
+  if i < s.len and s[i] == '.':
+    i += 1
+    let st = i
+    while i < s.len and is_digit(s[i]): i += 1
+    if i == st: return false
+  else:
+    let st = i
+    while i < s.len and is_digit(s[i]): i += 1
+    if i == st: return false
+    if i < s.len and s[i] == '.':
+      i += 1
+      while i < s.len and is_digit(s[i]): i += 1
+  if i < s.len and (s[i] == 'e' or s[i] == 'E'):
+    i += 1
+    if i < s.len and (s[i] == '-' or s[i] == '+'): i += 1
+    let st = i
+    while i < s.len and is_digit(s[i]): i += 1
+    if i == st: return false
+  return i == s.len
+
+fn pad2(n: Int) -> Str:
+  return "0{n}" if n < 10 else "{n}"
+
+# Go's getnum(s[j..], false): one or two digits, or -1.
+fn getnum(s: Str, var j: Int) -> Int:
+  if j >= s.len or not is_digit(s[j]): return -1
+  var v = int(s[j]) - 48
+  j += 1
+  if j < s.len and is_digit(s[j]):
+    v = v * 10 + int(s[j]) - 48
+    j += 1
+  return v
+
+# s as time.Parse reads it with yaml.v3's layouts ("2006-1-2T15:4:5.999999999Z07:00", the same
+# with 't', "2006-1-2 15:4:5.999999999", "2006-1-2"), formatted as time.RFC3339Nano; "" if none
+# accepts it.
+fn ts_canon(s: Str) -> Str:
+  var i = 0
+  while i < s.len and is_digit(s[i]): i += 1
+  if i != 4 or i == s.len or s[i] != '-': return ""
+  let year = int(s[0..4]) else 0
+  var j = 5
+  let month = getnum(s, &j)
+  if month < 1 or month > 12 or j >= s.len or s[j] != '-': return ""
+  j += 1
+  let day = getnum(s, &j)
+  var dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+  if month == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0): dim = 29
+  if day < 1 or day > dim: return ""
+  let date = s[0..4] + "-" + pad2(month) + "-" + pad2(day)
+  if j == s.len: return date + "T00:00:00Z"
+  let sep = s[j]
+  if not (sep == 'T' or sep == 't' or sep == ' '): return ""
+  j += 1
+  let hour = getnum(s, &j)
+  if hour < 0 or hour > 23 or j >= s.len or s[j] != ':': return ""
+  j += 1
+  let minute = getnum(s, &j)
+  if minute < 0 or minute > 59 or j >= s.len or s[j] != ':': return ""
+  j += 1
+  let second = getnum(s, &j)
+  if second < 0 or second > 59: return ""
+  var frac = ""
+  if j + 1 < s.len and (s[j] == '.' or s[j] == ',') and is_digit(s[j + 1]):
+    j += 1
+    let st = j
+    while j < s.len and is_digit(s[j]): j += 1
+    var f = s[st..j]
+    if f.len > 9: f = f[0..9]
+    while f.len > 0 and f[f.len - 1] == '0': f = f[0..f.len - 1]
+    if f.len > 0: frac = "." + f
+  let clock = "T" + pad2(hour) + ":" + pad2(minute) + ":" + pad2(second) + frac
+  if sep == ' ':
+    return date + clock + "Z" if j == s.len else ""
+  if j >= s.len: return ""
+  if s[j] == 'Z': return date + clock + "Z" if j + 1 == s.len else ""
+  if not (s[j] == '+' or s[j] == '-') or s.len - j != 6 or s[j + 3] != ':': return ""
+  if not (is_digit(s[j + 1]) and is_digit(s[j + 2]) and is_digit(s[j + 4]) and is_digit(s[j + 5])): return ""
+  let hh = int(s[j + 1..j + 3]) else 0
+  let mm = int(s[j + 4..j + 6]) else 0
+  if hh > 24 or mm > 60: return ""
+  if hh == 0 and mm == 0: return date + clock + "Z"
+  return date + clock + s[j..s.len]
+
+# go-toml's value for an unquoted TOML scalar.
+fn toml_scalar(s: Str, var kind: Int, var text: Str):
+  text = s + ""
+  if s == "true" or s == "false":
+    kind = K_BOOL
+    return
+  let iv = parse_int(s, 0)
+  if iv != "" and iv != "range" and not (s.len > 1 and s[0] == '0' and is_digit(s[1])):
+    kind = K_INT
+    text = iv
+    return
+  let f = parse_float(s)
+  if f != "" and f != "range":
+    kind = K_FLOAT
+    text = f
+    return
+  kind = K_TIME
+
+fn from_doc(var t: MT, d: doc.Doc, n: Int) -> Int:
+  if n < 0: return add(&t, K_NIL, "")
+  let k = d.kind[n]
+  if k == doc.K_NULL: return add(&t, K_NIL, "")
+  if k == doc.K_SCALAR:
+    if d.quoted[n]: return add(&t, K_STR, d.text[n] + "")
+    var kind = K_STR
+    var text = ""
+    if t.toml: toml_scalar(d.text[n], &kind, &text)
+    else: resolve_plain(d.text[n], &kind, &text)
+    let r = add(&t, kind, text)
+    if kind == K_INT: t.tname[r] = "int64" if t.toml else "int"
+    return r
+  if k == doc.K_SEQ:
+    let r = add(&t, K_SEQ, "")
+    for c in d.kids[n]:
+      let v = from_doc(&t, d, c)
+      t.kids[r].push(v)
+    return r
+  let r = add(&t, K_MAP, "")
+  for i in 0..d.keys[n].len:
+    let v = from_doc(&t, d, d.kids[n][i])
+    t.keys[r].push(d.keys[n][i] + "")
+    t.kids[r].push(v)
+  return r
+
+# ---- mapstructure into the v1 structs
+
+fn v1_def(name: Str) -> Str:
+  for l in migdata.v1_types():
+    if l.startswith(name + "|") or l == name: return l
+  return ""
+
+fn v1_alias(name: Str) -> Str:
+  for l in migdata.v1_types():
+    if l.startswith("=" + name + "|"): return l[name.len + 2..l.len]
+  return ""
+
+fn is_named_struct(ty: Str) -> Bool:
+  return ty.len > 0 and ty[0] >= 'A' and ty[0] <= 'Z' and v1_alias(ty) == ""
+
+# reflect's String() of a v1 type, for mapstructure's messages.
+fn go_type(ty: Str) -> Str:
+  if ty.startswith("*"): return "*" + go_type(ty[1..ty.len])
+  if ty.startswith("[]"): return "[]" + go_type(ty[2..ty.len])
+  if ty.startswith("map[string]"): return "map[string]" + go_type(ty[11..ty.len])
+  if ty == "any": return "interface {{}}"
+  if ty.len > 0 and ty[0] >= 'A' and ty[0] <= 'Z': return "versionone." + ty
+  return ty
+
+fn raw_type(t: MT, n: Int) -> Str:
+  let k = t.kind[n]
+  if k == K_BOOL: return "bool"
+  if k == K_INT: return t.tname[n] + ""
+  if k == K_UINT: return "uint64"
+  if k == K_FLOAT: return "float64"
+  if k == K_STR: return "string"
+  if k == K_SEQ: return "[]interface {{}}"
+  if k == K_MAP: return "map[string]interface {{}}"
+  if k == K_TIME: return "time.Time"
+  return "<nil>"
+
+fn raw_kind(t: MT, n: Int) -> Str:
+  let k = t.kind[n]
+  if k == K_SEQ: return "slice"
+  if k == K_MAP: return "map"
+  if k == K_TIME: return "struct"
+  return raw_type(t, n)
+
+fn unconvertible(var t: MT, name: Str, ty: Str, n: Int) -> Int:
+  t.errs.push("'" + name + "' expected type '" + go_type(ty) + "', got unconvertible type '" + raw_type(t, n) + "'")
+  return -1
+
+# decode(name, input, out) for a value of v1 type ty; the node made, or -1 (nothing set).
+fn decode(var t: MT, n: Int, ty: Str, name: Str) -> Int:
+  if n < 0 or t.kind[n] == K_NIL: return -1
+  if ty.startswith("*"):
+    return decode(&t, n, ty[1..ty.len], name)
+  var tyx = ty
+  let al = v1_alias(ty)
+  if al != "": tyx = al
+  var src = n
+  # the hooks: StringToTimeDuration, StringToSlice(","), TextUnmarshaller
+  if tyx == "time.Duration" and t.kind[n] == K_STR:
+    let e = duration_err(t.text[n])
+    if e != "":
+      t.errs.push("'" + name + "' " + e)
+      return -1
+    return add(&t, K_INT, "0" if duration_zero(t.text[n]) else "1")
+  if tyx.startswith("[]") and t.kind[n] == K_STR:
+    src = add(&t, K_SEQ, "")
+    if t.text[n].len > 0:
+      for p in t.text[n].split(","): t.kids[src].push(add(&t, K_STR, p))
+  if tyx == "ForbidigoPattern" and t.kind[n] == K_STR:
+    let r = new_struct(&t, "ForbidigoPattern")
+    let h1 = add(&t, K_STR, t.text[n] + "")
+    put(&t, r, "patternString", h1)
+    return r
+  let k = t.kind[src]
+  if tyx == "any": return src
+  if tyx == "string":
+    if k == K_STR: return src
+    if k == K_BOOL: return add(&t, K_STR, "1" if t.text[src] == "true" else "0")
+    if k == K_INT or k == K_UINT: return add(&t, K_STR, t.text[src] + "")
+    if k == K_FLOAT: return add(&t, K_STR, go_float(t.text[src], "f"))
+    return unconvertible(&t, name, tyx, src)
+  if tyx == "bool":
+    if k == K_BOOL: return src
+    if k == K_INT or k == K_UINT: return add(&t, K_BOOL, "false" if t.text[src] == "0" else "true")
+    if k == K_FLOAT: return add(&t, K_BOOL, "false" if (float(t.text[src]) else 1.0) == 0.0 else "true")
+    if k == K_STR:
+      let b = parse_bool(t.text[src])
+      if b != "": return add(&t, K_BOOL, b)
+      if t.text[src] == "": return add(&t, K_BOOL, "false")
+      t.errs.push("'" + name + "' cannot parse value as 'bool': strconv.ParseBool: invalid syntax")
+      return -1
+    return unconvertible(&t, name, tyx, src)
+  if tyx == "int" or tyx == "uint" or tyx == "time.Duration":
+    let unsigned = tyx == "uint"
+    if k == K_INT or k == K_UINT:
+      var v = t.text[src] + ""
+      if unsigned and v.startswith("-"): v = uint_wrap(v)
+      if not unsigned and k == K_UINT: v = int_wrap(v)
+      return add(&t, K_INT, v)
+    if k == K_FLOAT:
+      let f = float(t.text[src]) else 0.0
+      return add(&t, K_INT, float_to_int(f, unsigned))
+    if k == K_BOOL: return add(&t, K_INT, "1" if t.text[src] == "true" else "0")
+    if k == K_STR:
+      var s = t.text[src] + ""
+      if s == "": s = "0"
+      let v = parse_uint(s, 0) if unsigned else parse_int(s, 0)
+      if v == "" or v == "range":
+        let fname = "ParseUint" if unsigned else "ParseInt"
+        let why = "invalid syntax" if v == "" else "value out of range"
+        t.errs.push("'" + name + "' cannot parse value as '" + ("time.Duration" if tyx == "time.Duration" else tyx) + "': strconv." + fname + ": " + why)
+        return -1
+      return add(&t, K_INT, v)
+    return unconvertible(&t, name, tyx, src)
+  if tyx == "float64":
+    if k == K_INT or k == K_UINT: return add(&t, K_FLOAT, "{float(t.text[src]) else 0.0}")
+    if k == K_FLOAT: return src
+    if k == K_BOOL: return add(&t, K_FLOAT, "1" if t.text[src] == "true" else "0")
+    if k == K_STR:
+      var s = t.text[src] + ""
+      if s == "": s = "0"
+      let v = parse_float(s)
+      if v == "" or v == "range":
+        t.errs.push("'" + name + "' cannot parse value as 'float64': strconv.ParseFloat: " + ("invalid syntax" if v == "" else "value out of range"))
+        return -1
+      return add(&t, K_FLOAT, v)
+    return unconvertible(&t, name, tyx, src)
+  if tyx.startswith("[]"):
+    let et = tyx[2..tyx.len]
+    var items: [Int] = []
+    if k == K_SEQ:
+      for ic2 in 0..t.kids[src].len:
+        let c = t.kids[src][ic2]
+        items.push(c)
+    elif k == K_MAP and t.kids[src].len == 0:
+      return add(&t, K_SEQ, "")
+    else:
+      items.push(src)
+    let r = add(&t, K_SEQ, "")
+    for i in 0..items.len:
+      var v = decode(&t, items[i], et, name + "[{i}]")
+      if v < 0: v = zero_of(&t, et)
+      t.kids[r].push(v)
+    return r
+  if tyx.startswith("map[string]"):
+    let et = tyx[11..tyx.len]
+    if k == K_MAP:
+      let r = add(&t, K_MAP, "")
+      for i in 0..t.keys[src].len:
+        let key = t.keys[src][i] + ""
+        var v = decode(&t, t.kids[src][i], et, name + "[" + key + "]")
+        if v < 0:
+          if t.kind[t.kids[src][i]] != K_NIL: continue
+          v = zero_of(&t, et)
+        put(&t, r, key, v)
+      return r
+    if k == K_SEQ:
+      let r = add(&t, K_MAP, "")
+      for i in 0..t.kids[src].len:
+        let part = decode(&t, t.kids[src][i], tyx, name + "[{i}]")
+        if part < 0: return r
+        for j in 0..t.keys[part].len:
+          let h2 = t.keys[part][j]
+          let h1 = t.kids[part][j]
+          put(&t, r, h2, h1)
+      return r
+    return unconvertible(&t, name, tyx, src)
+  # a struct
+  if k != K_MAP:
+    t.errs.push("'" + name + "' expected a map or struct, got \"" + raw_kind(t, src) + "\"")
+    return -1
+  let r = new_struct(&t, tyx)
+  decode_fields(&t, src, tyx, name, r)
+  return r
+
+fn decode_fields(var t: MT, src: Int, tyx: Str, name: Str, r: Int):
+  let def = v1_def(tyx).split("|")
+  var squashed: [Str] = []
+  for fi in 1..def.len:
+    let f = def[fi].split(":")
+    if f[3] == "inline":
+      squashed.push(f[2] + "")
+      continue
+    let key = f[1]
+    var raw = -1
+    for i in 0..t.keys[src].len:
+      if t.keys[src][i] == key: raw = t.kids[src][i]
+    if raw < 0:
+      let lk = doc.lower(key)
+      for i in 0..t.keys[src].len:
+        if raw < 0 and doc.lower(t.keys[src][i]) == lk: raw = t.kids[src][i]
+    if raw < 0: continue
+    let full = key if name == "" else name + "." + key
+    let v = decode(&t, raw, f[2], full)
+    put(&t, r, f[0], v)
+  for sq in squashed:
+    decode_fields(&t, src, sq, name, r)
+
+fn uint_wrap(v: Str) -> Str:
+  # a negative Int into a uint (weak typing): 2^64 + v
+  let n = int(v) else 0
+  # 2^64 + n = (2^63 + n) + 2^63, with 2^63 + n written 9223372036854775807 + n + 1
+  let lo = 9223372036854775807 + n + 1
+  return dec_add("{lo}", "9223372036854775808")
+
+# Go's int64(f) / uint64(f) on arm64 and amd64 for in-range values; out of range saturates as
+# arm64's FCVTZS/FCVTZU do (the reference binary is darwin-arm64), NaN gives 0.
+fn float_to_int(f: Float, unsigned: Bool) -> Str:
+  if f != f: return "0"
+  if unsigned:
+    if f < 1.0: return "0"
+    if f >= 18446744073709551616.0: return "18446744073709551615"
+    if f >= 9223372036854775808.0:
+      let h = "{int((f / 2.0).trunc())}"
+      return dec_add(h, h)
+    return "{int(f.trunc())}"
+  if f >= 9223372036854775808.0: return "9223372036854775807"
+  if f <= -9223372036854775808.0: return "-9223372036854775808"
+  return "{int(f.trunc())}"
+
+fn dec_add(a: Str, b: Str) -> Str:
+  var out: [Byte] = []
+  var i = a.len - 1
+  var j = b.len - 1
+  var carry = 0
+  while i >= 0 or j >= 0 or carry > 0:
+    var d = carry
+    if i >= 0: d += int(a[i]) - 48
+    if j >= 0: d += int(b[j]) - 48
+    out.push(byte(48 + d % 10))
+    carry = d / 10
+    i -= 1
+    j -= 1
+  var r: [Byte] = []
+  var k = out.len - 1
+  while k >= 0:
+    r.push(out[k])
+    k -= 1
+  return r.take_str()
+
+fn int_wrap(v: Str) -> Str:
+  return v
+
+# The zero value an element of a slice or map gets when its value is nil.
+fn zero_of(var t: MT, ty: Str) -> Int:
+  if ty.startswith("*") or ty.startswith("[]") or ty.startswith("map[") or ty == "any": return add(&t, K_NIL, "")
+  if ty == "string": return add(&t, K_STR, "")
+  if ty == "bool": return add(&t, K_BOOL, "false")
+  if ty == "int" or ty == "uint": return add(&t, K_INT, "0")
+  if ty == "float64": return add(&t, K_FLOAT, "0")
+  let al = v1_alias(ty)
+  if al != "": return zero_of(&t, al)
+  return new_struct(&t, ty)
+
+# time.ParseDuration's error as mapstructure's hook shortens it (no value), or "".
+fn duration_err(s: Str) -> Str:
+  var i = 0
+  let bad = "time: invalid duration"
+  if s.len == 0: return bad
+  if s[0] == '+' or s[0] == '-': i = 1
+  if s[i..s.len] == "0": return ""
+  if i >= s.len: return bad
+  while i < s.len:
+    let st = i
+    var seen = false
+    while i < s.len and is_digit(s[i]):
+      i += 1
+      seen = true
+    if i < s.len and s[i] == '.':
+      i += 1
+      while i < s.len and is_digit(s[i]):
+        i += 1
+        seen = true
+    if not seen or i == st: return bad
+    let us = i
+    while i < s.len and not (is_digit(s[i]) or s[i] == '.'): i += 1
+    let u = s[us..i]
+    if u.len == 0: return "time: missing unit in duration"
+    if not (u in ["ns", "us", "µs", "μs", "ms", "s", "m", "h"]): return "time: unknown unit"
+  return ""
+
+fn duration_zero(s: Str) -> Bool:
+  for i in 0..s.len:
+    if s[i] >= '1' and s[i] <= '9': return false
+  return true
+
+# Go's %q of a string (ASCII and printable UTF-8 kept).
+fn quote(s: Str) -> Str:
+  var out = "\""
+  for i in 0..s.len:
+    let c = s[i]
+    if c == '"': out += "\\\""
+    elif c == '\\': out += "\\\\"
+    elif c == '\n': out += "\\n"
+    elif c == '\t': out += "\\t"
+    elif c == '\r': out += "\\r"
+    elif c < ' ' or c == 127: out += "\\x{int(c):02x}"
+    else: out += s[i..i + 1]
+  return out + "\""
+
+# ---- the conversion (migrate_*.go)
+
+type LInfo:
+  name: Str
+  presets: [Str]
+  slow: Bool
+  dflt: Bool
+  alt: [Str]
+
+fn all_linters() -> [LInfo]:
+  var out: [LInfo] = []
+  for l in migdata.linter_infos():
+    let p = l.split("|")
+    var presets: [Str] = []
+    if p[1].len > 0: presets = p[1].split(",")
+    var alt: [Str] = []
+    if p[4].len > 0: alt = p[4].split(",")
+    out.push(LInfo(p[0] + "", presets, p[2] == "true", p[3] == "true", alt))
+  return out
+
+fn is_name(l: LInfo, name: Str) -> Bool:
+  return name == l.name or name in l.alt
+
+fn unique(xs: [Str]) -> [Str]:
+  let s = sorted(xs)
+  var out: [Str] = []
+  for x in s:
+    if out.len == 0 or out[out.len - 1] != x: out.push(x + "")
+  return out
+
+fn to_names(ls: [LInfo]) -> [Str]:
+  var out: [Str] = []
+  for l in ls: out.push(l.name + "")
+  return unique(out)
+
+fn remove_linters(ls: [LInfo], rm: [LInfo]) -> [LInfo]:
+  var out: [LInfo] = []
+  for l in ls:
+    var found = false
+    for r in rm:
+      if r.name == l.name: found = true
+    if not found: out.push(copy(l))
+  return out
+
+fn all_named(names: [Str], ls: [LInfo]) -> [LInfo]:
+  var out: [LInfo] = []
+  for l in ls:
+    var hit = false
+    for n in names:
+      if is_name(l, n): hit = true
+    if hit: out.push(copy(l))
+  return out
+
+# filter() with onlyPresets/keepFast (mode "fast"), onlyDefault/keepSlow ("default-slow"),
+# keepSlow ("slow"), notDefault ("notdefault").
+fn filt(ls: [LInfo], presets: [Str], fast: Bool, mode: Str) -> [LInfo]:
+  var out: [LInfo] = []
+  for l in ls:
+    var ok = true
+    if mode == "presets-fast":
+      var hp = false
+      for p in presets:
+        if p in l.presets: hp = true
+      ok = hp and (not fast or not l.slow)
+    elif mode == "default-slow": ok = l.dflt and fast and l.slow
+    elif mode == "slow": ok = fast and l.slow
+    elif mode == "notdefault": ok = not l.dflt
+    if ok: out.push(copy(l))
+  return out
+
+fn concat_l(a: [LInfo], b: [LInfo]) -> [LInfo]:
+  var out: [LInfo] = []
+  for x in a: out.push(copy(x))
+  for x in b: out.push(copy(x))
+  return out
+
+fn concat_s(a: [Str], b: [Str]) -> [Str]:
+  var out: [Str] = []
+  for x in a: out.push(x + "")
+  for x in b: out.push(x + "")
+  return out
+
+fn unknown_names(names: [Str], ls: [LInfo]) -> [Str]:
+  let deprecated = ["deadcode", "execinquery", "exhaustivestruct", "exportloopref", "golint", "ifshort", "interfacer", "maligned", "nosnakecase", "scopelint", "structcheck", "tenv", "typecheck", "varcheck"]
+  var out: [Str] = []
+  for n in names:
+    var found = false
+    for l in ls:
+      if is_name(l, n): found = true
+    if not found and not (n in deprecated): out.push(n + "")
+  return unique(out)
+
+# ProcessEffectiveLinters: (enable, disable).
+fn effective(t: MT, lin: Int, var enable: [Str], var disable: [Str]):
+  let all = all_linters()
+  let en = strs(t, get(t, lin, "Enable"))
+  let dis = strs(t, get(t, lin, "Disable"))
+  let presets = strs(t, get(t, lin, "Presets"))
+  let fast = deref_bool(t, get(t, lin, "Fast"))
+  if deref_bool(t, get(t, lin, "DisableAll")):
+    enable = concat_s(to_names(concat_l(filt(all, presets, fast, "presets-fast"), all_named(en, all))), unknown_names(en, all))
+    disable = []
+    return
+  if deref_bool(t, get(t, lin, "EnableAll")):
+    enable = []
+    disable = concat_s(to_names(concat_l(remove_linters(filt(all, presets, fast, "slow"), all_named(en, all)), all_named(dis, all))), unknown_names(dis, all))
+    return
+  let disabled = concat_l(remove_linters(filt(all, presets, fast, "default-slow"), all_named(en, all)), all_named(dis, all))
+  let enabled = remove_linters(filt(concat_l(filt(all, presets, fast, "presets-fast"), all_named(en, all)), presets, fast, "notdefault"), disabled)
+  enable = concat_s(to_names(enabled), unknown_names(en, all))
+  disable = concat_s(to_names(disabled), unknown_names(dis, all))
+
+fn formatter_names() -> [Str]:
+  return ["gci", "gofmt", "gofumpt", "goimports"]
+
+fn effective_formatters(t: MT, lin: Int) -> [Str]:
+  var en: [Str] = []
+  var dis: [Str] = []
+  effective(t, lin, &en, &dis)
+  if deref_bool(t, get(t, lin, "EnableAll")):
+    var out: [Str] = []
+    for f in formatter_names():
+      if not (f in dis): out.push(f + "")
+    return out
+  return only_formatters(en)
+
+fn convert_staticcheck(names: [Str]) -> [Str]:
+  var out: [Str] = []
+  for n in names:
+    if n == "stylecheck" or n == "gosimple": out.push("staticcheck")
+    else: out.push(n + "")
+  return unique(out)
+
+fn convert_disabled_staticcheck(names: [Str]) -> [Str]:
+  let rm = "staticcheck" in names and "stylecheck" in names and "gosimple" in names
+  var out: [Str] = []
+  for n in names:
+    if rm and n in ["stylecheck", "gosimple", "staticcheck"]:
+      out.push("staticcheck")
+      continue
+    if n in ["stylecheck", "gosimple"]: continue
+    out.push(n + "")
+  return unique(out)
+
+fn only_linters(names: [Str]) -> [Str]:
+  var out: [Str] = []
+  for n in names:
+    if not (n in formatter_names()): out.push(n + "")
+  return out
+
+fn only_formatters(names: [Str]) -> [Str]:
+  var out: [Str] = []
+  for n in names:
+    if n in formatter_names(): out.push(n + "")
+  return out
+
+fn convert_alternative(names: [Str]) -> [Str]:
+  var out: [Str] = []
+  for n in names:
+    if n == "typecheck": continue
+    if n == "gas": out.push("gosec")
+    elif n == "goerr113": out.push("err113")
+    elif n == "gomnd": out.push("mnd")
+    elif n == "logrlint": out.push("loggercheck")
+    elif n == "megacheck": out.push("staticcheck")
+    elif n == "vet" or n == "vetshadow": out.push("govet")
+    else: out.push(n + "")
+  return unique(out)
+
+fn conv_line(fname: Str) -> Str:
+  for l in migdata.conversions():
+    if l.startswith(fname + "|"): return l
+  return ""
+
+# One of migrate_*.go's to...() functions on v1 node v (-1: the zero value); the v2 node.
+fn conv(var t: MT, fname: Str, v: Int) -> Int:
+  let line = conv_line(fname)
+  if line != "":
+    let parts = line.split("|")
+    let r = new_struct(&t, parts[2])
+    for pi in 3..parts.len:
+      let eq = parts[pi].find("=")
+      let f = parts[pi][0..eq]
+      let rhs = parts[pi][eq + 1..parts[pi].len]
+      let lp = rhs.find("(")
+      if lp >= 0:
+        let h1 = conv(&t, rhs[0..lp], at(t, v, rhs[lp + 1..rhs.len - 1]))
+        put(&t, r, f, h1)
+      else:
+        put(&t, r, f, at(t, v, rhs))
+    return r
+  if fname == "toIssues":
+    let r = new_struct(&t, "Issues")
+    for f in ["MaxIssuesPerLinter", "MaxSameIssues", "UniqByLine", "DiffFromRevision", "DiffFromMergeBase", "DiffPatchFilePath", "WholeFiles", "Diff", "NeedFix"]:
+      let x = at(t, v, "Issues." + f)
+      put(&t, r, f, x)
+    return r
+  if fname == "toDepGuardSettings":
+    let r = new_struct(&t, "DepGuardSettings")
+    let rules = get(t, v, "Rules")
+    if rules >= 0:
+      let m = add(&t, K_MAP, "")
+      for i in 0..t.keys[rules].len:
+        let rv = t.kids[rules][i]
+        let l = new_struct(&t, "DepGuardList")
+        if t.kind[rv] != K_NIL:
+          put(&t, l, "ListMode", get(t, rv, "ListMode"))
+          put(&t, l, "Files", get(t, rv, "Files"))
+          put(&t, l, "Allow", get(t, rv, "Allow"))
+          let deny = get(t, rv, "Deny")
+          if deny >= 0 and t.kids[deny].len > 0:
+            let ds = add(&t, K_SEQ, "")
+            for id3 in 0..t.kids[deny].len:
+              let d = t.kids[deny][id3]
+              let dn = new_struct(&t, "DepGuardDeny")
+              put(&t, dn, "Pkg", get(t, d, "Pkg"))
+              put(&t, dn, "Desc", get(t, d, "Desc"))
+              t.kids[ds].push(dn)
+            put(&t, l, "Deny", ds)
+        let h1 = t.keys[rules][i]
+        put(&t, m, h1, l)
+      put(&t, r, "Rules", m)
+    return r
+  if fname == "toErrorLintSettings":
+    let r = new_struct(&t, "ErrorLintSettings")
+    for f in ["Errorf", "ErrorfMulti", "Asserts", "Comparison"]: put(&t, r, f, get(t, v, f))
+    for f in ["AllowedErrors", "AllowedErrorsWildcard"]:
+      let xs = get(t, v, f)
+      if xs < 0 or t.kids[xs].len == 0: continue
+      let s = add(&t, K_SEQ, "")
+      for ix4 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix4]
+        let p = new_struct(&t, "ErrorLintAllowPair")
+        put(&t, p, "Err", get(t, x, "Err"))
+        put(&t, p, "Fun", get(t, x, "Fun"))
+        t.kids[s].push(p)
+      put(&t, r, f, s)
+    return r
+  if fname == "toForbidigoSettings":
+    let r = new_struct(&t, "ForbidigoSettings")
+    put(&t, r, "ExcludeGodocExamples", get(t, v, "ExcludeGodocExamples"))
+    put(&t, r, "AnalyzeTypes", get(t, v, "AnalyzeTypes"))
+    let xs = get(t, v, "Forbid")
+    if xs >= 0 and t.kids[xs].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix5 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix5]
+        let p = new_struct(&t, "ForbidigoPattern")
+        if get(t, x, "Pattern") < 0 and get(t, x, "Msg") < 0 and get(t, x, "Package") < 0:
+          var ps = deref_str(t, get(t, x, "patternString"))
+          if ps == "": ps = "p: null\n"
+          let h2 = str_node(&t, ps)
+          put(&t, p, "Pattern", h2)
+        else:
+          put(&t, p, "Pattern", get(t, x, "Pattern"))
+          put(&t, p, "Package", get(t, x, "Package"))
+          put(&t, p, "Msg", get(t, x, "Msg"))
+        t.kids[s].push(p)
+      put(&t, r, "Forbid", s)
+    return r
+  if fname == "toGoCriticSettings":
+    let r = new_struct(&t, "GoCriticSettings")
+    for f in ["Go", "DisableAll", "EnabledChecks", "EnableAll", "DisabledChecks", "EnabledTags", "DisabledTags"]: put(&t, r, f, get(t, v, f))
+    let spc = get(t, v, "SettingsPerCheck")
+    if spc >= 0 and t.keys[spc].len > 0:
+      let m = add(&t, K_MAP, "")
+      for i in 0..t.keys[spc].len:
+        let k = t.keys[spc][i] + ""
+        let cs = t.kids[spc][i]
+        if k != "ruleguard" or t.kind[cs] == K_NIL:
+          put(&t, m, k, cs)
+          continue
+        let g = add(&t, K_MAP, "")
+        for j in 0..t.keys[cs].len:
+          let sk = t.keys[cs][j] + ""
+          let val = t.kids[cs][j]
+          if sk != "rules":
+            put(&t, g, sk, val)
+            continue
+          if t.kind[val] == K_STR:
+            let h3 = str_node(&t, t.text[val].replace("${{configDir}}", "${{base-path}}"))
+            put(&t, g, sk, h3)
+        put(&t, m, k, g)
+      put(&t, r, "SettingsPerCheck", m)
+    return r
+  if fname == "toGoModGuardSettings":
+    let r = new_struct(&t, "GoModGuardSettings")
+    let al = new_struct(&t, "GoModGuardAllowed")
+    put(&t, al, "Modules", at(t, v, "Allowed.Modules"))
+    put(&t, al, "Domains", at(t, v, "Allowed.Domains"))
+    put(&t, r, "Allowed", al)
+    let bl = new_struct(&t, "GoModGuardBlocked")
+    put(&t, bl, "LocalReplaceDirectives", at(t, v, "Blocked.LocalReplaceDirectives"))
+    for kind in ["Modules", "Versions"]:
+      let xs = at(t, v, "Blocked." + kind)
+      if xs < 0 or t.kids[xs].len == 0: continue
+      let s = add(&t, K_SEQ, "")
+      for ix6 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix6]
+        let m = add(&t, K_MAP, "")
+        if t.kind[x] != K_NIL:
+          for i in 0..t.keys[x].len:
+            let e = t.kids[x][i]
+            if kind == "Modules":
+              let mo = new_struct(&t, "GoModGuardModule")
+              put(&t, mo, "Recommendations", get(t, e, "Recommendations"))
+              put(&t, mo, "Reason", get(t, e, "Reason"))
+              let h4 = t.keys[x][i]
+              put(&t, m, h4, mo)
+            else:
+              let ve = new_struct(&t, "GoModGuardVersion")
+              put(&t, ve, "Version", get(t, e, "Version"))
+              put(&t, ve, "Reason", get(t, e, "Reason"))
+              let h5 = t.keys[x][i]
+              put(&t, m, h5, ve)
+        t.kids[s].push(m)
+      put(&t, bl, kind, s)
+    put(&t, r, "Blocked", bl)
+    return r
+  if fname == "toImportAsSettings":
+    let r = new_struct(&t, "ImportAsSettings")
+    put(&t, r, "NoUnaliased", get(t, v, "NoUnaliased"))
+    put(&t, r, "NoExtraAliases", get(t, v, "NoExtraAliases"))
+    let xs = get(t, v, "Alias")
+    if xs >= 0 and t.kids[xs].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix7 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix7]
+        let a = new_struct(&t, "ImportAsAlias")
+        put(&t, a, "Pkg", get(t, x, "Pkg"))
+        put(&t, a, "Alias", get(t, x, "Alias"))
+        t.kids[s].push(a)
+      put(&t, r, "Alias", s)
+    return r
+  if fname == "toMisspellSettings":
+    let r = new_struct(&t, "MisspellSettings")
+    put(&t, r, "Mode", get(t, v, "Mode"))
+    put(&t, r, "Locale", get(t, v, "Locale"))
+    put(&t, r, "IgnoreRules", get(t, v, "IgnoreWords"))
+    let xs = get(t, v, "ExtraWords")
+    if xs >= 0 and t.kids[xs].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix8 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix8]
+        let a = new_struct(&t, "MisspellExtraWords")
+        put(&t, a, "Typo", get(t, x, "Typo"))
+        put(&t, a, "Correction", get(t, x, "Correction"))
+        t.kids[s].push(a)
+      put(&t, r, "ExtraWords", s)
+    return r
+  if fname == "toMustTagSettings":
+    let r = new_struct(&t, "MustTagSettings")
+    let xs = get(t, v, "Functions")
+    if xs >= 0 and t.kids[xs].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix9 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix9]
+        let a = new_struct(&t, "MustTagFunction")
+        put(&t, a, "Name", get(t, x, "Name"))
+        put(&t, a, "Tag", get(t, x, "Tag"))
+        put(&t, a, "ArgPos", get(t, x, "ArgPos"))
+        t.kids[s].push(a)
+      put(&t, r, "Functions", s)
+    return r
+  if fname == "toPredeclaredSettings":
+    let r = new_struct(&t, "PredeclaredSettings")
+    let ig = deref_str(t, get(t, v, "Ignore"))
+    if ig != "":
+      let h6 = strs_node(&t, ig.split(","))
+      put(&t, r, "Ignore", h6)
+    put(&t, r, "Qualified", get(t, v, "Qualified"))
+    return r
+  if fname == "toReviveSettings":
+    let r = new_struct(&t, "ReviveSettings")
+    for f in ["MaxOpenFiles", "Confidence", "Severity", "EnableAllRules", "ErrorCode", "WarningCode"]: put(&t, r, f, get(t, v, f))
+    let xs = get(t, v, "Rules")
+    if xs >= 0 and t.kids[xs].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix10 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix10]
+        let a = new_struct(&t, "ReviveRule")
+        for f in ["Name", "Arguments", "Severity", "Disabled", "Exclude"]: put(&t, a, f, get(t, x, f))
+        t.kids[s].push(a)
+      put(&t, r, "Rules", s)
+    let ds = get(t, v, "Directives")
+    if ds >= 0 and t.kids[ds].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix11 in 0..t.kids[ds].len:
+        let x = t.kids[ds][ix11]
+        let a = new_struct(&t, "ReviveDirective")
+        put(&t, a, "Name", get(t, x, "Name"))
+        put(&t, a, "Severity", get(t, x, "Severity"))
+        t.kids[s].push(a)
+      put(&t, r, "Directives", s)
+    return r
+  if fname == "toStaticCheckSettings":
+    let r = new_struct(&t, "StaticCheckSettings")
+    var checks: [Str] = []
+    for l in ["Staticcheck", "Stylecheck", "Gosimple"]:
+      for c in strs(t, at(t, v, l + ".Checks")):
+        checks.push("all" if c == "*" else c + "")
+    checks = unique(checks)
+    var ordered: [Str] = []
+    if "all" in checks: ordered.push("all")
+    for c in checks:
+      if c != "all": ordered.push(c + "")
+    if ordered.len > 0:
+      let h7 = strs_node(&t, ordered)
+      put(&t, r, "Checks", h7)
+    put(&t, r, "Initialisms", at(t, v, "Stylecheck.Initialisms"))
+    put(&t, r, "DotImportWhitelist", at(t, v, "Stylecheck.DotImportWhitelist"))
+    put(&t, r, "HTTPStatusCodeWhitelist", at(t, v, "Stylecheck.HTTPStatusCodeWhitelist"))
+    return r
+  if fname == "toTagliatelleSettings":
+    let r = new_struct(&t, "TagliatelleSettings")
+    let c = new_struct(&t, "TagliatelleCase")
+    let b = new_struct(&t, "TagliatelleBase")
+    put(&t, b, "Rules", at(t, v, "Case.Rules"))
+    put(&t, b, "UseFieldName", at(t, v, "Case.UseFieldName"))
+    put(&t, b, "IgnoredFields", at(t, v, "Case.IgnoredFields"))
+    let er = at(t, v, "Case.ExtendedRules")
+    if er >= 0 and t.keys[er].len > 0:
+      let m = add(&t, K_MAP, "")
+      for i in 0..t.keys[er].len:
+        let x = t.kids[er][i]
+        let e = new_struct(&t, "TagliatelleExtendedRule")
+        put(&t, e, "Case", get(t, x, "Case"))
+        put(&t, e, "ExtraInitialisms", get(t, x, "ExtraInitialisms"))
+        put(&t, e, "InitialismOverrides", get(t, x, "InitialismOverrides"))
+        let h8 = t.keys[er][i]
+        put(&t, m, h8, e)
+      put(&t, b, "ExtendedRules", m)
+    put(&t, c, "TagliatelleBase", b)
+    put(&t, r, "Case", c)
+    return r
+  if fname == "toTestifylintSettings":
+    let r = new_struct(&t, "TestifylintSettings")
+    for f in ["EnableAll", "DisableAll", "EnabledCheckers", "DisabledCheckers"]: put(&t, r, f, get(t, v, f))
+    for sub in ["BoolCompare:TestifylintBoolCompare:IgnoreCustomTypes", "ExpectedActual:TestifylintExpectedActual:ExpVarPattern", "Formatter:TestifylintFormatter:CheckFormatString,RequireFFuncs", "GoRequire:TestifylintGoRequire:IgnoreHTTPHandlers", "RequireError:TestifylintRequireError:FnPattern", "SuiteExtraAssertCall:TestifylintSuiteExtraAssertCall:Mode"]:
+      let p = sub.split(":")
+      let s = new_struct(&t, p[1])
+      for f in p[2].split(","): put(&t, s, f, at(t, v, p[0] + "." + f))
+      put(&t, r, p[0], s)
+    return r
+  if fname == "toThelperSettings":
+    let r = new_struct(&t, "ThelperSettings")
+    for k in ["Test", "Fuzz", "Benchmark", "TB"]:
+      let s = new_struct(&t, "ThelperOptions")
+      for f in ["First", "Name", "Begin"]: put(&t, s, f, at(t, v, k + "." + f))
+      put(&t, r, k, s)
+    return r
+  if fname == "toCustom":
+    if v < 0: return -1
+    let m = add(&t, K_MAP, "")
+    for i in 0..t.keys[v].len:
+      let x = t.kids[v][i]
+      let s = new_struct(&t, "CustomLinterSettings")
+      for f in ["Type", "Path", "Description", "OriginalURL", "Settings"]: put(&t, s, f, get(t, x, f))
+      let h9 = t.keys[v][i]
+      put(&t, m, h9, s)
+    return m
+  if fname == "toGoFmtSettings":
+    let r = new_struct(&t, "GoFmtSettings")
+    put(&t, r, "Simplify", get(t, v, "Simplify"))
+    let xs = get(t, v, "RewriteRules")
+    if xs >= 0 and t.kids[xs].len > 0:
+      let s = add(&t, K_SEQ, "")
+      for ix12 in 0..t.kids[xs].len:
+        let x = t.kids[xs][ix12]
+        let a = new_struct(&t, "GoFmtRewriteRule")
+        put(&t, a, "Pattern", get(t, x, "Pattern"))
+        put(&t, a, "Replacement", get(t, x, "Replacement"))
+        t.kids[s].push(a)
+      put(&t, r, "RewriteRules", s)
+    return r
+  if fname == "toGoImportsSettings":
+    let r = new_struct(&t, "GoImportsSettings")
+    let p = deref_str(t, get(t, v, "LocalPrefixes"))
+    if p != "":
+      let h10 = strs_node(&t, p.split(","))
+      put(&t, r, "LocalPrefixes", h10)
+    return r
+  t.errs.push("internal: no conversion " + fname)
+  return -1
+
+fn gen_of(var t: MT, issues: Int) -> Int:
+  let g = get(t, issues, "ExcludeGenerated")
+  if g < 0 or t.text[g] == "": return str_node(&t, "lax")
+  if t.text[g] == "strict": return -1
+  return g
+
+fn add_prefix(var t: MT, issues: Int, s: Int) -> Int:
+  if s < 0 or t.text[s] == "": return s
+  let pre = "(?i)" if deref_bool(t, get(t, issues, "ExcludeCaseSensitive")) else ""
+  return str_node(&t, pre + t.text[s])
+
+fn default_dirs(t: MT, issues: Int) -> Bool:
+  let u = get(t, issues, "UseDefaultExcludeDirs")
+  return u < 0 or t.text[u] == "true"
+
+fn to_config(var t: MT, old: Int) -> Int:
+  let cfg = new_struct(&t, "Config")
+  let h11 = str_node(&t, "2")
+  put(&t, cfg, "Version", h11)
+  let issues = get(t, old, "Issues")
+  # run
+  let run = new_struct(&t, "Run")
+  let orun = get(t, old, "Run")
+  let rpm = get(t, orun, "RelativePathMode")
+  if deref_str(t, rpm) != "cfg": put(&t, run, "RelativePathMode", rpm)
+  let conc = get(t, orun, "Concurrency")
+  if conc >= 0 and t.text[conc] != "0": put(&t, run, "Concurrency", conc)
+  for f in ["Go", "BuildTags", "ModulesDownloadMode", "ExitCodeIfIssuesFound", "AnalyzeTests", "AllowParallelRunners", "AllowSerialRunners"]: put(&t, run, f, get(t, orun, f))
+  put(&t, cfg, "Run", run)
+  # output
+  let h12 = to_output(&t, get(t, old, "Output"))
+  put(&t, cfg, "Output", h12)
+  # linters
+  let lin = new_struct(&t, "Linters")
+  let olin = get(t, old, "Linters")
+  if deref_bool(t, get(t, olin, "DisableAll")):
+    let h13 = str_node(&t, "none")
+    put(&t, lin, "Default", h13)
+  elif deref_bool(t, get(t, olin, "EnableAll")):
+    let h14 = str_node(&t, "all")
+    put(&t, lin, "Default", h14)
+  var en: [Str] = []
+  var dis: [Str] = []
+  effective(t, olin, &en, &dis)
+  let ens = only_linters(convert_staticcheck(en))
+  if ens.len > 0:
+    let h15 = strs_node(&t, ens)
+    put(&t, lin, "Enable", h15)
+  let diss = only_linters(convert_disabled_staticcheck(dis))
+  if diss.len > 0:
+    let h16 = strs_node(&t, diss)
+    put(&t, lin, "Disable", h16)
+  let ols = get(t, old, "LintersSettings")
+  let h17 = conv(&t, "toLinterSettings", ols)
+  put(&t, lin, "Settings", h17)
+  let ex = new_struct(&t, "LinterExclusions")
+  let h18 = gen_of(&t, issues)
+  put(&t, ex, "Generated", h18)
+  let ude = get(t, issues, "UseDefaultExcludes")
+  if not (ude >= 0 and t.text[ude] == "false"):
+    let inc = strs(t, get(t, issues, "IncludeDefaultExcludes"))
+    if inc.len > 0:
+      var pp: [Str] = []
+      for p in ["comments:EXC0011,EXC0012,EXC0013,EXC0014,EXC0015", "std-error-handling:EXC0001", "common-false-positives:EXC0006,EXC0007,EXC0010", "legacy:EXC0004,EXC0005,EXC0008,EXC0009"]:
+        let kv = p.split(":")
+        var found = false
+        for r in kv[1].split(","):
+          if r in inc: found = true
+        if not found: pp.push(kv[0] + "")
+      if pp.len > 0:
+        let h19 = strs_node(&t, sorted(pp))
+        put(&t, ex, "Presets", h19)
+    else:
+      let h20 = strs_node(&t, ["comments", "common-false-positives", "legacy", "std-error-handling"])
+      put(&t, ex, "Presets", h20)
+  # rules
+  let rules = add(&t, K_SEQ, "")
+  let ers = get(t, issues, "ExcludeRules")
+  if ers >= 0:
+    for ir13 in 0..t.kids[ers].len:
+      let r = t.kids[ers][ir13]
+      let ls = strs(t, get(t, r, "Linters"))
+      let names = only_linters(convert_staticcheck(convert_alternative(ls)))
+      if ls.len > 0 and names.len == 0: continue
+      let er = new_struct(&t, "ExcludeRule")
+      let br = new_struct(&t, "BaseRule")
+      if names.len > 0:
+        let h21 = strs_node(&t, names)
+        put(&t, br, "Linters", h21)
+      put(&t, br, "Path", get(t, r, "Path"))
+      put(&t, br, "PathExcept", get(t, r, "PathExcept"))
+      let h22 = add_prefix(&t, issues, get(t, r, "Text"))
+      put(&t, br, "Text", h22)
+      let h23 = add_prefix(&t, issues, get(t, r, "Source"))
+      put(&t, br, "Source", h23)
+      put(&t, er, "BaseRule", br)
+      t.kids[rules].push(er)
+  for p in strs(t, get(t, issues, "ExcludePatterns")):
+    let er = new_struct(&t, "ExcludeRule")
+    let br = new_struct(&t, "BaseRule")
+    let h24 = str_node(&t, "(.+)\\.go$")
+    put(&t, br, "Path", h24)
+    let h26 = str_node(&t, p)
+    let h25 = add_prefix(&t, issues, h26)
+    put(&t, br, "Text", h25)
+    put(&t, er, "BaseRule", br)
+    t.kids[rules].push(er)
+  var tl: [Str] = []
+  if deref_bool(t, at(t, ols, "Asasalint.IgnoreTest")): tl.push("asasalint")
+  if deref_bool(t, at(t, ols, "Cyclop.SkipTests")): tl.push("cyclop")
+  if deref_bool(t, at(t, ols, "Goconst.IgnoreTests")): tl.push("goconst")
+  if deref_bool(t, at(t, ols, "Gosmopolitan.IgnoreTests")): tl.push("gosmopolitan")
+  if tl.len > 0:
+    let er = new_struct(&t, "ExcludeRule")
+    let br = new_struct(&t, "BaseRule")
+    let h27 = strs_node(&t, tl)
+    put(&t, br, "Linters", h27)
+    let h28 = str_node(&t, "(.+)_test\\.go")
+    put(&t, br, "Path", h28)
+    put(&t, er, "BaseRule", br)
+    t.kids[rules].push(er)
+  put(&t, ex, "Rules", rules)
+  var paths = concat_s(strs(t, get(t, issues, "ExcludeFiles")), strs(t, get(t, issues, "ExcludeDirs")))
+  if default_dirs(t, issues):
+    for p in ["third_party$", "builtin$", "examples$"]: paths.push(p)
+  if paths.len > 0:
+    let h29 = strs_node(&t, paths)
+    put(&t, ex, "Paths", h29)
+  put(&t, lin, "Exclusions", ex)
+  put(&t, cfg, "Linters", lin)
+  # issues, severity
+  let h30 = conv(&t, "toIssues", old)
+  put(&t, cfg, "Issues", h30)
+  let sev = new_struct(&t, "Severity")
+  let osev = get(t, old, "Severity")
+  put(&t, sev, "Default", get(t, osev, "Default"))
+  let srs = get(t, osev, "Rules")
+  if srs >= 0:
+    let s = add(&t, K_SEQ, "")
+    for ir14 in 0..t.kids[srs].len:
+      let r = t.kids[srs][ir14]
+      let ls = strs(t, get(t, r, "Linters"))
+      let names = convert_staticcheck(convert_alternative(ls))
+      if ls.len > 0 and names.len == 0: continue
+      let sr = new_struct(&t, "SeverityRule")
+      let br = new_struct(&t, "BaseRule")
+      if names.len > 0:
+        let h31 = strs_node(&t, names)
+        put(&t, br, "Linters", h31)
+      for f in ["Path", "PathExcept", "Text", "Source"]: put(&t, br, f, get(t, r, f))
+      put(&t, sr, "BaseRule", br)
+      put(&t, sr, "Severity", get(t, r, "Severity"))
+      t.kids[s].push(sr)
+    put(&t, sev, "Rules", s)
+  put(&t, cfg, "Severity", sev)
+  # formatters
+  let fm = new_struct(&t, "Formatters")
+  let fen = effective_formatters(t, olin)
+  if fen.len > 0:
+    let h32 = strs_node(&t, fen)
+    put(&t, fm, "Enable", h32)
+  let fs = new_struct(&t, "FormatterSettings")
+  let h33 = conv(&t, "toGciSettings", get(t, ols, "Gci"))
+  put(&t, fs, "Gci", h33)
+  let h34 = conv(&t, "toGoFmtSettings", get(t, ols, "GoFmt"))
+  put(&t, fs, "GoFmt", h34)
+  let h35 = conv(&t, "toGoFumptSettings", get(t, ols, "GoFumpt"))
+  put(&t, fs, "GoFumpt", h35)
+  let h36 = conv(&t, "toGoImportsSettings", get(t, ols, "GoImports"))
+  put(&t, fs, "GoImports", h36)
+  put(&t, fm, "Settings", fs)
+  let fx = new_struct(&t, "FormatterExclusions")
+  let h37 = gen_of(&t, issues)
+  put(&t, fx, "Generated", h37)
+  var fpaths: [Str] = []
+  if fen.len > 0: fpaths = concat_s(strs(t, get(t, issues, "ExcludeFiles")), strs(t, get(t, issues, "ExcludeDirs")))
+  if default_dirs(t, issues):
+    for p in ["third_party$", "builtin$", "examples$"]: fpaths.push(p)
+  if ers >= 0:
+    for ir15 in 0..t.kids[ers].len:
+      let r = t.kids[ers][ir15]
+      let names = only_formatters(convert_staticcheck(convert_alternative(strs(t, get(t, r, "Linters")))))
+      if names.len == 0: continue
+      let p = deref_str(t, get(t, r, "Path"))
+      if p == "": continue
+      fpaths.push(p)
+  if fpaths.len > 0:
+    let h38 = strs_node(&t, fpaths)
+    put(&t, fx, "Paths", h38)
+  put(&t, fm, "Exclusions", fx)
+  put(&t, cfg, "Formatters", fm)
+  return cfg
+
+fn fmt_path(t: MT, f: Int) -> Str:
+  let p = deref_str(t, get(t, f, "Path"))
+  return "stdout" if p == "" else p
+
+fn to_output(var t: MT, out: Int) -> Int:
+  let r = new_struct(&t, "Output")
+  let fs = new_struct(&t, "Formats")
+  var formats: [Int] = []
+  let ofs = get(t, out, "Formats")
+  if ofs >= 0:
+    for if16 in 0..t.kids[ofs].len:
+      let f = t.kids[ofs][if16]
+      formats.push(f)
+  for pair in [["colored-line-number", "line-number"], ["colored-tab", "tab"], ["junit-xml-extended", "junit-xml"]]:
+    var i1 = -1
+    var i2 = -1
+    for i in 0..formats.len:
+      let name = deref_str(t, get(t, formats[i], "Format"))
+      if i1 < 0 and name == pair[0]: i1 = i
+      if i2 < 0 and name == pair[1]: i2 = i
+    if i1 >= 0 and i2 >= 0:
+      var rest: [Int] = []
+      for i in 0..formats.len:
+        if i != i2: rest.push(formats[i])
+      formats = rest
+  let pln = get(t, out, "PrintLinterName")
+  let pil = get(t, out, "PrintIssuedLine")
+  for f in formats:
+    let name = deref_str(t, get(t, f, "Format"))
+    let path = str_node(&t, fmt_path(t, f))
+    if name == "colored-line-number" or name == "line-number":
+      let x = sub_struct(&t, fs, "Text", "Text")
+      put(&t, x, "PrintLinterName", pln)
+      put(&t, x, "PrintIssuedLine", pil)
+      clear(&t, x, "Colors")
+      if name == "line-number":
+        let h39 = add(&t, K_BOOL, "false")
+        put(&t, x, "Colors", h39)
+      simple_path(&t, x, path)
+    elif name == "colored-tab" or name == "tab":
+      let x = sub_struct(&t, fs, "Tab", "Tab")
+      put(&t, x, "PrintLinterName", pln)
+      clear(&t, x, "Colors")
+      if name == "tab":
+        let h40 = add(&t, K_BOOL, "false")
+        put(&t, x, "Colors", h40)
+      simple_path(&t, x, path)
+    elif name == "junit-xml" or name == "junit-xml-extended":
+      let x = sub_struct(&t, fs, "JUnitXML", "JUnitXML")
+      clear(&t, x, "Extended")
+      if name == "junit-xml-extended":
+        let h41 = add(&t, K_BOOL, "true")
+        put(&t, x, "Extended", h41)
+      simple_path(&t, x, path)
+    elif name == "json":
+      let h42 = sub_struct(&t, fs, "JSON", "SimpleFormat")
+      simple_path(&t, h42, path)
+    elif name == "html":
+      let h43 = sub_struct(&t, fs, "HTML", "SimpleFormat")
+      simple_path(&t, h43, path)
+    elif name == "checkstyle":
+      let h44 = sub_struct(&t, fs, "Checkstyle", "SimpleFormat")
+      simple_path(&t, h44, path)
+    elif name == "code-climate":
+      let h45 = sub_struct(&t, fs, "CodeClimate", "SimpleFormat")
+      simple_path(&t, h45, path)
+    elif name == "teamcity":
+      let h46 = sub_struct(&t, fs, "TeamCity", "SimpleFormat")
+      simple_path(&t, h46, path)
+    elif name == "sarif":
+      let h47 = sub_struct(&t, fs, "Sarif", "SimpleFormat")
+      simple_path(&t, h47, path)
+  put(&t, r, "Formats", fs)
+  put(&t, r, "SortOrder", get(t, out, "SortOrder"))
+  put(&t, r, "PathPrefix", get(t, out, "PathPrefix"))
+  return r
+
+fn sub_struct(var t: MT, parent: Int, field: Str, tname: Str) -> Int:
+  let e = get(t, parent, field)
+  if e >= 0: return e
+  let n = new_struct(&t, tname)
+  put(&t, parent, field, n)
+  return n
+
+fn simple_path(var t: MT, x: Int, path: Int):
+  if t.tname[x] == "SimpleFormat":
+    put(&t, x, "Path", path)
+    return
+  let s = sub_struct(&t, x, "SimpleFormat", "SimpleFormat")
+  put(&t, s, "Path", path)
+
+# A field set back to nil.
+fn clear(var t: MT, n: Int, key: Str):
+  var keys: [Str] = []
+  var kids: [Int] = []
+  for i in 0..t.keys[n].len:
+    if t.keys[n][i] != key:
+      keys.push(t.keys[n][i] + "")
+      kids.push(t.kids[n][i])
+  t.keys[n] = keys
+  t.kids[n] = kids

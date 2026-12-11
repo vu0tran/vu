@@ -389,7 +389,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
     var cand: [pkg.Issue] = []
     var ckey: [Int] = []
     for i in idx:
-      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].col0))
+      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].dofs, issues[i].col0))
       ckey.push(issues[i].rank * 1000000 + i)
     var cexp: [Str] = []
     for q in 0..cand.len: cexp.push("")
@@ -469,9 +469,9 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
         # (a range ending on line 0, before it starts: golangci-lint shows no source lines)
         lto = -1
         srcs = ""
-      var off = is.pos
+      var off = is.pos + is.dofs
       if is.zoff: off = 0
-      if is.fix != "" and source_hash == "": source_hash = sha256(p.srcs[f]).hex()
+      if (is.fix != "" or is.linter in ["gofmt", "goimports", "gofumpt", "gci", "golines", "swaggo"]) and source_hash == "": source_hash = sha256(p.srcs[f]).hex()
       out.push(Iss(path + "", rel, line, col, off, is.linter + "", is.msg + "", srcs, sev, exp, ckey[ci], lto, is.fix + "", source_hash + ""))
   # golangci-lint's order within the package: linter by linter, each as it reported
   out.sort(by: fn(a, b) => a.order < b.order)

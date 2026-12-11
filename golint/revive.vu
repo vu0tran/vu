@@ -423,7 +423,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg
     let ivs = intervals(p, fi, active, dirs, &dfails)
     let lines = p.lines[fi]
     for f in dfails:
-      issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, f.endp, dirs[f.rule], false, "", false))
+      issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, f.endp, dirs[f.rule], false, "", 0, false))
     for f in x.out:
       if f.conf < rc.confidence: continue
       let sl = pkg.line_of(lines, f.pos)
@@ -437,4 +437,4 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg
       var re = f.endp
       if f.rule == "exported": re = f.pos
       if f.col0 and f.endp < 0: re = -2
-      if keep: issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, re, rule_sev(c, f.rule), f.zoff, "", f.col0))
+      if keep: issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, re, rule_sev(c, f.rule), f.zoff, "", 0, f.col0))

@@ -15,6 +15,7 @@ import gc_c
 import gc_r2
 import gc_d
 import gc_e
+import gc_rx
 from gc_core import C, W
 
 # go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
@@ -87,7 +88,7 @@ fn params_of(name: Str) -> [Str]:
 
 # the checkers vgolint has
 fn implemented(name: Str) -> Bool:
-  return name in ["boolExprSimplify", "appendCombine", "dupOption", "evalOrder", "filepathJoin", "rangeAppendAll", "regexpPattern", "sortSlice", "sqlQuery", "typeUnparen", "yodaStyleExpr", "emptyDecl", "stringsCompare", "timeExprSimplify", "preferDecodeRune", "httpNoBody", "preferFilepathJoin", "zeroByteRepeat", "badSorting", "stringConcatSimplify", "equalFold", "dynamicFmtString", "externalErrorReassign", "sprintfQuotedString", "sliceClear", "exposedSyncMutex", "redundantSprint", "preferStringWriter", "preferWriteByte", "preferFprint", "uncheckedInlineErr", "returnAfterHttpError", "badLock", "deferUnlambda", "syncMapLoadAndDelete", "badSyncOnceFunc", "emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
+  return name in ["badRegexp", "regexpSimplify", "boolExprSimplify", "appendCombine", "dupOption", "evalOrder", "filepathJoin", "rangeAppendAll", "regexpPattern", "sortSlice", "sqlQuery", "typeUnparen", "yodaStyleExpr", "emptyDecl", "stringsCompare", "timeExprSimplify", "preferDecodeRune", "httpNoBody", "preferFilepathJoin", "zeroByteRepeat", "badSorting", "stringConcatSimplify", "equalFold", "dynamicFmtString", "externalErrorReassign", "sprintfQuotedString", "sliceClear", "exposedSyncMutex", "redundantSprint", "preferStringWriter", "preferWriteByte", "preferFprint", "uncheckedInlineErr", "returnAfterHttpError", "badLock", "deferUnlambda", "syncMapLoadAndDelete", "badSyncOnceFunc", "emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
 
 type Conf:
   enabled: [Str]        # in name order
@@ -244,10 +245,16 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var 
       if g.pk[pi].t.k[d] == ast.N_FUNCDECL and g.pk[pi].t.d[d] > 0: x.bodies.push(d)
     x.ex = gc_a.exprs_of(g, x)
     x.st = gc_a.stmts_of(g, x)
+    # (golangci-lint's goanalysis runner drops a diagnostic whose position, analyzer and message
+    # are those of one already reported)
+    var seen: {Str: Bool} = {}
     for name in active:
       x.ws = []
       check(&g, fs, &x, p, name)
       for w in x.ws:
+        let key = "{w.pos}\n" + name + ": " + w.msg
+        if key in seen: continue
+        seen[key] = true
         var fix = ""
         if w.from >= 0: fix = pkg.text_fix(w.from, w.to, w.repl, "")
         issues.push(pkg.Issue(fi, w.pos, "gocritic", name + ": " + w.msg, rank, -1, "", false, fix))
@@ -303,6 +310,8 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
   elif name == "filepathJoin": gc_d.filepath_join(g, &x)
   elif name == "rangeAppendAll": gc_d.range_append_all(g, &x)
   elif name == "regexpPattern": gc_d.regexp_pattern(&g, fs, &x)
+  elif name == "badRegexp": gc_rx.bad_regexp_check(&g, fs, &x)
+  elif name == "regexpSimplify": gc_rx.regexp_simplify_check(&g, fs, &x)
   elif name == "sortSlice": gc_d.sort_slice(g, &x, p)
   elif name == "sqlQuery": gc_d.sql_query(&g, fs, &x, p)
   elif name == "typeUnparen": gc_d.type_unparen(g, &x, p)

@@ -70,3 +70,73 @@ bool gl_replace(const vu_str *path, const vu_str *src) {
   free(p);
   return ok;
 }
+
+// What lstat says a path is: 0 nothing (or an error), 1 a regular file, 2 a folder, 3 a symbolic
+// link, 4 something else.
+int64_t gl_lstat_kind(const vu_str *path) {
+  char *p = vu_cstr(path);
+  if (!p) return 0;
+  struct stat st;
+  int r = lstat(p, &st);
+  free(p);
+  if (r != 0) return 0;
+  if (S_ISREG(st.st_mode)) return 1;
+  if (S_ISDIR(st.st_mode)) return 2;
+  if (S_ISLNK(st.st_mode)) return 3;
+  return 4;
+}
+
+// os.WriteFile on a file that exists: truncated and written in place (through a link), its
+// permissions kept.
+#include <fcntl.h>
+bool gl_write_file(const vu_str *path, const vu_str *src) {
+  char *p = vu_cstr(path);
+  if (!p) return false;
+  int fd = open(p, O_WRONLY | O_TRUNC | O_CREAT, 0644);
+  free(p);
+  if (fd < 0) return false;
+  bool ok = write(fd, src->data, (size_t)src->len) == src->len;
+  if (close(fd) != 0) ok = false;
+  return ok;
+}
+
+// A file's permission bits (stat; -1 when it can't be read).
+int64_t gl_file_mode(const vu_str *path) {
+  char *p = vu_cstr(path);
+  if (!p) return -1;
+  struct stat st;
+  int r = stat(p, &st);
+  free(p);
+  if (r != 0) return -1;
+  return (int64_t)(st.st_mode & 07777);
+}
+
+// os.WriteFile(path, src, mode), or os.Create and a write when mode is -1: "" or Go's error
+// ("open PATH: permission denied").
+#include <errno.h>
+#include <string.h>
+#include <ctype.h>
+vu_str gl_write_mode(const vu_str *path, const vu_str *src, int64_t mode) {
+  char *p = vu_cstr(path);
+  if (!p) return vu_str_from("open: invalid argument", 22);
+  int fd = open(p, O_WRONLY | O_TRUNC | O_CREAT | O_CLOEXEC, mode < 0 ? 0666 : (mode_t)mode);
+  int err = 0;
+  const char *op = "open";
+  if (fd < 0) err = errno;
+  else {
+    if (write(fd, src->data, (size_t)src->len) != src->len) { err = errno ? errno : EIO; op = "write"; }
+    if (close(fd) != 0 && !err) { err = errno; op = "close"; }
+  }
+  if (!err) { free(p); return vu_str_from("", 0); }
+  char buf[PATH_MAX + 128];
+  const char *m = strerror(err);
+  int n = snprintf(buf, sizeof buf, "%s %s: %s", op, p, m);
+  free(p);
+  p = NULL;
+  if (n < 0) n = 0;
+  if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+  // Go's messages start in lower case ("permission denied")
+  int mi = n - (int)strlen(m);
+  if (mi >= 0 && mi < n) buf[mi] = (char)tolower((unsigned char)buf[mi]);
+  return vu_str_from(buf, n);
+}
