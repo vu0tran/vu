@@ -386,7 +386,7 @@ fn split_groups(p: pkg.Pkg, fi: Int) -> [Int]:
     var run = -1
     var i = gs[gi]
     while i <= gs[gi + 1]:
-      if src[cm[i]..cm[i] + 2] == "/*":
+      if src[cm[i] + 1] == '*':
         if run >= 0:
           out.push(run)
           out.push(i - 3)
@@ -410,7 +410,7 @@ fn why_no_lint(var c: C, p: pkg.Pkg):
     let a = gs[gi]
     let b = gs[gi + 1]
     gi += 2
-    if src[cm[a]..cm[a] + 2] == "/*": continue
+    if src[cm[a] + 1] == '*': continue
     var i = a
     while i <= b:
       let s = src[cm[i]..cm[i + 1]]
@@ -460,7 +460,7 @@ fn commented_out_code(g: tc.Prog, var c: C, p: pkg.Pkg):
       var run = -1
       var i = ga
       while i <= gb:
-        if src[cm[i]..cm[i] + 2] == "/*":
+        if src[cm[i] + 1] == '*':
           if run >= 0:
             runs.push(run)
             runs.push(i - 3)

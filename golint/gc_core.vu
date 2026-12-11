@@ -30,6 +30,8 @@ type C:
   nodes: [Int]          # the file's nodes in preorder (ast.Inspect's order)
   bodies: [Int]         # its function declarations with a body (N_FUNCDECL), in order
   test: Bool            # a _test.go file
+  ex: [Int] = []        # gc_a.exprs and gc_a.stmts, worked out once per file
+  st: [Int] = []
 
 fn warn(var c: C, pos: Int, msg: Str):
   c.ws.push(W(pos, msg + ""))

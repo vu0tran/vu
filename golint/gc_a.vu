@@ -15,6 +15,9 @@ from scan import T_ASSIGN, T_DEFINE, T_LAND, T_EQL, T_LSS, T_GTR, T_INC, T_AND, 
 
 # The statements of the file's function bodies (WalkerForStmt), in ast.Inspect order.
 fn stmts(g: tc.Prog, c: C) -> [Int]:
+  return copy(c.st)
+
+fn stmts_of(g: tc.Prog, c: C) -> [Int]:
   var out: [Int] = []
   for i_d in 0..c.bodies.len:
     let d = c.bodies[i_d]
@@ -25,6 +28,9 @@ fn stmts(g: tc.Prog, c: C) -> [Int]:
 # The expressions of the file's declarations (WalkerForExpr: function declarations with a body and
 # every other declaration).
 fn exprs(g: tc.Prog, c: C) -> [Int]:
+  return copy(c.ex)
+
+fn exprs_of(g: tc.Prog, c: C) -> [Int]:
   let t = g.pk[c.pi].t
   var out: [Int] = []
   let root = g.pk[c.pi].roots[c.fi]
@@ -425,7 +431,7 @@ fn comment_formatting(var c: C, p: pkg.Pkg):
     var run: [Int] = []
     var i = a
     while i <= b:
-      if src[cm[i]..cm[i] + 2] == "/*":
+      if src[cm[i] + 1] == '*':
         cf_run(&c, p, run)
         run = []
       else: run.push(i)
@@ -441,17 +447,28 @@ fn cf_run(var c: C, p: pkg.Pkg, run: [Int]):
     if s.len <= 3: continue
     var skip = false
     for pt in parts:
-      if s.len >= pt.len and lower_ascii(s[0..pt.len]) == lower_ascii(pt):
+      if ci_prefix(s, pt):
         skip = true
         break
     if skip: continue
-    if lower_ascii(s) == "//nolint": continue
+    if s.len == 8 and ci_prefix(s, "//nolint"): continue
     if key_value(s): continue
     let r = sc_g4.utf8_at(s, 2)[0]
     if r == 43 or r == 45 or r == 35 or r == 33: continue
     if is_space_rune(r): continue
     warn_fix(&c, cm[i], "put a space between `//` and comment text", cm[i], cm[i + 1], "// " + s[2..s.len])
     return
+
+# whether s starts with pt, ASCII letters compared without case (pt is lower case or not a letter)
+fn ci_prefix(s: Str, pt: Str) -> Bool:
+  if s.len < pt.len: return false
+  for i in 0..pt.len:
+    var a = int(s[i])
+    var b = int(pt[i])
+    if a >= 65 and a <= 90: a += 32
+    if b >= 65 and b <= 90: b += 32
+    if a != b: return false
+  return true
 
 fn strip_cr(s: Str) -> Str:
   if s.find("\r") < 0: return s
