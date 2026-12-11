@@ -1241,13 +1241,14 @@ fn ac_lit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
     if kind == scan.T_FLOAT and v in o.floats: return
     add_node(t, &x, "add-constant", "avoid magic numbers like '" + v + "', create a named constant for it", 1.0, n)
   elif kind == scan.T_STRING:
-    # (BasicLit.Value is the source: a raw string keeps its carriage returns)
-    let sv = w.src[t.pos[n]..t.end[n]]
+    # (BasicLit.Value: the source, a raw string's carriage returns left out as go/scanner does)
+    var sv = w.src[t.pos[n]..t.end[n]]
+    if sv.startswith("`"): sv = sv.replace("\r", "")
     if sv in o.strs: return
     let cnt = w.lits.get(sv, 0)
     if cnt < 0: return
     w.lits[sv] = cnt + 1
-    if sv == "\"\"" or sv.replace("\r", "") == "``": return
+    if sv == "\"\"" or sv == "``": return
     if cnt + 1 > o.limit:
       add_node(t, &x, "add-constant", "string literal " + sv + " appears, at least, {cnt + 1} times, create a named constant for it", 1.0, n)
       w.lits[sv] = -1
