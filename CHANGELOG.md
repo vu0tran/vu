@@ -17060,3 +17060,91 @@ golangci-lint ran with an empty cache. With its SSA analyzers on, it used 16.2, 
 - zxcvbn's floating point where Go would use FMA. Any difference would be in the last bit
   before rounding to 3 decimals, and none appeared on the 80,000 strings.
 - Two files' issues on the same line, column and rule in one package.
+
+## vgolint: govet's last analyzers and gosec's 22 SSA analyzers (branch vgl-ssa2)
+
+On top of vgl-bcup (the go/ssa port) and vgl-gosec (gosec's AST rules).
+
+- **govet, every analyzer golangci-lint 2.14.0 has:** inline (a default since 2.14.0: `//go:fix
+  inline` functions, constants and aliases; calls in expression and statement context, functions
+  with no results, binding declarations, imports added and removed, conversions where a type would
+  change, printed as go/printer prints them, including its line break after a qualified result
+  type's dot); the non-default atomicalign, deepequalerrors, fieldalignment (its order with
+  sort.Slice's pdqsort, not a stable sort), findcall, httpmux, reflectvaluecompare, shadow (strict),
+  sortslice; nilness and unusedwrite on the SSA. Suggested fixes for assign, unreachable (a port of
+  refactor.DeleteStmt), timeformat, sigchanyzer, stringintconv (both fixes, and type parameters,
+  whose issues were missing), hostport, composites, inline. printf follows wrappers that are
+  function literals assigned to a variable or field.
+- **gosec's SSA analyzers:** G113, G115 and G602 on a port of gosec's range analyzer, the taint
+  engine (G120, G701-G710), G118, G119, G121, G122, G123, G124, G407, G408. The SSA is built as
+  gosec builds it: with the package initializer, and without ctrlflow's facts for other packages
+  (so `os.Exit` doesn't end a block there). `CI=true` no longer warns about gosec rules that didn't
+  run.
+- **Fixed on the way:** gossa crashed on `p.f = 1` through a defined pointer type (`type PT *T`);
+  errcheck lacked v1.20.0's excludes (`crypto/rand.Read`, crypto/sha3's Write and Read);
+  `vet_g6` dropped its analyzers' fixes; go/parser's object resolution ran only with ineffassign or
+  revive on, so sigchanyzer and testinggoroutine missed cases with govet alone; `--fix` stopped
+  with an error where golangci-lint's own fix leaves a file that doesn't parse (it warns and keeps
+  the text).
+
+**Parity** (text, JSON with fixes, stderr, exit code against golangci-lint 2.14.0):
+- govet with every analyzer (`enable-all`, shadow strict, no limits): x/crypto 2,364 lines and
+  x/tools 3,186 the same; x/net the same but for one fieldalignment fix (below). x/net
+  with the default analyzers and all of vall.yml: 63 lines the same; x/crypto 33; x/tools 90 and 93.
+- Probe modules for inline (in1-in7, 396 lines), nilness and unusedwrite (nl1-nl3, the x/tools
+  testdata and new cases), shadow (sh, sh2), fieldalignment (fa, and 40 random structs of 12-60
+  fields in fa2), printf wrappers (pf1), the fixed analyzers (x/tools testdata for each, t1-t8):
+  all the same. `tools/fixtest.sh`: 6 cases pass (new: vetfix).
+- gosec with every rule: x/net 3,288 lines the same; x/crypto and x/tools differ only where
+  golangci-lint differs from run to run (below). gosec's own 165 taint samples, and each analyzer's
+  probe modules (G115/G602 over x/net, x/text, x/image, the standard library: 369, 194, 252, 1,143,
+  283 issues): the same.
+- Default linters plus unparam and bodyclose: x/net, x/crypto, x/tools text the same; JSON differs
+  only by staticcheck's suggested fixes, which vgolint doesn't emit.
+
+**Speed** (instructions retired, `/usr/bin/time -l`, `--no-cache`, cold golangci-lint cache):
+
+| | before (vgl-bcup + vgl-gosec) | now | golangci-lint |
+|---|---:|---:|---:|
+| x/net, gosec all rules | 7.45G | 9.00G | 28.7G |
+| x/net, govet all analyzers | 3.09G | 4.50G | 51.1G |
+| x/tools, gosec all rules | 9.79G | 12.0G | 48.1G |
+| x/tools, govet all analyzers | 3.93G | 5.94G | 56.9G |
+| x/net, default linters | 7.62G | 7.57G | 99.9G |
+
+The new cost is mostly building the SSA (gosec builds its own, with the initializer, so a run with
+gosec and bodyclose or nilness builds it twice).
+
+**Attack rounds:**
+1. inline: void callees, statements in every context, shadowed and reassigned parameters, labels,
+   defer and return. Found: no-result functions weren't inlined; a later strategy overwrote the
+   statement one; binding declarations held substituted parameters. Fixed.
+2. inline conversions: `*T`, `func`, `<-chan` and qualified result types. Found the missing
+   parens and go/printer's line break after `pkg.`. Fixed.
+3. nilness and unusedwrite on x/tools' testdata and new cases. Found a false positive on
+   `x.(fmt.Stringer)` with comma-ok (CoreType has no core type for an interface without terms).
+   Fixed.
+4. gosec analyzers on corpora and gosec's samples (one fork per group). Found the gossa crash on a
+   defined pointer type and errcheck's missing excludes. Fixed.
+5. govet fixes (a separate pass): found `vet_g6` dropping fixes, the object resolution gap,
+   stringintconv on type parameters, `/* */` doc comments before an added import, `--fix` failing on
+   an unparsable result. Fixed.
+6. printf wrappers as function literals (variables, fields, package variables, `:=` with several
+   values, a wrapper that reassigns its format, one that forgets `...`). Found that they weren't
+   followed (x/tools' own nilness.go). Fixed.
+7. govet `enable-all` on the three corpora: found fieldalignment's order for structs of 13 or more
+   fields (a stable sort where Go's is pdqsort). Fixed; 40 random structs then found nothing.
+
+**Upstream nondeterminism** (golangci-lint run several times; vgolint picks one answer): G602's,
+G124's and G123's issues kept in maps; the order of two gosec analyzers or two rules on one line,
+so which one uniq-by-line keeps; overlapping `#nosec` ranges (G104 at one line reported in 1 of 6
+runs).
+
+**Not done / not checked:**
+- fieldalignment's fix for a struct holding a nested struct whose fields have line comments (go/printer
+  scatters them; vgolint drops them): 1 issue of about 1,100 in the corpora.
+- Type aliases in gosec's type checks (vgolint resolves aliases; G119, G121, G123, G124 read the
+  syntax for the common cases); stringintconv names an alias's target.
+- staticcheck's suggested fixes; `GOSECGOVERSION`; taint with yaml sinks; call graphs over 32
+  callers (map order upstream).
+- The `--fix` warning for an unparsable result lists only the first parse error.
