@@ -702,6 +702,8 @@ fn obj_noreturn(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, o: Int) -> Bool:
   if o in nr: return nr[o] == 1
   let ki = known_intrinsic(&g, o)
   if opk != nr.get(-1, opk):
+    # (no facts from other packages)
+    if nr.get(-2, 0) == 1: return false
     if ki >= 0: return ki == 1
     if not g.pk[opk].std:
       let obj = depbody.body_func(&g, fs, o)

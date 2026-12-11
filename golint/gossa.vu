@@ -4385,10 +4385,16 @@ fn build_yield(var g: tc.Prog, fs: Fs, var s: S, y: Int):
 # the package initializer, and the wrappers they refer to.
 # (with_init false: the package initializer is left empty; bodyclose alone never reads it)
 fn build_pkg(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, srcs: [Str], with_init: Bool, lite: Bool) -> S:
+  return build_pkg_facts(&g, fs, pi, gover, noret, srcs, with_init, lite, true)
+
+# facts false: as gosec builds it (ctrlflow run without facts: only this package's functions can
+# be found never to return; another package's are taken to return, os.Exit too)
+fn build_pkg_facts(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, srcs: [Str], with_init: Bool, lite: Bool, facts: Bool) -> S:
   var s = new_s(pi, gover, srcs)
   s.lite = lite
   s.noret_on = noret
   note_calls(&g, &s)
+  if not facts: s.noret[-2] = 1
   let roots = cp(g.pk[pi].roots)
   for fi in 0..roots.len:
     for d in its(g, pi, nc(g, pi, roots[fi])):

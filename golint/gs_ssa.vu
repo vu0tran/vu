@@ -1,0 +1,24 @@
+# gosec v2.29.0's SSA analyzers (analyzers.Generate's list), run as golangci-lint 2.14.0 runs them:
+# after the AST rules, on the package's SSA built as gosec's buildSSA builds it (gossa with
+# ctrlflow's facts left out), each analyzer's issues in its own order. gosec keeps its analyzers in
+# a map, so the order between two analyzers varies from run to run upstream; here it is ID order.
+
+import tc
+import pkg
+import gossa
+import gs_core
+import gs_ssautil
+from gs_core import GI
+
+# the analyzers vgolint has (gosec.missing lists the others)
+fn implemented() -> [Str]:
+  return []
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, gover: Int, on: {Str: Bool}, var out: [GI]):
+  var any = false
+  for id in implemented():
+    if id in on: any = true
+  if not any: return
+  let s = gossa.build_pkg_facts(&g, fs, pi, gover, true, p.srcs, false, true, false)
+  var c = gs_ssautil.new_ctx(g, s)
+  for gi in c.out: out.push(GI(gi.rule + "", gi.msg + "", gi.sev, gi.conf, gi.fi, gi.pos, gi.end))

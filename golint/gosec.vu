@@ -11,6 +11,7 @@ import cfg
 import fparse
 import gs_core
 import gs_rules
+import gs_ssa
 from gs_core import St, RConf, GI, LOW, MEDIUM, HIGH
 
 # gosec's global options and filters, from linters.settings.gosec
@@ -40,6 +41,7 @@ fn missing(c: cfg.Cfg) -> [Str]:
   let exc = doc.strs_of(d, doc.get(d, s, "excludes"))
   var out: [Str] = []
   for a in ssa_analyzers():
+    if a in gs_ssa.implemented(): continue
     if inc.len > 0 and not (a in inc): continue
     if exc.len > 0 and a in exc: continue
     out.push(a)
@@ -103,6 +105,10 @@ fn conf_of(c: cfg.Cfg, gover: Int) -> Conf:
   let inc = doc.strs_of(d, doc.get(d, s, "includes"))
   let exc = doc.strs_of(d, doc.get(d, s, "excludes"))
   for r in gs_rules.ast_rules():
+    if inc.len > 0 and not (r in inc): continue
+    if exc.len > 0 and r in exc: continue
+    on[r] = true
+  for r in gs_ssa.implemented():
     if inc.len > 0 and not (r in inc): continue
     if exc.len > 0 and r in exc: continue
     on[r] = true
@@ -519,6 +525,8 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var 
     for n in nodes:
       if n == root: continue
       gs_rules.visit(&g, fs, &st, cf.on, n)
+  # (the SSA analyzers' issues after the rules')
+  gs_ssa.run(&g, fs, pi, p, gover, cf.on, &st.out)
   var kept: [GI] = []
   for is in st.out:
     let sl = pkg.line_of(p.lines[is.fi], is.pos)
