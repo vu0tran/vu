@@ -3,6 +3,7 @@
 # formatter's failure a warning that leaves the text as it was; with none enabled, go/format.Source.
 # Used by `fmt` and by `run --fix`.
 
+import perr
 import cfg
 import doc
 import fparse
@@ -101,21 +102,15 @@ fn fcfg(c: cfg.Cfg, enabled: [Str]) -> FCfg:
   for x in g.sections: go.sections.push(gci.Sec(x.kind + "", x.prefix + ""))
   return FCfg(names, simplify, rules, local, fumpt_opts(c), go, golines_opts(c))
 
-# go/parser's "LINE:COL: msg" for fparse's "OFFSET: msg"
+# go/parser's error for src (perr.vu: every error it finds, "LINE:COL: msg (and N more errors)") for fparse's "OFFSET: msg"
 fn parse_err(src: Str, err: Str) -> Str:
-  let k = err.find(": ")
-  if k <= 0: return err + ""
-  let off = int(err[0..k]) else -1
-  if off < 0: return err + ""
-  var line = 1
-  var start = 0
-  var i = 0
-  while i < off and i < src.len:
-    if src[i] == '\n' and i + 1 < src.len:
-      line += 1
-      start = i + 1
-    i += 1
-  return "{line}:{off - start + 1}: " + err[k + 2..err.len]
+  return perr.describe(src, "", err)
+
+# the same, src parsed under the name path (gofmt, goimports, swaggo: positions carry the name, and
+# a //line directive's)
+fn parse_err_at(src: Str, path: Str, err: Str) -> Str:
+  if err.len == 0 or err[0] < '0' or err[0] > '9': return path + ":" + err
+  return perr.describe(src, path, err)
 
 # One formatter on src: the result, or err set (as that formatter words it).
 # (printed: a formatter before it succeeded, so src is its output: swaggo's in_place)
@@ -124,13 +119,13 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var env: 
   var out = ""
   if name == "gofmt":
     out = gofmt.format(src, fc.simplify, fc.rules, &e)
-    if e.len > 0: err = path + ":" + parse_err(src, e)
+    if e.len > 0: err = parse_err_at(src, path, e)
   elif name == "gofumpt":
     out = gofumpt.format(src, fc.fumpt, &e)
     if e.len > 0: err = parse_err(src, e)
   elif name == "goimports":
     out = goimports.process(src, path, fc.local, &env, fs, os, &e)
-    if e.len > 0: err = path + ":" + parse_err(src, e)
+    if e.len > 0: err = parse_err_at(src, path, e)
   elif name == "swaggo":
     # (imports.LocalPrefix is a global that only goimports' constructor sets)
     var local = ""
@@ -141,7 +136,7 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var env: 
     if printed: made = swaggo.PRINTED
     out = swaggo.format(src, path, made, local, &env, fs, os, &e, &parsed, &kept)
     if e.len > 0:
-      err = path + ":" + parse_err(parsed, e)
+      err = parse_err_at(parsed, path, e)
       out = kept
   elif name == "golines":
     out = golines.format(src, fc.golines, &e)
@@ -158,7 +153,7 @@ fn format(fc: FCfg, path: Str, src: Str, var env: IEnv, fs: Fs, os: Os, var warn
     var e = ""
     let out = gofmt.format(src, false, [], &e)
     if e.len > 0:
-      warns.push("(fmt) formatting file " + path + ": " + parse_err(src, e))
+      warns.push("(fmt) formatting file " + path + ": " + perr.describe_source(src, e))
       return src + ""
     return out
   var data = src + ""

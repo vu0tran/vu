@@ -2,6 +2,8 @@
 # break after an identifier, a literal, one of break continue fallthrough return, ++ -- ) ] }).
 # Comments are kept as (start, end) pairs for the //nolint and //go:build readers.
 
+import doccmt
+
 const T_EOF = 0
 const T_IDENT = 1
 const T_INT = 2
@@ -193,6 +195,18 @@ fn is_letter(c: Byte) -> Bool:
 fn is_digit(c: Byte) -> Bool:
   return c >= '0' and c <= '9'
 
+# An identifier with non-ASCII bytes: go/scanner takes only Unicode letters (and digits after the
+# first), anything else is an illegal character (invalid UTF-8 is byte_error's).
+fn check_ident(var sc: Scanner, a: Int, b: Int):
+  var i = a
+  while i < b:
+    var w = 1
+    let r = doccmt.rune_at(sc.src, i, &w)
+    if r >= 128 and r != 0xFFFD and not doccmt.is_letter(r) and (i == a or not doccmt.is_digit(r)):
+      set_bad(&sc, i, "illegal character " + char_u(sc.src, i))
+      return
+    i += w
+
 fn set_bad(var sc: Scanner, at: Int, msg: Str):
   if sc.bad.len == 0:
     sc.bad = msg + ""
@@ -271,8 +285,14 @@ fn next(var sc: Scanner):
   sc.ts = st
   let c = sc.src[i]
   if is_letter(c):
+    var hi = c >= 128
     i += 1
-    while i < n and (is_letter(sc.src[i]) or is_digit(sc.src[i])): i += 1
+    while i < n:
+      let b = sc.src[i]
+      if b >= 128: hi = true
+      elif not ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or (b >= '0' and b <= '9')): break
+      i += 1
+    if hi: check_ident(&sc, st, i)
     sc.te = i
     sc.i = i
     let k = kw_at(sc.src, st, i)

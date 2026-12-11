@@ -52,6 +52,8 @@ import golines
 import fmtcmd
 import metafmt
 import gc_rx
+import perr
+import fparse
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -542,7 +544,7 @@ fn goimports_issues(c: cfg.Cfg, var g: tc.Prog, fs: Fs, os: Os, var ienv: IEnv, 
       if err.len == 0: gofmt.diff_issues(p.srcs[fi], kept, res, fi, "swaggo", &issues)
       elif rerr.len == 0:
         # (its edits can break the file: a form feed in a comment; the analyzer's error)
-        rerr = "swaggo: error while running swaggo: " + ap + ":" + metafmt.parse_err(parsed, err)
+        rerr = "swaggo: error while running swaggo: " + metafmt.parse_err_at(parsed, ap, err)
     else: goimports.file_issues(p.srcs[fi], ap, fi, local, &ienv, fs, os, &issues)
     if g.pk[pi].t.k.len > 0 and imports_c(g.pk[pi].t, g.pk[pi].roots[fi]): cgo_issues(c, g.pk[pi].t, g.pk[pi].roots[fi], p.paths[fi], n0, &issues)
 
@@ -1626,6 +1628,35 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     # (hidden: vgolint rx-debug FILE prints quasilyte/regex/syntax's tree of each hex-encoded
     # pattern line of FILE)
     gc_rx.debug_main(fs, argv[2])
+    return
+  if cmd == "perr-debug":
+    # (hidden: vgolint perr-debug [-a] [-p] [-f] [-n NAME] FILE... prints go/parser's errors for
+    # each file (perr.vu; -a: AllErrors; -p: PackageClauseOnly; -n: the file name positions carry),
+    # one per line, then the list's Error(); -f adds a DISAGREE line when fparse.vu accepts a file
+    # perr.vu rejects, or the other way)
+    var all = false
+    var pkg_only = false
+    var agree = false
+    var name = ""
+    var k = 2
+    while k < argv.len and argv[k].startswith("-"):
+      if argv[k] == "-a": all = true
+      elif argv[k] == "-p": pkg_only = true
+      elif argv[k] == "-f": agree = true
+      elif argv[k] == "-n" and k + 1 < argv.len:
+        name = argv[k + 1] + ""
+        k += 1
+      k += 1
+    for f in argv[k..argv.len]:
+      let src = fs.read(f) else ""
+      let es = perr.errors_mode(src, name, all, pkg_only)
+      print("== " + f)
+      for e in es: print(perr.err_text(e))
+      print("-> " + perr.list_text(es))
+      if agree:
+        var fe = ""
+        let _ = fparse.parse(src, &fe)
+        if (fe.len > 0) != (es.len > 0): print("DISAGREE fparse: {fe}")
     return
   if cmd == "imp-debug":
     # (hidden: vgolint imp-debug [-l LOCAL-PREFIXES] [-d] FILE prints the file as goimports formats

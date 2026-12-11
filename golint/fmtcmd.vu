@@ -6,6 +6,7 @@
 # a unified diff (--diff-colored: through chroma's diff lexer and 8-colour terminal formatter, as
 # golangci-lint does), or with --stdin standard input formatted to standard output.
 
+import perr
 import cfg
 import doc
 import rx
@@ -169,56 +170,36 @@ fn parse_flags(argv: [Str], start: Int) -> FOpts:
 # comments it read (start, end pairs)
 fn package_clause(src: Str, path: Str, var cms: [Int]) -> Str:
   var sc = scan.scanner(src + "", {})
-  var errs: [Str] = []
-  var elines: [Int] = []
   scan.next(&sc)
-  if sc.tok != scan.K_PACKAGE: perr(sc, path, "expected 'package'", &errs, &elines)
+  var ok = sc.tok == scan.K_PACKAGE
   scan.next(&sc)
-  if sc.tok == scan.T_IDENT: scan.next(&sc)
-  else:
-    perr(sc, path, "expected 'IDENT'", &errs, &elines)
-    scan.next(&sc)
-  if sc.tok != scan.T_RPAREN and sc.tok != scan.T_RBRACE:
-    if sc.tok == scan.T_COMMA:
-      perr(sc, path, "expected ';'", &errs, &elines)
-      scan.next(&sc)
-    elif sc.tok == scan.T_SEMI: scan.next(&sc)
-    else: perr(sc, path, "expected ';'", &errs, &elines)
-  if sc.bad.len > 0 and errs.len == 0:
-    let lc = line_col(src, sc.bad_at)
-    errs.push(path + ":" + lc + ": " + sc.bad)
-  if errs.len > 0:
-    if errs.len == 1: return errs[0]
-    return errs[0] + " (and {errs.len - 1} more errors)"
+  ok = ok and sc.tok == scan.T_IDENT
+  scan.next(&sc)
+  ok = ok and sc.tok == scan.T_SEMI
+  if sc.tok == scan.T_SEMI: scan.next(&sc)
+  # (anything wrong, or bytes go/scanner rejects in what was read (NUL, invalid UTF-8, a byte
+  # order mark after the start): go/parser's own errors, perr.vu, from PackageClauseOnly's parse)
   var i = 0
+  let e = sc.i
+  while ok and i < e:
+    let b = src[i]
+    if b == 0: ok = false
+    elif b >= 0x80:
+      var w = 1
+      let r = perr.decode(src, i, &w)
+      if (r == 0xFFFD and w == 1) or (r == 0xFEFF and i > 0): ok = false
+      i += w
+      continue
+    i += 1
+  if not ok or sc.bad.len > 0:
+    let es = perr.errors_mode(src, path, false, true)
+    if es.len > 0: return perr.list_text(es)
+  i = 0
   while i + 2 < sc.comments.len + 1 and i < sc.comments.len:
     cms.push(sc.comments[i])
     cms.push(sc.comments[i + 1])
     i += 3
   return ""
-
-fn line_col(src: Str, off: Int) -> Str:
-  var line = 1
-  var start = 0
-  for i in 0..off:
-    if i >= src.len: break
-    if src[i] == '\n' and i + 1 < src.len:
-      line += 1
-      start = i + 1
-  return "{line}:{off - start + 1}"
-
-fn tok_found(sc: scan.Scanner) -> Str:
-  if sc.tok == scan.T_SEMI and sc.auto: return ", found newline"
-  if sc.tok >= scan.T_IDENT and sc.tok <= scan.T_STRING: return ", found " + sc.src[sc.ts..sc.te]
-  if sc.tok == scan.T_EOF: return ", found 'EOF'"
-  return ", found '" + scan.tok_str(sc.tok) + "'"
-
-fn perr(sc: scan.Scanner, path: Str, msg: Str, var errs: [Str], var elines: [Int]):
-  let lc = line_col(sc.src, sc.ts)
-  let line = int(lc.split(":")[0]) else 0
-  if elines.len > 0 and elines[elines.len - 1] == line: return
-  errs.push(path + ":" + lc + ": " + msg + tok_found(sc))
-  elines.push(line)
 
 # the comment's text without CRs (go/scanner's)
 fn ctext(src: Str, st: Int, en0: Int) -> Str:

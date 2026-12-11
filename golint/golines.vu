@@ -15,6 +15,7 @@
 # separating comma), with the number of line breaks the restorer emits for the two sides (a side
 # golines didn't touch keeps the source's).
 
+import perr
 import fparse
 import gofmt
 import gofumpt
@@ -1035,28 +1036,16 @@ fn shorten_comments(content: Str, o: Opts) -> Str:
       out.push(line + "")
   return "\n".join(out)
 
-# ---- Process
-
+# go/parser's error for src (perr.vu: every error it finds, "LINE:COL: msg (and N more errors)")
+# for fparse's "OFFSET: msg"
 fn line_col_err(src: Str, err: Str) -> Str:
-  let k = err.find(": ")
-  if k <= 0: return err + ""
-  let off = int(err[0..k]) else -1
-  if off < 0: return err + ""
-  var line = 1
-  var start = 0
-  var i = 0
-  while i < off and i < src.len:
-    if src[i] == '\n' and i + 1 < src.len:
-      line += 1
-      start = i + 1
-    i += 1
-  return "{line}:{off - start + 1}: " + err[k + 2..err.len]
+  return perr.describe(src, "", err)
 
 fn format(src: Str, o: Opts, var err: Str) -> Str:
   var e = ""
   var content = gofmt.format(src, false, [], &e)
   if e.len > 0:
-    err = "error formatting source: " + line_col_err(src, e)
+    err = "error formatting source: " + perr.describe_source(src, e)
     return ""
   var round = 0
   while true:
@@ -1095,7 +1084,7 @@ fn format(src: Str, o: Opts, var err: Str) -> Str:
   if o.shorten_comments: content = shorten_comments(content, o)
   let out = gofmt.format(content, false, [], &e)
   if e.len > 0:
-    err = "error formatting source: " + line_col_err(content, e)
+    err = "error formatting source: " + perr.describe_source(content, e)
     return ""
   return out
 

@@ -735,7 +735,7 @@ fn param_decl(var p: FP, name: Int, tsets: Bool, var nm: Int) -> Int:
   if tsets and p.tok == T_OR and typ >= 0: typ = embedded_elem(&p, typ)
   return typ
 
-fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
+fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int, dddok: Bool) -> [Int]:
   var name0 = name0_
   var typ0 = typ0_
   let tparams = closing == T_RBRACK
@@ -767,6 +767,7 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
       if names[i] >= 0:
         types[i] = names[i]
         names[i] = -1
+    if tparams: error(&p, "missing type constraint")
   elif named != names.len:
     var typ = -1
     var i = names.len - 1
@@ -781,6 +782,9 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
         error(&p, "missing parameter type")
         types[i] = bad_expr(&p, p.pos, p.pos)
       i -= 1
+  for i in 0..types.len:
+    let ty = types[i]
+    if ty >= 0 and p.t.k[ty] == ELLIPSIS and (not dddok or i + 1 < types.len): error(&p, "invalid use of ...")
   if named == 0:
     for i in 0..names.len:
       let f = node(&p.t, FIELD)
@@ -809,7 +813,7 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
 fn type_parameters(var p: FP) -> Int:
   let lbrack = expect(&p, T_LBRACK)
   var list: [Int] = []
-  if p.tok != T_RBRACK: list = parameter_list(&p, -1, -1, T_RBRACK)
+  if p.tok != T_RBRACK: list = parameter_list(&p, -1, -1, T_RBRACK, false)
   let rbrack = expect(&p, T_RBRACK)
   if list.len == 0:
     error(&p, "empty type parameter list")
@@ -820,7 +824,7 @@ fn parameters(var p: FP, result: Bool) -> Int:
   if not result or p.tok == T_LPAREN:
     let lparen = expect(&p, T_LPAREN)
     var list: [Int] = []
-    if p.tok != T_RPAREN: list = parameter_list(&p, -1, -1, T_RPAREN)
+    if p.tok != T_RPAREN: list = parameter_list(&p, -1, -1, T_RPAREN, not result)
     let rparen = expect(&p, T_RPAREN)
     return field_list(&p, lparen, list, rparen)
   let typ = try_ident_or_type(&p)
@@ -1270,6 +1274,10 @@ fn binary_expr(var p: FP, x0: Int, prec1: Int) -> Int:
     let oprec = prec_of(op)
     if oprec < prec1: return x
     let pos = p.pos
+    if p.tok != op:
+      # (a '=' on the right-hand side: go/parser expects '==')
+      error(&p, "expected '==', found '='")
+      return x
     next(&p)
     let y = binary_expr(&p, -1, oprec + 1)
     let n = node(&p.t, BINARY)
@@ -1717,7 +1725,7 @@ fn value_spec(var p: FP, doc: Int, kw: Int) -> Int:
   return n
 
 fn generic_type(var p: FP, spec: Int, open: Int, name0: Int, typ0: Int):
-  let list = parameter_list(&p, name0, typ0, T_RBRACK)
+  let list = parameter_list(&p, name0, typ0, T_RBRACK, false)
   let close = expect(&p, T_RBRACK)
   p.t.c[spec] = field_list(&p, open, list, close)
   if p.tok == T_ASSIGN:
@@ -1880,6 +1888,9 @@ fn parse_file(var p: FP) -> Int:
   var decls: [Int] = []
   while p.tok == K_IMPORT: decls.push(gen_decl(&p, K_IMPORT))
   while p.tok != T_EOF:
+    if p.tok == K_IMPORT:
+      error(&p, "imports must appear before other declarations")
+      break
     let d = decl(&p)
     if d < 0: break
     decls.push(d)

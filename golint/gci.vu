@@ -11,6 +11,7 @@
 # ")", with a cgo "C" import kept before the block. Comments in the block that belong to no spec are
 # dropped, as gci drops them.
 
+import perr
 import fparse
 import gofmt
 import pkg
@@ -185,34 +186,19 @@ type Imp:
 
 # The file as gci formats it; err set as golangci-lint words it.
 fn format(src: Str, path: Str, o: Opts, var err: Str) -> Str:
-  var perr = ""
-  let t = fparse.parse(src, &perr)
-  if perr.len > 0:
-    err = path + ":" + line_col_err(src, perr)
+  var pe = ""
+  let t = fparse.parse(src, &pe)
+  if pe.len > 0:
+    err = perr.describe(src, path, pe)
     return ""
   let out = load_format(src, t, o, &err)
   if err.len > 0: return ""
   var e2 = ""
   let res = gofmt.format(out, false, [], &e2)
   if e2.len > 0:
-    err = line_col_err(out, e2)
+    err = perr.describe_source(out, e2)
     return ""
   return res
-
-fn line_col_err(src: Str, err: Str) -> Str:
-  let k = err.find(": ")
-  if k <= 0: return err + ""
-  let off = int(err[0..k]) else -1
-  if off < 0: return err + ""
-  var line = 1
-  var start = 0
-  var i = 0
-  while i < off and i < src.len:
-    if src[i] == '\n' and i + 1 < src.len:
-      line += 1
-      start = i + 1
-    i += 1
-  return "{line}:{off - start + 1}: " + err[k + 2..err.len]
 
 fn load_format(src: Str, t: FT, o: Opts, var err: Str) -> Str:
   var imps: [Imp] = []
