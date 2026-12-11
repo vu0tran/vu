@@ -26,7 +26,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators", "stringsbuilder"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators", "stringsbuilder", "stringscut"]
 
 type Md:
   pi: Int
@@ -127,6 +127,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "atomictypes" in on and vet.imports(g, pi, "sync/atomic"): atomictypes(&g, fs, &l, p, &md, c)
   if "stditerators" in on: stditerators(&g, fs, &l, p, &md)
   if "stringsbuilder" in on and not within(g.pk[pi].path, "strings") and not within(g.pk[pi].path, "runtime"): stringsbuilder(&g, fs, &l, p, &md)
+  if "stringscut" in on: stringscut(&g, fs, &l, p, &md)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -3136,3 +3137,351 @@ fn sb_cand(var g: tc.Prog, fs: Fs, var md: Md, p: pkg.Pkg, v: Int) -> [Int]:
   for e in post: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
   md.fjson = fix_json("Replace string += string with strings.Builder", eds)
   return [g.pk[pi].t.pos[loop_asg], eds[eds.len - 1].end]
+
+# ---- stringscut (strings.Index + slicing -> strings.Cut; strings.Split(s, sep)[0] -> Cut, go1.18)
+
+# strconv.Quote(string(byte(b)))
+fn byte_quote(b: Int) -> Str:
+  let hx = "0123456789abcdef"
+  if b == 34: return "\"\\\"\""
+  if b == 92: return "\"\\\\\""
+  if b >= 32 and b < 127: return "\"" + str([byte(b)]) + "\""
+  let esc = {7: "a", 8: "b", 12: "f", 10: "n", 13: "r", 9: "t", 11: "v"}
+  if b in esc: return "\"\\" + esc[b] + "\""
+  if b < 128: return "\"\\x" + hx[b / 16..b / 16 + 1] + hx[b % 16..b % 16 + 1] + "\""
+  # (string(byte(b)) is the rune U+00bb: \u00bb unless printable)
+  if b <= 0xa0 or b == 0xad: return "\"\\u00" + hx[b / 16..b / 16 + 1] + hx[b % 16..b % 16 + 1] + "\""
+  return "\"" + str([byte(0xc0 + b / 64), byte(0x80 + b % 64)]) + "\""
+
+# typesinternal.UsedIdent of a call's function
+fn used_ident(t: ast.Ast, f0: Int) -> Int:
+  var f = unparen(t, f0)
+  if t.k[f] == ast.N_INDEX: f = unparen(t, t.a[f])
+  if t.k[f] == ast.N_IDENT: return f
+  if t.k[f] == ast.N_SELECTOR: return t.b[f]
+  return -1
+
+fn same_object(g: tc.Prog, pi: Int, a: Int, b: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.k[a] != ast.N_IDENT or t.k[b] != ast.N_IDENT: return false
+  let x = g.pk[pi].use[a]
+  return x >= 0 and x == g.pk[pi].use[b] and g.onode[x] != a and g.onode[x] != b
+
+fn is_byte_slice(g: tc.Prog, t: Int) -> Bool:
+  return t > 0 and g.tk[t] == tc.TY_SLICE and g.ta[t] == tc.B_UINT8
+
+fn const_kind(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> tc.Cv:
+  if not tc.is_const(&g, fs, pi, e): return tc.cv_none()
+  return tc.const_val(&g, fs, pi, g.pk[pi].t.file[e], e, -1, 0)
+
+fn index_arg_valid(var g: tc.Prog, fs: Fs, var md: Md, e: Int) -> Bool:
+  let pi = md.pi
+  if tc.is_const(&g, fs, pi, e): return true
+  let k = g.pk[pi].t.k[e]
+  if k == ast.N_CALL:
+    let et = ty(&g, fs, pi, e)
+    if not is_byte_slice(g, et) or g.pk[pi].emd[g.pk[pi].t.a[e]] != tc.M_TYPE: return false
+    if ast.count(g.pk[pi].t, g.pk[pi].t.b[e]) == 0: return false
+    return index_arg_valid(&g, fs, &md, ast.item(g.pk[pi].t, g.pk[pi].t.b[e], 0))
+  if k == ast.N_IDENT:
+    let o = g.pk[pi].use[e]
+    if o < 0: return true
+    for u in obj_uses(g, &md, o):
+      if assigned_or_addr(&g, fs, md, u): return false
+    return true
+  return false
+
+fn const_substr_len(var g: tc.Prog, fs: Fs, pi: Int, sub0: Int) -> Int:
+  var sub = sub0
+  if g.pk[pi].t.k[sub] == ast.N_CALL and g.pk[pi].emd[g.pk[pi].t.a[sub]] == tc.M_TYPE:
+    let ft = ty(&g, fs, pi, g.pk[pi].t.a[sub])
+    if is_byte_slice(g, ft) and ast.count(g.pk[pi].t, g.pk[pi].t.b[sub]) > 0: sub = ast.item(g.pk[pi].t, g.pk[pi].t.b[sub], 0)
+  let v = const_kind(&g, fs, pi, sub)
+  if v.k == 2: return v.s.len
+  if v.k == 1: return 1
+  return -1
+
+# checkIdxComparison: -1 (i is negative), +1 (non-negative), 0
+fn idx_cmp(var g: tc.Prog, fs: Fs, pi: Int, chk: Int, io: Int) -> Int:
+  if chk <= 0 or g.pk[pi].t.k[chk] != ast.N_BINARY: return 0
+  let a = g.pk[pi].t.a[chk]
+  let b = g.pk[pi].t.b[chk]
+  let ia = g.pk[pi].t.k[a] == ast.N_IDENT and g.pk[pi].use[a] == io
+  let ib = g.pk[pi].t.k[b] == ast.N_IDENT and g.pk[pi].use[b] == io
+  if not ia and not ib: return 0
+  var op = g.pk[pi].t.f[chk]
+  var y = b
+  if tc.is_const(&g, fs, pi, a):
+    y = a
+    if op == scan.T_GEQ: op = scan.T_LEQ
+    elif op == scan.T_GTR: op = scan.T_LSS
+    elif op == scan.T_LEQ: op = scan.T_GEQ
+    elif op == scan.T_LSS: op = scan.T_GTR
+  if (op == scan.T_LSS and is_int_lit(&g, fs, pi, y, 0)) or (op == scan.T_EQL and is_int_lit(&g, fs, pi, y, -1)) or (op == scan.T_LEQ and is_int_lit(&g, fs, pi, y, -1)): return -1
+  if (op == scan.T_GEQ and is_int_lit(&g, fs, pi, y, 0)) or (op == scan.T_NEQ and is_int_lit(&g, fs, pi, y, -1)) or (op == scan.T_GTR and is_int_lit(&g, fs, pi, y, -1)): return 1
+  return 0
+
+fn body_terminates(t: ast.Ast, blk: Int) -> Bool:
+  let xs = ast.items(t, t.a[blk])
+  if xs.len == 0: return false
+  let k = t.k[xs[xs.len - 1]]
+  return k == ast.N_RETURN or k == ast.N_BRANCH
+
+fn idx_guarded(var g: tc.Prog, fs: Fs, md: Md, cur: Int, io: Int) -> Bool:
+  let pi = md.pi
+  var anc = cur
+  while anc > 0:
+    let par = md.par[anc]
+    if par <= 0: return false
+    let pk = g.pk[pi].t.k[par]
+    if pk == ast.N_IF and (g.pk[pi].t.c[par] == anc or g.pk[pi].t.d[par] == anc):
+      var chk = idx_cmp(&g, fs, pi, g.pk[pi].t.b[par], io)
+      if g.pk[pi].t.d[par] == anc: chk = 0 - chk
+      if chk > 0: return true
+      if chk < 0: return false
+    elif pk == ast.N_BLOCK:
+      let sibs = ast.items(g.pk[pi].t, g.pk[pi].t.a[par])
+      var i = 0
+      while i < sibs.len and sibs[i] != anc: i += 1
+      var j = i - 1
+      while j >= 0 and i < sibs.len:
+        let sb = sibs[j]
+        if g.pk[pi].t.k[sb] == ast.N_IF and idx_cmp(&g, fs, pi, g.pk[pi].t.b[sb], io) < 0 and body_terminates(g.pk[pi].t, g.pk[pi].t.c[sb]): return true
+        j -= 1
+    elif (pk == ast.N_FUNCDECL and g.pk[pi].t.d[par] == anc) or (pk == ast.N_FUNCLIT and g.pk[pi].t.b[par] == anc): return false
+    anc = par
+  return false
+
+fn is_before_slice(var g: tc.Prog, fs: Fs, pi: Int, high: Bool, sl: Int) -> Bool:
+  let lo = g.pk[pi].t.b[sl]
+  return high and (lo <= 0 or is_int_lit(&g, fs, pi, lo, 0))
+
+# isAfterSlice; side: 0 for BinaryExpr_X, 1 for BinaryExpr_Y, -1 for anything else
+fn is_after_slice(var g: tc.Prog, fs: Fs, pi: Int, side: Int, sl: Int, sub: Int) -> Bool:
+  let lo = g.pk[pi].t.b[sl]
+  if lo <= 0 or g.pk[pi].t.k[lo] != ast.N_BINARY or g.pk[pi].t.c[sl] > 0: return false
+  if side < 0: return false
+  let k = g.pk[pi].t.b[lo] if side == 0 else g.pk[pi].t.a[lo]
+  let slen = const_substr_len(&g, fs, pi, sub)
+  let kv = const_kind(&g, fs, pi, k)
+  if kv.k == 0:
+    if g.pk[pi].t.f[lo] != scan.T_ADD: return false
+    if g.pk[pi].t.k[k] != ast.N_CALL or ast.count(g.pk[pi].t, g.pk[pi].t.b[k]) != 1: return false
+    return same_object(g, pi, sub, ast.item(g.pk[pi].t, g.pk[pi].t.b[k], 0)) and builtin_of(g, pi, k) == "len"
+  let ic = int_const(&g, fs, pi, k)
+  return ic.len == 1 and ic[0] == slen
+
+type IdxUses:
+  ok: Bool
+  neg: [Int]
+  nonneg: [Int]
+  before: [Int]
+  after: [Int]
+
+fn check_idx_uses(var g: tc.Prog, fs: Fs, var md: Md, sx: Int, sub: Int, io: Int) -> IdxUses:
+  let pi = md.pi
+  var r = IdxUses(false, [], [], [], [])
+  let cl = const_substr_len(&g, fs, pi, sub)
+  let guard = not (cl != -1 and cl != 1)
+  for u in obj_uses(g, &md, io):
+    let par = md.par[u]
+    if par <= 0: return r
+    let pk = g.pk[pi].t.k[par]
+    var used = false
+    if pk == ast.N_BINARY:
+      let c = idx_cmp(&g, fs, pi, par, io)
+      if c < 0:
+        r.neg.push(par)
+        used = true
+      elif c > 0:
+        r.nonneg.push(par)
+        used = true
+      else:
+        let sl = md.par[par]
+        if sl > 0 and g.pk[pi].t.k[sl] == ast.N_SLICE and same_object(g, pi, sx, g.pk[pi].t.a[sl]) and g.pk[pi].t.d[sl] <= 0:
+          let side = 0 if g.pk[pi].t.a[par] == u else 1
+          if is_before_slice(&g, fs, pi, false, sl) and (not guard or idx_guarded(&g, fs, md, u, io)):
+            r.before.push(sl)
+            used = true
+          elif is_after_slice(&g, fs, pi, side, sl, sub) and (not guard or idx_guarded(&g, fs, md, u, io)):
+            r.after.push(sl)
+            used = true
+    elif pk == ast.N_SLICE and (g.pk[pi].t.b[par] == u or g.pk[pi].t.c[par] == u):
+      if same_object(g, pi, sx, g.pk[pi].t.a[par]) and g.pk[pi].t.d[par] <= 0:
+        let high = g.pk[pi].t.c[par] == u
+        if is_before_slice(&g, fs, pi, high, par) and (not guard or idx_guarded(&g, fs, md, u, io)):
+          r.before.push(par)
+          used = true
+        elif is_after_slice(&g, fs, pi, -1, par, sub) and (not guard or idx_guarded(&g, fs, md, u, io)):
+          r.after.push(par)
+          used = true
+    if not used: return IdxUses(false, [], [], [], [])
+  r.ok = true
+  return r
+
+# freshName with useAfterPos
+fn fresh_name_after(var g: tc.Prog, fs: Fs, var md: Md, fi: Int, def_pos: Int, use_node: Int, after: Int, pos: Int, preferred: Str) -> Str:
+  let pi = md.pi
+  let o = lookup(&g, fs, &md, fi, def_pos, preferred)
+  let a = g.pk[pi].t.pos[use_node]
+  let b = g.pk[pi].t.end[use_node]
+  var used = false
+  if o >= 1000000000:
+    for x in kids(md, use_node):
+      if g.pk[pi].t.pos[x] < after: continue
+      if g.pk[pi].t.k[x] == ast.N_SELECTOR and g.pk[pi].skind.get(x, 0) == tc.S_PKG and g.pk[pi].t.k[g.pk[pi].t.a[x]] == ast.N_IDENT and nm(g.pk[pi].t, g.pk[pi].t.a[x]) == preferred: used = true
+  elif o >= 0:
+    for u in obj_uses(g, &md, o):
+      if g.pk[pi].t.file[u] == fi and g.pk[pi].t.pos[u] >= a and g.pk[pi].t.end[u] <= b and g.pk[pi].t.pos[u] >= after: used = true
+  elif preferred in universe_names():
+    for x in kids(md, use_node):
+      if g.pk[pi].t.k[x] != ast.N_IDENT or nm(g.pk[pi].t, x) != preferred or g.pk[pi].t.pos[x] < after: continue
+      let u = g.pk[pi].use[x]
+      if u >= 0 and g.opkg[u] < 0: used = true
+  if not used: return preferred + ""
+  return fresh_name(&g, fs, &md, fi, pos, preferred)
+
+fn stringscut(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  split_cut(&g, fs, &l, p, &md)
+  var counts: {Int: Int} = {}
+  for pk in ["strings", "bytes"]:
+    for nm0 in ["Index", "IndexByte"]: sc_calls(&g, fs, &l, &md, pk, nm0, &counts)
+  for pk in ["strings", "bytes"]:
+    for nm0 in ["LastIndex", "LastIndexByte"]: sc_calls(&g, fs, &l, &md, pk, nm0, &counts)
+
+fn split_cut(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    let o = vet.callee(g, pi, n)
+    var want = 0
+    if is_func(g, o, "strings", "Split"): want = 2
+    elif is_func(g, o, "strings", "SplitN"): want = 3
+    else: continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len != want: continue
+    if want == 3 and not is_int_lit(&g, fs, pi, args[2], 2): continue
+    let sv = const_kind(&g, fs, pi, args[1])
+    if sv.k != 2 or sv.s == "": continue
+    let ix = md.par[n]
+    if ix <= 0 or g.pk[pi].t.k[ix] != ast.N_INDEX or g.pk[pi].t.a[ix] != n or ast.count(g.pk[pi].t, g.pk[pi].t.b[ix]) != 1: continue
+    if not is_int_lit(&g, fs, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[ix], 0), 0): continue
+    let asg = md.par[ix]
+    if asg <= 0 or g.pk[pi].t.k[asg] != ast.N_ASSIGN or not in_list(g.pk[pi].t, g.pk[pi].t.b[asg], ix): continue
+    if g.pk[pi].t.f[asg] != scan.T_DEFINE or ast.count(g.pk[pi].t, g.pk[pi].t.a[asg]) != 1: continue
+    let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[asg], 0)
+    if g.pk[pi].t.k[lhs] != ast.N_IDENT or nm(g.pk[pi].t, lhs) == "_": continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 18: continue
+    let fid = used_ident(g.pk[pi].t, g.pk[pi].t.a[n])
+    var eds = [ed(g.pk[pi].t.end[lhs], g.pk[pi].t.end[lhs], ", _, _"), ed(g.pk[pi].t.pos[fid], g.pk[pi].t.end[fid], "Cut")]
+    if want == 3: eds.push(ed_del(g.pk[pi].t.end[args[1]], g.pk[pi].t.end[n] - 1))
+    let lb = next_tok(p.srcs[fi], g.pk[pi].t.end[n])
+    eds.push(ed_del(lb, g.pk[pi].t.end[ix]))
+    let fname = g.oname[o] + ""
+    report(&l, fi, g.pk[pi].t.pos[g.pk[pi].t.a[n]], "stringscut", "strings." + fname + " call can be simplified using strings.Cut", fix_json("Simplify strings." + fname + " call using strings.Cut", eds))
+
+fn sc_calls(var g: tc.Prog, fs: Fs, var l: L, var md: Md, pk: Str, fname: Str, var counts: {Int: Int}):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    if not is_func(g, vet.callee(g, pi, n), pk, fname): continue
+    sc_one(&g, fs, &l, &md, pk, fname, n, &counts)
+
+fn sc_one(var g: tc.Prog, fs: Fs, var l: L, var md: Md, pk: Str, fname: Str, call: Int, var counts: {Int: Int}):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[call]
+  if md.fver[fi] < 18: return
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+  if args.len != 2: return
+  let cut = "CutLast" if fname.startswith("L") else "Cut"
+  let par = md.par[call]
+  if par <= 0: return
+  var iid = -1
+  if g.pk[pi].t.k[par] == ast.N_VALUESPEC and in_list(g.pk[pi].t, g.pk[pi].t.c[par], call):
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[par]) != 1: return
+    let vals = ast.items(g.pk[pi].t, g.pk[pi].t.c[par])
+    var idx = 0
+    while vals[idx] != call: idx += 1
+    let names = ast.items(g.pk[pi].t, g.pk[pi].t.a[par])
+    if idx >= names.len: return
+    iid = names[idx]
+  elif g.pk[pi].t.k[par] == ast.N_ASSIGN and in_list(g.pk[pi].t, g.pk[pi].t.b[par], call):
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[par]) != 1: return
+    let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[par], 0)
+    if g.pk[pi].t.k[lhs] == ast.N_IDENT: iid = lhs
+  if iid <= 0: return
+  let io = g.pk[pi].use[iid]
+  if io < 0: return
+  let sx = args[0]
+  let sub = args[1]
+  if not index_arg_valid(&g, fs, &md, sx) or not index_arg_valid(&g, fs, &md, sub): return
+  let r = check_idx_uses(&g, fs, &md, sx, sub, io)
+  if not r.ok: return
+  if r.neg.len == 0 and r.nonneg.len == 0 and r.before.len == 0 and r.after.len == 0: return
+  let contains = (r.neg.len > 0 or r.nonneg.len > 0) and r.before.len == 0 and r.after.len == 0
+  if not contains and cut == "CutLast" and md.fver[fi] < 27: return
+  # the innermost block around the call
+  var blk = md.par[call]
+  while blk > 0 and g.pk[pi].t.k[blk] != ast.N_BLOCK: blk = md.par[blk]
+  if blk <= 0: return
+  let stmts = ast.items(g.pk[pi].t, g.pk[pi].t.a[blk])
+  if stmts.len == 0: return
+  let last = stmts[stmts.len - 1]
+  var sc: [Int] = []
+  if g.onode[io] > 0: sc = local_scope(g, md, g.onode[io])
+  let skey = fi * 4294967296 + (sc[0] if sc.len > 0 else 0)
+  let lpos = g.pk[pi].t.pos[last]
+  let lend = g.pk[pi].t.end[last]
+  let ipos = g.pk[pi].t.pos[iid]
+  var okn = ""
+  var bn = ""
+  var an = ""
+  var fnn = ""
+  if contains: fnn = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, "found")
+  else:
+    okn = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, "ok")
+    bn = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, "before")
+    an = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, "after")
+  let cnt = counts.get(skey, 0)
+  if cnt > 0:
+    let suf = cnt - 1
+    if contains: fnn = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, fnn + "{suf}")
+    else:
+      okn = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, okn + "{suf}")
+      bn = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, bn + "{suf}")
+      an = fresh_name_after(&g, fs, &md, fi, lpos, blk, ipos, lend, an + "{suf}")
+  if r.neg.len == 0 and r.nonneg.len == 0: okn = "_"
+  if r.before.len == 0: bn = "_"
+  if r.after.len == 0: an = "_"
+  var eds: [Ed] = []
+  let fid = used_ident(g.pk[pi].t, g.pk[pi].t.a[call])
+  var repl = cut
+  if contains:
+    repl = "Contains"
+    for e in r.neg: eds.push(ed(g.pk[pi].t.pos[e], g.pk[pi].t.end[e], "!" + fnn))
+    for e in r.nonneg: eds.push(ed(g.pk[pi].t.pos[e], g.pk[pi].t.end[e], fnn))
+    eds.push(ed(g.pk[pi].t.pos[iid], g.pk[pi].t.end[iid], fnn))
+    eds.push(ed(g.pk[pi].t.pos[fid], g.pk[pi].t.end[fid], "Contains"))
+  else:
+    for e in r.neg: eds.push(ed(g.pk[pi].t.pos[e], g.pk[pi].t.end[e], "!" + okn))
+    for e in r.nonneg: eds.push(ed(g.pk[pi].t.pos[e], g.pk[pi].t.end[e], okn))
+    for e in r.before: eds.push(ed(g.pk[pi].t.pos[e], g.pk[pi].t.end[e], bn))
+    for e in r.after: eds.push(ed(g.pk[pi].t.pos[e], g.pk[pi].t.end[e], an))
+    eds.push(ed(g.pk[pi].t.pos[iid], g.pk[pi].t.end[iid], bn + ", " + an + ", " + okn))
+    eds.push(ed(g.pk[pi].t.pos[fid], g.pk[pi].t.end[fid], cut))
+  if fname.endswith("Byte"):
+    if pk == "strings":
+      let bv = const_kind(&g, fs, pi, sub)
+      if bv.k == 0:
+        eds.push(ed(g.pk[pi].t.pos[sub], g.pk[pi].t.pos[sub], "string("))
+        eds.push(ed(g.pk[pi].t.end[sub], g.pk[pi].t.end[sub], ")"))
+      else: eds.push(ed(g.pk[pi].t.pos[sub], g.pk[pi].t.end[sub], byte_quote(bv.i % 256)))
+    else:
+      eds.push(ed(g.pk[pi].t.pos[sub], g.pk[pi].t.pos[sub], "[]byte{{"))
+      eds.push(ed(g.pk[pi].t.end[sub], g.pk[pi].t.end[sub], "}}"))
+  counts[skey] = cnt + 1
+  report(&l, fi, g.pk[pi].t.pos[g.pk[pi].t.a[call]], "stringscut", pk + "." + fname + " can be simplified using " + pk + "." + repl, fix_json("Simplify " + pk + "." + fname + " call using " + pk + "." + repl, eds))
