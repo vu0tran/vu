@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix"]
 
 type Md:
   pi: Int
@@ -120,6 +120,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "omitzero" in on: omitzero(&g, fs, &l, p, &md, roots)
   if "slicescontains" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicescontains(&g, fs, &l, p, &md)
   if "mapsloop" in on and not within(g.pk[pi].path, "maps") and not within(g.pk[pi].path, "bytes") and not within(g.pk[pi].path, "runtime"): mapsloop(&g, fs, &l, p, &md)
+  if "stringscutprefix" in on: stringscutprefix(&g, fs, &l, p, &md)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -2617,3 +2618,109 @@ fn ml_check(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, rng: Int, 
   eds.push(ed(start, rend, text))
   let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[asg], 0)
   report(&l, fi, g.pk[pi].t.pos[lhs], "mapsloop", "Replace m[k]=v loop with maps." + fname, fix_json("Replace m[k]=v loop with maps." + fname, eds))
+
+# ---- stringscutprefix (HasPrefix + TrimPrefix -> CutPrefix, go1.20)
+
+# strings or bytes TrimPrefix/TrimSuffix: the package, or ""
+fn trim_fn(g: tc.Prog, o: Int) -> Str:
+  for pk in ["strings", "bytes"]:
+    if is_func(g, o, pk, "TrimPrefix") or is_func(g, o, pk, "TrimSuffix"): return pk
+  return ""
+
+fn stringscutprefix(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_IF: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 20: continue
+    let cond = g.pk[pi].t.b[n]
+    let body = ast.items(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.c[n]])
+    if g.pk[pi].t.k[cond] == ast.N_CALL and g.pk[pi].t.a[n] <= 0 and body.len > 0:
+      if ast.count(g.pk[pi].t, g.pk[pi].t.b[cond]) != 2: continue
+      scp_has(&g, fs, &l, p, &md, n, cond, body[0])
+    if g.pk[pi].t.k[cond] == ast.N_BINARY and g.pk[pi].t.f[cond] == scan.T_NEQ and simple_assign(g.pk[pi].t, g.pk[pi].t.a[n]):
+      scp_trim(&g, fs, &l, p, &md, n, cond)
+
+fn scp_has(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, ifs: Int, call: Int, first: Int):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[ifs]
+  let o = vet.callee(g, pi, call)
+  var is_prefix = false
+  if is_func(g, o, "strings", "HasPrefix") or is_func(g, o, "bytes", "HasPrefix"): is_prefix = true
+  elif not (is_func(g, o, "strings", "HasSuffix") or is_func(g, o, "bytes", "HasSuffix")): return
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+  for c1 in kids(md, first):
+    if g.pk[pi].t.k[c1] != ast.N_CALL: continue
+    let a1 = ast.items(g.pk[pi].t, g.pk[pi].t.b[c1])
+    if a1.len != 2: continue
+    let o1 = vet.callee(g, pi, c1)
+    let pk = trim_fn(g, o1)
+    if pk == "": continue
+    let p1 = g.oname[o1].endswith("Prefix")
+    var cut = ""
+    var var_name = ""
+    var msg = ""
+    var fmsg = ""
+    if is_prefix and p1:
+      cut = "CutPrefix"
+      var_name = "after"
+      msg = "HasPrefix + TrimPrefix can be simplified to CutPrefix"
+      fmsg = "Replace HasPrefix/TrimPrefix with CutPrefix"
+    elif not is_prefix and not p1:
+      cut = "CutSuffix"
+      var_name = "before"
+      msg = "HasSuffix + TrimSuffix can be simplified to CutSuffix"
+      fmsg = "Replace HasSuffix/TrimSuffix with CutSuffix"
+    else: continue
+    if not (eq_syntax(g.pk[pi].t, args[0], a1[0]) and eq_syntax(g.pk[pi].t, args[1], a1[1])): continue
+    let ipos = g.pk[pi].t.pos[ifs]
+    let after = fresh_name(&g, fs, &md, fi, ipos, var_name)
+    let cpos = g.pk[pi].t.pos[call]
+    let im = add_import(&g, fs, &md, p, fi, pk, pk, cut, cpos)
+    let okv = fresh_name(&g, fs, &md, fi, ipos, "ok")
+    let fun = g.pk[pi].t.a[call]
+    var eds: [Ed] = []
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    eds.push(ed(g.pk[pi].t.pos[fun], g.pk[pi].t.pos[fun], after + ", " + okv + " :="))
+    eds.push(ed(g.pk[pi].t.pos[fun], g.pk[pi].t.end[fun], im.prefix + cut))
+    eds.push(ed(g.pk[pi].t.end[call], g.pk[pi].t.end[call], "; " + okv + " "))
+    eds.push(ed(g.pk[pi].t.pos[c1], g.pk[pi].t.end[c1], after))
+    report(&l, fi, cpos, "stringscutprefix", msg, fix_json(fmsg, eds))
+    return
+
+fn scp_trim(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, ifs: Int, bin: Int):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[ifs]
+  let asg = g.pk[pi].t.a[ifs]
+  let call = ast.item(g.pk[pi].t, g.pk[pi].t.b[asg], 0)
+  if g.pk[pi].t.k[call] != ast.N_CALL or g.pk[pi].t.f[asg] != scan.T_DEFINE: return
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+  if args.len != 2: return
+  let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[asg], 0)
+  let o = vet.callee(g, pi, call)
+  let pk = trim_fn(g, o)
+  if pk == "": return
+  var cut = "CutSuffix"
+  var msg = "TrimSuffix can be simplified to CutSuffix"
+  var fmsg = "Replace TrimSuffix with CutSuffix"
+  if g.oname[o].endswith("Prefix"):
+    cut = "CutPrefix"
+    msg = "TrimPrefix can be simplified to CutPrefix"
+    fmsg = "Replace TrimPrefix with CutPrefix"
+  let bx = g.pk[pi].t.a[bin]
+  let yb = g.pk[pi].t.b[bin]
+  if not ((eq_syntax(g.pk[pi].t, lhs, bx) and eq_syntax(g.pk[pi].t, args[0], yb)) or (eq_syntax(g.pk[pi].t, lhs, yb) and eq_syntax(g.pk[pi].t, args[0], bx))): return
+  let ipos = g.pk[pi].t.pos[ifs]
+  let okv = fresh_name_used(&g, fs, &md, fi, ipos, ifs, ipos, "ok")
+  let im = add_import(&g, fs, &md, p, fi, pk, pk, cut, g.pk[pi].t.pos[call])
+  var eds: [Ed] = []
+  for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  let fun = g.pk[pi].t.a[call]
+  eds.push(ed(g.pk[pi].t.end[lhs], g.pk[pi].t.end[lhs], ", " + okv))
+  eds.push(ed(g.pk[pi].t.pos[fun], g.pk[pi].t.end[fun], im.prefix + cut))
+  eds.push(ed(g.pk[pi].t.pos[bin], g.pk[pi].t.end[bin], okv))
+  if g.pk[pi].t.k[lhs] == ast.N_IDENT:
+    let lo = g.pk[pi].use[lhs]
+    if lo >= 0 and obj_uses(g, &md, lo).len < 2: eds.push(ed(g.pk[pi].t.pos[lhs], g.pk[pi].t.end[lhs], "_"))
+  report(&l, fi, g.pk[pi].t.pos[asg], "stringscutprefix", msg, fix_json(fmsg, eds))
