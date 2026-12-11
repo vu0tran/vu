@@ -23,7 +23,7 @@ import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["cyclop", "err113", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+  return ["cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -32,6 +32,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "cyclop"): cyclop(g, &l, p, c)
+  if cfg.is_enabled(c, "errname"): errname(&g, fs, &l, p)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
@@ -1335,3 +1336,81 @@ fn cy_f6(num: Int, den: Int) -> Str:
   var fp = "{q % 1000000}"
   while fp.len < 6: fp = "0" + fp
   return "{ip}." + fp
+
+# ---- errname (Antonboom/errname v1.1.2)
+
+fn errname(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  for fi in 0..p.roots.len:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[p.roots[fi]]):
+      if g.pk[pi].t.k[d] != ast.N_GENDECL: continue
+      for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+        let k = g.pk[pi].t.k[sp]
+        if k == ast.N_VALUESPEC:
+          let names = ast.items(g.pk[pi].t, g.pk[pi].t.a[sp])
+          if names.len != 1: continue
+          let id = names[0]
+          let o = g.pk[pi].use[id]
+          if o < 0: continue
+          let ty = tc.obj_type(&g, fs, o)
+          if ty <= 0 or not tc.implements_error(&g, fs, ty): continue
+          let name = tail_core.nm(g.pk[pi].t, id)
+          if en_valid(name, "err", 0): continue
+          let form = "errXxx" if en_lower(name) else "ErrXxx"
+          tail_core.report(g, &l, sp, g.pk[pi].t.pos[sp], "errname", "the sentinel error name `" + name + "` should conform to the `" + form + "` format")
+        elif k == ast.N_TYPESPEC:
+          let id = g.pk[pi].t.a[sp]
+          let o = g.pk[pi].use[id]
+          if o < 0: continue
+          let ty = tc.obj_type(&g, fs, o)
+          if ty <= 0: continue
+          # (a pointer to an interface has no methods)
+          let u = tc.under(&g, fs, ty)
+          if u > 0 and g.tk[u] == tc.TY_IFACE: continue
+          let pt = tc.ptr_to(&g, ty)
+          if not tc.implements_error(&g, fs, pt): continue
+          let name = tail_core.nm(g.pk[pi].t, id)
+          let tt = g.pk[pi].t.c[sp]
+          let lower = en_lower(name)
+          if tt >= 0 and g.pk[pi].t.k[tt] == ast.N_ARRAYTYPE:
+            if en_valid(name, "errors", 1) or en_valid(name, "error", 1): continue
+            let forms = "`xxxErrors` or `xxxError`" if lower else "`XxxErrors` or `XxxError`"
+            tail_core.report(g, &l, sp, g.pk[pi].t.pos[sp], "errname", "the error type name `" + name + "` should conform to the " + forms + " format")
+          else:
+            if en_valid(name, "error", 1): continue
+            let form = "xxxError" if lower else "XxxError"
+            tail_core.report(g, &l, sp, g.pk[pi].t.pos[sp], "errname", "the error type name `" + name + "` should conform to the `" + form + "` format")
+
+fn en_lower(s: Str) -> Bool:
+  let cs = s.codes()
+  if cs.len == 0: return false
+  return gd_is_lower(cs[0])
+
+fn en_upper(r: Int) -> Bool:
+  if r < 128: return r >= 65 and r <= 90
+  return chr(r).is_upper()
+
+# the name's words (split before each upper-case letter, lower-cased)
+fn en_words(s: Str) -> [Str]:
+  var out: [Str] = []
+  var cur = ""
+  var first = true
+  for r in s.codes():
+    if not first and en_upper(r):
+      out.push(cur.lower())
+      cur = ""
+    cur += chr(r)
+    first = false
+  out.push(cur.lower())
+  return out
+
+# isValidErrorTypeName / isValidErrorVarName: an initialism, or the word once, last (at = 1) or first (at = 0)
+fn en_valid(s: Str, word: Str, at: Int) -> Bool:
+  if s.lower() == s or s.upper() == s: return true
+  let ws = en_words(s)
+  var n = 0
+  for w in ws:
+    if w == word: n += 1
+  if at == 1:
+    return n == 1 and ws[ws.len - 1] == word
+  return n == 1 and ws[0] == word
