@@ -188,6 +188,7 @@ type Cand:
   pos: Int
   msg: Str
   expect: Str     # "" not a candidate, "-" all linters, else the linter
+  fix: Str = ""   # its SuggestedFixes (pkg.text_fix), "" for none
 
 fn is_word_byte(c: Byte) -> Bool:
   return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
@@ -244,6 +245,22 @@ fn nll_full(t: Str, var lt: Str, var expl: Str) -> Bool:
     return true
   return i >= t.len
 
+# The fix for an unused directive: the comment removed, with the spaces before it; its whole line
+# when nothing else is on it.
+fn nll_remove(p: pkg.Pkg, fi: Int, st: Int, en: Int) -> Str:
+  let src = p.srcs[fi]
+  let ls = p.lines[fi]
+  let ln = pkg.line_of(ls, st)
+  let lstart = ls[ln - 1]
+  var a = st
+  while a > lstart and (src[a - 1] == ' ' or src[a - 1] == '\t'): a -= 1
+  var b = en
+  while b < src.len and (src[b] == ' ' or src[b] == '\t' or src[b] == '\r'): b += 1
+  if a == lstart and (b >= src.len or src[b] == '\n'):
+    if b < src.len: b += 1
+    return pkg.text_fix(a, b, "", "")
+  return pkg.text_fix(a, en, "", "")
+
 fn nolintlint_file(p: pkg.Pkg, fi: Int, need_specific: Bool, need_expl: Bool, need_unused: Bool, expl_exclude: [Str]) -> [Cand]:
   var out: [Cand] = []
   let cm = p.comments[fi]
@@ -267,7 +284,7 @@ fn nolintlint_file(p: pkg.Pkg, fi: Int, need_specific: Bool, need_expl: Bool, ne
     if lead.len > 0:
       var j = 2
       while j < t.len and is_sp(t[j]): j += 1
-      out.push(Cand(st, "directive `" + t + "` should be written without leading space as `//" + t[j..t.len] + "`", ""))
+      out.push(Cand(st, "directive `" + t + "` should be written without leading space as `//" + t[j..t.len] + "`", "", pkg.text_fix(st, st + j, "//", "")))
     var lt = ""
     var expl = ""
     if not nll_full(t, &lt, &expl):
@@ -281,9 +298,11 @@ fn nolintlint_file(p: pkg.Pkg, fi: Int, need_specific: Bool, need_expl: Bool, ne
     if need_specific and linters.len == 0:
       out.push(Cand(st, "directive `" + t + "` should mention specific linter such as `" + dir + ":my-linter`", ""))
     if need_unused:
-      if linters.len == 0: out.push(Cand(st, "directive `" + t + "` is unused", "-"))
+      # (removed by --fix when it names at most one linter: with more, only some may be unused)
+      let rm = nll_remove(p, fi, st, cm[i - 2]) if linters.len <= 1 else ""
+      if linters.len == 0: out.push(Cand(st, "directive `" + t + "` is unused", "-", rm + ""))
       else:
-        for l in linters: out.push(Cand(st, "directive `" + t + "` is unused for linter \"" + l + "\"", l + ""))
+        for l in linters: out.push(Cand(st, "directive `" + t + "` is unused for linter \"" + l + "\"", l + "", rm + ""))
     if need_expl and (expl.len == 0 or expl.strip() == "//"):
       var needs = linters.len == 0
       for l in linters:
@@ -390,7 +409,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
     var cexp: [Str] = []
     for q in 0..cand.len: cexp.push("")
     for cd in cands:
-      cand.push(pkg.Issue(f, cd.pos, "nolintlint", cd.msg + "", 0))
+      cand.push(pkg.Issue(f, cd.pos, "nolintlint", cd.msg + "", 0, -1, "", false, cd.fix + ""))
       ckey.push(900000000 * 1000000 + f * 100000 + ckey.len)
       cexp.push(cd.expect + "")
     var ranges: [Range] = []

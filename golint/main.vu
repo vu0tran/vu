@@ -316,7 +316,7 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
     var bit = 0
     if issue.linter == "gofmt": bit = 1
     elif issue.linter == "goimports": bit = 2
-    elif issue.fix != "" and issue.linter in ["govet", "misspell", "staticcheck"]:
+    elif issue.fix != "" and issue.linter in ["govet", "misspell", "staticcheck", "whitespace", "nolintlint"]:
       if issue.msg.startswith("S1025:"): check_fmt[issue.path] = true
       let edit = suggestion(issue)?
       if not (issue.path in edits): edits[issue.path] = []

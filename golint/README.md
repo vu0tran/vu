@@ -15,8 +15,10 @@ Native checks follow printf wrappers, purity, nilness, even-length arguments
 and non-returning functions across packages in the main module.
 Body analysis outside that module is limited to known standard library facts.
 
-Native `--fix` applies filtered gofmt, goimports, spelling, printf and
-selected Staticcheck edits. It checks source hashes before replacing files
+Native `--fix` applies filtered gofmt, goimports, spelling, printf,
+whitespace (blank lines removed or added), nolintlint (an unused directive
+naming at most one linter removed, a leading space dropped) and selected
+Staticcheck edits (QF1011/ST1023 included). It checks source hashes before replacing files
 and reruns lint after edits. When SA1006 changes a formatted call to a
 print-style call, the overlapping printf format insertion is discarded.
 

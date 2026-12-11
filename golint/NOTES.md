@@ -30,7 +30,7 @@ this file says where things are. Keep it current when you move things.
 | `revive.vu`, `revive_core.vu` | revive's driver: which rules run (`conf_of`), `//revive:disable` directives (`intervals`), the confidence cutoff, issues with a line range (`pkg.Issue.endp` -> `proc.Iss.lto`: printed source lines, JSON `LineRange`) |
 | `revive_a.vu`, `revive_b.vu`, `revive_c.vu` | revive's 23 default rules, one function each: naming and comments (a), control flow (b), errors and types (c); `names()` lists each file's rules |
 | `deprecated.vu`, `deprdata.vu` | SA1019's deprecation notices |
-| `proc.vu` | exclusions, nolint, sorting, max-issues: what golangci-lint does with issues |
+| `proc.vu` | exclusions, nolint, sorting, max-issues: what golangci-lint does with issues; nolintlint's candidates and their fixes (`nll_remove`) |
 | `printers.vu`, `htmltpl.vu` | output formats, byte for byte |
 | `gofmt.vu` | the gofmt formatter as golangci-lint runs it: `format` (parse, rewrite rules, SortImports, simplify, print), the unified diff (`diff`, `tgs`) and golangci-lint's patch-to-issue changes (`changes_of`), `file_issues` (issues with their SuggestedFixes JSON); called from main.vu's `gofmt_issues` |
 | `goimports.vu` | the goimports formatter (x/tools v0.50.0's imports.Process): fix.go's effect on code that compiles (`set_import_names`: unnamed imports whose package name isn't the assumed one get it), `merge_imports`, x/tools' own `sort_imports`/`sort_specs` (groups by `import_group` and LocalPrefix, comments moved after their spec, lines merged), `add_import_spaces`, then gofmt without -s; `pdq_sort` is Go's sort.Sort (not stable: equal specs and comments land where Go puts them); called from main.vu's `goimports_issues`, which takes the package names from the type checker |
@@ -185,3 +185,6 @@ frozen shared prefix and grows privately: reads index the shared part or the own
 `push` goes to the own part (a frozen base Prog every worker extends without copying). Vu's `Shared`
 values are read-only and `copy` is deep, so today it's either copied or not extendable.
 
+## --fix
+
+- `--fix`: `apply_fixes` in main.vu takes the SuggestedFixes (`Issue.fix`, made with `pkg.text_fix`) of govet, misspell, staticcheck, whitespace and nolintlint, plus the formatters' output; any other linter's are ignored (depguard's has no edits). It checks each file's source hash, applies the edits that don't overlap, then lints again.
