@@ -570,6 +570,9 @@ type Ce:
   calleefi: Int = -1
   ftype_src: [Str] = []
   rtnodes: [Int] = []
+  kind: Int = 0              # 1: "return exprs", 2: statements of a function with no results, 3: empty
+  locals: {Str: Bool} = {}   # names the body declares
+  stmts: [Int] = []
   has_recv: Bool = false
   recv_ptr: Bool = false        # each result's type expression (source), for conversions
 
@@ -853,9 +856,19 @@ fn analyze_callee(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o: Int, var kw: {
   let body = st.d[sd]
   if body <= 0: return ce
   let stmts = its(st, st.a[body])
-  if stmts.len != 1 or st.k[stmts[0]] != ast.N_RETURN: return ce
-  let results = its(st, st.a[stmts[0]])
-  if results.len == 0: return ce
+  var results: [Int] = []
+  if stmts.len == 1 and st.k[stmts[0]] == ast.N_RETURN and ast.count(st, st.a[stmts[0]]) > 0:
+    ce.kind = 1
+    results = its(st, st.a[stmts[0]])
+  else:
+    # (a function with no results whose body has no return, defer or label: its statements)
+    if st.c[st.c[sd]] >= 0 and ast.count(st, st.c[st.c[sd]]) > 0: return ce
+    for x in vet.preorder(st, [body]):
+      let xk = st.k[x]
+      if xk == ast.N_RETURN or xk == ast.N_DEFER or xk == ast.N_LABELED or xk == ast.N_FUNCLIT: return ce
+      if xk == ast.N_BRANCH and st.a[x] >= 0: return ce
+    ce.kind = 3 if stmts.len == 0 else 2
+    for x in stmts: ce.stmts.push(x)
   # the parameters
   let sig = tc.obj_type(&g, fs, o)
   if sig <= 0 or g.tk[sig] != tc.TY_FUNC: return ce
@@ -905,7 +918,34 @@ fn analyze_callee(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o: Int, var kw: {
     for ci in 0..resolve.nkids(st, x):
       let c = resolve.kid(st, x, ci)
       if c > 0 and c < pars.len: pars[c] = x
-  var fidx: {Str: Int} = {}
+  # (the names the body declares: never free)
+  for x in vet.preorder(st, [body]):
+    let xk = st.k[x]
+    if xk == ast.N_ASSIGN and st.f[x] == T_DEFINE:
+      for l in its(st, st.a[x]):
+        if tk(st, l) == ast.N_IDENT: ce.locals[nm(st, l)] = true
+    elif xk == ast.N_VALUESPEC:
+      for l in its(st, st.a[x]): ce.locals[nm(st, l)] = true
+    elif xk == ast.N_TYPESPEC: ce.locals[nm(st, st.a[x])] = true
+    elif xk == ast.N_RANGE and st.f[x] == T_DEFINE:
+      for l in [st.a[x], st.b[x]]:
+        if tk(st, l) == ast.N_IDENT: ce.locals[nm(st, l)] = true
+    # (a parameter assigned to: it can't be replaced by its argument)
+    if xk == ast.N_ASSIGN or xk == ast.N_INCDEC or (xk == ast.N_RANGE and st.f[x] == T_ASSIGN):
+      var lhs: [Int] = []
+      if xk == ast.N_ASSIGN: lhs = its(st, st.a[x])
+      elif xk == ast.N_INCDEC: lhs.push(st.a[x])
+      else:
+        lhs.push(st.a[x])
+        lhs.push(st.b[x])
+      for l0 in lhs:
+        var l = l0
+        while tk(st, l) == ast.N_PAREN: l = st.a[l]
+        if tk(st, l) != ast.N_IDENT: continue
+        for i in 0..pnames.len:
+          if pnames[i] == nm(st, l) and not (xk == ast.N_ASSIGN and st.f[x] == T_DEFINE): ce.pescapes[i] = true
+  for pn in pnames:
+    if pn in ce.locals: return ce
   for x in all:
     if st.k[x] != ast.N_IDENT: continue
     let pr = pars[x]
@@ -922,11 +962,11 @@ fn analyze_callee(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o: Int, var kw: {
           if tc.file_import(&g, fs, opi, ce.calleefi, xn) < 0: ce.unexported.push(nm(st, x))
       continue
     if pr > 0 and st.k[pr] == ast.N_KEYVALUE and st.a[pr] == x and tk(st, pars[pr]) == ast.N_COMPOSITE: continue
-    if pr == sd or (pr > 0 and st.k[pr] == ast.N_FIELD and is_name_of(st, pr, x)) or (pr > 0 and st.k[pr] == ast.N_LIST):
-      if pr == sd: continue
-      if pr > 0 and st.k[pr] == ast.N_FIELD: continue
+    if pr == sd: continue
+    if pr > 0 and st.k[pr] == ast.N_LIST and pars[pr] > 0 and st.k[pars[pr]] == ast.N_FIELD and st.a[pars[pr]] == pr: continue
     let name = nm(st, x)
     if name == "_": continue
+    if name in ce.locals and inside(st, x, body): continue
     var pidx = -1
     for i in 0..pnames.len:
       if pnames[i] == name: pidx = i
@@ -964,7 +1004,8 @@ fn analyze_callee(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o: Int, var kw: {
   for x in vet.preorder(st, [body]):
     if st.k[x] == ast.N_FUNCLIT: return ce
   # result conversions
-  if results.len == 1 and rtypes.len > 1:
+  if ce.kind != 1: ce.valid_stmt = false
+  elif results.len == 1 and rtypes.len > 1:
     var ic = false
     let rt = ce_type(&g, fs, ce, sp, results[0], &ic)
     if rt <= 0 or g.tk[rt] != tc.TY_TUPLE: return ce
@@ -998,8 +1039,10 @@ fn analyze_callee(var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o: Int, var kw: {
       elif tk(st, st.a[r]) == ast.N_IDENT and co < 0 and nm(st, st.a[r]) in ["bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any"]: ce.valid_stmt = false
       else: ce.valid_stmt = true
     elif tk(st, r) == ast.N_UNARY and st.f[r] == T_ARROW: ce.valid_stmt = true
-  # the effects (calleefx over "return exprs")
+  # the effects (calleefx)
   for r in results: fx_expr(&g, fs, &ce, sp, r)
+  for x in stmts:
+    if ce.kind == 2 and not fx_stmt(&g, fs, &ce, sp, x): break
   ce.ok = 1
   return ce
 
@@ -1025,6 +1068,61 @@ fn fx_unknown(var ce: Ce):
   for i in 0..ce.pnames.len:
     if ce.prefs[i].len > 0: fx_add(&ce, i)
 
+fn fx_stmt(var g: tc.Prog, fs: Fs, var ce: Ce, sp: pkg.Pkg, n: Int) -> Bool:
+  if n < 0: return true
+  let t = sp.t
+  let k = t.k[n]
+  if k == ast.N_DECLSTMT:
+    for spc in its(t, t.a[t.a[n]]):
+      if t.k[spc] == ast.N_VALUESPEC and t.c[spc] >= 0:
+        for v in its(t, t.c[spc]): fx_expr(&g, fs, &ce, sp, v)
+  elif k == ast.N_LABELED: return fx_stmt(&g, fs, &ce, sp, t.b[n])
+  elif k == ast.N_EXPRSTMT: fx_expr(&g, fs, &ce, sp, t.a[n])
+  elif k == ast.N_SEND:
+    fx_expr(&g, fs, &ce, sp, t.a[n])
+    fx_expr(&g, fs, &ce, sp, t.b[n])
+    fx_unknown(&ce)
+  elif k == ast.N_INCDEC:
+    fx_expr(&g, fs, &ce, sp, t.a[n])
+    fx_unknown(&ce)
+  elif k == ast.N_ASSIGN:
+    for l in its(t, t.a[n]): fx_expr(&g, fs, &ce, sp, l)
+    for r in its(t, t.b[n]): fx_expr(&g, fs, &ce, sp, r)
+    for l in its(t, t.a[n]):
+      if tk(t, l) == ast.N_IDENT and nm(t, l) == "_": continue
+      if t.f[n] == T_DEFINE and tk(t, l) == ast.N_IDENT: continue
+      fx_unknown(&ce)
+      break
+  elif k == ast.N_GO or k == ast.N_DEFER:
+    let c = t.a[n]
+    fx_expr(&g, fs, &ce, sp, t.a[c])
+    for a in its(t, t.b[c]): fx_expr(&g, fs, &ce, sp, a)
+    fx_unknown(&ce)
+  elif k == ast.N_RETURN:
+    for r in its(t, t.a[n]): fx_expr(&g, fs, &ce, sp, r)
+    return false
+  elif k == ast.N_BLOCK:
+    for x in its(t, t.a[n]):
+      if not fx_stmt(&g, fs, &ce, sp, x): return false
+  elif k == ast.N_BRANCH: fx_unknown(&ce)
+  elif k == ast.N_IF or k == ast.N_SWITCH:
+    fx_stmt(&g, fs, &ce, sp, t.a[n])
+    if t.b[n] >= 0: fx_expr(&g, fs, &ce, sp, t.b[n])
+    fx_unknown(&ce)
+  elif k == ast.N_TYPESWITCH:
+    fx_stmt(&g, fs, &ce, sp, t.a[n])
+    fx_stmt(&g, fs, &ce, sp, t.b[n])
+    fx_unknown(&ce)
+  elif k == ast.N_SELECT: fx_unknown(&ce)
+  elif k == ast.N_FOR:
+    fx_stmt(&g, fs, &ce, sp, t.a[n])
+    if t.b[n] >= 0: fx_expr(&g, fs, &ce, sp, t.b[n])
+    fx_unknown(&ce)
+  elif k == ast.N_RANGE:
+    fx_expr(&g, fs, &ce, sp, t.c[n])
+    fx_unknown(&ce)
+  return true
+
 fn fx_expr(var g: tc.Prog, fs: Fs, var ce: Ce, sp: pkg.Pkg, n: Int):
   let t = sp.t
   let k = tk(t, n)
@@ -1049,10 +1147,15 @@ fn fx_expr(var g: tc.Prog, fs: Fs, var ce: Ce, sp: pkg.Pkg, n: Int):
       if o >= 0 and g.ok[o] == tc.O_VAR: fx_add(&ce, -1)
     else:
       fx_expr(&g, fs, &ce, sp, x)
+      # (a field or method reached through a pointer)
+      let xu = under_of(&g, fs, ce, sp, x)
+      if xu > 0 and g.tk[xu] == tc.TY_PTR: fx_add(&ce, -1)
   elif k == ast.N_INDEX:
     fx_expr(&g, fs, &ce, sp, t.a[n])
     for x in its(t, t.b[n]): fx_expr(&g, fs, &ce, sp, x)
-    fx_add(&ce, -1)
+    # (an indirect read: of a slice's or an array pointer's element)
+    let xu = under_of(&g, fs, ce, sp, t.a[n])
+    if xu <= 0 or g.tk[xu] == tc.TY_SLICE or g.tk[xu] == tc.TY_PTR: fx_add(&ce, -1)
   elif k == ast.N_SLICE:
     fx_expr(&g, fs, &ce, sp, t.a[n])
     fx_expr(&g, fs, &ce, sp, t.b[n])
@@ -1432,7 +1535,11 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
   var subst: [Bool] = []
   for i in 0..ce.pnames.len:
     var ok = true
-    if ce.pescapes[i]: ok = false
+    # (an argument naming something a local of the callee's body shadows)
+    var shadowed = false
+    for fv in args[i].free:
+      if fv in ce.locals and ce.prefs[i].len > 0: shadowed = true
+    if ce.pescapes[i] or shadowed: ok = false
     elif ce.prefs[i].len > 1 and not args[i].dup: ok = false
     elif ce.prefs[i].len == 0:
       if args[i].effects: ok = false
@@ -1495,12 +1602,36 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
   var all_subst = true
   for s in subst:
     if not s: all_subst = false
-  # (a binding declaration or a literalization: not reported)
-  if not all_subst: return
+  # (a call of a function with an empty body: the call statement goes, its arguments that had to stay
+  # are assigned to _)
+  if ce.kind == 3:
+    var sp0 = par(cx, call)
+    while sp0 > 0 and g.pk[pi].t.k[sp0] == ast.N_PAREN: sp0 = par(cx, sp0)
+    if not (sp0 > 0 and g.pk[pi].t.k[sp0] == ast.N_EXPRSTMT): return
+    var rest: [Str] = []
+    for i in 0..args.len:
+      if not subst[i]: rest.push(fmt_expr(args[i].pre + src_of(p, g, pi, args[i].n)))
+    var t3 = ""
+    if rest.len > 0:
+      var bl: [Str] = []
+      for _ in rest: bl.push("_")
+      t3 = ", ".join(bl) + " = " + ", ".join(rest)
+    var ps3: [Int] = []
+    var es3: [Int] = []
+    var tx3: [Str] = []
+    ps3.push(g.pk[pi].t.pos[sp0])
+    es3.push(g.pk[pi].t.end[sp0])
+    tx3.push(t3)
+    add_issue(&cx, g, call, g.pk[pi].t.pos[call], "Call of " + ce.name + " should be inlined", edits_json("Inline call of " + ce.name, ps3, es3, tx3))
+    return
+  # (a binding declaration or a literalization: not reported, except a binding declaration before a
+  # function's statements, which the analyzer doesn't flag as one)
+  if not all_subst and ce.kind != 2: return
   # the callee's result expressions with the substitutions made
   var repl: {Int: Str} = {}
   for x, s in renames: repl[x] = s + ""
   for i in 0..ce.pnames.len:
+    if not subst[i]: continue
     for r in ce.prefs[i]:
       var text = src_of(p, g, pi, args[i].n)
       var a = args[i].n
@@ -1519,6 +1650,8 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
       repl[r] = text
   var rtexts: [Str] = []
   for r in ce.results: rtexts.push(fmt_expr(subst_text(ce, sp, r, repl)))
+  var stexts: [Str] = []
+  for x in ce.stmts: stexts.push(subst_text(ce, sp, x, repl))
   # the strategies for a body "return exprs"
   var parent = par(cx, call)
   while parent > 0 and g.pk[pi].t.k[parent] == ast.N_PAREN: parent = par(cx, parent)
@@ -1530,7 +1663,74 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
   for b in ce.nontrivial:
     if b: any_nontrivial = true
   var done = false
-  if parent > 0 and g.pk[pi].t.k[parent] == ast.N_EXPRSTMT:
+  if ce.kind == 2:
+    # (reduce stmt-context call to { stmts }: a call statement in a block, a case or a select case)
+    if not (parent > 0 and g.pk[pi].t.k[parent] == ast.N_EXPRSTMT): return
+    let pk2 = tk(g.pk[pi].t, gp)
+    if not (pk2 == ast.N_BLOCK or pk2 == ast.N_CASE or pk2 == ast.N_COMM or pk2 == ast.N_LABELED): return
+    # (the parameters left: var declarations of their arguments, field by field)
+    var bnames: [Str] = []
+    if not all_subst:
+      if ce.has_recv and not subst[0]: return
+      var specs: [Str] = []
+      var spec_names: {Str: Bool} = {}
+      let ftn = st.c[ce.decl]
+      var pi0 = 1 if ce.has_recv else 0
+      for f in its(st, st.b[ftn]):
+        let ns = its(st, st.a[f])
+        let cnt = ns.len if ns.len > 0 else 1
+        var names: [Str] = []
+        var vals: [Str] = []
+        var free: [Str] = []
+        for j in 0..cnt:
+          let ix = pi0 + j
+          if subst[ix]: continue
+          names.push(ce.pnames[ix] + "")
+          vals.push(fmt_expr(args[ix].pre + src_of(p, g, pi, args[ix].n)))
+          for fv in args[ix].free: free.push(fv + "")
+        pi0 += cnt
+        if names.len == 0: continue
+        if ns.len == 0: return
+        for fv in free:
+          if fv in spec_names: return
+        for nmx in names:
+          if nmx != "_":
+            spec_names[nmx] = true
+            bnames.push(nmx + "")
+        specs.push(", ".join(names) + " " + fmt_expr(subst_text(ce, sp, st.b[f], repl)) + " = " + ", ".join(vals))
+      var head = ""
+      if specs.len == 1: head = "var " + specs[0]
+      elif specs.len > 1: head = "var (\n" + "\n".join(specs) + "\n)"
+      if head != "":
+        var st2: [Str] = [head]
+        for x in stexts: st2.push(x + "")
+        stexts = st2
+    let body = fmt_stmts("\n".join(stexts))
+    var elide = false
+    if pk2 != ast.N_LABELED:
+      var cn = declares(g.pk[pi].t, its(g.pk[pi].t, g.pk[pi].t.a[gp] if pk2 == ast.N_BLOCK else g.pk[pi].t.b[gp]))
+      let fd = par(cx, gp)
+      if pk2 == ast.N_BLOCK and fd > 0 and (g.pk[pi].t.k[fd] == ast.N_FUNCDECL or g.pk[pi].t.k[fd] == ast.N_FUNCLIT):
+        let ftn = g.pk[pi].t.c[fd] if g.pk[pi].t.k[fd] == ast.N_FUNCDECL else g.pk[pi].t.a[fd]
+        var lists: [Int] = [g.pk[pi].t.b[ftn], g.pk[pi].t.c[ftn]]
+        if g.pk[pi].t.k[fd] == ast.N_FUNCDECL: lists.push(g.pk[pi].t.a[fd])
+        for l in lists:
+          for f in its(g.pk[pi].t, l):
+            for nmn in its(g.pk[pi].t, g.pk[pi].t.a[f]): cn[nm(g.pk[pi].t, nmn)] = true
+      var dn = declares(st, ce.stmts)
+      for bn in bnames: dn[bn] = true
+      var clash = false
+      for k, _ in dn:
+        if k in cn: clash = true
+      elide = not clash and not caller_has_labels(g, cx, call)
+    old = parent
+    done = true
+    if elide: newt = body
+    else:
+      var ind: [Str] = []
+      for line in body.split("\n"): ind.push("\t" + line)
+      newt = "{{\n" + "\n".join(ind) + "\n}}"
+  if not done and parent > 0 and g.pk[pi].t.k[parent] == ast.N_EXPRSTMT:
     done = true
     if ce.valid_stmt:
       old = call
@@ -1540,7 +1740,7 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
       var lhs: [Str] = []
       for _ in 0..nres: lhs.push("_")
       newt = ", ".join(lhs) + " = " + ", ".join(rtexts)
-  elif parent > 0 and g.pk[pi].t.k[parent] == ast.N_ASSIGN and gp > 0 and g.pk[pi].t.k[gp] == ast.N_BLOCK and in_rhs(g.pk[pi].t, parent, call):
+  elif not done and parent > 0 and g.pk[pi].t.k[parent] == ast.N_ASSIGN and gp > 0 and g.pk[pi].t.k[gp] == ast.N_BLOCK and in_rhs(g.pk[pi].t, parent, call):
     # assignStmts
     let tok = assign_tok(g.pk[pi].t, parent)
     var lhs: [Str] = []
@@ -1744,6 +1944,57 @@ fn file_version(g: tc.Prog, p: pkg.Pkg, cx: Cx, fi: Int) -> Str:
     if m < 21: m = 21
     return "go1.{m}"
   return cx.gover + ""
+
+# go/printer's form of statements (gofmt's, in a function body, then taken out of it), without the
+# blank lines a node printed with no positions doesn't have
+fn fmt_stmts(text: Str) -> Str:
+  var err = ""
+  let out = gofmt.format("package p\n\nfunc _() {{\n" + text + "\n}}\n", false, [], &err)
+  if err != "": return text
+  let lines = out.split("\n")
+  var res: [Str] = []
+  var inside = false
+  for line in lines:
+    if line == "func _() {{":
+      inside = true
+      continue
+    if inside and line == "}}": break
+    if not inside: continue
+    if line.strip(" \t") == "": continue
+    if line.startswith("\t"): res.push(line[1..line.len])
+    else: res.push(line + "")
+  return "\n".join(res)
+
+# inline.go's declares: the names statements declare at their own level
+fn declares(t: ast.Ast, stmts: [Int]) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  for x in stmts:
+    if tk(t, x) == ast.N_DECLSTMT:
+      for spc in its(t, t.a[t.a[x]]):
+        if t.k[spc] == ast.N_VALUESPEC:
+          for l in its(t, t.a[spc]): out[nm(t, l)] = true
+        elif t.k[spc] == ast.N_TYPESPEC: out[nm(t, t.a[spc])] = true
+    elif tk(t, x) == ast.N_ASSIGN and t.f[x] == T_DEFINE:
+      for l in its(t, t.a[x]):
+        if tk(t, l) == ast.N_IDENT: out[nm(t, l)] = true
+  if "_" in out: out.remove("_")
+  return out
+
+# whether the innermost function around the call has a labeled statement (not in a nested literal)
+fn caller_has_labels(g: tc.Prog, cx: Cx, call: Int) -> Bool:
+  let t = g.pk[cx.pi].t
+  var f = par(cx, call)
+  while f > 0 and t.k[f] != ast.N_FUNCDECL and t.k[f] != ast.N_FUNCLIT: f = par(cx, f)
+  if f <= 0: return false
+  let body = t.d[f] if t.k[f] == ast.N_FUNCDECL else t.b[f]
+  var stack: [Int] = [body]
+  while stack.len > 0:
+    let x = stack.pop()
+    if x < 0: continue
+    if t.k[x] == ast.N_LABELED: return true
+    if t.k[x] == ast.N_FUNCLIT: continue
+    for ci in 0..resolve.nkids(t, x): stack.push(resolve.kid(t, x, ci))
+  return false
 
 fn assign_tok(t: ast.Ast, a: Int) -> Str:
   return scan.tok_str(t.f[a])
@@ -1996,15 +2247,32 @@ fn subst_text(ce: Ce, sp: pkg.Pkg, n: Int, repl: {Int: Str}) -> Str:
   let src = sp.srcs[0]
   let a = st.pos[n]
   let b = st.end[n]
-  var marks: [Int] = []
+  # (the replacements, and the comments, which go/printer doesn't print for a node on its own)
+  var ms: [Int] = []
+  var me: [Int] = []
+  var mt: [Str] = []
   for x, s in repl:
-    if st.pos[x] >= a and st.end[x] <= b: marks.push(x)
-  marks.sort(by: fn(x, y) => st.pos[x] < st.pos[y])
+    if st.pos[x] >= a and st.end[x] <= b:
+      ms.push(st.pos[x])
+      me.push(st.end[x])
+      mt.push(s + "")
+  let cm = sp.comments[0]
+  var ci = 0
+  while ci + 2 < cm.len:
+    if cm[ci] >= a and cm[ci + 1] <= b:
+      ms.push(cm[ci])
+      me.push(cm[ci + 1])
+      mt.push("")
+    ci += 3
+  var order: [Int] = []
+  for i in 0..ms.len: order.push(i)
+  order.sort(by: fn(x, y) => ms[x] < ms[y])
   var out = ""
   var at = a
-  for x in marks:
-    out += src[at..st.pos[x]] + repl[x]
-    at = st.end[x]
+  for i in order:
+    if ms[i] < at: continue
+    out += src[at..ms[i]] + mt[i]
+    at = me[i]
   out += src[at..b]
   return out
 
