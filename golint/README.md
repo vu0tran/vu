@@ -215,6 +215,48 @@ same on those two, `tools/synth`, `tools/fmtcases`, `tools/impcases` (the defaul
 gofmt+goimports and `default: all` configs, text and JSON: 60 runs) and a go 1.21 module stdversion
 reports on.
 
+## gocritic (2026-12-11)
+
+gocritic as golangci-lint 2.14.0 runs it (go-critic v0.15.0): `gocritic.vu` (the checker list with
+tags, golangci-lint's choice of checkers from `enabled-checks`, `disabled-checks`, `enabled-tags`,
+`disabled-tags`, `enable-all`, `disable-all` with its warnings and invalid-settings errors, the
+per-checker `settings` with their run-time errors, one issue per warning as "name: text") and
+`gc_*.vu` (the checkers). 106 of the 108 checkers: all 34 that golangci-lint enables by default and
+72 of the others, including the 41 embedded ruleguard rule groups (matched by hand, reports sorted
+by message as ruleguard sorts them, `Suggest` edits as fixes). ruleguard itself runs without a rules
+file (it does nothing then, as in go-critic). Not yet: badRegexp and regexpSimplify.
+
+Checked against golangci-lint 2.14.0 (`CI=true`, `--enable-only gocritic`, text, JSON issues,
+stderr and exit status):
+
+- go-critic's own testdata (its checker folders as one module), each checker alone: 105 of 105
+  identical; with the default checkers 432 issues, `enable-all` (but the two regexp checkers) 1,143.
+- A copy of x/tools v0.24.0 (126 packages) and of 46 standard library packages: identical with the
+  default checkers (74, 46 issues), five configs enabling the others in groups, and `enable-all`
+  (432, 242). With `uniq-by-line: false` the standard library copy is identical (284) and the
+  others differ only in the order of two issues at one position from two checkers (golangci-lint's
+  final sort isn't stable, see Output).
+- 34 settings configs (tags, names in any case, unknown names, conflicting options, params of
+  enabled and disabled checkers, unknown params): identical but the three that enable badRegexp,
+  regexpSimplify or a ruleguard rules file, which vgolint names as skipped. Six files of
+  hand-written cases, 206 issues: identical.
+- `--fix` (`tools/fixcases/gocritic`): the same files, output and warnings as golangci-lint,
+  including a checker's own overlapping edits (the file skipped, with upstream's warning naming the
+  same two edits).
+
+Speed, instructions retired (median of 5, `--no-cache`, `VGOLINT_DEP_CACHE=0`, M1), golangci-lint
+with an empty cache:
+
+| | x/tools copy | std copy |
+|---|---:|---:|
+| vgolint, standard linters | 2.93 G | 2.96 G |
+| vgolint, standard + gocritic | 3.41 G | 3.56 G |
+| golangci-lint, standard + gocritic | 62.6 G | 57.1 G |
+| vgolint, gocritic only (default checkers) | 1.80 G | 1.70 G |
+| golangci-lint, the same | 14.6 G | 14.6 G |
+| vgolint, gocritic `enable-all` | 2.53 G | 2.68 G |
+| golangci-lint, the same | 24.5 G | 24.9 G |
+
 ## goimports, ST1000 and ST1003, a whole monorepo (2026-11-24)
 
 goimports (`goimports.vu`), on the printer: x/tools' own import sorting (not go/ast's: grouping by
@@ -486,7 +528,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | revive | 115 | its 23 default rules with their arguments (golangci-lint 2.14.0's revive v1.17.0); not the other 82 |
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
 | bodyclose | 94 | not yet |
-| gocritic | 90 | not yet |
+| gocritic | 90 | 106 of go-critic v0.15.0's 108 checkers (the 34 default ones and 72 more), settings (checks, tags, enable-all/disable-all, per-checker params, golangci-lint's warnings and errors), `//nolint:gocritic`, `--fix`; not badRegexp, regexpSimplify, or ruleguard with a rules file |
 | gosec | 86 | not yet |
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
@@ -583,7 +625,9 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules; gocritic, gosec, bodyclose, unparam and the rest of the long tail.
+- revive's 82 non-default rules; gosec, bodyclose, unparam and the rest of the long tail.
+- gocritic's badRegexp and regexpSimplify (they need quasilyte/regex's parser), and ruleguard with a
+  rules file (the ruleguard engine); enabling them gives the skipped-linter warning.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
