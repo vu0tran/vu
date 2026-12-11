@@ -18,11 +18,13 @@ import format
 import resolve
 import revive_core
 import revive_a
+import revive_c
+import vet
 from scan import T_DEFINE, T_ASSIGN, T_STRING, K_BREAK
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return ["confusing-results", "get-return", "duplicated-imports", "redundant-import-alias", "imports-blocklist", "use-any", "bare-return", "flag-parameter", "unexported-naming", "import-alias-naming", "import-shadowing", "enforce-map-style", "enforce-slice-style", "confusing-naming", "enforce-repeated-arg-type-style", "enforce-switch-style"]
+  return ["confusing-results", "get-return", "duplicated-imports", "redundant-import-alias", "imports-blocklist", "use-any", "bare-return", "flag-parameter", "unexported-naming", "import-alias-naming", "import-shadowing", "enforce-map-style", "enforce-slice-style", "confusing-naming", "enforce-repeated-arg-type-style", "enforce-switch-style", "epoch-naming"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
   var e = ""
@@ -53,7 +55,15 @@ fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
   return e
 
 fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
-  let _ = fs
+  if name == "epoch-naming":
+    if not rv_clean(g, fs, x.pi, p) and tc_first(x, p): return
+    var pairs: [Int] = []
+    en_walk(g.pk[x.pi].t, &pairs, g.pk[x.pi].roots[x.fi])
+    var i = 0
+    while i < pairs.len:
+      en_check(&g, fs, &x, pairs[i], pairs[i + 1])
+      i += 2
+    return
   let t = g.pk[x.pi].t
   let root = g.pk[x.pi].roots[x.fi]
   let an = x.args.get(name, -1)
@@ -721,3 +731,105 @@ fn all_jump(t: ast.Ast, cases: [Int]) -> Bool:
     if nk(t, ls) == ast.N_BRANCH and t.f[ls] == K_BREAK: continue
     return false
   return true
+
+# ---- epoch-naming
+
+# Whether revive's type check of the package succeeds (its error stops epoch-naming): every import
+# of a file revive keeps (not generated) is one its importer finds (revive_c.bad_pkg: the standard
+# library with GOROOT set; never cgo's "C"), and nothing in those files refers to what only a
+# generated file declares.
+fn rv_clean(g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg) -> Bool:
+  let t = g.pk[pi].t
+  var any_gen = false
+  for fi in 0..p.roots.len:
+    if p.hgen[fi]:
+      any_gen = true
+      continue
+    for imp in ast.items(t, t.b[p.roots[fi]]):
+      if t.b[imp] <= 0: return false
+      let path = trim_quotes(lit_value(t, t.b[imp]))
+      if path == "unsafe": continue
+      let q = g.bypath.get(path, -1)
+      if q < 0 or revive_c.bad_pkg(g, pi, q): return false
+  if not any_gen: return true
+  for fi in 0..p.roots.len:
+    if p.hgen[fi]: continue
+    for n in revive_c.file_nodes(g, pi, fi):
+      let k = t.k[n]
+      if k == ast.N_IDENT and n < g.pk[pi].use.len:
+        let o = g.pk[pi].use[n]
+        if o >= 0 and g.onode[o] != n and revive_c.gen_obj(g, pi, o): return false
+      elif k == ast.N_SELECTOR and revive_c.gen_obj(g, pi, g.pk[pi].sobj.get(n, -1)): return false
+  let _ = fs
+  return true
+
+# Whether file x.fi is the one whose epoch-naming gets revive's type check error. Package.TypeCheck
+# returns the error only to its first caller: the first file (of those linted concurrently) to run a
+# rule that type-checks. With another such rule on, that one most likely comes first (rules run in map
+# order) and epoch-naming never sees the error; alone, it's one file of the package, whichever
+# goroutine runs first: here the last one (what golangci-lint 2.14.0 mostly did on two-file packages).
+fn tc_first(x: revive_core.Ctx, p: pkg.Pkg) -> Bool:
+  for r in ["context-keys-type", "errorf", "modifies-value-receiver", "inefficient-map-lookup", "var-declaration", "time-naming", "unhandled-error", "range-val-address", "unexported-return", "string-of-int", "time-equal"]:
+    if r in x.args: return false
+  var last = -1
+  for fi in 0..p.roots.len:
+    if not p.hgen[fi]: last = fi
+  return x.fi == last
+
+fn en_walk(t: ast.Ast, var pairs: [Int], n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_VALUESPEC:
+    let ids = ast.items(t, t.a[n])
+    let vals = ast.items(t, t.c[n])
+    for i in 0..ids.len:
+      if i >= vals.len: break
+      pairs.push(ids[i])
+      pairs.push(vals[i])
+  elif k == ast.N_ASSIGN and (t.f[n] == T_DEFINE or t.f[n] == T_ASSIGN):
+    let ls = ast.items(t, t.a[n])
+    let rs = ast.items(t, t.b[n])
+    for i in 0..ls.len:
+      if i >= rs.len: break
+      if nk(t, ls[i]) != ast.N_IDENT or nm(t, ls[i]) == "_": continue
+      pairs.push(ls[i])
+      pairs.push(rs[i])
+  for i in 0..resolve.nkids(t, n): en_walk(t, &pairs, resolve.kid(t, n, i))
+
+fn en_check(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, id: Int, v: Int):
+  let pi = x.pi
+  if nk(g.pk[pi].t, v) != ast.N_CALL: return
+  let sel = g.pk[pi].t.a[v]
+  if nk(g.pk[pi].t, sel) != ast.N_SELECTOR: return
+  if revive_c.tainted(&g, fs, pi, g.pk[pi].t.a[sel]): return
+  let t = g.pk[pi].t
+  let ty = vet.ty(g, pi, t.a[sel])
+  if ty <= 0 or g.tk[ty] != tc.TY_NAMED: return
+  let o = g.ta[ty]
+  let q = g.opkg[o]
+  if q < 0 or g.pk[q].path != "time" or g.oname[o] != "Time": return
+  if revive_a.alias_type_expr(g, pi, rx_type_expr(g, pi, t.a[sel])): return
+  let m = nm(t, t.b[sel])
+  var suf: [Str] = []
+  if m == "Unix": suf = ["Sec", "Second", "Seconds"]
+  elif m == "UnixMilli": suf = ["Milli", "Ms"]
+  elif m == "UnixMicro": suf = ["Micro", "Microsecond", "Microseconds", "Us"]
+  elif m == "UnixNano": suf = ["Nano", "Ns"]
+  else: return
+  let name = nm(t, id)
+  let low = name.lower()
+  for sx in suf:
+    if low.endswith(sx.lower()): return
+  add_node(t, &x, "epoch-naming", "var " + name + " should have one of these suffixes: " + ", ".join(suf), 0.9, id)
+
+# The type expression a variable identifier was declared with (-1: none we can tell), to see an alias
+fn rx_type_expr(g: tc.Prog, pi: Int, e: Int) -> Int:
+  let t = g.pk[pi].t
+  if nk(t, e) != ast.N_IDENT or e >= g.pk[pi].use.len: return -1
+  let o = g.pk[pi].use[e]
+  if o < 0 or g.ok[o] != tc.O_VAR: return -1
+  let d = g.odecl[o]
+  if d <= 0 or g.opkg[o] != pi: return -1
+  let dk = nk(t, d)
+  if dk == ast.N_FIELD or dk == ast.N_VALUESPEC: return t.b[d]
+  return -1
