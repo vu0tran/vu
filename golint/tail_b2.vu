@@ -11,6 +11,8 @@ import rx
 import re
 import proc
 import tail_core
+import scan
+from tail_core import L
 
 # One directive line: its verb (the block's, inside a block), its tokens (without the verb at the
 # top level), where it starts, and the comments modfile gives it (Before, then Suffix; "" for a
@@ -897,3 +899,99 @@ fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
 
 fn esc_log(s: Str) -> Str:
   return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+# ---- decorder (gitlab.com/bosi/decorder v0.4.2)
+
+fn dec_tok(t: ast.Ast, d: Int) -> Str:
+  let f = t.f[d]
+  if f == scan.K_TYPE: return "type"
+  if f == scan.K_CONST: return "const"
+  if f == scan.K_VAR: return "var"
+  if f == scan.K_IMPORT: return "import"
+  return ""
+
+# isToLate: the later kind already seen, "" when none
+fn dec_too_late(order: [Str], counts: {Str: Int}, tok: Str) -> Str:
+  for i in 0..order.len:
+    if order[i] == tok:
+      for j in i + 1..order.len:
+        if counts.get(order[j], 0) > 0: return order[j] + ""
+      return ""
+  return ""
+
+fn dec_name(t: ast.Ast, d: Int) -> Str:
+  for s in ast.items(t, t.a[d]):
+    if t.k[s] == ast.N_VALUESPEC and t.a[s] > 0 and ast.count(t, t.a[s]) > 0: return t.names[t.s[ast.item(t, t.a[s], 0)]] + ""
+  return ""
+
+fn decorder(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "decorder"
+  let t = g.pk[pi].t
+  var order_s = "type,const,var,func"
+  if tail_core.sis(c, LN, "dec-order"): order_s = ",".join(tail_core.sstrs(c, LN, "dec-order"))
+  var order: [Str] = []
+  for x in order_s.split(","): order.push(x.strip())
+  let iuv = tail_core.sbool(c, LN, "ignore-underscore-vars", false)
+  let no_num = tail_core.sbool(c, LN, "disable-dec-num-check", true)
+  var num_off: {Str: Bool} = {}
+  num_off["type"] = tail_core.sbool(c, LN, "disable-type-dec-num-check", false)
+  num_off["const"] = tail_core.sbool(c, LN, "disable-const-dec-num-check", false)
+  num_off["var"] = tail_core.sbool(c, LN, "disable-var-dec-num-check", false)
+  let no_order = tail_core.sbool(c, LN, "disable-dec-order-check", true)
+  let no_init = tail_core.sbool(c, LN, "disable-init-func-first-check", true)
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let nodes = dec_preorder(t, g.pk[pi].roots[fi])
+    if not (no_num and no_order):
+      var counts: {Str: Int} = {}
+      var fstart: [Int] = []
+      var fend: [Int] = []
+      for n in nodes:
+        let k = t.k[n]
+        if k == ast.N_FUNCDECL:
+          fstart.push(t.pos[n])
+          fend.push(t.end[n])
+          counts["func"] = counts.get("func", 0) + 1
+          if not no_order:
+            let late = dec_too_late(order, counts, "func")
+            if late != "": tail_core.report(g, &l, n, t.pos[n], LN, "func must not be placed after " + late + " (desired order: " + order_s + ")")
+          continue
+        if k != ast.N_GENDECL: continue
+        var inside = false
+        for i in 0..fstart.len:
+          if fstart[i] < t.pos[n] and fend[i] > t.pos[n]: inside = true
+        if inside: continue
+        let tok = dec_tok(t, n)
+        if tok == "type" or tok == "const" or tok == "var":
+          if not (iuv and dec_name(t, n) == "_"):
+            counts[tok] = counts.get(tok, 0) + 1
+            if not no_num and not num_off[tok] and counts[tok] > 1: tail_core.report(g, &l, n, t.pos[n], LN, "multiple \"" + tok + "\" declarations are not allowed; use parentheses instead")
+        if not no_order:
+          let late = dec_too_late(order, counts, tok)
+          if late != "": tail_core.report(g, &l, n, t.pos[n], LN, tok + " must not be placed after " + late + " (desired order: " + order_s + ")")
+    if not no_init:
+      var non_init = false
+      for n in nodes:
+        if t.k[n] != ast.N_FUNCDECL: continue
+        if t.a[n] <= 0 and tail_core.nm(t, t.b[n]) == "init":
+          if non_init: tail_core.report(g, &l, n, t.pos[n], LN, "init func must be the first function in file")
+        else: non_init = true
+
+# The file's declarations, function literals' included, in ast.Inspect's order
+fn dec_preorder(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  var st = [root]
+  while st.len > 0:
+    let n = st.pop()
+    let k = t.k[n]
+    if k == ast.N_FUNCDECL or k == ast.N_GENDECL: out.push(n)
+    if k == ast.N_LIST:
+      var i = t.b[n] - 1
+      while i >= 0:
+        st.push(t.L[t.a[n] + i])
+        i -= 1
+      continue
+    for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+      if x > 0: st.push(x)
+  return out
