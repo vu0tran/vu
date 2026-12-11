@@ -34,6 +34,7 @@ import sc_g5
 import sc_g7
 import vet_g6
 import tail2
+import t2
 import vet_ns
 import gossa
 import unparam
@@ -1693,6 +1694,11 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
       exit(3)
     gskip = gocritic.skipped(c)
+  let terr = tail2.config_err(c)
+  if terr != "":
+    eprint("level=warning msg=" + t2.go_quote("[runner] Can't run linter goanalysis_metalinter: " + terr))
+    eprint("level=error msg=" + t2.go_quote("Running error: can't run linter goanalysis_metalinter\n" + terr))
+    exit(3)
   var sskip: [Str] = []
   if cfg.is_enabled(c, "gosec"): sskip = gosec.missing(c)
   if strict and skipped.len + vskip.len + rskip.len + gskip.len + sskip.len > 0:

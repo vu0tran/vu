@@ -22,11 +22,12 @@ import t2_nilnesserr
 import t2_zerolog
 import t2_spancheck
 import t2_usestdlibvars
+import t2_nilnil
 import t2
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "prealloc", "wrapcheck", "wastedassign", "spancheck", "usestdlibvars"]
+  return ["nonamedreturns", "prealloc", "wrapcheck", "wastedassign", "spancheck", "usestdlibvars", "nilnil"]
 
 # The linters that read the package's SSA (main.vu builds it once for all of them).
 fn ssa_names() -> [Str]:
@@ -47,6 +48,17 @@ fn run_ssa(var g: tc.Prog, fs: Fs, var s: gossa.S, p: pkg.Pkg, c: cfg.Cfg, var i
   if cfg.is_enabled(c, "sqlclosecheck"): t2_sqlclose.run(&g, fs, &s, p, &issues)
   if cfg.is_enabled(c, "rowserrcheck"): t2_rowserr.run(&g, fs, &s, p, t2.sstrs(c, "rowserrcheck", "packages"), &issues)
 
+# A setting an enabled linter's analyzer refuses (golangci-lint's pre-run error), "" for none
+fn config_err(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "nilnil"):
+    var types: {Str: Bool} = {}
+    let e = t2_nilnil.checked(c, &types)
+    if e != "":
+      var q: [Str] = []
+      for v in t2.sstrs(c, "nilnil", "checked-types"): q.push(t2.go_quote(v))
+      return "failed to pre-run nilnil: failed to configure analyzers: failed to configure analyzer nilnil: failed to set analyzer setting \"checked-types\" with value [" + " ".join(q) + "]: " + e
+  return ""
+
 fn wanted(c: cfg.Cfg) -> Bool:
   for n in names():
     if cfg.is_enabled(c, n): return true
@@ -59,3 +71,4 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: v
   if cfg.is_enabled(c, "spancheck"): t2_spancheck.run(&g, fs, pi, p, c, w.nodes, &issues)
   if cfg.is_enabled(c, "wastedassign"): t2_wasted.run(&g, fs, pi, p, gover, w.nodes, &issues)
   if cfg.is_enabled(c, "usestdlibvars"): t2_usestdlibvars.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "nilnil"): t2_nilnil.run(&g, fs, pi, p, c, &issues)
