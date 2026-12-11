@@ -17,6 +17,7 @@ import t2_rowserr
 import t2_sqlclose
 import t2_wasted
 import t2_nilnesserr
+import t2_zerolog
 import t2
 
 # What this file runs (cfg.implemented lists them too).
@@ -25,7 +26,7 @@ fn names() -> [Str]:
 
 # The linters that read the package's SSA (main.vu builds it once for all of them).
 fn ssa_names() -> [Str]:
-  return ["nilerr", "noctx", "tparallel", "rowserrcheck", "sqlclosecheck", "nilnesserr"]
+  return ["nilerr", "noctx", "tparallel", "rowserrcheck", "sqlclosecheck", "nilnesserr", "zerologlint"]
 
 fn ssa_wanted(c: cfg.Cfg) -> Bool:
   for n in ssa_names():
@@ -37,6 +38,7 @@ fn run_ssa(var g: tc.Prog, fs: Fs, var s: gossa.S, p: pkg.Pkg, c: cfg.Cfg, var i
   if cfg.is_enabled(c, "nilerr"): t2_nilerr.run(&g, fs, &s, p, &issues)
   if cfg.is_enabled(c, "noctx"): t2_noctx.run(&g, fs, &s, p, &issues)
   if cfg.is_enabled(c, "tparallel"): t2_tparallel.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "zerologlint"): t2_zerolog.run(&g, fs, &s, p, &issues)
   if cfg.is_enabled(c, "nilnesserr"): t2_nilnesserr.run(&g, fs, &s, p, &issues)
   if cfg.is_enabled(c, "sqlclosecheck"): t2_sqlclose.run(&g, fs, &s, p, &issues)
   if cfg.is_enabled(c, "rowserrcheck"): t2_rowserr.run(&g, fs, &s, p, t2.sstrs(c, "rowserrcheck", "packages"), &issues)
