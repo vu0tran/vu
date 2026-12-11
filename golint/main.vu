@@ -48,6 +48,9 @@ import gci
 import golines
 import fmtcmd
 import metafmt
+import cli
+import clihelp
+import migcmd
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -57,6 +60,8 @@ extern "sys_glue.c":
   fn gl_self_exe(ffi: Ffi) -> Str
   fn gl_lstat_kind(ffi: Ffi, path: Str) -> Int
   fn gl_write_file(ffi: Ffi, path: Str, src: Str) -> Bool
+  fn gl_file_mode(ffi: Ffi, path: Str) -> Int
+  fn gl_write_mode(ffi: Ffi, path: Str, src: Str, mode: Int) -> Str
 
 type Spec:
   dir: Str
@@ -1556,17 +1561,37 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let cmd = argv[1]
   if cmd == "run" and upstream.required(os, "VGOLINT_GOLANGCI_LINT"):
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
-  if cmd == "version" or cmd == "--version":
+  # (cobra's part: the command, its flags, -h, arguments; the hidden *-debug commands are vgolint's)
+  var cp = cli.P("", 2, [], [], [], "")
+  if not cmd.endswith("-debug"): cp = cli.prepare(argv)
+  if cp.path == "":
+    if cli.flag(cp, "version") == "true":
+      print("golangci-lint has version 2.14.0 built with vgolint (Vu) from vu on 2026-11-24")
+      return
+    write(cli.help_text(""))
+    return
+  if cp.path == "version":
+    if cli.flag(cp, "short") == "true":
+      print("2.14.0")
+      return
     print("golangci-lint has version 2.14.0 built with vgolint (Vu) from vu on 2026-11-24")
     return
-  if cmd == "help" or cmd == "--help" or cmd == "-h":
-    if argv.len > 2 and argv[2] == "linters":
-      for l in lintersdb.help_lines(): print(l)
-      return
-    if argv.len > 2 and argv[2] == "formatters":
-      for l in lintersdb.formatter_lines(): print(l)
-      return
-    print_help()
+  if cp.path in ["help", "cache", "config"]:
+    write(cli.help_text(cp.path))
+    return
+  if cp.path == "help linters":
+    for l in lintersdb.help_lines(): print(l)
+    return
+  if cp.path == "help formatters":
+    for l in lintersdb.formatter_lines(): print(l)
+    return
+  if cp.path.startswith("completion "):
+    var script = clihelp.completion(cp.path[11..cp.path.len])
+    if cli.flag(cp, "no-descriptions") == "true": script = script.replace(" __complete ", " __completeNoDesc ")
+    write(script)
+    return
+  if cp.path == "migrate":
+    migcmd.run(cp, fs, os, gl_getcwd(ffi), fn(f: Str) -> Int => gl_file_mode(ffi, f), fn(f: Str, text: Str, mode: Int) -> Str => gl_write_mode(ffi, f, text, mode))
     return
   if cmd == "fmt-debug":
     # (hidden: vgolint fmt-debug [-s] [-r 'pattern -> replacement'] [-d] FILE prints the file as
@@ -1608,7 +1633,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     var cdir = os.env("XDG_CACHE_HOME")
     if cdir.len == 0: cdir = os.env("HOME") + "/.cache"
     cdir += "/vgolint"
-    if argv.len > 2 and argv[2] == "clean":
+    if cp.path == "cache clean":
       # (the imported packages' cache, deps/, first: a folder goes only once it's empty)
       let dnames = fs.list(cdir + "/deps") else []
       for n in dnames: fs.remove(cdir + "/deps/" + n) else 0
@@ -1648,13 +1673,13 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if sub == "path":
       if c.cfg_file.len == 0:
         eprint("level=warning msg=\"No config file detected\"")
-        exit(5)
+        exit(6)
       print(c.cfg_file)
       return
     if sub == "verify":
       if c.cfg_file.len == 0:
         eprint("level=warning msg=\"No config file detected\"")
-        exit(5)
+        exit(6)
       return
     print("Config file information and verification.")
     return

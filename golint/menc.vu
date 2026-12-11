@@ -1,0 +1,982 @@
+# The v2 config `migrate` writes, as go.yaml.in/yaml/v3 v3.0.5 encodes it (an Encoder with
+# SetIndent(2)): `yaml` builds the events yaml.v3's encoder makes of the v2 structs (omitempty, inline
+# fields, Go maps in yaml.v3's key order) and runs them through a port of libyaml's emitter
+# (emitterc.go: the block states, the flow ones for empty collections, scalar analysis and styles).
+# `toml` is pelletier/go-toml v2.4.3's encoder, `json` encoding/json of the YAML read back.
+
+import migrate
+import migdata
+
+const EV_SCALAR = 1
+const EV_SEQ = 2
+const EV_SEQ_END = 3
+const EV_MAP = 4
+const EV_MAP_END = 5
+const EV_DOC_END = 6
+
+const ST_PLAIN = 1
+const ST_SINGLE = 2
+const ST_DOUBLE = 3
+const ST_LITERAL = 4
+
+const S_DOC_CONTENT = 1
+const S_DOC_END = 2
+const S_FLOW_SEQ_FIRST = 3
+const S_FLOW_MAP_FIRST = 4
+const S_BSEQ_FIRST = 5
+const S_BSEQ_ITEM = 6
+const S_BMAP_FIRST = 7
+const S_BMAP_KEY = 8
+const S_BMAP_SIMPLE_VALUE = 9
+const S_BMAP_VALUE = 10
+const S_END = 11
+
+type E:
+  typ: [Int]
+  val: [Str]
+  style: [Int]
+  head: Int
+  out: [Byte]
+  column: Int
+  indent: Int
+  indents: [Int]
+  state: Int
+  states: [Int]
+  whitespace: Bool
+  indention: Bool
+  open_ended: Bool
+  flow_level: Int
+  root_ctx: Bool
+  seq_ctx: Bool
+  map_ctx: Bool
+  key_ctx: Bool
+  # the scalar's analysis
+  multiline: Bool
+  flow_plain: Bool
+  block_plain: Bool
+  single_ok: Bool
+  block_ok: Bool
+  sstyle: Int
+
+fn new_e() -> E:
+  return E([], [], [], 0, [], 0, -1, [], S_DOC_CONTENT, [], true, true, false, 0, false, false, false, false, false, false, false, false, false, 0)
+
+fn ev(var e: E, typ: Int, val: Str, style: Int):
+  e.typ.push(typ)
+  e.val.push(val)
+  e.style.push(style)
+
+# ---- what yaml.v3's encoder makes of the values
+
+fn v2_def(name: Str) -> [Str]:
+  for l in migdata.v2_types():
+    if l.startswith(name + "|"): return l.split("|")
+  return [name]
+
+# The fields of a v2 struct in order, inline ones flattened: "Field:key:type", with the node holding
+# each (embedded structs' fields come from their own node).
+fn struct_fields(t: migrate.MT, n: Int, tname: Str, var names: [Str], var nodes: [Int]):
+  let def = v2_def(tname)
+  for i in 1..def.len:
+    let f = def[i].split(":")
+    if f[3] == "skip": continue
+    if f[3] == "inline":
+      let sub = migrate.get(t, n, f[0])
+      struct_fields(t, sub, f[2], &names, &nodes)
+      continue
+    names.push(def[i] + "")
+    nodes.push(migrate.get(t, n, f[0]) if n >= 0 else -1)
+
+# yaml.v3's isZero for a field of type ty holding node n.
+fn is_zero(t: migrate.MT, n: Int, ty: Str) -> Bool:
+  if n < 0: return true
+  let k = t.kind[n]
+  if k == migrate.K_NIL: return true
+  if ty.startswith("*") or ty == "any": return false
+  if k == migrate.K_SEQ or k == migrate.K_MAP: return t.kids[n].len == 0
+  if k == migrate.K_STRUCT:
+    var names: [Str] = []
+    var nodes: [Int] = []
+    struct_fields(t, n, t.tname[n], &names, &nodes)
+    for i in 0..names.len:
+      if not is_zero(t, nodes[i], names[i].split(":")[2]): return false
+    return true
+  if k == migrate.K_STR: return t.text[n].len == 0
+  if k == migrate.K_BOOL: return t.text[n] == "false"
+  if k == migrate.K_INT or k == migrate.K_UINT: return t.text[n] == "0"
+  return false
+
+fn is_base60_float(s: Str) -> Bool:
+  if s.len == 0: return false
+  let c = s[0]
+  if not (c == '+' or c == '-' or migrate.is_digit(c)) or s.find(":") < 0: return false
+  var i = 0
+  if s[0] == '+' or s[0] == '-': i = 1
+  if i >= s.len or not migrate.is_digit(s[i]): return false
+  i += 1
+  while i < s.len and (migrate.is_digit(s[i]) or s[i] == '_'): i += 1
+  var groups = 0
+  while i < s.len and s[i] == ':':
+    i += 1
+    var n = 0
+    while i < s.len and migrate.is_digit(s[i]) and n < 2:
+      i += 1
+      n += 1
+    if n == 0: return false
+    if n == 2 and s[i - 2] > '5': return false
+    groups += 1
+  if groups == 0: return false
+  if i < s.len and s[i] == '.':
+    i += 1
+    while i < s.len and (migrate.is_digit(s[i]) or s[i] == '_'): i += 1
+  return i == s.len
+
+fn string_style(s: Str) -> Int:
+  if s.find("\n") >= 0: return ST_LITERAL
+  var kind = 0
+  var text = ""
+  migrate.resolve_plain(s, &kind, &text)
+  let old_bool = s in ["y", "Y", "yes", "Yes", "YES", "on", "On", "ON", "n", "N", "no", "No", "NO", "off", "Off", "OFF"]
+  if kind == migrate.K_STR and s != "<<" and not is_base60_float(s) and not old_bool: return ST_PLAIN
+  return ST_DOUBLE
+
+# yaml.v3's keyList.Less for two string keys.
+fn key_less(a: Str, b: Str) -> Bool:
+  let ar = a.chars()
+  let br = b.chars()
+  var digits = false
+  var i = 0
+  while i < ar.len and i < br.len:
+    if ar[i] == br[i]:
+      digits = is_digit_s(ar[i])
+      i += 1
+      continue
+    let al = is_letter_s(ar[i])
+    let bl = is_letter_s(br[i])
+    if al and bl: return ar[i] < br[i]
+    if al or bl:
+      if digits: return al
+      return bl
+    var an = 0
+    var bn = 0
+    if ar[i] == "0" or br[i] == "0":
+      var j = i - 1
+      while j >= 0 and is_digit_s(ar[j]):
+        if ar[j] != "0":
+          an = 1
+          bn = 1
+          break
+        j -= 1
+    var ai = i
+    while ai < ar.len and is_digit_s(ar[ai]):
+      an = an * 10 + (int(bytes(ar[ai])[0]) - 48)
+      ai += 1
+    var bi = i
+    while bi < br.len and is_digit_s(br[bi]):
+      bn = bn * 10 + (int(bytes(br[bi])[0]) - 48)
+      bi += 1
+    if an != bn: return an < bn
+    if ai != bi: return ai < bi
+    return ar[i] < br[i]
+  return ar.len < br.len
+
+fn is_digit_s(c: Str) -> Bool:
+  return c.len == 1 and c[0] >= '0' and c[0] <= '9'
+
+# unicode.IsLetter (ASCII letters, and any non-ASCII character taken as a letter).
+fn is_letter_s(c: Str) -> Bool:
+  if c.len > 1: return true
+  let b = c[0]
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+
+fn sorted_keys(keys: [Str]) -> [Int]:
+  var idx: [Int] = []
+  for i in 0..keys.len: idx.push(i)
+  # insertion sort (stable, as sort.Sort on this small list behaves for distinct keys)
+  for i in 1..idx.len:
+    var j = i
+    while j > 0 and key_less(keys[idx[j]], keys[idx[j - 1]]):
+      let x = idx[j]
+      idx[j] = idx[j - 1]
+      idx[j - 1] = x
+      j -= 1
+  return idx
+
+fn marshal(var e: E, t: migrate.MT, n: Int):
+  if n < 0:
+    ev(&e, EV_SCALAR, "null", ST_PLAIN)
+    return
+  let k = t.kind[n]
+  if k == migrate.K_NIL:
+    ev(&e, EV_SCALAR, "null", ST_PLAIN)
+  elif k == migrate.K_BOOL or k == migrate.K_INT or k == migrate.K_UINT:
+    ev(&e, EV_SCALAR, t.text[n] + "", ST_PLAIN)
+  elif k == migrate.K_FLOAT:
+    var s = migrate.go_float(t.text[n], "g")
+    if s == "+Inf": s = ".inf"
+    elif s == "-Inf": s = "-.inf"
+    elif s == "NaN": s = ".nan"
+    ev(&e, EV_SCALAR, s, ST_PLAIN)
+  elif k == migrate.K_STR:
+    ev(&e, EV_SCALAR, t.text[n] + "", string_style(t.text[n]))
+  elif k == migrate.K_TIME:
+    ev(&e, EV_SCALAR, t.text[n] + "", ST_PLAIN)
+  elif k == migrate.K_SEQ:
+    ev(&e, EV_SEQ, "", 0)
+    for ic1 in 0..t.kids[n].len:
+      let c = t.kids[n][ic1]
+      marshal(&e, t, c)
+    ev(&e, EV_SEQ_END, "", 0)
+  elif k == migrate.K_MAP:
+    ev(&e, EV_MAP, "", 0)
+    for i in sorted_keys(t.keys[n]):
+      ev(&e, EV_SCALAR, t.keys[n][i] + "", string_style(t.keys[n][i]))
+      marshal(&e, t, t.kids[n][i])
+    ev(&e, EV_MAP_END, "", 0)
+  else:
+    ev(&e, EV_MAP, "", 0)
+    var names: [Str] = []
+    var nodes: [Int] = []
+    struct_fields(t, n, t.tname[n], &names, &nodes)
+    for i in 0..names.len:
+      let f = names[i].split(":")
+      if is_zero(t, nodes[i], f[2]): continue
+      ev(&e, EV_SCALAR, f[1] + "", string_style(f[1]))
+      marshal(&e, t, nodes[i])
+    ev(&e, EV_MAP_END, "", 0)
+
+# ---- libyaml's emitter
+
+fn put_b(var e: E, b: Byte):
+  e.out.push(b)
+  e.column += 1
+
+fn put_break(var e: E):
+  e.out.push('\n')
+  e.column = 0
+  e.indention = true
+
+# write(): one character (its UTF-8 bytes), one column.
+fn write_ch(var e: E, v: [Byte], var i: Int):
+  let w = utf8_width(v[i])
+  for k in 0..w: e.out.push(v[i + k])
+  e.column += 1
+  i += w
+
+fn write_break(var e: E, v: [Byte], var i: Int):
+  if v[i] == '\n':
+    put_break(&e)
+    i += 1
+  else:
+    write_ch(&e, v, &i)
+    e.column = 0
+    e.indention = true
+
+fn utf8_width(b: Byte) -> Int:
+  if b < 0x80: return 1
+  if b & 0xE0 == 0xC0: return 2
+  if b & 0xF0 == 0xE0: return 3
+  if b & 0xF8 == 0xF0: return 4
+  return 1
+
+fn at_b(v: [Byte], i: Int) -> Byte:
+  if i < v.len: return v[i]
+  return 0
+
+fn is_break(v: [Byte], i: Int) -> Bool:
+  let b = at_b(v, i)
+  return b == '\r' or b == '\n' or (b == 0xC2 and at_b(v, i + 1) == 0x85) or (b == 0xE2 and at_b(v, i + 1) == 0x80 and (at_b(v, i + 2) == 0xA8 or at_b(v, i + 2) == 0xA9))
+
+fn is_blankz(v: [Byte], i: Int) -> Bool:
+  let b = at_b(v, i)
+  return b == ' ' or b == '\t' or b == 0 or is_break(v, i)
+
+fn is_printable(v: [Byte], i: Int) -> Bool:
+  let b = v[i]
+  let b1 = at_b(v, i + 1)
+  let b2 = at_b(v, i + 2)
+  return b == 0x0A or (b >= 0x20 and b <= 0x7E) or (b == 0xC2 and b1 >= 0xA0) or (b > 0xC2 and b < 0xED) or (b == 0xED and b1 < 0xA0) or b == 0xEE or (b == 0xEF and not (b1 == 0xBB and b2 == 0xBF) and not (b1 == 0xBF and (b2 == 0xBE or b2 == 0xBF)))
+
+fn write_indent(var e: E):
+  var indent = e.indent
+  if indent < 0: indent = 0
+  if not e.indention or e.column > indent or (e.column == indent and not e.whitespace): put_break(&e)
+  while e.column < indent: put_b(&e, ' ')
+  e.whitespace = true
+
+fn write_indicator(var e: E, ind: Str, need_ws: Bool, is_ws: Bool, is_ind: Bool):
+  if need_ws and not e.whitespace: put_b(&e, ' ')
+  let b = bytes(ind)
+  var i = 0
+  while i < b.len: write_ch(&e, b, &i)
+  e.whitespace = is_ws
+  e.indention = e.indention and is_ind
+  e.open_ended = false
+
+fn increase_indent(var e: E, flow: Bool, indentless: Bool):
+  e.indents.push(e.indent)
+  if e.indent < 0:
+    e.indent = 2 if flow else 0
+  elif not indentless:
+    if e.states.len > 0 and e.states[e.states.len - 1] == S_BSEQ_ITEM: e.indent += 2
+    else: e.indent = 2 * ((e.indent + 2) / 2)
+
+fn pop_indent(var e: E):
+  e.indent = e.indents.pop()
+
+fn pop_state(var e: E):
+  e.state = e.states.pop()
+
+fn analyze_scalar(var e: E, s: Str):
+  let v = bytes(s)
+  if v.len == 0:
+    e.multiline = false
+    e.flow_plain = false
+    e.block_plain = true
+    e.single_ok = true
+    e.block_ok = false
+    return
+  var block_ind = false
+  var flow_ind = false
+  var line_breaks = false
+  var special = false
+  var tabs = false
+  var leading_space = false
+  var leading_break = false
+  var trailing_space = false
+  var trailing_break = false
+  var break_space = false
+  var space_break = false
+  var prev_space = false
+  var prev_break = false
+  if v.len >= 3 and ((v[0] == '-' and v[1] == '-' and v[2] == '-') or (v[0] == '.' and v[1] == '.' and v[2] == '.')):
+    block_ind = true
+    flow_ind = true
+  var preceded_ws = true
+  var i = 0
+  while i < v.len:
+    let w = utf8_width(v[i])
+    let followed_ws = i + w >= v.len or v[i + w] == ' ' or v[i + w] == '\t'
+    let c = v[i]
+    if i == 0:
+      if c == '#' or c == ',' or c == '[' or c == ']' or c == '{' or c == '}' or c == '&' or c == '*' or c == '!' or c == '|' or c == '>' or c == '\'' or c == '"' or c == '%' or c == '@' or c == '`':
+        flow_ind = true
+        block_ind = true
+      elif c == '?' or c == ':':
+        flow_ind = true
+        if followed_ws: block_ind = true
+      elif c == '-':
+        if followed_ws:
+          flow_ind = true
+          block_ind = true
+    else:
+      if c == ',' or c == '?' or c == '[' or c == ']' or c == '{' or c == '}': flow_ind = true
+      elif c == ':':
+        flow_ind = true
+        if followed_ws: block_ind = true
+      elif c == '#':
+        if preceded_ws:
+          flow_ind = true
+          block_ind = true
+    if c == '\t': tabs = true
+    elif not is_printable(v, i): special = true
+    if c == ' ':
+      if i == 0: leading_space = true
+      if i + w == v.len: trailing_space = true
+      if prev_break: break_space = true
+      prev_space = true
+      prev_break = false
+    elif is_break(v, i):
+      line_breaks = true
+      if i == 0: leading_break = true
+      if i + w == v.len: trailing_break = true
+      if prev_space: space_break = true
+      prev_space = false
+      prev_break = true
+    else:
+      prev_space = false
+      prev_break = false
+    preceded_ws = is_blankz(v, i)
+    i += w
+  e.multiline = line_breaks
+  e.flow_plain = true
+  e.block_plain = true
+  e.single_ok = true
+  e.block_ok = true
+  if leading_space or leading_break or trailing_space or trailing_break:
+    e.flow_plain = false
+    e.block_plain = false
+  if trailing_space: e.block_ok = false
+  if break_space:
+    e.flow_plain = false
+    e.block_plain = false
+    e.single_ok = false
+  if space_break or tabs or special:
+    e.flow_plain = false
+    e.block_plain = false
+    e.single_ok = false
+  if space_break or special: e.block_ok = false
+  if line_breaks:
+    e.flow_plain = false
+    e.block_plain = false
+  if flow_ind: e.flow_plain = false
+  if block_ind: e.block_plain = false
+
+fn select_style(var e: E, s: Str, req: Int):
+  var style = req
+  if e.key_ctx and e.multiline: style = ST_DOUBLE
+  if style == ST_PLAIN:
+    if (e.flow_level > 0 and not e.flow_plain) or (e.flow_level == 0 and not e.block_plain): style = ST_SINGLE
+    if s.len == 0 and (e.flow_level > 0 or e.key_ctx): style = ST_SINGLE
+  if style == ST_SINGLE and not e.single_ok: style = ST_DOUBLE
+  if style == ST_LITERAL and (not e.block_ok or e.flow_level > 0 or e.key_ctx): style = ST_DOUBLE
+  e.sstyle = style
+
+fn write_plain(var e: E, s: Str):
+  let v = bytes(s)
+  if v.len > 0 and not e.whitespace: put_b(&e, ' ')
+  var breaks = false
+  var i = 0
+  while i < v.len:
+    if v[i] == ' ':
+      write_ch(&e, v, &i)
+    elif is_break(v, i):
+      if not breaks and v[i] == '\n': put_break(&e)
+      write_break(&e, v, &i)
+      breaks = true
+    else:
+      if breaks: write_indent(&e)
+      write_ch(&e, v, &i)
+      e.indention = false
+      breaks = false
+  if v.len > 0: e.whitespace = false
+  e.indention = false
+  if e.root_ctx: e.open_ended = true
+
+fn write_single(var e: E, s: Str):
+  let v = bytes(s)
+  write_indicator(&e, "'", true, false, false)
+  var breaks = false
+  var i = 0
+  while i < v.len:
+    if v[i] == ' ':
+      write_ch(&e, v, &i)
+    elif is_break(v, i):
+      if not breaks and v[i] == '\n': put_break(&e)
+      write_break(&e, v, &i)
+      breaks = true
+    else:
+      if breaks: write_indent(&e)
+      if v[i] == '\'': put_b(&e, '\'')
+      write_ch(&e, v, &i)
+      e.indention = false
+      breaks = false
+  write_indicator(&e, "'", false, false, false)
+  e.whitespace = false
+  e.indention = false
+
+fn hexd(d: Int) -> Byte:
+  if d < 10: return byte(48 + d)
+  return byte(55 + d)
+
+fn write_double(var e: E, s: Str):
+  let v = bytes(s)
+  write_indicator(&e, "\"", true, false, false)
+  let bom = v.len >= 3 and v[0] == 0xEF and v[1] == 0xBB and v[2] == 0xBF
+  var i = 0
+  while i < v.len:
+    let c = v[i]
+    if not is_printable(v, i) or bom or is_break(v, i) or c == '"' or c == '\\':
+      var w = utf8_width(c)
+      var r = 0
+      if w == 1: r = int(c) & 0x7F
+      elif w == 2: r = int(c) & 0x1F
+      elif w == 3: r = int(c) & 0x0F
+      else: r = int(c) & 0x07
+      for k in 1..w: r = (r << 6) + (int(at_b(v, i + k)) & 0x3F)
+      i += w
+      put_b(&e, '\\')
+      if r == 0: put_b(&e, '0')
+      elif r == 7: put_b(&e, 'a')
+      elif r == 8: put_b(&e, 'b')
+      elif r == 9: put_b(&e, 't')
+      elif r == 10: put_b(&e, 'n')
+      elif r == 11: put_b(&e, 'v')
+      elif r == 12: put_b(&e, 'f')
+      elif r == 13: put_b(&e, 'r')
+      elif r == 0x1b: put_b(&e, 'e')
+      elif r == 0x22: put_b(&e, '"')
+      elif r == 0x5c: put_b(&e, '\\')
+      elif r == 0x85: put_b(&e, 'N')
+      elif r == 0xA0: put_b(&e, '_')
+      elif r == 0x2028: put_b(&e, 'L')
+      elif r == 0x2029: put_b(&e, 'P')
+      else:
+        var nd = 8
+        if r <= 0xFF:
+          put_b(&e, 'x')
+          nd = 2
+        elif r <= 0xFFFF:
+          put_b(&e, 'u')
+          nd = 4
+        else: put_b(&e, 'U')
+        var sh = (nd - 1) * 4
+        while sh >= 0:
+          put_b(&e, hexd((r >> sh) & 0x0F))
+          sh -= 4
+    else:
+      write_ch(&e, v, &i)
+  write_indicator(&e, "\"", false, false, false)
+  e.whitespace = false
+  e.indention = false
+
+fn write_literal(var e: E, s: Str):
+  let v = bytes(s)
+  write_indicator(&e, "|", true, false, false)
+  # block scalar hints
+  if v.len > 0 and (v[0] == ' ' or is_break(v, 0)): write_indicator(&e, "2", false, false, false)
+  e.open_ended = false
+  var chomp = ""
+  if v.len == 0: chomp = "-"
+  else:
+    var i = v.len - 1
+    while i > 0 and v[i] & 0xC0 == 0x80: i -= 1
+    if not is_break(v, i): chomp = "-"
+    elif i == 0:
+      chomp = "+"
+      e.open_ended = true
+    else:
+      i -= 1
+      while i > 0 and v[i] & 0xC0 == 0x80: i -= 1
+      if is_break(v, i):
+        chomp = "+"
+        e.open_ended = true
+  if chomp != "": write_indicator(&e, chomp, false, false, false)
+  put_break(&e)
+  e.whitespace = true
+  var breaks = true
+  var i = 0
+  while i < v.len:
+    if is_break(v, i):
+      write_break(&e, v, &i)
+      breaks = true
+    else:
+      if breaks: write_indent(&e)
+      write_ch(&e, v, &i)
+      e.indention = false
+      breaks = false
+
+fn emit_scalar(var e: E):
+  let s = e.val[e.head]
+  select_style(&e, s, e.style[e.head])
+  increase_indent(&e, true, false)
+  if e.sstyle == ST_PLAIN: write_plain(&e, s)
+  elif e.sstyle == ST_SINGLE: write_single(&e, s)
+  elif e.sstyle == ST_DOUBLE: write_double(&e, s)
+  else: write_literal(&e, s)
+  pop_indent(&e)
+  pop_state(&e)
+
+fn check_empty(e: E, start: Int) -> Bool:
+  return e.head + 1 < e.typ.len and e.typ[e.head] == start and e.typ[e.head + 1] == start + 1
+
+fn check_simple_key(e: E) -> Bool:
+  let ty = e.typ[e.head]
+  if ty == EV_SCALAR:
+    if e.multiline: return false
+    return bytes(e.val[e.head]).len <= 128
+  if ty == EV_SEQ: return check_empty(e, EV_SEQ)
+  if ty == EV_MAP: return check_empty(e, EV_MAP)
+  return false
+
+fn emit_node(var e: E, root: Bool, sq: Bool, mp: Bool, key: Bool):
+  e.root_ctx = root
+  e.seq_ctx = sq
+  e.map_ctx = mp
+  e.key_ctx = key
+  let ty = e.typ[e.head]
+  if ty == EV_SCALAR: emit_scalar(&e)
+  elif ty == EV_SEQ:
+    if e.flow_level > 0 or check_empty(e, EV_SEQ): e.state = S_FLOW_SEQ_FIRST
+    else: e.state = S_BSEQ_FIRST
+  elif ty == EV_MAP:
+    if e.flow_level > 0 or check_empty(e, EV_MAP): e.state = S_FLOW_MAP_FIRST
+    else: e.state = S_BMAP_FIRST
+
+fn step(var e: E):
+  let ty = e.typ[e.head]
+  let st = e.state
+  if st == S_DOC_CONTENT:
+    e.states.push(S_DOC_END)
+    emit_node(&e, true, false, false, false)
+  elif st == S_DOC_END:
+    write_indent(&e)
+    e.state = S_END
+  elif st == S_FLOW_SEQ_FIRST or st == S_FLOW_MAP_FIRST:
+    # (only empty collections are written in flow style here)
+    let seq = st == S_FLOW_SEQ_FIRST
+    write_indicator(&e, "[" if seq else "{{", true, true, false)
+    increase_indent(&e, true, false)
+    e.flow_level += 1
+    e.head += 1
+    e.flow_level -= 1
+    pop_indent(&e)
+    if seq and e.column == 0: write_indent(&e)
+    write_indicator(&e, "]" if seq else "}}", false, false, false)
+    pop_state(&e)
+  elif st == S_BSEQ_FIRST or st == S_BSEQ_ITEM:
+    if st == S_BSEQ_FIRST: increase_indent(&e, false, false)
+    if ty == EV_SEQ_END:
+      pop_indent(&e)
+      pop_state(&e)
+      return
+    write_indent(&e)
+    write_indicator(&e, "-", true, false, true)
+    e.states.push(S_BSEQ_ITEM)
+    emit_node(&e, false, true, false, false)
+  elif st == S_BMAP_FIRST or st == S_BMAP_KEY:
+    if st == S_BMAP_FIRST: increase_indent(&e, false, false)
+    if ty == EV_MAP_END:
+      pop_indent(&e)
+      pop_state(&e)
+      return
+    write_indent(&e)
+    if ty == EV_SCALAR:
+      let h1 = e.val[e.head]
+      analyze_scalar(&e, h1)
+    if check_simple_key(e):
+      e.states.push(S_BMAP_SIMPLE_VALUE)
+      emit_node(&e, false, false, true, true)
+      return
+    write_indicator(&e, "?", true, false, true)
+    e.states.push(S_BMAP_VALUE)
+    emit_node(&e, false, false, true, false)
+  elif st == S_BMAP_SIMPLE_VALUE or st == S_BMAP_VALUE:
+    if st == S_BMAP_SIMPLE_VALUE: write_indicator(&e, ":", false, false, false)
+    else:
+      write_indent(&e)
+      write_indicator(&e, ":", true, false, true)
+    e.states.push(S_BMAP_KEY)
+    emit_node(&e, false, false, true, false)
+
+# The YAML text of a v2 config node.
+fn yaml(t: migrate.MT, root: Int) -> Str:
+  var e = new_e()
+  marshal(&e, t, root)
+  ev(&e, EV_DOC_END, "", 0)
+  while e.head < e.typ.len:
+    if e.typ[e.head] == EV_SCALAR:
+      let h2 = e.val[e.head]
+      analyze_scalar(&e, h2)
+    step(&e)
+    e.head += 1
+  return e.out.take_str()
+
+# ---- go-toml v2's encoder (marshaler.go: Encoder.Encode with the default options)
+
+type TEnt:
+  key: Str
+  node: Int
+  multiline: Bool
+
+type TE:
+  buf: Str
+  stack: [Str]
+  last_header: Bool
+  err: Str
+
+# collectEntries: a struct's set, non-empty fields (all of v2's are omitempty and multiline), or a
+# map's non-nil entries by key.
+fn tentries(t: migrate.MT, n: Int) -> [TEnt]:
+  var out: [TEnt] = []
+  if t.kind[n] == migrate.K_STRUCT:
+    var names: [Str] = []
+    var nodes: [Int] = []
+    struct_fields(t, n, t.tname[n], &names, &nodes)
+    for i in 0..names.len:
+      let f = names[i].split(":")
+      if is_zero(t, nodes[i], f[2]): continue
+      out.push(TEnt(f[1] + "", nodes[i], true))
+    return out
+  for i in sorted_bytes(t.keys[n]):
+    let v = t.kids[n][i]
+    if t.kind[v] == migrate.K_NIL: continue
+    out.push(TEnt(t.keys[n][i] + "", v, false))
+  return out
+
+# Indexes of keys in byte order.
+fn sorted_bytes(keys: [Str]) -> [Int]:
+  var idx: [Int] = []
+  for i in 0..keys.len: idx.push(i)
+  for i in 1..idx.len:
+    var j = i
+    while j > 0 and keys[idx[j]] < keys[idx[j - 1]]:
+      let x = idx[j]
+      idx[j] = idx[j - 1]
+      idx[j - 1] = x
+      j -= 1
+  return idx
+
+fn table_like(t: migrate.MT, n: Int) -> Bool:
+  return t.kind[n] == migrate.K_MAP or t.kind[n] == migrate.K_STRUCT
+
+fn array_of_tables(t: migrate.MT, n: Int) -> Bool:
+  if t.kind[n] != migrate.K_SEQ or t.kids[n].len == 0: return false
+  for c in t.kids[n]:
+    if not table_like(t, c): return false
+  return true
+
+fn bare_key(k: Str) -> Bool:
+  if k.len == 0: return false
+  for i in 0..k.len:
+    let c = k[i]
+    if not ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_'): return false
+  return true
+
+fn tkey(k: Str) -> Str:
+  if bare_key(k): return k + ""
+  return tstring(k)
+
+fn hex4(c: Int) -> Str:
+  let hx = "0123456789ABCDEF"
+  var out = "\\u00"
+  out += hx[c >> 4..(c >> 4) + 1] + hx[c & 15..(c & 15) + 1]
+  return out
+
+fn tstring(s: Str) -> Str:
+  let b = bytes(s)
+  var literal = s.is_utf8()
+  for c in b:
+    if c == '\'' or c == 127 or c < 32: literal = false
+  if literal: return "'" + s + "'"
+  var out = "\""
+  var i = 0
+  while i < b.len:
+    let c = b[i]
+    if c == '"': out += "\\\""
+    elif c == '\\': out += "\\\\"
+    elif c == 8: out += "\\b"
+    elif c == 12: out += "\\f"
+    elif c == '\n': out += "\\n"
+    elif c == '\r': out += "\\r"
+    elif c == '\t': out += "\\t"
+    elif c < 32 or c == 127: out += hex4(int(c))
+    else:
+      let w = utf8_len_at(b, i)
+      if w == 0:
+        out += hex4(int(c))
+        i += 1
+        continue
+      out += sub_str(b, i, i + w)
+      i += w
+      continue
+    i += 1
+  return out + "\""
+
+fn sub_str(b: [Byte], from: Int, to: Int) -> Str:
+  var part: [Byte] = []
+  for k in from..to: part.push(b[k])
+  return part.take_str()
+
+# The length of the valid UTF-8 sequence at i (0 when it isn't one).
+fn utf8_len_at(b: [Byte], i: Int) -> Int:
+  let c = b[i]
+  if c < 0x80: return 1
+  var w = 0
+  if c >= 0xC2 and c <= 0xDF: w = 2
+  elif c >= 0xE0 and c <= 0xEF: w = 3
+  elif c >= 0xF0 and c <= 0xF4: w = 4
+  if w == 0 or i + w > b.len: return 0
+  for k in 1..w:
+    if b[i + k] & 0xC0 != 0x80: return 0
+  let b1 = b[i + 1]
+  if c == 0xE0 and b1 < 0xA0: return 0
+  if c == 0xED and b1 > 0x9F: return 0
+  if c == 0xF0 and b1 < 0x90: return 0
+  if c == 0xF4 and b1 > 0x8F: return 0
+  return w
+
+fn tmultiline(s: Str) -> Str:
+  let b = bytes(s)
+  var out = "\"\"\"\n"
+  var i = 0
+  while i < b.len:
+    let c = b[i]
+    if c == '"':
+      var j = i
+      while j < b.len and b[j] == '"': j += 1
+      if j - i >= 3:
+        while i < j:
+          out += "\\\""
+          i += 1
+      else:
+        out += sub_str(b, i, j)
+        i = j
+      continue
+    if c == '\\': out += "\\\\"
+    elif c == '\n': out += "\n"
+    elif c == 8: out += "\\b"
+    elif c == 12: out += "\\f"
+    elif c == '\r': out += "\\r"
+    elif c == '\t': out += "\t"
+    elif c < 32 or c == 127: out += hex4(int(c))
+    else:
+      let w = utf8_len_at(b, i)
+      if w == 0:
+        out += hex4(int(c))
+        i += 1
+        continue
+      out += sub_str(b, i, i + w)
+      i += w
+      continue
+    i += 1
+  return out + "\"\"\""
+
+fn tfloat(text: Str) -> Str:
+  if text == "nan": return "nan"
+  if text == "inf": return "inf"
+  if text == "-inf": return "-inf"
+  let f = migrate.go_float(text, "f")
+  if f.find(".") < 0 and f.find("e") < 0: return f + ".0"
+  return f
+
+fn tvalue(var e: TE, t: migrate.MT, n: Int, multiline: Bool) -> Str:
+  let k = t.kind[n]
+  if k == migrate.K_STR:
+    if multiline and t.text[n].find("\n") >= 0: return tmultiline(t.text[n])
+    return tstring(t.text[n])
+  if k == migrate.K_BOOL or k == migrate.K_INT: return t.text[n] + ""
+  if k == migrate.K_UINT:
+    e.err = "toml: cannot encode an unsigned integer above math.MaxInt64: " + t.text[n]
+    return ""
+  if k == migrate.K_FLOAT: return tfloat(t.text[n])
+  if k == migrate.K_TIME: return t.text[n] + ""
+  if k == migrate.K_NIL:
+    e.err = "toml: cannot encode a nil interface"
+    return ""
+  if k == migrate.K_SEQ:
+    var out = "["
+    let items = t.kids[n]
+    if multiline and items.len > 0:
+      for i in 0..items.len:
+        if i > 0: out += ","
+        out += "\n  " + tvalue(&e, t, items[i], false)
+      out += "\n"
+    else:
+      for i in 0..items.len:
+        if i > 0: out += ", "
+        out += tvalue(&e, t, items[i], false)
+    return out + "]"
+  var out = "{{"
+  let ents = tentries(t, n)
+  for i in 0..ents.len:
+    if i > 0: out += ", "
+    out += tkey(ents[i].key) + " = " + tvalue(&e, t, ents[i].node, false)
+  return out + "}}"
+
+fn theader(var e: TE, array: Bool):
+  if e.buf.len > 0 and not e.last_header: e.buf += "\n"
+  var parts: [Str] = []
+  for k in e.stack: parts.push(tkey(k))
+  let k = ".".join(parts)
+  e.buf += ("[[" + k + "]]" if array else "[" + k + "]") + "\n"
+  e.last_header = true
+
+fn ttable(var e: TE, t: migrate.MT, n: Int):
+  let ents = tentries(t, n)
+  for en in ents:
+    if table_like(t, en.node) or array_of_tables(t, en.node): continue
+    let v = tvalue(&e, t, en.node, en.multiline)
+    e.buf += tkey(en.key) + " = " + v + "\n"
+    e.last_header = false
+  for en in ents:
+    if not (table_like(t, en.node) or array_of_tables(t, en.node)): continue
+    e.stack.push(en.key + "")
+    if array_of_tables(t, en.node):
+      for c in t.kids[en.node]:
+        theader(&e, true)
+        ttable(&e, t, c)
+    else:
+      theader(&e, false)
+      ttable(&e, t, en.node)
+    e.stack.pop()
+
+# The TOML text of a v2 config node ("" and err set when go-toml refuses a value).
+fn toml(t: migrate.MT, root: Int, var err: Str) -> Str:
+  var e = TE("", [], false, "")
+  ttable(&e, t, root)
+  err = e.err + ""
+  return e.buf
+
+# ---- encoding/json of the YAML read back into a map[string]any (keys sorted, "  " indents)
+
+fn jstring(s: Str) -> Str:
+  let b = bytes(s)
+  var out = "\""
+  let hx = "0123456789abcdef"
+  var i = 0
+  while i < b.len:
+    let c = b[i]
+    if c == '"': out += "\\\""
+    elif c == '\\': out += "\\\\"
+    elif c == '\n': out += "\\n"
+    elif c == '\r': out += "\\r"
+    elif c == '\t': out += "\\t"
+    elif c < 32 or c == '<' or c == '>' or c == '&':
+      out += "\\u00" + hx[int(c) >> 4..(int(c) >> 4) + 1] + hx[int(c) & 15..(int(c) & 15) + 1]
+    elif c < 0x80: out += str([c])
+    else:
+      let w = utf8_len_at(b, i)
+      if w == 0:
+        out += "\\ufffd"
+        i += 1
+        continue
+      if w == 3 and c == 0xE2 and b[i + 1] == 0x80 and (b[i + 2] == 0xA8 or b[i + 2] == 0xA9):
+        out += "\\u202" + ("8" if b[i + 2] == 0xA8 else "9")
+      else: out += sub_str(b, i, i + w)
+      i += w
+      continue
+    i += 1
+  return out + "\""
+
+# The JSON of node n (as the YAML encoder left it), at indent depth.
+fn jvalue(t: migrate.MT, n: Int, ty: Str, depth: Int) -> Str:
+  let k = t.kind[n]
+  let pad = migrate.rep("  ", depth + 1)
+  let end = migrate.rep("  ", depth)
+  if k == migrate.K_NIL: return "null"
+  if k == migrate.K_BOOL or k == migrate.K_INT or k == migrate.K_UINT: return t.text[n] + ""
+  if k == migrate.K_FLOAT:
+    # (YAML wrote it with 'g'; read back, a whole number is an int)
+    let g = migrate.go_float(t.text[n], "g")
+    if g == "+Inf" or g == "-Inf" or g == "NaN": return "null"
+    if g.find(".") < 0 and g.find("e") < 0: return g
+    return migrate.go_float(t.text[n], "json")
+  if k == migrate.K_STR or k == migrate.K_TIME: return jstring(t.text[n])
+  if k == migrate.K_SEQ:
+    if t.kids[n].len == 0: return "[]"
+    var parts: [Str] = []
+    for c in t.kids[n]: parts.push(pad + jvalue(t, c, "", depth + 1))
+    return "[\n" + ",\n".join(parts) + "\n" + end + "]"
+  var keys: [Str] = []
+  var nodes: [Int] = []
+  if k == migrate.K_STRUCT:
+    var names: [Str] = []
+    var fnodes: [Int] = []
+    struct_fields(t, n, t.tname[n], &names, &fnodes)
+    for i in 0..names.len:
+      let f = names[i].split(":")
+      if is_zero(t, fnodes[i], f[2]): continue
+      keys.push(f[1] + "")
+      nodes.push(fnodes[i])
+  else:
+    for i in 0..t.keys[n].len:
+      keys.push(t.keys[n][i] + "")
+      nodes.push(t.kids[n][i])
+  if keys.len == 0: return "{{}}"
+  var parts: [Str] = []
+  for i in sorted_bytes(keys): parts.push(pad + jstring(keys[i]) + ": " + jvalue(t, nodes[i], "", depth + 1))
+  return "{{\n" + ",\n".join(parts) + "\n" + end + "}}"
+
+fn json(t: migrate.MT, root: Int) -> Str:
+  return jvalue(t, root, "", 0) + "\n"
