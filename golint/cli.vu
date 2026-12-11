@@ -57,6 +57,8 @@ fn specs(path: Str) -> [Str]:
       let e = rest.find(" ")
       ty = rest[0..e] if e >= 0 else rest
     out.push(long + "|" + short + "|" + ty)
+  # (vgolint's own, not in golangci-lint's help: run without the results cache)
+  if path == "run": out.push("no-cache||bool")
   return out
 
 fn spec_of(specs: [Str], long: Str, short: Str) -> [Str]:
