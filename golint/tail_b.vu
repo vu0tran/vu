@@ -21,11 +21,12 @@ import doccmt
 import godoclint_data
 import time
 import tail_b2
+import gosmo_data
 import proc
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -45,6 +46,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "godoclint"): godoclint(g, fs, &l, p, c)
   if cfg.is_enabled(c, "goheader"): goheader(g, fs, &l, p, c)
   if cfg.is_enabled(c, "gomodguard_v2"): tail_b2.gomodguard_v2(fs, g, &l, p, c)
+  if cfg.is_enabled(c, "gosmopolitan"): gosmopolitan(g, &l, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -2446,3 +2448,107 @@ fn module_issues(fs: Fs, c: cfg.Cfg, own rxc: Memo[Str, rx.Rx], diff: Bool, ch: 
 
 fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
   return tail_b2.gomodguard_suggestion(c)
+
+# ---- gosmopolitan (xen0n/gosmopolitan v1.3.0; golangci-lint looks at tests)
+
+# The fully qualified name of a call's or composite literal's referent ("" for none)
+fn gsm_fqn(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  var e = -1
+  if k == ast.N_CALL: e = t.a[n]
+  elif k == ast.N_COMPOSITE: e = t.a[n]
+  else: return ""
+  if e <= 0: return ""
+  var id = -1
+  if t.k[e] == ast.N_IDENT: id = e
+  elif t.k[e] == ast.N_SELECTOR: id = t.b[e]
+  if id <= 0: return ""
+  let o = g.pk[pi].use[id]
+  if o < 0: return ""
+  let op = g.opkg[o]
+  if op < 0: return g.oname[o] + ""
+  var pp = g.pk[op].path + ""
+  let sp = pp.find(" ")
+  if sp > 0: pp = pp[0..sp]
+  return pp + "." + g.oname[o]
+
+fn gsm_unquote_fqn(x: Str) -> Str:
+  if x.len == 0 or x[0] != '(': return x + ""
+  let r = x[1..x.len]
+  let i = r.find(")")
+  if i < 0: return r
+  return r[0..i] + r[i + 1..r.len]
+
+fn gosmopolitan(g: tc.Prog, var l: L, c: cfg.Cfg):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  var hatches: {Str: Bool} = {}
+  for h in tail_core.sstrs(c, "gosmopolitan", "escape-hatches"): hatches[gsm_unquote_fqn(h)] = true
+  var scripts = ["Han"]
+  if tail_core.sis(c, "gosmopolitan", "watch-for-scripts"): scripts = tail_core.sstrs(c, "gosmopolitan", "watch-for-scripts")
+  # the watched scripts' ranges: lo, hi, script index
+  var rs: [Int] = []
+  for line in gosmo_data.scripts_text().split("\n"):
+    let parts = line.split(" ")
+    let si = idx_in(scripts, parts[0])
+    if si < 0: continue
+    for k in 1..parts.len:
+      let d = parts[k].find("-")
+      if d < 0:
+        let v = int(parts[k]) else 0
+        rs.push(v)
+        rs.push(v)
+      else:
+        rs.push(int(parts[k][0..d]) else 0)
+        rs.push(int(parts[k][d + 1..parts[k].len]) else 0)
+      rs.push(si)
+  for fi in 0..g.pk[pi].roots.len:
+    var st = [g.pk[pi].roots[fi]]
+    while st.len > 0:
+      let n = st.pop()
+      let k = t.k[n]
+      if k == ast.N_IMPORT or k == ast.N_TYPESPEC: continue
+      let fq = gsm_fqn(g, pi, n)
+      if fq != "" and fq in hatches: continue
+      if k == ast.N_BASICLIT and t.f[n] == scan.T_STRING:
+        let v = t.names[t.s[n]]
+        var off = 0
+        for cp in v.codes():
+          var hit = -1
+          var q = 0
+          while q < rs.len:
+            if cp >= rs[q] and cp <= rs[q + 1]:
+              hit = rs[q + 2]
+              break
+            q += 3
+          if hit >= 0:
+            tail_core.report(g, &l, n, t.pos[n] + off, "gosmopolitan", "string literal contains rune in {scripts[hit]} script")
+            break
+          off += rune_len(cp)
+        continue
+      vet_kids(t, n, &st)
+  if not tail_core.sbool(c, "gosmopolitan", "allow-time-local", false):
+    for fi in 0..g.pk[pi].roots.len:
+      var st = [g.pk[pi].roots[fi]]
+      while st.len > 0:
+        let n = st.pop()
+        if t.k[n] == ast.N_IDENT and tail_core.nm(t, n) == "Local":
+          var o = g.pk[pi].use[n]
+          if o >= 0 and g.opkg[o] >= 0 and g.oname[o] == "Local":
+            var pp = g.pk[g.opkg[o]].path + ""
+            let sp = pp.find(" ")
+            if sp > 0: pp = pp[0..sp]
+            if pp == "time": tail_core.report(g, &l, n, t.pos[n], "gosmopolitan", "usage of time.Local")
+        vet_kids(t, n, &st)
+
+fn idx_in(xs: [Str], x: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == x: return i
+  return -1
+
+fn rune_len(cp: Int) -> Int:
+  if cp < 0x80: return 1
+  if cp < 0x800: return 2
+  if cp < 0x10000: return 3
+  return 4
