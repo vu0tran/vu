@@ -16784,6 +16784,8 @@ change in time.
   - arranging parts for inlining: 45 ms;
   - splitting the C: 29 ms.
 
+**Gate** (macOS): the same as gate 54 in every suite (run_split.sh: 2,044 passed).
+
 **Tests:** the C and errors of 162 programs (the memo tests, the examples, vlint, vtsc, golint, the
 compiler, every 15th targeted test), the previous compiler against this one: all the same.
 run_memo.sh: 21 passed; run_quick.sh memo: 38 passed; run_pbuild.py: 2,017 passed.
