@@ -1,0 +1,50 @@
+package fixcase
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+//comment without a space
+func f(s, t string, b []byte, xs []int, tm time.Time, w io.Writer, sw *strings.Builder) {
+	var x, y int
+	x = x + 1
+	y = y * 2
+	tmp := x
+	x = y
+	y = tmp
+	_ = s[:]
+	_ = xs[:]
+	_ = xs[len(xs)]
+	_ = strings.SplitN(s, ",", -1)
+	_ = strings.Replace(s, "a", "b", -1)
+	_ = len(s) == 0
+	_ = string(b) == ""
+	_ = strings.Contains(string(b), "x")
+	_ = strings.Compare(s, t) == 0
+	_ = tm.Unix() / 1000
+	r, _ := http.NewRequest("GET", "/", nil)
+	_ = r
+	_ = s + string(os.PathSeparator) + t
+	_ = bytes.Repeat([]byte{0}, 4)
+	xs = sort.IntSlice(xs)
+	_ = strings.Join([]string{s, t}, "")
+	_ = strings.ToLower(s) == strings.ToLower(t)
+	_ = fmt.Errorf(s)
+	_ = fmt.Sprint(s)
+	sw.Write([]byte(s))
+	w.Write([]byte(fmt.Sprintf("%d", x)))
+	_ = regexp.MustCompile(s)
+	_ = errors.New("x")
+	switch true {
+	case x > 0:
+	}
+}
