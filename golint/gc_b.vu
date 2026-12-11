@@ -1,0 +1,553 @@
+# go-critic v0.15.0's Go checkers that golangci-lint leaves off by default (performance, opinionated
+# and experimental ones), as gc_a.vu has the default ones.
+
+import ast
+import tc
+import pkg
+import scan
+import parse
+import format
+import deprecated
+import gc_a
+from gc_core import C, warn, warn_fix, k, nm, is_ident, items, unparen, text, node_str, qualified_name, obj_of, ty, uty, under, aeq, sub, pint, pbool, sizeof_ok
+from scan import T_ASSIGN, T_DEFINE, T_NEQ, T_INT, T_ARROW, K_CONST, K_VAR, K_TYPE
+
+# a function's parameter, result or receiver name: its type
+fn def_type(var g: tc.Prog, fs: Fs, c: C, id: Int, te: Int) -> Int:
+  let o = obj_of(g, c.pi, id)
+  if o >= 0 and g.ok[o] == tc.O_VAR:
+    let t = tc.obj_type(&g, fs, o)
+    if t > 0: return t
+  var t = tc.type_expr(&g, fs, c.pi, c.fi, te)
+  if t > 0 and k(g, c.pi, te) == ast.N_ELLIPSIS: t = tc.slice_of(&g, t)
+  return t
+
+# ---- hugeParam
+
+fn huge_param(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  let min = pint(c, "hugeparam.sizethreshold", 80)
+  for bi in 0..c.bodies.len:
+    let d = c.bodies[bi]
+    let ft = g.pk[pi].t.c[d]
+    if is_stringer(g, pi, d): continue
+    var fields: [Int] = []
+    if g.pk[pi].t.a[d] > 0:
+      for f in items(g, pi, g.pk[pi].t.a[d]): fields.push(f)
+    for f in items(g, pi, g.pk[pi].t.b[ft]): fields.push(f)
+    for f in fields:
+      for id in items(g, pi, g.pk[pi].t.a[f]):
+        let typ = def_type(&g, fs, c, id, g.pk[pi].t.b[f])
+        if typ <= 0: continue
+        let sz = sizeof_ok(&g, fs, typ)
+        if sz >= 0 and sz >= min: warn(&c, g.pk[pi].t.pos[id], nm(g, pi, id) + " is heavy ({sz} bytes); consider passing it by pointer")
+
+fn is_stringer(g: tc.Prog, pi: Int, d: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.a[d] <= 0 or nm(g, pi, t.b[d]) != "String": return false
+  let ft = t.c[d]
+  if ast.count(t, t.b[ft]) != 0 or t.c[ft] <= 0 or ast.count(t, t.c[ft]) != 1: return false
+  return is_ident(g, pi, t.b[ast.item(t, t.c[ft], 0)], "string")
+
+# ---- rangeValCopy, rangeExprCopy
+
+# isUnitTestFunc: Test..., func(*testing.T) with no results
+fn is_unit_test(var g: tc.Prog, fs: Fs, c: C, d: Int) -> Bool:
+  let pi = c.pi
+  if not nm(g, pi, g.pk[pi].t.b[d]).startswith("Test"): return false
+  let ft = g.pk[pi].t.c[d]
+  if g.pk[pi].t.c[ft] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.c[ft]) > 0: return false
+  var n = 0
+  var te = -1
+  for f in items(g, pi, g.pk[pi].t.b[ft]):
+    let names = ast.count(g.pk[pi].t, g.pk[pi].t.a[f])
+    n += names if names > 0 else 1
+    te = g.pk[pi].t.b[f]
+  if n != 1: return false
+  let typ = tc.type_expr(&g, fs, pi, c.fi, te)
+  return typ > 0 and tc.type_str(&g, fs, typ, "") == "*testing.T"
+
+fn range_copy(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, expr: Bool):
+  let pi = c.pi
+  let key = "rangeexprcopy" if expr else "rangevalcopy"
+  let min = pint(c, key + ".sizethreshold", 512 if expr else 128)
+  let skip_tests = pbool(c, key + ".skiptestfuncs", true)
+  for bi in 0..c.bodies.len:
+    let d = c.bodies[bi]
+    if skip_tests and is_unit_test(&g, fs, c, d): continue
+    for s in sub(g, pi, g.pk[pi].t.d[d]):
+      if g.pk[pi].t.k[s] != ast.N_RANGE: continue
+      let v = g.pk[pi].t.b[s]
+      if v <= 0: continue
+      if expr:
+        if g.pk[pi].t.a[s] <= 0: continue
+        let x = g.pk[pi].t.c[s]
+        if not gc_a.addressable(&g, fs, c, x): continue
+        let xt = ty(&g, fs, c, x)
+        if xt <= 0 or g.tk[xt] != tc.TY_ARRAY: continue
+        let sz = sizeof_ok(&g, fs, xt)
+        if sz >= 0 and sz >= min:
+          let xs = node_str(p, g, pi, x)
+          warn(&c, g.pk[pi].t.pos[s], "copy of " + xs + " ({sz} bytes) can be avoided with &" + xs)
+      else:
+        var vt = 0
+        if g.pk[pi].t.f[s] == T_DEFINE:
+          let o = obj_of(g, pi, v)
+          if o >= 0: vt = tc.obj_type(&g, fs, o)
+        elif not is_ident(g, pi, v, "_"): vt = ty(&g, fs, c, v)
+        if vt <= 0: continue
+        let sz = sizeof_ok(&g, fs, vt)
+        if sz >= 0 and sz >= min: warn(&c, g.pk[pi].t.pos[s], "each iteration copies {sz} bytes (consider pointers or indexing)")
+
+# ---- unnamedResult
+
+fn unnamed_result(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  let check_exported = pbool(c, "unnamedresult.checkexported", false)
+  for bi in 0..c.bodies.len:
+    let d = c.bodies[bi]
+    if check_exported and not gc_a.is_exported(nm(g, pi, g.pk[pi].t.b[d])): continue
+    let rl = g.pk[pi].t.c[g.pk[pi].t.c[d]]
+    if rl <= 0: continue
+    let rs = items(g, pi, rl)
+    if rs.len != 0 and g.pk[pi].t.a[rs[0]] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[rs[0]]) > 0: continue
+    if rs.len == 2:
+      let t1 = g.pk[pi].t.b[rs[0]]
+      let t2 = g.pk[pi].t.b[rs[1]]
+      let n1 = type_name(&g, fs, c, t1)
+      let n2 = type_name(&g, fs, c, t2)
+      let ok = (n1 != n2 and n2 != "") or (qualified_name(g, pi, t1) != "error" and qualified_name(g, pi, t2) == "error") or (qualified_name(g, pi, t1) != "bool" and qualified_name(g, pi, t2) == "bool")
+      if not ok: warn(&c, g.pk[pi].t.pos[d], "consider giving a name to these results")
+      continue
+    var seen: {Str: Bool} = {}
+    for i in 0..rs.len:
+      let te = g.pk[pi].t.b[rs[i]]
+      let name = type_name(&g, fs, c, te)
+      let last = i == rs.len - 1
+      let q = qualified_name(g, pi, te)
+      if not (not (name in seen) or (last and (q == "error" or q == "bool"))):
+        warn(&c, g.pk[pi].t.pos[d], "consider giving a name to these results")
+        break
+      seen[name] = true
+
+fn type_name(var g: tc.Prog, fs: Fs, c: C, te: Int) -> Str:
+  var t = tc.type_expr(&g, fs, c.pi, c.fi, te)
+  var guard = 0
+  while t > 0 and guard < 100:
+    guard += 1
+    let kk = g.tk[t]
+    if kk == tc.TY_ARRAY or kk == tc.TY_PTR or kk == tc.TY_SLICE:
+      t = g.ta[t]
+      continue
+    if kk == tc.TY_NAMED: return g.oname[g.ta[t]] + ""
+    return ""
+  return ""
+
+# ---- paramTypeCombine
+
+fn param_type_combine(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let root = g.pk[pi].roots[c.fi]
+  for d in ast.items(t, t.c[root]):
+    if t.k[d] != ast.N_FUNCDECL: continue
+    let ft = t.c[d]
+    let ps = combined(p, g, pi, t.b[ft])
+    let rs = combined(p, g, pi, t.c[ft])
+    if ps == "" and rs == "": continue
+    var s = "func"
+    if t.a[ft] > 0 and ast.count(t, t.a[ft]) > 0: s += "[" + fields_str(p, g, pi, ast.items(t, t.a[ft]), false) + "]"
+    s += "(" + (ps if ps != "" else fields_str(p, g, pi, ast.items(t, t.b[ft]), false)) + ")"
+    if t.c[ft] > 0 and ast.count(t, t.c[ft]) > 0:
+      let r = rs if rs != "" else fields_str(p, g, pi, ast.items(t, t.c[ft]), false)
+      if rs == "" and ast.count(t, t.c[ft]) == 1 and t.a[ast.item(t, t.c[ft], 0)] <= 0: s += " " + r
+      else: s += " (" + r + ")"
+    warn(&c, t.pos[ft], node_str(p, g, pi, ft) + " could be replaced with " + s)
+
+# the fields of a parameter list printed on one line
+fn fields_str(p: pkg.Pkg, g: tc.Prog, pi: Int, fs: [Int], _x: Bool) -> Str:
+  let t = g.pk[pi].t
+  var out = ""
+  for i in 0..fs.len:
+    if i > 0: out += ", "
+    let f = fs[i]
+    var names = ""
+    for id in ast.items(t, t.a[f]):
+      if names != "": names += ", "
+      names += nm(g, pi, id)
+    if names != "": out += names + " "
+    out += format.expr(t, t.b[f])
+  return out
+
+# the list with neighbouring fields of the same type joined ("" when nothing joins: no list, fewer
+# than two fields, an unnamed first field, a list over several lines, or no two neighbours alike)
+fn combined(p: pkg.Pkg, g: tc.Prog, pi: Int, l: Int) -> Str:
+  let t = g.pk[pi].t
+  if l <= 0: return ""
+  let fs = ast.items(t, l)
+  if fs.len < 2: return ""
+  if t.a[fs[0]] <= 0 or ast.count(t, t.a[fs[0]]) == 0: return ""
+  if multi_line(p, g, pi, fs): return ""
+  var any = false
+  var out = ""
+  var names = ""
+  for i in 0..fs.len:
+    let f = fs[i]
+    var ns = ""
+    for id in ast.items(t, t.a[f]):
+      if ns != "": ns += ", "
+      ns += nm(g, pi, id)
+    if i > 0 and aeq(g, pi, t.b[f], t.b[fs[i - 1]]):
+      any = true
+      if ns != "":
+        if names != "": names += ", "
+        names += ns
+      continue
+    if i > 0:
+      if out != "": out += ", "
+      out += (names + " " if names != "" else "") + format.expr(t, t.b[fs[i - 1]])
+    names = ns
+  if out != "": out += ", "
+  out += (names + " " if names != "" else "") + format.expr(t, t.b[fs[fs.len - 1]])
+  if not any: return ""
+  return out
+
+# whether the list's ( and ) are on different lines
+fn multi_line(p: pkg.Pkg, g: tc.Prog, pi: Int, fs: [Int]) -> Bool:
+  let t = g.pk[pi].t
+  let fi = t.file[fs[0]]
+  let src = p.srcs[fi]
+  let cm = p.comments[fi]
+  var i = t.pos[fs[0]] - 1
+  while i >= 0:
+    let ch = src[i]
+    if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r':
+      i -= 1
+      continue
+    let cs = comment_ending(cm, i + 1)
+    if cs >= 0:
+      i = cs - 1
+      continue
+    break
+  var j = t.end[fs[fs.len - 1]]
+  while j < src.len:
+    let ch = src[j]
+    if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == ',':
+      j += 1
+      continue
+    let ce = comment_starting(cm, j)
+    if ce >= 0:
+      j = ce
+      continue
+    break
+  if i < 0 or j >= src.len: return false
+  return pkg.line_of(p.lines[fi], i) != pkg.line_of(p.lines[fi], j)
+
+fn comment_ending(cm: [Int], end: Int) -> Int:
+  var i = 0
+  while i < cm.len:
+    if cm[i + 1] == end: return cm[i]
+    i += 3
+  return -1
+
+fn comment_starting(cm: [Int], start: Int) -> Int:
+  var i = 0
+  while i < cm.len:
+    if cm[i] == start: return cm[i + 1]
+    i += 3
+  return -1
+
+# ---- sloppyReassign
+
+fn sloppy_reassign(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for s in gc_a.stmts(g, c):
+    if t.k[s] != ast.N_IF: continue
+    let a = t.a[s]
+    if a <= 0 or t.k[a] != ast.N_ASSIGN or t.f[a] != T_ASSIGN: continue
+    let ls = ast.items(t, t.a[a])
+    let rs = ast.items(t, t.b[a])
+    if ls.len != 1 or rs.len != 1: continue
+    let body = ast.items(t, t.a[t.c[s]])
+    if body.len != 1: continue
+    let id = ls[0]
+    if t.k[id] != ast.N_IDENT or nm(g, pi, id) == "": continue
+    let cond = t.b[s]
+    if t.k[cond] != ast.N_BINARY or t.f[cond] != T_NEQ: continue
+    if not (t.k[t.a[cond]] == ast.N_IDENT and nm(g, pi, t.a[cond]) == nm(g, pi, id) and is_ident(g, pi, t.b[cond], "nil")): continue
+    if t.k[body[0]] != ast.N_RETURN: continue
+    for r in ast.items(t, t.a[body[0]]):
+      if t.k[r] == ast.N_IDENT and nm(g, pi, r) == nm(g, pi, id):
+        warn(&c, t.pos[a], "re-assignment to `" + nm(g, pi, id) + "` can be replaced with `" + nm(g, pi, id) + " := " + node_str(p, g, pi, rs[0]) + "`")
+        break
+
+# ---- the local definitions (astwalk's localDefWalker): parameters, results and receiver names,
+# := definitions and var and const declarations in the body, in its order
+
+fn local_defs(g: tc.Prog, c: C, d: Int) -> [Int]:
+  let pi = c.pi
+  let t = g.pk[pi].t
+  var out: [Int] = []
+  let ft = t.c[d]
+  for f in ast.items(t, t.b[ft]):
+    for id in ast.items(t, t.a[f]): out.push(id)
+  if t.c[ft] > 0:
+    for f in ast.items(t, t.c[ft]):
+      for id in ast.items(t, t.a[f]): out.push(id)
+  if t.a[d] > 0 and ast.count(t, t.a[d]) > 0:
+    let r0 = ast.item(t, t.a[d], 0)
+    if t.a[r0] > 0 and ast.count(t, t.a[r0]) > 0: out.push(ast.item(t, t.a[r0], 0))
+  body_defs(g, pi, t.d[d], &out)
+  return out
+
+fn body_defs(g: tc.Prog, pi: Int, n: Int, var out: [Int]):
+  let t = g.pk[pi].t
+  if n <= 0: return
+  let kk = t.k[n]
+  if kk == ast.N_ASSIGN:
+    if t.f[n] != T_DEFINE: return
+    for l in ast.items(t, t.a[n]):
+      if t.k[l] == ast.N_IDENT and gc_a.is_def(g, pi, l): out.push(l)
+    return
+  if kk == ast.N_GENDECL:
+    for sp in ast.items(t, t.a[n]):
+      if t.k[sp] != ast.N_VALUESPEC: return
+      for id in ast.items(t, t.a[sp]): out.push(id)
+    return
+  if kk == ast.N_TYPESWITCH:
+    # (x := y.(type) defines no object: types.Info.Defs has nil for x)
+    body_defs(g, pi, t.a[n], &out)
+    body_defs(g, pi, t.c[n], &out)
+    return
+  for ch in gc_a.kids(t, n): body_defs(g, pi, ch, &out)
+
+# ---- importShadow, builtinShadow
+
+fn std_pkgs() -> [Str]:
+  return "archive/tar archive/zip bufio bytes cmp compress/bzip2 compress/flate compress/gzip compress/lzw compress/zlib container/heap container/list container/ring context crypto crypto/aes crypto/cipher crypto/des crypto/dsa crypto/ecdh crypto/ecdsa crypto/ed25519 crypto/elliptic crypto/fips140 crypto/hkdf crypto/hmac crypto/hpke crypto/md5 crypto/mldsa crypto/mlkem crypto/mlkem/mlkemtest crypto/pbkdf2 crypto/rand crypto/rc4 crypto/rsa crypto/sha1 crypto/sha256 crypto/sha3 crypto/sha512 crypto/subtle crypto/tls crypto/x509 crypto/x509/pkix database/sql database/sql/driver debug/buildinfo debug/dwarf debug/elf debug/gosym debug/macho debug/pe debug/plan9obj embed encoding encoding/ascii85 encoding/asn1 encoding/base32 encoding/base64 encoding/binary encoding/csv encoding/gob encoding/hex encoding/json encoding/json/jsontext encoding/json/v2 encoding/pem encoding/xml errors expvar flag fmt go/ast go/build go/build/constraint go/constant go/doc go/doc/comment go/format go/importer go/parser go/printer go/scanner go/token go/types go/version hash hash/adler32 hash/crc32 hash/crc64 hash/fnv hash/maphash html html/template image image/color image/color/palette image/draw image/gif image/jpeg image/png index/suffixarray io io/fs io/ioutil iter log log/internal log/slog log/slog/internal log/syslog maps math math/big math/bits math/cmplx math/rand math/rand/v2 mime mime/multipart mime/quotedprintable net net/http net/http/cgi net/http/cookiejar net/http/fcgi net/http/httptest net/http/httptrace net/http/httputil net/http/internal net/http/pprof net/mail net/netip net/rpc net/rpc/jsonrpc net/smtp net/textproto net/url os os/exec os/signal os/user path path/filepath plugin reflect regexp regexp/syntax runtime runtime/cgo runtime/coverage runtime/debug runtime/metrics runtime/pprof runtime/race runtime/trace slices sort strconv strings structs sync sync/atomic syscall testing testing/cryptotest testing/fstest testing/iotest testing/quick testing/slogtest testing/synctest text/scanner text/tabwriter text/template text/template/parse time time/tzdata unicode unicode/utf16 unicode/utf8 unique unsafe uuid weak".split(" ")
+
+fn import_shadow(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  let root = g.pk[pi].roots[c.fi]
+  # (the file's imports: local name and path)
+  var names: [Str] = []
+  var paths: [Str] = []
+  for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[root]):
+    let lit = nm(g, pi, g.pk[pi].t.b[im])
+    let path = tc.unquote(lit)
+    var name = ""
+    if g.pk[pi].t.a[im] > 0: name = nm(g, pi, g.pk[pi].t.a[im])
+    else:
+      let q = tc.load_pkg(&g, fs, path, g.pk[pi].std)
+      if q < 0: continue
+      name = g.pk[q].name + ""
+    names.push(name)
+    paths.push(path + "")
+  if names.len == 0: return
+  let std = std_pkgs()
+  for bi in 0..c.bodies.len:
+    for id in local_defs(g, c, c.bodies[bi]):
+      let s = nm(g, pi, id)
+      if s == "_": continue
+      for i in 0..names.len:
+        if names[i] != s: continue
+        if paths[i] in std: warn(&c, g.pk[pi].t.pos[id], "shadow of imported package '" + s + "'")
+        else: warn(&c, g.pk[pi].t.pos[id], "shadow of imported from '" + paths[i] + "' package '" + s + "'")
+
+fn builtin_shadow(g: tc.Prog, var c: C):
+  for bi in 0..c.bodies.len:
+    for id in local_defs(g, c, c.bodies[bi]):
+      let s = nm(g, c.pi, id)
+      if gc_a.is_builtin_name(s): warn(&c, g.pk[c.pi].t.pos[id], "shadowing of predeclared identifier: " + s)
+
+# ---- octalLiteral
+
+fn octal_literal(g: tc.Prog, var c: C):
+  if c.gover > 0 and c.gover < 13: return
+  let t = g.pk[c.pi].t
+  for e in gc_a.exprs(g, c):
+    if t.k[e] != ast.N_BASICLIT or t.f[e] != T_INT: continue
+    let v = nm(g, c.pi, e)
+    if not v.startswith("0") or v.len == 1: continue
+    if v[1] >= '0' and v[1] <= '9': warn(&c, t.pos[e], "use new octal literal style, 0o" + v[1..v.len])
+
+# ---- whyNoLint
+
+# the file's comment groups as go-critic's comment walker visits them (split at /* comments):
+# [first, last] comment indexes
+fn split_groups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  let gs = gc_a.cgroups(p, fi)
+  var out: [Int] = []
+  var gi = 0
+  while gi < gs.len:
+    var run = -1
+    var i = gs[gi]
+    while i <= gs[gi + 1]:
+      if src[cm[i] + 1] == '*':
+        if run >= 0:
+          out.push(run)
+          out.push(i - 3)
+          run = -1
+        out.push(i)
+        out.push(i)
+      elif run < 0: run = i
+      i += 3
+    if run >= 0:
+      out.push(run)
+      out.push(gs[gi + 1])
+    gi += 2
+  return out
+
+fn why_no_lint(var c: C, p: pkg.Pkg):
+  let cm = p.comments[c.fi]
+  let src = p.srcs[c.fi]
+  let gs = split_groups(p, c.fi)
+  var gi = 0
+  while gi < gs.len:
+    let a = gs[gi]
+    let b = gs[gi + 1]
+    gi += 2
+    if src[cm[a] + 1] == '*': continue
+    var i = a
+    while i <= b:
+      let s = src[cm[i]..cm[i + 1]]
+      i += 3
+      let rest = nolint_rest(s)
+      if rest == "\n": continue
+      if not rest.startswith("//") or rest[2..rest.len] == "":
+        warn(&c, cm[a], "include an explanation for nolint directive")
+        break
+
+# `^// *nolint(?::[^ ]+)? *(.*)$`: the (.*), or "\0" when it doesn't match
+fn nolint_rest(s: Str) -> Str:
+  if not s.startswith("//"): return "\n"
+  var i = 2
+  while i < s.len and s[i] == ' ': i += 1
+  if not s[i..s.len].startswith("nolint"): return "\n"
+  i += 6
+  if i + 1 < s.len and s[i] == ':' and s[i + 1] != ' ':
+    i += 1
+    while i < s.len and s[i] != ' ': i += 1
+  while i < s.len and s[i] == ' ': i += 1
+  let rest = s[i..s.len]
+  if rest.find("\n") >= 0: return "\n"
+  return rest
+
+# ---- commentedOutCode
+
+fn commented_out_code(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let cm = p.comments[c.fi]
+  let src = p.srcs[c.fi]
+  let min = pint(c, "commentedoutcode.minlength", 15)
+  let gs0 = gc_a.cgroups(p, c.fi)
+  for bi in 0..c.bodies.len:
+    let d = c.bodies[bi]
+    let ft = t.c[d]
+    let example = ast.count(t, t.b[ft]) == 0 and nm(g, pi, t.b[d]).startswith("Example")
+    var gi = 0
+    while gi < gs0.len:
+      let ga = gs0[gi]
+      let gb = gs0[gi + 1]
+      gi += 2
+      if cm[ga] < t.pos[d] or cm[ga] > t.end[d]: continue
+      # (split at /* comments)
+      var runs: [Int] = []
+      var run = -1
+      var i = ga
+      while i <= gb:
+        if src[cm[i] + 1] == '*':
+          if run >= 0:
+            runs.push(run)
+            runs.push(i - 3)
+            run = -1
+          runs.push(i)
+          runs.push(i)
+        elif run < 0: run = i
+        i += 3
+      if run >= 0:
+        runs.push(run)
+        runs.push(gb)
+      var ri = 0
+      while ri < runs.len:
+        let a = runs[ri]
+        let b = runs[ri + 1]
+        ri += 2
+        let s = deprecated.group_text(src, cm, a, b + 3)
+        if cot_check(s, min, example): warn(&c, cm[a], "may want to remove commented-out code")
+
+fn cot_check(s: Str, min: Int, example: Bool) -> Bool:
+  for m in ["TODO", "http://", "https://", "e.g. "]:
+    if s.find(m) >= 0: return false
+  if rune_count(s) < min and s.find("print") < 0 and s.find("fmt.") < 0 and s.find("log.") < 0: return false
+  if not_quite_call(s): return false
+  if example and s.find("Output:") >= 0: return false
+  let st = parse_stmt(s)
+  if st == 1: return false
+  if st >= 2: return true
+  return parse_stmt("{{ " + s + " }}") == 3
+
+fn is_word(ch: Byte) -> Bool:
+  return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_'
+
+fn is_sp(ch: Byte) -> Bool:
+  return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or int(ch) == 12
+
+# `\w+\s+\([^)]*\)\s*$` anywhere in s
+fn not_quite_call(s: Str) -> Bool:
+  var e = s.len
+  while e > 0 and is_sp(s[e - 1]): e -= 1
+  if e == 0 or s[e - 1] != ')': return false
+  let j = e - 1
+  var lo = j - 1
+  while lo >= 0 and s[lo] != ')': lo -= 1
+  var k = j - 1
+  while k > lo:
+    if s[k] == '(':
+      var w = k - 1
+      var nsp = 0
+      while w >= 0 and is_sp(s[w]):
+        w -= 1
+        nsp += 1
+      if nsp > 0 and w >= 0 and is_word(s[w]): return true
+    k -= 1
+  return false
+
+# strparse.Stmt(s): 0 a parse error or not one statement, 1 a statement go-critic permits (an
+# expression that isn't a call or a receive, a labeled one of those, a type declaration), 2 another
+# statement, 3 a block with statements
+fn parse_stmt(s: Str) -> Int:
+  let src = "package main;func main() {{" + s + "}}"
+  var kw = scan.keywords()
+  var ps = parse.parser(scan.scanner(src, kw), ast.new_ast(), 0)
+  let root = parse.parse_file(&ps)
+  if ps.err.len > 0 or ps.sc.bad.len > 0: return 0
+  let t = ps.t
+  let ds = ast.items(t, t.c[root])
+  if ds.len == 0 or t.k[ds[0]] != ast.N_FUNCDECL: return 0
+  # (go/parser's own errors that vgolint's parser leaves to the type checker: go and defer of
+  # something that isn't a call, or is a parenthesized one)
+  for x in 0..t.k.len:
+    if (t.k[x] == ast.N_DEFER or t.k[x] == ast.N_GO) and t.a[x] > 0 and t.k[t.a[x]] != ast.N_CALL: return 0
+  let body = ast.items(t, t.a[t.d[ds[0]]])
+  if body.len != 1: return 0
+  var st = body[0]
+  if t.k[st] == ast.N_BLOCK: return 3 if ast.count(t, t.a[st]) > 0 else 2
+  while t.k[st] == ast.N_LABELED: st = t.b[st]
+  if t.k[st] == ast.N_EXPRSTMT:
+    let x = t.a[st]
+    if t.k[x] == ast.N_CALL: return 2
+    if t.k[x] == ast.N_UNARY and t.f[x] == T_ARROW: return 2
+    return 1
+  if t.k[st] == ast.N_DECLSTMT and t.f[t.a[st]] == K_TYPE: return 1
+  return 2
+
+fn rune_count(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if (s[i] & 192) != 128: n += 1
+  return n

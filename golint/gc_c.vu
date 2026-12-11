@@ -1,0 +1,640 @@
+# More of go-critic v0.15.0's non-default Go checkers (style, opinionated and experimental ones),
+# as gc_b.vu has the first.
+
+import ast
+import tc
+import pkg
+import scan
+import format
+import gc_a
+import gc_b
+import deprecated
+from gc_core import C, warn, k, nm, is_ident, items, unparen, text, node_str, qualified_name, obj_of, ty, uty, under, aeq, side_free, sub, pint, pbool, cval, is_type_expr, basic_size
+from scan import T_ASSIGN, T_DEFINE, T_NEQ, T_EQL, T_LSS, T_GTR, T_LEQ, T_GEQ, T_LAND, T_LOR, T_AND, T_INT, T_INC, K_BREAK, K_CONTINUE, K_FALLTHROUGH, K_GOTO, K_TYPE, K_IMPORT
+
+# a statement as go/printer prints it alone (the simple statements of init clauses)
+fn stmt_str(p: pkg.Pkg, g: tc.Prog, pi: Int, s: Int) -> Str:
+  let t = g.pk[pi].t
+  if t.k[s] == ast.N_INCDEC: return node_str(p, g, pi, t.a[s]) + ("++" if t.f[s] == T_INC else "--")
+  return gc_a.stmt_str(p, g, pi, s)
+
+# ---- emptyFallthrough
+
+fn empty_fallthrough(g: tc.Prog, var c: C):
+  let t = g.pk[c.pi].t
+  for s in gc_a.stmts(g, c):
+    if t.k[s] != ast.N_SWITCH: continue
+    let cs = ast.items(t, t.c[s])
+    var prev_default = false
+    var i = cs.len - 1
+    while i >= 0:
+      let cc = cs[i]
+      i -= 1
+      var w = false
+      let body = ast.items(t, t.b[cc])
+      if body.len == 1 and t.k[body[0]] == ast.N_BRANCH and t.f[body[0]] == K_FALLTHROUGH:
+        w = true
+        if prev_default: warn(&c, t.pos[body[0]], "remove empty case containing only fallthrough to default case")
+        elif t.a[cc] >= 0: warn(&c, t.pos[body[0]], "replace empty case containing only fallthrough with expression list")
+      if not w: prev_default = t.a[cc] < 0
+
+# ---- hexLiteral
+
+fn hex_literal(g: tc.Prog, var c: C):
+  let t = g.pk[c.pi].t
+  for e in gc_a.exprs(g, c):
+    if t.k[e] != ast.N_BASICLIT or t.f[e] != T_INT: continue
+    let v = nm(g, c.pi, e)
+    if v.len < 3: continue
+    if v.startswith("0X"):
+      warn(&c, t.pos[e], "prefer 0x over 0X, s/" + v + "/0x" + v[2..v.len] + "/")
+      continue
+    let d = v[2..v.len]
+    if gc_a.lower_ascii(d) != d and gc_a.upper_ascii(d) != d: warn(&c, t.pos[e], "don't mix hex literal letter digits casing")
+
+# ---- initClause
+
+fn init_clause(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let t = g.pk[c.pi].t
+  for s in gc_a.stmts(g, c):
+    let kk = t.k[s]
+    if kk != ast.N_IF and kk != ast.N_SWITCH: continue
+    let ini = t.a[s]
+    if ini <= 0 or t.k[ini] == ast.N_ASSIGN: continue
+    warn(&c, t.pos[s], "consider to move `" + stmt_str(p, g, c.pi, ini) + "` before " + ("if" if kk == ast.N_IF else "switch"))
+
+# ---- nestingReduce
+
+fn nesting_reduce(g: tc.Prog, var c: C):
+  let t = g.pk[c.pi].t
+  let width = pint(c, "nestingreduce.bodywidth", 5)
+  for s in gc_a.stmts(g, c):
+    if t.k[s] != ast.N_FOR and t.k[s] != ast.N_RANGE: continue
+    let body = ast.items(t, t.a[t.d[s]])
+    if body.len != 1 or t.k[body[0]] != ast.N_IF: continue
+    let st = body[0]
+    if ast.count(t, t.a[t.c[st]]) >= width and t.d[st] <= 0: warn(&c, t.pos[st], "invert if cond, replace body with `continue`, move old body after the statement")
+
+# ---- ptrToRefParam
+
+fn ptr_to_ref_param(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for bi in 0..c.bodies.len:
+    let ft = g.pk[pi].t.c[c.bodies[bi]]
+    var fields: [Int] = []
+    for f in items(g, pi, g.pk[pi].t.b[ft]): fields.push(f)
+    if g.pk[pi].t.c[ft] > 0:
+      for f in items(g, pi, g.pk[pi].t.c[ft]): fields.push(f)
+    for f in fields:
+      let te = g.pk[pi].t.b[f]
+      let typ = tc.type_expr(&g, fs, pi, c.fi, te)
+      if typ <= 0 or g.tk[typ] != tc.TY_PTR: continue
+      let el = g.ta[typ]
+      var refk = false
+      if el > 0:
+        let ek = g.tk[el]
+        if ek == tc.TY_MAP or ek == tc.TY_CHAN or ek == tc.TY_IFACE: refk = true
+        elif ek == tc.TY_NAMED:
+          let u = under(&g, fs, el)
+          refk = u > 0 and g.tk[u] == tc.TY_IFACE
+      if not refk: continue
+      let names = items(g, pi, g.pk[pi].t.a[f])
+      if names.len == 0: warn(&c, g.pk[pi].t.pos[f], "consider to make non-pointer type for `" + node_str(p, g, pi, te) + "`")
+      for id in names: warn(&c, g.pk[pi].t.pos[id], "consider `" + nm(g, pi, id) + "' to be of non-pointer type")
+
+# ---- todoCommentWithoutDetail
+
+fn is_space_b(ch: Byte) -> Bool:
+  return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or int(ch) == 12
+
+# `^(//|/\*)?\s*(TODO|FIX|FIXME|BUG)\s*(\*/)?$`
+fn bare_todo(s: Str) -> Bool:
+  var i = 0
+  if s.startswith("//") or s.startswith("/*"): i = 2
+  while i < s.len and is_space_b(s[i]): i += 1
+  var j = i
+  while j < s.len and s[j] >= 'A' and s[j] <= 'Z': j += 1
+  if not (s[i..j] in ["TODO", "FIX", "FIXME", "BUG"]): return false
+  while j < s.len and is_space_b(s[j]): j += 1
+  if s[j..s.len] == "*/": j = s.len
+  return j == s.len
+
+fn todo_without_detail(var c: C, p: pkg.Pkg):
+  let cm = p.comments[c.fi]
+  let src = p.srcs[c.fi]
+  let gs = gc_b.split_groups(p, c.fi)
+  var gi = 0
+  while gi < gs.len:
+    var i = gs[gi]
+    while i <= gs[gi + 1]:
+      if bare_todo(src[cm[i]..cm[i + 1]]):
+        warn(&c, cm[gs[gi]], "may want to add detail/assignee to this TODO/FIXME/BUG comment")
+        break
+      i += 3
+    gi += 2
+
+# ---- tooManyResultsChecker
+
+fn too_many_results(g: tc.Prog, var c: C):
+  let t = g.pk[c.pi].t
+  let max = pint(c, "toomanyresultschecker.maxresults", 5)
+  for bi in 0..c.bodies.len:
+    let d = c.bodies[bi]
+    let rl = t.c[t.c[d]]
+    if rl <= 0: continue
+    var n = 0
+    for f in ast.items(t, rl):
+      let names = ast.count(t, t.a[f]) if t.a[f] > 0 else 0
+      n += names if names > 0 else 1
+    if n > max: warn(&c, t.pos[d], "function has more than {max} results, consider to simplify the function")
+
+# ---- typeAssertChain
+
+fn type_assert_of(g: tc.Prog, pi: Int, s: Int) -> Int:
+  let t = g.pk[pi].t
+  let a = t.a[s]
+  if a <= 0 or t.k[a] != ast.N_ASSIGN: return -1
+  let ls = ast.items(t, t.a[a])
+  let rs = ast.items(t, t.b[a])
+  if ls.len != 2 or rs.len != 1: return -1
+  if t.k[ls[0]] != ast.N_IDENT or t.f[a] != T_DEFINE: return -1
+  if not aeq(g, pi, ls[1], t.b[s]): return -1
+  if t.k[rs[0]] != ast.N_TYPEASSERT: return -1
+  return rs[0]
+
+fn type_assert_chain(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for bi in 0..c.bodies.len:
+    var visited: {Int: Bool} = {}
+    for s in sub(g, pi, t.d[c.bodies[bi]]):
+      if t.k[s] != ast.N_IF or s in visited or t.a[s] <= 0: continue
+      var ta = type_assert_of(g, pi, s)
+      if ta < 0: continue
+      var types: [Int] = [t.b[ta]]
+      var count = 1
+      let x = t.a[ta]
+      var cur = s
+      while true:
+        let e = t.d[cur]
+        if e <= 0 or t.k[e] != ast.N_IF: break
+        let a2 = type_assert_of(g, pi, e)
+        if a2 < 0: break
+        if gc_a.set_has(g, pi, types, t.b[a2]):
+          count = 0
+          break
+        types.push(t.b[a2])
+        if not aeq(g, pi, x, t.a[a2]):
+          count = 0
+          break
+        cur = e
+        count += 1
+        visited[e] = true
+      if count >= 2: warn(&c, t.pos[s], "rewrite if-else to type switch statement")
+
+# ---- typeDefFirst
+
+fn recv_type_name(g: tc.Prog, pi: Int, e: Int) -> Str:
+  let t = g.pk[pi].t
+  let kk = t.k[e]
+  if kk == ast.N_STAR or kk == ast.N_INDEX: return recv_type_name(g, pi, t.a[e])
+  if kk == ast.N_IDENT: return nm(g, pi, e)
+  return ""
+
+fn type_def_first(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let root = g.pk[pi].roots[c.fi]
+  var tracked: {Str: Bool} = {}
+  for d in ast.items(t, t.c[root]):
+    if t.k[d] == ast.N_FUNCDECL:
+      if t.a[d] <= 0 or ast.count(t, t.a[d]) == 0: continue
+      tracked[recv_type_name(g, pi, t.b[ast.item(t, t.a[d], 0)])] = true
+    elif t.k[d] == ast.N_GENDECL and t.f[d] == K_TYPE:
+      for sp in ast.items(t, t.a[d]):
+        let name = nm(g, pi, t.a[sp])
+        if name in tracked: warn(&c, t.pos[d], "definition of type '" + name + "' should appear before its methods")
+
+# ---- unlabelStmt
+
+fn can_break_from(kk: Int) -> Bool:
+  return kk == ast.N_RANGE or kk == ast.N_FOR or kk == ast.N_SWITCH or kk == ast.N_TYPESWITCH or kk == ast.N_SELECT
+
+# the statements' body: a block node or a list of clauses
+fn body_of(t: ast.Ast, n: Int) -> Int:
+  let kk = t.k[n]
+  if kk == ast.N_RANGE or kk == ast.N_FOR: return t.d[n]
+  if kk == ast.N_SWITCH or kk == ast.N_TYPESWITCH: return t.c[n]
+  if kk == ast.N_SELECT: return t.a[n]
+  return -1
+
+fn uses_label(g: tc.Prog, pi: Int, body: Int, name: Str) -> Bool:
+  let t = g.pk[pi].t
+  for x in sub(g, pi, body):
+    if t.k[x] == ast.N_BRANCH and t.a[x] > 0 and nm(g, pi, t.a[x]) == name and (t.f[x] == K_CONTINUE or t.f[x] == K_BREAK): return true
+  return false
+
+fn unlabel_stmt(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for bi in 0..c.bodies.len:
+    let body = t.d[c.bodies[bi]]
+    let all = sub(g, pi, body)
+    var has_goto = false
+    for x in all:
+      if t.k[x] == ast.N_BRANCH and t.f[x] == K_GOTO:
+        has_goto = true
+        break
+    if has_goto: continue
+    for s in all:
+      if t.k[s] != ast.N_LABELED: continue
+      let st = t.b[s]
+      if st <= 0 or not can_break_from(t.k[st]): continue
+      let name = nm(g, pi, t.a[s])
+      var used = false
+      for n in sub(g, pi, body_of(t, st)):
+        if can_break_from(t.k[n]) and uses_label(g, pi, body_of(t, n), name):
+          used = true
+          break
+      if not used:
+        warn(&c, t.pos[s], "label " + name + " is redundant")
+        continue
+      if t.k[st] != ast.N_FOR and t.k[st] != ast.N_RANGE: continue
+      let bl = ast.items(t, t.a[body_of(t, st)])
+      if bl.len == 0: continue
+      let last = bl[bl.len - 1]
+      if t.k[last] != ast.N_FOR and t.k[last] != ast.N_RANGE: continue
+      let br = find_continue(g, pi, body_of(t, last), name)
+      if br > 0: warn(&c, t.pos[br], "change `continue " + name + "` to `break`")
+
+# the first `continue name` in n's subtree, not looking into select statements
+fn find_continue(g: tc.Prog, pi: Int, n: Int, name: Str) -> Int:
+  let t = g.pk[pi].t
+  if n <= 0: return -1
+  if t.k[n] == ast.N_BRANCH and t.f[n] == K_CONTINUE and t.a[n] > 0 and nm(g, pi, t.a[n]) == name: return n
+  if t.k[n] == ast.N_SELECT: return -1
+  for ch in gc_a.kids(t, n):
+    let r = find_continue(g, pi, ch, name)
+    if r > 0: return r
+  return -1
+
+# ---- unnecessaryBlock
+
+fn has_definitions(t: ast.Ast, b: Int) -> Bool:
+  for s in ast.items(t, t.a[b]):
+    if t.k[s] == ast.N_ASSIGN and t.f[s] == T_DEFINE: return true
+    if t.k[s] == ast.N_DECLSTMT and ast.count(t, t.a[t.a[s]]) != 0: return true
+  return false
+
+fn unnecessary_block(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for bi in 0..c.bodies.len:
+    for n in sub(g, pi, t.d[c.bodies[bi]]):
+      let kk = t.k[n]
+      var list = -1
+      if kk == ast.N_BLOCK: list = t.a[n]
+      elif kk == ast.N_CASE or kk == ast.N_COMM: list = t.b[n]
+      else: continue
+      let ss = ast.items(t, list)
+      if (kk == ast.N_CASE or kk == ast.N_COMM) and ss.len == 1 and t.k[ss[0]] == ast.N_BLOCK:
+        warn(&c, t.pos[ss[0]], "case statement doesn't require a block statement")
+        continue
+      for s in ss:
+        if t.k[s] == ast.N_BLOCK and not has_definitions(t, s): warn(&c, t.pos[s], "block doesn't have definitions, can be simply deleted")
+
+# ---- unnecessaryDefer
+
+type Ud:
+  is_func: Bool
+
+fn unnecessary_defer(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  for bi in 0..c.bodies.len:
+    var st = Ud(true)
+    ud_walk(&g, fs, &c, p, g.pk[c.pi].t.d[c.bodies[bi]], &st)
+
+# ast.Walk with go-critic's visitor: the flag is set by every node visited (and cleared after each
+# node's children)
+fn ud_walk(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, n: Int, var st: Ud):
+  let kk = g.pk[c.pi].t.k[n]
+  if kk == ast.N_FUNCLIT: st.is_func = true
+  elif kk == ast.N_BLOCK: ud_check(&g, fs, &c, p, n, st.is_func)
+  else: st.is_func = false
+  for ch in gc_a.kids(g.pk[c.pi].t, n): ud_walk(&g, fs, &c, p, ch, &st)
+  st.is_func = false
+
+fn ud_check(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, b: Int, is_func: Bool):
+  let pi = c.pi
+  let ss = items(g, pi, g.pk[pi].t.a[b])
+  var explicit = false
+  var ri = ss.len
+  for i in 0..ss.len:
+    if g.pk[pi].t.k[ss[i]] != ast.N_RETURN: continue
+    explicit = true
+    var trivial = true
+    for e in items(g, pi, g.pk[pi].t.a[ss[i]]):
+      if cval(&g, fs, c, e).k == 0:
+        trivial = false
+        break
+    if not trivial: continue
+    ri = i
+    break
+  if ri == 0: return
+  let d = ss[ri - 1]
+  if g.pk[pi].t.k[d] != ast.N_DEFER: return
+  if not (is_func or explicit): return
+  let call = g.pk[pi].t.a[d]
+  var s = "defer " + node_str(p, g, pi, call)
+  let f = g.pk[pi].t.a[call]
+  if g.pk[pi].t.k[f] == ast.N_FUNCLIT: s = "defer " + format.expr(g.pk[pi].t, g.pk[pi].t.a[f]) + "{{...}}(...)"
+  warn(&c, g.pk[pi].t.pos[d], s + " is placed just before return")
+
+# ---- weakCond
+
+fn weak_cond(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let es = gc_a.exprs(g, c)
+  for e in es:
+    if g.pk[pi].t.k[e] != ast.N_BINARY: continue
+    let lhs = unparen(g, pi, g.pk[pi].t.a[e])
+    if g.pk[pi].t.k[lhs] != ast.N_BINARY: continue
+    let rhs = unparen(g, pi, g.pk[pi].t.b[e])
+    let x = g.pk[pi].t.a[lhs]
+    let xt = ty(&g, fs, c, x)
+    if xt <= 0 or g.tk[xt] != tc.TY_SLICE: continue
+    if not is_ident(g, pi, g.pk[pi].t.b[lhs], "nil"): continue
+    let op = g.pk[pi].t.f[e]
+    let lop = g.pk[pi].t.f[lhs]
+    if not ((op == T_LAND and lop == T_NEQ) or (op == T_LOR and lop == T_EQL)): continue
+    var indexed = false
+    for n in sub(g, pi, rhs):
+      if g.pk[pi].t.k[n] == ast.N_INDEX and aeq(g, pi, x, g.pk[pi].t.a[n]):
+        indexed = true
+        break
+    if indexed: warn(&c, g.pk[pi].t.pos[e], "suspicious `" + node_str(p, g, pi, e) + "`; nil check may not be enough, check for len")
+
+# ---- deferInLoop
+
+fn defer_in_loop(g: tc.Prog, var c: C):
+  for bi in 0..c.bodies.len: dil_walk(g, &c, g.pk[c.pi].t.d[c.bodies[bi]], false)
+
+fn dil_walk(g: tc.Prog, var c: C, n: Int, in_for: Bool):
+  let t = g.pk[c.pi].t
+  let kk = t.k[n]
+  if kk == ast.N_DEFER and in_for: warn(&c, t.pos[n], "Possible resource leak, 'defer' is called in the 'for' loop")
+  if kk == ast.N_FUNCLIT:
+    dil_walk(g, &c, t.b[n], false)
+    return
+  let f = in_for or kk == ast.N_FOR or kk == ast.N_RANGE
+  for ch in gc_a.kids(t, n): dil_walk(g, &c, ch, f)
+
+# ---- nilValReturn
+
+fn nil_val_return(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for s in gc_a.stmts(g, c):
+    if t.k[s] != ast.N_IF: continue
+    let body = ast.items(t, t.a[t.c[s]])
+    if body.len != 1 or t.k[body[0]] != ast.N_RETURN: continue
+    let cond = t.b[s]
+    if t.k[cond] != ast.N_BINARY or t.f[cond] != T_EQL: continue
+    let x = t.a[cond]
+    if not side_free(g, pi, x) or qualified_name(g, pi, t.b[cond]) != "nil": continue
+    for r in ast.items(t, t.a[body[0]]):
+      if aeq(g, pi, x, r):
+        warn(&c, t.pos[body[0]], "returned expr is always nil; replace " + node_str(p, g, pi, x) + " with nil")
+        break
+
+# ---- builtinShadowDecl
+
+fn builtin_shadow_decl(g: tc.Prog, var c: C):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let root = g.pk[pi].roots[c.fi]
+  for d in ast.items(t, t.c[root]):
+    var ids: [Int] = []
+    if t.k[d] == ast.N_FUNCDECL:
+      if t.a[d] <= 0: ids.push(t.b[d])
+    elif t.k[d] == ast.N_GENDECL:
+      for sp in ast.items(t, t.a[d]):
+        if t.k[sp] == ast.N_VALUESPEC:
+          for id in ast.items(t, t.a[sp]): ids.push(id)
+        elif t.k[sp] == ast.N_TYPESPEC: ids.push(t.a[sp])
+    for id in ids:
+      if gc_a.is_builtin_name(nm(g, pi, id)): warn(&c, t.pos[id], "shadowing of predeclared identifier: " + nm(g, pi, id))
+
+# ---- dupImport
+
+fn dup_import(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let root = g.pk[pi].roots[c.fi]
+  var byp: {Str: [Int]} = {}
+  var order: [Str] = []
+  for im in ast.items(t, t.b[root]):
+    let path = nm(g, pi, t.b[im])
+    if not (path in byp):
+      byp[path + ""] = []
+      order.push(path + "")
+    byp[path].push(im)
+  for path in order:
+    let l = byp[path]
+    if l.len == 1: continue
+    var msg = "package is imported {l.len} times under different aliases on lines"
+    for i in 0..l.len:
+      if i == l.len - 1: msg += " and"
+      elif i > 0: msg += ","
+      msg += " {pkg.line_of(p.lines[c.fi], t.pos[l[i]])}"
+    for im in l: warn(&c, t.pos[im], msg)
+
+# ---- docStub
+
+fn doc_stub(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let root = g.pk[pi].roots[c.fi]
+  for d in ast.items(t, t.c[root]):
+    if t.k[d] == ast.N_FUNCDECL: stub_doc(g, &c, p, t.pos[d], t.b[d], t.pos[d], false)
+    elif t.k[d] == ast.N_GENDECL and t.f[d] == K_TYPE:
+      let sps = ast.items(t, t.a[d])
+      if sps.len == 1: stub_doc(g, &c, p, t.pos[sps[0]], t.a[sps[0]], t.pos[d], true)
+      if t.s[d] == 1:
+        for sp in sps: stub_doc(g, &c, p, t.pos[sp], t.a[sp], t.pos[sp], true)
+
+# the doc comment of the node at doc_pos (a declaration's or, in parentheses, a spec's)
+fn stub_doc(g: tc.Prog, var c: C, p: pkg.Pkg, at: Int, sym: Int, doc_pos: Int, article: Bool):
+  let name = nm(g, c.pi, sym)
+  if not gc_a.is_exported(name): return
+  let src = p.srcs[c.fi]
+  let cm = p.comments[c.fi]
+  let gr = deprecated_doc(src, cm, doc_pos)
+  if gr < 0: return
+  var line = trim_space(src[cm[gr] + 2..cm[gr + 1]])
+  if article:
+    for a in ["The ", "An ", "A "]:
+      if line.startswith(a):
+        line = line[a.len..line.len]
+        break
+  if not line.startswith(name): return
+  let rest = gc_a.lower_ascii(trim_space(line[name.len..line.len]))
+  if rest in ["...", ".", "xxx", "xxx.", "whatever", "whatever."]: warn(&c, at, "silencing go lint doc-comment warnings is unadvised")
+
+fn deprecated_doc(src: Str, cm: [Int], pos: Int) -> Int:
+  let gr = deprecated.doc_group(src, cm, pos)
+  if gr.len == 0: return -1
+  return gr[0]
+
+# ---- commentedOutImport
+
+fn commented_out_import(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  let root = g.pk[pi].roots[c.fi]
+  let src = p.srcs[c.fi]
+  let cm = p.comments[c.fi]
+  let gs = gc_a.cgroups(p, c.fi)
+  for d in ast.items(t, t.c[root]):
+    if t.k[d] != ast.N_GENDECL or t.f[d] != K_IMPORT: break
+    if t.s[d] != 1: break
+    # (the parentheses: the first "(" after the keyword, the decl's last byte)
+    let lp = src.find("(", t.pos[d])
+    let rp = t.end[d] - 1
+    var gi = 0
+    while gi < gs.len:
+      let a = gs[gi]
+      gi += 2
+      if cm[a] > rp: break
+      if cm[a] < lp: continue
+      var i = a
+      while i <= gs[gi - 1]:
+        for m in import_matches(src[cm[i]..cm[i + 1]]): warn(&c, cm[i], "remove commented-out \"" + m + "\" import")
+        i += 3
+
+# `(?m)^(?://|/\*)?\s*"([a-zA-Z0-9_/]+)"\s*(?:\*/)?$`: every match's path
+fn import_matches(s: Str) -> [Str]:
+  var out: [Str] = []
+  var at = 0
+  while at <= s.len:
+    # (a match starts at a line start; the leftmost one)
+    var found = false
+    var st = at
+    while st <= s.len and not found:
+      if st == 0 or s[st - 1] == '\n':
+        let r = import_at(s, st)
+        if r.len == 2:
+          out.push(r[0])
+          at = int(r[1]) else s.len
+          if at == st: at += 1
+          found = true
+      if not found: st += 1
+    if not found: break
+  return out
+
+# [path, end] for a match at i, or []
+fn import_at(s: Str, i0: Int) -> [Str]:
+  var i = i0
+  if s[i..s.len].startswith("//") or s[i..s.len].startswith("/*"): i += 2
+  # (the optional prefix may also be skipped: try without it when the rest fails)
+  let r = import_rest(s, i)
+  if r.len == 2 or i == i0: return r
+  return import_rest(s, i0)
+
+fn import_rest(s: Str, i0: Int) -> [Str]:
+  var i = i0
+  # (\s* is greedy and may cross lines; backtracking can't help since a quote must follow)
+  while i < s.len and is_space_b(s[i]): i += 1
+  if i >= s.len or s[i] != '"': return []
+  var j = i + 1
+  while j < s.len and (gc_b.is_word(s[j]) or s[j] == '/'): j += 1
+  if j == i + 1 or j >= s.len or s[j] != '"': return []
+  let path = s[i + 1..j]
+  # \s*(?:\*/)?$ with $ at a line end or the text end: the longest that works
+  var e = j + 1
+  var best = -1
+  var q = e
+  while true:
+    if q == s.len or s[q] == '\n': best = q
+    if q + 1 < s.len + 1 and s[q..s.len].startswith("*/"):
+      let q2 = q + 2
+      if q2 == s.len or s[q2] == '\n': best = q2 if q2 > best else best
+    if q < s.len and is_space_b(s[q]): q += 1
+    else: break
+  if best < 0: return []
+  return [path, "{best}"]
+
+# ---- methodExprCall
+
+fn method_expr_call(g: tc.Prog, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for e in gc_a.exprs(g, c):
+    if t.k[e] != ast.N_CALL: continue
+    let s = t.a[e]
+    if t.k[s] != ast.N_SELECTOR: continue
+    let as = ast.items(t, t.b[e])
+    if as.len < 1 or is_ident(g, pi, as[0], "nil"): continue
+    if not is_type_expr(g, pi, t.a[s]): continue
+    var x = as[0]
+    if t.k[x] == ast.N_UNARY and t.f[x] == T_AND: x = t.a[x]
+    var xs = node_str(p, g, pi, x)
+    let xk = t.k[x]
+    if xk == ast.N_BINARY or xk == ast.N_UNARY or xk == ast.N_STAR or xk == ast.N_KEYVALUE: xs = "(" + xs + ")"
+    warn(&c, t.pos[e], "consider to change `" + node_str(p, g, pi, s) + "` to `" + xs + "." + nm(g, pi, t.b[s]) + "`")
+
+# ---- truncateCmp
+
+fn info_of(b: Int) -> Str:
+  if b == tc.B_BOOL: return "b"
+  if b >= tc.B_INT and b <= tc.B_INT64: return "i"
+  if b >= tc.B_UINT and b <= tc.B_UINTPTR: return "u"
+  if b == tc.B_FLOAT32 or b == tc.B_FLOAT64: return "f"
+  if b == tc.B_COMPLEX64 or b == tc.B_COMPLEX128: return "c"
+  if b == tc.B_STRING: return "s"
+  return "?{b}"
+
+fn basic_name(b: Int) -> Str:
+  let names = ["", "bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32", "float64", "complex64", "complex128", "string"]
+  if b > 0 and b < names.len: return names[b]
+  return ""
+
+fn trunc_cast(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  if k(g, pi, x) != ast.N_CALL: return false
+  let f = g.pk[pi].t.a[x]
+  return k(g, pi, f) == ast.N_IDENT and nm(g, pi, f) in ["int8", "int16", "int32", "uint8", "uint16", "uint32"]
+
+fn truncate_cmp(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  let skip_arch = pbool(c, "truncatecmp.skiparchdependent", true)
+  for e in gc_a.exprs(g, c):
+    if g.pk[pi].t.k[e] != ast.N_BINARY: continue
+    let op = g.pk[pi].t.f[e]
+    if not (op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ or op == T_EQL or op == T_NEQ): continue
+    let l = g.pk[pi].t.a[e]
+    let r = g.pk[pi].t.b[e]
+    if k(g, pi, l) == ast.N_BASICLIT or k(g, pi, r) == ast.N_BASICLIT: continue
+    let lc = trunc_cast(g, pi, l)
+    let rc = trunc_cast(g, pi, r)
+    if lc == rc: continue
+    let xcast = l if lc else r
+    let y = r if lc else l
+    let as = items(g, pi, g.pk[pi].t.b[xcast])
+    if as.len != 1: continue
+    let xt = uty(&g, fs, c, as[0])
+    if xt <= 0 or g.tk[xt] != tc.TY_BASIC: continue
+    let xi = info_of(xt)
+    if xi != "i" and xi != "u": continue
+    let yt = uty(&g, fs, c, y)
+    if yt <= 0 or g.tk[yt] != tc.TY_BASIC or info_of(yt) != xi: continue
+    let xs = basic_size(xt)
+    let ys = basic_size(yt)
+    if xs <= ys: continue
+    if skip_arch and (xt == tc.B_INT or xt == tc.B_UINT or xt == tc.B_UINTPTR): continue
+    warn(&c, g.pk[pi].t.pos[xcast], "truncation in comparison {xs * 8}->{ys * 8} bit; cast the other operand to " + basic_name(xt) + " instead")
+
+fn trim_space(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and is_space_b(s[a]): a += 1
+  while b > a and is_space_b(s[b - 1]): b -= 1
+  return s[a..b]

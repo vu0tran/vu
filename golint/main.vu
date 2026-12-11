@@ -22,6 +22,7 @@ import ssa
 import errcheck
 import unused
 import revive
+import gocritic
 import resolve
 import vet
 import sc
@@ -181,6 +182,7 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false))
   if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues)
   if cfg.is_enabled(c, "revive"): revive.run(&g, fs, pi, p, c, &issues)
+  if cfg.is_enabled(c, "gocritic"): gocritic.run(&g, fs, pi, p, c, gover, &issues)
   let want_vet = cfg.is_enabled(c, "govet")
   let want_sc = cfg.is_enabled(c, "staticcheck")
   var w = vet.Walk([], [])
@@ -326,6 +328,20 @@ fn sort_edits(var edits: [Edit], var at: Int):
     out.push(Edit(e.start, e.end, e.after + "", e.idx))
   edits = out
 
+# validateEdits as the fixer reports it: the edits sorted stably by start and end (diff.SortEdits),
+# and the last adjacent pair that overlaps and isn't one edit twice ([] when none does)
+fn own_conflict(edits: [Edit]) -> [Edit]:
+  var order: [Int] = []
+  for i in 0..edits.len: order.push(i)
+  order.sort(by: fn(a, b) => edits[a].start < edits[b].start or (edits[a].start == edits[b].start and (edits[a].end < edits[b].end or (edits[a].end == edits[b].end and a < b))))
+  var out: [Edit] = []
+  for i in 1..order.len:
+    let pv = edits[order[i - 1]]
+    let cu = edits[order[i]]
+    if pv.start == cu.start and pv.end == cu.end and pv.after == cu.after: continue
+    if pv.end > cu.start: out = [Edit(pv.start, pv.end, pv.after + "", pv.idx), Edit(cu.start, cu.end, cu.after + "", cu.idx)]
+  return out
+
 fn apply_edits(src: Str, edits: [Edit]) -> Str:
   var pos = 0
   var result = ""
@@ -425,12 +441,11 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
       for ln in linters:
         var eds: [Edit] = []
         for e in by_file[path][ln]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
-        var at = -1
-        sort_edits(&eds, &at)
-        if at >= 0:
+        let cf = own_conflict(eds)
+        if cf.len == 2:
           excluded[ln] = true
           let ap = cfg.abs_path(c.cwd, path)
-          fix_warning("Changes related to " + gq(ln) + " are skipped for the file " + gq(ap) + ": " + conflict_text(ap, src, ln, ln, eds[at - 1], eds[at]))
+          fix_warning("Changes related to " + gq(ln) + " are skipped for the file " + gq(ap) + ": " + conflict_text(ap, src, ln, ln, cf[0], cf[1]))
       for xi in 0..linters.len:
         for yi in xi + 1..linters.len:
           let x = linters[xi]
@@ -1592,17 +1607,31 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     let rc = revive.conf_of(c)
     for nm in rc.order:
       if nm in rc.rules and not revive.implemented(nm): rskip.push(nm + "")
-  if strict and skipped.len + vskip.len + rskip.len > 0:
+  var gskip: [Str] = []
+  if cfg.is_enabled(c, "gocritic"):
+    let gc = gocritic.conf_of(c)
+    for w in gc.warns: eprint("level=warning msg=\"[linters_context] " + w + "\"")
+    if gc.err != "":
+      eprint("level=error msg=\"[linters_context] gocritic: invalid settings: " + gc.err + "\"")
+      exit(3)
+    if gc.run_err != "":
+      eprint("level=warning msg=\"[runner] Can't run linter goanalysis_metalinter: " + gc.run_err + "\"")
+      eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
+      exit(3)
+    gskip = gocritic.skipped(c)
+  if strict and skipped.len + vskip.len + rskip.len + gskip.len > 0:
     var all: [Str] = []
     for n in skipped: all.push(n + "")
     for n in vskip: all.push("govet " + n)
     for n in rskip: all.push("revive " + n)
+    for n in gskip: all.push("gocritic " + n)
     eprint("level=error msg=\"[vgolint] VGOLINT_REQUIRE_ALL: not implemented: " + ", ".join(all) + "\"")
     exit(3)
   if not quiet:
     if skipped.len > 0: eprint("level=warning msg=\"[vgolint] linters not implemented yet, skipped: " + ", ".join(skipped) + "\"")
     if vskip.len > 0: eprint("level=warning msg=\"[vgolint] govet analyzers not implemented yet, skipped: " + ", ".join(vskip) + "\"")
     if rskip.len > 0: eprint("level=warning msg=\"[vgolint] revive rules not implemented yet, skipped: " + ", ".join(rskip) + "\"")
+    if gskip.len > 0: eprint("level=warning msg=\"[vgolint] gocritic checks not implemented yet, skipped: " + ", ".join(gskip) + "\"")
   var package_args: [Str] = []
   if c.tests: package_args.push("-test")
   if c.build_tags.len > 0: package_args.push("-tags=" + ",".join(c.build_tags))

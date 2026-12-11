@@ -1,0 +1,608 @@
+# go-critic v0.15.0's embedded ruleguard rule groups that golangci-lint leaves off by default
+# (experimental and performance ones), matched by hand as gc_r.vu matches the default ones.
+
+import ast
+import tc
+import pkg
+import gc_r
+import gc_core
+from gc_core import C, warn, warn_fix, k, nm, is_ident, items, unparen, text, obj_of, pkg_path_of, is_sym, is_call_of, cargs, ty, under, cval, is_const, aeq, pure, lit_key, named, implements
+from gc_r import tx, trunc, suggest, suggest_at, is_int, is_minus1, is_ident_call, method_call, is_sel_text, type_is, block_lists, is_assign1, lhs0, rhs0, bytes_conv, string_conv
+from scan import T_ASSIGN, T_DEFINE, T_ADD, T_MUL, T_QUO, T_EQL, T_NEQ, T_LSS, T_GTR, T_INC, T_STRING, K_VAR, K_CONST, K_TYPE
+
+fn impl(var g: tc.Prog, fs: Fs, c: C, n: Int, path: Str, name: Str) -> Bool:
+  let t = gc_core.rec_type(&g, fs, c, n)
+  if t <= 0: return false
+  var i = 0
+  if path == "": i = tc.obj_type(&g, fs, g.universe[name])
+  else: i = named(&g, fs, path, name)
+  if i <= 0: return false
+  return implements(&g, fs, t, i)
+
+fn is_error_t(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  let t = ty(&g, fs, c, n)
+  return t > 0 and tc.type_str(&g, fs, t, "") == "error"
+
+# the text of a $*args capture: the first argument's start to the last one's end
+fn args_text(p: pkg.Pkg, g: tc.Prog, pi: Int, as: [Int], cut: Bool) -> Str:
+  if as.len == 0: return ""
+  let t = g.pk[pi].t
+  let s = p.srcs[t.file[as[0]]][t.pos[as[0]]..t.end[as[as.len - 1]]]
+  return trunc(s) if cut else s
+
+# ---- yodaStyleExpr
+
+fn yoda_style_expr(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_BINARY or (t.f[n] != T_NEQ and t.f[n] != T_EQL): continue
+    let o = "!=" if t.f[n] == T_NEQ else "=="
+    let l = t.a[n]
+    let x = t.b[n]
+    if t.k[x] == ast.N_BASICLIT: continue
+    if t.k[l] == ast.N_BASICLIT: warn(&c, t.pos[n], "consider to change order in expression to " + tx(p, g, pi, x) + " " + o + " " + tx(p, g, pi, l))
+    elif is_ident(g, pi, l, "nil"): warn(&c, t.pos[n], "consider to change order in expression to " + tx(p, g, pi, x) + " " + o + " nil")
+
+# ---- emptyDecl
+
+fn empty_decl(var c: C, g: tc.Prog):
+  let t = g.pk[c.pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_GENDECL or ast.count(t, t.a[n]) != 0: continue
+    if t.f[n] == K_VAR: warn(&c, t.pos[n], "empty var() block")
+    elif t.f[n] == K_CONST: warn(&c, t.pos[n], "empty const() block")
+    elif t.f[n] == K_TYPE: warn(&c, t.pos[n], "empty type() block")
+
+# ---- stringsCompare
+
+fn strings_compare(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_BINARY: continue
+    let call = t.a[n]
+    if not is_call_of(g, pi, call, "strings", "Compare", 2): continue
+    let as = cargs(g, pi, call)
+    let op = t.f[n]
+    let r = t.b[n]
+    var rel = ""
+    if op == T_EQL and is_int(g, pi, r, 0): rel = "=="
+    elif (op == T_EQL and is_minus1(g, pi, r)) or (op == T_LSS and is_int(g, pi, r, 0)): rel = "<"
+    elif (op == T_EQL and is_int(g, pi, r, 1)) or (op == T_GTR and is_int(g, pi, r, 0)): rel = ">"
+    if rel == "": continue
+    let s = text(p, g, pi, as[0]) + " " + rel + " " + text(p, g, pi, as[1])
+    suggest(&c, g, n, "suggestion: " + tx(p, g, pi, as[0]) + " " + rel + " " + tx(p, g, pi, as[1]), s)
+
+# ---- timeExprSimplify
+
+fn time_expr_simplify(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  if c.gover > 0 and c.gover < 17: return
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_BINARY: continue
+    let op = g.pk[pi].t.f[n]
+    if not is_int(g, pi, g.pk[pi].t.b[n], 1000): continue
+    var m = ""
+    var want = ""
+    if op == T_QUO:
+      m = "Unix"
+      want = "UnixMilli"
+    elif op == T_MUL:
+      m = "UnixNano"
+      want = "UnixMicro"
+    else: continue
+    let tt = method_call(g, pi, g.pk[pi].t.a[n], m, 0)
+    if tt <= 0: continue
+    if not (type_is(&g, fs, c, tt, "time.Time") or type_is(&g, fs, c, tt, "*time.Time")): continue
+    suggest(&c, g, n, "use " + tx(p, g, pi, tt) + "." + want + "() instead of " + tx(p, g, pi, n), text(p, g, pi, tt) + "." + want + "()")
+
+# ---- preferDecodeRune
+
+fn prefer_decode_rune(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_INDEX or ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) != 1 or not is_int(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0), 0): continue
+    let conv = g.pk[pi].t.a[n]
+    if k(g, pi, conv) != ast.N_CALL or g.pk[pi].t.f[conv] == 1 or ast.count(g.pk[pi].t, g.pk[pi].t.b[conv]) != 1: continue
+    let f = g.pk[pi].t.a[conv]
+    if k(g, pi, f) != ast.N_ARRAYTYPE or g.pk[pi].t.a[f] > 0 or not is_ident(g, pi, g.pk[pi].t.b[f], "rune"): continue
+    let s = ast.item(g.pk[pi].t, g.pk[pi].t.b[conv], 0)
+    if not type_is(&g, fs, c, s, "string"): continue
+    warn(&c, g.pk[pi].t.pos[n], "consider replacing " + tx(p, g, pi, n) + " with utf8.DecodeRuneInString(" + tx(p, g, pi, s) + ")")
+
+# ---- httpNoBody
+
+fn http_no_body(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    var pre = ""
+    var as: [Int] = []
+    if is_call_of(g, pi, n, "net/http", "NewRequest", 3):
+      pre = "http.NewRequest("
+      as = cargs(g, pi, n)
+    elif is_call_of(g, pi, n, "net/http", "NewRequestWithContext", 4):
+      pre = "http.NewRequestWithContext("
+      as = cargs(g, pi, n)
+    elif is_call_of(g, pi, n, "net/http/httptest", "NewRequest", 3):
+      pre = "httptest.NewRequest("
+      as = cargs(g, pi, n)
+    else: continue
+    if text(p, g, pi, as[as.len - 1]) != "nil": continue
+    var s = pre
+    for i in 0..as.len - 1: s += text(p, g, pi, as[i]) + ", "
+    suggest(&c, g, n, "http.NoBody should be preferred to the nil request body", s + "http.NoBody)")
+
+# ---- preferFilepathJoin
+
+fn prefer_filepath_join(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_BINARY or g.pk[pi].t.f[n] != T_ADD: continue
+    let l = g.pk[pi].t.a[n]
+    if k(g, pi, l) != ast.N_BINARY or g.pk[pi].t.f[l] != T_ADD: continue
+    let sep = g.pk[pi].t.b[l]
+    if not is_ident_call(g, pi, sep, "string", 1) or not is_sel_text(g, pi, cargs(g, pi, sep)[0], "os", "PathSeparator"): continue
+    let x = g.pk[pi].t.a[l]
+    let y = g.pk[pi].t.b[n]
+    if not type_is(&g, fs, c, x, "string") or not type_is(&g, fs, c, y, "string"): continue
+    suggest(&c, g, n, "filepath.Join(" + tx(p, g, pi, x) + ", " + tx(p, g, pi, y) + ") should be preferred to the " + tx(p, g, pi, n), "filepath.Join(" + text(p, g, pi, x) + ", " + text(p, g, pi, y) + ")")
+
+# ---- zeroByteRepeat
+
+fn zero_byte_repeat(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_call_of(g, pi, n, "bytes", "Repeat", 2): continue
+    let as = cargs(g, pi, n)
+    let lit = as[0]
+    if g.pk[pi].t.k[lit] != ast.N_COMPOSITE or ast.count(g.pk[pi].t, g.pk[pi].t.b[lit]) != 1: continue
+    let ltype = g.pk[pi].t.a[lit]
+    if k(g, pi, ltype) != ast.N_ARRAYTYPE or g.pk[pi].t.a[ltype] > 0 or not is_ident(g, pi, g.pk[pi].t.b[ltype], "byte"): continue
+    let x = ast.item(g.pk[pi].t, g.pk[pi].t.b[lit], 0)
+    if is_int(g, pi, x, 0):
+      suggest(&c, g, n, "avoid bytes.Repeat([]byte{{0}}, " + tx(p, g, pi, as[1]) + "); consider using make([]byte, " + tx(p, g, pi, as[1]) + ") instead", "make([]byte, " + text(p, g, pi, as[1]) + ")")
+      continue
+    let v = cval(&g, fs, c, x)
+    if v.k == 1 and v.i == 0:
+      suggest(&c, g, n, "avoid bytes.Repeat with a const 0; use make([]byte, " + tx(p, g, pi, as[1]) + ") instead", "make([]byte, " + text(p, g, pi, as[1]) + ")")
+
+# ---- badSorting
+
+fn bad_sorting(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_assign1(g, pi, n, T_ASSIGN): continue
+    let x = lhs0(g, pi, n)
+    let r = rhs0(g, pi, n)
+    for e in [["IntSlice", "[]int", "Ints", "suspicious sort.IntSlice usage, maybe sort.Ints was intended?"], ["Float64Slice", "[]float64", "Float64s", "suspicious sort.Float64s usage, maybe sort.Float64s was intended?"], ["StringSlice", "[]string", "Strings", "suspicious sort.StringSlice usage, maybe sort.Strings was intended?"]]:
+      if not is_call_of(g, pi, r, "sort", e[0], 1) or not aeq(g, pi, cargs(g, pi, r)[0], x): continue
+      if type_is(&g, fs, c, x, e[1]): suggest(&c, g, n, e[3], "sort." + e[2] + "(" + text(p, g, pi, x) + ")")
+      break
+
+# ---- stringConcatSimplify
+
+fn string_concat_simplify(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_call_of(g, pi, n, "strings", "Join", 2): continue
+    let as = cargs(g, pi, n)
+    let lit = as[0]
+    if t.k[lit] != ast.N_COMPOSITE: continue
+    let lt = t.a[lit]
+    if k(g, pi, lt) != ast.N_ARRAYTYPE or t.a[lt] > 0 or not is_ident(g, pi, t.b[lt], "string"): continue
+    let es = ast.items(t, t.b[lit])
+    var s = ""
+    var m = ""
+    if lit_key(g, pi, as[1]) == "s" and (es.len == 2 or es.len == 3):
+      for i in 0..es.len:
+        if i > 0:
+          s += " + "
+          m += " + "
+        s += text(p, g, pi, es[i])
+        m += tx(p, g, pi, es[i])
+    elif es.len == 2:
+      s = text(p, g, pi, es[0]) + " + " + text(p, g, pi, as[1]) + " + " + text(p, g, pi, es[1])
+      m = tx(p, g, pi, es[0]) + " + " + tx(p, g, pi, as[1]) + " + " + tx(p, g, pi, es[1])
+    else: continue
+    suggest(&c, g, n, "suggestion: " + m, s)
+
+# ---- equalFold
+
+fn case_call(g: tc.Prog, pi: Int, n: Int, pk: Str) -> Int:
+  if is_call_of(g, pi, n, pk, "ToLower", 1) or is_call_of(g, pi, n, pk, "ToUpper", 1): return cargs(g, pi, n)[0]
+  return -1
+
+fn case_name(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return nm(g, pi, g.pk[pi].t.b[g.pk[pi].t.a[n]])
+
+# the patterns of equalFold over a pair (a, b), in order: [x, y] or []
+fn fold_pair(p: pkg.Pkg, g: tc.Prog, pi: Int, a: Int, b: Int, pk: Str) -> [Int]:
+  let ca = case_call(g, pi, a, pk)
+  let cb = case_call(g, pi, b, pk)
+  for fun in ["ToLower", "ToUpper"]:
+    var cands: [[Int]] = []
+    if ca > 0 and case_name(g, pi, a) == fun: cands.push([ca, b])
+    if ca > 0 and cb > 0 and case_name(g, pi, a) == fun and case_name(g, pi, b) == fun: cands.push([ca, cb])
+    if cb > 0 and case_name(g, pi, b) == fun: cands.push([a, cb])
+    for xy in cands:
+      if pure(g, pi, xy[0]) and pure(g, pi, xy[1]) and text(p, g, pi, xy[0]) != text(p, g, pi, xy[1]): return [xy[0], xy[1]]
+  return []
+
+fn equal_fold(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] == ast.N_BINARY and (t.f[n] == T_EQL or t.f[n] == T_NEQ):
+      let xy = fold_pair(p, g, pi, t.a[n], t.b[n], "strings")
+      if xy.len == 0: continue
+      let neg = "" if t.f[n] == T_EQL else "!"
+      suggest(&c, g, n, "consider replacing with " + neg + "strings.EqualFold(" + tx(p, g, pi, xy[0]) + ", " + tx(p, g, pi, xy[1]) + ")", neg + "strings.EqualFold(" + text(p, g, pi, xy[0]) + ", " + text(p, g, pi, xy[1]) + ")")
+    elif is_call_of(g, pi, n, "bytes", "Equal", 2):
+      let as = cargs(g, pi, n)
+      let xy = fold_pair(p, g, pi, as[0], as[1], "bytes")
+      if xy.len == 0: continue
+      suggest(&c, g, n, "consider replacing with bytes.EqualFold(" + tx(p, g, pi, xy[0]) + ", " + tx(p, g, pi, xy[1]) + ")", "bytes.EqualFold(" + text(p, g, pi, xy[0]) + ", " + text(p, g, pi, xy[1]) + ")")
+
+# ---- dynamicFmtString
+
+fn dynamic_fmt_string(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_call_of(g, pi, n, "fmt", "Errorf", 1): continue
+    let f = cargs(g, pi, n)[0]
+    if is_const(&g, fs, c, f) and k(g, pi, f) != ast.N_CALL: continue
+    suggest(&c, g, n, "use errors.New(" + tx(p, g, pi, f) + ") or fmt.Errorf(\"%s\", " + tx(p, g, pi, f) + ") instead", "errors.New(" + text(p, g, pi, f) + ")")
+
+# ---- externalErrorReassign
+
+fn external_error_reassign(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_assign1(g, pi, n, T_ASSIGN): continue
+    let l = lhs0(g, pi, n)
+    if k(g, pi, l) != ast.N_SELECTOR: continue
+    if pkg_path_of(g, pi, g.pk[pi].t.a[l]) == "": continue
+    if is_error_t(&g, fs, c, l): warn(&c, g.pk[pi].t.pos[n], "suspicious reassignment of error from another package")
+
+# ---- sprintfQuotedString
+
+fn sprintf_quoted_string(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if not is_call_of(g, pi, n, "fmt", "Sprintf", -1): continue
+    let as = cargs(g, pi, n)
+    if as.len == 0: continue
+    let s = text(p, g, pi, as[0])
+    if s.find("\n") >= 0: continue
+    if (s.startswith("`") and s.endswith("`") and s.len >= 2 and s[1..s.len - 1].find("\"%s\"") >= 0) or (s.startswith("\"") and s.endswith("\"") and s.len >= 2 and s[1..s.len - 1].find("\\\"%s\\\"") >= 0):
+      warn(&c, g.pk[pi].t.pos[n], "use %q instead of \"%s\" for quoted strings")
+    elif s.startswith("\"") and s.endswith("\"") and s.len >= 2 and s[1..s.len - 1].find("`%s`") >= 0:
+      warn(&c, g.pk[pi].t.pos[n], "use %#q instead of \"`%s`\" for backquoted strings")
+
+# ---- sliceClear
+
+fn slice_clear(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_FOR: continue
+    let ini = g.pk[pi].t.a[n]
+    if ini <= 0 or not is_assign1(g, pi, ini, T_DEFINE) or not is_int(g, pi, rhs0(g, pi, ini), 0): continue
+    let i = lhs0(g, pi, ini)
+    let cond = g.pk[pi].t.b[n]
+    if k(g, pi, cond) != ast.N_BINARY or g.pk[pi].t.f[cond] != T_LSS or not aeq(g, pi, g.pk[pi].t.a[cond], i) or not is_ident_call(g, pi, g.pk[pi].t.b[cond], "len", 1): continue
+    let xs = cargs(g, pi, g.pk[pi].t.b[cond])[0]
+    let post = g.pk[pi].t.c[n]
+    if k(g, pi, post) != ast.N_INCDEC or g.pk[pi].t.f[post] != T_INC or not aeq(g, pi, g.pk[pi].t.a[post], i): continue
+    let body = ast.items(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.d[n]])
+    if body.len != 1 or not is_assign1(g, pi, body[0], T_ASSIGN): continue
+    let l = lhs0(g, pi, body[0])
+    if k(g, pi, l) != ast.N_INDEX or ast.count(g.pk[pi].t, g.pk[pi].t.b[l]) != 1 or not aeq(g, pi, g.pk[pi].t.a[l], xs) or not aeq(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[l], 0), i): continue
+    let v = cval(&g, fs, c, rhs0(g, pi, body[0]))
+    if v.k == 1 and v.i == 0: warn(&c, g.pk[pi].t.pos[n], "rewrite as for-range so compiler can recognize this pattern")
+
+# ---- exposedSyncMutex
+
+fn exposed_sync_mutex(var c: C, g: tc.Prog):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let d = c.nodes[i_n]
+    # (the pattern is a declaration with one spec, reported at the `type` keyword)
+    if t.k[d] != ast.N_GENDECL or t.f[d] != K_TYPE or ast.count(t, t.a[d]) != 1: continue
+    let n = ast.item(t, t.a[d], 0)
+    let st = t.c[n]
+    if k(g, pi, st) != ast.N_STRUCTTYPE: continue
+    let name = nm(g, pi, t.a[n])
+    if not gc_a_exported_upper(name): continue
+    var msg = ""
+    for want in ["Mutex", "*Mutex", "RWMutex", "*RWMutex"]:
+      for f in ast.items(t, t.a[st]):
+        if t.a[f] > 0 and ast.count(t, t.a[f]) > 0: continue
+        var ft = t.b[f]
+        var star = false
+        if t.k[ft] == ast.N_STAR:
+          star = true
+          ft = t.a[ft]
+        if star != want.startswith("*"): continue
+        if is_sel_text(g, pi, ft, "sync", want.replace("*", "")):
+          msg = "don't embed " + ("*" if star else "") + "sync." + want.replace("*", "")
+          break
+      if msg != "": break
+    if msg != "": warn(&c, t.pos[d], msg)
+
+fn gc_a_exported_upper(s: Str) -> Bool:
+  if s.len == 0: return false
+  if s[0] >= 'A' and s[0] <= 'Z': return true
+  return int(s[0]) >= 0x80 and is_exported_rune(s)
+
+fn is_exported_rune(s: Str) -> Bool:
+  # (\p{Lu} beyond ASCII: Latin-1 capitals and the Greek and Cyrillic ones)
+  let b0 = int(s[0])
+  if s.len < 2: return false
+  let r = ((b0 & 0x1F) << 6) | (int(s[1]) & 0x3F)
+  if (r >= 0xC0 and r <= 0xD6) or (r >= 0xD8 and r <= 0xDE): return true
+  if r >= 0x391 and r <= 0x3AB: return r != 0x3A2
+  if r >= 0x400 and r <= 0x42F: return true
+  return false
+
+# ---- redundantSprint
+
+fn redundant_sprint(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    var x = -1
+    if is_call_of(g, pi, n, "fmt", "Sprint", 1): x = cargs(g, pi, n)[0]
+    elif is_call_of(g, pi, n, "fmt", "Sprintf", 2):
+      let as = cargs(g, pi, n)
+      let f = lit_key(g, pi, as[0])
+      if f == "s%s" or f == "s%v": x = as[1]
+    if x < 0: continue
+    if not type_is(&g, fs, c, x, "reflect.Value") and impl(&g, fs, c, x, "fmt", "Stringer"):
+      suggest(&c, g, n, "use " + tx(p, g, pi, x) + ".String() instead", text(p, g, pi, x) + ".String()")
+    elif type_is(&g, fs, c, x, "string"):
+      suggest(&c, g, n, tx(p, g, pi, x) + " is already string", text(p, g, pi, x))
+
+# ---- preferStringWriter
+
+fn prefer_string_writer(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    var w = -1
+    var s = -1
+    let r = method_call(g, pi, n, "Write", 1)
+    if r > 0:
+      let b = bytes_conv(g, pi, cargs(g, pi, n)[0])
+      if b > 0:
+        w = r
+        s = b
+    elif is_call_of(g, pi, n, "io", "WriteString", 2):
+      w = cargs(g, pi, n)[0]
+      s = cargs(g, pi, n)[1]
+    if w < 0 or not impl(&g, fs, c, w, "io", "StringWriter"): continue
+    suggest(&c, g, n, tx(p, g, pi, w) + ".WriteString(" + tx(p, g, pi, s) + ") should be preferred to the " + tx(p, g, pi, n), text(p, g, pi, w) + ".WriteString(" + text(p, g, pi, s) + ")")
+
+# ---- preferWriteByte
+
+fn prefer_write_byte(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    let w = method_call(g, pi, n, "WriteRune", 1)
+    if w <= 0: continue
+    let r = cargs(g, pi, n)[0]
+    if not impl(&g, fs, c, w, "io", "ByteWriter"): continue
+    let v = cval(&g, fs, c, r)
+    if v.k == 1 and v.i < 0x80: warn(&c, g.pk[pi].t.pos[n], "consider writing single byte rune " + tx(p, g, pi, r) + " with " + tx(p, g, pi, w) + ".WriteByte(" + tx(p, g, pi, r) + ")")
+
+# ---- preferFprint
+
+fn prefer_fprint(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    var w = -1
+    var inner = -1
+    var kind = 0
+    let r = method_call(g, pi, n, "Write", 1)
+    let r2 = method_call(g, pi, n, "WriteString", 1)
+    if r > 0:
+      let b = bytes_conv(g, pi, cargs(g, pi, n)[0])
+      if b > 0:
+        w = r
+        inner = b
+        kind = 1
+    elif is_call_of(g, pi, n, "io", "WriteString", 2):
+      w = cargs(g, pi, n)[0]
+      inner = cargs(g, pi, n)[1]
+      kind = 2
+    elif r2 > 0:
+      w = r2
+      inner = cargs(g, pi, n)[0]
+      kind = 3
+    if w < 0: continue
+    var fun = ""
+    for f in ["Sprint", "Sprintf", "Sprintln"]:
+      if is_call_of(g, pi, inner, "fmt", f, -1) or is_call_of_v(g, pi, inner, "fmt", f):
+        fun = f
+        break
+    if fun == "": continue
+    let as = cargs(g, pi, inner)
+    let ff = "Fprint" + fun[6..fun.len]
+    let sg = "fmt." + ff + "(" + text(p, g, pi, w) + ", " + args_text(p, g, pi, as, false) + ")"
+    let sm = "fmt." + ff + "(" + tx(p, g, pi, w) + ", " + args_text(p, g, pi, as, true) + ")"
+    if kind == 1:
+      if not impl(&g, fs, c, w, "io", "Writer"): continue
+      suggest(&c, g, n, "fmt." + ff + "(" + tx(p, g, pi, w) + ", " + args_text(p, g, pi, as, true) + ") should be preferred to the " + tx(p, g, pi, n), sg)
+    elif kind == 2: suggest(&c, g, n, "suggestion: " + sm, sg)
+    else:
+      if not impl(&g, fs, c, w, "io", "Writer") or not impl(&g, fs, c, w, "io", "StringWriter"): continue
+      suggest(&c, g, n, "suggestion: " + sm, sg)
+
+# a call of path.name with a final ... ($*args matches it too)
+fn is_call_of_v(g: tc.Prog, pi: Int, n: Int, path: Str, name: Str) -> Bool:
+  if k(g, pi, n) != ast.N_CALL: return false
+  return is_sym(g, pi, g.pk[pi].t.a[n], path, name)
+
+# ---- uncheckedInlineErr
+
+fn unchecked_inline_err(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_IF or g.pk[pi].t.d[n] > 0: continue
+    let a = g.pk[pi].t.a[n]
+    if a <= 0 or g.pk[pi].t.k[a] != ast.N_ASSIGN or (g.pk[pi].t.f[a] != T_DEFINE and g.pk[pi].t.f[a] != T_ASSIGN): continue
+    let rs = ast.items(g.pk[pi].t, g.pk[pi].t.b[a])
+    if rs.len != 1 or g.pk[pi].t.k[rs[0]] != ast.N_CALL: continue
+    let ls = ast.items(g.pk[pi].t, g.pk[pi].t.a[a])
+    if ls.len == 0: continue
+    let err = ls[ls.len - 1]
+    let cond = g.pk[pi].t.b[n]
+    if k(g, pi, cond) != ast.N_BINARY or g.pk[pi].t.f[cond] != T_NEQ or not is_ident(g, pi, g.pk[pi].t.b[cond], "nil"): continue
+    let err2 = g.pk[pi].t.a[cond]
+    if text(p, g, pi, err) == text(p, g, pi, err2): continue
+    if not impl(&g, fs, c, err, "", "error") or not impl(&g, fs, c, err2, "", "error"): continue
+    warn(&c, g.pk[pi].t.pos[err], tx(p, g, pi, err) + " error is unchecked, maybe intended to check it instead of " + tx(p, g, pi, err2))
+
+# ---- returnAfterHttpError
+
+fn return_after_http_error(var c: C, g: tc.Prog):
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_IF or t.a[n] > 0 or t.d[n] > 0: continue
+    let body = ast.items(t, t.a[t.c[n]])
+    if body.len == 0: continue
+    let last = body[body.len - 1]
+    if t.k[last] != ast.N_EXPRSTMT or not is_call_of(g, pi, t.a[last], "net/http", "Error", 3): continue
+    warn(&c, t.pos[cargs(g, pi, t.a[last])[0]], "Possibly return is missed after the http.Error call")
+
+# ---- badLock
+
+# `$mu.M()` as a statement (deferred or not): mu, or -1
+fn lock_call(g: tc.Prog, pi: Int, s: Int, m: Str, deferred: Bool) -> Int:
+  let t = g.pk[pi].t
+  if deferred:
+    if t.k[s] != ast.N_DEFER: return -1
+    return method_call(g, pi, t.a[s], m, 0)
+  if t.k[s] != ast.N_EXPRSTMT: return -1
+  return method_call(g, pi, t.a[s], m, 0)
+
+fn bad_lock(var c: C, g: tc.Prog, p: pkg.Pkg):
+  let pi = c.pi
+  let rules = [["Lock", "Unlock", "", "defer is missing, mutex is unlocked immediately"], ["RLock", "RUnlock", "", "defer is missing, mutex is unlocked immediately"], ["Lock", "RUnlock", "d", "suspicious unlock, maybe Unlock was intended?"], ["RLock", "Unlock", "d", "suspicious unlock, maybe RUnlock was intended?"], ["Lock", "Lock", "d", "maybe defer $mu1.Unlock() was intended?"], ["RLock", "RLock", "d", "maybe defer $mu1.RUnlock() was intended?"]]
+  for l in block_lists(g, c):
+    let ss = items(g, pi, l)
+    for r in rules:
+      var i = 0
+      while i + 2 <= ss.len:
+        let m1 = lock_call(g, pi, ss[i], r[0], false)
+        let m2 = lock_call(g, pi, ss[i + 1], r[1], r[2] == "d")
+        if m1 > 0 and m2 > 0 and text(p, g, pi, m1) == text(p, g, pi, m2):
+          warn(&c, g.pk[pi].t.pos[m2], r[3].replace("$mu1", tx(p, g, pi, m1)))
+          i += 2
+          continue
+        i += 1
+
+# ---- deferUnlambda
+
+fn defer_unlambda(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  let pi = c.pi
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if g.pk[pi].t.k[n] != ast.N_DEFER: continue
+    let call = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[call] != ast.N_CALL or g.pk[pi].t.f[call] == 1 or ast.count(g.pk[pi].t, g.pk[pi].t.b[call]) != 0: continue
+    let lit = g.pk[pi].t.a[call]
+    if g.pk[pi].t.k[lit] != ast.N_FUNCLIT: continue
+    let ft = g.pk[pi].t.a[lit]
+    if ast.count(g.pk[pi].t, g.pk[pi].t.b[ft]) != 0 or (g.pk[pi].t.c[ft] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.c[ft]) != 0) or (g.pk[pi].t.a[ft] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[ft]) != 0): continue
+    let body = ast.items(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.b[lit]])
+    if body.len != 1 or g.pk[pi].t.k[body[0]] != ast.N_EXPRSTMT: continue
+    let inner = g.pk[pi].t.a[body[0]]
+    if g.pk[pi].t.k[inner] != ast.N_CALL or g.pk[pi].t.f[inner] == 1: continue
+    let f = g.pk[pi].t.a[inner]
+    let as = ast.items(g.pk[pi].t, g.pk[pi].t.b[inner])
+    var all_const = true
+    for a in as:
+      if not is_const(&g, fs, c, a):
+        all_const = false
+        break
+    if not all_const: continue
+    if g.pk[pi].t.k[f] == ast.N_IDENT:
+      let name = nm(g, pi, f)
+      if name == "panic" or name == "recover": continue
+      warn(&c, g.pk[pi].t.pos[n], "can rewrite as `defer " + tx(p, g, pi, f) + "(" + args_text(p, g, pi, as, true) + ")`")
+    elif g.pk[pi].t.k[f] == ast.N_SELECTOR and pkg_path_of(g, pi, g.pk[pi].t.a[f]) != "":
+      warn(&c, g.pk[pi].t.pos[n], "can rewrite as `defer " + tx(p, g, pi, g.pk[pi].t.a[f]) + "." + tx(p, g, pi, g.pk[pi].t.b[f]) + "(" + args_text(p, g, pi, as, true) + ")`")
+
+# ---- syncMapLoadAndDelete
+
+fn sync_map_load_and_delete(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
+  if c.gover > 0 and c.gover < 15: return
+  let pi = c.pi
+  for l in block_lists(g, c):
+    let ss = items(g, pi, l)
+    var i = 0
+    while i + 2 <= ss.len:
+      if smld(&g, fs, c, ss[i], ss[i + 1]):
+        let m = rhs_load_recv(g, pi, ss[i])
+        warn(&c, g.pk[pi].t.pos[ss[i]], "use " + tx(p, g, pi, m) + ".LoadAndDelete to perform load+delete operations atomically")
+        i += 2
+        continue
+      i += 1
+
+fn rhs_load_recv(g: tc.Prog, pi: Int, s: Int) -> Int:
+  return method_call(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[s], 0), "Load", 1)
+
+fn smld(var g: tc.Prog, fs: Fs, c: C, s0: Int, s1: Int) -> Bool:
+  let pi = c.pi
+  if g.pk[pi].t.k[s0] != ast.N_ASSIGN or g.pk[pi].t.f[s0] != T_DEFINE or ast.count(g.pk[pi].t, g.pk[pi].t.a[s0]) != 2 or ast.count(g.pk[pi].t, g.pk[pi].t.b[s0]) != 1: return false
+  let m = rhs_load_recv(g, pi, s0)
+  if m <= 0: return false
+  let key = ast.item(g.pk[pi].t, g.pk[pi].t.b[ast.item(g.pk[pi].t, g.pk[pi].t.b[s0], 0)], 0)
+  let ok = ast.item(g.pk[pi].t, g.pk[pi].t.a[s0], 1)
+  if g.pk[pi].t.k[s1] != ast.N_IF or g.pk[pi].t.a[s1] > 0 or g.pk[pi].t.d[s1] > 0 or not aeq(g, pi, g.pk[pi].t.b[s1], ok): return false
+  let body = ast.items(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.c[s1]])
+  if body.len == 0 or g.pk[pi].t.k[body[0]] != ast.N_EXPRSTMT: return false
+  let dm = method_call(g, pi, g.pk[pi].t.a[body[0]], "Delete", 1)
+  if dm <= 0 or not aeq(g, pi, dm, m) or not aeq(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[g.pk[pi].t.a[body[0]]], 0), key): return false
+  return type_is(&g, fs, c, m, "*sync.Map")
+
+# ---- badSyncOnceFunc
+
+fn bad_sync_once_func(var c: C, g: tc.Prog, p: pkg.Pkg):
+  if c.gover > 0 and c.gover < 21: return
+  let pi = c.pi
+  let t = g.pk[pi].t
+  for l in block_lists(g, c):
+    let ss = items(g, pi, l)
+    for s in ss:
+      if t.k[s] == ast.N_EXPRSTMT and is_call_of(g, pi, t.a[s], "sync", "OnceFunc", 1):
+        warn(&c, t.pos[ss[0]], "possible sync.OnceFunc misuse, sync.OnceFunc(" + tx(p, g, pi, cargs(g, pi, t.a[s])[0]) + ") result is not used")
+        break
+  for i_n in 0..c.nodes.len:
+    let n = c.nodes[i_n]
+    if t.k[n] != ast.N_CALL or t.f[n] == 1 or ast.count(t, t.b[n]) != 0: continue
+    let f = t.a[n]
+    if is_call_of(g, pi, f, "sync", "OnceFunc", 1): warn(&c, t.pos[n], "possible sync.OnceFunc misuse, consider to assign sync.OnceFunc(" + tx(p, g, pi, cargs(g, pi, f)[0]) + ") to a variable")

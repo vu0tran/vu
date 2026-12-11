@@ -190,8 +190,24 @@ fn params(t: ast.Ast, l: Int) -> Str:
   let fs = ast.items(t, l)
   for i in 0..fs.len:
     if i > 0: s += ", "
-    s += field(t, fs[i])
+    s += param(t, fs[i])
   return s + ")"
+
+# a parameter: go/printer drops the parentheses around its type (stripParensAlways)
+fn param(t: ast.Ast, f: Int) -> Str:
+  var s = ""
+  let names = t.a[f]
+  if names >= 0:
+    let ns = ast.items(t, names)
+    for i in 0..ns.len:
+      if i > 0: s += ", "
+      s += name(t, ns[i])
+    s += " "
+  return s + expr(t, strip_parens(t, t.b[f]))
+
+fn strip_parens(t: ast.Ast, x: Int) -> Int:
+  if x > 0 and t.k[x] == ast.N_PAREN: return strip_parens(t, t.a[x])
+  return x
 
 fn signature(t: ast.Ast, ft: Int) -> Str:
   var s = ""
@@ -200,13 +216,13 @@ fn signature(t: ast.Ast, ft: Int) -> Str:
     let fs = ast.items(t, t.a[ft])
     for i in 0..fs.len:
       if i > 0: s += ", "
-      s += field(t, fs[i])
+      s += param(t, fs[i])
     s += "]"
   s += params(t, t.b[ft])
   let rl = t.c[ft]
   if rl >= 0:
     let rs = ast.items(t, rl)
-    if rs.len == 1 and t.a[rs[0]] < 0: s += " " + expr(t, t.b[rs[0]])
+    if rs.len == 1 and t.a[rs[0]] < 0: s += " " + expr(t, strip_parens(t, t.b[rs[0]]))
     elif rs.len > 0: s += " " + params(t, rl)
   return s
 

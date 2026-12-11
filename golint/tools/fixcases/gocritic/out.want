@@ -1,0 +1,28 @@
+a.go:19:2: assignOp: replace `x = x + 1` with `x++` (gocritic)
+	x = x + 1
+	^
+a.go:20:2: assignOp: replace `y = y * 2` with `y *= 2` (gocritic)
+	y = y * 2
+	^
+a.go:21:2: valSwap: can re-write as `x, y = y, x` (gocritic)
+	tmp := x
+	^
+a.go:27:6: wrapperFunc: use strings.Split method in `strings.SplitN(s, ",", -1)` (gocritic)
+	_ = strings.SplitN(s, ",", -1)
+	    ^
+a.go:28:6: wrapperFunc: use strings.ReplaceAll method in `strings.Replace(s, "a", "b", -1)` (gocritic)
+	_ = strings.Replace(s, "a", "b", -1)
+	    ^
+a.go:29:6: emptyStringTest: replace `len(s) == 0` with `s == ""` (gocritic)
+	_ = len(s) == 0
+	    ^
+a.go:47:2: singleCaseSwitch: should rewrite switch statement to if statement (gocritic)
+	switch true {
+	^
+c.go:23:2: whyNoLint: include an explanation for nolint directive (gocritic)
+	//   spaced
+	^
+8 issues:
+* gocritic: 8
+level=warning msg="[runner] Changes related to \"gocritic\" are skipped for the file \"W/b.go\": conflicting edits from gocritic and gocritic on W/b.go\nfirst edits:\n--- base\n+++ gocritic\n@@ -19,7 +19,7 @@\n \t}, \"\")\n \tio.WriteString(w, fmt.Sprintf(\"%s-%s\",\n \t\ts, t))\n-\t_ = xs[:][:]\n+\t_ = xs[:]\n \t_ = strings.ToUpper(s) != t //x\n }\n \n\nsecond edits:\n--- base\n+++ gocritic\n@@ -19,7 +19,7 @@\n \t}, \"\")\n \tio.WriteString(w, fmt.Sprintf(\"%s-%s\",\n \t\ts, t))\n-\t_ = xs[:][:]\n+\t_ = xs[:]\n \t_ = strings.ToUpper(s) != t //x\n }\n \n"
+rc=1
