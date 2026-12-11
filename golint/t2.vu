@@ -11,6 +11,7 @@ import depguard
 import fparse
 import gosec
 import gossa
+import printer
 
 # ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
 
@@ -689,3 +690,24 @@ fn src_funcs(g: tc.Prog, s: gossa.S) -> [Int]:
 fn add_anons(s: gossa.S, f: Int, var out: [Int]):
   out.push(f)
   for a in s.fns[f].anons: add_anons(s, a, &out)
+
+# format.Node of an expression with a fresh token.FileSet (every position is on "line 0": no
+# line breaks are kept, blocks print a statement per line, comments are dropped). src is the
+# expression's source text.
+fn format_node_nopos(src: Str) -> Str:
+  var t = fparse.new_ft()
+  var err = ""
+  let x = fparse.parse_expr_into(&t, src, &err)
+  if err.len > 0 or x < 0: return ""
+  var lm: [Int] = []
+  for i in 0..t.size + 2: lm.push(0)
+  t.lmap = lm
+  t.comments = []
+  var p = printer.new_pr(false)
+  printer.next_comment(&p, t)
+  printer.expr(&p, t, x)
+  p.isemi = false
+  printer.flush(&p, t, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter(out))

@@ -91,6 +91,7 @@ fn pos_for(t: FT, pos: Int) -> Ps:
   var l = 0
   if t.lmap.len > off: l = t.lmap[off]
   else: l = fparse.line_in(t.lines, t.lines.len, off)
+  if l == 0: return Ps(0, 0, 0)   # (a position its FileSet doesn't know: format.Node with a fresh one)
   return Ps(off, l, off - t.lines[l - 1] + 1)
 
 fn line_for(t: FT, pos: Int) -> Int:
