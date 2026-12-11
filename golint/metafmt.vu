@@ -36,6 +36,11 @@ fn go_lang(v: Str) -> Str:
   if v.startswith("go"): return v + ""
   return "go" + v
 
+# gofumpt.New's warning for the deprecated extra-rules setting
+fn fumpt_warning(c: cfg.Cfg) -> Str:
+  if not doc.bool_of(c.d, doc.get(c.d, fsettings(c, "gofumpt"), "extra-rules"), false): return ""
+  return "level=warning msg=\"[formatter] gofumpt: `extra-rules` is deprecated, please use `extra.group-params` instead.\""
+
 fn fumpt_opts(c: cfg.Cfg) -> gofumpt.Opts:
   let s = fsettings(c, "gofumpt")
   let d = c.d
@@ -58,9 +63,14 @@ fn gci_env(var c: cfg.Cfg, fs: Fs, os: Os):
   if fs.exists("go.mod"): c.gci_cwd_mod = fs.read("go.mod") else ""
 
 fn gci_sections(c: cfg.Cfg) -> [Str]:
+  # mapstructure decodes the list over the default one in place: a shorter list keeps the
+  # default's tail (["standard"] reads as [standard, default])
+  let dflt = ["standard", "default"]
   let sn = doc.get(c.d, fsettings(c, "gci"), "sections")
-  if sn >= 0: return doc.strs_of(c.d, sn)
-  return ["standard", "default"]
+  if sn < 0: return dflt
+  var out = doc.strs_of(c.d, sn)
+  while out.len < dflt.len: out.push(dflt[out.len] + "")
+  return out
 
 fn gci_opts(c: cfg.Cfg) -> gci.Opts:
   let s = fsettings(c, "gci")

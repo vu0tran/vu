@@ -399,9 +399,11 @@ fn next(var p: FP):
 
 fn error(var p: FP, msg: Str):
   if p.err.len == 0: p.err = "{p.pos - 1}: " + msg
-  # skip to the end: every loop stops at EOF
+  # skip to the end: every loop stops at EOF (the current token too, so a loop that doesn't move
+  # past it after an error can't spin)
   p.sc.i = p.sc.n
   p.sc.semi = false
+  p.tok = T_EOF
 
 # token.Token's String, as go/parser's messages quote it
 fn go_tok(k: Int) -> Str:

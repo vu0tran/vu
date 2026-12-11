@@ -468,6 +468,7 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
     metafmt.gci_env(&c, fs, os)
     let ge = metafmt.gci_opts(c).err
     if ge.len > 0: fail_cmd("failed to create meta-formatter: gci: creating formatter: " + ge)
+  if "gofumpt" in enabled and metafmt.fumpt_warning(c).len > 0: eprint(metafmt.fumpt_warning(c))
   var fc = metafmt.fcfg(c, enabled)
   let gen = doc.str_of(c.d, doc.at(c.d, c.d.root, "formatters.exclusions.generated"), "")
   var warns: [Str] = []

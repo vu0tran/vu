@@ -390,7 +390,7 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
   # the MetaFormatter: the formatters on (go/format.Source when none is)
   var fc = metafmt.fcfg(c, c.fmt_enabled)
   if "goimports" in c.fmt_enabled and files.len > 0:
-    var cmd = ["go", "list", "-deps", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
+    var cmd = ["go", "list", "-e", "-deps", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
     for arg in package_args: cmd.push(arg + "")
     let packages = os.output(cmd)?
     for line in packages.split("\n"):
@@ -1232,8 +1232,23 @@ fn import_names(os: Os, paths: [Str]) -> {Str: Str}:
   return names
 
 # run.go's default (detectGoVersionFromGoMod): go.mod's toolchain version, else its go version
-fn gomod_go(fs: Fs) -> Str:
-  let text = fs.read("go.mod") else return ""
+fn gomod_go(fs: Fs, os: Os, cwd: Str) -> Str:
+  # GOMOD: the go.mod in the working folder or the nearest one above it (GOVERSION without one)
+  var dir = cwd + ""
+  var gm = ""
+  while true:
+    var f = dir + "/go.mod"
+    if dir == "/": f = "/go.mod"
+    if fs.exists(f) and not cfg.is_dir(fs, f):
+      gm = f
+      break
+    let parent = cfg.dir_of(dir)
+    if parent == dir or dir.len == 0: break
+    dir = parent
+  if gm.len == 0 or os.env("GO111MODULE") == "off":
+    let v = (os.output(["go", "env", "GOVERSION"]) else "").strip()
+    return parse_go_version(v)
+  let text = fs.read(gm) else return ""
   var gov = ""
   for raw in text.split("\n"):
     var line = raw.strip()
@@ -1534,7 +1549,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     return
   if cmd == "fmt":
     let cwd = gl_getcwd(ffi)
-    fmtcmd.run(fs, os, cwd, argv, fn(p: Str) -> Int => gl_lstat_kind(ffi, p), fn(p: Str, text: Str) -> Bool => gl_write_file(ffi, p, text), gomod_go(fs), fn(paths: [Str]) -> {Str: Str} => import_names(os, paths))
+    fmtcmd.run(fs, os, cwd, argv, fn(p: Str) -> Int => gl_lstat_kind(ffi, p), fn(p: Str, text: Str) -> Bool => gl_write_file(ffi, p, text), gomod_go(fs, os, cwd), fn(paths: [Str]) -> {Str: Str} => import_names(os, paths))
     return
   if cmd == "fumpt-debug":
     # (hidden: vgolint fumpt-debug [-l LANG] [-m MODPATH] [-x EXTRA,...] FILE prints the file as
@@ -1588,7 +1603,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   var c = cfg.new_cfg()
   c.cwd = gl_getcwd(ffi)
   let home = os.env("HOME")
-  let err = cfg.load(fs, &c, o.f, home, gomod_go(fs))
+  let err = cfg.load(fs, &c, o.f, home, gomod_go(fs, os, c.cwd))
   if err.len > 0:
     if err.startswith("@"):
       eprint("level=error msg=\"Running error: " + err[1..err.len] + "\"")
@@ -1596,6 +1611,13 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if err.startswith("!"): fail_cmd(err[1..err.len])
     fail_cmd("can't load config: " + err)
   if "gci" in c.fmt_enabled or cfg.is_enabled(c, "gci"): metafmt.gci_env(&c, fs, os)
+  if cmd == "run" and cfg.is_enabled(c, "gci") and metafmt.gci_opts(c).err.len > 0:
+    eprint("level=error msg=\"[linter] gci: create analyzer: " + metafmt.gci_opts(c).err.replace("\"", "\\\"") + "\"")
+    exit(3)
+  if cmd == "run" and cfg.is_enabled(c, "gofumpt") and metafmt.fumpt_warning(c).len > 0:
+    # (once for the linter, once for the fixer's MetaFormatter)
+    eprint(metafmt.fumpt_warning(c))
+    if "gofumpt" in c.fmt_enabled: eprint(metafmt.fumpt_warning(c))
   if cmd == "config":
     if sub == "path":
       if c.cfg_file.len == 0:
