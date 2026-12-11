@@ -820,8 +820,13 @@ fn file_issues(src: Str, fi: Int, simplify: Bool, rules: [Rule], var out: [pkg.I
 
 # A formatter's issues for a file whose formatted text is res (none when it's the same)
 fn issues_of(src: Str, res: Str, fi: Int, linter: Str, var out: [pkg.Issue]):
-  if res == src: return
-  let chs = changes_of(diff(src, res))
+  diff_issues(src, src, res, fi, linter, &out)
+
+# The same with the diff taken from old (what the analyzer's slice holds: swaggo writes into it)
+# and the positions from the file's text src.
+fn diff_issues(src: Str, old: Str, res: Str, fi: Int, linter: Str, var out: [pkg.Issue]):
+  if res == old: return
+  let chs = changes_of(diff(old, res))
   var starts: [Int] = [0]
   for i in 0..src.len:
     if src[i] == '\n' and i + 1 < src.len: starts.push(i + 1)

@@ -43,6 +43,7 @@ import rx
 import upstream
 import gofmt
 import goimports
+import swaggo
 import gofumpt
 import gci
 import golines
@@ -64,6 +65,9 @@ type Spec:
   files: [Str]
   path: Str       # import path
   ignored: [Str] = []  # the folder's .go files its build constraints leave out (go/packages' IgnoredFiles)
+
+# (a package's errs entry for an analyzer's error, which ends the run)
+const RUN_ERR = "!run-error!"
 
 type Res:
   idx: Int
@@ -184,7 +188,11 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
   var roots: [Int] = []
   for r in p.roots: roots.push(r)
   let pi = tc.add_target_ast(&g, fs, path, sp.dir, &p.t, roots)
-  if cfg.is_enabled(c, "goimports"): goimports_issues(c, &g, fs, pi, p, &issues)
+  var rerr = ""
+  if cfg.is_enabled(c, "goimports"): goimports_issues(c, &g, fs, pi, p, &issues, false, &rerr)
+  if cfg.is_enabled(c, "swaggo"): goimports_issues(c, &g, fs, pi, p, &issues, true, &rerr)
+  # (an analyzer's error fails golangci-lint's whole run: report's RUN_ERR)
+  if rerr.len > 0: return Res(0, [], cnt, [RUN_ERR + rerr])
   if cfg.is_enabled(c, "errcheck"):
     let es = cfg.lsettings(c, "errcheck")
     errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false))
@@ -408,7 +416,7 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
     if not (path in by_file): files.push(path + "")
   # the MetaFormatter: the formatters on (go/format.Source when none is)
   var fc = metafmt.fcfg(c, c.fmt_enabled)
-  if "goimports" in c.fmt_enabled and files.len > 0:
+  if ("goimports" in c.fmt_enabled or "swaggo" in c.fmt_enabled) and files.len > 0:
     var cmd = ["go", "list", "-e", "-deps", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
     for arg in package_args: cmd.push(arg + "")
     let packages = os.output(cmd)?
@@ -516,14 +524,17 @@ fn imports_c(t: ast.Ast, root: Int) -> Bool:
 
 # goimports' issues for the package's files, with the package names of their unnamed imports as
 # the type checker found them (fix.go's third pass)
-fn goimports_issues(c: cfg.Cfg, var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue]):
+# goimports' issues, or swaggo's (swag: its comment edits, then the same imports.Process; goimports'
+# local-prefixes reach it only when goimports is enabled, which sets the global imports.LocalPrefix)
+fn goimports_issues(c: cfg.Cfg, var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], swag: Bool, var rerr: Str):
   let gs = cfg.lsettings(c, "goimports")
-  let local = ",".join(doc.strs_of(c.d, doc.get(c.d, gs, "local-prefixes")))
+  var local = ",".join(doc.strs_of(c.d, doc.get(c.d, gs, "local-prefixes")))
+  if swag and not cfg.is_enabled(c, "goimports"): local = ""
   let std = g.pk[pi].std
   for fi in 0..p.paths.len:
     if c.gen_mode == "strict" and p.strict_gen[fi]: continue
     if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
-    if imports_c(g.pk[pi].t, g.pk[pi].roots[fi]): continue
+    if not swag and imports_c(g.pk[pi].t, g.pk[pi].roots[fi]): continue
     var names: {Str: Str} = {}
     if fi < g.pk[pi].imps.len:
       var imps: [Int] = []
@@ -536,7 +547,24 @@ fn goimports_issues(c: cfg.Cfg, var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var
         let path = lit[1..lit.len - 1]
         let q = tc.load_pkg(&g, fs, path, std)
         if q >= 0: names[path] = g.pk[q].name + ""
-    goimports.file_issues(p.srcs[fi], fi, local, names, &issues)
+    if swag:
+      var err = ""
+      var parsed = ""
+      var kept = ""
+      let res = swaggo.format(p.srcs[fi], swaggo.READ, local, names, &err, &parsed, &kept)
+      # (the analyzer diffs the file's slice after the edits wrote into it)
+      if err.len == 0:
+        let n0 = issues.len
+        gofmt.diff_issues(p.srcs[fi], kept, res, fi, "swaggo", &issues)
+        # (a cgo file: golangci-lint formats the .go file but places the issues in cgo's output,
+        # whose fixes it then drops; the offsets there aren't modelled)
+        if g.pk[pi].t.k.len > 0 and imports_c(g.pk[pi].t, g.pk[pi].roots[fi]):
+          for k in n0..issues.len: issues[k].fix = ""
+      elif rerr.len == 0:
+        # (its edits can break the file: a form feed in a comment; the analyzer's error)
+        let ap = cfg.abs_path(c.cwd, p.paths[fi])
+        rerr = "swaggo: error while running swaggo: " + ap + ":" + metafmt.parse_err(parsed, err)
+    else: goimports.file_issues(p.srcs[fi], fi, local, names, &issues)
 
 fn imp_debug(argv: [Str], fs: Fs):
   var local = ""
@@ -1613,6 +1641,22 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     # it, without the package names fix.go loads)
     imp_debug(argv, fs)
     return
+  if cmd == "swag-cap" and argv.len >= 3:
+    # (hidden: vgolint swag-cap FILE...: the capacity go/printer's buffer ends with, printing each)
+    for f in argv[2..argv.len]: print("{f} {swaggo.printed_cap(fs.read(f) else "")}")
+    return
+  if cmd == "swag-debug" and argv.len == 4:
+    # (hidden: vgolint swag-debug FILE OUT writes OUT (swaggo's result) and OUT.kept (the file's
+    # os.ReadFile slice after swaggo's edits); errors on stderr)
+    let src = fs.read(argv[2]) else ""
+    var err = ""
+    var parsed = ""
+    var kept = ""
+    let out = swaggo.format(src, swaggo.READ, "", {}, &err, &parsed, &kept)
+    if err.len > 0: eprint(err)
+    fs.write(argv[3], out) else 0
+    fs.write(argv[3] + ".kept", kept) else 0
+    return
   if cmd == "cache":
     var cdir = os.env("XDG_CACHE_HOME")
     if cdir.len == 0: cdir = os.env("HOME") + "/.cache"
@@ -2300,6 +2344,12 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
 fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], perrs: [Str], warnings: [Str], fix: Bool, package_args: [Str], tm: Bool, t0: Float) throws:
   # (--fix: what was fixed isn't printed; the rest is, as found before the files changed, as
   # golangci-lint's fixer does)
+  for e in perrs:
+    if e.startswith(RUN_ERR):
+      let m = e[RUN_ERR.len..e.len].replace("\\", "\\\\").replace("\"", "\\\"")
+      eprint("level=warning msg=\"[runner] Can't run linter goanalysis_metalinter: " + m + "\"")
+      eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + m + "\"")
+      exit(3)
   if fix and perrs.len == 0:
     let fixed = apply_fixes(fs, os, ffi, c, all, package_args)?
     if fixed.len > 0:

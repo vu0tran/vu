@@ -11,6 +11,7 @@ import gofumpt
 import gci
 import golines
 import goimports
+import swaggo
 
 type FCfg:
   names: [Str]          # the enabled formatters, in the MetaFormatter's order
@@ -25,9 +26,9 @@ type FCfg:
 fn order() -> [Str]:
   return ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
 
-# What vgolint formats with (swaggo isn't ported).
+# What vgolint formats with.
 fn implemented(n: Str) -> Bool:
-  return n in ["gofmt", "gofumpt", "goimports", "gci", "golines"]
+  return n in ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
 
 # The settings node of a formatter: formatters.settings.NAME (the MetaFormatter reads only those,
 # and golangci-lint copies them over the linter settings of every enabled formatter).
@@ -116,7 +117,8 @@ fn parse_err(src: Str, err: Str) -> Str:
   return "{line}:{off - start + 1}: " + err[k + 2..err.len]
 
 # One formatter on src: the result, or err set (as that formatter words it).
-fn format_one(fc: FCfg, name: Str, path: Str, src: Str, var err: Str) -> Str:
+# (printed: a formatter before it succeeded, so src is its output: swaggo's in_place)
+fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var err: Str) -> Str:
   var e = ""
   var out = ""
   if name == "gofmt":
@@ -128,6 +130,18 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, var err: Str) -> Str:
   elif name == "goimports":
     out = goimports.process(src, fc.local, fc.pnames, &e)
     if e.len > 0: err = path + ":" + parse_err(src, e)
+  elif name == "swaggo":
+    # (imports.LocalPrefix is a global that only goimports' constructor sets)
+    var local = ""
+    if "goimports" in fc.names: local = fc.local + ""
+    var parsed = ""
+    var kept = ""
+    var made = swaggo.CLONE
+    if printed: made = swaggo.PRINTED
+    out = swaggo.format(src, made, local, fc.pnames, &e, &parsed, &kept)
+    if e.len > 0:
+      err = path + ":" + parse_err(parsed, e)
+      out = kept
   elif name == "golines":
     out = golines.format(src, fc.golines, &e)
     if e.len > 0: err = e + ""
@@ -147,12 +161,16 @@ fn format(fc: FCfg, path: Str, src: Str, var warns: [Str]) -> Str:
       return src + ""
     return out
   var data = src + ""
+  var printed = false
   for n in fc.names:
     if not implemented(n): continue
     var err = ""
-    let out = format_one(fc, n, path, data, &err)
+    let out = format_one(fc, n, path, data, printed, &err)
     if err.len > 0:
       warns.push("(" + n + ") formatting file " + path + ": " + err)
+      # (swaggo's failure leaves its edits in the slice when they fitted: in_place)
+      if n == "swaggo": data = out
       continue
     data = out
+    printed = true
   return data
