@@ -16970,6 +16970,7 @@ evalOrder on a struct field of function type (go-critic panics there); boolExprS
 typeUnparen on expressions spanning several lines, where go/printer keeps line breaks that vgolint's
 single-line printer doesn't.
 
+
 ## vgolint: bodyclose and unparam on a port of go/ssa (branch vgl-bcup)
 
 bodyclose (94 of the 248 surveyed configs enable it) and unparam (77) both read go/ssa, which
@@ -17141,6 +17142,7 @@ golangci-lint ran with an empty cache. With its SSA analyzers on, it used 16.2, 
 - zxcvbn's floating point where Go would use FMA. Any difference would be in the last bit
   before rounding to 3 decimals, and none appeared on the 80,000 strings.
 - Two files' issues on the same line, column and rule in one package.
+
 
 ## vgolint: govet's last analyzers and gosec's 22 SSA analyzers (branch vgl-ssa2)
 
