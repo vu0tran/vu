@@ -23,7 +23,7 @@ import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["err113", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+  return ["cyclop", "err113", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -31,6 +31,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "errorlint"): errorlint.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "cyclop"): cyclop(g, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
@@ -1251,3 +1252,86 @@ fn gd_capital(pkgname: Str, c: GdC, var lines: [Str], var il: [Int], var ic: [In
 fn gd_is_lower(r: Int) -> Bool:
   if r < 128: return r >= 97 and r <= 122
   return chr(r).is_lower()
+
+# ---- cyclop (bkielbasa/cyclop v1.2.3)
+
+fn cyclop(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  var mx = tail_core.sint(c, "cyclop", "max-complexity", 0)
+  if mx == 0: mx = 10
+  # package-average as a fraction an / ad
+  var an = 0
+  var ad = 1
+  cy_decimal(tail_core.sstr(c, "cyclop", "package-average", "0"), &an, &ad)
+  var sum = 0
+  var count = 0
+  var pkgname = ""
+  var pkgpos = 0
+  var pkgfile = 0
+  var stack: [Int] = []
+  for fi in 0..p.roots.len:
+    let root = p.roots[fi]
+    pkgname = tail_core.nm(t, t.a[root])
+    pkgpos = t.pos[root]
+    pkgfile = root
+    stack.push(root)
+    while stack.len > 0:
+      let n = stack.pop()
+      if t.k[n] == ast.N_FUNCDECL:
+        let comp = cy_complexity(t, n)
+        count += 1
+        sum += comp
+        if comp > mx: tail_core.report(g, &l, n, t.pos[n], "cyclop", "calculated cyclomatic complexity for function " + tail_core.nm(t, t.b[n]) + " is {comp}, max is {mx}")
+      vet.push_kids(t, n, &stack)
+  # (with cgo files the last file is cgo's output, outside the module: golangci drops the issue)
+  var cgo = false
+  for fi in 0..p.roots.len:
+    for im in ast.items(t, t.b[p.roots[fi]]):
+      let pn = t.b[im]
+      if pn > 0 and t.names[t.s[pn]] == "\"C\"": cgo = true
+  if an > 0 and count > 0 and not cgo and sum * ad > an * count:
+    tail_core.report(g, &l, pkgfile, pkgpos, "cyclop", "the average complexity for the package " + pkgname + " is " + cy_f6(sum, count) + ", max is " + cy_f6(an, ad))
+
+fn cy_complexity(t: ast.Ast, f: Int) -> Int:
+  var n = 0
+  var stack = [f]
+  while stack.len > 0:
+    let x = stack.pop()
+    let k = t.k[x]
+    if k == ast.N_FUNCDECL or k == ast.N_IF or k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_CASE or k == ast.N_COMM: n += 1
+    elif k == ast.N_BINARY and (t.f[x] == T_LAND or t.f[x] == T_LOR): n += 1
+    vet.push_kids(t, x, &stack)
+  return n
+
+# a decimal number's text as a fraction (0 when it isn't one)
+fn cy_decimal(s0: Str, var num: Int, var den: Int):
+  let s = s0.strip()
+  num = 0
+  den = 1
+  var seen = false
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch == '.':
+      if seen: return
+      seen = true
+    elif ch >= '0' and ch <= '9':
+      if num > 100000000000: return
+      num = num * 10 + int(ch) - 48
+      if seen: den *= 10
+    else:
+      num = 0
+      den = 1
+      return
+    i += 1
+
+# %f of num/den: six decimals, the last rounded half to even
+fn cy_f6(num: Int, den: Int) -> Str:
+  let scaled = num * 1000000
+  var q = scaled / den
+  let r = scaled % den
+  if r * 2 > den or (r * 2 == den and q % 2 == 1): q += 1
+  let ip = q / 1000000
+  var fp = "{q % 1000000}"
+  while fp.len < 6: fp = "0" + fp
+  return "{ip}." + fp
