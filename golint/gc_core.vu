@@ -206,7 +206,9 @@ fn is_const(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
 fn is_type_expr(g: tc.Prog, pi: Int, x: Int) -> Bool:
   let kk = k(g, pi, x)
   if kk == ast.N_STAR or kk == ast.N_PAREN: return is_type_expr(g, pi, g.pk[pi].t.a[x])
-  if kk == ast.N_SELECTOR: return is_type_expr(g, pi, g.pk[pi].t.b[x])
+  if kk == ast.N_SELECTOR:
+    let o = obj_of(g, pi, x)
+    return o >= 0 and g.ok[o] == tc.O_TYPE
   if kk == ast.N_IDENT:
     let o = obj_of(g, pi, x)
     return o >= 0 and g.ok[o] == tc.O_TYPE
