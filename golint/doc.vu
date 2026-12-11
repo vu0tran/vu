@@ -915,6 +915,123 @@ type T:
   i: Int
   line: Int
   err: Str
+  # go-toml's SeenTracker: the keys defined so far (entry 0 is the root)
+  ep: [Int]
+  en: [Str]
+  ek: [Int]
+  ex: [Bool]
+  cur: Int
+
+const TK_VALUE = 1
+const TK_KVTABLE = 2
+const TK_TABLE = 3
+const TK_ARRAY = 4
+const TK_ANON = 5
+
+fn tk_name(k: Int) -> Str:
+  return ["invalid", "value", "kv-table", "table", "array-table", "anonymous"][k]
+
+fn tk_find(t: T, parent: Int, name: Str) -> Int:
+  for i in 0..t.ep.len:
+    if t.ep[i] == parent and t.ek[i] != TK_ANON and t.en[i] == name: return i
+  return -1
+
+fn tk_create(var t: T, parent: Int, name: Str, kind: Int, explicit: Bool) -> Int:
+  t.ep.push(parent)
+  t.en.push(name)
+  t.ek.push(kind)
+  t.ex.push(explicit)
+  return t.ep.len - 1
+
+# Drops the descendants of entry id (a new element of an array of tables starts empty).
+fn tk_clear(var t: T, id: Int):
+  var removed: [Bool] = []
+  var remap: [Int] = []
+  var ep: [Int] = []
+  var en: [Str] = []
+  var ek: [Int] = []
+  var ex: [Bool] = []
+  for i in 0..t.ep.len:
+    let p = t.ep[i]
+    if p >= 0 and (p == id or removed[p]):
+      removed.push(true)
+      remap.push(-1)
+      continue
+    removed.push(false)
+    remap.push(ep.len)
+    ep.push(remap[p] if p >= 0 else -1)
+    en.push(t.en[i] + "")
+    ek.push(t.ek[i])
+    ex.push(t.ex[i])
+  t.ep = ep
+  t.en = en
+  t.ek = ek
+  t.ex = ex
+
+# CheckTable / CheckArrayTable: "" or the error.
+fn tk_table(var t: T, parts: [Str], arr: Bool) -> Str:
+  var parent = 0
+  for k in 0..parts.len:
+    let name = parts[k]
+    let i = tk_find(t, parent, name)
+    if k == parts.len - 1:
+      if i < 0:
+        t.cur = tk_create(&t, parent, name, TK_ARRAY if arr else TK_TABLE, true)
+        return ""
+      let kind = t.ek[i]
+      if arr:
+        if kind != TK_ARRAY: return "toml: key " + name + " already exists as a " + tk_name(kind) + ", but should be an array table"
+        tk_clear(&t, i)
+        t.cur = i
+        return ""
+      if kind == TK_TABLE:
+        if t.ex[i]: return "toml: table " + name + " already exists"
+        t.ex[i] = true
+        t.cur = i
+        return ""
+      if kind == TK_KVTABLE: return "toml: table " + name + " already exists as defined by a dotted key"
+      if kind == TK_ARRAY: return "toml: table " + name + " already exists as an array of tables"
+      return "toml: key " + name + " should be a table, not a " + tk_name(kind)
+    if i < 0: parent = tk_create(&t, parent, name, TK_TABLE, false)
+    else:
+      if not (t.ek[i] in [TK_TABLE, TK_ARRAY, TK_KVTABLE]): return "toml: key " + name + " already exists as a value"
+      parent = i
+  return ""
+
+# CheckKeyValue under parent: the leaf's entry, or -1 with err set.
+fn tk_kv(var t: T, start: Int, parts: [Str], var err: Str) -> Int:
+  var parent = start
+  for k in 0..parts.len:
+    let name = parts[k]
+    let i = tk_find(t, parent, name)
+    if k == parts.len - 1:
+      if i >= 0:
+        err = "toml: key " + name + " is already defined"
+        return -1
+      return tk_create(&t, parent, name, TK_VALUE, false)
+    if i < 0: parent = tk_create(&t, parent, name, TK_KVTABLE, false)
+    elif t.ek[i] != TK_KVTABLE:
+      err = "toml: key " + name + " is already defined"
+      return -1
+    else: parent = i
+  return -1
+
+# checkValue: an inline table's keys (and those of the tables and arrays in it) are new.
+fn tk_value(var t: T, d: Doc, id: Int, n: Int) -> Str:
+  if d.kind[n] == K_MAP:
+    for i in 0..d.keys[n].len:
+      var err = ""
+      let c = tk_kv(&t, id, [d.keys[n][i]], &err)
+      if err != "": return err
+      let e = tk_value(&t, d, c, d.kids[n][i])
+      if e != "": return e
+  elif d.kind[n] == K_SEQ:
+    for c in d.kids[n]:
+      if d.kind[c] == K_MAP or d.kind[c] == K_SEQ:
+        let a = tk_create(&t, id, "", TK_ANON, false)
+        let e = tk_value(&t, d, a, c)
+        if e != "": return e
+  return ""
 
 fn t_ws(var t: T):
   while t.i < t.s.len and (t.s[t.i] == ' ' or t.s[t.i] == '\t'): t.i += 1
@@ -1086,7 +1203,7 @@ fn t_value(var t: T, var d: Doc) -> Int:
 fn parse_toml(src: Str) -> Doc:
   var d = new_doc()
   d.root = add(&d, K_MAP, "")
-  var t = T(src + "", 0, 1, "")
+  var t = T(src + "", 0, 1, "", [-1], [""], [TK_TABLE], [true], 0)
   var cur = d.root
   while t.err.len == 0:
     t_wsnl(&t)
@@ -1100,6 +1217,7 @@ fn parse_toml(src: Str) -> Doc:
       if arr:
         if t.i + 1 < t.s.len and t.s[t.i] == ']' and t.s[t.i + 1] == ']': t.i += 2
         else: t.err = "toml: line {t.line}: expected ']]'"
+        if t.err.len == 0: t.err = tk_table(&t, keys, true)
         let parent = t_descend(&d, d.root, keys, keys.len - 1)
         var a = get(d, parent, keys[keys.len - 1])
         if a < 0:
@@ -1112,6 +1230,7 @@ fn parse_toml(src: Str) -> Doc:
       else:
         if t.i < t.s.len and t.s[t.i] == ']': t.i += 1
         else: t.err = "toml: line {t.line}: expected ']'"
+        if t.err.len == 0: t.err = tk_table(&t, keys, false)
         cur = t_descend(&d, d.root, keys, keys.len)
       continue
     let keys = t_key(&t)
@@ -1121,6 +1240,11 @@ fn parse_toml(src: Str) -> Doc:
       break
     t.i += 1
     let v = t_value(&t, &d)
+    if t.err.len == 0:
+      var kerr = ""
+      let leaf = tk_kv(&t, t.cur, keys, &kerr)
+      if kerr == "": kerr = tk_value(&t, d, leaf, v)
+      t.err = kerr
     var parent = cur
     if keys.len > 1: parent = t_descend(&d, cur, keys, keys.len - 1)
     d.keys[parent].push(keys[keys.len - 1] + "")
