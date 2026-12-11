@@ -14,11 +14,13 @@ import rxsyn
 import vet
 import sc_g1
 import fparse
-from scan import K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ
+from scan import K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ, T_LAND, T_LOR
+import resolve
+import deprecated
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["err113", "errorlint", "exhaustive", "forbidigo", "funlen", "goconst"]
+  return ["err113", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -27,6 +29,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
+  if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "goconst"): goconst(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
@@ -809,3 +812,132 @@ fn fb_type_name(g: tc.Prog, t0: Int, var name: Str, var path: Str) -> Bool:
   path = g.pk[op].path + ""
   return true
 
+
+# ---- gocognit (uudashr/gocognit v1.2.1)
+
+type Cog:
+  name: Int          # the function's name identifier
+  nobj: Int          # its object (go/parser's, -1 for methods and init)
+  calc: {Int: Bool}  # logical expressions already counted as part of a larger one
+  elses: {Int: Bool} # if statements that are an else branch
+
+fn gocognit(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  let over = tail_core.sint(c, "gocognit", "min-complexity", 30)
+  for fi in 0..p.roots.len:
+    var r = resolve.new_res(t.k.len)
+    resolve.resolve_file(t, &r, p.roots[fi])
+    for d in ast.items(t, t.c[p.roots[fi]]):
+      if t.k[d] != ast.N_FUNCDECL: continue
+      if cg_ignored(p, fi, t.pos[d]): continue
+      let nm = t.b[d]
+      var x = Cog(nm, r.obj[nm], {}, {})
+      let n = cg_walk(t, r, &x, d, 0)
+      if n <= over: continue
+      var fname = tail_core.nm(t, nm)
+      if t.a[d] >= 0:
+        let rl = ast.items(t, t.a[d])
+        if rl.len > 0: fname = "(" + cg_recv(t, t.b[rl[0]]) + ")." + fname
+      tail_core.report(g, &l, d, t.pos[d], "gocognit", "cognitive complexity {n} of func " + format_code(fname) + " is high (> {over})")
+
+fn cg_ignored(p: pkg.Pkg, fi: Int, pos: Int) -> Bool:
+  let src = p.srcs[fi]
+  let cm = p.comments[fi]
+  let gr = deprecated.doc_group(src, cm, pos)
+  if gr.len == 0: return false
+  var j = gr[0]
+  while j <= gr[1]:
+    if src[cm[j]..cm[j + 1]] == "//gocognit:ignore": return true
+    j += 3
+  return false
+
+fn cg_recv(t: ast.Ast, n: Int) -> Str:
+  if n < 0: return "BADRECV"
+  let k = t.k[n]
+  if k == ast.N_IDENT: return tail_core.nm(t, n)
+  if k == ast.N_STAR: return "*" + cg_recv(t, t.a[n])
+  if k == ast.N_INDEX: return cg_recv(t, t.a[n])
+  return "BADRECV"
+
+fn cg_kids(t: ast.Ast, n: Int, nest: Int, r: resolve.Res, var x: Cog) -> Int:
+  var ks: [Int] = []
+  vet.push_kids(t, n, &ks)
+  var s = 0
+  for k in ks: s += cg_walk(t, r, &x, k, nest)
+  return s
+
+fn cg_opt(t: ast.Ast, r: resolve.Res, var x: Cog, n: Int, nest: Int) -> Int:
+  if n < 0: return 0
+  return cg_walk(t, r, &x, n, nest)
+
+fn cg_walk(t: ast.Ast, r: resolve.Res, var x: Cog, n: Int, nest: Int) -> Int:
+  if n < 0: return 0
+  let k = t.k[n]
+  if k == ast.N_IF:
+    var s = 0
+    if n in x.elses: s = 1
+    else: s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_walk(t, r, &x, t.b[n], nest)
+    s += cg_walk(t, r, &x, t.c[n], nest + 1)
+    let e = t.d[n]
+    if e >= 0:
+      if t.k[e] == ast.N_BLOCK:
+        s += 1
+        s += cg_walk(t, r, &x, e, nest)
+      elif t.k[e] == ast.N_IF:
+        x.elses[e] = true
+        s += cg_walk(t, r, &x, e, nest)
+    return s
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+    var s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_opt(t, r, &x, t.b[n], nest)
+    if t.c[n] >= 0:
+      for cc in ast.items(t, t.c[n]): s += cg_walk(t, r, &x, cc, nest + 1)
+    return s
+  if k == ast.N_SELECT:
+    var s = nest + 1
+    if t.a[n] >= 0:
+      for cc in ast.items(t, t.a[n]): s += cg_walk(t, r, &x, cc, nest + 1)
+    return s
+  if k == ast.N_FOR:
+    var s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_opt(t, r, &x, t.b[n], nest)
+    s += cg_opt(t, r, &x, t.c[n], nest)
+    s += cg_walk(t, r, &x, t.d[n], nest + 1)
+    return s
+  if k == ast.N_RANGE:
+    var s = nest + 1
+    s += cg_opt(t, r, &x, t.a[n], nest)
+    s += cg_opt(t, r, &x, t.b[n], nest)
+    s += cg_walk(t, r, &x, t.c[n], nest)
+    s += cg_walk(t, r, &x, t.d[n], nest + 1)
+    return s
+  if k == ast.N_FUNCLIT:
+    return cg_walk(t, r, &x, t.a[n], nest) + cg_walk(t, r, &x, t.b[n], nest + 1)
+  var s = 0
+  if k == ast.N_BRANCH and t.a[n] >= 0: s = 1
+  elif k == ast.N_BINARY:
+    let op = t.f[n]
+    if (op == T_LAND or op == T_LOR) and not (n in x.calc):
+      var ops: [Int] = []
+      cg_ops(t, &x, n, &ops)
+      var last = -1
+      for o in ops:
+        if o != last:
+          s += 1
+          last = o
+  elif k == ast.N_CALL:
+    let f = t.a[n]
+    if t.k[f] == ast.N_IDENT and r.obj[f] == x.nobj and tail_core.nm(t, f) == tail_core.nm(t, x.name): s = 1
+  return s + cg_kids(t, n, nest, r, &x)
+
+fn cg_ops(t: ast.Ast, var x: Cog, n: Int, var ops: [Int]):
+  x.calc[n] = true
+  if t.k[n] != ast.N_BINARY: return
+  cg_ops(t, &x, t.a[n], &ops)
+  let op = t.f[n]
+  if op == T_LAND or op == T_LOR: ops.push(op)
+  cg_ops(t, &x, t.b[n], &ops)
