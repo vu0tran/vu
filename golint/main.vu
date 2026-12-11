@@ -353,6 +353,22 @@ fn gq(s: Str) -> Str:
     else: out += s[i..i + 1]
   return out + "\""
 
+# A parse error "OFFSET: msg" as go/scanner prints it ("line:col: msg"; go/parser's ", found ..." and
+# "(and N more errors)" aren't known here)
+fn fmt_err(src: Str, err: Str) -> Str:
+  let i = err.find(": ")
+  if i <= 0: return err
+  let off = int(err[0..i]) else -1
+  if off < 0: return err
+  var line = 1
+  var col = 1
+  for k in 0..min(off, src.len):
+    if src[k] == '\n':
+      line += 1
+      col = 1
+    else: col += 1
+  return "{line}:{col}: " + err[i + 2..err.len]
+
 fn fix_warning(msg: Str):
   let q = gq("[runner] " + msg)
   eprint("level=warning msg=" + q)
@@ -456,16 +472,23 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
           if e.end > src.len: fail path + ": invalid suggested range"
         text = apply_edits(src, all)
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
+    # (MetaFormatter.Format: a formatter that fails is warned about and the text kept as it was)
     var err = ""
+    let ap = cfg.abs_path(c.cwd, path)
     if fmask == 0:
-      text = gofmt.format(text, false, [], &err)
-      if err != "": fail path + ": " + err
+      let ft = gofmt.format(text, false, [], &err)
+      if err != "": fix_warning("(fmt) formatting file " + ap + ": " + fmt_err(text, err))
+      else: text = ft
     if (fmask & 1) != 0:
-      text = gofmt.format(text, simplify, rules, &err)
-      if err != "": fail path + ": " + err
+      err = ""
+      let ft = gofmt.format(text, simplify, rules, &err)
+      if err != "": fix_warning("(gofmt) formatting file " + ap + ": " + fmt_err(text, err))
+      else: text = ft
     if (fmask & 2) != 0:
-      text = goimports.process(text, local, names, &err)
-      if err != "": fail path + ": " + err
+      err = ""
+      let ft = goimports.process(text, local, names, &err)
+      if err != "": fix_warning("(goimports) formatting file " + ap + ": " + fmt_err(text, err))
+      else: text = ft
     if text != src: replacements[path] = text
   # every file's new text made before any file is replaced
   for path, text in replacements:

@@ -7,13 +7,15 @@ import tc
 import cfg
 import doc
 import tail_core
+import errorlint
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["funlen"]
+  return ["errorlint", "funlen"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
+  if cfg.is_enabled(c, "errorlint"): errorlint.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   tail_core.flush(&l, &issues)
 
