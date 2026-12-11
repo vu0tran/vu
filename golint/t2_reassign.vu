@@ -1,0 +1,40 @@
+# reassign (github.com/curioswitch/go-reassign v0.3.0): assigning to another package's variable
+# whose name (or path.name) matches the pattern: ^(Err.*|EOF)$, or golangci-lint's
+# ^(patterns joined by |)$.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+import rx
+
+fn pattern(c: cfg.Cfg) -> Str:
+  let ps = t2.sstrs(c, "reassign", "patterns")
+  if ps.len == 0: return "^(Err.*|EOF)$"
+  return "^(" + "|".join(ps) + ")$"
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let re = rx.compile(pattern(c))
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    if t.k[n] != ast.N_ASSIGN: continue
+    for x in ast.items(t, t.a[n]):
+      if t.k[x] == ast.N_SELECTOR:
+        let id = t.a[x]
+        if id <= 0 or t.k[id] != ast.N_IDENT: continue
+        let o = t2.obj_of(g, pi, id)
+        var path = ""
+        if o >= 0:
+          if g.ok[o] != tc.O_PKGNAME or g.oaux[o] == pi: continue
+          path = g.pk[g.oaux[o]].path + ""
+        let sel = t2.nm(g, pi, t.b[x])
+        if rx.matches(re, sel) or rx.matches(re, path + "." + sel):
+          out.push(pkg.Issue(t.file[x], t.pos[x], "reassign", "reassigning variable " + sel + " in other package " + t2.nm(g, pi, id), out.len))
+      elif t.k[x] == ast.N_IDENT:
+        let o = t2.obj_of(g, pi, x)
+        if o < 0 or g.ok[o] != tc.O_VAR or g.opkg[o] == pi or g.opkg[o] < 0: continue
+        let name = t2.nm(g, pi, x)
+        if not rx.matches(re, name): continue
+        out.push(pkg.Issue(t.file[x], t.pos[x], "reassign", "reassigning variable " + name + " from other package " + g.pk[g.opkg[o]].path, out.len))
