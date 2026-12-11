@@ -1,0 +1,71 @@
+# nosprintfhostport (github.com/stbenjam/no-sprintf-host-port v0.3.1): fmt.Sprintf building a URL
+# whose host and port are joined by the format (scheme://%s:...), by syntax alone. Its two regular
+# expressions are matched by hand on the literal's raw text.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import T_STRING
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    if t.k[n] != ast.N_CALL: continue
+    let f = t.a[n]
+    if f <= 0 or t.k[f] != ast.N_SELECTOR: continue
+    let x = t.a[f]
+    if x <= 0 or t.k[x] != ast.N_IDENT or t2.nm(g, pi, x) != "fmt" or t2.nm(g, pi, t.b[f]) != "Sprintf": continue
+    let args = ast.items(t, t.b[n])
+    let fmt = lit(t, args, 0)
+    if fmt.len == 0 and not is_lit(t, args, 0): continue
+    var hit = false
+    if re1(fmt):
+      hit = true
+      if args.len <= 3 and is_lit(t, args, 1) and lit(t, args, 1).find(":") < 0: hit = false
+    if not hit and re2(fmt): hit = true
+    if hit: out.push(pkg.Issue(t.file[n], t.pos[n], "nosprintfhostport", "host:port in url should be constructed with net.JoinHostPort and not directly with fmt.Sprintf", out.len))
+
+fn is_lit(t: ast.Ast, args: [Int], i: Int) -> Bool:
+  if args.len < i + 1: return false
+  let a = args[i]
+  return t.k[a] == ast.N_BASICLIT and t.f[a] == T_STRING and t.names[t.s[a]].len >= 2
+
+# the literal's raw text without its quotes
+fn lit(t: ast.Ast, args: [Int], i: Int) -> Str:
+  if not is_lit(t, args, i): return ""
+  let v = t.names[t.s[args[i]]]
+  return v[1..v.len - 1]
+
+# the text after ^[a-zA-Z][a-zA-Z0-9+,-.]*:// ("" with ok false when it doesn't start so)
+fn after_scheme(s: Str, var ok: Bool) -> Str:
+  ok = false
+  if s.len == 0 or not alpha(s[0]): return ""
+  var i = 1
+  while i < s.len and (alpha(s[i]) or (s[i] >= '0' and s[i] <= '9') or (s[i] >= '+' and s[i] <= '.')): i += 1
+  if not s[i..s.len].startswith("://"): return ""
+  ok = true
+  return s[i + 3..s.len]
+
+fn alpha(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+# ^scheme://%s:[^@]*$
+fn re1(s: Str) -> Bool:
+  var ok = false
+  let r = after_scheme(s, &ok)
+  return ok and r.startswith("%s:") and r.find("@") < 0
+
+# ^scheme://[^/]*@%s:.*$
+fn re2(s: Str) -> Bool:
+  var ok = false
+  let r = after_scheme(s, &ok)
+  if not ok: return false
+  var k = 0
+  while k + 4 <= r.len:
+    if r[k] == '/': return false
+    if r[k..k + 4] == "@%s:" and r[k + 4..r.len].find("\n") < 0: return true
+    k += 1
+  return false
