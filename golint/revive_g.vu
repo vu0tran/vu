@@ -131,7 +131,7 @@ fn with_objs(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, root: Int, name: S
       let res = t.c[t.c[dcl]]
       if res > 0:
         for f in ast.items(t, res):
-          for id in ast.items(t, t.a[f]): ret[objs[id]] = true
+          for id in ast.items(t, t.a[f]): ret[ob(t, objs, id)] = true
       var rng: {Int: Bool} = {}
       dr_walk(t, objs, &x, t.d[dcl], &rng, ret, go122)
   elif name == "range-val-in-closure": rvc_walk(t, objs, &x, root)
@@ -832,6 +832,8 @@ fn sf_opts(d: doc.Doc, an: Int) -> [SfRule] throws:
     let neg = rule[1][0] == '!'
     var off = 1
     if neg: off = 2
+    # ("!/": revive slices [2:1] and panics; golangci-lint reports the panic and exits 3)
+    if off > rule[1].len - 1: fail "runtime error: slice bounds out of range [{off}:{rule[1].len - 1}]"
     let pat = rule[1][off..rule[1].len - 1]
     if resyntax.check(pat) != "" or rx.check(pat) != "": fail "failed to parse configuration for string-format: unable to compile " + rule[1] + " as regexp [argument {i}, option 1]"
     var msg = ""
@@ -889,6 +891,12 @@ fn sf_apply(t: ast.Ast, var x: revive_core.Ctx, call: Int, r: SfRule, sc: SfScop
 
 # ---- datarace
 
+# An identifier's ast.Object as go/parser resolves it: the declaring identifier (a declared "_" has its
+# own), or -1 for none (nil: a "_" used, a field or method name, a name from another file)
+fn ob(t: ast.Ast, objs: [Int], id: Int) -> Int:
+  let _ = t
+  return objs[id]
+
 fn dr_walk(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, var rng: {Int: Bool}, ret: {Int: Bool}, go122: Bool):
   if n <= 0: return
   let k = t.k[n]
@@ -897,10 +905,10 @@ fn dr_walk(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, var rng: {In
     var ids: [Int] = []
     for e in [t.a[n], t.b[n]]:
       if nk(t, e) == ast.N_IDENT: ids.push(e)
-    for id in ids: rng[objs[id]] = true
+    for id in ids: rng[ob(t, objs, id)] = true
     dr_walk(t, objs, &x, t.d[n], &rng, ret, go122)
     for id in ids:
-      if objs[id] in rng: rng.remove(objs[id])
+      if ob(t, objs, id) in rng: rng.remove(ob(t, objs, id))
     return
   if k == ast.N_GO:
     let f = t.a[t.a[n]]
@@ -912,7 +920,7 @@ fn dr_walk(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, var rng: {In
 fn dr_pick(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, rng: {Int: Bool}, ret: {Int: Bool}, go122: Bool):
   if n <= 0: return
   if t.k[n] == ast.N_IDENT:
-    let o = objs[n]
+    let o = ob(t, objs, n)
     if o in rng and not go122: add_node(t, &x, "datarace", "datarace: range value " + nm(t, n) + " is captured (by-reference) in goroutine", 1.0, n)
     elif o in ret: add_node(t, &x, "datarace", "potential datarace: return value " + nm(t, n) + " is captured (by-reference) in goroutine", 0.8, n)
   for i in 0..resolve.nkids(t, n): dr_pick(t, objs, &x, resolve.kid(t, n, i), rng, ret, go122)
@@ -945,7 +953,7 @@ fn rvc_walk(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int):
         let f = t.a[t.a[last]]
         if nk(t, f) == ast.N_FUNCLIT:
           var vobjs: [Int] = []
-          for v in vars: vobjs.push(objs[v])
+          for v in vars: vobjs.push(ob(t, objs, v))
           rvc_inspect(t, objs, &x, t.b[f], vobjs)
   for i in 0..resolve.nkids(t, n): rvc_walk(t, objs, &x, resolve.kid(t, n, i))
 
@@ -956,7 +964,7 @@ fn rvc_inspect(t: ast.Ast, objs: [Int], var x: revive_core.Ctx, n: Int, vobjs: [
     rvc_inspect(t, objs, &x, t.b[n], vobjs)
     return
   if k == ast.N_IDENT:
-    let o = objs[n]
+    let o = ob(t, objs, n)
     if o >= 0:
       for v in vobjs:
         if v == o: add_node(t, &x, "range-val-in-closure", "loop variable " + nm(t, n) + " captured by func literal", 1.0, n)
