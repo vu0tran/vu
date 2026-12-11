@@ -545,11 +545,11 @@ fn sort_issues(var all: [Iss], order0: [Str]):
   for o in order0: order.push(o + "")
   if order.len == 0: order = ["linter", "file"]
   # golangci-lint sorts with slices.SortFunc (pdqsort, not stable). Where vgolint's issues come in
-  # golangci-lint's own order (spancheck alone, whose reports often share a position), sort as it
-  # does; elsewhere a stable sort keeps the order linters report in.
+  # golangci-lint's own order (spancheck or promlinter alone, whose reports often share a
+  # position), sort as it does; elsewhere a stable sort keeps the order linters report in.
   var pdq = all.len > 0
   for is in all:
-    if is.linter != "spancheck": pdq = false
+    if is.linter != "spancheck" and is.linter != "promlinter": pdq = false
   if not pdq:
     all.sort(by: fn(a, b) => cmp_iss(a, b, order) < 0)
     return
