@@ -39,6 +39,7 @@ import printers
 import doc
 import lintersdb
 import lints
+import tail_b
 import rx
 import upstream
 import gofmt
@@ -586,7 +587,7 @@ fn deprecated_warnings(c: cfg.Cfg):
 
 # gomodguard.Migration's settings for gomodguard_v2, as golangci-lint prints them (YAML, \n escaped)
 fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
-  return "linters:\\n  enable:\\n    - gomodguard_v2\\n"
+  return tail_b.gomodguard_suggestion(c)
 
 fn drop_linter(issues: [pkg.Issue], name: Str) -> [pkg.Issue]:
   var out: [pkg.Issue] = []
@@ -597,7 +598,7 @@ fn drop_linter(issues: [pkg.Issue], name: Str) -> [pkg.Issue]:
 # golangci-lint's order within a line: linters with their own issue reporters first (by name), then
 # the analyzers' diagnostics, linter by linter (by name), each in its own order.
 fn rank_of(is: pkg.Issue) -> Int:
-  let custom = ["dupl", "errcheck", "gochecksumtype", "gocognit", "goconst", "gocyclo", "gomoddirectives", "gomodguard", "gosec", "nolintlint", "promlinter", "revive", "unconvert", "unused"]
+  let custom = ["dupl", "errcheck", "gochecksumtype", "gocognit", "goconst", "gocyclo", "gomoddirectives", "gomodguard", "gomodguard_v2", "gosec", "nolintlint", "promlinter", "revive", "unconvert", "unused"]
   var local = is.rank
   if is.linter == "govet": local = is.rank - 1000
   elif is.linter == "ineffassign": local = is.rank - 5000
@@ -1619,6 +1620,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if (fix or strict) and os.env("VGOLINT_GOLANGCI_LINT") != "":
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   deprecated_warnings(c)
+  tail_b.prepare(os, &c)
+  for e in tail_b.config_errors(c): eprint("level=error msg=\"[linters_context] " + e.replace("\"", "\\\"") + "\"")
   var skipped: [Str] = []
   for n in c.enabled:
     if not (n in cfg.implemented()): skipped.push(n + "")
@@ -1976,6 +1979,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if stream and strict:
     let tci = require_compiled(fs, c, compiled)?
     if tci.len > 0: report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), pre_errs, [], false, pkargs, tm, t0)?
+  let modiss = tail_b.module_issues(fs, c, rxc.share(), diff, ch, &tot)
   if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot)?
   else:
     var specs: [Spec] = []
@@ -2194,6 +2198,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if tm: eprint("T packages linted: {os.clock() - t0}")
   for k in 0..results.len:
     for is in results[k]: all.push(proc.dup(is))
+  for is in modiss: all.push(proc.dup(is))
   if tm: eprint("T issues gathered: {os.clock() - t0}")
   if true:
     let cc = c
@@ -2261,7 +2266,12 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   var text_path = c.text_path + ""
   if text_path.len == 0 and not any_fmt: text_path = "stdout"
   if text_path.len > 0: emit(fs, c, text_path, printers.text(shown, c, colors))
-  if c.json_path.len > 0: emit(fs, c, c.json_path, printers.json(shown, c, warnings))
+  if c.json_path.len > 0:
+    var js = printers.json(shown, c, warnings)
+    # (the last error a linter's setup logged: Report.Error)
+    let lerrs = tail_b.config_errors(c)
+    if lerrs.len > 0: js = js[0..js.len - 3] + ",\"Error\":" + printers.json_str(lerrs[lerrs.len - 1]) + "}}}}\n"
+    emit(fs, c, c.json_path, js)
   if c.tab_path.len > 0: emit(fs, c, c.tab_path, printers.tab(shown, c, colors))
   if c.html_path.len > 0: emit(fs, c, c.html_path, printers.html(shown))
   if c.checkstyle_path.len > 0: emit(fs, c, c.checkstyle_path, printers.checkstyle(shown))
@@ -2284,6 +2294,7 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   if tm: eprint("T printed: {os.clock() - t0} at {os.time()}")
   if shown.len > 0: exit(c.issues_exit)
   if perrs.len > 0: exit(7)
+  if tail_b.config_errors(c).len > 0: exit(7)
   # (as the two above: the program ends without freeing what the run built)
   exit(0)
 
