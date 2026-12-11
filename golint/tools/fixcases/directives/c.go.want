@@ -1,0 +1,17 @@
+package fx2
+
+// G is used.
+func G(x int) int {
+	// a comment first
+	y := x
+	if x > 1 &&
+		y > 2 {
+
+		y++
+	}
+	//nolint:misspell
+	y += 2
+	z := y // nolint:misspell // why
+	w := z //nolint:misspell,errcheck // two
+	return w
+}

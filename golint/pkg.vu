@@ -41,6 +41,10 @@ fn text_fix(start: Int, end: Int, replacement: Str, label: Str) -> Str:
   if replacement == "" and label != "": text = "null"
   return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[{{\"Pos\":{start},\"End\":{end},\"NewText\":{text}}}]}}]"
 
+# A fix that deletes start..end (NewText null, as an analyzer's edit with no new text prints)
+fn delete_fix(start: Int, end: Int, label: Str) -> Str:
+  return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[{{\"Pos\":{start},\"End\":{end},\"NewText\":null}}]}}]"
+
 fn new_pkg(dir: Str) -> Pkg:
   return Pkg(dir + "", "", ast.new_ast(), [], [], [], [], [], [], [], [], [], [], [], [], [])
 

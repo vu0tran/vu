@@ -1,0 +1,18 @@
+version: "2"
+run:
+  build-tags:
+    - integration
+    - service
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - example.com/localprefix
+    gofmt:
+      rewrite-rules:
+        - pattern: interface{}
+          replacement: any
