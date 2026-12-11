@@ -214,6 +214,7 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
       let w2 = vet.walk_pkg(g.pk[pi].t, all_roots)
       lints.run(&g, fs, pi, p, c, &dict, w2.nodes, &issues)
   if cfg.is_enabled(c, "copyloopvar") and gover < 22: issues = drop_linter(issues, "copyloopvar")
+  if cfg.is_enabled(c, "intrange") and gover < 22: issues = drop_linter(issues, "intrange")
   # (its exported functions' facts, for the packages importing it: ssa.pk_facts)
   if want_sc and not path.endswith("_test"): ssa.publish(&g, fs, pi, p.test)
   swap(&p.t, &g.pk[pi].t)
