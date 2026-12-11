@@ -1214,7 +1214,12 @@ fn gomod_go(fs: Fs) -> Str:
   let text = fs.read("go.mod") else return ""
   for raw in text.split("\n"):
     let line = raw.strip()
-    if line.startswith("go "): return line[3..line.len].strip()
+    if line.startswith("go "):
+      # (modfile's: the version without a trailing comment, "go 1.19 // ...")
+      var v = line[3..line.len]
+      let ci = v.find("//")
+      if ci >= 0: v = v[0..ci]
+      return v.strip()
   return ""
 
 fn minor_of(v: Str) -> Int:
@@ -1768,8 +1773,11 @@ fn walk_roots(fs: Fs, roots: [Str], recs: [Bool]) -> [load.Dir]:
       dirs.push(d)
   return dirs
 
-fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package_args: [Str], strict: Bool, fix: Bool, goroot: Str, modcache: Str, own pre: [load.Dir], walked: Bool) throws:
+fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package_args: [Str], strict0: Bool, fix: Bool, goroot: Str, modcache: Str, own pre: [load.Dir], walked: Bool) throws:
   let c = shc.value
+  # (golangci-lint type-checks only when a linter needs types: with syntax-only linters there are no
+  # typecheck issues)
+  let strict = strict0 and not cfg.syntax_only(c)
   # (VGOLINT_T=1: each phase's time on stderr, and each package that takes over 0.3 s)
   let tm = os.env("VGOLINT_T") == "1"
   let t0 = os.clock()

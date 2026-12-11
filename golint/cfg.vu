@@ -72,6 +72,14 @@ type Cfg:
 fn new_cfg() -> Cfg:
   return Cfg("", "", "", "", "", "", 0, "", [], 1, true, "", "", "", "", "", "", "", "", "", true, true, true, true, true, false, [], true, "", "", [], "strict", false, [], [], [], 50, 3, true, "", "", "", false, false, false, "", [], doc.new_doc(), -1, -1)
 
+# Whether every enabled linter and formatter loads syntax only (golangci-lint 2.14.0's LoadModeSyntax
+# linters): then packages aren't type-checked and compile errors give no typecheck issues
+fn syntax_only(c: Cfg) -> Bool:
+  let syn = "asciicheck bidichk copyloopvar cyclop decorder depguard dogsled dupl dupword embeddedstructfieldcheck forbidigo funcorder funlen gci gocheckcompilerdirectives gochecknoinits gocognit gocyclo godoclint godot godox gofmt gofumpt goheader goimports golines gomoddirectives gomodguard goprintffuncname grouper inamedparam ineffassign interfacebloat iotamixing lll maintidx misspell mnd nakedret nestif nlreturn nolintlint nosprintfhostport predeclared promlinter revive swaggo tagalign testableexamples testpackage unqueryvet usestdlibvars whitespace wsl".split()
+  for n in c.enabled:
+    if not (n in syn): return false
+  return true
+
 # ---- the linter registry
 
 fn reg_names() -> [Str]:
