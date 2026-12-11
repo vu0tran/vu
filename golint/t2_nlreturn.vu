@@ -1,0 +1,34 @@
+# nlreturn (github.com/ssgreg/nlreturn/v2): a return or branch statement right after another
+# statement, with no blank line before it, unless it is within block-size lines of its block's
+# first statement (golangci-lint's default block-size is 0, the analyzer's own 1).
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let bs = t2.sint(c, "nlreturn", "block-size", 0)
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    let k = t.k[n]
+    var lst = -1
+    if k == ast.N_BLOCK: lst = t.a[n]
+    elif k == ast.N_CASE or k == ast.N_COMM: lst = t.b[n]
+    else: continue
+    let sts = ast.items(t, lst)
+    for i in 0..sts.len:
+      let s = sts[i]
+      let sk = t.k[s]
+      if sk != ast.N_BRANCH and sk != ast.N_RETURN: continue
+      let ls = t2.line(p, g, pi, s, t.pos[s])
+      if i == 0 or ls - t2.line(p, g, pi, sts[0], t.pos[sts[0]]) < bs: break
+      if ls - t2.line(p, g, pi, sts[i - 1], t.end[sts[i - 1]]) <= 1:
+        var nm = "return"
+        if sk == ast.N_BRANCH:
+          let f = t.f[s]
+          nm = "break" if f == K_BREAK else ("continue" if f == K_CONTINUE else ("goto" if f == K_GOTO else "fallthrough"))
+        out.push(pkg.Issue(t.file[s], t.pos[s], "nlreturn", nm + " with no blank line before", out.len, -1, "", false, pkg.text_fix(t.pos[s], t.pos[s], "\n", "")))
