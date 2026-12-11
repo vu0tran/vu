@@ -18,7 +18,7 @@ import load
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return ["argument-limit", "cyclomatic", "function-result-limit", "max-public-structs", "function-length", "max-control-nesting", "nested-structs", "line-length-limit", "file-length-limit", "comments-density", "banned-characters", "file-header", "filename-format", "empty-lines", "comment-spacings", "redundant-build-tag", "package-directory-mismatch", "package-naming"]
+  return ["argument-limit", "cyclomatic", "function-result-limit", "max-public-structs", "function-length", "max-control-nesting", "nested-structs", "line-length-limit", "file-length-limit", "comments-density", "banned-characters", "file-header", "filename-format", "empty-lines", "comment-spacings", "redundant-build-tag", "package-directory-mismatch", "package-naming", "add-constant"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
   if name == "argument-limit":
@@ -81,6 +81,10 @@ fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
     match pn_opts(d, an):
       ok(v): let _ = v
       err(e): return e
+  elif name == "add-constant":
+    match ac_opts(d, an):
+      ok(v): let _ = v
+      err(e): return e
   return ""
 
 fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
@@ -102,6 +106,7 @@ fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, 
   elif name == "file-header": file_header(t, p, &x, root, fh_header(d, an) else "")
   elif name == "filename-format": filename_format(t, p, &x, root, ff_format(d, an) else FF_DEFAULT)
   elif name == "empty-lines": empty_lines(t, p, &x, root)
+  elif name == "add-constant": add_constant(t, &x, root, ac_opts(d, an) else AcOpts([], [], [], [], 2))
   elif name == "comment-spacings": comment_spacings(p, &x, cs_allow(d, an) else ["//#nosec"])
   elif name == "redundant-build-tag": redundant_build_tag(p, &x, c.go_ver)
   elif name == "package-directory-mismatch": package_directory_mismatch(fs, c.cwd, t, p, &x, root, pdm_opts(d, an) else ["testdata"])
@@ -414,6 +419,7 @@ fn ll_opts(d: doc.Doc, an: Int) -> LlOpts throws:
   for i in 0..d.keys[a0].len:
     let k = revive_core.norm_key(d.keys[a0][i])
     let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
     if k == "max":
       if revive_core.atype(d, v) != "int": fail "invalid value for the \"max\" option of the \"line-length-limit\" rule: expecting an integer, got " + gotype(d, v)
       let m = revive_core.aint(d, v)
@@ -486,6 +492,7 @@ fn flen_opts(d: doc.Doc, an: Int) -> [Int] throws:
   for i in 0..d.keys[a0].len:
     let k = revive_core.norm_key(d.keys[a0][i])
     let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
     let ty = revive_core.atype(d, v)
     if k == "max":
       if ty != "int" or revive_core.aint(d, v) < 0: fail "invalid configuration value for max lines in \"file-length-limit\" rule; need positive int64 but got " + gotype(d, v)
@@ -898,8 +905,9 @@ fn pdm_opts(d: doc.Doc, an: Int) -> [Str] throws:
   if revive_core.atype(d, a0) != "map": fail "invalid argument type: expected map[string]any, got " + gotype(d, a0)
   for i in 0..d.keys[a0].len:
     let k = d.keys[a0][i]
-    if revive_core.norm_key(k) != "ignoredirectories": fail "unknown argument " + k + " for package-directory-mismatch rule"
     let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    if revive_core.norm_key(k) != "ignoredirectories": fail "unknown argument " + k + " for package-directory-mismatch rule"
     if revive_core.atype(d, v) != "list": fail "invalid value " + revive_core.agov(d, v) + " for argument " + k + " of rule package-directory-mismatch, expected []string got " + gotype(d, v)
     var out: [Str] = []
     for e in d.kids[v]:
@@ -988,6 +996,7 @@ fn pn_opts(d: doc.Doc, an: Int) -> PnOpts throws:
   for i in 0..d.keys[a0].len:
     let k = revive_core.norm_key(d.keys[a0][i])
     let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
     if k == "skipconventionnamecheck": o.skip_conv = pn_bool(d, v, "skipConventionNameCheck")?
     elif k == "conventionnamecheckregex":
       if revive_core.atype(d, v) != "string": fail "invalid argument to the package-naming rule: expecting conventionNameCheckRegex to be a string, but got " + gotype(d, v)
@@ -1120,3 +1129,123 @@ fn package_naming(fs: Fs, g: tc.Prog, t: ast.Ast, p: pkg.Pkg, var x: revive_core
   elif not o.skip_common:
     let sp = common_std(low)
     if sp != "": add_node(t, &x, r, "don't use " + go_quote(pn) + " because it conflicts with common Go standard library package " + go_quote(sp), 1.0, node)
+
+# ---- add-constant
+
+type AcOpts:
+  ints: [Str]
+  floats: [Str]
+  strs: [Str]
+  ignore: [rx.Rx]
+  limit: Int
+
+fn ac_opts(d: doc.Doc, an: Int) -> AcOpts throws:
+  var o = AcOpts([], [], [], [], 2)
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return o
+  let a0 = it[0]
+  if revive_core.atype(d, a0) != "map": fail "invalid argument to the add-constant rule, expecting a k,v map. Got " + gotype(d, a0)
+  for i in 0..d.keys[a0].len:
+    let k = revive_core.norm_key(d.keys[a0][i])
+    let v = d.kids[a0][i]
+    if revive_core.atype(d, v) == "null": continue
+    let ty = revive_core.atype(d, v)
+    if k == "allowfloats" or k == "allowints" or k == "allowstrs":
+      if ty != "string": fail "invalid argument to the add-constant rule, string expected. Got '" + revive_core.agov(d, v) + "' (" + gotype(d, v) + ")"
+      for e in d.text[v].split(","):
+        if k == "allowfloats": o.floats.push(e + "")
+        elif k == "allowints": o.ints.push(e + "")
+        else: o.strs.push(e + "")
+    elif k == "maxlitcount":
+      if ty != "string": fail "invalid argument to the add-constant rule, expecting string representation of an integer. Got '" + revive_core.agov(d, v) + "' (" + gotype(d, v) + ")"
+      let n = atoi(d.text[v]) else fail "invalid argument to the add-constant rule, expecting string representation of an integer. Got '" + d.text[v] + "'"
+      o.limit = n
+    elif k == "ignorefuncs":
+      if ty != "string": fail "invalid argument to the ignoreFuncs parameter of add-constant rule, string expected. Got '" + revive_core.agov(d, v) + "' (" + gotype(d, v) + ")"
+      for e0 in d.text[v].split(","):
+        let e = e0.strip(" ")
+        if e == "": fail "invalid argument to the ignoreFuncs parameter of add-constant rule, expected regular expression must not be empty"
+        let er = resyntax.check(e)
+        if er != "": fail "invalid argument to the ignoreFuncs parameter of add-constant rule: regexp " + go_quote(e) + " does not compile: " + er
+        o.ignore.push(rx.compile(e))
+  return o
+
+# strconv.Atoi
+fn atoi(s: Str) -> Int throws:
+  var i = 0
+  var neg = false
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'):
+    neg = s[0] == '-'
+    i = 1
+  if i >= s.len: fail "bad"
+  var v = 0
+  while i < s.len:
+    if s[i] < '0' or s[i] > '9': fail "bad"
+    v = v * 10 + int(s[i]) - 48
+    if v > 9223372036854775807 / 10 and i + 1 < s.len: fail "bad"
+    i += 1
+  return -v if neg else v
+
+type Ac:
+  lits: {Str: Int}
+  tags: {Int: Bool}
+
+fn add_constant(t: ast.Ast, var x: revive_core.Ctx, root: Int, o: AcOpts):
+  var w = Ac({}, {})
+  ac_visit(t, &x, &w, o, root)
+
+fn ac_visit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_CALL:
+    ac_func(t, &x, &w, o, n)
+    return
+  if k == ast.N_GENDECL: return
+  if k == ast.N_BASICLIT:
+    if not (n in w.tags): ac_lit(t, &x, &w, o, n)
+  elif k == ast.N_STRUCTTYPE:
+    for f in ast.items(t, t.a[n]):
+      if t.c[f] > 0: w.tags[t.c[f]] = true
+  for i in 0..resolve.nkids(t, n): ac_visit(t, &x, &w, o, resolve.kid(t, n, i))
+
+fn ac_fname(t: ast.Ast, call: Int) -> Str:
+  let f = t.a[call]
+  let k = nk(t, f)
+  if k == ast.N_SELECTOR:
+    let pk = nk(t, t.a[f])
+    if pk == ast.N_IDENT: return ident_name(t, t.a[f]) + "." + ident_name(t, t.b[f])
+    if pk == ast.N_CALL: return "." + ident_name(t, t.b[f])
+    return ""
+  if k == ast.N_IDENT: return ident_name(t, f)
+  return ""
+
+fn ac_func(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, call: Int):
+  let fname = ac_fname(t, call)
+  for a in ast.items(t, t.b[call]):
+    let k = nk(t, a)
+    if k == ast.N_CALL: ac_func(t, &x, &w, o, a)
+    elif k == ast.N_BASICLIT:
+      var ign = false
+      for r in o.ignore:
+        if rx.matches(r, fname):
+          ign = true
+          break
+      if ign: continue
+      ac_lit(t, &x, &w, o, a)
+
+fn ac_lit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
+  let v = t.names[t.s[n]] + ""
+  let kind = t.f[n]
+  if kind == scan.T_INT or kind == scan.T_FLOAT:
+    if kind == scan.T_INT and v in o.ints: return
+    if kind == scan.T_FLOAT and v in o.floats: return
+    add_node(t, &x, "add-constant", "avoid magic numbers like '" + v + "', create a named constant for it", 1.0, n)
+  elif kind == scan.T_STRING:
+    if v in o.strs: return
+    let cnt = w.lits.get(v, 0)
+    if cnt < 0: return
+    w.lits[v] = cnt + 1
+    if v == "\"\"" or v == "``": return
+    if cnt + 1 > o.limit:
+      add_node(t, &x, "add-constant", "string literal " + v + " appears, at least, {cnt + 1} times, create a named constant for it", 1.0, n)
+      w.lits[v] = -1

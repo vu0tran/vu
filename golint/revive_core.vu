@@ -129,6 +129,8 @@ fn aint(d: doc.Doc, n: Int) -> Int:
 
 # The items of the arguments list (an empty list for none)
 fn aitems(d: doc.Doc, an: Int) -> [Int]:
+  # (a single value, not in a list, is decoded as a list of it)
+  if an >= 0 and atype(d, an) != "null" and d.kind[an] != doc.K_SEQ: return [an]
   if an < 0 or d.kind[an] != doc.K_SEQ: return []
   var out: [Int] = []
   for k in d.kids[an]: out.push(k)

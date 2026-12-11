@@ -97,6 +97,10 @@ fn setup_error(c: cfg.Cfg) -> Str:
     if nm == "": continue
     if not (nm in ent): names.push(nm + "")
     ent[nm + ""] = e
+  # (golangci-lint writes the settings as TOML first: a nil list element anywhere in the arguments
+  # can't be written)
+  for e in d.kids[rl]:
+    if nil_in_list(d, doc.get(d, e, "arguments"), false): return "failed to encode configuration: toml: cannot encode array with nil element"
   for nm in names:
     if not (actual_name(nm) in known): return "cannot find rule: " + nm
   for nm in names:
@@ -105,6 +109,17 @@ fn setup_error(c: cfg.Cfg) -> Str:
     let err = configure(d, actual_name(nm), doc.get(d, e, "arguments"))
     if err != "": return "cannot configure rule: \"" + nm + "\": " + err
   return ""
+
+fn nil_in_list(d: doc.Doc, n: Int, in_list: Bool) -> Bool:
+  if n < 0: return false
+  if revive_core.atype(d, n) == "null": return in_list
+  if d.kind[n] == doc.K_SEQ:
+    for k in d.kids[n]:
+      if nil_in_list(d, k, true): return true
+  elif d.kind[n] == doc.K_MAP:
+    for k in d.kids[n]:
+      if nil_in_list(d, k, false): return true
+  return false
 
 # A rule's Configure: the error its arguments give ("" for none)
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
