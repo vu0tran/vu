@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop"]
 
 type Md:
   pi: Int
@@ -119,6 +119,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "slicessort" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "sort") and not within(g.pk[pi].path, "runtime"): slicessort(&g, fs, &l, p, &md)
   if "omitzero" in on: omitzero(&g, fs, &l, p, &md, roots)
   if "slicescontains" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicescontains(&g, fs, &l, p, &md)
+  if "mapsloop" in on and not within(g.pk[pi].path, "maps") and not within(g.pk[pi].path, "bytes") and not within(g.pk[pi].path, "runtime"): mapsloop(&g, fs, &l, p, &md)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -2498,3 +2499,121 @@ fn sc_check(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, rng: Int, 
   else: return
   for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
   report(&l, fi, rpos, "slicescontains", "Loop can be simplified using slices." + fname, fix_json("Replace loop by call to slices." + fname, eds))
+
+# ---- mapsloop (for k, v := range x { m[k] = v } -> maps.Copy / Insert / Collect, go1.23)
+
+fn uses_kv(g: tc.Prog, pi: Int, e: Int, k: Int, v: Int) -> Bool:
+  let t = g.pk[pi].t
+  var st = [e]
+  while st.len > 0:
+    let n = st.pop()
+    if n <= 0: continue
+    if t.k[n] == ast.N_IDENT:
+      let o = g.pk[pi].use[n]
+      if o >= 0 and (o == k or o == v): return true
+      continue
+    vet.push_kids(t, n, &st)
+  return false
+
+# assignableToIterSeq2: [k, v] or []
+fn iter_seq2(var g: tc.Prog, fs: Fs, t0: Int) -> [Int]:
+  var t = t0
+  if g.tk[t] == tc.TY_NAMED:
+    if not named_is(g, t, "iter", "Seq2"): return []
+    t = tc.under(&g, fs, t)
+  if t <= 0 or g.tk[t] != tc.TY_FUNC: return []
+  let ps = tc.tlist(g, g.ta[t])
+  let rs = tc.tlist(g, g.tb[t])
+  if ps.len != 1 or rs.len != 0: return []
+  let y = ps[0]
+  if g.tk[y] != tc.TY_FUNC: return []
+  let yp = tc.tlist(g, g.ta[y])
+  let yr = tc.tlist(g, g.tb[y])
+  if yp.len != 2 or yr.len != 1 or yr[0] != tc.B_BOOL: return []
+  return [yp[0], yp[1]]
+
+fn map_assignable(var g: tc.Prog, fs: Fs, v: Int, t: Int) -> Bool:
+  if v == t: return true
+  if v <= 0 or t <= 0: return false
+  if g.tk[v] == tc.TY_TPARAM or g.tk[t] == tc.TY_TPARAM: return false
+  let uv = tc.under(&g, fs, v)
+  let ut = tc.under(&g, fs, t)
+  return uv == ut and (g.tk[v] != tc.TY_NAMED or g.tk[t] != tc.TY_NAMED)
+
+fn mapsloop(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_RANGE: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 23: continue
+    let key = g.pk[pi].t.a[n]
+    let val = g.pk[pi].t.b[n]
+    if g.pk[pi].t.f[n] != scan.T_DEFINE or key <= 0 or val <= 0: continue
+    if not assign_block(g.pk[pi].t, g.pk[pi].t.d[n]): continue
+    let asg = ast.item(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.d[n]], 0)
+    let ix = ast.item(g.pk[pi].t, g.pk[pi].t.a[asg], 0)
+    if g.pk[pi].t.k[ix] != ast.N_INDEX or ast.count(g.pk[pi].t, g.pk[pi].t.b[ix]) != 1: continue
+    if not eq_syntax(g.pk[pi].t, key, ast.item(g.pk[pi].t, g.pk[pi].t.b[ix], 0)): continue
+    if not eq_syntax(g.pk[pi].t, val, ast.item(g.pk[pi].t, g.pk[pi].t.b[asg], 0)): continue
+    let ko = g.pk[pi].use[key]
+    let vo = g.pk[pi].use[val]
+    let m = g.pk[pi].t.a[ix]
+    if uses_kv(g, pi, m, ko, vo): continue
+    let mt = ty(&g, fs, pi, m)
+    let tmap = tc.core(&g, fs, mt)
+    if tmap <= 0 or g.tk[tmap] != tc.TY_MAP: continue
+    let it = ty(&g, fs, pi, ix)
+    let vt = ty(&g, fs, pi, val)
+    let kt = ty(&g, fs, pi, key)
+    if it != vt or g.ta[tmap] != kt: continue
+    ml_check(&g, fs, &l, p, &md, n, asg, m, g.pk[pi].t.c[n])
+
+fn ml_check(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, rng: Int, asg: Int, m: Int, x: Int):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[rng]
+  var tx = ty(&g, fs, pi, x)
+  let ct = tc.core(&g, fs, tx)
+  var xmap = false
+  if ct > 0 and g.tk[ct] == tc.TY_MAP: xmap = true
+  elif ct > 0 and g.tk[ct] == tc.TY_FUNC:
+    let kv = iter_seq2(&g, fs, tx)
+    if kv.len == 0: return
+    tx = tc.mk(&g, tc.TY_MAP, kv[0], kv[1], 0, [])
+  else: return
+  var mrhs = -1
+  var tok = ""
+  let prev = siblings(g.pk[pi].t, md.par[rng], rng)[0]
+  if prev > 0 and g.pk[pi].t.k[prev] == ast.N_ASSIGN and ast.count(g.pk[pi].t, g.pk[pi].t.a[prev]) == 1 and ast.count(g.pk[pi].t, g.pk[pi].t.b[prev]) == 1 and eq_syntax(g.pk[pi].t, ast.item(g.pk[pi].t, g.pk[pi].t.a[prev], 0), m):
+    tok = scan.tok_str(g.pk[pi].t.f[prev])
+    let rhs = ast.item(g.pk[pi].t, g.pk[pi].t.b[prev], 0)
+    let ur = unparen(g.pk[pi].t, rhs)
+    var newmap = false
+    if g.pk[pi].t.k[ur] == ast.N_CALL:
+      let fun = unparen(g.pk[pi].t, g.pk[pi].t.a[ur])
+      if g.pk[pi].t.k[fun] == ast.N_IDENT and nm(g.pk[pi].t, fun) == "make" and g.pk[pi].use[fun] >= 0 and g.ok[g.pk[pi].use[fun]] == tc.O_BUILTIN: newmap = true
+    elif g.pk[pi].t.k[ur] == ast.N_COMPOSITE and ast.count(g.pk[pi].t, g.pk[pi].t.b[ur]) == 0: newmap = true
+    if newmap:
+      let trhs = ty(&g, fs, pi, rhs)
+      if g.pk[pi].t.f[prev] == scan.T_DEFINE:
+        if tx == trhs: mrhs = rhs
+      elif map_assignable(&g, fs, tx, trhs): mrhs = rhs
+      if xmap: mrhs = -1
+  var fname = ""
+  if mrhs > 0: fname = "Clone" if xmap else "Collect"
+  else: fname = "Copy" if xmap else "Insert"
+  let rpos = g.pk[pi].t.pos[rng]
+  let rend = g.pk[pi].t.end[rng]
+  let im = add_import(&g, fs, &md, p, fi, "maps", "maps", fname, rpos)
+  var text = ""
+  var start = rpos
+  if mrhs > 0:
+    start = g.pk[pi].t.pos[prev]
+    text = all_comments(p, fi, start, rend) + pformat(g, &md, p, m) + " " + tok + " " + im.prefix + fname + "(" + pformat(g, &md, p, x) + ")"
+  else:
+    text = all_comments(p, fi, start, rend) + im.prefix + fname + "(" + pformat(g, &md, p, m) + ", " + pformat(g, &md, p, x) + ")"
+  var eds: [Ed] = []
+  for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  eds.push(ed(start, rend, text))
+  let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[asg], 0)
+  report(&l, fi, g.pk[pi].t.pos[lhs], "mapsloop", "Replace m[k]=v loop with maps." + fname, fix_json("Replace m[k]=v loop with maps." + fname, eds))
