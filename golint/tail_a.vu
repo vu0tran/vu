@@ -23,7 +23,7 @@ import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["asasalint", "bidichk", "cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+  return ["asasalint", "bidichk", "canonicalheader", "cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -35,6 +35,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "errname"): errname(&g, fs, &l, p)
   if cfg.is_enabled(c, "asasalint"): asasalint(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "bidichk"): bidichk(g, &l, p, c)
+  if cfg.is_enabled(c, "canonicalheader"): canonicalheader(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
@@ -1698,3 +1699,164 @@ fn bidichk(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
       while st >= 0:
         tail_core.report(g, &l, p.roots[fi], st, "bidichk", "found dangerous unicode character sequence " + names[i])
         st = src.find(pats[i], st + pats[i].len)
+
+# ---- canonicalheader (golangci/canonicalheader)
+# The analyzer takes "the" net/http Header object from the first matching entry of
+# TypesInfo.Uses, a map: when the package also uses a method named Header (w.Header()), which
+# object comes first is random and with the method nothing is reported. Here the type (or a field)
+# is taken whenever the package uses one.
+
+fn ch_header_obj(var g: tc.Prog, o: Int) -> Int:
+  # 1: the type or a field named Header of net/http, 2: a method, 0: neither
+  if o < 0 or g.oname[o] != "Header": return 0
+  let opi = g.opkg[o]
+  if opi < 0 or g.pk[opi].path != "net/http": return 0
+  if g.ok[o] == tc.O_FUNC: return 2
+  if g.ok[o] == tc.O_TYPE or g.ok[o] == tc.O_VAR: return 1
+  return 0
+
+# whether method object o is declared with receiver net/http.Header
+fn ch_header_method(g: tc.Prog, o: Int) -> Bool:
+  if o < 0 or g.ok[o] != tc.O_FUNC: return false
+  let opi = g.opkg[o]
+  let d = g.odecl[o]
+  if opi < 0 or d < 0 or g.pk[opi].path != "net/http": return false
+  if g.pk[opi].t.k[d] != ast.N_FUNCDECL or g.pk[opi].t.a[d] < 0: return false
+  let rs = ast.items(g.pk[opi].t, g.pk[opi].t.a[d])
+  if rs.len != 1: return false
+  let rt = g.pk[opi].t.b[rs[0]]
+  return g.pk[opi].t.k[rt] == ast.N_IDENT and tail_core.nm(g.pk[opi].t, rt) == "Header"
+
+fn ch_is_header(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  return ch_header_obj(&g, g.ta[t]) == 1 and g.ok[g.ta[t]] == tc.O_TYPE
+
+fn canonicalheader(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var calls: [Int] = []
+  var found = false
+  var stack: [Int] = []
+  for root in p.roots:
+    stack.push(root)
+    while stack.len > 0:
+      let x = stack.pop()
+      let k = g.pk[pi].t.k[x]
+      if k == ast.N_CALL: calls.push(x)
+      elif not found and k == ast.N_SELECTOR and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[x]) == "Header":
+        let fi = g.pk[pi].t.file[x]
+        let _ = tc.expr(&g, fs, pi, fi, x, 0)
+        var o = g.pk[pi].sobj.get(x, -1)
+        if o < 0: o = g.pk[pi].use[g.pk[pi].t.b[x]]
+        if ch_header_obj(&g, o) == 1: found = true
+      elif not found and k == ast.N_IDENT and tail_core.nm(g.pk[pi].t, x) == "Header":
+        let o = g.pk[pi].use[x]
+        if o >= 0 and g.onode[o] != x and ch_header_obj(&g, o) == 1: found = true
+      vet.push_kids(g.pk[pi].t, x, &stack)
+  if not found: return
+  # exclusions: canonical form -> the wanted spelling
+  var ex: {Str: Str} = {}
+  if tail_core.sbool(c, "canonicalheader", "use-default-exclusions", true):
+    let pairs = "A-IM Accept-CH ALPN AMP-Cache-Transform C-PEP C-PEP-Info Cal-Managed-ID CalDAV-Timezones CDN-Cache-Control CDN-Loop Content-ID Content-MD5 DASL DAV Differential-ID DNT DPoP DPoP-Nonce EDIINT-Features ETag Expect-CT GetProfile HTTP2-Settings IM Include-Referred-Token-Binding-ID Last-Event-ID MIME-Version NEL OData-EntityId OData-Isolation OData-MaxVersion OData-Version Optional-WWW-Authenticate OSCORE OSLC-Core-Version P3P PEP PEP-Info PICS-Label ProfileObject Repeatability-Client-ID Repeatability-Request-ID Sec-GPC Sec-WebSocket-Accept Sec-WebSocket-Extensions Sec-WebSocket-Key Sec-WebSocket-Protocol Sec-WebSocket-Version SetProfile SLUG SoapAction Status-URI TCN TE TTL URI WWW-Authenticate X-Correlation-ID X-DNS-Prefetch-Control X-Real-IP X-Request-ID X-UA-Compatible X-WebKit-CSP X-XSS X-XSS-Protection".split(" ")
+    for w in pairs: ex[sc_g1.canonical_key(w)] = w
+  for e0 in tail_core.sstrs(c, "canonicalheader", "exclusions"):
+    for part in e0.split(","):
+      let e = part.strip()
+      if e != "": ex[sc_g1.canonical_key(e)] = e
+  var res: [resolve.Res] = []
+  var have_res: [Bool] = []
+  for fi in 0..p.roots.len:
+    res.push(resolve.new_res(0))
+    have_res.push(false)
+  for n in calls:
+    let fun = g.pk[pi].t.a[n]
+    let fi = g.pk[pi].t.file[n]
+    let fk = g.pk[pi].t.k[fun]
+    var mname = ""
+    if fk == ast.N_SELECTOR:
+      let _ = tc.expr(&g, fs, pi, fi, fun, 0)
+      let o = g.pk[pi].sobj.get(fun, -1)
+      if not ch_header_method(g, o): continue
+      mname = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[fun])
+    elif fk == ast.N_IDENT:
+      let o = g.pk[pi].use[fun]
+      if o < 0 or g.ok[o] != tc.O_VAR: continue
+      if not have_res[fi]:
+        var r = resolve.new_res(g.pk[pi].t.k.len)
+        resolve.resolve_file(g.pk[pi].t, &r, p.roots[fi])
+        res[fi] = r
+        have_res[fi] = true
+      let did = res[fi].obj[fun]
+      if did < 0: continue
+      let d = res[fi].decl[did]
+      if d < 0 or g.pk[pi].t.k[d] != ast.N_ASSIGN: continue
+      let lhs = ast.items(g.pk[pi].t, g.pk[pi].t.a[d])
+      let rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[d])
+      let want = tail_core.nm(g.pk[pi].t, fun)
+      var ix = -1
+      for i in 0..lhs.len:
+        if g.pk[pi].t.k[lhs[i]] == ast.N_IDENT and tail_core.nm(g.pk[pi].t, lhs[i]) == want: ix = i
+      if ix < 0 or rhs.len <= ix: continue
+      let sel = rhs[ix]
+      if g.pk[pi].t.k[sel] != ast.N_SELECTOR: continue
+      let xid = g.pk[pi].t.a[sel]
+      if g.pk[pi].t.k[xid] != ast.N_IDENT: continue
+      mname = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[sel])
+      let xo = g.pk[pi].use[xid]
+      if xo < 0 or g.ok[xo] != tc.O_VAR: continue
+      let xt = tc.obj_type(&g, fs, xo)
+      if not ch_is_header(&g, fs, xt): continue
+    else: continue
+    if mname != "Get" and mname != "Set" and mname != "Add" and mname != "Del" and mname != "Values": continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len == 0: continue
+    var a = args[0]
+    var stop = false
+    while g.pk[pi].t.k[a] == ast.N_CALL:
+      let cargs = ast.items(g.pk[pi].t, g.pk[pi].t.b[a])
+      if cargs.len == 0:
+        stop = true
+        break
+      let cf = g.pk[pi].t.a[a]
+      if g.pk[pi].t.k[cf] != ast.N_IDENT: break
+      let o = g.pk[pi].use[cf]
+      if o < 0: break
+      if g.ok[o] == tc.O_FUNC:
+        stop = true
+        break
+      if g.ok[o] == tc.O_VAR:
+        let ot = tc.obj_type(&g, fs, o)
+        if ot > 0 and g.tk[ot] == tc.TY_FUNC:
+          stop = true
+          break
+      a = cargs[0]
+    if stop: continue
+    let ak = g.pk[pi].t.k[a]
+    var val = ""
+    var lit = false
+    if ak == ast.N_BASICLIT:
+      if g.pk[pi].t.f[a] != T_STRING: continue
+      let raw = g.pk[pi].t.names[g.pk[pi].t.s[a]] + ""
+      if raw.len < 2: continue
+      val = tc.unquote(raw)
+      if not val.is_utf8(): continue
+      lit = true
+    elif ak == ast.N_IDENT:
+      let o = g.pk[pi].use[a]
+      if o < 0 or g.ok[o] != tc.O_CONST: continue
+      let cv = tc.obj_const(&g, fs, o)
+      if cv.k != 2: continue
+      val = cv.s + ""
+    else: continue
+    var canon = sc_g1.canonical_key(val)
+    if canon in ex: canon = ex[canon] + ""
+    if canon == val: continue
+    let msg = "use " + sc_g1.go_quote(canon) + " instead of " + sc_g1.go_quote(val)
+    let pos = g.pk[pi].t.pos[a]
+    if lit:
+      let raw = g.pk[pi].t.names[g.pk[pi].t.s[a]] + ""
+      let q = raw[0..1]
+      let fix = pkg.text_fix(pos, g.pk[pi].t.end[a], q + canon + q, "should be replaced " + sc_g1.go_quote(val) + " with " + sc_g1.go_quote(canon))
+      tail_core.report_fix(&l, fi, pos, "canonicalheader", msg, fix)
+    else:
+      tail_core.report(g, &l, a, pos, "canonicalheader", msg)
+
