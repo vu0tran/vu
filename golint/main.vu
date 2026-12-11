@@ -563,7 +563,7 @@ fn deprecated_warnings(c: cfg.Cfg):
 
 # gomodguard.Migration's settings for gomodguard_v2, as golangci-lint prints them (YAML, \n escaped)
 fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
-  return "linters:\\n  enable:\\n    - gomodguard_v2\\n"
+  return tail_b.gomodguard_suggestion(c)
 
 fn drop_linter(issues: [pkg.Issue], name: Str) -> [pkg.Issue]:
   var out: [pkg.Issue] = []
@@ -574,7 +574,7 @@ fn drop_linter(issues: [pkg.Issue], name: Str) -> [pkg.Issue]:
 # golangci-lint's order within a line: linters with their own issue reporters first (by name), then
 # the analyzers' diagnostics, linter by linter (by name), each in its own order.
 fn rank_of(is: pkg.Issue) -> Int:
-  let custom = ["dupl", "errcheck", "gochecksumtype", "gocognit", "goconst", "gocyclo", "gomoddirectives", "gomodguard", "gosec", "nolintlint", "promlinter", "revive", "unconvert", "unused"]
+  let custom = ["dupl", "errcheck", "gochecksumtype", "gocognit", "goconst", "gocyclo", "gomoddirectives", "gomodguard", "gomodguard_v2", "gosec", "nolintlint", "promlinter", "revive", "unconvert", "unused"]
   var local = is.rank
   if is.linter == "govet": local = is.rank - 1000
   elif is.linter == "ineffassign": local = is.rank - 5000
@@ -1955,6 +1955,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if stream and strict:
     let tci = require_compiled(fs, c, compiled)?
     if tci.len > 0: report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), pre_errs, [], false, pkargs, tm, t0)?
+  let modiss = tail_b.module_issues(fs, c, rxc.share(), diff, ch, &tot)
   if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot)?
   else:
     var specs: [Spec] = []
@@ -2173,6 +2174,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if tm: eprint("T packages linted: {os.clock() - t0}")
   for k in 0..results.len:
     for is in results[k]: all.push(proc.dup(is))
+  for is in modiss: all.push(proc.dup(is))
   if tm: eprint("T issues gathered: {os.clock() - t0}")
   if true:
     let cc = c

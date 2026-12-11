@@ -20,10 +20,12 @@ import sc_g4
 import doccmt
 import godoclint_data
 import time
+import tail_b2
+import proc
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -42,6 +44,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "gochecksumtype"): gochecksumtype(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "godoclint"): godoclint(g, fs, &l, p, c)
   if cfg.is_enabled(c, "goheader"): goheader(g, fs, &l, p, c)
+  if cfg.is_enabled(c, "gomodguard_v2"): tail_b2.gomodguard_v2(fs, g, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -2436,3 +2439,10 @@ fn goheader(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
       if en == pkgpos: text += "\n"
       fix = fix_json("", [st], [en], [text])
     l.out.push(pkg.Issue(fi, pos, "goheader", msg, l.out.len, -1, "", false, fix))
+
+# The go.mod linters' issues (gomoddirectives), once for the run (main adds them to the packages')
+fn module_issues(fs: Fs, c: cfg.Cfg, own rxc: Memo[Str, rx.Rx], diff: Bool, ch: proc.Changed, var cnt: proc.Counts) -> [proc.Iss]:
+  return tail_b2.module_issues(fs, c, rxc, diff, ch, &cnt)
+
+fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
+  return tail_b2.gomodguard_suggestion(c)
