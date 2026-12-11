@@ -17,10 +17,12 @@ import fparse
 import printer
 import sc_g3
 import sc_g4
+import doccmt
+import godoclint_data
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -37,6 +39,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "exptostd"): exptostd(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "fatcontext"): fatcontext(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "gochecksumtype"): gochecksumtype(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "godoclint"): godoclint(g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -1526,3 +1529,629 @@ fn gst_panics(t: ast.Ast, cl: Int) -> Bool:
   if t.k[e] != ast.N_CALL: return false
   let f = t.a[e]
   return t.k[f] == ast.N_IDENT and tail_core.nm(t, f) == "panic"
+
+# ---- godoclint (godoc-lint/godoc-lint v0.11.4)
+
+const GDL_RULES = "pkg-doc single-pkg-doc require-pkg-doc start-with-name require-doc deprecated require-stdlib-doclink max-len no-unused-link"
+
+# A doc comment group (model.CommentGroup): its comments k0..k0+n of file fi, Text, the rules its
+# //godoclint:disable directives turn off ("*": all)
+type GdlDoc:
+  fi: Int
+  k0: Int
+  n: Int
+  pos: Int
+  text: Str
+  off: [Str]
+
+type GdlDecl:
+  kind: Int        # 1 func, 2 const, 3 var, 4 type
+  name: Str
+  pos: Int
+  is_method: Bool
+  recv: Str
+  doc: Int
+  trailing: Int
+  parent: Int
+  multi_name: Bool
+
+type GdlFile:
+  fi: Int
+  off: [Str]
+  pkgdoc: Int
+  decls: [GdlDecl]
+
+# The rules a text's //godoclint:disable directives turn off (extractDisableDirectivesInComment)
+fn gdl_directives(s: Str) -> [Str]:
+  var out: [Str] = []
+  let all_rules = GDL_RULES.split(" ")
+  for line0 in s.split("\n"):
+    let at = line0.find("//godoclint:disable")
+    if at < 0: continue
+    var rest = line0[at + 19..line0.len]
+    if rest.endswith("\r"): rest = rest[0..rest.len - 1]
+    if rest == "":
+      out.push("*")
+      continue
+    var args = rest.lstrip(" ")
+    if args == "": args = " "
+    for nm in args.strip().split(" "):
+      if nm in all_rules: out.push(nm + "")
+  return out
+
+# The file's top-level orphan comment groups' directives: runs of lines starting with // followed
+# by a blank line or the end
+fn gdl_file_directives(src: Str) -> [Str]:
+  var out: [Str] = []
+  let lines = src.split("\n")
+  var i = 0
+  while i < lines.len:
+    if not lines[i].startswith("//") or i == lines.len - 1:
+      i += 1
+      continue
+    var j = i
+    while j < lines.len - 1 and lines[j].startswith("//"): j += 1
+    # (lines i..j-1 are comment lines, each with its newline; line j is the next)
+    let blank = lines[j] == "" or lines[j] == "\r"
+    if blank:
+      var text = ""
+      for k in i..j: text += lines[k] + "\n"
+      for d in gdl_directives(text): out.push(d)
+    i = j
+  return out
+
+# The lead comment of the token at pos (go/parser's leadComment): the comment group ending on the
+# line before, with only blanks after it. [k0, n] or []
+fn gdl_lead(p: pkg.Pkg, fi: Int, groups: [Int], pos: Int) -> [Int]:
+  let r = gst_doc(p, fi, groups, pos)
+  if r.len == 0: return r
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  let gend = cm[3 * (r[0] + r[1] - 1) + 1]
+  for i in gend..pos:
+    let b = src[i]
+    if b != ' ' and b != '\t' and b != '\n' and b != '\r': return []
+  return r
+
+# The line comment after the token ending at e: a group on the same line, only blanks between
+fn gdl_line_comment(p: pkg.Pkg, fi: Int, groups: [Int], e: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  var gi = 0
+  while gi < groups.len:
+    let k0 = groups[gi]
+    let gs = cm[3 * k0]
+    if gs >= e:
+      for i in e..gs:
+        let b = src[i]
+        if b != ' ' and b != '\t' and b != ';': return []
+      return [k0, groups[gi + 1]]
+    gi += 2
+  return []
+
+fn gdl_add_doc(p: pkg.Pkg, fi: Int, r: [Int], var docs: [GdlDoc]) -> Int:
+  if r.len == 0: return -1
+  for i in 0..docs.len:
+    if docs[i].fi == fi and docs[i].k0 == r[0]: return i
+  let cm = p.comments[fi]
+  var raw: [Str] = []
+  for k in r[0]..r[0] + r[1]: raw.push(p.srcs[fi][cm[3 * k]..cm[3 * k + 1]])
+  docs.push(GdlDoc(fi, r[0], r[1], cm[3 * r[0]], group_text(p, fi, r[0], r[1]), gdl_directives("\n".join(raw))))
+  return docs.len - 1
+
+fn gdl_recv_base(t: ast.Ast, e: Int) -> Str:
+  if e <= 0: return ""
+  let k = t.k[e]
+  if k == ast.N_IDENT: return tail_core.nm(t, e)
+  if k == ast.N_STAR or k == ast.N_INDEX: return gdl_recv_base(t, t.a[e])
+  return ""
+
+fn gdl_inspect(t: ast.Ast, p: pkg.Pkg, root: Int, fi: Int, var docs: [GdlDoc]) -> GdlFile:
+  let groups = cgroups(p, fi)
+  var f = GdlFile(fi, gdl_file_directives(p.srcs[fi]), gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[root]), &docs), [])
+  for d in ast.items(t, t.c[root]):
+    let k = t.k[d]
+    if k == ast.N_FUNCDECL:
+      var recv = ""
+      let rl = t.a[d]
+      if rl >= 0 and ast.count(t, rl) > 0: recv = gdl_recv_base(t, t.b[ast.item(t, rl, 0)])
+      let dc = gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[d]), &docs)
+      f.decls.push(GdlDecl(1, tail_core.nm(t, t.b[d]), t.pos[t.b[d]], rl >= 0, recv, dc, -1, -1, false))
+      continue
+    if k != ast.N_GENDECL: continue
+    let tok = t.f[d]
+    if tok != scan.K_CONST and tok != scan.K_VAR and tok != scan.K_TYPE: continue
+    let kind = 2 if tok == scan.K_CONST else (3 if tok == scan.K_VAR else 4)
+    let specs = ast.items(t, t.a[d])
+    let ddoc = gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[d]), &docs)
+    if t.s[d] != 1:
+      if specs.len == 0: continue
+      let sp = specs[0]
+      let tr = gdl_add_doc(p, fi, gdl_line_comment(p, fi, groups, t.end[sp]), &docs)
+      if kind == 4:
+        f.decls.push(GdlDecl(4, tail_core.nm(t, t.a[sp]), t.pos[t.a[sp]], false, "", ddoc, tr, -1, false))
+      else:
+        let names = ast.items(t, t.a[sp])
+        for id in names: f.decls.push(GdlDecl(kind, tail_core.nm(t, id), t.pos[id], false, "", ddoc, tr, -1, names.len > 1))
+      continue
+    for sp in specs:
+      let sd = gdl_add_doc(p, fi, gdl_lead(p, fi, groups, t.pos[sp]), &docs)
+      let tr = gdl_add_doc(p, fi, gdl_line_comment(p, fi, groups, t.end[sp]), &docs)
+      if kind == 4:
+        f.decls.push(GdlDecl(4, tail_core.nm(t, t.a[sp]), t.pos[t.a[sp]], false, "", sd, tr, ddoc, false))
+      else:
+        let names = ast.items(t, t.a[sp])
+        for id in names: f.decls.push(GdlDecl(kind, tail_core.nm(t, id), t.pos[id], false, "", sd, tr, ddoc, names.len > 1))
+  return f
+
+fn gdl_doc_off(d: GdlDoc, rule: Str) -> Bool:
+  return "*" in d.off or rule in d.off
+
+# A file the rule applies to (AnalysisApplicableFiles)
+fn gdl_file_ok(p: pkg.Pkg, f: GdlFile, tests: Bool, rule: Str) -> Bool:
+  if not tests and p.paths[f.fi].endswith("_test.go"): return false
+  return not ("*" in f.off or rule in f.off)
+
+fn gdl_has_deprecated(text: Str) -> Bool:
+  let d = doccmt.parse(text)
+  for b in 0..d.kinds.len:
+    if d.kinds[b] == 1 and d.texts[b].startswith("Deprecated: "): return true
+  return false
+
+fn gdl_exported(dc: GdlDecl) -> Bool:
+  var e = is_upper_start(dc.name)
+  if dc.is_method and dc.recv != "": e = e and is_upper_start(dc.recv)
+  return e
+
+# Printer.Comment of the doc's blocks but code blocks (and headings, when no_headings), without the
+# link definitions
+fn gdl_print(text: Str, no_headings: Bool) -> Str:
+  var d = doccmt.parse(text)
+  var keep: [Int] = []
+  for b in 0..d.kinds.len:
+    if d.kinds[b] == 3 or (no_headings and d.kinds[b] == 2): continue
+    keep.push(b)
+  var out = ""
+  for qi in 0..keep.len:
+    let b = keep[qi]
+    let k = d.kinds[b]
+    if qi > 0:
+      var blank_before = true
+      if k == 4: blank_before = d.fbb[b] or doccmt.blank_between(d, b)
+      if blank_before: out += "\n"
+    if k == 1:
+      let tx = d.texts[b] + ""
+      out += doccmt.linked_text(&d, tx) + "\n"
+    elif k == 2: out += "# " + d.texts[b] + "\n"
+    else:
+      let loose = doccmt.blank_between(d, b)
+      for i in 0..d.inum[b].len:
+        if i > 0 and loose: out += "\n"
+        out += " "
+        if d.inum[b][i] == "": out += " - "
+        else: out += d.inum[b][i] + ". "
+        let np = d.icontent[b][i].len
+        for j in 0..np:
+          if j > 0: out += "\n    "
+          let para = d.icontent[b][i][j] + ""
+          out += doccmt.indent_text(doccmt.linked_text(&d, para), "    ") + "\n"
+  return out
+
+# The doc's link definitions that no text uses
+fn gdl_unused_links(text: Str) -> [Str]:
+  var d = doccmt.parse(text)
+  for b in 0..d.kinds.len:
+    if d.kinds[b] == 1:
+      let tx = d.texts[b] + ""
+      let _ = doccmt.linked_text(&d, tx)
+    elif d.kinds[b] == 4:
+      for ii in 0..d.icontent[b].len:
+        for jj in 0..d.icontent[b][ii].len:
+          let para = d.icontent[b][ii][jj] + ""
+          let _ = doccmt.linked_text(&d, para)
+  var out: [Str] = []
+  for i in 0..d.ltext.len:
+    if not d.lused[i]: out.push(d.ltext[i] + "")
+  return out
+
+fn gdl_match_name(text: Str, sym: Str) -> Bool:
+  var head = text
+  let nl = head.find("\n")
+  if nl >= 0: head = head[0..nl]
+  if head.startswith("\r"): head = head[1..head.len]
+  let sp = head.find(" ")
+  if sp >= 0: head = head[0..sp]
+  let tb = head.find("\t")
+  if tb >= 0: head = head[0..tb]
+  if head == sym: return true
+  let x = rx.compile("^(?:(A|a|AN|An|an|THE|The|the) )?(?P<symbol_name>.+?)\\b")
+  if r = x.r:
+    if m = re.search(r, text):
+      if gs = re.group(m, text, 2): return gs == sym
+  return false
+
+fn gdl_rune_len(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if (int(s[i]) & 0xC0) != 0x80: n += 1
+  return n
+
+type GdlCfg:
+  on: [Str]
+  tests: {Str: Bool}
+  max_len: Int
+  req_public: Bool
+  req_private: Bool
+  swn_private: Bool
+  ignore: [rx.Rx]
+  base: Str          # the folder include and exclude are relative to
+  include: [rx.Rx]
+  has_include: Bool
+  exclude: [rx.Rx]
+
+fn gdl_rules(dset: Str, enable: [Str], disable: [Str]) -> [Str]:
+  var rules: [Str] = []
+  if dset == "all": rules = GDL_RULES.split(" ")
+  elif dset == "basic": rules = ["pkg-doc", "single-pkg-doc", "start-with-name", "deprecated"]
+  for r in enable:
+    if not (r in rules): rules.push(r + "")
+  var on: [Str] = []
+  for r in rules:
+    if not (r in disable): on.push(r + "")
+  return on
+
+# golangci-lint's settings (the base folder's configuration when it has no file of its own)
+fn gdl_cfg_golangci(c: cfg.Cfg) -> GdlCfg:
+  let sn = cfg.lsettings(c, "godoclint")
+  let on = gdl_rules(tail_core.sstr(c, "godoclint", "default", "basic"), tail_core.sstrs(c, "godoclint", "enable"), tail_core.sstrs(c, "godoclint", "disable"))
+  let tests = {"pkg-doc": false, "single-pkg-doc": true, "require-pkg-doc": false, "start-with-name": false, "require-doc": true, "require-stdlib-doclink": true, "max-len": true, "no-unused-link": true}
+  let ml = doc.int_of(c.d, doc.at(c.d, sn, "options.max-len.length"), 77)
+  let rp = not doc.bool_of(c.d, doc.at(c.d, sn, "options.require-doc.ignore-exported"), false)
+  let rv = not doc.bool_of(c.d, doc.at(c.d, sn, "options.require-doc.ignore-unexported"), true)
+  let sw = doc.bool_of(c.d, doc.at(c.d, sn, "options.start-with-name.include-unexported"), false)
+  return GdlCfg(on, tests, ml, rp, rv, sw, [rx.compile("^\\+kubebuilder:")], c.cwd + "", [], false, [])
+
+# A .godoc-lint.yaml (or the other names) configuration file, over godoc-lint's defaults
+fn gdl_cfg_file(src: Str, json: Bool, dir: Str) -> GdlCfg:
+  let d = doc.parse_json(src) if json else doc.parse_yaml(src)
+  let r = d.root
+  let on = gdl_rules(doc.str_of(d, doc.get(d, r, "default"), "basic"), doc.strs_of(d, doc.get(d, r, "enable")), doc.strs_of(d, doc.get(d, r, "disable")))
+  let o = doc.get(d, r, "options")
+  var tests: {Str: Bool} = {}
+  for rule in GDL_RULES.split(" "): tests[rule] = doc.bool_of(d, doc.get(d, o, rule + "/include-tests"), false)
+  let ml = doc.int_of(d, doc.get(d, o, "max-len/length"), 77)
+  let rp = not doc.bool_of(d, doc.get(d, o, "require-doc/ignore-exported"), false)
+  let rv = not doc.bool_of(d, doc.get(d, o, "require-doc/ignore-unexported"), true)
+  let sw = doc.bool_of(d, doc.get(d, o, "start-with-name/include-unexported"), false)
+  var ign: [rx.Rx] = []
+  for x in doc.strs_of(d, doc.get(d, o, "max-len/ignore-patterns")): ign.push(rx.compile(x))
+  var inc: [rx.Rx] = []
+  let ni = doc.get(d, r, "include")
+  for x in doc.strs_of(d, ni): inc.push(rx.compile(x))
+  var exc: [rx.Rx] = []
+  for x in doc.strs_of(d, doc.get(d, r, "exclude")): exc.push(rx.compile(x))
+  return GdlCfg(on, tests, ml, rp, rv, sw, ign, dir + "", inc, ni >= 0 and d.kind[ni] == doc.K_SEQ, exc)
+
+fn gdl_find_file(fs: Fs, dir: Str) -> Str:
+  for nm in [".godoc-lint.yaml", ".godoc-lint.yml", ".godoc-lint.json", ".godoclint.yaml", ".godoclint.yml", ".godoclint.json"]:
+    let src = fs.read(dir + "/" + nm) else continue
+    return nm
+  return ""
+
+# ConfigBuilder.GetConfig for the package's folder: the nearest configuration file up to the
+# working folder, else golangci-lint's settings
+fn gdl_cfg(fs: Fs, c: cfg.Cfg, pkg_dir: Str) -> GdlCfg:
+  let base = c.cwd
+  if pkg_dir == base or pkg_dir.startswith(base + "/"):
+    var path = pkg_dir + ""
+    while path != base:
+      let nm = gdl_find_file(fs, path)
+      if nm != "": return gdl_cfg_file(fs.read(path + "/" + nm) else "", nm.endswith(".json"), path)
+      let k = path.rfind("/")
+      if k <= 0: break
+      path = path[0..k]
+  let nm = gdl_find_file(fs, base)
+  if nm != "": return gdl_cfg_file(fs.read(base + "/" + nm) else "", nm.endswith(".json"), base)
+  return gdl_cfg_golangci(c)
+
+fn gdl_path_ok(gc: GdlCfg, abs: Str) -> Bool:
+  var rel = abs + ""
+  if abs.startswith(gc.base + "/"): rel = abs[gc.base.len + 1..abs.len]
+  for x in gc.exclude:
+    if rx.matches(x, rel): return false
+  if not gc.has_include: return true
+  for x in gc.include:
+    if rx.matches(x, rel): return true
+  return false
+
+fn godoclint(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  if p.paths.len == 0: return
+  let a0 = cfg.abs_path(c.cwd, p.paths[0])
+  let gc = gdl_cfg(fs, c, a0[0..a0.rfind("/")])
+  let on = gc.on
+  let max_len = gc.max_len
+  let req_public = gc.req_public
+  let req_private = gc.req_private
+  let swn_private = gc.swn_private
+  var docs: [GdlDoc] = []
+  var files: [GdlFile] = []
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go") or not gdl_path_ok(gc, cfg.abs_path(c.cwd, p.paths[fi])): continue
+    files.push(gdl_inspect(t, p, g.pk[pi].roots[fi], fi, &docs))
+  if files.len == 0: return
+  let L_ = "godoclint"
+  # pkg-doc
+  if "pkg-doc" in on:
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("pkg-doc", false), "pkg-doc") or f.pkgdoc < 0: continue
+      let d = docs[f.pkgdoc]
+      if gdl_doc_off(d, "pkg-doc"): continue
+      let pn = tail_core.nm(t, t.a[g.pk[pi].roots[f.fi]])
+      if pn == "main" or pn == "main_test" or d.text == "" or gdl_has_deprecated(d.text): continue
+      let want = "Package " + pn
+      var ok = d.text.startswith(want)
+      if ok:
+        let rest = d.text[want.len..d.text.len]
+        ok = rest == "" or rest[0] == ' ' or rest[0] == '\t' or rest[0] == '\r' or rest[0] == '\n'
+      if not ok: l.out.push(pkg.Issue(f.fi, d.pos, L_, "package godoc should start with " + go_quote(want + " "), l.out.len, -1, "", false, ""))
+  if "single-pkg-doc" in on:
+    var byp: {Str: [Int]} = {}
+    var order: [Str] = []
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("single-pkg-doc", false), "single-pkg-doc") or f.pkgdoc < 0: continue
+      let d = docs[f.pkgdoc]
+      if d.text == "" or gdl_doc_off(d, "single-pkg-doc"): continue
+      let pn = tail_core.nm(t, t.a[g.pk[pi].roots[f.fi]])
+      if not (pn in byp):
+        byp[pn] = []
+        order.push(pn + "")
+      byp[pn].push(f.pkgdoc)
+    for pn in order:
+      if byp[pn].len < 2: continue
+      for di in byp[pn]: l.out.push(pkg.Issue(docs[di].fi, docs[di].pos, L_, "package has more than one godoc (" + go_quote(pn) + ")", l.out.len, -1, "", false, ""))
+  if "require-pkg-doc" in on:
+    var byp: {Str: [Int]} = {}
+    var order: [Str] = []
+    for fx in 0..files.len:
+      if not gdl_file_ok(p, files[fx], gc.tests.get("require-pkg-doc", false), "require-pkg-doc"): continue
+      let pn = tail_core.nm(t, t.a[g.pk[pi].roots[files[fx].fi]])
+      if not (pn in byp):
+        byp[pn] = []
+        order.push(pn + "")
+      byp[pn].push(fx)
+    for pn in order:
+      var has = false
+      for fx in byp[pn]:
+        let pd = files[fx].pkgdoc
+        if pd < 0 or docs[pd].text == "" or gdl_doc_off(docs[pd], "require-pkg-doc"): continue
+        has = true
+      if has: continue
+      let f0 = files[byp[pn][0]].fi
+      let nid = t.a[g.pk[pi].roots[f0]]
+      l.out.push(pkg.Issue(f0, t.pos[nid], L_, "package should have a godoc (" + go_quote(pn) + ")", l.out.len, -1, "", false, ""))
+  if "require-doc" in on and (req_public or req_private):
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("require-doc", false), "require-doc"): continue
+      for dc in f.decls:
+        let ex = gdl_exported(dc)
+        if (ex and not req_public) or (not ex and not req_private) or dc.name == "_": continue
+        if dc.doc >= 0 and gdl_doc_off(docs[dc.doc], "require-doc"): continue
+        var has = dc.doc >= 0 and docs[dc.doc].text != ""
+        if dc.kind != 1:
+          has = has or (dc.trailing >= 0 and docs[dc.trailing].text != "") or (dc.parent >= 0 and docs[dc.parent].text != "")
+        if not has: l.out.push(pkg.Issue(f.fi, dc.pos, L_, "symbol should have a godoc (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
+  if "start-with-name" in on:
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get("start-with-name", false), "start-with-name"): continue
+      for dc in f.decls:
+        if (not gdl_exported(dc) and not swn_private) or dc.name == "_" or dc.doc < 0: continue
+        let d = docs[dc.doc]
+        if d.text == "" or gdl_doc_off(d, "start-with-name") or dc.multi_name or gdl_has_deprecated(d.text): continue
+        if gdl_match_name(d.text, dc.name): continue
+        l.out.push(pkg.Issue(f.fi, d.pos, L_, "godoc should start with symbol name (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
+  if "deprecated" in on:
+    var seen: {Int: Bool} = {}
+    var ds: [Int] = []
+    for f in files:
+      if not gdl_file_ok(p, f, false, "deprecated"): continue
+      if f.pkgdoc >= 0 and not (f.pkgdoc in seen):
+        seen[f.pkgdoc] = true
+        ds.push(f.pkgdoc)
+      for dc in f.decls:
+        if not is_upper_start(dc.name): continue
+        for x in [dc.parent, dc.doc]:
+          if x >= 0 and not (x in seen):
+            seen[x] = true
+            ds.push(x)
+    for di in ds:
+      let d = docs[di]
+      if gdl_doc_off(d, "deprecated"): continue
+      let pd = doccmt.parse(d.text)
+      for b in 0..pd.kinds.len:
+        if pd.kinds[b] != 1: continue
+        let tx = pd.texts[b]
+        if tx.len < 11 or tx[0..11].lower() != "deprecated:": continue
+        var m = tx[0..11]
+        if tx.len > 11 and tx[11] != '\n':
+          var sz = 0
+          let _ = doccmt.rune_at(tx, 11, &sz)
+          m = tx[0..11 + sz]
+        if m == "Deprecated: ": continue
+        l.out.push(pkg.Issue(d.fi, d.pos, L_, "deprecation note should be formatted as \"Deprecated: \"", l.out.len, -1, "", false, ""))
+        break
+  # (the rules reading every doc of the applicable files)
+  for rule in ["max-len", "no-unused-link", "require-stdlib-doclink"]:
+    if not (rule in on): continue
+    var seen: {Int: Bool} = {}
+    var ds: [Int] = []
+    for f in files:
+      if not gdl_file_ok(p, f, gc.tests.get(rule, false), rule): continue
+      if f.pkgdoc >= 0 and not (f.pkgdoc in seen):
+        seen[f.pkgdoc] = true
+        ds.push(f.pkgdoc)
+      for dc in f.decls:
+        for x in [dc.parent, dc.doc]:
+          if x >= 0 and not (x in seen):
+            seen[x] = true
+            ds.push(x)
+    if rule == "max-len":
+      for di in ds:
+        let d = docs[di]
+        if gdl_doc_off(d, rule): continue
+        let cm = p.comments[d.fi]
+        var cl: [Int] = []
+        var shown: {Str: Bool} = {}
+        for k in d.k0..d.k0 + d.n: cl.push(k)
+        for ln in gdl_print(d.text, false).replace("\r", "").split("\n"):
+          let n = gdl_rune_len(ln)
+          if n <= max_len: continue
+          var ignored = false
+          for x in gc.ignore:
+            if rx.matches(x, ln): ignored = true
+          if ignored: continue
+          var at = d.pos
+          var found = -1
+          for ci in 0..cl.len:
+            let k = cl[ci]
+            if p.srcs[d.fi][cm[3 * k]..cm[3 * k + 1]] == "// " + ln:
+              found = ci
+              break
+          if found >= 0:
+            at = cm[3 * cl[found]]
+            var rest: [Int] = []
+            for ci in 0..cl.len:
+              if ci != found: rest.push(cl[ci])
+            cl = rest
+          # (an identical diagnostic is reported once)
+          let key = "{at} {n}"
+          if key in shown: continue
+          shown[key] = true
+          l.out.push(pkg.Issue(d.fi, at, L_, "godoc line is too long ({n} > {max_len})", l.out.len, -1, "", false, ""))
+    elif rule == "no-unused-link":
+      for di in ds:
+        let d = docs[di]
+        if gdl_doc_off(d, rule) or d.text == "": continue
+        for lt in gdl_unused_links(d.text): l.out.push(pkg.Issue(d.fi, d.pos, L_, "godoc has unused link (" + go_quote(lt) + ")", l.out.len, -1, "", false, ""))
+    elif ds.len > 0:
+      gdl_stdlib(g, &l, p, docs, ds)
+
+# The standard library's packages: path -> [name, then symbol, kind, symbol, kind...]
+fn gdl_stdlib_map() -> {Str: [Str]}:
+  var m: {Str: [Str]} = {}
+  for line in godoclint_data.stdlib_text().split("\n"):
+    let parts = line.split("\t")
+    if parts.len < 3: continue
+    var xs = [parts[1] + ""]
+    if parts[2] != "":
+      for e in parts[2].split(" "):
+        xs.push(e[0..e.len - 1])
+        xs.push(e[e.len - 1..e.len])
+    m[parts[0] + ""] = xs
+  return m
+
+fn gdl_sym_kind(xs: [Str], sym: Str) -> Str:
+  var i = 1
+  while i + 1 < xs.len:
+    if xs[i] == sym: return xs[i + 1]
+    i += 2
+  return ""
+
+fn gdl_is_word(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+fn gdl_is_space(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 12
+
+# potentialDoclinkRE's body at i: (\*?)(ident(/ident)*)\.(\w+)(?:\.(\w+))?\b; [] or [end, pkg, n1, n2]
+fn gdl_link_at(s: Str, i0: Int) -> [Str]:
+  var i = i0
+  if i < s.len and s[i] == '*': i += 1
+  let ps = i
+  while true:
+    if i >= s.len or not ((s[i] >= 'a' and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z') or s[i] == '_'): return []
+    i += 1
+    while i < s.len and gdl_is_word(s[i]): i += 1
+    if i < s.len and s[i] == '/' and i + 1 < s.len and ((s[i + 1] >= 'a' and s[i + 1] <= 'z') or (s[i + 1] >= 'A' and s[i + 1] <= 'Z') or s[i + 1] == '_'):
+      i += 1
+      continue
+    break
+  let pk = s[ps..i]
+  if i >= s.len or s[i] != '.': return []
+  i += 1
+  let n1s = i
+  while i < s.len and gdl_is_word(s[i]): i += 1
+  if i == n1s: return []
+  let n1 = s[n1s..i]
+  var n2 = ""
+  if i + 1 < s.len and s[i] == '.' and gdl_is_word(s[i + 1]):
+    let n2s = i + 1
+    i += 1
+    while i < s.len and gdl_is_word(s[i]): i += 1
+    n2 = s[n2s..i]
+  return ["{i}", pk, n1, n2]
+
+fn gdl_stdlib(g: tc.Prog, var l: L, p: pkg.Pkg, docs: [GdlDoc], ds: [Int]):
+  let pi = l.pi
+  let t = g.pk[pi].t
+  let std = gdl_stdlib_map()
+  var as_map: {Str: Str} = {}
+  var bad: {Str: Bool} = {}
+  for fi in 0..g.pk[pi].roots.len:
+    for im in ast.items(t, t.b[g.pk[pi].roots[fi]]):
+      let path = tc.unquote(tail_core.nm(t, t.b[im]))
+      if not (path in std): continue
+      var name = std[path][0] + ""
+      if t.a[im] > 0:
+        name = tail_core.nm(t, t.a[im])
+        if name == "" or name == "." or name == "_": continue
+      if name in as_map and as_map[name] != path:
+        bad[name + ""] = true
+        continue
+      as_map[name + ""] = path + ""
+  for di in ds:
+    let d = docs[di]
+    if gdl_doc_off(d, "require-stdlib-doclink"): continue
+    let text = gdl_print(d.text, true)
+    var found: {Str: Int} = {}
+    var kinds: {Str: Str} = {}
+    var keys: [Str] = []
+    var i = 0
+    while i < text.len:
+      var r: [Str] = []
+      if i == 0 or text[i - 1] == '\n': r = gdl_link_at(text, i)
+      if r.len == 0 and gdl_is_space(text[i]): r = gdl_link_at(text, i + 1)
+      if r.len == 0:
+        i += 1
+        continue
+      i = int(r[0]) else i + 1
+      var path = r[1] + ""
+      if path in as_map:
+        if path in bad: continue
+        path = as_map[path] + ""
+      if not (path in std): continue
+      var sym = r[2] + ""
+      var orig = r[1] + "." + r[2]
+      if r[3] != "":
+        sym = r[2] + "." + r[3]
+        orig = orig + "." + r[3]
+      let kd = gdl_sym_kind(std[path], sym)
+      if kd == "": continue
+      if not (orig in found):
+        found[orig + ""] = 0
+        kinds[orig + ""] = kd + ""
+        keys.push(orig + "")
+      found[orig] = found[orig] + 1
+    keys.sort()
+    for k in keys:
+      let kd = kinds[k]
+      var title = "symbol"
+      if kd == "t": title = "type"
+      elif kd == "f": title = "function"
+      elif kd == "v": title = "variable"
+      elif kd == "c": title = "constant"
+      elif kd == "m": title = "method"
+      var cnt = ""
+      if found[k] > 1: cnt = " ({found[k]} instances)"
+      l.out.push(pkg.Issue(d.fi, d.pos, "godoclint", "text " + go_quote(k) + " should be replaced with " + go_quote("[" + k + "]") + " to link to stdlib " + title + cnt, l.out.len, -1, "", false, ""))
