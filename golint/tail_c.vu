@@ -33,7 +33,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "iotamixing"): iotamixing(g, &l, c, nodes)
   if cfg.is_enabled(c, "ireturn"): ireturn(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "maintidx"): maintidx(g, &l, p, c)
-  if cfg.is_enabled(c, "loggercheck"): loggercheck(&g, fs, &l, c, nodes)
+  if cfg.is_enabled(c, "loggercheck"): loggercheck(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "mirror"): mirror(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "musttag"): musttag(&g, fs, &l, p, c, nodes)
   tail_core.flush(&l, &issues)
@@ -1508,15 +1508,20 @@ fn implements_stringer(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
   let rs = tc.tlist(g, g.tb[mt])
   return rs.len == 1 and rs[0] == tc.B_STRING
 
-fn lc_render(t: ast.Ast, n: Int) -> Str:
-  let s = format.expr(t, n)
+fn lc_render(g: tc.Prog, p: pkg.Pkg, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  var s = format.expr(t, n)
+  # (format.expr elides function bodies: a function literal's text from the source instead)
+  if s.find("{{...}}") >= 0:
+    let fi = t.file[n]
+    s = p.srcs[fi][t.pos[n]..t.end[n]]
   let cs = s.chars()
   if cs.len <= 20: return s
   var out = ""
   for i in 0..17: out += cs[i]
   return out + "..."
 
-fn loggercheck(var g: tc.Prog, fs: Fs, var l: L, c: cfg.Cfg, nodes: [Int]):
+fn loggercheck(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
   let pi = l.pi
   let sets = lc_sets(c)
   let req_key = tail_core.sbool(c, "loggercheck", "require-string-key", false)
@@ -1573,7 +1578,7 @@ fn loggercheck(var g: tc.Prog, fs: Fs, var l: L, c: cfg.Cfg, nodes: [Int]):
           if not lc_ascii(v[0]):
             tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging keys are expected to be alphanumeric strings, please remove any non-latin characters from " + sc_g1.go_quote(v[0]))
         else:
-          tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging keys are expected to be inlined constant strings, please replace " + sc_g1.go_quote(lc_render(g.pk[pi].t, a)) + " provided with string")
+          tail_core.report(g, &l, a, g.pk[pi].t.pos[a], "loggercheck", "logging keys are expected to be inlined constant strings, please replace " + sc_g1.go_quote(lc_render(g, p, pi, a)) + " provided with string")
         i += 2
     var j = 1
     while j < kv.len:
@@ -2044,6 +2049,8 @@ fn mt_valid_struct(var g: tc.Prog, fs: Fs, var x: MtCx, st: Int, tag: Str) -> Bo
     let r = struct_tag_lookup(tv, tag)
     if r.len == 0 and g.orecv[f] != 1: return false
     if r.len == 1 and r[0] == "-": continue
+    # (a type spelled through an alias is a *types.Alias, which parseStruct doesn't look into)
+    if fpi >= 0 and d >= 0 and g.pk[fpi].t.k[d] == ast.N_FIELD and mt_via_alias(g, fpi, g.pk[fpi].t.b[d]): continue
     let ft = tc.obj_type(&g, fs, f)
     if not mt_valid_type(&g, fs, &x, ft, tag): return false
   return true
@@ -2089,12 +2096,48 @@ fn musttag(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int
       if res.obj[arg] < 0: continue
     let at = tc.expr(&g, fs, pi, g.pk[pi].t.file[arg], arg, 0)
     if at <= 0: continue
+    if mt_via_alias(g, pi, mt_type_expr(g, pi, arg, 0)): continue
     var x = MtCx(pi, g.mod_path + "", {}, [])
     for i in 2..fv.len:
       let iu = mt_iface(&g, fs, direct, fv[i])
       if iu > 0: x.ifaces.push(iu)
     if mt_valid_type(&g, fs, &x, at, fv[0]): continue
     tail_core.report(g, &l, arg, g.pk[pi].t.pos[arg], "musttag", "the given struct should be annotated with the `" + fv[0] + "` tag")
+
+# the type expression an argument's type was spelled with, where it's plain to see (-1: unknown)
+fn mt_type_expr(g: tc.Prog, pi: Int, n0: Int, depth: Int) -> Int:
+  let n = vet.unparen(g, pi, n0)
+  if n <= 0 or depth > 5: return -1
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_COMPOSITE: return g.pk[pi].t.a[n]
+  if k == ast.N_UNARY and g.pk[pi].t.f[n] == scan.T_AND: return mt_type_expr(g, pi, g.pk[pi].t.a[n], depth + 1)
+  if k == ast.N_IDENT and n < g.pk[pi].use.len:
+    let o = g.pk[pi].use[n]
+    if o < 0 or g.ok[o] != tc.O_VAR or g.opkg[o] != pi: return -1
+    let d = g.odecl[o]
+    if d < 0: return -1
+    if g.pk[pi].t.k[d] == ast.N_VALUESPEC:
+      if g.pk[pi].t.b[d] > 0: return g.pk[pi].t.b[d]
+      let vals = g.pk[pi].t.c[d]
+      if vals > 0 and ast.count(g.pk[pi].t, vals) == 1: return mt_type_expr(g, pi, ast.item(g.pk[pi].t, vals, 0), depth + 1)
+    if g.pk[pi].t.k[d] == ast.N_ASSIGN:
+      let rhs = g.pk[pi].t.b[d]
+      if rhs > 0 and ast.count(g.pk[pi].t, rhs) == 1 and ast.count(g.pk[pi].t, g.pk[pi].t.a[d]) == 1: return mt_type_expr(g, pi, ast.item(g.pk[pi].t, rhs, 0), depth + 1)
+  return -1
+
+# a type expression that names an alias, alone or as the element of pointers, arrays, slices or map values
+fn mt_via_alias(g: tc.Prog, pi: Int, te0: Int) -> Bool:
+  var te = te0
+  while te > 0:
+    let k = g.pk[pi].t.k[te]
+    if k == ast.N_PAREN or k == ast.N_STAR: te = g.pk[pi].t.a[te]
+    elif k == ast.N_ARRAYTYPE: te = g.pk[pi].t.b[te]
+    elif k == ast.N_MAPTYPE: te = g.pk[pi].t.b[te]
+    else: break
+  if te <= 0: return false
+  let k = g.pk[pi].t.k[te]
+  if k == ast.N_INDEX: return ir_alias(g, pi, g.pk[pi].t.a[te]) != ""
+  return (k == ast.N_IDENT or k == ast.N_SELECTOR) and ir_alias(g, pi, te) != ""
 
 # the underlying interface named by "path.Name" when the package imports path (directly, or as an
 # import of a direct import: approximated for the builtins' "encoding" and "database/sql"), else 0
