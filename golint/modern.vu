@@ -26,7 +26,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators"]
 
 type Md:
   pi: Int
@@ -125,6 +125,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "mapsloop" in on and not within(g.pk[pi].path, "maps") and not within(g.pk[pi].path, "bytes") and not within(g.pk[pi].path, "runtime"): mapsloop(&g, fs, &l, p, &md)
   if "stringscutprefix" in on: stringscutprefix(&g, fs, &l, p, &md)
   if "atomictypes" in on and vet.imports(g, pi, "sync/atomic"): atomictypes(&g, fs, &l, p, &md, c)
+  if "stditerators" in on: stditerators(&g, fs, &l, p, &md)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -2857,3 +2858,160 @@ fn at_var(var g: tc.Prog, fs: Fs, var md: Md, p: pkg.Pkg, v: Int) -> [Int]:
   md.ftext = "var " + g.oname[v] + " " + old_s + " may be simplified using atomic." + new_t
   md.fjson = fix_json("Replace " + old_s + " by atomic." + new_t, eds)
   return [fi, 1 if local else 0, g.pk[pi].t.pos[def]]
+
+# ---- stditerators (for i := 0; i < x.Len(); i++ { x.At(i) } -> for elem := range x.All(), go1.24 / go1.26)
+
+type SiRow:
+  path: Str
+  tname: Str
+  lenm: Str
+  atm: Str
+  iterm: Str
+  elem: Str
+  seqn: Int
+  ver: Int
+
+fn si_table() -> [SiRow]:
+  return [SiRow("go/types", "Interface", "NumEmbeddeds", "EmbeddedType", "EmbeddedTypes", "etyp", 1, 24), SiRow("go/types", "Interface", "NumExplicitMethods", "ExplicitMethod", "ExplicitMethods", "method", 1, 24), SiRow("go/types", "Interface", "NumMethods", "Method", "Methods", "method", 1, 24), SiRow("go/types", "MethodSet", "Len", "At", "Methods", "method", 1, 24), SiRow("go/types", "Named", "NumMethods", "Method", "Methods", "method", 1, 24), SiRow("go/types", "Scope", "NumChildren", "Child", "Children", "child", 1, 24), SiRow("go/types", "Struct", "NumFields", "Field", "Fields", "field", 1, 24), SiRow("go/types", "Tuple", "Len", "At", "Variables", "v", 1, 24), SiRow("go/types", "TypeList", "Len", "At", "Types", "t", 1, 24), SiRow("go/types", "TypeParamList", "Len", "At", "TypeParams", "tparam", 1, 24), SiRow("go/types", "Union", "Len", "Term", "Terms", "term", 1, 24), SiRow("reflect", "Type", "NumField", "Field", "Fields", "field", 1, 26), SiRow("reflect", "Type", "NumMethod", "Method", "Methods", "method", 1, 26), SiRow("reflect", "Type", "NumIn", "In", "Ins", "in", 1, 26), SiRow("reflect", "Type", "NumOut", "Out", "Outs", "out", 1, 26), SiRow("reflect", "Value", "NumField", "Field", "Fields", "field", 2, 26), SiRow("reflect", "Value", "NumMethod", "Method", "Methods", "method", 2, 26)]
+
+# A call of method path.tname.name (through a selector)
+fn is_meth_call(var g: tc.Prog, fs: Fs, pi: Int, call: Int, path: Str, tname: Str, name: Str) -> Bool:
+  if call <= 0 or g.pk[pi].t.k[call] != ast.N_CALL: return false
+  let f = unparen(g.pk[pi].t, g.pk[pi].t.a[call])
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR or nm(g.pk[pi].t, g.pk[pi].t.b[f]) != name: return false
+  if g.pk[pi].skind.get(f, 0) != tc.S_METHOD: return false
+  let o = g.pk[pi].sobj.get(f, -1)
+  if vet.is_method_named(g, o, path, tname, name): return true
+  var xt = ty(&g, fs, pi, g.pk[pi].t.a[f])
+  if xt > 0 and g.tk[xt] == tc.TY_PTR: xt = g.ta[xt]
+  return named_is(g, xt, path, tname)
+
+# isIncrementLoop: the index variable of for i := 0; ...; i++, or -1
+fn incr_loop(var g: tc.Prog, fs: Fs, pi: Int, loop: Int) -> Int:
+  let rhs = il_shape(g, pi, loop)
+  if rhs <= 0: return -1
+  if not is_int_lit(&g, fs, pi, rhs, 0): return -1
+  let init = g.pk[pi].t.a[loop]
+  return g.pk[pi].use[ast.item(g.pk[pi].t, g.pk[pi].t.a[init], 0)]
+
+fn il_shape(g: tc.Prog, pi: Int, loop: Int) -> Int:
+  let t = g.pk[pi].t
+  let init = t.a[loop]
+  if init <= 0 or t.k[init] != ast.N_ASSIGN or t.f[init] != scan.T_DEFINE or ast.count(t, t.b[init]) != 1: return -1
+  let post = t.c[loop]
+  let lhs = ast.item(t, t.a[init], 0)
+  if post <= 0 or t.k[post] != ast.N_INCDEC or t.f[post] != scan.T_INC or not eq_syntax(t, t.a[post], lhs): return -1
+  if t.k[lhs] != ast.N_IDENT: return -1
+  return ast.item(t, t.b[init], 0)
+
+# isVarAssign: the variable of elem := x.At(i), or -1
+fn si_var_assign(var g: tc.Prog, fs: Fs, pi: Int, st: Int, r: SiRow, x: Int, iv: Int) -> Int:
+  if st <= 0 or g.pk[pi].t.k[st] != ast.N_ASSIGN or g.pk[pi].t.f[st] != scan.T_DEFINE or ast.count(g.pk[pi].t, g.pk[pi].t.a[st]) != 1 or ast.count(g.pk[pi].t, g.pk[pi].t.b[st]) != 1: return -1
+  let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[st], 0)
+  if g.pk[pi].t.k[lhs] != ast.N_IDENT: return -1
+  let call = ast.item(g.pk[pi].t, g.pk[pi].t.b[st], 0)
+  if not is_meth_call(&g, fs, pi, call, r.path, r.tname, r.atm): return -1
+  let f = unparen(g.pk[pi].t, g.pk[pi].t.a[call])
+  if not eq_syntax(g.pk[pi].t, g.pk[pi].t.a[f], x): return -1
+  if ast.count(g.pk[pi].t, g.pk[pi].t.b[call]) == 0: return -1
+  let a0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[call], 0)
+  if g.pk[pi].t.k[a0] != ast.N_IDENT or g.pk[pi].use[a0] != iv: return -1
+  return g.pk[pi].use[lhs]
+
+fn stditerators(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for r in si_table():
+    if within(g.pk[pi].path, r.path): continue
+    for ni in 0..md.nodes.len:
+      let n = md.nodes[ni]
+      if g.pk[pi].t.k[n] != ast.N_CALL: continue
+      if not is_meth_call(&g, fs, pi, n, r.path, r.tname, r.lenm): continue
+      si_call(&g, fs, &l, p, &md, r, n)
+
+fn si_call(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, r: SiRow, lc: Int):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[lc]
+  let lsel = unparen(g.pk[pi].t, g.pk[pi].t.a[lc])
+  let x = g.pk[pi].t.a[lsel]
+  let par = md.par[lc]
+  var rpos = -1
+  var rend = -1
+  var body = -1
+  var iv = -1
+  var eds: [Ed] = []
+  var elem = ""
+  var ev = -1
+  let prefix = "_, " if r.seqn == 2 else ""
+  if par > 0 and g.pk[pi].t.k[par] == ast.N_BINARY and g.pk[pi].t.b[par] == lc:
+    if g.pk[pi].t.f[par] != scan.T_LSS: return
+    let loop = md.par[par]
+    if loop <= 0 or g.pk[pi].t.k[loop] != ast.N_FOR or g.pk[pi].t.b[loop] != par: return
+    let id = g.pk[pi].t.a[par]
+    if g.pk[pi].t.k[id] != ast.N_IDENT: return
+    let v = g.pk[pi].use[id]
+    if v < 0 or g.ok[v] != tc.O_VAR: return
+    if v != incr_loop(&g, fs, pi, loop): return
+    rpos = g.pk[pi].t.pos[loop]
+    rend = g.pk[pi].t.end[g.pk[pi].t.c[loop]]
+    iv = v
+    body = g.pk[pi].t.d[loop]
+    let ch = si_choose(&g, fs, &md, r, body, loop, x, iv)
+    elem = ch.name
+    ev = ch.obj
+    let vd = g.onode[v]
+    let init = g.pk[pi].t.a[loop]
+    eds.push(ed(g.pk[pi].t.pos[vd], g.pk[pi].t.pos[vd] + g.oname[v].len, prefix + elem))
+    eds.push(ed(g.pk[pi].t.pos[ast.item(g.pk[pi].t, g.pk[pi].t.b[init], 0)], g.pk[pi].t.pos[lc], "range "))
+    eds.push(ed(g.pk[pi].t.pos[g.pk[pi].t.b[lsel]], g.pk[pi].t.end[g.pk[pi].t.b[lsel]], r.iterm))
+    eds.push(ed_del(g.pk[pi].t.end[lc], rend))
+  elif par > 0 and g.pk[pi].t.k[par] == ast.N_RANGE and g.pk[pi].t.c[par] == lc:
+    let key = g.pk[pi].t.a[par]
+    if key <= 0 or g.pk[pi].t.k[key] != ast.N_IDENT or g.pk[pi].t.b[par] > 0 or g.pk[pi].t.f[par] != scan.T_DEFINE: return
+    rpos = range_pos(g, pi, p, par)
+    rend = g.pk[pi].t.end[lc]
+    iv = g.pk[pi].use[key]
+    if iv < 0: return
+    body = g.pk[pi].t.d[par]
+    let ch = si_choose(&g, fs, &md, r, body, par, x, iv)
+    elem = ch.name
+    ev = ch.obj
+    eds.push(ed(g.pk[pi].t.pos[key], g.pk[pi].t.end[key], prefix + elem))
+    eds.push(ed(g.pk[pi].t.pos[g.pk[pi].t.b[lsel]], g.pk[pi].t.end[g.pk[pi].t.b[lsel]], r.iterm))
+  else: return
+  let ivd = g.onode[iv]
+  let ivpos = g.pk[pi].t.pos[ivd]
+  let ivfile = g.pk[pi].t.file[ivd]
+  for u in obj_uses(g, &md, iv):
+    if not (g.pk[pi].t.file[u] == fi and g.pk[pi].t.pos[u] >= g.pk[pi].t.pos[body] and g.pk[pi].t.end[u] <= g.pk[pi].t.end[body]): continue
+    let ac = md.par[u]
+    if ac <= 0 or g.pk[pi].t.k[ac] != ast.N_CALL or ast.count(g.pk[pi].t, g.pk[pi].t.b[ac]) == 0 or ast.item(g.pk[pi].t, g.pk[pi].t.b[ac], 0) != u: return
+    if not is_meth_call(&g, fs, pi, ac, r.path, r.tname, r.atm): return
+    let asel = unparen(g.pk[pi].t, g.pk[pi].t.a[ac])
+    if not eq_syntax(g.pk[pi].t, x, g.pk[pi].t.a[asel]): return
+    let o = lookup(&g, fs, &md, fi, g.pk[pi].t.pos[ac], elem)
+    if o >= 0 and o < 1000000000 and o != ev and g.opkg[o] >= 0:
+      let od = g.onode[o]
+      if od > 0:
+        let of = g.pk[g.opkg[o]].t.file[od]
+        let op = g.pk[g.opkg[o]].t.pos[od]
+        if g.opkg[o] == pi and (of > ivfile or (of == ivfile and op > ivpos)): return
+    eds.push(ed(g.pk[pi].t.pos[ac], g.pk[pi].t.end[ac], elem))
+  if md.fver[fi] < r.ver: return
+  report(&l, fi, rpos, "stditerators", r.lenm + "/" + r.atm + " loop can simplified using " + r.tname + "." + r.iterm + " iteration", fix_json("Replace " + r.lenm + "/" + r.atm + " loop with " + r.tname + "." + r.iterm + " iteration", eds))
+
+type SiName:
+  name: Str
+  obj: Int
+
+fn si_choose(var g: tc.Prog, fs: Fs, var md: Md, r: SiRow, body: Int, loop: Int, x: Int, iv: Int) -> SiName:
+  let pi = md.pi
+  let bl = ast.items(g.pk[pi].t, g.pk[pi].t.a[body])
+  if bl.len > 0:
+    let v = si_var_assign(&g, fs, pi, bl[0], r, x, iv)
+    if v >= 0: return SiName(g.oname[v] + "", v)
+    if g.pk[pi].t.k[bl[0]] == ast.N_IF and g.pk[pi].t.a[bl[0]] > 0:
+      let v2 = si_var_assign(&g, fs, pi, g.pk[pi].t.a[bl[0]], r, x, iv)
+      if v2 >= 0: return SiName(g.oname[v2] + "", v2)
+  let fi = g.pk[pi].t.file[loop]
+  let bpos = g.pk[pi].t.pos[body]
+  return SiName(fresh_name_used(&g, fs, &md, fi, bpos, body, g.pk[pi].t.pos[loop], r.elem), -1)
