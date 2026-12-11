@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "stringsseq", "waitgroupgo"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero"]
 
 type Md:
   pi: Int
@@ -116,6 +116,10 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "waitgroupgo" in on: waitgroupgo(&g, fs, &l, p, &md)
   if "stringsseq" in on: stringsseq(&g, fs, &l, p, &md)
   if "slicesclip" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicesclip(&g, fs, &l, p, &md)
+  if "slicessort" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "sort") and not within(g.pk[pi].path, "runtime"): slicessort(&g, fs, &l, p, &md)
+  if "omitzero" in on: omitzero(&g, fs, &l, p, &md, roots)
+  if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
+  if "unsafefuncs" in on and vet.imports(g, pi, "unsafe"): unsafefuncs(&g, fs, &l, p, &md)
   if "reflecttypeassert" in on: reflecttypeassert(&g, fs, &l, p, &md)
   if "errorsastype" in on: errorsastype(&g, fs, &l, p, &md)
   if "slicesbackward" in on and not within(g.pk[pi].path, "slices"): slicesbackward(&g, fs, &l, p, &md)
@@ -1823,3 +1827,243 @@ fn eat_can(var g: tc.Prog, fs: Fs, var md: Md, call: Int) -> [Int]:
   let vt = tc.obj_type(&g, fs, v)
   if not tc.implements_error(&g, fs, vt): return []
   return [v, ds, ifs]
+
+# ---- plusbuild (a // +build line after //go:build, go1.18)
+
+fn plusbuild(g: tc.Prog, var l: L, p: pkg.Pkg, md: Md, roots: [Int]):
+  for fi in 0..roots.len:
+    if md.fver[fi] < 18: continue
+    let groups = cgroups(p, fi)
+    let cm = p.comments[fi]
+    var k = 0
+    while k < groups.len:
+      let first = groups[k + 2]
+      let cnt = groups[k + 3]
+      k += 5
+      var saw = false
+      for j in 0..cnt:
+        let c = first + j
+        let text = p.srcs[fi][cm[c * 3]..cm[c * 3 + 1]]
+        if saw and text.startswith("// +build "):
+          report(&l, fi, cm[c * 3], "plusbuild", "+build line is no longer needed", fix_json("Remove obsolete +build line", [ed_del(cm[c * 3], cm[c * 3 + 1])]))
+          break
+        if text.startswith("//go:build "): saw = true
+
+# ---- unsafefuncs (unsafe.Pointer(uintptr(p) + n) -> unsafe.Add(p, n), go1.17)
+
+# A conversion T(x) (through parentheses): [x] or []
+fn conv_arg(g: tc.Prog, pi: Int, e: Int) -> [Int]:
+  let t = g.pk[pi].t
+  let c = unparen(t, e)
+  if c <= 0 or t.k[c] != ast.N_CALL or ast.count(t, t.b[c]) != 1: return []
+  if g.pk[pi].emd[t.a[c]] != tc.M_TYPE: return []
+  return [ast.item(t, t.b[c], 0)]
+
+fn delete_conv(g: tc.Prog, md: Md, conv: Int) -> [Ed]:
+  let t = g.pk[md.pi].t
+  let arg = ast.item(t, t.b[conv], 0)
+  let par = md.par[conv]
+  let pp = par > 0 and (t.k[par] == ast.N_BINARY or t.k[par] == ast.N_UNARY)
+  let ap = t.k[arg] == ast.N_BINARY or t.k[arg] == ast.N_UNARY
+  if pp and ap: return [ed_del(t.pos[t.a[conv]], t.end[t.a[conv]])]
+  return [ed_del(t.pos[conv], t.pos[arg]), ed_del(t.end[arg], t.end[conv])]
+
+fn unsafefuncs(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_BINARY or g.pk[pi].t.f[n] != scan.T_ADD: continue
+    let xt = ty(&g, fs, pi, g.pk[pi].t.a[n])
+    if xt != tc.B_UINTPTR: continue
+    let res = md.par[n]
+    if res <= 0 or g.pk[pi].t.k[res] != ast.N_CALL or not in_list(g.pk[pi].t, g.pk[pi].t.b[res], n): continue
+    if conv_arg(g, pi, res).len == 0: continue
+    let rt = ty(&g, fs, pi, g.pk[pi].t.a[res])
+    if rt != tc.B_UNSAFEPTR: continue
+    let xs = conv_arg(g, pi, g.pk[pi].t.a[n])
+    if xs.len == 0: continue
+    let ptr = xs[0]
+    let pt = ty(&g, fs, pi, ptr)
+    if pt != tc.B_UNSAFEPTR: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 17: continue
+    let spos = g.pk[pi].t.pos[n]
+    let im = add_import(&g, fs, &md, p, fi, "unsafe", "unsafe", "Add", spos)
+    var eds: [Ed] = []
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    for e in delete_conv(g, md, res): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    let y = g.pk[pi].t.b[n]
+    eds.push(ed(spos, g.pk[pi].t.pos[ptr], im.prefix + "Add("))
+    eds.push(ed(g.pk[pi].t.end[ptr], g.pk[pi].t.pos[y], ", "))
+    eds.push(ed(g.pk[pi].t.end[y], g.pk[pi].t.end[y], ")"))
+    let uy = unparen(g.pk[pi].t, y)
+    if conv_arg(g, pi, y).len > 0:
+      let ct = ty(&g, fs, pi, g.pk[pi].t.a[uy])
+      if is_integer(&g, fs, ct):
+        for e in delete_conv(g, md, y): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    report(&l, fi, spos, "unsafefuncs", "pointer + integer can be simplified using unsafe.Add", fix_json("Simplify pointer addition using unsafe.Add", eds))
+
+# ---- slicessort (sort.Slice(s, func(i, j int) bool { return s[i] < s[j] }) -> slices.Sort(s), go1.21)
+
+fn param_obj(g: tc.Prog, pi: Int, ft: Int, k: Int) -> Int:
+  let t = g.pk[pi].t
+  var i = 0
+  for f in ast.items(t, t.b[ft]):
+    if t.a[f] <= 0 or ast.count(t, t.a[f]) == 0:
+      if i == k: return -1
+      i += 1
+      continue
+    for id in ast.items(t, t.a[f]):
+      if i == k: return g.pk[pi].use[id]
+      i += 1
+  return -1
+
+fn ss_is_index(g: tc.Prog, pi: Int, e: Int, s0: Int, v: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.k[e] != ast.N_INDEX or ast.count(t, t.b[e]) != 1: return false
+  let ix = ast.item(t, t.b[e], 0)
+  return eq_syntax(t, t.a[e], s0) and t.k[ix] == ast.N_IDENT and g.pk[pi].use[ix] == v and v >= 0
+
+fn slicessort(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    if not is_func(g, vet.callee(g, pi, n), "sort", "Slice"): continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len != 2: continue
+    let lit = args[1]
+    if g.pk[pi].t.k[lit] != ast.N_FUNCLIT: continue
+    let body = ast.items(g.pk[pi].t, g.pk[pi].t.a[g.pk[pi].t.b[lit]])
+    if body.len != 1 or g.pk[pi].t.k[body[0]] != ast.N_RETURN: continue
+    let rs = ast.items(g.pk[pi].t, g.pk[pi].t.a[body[0]])
+    if rs.len == 0: continue
+    let cmp = rs[0]
+    if g.pk[pi].t.k[cmp] != ast.N_BINARY or g.pk[pi].t.f[cmp] != scan.T_LSS: continue
+    let sx = args[0]
+    let iv = param_obj(g, pi, g.pk[pi].t.a[lit], 0)
+    let jv = param_obj(g, pi, g.pk[pi].t.a[lit], 1)
+    let fi = g.pk[pi].t.file[n]
+    if not (ss_is_index(g, pi, g.pk[pi].t.a[cmp], sx, iv) and ss_is_index(g, pi, g.pk[pi].t.b[cmp], sx, jv) and no_effects(g, md, sx) and md.fver[fi] >= 21): continue
+    let im = add_import(&g, fs, &md, p, fi, "slices", "slices", "Sort", g.pk[pi].t.pos[n])
+    let fun = g.pk[pi].t.a[n]
+    var eds: [Ed] = []
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    eds.push(ed(g.pk[pi].t.pos[fun], g.pk[pi].t.end[fun], im.prefix + "Sort"))
+    eds.push(ed_del(g.pk[pi].t.end[sx], g.pk[pi].t.end[n] - 1))
+    report(&l, fi, g.pk[pi].t.pos[fun], "slicessort", "sort.Slice can be modernized using slices.Sort", fix_json("Replace sort.Slice call by slices.Sort", eds))
+
+# ---- omitzero (json:",omitempty" on a struct-typed field, go1.24)
+
+fn fixes_json(labels: [Str], eds: [[Ed]]) -> Str:
+  var s = ",\"SuggestedFixes\":["
+  for k in 0..labels.len:
+    if k > 0: s += ","
+    s += "{{\"Message\":" + printers.json_str(labels[k]) + ",\"TextEdits\":["
+    for i in 0..eds[k].len:
+      if i > 0: s += ","
+      var text = "null"
+      if not eds[k][i].null: text = "\"" + b64encode(eds[k][i].text) + "\""
+      s += "{{\"Pos\":{eds[k][i].pos},\"End\":{eds[k][i].end},\"NewText\":" + text + "}}"
+    s += "]}}"
+  return s + "]"
+
+# omitemptyRegex's match in a tag: [m0, m1, omitempty start, omitempty end] or []
+fn omitempty_match(tag: Str) -> [Int]:
+  var i = 0
+  while i < tag.len:
+    let at = tag.find("json:\"", i)
+    if at < 0: return []
+    var m0 = -1
+    if at == 0: m0 = 0
+    elif tag[at - 1] == ' ': m0 = at - 1
+    if m0 >= 0:
+      let vs = at + 6
+      var ve = tag.find("\"", vs)
+      if ve < 0: return []
+      let val = tag[vs..ve]
+      var k = val.len - 10
+      while k >= 0:
+        if val[k..k + 10] == ",omitempty" and (k + 10 == val.len or val[k + 10] == ','):
+          var m1 = ve + 1
+          if m1 < tag.len and (tag[m1] == ' ' or tag[m1] == '\t' or tag[m1] == '\n' or tag[m1] == '\r' or tag[m1] == 12): m1 += 1
+          return [m0, m1, vs + k, vs + k + 10]
+        k -= 1
+    i = at + 1
+  return []
+
+# The source offset of byte off of a string literal's value (astutil.RangeInStringLiteral), -1 if unknown
+fn lit_offset(lit: Str, pos: Int, off: Int) -> Int:
+  if lit.len > 0 and lit[0] == '`': return pos + 1 + off
+  var i = 1
+  var v = 0
+  while i < lit.len - 1:
+    var nv = v + 1
+    var ni = i + 1
+    if lit[i] == '\\':
+      let c = lit[i + 1]
+      if c == 'x': ni = i + 4
+      elif c == 'u' or c == 'U':
+        let w = 4 if c == 'u' else 8
+        var r = 0
+        for j in 0..w:
+          let h = lit[i + 2 + j]
+          var d = 0
+          if h >= '0' and h <= '9': d = int(h) - 48
+          elif h >= 'a' and h <= 'f': d = int(h) - 87
+          elif h >= 'A' and h <= 'F': d = int(h) - 55
+          r = r * 16 + d
+        ni = i + 2 + w
+        nv = v + (1 if r < 128 else (2 if r < 2048 else (3 if r < 65536 else 4)))
+      elif c >= '0' and c <= '7': ni = i + 4
+      else: ni = i + 2
+    if nv > off: return pos + i
+    i = ni
+    v = nv
+  if v == off: return pos + i
+  return -1
+
+fn omitzero(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, roots: [Int]):
+  let pi = md.pi
+  var kube = false
+  for fi in 0..roots.len:
+    let cm = p.comments[fi]
+    var i = 0
+    while i < cm.len:
+      if p.srcs[fi][cm[i]..cm[i + 1]].find("+kubebuilder:") >= 0: kube = true
+      i += 3
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_STRUCTTYPE: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 24: continue
+    for f in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]): oz_field(&g, fs, &l, md, kube, f)
+
+fn oz_field(var g: tc.Prog, fs: Fs, var l: L, md: Md, kube: Bool, f: Int):
+  let pi = md.pi
+  let ft = ty(&g, fs, pi, g.pk[pi].t.b[f])
+  let u = tc.under(&g, fs, ft)
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return
+  let tag = g.pk[pi].t.c[f]
+  if tag <= 0: return
+  let lit = nm(g.pk[pi].t, tag)
+  let conv = tc.unquote(lit)
+  let m = omitempty_match(conv)
+  if m.len == 0: return
+  let tpos = g.pk[pi].t.pos[tag]
+  let oa = lit_offset(lit, tpos, m[2])
+  let ob = lit_offset(lit, tpos, m[3])
+  if oa < 0 or ob < 0: return
+  var ra = oa
+  var rb = ob
+  if vet.tag_get(conv, "json") == ",omitempty":
+    if m[1] - m[0] == conv.len:
+      ra = tpos
+      rb = g.pk[pi].t.end[tag]
+    else:
+      ra = lit_offset(lit, tpos, m[0])
+      rb = lit_offset(lit, tpos, m[1])
+      if ra < 0 or rb < 0: return
+  if kube: return
+  let fi = g.pk[pi].t.file[f]
+  tail_core.report_fix(&l, fi, tpos, "modernize", "omitzero: Omitempty has no effect on nested struct fields", fixes_json(["Remove redundant omitempty tag", "Replace omitempty with omitzero (behavior change)"], [[ed_del(ra, rb)], [ed(oa, ob, ",omitzero")]]))
