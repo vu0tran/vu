@@ -11,7 +11,7 @@ import printf
 from scan import T_ASSIGN, T_DEFINE, T_LOR, T_LAND, T_EQL, T_NEQ, T_SHL, T_SHR, T_SHL_ASSIGN, T_SHR_ASSIGN, T_ARROW, T_STRING
 from scan import K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH, K_VAR, K_CONST
 
-const ANALYZERS = "appends asmdecl assign atomic bools buildtag cgocall composites copylocks defers directive errorsas framepointer hostport httpresponse ifaceassert loopclosure lostcancel nilfunc printf shift sigchanyzer slog stdmethods stdversion stringintconv structtag testinggoroutine tests timeformat unmarshal unreachable unsafeptr unusedresult waitgroup"
+const ANALYZERS = "appends asmdecl assign atomic atomicalign bools buildtag cgocall composites copylocks deepequalerrors defers directive errorsas fieldalignment findcall framepointer hostport httpmux httpresponse ifaceassert inline loopclosure lostcancel nilfunc nilness printf reflectvaluecompare shadow shift sigchanyzer slog sortslice stdmethods stdversion stringintconv structtag testinggoroutine tests timeformat unmarshal unreachable unsafeptr unusedresult unusedwrite waitgroup"
 
 type V:
   pi: Int
@@ -789,11 +789,14 @@ fn timeformat(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
 
 # ---- the driver
 
-fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, var w: Walk):
+fn new_v(pi: Int) -> V:
   var ranks: {Str: Int} = {}
   let names = ANALYZERS.split()
   for i in 0..names.len: ranks[names[i]] = i
-  var v = V(pi, ranks, [])
+  return V(pi, ranks, [])
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, var w: Walk):
+  var v = new_v(pi)
   var roots: [Int] = []
   for fi in 0..g.pk[pi].roots.len:
     if not p.gen[fi]: roots.push(g.pk[pi].roots[fi])

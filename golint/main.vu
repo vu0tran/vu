@@ -32,6 +32,7 @@ import sc_g4
 import sc_g5
 import sc_g7
 import vet_g6
+import vet_ns
 import gossa
 import unparam
 import bodyclose
@@ -109,11 +110,28 @@ fn sc_dotw(c: cfg.Cfg) -> [Str]:
   return ["simd/archsimd", "github.com/mmcloughlin/avo/build", "github.com/mmcloughlin/avo/operand", "github.com/mmcloughlin/avo/reg"]
 
 fn vet_default(name: Str) -> Bool:
-  return name in ["appends", "asmdecl", "assign", "atomic", "bools", "buildtag", "cgocall", "composites", "copylocks", "defers", "directive", "errorsas", "framepointer", "httpresponse", "ifaceassert", "loopclosure", "lostcancel", "nilfunc", "printf", "shift", "sigchanyzer", "slog", "stdmethods", "stdversion", "stringintconv", "structtag", "testinggoroutine", "tests", "timeformat", "unmarshal", "unreachable", "unsafeptr", "unusedresult", "hostport", "waitgroup"]
+  return name in ["appends", "asmdecl", "assign", "atomic", "bools", "buildtag", "cgocall", "composites", "copylocks", "defers", "directive", "errorsas", "framepointer", "httpresponse", "ifaceassert", "inline", "loopclosure", "lostcancel", "nilfunc", "printf", "shift", "sigchanyzer", "slog", "stdmethods", "stdversion", "stringintconv", "structtag", "testinggoroutine", "tests", "timeformat", "unmarshal", "unreachable", "unsafeptr", "unusedresult", "hostport", "waitgroup"]
 
 # golangci-lint's govet analyzers that vgolint doesn't have (none is on by default)
 fn vet_missing() -> [Str]:
-  return ["atomicalign", "deepequalerrors", "fieldalignment", "findcall", "httpmux", "inline", "nilness", "reflectvaluecompare", "shadow", "sortslice", "unusedwrite"]
+  return ["nilness", "unusedwrite"]
+
+# the non-default analyzers vgolint runs only when they're on, and their settings (govet's
+# settings.ANALYZER.FLAG, as golangci-lint passes them to the analyzer's flags)
+fn vet_extra(c: cfg.Cfg, gover: Int, var on: {Str: Bool}, var settings: {Str: {Str: Str}}):
+  for a in ["atomicalign", "deepequalerrors", "fieldalignment", "findcall", "httpmux", "inline", "nilness", "reflectvaluecompare", "shadow", "sortslice", "unusedwrite"]:
+    if vet_enabled(c, a, gover): on[a] = true
+  let s = cfg.lsettings(c, "govet")
+  let st = doc.get(c.d, s, "settings")
+  if not doc.is_set(c.d, st): return
+  for a in ["shadow", "findcall", "inline"]:
+    let an = doc.get(c.d, st, a)
+    if not doc.is_set(c.d, an): continue
+    var m: {Str: Str} = {}
+    for f in ["strict", "name", "allow_binding_decl"]:
+      let fv = doc.get(c.d, an, f)
+      if doc.is_set(c.d, fv): m[f] = doc.str_of(c.d, fv, "")
+    settings[a] = m
 
 fn vet_enabled(c: cfg.Cfg, name: Str, gover: Int) -> Bool:
   if name == "loopclosure" and gover >= 22: return false
@@ -202,6 +220,13 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     if want_vet:
       vet.run(&g, fs, pi, p, &issues, gover, &w)
       vet_g6.run(&g, fs, pi, p, &issues, gover, w.nodes, ip)
+      var von: {Str: Bool} = {}
+      var vset: {Str: {Str: Str}} = {}
+      vet_extra(c, gover, &von, &vset)
+      if von.len > 0:
+        var vv = vet.new_v(pi)
+        vet_ns.run(&g, fs, &vv, p, w.nodes, w.parent, von, vset, "")
+        for is in vv.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
     if want_sc:
       sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c))
       sc_g1.run(&g, fs, pi, p, &issues, gover, &w)
