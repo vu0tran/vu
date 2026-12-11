@@ -17267,7 +17267,8 @@ them, each in its own `golint/t2_*.vu` behind one driver (`tail2.vu`, helpers in
   usetesting's Go 1.24 gate reads go.mod only. Errors golangci-lint stops with, to the byte:
   nilnil's checked-types and reassign's pattern (Go's regexp error, `resyntax.check`) before the
   run, the runner errors of testifylint, sloglint, testpackage and varnamelen, thelper's all-off.
-- Printing as upstream does: nestif's condition with `printer.Config{}` (no indentation),
+- Printing as upstream does: nestif's condition with `printer.Config{}` (its tabwriter has
+  tabwidth 0 and pads nothing: no indentation, no alignment of keys),
   protogetter's nodes with format.Node on a fresh FileSet (every position on line 0: `printer.vu`'s
   `pos_for` keeps it, `t2.format_node_nopos`), noinlineerr's fix with printer.Fprint's tab padding
   (`printer.fprint_tabs`), wrapcheck's types.ObjectString with parameter names.
@@ -17308,7 +17309,9 @@ before and after.
 - noinlineerr: raw-string lines were de-indented and go/printer pads with tabs (corpora).
   reassign: a bad pattern wasn't reported, then the message wasn't Go's. Then nothing; nilnil,
   nlreturn, usestdlibvars, nosprintfhostport, recvcheck found nothing.
-- nestif: multi-line conditions were indented. protogetter: `use(d.Name)` reported (object
+- nestif: multi-line conditions were indented; then a multi-line composite literal's keys were
+  aligned (golangci-lint's tabwriter pads nothing; printed from fparse now). A third round (raw
+  strings with tabs, comments, function and struct literals, init statements) found nothing. protogetter: `use(d.Name)` reported (object
   resolution wasn't computed for it), function literals and structs printed with positions.
   promlinter: issue order at one position (pdqsort). unqueryvet: the stub module's replace
   directives (a fixture mistake, not counted). Then nothing.
@@ -17320,7 +17323,6 @@ with `uniq-by-line: false`, spancheck with two spans in one function.
 **Not done / not checked:**
 - unqueryvet's N+1, SQL injection and transaction-leak detectors (off by default; turning one on
   gives the "settings not implemented yet" warning).
-- nestif with a multi-line composite literal in the condition (go/printer's spacing in it).
 - golangci-lint's crashes (varnamelen's `ignore-decls` panic stack line, tagalign on a tag of only
   spaces, testifylint's go-require on mutually recursive helpers, where vgolint stops at depth 50);
   tagliatelle's error text with the node's JSON; spancheck's `[WARN]` lines for invalid

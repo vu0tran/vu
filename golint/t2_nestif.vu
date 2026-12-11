@@ -8,6 +8,9 @@ import cfg
 import vet
 import gc_core
 import t2
+import fparse
+import printer
+import scan
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
   let minc = t2.sint(c, "nestif", "min-complexity", 5)
@@ -40,10 +43,12 @@ fn check_if(g: tc.Prog, pi: Int, p: pkg.Pkg, n: Int, minc: Int, var out: [pkg.Is
   let fi = t.file[n]
   let ln = pkg.line_of(p.lines[fi], t.pos[n])
   let ls = p.lines[fi][ln - 1]
-  # (printer.Config{} writes no indentation: continuation lines start at column 1)
-  var lines: [Str] = []
-  for l in gc_core.node_str(p, g, pi, t.b[n]).split("\n"): lines.push(l.lstrip("\t"))
-  let cond = "\n".join(lines)
+  let c = t.b[n]
+  var cond = print_cond(p.srcs[t.file[c]][t.pos[c]..t.end[c]])
+  if cond.len == 0:
+    var lines: [Str] = []
+    for l in gc_core.node_str(p, g, pi, c).split("\n"): lines.push(l.lstrip("\t"))
+    cond = "\n".join(lines)
   t2.issue(g, pi, &out, n, ls, "nestif", "`if " + cond + "` has complex nested blocks (complexity: {v.cx})")
 
 fn walk(t: ast.Ast, var v: V, n: Int):
@@ -71,3 +76,40 @@ fn walk(t: ast.Ast, var v: V, n: Int):
     elif t.k[e] == ast.N_IF:
       v.elseifs[e] = true
       walk(t, &v, e)
+
+# The condition as nestif prints it: printer.Config{}.Fprint with the file's positions. Its
+# tabwriter has tabwidth 0 and padchar '\t', so it writes no padding at all: no indentation and no
+# alignment (only the text of the cells, and escaped text as it is).
+fn print_cond(src: Str) -> Str:
+  var t = fparse.new_ft()
+  var err = ""
+  let x = fparse.parse_expr_into(&t, src, &err)
+  if err.len > 0 or x < 0: return ""
+  var lines: [Int] = [0]
+  for i in 0..src.len:
+    if src[i] == '\n' and i + 1 < src.len: lines.push(i + 1)
+  t.lines = lines
+  t.size = src.len
+  printer.build_lmap(&t)
+  t.comments = []
+  var p = printer.new_pr(false)
+  printer.next_comment(&p, t)
+  printer.expr(&p, t, x)
+  p.isemi = false
+  printer.flush(&p, t, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  let s = p.out
+  var out = ""
+  var esc = false
+  var from = 0
+  for i in 0..s.len:
+    let ch = int(s[i])
+    if ch == 255:
+      out += s[from..i]
+      from = i + 1
+      esc = not esc
+    elif not esc and (ch == 9 or ch == 11 or ch == 12):
+      out += s[from..i]
+      if ch == 12: out += "\n"
+      from = i + 1
+  out += s[from..s.len]
+  return printer.trim_text(out)

@@ -668,7 +668,6 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
     error lines are, the stack trace line isn't), tagalign on a tag made only of spaces (vgolint
     accepts it), testifylint's go-require on mutually recursive helpers (vgolint stops at depth 50).
   - tagliatelle's "unable to get field name" text where golangci-lint embeds the node's JSON.
-  - nestif with a multi-line composite literal in the condition: go/printer's spacing inside it.
   - spancheck: the `[WARN]` lines for invalid signature settings; interface type strings for
     custom regexes leave out parameter names.
   - A bad setting (nilnil, reassign) is reported before loading, golangci-lint reports it after:
