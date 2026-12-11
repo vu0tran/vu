@@ -16889,6 +16889,87 @@ Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
 - The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
 - Not measured on a large real repository.
 
+## LeakSanitizer at a panic: moved values kept in globals too (branch vu-lsan-keep)
+
+targeted/4652 (a panic in a function a Str had just moved into) failed again on ubuntu-24.04 CI, in
+two PRs that don't touch the compiler, with the leak of that Str reported. The copies of the last
+moved values that ASan builds keep for LeakSanitizer (92f5936b) are thread-locals; a second copy now
+goes into a ring of 64 in plain globals, which LeakSanitizer always scans. Not reproduced here
+(LeakSanitizer doesn't run on macOS): the explanation (its static-TLS scan missing the thread-locals
+on some runs) is a guess that fits the failures (only on Linux x86-64, only some runs). Checked:
+run_quick on 76 panic and leak tests, try.sh on 4652 (ASan clean, same output); CI on Linux is the
+real check.
+
+## vgolint: gocritic (branch vgl-gocritic)
+
+gocritic as golangci-lint 2.14.0 runs it (go-critic v0.15.0), the fourth most enabled linter vgolint
+lacked (90 of the 248 surveyed configs). 106 of go-critic's 108 checkers: the 34 golangci-lint
+enables by default and 72 more, among them the 41 embedded ruleguard rule groups (matched by hand,
+not by a gogrep engine) and ruleguard itself without a rules file. Not done: badRegexp and
+regexpSimplify (they need quasilyte/regex's parser) and ruleguard with a rules file; enabling them
+gives the skipped-linter warning (an error in strict runs).
+
+- **Settings**: golangci-lint's choice of checkers (the default set, then enabled-tags,
+  enabled-checks, disabled-tags, disabled-checks; enable-all, disable-all), its warnings (a checker
+  enabled or disabled twice) and invalid-settings errors (exit 3), per-checker params with its
+  lowercased keys and its run-time error for an unknown param, `//nolint:gocritic`.
+- **Fixes**: the SuggestedFixes go-critic makes (commentFormatting and the rule groups' `Suggest`),
+  applied by the fixer. The fixer now names the conflicting pair of a linter's own edits as
+  golangci-lint does (the last overlapping pair after a stable sort, not the first).
+- **Shared code**: `format` prints parameter and single-result types without parentheses, as
+  go/printer's stripParensAlways does; tc gives an array length that is a constant name its value
+  (it was unknown, which made hugeParam's sizes wrong).
+
+Measured against golangci-lint 2.14.0 (`CI=true`, `--enable-only gocritic`, text output, the JSON
+issues, stderr and exit status):
+
+- go-critic's testdata as one module, each checker alone: 105 of 105 identical. Default checkers
+  432 issues, `enable-all` without the two regexp checkers 1,143: identical.
+- A copy of x/tools v0.24.0 (126 packages) and 46 standard library packages: the default checkers
+  (74, 46 issues), five configs enabling the non-default checkers in groups, `enable-all` (432, 242):
+  identical. With `uniq-by-line: false`: the standard library copy identical (284); the x/tools copy
+  and the testdata differ only in the order of two issues at one position from two checkers
+  (golangci-lint's final sort, slices.SortFunc, isn't stable; vgolint's is).
+- 34 settings configs: identical but the three enabling unported checkers. Six files of hand-written
+  cases (206 issues): identical. `tools/fixcases/gocritic` (three files: fixes, a checker's own
+  overlapping edits, multi-line edits): identical files, output and warnings.
+
+Speed (instructions retired, median of 5, `--no-cache`, `VGOLINT_DEP_CACHE=0`, M1; golangci-lint
+once with an empty cache): standard linters on the x/tools copy 2.92 G before the branch, 2.93 G
+after (std copy 2.96, 2.96); standard + gocritic 3.41 G (std 3.56 G) against golangci-lint's 62.6 G
+(57.1 G); gocritic alone with its defaults 1.80 G (1.70 G) against 14.6 G (14.6 G), `enable-all`
+2.53 G (2.68 G) against 24.5 G (24.9 G). Two speedups along the way: the file's expressions and
+statements walked once per file instead of once per checker (default checkers 2.01 to 1.79 G), and
+commentFormatting comparing prefixes in place instead of lowercasing 14 copies per comment (0.21 G
+to 0.01 G on its own).
+
+Attack rounds (each a comparison with golangci-lint):
+
+1. The default checkers on the testdata and the two copies: a type switch's guard (`switch x :=
+   y.(type)`) taken as a definition by builtinShadow and captLocal; array lengths written as a
+   constant name unknown to tc (hugeParam); commentedOutCode taking `defer testing` for code;
+   wrapperFunc missing from the checker list; unlambda printing a function literal as `{...}`;
+   stringXbytes comparing `[]byte` with `[]uint8` by name; a qualified type name not taken as a
+   type expression. All fixed.
+2. 14 non-default checkers and settings (24 configs): nothing more.
+3. 21 more Go checkers (gc_c.vu), testdata, copies and a file of 49 cases: nothing found.
+4. 26 rule groups (gc_r2.vu): an untyped constant's type (ruleguard's `Type.Is` reads the type
+   go/types records, the default type unless the context converts it); the universe `error`
+   interface for uncheckedInlineErr; exposedSyncMutex's position (the `type` keyword) and generic
+   types; suggestion messages truncating each variable, not the whole text. Fixed.
+5. Nine more (gc_d.vu): typeUnparen's printing (go/printer drops the parentheses around parameter
+   types). Fixed in `format`.
+6. boolExprSimplify: nothing found (the untyped-bool contexts were right first time).
+7. `--fix`: the conflict warning named the first overlapping pair, golangci-lint the last. Fixed.
+8. `enable-all` with `uniq-by-line: false`: the tie order above (not fixable without golangci-lint's
+   run order and its unstable sort).
+9. Everything again after the speedups: nothing found.
+
+Not checked: real-world repositories' own gocritic configs (none in the scratch corpus);
+evalOrder on a struct field of function type (go-critic panics there); boolExprSimplify and
+typeUnparen on expressions spanning several lines, where go/printer keeps line breaks that vgolint's
+single-line printer doesn't.
+
 ## vgolint: golangci-lint's `fmt` and its formatters gofumpt, gci and golines (branch vgl-fmt)
 
 golangci-lint 2.14.0's formatters, in `fmt`, in `run` ("File is not properly formatted") and in

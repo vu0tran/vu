@@ -1,0 +1,50 @@
+package fixcase
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// comment without a space
+func f(s, t string, b []byte, xs []int, tm time.Time, w io.Writer, sw *strings.Builder) {
+	var x, y int
+	x = x + 1
+	y = y * 2
+	tmp := x
+	x = y
+	y = tmp
+	_ = s
+	_ = xs
+	_ = xs[len(xs)-1]
+	_ = strings.SplitN(s, ",", -1)
+	_ = strings.Replace(s, "a", "b", -1)
+	_ = len(s) == 0
+	_ = len(b) == 0
+	_ = strings.Contains(string(b), "x")
+	_ = s == t
+	_ = tm.UnixMilli()
+	r, _ := http.NewRequest("GET", "/", http.NoBody)
+	_ = r
+	_ = filepath.Join(s, t)
+	_ = make([]byte, 4)
+	sort.Ints(xs)
+	_ = s + t
+	_ = strings.EqualFold(s, t)
+	_ = errors.New(s)
+	_ = s
+	sw.WriteString(s)
+	fmt.Fprintf(w, "%d", x)
+	_ = regexp.MustCompile(s)
+	_ = errors.New("x")
+	switch true {
+	case x > 0:
+	}
+}
