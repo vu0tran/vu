@@ -1,0 +1,494 @@
+# gosec v2.29.0's G602 (analyzers/slice_bounds.go): slicing or indexing an array (or a slice of
+# one) out of its bounds, unless an if on its length shows it can't. Upstream keeps its issues in a
+# map, so their order (and golangci-lint's pick between two on one line) varies from run to run;
+# here they come in the order found.
+
+import tc
+import gossa
+import gs_ssautil
+import gs_range
+from gossa import S, V_CONST, V_PARAM, V_FUNC, V_BUILTIN, I_ALLOC, I_SLICE, I_INDEXADDR, I_CALL, I_BINOP, I_IF, I_PHI
+from scan import T_ADD, T_SUB, T_LSS, T_LEQ, T_GTR, T_GEQ, T_EQL, T_NEQ
+from gs_core import LOW, HIGH
+
+const B_LOWER_UNB = 0
+const B_UPPER_UNB = 1
+const B_UNB = 2
+const B_UPPER_B = 3
+const B_BOUNDED = 4
+
+type St:
+  ra: gs_range.Ra = gs_range.Ra()
+  # trackCache: (node, cap) -> its violations and ifs (absent: not seen; in visiting: being worked out)
+  tviol: {Str: [Int]} = {}
+  visiting: {Str: Bool} = {}
+  visited: {Int: Bool} = {}
+  # the issues (instruction -> message), in the order found
+  issues: {Int: Str} = {}
+  order: [Int] = []
+  # the ifs: If instruction -> its BinOp, in the order found
+  ifs: {Int: Int} = {}
+  iforder: [Int] = []
+
+fn i64(var g: tc.Prog, fs: Fs, s: S, v: Int, var out: Int) -> Bool:
+  return gs_range.get_i64(&g, fs, s, v, &out)
+
+# GetSliceBounds
+fn slice_bounds(var g: tc.Prog, fs: Fs, s: S, sl: Int) -> [Int]:
+  var out = [0, 0, 0]
+  for i in 0..3:
+    let x = s.vops[sl][i + 1]
+    var c = 0
+    if x >= 0 and i64(&g, fs, s, x, &c): out[i] = c
+  return out
+
+fn inside(l: Int, h: Int, cl: Int, ch: Int) -> Bool:
+  return (l <= cl and h >= ch) and (l <= ch and h >= cl)
+
+fn inside3(l: Int, h: Int, m: Int, cap: Int) -> Bool:
+  return l >= 0 and h >= l and m >= h and m <= cap
+
+fn index_inside(h: Int, i: Int) -> Bool:
+  return 0 <= i and i < h
+
+fn new_cap(l: Int, h: Int, m: Int, old: Int) -> Int:
+  if m > 0: return m - l
+  if l == 0 and h == 0: return old
+  if l > 0 and h == 0: return old - l
+  if l == 0 and h > 0: return h
+  return h - l
+
+fn add_issue(var st: St, x: Int, msg: Str):
+  if not (x in st.issues): st.order.push(x)
+  st.issues[x] = msg
+
+fn add_if(var st: St, vif: Int, bin: Int):
+  if not (vif in st.ifs): st.iforder.push(vif)
+  st.ifs[vif] = bin
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var st = St()
+  var funcs: [Int] = []
+  for f in c.funcs: funcs.push(f)
+  for f in funcs:
+    gs_range.reset(&st.ra)
+    st.tviol = {}
+    st.visiting = {}
+    for b in dom_preorder(s, f):
+      for x in gs_ssautil.instrs(s, b):
+        let k = s.vk[x]
+        if k == I_ALLOC:
+          let cap = gs_range.array_len(&g, fs, s.vt[x])
+          if cap < 0: continue
+          for ref in gs_range.live_refs(s, x):
+            if s.vk[ref] != I_SLICE: continue
+            let bd = slice_bounds(&g, fs, s, ref)
+            var viol: [Int] = []
+            if bd[2] > 0:
+              if not inside3(bd[0], bd[1], bd[2], cap): viol.push(ref)
+            elif not inside(0, cap, bd[0], bd[1]): viol.push(ref)
+            let nc = new_cap(bd[0], bd[1], bd[2], cap)
+            track(&g, fs, s, &st, 0, nc, ref, &viol)
+            for v in viol:
+              if s.vk[v] == I_SLICE: add_issue(&st, v, "slice bounds out of range")
+              elif s.vk[v] == I_INDEXADDR:
+                if s.vops[v][0] == x: continue
+                add_issue(&st, v, "slice index out of range")
+        elif k == I_INDEXADDR:
+          let xv = s.vops[x][0]
+          if xv < 0: continue
+          if s.vk[xv] == V_CONST:
+            let u = tc.under(&g, fs, s.vt[xv])
+            if u > 0 and g.tk[u] == tc.TY_SLICE and gossa.const_of(s, xv).k == 0: add_issue(&st, x, "slice index out of range")
+          elif s.vk[xv] == I_ALLOC:
+            if s.vpos[x] >= 0:
+              let alen = gs_range.array_len(&g, fs, s.vt[xv])
+              if alen >= 0:
+                var iv = 0
+                if index_value(&g, fs, s, &st, x, alen, &iv) and not index_inside(alen, iv): add_issue(&st, x, "slice index out of range")
+  # the ifs on lengths take back the issues they guard
+  var ifo: [Int] = []
+  for x in st.iforder: ifo.push(x)
+  for vif in ifo:
+    let bin = st.ifs[vif]
+    var bd = [0, 0]
+    var bound = 0
+    var value = 0
+    var loopvar = -1
+    var lenoff = 0
+    var islen = false
+    if bin_bound(&g, fs, s, bin, &bd):
+      bound = bd[0]
+      value = bd[1]
+    else:
+      var lb = [0, 0]
+      if not len_bound(&g, fs, s, bin, &lb): continue
+      loopvar = lb[0]
+      lenoff = lb[1]
+      islen = true
+      bound = B_UPPER_B
+    let ib = s.vblk[vif]
+    if ib < 0: continue
+    let succs = s.bsucc[ib]
+    for i in 0..succs.len:
+      if i == 1: bound = inv_bound(bound)
+      process_block(&g, fs, s, &st, succs[i], 0, bound, value, islen, loopvar, lenoff)
+  for x in st.order:
+    if x in st.issues:
+      let msg = st.issues[x] + ""
+      gs_ssautil.report(&c, s, s.vfn[x], s.vpos[x], "G602", msg, LOW, HIGH)
+
+fn process_block(var g: tc.Prog, fs: Fs, s: S, var st: St, b: Int, depth0: Int, bound: Int, value: Int, islen: Bool, loopvar: Int, lenoff: Int):
+  if depth0 == gs_range.MAX_DEPTH: return
+  let depth = depth0 + 1
+  for x in gs_ssautil.instrs(s, b):
+    if x in st.issues:
+      if bound == B_UPPER_UNB or bound == B_UNB: st.issues.remove(x)
+      elif bound == B_UPPER_B:
+        if s.vk[x] == I_SLICE:
+          let bd = slice_bounds(&g, fs, s, x)
+          if not islen and inside(0, value, bd[2], value): st.issues.remove(x)
+        elif s.vk[x] == I_INDEXADDR:
+          if islen:
+            var off = 0
+            if index_offset(&g, fs, s, s.vops[x][1], loopvar, &off):
+              if lenoff + off - 1 < 0: st.issues.remove(x)
+          else:
+            var iv = 0
+            if i64(&g, fs, s, s.vops[x][1], &iv) and index_inside(value, iv): st.issues.remove(x)
+      elif bound == B_BOUNDED:
+        if s.vk[x] == I_SLICE:
+          let bd = slice_bounds(&g, fs, s, x)
+          if inside(value, value, bd[2], value): st.issues.remove(x)
+        elif s.vk[x] == I_INDEXADDR:
+          var iv = 0
+          if i64(&g, fs, s, s.vops[x][1], &iv) and iv == value: st.issues.remove(x)
+    elif s.vk[x] == I_IF:
+      let nb = s.vblk[x]
+      if nb >= 0:
+        for sb in s.bsucc[nb]: process_block(&g, fs, s, &st, sb, depth, bound, value, islen, loopvar, lenoff)
+
+fn dom_preorder(s: S, f: Int) -> [Int]:
+  let bs = s.fns[f].blocks
+  var order = [-1] * bs.len
+  for b in bs:
+    let p = s.bpre[b]
+    if p >= 0 and p < order.len: order[p] = b
+  var out: [Int] = []
+  for b in order:
+    if b >= 0: out.push(b)
+  return out
+
+fn inv_bound(b: Int) -> Int:
+  if b == B_LOWER_UNB: return B_UPPER_UNB
+  if b == B_UPPER_UNB: return B_LOWER_UNB
+  if b == B_UPPER_B: return B_UNB
+  if b == B_UNB: return B_UPPER_B
+  if b == B_BOUNDED: return B_BOUNDED
+  return B_UNB
+
+# extractBinOpBound: [bound, value]
+fn bin_bound(var g: tc.Prog, fs: Fs, s: S, bin: Int, var out: [Int]) -> Bool:
+  if bin < 0: return false
+  let op = s.vi[bin]
+  let x = s.vops[bin][0]
+  let y = s.vops[bin][1]
+  if x >= 0 and s.vk[x] == V_CONST:
+    var v = 0
+    if not const_int(&g, fs, s, x, &v): return false
+    if op == T_LSS or op == T_LEQ: return set2(&out, B_UPPER_UNB, v)
+    if op == T_GTR or op == T_GEQ: return set2(&out, B_LOWER_UNB, v)
+    if op == T_EQL: return set2(&out, B_BOUNDED, v)
+    if op == T_NEQ: return set2(&out, B_UNB, v)
+  if y >= 0 and s.vk[y] == V_CONST:
+    var v = 0
+    if not const_int(&g, fs, s, y, &v): return false
+    if op == T_LSS or op == T_LEQ: return set2(&out, B_LOWER_UNB, v)
+    if op == T_GTR or op == T_GEQ: return set2(&out, B_UPPER_UNB, v)
+    if op == T_EQL: return set2(&out, B_BOUNDED, v)
+    if op == T_NEQ: return set2(&out, B_UNB, v)
+  return false
+
+fn set2(var out: [Int], a: Int, b: Int) -> Bool:
+  out[0] = a
+  out[1] = b
+  return true
+
+# constant.Int64Val of a constant's value (nil: no value)
+fn const_int(var g: tc.Prog, fs: Fs, s: S, v: Int, var out: Int) -> Bool:
+  let c = gossa.const_of(s, v)
+  if c.k == 1 and not c.big:
+    out = c.i
+    return true
+  if c.k == 0 and gs_range.is_integer_type(&g, fs, s.vt[v]):
+    out = 0
+    return true
+  return false
+
+# extractLenBound: [loopVar, lenOffset]
+fn len_bound(var g: tc.Prog, fs: Fs, s: S, bin: Int, var out: [Int]) -> Bool:
+  if bin < 0 or s.vi[bin] != T_LSS: return false
+  let x = s.vops[bin][0]
+  let y = s.vops[bin][1]
+  if y >= 0 and s.vk[y] == V_CONST: return false
+  if y >= 0 and s.vk[y] == I_BINOP and (s.vi[y] == T_ADD or s.vi[y] == T_SUB):
+    var cv = 0
+    var found = false
+    if i64(&g, fs, s, s.vops[y][1], &cv): found = true
+    elif i64(&g, fs, s, s.vops[y][0], &cv): found = true
+    if found:
+      var off = 0
+      if s.vi[y] == T_ADD: off = cv
+      else:
+        let yx = s.vops[y][0]
+        if yx >= 0 and s.vk[yx] == V_CONST: found = false
+        else: off = 0 - cv
+      if found: return set2(&out, x, off)
+  if x >= 0 and s.vk[x] == I_BINOP and (s.vi[x] == T_ADD or s.vi[x] == T_SUB):
+    var cv = 0
+    var vv = -1
+    var found = false
+    if i64(&g, fs, s, s.vops[x][1], &cv):
+      vv = s.vops[x][0]
+      found = true
+    elif i64(&g, fs, s, s.vops[x][0], &cv):
+      vv = s.vops[x][1]
+      found = true
+    if found:
+      if s.vi[x] == T_ADD: return set2(&out, vv, 0 - cv)
+      return set2(&out, vv, cv)
+  return set2(&out, x, 0)
+
+fn index_offset(var g: tc.Prog, fs: Fs, s: S, iv: Int, loopvar: Int, var out: Int) -> Bool:
+  if iv == loopvar:
+    out = 0
+    return true
+  if iv >= 0 and s.vk[iv] == I_BINOP:
+    let x = s.vops[iv][0]
+    let y = s.vops[iv][1]
+    var c = 0
+    if s.vi[iv] == T_ADD:
+      if x == loopvar and i64(&g, fs, s, y, &c):
+        out = c
+        return true
+      if y == loopvar and i64(&g, fs, s, x, &c):
+        out = c
+        return true
+    elif s.vi[iv] == T_SUB:
+      if x == loopvar and i64(&g, fs, s, y, &c):
+        out = 0 - c
+        return true
+  return false
+
+# decomposeIndex: [base, offset]
+fn decompose(var g: tc.Prog, fs: Fs, s: S, v: Int) -> [Int]:
+  if v >= 0 and s.vk[v] == I_BINOP:
+    var c = 0
+    if s.vi[v] == T_ADD:
+      if i64(&g, fs, s, s.vops[v][1], &c):
+        let r = decompose(&g, fs, s, s.vops[v][0])
+        return [r[0], r[1] + c]
+      if i64(&g, fs, s, s.vops[v][0], &c):
+        let r = decompose(&g, fs, s, s.vops[v][1])
+        return [r[0], r[1] + c]
+    elif s.vi[v] == T_SUB:
+      if i64(&g, fs, s, s.vops[v][1], &c):
+        let r = decompose(&g, fs, s, s.vops[v][0])
+        return [r[0], r[1] - c]
+  return [v, 0]
+
+fn key_of(node: Int, cap: Int) -> Str:
+  return "{node}/{cap}"
+
+# trackSliceBounds
+fn track(var g: tc.Prog, fs: Fs, s: S, var st: St, depth0: Int, cap: Int, node: Int, var viol: [Int]):
+  if depth0 == gs_range.MAX_DEPTH: return
+  let depth = depth0 + 1
+  let key = key_of(node, cap)
+  if key in st.visiting: return
+  if key in st.tviol:
+    for x in st.tviol[key]: viol.push(x)
+    return
+  st.visiting[key] = true
+  var lv: [Int] = []
+  for ref in gs_range.live_refs(s, node):
+    let k = s.vk[ref]
+    if k == I_SLICE:
+      check_all(&g, fs, s, &st, depth, cap, ref, &lv)
+      let xk = s.vk[s.vops[ref][0]]
+      if xk == I_ALLOC or xk == V_PARAM or xk == I_SLICE:
+        let bd = slice_bounds(&g, fs, s, ref)
+        track(&g, fs, s, &st, depth, new_cap(bd[0], bd[1], bd[2], cap), ref, &lv)
+    elif k == I_INDEXADDR:
+      var c = 0
+      if i64(&g, fs, s, s.vops[ref][1], &c) and not index_inside(cap, c): lv.push(ref)
+      var iv = 0
+      if index_value(&g, fs, s, &st, ref, cap, &iv) and not index_inside(cap, iv): lv.push(ref)
+    elif k == I_CALL:
+      var lc = [-1, -1]
+      if len_if(&g, fs, s, ref, &lc): add_if(&st, lc[0], lc[1])
+      else:
+        var par = -1
+        for i in 1..s.vops[ref].len:
+          let a = s.vops[ref][i]
+          if a >= 0 and s.vk[a] == I_SLICE and a == node: par = i - 1
+        let fv = s.vops[ref][0]
+        if s.vi[ref] < 0 and fv >= 0 and s.vk[fv] == V_FUNC:
+          let ps = s.fns[s.vi[fv]].params
+          if ps.len > par and par > -1: track(&g, fs, s, &st, depth, cap, ps[par], &lv)
+  for x in lv: viol.push(x)
+  st.visiting.remove(key)
+  st.tviol[key] = lv
+
+# checkAllSlicesBounds
+fn check_all(var g: tc.Prog, fs: Fs, s: S, var st: St, depth0: Int, cap: Int, sl: Int, var lv: [Int]):
+  if depth0 == gs_range.MAX_DEPTH: return
+  let depth = depth0 + 1
+  let bd = slice_bounds(&g, fs, s, sl)
+  if bd[2] > 0:
+    if not inside3(bd[0], bd[1], bd[2], cap): lv.push(sl)
+  elif not inside(0, cap, bd[0], bd[1]): lv.push(sl)
+  let xk = s.vk[s.vops[sl][0]]
+  if xk == I_ALLOC or xk == V_PARAM or xk == I_SLICE:
+    track(&g, fs, s, &st, depth, new_cap(bd[0], bd[1], bd[2], cap), sl, &lv)
+  for r in gs_range.live_refs(s, sl):
+    if s.vk[r] != I_SLICE: continue
+    check_all(&g, fs, s, &st, depth, cap, r, &lv)
+    let rk = s.vk[s.vops[r][0]]
+    if rk == I_ALLOC or rk == V_PARAM or rk == I_SLICE:
+      let rb = slice_bounds(&g, fs, s, r)
+      track(&g, fs, s, &st, depth, new_cap(rb[0], rb[1], rb[2], cap), r, &lv)
+
+# extractSliceIfLenCondition: [If, BinOp]
+fn len_if(var g: tc.Prog, fs: Fs, s: S, call: Int, var out: [Int]) -> Bool:
+  let f = s.vops[call][0]
+  if s.vi[call] >= 0 or f < 0 or s.vk[f] != V_BUILTIN or s.vs[f] != "len": return false
+  var refs = gs_range.live_refs(s, call)
+  var depth = 0
+  while refs.len > 0 and depth < gs_range.MAX_DEPTH:
+    var nr: [Int] = []
+    for r in refs:
+      if s.vk[r] != I_BINOP: continue
+      for r2 in gs_range.live_refs(s, r):
+        if s.vk[r2] == I_IF:
+          out[0] = r2
+          out[1] = r
+          return true
+        nr.push(r2)
+    refs = nr
+    depth += 1
+  return false
+
+# extractIntValueIndexAddr
+fn index_value(var g: tc.Prog, fs: Fs, s: S, var st: St, ia: Int, cap: Int, var out: Int) -> Bool:
+  let bo = decompose(&g, fs, s, s.vops[ia][1])
+  let base = bo[0]
+  let offset = bo[1]
+  var c = 0
+  if i64(&g, fs, s, base, &c):
+    let fin = c + offset
+    if not index_inside(cap, fin):
+      out = fin
+      return true
+    return false
+  if base >= 0 and s.vk[base] == I_PHI:
+    var start = 0
+    var has_start = false
+    var next = -1
+    for e in s.vops[base]:
+      if e < 0: continue
+      let eb = decompose(&g, fs, s, e)
+      var ev = 0
+      if i64(&g, fs, s, eb[0], &ev):
+        start = ev + eb[1]
+        has_start = true
+        if not index_inside(cap, start + offset):
+          out = start + offset
+          return true
+      else: next = e
+    if has_start and next >= 0:
+      let nbo = decompose(&g, fs, s, next)
+      let nbase = nbo[0]
+      let noff = nbo[1]
+      var search: [Int] = [base, nbase]
+      if nbase != next: search.push(next)
+      for v in search:
+        if v < 0: continue
+        for r in gs_range.live_refs(s, v):
+          if s.vk[r] != I_BINOP: continue
+          var bd = [0, 0]
+          if bin_bound(&g, fs, s, r, &bd):
+            var incr = 0
+            if s.vi[r] == T_LSS: incr = -1
+            let maxv = bd[1] + incr
+            var adj = 0
+            if (v == next and base != next and normalizes(s, r, ia)) or (v == nbase and nbase != base and base != nbase): adj = 0 - noff
+            if bd[0] == B_LOWER_UNB or bd[0] == B_UPPER_B:
+              let fm = maxv + adj
+              if not index_inside(cap, fm + offset):
+                out = fm + offset
+                return true
+          else:
+            var lb = [0, 0]
+            if len_bound(&g, fs, s, r, &lb):
+              let maxv = cap + lb[1] - 1
+              var adj = 0
+              if (v == next and base != next and normalizes(s, r, ia)) or (v == nbase and nbase != base and base != nbase): adj = 0 - noff
+              let fm = maxv + adj
+              if not index_inside(cap, fm + offset):
+                out = fm + offset
+                return true
+  # (a breadth-first walk of the index's uses, MaxDepth levels)
+  var qv: [Int] = [base]
+  var qo: [Int] = [offset]
+  st.visited = {}
+  var depth = 0
+  var head = 0
+  while head < qv.len and depth < gs_range.MAX_DEPTH:
+    let level = qv.len - head
+    for _ in 0..level:
+      let item = qv[head]
+      let ioff = qo[head]
+      head += 1
+      if item in st.visited: continue
+      st.visited[item] = true
+      if item < 0: continue
+      for r in gs_range.live_refs(s, item):
+        if s.vk[r] != I_BINOP: continue
+        let op = s.vi[r]
+        var cv = 0
+        if op == T_ADD:
+          if i64(&g, fs, s, s.vops[r][1], &cv):
+            qv.push(r)
+            qo.push(ioff - cv)
+        elif op == T_SUB:
+          if i64(&g, fs, s, s.vops[r][1], &cv):
+            qv.push(r)
+            qo.push(ioff + cv)
+        elif op == T_LSS or op == T_LEQ or op == T_GTR or op == T_GEQ:
+          if s.vk[item] != I_PHI:
+            var bd = [0, 0]
+            if not bin_bound(&g, fs, s, r, &bd): continue
+            var incr = 0
+            if op == T_LSS: incr = -1
+            if not index_inside(cap, bd[1] + incr + ioff):
+              out = bd[1] + ioff
+              return true
+    depth += 1
+  return false
+
+# canNormalizeToBase
+fn normalizes(s: S, bin: Int, ia: Int) -> Bool:
+  let bb = s.vblk[bin]
+  let ib = s.vblk[ia]
+  if bb < 0 or ib < 0: return false
+  if bb != ib: return true
+  var bp = -1
+  var ip = -1
+  let ins = s.bins[bb]
+  for i in 0..ins.len:
+    if ins[i] == bin: bp = i
+    if ins[i] == ia: ip = i
+    if bp >= 0 and ip >= 0: break
+  if bp < 0 or ip < 0: return false
+  return bp < ip

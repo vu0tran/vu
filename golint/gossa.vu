@@ -667,24 +667,16 @@ fn emit_conv(var g: tc.Prog, fs: Fs, var s: S, val0: Int, t: Int) -> Int:
     let mi = emit(&s, _i5)
     s.mkiface.push(mi)
     return mi
-  # the conversion's case (as classify does, without type parameter term sets)
-  var case = 6   # convert
-  if value_preserving(&g, fs, us, ud): case = 1
-  elif tkind(&g, fs, us) == tc.TY_SLICE:
-    var arr = 0
-    var ptr = false
-    if tkind(&g, fs, ud) == tc.TY_ARRAY: arr = ud
-    elif tkind(&g, fs, ud) == tc.TY_PTR:
-      let pe = under(&g, fs, g.ta[ud])
-      if pe > 0 and g.tk[pe] == tc.TY_ARRAY:
-        arr = pe
-        ptr = true
-    if arr > 0 and identical(&g, fs, g.ta[us], g.ta[arr]):
-      if g.tb[arr] == 0:
-        if ptr: case = 5
-        else: case = 4
-      elif ptr: case = 3
-      else: case = 2
+  # the conversion's case (classify), over the type parameters' term sets: one case for every pair
+  # of terms is that case, several are a MultiConvert
+  var case = conv_case(&g, fs, us, ud)
+  if tkind(&g, fs, us) == tc.TY_TPARAM or tkind(&g, fs, ud) == tc.TY_TPARAM:
+    case = 0
+    for a in term_unders(&g, fs, us):
+      for b in term_unders(&g, fs, ud):
+        let c = conv_case(&g, fs, a, b)
+        if case == 0: case = c
+        elif case != c: case = -1
   if is_const(s, val):
     if ud > 0 and g.tk[ud] == tc.TY_BASIC:
       let _h1 = conv_cst(&g, fs, const_of(s, val), t)
@@ -701,12 +693,58 @@ fn emit_conv(var g: tc.Prog, fs: Fs, var s: S, val0: Int, t: Int) -> Int:
     s.vi[u] = T_MUL
     return emit(&s, u)
   if case == 4: return zero_const(&s, t)
-  let uts = under(&g, fs, ts)
-  if tkind(&g, fs, uts) == tc.TY_TPARAM or tkind(&g, fs, ud) == tc.TY_TPARAM or ud <= 0 or us <= 0:
+  if case <= 0 or ud <= 0 or us <= 0:
     let _i9 = instr(&s, I_MULTICONVERT, t, [val])
     return emit(&s, _i9)
   let _i10 = instr(&s, I_CONVERT, t, [val])
   return emit(&s, _i10)
+
+# classify's case for two underlying types: 1 change type, 2 slice to array, 3 slice to array
+# pointer, 4 slice to empty array, 5 slice to empty array pointer, 6 convert
+fn conv_case(var g: tc.Prog, fs: Fs, us: Int, ud: Int) -> Int:
+  if value_preserving(&g, fs, us, ud): return 1
+  if tkind(&g, fs, us) == tc.TY_SLICE:
+    var arr = 0
+    var ptr = false
+    if tkind(&g, fs, ud) == tc.TY_ARRAY: arr = ud
+    elif tkind(&g, fs, ud) == tc.TY_PTR:
+      let pe = under(&g, fs, g.ta[ud])
+      if pe > 0 and g.tk[pe] == tc.TY_ARRAY:
+        arr = pe
+        ptr = true
+    if arr > 0 and identical(&g, fs, g.ta[us], g.ta[arr]):
+      if g.tb[arr] == 0:
+        if ptr: return 5
+        return 4
+      if ptr: return 3
+      return 2
+  return 6
+
+# underIs's types: a type parameter's terms' underlying types (none without terms), else the type
+fn term_unders(var g: tc.Prog, fs: Fs, u: Int) -> [Int]:
+  var out: [Int] = []
+  if u <= 0: return out
+  if g.tk[u] != tc.TY_TPARAM:
+    out.push(u)
+    return out
+  term_collect(&g, fs, g.tb[u], &out, 0)
+  return out
+
+fn term_collect(var g: tc.Prog, fs: Fs, c: Int, var out: [Int], depth: Int):
+  if c <= 0 or depth > 10: return
+  let cu = under(&g, fs, c)
+  if cu <= 0: return
+  if g.tk[cu] == tc.TY_TPARAM:
+    term_collect(&g, fs, g.tb[cu], &out, depth + 1)
+  elif g.tk[cu] == tc.TY_UNION:
+    for x in tc.tlist(g, cu):
+      let xu = under(&g, fs, x)
+      if xu > 0 and g.tk[xu] == tc.TY_IFACE: term_collect(&g, fs, xu, &out, depth + 1)
+      elif xu > 0: out.push(xu)
+  elif g.tk[cu] == tc.TY_IFACE:
+    if g.tb[cu] > 0:
+      for e in tc.tlist(g, g.tb[cu]): term_collect(&g, fs, e, &out, depth + 1)
+  else: out.push(cu)
 
 fn retype(var g: tc.Prog, fs: Fs, var s: S, v: Int, t: Int):
   s.vt[v] = t
@@ -2111,7 +2149,9 @@ fn ex0(var g: tc.Prog, fs: Fs, var s: S, n: Int) -> Int:
       let _h29 = ast.item(g.pk[pi].t, nb(g, pi, n), 0)
       let x = ex(&g, fs, &s, _h29)
       let y = emit_conv(&g, fs, &s, x, t)
-      if y != x and is_instr(s, y): s.vpos[y] = lparen(g, s, n)
+      if y != x and is_instr(s, y):
+        s.vpos[y] = lparen(g, s, n)
+        s.vnode[y] = n
       return y
     let uf = unparen(g, pi, fun)
     if k(g, pi, uf) == ast.N_IDENT:

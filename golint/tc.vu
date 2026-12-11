@@ -1835,6 +1835,13 @@ fn lookup_fm(var g: Prog, fs: Fs, t0: Int, name: Str) -> [Int]:
 fn lookup_fm0(var g: Prog, fs: Fs, t0: Int, name: Str) -> [Int]:
   var t = t0
   if t > 0 and g.tk[t] == TY_PTR: t = g.ta[t]
+  elif t > 0 and g.tk[t] == TY_NAMED:
+    # (a defined pointer type: x.f is (*x).f for a field, never a method)
+    let u0 = under(&g, fs, t)
+    if u0 > 0 and g.tk[u0] == TY_PTR:
+      let r = lookup_fm0(&g, fs, g.ta[u0], name)
+      if r.len > 2 and r[2] == S_FIELD: return r
+      return []
   var cur: [Int] = [t]
   var paths: [[Int]] = [[]]
   var seen: {Int: Bool} = {}

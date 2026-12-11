@@ -1,0 +1,102 @@
+# gosec v2.29.0's G408 (analyzers/ssh_callback.go): a ServerConfig's PublicKeyCallback set to a
+# closure that writes to a variable it captures (or to a global): state kept between the keys a
+# client offers lets a later, unverified key pass.
+
+import tc
+import gossa
+import gs_ssautil
+from gossa import S, V_FUNC, V_GLOBAL, V_FREEVAR, I_STORE, I_FIELDADDR, I_INDEXADDR, I_MAKECLOSURE, I_MAKEIFACE, I_MAPUPDATE, I_SEND, I_UNOP, I_PHI
+from gs_core import HIGH
+
+const MSG = "Stateful misuse of ssh.PublicKeyCallback leading to auth bypass"
+
+fn is_server_config_field(var g: tc.Prog, fs: Fs, s: S, fa: Int) -> Bool:
+  var t = s.vt[s.vops[fa][0]]
+  if t <= 0: return false
+  if g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  if g.oname[g.ta[t]] != "ServerConfig": return false
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return false
+  let fl = tc.tlist(g, u)
+  if s.vi[fa] < 0 or s.vi[fa] >= fl.len: return false
+  return g.oname[fl[s.vi[fa]]] == "PublicKeyCallback"
+
+fn captured(s: S, fvs: {Int: Bool}, v: Int) -> Bool:
+  return v >= 0 and s.vk[v] == V_FREEVAR and v in fvs
+
+fn from_captured(s: S, fvs: {Int: Bool}, v: Int, depth: Int, var visited: {Int: Bool}) -> Bool:
+  if depth > 5: return false
+  if v in visited: return false
+  visited[v] = true
+  if v < 0: return false
+  let k = s.vk[v]
+  if k == V_FREEVAR: return v in fvs
+  if k == I_UNOP or k == I_FIELDADDR or k == I_INDEXADDR: return from_captured(s, fvs, s.vops[v][0], depth + 1, &visited)
+  if k == I_PHI:
+    for e in s.vops[v]:
+      if from_captured(s, fvs, e, depth + 1, &visited): return true
+  return false
+
+fn store_to_captured(s: S, fvs: {Int: Bool}, st: Int, var visited: {Int: Bool}) -> Bool:
+  let a = s.vops[st][0]
+  if a < 0: return false
+  let k = s.vk[a]
+  if captured(s, fvs, a): return true
+  if k == V_GLOBAL: return true
+  if k == I_UNOP:
+    let x = s.vops[a][0]
+    if captured(s, fvs, x): return true
+    if x >= 0 and s.vk[x] == V_GLOBAL: return true
+  if k == I_FIELDADDR:
+    let x = s.vops[a][0]
+    if captured(s, fvs, x): return true
+    if x >= 0 and s.vk[x] == I_UNOP and captured(s, fvs, s.vops[x][0]): return true
+    return from_captured(s, fvs, x, 0, &visited)
+  if k == I_INDEXADDR:
+    let x = s.vops[a][0]
+    if captured(s, fvs, x): return true
+    return from_captured(s, fvs, x, 0, &visited)
+  return false
+
+fn writes_captured(s: S, f: Int) -> Bool:
+  var fvs: {Int: Bool} = {}
+  for fv in s.fns[f].fvs: fvs[fv] = true
+  var visited: {Int: Bool} = {}
+  for b in s.fns[f].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      let k = s.vk[x]
+      if k == I_STORE:
+        if store_to_captured(s, fvs, x, &visited): return true
+      elif k == I_MAPUPDATE or k == I_SEND:
+        let m = s.vops[x][0]
+        if captured(s, fvs, m): return true
+        if from_captured(s, fvs, m, 0, &visited): return true
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var funcs: [Int] = []
+  for f0 in c.funcs: funcs.push(f0)
+  for f in funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_STORE: continue
+        let fa = s.vops[x][0]
+        if fa < 0 or s.vk[fa] != I_FIELDADDR: continue
+        if not is_server_config_field(&g, fs, s, fa): continue
+        let val = s.vops[x][1]
+        if val < 0: continue
+        var cf = -1
+        let vk = s.vk[val]
+        if vk == I_MAKECLOSURE:
+          let fv = s.vops[val][0]
+          if fv >= 0 and s.vk[fv] == V_FUNC: cf = s.vi[fv]
+        elif vk == V_FUNC:
+          if s.fns[s.vi[val]].parent >= 0: cf = s.vi[val]
+        elif vk == I_MAKEIFACE:
+          let mc = s.vops[val][0]
+          if mc >= 0 and s.vk[mc] == I_MAKECLOSURE:
+            let fv = s.vops[mc][0]
+            if fv >= 0 and s.vk[fv] == V_FUNC: cf = s.vi[fv]
+        if cf < 0 or s.fns[cf].blocks.len == 0: continue
+        if writes_captured(s, cf): gs_ssautil.report(&c, s, f, s.vpos[x], "G408", MSG, HIGH, HIGH)
