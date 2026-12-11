@@ -1644,8 +1644,8 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
       # (an explicit conversion where the argument's type would change)
       let need = need_type(&g, fs, ce, sp, i, r, args[i])
       if need:
-        let ft = param_type_src(ce, sp, i)
-        text = ft + "(" + text + ")"
+        let ft = param_type_src(ce, sp, i, repl)
+        text = conv_text(ft, text)
       elif needs_parens(st, ce_parent(ce, sp, r), r, 6 if a < 0 else prec_of(g.pk[pi].t, a)): text = "(" + text + ")"
       repl[r] = text
   var rtexts: [Str] = []
@@ -1823,9 +1823,8 @@ fn inline_call(var g: tc.Prog, fs: Fs, p: pkg.Pkg, var cx: Cx, call: Int, o: Int
       old = call
       newt = rtexts[0]
       if ce.nontrivial[0]:
-        var ft = fmt_expr(subst_text(ce, sp, ce.rtnodes[0], repl))
-        if ft.startswith("<-chan"): ft = "(" + ft + ")"
-        newt = ft + "(" + newt + ")"
+        let ft = fmt_expr(subst_text(ce, sp, ce.rtnodes[0], repl))
+        newt = broken_selectors(ce, sp, ce.rtnodes[0], conv_text(ft, newt))
     elif not any_nontrivial:
       old = parent
       let pk = tk(g.pk[pi].t, parent)
@@ -2227,19 +2226,59 @@ fn need_type(var g: tc.Prog, fs: Fs, ce: Ce, sp: pkg.Pkg, i: Int, r: Int, a: Arg
   if at > 0 and tc.is_untyped(at): at = tc.default_type(at)
   return not gossa.identical(&g, fs, at, pt)
 
-fn param_type_src(ce: Ce, sp: pkg.Pkg, i: Int) -> Str:
+fn param_type_src(ce: Ce, sp: pkg.Pkg, i0: Int, repl: {Int: Str}) -> Str:
   let st = sp.t
   let ft = st.c[ce.decl]
+  var i = i0
+  if ce.has_recv:
+    if i == 0:
+      let rl = its(st, st.a[ce.decl])
+      if rl.len == 0: return ""
+      return fmt_expr(subst_text(ce, sp, st.b[rl[0]], repl))
+    i -= 1
   var k = 0
   for f in its(st, st.b[ft]):
     let ns = its(st, st.a[f])
     let cnt = ns.len if ns.len > 0 else 1
-    if i < k + cnt:
-      var s = text_of(sp, st.b[f])
-      if s.startswith("<-chan"): s = "(" + s + ")"
-      return s
+    if i < k + cnt: return fmt_expr(subst_text(ce, sp, st.b[f], repl))
     k += cnt
   return ""
+
+# T(x) as go/printer prints a conversion: parentheses around a pointer, function or receive-only
+# channel type
+fn conv_text(ft: Str, x: Str) -> Str:
+  if ft.startswith("*") or ft.startswith("func") or ft.startswith("<-chan"): return "(" + ft + ")(" + x + ")"
+  return ft + "(" + x + ")"
+
+# A type expression of the callee's signature printed with its positions (go/printer, the caller's
+# file set): its package qualifiers are new identifiers without one, so the printer breaks the line
+# after each qualified name's dot.
+fn broken_selectors(ce: Ce, sp: pkg.Pkg, n: Int, text: Str) -> Str:
+  let st = sp.t
+  var names: [Str] = []
+  for x in vet.preorder(st, [n]):
+    if st.k[x] == ast.N_SELECTOR and tk(st, st.a[x]) == ast.N_IDENT: names.push(nm(st, st.b[x]))
+  var out = ""
+  var at = 0
+  for name in names:
+    # (the next ".Name" not followed by an identifier character)
+    var j = at
+    var found = -1
+    while j < text.len:
+      let k = text[j..text.len].find("." + name)
+      if k < 0: break
+      let e = j + k + 1 + name.len
+      if e >= text.len or not ident_byte(text[e]):
+        found = j + k
+        break
+      j = j + k + 1
+    if found < 0: continue
+    out += text[at..found + 1] + "\n\t" + name
+    at = found + 1 + name.len
+  return out + text[at..text.len]
+
+fn ident_byte(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 128
 
 # The source of a callee expression with the replacements (snippet node -> text) made.
 fn subst_text(ce: Ce, sp: pkg.Pkg, n: Int, repl: {Int: Str}) -> Str:
