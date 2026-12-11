@@ -5590,7 +5590,7 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
 # when, checked once before the loop, every leaf a proof needs is in [0, B] (or [-B, B]); the box B is
 # the widest that proves the most operations. Ranges flow through `let`s and into the functions a
 # loop calls (those with a tried copy): a call whose callee's arithmetic is proven for its arguments'
-# ranges calls a copy of it made for those ranges (fn_<name>__nc<n>). A proof needing no box holds in
+# ranges calls a copy of it made for those ranges (fn_<name>__nc<tag>). A proof needing no box holds in
 # every copy of the loop. Ranges are kept within +-2^61, so the proofs' own sums can't overflow.
 
 const RLIM = 4611686018427387903   # 2^62 - 1: two such bounds add or subtract within an Int
@@ -6470,7 +6470,7 @@ fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
       ki = g.nc_fns.len
       var mk: {Int: Str} = {}
       for id, m in rc.marks: mk[id] = m + ""
-      g.nc_fns.push(NcFn(rc.name + "", rc.name + "__nc{ki}", mk, 0, 0))
+      g.nc_fns.push(NcFn(rc.name + "", rc.name + "__nc" + copy_tag(g, key), mk, 0, 0))
       g.nc_keys[key] = ki
     var gd = false
     var nd: [Str] = []

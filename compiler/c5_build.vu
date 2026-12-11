@@ -2085,7 +2085,7 @@ fn gen_vf_fn(var g: G, items: [Node], name: Str):
   g.sigs.push(sig)
   g.bodies.push(body)
 
-# The tried copies (fn_<name>__vf) and the copies with proven arithmetic unchecked (fn_<name>__nc<n>)
+# The tried copies (fn_<name>__vf) and the copies with proven arithmetic unchecked (fn_<name>__nc<tag>)
 # that the code generated so far uses, which may need more of either; vi: the tried copies done.
 fn gen_tried_copies(var g: G, items: [Node], var vi: Int):
   var more = true
@@ -3584,6 +3584,397 @@ fn pcheck(var g: G, items: [Node]) -> Int:
         if made != r.insts[j]: panic("vuc: pcheck: instance " + r.insts[j] + " made again as " + made)
   return n0
 
+# ---- pbuild: build's queue generated in parts, on the par pool (Round 26B)
+# As pcheck, for builds: each part generates a run of the queue on its own copy of g, inside an element
+# loop (so the first error is the queue's first, as in order). A build keeps far more than a check, so a
+# part notes where each of its functions' additions start in the lists and maps they grow (pb_lens),
+# and the merge takes them function by function in the queue's order, as the queue in order adds them:
+# the C is the same, byte for byte. What a function's C depends on beyond itself is the same in any part:
+# copies are named by what they're made for (copy_tag), closures' C names within their function
+# (fname_seq), and closures' numbers are given again here. One thing isn't: the program's budget of
+# narrow lists' copies (nl_versions), spent first come. So the functions that may keep a list narrow
+# (pb_nl) are generated a second time by one part of their own, in the queue's order, which sees the
+# budget as in order; their C is taken from it. The other parts still generate them, for their errors.
+const PB_PARTS = 17
+const PB_LINES = 3000
+
+type PBRes:
+  ws: [G]              # the part's copy of g (none before it runs)
+  ln: [[Int]]          # ln[j]: the tracked lengths (pb_lens) before the part's j-th function, and after
+  ks: [[Str]]          # each tracked map's new keys, in order (pb_keys)
+  ki: [[Int]]
+
+fn pbuild_ok(g: G) -> Bool:
+  if g.pb_off or g.c_off or g.memo == "train" or g.rep_on or g.index_on: return false
+  if g.fn_queue.len < 2 * g.pc_parts and not g.pb_all: return false
+  for c in g.file_caps:
+    if c != "*" and c != "std": return false
+  for n in g.fn_queue:
+    if n in g.fn_inst or not (n in g.fns) or g.fns[n].item < 0: return false
+  return true
+
+# The lengths of what build's queue grows, merged by pbuild: [sigs, bodies, types, cp_types, jtypes,
+# vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
+# lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
+# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq)
+fn pb_lens(g: G) -> [Int]:
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs]
+
+# Whether a function may keep a list narrow (a var nl_init takes: nl_let), and so spend the program's
+# budget of copies
+fn pb_nl(g: G, e: Node) -> Bool:
+  if e.k == "let" and nl_init(g, e): return true
+  for c in e.kids:
+    if pb_nl(g, c): return true
+  return false
+
+# The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
+fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
+  var w = copy(g)
+  w.synth = synth
+  w.np_nid = nid
+  # (nl 1: the narrow lists' part, which stops where the budget is spent; 2: a part whose functions'
+  # narrow lists are taken from it only after that, as in order, with nothing left: nl_versions)
+  if nl == 2: w.nl_prog_copies = NL_PROG_COPIES
+  var r = PBRes([], [], [], [])
+  let l0 = pb_lens(w)
+  r.ln.push(copy_ints(l0))
+  for qi in qs:
+    let name = w.fn_queue[qi] + ""
+    # (pre_scan's facts for this function alone: all of them, each function's lets, are the most of
+    # what a copy of g would copy)
+    let pi = w.pre_of.get(name, -1)
+    if pi >= 0:
+      w.pre = [copy(pre[pi])]
+      w.pre_of[name] = 0
+    gen_entry(&w, items, name)
+    r.ln.push(pb_lens(w))
+    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES: break
+  # (the maps' new keys: a map keeps its keys in the order they came)
+  var a: [Str] = []
+  var i = 0
+  for k, _ in w.nc_keys:
+    if i >= l0[11]: a.push(k + "")
+    i += 1
+  r.ks.push(a)
+  var b: [Int] = []
+  i = 0
+  for k, _ in w.lam_ids:
+    if i >= l0[13]: b.push(k)
+    i += 1
+  r.ki.push(b)
+  var c: [Str] = []
+  i = 0
+  for k, _ in w.kspecs:
+    if i >= l0[14]: c.push(k + "")
+    i += 1
+  r.ks.push(c)
+  var d: [Str] = []
+  i = 0
+  for k, _ in w.fgen:
+    if i >= l0[15]: d.push(k + "")
+    i += 1
+  r.ks.push(d)
+  var e: [Str] = []
+  i = 0
+  for k, _ in w.lam_syms:
+    if i >= l0[16]: e.push(k + "")
+    i += 1
+  r.ks.push(e)
+  # (what the merge doesn't read, freed here, on this part's thread, instead of on the merging one)
+  w.vars = []
+  w.scopes = []
+  w.ecache = {}
+  w.scache = {}
+  if not w.c_later: w.ety = {}
+  w.files = []
+  w.psigs = {}
+  w.fdefs = {}
+  w.fn_nodes = {}
+  w.pre_of = {}
+  w.top = {}
+  w.ap_fns = {}
+  w.ap_varself = {}
+  w.ap_exits = {}
+  w.pw_false = {}
+  w.pscan = PureScan()
+  w.thr = {}
+  w.self_free = {}
+  w.wp = {}
+  w.wo = {}
+  w.consts = {}
+  w.const_int = {}
+  w.const_ival = {}
+  w.once_fns = {}
+  w.ph_pure = {}
+  r.ws.push(w)
+  return r
+
+# Generates the queue's functions (all of them the program's own: pbuild_ok) on the par pool, and merges
+# what each added, in the queue's order; returns where build's queue goes on (0: nothing done here).
+fn pbuild(var g: G, items: [Node]) -> Int:
+  let n0 = g.fn_queue.len
+  var wts: [Int] = []
+  var nlf: [Bool] = []
+  var total = 0
+  var nnl = 0
+  for qi in 0..n0:
+    let ii = g.fns[g.fn_queue[qi]].item
+    var w = 1
+    if items[ii].kids.len >= 2 and items[ii].kids[1].ival > 0: w = 1 + lnum(items[ii].kids[1].ival) - lnum(items[ii].line)
+    wts.push(w)
+    total += w
+    let nl = g.nl_on and items[ii].kids.len >= 2 and pb_nl(g, items[ii].kids[1])
+    nlf.push(nl)
+    if nl: nnl += 1
+  if total < PB_LINES and not g.pb_all: return 0
+  # (the parts: runs of the queue, the first a twentieth (it runs alone, timed, before the others go to
+  # the pool); then, last, the functions that may keep a list narrow, if any)
+  var parts: [[Int]] = []
+  var qi = 0
+  let np = g.pc_parts
+  for k in 0..np:
+    var want = (total - total / 20) / (np - 1)
+    if k == 0: want = total / 20
+    var got = 0
+    var qs: [Int] = []
+    while qi < n0 and (got < want or k == np - 1):
+      got += wts[qi]
+      qs.push(qi)
+      qi += 1
+    parts.push(qs)
+  var src: [Int] = []      # each function: the part whose C is taken
+  var pos: [Int] = []      # and its place in that part
+  for k in 0..np:
+    for j in 0..parts[k].len:
+      src.push(k)
+      pos.push(j)
+  let rsrc = copy_ints(src)
+  let rpos = copy_ints(pos)
+  if nnl > 0:
+    var qs: [Int] = []
+    for q in 0..n0:
+      if nlf[q]:
+        src[q] = np
+        pos[q] = qs.len
+        qs.push(q)
+    parts.push(qs)
+  let npt = parts.len
+  var res: [PBRes] = []
+  for i in 0..npt * PCHK_GAP: res.push(PBRes([], [], [], []))
+  # (each part's nodes made by the compiler get ids of their own: synth_node)
+  let s0 = g.synth
+  var pre: [PreFn] = []
+  swap(&pre, &g.pre)
+  for i in 0..npt * PCHK_GAP:
+    if i % PCHK_GAP == 0:
+      let k = i / PCHK_GAP
+      res[i] = pb_part(g, pre, items, parts[k], s0 - (k + 1) * (1 << 40), g.np_nid + k * (1 << 26), 0 if nnl == 0 else (1 if k == np else 2))
+  var rs: [PBRes] = []
+  for k in 0..npt:
+    var r = PBRes([], [], [], [])
+    swap(&r, &res[k * PCHK_GAP])
+    rs.push(r)
+  # (the narrow lists' functions after the one that spent the budget: as their parts made them)
+  if nnl > 0:
+    let done = rs[np].ln.len - 1
+    for q in 0..n0:
+      if nlf[q] and pos[q] >= done:
+        src[q] = rsrc[q]
+        pos[q] = rpos[q]
+  # (limits the queue in order would reach at some function: in order instead, from the start)
+  var kn: {Str: Bool} = {}
+  var inn: {Str: Bool} = {}
+  for k in 0..npt:
+    for key in rs[k].ks[1]: kn[key] = true
+    let w0 = rs[k].ws[0]
+    for q in rs[k].ln[0][10]..w0.fn_queue.len:
+      if w0.fn_queue[q] in w0.fn_inst: inn[w0.fn_queue[q]] = true
+  var tnn: {Str: Bool} = {}
+  for k in 0..npt:
+    let w0 = rs[k].ws[0]
+    for q in rs[k].ln[0][12]..w0.struct_order.len:
+      if w0.struct_order[q] in w0.inst_of: tnn[w0.struct_order[q]] = true
+  if g.kspecs.len + kn.len >= 400 or g.fn_inst.len + inn.len >= 1900 or g.inst_of.len + tnn.len >= 1900:
+    swap(&pre, &g.pre)
+    return 0
+  # the merge, function by function in the queue's order
+  var nums: [{Int: Int}] = []   # each part's closure numbers -> this g's
+  for k in 0..npt: nums.push({})
+  var sos: {Str: Bool} = {}
+  for n in g.struct_order: sos[n] = true
+  for q in 0..n0:
+    let k = src[q]
+    let j = pos[q]
+    pb_take(&g, rs[k], j, &nums[k], &sos)
+  # (what the parts counted and found, as the queue in order would have)
+  for k in 0..npt:
+    let w = rs[k].ws[0]
+    if w.synth < g.synth: g.synth = w.synth
+    if k == np: g.nl_prog_copies = w.nl_prog_copies
+    # (only whether there are any is read)
+    g.nl_n = max(g.nl_n, w.nl_n)
+    g.ffi_marks = max(g.ffi_marks, w.ffi_marks)
+    g.uses_case = g.uses_case or w.uses_case
+    g.uses_float_parse = g.uses_float_parse or w.uses_float_parse
+    g.uses_par = g.uses_par or w.uses_par
+    g.uses_tasks = g.uses_tasks or w.uses_tasks
+    g.uses_memo = g.uses_memo or w.uses_memo
+    g.uses_smap = g.uses_smap or w.uses_smap
+    g.str_seed_used = g.str_seed_used or w.str_seed_used
+    g.len_field_known = g.len_field_known or w.len_field_known
+    # (fields read anywhere: from_json skips the others)
+    for f, _ in w.fread: g.fread[f] = true
+    # (what generating a function decided about its nodes, which the copies made of it afterwards
+    # (__O, __v, ...) generate again: kept, as in order; the narrow lists' part last, as its functions'
+    # C is the one taken)
+    for id, x in w.pm_pick: g.pm_pick[id] = x
+    for id, x in w.bits_ok: g.bits_ok[id] = x
+    for id, x in w.nl_ok: g.nl_ok[id] = x
+    for id, x in w.rgn_ok: g.rgn_ok[id] = x
+    for id, x in w.par_elems: g.par_elems[id] = x
+    for id, x in w.hoisted: g.hoisted[id] = x + ""
+    for id, x in w.stack_lets: g.stack_lets[id] = x
+    for id, x in w.vl_lets: g.vl_lets[id] = x
+    for id, x in w.slice_views: g.slice_views[id] = x
+    for id, x in w.plain_idx: g.plain_idx[id] = x + ""
+    for id, x in w.gpf_pre: g.gpf_pre[id] = x + ""
+    for id, x in w.tcache: g.tcache[id] = x + ""
+    for id, x in w.gcache: g.gcache[id] = x + ""
+    # (each expression's type, which the struct-of-arrays pass reads when it runs: compile_source)
+    if g.c_later:
+      for id, x in w.ety: g.ety[id] = x + ""
+    for id, x in w.split_views: g.split_views[id] = x
+    for id, x in w.fj_first: g.fj_first[id] = x + ""
+    for id, x in w.fj_second: g.fj_second[id] = x + ""
+    for n, x in w.fj_fns: g.fj_fns[n] = x
+    for n, x in w.boxed: g.boxed[n] = x
+    for n, x in w.enum_size: g.enum_size[n] = x
+    for n, x in w.n32: g.n32[n] = x
+    for n, x in w.rgn_used: g.rgn_used[n] = x
+    for n, x in w.rl_used: g.rl_used[n] = x + ""
+    if w.np_nid > g.np_nid: g.np_nid = w.np_nid
+    # (marks a set may hold without its list: "~any" in jset)
+    for n, x in w.jset: g.jset[n] = x
+    # (which forms of a copy with arithmetic unchecked its calls need: set by any call, not only the
+    # first function's)
+    for key, ki in w.nc_keys: g.nc_fns[g.nc_keys[key]].need = g.nc_fns[g.nc_keys[key]].need | w.nc_fns[ki].need
+    g.uses_crypto = g.uses_crypto or w.uses_crypto
+    g.uses_norm = g.uses_norm or w.uses_norm
+    g.uses_tls = g.uses_tls or w.uses_tls
+    g.own_str = g.own_str or w.own_str
+    g.len_field = g.len_field or w.len_field
+  return n0
+
+fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool}):
+  let w = r.ws[0]
+  let a = r.ln[j]
+  let b = r.ln[j + 1]
+  # (the generic types it made, as the part made them: made again here, their C types would be
+  # registered in another order)
+  for k in a[12]..b[12]:
+    let tn0 = w.struct_order[k] + ""
+    if tn0 in sos: continue
+    sos[tn0] = true
+    g.struct_order.push(tn0 + "")
+    if tn0 in w.inst_of and not (tn0 in g.inst_of):
+      g.inst_of[tn0] = copy(w.inst_of[tn0])
+      if tn0 in w.structs: g.structs[tn0] = copy(w.structs[tn0])
+      if tn0 in w.enums: g.enums[tn0] = copy(w.enums[tn0])
+  for k in a[13] - r.ln[0][13]..b[13] - r.ln[0][13]:
+    let id = r.ki[0][k]
+    let pn = w.lam_ids[id]
+    let gn = g.lam_ids.len + 1
+    g.lam_ids[id] = gn
+    nums[pn] = gn
+    if pn in w.lam_sfx: g.lam_sfx[gn] = w.lam_sfx[pn] + ""
+    if pn in w.lam_sigs: g.lam_sigs[gn] = w.lam_sigs[pn] + ""
+    if pn in w.lam_bodies: g.lam_bodies[gn] = w.lam_bodies[pn] + ""
+    if pn in w.lam_envs: g.lam_envs[gn] = w.lam_envs[pn] + ""
+    if pn in w.lam_drops: g.lam_drops[gn] = w.lam_drops[pn] + ""
+    if pn in w.lam_nodes: g.lam_nodes[gn] = copy_node(w.lam_nodes[pn])
+    if pn in w.lam_ptys: g.lam_ptys[gn] = copy_strs(w.lam_ptys[pn])
+    if pn in w.lam_rets: g.lam_rets[gn] = w.lam_rets[pn] + ""
+  for k in a[16] - r.ln[0][16]..b[16] - r.ln[0][16]:
+    let sym = r.ks[3][k]
+    g.lam_syms[sym] = nums[w.lam_syms[sym]]
+  for k in a[14] - r.ln[0][14]..b[14] - r.ln[0][14]:
+    let key = r.ks[1][k]
+    if not (key in g.kspecs): g.kspecs[key] = w.kspecs[key] + ""
+  for k in a[15] - r.ln[0][15]..b[15] - r.ln[0][15]:
+    let nm = r.ks[2][k]
+    if not (nm in g.fgen): g.fgen[nm] = w.fgen[nm]
+  for k in a[11] - r.ln[0][11]..b[11] - r.ln[0][11]:
+    let key = r.ks[0][k]
+    if not (key in g.nc_keys):
+      g.nc_keys[key] = g.nc_fns.len
+      g.nc_fns.push(copy(w.nc_fns[w.nc_keys[key]]))
+  for k in a[0]..b[0]: g.sigs.push(w.sigs[k] + "")
+  for k in a[1]..b[1]: g.bodies.push(w.bodies[k] + "")
+  for k in a[2]..b[2]:
+    if not (w.types[k] in g.typeset):
+      g.typeset[w.types[k]] = true
+      g.types.push(w.types[k] + "")
+  for k in a[3]..b[3]:
+    if not (w.cp_types[k] in g.cp_set):
+      g.cp_set[w.cp_types[k]] = true
+      g.cp_types.push(w.cp_types[k] + "")
+  for k in a[4]..b[4]:
+    if not (w.jtypes[k] in g.jset):
+      g.jset[w.jtypes[k]] = true
+      g.jtypes.push(w.jtypes[k] + "")
+  for k in a[5]..b[5]:
+    if not (w.vf_fns[k] in g.vf_set):
+      g.vf_set[w.vf_fns[k]] = true
+      g.vf_fns.push(w.vf_fns[k] + "")
+  for k in a[6]..b[6]:
+    if not (w.rs_want[k] in g.rs_done):
+      g.rs_done[w.rs_want[k]] = true
+      g.rs_want.push(w.rs_want[k] + "")
+  for k in a[7]..b[7]:
+    if not (w.vl_want[k] in g.vl_done):
+      g.vl_done[w.vl_want[k]] = true
+      g.vl_want.push(w.vl_want[k] + "")
+  for k in a[8]..b[8]:
+    if not (w.vr_want[k] in g.vr_done):
+      g.vr_done[w.vr_want[k]] = true
+      g.vr_want.push(w.vr_want[k] + "")
+  for k in a[9]..b[9]:
+    if not has_str(g.spawned, w.spawned[k]): g.spawned.push(w.spawned[k] + "")
+  for k in a[17]..b[17]:
+    if not has_str(g.thunks, w.thunks[k]): g.thunks.push(w.thunks[k] + "")
+  for k in a[18]..b[18]:
+    if not (w.eq_types[k] in g.eq_set):
+      g.eq_set[w.eq_types[k]] = true
+      g.eq_types.push(w.eq_types[k] + "")
+  for k in a[19]..b[19]:
+    if not has_str(g.err_enums, w.err_enums[k]): g.err_enums.push(w.err_enums[k] + "")
+  g.ncold += b[20] - a[20]
+  g.npar += b[21] - a[21]
+  g.nvf += b[22] - a[22]
+  g.split_tabs += b[23] - a[23]
+  # (what it queued: generic instances, and copies of functions)
+  for k in a[10]..b[10]:
+    let nm = w.fn_queue[k] + ""
+    if nm in g.fns: continue
+    let f = w.fns[nm]
+    # (a copy's body is its function's; an instance's is in inst_nodes, at the place this g gives it)
+    var item = f.item
+    if nm in w.kbase and w.kbase[nm] in g.fns: item = g.fns[w.kbase[nm]].item
+    elif item < 0:
+      g.inst_nodes.push(copy_node(w.inst_nodes[-item - 1]))
+      item = -g.inst_nodes.len
+    g.fns[nm] = FnInfo(copy_params(f.params), f.ret + "", f.fails, f.line, item)
+    if nm in w.kbase: g.kbase[nm] = w.kbase[nm] + ""
+    if nm in w.kbind: g.kbind[nm] = copy_strs(w.kbind[nm])
+    if nm in w.nlbind: g.nlbind[nm] = copy_ints(w.nlbind[nm])
+    if nm in w.oc_base: g.oc_base[nm] = w.oc_base[nm] + ""
+    if nm in w.fn_err: g.fn_err[nm] = w.fn_err[nm] + ""
+    # (a copy of a generic instance is generated as one: gen_entry)
+    if nm in w.fn_inst: g.fn_inst[nm] = copy(w.fn_inst[nm])
+    if nm in w.inst_line: g.inst_line[nm] = w.inst_line[nm]
+    g.fn_queue.push(nm)
+
 # One entry of build's queue: a function, a generic instance, or a function's copy.
 fn gen_entry(var g: G, items: [Node], name: Str):
   # (an incremental check: only the edited file's functions, and the generic instances they use)
@@ -3657,6 +4048,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
   g.oc_live = g.oc_mask.len > 0
   # (vu check: the program's own functions checked on the par pool when there are many: pcheck)
   if pcheck_ok(g): qi = pcheck(&g, items)
+  elif pbuild_ok(g): qi = pbuild(&g, items)
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
     qi += 1
@@ -5297,6 +5689,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.pre_check = os.env("VU_PRE_CHECK") == "1"
   g.pc_off = os.env("VU_PCHECK") == "0"
   g.pc_all = os.env("VU_PCHECK") == "all"
+  g.pb_off = os.env("VU_PBUILD") == "0"
+  g.pb_all = os.env("VU_PBUILD") == "all"
   g.pc_parts = int(os.env("VU_PCHECK_PARTS")) else PCHK_PARTS
   if g.pc_parts < 2: g.pc_parts = PCHK_PARTS
   # (VU_OC=0: no copies taking consumed parameters 'own'; VU_FLD_REST=0: a Str field moves only at its

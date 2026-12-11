@@ -16665,3 +16665,91 @@ a failing one 18% slower than in order; 25 and 33 cost the clean check more.
    the loop's run-again path was exercised.
 3. lsp_replay.py (tests/modules seeds 1-2, vlint, golint, the scenarios: 1,098 checks), run_tools.py
    (63), run_selfhost.sh (as before: r22_13_chain_20000 fails on this Mac with or without the change).
+
+## Round 26B: builds generate function bodies on every core too (branch vu-r26b)
+
+A build spends most of its front end in the same queue as a check: on vlint, `build` was 1.22 of the
+front end's 1.52 s, on one thread. Round 15C had called a parallel one impossible ("95 fields of
+shared state"). Measured instead (every collection in `g` compared before and after the queue, over every
+test program): the queue changes about 60 lists and maps and 30 counters, most of them per-function
+scratch. **pbuild** (c5_build.vu) is pcheck for builds, with one difference that makes it exact: the
+parts' additions are merged function by function, in the queue's order.
+
+- **Parts.** As in pcheck: 17 runs of the queue, each generated on a copy of `g` inside an element loop
+  (so the first error is the queue's first). A part notes, after each function, the lengths of the
+  lists and maps the queue grows (`pb_lens`: the C of functions and their signatures, C types, copy
+  and JSON types, tried and lent copies, spawned functions, the queue itself, closures, copies'
+  keys...). The merge walks the queue in order and takes each function's additions from the part that
+  made it, skipping what an earlier function already added, as the queue in order skips it. Generic
+  types and instances are copied as the part made them (made again here, their C types were
+  registered in another order: typedefs moved). What every part may add to and only lookups read
+  (fields read for from_json, per-node decisions the copies made afterwards reuse, each expression's
+  type for the struct-of-arrays pass when it runs, the type cache that keeps a copy's temporaries
+  numbered as in order) is merged whole.
+- **What made a function's C depend on what was generated before it**, changed so it doesn't:
+  closure specializations (`__K`), narrow-list copies (`__N`) and copies with arithmetic unchecked
+  (`__nc`) were numbered program-wide; they're now named by a hash of what they're made for
+  (`copy_tag`). This also keeps an added copy from renaming the others (a split build's parts keep
+  their C). Closures keep their per-function C names and get their numbers again in the merge. Nodes
+  the compiler makes (`synth`, `np_nid`) get a range of ids per part.
+- **The one order-dependent budget**: at most 64 narrow-list copies in a program, first come
+  (`nl_versions`). The functions that may keep a list narrow (`pb_nl`, a var `nl_init` takes) are
+  generated a second time by a part of their own, in the queue's order, which sees the budget as in
+  order and stops when it's spent (vlint: after 6 of 179 such functions); the other parts start with it
+  spent, which is what every later function sees in order. The regular parts still generate them all,
+  for their errors.
+- Limits the queue reaches at one function in order (400 closure copies, 2000 instances) make the
+  build go in order from the start (never on these programs). The parts free what the merge doesn't
+  read on their own threads (36 ms on vlint's merging thread otherwise), and each gets only its own
+  functions' pre_scan facts (copying every function's lets made each copy of `g` 50 ms).
+- `VU_PBUILD=0` builds in order; `VU_PBUILD=all` cuts any program into parts (for tests).
+
+**Measured** (front end: `CC=true vu build --emit-c`, median of 5, alternated; edit rebuild: vlint's
+line 618 toggled, optimized build with the parts cache warm, 4 runs):
+
+| | in order | in parts |
+|---|---|---|
+| vlint front end | 1.438 s | **0.829 s (-42%)** |
+| vtsc front end | 1.106 s | **0.773 s (-30%)** |
+| compiler front end | 0.514 s | **0.380 s (-26%)** |
+| golint front end | 0.618 s | **0.360 s (-42%)** |
+| vlint edit rebuild | 1.73 s | **1.13 s (-35%)** |
+
+It costs CPU and memory: vlint 14.57 -> 16.43 G instructions and 967 -> 1,380 MB resident at peak; the
+compiler 4.61 -> 6.04 G and 357 -> 505 MB (the copies of `g`).
+
+**Tests and attack rounds.** The C built in parts is compared byte for byte with the C built in order.
+1. Every program of tests/targeted, tests/modules, examples, tests/selfhost, tests/memo and tests/net
+   (2,179), optimized and `--debug`, `VU_PBUILD=all` against `0`. Rounds of it found, in order: JSON
+   decoders skipping fields read only in other parts (`fread`), copies (`__O`, `__v`) generated
+   afterwards numbering their temporaries differently (a probe missed the type cache the original
+   had filled), function values' thunks, `==`/`copy` types, error enums, fork-join and region tables,
+   a closure copy of a generic instance re-made as the instance (a panic), typedefs in another order
+   (instances made again), the struct-of-arrays pass missing expression types, the JSON runtime's
+   `"~any"` mark, and an unchecked copy's tried form wanted only by a later function (`need`). 145
+   programs differed at first; then none.
+2. vlint, vtsc, the compiler and golint at the default threshold: the same C.
+3. Random errors (0-3 bad lines in random functions) in vlint, built in parts and in order, plain and
+   `--debug` (40 trials): the same first error and the same C.
+4. Programs from tests/pbuild_gen.py (500 functions mixing narrow lists past the budget, closures,
+   generics, tuples, `==`, `copy`, JSON, enums; 6 seeds): the same C and output.
+5. run_split.sh's split `--debug` build of golint failed to compile: `vu_str_is` undeclared. Only
+   golint's `--debug` build reaches `s.normalize()` in a part other than the last, and the merge didn't
+   carry `uses_norm` (the normalization runtime) from it. Merged now, with the program-wide counts of
+   functions made from blocks (cold paths, par bodies, function values, split tables) added per
+   function. Every flag the queue sets to true was then checked against the merge.
+6. tests/run_pbuild.py (in run_split.sh, so in the gate and CI's split jobs): vlint, vtsc, the
+   compiler and golint, optimized and `--debug`, at the default; every targeted test, module program
+   and example in parts against in order; and 4 generated programs at the default. 2,017 checks, 13 s.
+7. The 2,179-program comparison again, after 5: none differ.
+8. The gate passed run_split.sh with 37 checks instead of about 2,000: the gate runs a suite it doesn't
+   shard with `SHARD=` (empty), run_pbuild.py crashed on it, and run_split.sh took the "10" in the
+   traceback's "base 10" for its count. Now an empty SHARD is the whole suite, a last line that isn't
+   the count is a failure, and every shard of CI's split jobs runs its share (shards 2 and 3 used to
+   exit before the check). run_split.sh again as the gate runs it (`SHARD=`): 2,044 passed, 0 failed.
+
+**Gate** (macOS): the same results as the last gate (gate 54) in every suite but two. run_split.sh is item
+8 above. run_profile.sh failed one check (CPU time in `burn()`: 12 samples). It fails 1 to 3 of its 12 on
+this Mac with the compiler from before this round too (3 runs each), so the sampling is the cause,
+not this change. The rest are the Linux-only checks gate 54 also failed (no `/proc`, no static
+linking, servers on Linux sockets).

@@ -4,7 +4,8 @@
 # example, built split into 2 to 40 parts (VU_SPLIT=always) and as one C file (VU_SPLIT=off), must
 # print the same, exit the same way and say the same on stderr. Then: no part holds its own copy of
 # the runtime's state (writable data that isn't in part 0), a rebuild after an edit compiles only
-# the part that changed, and the parts folder stays bounded.
+# the part that changed, and the parts folder stays bounded. And build's queue in parts gives the C
+# it gives in order (run_pbuild.py).
 cd "$(dirname "$0")"
 VU=${VU:-"$PWD/../vu"}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -66,6 +67,16 @@ if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
   [ -z "$bad" ] && [ "$n" -ge $((40 / sn)) ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 fi
 
+# build's queue in parts (pbuild): the C the same as in order, for every program (run_pbuild.py)
+pb=$(SHARD=$shard python3 run_pbuild.py 2>&1)   # (its share of the programs, in every shard)
+echo "$pb" | grep '^FAIL'
+# (a last line that isn't the count, as from a crash, is a failure)
+if last=$(echo "$pb" | tail -1 | grep -E '^[0-9]+ passed, [0-9]+ failed$'); then
+  set -- $(echo "$last" | grep -oE '[0-9]+' | tr '\n' ' ')
+  pass=$((pass + $1)); fail=$((fail + $2))
+else
+  fail=$((fail + 1)); echo "FAIL  run_pbuild.py didn't finish: $(echo "$pb" | tail -3 | tr '\n' ' ')"
+fi
 if [ "$si" -gt 1 ]; then echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit; fi
 
 # programs that call C (extern blocks), in parts of 40 lines: the glue is in part 0 only, with the
