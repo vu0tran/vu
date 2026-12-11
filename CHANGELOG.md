@@ -17136,6 +17136,12 @@ Attack rounds on the goimports and typecheck parts (mine):
    load errors from strict go list printed raw; the dependency/test-variant forms; a symbolic link
    in the working directory (go's $PWD) making paths `../../..`. Fixed.
 5. The x/tools copy (fmt -d, --fix): one map-order tie, nothing else.
+6. Local prefixes with gci after goimports, dot and renamed imports, an import line gci's own
+   output can't parse (`"fmt" /* c */ ; "os"`): golangci-lint fails the run with gci's error
+   (exit 3, no fixes applied); vgolint dropped the error. Fixed (`gci_issues` returns it as a run
+   error).
+7. The same cases (map-order ties only) and the three corpora again (`fmt -d`, 7,748 diff lines,
+   identical): nothing found.
 
 Not checked or not done: GOPATH mode and vendored modules beyond a few cases; x/tools' module index
 (golangci-lint 2.14.0 didn't create one in these runs); `//line` directives in typecheck issues

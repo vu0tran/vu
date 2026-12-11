@@ -186,7 +186,8 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
     for f in 0..p.gen.len: p.gen[f] = false
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
   if cfg.is_enabled(c, "gofumpt"): gofumpt_issues(c, p, &issues)
-  if cfg.is_enabled(c, "gci"): gci_issues(c, metafmt.gci_opts(c), p, &issues)
+  var gerr = ""
+  if cfg.is_enabled(c, "gci"): gerr = gci_issues(c, metafmt.gci_opts(c), p, &issues)
   if cfg.is_enabled(c, "golines"): golines_issues(c, p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
   # (revive's rules read go/parser's object resolution, which ineffassign computes when it runs)
@@ -199,7 +200,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   var roots: [Int] = []
   for r in p.roots: roots.push(r)
   let pi = tc.add_target_ast(&g, fs, path, sp.dir, &p.t, roots)
-  var rerr = ""
+  var rerr = gerr + ""
   if cfg.is_enabled(c, "goimports"): goimports_issues(c, &g, fs, os, &ienv, pi, p, &issues, false, &rerr)
   if cfg.is_enabled(c, "swaggo"): goimports_issues(c, &g, fs, os, &ienv, pi, p, &issues, true, &rerr)
   # (an analyzer's error fails golangci-lint's whole run: report's RUN_ERR)
@@ -567,13 +568,18 @@ fn golines_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
     if imports_c(p.t, p.roots[fi]): cgo_issues(c, p.t, p.roots[fi], p.paths[fi], n0, &issues)
 
 # gci's issues
-fn gci_issues(c: cfg.Cfg, o: gci.Opts, p: pkg.Pkg, var issues: [pkg.Issue]):
+fn gci_issues(c: cfg.Cfg, o: gci.Opts, p: pkg.Pkg, var issues: [pkg.Issue]) -> Str:
+  var rerr = ""
   for fi in 0..p.paths.len:
     if c.gen_mode == "strict" and p.strict_gen[fi]: continue
     if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
     let n0 = issues.len
-    let _ = gci.file_issues(p.srcs[fi], fi, p.paths[fi], o, &issues)
+    let e = gci.file_issues(p.srcs[fi], fi, p.paths[fi], o, &issues)
+    # (gci's own output not parsing, as `"a" /* c */ ; "b"` in an import block makes it: the
+    # analyzer's error, which fails golangci-lint's run)
+    if e.len > 0 and rerr.len == 0: rerr = "gci: error while running gci: " + e
     if imports_c(p.t, p.roots[fi]): cgo_issues(c, p.t, p.roots[fi], p.paths[fi], n0, &issues)
+  return rerr
 
 # Whether a file imports "C" (with cgo on, golangci-lint's formatters see cgo's output for it)
 fn imports_c(t: ast.Ast, root: Int) -> Bool:
