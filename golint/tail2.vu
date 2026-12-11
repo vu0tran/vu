@@ -9,10 +9,11 @@ import cfg
 import doc
 import vet
 import t2_nonamed
+import t2_testify
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns"]
+  return ["nonamedreturns", "testifylint"]
 
 fn wanted(c: cfg.Cfg) -> Bool:
   for n in names():
@@ -21,3 +22,12 @@ fn wanted(c: cfg.Cfg) -> Bool:
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: vet.Walk, var issues: [pkg.Issue]):
   if cfg.is_enabled(c, "nonamedreturns"): t2_nonamed.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "testifylint"): t2_testify.run(&g, fs, pi, p, c, w, &issues)
+
+# The error running the tail2 linters gives with these settings (golangci-lint stops: "Can't run
+# linter goanalysis_metalinter"), "" for none.
+fn run_err(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "testifylint"):
+    let e = t2_testify.run_err(c)
+    if e != "": return e
+  return ""

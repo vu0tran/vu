@@ -7,6 +7,8 @@ import cfg
 import doc
 import scan
 import vet
+import format
+import gofmt
 
 # ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
 
@@ -257,3 +259,28 @@ fn write_fields(t: ast.Ast, l: Int, sep: Str, iface: Bool, var b: [Str]):
       continue
     if named: b.push(" ")
     write_expr(t, ty, &b)
+
+# The node printed as go/printer prints it alone (gc_core.node_str with the file's source): on one
+# line when it's on one line in the source; else the snippet as gofmt formats it.
+fn node_str(src: Str, g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  var multi = false
+  for i in t.pos[n]..t.end[n]:
+    if src[i] == '\n':
+      multi = true
+      break
+  if not multi:
+    var lit = false
+    for x in sub(g, pi, n):
+      if t.k[x] == ast.N_FUNCLIT:
+        lit = true
+        break
+    if not lit: return format.expr(t, n)
+  let snip = src[t.pos[n]..t.end[n]]
+  var err = ""
+  let pre = "package p\n\nvar _ = "
+  let out = gofmt.format(pre + snip + "\n", false, [], &err)
+  if err.len > 0 or not out.startswith(pre): return format.expr(t, n)
+  var s = out[pre.len..out.len]
+  while s.endswith("\n"): s = s[0..s.len - 1]
+  return s

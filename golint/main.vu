@@ -1613,6 +1613,12 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
       exit(3)
     gskip = gocritic.skipped(c)
+  let t2err = tail2.run_err(c)
+  if t2err != "":
+    let qe = t2err.replace("\\", "\\\\").replace("\"", "\\\"")
+    eprint("level=warning msg=\"[runner] Can't run linter goanalysis_metalinter: " + qe + "\"")
+    eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + qe + "\"")
+    exit(3)
   if strict and skipped.len + vskip.len + rskip.len + gskip.len > 0:
     var all: [Str] = []
     for n in skipped: all.push(n + "")
