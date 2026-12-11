@@ -1596,6 +1596,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if (fix or strict) and os.env("VGOLINT_GOLANGCI_LINT") != "":
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   deprecated_warnings(c)
+  tail_b.prepare(os, &c)
   for e in tail_b.config_errors(c): eprint("level=error msg=\"[linters_context] " + e.replace("\"", "\\\"") + "\"")
   var skipped: [Str] = []
   for n in c.enabled:

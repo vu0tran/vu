@@ -19,10 +19,11 @@ import sc_g3
 import sc_g4
 import doccmt
 import godoclint_data
+import time
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -40,6 +41,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "fatcontext"): fatcontext(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "gochecksumtype"): gochecksumtype(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "godoclint"): godoclint(g, fs, &l, p, c)
+  if cfg.is_enabled(c, "goheader"): goheader(g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -2155,3 +2157,282 @@ fn gdl_stdlib(g: tc.Prog, var l: L, p: pkg.Pkg, docs: [GdlDoc], ds: [Int]):
       var cnt = ""
       if found[k] > 1: cnt = " ({found[k]} instances)"
       l.out.push(pkg.Issue(d.fi, d.pos, "godoclint", "text " + go_quote(k) + " should be replaced with " + go_quote("[" + k + "]") + " to link to stdlib " + title + cnt, l.out.len, -1, "", false, ""))
+
+# What the linters need from the outside world, read once before the run (main): the time (goheader's
+# {{year}}), kept in the config tree
+fn prepare(os: Os, var c: cfg.Cfg):
+  doc.set_path(&c.d, "x-vgolint.now", "{int(os.time())}")
+
+# ---- goheader (denis-tingaikin/go-header v0.5.0)
+
+# A value: regexp or const, its raw text and its value once calculated ("" none)
+type GhVal:
+  is_rx: Bool
+  raw: Str
+  val: Str
+
+fn gh_get(v: GhVal) -> Str:
+  return v.val if v.val != "" else v.raw
+
+# calculateValue: {{name}} replaced by the values' values (err set on an error)
+fn gh_calc(vals: {Str: GhVal}, name: Str, var err: Str, depth: Int) -> Str:
+  var r = vals[name].raw + ""
+  var out = ""
+  while true:
+    let si = r.find("{{{{")
+    if si < 0: break
+    out += r[0..si]
+    let ei = r.find("}}}}")
+    if ei < 0:
+      err = "missed value ending"
+      return ""
+    let sub = r[si + 2..ei].strip().lower()
+    if not (sub in vals):
+      err = "unknown value name " + sub
+      return ""
+    if depth > 50:
+      err = "recursion"
+      return ""
+    let v = gh_calc(vals, sub, &err, depth + 1)
+    if err != "": return ""
+    out += v if v != "" else vals[sub].raw
+    r = r[ei + 2..r.len]
+  return out + r
+
+# A reader of text (goheader.Reader): byte position, location and offset
+type GhR:
+  s: Str
+  pos: Int
+  line: Int
+  col: Int
+  oline: Int
+  ocol: Int
+
+fn ghr_next(var r: GhR):
+  if r.pos >= r.s.len: return
+  if r.s[r.pos] == '\n':
+    r.line += 1
+    r.col = 0
+  else: r.col += 1
+  r.pos += 1
+
+fn ghr_set(var r: GhR, pos: Int):
+  r.pos = pos
+  var x = 0
+  var y = 0
+  let m = pos if pos < r.s.len else r.s.len
+  for i in 0..m:
+    if r.s[i] == '\n':
+      y += 1
+      x = 0
+    else: x += 1
+  r.line = y
+  r.col = x
+
+fn ghr_line_rest(var r: GhR) -> Str:
+  let st = r.pos
+  while r.pos < r.s.len and r.s[r.pos] != '\n': ghr_next(&r)
+  return r.s[st..r.pos]
+
+fn gh_field(var t: GhR) -> Str:
+  ghr_next(&t)
+  ghr_next(&t)
+  let st = t.pos
+  while t.pos < t.s.len and t.s[t.pos] != '}': ghr_next(&t)
+  let name = t.s[st..t.pos].strip().lower()
+  ghr_next(&t)
+  ghr_next(&t)
+  return name
+
+# Analyze: the issue's message and location ([line, position], or [] for none) and fix lines
+fn gh_analyze(tmpl: Str, vals: {Str: GhVal}, header0: Str, slashes: Bool, var line: Int, var col: Int, var has_loc: Bool) -> Str:
+  let header = header0.strip()
+  has_loc = false
+  if header == "": return "Missed header for check"
+  var s = GhR(header, 0, 0, 0, 0, 4 if slashes else 1)
+  var t = GhR(tmpl, 0, 0, 0, 0, 0)
+  while s.pos < s.s.len and t.pos < t.s.len:
+    let tc0 = t.s[t.pos]
+    if tc0 == '{':
+      let name = gh_field(&t)
+      if not (name in vals): return "Template has unknown value: " + name
+      let v = vals[name]
+      line = s.line + s.oline
+      col = s.col + s.ocol
+      has_loc = true
+      if v.is_rx:
+        let x = rx.compile(gh_get(v))
+        let rest = s.s[s.pos..s.s.len]
+        var endp = -1
+        if r = x.r:
+          if m = re.search(r, rest): endp = m.end
+        if endp < 0: return "Pattern " + gh_get(v) + " doesn't match."
+        ghr_set(&s, s.pos + endp)
+      else:
+        let p0 = s.pos
+        let want = gh_get(v)
+        for code in want.codes():
+          let have = int(s.s[s.pos]) if s.pos < s.s.len else 0
+          if code != have:
+            ghr_set(&s, p0)
+            return "Expected:" + want + ", Actual: " + ghr_line_rest(&s)
+          ghr_next(&s)
+      has_loc = false
+      continue
+    if s.s[s.pos] != tc0:
+      line = s.line + s.oline
+      col = s.col + s.ocol
+      has_loc = true
+      let actual = ghr_line_rest(&s)
+      let expected = ghr_line_rest(&t)
+      return "Actual: " + actual + "\nExpected:" + expected
+    ghr_next(&s)
+    ghr_next(&t)
+  if s.pos < s.s.len:
+    line = s.line + s.oline
+    col = s.col + s.ocol
+    has_loc = true
+    return "Unexpected string: " + s.s[s.pos..s.s.len]
+  if t.pos < t.s.len:
+    line = s.line + s.oline
+    col = s.col + s.ocol
+    has_loc = true
+    return "Missed string: " + t.s[t.pos..t.s.len]
+  return ""
+
+# generateFix: [ok, then the expected lines, a separator "\u0000", the actual lines]
+fn gh_fix(tmpl: Str, vals: {Str: GhVal}, header: Str, first: Int, comments: [Str], var expected: [Str], var actual: [Str]) -> Bool:
+  var expect = ""
+  var t = GhR(tmpl, 0, 0, 0, 0, 0)
+  while t.pos < t.s.len:
+    if t.s[t.pos] == '{':
+      let name = gh_field(&t)
+      if not (name in vals): return false
+      var err = ""
+      let v = gh_calc(vals, name, &err, 0)
+      if err != "": return false
+      expect += v if v != "" else vals[name].raw
+      continue
+    expect += t.s[t.pos..t.pos + 1]
+    ghr_next(&t)
+  expected = expect.split("\n")
+  actual = []
+  if first < 0 or not comments[0].startswith("/*"):
+    for i in 0..expected.len: expected[i] = "// " + expected[i]
+    if first >= 0:
+      for x in comments: actual.push(x + "")
+    return true
+  var act = comments[0] + ""
+  let hn = header.find("\n")
+  let first_line = header if hn < 0 else header[0..hn]
+  var start = act.find(first_line)
+  if start < 0: return false
+  let nl = act[0..start].rfind("\n")
+  var n = 0
+  if nl >= 0:
+    actual = act[0..nl].split("\n")
+    var ex2: [Str] = []
+    for x in actual: ex2.push(x + "")
+    for x in expected: ex2.push(x + "")
+    expected = ex2
+    n = actual.len
+    act = act[nl + 1..act.len]
+    start -= nl + 1
+  let prefix = act[0..start]
+  if nl < 0: expected[0] = prefix + expected[0]
+  else:
+    for i in n..expected.len: expected[i] = prefix + expected[i]
+  let hl = header.rfind("\n")
+  let last = header if hl < 0 else header[hl + 1..header.len]
+  let endp = act.find(last)
+  if endp < 0: return false
+  let trailing = act[endp + last.len..act.len]
+  let ti = trailing.find("\n")
+  if ti < 0: expected[expected.len - 1] = expected[expected.len - 1] + trailing
+  else:
+    expected[expected.len - 1] = expected[expected.len - 1] + trailing[0..ti]
+    for x in trailing[ti + 1..trailing.len].split("\n"): expected.push(x + "")
+  for x in act.split("\n"): actual.push(x + "")
+  return true
+
+fn goheader(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  var tmpl = tail_core.sstr(c, "goheader", "template", "")
+  if tmpl == "":
+    let tp = tail_core.sstr(c, "goheader", "template-path", "")
+    if tp == "": return
+    let path = tp.replace("${{base-path}}", c.base).replace("${{config-path}}", c.cfg_dir)
+    let tsrc = fs.read(cfg.abs_path(c.cwd, path)) else return
+    tmpl = tsrc.strip()
+  let now = doc.int_of(c.d, doc.at(c.d, c.d.root, "x-vgolint.now"), 0)
+  let year = time.iso(float(now))[0..4]
+  var vals: {Str: GhVal} = {}
+  vals["year-range"] = GhVal(true, "((20\\d\\d\\-{{{{YEAR}}}})|({{{{YEAR}}}}))", "")
+  vals["year"] = GhVal(false, year, "")
+  let sn = tail_core.sset(c, "goheader", "values")
+  if sn >= 0 and c.d.kind[sn] == doc.K_MAP:
+    for i in 0..c.d.keys[sn].len:
+      let kind = c.d.keys[sn][i]
+      let m = c.d.kids[sn][i]
+      if kind != "const" and kind != "regexp": return
+      if c.d.kind[m] != doc.K_MAP: continue
+      for j in 0..c.d.keys[m].len: vals[c.d.keys[m][j].lower()] = GhVal(kind == "regexp", doc.str_of(c.d, c.d.kids[m][j], ""), "")
+  # (mod-year: the year of the file's last commit upstream; here the current year)
+  vals["mod-year"] = GhVal(false, year, "")
+  vals["mod-year-range"] = GhVal(true, "((20\\d\\d\\-{{{{YEAR}}}})|({{{{YEAR}}}}))", "")
+  var cerr = ""
+  var names: [Str] = []
+  for k, _ in vals: names.push(k + "")
+  for k in names:
+    var err = ""
+    let v = gh_calc(vals, k, &err, 0)
+    if err != "" and cerr == "": cerr = err
+    vals[k].val = v
+  let t = g.pk[l.pi].t
+  for fi in 0..g.pk[l.pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let root = g.pk[l.pi].roots[fi]
+    let pkgpos = t.pos[root]
+    let cm = p.comments[fi]
+    let groups = cgroups(p, fi)
+    var header = ""
+    var first = -1
+    var comments: [Str] = []
+    var slashes = false
+    if cm.len > 0 and cm[0] < pkgpos:
+      first = 0
+      let k1 = groups[1]
+      for k in 0..k1: comments.push(p.srcs[fi][cm[3 * k]..cm[3 * k + 1]])
+      if comments[0].startswith("/*"): header = group_text(p, fi, 0, 1)
+      else:
+        header = group_text(p, fi, 0, k1)
+        slashes = true
+    var line = 0
+    var col = 0
+    var has_loc = false
+    var msg = cerr
+    if msg == "": msg = gh_analyze(tmpl, vals, header, slashes, &line, &col, &has_loc)
+    if msg == "": continue
+    if not has_loc:
+      line = 0
+      col = 0
+    let lines = p.lines[fi]
+    var offset = 0
+    var cline = 1
+    if first >= 0:
+      if not comments[0].startswith("/*"): offset = 1
+      cline = pkg.line_of(lines, cm[0])
+    if col - offset < 0: continue
+    if line >= lines.len: continue
+    let pos = lines[line] + col - offset
+    var fix = ""
+    var expected: [Str] = []
+    var actual: [Str] = []
+    if gh_fix(tmpl, vals, header.strip(), first, comments, &expected, &actual):
+      var cur = actual.len
+      for x in actual: cur += x.len
+      let st = lines[cline - 1]
+      let en = st + cur
+      var text = "\n".join(expected) + "\n"
+      if en == pkgpos: text += "\n"
+      fix = fix_json("", [st], [en], [text])
+    l.out.push(pkg.Issue(fi, pos, "goheader", msg, l.out.len, -1, "", false, fix))
