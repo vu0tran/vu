@@ -1,0 +1,197 @@
+# The React Compiler's reactive function (oxc_react_compiler 1.90.0, react_compiler_hir/reactive.rs)
+# and helpers for its visitors (react_compiler_reactive_scopes/visitors.rs). The tree is kept in
+# tables, each node referred to by index: a block is a list of statement ids (RF.blocks), a
+# statement (RStmt) an instruction, a terminal, a scope or a pruned scope; instructions, values and
+# terminals live in their own lists. A pass that replaces a statement edits the block's id list;
+# nodes nothing refers to any more are left in the tables. Names follow the Rust source.
+
+import rc_hir
+import rc_env
+import rc_ops
+from rc_hir import Sp, Place, InstrValue, Param
+from rc_env import Env
+
+# ReactiveInstruction (lvalue None: has_lvalue false)
+type RInstr:
+  id: Int
+  has_lvalue: Bool
+  lvalue: Place
+  value: Int          # an RVal
+  sp: Sp
+
+# ReactiveValue: an instruction's value, or a value block's expression (operands are RVal ids,
+# a sequence's instructions RInstr ids)
+type RVal:
+  VInstr(v: InstrValue)
+  VLogical(op: Int, left: Int, right: Int)
+  VCond(test: Int, cons: Int, alt: Int)
+  VSeq(instrs: [Int], id: Int, value: Int)
+  VOpt(value: Int, optional: Bool)
+
+# ReactiveTerminalTargetKind
+const TK_IMPLICIT = 0
+const TK_LABELED = 1
+const TK_UNLABELED = 2
+
+# ReactiveSwitchCase (test None: has_test false; block None: block -1)
+type RCase:
+  has_test: Bool
+  test: Place
+  block: Int
+  sp: Sp
+
+# ReactiveTerminal (blocks are RF.blocks ids, values RVal ids; For's update -1 when none, If's
+# alternate -1 when none, Try's binding has_binding false when none)
+type RTerm:
+  TBreak(target: Int, id: Int, kind: Int)
+  TContinue(target: Int, id: Int, kind: Int)
+  TReturn(value: Place, id: Int)
+  TThrow(value: Place, id: Int)
+  TSwitch(test: Place, cases: [RCase], id: Int)
+  TDoWhile(loop_block: Int, loop_sp: Sp, test: Int, id: Int)
+  TWhile(test: Int, loop_block: Int, loop_sp: Sp, id: Int)
+  TFor(init: Int, test: Int, update: Int, loop_block: Int, loop_sp: Sp, id: Int)
+  TForOf(init: Int, test: Int, loop_block: Int, loop_sp: Sp, left_sp: Sp, id: Int, sp: Sp)
+  TForIn(init: Int, loop_block: Int, loop_sp: Sp, left_sp: Sp, id: Int, sp: Sp)
+  TIf(test: Place, cons: Int, cons_sp: Sp, alt: Int, alt_sp: Sp, id: Int)
+  TLabel(block: Int, block_sp: Sp, id: Int)
+  TTry(block: Int, block_sp: Sp, has_binding: Bool, binding: Place, handler: Int, handler_sp: Sp, id: Int)
+
+# ReactiveStatement
+const ST_INSTR = 0
+const ST_TERM = 1
+const ST_SCOPE = 2
+const ST_PRUNED = 3
+
+# kind ST_INSTR: x an RInstr. ST_TERM: x an RTerm, with its label (ReactiveLabel: has_label, label,
+# implicit) and span. ST_SCOPE / ST_PRUNED: scope and block (the scope's instructions).
+type RStmt:
+  kind: Int
+  x: Int = -1
+  scope: Int = -1
+  block: Int = -1
+  has_label: Bool = false
+  label: Int = -1
+  implicit: Bool = false
+  sp: Sp = Sp(-1, -1)
+
+type RF:
+  instrs: [RInstr] = []
+  vals: [RVal] = []
+  terms: [RTerm] = []
+  stmts: [RStmt] = []
+  blocks: [[Int]] = []
+  body: Int = -1
+  params: [Param] = []
+  fn_type: Int = 2
+  sp: Sp = Sp(-1, -1)
+  self_id: Int = -1      # the function's self binding (-1 none)
+
+# ---- building
+
+fn new_block(var rf: RF) -> Int:
+  let b = rf.blocks.len
+  rf.blocks.push([])
+  return b
+
+fn add_val(var rf: RF, own v: RVal) -> Int:
+  let i = rf.vals.len
+  rf.vals.push(v)
+  return i
+
+fn add_instr(var rf: RF, own ins: RInstr) -> Int:
+  let i = rf.instrs.len
+  rf.instrs.push(ins)
+  return i
+
+fn add_term(var rf: RF, own t: RTerm) -> Int:
+  let i = rf.terms.len
+  rf.terms.push(t)
+  return i
+
+fn add_stmt(var rf: RF, own s: RStmt) -> Int:
+  let i = rf.stmts.len
+  rf.stmts.push(s)
+  return i
+
+# a statement for an instruction (its id)
+fn instr_stmt(var rf: RF, ins: Int) -> Int:
+  return add_stmt(&rf, RStmt(kind: ST_INSTR, x: ins))
+
+fn scope_stmt(var rf: RF, scope: Int, block: Int, pruned: Bool) -> Int:
+  var k = ST_SCOPE
+  if pruned: k = ST_PRUNED
+  return add_stmt(&rf, RStmt(kind: k, scope: scope, block: block))
+
+fn copy_ints(xs: [Int]) -> [Int]:
+  var r = xs[0..xs.len]
+  return r
+
+# the statements of a block (a copy, so a pass can change rf while it walks them)
+fn block_stmts(rf: RF, b: Int) -> [Int]:
+  return copy_ints(rf.blocks[b])
+
+# ---- terminals
+
+fn term_id(t: RTerm) -> Int:
+  match t:
+    TBreak(_, id, _): return id
+    TContinue(_, id, _): return id
+    TReturn(_, id): return id
+    TThrow(_, id): return id
+    TSwitch(_, _, id): return id
+    TDoWhile(_, _, _, id): return id
+    TWhile(_, _, _, id): return id
+    TFor(_, _, _, _, _, id): return id
+    TForOf(_, _, _, _, _, id, _): return id
+    TForIn(_, _, _, _, id, _): return id
+    TIf(_, _, _, _, _, id): return id
+    TLabel(_, _, id): return id
+    TTry(_, _, _, _, _, _, id): return id
+
+# the blocks a terminal holds, in the order the visitor (ReactiveFunctionVisitor) visits them
+fn term_blocks(t: RTerm) -> [Int]:
+  var out: [Int] = []
+  match t:
+    TSwitch(_, cases, _):
+      for c in cases:
+        if c.block >= 0: out.push(c.block)
+    TDoWhile(lb, _, _, _): out.push(lb)
+    TWhile(_, lb, _, _): out.push(lb)
+    TFor(_, _, _, lb, _, _): out.push(lb)
+    TForOf(_, _, lb, _, _, _, _): out.push(lb)
+    TForIn(_, lb, _, _, _, _): out.push(lb)
+    TIf(_, c, _, a, _, _):
+      out.push(c)
+      if a >= 0: out.push(a)
+    TLabel(b, _, _): out.push(b)
+    TTry(b, _, _, _, h, _, _):
+      out.push(b)
+      out.push(h)
+    _: return out
+  return out
+
+# ---- values
+
+# each_instruction_value_operand of a VInstr (none for the other kinds)
+fn val_operands(rf: RF, v: Int, e: Env) -> [Place]:
+  match rf.vals[v]:
+    VInstr(iv): return rc_ops.value_operands(iv, e)
+    _: return []
+  return []
+
+# each_instruction_value_lvalue of a VInstr
+fn val_lvalues(rf: RF, v: Int) -> [Place]:
+  match rf.vals[v]:
+    VInstr(iv): return rc_ops.value_lvalues(iv)
+    _: return []
+  return []
+
+fn is_instr_val(rf: RF, v: Int) -> Bool:
+  match rf.vals[v]:
+    VInstr(_): return true
+    _: return false
+  return false
+
+fn nop():
+  return

@@ -1,0 +1,886 @@
+# The React Compiler's HIR passes between InferReactiveScopeVariables and
+# PropagateScopeDependenciesHIR (oxc_react_compiler 1.90.0): outline_functions
+# (react_compiler_optimization), align_method_call_scopes, align_object_method_scopes,
+# prune_unused_labels_hir, align_reactive_scopes_to_block_scopes_hir,
+# merge_overlapping_reactive_scopes_hir, build_reactive_scope_terminals_hir with
+# assert_valid_block_nesting (react_compiler_hir), flatten_reactive_loops_hir and
+# flatten_scopes_with_hooks_or_use_hir (react_compiler_inference). They align each reactive scope's
+# range to the blocks and wrap its instructions in Scope terminals. Names follow the Rust source.
+
+import rc_hir
+import rc_env
+import rc_diags
+import rc_ops
+import rc_visit
+import rc_cfg
+import rc_build
+import rc_rsv
+import rc_shapes
+from rc_hir import HirFunction, InstrValue, Terminal, BasicBlock, MutableRange, Sp, Phi
+from rc_env import Env
+
+fn copy_ints(xs: [Int]) -> [Int]:
+  var r = xs[0..xs.len]
+  return r
+
+fn imin(a: Int, b: Int) -> Int:
+  if a < b: return a
+  return b
+
+fn imax(a: Int, b: Int) -> Int:
+  if a > b: return a
+  return b
+
+fn block_first_id(f: HirFunction, bid: Int) -> Int:
+  if f.body.blocks[bid].instructions.len > 0: return f.instructions[f.body.blocks[bid].instructions[0]].id
+  return rc_visit.term_id(f.body.blocks[bid].terminal)
+
+fn ds_find_opt(var d: rc_rsv.DSet, x: Int) -> Int:
+  if not (x in d.parent): return -1
+  return rc_rsv.ds_find(&d, x)
+
+# ---- outline_functions (enable_function_outlining is on by default; no fbt operands: see rc_prog)
+
+fn outline_functions(var f: HirFunction, var e: Env, fbt: {Int: Bool}):
+  var recurse: [Int] = []
+  var outline: [Bool] = []
+  var at: [Int] = []
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let lid = f.instructions[iid].lvalue.identifier
+      match f.instructions[iid].value:
+        rc_hir.FunctionExpression(_, _, _, fid, _, _):
+          recurse.push(fid)
+          at.push(iid)
+          outline.push(e.functions[fid].context.len == 0 and not e.functions[fid].has_id and not (lid in fbt))
+        rc_hir.ObjectMethod(_, fid):
+          recurse.push(fid)
+          at.push(iid)
+          outline.push(false)
+        _: nop()
+  for k in 0..recurse.len:
+    let fid = recurse[k]
+    var inner = rc_cfg.placeholder_function()
+    swap(&inner, &e.functions[fid])
+    outline_functions(&inner, &e, fbt)
+    swap(&inner, &e.functions[fid])
+    if outline[k]:
+      # (the outlined function itself only matters to codegen)
+      let name = generate_unique_name(&e)
+      e.functions[fid].id = name + ""
+      e.functions[fid].has_id = true
+      let sp = rc_ops.value_sp(f.instructions[at[k]].value)
+      f.instructions[at[k]].value = rc_hir.LoadGlobal(rc_hir.NonLocal(rc_hir.NL_GLOBAL, name, "", ""), sp)
+
+# (generate_globally_unique_identifier_name: the name only reaches codegen)
+fn generate_unique_name(var e: Env) -> Str:
+  e.outlined += 1
+  if e.outlined == 1: return "_temp"
+  return "_temp{e.outlined}"
+
+# ---- align_method_call_scopes
+
+fn merge_ranges(var e: Env, var ds: rc_rsv.DSet) -> {Int: Int}:
+  # range_updates (root -> (start, end)) and original_range_ids, from the disjoint set's groups
+  var ustart: {Int: Int} = {}
+  var uend: {Int: Int} = {}
+  var roots: [Int] = []
+  let keys = copy_ints(ds.keys)
+  for sid in keys:
+    let root = rc_rsv.ds_find(&ds, sid)
+    if sid == root: continue
+    if not (root in ustart):
+      ustart[root] = e.scopes[root].range.start
+      uend[root] = e.scopes[root].range.end
+      roots.push(root)
+    ustart[root] = imin(ustart[root], e.scopes[sid].range.start)
+    uend[root] = imax(uend[root], e.scopes[sid].range.end)
+  var orig: {Int: Int} = {}
+  for r in roots: orig[r] = e.scopes[r].range.id
+  for r in roots:
+    e.scopes[r].range.start = ustart[r]
+    e.scopes[r].range.end = uend[r]
+  for i in 0..e.identifiers.len:
+    let sid = e.identifiers[i].scope
+    if sid >= 0 and sid in orig and e.identifiers[i].mutable_range.id == orig[sid]:
+      e.identifiers[i].mutable_range.start = e.scopes[sid].range.start
+      e.identifiers[i].mutable_range.end = e.scopes[sid].range.end
+  return orig
+
+fn align_method_call_scopes(var f: HirFunction, var e: Env):
+  var mapping: {Int: Int} = {}
+  var merged = rc_rsv.DSet()
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let lid = f.instructions[iid].lvalue.identifier
+      var fid = -1
+      match f.instructions[iid].value:
+        rc_hir.MethodCall(_, prop, _, _):
+          let ls = e.identifiers[lid].scope
+          let ps = e.identifiers[prop.identifier].scope
+          if ls >= 0 and ps >= 0: rc_rsv.ds_union(&merged, [ls, ps])
+          elif ls >= 0: mapping[prop.identifier] = ls
+          elif ps >= 0: mapping[prop.identifier] = -1
+        rc_hir.FunctionExpression(_, _, _, x, _, _): fid = x
+        rc_hir.ObjectMethod(_, x): fid = x
+        _: nop()
+      if fid >= 0:
+        var inner = rc_cfg.placeholder_function()
+        swap(&inner, &e.functions[fid])
+        align_method_call_scopes(&inner, &e)
+        swap(&inner, &e.functions[fid])
+  merge_ranges(&e, &merged)
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let lid = f.instructions[iid].lvalue.identifier
+      if lid in mapping: e.identifiers[lid].scope = mapping[lid]
+      else:
+        let cur = e.identifiers[lid].scope
+        if cur >= 0:
+          let m = ds_find_opt(&merged, cur)
+          if m >= 0: e.identifiers[lid].scope = m
+
+# ---- align_object_method_scopes
+
+fn find_scopes_to_merge(f: HirFunction, e: Env) -> rc_rsv.DSet:
+  var decls: {Int: Bool} = {}
+  var merged = rc_rsv.DSet()
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let lid = f.instructions[iid].lvalue.identifier
+      match f.instructions[iid].value:
+        rc_hir.ObjectMethod(_, _): decls[lid] = true
+        rc_hir.ObjectExpression(props, _):
+          for p in props:
+            if p.place.identifier in decls:
+              let os = e.identifiers[p.place.identifier].scope
+              let ls = e.identifiers[lid].scope
+              # (the Rust expects both; it panics otherwise)
+              if os >= 0 and ls >= 0: rc_rsv.ds_union(&merged, [os, ls])
+        _: nop()
+  return merged
+
+fn align_object_method_scopes(var f: HirFunction, var e: Env):
+  for fid in rc_cfg.inner_functions(f):
+    var inner = rc_cfg.placeholder_function()
+    swap(&inner, &e.functions[fid])
+    align_object_method_scopes(&inner, &e)
+    swap(&inner, &e.functions[fid])
+  var merged = find_scopes_to_merge(f, e)
+  merge_ranges(&e, &merged)
+  var remap: {Int: Int} = {}
+  let keys = copy_ints(merged.keys)
+  for sid in keys:
+    let root = rc_rsv.ds_find(&merged, sid)
+    if sid != root: remap[sid] = root
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let lid = f.instructions[iid].lvalue.identifier
+      let cur = e.identifiers[lid].scope
+      if cur >= 0 and cur in remap: e.identifiers[lid].scope = remap[cur]
+
+# ---- prune_unused_labels_hir
+
+fn prune_unused_labels_hir(var f: HirFunction):
+  var ml: [Int] = []
+  var mn: [Int] = []
+  var mf: [Int] = []
+  for bid in f.body.order:
+    match f.body.blocks[bid].terminal:
+      rc_hir.Label(next_id, _, ft_id, _, _):
+        var ok = false
+        match f.body.blocks[next_id].terminal:
+          rc_hir.Goto(target, variant, _, _):
+            ok = variant == rc_hir.GV_BREAK and target == ft_id and f.body.blocks[next_id].kind == rc_hir.BK_BLOCK and f.body.blocks[ft_id].kind == rc_hir.BK_BLOCK
+          _: nop()
+        if ok:
+          ml.push(bid)
+          mn.push(next_id)
+          mf.push(ft_id)
+      _: nop()
+  var rewrites: {Int: Int} = {}
+  for k in 0..ml.len:
+    let label_id = rewrites.get(ml[k], ml[k])
+    let next_id = mn[k]
+    let ft_id = mf[k]
+    var nb = rc_cfg.empty_block()
+    swap(&nb, &f.body.blocks[next_id])
+    var fb = rc_cfg.empty_block()
+    swap(&fb, &f.body.blocks[ft_id])
+    rc_cfg.remove_from_order(&f.body, next_id)
+    rc_cfg.remove_from_order(&f.body, ft_id)
+    for x in nb.instructions: f.body.blocks[label_id].instructions.push(x)
+    for x in fb.instructions: f.body.blocks[label_id].instructions.push(x)
+    var t = rc_hir.Unreachable(0, rc_hir.nosp())
+    swap(&t, &fb.terminal)
+    f.body.blocks[label_id].terminal = t
+    rewrites[ft_id] = label_id
+  if rewrites.len == 0: return
+  for bid in copy_ints(f.body.order):
+    let preds = copy_ints(f.body.blocks[bid].preds)
+    for p in preds:
+      if p in rewrites:
+        let nw = rewrites[p]
+        var np: [Int] = []
+        for x in f.body.blocks[bid].preds:
+          if x != p: np.push(x)
+        var has = false
+        for x in np:
+          if x == nw: has = true
+        if not has: np.push(nw)
+        f.body.blocks[bid].preds = np
+
+# ---- align_reactive_scopes_to_block_scopes_hir
+
+fn align_reactive_scopes_to_block_scopes_hir(var f: HirFunction, var e: Env):
+  var original: [MutableRange] = []
+  for s in e.scopes: original.push(s.range)
+  var ft_block: [Int] = []          # active_block_fallthrough_ranges
+  var ft_range: [MutableRange] = []
+  var active: {Int: Bool} = {}
+  var seen: {Int: Bool} = {}
+  var vb_nodes: {Int: MutableRange} = {}
+  let block_ids = copy_ints(f.body.order)
+  for bid in block_ids:
+    let starting = block_first_id(f, bid)
+    var keep: {Int: Bool} = {}
+    for sid, _ in active:
+      if e.scopes[sid].range.end > starting: keep[sid] = true
+    active = keep
+    if ft_block.len > 0 and ft_block[ft_block.len - 1] == bid:
+      let top = ft_range[ft_range.len - 1]
+      ft_block.pop()
+      ft_range.pop()
+      for sid, _ in active: e.scopes[sid].range.start = imin(e.scopes[sid].range.start, top.start)
+    let has_node = bid in vb_nodes
+    var node = MutableRange(-1, 0, 0)
+    if has_node: node = vb_nodes[bid]
+    for iid in f.body.blocks[bid].instructions:
+      let order = f.instructions[iid].id
+      for p in rc_ops.instr_lvalues(f.instructions[iid]): record_place_id(order, p.identifier, has_node, node, &e, &active, &seen)
+      for p in rc_ops.value_operands(f.instructions[iid].value, e): record_place_id(order, p.identifier, has_node, node, &e, &active, &seen)
+    let teo = rc_visit.term_id(f.body.blocks[bid].terminal)
+    for p in rc_ops.term_operands(f.body.blocks[bid].terminal): record_place_id(teo, p.identifier, has_node, node, &e, &active, &seen)
+    let fallthrough = rc_visit.fallthrough(f.body.blocks[bid].terminal)
+    var is_branch = false
+    var goto_block = -1
+    var tlo = false
+    match f.body.blocks[bid].terminal:
+      rc_hir.Branch(_, _, _, _, _, _): is_branch = true
+      rc_hir.Goto(b, _, _, _): goto_block = b
+      rc_hir.Ternary(_, _, _, _): tlo = true
+      rc_hir.Logical(_, _, _, _, _): tlo = true
+      rc_hir.Optional(_, _, _, _, _): tlo = true
+      _: nop()
+    let all_succ = rc_ops.term_all_blocks(f.body.blocks[bid].terminal)
+    if fallthrough >= 0:
+      if not is_branch:
+        let next_id = block_first_id(f, fallthrough)
+        for sid, _ in active:
+          if e.scopes[sid].range.end > teo: e.scopes[sid].range.end = imax(e.scopes[sid].range.end, next_id)
+        ft_block.push(fallthrough)
+        ft_range.push(rc_env.new_mutable_range(&e, teo, next_id))
+        if has_node: vb_nodes[fallthrough] = node
+    elif goto_block >= 0:
+      var pos = -1
+      for i in 0..ft_block.len:
+        if pos < 0 and ft_block[i] == goto_block: pos = i
+      if pos >= 0 and pos != ft_block.len - 1:
+        let sr = ft_range[pos]
+        let first_id = block_first_id(f, ft_block[pos])
+        for sid, _ in active:
+          if e.scopes[sid].range.end <= teo: continue
+          e.scopes[sid].range.start = imin(sr.start, e.scopes[sid].range.start)
+          e.scopes[sid].range.end = imax(first_id, e.scopes[sid].range.end)
+    for s in all_succ:
+      if s in vb_nodes: continue
+      let k = f.body.blocks[s].kind
+      if k == rc_hir.BK_BLOCK or k == rc_hir.BK_CATCH: continue
+      if not has_node or tlo:
+        var vr = node
+        if not has_node:
+          # (the Rust expects a fallthrough here)
+          let nid = block_first_id(f, fallthrough)
+          vr = rc_env.new_mutable_range(&e, teo, nid)
+        vb_nodes[s] = vr
+      else: vb_nodes[s] = node
+  for i in 0..e.identifiers.len:
+    let sid = e.identifiers[i].scope
+    if sid >= 0 and e.identifiers[i].mutable_range.id == original[sid].id:
+      e.identifiers[i].mutable_range.start = e.scopes[sid].range.start
+      e.identifiers[i].mutable_range.end = e.scopes[sid].range.end
+
+fn record_place_id(id: Int, iid: Int, has_node: Bool, node: MutableRange, var e: Env, var active: {Int: Bool}, var seen: {Int: Bool}):
+  let sid = e.identifiers[iid].scope
+  if sid < 0: return
+  if not (id >= e.scopes[sid].range.start and id < e.scopes[sid].range.end): return
+  active[sid] = true
+  if sid in seen: return
+  seen[sid] = true
+  if has_node:
+    e.scopes[sid].range.start = imin(node.start, e.scopes[sid].range.start)
+    e.scopes[sid].range.end = imax(node.end, e.scopes[sid].range.end)
+
+# ---- merge_overlapping_reactive_scopes_hir
+
+type SI:
+  start_ids: [Int] = []       # scope_starts, sorted by id descending (the stack's top last)
+  start_scopes: [[Int]] = []
+  end_ids: [Int] = []
+  end_scopes: [[Int]] = []
+  place_ids: [Int] = []       # place_scopes (identifier -> its scope), insertion ordered
+  place_scope: {Int: Int} = {}
+
+fn scope_active_at(e: Env, sid: Int, id: Int) -> Bool:
+  return rc_hir.range_contains(e.scopes[sid].range, id)
+
+fn push_unique(var xs: [Int], x: Int):
+  for y in xs:
+    if y == x: return
+  xs.push(x)
+
+fn si_collect(var starts: {Int: [Int]}, var ends: {Int: [Int]}, var si: SI, iid: Int, e: Env):
+  let sid = e.identifiers[iid].scope
+  if sid < 0: return
+  if not (iid in si.place_scope): si.place_ids.push(iid)
+  si.place_scope[iid] = sid
+  let r = e.scopes[sid].range
+  if r.start != r.end:
+    if not (r.start in starts): starts[r.start] = []
+    push_unique(&starts[r.start], sid)
+    if not (r.end in ends): ends[r.end] = []
+    push_unique(&ends[r.end], sid)
+
+fn collect_scope_info(f: HirFunction, e: Env) -> SI:
+  var starts: {Int: [Int]} = {}
+  var ends: {Int: [Int]} = {}
+  var si = SI()
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      for p in rc_ops.instr_lvalues(f.instructions[iid]): si_collect(&starts, &ends, &si, p.identifier, e)
+      for p in rc_ops.value_operands(f.instructions[iid].value, e): si_collect(&starts, &ends, &si, p.identifier, e)
+    for p in rc_ops.term_operands(f.body.blocks[bid].terminal): si_collect(&starts, &ends, &si, p.identifier, e)
+  var sk: [Int] = []
+  for k, _ in starts: sk.push(k)
+  sk = sort_desc(sk)
+  for k in sk:
+    si.start_ids.push(k)
+    si.start_scopes.push(copy_ints(starts[k]))
+  var ek: [Int] = []
+  for k, _ in ends: ek.push(k)
+  ek = sort_desc(ek)
+  for k in ek:
+    si.end_ids.push(k)
+    si.end_scopes.push(copy_ints(ends[k]))
+  return si
+
+fn sort_desc(xs: [Int]) -> [Int]:
+  var r = copy_ints(xs)
+  for i in 1..r.len:
+    let x = r[i]
+    var j = i - 1
+    while j >= 0 and r[j] < x:
+      r[j + 1] = r[j]
+      j -= 1
+    r[j + 1] = x
+  return r
+
+# a stable sort of scopes by a key, descending
+fn sort_scopes_desc(xs: [Int], keys: [Int]) -> [Int]:
+  var r = copy_ints(xs)
+  var k = copy_ints(keys)
+  for i in 1..r.len:
+    let x = r[i]
+    let kx = k[i]
+    var j = i - 1
+    while j >= 0 and k[j] < kx:
+      r[j + 1] = r[j]
+      k[j + 1] = k[j]
+      j -= 1
+    r[j + 1] = x
+    k[j + 1] = kx
+  return r
+
+fn union_from(var joined: rc_rsv.DSet, active: [Int], sid: Int, idx: Int):
+  var to_union = [sid]
+  for i in idx + 1..active.len: to_union.push(active[i])
+  rc_rsv.ds_union(&joined, to_union)
+
+fn visit_instruction_id(id: Int, var si: SI, var joined: rc_rsv.DSet, var active: [Int], e: Env):
+  # (pop_if: at most one entry each)
+  if si.end_ids.len > 0 and si.end_ids[si.end_ids.len - 1] <= id:
+    si.end_ids.pop()
+    let scs = si.end_scopes.pop()
+    var keys: [Int] = []
+    for s in scs: keys.push(e.scopes[s].range.start)
+    let sorted = sort_scopes_desc(scs, keys)
+    for s in sorted:
+      var idx = -1
+      for i in 0..active.len:
+        if idx < 0 and active[i] == s: idx = i
+      if idx >= 0:
+        if idx != active.len - 1: union_from(&joined, active, s, idx)
+        var na: [Int] = []
+        for i in 0..active.len:
+          if i != idx: na.push(active[i])
+        active = na
+  if si.start_ids.len > 0 and si.start_ids[si.start_ids.len - 1] <= id:
+    si.start_ids.pop()
+    let scs = si.start_scopes.pop()
+    var keys: [Int] = []
+    for s in scs: keys.push(e.scopes[s].range.end)
+    let sorted = sort_scopes_desc(scs, keys)
+    for s in sorted: active.push(s)
+    for i in 1..sorted.len:
+      if e.scopes[sorted[i - 1]].range.end == e.scopes[sorted[i]].range.end: rc_rsv.ds_union(&joined, [sorted[i - 1], sorted[i]])
+
+fn visit_place(id: Int, iid: Int, var joined: rc_rsv.DSet, active: [Int], e: Env):
+  let sid = e.identifiers[iid].scope
+  if sid < 0 or not scope_active_at(e, sid, id): return
+  if not rc_hir.range_contains(e.identifiers[iid].mutable_range, id): return
+  var idx = -1
+  for i in 0..active.len:
+    if idx < 0 and active[i] == sid: idx = i
+  if idx >= 0 and idx != active.len - 1: union_from(&joined, active, sid, idx)
+
+fn is_primitive_type_id(e: Env, id: Int) -> Bool:
+  match e.types[e.identifiers[id].type_]:
+    rc_hir.TPrimitive: return true
+    _: return false
+  return false
+
+fn get_overlapping_reactive_scopes(f: HirFunction, e: Env, var si: SI) -> rc_rsv.DSet:
+  var joined = rc_rsv.DSet()
+  var active: [Int] = []
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let order = f.instructions[iid].id
+      visit_instruction_id(order, &si, &joined, &active, e)
+      let is_fn = rc_ops.value_func(f.instructions[iid].value) >= 0
+      for p in rc_ops.value_operands(f.instructions[iid].value, e):
+        if is_fn and is_primitive_type_id(e, p.identifier): continue
+        visit_place(order, p.identifier, &joined, active, e)
+      for p in rc_ops.instr_lvalues(f.instructions[iid]): visit_place(order, p.identifier, &joined, active, e)
+    let tid = rc_visit.term_id(f.body.blocks[bid].terminal)
+    visit_instruction_id(tid, &si, &joined, &active, e)
+    for p in rc_ops.term_operands(f.body.blocks[bid].terminal): visit_place(tid, p.identifier, &joined, active, e)
+  return joined
+
+fn merge_overlapping_reactive_scopes_hir(var f: HirFunction, var e: Env):
+  var si = collect_scope_info(f, e)
+  let place_ids = copy_ints(si.place_ids)
+  var place_scope: {Int: Int} = {}
+  for k in place_ids: place_scope[k] = si.place_scope[k]
+  var joined = get_overlapping_reactive_scopes(f, e, &si)
+  var gs: [Int] = []
+  var gr: [Int] = []
+  let keys = copy_ints(joined.keys)
+  for sid in keys:
+    let root = rc_rsv.ds_find(&joined, sid)
+    if sid != root:
+      gs.push(sid)
+      gr.push(root)
+  var orig_ids: [Int] = []      # original_root_range_ids, in order
+  var orig_roots: [Int] = []
+  var seen: {Int: Bool} = {}
+  for r in gr:
+    if not (r in seen):
+      seen[r] = true
+      orig_roots.push(r)
+      orig_ids.push(e.scopes[r].range.id)
+  for k in 0..gs.len:
+    let s = e.scopes[gs[k]].range
+    e.scopes[gr[k]].range.start = imin(e.scopes[gr[k]].range.start, s.start)
+    e.scopes[gr[k]].range.end = imax(e.scopes[gr[k]].range.end, s.end)
+  for i in 0..e.identifiers.len:
+    for k in 0..orig_ids.len:
+      if e.identifiers[i].mutable_range.id == orig_ids[k]:
+        e.identifiers[i].mutable_range.start = e.scopes[orig_roots[k]].range.start
+        e.identifiers[i].mutable_range.end = e.scopes[orig_roots[k]].range.end
+        break
+  for iid in place_ids:
+    let os = place_scope[iid]
+    let ns = rc_rsv.ds_find(&joined, os)
+    if ns != os: e.identifiers[iid].scope = ns
+
+# ---- get_scopes, recursively_traverse_items, assert_valid_block_nesting
+
+fn get_scopes(f: HirFunction, e: Env) -> [Int]:
+  var seen: {Int: Bool} = {}
+  var out: [Int] = []
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      for p in rc_ops.instr_lvalues(f.instructions[iid]): gs_visit(p.identifier, e, &seen, &out)
+      for p in rc_ops.value_operands(f.instructions[iid].value, e): gs_visit(p.identifier, e, &seen, &out)
+    for p in rc_ops.term_operands(f.body.blocks[bid].terminal): gs_visit(p.identifier, e, &seen, &out)
+  return out
+
+fn gs_visit(iid: Int, e: Env, var seen: {Int: Bool}, var out: [Int]):
+  let sid = e.identifiers[iid].scope
+  if sid < 0: return
+  let r = e.scopes[sid].range
+  if r.start != r.end and not (sid in seen):
+    seen[sid] = true
+    out.push(sid)
+
+# items sorted by start, then end descending (ties: as found; the Rust's order there is its hash
+# set's); returns the enter (+1) / exit (-1) events as (item index, kind) pairs, or throws
+fn recursively_traverse_items(starts: [Int], ends: [Int], var e: Env, var ev_item: [Int], var ev_enter: [Bool]):
+  var idx: [Int] = []
+  for i in 0..starts.len: idx.push(i)
+  for i in 1..idx.len:
+    let x = idx[i]
+    var j = i - 1
+    while j >= 0 and item_before(starts, ends, x, idx[j]):
+      idx[j + 1] = idx[j]
+      j -= 1
+    idx[j + 1] = x
+  var act: [Int] = []
+  for c in idx:
+    while act.len > 0:
+      let p = act[act.len - 1]
+      let disjoint = starts[c] >= ends[p]
+      let nested = ends[c] <= ends[p]
+      if not disjoint and not nested:
+        rc_env.throw(&e, rc_diags.invalid_block_nesting("{starts[p]}", "{ends[p]}", "{starts[c]}", "{ends[c]}"))
+        return
+      if not disjoint: break
+      act.pop()
+      ev_item.push(p)
+      ev_enter.push(false)
+    ev_item.push(c)
+    ev_enter.push(true)
+    act.push(c)
+  while act.len > 0:
+    let p = act.pop()
+    ev_item.push(p)
+    ev_enter.push(false)
+
+fn item_before(starts: [Int], ends: [Int], a: Int, b: Int) -> Bool:
+  if starts[a] != starts[b]: return starts[a] < starts[b]
+  return ends[a] > ends[b]
+
+fn assert_valid_block_nesting(f: HirFunction, var e: Env):
+  var starts: [Int] = []
+  var ends: [Int] = []
+  for sid in get_scopes(f, e):
+    starts.push(e.scopes[sid].range.start)
+    ends.push(e.scopes[sid].range.end)
+  for bid in f.body.order:
+    let ft = rc_visit.fallthrough(f.body.blocks[bid].terminal)
+    if ft < 0 or not (ft in f.body.blocks): continue
+    starts.push(rc_visit.term_id(f.body.blocks[bid].terminal))
+    ends.push(block_first_id(f, ft))
+  var ei: [Int] = []
+  var ee: [Bool] = []
+  recursively_traverse_items(starts, ends, &e, &ei, &ee)
+
+# ---- build_reactive_scope_terminals_hir
+
+# a queued rewrite: start (block, fallthrough, scope) or end (fallthrough)
+type Rw:
+  start: Bool
+  block: Int
+  fallthrough: Int
+  instr_id: Int
+  scope: Int
+
+type RwCtx:
+  next_block_id: Int
+  next_preds: [Int]
+  instr_slice_idx: Int
+  rewrites: [BasicBlock]
+
+fn build_reactive_scope_terminals_hir(var f: HirFunction, var e: Env):
+  let scope_ids = get_scopes(f, e)
+  var starts: [Int] = []
+  var ends: [Int] = []
+  for sid in scope_ids:
+    starts.push(e.scopes[sid].range.start)
+    ends.push(e.scopes[sid].range.end)
+  var ei: [Int] = []
+  var ee: [Bool] = []
+  recursively_traverse_items(starts, ends, &e, &ei, &ee)
+  if e.failed: return
+  var queued: [Rw] = []
+  var fts: {Int: Int} = {}
+  for k in 0..ei.len:
+    let sid = scope_ids[ei[k]]
+    if ee[k]:
+      let b = rc_env.next_block_id(&e)
+      let ft = rc_env.next_block_id(&e)
+      queued.push(Rw(true, b, ft, e.scopes[sid].range.start, sid))
+      fts[sid] = ft
+    else: queued.push(Rw(false, -1, fts[sid], e.scopes[sid].range.end, sid))
+  var i0 = 0
+  var j0 = queued.len - 1
+  while i0 < j0:
+    queued.swap(i0, j0)
+    i0 += 1
+    j0 -= 1
+  var rewritten_final: {Int: Int} = {}
+  var nb: {Int: BasicBlock} = {}
+  var norder: [Int] = []
+  let order = copy_ints(f.body.order)
+  for bid in order:
+    var ctx = RwCtx(bid, copy_ints(f.body.blocks[bid].preds), 0, [])
+    let n = f.body.blocks[bid].instructions.len
+    for i in 0..n + 1:
+      var iid = 0
+      if i < n: iid = f.instructions[f.body.blocks[bid].instructions[i]].id
+      else: iid = rc_visit.term_id(f.body.blocks[bid].terminal)
+      while queued.len > 0 and queued[queued.len - 1].instr_id <= iid:
+        let rw = queued.pop()
+        handle_rewrite(rw, i, f.body.blocks[bid], &ctx)
+    if ctx.rewrites.len > 0:
+      var ins: [Int] = []
+      for j in ctx.instr_slice_idx..n: ins.push(f.body.blocks[bid].instructions[j])
+      var t = rc_hir.Unreachable(0, rc_hir.nosp())
+      swap(&t, &f.body.blocks[bid].terminal)
+      let fid = ctx.next_block_id
+      ctx.rewrites.push(BasicBlock(f.body.blocks[bid].kind, fid, ins, t, copy_ints(ctx.next_preds), []))
+      for j in 0..ctx.rewrites.len:
+        var b = rc_cfg.empty_block()
+        swap(&b, &ctx.rewrites[j])
+        let id = b.id
+        if not (id in nb): norder.push(id)
+        nb[id] = b
+      rewritten_final[bid] = fid
+    else:
+      var b = rc_cfg.empty_block()
+      swap(&b, &f.body.blocks[bid])
+      if not (bid in nb): norder.push(bid)
+      nb[bid] = b
+  f.body.blocks = nb
+  f.body.order = copy_ints(norder)
+  for bid in norder:
+    for pi in 0..f.body.blocks[bid].phis.len:
+      let olds = copy_ints(f.body.blocks[bid].phis[pi].ops_block)
+      for o in olds:
+        if o in rewritten_final:
+          let p = rc_cfg.phi_remove(&f.body.blocks[bid].phis[pi], o)
+          f.body.blocks[bid].phis[pi].ops_block.push(rewritten_final[o])
+          f.body.blocks[bid].phis[pi].ops.push(p)
+  rc_cfg.reverse_postorder(&f.body)
+  rc_build.mark_predecessors(&f.body)
+  rc_cfg.mark_ids(&f)
+  fix_scope_and_identifier_ranges(f, &e)
+
+fn handle_rewrite(rw: Rw, idx: Int, src: BasicBlock, var ctx: RwCtx):
+  var t = rc_hir.Unreachable(0, rc_hir.nosp())
+  if rw.start: t = rc_hir.Scope(rw.fallthrough, rw.block, rw.scope, rw.instr_id, rc_hir.nosp())
+  else: t = rc_hir.Goto(rw.fallthrough, rc_hir.GV_BREAK, rw.instr_id, rc_hir.nosp())
+  var phis: [Phi] = []
+  if ctx.rewrites.len == 0:
+    for ph in src.phis:
+      var ops = ph.ops[0..ph.ops.len]
+      phis.push(Phi(ph.place, copy_ints(ph.ops_block), ops))
+  var ins: [Int] = []
+  for j in ctx.instr_slice_idx..idx: ins.push(src.instructions[j])
+  let cur = ctx.next_block_id
+  ctx.rewrites.push(BasicBlock(src.kind, cur, ins, t, copy_ints(ctx.next_preds), phis))
+  ctx.next_preds = [cur]
+  if rw.start: ctx.next_block_id = rw.block
+  else: ctx.next_block_id = rw.fallthrough
+  ctx.instr_slice_idx = idx
+
+fn fix_scope_and_identifier_ranges(f: HirFunction, var e: Env):
+  var original: [MutableRange] = []
+  for s in e.scopes: original.push(s.range)
+  for bid in f.body.order:
+    var sid = -1
+    var ft = -1
+    var id = 0
+    match f.body.blocks[bid].terminal:
+      rc_hir.Scope(x, _, s, i, _):
+        ft = x
+        sid = s
+        id = i
+      rc_hir.PrunedScope(x, _, s, i, _):
+        ft = x
+        sid = s
+        id = i
+      _: nop()
+    if sid >= 0:
+      e.scopes[sid].range.start = id
+      e.scopes[sid].range.end = block_first_id(f, ft)
+  for i in 0..e.identifiers.len:
+    let sid = e.identifiers[i].scope
+    if sid >= 0 and e.identifiers[i].mutable_range.id == original[sid].id:
+      e.identifiers[i].mutable_range.start = e.scopes[sid].range.start
+      e.identifiers[i].mutable_range.end = e.scopes[sid].range.end
+
+# ---- flatten_reactive_loops_hir
+
+fn flatten_reactive_loops_hir(var f: HirFunction):
+  var active: [Int] = []
+  let ids = copy_ints(f.body.order)
+  for bid in ids:
+    var keep: [Int] = []
+    for x in active:
+      if x != bid: keep.push(x)
+    active = keep
+    var nt = false
+    var ft = -1
+    var b = -1
+    var s = -1
+    var id = 0
+    var sp = rc_hir.nosp()
+    match f.body.blocks[bid].terminal:
+      rc_hir.DoWhile(_, _, _, x, _, _): active.push(x)
+      rc_hir.For(_, _, _, _, _, x, _, _): active.push(x)
+      rc_hir.ForIn(_, _, _, _, x, _, _): active.push(x)
+      rc_hir.ForOf(_, _, _, _, _, x, _, _): active.push(x)
+      rc_hir.While(_, _, _, x, _, _): active.push(x)
+      rc_hir.Scope(x, blk, sc, i, spx):
+        if active.len > 0:
+          nt = true
+          ft = x
+          b = blk
+          s = sc
+          id = i
+          sp = spx
+      _: nop()
+    if nt: f.body.blocks[bid].terminal = rc_hir.PrunedScope(ft, b, s, id, sp)
+
+# ---- flatten_scopes_with_hooks_or_use_hir
+
+fn is_use_operator_type(e: Env, id: Int) -> Bool:
+  match e.types[e.identifiers[id].type_]:
+    rc_hir.TFunction(sh, has, _, _): return has and sh == "BuiltInUseOperator"
+    _: return false
+  return false
+
+fn is_hook_or_use(e: Env, id: Int) -> Bool:
+  return rc_shapes.hook_kind_of(e.reg, e.types[e.identifiers[id].type_]) >= 0 or is_use_operator_type(e, id)
+
+fn is_known_pure_tagged_template(e: Env, tag: Int, n: Int) -> Bool:
+  let sigs = rc_shapes.function_signature(e.reg, e.types[e.identifiers[tag].type_])
+  if sigs.len == 0: return false
+  let s = sigs[0]
+  if s.hook_kind >= 0 or s.impure or s.has_known_incompatible or s.aliasing.len > 0 or s.callee_effect != rc_hir.EF_READ: return false
+  let k = s.return_value_kind
+  if not (k == rc_hir.VK_PRIMITIVE or k == rc_hir.VK_FROZEN or k == rc_hir.VK_MUTABLE): return false
+  for i in 0..n + 1:
+    var ef = s.rest_param
+    if i < s.positional_params.len: ef = s.positional_params[i]
+    if ef != rc_hir.EF_READ: return false
+  return true
+
+fn flatten_scopes_with_hooks_or_use_hir(var f: HirFunction, var e: Env):
+  var ab: [Int] = []
+  var af: [Int] = []
+  var prune: [Int] = []
+  let ids = copy_ints(f.body.order)
+  for bid in ids:
+    var kb: [Int] = []
+    var kf: [Int] = []
+    for i in 0..ab.len:
+      if af[i] != bid:
+        kb.push(ab[i])
+        kf.push(af[i])
+    ab = kb
+    af = kf
+    for iid in f.body.blocks[bid].instructions:
+      var hit = false
+      match f.instructions[iid].value:
+        rc_hir.CallExpression(callee, _, _): hit = is_hook_or_use(e, callee.identifier)
+        rc_hir.TaggedTemplateExpression(tag, _, subs, _, _): hit = not is_known_pure_tagged_template(e, tag.identifier, subs.len)
+        rc_hir.MethodCall(_, prop, _, _): hit = is_hook_or_use(e, prop.identifier)
+        _: nop()
+      if hit:
+        for x in ab: prune.push(x)
+        ab = []
+        af = []
+    match f.body.blocks[bid].terminal:
+      rc_hir.Scope(ft, _, _, _, _):
+        ab.push(bid)
+        af.push(ft)
+      _: nop()
+  for id in prune:
+    var sb = -1
+    var ft = -1
+    var eid = 0
+    var sp = rc_hir.nosp()
+    var sc = -1
+    match f.body.blocks[id].terminal:
+      rc_hir.Scope(x, b, s, i, spx):
+        ft = x
+        sb = b
+        sc = s
+        eid = i
+        sp = spx
+      _: nop()
+    if sb < 0:
+      rc_env.throw(&e, rc_diags.expected_scope_terminal("{id}"))
+      return
+    var label = false
+    if f.body.blocks[sb].instructions.len == 1:
+      match f.body.blocks[sb].terminal:
+        rc_hir.Goto(b, _, _, _): label = b == ft
+        _: nop()
+    if label: f.body.blocks[id].terminal = rc_hir.Label(sb, rc_hir.nosp(), ft, eid, sp)
+    else: f.body.blocks[id].terminal = rc_hir.PrunedScope(ft, sb, sc, eid, sp)
+
+fn nop():
+  return
+
+# (debugging: the blocks, their instructions' ids and scopes, and terminals, on stderr)
+fn dump_hir(f: HirFunction, e: Env, title: Str):
+  eprint("== {title}")
+  for bid in f.body.order:
+    let b = f.body.blocks[bid]
+    var line = "bb{bid} k{b.kind} preds{ints_str(b.preds)}:"
+    for iid in b.instructions:
+      let ins = f.instructions[iid]
+      let sid = e.identifiers[ins.lvalue.identifier].scope
+      var sc = ""
+      if sid >= 0: sc = "@s{sid}[{e.scopes[sid].range.start},{e.scopes[sid].range.end})"
+      line = line + " [{ins.id}]${ins.lvalue.identifier}{sc}"
+      for p in rc_ops.instr_lvalues(ins):
+        if p.identifier != ins.lvalue.identifier:
+          let r = e.identifiers[p.identifier].mutable_range
+          line = line + "<${p.identifier} {e.identifiers[p.identifier].name} [{r.start},{r.end}) s{e.identifiers[p.identifier].scope}>"
+      for p in rc_ops.value_operands(ins.value, e):
+        if e.identifiers[p.identifier].name_kind == 1:
+          line = line + "(${p.identifier} {e.identifiers[p.identifier].name} s{e.identifiers[p.identifier].scope})"
+    var tn = ""
+    match b.terminal:
+      rc_hir.Scope(ft, blk, s, i, _): tn = "Scope s{s} block bb{blk} ft bb{ft}"
+      rc_hir.PrunedScope(ft, blk, s, i, _): tn = "PrunedScope s{s} block bb{blk} ft bb{ft}"
+      rc_hir.Label(blk, _, ft, i, _): tn = "Label block bb{blk} ft bb{ft}"
+      rc_hir.Goto(blk, v, i, _): tn = "Goto bb{blk} v{v}"
+      rc_hir.Branch(_, c, a, ft, i, _): tn = "Branch bb{c} bb{a} ft bb{ft}"
+      rc_hir.If(_, c, _, a, _, ft, i, _): tn = "If bb{c} bb{a} ft bb{ft}"
+      rc_hir.Return(_, _, i, _, _, _): tn = "Return"
+      _: tn = "other succ {ints_str(rc_visit.successors(b.terminal))} ft {rc_visit.fallthrough(b.terminal)}"
+    eprint(line + " -> [{rc_visit.term_id(b.terminal)}] " + tn)
+
+# ---- assert_terminal_successors_exist, assert_terminal_preds_exist (assert_terminal_blocks_exist.rs;
+# the help's terminal printout is not reproduced)
+
+fn assert_terminal_successors_exist(f: HirFunction, var e: Env):
+  for bid in f.body.order:
+    for s in rc_ops.term_all_blocks(f.body.blocks[bid].terminal):
+      if not (s in f.body.blocks):
+        let r = "Terminal successor references unknown block"
+        rc_env.throw(&e, rc_env.with_label(rc_env.with_help(rc_env.diag(rc_env.EC_INVARIANT, r), "Block bb{s} does not exist for terminal"), rc_visit.term_sp(f.body.blocks[bid].terminal), r))
+        return
+
+fn assert_terminal_preds_exist(f: HirFunction, var e: Env):
+  for bid in f.body.order:
+    for p in f.body.blocks[bid].preds:
+      if not (p in f.body.blocks):
+        rc_env.throw(&e, rc_diags.expected_predecessor_block_to_exist("{bid}", "{p}"))
+        return
+      var ok = false
+      for s in rc_visit.successors(f.body.blocks[p].terminal):
+        if s == bid: ok = true
+      if not ok:
+        rc_env.throw(&e, rc_diags.terminal_successor_does_not_reference_correct_predecessor("{bid}", "{p}"))
+        return
+
+fn ints_str(xs: [Int]) -> Str:
+  var p: [Str] = []
+  for x in xs: p.push("{x}")
+  return "[" + ",".join(p) + "]"
