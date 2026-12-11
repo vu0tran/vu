@@ -549,19 +549,19 @@ fn no_place() -> Place:
 
 # The file a line is in (see ln).
 fn file_of(g: G, line: Int) -> Ctx:
-  let k = line >> 24
+  let k = lfile(line)
   if k > 0 and k < g.files.len: return Ctx(g.files[k].path, copy_strs(g.files[k].lines), g.files[k].json)
   if g.ctx.lines.len == 0 and g.files.len > 0: return Ctx(g.ctx.path, copy_strs(g.files[0].lines), g.ctx.json)
   return Ctx(g.ctx.path, copy_strs(g.ctx.lines), g.ctx.json)
 
 # file_of's path, and the text of line in it (no copy of the file's lines)
 fn file_path(g: G, line: Int) -> Str:
-  let k = line >> 24
+  let k = lfile(line)
   if k > 0 and k < g.files.len: return g.files[k].path + ""
   return g.ctx.path + ""
 
 fn file_src(g: G, line: Int) -> Str:
-  let k = line >> 24
+  let k = lfile(line)
   if k > 0 and k < g.files.len: return g.files[k].lines[lnum(line) - 1] + ""
   if g.ctx.lines.len == 0 and g.files.len > 0: return g.files[0].lines[lnum(line) - 1] + ""
   return g.ctx.lines[lnum(line) - 1] + ""
@@ -1539,7 +1539,7 @@ fn check_impl_sig(g: G, f: IFn, sig: Sig, node: Node, t: Str):
 # granted ffi can have an extern block.
 fn check_grants(g: G, items: [Node]):
   for it in items:
-    let fk = it.line >> 24
+    let fk = lfile(it.line)
     if fk >= g.file_caps.len or g.file_caps[fk] == "*" or g.file_caps[fk] == "std": continue
     let spec = g.file_caps[fk]
     let colon = find_byte(spec, ':', 0)
@@ -1549,7 +1549,7 @@ fn check_grants(g: G, items: [Node]):
       err(g, it.line, "package '" + pname + "' calls C (an extern block), but vu.pkg doesn't grant it ffi; add ffi to its 'need' line if you trust it to")
   # every function, including generic instances and implementing functions (by the file it's in)
   for f, fi in g.fns:
-    let fk = fi.line >> 24
+    let fk = lfile(fi.line)
     if fk >= g.file_caps.len or g.file_caps[fk] == "*" or g.file_caps[fk] == "std": continue
     let spec = g.file_caps[fk]
     let colon = find_byte(spec, ':', 0)
@@ -1573,7 +1573,7 @@ fn check_grants(g: G, items: [Node]):
 # Why code on this line can't hold a value of type t: the package it's in isn't granted a capability
 # the type carries. "" when it may (the program's own files, std, or a granted package).
 fn pkg_denied(g: G, line: Int, what: Str, t: Str) -> Str:
-  let fk = line >> 24
+  let fk = lfile(line)
   if fk >= g.file_caps.len or g.file_caps[fk] == "*" or g.file_caps[fk] == "std": return ""
   let spec = g.file_caps[fk]
   let colon = find_byte(spec, ':', 0)
@@ -2048,7 +2048,7 @@ fn emit(var g: G, own line: Str):
     g.pads.push(pad)
   # Every C line gets the Vu line it came from, so gdb, sanitizers and the C compiler point at the
   # Vu source exactly, even for statements that turn into several lines of C.
-  if g.src_line > 0: g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[g.src_line >> 24])
+  if g.src_line > 0: g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
   if g.ind == 0: g.lines.push(line)
   else: g.lines.push(g.pads[g.ind] + line)
 
@@ -2110,7 +2110,7 @@ fn declare(var g: G, v: Int):
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and not g.index_mute and name != "_" and g.vars[v].line >> 24 == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
+  if g.index_on and not g.index_mute and name != "_" and lfile(g.vars[v].line) == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""

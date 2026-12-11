@@ -7,13 +7,14 @@ fn churn(own inp: Chan[Int], own out: Chan[Int]):
     for i in 0..30: xs.push("v{v}-{i}")
     out.send(xs.len + v)
 
-fn bad(own go: Chan[Int]):
+fn bad(own go: Chan[Int], own never: Chan[Int]):
   var xs: [Int] = []
   for i in 0..40: xs.push(i)
   let k = go.recv() else return
   var s = ""
   for i in 0..k: s = s + "{xs[i]}"
   print(s)
+  never.send(1)
 
 fn main() throws:
   let inp: Chan[Int] = chan(8)
@@ -21,10 +22,15 @@ fn main() throws:
   for _ in 0..8:
     spawn churn(inp, out)
   let go: Chan[Int] = chan(1)
-  spawn bad(go)
+  let never: Chan[Int] = chan(1)
+  spawn bad(go, never)
   var s = 0
   for i in 0..2000:
     inp.send(i)
     s += out.recv()?
     if i == 1000: go.send(41)
   print("{s}")
+  # (main waits for the panic: without this, a slow runner could finish the loop and exit 0 before bad
+  # reached xs[40], as on macOS CI)
+  let w = never.recv() else 0
+  print("{w}")
