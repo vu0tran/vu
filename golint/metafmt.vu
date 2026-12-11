@@ -11,6 +11,7 @@ import gofumpt
 import gci
 import golines
 import goimports
+import swaggo
 
 type FCfg:
   names: [Str]          # the enabled formatters, in the MetaFormatter's order
@@ -25,9 +26,9 @@ type FCfg:
 fn order() -> [Str]:
   return ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
 
-# What vgolint formats with (swaggo isn't ported).
+# What vgolint formats with.
 fn implemented(n: Str) -> Bool:
-  return n in ["gofmt", "gofumpt", "goimports", "gci", "golines"]
+  return n in ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
 
 # The settings node of a formatter: formatters.settings.NAME (the MetaFormatter reads only those,
 # and golangci-lint copies them over the linter settings of every enabled formatter).
@@ -128,6 +129,16 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, var err: Str) -> Str:
   elif name == "goimports":
     out = goimports.process(src, fc.local, fc.pnames, &e)
     if e.len > 0: err = path + ":" + parse_err(src, e)
+  elif name == "swaggo":
+    # (imports.LocalPrefix is a global that only goimports' constructor sets)
+    var local = ""
+    if "goimports" in fc.names: local = fc.local + ""
+    var parsed = ""
+    var kept = ""
+    out = swaggo.format(src, swaggo.clone_cap(src.len), local, fc.pnames, &e, &parsed, &kept)
+    if e.len > 0:
+      err = path + ":" + parse_err(parsed, e)
+      out = kept
   elif name == "golines":
     out = golines.format(src, fc.golines, &e)
     if e.len > 0: err = e + ""
@@ -153,6 +164,8 @@ fn format(fc: FCfg, path: Str, src: Str, var warns: [Str]) -> Str:
     let out = format_one(fc, n, path, data, &err)
     if err.len > 0:
       warns.push("(" + n + ") formatting file " + path + ": " + err)
+      # (swaggo's failure leaves its edits in the slice when they fitted: in_place)
+      if n == "swaggo": data = out
       continue
     data = out
   return data

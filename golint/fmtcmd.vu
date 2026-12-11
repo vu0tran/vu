@@ -480,7 +480,7 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
     if g:
       write(input)
       return
-    if "goimports" in enabled: fc.pnames = names_of(import_paths([input]))
+    if "goimports" in enabled or "swaggo" in enabled: fc.pnames = names_of(import_paths([input]))
     let out = metafmt.format(fc, "<standard input>", input, &warns)
     flush_warns(&warns)
     write(out)
@@ -506,7 +506,7 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
     all_files.push(files)
     all_errs.push(werr)
     if werr.len > 0: break
-  if "goimports" in enabled:
+  if "goimports" in enabled or "swaggo" in enabled:
     var srcs: [Str] = []
     for files in all_files:
       for path in files: srcs.push(fs.read(path) else "")
