@@ -11,6 +11,7 @@ import gc_core
 import gc_a
 import gc_r
 import gc_b
+import gc_c
 from gc_core import C, W
 
 # go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
@@ -83,7 +84,7 @@ fn params_of(name: Str) -> [Str]:
 
 # the checkers vgolint has
 fn implemented(name: Str) -> Bool:
-  return name in ["builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
+  return name in ["emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
 
 type Conf:
   enabled: [Str]        # in name order
@@ -265,6 +266,27 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
   elif name == "typeSwitchVar": gc_a.type_switch_var(g, &x)
   elif name == "underef": gc_a.underef(&g, fs, &x, p)
   elif name == "unlambda": gc_a.unlambda(&g, fs, &x, p)
+  elif name == "emptyFallthrough": gc_c.empty_fallthrough(g, &x)
+  elif name == "hexLiteral": gc_c.hex_literal(g, &x)
+  elif name == "initClause": gc_c.init_clause(g, &x, p)
+  elif name == "nestingReduce": gc_c.nesting_reduce(g, &x)
+  elif name == "ptrToRefParam": gc_c.ptr_to_ref_param(&g, fs, &x, p)
+  elif name == "todoCommentWithoutDetail": gc_c.todo_without_detail(&x, p)
+  elif name == "tooManyResultsChecker": gc_c.too_many_results(g, &x)
+  elif name == "typeAssertChain": gc_c.type_assert_chain(g, &x)
+  elif name == "typeDefFirst": gc_c.type_def_first(g, &x)
+  elif name == "unlabelStmt": gc_c.unlabel_stmt(g, &x)
+  elif name == "unnecessaryBlock": gc_c.unnecessary_block(g, &x)
+  elif name == "unnecessaryDefer": gc_c.unnecessary_defer(&g, fs, &x, p)
+  elif name == "weakCond": gc_c.weak_cond(&g, fs, &x, p)
+  elif name == "deferInLoop": gc_c.defer_in_loop(g, &x)
+  elif name == "nilValReturn": gc_c.nil_val_return(g, &x, p)
+  elif name == "builtinShadowDecl": gc_c.builtin_shadow_decl(g, &x)
+  elif name == "dupImport": gc_c.dup_import(g, &x, p)
+  elif name == "docStub": gc_c.doc_stub(g, &x, p)
+  elif name == "commentedOutImport": gc_c.commented_out_import(g, &x, p)
+  elif name == "methodExprCall": gc_c.method_expr_call(g, &x, p)
+  elif name == "truncateCmp": gc_c.truncate_cmp(&g, fs, &x)
   elif name == "hugeParam": gc_b.huge_param(&g, fs, &x)
   elif name == "rangeValCopy": gc_b.range_copy(&g, fs, &x, p, false)
   elif name == "rangeExprCopy": gc_b.range_copy(&g, fs, &x, p, true)
