@@ -21,6 +21,7 @@ type ExFile:
   lines: {Int: [Str]}
   dpos: [Int]
   dmsg: [Str]
+  ls: [Int] = []    # line starts
 
 fn ex_comment_body(t: Str) -> Str:
   if t.startswith("//"): return t[2..t.len]
@@ -245,37 +246,41 @@ fn ex_pkgpath(g: tc.Prog, pi: Int) -> Str:
   if sp > 0: pp = pp[0..sp]
   return pp
 
-# The file (path) of node n of package q and its source; "" when it can't be read or is GOROOT's
-fn ex_file_of(g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, q: Int, fi: Int, var src: Str) -> Str:
-  if q == pi:
-    src = p.srcs[fi] + ""
-    return p.paths[fi] + ""
+# The file (path) of node n of package q; "" when it's GOROOT's or unknown
+fn ex_path_of(g: tc.Prog, p: pkg.Pkg, pi: Int, q: Int, fi: Int) -> Str:
+  if q == pi: return p.paths[fi] + ""
   let di = g.pk[q].dpi
   if di < 0 or fi >= g.pk[q].flf.len: return ""
   let lf = g.pk[q].flf[fi]
   if lf < 0 or lf >= g.dps[di].value.paths.len: return ""
   let path = g.dps[di].value.paths[lf] + ""
   if g.goroot != "" and (path == g.goroot or path.startswith(g.goroot + "/")): return ""
-  src = fs.read(path) else ""
-  if src == "": return ""
   return path
 
-# The directives at node n's line (n of package q)
+# The directives at node n's line (n of package q); each file is read and scanned once
 fn ex_lookup(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, q: Int, n: Int) -> [Str]:
   if n <= 0: return []
   let fi = g.pk[q].t.file[n]
-  var src = ""
-  let path = ex_file_of(g, fs, p, pi, q, fi, &src)
+  let path = ex_path_of(g, p, pi, q, fi)
   if path == "": return []
   if not (path in ex.files):
+    var src = ""
+    if q == pi: src = p.srcs[fi] + ""
+    else: src = fs.read(path) else ""
+    if src == "":
+      ex.files[path] = ExFile({}, [], [])
+      return []
     var tp = pkg.new_pkg(".")
     var kw = scan.keywords()
     if pkg.add_file(&tp, path, src + "", &kw) or true:
-      ex.files[path] = ex_scan(tp, 0, tp.t, tp.roots[0])
-  var ls: [Int] = [0]
-  for i in 0..src.len:
-    if src[i] == '\n': ls.push(i + 1)
-  let line = pkg.line_of(ls, g.pk[q].t.pos[n])
+      var ef = ex_scan(tp, 0, tp.t, tp.roots[0])
+      var ls: [Int] = [0]
+      for i in 0..src.len:
+        if src[i] == '\n': ls.push(i + 1)
+      ef.ls = ls
+      ex.files[path] = ef
+  if ex.files[path].ls.len == 0: return []
+  let line = pkg.line_of(ex.files[path].ls, g.pk[q].t.pos[n])
   if line in ex.files[path].lines:
     var out: [Str] = []
     for d in ex.files[path].lines[line]: out.push(d + "")
