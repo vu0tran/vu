@@ -10,6 +10,7 @@ import rx
 import scan
 import printers
 import sc_g3
+import sc_g4
 import tail_core
 from tail_core import L
 
@@ -79,7 +80,7 @@ type ExPD:
   dirs: [Str]
 
 # parseFileDirectives over a parsed file (file fi of p)
-fn ex_scan(p: pkg.Pkg, fi: Int) -> ExFile:
+fn ex_scan(p: pkg.Pkg, fi: Int, t: ast.Ast, root: Int) -> ExFile:
   var out = ExFile({}, [], [])
   let cm = p.comments[fi]
   let src = p.srcs[fi]
@@ -116,8 +117,7 @@ fn ex_scan(p: pkg.Pkg, fi: Int) -> ExFile:
     asked[d.line] = true
     asked[d.eline] = true
   var code: {Int: Int} = {}
-  let t = p.t
-  var st = [p.roots[fi]]
+  var st = [root]
   while st.len > 0:
     let n = st.pop()
     if t.k[n] != ast.N_LIST:
@@ -271,7 +271,7 @@ fn ex_lookup(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, q: Int, n: Int
     var tp = pkg.new_pkg(".")
     var kw = scan.keywords()
     if pkg.add_file(&tp, path, src + "", &kw) or true:
-      ex.files[path] = ex_scan(tp, 0)
+      ex.files[path] = ex_scan(tp, 0, tp.t, tp.roots[0])
   var ls: [Int] = [0]
   for i in 0..src.len:
     if src[i] == '\n': ls.push(i + 1)
@@ -571,7 +571,7 @@ fn exhaustruct(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   for fi in 0..g.pk[pi].roots.len:
     if not p.paths[fi].endswith(".go"): continue
     let path = p.paths[fi] + ""
-    if not (path in ex.files): ex.files[path] = ex_scan(p, fi)
+    if not (path in ex.files): ex.files[path] = ex_scan(p, fi, g.pk[pi].t, g.pk[pi].roots[fi])
     for k in 0..ex.files[path].dpos.len: l.out.push(pkg.Issue(fi, ex.files[path].dpos[k], LN, ex.files[path].dmsg[k] + "", l.out.len, -1, "", false, ""))
   for stack in ex_collect(g, pi, p):
     ex_literal(&ex, &g, fs, &l, p, c, &cache, stack, caller, cnp, allow_empty, allow_ret, allow_decl, allow_blank, explicit)
@@ -674,6 +674,7 @@ fn ex_literal(var ex: Ex, var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.C
   if ty <= 0: return
   var su = -1
   var anon_node = -1
+  var tparam = false
   if g.tk[ty] == tc.TY_NAMED:
     let ot = tc.obj_type(&g, fs, g.ta[ty])
     let u = tc.under(&g, fs, ot if ot > 0 else ty)
@@ -682,9 +683,16 @@ fn ex_literal(var ex: Ex, var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.C
   elif g.tk[ty] == tc.TY_STRUCT:
     su = ty
     if tn < 0: anon_node = ex_anon_pos(g.pk[pi].t, stack)
+  elif g.tk[ty] == tc.TY_TPARAM:
+    var walking: {Int: Bool} = {}
+    var ok = true
+    su = ex_core(&ex, &g, fs, p, pi, g.tb[ty], &walking, &ok)
+    if su <= 0 or not ok: return
+    tn = g.ta[ty]
+    tparam = true
   else: return
   var key = ""
-  if tn >= 0: key = "n{tn}:{su}"
+  if tn >= 0: key = "n{tn}:{su}:{tparam}"
   else: key = "a{su}:{anon_node}"
   if not (key in cache):
     var s = ExStruct("", "", "", [], {}, false, false, false, false, false, false, false)
@@ -701,7 +709,8 @@ fn ex_literal(var ex: Ex, var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.C
     ex_build(ex, &s, sk)
     ex_index(&s)
     var ds: [Str] = []
-    if tn >= 0 and g.opkg[tn] >= 0: ds = ex_lookup(&ex, g, fs, p, pi, g.opkg[tn], g.onode[tn])
+    if tparam: ds = []
+    elif tn >= 0 and g.opkg[tn] >= 0: ds = ex_lookup(&ex, g, fs, p, pi, g.opkg[tn], g.onode[tn])
     elif tn < 0 and anon_node > 0: ds = ex_lookup(&ex, g, fs, p, pi, pi, anon_node)
     s.enforced = "enforce" in ds
     s.ignored = "ignore" in ds
@@ -718,6 +727,58 @@ fn ex_literal(var ex: Ex, var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.C
     err_ret = ex_error_return(&g, fs, pi, parent, lit)
   let dirs = ex_use_dirs(&ex, g, fs, p, pi, stack)
   ex_check(g, &l, cache[key], stack, dirs, parent, child, err_ret, caller, cnp, allow_empty, allow_ret, allow_decl, allow_blank, explicit)
+
+# coreStruct: the struct every term of a constraint shares (0: none; ok false: a term no literal can be written for)
+fn ex_core(var ex: Ex, var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, c: Int, var walking: {Int: Bool}, var ok: Bool) -> Int:
+  if c <= 0:
+    ok = false
+    return 0
+  let cu = tc.under(&g, fs, c)
+  if cu <= 0:
+    ok = false
+    return 0
+  if cu in walking: return 0
+  walking[cu] = true
+  var core = 0
+  var elems: [Int] = []
+  if g.tk[cu] != tc.TY_IFACE: elems = [c]
+  elif g.tb[cu] > 0: elems = tc.tlist(g, g.tb[cu])
+  for e in elems:
+    var terms: [Int] = [e]
+    if g.tk[e] == tc.TY_UNION: terms = tc.tlist(g, e)
+    for term in terms:
+      let tu = tc.under(&g, fs, term)
+      var st = 0
+      if tu > 0 and g.tk[tu] == tc.TY_IFACE:
+        st = ex_core(&ex, &g, fs, p, pi, term, &walking, &ok)
+        if not ok: return 0
+      elif tu > 0 and g.tk[tu] == tc.TY_STRUCT: st = tu
+      else:
+        ok = false
+        return 0
+      if st <= 0: continue
+      if core > 0 and not ex_same_core(&ex, &g, fs, p, pi, core, st):
+        ok = false
+        return 0
+      core = st
+  walking.remove(cu)
+  return core
+
+fn ex_same_core(var ex: Ex, var g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if not sc_g4.identical(&g, fs, a, b, 0): return false
+  let fa = tc.tlist(g, a)
+  let fb = tc.tlist(g, b)
+  for i in 0..fa.len:
+    if ex_optionality(&ex, g, fs, p, pi, fa[i]) != ex_optionality(&ex, g, fs, p, pi, fb[i]): return false
+  return true
+
+fn ex_optionality(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, o0: Int) -> Int:
+  var o = o0
+  if o in g.oorig: o = g.oorig[o]
+  if g.opkg[o] < 0: return 0
+  let ds = ex_lookup(&ex, g, fs, p, pi, g.opkg[o], g.onode[o])
+  return (1 if "enforce" in ds else 0) + (2 if "optional" in ds else 0)
 
 fn ex_use_dirs(var ex: Ex, g: tc.Prog, fs: Fs, p: pkg.Pkg, pi: Int, stack: [Int]) -> [Str]:
   let t = g.pk[pi].t
