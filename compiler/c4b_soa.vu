@@ -182,7 +182,7 @@ fn soa_report(items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], pat
       var how = "a list per field"
       if s.cold[it.name].len > 0: how = "lists of " + join(s.hot[it.name], ", ") + " (hot) and one of " + join(s.cold[it.name], ", ")
       var at = path + ":{lnum(it.line)}"
-      if (it.line >> 24) != 0: at = "module type"
+      if lfile(it.line) != 0: at = "module type"
       out += at + ": [" + disp(it.name) + "] lists: " + how + " (struct-of-arrays)\n"
   return out
 

@@ -229,21 +229,22 @@ if shutil.which('gdb'):
     check('gdb: breakpoint by Vu line; frames show Vu lines', len(bt) >= 2 and bt[0].endswith('06_stale_frames_after_return.vu:4')
           and bt[1].endswith('06_stale_frames_after_return.vu:11'), out[-600:])
 
-# ---- the line limit: a location keeps the line in 24 bits, so 16,777,215 lines is the most a file can have
+# ---- the line limit: a location keeps the line in 20 bits, and the end of the file is on the line after the last,
+# so 1,048,574 lines is the most a file can have
 big = os.path.join(work, 'lastline.vu')
 with open(big, 'w') as fh:
-    fh.write('fn main():\n' + '\n' * 16777213 + '  print("{[1][5]}")\n')     # 16,777,215 lines, final newline
+    fh.write('fn main():\n' + '\n' * 1048572 + '  print("{[1][5]}")\n')     # 1,048,574 lines, final newline
 rc, out, err = vu('run', '--json', 'lastline.vu', cwd=work, timeout=600)
 j = one_json(err)
-check('a panic on line 16,777,215 (the last allowed) is reported on that line', rc == 101 and j and j['line'] == 16777215, err[:300])
+check('a panic on line 1,048,574 (the last allowed) is reported on that line', rc == 101 and j and j['line'] == 1048574, err[:300])
 with open(big, 'w') as fh:
-    fh.write('fn main():\n' + '\n' * 16777214 + '  print("x")\n')            # 16,777,216 lines
+    fh.write('fn main():\n' + '\n' * 1048573 + '  print("x")\n')            # 1,048,575 lines
 rc, out, err = vu('check', 'lastline.vu', cwd=work, timeout=600)
-check('16,777,216 lines: a clear error', rc == 1 and 'can have at most 16,777,215 lines' in err, err[:300])
+check('1,048,575 lines: a clear error', rc == 1 and 'can have at most 1,048,574 lines' in err, err[:300])
 with open(big, 'w') as fh:
-    fh.write('fn main():\n' + '\n' * 16777213 + '  print("x")')             # 16,777,215 lines, no final newline
+    fh.write('fn main():\n' + '\n' * 1048572 + '  print("x")')             # 1,048,574 lines, no final newline
 rc, out, err = vu('check', 'lastline.vu', cwd=work, timeout=600)
-check('16,777,215 lines without a final newline: accepted', rc == 0, err[:300])
+check('1,048,574 lines without a final newline: accepted', rc == 0, err[:300])
 
 shutil.rmtree(work)
 print(f'{passed} passed, {failed} failed')
