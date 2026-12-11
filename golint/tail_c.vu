@@ -21,7 +21,7 @@ from tail_core import L
 from scan import K_CONST, K_VAR, K_TYPE, K_IMPORT
 
 fn names() -> [Str]:
-  return ["grouper", "iface", "inamedparam", "interfacebloat", "intrange", "iotamixing", "ireturn", "loggercheck", "maintidx", "mirror", "musttag"]
+  return ["clickhouselint", "grouper", "iface", "inamedparam", "interfacebloat", "intrange", "iotamixing", "ireturn", "loggercheck", "maintidx", "mirror", "musttag"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -36,6 +36,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "loggercheck"): loggercheck(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "mirror"): mirror(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "musttag"): musttag(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "clickhouselint"): clickhouselint(&g, fs, &l, nodes)
   tail_core.flush(&l, &issues)
 
 # ---- grouper (leonklingele/grouper v1.1.2)
@@ -2161,3 +2162,99 @@ fn mt_iface(var g: tc.Prog, fs: Fs, direct: {Str: Int}, ip: Str) -> Int:
   let u = tc.under(&g, fs, t)
   if u <= 0 or g.tk[u] != tc.TY_IFACE: return 0
   return u
+
+# ---- clickhouselint (ClickHouse/clickhouse-go-linter v1.2.1: chrowserrcheck, chbatchclosecheck)
+
+fn ch_obj(var g: tc.Prog, fs: Fs, pi: Int, x: Int, name: Str) -> Bool:
+  let t = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, 0)
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  let opi = g.opkg[o]
+  return opi >= 0 and g.pk[opi].path == "github.com/ClickHouse/clickhouse-go/v2/lib/driver" and g.oname[o] == name
+
+fn ch_ident(t: ast.Ast, x: Int) -> Str:
+  if x > 0 and t.k[x] == ast.N_IDENT: return tail_core.nm(t, x)
+  return ""
+
+fn clickhouselint(var g: tc.Prog, fs: Fs, var l: L, nodes: [Int]):
+  let pi = l.pi
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    var body = -1
+    if k == ast.N_FUNCDECL: body = g.pk[pi].t.d[n]
+    elif k == ast.N_FUNCLIT: body = g.pk[pi].t.b[n]
+    if body <= 0: continue
+    var rows: {Str: Int} = {}
+    ch_rows(&g, fs, &l, pi, body, body, &rows)
+    for name, pos in rows: ch_rows_report(g, &l, pi, body, name, pos)
+    var bs: {Str: [Int]} = {}
+    ch_batch(&g, fs, &l, pi, body, body, &bs)
+    for name, u in bs: ch_batch_report(g, &l, pi, body, name, u)
+
+fn ch_rows_report(g: tc.Prog, var l: L, pi: Int, at: Int, name: Str, pos: Int):
+  tail_core.report(g, &l, at, pos, "clickhouselint", "chrowserrcheck: clickhouse " + name + ".Err() must be checked after " + name + ".Next()")
+
+fn ch_batch_report(g: tc.Prog, var l: L, pi: Int, at: Int, name: Str, u: [Int]):
+  if u[1] == 0 and u[2] == 0:
+    tail_core.report(g, &l, at, u[0], "clickhouselint", "chbatchclosecheck: clickhouse Batch " + name + " must be closed defensively with defer " + name + ".Close() after successful instantiation")
+
+fn ch_rows(var g: tc.Prog, fs: Fs, var l: L, pi: Int, n: Int, body: Int, var us: {Str: Int}):
+  let k = g.pk[pi].t.k[n]
+  if n != body and k == ast.N_FUNCLIT: return
+  if k == ast.N_ASSIGN:
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+      let name = ch_ident(g.pk[pi].t, x)
+      if name == "": continue
+      if name in us:
+        ch_rows_report(g, &l, pi, n, name, us[name])
+        us.remove(name)
+  elif k == ast.N_CALL:
+    let f = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR:
+      let name = ch_ident(g.pk[pi].t, g.pk[pi].t.a[f])
+      if name != "" and ch_obj(&g, fs, pi, g.pk[pi].t.a[f], "Rows"):
+        let sel = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f])
+        if sel == "Next" and not (name in us): us[name] = g.pk[pi].t.pos[n]
+        elif sel == "Err" and name in us: us.remove(name)
+  for i in 0..resolve.nkids(g.pk[pi].t, n): ch_rows(&g, fs, &l, pi, resolve.kid(g.pk[pi].t, n, i), body, &us)
+
+fn ch_batch(var g: tc.Prog, fs: Fs, var l: L, pi: Int, n: Int, body: Int, var us: {Str: [Int]}):
+  let k = g.pk[pi].t.k[n]
+  if n != body and k == ast.N_FUNCLIT: return
+  if k == ast.N_ASSIGN:
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+      let name = ch_ident(g.pk[pi].t, x)
+      if name == "": continue
+      if name == "_" and ch_obj(&g, fs, pi, x, "Batch"):
+        tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "clickhouselint", "chbatchclosecheck: clickhouse Batch assigned to blank identifier. Connection leak. clickhouse Batch must be instantiated and closed defensively with defer batch.Close() after successful instantiation")
+        continue
+      if name in us:
+        ch_batch_report(g, &l, pi, n, name, us[name])
+        us.remove(name)
+      if ch_obj(&g, fs, pi, x, "Batch"): us[name] = [g.pk[pi].t.pos[n], 0, 0]
+  elif k == ast.N_DEFER:
+    let call = g.pk[pi].t.a[n]
+    let f = g.pk[pi].t.a[call]
+    let fk = g.pk[pi].t.k[f]
+    if fk == ast.N_SELECTOR:
+      let name = ch_ident(g.pk[pi].t, g.pk[pi].t.a[f])
+      if name != "" and name in us and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Close": us[name][1] = 1
+    elif fk == ast.N_FUNCLIT:
+      let ps = g.pk[pi].t.b[g.pk[pi].t.a[f]]
+      if ps < 0 or ast.count(g.pk[pi].t, ps) == 0: ch_closure(g, pi, g.pk[pi].t.b[f], g.pk[pi].t.b[f], &us)
+  elif k == ast.N_RETURN:
+    if g.pk[pi].t.a[n] > 0:
+      for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+        let name = ch_ident(g.pk[pi].t, x)
+        if name != "" and name in us: us[name][2] = 1
+  for i in 0..resolve.nkids(g.pk[pi].t, n): ch_batch(&g, fs, &l, pi, resolve.kid(g.pk[pi].t, n, i), body, &us)
+
+fn ch_closure(g: tc.Prog, pi: Int, n: Int, body: Int, var us: {Str: [Int]}):
+  let k = g.pk[pi].t.k[n]
+  if n != body and k == ast.N_FUNCLIT: return
+  if k == ast.N_CALL:
+    let f = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Close":
+      let name = ch_ident(g.pk[pi].t, g.pk[pi].t.a[f])
+      if name != "" and name in us: us[name][1] = 1
+  for i in 0..resolve.nkids(g.pk[pi].t, n): ch_closure(g, pi, resolve.kid(g.pk[pi].t, n, i), body, &us)
