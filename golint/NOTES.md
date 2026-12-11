@@ -39,8 +39,9 @@ this file says where things are. Keep it current when you move things.
 | `bodyclose.vu` | bodyclose's isopen walk on `S` (SrcFuncs order: each declaration then its anonymous functions), check-consumption |
 | `errcheck.vu`, `ineff.vu`, `lints.vu` | errcheck, ineffassign, the opt-in linters (lll and the depguard call among them) |
 | `depguard.vu` | depguard's rule lists, gobwas/glob matching, allow/deny prefixes |
-| `revive.vu`, `revive_core.vu` | revive's driver: which rules run (`conf_of`), `//revive:disable` directives (`intervals`), the confidence cutoff, issues with a line range (`pkg.Issue.endp` -> `proc.Iss.lto`: printed source lines, JSON `LineRange`) |
-| `revive_a.vu`, `revive_b.vu`, `revive_c.vu` | revive's 23 default rules, one function each: naming and comments (a), control flow (b), errors and types (c); `names()` lists each file's rules |
+| `revive.vu`, `revive_core.vu` | revive's driver: which rules run (`conf_of`, `all_rules` in revive's order), the setup error (`setup_error`: unknown rule, exclude filters, each rule's `configure`; `cfg.Cfg.rv_err`, printed and exit 7 in main.report, JSON `Report.Error`), rules' `exclude` filters (`parse_filter`, on the absolute path), `//revive:disable` directives and the specify-disable-reason/-rule directives (`intervals`), the confidence cutoff, issues with a line range (`pkg.Issue.endp` -> `proc.Iss.lto`: printed source lines, JSON `LineRange`; `col0`: a line-only position). revive_core: `Fail`, `Ctx` (with the file's source, for Render), the arguments as golangci-lint hands them over (`atype`: the Go type a YAML scalar decodes to, `aint`, `aitems`, `agov`: fmt's %v) |
+| `revive_a.vu`, `revive_b.vu`, `revive_c.vu` | revive's 23 default rules, one function each: naming and comments (a), control flow (b), errors and types (c); `names()` lists each file's rules. revive_c also has revive's own type check as the typed rules see it: `bad_pkg` (no import at all without GOROOT: `std_importable`), `gen_obj` (generated files aren't in revive's package), `tainted` (an expression go/types would leave invalid), `rv_str` |
+| `revive_d.vu` .. `revive_g.vu` | the other 82 rules, each with `configure` (its Configure's error, from an `xx_opts(d, an) -> T throws` parser that `apply` reuses with a default): metrics, files and comments, add-constant (d); naming, imports, style, struct-tag, epoch-naming (e); control flow, identical-*, receivers, defer (f; `go_fmt_src`: Render of a function literal through fparse and the printer, positions hidden, `printer.tabwriter_fprint`); typed calls and API misuse (g; its own invalid-value model `inval`/`bad_vars` and `type_check_fails`, revive's first-caller type error) |
 | `gocritic.vu` | gocritic's driver: `all_checkers` (go-critic v0.15.0's 108 with their tags), `conf_of` (golangci-lint's choice of checkers and its warnings/errors, params lowercased), `run` (per file, each checker, issues "name: text" with `pkg.text_fix` for fixes), `check` (the dispatcher; rule groups' reports sorted by message) |
 | `gc_core.vu` | gocritic's shared helpers: `C` (the file, its nodes, bodies, expressions and statements walked once), `warn`/`warn_fix`, params, types (`ty`, `rec_type`: the type go/types records for an untyped constant), `node_str` (astfmt), `aeq` (astequal), `side_free`, `is_type_expr`, sizes (`sizeof` as gc on arm64) |
 | `gc_a.vu`, `gc_b.vu`, `gc_c.vu`, `gc_d.vu`, `gc_e.vu` | the Go checkers: the 22 default ones (a), the next 14 non-default (b: hugeParam, rangeValCopy, commentedOutCode ...), 21 more (c), appendCombine .. typeUnparen (d), boolExprSimplify on a copied tree (e) |
@@ -64,6 +65,20 @@ issues only one tool reports), `rvcmp.sh VGOLINT RULE...` (revive rules against 
 `fullcmp.sh DIR CONFIG` (text and JSON, as sorted issue blocks). Give golangci-lint an empty cache
 for each run (`GOLANGCI_LINT_CACHE=$(mktemp -d)`): its cache doesn't notice a change of revive's
 settings.
+
+## revive
+
+- Compare: the session's scratch `vglrv/` has `cmp.sh DIR` (both tools, text and JSON, stderr, exit
+  code; `CFG=` a config, `NORM=1` normalizes what golangci-lint itself chooses at random:
+  confusing-naming's file of a pair, package-naming's file), `rule.sh RULE [ARGS]` (one rule on the
+  corpus modules), `full.sh` (eight modules, all rules and the defaults, GOROOT unset and set),
+  `sink.yml` (35 rules with arguments). Run golangci-lint with GOROOT unset and set: revive's typed
+  rules differ (revive_c.bad_pkg).
+- golangci-lint isn't repeatable where revive lints files concurrently with shared state
+  (confusing-naming, string-format's callback), checks only the first file it lints (package-naming),
+  gives its type-check error to the first caller only (epoch-naming, time-equal, inefficient-map-lookup:
+  revive_g.type_check_fails takes the likelier outcome), and sorts with a comparator for which column 0
+  equals every column (line-only issues land anywhere on their line).
 
 ## gofmt
 
