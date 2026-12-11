@@ -1,0 +1,36 @@
+# testpackage (github.com/maratori/testpackage v1.1.2, as golangci-lint 2.14.0 runs it): _test.go
+# files should be in a package named with _test, unless the file's absolute path matches
+# skip-regexp or the package is one of allow-packages.
+
+import ast
+import pkg
+import tc
+import cfg
+import rx
+import resyntax
+import t2
+
+fn skip_re(c: cfg.Cfg) -> Str:
+  return t2.sstr(c, "testpackage", "skip-regexp", "(export|internal)_test\\.go")
+
+# The error running testpackage gives with these settings, "" for none.
+fn run_err(c: cfg.Cfg) -> Str:
+  let e = resyntax.check(skip_re(c))
+  if e != "": return "testpackage: " + e
+  return ""
+
+fn run(g: tc.Prog, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var out: [pkg.Issue]):
+  if run_err(c) != "": return
+  let re = rx.compile(skip_re(c))
+  var allowed = ["main"]
+  # (an empty list keeps the default: mapstructure leaves the slice alone)
+  let ap = t2.sstrs(c, "testpackage", "allow-packages")
+  if ap.len > 0: allowed = ",".join(ap).split(",")
+  for fi in 0..p.paths.len:
+    let path = cfg.abs_path(c.cwd, p.paths[fi])
+    if not path.endswith("_test.go") or rx.matches(re, path): continue
+    let root = g.pk[pi].roots[fi]
+    let id = g.pk[pi].t.a[root]
+    let name = t2.nm(g, pi, id)
+    if name in allowed or name.endswith("_test"): continue
+    out.push(pkg.Issue(g.pk[pi].t.file[id], g.pk[pi].t.pos[id], "testpackage", "package should be `" + name + "_test` instead of `" + name + "`", out.len))
