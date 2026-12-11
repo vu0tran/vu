@@ -23,7 +23,7 @@ import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["asasalint", "cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
+  return ["asasalint", "bidichk", "cyclop", "err113", "errname", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -34,6 +34,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "cyclop"): cyclop(g, &l, p, c)
   if cfg.is_enabled(c, "errname"): errname(&g, fs, &l, p)
   if cfg.is_enabled(c, "asasalint"): asasalint(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "bidichk"): bidichk(g, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
   if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
@@ -1672,3 +1673,28 @@ fn as_type(var g: tc.Prog, fs: Fs, dpi: Int, te0: Int, ty: Int) -> Str:
   if k == ast.N_STAR and tk == tc.TY_PTR: return "*" + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], g.ta[ty])
   if k == ast.N_MAPTYPE and tk == tc.TY_MAP: return "map[" + as_type(&g, fs, dpi, g.pk[dpi].t.a[te], g.ta[ty]) + "]" + as_type(&g, fs, dpi, g.pk[dpi].t.b[te], g.tb[ty])
   return tc.type_str(&g, fs, ty, "")
+
+# ---- bidichk (breml/bidichk)
+
+fn bidichk(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let keys = ["left-to-right-embedding", "right-to-left-embedding", "pop-directional-formatting", "left-to-right-override", "right-to-left-override", "left-to-right-isolate", "right-to-left-isolate", "first-strong-isolate", "pop-directional-isolate"]
+  let runes = [0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+  var on: [Bool] = []
+  var any_set = false
+  for k in keys:
+    let b = tail_core.sbool(c, "bidichk", k, false)
+    on.push(b)
+    if b: any_set = true
+  var pats: [Str] = []
+  var names: [Str] = []
+  for i in 0..keys.len:
+    if any_set and not on[i]: continue
+    pats.push(chr(runes[i]))
+    names.push(keys[i].upper())
+  for fi in 0..p.roots.len:
+    let src = p.srcs[fi]
+    for i in 0..pats.len:
+      var st = src.find(pats[i])
+      while st >= 0:
+        tail_core.report(g, &l, p.roots[fi], st, "bidichk", "found dangerous unicode character sequence " + names[i])
+        st = src.find(pats[i], st + pats[i].len)
