@@ -197,6 +197,9 @@ type Prog:
   pkinds: {Int: Int} = {}   # (printf.name_and_kind: each object's print kind, -1 none)
   stream: Bool = false      # the linted files are read through mfile (main.stream_lint)
   dps: [Shared[DepPkg]] = []   # (Pk.dpi: a package's files, from dsrc)
+  inl_src: {Str: Str} = {}   # (vet_inline: imported files with a //go:fix inline directive, by path; others "")
+  inl_obj: {Int: Int} = {}   # (vet_inline: whether an object is marked //go:fix inline)
+  inl_gover: {Str: Str} = {} # (vet_inline: a module folder's Go version)
   # (the imported packages' cache: its folder, "" off, and what its keys hold besides a folder: the
   # Go version and the build tags; read_dep)
   dcache: Str = ""

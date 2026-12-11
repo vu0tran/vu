@@ -8,6 +8,7 @@ import pkg
 import format
 import resolve
 import vet
+import vet_inline
 import gossa
 import gofmt
 import vet_g6
@@ -884,3 +885,4 @@ fn run(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, nodes: [Int], parent: [
   if "reflectvaluecompare" in on: reflectvaluecompare(&g, &v, nodes)
   if "shadow" in on: shadow(&g, fs, &v, p, setting(settings, "shadow", "strict", "false") == "true")
   if "sortslice" in on: sortslice(&g, fs, &v, p, nodes)
+  if "inline" in on: vet_inline.run(&g, fs, &v, p, nodes, parent, setting(settings, "inline", "allow_binding_decl", "false") == "true")

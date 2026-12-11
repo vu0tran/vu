@@ -1414,7 +1414,22 @@ fn composites(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int]):
     for e in ast.items(g.pk[pi].t, g.pk[pi].t.b[n]):
       if g.pk[pi].t.k[e] != ast.N_KEYVALUE: allkv = false
     if allkv: continue
-    report(g, &v, n, "composites", name + " struct literal uses unkeyed fields")
+    # (one value per field, all exported: the fix names them)
+    let elts = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    let fl = tc.tlist(g, u)
+    var fix = ""
+    if elts.len == fl.len and elts.len > 0:
+      var eds = ""
+      for i in 0..elts.len:
+        if not exported(g.oname[fl[i]]):
+          eds = ""
+          break
+        let at = g.pk[pi].t.pos[elts[i]]
+        if eds != "": eds += ","
+        eds += "{{\"Pos\":{at},\"End\":{at},\"NewText\":\"" + b64encode(g.oname[fl[i]] + ": ") + "\"}}"
+      if eds != "": fix = ",\"SuggestedFixes\":[{{\"Message\":\"Add field names to struct literal\",\"TextEdits\":[" + eds + "]}}]"
+    let r = 1000 + v.ranks.get("composites", 99)
+    v.out.push(pkg.Issue(g.pk[pi].t.file[n], g.pk[pi].t.pos[n], "govet", "composites: " + name + " struct literal uses unkeyed fields", r, -1, "", false, fix))
 
 fn root_ident(g: tc.Prog, pi: Int, n: Int) -> Int:
   var x = n

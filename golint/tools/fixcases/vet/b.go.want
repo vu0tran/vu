@@ -1,0 +1,9 @@
+package vet
+
+import "io/fs"
+
+import "os"
+
+func Write(name string) error {
+	return os.WriteFile(name, nil, 0o644)
+}
