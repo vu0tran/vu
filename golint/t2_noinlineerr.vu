@@ -1,0 +1,201 @@
+# noinlineerr (github.com/AlwxSin/noinlineerr v1.0.6): an error assigned in an if statement's init
+# and used in its condition. The fix moves the assignment before the if, printed as go/printer
+# prints the node (no comments, indent 0); none when it declares several names, or declares a name
+# the enclosing scope also declares.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+import fparse
+import printer
+from scan import T_ASSIGN, T_DEFINE, K_TYPE
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  for n in w.nodes:
+    if g.pk[pi].t.k[n] != ast.N_IF: continue
+    let init = g.pk[pi].t.a[n]
+    if init <= 0 or g.pk[pi].t.k[init] != ast.N_ASSIGN: continue
+    let lhs = t2.items(g, pi, g.pk[pi].t.a[init])
+    let tok = g.pk[pi].t.f[init]
+    for id in lhs:
+      if g.pk[pi].t.k[id] != ast.N_IDENT: continue
+      let o = t2.obj_of(g, pi, id)
+      if o < 0: continue
+      let name = t2.nm(g, pi, id)
+      if name == "_" or not is_error(&g, fs, o) or not used_in(g, pi, g.pk[pi].t.b[n], name): continue
+      var msg = "avoid inline error handling using `if err := ...; err != nil`; use plain assignment `err := ...`"
+      if tok == T_ASSIGN: msg = "avoid inline error handling using `if err = ...; err != nil`; use plain assignment `err = ...`"
+      let t = g.pk[pi].t
+      if lhs.len != 1 or (tok == T_DEFINE and shadowed(g, pi, w, n, name)):
+        out.push(pkg.Issue(t.file[id], t.pos[id], "noinlineerr", msg, out.len))
+        break
+      let text = print_stmt(t2.src_of(p, g, pi, init))
+      var ps: [Int] = [t.pos[n], t.pos[init]]
+      var es: [Int] = [t.pos[n], t.end[init] + 1]
+      var texts: [Str] = [text + "\n", ""]
+      let fix = ",\"SuggestedFixes\":[" + pkg.fix_obj("move err assignment outside if", ps, es, texts) + "]"
+      out.push(pkg.Issue(t.file[id], t.pos[id], "noinlineerr", msg, out.len, -1, "", false, fix))
+
+fn is_error(var g: tc.Prog, fs: Fs, o: Int) -> Bool:
+  let ty = tc.obj_type(&g, fs, o)
+  if ty <= 0: return false
+  if ty == g.error_t: return true
+  return tc.implements_error(&g, fs, ty)
+
+# ast.Inspect(cond) finds an identifier named name
+fn used_in(g: tc.Prog, pi: Int, cond: Int, name: Str) -> Bool:
+  for x in t2.sub(g, pi, cond):
+    if g.pk[pi].t.k[x] == ast.N_IDENT and t2.nm(g, pi, x) == name: return true
+  return false
+
+# whether the scope enclosing the if statement's own scope declares name (types.Scope.Lookup: the
+# whole scope, before or after the statement)
+fn shadowed(g: tc.Prog, pi: Int, w: vet.Walk, n: Int, name: Str) -> Bool:
+  let t = g.pk[pi].t
+  var x = w.parent[n]
+  while x > 0:
+    let k = t.k[x]
+    if k == ast.N_IF:
+      # an else if: the outer if's scope (its init's names)
+      return t.a[x] > 0 and stmt_declares(g, pi, t.a[x], name)
+    if k == ast.N_BLOCK:
+      if stmts_declare(g, pi, ast.items(t, t.a[x]), name): return true
+      let up = w.parent[x]
+      if up > 0 and (t.k[up] == ast.N_FUNCDECL or t.k[up] == ast.N_FUNCLIT): return func_declares(g, pi, up, name)
+      return false
+    if k == ast.N_CASE:
+      if stmts_declare(g, pi, ast.items(t, t.b[x]), name): return true
+      var sw = w.parent[x]
+      while sw > 0 and t.k[sw] != ast.N_TYPESWITCH and t.k[sw] != ast.N_SWITCH: sw = w.parent[sw]
+      if sw > 0 and t.k[sw] == ast.N_TYPESWITCH:
+        let guard = t.b[sw]
+        if guard > 0 and t.k[guard] == ast.N_ASSIGN:
+          for id in ast.items(t, t.a[guard]):
+            if t.k[id] == ast.N_IDENT and t2.nm(g, pi, id) == name and name != "_": return true
+      return false
+    if k == ast.N_COMM:
+      if stmts_declare(g, pi, ast.items(t, t.b[x]), name): return true
+      return t.a[x] > 0 and stmt_declares(g, pi, t.a[x], name)
+    x = w.parent[x]
+  return false
+
+fn stmts_declare(g: tc.Prog, pi: Int, sts: [Int], name: Str) -> Bool:
+  for s in sts:
+    if stmt_declares(g, pi, s, name): return true
+  return false
+
+fn stmt_declares(g: tc.Prog, pi: Int, s: Int, name: Str) -> Bool:
+  let t = g.pk[pi].t
+  let k = t.k[s]
+  if k == ast.N_LABELED: return stmt_declares(g, pi, t.b[s], name)
+  if k == ast.N_ASSIGN:
+    if t.f[s] != T_DEFINE: return false
+    for id in ast.items(t, t.a[s]):
+      if t.k[id] != ast.N_IDENT or t2.nm(g, pi, id) != name or name == "_": continue
+      let o = t2.obj_of(g, pi, id)
+      if o >= 0 and g.onode[o] == id: return true
+    return false
+  if k == ast.N_RANGE:
+    return false
+  if k == ast.N_DECLSTMT:
+    let gd = t.a[s]
+    for sp in ast.items(t, t.a[gd]):
+      if t.k[sp] == ast.N_VALUESPEC:
+        for id in ast.items(t, t.a[sp]):
+          if t2.nm(g, pi, id) == name and name != "_": return true
+      elif t.k[sp] == ast.N_TYPESPEC:
+        if t2.nm(g, pi, t.a[sp]) == name and name != "_": return true
+  return false
+
+# the function's own scope: receiver, type parameters, parameters, results
+fn func_declares(g: tc.Prog, pi: Int, f: Int, name: Str) -> Bool:
+  let t = g.pk[pi].t
+  if name == "_": return false
+  var ft = t.a[f]
+  var fields: [Int] = []
+  if t.k[f] == ast.N_FUNCDECL:
+    ft = t.c[f]
+    if t.a[f] > 0:
+      for fl in ast.items(t, t.a[f]):
+        fields.push(fl)
+        var rt = t.b[fl]
+        if rt > 0 and t.k[rt] == ast.N_STAR: rt = t.a[rt]
+        if rt > 0 and t.k[rt] == ast.N_INDEX:
+          for id in ast.items(t, t.b[rt]):
+            if t.k[id] == ast.N_IDENT and t2.nm(g, pi, id) == name: return true
+  for l in [t.a[ft], t.b[ft], t.c[ft]]:
+    if l > 0:
+      for fl in ast.items(t, l): fields.push(fl)
+  for fl in fields:
+    if t.k[fl] != ast.N_FIELD or t.a[fl] <= 0: continue
+    for id in ast.items(t, t.a[fl]):
+      if t2.nm(g, pi, id) == name: return true
+  return false
+
+# go/printer's text of a statement printed on its own (printer.Fprint: tabs for alignment), out of
+# a function body, with comments dropped
+fn print_stmt(src: Str) -> Str:
+  var err = ""
+  var ft = fparse.parse("package p\n\nfunc _() {{\n" + strip_comments(src) + "\n}}\n", &err)
+  if err != "": return src
+  let out = printer.fprint_tabs(&ft)
+  let a = out.find("func _() {{\n")
+  let b = out.rfind("\n}}")
+  if a < 0 or b < a: return src
+  let body = out[a + 11..b]
+  # one tab less on each line that doesn't start inside a raw string
+  var res = ""
+  var raw = false
+  var q: Byte = 0
+  var start = true
+  var i = 0
+  while i < body.len:
+    let ch = body[i]
+    if start and not raw and ch == '\t':
+      start = false
+      i += 1
+      continue
+    start = false
+    res += body[i..i + 1]
+    if raw:
+      if ch == '`': raw = false
+    elif q != 0:
+      if ch == '\\':
+        res += body[i + 1..i + 2]
+        i += 1
+      elif ch == q: q = 0
+    elif ch == '`': raw = true
+    elif ch == '"' or ch == '\'': q = ch
+    if ch == '\n': start = true
+    i += 1
+  return res
+
+# src without its comments (a line comment keeps its line break)
+fn strip_comments(src: Str) -> Str:
+  var out = ""
+  var i = 0
+  while i < src.len:
+    let ch = src[i]
+    if ch == '"' or ch == '\'' or ch == '`':
+      var j = i + 1
+      while j < src.len and src[j] != ch:
+        if src[j] == '\\' and ch != '`': j += 1
+        j += 1
+      out += src[i..min(j + 1, src.len)]
+      i = j + 1
+      continue
+    if ch == '/' and i + 1 < src.len and src[i + 1] == '/':
+      while i < src.len and src[i] != '\n': i += 1
+      continue
+    if ch == '/' and i + 1 < src.len and src[i + 1] == '*':
+      let e = src[i + 2..src.len].find("*/")
+      let body = src[i..(src.len if e < 0 else i + e + 4)]
+      out += "\n" if body.find("\n") >= 0 else " "
+      i += body.len
+      continue
+    out += src[i..i + 1]
+    i += 1
+  return out

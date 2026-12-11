@@ -30,7 +30,11 @@ type NK:
 
 fn name_and_kind(var g: tc.Prog, fs: Fs, pi: Int, p: P, call: Int) -> NK:
   let o = vet.callee(g, pi, call)
-  if o < 0: return NK(0, -1)
+  if o < 0:
+    # (a variable holding a function: a wrapper when a function literal assigned to it is one)
+    let vo = var_callee(g, pi, call)
+    if vo >= 0 and vo in p.kinds: return NK(p.kinds[vo], vo)
+    return NK(0, vo)
   let o2 = g.oorig[o]
   # (whether an object is one of the print functions doesn't change: g.pkinds, -1 for none)
   var pk = g.pkinds.get(o2, -2)
@@ -95,21 +99,99 @@ fn param_obj(g: tc.Prog, pi: Int, f: Int) -> Int:
   let ns = ast.items(g.pk[pi].t, names)
   return g.pk[pi].use[ns[ns.len - 1]]
 
+# typeutil.Callee's variable: f(...) or x.f(...) calling a func-typed variable or field
+fn var_callee(g: tc.Prog, pi: Int, call: Int) -> Int:
+  let f = unparen_p(g, pi, g.pk[pi].t.a[call])
+  var o = -1
+  if g.pk[pi].t.k[f] == ast.N_IDENT: o = g.pk[pi].use[f]
+  elif g.pk[pi].t.k[f] == ast.N_SELECTOR: o = g.pk[pi].sobj.get(f, -1)
+  if o >= 0 and g.ok[o] == tc.O_VAR: return o
+  return -1
+
+fn unparen_p(g: tc.Prog, pi: Int, n0: Int) -> Int:
+  var n = n0
+  while n > 0 and g.pk[pi].t.k[n] == ast.N_PAREN: n = g.pk[pi].t.a[n]
+  return n
+
+# the wrapper candidates in preorder: function declarations with bodies, and function literals
+# assigned to a variable, a field or an imported variable ("var f = func", "f := func", "f = func")
+fn candidates(g: tc.Prog, pi: Int, roots: [Int]) -> [Int]:
+  let t = g.pk[pi].t
+  var out: [Int] = []
+  for x in vet.preorder(t, roots):
+    let k = t.k[x]
+    if k == ast.N_FUNCDECL and t.d[x] >= 0: out.push(x)
+    elif k == ast.N_VALUESPEC and t.c[x] >= 0:
+      let names = ast.items(t, t.a[x])
+      let vals = ast.items(t, t.c[x])
+      for i in 0..vals.len:
+        if t.k[vals[i]] == ast.N_FUNCLIT and i < names.len: out.push(vals[i])
+    elif k == ast.N_ASSIGN:
+      let vals = ast.items(t, t.b[x])
+      for v in vals:
+        if t.k[v] == ast.N_FUNCLIT: out.push(v)
+  out.sort(by: fn(a, b) => t.pos[a] < t.pos[b])
+  return out
+
+# the variable a function literal is assigned to (-1)
+fn lit_var(g: tc.Prog, pi: Int, lit: Int, roots: [Int], var owner: {Int: Int}) -> Int:
+  if not (lit in owner): return -1
+  let t = g.pk[pi].t
+  let x = owner[lit]
+  var lhs = -1
+  if t.k[x] == ast.N_VALUESPEC:
+    let names = ast.items(t, t.a[x])
+    let vals = ast.items(t, t.c[x])
+    for i in 0..vals.len:
+      if vals[i] == lit and i < names.len: lhs = names[i]
+  else:
+    let ls = ast.items(t, t.a[x])
+    let vals = ast.items(t, t.b[x])
+    if ls.len != vals.len: return -1
+    for i in 0..vals.len:
+      if vals[i] == lit: lhs = ls[i]
+  if lhs < 0: return -1
+  var o = -1
+  if t.k[lhs] == ast.N_IDENT: o = g.pk[pi].use[lhs]
+  elif t.k[lhs] == ast.N_SELECTOR:
+    o = g.pk[pi].sobj.get(lhs, -1)
+    if o < 0: o = g.pk[pi].use[t.b[lhs]]
+  if o >= 0 and g.ok[o] == tc.O_VAR: return o
+  return -1
+
 fn find_wrappers(var g: tc.Prog, fs: Fs, pi: Int, var p: P, roots: [Int]):
   var ws: [W] = []
   var byobj: {Int: Int} = {}
-  for root in roots:
-    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
-      if g.pk[pi].t.k[d] != ast.N_FUNCDECL or g.pk[pi].t.d[d] < 0: continue
-      let o = g.pk[pi].use[g.pk[pi].t.b[d]]
-      if o < 0: continue
-      let ft = tc.obj_type(&g, fs, o)
+  var owner: {Int: Int} = {}
+  for x in vet.preorder(g.pk[pi].t, roots):
+    let k = g.pk[pi].t.k[x]
+    if k == ast.N_VALUESPEC and g.pk[pi].t.c[x] >= 0:
+      for v in ast.items(g.pk[pi].t, g.pk[pi].t.c[x]):
+        if g.pk[pi].t.k[v] == ast.N_FUNCLIT: owner[v] = x
+    elif k == ast.N_ASSIGN:
+      for v in ast.items(g.pk[pi].t, g.pk[pi].t.b[x]):
+        if g.pk[pi].t.k[v] == ast.N_FUNCLIT: owner[v] = x
+  for d in candidates(g, pi, roots):
+      var o = -1
+      var ft = 0
+      var ftn = -1
+      if g.pk[pi].t.k[d] == ast.N_FUNCDECL:
+        o = g.pk[pi].use[g.pk[pi].t.b[d]]
+        if o < 0: continue
+        ft = tc.obj_type(&g, fs, o)
+        ftn = g.pk[pi].t.c[d]
+      else:
+        o = lit_var(g, pi, d, roots, &owner)
+        if o < 0: continue
+        ft = vet.ty(g, pi, d)
+        ftn = g.pk[pi].t.a[d]
+      if ft <= 0 or g.tk[ft] != tc.TY_FUNC: continue
       if not tc.is_variadic(g, ft): continue
       let ps = tc.tlist(g, g.ta[ft])
       let last = ps[ps.len - 1]
       if g.tk[last] != tc.TY_SLICE or not empty_iface(&g, fs, g.ta[last]): continue
       # the parameter objects: the last field's last name, and the one before
-      let fields = ast.items(g.pk[pi].t, g.pk[pi].t.b[g.pk[pi].t.c[d]])
+      let fields = ast.items(g.pk[pi].t, g.pk[pi].t.b[ftn])
       if fields.len == 0: continue
       let args = param_obj(g, pi, fields[fields.len - 1])
       if args < 0: continue
@@ -125,7 +207,8 @@ fn find_wrappers(var g: tc.Prog, fs: Fs, pi: Int, var p: P, roots: [Int]):
       byobj[o] = ws.len
       ws.push(W(o, d, fmt_o, args, [], false))
   for wi in 0..ws.len:
-    let body = g.pk[pi].t.d[ws[wi].decl]
+    let wd = ws[wi].decl
+    let body = g.pk[pi].t.b[wd] if g.pk[pi].t.k[wd] == ast.N_FUNCLIT else g.pk[pi].t.d[wd]
     let nodes = vet.sub(g, pi, body)
     for n in nodes:
       if ws[wi].failed: break
@@ -687,7 +770,7 @@ fn run(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, roots: [Int], nodes: [Int]
     if g.pk[pi].t.k[n] != ast.N_CALL: continue
     let nk = name_and_kind(&g, fs, pi, p, n)
     if nk.k == 0: continue
-    let name = errcheck.full_name(&g, fs, nk.o)
+    let name = g.oname[nk.o] + "" if g.ok[nk.o] == tc.O_VAR else errcheck.full_name(&g, fs, nk.o)
     if nk.k == K_PRINTF or nk.k == K_ERRORF: check_printf(&g, fs, &v, pi, p, nk.k, n, name, gover)
     else: check_print(&g, fs, &v, pi, p, n, name)
   swap(&p.parent, &parent)

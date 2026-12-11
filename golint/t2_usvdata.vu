@@ -1,0 +1,209 @@
+# usestdlibvars v1.29.0's tables (pkg/analyzer/internal/mapping), as Go computes them: generated
+
+fn crypto_hash() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["BLAKE2b-256"] = "crypto.BLAKE2b_256.String()"
+  m["BLAKE2b-384"] = "crypto.BLAKE2b_384.String()"
+  m["BLAKE2b-512"] = "crypto.BLAKE2b_512.String()"
+  m["BLAKE2s-256"] = "crypto.BLAKE2s_256.String()"
+  m["MD4"] = "crypto.MD4.String()"
+  m["MD5"] = "crypto.MD5.String()"
+  m["MD5+SHA1"] = "crypto.MD5SHA1.String()"
+  m["RIPEMD-160"] = "crypto.RIPEMD160.String()"
+  m["SHA-1"] = "crypto.SHA1.String()"
+  m["SHA-224"] = "crypto.SHA224.String()"
+  m["SHA-256"] = "crypto.SHA256.String()"
+  m["SHA-384"] = "crypto.SHA384.String()"
+  m["SHA-512"] = "crypto.SHA512.String()"
+  m["SHA-512/224"] = "crypto.SHA512_224.String()"
+  m["SHA-512/256"] = "crypto.SHA512_256.String()"
+  m["SHA3-224"] = "crypto.SHA3_224.String()"
+  m["SHA3-256"] = "crypto.SHA3_256.String()"
+  m["SHA3-384"] = "crypto.SHA3_384.String()"
+  m["SHA3-512"] = "crypto.SHA3_512.String()"
+  return m
+
+fn http_method() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["CONNECT"] = "http.MethodConnect"
+  m["DELETE"] = "http.MethodDelete"
+  m["GET"] = "http.MethodGet"
+  m["HEAD"] = "http.MethodHead"
+  m["OPTIONS"] = "http.MethodOptions"
+  m["PATCH"] = "http.MethodPatch"
+  m["POST"] = "http.MethodPost"
+  m["PUT"] = "http.MethodPut"
+  m["TRACE"] = "http.MethodTrace"
+  return m
+
+fn http_status() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["100"] = "http.StatusContinue"
+  m["101"] = "http.StatusSwitchingProtocols"
+  m["102"] = "http.StatusProcessing"
+  m["103"] = "http.StatusEarlyHints"
+  m["200"] = "http.StatusOK"
+  m["201"] = "http.StatusCreated"
+  m["202"] = "http.StatusAccepted"
+  m["203"] = "http.StatusNonAuthoritativeInfo"
+  m["204"] = "http.StatusNoContent"
+  m["205"] = "http.StatusResetContent"
+  m["206"] = "http.StatusPartialContent"
+  m["207"] = "http.StatusMultiStatus"
+  m["208"] = "http.StatusAlreadyReported"
+  m["226"] = "http.StatusIMUsed"
+  m["300"] = "http.StatusMultipleChoices"
+  m["301"] = "http.StatusMovedPermanently"
+  m["302"] = "http.StatusFound"
+  m["303"] = "http.StatusSeeOther"
+  m["304"] = "http.StatusNotModified"
+  m["305"] = "http.StatusUseProxy"
+  m["307"] = "http.StatusTemporaryRedirect"
+  m["308"] = "http.StatusPermanentRedirect"
+  m["400"] = "http.StatusBadRequest"
+  m["401"] = "http.StatusUnauthorized"
+  m["402"] = "http.StatusPaymentRequired"
+  m["403"] = "http.StatusForbidden"
+  m["404"] = "http.StatusNotFound"
+  m["405"] = "http.StatusMethodNotAllowed"
+  m["406"] = "http.StatusNotAcceptable"
+  m["407"] = "http.StatusProxyAuthRequired"
+  m["408"] = "http.StatusRequestTimeout"
+  m["409"] = "http.StatusConflict"
+  m["410"] = "http.StatusGone"
+  m["411"] = "http.StatusLengthRequired"
+  m["412"] = "http.StatusPreconditionFailed"
+  m["413"] = "http.StatusRequestEntityTooLarge"
+  m["414"] = "http.StatusRequestURITooLong"
+  m["415"] = "http.StatusUnsupportedMediaType"
+  m["416"] = "http.StatusRequestedRangeNotSatisfiable"
+  m["417"] = "http.StatusExpectationFailed"
+  m["418"] = "http.StatusTeapot"
+  m["421"] = "http.StatusMisdirectedRequest"
+  m["422"] = "http.StatusUnprocessableEntity"
+  m["423"] = "http.StatusLocked"
+  m["424"] = "http.StatusFailedDependency"
+  m["425"] = "http.StatusTooEarly"
+  m["426"] = "http.StatusUpgradeRequired"
+  m["428"] = "http.StatusPreconditionRequired"
+  m["429"] = "http.StatusTooManyRequests"
+  m["431"] = "http.StatusRequestHeaderFieldsTooLarge"
+  m["451"] = "http.StatusUnavailableForLegalReasons"
+  m["500"] = "http.StatusInternalServerError"
+  m["501"] = "http.StatusNotImplemented"
+  m["502"] = "http.StatusBadGateway"
+  m["503"] = "http.StatusServiceUnavailable"
+  m["504"] = "http.StatusGatewayTimeout"
+  m["505"] = "http.StatusHTTPVersionNotSupported"
+  m["506"] = "http.StatusVariantAlsoNegotiates"
+  m["507"] = "http.StatusInsufficientStorage"
+  m["508"] = "http.StatusLoopDetected"
+  m["510"] = "http.StatusNotExtended"
+  m["511"] = "http.StatusNetworkAuthenticationRequired"
+  return m
+
+fn rpc_path() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["/_goRPC_"] = "rpc.DefaultRPCPath"
+  m["/debug/rpc"] = "rpc.DefaultDebugPath"
+  return m
+
+fn time_weekday() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["Friday"] = "time.Friday.String()"
+  m["Monday"] = "time.Monday.String()"
+  m["Saturday"] = "time.Saturday.String()"
+  m["Sunday"] = "time.Sunday.String()"
+  m["Thursday"] = "time.Thursday.String()"
+  m["Tuesday"] = "time.Tuesday.String()"
+  m["Wednesday"] = "time.Wednesday.String()"
+  return m
+
+fn time_month() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["April"] = "time.April.String()"
+  m["August"] = "time.August.String()"
+  m["December"] = "time.December.String()"
+  m["February"] = "time.February.String()"
+  m["January"] = "time.January.String()"
+  m["July"] = "time.July.String()"
+  m["June"] = "time.June.String()"
+  m["March"] = "time.March.String()"
+  m["May"] = "time.May.String()"
+  m["November"] = "time.November.String()"
+  m["October"] = "time.October.String()"
+  m["September"] = "time.September.String()"
+  return m
+
+fn time_layout() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["01/02 03:04:05PM '06 -0700"] = "time.Layout"
+  m["02 Jan 06 15:04 -0700"] = "time.RFC822Z"
+  m["02 Jan 06 15:04 MST"] = "time.RFC822"
+  m["15:04:05"] = "time.TimeOnly"
+  m["2006-01-02"] = "time.DateOnly"
+  m["2006-01-02 15:04:05"] = "time.DateTime"
+  m["2006-01-02T15:04:05.999999999Z07:00"] = "time.RFC3339Nano"
+  m["2006-01-02T15:04:05Z07:00"] = "time.RFC3339"
+  m["3:04PM"] = "time.Kitchen"
+  m["Jan _2 15:04:05"] = "time.Stamp"
+  m["Jan _2 15:04:05.000"] = "time.StampMilli"
+  m["Jan _2 15:04:05.000000"] = "time.StampMicro"
+  m["Jan _2 15:04:05.000000000"] = "time.StampNano"
+  m["Mon Jan 02 15:04:05 -0700 2006"] = "time.RubyDate"
+  m["Mon Jan _2 15:04:05 2006"] = "time.ANSIC"
+  m["Mon Jan _2 15:04:05 MST 2006"] = "time.UnixDate"
+  m["Mon, 02 Jan 2006 15:04:05 -0700"] = "time.RFC1123Z"
+  m["Mon, 02 Jan 2006 15:04:05 MST"] = "time.RFC1123"
+  m["Monday, 02-Jan-06 15:04:05 MST"] = "time.RFC850"
+  return m
+
+fn sql_level() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["Read Committed"] = "sql.LevelReadCommitted.String()"
+  m["Read Uncommitted"] = "sql.LevelReadUncommitted.String()"
+  m["Repeatable Read"] = "sql.LevelRepeatableRead.String()"
+  m["Write Committed"] = "sql.LevelWriteCommitted.String()"
+  return m
+
+fn tls_scheme() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["ECDSAWithP256AndSHA256"] = "tls.ECDSAWithP256AndSHA256.String()"
+  m["ECDSAWithP384AndSHA384"] = "tls.ECDSAWithP384AndSHA384.String()"
+  m["ECDSAWithP521AndSHA512"] = "tls.ECDSAWithP521AndSHA512.String()"
+  m["ECDSAWithSHA1"] = "tls.ECDSAWithSHA1.String()"
+  m["Ed25519"] = "tls.Ed25519.String()"
+  m["PKCS1WithSHA1"] = "tls.PKCS1WithSHA1.String()"
+  m["PKCS1WithSHA256"] = "tls.PKCS1WithSHA256.String()"
+  m["PKCS1WithSHA384"] = "tls.PKCS1WithSHA384.String()"
+  m["PKCS1WithSHA512"] = "tls.PKCS1WithSHA512.String()"
+  m["PSSWithSHA256"] = "tls.PSSWithSHA256.String()"
+  m["PSSWithSHA384"] = "tls.PSSWithSHA384.String()"
+  m["PSSWithSHA512"] = "tls.PSSWithSHA512.String()"
+  return m
+
+fn constant_kind() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["Bool"] = "constant.Bool.String()"
+  m["Complex"] = "constant.Complex.String()"
+  m["Float"] = "constant.Float.String()"
+  m["Int"] = "constant.Int.String()"
+  m["String"] = "constant.String.String()"
+  return m
+
+fn time_date_month() -> {Str: Str}:
+  var m: {Str: Str} = {}
+  m["1"] = "time.January"
+  m["10"] = "time.October"
+  m["11"] = "time.November"
+  m["12"] = "time.December"
+  m["2"] = "time.February"
+  m["3"] = "time.March"
+  m["4"] = "time.April"
+  m["5"] = "time.May"
+  m["6"] = "time.June"
+  m["7"] = "time.July"
+  m["8"] = "time.August"
+  m["9"] = "time.September"
+  return m
+

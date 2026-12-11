@@ -1,0 +1,80 @@
+# gosec v2.29.0's G113 (analyzers/request_smuggling.go): Transfer-Encoding and Content-Length both
+# set on one response writer's header.
+
+import tc
+import gossa
+import gs_ssautil
+import gs_httputil
+from gossa import S, V_PARAM, I_CALL, I_PHI, I_UNOP, I_FIELDADDR
+from gs_core import HIGH
+
+type Tr:
+  te: Bool = false
+  cl: Bool = false
+  tepos: Int = -1
+  clpos: Int = -1
+  fnid: Int = -1
+
+fn is_header_method_call(g: tc.Prog, s: S, c: Int) -> Bool:
+  let f = gossa.static_callee(s, c)
+  if f >= 0: return s.fns[f].name == "Header"
+  if s.vi[c] >= 0: return g.oname[s.vi[c]] == "Header"
+  return false
+
+fn find_writer(g: tc.Prog, s: S, call: Int) -> Int:
+  let args = gs_httputil.call_args(s, call)
+  if args.len == 0: return -1
+  var r = args[0]
+  for _ in 0..5:
+    if r < 0: return -1
+    let k = s.vk[r]
+    if k == I_CALL:
+      if is_header_method_call(g, s, r):
+        if s.vi[r] >= 0: return s.vops[r][0]
+        let a = gs_httputil.call_args(s, r)
+        if a.len > 0: return a[0]
+        return -1
+      let a = gs_httputil.call_args(s, r)
+      if a.len > 0: r = a[0]
+      else: return -1
+    elif k == I_PHI:
+      if s.vops[r].len > 0: r = s.vops[r][0]
+      else: return -1
+    elif k == V_PARAM or k == I_UNOP or k == I_FIELDADDR: return r
+    else: return -1
+  return -1
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var ops: {Int: Tr} = {}
+  var order: [Int] = []
+  for f in c.funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_CALL: continue
+        let callee = gossa.static_callee(s, x)
+        if callee < 0 or s.fns[callee].name != "Set": continue
+        if not gs_httputil.named_is(g, gs_httputil.recv_type(s, callee), "net/http", "Header"): continue
+        let args = gs_httputil.call_args(s, x)
+        if args.len < 3: continue
+        let key = gs_httputil.string_const(&g, fs, s, args[1])
+        if key == "": continue
+        let w = find_writer(g, s, x)
+        if w < 0: continue
+        if not (w in ops):
+          ops[w] = Tr()
+          order.push(w)
+        let lk = key.lower()
+        if lk == "transfer-encoding":
+          ops[w].te = true
+          ops[w].tepos = s.vpos[x]
+          ops[w].fnid = f
+        elif lk == "content-length":
+          ops[w].cl = true
+          ops[w].clpos = s.vpos[x]
+          ops[w].fnid = f
+  for w in order:
+    let t = ops[w]
+    if t.te and t.cl:
+      var pos = t.clpos
+      if t.tepos > t.clpos: pos = t.tepos
+      gs_ssautil.report(&c, s, t.fnid, pos, "G113", "Setting both Transfer-Encoding and Content-Length headers may enable request smuggling attacks", HIGH, HIGH)

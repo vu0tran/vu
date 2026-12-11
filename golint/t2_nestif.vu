@@ -1,0 +1,115 @@
+# nestif (nakabonne/nestif v0.3.1): if statements with complex nested blocks, reported at the start
+# of the if's line.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import gc_core
+import t2
+import fparse
+import printer
+import scan
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let minc = t2.sint(c, "nestif", "min-complexity", 5)
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    if t.k[n] != ast.N_FUNCDECL or t.d[n] <= 0: continue
+    for s in ast.items(t, t.a[t.d[n]]): check_stmt(g, pi, p, s, minc, &out)
+
+# the outermost if statements of a function's statement (ast.Inspect stops at each)
+fn check_stmt(g: tc.Prog, pi: Int, p: pkg.Pkg, s: Int, minc: Int, var out: [pkg.Issue]):
+  let t = g.pk[pi].t
+  var st = [s]
+  while st.len > 0:
+    let n = st.pop()
+    if t.k[n] == ast.N_IF:
+      check_if(g, pi, p, n, minc, &out)
+      continue
+    vet.push_kids(t, n, &st)
+
+type V:
+  cx: Int
+  nesting: Int
+  elseifs: {Int: Bool}
+
+fn check_if(g: tc.Prog, pi: Int, p: pkg.Pkg, n: Int, minc: Int, var out: [pkg.Issue]):
+  var v = V(0, 0, {})
+  walk(g.pk[pi].t, &v, n)
+  if v.cx < minc: return
+  let t = g.pk[pi].t
+  let fi = t.file[n]
+  let ln = pkg.line_of(p.lines[fi], t.pos[n])
+  let ls = p.lines[fi][ln - 1]
+  let c = t.b[n]
+  var cond = print_cond(p.srcs[t.file[c]][t.pos[c]..t.end[c]])
+  if cond.len == 0:
+    var lines: [Str] = []
+    for l in gc_core.node_str(p, g, pi, c).split("\n"): lines.push(l.lstrip("\t"))
+    cond = "\n".join(lines)
+  t2.issue(g, pi, &out, n, ls, "nestif", "`if " + cond + "` has complex nested blocks (complexity: {v.cx})")
+
+fn walk(t: ast.Ast, var v: V, n: Int):
+  if n <= 0: return
+  if t.k[n] != ast.N_IF:
+    var st: [Int] = []
+    vet.push_kids(t, n, &st)
+    var i = st.len - 1
+    while i >= 0:
+      walk(t, &v, st[i])
+      i -= 1
+    return
+  if v.elseifs.get(n, false): v.cx += 1
+  else: v.cx += v.nesting
+  v.nesting += 1
+  walk(t, &v, t.c[n])
+  v.nesting -= 1
+  let e = t.d[n]
+  if e > 0:
+    if t.k[e] == ast.N_BLOCK:
+      v.cx += 1
+      v.nesting += 1
+      walk(t, &v, e)
+      v.nesting -= 1
+    elif t.k[e] == ast.N_IF:
+      v.elseifs[e] = true
+      walk(t, &v, e)
+
+# The condition as nestif prints it: printer.Config{}.Fprint with the file's positions. Its
+# tabwriter has tabwidth 0 and padchar '\t', so it writes no padding at all: no indentation and no
+# alignment (only the text of the cells, and escaped text as it is).
+fn print_cond(src: Str) -> Str:
+  var t = fparse.new_ft()
+  var err = ""
+  let x = fparse.parse_expr_into(&t, src, &err)
+  if err.len > 0 or x < 0: return ""
+  var lines: [Int] = [0]
+  for i in 0..src.len:
+    if src[i] == '\n' and i + 1 < src.len: lines.push(i + 1)
+  t.lines = lines
+  t.size = src.len
+  printer.build_lmap(&t)
+  t.comments = []
+  var p = printer.new_pr(false)
+  printer.next_comment(&p, t)
+  printer.expr(&p, t, x)
+  p.isemi = false
+  printer.flush(&p, t, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  let s = p.out
+  var out = ""
+  var esc = false
+  var from = 0
+  for i in 0..s.len:
+    let ch = int(s[i])
+    if ch == 255:
+      out += s[from..i]
+      from = i + 1
+      esc = not esc
+    elif not esc and (ch == 9 or ch == 11 or ch == 12):
+      out += s[from..i]
+      if ch == 12: out += "\n"
+      from = i + 1
+  out += s[from..s.len]
+  return printer.trim_text(out)

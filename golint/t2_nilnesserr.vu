@@ -1,0 +1,169 @@
+# nilnesserr (github.com/alingse/nilnesserr v0.2.0) over the package's SSA: after "if err != nil",
+# returning (or passing to a call) another error value known to be nil. Its walk is nilness's (a
+# copy of x/tools' passes/nilness without the reports), with a second stack of checked errors.
+
+import tc
+import pkg
+import gossa
+import t2
+import vet_ssa
+from gossa import S, V_FUNC, I_CALL, I_RETURN, I_IF, I_BINOP, I_UNOP, I_EXTRACT, I_TYPEASSERT, I_CHANGEIFACE, I_SLICE, I_ALLOC, I_INDEXADDR, I_STORE
+from scan import T_EQL, T_NEQ, T_NOT
+
+type Ne:
+  seen: {Int: Bool}
+  out: [pkg.Issue]
+  keys: {Str: Bool}
+  file: Int
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var out: [pkg.Issue]):
+  for f in t2.src_funcs(g, s):
+    if s.fns[f].blocks.len == 0: continue
+    var ne = Ne({}, [], {}, s.fns[f].file)
+    visit(&g, fs, s, &ne, s.fns[f].blocks[0], [], [], [], [])
+    for is in ne.out: out.push(pkg.Issue(is.file, is.pos, "nilnesserr", is.msg + "", out.len))
+
+fn report(var ne: Ne, pos: Int, msg: Str):
+  let key = "{pos}:" + msg
+  if key in ne.keys: return
+  ne.keys[key] = true
+  ne.out.push(pkg.Issue(ne.file, pos, "nilnesserr", msg + "", ne.out.len))
+
+fn is_err(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  return v >= 0 and tc.implements_error(&g, fs, s.vt[v])
+
+fn is_const_nil(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  return v >= 0 and s.vk[v] == gossa.V_CONST and vet_ssa.is_nil_const(&g, fs, s, v)
+
+fn check_value(var g: tc.Prog, fs: Fs, s: S, fv: [Int], fn_: [Int], ev: [Int], en: [Int], v: Int) -> Bool:
+  if not is_err(&g, fs, s, v) or is_const_nil(&g, fs, s, v): return false
+  if vet_ssa.nilness_of(&g, fs, s, fv, fn_, v) != vet_ssa.NN_NIL: return false
+  var j = ev.len - 1
+  while j >= 0:
+    if ev[j] == v: return false
+    if en[j] == vet_ssa.NN_NONNIL: return true
+    j -= 1
+  return false
+
+fn check_block(var g: tc.Prog, fs: Fs, s: S, var ne: Ne, b: Int, fv: [Int], fn_: [Int], ev: [Int], en: [Int]):
+  for x in vet_ssa.live(s, b):
+    let pos = s.vpos[x]
+    if pos < 0: continue
+    let k = s.vk[x]
+    if k == I_RETURN:
+      for v in s.vops[x]:
+        if check_value(&g, fs, s, fv, fn_, ev, en, v): report(&ne, pos, "return a nil value error after check error")
+    elif k == I_CALL:
+      let ops = s.vops[x]
+      for i in 1..ops.len:
+        if check_value(&g, fs, s, fv, fn_, ev, en, ops[i]): report(&ne, pos, "call function with a nil value error after check error")
+      for v in variadic_values(&g, fs, s, x):
+        if check_value(&g, fs, s, fv, fn_, ev, en, v): report(&ne, pos, "call variadic function with a nil value error after check error")
+
+# the values stored into a call's implicit ...-slice (new [n]T; &t[i]; *p = v; t[:])
+fn variadic_values(var g: tc.Prog, fs: Fs, s: S, call: Int) -> [Int]:
+  var out: [Int] = []
+  let ops = s.vops[call]
+  let fv = ops[0]
+  if fv < 0 or s.vk[fv] != V_FUNC or s.vi[call] >= 0: return out
+  if not gossa.sig_variadic(&g, fs, s.vt[fv]): return out
+  if ops.len < 2: return out
+  let last = ops[ops.len - 1]
+  if last < 0 or s.vk[last] != I_SLICE: return out
+  let so = s.vops[last]
+  if so[1] >= 0 or so[2] >= 0 or so[3] >= 0: return out
+  let a = so[0]
+  if a < 0 or s.vk[a] != I_ALLOC: return out
+  let pt = s.vt[a]
+  if pt <= 0 or g.tk[pt] != tc.TY_PTR: return out
+  let e = g.ta[pt]
+  if e <= 0 or g.tk[e] != tc.TY_ARRAY: return out
+  for r in s.refs[a]:
+    if s.vdead[r] or s.vk[r] != I_INDEXADDR: continue
+    for r2 in s.refs[r]:
+      if s.vdead[r2] or s.vk[r2] != I_STORE: continue
+      var v = s.vops[r2][1]
+      if v >= 0 and s.vk[v] == I_CHANGEIFACE: v = s.vops[v][0]
+      out.push(v)
+  return out
+
+fn cp(xs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(x)
+  return out
+
+fn visit(var g: tc.Prog, fs: Fs, s: S, var ne: Ne, b: Int, fv: [Int], fn_: [Int], ev: [Int], en: [Int]):
+  if b in ne.seen: return
+  ne.seen[b] = true
+  check_block(&g, fs, s, &ne, b, fv, fn_, ev, en)
+  let kids = s.bkids[b]
+  let li = vet_ssa.last_instr(s, b)
+  if li >= 0 and s.vk[li] == I_IF:
+    let cond = s.vops[li][0]
+    if cond >= 0 and s.vk[cond] == I_BINOP and (s.vi[cond] == T_EQL or s.vi[cond] == T_NEQ):
+      var tsucc = s.bsucc[b][0]
+      var fsucc = s.bsucc[b][1]
+      if s.vi[cond] == T_NEQ:
+        tsucc = s.bsucc[b][1]
+        fsucc = s.bsucc[b][0]
+      let x = s.vops[cond][0]
+      let y = s.vops[cond][1]
+      var errv = -1
+      if is_err(&g, fs, s, x) and is_const_nil(&g, fs, s, y): errv = x
+      elif is_err(&g, fs, s, y) and is_const_nil(&g, fs, s, x): errv = y
+      let xnil = vet_ssa.nilness_of(&g, fs, s, fv, fn_, x)
+      let ynil = vet_ssa.nilness_of(&g, fs, s, fv, fn_, y)
+      if ynil != vet_ssa.NN_UNKNOWN and xnil != vet_ssa.NN_UNKNOWN and (xnil == vet_ssa.NN_NIL or ynil == vet_ssa.NN_NIL):
+        let skip = fsucc if xnil == ynil else tsucc
+        for d in kids:
+          if d == skip and s.bpred[d].len == 1: continue
+          visit(&g, fs, s, &ne, d, fv, fn_, ev, en)
+        return
+      if xnil == vet_ssa.NN_NIL or ynil == vet_ssa.NN_NIL:
+        var nv: [Int] = []
+        var v = y if xnil == vet_ssa.NN_NIL else x
+        nv.push(v)
+        while v >= 0 and s.vk[v] == I_CHANGEIFACE:
+          v = s.vops[v][0]
+          nv.push(v)
+        for d in kids:
+          var fv2 = cp(fv)
+          var fn2 = cp(fn_)
+          var ev2 = cp(ev)
+          var en2 = cp(en)
+          if s.bpred[d].len == 1:
+            if d == tsucc:
+              for w in nv:
+                fv2.push(w)
+                fn2.push(vet_ssa.NN_NIL)
+              if errv >= 0:
+                ev2.push(errv)
+                en2.push(vet_ssa.NN_NIL)
+            elif d == fsucc:
+              for w in nv:
+                fv2.push(w)
+                fn2.push(vet_ssa.NN_NONNIL)
+              if errv >= 0:
+                ev2.push(errv)
+                en2.push(vet_ssa.NN_NONNIL)
+          visit(&g, fs, s, &ne, d, fv2, fn2, ev2, en2)
+        return
+  if li >= 0 and s.vk[li] == I_IF:
+    var cond = s.vops[li][0]
+    var fsucc = s.bsucc[b][1]
+    if cond >= 0 and s.vk[cond] == I_UNOP and s.vi[cond] == T_NOT:
+      cond = s.vops[cond][0]
+      fsucc = s.bsucc[b][0]
+    if cond >= 0 and s.vk[cond] == I_EXTRACT and s.vi[cond] == 1:
+      let ta = s.vops[cond][0]
+      if ta >= 0 and s.vk[ta] == I_TYPEASSERT and vet_ssa.nillable_assert(&g, fs, s.vi[ta]):
+        for r in s.refs[ta]:
+          if s.vdead[r] or s.vk[r] != I_EXTRACT or s.vi[r] != 0 or s.vops[r][0] != ta: continue
+          for d in kids:
+            if s.bpred[d].len == 1 and d == fsucc:
+              var fv2 = cp(fv)
+              var fn2 = cp(fn_)
+              fv2.push(r)
+              fn2.push(vet_ssa.NN_NIL)
+              visit(&g, fs, s, &ne, d, fv2, fn2, ev, en)
+  for d in kids: visit(&g, fs, s, &ne, d, fv, fn_, ev, en)

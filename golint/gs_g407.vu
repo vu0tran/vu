@@ -1,0 +1,668 @@
+# gosec v2.29.0's G407 (analyzers/hardcoded_nonce.go): a constant, global, literal or zeroed buffer
+# passed as the IV or nonce of crypto/cipher's encrypters and AEAD.Seal, followed back through
+# slices, loads, conversions, parameters (their callers) and functions' results, unless every byte
+# the call reads was filled by crypto/rand.Read or io.ReadFull before it.
+#
+# Not ported: the range analyzer's bounds of a non-constant slice or index (ResolveRange on a
+# range-checked value): such a slice or index has no byte range here.
+
+import tc
+import errcheck
+import gossa
+import gs_ssautil
+from gossa import S, V_CONST, V_PARAM, V_FUNC, V_GLOBAL, V_BUILTIN, I_ALLOC, I_CALL, I_SLICE, I_UNOP, I_CONVERT, I_MAKESLICE, I_MAKECLOSURE, I_PHI, I_CHANGETYPE, I_INDEXADDR, I_INDEX, I_LOOKUP, I_STORE, I_RETURN
+from scan import T_MUL, T_SUB
+from gs_core import HIGH
+
+const MAX_DEPTH = 20
+const ST_VISITING = 1
+const ST_HARD = 2
+const ST_DYN = 4
+const DESC = "Use of hardcoded IV/nonce for encryption"
+
+type St7:
+  visited: {Int: Bool} = {}
+  funcmap: {Int: Bool} = {}
+  ccache: {Int: Bool} = {}
+  depth: Int = 0
+  usage: {Int: Int} = {}
+  callers: {Str: [Int]} = {}
+  issues: [Int] = []            # positions (instruction ids of the reporting call)
+  msgs: [Str] = []
+
+fn tracked(name: Str) -> [Int]:
+  if name == "(crypto/cipher.AEAD).Seal": return [4, 1]
+  if name == "crypto/cipher.NewCBCEncrypter" or name == "crypto/cipher.NewCFBEncrypter" or name == "crypto/cipher.NewCTREncrypter" or name == "crypto/cipher.NewCTR" or name == "crypto/cipher.NewOFB" or name == "crypto/cipher.NewCFB" or name == "crypto/cipher.NewCBC": return [2, 1]
+  return []
+
+fn dynamic_func(name: Str) -> Bool:
+  return name == "crypto/rand.Read" or name == "io.ReadFull"
+
+fn cipher_prefix(path: Str) -> Bool:
+  return path.startswith("crypto/cipher") or path.startswith("crypto/aes")
+
+# ---- values
+
+fn refs(s: S, v: Int) -> [Int]:
+  var out: [Int] = []
+  if not gossa.has_refs(s, v): return out
+  for r in s.refs[v]:
+    if not s.vdead[r]: out.push(r)
+  return out
+
+fn op(s: S, v: Int, i: Int) -> Int:
+  let o = s.vops[v]
+  if i < o.len: return o[i]
+  return -1
+
+fn is_invoke(s: S, c: Int) -> Bool:
+  return s.vi[c] >= 0
+
+fn call_args(s: S, c: Int) -> [Int]:
+  var out: [Int] = []
+  let o = s.vops[c]
+  for i in 1..o.len: out.push(o[i])
+  return out
+
+fn is_mul(s: S, v: Int) -> Bool:
+  return v >= 0 and s.vk[v] == I_UNOP and s.vi[v] == T_MUL
+
+fn const_int(var g: tc.Prog, fs: Fs, s: S, v: Int) -> [Int]:
+  if v < 0: return []
+  if s.vk[v] == V_CONST:
+    let c = gossa.const_of(s, v)
+    if c.k == 1 and not c.big: return [c.i]
+    return []
+  if s.vk[v] == I_UNOP and s.vi[v] == T_SUB:
+    let x = const_int(&g, fs, s, s.vops[v][0])
+    if x.len == 1: return [0 - x[0]]
+  return []
+
+# fn.Pkg.Pkg.Path(): a declared function's package, an anonymous function's, none for wrappers
+fn fn_pkg(g: tc.Prog, s: S, f: Int) -> Str:
+  var fi = f
+  while s.fns[fi].parent >= 0: fi = s.fns[fi].parent
+  let fn_ = s.fns[fi]
+  if fn_.target >= 0 or fn_.name.endswith("$bound") or fn_.name.endswith("$thunk"): return ""
+  if fn_.obj >= 0:
+    let pi = g.opkg[fn_.obj]
+    if pi >= 0: return g.pk[pi].path + ""
+    return ""
+  if fn_.pkg: return g.pk[s.pi].path + ""
+  return ""
+
+# fn.Name(): an anonymous function's is its parent's with $N
+fn fn_name(s: S, f: Int) -> Str:
+  let p = s.fns[f].parent
+  if p >= 0:
+    for i in 0..s.fns[p].anons.len:
+      if s.fns[p].anons[i] == f: return fn_name(s, p) + "$" + "{i + 1}"
+  return s.fns[f].name + ""
+
+fn fn_string(var g: tc.Prog, fs: Fs, s: S, f: Int) -> Str:
+  return gossa.fn_rel(&g, fs, s, f, -1)
+
+fn pkg_name(g: tc.Prog, s: S, f: Int) -> Str:
+  let p = fn_pkg(g, s, f)
+  if p == "": return fn_name(s, f)
+  return p + "." + fn_name(s, f)
+
+fn method_full(var g: tc.Prog, fs: Fs, s: S, c: Int) -> Str:
+  return errcheck.full_name(&g, fs, s.vi[c])
+
+fn method_pkg(g: tc.Prog, s: S, c: Int) -> Str:
+  let pi = g.opkg[s.vi[c]]
+  if pi < 0: return ""
+  return g.pk[pi].path + ""
+
+# ResolveFuncs (BaseAnalyzerState: ClosureCache and Depth)
+fn resolve_funcs(s: S, var st: St7, v: Int, var out: [Int]):
+  if v < 0 or st.depth > MAX_DEPTH: return
+  if v in st.ccache: return
+  st.ccache[v] = true
+  st.depth += 1
+  let k = s.vk[v]
+  if k == V_FUNC: out.push(s.vi[v])
+  elif k == I_MAKECLOSURE:
+    let f = s.vops[v][0]
+    if f >= 0 and s.vk[f] == V_FUNC: out.push(s.vi[f])
+  elif k == I_PHI:
+    for e in s.vops[v]: resolve_funcs(s, &st, e, &out)
+  elif k == I_CHANGETYPE: resolve_funcs(s, &st, s.vops[v][0], &out)
+  elif is_mul(s, v): resolve_funcs(s, &st, s.vops[v][0], &out)
+  st.depth -= 1
+
+# types.TypeString is "[]byte" (byte and uint8 are one type here: a []uint8 written so counts too)
+fn is_byte_slice(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_SLICE: return false
+  let e = g.ta[t]
+  return e == tc.B_UINT8 or type_str(&g, fs, t) == "[]byte"
+
+fn type_str(var g: tc.Prog, fs: Fs, t: Int) -> Str:
+  return tc.type_str(&g, fs, t, "")
+
+# ---- slices and buffers
+
+fn slice_range(var g: tc.Prog, fs: Fs, s: S, sl: Int) -> [Int]:
+  var low = 0
+  var high = -1
+  let l = const_int(&g, fs, s, op(s, sl, 1))
+  if l.len == 1: low = l[0]
+  let h = const_int(&g, fs, s, op(s, sl, 2))
+  if h.len == 1: high = h[0]
+  return [low, high]
+
+fn is_full_slice(var g: tc.Prog, fs: Fs, s: S, sl: Int, buflen: Int) -> Bool:
+  let r = slice_range(&g, fs, s, sl)
+  if r[0] != 0: return false
+  if r[1] < 0: return true
+  return buflen >= 0 and r[1] == buflen
+
+fn is_sub_slice(var g: tc.Prog, fs: Fs, s: S, sub: Int, sup: Int) -> Bool:
+  let a = slice_range(&g, fs, s, sub)
+  let b = slice_range(&g, fs, s, sup)
+  if b[0] > a[0]: return false
+  if b[1] < 0: return true
+  if a[1] < 0: return false
+  return a[1] <= b[1]
+
+fn buffer_len(var g: tc.Prog, fs: Fs, s: S, v0: Int) -> Int:
+  var cur = v0
+  while cur >= 0:
+    var t = s.vt[cur]
+    let u = tc.under(&g, fs, t)
+    if u > 0 and g.tk[u] == tc.TY_PTR: t = tc.under(&g, fs, g.ta[u])
+    if t > 0 and g.tk[t] == tc.TY_ARRAY: return g.tb[t]
+    if s.vk[cur] == I_SLICE:
+      cur = s.vops[cur][0]
+      continue
+    break
+  return -1
+
+# ResolveByteRange: [lo, hi) of the buffer a value covers ([] when unknown)
+fn byte_range(var g: tc.Prog, fs: Fs, s: S, v: Int) -> [Int]:
+  if v < 0: return []
+  let k = s.vk[v]
+  if k == I_ALLOC:
+    let l = buffer_len(&g, fs, s, v)
+    if l <= 0:
+      for r in refs(s, v):
+        if s.vk[r] == I_STORE and s.vops[r][0] == v: return byte_range(&g, fs, s, s.vops[r][1])
+      return []
+    return [0, l]
+  if k == I_MAKESLICE:
+    let l = const_int(&g, fs, s, s.vops[v][0])
+    if l.len == 1 and l[0] > 0: return [0, l[0]]
+    return []
+  if k == I_CONVERT:
+    let x = s.vops[v][0]
+    if x >= 0 and s.vk[x] == V_CONST:
+      let c = gossa.const_of(s, x)
+      if c.k == 3 and c.s.len > 0: return [0, c.s.len]
+    return []
+  if k == I_SLICE:
+    let pr = byte_range(&g, fs, s, s.vops[v][0])
+    if pr.len == 0: return []
+    var low = 0
+    if op(s, v, 1) >= 0:
+      let l = const_int(&g, fs, s, op(s, v, 1))
+      if l.len == 0: return []
+      low = l[0]
+    var high = pr[1]
+    if op(s, v, 2) >= 0:
+      let h = const_int(&g, fs, s, op(s, v, 2))
+      if h.len == 0: return []
+      high = pr[0] + h[0]
+    let nl = pr[0] + low
+    var nh = high
+    if pr[1] < nh: nh = pr[1]
+    if nl >= nh: return [nl, nl]
+    return [nl, nh]
+  if k == I_INDEXADDR:
+    let pr = byte_range(&g, fs, s, s.vops[v][0])
+    if pr.len == 0: return []
+    let c = const_int(&g, fs, s, s.vops[v][1])
+    if c.len == 1: return [pr[0] + c[0], pr[0] + c[0] + 1]
+    return []
+  if is_mul(s, v): return byte_range(&g, fs, s, s.vops[v][0])
+  return []
+
+# Precedes: a runs before b (same instruction, an earlier one in its block, or a block reaching b's)
+fn precedes(s: S, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  let ba = s.vblk[a]
+  let bb = s.vblk[b]
+  if ba != bb: return reachable(s, ba, bb)
+  for x in s.bins[ba]:
+    if x == a: return true
+    if x == b: return false
+  return false
+
+fn reachable(s: S, start: Int, target: Int) -> Bool:
+  if start == target: return true
+  if start < 0 or target < 0: return false
+  var seen: {Int: Bool} = {}
+  var stack: [Int] = [start]
+  while stack.len > 0:
+    let cur = stack.pop()
+    if cur == target: return true
+    if cur in seen: continue
+    seen[cur] = true
+    for x in s.bsucc[cur]:
+      if not (x in seen): stack.push(x)
+  return false
+
+# ---- usage
+
+fn analyze_usage(var g: tc.Prog, fs: Fs, s: S, var st: St7, v: Int) -> Int:
+  if v < 0: return 0
+  if st.depth > MAX_DEPTH: return ST_DYN
+  if v in st.usage: return st.usage[v]
+  st.usage[v] = ST_VISITING
+  st.depth += 1
+  var res = 0
+  let k = s.vk[v]
+  if k == V_CONST or k == V_GLOBAL: res = res | ST_HARD
+  elif k == I_ALLOC:
+    if s.vs[v] == "slicelit": res = res | ST_HARD
+  elif k == I_CONVERT or k == I_SLICE: res = res | analyze_usage(&g, fs, s, &st, s.vops[v][0])
+  elif is_mul(s, v): res = res | analyze_usage(&g, fs, s, &st, s.vops[v][0])
+  elif k == I_CALL or k == V_PARAM:
+    if is_hardcoded(&g, fs, s, &st, v): res = res | ST_HARD
+  for r in refs(s, v):
+    res = res | analyze_referrer(&g, fs, s, &st, r, v)
+    if (res & ST_DYN) != 0 and (res & ST_HARD) != 0:
+      let fr = res & (255 - ST_VISITING)
+      st.usage[v] = fr
+      st.depth -= 1
+      return fr
+  if k == I_SLICE and (res & ST_DYN) == 0:
+    let x = s.vops[v][0]
+    for sr in refs(s, x):
+      if s.vk[sr] == I_SLICE and sr != v:
+        if is_sub_slice(&g, fs, s, v, sr):
+          let other = analyze_usage(&g, fs, s, &st, sr)
+          if ((other & (255 - ST_VISITING)) & ST_DYN) != 0:
+            res = res | ST_DYN
+            break
+  let fr = res & (255 - ST_VISITING)
+  st.usage[v] = fr
+  st.depth -= 1
+  return fr
+
+fn analyze_referrer(var g: tc.Prog, fs: Fs, s: S, var st: St7, r: Int, v: Int) -> Int:
+  var res = 0
+  let k = s.vk[r]
+  if k == I_CALL:
+    var dynamic = false
+    var cipher = false
+    let cv = s.vops[r][0]
+    let fpath = (fn_pkg(g, s, s.vi[cv]) if cv >= 0 and s.vk[cv] == V_FUNC else "")
+    if fpath != "":
+      if dynamic_func(fpath + "." + fn_name(s, s.vi[cv])): dynamic = true
+      elif cipher_prefix(fpath): cipher = true
+    elif is_invoke(s, r) and method_pkg(g, s, r) != "":
+      let path = method_pkg(g, s, r)
+      if path == "crypto/rand" or path == "io": dynamic = true
+      elif cipher_prefix(path): cipher = true
+    else:
+      let cs = gossa.val_string(&g, fs, s, cv)
+      if cs.find("crypto/rand.Read") >= 0 or cs.find("io.ReadFull") >= 0: dynamic = true
+      if not dynamic:
+        if cs.find("crypto/cipher") >= 0 or cs.find("crypto/aes") >= 0: cipher = true
+    if dynamic: return res | ST_DYN
+    if cipher: return res
+    st.ccache = {}
+    var funcs: [Int] = []
+    resolve_funcs(s, &st, cv, &funcs)
+    if funcs.len == 0: return ST_DYN
+    let args = call_args(s, r)
+    for f in funcs:
+      for i in 0..args.len:
+        if args[i] == v and i < s.fns[f].params.len: res = res | analyze_usage(&g, fs, s, &st, s.fns[f].params[i])
+    return res
+  if k == I_SLICE:
+    for r2 in refs(s, r): res = res | analyze_referrer(&g, fs, s, &st, r2, r)
+    let bl = buffer_len(&g, fs, s, s.vops[r][0])
+    if not is_full_slice(&g, fs, s, r, bl): res = res & (255 - ST_DYN)
+  elif k == I_INDEXADDR or k == I_INDEX or k == I_LOOKUP:
+    let rr = analyze_usage(&g, fs, s, &st, r)
+    res = res | (rr & ST_HARD)
+  elif is_mul(s, r): res = res | analyze_usage(&g, fs, s, &st, r)
+  elif k == I_CONVERT: res = res | analyze_usage(&g, fs, s, &st, r)
+  elif k == I_STORE:
+    if s.vops[r][0] == v:
+      let vr = analyze_usage(&g, fs, s, &st, s.vops[r][1])
+      res = res | (vr & ST_HARD)
+      res = res | (vr & ST_DYN)
+  return res
+
+fn is_hardcoded(var g: tc.Prog, fs: Fs, s: S, var st: St7, v: Int) -> Bool:
+  if st.depth > MAX_DEPTH: return false
+  st.depth += 1
+  let r = is_hardcoded0(&g, fs, s, &st, v)
+  st.depth -= 1
+  return r
+
+fn is_hardcoded0(var g: tc.Prog, fs: Fs, s: S, var st: St7, v: Int) -> Bool:
+  if v < 0: return false
+  let k = s.vk[v]
+  if k == V_CONST or k == V_GLOBAL: return true
+  if k == I_CONVERT or k == I_SLICE: return is_hardcoded(&g, fs, s, &st, s.vops[v][0])
+  if is_mul(s, v): return is_hardcoded(&g, fs, s, &st, s.vops[v][0])
+  if k == I_ALLOC: return s.vs[v] == "slicelit"
+  if k == I_MAKESLICE:
+    let res = analyze_usage(&g, fs, s, &st, v)
+    return (res & ST_HARD) != 0 or (res & ST_DYN) == 0
+  if k == I_CALL:
+    let cv = s.vops[v][0]
+    if cv >= 0 and s.vk[cv] == V_FUNC and not is_invoke(s, v):
+      let f = s.vi[cv]
+      if f in st.funcmap: return false
+      st.funcmap[f] = true
+      let r = returns_hardcoded(&g, fs, s, &st, f)
+      st.funcmap.remove(f)
+      return r
+    return false
+  if k == V_PARAM:
+    let p = s.vfn[v]
+    if p < 0: return false
+    if p in st.funcmap: return false
+    st.funcmap[p] = true
+    let name = pkg_name(g, s, p)
+    var r = false
+    if name in st.callers:
+      var cs: [Int] = []
+      for c0 in st.callers[name]: cs.push(c0)
+      for c in cs:
+        let args = call_args(s, c)
+        let ps = s.fns[p].params
+        for i in 0..ps.len:
+          if ps[i] == v and i < args.len:
+            if is_hardcoded(&g, fs, s, &st, args[i]):
+              r = true
+              break
+        if r: break
+    st.funcmap.remove(p)
+    return r
+  return false
+
+fn returns_hardcoded(var g: tc.Prog, fs: Fs, s: S, var st: St7, f: Int) -> Bool:
+  for b in s.fns[f].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if s.vk[x] != I_RETURN: continue
+      for r in s.vops[x]:
+        if is_hardcoded(&g, fs, s, &st, r): return true
+  return false
+
+# ---- coverage by dynamic reads
+
+type Act:
+  instr: Int
+  lo: Int
+  hi: Int
+  safe: Bool
+
+fn collect_tainted(var g: tc.Prog, fs: Fs, s: S, var st: St7, v: Int, usage: Int, var acts: [Act], depth: Int):
+  if depth > 200: return
+  for r in refs(s, v):
+    let hard = (analyze_referrer(&g, fs, s, &st, r, v) & ST_HARD) != 0
+    if hard and precedes(s, r, usage):
+      if s.vk[r] == I_STORE and s.vops[r][0] == v:
+        let br = byte_range(&g, fs, s, s.vops[r][0])
+        if br.len == 2: acts.push(Act(r, br[0], br[1], false))
+    if s.vk[r] == I_STORE and s.vops[r][0] == v: collect_tainted(&g, fs, s, &st, s.vops[r][1], usage, &acts, depth + 1)
+    let k = s.vk[r]
+    if k == I_SLICE or k == I_INDEXADDR or is_mul(s, r): collect_tainted(&g, fs, s, &st, r, usage, &acts, depth + 1)
+
+fn collect_covered(var g: tc.Prog, fs: Fs, s: S, var st: St7, v: Int, usage: Int, var acts: [Act], depth: Int):
+  if depth > 200: return
+  for r in refs(s, v):
+    if full_dynamic_read(&g, fs, s, &st, r, v) and precedes(s, r, usage):
+      let br = byte_range(&g, fs, s, v)
+      if br.len == 2: acts.push(Act(r, br[0], br[1], true))
+    if s.vk[r] == I_STORE and s.vops[r][0] == v: collect_covered(&g, fs, s, &st, s.vops[r][1], usage, &acts, depth + 1)
+    let k = s.vk[r]
+    if k == I_SLICE or k == I_INDEXADDR or is_mul(s, r): collect_covered(&g, fs, s, &st, r, usage, &acts, depth + 1)
+
+fn full_dynamic_read(var g: tc.Prog, fs: Fs, s: S, var st: St7, r: Int, v: Int) -> Bool:
+  if s.vk[r] != I_CALL: return false
+  let cv = s.vops[r][0]
+  var dynamic = false
+  let fpath = (fn_pkg(g, s, s.vi[cv]) if cv >= 0 and s.vk[cv] == V_FUNC else "")
+  if fpath != "":
+    if dynamic_func(fpath + "." + fn_name(s, s.vi[cv])): dynamic = true
+  elif is_invoke(s, r) and method_pkg(g, s, r) != "":
+    let path = method_pkg(g, s, r)
+    if path == "crypto/rand" or path == "io": dynamic = true
+  let args = call_args(s, r)
+  if dynamic:
+    for a in args:
+      if a == v: return true
+    return false
+  st.ccache = {}
+  var funcs: [Int] = []
+  resolve_funcs(s, &st, cv, &funcs)
+  if funcs.len == 0: return true
+  for f in funcs:
+    for i in 0..args.len:
+      if args[i] == v and i < s.fns[f].params.len:
+        let status = analyze_usage(&g, fs, s, &st, s.fns[f].params[i])
+        if (status & ST_DYN) != 0 and (status & ST_HARD) == 0: return true
+  return false
+
+fn merge(own rs: [[Int]]) -> [[Int]]:
+  if rs.len <= 1: return rs
+  rs.sort(by: fn(a, b) => a[0] < b[0])
+  var out: [[Int]] = [[rs[0][0], rs[0][1]]]
+  for i in 1..rs.len:
+    let r = rs[i]
+    let last = out.len - 1
+    if r[0] <= out[last][1]:
+      if r[1] > out[last][1]: out[last][1] = r[1]
+    else: out.push([r[0], r[1]])
+  return out
+
+fn covered(var g: tc.Prog, fs: Fs, s: S, var st: St7, val: Int, usage: Int) -> Bool:
+  var acts: [Act] = []
+  var v = val
+  var guard = 0
+  while guard < 1000:
+    guard += 1
+    collect_tainted(&g, fs, s, &st, v, usage, &acts, 0)
+    collect_covered(&g, fs, s, &st, v, usage, &acts, 0)
+    if v < 0: break
+    let k = s.vk[v]
+    if is_mul(s, v) or k == I_SLICE or k == I_CONVERT or k == I_INDEXADDR: v = s.vops[v][0]
+    elif k == I_ALLOC:
+      var found = false
+      for r in refs(s, v):
+        if s.vk[r] == I_STORE and s.vops[r][0] == v:
+          v = s.vops[r][1]
+          found = true
+          break
+      if not found: break
+    else: break
+  var buflen = 0
+  if v >= 0 and s.vk[v] == I_ALLOC:
+    buflen = buffer_len(&g, fs, s, v)
+    if s.vs[v] == "slicelit" or s.vs[v] == "makeslice": acts.push(Act(v, 0, buflen, false))
+  elif v >= 0 and s.vk[v] == I_MAKESLICE:
+    let l = const_int(&g, fs, s, s.vops[v][0])
+    if l.len == 1 and l[0] > 0:
+      buflen = l[0]
+      acts.push(Act(v, 0, buflen, false))
+  elif val >= 0 and s.vk[val] == I_CONVERT:
+    let x = s.vops[val][0]
+    if x >= 0 and s.vk[x] == V_CONST:
+      let c = gossa.const_of(s, x)
+      if c.k == 3: buflen = c.s.len
+  else:
+    let br = byte_range(&g, fs, s, v)
+    if br.len == 2: buflen = br[1]
+  if buflen <= 0: return false
+  # (slices.SortFunc with Precedes: insertion sort, as pdqsort does for a short slice)
+  var i = 1
+  while i < acts.len:
+    var j = i
+    while j > 0 and act_less(s, acts[j], acts[j - 1]):
+      let t = acts[j]
+      acts[j] = acts[j - 1]
+      acts[j - 1] = t
+      j -= 1
+    i += 1
+  var safe: [[Int]] = []
+  i = 0
+  while i < acts.len:
+    if acts[i].safe:
+      var j = i
+      while j < acts.len and acts[j].safe:
+        safe.push([acts[j].lo, acts[j].hi])
+        j += 1
+      safe = merge(safe)
+      i = j
+    else:
+      var dest: [[Int]] = []
+      let tl = acts[i].lo
+      let th = acts[i].hi
+      for r in safe:
+        if r[1] <= tl or r[0] >= th:
+          dest.push([r[0], r[1]])
+          continue
+        if r[0] < tl: dest.push([r[0], tl])
+        if r[1] > th: dest.push([th, r[1]])
+      safe = dest
+      i += 1
+  let tr = byte_range(&g, fs, s, val)
+  if tr.len != 2: return false
+  for r in safe:
+    if r[0] <= tr[0] and r[1] >= tr[1]: return true
+  return false
+
+fn act_less(s: S, a: Act, b: Act) -> Bool:
+  if precedes(s, a.instr, b.instr): return true
+  return false
+
+# ---- the issues
+
+fn raise(var g: tc.Prog, fs: Fs, s: S, var st: St7, v: Int, desc0: Str, from: Int):
+  if v in st.visited: return
+  st.visited[v] = true
+  let res = analyze_usage(&g, fs, s, &st, v)
+  if (res & ST_DYN) != 0:
+    if covered(&g, fs, s, &st, v, from): return
+  var desc = desc0
+  if desc == "": desc = DESC
+  if v < 0: return
+  let k = s.vk[v]
+  if k == I_SLICE:
+    if is_hardcoded(&g, fs, s, &st, s.vops[v][0]): desc += " by passing hardcoded slice/array"
+    raise(&g, fs, s, &st, s.vops[v][0], desc, from)
+  elif is_mul(s, v):
+    if is_hardcoded(&g, fs, s, &st, s.vops[v][0]): desc += " by passing pointer which points to hardcoded variable"
+    raise(&g, fs, s, &st, s.vops[v][0], desc, from)
+  elif k == I_CONVERT:
+    let x = s.vops[v][0]
+    if is_byte_slice(&g, fs, s.vt[v]) and x >= 0 and (type_str(&g, fs, s.vt[x]) == "string" or type_str(&g, fs, s.vt[x]) == "untyped string"):
+      if is_hardcoded(&g, fs, s, &st, x): desc += " by passing converted string"
+    raise(&g, fs, s, &st, x, desc, from)
+  elif k == V_CONST: add(&st, from, desc + " by passing hardcoded constant")
+  elif k == V_GLOBAL: add(&st, from, desc + " by passing hardcoded global")
+  elif k == I_ALLOC:
+    let com = s.vs[v]
+    if com == "slicelit": add(&st, from, desc + " by passing hardcoded slice literal")
+    elif com == "makeslice":
+      let r2 = analyze_usage(&g, fs, s, &st, v)
+      if (r2 & ST_HARD) != 0:
+        if covered(&g, fs, s, &st, v, from): return
+        add(&st, from, desc + " by passing a buffer from make modified with hardcoded values")
+      else:
+        if covered(&g, fs, s, &st, v, from): return
+        add(&st, from, desc + " by passing a zeroed buffer from make")
+    else:
+      for r in refs(s, v):
+        if s.vk[r] == I_STORE and s.vops[r][0] == v: raise(&g, fs, s, &st, s.vops[r][1], desc, from)
+  elif k == I_MAKESLICE:
+    let r2 = analyze_usage(&g, fs, s, &st, v)
+    if (r2 & ST_HARD) != 0: add(&st, from, desc + " by passing a buffer from make modified with hardcoded values")
+    elif (r2 & ST_DYN) == 0: add(&st, from, desc + " by passing a zeroed buffer from make")
+  elif k == I_CALL:
+    if is_hardcoded(&g, fs, s, &st, v): add(&st, from, desc + " by passing a value from function which returns hardcoded value")
+  elif k == V_PARAM:
+    let p = s.vfn[v]
+    if p < 0: return
+    let ps = s.fns[p].params
+    var idx = -1
+    for i in 0..ps.len:
+      if ps[i] == v:
+        idx = i
+        break
+    if idx < 0: return
+    let pname = fn_string(&g, fs, s, p)
+    let d2 = desc + " by passing a parameter to a function and"
+    if pname in st.callers:
+      var cs: [Int] = []
+      for c0 in st.callers[pname]: cs.push(c0)
+      for c in cs:
+        let args = call_args(s, c)
+        if args.len == ps.len: raise(&g, fs, s, &st, args[idx], d2, c)
+
+fn add(var st: St7, from: Int, msg: Str):
+  st.issues.push(from)
+  st.msgs.push(msg)
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var st = St7()
+  # (BuildCallerMap: calls by their method's full name or their callee's String())
+  for f in c.funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_CALL: continue
+        var name = ""
+        if is_invoke(s, x): name = method_full(&g, fs, s, x)
+        else: name = gossa.val_string(&g, fs, s, s.vops[x][0])
+        if not (name in st.callers): st.callers[name] = []
+        st.callers[name].push(x)
+  # (getInitialArgs)
+  var vals: [Int] = []
+  var froms: [Int] = []
+  for f in c.funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_CALL: continue
+        let args = call_args(s, x)
+        if is_invoke(s, x):
+          let name = method_full(&g, fs, s, x)
+          if name.find("AEAD") >= 0 and name.endswith("Open"): continue
+          let info = tracked(name)
+          if info.len == 2 and args.len == info[0]:
+            vals.push(args[info[1]])
+            froms.push(x)
+          continue
+        st.ccache = {}
+        var funcs: [Int] = []
+        resolve_funcs(s, &st, s.vops[x][0], &funcs)
+        for fx in funcs:
+          let info = tracked(fn_string(&g, fs, s, fx))
+          if info.len == 2:
+            if args.len == info[0]:
+              vals.push(args[info[1]])
+              froms.push(x)
+              break
+            continue
+          let info2 = tracked(pkg_name(g, s, fx))
+          if info2.len == 2 and args.len == info2[0]:
+            vals.push(args[info2[1]])
+            froms.push(x)
+            break
+  for i in 0..vals.len:
+    st.visited = {}
+    st.funcmap = {}
+    st.ccache = {}
+    st.depth = 0
+    raise(&g, fs, s, &st, vals[i], "", froms[i])
+  for i in 0..st.issues.len:
+    let x = st.issues[i]
+    let f = s.vfn[x]
+    if f < 0: continue
+    gs_ssautil.report(&c, s, f, s.vpos[x], "G407", st.msgs[i], HIGH, HIGH)

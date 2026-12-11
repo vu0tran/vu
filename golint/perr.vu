@@ -1,0 +1,2449 @@
+# go/parser's errors (Go 1.27.3): go/scanner and go/parser ported with their error recovery, to
+# list every syntax error of a file exactly as parser.ParseFile does (messages, positions, the
+# order of ErrorList.Sort; outside AllErrors mode the same-line discard and the bailout after more
+# than 10 errors). fparse.vu stops at the first error; this parser only runs when it did, so
+# valid files never pay for it. The tree is fparse's FT, as go/parser builds it on the error paths
+# (BadExpr, BadStmt, BadDecl), because later errors depend on its shape (Pos, End, node kinds).
+# //line directives move positions as token.File's line infos do.
+
+import scan
+import fparse
+import doccmt
+from fparse import FT, node, npos, nend, unparen, prec_of, ident_at, newlist, llen, at
+from fparse import BADEXPR, IDENT, ELLIPSIS, BASIC, FUNCLIT, COMPOSITE, PAREN, SELECTOR, INDEX, INDEXLIST, SLICE, TYPEASSERT, CALL, STAR, UNARY, BINARY, KEYVALUE
+from fparse import ARRAYTYPE, STRUCTTYPE, FUNCTYPE, IFACETYPE, MAPTYPE, CHANTYPE, FIELD, FIELDLIST
+from fparse import BADSTMT, DECLSTMT, EMPTY, LABELED, EXPRSTMT, SEND, INCDEC, ASSIGN, GO, DEFER, RETURN, BRANCH, BLOCK, IF, CASE, SWITCH, TYPESWITCH, COMM, SELECT, FOR, RANGE
+from fparse import IMPORTSPEC, VALUESPEC, TYPESPEC, BADDECL, GENDECL, FUNCDECL, FILE, SEND_DIR, RECV_DIR
+from scan import T_EOF, T_IDENT, T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_ADD, T_SUB, T_MUL, T_AND, T_OR, T_XOR, T_NOT, T_TILDE, T_ARROW
+from scan import T_LPAREN, T_RPAREN, T_LBRACK, T_RBRACK, T_LBRACE, T_RBRACE, T_COMMA, T_PERIOD, T_SEMI, T_COLON, T_ELLIPSIS, T_ASSIGN, T_DEFINE
+from scan import T_INC, T_DEC, T_LOR, T_LAND, T_EQL, T_NEQ, T_LSS, T_LEQ, T_GTR, T_GEQ, T_QUO, T_REM, T_SHL, T_SHR, T_ANDNOT
+from scan import T_ADD_ASSIGN, T_SUB_ASSIGN, T_MUL_ASSIGN, T_QUO_ASSIGN, T_REM_ASSIGN, T_AND_ASSIGN, T_OR_ASSIGN, T_XOR_ASSIGN, T_SHL_ASSIGN, T_SHR_ASSIGN, T_ANDNOT_ASSIGN
+from scan import K_BREAK, K_CASE, K_CHAN, K_CONST, K_CONTINUE, K_DEFAULT, K_DEFER, K_ELSE, K_FALLTHROUGH, K_FOR, K_FUNC, K_GO, K_GOTO, K_IF, K_IMPORT, K_INTERFACE, K_MAP, K_PACKAGE, K_RANGE, K_RETURN, K_SELECT, K_STRUCT, K_SWITCH, K_TYPE, K_VAR
+
+const T_ILLEGAL = 90
+const T_COMMENT = 91
+
+# One error: its offset, and its position as token.Position gives it (a //line directive can change
+# the file name, line and column; a column 0 is unknown).
+type PErr:
+  off: Int
+  file: Str
+  line: Int
+  col: Int
+  msg: Str
+
+type GP:
+  src: Str
+  n: Int
+  fname: Str
+  dir: Str
+  # go/scanner
+  ch: Int
+  offset: Int
+  rd: Int
+  line_off: Int
+  insert_semi: Bool
+  nl_pos: Int          # a Pos, 0 for none
+  lines: [Int]
+  inf_off: [Int]
+  inf_file: [Str]
+  inf_line: [Int]
+  inf_col: [Int]
+  # go/parser
+  t: FT
+  pos: Int
+  tok: Int
+  lit: Str
+  tend: Int            # scanner.End() for the current token
+  sync_pos: Int
+  sync_cnt: Int
+  lev: Int
+  rhs: Bool
+  all: Bool
+  bail: Bool
+  nest: Int
+  errs: [PErr]
+
+# ---- positions (token.File)
+
+fn search_ints(xs: [Int], x: Int) -> Int:
+  var lo = 0
+  var hi = xs.len
+  while lo < hi:
+    let m = (lo + hi) / 2
+    if xs[m] <= x: lo = m + 1
+    else: hi = m
+  return lo - 1
+
+fn position(p: GP, offset0: Int) -> PErr:
+  var offset = offset0
+  if offset < 0: offset = 0
+  if offset > p.n: offset = p.n
+  var file = p.fname + ""
+  var line = 0
+  var col = 0
+  let i = search_ints(p.lines, offset)
+  if i >= 0:
+    line = i + 1
+    col = offset - p.lines[i] + 1
+  if p.inf_off.len > 0:
+    let k = search_ints(p.inf_off, offset)
+    if k >= 0:
+      file = p.inf_file[k] + ""
+      let j = search_ints(p.lines, p.inf_off[k])
+      if j >= 0:
+        let d = line - (j + 1)
+        line = p.inf_line[k] + d
+        if p.inf_col[k] == 0: col = 0
+        elif d == 0: col = p.inf_col[k] + (offset - p.inf_off[k])
+  return PErr(offset, file, line, col, "")
+
+fn add_line(var p: GP, offset: Int):
+  let i = p.lines.len
+  if (i == 0 or p.lines[i - 1] < offset) and offset < p.n: p.lines.push(offset)
+
+fn add_err(var p: GP, offset: Int, msg: Str):
+  var e = position(p, offset)
+  e.msg = msg + ""
+  p.errs.push(e)
+
+# ---- go/scanner
+
+fn is_letter(ch: Int) -> Bool:
+  let l = 32 | ch
+  if l >= 97 and l <= 122: return true
+  if ch == 95: return true
+  return ch >= 0x80 and doccmt.is_letter(ch)
+
+fn is_digit(ch: Int) -> Bool:
+  if ch >= 48 and ch <= 57: return true
+  return ch >= 0x80 and doccmt.is_digit(ch)
+
+fn is_decimal(ch: Int) -> Bool:
+  return ch >= 48 and ch <= 57
+
+fn is_hex(ch: Int) -> Bool:
+  let l = 32 | ch
+  return (ch >= 48 and ch <= 57) or (l >= 97 and l <= 102)
+
+fn digit_val(ch: Int) -> Int:
+  if ch >= 48 and ch <= 57: return ch - 48
+  let l = 32 | ch
+  if l >= 97 and l <= 102: return l - 97 + 10
+  return 16
+
+# utf8.DecodeRune: the rune at i and its width (0xFFFD, 1 for an invalid encoding)
+fn decode(src: Str, i: Int, var w: Int) -> Int:
+  let n = src.len
+  let c0 = int(src[i])
+  w = 1
+  if c0 < 0x80: return c0
+  if c0 < 0xC2 or c0 > 0xF4: return 0xFFFD
+  if i + 1 >= n: return 0xFFFD
+  let c1 = int(src[i + 1])
+  if c0 < 0xE0:
+    if c1 < 0x80 or c1 > 0xBF: return 0xFFFD
+    w = 2
+    return ((c0 & 31) << 6) | (c1 & 63)
+  var lo = 0x80
+  var hi = 0xBF
+  if c0 == 0xE0: lo = 0xA0
+  elif c0 == 0xED: hi = 0x9F
+  elif c0 == 0xF0: lo = 0x90
+  elif c0 == 0xF4: hi = 0x8F
+  if c1 < lo or c1 > hi: return 0xFFFD
+  if i + 2 >= n: return 0xFFFD
+  let c2 = int(src[i + 2])
+  if c2 < 0x80 or c2 > 0xBF: return 0xFFFD
+  if c0 < 0xF0:
+    w = 3
+    return ((c0 & 15) << 12) | ((c1 & 63) << 6) | (c2 & 63)
+  if i + 3 >= n: return 0xFFFD
+  let c3 = int(src[i + 3])
+  if c3 < 0x80 or c3 > 0xBF: return 0xFFFD
+  w = 4
+  return ((c0 & 7) << 18) | ((c1 & 63) << 12) | ((c2 & 63) << 6) | (c3 & 63)
+
+fn utf8_of(r: Int) -> Str:
+  return chr(r)
+
+# strconv.IsPrint
+fn is_print(r: Int) -> Bool:
+  if r < 0x80: return r >= 0x20 and r < 0x7F
+  if r < 0xA1: return false
+  if r == 0xAD: return false
+  if r >= 0xD800 and r < 0xE000: return false
+  if r == 0x1680 or r == 0x180E: return false
+  if r >= 0x600 and r <= 0x605: return false
+  if r == 0x61C or r == 0x6DD or r == 0x70F or r == 0x890 or r == 0x891 or r == 0x8E2: return false
+  if r >= 0x2000 and r <= 0x200F: return false
+  if r >= 0x2028 and r <= 0x202F: return false
+  if r >= 0x205F and r <= 0x206F: return false
+  if r == 0x3000 or r == 0xFEFF: return false
+  if r >= 0xFFF9 and r <= 0xFFFB: return false
+  if r >= 0xE000 and r <= 0xF8FF: return false
+  if r >= 0xF0000: return false
+  if (r & 0xFFFE) == 0xFFFE: return false
+  if r >= 0xFDD0 and r <= 0xFDEF: return false
+  if r == 0x110BD or r == 0x110CD or (r >= 0x13430 and r <= 0x1343F) or (r >= 0x1BCA0 and r <= 0x1BCA3) or (r >= 0x1D173 and r <= 0x1D17A): return false
+  if r >= 0xE0000 and r <= 0xE0FFF: return false
+  if r > 0x10FFFF: return false
+  return true
+
+# fmt's %#U
+fn char_u(r: Int) -> Str:
+  let h = "0123456789ABCDEF"
+  var hx = ""
+  var v = r
+  while v > 0:
+    hx = h[v & 15..(v & 15) + 1] + hx
+    v = v >> 4
+  while hx.len < 4: hx = "0" + hx
+  if is_print(r): return "U+" + hx + " '" + utf8_of(r) + "'"
+  return "U+" + hx
+
+# strconv.QuoteRune of an ASCII rune
+fn quote_ascii(r: Int) -> Str:
+  return scan.qrune(byte(r))
+
+fn snext(var p: GP):
+  if p.rd < p.n:
+    p.offset = p.rd
+    if p.ch == 10:
+      p.line_off = p.offset
+      add_line(&p, p.offset)
+    var r = int(p.src[p.rd])
+    var w = 1
+    if r == 0: add_err(&p, p.offset, "illegal character NUL")
+    elif r >= 0x80:
+      r = decode(p.src, p.rd, &w)
+      if r == 0xFFFD and w == 1:
+        if p.offset == 0 and p.n - p.rd >= 2 and ((p.src[p.rd] == 0xFF and p.src[p.rd + 1] == 0xFE) or (p.src[p.rd] == 0xFE and p.src[p.rd + 1] == 0xFF)):
+          add_err(&p, p.offset, "illegal UTF-8 encoding (got UTF-16)")
+          p.rd += p.n - p.rd
+        else: add_err(&p, p.offset, "illegal UTF-8 encoding")
+      elif r == 0xFEFF and p.offset > 0: add_err(&p, p.offset, "illegal byte order mark")
+    p.rd += w
+    p.ch = r
+  else:
+    p.offset = p.n
+    if p.ch == 10:
+      p.line_off = p.offset
+      add_line(&p, p.offset)
+    p.ch = -1
+
+fn peek(p: GP) -> Int:
+  if p.rd < p.n: return int(p.src[p.rd])
+  return 0
+
+# filepath.Clean (slash-separated)
+fn clean(path: Str) -> Str:
+  if path == "": return "."
+  let rooted = path[0] == 47
+  var parts: [Str] = []
+  for seg in path.split("/"):
+    if seg == "" or seg == ".": continue
+    if seg == "..":
+      if parts.len > 0 and parts[parts.len - 1] != "..":
+        parts.pop()
+        continue
+      if rooted: continue
+    parts.push(seg + "")
+  var out = "/".join(parts)
+  if rooted: out = "/" + out
+  if out == "": return "."
+  return out
+
+# strconv.ParseUint(s, 10, 0): ok, and the value (capped above 1 << 31)
+# strconv.ParseUint(s, 10, 0) turned into an int as Go does (a value of 1<<63 or more wraps to a
+# negative int, which the line directive then accepts)
+fn parse_uint(s: Str, var v: Int) -> Bool:
+  v = 0
+  if s.len == 0: return false
+  for i in 0..s.len:
+    if s[i] < 48 or s[i] > 57: return false
+  var k = 0
+  while k < s.len - 1 and s[k] == 48: k += 1
+  let ds = s[k..s.len]
+  if ds.len > 20 or (ds.len == 20 and ds > "18446744073709551615"): return false
+  if ds.len < 19 or (ds.len == 19 and ds <= "9223372036854775807"):
+    for i in 0..ds.len: v = v * 10 + int(ds[i] - 48)
+    return true
+  # v = n - 1<<64 = -(1<<64 - n), the difference done in decimal digits
+  let top = "18446744073709551616"
+  var a = ds + ""
+  while a.len < top.len: a = "0" + a
+  var digs: [Int] = []
+  var borrow = 0
+  var i = top.len - 1
+  while i >= 0:
+    var d = int(top[i] - 48) - int(a[i] - 48) - borrow
+    borrow = 0
+    if d < 0:
+      d += 10
+      borrow = 1
+    digs.push(d)
+    i -= 1
+  var m = 0
+  var j = digs.len - 1
+  var ms = ""
+  while j >= 0:
+    ms += "{digs[j]}"
+    j -= 1
+  while ms.len > 1 and ms[0] == 48: ms = ms[1..ms.len]
+  if ms == "9223372036854775808":
+    v = -9223372036854775807 - 1
+    return true
+  for c in 0..ms.len: m = m * 10 + int(ms[c] - 48)
+  v = 0 - m
+  return true
+
+fn trailing_digits(text: Str, var n: Int, var ok: Bool) -> Int:
+  var i = text.len - 1
+  while i >= 0 and text[i] != 58: i -= 1
+  n = 0
+  ok = false
+  if i < 0: return 0
+  ok = parse_uint(text[i + 1..text.len], &n)
+  return i + 1
+
+fn update_line_info(var p: GP, next: Int, offs0: Int, text0: Str):
+  var text = text0 + ""
+  if text[1] == 42: text = text[0..text.len - 2]
+  text = text[7..text.len]
+  let offs = offs0 + 7
+  var n = 0
+  var ok = false
+  var i = trailing_digits(text, &n, &ok)
+  if i == 0: return
+  if not ok:
+    add_err(&p, offs + i, "invalid line number: " + text[i..text.len])
+    return
+  let max = 1 << 30
+  var line = 0
+  var col = 0
+  var n2 = 0
+  var ok2 = false
+  var i2 = trailing_digits(text[0..i - 1], &n2, &ok2)
+  if ok2:
+    let t = i
+    i = i2
+    i2 = t
+    line = n2
+    col = n
+    if col == 0 or col > max:
+      add_err(&p, offs + i2, "invalid column number: " + text[i2..text.len])
+      return
+    text = text[0..i2 - 1]
+  else: line = n
+  if line == 0 or line > max:
+    add_err(&p, offs + i, "invalid line number: " + text[i..text.len])
+    return
+  var filename = text[0..i - 1]
+  if filename == "" and ok2: filename = position(p, offs).file
+  elif filename != "":
+    filename = clean(filename)
+    if filename[0] != 47: filename = clean(p.dir + filename)
+  let k = p.inf_off.len
+  if (k == 0 or p.inf_off[k - 1] < next) and next < p.n:
+    p.inf_off.push(next)
+    p.inf_file.push(filename)
+    p.inf_line.push(line)
+    p.inf_col.push(col)
+
+# scanComment, after the initial '/': its nlOffset (0 for none)
+fn scan_comment(var p: GP) -> Int:
+  let offs = p.offset - 1
+  var next = -1
+  var num_cr = 0
+  var nl_offset = 0
+  var done = false
+  if p.ch == 47:
+    snext(&p)
+    while p.ch != 10 and p.ch >= 0:
+      if p.ch == 13: num_cr += 1
+      snext(&p)
+    next = p.offset
+    if p.ch == 10: next += 1
+    done = true
+  if not done:
+    snext(&p)
+    while p.ch >= 0:
+      let ch = p.ch
+      if ch == 13: num_cr += 1
+      elif ch == 10 and nl_offset == 0: nl_offset = p.offset
+      snext(&p)
+      if ch == 42 and p.ch == 47:
+        snext(&p)
+        next = p.offset
+        done = true
+        break
+    if not done: add_err(&p, offs, "comment not terminated")
+  var lit = p.src[offs..p.offset]
+  if num_cr > 0 and lit.len >= 2 and lit[1] == 47 and lit[lit.len - 1] == 13: lit = lit[0..lit.len - 1]
+  if next >= 0 and (lit[1] == 42 or offs == p.line_off) and lit.len >= 7 and lit[2..7] == "line ": update_line_info(&p, next, offs, lit)
+  return nl_offset
+
+fn digits(var p: GP, base: Int, var invalid: Int) -> Int:
+  var digsep = 0
+  if base <= 10:
+    let max = 48 + base
+    while is_decimal(p.ch) or p.ch == 95:
+      var ds = 1
+      if p.ch == 95: ds = 2
+      elif p.ch >= max and invalid < 0: invalid = p.offset
+      digsep = digsep | ds
+      snext(&p)
+  else:
+    while is_hex(p.ch) or p.ch == 95:
+      var ds = 1
+      if p.ch == 95: ds = 2
+      digsep = digsep | ds
+      snext(&p)
+  return digsep
+
+fn litname(prefix: Int) -> Str:
+  if prefix == 120: return "hexadecimal literal"
+  if prefix == 111 or prefix == 48: return "octal literal"
+  if prefix == 98: return "binary literal"
+  return "decimal literal"
+
+fn scan_number(var p: GP) -> Int:
+  let offs = p.offset
+  var tok = T_ILLEGAL
+  var base = 10
+  var prefix = 0
+  var digsep = 0
+  var invalid = -1
+  if p.ch != 46:
+    tok = T_INT
+    if p.ch == 48:
+      snext(&p)
+      let l = 32 | p.ch
+      if l == 120:
+        snext(&p)
+        base = 16
+        prefix = 120
+      elif l == 111:
+        snext(&p)
+        base = 8
+        prefix = 111
+      elif l == 98:
+        snext(&p)
+        base = 2
+        prefix = 98
+      else:
+        base = 8
+        prefix = 48
+        digsep = 1
+    digsep = digsep | digits(&p, base, &invalid)
+  if p.ch == 46:
+    tok = T_FLOAT
+    if prefix == 111 or prefix == 98: add_err(&p, p.offset, "invalid radix point in " + litname(prefix))
+    snext(&p)
+    digsep = digsep | digits(&p, base, &invalid)
+  if (digsep & 1) == 0: add_err(&p, p.offset, litname(prefix) + " has no digits")
+  let e = 32 | p.ch
+  if p.ch >= 0 and (e == 101 or e == 112):
+    if e == 101 and prefix != 0 and prefix != 48: add_err(&p, p.offset, quote_ascii(p.ch) + " exponent requires decimal mantissa")
+    elif e == 112 and prefix != 120: add_err(&p, p.offset, quote_ascii(p.ch) + " exponent requires hexadecimal mantissa")
+    snext(&p)
+    tok = T_FLOAT
+    if p.ch == 43 or p.ch == 45: snext(&p)
+    var dummy = -1
+    let ds = digits(&p, 10, &dummy)
+    digsep = digsep | ds
+    if (ds & 1) == 0: add_err(&p, p.offset, "exponent has no digits")
+  elif prefix == 120 and tok == T_FLOAT: add_err(&p, p.offset, "hexadecimal mantissa requires a 'p' exponent")
+  if p.ch == 105:
+    tok = T_IMAG
+    snext(&p)
+  let lit = p.src[offs..p.offset]
+  if tok == T_INT and invalid >= 0: add_err(&p, invalid, "invalid digit " + scan.qrune(lit[invalid - offs]) + " in " + litname(prefix))
+  if (digsep & 2) != 0:
+    let i = scan.invalid_sep(lit)
+    if i >= 0: add_err(&p, offs + i, "'_' must separate successive digits")
+  p.lit = lit
+  return tok
+
+fn scan_escape(var p: GP, quote: Int) -> Bool:
+  let offs = p.offset
+  var n = 0
+  var base = 0
+  var max = 0
+  let c = p.ch
+  if c == 97 or c == 98 or c == 102 or c == 110 or c == 114 or c == 116 or c == 118 or c == 92 or c == quote:
+    snext(&p)
+    return true
+  if c >= 48 and c <= 55:
+    n = 3
+    base = 8
+    max = 255
+  elif c == 120:
+    snext(&p)
+    n = 2
+    base = 16
+    max = 255
+  elif c == 117:
+    snext(&p)
+    n = 4
+    base = 16
+    max = 0x10FFFF
+  elif c == 85:
+    snext(&p)
+    n = 8
+    base = 16
+    max = 0x10FFFF
+  else:
+    var msg = "unknown escape sequence"
+    if p.ch < 0: msg = "escape sequence not terminated"
+    add_err(&p, offs, msg)
+    return false
+  var x = 0
+  while n > 0:
+    let d = digit_val(p.ch)
+    if d >= base:
+      var msg = ""
+      if p.ch < 0: msg = "escape sequence not terminated"
+      else: msg = "illegal character " + char_u(p.ch) + " in escape sequence"
+      add_err(&p, p.offset, msg)
+      return false
+    x = x * base + d
+    snext(&p)
+    n -= 1
+  if x > max or (x >= 0xD800 and x < 0xE000):
+    add_err(&p, offs, "escape sequence is invalid Unicode code point")
+    return false
+  return true
+
+fn scan_rune(var p: GP) -> Str:
+  let offs = p.offset - 1
+  var valid = true
+  var n = 0
+  while true:
+    let ch = p.ch
+    if ch == 10 or ch < 0:
+      if valid:
+        add_err(&p, offs, "rune literal not terminated")
+        valid = false
+      break
+    snext(&p)
+    if ch == 39: break
+    n += 1
+    if ch == 92:
+      if not scan_escape(&p, 39): valid = false
+  if valid and n != 1: add_err(&p, offs, "illegal rune literal")
+  return p.src[offs..p.offset]
+
+fn scan_string(var p: GP) -> Str:
+  let offs = p.offset - 1
+  while true:
+    let ch = p.ch
+    if ch == 10 or ch < 0:
+      add_err(&p, offs, "string literal not terminated")
+      break
+    snext(&p)
+    if ch == 34: break
+    if ch == 92: scan_escape(&p, 34)
+  return p.src[offs..p.offset]
+
+fn scan_raw_string(var p: GP) -> Str:
+  let offs = p.offset - 1
+  var has_cr = false
+  while true:
+    let ch = p.ch
+    if ch < 0:
+      add_err(&p, offs, "raw string literal not terminated")
+      break
+    snext(&p)
+    if ch == 96: break
+    if ch == 13: has_cr = true
+  let lit = p.src[offs..p.offset]
+  if has_cr: return lit.replace("\r", "")
+  return lit
+
+fn switch2(var p: GP, t0: Int, t1: Int) -> Int:
+  if p.ch == 61:
+    snext(&p)
+    return t1
+  return t0
+
+fn switch3(var p: GP, t0: Int, t1: Int, ch2: Int, t2: Int) -> Int:
+  if p.ch == 61:
+    snext(&p)
+    return t1
+  if p.ch == ch2:
+    snext(&p)
+    return t2
+  return t0
+
+fn switch4(var p: GP, t0: Int, t1: Int, ch2: Int, t2: Int, t3: Int) -> Int:
+  if p.ch == 61:
+    snext(&p)
+    return t1
+  if p.ch == ch2:
+    snext(&p)
+    if p.ch == 61:
+      snext(&p)
+      return t3
+    return t2
+  return t0
+
+# Scanner.Scan into p.pos, p.tok, p.lit, p.tend
+fn scan_tok(var p: GP):
+  if p.nl_pos > 0:
+    p.pos = p.nl_pos
+    p.tok = T_SEMI
+    p.lit = "\n"
+    p.tend = p.nl_pos + 1
+    p.nl_pos = 0
+    return
+  while p.ch == 32 or p.ch == 9 or (p.ch == 10 and not p.insert_semi) or p.ch == 13: snext(&p)
+  p.pos = p.offset + 1
+  p.lit = ""
+  var insert = false
+  let ch = p.ch
+  if is_letter(ch):
+    let offs = p.offset
+    while is_letter(p.ch) or is_digit(p.ch): snext(&p)
+    p.lit = p.src[offs..p.offset]
+    if p.lit.len > 1:
+      let k = scan.kw_at(p.src, offs, p.offset)
+      if k >= 0:
+        p.tok = k
+        insert = k == K_BREAK or k == K_CONTINUE or k == K_FALLTHROUGH or k == K_RETURN
+      else:
+        p.tok = T_IDENT
+        insert = true
+    else:
+      insert = true
+      p.tok = T_IDENT
+  elif is_decimal(ch) or (ch == 46 and is_decimal(peek(p))):
+    insert = true
+    p.tok = scan_number(&p)
+  else:
+    snext(&p)
+    if ch == -1:
+      if p.insert_semi:
+        p.insert_semi = false
+        p.tok = T_SEMI
+        p.lit = "\n"
+        p.tend = p.offset + 1
+        return
+      p.tok = T_EOF
+    elif ch == 10:
+      p.insert_semi = false
+      p.tok = T_SEMI
+      p.lit = "\n"
+      p.tend = p.offset + 1
+      return
+    elif ch == 34:
+      insert = true
+      p.tok = T_STRING
+      p.lit = scan_string(&p)
+    elif ch == 39:
+      insert = true
+      p.tok = T_CHAR
+      p.lit = scan_rune(&p)
+    elif ch == 96:
+      insert = true
+      p.tok = T_STRING
+      p.lit = scan_raw_string(&p)
+    elif ch == 58: p.tok = switch2(&p, T_COLON, T_DEFINE)
+    elif ch == 46:
+      p.tok = T_PERIOD
+      if p.ch == 46 and peek(p) == 46:
+        snext(&p)
+        snext(&p)
+        p.tok = T_ELLIPSIS
+    elif ch == 44: p.tok = T_COMMA
+    elif ch == 59:
+      p.tok = T_SEMI
+      p.lit = ";"
+    elif ch == 40: p.tok = T_LPAREN
+    elif ch == 41:
+      insert = true
+      p.tok = T_RPAREN
+    elif ch == 91: p.tok = T_LBRACK
+    elif ch == 93:
+      insert = true
+      p.tok = T_RBRACK
+    elif ch == 123: p.tok = T_LBRACE
+    elif ch == 125:
+      insert = true
+      p.tok = T_RBRACE
+    elif ch == 43:
+      p.tok = switch3(&p, T_ADD, T_ADD_ASSIGN, 43, T_INC)
+      if p.tok == T_INC: insert = true
+    elif ch == 45:
+      p.tok = switch3(&p, T_SUB, T_SUB_ASSIGN, 45, T_DEC)
+      if p.tok == T_DEC: insert = true
+    elif ch == 42: p.tok = switch2(&p, T_MUL, T_MUL_ASSIGN)
+    elif ch == 47:
+      if p.ch == 47 or p.ch == 42:
+        let nl_offset = scan_comment(&p)
+        if p.insert_semi and nl_offset != 0:
+          p.nl_pos = nl_offset + 1
+          p.insert_semi = false
+        else: insert = p.insert_semi
+        p.tok = T_COMMENT
+      else: p.tok = switch2(&p, T_QUO, T_QUO_ASSIGN)
+    elif ch == 37: p.tok = switch2(&p, T_REM, T_REM_ASSIGN)
+    elif ch == 94: p.tok = switch2(&p, T_XOR, T_XOR_ASSIGN)
+    elif ch == 60:
+      if p.ch == 45:
+        snext(&p)
+        p.tok = T_ARROW
+      else: p.tok = switch4(&p, T_LSS, T_LEQ, 60, T_SHL, T_SHL_ASSIGN)
+    elif ch == 62: p.tok = switch4(&p, T_GTR, T_GEQ, 62, T_SHR, T_SHR_ASSIGN)
+    elif ch == 61: p.tok = switch2(&p, T_ASSIGN, T_EQL)
+    elif ch == 33: p.tok = switch2(&p, T_NOT, T_NEQ)
+    elif ch == 38:
+      if p.ch == 94:
+        snext(&p)
+        p.tok = switch2(&p, T_ANDNOT, T_ANDNOT_ASSIGN)
+      else: p.tok = switch3(&p, T_AND, T_AND_ASSIGN, 38, T_LAND)
+    elif ch == 124: p.tok = switch3(&p, T_OR, T_OR_ASSIGN, 124, T_LOR)
+    elif ch == 126: p.tok = T_TILDE
+    else:
+      if ch != 0xFEFF:
+        if ch == 0x201C or ch == 0x201D: add_err(&p, p.pos - 1, "curly quotation mark '" + utf8_of(ch) + "' (use neutral '\"')")
+        else: add_err(&p, p.pos - 1, "illegal character " + char_u(ch))
+      insert = p.insert_semi
+      p.tok = T_ILLEGAL
+      p.lit = utf8_of(ch)
+  p.insert_semi = insert
+  p.tend = p.offset + 1
+
+# ---- go/parser
+
+fn next(var p: GP):
+  if p.bail: return
+  while true:
+    scan_tok(&p)
+    if p.tok != T_COMMENT: break
+
+fn bailout(var p: GP):
+  p.bail = true
+  p.tok = T_EOF
+  p.lit = ""
+
+fn error(var p: GP, pos: Int, msg: Str):
+  if p.bail: return
+  var e = position(p, pos - 1)
+  if not p.all:
+    let n = p.errs.len
+    if n > 0 and p.errs[n - 1].line == e.line: return
+    if n > 10:
+      bailout(&p)
+      return
+  e.msg = msg + ""
+  p.errs.push(e)
+
+fn tok_name(k: Int) -> Str:
+  if k == T_IDENT: return "IDENT"
+  if k == T_INT: return "INT"
+  if k == T_FLOAT: return "FLOAT"
+  if k == T_IMAG: return "IMAG"
+  if k == T_CHAR: return "CHAR"
+  if k == T_STRING: return "STRING"
+  if k == T_ILLEGAL: return "ILLEGAL"
+  if k == T_COMMENT: return "COMMENT"
+  if k == T_EOF: return "EOF"
+  return scan.tok_str(k)
+
+fn is_literal(k: Int) -> Bool:
+  return k >= T_IDENT and k <= T_STRING
+
+fn error_expected(var p: GP, pos: Int, msg0: Str):
+  var msg = "expected " + msg0
+  if pos == p.pos:
+    if p.tok == T_SEMI and p.lit == "\n": msg += ", found newline"
+    elif is_literal(p.tok): msg += ", found " + p.lit
+    else: msg += ", found '" + tok_name(p.tok) + "'"
+  error(&p, pos, msg)
+
+fn expect(var p: GP, tok: Int) -> Int:
+  let pos = p.pos
+  if p.tok != tok: error_expected(&p, pos, "'" + tok_name(tok) + "'")
+  next(&p)
+  return pos
+
+fn expect2(var p: GP, tok: Int) -> Int:
+  var pos = 0
+  if p.tok == tok: pos = p.pos
+  else: error_expected(&p, p.pos, "'" + tok_name(tok) + "'")
+  next(&p)
+  return pos
+
+fn expect_closing(var p: GP, tok: Int, context: Str) -> Int:
+  if p.tok != tok and p.tok == T_SEMI and p.lit == "\n":
+    error(&p, p.pos, "missing ',' before newline in " + context)
+    next(&p)
+  return expect(&p, tok)
+
+const STMT_START = 1
+const DECL_START = 2
+const EXPR_END = 3
+
+fn in_set(set: Int, k: Int) -> Bool:
+  if set == STMT_START: return k == K_BREAK or k == K_CONST or k == K_CONTINUE or k == K_DEFER or k == K_FALLTHROUGH or k == K_FOR or k == K_GO or k == K_GOTO or k == K_IF or k == K_RETURN or k == K_SELECT or k == K_SWITCH or k == K_TYPE or k == K_VAR
+  if set == DECL_START: return k == K_IMPORT or k == K_CONST or k == K_TYPE or k == K_VAR
+  return k == T_COMMA or k == T_COLON or k == T_SEMI or k == T_RPAREN or k == T_RBRACK or k == T_RBRACE
+
+fn advance(var p: GP, to: Int):
+  while p.tok != T_EOF:
+    if in_set(to, p.tok):
+      if p.pos == p.sync_pos and p.sync_cnt < 10:
+        p.sync_cnt += 1
+        return
+      if p.pos > p.sync_pos:
+        p.sync_pos = p.pos
+        p.sync_cnt = 0
+        return
+    next(&p)
+
+fn expect_semi(var p: GP):
+  if p.tok == T_RPAREN or p.tok == T_RBRACE: return
+  if p.tok == T_COMMA or p.tok == T_SEMI:
+    if p.tok == T_COMMA: error_expected(&p, p.pos, "';'")
+    next(&p)
+    return
+  error_expected(&p, p.pos, "';'")
+  advance(&p, STMT_START)
+
+fn at_comma(var p: GP, context: Str, follow: Int) -> Bool:
+  if p.tok == T_COMMA: return true
+  if p.tok != follow:
+    var msg = "missing ','"
+    if p.tok == T_SEMI and p.lit == "\n": msg += " before newline"
+    error(&p, p.pos, msg + " in " + context)
+    return true
+  return false
+
+const MAX_NEST = 100000
+
+fn inc_nest(var p: GP):
+  p.nest += 1
+  if p.nest > MAX_NEST and not p.bail:
+    error(&p, p.pos, "exceeded max nesting depth")
+    bailout(&p)
+
+fn bad_expr(var p: GP, from: Int, to: Int) -> Int:
+  let n = node(&p.t, BADEXPR)
+  p.t.p0[n] = from
+  p.t.p1[n] = to
+  return n
+
+fn bad_stmt(var p: GP, k: Int, from: Int, to: Int) -> Int:
+  let n = node(&p.t, k)
+  p.t.p0[n] = from
+  p.t.p1[n] = to
+  return n
+
+fn parse_ident(var p: GP) -> Int:
+  let pos = p.pos
+  var name = "_"
+  if p.tok == T_IDENT:
+    name = p.lit + ""
+    next(&p)
+  else: expect(&p, T_IDENT)
+  return ident_at(&p.t, pos, name)
+
+fn ident_list(var p: GP) -> Int:
+  var xs: [Int] = []
+  xs.push(parse_ident(&p))
+  while p.tok == T_COMMA:
+    next(&p)
+    xs.push(parse_ident(&p))
+  return newlist(&p.t, xs)
+
+fn expr_list(var p: GP) -> Int:
+  var xs: [Int] = []
+  xs.push(parse_expr(&p))
+  while p.tok == T_COMMA:
+    next(&p)
+    xs.push(parse_expr(&p))
+  return newlist(&p.t, xs)
+
+fn parse_list(var p: GP, rhs: Bool) -> Int:
+  let old = p.rhs
+  p.rhs = rhs
+  let l = expr_list(&p)
+  p.rhs = old
+  return l
+
+# ---- types
+
+fn parse_type(var p: GP) -> Int:
+  let typ = try_ident_or_type(&p)
+  if typ < 0:
+    let pos = p.pos
+    error_expected(&p, pos, "type")
+    advance(&p, EXPR_END)
+    return bad_expr(&p, pos, p.pos)
+  return typ
+
+fn qualified_ident(var p: GP, id: Int) -> Int:
+  var typ = type_name(&p, id)
+  if p.tok == T_LBRACK: typ = type_instance(&p, typ)
+  return typ
+
+fn type_name(var p: GP, id0: Int) -> Int:
+  var id = id0
+  if id < 0: id = parse_ident(&p)
+  if p.tok == T_PERIOD:
+    next(&p)
+    let sel = parse_ident(&p)
+    let s = node(&p.t, SELECTOR)
+    p.t.a[s] = id
+    p.t.b[s] = sel
+    return s
+  return id
+
+fn array_type(var p: GP, lbrack: Int, len0: Int) -> Int:
+  var ln = len0
+  if ln < 0:
+    p.lev += 1
+    if p.tok == T_ELLIPSIS:
+      ln = node(&p.t, ELLIPSIS)
+      p.t.p0[ln] = p.pos
+      next(&p)
+    elif p.tok != T_RBRACK: ln = parse_rhs(&p)
+    p.lev -= 1
+  if p.tok == T_COMMA:
+    error(&p, p.pos, "unexpected comma; expecting ]")
+    next(&p)
+  expect(&p, T_RBRACK)
+  let elt = parse_type(&p)
+  let n = node(&p.t, ARRAYTYPE)
+  p.t.p0[n] = lbrack
+  p.t.a[n] = ln
+  p.t.b[n] = elt
+  return n
+
+fn pack_index(var p: GP, x: Int, lbrack: Int, own args: [Int], rbrack: Int) -> Int:
+  if args.len == 1:
+    let n = node(&p.t, INDEX)
+    p.t.a[n] = x
+    p.t.p0[n] = lbrack
+    p.t.b[n] = args[0]
+    p.t.p1[n] = rbrack
+    return n
+  let n = node(&p.t, INDEXLIST)
+  p.t.a[n] = x
+  p.t.p0[n] = lbrack
+  p.t.b[n] = newlist(&p.t, args)
+  p.t.p1[n] = rbrack
+  return n
+
+# parseArrayFieldOrTypeInstance: the name (or -1) in name, the type returned
+fn array_field_or_instance(var p: GP, x: Int, var name: Int) -> Int:
+  let lbrack = expect(&p, T_LBRACK)
+  var trailing = 0
+  var args: [Int] = []
+  if p.tok != T_RBRACK:
+    p.lev += 1
+    args.push(parse_rhs(&p))
+    while p.tok == T_COMMA:
+      let comma = p.pos
+      next(&p)
+      if p.tok == T_RBRACK:
+        trailing = comma
+        break
+      args.push(parse_rhs(&p))
+    p.lev -= 1
+  let rbrack = expect(&p, T_RBRACK)
+  if args.len == 0:
+    let elt = parse_type(&p)
+    let n = node(&p.t, ARRAYTYPE)
+    p.t.p0[n] = lbrack
+    p.t.b[n] = elt
+    name = x
+    return n
+  if args.len == 1:
+    let elt = try_ident_or_type(&p)
+    if elt >= 0:
+      if trailing > 0: error(&p, trailing, "unexpected comma; expecting ]")
+      let n = node(&p.t, ARRAYTYPE)
+      p.t.p0[n] = lbrack
+      p.t.a[n] = args[0]
+      p.t.b[n] = elt
+      name = x
+      return n
+  name = -1
+  return pack_index(&p, x, lbrack, args, rbrack)
+
+fn star_of(var p: GP, star: Int, x: Int) -> Int:
+  let n = node(&p.t, STAR)
+  p.t.p0[n] = star
+  p.t.a[n] = x
+  return n
+
+fn field_decl(var p: GP) -> Int:
+  var names = -1
+  var typ = -1
+  if p.tok == T_IDENT:
+    let name = parse_ident(&p)
+    if p.tok == T_PERIOD or p.tok == T_STRING or p.tok == T_SEMI or p.tok == T_RBRACE:
+      typ = name
+      if p.tok == T_PERIOD: typ = qualified_ident(&p, name)
+    else:
+      var ns: [Int] = [name]
+      while p.tok == T_COMMA:
+        next(&p)
+        ns.push(parse_ident(&p))
+      if ns.len == 1 and p.tok == T_LBRACK:
+        var nm = -1
+        typ = array_field_or_instance(&p, name, &nm)
+        if nm >= 0: names = newlist(&p.t, ns)
+      else:
+        typ = parse_type(&p)
+        names = newlist(&p.t, ns)
+  elif p.tok == T_MUL:
+    let star = p.pos
+    next(&p)
+    if p.tok == T_LPAREN:
+      error(&p, p.pos, "cannot parenthesize embedded type")
+      next(&p)
+      typ = qualified_ident(&p, -1)
+      if p.tok == T_RPAREN: next(&p)
+    else: typ = qualified_ident(&p, -1)
+    typ = star_of(&p, star, typ)
+  elif p.tok == T_LPAREN:
+    error(&p, p.pos, "cannot parenthesize embedded type")
+    next(&p)
+    if p.tok == T_MUL:
+      let star = p.pos
+      next(&p)
+      let q = qualified_ident(&p, -1)
+      typ = star_of(&p, star, q)
+    else: typ = qualified_ident(&p, -1)
+    if p.tok == T_RPAREN: next(&p)
+  else:
+    let pos = p.pos
+    error_expected(&p, pos, "field name or embedded type")
+    advance(&p, EXPR_END)
+    typ = bad_expr(&p, pos, p.pos)
+  var tag = -1
+  if p.tok == T_STRING:
+    tag = basic_lit(&p)
+  expect_semi(&p)
+  let f = node(&p.t, FIELD)
+  p.t.b[f] = names
+  p.t.c[f] = typ
+  p.t.d[f] = tag
+  return f
+
+fn basic_lit(var p: GP) -> Int:
+  let n = node(&p.t, BASIC)
+  p.t.p0[n] = p.pos
+  p.t.p1[n] = p.tend
+  p.t.tok[n] = p.tok
+  p.t.s[n] = p.lit + ""
+  next(&p)
+  return n
+
+fn field_list(var p: GP, opening: Int, own list: [Int], closing: Int) -> Int:
+  let fl = node(&p.t, FIELDLIST)
+  p.t.p0[fl] = opening
+  p.t.a[fl] = newlist(&p.t, list)
+  p.t.p1[fl] = closing
+  return fl
+
+fn struct_type(var p: GP) -> Int:
+  let pos = expect(&p, K_STRUCT)
+  let lbrace = expect(&p, T_LBRACE)
+  var list: [Int] = []
+  while p.tok == T_IDENT or p.tok == T_MUL or p.tok == T_LPAREN: list.push(field_decl(&p))
+  let rbrace = expect(&p, T_RBRACE)
+  let n = node(&p.t, STRUCTTYPE)
+  p.t.p0[n] = pos
+  p.t.a[n] = field_list(&p, lbrace, list, rbrace)
+  return n
+
+fn pointer_type(var p: GP) -> Int:
+  let star = expect(&p, T_MUL)
+  let base = parse_type(&p)
+  return star_of(&p, star, base)
+
+fn dots_type(var p: GP) -> Int:
+  let pos = expect(&p, T_ELLIPSIS)
+  let elt = parse_type(&p)
+  let n = node(&p.t, ELLIPSIS)
+  p.t.p0[n] = pos
+  p.t.a[n] = elt
+  return n
+
+# parseParamDecl: the name in nm (-1), the type returned (-1)
+fn param_decl(var p: GP, name: Int, tsets: Bool, var nm: Int) -> Int:
+  nm = -1
+  var k = p.tok
+  if name >= 0: k = T_IDENT
+  elif tsets and p.tok == T_TILDE: return embedded_elem(&p, -1)
+  var typ = -1
+  if k == T_IDENT:
+    if name >= 0: nm = name
+    else: nm = parse_ident(&p)
+    let k2 = p.tok
+    if k2 == T_IDENT or k2 == T_MUL or k2 == T_ARROW or k2 == K_FUNC or k2 == K_CHAN or k2 == K_MAP or k2 == K_STRUCT or k2 == K_INTERFACE or k2 == T_LPAREN:
+      typ = parse_type(&p)
+    elif k2 == T_LBRACK:
+      var n2 = -1
+      typ = array_field_or_instance(&p, nm, &n2)
+      nm = n2
+    elif k2 == T_ELLIPSIS:
+      return dots_type(&p)
+    elif k2 == T_PERIOD:
+      typ = qualified_ident(&p, nm)
+      nm = -1
+    elif k2 == T_TILDE:
+      if tsets: return embedded_elem(&p, -1)
+    elif k2 == T_OR:
+      if tsets:
+        let x = embedded_elem(&p, nm)
+        nm = -1
+        return x
+  elif k == T_MUL or k == T_ARROW or k == K_FUNC or k == T_LBRACK or k == K_CHAN or k == K_MAP or k == K_STRUCT or k == K_INTERFACE or k == T_LPAREN:
+    typ = parse_type(&p)
+  elif k == T_ELLIPSIS:
+    return dots_type(&p)
+  else:
+    error_expected(&p, p.pos, "')'")
+    advance(&p, EXPR_END)
+  if tsets and p.tok == T_OR and typ >= 0: typ = embedded_elem(&p, typ)
+  return typ
+
+fn parameter_list(var p: GP, name0_: Int, typ0_: Int, closing: Int, dddok: Bool) -> [Int]:
+  var name0 = name0_
+  var typ0 = typ0_
+  let tparams = closing == T_RBRACK
+  var pos0 = p.pos
+  if name0 >= 0: pos0 = npos(p.t, name0)
+  elif typ0 >= 0: pos0 = npos(p.t, typ0)
+  var names: [Int] = []
+  var types: [Int] = []
+  var named = 0
+  var typed = 0
+  while name0 >= 0 or (p.tok != closing and p.tok != T_EOF):
+    var nm = -1
+    var ty = -1
+    if typ0 >= 0:
+      if tparams: typ0 = embedded_elem(&p, typ0)
+      nm = name0
+      ty = typ0
+    else: ty = param_decl(&p, name0, tparams, &nm)
+    name0 = -1
+    typ0 = -1
+    if nm >= 0 or ty >= 0:
+      names.push(nm)
+      types.push(ty)
+      if nm >= 0 and ty >= 0: named += 1
+      if ty >= 0: typed += 1
+    if not at_comma(&p, "parameter list", closing): break
+    next(&p)
+  var params: [Int] = []
+  if names.len == 0: return params
+  if named == 0:
+    for i in 0..names.len:
+      if names[i] >= 0:
+        types[i] = names[i]
+        names[i] = -1
+    if tparams:
+      var epos = 0
+      var msg = ""
+      if named == typed:
+        epos = p.pos
+        msg = "missing type constraint"
+      else:
+        epos = pos0
+        msg = "missing type parameter name"
+        if names.len == 1: msg += " or invalid array length"
+      error(&p, epos, msg)
+  elif named != names.len:
+    var epos = 0
+    var typ = -1
+    var i = names.len - 1
+    while i >= 0:
+      if types[i] >= 0:
+        typ = types[i]
+        if names[i] < 0:
+          epos = npos(p.t, typ)
+          names[i] = ident_at(&p.t, epos, "_")
+      elif typ >= 0: types[i] = typ
+      else:
+        epos = npos(p.t, names[i])
+        types[i] = bad_expr(&p, epos, p.pos)
+      i -= 1
+    if epos > 0:
+      var msg = ""
+      if named == typed:
+        epos = p.pos
+        if tparams: msg = "missing type constraint"
+        else: msg = "missing parameter type"
+      elif tparams:
+        msg = "missing type parameter name"
+        if names.len == 1: msg += " or invalid array length"
+      else: msg = "missing parameter name"
+      error(&p, epos, msg)
+  var first = true
+  for i in 0..types.len:
+    let ty = types[i]
+    if ty >= 0 and p.t.k[ty] == ELLIPSIS and (not dddok or i + 1 < types.len):
+      if first:
+        first = false
+        if dddok: error(&p, p.t.p0[ty], "can only use ... with final parameter")
+        else: error(&p, p.t.p0[ty], "invalid use of ...")
+      let fr = npos(p.t, ty)
+      let to = nend(p.t, ty)
+      types[i] = bad_expr(&p, fr, to)
+  if named == 0:
+    for i in 0..types.len:
+      let f = node(&p.t, FIELD)
+      p.t.c[f] = types[i]
+      params.push(f)
+    return params
+  var ns: [Int] = []
+  var typ = -1
+  for i in 0..names.len:
+    if types[i] != typ:
+      if ns.len > 0:
+        let f = node(&p.t, FIELD)
+        p.t.b[f] = newlist(&p.t, ns)
+        p.t.c[f] = typ
+        params.push(f)
+        ns = []
+      typ = types[i]
+    ns.push(names[i])
+  if ns.len > 0:
+    let f = node(&p.t, FIELD)
+    p.t.b[f] = newlist(&p.t, ns)
+    p.t.c[f] = typ
+    params.push(f)
+  return params
+
+fn type_parameters(var p: GP) -> Int:
+  let lbrack = expect(&p, T_LBRACK)
+  var list: [Int] = []
+  if p.tok != T_RBRACK: list = parameter_list(&p, -1, -1, T_RBRACK, false)
+  let rbrack = expect(&p, T_RBRACK)
+  if list.len == 0:
+    error(&p, rbrack, "empty type parameter list")
+    return -1
+  return field_list(&p, lbrack, list, rbrack)
+
+fn parameters(var p: GP, result: Bool) -> Int:
+  if not result or p.tok == T_LPAREN:
+    let lparen = expect(&p, T_LPAREN)
+    var list: [Int] = []
+    if p.tok != T_RPAREN: list = parameter_list(&p, -1, -1, T_RPAREN, not result)
+    let rparen = expect(&p, T_RPAREN)
+    return field_list(&p, lparen, list, rparen)
+  let typ = try_ident_or_type(&p)
+  if typ >= 0:
+    let f = node(&p.t, FIELD)
+    p.t.c[f] = typ
+    return field_list(&p, 0, [f], 0)
+  return -1
+
+fn func_type(var p: GP) -> Int:
+  let pos = expect(&p, K_FUNC)
+  if p.tok == T_LBRACK:
+    let tp = type_parameters(&p)
+    if tp >= 0: error(&p, p.t.p0[tp], "function type must have no type parameters")
+  let params = parameters(&p, false)
+  let results = parameters(&p, true)
+  let n = node(&p.t, FUNCTYPE)
+  p.t.p0[n] = pos
+  p.t.b[n] = params
+  p.t.c[n] = results
+  return n
+
+fn method_spec(var p: GP) -> Int:
+  var idents = -1
+  var typ = -1
+  let x = type_name(&p, -1)
+  if p.t.k[x] == IDENT:
+    if p.tok == T_LBRACK:
+      let lbrack = p.pos
+      next(&p)
+      p.lev += 1
+      let x2 = parse_expr(&p)
+      p.lev -= 1
+      if p.t.k[x2] == IDENT and p.tok != T_COMMA and p.tok != T_RBRACK:
+        parameter_list(&p, x2, -1, T_RBRACK, false)
+        expect(&p, T_RBRACK)
+        error(&p, lbrack, "interface method must have no type parameters")
+        let params = parameters(&p, false)
+        let results = parameters(&p, true)
+        idents = newlist(&p.t, [x])
+        typ = node(&p.t, FUNCTYPE)
+        p.t.b[typ] = params
+        p.t.c[typ] = results
+      else:
+        var list: [Int] = [x2]
+        if at_comma(&p, "type argument list", T_RBRACK):
+          p.lev += 1
+          next(&p)
+          while p.tok != T_RBRACK and p.tok != T_EOF:
+            list.push(parse_type(&p))
+            if not at_comma(&p, "type argument list", T_RBRACK): break
+            next(&p)
+          p.lev -= 1
+        let rbrack = expect_closing(&p, T_RBRACK, "type argument list")
+        typ = pack_index(&p, x, lbrack, list, rbrack)
+    elif p.tok == T_LPAREN:
+      let params = parameters(&p, false)
+      let results = parameters(&p, true)
+      idents = newlist(&p.t, [x])
+      typ = node(&p.t, FUNCTYPE)
+      p.t.b[typ] = params
+      p.t.c[typ] = results
+    else: typ = x
+  else:
+    typ = x
+    if p.tok == T_LBRACK: typ = type_instance(&p, typ)
+  let f = node(&p.t, FIELD)
+  p.t.b[f] = idents
+  p.t.c[f] = typ
+  return f
+
+fn embedded_elem(var p: GP, x0: Int) -> Int:
+  var x = x0
+  if x < 0: x = embedded_term(&p)
+  while p.tok == T_OR:
+    let t = node(&p.t, BINARY)
+    p.t.p0[t] = p.pos
+    p.t.tok[t] = T_OR
+    next(&p)
+    p.t.a[t] = x
+    let y = embedded_term(&p)
+    p.t.b[t] = y
+    x = t
+  return x
+
+fn embedded_term(var p: GP) -> Int:
+  if p.tok == T_TILDE:
+    let t = node(&p.t, UNARY)
+    p.t.p0[t] = p.pos
+    p.t.tok[t] = T_TILDE
+    next(&p)
+    let x = parse_type(&p)
+    p.t.a[t] = x
+    return t
+  let t = try_ident_or_type(&p)
+  if t < 0:
+    let pos = p.pos
+    error_expected(&p, pos, "~ term or type")
+    advance(&p, EXPR_END)
+    return bad_expr(&p, pos, p.pos)
+  return t
+
+fn iface_type(var p: GP) -> Int:
+  let pos = expect(&p, K_INTERFACE)
+  let lbrace = expect(&p, T_LBRACE)
+  var list: [Int] = []
+  while true:
+    if p.tok == T_IDENT:
+      let f = method_spec(&p)
+      if p.t.b[f] < 0:
+        let e = embedded_elem(&p, p.t.c[f])
+        p.t.c[f] = e
+      expect_semi(&p)
+      list.push(f)
+    elif p.tok == T_TILDE:
+      let typ = embedded_elem(&p, -1)
+      expect_semi(&p)
+      let f = node(&p.t, FIELD)
+      p.t.c[f] = typ
+      list.push(f)
+    else:
+      let t = try_ident_or_type(&p)
+      if t < 0: break
+      let typ = embedded_elem(&p, t)
+      expect_semi(&p)
+      let f = node(&p.t, FIELD)
+      p.t.c[f] = typ
+      list.push(f)
+  let rbrace = expect(&p, T_RBRACE)
+  let n = node(&p.t, IFACETYPE)
+  p.t.p0[n] = pos
+  p.t.a[n] = field_list(&p, lbrace, list, rbrace)
+  return n
+
+fn map_type(var p: GP) -> Int:
+  let pos = expect(&p, K_MAP)
+  expect(&p, T_LBRACK)
+  let key = parse_type(&p)
+  expect(&p, T_RBRACK)
+  let value = parse_type(&p)
+  let n = node(&p.t, MAPTYPE)
+  p.t.p0[n] = pos
+  p.t.a[n] = key
+  p.t.b[n] = value
+  return n
+
+fn chan_type(var p: GP) -> Int:
+  let pos = p.pos
+  var dir = SEND_DIR + RECV_DIR
+  var arrow = 0
+  if p.tok == K_CHAN:
+    next(&p)
+    if p.tok == T_ARROW:
+      arrow = p.pos
+      next(&p)
+      dir = SEND_DIR
+  else:
+    arrow = expect(&p, T_ARROW)
+    expect(&p, K_CHAN)
+    dir = RECV_DIR
+  let value = parse_type(&p)
+  let n = node(&p.t, CHANTYPE)
+  p.t.p0[n] = pos
+  p.t.p1[n] = arrow
+  p.t.tok[n] = dir
+  p.t.a[n] = value
+  return n
+
+fn type_instance(var p: GP, typ: Int) -> Int:
+  let opening = expect(&p, T_LBRACK)
+  p.lev += 1
+  var list: [Int] = []
+  while p.tok != T_RBRACK and p.tok != T_EOF:
+    list.push(parse_type(&p))
+    if not at_comma(&p, "type argument list", T_RBRACK): break
+    next(&p)
+  p.lev -= 1
+  let closing = expect_closing(&p, T_RBRACK, "type argument list")
+  if list.len == 0:
+    error_expected(&p, closing, "type argument list")
+    let b = bad_expr(&p, opening + 1, closing)
+    let n = node(&p.t, INDEX)
+    p.t.a[n] = typ
+    p.t.p0[n] = opening
+    p.t.b[n] = b
+    p.t.p1[n] = closing
+    return n
+  return pack_index(&p, typ, opening, list, closing)
+
+fn try_ident_or_type(var p: GP) -> Int:
+  inc_nest(&p)
+  let r = try_ident_or_type0(&p)
+  p.nest -= 1
+  return r
+
+fn try_ident_or_type0(var p: GP) -> Int:
+  let k = p.tok
+  if k == T_IDENT:
+    var typ = type_name(&p, -1)
+    if p.tok == T_LBRACK: typ = type_instance(&p, typ)
+    return typ
+  if k == T_LBRACK:
+    let lbrack = expect(&p, T_LBRACK)
+    return array_type(&p, lbrack, -1)
+  if k == K_STRUCT: return struct_type(&p)
+  if k == T_MUL: return pointer_type(&p)
+  if k == K_FUNC: return func_type(&p)
+  if k == K_INTERFACE: return iface_type(&p)
+  if k == K_MAP: return map_type(&p)
+  if k == K_CHAN or k == T_ARROW: return chan_type(&p)
+  if k == T_LPAREN:
+    let lparen = p.pos
+    next(&p)
+    let typ = parse_type(&p)
+    let rparen = expect(&p, T_RPAREN)
+    let n = node(&p.t, PAREN)
+    p.t.p0[n] = lparen
+    p.t.a[n] = typ
+    p.t.p1[n] = rparen
+    return n
+  return -1
+
+# ---- blocks
+
+fn stmt_list(var p: GP) -> Int:
+  var list: [Int] = []
+  while p.tok != K_CASE and p.tok != K_DEFAULT and p.tok != T_RBRACE and p.tok != T_EOF: list.push(parse_stmt(&p))
+  return newlist(&p.t, list)
+
+fn block_stmt(var p: GP) -> Int:
+  let lbrace = expect(&p, T_LBRACE)
+  let list = stmt_list(&p)
+  let rbrace = expect2(&p, T_RBRACE)
+  let n = node(&p.t, BLOCK)
+  p.t.p0[n] = lbrace
+  p.t.a[n] = list
+  p.t.p1[n] = rbrace
+  return n
+
+# ---- expressions
+
+fn func_type_or_lit(var p: GP) -> Int:
+  let typ = func_type(&p)
+  if p.tok != T_LBRACE: return typ
+  p.lev += 1
+  let body = block_stmt(&p)
+  p.lev -= 1
+  let n = node(&p.t, FUNCLIT)
+  p.t.a[n] = typ
+  p.t.b[n] = body
+  return n
+
+fn operand(var p: GP) -> Int:
+  let k = p.tok
+  if k == T_IDENT: return parse_ident(&p)
+  if k == T_INT or k == T_FLOAT or k == T_IMAG or k == T_CHAR or k == T_STRING: return basic_lit(&p)
+  if k == T_LPAREN:
+    let lparen = p.pos
+    next(&p)
+    p.lev += 1
+    let x = parse_rhs(&p)
+    p.lev -= 1
+    let rparen = expect(&p, T_RPAREN)
+    let n = node(&p.t, PAREN)
+    p.t.p0[n] = lparen
+    p.t.a[n] = x
+    p.t.p1[n] = rparen
+    return n
+  if k == K_FUNC: return func_type_or_lit(&p)
+  let typ = try_ident_or_type(&p)
+  if typ >= 0: return typ
+  let pos = p.pos
+  error_expected(&p, pos, "operand")
+  advance(&p, STMT_START)
+  return bad_expr(&p, pos, p.pos)
+
+fn type_assertion(var p: GP, x: Int) -> Int:
+  let lparen = expect(&p, T_LPAREN)
+  var typ = -1
+  if p.tok == K_TYPE: next(&p)
+  else: typ = parse_type(&p)
+  let rparen = expect(&p, T_RPAREN)
+  let n = node(&p.t, TYPEASSERT)
+  p.t.a[n] = x
+  p.t.b[n] = typ
+  p.t.p0[n] = lparen
+  p.t.p1[n] = rparen
+  return n
+
+fn index_or_slice(var p: GP, x: Int) -> Int:
+  let lbrack = expect(&p, T_LBRACK)
+  if p.tok == T_RBRACK:
+    error_expected(&p, p.pos, "operand")
+    let rbrack = p.pos
+    next(&p)
+    let b = bad_expr(&p, rbrack, rbrack)
+    let n = node(&p.t, INDEX)
+    p.t.a[n] = x
+    p.t.p0[n] = lbrack
+    p.t.b[n] = b
+    p.t.p1[n] = rbrack
+    return n
+  p.lev += 1
+  var args: [Int] = []
+  var index: [Int] = [-1, -1, -1]
+  var colons: [Int] = [0, 0]
+  var ncolons = 0
+  if p.tok != T_COLON: index[0] = parse_rhs(&p)
+  if p.tok == T_COLON:
+    while p.tok == T_COLON and ncolons < 2:
+      colons[ncolons] = p.pos
+      ncolons += 1
+      next(&p)
+      if p.tok != T_COLON and p.tok != T_RBRACK and p.tok != T_EOF: index[ncolons] = parse_rhs(&p)
+  elif p.tok == T_COMMA:
+    args.push(index[0])
+    while p.tok == T_COMMA:
+      next(&p)
+      if p.tok != T_RBRACK and p.tok != T_EOF: args.push(parse_type(&p))
+  p.lev -= 1
+  let rbrack = expect(&p, T_RBRACK)
+  if ncolons > 0:
+    if ncolons == 2:
+      if index[1] < 0:
+        error(&p, colons[0], "middle index required in 3-index slice")
+        index[1] = bad_expr(&p, colons[0] + 1, colons[1])
+      if index[2] < 0:
+        error(&p, colons[1], "final index required in 3-index slice")
+        index[2] = bad_expr(&p, colons[1] + 1, rbrack)
+    let n = node(&p.t, SLICE)
+    p.t.a[n] = x
+    p.t.p0[n] = lbrack
+    p.t.b[n] = index[0]
+    p.t.c[n] = index[1]
+    p.t.d[n] = index[2]
+    if ncolons == 2: p.t.tok[n] = 1
+    p.t.p1[n] = rbrack
+    return n
+  if args.len == 0:
+    let n = node(&p.t, INDEX)
+    p.t.a[n] = x
+    p.t.p0[n] = lbrack
+    p.t.b[n] = index[0]
+    p.t.p1[n] = rbrack
+    return n
+  return pack_index(&p, x, lbrack, args, rbrack)
+
+fn call_or_conversion(var p: GP, fun: Int) -> Int:
+  let lparen = expect(&p, T_LPAREN)
+  p.lev += 1
+  var list: [Int] = []
+  var ellipsis = 0
+  while p.tok != T_RPAREN and p.tok != T_EOF and ellipsis == 0:
+    list.push(parse_rhs(&p))
+    if p.tok == T_ELLIPSIS:
+      ellipsis = p.pos
+      next(&p)
+    if not at_comma(&p, "argument list", T_RPAREN): break
+    next(&p)
+  p.lev -= 1
+  let rparen = expect_closing(&p, T_RPAREN, "argument list")
+  let n = node(&p.t, CALL)
+  p.t.a[n] = fun
+  p.t.p0[n] = lparen
+  p.t.b[n] = newlist(&p.t, list)
+  p.t.p2[n] = ellipsis
+  p.t.p1[n] = rparen
+  return n
+
+fn parse_value(var p: GP) -> Int:
+  if p.tok == T_LBRACE: return literal_value(&p, -1)
+  return parse_expr(&p)
+
+fn element(var p: GP) -> Int:
+  var x = parse_value(&p)
+  if p.tok == T_COLON:
+    let colon = p.pos
+    next(&p)
+    let kv = node(&p.t, KEYVALUE)
+    p.t.a[kv] = x
+    p.t.p0[kv] = colon
+    let v = parse_value(&p)
+    p.t.b[kv] = v
+    x = kv
+  return x
+
+fn literal_value(var p: GP, typ: Int) -> Int:
+  inc_nest(&p)
+  let lbrace = expect(&p, T_LBRACE)
+  var elts: [Int] = []
+  p.lev += 1
+  if p.tok != T_RBRACE:
+    while p.tok != T_RBRACE and p.tok != T_EOF:
+      elts.push(element(&p))
+      if not at_comma(&p, "composite literal", T_RBRACE): break
+      next(&p)
+  p.lev -= 1
+  let rbrace = expect_closing(&p, T_RBRACE, "composite literal")
+  let n = node(&p.t, COMPOSITE)
+  p.t.a[n] = typ
+  p.t.p0[n] = lbrace
+  p.t.b[n] = newlist(&p.t, elts)
+  p.t.p1[n] = rbrace
+  p.nest -= 1
+  return n
+
+fn primary_expr(var p: GP, x0: Int) -> Int:
+  var x = x0
+  if x < 0: x = operand(&p)
+  var n = 0
+  while true:
+    n += 1
+    inc_nest(&p)
+    let k = p.tok
+    if k == T_PERIOD:
+      next(&p)
+      if p.tok == T_IDENT:
+        let sel = parse_ident(&p)
+        let s = node(&p.t, SELECTOR)
+        p.t.a[s] = x
+        p.t.b[s] = sel
+        x = s
+      elif p.tok == T_LPAREN: x = type_assertion(&p, x)
+      else:
+        let pos = p.pos
+        error_expected(&p, pos, "selector or type assertion")
+        if p.tok != T_RBRACE: next(&p)
+        let sel = ident_at(&p.t, pos, "_")
+        let s = node(&p.t, SELECTOR)
+        p.t.a[s] = x
+        p.t.b[s] = sel
+        x = s
+    elif k == T_LBRACK: x = index_or_slice(&p, x)
+    elif k == T_LPAREN: x = call_or_conversion(&p, x)
+    elif k == T_LBRACE:
+      let t = unparen(p.t, x)
+      let tk = p.t.k[t]
+      var lit = false
+      if tk == BADEXPR or tk == IDENT or tk == SELECTOR or tk == INDEX or tk == INDEXLIST: lit = p.lev >= 0
+      elif tk == ARRAYTYPE or tk == STRUCTTYPE or tk == MAPTYPE: lit = true
+      if not lit: break
+      if t != x: error(&p, npos(p.t, t), "cannot parenthesize type in composite literal")
+      x = literal_value(&p, x)
+    else: break
+  p.nest -= n
+  return x
+
+fn unary_expr(var p: GP) -> Int:
+  inc_nest(&p)
+  let r = unary_expr0(&p)
+  p.nest -= 1
+  return r
+
+fn unary_expr0(var p: GP) -> Int:
+  let k = p.tok
+  if k == T_ADD or k == T_SUB or k == T_NOT or k == T_XOR or k == T_AND or k == T_TILDE:
+    let pos = p.pos
+    next(&p)
+    let x = unary_expr(&p)
+    let n = node(&p.t, UNARY)
+    p.t.p0[n] = pos
+    p.t.tok[n] = k
+    p.t.a[n] = x
+    return n
+  if k == T_ARROW:
+    var arrow = p.pos
+    next(&p)
+    let x = unary_expr(&p)
+    if p.t.k[x] == CHANTYPE:
+      var dir = SEND_DIR
+      var typ = x
+      while typ >= 0 and dir == SEND_DIR:
+        if p.t.tok[typ] == RECV_DIR: error_expected(&p, p.t.p1[typ], "'chan'")
+        let a2 = p.t.p1[typ]
+        p.t.p0[typ] = arrow
+        p.t.p1[typ] = arrow
+        arrow = a2
+        dir = p.t.tok[typ]
+        p.t.tok[typ] = RECV_DIR
+        let v = p.t.a[typ]
+        if v >= 0 and p.t.k[v] == CHANTYPE: typ = v
+        else: typ = -1
+      if dir == SEND_DIR: error_expected(&p, arrow, "channel type")
+      return x
+    let n = node(&p.t, UNARY)
+    p.t.p0[n] = arrow
+    p.t.tok[n] = T_ARROW
+    p.t.a[n] = x
+    return n
+  if k == T_MUL:
+    let pos = p.pos
+    next(&p)
+    let x = unary_expr(&p)
+    return star_of(&p, pos, x)
+  return primary_expr(&p, -1)
+
+fn binary_expr(var p: GP, x0: Int, prec1: Int) -> Int:
+  var x = x0
+  if x < 0: x = unary_expr(&p)
+  var n = 0
+  while true:
+    n += 1
+    inc_nest(&p)
+    var op = p.tok
+    if p.rhs and op == T_ASSIGN: op = T_EQL
+    let oprec = prec_of(op)
+    if oprec < prec1: break
+    let pos = expect(&p, op)
+    let y = binary_expr(&p, -1, oprec + 1)
+    let b = node(&p.t, BINARY)
+    p.t.a[b] = x
+    p.t.p0[b] = pos
+    p.t.tok[b] = op
+    p.t.b[b] = y
+    x = b
+  p.nest -= n
+  return x
+
+fn parse_expr(var p: GP) -> Int:
+  return binary_expr(&p, -1, 1)
+
+fn parse_rhs(var p: GP) -> Int:
+  let old = p.rhs
+  p.rhs = true
+  let x = parse_expr(&p)
+  p.rhs = old
+  return x
+
+# ---- statements
+
+const BASIC_MODE = 0
+const LABEL_OK = 1
+const RANGE_OK = 2
+
+fn is_assign_tok(k: Int) -> Bool:
+  return k == T_DEFINE or k == T_ASSIGN or (k >= T_ADD_ASSIGN and k <= T_ANDNOT_ASSIGN)
+
+fn simple_stmt(var p: GP, mode: Int, var is_range: Bool) -> Int:
+  is_range = false
+  let x = parse_list(&p, false)
+  let k = p.tok
+  if is_assign_tok(k):
+    let pos = p.pos
+    next(&p)
+    var y = -1
+    if mode == RANGE_OK and p.tok == K_RANGE and (k == T_DEFINE or k == T_ASSIGN):
+      let rpos = p.pos
+      next(&p)
+      let rx = parse_rhs(&p)
+      let u = node(&p.t, UNARY)
+      p.t.p0[u] = rpos
+      p.t.tok[u] = K_RANGE
+      p.t.a[u] = rx
+      y = newlist(&p.t, [u])
+      is_range = true
+    else: y = parse_list(&p, true)
+    let n = node(&p.t, ASSIGN)
+    p.t.a[n] = x
+    p.t.p0[n] = pos
+    p.t.tok[n] = k
+    p.t.b[n] = y
+    return n
+  let x0 = at(p.t, x, 0)
+  if llen(p.t, x) > 1: error_expected(&p, npos(p.t, x0), "1 expression")
+  if k == T_COLON:
+    let colon = p.pos
+    next(&p)
+    if mode == LABEL_OK and p.t.k[x0] == IDENT:
+      let s = parse_stmt(&p)
+      let n = node(&p.t, LABELED)
+      p.t.a[n] = x0
+      p.t.p0[n] = colon
+      p.t.b[n] = s
+      return n
+    error(&p, colon, "illegal label declaration")
+    return bad_stmt(&p, BADSTMT, npos(p.t, x0), colon + 1)
+  if k == T_ARROW:
+    let arrow = p.pos
+    next(&p)
+    let y = parse_rhs(&p)
+    let n = node(&p.t, SEND)
+    p.t.a[n] = x0
+    p.t.p0[n] = arrow
+    p.t.b[n] = y
+    return n
+  if k == T_INC or k == T_DEC:
+    let n = node(&p.t, INCDEC)
+    p.t.a[n] = x0
+    p.t.p0[n] = p.pos
+    p.t.tok[n] = k
+    next(&p)
+    return n
+  let n = node(&p.t, EXPRSTMT)
+  p.t.a[n] = x0
+  return n
+
+fn call_expr(var p: GP, call_type: Str) -> Int:
+  var x = parse_rhs(&p)
+  let t = unparen(p.t, x)
+  if t != x:
+    error(&p, npos(p.t, x), "expression in " + call_type + " must not be parenthesized")
+    x = t
+  if p.t.k[x] == CALL: return x
+  if p.t.k[x] != BADEXPR: error(&p, nend(p.t, x), "expression in " + call_type + " must be function call")
+  return -1
+
+fn go_defer(var p: GP, kind: Int, kw: Int, name: Str) -> Int:
+  let pos = expect(&p, kw)
+  let call = call_expr(&p, name)
+  expect_semi(&p)
+  if call < 0: return bad_stmt(&p, BADSTMT, pos, pos + name.len)
+  let n = node(&p.t, kind)
+  p.t.p0[n] = pos
+  p.t.a[n] = call
+  return n
+
+fn return_stmt(var p: GP) -> Int:
+  let pos = p.pos
+  expect(&p, K_RETURN)
+  var x = -1
+  if p.tok != T_SEMI and p.tok != T_RBRACE: x = parse_list(&p, true)
+  expect_semi(&p)
+  let n = node(&p.t, RETURN)
+  p.t.p0[n] = pos
+  p.t.a[n] = x
+  return n
+
+fn branch_stmt(var p: GP, tok: Int) -> Int:
+  let pos = expect(&p, tok)
+  var label = -1
+  if tok == K_GOTO or ((tok == K_CONTINUE or tok == K_BREAK) and p.tok == T_IDENT): label = parse_ident(&p)
+  expect_semi(&p)
+  let n = node(&p.t, BRANCH)
+  p.t.p0[n] = pos
+  p.t.tok[n] = tok
+  p.t.a[n] = label
+  return n
+
+fn stmt_pos(t: FT, s: Int) -> Int:
+  if t.k[s] == ASSIGN:
+    if llen(t, t.a[s]) == 0: return 0
+  return npos(t, s)
+
+fn stmt_end(t: FT, s: Int) -> Int:
+  if t.k[s] == ASSIGN and llen(t, t.b[s]) == 0: return 0
+  return nend(t, s)
+
+fn make_expr(var p: GP, s: Int, want: Str) -> Int:
+  if s < 0: return -1
+  if p.t.k[s] == EXPRSTMT: return p.t.a[s]
+  var found = "simple statement"
+  if p.t.k[s] == ASSIGN: found = "assignment"
+  let sp = stmt_pos(p.t, s)
+  error(&p, sp, "expected " + want + ", found " + found + " (missing parentheses around composite literal?)")
+  let se = stmt_end(p.t, s)
+  return bad_expr(&p, sp, se)
+
+fn if_header(var p: GP, var cond: Int) -> Int:
+  var init = -1
+  cond = -1
+  if p.tok == T_LBRACE:
+    error(&p, p.pos, "missing condition in if statement")
+    cond = bad_expr(&p, p.pos, p.pos)
+    return -1
+  let prev = p.lev
+  p.lev = -1
+  var r = false
+  if p.tok != T_SEMI:
+    if p.tok == K_VAR:
+      next(&p)
+      error(&p, p.pos, "var declaration not allowed in if initializer")
+    init = simple_stmt(&p, BASIC_MODE, &r)
+  var cond_stmt = -1
+  var semi_pos = 0
+  var semi_lit = ""
+  if p.tok != T_LBRACE:
+    if p.tok == T_SEMI:
+      semi_pos = p.pos
+      semi_lit = p.lit + ""
+      next(&p)
+    else: expect(&p, T_SEMI)
+    if p.tok != T_LBRACE: cond_stmt = simple_stmt(&p, BASIC_MODE, &r)
+  else:
+    cond_stmt = init
+    init = -1
+  if cond_stmt >= 0: cond = make_expr(&p, cond_stmt, "boolean expression")
+  elif semi_pos > 0:
+    if semi_lit == "\n": error(&p, semi_pos, "unexpected newline, expecting {{ after if clause")
+    else: error(&p, semi_pos, "missing condition in if statement")
+  if cond < 0: cond = bad_expr(&p, p.pos, p.pos)
+  p.lev = prev
+  return init
+
+fn if_stmt(var p: GP) -> Int:
+  inc_nest(&p)
+  let pos = expect(&p, K_IF)
+  var cond = -1
+  let init = if_header(&p, &cond)
+  let body = block_stmt(&p)
+  var els = -1
+  if p.tok == K_ELSE:
+    next(&p)
+    if p.tok == K_IF: els = if_stmt(&p)
+    elif p.tok == T_LBRACE:
+      els = block_stmt(&p)
+      expect_semi(&p)
+    else:
+      error_expected(&p, p.pos, "if statement or block")
+      els = bad_stmt(&p, BADSTMT, p.pos, p.pos)
+  else: expect_semi(&p)
+  let n = node(&p.t, IF)
+  p.t.p0[n] = pos
+  p.t.a[n] = init
+  p.t.b[n] = cond
+  p.t.c[n] = body
+  p.t.d[n] = els
+  p.nest -= 1
+  return n
+
+fn case_clause(var p: GP) -> Int:
+  let pos = p.pos
+  var list = -1
+  if p.tok == K_CASE:
+    next(&p)
+    list = parse_list(&p, true)
+  else: expect(&p, K_DEFAULT)
+  let colon = expect(&p, T_COLON)
+  let body = stmt_list(&p)
+  let n = node(&p.t, CASE)
+  p.t.p0[n] = pos
+  p.t.a[n] = list
+  p.t.p1[n] = colon
+  p.t.b[n] = body
+  return n
+
+fn is_ts_assert(t: FT, x: Int) -> Bool:
+  return x >= 0 and t.k[x] == TYPEASSERT and t.b[x] < 0
+
+fn is_type_switch_guard(var p: GP, s: Int) -> Bool:
+  if s < 0: return false
+  let k = p.t.k[s]
+  if k == EXPRSTMT: return is_ts_assert(p.t, p.t.a[s])
+  if k == ASSIGN:
+    if llen(p.t, p.t.a[s]) == 1 and llen(p.t, p.t.b[s]) == 1 and is_ts_assert(p.t, at(p.t, p.t.b[s], 0)):
+      if p.t.tok[s] == T_ASSIGN:
+        error(&p, p.t.p0[s], "expected ':=', found '='")
+        return true
+      if p.t.tok[s] == T_DEFINE: return true
+  return false
+
+fn switch_stmt(var p: GP) -> Int:
+  let pos = expect(&p, K_SWITCH)
+  var s1 = -1
+  var s2 = -1
+  var r = false
+  if p.tok != T_LBRACE:
+    let prev = p.lev
+    p.lev = -1
+    if p.tok != T_SEMI: s2 = simple_stmt(&p, BASIC_MODE, &r)
+    if p.tok == T_SEMI:
+      next(&p)
+      s1 = s2
+      s2 = -1
+      if p.tok != T_LBRACE: s2 = simple_stmt(&p, BASIC_MODE, &r)
+    p.lev = prev
+  let ts = is_type_switch_guard(&p, s2)
+  let lbrace = expect(&p, T_LBRACE)
+  var list: [Int] = []
+  while p.tok == K_CASE or p.tok == K_DEFAULT: list.push(case_clause(&p))
+  let rbrace = expect(&p, T_RBRACE)
+  expect_semi(&p)
+  let body = node(&p.t, BLOCK)
+  p.t.p0[body] = lbrace
+  p.t.a[body] = newlist(&p.t, list)
+  p.t.p1[body] = rbrace
+  if ts:
+    let n = node(&p.t, TYPESWITCH)
+    p.t.p0[n] = pos
+    p.t.a[n] = s1
+    p.t.b[n] = s2
+    p.t.c[n] = body
+    return n
+  let tag = make_expr(&p, s2, "switch expression")
+  let n = node(&p.t, SWITCH)
+  p.t.p0[n] = pos
+  p.t.a[n] = s1
+  p.t.b[n] = tag
+  p.t.c[n] = body
+  return n
+
+fn comm_clause(var p: GP) -> Int:
+  let pos = p.pos
+  var comm = -1
+  if p.tok == K_CASE:
+    next(&p)
+    let lhs = parse_list(&p, false)
+    let l0 = at(p.t, lhs, 0)
+    if p.tok == T_ARROW:
+      if llen(p.t, lhs) > 1: error_expected(&p, npos(p.t, l0), "1 expression")
+      let arrow = p.pos
+      next(&p)
+      let rhs = parse_rhs(&p)
+      comm = node(&p.t, SEND)
+      p.t.a[comm] = l0
+      p.t.p0[comm] = arrow
+      p.t.b[comm] = rhs
+    else:
+      let tok = p.tok
+      if tok == T_ASSIGN or tok == T_DEFINE:
+        var lhs2 = lhs
+        if llen(p.t, lhs) > 2:
+          error_expected(&p, npos(p.t, l0), "1 or 2 expressions")
+          lhs2 = newlist(&p.t, [l0, at(p.t, lhs, 1)])
+        let apos = p.pos
+        next(&p)
+        let rhs = parse_rhs(&p)
+        comm = node(&p.t, ASSIGN)
+        p.t.a[comm] = lhs2
+        p.t.p0[comm] = apos
+        p.t.tok[comm] = tok
+        p.t.b[comm] = newlist(&p.t, [rhs])
+      else:
+        if llen(p.t, lhs) > 1: error_expected(&p, npos(p.t, l0), "1 expression")
+        comm = node(&p.t, EXPRSTMT)
+        p.t.a[comm] = l0
+  else: expect(&p, K_DEFAULT)
+  let colon = expect(&p, T_COLON)
+  let body = stmt_list(&p)
+  let n = node(&p.t, COMM)
+  p.t.p0[n] = pos
+  p.t.a[n] = comm
+  p.t.p1[n] = colon
+  p.t.b[n] = body
+  return n
+
+fn select_stmt(var p: GP) -> Int:
+  let pos = expect(&p, K_SELECT)
+  let lbrace = expect(&p, T_LBRACE)
+  var list: [Int] = []
+  while p.tok == K_CASE or p.tok == K_DEFAULT: list.push(comm_clause(&p))
+  let rbrace = expect(&p, T_RBRACE)
+  expect_semi(&p)
+  let body = node(&p.t, BLOCK)
+  p.t.p0[body] = lbrace
+  p.t.a[body] = newlist(&p.t, list)
+  p.t.p1[body] = rbrace
+  let n = node(&p.t, SELECT)
+  p.t.p0[n] = pos
+  p.t.a[n] = body
+  return n
+
+fn for_stmt(var p: GP) -> Int:
+  let pos = expect(&p, K_FOR)
+  var s1 = -1
+  var s2 = -1
+  var s3 = -1
+  var is_range = false
+  var r = false
+  if p.tok != T_LBRACE:
+    let prev = p.lev
+    p.lev = -1
+    if p.tok != T_SEMI:
+      if p.tok == K_RANGE:
+        let rpos = p.pos
+        next(&p)
+        let rx = parse_rhs(&p)
+        let u = node(&p.t, UNARY)
+        p.t.p0[u] = rpos
+        p.t.tok[u] = K_RANGE
+        p.t.a[u] = rx
+        s2 = node(&p.t, ASSIGN)
+        p.t.a[s2] = newlist(&p.t, [])
+        p.t.b[s2] = newlist(&p.t, [u])
+        is_range = true
+      else: s2 = simple_stmt(&p, RANGE_OK, &is_range)
+    if not is_range and p.tok == T_SEMI:
+      next(&p)
+      s1 = s2
+      s2 = -1
+      if p.tok != T_SEMI: s2 = simple_stmt(&p, BASIC_MODE, &r)
+      expect_semi(&p)
+      if p.tok != T_LBRACE: s3 = simple_stmt(&p, BASIC_MODE, &r)
+    p.lev = prev
+  let body = block_stmt(&p)
+  expect_semi(&p)
+  if is_range:
+    let lhs = p.t.a[s2]
+    let nl = llen(p.t, lhs)
+    if nl > 2:
+      error_expected(&p, npos(p.t, at(p.t, lhs, nl - 1)), "at most 2 expressions")
+      return bad_stmt(&p, BADSTMT, pos, nend(p.t, body))
+    var key = -1
+    var value = -1
+    if nl >= 1: key = at(p.t, lhs, 0)
+    if nl >= 2: value = at(p.t, lhs, 1)
+    let u = at(p.t, p.t.b[s2], 0)
+    let n = node(&p.t, RANGE)
+    p.t.p0[n] = pos
+    p.t.a[n] = key
+    p.t.b[n] = value
+    p.t.p1[n] = p.t.p0[s2]
+    p.t.tok[n] = p.t.tok[s2]
+    p.t.p2[n] = npos(p.t, u)
+    p.t.c[n] = p.t.a[u]
+    p.t.d[n] = body
+    return n
+  let cond = make_expr(&p, s2, "boolean or range expression")
+  let n = node(&p.t, FOR)
+  p.t.p0[n] = pos
+  p.t.a[n] = s1
+  p.t.b[n] = cond
+  p.t.c[n] = s3
+  p.t.d[n] = body
+  return n
+
+fn parse_stmt(var p: GP) -> Int:
+  inc_nest(&p)
+  let s = parse_stmt0(&p)
+  p.nest -= 1
+  return s
+
+fn parse_stmt0(var p: GP) -> Int:
+  let k = p.tok
+  if k == K_CONST or k == K_TYPE or k == K_VAR:
+    let d = parse_decl(&p, STMT_START)
+    let n = node(&p.t, DECLSTMT)
+    p.t.a[n] = d
+    return n
+  if k == T_IDENT or k == T_INT or k == T_FLOAT or k == T_IMAG or k == T_CHAR or k == T_STRING or k == K_FUNC or k == T_LPAREN or k == T_LBRACK or k == K_STRUCT or k == K_MAP or k == K_CHAN or k == K_INTERFACE or k == T_ADD or k == T_SUB or k == T_MUL or k == T_AND or k == T_XOR or k == T_ARROW or k == T_NOT:
+    var r = false
+    let s = simple_stmt(&p, LABEL_OK, &r)
+    if p.t.k[s] != LABELED: expect_semi(&p)
+    return s
+  if k == K_GO: return go_defer(&p, GO, K_GO, "go")
+  if k == K_DEFER: return go_defer(&p, DEFER, K_DEFER, "defer")
+  if k == K_RETURN: return return_stmt(&p)
+  if k == K_BREAK or k == K_CONTINUE or k == K_GOTO or k == K_FALLTHROUGH: return branch_stmt(&p, k)
+  if k == T_LBRACE:
+    let s = block_stmt(&p)
+    expect_semi(&p)
+    return s
+  if k == K_IF: return if_stmt(&p)
+  if k == K_SWITCH: return switch_stmt(&p)
+  if k == K_SELECT: return select_stmt(&p)
+  if k == K_FOR: return for_stmt(&p)
+  if k == T_SEMI:
+    let n = node(&p.t, EMPTY)
+    p.t.p0[n] = p.pos
+    if p.lit == "\n": p.t.tok[n] = 1
+    next(&p)
+    return n
+  if k == T_RBRACE:
+    let n = node(&p.t, EMPTY)
+    p.t.p0[n] = p.pos
+    p.t.tok[n] = 1
+    return n
+  let pos = p.pos
+  error_expected(&p, pos, "statement")
+  advance(&p, STMT_START)
+  return bad_stmt(&p, BADSTMT, pos, p.pos)
+
+# ---- declarations
+
+fn import_spec(var p: GP) -> Int:
+  var id = -1
+  if p.tok == T_IDENT: id = parse_ident(&p)
+  elif p.tok == T_PERIOD:
+    id = ident_at(&p.t, p.pos, ".")
+    next(&p)
+  let pos = p.pos
+  if p.tok == T_STRING: next(&p)
+  elif is_literal(p.tok):
+    error(&p, pos, "import path must be a string")
+    next(&p)
+  else:
+    error(&p, pos, "missing import path")
+    advance(&p, EXPR_END)
+  expect_semi(&p)
+  let n = node(&p.t, IMPORTSPEC)
+  p.t.b[n] = id
+  return n
+
+fn value_spec(var p: GP, kw: Int) -> Int:
+  let idents = ident_list(&p)
+  var typ = -1
+  var values = -1
+  if kw == K_CONST:
+    if p.tok != T_EOF and p.tok != T_SEMI and p.tok != T_RPAREN:
+      typ = try_ident_or_type(&p)
+      if p.tok == T_ASSIGN:
+        next(&p)
+        values = parse_list(&p, true)
+  else:
+    if p.tok != T_ASSIGN: typ = parse_type(&p)
+    if p.tok == T_ASSIGN:
+      next(&p)
+      values = parse_list(&p, true)
+  expect_semi(&p)
+  let n = node(&p.t, VALUESPEC)
+  p.t.b[n] = idents
+  p.t.c[n] = typ
+  p.t.d[n] = values
+  return n
+
+fn generic_type(var p: GP, spec: Int, open: Int, name0: Int, typ0: Int):
+  let list = parameter_list(&p, name0, typ0, T_RBRACK, false)
+  let close = expect(&p, T_RBRACK)
+  let fl = field_list(&p, open, list, close)
+  p.t.c[spec] = fl
+  if p.tok == T_ASSIGN:
+    p.t.p0[spec] = p.pos
+    next(&p)
+  let ty = parse_type(&p)
+  p.t.d[spec] = ty
+
+fn type_spec(var p: GP) -> Int:
+  let name = parse_ident(&p)
+  let spec = node(&p.t, TYPESPEC)
+  p.t.b[spec] = name
+  if p.tok == T_LBRACK:
+    let lbrack = p.pos
+    next(&p)
+    if p.tok == T_IDENT:
+      var x = parse_ident(&p)
+      if p.tok != T_LBRACK:
+        p.lev += 1
+        let lhs = primary_expr(&p, x)
+        x = binary_expr(&p, lhs, 1)
+        p.lev -= 1
+      var ptype = -1
+      let pname = fparse.extract_name(&p.t, x, p.tok == T_COMMA, &ptype)
+      if pname >= 0 and (ptype >= 0 or p.tok != T_RBRACK): generic_type(&p, spec, lbrack, pname, ptype)
+      else:
+        let ty = array_type(&p, lbrack, x)
+        p.t.d[spec] = ty
+    else:
+      let ty = array_type(&p, lbrack, -1)
+      p.t.d[spec] = ty
+  else:
+    if p.tok == T_ASSIGN:
+      p.t.p0[spec] = p.pos
+      next(&p)
+    let ty = parse_type(&p)
+    p.t.d[spec] = ty
+  expect_semi(&p)
+  return spec
+
+fn spec(var p: GP, kw: Int) -> Int:
+  if kw == K_IMPORT: return import_spec(&p)
+  if kw == K_TYPE: return type_spec(&p)
+  return value_spec(&p, kw)
+
+fn gen_decl(var p: GP, kw: Int) -> Int:
+  let pos = expect(&p, kw)
+  var lparen = 0
+  var rparen = 0
+  var list: [Int] = []
+  if p.tok == T_LPAREN:
+    lparen = p.pos
+    next(&p)
+    while p.tok != T_RPAREN and p.tok != T_EOF: list.push(spec(&p, kw))
+    rparen = expect(&p, T_RPAREN)
+    expect_semi(&p)
+  else: list.push(spec(&p, kw))
+  let n = node(&p.t, GENDECL)
+  p.t.p0[n] = pos
+  p.t.tok[n] = kw
+  p.t.p1[n] = lparen
+  p.t.b[n] = newlist(&p.t, list)
+  p.t.p2[n] = rparen
+  return n
+
+fn func_decl(var p: GP) -> Int:
+  let pos = expect(&p, K_FUNC)
+  var recv = -1
+  if p.tok == T_LPAREN: recv = parameters(&p, false)
+  let ident = parse_ident(&p)
+  var tparams = -1
+  if p.tok == T_LBRACK: tparams = type_parameters(&p)
+  let params = parameters(&p, false)
+  let results = parameters(&p, true)
+  var body = -1
+  if p.tok == T_LBRACE:
+    body = block_stmt(&p)
+    expect_semi(&p)
+  elif p.tok == T_SEMI:
+    next(&p)
+    if p.tok == T_LBRACE:
+      error(&p, p.pos, "unexpected semicolon or newline before {{")
+      body = block_stmt(&p)
+      expect_semi(&p)
+  else: expect_semi(&p)
+  let ft = node(&p.t, FUNCTYPE)
+  p.t.p0[ft] = pos
+  p.t.a[ft] = tparams
+  p.t.b[ft] = params
+  p.t.c[ft] = results
+  let n = node(&p.t, FUNCDECL)
+  p.t.b[n] = recv
+  p.t.c[n] = ident
+  p.t.d[n] = ft
+  p.t.e[n] = body
+  return n
+
+fn parse_decl(var p: GP, sync: Int) -> Int:
+  let k = p.tok
+  if k == K_IMPORT or k == K_CONST or k == K_VAR or k == K_TYPE: return gen_decl(&p, k)
+  if k == K_FUNC: return func_decl(&p)
+  let pos = p.pos
+  error_expected(&p, pos, "declaration")
+  advance(&p, sync)
+  return bad_stmt(&p, BADDECL, pos, p.pos)
+
+fn parse_file(var p: GP, pkg_only: Bool):
+  if p.errs.len != 0: return
+  expect(&p, K_PACKAGE)
+  parse_ident(&p)
+  expect_semi(&p)
+  if p.errs.len != 0 or pkg_only: return
+  while p.tok == K_IMPORT: gen_decl(&p, K_IMPORT)
+  var prev = K_IMPORT
+  while p.tok != T_EOF:
+    if p.tok == K_IMPORT and prev != K_IMPORT: error(&p, p.pos, "imports must appear before other declarations")
+    prev = p.tok
+    parse_decl(&p, DECL_START)
+
+# ---- the API
+
+fn err_less(a: PErr, b: PErr) -> Bool:
+  if a.file != b.file: return a.file < b.file
+  if a.line != b.line: return a.line < b.line
+  if a.col != b.col: return a.col < b.col
+  return a.msg < b.msg
+
+# parser.ParseFile's errors for src, sorted as ErrorList.Sort does (all: parser.AllErrors; filename:
+# the name ParseFile is given, which positions carry)
+fn errors(src: Str, filename: Str, all: Bool) -> [PErr]:
+  return errors_mode(src, filename, all, false)
+
+# (pkg_only: parser.PackageClauseOnly, which stops after the package clause's semicolon and the
+# token after it)
+fn errors_mode(src: Str, filename: Str, all: Bool, pkg_only: Bool) -> [PErr]:
+  var dir = ""
+  var k = filename.len - 1
+  while k >= 0 and filename[k] != 47: k -= 1
+  if k >= 0: dir = filename[0..k + 1]
+  var p = GP(src + "", src.len, filename + "", dir, 32, 0, 0, 0, false, 0, [0], [], [], [], [], fparse.new_ft(), 0, T_EOF, "", 0, 0, 0, 0, false, all, false, 0, [])
+  snext(&p)
+  if p.ch == 0xFEFF: snext(&p)
+  next(&p)
+  parse_file(&p, pkg_only)
+  var es: [PErr] = []
+  swap(&es, &p.errs)
+  es.sort(by: fn(a, b) => err_less(a, b))
+  return es
+
+# token.Position's String and scanner.Error's Error
+fn err_text(e: PErr) -> Str:
+  var s = e.file + ""
+  if e.line > 0:
+    if s != "": s += ":"
+    s += "{e.line}"
+    if e.col != 0: s += ":{e.col}"
+  if s == "": return e.msg + ""
+  return s + ": " + e.msg
+
+# scanner.ErrorList's Error
+fn list_text(es: [PErr]) -> Str:
+  if es.len == 0: return "no errors"
+  if es.len == 1: return err_text(es[0])
+  return err_text(es[0]) + " (and {es.len - 1} more errors)"
+
+# A message as go/parser gives it (ParseFile's error for src, parsed under the name filename
+# without AllErrors, as go/format and the formatters parse) for fparse's "OFFSET: msg"; err itself
+# (with its offset turned into LINE:COL) when go/parser finds nothing or err isn't fparse's.
+fn describe(src: Str, filename: Str, err: Str) -> Str:
+  let k = err.find(": ")
+  if k <= 0: return err + ""
+  let off = int(err[0..k]) else -1
+  if off < 0: return err + ""
+  let es = errors(src, filename, false)
+  if es.len > 0: return list_text(es)
+  var line = 1
+  var start = 0
+  var i = 0
+  while i < off and i < src.len:
+    if src[i] == 10 and i + 1 < src.len:
+      line += 1
+      start = i + 1
+    i += 1
+  var s = filename + ""
+  if s != "": s += ":"
+  return s + "{line}:{off - start + 1}: " + err[k + 2..err.len]
+
+# go/format.Source's error for src (fragmentOk: a file without a package clause is tried as a list
+# of declarations, then of statements, and the last parse's error is the one returned, its
+# positions in that wrapped text), for fparse's "OFFSET: msg" (describe's fallback)
+fn describe_source(src: Str, err: Str) -> Str:
+  let es = errors(src, "", false)
+  if es.len == 0: return describe(src, "", err)
+  let t = list_text(es)
+  if t.find("expected 'package'") < 0: return t
+  let es2 = errors("package p;" + src, "", false)
+  if es2.len == 0: return t
+  let t2 = list_text(es2)
+  if t2.find("expected declaration") < 0: return t2
+  let es3 = errors("package p; func _() {{" + src + "\n\n}}", "", false)
+  if es3.len == 0: return t2
+  return list_text(es3)
+

@@ -1,0 +1,153 @@
+# usetesting (github.com/ldez/usetesting v0.5.0, as golangci-lint 2.14.0 runs it): calls in test
+# functions that have a replacement in the testing package (os.MkdirTemp, os.TempDir, os.Setenv,
+# os.CreateTemp("", ...), and from Go 1.24 os.Chdir, context.Background, context.TODO).
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import T_STRING
+
+type UT:
+  pi: Int
+  src: [Str]
+  bg: Bool
+  todo: Bool
+  chdir: Bool
+  mkdir: Bool
+  setenv: Bool
+  tempdir: Bool
+  create: Bool
+  go124: Bool
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let L = "usetesting"
+  var src: [Str] = []
+  for s in p.srcs: src.push(s + "")
+  let gm = t2.module_go_minor(fs, cfg.abs_path(c.cwd, p.dir))
+  let x = UT(pi, src, t2.sbool(c, L, "context-background", false), t2.sbool(c, L, "context-todo", false), t2.sbool(c, L, "os-chdir", true), t2.sbool(c, L, "os-mkdir-temp", true), t2.sbool(c, L, "os-setenv", true), t2.sbool(c, L, "os-temp-dir", false), t2.sbool(c, L, "os-create-temp", true), gm < 0 or gm >= 24)
+  if not (x.bg or x.todo or x.chdir or x.mkdir or x.setenv or x.tempdir or x.create): return
+  for n in w.nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_FUNCDECL:
+      let ft = g.pk[pi].t.c[n]
+      check_func(&g, fs, x, ft, g.pk[pi].t.d[n], t2.nm(g, pi, g.pk[pi].t.b[n]), &out)
+    elif k == ast.N_FUNCLIT:
+      if has_parent_func(g, pi, w, n): continue
+      check_func(&g, fs, x, g.pk[pi].t.a[n], g.pk[pi].t.b[n], "anonymous function", &out)
+
+fn has_parent_func(g: tc.Prog, pi: Int, w: vet.Walk, n: Int) -> Bool:
+  var p = w.parent[n]
+  while p >= 0:
+    let k = g.pk[pi].t.k[p]
+    if k == ast.N_FUNCDECL:
+      if sig(g, pi, g.pk[pi].t.c[p]).len > 0: return true
+    elif k == ast.N_FUNCLIT:
+      if sig(g, pi, g.pk[pi].t.a[p]).len > 0: return true
+    p = w.parent[p]
+  return false
+
+# the argument name of a test function's first parameter (*testing.T or B, testing.TB), "" if not one
+fn sig(g: tc.Prog, pi: Int, ft: Int) -> Str:
+  let ps = t2.items(g, pi, g.pk[pi].t.b[ft])
+  if ps.len == 0: return ""
+  let f = ps[0]
+  var te = g.pk[pi].t.b[f]
+  var dflt = "tb"
+  var want = ["TB"]
+  if t2.k(g, pi, te) == ast.N_STAR:
+    te = g.pk[pi].t.a[te]
+    if t2.k(g, pi, te) != ast.N_SELECTOR: return ""
+    dflt = "<t/b>"
+    want = ["T", "B"]
+  elif t2.k(g, pi, te) != ast.N_SELECTOR: return ""
+  let xx = g.pk[pi].t.a[te]
+  if t2.k(g, pi, xx) != ast.N_IDENT or t2.nm(g, pi, xx) != "testing": return ""
+  if not (t2.nm(g, pi, g.pk[pi].t.b[te]) in want): return ""
+  let names = t2.items(g, pi, g.pk[pi].t.a[f])
+  if names.len > 0 and t2.nm(g, pi, names[0]) != "_": return t2.nm(g, pi, names[0])
+  return dflt
+
+fn exported(s: Str) -> Bool:
+  if s.len == 0: return false
+  let r = s.codes()[0]
+  if r < 128: return r >= 65 and r <= 90
+  return chr(r).is_upper()
+
+fn check_func(var g: tc.Prog, fs: Fs, x: UT, ft: Int, body: Int, fname: Str, var out: [pkg.Issue]):
+  let pi = x.pi
+  let arg = sig(g, pi, ft)
+  if arg == "" or body <= 0: return
+  var st: [Int] = [body]
+  while st.len > 0:
+    let n = st.pop()
+    let k = g.pk[pi].t.k[n]
+    var hit = false
+    if k == ast.N_SELECTOR:
+      let sel = g.pk[pi].t.b[n]
+      let xx = g.pk[pi].t.a[n]
+      if exported(t2.nm(g, pi, sel)) and t2.k(g, pi, xx) == ast.N_IDENT: hit = report(g, x, n, t2.nm(g, pi, xx), t2.nm(g, pi, sel), arg, fname, &out)
+    elif k == ast.N_IDENT:
+      let name = t2.nm(g, pi, n)
+      if exported(name) and name in ["Chdir", "MkdirTemp", "TempDir", "Setenv", "Background", "TODO", "CreateTemp"]: hit = report(g, x, n, pkg_name(g, pi, n), name, arg, fname, &out)
+    elif k == ast.N_CALL: hit = create_temp(&g, fs, x, n, arg, fname, &out)
+    if not hit: vet.push_kids(g.pk[pi].t, n, &st)
+
+fn pkg_name(g: tc.Prog, pi: Int, id: Int) -> Str:
+  let o = t2.obj_of(g, pi, id)
+  if o < 0: return ""
+  let opi = g.opkg[o]
+  if opi < 0: return ""
+  return g.pk[opi].name + ""
+
+fn report(g: tc.Prog, x: UT, n: Int, pk: Str, name: Str, arg: Str, fname: Str, var out: [pkg.Issue]) -> Bool:
+  var want = ""
+  if x.mkdir and pk == "os" and name == "MkdirTemp": want = "TempDir"
+  elif x.tempdir and pk == "os" and name == "TempDir": want = "TempDir"
+  elif x.setenv and pk == "os" and name == "Setenv": want = "Setenv"
+  elif x.go124 and x.chdir and pk == "os" and name == "Chdir": want = "Chdir"
+  elif x.go124 and x.bg and pk == "context" and name == "Background": want = "Context"
+  elif x.go124 and x.todo and pk == "context" and name == "TODO": want = "Context"
+  else: return false
+  let pi = x.pi
+  let msg = "{pk}.{name}() could be replaced by {arg}.{want}() in {fname}"
+  let a = g.pk[pi].t.pos[n]
+  if arg.find("<") < 0 and pk == "context":
+    let b = g.pk[pi].t.end[n]
+    let fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":[{{\"Pos\":{a},\"End\":{b},\"NewText\":\"" + b64encode(arg + "." + want) + "\"}}]}}]"
+    t2.issue_fix(g, pi, &out, n, a, "usetesting", msg, fix)
+  else: t2.issue(g, pi, &out, n, a, "usetesting", msg)
+  return true
+
+fn create_temp(var g: tc.Prog, fs: Fs, x: UT, ce: Int, arg: Str, fname: Str, var out: [pkg.Issue]) -> Bool:
+  let pi = x.pi
+  if not x.create: return false
+  let xs = t2.items(g, pi, g.pk[pi].t.b[ce])
+  if xs.len != 2: return false
+  let f = g.pk[pi].t.a[ce]
+  let fk = t2.k(g, pi, f)
+  var ok = false
+  if fk == ast.N_SELECTOR:
+    let xx = g.pk[pi].t.a[f]
+    if t2.nm(g, pi, g.pk[pi].t.b[f]) != "CreateTemp": return false
+    if t2.k(g, pi, xx) != ast.N_IDENT: return false
+    ok = t2.nm(g, pi, xx) == "os"
+  elif fk == ast.N_IDENT:
+    if t2.nm(g, pi, f) != "CreateTemp": return false
+    ok = pkg_name(g, pi, f) == "os"
+  else: return false
+  let a0 = xs[0]
+  if not ok or t2.k(g, pi, a0) != ast.N_BASICLIT or g.pk[pi].t.f[a0] != T_STRING or t2.nm(g, pi, a0) != "\"\"": return false
+  let msg = "os.CreateTemp(\"\", ...) could be replaced by os.CreateTemp({arg}.TempDir(), ...) in {fname}"
+  let a = g.pk[pi].t.pos[ce]
+  if arg.find("<") >= 0:
+    t2.issue(g, pi, &out, ce, a, "usetesting", msg)
+    return true
+  let src = x.src[g.pk[pi].t.file[ce]]
+  let text = t2.node_str(src, g, pi, f) + "(" + arg + ".TempDir(), " + t2.node_str(src, g, pi, xs[1]) + ")"
+  let b = g.pk[pi].t.end[ce]
+  let fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":[{{\"Pos\":{a},\"End\":{b},\"NewText\":\"" + b64encode(text) + "\"}}]}}]"
+  t2.issue_fix(g, pi, &out, ce, a, "usetesting", msg, fix)
+  return true

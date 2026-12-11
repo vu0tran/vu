@@ -1,0 +1,189 @@
+# sqlclosecheck (github.com/ryanrolds/sqlclosecheck v0.6.0, the defer-only analyzer golangci-lint
+# runs) over the package's SSA: Rows, Stmt and NamedStmt values (of database/sql, sqlx, pgx and
+# pgxpool, when imported) that are never closed, and Close calls that aren't deferred.
+
+import tc
+import pkg
+import gossa
+import t2
+import t2_noctx
+import t2_rowserr
+from gossa import S, V_FUNC, I_PHI, I_CALL, I_DEFER, I_STORE, I_MAKECLOSURE, I_MAKEIFACE, I_UNOP, I_FIELDADDR, I_RETURN
+
+type C:
+  targets: [Int]
+  out: [pkg.Issue]
+  seen: {Str: Bool}
+  depth: Int
+
+const A_UNHANDLED = 0
+const A_HANDLED = 1
+const A_RETURNED = 2
+const A_PASSED = 3
+const A_CLOSED = 4
+const A_UNVALUED_DEFER = 6
+const A_NOOP = 7
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var out: [pkg.Issue]):
+  let pi = s.pi
+  let imps = t2_noctx.imports(g, pi)
+  var targets: [Int] = []
+  for path in ["database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgxpool"]:
+    if not (path in imps): continue
+    let ppi = g.bypath.get(path, -1)
+    if ppi < 0: continue
+    let rows = named(&g, fs, ppi, "Rows")
+    if rows > 0:
+      targets.push(tc.ptr_to(&g, rows))
+      targets.push(rows)
+    let st = named(&g, fs, ppi, "Stmt")
+    if st > 0: targets.push(tc.ptr_to(&g, st))
+    let ns = named(&g, fs, ppi, "NamedStmt")
+    if ns > 0: targets.push(tc.ptr_to(&g, ns))
+  if targets.len == 0: return
+  var c = C(targets, [], {}, 0)
+  for f in t2.src_funcs(g, s):
+    for b in s.fns[f].blocks:
+      let ins = s.bins[b]
+      for i in 0..ins.len:
+        let call = ins[i]
+        if s.vk[call] != I_CALL: continue
+        for rt in t2_rowserr.result_types(g, s.vt[call]):
+          for ti in 0..c.targets.len:
+            let tt = c.targets[ti]
+            if not gossa.identical(&g, fs, rt, tt): continue
+            for cref in refs(s, call):
+              var v = -1
+              if s.vk[cref] == I_CALL:
+                let ops = s.vops[cref]
+                if ops.len >= 2 and ops[1] >= 0 and gossa.identical(&g, fs, s.vt[ops[1]], tt): v = ops[1]
+              elif gossa.is_value_kind(s.vk[cref]):
+                if gossa.identical(&g, fs, s.vt[cref], tt): v = cref
+              if v < 0: continue
+              let rs = refs(s, v)
+              c.depth = 0
+              if not closed(&g, fs, s, &c, rs): report(s, &c, s.fns[f].file, s.vpos[call], "Rows/Stmt/NamedStmt was not closed")
+              c.depth = 0
+              deferred(&g, fs, s, &c, s.fns[f].file, rs, false)
+  for is in c.out: out.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", out.len))
+
+fn named(var g: tc.Prog, fs: Fs, ppi: Int, name: Str) -> Int:
+  let o = tc.scope_get(&g, fs, ppi, name)
+  if o < 0 or g.ok[o] != tc.O_TYPE: return 0
+  let t = tc.obj_type(&g, fs, o)
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return 0
+  return t
+
+fn report(s: S, var c: C, file: Int, pos: Int, msg: Str):
+  let key = "{file}:{pos}:" + msg
+  if key in c.seen: return
+  c.seen[key] = true
+  c.out.push(pkg.Issue(file, pos, "sqlclosecheck", msg + "", c.out.len))
+
+fn refs(s: S, v: Int) -> [Int]:
+  return t2_rowserr.refs(s, v)
+
+fn is_target(var g: tc.Prog, fs: Fs, c: C, t: Int) -> Bool:
+  if t <= 0: return false
+  for tt in c.targets:
+    if gossa.identical(&g, fs, t, tt): return true
+  return false
+
+# checkClosed
+fn closed(var g: tc.Prog, fs: Fs, s: S, var c: C, rs: [Int]) -> Bool:
+  if c.depth > 100: return false
+  c.depth += 1
+  for idx in 0..rs.len:
+    let a = action(&g, fs, s, &c, rs[idx])
+    if a == A_CLOSED or a == A_RETURNED or a == A_HANDLED:
+      c.depth -= 1
+      return true
+    if a == A_PASSED and idx + 1 == rs.len:
+      c.depth -= 1
+      return true
+  c.depth -= 1
+  return false
+
+fn blocks_closed(var g: tc.Prog, fs: Fs, s: S, var c: C, f: Int) -> Bool:
+  for b in s.fns[f].blocks:
+    if closed(&g, fs, s, &c, s.bins[b]): return true
+  return false
+
+fn action(var g: tc.Prog, fs: Fs, s: S, var c: C, x: Int) -> Int:
+  let kd = s.vk[x]
+  if kd == I_DEFER:
+    let v = s.vops[x][0]
+    if t2_rowserr.simple_name(s, v) == "Close": return A_CLOSED
+    if s.vi[x] >= 0:
+      if g.oname[s.vi[x]] == "Close": return A_CLOSED
+    elif v >= 0 and s.vk[v] == V_FUNC:
+      if blocks_closed(&g, fs, s, &c, s.vi[v]): return A_HANDLED
+    return A_UNVALUED_DEFER
+  if kd == I_CALL:
+    var target = false
+    let cf = t2_noctx.static_callee(s, x)
+    if cf >= 0:
+      let nm = s.fns[cf].name
+      if s.fns[cf].recv_t > 0 and not nm.endswith("$bound") and not nm.endswith("$thunk"):
+        target = is_target(&g, fs, c, s.fns[cf].recv_t)
+    let name = t2_rowserr.simple_name(s, s.vops[x][0])
+    if target and name == "Close": return A_CLOSED
+    if not target: return A_PASSED
+    return A_UNHANDLED
+  if kd == I_PHI or kd == I_MAKEIFACE: return A_PASSED
+  if kd == I_STORE:
+    let addr = s.vops[x][0]
+    if addr >= 0 and s.vk[addr] == I_FIELDADDR: return A_RETURNED
+    let ar = refs(s, addr)
+    if ar.len == 0: return A_NOOP
+    for a in ar:
+      if s.vk[a] == I_MAKECLOSURE:
+        let fv = s.vops[a][0]
+        if fv >= 0 and s.vk[fv] == V_FUNC and blocks_closed(&g, fs, s, &c, s.vi[fv]): return A_HANDLED
+    return A_UNHANDLED
+  if kd == I_UNOP:
+    if is_target(&g, fs, c, s.vt[x]):
+      if closed(&g, fs, s, &c, refs(s, x)): return A_HANDLED
+    return A_UNHANDLED
+  if kd == I_FIELDADDR:
+    if closed(&g, fs, s, &c, refs(s, x)): return A_HANDLED
+    return A_UNHANDLED
+  if kd == I_RETURN:
+    for r in s.vops[x]:
+      if r >= 0 and is_target(&g, fs, c, s.vt[r]): return A_RETURNED
+  return A_UNHANDLED
+
+# checkDeferred
+fn deferred(var g: tc.Prog, fs: Fs, s: S, var c: C, file: Int, xs: [Int], in_defer: Bool):
+  if c.depth > 100: return
+  c.depth += 1
+  for x in xs:
+    let kd = s.vk[x]
+    if kd == I_DEFER:
+      if t2_rowserr.simple_name(s, s.vops[x][0]) == "Close" or (s.vi[x] >= 0 and g.oname[s.vi[x]] == "Close"):
+        c.depth -= 1
+        return
+    elif kd == I_CALL:
+      if t2_rowserr.simple_name(s, s.vops[x][0]) == "Close":
+        if not in_defer: report(s, &c, file_of(s, x, file), s.vpos[x], "Close should use defer")
+        c.depth -= 1
+        return
+    elif kd == I_STORE:
+      let ar = refs(s, s.vops[x][0])
+      if ar.len == 0:
+        c.depth -= 1
+        return
+      for a in ar:
+        if s.vk[a] == I_MAKECLOSURE:
+          let fv = s.vops[a][0]
+          if fv >= 0 and s.vk[fv] == V_FUNC:
+            for b in s.fns[s.vi[fv]].blocks: deferred(&g, fs, s, &c, s.fns[s.vi[fv]].file, s.bins[b], true)
+    elif kd == I_UNOP:
+      if is_target(&g, fs, c, s.vt[x]): deferred(&g, fs, s, &c, file, refs(s, x), in_defer)
+    elif kd == I_FIELDADDR: deferred(&g, fs, s, &c, file, refs(s, x), in_defer)
+  c.depth -= 1
+
+fn file_of(s: S, x: Int, dflt: Int) -> Int:
+  let f = s.vfn[x]
+  if f >= 0: return s.fns[f].file
+  return dflt

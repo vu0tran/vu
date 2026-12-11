@@ -1,0 +1,837 @@
+# goimports' fix.go (golang.org/x/tools v0.50.0, internal/imports): the imports a file is missing
+# added, the unused ones removed and the names of imports whose package name isn't the assumed one
+# set, as imports.Process does before formatting; and astutil's AddNamedImport and
+# DeleteNamedImport, which apply them to the tree. The packages themselves are found by impenv.vu.
+#
+# The passes (getFixesWithSource): (1) the file alone, with package names guessed from import paths;
+# (2) with its folder's other files (their package-level variables aren't missing, their imports are
+# candidates), then the standard library; (3) with the real package names of the imports, then the
+# standard library, the siblings' imports, and last the packages found on disk (the module, its
+# dependencies, GOROOT and the whole module cache, nearest first).
+
+import fparse
+import printer
+import doccmt
+import scan
+import golines
+import impenv
+from fparse import FT, GENDECL, IMPORTSPEC, IDENT, SELECTOR, VALUESPEC, npos, nend, llen, at
+from scan import K_IMPORT, K_CONST, K_VAR, K_TYPE, T_DEFINE
+from impenv import IEnv, Imp, Other, collect_refs, collect_imports, file_imports, trim_quotes
+
+const ADD = 0
+const DELETE = 1
+const SETNAME = 2
+
+type Fix:
+  name: Str
+  path: Str
+  ident: Str
+  kind: Int
+
+type PInfo:
+  name: Str
+  exports: {Str: Bool}
+
+type Pass:
+  pkg: Str                       # the file's package name
+  refs: {Str: {Str: Bool}}
+  imps: [Imp]                    # the file's own imports (collectImports)
+  real: Bool                     # loadRealPackageNames
+  others: [Other]
+  existing: {Str: [Imp]}
+  ex_order: [Str]                # (existing's keys, for a stable walk)
+  missing: {Str: {Str: Bool}}
+  last_try: Bool
+  cands: [Imp]
+  known: {Str: PInfo}
+  names_failed: Bool
+
+# ---- go/parser's object resolution, for which identifiers end with an Obj
+
+type Rs:
+  res: [Bool]          # identifier -> its Obj is set
+  scopes: [{Str: Int}] # name -> the declaring identifier (-1: declared with no object set)
+  unresolved: [Int]
+
+fn resolved_idents(t: FT) -> [Bool]:
+  var r = Rs([false] * t.k.len, [{}], [])
+  let f = t.root
+  for d in t.ls[t.c[f]]: visit(t, &r, d)
+  var un: [Int] = []
+  for x in r.unresolved: un.push(x)
+  for id in un:
+    if t.s[id] in r.scopes[0]: r.res[id] = true
+  var out: [Bool] = []
+  swap(&out, &r.res)
+  return out
+
+fn rs_open(var r: Rs):
+  r.scopes.push({})
+
+fn rs_close(var r: Rs):
+  r.scopes.pop()
+
+fn declare(t: FT, var r: Rs, id: Int, in_pkg: Bool, noset: Bool):
+  if not noset: r.res[id] = true
+  let name = t.s[id]
+  if name == "_": return
+  var top = r.scopes.len - 1
+  if in_pkg: top = 0
+  if not (name in r.scopes[top]):
+    if noset: r.scopes[top][name] = -1
+    else: r.scopes[top][name] = id
+
+fn short_var_decl(t: FT, var r: Rs, lhs: [Int]):
+  for x in lhs:
+    if t.k[x] != IDENT: continue
+    r.res[x] = true
+    let name = t.s[x]
+    if name == "_": continue
+    let top = r.scopes.len - 1
+    if not (name in r.scopes[top]): r.scopes[top][name] = x
+
+fn resolve(t: FT, var r: Rs, id: Int, collect: Bool):
+  let name = t.s[id]
+  if name == "_": return
+  var i = r.scopes.len - 1
+  while i >= 0:
+    if name in r.scopes[i]:
+      if r.scopes[i][name] >= 0: r.res[id] = true
+      return
+    i -= 1
+  if collect: r.unresolved.push(id)
+
+fn walk_list(t: FT, var r: Rs, l: Int):
+  if l < 0: return
+  var xs: [Int] = []
+  for x in t.ls[l]: xs.push(x)
+  for x in xs: visit(t, &r, x)
+
+fn fields_of(t: FT, fl: Int) -> [Int]:
+  var out: [Int] = []
+  if fl < 0 or t.a[fl] < 0: return out
+  for f in t.ls[t.a[fl]]: out.push(f)
+  return out
+
+fn names_of(t: FT, f: Int) -> [Int]:
+  var out: [Int] = []
+  if t.b[f] < 0: return out
+  for x in t.ls[t.b[f]]: out.push(x)
+  return out
+
+fn resolve_list(t: FT, var r: Rs, fl: Int):
+  for f in fields_of(t, fl):
+    if t.c[f] >= 0: visit(t, &r, t.c[f])
+
+fn declare_list(t: FT, var r: Rs, fl: Int):
+  for f in fields_of(t, fl):
+    for id in names_of(t, f): declare(t, &r, id, false, false)
+
+fn walk_func_type(t: FT, var r: Rs, ft: Int):
+  resolve_list(t, &r, t.b[ft])
+  resolve_list(t, &r, t.c[ft])
+  declare_list(t, &r, t.b[ft])
+  declare_list(t, &r, t.c[ft])
+
+fn walk_tparams(t: FT, var r: Rs, fl: Int):
+  declare_list(t, &r, fl)
+  resolve_list(t, &r, fl)
+
+fn walk_body(t: FT, var r: Rs, body: Int):
+  if body < 0: return
+  walk_list(t, &r, t.a[body])
+
+fn walk_recv(t: FT, var r: Rs, recv: Int):
+  let fs = fields_of(t, recv)
+  if fs.len == 0: return
+  var typ = t.c[fs[0]]
+  if typ >= 0 and t.k[typ] == fparse.STAR: typ = t.a[typ]
+  var rx: [Int] = []
+  var dx: [Int] = []
+  if typ >= 0 and t.k[typ] == fparse.INDEX:
+    dx.push(t.b[typ])
+    rx.push(t.a[typ])
+  elif typ >= 0 and t.k[typ] == fparse.INDEXLIST:
+    for x in t.ls[t.b[typ]]: dx.push(x)
+    rx.push(t.a[typ])
+  else: rx.push(typ)
+  for x in dx:
+    if x >= 0 and t.k[x] == IDENT: declare(t, &r, x, false, true)
+    else: rx.push(x)
+  for x in rx:
+    if x >= 0: visit(t, &r, x)
+  for i in 1..fs.len:
+    if t.c[fs[i]] >= 0: visit(t, &r, t.c[fs[i]])
+
+fn visit(t: FT, var r: Rs, n: Int):
+  if n < 0: return
+  let k = t.k[n]
+  if k == IDENT:
+    resolve(t, &r, n, true)
+  elif k == fparse.FUNCLIT:
+    rs_open(&r)
+    walk_func_type(t, &r, t.a[n])
+    walk_body(t, &r, t.b[n])
+    rs_close(&r)
+  elif k == SELECTOR:
+    visit(t, &r, t.a[n])
+  elif k == fparse.STRUCTTYPE or k == fparse.IFACETYPE:
+    rs_open(&r)
+    resolve_list(t, &r, t.a[n])
+    declare_list(t, &r, t.a[n])
+    rs_close(&r)
+  elif k == fparse.FUNCTYPE:
+    rs_open(&r)
+    walk_func_type(t, &r, n)
+    rs_close(&r)
+  elif k == fparse.COMPOSITE:
+    if t.a[n] >= 0: visit(t, &r, t.a[n])
+    if t.b[n] >= 0:
+      var es: [Int] = []
+      for e in t.ls[t.b[n]]: es.push(e)
+      for e in es:
+        if t.k[e] == fparse.KEYVALUE:
+          let key = t.a[e]
+          if t.k[key] == IDENT: resolve(t, &r, key, false)
+          else: visit(t, &r, key)
+          visit(t, &r, t.b[e])
+        else: visit(t, &r, e)
+  elif k == fparse.LABELED:
+    visit(t, &r, t.b[n])
+  elif k == fparse.ASSIGN:
+    walk_list(t, &r, t.b[n])
+    if t.tok[n] == T_DEFINE:
+      var lhs: [Int] = []
+      for x in t.ls[t.a[n]]: lhs.push(x)
+      short_var_decl(t, &r, lhs)
+    else: walk_list(t, &r, t.a[n])
+  elif k == fparse.BRANCH:
+    return
+  elif k == fparse.BLOCK:
+    rs_open(&r)
+    walk_list(t, &r, t.a[n])
+    rs_close(&r)
+  elif k == fparse.IF or k == fparse.FOR:
+    rs_open(&r)
+    visit(t, &r, t.a[n])
+    visit(t, &r, t.b[n])
+    visit(t, &r, t.c[n])
+    visit(t, &r, t.d[n])
+    rs_close(&r)
+  elif k == fparse.CASE:
+    walk_list(t, &r, t.a[n])
+    rs_open(&r)
+    walk_list(t, &r, t.b[n])
+    rs_close(&r)
+  elif k == fparse.SWITCH:
+    rs_open(&r)
+    visit(t, &r, t.a[n])
+    var extra = false
+    if t.b[n] >= 0:
+      if t.a[n] >= 0:
+        rs_open(&r)
+        extra = true
+      visit(t, &r, t.b[n])
+    if t.c[n] >= 0: walk_list(t, &r, t.a[t.c[n]])
+    if extra: rs_close(&r)
+    rs_close(&r)
+  elif k == fparse.TYPESWITCH:
+    var opened = 0
+    if t.a[n] >= 0:
+      rs_open(&r)
+      opened += 1
+      visit(t, &r, t.a[n])
+    rs_open(&r)
+    opened += 1
+    visit(t, &r, t.b[n])
+    if t.c[n] >= 0: walk_list(t, &r, t.a[t.c[n]])
+    for i in 0..opened: rs_close(&r)
+  elif k == fparse.COMM:
+    rs_open(&r)
+    visit(t, &r, t.a[n])
+    walk_list(t, &r, t.b[n])
+    rs_close(&r)
+  elif k == fparse.SELECT:
+    if t.a[n] >= 0: walk_list(t, &r, t.a[t.a[n]])
+  elif k == fparse.RANGE:
+    rs_open(&r)
+    visit(t, &r, t.c[n])
+    var lhs: [Int] = []
+    if t.a[n] >= 0: lhs.push(t.a[n])
+    if t.b[n] >= 0: lhs.push(t.b[n])
+    if lhs.len > 0:
+      if t.tok[n] == T_DEFINE:
+        for x in lhs:
+          let y = fparse.unparen(t, x)
+          if t.k[y] != IDENT: visit(t, &r, y)
+        short_var_decl(t, &r, lhs)
+      else:
+        for x in lhs: visit(t, &r, x)
+    visit(t, &r, t.d[n])
+    rs_close(&r)
+  elif k == GENDECL:
+    let tok = t.tok[n]
+    if tok == K_CONST or tok == K_VAR:
+      for sp in t.ls[t.b[n]]:
+        walk_list(t, &r, t.d[sp])
+        if t.c[sp] >= 0: visit(t, &r, t.c[sp])
+        for id in t.ls[t.b[sp]]: declare(t, &r, id, false, false)
+    elif tok == K_TYPE:
+      var opened = 0
+      for sp in t.ls[t.b[n]]:
+        declare(t, &r, t.b[sp], false, false)
+        if t.c[sp] >= 0:
+          rs_open(&r)
+          opened += 1
+          walk_tparams(t, &r, t.c[sp])
+        visit(t, &r, t.d[sp])
+      for i in 0..opened: rs_close(&r)
+  elif k == fparse.FUNCDECL:
+    rs_open(&r)
+    walk_recv(t, &r, t.b[n])
+    let ft = t.d[n]
+    if t.a[ft] >= 0: walk_tparams(t, &r, t.a[ft])
+    resolve_list(t, &r, t.b[ft])
+    resolve_list(t, &r, t.c[ft])
+    declare_list(t, &r, t.b[n])
+    declare_list(t, &r, t.b[ft])
+    declare_list(t, &r, t.c[ft])
+    walk_body(t, &r, t.e[n])
+    rs_close(&r)
+    if t.b[n] < 0 and t.s[t.c[n]] != "init": declare(t, &r, t.c[n], true, false)
+  else:
+    var ks: [Int] = []
+    printer.children(t, n, &ks)
+    for x in ks: visit(t, &r, x)
+
+# ---- names
+
+fn path_base(p0: Str) -> Str:
+  if p0.len == 0: return "."
+  var p = p0 + ""
+  while p.len > 0 and p[p.len - 1] == '/': p = p[0..p.len - 1]
+  var j = p.len - 1
+  while j >= 0 and p[j] != '/': j -= 1
+  p = p[j + 1..p.len]
+  if p.len == 0: return "/"
+  return p
+
+fn path_dir(p: Str) -> Str:
+  var j = p.len - 1
+  while j >= 0 and p[j] != '/': j -= 1
+  var d = p[0..j + 1]
+  while d.len > 1 and d[d.len - 1] == '/': d = d[0..d.len - 1]
+  if d.len == 0: return "."
+  return d
+
+fn atoi_ok(s: Str) -> Bool:
+  var i = 0
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'): i = 1
+  if i >= s.len or s.len - i > 19: return false
+  for k in i..s.len:
+    if s[k] < '0' or s[k] > '9': return false
+  return true
+
+fn not_identifier(r: Int) -> Bool:
+  if (r >= 97 and r <= 122) or (r >= 65 and r <= 90) or (r >= 48 and r <= 57) or r == 95: return false
+  if r < 128: return true
+  return not (doccmt.is_letter(r) or doccmt.is_digit(r))
+
+# ImportPathToAssumedName
+fn assumed_name(path: Str) -> Str:
+  var base = path_base(path)
+  if base.startswith("v") and atoi_ok(base[1..base.len]):
+    let dir = path_dir(path)
+    if dir != ".": base = path_base(dir)
+  if base.startswith("go-"): base = base[3..base.len]
+  var i = 0
+  while i < base.len:
+    var size = 0
+    let r = doccmt.rune_at(base, i, &size)
+    if not_identifier(r): return base[0..i]
+    i += size
+  return base
+
+# WithoutVersion
+fn without_version(nm: Str) -> Str:
+  let v = path_base(nm)
+  if v.len > 0 and v[0] == 'v' and atoi_ok(v[1..v.len]) and v.len < nm.len:
+    return path_base(nm[0..nm.len - v.len - 1])
+  return nm
+
+fn ident_of(p: Pass, imp: Imp) -> Str:
+  if imp.name.len > 0: return imp.name + ""
+  if imp.path in p.known and p.known[imp.path].name.len > 0: return without_version(p.known[imp.path].name)
+  return assumed_name(imp.path)
+
+fn spec_name(p: Pass, imp: Imp) -> Str:
+  if not p.real or imp.name.len > 0: return imp.name + ""
+  let id = ident_of(p, imp)
+  if id == assumed_name(imp.path): return ""
+  return id
+
+# ---- the passes
+
+fn new_pass(pkg: Str, refs: {Str: {Str: Bool}}, imps: [Imp]) -> Pass:
+  var r: {Str: {Str: Bool}} = {}
+  for k, v in refs:
+    var m: {Str: Bool} = {}
+    for s, _ in v: m[s + ""] = true
+    r[k + ""] = m
+  var is: [Imp] = []
+  for i in imps: is.push(Imp(i.name + "", i.path + ""))
+  return Pass(pkg + "", r, is, false, [], {}, [], {}, false, [], {}, false)
+
+fn copy_others(os: [Other]) -> [Other]:
+  var out: [Other] = []
+  for o in os:
+    var is: [Imp] = []
+    for i in o.imps: is.push(Imp(i.name + "", i.path + ""))
+    var refs: {Str: {Str: Bool}} = {}
+    for k, v in o.refs:
+      var m: {Str: Bool} = {}
+      for s, _ in v: m[s + ""] = true
+      refs[k + ""] = m
+    var gs: [Str] = []
+    for g in o.globals: gs.push(g + "")
+    out.push(Other(o.pkg + "", gs, is, refs))
+  return out
+
+fn sorted_keys(m: {Str: {Str: Bool}}) -> [Str]:
+  var ks: [Str] = []
+  for k, _ in m: ks.push(k + "")
+  ks.sort()
+  return ks
+
+# load: the file's missing references; fixes when there are none
+fn load(var p: Pass, var e: IEnv, fs: Fs, os: Os, src_dir: Str, var done: Bool) -> [Fix]:
+  done = false
+  p.known = {}
+  p.missing = {}
+  p.existing = {}
+  p.ex_order = []
+  var globals: {Str: Bool} = {}
+  var more: [Imp] = []
+  for o in p.others:
+    if o.pkg == p.pkg:
+      for g in o.globals: globals[g + ""] = true
+    for i in o.imps: more.push(Imp(i.name + "", i.path + ""))
+  for i in more: p.cands.push(Imp(i.name + "", i.path + ""))
+  if p.real:
+    var paths: [Str] = []
+    for i in p.imps: paths.push(i.path + "")
+    for c in p.cands: paths.push(c.path + "")
+    var ok = true
+    let names = impenv.load_package_names(&e, fs, os, src_dir, paths, &ok)
+    if not ok:
+      p.names_failed = true
+      return []
+    for path, name in names: p.known[path + ""] = PInfo(name + "", {})
+  var ids: [Str] = []
+  for imp in p.imps: ids.push(ident_of(p, imp))
+  for k in 0..ids.len:
+    let id = ids[k]
+    let imp = Imp(p.imps[k].name + "", p.imps[k].path + "")
+    if not (id in p.existing):
+      p.existing[id + ""] = []
+      p.ex_order.push(id + "")
+    p.existing[id].push(imp)
+  var miss: {Str: {Str: Bool}} = {}
+  for left in sorted_keys(p.refs):
+    if left in globals: continue
+    if not (left in p.existing):
+      var m: {Str: Bool} = {}
+      for s, _ in p.refs[left]: m[s + ""] = true
+      miss[left + ""] = m
+  swap(&p.missing, &miss)
+  if p.missing.len != 0: return []
+  return fix(&p, &done)
+
+# findMissingImport
+fn find_missing(p: Pass, pkg: Str, syms: {Str: Bool}, var found: Imp) -> Bool:
+  for c in p.cands:
+    if not (c.path in p.known): continue
+    if ident_of(p, c) != pkg: continue
+    var all = true
+    for s, _ in syms:
+      if not (s in p.known[c.path].exports):
+        all = false
+        break
+    if all:
+      found = Imp(c.name + "", c.path + "")
+      return true
+  return false
+
+fn fix_less(a: Fix, b: Fix) -> Bool:
+  if a.path != b.path: return a.path < b.path
+  if a.name != b.name: return a.name < b.name
+  if a.ident != b.ident: return a.ident < b.ident
+  return a.kind < b.kind
+
+fn fix(var p: Pass, var done: Bool) -> [Fix]:
+  done = false
+  var selected: [Imp] = []
+  for left in sorted_keys(p.missing):
+    var f = Imp("", "")
+    if find_missing(p, left, p.missing[left], &f): selected.push(f)
+  if not p.last_try and selected.len != p.missing.len: return []
+  var fixes: [Fix] = []
+  for id in p.ex_order:
+    for imp in p.existing[id]:
+      let ident = ident_of(p, imp)
+      if not (ident in p.refs):
+        fixes.push(Fix(imp.name + "", imp.path + "", ident, DELETE))
+        continue
+      let name = spec_name(p, imp)
+      if name != imp.name: fixes.push(Fix(name, imp.path + "", ident, SETNAME))
+  fixes.sort(by: fn(a, b) => fix_less(a, b))
+  var sel: [Fix] = []
+  for imp in selected: sel.push(Fix(spec_name(p, imp), imp.path + "", ident_of(p, imp), ADD))
+  sel.sort(by: fn(a, b) => fix_less(a, b))
+  for f in sel: fixes.push(Fix(f.name + "", f.path + "", f.ident + "", f.kind))
+  done = true
+  return fixes
+
+fn has_delete(fixes: [Fix]) -> Bool:
+  for f in fixes:
+    if f.kind == DELETE: return true
+  return false
+
+fn add_candidate(var p: Pass, imp: Imp, info: PInfo):
+  p.cands.push(Imp(imp.name + "", imp.path + ""))
+  if imp.path in p.known:
+    if p.known[imp.path].name.len == 0: p.known[imp.path].name = info.name + ""
+    for x, _ in info.exports: p.known[imp.path].exports[x + ""] = true
+  else:
+    var ex: {Str: Bool} = {}
+    for x, _ in info.exports: ex[x + ""] = true
+    p.known[imp.path + ""] = PInfo(info.name + "", ex)
+
+fn assume_siblings_valid(var p: Pass, var e: IEnv):
+  for o in copy_others(p.others):
+    var by_name: {Str: Imp} = {}
+    for imp in o.imps: by_name[ident_of(p, imp)] = Imp(imp.name + "", imp.path + "")
+    for left in sorted_keys(o.refs):
+      if not (left in by_name): continue
+      let imp = by_name[left]
+      var ex: {Str: Bool} = {}
+      if impenv.std_has(&e, imp.path): ex = std_exports(&e, imp.path)
+      else:
+        for s, _ in o.refs[left]: ex[s + ""] = true
+      add_candidate(&p, imp, PInfo("", ex))
+
+# ---- the standard library (stdlib.PackageSymbols)
+
+fn std_exports(var e: IEnv, path: Str) -> {Str: Bool}:
+  var ex: {Str: Bool} = {}
+  impenv.std_load(&e)
+  if path in e.std_tab:
+    for x in e.std_tab[path]: ex[x + ""] = true
+  return ex
+
+fn localbase(nm: Str) -> Str:
+  var ans = path_base(nm)
+  if ans[0] == 'v' and atoi_ok(ans[1..ans.len]):
+    let ix = nm.rfind(ans)
+    let more = path_base(nm[0..ix])
+    ans = more + "/" + ans
+  return ans
+
+fn add_std(var p: Pass, var e: IEnv, pkg: Str, src_dir: Str):
+  if path_base(pkg) == p.pkg and impenv.join(e.goroot + "/src", pkg) == src_dir: return
+  add_candidate(&p, Imp("", pkg + ""), PInfo(localbase(pkg), std_exports(&e, pkg)))
+
+# addStdlibCandidates (in the manifest's order where Go ranges over a map: two packages of one name
+# with the symbols asked for, as text/template and html/template, are chosen between at random there)
+fn add_std_candidates(var p: Pass, var e: IEnv, src_dir: Str):
+  impenv.std_load(&e)
+  var paths: [Str] = []
+  for x in e.std_list: paths.push(x + "")
+  for left in sorted_keys(p.missing):
+    if left == "rand":
+      add_std(&p, &e, "crypto/rand", src_dir)
+      add_std(&p, &e, "math/rand/v2", src_dir)
+      add_std(&p, &e, "math/rand", src_dir)
+      continue
+    for ip in paths:
+      if path_base(ip) == left: add_std(&p, &e, ip, src_dir)
+
+# types.Universe's names
+fn predeclared(s: Str) -> Bool:
+  return s in ["bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any", "comparable", "true", "false", "iota", "nil", "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover"]
+
+fn add_external(var p: Pass, var e: IEnv, fs: Fs, os: Os, filename: Str, var err: Str):
+  let res = impenv.resolve_references(&e, fs, os, filename, p.pkg, p.missing, &err)
+  if err.len > 0: return
+  for r in res:
+    if predeclared(r.name): continue
+    var ex: {Str: Bool} = {}
+    if r.name in p.missing:
+      for s, _ in p.missing[r.name]: ex[s + ""] = true
+    add_candidate(&p, Imp("", r.path + ""), PInfo(r.name + "", ex))
+
+# getFixesWithSource
+fn get_fixes(t: FT, var e: IEnv, fs: Fs, os: Os, filename: Str, var err: Str) -> [Fix]:
+  let abs = impenv.abs_of(e, filename)
+  let src_dir = path_dir(abs)
+  let pkg = t.s[t.b[t.root]]
+  let refs = collect_refs(t, resolved_idents(t))
+  let imps = collect_imports(t)
+  var p = new_pass(pkg, refs, imps)
+  var done = false
+  var fixes = load(&p, &e, fs, os, src_dir, &done)
+  if done: return fixes
+  let others = impenv.other_files(&e, fs, src_dir, filename)
+  p.others = copy_others(others)
+  fixes = load(&p, &e, fs, os, src_dir, &done)
+  if done: return fixes
+  impenv.init_env(&e, os)
+  assume_siblings_valid(&p, &e)
+  add_std_candidates(&p, &e, src_dir)
+  fixes = fix(&p, &done)
+  if done and not has_delete(fixes): return fixes
+  var q = new_pass(pkg, refs, imps)
+  q.real = true
+  q.others = copy_others(others)
+  fixes = load(&q, &e, fs, os, src_dir, &done)
+  if done: return fixes
+  add_std_candidates(&q, &e, src_dir)
+  assume_siblings_valid(&q, &e)
+  fixes = fix(&q, &done)
+  if done: return fixes
+  add_external(&q, &e, fs, os, filename, &err)
+  if err.len > 0: return []
+  q.last_try = true
+  return fix(&q, &done)
+
+# ---- astutil
+
+fn spec_path(t: FT, s: Int) -> Str:
+  var ok = false
+  let v = printer.go_unquote(t.s[t.c[s]], &ok)
+  if not ok: return ""
+  return v
+
+fn spec_name_of(t: FT, s: Int) -> Str:
+  if t.b[s] < 0: return ""
+  return t.s[t.b[s]]
+
+fn decl_imports(t: FT, d: Int, path: Str) -> Bool:
+  for i in 0..llen(t, t.b[d]):
+    if spec_path(t, at(t, t.b[d], i)) == path: return true
+  return false
+
+fn match_len(x: Str, y: Str) -> Int:
+  var n = 0
+  var i = 0
+  while i < x.len and i < y.len and x[i] == y[i]:
+    if x[i] == '/': n += 1
+    i += 1
+  return n
+
+fn lit_len(t: FT, lit: Int) -> Int:
+  return nend(t, lit) - npos(t, lit)
+
+fn set_lit_pos(var t: FT, lit: Int, pos: Int):
+  let n = lit_len(t, lit)
+  t.p0[lit] = pos
+  t.p1[lit] = pos + n
+
+fn line(t: FT, pos: Int) -> Int:
+  return printer.line_for(t, pos)
+
+fn decls(t: FT) -> [Int]:
+  var out: [Int] = []
+  for d in t.ls[t.c[t.root]]: out.push(d)
+  return out
+
+fn is_import_decl(t: FT, d: Int) -> Bool:
+  return t.k[d] == GENDECL and t.tok[d] == K_IMPORT
+
+# AddNamedImport
+fn add_named_import(var t: FT, name: Str, path: Str):
+  for s in file_imports(t):
+    if spec_name_of(t, s) == name and spec_path(t, s) == path: return
+  let lit = fparse.node(&t, fparse.BASIC)
+  t.tok[lit] = scan.T_STRING
+  t.s[lit] = golines.quote(path)
+  let spec = fparse.node(&t, IMPORTSPEC)
+  t.c[spec] = lit
+  if name.len > 0: t.b[spec] = fparse.ident_at(&t, 0, name + "")
+  var best = -1
+  var last_import = -1
+  var imp_decl = -1
+  var imp_index = -1
+  let third = path.find(".") >= 0
+  let ds = decls(t)
+  for i in 0..ds.len:
+    let d = ds[i]
+    if not is_import_decl(t, d): continue
+    last_import = i
+    if decl_imports(t, d, "C"): continue
+    if llen(t, t.b[d]) == 0 and best == -1: imp_decl = d
+    var seen_third = false
+    for j in 0..llen(t, t.b[d]):
+      let p = spec_path(t, at(t, t.b[d], j))
+      let n = match_len(p, path)
+      if n > best or (best == 0 and not seen_third and third):
+        best = n
+        imp_decl = d
+        imp_index = j
+      seen_third = seen_third or p.find(".") >= 0
+  if imp_decl < 0:
+    imp_decl = fparse.node(&t, GENDECL)
+    t.tok[imp_decl] = K_IMPORT
+    t.b[imp_decl] = fparse.newlist(&t, [])
+    if last_import >= 0: t.p0[imp_decl] = nend(t, ds[last_import])
+    else:
+      let f = t.root
+      t.p0[imp_decl] = t.p0[f]
+      let pkg_line = line(t, t.p0[f])
+      var tp = t.p0[f]
+      for g in t.comments:
+        if line(t, npos(t, g)) > pkg_line: break
+        tp = nend(t, g) + 2
+      t.p0[imp_decl] = tp
+    var nd: [Int] = []
+    for i in 0..ds.len:
+      nd.push(ds[i])
+      if i == last_import: nd.push(imp_decl)
+    if last_import < 0:
+      nd = [imp_decl]
+      for d in ds: nd.push(d)
+    t.ls[t.c[t.root]] = nd
+  var insert_at = 0
+  if imp_index >= 0: insert_at = imp_index + 1
+  if t.b[imp_decl] < 0: t.b[imp_decl] = fparse.newlist(&t, [])
+  let sl = t.b[imp_decl]
+  var specs: [Int] = []
+  for i in 0..t.ls[sl].len:
+    if i == insert_at: specs.push(spec)
+    specs.push(t.ls[sl][i])
+  if insert_at >= t.ls[sl].len: specs.push(spec)
+  let nspecs = specs.len
+  let spec0 = specs[0]
+  var prev = -1
+  if insert_at > 0: prev = specs[insert_at - 1]
+  t.ls[sl] = specs
+  var pos = t.p0[imp_decl]
+  if prev >= 0:
+    if t.d[prev] >= 0: pos = nend(t, t.d[prev])
+    else: pos = npos(t, prev)
+  if t.b[spec] >= 0: t.p0[t.b[spec]] = pos
+  set_lit_pos(&t, lit, pos)
+  t.p0[spec] = pos
+  if nspecs == 1: t.p1[imp_decl] = 0
+  elif t.p1[imp_decl] == 0: t.p1[imp_decl] = npos(t, spec0)
+  let ds2 = decls(t)
+  if ds2.len <= 1: return
+  var first = -1
+  var keep: [Int] = []
+  for d in ds2:
+    if not is_import_decl(t, d) or decl_imports(t, d, "C"):
+      keep.push(d)
+      continue
+    if first < 0:
+      first = d
+      keep.push(d)
+      continue
+    t.p1[first] = t.p0[first]
+    if t.b[first] < 0: t.b[first] = fparse.newlist(&t, [])
+    var moved: [Int] = []
+    for j in 0..llen(t, t.b[d]): moved.push(at(t, t.b[d], j))
+    for s in moved:
+      let lit2 = t.c[s]
+      let fp = t.p0[first]
+      set_lit_pos(&t, lit2, fp)
+      t.ls[t.b[first]].push(s)
+  t.ls[t.c[t.root]] = keep
+
+# DeleteNamedImport
+fn delete_named_import(var t: FT, name: Str, path: Str):
+  var delcomments: [Int] = []
+  var ds = decls(t)
+  var i = 0
+  while i < ds.len:
+    let gen = ds[i]
+    if not is_import_decl(t, gen):
+      i += 1
+      continue
+    var j = 0
+    var removed_decl = false
+    while j < llen(t, t.b[gen]):
+      let imp = at(t, t.b[gen], j)
+      if spec_name_of(t, imp) != name or spec_path(t, imp) != path:
+        j += 1
+        continue
+      var rest: [Int] = []
+      for q in 0..llen(t, t.b[gen]):
+        if q != j: rest.push(at(t, t.b[gen], q))
+      let nrest = rest.len
+      var rest0 = -1
+      if nrest > 0: rest0 = rest[0]
+      t.ls[t.b[gen]] = rest
+      if nrest == 0:
+        var nd: [Int] = []
+        for q in 0..ds.len:
+          if q != i: nd.push(ds[q])
+        var nd2: [Int] = []
+        for x in nd: nd2.push(x)
+        ds = nd
+        t.ls[t.c[t.root]] = nd2
+        removed_decl = true
+        break
+      elif nrest == 1:
+        if t.a[imp] >= 0: delcomments.push(t.a[imp])
+        if t.d[imp] >= 0: delcomments.push(t.d[imp])
+        for g in t.comments:
+          if nend(t, g) < npos(t, imp) and line(t, nend(t, g)) == line(t, npos(t, imp)):
+            delcomments.push(g)
+            break
+        let spec = rest0
+        if t.a[spec] >= 0:
+          while line(t, t.p0[gen]) + 1 < line(t, npos(t, t.a[spec])):
+            let gl = line(t, t.p0[gen])
+            let n0 = t.lines.len
+            merge_line(&t, gl)
+            if t.lines.len == n0: break
+        var hit = false
+        for g in t.comments:
+          if nend(t, g) < npos(t, spec) and line(t, nend(t, g)) == line(t, npos(t, spec)):
+            hit = true
+            break
+        if hit:
+          while line(t, t.p0[gen]) + 1 < line(t, npos(t, spec)):
+            let gl = line(t, t.p0[gen])
+            let n0 = t.lines.len
+            merge_line(&t, gl)
+            if t.lines.len == n0: break
+      if j > 0:
+        let last_spec = at(t, t.b[gen], j - 1)
+        let last_line = line(t, t.p0[t.c[last_spec]])
+        let ln = line(t, t.p0[t.c[imp]])
+        if not (ln - last_line > 1 or t.p2[gen] == 0) and ln != t.lines.len: merge_line(&t, ln)
+    if not removed_decl: i += 1
+  if delcomments.len > 0:
+    var keep: [Int] = []
+    for g in t.comments:
+      if not (g in delcomments): keep.push(g)
+    t.comments = keep
+
+# token.File.MergeLine (it panics outside 1 .. LineCount-1; the callers stay inside)
+fn merge_line(var t: FT, ln: Int):
+  t.lmap = []
+  if ln < 1 or ln >= t.lines.len: return
+  var nl: [Int] = []
+  for i in 0..t.lines.len:
+    if i != ln: nl.push(t.lines[i])
+  t.lines = nl
+
+fn apply(var t: FT, fixes: [Fix]):
+  for f in fixes:
+    if f.kind == DELETE: delete_named_import(&t, f.name, f.path)
+    elif f.kind == ADD: add_named_import(&t, f.name, f.path)
+    else:
+      for s in file_imports(t):
+        if trim_quotes(t.s[t.c[s]]) == f.path: t.b[s] = fparse.ident_at(&t, npos(t, s), f.name + "")

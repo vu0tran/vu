@@ -1,0 +1,2114 @@
+# testifylint (Antonboom/testifylint v1.6.4, as golangci-lint 2.14.0 runs it): its 25 checkers, their
+# settings, messages and suggested fixes. Regular checkers look at one assertion call each (the first
+# that reports wins), then the advanced ones walk the package.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import rx
+import resyntax
+import t2
+import gc_core
+import sc_g3
+import sc_g1
+import printers
+from scan import T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_SUB, T_AND, T_NOT, T_INT, T_STRING, T_ASSIGN
+
+const SUITE = "github.com/stretchr/testify/suite"
+const ASSERT = "github.com/stretchr/testify/assert"
+const REQUIRE = "github.com/stretchr/testify/require"
+
+fn all_checkers() -> [Str]:
+  return ["float-compare", "bool-compare", "empty", "negative-positive", "compares", "contains", "error-nil", "nil-compare", "error-is-as", "encoded-compare", "expected-actual", "len", "equal-values", "regexp", "suite-extra-assert-call", "suite-dont-use-pkg", "useless-assert", "formatter", "blank-import", "go-require", "require-error", "suite-broken-parallel", "suite-method-signature", "suite-subtest-run", "suite-thelper"]
+
+type TL:
+  pi: Int
+  srcs: [Str]
+  imps: {Str: Bool}
+  on: {Str: Bool}
+  ignore_custom: Bool
+  exp_rx: rx.Rx
+  fmt_check: Bool
+  fmt_require_f: Bool
+  fmt_require_str: Bool
+  ignore_http: Bool
+  fn_rx: rx.Rx
+  has_fn_rx: Bool
+  require_mode: Bool
+  out: [pkg.Issue]
+  ifaces: {Str: Int} = {}   # (path.name -> the interface's underlying type, 0 if absent)
+
+# The checkers golangci-lint's settings enable, or an error (as the analyzer's "build checkers: ...").
+fn settings_error(c: cfg.Cfg) -> Str:
+  let en = t2.sstrs(c, "testifylint", "enable")
+  let dis = t2.sstrs(c, "testifylint", "disable")
+  let all = t2.sbool(c, "testifylint", "enable-all", false)
+  let none = t2.sbool(c, "testifylint", "disable-all", false)
+  if all:
+    if none: return "enable-all and disable-all options must not be combined"
+    if en.len != 0: return "enable-all and enable options must not be combined"
+  if none:
+    if dis.len != 0: return "disable-all and disable options must not be combined"
+    if en.len == 0: return "all checkers were disabled, but no one checker was enabled: at least one must be enabled"
+  for d in dis:
+    if d in en: return "checker \"" + d + "\" disabled and enabled at one moment"
+  return ""
+
+fn q(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn flag_err(key: Str, val: Str, msg: Str) -> Str:
+  return "failed to pre-run testifylint: failed to configure analyzers: failed to configure analyzer testifylint: failed to set analyzer setting " + q(key) + " with value " + val + ": " + msg
+
+# The error running testifylint gives with these settings ("" for none): a setting the analyzer's
+# flags refuse (when golangci-lint sets them), then the analyzer's own check of the checkers.
+fn run_err(c: cfg.Cfg) -> Str:
+  let fset = cfg.lsettings(c, "testifylint")
+  for key in ["enable", "disable"]:
+    let xs = t2.sstrs(c, "testifylint", key)
+    if xs.len == 0: continue
+    var qs: [Str] = []
+    for x in xs: qs.push(q(x))
+    for x in xs:
+      if not (x in all_checkers()): return flag_err(key, "[" + " ".join(qs) + "]", "unknown checker " + q(x))
+  let ep = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, fset, "expected-actual"), "pattern"), "")
+  if ep != "":
+    let e = resyntax.check(ep)
+    if e != "": return flag_err("expected-actual.pattern", q(ep), e)
+  let fp = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, fset, "require-error"), "fn-pattern"), "")
+  if fp != "":
+    let e = resyntax.check(fp)
+    if e != "": return flag_err("require-error.fn-pattern", q(fp), e)
+  let m = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, fset, "suite-extra-assert-call"), "mode"), "")
+  if m != "" and m != "remove" and m != "require": return flag_err("suite-extra-assert-call.mode", q(m), "use one of (remove | require)")
+  let se = settings_error(c)
+  if se != "": return "testifylint: build checkers: " + se
+  return ""
+
+fn enabled(c: cfg.Cfg) -> {Str: Bool}:
+  var on: {Str: Bool} = {}
+  let all = t2.sbool(c, "testifylint", "enable-all", false)
+  let none = t2.sbool(c, "testifylint", "disable-all", false)
+  if all:
+    for x in all_checkers(): on[x] = true
+  elif not none:
+    for x in all_checkers():
+      if x != "suite-thelper": on[x] = true
+  for x in t2.sstrs(c, "testifylint", "enable"): on[x] = true
+  for x in t2.sstrs(c, "testifylint", "disable"):
+    if x in on: on.remove(x)
+  return on
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  if run_err(c) != "": return
+  var imps: {Str: Bool} = {}
+  for r in g.pk[pi].roots:
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[r]):
+      imps[tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[im]]])] = true
+  var exp = "(^(exp(ected)?|want(ed)?)([A-Z]\\w*)?$)|(^(\\w*[a-z])?(Exp(ected)?|Want(ed)?)$)"
+  let ep = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, cfg.lsettings(c, "testifylint"), "expected-actual"), "pattern"), "")
+  if ep != "": exp = ep
+  let fp = doc.str_of(c.d, doc.get(c.d, doc.get(c.d, cfg.lsettings(c, "testifylint"), "require-error"), "fn-pattern"), "")
+  let fset = cfg.lsettings(c, "testifylint")
+  let fmts = doc.get(c.d, fset, "formatter")
+  var srcs: [Str] = []
+  for sx in p.srcs: srcs.push(sx + "")
+  var x = TL(pi, srcs, imps, enabled(c), doc.bool_of(c.d, doc.get(c.d, doc.get(c.d, fset, "bool-compare"), "ignore-custom-types"), false), rx.compile(exp), doc.bool_of(c.d, doc.get(c.d, fmts, "check-format-string"), true), doc.bool_of(c.d, doc.get(c.d, fmts, "require-f-funcs"), false), doc.bool_of(c.d, doc.get(c.d, fmts, "require-string-msg"), false), doc.bool_of(c.d, doc.get(c.d, doc.get(c.d, fset, "go-require"), "ignore-http-handlers"), false), rx.compile(fp), fp != "", doc.str_of(c.d, doc.get(c.d, doc.get(c.d, fset, "suite-extra-assert-call"), "mode"), "") == "require", [])
+  # regular checkers, call by call
+  for n in w.nodes:
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    let cm = call_meta(&g, fs, &x, n)
+    if cm.call < 0: continue
+    regular(&g, fs, &x, cm)
+  # advanced checkers, in priority order
+  if x.on.get("blank-import", false): blank_import(&g, &x)
+  if x.on.get("go-require", false): go_require(&g, fs, &x, w)
+  if x.on.get("require-error", false): require_error(&g, fs, &x, w)
+  if x.on.get("suite-broken-parallel", false): broken_parallel(&g, fs, &x, w)
+  if x.on.get("suite-method-signature", false): method_signature(&g, fs, &x, w)
+  if x.on.get("suite-subtest-run", false): subtest_run(&g, fs, &x, w)
+  if x.on.get("suite-thelper", false): suite_thelper(&g, fs, &x, w)
+  for is in x.out: out.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", out.len, -1, "", false, is.fix + ""))
+
+# ---- the tree
+
+fn K(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn A(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.a[n]
+
+fn B(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.b[n]
+
+fn Cc(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.c[n]
+
+fn D(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.d[n]
+
+fn F(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.f[n]
+
+fn P(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.pos[n]
+
+fn E(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.end[n]
+
+fn NM(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn cargs_of(g: tc.Prog, pi: Int, call: Int) -> [Int]:
+  return t2.items(g, pi, B(g, pi, call))
+
+fn is_ident(g: tc.Prog, pi: Int, n: Int, name: Str) -> Bool:
+  return K(g, pi, n) == ast.N_IDENT and NM(g, pi, n) == name
+
+fn node_str(g: tc.Prog, x: TL, n: Int) -> Str:
+  if n <= 0: return ""
+  return t2.node_str(x.srcs[g.pk[x.pi].t.file[n]], g, x.pi, n)
+
+# ---- types
+
+fn uobj(g: tc.Prog, name: Str) -> Int:
+  return g.universe.get(name, -1)
+
+fn obj(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return t2.obj_of(g, pi, n)
+
+# The type go/types records for n (an untyped constant in an interface's place gets its default type).
+fn rt(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  let t = t2.ty(&g, fs, pi, n)
+  if t > 0 and tc.is_untyped(t):
+    if t == tc.B_UNIL: return t
+    return tc.default_type(t)
+  let c = gc_core.C(pi, 0, 0, {}, [], [], [], false)
+  if gc_core.untyped(&g, fs, c, n):
+    if t > 0:
+      let u = tc.under(&g, fs, t)
+      if u > 0 and g.tk[u] != tc.TY_IFACE: return t
+    return tc.default_type(gc_core.const_type(&g, fs, c, n))
+  return t
+
+fn is_basic_kind(var g: tc.Prog, fs: Fs, x: TL, n: Int, b: Int) -> Bool:
+  return rt(&g, fs, x.pi, n) == b
+
+fn under_basic(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Int:
+  let t = rt(&g, fs, x.pi, n)
+  if t <= 0: return 0
+  let u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_BASIC: return u
+  return 0
+
+fn is_float(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let u = under_basic(&g, fs, x, n)
+  return u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_UFLOAT
+
+fn is_unsigned(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let u = under_basic(&g, fs, x, n)
+  return u >= tc.B_UINT and u <= tc.B_UINTPTR
+
+fn is_untyped_const(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let u = under_basic(&g, fs, x, n)
+  return u > 0 and tc.is_untyped(u)
+
+fn is_typed_const(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  return tc.is_const(&g, fs, x.pi, n)
+
+fn is_pointer(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Int:
+  let t = rt(&g, fs, x.pi, n)
+  if t > 0 and g.tk[t] == tc.TY_PTR: return g.ta[t]
+  return 0
+
+fn is_func(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let t = rt(&g, fs, x.pi, n)
+  return t > 0 and g.tk[t] == tc.TY_FUNC
+
+fn has_bytes_type(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let t = rt(&g, fs, x.pi, n)
+  return t > 0 and g.tk[t] == tc.TY_SLICE and g.ta[t] == tc.B_UINT8
+
+fn has_string_type(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  return rt(&g, fs, x.pi, n) == tc.B_STRING
+
+fn has_bool_type(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  return rt(&g, fs, x.pi, n) == tc.B_BOOL
+
+fn is_bool_override(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let t = rt(&g, fs, x.pi, n)
+  return t > 0 and g.tk[t] == tc.TY_NAMED and g.oname[g.ta[t]] == "bool"
+
+fn is_empty_iface_type(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return false
+  return sc_methods(&g, fs, u) == 0
+
+fn sc_methods(var g: tc.Prog, fs: Fs, u: Int) -> Int:
+  var n = 0
+  for m in tc.tlist(g, u):
+    if m >= 0 and g.ok[m] == tc.O_FUNC: n += 1
+  # (embedded interfaces' methods)
+  if n == 0 and g.ta[u] > 0: return 1
+  return n
+
+fn is_empty_iface(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let t = rt(&g, fs, x.pi, n)
+  if t == tc.B_UNIL: return false
+  return is_empty_iface_type(&g, fs, t)
+
+fn is_error(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  return rt(&g, fs, x.pi, n) == g.error_t
+
+fn is_untyped_true(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return K(g, x.pi, n) == ast.N_IDENT and obj(g, x.pi, n) >= 0 and obj(g, x.pi, n) == uobj(g, "true")
+
+fn is_untyped_false(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return K(g, x.pi, n) == ast.N_IDENT and obj(g, x.pi, n) >= 0 and obj(g, x.pi, n) == uobj(g, "false")
+
+fn is_untyped_bool(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_untyped_true(g, x, n) or is_untyped_false(g, x, n)
+
+fn is_nil(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_ident(g, x.pi, n, "nil")
+
+# The interface type path.name if this package imports path (analysisutil.ObjectOf), else 0.
+fn iface_of(var g: tc.Prog, fs: Fs, var x: TL, path: Str, name: Str) -> Int:
+  let key = path + "." + name
+  if key in x.ifaces: return x.ifaces[key]
+  var r = 0
+  if x.imps.get(path, false) or t2.pkg_path(g, x.pi) == path:
+    let t = named(&g, fs, path, name)
+    if t > 0:
+      let u = tc.under(&g, fs, t)
+      if u > 0 and g.tk[u] == tc.TY_IFACE: r = u
+  x.ifaces[key] = r
+  return r
+
+# the type path.name of a package the program loads (not from the standard library's vendor folder)
+fn named(var g: tc.Prog, fs: Fs, path: Str, name: Str) -> Int:
+  let opi = tc.load_pkg(&g, fs, path, false)
+  if opi < 0: return 0
+  let o = tc.scope_get(&g, fs, opi, name)
+  if o < 0 or g.ok[o] != tc.O_TYPE: return 0
+  return tc.obj_type(&g, fs, o)
+
+fn implements_t(var g: tc.Prog, fs: Fs, t: Int, u: Int) -> Bool:
+  if t <= 0 or u <= 0 or t == tc.B_UNIL: return false
+  var v = t
+  if g.tk[t] == tc.TY_TPARAM:
+    v = g.tb[t]
+    if v <= 0: v = g.any_t
+  for m in sc_g3.iface_methods(&g, fs, u, 0):
+    let mn = g.oname[m] + ""
+    let r = tc.method_in_set(&g, fs, v, mn)
+    if r.len == 0: return false
+    if not is_exported(mn) and g.opkg[r[0]] != g.opkg[m]: return false
+    let mt = tc.obj_type(&g, fs, m)
+    if r[1] != mt and not gc_core.identical(&g, fs, r[1], mt): return false
+  return true
+
+fn is_exported(s: Str) -> Bool:
+  return s.len > 0 and s[0] >= 'A' and s[0] <= 'Z'
+
+fn implements(var g: tc.Prog, fs: Fs, var x: TL, n: Int, path: Str, name: Str) -> Bool:
+  let u = iface_of(&g, fs, &x, path, name)
+  if u <= 0: return false
+  let tt = rt(&g, fs, x.pi, n)
+  return implements_t(&g, fs, tt, u)
+
+fn implements_testing_t(var g: tc.Prog, fs: Fs, var x: TL, n: Int) -> Bool:
+  return implements(&g, fs, &x, n, ASSERT, "TestingT") or implements(&g, fs, &x, n, REQUIRE, "TestingT")
+
+fn implements_suite(var g: tc.Prog, fs: Fs, var x: TL, n: Int) -> Bool:
+  return implements(&g, fs, &x, n, SUITE, "TestingSuite")
+
+# isPkgFnCall: ce.Fun is a selector whose name is the object path.fn of an imported package.
+fn is_pkg_fn_call(g: tc.Prog, x: TL, ce: Int, path: Str, name: Str) -> Bool:
+  let f = A(g, x.pi, ce)
+  if K(g, x.pi, f) != ast.N_SELECTOR: return false
+  if not (x.imps.get(path, false) or t2.pkg_path(g, x.pi) == path): return false
+  let o = obj(g, x.pi, f)
+  if o < 0 or g.oname[o] != name: return false
+  if g.opkg[o] < 0 or t2.pkg_path(g, g.opkg[o]) != path: return false
+  # (a package-level object, not a method or field)
+  return g.ok[o] == tc.O_FUNC and not vet.is_method(g, o) or g.ok[o] == tc.O_TYPE or g.ok[o] == tc.O_VAR and g.pk[x.pi].skind.get(f, 0) == tc.S_PKG
+
+fn builtin_len_arg(g: tc.Prog, x: TL, n: Int) -> Int:
+  if K(g, x.pi, n) != ast.N_CALL: return -1
+  let f = A(g, x.pi, n)
+  if K(g, x.pi, f) != ast.N_IDENT or obj(g, x.pi, f) != uobj(g, "len"): return -1
+  let xs = cargs_of(g, x.pi, n)
+  if xs.len != 1: return -1
+  return xs[0]
+
+# ---- literals
+
+fn atoi(s: Str) -> Int?:
+  if s.len == 0: return nil
+  var i = 0
+  var neg = false
+  if s[0] == '+' or s[0] == '-':
+    neg = s[0] == '-'
+    i = 1
+    if s.len == 1: return nil
+  var v = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch < '0' or ch > '9': return nil
+    v = v * 10 + (int(ch) - 48)
+    if v > 9223372036854775807 / 20: return nil
+    i += 1
+  return -v if neg else v
+
+fn int_lit(g: tc.Prog, x: TL, n: Int) -> Int?:
+  if K(g, x.pi, n) == ast.N_UNARY and F(g, x.pi, n) == T_SUB:
+    let v = int_lit(g, x, A(g, x.pi, n)) else return nil
+    return -v
+  if K(g, x.pi, n) != ast.N_BASICLIT or F(g, x.pi, n) != T_INT: return nil
+  return atoi(NM(g, x.pi, n))
+
+fn is_int_number(g: tc.Prog, x: TL, n: Int, v: Int) -> Bool:
+  let lv = int_lit(g, x, n) else return false
+  return lv == v
+
+fn is_typed_int_number(g: tc.Prog, x: TL, n: Int, v: Int, signed: Bool) -> Bool:
+  if K(g, x.pi, n) != ast.N_CALL: return false
+  let xs = cargs_of(g, x.pi, n)
+  if xs.len != 1: return false
+  let f = A(g, x.pi, n)
+  if K(g, x.pi, f) != ast.N_IDENT: return false
+  let names = ["int", "int8", "int16", "int32", "int64"] if signed else ["uint", "uint8", "uint16", "uint32", "uint64"]
+  if not (NM(g, x.pi, f) in names): return false
+  return is_int_number(g, x, xs[0], v)
+
+fn is_zero(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_int_number(g, x, n, 0)
+
+fn is_one(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_int_number(g, x, n, 1)
+
+fn is_any_zero(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_int_number(g, x, n, 0) or is_typed_int_number(g, x, n, 0, true) or is_typed_int_number(g, x, n, 0, false)
+
+fn is_zero_or_signed_zero(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_int_number(g, x, n, 0) or is_typed_int_number(g, x, n, 0, true)
+
+fn is_string_lit(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return K(g, x.pi, n) == ast.N_BASICLIT and F(g, x.pi, n) == T_STRING
+
+fn is_empty_string_lit(g: tc.Prog, x: TL, n: Int) -> Bool:
+  return is_string_lit(g, x, n) and (NM(g, x.pi, n) == "\"\"" or NM(g, x.pi, n) == "``")
+
+fn is_basic_lit(g: tc.Prog, x: TL, n: Int) -> Bool:
+  if K(g, x.pi, n) == ast.N_UNARY and F(g, x.pi, n) == T_SUB: return is_basic_lit(g, x, A(g, x.pi, n))
+  return K(g, x.pi, n) == ast.N_BASICLIT
+
+fn can_be_negative(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  return not is_unsigned(&g, fs, x, n) and not is_zero_or_signed_zero(g, x, n) and builtin_len_arg(g, x, n) < 0
+
+fn can_not_be_negative(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  return builtin_len_arg(g, x, n) >= 0 or is_unsigned(&g, fs, x, n)
+
+# ---- the call
+
+type CM:
+  call: Int
+  is_pkg: Bool
+  is_assert: Bool
+  sel: Int
+  xstr: Str
+  name: Str
+  trimmed: Str
+  is_fmt: Bool
+  fobj: Int
+  args: [Int]
+  raw: [Int]
+
+fn no_cm() -> CM:
+  return CM(-1, false, false, -1, "", "", "", false, -1, [], [])
+
+fn call_meta(var g: tc.Prog, fs: Fs, var x: TL, ce: Int) -> CM:
+  let pi = x.pi
+  let se = A(g, pi, ce)
+  if K(g, pi, se) != ast.N_SELECTOR: return no_cm()
+  let fname = NM(g, pi, B(g, pi, se))
+  var ipath = ""
+  var iname = ""
+  var is_pkg = false
+  let sk = g.pk[pi].skind.get(se, 0)
+  if sk == tc.S_FIELD or sk == tc.S_METHOD or sk == tc.S_MEXPR:
+    let o = g.pk[pi].sobj.get(se, -1)
+    if o < 0 or g.opkg[o] < 0: return no_cm()
+    ipath = t2.pkg_path(g, g.opkg[o])
+    iname = g.pk[g.opkg[o]].name + ""
+  else:
+    let xx = A(g, pi, se)
+    if K(g, pi, xx) != ast.N_IDENT: return no_cm()
+    let o = obj(g, pi, xx)
+    if o < 0 or g.ok[o] != tc.O_PKGNAME or g.oaux[o] < 0: return no_cm()
+    ipath = t2.pkg_path(g, g.oaux[o])
+    iname = g.pk[g.oaux[o]].name + ""
+    is_pkg = true
+  if ipath.startswith("vendor/"): ipath = ipath[7..ipath.len]
+  let is_assert = iname == "assert" and ipath == ASSERT
+  let is_require = iname == "require" and ipath == REQUIRE
+  if not is_assert and not is_require: return no_cm()
+  let fo = vet.callee(g, pi, ce)
+  if fo < 0: return no_cm()
+  let raw = cargs_of(g, pi, ce)
+  var xs: [Int] = []
+  var start = 0
+  if raw.len > 0 and implements_testing_t(&g, fs, &x, raw[0]): start = 1
+  for i in start..raw.len: xs.push(raw[i])
+  let xstr = node_str(g, x, A(g, pi, se))
+  let tr = fname[0..fname.len - 1] if fname.endswith("f") else fname + ""
+  return CM(ce, is_pkg, is_assert, se, xstr, fname, tr, fname.endswith("f"), fo, xs, raw)
+
+fn cm_str(c: CM) -> Str:
+  return c.xstr + "." + c.name
+
+# ---- diagnostics
+
+type Ed:
+  pos: Int
+  end: Int
+  text: Str
+
+type Fx:
+  msg: Str
+  eds: [Ed]
+
+fn fixes_json(fx: [Fx]) -> Str:
+  if fx.len == 0: return ""
+  var parts: [Str] = []
+  for f in fx:
+    var es: [Str] = []
+    for e in f.eds:
+      let t = "\"" + b64encode(e.text) + "\""
+      es.push("{{\"Pos\":{e.pos},\"End\":{e.end},\"NewText\":" + t + "}}")
+    parts.push("{{\"Message\":" + printers.json_str(f.msg) + ",\"TextEdits\":[" + ",".join(es) + "]}}")
+  return ",\"SuggestedFixes\":[" + ",".join(parts) + "]"
+
+fn report(g: tc.Prog, var x: TL, n: Int, checker: Str, msg: Str, fx: [Fx]):
+  let fi = g.pk[x.pi].t.file[n]
+  x.out.push(pkg.Issue(fi, P(g, x.pi, n), "testifylint", checker + ": " + msg, x.out.len, -1, "", false, fixes_json(fx)))
+
+# newUseFunctionDiagnostic
+fn use_fn(g: tc.Prog, var x: TL, c: CM, checker: Str, proposed: Str, extra: [Ed]):
+  var p = proposed + ""
+  if c.is_fmt: p += "f"
+  let sel = B(g, x.pi, c.sel)
+  var eds = [Ed(P(g, x.pi, sel), E(g, x.pi, sel), p)]
+  for e in extra: eds.push(Ed(e.pos, e.end, e.text + ""))
+  report(g, &x, c.call, checker, "use " + c.xstr + "." + p, [Fx("Replace `" + c.name + "` with `" + p + "`", eds)])
+
+fn call_args_text(g: tc.Prog, x: TL, ns: [Int]) -> Str:
+  var parts: [Str] = []
+  for n in ns: parts.push(node_str(g, x, n))
+  return ", ".join(parts)
+
+# newRemoveFnDiagnostic: "remove unnecessary NAME", the call replaced by its arguments
+fn remove_fn(g: tc.Prog, var x: TL, c: CM, checker: Str, fname: Str, fpos: Int, fargs: [Int]):
+  report(g, &x, c.call, checker, "remove unnecessary " + fname, [Fx("Remove `" + fname + "`", [Ed(P(g, x.pi, fpos), E(g, x.pi, fpos), call_args_text(g, x, fargs))])])
+
+# ---- regular checkers
+
+fn regular(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  for ch in all_checkers():
+    if not x.on.get(ch, false): continue
+    let before = x.out.len
+    if ch == "float-compare": float_compare(&g, fs, &x, c)
+    elif ch == "bool-compare": bool_compare(&g, fs, &x, c)
+    elif ch == "empty":
+      empty(&g, fs, &x, c)
+      if x.out.len == before: not_empty(&g, fs, &x, c)
+    elif ch == "negative-positive":
+      negative(&g, fs, &x, c)
+      if x.out.len == before: positive(&g, fs, &x, c)
+    elif ch == "compares": compares(&g, fs, &x, c)
+    elif ch == "contains": contains(&g, fs, &x, c)
+    elif ch == "error-nil": error_nil(&g, fs, &x, c)
+    elif ch == "nil-compare": nil_compare(&g, fs, &x, c)
+    elif ch == "error-is-as": error_is_as(&g, fs, &x, c)
+    elif ch == "encoded-compare": encoded_compare(&g, fs, &x, c)
+    elif ch == "expected-actual": expected_actual(&g, fs, &x, c)
+    elif ch == "len": len_check(&g, fs, &x, c)
+    elif ch == "equal-values": equal_values(&g, fs, &x, c)
+    elif ch == "regexp": regexp_check(&g, fs, &x, c)
+    elif ch == "suite-extra-assert-call": extra_assert_call(&g, fs, &x, c)
+    elif ch == "suite-dont-use-pkg": dont_use_pkg(&g, fs, &x, c)
+    elif ch == "useless-assert": useless_assert(&g, fs, &x, c)
+    elif ch == "formatter": formatter(&g, fs, &x, c)
+    if x.out.len > before: return
+
+fn float_compare(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  var bad = false
+  let n = c.trimmed
+  if n == "Equal" or n == "EqualValues" or n == "Exactly":
+    bad = c.args.len > 1 and (is_float(&g, fs, x, c.args[0]) or is_float(&g, fs, x, c.args[1]))
+  elif n == "True": bad = c.args.len > 0 and cmp_with_float(&g, fs, x, c.args[0], T_EQL)
+  elif n == "False": bad = c.args.len > 0 and cmp_with_float(&g, fs, x, c.args[0], T_NEQ)
+  if not bad: return
+  if c.is_fmt: report(g, &x, c.call, "float-compare", "use " + c.xstr + ".InEpsilonf (or InDeltaf)", [])
+  else: report(g, &x, c.call, "float-compare", "use " + c.xstr + ".InEpsilon (or InDelta)", [])
+
+fn cmp_with_float(var g: tc.Prog, fs: Fs, x: TL, e: Int, op: Int) -> Bool:
+  if K(g, x.pi, e) != ast.N_BINARY or F(g, x.pi, e) != op: return false
+  return is_float(&g, fs, x, A(g, x.pi, e)) or is_float(&g, fs, x, B(g, x.pi, e))
+
+# isComparisonWith(true/false): the other operand, or -1
+fn cmp_with(g: tc.Prog, x: TL, e: Int, want_true: Bool, op: Int) -> Int:
+  if K(g, x.pi, e) != ast.N_BINARY or F(g, x.pi, e) != op: return -1
+  let l = A(g, x.pi, e)
+  let r = B(g, x.pi, e)
+  let t1 = is_untyped_true(g, x, l) if want_true else is_untyped_false(g, x, l)
+  let t2v = is_untyped_true(g, x, r) if want_true else is_untyped_false(g, x, r)
+  if t1 != t2v:
+    if t1: return r
+    return l
+  return -1
+
+fn negation(g: tc.Prog, x: TL, e: Int) -> Int:
+  if K(g, x.pi, e) == ast.N_UNARY and F(g, x.pi, e) == T_NOT: return A(g, x.pi, e)
+  return -1
+
+fn bool_arg_text(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Str?:
+  if not has_bool_type(&g, fs, x, n):
+    if x.ignore_custom: return nil
+    return "bool(" + node_str(g, x, n) + ")"
+  return node_str(g, x, n)
+
+fn bool_use(var g: tc.Prog, fs: Fs, var x: TL, c: CM, proposed: Str, arg: Int, from: Int, to: Int):
+  let txt = bool_arg_text(&g, fs, x, arg) else return
+  use_fn(g, &x, c, "bool-compare", proposed, [Ed(from, to, txt)])
+
+fn bool_simplify(var g: tc.Prog, fs: Fs, var x: TL, c: CM, arg: Int, from: Int, to: Int):
+  let txt = bool_arg_text(&g, fs, x, arg) else return
+  report(g, &x, c.call, "bool-compare", "need to simplify the assertion", [Fx("Simplify the assertion", [Ed(from, to, txt)])])
+
+fn bool_compare(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let n = c.trimmed
+  let pi = x.pi
+  if n == "Equal" or n == "EqualValues" or n == "Exactly" or n == "NotEqual" or n == "NotEqualValues":
+    if c.args.len < 2: return
+    let a1 = c.args[0]
+    let a2 = c.args[1]
+    if is_empty_iface(&g, fs, x, a1) or is_empty_iface(&g, fs, x, a2): return
+    if is_bool_override(&g, fs, x, a1) or is_bool_override(&g, fs, x, a2): return
+    let t1 = is_untyped_true(g, x, a1)
+    let t2v = is_untyped_true(g, x, a2)
+    let f1 = is_untyped_false(g, x, a1)
+    let f2 = is_untyped_false(g, x, a2)
+    let eq = n == "Equal" or n == "EqualValues" or n == "Exactly"
+    if t1 != t2v:
+      let surv = a2 if t1 else a1
+      if n == "Exactly" and not has_bool_type(&g, fs, x, surv): return
+      bool_use(&g, fs, &x, c, "True" if eq else "False", surv, P(g, pi, a1), E(g, pi, a2))
+    elif f1 != f2:
+      let surv = a2 if f1 else a1
+      if n == "Exactly" and not has_bool_type(&g, fs, x, surv): return
+      bool_use(&g, fs, &x, c, "False" if eq else "True", surv, P(g, pi, a1), E(g, pi, a2))
+  elif n == "True" or n == "False":
+    if c.args.len < 1: return
+    let e = c.args[0]
+    var s = cmp_with(g, x, e, true, T_EQL)
+    if s < 0: s = cmp_with(g, x, e, false, T_NEQ)
+    if s >= 0 and not is_empty_iface(&g, fs, x, s):
+      bool_simplify(&g, fs, &x, c, s, P(g, pi, e), E(g, pi, e))
+      return
+    var s2 = cmp_with(g, x, e, true, T_NEQ)
+    if s2 < 0: s2 = cmp_with(g, x, e, false, T_EQL)
+    if s2 < 0: s2 = negation(g, x, e)
+    if s2 >= 0 and not is_empty_iface(&g, fs, x, s2):
+      bool_use(&g, fs, &x, c, "False" if n == "True" else "True", s2, P(g, pi, e), E(g, pi, e))
+
+fn use_with(g: tc.Prog, var x: TL, c: CM, checker: Str, proposed: Str, from: Int, to: Int, n: Int):
+  use_fn(g, &x, c, checker, proposed, [Ed(from, to, node_str(g, x, n))])
+
+fn empty(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.args.len == 0: return
+  let pi = x.pi
+  let a = c.args[0]
+  let n = c.trimmed
+  if n == "Zero":
+    if has_string_type(&g, fs, x, a):
+      use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, a), a)
+      return
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0:
+      use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, a), la)
+      return
+  elif n == "Empty":
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0:
+      remove_fn(g, &x, c, "empty", "len", a, [la])
+      return
+  if c.args.len < 2: return
+  let b = c.args[1]
+  if n == "Len":
+    if is_zero(g, x, b): use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), a)
+  elif n == "Equal" or n == "EqualValues" or n == "Exactly":
+    if is_empty_string_lit(g, x, a):
+      use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), b)
+      return
+    var la = builtin_len_arg(g, x, a)
+    if la < 0 or not is_zero(g, x, b):
+      la = builtin_len_arg(g, x, b)
+      if not is_zero(g, x, a): la = -1
+    if la >= 0: use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), la)
+  elif n == "LessOrEqual":
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0 and is_zero(g, x, b): use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), la)
+  elif n == "GreaterOrEqual":
+    let la = builtin_len_arg(g, x, b)
+    if la >= 0 and is_zero(g, x, a): use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), la)
+  elif n == "Less":
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0 and (is_one(g, x, b) or is_zero(g, x, b)): use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), la)
+  elif n == "Greater":
+    let la = builtin_len_arg(g, x, b)
+    if la >= 0 and (is_one(g, x, a) or is_zero(g, x, a)): use_with(g, &x, c, "empty", "Empty", P(g, pi, a), E(g, pi, b), la)
+
+fn not_empty(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.args.len == 0: return
+  let pi = x.pi
+  let a = c.args[0]
+  let n = c.trimmed
+  if n == "Positive":
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0:
+      use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, a), la)
+      return
+  elif n == "NotZero":
+    if has_string_type(&g, fs, x, a):
+      use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, a), a)
+      return
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0:
+      use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, a), la)
+      return
+  elif n == "NotEmpty":
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0:
+      remove_fn(g, &x, c, "empty", "len", a, [la])
+      return
+  if c.args.len < 2: return
+  let b = c.args[1]
+  if n == "NotEqual" or n == "NotEqualValues":
+    if is_empty_string_lit(g, x, a):
+      use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, b), b)
+      return
+    var la = builtin_len_arg(g, x, a)
+    if la < 0 or not is_zero(g, x, b):
+      la = builtin_len_arg(g, x, b)
+      if not is_zero(g, x, a): la = -1
+    if la >= 0: use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, b), la)
+  elif n == "Less":
+    let la = builtin_len_arg(g, x, b)
+    if la >= 0 and is_zero(g, x, a): use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, b), la)
+  elif n == "Greater":
+    let la = builtin_len_arg(g, x, a)
+    if la >= 0 and is_zero(g, x, b): use_with(g, &x, c, "empty", "NotEmpty", P(g, pi, a), E(g, pi, b), la)
+
+fn negative(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  let n = c.trimmed
+  if n == "Less":
+    if c.args.len < 2: return
+    let a = c.args[0]
+    let b = c.args[1]
+    if can_be_negative(&g, fs, x, a) and is_zero_or_signed_zero(g, x, b): use_with(g, &x, c, "negative-positive", "Negative", P(g, pi, a), E(g, pi, b), a)
+  elif n == "Greater":
+    if c.args.len < 2: return
+    let a = c.args[0]
+    let b = c.args[1]
+    if is_zero_or_signed_zero(g, x, a) and can_be_negative(&g, fs, x, b): use_with(g, &x, c, "negative-positive", "Negative", P(g, pi, a), E(g, pi, b), b)
+  elif n == "True" or n == "False":
+    if c.args.len < 1: return
+    let e = c.args[0]
+    if K(g, pi, e) != ast.N_BINARY: return
+    let op = F(g, pi, e)
+    let l = A(g, pi, e)
+    let r = B(g, pi, e)
+    let op1 = T_LSS if n == "True" else T_GEQ
+    let op2 = T_GTR if n == "True" else T_LEQ
+    if op == op1 and can_be_negative(&g, fs, x, l) and is_zero_or_signed_zero(g, x, r):
+      use_with(g, &x, c, "negative-positive", "Negative", P(g, pi, e), E(g, pi, e), l)
+    elif op == op2 and is_zero_or_signed_zero(g, x, l) and can_be_negative(&g, fs, x, r):
+      use_with(g, &x, c, "negative-positive", "Negative", P(g, pi, e), E(g, pi, e), r)
+
+fn positive(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  let n = c.trimmed
+  if n == "Greater":
+    if c.args.len < 2: return
+    let a = c.args[0]
+    let b = c.args[1]
+    if not is_any_zero(g, x, a) and is_any_zero(g, x, b): use_with(g, &x, c, "negative-positive", "Positive", P(g, pi, a), E(g, pi, b), a)
+  elif n == "Less":
+    if c.args.len < 2: return
+    let a = c.args[0]
+    let b = c.args[1]
+    if is_any_zero(g, x, a) and not is_any_zero(g, x, b): use_with(g, &x, c, "negative-positive", "Positive", P(g, pi, a), E(g, pi, b), b)
+  elif n == "True" or n == "False":
+    if c.args.len < 1: return
+    let e = c.args[0]
+    if K(g, pi, e) != ast.N_BINARY: return
+    let op = F(g, pi, e)
+    let l = A(g, pi, e)
+    let r = B(g, pi, e)
+    let op1 = T_GTR if n == "True" else T_LEQ
+    let op2 = T_LSS if n == "True" else T_GEQ
+    if op == op1 and not is_any_zero(g, x, l) and is_any_zero(g, x, r):
+      use_with(g, &x, c, "negative-positive", "Positive", P(g, pi, e), E(g, pi, e), l)
+    elif op == op2 and is_any_zero(g, x, l) and not is_any_zero(g, x, r):
+      use_with(g, &x, c, "negative-positive", "Positive", P(g, pi, e), E(g, pi, e), r)
+
+fn compares(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.args.len < 1: return
+  let pi = x.pi
+  let be = c.args[0]
+  if K(g, pi, be) != ast.N_BINARY: return
+  let op = F(g, pi, be)
+  var p = ""
+  if c.trimmed == "True":
+    if op == T_EQL: p = "Equal"
+    elif op == T_NEQ: p = "NotEqual"
+    elif op == T_GTR: p = "Greater"
+    elif op == T_GEQ: p = "GreaterOrEqual"
+    elif op == T_LSS: p = "Less"
+    elif op == T_LEQ: p = "LessOrEqual"
+  elif c.trimmed == "False":
+    if op == T_EQL: p = "NotEqual"
+    elif op == T_NEQ: p = "Equal"
+    elif op == T_GTR: p = "LessOrEqual"
+    elif op == T_GEQ: p = "Less"
+    elif op == T_LSS: p = "GreaterOrEqual"
+    elif op == T_LEQ: p = "Greater"
+  else: return
+  if p == "": return
+  let l = A(g, pi, be)
+  let r = B(g, pi, be)
+  if is_pointer(&g, fs, x, l) > 0 and is_pointer(&g, fs, x, r) > 0:
+    if p == "Equal": p = "Same"
+    elif p == "NotEqual": p = "NotSame"
+  use_fn(g, &x, c, "compares", p, [Ed(P(g, pi, l), E(g, pi, r), call_args_text(g, x, [l, r]))])
+
+fn contains(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.args.len < 1: return
+  let pi = x.pi
+  var e = c.args[0]
+  let un = negation(g, x, e)
+  let neg = un >= 0
+  if neg: e = un
+  if K(g, pi, e) != ast.N_CALL: return
+  let ca = cargs_of(g, pi, e)
+  if ca.len != 2: return
+  if not is_pkg_fn_call(g, x, e, "strings", "Contains"): return
+  var p = ""
+  if c.trimmed == "True": p = "NotContains" if neg else "Contains"
+  elif c.trimmed == "False": p = "Contains" if neg else "NotContains"
+  else: return
+  let a0 = c.args[0]
+  use_fn(g, &x, c, "contains", p, [Ed(P(g, pi, a0), E(g, pi, a0), call_args_text(g, x, ca))])
+
+fn error_nil(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  let n = c.trimmed
+  var p = ""
+  var surv = -1
+  var endp = -1
+  if n == "Nil" or n == "Empty" or n == "Zero" or n == "NotNil" or n == "NotEmpty" or n == "NotZero":
+    if c.args.len >= 1 and is_error(&g, fs, x, c.args[0]):
+      p = "NoError" if n == "Nil" or n == "Empty" or n == "Zero" else "Error"
+      surv = c.args[0]
+      endp = E(g, pi, surv)
+  elif n == "Equal" or n == "EqualValues" or n == "Exactly" or n == "ErrorIs" or n == "IsType" or n == "NotEqual" or n == "NotEqualValues" or n == "NotErrorIs" or n == "IsNotType":
+    if c.args.len < 2: return
+    let a = c.args[0]
+    let b = c.args[1]
+    let prop = "NoError" if n == "Equal" or n == "EqualValues" or n == "Exactly" or n == "ErrorIs" or n == "IsType" else "Error"
+    if is_error(&g, fs, x, a) and is_nil(g, x, b):
+      p = prop
+      surv = a
+      endp = E(g, pi, b)
+    elif is_nil(g, x, a) and is_error(&g, fs, x, b):
+      p = prop
+      surv = b
+      endp = E(g, pi, b)
+  if p == "": return
+  use_fn(g, &x, c, "error-nil", p, [Ed(P(g, pi, c.args[0]), endp, node_str(g, x, surv))])
+
+fn nil_compare(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.args.len < 2: return
+  let pi = x.pi
+  let a = is_nil(g, x, c.args[0])
+  let b = is_nil(g, x, c.args[1])
+  if a == b: return
+  let surv = c.args[1] if a else c.args[0]
+  var p = ""
+  let n = c.trimmed
+  if n == "Equal" or n == "EqualValues" or n == "Exactly": p = "Nil"
+  elif n == "NotEqual" or n == "NotEqualValues": p = "NotNil"
+  else: return
+  use_fn(g, &x, c, "nil-compare", p, [Ed(P(g, pi, c.args[0]), E(g, pi, c.args[1]), node_str(g, x, surv))])
+
+fn is_collect_t(var g: tc.Prog, fs: Fs, x: TL, n: Int) -> Bool:
+  let t = rt(&g, fs, x.pi, n)
+  if t <= 0 or g.tk[t] != tc.TY_PTR: return false
+  let e = g.ta[t]
+  if e <= 0 or g.tk[e] != tc.TY_NAMED: return false
+  if not (x.imps.get(ASSERT, false) or t2.pkg_path(g, x.pi) == ASSERT): return false
+  return t2.is_named(&g, fs, e, ASSERT, "CollectT")
+
+fn error_is_as(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  let n = c.trimmed
+  if n == "Error":
+    if c.args.len >= 2 and is_error(&g, fs, x, c.args[1]) and not is_collect_t(&g, fs, x, A(g, pi, c.sel)):
+      report(g, &x, c.call, "error-is-as", "invalid usage of " + c.xstr + ".Error, use " + c.xstr + ".ErrorIs instead", [repl_only(g, x, c, "ErrorIs")])
+  elif n == "NoError":
+    if c.args.len >= 2 and is_error(&g, fs, x, c.args[1]):
+      report(g, &x, c.call, "error-is-as", "invalid usage of " + c.xstr + ".NoError, use " + c.xstr + ".NotErrorIs instead", [repl_only(g, x, c, "NotErrorIs")])
+  elif n == "IsType" or n == "IsNotType":
+    # (xs written upstream: `len >= 2 && isError(args[0]) || isError(args[1])`, which panics on one
+    # argument; such calls don't compile with testify)
+    if (c.args.len >= 2 and is_error(&g, fs, x, c.args[0])) or (c.args.len >= 2 and is_error(&g, fs, x, c.args[1])):
+      if n == "IsType": report(g, &x, c.call, "error-is-as", "use " + c.xstr + ".ErrorIs or " + c.xstr + ".ErrorAs depending on the case", [])
+      else: report(g, &x, c.call, "error-is-as", "use " + c.xstr + ".NotErrorIs or " + c.xstr + ".NotErrorAs depending on the case", [])
+  elif n == "True" or n == "False":
+    if c.args.len < 1: return
+    let ce = c.args[0]
+    if K(g, pi, ce) != ast.N_CALL: return
+    let ca = cargs_of(g, pi, ce)
+    if ca.len != 2: return
+    var p = ""
+    if is_pkg_fn_call(g, x, ce, "errors", "Is"): p = "ErrorIs" if n == "True" else "NotErrorIs"
+    elif is_pkg_fn_call(g, x, ce, "errors", "As"): p = "ErrorAs" if n == "True" else "NotErrorAs"
+    if p != "": use_fn(g, &x, c, "error-is-as", p, [Ed(P(g, pi, ce), E(g, pi, ce), call_args_text(g, x, ca))])
+  elif n == "ErrorAs" or n == "NotErrorAs":
+    if c.args.len < 2: return
+    let target = c.args[1]
+    if is_empty_iface(&g, fs, x, target): return
+    let tt = rt(&g, fs, pi, target)
+    if tt <= 0: return
+    let u = tc.under(&g, fs, tt)
+    if u <= 0 or g.tk[u] != tc.TY_PTR:
+      report(g, &x, c.call, "error-is-as", "second argument to " + cm_str(c) + " must be a non-nil pointer to either a type that implements error, or to any interface type", [])
+      return
+    let el = g.ta[u]
+    if el == g.error_t:
+      report(g, &x, c.call, "error-is-as", "second argument to " + cm_str(c) + " should not be *error", [])
+      return
+    let eu = tc.under(&g, fs, el)
+    let is_if = eu > 0 and g.tk[eu] == tc.TY_IFACE
+    if not is_if and not tc.implements_error(&g, fs, el):
+      report(g, &x, c.call, "error-is-as", "second argument to " + cm_str(c) + " must be a non-nil pointer to either a type that implements error, or to any interface type", [])
+
+fn repl_only(g: tc.Prog, x: TL, c: CM, proposed: Str) -> Fx:
+  var p = proposed + ""
+  if c.is_fmt: p += "f"
+  let sel = B(g, x.pi, c.sel)
+  return Fx("Replace `" + c.name + "` with `" + p + "`", [Ed(P(g, x.pi, sel), E(g, x.pi, sel), p)])
+
+# ---- encoded-compare
+
+fn unwrap_enc(var g: tc.Prog, fs: Fs, x: TL, e: Int, var explicit: Bool) -> Int:
+  let pi = x.pi
+  if K(g, pi, e) != ast.N_CALL: return e
+  let ca = cargs_of(g, pi, e)
+  if ca.len == 0: return e
+  if is_pkg_fn_call(g, x, e, "encoding/json", "RawMessage"):
+    if is_nil(g, x, ca[0]): return unwrap_enc(&g, fs, x, ca[0], &explicit)
+    var ign = false
+    let v = unwrap_enc(&g, fs, x, ca[0], &ign)
+    explicit = true
+    return v
+  let f = A(g, pi, e)
+  var isb = K(g, pi, f) == ast.N_ARRAYTYPE and A(g, pi, f) <= 0 and is_ident(g, pi, B(g, pi, f), "byte")
+  # (isByteArray: an *ast.ArrayType with element `byte`, a fixed length too)
+  if K(g, pi, f) == ast.N_ARRAYTYPE and is_ident(g, pi, B(g, pi, f), "byte"): isb = true
+  if is_ident(g, pi, f, "string") or isb or is_pkg_fn_call(g, x, e, "strings", "Replace") or is_pkg_fn_call(g, x, e, "strings", "ReplaceAll") or is_pkg_fn_call(g, x, e, "strings", "Trim") or is_pkg_fn_call(g, x, e, "strings", "TrimSpace"):
+    return unwrap_enc(&g, fs, x, ca[0], &explicit)
+  return e
+
+# constant.StringVal's String: quoted, cut to 72 runes with "..."
+fn const_str_string(s: Str) -> Str:
+  let q = sc_g1.go_quote(s)
+  let cs = q.codes()
+  if cs.len > 72:
+    var out = ""
+    for i in 0..69: out += chr(cs[i])
+    return out + "..."
+  return q
+
+fn is_json_like(s0: Str) -> Bool:
+  var s = s0.replace("\\\"", "\"")
+  s = trim_q(s, '"')
+  s = trim_q(s, '`')
+  s = s.replace("\n", "").replace("\\n", "").replace("\t", "").replace("\\t", "").replace(" ", "")
+  var start = false
+  for pre in ["{{{{", "{{[", "{{\"", "[{{{{", "[{{[", "[{{\""]:
+    if s.startswith(pre):
+      start = true
+      break
+  if not start: return false
+  for kv in ["\":{{", "\":[", "\":\""]:
+    if kv in s: return true
+  return false
+
+fn trim_q(s: Str, q: Byte) -> Str:
+  var a = 0
+  var b = s.len
+  while b > 0 and s[b - 1] == q: b -= 1
+  while a < b and s[a] == q: a += 1
+  return s[a..b]
+
+fn is_json_style(var g: tc.Prog, fs: Fs, x: TL, e: Int) -> Bool:
+  let pi = x.pi
+  if K(g, pi, e) == ast.N_IDENT:
+    let nmv = NM(g, pi, e)
+    if "json" in nmv or "JSON" in nmv or "Json" in nmv: return has_bytes_type(&g, fs, x, e) or has_string_type(&g, fs, x, e)
+  if tc.is_const(&g, fs, pi, e):
+    let cv = tc.const_val(&g, fs, pi, g.pk[pi].t.file[e], e, -1, 0)
+    if cv.k == 2: return is_json_like(const_str_string(cv.s))
+    if cv.k != 0: return false
+  if K(g, pi, e) == ast.N_BASICLIT: return F(g, pi, e) == T_STRING and is_json_like(NM(g, pi, e))
+  if K(g, pi, e) == ast.N_CALL and is_pkg_fn_call(g, x, e, "fmt", "Sprintf"):
+    let ca = cargs_of(g, pi, e)
+    if ca.len > 0: return is_json_style(&g, fs, x, ca[0])
+  return false
+
+fn split_words(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch >= 'A' and ch <= 'Z':
+      var j = i
+      while j < s.len and s[j] >= 'A' and s[j] <= 'Z': j += 1
+      while j < s.len and s[j] >= 'a' and s[j] <= 'z': j += 1
+      out.push(s[i..j])
+      i = j
+    elif ch >= 'a' and ch <= 'z':
+      var j = i
+      while j < s.len and s[j] >= 'a' and s[j] <= 'z': j += 1
+      out.push(s[i..j])
+      i = j
+    else: i += 1
+  return out
+
+fn is_yaml_style(var g: tc.Prog, fs: Fs, x: TL, e: Int) -> Bool:
+  if K(g, x.pi, e) != ast.N_IDENT: return false
+  if not (has_bytes_type(&g, fs, x, e) or has_string_type(&g, fs, x, e)): return false
+  for w in split_words(NM(g, x.pi, e)):
+    if "yaml" in w or "YAML" in w or "Yaml" in w or w == "yml" or w == "YML" or w == "Yml": return true
+  return false
+
+fn with_string_cast(var g: tc.Prog, fs: Fs, x: TL, e: Int) -> Str:
+  if not has_bytes_type(&g, fs, x, e): return node_str(g, x, e)
+  let pi = x.pi
+  if K(g, pi, e) == ast.N_CALL:
+    let f = A(g, pi, e)
+    if K(g, pi, f) == ast.N_SELECTOR and is_ident(g, pi, B(g, pi, f), "Bytes"):
+      let xt = t2.ty(&g, fs, pi, A(g, pi, f))
+      if xt > 0:
+        var s = t2.tstr(&g, fs, xt)
+        if s.startswith("*"): s = s[1..s.len]
+        if s == "bytes.Buffer": return node_str(g, x, A(g, pi, f)) + ".String()"
+  return "string(" + node_str(g, x, e) + ")"
+
+fn encoded_compare(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let n = c.trimmed
+  if not (n == "Equal" or n == "EqualValues" or n == "Exactly"): return
+  if c.args.len < 2: return
+  let pi = x.pi
+  let lhs = c.args[0]
+  let rhs = c.args[1]
+  var ae = false
+  var be = false
+  let a = unwrap_enc(&g, fs, x, lhs, &ae)
+  let b = unwrap_enc(&g, fs, x, rhs, &be)
+  var p = ""
+  if ae or be or is_json_style(&g, fs, x, a) or is_json_style(&g, fs, x, b): p = "JSONEq"
+  elif is_yaml_style(&g, fs, x, a) or is_yaml_style(&g, fs, x, b): p = "YAMLEq"
+  if p == "": return
+  let ta = with_string_cast(&g, fs, x, a)
+  let tb = with_string_cast(&g, fs, x, b)
+  use_fn(g, &x, c, "encoded-compare", p, [Ed(P(g, pi, lhs), E(g, pi, lhs), ta), Ed(P(g, pi, rhs), E(g, pi, rhs), tb)])
+
+# ---- expected-actual
+
+fn expected_actual(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let n = c.trimmed
+  if not (n in ["Equal", "EqualExportedValues", "EqualValues", "Exactly", "InDelta", "InDeltaMapValues", "InDeltaSlice", "InEpsilon", "InEpsilonSlice", "IsNotType", "IsType", "JSONEq", "NotEqual", "NotEqualValues", "NotSame", "Same", "WithinDuration", "YAMLEq"]): return
+  if c.args.len < 2: return
+  let first = c.args[0]
+  let second = c.args[1]
+  let l = exp_candidate(&g, fs, x, first)
+  let r = exp_candidate(&g, fs, x, second)
+  if r and not l:
+    let pi = x.pi
+    report(g, &x, c.call, "expected-actual", "need to reverse actual and expected values", [Fx("Reverse actual and expected values", [Ed(P(g, pi, first), E(g, pi, second), call_args_text(g, x, [second, first]))])])
+
+fn ident_matches(g: tc.Prog, x: TL, e: Int) -> Bool:
+  return K(g, x.pi, e) == ast.N_IDENT and rx.matches(x.exp_rx, NM(g, x.pi, e))
+
+fn exp_candidate(var g: tc.Prog, fs: Fs, x: TL, e: Int) -> Bool:
+  let pi = x.pi
+  let kk = K(g, pi, e)
+  if kk == ast.N_PAREN or kk == ast.N_STAR: return exp_candidate(&g, fs, x, A(g, pi, e))
+  if kk == ast.N_UNARY and (F(g, pi, e) == T_AND or F(g, pi, e) == T_SUB): return exp_candidate(&g, fs, x, A(g, pi, e))
+  if kk == ast.N_COMPOSITE: return true
+  if kk == ast.N_CALL:
+    let la = builtin_len_arg(g, x, e)
+    if la >= 0: return ident_matches(g, x, la)
+    let f = A(g, pi, e)
+    if K(g, pi, f) == ast.N_PAREN: return true
+    let ca = cargs_of(g, pi, e)
+    if ca.len == 1 and K(g, pi, f) == ast.N_IDENT:
+      let fnm = NM(g, pi, f)
+      if fnm == "complex64" or fnm == "complex128": return true
+      if fnm in ["uint", "uint8", "uint16", "uint32", "uint64", "int", "int8", "int16", "int32", "int64", "float32", "float64", "rune", "string"]:
+        if is_basic_lit(g, x, ca[0]) or ident_matches(g, x, ca[0]): return true
+    if K(g, pi, f) == ast.N_IDENT: return rx.matches(x.exp_rx, NM(g, pi, f))
+    if K(g, pi, f) == ast.N_SELECTOR:
+      if is_pkg_fn_call(g, x, e, "time", "Date"): return true
+      return rx.matches(x.exp_rx, NM(g, pi, B(g, pi, f)))
+    return false
+  if is_basic_lit(g, x, e) or is_untyped_const(&g, fs, x, e) or is_typed_const(&g, fs, x, e) or ident_matches(g, x, e): return true
+  if kk == ast.N_SELECTOR: return ident_matches(g, x, A(g, pi, e)) or rx.matches(x.exp_rx, NM(g, pi, B(g, pi, e)))
+  return false
+
+fn len_check(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let n = c.trimmed
+  let pi = x.pi
+  if n == "Equal" or n == "EqualValues" or n == "Exactly":
+    if c.args.len < 2: return
+    len_args(&g, fs, &x, c, c.args[0], c.args[1], false)
+  elif n == "True":
+    if c.args.len < 1: return
+    let be = c.args[0]
+    if K(g, pi, be) != ast.N_BINARY or F(g, pi, be) != T_EQL: return
+    len_args(&g, fs, &x, c, B(g, pi, be), A(g, pi, be), true)
+
+fn len_args(var g: tc.Prog, fs: Fs, var x: TL, c: CM, a: Int, b: Int, inverted: Bool):
+  let pi = x.pi
+  let a1 = builtin_len_arg(g, x, a)
+  let a2 = builtin_len_arg(g, x, b)
+  var la = -1
+  var exp = -1
+  if a1 >= 0 and a2 >= 0:
+    la = a2
+    exp = a
+  elif a1 >= 0:
+    let iv = int_lit(g, x, b)
+    if iv != nil:
+      la = a1
+      exp = b
+  elif a2 >= 0:
+    la = a2
+    exp = a
+  if la < 0: return
+  var s = P(g, pi, a)
+  var e = E(g, pi, b)
+  if inverted:
+    s = P(g, pi, b)
+    e = E(g, pi, a)
+  use_fn(g, &x, c, "len", "Len", [Ed(s, e, call_args_text(g, x, [la, exp]))])
+
+fn equal_values(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let n = c.trimmed
+  if n != "EqualValues" and n != "NotEqualValues": return
+  if c.args.len < 2: return
+  let f = c.args[0]
+  let s = c.args[1]
+  if is_func(&g, fs, x, f) or is_func(&g, fs, x, s): return
+  let ft = rt(&g, fs, x.pi, f)
+  let st = rt(&g, fs, x.pi, s)
+  if ft <= 0 or st <= 0: return
+  if not gc_core.identical(&g, fs, ft, st): return
+  if is_empty_iface_type(&g, fs, ft) or is_empty_iface_type(&g, fs, st): return
+  use_fn(g, &x, c, "equal-values", n[0..n.len - 6], [])
+
+fn regexp_check(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let n = c.trimmed
+  if n != "Regexp" and n != "NotRegexp": return
+  if c.args.len < 1: return
+  let ce = c.args[0]
+  if K(g, x.pi, ce) != ast.N_CALL: return
+  let ca = cargs_of(g, x.pi, ce)
+  if ca.len != 1: return
+  if is_pkg_fn_call(g, x, ce, "regexp", "MustCompile"): remove_fn(g, &x, c, "regexp", "regexp.MustCompile", ce, [ca[0]])
+
+fn extra_assert_call(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.is_pkg: return
+  let pi = x.pi
+  let sx = A(g, pi, c.sel)
+  if x.require_mode:
+    if K(g, pi, sx) != ast.N_IDENT or not implements_suite(&g, fs, &x, sx): return
+    report(g, &x, c.call, "suite-extra-assert-call", "use an explicit " + node_str(g, x, sx) + ".Assert()." + c.name, [Fx("Add `Assert()` call", [Ed(E(g, pi, sx), E(g, pi, sx), ".Assert()")])])
+  else:
+    if K(g, pi, sx) != ast.N_CALL: return
+    let se = A(g, pi, sx)
+    if K(g, pi, se) != ast.N_SELECTOR or not implements_suite(&g, fs, &x, A(g, pi, se)): return
+    if NM(g, pi, B(g, pi, se)) != "Assert": return
+    report(g, &x, c.call, "suite-extra-assert-call", "need to simplify the assertion to " + node_str(g, x, A(g, pi, se)) + "." + c.name, [Fx("Remove `Assert()` call", [Ed(P(g, pi, B(g, pi, se)), E(g, pi, sx) + 1, "")])])
+
+fn dont_use_pkg(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if not c.is_pkg: return
+  let pi = x.pi
+  if c.raw.len < 2: return
+  let t = c.raw[0]
+  if K(g, pi, t) != ast.N_CALL: return
+  let se = A(g, pi, t)
+  if K(g, pi, se) != ast.N_SELECTOR: return
+  if not implements_suite(&g, fs, &x, A(g, pi, se)): return
+  if NM(g, pi, B(g, pi, se)) != "T": return
+  let rcv = A(g, pi, se)
+  if K(g, pi, rcv) != ast.N_IDENT: return
+  var ns = NM(g, pi, rcv)
+  if not c.is_assert: ns += ".Require()"
+  let sx = A(g, pi, c.sel)
+  report(g, &x, c.call, "suite-dont-use-pkg", "use " + ns + "." + c.name, [Fx("Replace `" + c.xstr + "` with `" + ns + "`", [Ed(P(g, pi, sx), E(g, pi, sx), ns), Ed(P(g, pi, t), P(g, pi, c.raw[1]), "")])])
+
+fn useless_assert(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  let n = c.trimmed
+  # same variables
+  var first = -1
+  var second = -1
+  if n in ["Contains", "ElementsMatch", "Equal", "EqualExportedValues", "EqualValues", "ErrorAs", "ErrorIs", "Exactly", "Greater", "GreaterOrEqual", "Implements", "InDelta", "InDeltaMapValues", "InDeltaSlice", "InEpsilon", "InEpsilonSlice", "IsNotType", "IsType", "JSONEq", "Less", "LessOrEqual", "NotElementsMatch", "NotEqual", "NotEqualValues", "NotErrorAs", "NotErrorIs", "NotRegexp", "NotSame", "NotSubset", "Regexp", "Same", "Subset", "WithinDuration", "YAMLEq"]:
+    if c.args.len >= 2:
+      first = c.args[0]
+      second = c.args[1]
+  elif n == "True" or n == "False":
+    if c.args.len >= 1 and K(g, pi, c.args[0]) == ast.N_BINARY:
+      first = A(g, pi, c.args[0])
+      second = B(g, pi, c.args[0])
+  if first > 0 and node_str(g, x, first) == node_str(g, x, second):
+    report(g, &x, c.call, "useless-assert", "asserting of the same variable", [])
+    return
+  var bad = false
+  if n == "False" or n == "True": bad = c.args.len >= 1 and is_untyped_bool(g, x, c.args[0])
+  elif n == "GreaterOrEqual" or n == "Less": bad = c.args.len >= 2 and is_any_zero(g, x, c.args[1]) and can_not_be_negative(&g, fs, x, c.args[0])
+  elif n == "Implements" or n == "NotImplements":
+    if c.args.len < 2: return
+    let el = is_pointer(&g, fs, x, c.args[0])
+    bad = el > 0 and is_empty_iface_type(&g, fs, el)
+  elif n == "LessOrEqual" or n == "Greater": bad = c.args.len >= 2 and is_any_zero(g, x, c.args[0]) and can_not_be_negative(&g, fs, x, c.args[1])
+  elif n == "Positive":
+    if c.args.len < 1: return
+    bad = int_lit(g, x, c.args[0]) != nil
+  elif n == "Negative":
+    if c.args.len < 1: return
+    bad = int_lit(g, x, c.args[0]) != nil or can_not_be_negative(&g, fs, x, c.args[0])
+  elif n in ["Error", "Nil", "NoError", "NotNil"]: bad = c.args.len >= 1 and is_nil(g, x, c.args[0])
+  elif n == "Empty" or n == "NotEmpty": bad = c.args.len >= 1 and is_string_lit(g, x, c.args[0])
+  elif n == "NotZero" or n == "Zero":
+    if c.args.len < 1: return
+    let a = c.args[0]
+    bad = int_lit(g, x, a) != nil or is_string_lit(g, x, a) or is_nil(g, x, a) or is_untyped_bool(g, x, a)
+  if bad: report(g, &x, c.call, "useless-assert", "meaningless assertion", [])
+
+# ---- formatter
+
+# The declared parameters of the called function: names and types.
+fn param_names(var g: tc.Prog, fs: Fs, fo: Int) -> [Str]:
+  var out: [Str] = []
+  let opi = g.opkg[fo]
+  let d = g.odecl[fo]
+  if opi < 0 or d < 0: return out
+  var ft = -1
+  if g.pk[opi].t.k[d] == ast.N_FUNCDECL: ft = g.pk[opi].t.c[d]
+  elif g.pk[opi].t.k[d] == ast.N_FIELD: ft = g.pk[opi].t.b[d]
+  if ft <= 0 or g.pk[opi].t.k[ft] != ast.N_FUNCTYPE: return out
+  let l = g.pk[opi].t.b[ft]
+  if l <= 0: return out
+  for f in ast.items(g.pk[opi].t, l):
+    let nl = g.pk[opi].t.a[f]
+    if nl > 0 and ast.count(g.pk[opi].t, nl) > 0:
+      for nmn in ast.items(g.pk[opi].t, nl): out.push(g.pk[opi].t.names[g.pk[opi].t.s[nmn]] + "")
+    else: out.push("")
+  return out
+
+fn param_types(var g: tc.Prog, fs: Fs, fo: Int) -> [Int]:
+  let ft = tc.obj_type(&g, fs, fo)
+  if ft <= 0 or g.tk[ft] != tc.TY_FUNC: return []
+  return tc.tlist(g, g.ta[ft])
+
+fn msg_and_args_pos(var g: tc.Prog, fs: Fs, fo: Int) -> Int:
+  let names = param_names(&g, fs, fo)
+  let ts = param_types(&g, fs, fo)
+  if ts.len < 1 or names.len != ts.len: return -1
+  let last = ts.len - 1
+  if names[last] == "msgAndArgs" and g.tk[ts[last]] == tc.TY_SLICE: return last
+  return -1
+
+fn msg_pos(var g: tc.Prog, fs: Fs, fo: Int) -> Int:
+  let names = param_names(&g, fs, fo)
+  let ts = param_types(&g, fs, fo)
+  if names.len != ts.len: return -1
+  for i in 0..ts.len:
+    if ts[i] == tc.B_STRING and (names[i] == "msg" or names[i] == "format"): return i
+  return -1
+
+fn has_f_analogue(var g: tc.Prog, fs: Fs, var x: TL, c: CM) -> Bool:
+  let want = c.name + "f"
+  for path in [ASSERT, REQUIRE]:
+    if x.imps.get(path, false) or t2.pkg_path(g, x.pi) == path:
+      let opi = tc.load_pkg(&g, fs, path, false)
+      if opi >= 0 and tc.scope_get(&g, fs, opi, want) >= 0: return true
+  if not vet.is_method(g, c.fobj): return false
+  # (the receiver's named type's methods)
+  let rt0 = recv_named(&g, fs, c.fobj)
+  if rt0 < 0: return false
+  for m in tc.methods_of(&g, fs, rt0):
+    if g.oname[m] == want: return true
+  return false
+
+# the named type object of a method's receiver, -1 if none
+fn recv_named(var g: tc.Prog, fs: Fs, fo: Int) -> Int:
+  let opi = g.opkg[fo]
+  let d = g.odecl[fo]
+  if opi < 0 or d < 0 or g.pk[opi].t.k[d] != ast.N_FUNCDECL: return -1
+  let rl = g.pk[opi].t.a[d]
+  if rl <= 0 or ast.count(g.pk[opi].t, rl) != 1: return -1
+  var te = g.pk[opi].t.b[ast.item(g.pk[opi].t, rl, 0)]
+  if g.pk[opi].t.k[te] == ast.N_STAR: te = g.pk[opi].t.a[te]
+  if g.pk[opi].t.k[te] == ast.N_INDEX: te = g.pk[opi].t.a[te]
+  if g.pk[opi].t.k[te] != ast.N_IDENT: return -1
+  let tn = g.pk[opi].t.names[g.pk[opi].t.s[te]] + ""
+  return tc.scope_get(&g, fs, opi, tn)
+
+# strconv.Unquote of a literal's text: nil if it isn't one
+fn unquote(s: Str) -> Str?:
+  let n = s.len
+  if n < 2: return nil
+  let q = s[0]
+  if q != s[n - 1]: return nil
+  if q == '`':
+    for i in 1..n - 1:
+      if s[i] == '`': return nil
+    return tc.unquote(s)
+  if q != '"' and q != '\'': return nil
+  var i = 1
+  while i < n - 1:
+    let ch = s[i]
+    if ch == q or ch == '\n': return nil
+    if ch == '\\':
+      if i + 1 >= n - 1: return nil
+      let e = s[i + 1]
+      if e == 'x': i += 4
+      elif e == 'u': i += 6
+      elif e == 'U': i += 10
+      elif e >= '0' and e <= '7': i += 4
+      elif e in [byte('a'), byte('b'), byte('f'), byte('n'), byte('r'), byte('t'), byte('v'), byte('\\'), q]: i += 2
+      else: return nil
+      if i > n - 1: return nil
+    else: i += 1
+  let v = tc.unquote(s)
+  if q == '\'':
+    if v.codes().len != 1: return nil
+  return v
+
+fn formatter(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  if c.is_fmt: fmt_assertion(&g, fs, &x, c)
+  else: not_fmt_assertion(&g, fs, &x, c)
+
+fn not_fmt_assertion(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  if F(g, pi, c.call) == 1: return
+  let mp = msg_and_args_pos(&g, fs, c.fobj)
+  if mp <= 0 or mp >= c.raw.len: return
+  if not has_f_analogue(&g, fs, &x, c): return
+  let last = c.raw.len - 1
+  let single = mp == last
+  let ma = c.raw[mp]
+  if c.trimmed == "Fail" or c.trimmed == "FailNow":
+    let fm = unquote(node_str(g, x, c.args[0])) else return
+    if "%" in fm:
+      report(g, &x, c.call, "formatter", "failure message is not a format string, use msgAndArgs instead", [])
+      return
+  if single and K(g, pi, ma) == ast.N_CALL and is_pkg_fn_call(g, x, ma, "fmt", "Sprintf"):
+    let sa = cargs_of(g, pi, ma)
+    if x.fmt_require_f:
+      let p = c.name + "f"
+      let pf = p + "f" if c.is_fmt else p
+      let sel = B(g, pi, c.sel)
+      report(g, &x, c.call, "formatter", "remove unnecessary fmt.Sprintf and use " + c.xstr + "." + pf, [Fx("Remove `fmt.Sprintf`", [Ed(P(g, pi, ma), E(g, pi, ma), call_args_text(g, x, sa))]), Fx("Replace `" + c.name + "` with `" + pf + "`", [Ed(P(g, pi, sel), E(g, pi, sel), pf)])])
+    else: remove_fn(g, &x, c, "formatter", "fmt.Sprintf", ma, sa)
+    return
+  if has_string_type(&g, fs, x, ma):
+    let f = unquote(node_str(g, x, ma)) else "-"
+    if f == "":
+      var fx: [Fx] = []
+      if single: fx.push(Fx("Remove empty message", [remove_last_arg(g, x, c.args)]))
+      report(g, &x, c.call, "formatter", "empty message", fx)
+      return
+    if x.fmt_require_f: use_fn(g, &x, c, "formatter", c.name + "f", [])
+  else:
+    if single:
+      if x.fmt_require_str:
+        report(g, &x, c.call, "formatter", "do not use non-string value as first element (msg) of msgAndArgs", [Fx("Introduce \"%+v\" as the message", [Ed(P(g, pi, ma), E(g, pi, ma), "\"%+v\", " + node_str(g, x, ma))])])
+    else: report(g, &x, c.call, "formatter", "using msgAndArgs with non-string first element (msg) causes panic", [])
+
+fn remove_last_arg(g: tc.Prog, x: TL, xs: [Int]) -> Ed:
+  var keep: [Int] = []
+  for i in 0..xs.len - 1: keep.push(xs[i])
+  return Ed(P(g, x.pi, xs[0]), E(g, x.pi, xs[xs.len - 1]), call_args_text(g, x, keep))
+
+fn fmt_assertion(var g: tc.Prog, fs: Fs, var x: TL, c: CM):
+  let pi = x.pi
+  let fp = msg_pos(&g, fs, c.fobj)
+  if fp < 0: return
+  let last = c.raw.len - 1
+  if fp > last: return
+  let msg = c.raw[fp]
+  let no_args = fp == last
+  if fp == last and K(g, pi, msg) == ast.N_CALL and is_pkg_fn_call(g, x, msg, "fmt", "Sprintf"):
+    remove_fn(g, &x, c, "formatter", "fmt.Sprintf", msg, cargs_of(g, pi, msg))
+    return
+  let f = unquote(node_str(g, x, msg)) else return
+  if f == "":
+    var fx: [Fx] = []
+    if no_args:
+      let sel = B(g, pi, c.sel)
+      fx.push(Fx("Remove empty message and use `" + c.trimmed + "`", [Ed(P(g, pi, sel), E(g, pi, sel), c.trimmed), remove_last_arg(g, x, c.args)]))
+    report(g, &x, c.call, "formatter", "empty message", fx)
+    return
+  if x.fmt_check:
+    let m = check_printf(&g, fs, x, c.call, cm_str(c), f, fp)
+    if m != "": report(g, &x, c.call, "formatter", m, [])
+
+# ---- printf (testifylint's copy of vet's printf, without the argument type checks)
+
+fn count_s(n: Int, what: Str) -> Str:
+  if n == 1: return "1 " + what
+  return "{n} " + what + "s"
+
+type FS:
+  verb: Int
+  format: Str
+  flags: Str
+  argnums: [Int]
+  first: Int
+  argnum: Int
+  has_index: Bool
+  pending: Bool
+  nbytes: Int
+  err: Str
+
+fn check_printf(var g: tc.Prog, fs: Fs, x: TL, call: Int, name: Str, format: Str, fidx: Int) -> Str:
+  let cargs = cargs_of(g, x.pi, call)
+  let first = fidx + 1
+  if not ("%" in format):
+    if cargs.len > first: return name + " call has arguments but no formatting directives"
+    return ""
+  var argnum = first
+  var maxn = first
+  var any_index = false
+  var i = 0
+  while i < format.len:
+    if format[i] != '%':
+      i += 1
+      continue
+    var st = parse_verb(name, format[i..format.len], first, argnum, cargs.len)
+    if st.err != "": return st.err
+    if st.verb < 0: return ""
+    i += st.format.len
+    let m = ok_arg(&g, fs, x, call, cargs, name, &st)
+    if m != "": return m
+    if st.verb < 0: return ""
+    if st.has_index: any_index = true
+    if st.verb == 119: return name + " does not support error-wrapping directive %w"
+    if st.argnums.len > 0: argnum = st.argnums[st.argnums.len - 1] + 1
+    for a in st.argnums:
+      if a >= maxn: maxn = a + 1
+  if F(g, x.pi, call) == 1 and maxn >= cargs.len - 1: return ""
+  if any_index: return ""
+  if maxn != cargs.len:
+    return name + " call needs " + count_s(maxn - first, "arg") + " but has " + count_s(cargs.len - first, "arg")
+  return ""
+
+fn scan_num(var s: FS):
+  while s.nbytes < s.format.len:
+    let ch = s.format[s.nbytes]
+    if ch < '0' or ch > '9': return
+    s.nbytes += 1
+
+fn parse_index(var s: FS, name: Str, nargs: Int) -> Bool:
+  if s.nbytes == s.format.len or s.format[s.nbytes] != '[': return true
+  s.nbytes += 1
+  let start = s.nbytes
+  scan_num(&s)
+  var ok = true
+  if s.nbytes == s.format.len or s.nbytes == start or s.format[s.nbytes] != ']':
+    ok = false
+    let k = s.format[start..s.format.len].find("]")
+    if k < 0:
+      s.err = name + " format " + s.format + " is missing closing ]"
+      return false
+    s.nbytes = start + k
+  let txt = s.format[start..s.nbytes]
+  let v = atoi(txt)
+  var bad = not ok or v == nil
+  var arg = 0
+  if not bad:
+    arg = v else 0
+    if txt.startswith("+") or txt.startswith("-"): bad = arg <= 0
+    if arg <= 0 or arg > nargs - s.first or arg > 2147483647: bad = true
+  if bad:
+    s.err = name + " format has invalid argument index [" + txt + "]"
+    return false
+  s.nbytes += 1
+  s.argnum = arg + s.first - 1
+  s.has_index = true
+  s.pending = true
+  return true
+
+fn parse_num(var s: FS):
+  if s.nbytes < s.format.len and s.format[s.nbytes] == '*':
+    if s.pending: s.pending = false
+    s.nbytes += 1
+    s.argnums.push(s.argnum)
+    s.argnum += 1
+  else: scan_num(&s)
+
+fn parse_verb(name: Str, format: Str, first: Int, argnum: Int, nargs: Int) -> FS:
+  var s = FS(-1, format + "", "", [], first, argnum, false, false, 1, "")
+  while s.nbytes < s.format.len:
+    let ch = s.format[s.nbytes]
+    if ch == '#' or ch == '0' or ch == '+' or ch == '-' or ch == ' ':
+      s.flags += s.format[s.nbytes..s.nbytes + 1]
+      s.nbytes += 1
+    else: break
+  if not parse_index(&s, name, nargs): return s
+  parse_num(&s)
+  if s.nbytes < s.format.len and s.format[s.nbytes] == '.':
+    s.flags += "."
+    s.nbytes += 1
+    if not parse_index(&s, name, nargs): return s
+    parse_num(&s)
+  if not s.pending and not parse_index(&s, name, nargs): return s
+  if s.nbytes == s.format.len:
+    s.err = name + " format " + s.format + " is missing verb at end of string"
+    return s
+  let rest = s.format[s.nbytes..s.format.len]
+  let cs = rest.codes()
+  let v = cs[0]
+  s.verb = v
+  s.nbytes += chr(v).len
+  if v != 37: s.argnums.push(s.argnum)
+  s.format = s.format[0..s.nbytes]
+  return s
+
+fn verb_info(v: Int) -> [Str]:
+  # flags, then a type mask marker: "any", "err", "str" (argString), "" (other)
+  if v == 37: return ["", ""]
+  if v == 98: return [" -+.0#", ""]
+  if v == 99: return ["-", ""]
+  if v == 100: return [" -+.0", ""]
+  if v == 101 or v == 69 or v == 102 or v == 70 or v == 103 or v == 71: return [" -+.0#", ""]
+  if v == 111 or v == 79: return [" -+.0#", ""]
+  if v == 112: return ["-#", ""]
+  if v == 113: return [" -+.0#", "str"]
+  if v == 115: return [" -+.0", "str"]
+  if v == 116: return ["-", ""]
+  if v == 84: return ["-", "any"]
+  if v == 85: return ["-#", ""]
+  if v == 118: return [" -+.0#", "any"]
+  if v == 119: return [" -+.0#", "err"]
+  if v == 120 or v == 88: return [" -+.0#", "str"]
+  return []
+
+fn is_formatter_t(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_IFACE and g.tk[t] != tc.TY_TPARAM: return true
+  let r = tc.method_in_set(&g, fs, t, "Format")
+  if r.len == 0: return false
+  let m = r[0]
+  if g.ok[m] != tc.O_FUNC: return false
+  let ft = r[1]
+  if ft <= 0 or g.tk[ft] != tc.TY_FUNC: return false
+  let ps = tc.tlist(g, g.ta[ft])
+  let rs = tc.tlist(g, g.tb[ft])
+  return ps.len == 2 and rs.len == 0 and t2.is_named(&g, fs, ps[0], "fmt", "State") and ps[1] == tc.B_INT32
+
+fn ok_arg(var g: tc.Prog, fs: Fs, x: TL, call: Int, cargs: [Int], name: Str, var s: FS) -> Str:
+  let vi = verb_info(s.verb)
+  let found = vi.len > 0
+  var formatter = false
+  if (not found or vi[1] != "err") and s.argnum < cargs.len:
+    let at0 = rt(&g, fs, x.pi, cargs[s.argnum])
+    formatter = is_formatter_t(&g, fs, at0)
+  if not formatter:
+    if not found:
+      let v = s.verb
+      s.verb = -1
+      return name + " format " + s.format + " has unknown verb " + chr(v)
+    for i in 0..s.flags.len:
+      let fl = s.flags[i]
+      if fl == '0': continue
+      if not (s.flags[i..i + 1] in vi[0]):
+        s.verb = -1
+        return name + " format " + s.format + " has unrecognized flag " + s.flags[i..i + 1]
+  var trueargs = 1
+  if s.verb == 37: trueargs = 0
+  let nargs = s.argnums.len
+  for i in 0..nargs - trueargs:
+    let m = can_check(g, x, call, cargs, i, &s, name)
+    if m != "" or s.verb < 0: return m
+  if s.verb == 37 or formatter: return ""
+  let an = s.argnums[s.argnums.len - 1]
+  let m = can_check(g, x, call, cargs, s.argnums.len - 1, &s, name)
+  if m != "" or s.verb < 0:
+    s.verb = -1
+    return m
+  let arg = cargs[an]
+  let at = rt(&g, fs, x.pi, arg)
+  if at > 0 and g.tk[at] == tc.TY_FUNC and s.verb != 112 and s.verb != 84:
+    s.verb = -1
+    return name + " format " + s.format + " arg " + node_str(g, x, arg) + " is a func value, not called"
+  if vi[1] == "str" and s.verb != 84 and not ("#" in s.flags):
+    let rm = recursive_stringer(&g, fs, x, arg)
+    if rm != "":
+      s.verb = -1
+      return name + " format " + s.format + " with arg " + node_str(g, x, arg) + " causes recursive " + rm + " method call"
+  return ""
+
+fn can_check(g: tc.Prog, x: TL, call: Int, cargs: [Int], fa: Int, var s: FS, name: Str) -> Str:
+  let an = s.argnums[fa]
+  if an <= 0:
+    s.verb = -1
+    return ""
+  if an < cargs.len - 1: return ""
+  if F(g, x.pi, call) == 1:
+    s.verb = -1
+    return ""
+  if an < cargs.len: return ""
+  let arg = an - s.first + 1
+  s.verb = -1
+  return name + " format " + s.format + " reads arg #{arg}, but call has " + count_s(cargs.len - s.first, "arg")
+
+# recursiveStringer: e (or &e) is the receiver of the String or Error method whose body holds it
+fn recursive_stringer(var g: tc.Prog, fs: Fs, x: TL, e0: Int) -> Str:
+  let pi = x.pi
+  let t = rt(&g, fs, pi, e0)
+  if t <= 0 or is_formatter_t(&g, fs, t): return ""
+  var meth = -1
+  for mname in ["String", "Error"]:
+    let r = tc.method_in_set(&g, fs, t, mname)
+    if r.len == 0 or g.ok[r[0]] != tc.O_FUNC: continue
+    let m = r[0]
+    if g.opkg[m] != pi: continue
+    let d = g.odecl[m]
+    if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+    let ftn = g.pk[pi].t.c[d]
+    let p0 = g.pk[pi].t.pos[ftn]
+    let p1 = g.pk[pi].t.end[d]
+    if g.pk[pi].t.file[d] != g.pk[pi].t.file[e0] or P(g, pi, e0) < p0 or P(g, pi, e0) > p1: continue
+    meth = m
+    break
+  if meth < 0: return ""
+  let ft = tc.obj_type(&g, fs, meth)
+  if ft <= 0 or g.tk[ft] != tc.TY_FUNC: return ""
+  let ps = tc.tlist(g, g.ta[ft])
+  let rs = tc.tlist(g, g.tb[ft])
+  if ps.len != 0 or rs.len != 1 or rs[0] != tc.B_STRING: return ""
+  var e = e0
+  if K(g, pi, e) == ast.N_UNARY and F(g, pi, e) == T_AND: e = A(g, pi, e)
+  if K(g, pi, e) != ast.N_IDENT: return ""
+  let d = g.odecl[meth]
+  let rl = g.pk[pi].t.a[d]
+  if rl <= 0 or ast.count(g.pk[pi].t, rl) != 1: return ""
+  let rf = ast.item(g.pk[pi].t, rl, 0)
+  let rn = g.pk[pi].t.a[rf]
+  if rn <= 0 or ast.count(g.pk[pi].t, rn) != 1: return ""
+  let rid = ast.item(g.pk[pi].t, rn, 0)
+  let ro = obj(g, pi, rid)
+  if ro < 0 or obj(g, pi, e) != ro: return ""
+  return full_name(&g, fs, meth, rf)
+
+# types.Func.FullName of a method: "(T).M" or "(*T).M" qualified by the package path
+fn full_name(var g: tc.Prog, fs: Fs, m: Int, rf: Int) -> Str:
+  let pi = g.opkg[m]
+  var te = g.pk[pi].t.b[rf]
+  var star = false
+  if g.pk[pi].t.k[te] == ast.N_STAR:
+    star = true
+    te = g.pk[pi].t.a[te]
+  if g.pk[pi].t.k[te] == ast.N_INDEX: te = g.pk[pi].t.a[te]
+  let tn = t2.pkg_path(g, pi) + "." + g.pk[pi].t.names[g.pk[pi].t.s[te]]
+  if star: return "(*" + tn + ")." + g.oname[m]
+  return "(" + tn + ")." + g.oname[m]
+
+# ---- advanced checkers: the tree with parents (w.parent: go/ast's parents, no list nodes)
+
+fn kids(g: tc.Prog, pi: Int, n: Int) -> [Int]:
+  var st: [Int] = []
+  vet.push_kids(g.pk[pi].t, n, &st)
+  var out: [Int] = []
+  var i = st.len - 1
+  while i >= 0:
+    out.push(st[i])
+    i -= 1
+  return out
+
+fn roots_of(g: tc.Prog, pi: Int) -> [Int]:
+  var out: [Int] = []
+  for r in g.pk[pi].roots: out.push(r)
+  return out
+
+fn num_fields(g: tc.Prog, pi: Int, l: Int) -> Int:
+  if l <= 0: return 0
+  var n = 0
+  for f in ast.items(g.pk[pi].t, l):
+    let c = t2.count(g, pi, A(g, pi, f))
+    n += c if c > 0 else 1
+  return n
+
+fn has_testing_t_param(var g: tc.Prog, fs: Fs, var x: TL, ft: Int) -> Bool:
+  let l = B(g, x.pi, ft)
+  if l <= 0: return false
+  for f in ast.items(g.pk[x.pi].t, l):
+    if implements_testing_t(&g, fs, &x, B(g, x.pi, f)): return true
+  return false
+
+fn is_suite_method(var g: tc.Prog, fs: Fs, var x: TL, fd: Int) -> Bool:
+  let rl = A(g, x.pi, fd)
+  if rl <= 0 or t2.count(g, x.pi, rl) != 1: return false
+  let rf = ast.item(g.pk[x.pi].t, rl, 0)
+  return implements_suite(&g, fs, &x, B(g, x.pi, rf))
+
+fn is_testing_fn(var g: tc.Prog, fs: Fs, var x: TL, fd: Int) -> Bool:
+  return has_testing_t_param(&g, fs, &x, Cc(g, x.pi, fd)) or is_suite_method(&g, fs, &x, fd)
+
+fn is_subtest_run(var g: tc.Prog, fs: Fs, var x: TL, ce: Int) -> Bool:
+  let se = A(g, x.pi, ce)
+  if K(g, x.pi, se) != ast.N_SELECTOR: return false
+  if NM(g, x.pi, B(g, x.pi, se)) != "Run": return false
+  return implements_testing_t(&g, fs, &x, A(g, x.pi, se)) or implements_suite(&g, fs, &x, A(g, x.pi, se))
+
+fn blank_import(var g: tc.Prog, var x: TL):
+  let pi = x.pi
+  for r in g.pk[pi].roots:
+    for im in ast.items(g.pk[pi].t, B(g, pi, r)):
+      let nmn = A(g, pi, im)
+      if nmn <= 0 or NM(g, pi, nmn) != "_": continue
+      let lit = NM(g, pi, B(g, pi, im))
+      let path = unquote(lit) else continue
+      if path in ["github.com/stretchr/testify", ASSERT, "github.com/stretchr/testify/http", "github.com/stretchr/testify/mock", REQUIRE, SUITE]:
+        report(g, &x, im, "blank-import", "avoid blank import of " + path + " as it does nothing", [])
+
+# go-require
+
+fn obj_norm(g: tc.Prog, o: Int) -> Int:
+  if o >= 0 and g.oorig[o] >= 0: return g.oorig[o]
+  return o
+
+fn decl_get(g: tc.Prog, x: TL, decls: {Int: Int}, ce: Int) -> Int:
+  let pi = x.pi
+  let f = A(g, pi, ce)
+  var o = -1
+  if K(g, pi, f) == ast.N_SELECTOR: o = obj(g, pi, f)
+  elif K(g, pi, f) == ast.N_IDENT: o = obj(g, pi, f)
+  elif K(g, pi, f) == ast.N_INDEX and K(g, pi, A(g, pi, f)) == ast.N_IDENT: o = obj(g, pi, A(g, pi, f))
+  o = obj_norm(g, o)
+  if o < 0 or g.ok[o] != tc.O_FUNC: return -1
+  return decls.get(o, -1)
+
+# 0 no exit, 1 require, 2 assert's FailNow
+fn verdict(c: CM) -> Int:
+  if not c.is_assert: return 1
+  if c.trimmed == "FailNow": return 2
+  return 0
+
+type GR:
+  decls: {Int: Int}
+  done: {Int: Int}
+  st: [Bool]
+
+fn go_require(var g: tc.Prog, fs: Fs, var x: TL, w: vet.Walk):
+  let pi = x.pi
+  var gr = GR({}, {}, [])
+  for n in w.nodes:
+    if K(g, pi, n) != ast.N_FUNCDECL: continue
+    if is_testing_fn(&g, fs, &x, n):
+      let o = obj_norm(g, obj(g, pi, B(g, pi, n)))
+      if o >= 0 and g.ok[o] == tc.O_FUNC: gr.decls[o] = n
+  for r in roots_of(g, pi): gr_walk(&g, fs, &x, &gr, r)
+  if not x.ignore_http:
+    var stack: [Int] = []
+    for r in roots_of(g, pi): http_walk(&g, fs, &x, r, &stack)
+
+fn gr_kids(var g: tc.Prog, fs: Fs, var x: TL, var gr: GR, n: Int):
+  for k in kids(g, x.pi, n): gr_walk(&g, fs, &x, &gr, k)
+
+fn gr_walk(var g: tc.Prog, fs: Fs, var x: TL, var gr: GR, n: Int):
+  let pi = x.pi
+  let kk = K(g, pi, n)
+  if kk == ast.N_FUNCDECL:
+    if not is_testing_fn(&g, fs, &x, n): return
+    gr.st.push(true)
+    gr_kids(&g, fs, &x, &gr, n)
+    let _ = gr.st.pop()
+    return
+  if kk == ast.N_FUNCTYPE:
+    if not has_testing_t_param(&g, fs, &x, n): return
+    gr.st.push(true)
+    gr_kids(&g, fs, &x, &gr, n)
+    let _ = gr.st.pop()
+    return
+  if kk == ast.N_GO:
+    gr.st.push(false)
+    gr_kids(&g, fs, &x, &gr, n)
+    let _ = gr.st.pop()
+    return
+  if kk == ast.N_CALL:
+    if is_subtest_run(&g, fs, &x, n):
+      gr.st.push(true)
+      gr_kids(&g, fs, &x, &gr, n)
+      let _ = gr.st.pop()
+      return
+    if gr.st.len == 0 or gr.st[gr.st.len - 1]:
+      gr_kids(&g, fs, &x, &gr, n)
+      return
+    let cm = call_meta(&g, fs, &x, n)
+    if cm.call >= 0:
+      let v = verdict(cm)
+      if v == 1: report(g, &x, n, "go-require", "require must only be used in the goroutine running the test function", [])
+      elif v == 2: report(g, &x, n, "go-require", cm_str(cm) + " must only be used in the goroutine running the test function", [])
+      return
+    let fd = decl_get(g, x, gr.decls, n)
+    if fd >= 0:
+      if check_func(&g, fs, &x, &gr, fd, 0) != 0:
+        report(g, &x, n, "go-require", node_str(g, x, A(g, pi, n)) + " contains assertions that must only be used in the goroutine running the test function", [])
+    gr_kids(&g, fs, &x, &gr, n)
+    return
+  gr_kids(&g, fs, &x, &gr, n)
+
+fn check_func(var g: tc.Prog, fs: Fs, var x: TL, var gr: GR, fd: Int, depth: Int) -> Int:
+  if fd in gr.done: return gr.done[fd]
+  if depth > 50: return 0
+  var res = 0
+  cf_walk(&g, fs, &x, &gr, fd, fd, depth, &res)
+  return res
+
+fn cf_walk(var g: tc.Prog, fs: Fs, var x: TL, var gr: GR, fd: Int, n: Int, depth: Int, var res: Int):
+  if res != 0: return
+  let pi = x.pi
+  let kk = K(g, pi, n)
+  if kk == ast.N_GO: return
+  if kk == ast.N_CALL:
+    let cm = call_meta(&g, fs, &x, n)
+    if cm.call >= 0:
+      let v = verdict(cm)
+      if v != 0:
+        res = v
+        gr.done[fd] = v
+      return
+    let cfd = decl_get(g, x, gr.decls, n)
+    if cfd >= 0 and cfd != fd:
+      let v = check_func(&g, fs, &x, &gr, cfd, depth + 1)
+      if v != 0:
+        res = v
+        return
+  for k in kids(g, pi, n):
+    cf_walk(&g, fs, &x, &gr, fd, k, depth, &res)
+    if res != 0: return
+
+fn mimic_http(var g: tc.Prog, fs: Fs, var x: TL, ft: Int) -> Bool:
+  let pi = x.pi
+  if not (x.imps.get("net/http", false) or t2.pkg_path(g, pi) == "net/http"): return false
+  let hf = named(&g, fs, "net/http", "HandlerFunc")
+  if hf <= 0: return false
+  let u = tc.under(&g, fs, hf)
+  if u <= 0 or g.tk[u] != tc.TY_FUNC: return false
+  let ps = tc.tlist(g, g.ta[u])
+  let l = B(g, pi, ft)
+  let fl = t2.items(g, pi, l)
+  if fl.len != ps.len: return false
+  for i in 0..ps.len:
+    let rt0 = t2.ty(&g, fs, pi, B(g, pi, fl[i]))
+    if not gc_core.identical(&g, fs, ps[i], rt0): return false
+  return true
+
+type FID:
+  ft: Int      # the FuncType node (funcID's pos), -1 for none
+  cleanup: Bool
+  goroutine: Bool
+  http: Bool
+
+fn surrounding_func(var g: tc.Prog, fs: Fs, var x: TL, stack: [Int]) -> FID:
+  let pi = x.pi
+  var i = stack.len - 2
+  while i >= 0:
+    let n = stack[i]
+    let kk = K(g, pi, n)
+    if kk == ast.N_FUNCDECL:
+      var cl = false
+      if is_suite_method(&g, fs, &x, n):
+        let nmv = NM(g, pi, B(g, pi, n))
+        cl = nmv in ["TearDownSuite", "TearDownTest", "AfterTest", "HandleStats", "TearDownSubTest"]
+      let h = mimic_http(&g, fs, &x, Cc(g, pi, n))
+      return FID(Cc(g, pi, n), cl, false, h)
+    if kk == ast.N_FUNCLIT:
+      let ft = A(g, pi, n)
+      let h = mimic_http(&g, fs, &x, ft)
+      var cl = false
+      var gor = false
+      if i >= 2:
+        let pc = stack[i - 1]
+        if K(g, pi, pc) == ast.N_CALL:
+          let se = A(g, pi, pc)
+          if K(g, pi, se) == ast.N_SELECTOR:
+            cl = implements_testing_t(&g, fs, &x, A(g, pi, se)) and NM(g, pi, B(g, pi, se)) == "Cleanup"
+          if K(g, pi, stack[i - 2]) == ast.N_GO: gor = true
+      return FID(ft, cl, gor, h)
+    i -= 1
+  return FID(-1, false, false, false)
+
+fn http_walk(var g: tc.Prog, fs: Fs, var x: TL, n: Int, var stack: [Int]):
+  let pi = x.pi
+  stack.push(n)
+  var descend = true
+  if K(g, pi, n) == ast.N_CALL and stack.len >= 3:
+    let fid = surrounding_func(&g, fs, &x, stack)
+    if fid.ft >= 0 and fid.http:
+      let cm = call_meta(&g, fs, &x, n)
+      if cm.call >= 0:
+        let v = verdict(cm)
+        if v == 1: report(g, &x, n, "go-require", "do not use require in http handlers", [])
+        elif v == 2: report(g, &x, n, "go-require", "do not use " + cm_str(cm) + " in http handlers", [])
+        descend = false
+  if descend:
+    for k in kids(g, pi, n): http_walk(&g, fs, &x, k, &stack)
+  let _ = stack.pop()
+
+# require-error
+
+type RC:
+  call: Int
+  cm: CM
+  root_if: Int
+  parent_if: Int
+  block: Int
+  in_if: Bool
+  in_bool: Bool
+  in_seq: Bool
+
+type RF:
+  fid: FID
+  calls: [Int]   # indexes into the calls
+
+fn require_error(var g: tc.Prog, fs: Fs, var x: TL, w: vet.Walk):
+  let pi = x.pi
+  var calls: [RC] = []
+  var funcs: [RF] = []
+  var fidx: {Int: Int} = {}
+  var stack: [Int] = []
+  for r in roots_of(g, pi): re_walk(&g, fs, &x, r, &stack, &calls, &funcs, &fidx)
+  # calls by block, in order
+  var by_block: {Int: [Int]} = {}
+  for f in funcs:
+    for ci in f.calls:
+      let b = calls[ci].block
+      if b >= 0:
+        if not (b in by_block): by_block[b] = []
+        by_block[b].push(ci)
+  var bkeys: [Int] = []
+  for b in by_block: bkeys.push(b)
+  for b in bkeys:
+    var cs: [Int] = []
+    for q in by_block[b]: cs.push(q)
+    for i in 0..cs.len:
+      if calls[cs[i]].cm.call < 0: continue
+      let me = is_no_error(calls[cs[i]].cm.name)
+      var prev = false
+      if i > 0 and calls[cs[i - 1]].cm.call >= 0: prev = is_no_error(calls[cs[i - 1]].cm.name)
+      var next = false
+      if i < cs.len - 1 and calls[cs[i + 1]].cm.call >= 0: next = is_no_error(calls[cs[i + 1]].cm.name)
+      if me and (prev or next): calls[cs[i]].in_seq = true
+  for f in funcs:
+    if f.fid.cleanup or f.fid.goroutine or f.fid.http: continue
+    for i in 0..f.calls.len:
+      let c = calls[f.calls[i]]
+      if c.cm.call < 0 or not c.cm.is_assert: continue
+      if not (c.cm.trimmed in ["Error", "ErrorIs", "ErrorAs", "EqualError", "ErrorContains", "NoError", "NotErrorIs"]): continue
+      if skip_ctx(g, x, calls, f.calls[i], i, f.calls, by_block): continue
+      if x.has_fn_rx and not rx.matches(x.fn_rx, c.cm.name): continue
+      report(g, &x, c.call, "require-error", "for error assertions use require", [])
+
+fn is_no_error(n: Str) -> Bool:
+  return n == "NoError" or n == "NoErrorf"
+
+fn re_walk(var g: tc.Prog, fs: Fs, var x: TL, n: Int, var stack: [Int], var calls: [RC], var funcs: [RF], var fidx: {Int: Int}):
+  let pi = x.pi
+  stack.push(n)
+  var descend = true
+  if K(g, pi, n) == ast.N_CALL and stack.len >= 3:
+    let fid = surrounding_func(&g, fs, &x, stack)
+    if fid.ft >= 0:
+      let l = stack.len
+      let p1 = K(g, pi, stack[l - 2])
+      let p2 = K(g, pi, stack[l - 3])
+      let in_if = p1 == ast.N_IF or (p2 == ast.N_IF and p1 == ast.N_ASSIGN)
+      let in_bool = p1 == ast.N_BINARY
+      let cm = call_meta(&g, fs, &x, n)
+      let valid = cm.call >= 0
+      var root_if = -1
+      var parent_if = -1
+      var block = -1
+      var j = l - 2
+      while j >= 0:
+        let kk = K(g, pi, stack[j])
+        if kk == ast.N_IF and parent_if < 0:
+          parent_if = stack[j]
+          root_if = stack[j]
+          var q = j
+          while q > 0 and K(g, pi, stack[q - 1]) == ast.N_IF:
+            root_if = stack[q - 1]
+            q -= 1
+        if kk == ast.N_BLOCK and block < 0: block = stack[j]
+        j -= 1
+      calls.push(RC(n, cm, root_if, parent_if, block, in_if, in_bool, false))
+      let key = fid.ft
+      if not (key in fidx):
+        fidx[key] = funcs.len
+        funcs.push(RF(fid, []))
+      funcs[fidx[key]].calls.push(calls.len - 1)
+      descend = not valid
+  if descend:
+    for k in kids(g, pi, n): re_walk(&g, fs, &x, k, &stack, &calls, &funcs, &fidx)
+  let _ = stack.pop()
+
+fn contains_node(g: tc.Prog, pi: Int, root: Int, target: Int) -> Bool:
+  if root <= 0: return false
+  return P(g, pi, target) >= P(g, pi, root) and E(g, pi, target) <= E(g, pi, root) and g.pk[pi].t.file[root] == g.pk[pi].t.file[target]
+
+fn skip_ctx(g: tc.Prog, x: TL, calls: [RC], ci: Int, idx: Int, others: [Int], by_block: {Int: [Int]}) -> Bool:
+  let pi = x.pi
+  let c = calls[ci]
+  if c.in_if or c.in_bool or c.in_seq: return true
+  if c.root_if >= 0:
+    for o in others:
+      if calls[o].root_if == c.root_if and calls[o].in_if: return true
+  let bc = by_block[c.block]
+  let is_last = bc[bc.len - 1] == ci
+  var no_after = true
+  let stmts = t2.items(g, pi, A(g, pi, c.block))
+  let ends_ret = stmts.len > 0 and K(g, pi, stmts[stmts.len - 1]) == ast.N_RETURN
+  if not ends_ret:
+    for i in idx + 1..others.len:
+      let nx = calls[others[i]]
+      var in_else = false
+      if c.parent_if >= 0 and D(g, pi, c.parent_if) > 0:
+        in_else = contains_node(g, pi, D(g, pi, c.parent_if), nx.call)
+      if not in_else:
+        no_after = false
+        break
+  return is_last and no_after
+
+# suite-broken-parallel
+
+fn broken_parallel(var g: tc.Prog, fs: Fs, var x: TL, w: vet.Walk):
+  var stack: [Int] = []
+  for r in roots_of(g, x.pi): bp_walk(&g, fs, &x, r, &stack)
+
+fn bp_walk(var g: tc.Prog, fs: Fs, var x: TL, n: Int, var stack: [Int]):
+  let pi = x.pi
+  stack.push(n)
+  var descend = true
+  if K(g, pi, n) == ast.N_CALL:
+    let se = A(g, pi, n)
+    if K(g, pi, se) == ast.N_SELECTOR and NM(g, pi, B(g, pi, se)) == "Parallel" and implements_testing_t(&g, fs, &x, A(g, pi, se)):
+      var i = stack.len - 2
+      while i >= 0:
+        let fd = stack[i]
+        i -= 1
+        if K(g, pi, fd) != ast.N_FUNCDECL: continue
+        if not is_suite_method(&g, fs, &x, fd): continue
+        let src = x.srcs[g.pk[pi].t.file[n]]
+        var e = P(g, pi, n)
+        while e < src.len and src[e] != '\n': e += 1
+        if e < src.len: e += 1
+        report(g, &x, n, "suite-broken-parallel", "testify v1 does not support suite's parallel tests and subtests", [Fx("Remove `" + node_str(g, x, n) + "` call", [Ed(P(g, pi, n), e, "")])])
+        descend = false
+        break
+  if descend:
+    for k in kids(g, pi, n): bp_walk(&g, fs, &x, k, &stack)
+  let _ = stack.pop()
+
+fn method_signature(var g: tc.Prog, fs: Fs, var x: TL, w: vet.Walk):
+  let pi = x.pi
+  for fd in w.nodes:
+    if K(g, pi, fd) != ast.N_FUNCDECL: continue
+    if not is_suite_method(&g, fs, &x, fd): continue
+    let name = NM(g, pi, B(g, pi, fd))
+    let rf = ast.item(g.pk[pi].t, A(g, pi, fd), 0)
+    if name.startswith("Test"):
+      let ft = Cc(g, pi, fd)
+      if num_fields(g, pi, B(g, pi, ft)) > 0 or num_fields(g, pi, Cc(g, pi, ft)) > 0:
+        report(g, &x, fd, "suite-method-signature", "test method should not have any arguments or returning values", [])
+        continue
+    var iface = ""
+    if name == "SetupSuite": iface = "SetupAllSuite"
+    elif name == "SetupTest": iface = "SetupTestSuite"
+    elif name == "TearDownSuite": iface = "TearDownAllSuite"
+    elif name == "TearDownTest": iface = "TearDownTestSuite"
+    elif name == "BeforeTest" or name == "AfterTest" or name == "SetupSubTest" or name == "TearDownSubTest": iface = name + ""
+    elif name == "HandleStats": iface = "WithStats"
+    if iface == "": continue
+    if iface_of(&g, fs, &x, SUITE, iface) <= 0: continue
+    if not implements(&g, fs, &x, B(g, pi, rf), SUITE, iface):
+      report(g, &x, fd, "suite-method-signature", "method conflicts with suite." + iface + " interface", [])
+
+fn subtest_run(var g: tc.Prog, fs: Fs, var x: TL, w: vet.Walk):
+  let pi = x.pi
+  for ce in w.nodes:
+    if K(g, pi, ce) != ast.N_CALL: continue
+    let se = A(g, pi, ce)
+    if K(g, pi, se) != ast.N_SELECTOR or NM(g, pi, B(g, pi, se)) != "Run": continue
+    let tcall = A(g, pi, se)
+    if K(g, pi, tcall) != ast.N_CALL: continue
+    let ts = A(g, pi, tcall)
+    if K(g, pi, ts) != ast.N_SELECTOR or NM(g, pi, B(g, pi, ts)) != "T": continue
+    if implements_suite(&g, fs, &x, A(g, pi, ts)) and implements_testing_t(&g, fs, &x, tcall):
+      report(g, &x, ce, "suite-subtest-run", "use " + node_str(g, x, A(g, pi, ts)) + ".Run to run subtest", [])
+
+fn suite_thelper(var g: tc.Prog, fs: Fs, var x: TL, w: vet.Walk):
+  let pi = x.pi
+  for fd in w.nodes:
+    if K(g, pi, fd) != ast.N_FUNCDECL: continue
+    if not is_suite_method(&g, fs, &x, fd): continue
+    let name = NM(g, pi, B(g, pi, fd))
+    if name.startswith("Test") or name in ["T", "SetT", "SetS", "SetupSuite", "SetupTest", "TearDownSuite", "TearDownTest", "BeforeTest", "AfterTest", "HandleStats", "SetupSubTest", "TearDownSubTest"]: continue
+    let body = D(g, pi, fd)
+    if body <= 0: continue
+    let stmts = t2.items(g, pi, A(g, pi, body))
+    var has = false
+    for s in stmts:
+      if K(g, pi, s) == ast.N_EXPRSTMT and K(g, pi, A(g, pi, s)) == ast.N_CALL:
+        let cm = call_meta(&g, fs, &x, A(g, pi, s))
+        if cm.call >= 0:
+          has = true
+          break
+    if not has: continue
+    let rf = ast.item(g.pk[pi].t, A(g, pi, fd), 0)
+    if t2.count(g, pi, A(g, pi, rf)) != 1: continue
+    let rname = NM(g, pi, ast.item(g.pk[pi].t, A(g, pi, rf), 0))
+    let helper = rname + ".T().Helper()"
+    let first = stmts[0]
+    var fstr = ""
+    if K(g, pi, first) == ast.N_EXPRSTMT: fstr = node_str(g, x, A(g, pi, first))
+    if fstr == helper: continue
+    report(g, &x, fd, "suite-thelper", "suite helper method must start with " + helper, [Fx("Insert `" + helper + "`", [Ed(P(g, pi, first), P(g, pi, first), helper + "\n\n")])])

@@ -1,0 +1,1011 @@
+# Where goimports finds packages (golang.org/x/tools v0.50.0, internal/imports): the go command's
+# environment (ProcessEnv: `go env`, `go list -m`), the module resolver (ModuleResolver: the main
+# modules, the dependencies, vendoring; findPackage, canonicalize, the scan of GOROOT, the main
+# modules, the dependencies and the whole module cache with gopathwalk's rules) and the GOPATH one,
+# package names (packageDirToName), exports (loadExportsFromFiles, with go/build's MatchFile), and
+# ResolveReferences (the candidates whose path matches a missing name, nearest first, the first
+# having every symbol). golangci-lint makes a new environment for every file; the scan and the
+# answers don't change from file to file, so one IEnv keeps them for the run.
+#
+# Also what fix.go reads from a file (references, imports, globals) and the sibling files, which
+# parseOtherFiles reads anew for each file (kept here by path and text).
+
+import fparse
+import printer
+import doccmt
+import load
+import scan
+import stdsyms
+from fparse import FT, GENDECL, IDENT, SELECTOR, VALUESPEC, TYPESPEC, FUNCDECL, llen, at
+from scan import K_IMPORT, K_CONST, K_VAR, K_TYPE, K_PACKAGE, T_IDENT, T_SEMI, T_EOF
+
+const R_GOROOT = 1
+const R_GOPATH = 2
+const R_MAIN = 3
+const R_MODCACHE = 4
+const R_OTHER = 5
+
+type Imp:
+  name: Str
+  path: Str
+
+# a sibling file as parseOtherFiles parses it (without object resolution)
+type Other:
+  pkg: Str
+  globals: [Str]
+  imps: [Imp]
+  refs: {Str: {Str: Bool}}
+
+type Res:
+  name: Str
+  path: Str
+
+type IEnv:
+  cwd: Str
+  inited: Bool = false
+  env_err: Str = ""
+  goroot: Str = ""
+  gopath: Str = ""
+  gomodcache: Str = ""
+  gomod: Str = ""
+  gowork: Str = ""
+  goflags: Str = ""
+  tags: [Str] = []            # go/build's default context, for MatchFile
+  rdone: Bool = false
+  rerr: Str = ""
+  gopath_mode: Bool = false
+  vendor_on: Bool = false
+  mpath: [Str] = []           # the modules (go list -m): path, dir, main, indirect, replaced
+  mdir: [Str] = []
+  mmain: [Bool] = []
+  mind: [Bool] = []
+  mrep: [Bool] = []
+  dummy: Int = -1             # the vendor folder's pseudo-module
+  by_path: [Int] = []
+  by_dir: [Int] = []
+  roots: [Str] = []
+  rtypes: [Int] = []
+  scanned: Bool = false
+  dids: {Str: Int} = {}       # the scan's folders: dir -> id
+  ddir: [Str] = []
+  drt: [Int] = []
+  dip: [Str] = []             # nonCanonicalImportPath
+  dmdir: [Str] = []
+  dmname: [Str] = []
+  cdone: Bool = false         # canonicalize's answers for the scan's folders
+  cok: [Bool] = []
+  cip: [Str] = []
+  cdir: [Str] = []
+  names: {Str: Str} = {}      # packageDirToName: dir -> name ("" for an error)
+  exports: {Str: [Str]} = {}  # loadExportsFromFiles: dir (+ " t" with tests) -> names
+  ebad: {Str: Bool} = {}      # (the folders whose loadExportsFromFiles failed)
+  epkg: {Str: Str} = {}
+  modnames: {Str: Str} = {}
+  osrc: {Str: Str} = {}       # sibling files: path -> text, info
+  oinfo: {Str: Other} = {}
+  oerr: {Str: Bool} = {}
+  std_list: [Str] = []
+  std_tab: {Str: [Str]} = {}
+
+fn new_env(cwd: Str) -> IEnv:
+  return IEnv(cwd + "")
+
+# ---- paths
+
+fn clean(p: Str) -> Str:
+  let abs0 = p.startswith("/")
+  var parts: [Str] = []
+  for s in p.split("/"):
+    if s.len == 0 or s == ".": continue
+    if s == "..":
+      if parts.len > 0 and parts[parts.len - 1] != "..":
+        parts.pop()
+        continue
+      if abs0: continue
+    parts.push(s + "")
+  let j = "/".join(parts)
+  if abs0: return "/" + j
+  if j.len == 0: return "."
+  return j
+
+fn join(a: Str, b: Str) -> Str:
+  if a.len == 0: return clean(b)
+  if b.len == 0: return clean(a)
+  return clean(a + "/" + b)
+
+fn abs_of(e: IEnv, p: Str) -> Str:
+  if p.startswith("/"): return clean(p)
+  return clean(e.cwd + "/" + p)
+
+fn dir_of(p: Str) -> Str:
+  var j = p.len - 1
+  while j >= 0 and p[j] != '/': j -= 1
+  if j < 0: return "."
+  if j == 0: return "/"
+  return clean(p[0..j])
+
+fn base_of(p: Str) -> Str:
+  if p.len == 0: return "."
+  var q = p + ""
+  while q.len > 1 and q[q.len - 1] == '/': q = q[0..q.len - 1]
+  var j = q.len - 1
+  while j >= 0 and q[j] != '/': j -= 1
+  return q[j + 1..q.len]
+
+fn elems(p: Str) -> [Str]:
+  var out: [Str] = []
+  for s in p.split("/"):
+    if s.len > 0: out.push(s + "")
+  return out
+
+# filepath.Rel of two clean absolute paths
+fn rel(base: Str, targ: Str) -> Str:
+  let b = elems(base)
+  let t = elems(targ)
+  var c = 0
+  while c < b.len and c < t.len and b[c] == t[c]: c += 1
+  var parts: [Str] = []
+  for i in c..b.len: parts.push("..")
+  for i in c..t.len: parts.push(t[i] + "")
+  if parts.len == 0: return "."
+  return "/".join(parts)
+
+fn distance(base: Str, targ: Str) -> Int:
+  let p = rel(base, targ)
+  if p == ".": return 0
+  var n = 1
+  for i in 0..p.len:
+    if p[i] == '/': n += 1
+  return n
+
+# CanUse: internal and vendor folders only from below their parent
+fn can_use(e: IEnv, filename: Str, dir: Str) -> Bool:
+  if dir.find("vendor") < 0 and dir.find("internal") < 0: return true
+  if dir.find("/vendor/") < 0 and dir.find("/internal/") < 0 and not dir.endswith("/internal"): return true
+  var r = rel(abs_of(e, filename), abs_of(e, dir))
+  let i = r.rfind("../")
+  if i >= 0: r = r[i + 3..r.len]
+  return r.find("/vendor/") < 0 and r.find("/internal/") < 0 and not r.endswith("/internal")
+
+fn lower(b: Byte) -> Byte:
+  if b >= 'A' and b <= 'Z': return b + 32
+  return b
+
+fn match_seg(ident: Str, path: Str, start: Int, end: Int) -> Bool:
+  var ii = ident.len - 1
+  var pi = end - 1
+  while pi >= start and ii >= 0:
+    let pb = path[pi]
+    if pb == '-' or pb == '.':
+      pi -= 1
+      continue
+    if lower(pb) != lower(ident[ii]): return false
+    ii -= 1
+    pi -= 1
+  return ii < 0 and pi < start
+
+# matchesPath
+fn matches_path(ident: Str, path: Str) -> Bool:
+  var seg_end = path.len
+  var sub_end = path.len
+  var nslash = 0
+  var i = path.len - 1
+  while i >= 0:
+    let b = path[i]
+    if b == '/' or b == '\\':
+      if match_seg(ident, path, i + 1, seg_end) or match_seg(ident, path, i + 1, sub_end): return true
+      nslash += 1
+      if nslash == 2: return false
+      seg_end = i
+      sub_end = i
+    elif b == '-' or b == '.':
+      if match_seg(ident, path, i + 1, sub_end): return true
+      sub_end = i
+    i -= 1
+  return match_seg(ident, path, 0, seg_end) or match_seg(ident, path, 0, sub_end)
+
+fn vendorless(p: Str) -> Str:
+  let i = p.rfind("/vendor/")
+  if i >= 0: return p[i + 8..p.len]
+  if p.startswith("vendor/"): return p[7..p.len]
+  return p + ""
+
+# ---- what fix.go reads from a file
+
+fn is_exported(s: Str) -> Bool:
+  if s.len == 0: return false
+  var size = 0
+  return doccmt.is_upper(doccmt.rune_at(s, 0, &size))
+
+# collectReferences: X.Sel with X an identifier the parser didn't resolve (res empty: a file parsed
+# without object resolution) and Sel exported
+fn collect_refs(t: FT, res: [Bool]) -> {Str: {Str: Bool}}:
+  var refs: {Str: {Str: Bool}} = {}
+  var stack: [Int] = [t.root]
+  while stack.len > 0:
+    let n = stack.pop()
+    if t.k[n] == SELECTOR:
+      let x = t.a[n]
+      let sel = t.s[t.b[n]]
+      if t.k[x] == IDENT and not (res.len > 0 and res[x]) and is_exported(sel):
+        let left = t.s[x] + ""
+        if not (left in refs): refs[left] = {}
+        refs[left][sel + ""] = true
+    var ks: [Int] = []
+    printer.children(t, n, &ks)
+    for x in ks: stack.push(x)
+  return refs
+
+fn file_imports(t: FT) -> [Int]:
+  var out: [Int] = []
+  for d in t.ls[t.c[t.root]]:
+    if t.k[d] != GENDECL or t.tok[d] != K_IMPORT: continue
+    for i in 0..llen(t, t.b[d]): out.push(at(t, t.b[d], i))
+  return out
+
+fn trim_quotes(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and s[a] == '"': a += 1
+  while b > a and s[b - 1] == '"': b -= 1
+  return s[a..b]
+
+# collectImports: every import but "C", _ and . ones
+fn collect_imports(t: FT) -> [Imp]:
+  var out: [Imp] = []
+  for s in file_imports(t):
+    var name = ""
+    if t.b[s] >= 0: name = t.s[t.b[s]] + ""
+    let lit = t.s[t.c[s]]
+    if lit == "\"C\"" or name == "_" or name == ".": continue
+    out.push(Imp(name, trim_quotes(lit)))
+  return out
+
+# addGlobals: the first name of each value spec
+fn globals_of(t: FT) -> [Str]:
+  var out: [Str] = []
+  for d in t.ls[t.c[t.root]]:
+    if t.k[d] != GENDECL: continue
+    for i in 0..llen(t, t.b[d]):
+      let sp = at(t, t.b[d], i)
+      if t.k[sp] == VALUESPEC: out.push(t.s[at(t, t.b[sp], 0)] + "")
+  return out
+
+# parseOtherFiles: the folder's other .go files (tests only for a test), those that parse
+fn other_files(var e: IEnv, fs: Fs, src_dir: Str, filename: Str) -> [Other]:
+  let tests = filename.endswith("_test.go")
+  let fbase = base_of(filename)
+  var out: [Other] = []
+  let names = fs.list(src_dir) else return out
+  for nm0 in names:
+    var nm = nm0 + ""
+    var is_dir = false
+    if nm.endswith("/"):
+      nm = nm[0..nm.len - 1]
+      is_dir = true
+    if nm == fbase or not nm.endswith(".go"): continue
+    if not tests and nm.endswith("_test.go"): continue
+    if is_dir: continue
+    let path = join(src_dir, nm)
+    let src = fs.read(path) else continue
+    if path in e.osrc and e.osrc[path] == src:
+      if path in e.oerr: continue
+      out.push(copy_other(e.oinfo[path]))
+      continue
+    e.osrc[path] = src + ""
+    var err = ""
+    let t = fparse.parse(src, &err)
+    if err.len > 0:
+      e.oerr[path] = true
+      continue
+    if path in e.oerr: e.oerr.remove(path)
+    let o = Other(t.s[t.b[t.root]] + "", globals_of(t), collect_imports(t), collect_refs(t, []))
+    e.oinfo[path] = copy_other(o)
+    out.push(o)
+  return out
+
+fn copy_other(o: Other) -> Other:
+  var is: [Imp] = []
+  for i in o.imps: is.push(Imp(i.name + "", i.path + ""))
+  var refs: {Str: {Str: Bool}} = {}
+  for k, v in o.refs:
+    var m: {Str: Bool} = {}
+    for s, _ in v: m[s + ""] = true
+    refs[k + ""] = m
+  var gs: [Str] = []
+  for g in o.globals: gs.push(g + "")
+  return Other(o.pkg + "", gs, is, refs)
+
+# ---- the standard library (stdlib.PackageSymbols)
+
+fn std_load(var e: IEnv):
+  if e.std_list.len > 0: return
+  for line in stdsyms.table().split("\n"):
+    let parts = line.split(" ")
+    var names: [Str] = []
+    for i in 1..parts.len: names.push(parts[i] + "")
+    e.std_list.push(parts[0] + "")
+    e.std_tab[parts[0] + ""] = names
+
+fn std_has(var e: IEnv, path: Str) -> Bool:
+  std_load(&e)
+  return path in e.std_tab
+
+# ---- the go command
+
+# a go command's stdout, its stderr and its exit status
+fn go_cmd(os: Os, args: [Str], var errout: Str, var status: Int) -> Str:
+  var cmd = "exec 3>&1; err=$(go"
+  for a in args: cmd = cmd + " '" + a.replace("'", "'\\''") + "'"
+  cmd = cmd + " 2>&1 >&3 3>&-); s=$?; printf '\\nvgolint-err\\n%s\\nvgolint-status=%d\\n' \"$err\" \"$s\""
+  let text = os.output(["sh", "-c", cmd]) else ""
+  let k = text.rfind("\nvgolint-err\n")
+  status = 3
+  if k < 0:
+    errout = text + ""
+    return ""
+  let tail = text[k + 13..text.len]
+  let s = tail.rfind("vgolint-status=")
+  if s >= 0:
+    status = int(tail[s + 15..tail.len].strip()) else 3
+    errout = tail[0..s]
+    if errout.endswith("\n"): errout = errout[0..errout.len - 1]
+  return text[0..k]
+
+# ProcessEnv.init: `go env` for the variables goimports needs (and go/build's default context)
+fn init_env(var e: IEnv, os: Os):
+  if e.inited: return
+  e.inited = true
+  var errout = ""
+  var status = 0
+  let out = go_cmd(os, ["env", "GO111MODULE", "GOFLAGS", "GOMOD", "GOMODCACHE", "GOPATH", "GOROOT", "GOWORK", "GOOS", "GOARCH", "CGO_ENABLED"], &errout, &status)
+  if status != 0:
+    e.env_err = "err: exit status {status}: stderr: " + errout
+    return
+  let ls = out.split("\n")
+  if ls.len < 10: return
+  e.goflags = ls[1] + ""
+  e.gomod = ls[2] + ""
+  e.gomodcache = ls[3] + ""
+  e.gopath = ls[4] + ""
+  e.goroot = ls[5] + ""
+  e.gowork = ls[6] + ""
+  var goos = ls[7] + ""
+  var goarch = ls[8] + ""
+  if os.env("GOOS").len > 0: goos = os.env("GOOS")
+  if os.env("GOARCH").len > 0: goarch = os.env("GOARCH")
+  var cgo = "1"
+  if os.env("CGO_ENABLED") == "0": cgo = "0"
+  e.tags = ["@goos=" + goos, "@goarch=" + goarch, "@cgo=" + cgo, "@gover=27"]
+
+fn add_mod(var e: IEnv, path: Str, dir: Str, main: Bool, ind: Bool, rep: Bool) -> Int:
+  e.mpath.push(path + "")
+  e.mdir.push(dir + "")
+  e.mmain.push(main)
+  e.mind.push(ind)
+  e.mrep.push(rep)
+  return e.mpath.len - 1
+
+fn slashes(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == '/': n += 1
+  return n
+
+# newModuleResolver (or the GOPATH one)
+fn init_resolver(var e: IEnv, fs: Fs, os: Os):
+  if e.rdone: return
+  e.rdone = true
+  init_env(&e, os)
+  if e.env_err.len > 0:
+    e.rerr = e.env_err + ""
+    return
+  if e.gomod == "" and (e.gowork == "" or e.gowork == "off"):
+    e.gopath_mode = true
+    e.roots.push(join(e.goroot, "src"))
+    e.rtypes.push(R_GOROOT)
+    for p in e.gopath.split(":"):
+      e.roots.push(join(p, "src"))
+      e.rtypes.push(R_GOPATH)
+    return
+  var mains: [Int] = []
+  var vendor_main = -1
+  if e.gowork.len == 0:
+    # VendorEnabled
+    var errout = ""
+    var status = 0
+    let out = go_cmd(os, ["list", "-m", "-f", "{{{{.Path}}}}\n{{{{.Dir}}}}\n{{{{.GoMod}}}}\n{{{{.GoVersion}}}}\n{{{{range context.ReleaseTags}}}}{{{{if eq . \"go1.14\"}}}}{{{{.}}}}{{{{end}}}}{{{{end}}}}\n"], &errout, &status)
+    if status != 0:
+      e.rerr = "err: exit status {status}: stderr: " + errout
+      return
+    let ls = out.split("\n")
+    if ls.len < 5:
+      e.rerr = "unexpected stdout"
+      return
+    var flag = ""
+    let gf = e.goflags
+    var k = 0
+    while k + 4 < gf.len:
+      if gf[k..k + 4] == "-mod" and (gf[k + 4] == ' ' or gf[k + 4] == '='):
+        var j = k + 5
+        while j < gf.len and is_word(gf[j]): j += 1
+        if j > k + 5:
+          flag = gf[k + 5..j]
+          break
+      k += 1
+    var on = false
+    if flag == "vendor": on = true
+    elif flag == "" and ls[4] == "go1.14":
+      let vd = join(ls[1], "vendor")
+      if fs.exists(vd + "/.") and ls[3].len > 0 and ver_ge(ls[3], 14): on = true
+    if on:
+      vendor_main = add_mod(&e, ls[0], clean(ls[1]), true, false, false)
+  else:
+    let wv = join(dir_of(e.gowork), "vendor")
+    if fs.exists(wv + "/."):
+      # (workspace vendoring: the workspace's modules and its vendor folder)
+      var errout = ""
+      var status = 0
+      let out = go_cmd(os, ["list", "-m", "-f", "{{{{.Path}}}}\n{{{{.Dir}}}}\n{{{{.GoMod}}}}\n{{{{.GoVersion}}}}\n"], &errout, &status)
+      if status != 0:
+        e.rerr = "err: exit status {status}: stderr: " + errout
+        return
+      let ls = out.split("\n")
+      var i = 0
+      while i + 3 < ls.len:
+        mains.push(add_mod(&e, ls[i], clean(ls[i + 1]), true, false, false))
+        i += 4
+      e.vendor_on = true
+      let vdir = join(dir_of(e.gowork), "vendor")
+      e.dummy = add_mod(&e, "", vdir, false, false, false)
+  if vendor_main >= 0:
+    e.vendor_on = true
+    mains.push(vendor_main)
+    let vdir = join(e.mdir[vendor_main], "vendor")
+    e.dummy = add_mod(&e, "", vdir, false, false, false)
+  if not e.vendor_on:
+    var errout = ""
+    var status = 0
+    let out = go_cmd(os, ["list", "-m", "-e", "-f", "{{{{.Path}}}}\t{{{{.Dir}}}}\t{{{{.Main}}}}\t{{{{.Indirect}}}}\t{{{{if .Replace}}}}r{{{{end}}}}", "..."], &errout, &status)
+    if status != 0:
+      if errout.find("working directory is not part of a module") < 0 and errout.find("go.mod file not found") < 0:
+        e.rerr = "err: exit status {status}: stderr: " + errout
+        return
+    else:
+      for line in out.split("\n"):
+        let f = line.split("\t")
+        if f.len < 5 or f[1].len == 0: continue
+        let m = add_mod(&e, f[0], clean(f[1]), f[2] == "true", f[3] == "true", f[4] == "r")
+        if f[2] == "true": mains.push(m)
+  var bp: [Int] = []
+  var bd: [Int] = []
+  for i in 0..e.mpath.len:
+    bp.push(i)
+    bd.push(i)
+  # (sort.Slice by path depth, descending; ties keep go list's order as often as not)
+  bp.sort(by: fn(a, b) => slashes(e.mpath[a]) > slashes(e.mpath[b]))
+  bd.sort(by: fn(a, b) => slashes(e.mdir[a]) > slashes(e.mdir[b]))
+  var bp2: [Int] = []
+  for x in bp: bp2.push(x)
+  e.by_path = bp
+  e.by_dir = bd
+  if e.goroot.len > 0:
+    e.roots.push(join(e.goroot, "/src"))
+    e.rtypes.push(R_GOROOT)
+  for m in mains:
+    e.roots.push(e.mdir[m] + "")
+    e.rtypes.push(R_MAIN)
+  if e.vendor_on:
+    e.roots.push(e.mdir[e.dummy] + "")
+    e.rtypes.push(R_OTHER)
+  else:
+    for ph in 0..2:
+      for m in bp2:
+        if e.mmain[m] or e.mind[m] != (ph == 1): continue
+        e.roots.push(e.mdir[m] + "")
+        if e.mrep[m]: e.rtypes.push(R_OTHER)
+        else: e.rtypes.push(R_MODCACHE)
+    e.roots.push(e.gomodcache + "")
+    e.rtypes.push(R_MODCACHE)
+
+fn is_word(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+# semver.Compare("v"+v, "v1.MINOR") >= 0 for go versions
+fn ver_ge(v: Str, minor: Int) -> Bool:
+  let ps = v.split(".")
+  if ps.len < 2: return false
+  let major = int(ps[0]) else -1
+  if major != 1: return major > 1
+  var digits = ""
+  for i in 0..ps[1].len:
+    if ps[1][i] < '0' or ps[1][i] > '9': break
+    digits = digits + ps[1][i..i + 1]
+  let mi = int(digits) else -1
+  return mi >= minor
+
+# ---- go/build
+
+# go/build's Context.MatchFile with the default context
+fn match_file(e: IEnv, fs: Fs, dir: Str, name: Str) -> Bool:
+  if name.startswith("_") or name.startswith("."): return false
+  let dot = name.rfind(".")
+  if dot < 0: return false
+  let ext = name[dot..name.len]
+  if not (ext in [".go", ".c", ".cc", ".cxx", ".cpp", ".m", ".s", ".h", ".hh", ".hpp", ".hxx", ".f", ".F", ".for", ".f90", ".S", ".sx", ".swig", ".swigcxx", ".syso"]): return false
+  if ext == ".go":
+    if not load.good_name(name, e.tags): return false
+  else:
+    if not load.good_name(name[0..dot] + ".go", e.tags): return false
+    if ext == ".syso": return true
+  let src = fs.read(join(dir, name)) else return false
+  return load.good_constraints(src, e.tags)
+
+# the package clause's name (parser.PackageClauseOnly), or ok false
+fn clause_name(src: Str, var ok: Bool) -> Str:
+  ok = false
+  var sc = scan.scanner(src + "", {})
+  scan.next(&sc)
+  if sc.tok != K_PACKAGE or sc.bad.len > 0: return ""
+  scan.next(&sc)
+  if sc.tok != T_IDENT or sc.bad.len > 0: return ""
+  let name = src[sc.ts..sc.te]
+  scan.next(&sc)
+  if sc.bad.len > 0 or (sc.tok != T_SEMI and sc.tok != T_EOF): return ""
+  ok = true
+  return name + ""
+
+# packageDirToName (cached by folder)
+fn dir_name(var e: IEnv, fs: Fs, dir: Str, var ok: Bool) -> Str:
+  if dir in e.names:
+    let v = e.names[dir]
+    ok = v.len > 0
+    return v + ""
+  ok = false
+  var res = ""
+  let names = fs.list(dir) else []
+  for nm in names:
+    if nm.endswith("/") or not nm.endswith(".go") or nm.endswith("_test.go"): continue
+    let src = fs.read(join(dir, nm)) else continue
+    var cok = false
+    let pn = clause_name(src, &cok)
+    if not cok: continue
+    if pn == "documentation" or pn == "main": continue
+    res = pn
+    ok = true
+    break
+  e.names[dir + ""] = res + ""
+  if ok: return res
+  return ""
+
+# loadExportsFromFiles: the package's exported package-level names (ok false: none of its files builds)
+fn dir_exports(var e: IEnv, fs: Fs, dir: Str, tests: Bool, var ok: Bool) -> [Str]:
+  var key = dir + ""
+  if tests: key = key + " t"
+  if key in e.ebad:
+    ok = false
+    return []
+  if key in e.exports:
+    ok = true
+    var cp: [Str] = []
+    for x in e.exports[key]: cp.push(x + "")
+    return cp
+  ok = false
+  var out: [Str] = []
+  var seen: {Str: Bool} = {}
+  var files: [Str] = []
+  let names = fs.list(dir) else []
+  for nm in names:
+    if nm.endswith("/") or not nm.endswith(".go") or (not tests and nm.endswith("_test.go")): continue
+    if not match_file(e, fs, dir, nm): continue
+    files.push(nm + "")
+  if files.len == 0:
+    e.ebad[key] = true
+    return []
+  ok = true
+  for nm in files:
+    let src = fs.read(join(dir, nm)) else continue
+    var err = ""
+    let t = fparse.parse(src, &err)
+    if err.len > 0: continue
+    let pn = t.s[t.b[t.root]]
+    if pn == "documentation": continue
+    if tests and pn.endswith("_test"): continue
+    for d in t.ls[t.c[t.root]]:
+      if t.k[d] == GENDECL:
+        for i in 0..llen(t, t.b[d]):
+          let sp = at(t, t.b[d], i)
+          if t.k[sp] == VALUESPEC:
+            for j in 0..llen(t, t.b[sp]):
+              let nm2 = t.s[at(t, t.b[sp], j)]
+              if is_exported(nm2) and not (nm2 in seen):
+                seen[nm2 + ""] = true
+                out.push(nm2 + "")
+          elif t.k[sp] == TYPESPEC:
+            let nm2 = t.s[t.b[sp]]
+            if is_exported(nm2) and not (nm2 in seen):
+              seen[nm2 + ""] = true
+              out.push(nm2 + "")
+      elif t.k[d] == FUNCDECL and t.b[d] < 0:
+        let nm2 = t.s[t.c[d]]
+        if nm2 != "init" and is_exported(nm2) and not (nm2 in seen):
+          seen[nm2 + ""] = true
+          out.push(nm2 + "")
+  var cp: [Str] = []
+  for x in out: cp.push(x + "")
+  e.exports[key] = cp
+  return out
+
+# ---- the module resolver
+
+fn mod_name(var e: IEnv, fs: Fs, gomod: Str) -> Str:
+  if gomod in e.modnames: return e.modnames[gomod] + ""
+  let src = fs.read(gomod) else ""
+  let n = module_path(src)
+  e.modnames[gomod + ""] = n + ""
+  return n
+
+# modulePath: the go.mod file's module line
+fn module_path(src: Str) -> Str:
+  for line0 in src.split("\n"):
+    var line = line0 + ""
+    let c = line.find("//")
+    if c >= 0: line = line[0..c]
+    line = line.strip()
+    if not line.startswith("module"): continue
+    var rest = line[6..line.len]
+    let n = rest.len
+    rest = rest.strip()
+    if rest.len == n or rest.len == 0: continue
+    if rest[0] == '"' or rest[0] == '`':
+      var ok = false
+      let p = printer.go_unquote(rest, &ok)
+      if not ok: return ""
+      return p
+    return rest
+  return ""
+
+fn in_modcache(e: IEnv, dir: Str) -> Bool:
+  return e.gomodcache.len > 0 and dir.startswith(e.gomodcache)
+
+# modCacheRegexp `(.*)@([^/\\]*)(.*)`
+fn modcache_match(s: Str, var m1: Str, var m2: Str, var m3: Str) -> Bool:
+  let at0 = s.rfind("@")
+  if at0 < 0: return false
+  var j = at0 + 1
+  while j < s.len and s[j] != '/' and s[j] != '\\': j += 1
+  m1 = s[0..at0]
+  m2 = s[at0 + 1..j]
+  m3 = s[j..s.len]
+  return true
+
+# modInfo: the module folder and name of the go.mod above dir
+fn mod_info(var e: IEnv, fs: Fs, dir0: Str, var mname: Str) -> Str:
+  mname = ""
+  if in_modcache(e, dir0):
+    var m1 = ""
+    var m2 = ""
+    var m3 = ""
+    if modcache_match(dir0, &m1, &m2, &m3):
+      let idx = dir0.find(m1 + "@" + m2)
+      let md = join(dir0[0..idx], m1 + "@" + m2)
+      mname = mod_name(&e, fs, join(md, "go.mod"))
+      return md
+  var dir = dir0 + ""
+  while true:
+    if dir in e.dids:
+      let id = e.dids[dir]
+      mname = e.dmname[id] + ""
+      return e.dmdir[id] + ""
+    let f = join(dir, "go.mod")
+    if fs.exists(f) and not fs.exists(f + "/."):
+      mname = mod_name(&e, fs, f)
+      return dir
+    let d = dir_of(dir)
+    if d.len >= dir.len: return ""
+    dir = d
+  return ""
+
+fn nested(var e: IEnv, fs: Fs, dir: Str, m: Int) -> Bool:
+  if not dir.startswith(e.mdir[m]): return false
+  if in_modcache(e, dir): return false
+  if m == e.dummy: return false
+  var nm = ""
+  let md = mod_info(&e, fs, dir, &nm)
+  if md == "": return false
+  return md != e.mdir[m]
+
+fn dir_matches_any(e: IEnv, fs: Fs, dir: Str) -> Bool:
+  let names = fs.list(dir) else return false
+  for nm in names:
+    if nm.endswith("/"): continue
+    if match_file(e, fs, dir, nm): return true
+  return false
+
+# findPackage: (module, dir) of an import path; scanned: use the scan's folders as its cache does
+fn find_package(var e: IEnv, fs: Fs, ip: Str, scanned: Bool, var m_out: Int) -> Str:
+  m_out = -1
+  var order: [Int] = []
+  for x in e.by_path: order.push(x)
+  for m in order:
+    if not ip.startswith(e.mpath[m]): continue
+    let pkg_dir = join(e.mdir[m], ip[e.mpath[m].len..ip.len])
+    if nested(&e, fs, pkg_dir, m): continue
+    if scanned and pkg_dir in e.dids:
+      var ok = false
+      let _ = dir_name(&e, fs, pkg_dir, &ok)
+      if ok:
+        m_out = m
+        return pkg_dir
+    if not fs.exists(pkg_dir + "/."): continue
+    if dir_matches_any(e, fs, pkg_dir):
+      m_out = m
+      return pkg_dir
+  return ""
+
+# loadPackageNames (ok false: the resolver couldn't be made)
+fn load_package_names(var e: IEnv, fs: Fs, os: Os, src_dir: Str, paths: [Str], var ok: Bool) -> {Str: Str}:
+  var out: {Str: Str} = {}
+  init_resolver(&e, fs, os)
+  ok = e.rerr.len == 0
+  if not ok: return out
+  for p in paths:
+    if p in out: continue
+    var dir = ""
+    if e.gopath_mode:
+      if std_has(&e, p):
+        out[p + ""] = base_of(p)
+        continue
+      dir = gopath_find(&e, fs, p, src_dir)
+    else:
+      var m = -1
+      dir = find_package(&e, fs, p, false, &m)
+    if dir == "": continue
+    var nok = false
+    let n = dir_name(&e, fs, dir, &nok)
+    if nok: out[p + ""] = n
+  return out
+
+# build.Import(path, srcDir, FindOnly) in GOPATH mode: the vendor folders above srcDir inside a
+# GOPATH or GOROOT tree, then GOROOT, then each GOPATH
+fn gopath_find(var e: IEnv, fs: Fs, p: Str, src_dir: Str) -> Str:
+  var trees: [Str] = [join(e.goroot, "src")]
+  for gp in e.gopath.split(":"):
+    if gp.len > 0: trees.push(join(gp, "src"))
+  for tr in trees:
+    if src_dir == tr or src_dir.startswith(tr + "/"):
+      var d = src_dir + ""
+      while true:
+        let v = join(join(d, "vendor"), p)
+        if fs.exists(v + "/.") and has_go(fs, v): return v
+        if d == tr: break
+        d = dir_of(d)
+  for tr in trees:
+    let d = join(tr, p)
+    if fs.exists(d + "/."): return d
+  return ""
+
+fn has_go(fs: Fs, d: Str) -> Bool:
+  let names = fs.list(d) else return false
+  for nm in names:
+    if nm.endswith(".go") and not nm.endswith("/"): return true
+  return false
+
+# ---- the scan (gopathwalk)
+
+fn unescape_path(p: Str, var ok: Bool) -> Str:
+  ok = true
+  var out = ""
+  var i = 0
+  while i < p.len:
+    let c = p[i]
+    if c >= 'A' and c <= 'Z':
+      ok = false
+      return ""
+    if c == '!':
+      if i + 1 >= p.len or p[i + 1] < 'a' or p[i + 1] > 'z':
+        ok = false
+        return ""
+      out = out + chr(int(p[i + 1]) - 32)
+      i += 2
+      continue
+    out = out + p[i..i + 1]
+    i += 1
+  return out
+
+fn path_join(a: Str, b: Str) -> Str:
+  return clean(a + "/" + b)
+
+# scanDirForPackage (false: an error, kept nowhere)
+fn scan_dir(var e: IEnv, fs: Fs, root: Str, rt: Int, dir: Str) -> Bool:
+  var sub = ""
+  if dir.startswith(root + "/"): sub = dir[root.len + 1..dir.len]
+  var ip = sub + ""
+  if e.gopath_mode:
+    if dir in e.dids: return true
+    ip = vendorless(sub)
+    let id = e.ddir.len
+    e.dids[dir + ""] = id
+    e.ddir.push(dir + "")
+    e.drt.push(rt)
+    e.dip.push(ip)
+    e.dmdir.push("")
+    e.dmname.push("")
+    return true
+  if ip.startswith("vendor/"): return false
+  if rt == R_MAIN:
+    var mp = ""
+    for i in 0..e.mpath.len:
+      if e.mmain[i] and e.mdir[i] == root:
+        mp = e.mpath[i] + ""
+        break
+    ip = path_join(mp, sub)
+    if mp.len == 0: ip = clean(sub)
+  elif rt == R_MODCACHE:
+    var m1 = ""
+    var m2 = ""
+    var m3 = ""
+    if not modcache_match(sub, &m1, &m2, &m3): return false
+    var ok = false
+    let mp = unescape_path(m1, &ok)
+    if not ok: return false
+    ip = path_join(mp, m3)
+  var mname = ""
+  let md = mod_info(&e, fs, dir, &mname)
+  let id = e.ddir.len
+  e.dids[dir + ""] = id
+  e.ddir.push(dir + "")
+  e.drt.push(rt)
+  e.dip.push(ip)
+  e.dmdir.push(md)
+  e.dmname.push(mname)
+  return true
+
+fn ignored_dirs(fs: Fs, root: Str) -> [Str]:
+  var out: [Str] = []
+  let src = fs.read(join(root, ".goimportsignore")) else return out
+  for l in src.split("\n"):
+    let line = l.strip()
+    if line == "" or line.startswith("#"): continue
+    out.push(join(root, line))
+  return out
+
+fn walk_root(var e: IEnv, fs: Fs, root: Str, rt: Int):
+  if not fs.exists(root): return
+  var ign: [Str] = []
+  if rt == R_MODCACHE: ign.push(join(root, "cache"))
+  if e.gopath_mode and rt == R_GOPATH:
+    for x in ignored_dirs(fs, root): ign.push(x)
+    ign.push(join(root, "v"))
+    ign.push(join(root, "mod"))
+  let modules = not e.gopath_mode
+  var stack: [Str] = [root + ""]
+  while stack.len > 0:
+    let path = stack.pop()
+    let b = base_of(path)
+    if b == "" or b.startswith(".") or b.startswith("_") or b == "testdata": continue
+    if rt == R_GOROOT and modules and b == "vendor": continue
+    if not modules and b == "node_modules": continue
+    if path in ign: continue
+    if not e.gopath_mode and path in e.dids: continue
+    let names = fs.list(path) else continue
+    var added = false
+    var subs: [Str] = []
+    for nm in names:
+      if nm.endswith("/"):
+        subs.push(join(path, nm[0..nm.len - 1]))
+        continue
+      if not nm.endswith(".go") or added: continue
+      if path == root and (rt == R_GOROOT or rt == R_GOPATH): continue
+      added = true
+      let _ = scan_dir(&e, fs, root, rt, path)
+    var i = subs.len - 1
+    while i >= 0:
+      stack.push(subs[i])
+      i -= 1
+
+fn scan_all(var e: IEnv, fs: Fs):
+  if e.scanned: return
+  e.scanned = true
+  for i in 0..e.roots.len:
+    let r = e.roots[i] + ""
+    let rt = e.rtypes[i]
+    walk_root(&e, fs, r, rt)
+
+fn find_by_dir(var e: IEnv, fs: Fs, dir: Str) -> Int:
+  var order: [Int] = []
+  for x in e.by_dir: order.push(x)
+  for m in order:
+    if not dir.startswith(e.mdir[m]): continue
+    if nested(&e, fs, dir, m): continue
+    return m
+  return -1
+
+# canonicalize: the folder's import path and canonical folder (ok false: an invalid one)
+fn canonical(var e: IEnv, fs: Fs, id: Int, var dir: Str, var ok: Bool) -> Str:
+  ok = true
+  dir = e.ddir[id] + ""
+  if e.drt[id] == R_GOROOT or e.gopath_mode: return e.dip[id] + ""
+  var ip = e.dip[id] + ""
+  let ddir = e.ddir[id] + ""
+  let m = find_by_dir(&e, fs, ddir)
+  if m >= 0:
+    if e.mdir[m] == e.ddir[id]: ip = e.mpath[m] + ""
+    else: ip = path_join(e.mpath[m], e.ddir[id][e.mdir[m].len + 1..e.ddir[id].len])
+  elif not ip.startswith(e.dmname[id]):
+    ok = false
+    return ""
+  var mm = -1
+  let cd = find_package(&e, fs, ip, true, &mm)
+  if cd.len > 0: dir = cd
+  return ip
+
+type Cand:
+  path: Str
+  dir: Str
+  dist: Int
+
+fn cand_less(a: Cand, b: Cand) -> Bool:
+  if a.dist != b.dist: return a.dist < b.dist
+  if a.path.len != b.path.len: return a.path.len < b.path.len
+  return a.path < b.path
+
+# ResolveReferences: for each missing name, the nearest package of that name with every symbol
+fn resolve_references(var e: IEnv, fs: Fs, os: Os, filename: Str, pkg_name: Str, refs: {Str: {Str: Bool}}, var err: Str) -> [Res]:
+  var out: [Res] = []
+  init_resolver(&e, fs, os)
+  if e.rerr.len > 0:
+    err = e.rerr + ""
+    return out
+  scan_all(&e, fs)
+  if not e.cdone:
+    e.cdone = true
+    for id in 0..e.ddir.len:
+      var dir = ""
+      var ok = false
+      let ip = canonical(&e, fs, id, &dir, &ok)
+      e.cok.push(ok)
+      e.cip.push(ip)
+      e.cdir.push(dir)
+  let src_dir = dir_of(abs_of(e, filename))
+  var found: {Str: [Cand]} = {}
+  var ref_names: [Str] = []
+  for k, _ in refs: ref_names.push(k + "")
+  ref_names.sort()
+  for id in 0..e.ddir.len:
+    if not e.cok[id]: continue
+    let ip = e.cip[id] + ""
+    let dir = e.cdir[id] + ""
+    if not can_use(e, filename, dir): continue
+    var any = false
+    for r in ref_names:
+      if matches_path(r, ip):
+        any = true
+        break
+    if not any: continue
+    var nok = false
+    let ddir = e.ddir[id] + ""
+    let name = dir_name(&e, fs, ddir, &nok)
+    if not nok or not (name in refs): continue
+    if dir == src_dir and pkg_name == name: continue
+    if not (name in found): found[name + ""] = []
+    found[name].push(Cand(ip + "", dir + "", distance(src_dir, dir)))
+  let xtest = pkg_name.endswith("_test")
+  for r in ref_names:
+    if not (r in found): continue
+    var cs: [Cand] = []
+    for c in found[r]: cs.push(Cand(c.path + "", c.dir + "", c.dist))
+    cs.sort(by: fn(a, b) => cand_less(a, b))
+    for c in cs:
+      var eok = false
+      let ex = dir_exports(&e, fs, c.dir, xtest and c.dir == src_dir, &eok)
+      if not eok: continue
+      var all = true
+      for s, _ in refs[r]:
+        if not (s in ex):
+          all = false
+          break
+      if all:
+        out.push(Res(r + "", c.path + ""))
+        break
+  return out

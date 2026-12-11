@@ -1,0 +1,158 @@
+# wrapcheck (tomarrell/wrapcheck v2.12.0): errors returned unwrapped from other packages' functions
+# and interface methods.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import rx
+import t2
+
+type Conf:
+  sigs: [Str]
+  extra: [Str]
+  sig_rx: [rx.Rx]
+  iface_rx: [rx.Rx]
+  globs: [Str]
+  internal: Bool
+
+fn conf(c: cfg.Cfg) -> Conf:
+  var sigs = [".Errorf(", "errors.New(", "errors.Unwrap(", "errors.Join(", ".Wrap(", ".Wrapf(", ".WithMessage(", ".WithMessagef(", ".WithStack("]
+  let is = t2.sstrs(c, "wrapcheck", "ignore-sigs")
+  if is.len > 0: sigs = is
+  var srx: [rx.Rx] = []
+  for p in t2.sstrs(c, "wrapcheck", "ignore-sig-regexps"): srx.push(rx.compile(p))
+  var irx: [rx.Rx] = []
+  for p in t2.sstrs(c, "wrapcheck", "ignore-interface-regexps"): irx.push(rx.compile(p))
+  return Conf(sigs, t2.sstrs(c, "wrapcheck", "extra-ignore-sigs"), srx, irx, t2.sstrs(c, "wrapcheck", "ignore-package-globs"), t2.sbool(c, "wrapcheck", "report-internal-errors", false))
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let cf = conf(c)
+  var roots: [Int] = []
+  for r in g.pk[pi].roots: roots.push(r)
+  for r in roots:
+    let ns = vet.preorder(g.pk[pi].t, [r])
+    # (the file's assignments, for prevErrAssign, in source order)
+    var assigns: [Int] = []
+    for n in ns:
+      if g.pk[pi].t.k[n] == ast.N_ASSIGN: assigns.push(n)
+    for n in ns:
+      if g.pk[pi].t.k[n] == ast.N_RETURN: check_return(&g, fs, pi, p, cf, n, w, assigns, &out)
+
+fn is_error(g: tc.Prog, t: Int) -> Bool:
+  return t > 0 and t == g.error_t
+
+fn check_return(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, cf: Conf, ret: Int, w: vet.Walk, assigns: [Int], var out: [pkg.Issue]):
+  let results = t2.items(g, pi, g.pk[pi].t.a[ret])
+  if results.len < 1: return
+  for e in results:
+    if t2.k(g, pi, e) == ast.N_CALL:
+      # (a return inside a function literal: not reported)
+      var x = w.parent[ret]
+      while x > 0:
+        let xk = g.pk[pi].t.k[x]
+        if xk == ast.N_FUNCLIT: return
+        if xk == ast.N_FUNCDECL: break
+        x = w.parent[x]
+      let et = t2.ty(&g, fs, pi, e)
+      if is_error(g, et):
+        report(&g, fs, pi, cf, e, g.pk[pi].t.pos[e], &out)
+        return
+      if et <= 0 or g.tk[et] != tc.TY_TUPLE: return
+      for v in tc.tlist(g, et):
+        if v <= 0: return
+        if is_error(g, v):
+          report(&g, fs, pi, cf, e, g.pk[pi].t.pos[e], &out)
+          return
+    let et = t2.ty(&g, fs, pi, e)
+    if not is_error(g, et): continue
+    if t2.k(g, pi, e) != ast.N_IDENT: return
+    var call = -1
+    let sa = prev_assign(&g, fs, pi, p, e, assigns)
+    if sa > 0:
+      let r0 = t2.items(g, pi, g.pk[pi].t.b[sa])[0]
+      if t2.k(g, pi, r0) != ast.N_CALL: return
+      call = r0
+    else:
+      let o = pobj(p, e)
+      if o < 0: return
+      let decl = p.pdecl[o]
+      if decl <= 0 or g.pk[pi].t.k[decl] != ast.N_VALUESPEC: return
+      let vals = t2.items(g, pi, g.pk[pi].t.c[decl])
+      if vals.len < 1: return
+      if t2.k(g, pi, vals[0]) != ast.N_CALL: return
+      call = vals[0]
+    report(&g, fs, pi, cf, call, g.pk[pi].t.pos[e], &out)
+
+fn pobj(p: pkg.Pkg, n: Int) -> Int:
+  if n < 0 or n >= p.pobj.len: return -1
+  return p.pobj[n]
+
+# prevErrAssign: the last assignment before the identifier with an error-typed identifier on its left
+# declared by the same declaration
+fn prev_assign(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, id: Int, assigns: [Int]) -> Int:
+  let ro = pobj(p, id)
+  var found: [Int] = []
+  for a in assigns:
+    for l in t2.items(g, pi, g.pk[pi].t.a[a]):
+      let lt = t2.ty(&g, fs, pi, l)
+      if not is_error(g, lt): continue
+      if t2.k(g, pi, l) == ast.N_IDENT:
+        let lo = pobj(p, l)
+        if lo < 0 or ro < 0: break
+        if p.pdecl[lo] == p.pdecl[ro]: found.push(a)
+  var last = -1
+  for a in found:
+    if g.pk[pi].t.pos[a] > g.pk[pi].t.pos[id]: break
+    last = a
+  return last
+
+fn contains_any(subs: [Str], s: Str) -> Bool:
+  for x in subs:
+    if s.find(x) >= 0: return true
+  return false
+
+fn match_any(rs: [rx.Rx], s: Str) -> Bool:
+  for r in rs:
+    if rx.matches(r, s): return true
+  return false
+
+fn glob_any(gs: [Str], s: Str) -> Bool:
+  for p in gs:
+    if t2.glob(p, s): return true
+  return false
+
+fn ignored(cf: Conf, sig: Str) -> Bool:
+  return contains_any(cf.sigs, sig) or contains_any(cf.extra, sig) or match_any(cf.sig_rx, sig)
+
+fn report(var g: tc.Prog, fs: Fs, pi: Int, cf: Conf, call: Int, pos: Int, var out: [pkg.Issue]):
+  let fun = g.pk[pi].t.a[call]
+  if cf.internal and t2.k(g, pi, fun) == ast.N_IDENT:
+    let sig = t2.obj_string(&g, fs, t2.obj_of(g, pi, fun), 0)
+    if ignored(cf, sig): return
+    t2.issue(g, pi, &out, call, pos, "wrapcheck", "package-internal error should be wrapped: sig: " + sig)
+    return
+  if t2.k(g, pi, fun) != ast.N_SELECTOR: return
+  let o = t2.obj_of(g, pi, fun)
+  let xe = g.pk[pi].t.a[fun]
+  let xt = t2.ty(&g, fs, pi, xe)
+  let st = t2.ty(&g, fs, pi, fun)
+  let sig = t2.obj_string2(&g, fs, o, xt, st)
+  if ignored(cf, sig): return
+  let sel = t2.nm(g, pi, g.pk[pi].t.b[fun])
+  let opath = t2.pkg_path(g, g.opkg[o]) if o >= 0 else ""
+  if sel.len > 0 and sel[0] >= 'A' and sel[0] <= 'Z':
+    var iface = false
+    if xt > 0:
+      let u = t2.under(&g, fs, xt)
+      iface = u > 0 and g.tk[u] == tc.TY_IFACE
+    if iface:
+      let name = tc.type_str(&g, fs, xt, "#name")
+      if not match_any(cf.iface_rx, name) and not glob_any(cf.globs, opath):
+        t2.issue(g, pi, &out, call, pos, "wrapcheck", "error returned from interface method should be wrapped: sig: " + sig)
+        return
+  if not glob_any(cf.globs, opath) and t2.pkg_path(g, pi) != opath:
+    t2.issue(g, pi, &out, call, pos, "wrapcheck", "error returned from external package is unwrapped: sig: " + sig)
+    return
+  if cf.internal: t2.issue(g, pi, &out, call, pos, "wrapcheck", "package-internal error should be wrapped: sig: " + sig)

@@ -1,0 +1,966 @@
+# wsl_v5 (bombsimon/wsl v5.9.0): empty lines to add or remove around statements and blocks. Every
+# function body is walked statement by statement with a cursor; the issues are kept by the position
+# they're reported at (the first message wins, later fixes at that position are added unless they
+# overlap one it has).
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import vet_g6
+import gc_core
+import gofmt
+import t2
+from scan import T_NEQ, T_EQL, K_CONST
+
+const ABOVE = "missing whitespace above this line"
+const BELOW = "missing whitespace below this line"
+const REMOVE = "unnecessary whitespace"
+
+fn all_checks() -> [Str]:
+  return ["assign", "branch", "decl", "defer", "expr", "for", "go", "if", "inc-dec", "label", "range", "return", "select", "send", "switch", "type-switch", "after-block", "after-decl", "after-defer", "after-expr", "after-go", "append", "assign-exclusive", "assign-expr", "cuddle-group", "err", "leading-whitespace", "trailing-whitespace"]
+
+fn default_checks() -> [Str]:
+  return ["append", "assign", "branch", "decl", "defer", "err", "expr", "for", "go", "if", "inc-dec", "label", "leading-whitespace", "trailing-whitespace", "range", "return", "select", "send", "switch", "type-switch"]
+
+# NewCheckSet: the checks the settings turn on; err is set for a preset or check it doesn't know
+fn check_set(c: cfg.Cfg, var err: Str) -> {Str: Bool}:
+  var cs: {Str: Bool} = {}
+  let d = t2.sstr(c, "wsl_v5", "default", "default")
+  let dl = d.lower()
+  if dl == "" or dl == "default":
+    for x in default_checks(): cs[x] = true
+  elif dl == "all":
+    for x in all_checks(): cs[x] = true
+  elif dl != "none":
+    err = "invalid preset '" + d + "', must be `all`, `none` or `` (empty)"
+    return cs
+  let all = all_checks()
+  for s in t2.sstrs(c, "wsl_v5", "enable"):
+    let l = s.lower()
+    if not (l in all):
+      err = "invalid check '" + s + "'"
+      return cs
+    cs[l] = true
+  for s in t2.sstrs(c, "wsl_v5", "disable"):
+    let l = s.lower()
+    if not (l in all):
+      err = "invalid check '" + s + "'"
+      return cs
+    if l in cs: cs.remove(l)
+  return cs
+
+# The error golangci-lint stops with while building its linters ("" for none).
+fn fatal_err(c: cfg.Cfg) -> Str:
+  var err = ""
+  check_set(c, &err)
+  if err == "": return ""
+  return "wsl: invalid check: " + err
+
+type W:
+  ck: {Str: Bool}
+  afb: Bool
+  awb: Bool
+  bml: Int
+  cml: Int
+  cms: Int
+  errx: {Int: Int}     # an `if X != nil` / `if X == nil` (no init) whose X is an error -> X
+  fi: Int
+  src: Str
+  cgp: [Int]           # the file's comment groups: start, end, comments (indexes in p.comments)
+  cge: [Int]
+  cgl: [[Int]]
+  keys: {Int: Int}     # file and position -> issue
+  ifile: [Int]
+  ipos: [Int]
+  imsg: [Str]
+  fs: [[Int]]
+  fe: [[Int]]
+  ft: [[Str]]
+
+type Cur:
+  stmts: [Int]
+  idx: Int
+  ct: Str
+  rb: Int              # the line of the block's closing brace (0: unknown)
+
+type Blk:
+  lb: Int
+  rb: Int
+  items: [Int]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, wk: vet.Walk, var out: [pkg.Issue]):
+  var err = ""
+  let ck = check_set(c, &err)
+  if err != "": return
+  let errx = err_ifs(&g, fs, pi, wk)
+  var w = W(ck, t2.sbool(c, "wsl_v5", "allow-first-in-block", true), t2.sbool(c, "wsl_v5", "allow-whole-block", false), t2.sint(c, "wsl_v5", "branch-max-lines", 2), t2.sint(c, "wsl_v5", "case-max-lines", 0), t2.sint(c, "wsl_v5", "cuddle-max-statements", 1), errx, -1, "", [], [], [], {}, [], [], [], [], [], [])
+  walk_funcs(g, pi, p, &w, wk)
+  emit(w, &out)
+
+fn walk_funcs(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, wk: vet.Walk):
+  let t = g.pk[pi].t
+  for n in wk.nodes:
+    let k = t.k[n]
+    var body = -1
+    if k == ast.N_FUNCDECL: body = t.d[n]
+    elif k == ast.N_FUNCLIT: body = t.b[n]
+    if body <= 0: continue
+    set_file(p, &w, t.file[n])
+    var cur = Cur([], -1, "invalid", 0)
+    check_block(g, pi, p, &w, blk_of(t, body), &cur)
+
+fn set_file(p: pkg.Pkg, var w: W, fi: Int):
+  if w.fi == fi: return
+  w.fi = fi
+  w.src = p.srcs[fi]
+  w.cgp = []
+  w.cge = []
+  w.cgl = []
+  let cm = p.comments[fi]
+  for grp in vet_g6.comment_groups(p, fi):
+    w.cgp.push(cm[grp[0] * 3])
+    w.cge.push(cm[grp[grp.len - 1] * 3 + 1])
+    var cp: [Int] = []
+    for q in grp: cp.push(q)
+    w.cgl.push(cp)
+
+fn emit(w: W, var out: [pkg.Issue]):
+  for i in 0..w.ipos.len:
+    # (an empty []byte{} prints as "", as golangci-lint prints it without its cache)
+    var fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":["
+    for j in 0..w.fs[i].len:
+      if j > 0: fix += ","
+      fix += "{{\"Pos\":{w.fs[i][j]},\"End\":{w.fe[i][j]},\"NewText\":\"" + b64encode(w.ft[i][j]) + "\"}}"
+    fix += "]}}]"
+    out.push(pkg.Issue(w.ifile[i], w.ipos[i], "wsl_v5", w.imsg[i], out.len, -1, "", false, fix))
+
+# ---- the err checks' if statements (types are worked out before the walk)
+
+fn err_ifs(var g: tc.Prog, fs: Fs, pi: Int, wk: vet.Walk) -> {Int: Int}:
+  var out: {Int: Int} = {}
+  let et = g.error_t
+  for n in wk.nodes:
+    let x = err_cand(g, pi, n)
+    if x < 0: continue
+    let ty = t2.ty(&g, fs, pi, x)
+    if ty > 0 and gc_core.implements(&g, fs, ty, et): out[n] = x
+  return out
+
+fn err_cand(g: tc.Prog, pi: Int, n: Int) -> Int:
+  let t = g.pk[pi].t
+  if t.k[n] != ast.N_IF or t.a[n] > 0: return -1
+  let b = t.b[n]
+  if b <= 0 or t.k[b] != ast.N_BINARY or (t.f[b] != T_NEQ and t.f[b] != T_EQL): return -1
+  let x = t.a[b]
+  let y = t.b[b]
+  if t.k[x] != ast.N_IDENT or t.k[y] != ast.N_IDENT: return -1
+  if t.names[t.s[y]] != "nil": return -1
+  return x
+
+fn err_ident(g: tc.Prog, pi: Int, w: W, n: Int) -> Str:
+  if n <= 0: return ""
+  let x = w.errx.get(n, -1)
+  if x < 0: return ""
+  return g.pk[pi].t.names[g.pk[pi].t.s[x]]
+
+# ---- positions
+
+fn ln(p: pkg.Pkg, w: W, pos: Int) -> Int:
+  return pkg.line_of(p.lines[w.fi], pos)
+
+fn lstart(p: pkg.Pkg, w: W, line: Int) -> Int:
+  let ls = p.lines[w.fi]
+  if line - 1 >= ls.len: return w.src.len
+  return ls[line - 1]
+
+fn line_start_of(p: pkg.Pkg, w: W, pos: Int) -> Int:
+  return lstart(p, w, ln(p, w, pos))
+
+fn col(p: pkg.Pkg, w: W, pos: Int) -> Int:
+  return pos - line_start_of(p, w, pos) + 1
+
+fn npos(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.pos[n]
+
+# a node's End(): an explicit `;` ends after it, an implicit one where it is; a labeled statement
+# where its statement ends
+fn nend(g: tc.Prog, pi: Int, w: W, n: Int) -> Int:
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_LABELED: return nend(g, pi, w, t.b[n])
+  if k == ast.N_EMPTY:
+    if t.pos[n] < w.src.len and w.src[t.pos[n]] == ';': return t.pos[n] + 1
+    return t.pos[n]
+  return t.end[n]
+
+fn blk_of(t: ast.Ast, n: Int) -> Blk:
+  return Blk(t.pos[n], t.end[n] - 1, ast.items(t, t.a[n]))
+
+# a switch's or select's body (its list starts at the brace)
+fn body_blk(t: ast.Ast, n: Int, l: Int) -> Blk:
+  return Blk(t.pos[l], t.end[n] - 1, ast.items(t, l))
+
+fn kind(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return -1
+  return g.pk[pi].t.k[n]
+
+# a case clause's colon
+fn colon_of(g: tc.Prog, pi: Int, w: W, n: Int) -> Int:
+  let t = g.pk[pi].t
+  var i = t.pos[n] + 7
+  let l = t.a[n]
+  if t.k[n] == ast.N_CASE and l > 0 and t.b[l] > 0: i = t.end[ast.item(t, l, t.b[l] - 1)]
+  elif t.k[n] == ast.N_COMM and l > 0: i = t.end[l]
+  elif w.src[t.pos[n]] == 'c': i = t.pos[n] + 4
+  let s = w.src
+  while i < s.len:
+    let ch = s[i]
+    if ch == ':': return i
+    if ch == '/' and i + 1 < s.len and s[i + 1] == '/':
+      while i < s.len and s[i] != '\n': i += 1
+      continue
+    if ch == '/' and i + 1 < s.len and s[i + 1] == '*':
+      i += 2
+      while i + 1 < s.len and not (s[i] == '*' and s[i + 1] == '/'): i += 1
+      i += 2
+      continue
+    i += 1
+  return t.pos[n]
+
+# ---- the cursor
+
+fn prev_node(cur: Cur) -> Int:
+  if cur.idx <= 0: return -1
+  return cur.stmts[cur.idx - 1]
+
+fn next_node(cur: Cur) -> Int:
+  if cur.idx >= cur.stmts.len - 1: return -1
+  return cur.stmts[cur.idx + 1]
+
+fn cur_stmt(cur: Cur) -> Int:
+  return cur.stmts[cur.idx]
+
+fn unlabeled(g: tc.Prog, pi: Int, n: Int) -> Int:
+  var x = n
+  while kind(g, pi, x) == ast.N_LABELED: x = g.pk[pi].t.b[x]
+  return x
+
+fn is_adi(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  let k = kind(g, pi, n)
+  return k == ast.N_ASSIGN or k == ast.N_DECLSTMT or k == ast.N_INCDEC
+
+# how many statements are cuddled right above the cursor's
+fn num_above(g: tc.Prog, pi: Int, p: pkg.Pkg, w: W, cur: Cur) -> Int:
+  var n = 0
+  var i = cur.idx
+  var start = ln(p, w, npos(g, pi, cur.stmts[i]))
+  while i > 0:
+    i -= 1
+    if ln(p, w, nend(g, pi, w, cur.stmts[i])) != start - 1: break
+    start = ln(p, w, npos(g, pi, cur.stmts[i]))
+    n += 1
+  return n
+
+# ---- identifiers
+
+# the names of the identifiers in n, but for types, nil, true, false, iota, package names and _
+# (blocks skipped with skip)
+fn ids(g: tc.Prog, pi: Int, n: Int, skip: Bool) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  if n <= 0: return out
+  let t = g.pk[pi].t
+  let pk = g.pk[pi]
+  var st = [n]
+  while st.len > 0:
+    let x = st.pop()
+    let k = t.k[x]
+    if k == ast.N_BLOCK and skip: continue
+    if k == ast.N_IDENT:
+      var o = -1
+      if x < pk.use.len: o = pk.use[x]
+      add_ident(g, pi, x, o, &out)
+      continue
+    if k == ast.N_SELECTOR:
+      let sel = t.b[x]
+      var o = pk.sobj.get(x, -1)
+      if o < 0 and sel < pk.use.len: o = pk.use[sel]
+      add_ident(g, pi, sel, o, &out)
+      if t.a[x] > 0: st.push(t.a[x])
+      continue
+    if k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+      if not skip: vet.push_child(t, t.c[x], &st)
+      vet.push_child(t, t.b[x], &st)
+      vet.push_child(t, t.a[x], &st)
+      continue
+    if k == ast.N_SELECT:
+      if not skip: vet.push_child(t, t.a[x], &st)
+      continue
+    vet.push_kids(t, x, &st)
+  return out
+
+fn add_ident(g: tc.Prog, pi: Int, x: Int, o: Int, var out: {Str: Bool}):
+  let name = g.pk[pi].t.names[g.pk[pi].t.s[x]]
+  if name == "" or name == "_": return
+  if x in g.pk[pi].etn: return
+  if o >= 0 and o < g.ok.len:
+    let k = g.ok[o]
+    if k == tc.O_TYPE or k == tc.O_PKGNAME or k == tc.O_NIL: return
+    if k == tc.O_CONST and g.universe.get(name, -1) == o: return
+  out[name] = true
+
+fn meets(a: {Str: Bool}, b: {Str: Bool}) -> Bool:
+  for k in a:
+    if k in b: return true
+  return false
+
+fn has_isect(g: tc.Prog, pi: Int, a: Int, b: Int) -> Bool:
+  return meets(ids(g, pi, a, true), ids(g, pi, b, true))
+
+fn add_all(var a: {Str: Bool}, b: {Str: Bool}):
+  for k in b: a[k] = true
+
+fn case_arm_ids(g: tc.Prog, pi: Int, n: Int) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  var l = -1
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH: l = t.c[n]
+  elif k == ast.N_SELECT: l = t.a[n]
+  for cl in ast.items(t, l):
+    if t.k[cl] == ast.N_COMM: add_all(&out, ids(g, pi, t.a[cl], true))
+    elif t.k[cl] == ast.N_CASE:
+      for e in ast.items(t, t.a[cl]): add_all(&out, ids(g, pi, e, true))
+  return out
+
+# whether the outermost selectors of n (outside blocks) include one of names
+fn has_sel_call(g: tc.Prog, pi: Int, n: Int, names: [Str]) -> Bool:
+  let t = g.pk[pi].t
+  var st = [n]
+  while st.len > 0:
+    let x = st.pop()
+    let k = t.k[x]
+    if k == ast.N_BLOCK: continue
+    if k == ast.N_SELECTOR:
+      if t.names[t.s[t.b[x]]] in names: return true
+      continue
+    vet.push_kids(t, x, &st)
+  return false
+
+fn is_lock_unlock(g: tc.Prog, pi: Int, cu: Int, prev: Int) -> Bool:
+  if kind(g, pi, cu) == ast.N_EXPRSTMT: return has_sel_call(g, pi, cu, ["Unlock", "RWUnlock"])
+  if prev > 0: return has_sel_call(g, pi, prev, ["Lock", "RWLock", "TryLock"])
+  return false
+
+# ---- issues
+
+fn add_fix(var w: W, report: Int, start: Int, end: Int, msg: Str, fix: Str):
+  let key = w.fi * 4294967296 + report
+  var i = w.keys.get(key, -1)
+  if i >= 0:
+    for j in 0..w.fs[i].len:
+      if start < w.fe[i][j] and end > w.fs[i][j]: return
+  else:
+    i = w.ipos.len
+    w.keys[key] = i
+    w.ifile.push(w.fi)
+    w.ipos.push(report)
+    w.imsg.push(msg)
+    w.fs.push([])
+    w.fe.push([])
+    w.ft.push([])
+  w.fs[i].push(start)
+  w.fe[i].push(end)
+  w.ft[i].push(fix)
+
+fn add_msg(var w: W, report: Int, start: Int, end: Int, msg: Str):
+  add_fix(&w, report, start, end, msg, "\n")
+
+fn add_err(var w: W, report: Int, start: Int, end: Int, msg: Str, ct: Str):
+  add_msg(&w, report, start, end, msg + " (" + ct + ")")
+
+fn add_remove(var w: W, start: Int, end: Int, ct: Str):
+  add_fix(&w, start, start, end, REMOVE + " (" + ct + ")", "")
+
+# missing whitespace above the statement at pos, for why
+fn add_above(p: pkg.Pkg, var w: W, pos: Int, why: Str):
+  let ins = line_start_of(p, w, pos)
+  add_msg(&w, pos, ins, ins, ABOVE + " (" + why + ")")
+
+# ---- statements
+
+fn walk_body(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, var cur: Cur):
+  while cur.idx < cur.stmts.len - 1:
+    cur.idx += 1
+    check_stmt(g, pi, p, &w, cur.stmts[cur.idx], &cur)
+
+fn check_stmt(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  let t = g.pk[pi].t
+  let k = t.k[s]
+  if k == ast.N_IF: check_if(g, pi, p, &w, s, &cur, false)
+  elif k == ast.N_FOR: maybe_block(g, pi, p, &w, s, blk_of(t, t.d[s]), &cur, "for")
+  elif k == ast.N_RANGE: maybe_block(g, pi, p, &w, s, blk_of(t, t.d[s]), &cur, "range")
+  elif k == ast.N_SWITCH: maybe_block(g, pi, p, &w, s, body_blk(t, s, t.c[s]), &cur, "switch")
+  elif k == ast.N_TYPESWITCH: maybe_block(g, pi, p, &w, s, body_blk(t, s, t.c[s]), &cur, "type-switch")
+  elif k == ast.N_SELECT: maybe_block(g, pi, p, &w, s, body_blk(t, s, t.a[s]), &cur, "select")
+  elif k == ast.N_RETURN: check_return(g, pi, p, &w, s, &cur)
+  elif k == ast.N_BRANCH: check_branch(g, pi, p, &w, s, &cur)
+  elif k == ast.N_DECLSTMT: check_decl(g, pi, p, &w, s, &cur)
+  elif k == ast.N_ASSIGN: check_assign(g, pi, p, &w, s, &cur)
+  elif k == ast.N_INCDEC:
+    if "inc-dec" in w.ck:
+      cur.ct = "inc-dec"
+      no_isect_cuddle(g, pi, p, &w, s, &cur)
+  elif k == ast.N_DEFER: check_defer(g, pi, p, &w, s, &cur)
+  elif k == ast.N_GO: check_go(g, pi, p, &w, s, &cur)
+  elif k == ast.N_EXPRSTMT: check_expr(g, pi, p, &w, s, &cur)
+  elif k == ast.N_CASE or k == ast.N_COMM:
+    let body = ast.items(t, t.b[s])
+    leading(g, pi, p, &w, colon_of(g, pi, w, s), body)
+    if w.cml != 0: case_trailing(g, pi, p, &w, body, cur)
+    var c2 = Cur(body, -1, "invalid", 0)
+    walk_body(g, pi, p, &w, &c2)
+  elif k == ast.N_BLOCK: check_block(g, pi, p, &w, blk_of(t, s), &cur)
+  elif k == ast.N_SEND: check_send(g, pi, p, &w, s, &cur)
+  elif k == ast.N_LABELED:
+    if "label" in w.ck:
+      cur.ct = "label"
+      if num_above(g, pi, p, w, cur) != 0: add_above(p, &w, npos(g, pi, s), "never cuddle label")
+    check_stmt(g, pi, p, &w, t.b[s], &cur)
+
+fn check_block(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, b: Blk, var cur: Cur):
+  leading(g, pi, p, &w, b.lb, b.items)
+  trailing(g, pi, p, &w, b)
+  after_block(g, pi, p, &w, b, &cur)
+  var it: [Int] = []
+  for x in b.items: it.push(x)
+  var c2 = Cur(it, -1, "invalid", ln(p, w, b.rb))
+  walk_body(g, pi, p, &w, &c2)
+
+fn maybe_block(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, n: Int, b: Blk, var cur: Cur, check: Str):
+  check_block(g, pi, p, &w, b, &cur)
+  if not (check in w.ck): return
+  cur.ct = check
+  if check != "switch" and check != "type-switch" and check != "select":
+    cuddle_block(g, pi, p, &w, n, b.items, {}, &cur)
+  else: cuddle_block(g, pi, p, &w, n, [], case_arm_ids(g, pi, n), &cur)
+
+fn check_if(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur, is_else: Bool):
+  let t = g.pk[pi].t
+  check_block(g, pi, p, &w, blk_of(t, t.c[s]), &cur)
+  let e = t.d[s]
+  if e > 0:
+    if t.k[e] == ast.N_IF: check_if(g, pi, p, &w, e, &cur, true)
+    elif t.k[e] == ast.N_BLOCK: check_block(g, pi, p, &w, blk_of(t, e), &cur)
+  if is_else: return
+  if "if" in w.ck:
+    cur.ct = "if"
+    cuddle_block(g, pi, p, &w, s, ast.items(t, t.a[t.c[s]]), {}, &cur)
+  elif "err" in w.ck:
+    let prev = prev_node(cur)
+    check_error(g, pi, p, &w, num_above(g, pi, p, w, cur), s, prev, &cur)
+
+fn check_return(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if not ("return" in w.ck): return
+  cur.ct = "return"
+  if cur.stmts.len <= 1: return
+  if num_above(g, pi, p, w, cur) == 0: return
+  if ln(p, w, nend(g, pi, w, s)) - ln(p, w, npos(g, pi, cur.stmts[0])) < w.bml: return
+  add_above(p, &w, npos(g, pi, s), "too many lines above return")
+
+fn check_branch(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if not ("branch" in w.ck): return
+  cur.ct = "branch"
+  if num_above(g, pi, p, w, cur) == 0: return
+  let last = cur.stmts[cur.stmts.len - 1]
+  if ln(p, w, nend(g, pi, w, last)) - ln(p, w, npos(g, pi, cur.stmts[0])) < w.bml: return
+  add_above(p, &w, npos(g, pi, s), "too many lines above branch")
+
+fn check_assign(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if "assign" in w.ck:
+    cur.ct = "assign"
+    no_isect_cuddle(g, pi, p, &w, s, &cur)
+  check_append(g, pi, p, &w, s, &cur)
+
+fn check_append(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if not ("append" in w.ck): return
+  if num_above(g, pi, p, w, cur) == 0: return
+  let prev = prev_node(cur)
+  let t = g.pk[pi].t
+  var app = -1
+  for e in ast.items(t, t.b[s]):
+    if t.k[e] != ast.N_CALL: continue
+    let f = t.a[e]
+    if t.k[f] == ast.N_IDENT and t.names[t.s[f]] == "append":
+      app = e
+      break
+  if app < 0: return
+  if not has_isect(g, pi, app, prev): add_above(p, &w, npos(g, pi, s), "no shared variables above append")
+
+fn check_decl(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  decl_body(g, pi, p, &w, s, &cur)
+  var last = cur_stmt(cur)
+  if kind(g, pi, last) != ast.N_DECLSTMT: last = s
+  let e = nend(g, pi, w, last)
+  newline_after(g, pi, p, &w, e, e, last, &cur, "after-decl", last)
+
+fn decl_body(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if not ("decl" in w.ck): return
+  cur.ct = "decl"
+  if num_above(g, pi, p, w, cur) == 0: return
+  if group_decl(g, pi, p, &w, s, &cur): return
+  add_above(p, &w, npos(g, pi, s), "never cuddle " + cur.ct)
+
+fn check_defer(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  let saved = cur.idx
+  defer_body(g, pi, p, &w, s, &cur)
+  cur.idx = saved
+  let e = nend(g, pi, w, s)
+  newline_after(g, pi, p, &w, e, e, s, &cur, "after-defer", s)
+
+fn defer_body(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if not ("defer" in w.ck): return
+  cur.ct = "defer"
+  let prev = prev_node(cur)
+  let prev_defer = kind(g, pi, prev) == ast.N_DEFER
+  if kind(g, pi, prev) == ast.N_IF and num_above(g, pi, p, w, cur) >= 2:
+    # (the cursor stays two statements up when they share nothing)
+    cur.idx -= 2
+    if has_isect(g, pi, cur_stmt(cur), s): return
+  if prev_defer: return
+  call_cuddle(g, pi, p, &w, s, &cur)
+
+# a defer or go statement: a function literal's body is checked like a block's
+fn call_cuddle(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  let t = g.pk[pi].t
+  let call = t.a[s]
+  if call > 0 and t.k[call] == ast.N_CALL and kind(g, pi, t.a[call]) == ast.N_FUNCLIT:
+    let body = t.b[t.a[call]]
+    cuddle_block(g, pi, p, &w, s, ast.items(t, t.a[body]), {}, &cur)
+    return
+  cuddle_max(g, pi, p, &w, s, -1, {}, &cur, true)
+
+fn check_go(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if "go" in w.ck:
+    cur.ct = "go"
+    if kind(g, pi, prev_node(cur)) != ast.N_GO: call_cuddle(g, pi, p, &w, s, &cur)
+  let e = nend(g, pi, w, s)
+  newline_after(g, pi, p, &w, e, e, s, &cur, "after-go", s)
+
+fn check_expr(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if "expr" in w.ck:
+    cur.ct = "expr"
+    if kind(g, pi, prev_node(cur)) != ast.N_EXPRSTMT: cuddle_max(g, pi, p, &w, s, -1, {}, &cur, false)
+  let e = nend(g, pi, w, s)
+  newline_after(g, pi, p, &w, e, e, s, &cur, "after-expr", s)
+
+fn check_send(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if not ("send" in w.ck): return
+  cur.ct = "send"
+  let t = g.pk[pi].t
+  # (ast.Inspect keeps the last block it meets outside other blocks)
+  var stmts: [Int] = []
+  var st = [t.b[s]]
+  while st.len > 0:
+    let x = st.pop()
+    if x <= 0: continue
+    if t.k[x] == ast.N_BLOCK:
+      stmts = ast.items(t, t.a[x])
+      continue
+    vet.push_kids(t, x, &st)
+  cuddle_block(g, pi, p, &w, s, stmts, {}, &cur)
+
+# ---- cuddling
+
+fn cuddle_block(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, list: [Int], allowed: {Str: Bool}, var cur: Cur):
+  var first = -1
+  if list.len > 0: first = list[0]
+  cuddle_max(g, pi, p, &w, s, first, allowed, &cur, true)
+
+fn cuddle_max(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, first: Int, allowed: {Str: Bool}, var cur: Cur, enforce: Bool):
+  if kind(g, pi, cur_stmt(cur)) == ast.N_LABELED: return
+  let prev = prev_node(cur)
+  let prevs = unlabeled(g, pi, prev)
+  let above = num_above(g, pi, p, w, cur)
+  let prev_ids = ids(g, pi, prevs, true)
+  if above == 0:
+    check_error(g, pi, p, &w, above, s, prev, &cur)
+    return
+  if is_lock_unlock(g, pi, s, prevs): return
+  let sk = kind(g, pi, s)
+  let relaxes = sk == ast.N_DEFER or sk == ast.N_GO
+  if not is_adi(g, pi, prevs) and not relaxes:
+    add_above(p, &w, npos(g, pi, cur_stmt(cur)), "invalid statement above " + cur.ct)
+    return
+  var target: {Str: Bool} = {}
+  if w.awb: add_all(&target, ids(g, pi, s, false))
+  else:
+    add_all(&target, ids(g, pi, s, true))
+    if w.afb: add_all(&target, ids(g, pi, first, true))
+  add_all(&target, allowed)
+  if not meets(prev_ids, target):
+    add_above(p, &w, npos(g, pi, s), "no shared variables above " + cur.ct)
+    return
+  if not enforce: return
+  let en = err_ident(g, pi, w, s)
+  if "err" in w.ck and en != "" and en in prev_ids:
+    if above > 1:
+      add_above(p, &w, npos(g, pi, prev), "too many statements above " + cur.ct)
+    return
+  var stopped = false
+  if "cuddle-group" in w.ck:
+    let shared = count_valid(g, pi, p, w, target, cur, relaxes, 9223372036854775807, &stopped)
+    if stopped or shared > w.cms: add_above(p, &w, npos(g, pi, cur_stmt(cur)), "too many statements above " + cur.ct)
+    return
+  let ac = count_valid(g, pi, p, w, target, cur, relaxes, w.cms, &stopped)
+  if above <= ac: return
+  let ei = cur.idx - ac
+  if ei < 0: return
+  let epos = npos(g, pi, cur.stmts[ei])
+  if stopped: add_above(p, &w, epos, "variable not shared with " + cur.ct)
+  else: add_above(p, &w, epos, "too many statements above " + cur.ct)
+
+fn count_valid(g: tc.Prog, pi: Int, p: pkg.Pkg, w: W, target: {Str: Bool}, cur: Cur, any_type: Bool, limit: Int, var stopped: Bool) -> Int:
+  stopped = false
+  var start = ln(p, w, npos(g, pi, cur_stmt(cur)))
+  var count = 0
+  var i = cur.idx
+  while i > 0:
+    i -= 1
+    let pn = cur.stmts[i]
+    if ln(p, w, nend(g, pi, w, pn)) != start - 1: break
+    if count >= limit: break
+    if not is_adi(g, pi, pn) and not any_type: break
+    if not meets(ids(g, pi, pn, true), target):
+      stopped = true
+      return count
+    count += 1
+    start = ln(p, w, npos(g, pi, pn))
+  return count
+
+fn no_isect_cuddle(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur):
+  if num_above(g, pi, p, w, cur) == 0: return
+  if kind(g, pi, cur_stmt(cur)) == ast.N_LABELED: return
+  let prev = prev_node(cur)
+  let t = g.pk[pi].t
+  let pk = kind(g, pi, prev)
+  let cur_assign = kind(g, pi, s) == ast.N_ASSIGN
+  var prev_assign = pk == ast.N_ASSIGN
+  var prev_decl = pk == ast.N_DECLSTMT
+  var prev_incdec = pk == ast.N_INCDEC
+  if "decl" in w.ck: prev_decl = false
+  if "assign-exclusive" in w.ck:
+    prev_decl = false
+    prev_incdec = false
+    if prev_assign and cur_assign: prev_assign = t.f[prev] == t.f[s]
+  var valid = prev <= 0 or prev_assign or prev_decl or prev_incdec
+  if not ("assign-expr" in w.ck):
+    if pk == ast.N_EXPRSTMT and has_isect(g, pi, s, prev): valid = true
+  if valid: return
+  if is_lock_unlock(g, pi, s, prev): return
+  add_above(p, &w, npos(g, pi, s), "invalid statement above " + cur.ct)
+
+# an `if err != nil` right after the statement assigning err, with empty lines between
+fn check_error(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, above: Int, ifs: Int, prev: Int, var cur: Cur):
+  if not ("err" in w.ck): return
+  if above > 0: return
+  if kind(g, pi, cur_stmt(cur)) == ast.N_LABELED: return
+  let en = err_ident(g, pi, w, ifs)
+  if en == "": return
+  let t = g.pk[pi].t
+  var prev_ids: {Str: Bool} = {}
+  let pk = kind(g, pi, prev)
+  if pk == ast.N_ASSIGN:
+    for l in ast.items(t, t.a[prev]): add_all(&prev_ids, ids(g, pi, l, true))
+  if pk == ast.N_DECLSTMT:
+    for sp in ast.items(t, t.a[t.a[prev]]):
+      if t.k[sp] == ast.N_VALUESPEC:
+        for nm in ast.items(t, t.a[sp]): prev_ids[t.names[t.s[nm]]] = true
+  if not (en in prev_ids): return
+  cur.ct = "err"
+  let pend = nend(g, pi, w, prev)
+  let prev_end_line = ln(p, w, pend)
+  let ipos = npos(g, pi, ifs)
+  for i in 0..w.cgp.len:
+    if w.cgp[i] >= ipos: break
+    if w.cgp[i] < pend or w.cge[i] > ipos: continue
+    if ln(p, w, w.cge[i]) != prev_end_line: return
+  let rs = lstart(p, w, prev_end_line + 1)
+  let re = lstart(p, w, ln(p, w, ipos))
+  add_remove(&w, rs, re, cur.ct)
+  let saved = cur.idx
+  if cur.idx > 0: cur.idx -= 1
+  let up = num_above(g, pi, p, w, cur)
+  cur.idx = saved
+  if up > 0:
+    let ins = line_start_of(p, w, npos(g, pi, prev))
+    add_err(&w, rs, ins, ins, ABOVE, cur.ct)
+
+# ---- newlines after a statement or block
+
+# exc: the statement whose kind of next statement is allowed: the decl, defer, expression or go
+# statement checked, or for a block the statement owning it
+fn newline_after(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, report: Int, bend: Int, cu: Int, var cur: Cur, check: Str, exc: Int):
+  if not (check in w.ck): return
+  if cur.stmts.len == 0: return
+  let prev = prev_node(cur)
+  let next = next_node(cur)
+  if next < 0:
+    let cpos = comment_line_after(p, w, bend)
+    if cpos >= 0:
+      let after = cpos >= nend(g, pi, w, cu)
+      let same = ln(p, w, cpos) == cur.rb
+      if after and (cur.rb == 0 or not same):
+        let ins = line_start_of(p, w, cpos)
+        add_err(&w, report, ins, ins, BELOW, check)
+    return
+  if exception(g, pi, w, check, exc, next, prev): return
+  let bline = ln(p, w, bend)
+  var npos_ = npos(g, pi, next)
+  var nline = ln(p, w, npos_)
+  let cend = nend(g, pi, w, cu)
+  for i in 0..w.cgp.len:
+    if w.cge[i] <= bend: continue
+    if w.cgp[i] < cend: continue
+    if ln(p, w, w.cge[i]) == bline: continue
+    let cl = ln(p, w, w.cgp[i])
+    if cl > bline and cl < nline:
+      npos_ = w.cgp[i]
+      nline = cl
+    break
+  if nline <= bline + 1:
+    let ins = line_start_of(p, w, npos_)
+    add_err(&w, report, ins, ins, BELOW, check)
+
+fn exception(g: tc.Prog, pi: Int, w: W, check: Str, s: Int, next: Int, prev: Int) -> Bool:
+  let t = g.pk[pi].t
+  let nk = kind(g, pi, next)
+  if check == "after-block":
+    if err_ident(g, pi, w, s) != "" and nk == ast.N_DEFER and prev > 0: return has_isect(g, pi, prev, next)
+    return false
+  if check == "after-decl":
+    if nk != ast.N_DECLSTMT: return false
+    return t.f[t.a[s]] == t.f[t.a[next]]
+  if check == "after-defer": return nk == ast.N_DEFER
+  if check == "after-go": return nk == ast.N_GO
+  if check == "after-expr":
+    if nk == ast.N_EXPRSTMT: return true
+    if nk == ast.N_DEFER: return has_isect(g, pi, s, next)
+  return false
+
+fn comment_line_after(p: pkg.Pkg, w: W, bend: Int) -> Int:
+  let el = ln(p, w, bend)
+  for i in 0..w.cgp.len:
+    if w.cge[i] <= bend: continue
+    let cl = ln(p, w, w.cgp[i])
+    if cl == el: continue
+    if cl == el + 1: return w.cgp[i]
+    break
+  return -1
+
+fn after_block(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, b: Blk, var cur: Cur):
+  if not ("after-block" in w.ck): return
+  if cur.stmts.len == 0: return
+  let cu = cur_stmt(cur)
+  newline_after(g, pi, p, &w, b.rb, b.rb + 1, cu, &cur, "after-block", cu)
+
+# ---- leading and trailing empty lines
+
+fn leading(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, start: Int, body: [Int]):
+  if not ("leading-whitespace" in w.ck): return
+  if body.len == 0: return
+  let open = ln(p, w, start)
+  let fpos = npos(g, pi, body[0])
+  let fline = ln(p, w, fpos)
+  var lead: [Int] = []
+  for i in 0..w.cgp.len:
+    if w.cgp[i] >= fpos: break
+    if w.cgp[i] > start: lead.push(i)
+  if lead.len == 0:
+    if fline > open + 1: add_remove(&w, lstart(p, w, open + 1), lstart(p, w, fline), "leading-whitespace")
+    return
+  var first_content = fline
+  var last_end = open
+  for i in lead:
+    let sl = ln(p, w, w.cgp[i])
+    let el = ln(p, w, w.cge[i])
+    if sl > open and sl < first_content: first_content = sl
+    if el > last_end: last_end = el
+  if first_content > open + 1: add_remove(&w, lstart(p, w, open + 1), lstart(p, w, first_content), "leading-whitespace")
+  if last_end > open and fline > last_end + 1: add_remove(&w, lstart(p, w, last_end + 1), lstart(p, w, fline), "leading-whitespace")
+
+fn trailing(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, b: Blk):
+  if not ("trailing-whitespace" in w.ck): return
+  if b.items.len == 0: return
+  let t = g.pk[pi].t
+  let last = b.items[b.items.len - 1]
+  if t.k[last] == ast.N_CASE: return
+  var lpos = nend(g, pi, w, last)
+  if t.k[last] == ast.N_LABELED and kind(g, pi, t.b[last]) == ast.N_EMPTY: lpos = t.pos[last]
+  for i in 0..w.cgp.len:
+    if w.cge[i] <= lpos: continue
+    if w.cgp[i] >= b.rb: break
+    if w.cge[i] < b.rb: lpos = w.cge[i]
+  let close = ln(p, w, b.rb)
+  let lline = ln(p, w, lpos)
+  if close > lline + 1: add_remove(&w, lstart(p, w, lline + 1), lstart(p, w, close), "trailing-whitespace")
+
+fn case_trailing(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, body: [Int], cur: Cur):
+  if body.len == 0: return
+  let nc = next_node(cur)
+  if nc < 0: return
+  let nk = kind(g, pi, nc)
+  if nk != ast.N_CASE and nk != ast.N_COMM: return
+  let first = body[0]
+  let last = body[body.len - 1]
+  let ncpos = npos(g, pi, nc)
+  if ln(p, w, ncpos) - ln(p, w, npos(g, pi, first)) < w.cml: return
+  let lend = nend(g, pi, w, last)
+  let last_end_line = ln(p, w, lend)
+  let nline = ln(p, w, ncpos)
+  let ncol = col(p, w, ncpos)
+  var trail_end = lend
+  var lead_pos = ncpos
+  var lead_end = -1
+  let cm = p.comments[w.fi]
+  for i in 0..w.cgp.len:
+    if w.cgp[i] >= ncpos: break
+    if w.cge[i] <= lend: continue
+    for q in w.cgl[i]:
+      let cs = cm[q * 3]
+      let cl = ln(p, w, cs)
+      if cl <= last_end_line or cl >= nline: continue
+      if col(p, w, cs) <= ncol:
+        if lead_end < 0: lead_pos = cs
+        lead_end = cm[q * 3 + 1]
+      else: trail_end = cm[q * 3 + 1]
+  let trail_line = ln(p, w, trail_end)
+  let lead_line = ln(p, w, lead_pos)
+  if lead_end >= 0:
+    let lel = ln(p, w, lead_end)
+    if lel < nline - 1: add_remove(&w, lstart(p, w, lel + 1), lstart(p, w, nline), "case-trailing-newline")
+  if lead_line > trail_line + 1: return
+  let ins = line_start_of(p, w, lead_pos)
+  add_err(&w, trail_end, ins, ins, BELOW, "case-trailing-newline")
+
+# ---- grouping cuddled declarations
+
+# the GenDecl of a declaration statement of value specs without comments, -1 if it isn't one
+fn as_value_decl(g: tc.Prog, pi: Int, p: pkg.Pkg, w: W, n: Int) -> Int:
+  if kind(g, pi, n) != ast.N_DECLSTMT: return -1
+  let t = g.pk[pi].t
+  let gd = t.a[n]
+  for sp in ast.items(t, t.a[gd]):
+    if t.k[sp] != ast.N_VALUESPEC: return -1
+    if spec_commented(g, pi, p, w, sp): return -1
+  return gd
+
+# whether go/parser gives the spec a Doc or a line Comment
+fn spec_commented(g: tc.Prog, pi: Int, p: pkg.Pkg, w: W, sp: Int) -> Bool:
+  let t = g.pk[pi].t
+  let cm = p.comments[w.fi]
+  let n = cm.len / 3
+  let s = w.src
+  let sp0 = t.pos[sp]
+  let se = t.end[sp]
+  let eline = ln(p, w, se)
+  # a line comment: on the spec's last line after it (and a `;`)
+  for q in 0..n:
+    let cs = cm[q * 3]
+    if cs < se: continue
+    if ln(p, w, cs) != eline: break
+    var ok = true
+    for i in se..cs:
+      if s[i] != ' ' and s[i] != '\t' and s[i] != ';' and s[i] != '\r': ok = false
+    if ok: return true
+    break
+  # the comments right before the spec, with nothing else between them and it
+  var rev: [Int] = []
+  var q = n - 1
+  var upto = sp0
+  while q >= 0:
+    if cm[q * 3] >= sp0:
+      q -= 1
+      continue
+    var blank = true
+    for i in cm[q * 3 + 1]..upto:
+      let ch = s[i]
+      if ch != ' ' and ch != '\t' and ch != '\n' and ch != '\r': blank = false
+    if not blank: break
+    rev.push(q)
+    upto = cm[q * 3]
+    q -= 1
+  if rev.len == 0: return false
+  var run: [Int] = []
+  var r = rev.len - 1
+  while r >= 0:
+    run.push(rev[r])
+    r -= 1
+  # the token before them, and the comments on its line (a line comment of that token)
+  var j = cm[run[0] * 3] - 1
+  while j > 0 and (s[j] == ' ' or s[j] == '\t' or s[j] == '\n' or s[j] == '\r'): j -= 1
+  var endline = ln(p, w, j)
+  var k = 0
+  while k < run.len and ln(p, w, cm[run[k] * 3]) <= endline:
+    endline = ln(p, w, cm[run[k] * 3 + 1])
+    k += 1
+  if k >= run.len: return false
+  return ln(p, w, cm[run[run.len - 1] * 3 + 1]) + 1 == ln(p, w, sp0)
+
+fn group_decl(g: tc.Prog, pi: Int, p: pkg.Pkg, var w: W, s: Int, var cur: Cur) -> Bool:
+  let t = g.pk[pi].t
+  let first = as_value_decl(g, pi, p, w, prev_node(cur))
+  if first < 0: return false
+  let cd = as_value_decl(g, pi, p, w, s)
+  if cd < 0: return false
+  if t.f[first] != t.f[cd]: return false
+  var specs = ast.items(t, t.a[first])
+  for x in ast.items(t, t.a[cd]): specs.push(x)
+  var report = [cd]
+  var last = cd
+  while true:
+    let nx = next_node(cur)
+    if nx < 0: break
+    if ln(p, w, t.end[last]) < ln(p, w, npos(g, pi, nx)) - 1: break
+    let nd = as_value_decl(g, pi, p, w, nx)
+    if nd < 0: break
+    if t.f[nd] != t.f[first]: break
+    cur.idx += 1
+    for x in ast.items(t, t.a[nd]): specs.push(x)
+    report.push(nd)
+    last = nd
+  var text = "var (\n"
+  if t.f[first] == K_CONST: text = "const (\n"
+  for sp in specs:
+    text += spec_str(p, w, t, sp) + "\n"
+  text += ")"
+  for n in report:
+    add_fix(&w, t.pos[n], t.pos[first], t.end[last], ABOVE + " (never cuddle decl)", text)
+  return true
+
+# format.Node of a value spec alone
+fn spec_str(p: pkg.Pkg, w: W, t: ast.Ast, sp: Int) -> Str:
+  # (no comments: they're blanked out, their line breaks kept)
+  let a = t.pos[sp]
+  let b = t.end[sp]
+  var snip = ""
+  var at = a
+  let cm = p.comments[w.fi]
+  for q in 0..cm.len / 3:
+    let cs = cm[q * 3]
+    let ce = cm[q * 3 + 1]
+    if cs < a or ce > b: continue
+    snip += w.src[at..cs]
+    for i in cs..ce:
+      if w.src[i] == '\n': snip += "\n"
+      else: snip += " "
+    at = ce
+  snip += w.src[at..b]
+  var err = ""
+  let pre = "package p\n\nvar "
+  let out = gofmt.format(pre + snip + "\n", false, [], &err)
+  if err.len > 0 or not out.startswith(pre): return snip
+  var r = out[pre.len..out.len]
+  while r.endswith("\n"): r = r[0..r.len - 1]
+  return r

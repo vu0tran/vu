@@ -1,0 +1,478 @@
+# sloglint (go-simpler.org/sloglint v0.12.0, as golangci-lint 2.14.0 runs it): a consistent style for
+# log/slog calls: global loggers, context-taking functions, static and styled messages, key-value
+# pairs against attributes, arguments on separate lines, key names (constant, allowed, forbidden,
+# naming case), and slog.DiscardHandler (Go 1.24 modules).
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import t2
+import sc_g1
+import printers
+from scan import T_ADD, T_STRING, K_CONST
+
+type CF:
+  name: Str
+  msg: Int
+  args: Int
+
+type SL:
+  pi: Int
+  srcs: [Str]
+  no_global: Str
+  ctx: Str
+  static: Bool
+  style: Str
+  no_mixed: Bool
+  kv_only: Bool
+  attr_only: Bool
+  sep_lines: Bool
+  const_keys: Bool
+  allowed: [Str]
+  forbidden: [Str]
+  case_name: Str
+  funcs: [CF]
+  builtin: Int    # how many of funcs are slog's own
+  discard: Bool
+
+fn slog_funcs() -> [CF]:
+  var out: [CF] = []
+  for f in ["log/slog.Log:2:3", "log/slog.LogAttrs:2:3", "log/slog.Debug:0:1", "log/slog.Info:0:1", "log/slog.Warn:0:1", "log/slog.Error:0:1", "log/slog.DebugContext:1:2", "log/slog.InfoContext:1:2", "log/slog.WarnContext:1:2", "log/slog.ErrorContext:1:2", "log/slog.With:-1:0", "log/slog.Group:-1:1", "log/slog.NewTextHandler:-1:-1", "log/slog.NewJSONHandler:-1:-1", "(*log/slog.Logger).Log:2:3", "(*log/slog.Logger).LogAttrs:2:3", "(*log/slog.Logger).Debug:0:1", "(*log/slog.Logger).Info:0:1", "(*log/slog.Logger).Warn:0:1", "(*log/slog.Logger).Error:0:1", "(*log/slog.Logger).DebugContext:1:2", "(*log/slog.Logger).InfoContext:1:2", "(*log/slog.Logger).WarnContext:1:2", "(*log/slog.Logger).ErrorContext:1:2", "(*log/slog.Logger).With:-1:0"]:
+    let ps = f.split(":")
+    out.push(CF(ps[0] + "", int(ps[1]) else 0, int(ps[2]) else 0))
+  return out
+
+fn q(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+# The error running sloglint gives with these settings, "" for none.
+fn run_err(c: cfg.Cfg) -> Str:
+  let L = "sloglint"
+  let ng = t2.sstr(c, L, "no-global", "")
+  if ng != "" and ng != "all" and ng != "default": return "sloglint: sloglint: Options.NoGlobalLogger has an invalid value " + q(ng)
+  let cx = t2.sstr(c, L, "context", "")
+  if cx != "" and cx != "all" and cx != "scope": return "sloglint: sloglint: Options.ContextOnly has an invalid value " + q(cx)
+  let ms = t2.sstr(c, L, "msg-style", "")
+  if ms != "" and ms != "lowercased" and ms != "capitalized": return "sloglint: sloglint: Options.MessageStyle has an invalid value " + q(ms)
+  if t2.sbool(c, L, "kv-only", false) and t2.sbool(c, L, "attr-only", false): return "sloglint: sloglint: Options.KeyValuePairsOnly and Options.AttributesOnly are incompatible"
+  let kc = t2.sstr(c, L, "key-naming-case", "")
+  if kc != "" and kc != "snake" and kc != "kebab" and kc != "camel" and kc != "pascal": return "sloglint: sloglint: Options.KeyNamingCase has an invalid value " + q(kc)
+  return ""
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  if run_err(c) != "": return
+  let L = "sloglint"
+  var srcs: [Str] = []
+  for s in p.srcs: srcs.push(s + "")
+  var funcs = slog_funcs()
+  let nb = funcs.len
+  let cl = doc.get(c.d, cfg.lsettings(c, L), "custom-funcs")
+  var cks: [Int] = []
+  if cl >= 0 and c.d.kind[cl] == doc.K_SEQ:
+    for e in c.d.kids[cl]: cks.push(e)
+  for e in cks:
+    funcs.push(CF(doc.str_of(c.d, doc.get(c.d, e, "name"), ""), doc.int_of(c.d, doc.get(c.d, e, "msg-pos"), 0), doc.int_of(c.d, doc.get(c.d, e, "args-pos"), 0)))
+  let gm = t2.module_go_minor(fs, cfg.abs_path(c.cwd, p.dir))
+  var x = SL(pi, srcs, t2.sstr(c, L, "no-global", ""), t2.sstr(c, L, "context", ""), t2.sbool(c, L, "static-msg", false), t2.sstr(c, L, "msg-style", ""), t2.sbool(c, L, "no-mixed-args", true), t2.sbool(c, L, "kv-only", false), t2.sbool(c, L, "attr-only", false), t2.sbool(c, L, "args-on-sep-lines", false), t2.sbool(c, L, "no-raw-keys", false), t2.sstrs(c, L, "allowed-keys"), t2.sstrs(c, L, "forbidden-keys"), t2.sstr(c, L, "key-naming-case", ""), funcs, nb, gm < 0 or gm >= 24)
+  for n in w.nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_COMPOSITE:
+      let t = t2.ty(&g, fs, pi, n)
+      if t2.is_named(&g, fs, t, "log/slog", "Attr"): attr_key(&g, fs, x, p, w, n, &out)
+    elif k == ast.N_CALL: call(&g, fs, x, p, w, n, &out)
+
+fn K(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn NM(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn P(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.pos[n]
+
+fn E(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.end[n]
+
+fn report(g: tc.Prog, x: SL, n: Int, pos: Int, msg: Str, var out: [pkg.Issue]):
+  out.push(pkg.Issue(g.pk[x.pi].t.file[n], pos, "sloglint", msg, out.len))
+
+fn report_fix(g: tc.Prog, x: SL, n: Int, pos: Int, msg: Str, a: Int, b: Int, text: Str, var out: [pkg.Issue]):
+  let fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":[{{\"Pos\":{a},\"End\":{b},\"NewText\":\"" + b64encode(text) + "\"}}]}}]"
+  out.push(pkg.Issue(g.pk[x.pi].t.file[n], pos, "sloglint", msg, out.len, -1, "", false, fix))
+
+# types.Func.FullName of a static callee ("" for none or an interface method)
+fn full_name(g: tc.Prog, o: Int) -> Str:
+  if o < 0 or g.ok[o] != tc.O_FUNC: return ""
+  let opi = g.opkg[o]
+  if opi < 0: return ""
+  let path = t2.pkg_path(g, opi)
+  let d = g.odecl[o]
+  if d < 0: return path + "." + g.oname[o]
+  let k = g.pk[opi].t.k[d]
+  if k == ast.N_FIELD: return ""
+  if k != ast.N_FUNCDECL: return path + "." + g.oname[o]
+  let rl = g.pk[opi].t.a[d]
+  if rl < 0: return path + "." + g.oname[o]
+  let rs = ast.items(g.pk[opi].t, rl)
+  if rs.len != 1: return ""
+  var te = g.pk[opi].t.b[rs[0]]
+  var star = ""
+  if g.pk[opi].t.k[te] == ast.N_PAREN: te = g.pk[opi].t.a[te]
+  if g.pk[opi].t.k[te] == ast.N_STAR:
+    star = "*"
+    te = g.pk[opi].t.a[te]
+  var targs = ""
+  if g.pk[opi].t.k[te] == ast.N_INDEX:
+    var ns: [Str] = []
+    for a in ast.items(g.pk[opi].t, g.pk[opi].t.b[te]):
+      if g.pk[opi].t.k[a] == ast.N_IDENT: ns.push(g.pk[opi].t.names[g.pk[opi].t.s[a]] + "")
+    targs = "[" + ", ".join(ns) + "]"
+    te = g.pk[opi].t.a[te]
+  if g.pk[opi].t.k[te] != ast.N_IDENT: return ""
+  return "(" + star + path + "." + g.pk[opi].t.names[g.pk[opi].t.s[te]] + targs + ")." + g.oname[o]
+
+fn static_callee(g: tc.Prog, pi: Int, call: Int) -> Int:
+  let o = vet.callee(g, pi, call)
+  if o < 0: return -1
+  if g.oorig[o] >= 0: return g.oorig[o]
+  return o
+
+fn call(var g: tc.Prog, fs: Fs, x: SL, p: pkg.Pkg, w: vet.Walk, ce: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  let fo = static_callee(g, pi, ce)
+  if fo < 0: return
+  let fname = full_name(g, fo)
+  if fname == "": return
+  let xs = t2.items(g, pi, g.pk[pi].t.b[ce])
+  if fname in ["log/slog.Int", "log/slog.Int64", "log/slog.Uint64", "log/slog.Float64", "log/slog.String", "log/slog.Bool", "log/slog.Time", "log/slog.Duration", "log/slog.Any"]:
+    if xs.len > 0: key(&g, fs, x, p, w, xs[0], &out)
+    return
+  if fname == "log/slog.Group" and xs.len > 0: key(&g, fs, x, p, w, xs[0], &out)
+  var idx = -1
+  for i in 0..x.funcs.len:
+    if x.funcs[i].name == fname:
+      idx = i
+      break
+  if idx < 0: return
+  if idx < x.builtin: function(&g, fs, x, w, ce, fo, xs, &out)
+  let mp = x.funcs[idx].msg
+  if mp >= 0 and xs.len > mp: message(&g, fs, x, xs[mp], &out)
+  let ap = x.funcs[idx].args
+  if ap >= 0 and xs.len > ap:
+    var rest: [Int] = []
+    for i in ap..xs.len: rest.push(xs[i])
+    arguments(&g, fs, x, p, w, rest, &out)
+
+fn function(var g: tc.Prog, fs: Fs, x: SL, w: vet.Walk, ce: Int, fo: Int, xs: [Int], var out: [pkg.Issue]):
+  let pi = x.pi
+  let name = g.oname[fo] + ""
+  let se = g.pk[pi].t.a[ce]
+  if x.no_global != "" and name in ["Log", "LogAttrs", "Debug", "Info", "Warn", "Error", "DebugContext", "InfoContext", "WarnContext", "ErrorContext", "With"] and K(g, pi, se) == ast.N_SELECTOR:
+    let id = g.pk[pi].t.a[se]
+    if K(g, pi, id) == ast.N_IDENT:
+      if NM(g, pi, id) == "slog": report(g, x, id, P(g, pi, id), "default logger should not be used", &out)
+      elif x.no_global != "default":
+        let o = t2.obj_of(g, pi, id)
+        if o >= 0 and g.ok[o] == tc.O_VAR and is_pkg_level(g, o): report(g, x, id, P(g, pi, id), "global logger should not be used", &out)
+  if x.ctx != "" and name in ["Debug", "Info", "Warn", "Error"] and K(g, pi, se) == ast.N_SELECTOR:
+    let sel = g.pk[pi].t.b[se]
+    if x.ctx != "scope": report(g, x, sel, P(g, pi, sel), name + "Context should be used instead", &out)
+    else: scope_ctx(&g, fs, x, w, ce, sel, name, &out)
+  if x.discard and xs.len > 0 and K(g, pi, xs[0]) == ast.N_SELECTOR:
+    let a0 = xs[0]
+    var o = g.pk[pi].sobj.get(a0, -1)
+    if o < 0: o = t2.obj_of(g, pi, g.pk[pi].t.b[a0])
+    if o >= 0 and g.opkg[o] >= 0 and g.pk[g.opkg[o]].name == "io" and g.oname[o] == "Discard":
+      report_fix(g, x, ce, P(g, pi, ce), "use slog.DiscardHandler instead", P(g, pi, ce), E(g, pi, ce), "slog.DiscardHandler", &out)
+
+# a package-level object (its parent is its package's scope)
+fn is_pkg_level(g: tc.Prog, o: Int) -> Bool:
+  let opi = g.opkg[o]
+  if opi < 0: return false
+  let d = g.onode[o]
+  if d < 0: return false
+  # (the declaring identifier's enclosing declaration is a file's top level)
+  let dn = g.odecl[o]
+  if dn < 0: return false
+  for r in t2.roots(g, opi):
+    for top in ast.items(g.pk[opi].t, g.pk[opi].t.c[r]):
+      if g.pk[opi].t.k[top] != ast.N_GENDECL: continue
+      for sp in ast.items(g.pk[opi].t, g.pk[opi].t.a[top]):
+        if sp == dn: return true
+  return false
+
+fn scope_ctx(var g: tc.Prog, fs: Fs, x: SL, w: vet.Walk, ce: Int, sel: Int, name: Str, var out: [pkg.Issue]):
+  let pi = x.pi
+  var n = w.parent[ce]
+  while n >= 0:
+    let k = g.pk[pi].t.k[n]
+    var ft = -1
+    if k == ast.N_FUNCDECL: ft = g.pk[pi].t.c[n]
+    elif k == ast.N_FUNCLIT: ft = g.pk[pi].t.a[n]
+    if ft > 0:
+      for f in t2.items(g, pi, g.pk[pi].t.b[ft]):
+        let names = t2.items(g, pi, g.pk[pi].t.a[f])
+        if names.len == 0: continue
+        let o = t2.obj_of(g, pi, names[0])
+        var ts = ""
+        if o >= 0:
+          let t = tc.obj_type(&g, fs, o)
+          if t2.is_named(&g, fs, t, "context", "Context"): ts = "c"
+          elif t > 0 and g.tk[t] == tc.TY_PTR and t2.is_named(&g, fs, g.ta[t], "net/http", "Request"): ts = "r"
+        if ts == "": continue
+        var arg = NM(g, pi, names[0])
+        if ts == "r": arg += ".Context()"
+        let lp = lparen(g, x, ce)
+        report_fix(g, x, sel, P(g, pi, sel), name + "Context should be used instead", P(g, pi, sel), lp + 1, name + "Context(" + arg + ", ", &out)
+        return
+    n = w.parent[n]
+
+# the offset of a call's opening parenthesis
+fn lparen(g: tc.Prog, x: SL, ce: Int) -> Int:
+  let pi = x.pi
+  let src = x.srcs[g.pk[pi].t.file[ce]]
+  var i = E(g, pi, g.pk[pi].t.a[ce])
+  while i < src.len:
+    let c = src[i]
+    if c == '(': return i
+    if c == '/' and i + 1 < src.len and src[i + 1] == '*':
+      let e = src[i + 2..src.len].find("*/")
+      if e < 0: return i
+      i = i + 2 + e + 2
+      continue
+    i += 1
+  return i
+
+fn message(var g: tc.Prog, fs: Fs, x: SL, msg: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  if x.static and not is_static(g, pi, msg): report(g, x, msg, P(g, pi, msg), "message should be a string literal or a constant", &out)
+  if x.style != "": style(g, x, msg, &out)
+
+fn is_static(g: tc.Prog, pi: Int, m: Int) -> Bool:
+  let k = K(g, pi, m)
+  if k == ast.N_BASICLIT: return g.pk[pi].t.f[m] == T_STRING
+  if k == ast.N_IDENT:
+    let o = t2.obj_of(g, pi, m)
+    return o >= 0 and g.ok[o] == tc.O_CONST
+  if k == ast.N_BINARY: return is_static(g, pi, g.pk[pi].t.a[m]) and is_static(g, pi, g.pk[pi].t.b[m])
+  return false
+
+fn style(g: tc.Prog, x: SL, m: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  if K(g, pi, m) != ast.N_BASICLIT or g.pk[pi].t.f[m] != T_STRING: return
+  let s = trim_space(tc.unquote(NM(g, pi, m)))
+  let rs = s.codes()
+  if rs.len < 2: return
+  let a = rs[0]
+  let b = rs[1]
+  if not is_letter(a): return
+  if x.style == "lowercased":
+    if is_lower(a) or is_punct(b) or is_upper(b): return
+  else:
+    if is_upper(a) or is_upper(b): return
+  report(g, x, m, P(g, pi, m), "message should be " + x.style, &out)
+
+fn arguments(var g: tc.Prog, fs: Fs, x: SL, p: pkg.Pkg, w: vet.Walk, xs: [Int], var out: [pkg.Issue]):
+  let pi = x.pi
+  var keys: [Int] = []
+  var attrs: [Int] = []
+  var i = 0
+  while i < xs.len:
+    let t = t2.rtype(&g, fs, pi, xs[i])
+    if t == tc.B_STRING:
+      keys.push(xs[i])
+      key(&g, fs, x, p, w, xs[i], &out)
+      i += 1
+    elif t2.is_named(&g, fs, t, "log/slog", "Attr"): attrs.push(xs[i])
+    i += 1
+  if x.no_mixed and keys.len > 0:
+    for a in attrs:
+      if is_group(g, pi, a): continue
+      report(g, x, a, P(g, pi, a), "key-value pairs and attributes should not be mixed", &out)
+      break
+  if x.kv_only:
+    for a in attrs:
+      if is_group(g, pi, a): continue
+      report(g, x, a, P(g, pi, a), "attributes should not be used", &out)
+      break
+  if x.attr_only and keys.len > 0: report(g, x, keys[0], P(g, pi, keys[0]), "key-value pairs should not be used", &out)
+  if x.sep_lines:
+    var all: [Int] = []
+    for k in keys: all.push(k)
+    for a in attrs: all.push(a)
+    if all.len > 1:
+      var prev = t2.line(p, g, pi, all[0], P(g, pi, all[0]))
+      for j in 1..all.len:
+        let cur = t2.line(p, g, pi, all[j], P(g, pi, all[j]))
+        if cur == prev:
+          report(g, x, all[j], P(g, pi, all[j]), "arguments should be put on separate lines", &out)
+          break
+        prev = cur
+
+fn is_group(g: tc.Prog, pi: Int, a: Int) -> Bool:
+  if K(g, pi, a) != ast.N_CALL: return false
+  return full_name(g, static_callee(g, pi, a)) == "log/slog.Group"
+
+fn attr_key(var g: tc.Prog, fs: Fs, x: SL, p: pkg.Pkg, w: vet.Walk, cl: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  let es = t2.items(g, pi, g.pk[pi].t.b[cl])
+  if es.len == 1:
+    let kv = es[0]
+    if K(g, pi, kv) == ast.N_KEYVALUE and is_key_ident(g, pi, kv): key(&g, fs, x, p, w, g.pk[pi].t.b[kv], &out)
+  elif es.len == 2:
+    if K(g, pi, es[0]) == ast.N_KEYVALUE and is_key_ident(g, pi, es[0]): key(&g, fs, x, p, w, g.pk[pi].t.b[es[0]], &out)
+    elif K(g, pi, es[1]) == ast.N_KEYVALUE and is_key_ident(g, pi, es[1]): key(&g, fs, x, p, w, g.pk[pi].t.b[es[1]], &out)
+    else: key(&g, fs, x, p, w, es[0], &out)
+
+fn is_key_ident(g: tc.Prog, pi: Int, kv: Int) -> Bool:
+  let k = g.pk[pi].t.a[kv]
+  return K(g, pi, k) == ast.N_IDENT and NM(g, pi, k) == "Key"
+
+# keyName: a string literal, or a constant whose declaration (go/parser's resolution, in the file)
+# has a string literal for its first value; ok false otherwise
+fn key_name(g: tc.Prog, x: SL, p: pkg.Pkg, w: vet.Walk, k0: Int) -> [Str]:
+  let pi = x.pi
+  var k = k0
+  if K(g, pi, k) == ast.N_IDENT:
+    if k >= p.pobj.len: return []
+    let o = p.pobj[k]
+    if o < 0: return []
+    let d = p.pdecl[o]
+    if d < 0 or K(g, pi, d) != ast.N_VALUESPEC: return []
+    let gd = w.parent[d]
+    if gd < 0 or K(g, pi, gd) != ast.N_GENDECL or g.pk[pi].t.f[gd] != K_CONST: return []
+    let vs = t2.items(g, pi, g.pk[pi].t.c[d])
+    if vs.len > 0: k = vs[0]
+  if K(g, pi, k) != ast.N_BASICLIT or g.pk[pi].t.f[k] != T_STRING: return []
+  return [tc.unquote(NM(g, pi, k))]
+
+fn key(var g: tc.Prog, fs: Fs, x: SL, p: pkg.Pkg, w: vet.Walk, k0: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  if x.const_keys:
+    var k = k0
+    if K(g, pi, k) == ast.N_SELECTOR: k = g.pk[pi].t.b[k]
+    var ok = false
+    if K(g, pi, k) == ast.N_IDENT:
+      let o = t2.obj_of(g, pi, k)
+      ok = o >= 0 and g.ok[o] == tc.O_CONST
+    if not ok:
+      let kn = key_name(g, x, p, w, k)
+      let name = kn[0] if kn.len > 0 else ""
+      report(g, x, k, P(g, pi, k), "the " + sc_g1.go_quote(name) + " key should be a constant", &out)
+  if x.case_name != "":
+    let kn = key_name(g, x, p, w, k0)
+    if kn.len > 0:
+      let name = kn[0]
+      let want = convert(name, x.case_name)
+      if name != want:
+        report_fix(g, x, k0, P(g, pi, k0), "keys should be written in " + convert(x.case_name + " case", x.case_name), P(g, pi, k0), E(g, pi, k0), sc_g1.go_quote(want), &out)
+  if x.allowed.len > 0:
+    let kn = key_name(g, x, p, w, k0)
+    if kn.len > 0 and not (kn[0] in x.allowed): report(g, x, k0, P(g, pi, k0), "the " + sc_g1.go_quote(kn[0]) + " key is not allowed and should not be used", &out)
+  if x.forbidden.len > 0:
+    let kn = key_name(g, x, p, w, k0)
+    if kn.len > 0 and kn[0] in x.forbidden: report(g, x, k0, P(g, pi, k0), "the " + sc_g1.go_quote(kn[0]) + " key is forbidden and should not be used", &out)
+
+# ---- unicode, as Go's unicode package (through Vu's tables above ASCII)
+
+fn is_letter(r: Int) -> Bool:
+  if r < 128: return (r >= 97 and r <= 122) or (r >= 65 and r <= 90)
+  return chr(r).is_alpha()
+
+fn is_upper(r: Int) -> Bool:
+  if r < 128: return r >= 65 and r <= 90
+  return chr(r).is_upper()
+
+fn is_lower(r: Int) -> Bool:
+  if r < 128: return r >= 97 and r <= 122
+  return chr(r).is_lower()
+
+fn is_number(r: Int) -> Bool:
+  if r < 128: return r >= 48 and r <= 57
+  return chr(r).is_decimal()
+
+fn is_space(r: Int) -> Bool:
+  if r == 9 or r == 10 or r == 11 or r == 12 or r == 13 or r == 32 or r == 0x85 or r == 0xA0: return true
+  return r == 0x1680 or (r >= 0x2000 and r <= 0x200a) or r == 0x2028 or r == 0x2029 or r == 0x202f or r == 0x205f or r == 0x3000
+
+fn is_punct(r: Int) -> Bool:
+  if r < 128: return "!\"#%&'()*,-./:;?@[\\]_{{}}".find(chr(r)) >= 0
+  return r == 0xa1 or r == 0xa7 or r == 0xab or r == 0xb6 or r == 0xb7 or r == 0xbb or r == 0xbf or (r >= 0x2010 and r <= 0x2027) or (r >= 0x2030 and r <= 0x205e) or (r >= 0x3001 and r <= 0x3003)
+
+fn to_upper(r: Int) -> Int:
+  if r >= 97 and r <= 122: return r - 32
+  if r < 128: return r
+  let u = chr(r).upper().codes()
+  return u[0] if u.len == 1 else r
+
+fn to_lower(r: Int) -> Int:
+  if r >= 65 and r <= 90: return r + 32
+  if r < 128: return r
+  let u = chr(r).lower().codes()
+  return u[0] if u.len == 1 else r
+
+fn trim_space(s: Str) -> Str:
+  let cs = s.codes()
+  var a = 0
+  var b = cs.len
+  while a < b and is_space(cs[a]): a += 1
+  while b > a and is_space(cs[b - 1]): b -= 1
+  var out = ""
+  for i in a..b: out += chr(cs[i])
+  return out
+
+# ---- github.com/ettle/strcase v0.2.0: ToSnake, ToKebab, ToCamel, ToPascal (no initialisms)
+
+# 0 noop, 1 split, 2 skip and split
+fn split_fn(prev: Int, curr: Int, next: Int) -> Int:
+  if is_lower(curr): return 0
+  if curr == 95 or curr == 45 or curr == 32 or curr == 9 or curr == 10 or curr == 13 or (curr >= 128 and is_space(curr)): return 2
+  if is_upper(curr):
+    if is_lower(prev): return 1
+    if is_upper(prev) and is_lower(next): return 1
+  if is_number(prev):
+    if (curr == 46 or curr == 44) and is_number(next): return 0
+    if not is_number(curr) and curr != 46: return 1
+  if curr == 46: return 2
+  return 0
+
+fn convert(input: Str, case_name: Str) -> Str:
+  var delim = ""
+  if case_name == "snake": delim = "_"
+  elif case_name == "kebab": delim = "-"
+  let rs = trim_space(input).codes()
+  if rs.len == 0: return ""
+  var b = ""
+  var prev = 0
+  var curr = 0
+  var next = rs[0]
+  var in_word = false
+  var first = true
+  for i in 0..rs.len:
+    prev = curr
+    curr = next
+    next = 0 if i + 1 == rs.len else rs[i + 1]
+    let sp = split_fn(prev, curr, next)
+    if sp == 2:
+      if in_word and delim != "": b += delim
+      in_word = false
+      continue
+    if sp == 1:
+      if in_word and delim != "": b += delim
+      in_word = false
+    if case_name == "snake" or case_name == "kebab": b += chr(to_lower(curr))
+    elif case_name == "pascal":
+      if in_word: b += chr(to_lower(curr))
+      else: b += chr(to_upper(curr))
+    else:
+      if in_word: b += chr(to_lower(curr))
+      elif first:
+        b += chr(to_lower(curr))
+        first = false
+      else: b += chr(to_upper(curr))
+    in_word = true
+  return b

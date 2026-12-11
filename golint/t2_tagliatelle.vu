@@ -1,0 +1,325 @@
+# tagliatelle (github.com/ldez/tagliatelle v0.8.0, as golangci-lint 2.14.0 runs it): struct tag
+# names in a case per tag key (json and yaml camel, header header by default), with extended rules
+# (initialisms), the field name instead of the tag's, ignored fields, and overrides per package
+# (the longest matching prefix of the package path).
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import t2
+import t2_strcase
+
+type Ext:
+  key: Str
+  case_name: Str
+  extra: Bool
+  overrides: {Str: Bool}
+
+type Base:
+  rules: {Str: Str}
+  rkeys: [Str]
+  exts: [Ext]
+  use_field: Bool
+  ignored: [Str]
+  ignore: Bool
+
+fn kids(d: doc.Doc, n: Int) -> [Int]:
+  var out: [Int] = []
+  if n >= 0 and d.kind[n] == doc.K_MAP:
+    for k in d.kids[n]: out.push(k)
+  return out
+
+fn keys_of(d: doc.Doc, n: Int) -> [Str]:
+  var out: [Str] = []
+  if n >= 0 and d.kind[n] == doc.K_MAP:
+    for k in d.keys[n]: out.push(doc.lower(k))
+  return out
+
+fn read_rules(d: doc.Doc, n: Int, var rules: {Str: Str}, var rkeys: [Str]):
+  let ks = keys_of(d, n)
+  let vs = kids(d, n)
+  for i in 0..ks.len:
+    if not (ks[i] in rules): rkeys.push(ks[i] + "")
+    rules[ks[i]] = doc.str_of(d, vs[i], "")
+
+fn read_exts(d: doc.Doc, n: Int) -> [Ext]:
+  var out: [Ext] = []
+  let ks = keys_of(d, n)
+  let vs = kids(d, n)
+  for i in 0..ks.len:
+    var ov: {Str: Bool} = {}
+    let on = doc.get(d, vs[i], "initialism-overrides")
+    let oks = keys_of(d, on)
+    let ovs = kids(d, on)
+    for j in 0..oks.len: ov[oks[j].upper()] = doc.bool_of(d, ovs[j], false)
+    out.push(Ext(ks[i] + "", doc.str_of(d, doc.get(d, vs[i], "case"), ""), doc.bool_of(d, doc.get(d, vs[i], "extra-initialisms"), false), ov))
+  return out
+
+# put e into es, replacing the one with its key
+fn put_ext(var es: [Ext], e: Ext):
+  for i in 0..es.len:
+    if es[i].key == e.key:
+      es[i] = Ext(e.key + "", e.case_name + "", e.extra, copy_map(e.overrides))
+      return
+  es.push(Ext(e.key + "", e.case_name + "", e.extra, copy_map(e.overrides)))
+
+fn copy_map(m: {Str: Bool}) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  for k in m: out[k] = m[k]
+  return out
+
+fn config_for(fs: Fs, c: cfg.Cfg, pkgpath: Str, dir: Str) -> Base:
+  let d = c.d
+  let cs = doc.get(d, cfg.lsettings(c, "tagliatelle"), "case")
+  var rules: {Str: Str} = {}
+  var rkeys: [Str] = ["json", "yaml", "header"]
+  rules["json"] = "camel"
+  rules["yaml"] = "camel"
+  rules["header"] = "header"
+  read_rules(d, doc.get(d, cs, "rules"), &rules, &rkeys)
+  let exts = read_exts(d, doc.get(d, cs, "extended-rules"))
+  let use_field = doc.bool_of(d, doc.get(d, cs, "use-field-name"), false)
+  let ignored = doc.strs_of(d, doc.get(d, cs, "ignored-fields"))
+  let modpath = t2.module_path(fs, dir)
+  var k0: [Str] = []
+  for k in rkeys: k0.push(k + "")
+  var r0: {Str: Str} = {}
+  for k in rkeys: r0[k] = rules[k] + ""
+  var e0: [Ext] = []
+  for e in exts: put_ext(&e0, e)
+  var i0: [Str] = []
+  for x in ignored: i0.push(x + "")
+  var best = Base(r0, k0, e0, use_field, i0, false)
+  if modpath == "": return best
+  var best_len = 0
+  let ovn = doc.get(d, cs, "overrides")
+  var ovs: [Int] = []
+  if ovn >= 0 and d.kind[ovn] == doc.K_SEQ:
+    for o in d.kids[ovn]: ovs.push(o)
+  for o in ovs:
+    let pk = doc.str_of(d, doc.get(d, o, "pkg"), "")
+    var key = join(modpath, pk)
+    if base_name(modpath) == pk: key = modpath + ""
+    if not pkgpath.startswith(key) or key.len < best_len: continue
+    best_len = key.len
+    var r2: {Str: Str} = {}
+    var k2: [Str] = []
+    for k in rkeys:
+      k2.push(k + "")
+      r2[k] = rules[k] + ""
+    read_rules(d, doc.get(d, o, "rules"), &r2, &k2)
+    var e2: [Ext] = []
+    for e in exts: put_ext(&e2, e)
+    for e in read_exts(d, doc.get(d, o, "extended-rules")): put_ext(&e2, e)
+    var ig = doc.strs_of(d, doc.get(d, o, "ignored-fields"))
+    if ig.len == 0: ig = doc.strs_of(d, doc.get(d, cs, "ignored-fields"))
+    best = Base(r2, k2, e2, doc.bool_of(d, doc.get(d, o, "use-field-name"), false), ig, doc.bool_of(d, doc.get(d, o, "ignore"), false))
+  return best
+
+fn base_name(p: Str) -> Str:
+  var s = p + ""
+  while s.len > 1 and s.endswith("/"): s = s[0..s.len - 1]
+  let k = s.rfind("/")
+  if k >= 0: return s[k + 1..s.len]
+  if s == "": return "."
+  return s
+
+# path.Join(a, b)
+fn join(a: Str, b: Str) -> Str:
+  var parts: [Str] = []
+  if a != "": parts.push(a + "")
+  if b != "": parts.push(b + "")
+  if parts.len == 0: return ""
+  return clean("/".join(parts))
+
+# path.Clean
+fn clean(p: Str) -> Str:
+  if p == "": return "."
+  let rooted = p.startswith("/")
+  var out: [Str] = []
+  for seg in p.split("/"):
+    if seg == "" or seg == ".": continue
+    if seg == "..":
+      if out.len > 0 and out[out.len - 1] != "..": out.pop()
+      elif not rooted: out.push("..")
+      continue
+    out.push(seg + "")
+  var s = "/".join(out)
+  if rooted: s = "/" + s
+  if s == "": return "."
+  return s
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let pkgpath = t2.pkg_path(g, pi)
+  let b = config_for(fs, c, pkgpath, cfg.abs_path(c.cwd, p.dir))
+  if b.rkeys.len == 0 and b.exts.len == 0: return
+  if b.ignore: return
+  # (identical diagnostics are reported once)
+  var seen: {Str: Bool} = {}
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    if t.k[n] != ast.N_STRUCTTYPE: continue
+    let fields = t2.items(g, pi, t.a[n])
+    if fields.len == 0: continue
+    var nf = 0
+    for f in fields:
+      let ns = t2.count(g, pi, t.a[f])
+      nf += ns if ns > 0 else 1
+    if nf < 1: continue
+    for f in fields:
+      let tag = t.c[f]
+      if tag <= 0: continue
+      var fname = ""
+      for id in t2.items(g, pi, t.a[f]):
+        let s = t2.nm(g, pi, id)
+        if s != "": fname = s
+      if fname == "":
+        fname = type_name(g, pi, t.b[f])
+        if fname == "":
+          add(&out, &seen, t.file[n], t.pos[n], "unable to get field name: unexpected error: type " + node_type(g, pi, t.b[f]))
+          continue
+      if fname in b.ignored: continue
+      let raw = trim_ticks(t2.nm(g, pi, tag))
+      for e in b.exts: report(g, pi, b, e.key, e.case_name, fname, n, tag, raw, true, e, &out, &seen)
+      let none = Ext("", "", false, {})
+      for k in b.rkeys:
+        if has_ext(b, k): continue
+        report(g, pi, b, k, b.rules[k], fname, n, tag, raw, false, none, &out, &seen)
+
+fn has_ext(b: Base, k: Str) -> Bool:
+  for e in b.exts:
+    if e.key == k: return true
+  return false
+
+# (json.Marshal of the node fails on the cycles go/parser's objects make, and its error is dropped:
+# the text ends with ": ")
+fn node_type(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_INDEX:
+    if t2.count(g, pi, g.pk[pi].t.b[n]) > 1: return "*ast.IndexListExpr: "
+    return "*ast.IndexExpr: "
+  return "*ast.BadExpr: "
+
+fn type_name(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_IDENT: return t2.nm(g, pi, n)
+  if k == ast.N_STAR: return type_name(g, pi, g.pk[pi].t.a[n])
+  if k == ast.N_SELECTOR: return type_name(g, pi, g.pk[pi].t.b[n])
+  return ""
+
+fn trim_ticks(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and s[a] == '`': a += 1
+  while b > a and s[b - 1] == '`': b -= 1
+  return s[a..b]
+
+# reflect.StructTag.Lookup: [value] when found, [] otherwise
+fn lookup(tag0: Str, key: Str) -> [Str]:
+  var tag = tag0 + ""
+  while tag != "":
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..tag.len]
+    if tag == "": break
+    i = 0
+    while i < tag.len and int(tag[i]) > 32 and tag[i] != ':' and tag[i] != '"' and int(tag[i]) != 0x7f: i += 1
+    if i == 0 or i + 1 >= tag.len or tag[i] != ':' or tag[i + 1] != '"': break
+    let name = tag[0..i]
+    tag = tag[i + 1..tag.len]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len: break
+    let qv = tag[0..i + 1]
+    tag = tag[i + 1..tag.len]
+    if key == name:
+      let v = go_unquote(qv)
+      if v.len == 0: break
+      return [v[0]]
+  return []
+
+# strconv.Unquote of a "..." string: [value], or [] when it's invalid
+fn go_unquote(q: Str) -> [Str]:
+  if q.len < 2 or q[0] != '"' or q[q.len - 1] != '"': return []
+  let body = q[1..q.len - 1]
+  if body.find("\\") < 0:
+    if body.find("\n") >= 0: return []
+    return [body + ""]
+  return [tc.unquote(q)]
+
+fn add(var out: [pkg.Issue], var seen: {Str: Bool}, fi: Int, pos: Int, msg: Str):
+  let k = "{fi}:{pos}:{msg}"
+  if k in seen: return
+  seen[k] = true
+  out.push(pkg.Issue(fi, pos, "tagliatelle", msg, out.len))
+
+fn report(g: tc.Prog, pi: Int, b: Base, key: Str, conv: Str, fname: Str, n: Int, tag: Int, raw: Str, ext: Bool, e: Ext, var out: [pkg.Issue], var seen: {Str: Bool}):
+  if conv == "": return
+  let lv = lookup(raw, key)
+  if lv.len == 0: return
+  let parts = lv[0].split(",")
+  var value = parts[0] + ""
+  var flags: [Str] = []
+  for i in 1..parts.len: flags.push(parts[i] + "")
+  if value == "-": return
+  if key == "xml" and (value.find(">") >= 0 or value.find(":") >= 0): return
+  if key == "json" and "embed" in flags: return
+  if "inline" in flags: return
+  if value == "": value = fname + ""
+  let t = g.pk[pi].t
+  var ok = true
+  var expected = value + ""
+  if b.use_field: expected = fname + ""
+  let want = convert(conv, ext, e, expected, &ok)
+  if not ok:
+    add(&out, &seen, t.file[n], t.pos[n], key + "(" + conv + "): unsupported case: " + conv)
+    return
+  if value != want: add(&out, &seen, t.file[tag], t.pos[tag], key + "(" + conv + "): got '" + value + "' want '" + want + "'")
+
+fn convert(conv: Str, ext: Bool, e: Ext, s: Str, var ok: Bool) -> Str:
+  if not ext:
+    if conv == "camel": return t2_strcase.without(s, 0, t2_strcase.CAMEL)
+    if conv == "pascal": return t2_strcase.without(s, 0, t2_strcase.TITLE)
+    if conv == "kebab": return t2_strcase.without(s, 45, t2_strcase.LOWER)
+    if conv == "snake": return t2_strcase.without(s, 95, t2_strcase.LOWER)
+    let gi = t2_strcase.golint()
+    if conv == "goCamel": return t2_strcase.with_inits(s, 0, t2_strcase.CAMEL, gi, true, true)
+    if conv == "goPascal": return t2_strcase.with_inits(s, 0, t2_strcase.TITLE, gi, true, true)
+    if conv == "goKebab": return t2_strcase.with_inits(s, 45, t2_strcase.LOWER, gi, true, true)
+    if conv == "goSnake": return t2_strcase.with_inits(s, 95, t2_strcase.LOWER, gi, true, true)
+    if conv == "upperSnake": return t2_strcase.without(s, 95, t2_strcase.UPPER)
+    if conv == "header": return t2_strcase.without(s, 45, t2_strcase.TITLE)
+    if conv == "upper": return s.upper()
+    if conv == "lower": return s.lower()
+    ok = false
+    return ""
+  var ov = copy_map(e.overrides)
+  if e.extra:
+    let st = ["AMQP", "DB", "GID", "LHS", "RHS", "RTP", "SIP", "TS"]
+    let sv = [true, true, true, false, false, true, true, true]
+    for i in 0..st.len:
+      if not (st[i] in ov): ov[st[i]] = sv[i]
+  let golang = e.case_name.startswith("go")
+  var inits: {Str: Bool} = {}
+  if golang:
+    inits = t2_strcase.golint()
+    for k in ov: inits[k] = ov[k]
+  else: inits = ov
+  var cn = e.case_name + ""
+  if golang: cn = cn[2..cn.len]
+  cn = cn.lower()
+  if cn == "camel": return t2_strcase.with_inits(s, 0, t2_strcase.CAMEL, inits, true, false)
+  if cn == "pascal": return t2_strcase.with_inits(s, 0, t2_strcase.TITLE, inits, true, false)
+  if cn == "kebab": return t2_strcase.with_inits(s, 45, t2_strcase.LOWER, inits, true, false)
+  if cn == "snake": return t2_strcase.with_inits(s, 95, t2_strcase.LOWER, inits, true, false)
+  if cn == "uppersnake": return t2_strcase.with_inits(s, 95, t2_strcase.UPPER, inits, true, false)
+  if cn == "header": return t2_strcase.with_inits(s, 45, t2_strcase.TITLE, inits, true, false)
+  if cn == "upper": return t2_strcase.with_inits(s, 0, t2_strcase.UPPER, inits, true, false)
+  if cn == "lower": return t2_strcase.with_inits(s, 0, t2_strcase.LOWER, inits, true, false)
+  ok = false
+  return ""

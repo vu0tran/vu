@@ -5,12 +5,17 @@ Native `vgolint` accepts the command line and configuration of
 Unsupported linters and rules can leave gaps. Set `VGOLINT_REQUIRE_ALL=1`
 to reject known gaps. `CI=true` and `CI=1` also enable strict checks.
 
-Strict runs use `go list -export` with the selected packages, build tags
-and test setting. Cache reads overlap compilation. A package the compiler
-rejects (an undefined name, a wrong return type, a parse error) is reported
-as golangci-lint reports it: one `typecheck` issue per package, at line 1 of
-its first file, with the go command's errors as the text, and no other
-linter's issues; no fixes are applied. Runs that aren't strict don't compile. Scoped cache keys
+Strict runs with a linter that loads types (golangci-lint's `WithLoadForGoAnalysis` ones; not the
+formatters, revive, misspell and the other syntax-only linters) use `go list -e -export` with the
+selected packages, build tags and test setting. Cache reads overlap compilation. A package the
+compiler or the go command rejects (an undefined name, a wrong return type, a parse error, files of
+two packages, an import cycle, a missing module) is reported as golangci-lint reports it: `typecheck`
+issues (the compiler's errors as one issue at line 1 of the package's first file, positioned load
+errors at their position, go/types' `could not import` for a dependency outside the patterns), and
+no other linter's issues; no fixes are applied. In every run, strict or not, a file that doesn't
+parse gives go/parser's errors as `typecheck` issues and two package names in one folder go list's
+error, alone, and when a linter loads types the go command's compile errors of those packages too.
+Runs that aren't strict don't compile otherwise. Scoped cache keys
 include local dependency sources. The default worker count honors
 `GOMAXPROCS` or the Linux cgroup v2 CPU quota.
 
@@ -470,7 +475,30 @@ it (`golangci-lint cache clean`) before comparing.
 | `version`, `--version` | prints `golangci-lint has version 2.14.0 built with vgolint (Vu) ...` |
 | `config path`, `config verify` | path: supported; verify: loads and validates the config (no JSON-schema check) |
 | `cache clean`, `cache status` | vgolint's own cache |
-| `fmt`, `migrate`, `custom`, `formatters` | not yet |
+| `fmt` | supported (below): gofmt, gofumpt, goimports, swaggo, gci and golines |
+| `formatters [-E x,y] [--json]` | the formatters your config enables and disables (golangci-lint's text and JSON) |
+| `migrate [-c FILE] [--format yaml\|toml\|json] [--skip-validation]` | v1 config to v2: same output file, `.bck` backup, warnings, schema check and messages as golangci-lint 2.14.0 |
+| `custom` | reads and checks `.custom-gcl.yml` like golangci-lint, then stops: building a custom binary needs downloads (use golangci-lint custom) |
+| `completion bash\|zsh\|fish\|powershell` | golangci-lint's completion scripts |
+| `help`, `-h` on any command | golangci-lint's help text and cobra's flag/argument errors |
+
+### `fmt`
+
+`-c/--config`, `--no-config`, `-E/--enable` (replaces `formatters.enable`), `-d/--diff`,
+`--diff-colored`, `--stdin`, file and folder arguments; `formatters.settings` and
+`formatters.exclusions` (`paths`, `warn-unused`, `generated: lax|strict|disable`). Files are walked,
+written, diffed (`--diff-colored` with chroma's escapes) and reported as golangci-lint 2.14.0 does:
+the same messages for bad flags and configs, warnings for files that don't parse
+(`(NAME) formatting file PATH: ERR`, go/parser's error list with its "(and N more errors)"), exit
+code 1 when `--diff` found something. The formatters run in golangci-lint's order (gofmt, gofumpt,
+goimports, swaggo, gci, golines) and the same chain formats the files `run --fix` changes.
+goimports (and swaggo, which ends with it) fixes imports as x/tools v0.50.0's imports.Process does
+with golangci-lint's settings: unused imports removed, missing ones added from the standard library,
+the package's other files and the module resolver's scan (GOROOT, the main modules, their
+dependencies, then the whole module cache, nearest first), `local-prefixes` grouping. Where two
+standard packages export every name a file uses from one (text/template and html/template, go/scanner
+and text/scanner), golangci-lint picks by iterating a Go map, differently from run to run; vgolint
+takes the first in x/tools' manifest order.
 
 ### `run` flags
 
@@ -511,7 +539,12 @@ Bad usage gives golangci-lint's messages and exit code 3 (`unknown flag`, `inval
   disable|settings|exclusions` (`generated: strict|lax|disable`, `presets`, `rules` with
   `path/path-except/text/source/linters`, `paths`, `paths-except`, `warn-unused`),
   `issues.max-*|uniq-by-line|new*|whole-files|fix`, `severity.default|rules`, `formatters.enable|
-  settings|exclusions.paths` (gofmt's `simplify` and `rewrite-rules`). Flags override the file; `-E/-D/--build-tags` append, as in golangci-lint.
+  settings|exclusions` (gofmt's `simplify` and `rewrite-rules`; goimports' `local-prefixes`;
+  gofumpt's `module-path`, `extra-rules` with its deprecation warning, `extra.*`, the language
+  version from `run.go` or go.mod; gci's `sections` with golangci-lint's default tail, `custom-order`,
+  `no-lex-order` (`no-inline-comments` and `no-prefix-comments` are read but, as in gci v0.13.7,
+  change nothing); golines' `max-len`, `tab-len`,
+  `shorten-comments`, `reformat-tags`, `chain-split-dots`). Flags override the file; `-E/-D/--build-tags` append, as in golangci-lint.
 - Validation with golangci-lint's messages: exclusion rules (two conditions, path vs path-except,
   regexps), presets, sort-order, path-mode, relative-path-mode, modules-download-mode, durations,
   severity rules, unknown linters and groups.
@@ -550,23 +583,23 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 
 | linter | configs enabling it | vgolint |
 |---|---:|---|
-| govet | 216 | golangci-lint 2.14.0's default analyzers (`loopclosure` fires only before Go 1.22); not the non-default atomicalign, deepequalerrors, fieldalignment, findcall, httpmux, inline, nilness, reflectvaluecompare, shadow, sortslice, unusedwrite; `enable/disable/enable-all/disable-all` |
+| govet | 216 | all of golangci-lint 2.14.0's analyzers: the defaults (inline among them; `loopclosure` fires only before Go 1.22) and the non-default atomicalign, deepequalerrors, fieldalignment, findcall, httpmux, nilness and unusedwrite (on the SSA), reflectvaluecompare, shadow, sortslice; `enable/disable/enable-all/disable-all`, `settings` (shadow's strict, findcall's name, inline's allow_binding_decl); their suggested fixes |
 | ineffassign | 210 | yes |
 | staticcheck | 206 | all 161 of v0.8.1's checks, as staticcheck v0.8.1 has them; `checks` (globs, `-X`, golangci-lint's defaults), `dot-import-whitelist`, `initialisms` |
 | unused | 196 | yes |
 | errcheck | 168 | yes; `exclude-functions`, `disable-default-exclusions` |
 | misspell | 145 | yes (locale US/UK, ignore-rules, extra-words, mode) |
-| goimports | 132 | yes (`local-prefixes`), as x/tools v0.50.0 on code that compiles |
+| goimports | 132 | yes (`local-prefixes`), x/tools v0.50.0's imports.Process: imports removed and added (standard library, sibling files, the module cache) |
 | unconvert | 132 | yes (fast-math) |
 | revive | 115 | all 105 rules of revive v1.17.0 with their arguments, `exclude` filters, `directives`, severity and confidence (golangci-lint 2.14.0's revive) |
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
-| bodyclose | 94 | not yet |
+| bodyclose | 94 | yes (check-consumption), on an SSA port of x/tools v0.50.0's go/ssa; a `//bodyclose:handled` directive is read only on the linted package's functions |
 | gocritic | 90 | 106 of go-critic v0.15.0's 108 checkers (the 34 default ones and 72 more), settings (checks, tags, enable-all/disable-all, per-checker params, golangci-lint's warnings and errors), `//nolint:gocritic`, `--fix`; not badRegexp, regexpSimplify, or ruleguard with a rules file |
-| gosec | 86 | not yet |
+| gosec | 86 | its AST rules G101-G601 (gosec v2.29.0, all 39), `#nosec`/`//gosec:disable` as golangci-lint configures them, `includes`, `excludes`, `severity`, `confidence`, `config` (G101, G104, G111, G117, the G30x modes, `global`); and its 22 SSA analyzers (G113, G115, G118-G124, G407, G408, G602, G701-G710: the range and taint engines on the SSA, built as gosec builds it) |
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
-| unparam | 77 | not yet |
-| gofumpt | 74 | not yet |
+| unparam | 77 | yes (check-exported), on the same SSA; see Not done for its nondeterminism |
+| gofumpt | 74 | yes (v0.12.0: `module-path`, `extra-rules`, `extra`, the Go version) |
 | copyloopvar | 68 | yes (check-alias; off below Go 1.22) |
 | nakedret | 66 | yes (max-func-lines) |
 | asciicheck | 57 | yes |
@@ -574,7 +607,21 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | predeclared | 35 | yes (ignore, qualified-name) |
 | gocyclo | 31 | yes (min-complexity, `//gocyclo:ignore`) |
 
-Also: lll and depguard (as golangci-lint 2.14.0 runs them), and 54 more of the optional
+Also: lll and depguard (as golangci-lint 2.14.0 runs them), and the formatters gci (v0.13.7),
+golines (v0.15.0) and swaggo (swaggo/swag v2.0.0-rc5's comment formatting, then imports.Process) in
+`run`, `run --fix` and `fmt`. Formatters report in cgo files too (with cgo on), as golangci-lint does:
+positions in cgo's output, no fixes.
+
+The long tail from nestif to
+zerologlint, with all their settings unless Not done says otherwise: nestif, nilerr, nilnesserr,
+nilnil, nlreturn, noctx, noinlineerr, nonamedreturns, nosprintfhostport, paralleltest, perfsprint,
+prealloc, promlinter, protogetter, reassign, recvcheck, rowserrcheck, sloglint, spancheck,
+sqlclosecheck, tagalign, tagliatelle, testableexamples, testifylint, testpackage, thelper,
+tparallel, unqueryvet, usestdlibvars, usetesting, varnamelen, wastedassign, wrapcheck, wsl_v5,
+zerologlint (nilerr, noctx, tparallel, rowserrcheck, sqlclosecheck, nilnesserr and zerologlint on
+the same SSA, wastedassign on its own naive build of it).
+
+And 54 more of the optional
 linters with their settings and fixes: arangolint, asasalint, bidichk, canonicalheader,
 clickhouselint, containedctx, cyclop, decorder, dupl, dupword, durationcheck,
 embeddedstructfieldcheck, err113, errchkjson, errname, errorlint, exhaustive, exhaustruct_v5,
@@ -588,6 +635,16 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
 (`VGOLINT_QUIET=1` silences it); nolintlint then doesn't judge directives naming them.
 
 ## Parity
+
+- Formatters (2026-12-11), `fmt -d` over copies of x/tools v0.50.0, x/net v0.59.0, x/crypto
+  v0.57.0 and x/mod v0.41.0 (2370 files), byte for byte (stdout, stderr, exit code) under each
+  config: gofmt, goimports, gofumpt (plain, all extras, Go 1.12), gci (default; custom order with
+  three sections; seven with localmodule outside a module: the same error), the four together, golines (default; max-len 80 with
+  tab-len 8 and shorten-comments; 120 with reformat-tags and chain-split-dots off; 60 with
+  shorten-comments; 60 after all four other formatters), and no formatter. `run` (text and JSON)
+  and `run --fix` identical on each module with gofumpt, gci, golines and all of them. Also
+  identical: gofumpt's 100 testdata files, gci's 19 cases, golines' 25 testdata files and 15
+  hand-written ones under seven golines settings, and `tools/fixcases` (gofumpt, gci, golines).
 
 - Default linters (`default: standard`), no limits, against golangci-lint 2.5.0 (2026-11-09):
   - golang.org/x/{tools (go, internal, refactor), net, text, crypto, mod, sync}: 3151 of the 3151
@@ -617,12 +674,48 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   error on stderr and exit code 3; bolt, gopher-lua and synth differ by SA4006/SA4009/SA5011/SA4017,
   testify and websocket by which errcheck issues the 50-per-linter limit keeps; the rest differ only by the unimplemented SSA checks,
   by which issues the limits keep where golangci-lint's own order isn't stable (above), and on
-  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which doesn't run
-  gosec, leaves alone.
+  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which didn't run
+  gosec when this was measured, left alone (not measured again since gosec's AST rules came).
+- bodyclose and unparam (2026-12-11), against golangci-lint 2.14.0, text, JSON, stderr and exit
+  code: 42 modules (30 http-heavy ones and Go's standard library copied as modules, 12 more from the
+  module cache), with no config and with `check-consumption` and `check-exported` on: bodyclose
+  306 of 306 issues by default, 345 of 345 with check-consumption; unparam 52 of 52 and 239 of 239,
+  none extra. The standard library's default run is left out: golangci-lint reports a typecheck
+  error there, from a different package from run to run. Ten hand-made modules of edge cases
+  (124 unparam and 41 bodyclose issues with the settings on): the same, but for unparam's own
+  nondeterminism (Not done).
+  vgolint's SSA itself, against x/tools v0.50.0's `ssadump` on the 30 modules: 20,683 functions the
+  same, 295 different, none of which changes an issue.
+- The long tail, nestif .. zerologlint (2026-12-11), against golangci-lint 2.14.0, each linter
+  alone (`--enable-only`, limits off), text, JSON with SuggestedFixes, stderr and exit code: its
+  upstream testdata as a module, hand-made adversarial modules, and real code (x/tools, Go's
+  standard library and its tests as modules, the http corpus, and modules the linter is about:
+  protobuf and grpc for protogetter, client_golang for promlinter, pq/sqlx/go-sqlmock/pgx for the
+  SQL ones, the OpenTelemetry SDK for spancheck, zerolog, stripe-go/echo/kin-openapi for the test
+  linters), by default and with settings changed: the same, but for what Not done lists. The 34
+  other than varnamelen at once: x/tools 5,447 issues, the standard library 6,888, redis 1,460, the
+  same.
 - 16 command-line scenarios (subfolders, path prefix/abs, stats, json/checkstyle/sarif with
   severities, exit code, enable-only, groups, limits, `linters`, tests off, tab) and the diff modes
   (`--new`, `--new-from-rev`, `--whole-files`) against golangci-lint: identical but json's
   `SuggestedFixes`.
+
+- goimports' import fixing (2026-12-11), byte for byte against golangci-lint 2.14.0: `fmt -d`
+  on the 150 Go sources of x/tools' own imports tests (882 diff lines), on 20 hand-written cases
+  (comments, named and dot imports, several declarations, cgo, generics, predeclared names, siblings'
+  globals, external tests, internal packages, module deps, outside any module) and on 360 package
+  folders copied from the module cache with their imports dropped, thinned or padded (3 seeds,
+  953 files): identical but for the map-order ties above. `fmt -d` on a copy of x/tools
+  v0.50.0 with 136 files' imports dropped or thinned: 2,410 diff lines identical but one tie. `run`
+  text and JSON and `run --fix` (files written) identical on these and on `tools/impcases` and
+  `tools/fmtcases`.
+- typecheck (2026-12-11): parse errors, mismatched package names, import cycles, missing modules,
+  build constraints, broken dependencies inside and outside the patterns, test files that don't
+  parse, under revive alone, misspell alone, the standard set and a formatter alone, strict
+  (`CI=true`) and not: 125 of 144 cases identical; the rest are the compile errors and go list
+  errors a run doesn't ask the go command for (below) and a `//line` directive in a broken file. With several broken
+  packages golangci-lint reports a different subset on each run (its runner cancels the other
+  packages when the first fails); vgolint reports them all.
 
 ## Speed
 
@@ -655,6 +748,30 @@ costs the no-change run of x/text 99 ms where one entry took 54. Cached and unca
 the same byte for byte (stdout, stderr, exit code) on the 21 corpus modules under the four
 configs, cold and warm (168 runs), and on x/text, net and dns.
 
+Instructions retired (the measure that holds up on a loaded machine), `--no-cache` against
+golangci-lint with an empty cache, 2026-12-11: the long tail (all 35 linters) on x/tools 11.9G against
+47.1G, on the standard library 7.3G against 42.3G. The default set's cost didn't change with them
+(x/tools 2.97G, std 2.90G, before and after).
+
+Formatters, `fmt -d` over the 2370 files above (instructions retired by the whole process, one
+run each; wall times on a loaded machine):
+
+| formatters | golangci-lint | vgolint |
+|---|---:|---:|
+| gofmt | 10.9 G | 5.4 G |
+| goimports | 69.5 G | 11.7 G |
+| gofumpt | 23.4 G | 11.7 G |
+| gci | 22.5 G | 6.5 G |
+| golines | 91.4 G (6.0 s) | 24.4 G (2.0 s) |
+| golines, max-len 80, tab-len 8, shorten-comments | 170.6 G (11.3 s) | 40.5 G (3.4 s) |
+| gofmt, gofumpt, goimports, gci, golines (max-len 60) | 313.7 G (34.3 s) | 77.0 G (6.4 s) |
+
+goimports with import fixing (2026-12-11): `fmt -d` on the copy of x/tools v0.50.0 with 136 files'
+imports dropped or thinned, golangci-lint 2,351.6 G (109.4 s: it scans the module cache again for
+every file that misses an import), vgolint 57.8 G (4.7 s: one scan per run, kept). `run` with
+goimports alone on x/tools as published: 6.41-6.69 G before, 6.83 G after (+3-6%); the standard set
+unchanged (9.85 G).
+
 ## Tools
 
 `tools/gd.py` (default linters vs saved golangci-lint findings), `tools/cmp_cfg.py` (any config),
@@ -665,8 +782,42 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 
 ## Not done
 
-- Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- gosec, bodyclose, unparam and the rest of the long tail.
+- The optional linters before nestif in the alphabet that aren't listed under Coverage.
+- The long tail (nestif .. zerologlint), where it differs from golangci-lint 2.14.0:
+  - unqueryvet's `check-n1-queries`, `check-sql-injection` and `check-tx-leaks` (off by default):
+    turning one on gives the "settings not implemented yet" warning.
+  - Where golangci-lint itself varies from run to run, vgolint picks one answer: varnamelen's,
+    tagliatelle's and wsl_v5's issues on one line (map order, so which one uniq-by-line keeps), promlinter's order across packages with
+    `uniq-by-line: false`, spancheck's two spans in one function, and the order of issues at one
+    position when spancheck or promlinter runs together with other linters.
+  - golangci-lint's crashes aren't reproduced: varnamelen's `ignore-decls` panic (the warning and
+    error lines are, the stack trace line isn't), tagalign on a tag made only of spaces (vgolint
+    accepts it), testifylint's go-require on mutually recursive helpers (vgolint stops at depth 50).
+  - tagliatelle's "unable to get field name" text where golangci-lint embeds the node's JSON.
+  - spancheck: the `[WARN]` lines for invalid signature settings; interface type strings for
+    custom regexes leave out parameter names.
+  - A bad setting (nilnil, reassign) is reported before loading, golangci-lint reports it after:
+    with a load error too, the order differs.
+  - wsl_v5's empty removal prints `"NewText":""`, as golangci-lint does without its cache (with
+    it, `null`).
+  - In files that import "C", JSON `Offset` (golangci-lint counts in cgo's generated file; this is
+    vgolint-wide).
+- goimports: x/tools' module index (modindex) isn't read; golangci-lint 2.14.0 neither created nor
+  read one in these runs (its cache folder stayed empty). GOPATH mode and vendored modules follow x/tools' code but were
+  checked on few cases. golangci-lint's map-order ties between standard packages (above).
+- `fmt --stdin` (or `generated: disable`) on a file without a package clause: go/format formats it
+  as a list of declarations or statements; vgolint warns that it doesn't parse.
+- cgo files' formatter issues: the JSON offset (in cgo's output) counts cgo's header and its
+  `import "C"` rewrite, not its rewrites of `C.x` references before the issue.
+- Outside strict runs (and in runs whose linters only parse), what only the go command finds isn't
+  reported: compile errors, import cycles, imports no module provides, cgo's errors. A `//line`
+  directive in a file that doesn't parse: golangci-lint warns that it can't read the named file.
+- gocritic's ruleguard with a rules file (the ruleguard engine); enabling it gives the
+  skipped-linter warning. badRegexp on patterns of 64 KiB or more (golangci-lint crashes there).
+- `custom` doesn't build (it checks `.custom-gcl.yml`, then stops before the clone and `go build`);
+  help colours on a terminal, the hidden `__complete` command, `version --json/--debug` and
+  `help linters/formatters --json`; with several schema errors `migrate` lists them in document
+  order (golangci-lint's order is random).
 - revive: where golangci-lint itself isn't repeatable vgolint picks one outcome (confusing-naming's
   file of a pair, package-naming's file, the file losing type-checking rules' reports to revive's
   first-caller type error, string-format's shared callback, the order of issues at one position);
@@ -684,13 +835,30 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
   suggestions for an operand it can't print show `?` where golangci-lint prints pointer values.
 - When every enabled linter only needs syntax (funlen, godot, ...), golangci-lint doesn't
   type-check, while vgolint's strict runs still report compile errors as `typecheck` issues.
-- gocritic's badRegexp and regexpSimplify (they need quasilyte/regex's parser), and ruleguard with a
-  rules file (the ruleguard engine); enabling them gives the skipped-linter warning.
-- govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
+- govet's non-default analyzers listed under Coverage.
+- unparam: where golangci-lint itself varies from run to run, vgolint picks one answer. Two issues
+  at one position (a result that is "always X" and "never used") come out of unparam's unstable
+  sort in either order, so uniq-by-line keeps either; vgolint keeps "always X". A file in the
+  folder that doesn't parse is skipped silently where unparam prints the parse error.
+- gosec: rules that depend on the Go version take it from go.mod; gosec's `GOSECGOVERSION`
+  variable isn't read. Where gosec keeps issues or `#nosec` ranges in a map (G602, G124, G123, the
+  order between two analyzers or two rules on one line, overlapping `#nosec` ranges), golangci-lint
+  picks a different issue of a line from run to run; vgolint picks one. Type aliases: go/types
+  keeps them and gosec's type checks don't see through them; vgolint's checker resolves them, so
+  G119, G121, G123 and G124 read the syntax for the common cases (a parameter or allocation
+  written with the alias), not for an alias reached only through other values.
+- govet: `loopclosure` before Go 1.22. inline's conversion of a call's result to a qualified type
+  (`hash.Hash(x)`) breaks the line after the dot the way go/printer does with positions from the
+  callee's compacted file read in the caller's file set; which file golangci-lint's file set
+  starts with can change that (seen once, with several golangci-lint runs at once), vgolint
+  always breaks. stringintconv names an alias's target where go/types names the alias.
+  fieldalignment's fix for a struct with a nested struct whose fields carry line comments: go/printer
+  prints those comments in odd places (the node is printed with positions from another file set)
+  and vgolint drops them (1 of about 1,100 fieldalignment issues in x/net, x/crypto and x/tools).
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
 - Full suggested-fix coverage. Some native fixes combine upstream edits into one replacement.
 - errcheck's `check-type-assertions` and `check-blank`; unused's settings; staticcheck's
   `http-status-code-whitelist`.
-- Outside strict runs, compile errors aren't reported, and parse errors are printed as vgolint's
-  own `typechecking error` lines, not as golangci-lint's `typecheck` issues.
+- The linters list lacks 2.14's clickhouselint and gomodguard_v2 and names exhaustruct where 2.14
+  has exhaustruct_v5.

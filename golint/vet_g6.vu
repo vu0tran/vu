@@ -47,7 +47,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   stdversion(&g, fs, &v, p, roots)
   unsafeptr(&g, fs, &v, nodes)
   waitgroup(&g, &v, nodes)
-  for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank))
+  for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
 
 # ---- helpers
 
@@ -451,7 +451,63 @@ fn hostport_check(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, e: Int, dial
   if dial > 0:
     let dfi = g.pk[pi].t.file[dial]
     suffix = " (passed to net.Dial at L{line_at(p, dfi, g.pk[pi].t.pos[dial])})"
-  vet.report(g, &v, farg, "hostport", "address format " + vet.go_quote(cv.s) + " does not work with IPv6" + suffix)
+  # (the fix: net.JoinHostPort, with a numeric port made a string)
+  let fun = g.pk[pi].t.a[e]
+  var ps = [g.pk[pi].t.pos[fun], g.pk[pi].t.pos[farg]]
+  var es = [g.pk[pi].t.end[fun], g.pk[pi].t.pos[args[1]]]
+  var texts = ["net.JoinHostPort", ""]
+  if cv.s == "%s:%d":
+    let port = args[2]
+    var kport = -1
+    if k(g, pi, port) == ast.N_BASICLIT and g.pk[pi].t.f[port] == T_INT: kport = parse_int0(g.pk[pi].t.names[g.pk[pi].t.s[port]])
+    if kport >= 0:
+      ps.push(g.pk[pi].t.pos[port])
+      es.push(g.pk[pi].t.end[port])
+      texts.push("\"{kport}\"")
+    else:
+      ps.push(g.pk[pi].t.pos[port])
+      es.push(g.pk[pi].t.pos[port])
+      texts.push("fmt.Sprintf(\"%d\", ")
+      ps.push(g.pk[pi].t.end[port])
+      es.push(g.pk[pi].t.end[port])
+      texts.push(")")
+  vet.report_fix(g, &v, farg, "hostport", "address format " + vet.go_quote(cv.s) + " does not work with IPv6" + suffix, pkg.fixes_json([pkg.fix_obj("Replace fmt.Sprintf with net.JoinHostPort", ps, es, texts)]))
+
+# strconv.ParseInt(s, 0, 64) of a Go integer literal, -1 if it fails
+fn parse_int0(lit: Str) -> Int:
+  var s = ""
+  for i in 0..lit.len:
+    if lit[i] != '_': s += lit[i..i + 1]
+  if s.len == 0: return -1
+  var base = 10
+  var i = 0
+  if s.len > 1 and s[0] == '0':
+    let c = s[1]
+    if c == 'x' or c == 'X':
+      base = 16
+      i = 2
+    elif c == 'o' or c == 'O':
+      base = 8
+      i = 2
+    elif c == 'b' or c == 'B':
+      base = 2
+      i = 2
+    else:
+      base = 8
+      i = 1
+  if i >= s.len: return -1
+  var v = 0
+  while i < s.len:
+    let c = s[i]
+    var d = 99
+    if c >= '0' and c <= '9': d = int(c) - 48
+    elif c >= 'a' and c <= 'f': d = int(c) - 87
+    elif c >= 'A' and c <= 'F': d = int(c) - 55
+    if d >= base: return -1
+    if v > (9223372036854775807 - d) / base: return -1
+    v = v * base + d
+    i += 1
+  return v
 
 fn hostport(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, nodes: [Int]):
   let pi = v.pi
@@ -601,6 +657,7 @@ type CB:
   tcnt: [Int]
   tfall: [Int]
   endpos: Int    # the position of the added return (the body's closing brace)
+  outer: {Int: Bool} = {}   # blocks of kinds Unreachable, IfDone, ForDone, ForPost, RangeDone, SelectDone, SwitchDone
 
 fn new_cb(pi: Int) -> CB:
   return CB(pi, [], [], [], [], -1, {}, {}, {}, [], [], [], -1)
@@ -702,6 +759,8 @@ fn obj_noreturn(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, o: Int) -> Bool:
   if o in nr: return nr[o] == 1
   let ki = known_intrinsic(&g, o)
   if opk != nr.get(-1, opk):
+    # (no facts from other packages)
+    if nr.get(-2, 0) == 1: return false
     if ki >= 0: return ki == 1
     if not g.pk[opk].std:
       let obj = depbody.body_func(&g, fs, o)
@@ -752,7 +811,9 @@ fn cstmt(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s0: Int):
     elif ks == ast.N_EXPRSTMT:
       badd(&b, s)
       let x = g.pk[pi].t.a[s]
-      if k(g, pi, x) == ast.N_CALL and not may_return(&g, fs, &nr, pi, x): b.cur = nblock(&b)
+      if k(g, pi, x) == ast.N_CALL and not may_return(&g, fs, &nr, pi, x):
+        b.cur = nblock(&b)
+        b.outer[b.cur] = true
     elif ks == ast.N_DECLSTMT:
       let d = g.pk[pi].t.a[s]
       if k(g, pi, d) == ast.N_GENDECL and g.pk[pi].t.f[d] == K_VAR:
@@ -762,12 +823,14 @@ fn cstmt(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s0: Int):
       if b.cur >= 0: b.br[b.cur] = true
       badd(&b, s)
       b.cur = nblock(&b)
+      b.outer[b.cur] = true
     elif ks == ast.N_BRANCH: cbranch(g, &b, s)
     elif ks == ast.N_BLOCK: cstmts(&g, fs, &nr, &b, g.pk[pi].t.a[s])
     elif ks == ast.N_IF:
       if g.pk[pi].t.a[s] > 0: cstmt(&g, fs, &nr, &b, g.pk[pi].t.a[s])
       let th = nblock(&b)
       let done = nblock(&b)
+      b.outer[done] = true
       var el = done
       let es = g.pk[pi].t.d[s]
       if es > 0: el = nblock(&b)
@@ -820,15 +883,19 @@ fn cbranch(g: tc.Prog, var b: CB, s: Int):
       i -= 1
   elif tok == K_GOTO:
     if l != "": block = label_goto(&b, l)
-  if block < 0: block = nblock(&b)
+  if block < 0:
+    block = nblock(&b)
+    b.outer[block] = true
   bjump(&b, block)
   b.cur = nblock(&b)
+  b.outer[b.cur] = true
 
 fn cswitch(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s: Int, label: Str):
   let pi = b.pi
   if g.pk[pi].t.a[s] > 0: cstmt(&g, fs, &nr, &b, g.pk[pi].t.a[s])
   if g.pk[pi].t.b[s] > 0: badd(&b, g.pk[pi].t.b[s])
   let done = nblock(&b)
+  b.outer[done] = true
   if label != "": b.lbreak[label] = done
   var dbody = -1
   var dfall = -1
@@ -872,6 +939,7 @@ fn ctypeswitch(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s: Int, la
   if g.pk[pi].t.a[s] > 0: cstmt(&g, fs, &nr, &b, g.pk[pi].t.a[s])
   if g.pk[pi].t.b[s] > 0: badd(&b, g.pk[pi].t.b[s])
   let done = nblock(&b)
+  b.outer[done] = true
   if label != "": b.lbreak[label] = done
   var dflt = -1
   for cc in its(g, pi, g.pk[pi].t.c[s]):
@@ -904,6 +972,7 @@ fn cselect(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s: Int, label:
   for cc in cl:
     if g.pk[pi].t.a[cc] > 0: cstmt(&g, fs, &nr, &b, g.pk[pi].t.a[cc])
   let done = nblock(&b)
+  b.outer[done] = true
   if label != "": b.lbreak[label] = done
   var dbody = -1
   var has_d = false
@@ -935,10 +1004,13 @@ fn cfor(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s: Int, label: St
   if g.pk[pi].t.a[s] > 0: cstmt(&g, fs, &nr, &b, g.pk[pi].t.a[s])
   let body = nblock(&b)
   let done = nblock(&b)
+  b.outer[done] = true
   var loop = body
   if g.pk[pi].t.b[s] > 0: loop = nblock(&b)
   var cont = loop
-  if g.pk[pi].t.c[s] > 0: cont = nblock(&b)
+  if g.pk[pi].t.c[s] > 0:
+    cont = nblock(&b)
+    b.outer[cont] = true
   if label != "":
     b.lbreak[label] = done
     b.lcont[label] = cont
@@ -968,6 +1040,7 @@ fn crange(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, var b: CB, s: Int, label: 
   b.cur = loop
   let body = nblock(&b)
   let done = nblock(&b)
+  b.outer[done] = true
   bifelse(&b, body, done)
   b.cur = body
   if label != "":

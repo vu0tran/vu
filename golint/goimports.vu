@@ -16,15 +16,24 @@ import printer
 import gofmt
 import doccmt
 import pkg
+import impfix
+import impenv
+from impenv import IEnv
 from fparse import FT, GENDECL, IMPORTSPEC, IDENT, npos, nend, llen, at
 from scan import K_IMPORT
 
-# The file as goimports formats it; err set when it doesn't parse. names: the package name of each
-# import path (from the type checker), for fix.go's third pass.
-fn process(src: Str, local: Str, names: {Str: Str}, var err: Str) -> Str:
+# The file as imports.Process gives it: fix.go's fixes (impfix.vu, packages found through e), then
+# the formatting above. filename: the path golangci-lint passes (the folder's other files, the
+# packages nearest it).
+fn process(src: Str, filename: Str, local: Str, var e: IEnv, fs: Fs, os: Os, var err: Str) -> Str:
   var t = fparse.parse(src, &err)
   if err.len > 0: return ""
-  set_import_names(&t, names)
+  var ferr = ""
+  let fixes = impfix.get_fixes(t, &e, fs, os, filename, &ferr)
+  if ferr.len > 0:
+    err = ferr
+    return ""
+  impfix.apply(&t, fixes)
   merge_imports(&t)
   sort_imports(&t, local)
   let breaks = spaces_before(t, local)
@@ -53,77 +62,6 @@ fn import_group(local: Str, path: Str) -> Int:
   if first.find(".") >= 0: return 1
   return 0
 
-# path.Base and path.Dir (of clean slash-separated paths, as import paths are)
-fn path_base(p0: Str) -> Str:
-  if p0.len == 0: return "."
-  var p = p0 + ""
-  while p.len > 0 and p[p.len - 1] == '/': p = p[0..p.len - 1]
-  var j = p.len - 1
-  while j >= 0 and p[j] != '/': j -= 1
-  p = p[j + 1..p.len]
-  if p.len == 0: return "/"
-  return p
-
-fn path_dir(p: Str) -> Str:
-  var j = p.len - 1
-  while j >= 0 and p[j] != '/': j -= 1
-  var d = p[0..j + 1]
-  while d.len > 1 and d[d.len - 1] == '/': d = d[0..d.len - 1]
-  if d.len == 0: return "."
-  return d
-
-# whether strconv.Atoi accepts s
-fn atoi_ok(s: Str) -> Bool:
-  var i = 0
-  if s.len > 0 and (s[0] == '+' or s[0] == '-'): i = 1
-  if i >= s.len or s.len - i > 19: return false
-  for k in i..s.len:
-    if s[k] < '0' or s[k] > '9': return false
-  return true
-
-fn not_identifier(r: Int) -> Bool:
-  if (r >= 97 and r <= 122) or (r >= 65 and r <= 90) or (r >= 48 and r <= 57) or r == 95: return false
-  if r < 128: return true
-  return not (doccmt.is_letter(r) or doccmt.is_digit(r))
-
-fn assumed_name(path: Str) -> Str:
-  var base = path_base(path)
-  if base.startswith("v") and atoi_ok(base[1..base.len]):
-    let dir = path_dir(path)
-    if dir != ".": base = path_base(dir)
-  if base.startswith("go-"): base = base[3..base.len]
-  var i = 0
-  while i < base.len:
-    var size = 0
-    let r = doccmt.rune_at(base, i, &size)
-    if not_identifier(r): return base[0..i]
-    i += size
-  return base
-
-fn without_version(nm: Str) -> Str:
-  let v = path_base(nm)
-  if v.len > 0 and v[0] == 'v' and atoi_ok(v[1..v.len]) and v.len < nm.len:
-    return path_base(nm[0..nm.len - v.len - 1])
-  return nm
-
-# strings.Trim(s, `"`)
-fn trim_quotes(s: Str) -> Str:
-  var a = 0
-  var b = s.len
-  while a < b and s[a] == '"': a += 1
-  while b > a and s[b - 1] == '"': b -= 1
-  return s[a..b]
-
-# every import spec of the file (f.Imports)
-fn file_imports(t: FT) -> [Int]:
-  var out: [Int] = []
-  let dl = t.c[t.root]
-  for di in 0..llen(t, dl):
-    let d = at(t, dl, di)
-    if t.k[d] != GENDECL or t.tok[d] != K_IMPORT: continue
-    for i in 0..llen(t, t.b[d]): out.push(at(t, t.b[d], i))
-  return out
-
 # S1025 can remove the last qualified reference to fmt.
 fn drop_unused_fmt(src: Str) -> Str throws:
   var err = ""
@@ -147,34 +85,6 @@ fn drop_unused_fmt(src: Str) -> Str throws:
       if end < src.len and src[end] == ';': end += 1
       return src[0..npos(t, node) - 1] + src[end..src.len]
   return src + ""
-
-# The third pass's SetImportName fixes, in sortFixes' order, applied.
-fn set_import_names(var t: FT, names: {Str: Str}):
-  if names.len == 0: return
-  let imps = file_imports(t)
-  var fix_path: [Str] = []
-  var fix_name: [Str] = []
-  for s in imps:
-    if t.b[s] >= 0: continue
-    let lit = t.s[t.c[s]]
-    if lit == "\"C\"": continue
-    let path = trim_quotes(lit)
-    if not (path in names) or names[path].len == 0: continue
-    let ident = without_version(names[path])
-    if ident == assumed_name(path): continue
-    var dup = false
-    for i in 0..fix_path.len:
-      if fix_path[i] == path and fix_name[i] == ident: dup = true
-    if dup: continue
-    fix_path.push(path)
-    fix_name.push(ident)
-  var ord: [Int] = []
-  for i in 0..fix_path.len: ord.push(i)
-  ord.sort(by: fn(a, b) => fix_path[a] < fix_path[b] or (fix_path[a] == fix_path[b] and fix_name[a] < fix_name[b]))
-  for i in ord:
-    for s in imps:
-      if trim_quotes(t.s[t.c[s]]) == fix_path[i]:
-        t.b[s] = fparse.ident_at(&t, npos(t, s), fix_name[i] + "")
 
 # ---- sortimports.go
 
@@ -641,23 +551,9 @@ fn reverse_range(var xs: [Int], a: Int, b: Int):
 
 # ---- golangci-lint's issues (as gofmt's: one per change of the diff)
 
-fn file_issues(src: Str, fi: Int, local: Str, names: {Str: Str}, var out: [pkg.Issue]) -> Str:
+fn file_issues(src: Str, filename: Str, fi: Int, local: Str, var e: IEnv, fs: Fs, os: Os, var out: [pkg.Issue]) -> Str:
   var err = ""
-  let res = process(src, local, names, &err)
+  let res = process(src, filename, local, &e, fs, os, &err)
   if err.len > 0: return err
-  if res == src: return ""
-  let chs = gofmt.changes_of(gofmt.diff(src, res))
-  var starts: [Int] = [0]
-  for i in 0..src.len:
-    if src[i] == '\n' and i + 1 < src.len: starts.push(i + 1)
-  let lc = starts.len
-  for c in chs:
-    var from = c.from
-    if from > lc: from = lc
-    if from < 1: from = 1
-    let start = starts[from - 1]
-    var endo = src.len
-    if c.to < lc: endo = starts[c.to] - 1
-    let fix = pkg.text_fix(start, endo, "\n".join(c.lines), "")
-    out.push(pkg.Issue(fi, start, "goimports", "File is not properly formatted", 0, -1, "", false, fix))
+  gofmt.issues_of(src, res, fi, "goimports", &out)
   return ""

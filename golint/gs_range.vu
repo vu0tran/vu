@@ -1,0 +1,1005 @@
+# gosec v2.29.0's range analysis (analyzers/range_analyzer.go and the helpers of analyzers/util.go
+# that G115 and G602 use) over gossa's SSA. Go's uint64 values are Ints holding the same 64 bits
+# (u_lt and friends compare them as unsigned); int64 arithmetic wraps as Go's does (+% -% *%).
+# A rangeResult is an index into Ra's columns (results are never freed while a function is
+# analyzed: the pool upstream only recycles memory).
+
+import tc
+import gossa
+from gossa import S, V_CONST, V_PARAM, V_BUILTIN, V_FUNC, I_ALLOC, I_PHI, I_CALL, I_BINOP, I_UNOP, I_CONVERT, I_SLICE, I_FIELDADDR, I_INDEXADDR, I_EXTRACT, I_NEXT, I_IF, I_STORE, I_MAKESLICE
+from scan import T_ADD, T_SUB, T_MUL, T_QUO, T_REM, T_AND, T_SHL, T_SHR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ
+
+const MAX_DEPTH = 20
+const MIN_I64 = -9223372036854775807 - 1
+const MAX_I64 = 9223372036854775807
+const MAX_U64 = -1
+
+# operationInfo.op
+const OP_NONE = 0
+const OP_SHL = 1
+const OP_ADD = 2
+const OP_SUB = 3
+const OP_SHR = 4
+const OP_MUL = 5
+const OP_QUO = 6
+const OP_NEG = 7
+const OP_FIELD = 8
+const OP_ALLOC = 9
+
+# ---- uint64 and int64 arithmetic as Go's
+
+fn u_lt(a: Int, b: Int) -> Bool:
+  return (a ^ MIN_I64) < (b ^ MIN_I64)
+
+fn u_le(a: Int, b: Int) -> Bool:
+  return (a ^ MIN_I64) <= (b ^ MIN_I64)
+
+fn u_div(a: Int, b: Int) -> Int:
+  if b < 0:
+    if u_le(b, a): return 1
+    return 0
+  if a >= 0: return a / b
+  var q = ((a >>> 1) / b) << 1
+  let r = a -% q *% b
+  if u_le(b, r): q += 1
+  return q
+
+# whether a*b (as uint64) overflows 64 bits: bits.Mul64's hi != 0
+fn u_mul_over(a: Int, b: Int) -> Bool:
+  if a == 0 or b == 0: return false
+  let ah = a >>> 32
+  let al = a & 0xFFFFFFFF
+  let bh = b >>> 32
+  let bl = b & 0xFFFFFFFF
+  if ah != 0 and bh != 0: return true
+  # (one of the high halves is 0)
+  let lo = al *% bl
+  let mid = ah *% bl +% al *% bh
+  if mid >>> 32 != 0: return true
+  let carry = ((lo >>> 32) +% (mid & 0xFFFFFFFF)) >>> 32
+  return carry != 0
+
+# int64 division (math.MinInt64 / -1 wraps)
+fn s_div(a: Int, b: Int) -> Int:
+  if b == -1: return 0 -% a
+  return a / b
+
+fn s_neg(a: Int) -> Int:
+  return 0 -% a
+
+fn shl(a: Int, n: Int) -> Int:
+  if n >= 64 or n < 0: return 0
+  if n == 0: return a
+  return a *% (1 << n)
+
+# >> on an int64
+fn sar(a: Int, n: Int) -> Int:
+  if n >= 64:
+    if a < 0: return -1
+    return 0
+  return a >> n
+
+# >> on a uint64
+fn shr_u(a: Int, n: Int) -> Int:
+  if n >= 64: return 0
+  return a >>> n
+
+# ---- types
+
+type II:
+  ok: Bool
+  signed: Bool
+  size: Int
+  min: Int
+  max: Int       # uint64 bits
+
+fn basic_of(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  let u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_BASIC: return u
+  return 0
+
+# GetIntTypeInfo (a pointer's element too)
+fn int_info(var g: tc.Prog, fs: Fs, t: Int) -> II:
+  var u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_PTR: u = tc.under(&g, fs, g.ta[u])
+  if u <= 0 or g.tk[u] != tc.TY_BASIC: return II(false, false, 0, 0, 0)
+  if u == tc.B_INT or u == tc.B_INT64: return II(true, true, 64, MIN_I64, MAX_I64)
+  if u == tc.B_INT8: return II(true, true, 8, -128, 127)
+  if u == tc.B_INT16: return II(true, true, 16, -32768, 32767)
+  if u == tc.B_INT32: return II(true, true, 32, -2147483648, 2147483647)
+  if u == tc.B_UINT or u == tc.B_UINT64 or u == tc.B_UINTPTR: return II(true, false, 64, 0, MAX_U64)
+  if u == tc.B_UINT8: return II(true, false, 8, 0, 255)
+  if u == tc.B_UINT16: return II(true, false, 16, 0, 65535)
+  if u == tc.B_UINT32: return II(true, false, 32, 0, 4294967295)
+  return II(false, false, 0, 0, 0)
+
+fn is_unsigned_basic(b: Int) -> Bool:
+  return b >= tc.B_UINT and b <= tc.B_UINTPTR
+
+fn is_uint(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  if v < 0: return false
+  return is_unsigned_basic(basic_of(&g, fs, s.vt[v]))
+
+fn is_integer_type(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let b = basic_of(&g, fs, t)
+  return (b >= tc.B_INT and b <= tc.B_UINTPTR)
+
+fn array_len(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  var u = tc.under(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_PTR: u = tc.under(&g, fs, g.ta[u])
+  if u > 0 and g.tk[u] == tc.TY_ARRAY: return g.tb[u]
+  return -1
+
+# ---- constants
+
+fn is_const(s: S, v: Int) -> Bool:
+  return v >= 0 and s.vk[v] == V_CONST
+
+# whether a constant is a constant.Int (an integer type's zero value is 0)
+fn const_kind_int(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  let c = gossa.const_of(s, v)
+  if c.k == 1: return true
+  if c.k == 0: return is_integer_type(&g, fs, s.vt[v])
+  return false
+
+# GetConstantInt64 (a constant, or -constant)
+fn get_i64(var g: tc.Prog, fs: Fs, s: S, v: Int, var out: Int) -> Bool:
+  if v < 0: return false
+  if s.vk[v] == V_CONST:
+    let c = gossa.const_of(s, v)
+    if c.k == 1 and not c.big:
+      out = c.i
+      return true
+    if c.k == 0 and is_integer_type(&g, fs, s.vt[v]):
+      out = 0
+      return true
+    return false
+  if s.vk[v] == I_UNOP and s.vi[v] == T_SUB:
+    var x = 0
+    if get_i64(&g, fs, s, s.vops[v][0], &x):
+      out = s_neg(x)
+      return true
+  return false
+
+fn get_u64(var g: tc.Prog, fs: Fs, s: S, v: Int, var out: Int) -> Bool:
+  if v < 0 or s.vk[v] != V_CONST: return false
+  let c = gossa.const_of(s, v)
+  if c.k == 0 and is_integer_type(&g, fs, s.vt[v]):
+    out = 0
+    return true
+  if c.k != 1: return false
+  if not c.big:
+    if c.i < 0: return false
+    out = c.i
+    return true
+  let t = c.s
+  if t.len == 0 or t[0] == '-' or t.len > 20: return false
+  if t.len == 20 and t > "18446744073709551615": return false
+  var x = 0
+  for i in 0..t.len:
+    let ch = t[i]
+    if ch < '0' or ch > '9': return false
+    x = x *% 10 +% (int(ch) - 48)
+  out = x
+  return true
+
+# ---- operations (getRealValueFromOperation)
+
+type OpI:
+  v: Int
+  op: Int
+  extra: Int
+  flipped: Bool
+
+fn binop_code(t: Int) -> Int:
+  if t == T_SHL: return OP_SHL
+  if t == T_ADD: return OP_ADD
+  if t == T_SUB: return OP_SUB
+  if t == T_SHR: return OP_SHR
+  if t == T_MUL: return OP_MUL
+  if t == T_QUO: return OP_QUO
+  return OP_NONE
+
+fn real_value(var g: tc.Prog, fs: Fs, s: S, v: Int) -> OpI:
+  if v < 0: return OpI(v, OP_NONE, -1, false)
+  let k = s.vk[v]
+  if k == I_BINOP:
+    let oc = binop_code(s.vi[v])
+    if oc != OP_NONE:
+      var x = 0
+      if get_i64(&g, fs, s, s.vops[v][1], &x): return OpI(s.vops[v][0], oc, s.vops[v][1], false)
+      if get_i64(&g, fs, s, s.vops[v][0], &x): return OpI(s.vops[v][1], oc, s.vops[v][0], true)
+  elif k == I_CONVERT: return real_value(&g, fs, s, s.vops[v][0])
+  elif k == I_UNOP:
+    if s.vi[v] == T_SUB: return OpI(s.vops[v][0], OP_NEG, -1, false)
+    if s.vi[v] == T_MUL:
+      let x = s.vops[v][0]
+      if x >= 0 and s.vk[x] == I_UNOP and s.vi[x] == T_MUL: return real_value(&g, fs, s, x)
+      if x >= 0 and s.vk[x] == I_FIELDADDR: return OpI(x, OP_FIELD, -1, false)
+  elif k == I_FIELDADDR: return OpI(v, OP_FIELD, -1, false)
+  elif k == I_ALLOC: return OpI(v, OP_ALLOC, -1, false)
+  return OpI(v, OP_NONE, -1, false)
+
+# two constants are the same constant.Value of the same type
+fn same_const(var g: tc.Prog, fs: Fs, s: S, a: Int, b: Int) -> Bool:
+  if s.vt[a] != s.vt[b]: return false
+  let ca = gossa.const_of(s, a)
+  let cb = gossa.const_of(s, b)
+  # (an integer's zero value is constant 0, the others' nil or false)
+  var ka = ca.k
+  var kb = cb.k
+  if ka == 0 and is_integer_type(&g, fs, s.vt[a]): ka = 1
+  if kb == 0 and is_integer_type(&g, fs, s.vt[b]): kb = 1
+  if ka != kb: return false
+  if ka == 0: return true
+  if ka == 1:
+    if ca.big or cb.big: return false
+    let ia = ca.i if ca.k == 1 else 0
+    let ib = cb.i if cb.k == 1 else 0
+    return ia == ib
+  if ka == 4: return ca.i == cb.i
+  return false
+
+fn is_equivalent(var g: tc.Prog, fs: Fs, s: S, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if a < 0 or b < 0: return false
+  if s.vk[a] == V_CONST and s.vk[b] == V_CONST: return same_const(&g, fs, s, a, b)
+  if s.vk[a] == I_BINOP and s.vk[b] == I_BINOP:
+    return s.vi[a] == s.vi[b] and is_equivalent(&g, fs, s, s.vops[a][0], s.vops[b][0]) and is_equivalent(&g, fs, s, s.vops[a][1], s.vops[b][1])
+  if s.vk[a] == I_UNOP and s.vk[b] == I_UNOP:
+    return s.vi[a] == s.vi[b] and is_equivalent(&g, fs, s, s.vops[a][0], s.vops[b][0])
+  return false
+
+fn same_or_related(var g: tc.Prog, fs: Fs, s: S, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if a < 0 or b < 0: return false
+  if s.vk[a] == I_EXTRACT and s.vk[b] == I_EXTRACT:
+    return s.vi[a] == s.vi[b] and same_or_related(&g, fs, s, s.vops[a][0], s.vops[b][0])
+  let ra = real_value(&g, fs, s, a)
+  let rb = real_value(&g, fs, s, b)
+  if ra.v == rb.v and ra.op == rb.op: return true
+  let av = ra.v
+  let bv = rb.v
+  if av < 0 or bv < 0: return false
+  if s.vk[av] == I_FIELDADDR and s.vk[bv] == I_FIELDADDR:
+    return s.vi[av] == s.vi[bv] and same_or_related(&g, fs, s, s.vops[av][0], s.vops[bv][0])
+  if s.vk[av] == I_INDEXADDR and s.vk[bv] == I_INDEXADDR:
+    return same_or_related(&g, fs, s, s.vops[av][0], s.vops[bv][0]) and same_or_related(&g, fs, s, s.vops[av][1], s.vops[bv][1])
+  if s.vk[av] == I_UNOP and s.vi[av] == T_MUL and s.vk[bv] == I_UNOP and s.vi[bv] == T_MUL:
+    return same_or_related(&g, fs, s, s.vops[av][0], s.vops[bv][0])
+  return false
+
+# IsRangeCheck
+fn is_range_check(var g: tc.Prog, fs: Fs, s: S, v: Int, x: Int) -> Bool:
+  if v < 0 or s.vk[v] != I_BINOP: return false
+  let op = s.vi[v]
+  if not (op == T_LSS or op == T_LEQ or op == T_GTR or op == T_GEQ or op == T_EQL or op == T_NEQ): return false
+  let cv = real_value(&g, fs, s, x).v
+  let ox = s.vops[v][0]
+  let oy = s.vops[v][1]
+  var left = same_or_related(&g, fs, s, ox, x) or same_or_related(&g, fs, s, ox, cv)
+  if not left:
+    let rv = real_value(&g, fs, s, ox).v
+    if rv == x or (cv >= 0 and rv == cv): left = true
+  var right = same_or_related(&g, fs, s, oy, x) or same_or_related(&g, fs, s, oy, cv)
+  if not right:
+    let rv = real_value(&g, fs, s, oy).v
+    if rv == x or (cv >= 0 and rv == cv): right = true
+  return left or right
+
+# ---- the analyzer
+
+type Ra:
+  minv: [Int] = []
+  maxv: [Int] = []
+  mins: [Bool] = []
+  maxs: [Bool] = []
+  rc: [Bool] = []
+  pos: [[Int]] = []
+  neg: [[Int]] = []
+  cache: {Int: Int} = {}
+  depth: Int = 0
+  vmap: {Int: Bool} = {}
+
+fn reset(var ra: Ra):
+  ra.minv = []
+  ra.maxv = []
+  ra.mins = []
+  ra.maxs = []
+  ra.rc = []
+  ra.pos = []
+  ra.neg = []
+  ra.cache = {}
+  ra.depth = 0
+  ra.vmap = {}
+
+fn acquire(var ra: Ra) -> Int:
+  ra.minv.push(MIN_I64)
+  ra.maxv.push(MAX_U64)
+  ra.mins.push(false)
+  ra.maxs.push(false)
+  ra.rc.push(false)
+  ra.pos.push([])
+  ra.neg.push([])
+  return ra.minv.len - 1
+
+fn copy_from(var ra: Ra, r: Int, o: Int):
+  ra.minv[r] = ra.minv[o]
+  ra.maxv[r] = ra.maxv[o]
+  ra.mins[r] = ra.mins[o]
+  ra.maxs[r] = ra.maxs[o]
+  var p: [Int] = []
+  for x in ra.pos[o]: p.push(x)
+  var n: [Int] = []
+  for x in ra.neg[o]: n.push(x)
+  ra.pos[r] = p
+  ra.neg[r] = n
+  ra.rc[r] = ra.rc[o]
+
+fn min_bounds(a: Int, aset: Bool, b: Int, bset: Bool, unsigned: Bool) -> Int:
+  if not aset: return b
+  if not bset: return a
+  if not unsigned:
+    if a < b: return a
+    return b
+  if u_lt(a, b): return a
+  return b
+
+fn max_bounds(a: Int, aset: Bool, b: Int, bset: Bool, unsigned: Bool) -> Int:
+  if not aset: return b
+  if not bset: return a
+  if not unsigned:
+    if a > b: return a
+    return b
+  if u_lt(b, a): return a
+  return b
+
+fn constrain(var ra: Ra, r: Int, nv: Int, is_min: Bool, unsigned: Bool):
+  if is_min:
+    if not ra.mins[r] or (unsigned and u_lt(ra.minv[r], nv)) or (not unsigned and nv > ra.minv[r]):
+      ra.minv[r] = nv
+      ra.mins[r] = true
+      ra.rc[r] = true
+  else:
+    if not ra.maxs[r] or (unsigned and u_lt(nv, ra.maxv[r])) or (not unsigned and nv < ra.maxv[r]):
+      ra.maxv[r] = nv
+      ra.maxs[r] = true
+      ra.rc[r] = true
+
+fn expand(var ra: Ra, r: Int, nv: Int, is_min: Bool, unsigned: Bool):
+  if is_min:
+    if not ra.mins[r]:
+      ra.minv[r] = nv
+      ra.mins[r] = true
+    elif unsigned:
+      if u_lt(nv, ra.minv[r]): ra.minv[r] = nv
+    elif nv < ra.minv[r]: ra.minv[r] = nv
+  else:
+    if not ra.maxs[r]:
+      ra.maxv[r] = nv
+      ra.maxs[r] = true
+    elif unsigned:
+      if u_lt(ra.maxv[r], nv): ra.maxv[r] = nv
+    elif nv > ra.maxv[r]: ra.maxv[r] = nv
+
+fn explicit(var ra: Ra, r: Int, val: Int):
+  if val < 0: ra.neg[r].push(val)
+  else: ra.pos[r].push(val)
+  ra.minv[r] = val
+  ra.maxv[r] = val
+  ra.mins[r] = true
+  ra.maxs[r] = true
+  ra.rc[r] = true
+
+fn less_or_equal(var ra: Ra, r: Int, val: Int, op: Int, flipped: Bool, success: Bool):
+  if success != flipped:
+    ra.maxv[r] = val
+    if (op == T_LSS and success) or (op == T_LEQ and not success): ra.maxv[r] = ra.maxv[r] -% 1
+    ra.maxs[r] = true
+    ra.rc[r] = true
+  else:
+    ra.minv[r] = val
+    if (op == T_LEQ and not success) or (op == T_LSS and success): ra.minv[r] = ra.minv[r] +% 1
+    ra.mins[r] = true
+    ra.rc[r] = true
+
+fn greater_or_equal(var ra: Ra, r: Int, val: Int, op: Int, flipped: Bool, success: Bool):
+  if success != flipped:
+    ra.minv[r] = val
+    if (op == T_GTR and success) or (op == T_GEQ and not success): ra.minv[r] = ra.minv[r] +% 1
+    ra.mins[r] = true
+    ra.rc[r] = true
+  else:
+    ra.maxv[r] = val
+    if (op == T_GEQ and not success) or (op == T_GTR and success): ra.maxv[r] = ra.maxv[r] -% 1
+    ra.maxs[r] = true
+    ra.rc[r] = true
+
+fn last_instr(s: S, b: Int) -> Int:
+  let ins = s.bins[b]
+  var i = ins.len - 1
+  while i >= 0:
+    if not s.vdead[ins[i]]: return ins[i]
+    i -= 1
+  return -1
+
+fn live_refs(s: S, v: Int) -> [Int]:
+  var out: [Int] = []
+  if v < 0 or v >= s.refs.len: return out
+  for r in s.refs[v]:
+    if not s.vdead[r]: out.push(r)
+  return out
+
+# ResolveRange
+fn resolve(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v: Int, block: Int) -> Int:
+  let key = (v + 1) * 4294967296 + (block + 1)
+  if key in ra.cache: return ra.cache[key]
+  let unsigned = is_uint(&g, fs, s, v)
+  let r = acquire(&ra)
+  if unsigned: ra.minv[r] = 0
+  else: ra.maxv[r] = MAX_I64
+  if v >= 0 and s.vk[v] == I_INDEXADDR:
+    let sub = resolve(&g, fs, s, &ra, s.vops[v][1], s.vblk[v])
+    if ra.rc[sub] and ra.mins[sub] and ra.maxs[sub]:
+      ra.minv[r] = max_bounds(ra.minv[r], ra.mins[r], ra.minv[sub], ra.mins[sub], unsigned)
+      ra.maxv[r] = min_bounds(ra.maxv[r], ra.maxs[r], ra.maxv[sub], ra.maxs[sub], unsigned)
+      ra.mins[r] = true
+      ra.maxs[r] = true
+      ra.rc[r] = true
+  if ra.depth > MAX_DEPTH:
+    ra.cache[key] = r
+    return r
+  ra.depth += 1
+  if is_non_negative(&g, fs, s, &ra, v):
+    ra.minv[r] = 0
+    ra.mins[r] = true
+    ra.rc[r] = true
+  let d = compute(&g, fs, s, &ra, v, block)
+  if ra.rc[d] or ra.mins[d] or ra.maxs[d]:
+    ra.rc[r] = true
+    if ra.mins[d]:
+      ra.minv[r] = max_bounds(ra.minv[r], ra.mins[r], ra.minv[d], ra.mins[d], unsigned)
+      ra.mins[r] = true
+    if ra.maxs[d]:
+      ra.maxv[r] = min_bounds(ra.maxv[r], ra.maxs[r], ra.maxv[d], ra.maxs[d], unsigned)
+      ra.maxs[r] = true
+  # (the conditions of the dominating blocks)
+  var dom = -1
+  if block >= 0: dom = s.bidom[block]
+  while dom >= 0:
+    let li = last_instr(s, dom)
+    if li >= 0 and s.vk[li] == I_IF:
+      var fin = -1
+      var matches = 0
+      let succs = s.bsucc[dom]
+      for i in 0..succs.len:
+        if reachable(s, &ra, succs[i], block, dom):
+          matches += 1
+          let ri = if_edge(&g, fs, s, &ra, li, i == 0, v)
+          if matches == 1: fin = ri
+          else: fin = -1
+      if matches == 1 and fin >= 0:
+        if ra.mins[fin]:
+          ra.minv[r] = max_bounds(ra.minv[r], ra.mins[r], ra.minv[fin], ra.mins[fin], unsigned)
+          ra.mins[r] = true
+        if ra.maxs[fin]:
+          ra.maxv[r] = min_bounds(ra.maxv[r], ra.maxs[r], ra.maxv[fin], ra.maxs[fin], unsigned)
+          ra.maxs[r] = true
+        if ra.rc[fin]: ra.rc[r] = true
+    dom = s.bidom[dom]
+  ra.depth -= 1
+  ra.cache[key] = r
+  return r
+
+# IsReachable (exclude: -1 for none)
+fn reachable(s: S, var ra: Ra, start: Int, target: Int, exclude: Int) -> Bool:
+  if start == target: return true
+  var seen: {Int: Bool} = {}
+  if exclude >= 0: seen[exclude] = true
+  var stack: [Int] = [start]
+  while stack.len > 0:
+    let cur = stack.pop()
+    if cur == target: return true
+    if cur in seen: continue
+    seen[cur] = true
+    for sc in s.bsucc[cur]:
+      if not (sc in seen): stack.push(sc)
+  return false
+
+# getResultRangeForIfEdge
+fn if_edge(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, vif: Int, is_true: Bool, v: Int) -> Int:
+  let r = acquire(&ra)
+  let cond = s.vops[vif][0]
+  if cond >= 0 and s.vk[cond] == I_BINOP and is_range_check(&g, fs, s, cond, v):
+    from_binop(&g, fs, s, &ra, r, cond, v, is_true)
+  return r
+
+# updateResultFromBinOpForValue
+fn from_binop(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, r: Int, bin: Int, v: Int, success: Bool):
+  var flipped = false
+  let rv = real_value(&g, fs, s, v)
+  let cv = rv.v
+  var op = rv
+  var inv = OpI(-1, OP_NONE, -1, false)
+  var mside = -1
+  let obx = s.vops[bin][0]
+  let oby = s.vops[bin][1]
+  let rx = real_value(&g, fs, s, obx)
+  let ry = real_value(&g, fs, s, oby)
+  if is_equivalent(&g, fs, s, obx, v):
+    mside = oby
+    op = OpI(-1, OP_NONE, -1, false)
+  elif is_equivalent(&g, fs, s, oby, v):
+    mside = obx
+    flipped = true
+    op = OpI(-1, OP_NONE, -1, false)
+  elif same_or_related(&g, fs, s, obx, cv):
+    mside = oby
+    if rx.v == cv: inv = rx
+  elif rx.v == cv:
+    mside = oby
+    inv = rx
+  elif same_or_related(&g, fs, s, oby, cv):
+    mside = obx
+    flipped = true
+    if ry.v == cv: inv = ry
+  elif ry.v == cv:
+    mside = obx
+    flipped = true
+    inv = ry
+  else: return
+  var val = 0
+  if not get_i64(&g, fs, s, mside, &val): return
+  if inv.op != OP_NONE:
+    let o = inv.op
+    var e = 0
+    if o == OP_SHL:
+      if get_i64(&g, fs, s, inv.extra, &e) and e >= 0: val = sar(val, e)
+    elif o == OP_ADD:
+      if get_i64(&g, fs, s, inv.extra, &e): val = val -% e
+    elif o == OP_SUB:
+      if get_i64(&g, fs, s, inv.extra, &e):
+        if inv.flipped:
+          val = e -% val
+          flipped = not flipped
+        else: val = val +% e
+    elif o == OP_NEG:
+      val = s_neg(val)
+      flipped = not flipped
+    elif o == OP_SHR:
+      if get_i64(&g, fs, s, inv.extra, &e) and e >= 0: val = shl(val, e)
+    elif o == OP_MUL:
+      if get_u64(&g, fs, s, inv.extra, &e) and e != 0: val = u_div(val, e)
+    elif o == OP_QUO:
+      if get_u64(&g, fs, s, inv.extra, &e) and e != 0:
+        if inv.flipped:
+          if val != 0: val = u_div(e, val)
+          flipped = not flipped
+        else: val = val *% e
+  if op.op != OP_NONE:
+    let o = op.op
+    var e = 0
+    if o == OP_SHL:
+      if get_i64(&g, fs, s, op.extra, &e) and e >= 0: val = shl(val, e)
+    elif o == OP_ADD:
+      if get_i64(&g, fs, s, op.extra, &e): val = val +% e
+    elif o == OP_SUB:
+      if get_i64(&g, fs, s, op.extra, &e):
+        if op.flipped:
+          val = e -% val
+          flipped = not flipped
+        else: val = val -% e
+    elif o == OP_SHR:
+      if get_i64(&g, fs, s, op.extra, &e) and e >= 0: val = sar(val, e)
+    elif o == OP_MUL:
+      if is_uint(&g, fs, s, v):
+        if get_u64(&g, fs, s, op.extra, &e) and e != 0:
+          if u_mul_over(val, e): return
+          val = val *% e
+      else:
+        if get_i64(&g, fs, s, op.extra, &e) and e != 0:
+          if e > 0:
+            if val >= 0:
+              if u_mul_over(val, e): return
+              val = val *% e
+            else:
+              if val < s_div(MIN_I64, e): return
+              val = val *% e
+          else:
+            val = val *% e
+            flipped = not flipped
+    elif o == OP_QUO:
+      if get_i64(&g, fs, s, op.extra, &e) and e > 0:
+        if op.flipped:
+          if val != 0: val = s_div(e, val)
+          flipped = not flipped
+        else: val = s_div(val, e)
+    elif o == OP_NEG:
+      val = s_neg(val)
+      flipped = not flipped
+  let bop = s.vi[bin]
+  if bop == T_LEQ or bop == T_LSS: less_or_equal(&ra, r, val, bop, flipped, success)
+  elif bop == T_GEQ or bop == T_GTR: greater_or_equal(&ra, r, val, bop, flipped, success)
+  elif bop == T_EQL:
+    if success: explicit(&ra, r, val)
+  elif bop == T_NEQ:
+    if not success: explicit(&ra, r, val)
+
+# IsNonNegative
+fn is_non_negative(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v: Int) -> Bool:
+  ra.vmap = {}
+  return nonneg(&g, fs, s, &ra, v)
+
+fn nonneg(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v0: Int) -> Bool:
+  if v0 < 0: return false
+  if v0 in ra.vmap: return true
+  ra.vmap[v0] = true
+  if is_uint(&g, fs, s, v0): return true
+  if rune_slice_elem(&g, fs, s, v0): return true
+  let rv = real_value(&g, fs, s, v0)
+  if rv.op == OP_NEG or rv.op == OP_SUB: return false
+  let v = rv.v
+  if v < 0: return false
+  let k = s.vk[v]
+  if k == I_EXTRACT:
+    let t = s.vops[v][0]
+    if t >= 0 and s.vk[t] == I_NEXT and s.vi[v] == 0: return true
+  elif k == I_CALL:
+    let f = s.vops[v][0]
+    if s.vi[v] < 0 and f >= 0 and s.vk[f] == V_BUILTIN:
+      let name = s.vs[f]
+      if name == "len" or name == "cap": return true
+      if name == "min":
+        for i in 1..s.vops[v].len:
+          if not nonneg(&g, fs, s, &ra, s.vops[v][i]): return false
+        return s.vops[v].len > 1
+      if name == "max":
+        for i in 1..s.vops[v].len:
+          if nonneg(&g, fs, s, &ra, s.vops[v][i]): return true
+        return false
+    let ce = gossa.static_callee(s, v)
+    if ce >= 0:
+      let name = s.fns[ce].name
+      if name.find("UnixMilli") >= 0 or name.find("UnixMicro") >= 0 or name.find("UnixNano") >= 0: return true
+  elif k == I_BINOP:
+    let op = s.vi[v]
+    if op == T_ADD or op == T_MUL or op == T_QUO: return nonneg(&g, fs, s, &ra, s.vops[v][0]) and nonneg(&g, fs, s, &ra, s.vops[v][1])
+    if op == T_REM or op == T_AND or op == T_SHR: return nonneg(&g, fs, s, &ra, s.vops[v][0])
+  elif k == V_CONST:
+    var x = 0
+    if get_i64(&g, fs, s, v, &x) and x >= 0: return true
+  elif k == I_PHI:
+    for e in s.vops[v]:
+      if not nonneg(&g, fs, s, &ra, e):
+        if e >= 0 and s.vk[e] == V_CONST:
+          var x = 0
+          if get_i64(&g, fs, s, e, &x) and x == -1: continue
+        return false
+    return true
+  elif k == I_CONVERT:
+    if is_uint(&g, fs, s, s.vops[v][0]): return true
+  return false
+
+fn rune_slice_elem(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  if s.vk[v] != I_UNOP or s.vi[v] != T_MUL: return false
+  let ia = s.vops[v][0]
+  if ia < 0 or s.vk[ia] != I_INDEXADDR: return false
+  let cv = s.vops[ia][0]
+  if cv < 0 or s.vk[cv] != I_CONVERT: return false
+  if basic_of(&g, fs, s.vt[s.vops[cv][0]]) != tc.B_STRING: return false
+  let su = tc.under(&g, fs, s.vt[cv])
+  if su <= 0 or g.tk[su] != tc.TY_SLICE: return false
+  return basic_of(&g, fs, g.ta[su]) == tc.B_INT32
+
+# ComputeRange
+fn compute(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, v: Int, block: Int) -> Int:
+  let r = acquire(&ra)
+  if v < 0: return r
+  let unsigned = is_uint(&g, fs, s, v)
+  let k = s.vk[v]
+  var c = 0
+  if k == I_BINOP:
+    let op = s.vi[v]
+    let x = s.vops[v][0]
+    let y = s.vops[v][1]
+    if op == T_ADD:
+      if get_i64(&g, fs, s, y, &c):
+        let sub = resolve(&g, fs, s, &ra, x, block)
+        if ra.rc[sub]:
+          if ra.mins[sub]:
+            ra.minv[r] = ra.minv[sub] +% c
+            ra.mins[r] = true
+          if ra.maxs[sub]:
+            ra.maxv[r] = ra.maxv[sub] +% c
+            ra.maxs[r] = true
+          if ra.mins[r] or ra.maxs[r]: ra.rc[r] = true
+      elif get_i64(&g, fs, s, x, &c):
+        let sub = resolve(&g, fs, s, &ra, y, block)
+        if ra.rc[sub]:
+          if ra.mins[sub]:
+            ra.minv[r] = c +% ra.minv[sub]
+            ra.mins[r] = true
+          if ra.maxs[sub]:
+            ra.maxv[r] = c +% ra.maxv[sub]
+            ra.maxs[r] = true
+          if ra.mins[r] or ra.maxs[r]: ra.rc[r] = true
+      else:
+        let sx = resolve(&g, fs, s, &ra, x, block)
+        let sy = resolve(&g, fs, s, &ra, y, block)
+        if ra.rc[sx] or ra.rc[sy]:
+          if ra.mins[sx] and ra.mins[sy]: constrain(&ra, r, ra.minv[sx] +% ra.minv[sy], true, unsigned)
+          if ra.maxs[sx] and ra.maxs[sy]: constrain(&ra, r, ra.maxv[sx] +% ra.maxv[sy], false, unsigned)
+          if ra.mins[r] or ra.maxs[r]: ra.rc[r] = true
+        elif ra.mins[sx] and ra.maxs[sx] and ra.mins[sy] and ra.maxs[sy]:
+          constrain(&ra, r, ra.minv[sx] +% ra.minv[sy], true, unsigned)
+          constrain(&ra, r, ra.maxv[sx] +% ra.maxv[sy], false, unsigned)
+          ra.rc[r] = true
+    elif op == T_SUB:
+      if get_i64(&g, fs, s, y, &c):
+        let sub = resolve(&g, fs, s, &ra, x, block)
+        if ra.rc[sub]:
+          if ra.mins[sub]: constrain(&ra, r, ra.minv[sub] -% c, true, unsigned)
+          if ra.maxs[sub]: constrain(&ra, r, ra.maxv[sub] -% c, false, unsigned)
+      elif get_i64(&g, fs, s, x, &c):
+        let sub = resolve(&g, fs, s, &ra, y, block)
+        if ra.rc[sub]:
+          if ra.maxs[sub]: constrain(&ra, r, c -% ra.maxv[sub], true, unsigned)
+          if ra.mins[sub]: constrain(&ra, r, c -% ra.minv[sub], false, unsigned)
+      else:
+        let sx = resolve(&g, fs, s, &ra, x, block)
+        let sy = resolve(&g, fs, s, &ra, y, block)
+        if ra.rc[sx] or ra.rc[sy]:
+          if ra.mins[sx] and ra.maxs[sy]: constrain(&ra, r, ra.minv[sx] -% ra.maxv[sy], true, unsigned)
+          if ra.maxs[sx] and ra.mins[sy]: constrain(&ra, r, ra.maxv[sx] -% ra.minv[sy], false, unsigned)
+          if ra.mins[r] or ra.maxs[r]: ra.rc[r] = true
+        elif ra.mins[sx] and ra.maxs[sx] and ra.mins[sy] and ra.maxs[sy]:
+          constrain(&ra, r, ra.minv[sx] -% ra.maxv[sy], true, unsigned)
+          constrain(&ra, r, ra.maxv[sx] -% ra.minv[sy], false, unsigned)
+          ra.rc[r] = true
+    elif op == T_MUL:
+      var ok = get_i64(&g, fs, s, y, &c)
+      if not ok: ok = get_i64(&g, fs, s, x, &c)
+      if ok and c != 0:
+        var sub = -1
+        if y >= 0 and s.vk[y] == V_CONST: sub = resolve(&g, fs, s, &ra, x, block)
+        else: sub = resolve(&g, fs, s, &ra, y, block)
+        if ra.rc[sub] or ra.mins[sub] or ra.maxs[sub]:
+          let si = int_info(&g, fs, s.vt[x])
+          if si.signed:
+            if ra.mins[sub] and ra.maxs[sub]:
+              let v1 = ra.minv[sub] *% c
+              let v2 = ra.maxv[sub] *% c
+              var vmin = v1
+              var vmax = v2
+              if vmin > vmax:
+                vmin = v2
+                vmax = v1
+              if s_div(v1, c) == ra.minv[sub]:
+                constrain(&ra, r, vmin, true, false)
+                constrain(&ra, r, vmax, false, false)
+                ra.rc[r] = ra.rc[sub]
+          else:
+            if ra.maxs[sub]:
+              if not u_mul_over(ra.maxv[sub], c):
+                if ra.mins[sub] and ra.rc[sub]: constrain(&ra, r, ra.minv[sub] *% c, true, true)
+                if ra.maxs[sub] and ra.rc[sub]: constrain(&ra, r, ra.maxv[sub] *% c, false, true)
+    elif op == T_SHL:
+      if get_i64(&g, fs, s, y, &c) and c >= 0:
+        let sub = resolve(&g, fs, s, &ra, x, block)
+        if ra.mins[sub]:
+          let nm = shl(ra.minv[sub], c)
+          if shr_u(nm, c) == ra.minv[sub]: constrain(&ra, r, nm, true, unsigned)
+        if ra.maxs[sub]:
+          let nm = shl(ra.maxv[sub], c)
+          if shr_u(nm, c) == ra.maxv[sub]: constrain(&ra, r, nm, false, unsigned)
+    elif op == T_SHR:
+      if get_i64(&g, fs, s, y, &c) and c >= 0:
+        let sub = resolve(&g, fs, s, &ra, x, block)
+        if ra.mins[sub]: constrain(&ra, r, shr_u(ra.minv[sub], c), true, unsigned)
+        if ra.maxs[sub]: constrain(&ra, r, shr_u(ra.maxv[sub], c), false, unsigned)
+        else:
+          let si = int_info(&g, fs, s.vt[x])
+          ra.maxv[r] = shr_u(si.max, c)
+          ra.maxs[r] = true
+          ra.rc[r] = true
+    elif op == T_QUO:
+      if get_i64(&g, fs, s, y, &c) and c != 0:
+        let sub = resolve(&g, fs, s, &ra, x, block)
+        if c > 0:
+          if ra.mins[sub] and ra.rc[sub]: constrain(&ra, r, s_div(ra.minv[sub], c), true, unsigned)
+          if ra.maxs[sub] and ra.rc[sub]: constrain(&ra, r, s_div(ra.maxv[sub], c), false, unsigned)
+        else:
+          if ra.maxs[sub] and ra.rc[sub]: constrain(&ra, r, s_div(ra.maxv[sub], c), true, unsigned)
+          if ra.mins[sub] and ra.rc[sub]: constrain(&ra, r, s_div(ra.minv[sub], c), false, unsigned)
+    elif op == T_REM:
+      if get_i64(&g, fs, s, y, &c) and c > 0:
+        ra.minv[r] = s_neg(c - 1)
+        ra.maxv[r] = c - 1
+        ra.mins[r] = true
+        ra.maxs[r] = true
+        ra.rc[r] = true
+        let sub = resolve(&g, fs, s, &ra, x, block)
+        if ra.mins[sub] and ra.minv[sub] >= 0: ra.minv[r] = 0
+        elif is_non_negative(&g, fs, s, &ra, x): ra.minv[r] = 0
+    elif op == T_AND:
+      if get_i64(&g, fs, s, y, &c) and c >= 0:
+        ra.minv[r] = 0
+        ra.maxv[r] = c
+        ra.mins[r] = true
+        ra.maxs[r] = true
+        ra.rc[r] = true
+      elif get_i64(&g, fs, s, x, &c) and c >= 0:
+        ra.minv[r] = 0
+        ra.maxv[r] = c
+        ra.mins[r] = true
+        ra.maxs[r] = true
+        ra.rc[r] = true
+  elif k == I_UNOP:
+    let op = s.vi[v]
+    let x = s.vops[v][0]
+    if op == T_MUL:
+      if x >= 0 and s.vk[x] == I_ALLOC: return alloc_range(&g, fs, s, &ra, x, block, v)
+      if x >= 0 and s.vk[x] == I_INDEXADDR: return r
+      let sub = resolve(&g, fs, s, &ra, x, block)
+      copy_from(&ra, r, sub)
+    elif op == T_SUB:
+      let sub = resolve(&g, fs, s, &ra, x, block)
+      let si = int_info(&g, fs, s.vt[x])
+      if si.signed and ra.mins[sub] and ra.maxs[sub]:
+        let omin = ra.minv[sub]
+        let omax = ra.maxv[sub]
+        ra.minv[r] = s_neg(omax)
+        ra.maxv[r] = s_neg(omin)
+        ra.mins[r] = true
+        ra.maxs[r] = true
+        ra.rc[r] = ra.rc[sub]
+  elif k == I_CONVERT:
+    let x = s.vops[v][0]
+    let sub = resolve(&g, fs, s, &ra, x, block)
+    if ra.mins[sub] and ra.maxs[sub]:
+      let si = int_info(&g, fs, s.vt[x])
+      if not si.ok: return r
+      let di = int_info(&g, fs, s.vt[v])
+      if not di.ok: return r
+      let nmin = convert_bound(di, ra.minv[sub])
+      let nmax = convert_bound(di, ra.maxv[sub])
+      var valid = false
+      if di.signed:
+        if nmin <= nmax and fits_signed(si, di, ra.minv[sub]) and fits_signed(si, di, ra.maxv[sub]): valid = true
+      else:
+        if u_le(nmin, nmax) and fits_unsigned(si, di, ra.minv[sub]) and fits_unsigned(si, di, ra.maxv[sub]): valid = true
+      if valid:
+        ra.minv[r] = nmin
+        ra.maxv[r] = nmax
+        ra.mins[r] = true
+        ra.maxs[r] = true
+        ra.rc[r] = true
+  elif k == I_CALL:
+    let f = s.vops[v][0]
+    if s.vi[v] < 0 and f >= 0 and s.vk[f] == V_BUILTIN and s.vops[v].len > 1:
+      let name = s.vs[f]
+      if name == "min" or name == "max":
+        for i in 1..s.vops[v].len:
+          let ar = resolve(&g, fs, s, &ra, s.vops[v][i], block)
+          if i == 1: copy_from(&ra, r, ar)
+          elif name == "min":
+            ra.minv[r] = min_bounds(ra.minv[r], ra.mins[r], ra.minv[ar], ra.mins[ar], unsigned)
+            ra.mins[r] = ra.mins[r] and ra.mins[ar]
+            ra.maxv[r] = min_bounds(ra.maxv[r], ra.maxs[r], ra.maxv[ar], ra.maxs[ar], unsigned)
+            ra.maxs[r] = ra.maxs[r] or ra.maxs[ar]
+          else:
+            ra.minv[r] = max_bounds(ra.minv[r], ra.mins[r], ra.minv[ar], ra.mins[ar], unsigned)
+            ra.mins[r] = ra.mins[r] or ra.mins[ar]
+            ra.maxv[r] = max_bounds(ra.maxv[r], ra.maxs[r], ra.maxv[ar], ra.maxs[ar], unsigned)
+            ra.maxs[r] = ra.maxs[r] and ra.maxs[ar]
+        ra.rc[r] = true
+  elif k == I_PHI:
+    for e in s.vops[v]:
+      let sub = resolve(&g, fs, s, &ra, e, block)
+      if ra.mins[sub]: expand(&ra, r, ra.minv[sub], true, unsigned)
+      if ra.maxs[sub]: expand(&ra, r, ra.maxv[sub], false, unsigned)
+  elif k == I_EXTRACT:
+    let t = s.vops[v][0]
+    if s.vi[v] == 0 and t >= 0 and s.vk[t] == I_CALL:
+      let ce = gossa.static_callee(s, t)
+      if ce >= 0 and s.vops[t].len == 4:
+        let name = s.fns[ce].name
+        if name == "ParseInt":
+          if get_i64(&g, fs, s, s.vops[t][3], &c):
+            let sh = c - 1
+            if sh >= 0 and sh < 64:
+              ra.minv[r] = shl(-1, sh)
+              ra.maxv[r] = shl(1, sh) -% 1
+              ra.mins[r] = true
+              ra.maxs[r] = true
+              ra.rc[r] = true
+        elif name == "ParseUint":
+          if get_i64(&g, fs, s, s.vops[t][3], &c):
+            if c == 64: ra.maxv[r] = MAX_U64
+            elif c > 0 and c < 64: ra.maxv[r] = shl(1, c) -% 1
+            ra.minv[r] = 0
+            ra.mins[r] = true
+            ra.maxs[r] = true
+            ra.rc[r] = true
+  elif k == V_CONST:
+    if get_i64(&g, fs, s, v, &c):
+      ra.minv[r] = c
+      ra.maxv[r] = c
+      ra.mins[r] = true
+      ra.maxs[r] = true
+      ra.rc[r] = true
+  return r
+
+fn convert_bound(di: II, val: Int) -> Int:
+  if di.size == 8:
+    var n = val & 0xFF
+    if di.signed and n & 0x80 != 0: n = n | (0 - 256)
+    return n
+  if di.size == 16:
+    var n = val & 0xFFFF
+    if di.signed and n & 0x8000 != 0: n = n | (0 - 65536)
+    return n
+  if di.size == 32:
+    var n = val & 0xFFFFFFFF
+    if di.signed and n & 0x80000000 != 0: n = n | (0 - 4294967296)
+    return n
+  return val
+
+fn fits_signed(si: II, di: II, v: Int) -> Bool:
+  if si.signed: return v >= di.min and (di.size == 64 or v <= di.max)
+  return u_le(v, di.max)
+
+fn fits_unsigned(si: II, di: II, v: Int) -> Bool:
+  if si.signed: return v >= 0 and u_le(v, di.max)
+  return u_le(v, di.max)
+
+# resolveAllocRange
+fn alloc_range(var g: tc.Prog, fs: Fs, s: S, var ra: Ra, alloc: Int, block: Int, load: Int) -> Int:
+  let r = acquire(&ra)
+  if load >= 0 and s.vblk[load] == block:
+    let ins = s.bins[block]
+    var start = -1
+    var i = ins.len - 1
+    while i >= 0:
+      if ins[i] == load:
+        start = i
+        break
+      i -= 1
+    if start >= 0:
+      var j = start - 1
+      while j >= 0:
+        let x = ins[j]
+        if not s.vdead[x] and s.vk[x] == I_STORE and s.vops[x][0] == alloc:
+          let sr = resolve(&g, fs, s, &ra, s.vops[x][1], block)
+          copy_from(&ra, r, sr)
+          ra.rc[r] = ra.rc[sr]
+          return r
+        j -= 1
+  var first = true
+  for ref in live_refs(s, alloc):
+    if s.vk[ref] != I_STORE or s.vops[ref][0] != alloc: continue
+    let sr = resolve(&g, fs, s, &ra, s.vops[ref][1], block)
+    if first:
+      copy_from(&ra, r, sr)
+      if ra.mins[sr] or ra.maxs[sr]: first = false
+    else:
+      let et = gossa.elem_of_ptr(&g, fs, s.vt[alloc])
+      let ue = is_unsigned_basic(basic_of(&g, fs, et))
+      if ra.mins[sr]: expand(&ra, r, ra.minv[sr], true, ue)
+      else: ra.mins[r] = false
+      if ra.maxs[sr]: expand(&ra, r, ra.maxv[sr], false, ue)
+      else: ra.maxs[r] = false
+      ra.rc[r] = ra.rc[r] or ra.rc[sr]
+  if first:
+    ra.minv[r] = 0
+    ra.maxv[r] = 0
+    ra.maxs[r] = true
+  return r
+
+fn explicit_in_range(ra: Ra, r: Int, di: II) -> Bool:
+  for v in ra.pos[r]:
+    if u_le(v, di.max): return true
+  for v in ra.neg[r]:
+    if v >= di.min: return true
+  return false

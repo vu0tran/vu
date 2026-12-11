@@ -1,0 +1,132 @@
+# usestdlibvars (github.com/sashamelentyev/usestdlibvars v1.29.0): string and integer literals the
+# standard library has a name for (http.MethodGet, http.StatusOK, ...), by syntax alone, with
+# golangci-lint's settings (http-method and http-status-code on by default).
+
+import ast
+import tc
+import pkg
+import cfg
+import vet
+import t2
+import t2_usvdata
+from scan import T_STRING, T_INT, T_LSS, T_GTR, T_LEQ, T_GEQ, T_QUO, T_ADD, T_SUB, T_MUL
+
+type Uv:
+  pi: Int
+  flags: {Str: Bool}
+  maps: {Str: {Str: Str}}
+  out: [pkg.Issue]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  var u = Uv(pi, {}, {}, [])
+  u.flags["http-method"] = t2.sbool(c, "usestdlibvars", "http-method", true)
+  u.flags["http-status-code"] = t2.sbool(c, "usestdlibvars", "http-status-code", true)
+  for f in ["time-weekday", "time-month", "time-layout", "crypto-hash", "sql-isolation-level", "tls-signature-scheme", "constant-kind", "time-date-month"]:
+    u.flags[f] = t2.sbool(c, "usestdlibvars", f, false)
+  u.flags["rpc-default-path"] = t2.sbool(c, "usestdlibvars", "default-rpc-path", false)
+  u.maps["http-method"] = t2_usvdata.http_method()
+  u.maps["http-status-code"] = t2_usvdata.http_status()
+  u.maps["time-weekday"] = t2_usvdata.time_weekday()
+  u.maps["time-month"] = t2_usvdata.time_month()
+  u.maps["time-layout"] = t2_usvdata.time_layout()
+  u.maps["crypto-hash"] = t2_usvdata.crypto_hash()
+  u.maps["rpc-default-path"] = t2_usvdata.rpc_path()
+  u.maps["sql-isolation-level"] = t2_usvdata.sql_level()
+  u.maps["tls-signature-scheme"] = t2_usvdata.tls_scheme()
+  u.maps["constant-kind"] = t2_usvdata.constant_kind()
+  u.maps["time-date-month"] = t2_usvdata.time_date_month()
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    let k = t.k[n]
+    if k == ast.N_CALL:
+      let f = t.a[n]
+      if f <= 0 or t.k[f] != ast.N_SELECTOR: continue
+      let x = t.a[f]
+      if x <= 0 or t.k[x] != ast.N_IDENT: continue
+      fun_args(t, &u, t2.nm(g, pi, x), t2.nm(g, pi, t.b[f]), ast.items(t, t.b[n]))
+    elif k == ast.N_BASICLIT:
+      for fl in ["time-weekday", "time-month", "time-layout", "crypto-hash", "rpc-default-path", "sql-isolation-level", "tls-signature-scheme", "constant-kind"]:
+        if u.flags[fl]: check(t, &u, fl, n)
+    elif k == ast.N_COMPOSITE:
+      let ty = t.a[n]
+      if ty <= 0 or t.k[ty] != ast.N_SELECTOR: continue
+      let x = t.a[ty]
+      if x <= 0 or t.k[x] != ast.N_IDENT: continue
+      type_elts(t, &u, t2.nm(g, pi, x), t2.nm(g, pi, t.b[ty]), ast.items(t, t.b[n]))
+    elif k == ast.N_BINARY:
+      let op = t.f[n]
+      if op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ or op == T_QUO or op == T_ADD or op == T_SUB or op == T_MUL: continue
+      let x = t.a[n]
+      let y = t.b[n]
+      if x <= 0 or t.k[x] != ast.N_SELECTOR or y <= 0 or t.k[y] != ast.N_BASICLIT: continue
+      let sn = t2.nm(g, pi, t.b[x])
+      if sn == "StatusCode" and u.flags["http-status-code"]: check(t, &u, "http-status-code", y)
+      elif sn == "Method" and u.flags["http-method"]: check(t, &u, "http-method", y)
+    elif k == ast.N_SWITCH:
+      let tag = t.b[n]
+      if tag <= 0 or t.k[tag] != ast.N_SELECTOR: continue
+      let sn = t2.nm(g, pi, t.b[tag])
+      var fl = ""
+      if sn == "StatusCode" and u.flags["http-status-code"]: fl = "http-status-code"
+      elif sn == "Method" and u.flags["http-method"]: fl = "http-method"
+      if fl == "": continue
+      for cc in ast.items(t, t.c[n]):
+        if t.k[cc] != ast.N_CASE or t.a[cc] <= 0: continue
+        for e in ast.items(t, t.a[cc]):
+          if t.k[e] == ast.N_BASICLIT: check(t, &u, fl, e)
+  for is in u.out: out.push(pkg.Issue(is.file, is.pos, "usestdlibvars", is.msg + "", out.len, -1, "", false, is.fix + ""))
+
+# the args[idx] literal of kind tok, when there are count arguments
+fn lit_arg(t: ast.Ast, args: [Int], count: Int, idx: Int, tok: Int) -> Int:
+  if args.len != count or idx > count - 1: return -1
+  let a = args[idx]
+  if t.k[a] != ast.N_BASICLIT or t.f[a] != tok: return -1
+  return a
+
+fn fun_args(t: ast.Ast, var u: Uv, x: Str, sel: Str, args: [Int]):
+  let m = u.flags["http-method"]
+  let st = u.flags["http-status-code"]
+  if x == "http":
+    if sel == "NewRequest" and m: check(t, &u, "http-method", lit_arg(t, args, 3, 0, T_STRING))
+    elif sel == "NewRequestWithContext" and m: check(t, &u, "http-method", lit_arg(t, args, 4, 1, T_STRING))
+    elif sel == "Error" and st: check(t, &u, "http-status-code", lit_arg(t, args, 3, 2, T_INT))
+    elif sel == "StatusText" and st: check(t, &u, "http-status-code", lit_arg(t, args, 1, 0, T_INT))
+    elif sel == "Redirect" and st: check(t, &u, "http-status-code", lit_arg(t, args, 4, 3, T_INT))
+    elif sel == "RedirectHandler" and st: check(t, &u, "http-status-code", lit_arg(t, args, 2, 1, T_INT))
+  elif x == "httptest":
+    if sel == "NewRequest" and m: check(t, &u, "http-method", lit_arg(t, args, 3, 0, T_STRING))
+  elif x == "syslog": return
+  elif x == "time":
+    if sel == "Date" and u.flags["time-date-month"]: check(t, &u, "time-date-month", lit_arg(t, args, 8, 1, T_INT))
+  elif sel == "WriteHeader" and st: check(t, &u, "http-status-code", lit_arg(t, args, 1, 0, T_INT))
+
+fn type_elts(t: ast.Ast, var u: Uv, x: Str, sel: Str, elts: [Int]):
+  if x == "http":
+    if sel == "Request" and u.flags["http-method"]: check(t, &u, "http-method", lit_elt(t, elts, "Method"))
+    elif sel == "Response" and u.flags["http-status-code"]: check(t, &u, "http-status-code", lit_elt(t, elts, "StatusCode"))
+  elif x == "httptest":
+    if sel == "ResponseRecorder" and u.flags["http-status-code"]: check(t, &u, "http-status-code", lit_elt(t, elts, "Code"))
+
+fn lit_elt(t: ast.Ast, elts: [Int], key: Str) -> Int:
+  for e in elts:
+    if t.k[e] != ast.N_KEYVALUE: continue
+    let kk = t.a[e]
+    if kk <= 0 or t.k[kk] != ast.N_IDENT or t.names[t.s[kk]] != key: continue
+    let v = t.b[e]
+    if v > 0 and t.k[v] == ast.N_BASICLIT: return v
+  return -1
+
+fn check(t: ast.Ast, var u: Uv, fl: Str, lit: Int):
+  if lit <= 0: return
+  let cur = t.names[t.s[lit]].replace("\"", "")
+  var key = cur + ""
+  if fl == "http-method": key = cur.upper()
+  let nv = lookup(u, fl, key)
+  if nv == "": return
+  let fix = pkg.text_fix(t.pos[lit], t.end[lit], nv, "")
+  u.out.push(pkg.Issue(t.file[lit], t.pos[lit], "usestdlibvars", t2.go_quote(cur) + " can be replaced by " + nv, u.out.len, -1, "", false, fix))
+
+fn lookup(u: Uv, fl: Str, key: Str) -> Str:
+  let m = u.maps[fl]
+  if not (key in m): return ""
+  return m[key] + ""

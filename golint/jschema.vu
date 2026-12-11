@@ -1,0 +1,343 @@
+# The JSON-schema check `migrate` runs on a v1 configuration (santhosh-tekuri/jsonschema v6, draft 7,
+# against golangci-lint 2.14.0's golangci.v1.jsonschema.json, schemadata.vu), printed as
+# printValidationDetail prints DetailedOutput(): one line per leaf error, "jsonschema: INSTANCE does not
+# validate with KEYWORD-LOCATION: MESSAGE". The checks run in the library's order; where it walks a Go
+# map (an object's properties, patternProperties) the order is random there, document order here.
+
+import doc
+import migrate
+import schemadata
+
+type Leaf:
+  inst: [Str]
+  kw: Str
+  msg: Str
+
+fn sget(sd: doc.Doc, s: Int, key: Str) -> Int:
+  if s < 0 or sd.kind[s] != doc.K_MAP: return -1
+  for i in 0..sd.keys[s].len:
+    if sd.keys[s][i] == key: return sd.kids[s][i]
+  return -1
+
+# The node a "#/definitions/x" reference names.
+fn deref(sd: doc.Doc, ref: Str) -> Int:
+  var cur = sd.root
+  for part in ref[2..ref.len].split("/"):
+    cur = sget(sd, cur, part.replace("~1", "/").replace("~0", "~"))
+  return cur
+
+fn esc(tok: Str) -> Str:
+  return tok.replace("~", "~0").replace("/", "~1")
+
+# A schema location's token, as the library writes it: JSON-pointer escaped, then url.PathEscape'd.
+fn seg(tok: Str) -> Str:
+  let b = bytes(esc(tok))
+  var out = ""
+  let hx = "0123456789ABCDEF"
+  for c in b:
+    let keep = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '~' or c == '$' or c == '&' or c == '+' or c == ':' or c == '=' or c == '@'
+    if keep: out += str([c])
+    else: out += "%" + hx[int(c) >> 4..(int(c) >> 4) + 1] + hx[int(c) & 15..(int(c) & 15) + 1]
+  return out
+
+# kind/kind.go's quote(): Go's %q with \" turned back into " and ' escaped, in single quotes.
+fn squote(s: Str) -> Str:
+  let q = migrate.quote(s)
+  return "'" + q[1..q.len - 1].replace("\\\"", "\"").replace("'", "\\'") + "'"
+
+fn type_of(t: migrate.MT, n: Int) -> Str:
+  let k = t.kind[n]
+  if k == migrate.K_NIL: return "null"
+  if k == migrate.K_BOOL: return "boolean"
+  if k == migrate.K_INT or k == migrate.K_UINT: return "number"
+  if k == migrate.K_FLOAT:
+    if t.text[n] in ["inf", "-inf", "nan"]: return "invalid"
+    return "number"
+  if k == migrate.K_STR: return "string"
+  if k == migrate.K_SEQ: return "array"
+  if k == migrate.K_MAP: return "object"
+  return "invalid"
+
+fn is_integer(t: migrate.MT, n: Int) -> Bool:
+  let k = t.kind[n]
+  if k == migrate.K_INT or k == migrate.K_UINT: return true
+  if k != migrate.K_FLOAT: return false
+  let f = float(t.text[n]) else 0.5
+  return f == f.trunc()
+
+# A schema scalar's JSON type.
+fn stype(sd: doc.Doc, s: Int) -> Str:
+  let k = sd.kind[s]
+  if k == doc.K_MAP: return "object"
+  if k == doc.K_SEQ: return "array"
+  if k == doc.K_NULL: return "null"
+  if sd.quoted[s]: return "string"
+  if sd.text[s] in ["true", "false"]: return "boolean"
+  if sd.text[s] == "null": return "null"
+  return "number"
+
+fn num(text: Str) -> Float:
+  return float(text) else 0.0
+
+# equals() of an instance value and a schema value.
+fn equals(sd: doc.Doc, t: migrate.MT, n: Int, s: Int) -> Bool:
+  let ty = type_of(t, n)
+  if ty != stype(sd, s): return false
+  if ty == "null": return true
+  if ty == "boolean": return t.text[n] == sd.text[s]
+  if ty == "string": return t.text[n] == sd.text[s]
+  if ty == "number": return num(t.text[n]) == num(sd.text[s])
+  if ty == "array":
+    if t.kids[n].len != sd.kids[s].len: return false
+    for i in 0..t.kids[n].len:
+      if not equals(sd, t, t.kids[n][i], sd.kids[s][i]): return false
+    return true
+  if t.keys[n].len != sd.keys[s].len: return false
+  for i in 0..t.keys[n].len:
+    let other = sget(sd, s, t.keys[n][i])
+    if other < 0 or not equals(sd, t, t.kids[n][i], other): return false
+  return true
+
+# Two instance values (uniqueItems).
+fn same(t: migrate.MT, a: Int, b: Int) -> Bool:
+  let ty = type_of(t, a)
+  if ty != type_of(t, b): return false
+  if ty == "null": return true
+  if ty == "number": return num(t.text[a]) == num(t.text[b])
+  if ty == "boolean" or ty == "string": return t.text[a] == t.text[b]
+  if ty == "array":
+    if t.kids[a].len != t.kids[b].len: return false
+    for i in 0..t.kids[a].len:
+      if not same(t, t.kids[a][i], t.kids[b][i]): return false
+    return true
+  if t.keys[a].len != t.keys[b].len: return false
+  for i in 0..t.keys[a].len:
+    var found = false
+    for j in 0..t.keys[b].len:
+      if t.keys[b][j] == t.keys[a][i]:
+        found = true
+        if not same(t, t.kids[a][i], t.kids[b][j]): return false
+    if not found: return false
+  return true
+
+# fmt's %v of a schema scalar (display()).
+fn display(sd: doc.Doc, s: Int) -> Str:
+  let ty = stype(sd, s)
+  if ty == "string": return squote(sd.text[s])
+  if ty == "array" or ty == "object": return "value"
+  return sd.text[s] + ""
+
+# x/text's English %v and %d of a number: the integer part grouped by thousands.
+fn group(text: Str) -> Str:
+  var s = text
+  var sign = ""
+  if s.startswith("-"):
+    sign = "-"
+    s = s[1..s.len]
+  var frac = ""
+  let dot = s.find(".")
+  if dot >= 0:
+    frac = s[dot..s.len]
+    s = s[0..dot]
+  if s.find("e") >= 0: return text
+  var out = ""
+  var i = s.len
+  while i > 3:
+    out = "," + s[i - 3..i] + out
+    i -= 3
+  return sign + s[0..i] + out + frac
+
+fn fnum(text: Str) -> Str:
+  return group(migrate.go_float(migrate.parse_float(text), "g"))
+
+# The patterns the schema uses, as Go's regexp matches them.
+fn matches(re: Str, s: Str) -> Bool:
+  if re == "^.*$": return s.find("\n") < 0
+  if re == "^.+$": return s.len > 0 and s.find("\n") < 0
+  if re == "^[^.]+$": return s.len > 0 and s.find(".") < 0 and s.find("\n") < 0
+  if re == "^((\\d+h)?(\\d+m)?(\\d+(?:\\.\\d)?s)?|0)$": return timeout_ok(s)
+  return true
+
+fn digits(s: Str, var i: Int) -> Bool:
+  let st = i
+  while i < s.len and s[i] >= '0' and s[i] <= '9': i += 1
+  return i > st
+
+# ^((\d+h)?(\d+m)?(\d+(?:\.\d)?s)?|0)$
+fn timeout_ok(s: Str) -> Bool:
+  if s == "0" or s == "": return true
+  var i = 0
+  for unit in ["h", "m", "s"]:
+    let st = i
+    var j = i
+    if digits(s, &j):
+      if unit == "s" and j < s.len and s[j] == '.':
+        var k = j + 1
+        if k < s.len and s[k] >= '0' and s[k] <= '9':
+          j = k + 1
+      if j < s.len and s[j..j + 1] == unit:
+        i = j + 1
+        continue
+    i = st
+  return i == s.len
+
+fn leaf(var out: [Leaf], iloc: [Str], kw: Str, msg: Str):
+  var il: [Str] = []
+  for x in iloc: il.push(x + "")
+  out.push(Leaf(il, kw + "", msg))
+
+fn with(iloc: [Str], tok: Str) -> [Str]:
+  var r: [Str] = []
+  for x in iloc: r.push(x + "")
+  r.push(tok + "")
+  return r
+
+# validate(): the leaves found for instance n against schema s at keyword location kw; true when none.
+fn check(sd: doc.Doc, t: migrate.MT, n: Int, s: Int, kw: Str, iloc: [Str], var out: [Leaf]) -> Bool:
+  let before = out.len
+  if sd.kind[s] != doc.K_MAP:
+    if sd.text[s] == "false":
+      leaf(&out, iloc, kw, "false schema")
+      return false
+    return true
+  let ty = type_of(t, n)
+  if ty == "invalid":
+    var gt = "time.Time" if t.kind[n] == migrate.K_TIME else "float64"
+    leaf(&out, iloc, kw, "invalid jsonType " + gt)
+    return false
+  let tys = sget(sd, s, "type")
+  if tys >= 0:
+    var want: [Str] = []
+    if sd.kind[tys] == doc.K_SEQ:
+      for k in sd.kids[tys]: want.push(sd.text[k] + "")
+    else: want.push(sd.text[tys] + "")
+    let ok = ty in want or (ty == "number" and "integer" in want and is_integer(t, n))
+    if not ok:
+      var ordered: [Str] = []
+      for x in ["null", "boolean", "number", "integer", "string", "array", "object"]:
+        if x in want: ordered.push(x)
+      leaf(&out, iloc, kw + "/type", "got " + ty + ", want " + " or ".join(ordered))
+      return false
+  let cs = sget(sd, s, "const")
+  if cs >= 0 and not equals(sd, t, n, cs):
+    let d = display(sd, cs)
+    leaf(&out, iloc, kw + "/const", "'const' failed" if d == "value" else "value must be " + d)
+    return false
+  let en = sget(sd, s, "enum")
+  if en >= 0:
+    var matched = false
+    for e in sd.kids[en]:
+      if equals(sd, t, n, e): matched = true
+    if not matched:
+      var prim = true
+      var shown: [Str] = []
+      for e in sd.kids[en]:
+        if sd.kind[e] == doc.K_MAP or sd.kind[e] == doc.K_SEQ: prim = false
+        shown.push(display(sd, e))
+      var msg = "'enum' failed"
+      if prim and shown.len == 1: msg = "value must be " + shown[0]
+      elif prim: msg = "value must be one of " + ", ".join(shown)
+      leaf(&out, iloc, kw + "/enum", msg)
+      return false
+  let ref = sget(sd, s, "$ref")
+  if ref >= 0:
+    return check(sd, t, n, deref(sd, sd.text[ref]), kw + "/$ref", iloc, &out)
+  if ty == "object":
+    let req = sget(sd, s, "required")
+    if req >= 0:
+      var missing: [Str] = []
+      for r in sd.kids[req]:
+        if not (sd.text[r] in t.keys[n]): missing.push(squote(sd.text[r]))
+      if missing.len == 1: leaf(&out, iloc, kw + "/required", "missing property " + missing[0])
+      elif missing.len > 1: leaf(&out, iloc, kw + "/required", "missing properties " + ", ".join(missing))
+    let props = sget(sd, s, "properties")
+    let pats = sget(sd, s, "patternProperties")
+    let addl = sget(sd, s, "additionalProperties")
+    var extra: [Str] = []
+    for i in 0..t.keys[n].len:
+      let k = t.keys[n][i]
+      let val = t.kids[n][i]
+      var evaluated = false
+      let ps = sget(sd, props, k)
+      if ps >= 0:
+        evaluated = true
+        check(sd, t, val, ps, kw + "/properties/" + seg(k), with(iloc, k), &out)
+      if pats >= 0:
+        for j in 0..sd.keys[pats].len:
+          if matches(sd.keys[pats][j], k):
+            evaluated = true
+            check(sd, t, val, sd.kids[pats][j], kw + "/patternProperties/" + seg(sd.keys[pats][j]), with(iloc, k), &out)
+      if not evaluated and addl >= 0:
+        if sd.kind[addl] == doc.K_MAP: check(sd, t, val, addl, kw + "/additionalProperties", with(iloc, k), &out)
+        elif sd.text[addl] == "false": extra.push(squote(k))
+    if extra.len > 0: leaf(&out, iloc, kw + "/additionalProperties", "additional properties " + ", ".join(extra) + " not allowed")
+    let pn = sget(sd, s, "propertyNames")
+    if pn >= 0:
+      for k in t.keys[n]:
+        var tt = migrate.new_mt()
+        let kn = migrate.str_node(&tt, k + "")
+        check(sd, tt, kn, pn, kw + "/propertyNames", [], &out)
+  if ty == "array":
+    if sget(sd, s, "uniqueItems") >= 0 and sd.text[sget(sd, s, "uniqueItems")] == "true" and t.kids[n].len > 1:
+      var found = false
+      for i in 1..t.kids[n].len:
+        if found: break
+        for j in 0..i:
+          if not found and same(t, t.kids[n][i], t.kids[n][j]):
+            leaf(&out, iloc, kw + "/uniqueItems", "items at " + group("{j}") + " and " + group("{i}") + " are equal")
+            found = true
+    let items = sget(sd, s, "items")
+    if items >= 0:
+      for i in 0..t.kids[n].len:
+        check(sd, t, t.kids[n][i], items, kw + "/items", with(iloc, "{i}"), &out)
+  if ty == "string":
+    let pat = sget(sd, s, "pattern")
+    if pat >= 0 and not matches(sd.text[pat], t.text[n]):
+      leaf(&out, iloc, kw + "/pattern", squote(t.text[n]) + " does not match pattern " + squote(sd.text[pat]))
+  if ty == "number":
+    let mn = sget(sd, s, "minimum")
+    if mn >= 0 and num(t.text[n]) < num(sd.text[mn]):
+      leaf(&out, iloc, kw + "/minimum", "minimum: got " + fnum(t.text[n]) + ", want " + fnum(sd.text[mn]))
+  let nt = sget(sd, s, "not")
+  if nt >= 0:
+    var tmp: [Leaf] = []
+    if check(sd, t, n, nt, kw + "/not", iloc, &tmp): leaf(&out, iloc, kw, "'not' failed")
+  let any = sget(sd, s, "anyOf")
+  if any >= 0:
+    var tmp: [Leaf] = []
+    var matched = false
+    for i in 0..sd.kids[any].len:
+      if check(sd, t, n, sd.kids[any][i], kw + "/anyOf/{i}", iloc, &tmp):
+        matched = true
+        break
+    if not matched:
+      for l in tmp: out.push(copy(l))
+  let one = sget(sd, s, "oneOf")
+  if one >= 0:
+    var tmp: [Leaf] = []
+    var first = -1
+    for i in 0..sd.kids[one].len:
+      var mine: [Leaf] = []
+      if check(sd, t, n, sd.kids[one][i], kw + "/oneOf/{i}", iloc, &mine):
+        if first < 0: first = i
+        else:
+          leaf(&out, iloc, kw + "/oneOf", "'oneOf' failed, subschemas {first}, {i} matched")
+          break
+      elif first < 0:
+        for l in mine: tmp.push(copy(l))
+    if first < 0:
+      for l in tmp: out.push(copy(l))
+  return out.len == before
+
+# The lines printValidationDetail prints for the v1 configuration t (root n), "" when it's valid.
+fn validate(t: migrate.MT, n: Int) -> Str:
+  let sd = doc.parse_json(schemadata.v1())
+  var out: [Leaf] = []
+  check(sd, t, n, sd.root, "", [], &out)
+  var lines: [Str] = []
+  for l in out:
+    var toks: [Str] = []
+    for x in l.inst: toks.push(esc(x))
+    let inst = "/".join(toks).replace("/", ".")
+    lines.push("jsonschema: " + migrate.quote(inst) + " does not validate with " + migrate.quote(l.kw) + ": " + l.msg)
+  return "\n".join(lines)

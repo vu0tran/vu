@@ -1,0 +1,315 @@
+# tagalign (github.com/4meepo/tagalign v1.4.4 with alfatraining/structtag v1.0.0, as golangci-lint
+# 2.14.0 runs it): struct tags of consecutive fields aligned in columns, and their keys sorted (by
+# a fixed order, then by name), with a strict style that gives every key its own column.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+import sc_g1
+import printers
+
+type TA:
+  pi: Int
+  align: Bool
+  sort: Bool
+  order: [Str]
+  strict: Bool
+
+type Tag:
+  key: Str
+  value: Str
+
+fn tag_str(t: Tag) -> Str:
+  return t.key + ":" + sc_g1.go_quote(t.value)
+
+fn tags_str(ts: [Tag]) -> Str:
+  var parts: [Str] = []
+  for t in ts: parts.push(tag_str(t))
+  return " ".join(parts)
+
+# structtag.Parse: [error] (one string, "" for none) then the tags as key, value pairs
+fn parse(tag0: Str, var err: Str) -> [Tag]:
+  var out: [Tag] = []
+  var tag = tag0 + ""
+  while tag != "":
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..tag.len]
+    if tag == "": break
+    i = 0
+    while i < tag.len and int(tag[i]) > 32 and tag[i] != ':' and tag[i] != '"' and int(tag[i]) != 0x7f: i += 1
+    if i == 0:
+      err = "bad syntax for struct tag key"
+      return []
+    if i + 1 >= tag.len or tag[i] != ':':
+      err = "bad syntax for struct tag pair"
+      return []
+    if tag[i + 1] != '"':
+      err = "bad syntax for struct tag value"
+      return []
+    let key = tag[0..i]
+    tag = tag[i + 1..tag.len]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len:
+      err = "bad syntax for struct tag value"
+      return []
+    let qv = tag[0..i + 1]
+    tag = tag[i + 1..tag.len]
+    if not valid_quoted(qv):
+      err = "bad syntax for struct tag value"
+      return []
+    out.push(Tag(key + "", tc.unquote(qv)))
+  return out
+
+# whether strconv.Unquote accepts a "..." literal (its escapes)
+fn valid_quoted(q: Str) -> Bool:
+  var i = 1
+  let n = q.len - 1
+  while i < n:
+    let c = q[i]
+    if c == '\n': return false
+    if c != '\\':
+      i += 1
+      continue
+    if i + 1 >= n: return false
+    let e = q[i + 1]
+    if e == 'a' or e == 'b' or e == 'f' or e == 'n' or e == 'r' or e == 't' or e == 'v' or e == '\\' or e == '"':
+      i += 2
+    elif e == 'x':
+      if i + 3 >= n + 1 or not hex(q[i + 2]) or not hex(q[i + 3]): return false
+      i += 4
+    elif e == 'u' or e == 'U':
+      let m = 4 if e == 'u' else 8
+      if i + 1 + m >= n + 1: return false
+      var v = 0
+      for j in 0..m:
+        let h = q[i + 2 + j]
+        if not hex(h): return false
+        v = v * 16 + hexv(h)
+      if v > 0x10FFFF or (v >= 0xD800 and v < 0xE000): return false
+      i += 2 + m
+    elif e >= '0' and e <= '7':
+      if i + 3 >= n + 1: return false
+      var v = 0
+      for j in 0..3:
+        let h = q[i + 1 + j]
+        if h < '0' or h > '7': return false
+        v = v * 8 + (int(h) - 48)
+      if v > 255: return false
+      i += 4
+    else: return false
+  return true
+
+fn hex(c: Byte) -> Bool:
+  return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+
+fn hexv(c: Byte) -> Int:
+  if c >= '0' and c <= '9': return int(c) - 48
+  if c >= 'a' and c <= 'f': return int(c) - 87
+  return int(c) - 55
+
+fn cmp_keys(order: [Str], a: Str, b: Str) -> Int:
+  var oi = -1
+  var oj = -1
+  for i in 0..order.len:
+    if oi < 0 and order[i] == a: oi = i
+    if oj < 0 and order[i] == b: oj = i
+  if oi == -1 and oj == -1:
+    if a < b: return -1
+    if a > b: return 1
+    return 0
+  if oi == -1: return 1
+  if oj == -1: return -1
+  if oi < oj: return -1
+  if oi > oj: return 1
+  return 0
+
+# (slices.SortFunc: insertion sort for the short slices tags make, so stable)
+fn sort_tags(order: [Str], var ts: [Tag]):
+  for i in 1..ts.len:
+    var j = i
+    while j > 0 and cmp_keys(order, ts[j].key, ts[j - 1].key) < 0:
+      let a = Tag(ts[j].key + "", ts[j].value + "")
+      ts[j] = Tag(ts[j - 1].key + "", ts[j - 1].value + "")
+      ts[j - 1] = a
+      j -= 1
+
+fn sort_keys(order: [Str], var ks: [Str]):
+  for i in 1..ks.len:
+    var j = i
+    while j > 0 and cmp_keys(order, ks[j], ks[j - 1]) < 0:
+      let a = ks[j] + ""
+      ks[j] = ks[j - 1] + ""
+      ks[j - 1] = a
+      j -= 1
+
+fn run(g: tc.Prog, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let L = "tagalign"
+  let align = t2.sbool(c, L, "align", true)
+  let sset = t2.sbool(c, L, "sort", true)
+  let order = t2.sstrs(c, L, "order")
+  let sort = sset or order.len > 0
+  if not align and not sort: return
+  let x = TA(pi, align, sort, order, t2.sbool(c, L, "strict", false) and align and sset)
+  let t = g.pk[pi].t
+  # per file: groups of consecutive tagged fields, and single ones
+  for root in t2.roots(g, pi):
+    let fi = t.file[root]
+    var groups: [[Int]] = []
+    var singles: [Int] = []
+    for n in w.nodes:
+      if t.k[n] != ast.N_STRUCTTYPE or t.file[n] != fi: continue
+      let fields = t2.items(g, pi, t.a[n])
+      if fields.len == 0: continue
+      var fs: [Int] = []
+      for i in 0..fields.len:
+        let f = fields[i]
+        if t.c[f] <= 0:
+          split(&fs, &groups, &singles)
+          continue
+        if i > 0:
+          let pf = fields[i - 1]
+          if t.c[pf] <= 0:
+            fs.push(f)
+            continue
+          let pl = pkg.line_of(p.lines[fi], t.pos[t.c[pf]])
+          let l = pkg.line_of(p.lines[fi], t.pos[t.c[f]])
+          if l - pl > 1: split(&fs, &groups, &singles)
+        fs.push(f)
+      split(&fs, &groups, &singles)
+    for gr in groups: group(g, x, gr, &out)
+    for f in singles: single(g, x, f, &out)
+
+fn split(var fs: [Int], var groups: [[Int]], var singles: [Int]):
+  if fs.len > 1:
+    var cp: [Int] = []
+    for f in fs: cp.push(f)
+    groups.push(cp)
+  elif fs.len == 1: singles.push(fs[0])
+  fs = []
+
+fn report(g: tc.Prog, x: TA, f: Int, msg: Str, text: Str, var out: [pkg.Issue]):
+  let t = g.pk[x.pi].t
+  let tag = t.c[f]
+  let a = t.pos[tag]
+  let b = t.end[tag]
+  let m = printers.json_str(msg)
+  let fix = ",\"SuggestedFixes\":[{{\"Message\":" + m + ",\"TextEdits\":[{{\"Pos\":{a},\"End\":{b},\"NewText\":\"" + b64encode(text) + "\"}}]}}]"
+  out.push(pkg.Issue(t.file[tag], a, "tagalign", msg, out.len, -1, "", false, fix))
+
+fn lit(g: tc.Prog, x: TA, f: Int) -> Str:
+  return t2.nm(g, x.pi, g.pk[x.pi].t.c[f])
+
+fn pad(s: Str, width: Int) -> Str:
+  var n = s.char_count()
+  var r = s + ""
+  while n < width:
+    r += " "
+    n += 1
+  return r
+
+fn group(g: tc.Prog, x: TA, fields0: [Int], var out: [pkg.Issue]):
+  var fields: [Int] = []
+  var tgroups: [[Tag]] = []
+  var changed: [Bool] = []
+  var keys: [Str] = []
+  var maxn = 0
+  for f in fields0:
+    let v = lit(g, x, f)
+    var err = ""
+    var ts = parse(tc.unquote(v), &err)
+    if err != "":
+      report(g, x, f, err, v, &out)
+      continue
+    if ts.len > maxn: maxn = ts.len
+    var moved = false
+    if x.sort:
+      var bk: [Str] = []
+      var bv: [Str] = []
+      for tg in ts:
+        bk.push(tg.key + "")
+        bv.push(tg.value + "")
+      sort_tags(x.order, &ts)
+      for i in 0..ts.len:
+        if bk[i] != ts[i].key or bv[i] != ts[i].value: moved = true
+    for tg in ts:
+      if not (tg.key in keys): keys.push(tg.key + "")
+    fields.push(f)
+    tgroups.push(ts)
+    changed.push(moved)
+  if x.sort and x.strict:
+    sort_keys(x.order, &keys)
+    maxn = keys.len
+  var lens: [Int] = []
+  var lkeys: [Str] = []
+  for j in 0..maxn:
+    var ml = 0
+    var key = ""
+    for i in 0..tgroups.len:
+      if x.strict:
+        key = keys[j] + ""
+        for tg in tgroups[i]:
+          if tg.key == key:
+            let l = tag_str(tg).len
+            if l > ml: ml = l
+            break
+      else:
+        if tgroups[i].len <= j: continue
+        let l = tag_str(tgroups[i][j]).len
+        if l > ml: ml = l
+    lens.push(ml)
+    lkeys.push(key)
+  for i in 0..fields.len:
+    let ts = tgroups[i]
+    var s = ""
+    if x.align:
+      var a = 0
+      var n = 0
+      while a < ts.len and n < lens.len:
+        if x.strict:
+          if lkeys[n] == ts[a].key:
+            s += pad(tag_str(ts[a]), lens[n] + 1)
+            a += 1
+            n += 1
+          else:
+            s += pad("", lens[n] + 1)
+            n += 1
+        else:
+          s += pad(tag_str(ts[a]), lens[n] + 1)
+          a += 1
+          n += 1
+    else:
+      if x.sort and not changed[i]: continue
+      s = tags_str(ts)
+    let un = s.rstrip(" ")
+    let nv = "`" + un + "`"
+    if lit(g, x, fields[i]) == nv: continue
+    let msg = "tag is not aligned, should be: " + un
+    report(g, x, fields[i], msg, nv, &out)
+
+fn single(g: tc.Prog, x: TA, f: Int, var out: [pkg.Issue]):
+  let v = lit(g, x, f)
+  var err = ""
+  var ts = parse(tc.unquote(v), &err)
+  if err != "":
+    report(g, x, f, err, v, &out)
+    return
+  var moved = false
+  if x.sort:
+    var bk: [Str] = []
+    var bv: [Str] = []
+    for tg in ts:
+      bk.push(tg.key + "")
+      bv.push(tg.value + "")
+    sort_tags(x.order, &ts)
+    for i in 0..ts.len:
+      if bk[i] != ts[i].key or bv[i] != ts[i].value: moved = true
+  let nv = "`" + tags_str(ts) + "`"
+  if not moved and v == nv: return
+  report(g, x, f, "tag is not aligned , should be: " + tags_str(ts), nv, &out)

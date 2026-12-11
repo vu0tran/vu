@@ -110,6 +110,10 @@ type FT:
   size: Int
   root: Int
   lmap: [Int] = []    # (for the printer: each offset's line, when built)
+  src: Str = ""       # (golines: the source, and its comments by start and end offset)
+  cstart: {Int: Int} = {}
+  cend: {Int: Int} = {}
+  nodoc: Bool = false # (golines: print without reformatting doc comments, as dst's restorer does)
 
 fn new_ft() -> FT:
   var t = FT([], [], [], [], [], [], [], [], [], [], [], [], [], [0], 0, -1)
@@ -399,26 +403,44 @@ fn next(var p: FP):
 
 fn error(var p: FP, msg: Str):
   if p.err.len == 0: p.err = "{p.pos - 1}: " + msg
-  # skip to the end: every loop stops at EOF
+  # skip to the end: every loop stops at EOF (the current token too, so a loop that doesn't move
+  # past it after an error can't spin)
   p.sc.i = p.sc.n
   p.sc.semi = false
+  p.tok = T_EOF
+
+# token.Token's String, as go/parser's messages quote it
+fn go_tok(k: Int) -> Str:
+  if k == T_IDENT: return "IDENT"
+  if k == T_INT: return "INT"
+  if k == T_FLOAT: return "FLOAT"
+  if k == T_IMAG: return "IMAG"
+  if k == T_CHAR: return "CHAR"
+  if k == T_STRING: return "STRING"
+  return scan.tok_str(k)
+
+# errorExpected's ", found ..." for the current token
+fn found(p: FP) -> Str:
+  if p.tok == T_SEMI and p.auto: return ", found newline"
+  if p.tok >= T_IDENT and p.tok <= T_STRING: return ", found " + tok_text(p)
+  return ", found '" + go_tok(p.tok) + "'"
 
 fn expect(var p: FP, tok: Int) -> Int:
   let pos = p.pos
-  if p.tok != tok: error(&p, "expected '" + scan.tok_str(tok) + "', found '" + scan.tok_str(p.tok) + "'")
+  if p.tok != tok: error(&p, "expected '" + go_tok(tok) + "'" + found(p))
   next(&p)
   return pos
 
 fn expect2(var p: FP, tok: Int) -> Int:
   var pos = 0
   if p.tok == tok: pos = p.pos
-  else: error(&p, "expected '" + scan.tok_str(tok) + "'")
+  else: error(&p, "expected '" + go_tok(tok) + "'" + found(p))
   next(&p)
   return pos
 
-fn expect_closing(var p: FP, tok: Int) -> Int:
+fn expect_closing(var p: FP, tok: Int, ctx: Str) -> Int:
   if p.tok != tok and p.tok == T_SEMI and p.auto:
-    error(&p, "missing ',' before newline")
+    error(&p, "missing ',' before newline in " + ctx)
     next(&p)
   return expect(&p, tok)
 
@@ -433,13 +455,17 @@ fn expect_semi(var p: FP) -> Int:
       c = p.linec
       next(&p)
     return c
-  error(&p, "expected ';', found '" + scan.tok_str(p.tok) + "'")
+  error(&p, "expected ';'" + found(p))
+  # (go/parser skips ahead; the error has ended the parse, so this reaches EOF)
+  next(&p)
   return -1
 
-fn at_comma(var p: FP, follow: Int) -> Bool:
+fn at_comma(var p: FP, follow: Int, ctx: Str) -> Bool:
   if p.tok == T_COMMA: return true
   if p.tok != follow:
-    error(&p, "missing ','")
+    var msg = "missing ','"
+    if p.tok == T_SEMI and p.auto: msg += " before newline"
+    error(&p, msg + " in " + ctx)
     return true
   return false
 
@@ -488,7 +514,7 @@ fn parse_type(var p: FP) -> Int:
   let typ = try_ident_or_type(&p)
   if typ < 0:
     let pos = p.pos
-    error(&p, "expected type")
+    error(&p, "expected type" + found(p))
     return bad_expr(&p, pos, p.pos)
   return typ
 
@@ -610,7 +636,7 @@ fn field_decl(var p: FP) -> Int:
     p.t.p0[typ] = star
     p.t.a[typ] = x
   else:
-    error(&p, "expected field name or embedded type")
+    error(&p, "expected field name or embedded type" + found(p))
     return -1
   var tag = -1
   if p.tok == T_STRING:
@@ -706,12 +732,12 @@ fn param_decl(var p: FP, name: Int, tsets: Bool, var nm: Int) -> Int:
   elif ptok == T_ELLIPSIS:
     return dots_type(&p)
   else:
-    error(&p, "expected ')'")
+    error(&p, "expected ')'" + found(p))
     return -1
   if tsets and p.tok == T_OR and typ >= 0: typ = embedded_elem(&p, typ)
   return typ
 
-fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
+fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int, dddok: Bool) -> [Int]:
   var name0 = name0_
   var typ0 = typ0_
   let tparams = closing == T_RBRACK
@@ -734,7 +760,7 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
       types.push(ty)
       if nm >= 0 and ty >= 0: named += 1
       if ty >= 0: typed += 1
-    if not at_comma(&p, closing): break
+    if not at_comma(&p, closing, "parameter list"): break
     next(&p)
   var params: [Int] = []
   if names.len == 0: return params
@@ -743,6 +769,7 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
       if names[i] >= 0:
         types[i] = names[i]
         names[i] = -1
+    if tparams: error(&p, "missing type constraint")
   elif named != names.len:
     var typ = -1
     var i = names.len - 1
@@ -757,6 +784,9 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
         error(&p, "missing parameter type")
         types[i] = bad_expr(&p, p.pos, p.pos)
       i -= 1
+  for i in 0..types.len:
+    let ty = types[i]
+    if ty >= 0 and p.t.k[ty] == ELLIPSIS and (not dddok or i + 1 < types.len): error(&p, "invalid use of ...")
   if named == 0:
     for i in 0..names.len:
       let f = node(&p.t, FIELD)
@@ -785,7 +815,7 @@ fn parameter_list(var p: FP, name0_: Int, typ0_: Int, closing: Int) -> [Int]:
 fn type_parameters(var p: FP) -> Int:
   let lbrack = expect(&p, T_LBRACK)
   var list: [Int] = []
-  if p.tok != T_RBRACK: list = parameter_list(&p, -1, -1, T_RBRACK)
+  if p.tok != T_RBRACK: list = parameter_list(&p, -1, -1, T_RBRACK, false)
   let rbrack = expect(&p, T_RBRACK)
   if list.len == 0:
     error(&p, "empty type parameter list")
@@ -796,7 +826,7 @@ fn parameters(var p: FP, result: Bool) -> Int:
   if not result or p.tok == T_LPAREN:
     let lparen = expect(&p, T_LPAREN)
     var list: [Int] = []
-    if p.tok != T_RPAREN: list = parameter_list(&p, -1, -1, T_RPAREN)
+    if p.tok != T_RPAREN: list = parameter_list(&p, -1, -1, T_RPAREN, not result)
     let rparen = expect(&p, T_RPAREN)
     return field_list(&p, lparen, list, rparen)
   let typ = try_ident_or_type(&p)
@@ -835,15 +865,15 @@ fn method_spec(var p: FP) -> Int:
         error(&p, "interface method must have no type parameters")
         return -1
       var list: [Int] = [x2]
-      if at_comma(&p, T_RBRACK):
+      if at_comma(&p, T_RBRACK, "type argument list"):
         p.lev += 1
         next(&p)
         while p.tok != T_RBRACK and p.tok != T_EOF:
           list.push(parse_type(&p))
-          if not at_comma(&p, T_RBRACK): break
+          if not at_comma(&p, T_RBRACK, "type argument list"): break
           next(&p)
         p.lev -= 1
-      let rbrack = expect_closing(&p, T_RBRACK)
+      let rbrack = expect_closing(&p, T_RBRACK, "type argument list")
       typ = pack_index(&p, x, lbrack, list, rbrack)
     elif p.tok == T_LPAREN:
       let params = parameters(&p, false)
@@ -886,7 +916,7 @@ fn embedded_term(var p: FP) -> Int:
   let t = try_ident_or_type(&p)
   if t < 0:
     let pos = p.pos
-    error(&p, "expected ~ term or type")
+    error(&p, "expected ~ term or type" + found(p))
     return bad_expr(&p, pos, p.pos)
   return t
 
@@ -964,10 +994,10 @@ fn type_instance(var p: FP, typ: Int) -> Int:
   var list: [Int] = []
   while p.tok != T_RBRACK and p.tok != T_EOF:
     list.push(parse_type(&p))
-    if not at_comma(&p, T_RBRACK): break
+    if not at_comma(&p, T_RBRACK, "type argument list"): break
     next(&p)
   p.lev -= 1
-  let closing = expect_closing(&p, T_RBRACK)
+  let closing = expect_closing(&p, T_RBRACK, "type argument list")
   if list.len == 0:
     error(&p, "expected type argument list")
     return typ
@@ -1047,7 +1077,7 @@ fn operand(var p: FP) -> Int:
   let typ = try_ident_or_type(&p)
   if typ >= 0: return typ
   let pos = p.pos
-  error(&p, "expected operand")
+  error(&p, "expected operand" + found(p))
   return bad_expr(&p, pos, p.pos)
 
 fn type_assertion(var p: FP, x: Int) -> Int:
@@ -1066,7 +1096,7 @@ fn type_assertion(var p: FP, x: Int) -> Int:
 fn index_or_slice(var p: FP, x: Int) -> Int:
   let lbrack = expect(&p, T_LBRACK)
   if p.tok == T_RBRACK:
-    error(&p, "expected operand")
+    error(&p, "expected operand" + found(p))
     return x
   p.lev += 1
   var args: [Int] = []
@@ -1114,10 +1144,10 @@ fn call_or_conversion(var p: FP, fun: Int) -> Int:
     if p.tok == T_ELLIPSIS:
       ellipsis = p.pos
       next(&p)
-    if not at_comma(&p, T_RPAREN): break
+    if not at_comma(&p, T_RPAREN, "argument list"): break
     next(&p)
   p.lev -= 1
-  let rparen = expect_closing(&p, T_RPAREN)
+  let rparen = expect_closing(&p, T_RPAREN, "argument list")
   let n = node(&p.t, CALL)
   p.t.a[n] = fun
   p.t.p0[n] = lparen
@@ -1149,10 +1179,10 @@ fn literal_value(var p: FP, typ: Int) -> Int:
   if p.tok != T_RBRACE:
     while p.tok != T_RBRACE and p.tok != T_EOF:
       elts.push(element(&p))
-      if not at_comma(&p, T_RBRACE): break
+      if not at_comma(&p, T_RBRACE, "composite literal"): break
       next(&p)
   p.lev -= 1
-  let rbrace = expect_closing(&p, T_RBRACE)
+  let rbrace = expect_closing(&p, T_RBRACE, "composite literal")
   let n = node(&p.t, COMPOSITE)
   p.t.a[n] = typ
   p.t.p0[n] = lbrace
@@ -1246,6 +1276,10 @@ fn binary_expr(var p: FP, x0: Int, prec1: Int) -> Int:
     let oprec = prec_of(op)
     if oprec < prec1: return x
     let pos = p.pos
+    if p.tok != op:
+      # (a '=' on the right-hand side: go/parser expects '==')
+      error(&p, "expected '==', found '='")
+      return x
     next(&p)
     let y = binary_expr(&p, -1, oprec + 1)
     let n = node(&p.t, BINARY)
@@ -1418,7 +1452,7 @@ fn if_stmt(var p: FP) -> Int:
     elif p.tok == T_LBRACE:
       els = block_stmt(&p)
       expect_semi(&p)
-    else: error(&p, "expected if statement or block")
+    else: error(&p, "expected if statement or block" + found(p))
   else: expect_semi(&p)
   let n = node(&p.t, IF)
   p.t.p0[n] = pos
@@ -1643,7 +1677,7 @@ fn parse_stmt(var p: FP) -> Int:
     p.t.tok[n] = 1
     return n
   let pos = p.pos
-  error(&p, "expected statement")
+  error(&p, "expected statement" + found(p))
   let n = node(&p.t, BADSTMT)
   p.t.p0[n] = pos
   p.t.p1[n] = p.pos
@@ -1693,7 +1727,7 @@ fn value_spec(var p: FP, doc: Int, kw: Int) -> Int:
   return n
 
 fn generic_type(var p: FP, spec: Int, open: Int, name0: Int, typ0: Int):
-  let list = parameter_list(&p, name0, typ0, T_RBRACK)
+  let list = parameter_list(&p, name0, typ0, T_RBRACK, false)
   let close = expect(&p, T_RBRACK)
   p.t.c[spec] = field_list(&p, open, list, close)
   if p.tok == T_ASSIGN:
@@ -1845,7 +1879,7 @@ fn decl(var p: FP) -> Int:
   let k = p.tok
   if k == K_IMPORT or k == K_CONST or k == K_VAR or k == K_TYPE: return gen_decl(&p, k)
   if k == K_FUNC: return func_decl(&p)
-  error(&p, "expected declaration")
+  error(&p, "expected declaration" + found(p))
   return -1
 
 fn parse_file(var p: FP) -> Int:
@@ -1856,6 +1890,9 @@ fn parse_file(var p: FP) -> Int:
   var decls: [Int] = []
   while p.tok == K_IMPORT: decls.push(gen_decl(&p, K_IMPORT))
   while p.tok != T_EOF:
+    if p.tok == K_IMPORT:
+      error(&p, "imports must appear before other declarations")
+      break
     let d = decl(&p)
     if d < 0: break
     decls.push(d)
@@ -1866,12 +1903,60 @@ fn parse_file(var p: FP) -> Int:
   p.t.c[f] = newlist(&p.t, decls)
   return f
 
+fn byte_error(src: Str, var msg: Str) -> Int:
+  var i = 0
+  let n = src.len
+  while i < n:
+    let c = src[i]
+    if c < 0x80:
+      if c == 0:
+        msg = "illegal character NUL"
+        return i
+      i += 1
+      continue
+    var w = 0
+    var cp = 0
+    if c >= 0xC2 and c <= 0xDF:
+      w = 2
+      cp = int(c) & 31
+    elif c >= 0xE0 and c <= 0xEF:
+      w = 3
+      cp = int(c) & 15
+    elif c >= 0xF0 and c <= 0xF4:
+      w = 4
+      cp = int(c) & 7
+    var ok = w > 0 and i + w <= n
+    if ok:
+      for k in 1..w:
+        if src[i + k] < 0x80 or src[i + k] > 0xBF: ok = false
+        else: cp = (cp << 6) | (int(src[i + k]) & 63)
+    if ok and ((w == 3 and (cp < 0x800 or (cp >= 0xD800 and cp < 0xE000))) or (w == 4 and (cp < 0x10000 or cp > 0x10FFFF))): ok = false
+    if not ok:
+      msg = "illegal UTF-8 encoding"
+      return i
+    if cp == 0xFEFF and i > 0:
+      msg = "illegal byte order mark"
+      return i
+    i += w
+  return -1
+
 # Parses a Go source file; err is set on a syntax error.
 fn parse(src: Str, var err: Str) -> FT:
   var p = FP(scan.scanner(src + "", {}), new_ft(), 0, T_EOF, 0, false, 0, -1, -1, 0, false, "")
   next(&p)
   let root = parse_file(&p)
-  if p.err.len == 0 and p.sc.bad.len > 0: p.err = p.sc.bad + ""
+  # go/parser's errors sorted by position: a scanner error before the parser's first comes first
+  if p.sc.bad.len > 0:
+    var pe = -1
+    if p.err.len > 0: pe = int(p.err.split(":")[0]) else -1
+    if p.err.len == 0 or p.sc.bad_at <= pe: p.err = "{p.sc.bad_at}: " + p.sc.bad
+  # go/scanner's next(): a NUL, bad UTF-8 or a byte order mark past the start, wherever it is
+  var berr = ""
+  let bat = byte_error(src, &berr)
+  if bat >= 0:
+    var pe2 = -1
+    if p.err.len > 0: pe2 = int(p.err.split(":")[0]) else -1
+    if p.err.len == 0 or bat <= pe2: p.err = "{bat}: " + berr
   err = p.err + ""
   var lines: [Int] = []
   for l in p.sc.lines:

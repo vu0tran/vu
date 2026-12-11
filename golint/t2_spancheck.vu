@@ -1,0 +1,456 @@
+# spancheck (github.com/jjti/go-spancheck v0.6.5): spans started by a known start function (an
+# OpenTelemetry Tracer's Start, OpenCensus' StartSpan..., extra-start-span-signatures) and left
+# unassigned, or not ended (end), not given an error status (set-status) or not given the error
+# (record-error) on a path to a return. On go/cfg's graphs (vet_g6.build_cfg) and go/parser's object
+# resolution (resolve.vu), as it works.
+
+import ast
+import tc
+import pkg
+import cfg
+import vet
+import vet_g6
+import resolve
+import rx
+import gossa
+import t2
+
+const SP_OTEL = 1
+const SP_OC = 2
+
+type Sc:
+  pi: Int
+  rx: [rx.Rx]
+  rtype: [Int]
+  custom: rx.Rx
+  has_custom: Bool
+  ignore: rx.Rx
+  has_ignore: Bool
+  end_on: Bool
+  status_on: Bool
+  record_on: Bool
+  ostr: {Int: Str}
+  res: resolve.Res
+  have_res: Bool
+  nr: {Int: Int}
+  nr_done: Bool
+  out: [pkg.Issue]
+  body: Int
+  fnode: Int = -1
+
+type Sv:
+  stmt: Int
+  id: Int
+  o: Int
+  typ: Int
+
+type U:
+  found: Bool
+  reassigned: Bool
+  stack: [Int]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var out: [pkg.Issue]):
+  var sigs = ["\\(go.opentelemetry.io/otel/trace.Tracer\\).Start:opentelemetry", "go.opencensus.io/trace.StartSpan:opencensus", "go.opencensus.io/trace.StartSpanWithRemoteParent:opencensus"]
+  for x in t2.sstrs(c, "spancheck", "extra-start-span-signatures"): sigs.push(x + "")
+  var checks = t2.sstrs(c, "spancheck", "checks")
+  if checks.len == 0: checks = ["end"]
+  var ignores = t2.sstrs(c, "spancheck", "ignore-check-signatures")
+  var sc = Sc(pi, [], [], rx.compile(""), false, rx.compile(""), false, false, false, false, {}, resolve.new_res(0), false, {}, false, [], -1)
+  var custom: [Str] = []
+  for i in 0..sigs.len:
+    let parts = sigs[i].split(":")
+    if parts.len != 2: continue
+    if parts[0].len < 1: continue
+    var ty = 0
+    if parts[1] == "opentelemetry": ty = SP_OTEL
+    elif parts[1] == "opencensus": ty = SP_OC
+    else: continue
+    if rx.check(parts[0]) != "": continue
+    sc.rx.push(rx.compile(parts[0]))
+    sc.rtype.push(ty)
+    if i >= 3: custom.push(parts[0] + "")
+  if custom.len > 0:
+    let pat = "(" + "|".join(custom) + ")"
+    if rx.check(pat) == "":
+      sc.custom = rx.compile(pat)
+      sc.has_custom = true
+  if ignores.len > 0 and not (ignores.len == 1 and ignores[0] == ""):
+    let pat = "(" + "|".join(ignores) + ")"
+    if rx.check(pat) == "":
+      sc.ignore = rx.compile(pat)
+      sc.has_ignore = true
+  for ch in checks:
+    let cn = ch.strip()
+    if cn == "end": sc.end_on = true
+    elif cn == "set-status": sc.status_on = true
+    elif cn == "record-error": sc.record_on = true
+  for n in nodes:
+    let kn = g.pk[pi].t.k[n]
+    if kn == ast.N_FUNCDECL or kn == ast.N_FUNCLIT: run_func(&g, fs, &sc, n)
+  for is in sc.out: out.push(pkg.Issue(is.file, is.pos, "spancheck", is.msg + "", out.len))
+
+fn report(g: tc.Prog, var sc: Sc, n: Int, pos: Int, msg: Str):
+  sc.out.push(pkg.Issue(g.pk[sc.pi].t.file[n], pos, "spancheck", msg + "", sc.out.len))
+
+# ---- types.ObjectString(obj, nil)
+
+fn ostr(var g: tc.Prog, fs: Fs, var sc: Sc, o: Int, via_sel: Bool) -> Str:
+  if o < 0: return ""
+  let key = o * 2 + (1 if via_sel else 0)
+  if key in sc.ostr: return sc.ostr[key]
+  let s = obj_string(&g, fs, o, via_sel)
+  sc.ostr[key] = s
+  return s
+
+# (a var declared by a field is a struct field when reached through a selector, else a parameter)
+fn obj_string(var g: tc.Prog, fs: Fs, o: Int, via_sel: Bool) -> Str:
+  let kd = g.ok[o]
+  let name = g.oname[o] + ""
+  let pi = g.opkg[o]
+  var path = ""
+  if pi >= 0: path = t2.pkg_path(g, pi)
+  if kd == tc.O_BUILTIN: return "builtin " + name
+  if kd == tc.O_NIL: return "nil"
+  if kd == tc.O_LABEL: return "label " + name
+  if kd == tc.O_PKGNAME:
+    var ip = ""
+    if g.oaux[o] >= 0: ip = t2.pkg_path(g, g.oaux[o])
+    return "package " + name + " (\"" + ip + "\")"
+  if kd == tc.O_FUNC:
+    var head = "func "
+    if gossa.is_method_obj(g, o) or o in g.mowner:
+      let rt = gossa.method_recv_type(&g, fs, o)
+      head += "(" + t2.tstr(&g, fs, rt) + ")." + name
+    elif pkg_level(g, o): head += path + "." + name
+    else: head += name
+    return head + sig_named(&g, fs, o)
+  let t = tc.obj_type(&g, fs, o)
+  var q = name
+  if pkg_level(g, o) and path != "": q = path + "." + name
+  if kd == tc.O_VAR:
+    var w = "var "
+    let d = g.odecl[o]
+    if pi >= 0 and d > 0 and g.pk[pi].t.k[d] == ast.N_FIELD and via_sel: w = "field "
+    return w + q + " " + t2.tstr(&g, fs, t)
+  if kd == tc.O_CONST: return "const " + q + " " + t2.tstr(&g, fs, t)
+  if kd == tc.O_TYPE:
+    let u = tc.under(&g, fs, t)
+    return "type " + q + " " + t2.tstr(&g, fs, u)
+  return q
+
+fn pkg_level(g: tc.Prog, o: Int) -> Bool:
+  let pi = g.opkg[o]
+  if pi < 0: return false
+  let d = g.odecl[o]
+  if d <= 0: return false
+  let k = g.pk[pi].t.k[d]
+  if k == ast.N_FUNCDECL: return g.pk[pi].t.a[d] < 0
+  if k == ast.N_TYPESPEC or k == ast.N_VALUESPEC:
+    # (declared at the top level: the declaration is one of a file's)
+    return d in top_specs(g, pi)
+  return false
+
+fn top_specs(g: tc.Prog, pi: Int) -> {Int: Bool}:
+  var out: {Int: Bool} = {}
+  let t = g.pk[pi].t
+  for r in g.pk[pi].roots:
+    for d in ast.items(t, t.c[r]):
+      if t.k[d] == ast.N_GENDECL:
+        for sp in ast.items(t, t.a[d]): out[sp] = true
+  return out
+
+# the signature with parameter and result names (from the declaration), as types writes it
+fn sig_named(var g: tc.Prog, fs: Fs, o: Int) -> Str:
+  let st = tc.obj_type(&g, fs, o)
+  var pn: [Str] = []
+  var rn: [Str] = []
+  let pi = g.opkg[o]
+  let d = g.odecl[o]
+  if pi >= 0 and d > 0:
+    let t = g.pk[pi].t
+    var ft = -1
+    if t.k[d] == ast.N_FUNCDECL: ft = t.c[d]
+    elif t.k[d] == ast.N_FIELD and t.b[d] > 0 and t.k[t.b[d]] == ast.N_FUNCTYPE: ft = t.b[d]
+    if ft > 0:
+      field_names(t, t.b[ft], &pn)
+      field_names(t, t.c[ft], &rn)
+  if st <= 0 or g.tk[st] != tc.TY_FUNC: return "()"
+  let ps = tc.tlist(g, g.ta[st])
+  let variadic = tc.is_variadic(g, st)
+  if pn.len != ps.len: pn = []
+  var s = "("
+  for i in 0..ps.len:
+    if i > 0: s += ", "
+    if pn.len > 0 and pn[i] != "": s += pn[i] + " "
+    if variadic and i == ps.len - 1 and g.tk[ps[i]] == tc.TY_SLICE: s += "..." + t2.tstr(&g, fs, g.ta[ps[i]])
+    else: s += t2.tstr(&g, fs, ps[i])
+  s += ")"
+  let rs = tc.tlist(g, g.tb[st])
+  if rn.len != rs.len: rn = []
+  var named = false
+  for x in rn:
+    if x != "": named = true
+  if rs.len == 1 and not named: s += " " + t2.tstr(&g, fs, rs[0])
+  elif rs.len > 0:
+    s += " ("
+    for i in 0..rs.len:
+      if i > 0: s += ", "
+      if named: s += rn[i] + " "
+      s += t2.tstr(&g, fs, rs[i])
+    s += ")"
+  return s
+
+fn field_names(t: ast.Ast, l: Int, var out: [Str]):
+  if l <= 0: return
+  for f in ast.items(t, l):
+    if t.a[f] > 0:
+      for id in ast.items(t, t.a[f]): out.push(t.names[t.s[id]] + "")
+    else: out.push("")
+
+# ---- span starts
+
+fn is_start(var g: tc.Prog, fs: Fs, var sc: Sc, n: Int) -> Int:
+  if n <= 0 or g.pk[sc.pi].t.k[n] != ast.N_SELECTOR: return 0
+  let o = g.pk[sc.pi].sobj.get(n, -1)
+  if o < 0: return 0
+  let s = ostr(&g, fs, &sc, o, true)
+  for i in 0..sc.rx.len:
+    if rx.matches(sc.rx[i], s): return sc.rtype[i]
+  return 0
+
+fn get_id(g: tc.Prog, pi: Int, st: Int) -> Int:
+  let t = g.pk[pi].t
+  if st <= 0: return -1
+  if t.k[st] == ast.N_VALUESPEC:
+    let ns = ast.items(t, t.a[st])
+    if ns.len > 1: return ns[1]
+    if ns.len == 1: return ns[0]
+  elif t.k[st] == ast.N_ASSIGN:
+    let ls = ast.items(t, t.a[st])
+    var x = -1
+    if ls.len > 1: x = ls[1]
+    elif ls.len == 1: x = ls[0]
+    if x > 0 and t.k[x] == ast.N_IDENT: return x
+  return -1
+
+fn collect(var g: tc.Prog, fs: Fs, var sc: Sc, n: Int, var stack: [Int], var svs: [Sv]):
+  let pi = sc.pi
+  if g.pk[pi].t.k[n] == ast.N_FUNCLIT and stack.len > 0: return
+  stack.push(n)
+  let ty = is_start(&g, fs, &sc, n)
+  if ty > 0 and stack.len >= 3 and g.pk[pi].t.k[stack[stack.len - 2]] == ast.N_CALL:
+    let st = stack[stack.len - 3]
+    let id = get_id(g, pi, st)
+    if id < 0: report(g, &sc, n, g.pk[pi].t.pos[n], "span is unassigned, probable memory leak")
+    elif t2.nm(g, pi, id) == "_": report(g, &sc, id, g.pk[pi].t.pos[id], "span is unassigned, probable memory leak")
+    else:
+      let o = t2.obj_of(g, pi, id)
+      if o >= 0 and g.ok[o] == tc.O_VAR:
+        var take = g.onode[o] == id
+        if not take:
+          let dn = g.onode[o]
+          let t = g.pk[pi].t
+          if g.opkg[o] == pi and dn > 0 and sc.body > 0 and t.file[dn] == t.file[sc.fnode] and t.pos[dn] >= t.pos[sc.fnode] and t.pos[dn] < t.end[sc.body]: take = true
+        if take: svs.push(Sv(st, id, o, ty))
+  for c in resolve.kids(g.pk[pi].t, n): collect(&g, fs, &sc, c, &stack, &svs)
+  stack.pop()
+
+fn run_func(var g: tc.Prog, fs: Fs, var sc: Sc, n: Int):
+  let pi = sc.pi
+  let is_decl = g.pk[pi].t.k[n] == ast.N_FUNCDECL
+  var body = g.pk[pi].t.b[n]
+  if is_decl:
+    body = g.pk[pi].t.d[n]
+    if sc.has_custom:
+      let o = t2.obj_of(g, pi, g.pk[pi].t.b[n])
+      let os = ostr(&g, fs, &sc, o, false)
+      if o >= 0 and rx.matches(sc.custom, os): return
+  sc.body = body
+  sc.fnode = n
+  var svs: [Sv] = []
+  var stack: [Int] = []
+  collect(&g, fs, &sc, n, &stack, &svs)
+  if svs.len == 0 or body <= 0: return
+  if not sc.have_res:
+    sc.res = resolve.new_res(g.pk[pi].t.k.len)
+    for r in g.pk[pi].roots: resolve.resolve_file(g.pk[pi].t, &sc.res, r)
+    sc.have_res = true
+  ensure_nr(&g, fs, &sc)
+  let cb = vet_g6.build_cfg(&g, fs, &sc.nr, pi, body)
+  for sv in svs:
+    let name = g.oname[sv.o] + ""
+    let sp = g.pk[pi].t.pos[sv.stmt]
+    if sc.end_on:
+      let r = missing(&g, fs, &sc, cb, sv, "End", true)
+      if r != -1:
+        report(g, &sc, sv.stmt, sp, name + ".End is not called on all paths, possible memory leak")
+        report(g, &sc, sv.stmt, ret_pos(g, pi, cb, r), "return can be reached without calling " + name + ".End")
+    if sc.status_on:
+      let r = missing(&g, fs, &sc, cb, sv, "SetStatus", false)
+      if r != -1:
+        report(g, &sc, sv.stmt, sp, name + ".SetStatus is not called on all paths")
+        report(g, &sc, sv.stmt, ret_pos(g, pi, cb, r), "return can be reached without calling " + name + ".SetStatus")
+    if sc.record_on and sv.typ == SP_OTEL:
+      let r = missing(&g, fs, &sc, cb, sv, "RecordError", false)
+      if r != -1:
+        report(g, &sc, sv.stmt, sp, name + ".RecordError is not called on all paths")
+        report(g, &sc, sv.stmt, ret_pos(g, pi, cb, r), "return can be reached without calling " + name + ".RecordError")
+
+fn ret_pos(g: tc.Prog, pi: Int, cb: vet_g6.CB, r: Int) -> Int:
+  if r == -2: return cb.endpos
+  return g.pk[pi].t.pos[r]
+
+# ctrlflow's facts: every declared function's, in declaration order, first (as lostcancel does)
+fn ensure_nr(var g: tc.Prog, fs: Fs, var sc: Sc):
+  if sc.nr_done: return
+  sc.nr_done = true
+  let pi = sc.pi
+  sc.nr[-1] = pi
+  sc.nr[-2] = 1
+  var fos: [Int] = []
+  for r in g.pk[pi].roots:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[r]):
+      if g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+      let fo = t2.obj_of(g, pi, g.pk[pi].t.b[d])
+      if fo >= 0 and g.ok[fo] == tc.O_FUNC: fos.push(fo)
+  for fo in fos:
+    let _ = vet_g6.obj_noreturn(&g, fs, &sc.nr, fo)
+
+fn lit_cfg(var g: tc.Prog, fs: Fs, var sc: Sc, lit: Int) -> vet_g6.CB:
+  let body = g.pk[sc.pi].t.b[lit]
+  return vet_g6.build_cfg(&g, fs, &sc.nr, sc.pi, body)
+
+fn block_ret(cb: vet_g6.CB, b: Int) -> Int:
+  let ns = cb.bn[b]
+  if ns.len == 0: return -1
+  return ns[ns.len - 1]
+
+fn is_ret(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return n == -2 or (n > 0 and g.pk[pi].t.k[n] == ast.N_RETURN)
+
+# getErrorReturn: the return statement if one of its results is an error, else -1
+fn err_return(var g: tc.Prog, fs: Fs, pi: Int, r: Int) -> Int:
+  if r == -1 or r == -2: return -1
+  if not is_ret(g, pi, r): return -1
+  for x in t2.items(g, pi, g.pk[pi].t.a[r]):
+    let ty = t2.ty(&g, fs, pi, x)
+    if ty > 0 and g.tk[ty] != tc.TY_TUPLE and is_err_type(&g, fs, ty): return r
+    if t2.k(g, pi, x) == ast.N_CALL:
+      if ty > 0 and g.tk[ty] == tc.TY_TUPLE:
+        for e in tc.tlist(g, ty):
+          if (g.tk[e] == tc.TY_NAMED or g.tk[e] == tc.TY_PTR) and is_err_type(&g, fs, e): return r
+      elif ty > 0 and (g.tk[ty] == tc.TY_NAMED or g.tk[ty] == tc.TY_PTR) and is_err_type(&g, fs, ty): return r
+  return -1
+
+fn is_err_type(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  if t == g.error_t: return true
+  return tc.implements_error(&g, fs, t)
+
+# getMissingSpanCalls: the return reached without the call (-2 the added one), -1 none
+fn missing(var g: tc.Prog, fs: Fs, var sc: Sc, cb: vet_g6.CB, sv: Sv, sel: Str, is_end: Bool) -> Int:
+  let pi = sc.pi
+  var defb = -1
+  var rest: [Int] = []
+  for bi in 0..cb.bn.len:
+    let ns = cb.bn[bi]
+    for i in 0..ns.len:
+      if ns[i] == sv.stmt:
+        defb = bi
+        for j in i + 1..ns.len: rest.push(ns[j])
+        break
+    if defb >= 0: break
+  if defb < 0: return -1
+  if uses_call(&g, fs, &sc, rest, sv, sel, 0): return -1
+  let last = block_ret(cb, defb)
+  if is_ret(g, pi, last):
+    if is_end: return last
+    return err_return(&g, fs, pi, last)
+  var seen = [false] * cb.bn.len
+  var memo: {Int: Bool} = {}
+  return search(&g, fs, &sc, cb, sv, sel, cb.bs[defb], &seen, &memo)
+
+fn search(var g: tc.Prog, fs: Fs, var sc: Sc, cb: vet_g6.CB, sv: Sv, sel: Str, blocks: [Int], var seen: [Bool], var memo: {Int: Bool}) -> Int:
+  let pi = sc.pi
+  for b in blocks:
+    if seen[b]: continue
+    seen[b] = true
+    if b in cb.outer: continue
+    if not (b in memo): memo[b] = uses_call(&g, fs, &sc, cb.bn[b], sv, sel, 0)
+    if memo[b]: continue
+    let last = block_ret(cb, b)
+    if is_ret(g, pi, last):
+      let r = err_return(&g, fs, pi, last)
+      if r != -1: return r
+    let r2 = search(&g, fs, &sc, cb, sv, sel, cb.bs[b], &seen, &memo)
+    if r2 != -1 and err_return(&g, fs, pi, r2) != -1: return r2
+  return -1
+
+fn decl_of(sc: Sc, id: Int) -> Int:
+  if id <= 0 or id >= sc.res.obj.len: return -1
+  let o = sc.res.obj[id]
+  if o < 0: return -1
+  return sc.res.decl[o]
+
+fn uses_call(var g: tc.Prog, fs: Fs, var sc: Sc, stmts: [Int], sv: Sv, sel: Str, depth: Int) -> Bool:
+  if depth > 1: return false
+  var u = U(false, false, [])
+  for s in stmts:
+    if s == -2: continue
+    u.stack = []
+    inspect(&g, fs, &sc, &u, s, sv, sel, depth)
+  return u.found and not u.reassigned
+
+fn inspect(var g: tc.Prog, fs: Fs, var sc: Sc, var u: U, n: Int, sv: Sv, sel: Str, depth: Int):
+  if pre(&g, fs, &sc, &u, n, sv, sel, depth):
+    for c in resolve.kids(g.pk[sc.pi].t, n): inspect(&g, fs, &sc, &u, c, sv, sel, depth)
+    if u.stack.len > 0: u.stack.pop()
+
+fn pre(var g: tc.Prog, fs: Fs, var sc: Sc, var u: U, n: Int, sv: Sv, sel: Str, depth: Int) -> Bool:
+  let pi = sc.pi
+  let kn = g.pk[pi].t.k[n]
+  if kn == ast.N_FUNCLIT:
+    if u.stack.len > 0:
+      let cb = lit_cfg(&g, fs, &sc, n)
+      if cb.bn.len > 0: return uses_call(&g, fs, &sc, cb.bn[0], sv, sel, depth + 1)
+      return false
+  elif kn == ast.N_CALL:
+    let f = g.pk[pi].t.a[n]
+    if f > 0 and g.pk[pi].t.k[f] == ast.N_IDENT and sc.has_ignore:
+      let o = t2.obj_of(g, pi, f)
+      let os = ostr(&g, fs, &sc, o, false)
+      if rx.matches(sc.ignore, os):
+        u.found = true
+        return false
+  elif kn == ast.N_DEFER:
+    let call = g.pk[pi].t.a[n]
+    if call > 0 and g.pk[pi].t.k[call] == ast.N_CALL and g.pk[pi].t.a[call] > 0 and g.pk[pi].t.k[g.pk[pi].t.a[call]] == ast.N_FUNCLIT:
+      let cb = lit_cfg(&g, fs, &sc, g.pk[pi].t.a[call])
+      if cb.bn.len > 0:
+        if sel == "End":
+          for b in 0..cb.bn.len:
+            if is_ret(g, pi, block_ret(cb, b)) and not uses_call(&g, fs, &sc, cb.bn[b], sv, sel, depth + 1): return false
+          u.found = true
+          return false
+        for b in 0..cb.bn.len:
+          if uses_call(&g, fs, &sc, cb.bn[b], sv, sel, depth + 1):
+            u.found = true
+            return false
+  u.stack.push(n)
+  if is_start(&g, fs, &sc, n) > 0 and u.stack.len >= 3:
+    let id = get_id(g, pi, u.stack[u.stack.len - 3])
+    if id > 0:
+      let d = decl_of(sc, id)
+      if d >= 0 and d == decl_of(sc, sv.id):
+        u.reassigned = true
+        return false
+  if kn == ast.N_SELECTOR:
+    let sid = g.pk[pi].t.b[n]
+    if t2.nm(g, pi, sid) == sel:
+      let x = g.pk[pi].t.a[n]
+      u.found = x > 0 and g.pk[pi].t.k[x] == ast.N_IDENT and decl_of(sc, x) >= 0 and decl_of(sc, x) == decl_of(sc, sv.id)
+    if sc.has_ignore:
+      let o = g.pk[pi].sobj.get(n, -1)
+      let os = ostr(&g, fs, &sc, o, true)
+      if rx.matches(sc.ignore, os): u.found = true
+  return not u.found

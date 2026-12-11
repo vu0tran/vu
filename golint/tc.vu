@@ -5,6 +5,7 @@
 
 import scan
 import ast
+import rx
 import parse
 import load
 from scan import T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_DEFINE, T_ASSIGN, T_AND, T_ARROW, T_NOT, T_SUB, T_ADD, T_XOR, T_TILDE, T_MUL, T_LAND, T_LOR
@@ -197,6 +198,9 @@ type Prog:
   pkinds: {Int: Int} = {}   # (printf.name_and_kind: each object's print kind, -1 none)
   stream: Bool = false      # the linted files are read through mfile (main.stream_lint)
   dps: [Shared[DepPkg]] = []   # (Pk.dpi: a package's files, from dsrc)
+  inl_src: {Str: Str} = {}   # (vet_inline: imported files with a //go:fix inline directive, by path; others "")
+  inl_obj: {Int: Int} = {}   # (vet_inline: whether an object is marked //go:fix inline)
+  inl_gover: {Str: Str} = {} # (vet_inline: a module folder's Go version)
   # (the imported packages' cache: its folder, "" off, and what its keys hold besides a folder: the
   # Go version and the build tags; read_dep)
   dcache: Str = ""
@@ -208,6 +212,12 @@ type Prog:
   tp_depth: Int = 0   # inside a generic type's declared type (named_origin): its fields are typed while T is in scope
   mod_go: Str = ""         # mod_dir/go.mod's text, read once by read_gomod (vet_g6.module_go)
   mod_go_read: Bool = false
+  # (gosec's G101: zxcvbn's word lists, word -> its rank, one map per list, the
+  # keyboard graphs, and the entropies worked out; built on first use: gs_zx)
+  zx_words: [{Str: Int}] = []
+  zx_graphs: [{Str: [Str]}] = []
+  zx_ent: {Str: Float} = {}
+  gs_rx: {Str: rx.Rx} = {}   # (gosec's regular expressions, compiled once per worker: gs_core.rx_match)
 
 fn empty_srcs() -> {Str: Str}:
   return {}
@@ -1826,6 +1836,13 @@ fn lookup_fm(var g: Prog, fs: Fs, t0: Int, name: Str) -> [Int]:
 fn lookup_fm0(var g: Prog, fs: Fs, t0: Int, name: Str) -> [Int]:
   var t = t0
   if t > 0 and g.tk[t] == TY_PTR: t = g.ta[t]
+  elif t > 0 and g.tk[t] == TY_NAMED:
+    # (a defined pointer type: x.f is (*x).f for a field, never a method)
+    let u0 = under(&g, fs, t)
+    if u0 > 0 and g.tk[u0] == TY_PTR:
+      let r = lookup_fm0(&g, fs, g.ta[u0], name)
+      if r.len > 2 and r[2] == S_FIELD: return r
+      return []
   var cur: [Int] = [t]
   var paths: [[Int]] = [[]]
   var seen: {Int: Bool} = {}
@@ -2298,6 +2315,8 @@ fn call(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
     ats.push(expr(&g, fs, pi, fi, args[i], h))
   var res = g.tb[u]
   let fo = generic_func(g, pi, fun)
+  # (f(g()) with g's several results: each result is an argument)
+  if fo >= 0 and ats.len == 1 and ats[0] > 0 and g.tk[ats[0]] == TY_TUPLE: ats = tlist(g, ats[0])
   if fo >= 0:
     # infer the type arguments from the arguments
     var tps: [Int] = []
@@ -3079,7 +3098,10 @@ fn const_val(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, iota: Int, depth: In
       let u = under(&g, fs, t)
       if u <= 0 or g.tk[u] != TY_BASIC: return cv_none()
       let x = const_val(&g, fs, pi, fi, args[0], iota, depth + 1)
-      if (u == B_STRING) and x.k == 1: return cv_none()
+      if (u == B_STRING) and x.k == 1:
+        # (string(r) of an integer constant: r's UTF-8, or U+FFFD for a value that isn't a rune)
+        if x.i < 0 or x.i > 0x10FFFF or (x.i >= 0xD800 and x.i <= 0xDFFF): return Cv(2, 0, chr(0xFFFD))
+        return Cv(2, 0, chr(x.i))
       return x
     if fm == M_BUILTIN:
       var o = g.pk[pi].use[fun]

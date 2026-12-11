@@ -7,6 +7,7 @@ import pkg
 import cfg
 import rx
 import doc
+import goimports
 
 # One issue as it is printed.
 type Iss:
@@ -388,7 +389,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
     var cand: [pkg.Issue] = []
     var ckey: [Int] = []
     for i in idx:
-      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].nocol, issues[i].col0))
+      cand.push(pkg.Issue(issues[i].file, issues[i].pos, issues[i].linter + "", issues[i].msg + "", issues[i].rank, issues[i].endp, issues[i].lsev + "", issues[i].zoff, issues[i].fix + "", issues[i].nocol, issues[i].dofs, issues[i].col0))
       ckey.push(issues[i].rank * 1000000 + i)
     var cexp: [Str] = []
     for q in 0..cand.len: cexp.push("")
@@ -469,9 +470,9 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
         # (a range ending on line 0, before it starts: golangci-lint shows no source lines)
         lto = -1
         srcs = ""
-      var off = is.pos
+      var off = is.pos + is.dofs
       if is.zoff: off = 0
-      if is.fix != "" and source_hash == "": source_hash = sha256(p.srcs[f]).hex()
+      if (is.fix != "" or is.linter in ["gofmt", "goimports", "gofumpt", "gci", "golines", "swaggo"]) and source_hash == "": source_hash = sha256(p.srcs[f]).hex()
       out.push(Iss(path + "", rel, line, col, off, is.linter + "", is.msg + "", srcs, sev, exp, ckey[ci], lto, is.fix + "", source_hash + ""))
   # golangci-lint's order within the package: linter by linter, each as it reported
   out.sort(by: fn(a, b) => a.order < b.order)
@@ -548,7 +549,21 @@ fn sort_issues(var all: [Iss], order0: [Str]):
   var order: [Str] = []
   for o in order0: order.push(o + "")
   if order.len == 0: order = ["linter", "file"]
-  all.sort(by: fn(a, b) => cmp_iss(a, b, order) < 0)
+  # golangci-lint sorts with slices.SortFunc (pdqsort, not stable). Where vgolint's issues come in
+  # golangci-lint's own order (spancheck or promlinter alone, whose reports often share a
+  # position), sort as it does; elsewhere a stable sort keeps the order linters report in.
+  var pdq = all.len > 0
+  for is in all:
+    if is.linter != "spancheck" and is.linter != "promlinter": pdq = false
+  if not pdq:
+    all.sort(by: fn(a, b) => cmp_iss(a, b, order) < 0)
+    return
+  var idx: [Int] = []
+  for i in 0..all.len: idx.push(i)
+  goimports.pdq_sort(&idx, fn(a, b) => cmp_iss(all[a], all[b], order) < 0)
+  var out: [Iss] = []
+  for i in idx: out.push(dup(all[i]))
+  all = out
 
 # ---- the cache's record form
 

@@ -1,0 +1,46 @@
+# recvcheck (github.com/raeperd/recvcheck v0.3.1): a type with methods on both T and *T, reported at
+# the type's name. Settings: disable-builtin (the Unmarshal*/GobDecode exclusions), exclusions
+# ("Type.Method" or "*.Method").
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  var excl: {Str: Bool} = {}
+  if not t2.sbool(c, "recvcheck", "disable-builtin", false):
+    for m in ["UnmarshalText", "UnmarshalJSON", "UnmarshalYAML", "UnmarshalXML", "UnmarshalBinary", "GobDecode"]: excl["*." + m] = true
+  for e in t2.sstrs(c, "recvcheck", "exclusions"): excl[e] = true
+  let t = g.pk[pi].t
+  var star: {Str: Bool} = {}
+  var plain: {Str: Bool} = {}
+  var first: {Str: Int} = {}
+  var order: [Str] = []
+  for n in w.nodes:
+    if t.k[n] != ast.N_FUNCDECL or t.a[n] <= 0: continue
+    let fl = ast.items(t, t.a[n])
+    if fl.len != 1: continue
+    var rt = t.b[fl[0]]
+    var is_star = false
+    if rt > 0 and t.k[rt] == ast.N_STAR:
+      rt = t.a[rt]
+      is_star = true
+    if rt <= 0 or t.k[rt] != ast.N_IDENT: continue
+    let recv = t2.nm(g, pi, rt)
+    let name = t2.nm(g, pi, t.b[n])
+    if name == "" or (recv + "." + name) in excl or ("*." + name) in excl: continue
+    if not (recv in first):
+      first[recv] = rt
+      order.push(recv + "")
+    if is_star: star[recv] = true
+    else: plain[recv] = true
+  for recv in order:
+    if not (recv in star) or not (recv in plain): continue
+    let o = t2.obj_of(g, pi, first[recv])
+    if o < 0 or g.opkg[o] != pi: continue
+    let d = g.onode[o]
+    if d <= 0: continue
+    out.push(pkg.Issue(t.file[d], t.pos[d], "recvcheck", "the methods of " + t2.go_quote(recv) + " use pointer receiver and non-pointer receiver.", out.len))
