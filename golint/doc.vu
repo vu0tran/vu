@@ -171,9 +171,12 @@ fn y_qerr(var y: Y, msg: Str, scalar_line: Int, esc_line: Int):
 fn yaml_comment_at(s: Str, i: Int) -> Bool:
   return s[i] == '#' and (i == 0 or s[i - 1] == ' ' or s[i - 1] == '\t')
 
-fn y_init(src: Str) -> Y:
+fn y_init(src0: Str) -> Y:
   var lines: [Str] = []
   var ind: [Int] = []
+  # (a byte order mark is the encoding's, not the text's)
+  let bom = str([byte(239), byte(187), byte(191)])
+  let src = src0[3..src0.len] if src0.startswith(bom) else src0
   for l0 in src.split("\n"):
     var l = l0 + ""
     if l.endswith("\r"): l = l[0..l.len - 1]
@@ -307,10 +310,12 @@ fn y_block(var y: Y, var d: Doc, l: Int, col: Int, parent: Int) -> Int:
   var c = col
   # anchors and tags before the node
   var anchor = ""
+  var tag = ""
   while c < s.len and (s[c] == '&' or s[c] == '!'):
     var e = c
     while e < s.len and s[e] != ' ': e += 1
     if s[c] == '&': anchor = s[c + 1..e]
+    else: tag = s[c..e]
     c = e
     while c < s.len and s[c] == ' ': c += 1
   if c >= s.len or yaml_comment_at(s, c):
@@ -358,6 +363,14 @@ fn y_block(var y: Y, var d: Doc, l: Int, col: Int, parent: Int) -> Int:
       y.li += 1
     n = add(&d, K_SCALAR, text)
     if text == "~" or text == "null" or text == "Null" or text == "NULL": d.kind[n] = K_NULL
+  # (a standard tag: !!str keeps a plain scalar a string, the others resolve a quoted one)
+  if tag.len > 0 and n >= 0:
+    if tag == "!!str" or tag == "!<tag:yaml.org,2002:str>":
+      if d.kind[n] == K_NULL:
+        d.kind[n] = K_SCALAR
+      if d.kind[n] == K_SCALAR: d.quoted[n] = true
+    elif tag in ["!!int", "!!float", "!!bool"] and d.kind[n] == K_SCALAR: d.quoted[n] = false
+    elif tag == "!!null" and d.kind[n] == K_SCALAR: d.kind[n] = K_NULL
   if anchor.len > 0: y.anchors[anchor] = n
   return n
 
@@ -1065,7 +1078,17 @@ fn t_key_part(var t: T) -> Str:
     let c = t.s[t.i]
     if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-': t.i += 1
     else: break
-  if t.i == st: t.err = "toml: line {t.line}: expected a key"
+  if t.i == st and t.err.len == 0:
+    if t.i < t.s.len:
+      # (go-toml's %#U of the byte)
+      let b = int(t.s[t.i])
+      let hex = "0123456789ABCDEF"
+      let u = "U+00" + hex[b / 16..b / 16 + 1] + hex[b % 16..b % 16 + 1]
+      var lit = ""
+      if b > 32 and b < 127: lit = " '" + str([t.s[t.i]]) + "'"
+      elif b >= 161 and b != 173: lit = " '" + str([byte(192 + b / 64), byte(128 + b % 64)]) + "'"
+      t.err = "toml: invalid character at start of key: " + u + lit
+    else: t.err = "toml: line {t.line}: expected a key"
   return t.s[st..t.i]
 
 fn t_key(var t: T) -> [Str]:
