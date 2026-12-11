@@ -21,11 +21,12 @@ import t2_wasted
 import t2_nilnesserr
 import t2_zerolog
 import t2_spancheck
+import t2_usestdlibvars
 import t2
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "prealloc", "wrapcheck", "wastedassign", "spancheck"]
+  return ["nonamedreturns", "prealloc", "wrapcheck", "wastedassign", "spancheck", "usestdlibvars"]
 
 # The linters that read the package's SSA (main.vu builds it once for all of them).
 fn ssa_names() -> [Str]:
@@ -57,3 +58,4 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: v
   if cfg.is_enabled(c, "wrapcheck"): t2_wrapcheck.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "spancheck"): t2_spancheck.run(&g, fs, pi, p, c, w.nodes, &issues)
   if cfg.is_enabled(c, "wastedassign"): t2_wasted.run(&g, fs, pi, p, gover, w.nodes, &issues)
+  if cfg.is_enabled(c, "usestdlibvars"): t2_usestdlibvars.run(&g, fs, pi, p, c, w, &issues)
