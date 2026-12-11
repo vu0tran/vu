@@ -17275,6 +17275,11 @@ them, each in its own `golint/t2_*.vu` behind one driver (`tail2.vu`, helpers in
 - golangci-lint's issue sort is pdqsort: `proc.vu` sorts that way when every issue comes from
   spancheck or promlinter (for every linter it changed revive's order on one module).
 - tc: generic inference from `f(g())` with several results.
+- `--fix` with a linter's edit that ends before it starts (wsl_v5 on `x, err := f(); if err != nil`
+  on one line): golangci-lint's "suggests invalid fix" warning, nothing changed, exit 0, for any
+  linter.
+- wsl_v5's `--fix` against golangci-lint's on its testdata under 27 configs (567 runs, about 13,000
+  changed lines) and on echo, kin-openapi, pgs: the same files, output and stderr.
 
 **Parity** (text, JSON with SuggestedFixes, stderr, exit code; `CI=true --enable-only NAME`,
 limits off; each linter by default and with its settings changed):
@@ -17285,13 +17290,13 @@ limits off; each linter by default and with its settings changed):
   8,282 with settings), client_golang v1.22.0 for promlinter (60, strict 95), pq, sqlx, go-sqlmock,
   pgx, bun, go-mssqldb for noctx/rowserrcheck/sqlclosecheck/unqueryvet, the OpenTelemetry SDK v1.44
   for spancheck, zerolog, stripe-go/echo/kin-openapi/testify for the test linters. Largest counts:
+  wsl_v5 72,000+ over 8 modules (std 10,636) and 6,427 on its testdata under 25 configs,
   nlreturn 11,647, testifylint 7,523 (one module), nestif 4,496, tagliatelle 3,838, varnamelen
   5,976 (std with d1). The same, but for golangci-lint's own nondeterminism (below).
-- The 33 other than varnamelen and wsl_v5 together: x/tools 1,925 issues, std 2,926, redis 879,
-  the same; the seven batch-2 linters with every setting on: x/tools 1,224, the same.
+- The 34 other than varnamelen together: x/tools 5,447 issues, std 6,888, redis 1,460, the same; the seven batch-2 linters with every setting on: x/tools 1,224, the same.
 
 **Speed** (instructions retired; vgolint `--no-cache` against golangci-lint with an empty cache;
-M1, 2026-12-11): the 33 together on x/tools 11.6G against 46.4G, on std 7.0G against 41.9G; the 7
+M1, 2026-12-11): all 35 together on x/tools 11.9G against 47.1G, on std 7.3G against 42.3G; the 7
 linters on the shared SSA build add about 0.4G on x/tools (1.4G against 1.0G for nonamedreturns
 alone; golangci-lint 26.6G); spancheck alone 4.0G (it builds each
 called function's full signature for its regexes). The default set: x/tools 2.97G and std 2.90G,
@@ -17309,6 +17314,8 @@ before and after.
 - noinlineerr: raw-string lines were de-indented and go/printer pads with tabs (corpora).
   reassign: a bad pattern wasn't reported, then the message wasn't Go's. Then nothing; nilnil,
   nlreturn, usestdlibvars, nosprintfhostport, recvcheck found nothing.
+- wsl_v5: comments inside a var/const spec were kept in the grouped-decl fix; the invalid-fix
+  case above. Round 2 found only `//line` (below); round 3 found nothing.
 - nestif: multi-line conditions were indented; then a multi-line composite literal's keys were
   aligned (golangci-lint's tabwriter pads nothing; printed from fparse now). A third round (raw
   strings with tabs, comments, function and struct literals, init statements) found nothing. protogetter: `use(d.Name)` reported (object
@@ -17317,7 +17324,7 @@ before and after.
   directives (a fixture mistake, not counted). Then nothing.
 
 **Upstream nondeterminism** (golangci-lint run 4-5 times, its output changes; vgolint picks one):
-varnamelen's and tagliatelle's issues on one line (map order), promlinter's order across packages
+varnamelen's, tagliatelle's and wsl_v5's issues on one line (map order), promlinter's order across packages
 with `uniq-by-line: false`, spancheck with two spans in one function.
 
 **Not done / not checked:**
@@ -17328,6 +17335,7 @@ with `uniq-by-line: false`, spancheck with two spans in one function.
   tagliatelle's error text with the node's JSON; spancheck's `[WARN]` lines for invalid
   signatures.
 - A bad setting together with a load error: vgolint reports the setting first.
-- JSON `Offset` in cgo files (vgolint-wide).
+- JSON `Offset` in cgo files, and `//line` directives (vgolint-wide).
+- wsl_v5's empty removal is `"NewText":""`; golangci-lint prints `null` from its cache.
 - `rx.check`'s "missing closing ]" quotes the whole pattern where Go quotes from the `[`
   (config validation; not changed here).

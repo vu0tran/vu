@@ -601,8 +601,9 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   standard library and its tests as modules, the http corpus, and modules the linter is about:
   protobuf and grpc for protogetter, client_golang for promlinter, pq/sqlx/go-sqlmock/pgx for the
   SQL ones, the OpenTelemetry SDK for spancheck, zerolog, stripe-go/echo/kin-openapi for the test
-  linters), by default and with settings changed: the same, but for what Not done lists. The 33
-  other than varnamelen and wsl_v5 at once: x/tools 1,925 issues, the standard library 2,926, redis 879, the same.
+  linters), by default and with settings changed: the same, but for what Not done lists. The 34
+  other than varnamelen at once: x/tools 5,447 issues, the standard library 6,888, redis 1,460, the
+  same.
 - 16 command-line scenarios (subfolders, path prefix/abs, stats, json/checkstyle/sarif with
   severities, exit code, enable-only, groups, limits, `linters`, tests off, tab) and the diff modes
   (`--new`, `--new-from-rev`, `--whole-files`) against golangci-lint: identical but json's
@@ -640,9 +641,9 @@ the same byte for byte (stdout, stderr, exit code) on the 21 corpus modules unde
 configs, cold and warm (168 runs), and on x/text, net and dns.
 
 Instructions retired (the measure that holds up on a loaded machine), `--no-cache` against
-golangci-lint with an empty cache, 2026-12-11: the long tail (the 33 linters other than varnamelen and
-wsl_v5) on x/tools 11.6G against 46.4G, on the standard library 7.0G against 41.9G. The default
-set's cost didn't change with them (x/tools 2.97G, std 2.90G, before and after).
+golangci-lint with an empty cache, 2026-12-11: the long tail (all 35 linters) on x/tools 11.9G against
+47.1G, on the standard library 7.3G against 42.3G. The default set's cost didn't change with them
+(x/tools 2.97G, std 2.90G, before and after).
 
 ## Tools
 
@@ -660,8 +661,8 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 - The long tail (nestif .. zerologlint), where it differs from golangci-lint 2.14.0:
   - unqueryvet's `check-n1-queries`, `check-sql-injection` and `check-tx-leaks` (off by default):
     turning one on gives the "settings not implemented yet" warning.
-  - Where golangci-lint itself varies from run to run, vgolint picks one answer: varnamelen's and
-    tagliatelle's issues on one line (map order), promlinter's order across packages with
+  - Where golangci-lint itself varies from run to run, vgolint picks one answer: varnamelen's,
+    tagliatelle's and wsl_v5's issues on one line (map order, so which one uniq-by-line keeps), promlinter's order across packages with
     `uniq-by-line: false`, spancheck's two spans in one function, and the order of issues at one
     position when spancheck or promlinter runs together with other linters.
   - golangci-lint's crashes aren't reproduced: varnamelen's `ignore-decls` panic (the warning and
@@ -672,6 +673,8 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
     custom regexes leave out parameter names.
   - A bad setting (nilnil, reassign) is reported before loading, golangci-lint reports it after:
     with a load error too, the order differs.
+  - wsl_v5's empty removal prints `"NewText":""`, as golangci-lint does without its cache (with
+    it, `null`).
   - In files that import "C", JSON `Offset` (golangci-lint counts in cgo's generated file; this is
     vgolint-wide).
 - unparam: where golangci-lint itself varies from run to run, vgolint picks one answer. Two issues
