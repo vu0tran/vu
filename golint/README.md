@@ -541,7 +541,15 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | predeclared | 35 | yes (ignore, qualified-name) |
 | gocyclo | 31 | yes (min-complexity, `//gocyclo:ignore`) |
 
-Also: lll and depguard (as golangci-lint 2.14.0 runs them).
+Also: lll and depguard (as golangci-lint 2.14.0 runs them), and 54 more of the optional
+linters with their settings and fixes: arangolint, asasalint, bidichk, canonicalheader,
+clickhouselint, containedctx, cyclop, decorder, dupl, dupword, durationcheck,
+embeddedstructfieldcheck, err113, errchkjson, errname, errorlint, exhaustive, exhaustruct_v5,
+exptostd, fatcontext, forbidigo, forcetypeassert, funcorder, funlen, ginkgolinter,
+gocheckcompilerdirectives, gochecknoglobals, gochecknoinits, gochecksumtype, gocognit, goconst,
+godoclint, godot, godox, goheader, gomoddirectives, gomodguard_v2, goprintffuncname, gosmopolitan,
+grouper, iface, importas, inamedparam, interfacebloat, intrange, iotamixing, ireturn, loggercheck,
+maintidx, makezero, mirror, mnd, modernize (25 of its 26 analyzers: not embedlit), musttag.
 
 Enabled linters that vgolint doesn't implement are skipped with one stderr warning
 (`VGOLINT_QUIET=1` silences it); nolintlint then doesn't judge directives naming them.
@@ -626,6 +634,14 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
 - revive's 82 non-default rules; gosec, bodyclose, unparam and the rest of the long tail.
+- contextcheck (it needs go/ssa with facts from the module's other packages), and modernize's
+  embedlit (its rewrites need go1.27 files).
+- Where golangci-lint's own output varies from run to run, vgolint gives one of its answers:
+  bidichk's pick among several characters on one line, and canonicalheader in a package that uses
+  both `http.Header` and a method named `Header` (both depend on a Go map's order). err113's
+  suggestions for an operand it can't print show `?` where golangci-lint prints pointer values.
+- When every enabled linter only needs syntax (funlen, godot, ...), golangci-lint doesn't
+  type-check, while vgolint's strict runs still report compile errors as `typecheck` issues.
 - gocritic's badRegexp and regexpSimplify (they need quasilyte/regex's parser), and ruleguard with a
   rules file (the ruleguard engine); enabling them gives the skipped-linter warning.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.

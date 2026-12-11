@@ -41,6 +41,11 @@ this file says where things are. Keep it current when you move things.
 | `fparse.vu` | go/parser for the printer: its own flat tree (`FT`) with every go/ast position (token.Pos: offset + 1), comment groups and lead/line comments as go/parser forms them; `npos`/`nend` are go/ast's Pos/End. Separate from parse.vu, which the linters use |
 | `printer.vu` | go/printer (printer.go and nodes.go, function for function), `nodeSize`'s RawFormat printer (it stops once the node can't fit), gobuild.go, text/tabwriter and the trimmer |
 | `doccmt.vu` | formatDocComment with go/doc/comment's parser and Printer.Comment (only what changes the text: curly quotes, list and code indentation, headings, link definitions moved to the end) |
+| `tail_core.vu` | the long tail's shared helpers: `L` (a package's issues), `report`/`report_fix`, settings (`sint`, `sbool`, `sstrs`, `sis`), `node_text` (go/printer's text of the fparse node at an offset range) and `node_text_flat` (format.Node with an empty FileSet: no line breaks) |
+| `tail_a.vu` | the first batch: asasalint, bidichk, canonicalheader, cyclop, durationcheck, err113, errname, forbidigo, funlen, gocognit, goconst, godot (errorlint and exhaustive call out to `errorlint.vu`, `exhaustive.vu`); `names()` = `cfg.tail_a()`; `run_error` gives golangci-lint's runner error (exit 3) for a bad forbidigo pattern or godot exclude |
+| `rxsyn.vu` | Go's regexp/syntax Parse (Perl flags) and Regexp.String, for forbidigo's `(# comment)` messages |
+| `tail_b.vu`, `tail_b2.vu`, `exstruct.vu`, `dupl.vu`, `dupword.vu`, `errchkjson.vu` | the second batch (`cfg.tail_b()`): gochecknoinits .. gosmopolitan, decorder, embeddedstructfieldcheck (tail_b2), exhaustruct_v5 (exstruct), dupl (its suffix tree and SHA-1 grouping; issues with no column: `Issue.nocol`), dupword (Unicode tables in `dupword_data.vu`), errchkjson and containedctx |
+| `tail_c.vu`, `ginkgo.vu`, `modern.vu` | the third batch (`cfg.tail_c()`): arangolint, clickhouselint, grouper .. musttag; ginkgolinter; modernize (x/tools v0.50.0, one function per analyzer; `done()` lists the 25 ported, embedlit not) |
 
 To find a check: `grep -n 'SA4006\|"S1002"' *.vu`.
 
