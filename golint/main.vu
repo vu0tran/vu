@@ -42,6 +42,7 @@ import rx
 import upstream
 import gofmt
 import goimports
+import gosec
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -178,6 +179,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false))
   if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues)
   if cfg.is_enabled(c, "revive"): revive.run(&g, fs, pi, p, c, &issues)
+  if cfg.is_enabled(c, "gosec"):
+    var gw: [Str] = []
+    gosec.run(&g, fs, pi, p, c, gover, &issues, &gw)
   let want_vet = cfg.is_enabled(c, "govet")
   let want_sc = cfg.is_enabled(c, "staticcheck")
   var w = vet.Walk([], [])
