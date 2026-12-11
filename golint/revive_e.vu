@@ -17,6 +17,7 @@ import resyntax
 import format
 import resolve
 import revive_core
+import printer
 import revive_a
 import revive_c
 import vet
@@ -24,7 +25,7 @@ from scan import T_DEFINE, T_ASSIGN, T_STRING, K_BREAK
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return ["confusing-results", "get-return", "duplicated-imports", "redundant-import-alias", "imports-blocklist", "use-any", "bare-return", "flag-parameter", "unexported-naming", "import-alias-naming", "import-shadowing", "enforce-map-style", "enforce-slice-style", "confusing-naming", "enforce-repeated-arg-type-style", "enforce-switch-style", "epoch-naming"]
+  return ["confusing-results", "get-return", "duplicated-imports", "redundant-import-alias", "imports-blocklist", "use-any", "bare-return", "flag-parameter", "unexported-naming", "import-alias-naming", "import-shadowing", "enforce-map-style", "enforce-slice-style", "confusing-naming", "enforce-repeated-arg-type-style", "enforce-switch-style", "epoch-naming", "struct-tag"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
   var e = ""
@@ -50,6 +51,10 @@ fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
       err(m): e = m
   elif name == "enforce-switch-style":
     match ess_opts(d, an):
+      ok(v): let _ = v
+      err(m): e = m
+  elif name == "struct-tag":
+    match st_opts(d, an):
       ok(v): let _ = v
       err(m): e = m
   return e
@@ -95,6 +100,9 @@ fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, 
       var stack: [Int] = []
       ess_visit(t, &x, p, root, st, &stack)
   elif name == "confusing-naming": confusing_naming(t, &x, p, g.pk[x.pi].roots)
+  elif name == "struct-tag":
+    let o = st_opts(d, an) else StOpts({}, {})
+    st_visit(t, &x, root, o, go_at_least(c.go_ver, 24))
   elif name == "enforce-repeated-arg-type-style":
     let o = rat_opts(d, an) else ["any", "any"]
     if o[0] != "any" or o[1] != "any": rat_visit(t, &x, root, o[0], o[1])
@@ -833,3 +841,434 @@ fn rx_type_expr(g: tc.Prog, pi: Int, e: Int) -> Int:
   let dk = nk(t, d)
   if dk == ast.N_FIELD or dk == ast.N_VALUESPEC: return t.b[d]
   return -1
+
+# ---- struct-tag (fatih/structtag v1.2.0's Parse)
+
+type StOpts:
+  user: {Str: [Str]}    # tag key -> options the user allows
+  omit: {Str: Bool}     # tag keys not analyzed
+
+fn st_opts(d: doc.Doc, an: Int) -> StOpts throws:
+  var o = StOpts({}, {})
+  for a in revive_core.aitems(d, an):
+    if revive_core.atype(d, a) != "string": fail "invalid argument to the struct-tag rule. Expecting a string, got " + revive_core.agov(d, a) + " (of type " + gotype(d, a) + ")"
+    let parts = d.text[a].split(",")
+    var key = parts[0].strip()
+    if key.startswith("!"):
+      o.omit[key[1..key.len]] = true
+      continue
+    if not (key in o.user): o.user[key + ""] = []
+    for i in 1..parts.len: o.user[key].push(parts[i].strip())
+  return o
+
+type STag:
+  key: Str
+  name: Str
+  opts: [Str]
+
+# structtag.Parse: nil and false for an error (or a tag of spaces only: "malformed tag" too)
+fn st_parse(tag0: Str, var ok: Bool) -> [STag]:
+  var out: [STag] = []
+  ok = false
+  var tag = tag0 + ""
+  let has = tag != ""
+  while tag != "":
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..tag.len]
+    if tag == "": break
+    i = 0
+    while i < tag.len and tag[i] > ' ' and tag[i] != ':' and tag[i] != '"' and int(tag[i]) != 127: i += 1
+    if i == 0: return []
+    if i + 1 >= tag.len or tag[i] != ':': return []
+    if tag[i + 1] != '"': return []
+    let key = tag[0..i]
+    tag = tag[i + 1..tag.len]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len: return []
+    let q = tag[0..i + 1]
+    tag = tag[i + 1..tag.len]
+    var uok = false
+    let value = printer.go_unquote(q, &uok)
+    if not uok: return []
+    let res = value.split(",")
+    var opts: [Str] = []
+    for j in 1..res.len: opts.push(res[j] + "")
+    out.push(STag(key + "", res[0] + "", opts))
+  if has and out.len == 0: return []
+  ok = true
+  return out
+
+type StCtx:
+  nbr: {Int: Bool}
+  names: {Str: Bool}
+  common: {Str: Bool}
+  go124: Bool
+
+fn st_user(o: StOpts, key: Str, opt: Str) -> Bool:
+  if not (key in o.user): return false
+  return opt in o.user[key]
+
+# strconv.Quote of a tag text (%q; text that isn't ASCII kept as it is)
+fn gq(s: Str) -> Str:
+  var out: [Byte] = [byte(34)]
+  for c in bytes(s):
+    let v = int(c)
+    var esc = ""
+    if v == 34: esc = "\\\""
+    elif v == 92: esc = "\\\\"
+    elif v == 7: esc = "\\a"
+    elif v == 8: esc = "\\b"
+    elif v == 12: esc = "\\f"
+    elif v == 10: esc = "\\n"
+    elif v == 13: esc = "\\r"
+    elif v == 9: esc = "\\t"
+    elif v == 11: esc = "\\v"
+    elif v < 32 or v == 127: esc = "\\x" + hex2(v)
+    if esc == "": out.push(c)
+    else:
+      for e in bytes(esc): out.push(e)
+  out.push(byte(34))
+  return out.take_str()
+
+fn hex2(v: Int) -> Str:
+  let h = "0123456789abcdef"
+  return h[v / 16..v / 16 + 1] + h[v % 16..v % 16 + 1]
+
+fn st_visit(t: ast.Ast, var x: revive_core.Ctx, n: Int, o: StOpts, go124: Bool):
+  if n <= 0: return
+  if t.k[n] == ast.N_STRUCTTYPE:
+    let fl = ast.items(t, t.a[n])
+    var nf = 0
+    for f in fl:
+      if t.a[f] >= 0: nf += ast.count(t, t.a[f])
+      else: nf += 1
+    if nf < 1: return
+    var cx = StCtx({}, {}, {}, go124)
+    for f in fl:
+      if t.c[f] > 0: st_field(t, &x, &cx, o, f)
+  for i in 0..resolve.nkids(t, n): st_visit(t, &x, resolve.kid(t, n, i), o, go124)
+
+fn st_fail(t: ast.Ast, var x: revive_core.Ctx, n: Int, msg: Str):
+  add_node(t, &x, "struct-tag", msg, 1.0, n)
+
+fn st_field(t: ast.Ast, var x: revive_core.Ctx, var cx: StCtx, o: StOpts, f: Int):
+  let tl = t.c[f]
+  let raw = nm(t, tl)
+  # strings.Trim(value, "`")
+  var a = 0
+  var b = raw.len
+  while a < b and raw[a] == '`': a += 1
+  while b > a and raw[b - 1] == '`': b -= 1
+  var ok = false
+  let tags = st_parse(raw[a..b], &ok)
+  if not ok:
+    st_fail(t, &x, tl, "malformed tag")
+    return
+  var analyzed: {Str: Bool} = {}
+  for tg in tags:
+    if tg.key in o.omit: continue
+    let m1 = st_name_check(&cx, tg)
+    if m1 != "": st_fail(t, &x, tl, m1 + " in " + tg.key + " tag")
+    let m2 = st_ignored(tg)
+    if m2 != "": st_fail(t, &x, tl, m2 + " in " + tg.key + " tag")
+    if not (tg.key in ["asn1", "bson", "cbor", "codec", "datastore", "default", "json", "mapstructure", "properties", "protobuf", "required", "spanner", "toml", "url", "validate", "xml", "yaml"]): continue
+    let m3 = st_check(t, &cx, o, tg, f)
+    if m3 != "": st_fail(t, &x, tl, m3 + " in " + tg.key + " tag")
+    analyzed[tg.key + ""] = true
+  let ids = ast.items(t, t.a[f])
+  if ids.len != 1: return
+  let fname = nm(t, ids[0])
+  if revive_a.is_exported(fname): return
+  if "codec" in analyzed and fname == "_struct": return
+  st_fail(t, &x, f, "tag on not-exported field " + fname)
+
+fn st_name_check(var cx: StCtx, tg: STag) -> Str:
+  if tg.name == "" or tg.name == "-": return ""
+  if not (tg.key in ["bson", "codec", "json", "protobuf", "spanner", "xml", "yaml"]): return ""
+  var tn = tg.name + ""
+  if tg.key == "protobuf":
+    tn = ""
+    for op in tg.opts:
+      if op.startswith("name="):
+        tn = op[5..op.len]
+        break
+  if tn == "": return ""
+  let mk = tg.key + ":" + tn
+  if mk in cx.names: return "duplicated tag name " + gq(tn)
+  cx.names[mk] = true
+  return ""
+
+fn st_ignored(tg: STag) -> Str:
+  if tg.name != "-": return ""
+  if tg.opts.len == 0: return ""
+  if tg.opts.len == 1:
+    let op = tg.opts[0].strip()
+    if op == "": return ""
+    return "useless option " + op + " for ignored field"
+  return "useless options " + ",".join(tg.opts) + " for ignored field"
+
+fn unknown(op: Str) -> Str:
+  return "unknown option " + gq(op)
+
+fn st_check(t: ast.Ast, var cx: StCtx, o: StOpts, tg: STag, f: Int) -> Str:
+  let k = tg.key
+  let ft = t.b[f]
+  if k == "asn1":
+    var cl: [Str] = []
+    for op in tg.opts: cl.push(op + "")
+    cl.push(tg.name + "")
+    for op in cl:
+      if op in ["application", "explicit", "generalized", "ia5", "omitempty", "optional", "set", "utf8"]: continue
+      let ci = op.find(":")
+      var key = op + ""
+      var val = ""
+      if ci >= 0:
+        key = op[0..ci]
+        val = op[ci + 1..op.len]
+      if key == "tag":
+        if not atoi_ok(val): return "tag must be a number but is " + gq(val)
+        let nb = atoi(val)
+        if nb in cx.nbr: return "duplicated tag number {nb}"
+        cx.nbr[nb] = true
+      elif key == "default":
+        if not type_value_match(t, ft, val): return "type mismatch between field type and default value type"
+      elif not st_user(o, "asn1", op): return unknown(op)
+    return ""
+  if k == "datastore": return simple_opts(o, tg, k, ["flatten", "noindex", "omitempty"])
+  if k == "default":
+    if not type_value_match(t, ft, tg.name): return "type mismatch between field type and default value type"
+    return ""
+  if k == "bson": return simple_opts(o, tg, k, ["inline", "minsize", "omitempty"])
+  if k == "cbor":
+    var to_array = false
+    var omit = false
+    var kai = false
+    for op in tg.opts:
+      if op == "omitempty" or op == "omitzero": omit = true
+      elif op == "toarray":
+        if tg.name != "": return "tag name for option \"toarray\" should be empty"
+        to_array = true
+      elif op == "keyasint":
+        if not atoi_ok(tg.name): return "tag name for option \"keyasint\" should be an integer"
+        let ik = atoi(tg.name)
+        if ik in cx.nbr: return "duplicated integer key {ik}"
+        cx.nbr[ik] = true
+        kai = true
+      elif not st_user(o, "cbor", op): return unknown(op)
+    if tg.name != "":
+      if tg.name in cx.names: return "duplicated tag name " + tg.name
+      cx.names[tg.name + ""] = true
+    if not kai and atoi_ok(tg.name): return "integer tag names are only allowed in presence of \"keyasint\" option"
+    if to_array and omit: return "options \"omitempty\" and \"omitzero\" are ignored in presence of \"toarray\" option"
+    return ""
+  if k == "codec":
+    let ids = ast.items(t, t.a[f])
+    let add_common = ids.len == 1 and nm(t, ids[0]) == "_struct"
+    for op in tg.opts:
+      if add_common: cx.common[op + ""] = true
+      elif op in cx.common: return "redundant option " + gq(op) + ", already set for all fields"
+      if op in ["omitempty", "toarray", "int", "uint", "float", "-", "omitemptyarray"]: continue
+      if st_user(o, "codec", op): continue
+      return unknown(op)
+    return ""
+  if k == "json":
+    for op in tg.opts:
+      if op == "omitempty" or op == "string": continue
+      if op == "":
+        if tg.name != "-": return "option can not be empty"
+        continue
+      if op == "omitzero":
+        if cx.go124: continue
+        return "prior Go 1.24, option \"omitzero\" is unsupported"
+      if st_user(o, "json", op): continue
+      return unknown(op)
+    return ""
+  if k == "mapstructure": return simple_opts(o, tg, k, ["omitempty", "reminder", "squash"])
+  if k == "properties":
+    if tg.opts.len == 0: return ""
+    var seen: {Str: Bool} = {}
+    for op in tg.opts:
+      let ei = op.find("=")
+      if ei < 0: return "unknown or malformed option " + gq(op)
+      let key = op[0..ei]
+      let val = op[ei + 1..op.len]
+      if key in seen: return "duplicated option " + gq(key)
+      seen[key] = true
+      if val.strip() == "": return "option " + gq(key) + " not of the form " + key + "=value"
+      if key == "default":
+        if not type_value_match(t, ft, val): return "type mismatch between field type and default value type"
+      elif key == "layout":
+        if format.expr(t, ft) != "time.Time": return "layout option is only applicable to fields of type time.Time"
+    return ""
+  if k == "protobuf":
+    if not (tg.name in ["bytes", "fixed32", "fixed64", "group", "varint", "zigzag32", "zigzag64"]): return "invalid tag name " + gq(tg.name)
+    var seen: {Str: Bool} = {}
+    var has_name = false
+    for op0 in tg.opts:
+      let ei = op0.find("=")
+      var op = op0 + ""
+      if ei >= 0: op = op0[0..ei]
+      if atoi_ok(op):
+        let nb = atoi(op)
+        if nb in cx.nbr: return "duplicated tag number {nb}"
+        cx.nbr[nb] = true
+        continue
+      if op == "name": has_name = true
+      elif not (op in ["json", "opt", "proto3", "rep", "req"]):
+        if not st_user(o, "protobuf", op): return unknown(op)
+        continue
+      if op in seen: return "duplicated option " + gq(op)
+      seen[op] = true
+    if not has_name: return "mandatory option \"name\" not found"
+    return ""
+  if k == "required":
+    if tg.name == "true" or tg.name == "false": return ""
+    return "required should be \"true\" or \"false\""
+  if k == "toml": return simple_opts(o, tg, k, ["omitempty"])
+  if k == "url":
+    var delim = ""
+    for op in tg.opts:
+      if op in ["int", "omitempty", "numbered", "brackets", "unix", "unixmilli", "unixnano"]: continue
+      if op in ["comma", "semicolon", "space"]:
+        if delim == "":
+          delim = op + ""
+          continue
+        return "can not set both " + gq(op) + " and " + gq(delim) + " as delimiters"
+      if st_user(o, "url", op): continue
+      return unknown(op)
+    return ""
+  if k == "validate":
+    var prev = ""
+    var seen_keys = false
+    var ops = [tg.name + ""]
+    for op in tg.opts: ops.push(op + "")
+    for op in ops:
+      if op == "keys":
+        if prev != "dive": return "option \"keys\" must follow a \"dive\" option"
+        seen_keys = true
+      elif op == "endkeys":
+        if not seen_keys: return "option \"endkeys\" without a previous \"keys\" option"
+        seen_keys = false
+      else:
+        for alt0 in op.split("|"):
+          let alt = alt0.strip()
+          let ei = alt.find("=")
+          if ei >= 0:
+            let lhs = alt[0..ei]
+            if validate_lhs(lhs) or st_user(o, "validate", lhs): continue
+            return unknown(lhs)
+          var bad = ""
+          var good = true
+          for one in alt.split("|"):
+            if not validate_single(one):
+              bad = one + ""
+              good = false
+              break
+          if good or st_user(o, "validate", bad): continue
+          return unknown(bad)
+      prev = op + ""
+    return ""
+  if k == "xml": return simple_opts(o, tg, k, ["any", "attr", "cdata", "chardata", "comment", "innerxml", "omitempty", "typeattr"])
+  if k == "yaml": return simple_opts(o, tg, k, ["flow", "inline", "omitempty"])
+  if k == "spanner":
+    for op in tg.opts:
+      if not st_user(o, "spanner", op): return unknown(op)
+    return ""
+  return ""
+
+fn simple_opts(o: StOpts, tg: STag, key: Str, known: [Str]) -> Str:
+  for op in tg.opts:
+    if op in known: continue
+    if st_user(o, key, op): continue
+    return unknown(op)
+  return ""
+
+# strconv.Atoi
+fn atoi_ok(s: Str) -> Bool:
+  var i = 0
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'): i = 1
+  if i >= s.len: return false
+  for k in i..s.len:
+    if s[k] < '0' or s[k] > '9': return false
+  # (int64's range)
+  var d = s[i..s.len]
+  while d.len > 1 and d[0] == '0': d = d[1..d.len]
+  if d.len > 19: return false
+  if d.len == 19:
+    let lim = "9223372036854775808" if s[0] == '-' else "9223372036854775807"
+    if d > lim: return false
+  return true
+
+fn atoi(s: Str) -> Int:
+  return int(s.replace("+", "")) else 0
+
+# typeValueMatch: the field's type an identifier bool, float64 or int, and the value of that type
+fn type_value_match(t: ast.Ast, ft: Int, val: Str) -> Bool:
+  if nk(t, ft) != ast.N_IDENT: return true
+  let n = nm(t, ft)
+  if n == "bool": return val == "true" or val == "false"
+  if n == "float64": return parse_float_ok(val)
+  if n == "int": return atoi_ok(val)
+  return true
+
+# strconv.ParseFloat(val, 64) succeeds (decimal and hex forms, inf, nan, underscores after a base prefix)
+fn parse_float_ok(s0: Str) -> Bool:
+  var s = s0 + ""
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'): s = s[1..s.len]
+  let l = s.lower()
+  if l == "inf" or l == "infinity" or l == "nan": return s0.lower() != "+nan" and s0.lower() != "-nan"
+  var i = 0
+  var hex = false
+  if s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X'):
+    hex = true
+    i = 2
+  var digits = 0
+  var seen_dot = false
+  var und = false
+  while i < s.len:
+    let c = s[i]
+    if c == '_' and (hex or false):
+      und = true
+      i += 1
+      continue
+    if c == '.' and not seen_dot:
+      seen_dot = true
+      i += 1
+      continue
+    if (c >= '0' and c <= '9') or (hex and ((c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'))):
+      digits += 1
+      i += 1
+      continue
+    break
+  if digits == 0: return false
+  if i < s.len:
+    let c = s[i]
+    if (not hex and (c == 'e' or c == 'E')) or (hex and (c == 'p' or c == 'P')):
+      i += 1
+      if i < s.len and (s[i] == '+' or s[i] == '-'): i += 1
+      var ed = 0
+      while i < s.len and s[i] >= '0' and s[i] <= '9':
+        i += 1
+        ed += 1
+      if ed == 0: return false
+    elif hex: return false
+  elif hex: return false
+  let _ = und
+  if i != s.len: return false
+  # (ErrRange: a finite value too large)
+  if not hex:
+    let ep = l.find("e")
+    if ep >= 0:
+      let ev = int(l[ep + 1..l.len].replace("+", "")) else 0
+      if ev > 400: return false
+  return true
+
+fn validate_single(s: Str) -> Bool:
+  return s in "alpha alphanum alphanumunicode alphaunicode ascii base32 base64 base64rawurl base64url bcp47_language_tag bic boolean btc_addr btc_addr_bech32 cidr cidrv4 cidrv6 contains containsany containsrune credit_card cron cve datauri datetime dir dirpath dive dns_rfc1035_label e164 ein email endsnotwith endswith eq eq_ignore_case eqcsfield eqfield eth_addr eth_addr_checksum excluded_if excluded_unless excluded_with excluded_with_all excluded_without excluded_without_all excludes excludesall excludesrune fieldcontains fieldexcludes file filepath fqdn gt gtcsfield gte gtecsfield gtefield gtfield hexadecimal hexcolor hostname hostname_port hostname_rfc1123 hsl hsla html html_encoded http_url image ip ip4_addr ip6_addr ip_addr ipv4 ipv6 isbn isbn10 isbn13 isdefault iso3166_1_alpha2 iso3166_1_alpha2_eu iso3166_1_alpha3 iso3166_1_alpha3_eu iso3166_1_alpha_numeric iso3166_1_alpha_numeric_eu iso3166_2 iso4217 iso4217_numeric issn json jwt latitude len longitude lowercase lt ltcsfield lte ltecsfield ltefield ltfield luhn_checksum mac max md4 md5 min mongodb mongodb_connection_string multibyte ne ne_ignore_case necsfield nefield number numeric omitempty omitnil omitzero oneof oneofci port postcode_iso3166_alpha2 postcode_iso3166_alpha2_field printascii required required_if required_unless required_with required_with_all required_without required_without_all rgb rgba ripemd128 ripemd160 semver sha256 sha384 sha512 skip_unless spicedb ssn startsnotwith startswith tcp4_addr tcp6_addr tcp_addr tiger128 tiger160 tiger192 timezone udp4_addr udp6_addr udp_addr ulid unique unix_addr uppercase uri url url_encoded urn_rfc2141 uuid uuid3 uuid3_rfc4122 uuid4 uuid4_rfc4122 uuid5 uuid5_rfc4122 uuid_rfc4122 validateFn".split()
+
+fn validate_lhs(s: Str) -> Bool:
+  return s in "contains containsany containsfield containsrune datetime endsnotwith endswith eq eq_ignore_case eqcsfield eqfield excluded_if excluded_unless excluded_with excluded_with_all excluded_without excluded_without_all excludes excludesall excludesfield excludesrune fieldcontains fieldexcludes gt gtcsfield gte gtecsfield gtefield gtfield len lt ltcsfield lte ltecsfield ltefield ltfield max min ne ne_ignore_case necsfield nefield oneof oneofci required_if required_unless required_with required_with_all required_without required_without_all skip_unless spicedb startsnotwith startswith unique validateFn".split()
