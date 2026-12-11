@@ -12,6 +12,7 @@ import gc_a
 import gc_r
 import gc_b
 import gc_c
+import gc_r2
 from gc_core import C, W
 
 # go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
@@ -84,7 +85,7 @@ fn params_of(name: Str) -> [Str]:
 
 # the checkers vgolint has
 fn implemented(name: Str) -> Bool:
-  return name in ["emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
+  return name in ["yodaStyleExpr", "emptyDecl", "stringsCompare", "timeExprSimplify", "preferDecodeRune", "httpNoBody", "preferFilepathJoin", "zeroByteRepeat", "badSorting", "stringConcatSimplify", "equalFold", "dynamicFmtString", "externalErrorReassign", "sprintfQuotedString", "sliceClear", "exposedSyncMutex", "redundantSprint", "preferStringWriter", "preferWriteByte", "preferFprint", "uncheckedInlineErr", "returnAfterHttpError", "badLock", "deferUnlambda", "syncMapLoadAndDelete", "badSyncOnceFunc", "emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
 
 type Conf:
   enabled: [Str]        # in name order
@@ -315,4 +316,30 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
     elif name == "emptyStringTest": gc_r.empty_string_test(&g, fs, &x, p)
     elif name == "stringXbytes": gc_r.string_x_bytes(&g, fs, &x, p)
     elif name == "indexAlloc": gc_r.index_alloc(&x, g, p)
+    elif name == "yodaStyleExpr": gc_r2.yoda_style_expr(&x, g, p)
+    elif name == "emptyDecl": gc_r2.empty_decl(&x, g)
+    elif name == "stringsCompare": gc_r2.strings_compare(&x, g, p)
+    elif name == "timeExprSimplify": gc_r2.time_expr_simplify(&g, fs, &x, p)
+    elif name == "preferDecodeRune": gc_r2.prefer_decode_rune(&g, fs, &x, p)
+    elif name == "httpNoBody": gc_r2.http_no_body(&x, g, p)
+    elif name == "preferFilepathJoin": gc_r2.prefer_filepath_join(&g, fs, &x, p)
+    elif name == "zeroByteRepeat": gc_r2.zero_byte_repeat(&g, fs, &x, p)
+    elif name == "badSorting": gc_r2.bad_sorting(&g, fs, &x, p)
+    elif name == "stringConcatSimplify": gc_r2.string_concat_simplify(&x, g, p)
+    elif name == "equalFold": gc_r2.equal_fold(&x, g, p)
+    elif name == "dynamicFmtString": gc_r2.dynamic_fmt_string(&g, fs, &x, p)
+    elif name == "externalErrorReassign": gc_r2.external_error_reassign(&g, fs, &x)
+    elif name == "sprintfQuotedString": gc_r2.sprintf_quoted_string(&x, g, p)
+    elif name == "sliceClear": gc_r2.slice_clear(&g, fs, &x)
+    elif name == "exposedSyncMutex": gc_r2.exposed_sync_mutex(&x, g)
+    elif name == "redundantSprint": gc_r2.redundant_sprint(&g, fs, &x, p)
+    elif name == "preferStringWriter": gc_r2.prefer_string_writer(&g, fs, &x, p)
+    elif name == "preferWriteByte": gc_r2.prefer_write_byte(&g, fs, &x, p)
+    elif name == "preferFprint": gc_r2.prefer_fprint(&g, fs, &x, p)
+    elif name == "uncheckedInlineErr": gc_r2.unchecked_inline_err(&g, fs, &x, p)
+    elif name == "returnAfterHttpError": gc_r2.return_after_http_error(&x, g)
+    elif name == "badLock": gc_r2.bad_lock(&x, g, p)
+    elif name == "deferUnlambda": gc_r2.defer_unlambda(&g, fs, &x, p)
+    elif name == "syncMapLoadAndDelete": gc_r2.sync_map_load_and_delete(&g, fs, &x, p)
+    elif name == "badSyncOnceFunc": gc_r2.bad_sync_once_func(&x, g, p)
     x.ws.sort(by: fn(a, b) => a.msg < b.msg)

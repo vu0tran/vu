@@ -10,7 +10,7 @@ import vet
 import gofmt
 import sc_g3
 import sc_g4
-from scan import T_ARROW, T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING
+from scan import T_ARROW, T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_SHL, T_SHR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ
 
 # a warning: its position (byte offset in the file), text, and quick fix (a replacement of from..to;
 # from -1 for none)
@@ -408,3 +408,60 @@ fn alignof(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
     if u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128: a = a / 2
     return a
   return 8
+
+# whether constant expression n is untyped (go/types records an untyped constant operand with its
+# untyped type, where vgolint's checker caches the type its context converted it to)
+fn untyped(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Bool:
+  let pi = c.pi
+  if n <= 0 or not tc.is_const(&g, fs, pi, n): return false
+  let kk = g.pk[pi].t.k[n]
+  if kk == ast.N_BASICLIT: return true
+  if kk == ast.N_PAREN or kk == ast.N_UNARY: return untyped(&g, fs, c, g.pk[pi].t.a[n])
+  if kk == ast.N_BINARY:
+    let op = g.pk[pi].t.f[n]
+    if op == T_EQL or op == T_NEQ or op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ: return true
+    if op == T_SHL or op == T_SHR: return untyped(&g, fs, c, g.pk[pi].t.a[n])
+    let l = g.pk[pi].t.a[n]
+    let r = g.pk[pi].t.b[n]
+    return untyped(&g, fs, c, l) and untyped(&g, fs, c, r)
+  if kk == ast.N_IDENT or kk == ast.N_SELECTOR:
+    let o = obj_of(g, pi, n)
+    if o < 0: return false
+    if g.ok[o] == tc.O_BUILTIN: return true
+    if g.ok[o] != tc.O_CONST: return false
+    return tc.is_untyped(tc.obj_type(&g, fs, o))
+  return false
+
+# the untyped type of an untyped constant expression
+fn const_type(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Int:
+  let pi = c.pi
+  let kk = g.pk[pi].t.k[n]
+  if kk == ast.N_BASICLIT:
+    let f = g.pk[pi].t.f[n]
+    if f == T_INT: return tc.B_UINT_
+    if f == T_FLOAT: return tc.B_UFLOAT
+    if f == T_IMAG: return tc.B_UCOMPLEX
+    if f == T_CHAR: return tc.B_URUNE
+    return tc.B_USTRING
+  if kk == ast.N_PAREN or kk == ast.N_UNARY: return const_type(&g, fs, c, g.pk[pi].t.a[n])
+  if kk == ast.N_BINARY:
+    let op = g.pk[pi].t.f[n]
+    if op == T_EQL or op == T_NEQ or op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ: return tc.B_UBOOL
+    let l = const_type(&g, fs, c, g.pk[pi].t.a[n])
+    if op == T_SHL or op == T_SHR: return l
+    let r = const_type(&g, fs, c, g.pk[pi].t.b[n])
+    return l if l > r else r
+  let o = obj_of(g, pi, n)
+  if o < 0: return 0
+  if g.ok[o] == tc.O_BUILTIN: return tc.B_UBOOL
+  return tc.obj_type(&g, fs, o)
+
+# the type go/types records for n: an untyped constant that its context leaves untyped or puts in an
+# interface gets its default type
+fn rec_type(var g: tc.Prog, fs: Fs, c: C, n: Int) -> Int:
+  let t = ty(&g, fs, c, n)
+  if not untyped(&g, fs, c, n): return t
+  if t > 0 and not tc.is_untyped(t):
+    let u = under(&g, fs, t)
+    if u <= 0 or g.tk[u] != tc.TY_IFACE: return t
+  return tc.default_type(const_type(&g, fs, c, n))

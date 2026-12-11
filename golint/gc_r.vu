@@ -6,6 +6,7 @@
 import ast
 import tc
 import pkg
+import gc_core
 import scan
 from gc_core import C, W, uty, warn, warn_fix, k, nm, is_ident, items, unparen, text, qualified_name, obj_of, pkg_path_of, is_sym, is_call_of, cargs, ty, under, tstr, is_named, cval, is_const, aeq, pure, lit_key
 from scan import T_ASSIGN, T_DEFINE, T_ADD, T_SUB, T_MUL, T_QUO, T_REM, T_AND, T_OR, T_XOR, T_SHL, T_SHR, T_ANDNOT, T_GEQ, T_LSS, T_LEQ, T_NEQ, T_EQL, T_GTR, T_MUL, T_STRING, T_INT
@@ -62,7 +63,7 @@ fn int_value(var g: tc.Prog, fs: Fs, c: C, n: Int) -> [Int]:
   return [1, cv.i]
 
 fn type_is(var g: tc.Prog, fs: Fs, c: C, n: Int, s: Str) -> Bool:
-  let t = ty(&g, fs, c, n)
+  let t = gc_core.rec_type(&g, fs, c, n)
   if t <= 0: return false
   return tstr(&g, fs, t) == s
 
