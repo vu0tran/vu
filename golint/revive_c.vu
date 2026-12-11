@@ -136,6 +136,7 @@ fn bad_type(var g: tc.Prog, fs: Fs, pi: Int, t: Int, depth: Int) -> Bool:
 # to something whose type comes from one
 fn tainted(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
   var stack = [n]
+  var seen: {Int: Bool} = {}
   while stack.len > 0:
     let m = stack.pop()
     if m <= 0: continue
@@ -147,6 +148,16 @@ fn tainted(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
         if g.ok[o] == tc.O_PKGNAME:
           if bad_pkg(g, pi, g.oaux[o]): return true
         elif bad_pkg(g, pi, g.opkg[o]) or gen_obj(g, pi, o): return true
+        # (a constant or variable of the package declared without a type takes its value's type: an
+        # invalid value makes it invalid)
+        if (g.ok[o] == tc.O_CONST or g.ok[o] == tc.O_VAR) and g.opkg[o] == pi and g.onode[o] != m and not (o in seen):
+          seen[o] = true
+          let dn = g.odecl[o]
+          if dn > 0 and g.pk[pi].t.k[dn] == ast.N_VALUESPEC and g.pk[pi].t.b[dn] <= 0:
+            let ids = ast.items(g.pk[pi].t, g.pk[pi].t.a[dn])
+            let vals = ast.items(g.pk[pi].t, g.pk[pi].t.c[dn])
+            for i in 0..ids.len:
+              if ids[i] == g.onode[o] and i < vals.len and vals.len == ids.len: stack.push(vals[i])
     if k == ast.N_SELECTOR and gen_obj(g, pi, g.pk[pi].sobj.get(m, -1)): return true
     if k != ast.N_LIST and bad_type(&g, fs, pi, vet.ty(g, pi, m), 0): return true
     # (a composite literal's type is its type's, whatever its elements)
