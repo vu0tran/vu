@@ -34,6 +34,7 @@ import sc_g7
 import vet_g6
 import gossa
 import unparam
+import bodyclose
 import cfg
 import proc
 import printers
@@ -208,6 +209,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
   if cfg.is_enabled(c, "bodyclose") or cfg.is_enabled(c, "unparam"):
     var ss = gossa.build_pkg(&g, fs, pi, gover, g.env.get("VGOLINT_SSA_DUMP", "") != "nonr", p.srcs)
     if g.env.get("VGOLINT_SSA_DUMP", "") != "": eprint(gossa.dump(&g, fs, ss))
+    if cfg.is_enabled(c, "bodyclose"):
+      let bs = cfg.lsettings(c, "bodyclose")
+      bodyclose.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, bs, "check-consumption"), false), &issues)
     if cfg.is_enabled(c, "unparam"):
       let us = cfg.lsettings(c, "unparam")
       unparam.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, us, "check-exported"), false), &kw, &issues)
