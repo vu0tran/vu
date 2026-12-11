@@ -1,0 +1,706 @@
+# unparam (mvdan.cc/unparam v0.0.0-20260823230713-2fa3d841b0c8, check/check.go's Check) over the
+# package's SSA (gossa.vu), as golangci-lint 2.14.0 runs it: one package, its own ssa.Program
+# (buildssa), issues "FUNC - MESSAGE" at the parameter's or result's position.
+#
+# What Go's version does and this one doesn't: a call site in a go or defer statement reaching
+# "always receives" panics there (callByPos has no CallExpr at the statement's position): here its
+# argument's text is left out. parser.ParseDir's error on a file of the folder that doesn't parse
+# (printed to stderr) isn't printed.
+
+import ast
+import tc
+import pkg
+import scan
+import format
+import gossa
+import rx
+import vet
+from gossa import S, V_CONST, V_PARAM, V_FREEVAR, V_GLOBAL, V_FUNC, I_ALLOC, I_PHI, I_CALL, I_BINOP, I_UNOP, I_CHANGETYPE, I_CONVERT, I_CHANGEIFACE, I_MAKEIFACE, I_MAKECLOSURE, I_MAKEMAP, I_SLICE, I_FIELDADDR, I_INDEXADDR, I_LOOKUP, I_SELECT, I_TYPEASSERT, I_EXTRACT
+from gossa import I_RETURN, I_PANIC, I_GO, I_DEFER, I_SEND, I_STORE, I_MAPUPDATE
+from scan import T_MUL, T_ASSIGN, K_FUNC, K_PACKAGE
+
+type U:
+  fv: {Int: Int}            # FreeVar value -> the function stored in the variable it captures
+  sign: {Int: Str}          # signRequiredBy
+  params_by: {Int: Str}
+  results_by: {Int: Str}
+  sites: {Int: [Int]}       # localCallSites
+  impl: {Int: [Str]}        # typesImplementing: named type object -> method names
+  decls: {Str: {Str: Int}}  # declCounts by folder
+
+fn is_call_instr(kd: Int) -> Bool:
+  return kd == I_CALL or kd == I_GO or kd == I_DEFER
+
+# Call.StaticCallee (not invoke mode)
+fn static_callee(s: S, c: Int) -> Int:
+  if s.vi[c] >= 0: return -1
+  let v = s.vops[c][0]
+  if v < 0: return -1
+  if s.vk[v] == V_FUNC: return s.vi[v]
+  if s.vk[v] == I_MAKECLOSURE:
+    let f = s.vops[v][0]
+    if f >= 0 and s.vk[f] == V_FUNC: return s.vi[f]
+  return -1
+
+# findFunction
+fn find_fn(s: S, u: U, v: Int) -> Int:
+  if v < 0: return -1
+  let kd = s.vk[v]
+  if kd == V_FUNC:
+    let f = s.vi[v]
+    let name = s.fns[f].name
+    if name.endswith("$thunk") or name.endswith("$bound"):
+      if s.fns[f].blocks.len == 0: return -1
+      for i in s.bins[s.fns[f].blocks[0]]:
+        if s.vk[i] != I_CALL: continue
+        let c = static_callee(s, i)
+        if c >= 0: return c
+      return -1
+    return f
+  if kd == I_MAKECLOSURE: return find_fn(s, u, s.vops[v][0])
+  if kd == I_UNOP and s.vi[v] == T_MUL:
+    let x = s.vops[v][0]
+    if x >= 0 and s.vk[x] == V_FREEVAR: return u.fv.get(x, -1)
+  return -1
+
+fn call_args(s: S, c: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 1..s.vops[c].len: out.push(s.vops[c][i])
+  return out
+
+fn has_recv(s: S, f: Int) -> Bool:
+  return s.fns[f].recv_t > 0
+
+# the number of results of a call's signature
+fn call_nres(g: tc.Prog, s: S, c: Int) -> Int:
+  let t = s.vt[c]
+  if t > 0 and g.tk[t] == tc.TY_TUPLE: return g.tlen[t]
+  return 1
+
+# callExtract
+fn call_extract(g: tc.Prog, s: S, parent: Int, values: [Int]) -> Int:
+  if values.len == 1 and values[0] >= 0 and s.vk[values[0]] == I_CALL: return values[0]
+  var prev = -1
+  for i in 0..values.len:
+    let v = values[i]
+    if v < 0 or s.vk[v] != I_EXTRACT: return -1
+    if s.vi[v] != i: return -1
+    let c = s.vops[v][0]
+    if c < 0 or s.vk[c] != I_CALL: return -1
+    if prev < 0: prev = c
+    elif prev != c: return -1
+  if prev < 0: return -1
+  if call_nres(g, s, prev) != values.len: return -1
+  if s.vpos[prev] < s.vpos[parent]: return -1
+  return prev
+
+# receivesExtractedArgs
+fn receives_extracted(var g: tc.Prog, fs: Fs, s: S, u: U, c: Int) -> Int:
+  let callee = find_fn(s, u, s.vops[c][0])
+  if callee < 0: return -1
+  if gossa.sig_params(&g, fs, s.fns[callee].sig).len < 2: return -1
+  var args = call_args(s, c)
+  if has_recv(s, callee) and args.len > 0:
+    var rest: [Int] = []
+    for i in 1..args.len: rest.push(args[i])
+    args = rest
+  if call_extract(g, s, c, args) >= 0: return callee
+  return -1
+
+# storedValue
+fn stored_value(s: S, b: Int, v: Int) -> Int:
+  if v < 0 or s.vk[v] != I_UNOP or s.vi[v] != T_MUL: return -1
+  let a = s.vops[v][0]
+  if a < 0 or s.vk[a] != I_ALLOC: return -1
+  var stored = -1
+  for i in s.bins[b]:
+    if s.vk[i] == I_STORE and s.vops[i][0] == a: stored = s.vops[i][1]
+  return stored
+
+# findNamed: the generic origin's type object, -1
+fn find_named(var g: tc.Prog, fs: Fs, t0: Int) -> Int:
+  var t = t0
+  var n = 0
+  while t > 0 and n < 50:
+    if g.tk[t] == tc.TY_PTR:
+      t = g.ta[t]
+      n += 1
+      continue
+    if g.tk[t] == tc.TY_NAMED:
+      let o = g.ta[t]
+      if o < 0: return -1
+      return g.oorig[o]
+    return -1
+  return -1
+
+fn add_implementing(var g: tc.Prog, fs: Fs, var u: U, named: Int, iface: Int):
+  if named < 0: return
+  let ms = gossa.iface_methods(&g, fs, iface)
+  var list: [Str] = []
+  if named in u.impl:
+    for x in u.impl[named]: list.push(x + "")
+  for m in ms:
+    var have = false
+    for x in list:
+      if x == g.oname[m]: have = true
+    if not have: list.push(g.oname[m] + "")
+  u.impl[named] = list
+
+fn sign(var u: U, f: Int, why: Str):
+  if f >= 0: u.sign[f] = why + ""
+
+# constValue
+fn const_value(s: S, v: Int) -> Int:
+  if v < 0: return -1
+  if s.vk[v] == V_CONST: return v
+  if s.vk[v] == I_MAKEIFACE: return const_value(s, s.vops[v][0])
+  return -1
+
+fn eql_consts(var g: tc.Prog, fs: Fs, s: S, a: Int, b: Int) -> Bool:
+  if a < 0 or b < 0: return a < 0 and b < 0
+  if not gossa.identical(&g, fs, s.vt[a], s.vt[b]): return false
+  let ca = gossa.const_of(s, a)
+  let cb = gossa.const_of(s, b)
+  if ca.k == 0 or cb.k == 0: return ca.k == 0 and cb.k == 0
+  if ca.k != cb.k:
+    # (an integer and a float of the same type: compared as numbers)
+    if (ca.k == 1 and cb.k == 2) or (ca.k == 2 and cb.k == 1):
+      return not ca.big and not cb.big and num_of(ca) == num_of(cb)
+    return false
+  if ca.k == 1: return ca.i == cb.i and ca.big == cb.big and ca.s == cb.s
+  if ca.k == 2: return ca.f == cb.f
+  if ca.k == 5: return ca.f == cb.f and ca.s == cb.s
+  if ca.k == 4: return ca.i == cb.i
+  return ca.s == cb.s
+
+fn num_of(c: gossa.Cst) -> Float:
+  if c.k == 1: return float(c.i)
+  return c.f
+
+fn is_exported(name: Str) -> Bool:
+  return name.len > 0 and name[0] >= 'A' and name[0] <= 'Z'
+
+# containsTypeParam
+fn contains_tparam(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 30: return false
+  let kd = g.tk[t]
+  if kd == tc.TY_TPARAM: return true
+  if kd == tc.TY_STRUCT:
+    for f in tc.tlist(g, t):
+      let ft = tc.obj_type(&g, fs, f)
+      if contains_tparam(&g, fs, ft, depth + 1): return true
+    return false
+  if kd == tc.TY_ARRAY: return contains_tparam(&g, fs, g.ta[t], depth + 1)
+  if kd == tc.TY_NAMED:
+    let ut = tc.under(&g, fs, t)
+    if ut == t: return false
+    return contains_tparam(&g, fs, ut, depth + 1)
+  return false
+
+# rxHarmlessCall
+fn harmless(var g: tc.Prog, fs: Fs, s: S, hx: rx.Rx, c: Int) -> Bool:
+  let v = s.vops[c][0]
+  return rx.matches(hx, gossa.val_string(&g, fs, s, v))
+
+fn value_name(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
+  if v < 0: return ""
+  if s.vk[v] == V_FUNC: return s.fns[s.vi[v]].name + ""
+  return gossa.val_name(&g, fs, s, v)
+
+# insertedStore
+fn inserted_store(s: S, i: Int) -> Bool:
+  if s.vpos[i] >= 0 or s.vk[i] != I_STORE: return false
+  let a = s.vops[i][0]
+  return a >= 0 and s.vk[a] == I_ALLOC and s.refs[a].len == 1
+
+# dummyImpl
+fn dummy_impl(var g: tc.Prog, fs: Fs, s: S, hx: rx.Rx, b: Int) -> Bool:
+  for i in s.bins[b]:
+    if inserted_store(s, i): continue
+    for v in s.vops[i]:
+      if v < 0: continue
+      let vk = s.vk[v]
+      if vk == V_CONST or vk == I_CHANGETYPE or vk == I_ALLOC or vk == I_MAKEIFACE or vk == I_MAKEMAP or vk == V_FUNC or vk == V_GLOBAL or vk == I_INDEXADDR or vk == I_SLICE or vk == I_UNOP or vk == V_PARAM or vk == I_CALL: continue
+      return false
+    let kd = s.vk[i]
+    if kd == I_ALLOC or kd == I_STORE or kd == I_UNOP or kd == I_BINOP or kd == I_MAKEIFACE or kd == I_MAKEMAP or kd == I_EXTRACT or kd == I_INDEXADDR or kd == I_FIELDADDR or kd == I_SLICE or kd == I_LOOKUP or kd == I_CHANGETYPE or kd == I_TYPEASSERT or kd == I_CONVERT or kd == I_CHANGEIFACE: continue
+    if kd == I_RETURN or kd == I_PANIC: return true
+    if kd == I_CALL:
+      if harmless(&g, fs, s, hx, i): continue
+      return value_name(&g, fs, s, s.vops[i][0]) == "throw"
+    return false
+  return false
+
+# ---- the package's syntax
+
+# the first comment group's text says the file is generated (generatedDoc)
+fn gen_file(p: pkg.Pkg, fi: Int) -> Bool:
+  let cs = p.comments[fi]
+  if cs.len < 3: return false
+  let src = p.srcs[fi]
+  var text = src[cs[0]..cs[1]]
+  var end = cs[1]
+  var j = 3
+  while j + 2 < cs.len:
+    # (the next comment joins the group when only spaces and at most one line break come between)
+    var nl = 0
+    var ok = true
+    for q in end..cs[j]:
+      if src[q] == '\n': nl += 1
+      elif src[q] != ' ' and src[q] != '\t' and src[q] != '\r': ok = false
+    if not ok or nl > 1: break
+    text += "\n" + src[cs[j]..cs[j + 1]]
+    end = cs[j + 1]
+    j += 3
+  return text.find("Code generated") >= 0 or text.find("DO NOT EDIT") >= 0
+
+# a //go:linkname line in the comment lines right above the declaration
+fn linknamed(src: Str, pos: Int) -> Bool:
+  var i = pos
+  while i > 0 and src[i - 1] != '\n': i -= 1
+  while i > 0:
+    var j = i - 1
+    while j > 0 and src[j - 1] != '\n': j -= 1
+    var a = j
+    while a < i and (src[a] == ' ' or src[a] == '\t'): a += 1
+    if a + 2 > i or src[a] != '/' or src[a + 1] != '/': return false
+    let line = src[a..i - 1]
+    if line.startswith("//go:linkname "): return true
+    i = j
+  return false
+
+# the function declarations of the folder's files of package pname: receiver type name + "." + name
+fn decl_count(fs: Fs, var u: U, var kw: {Str: Int}, dir: Str, pname: Str, name: Str) -> Int:
+  let key = dir + ":" + pname
+  if key in u.decls: return u.decls[key].get(name, 0)
+  var count: {Str: Int} = {}
+  let names = fs.list(dir) else []
+  for nm in names:
+    if not nm.endswith(".go"): continue
+    var path = dir + "/" + nm
+    if dir == ".": path = nm + ""
+    let src = fs.read(path) else continue
+    count_decls(src, &kw, pname, &count)
+  let r = count.get(name, 0)
+  u.decls[key] = count
+  return r
+
+fn count_decls(src: Str, var kw: {Str: Int}, pname: Str, var count: {Str: Int}):
+  var k2: {Str: Int} = {}
+  swap(&k2, &kw)
+  var sc = scan.scanner(src + "", k2)
+  scan.next(&sc)
+  var ok = true
+  if sc.tok != K_PACKAGE: ok = false
+  else:
+    scan.next(&sc)
+    if sc.tok != scan.T_IDENT or sc.src[sc.ts..sc.te] != pname: ok = false
+  var depth = 0
+  var prev = scan.T_SEMI
+  while ok and sc.tok != scan.T_EOF:
+    let t = sc.tok
+    if t == K_FUNC and depth == 0 and prev == scan.T_SEMI:
+      scan.next(&sc)
+      var recv = ""
+      if sc.tok == scan.T_LPAREN:
+        # the receiver: the last identifier outside brackets
+        var d = 0
+        var bd = 0
+        while sc.tok != scan.T_EOF:
+          if sc.tok == scan.T_LPAREN: d += 1
+          elif sc.tok == scan.T_RPAREN:
+            d -= 1
+            if d == 0: break
+          elif sc.tok == scan.T_LBRACK: bd += 1
+          elif sc.tok == scan.T_RBRACK: bd -= 1
+          elif sc.tok == scan.T_IDENT and bd == 0: recv = sc.src[sc.ts..sc.te] + "."
+          scan.next(&sc)
+        scan.next(&sc)
+      if sc.tok == scan.T_IDENT:
+        let name = recv + sc.src[sc.ts..sc.te]
+        count[name] = count.get(name, 0) + 1
+      prev = sc.tok
+      continue
+    if t == scan.T_LPAREN or t == scan.T_LBRACK or t == scan.T_LBRACE: depth += 1
+    elif t == scan.T_RPAREN or t == scan.T_RBRACK or t == scan.T_RBRACE: depth -= 1
+    prev = t
+    scan.next(&sc)
+  swap(&sc.kw, &kw)
+
+# ---- the check
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, exported: Bool, var kw: {Str: Int}, var issues: [pkg.Issue]):
+  let pi = s.pi
+  var u = U({}, {}, {}, {}, {}, {}, {})
+  let hx = rx.compile("(?i)\\b(log(ger)?|errors)\\b|\\bf?print|errorf?$")
+  # var _ Iface = value
+  var gen: [Bool] = []
+  for fi in 0..g.pk[pi].roots.len:
+    gen.push(gen_file(p, fi))
+    var stack = [g.pk[pi].roots[fi]]
+    while stack.len > 0:
+      let n = stack.pop()
+      if g.pk[pi].t.k[n] == ast.N_VALUESPEC:
+        let ids = gossa.its(g, pi, g.pk[pi].t.a[n])
+        let vals = gossa.its(g, pi, g.pk[pi].t.c[n])
+        let tn = g.pk[pi].t.b[n]
+        if vals.len > 0 and tn > 0 and ids.len == 1 and gossa.nm(g, pi, ids[0]) == "_":
+          var it = gossa.ty(g, pi, tn)
+          if it <= 0:
+            let o = gossa.obj(g, pi, ids[0])
+            if o >= 0: it = tc.obj_type(&g, fs, o)
+          let ut = tc.under(&g, fs, it)
+          if ut > 0 and g.tk[ut] == tc.TY_IFACE:
+            let vt = gossa.ty(g, pi, vals[0])
+            let named = find_named(&g, fs, vt)
+            add_implementing(&g, fs, &u, named, ut)
+      vet.push_kids(g.pk[pi].t, n, &stack)
+  # freeVars
+  for f in 0..s.fns.len:
+    for b in s.fns[f].blocks:
+      for i in s.bins[b]:
+        if s.vk[i] != I_MAKECLOSURE: continue
+        let fv0 = s.vops[i][0]
+        if fv0 < 0 or s.vk[fv0] != V_FUNC: continue
+        let cf = s.vi[fv0]
+        for j in 0..s.fns[cf].fvs.len:
+          if j + 1 >= s.vops[i].len: break
+          let binding = s.vops[i][j + 1]
+          if binding < 0 or s.vk[binding] != I_ALLOC: continue
+          for r in s.refs[binding]:
+            if s.vk[r] != I_STORE: continue
+            let val = s.vops[r][1]
+            if val >= 0 and s.vk[val] == V_FUNC:
+              u.fv[s.fns[cf].fvs[j]] = s.vi[val]
+              break
+  # call sites and what fixes signatures
+  for f in 0..s.fns.len:
+    if s.fns[f].synth.startswith("wrapper for func"): continue
+    for b in s.fns[f].blocks:
+      for i in s.bins[b]:
+        let kd = s.vk[i]
+        if is_call_instr(kd):
+          let callee = find_fn(s, u, s.vops[i][0])
+          if callee >= 0:
+            if not (callee in u.sites): u.sites[callee] = []
+            u.sites[callee].push(i)
+          let fx = receives_extracted(&g, fs, s, u, i)
+          if fx >= 0: u.params_by[fx] = "forwarded call"
+          for a in call_args(s, i):
+            let af = find_fn(s, u, a)
+            sign(&u, af, "call")
+        if kd == I_PHI:
+          for e in s.vops[i]:
+            let af = find_fn(s, u, e)
+            sign(&u, af, "phi")
+        elif kd == I_RETURN:
+          var results: [Int] = []
+          for v in s.vops[i]:
+            let sv = stored_value(s, b, v)
+            if sv >= 0: results.push(sv)
+            else: results.push(v)
+          for v in results:
+            let af = find_fn(s, u, v)
+            sign(&u, af, "result")
+          let c = call_extract(g, s, i, results)
+          if c >= 0:
+            let cf = find_fn(s, u, s.vops[c][0])
+            if cf >= 0: u.results_by[cf] = "return"
+        elif kd == I_STORE:
+          let a = s.vops[i][0]
+          var as_ = ""
+          if a >= 0 and s.vk[a] == I_FIELDADDR: as_ = "field"
+          elif a >= 0 and s.vk[a] == I_INDEXADDR: as_ = "element"
+          elif a >= 0 and s.vk[a] == V_GLOBAL: as_ = "global"
+          if as_ != "":
+            let af = find_fn(s, u, s.vops[i][1])
+            sign(&u, af, as_)
+        elif kd == I_MAPUPDATE:
+          let af = find_fn(s, u, s.vops[i][2])
+          sign(&u, af, "map value")
+        elif kd == I_SEND:
+          let af = find_fn(s, u, s.vops[i][1])
+          sign(&u, af, "channel send")
+        elif kd == I_SELECT:
+          var j = 0
+          while j + 1 < s.vops[i].len:
+            if s.vops[i][j + 1] >= 0:
+              let af = find_fn(s, u, s.vops[i][j + 1])
+              sign(&u, af, "channel send")
+            j += 2
+        elif kd == I_MAKEIFACE:
+          let x = s.vops[i][0]
+          let it = tc.under(&g, fs, s.vt[i])
+          let named = find_named(&g, fs, s.vt[x])
+          add_implementing(&g, fs, &u, named, it)
+          let af = find_fn(s, u, x)
+          sign(&u, af, "interface")
+        elif kd == I_CHANGETYPE:
+          let af = find_fn(s, u, s.vops[i][0])
+          sign(&u, af, "type conversion")
+  # the functions
+  let pname = g.pk[pi].name + ""
+  var found: [pkg.Issue] = []
+  for f in 0..s.fns.len:
+    if not s.fns[f].pkg or s.fns[f].name == "init" or s.fns[f].blocks.len == 0: continue
+    let name = s.fns[f].name + ""
+    if not (exported or pname == "main") and name.find("$") < 0 and is_exported(name): continue
+    if gen[s.fns[f].file]: continue
+    check_fn(&g, fs, &s, p, &u, hx, &kw, f, &found)
+  # (sorted by position, as Check does)
+  var idx: [Int] = []
+  for i in 0..found.len: idx.push(i)
+  idx.sort(by: fn(a, b) => found[a].file < found[b].file or (found[a].file == found[b].file and found[a].pos < found[b].pos))
+  for r in 0..idx.len:
+    let x = found[idx[r]]
+    issues.push(pkg.Issue(x.file, x.pos, "unparam", x.msg + "", r))
+
+# the result variables' positions and names (types.Var: a name's position, an unnamed result's type)
+fn result_vars(g: tc.Prog, s: S, f: Int, var pos: [Int], var names: [Str], var tns: [Int]):
+  let pi = s.pi
+  let node = s.fns[f].node
+  var ftype = -1
+  if gossa.k(g, pi, node) == ast.N_FUNCDECL: ftype = gossa.nc(g, pi, node)
+  elif gossa.k(g, pi, node) == ast.N_FUNCLIT: ftype = gossa.na(g, pi, node)
+  if ftype <= 0: return
+  for fl in gossa.its(g, pi, gossa.nc(g, pi, ftype)):
+    let ids = gossa.its(g, pi, gossa.na(g, pi, fl))
+    if ids.len == 0:
+      pos.push(g.pk[pi].t.pos[gossa.nb(g, pi, fl)])
+      names.push("")
+      tns.push(gossa.nb(g, pi, fl))
+    for id in ids:
+      pos.push(g.pk[pi].t.pos[id])
+      names.push(gossa.nm(g, pi, id))
+      tns.push(gossa.nb(g, pi, fl))
+
+fn param_desc(var g: tc.Prog, fs: Fs, pi: Int, i: Int, name: Str, t: Int, tn: Int) -> Str:
+  if name != "" and name != "_": return name
+  var ts = ""
+  if tn > 0: ts = syn_type(g, pi, tn)
+  if ts == "": ts = tc.type_str(&g, fs, t, "")
+  return "{i} (" + ts + ")"
+
+# types.TypeString of a type written in the source, from its syntax: go/types keeps the names of
+# aliases (byte, any, type A = B) that the type checker here resolves. "" when it can't tell.
+fn syn_type(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let kd = t.k[n]
+  if kd == ast.N_PAREN: return syn_type(g, pi, t.a[n])
+  if kd == ast.N_IDENT:
+    let o = gossa.obj(g, pi, n)
+    if o < 0 or g.ok[o] != tc.O_TYPE: return ""
+    let opi = g.opkg[o]
+    if opi < 0 or g.tk[g.otype[o]] == tc.TY_TPARAM: return g.oname[o] + ""
+    return g.pk[opi].path + "." + g.oname[o]
+  if kd == ast.N_SELECTOR:
+    let o = gossa.obj(g, pi, t.b[n])
+    if o < 0 or g.ok[o] != tc.O_TYPE or g.opkg[o] < 0: return ""
+    return g.pk[g.opkg[o]].path + "." + g.oname[o]
+  if kd == ast.N_STAR:
+    let x = syn_type(g, pi, t.a[n])
+    if x == "": return ""
+    return "*" + x
+  if kd == ast.N_ARRAYTYPE:
+    let e = syn_type(g, pi, t.b[n])
+    if e == "": return ""
+    if t.a[n] <= 0: return "[]" + e
+    let l = t.a[n]
+    if t.k[l] == ast.N_BASICLIT and t.f[l] == scan.T_INT:
+      let txt = gossa.nm(g, pi, l)
+      var ok = txt.len > 0 and txt[0] != '0'
+      for c in txt.chars():
+        if c < "0" or c > "9": ok = false
+      if ok: return "[" + txt + "]" + e
+    return ""
+  if kd == ast.N_MAPTYPE:
+    let a = syn_type(g, pi, t.a[n])
+    let b = syn_type(g, pi, t.b[n])
+    if a == "" or b == "": return ""
+    return "map[" + a + "]" + b
+  if kd == ast.N_CHANTYPE:
+    let e = syn_type(g, pi, t.a[n])
+    if e == "": return ""
+    if t.f[n] == 1: return "chan<- " + e
+    if t.f[n] == 2:
+      return "<-chan " + e
+    if e.startswith("<-chan"): return "chan (" + e + ")"
+    return "chan " + e
+  return ""
+
+fn check_fn(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var u: U, hx: rx.Rx, var kw: {Str: Int}, f: Int, var found: [pkg.Issue]):
+  let pi = s.pi
+  let file = s.fns[f].file
+  if dummy_impl(&g, fs, s, hx, s.fns[f].blocks[0]): return
+  if f in u.sign: return
+  let fpos = s.vpos[s.fns[f].val]
+  if s.fns[f].parent < 0 and gossa.k(g, pi, s.fns[f].node) == ast.N_FUNCDECL and linknamed(p.srcs[file], g.pk[pi].t.pos[s.fns[f].node]): return
+  if has_recv(s, f):
+    let named = find_named(&g, fs, s.fns[f].recv_t)
+    if named in u.impl:
+      for m in u.impl[named]:
+        if m == s.fns[f].name: return
+  # multipleImpls
+  if s.fns[f].parent < 0:
+    let dir = cfg_dir(p.paths[file])
+    var name = s.fns[f].name + ""
+    if has_recv(s, f):
+      let named = find_named(&g, fs, s.fns[f].recv_t)
+      if named >= 0: name = g.oname[named] + "." + name
+    let pkn = g.pk[pi].name + ""
+    if decl_count(fs, &u, &kw, dir, pkn, name) > 1: return
+  let params_by = u.params_by.get(f, "")
+  let results_by = u.results_by.get(f, "")
+  var sites: [Int] = []
+  if f in u.sites:
+    for x in u.sites[f]: sites.push(x)
+  let fname = gossa.fn_rel(&g, fs, s, f, pi)
+  let rts = gossa.sig_results(&g, fs, s.fns[f].sig)
+  var rpos: [Int] = []
+  var rnames: [Str] = []
+  var rtn: [Int] = []
+  result_vars(g, s, f, &rpos, &rnames, &rtn)
+  while rpos.len < rts.len:
+    rpos.push(fpos)
+    rnames.push("")
+    rtn.push(-1)
+  var same: [Int] = []
+  for i in 0..rts.len: same.push(-1)
+  var nrets = 0
+  var all_extract = true
+  if results_by == "":
+    for b in s.fns[f].blocks:
+      let ins = s.bins[b]
+      if ins.len == 0: continue
+      let last = ins[ins.len - 1]
+      if s.vk[last] != I_RETURN: continue
+      let ops = s.vops[last]
+      for i in 0..ops.len:
+        if ops[i] < 0 or s.vk[ops[i]] != I_EXTRACT: all_extract = false
+        let c = const_value(s, ops[i])
+        if i >= same.len: continue
+        if nrets == 0: same[i] = c
+        elif not eql_consts(&g, fs, s, same[i], c): same[i] = -1
+      nrets += 1
+  for i in 0..same.len:
+    let c = same[i]
+    if c < 0: continue
+    let cv = gossa.const_of(s, c)
+    if cv.k != 0 and nrets == 1: continue
+    let _d = param_desc(&g, fs, pi, i, rnames[i], rts[i], rtn[i])
+    found.push(pkg.Issue(file, rpos[i], "unparam", fname + " - result " + _d + " is always " + gossa.cst_str(s, cv), 0))
+  if results_by == "" and not all_extract:
+    for i in 0..rts.len:
+      if rts[i] == g.error_t: continue
+      var count = 0
+      var used = false
+      for site in sites:
+        if s.vk[site] != I_CALL:
+          count += 1
+          continue
+        for r in s.refs[site]:
+          if s.vk[r] != I_EXTRACT:
+            used = true
+            break
+          if s.vi[r] != i: continue
+          if s.refs[r].len > 0:
+            used = true
+            break
+        if used: break
+        count += 1
+      if used or count < 2: continue
+      let _d = param_desc(&g, fs, pi, i, rnames[i], rts[i], rtn[i])
+      found.push(pkg.Issue(file, rpos[i], "unparam", fname + " - result " + _d + " is never used", 0))
+  if params_by != "": return
+  let params = s.fns[f].params
+  for i in 0..params.len:
+    if i == 0 and has_recv(s, f): continue
+    let par = params[i]
+    let o = s.vi[par]
+    var pname = ""
+    if o >= 0: pname = g.oname[o] + ""
+    if pname == "" or pname[0] == '_': continue
+    let t = s.vt[par]
+    if not contains_tparam(&g, fs, t, 0) and gossa.t_size(&g, fs, t, 0) == 0: continue
+    var reason = "is unused"
+    let cs = always_const(&g, fs, s, sites, f, i)
+    if cs != "": reason = "always receives " + cs
+    elif any_real_use(g, s, f, par, i): continue
+    found.push(pkg.Issue(file, s.vpos[par], "unparam", fname + " - " + pname + " " + reason, 0))
+
+fn cfg_dir(p: Str) -> Str:
+  var i = p.len - 1
+  while i >= 0 and p[i] != '/': i -= 1
+  if i < 0: return "."
+  if i == 0: return "/"
+  return p[0..i]
+
+# alwaysReceivedConst
+fn always_const(var g: tc.Prog, fs: Fs, s: S, sites: [Int], f: Int, pos: Int) -> Str:
+  if sites.len < 4: return ""
+  if is_exported(s.fns[f].name): return ""
+  let pi = s.pi
+  var orig_pos = pos
+  if has_recv(s, f): orig_pos -= 1
+  var seen = -1
+  var seen_orig = ""
+  for site in sites:
+    let args = call_args(s, site)
+    if pos >= args.len: return ""
+    let c = const_value(s, args[pos])
+    if c < 0: return ""
+    var orig = ""
+    let call = s.vnode[site]
+    if s.vk[site] == I_CALL and call > 0 and gossa.k(g, pi, call) == ast.N_CALL:
+      let cargs = gossa.its(g, pi, gossa.nb(g, pi, call))
+      if orig_pos >= 0 and orig_pos < cargs.len: orig = format.expr(g.pk[pi].t, cargs[orig_pos])
+    if seen < 0:
+      seen = c
+      seen_orig = orig
+    elif not eql_consts(&g, fs, s, seen, c): return ""
+    elif orig != seen_orig: seen_orig = ""
+  let ss = gossa.cst_str(s, gossa.const_of(s, seen))
+  if seen_orig != "" and ss != seen_orig: return seen_orig + " (" + ss + ")"
+  return ss
+
+# anyRealUse
+fn any_real_use(g: tc.Prog, s: S, f: Int, par: Int, pos: Int) -> Bool:
+  let refs = s.refs[par]
+  if refs.len == 0: return blank_assigned(g, s, f, s.vi[par])
+  for r in refs:
+    let kd = s.vk[r]
+    if kd == I_CALL:
+      let callee = s.vops[r][0]
+      if s.vi[r] >= 0 or callee < 0 or s.vk[callee] != V_FUNC or s.vi[callee] != f: return true
+      var direct = false
+      let args = call_args(s, r)
+      for i in 0..args.len:
+        if args[i] == par and i == pos: direct = true
+      if direct: continue
+      return true
+    if kd == I_STORE:
+      if inserted_store(s, r): continue
+      return true
+    return true
+  return false
+
+# a statement "_ = par" in the function's body
+fn blank_assigned(g: tc.Prog, s: S, f: Int, o: Int) -> Bool:
+  if o < 0: return false
+  let pi = s.pi
+  let node = s.fns[f].node
+  var body = -1
+  if gossa.k(g, pi, node) == ast.N_FUNCDECL: body = gossa.nd(g, pi, node)
+  elif gossa.k(g, pi, node) == ast.N_FUNCLIT: body = gossa.nb(g, pi, node)
+  if body <= 0: return false
+  var stack = [body]
+  while stack.len > 0:
+    let n = stack.pop()
+    if g.pk[pi].t.k[n] == ast.N_ASSIGN and g.pk[pi].t.f[n] == T_ASSIGN:
+      let l = gossa.its(g, pi, gossa.na(g, pi, n))
+      let r = gossa.its(g, pi, gossa.nb(g, pi, n))
+      if l.len == 1 and r.len == 1 and gossa.k(g, pi, l[0]) == ast.N_IDENT and gossa.nm(g, pi, l[0]) == "_" and gossa.k(g, pi, r[0]) == ast.N_IDENT:
+        let ro = gossa.obj(g, pi, r[0])
+        if ro >= 0 and ro == o: return true
+    vet.push_kids(g.pk[pi].t, n, &stack)
+  return false

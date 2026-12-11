@@ -1286,7 +1286,7 @@ fn fconst(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n: Int, iota: Int, depth: In
         if b.i == 0: return none
         let cv = tc.int_op(op, a.i, b.i)
         if cv.k != 1: return none
-        if op == T_QUO and us == "" and a.s == "" and b.s == "" and a.i % b.i != 0 and untyped_quo(g, pi, n): return num_cst(float(a.i) / float(b.i))
+        if op == T_QUO and us == "" and a.s == "" and b.s == "" and a.i % b.i != 0 and untyped_quo(&g, fs, pi, n): return num_cst(float(a.i) / float(b.i))
         r = w_from(cv.i)
       else: return none
       if bits > 0: r = w_wrap(r, bits)
@@ -1523,8 +1523,29 @@ fn w_final(a: [Int]) -> Cst:
   if w_fits(a): return Cst(1, w_low(a), 0.0, "")
   return Cst(1, w_low(a), 0.0, w_dec(a), true)
 
-# whether a / b is a division of untyped constants that go/types keeps exact (an untyped float result)
-fn untyped_quo(g: tc.Prog, pi: Int, n: Int) -> Bool:
+# whether constants a / b divide as floats (a float or complex type, or float operands when no type is recorded)
+fn untyped_quo(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let t = ty(g, pi, n)
+  if t > 0: return float_kind(&g, fs, t)
+  return float_operand(&g, fs, pi, n, 0)
+
+fn float_kind(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let u = tc.under(&g, fs, t)
+  return u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128 or u == tc.B_UFLOAT or u == tc.B_UCOMPLEX
+
+# (no recorded type: a float literal or a float constant among the operands)
+fn float_operand(var g: tc.Prog, fs: Fs, pi: Int, n: Int, depth: Int) -> Bool:
+  if n <= 0 or depth > 40: return false
+  let kd = g.pk[pi].t.k[n]
+  if kd == ast.N_BASICLIT: return g.pk[pi].t.f[n] == T_FLOAT or g.pk[pi].t.f[n] == T_IMAG
+  if kd == ast.N_PAREN or kd == ast.N_UNARY: return float_operand(&g, fs, pi, g.pk[pi].t.a[n], depth + 1)
+  if kd == ast.N_BINARY: return float_operand(&g, fs, pi, g.pk[pi].t.a[n], depth + 1) or float_operand(&g, fs, pi, g.pk[pi].t.b[n], depth + 1)
+  if kd == ast.N_IDENT and n < g.pk[pi].use.len:
+    let o = g.pk[pi].use[n]
+    if o >= 0 and g.ok[o] == tc.O_CONST:
+      let ot = tc.obj_type(&g, fs, o)
+      return float_kind(&g, fs, ot)
   return false
 
 # ---- sizes (types.SizesFor("gc", "arm64"/"amd64"): 8-byte words); -1 when unknown
