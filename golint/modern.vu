@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext"]
 
 type Md:
   pi: Int
@@ -118,6 +118,8 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "slicesclip" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicesclip(&g, fs, &l, p, &md)
   if "slicessort" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "sort") and not within(g.pk[pi].path, "runtime"): slicessort(&g, fs, &l, p, &md)
   if "omitzero" in on: omitzero(&g, fs, &l, p, &md, roots)
+  if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
+  if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
   if "unsafefuncs" in on and vet.imports(g, pi, "unsafe"): unsafefuncs(&g, fs, &l, p, &md)
   if "reflecttypeassert" in on: reflecttypeassert(&g, fs, &l, p, &md)
@@ -435,7 +437,7 @@ fn spelled_type(g: tc.Prog, pi: Int, fi: Int, te0: Int) -> Str:
   if o < 0 or g.ok[o] != tc.O_TYPE: return ""
   let q = g.opkg[o]
   if q < 0:
-    if g.oname[o] == "byte" or g.oname[o] == "rune": return g.oname[o] + ""
+    if g.oname[o] == "byte" or g.oname[o] == "rune" or g.oname[o] == "any": return g.oname[o] + ""
     return ""
   let qt = g.pk[q].t
   let d = g.odecl[o]
@@ -2067,3 +2069,269 @@ fn oz_field(var g: tc.Prog, fs: Fs, var l: L, md: Md, kube: Bool, f: Int):
   if kube: return
   let fi = g.pk[pi].t.file[f]
   tail_core.report_fix(&l, fi, tpos, "modernize", "omitzero: Omitempty has no effect on nested struct fields", fixes_json(["Remove redundant omitempty tag", "Replace omitempty with omitzero (behavior change)"], [[ed_del(ra, rb)], [ed(oa, ob, ",omitzero")]]))
+
+# ---- reflecttypefor (reflect.TypeOf(x) -> reflect.TypeFor[T](), go1.22)
+
+# The type an expression's syntax spells (types.TypeString with aliases kept), from its type expression
+fn syn_type(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, te0: Int) -> Str:
+  let te = unparen(g.pk[pi].t, te0)
+  let k = g.pk[pi].t.k[te]
+  if k == ast.N_STAR: return "*" + syn_type(&g, fs, pi, fi, g.pk[pi].t.a[te])
+  if k == ast.N_ARRAYTYPE:
+    let el = g.pk[pi].t.b[te]
+    if g.pk[pi].t.a[te] <= 0: return "[]" + syn_type(&g, fs, pi, fi, el)
+    let at = ty(&g, fs, pi, te)
+    if at > 0 and g.tk[at] == tc.TY_ARRAY: return "[{g.tb[at]}]" + syn_type(&g, fs, pi, fi, el)
+    return qual_type(&g, fs, pi, fi, at)
+  if k == ast.N_MAPTYPE:
+    let kk = syn_type(&g, fs, pi, fi, g.pk[pi].t.a[te])
+    return "map[" + kk + "]" + syn_type(&g, fs, pi, fi, g.pk[pi].t.b[te])
+  if k == ast.N_CHANTYPE:
+    let el = g.pk[pi].t.a[te]
+    var e = syn_type(&g, fs, pi, fi, el)
+    let f = g.pk[pi].t.f[te]
+    if f == 1: return "chan<- " + e
+    if f == 2: return "<-chan " + e
+    let ue = unparen(g.pk[pi].t, el)
+    if g.pk[pi].t.k[ue] == ast.N_CHANTYPE and g.pk[pi].t.f[ue] == 2: e = "(" + e + ")"
+    return "chan " + e
+  if k == ast.N_IDENT or k == ast.N_SELECTOR:
+    let sp = spelled_type(g, pi, fi, te)
+    if sp != "": return sp
+  if k == ast.N_INDEX:
+    let bt = ty(&g, fs, pi, te)
+    let base = qual_type(&g, fs, pi, fi, bt)
+    let at = base.find("[")
+    var s = base[0..at] if at >= 0 else base
+    s += "["
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[te])
+    for i in 0..args.len:
+      if i > 0: s += ", "
+      s += syn_type(&g, fs, pi, fi, args[i])
+    return s + "]"
+  let rt = ty(&g, fs, pi, te)
+  return qual_type(&g, fs, pi, fi, rt)
+
+# isComplicatedType, on the type's syntax
+fn syn_complicated(t: ast.Ast, te0: Int) -> Bool:
+  let te = unparen(t, te0)
+  let k = t.k[te]
+  if k == ast.N_STRUCTTYPE or k == ast.N_IFACETYPE or k == ast.N_FUNCTYPE: return true
+  if k == ast.N_STAR or k == ast.N_CHANTYPE: return syn_complicated(t, t.a[te])
+  if k == ast.N_ARRAYTYPE: return syn_complicated(t, t.b[te])
+  if k == ast.N_MAPTYPE: return syn_complicated(t, t.a[te]) or syn_complicated(t, t.b[te])
+  if k == ast.N_INDEX:
+    for a in ast.items(t, t.b[te]):
+      if syn_complicated(t, a): return true
+  return false
+
+fn ty_complicated(g: tc.Prog, t: Int) -> Bool:
+  if t <= 0: return true
+  let k = g.tk[t]
+  if k == tc.TY_NAMED:
+    for a in tc.tlist(g, t):
+      if ty_complicated(g, a): return true
+    return false
+  if k == tc.TY_STRUCT or k == tc.TY_IFACE or k == tc.TY_FUNC: return true
+  if k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_ARRAY or k == tc.TY_CHAN: return ty_complicated(g, g.ta[t])
+  if k == tc.TY_MAP: return ty_complicated(g, g.ta[t]) or ty_complicated(g, g.tb[t])
+  return false
+
+fn non_type_symbol(g: tc.Prog, md: Md, x: Int) -> Bool:
+  let pi = md.pi
+  let t = g.pk[pi].t
+  var st = [x]
+  while st.len > 0:
+    let n = st.pop()
+    if n <= 0: continue
+    if t.k[n] == ast.N_IDENT:
+      let o = g.pk[pi].use[n]
+      if o < 0: return true
+      let ok = g.ok[o]
+      if ok != tc.O_TYPE and ok != tc.O_PKGNAME and ok != tc.O_NIL and ok != tc.O_BUILTIN: return true
+      continue
+    vet.push_kids(t, n, &st)
+  return false
+
+fn reflecttypefor(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    if not is_func(g, vet.callee(g, pi, n), "reflect", "TypeOf"): continue
+    if ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) != 1: continue
+    let ex = ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0)
+    let ux = unparen(g.pk[pi].t, ex)
+    if g.pk[pi].t.k[ux] == ast.N_IDENT and g.pk[pi].use[ux] >= 0 and g.ok[g.pk[pi].use[ux]] == tc.O_NIL: continue
+    if not no_effects(g, md, ex): continue
+    let fi = g.pk[pi].t.file[n]
+    # the type's syntax, when the operand spells it
+    var te = -1
+    if g.pk[pi].t.k[ux] == ast.N_CALL and ast.count(g.pk[pi].t, g.pk[pi].t.b[ux]) == 1 and g.pk[pi].emd[g.pk[pi].t.a[ux]] == tc.M_TYPE: te = g.pk[pi].t.a[ux]
+    elif g.pk[pi].t.k[ux] == ast.N_COMPOSITE and g.pk[pi].t.a[ux] > 0:
+      let ct = unparen(g.pk[pi].t, g.pk[pi].t.a[ux])
+      if not (g.pk[pi].t.k[ct] == ast.N_ARRAYTYPE and g.pk[pi].t.a[ct] > 0 and g.pk[pi].t.k[g.pk[pi].t.a[ct]] == ast.N_ELLIPSIS): te = ct
+    elif g.pk[pi].t.k[ux] == ast.N_TYPEASSERT and g.pk[pi].t.b[ux] > 0: te = g.pk[pi].t.b[ux]
+    var t = tc.default_type(ty(&g, fs, pi, ex))
+    var elem = false
+    var call2 = -1
+    let sel = md.par[n]
+    if sel > 0 and g.pk[pi].t.k[sel] == ast.N_SELECTOR and g.pk[pi].t.a[sel] == n:
+      let c2 = md.par[sel]
+      let nt = ty(&g, fs, pi, n)
+      if c2 > 0 and g.pk[pi].t.k[c2] == ast.N_CALL and g.pk[pi].t.a[c2] == sel and nm(g.pk[pi].t, g.pk[pi].t.b[sel]) == "Elem" and named_is(g, nt, "reflect", "Type"):
+        if te > 0:
+          let ut = unparen(g.pk[pi].t, te)
+          let uk = g.pk[pi].t.k[ut]
+          if uk == ast.N_STAR or uk == ast.N_CHANTYPE:
+            te = g.pk[pi].t.a[ut]
+            elem = true
+          elif uk == ast.N_ARRAYTYPE or uk == ast.N_MAPTYPE:
+            te = g.pk[pi].t.b[ut]
+            elem = true
+        elif t > 0:
+          let tk = g.tk[t]
+          if tk == tc.TY_PTR or tk == tc.TY_SLICE or tk == tc.TY_ARRAY or tk == tc.TY_CHAN or tk == tc.TY_MAP:
+            t = g.ta[t] if tk != tc.TY_MAP else g.tb[t]
+            elem = true
+        if elem:
+          call2 = c2
+          if te > 0: t = ty(&g, fs, pi, te)
+    if not elem:
+      let u = tc.under(&g, fs, t)
+      if u > 0 and g.tk[u] == tc.TY_IFACE: continue
+    if non_type_symbol(g, md, ex): continue
+    if md.fver[fi] < 22: continue
+    var tstr = ""
+    if te > 0: tstr = syn_type(&g, fs, pi, fi, te)
+    elif g.pk[pi].t.k[ux] == ast.N_BASICLIT:
+      let lk = g.pk[pi].t.f[ux]
+      if lk == scan.T_STRING: tstr = "string"
+      elif lk == scan.T_INT: tstr = "int"
+      elif lk == scan.T_FLOAT: tstr = "float64"
+      elif lk == scan.T_IMAG: tstr = "complex128"
+      else: tstr = "rune"
+    else: tstr = qual_type(&g, fs, pi, fi, t)
+    let fun = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[fun] != ast.N_SELECTOR: continue
+    if te > 0:
+      if syn_complicated(g.pk[pi].t, te): continue
+    elif ty_complicated(g, t): continue
+    let old_len = g.pk[pi].t.end[ex] - g.pk[pi].t.pos[ex]
+    if tstr.len >= 16 and tstr.len > 3 * old_len: continue
+    let lp = next_tok(p.srcs[fi], g.pk[pi].t.end[fun])
+    var eds = [ed(g.pk[pi].t.pos[g.pk[pi].t.b[fun]], g.pk[pi].t.end[g.pk[pi].t.b[fun]], "TypeFor[" + tstr + "]"), ed_del(lp + 1, g.pk[pi].t.end[n] - 1)]
+    if call2 > 0: eds.push(ed_del(g.pk[pi].t.end[n], g.pk[pi].t.end[call2]))
+    report(&l, fi, g.pk[pi].t.pos[fun], "reflecttypefor", "reflect.TypeOf call can be simplified using TypeFor", fix_json("Replace TypeOf by TypeFor", eds))
+
+# ---- testingcontext (ctx, cancel := context.WithCancel(context.Background()); defer cancel() -> ctx := t.Context(), go1.24)
+
+fn enclosing_func(t: ast.Ast, md: Md, n: Int) -> Int:
+  var x = md.par[n]
+  while x > 0:
+    if t.k[x] == ast.N_FUNCLIT or t.k[x] == ast.N_FUNCDECL: return x
+    x = md.par[x]
+  return -1
+
+fn test_kind(name: Str) -> Str:
+  var prefix = ""
+  if name.startswith("Test"): prefix = "Test"
+  elif name.startswith("Benchmark"): prefix = "Benchmark"
+  elif name.startswith("Fuzz"): prefix = "Fuzz"
+  if prefix == "": return ""
+  if name.len == prefix.len: return prefix
+  let c = name[prefix.len]
+  if c >= 'a' and c <= 'z': return ""
+  if c >= 128 and vet.lower_first(name[prefix.len..name.len]): return ""
+  return prefix
+
+fn ptr_to_named(var g: tc.Prog, fs: Fs, t: Int, path: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_PTR: return false
+  return named_is(g, g.ta[t], path, name)
+
+fn test_fn_obj(var g: tc.Prog, fs: Fs, pi: Int, fd: Int) -> Int:
+  let ft = g.pk[pi].t.c[fd]
+  if g.pk[pi].t.c[ft] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.c[ft]) > 0: return -1
+  if g.pk[pi].t.b[ft] <= 0 or ast.count(g.pk[pi].t, g.pk[pi].t.b[ft]) != 1: return -1
+  let f0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[ft], 0)
+  if g.pk[pi].t.a[f0] <= 0 or ast.count(g.pk[pi].t, g.pk[pi].t.a[f0]) != 1: return -1
+  let prefix = test_kind(nm(g.pk[pi].t, g.pk[pi].t.b[fd]))
+  if prefix == "": return -1
+  if g.pk[pi].t.a[ft] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[ft]) > 0: return -1
+  let o = g.pk[pi].use[ast.item(g.pk[pi].t, g.pk[pi].t.a[f0], 0)]
+  if o < 0: return -1
+  let name = "T" if prefix == "Test" else ("B" if prefix == "Benchmark" else "F")
+  let ot = tc.obj_type(&g, fs, o)
+  if not ptr_to_named(&g, fs, ot, "testing", name): return -1
+  return o
+
+fn testingcontext(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    if not is_func(g, vet.callee(g, pi, n), "context", "WithCancel"): continue
+    if ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) < 1: continue
+    let arg = ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0)
+    if g.pk[pi].t.k[arg] != ast.N_CALL: continue
+    let ac = vet.callee(g, pi, arg)
+    if not (is_func(g, ac, "context", "Background") or is_func(g, ac, "context", "TODO")): continue
+    let asg = md.par[n]
+    if asg <= 0 or g.pk[pi].t.k[asg] != ast.N_ASSIGN or g.pk[pi].t.f[asg] != scan.T_DEFINE: continue
+    var lhs: [Int] = []
+    var bad = false
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[asg]):
+      if g.pk[pi].t.k[x] != ast.N_IDENT:
+        bad = true
+        break
+      let o = g.pk[pi].use[x]
+      if nm(g.pk[pi].t, x) == "_":
+        lhs.push(-1)
+        continue
+      if o < 0 or g.onode[o] != x:
+        bad = true
+        break
+      lhs.push(o)
+    if bad or lhs.len < 2: continue
+    let bpar = md.par[asg]
+    if bpar <= 0: continue
+    let sibs = siblings(g.pk[pi].t, bpar, asg)
+    let dfr = sibs[1]
+    if dfr <= 0 or g.pk[pi].t.k[dfr] != ast.N_DEFER: continue
+    let dcall = g.pk[pi].t.a[dfr]
+    let did = g.pk[pi].t.a[dcall]
+    if g.pk[pi].t.k[did] != ast.N_IDENT or lhs[1] < 0: continue
+    let us = obj_uses(g, &md, lhs[1])
+    if us.len != 1 or us[0] != did: continue
+    var test_obj = -1
+    let fnode = enclosing_func(g.pk[pi].t, md, n)
+    if fnode > 0:
+      if g.pk[pi].t.k[fnode] == ast.N_FUNCLIT:
+        let c = md.par[fnode]
+        if c > 0 and g.pk[pi].t.k[c] == ast.N_CALL and ast.count(g.pk[pi].t, g.pk[pi].t.b[c]) > 1 and ast.item(g.pk[pi].t, g.pk[pi].t.b[c], 1) == fnode:
+          let co = vet.callee(g, pi, c)
+          let ft = g.pk[pi].t.a[fnode]
+          if (vet.is_method_named(g, co, "testing", "T", "Run") or vet.is_method_named(g, co, "testing", "B", "Run")) and g.pk[pi].t.b[ft] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.b[ft]) > 0:
+            let f0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[ft], 0)
+            if g.pk[pi].t.a[f0] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.a[f0]) == 1:
+              test_obj = g.pk[pi].use[ast.item(g.pk[pi].t, g.pk[pi].t.a[f0], 0)]
+      else: test_obj = test_fn_obj(&g, fs, pi, fnode)
+    # an earlier defer in the same function
+    var other = false
+    for nj in 0..md.nodes.len:
+      let d = md.nodes[nj]
+      if g.pk[pi].t.k[d] != ast.N_DEFER or d == dfr: continue
+      if g.pk[pi].t.file[d] != g.pk[pi].t.file[dfr] or g.pk[pi].t.pos[d] >= g.pk[pi].t.pos[dfr]: continue
+      if fnode > 0 and not (g.pk[pi].t.pos[d] >= g.pk[pi].t.pos[fnode] and g.pk[pi].t.end[d] <= g.pk[pi].t.end[fnode]): continue
+      if enclosing_func(g.pk[pi].t, md, d) == fnode: other = true
+    if other: continue
+    let fi = g.pk[pi].t.file[n]
+    if test_obj < 0 or md.fver[fi] < 24 or lhs[0] < 0: continue
+    let tname = g.oname[test_obj] + ""
+    if tname == "_": continue
+    let x0 = ast.item(g.pk[pi].t, g.pk[pi].t.a[asg], 0)
+    if lookup(&g, fs, &md, fi, g.pk[pi].t.pos[x0], tname) != test_obj: continue
+    let fun = g.pk[pi].t.a[n]
+    var eds = [ed(g.pk[pi].t.pos[asg], g.pk[pi].t.end[asg], g.oname[lhs[0]] + " := " + tname + ".Context()")]
+    for e in delete_stmt(g, md, p, dfr): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    report(&l, fi, g.pk[pi].t.pos[fun], "testingcontext", "context.WithCancel can be modernized using " + tname + ".Context", fix_json("Replace context.WithCancel with " + tname + ".Context", eds))
