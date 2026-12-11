@@ -24,11 +24,12 @@ import t2_spancheck
 import t2_usestdlibvars
 import t2_nilnil
 import t2_nlreturn
+import t2_noinlineerr
 import t2
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "prealloc", "wrapcheck", "wastedassign", "spancheck", "usestdlibvars", "nilnil", "nlreturn"]
+  return ["nonamedreturns", "prealloc", "wrapcheck", "wastedassign", "spancheck", "usestdlibvars", "nilnil", "nlreturn", "noinlineerr"]
 
 # The linters that read the package's SSA (main.vu builds it once for all of them).
 fn ssa_names() -> [Str]:
@@ -74,3 +75,4 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: v
   if cfg.is_enabled(c, "usestdlibvars"): t2_usestdlibvars.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "nilnil"): t2_nilnil.run(&g, fs, pi, p, c, &issues)
   if cfg.is_enabled(c, "nlreturn"): t2_nlreturn.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "noinlineerr"): t2_noinlineerr.run(&g, fs, pi, p, c, w, &issues)
