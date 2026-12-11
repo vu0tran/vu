@@ -18,6 +18,7 @@ import sc_g1
 import sc_g3
 import errcheck
 import ginkgo
+import modern
 from tail_core import L
 from scan import K_CONST, K_VAR, K_TYPE, K_IMPORT
 
@@ -39,6 +40,8 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "musttag"): musttag(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "clickhouselint"): clickhouselint(&g, fs, &l, nodes)
   if cfg.is_enabled(c, "ginkgolinter"): ginkgo.ginkgolinter(&g, fs, &l, p, c)
+  # (modernize runs once all its analyzers are ported: names() lists it then)
+  if cfg.is_enabled(c, "modernize") and "modernize" in names(): modern.modernize(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 # ---- grouper (leonklingele/grouper v1.1.2)
