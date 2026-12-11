@@ -617,8 +617,8 @@ fn step(var e: E):
     let seq = st == S_FLOW_SEQ_FIRST
     write_indicator(&e, "[" if seq else "{{", true, true, false)
     increase_indent(&e, true, false)
+    # (the current event is already the collection's end)
     e.flow_level += 1
-    e.head += 1
     e.flow_level -= 1
     pop_indent(&e)
     if seq and e.column == 0: write_indent(&e)
@@ -949,9 +949,11 @@ fn jvalue(t: migrate.MT, n: Int, ty: Str, depth: Int) -> Str:
   if k == migrate.K_FLOAT:
     # (YAML wrote it with 'g'; read back, a whole number is an int)
     let g = migrate.go_float(t.text[n], "g")
-    if g == "+Inf" or g == "-Inf" or g == "NaN": return "null"
+    if g == "+Inf" or g == "-Inf" or g == "NaN": return jerr("json: unsupported value: " + g)
     if g.find(".") < 0 and g.find("e") < 0: return g
     return migrate.go_float(t.text[n], "json")
+  if k == migrate.K_TIME and t.text[n].len >= 6 and t.text[n][t.text[n].len - 6..t.text[n].len - 3].strip("+-") == "24":
+    return jerr("json: error calling MarshalJSON for type *time.Time: timezone hour outside of range [0,23]")
   if k == migrate.K_STR or k == migrate.K_TIME: return jstring(t.text[n])
   if k == migrate.K_SEQ:
     if t.kids[n].len == 0: return "[]"
@@ -978,5 +980,15 @@ fn jvalue(t: migrate.MT, n: Int, ty: Str, depth: Int) -> Str:
   for i in sorted_bytes(keys): parts.push(pad + jstring(keys[i]) + ": " + jvalue(t, nodes[i], "", depth + 1))
   return "{{\n" + ",\n".join(parts) + "\n" + end + "}}"
 
-fn json(t: migrate.MT, root: Int) -> Str:
-  return jvalue(t, root, "", 0) + "\n"
+# An error encoding/json would stop at, marked in the text (the first mark is the first error).
+fn jerr(msg: Str) -> Str:
+  return str([byte(0)]) + msg + str([byte(1)])
+
+# The JSON text of a v2 config node; err is set (and the text empty) when encoding/json fails.
+fn json(t: migrate.MT, root: Int, var err: Str) -> Str:
+  let out = jvalue(t, root, "", 0) + "\n"
+  let at = out.find(str([byte(0)]))
+  if at >= 0:
+    err = out[at + 1..out.find(str([byte(1)]), at)]
+    return ""
+  return out

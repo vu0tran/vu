@@ -131,7 +131,7 @@ fn parse_with(argv: [Str], start: Int, path: Str, specs: [Str]) -> P:
       let c = a[j..j + 1]
       let sp = spec_of(specs, "", c)
       if sp.len == 0:
-        p.err = "unknown shorthand flag: '" + c + "' in " + a
+        p.err = "unknown shorthand flag: '" + c + "' in -" + a[j..a.len]
         return p
       if j + 1 < a.len and a[j + 1] == '=':
         if not set(&p, sp, a[j + 2..a.len]): return p
@@ -182,9 +182,64 @@ fn report(path: Str, msg: Str):
   eprint("The command is terminated due to an error: " + msg)
   exit(3)
 
+fn root_fail(msg: Str):
+  eprint("The command is terminated due to an error: can't parse args: " + msg)
+  exit(3)
+
+# setupLogger's forceRootParsePersistentFlags: --help, --verbose and --color read from all of argv
+# first (other flags ignored, short ones but -h and -v turned into an unknown --potato), then
+# --color checked.
+fn preparse(argv: [Str]):
+  var color = "auto"
+  var i = 1
+  while i < argv.len:
+    var a = argv[i]
+    i += 1
+    if a == "--": break
+    if a.len < 2 or a[0] != '-': continue
+    if a[1] != '-' and a[1] != 'h' and a[1] != 'v': a = "--potato"
+    if a.startswith("--"):
+      var name = a[2..a.len]
+      if name.len == 0 or name[0] == '-' or name[0] == '=': root_fail("bad flag syntax: " + a)
+      var val = ""
+      var has = false
+      let eq = name.find("=")
+      if eq >= 0:
+        val = name[eq + 1..name.len]
+        name = name[0..eq]
+        has = true
+      if name == "help" or name == "verbose":
+        if has and parse_bool(val) == "": root_fail("invalid argument \"" + val + "\" for \"-" + name[0..1] + ", --" + name + "\" flag: strconv.ParseBool: parsing \"" + val + "\": invalid syntax")
+      elif name == "color":
+        if not has:
+          if i >= argv.len: root_fail("flag needs an argument: " + a)
+          val = argv[i] + ""
+          i += 1
+        color = val + ""
+      elif not has and i < argv.len and not argv[i].startswith("-"):
+        i += 1
+      continue
+    var j = 1
+    while j < a.len:
+      let c = a[j..j + 1]
+      if c != "h" and c != "v":
+        if not (a.len > j + 1 and a[j + 1] == '=') and j == a.len - 1 and i < argv.len and not argv[i].startswith("-"): i += 1
+        break
+      if j + 1 < a.len and a[j + 1] == '=':
+        let val = a[j + 2..a.len]
+        if parse_bool(val) == "":
+          let long = "help" if c == "h" else "verbose"
+          root_fail("invalid argument \"" + val + "\" for \"-" + c + ", --" + long + "\" flag: strconv.ParseBool: parsing \"" + val + "\": invalid syntax")
+        break
+      j += 1
+  if not (color in ["always", "auto", "never"]):
+    eprint("level=error msg=\"invalid value \\\"" + color + "\\\" for --color; must be 'always', 'auto', or 'never'\"")
+    exit(3)
+
 # What cobra does before the command runs: flag errors, -h, arguments. Returns the parsed flags; prints
 # the help and exits for -h (and for commands whose run is their help).
 fn prepare(argv: [Str]) -> P:
+  preparse(argv)
   var start = 0
   let path = find(argv, &start)
   let p = parse(argv, start, path)

@@ -325,8 +325,10 @@ fn resolve_plain(s: Str, var kind: Int, var text: Str):
       text = f
     return
   if not (is_digit(c) or c == '+' or c == '-'): return
-  if is_timestamp(s):
+  let ts = ts_canon(s)
+  if ts != "":
     kind = K_TIME
+    text = ts
     return
   let plain = s.replace("_", "")
   let iv = parse_int(plain, 0)
@@ -383,49 +385,69 @@ fn yaml_style_float(s: Str) -> Bool:
     if i == st: return false
   return i == s.len
 
-# yaml.v3's parseTimestamp: four digits and '-', then one of its layouts.
-fn is_timestamp(s: Str) -> Bool:
+fn pad2(n: Int) -> Str:
+  return "0{n}" if n < 10 else "{n}"
+
+# Go's getnum(s[j..], false): one or two digits, or -1.
+fn getnum(s: Str, var j: Int) -> Int:
+  if j >= s.len or not is_digit(s[j]): return -1
+  var v = int(s[j]) - 48
+  j += 1
+  if j < s.len and is_digit(s[j]):
+    v = v * 10 + int(s[j]) - 48
+    j += 1
+  return v
+
+# s as time.Parse reads it with yaml.v3's layouts ("2006-1-2T15:4:5.999999999Z07:00", the same
+# with 't', "2006-1-2 15:4:5.999999999", "2006-1-2"), formatted as time.RFC3339Nano; "" if none
+# accepts it.
+fn ts_canon(s: Str) -> Str:
   var i = 0
   while i < s.len and is_digit(s[i]): i += 1
-  if i != 4 or i == s.len or s[i] != '-': return false
-  # 2006-1-2, then optionally [Tt ]15:4:5(.frac)?(Z|±hh:mm)? (the zone only after T/t)
+  if i != 4 or i == s.len or s[i] != '-': return ""
+  let year = int(s[0..4]) else 0
   var j = 5
-  var n = 0
-  while j < s.len and is_digit(s[j]) and n < 2:
-    j += 1
-    n += 1
-  if n == 0 or j >= s.len or s[j] != '-': return false
+  let month = getnum(s, &j)
+  if month < 1 or month > 12 or j >= s.len or s[j] != '-': return ""
   j += 1
-  n = 0
-  while j < s.len and is_digit(s[j]) and n < 2:
-    j += 1
-    n += 1
-  if n == 0: return false
-  if j == s.len: return true
+  let day = getnum(s, &j)
+  var dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+  if month == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0): dim = 29
+  if day < 1 or day > dim: return ""
+  let date = s[0..4] + "-" + pad2(month) + "-" + pad2(day)
+  if j == s.len: return date + "T00:00:00Z"
   let sep = s[j]
-  if not (sep == 'T' or sep == 't' or sep == ' '): return false
+  if not (sep == 'T' or sep == 't' or sep == ' '): return ""
   j += 1
-  for part in 0..3:
-    n = 0
-    while j < s.len and is_digit(s[j]) and n < 2:
-      j += 1
-      n += 1
-    if n == 0: return false
-    if part < 2:
-      if j >= s.len or s[j] != ':': return false
-      j += 1
-  if j < s.len and s[j] == '.':
+  let hour = getnum(s, &j)
+  if hour < 0 or hour > 23 or j >= s.len or s[j] != ':': return ""
+  j += 1
+  let minute = getnum(s, &j)
+  if minute < 0 or minute > 59 or j >= s.len or s[j] != ':': return ""
+  j += 1
+  let second = getnum(s, &j)
+  if second < 0 or second > 59: return ""
+  var frac = ""
+  if j + 1 < s.len and (s[j] == '.' or s[j] == ',') and is_digit(s[j + 1]):
     j += 1
     let st = j
     while j < s.len and is_digit(s[j]): j += 1
-    if j == st: return false
-  if j == s.len: return sep == ' ' or true
-  if sep == ' ': return false
-  if s[j] == 'Z': return j + 1 == s.len
-  if s[j] == '+' or s[j] == '-':
-    let z = s[j + 1..s.len]
-    return z.len == 5 and is_digit(z[0]) and is_digit(z[1]) and z[2] == ':' and is_digit(z[3]) and is_digit(z[4])
-  return false
+    var f = s[st..j]
+    if f.len > 9: f = f[0..9]
+    while f.len > 0 and f[f.len - 1] == '0': f = f[0..f.len - 1]
+    if f.len > 0: frac = "." + f
+  let clock = "T" + pad2(hour) + ":" + pad2(minute) + ":" + pad2(second) + frac
+  if sep == ' ':
+    return date + clock + "Z" if j == s.len else ""
+  if j >= s.len: return ""
+  if s[j] == 'Z': return date + clock + "Z" if j + 1 == s.len else ""
+  if not (s[j] == '+' or s[j] == '-') or s.len - j != 6 or s[j + 3] != ':': return ""
+  if not (is_digit(s[j + 1]) and is_digit(s[j + 2]) and is_digit(s[j + 4]) and is_digit(s[j + 5])): return ""
+  let hh = int(s[j + 1..j + 3]) else 0
+  let mm = int(s[j + 4..j + 6]) else 0
+  if hh > 24 or mm > 60: return ""
+  if hh == 0 and mm == 0: return date + clock + "Z"
+  return date + clock + s[j..s.len]
 
 # go-toml's value for an unquoted TOML scalar.
 fn toml_scalar(s: Str, var kind: Int, var text: Str):
@@ -571,7 +593,7 @@ fn decode(var t: MT, n: Int, ty: Str, name: Str) -> Int:
       return add(&t, K_INT, v)
     if k == K_FLOAT:
       let f = float(t.text[src]) else 0.0
-      return add(&t, K_INT, "{int(f.trunc())}")
+      return add(&t, K_INT, float_to_int(f, unsigned))
     if k == K_BOOL: return add(&t, K_INT, "1" if t.text[src] == "true" else "0")
     if k == K_STR:
       var s = t.text[src] + ""
@@ -675,6 +697,21 @@ fn uint_wrap(v: Str) -> Str:
   let lo = 9223372036854775807 + n + 1
   return dec_add("{lo}", "9223372036854775808")
 
+# Go's int64(f) / uint64(f) on arm64 and amd64 for in-range values; out of range saturates as
+# arm64's FCVTZS/FCVTZU do (the reference binary is darwin-arm64), NaN gives 0.
+fn float_to_int(f: Float, unsigned: Bool) -> Str:
+  if f != f: return "0"
+  if unsigned:
+    if f < 1.0: return "0"
+    if f >= 18446744073709551616.0: return "18446744073709551615"
+    if f >= 9223372036854775808.0:
+      let h = "{int((f / 2.0).trunc())}"
+      return dec_add(h, h)
+    return "{int(f.trunc())}"
+  if f >= 9223372036854775808.0: return "9223372036854775807"
+  if f <= -9223372036854775808.0: return "-9223372036854775808"
+  return "{int(f.trunc())}"
+
 fn dec_add(a: Str, b: Str) -> Str:
   var out: [Byte] = []
   var i = a.len - 1
@@ -709,10 +746,10 @@ fn zero_of(var t: MT, ty: Str) -> Int:
   if al != "": return zero_of(&t, al)
   return new_struct(&t, ty)
 
-# time.ParseDuration's error, or "".
+# time.ParseDuration's error as mapstructure's hook shortens it (no value), or "".
 fn duration_err(s: Str) -> Str:
   var i = 0
-  let bad = "time: invalid duration " + quote(s)
+  let bad = "time: invalid duration"
   if s.len == 0: return bad
   if s[0] == '+' or s[0] == '-': i = 1
   if s[i..s.len] == "0": return ""
@@ -732,8 +769,8 @@ fn duration_err(s: Str) -> Str:
     let us = i
     while i < s.len and not (is_digit(s[i]) or s[i] == '.'): i += 1
     let u = s[us..i]
-    if u.len == 0: return "time: missing unit in duration " + quote(s)
-    if not (u in ["ns", "us", "µs", "μs", "ms", "s", "m", "h"]): return "time: unknown unit " + quote(u) + " in duration " + quote(s)
+    if u.len == 0: return "time: missing unit in duration"
+    if not (u in ["ns", "us", "µs", "μs", "ms", "s", "m", "h"]): return "time: unknown unit"
   return ""
 
 fn duration_zero(s: Str) -> Bool:

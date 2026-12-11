@@ -81,6 +81,21 @@ fn terminated(msg: Str):
   eprint("The command is terminated due to an error: " + msg)
   exit(3)
 
+fn info(on: Bool, msg: Str):
+  if on: eprint("level=info msg=\"" + msg.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
+
+# BaseLoader.getConfigSearchPaths, as -v shows them.
+fn search_paths(cwd: Str, home: Str) -> Str:
+  var paths: [Str] = ["./"]
+  var cur = cwd + ""
+  while true:
+    paths.push(cur + "")
+    let parent = cfg.dir_of(cur)
+    if parent == cur: break
+    cur = parent
+  if home.len > 0 and not (home in paths): paths.push(home + "")
+  return "[" + " ".join(paths) + "]"
+
 fn warn(msg: Str):
   eprint("level=warning msg=\"" + msg.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
 
@@ -88,6 +103,8 @@ fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str,
   let config = cli.flag(p, "config")
   let no_config = cli.flag(p, "no-config") == "true"
   let format = cli.flag(p, "format")
+  let verbose = cli.flag(p, "verbose") == "true"
+  info(verbose, "golangci-lint has version 2.14.0 built with vgolint (Vu) from vu on 2026-11-24")
   let home = os.env("HOME")
   # persistentPreRunE: the BaseLoader, then fakeloader.Load
   if no_config and config.len > 0: terminated("can't load config: can't parse --config option: can't combine option --config and --no-config")
@@ -96,7 +113,9 @@ fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str,
     if config.len > 0:
       file = config + ""
       if file == "~" or file.startswith("~/"): file = home + file[1..file.len]
-    else: file = cfg.find_config(fs, cwd, home, "")
+    else:
+      info(verbose, "[config_reader] Config search paths: " + search_paths(cwd, home))
+      file = cfg.find_config(fs, cwd, home, "")
   if file.len == 0:
     warn("No config file detected")
     exit(6)
@@ -111,6 +130,7 @@ fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str,
   if vext != ".toml" and vext != ".json": ysrc = first_doc(src, &has_doc, &root_line)
   let vd = doc.parse_file(".yaml" if vext == "" else vext, ysrc)
   if vd.err.len > 0: terminated("can't load config: can't read viper config: While parsing config: " + vd.err)
+  info(verbose, "[config_reader] Used config file " + cfg.shortest_rel(cwd, file))
   if not (vext in [".json", ".toml", ".yaml", ".yml"]): terminated("unsupported file type: " + ext)
   var t = migrate.new_mt()
   t.toml = vext == ".toml"
@@ -132,6 +152,7 @@ fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str,
   let ver = migrate.deref_str(t, migrate.get(t, old, "Version"))
   if ver != "": terminated("configuration version is already set: " + ver)
   if cli.flag(p, "skip-validation") != "true":
+    info(verbose, "Validating v1 configuration file: " + file)
     if not has_doc and not t.toml: terminated("[" + file + "] validate: [" + file + "] YAML decode: EOF")
     let verr = jschema.validate(t, raw)
     if verr != "":
@@ -142,10 +163,12 @@ fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str,
   let sl = cfg.rfind_slash(file)
   let dir = "." if sl < 0 else ("/" if sl == 0 else file[0..sl])
   let bck_path = cfg.clean_path(dir + "/" + base_of(file)[0..base_of(file).len - ext.len] + ".bck" + ext)
+  info(verbose, "Saving the v1 configuration to: " + bck_path)
   let berr = wmode(bck_path, src, mode)
   if berr != "": terminated(berr)
   warn("The configuration comments are not migrated.")
   warn("Details about the migration: https://golangci-lint.run/docs/product/migration-guide/")
+  info(verbose, "Migrating v1 configuration file: " + file)
   var dext = ext
   if format != "": dext = "." + format
   if migrate.deref_str(t, migrate.get(t, migrate.get(t, old, "Run"), "Timeout")) not in ["", "0"]:
@@ -160,9 +183,17 @@ fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str,
     out = menc.toml(t, nc, &terr)
     if terr != "":
       wmode(dst, "", -1)
+      if doc.lower(ext) != lext: fs.remove(file) else 0
       terminated("saving configuration file: " + terr)
-  elif lext == ".json": out = menc.json(t, nc)
+  elif lext == ".json":
+    var jerr = ""
+    out = menc.json(t, nc, &jerr)
+    if jerr != "":
+      wmode(dst, "", -1)
+      if doc.lower(ext) != lext: fs.remove(file) else 0
+      terminated("saving configuration file: " + jerr)
   let werr = wmode(dst, out, -1)
-  if werr != "": terminated("saving configuration file: " + werr)
   if doc.lower(ext) != lext: fs.remove(file) else 0
+  if werr != "": terminated("saving configuration file: " + werr)
+  info(verbose, "Migration done: " + dst)
   print(donation_box())

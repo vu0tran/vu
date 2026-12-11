@@ -1,0 +1,104 @@
+# golangci-lint 2.14.0's `formatters` (pkg/commands/formatters.go) and `custom`
+# (pkg/commands/custom.go, internal/configuration.go) commands.
+
+import cfg
+import cli
+import doc
+
+# The formatters as lintersdb lists them: name|description|since|originalURL.
+fn formatter_db() -> [Str]:
+  return ["gci|Check if code and import statements are formatted, with additional rules.|v1.30.0|https://github.com/daixiang0/gci", "gofmt|Check if the code is formatted according to 'gofmt' command.|v1.0.0|https://pkg.go.dev/cmd/gofmt", "gofumpt|Enforce a stricter format than gofmt, while being backwards compatible.|v1.28.0|https://github.com/mvdan/gofumpt", "golines|Checks if code is formatted, and fixes long lines.|v2.0.0|https://github.com/golangci/golines", "goimports|Checks if the code and import statements are formatted according to the 'goimports' command.|v1.20.0|https://pkg.go.dev/golang.org/x/tools/cmd/goimports", "swaggo|Check if swaggo comments are formatted.|v2.2.0|https://github.com/swaggo/swag"]
+
+fn fjson(p: [Str]) -> Str:
+  return "{{\"name\":\"" + p[0] + "\",\"description\":\"" + p[1] + "\",\"deprecated\":false,\"since\":\"" + p[2] + "\",\"originalURL\":\"" + p[3] + "\"}}"
+
+fn formatters(p: cli.P, fs: Fs, os: Os, cwd: Str, gomod_go: Str):
+  var f = cfg.new_flags()
+  f.config = cli.flag(p, "config")
+  f.no_config = cli.flag(p, "no-config") == "true"
+  if cli.has(p, "enable"):
+    f.fmt_enable = cli.list(p, "enable")
+    f.has_fmt_enable = true
+  var c = cfg.new_cfg()
+  c.cwd = cwd + ""
+  let err = cfg.load(fs, &c, f, os.env("HOME"), gomod_go)
+  if err.len > 0:
+    if err.startswith("!"): cli.report("formatters", err[1..err.len])
+    cli.report("formatters", "can't load config: " + err)
+  var en: [[Str]] = []
+  var dis: [[Str]] = []
+  for l in formatter_db():
+    let parts = l.split("|")
+    if parts[0] in c.fmt_enabled: en.push(parts)
+    else: dis.push(parts)
+  if cli.flag(p, "json") == "true":
+    var ej: [Str] = []
+    for x in en: ej.push(fjson(x))
+    var dj: [Str] = []
+    for x in dis: dj.push(fjson(x))
+    let es = "null" if ej.len == 0 else "[" + ",".join(ej) + "]"
+    let ds = "null" if dj.len == 0 else "[" + ",".join(dj) + "]"
+    print("{{\"Enabled\":" + es + ",\"Disabled\":" + ds + "}}")
+    return
+  print("Enabled by your configuration formatters:")
+  var lines: [Str] = []
+  for x in en: lines.push(x[0] + ": " + x[1])
+  for l in sorted(lines): print(l)
+  print("")
+  print("Disabled by your configuration formatters:")
+  lines = []
+  for x in dis: lines.push(x[0] + ": " + x[1])
+  for l in sorted(lines): print(l)
+
+# The line yaml.v3 reports for key's value in src (its line, or the next when the value starts there).
+fn value_line(src: Str, key: Str) -> Int:
+  let ls = src.split("\n")
+  for i in 0..ls.len:
+    if ls[i].startswith(key + ":"):
+      let rest = ls[i][key.len + 1..ls[i].len].strip()
+      return i + 1 if rest.len > 0 and not rest.startswith("#") else i + 2
+  return 1
+
+# `custom`: .custom-gcl.{json,yaml,yml} read and checked as LoadConfiguration and Validate do; the
+# build (a git clone of golangci-lint, go build) needs downloads, so vgolint stops there with an error.
+fn custom(p: cli.P, fs: Fs, cwd: Str):
+  var file = ""
+  let names = sorted(fs.list(cwd) else [])
+  for n in names:
+    let dot = n.find(".", 1)
+    if dot < 0: continue
+    let ext = n[dot..n.len]
+    if doc.lower(ext) in [".yml", ".yaml", ".json"] and n == ".custom-gcl" + ext:
+      file = n + ""
+      break
+  if file == "": cli.report("custom", "file  not found: configuration file not found")
+  let src = fs.read(cwd + "/" + file) else ""
+  var empty = true
+  for l in src.split("\n"):
+    let st = l.strip()
+    if st.len > 0 and not st.startswith("#"): empty = false
+  if empty: cli.report("custom", "YAML decoding: EOF")
+  let d = doc.parse_yaml(src)
+  if d.err.len > 0: cli.report("custom", "YAML decoding: " + d.err)
+  var vals: [Str] = []
+  for key in ["version", "name", "destination"]:
+    let n = doc.get(d, d.root, key)
+    if n >= 0 and d.kind[n] != doc.K_SCALAR and d.kind[n] != doc.K_NULL:
+      let tag = "!!seq" if d.kind[n] == doc.K_SEQ else "!!map"
+      cli.report("custom", "YAML decoding: yaml: unmarshal errors:\n  line {value_line(src, key)}: cannot unmarshal " + tag + " into string")
+    vals.push(doc.str_of(d, n, "") if n >= 0 and d.kind[n] == doc.K_SCALAR else "")
+  if cli.flag(p, "version") != "": vals[0] = cli.flag(p, "version")
+  if cli.flag(p, "name") != "": vals[1] = cli.flag(p, "name")
+  if cli.flag(p, "destination") != "": vals[2] = cli.flag(p, "destination")
+  if vals[0].strip() == "": cli.report("custom", "root field 'version' is required")
+  let plugins = doc.get(d, d.root, "plugins")
+  if plugins < 0 or d.kind[plugins] != doc.K_SEQ or d.kids[plugins].len == 0: cli.report("custom", "no plugins defined")
+  for pl in d.kids[plugins]:
+    let module = doc.str_of(d, doc.get(d, pl, "module"), "")
+    let version = doc.str_of(d, doc.get(d, pl, "version"), "")
+    let path = doc.str_of(d, doc.get(d, pl, "path"), "")
+    if module.strip() == "": cli.report("custom", "field 'module' is required")
+    if path.strip() == "" and version.strip() == "": cli.report("custom", "missing information: 'version' or 'path' should be provided")
+    if path.strip() != "" and version.strip() != "": cli.report("custom", "invalid configuration: 'version' and 'path' should not be provided at the same time")
+  if cli.flag(p, "verbose") == "true": eprint("level=info msg=\"Cloning golangci-lint repository\"")
+  cli.report("custom", "build process: clone golangci-lint: vgolint doesn't build custom binaries (it would download golangci-lint and the plugins); run golangci-lint custom")

@@ -317,39 +317,94 @@ fn y_block(var y: Y, var d: Doc, l: Int, col: Int, parent: Int) -> Int:
   if anchor.len > 0: y.anchors[anchor] = n
   return n
 
+# The length of the line break (NEL, LS, PS as libyaml's is_break) at s[i], or 0.
+fn ubreak(s: Str, i: Int) -> Int:
+  if i + 1 < s.len and s[i] == byte(194) and s[i + 1] == byte(133): return 2
+  if i + 2 < s.len and s[i] == byte(226) and s[i + 1] == byte(128) and (s[i + 2] == byte(168) or s[i + 2] == byte(169)): return 3
+  return 0
+
+# The text of a quoted scalar being scanned: blanks since the last other character are kept until a
+# break shows they are trailing, and breaks are held (lead, trail) until the next character.
+type QS:
+  text: Str
+  mark: Int
+  in_break: Bool
+  lead: Str
+  trail: Str
+  joined: Bool
+
+fn qs_break(var st: QS, brk: Str):
+  if not st.in_break:
+    st.text = st.text[0..st.mark]
+    st.lead = brk
+    st.in_break = true
+  else: st.trail += brk
+
+# Scans s from i in a scalar quoted by q, as libyaml's scanner folds it: blanks before a break are
+# dropped, a first line feed becomes a space (or the breaks after it), other breaks are kept.
+# Returns the closing quote's index, or -1 at the end of the line.
+fn qs_line(var st: QS, s: Str, i0: Int, q: Byte) -> Int:
+  var i = i0
+  st.joined = false
+  while i < s.len:
+    let ub = ubreak(s, i)
+    if ub > 0:
+      # (read_line turns NEL into a line feed and keeps LS and PS)
+      qs_break(&st, "\n" if ub == 2 else s[i..i + ub])
+      i += ub
+      continue
+    if s[i] == ' ' or s[i] == '\t':
+      if not st.in_break: st.text += s[i..i + 1]
+      i += 1
+      continue
+    if st.in_break:
+      if st.lead == "\n": st.text += " " if st.trail == "" else st.trail
+      else: st.text += st.lead + st.trail
+      st.in_break = false
+      st.lead = ""
+      st.trail = ""
+    if q == '"' and s[i] == '\\' and i + 1 == s.len:
+      st.joined = true
+      st.mark = st.text.len
+      return -1
+    if q == '"' and s[i] == '\\':
+      st.text += s[i..i + 2]
+      st.mark = st.text.len
+      i += 2
+      continue
+    if s[i] == q:
+      if q == '\'' and i + 1 < s.len and s[i + 1] == '\'':
+        st.text += "'"
+        st.mark = st.text.len
+        i += 2
+        continue
+      return i
+    st.text += s[i..i + 1]
+    st.mark = st.text.len
+    i += 1
+  return -1
+
 fn y_quoted(var y: Y, var d: Doc, l: Int, c: Int) -> Int:
   let q = y.lines[l][c]
-  var text = ""
+  var st = QS("", 0, false, "", "", false)
   var li = l
   var i = c + 1
   var done = false
   while not done and li < y.lines.len:
     let s = y.lines[li]
-    while i < s.len:
-      if q == '"' and s[i] == '\\' and i + 1 < s.len:
-        text += s[i..i + 2]
-        i += 2
-        continue
-      if s[i] == q:
-        if q == '\'' and i + 1 < s.len and s[i + 1] == '\'':
-          text += "'"
-          i += 2
-          continue
-        done = true
-        break
-      text += s[i..i + 1]
-      i += 1
-    if not done:
-      li += 1
-      if li < y.lines.len:
-        text += " "
-        i = 0
-        while i < y.lines[li].len and y.lines[li][i] == ' ': i += 1
+    if qs_line(&st, s, i, q) >= 0:
+      done = true
+      break
+    if not st.joined: qs_break(&st, "\n")
+    li += 1
+    if li < y.lines.len:
+      i = 0
+      while i < y.lines[li].len and (y.lines[li][i] == ' ' or y.lines[li][i] == '\t'): i += 1
   if not done:
     y.err = "yaml: line {l + 1}: found unexpected end of stream"
   y.li = li + 1
-  var t = text
-  if q == '"': t = dq_unescape(text)
+  var t = st.text + ""
+  if q == '"': t = dq_unescape(t)
   let n = add(&d, K_SCALAR, t)
   d.quoted[n] = true
   return n
@@ -524,21 +579,10 @@ fn y_flow(var y: Y, var d: Doc, var li: Int, var p: Int) -> Int:
     return n
   if open == '"' or open == '\'':
     # a quoted scalar inside a flow collection (one line)
-    var i = p + 1
-    var text = ""
-    while i < s.len:
-      if open == '"' and s[i] == '\\' and i + 1 < s.len:
-        text += s[i..i + 2]
-        i += 2
-        continue
-      if s[i] == open:
-        if open == '\'' and i + 1 < s.len and s[i + 1] == '\'':
-          text += "'"
-          i += 2
-          continue
-        break
-      text += s[i..i + 1]
-      i += 1
+    var st = QS("", 0, false, "", "", false)
+    var i = qs_line(&st, s, p + 1, open)
+    if i < 0: i = s.len
+    let text = st.text + ""
     p = i + 1
     var t = text
     if open == '"': t = dq_unescape(text)
