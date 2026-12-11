@@ -308,3 +308,28 @@ fn rtype(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
       if u > 0 and g.tk[u] != tc.TY_IFACE: return t
     return tc.default_type(gc_core.const_type(&g, fs, c, n))
   return t
+
+# The minor version of the go directive of the go.mod above dir (go/version's view of
+# Module.GoVersion: 24 for "1.24.1"), -1 when there is none.
+fn module_go_minor(fs: Fs, dir: Str) -> Int:
+  var d = dir + ""
+  while d.len > 0:
+    let text = fs.read(d + "/go.mod") else ""
+    if text.len > 0:
+      for raw in text.split("\n"):
+        let line = raw.strip()
+        if line.startswith("go ") or line.startswith("go\t"):
+          let v = line[3..line.len].strip()
+          let parts = v.split(".")
+          if parts.len >= 2:
+            var m = ""
+            for ch in parts[1].codes():
+              if ch >= 48 and ch <= 57: m += chr(ch)
+              else: break
+            return int(m) else 0
+          return 0
+      return -1
+    let k = d.rfind("/")
+    if k <= 0: break
+    d = d[0..k]
+  return -1

@@ -165,7 +165,7 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
   # (revive's rules read go/parser's object resolution, which ineffassign computes when it runs)
-  if cfg.is_enabled(c, "revive") and p.pobj.len == 0:
+  if (cfg.is_enabled(c, "revive") or tail2.needs_resolve(c)) and p.pobj.len == 0:
     var r = resolve.new_res(p.t.k.len)
     for fi in 0..p.roots.len: resolve.resolve_file(p.t, &r, p.roots[fi])
     for x in r.obj: p.pobj.push(x)
