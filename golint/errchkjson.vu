@@ -1,0 +1,789 @@
+# errchkjson (breml/errchkjson v0.4.1) and containedctx (sivchari/containedctx v1.0.3).
+# errchkjson's messages print go/types' type strings, which keep aliases (any, byte, a package's own
+# aliases): vgolint's types don't, so a type is carried with the expression that wrote it where one
+# is known (a variable's declared type, a literal's, a field's, a function's result, followed
+# through pointers, slices, maps and structs), and printed from that expression.
+
+import ast
+import pkg
+import tc
+import cfg
+import scan
+import vet
+import sc
+import printers
+import tail_core
+from tail_core import L
+
+# A type with the expression that wrote it (e: a node of package q's tree, -1: none known)
+type TV:
+  t: Int
+  e: Int
+  q: Int
+
+fn tv(t: Int) -> TV:
+  return TV(t, -1, -1)
+
+fn unparen(t: ast.Ast, n: Int) -> Int:
+  var x = n
+  while x > 0 and t.k[x] == ast.N_PAREN: x = t.a[x]
+  return x
+
+# The type object an identifier or qualified identifier names (-1: none)
+fn type_obj(g: tc.Prog, q: Int, e: Int) -> Int:
+  let t = g.pk[q].t
+  var o = -1
+  if t.k[e] == ast.N_IDENT:
+    o = g.pk[q].use[e]
+    if o >= 0 and g.ok[o] == tc.O_VAR: o = g.pk[q].etn.get(e, -1)
+  elif t.k[e] == ast.N_SELECTOR:
+    o = g.pk[q].sobj.get(e, -1)
+    if o >= 0 and g.ok[o] == tc.O_VAR: o = g.pk[q].etn.get(e, g.pk[q].etn.get(t.b[e], -1))
+  if o >= 0 and g.ok[o] == tc.O_TYPE: return o
+  return -1
+
+fn is_alias(g: tc.Prog, o: Int) -> Bool:
+  let q = g.opkg[o]
+  if q < 0: return false
+  let d = g.odecl[o]
+  return d > 0 and g.pk[q].t.k[d] == ast.N_TYPESPEC and g.pk[q].t.f[d] == 1
+
+# An alias's own expression followed to what it stands for
+fn resolve(g: tc.Prog, v: TV) -> TV:
+  var cur = v
+  var guard = 0
+  while cur.e > 0 and guard < 50:
+    guard += 1
+    let t = g.pk[cur.q].t
+    let e = unparen(t, cur.e)
+    if e != cur.e:
+      cur = TV(cur.t, e, cur.q)
+      continue
+    if t.k[e] != ast.N_IDENT and t.k[e] != ast.N_SELECTOR: return cur
+    let o = type_obj(g, cur.q, e)
+    if o < 0 or not is_alias(g, o): return cur
+    let q2 = g.opkg[o]
+    let d = g.odecl[o]
+    if g.pk[q2].t.b[d] > 0: return TV(cur.t, -1, -1)
+    cur = TV(cur.t, g.pk[q2].t.c[d], q2)
+  return cur
+
+# A node's kind and children: [k, a, b, c, f]
+fn nd(g: tc.Prog, q: Int, e: Int) -> [Int]:
+  let t = g.pk[q].t
+  return [t.k[e], t.a[e], t.b[e], t.c[e], t.f[e]]
+
+# A struct type's fields as [name or "", type node, tag text or ""] triples
+fn sfields(g: tc.Prog, q: Int, e: Int) -> [[Str]]:
+  let t = g.pk[q].t
+  var out: [[Str]] = []
+  for f in ast.items(t, t.a[e]):
+    var tag = ""
+    if t.c[f] > 0: tag = " " + printers.json_str(tc.unquote(t.names[t.s[t.c[f]]]))
+    var any = false
+    if t.a[f] > 0:
+      for nm in ast.items(t, t.a[f]):
+        out.push([tail_core.nm(t, nm), "{t.b[f]}", tag])
+        any = true
+    if not any: out.push(["", "{t.b[f]}", tag])
+  return out
+
+# v's type's own written structure: aliases followed, and a declared (non-generic) type's declaration
+type SV:
+  v: TV
+  tps: [Str]
+  targs: [Int]
+  aq: Int
+
+fn structural(g: tc.Prog, v: TV) -> TV:
+  return structural_s(g, v).v
+
+# structural, with a generic declaration's type parameters and the type arguments written for them
+fn structural_s(g: tc.Prog, v: TV) -> SV:
+  var cur = resolve(g, v)
+  var tps: [Str] = []
+  var targs: [Int] = []
+  var aq = -1
+  var guard = 0
+  while cur.e > 0 and guard < 50:
+    guard += 1
+    let e = up(g, cur.q, cur.e)
+    let k = g.pk[cur.q].t.k[e]
+    var x = e
+    var args: [Int] = []
+    if k == ast.N_INDEX:
+      x = up(g, cur.q, g.pk[cur.q].t.a[e])
+      args = items(g, cur.q, g.pk[cur.q].t.b[e])
+    let xk = g.pk[cur.q].t.k[x]
+    if xk != ast.N_IDENT and xk != ast.N_SELECTOR: return SV(TV(cur.t, e, cur.q), tps, targs, aq)
+    let o = type_obj(g, cur.q, x)
+    if o < 0: return SV(cur, tps, targs, aq)
+    let q2 = g.opkg[o]
+    let d = g.odecl[o]
+    if q2 < 0 or d <= 0 or g.pk[q2].t.k[d] != ast.N_TYPESPEC: return SV(TV(cur.t, -1, -1), [], [], -1)
+    if tps.len > 0: return SV(TV(cur.t, -1, -1), [], [], -1)
+    if g.pk[q2].t.b[d] > 0:
+      if args.len == 0: return SV(TV(cur.t, -1, -1), [], [], -1)
+      tps = tparam_names(g, q2, d)
+      targs = args
+      aq = cur.q
+    cur = resolve(g, TV(cur.t, g.pk[q2].t.c[d], q2))
+  return SV(cur, tps, targs, aq)
+
+# A part of sv's written type, with the type arguments put in
+fn sub(g: tc.Prog, sv: SV, t: Int, e: Int) -> TV:
+  if sv.tps.len == 0: return TV(t, e, sv.v.q)
+  let ti = tparam_index(g, sv.v.q, e, sv.tps)
+  if ti >= 0 and ti < sv.targs.len and sv.targs.len == sv.tps.len: return TV(t, sv.targs[ti], sv.aq)
+  if mentions(g, sv.v.q, e, sv.tps): return tv(t)
+  return TV(t, e, sv.v.q)
+
+# A FuncType's fields as [name or "", type node] pairs, one per name
+fn ffields(g: tc.Prog, q: Int, l: Int) -> [[Str]]:
+  var out: [[Str]] = []
+  if l <= 0: return out
+  let t = g.pk[q].t
+  for f in ast.items(t, l):
+    var any = false
+    if t.a[f] > 0:
+      for nm in ast.items(t, t.a[f]):
+        out.push([tail_core.nm(t, nm), "{t.b[f]}"])
+        any = true
+    if not any: out.push(["", "{t.b[f]}"])
+  return out
+
+fn tuple_str(var g: tc.Prog, fs: Fs, fl: [[Str]], ts: [Int], q: Int, variadic: Bool) -> Str:
+  var s = ""
+  for i in 0..fl.len:
+    if i > 0: s += ", "
+    if fl[i][0] != "": s += fl[i][0] + " "
+    let e = int(fl[i][1]) else 0
+    if variadic and i == fl.len - 1 and g.tk[ts[i]] == tc.TY_SLICE: s += "..." + tstr(&g, fs, TV(g.ta[ts[i]], g.pk[q].t.a[e], q))
+    else: s += tstr(&g, fs, TV(ts[i], e, q))
+  return s
+
+# types.Signature's String after "func", from its written FuncType
+fn sig(var g: tc.Prog, fs: Fs, v: TV) -> Str:
+  let n = nd(g, v.q, v.e)
+  let ps = ffields(g, v.q, n[2])
+  let rs = ffields(g, v.q, n[3])
+  let pt = tc.tlist(g, g.ta[v.t])
+  let rt = tc.tlist(g, g.tb[v.t])
+  if ps.len != pt.len or rs.len != rt.len: return tc.sig_str(&g, fs, v.t, "")
+  var s = "(" + tuple_str(&g, fs, ps, pt, v.q, tc.is_variadic(g, v.t)) + ")"
+  if rs.len == 1 and rs[0][0] == "": s += " " + tstr(&g, fs, TV(rt[0], int(rs[0][1]) else 0, v.q))
+  elif rs.len > 0: s += " (" + tuple_str(&g, fs, rs, rt, v.q, false) + ")"
+  return s
+
+# types.Type.String
+fn tstr(var g: tc.Prog, fs: Fs, v: TV) -> Str:
+  if v.e <= 0: return tc.type_str(&g, fs, v.t, "")
+  let e = v.e
+  let n = nd(g, v.q, e)
+  let k = n[0]
+  if k == ast.N_PAREN: return tstr(&g, fs, TV(v.t, n[1], v.q))
+  if k == ast.N_IDENT or k == ast.N_SELECTOR:
+    let o = type_obj(g, v.q, e)
+    if o >= 0 and is_alias(g, o):
+      let q2 = g.opkg[o]
+      return g.pk[q2].path + "." + g.oname[o]
+    if o >= 0 and g.opkg[o] < 0:
+      let nm = g.oname[o] + ""
+      if nm == "any" or nm == "byte" or nm == "rune": return nm
+    return tc.type_str(&g, fs, v.t, "")
+  let tk = g.tk[v.t]
+  if k == ast.N_STAR and tk == tc.TY_PTR: return "*" + tstr(&g, fs, TV(g.ta[v.t], n[1], v.q))
+  if k == ast.N_ARRAYTYPE and (tk == tc.TY_SLICE or tk == tc.TY_ARRAY):
+    let el = tstr(&g, fs, TV(g.ta[v.t], n[2], v.q))
+    if tk == tc.TY_SLICE: return "[]" + el
+    return "[{g.tb[v.t]}]" + el
+  if k == ast.N_ELLIPSIS and tk == tc.TY_SLICE: return "[]" + tstr(&g, fs, TV(g.ta[v.t], n[1], v.q))
+  if k == ast.N_FUNCTYPE and tk == tc.TY_FUNC and n[1] <= 0: return "func" + sig(&g, fs, v)
+  if k == ast.N_MAPTYPE and tk == tc.TY_MAP:
+    let kt = g.ta[v.t]
+    let vt = g.tb[v.t]
+    return "map[" + tstr(&g, fs, TV(kt, n[1], v.q)) + "]" + tstr(&g, fs, TV(vt, n[2], v.q))
+  if k == ast.N_CHANTYPE and tk == tc.TY_CHAN:
+    let dir = g.tb[v.t]
+    var el = tstr(&g, fs, TV(g.ta[v.t], n[1], v.q))
+    # (go/types: chan (<-chan T), unless the element was written as an alias)
+    let en = nd(g, v.q, up(g, v.q, n[1]))
+    if dir == 0 and en[0] == ast.N_CHANTYPE and en[4] == 2: el = "(" + el + ")"
+    if dir == 1: return "chan<- " + el
+    if dir == 2: return "<-chan " + el
+    return "chan " + el
+  if k == ast.N_STRUCTTYPE and tk == tc.TY_STRUCT:
+    let objs = tc.tlist(g, v.t)
+    let fl = sfields(g, v.q, e)
+    if fl.len != objs.len: return tc.type_str(&g, fs, v.t, "")
+    var s = "struct{{"
+    for i in 0..objs.len:
+      let ft = tc.obj_type(&g, fs, objs[i])
+      if i > 0: s += "; "
+      if fl[i][0] != "": s += fl[i][0] + " "
+      s += tstr(&g, fs, TV(ft, int(fl[i][1]) else 0, v.q)) + fl[i][2]
+    return s + "}}"
+  return tc.type_str(&g, fs, v.t, "")
+
+# The fields of a struct type: [object, field AST node or -1] pairs, with their package
+fn field_tvs(var g: tc.Prog, fs: Fs, v0: TV, u: Int) -> [TV]:
+  var out: [TV] = []
+  let objs = tc.tlist(g, u)
+  # (the struct's own expression: written here, or a named type's declaration)
+  var v = resolve(g, v0)
+  var se = -1
+  var sq = -1
+  if v.e > 0 and g.pk[v.q].t.k[v.e] == ast.N_STRUCTTYPE:
+    se = v.e
+    sq = v.q
+  elif g.tk[v0.t] == tc.TY_NAMED:
+    let o = g.ta[v0.t]
+    let q = g.opkg[o]
+    let d = g.odecl[o]
+    if q >= 0 and d > 0 and g.pk[q].t.k[d] == ast.N_TYPESPEC:
+      let te = unparen(g.pk[q].t, g.pk[q].t.c[d])
+      if g.pk[q].t.k[te] == ast.N_STRUCTTYPE:
+        se = te
+        sq = q
+  var exprs: [Int] = []
+  if se > 0:
+    let t = g.pk[sq].t
+    for f in ast.items(t, t.a[se]):
+      var n = 1
+      if t.a[f] > 0 and ast.count(t, t.a[f]) > 0: n = ast.count(t, t.a[f])
+      for _ in 0..n: exprs.push(t.b[f])
+  # (a generic type's fields: a type parameter written alone stands for its type argument as written)
+  var tps: [Str] = []
+  var targs: [Int] = []
+  var aq = -1
+  if se > 0 and g.pk[sq].t.k[se] == ast.N_STRUCTTYPE and v.e != se:
+    let o = g.ta[v0.t]
+    tps = tparam_names(g, sq, g.odecl[o])
+    if v.e > 0 and g.pk[v.q].t.k[up(g, v.q, v.e)] == ast.N_INDEX:
+      targs = items(g, v.q, g.pk[v.q].t.b[up(g, v.q, v.e)])
+      aq = v.q
+  for i in 0..objs.len:
+    let ft = tc.obj_type(&g, fs, objs[i])
+    if exprs.len != objs.len:
+      out.push(tv(ft))
+      continue
+    if tps.len > 0:
+      let ti = tparam_index(g, sq, exprs[i], tps)
+      if ti >= 0 and ti < targs.len and targs.len == tps.len: out.push(TV(ft, targs[ti], aq))
+      elif mentions(g, sq, exprs[i], tps): out.push(tv(ft))
+      else: out.push(TV(ft, exprs[i], sq))
+    else: out.push(TV(ft, exprs[i], sq))
+  return out
+
+fn tparams_of(g: tc.Prog, q: Int, l: Int) -> [Str]:
+  let t = g.pk[q].t
+  var out: [Str] = []
+  if l <= 0: return out
+  for f in ast.items(t, l):
+    if t.a[f] > 0:
+      for nm in ast.items(t, t.a[f]): out.push(tail_core.nm(t, nm))
+  return out
+
+fn tparam_names(g: tc.Prog, q: Int, d: Int) -> [Str]:
+  let t = g.pk[q].t
+  var out: [Str] = []
+  if t.b[d] <= 0: return out
+  for f in ast.items(t, t.b[d]):
+    if t.a[f] > 0:
+      for nm in ast.items(t, t.a[f]): out.push(tail_core.nm(t, nm))
+  return out
+
+fn tparam_index(g: tc.Prog, q: Int, e: Int, tps: [Str]) -> Int:
+  let t = g.pk[q].t
+  let x = unparen(t, e)
+  if t.k[x] != ast.N_IDENT: return -1
+  let n = tail_core.nm(t, x)
+  for i in 0..tps.len:
+    if tps[i] == n: return i
+  return -1
+
+fn mentions(g: tc.Prog, q: Int, e: Int, tps: [Str]) -> Bool:
+  let t = g.pk[q].t
+  var st = [e]
+  while st.len > 0:
+    let n = st.pop()
+    if n <= 0: continue
+    let k = t.k[n]
+    if k == ast.N_IDENT and tail_core.nm(t, n) in tps: return true
+    if k == ast.N_LIST:
+      for x in ast.items(t, n): st.push(x)
+      continue
+    if k == ast.N_SELECTOR:
+      st.push(t.a[n])
+      continue
+    for x in [t.a[n], t.b[n], t.c[n], t.d[n]]: st.push(x)
+  return false
+
+# ---- the value an argument has
+
+fn up(g: tc.Prog, q: Int, n: Int) -> Int:
+  return unparen(g.pk[q].t, n)
+
+# The single result type node of a declared function (-1: none, or several results)
+fn result_node(g: tc.Prog, q: Int, d: Int) -> Int:
+  let t = g.pk[q].t
+  let ft = t.c[d]
+  let rs = t.c[ft]
+  if rs <= 0: return -1
+  let items = ast.items(t, rs)
+  var cnt = 0
+  for f in items:
+    if t.a[f] > 0: cnt += ast.count(t, t.a[f])
+    else: cnt += 1
+  if cnt != 1: return -1
+  return t.b[items[0]]
+
+# The index of name node nm in list node xs (-1), and the item of list ys at it when the lists' lengths agree
+fn paired(g: tc.Prog, q: Int, xs: Int, ys: Int, nm: Int) -> Int:
+  let t = g.pk[q].t
+  if xs <= 0 or ys <= 0 or ast.count(t, xs) != ast.count(t, ys): return -1
+  var i = 0
+  for x in ast.items(t, xs):
+    if x == nm: return ast.item(t, ys, i)
+    i += 1
+  return -1
+
+# The expression that wrote the type of expression n (package pi), as far as it can be told
+fn expr_tv(var g: tc.Prog, fs: Fs, pi: Int, n0: Int, depth: Int) -> TV:
+  let n = up(g, pi, n0)
+  let ty = vet.ty(g, pi, n)
+  if depth > 8: return tv(ty)
+  let nn = nd(g, pi, n)
+  let k = nn[0]
+  if k == ast.N_COMPOSITE:
+    if nn[4] != 1 and nn[1] > 0: return TV(ty, nn[1], pi)
+    return tv(ty)
+  if k == ast.N_IDENT:
+    let o = g.pk[pi].use[n]
+    if o < 0 or g.ok[o] != tc.O_VAR: return tv(ty)
+    return var_tv(&g, fs, o, ty, depth)
+  if k == ast.N_SELECTOR:
+    let o = g.pk[pi].sobj.get(n, -1)
+    if o >= 0 and g.ok[o] == tc.O_VAR: return var_tv(&g, fs, o, ty, depth)
+    return tv(ty)
+  if k == ast.N_CALL:
+    let f = up(g, pi, nn[1])
+    let fk = g.pk[pi].t.k[f]
+    # (a conversion)
+    if type_obj(g, pi, f) >= 0 or fk == ast.N_ARRAYTYPE or fk == ast.N_MAPTYPE or fk == ast.N_STAR: return TV(ty, f, pi)
+    let o0 = vet.callee(g, pi, n)
+    if o0 < 0: return tv(ty)
+    let o = g.oorig[o0]
+    let q = g.opkg[o]
+    let d = g.odecl[o]
+    if q < 0 or d <= 0 or g.pk[q].t.k[d] != ast.N_FUNCDECL: return tv(ty)
+    let r = result_node(g, q, d)
+    if r <= 0: return tv(ty)
+    let ftn = g.pk[q].t.c[d]
+    let tps = tparams_of(g, q, g.pk[q].t.a[ftn])
+    if tps.len == 0:
+      if g.pk[q].t.a[d] > 0: return method_result(&g, fs, pi, f, q, d, r, ty, depth)
+      return TV(ty, r, q)
+    let ti = tparam_index(g, q, r, tps)
+    if ti < 0:
+      if mentions(g, q, r, tps): return tv(ty)
+      return TV(ty, r, q)
+    # (explicit type arguments, or the argument a parameter written as that type parameter alone got)
+    if g.pk[pi].t.k[f] == ast.N_INDEX:
+      let targs = items(g, pi, g.pk[pi].t.b[f])
+      if ti < targs.len: return TV(ty, targs[ti], pi)
+      return tv(ty)
+    let pts = ffields(g, q, g.pk[q].t.b[ftn])
+    let args = items(g, pi, nn[2])
+    for i in 0..pts.len:
+      let pe = int(pts[i][1]) else 0
+      if i < args.len and tparam_index(g, q, pe, tps) == ti: return expr_tv(&g, fs, pi, args[i], depth + 1)
+    return tv(ty)
+  if k == ast.N_INDEX or k == ast.N_STAR:
+    let xv0 = expr_tv(&g, fs, pi, nn[1], depth + 1)
+    let xv = resolve(g, xv0)
+    if xv.e > 0:
+      let xn = nd(g, xv.q, xv.e)
+      if k == ast.N_INDEX and (xn[0] == ast.N_MAPTYPE or xn[0] == ast.N_ARRAYTYPE): return TV(ty, xn[2], xv.q)
+      if k == ast.N_STAR and xn[0] == ast.N_STAR: return TV(ty, xn[1], xv.q)
+    return tv(ty)
+  return tv(ty)
+
+# A generic type's method's result, written as a receiver type parameter alone: the type argument the receiver was written with
+fn method_result(var g: tc.Prog, fs: Fs, pi: Int, f: Int, q: Int, d: Int, r: Int, ty: Int, depth: Int) -> TV:
+  let tps = recv_tparams(g, q, d)
+  if tps.len == 0: return TV(ty, r, q)
+  let ti = tparam_index(g, q, r, tps)
+  if ti < 0:
+    if mentions(g, q, r, tps): return tv(ty)
+    return TV(ty, r, q)
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return tv(ty)
+  let xv0 = expr_tv(&g, fs, pi, g.pk[pi].t.a[f], depth + 1)
+  var xv = resolve(g, xv0)
+  if xv.e > 0 and g.pk[xv.q].t.k[up(g, xv.q, xv.e)] == ast.N_STAR:
+    let pt = g.ta[xv.t] if xv.t > 0 and g.tk[xv.t] == tc.TY_PTR else 0
+    xv = resolve(g, TV(pt, g.pk[xv.q].t.a[up(g, xv.q, xv.e)], xv.q))
+  let sv = structural_s(g, xv)
+  if sv.targs.len == tps.len and ti < sv.targs.len: return TV(ty, sv.targs[ti], sv.aq)
+  return tv(ty)
+
+fn recv_tparams(g: tc.Prog, q: Int, d: Int) -> [Str]:
+  let rt = g.pk[q].t
+  var tps: [Str] = []
+  var re = unparen(rt, rt.b[ast.item(rt, rt.a[d], 0)])
+  if rt.k[re] == ast.N_STAR: re = unparen(rt, rt.a[re])
+  if rt.k[re] != ast.N_INDEX: return tps
+  for x in ast.items(rt, rt.b[re]):
+    if rt.k[x] == ast.N_IDENT: tps.push(tail_core.nm(rt, x))
+    else: tps.push("_")
+  return tps
+
+fn var_tv(var g: tc.Prog, fs: Fs, o: Int, ty: Int, depth: Int) -> TV:
+  let q = g.opkg[o]
+  if q < 0 or g.oorig[o] != o: return tv(ty)
+  let d = g.odecl[o]
+  if d <= 0: return tv(ty)
+  let dn = nd(g, q, d)
+  let k = dn[0]
+  if k == ast.N_VALUESPEC:
+    if dn[2] > 0: return TV(ty, dn[2], q)
+    # (an inferred type: the value's, when there's one per name)
+    let x = paired(g, q, dn[1], dn[3], g.onode[o])
+    if x > 0: return expr_tv(&g, fs, q, x, depth + 1)
+    return tv(ty)
+  if k == ast.N_FIELD:
+    let fe = dn[2]
+    if fe <= 0: return tv(ty)
+    return TV(ty, fe, q)
+  if k == ast.N_ASSIGN and dn[4] == scan.T_DEFINE:
+    let x = paired(g, q, dn[1], dn[2], g.onode[o])
+    if x > 0: return expr_tv(&g, fs, q, x, depth + 1)
+  if k == ast.N_CASE:
+    # (a type switch's variable: a case with one type has it)
+    let xs = items(g, q, dn[1])
+    if xs.len == 1 and g.pk[q].emd[xs[0]] == tc.M_TYPE: return TV(ty, xs[0], q)
+    return tv(ty)
+  if k == ast.N_RANGE:
+    let xv0 = expr_tv(&g, fs, q, dn[3], depth + 1)
+    let xv = structural(g, xv0)
+    if xv.e <= 0: return tv(ty)
+    let xn = nd(g, xv.q, xv.e)
+    let is_val = g.onode[o] == dn[2]
+    if xn[0] == ast.N_MAPTYPE: return TV(ty, xn[2] if is_val else xn[1], xv.q)
+    if is_val and xn[0] == ast.N_ARRAYTYPE: return TV(ty, xn[2], xv.q)
+    if is_val and xn[0] == ast.N_ELLIPSIS: return TV(ty, xn[1], xv.q)
+    if not is_val and xn[0] == ast.N_CHANTYPE: return TV(ty, xn[1], xv.q)
+  return tv(ty)
+
+# ---- jsonSafe
+
+# [kind, message]: kind 0 safe, 1 unsafe, 2 unsupported, 3 no exported field
+fn marshaler(var g: tc.Prog, fs: Fs, t: Int, name: Str) -> Bool:
+  let r = tc.method_in_set(&g, fs, t, name)
+  if r.len == 0: return false
+  let sig = r[1]
+  if sig <= 0 or g.tk[sig] != tc.TY_FUNC or tc.is_variadic(g, sig): return false
+  if tc.tlist(g, g.ta[sig]).len != 0: return false
+  let rs = tc.tlist(g, g.tb[sig])
+  if rs.len != 2: return false
+  return g.tk[rs[0]] == tc.TY_SLICE and g.ta[rs[0]] == tc.B_UINT8 and rs[1] == g.error_t
+
+fn implements_m(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return marshaler(&g, fs, t, "MarshalText") or marshaler(&g, fs, t, "MarshalJSON")
+
+fn basic_of(b: Int) -> Int:
+  if b == tc.B_UBOOL: return tc.B_BOOL
+  if b == tc.B_UINT_: return tc.B_INT
+  if b == tc.B_URUNE: return tc.B_INT32
+  if b == tc.B_UFLOAT: return tc.B_FLOAT64
+  if b == 23: return tc.B_COMPLEX128
+  if b == 24: return tc.B_STRING
+  return b
+
+fn is_json_number(g: tc.Prog, t: Int) -> Bool:
+  if g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  let q = g.opkg[o]
+  return q >= 0 and g.pk[q].path == "encoding/json" and g.oname[o] == "Number"
+
+type JS:
+  no_exported: Bool
+  seen: {Str: Bool}
+
+fn seen_key(g: tc.Prog, v: TV) -> Str:
+  if v.e > 0:
+    let e = up(g, v.q, v.e)
+    let k = g.pk[v.q].t.k[e]
+    if k == ast.N_IDENT or k == ast.N_SELECTOR:
+      let o = type_obj(g, v.q, e)
+      if o >= 0 and is_alias(g, o): return "a{o}"
+      return "{v.t}"
+    return "{v.t}:{e}:{v.q}"
+  return "{v.t}"
+
+fn json_safe(var g: tc.Prog, fs: Fs, var js: JS, v: TV, level: Int) -> [Str]:
+  let key = seen_key(g, v)
+  if key in js.seen: return ["0", ""]
+  let t = v.t
+  if t <= 0: return ["1", "unsafe type `invalid type` found"]
+  if implements_m(&g, fs, t): return ["1", "unsafe type `" + tstr(&g, fs, v) + "` found"]
+  let u = tc.under(&g, fs, t)
+  let sv = structural_s(g, v)
+  let rv = sv.v
+  let k = g.tk[u]
+  if k == tc.TY_BASIC:
+    let b = basic_of(u)
+    if b == tc.B_BOOL or (b >= tc.B_INT and b <= tc.B_UINTPTR) or b == tc.B_STRING:
+      if b == tc.B_STRING and is_json_number(g, t): return ["1", "unsafe type `" + tstr(&g, fs, v) + "` found"]
+      return ["0", ""]
+    if b == tc.B_COMPLEX64 or b == tc.B_COMPLEX128: return ["2", "unsupported type `" + tc.type_str(&g, fs, b, "") + "` found"]
+    if b == 25: return ["0", ""]
+    if b == tc.B_UNSAFEPTR: return ["2", "unsupported type `unsafe.Pointer` found"]
+    return ["1", "unsafe type `" + tc.type_str(&g, fs, b, "") + "` found"]
+  if k == tc.TY_ARRAY or k == tc.TY_SLICE:
+    var ev = tv(g.ta[u])
+    if rv.e > 0 and g.pk[rv.q].t.k[rv.e] == ast.N_ARRAYTYPE: ev = sub(g, sv, g.ta[u], g.pk[rv.q].t.b[rv.e])
+    elif rv.e > 0 and g.pk[rv.q].t.k[rv.e] == ast.N_ELLIPSIS and k == tc.TY_SLICE: ev = sub(g, sv, g.ta[u], g.pk[rv.q].t.a[rv.e])
+    return json_safe(&g, fs, &js, ev, level + 1)
+  if k == tc.TY_STRUCT:
+    js.seen[key] = true
+    var exported = 0
+    let objs = tc.tlist(g, u)
+    let fvs = field_tvs(&g, fs, v, u)
+    for i in 0..objs.len:
+      let o = objs[i]
+      if not exported_name(g.oname[o]): continue
+      var tagv = ""
+      if field_tag(g, o, &tagv) and tagv == "-": continue
+      let r = json_safe(&g, fs, &js, fvs[i], level + 1)
+      if r[0] != "0": return r
+      exported += 1
+    if js.no_exported and level == 0 and exported == 0: return ["3", "struct does not export any field"]
+    return ["0", ""]
+  if k == tc.TY_PTR:
+    var ev = tv(g.ta[u])
+    if rv.e > 0 and g.pk[rv.q].t.k[rv.e] == ast.N_STAR: ev = sub(g, sv, g.ta[u], g.pk[rv.q].t.a[rv.e])
+    return json_safe(&g, fs, &js, ev, level + 1)
+  if k == tc.TY_MAP:
+    var kv = tv(g.ta[u])
+    var ev = tv(g.tb[u])
+    if rv.e > 0 and g.pk[rv.q].t.k[rv.e] == ast.N_MAPTYPE:
+      kv = sub(g, sv, g.ta[u], g.pk[rv.q].t.a[rv.e])
+      ev = sub(g, sv, g.tb[u], g.pk[rv.q].t.b[rv.e])
+    let r = map_key(&g, fs, kv)
+    if r[0] != "0": return r
+    return json_safe(&g, fs, &js, ev, level + 1)
+  if k == tc.TY_CHAN or k == tc.TY_FUNC:
+    var uv = tv(u)
+    if rv.e > 0 and (g.pk[rv.q].t.k[rv.e] == ast.N_CHANTYPE or g.pk[rv.q].t.k[rv.e] == ast.N_FUNCTYPE) and not mentions(g, rv.q, rv.e, sv.tps): uv = TV(u, rv.e, rv.q)
+    return ["2", "unsupported type `" + tstr(&g, fs, uv) + "` found"]
+  return ["1", "unsafe type `" + tstr(&g, fs, v) + "` found"]
+
+fn map_key(var g: tc.Prog, fs: Fs, v: TV) -> [Str]:
+  let t = v.t
+  if implements_m(&g, fs, t): return ["1", "unsafe type `" + tstr(&g, fs, v) + "` as map key found"]
+  let u = tc.under(&g, fs, t)
+  if g.tk[u] == tc.TY_BASIC:
+    let b = basic_of(u)
+    if b == tc.B_STRING and is_json_number(g, t): return ["1", "unsafe type `" + tstr(&g, fs, v) + "` as map key found"]
+    if (b >= tc.B_INT and b <= tc.B_UINTPTR) or b == tc.B_STRING: return ["0", ""]
+    return ["2", "unsupported type `" + tstr(&g, fs, v) + "` as map key found"]
+  if g.tk[u] == tc.TY_IFACE: return ["1", "unsafe type `" + tstr(&g, fs, v) + "` as map key found"]
+  return ["2", "unsupported type `" + tstr(&g, fs, v) + "` as map key found"]
+
+fn exported_name(nm: Str) -> Bool:
+  if nm.len == 0: return false
+  for cp in nm.codes():
+    if cp >= 65 and cp <= 90: return true
+    if cp < 128: return false
+    let s = chr(cp)
+    return s.upper() == s and s.lower() != s
+  return false
+
+# reflect.StructTag(tag).Lookup("json") of a field object
+fn field_tag(g: tc.Prog, o: Int, var val: Str) -> Bool:
+  let q = g.opkg[o]
+  if q < 0: return false
+  let t = g.pk[q].t
+  var f = g.odecl[o]
+  if f <= 0 or t.k[f] != ast.N_FIELD: return false
+  if t.c[f] <= 0: return false
+  return tag_lookup(tc.unquote(t.names[t.s[t.c[f]]]), "json", &val)
+
+fn tag_lookup(tag0: Str, key: Str, var val: Str) -> Bool:
+  var tag = tag0 + ""
+  while tag != "":
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..tag.len]
+    if tag == "": break
+    i = 0
+    while i < tag.len and tag[i] > ' ' and tag[i] != ':' and tag[i] != '"' and tag[i] != 0x7f: i += 1
+    if i == 0 or i + 1 >= tag.len or tag[i] != ':' or tag[i + 1] != '"': break
+    let name = tag[0..i]
+    tag = tag[i + 1..tag.len]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len: break
+    let qv = tag[0..i + 1]
+    tag = tag[i + 1..tag.len]
+    if key == name:
+      val = tc.unquote(qv)
+      return true
+  return false
+
+# ---- the walk
+
+const T_BLANK = 0
+const T_VAR = 1
+const T_ARG = 2
+
+type EJ:
+  omit_safe: Bool
+  no_exported: Bool
+
+fn which(var g: tc.Prog, fs: Fs, pi: Int, call: Int) -> Str:
+  let name = sc.callee_name0(&g, fs, pi, call)
+  if name == "encoding/json.Marshal" or name == "encoding/json.MarshalIndent" or name == "(*encoding/json.Encoder).Encode": return name
+  if vet.callee(g, pi, call) < 0: return ""
+  return "-"
+
+fn items(g: tc.Prog, q: Int, n: Int) -> [Int]:
+  if n <= 0: return []
+  return ast.items(g.pk[q].t, n)
+
+fn handle(var g: tc.Prog, fs: Fs, var l: L, ej: EJ, call: Int, name: Str, target: Int):
+  let pi = l.pi
+  let omit = ej.omit_safe or name == "(*encoding/json.Encoder).Encode"
+  let args = items(g, pi, nd(g, pi, call)[2])
+  if args.len == 0: return
+  let a = args[0]
+  var v = expr_tv(&g, fs, pi, a, 0)
+  if v.t > 0 and g.tk[v.t] == tc.TY_PTR and not alias_written(g, v):
+    let an = nd(g, pi, up(g, pi, a))
+    var ev = tv(g.ta[v.t])
+    if an[0] == ast.N_UNARY and an[4] == scan.T_AND: ev = expr_tv(&g, fs, pi, an[1], 0)
+    elif v.e > 0:
+      let vn = nd(g, v.q, up(g, v.q, v.e))
+      if vn[0] == ast.N_STAR: ev = TV(g.ta[v.t], vn[1], v.q)
+    v = ev
+  var js = JS(ej.no_exported, {})
+  let r = json_safe(&g, fs, &js, v, 0)
+  let LN = "errchkjson"
+  let pos = g.pk[pi].t.pos[call]
+  if r[0] == "2":
+    tail_core.report(g, &l, call, pos, LN, "`" + name + "` for " + r[1])
+    return
+  if r[0] == "3": tail_core.report(g, &l, call, pos, LN, "Error argument passed to `" + name + "` does not contain any exported field")
+  if r[0] != "0" and target == T_BLANK: tail_core.report(g, &l, call, pos, LN, "Error return value of `" + name + "` is not checked: " + r[1])
+  if r[0] == "0" and target == T_VAR and not omit: tail_core.report(g, &l, call, pos, LN, "Error return value of `" + name + "` is checked but passed argument is safe")
+  if r[0] == "0" and target == T_BLANK and omit: tail_core.report(g, &l, call, pos, LN, "Error return value of `" + name + "` is not checked")
+
+# Whether v's type was written as an alias (a *types.Alias isn't a *types.Pointer)
+fn alias_written(g: tc.Prog, v: TV) -> Bool:
+  if v.e <= 0: return false
+  let e = up(g, v.q, v.e)
+  let k = g.pk[v.q].t.k[e]
+  if k != ast.N_IDENT and k != ast.N_SELECTOR: return false
+  let o = type_obj(g, v.q, e)
+  return o >= 0 and is_alias(g, o)
+
+fn inspect_args(var g: tc.Prog, fs: Fs, var l: L, ej: EJ, args: [Int]):
+  for a in args: arg_node(&g, fs, &l, ej, a)
+
+fn arg_node(var g: tc.Prog, fs: Fs, var l: L, ej: EJ, n: Int):
+  let nn = nd(g, l.pi, n)
+  if nn[0] != ast.N_CALL: return
+  let w = which(&g, fs, l.pi, n)
+  let args = items(g, l.pi, nn[2])
+  if w == "":
+    # (no static callee: ast.Inspect goes on into it, the function and each argument)
+    arg_node(&g, fs, &l, ej, nn[1])
+    for x in args: arg_node(&g, fs, &l, ej, x)
+    return
+  if w != "-":
+    handle(&g, fs, &l, ej, n, w, T_ARG)
+    return
+  inspect_args(&g, fs, &l, ej, args)
+
+fn walk(var g: tc.Prog, fs: Fs, var l: L, ej: EJ, n: Int):
+  let nn = nd(g, l.pi, n)
+  let k = nn[0]
+  if k == ast.N_RETURN: return
+  if k == ast.N_CALL:
+    let w = which(&g, fs, l.pi, n)
+    if w != "":
+      if w == "-": inspect_args(&g, fs, &l, ej, items(g, l.pi, nn[2]))
+      else: handle(&g, fs, &l, ej, n, w, T_BLANK)
+      return
+  elif k == ast.N_ASSIGN:
+    let rs = items(g, l.pi, nn[2])
+    let ls = items(g, l.pi, nn[1])
+    if rs.len > 0 and g.pk[l.pi].t.k[rs[0]] == ast.N_CALL:
+      let w = which(&g, fs, l.pi, rs[0])
+      if w != "" and w != "-":
+        let li = 0 if w == "(*encoding/json.Encoder).Encode" else 1
+        var target = T_VAR
+        if li < ls.len and g.pk[l.pi].t.k[ls[li]] == ast.N_IDENT and tail_core.nm(g.pk[l.pi].t, ls[li]) == "_": target = T_BLANK
+        handle(&g, fs, &l, ej, rs[0], w, target)
+        return
+  if k == ast.N_LIST:
+    for x in items(g, l.pi, n): walk(&g, fs, &l, ej, x)
+    return
+  let d = g.pk[l.pi].t.d[n]
+  for x in [nn[1], nn[2], nn[3], d]:
+    if x > 0: walk(&g, fs, &l, ej, x)
+
+fn errchkjson(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "errchkjson"
+  let ej = EJ(not tail_core.sbool(c, LN, "check-error-free-encoding", false), tail_core.sbool(c, LN, "report-no-exported", false))
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    walk(&g, fs, &l, ej, g.pk[pi].roots[fi])
+
+# ---- containedctx
+
+fn containedctx(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let fields = ctx_fields(g, pi, g.pk[pi].roots[fi])
+    for f in fields:
+      let te = g.pk[pi].t.b[f]
+      let ty = tc.type_expr(&g, fs, pi, fi, te)
+      if ty <= 0 or g.tk[ty] != tc.TY_NAMED: continue
+      let o = g.ta[ty]
+      let q = g.opkg[o]
+      if q >= 0 and g.pk[q].path == "context" and g.oname[o] == "Context": tail_core.report(g, &l, f, g.pk[pi].t.pos[f], "containedctx", "found a struct that contains a context.Context field")
+
+fn ctx_fields(g: tc.Prog, pi: Int, root: Int) -> [Int]:
+  let t = g.pk[pi].t
+  var out: [Int] = []
+  for st in structs(t, root):
+    for f in ast.items(t, t.a[st]):
+      let te = unparen(t, t.b[f])
+      if t.k[te] == ast.N_IDENT or t.k[te] == ast.N_SELECTOR:
+        let o = type_obj(g, pi, te)
+        if o >= 0 and is_alias(g, o): continue
+      out.push(f)
+  return out
+
+fn structs(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  var st = [root]
+  while st.len > 0:
+    let n = st.pop()
+    let k = t.k[n]
+    if k == ast.N_STRUCTTYPE: out.push(n)
+    if k == ast.N_LIST:
+      var i = t.b[n] - 1
+      while i >= 0:
+        st.push(t.L[t.a[n] + i])
+        i -= 1
+      continue
+    for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+      if x > 0: st.push(x)
+  return out

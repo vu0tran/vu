@@ -24,7 +24,7 @@ fn report_fix(var l: L, fi: Int, pos: Int, linter: Str, msg: Str, fix: Str):
   l.out.push(pkg.Issue(fi, pos, linter, msg, l.out.len, -1, "", false, fix))
 
 fn flush(var l: L, var issues: [pkg.Issue]):
-  for is in l.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
+  for is in l.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol))
 
 # ---- settings (linters.settings.NAME.KEY)
 
