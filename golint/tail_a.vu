@@ -9,16 +9,21 @@ import doc
 import tail_core
 import errorlint
 import exhaustive
+import rx
+import vet
+import sc_g1
+from scan import K_CONST, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["errorlint", "exhaustive", "funlen"]
+  return ["errorlint", "exhaustive", "funlen", "goconst"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
   if cfg.is_enabled(c, "errorlint"): errorlint.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
+  if cfg.is_enabled(c, "goconst"): goconst(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 # ---- funlen (ultraware/funlen v0.2.0)
@@ -92,3 +97,358 @@ fn fl_stmts(t: ast.Ast, lst: Int) -> Int:
 fn fl_lit(t: ast.Ast, x: Int) -> Int:
   if x > 0 and t.k[x] == ast.N_FUNCLIT: return fl_stmts(t, t.a[t.b[x]])
   return 0
+
+# ---- goconst (jgautheron/goconst v1.11.0)
+
+type GcOcc:
+  fi: Int
+  pos: Int
+  line: Int
+  col: Int
+
+type GcConst:
+  name: Str
+  key: Str      # valueKey ("" without eval-const-expressions)
+  o: GcOcc
+
+type Gc:
+  min_len: Int
+  nmin: Int
+  nmax: Int
+  numbers: Bool
+  ign: [rx.Rx]
+  excl: [Bool]          # by type: assignment, binary, case, return, call, compositelit
+  ignfn: {Str: Bool}
+  mapkeys: Bool
+  strs: {Str: [GcOcc]}
+  order: [Str]
+  consts: {Str: [GcConst]}
+  corder: [Str]
+
+fn goconst(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let name = "goconst"
+  var x = Gc(tail_core.sint(c, name, "min-len", 3), tail_core.sint(c, name, "min", 3), tail_core.sint(c, name, "max", 3), tail_core.sbool(c, name, "numbers", false), [], [false, false, false, false, false, false], {}, tail_core.sbool(c, name, "ignore-map-keys", false), {}, [], {}, [])
+  let match_const = tail_core.sbool(c, name, "match-constant", true)
+  let dups = tail_core.sbool(c, name, "find-duplicates", false)
+  let eval = tail_core.sbool(c, name, "eval-const-expressions", false)
+  let min_occ = tail_core.sint(c, name, "min-occurrences", 3)
+  let ign_tests = tail_core.sbool(c, name, "ignore-tests", false)
+  var pats = tail_core.sstrs(c, name, "ignore-string-values")
+  let old = tail_core.sstr(c, name, "ignore-strings", "")
+  if old != "": pats.push(old)
+  if pats.len == 1: x.ign.push(rx.compile(pats[0]))
+  elif pats.len > 1:
+    var parts: [Str] = []
+    for s in pats: parts.push("(" + s + ")")
+    x.ign.push(rx.compile("|".join(parts)))
+  var excl = ["Call"]
+  if tail_core.sis(c, name, "exclude-types"): excl = tail_core.sstrs(c, name, "exclude-types")
+  let ign_calls = tail_core.sbool(c, name, "ignore-calls", true)
+  if not ign_calls and excl.len == 1 and excl[0].lower() == "call": excl = []
+  let tnames = ["assignment", "binary", "case", "return", "call", "compositelit"]
+  for e in excl:
+    for i in 0..6:
+      if e.lower() == tnames[i]: x.excl[i] = true
+  for f in tail_core.sstrs(c, name, "ignore-functions"):
+    let s = f.strip()
+    if s != "": x.ignfn[s + ""] = true
+  for fi in 0..p.roots.len:
+    if ign_tests and p.paths[fi].endswith("_test.go"): continue
+    var stack = [p.roots[fi]]
+    var skip: {Int: Bool} = {}
+    while stack.len > 0:
+      let n = stack.pop()
+      if n in skip: continue
+      gc_visit(&g, fs, &x, p, pi, fi, n, match_const or dups, eval, &skip)
+      vet.push_kids(g.pk[pi].t, n, &stack)
+  # the strings
+  var keys: [Str] = []
+  for s in x.order:
+    if x.strs[s].len >= min_occ: keys.push(s + "")
+  keys.sort()
+  for s in keys:
+    var occ: [GcOcc] = []
+    for o in x.strs[s]: occ.push(GcOcc(o.fi, o.pos, o.line, o.col))
+    occ.sort(by: fn(a, b) => gc_less(p, a, b))
+    var nt = 0
+    var tt = 0
+    for o in occ:
+      if p.paths[o.fi].endswith("_test.go"): tt += 1
+      else: nt += 1
+    var any_c = ""
+    var nt_c = ""
+    if match_const and s in x.consts:
+      var cs: [GcOcc] = []
+      var names: [Str] = []
+      for k in x.consts[s]:
+        cs.push(GcOcc(k.o.fi, k.o.pos, k.o.line, k.o.col))
+        names.push(k.name + "")
+      var idx: [Int] = []
+      for i in 0..cs.len: idx.push(i)
+      idx.sort(by: fn(a, b) => gc_less(p, cs[a], cs[b]))
+      any_c = names[idx[0]] + ""
+      for i in idx:
+        if not p.paths[cs[i].fi].endswith("_test.go"):
+          nt_c = names[i] + ""
+          break
+    var seen: {Int: Bool} = {}
+    for o in occ:
+      if o.fi in seen: continue
+      seen[o.fi] = true
+      let is_test = p.paths[o.fi].endswith("_test.go")
+      var cnt = nt
+      if is_test: cnt = tt
+      if cnt < min_occ: continue
+      var mc = nt_c
+      if is_test and mc == "": mc = any_c
+      var msg = "string " + format_code(s) + " has {cnt} occurrences"
+      if mc == "": msg += ", make it a constant"
+      else: msg += ", but such constant " + format_code(mc) + " already exists"
+      tail_core.report_fix(&l, o.fi, o.pos, name, msg, "")
+  if dups: gc_dups(&x, &l, p)
+
+fn gc_less(p: pkg.Pkg, a: GcOcc, b: GcOcc) -> Bool:
+  if a.fi != b.fi: return p.paths[a.fi] < p.paths[b.fi]
+  if a.line != b.line: return a.line < b.line
+  return a.col < b.col
+
+fn gc_dups(var x: Gc, var l: L, p: pkg.Pkg):
+  # groups by value key (the display value without one), the smallest display value shown
+  var groups: {Str: [GcConst]} = {}
+  var disp: {Str: Str} = {}
+  var gorder: [Str] = []
+  for dv in x.corder:
+    for k in x.consts[dv]:
+      var key = k.key + ""
+      if key == "": key = dv + ""
+      if not (key in groups):
+        groups[key] = []
+        disp[key] = dv + ""
+        gorder.push(key + "")
+      elif dv < disp[key]: disp[key] = dv + ""
+      groups[key].push(GcConst(k.name + "", k.key + "", GcOcc(k.o.fi, k.o.pos, k.o.line, k.o.col)))
+  var keys: [Str] = []
+  for k in gorder:
+    if groups[k].len > 1: keys.push(k + "")
+  keys.sort()
+  for k in keys:
+    for want_test in [false, true]:
+      var cs: [GcConst] = []
+      for cst in groups[k]:
+        if p.paths[cst.o.fi].endswith("_test.go") == want_test: cs.push(GcConst(cst.name + "", "", GcOcc(cst.o.fi, cst.o.pos, cst.o.line, cst.o.col)))
+      var idx: [Int] = []
+      for i in 0..cs.len: idx.push(i)
+      idx.sort(by: fn(a, b) => gc_less(p, cs[a].o, cs[b].o))
+      for j in 1..idx.len:
+        let first = cs[idx[0]]
+        let cur = cs[idx[j]]
+        tail_core.report_fix(&l, cur.o.fi, cur.o.pos, "goconst", "This constant is a duplicate of " + format_code(first.name) + " at " + p.paths[first.o.fi] + ":{first.o.line}:{first.o.col}", "")
+
+# internal.FormatCode: %#q unless the text has a backquote
+fn format_code(s: Str) -> Str:
+  if s.find("`") >= 0: return s
+  if can_backquote(s): return "`" + s + "`"
+  return sc_g1.go_quote(s)
+
+fn can_backquote(s: Str) -> Bool:
+  var i = 0
+  while i < s.len:
+    let r = sc_g1.utf8_at(s, i)
+    if r[1] > 1:
+      if r[0] == 0xFEFF: return false
+    else:
+      if r[0] == 65533 or int(s[i]) >= 0x80: return false
+      if (r[0] < 32 and r[0] != 9) or r[0] == 96 or r[0] == 127: return false
+    i += r[1]
+  return true
+
+fn gc_supported(x: Gc, tok: Int) -> Bool:
+  if tok == T_STRING: return true
+  return x.numbers and (tok == T_INT or tok == T_FLOAT)
+
+fn gc_lit(g: tc.Prog, pi: Int, x: Gc, n: Int) -> Bool:
+  return n > 0 and g.pk[pi].t.k[n] == ast.N_BASICLIT and gc_supported(x, g.pk[pi].t.f[n])
+
+fn gc_text(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn gc_unq(raw: Str) -> Str:
+  if raw.startswith("\"") or raw.startswith("`"): return tc.unquote(raw)
+  return raw
+
+fn rune_count(s: Str) -> Int:
+  var n = 0
+  var i = 0
+  while i < s.len:
+    let r = sc_g1.utf8_at(s, i)
+    n += 1
+    i += r[1]
+  return n
+
+# strconv.ParseInt(s, 0, 0)
+fn gc_parse_int(s0: Str, var ok: Bool) -> Int:
+  ok = false
+  var s = s0
+  var neg = false
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'):
+    neg = s[0] == '-'
+    s = s[1..]
+  if s.len == 0: return 0
+  # underscoreOK
+  var saw = '^'
+  var i = 0
+  var hex = false
+  var base = 10
+  if s.len >= 2 and s[0] == '0':
+    let c = s[1]
+    if c == 'x' or c == 'X':
+      hex = true
+      base = 16
+      i = 2
+      saw = '0'
+    elif c == 'b' or c == 'B':
+      base = 2
+      i = 2
+      saw = '0'
+    elif c == 'o' or c == 'O':
+      base = 8
+      i = 2
+      saw = '0'
+  let digits_from = i
+  var j = i
+  while j < s.len:
+    let c = s[j]
+    j += 1
+    if (c >= '0' and c <= '9') or (hex and ((c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'))):
+      saw = '0'
+      continue
+    if c == '_':
+      if saw != '0': return 0
+      saw = '_'
+      continue
+    if saw == '_': return 0
+    saw = '!'
+  if saw == '_': return 0
+  if base == 10 and s[0] == '0' and s.len > 1: base = 8
+  var v = 0
+  var nd = 0
+  for k in digits_from..s.len:
+    let c = s[k]
+    if c == '_': continue
+    var d = 99
+    if c >= '0' and c <= '9': d = int(c) - 48
+    elif c >= 'a' and c <= 'z': d = int(c) - 87
+    elif c >= 'A' and c <= 'Z': d = int(c) - 55
+    if d >= base: return 0
+    if v > (9223372036854775807 - d) / base: return 0
+    v = v * base + d
+    nd += 1
+  if nd == 0: return 0
+  ok = true
+  if neg: return -v
+  return v
+
+fn gc_add(var x: Gc, p: pkg.Pkg, fi: Int, pos: Int, raw: Str, typ: Int):
+  if x.excl[typ]: return
+  let s = gc_unq(raw)
+  if s.len == 0 or rune_count(s) < x.min_len: return
+  for r in x.ign:
+    if rx.matches(r, s): return
+  if x.nmin != 0 or x.nmax != 0:
+    var ok = false
+    let v = gc_parse_int(s, &ok)
+    if ok and ((x.nmin != 0 and v < x.nmin) or (x.nmax != 0 and v > x.nmax)): return
+  if not (s in x.strs):
+    x.strs[s] = []
+    x.order.push(s + "")
+  let ln = tail_core.line(p, fi, pos)
+  x.strs[s].push(GcOcc(fi, pos, ln, pos - p.lines[fi][ln - 1] + 1))
+
+fn gc_add_const(var x: Gc, p: pkg.Pkg, fi: Int, pos: Int, name: Str, raw: Str, key: Str):
+  let s = gc_unq(raw)
+  if rune_count(s) < x.min_len: return
+  for r in x.ign:
+    if rx.matches(r, s): return
+  if not (s in x.consts):
+    x.consts[s] = []
+    x.corder.push(s + "")
+  let ln = tail_core.line(p, fi, pos)
+  x.consts[s].push(GcConst(name, key, GcOcc(fi, pos, ln, pos - p.lines[fi][ln - 1] + 1)))
+
+fn gc_eval_spec(var g: tc.Prog, fs: Fs, var x: Gc, p: pkg.Pkg, pi: Int, fi: Int, sp: Int):
+  for id in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+    let o = g.pk[pi].use[id]
+    if o < 0 or g.ok[o] != tc.O_CONST: continue
+    let v = tc.obj_const(&g, fs, o)
+    let nm = tail_core.nm(g.pk[pi].t, id)
+    if v.k == 2: gc_add_const(&x, p, fi, g.pk[pi].t.pos[id], nm, sc_g1.go_quote(v.s), "string:" + v.s)
+    elif x.numbers and v.k == 1: gc_add_const(&x, p, fi, g.pk[pi].t.pos[id], nm, "{v.i}", "Int:{v.i}")
+
+fn gc_is_map(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n: Int) -> Bool:
+  let ct = tc.expr(&g, fs, pi, fi, n, 0)
+  if ct > 0:
+    let u = tc.under(&g, fs, ct)
+    return u > 0 and g.tk[u] == tc.TY_MAP
+  let te = g.pk[pi].t.a[n]
+  return te > 0 and g.pk[pi].t.k[te] == ast.N_MAPTYPE
+
+fn gc_visit(var g: tc.Prog, fs: Fs, var x: Gc, p: pkg.Pkg, pi: Int, fi: Int, n: Int, consts: Bool, eval: Bool, var skip: {Int: Bool}):
+  let k0 = g.pk[pi].t.k[n]
+  if k0 == ast.N_GENDECL and eval and consts and g.pk[pi].t.f[n] == K_CONST:
+    for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]): gc_eval_spec(&g, fs, &x, p, pi, fi, sp)
+    return
+  var is_map = false
+  if k0 == ast.N_COMPOSITE and x.mapkeys: is_map = gc_is_map(&g, fs, pi, fi, n)
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_GENDECL:
+    if not consts or t.f[n] != K_CONST: return
+    for sp in ast.items(t, t.a[n]):
+      let names = ast.items(t, t.a[sp])
+      if t.c[sp] < 0: continue
+      let vals = ast.items(t, t.c[sp])
+      for i in 0..vals.len:
+        if i >= names.len: break
+        if gc_lit(g, pi, x, vals[i]): gc_add_const(&x, p, fi, t.pos[names[i]], tail_core.nm(t, names[i]), gc_text(g, pi, vals[i]), "")
+    return
+  if k == ast.N_ASSIGN:
+    for r in ast.items(t, t.b[n]):
+      if gc_lit(g, pi, x, r): gc_add(&x, p, fi, t.pos[r], gc_text(g, pi, r), 0)
+    return
+  if k == ast.N_BINARY:
+    if t.f[n] != T_EQL and t.f[n] != T_NEQ: return
+    if gc_lit(g, pi, x, t.a[n]): gc_add(&x, p, fi, t.pos[t.a[n]], gc_text(g, pi, t.a[n]), 1)
+    if gc_lit(g, pi, x, t.b[n]): gc_add(&x, p, fi, t.pos[t.b[n]], gc_text(g, pi, t.b[n]), 1)
+    return
+  if k == ast.N_CASE:
+    if t.a[n] < 0: return
+    for e in ast.items(t, t.a[n]):
+      if gc_lit(g, pi, x, e): gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 2)
+    return
+  if k == ast.N_RETURN:
+    if t.a[n] < 0: return
+    for e in ast.items(t, t.a[n]):
+      if gc_lit(g, pi, x, e): gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 3)
+    return
+  if k == ast.N_CALL:
+    if x.ignfn.len > 0:
+      let f = t.a[n]
+      var fname = ""
+      if t.k[f] == ast.N_IDENT: fname = tail_core.nm(t, f)
+      elif t.k[f] == ast.N_SELECTOR and t.k[t.a[f]] == ast.N_IDENT: fname = tail_core.nm(t, t.a[f]) + "." + tail_core.nm(t, t.b[f])
+      if fname != "" and fname in x.ignfn: return
+    for e in ast.items(t, t.b[n]):
+      if gc_lit(g, pi, x, e): gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 4)
+    return
+  if k == ast.N_COMPOSITE:
+    for e in ast.items(t, t.b[n]):
+      if gc_lit(g, pi, x, e):
+        gc_add(&x, p, fi, t.pos[e], gc_text(g, pi, e), 5)
+        continue
+      if t.k[e] != ast.N_KEYVALUE: continue
+      let key = t.a[e]
+      if t.k[key] == ast.N_BASICLIT:
+        if gc_supported(x, t.f[key]) and (not x.mapkeys or t.f[key] != T_STRING): gc_add(&x, p, fi, t.pos[key], gc_text(g, pi, key), 5)
+      elif x.mapkeys and is_map: skip[key] = true
+      if gc_lit(g, pi, x, t.b[e]): gc_add(&x, p, fi, t.pos[t.b[e]], gc_text(g, pi, t.b[e]), 5)

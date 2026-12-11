@@ -40,6 +40,7 @@ import doc
 import lintersdb
 import lints
 import tail_b
+import tail_core
 import rx
 import upstream
 import gofmt
@@ -577,13 +578,47 @@ fn any_lints(c: cfg.Cfg) -> Bool:
     if cfg.is_enabled(c, n): return true
   return false
 
-# golangci-lint's printDeprecatedLinterMessages (its map's order: by name here)
-fn deprecated_warnings(c: cfg.Cfg):
+# golangci-lint's printDeprecatedLinterMessages (its map's order: by name here), after the config
+# loader's warnings: tag, text pairs (also the JSON report's Warnings)
+fn deprecated_pairs(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  if tail_core.sstr(c, "goconst", "ignore-strings", "") != "":
+    out.push("config_reader")
+    out.push("The configuration option `linters.settings.goconst.ignore-strings` is deprecated, please use `linters.settings.goconst.ignore-string-values`.")
   if cfg.is_enabled(c, "exhaustruct"):
-    eprint("level=warning msg=\"The linter 'exhaustruct' is deprecated (since v2.13.0) due to: new major version. Replaced by exhaustruct_v5.\"")
+    out.push("")
+    out.push("The linter 'exhaustruct' is deprecated (since v2.13.0) due to: new major version. Replaced by exhaustruct_v5.")
   if cfg.is_enabled(c, "gomodguard"):
-    eprint("level=warning msg=\"The linter 'gomodguard' is deprecated (since v2.12.0) due to: new major version. Replaced by gomodguard_v2.\"")
-    eprint("level=warning msg=\"Suggested new configuration:\\n" + gomodguard_suggestion(c) + "\"")
+    out.push("")
+    out.push("The linter 'gomodguard' is deprecated (since v2.12.0) due to: new major version. Replaced by gomodguard_v2.")
+    out.push("")
+    out.push("Suggested new configuration:\n" + unesc_log(gomodguard_suggestion(c)))
+  return out
+
+fn deprecated_warnings(c: cfg.Cfg):
+  let ws = deprecated_pairs(c)
+  var i = 0
+  while i + 1 < ws.len:
+    var tag = ""
+    if ws[i] != "": tag = "[" + ws[i] + "] "
+    eprint("level=warning msg=\"" + tag + ws[i + 1].replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"")
+    i += 2
+
+# (logrus's quoting undone)
+fn unesc_log(s: Str) -> Str:
+  var out: [Byte] = []
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch == '\\' and i + 1 < s.len:
+      let e = s[i + 1]
+      if e == 'n': out.push(10)
+      else: out.push(e)
+      i += 2
+      continue
+    out.push(ch)
+    i += 1
+  return out.take_str()
 
 # gomodguard.Migration's settings for gomodguard_v2, as golangci-lint prints them (YAML, \n escaped)
 fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
@@ -2267,7 +2302,9 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   if text_path.len == 0 and not any_fmt: text_path = "stdout"
   if text_path.len > 0: emit(fs, c, text_path, printers.text(shown, c, colors))
   if c.json_path.len > 0:
-    var js = printers.json(shown, c, warnings)
+    var jw = deprecated_pairs(c)
+    for w in warnings: jw.push(w + "")
+    var js = printers.json(shown, c, jw)
     # (the last error a linter's setup logged: Report.Error)
     let lerrs = tail_b.config_errors(c)
     if lerrs.len > 0: js = js[0..js.len - 3] + ",\"Error\":" + printers.json_str(lerrs[lerrs.len - 1]) + "}}}}\n"
