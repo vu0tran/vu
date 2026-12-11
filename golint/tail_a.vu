@@ -11,16 +11,19 @@ import errorlint
 import exhaustive
 import rx
 import rxsyn
+import resyntax
 import vet
 import sc_g1
 import fparse
 from scan import K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ, T_LAND, T_LOR
 import resolve
 import deprecated
+import tail_b
+import doccmt
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["err113", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst"]
+  return ["err113", "errorlint", "exhaustive", "forbidigo", "funlen", "gocognit", "goconst", "godot"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -30,6 +33,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "gocognit"): gocognit(g, &l, p, c)
+  if cfg.is_enabled(c, "godot"): godot(g, &l, p, c)
   if cfg.is_enabled(c, "goconst"): goconst(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
@@ -619,8 +623,12 @@ fn forbidigo(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
     if ex_examples and is_test and fb_whole_example(g, pi, root): continue
     fb_file(&g, fs, &x, &l, p, fi, root, is_test and ex_examples)
 
-# the error golangci's runner stops with (a forbidigo pattern that doesn't compile), or ""
+# the error golangci's runner stops with (a forbidigo pattern or godot exclude that doesn't compile), or ""
 fn run_error(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "godot"):
+    for e in tail_core.sstrs(c, "godot", "exclude"):
+      let m = resyntax.check(e)
+      if m != "": return "godot: invalid regexp: " + m
   if not cfg.is_enabled(c, "forbidigo"): return ""
   let fl = tail_core.sset(c, "forbidigo", "forbid")
   if fl < 0 or c.d.kind[fl] != doc.K_SEQ: return ""
@@ -631,10 +639,10 @@ fn run_error(c: cfg.Cfg) -> Str:
       pat = doc.str_of(c.d, doc.get(c.d, it, "pattern"), "")
       pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
     else: pat = doc.str_of(c.d, it, "")
-    let e = rx.check(pat)
+    let e = resyntax.check(pat)
     if e != "": return "forbidigo: failed to create linter \"forbidigo\": unable to compile source code pattern `" + pat + "`: " + e
     if pk != "":
-      let e2 = rx.check(pk)
+      let e2 = resyntax.check(pk)
       if e2 != "": return "forbidigo: failed to create linter \"forbidigo\": unable to compile package pattern `" + pk + "`: " + e2
   return ""
 
@@ -941,3 +949,305 @@ fn cg_ops(t: ast.Ast, var x: Cog, n: Int, var ops: [Int]):
   let op = t.f[n]
   if op == T_LAND or op == T_LOR: ops.push(op)
   cg_ops(t, &x, t.b[n], &ops)
+
+# ---- godot (tetafro/godot v1.5.6)
+
+type GdC:
+  line0: Int      # its first line (0-based)
+  nl: Int         # how many lines
+  text: Str
+  start: Int      # offset of its first comment
+  sline: Int      # 1-based line and column of it
+  scol: Int
+  decl: Bool
+
+fn godot(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  var scope = tail_core.sstr(c, "godot", "scope", "")
+  if scope == "": scope = "declarations"
+  let period = tail_core.sbool(c, "godot", "period", true)
+  let capital = tail_core.sbool(c, "godot", "capital", false)
+  var excl: [rx.Rx] = []
+  for e in tail_core.sstrs(c, "godot", "exclude"): excl.push(rx.compile(e))
+  for fi in 0..p.roots.len:
+    let cm = p.comments[fi]
+    if cm.len == 0 or not p.paths[fi].endswith(".go"): continue
+    let src = p.srcs[fi]
+    var lines = src.split("\n")
+    var lstart: [Int] = []
+    var off = 0
+    for ln in lines:
+      lstart.push(off)
+      off += ln.len + 1
+    let groups = tail_b.cgroups(p, fi)
+    let decls = ast.items(t, t.c[p.roots[fi]])
+    let pname = tail_core.nm(t, t.a[p.roots[fi]])
+    # declaration comments
+    var dcs: [GdC] = []
+    for d in decls:
+      if t.k[d] != ast.N_GENDECL and t.k[d] != ast.N_FUNCDECL: continue
+      let gr = deprecated.doc_group(src, cm, t.pos[d])
+      if gr.len == 0: continue
+      dcs.push(gd_comment(p, fi, lstart, gr[0] / 3, (gr[1] - gr[0]) / 3 + 1, excl))
+    var cs: [GdC] = []
+    if scope == "declarations" or scope == "toplevel":
+      # comments inside parenthesized declarations, at column 2
+      for d in decls:
+        if t.k[d] != ast.N_GENDECL or t.s[d] != 1: continue
+        let lp = gd_lparen(src, t.pos[d])
+        let rp = t.end[d] - 1
+        var gi = 0
+        while gi < groups.len:
+          let cp = cm[groups[gi] * 3]
+          if cp >= lp and cp <= rp and gd_col(lstart, cp) == 2: cs.push(gd_comment(p, fi, lstart, groups[gi], groups[gi + 1], excl))
+          gi += 2
+    if scope == "declarations":
+      for d in dcs: cs.push(gd_copy(d))
+    elif scope == "toplevel" or scope == "all" or scope == "noinline":
+      var gi = 0
+      while gi < groups.len:
+        let cp = cm[groups[gi] * 3]
+        var take = true
+        let cc = gd_comment(p, fi, lstart, groups[gi], groups[gi + 1], excl)
+        if scope == "toplevel": take = gd_col(lstart, cp) == 1
+        elif scope == "noinline" and cc.nl == 1:
+          take = lines[cc.line0][0..cc.scol - 1].strip() == ""
+        if take: cs.push(cc)
+        gi += 2
+    for d in dcs:
+      for i in 0..cs.len:
+        if cs[i].start == d.start:
+          cs[i].decl = true
+          break
+    # the checks (each may change the file's lines, as godot's do)
+    var iss_line: [Int] = []
+    var iss_col: [Int] = []
+    var iss_off: [Int] = []
+    var iss_msg: [Str] = []
+    var iss_rep: [Str] = []
+    for cc in cs:
+      if period: gd_period(pname, cc, &lines, &iss_line, &iss_col, &iss_off, &iss_msg, &iss_rep)
+      if capital: gd_capital(pname, cc, &lines, &iss_line, &iss_col, &iss_off, &iss_msg, &iss_rep)
+    # sorted by line, then column
+    var keys: [Int] = []
+    for i in 0..iss_line.len: keys.push((iss_line[i] * 1048576 + iss_col[i]) * 1048576 + i)
+    keys.sort()
+    for k in keys:
+      let i = k % 1048576
+      let st = iss_off[i]
+      var en = src.len
+      let nlp = src.find("\n", st)
+      # (goanalysis.EndOfLinePos: the file's end on its last line, the final newline included)
+      if nlp >= 0 and nlp + 1 < src.len: en = nlp
+      tail_core.report_fix(&l, fi, st, "godot", iss_msg[i], pkg.text_fix(st, en, iss_rep[i], ""))
+
+fn gd_copy(c: GdC) -> GdC:
+  return GdC(c.line0, c.nl, c.text + "", c.start, c.sline, c.scol, c.decl)
+
+fn gd_col(lstart: [Int], off: Int) -> Int:
+  let ln = pkg.line_of(lstart, off)
+  return off - lstart[ln - 1] + 1
+
+# the ( after a declaration's keyword
+fn gd_lparen(src: Str, kw: Int) -> Int:
+  var i = kw
+  while i < src.len and src[i] != '(': i += 1
+  return i
+
+fn gd_comment(p: pkg.Pkg, fi: Int, lstart: [Int], k0: Int, n: Int, excl: [rx.Rx]) -> GdC:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  let st = cm[k0 * 3]
+  let en = cm[(k0 + n - 1) * 3 + 1]
+  let fl = pkg.line_of(lstart, st)
+  let ll = pkg.line_of(lstart, en)
+  return GdC(fl - 1, ll - fl + 1, gd_text(src, cm, k0, n, excl), st, fl, st - lstart[fl - 1] + 1, false)
+
+fn gd_text(src: Str, cm: [Int], k0: Int, n: Int, excl: [rx.Rx]) -> Str:
+  if gd_special_block(src[cm[k0 * 3]..cm[k0 * 3 + 1]]): return ""
+  var s = ""
+  for k in k0..k0 + n:
+    var text = src[cm[k * 3]..cm[k * 3 + 1]]
+    var block = false
+    if text.startswith("/*"):
+      block = true
+      text = text[2..]
+      if text.endswith("*/"): text = text[0..text.len - 2]
+    for line0 in text.split("\n"):
+      var line = line0
+      if gd_special_line(line):
+        s += "<godotSpecialReplacer>\n"
+        continue
+      if not block and line.startswith("//"): line = line[2..]
+      var hit = false
+      for r in excl:
+        if rx.matches(r, line):
+          hit = true
+          break
+      if hit:
+        s += "<godotSpecialReplacer>\n"
+        continue
+      s += line + "\n"
+  if s.len == 0: return ""
+  return s[0..s.len - 1]
+
+fn gd_special_block(c: Str) -> Bool:
+  if c.startswith("/*") and (c.find("#include") >= 0 or c.find("#define") >= 0): return true
+  return c.startswith("// Output:") or c.startswith("// Unordered output:")
+
+fn gd_special_line(c0: Str) -> Bool:
+  if c0.startswith("//export "): return true
+  var c = c0
+  if c.startswith("//"): c = c[2..]
+  if c.startswith("/*"): c = c[2..]
+  if c.startswith("  ") or c.startswith(" \t") or c.startswith("\t"): return true
+  c = doccmt.trim_space(c)
+  if gd_tag(c) or gd_hashtag(c) or gd_end_url(c) or c.startswith("+build"): return true
+  return false
+
+# ^\+?[a-z0-9-]+:
+fn gd_tag(c: Str) -> Bool:
+  var i = 0
+  if c.startswith("+"): i = 1
+  let st = i
+  while i < c.len and ((c[i] >= 'a' and c[i] <= 'z') or (c[i] >= '0' and c[i] <= '9') or c[i] == '-'): i += 1
+  return i > st and i < c.len and c[i] == ':'
+
+# ^#[a-z]+($|\s)
+fn gd_hashtag(c: Str) -> Bool:
+  if not c.startswith("#"): return false
+  var i = 1
+  while i < c.len and c[i] >= 'a' and c[i] <= 'z': i += 1
+  if i == 1: return false
+  if i == c.len: return true
+  let ch = c[i]
+  return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or int(ch) == 12 or int(ch) == 11
+
+# [a-z]+://[^\s]+$
+fn gd_end_url(c: Str) -> Bool:
+  var i = c.find("://")
+  while i >= 0:
+    if i > 0 and c[i - 1] >= 'a' and c[i - 1] <= 'z':
+      var j = i + 3
+      var ok = j < c.len
+      while j < c.len:
+        let ch = c[j]
+        if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or int(ch) == 12 or int(ch) == 11:
+          ok = false
+          break
+        j += 1
+      if ok: return true
+    let nx = c.find("://", i + 1)
+    i = nx
+  return false
+
+fn gd_rtrim(s: Str) -> Str:
+  var e = s.len
+  while e > 0:
+    var st = e - 1
+    while st > 0 and (int(s[st]) & 0xc0) == 0x80: st -= 1
+    var size = 0
+    let r = doccmt.rune_at(s, st, &size)
+    if not doccmt.is_space(r): break
+    e = st
+  return s[0..e]
+
+fn gd_period(pkgname: Str, c: GdC, var lines: [Str], var il: [Int], var ic: [Int], var io: [Int], var im: [Str], var ir: [Str]):
+  let tl = c.text.split("\n")
+  var letters = false
+  for r in c.text.codes():
+    if doccmt.is_letter(r):
+      letters = true
+      break
+  if not letters: return
+  var i = tl.len - 1
+  var line = ""
+  while i >= 0:
+    line = gd_rtrim(tl[i])
+    if line != "": break
+    i -= 1
+  if i < 0: return
+  for suf in [".", "?", "!", ".)", "?)", "!)", "。", "？", "！", "。）", "？）", "！）", "<godotSpecialReplacer>"]:
+    if line.endswith(suf): return
+  if i >= c.nl: gd_panic(pkgname, "index out of range [{i}] with length {c.nl}")
+  let orig = lines[c.line0 + i] + ""
+  let col = line.len + 1 + orig.find(tl[i])
+  var off = c.start - (c.scol - 1)
+  for k in 0..i: off += lines[c.line0 + k].len + 1
+  if orig.len < col - 1 or col < 1: return
+  let rep = orig[0..col - 1] + "." + orig[col - 1..]
+  lines[c.line0 + i] = rep + ""
+  il.push(i + c.sline)
+  ic.push(col)
+  io.push(off)
+  im.push("Comment should end in a period")
+  ir.push(rep)
+
+# godot's panics (its byte and rune columns past a line's end, when a comment's text and lines
+# don't line up) stop golangci's run; the stack trace in the first line isn't reproduced
+fn gd_panic(pkgname: Str, what: Str):
+  let e = "godot: package " + sc_g1.go_quote(pkgname) + " (isInitialPkg: true, needAnalyzeSource: true): runtime error: " + what
+  eprint("level=error msg=" + sc_g1.go_quote("[runner] Panic: " + e))
+  eprint("level=warning msg=" + sc_g1.go_quote("[runner] Can't run linter goanalysis_metalinter: goanalysis_metalinter: " + e))
+  eprint("level=error msg=" + sc_g1.go_quote("Running error: can't run linter goanalysis_metalinter\ngoanalysis_metalinter: " + e))
+  exit(3)
+
+fn gd_capital(pkgname: Str, c: GdC, var lines: [Str], var il: [Int], var ic: [Int], var io: [Int], var im: [Str], var ir: [Str]):
+  var text = c.text + ""
+  for ab in ["i.e.", "i. e.", "e.g.", "e. g.", "etc.", "I.e.", "I. e.", "E.g.", "E. g.", "Etc.", "I.E.", "I. E.", "E.G.", "E. G.", "ETC."]:
+    text = text.replace(ab, ab.replace(".", "_"))
+  var state = 3
+  if c.decl: state = 1
+  var pl: [Int] = []
+  var pc: [Int] = []
+  var line = 1
+  var col = 0
+  for r in text.codes():
+    col += 1
+    if r == 10:
+      line += 1
+      col = 0
+      if state == 2: state = 3
+      continue
+    if r == 46 or r == 33 or r == 63:
+      state = 2
+      continue
+    if r == 41 and state == 2: continue
+    if r == 32:
+      if state == 2: state = 3
+      continue
+    if state == 3 and gd_is_lower(r):
+      if line - 1 >= c.nl: gd_panic(pkgname, "index out of range [{line - 1}] with length {c.nl}")
+      let rs = lines[c.line0 + line - 1].codes()
+      if col - 1 > rs.len: gd_panic(pkgname, "slice bounds out of range [:{col - 1}] with capacity {rs.len}")
+      var b = 0
+      for k in 0..col - 1: b += chr(rs[k]).len
+      pl.push(line)
+      pc.push(b + 1)
+    state = 1
+  if pl.len == 0: return
+  let block = lines[c.line0].startswith("/*")
+  for q in 0..pl.len:
+    var pcol = pc[q]
+    if (block and pl[q] == 1) or not block: pcol += 2
+    var off = c.start - (c.scol - 1)
+    for k in 0..pl[q] - 1: off += lines[c.line0 + k].len + 1
+    let column = pcol + c.scol - 1
+    let orig = lines[c.line0 + pl[q] - 1] + ""
+    if column - 1 > orig.len: gd_panic(pkgname, "slice bounds out of range [:{column - 1}] with length {orig.len}")
+    let rcol = orig[0..column - 1].codes().len
+    let ors = orig.codes()
+    if rcol >= ors.len: gd_panic(pkgname, "index out of range [{rcol}] with length {ors.len}")
+    let rep = chr(ors[rcol]).upper()
+    if orig.len < column - 1 + rep.len: continue
+    let nw = orig[0..column - 1] + rep + orig[column - 1 + rep.len..]
+    lines[c.line0 + pl[q] - 1] = nw + ""
+    il.push(pl[q] + c.sline - 1)
+    ic.push(column)
+    io.push(off)
+    im.push("Sentence should start with a capital letter")
+    ir.push(nw)
+
+fn gd_is_lower(r: Int) -> Bool:
+  if r < 128: return r >= 97 and r <= 122
+  return chr(r).is_lower()
