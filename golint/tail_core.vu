@@ -101,7 +101,7 @@ fn node_text_flat(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int, 
   printer.flush(&p, s.fts[fi], printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
   var out = ""
   swap(&out, &p.out)
-  return printer.trim_text(printer.tabwriter_mode(out, true))
+  return printer.trim_text(printer.tabwriter_fprint(out))
 
 fn node_text(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int) -> Str:
   if not (fi in s.fts):
@@ -129,4 +129,4 @@ fn node_text(var s: Src, src: Str, fi: Int, kind: Int, off: Int, end: Int) -> St
   printer.flush(&p, s.fts[fi], printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
   var out = ""
   swap(&out, &p.out)
-  return printer.trim_text(printer.tabwriter_mode(out, true))
+  return printer.trim_text(printer.tabwriter_fprint(out))

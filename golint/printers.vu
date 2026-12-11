@@ -140,7 +140,7 @@ fn text(issues: [proc.Iss], c: cfg.Cfg, colors: Bool) -> Str:
     var p = color(on, "1", "{is.path}:{is.line}")
     if is.col != 0: p += ":{is.col}"
     out += p + ": " + t + "\n"
-    if not c.text_lines: continue
+    if not c.text_lines or is.lto < 0: continue
     out += is.src + "\n"
     if is.col == 0 or is.lto > is.line: continue
     var pre = ""
@@ -154,12 +154,14 @@ fn text(issues: [proc.Iss], c: cfg.Cfg, colors: Bool) -> Str:
 
 # an issue's SourceLines (several for a line range) and its LineRange when it has one
 fn src_lines_json(is: proc.Iss) -> Str:
+  if is.lto < 0: return "null"
   var parts: [Str] = []
   for l in is.src.split("\n"): parts.push(json_str(l))
-  return ",".join(parts)
+  return "[" + ",".join(parts) + "]"
 
 fn line_range_json(is: proc.Iss) -> Str:
   if is.lto == 0: return ""
+  if is.lto < 0: return ",\"LineRange\":{{\"From\":{is.line},\"To\":0}}"
   return ",\"LineRange\":{{\"From\":{is.line},\"To\":{is.lto}}}"
 
 fn tab(issues: [proc.Iss], c: cfg.Cfg, colors: Bool) -> Str:
@@ -194,7 +196,7 @@ fn json(issues: [proc.Iss], c: cfg.Cfg, warnings: [Str]) -> Str:
     if is.expect.len > 0:
       expect = "true"
       if is.expect != "-": exl = is.expect
-    parts.push("{{\"FromLinter\":" + json_str(is.linter) + ",\"Text\":" + json_str(is.msg) + ",\"Severity\":" + json_str(is.sev) + ",\"SourceLines\":[" + src_lines_json(is) + "],\"Pos\":{{\"Filename\":" + json_str(is.path) + ",\"Offset\":{is.off},\"Line\":{is.line},\"Column\":{is.col}}}" + line_range_json(is) + is.fix + ",\"ExpectNoLint\":" + expect + ",\"ExpectedNoLintLinter\":" + json_str(exl) + "}}")
+    parts.push("{{\"FromLinter\":" + json_str(is.linter) + ",\"Text\":" + json_str(is.msg) + ",\"Severity\":" + json_str(is.sev) + ",\"SourceLines\":" + src_lines_json(is) + ",\"Pos\":{{\"Filename\":" + json_str(is.path) + ",\"Offset\":{is.off},\"Line\":{is.line},\"Column\":{is.col}}}" + line_range_json(is) + is.fix + ",\"ExpectNoLint\":" + expect + ",\"ExpectedNoLintLinter\":" + json_str(exl) + "}}")
   var rep: [Str] = []
   if warnings.len > 0:
     var ws: [Str] = []
@@ -209,6 +211,7 @@ fn json(issues: [proc.Iss], c: cfg.Cfg, warnings: [Str]) -> Str:
     if cfg.is_enabled(c, n) or n == "typecheck": ls.push("{{\"Name\":" + json_str(n) + ",\"Enabled\":true}}")
     else: ls.push("{{\"Name\":" + json_str(n) + "}}")
   rep.push("\"Linters\":[" + ",".join(ls) + "]")
+  if c.rv_err != "": rep.push("\"Error\":" + json_str("setup revive: " + c.rv_err))
   return "{{\"Issues\":[" + ",".join(parts) + "],\"Report\":{{" + ",".join(rep) + "}}}}\n"
 
 fn checkstyle(issues: [proc.Iss]) -> Str:

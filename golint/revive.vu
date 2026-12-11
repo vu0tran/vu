@@ -17,10 +17,27 @@ import revive_core
 import revive_a
 import revive_b
 import revive_c
+import revive_d
+import revive_e
+import revive_f
+import revive_g
+import rx
+import resyntax
 from revive_core import Fail, Ctx
 
 fn default_rules() -> [Str]:
   return ["var-declaration", "package-comments", "dot-imports", "blank-imports", "exported", "var-naming", "indent-error-flow", "range", "errorf", "error-naming", "error-strings", "receiver-naming", "increment-decrement", "error-return", "unexported-return", "time-naming", "context-keys-type", "context-as-argument", "empty-block", "superfluous-else", "unused-parameter", "unreachable-code", "redefines-builtin-id"]
+
+# revive's allRules, in its order (config.go): the defaults, then the others
+fn all_rules() -> [Str]:
+  var out = default_rules()
+  for r in ["argument-limit", "cyclomatic", "file-header", "confusing-naming", "get-return", "modifies-parameter", "confusing-results", "deep-exit", "add-constant", "flag-parameter", "unnecessary-stmt", "struct-tag", "modifies-value-receiver", "constant-logical-expr", "bool-literal-in-expr", "imports-blocklist", "function-result-limit", "max-public-structs", "range-val-in-closure", "range-val-address", "waitgroup-by-value", "atomic", "empty-lines", "line-length-limit", "call-to-gc", "duplicated-imports", "import-shadowing", "bare-return", "unused-receiver", "unhandled-error", "cognitive-complexity", "string-of-int", "string-format", "early-return", "unconditional-recursion", "identical-branches", "defer", "unexported-naming", "function-length", "nested-structs", "useless-break", "unchecked-type-assertion", "time-equal", "time-date", "banned-characters", "optimize-operands-order", "use-any", "datarace", "comment-spacings", "if-return", "redundant-import-alias", "import-alias-naming", "enforce-map-style", "enforce-repeated-arg-type-style", "enforce-slice-style", "max-control-nesting", "comments-density", "file-length-limit", "filename-format", "redundant-build-tag", "use-errors-new", "redundant-test-main-exit", "unnecessary-format", "use-fmt-print", "enforce-switch-style", "identical-switch-conditions", "identical-ifelseif-conditions", "identical-ifelseif-branches", "identical-switch-branches", "useless-fallthrough", "package-directory-mismatch", "use-waitgroup-go", "unsecure-url-scheme", "inefficient-map-lookup", "forbidden-call-in-wg-go", "unnecessary-if", "epoch-naming", "use-slices-sort", "use-slices-concat", "package-naming", "multiline-if-init", "marshal-receiver"]: out.push(r)
+  return out
+
+# config.actualRuleName
+fn actual_name(n: Str) -> Str:
+  if n == "imports-blacklist": return "imports-blocklist"
+  return n + ""
 
 # The rules that run: name -> its arguments node (-1 none); confidence in thousandths
 type Conf:
@@ -47,7 +64,7 @@ fn conf_of(c: cfg.Cfg) -> Conf:
   var listed: {Str: Bool} = {}
   if rl >= 0 and d.kind[rl] == doc.K_SEQ:
     for e in d.kids[rl]:
-      let nm = doc.str_of(d, doc.get(d, e, "name"), "")
+      let nm = actual_name(doc.str_of(d, doc.get(d, e, "name"), ""))
       if nm == "": continue
       listed[nm] = true
       if doc.bool_of(d, doc.get(d, e, "disabled"), false):
@@ -58,11 +75,159 @@ fn conf_of(c: cfg.Cfg) -> Conf:
   let all = doc.bool_of(d, doc.get(d, s, "enable-all-rules"), false)
   let dflt = doc.bool_of(d, doc.get(d, s, "enable-default-rules"), false)
   if all or dflt:
-    for r in default_rules():
+    for r in (all_rules() if all else default_rules()):
       if not (r in listed):
         out.rules[r] = -1
         out.order.push(r)
   return out
+
+# The error golangci-lint's setup of revive stops at ("" for none): a rule name revive doesn't know,
+# or arguments a rule's Configure rejects (config.GetLintingRules; it goes over the rules in Go map
+# order, so of several bad ones which is reported varies: here, the first listed).
+fn setup_error(c: cfg.Cfg) -> Str:
+  let d = c.d
+  let s = cfg.lsettings(c, "revive")
+  if s < 0 or d.kind[s] != doc.K_MAP: return ""
+  let rl = doc.get(d, s, "rules")
+  if rl < 0 or d.kind[rl] != doc.K_SEQ: return ""
+  let known = all_rules()
+  # (the listed rules, last entry for a name winning as in a map)
+  var names: [Str] = []
+  var ent: {Str: Int} = {}
+  for e in d.kids[rl]:
+    let nm = doc.str_of(d, doc.get(d, e, "name"), "")
+    if nm == "": continue
+    if not (nm in ent): names.push(nm + "")
+    ent[nm + ""] = e
+  # (golangci-lint writes the settings as TOML first: a nil list element anywhere in the arguments
+  # can't be written)
+  for e in d.kids[rl]:
+    if nil_in_list(d, doc.get(d, e, "arguments"), false): return "failed to encode configuration: toml: cannot encode array with nil element"
+  # (RuleConfig.Initialize: the exclude filters, when golangci-lint reads the config)
+  for nm in names:
+    for raw in doc.strs_of(d, doc.get(d, ent[nm], "exclude")):
+      match parse_filter(raw):
+        ok(f): let _ = f
+        err(e): return "error in config of rule " + quote(nm) + ": " + e
+  for nm in names:
+    if not (actual_name(nm) in known): return "cannot find rule: " + nm
+  for nm in names:
+    let e = ent[nm]
+    if doc.bool_of(d, doc.get(d, e, "disabled"), false): continue
+    let err = configure(d, actual_name(nm), doc.get(d, e, "arguments"))
+    if err != "": return "cannot configure rule: \"" + nm + "\": " + err
+  return ""
+
+fn nil_in_list(d: doc.Doc, n: Int, in_list: Bool) -> Bool:
+  if n < 0: return false
+  if revive_core.atype(d, n) == "null": return in_list
+  if d.kind[n] == doc.K_SEQ:
+    for k in d.kids[n]:
+      if nil_in_list(d, k, true): return true
+  elif d.kind[n] == doc.K_MAP:
+    for k in d.kids[n]:
+      if nil_in_list(d, k, false): return true
+  return false
+
+fn quote(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+# ---- a rule's exclude filters (lint.FileFilter), matched against the file's absolute path
+
+type Filter:
+  all: Bool
+  none: Bool
+  r: rx.Rx
+
+fn parse_filter(raw0: Str) -> Filter throws:
+  let raw = raw0.strip()
+  if raw == "": return Filter(false, true, rx.compile(""))
+  if raw == "*" or raw == "~": return Filter(true, false, rx.compile(""))
+  var src = raw + ""
+  if src == "TEST": src = "~_test\\.go"
+  if src.startswith("~"):
+    let pat = src[1..src.len]
+    let e = resyntax.check(pat)
+    if e != "": fail "invalid file filter [" + raw + "], regexp compile error: [" + e + "]"
+    return Filter(false, false, rx.compile(pat))
+  if src.find("*") >= 0:
+    # (fileFilterInvalidGlobRegexp: [^/]\*\*[^/])
+    for i in 1..src.len - 2:
+      if src[i] == '*' and src[i + 1] == '*' and src[i - 1] != '/' and src[i + 2] != '/': fail "invalid file filter [" + raw + "], invalid glob pattern"
+    var out = "^"
+    var was_star = false
+    var just_dir = false
+    for ch in src.codes():
+      if ch == 42:
+        if was_star:
+          out += "[\\s\\S]*"
+          was_star = false
+          just_dir = true
+          continue
+        was_star = true
+        continue
+      if was_star:
+        out += "[^/]*"
+        was_star = false
+      if ".+{{}}()[]^$".find(chr(ch)) >= 0: out += "\\"
+      out += chr(ch)
+      if ch == 47 and just_dir: out += "?"
+      just_dir = false
+    if was_star: out += "[^/]*"
+    out += "$"
+    let e = resyntax.check(out)
+    if e != "": fail "invalid file filter [" + raw + "], regexp compile error after glob expand: [" + e + "]"
+    return Filter(false, false, rx.compile(out))
+  let full = "^" + src.replace("\\", "/").replace(".", "\\.") + "$"
+  let e = resyntax.check(full)
+  if e != "": fail "invalid file filter [" + raw + "], regexp compile full path: [" + e + "]"
+  return Filter(false, false, rx.compile(full))
+
+fn filter_match(f: Filter, name: Str) -> Bool:
+  if f.all: return true
+  if f.none: return false
+  return rx.matches(f.r, name.replace("\\", "/"))
+
+# Each listed rule's exclude filters
+fn excludes(c: cfg.Cfg) -> {Str: [Filter]}:
+  var out: {Str: [Filter]} = {}
+  let d = c.d
+  let s = cfg.lsettings(c, "revive")
+  let rl = doc.get(d, s, "rules")
+  if rl < 0 or d.kind[rl] != doc.K_SEQ: return out
+  for e in d.kids[rl]:
+    let nm = actual_name(doc.str_of(d, doc.get(d, e, "name"), ""))
+    if nm == "": continue
+    var fl: [Filter] = []
+    for raw in doc.strs_of(d, doc.get(d, e, "exclude")):
+      fl.push(parse_filter(raw) else continue)
+    out[nm] = fl
+  return out
+
+# ---- directives: specify-disable-reason, specify-disable-rule (name -> its severity)
+
+fn directives(c: cfg.Cfg) -> {Str: Str}:
+  var out: {Str: Str} = {}
+  let d = c.d
+  let s = cfg.lsettings(c, "revive")
+  let dl = doc.get(d, s, "directives")
+  if dl < 0 or d.kind[dl] != doc.K_SEQ: return out
+  let gsev = doc.lower(doc.str_of(d, doc.get(d, s, "severity"), ""))
+  for e in d.kids[dl]:
+    let nm = doc.str_of(d, doc.get(d, e, "name"), "")
+    if nm == "": continue
+    var sev = doc.lower(doc.str_of(d, doc.get(d, e, "severity"), ""))
+    if sev == "": sev = gsev + ""
+    out[nm + ""] = "error" if sev == "error" else "warning"
+  return out
+
+# A rule's Configure: the error its arguments give ("" for none)
+fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
+  if name in revive_d.names(): return revive_d.configure(d, name, an)
+  if name in revive_e.names(): return revive_e.configure(d, name, an)
+  if name in revive_f.names(): return revive_f.configure(d, name, an)
+  if name in revive_g.names(): return revive_g.configure(d, name, an)
+  return ""
 
 # ---- //revive:disable directives
 
@@ -70,6 +235,7 @@ type Dir:
   enable: Bool
   modifier: Str     # "", "line" or "next-line"
   rules: [Str]
+  reason: Bool = false  # a reason after the rules
 
 fn is_space(c: Byte) -> Bool:
   return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 12
@@ -115,7 +281,7 @@ fn parse_dir(t: Str) -> Dir?:
     if not ok:
       # (?: (.+))?: a space then at least one char; the [\s]* before it gave back that space
       if m > k and rest[m - 1] == ' ': ok = true
-    if ok: return Dir(en, md, rules)
+    if ok: return Dir(en, md, rules, m < rest.len)
   return nil
 
 type Iv:
@@ -123,7 +289,7 @@ type Iv:
   from: Int
   to: Int
 
-fn intervals(p: pkg.Pkg, fi: Int, active: [Str]) -> [Iv]:
+fn intervals(p: pkg.Pkg, fi: Int, active: [Str], dirs: {Str: Str}, var dfails: [Fail]) -> [Iv]:
   let src = p.srcs[fi]
   let cm = p.comments[fi]
   let lines = p.lines[fi]
@@ -142,6 +308,13 @@ fn intervals(p: pkg.Pkg, fi: Int, active: [Str]) -> [Iv]:
       let t = src[cm[k]..cm[k + 1]]
       k += 3
       let d = parse_dir(t) else continue
+      # (specify-disable-reason, specify-disable-rule: a disable without one is reported and ignored)
+      if not d.enable and "specify-disable-reason" in dirs and not d.reason:
+        dfails.push(Fail("specify-disable-reason", "reason of lint disabling not found", 1.0, cm[k - 3], cm[k - 2]))
+        continue
+      if not d.enable and "specify-disable-rule" in dirs and d.rules.len == 0:
+        dfails.push(Fail("specify-disable-rule", "rule name for lint disabling not found", 1.0, cm[k - 3], cm[k - 2]))
+        continue
       var rs: [Str] = []
       for r0 in d.rules: rs.push(r0 + "")
       if rs.len == 0:
@@ -202,31 +375,59 @@ fn implemented_rules() -> [Str]:
   for n in revive_a.names(): out.push(n + "")
   for n in revive_b.names(): out.push(n + "")
   for n in revive_c.names(): out.push(n + "")
+  for n in revive_d.names(): out.push(n + "")
+  for n in revive_e.names(): out.push(n + "")
+  for n in revive_f.names(): out.push(n + "")
+  for n in revive_g.names(): out.push(n + "")
   return out
 
 fn apply(var g: tc.Prog, fs: Fs, var x: Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
   if name in revive_a.names(): revive_a.apply(&g, fs, &x, p, name, c)
   elif name in revive_b.names(): revive_b.apply(&g, fs, &x, p, name, c)
   elif name in revive_c.names(): revive_c.apply(&g, fs, &x, p, name, c)
+  elif name in revive_d.names(): revive_d.apply(&g, fs, &x, p, name, c)
+  elif name in revive_e.names(): revive_e.apply(&g, fs, &x, p, name, c)
+  elif name in revive_f.names(): revive_f.apply(&g, fs, &x, p, name, c)
+  elif name in revive_g.names(): revive_g.apply(&g, fs, &x, p, name, c)
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg.Issue]):
+  if c.rv_err != "": return
   let rc = conf_of(c)
   var active: [Str] = []
   for nm in rc.order:
     if nm in rc.rules and implemented(nm): active.push(nm + "")
   if active.len == 0: return
+  if g.pk[pi].rgen.len != p.hgen.len:
+    var rg: [Bool] = []
+    for h in p.hgen: rg.push(h)
+    g.pk[pi].rgen = rg
+  let excl = excludes(c)
+  let dirs = directives(c)
   for fi in 0..p.srcs.len:
     if p.hgen[fi]: continue
-    var x = Ctx(pi, fi, {}, [])
+    var x = Ctx(pi, fi, {}, [], p.srcs[fi])
     for nm in active: x.args[nm + ""] = rc.rules[nm]
-    for nm in active: apply(&g, fs, &x, p, nm, c)
-    if x.out.len == 0: continue
-    let ivs = intervals(p, fi, active)
+    # (a rule's exclude filters match the file's absolute path, as golangci-lint names it)
+    var apath = ""
+    if excl.len > 0: apath = cfg.abs_path(c.cwd, p.paths[fi])
+    for nm in active:
+      var skip = false
+      if nm in excl:
+        for f in excl[nm]:
+          if filter_match(f, apath):
+            skip = true
+            break
+      if not skip: apply(&g, fs, &x, p, nm, c)
+    if x.out.len == 0 and dirs.len == 0: continue
+    var dfails: [Fail] = []
+    let ivs = intervals(p, fi, active, dirs, &dfails)
     let lines = p.lines[fi]
+    for f in dfails:
+      issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, f.endp, dirs[f.rule], false, "", 0, false))
     for f in x.out:
       if f.conf < rc.confidence: continue
       let sl = pkg.line_of(lines, f.pos)
-      let el = pkg.line_of(lines, f.endp)
+      let el = 0 if f.endp < 0 else pkg.line_of(lines, f.endp)
       var keep = true
       for iv in ivs:
         if iv.rule == f.rule and ((sl >= iv.from and sl <= iv.to) or (el >= iv.from and el <= iv.to)):
@@ -235,4 +436,5 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg
       # (golangci-lint's LineRange: start to end line; exported's only its start line)
       var re = f.endp
       if f.rule == "exported": re = f.pos
-      if keep: issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, re, rule_sev(c, f.rule), f.zoff))
+      if f.col0 and f.endp < 0: re = -2
+      if keep: issues.push(pkg.Issue(fi, f.pos, "revive", f.rule + ": " + f.msg, issues.len, re, rule_sev(c, f.rule), f.zoff, "", 0, f.col0))

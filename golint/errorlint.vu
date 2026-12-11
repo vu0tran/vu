@@ -405,7 +405,7 @@ fn print_fresh(b: Tx, old: Str) -> Str:
   printer.flush(&pr, ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
   var out = ""
   swap(&out, &pr.out)
-  return printer.trim_text(printer.tabwriter_mode(out, true))
+  return printer.trim_text(printer.tabwriter_fprint(out))
 
 # ---- type assertions and type switches
 

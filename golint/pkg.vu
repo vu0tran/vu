@@ -36,6 +36,7 @@ type Issue:
   zoff: Bool = false  # its position has a line and column but no offset (JSON's Offset 0)
   fix: Str = ""   # JSON of its SuggestedFixes, "" for none
   nocol: Int = 0  # 1: it has a line but no column (dupl's); 2: and that line is 0 (source line 1's text, endp's line ending its range)
+  col0: Bool = false  # its position has a line only (column 0: revive's line-length-limit and others)
 
 fn text_fix(start: Int, end: Int, replacement: Str, label: Str) -> Str:
   var text = "\"" + b64encode(replacement) + "\""

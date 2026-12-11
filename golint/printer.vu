@@ -2183,7 +2183,8 @@ type TW:
   lstart: [Int]     # each line's first cell
   widths: [Int]
   out: Str
-  fp: Bool = false  # (printer.Fprint's default Config: minwidth 8, tabs as padding, no TabIndent)
+  minw: Int = 0      # (tabwriter_fprint: printer.Fprint's own tabwriter: minwidth 8, padchar '\t', no TabIndent)
+  tabpad: Bool = false
 
 fn tw_ncells(w: TW, i: Int) -> Int:
   if i + 1 < w.lstart.len: return w.lstart[i + 1] - w.lstart[i]
@@ -2200,7 +2201,7 @@ fn tw_terminate(var w: TW, size: Int, htab: Bool) -> Int:
   return w.cells.len / 4 - w.lstart[w.lstart.len - 1]
 
 fn tw_padding(var w: TW, textw: Int, cellw0: Int, use_tabs: Bool):
-  if use_tabs or w.fp:
+  if use_tabs or w.tabpad:
     let cellw = (cellw0 + 7) / 8 * 8
     let n = cellw - textw
     for _ in 0..(n + 7) / 8: w.out += "\t"
@@ -2210,7 +2211,7 @@ fn tw_padding(var w: TW, textw: Int, cellw0: Int, use_tabs: Bool):
 # (csize: the size of the line's unterminated last cell, written after the last line)
 fn tw_write_lines(var w: TW, line0: Int, line1: Int, csize: Int):
   for i in line0..line1:
-    var use_tabs = not w.fp
+    var use_tabs = not w.tabpad
     let nc = tw_ncells(w, i)
     let base = 4 * w.lstart[i]
     for j in 0..nc:
@@ -2237,8 +2238,7 @@ fn tw_format(var w: TW, line0_: Int, line1: Int, csize: Int):
       continue
     tw_write_lines(&w, line0, this, csize)
     line0 = this
-    var width = 0
-    if w.fp: width = 8
+    var width = w.minw
     var discardable = true
     while this < line1:
       if column >= tw_ncells(w, this) - 1: break
@@ -2271,12 +2271,16 @@ fn tw_flush(var w: TW, end: Int):
   w.cwidth = 0
 
 fn tabwriter(own s: Str) -> Str:
-  return tabwriter_mode(s, false)
+  return tabwriter_mode(s, 0, false)
 
-# fp: as printer.Fprint's default Config sets it up
-fn tabwriter_mode(own s: Str, fp: Bool) -> Str:
+# go/printer.Fprint's tabwriter (Config{{Tabwidth: 8}}: minwidth 8, padding 1, padchar '\t',
+# DiscardEmptyColumns): alignment padded with tabs
+fn tabwriter_fprint(own s: Str) -> Str:
+  return tabwriter_mode(s, 8, true)
+
+fn tabwriter_mode(own s: Str, minw: Int, tabpad: Bool) -> Str:
   let ln = s.len
-  var w = TW(s, 0, 0, false, [], [0], [], "", fp)
+  var w = TW(s, 0, 0, false, [], [0], [], "", minw, tabpad)
   w.out.reserve(ln + ln / 4)
   var i = 0
   while i < ln:
