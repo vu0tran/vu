@@ -15,6 +15,7 @@ import resolve
 import rx
 import resyntax
 import load
+import sc_g1
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
@@ -394,16 +395,9 @@ fn scan_lines(src: Str) -> [[Int]]:
   return out
 
 # go's %q of a string (printable ASCII as is)
+# strconv.Quote
 fn go_quote(s: Str) -> Str:
-  var out = "\""
-  for c in bytes(s):
-    if c == '"': out += "\\\""
-    elif c == '\\': out += "\\\\"
-    elif c == '\n': out += "\\n"
-    elif c == '\t': out += "\\t"
-    elif c == '\r': out += "\\r"
-    else: out += chr(int(c))
-  return out + "\""
+  return sc_g1.go_quote(s)
 
 type LlOpts:
   mx: Int
