@@ -1,0 +1,17 @@
+# Long-tail linters, group c (golangci-lint 2.14.0's pinned versions). names() lists what's ported
+# (cfg.tail_c() has the same list); run calls each enabled one.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import tail_core
+from tail_core import L
+
+fn names() -> [Str]:
+  return []
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
+  var l = L(pi, [])
+  tail_core.flush(&l, &issues)

@@ -1,0 +1,90 @@
+# Long-tail linters, group a (golangci-lint 2.14.0's pinned versions). names() lists what's ported
+# (cfg.tail_a() has the same list); run calls each enabled one.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import tail_core
+from tail_core import L
+
+fn names() -> [Str]:
+  return ["funlen"]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
+  var l = L(pi, [])
+  if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
+  tail_core.flush(&l, &issues)
+
+# ---- funlen (ultraware/funlen v0.2.0)
+
+fn funlen(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  var lines_lim = tail_core.sint(c, "funlen", "lines", 0)
+  var stmt_lim = tail_core.sint(c, "funlen", "statements", 0)
+  let ign = tail_core.sbool(c, "funlen", "ignore-comments", true)
+  if lines_lim == 0: lines_lim = 60
+  if stmt_lim == 0: stmt_lim = 40
+  for fi in 0..p.roots.len:
+    let groups = file_groups(p, fi)
+    for d in ast.items(t, t.c[p.roots[fi]]):
+      if t.k[d] != ast.N_FUNCDECL or t.d[d] <= 0: continue
+      let name = t.b[d]
+      if stmt_lim > 0:
+        let n = fl_stmts(t, t.a[t.d[d]])
+        if n > stmt_lim:
+          tail_core.report(g, &l, d, t.pos[name], "funlen", "Function '" + tail_core.nm(t, name) + "' has too many statements ({n} > {stmt_lim})")
+          continue
+      if lines_lim > 0:
+        let sl = tail_core.line(p, fi, t.pos[d])
+        let el = tail_core.line(p, fi, t.end[d])
+        var n = el - sl - 1
+        if ign:
+          var i = 0
+          while i < groups.len:
+            if tail_core.line(p, fi, groups[i]) > sl and tail_core.line(p, fi, groups[i + 1]) < el: n -= groups[i + 2]
+            i += 3
+        if n > lines_lim: tail_core.report(g, &l, d, t.pos[name], "funlen", "Function '" + tail_core.nm(t, name) + "' is too long ({n} > {lines_lim})")
+
+# go/parser's comment groups of file fi: start, end, number of comments
+fn file_groups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  while i < cm.len:
+    let gs = i
+    var n = 1
+    if cm[i + 2] > 0 and pkg.line_of(lines, cm[i + 2]) == pkg.line_of(lines, cm[i]): n = 0
+    var endl = pkg.line_of(lines, cm[i + 1])
+    var j = i + 3
+    while j < cm.len and cm[j + 2] == cm[gs + 2] and pkg.line_of(lines, cm[j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[j + 1])
+      j += 3
+    out.push(cm[gs])
+    out.push(cm[j - 2])
+    out.push((j - gs) / 3)
+    i = j
+  return out
+
+fn fl_stmts(t: ast.Ast, lst: Int) -> Int:
+  var total = 0
+  for v in ast.items(t, lst):
+    total += 1
+    let k = t.k[v]
+    if k == ast.N_BLOCK: total += fl_stmts(t, t.a[v]) - 1
+    elif k == ast.N_FOR or k == ast.N_RANGE: total += fl_stmts(t, t.a[t.d[v]])
+    elif k == ast.N_IF: total += fl_stmts(t, t.a[t.c[v]])
+    elif k == ast.N_SWITCH or k == ast.N_TYPESWITCH: total += fl_stmts(t, t.c[v])
+    elif k == ast.N_SELECT: total += fl_stmts(t, t.a[v])
+    elif k == ast.N_CASE: total += fl_stmts(t, t.b[v])
+    elif k == ast.N_ASSIGN: total += fl_lit(t, ast.item(t, t.b[v], 0))
+    elif k == ast.N_GO or k == ast.N_DEFER:
+      let call = t.a[v]
+      if call > 0 and t.k[call] == ast.N_CALL: total += fl_lit(t, t.a[call])
+  return total
+
+fn fl_lit(t: ast.Ast, x: Int) -> Int:
+  if x > 0 and t.k[x] == ast.N_FUNCLIT: return fl_stmts(t, t.a[t.b[x]])
+  return 0

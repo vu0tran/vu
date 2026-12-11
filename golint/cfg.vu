@@ -101,6 +101,33 @@ fn standard() -> [Str]:
 
 # What vgolint implements.
 fn implemented() -> [Str]:
+  var out = base_implemented()
+  for n in tail_a(): out.push(n + "")
+  for n in tail_b(): out.push(n + "")
+  for n in tail_c(): out.push(n + "")
+  return out
+
+# The long-tail linters, as tail_a.names(), tail_b.names(), tail_c.names() list them
+fn tail_a() -> [Str]:
+  return ["funlen"]
+
+
+fn tail_b() -> [Str]:
+  return []
+
+
+fn tail_c() -> [Str]:
+  return []
+
+
+fn tail_names() -> [Str]:
+  var out: [Str] = []
+  for n in tail_a(): out.push(n + "")
+  for n in tail_b(): out.push(n + "")
+  for n in tail_c(): out.push(n + "")
+  return out
+
+fn base_implemented() -> [Str]:
   return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace"]
 
 # ---- paths

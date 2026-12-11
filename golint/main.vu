@@ -548,7 +548,21 @@ fn errcheck_before(p: pkg.Pkg, a: pkg.Issue, b: pkg.Issue) -> Bool:
 fn any_lints(c: cfg.Cfg) -> Bool:
   for n in ["asciicheck", "copyloopvar", "depguard", "dogsled", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "unconvert", "whitespace"]:
     if cfg.is_enabled(c, n): return true
+  for n in cfg.tail_names():
+    if cfg.is_enabled(c, n): return true
   return false
+
+# golangci-lint's printDeprecatedLinterMessages (its map's order: by name here)
+fn deprecated_warnings(c: cfg.Cfg):
+  if cfg.is_enabled(c, "exhaustruct"):
+    eprint("level=warning msg=\"The linter 'exhaustruct' is deprecated (since v2.13.0) due to: new major version. Replaced by exhaustruct_v5.\"")
+  if cfg.is_enabled(c, "gomodguard"):
+    eprint("level=warning msg=\"The linter 'gomodguard' is deprecated (since v2.12.0) due to: new major version. Replaced by gomodguard_v2.\"")
+    eprint("level=warning msg=\"Suggested new configuration:\\n" + gomodguard_suggestion(c) + "\"")
+
+# gomodguard.Migration's settings for gomodguard_v2, as golangci-lint prints them (YAML, \n escaped)
+fn gomodguard_suggestion(c: cfg.Cfg) -> Str:
+  return "linters:\\n  enable:\\n    - gomodguard_v2\\n"
 
 fn drop_linter(issues: [pkg.Issue], name: Str) -> [pkg.Issue]:
   var out: [pkg.Issue] = []
@@ -1580,6 +1594,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let fix = doc.bool_of(c.d, doc.at(c.d, c.d.root, "issues.fix"), false)
   if (fix or strict) and os.env("VGOLINT_GOLANGCI_LINT") != "":
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
+  deprecated_warnings(c)
   var skipped: [Str] = []
   for n in c.enabled:
     if not (n in cfg.implemented()): skipped.push(n + "")

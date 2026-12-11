@@ -12,6 +12,9 @@ import re
 import misspell_data
 import depguard
 import printers
+import tail_a
+import tail_b
+import tail_c
 from scan import T_DEFINE, T_LAND, T_LOR, K_CONST, K_VAR, T_SHL, T_SHR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_ADD, T_SUB, T_MUL, T_QUO, T_REM, T_AND, T_OR, T_XOR, T_ANDNOT, T_NOT
 
 type L:
@@ -895,3 +898,10 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var d: Dict, nod
   if cfg.is_enabled(c, "unconvert"): unconvert(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "whitespace"): whitespace(g, &l, p, c, roots)
   for is in l.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
+  var any_tail = false
+  for n in cfg.tail_names():
+    if cfg.is_enabled(c, n): any_tail = true
+  if not any_tail: return
+  tail_a.run(&g, fs, pi, p, c, nodes, &issues)
+  tail_b.run(&g, fs, pi, p, c, nodes, &issues)
+  tail_c.run(&g, fs, pi, p, c, nodes, &issues)
