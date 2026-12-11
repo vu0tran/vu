@@ -333,3 +333,23 @@ fn module_go_minor(fs: Fs, dir: Str) -> Int:
     if k <= 0: break
     d = d[0..k]
   return -1
+
+# The module path of the go.mod above dir (an absolute directory), "" when there is none.
+fn module_path(fs: Fs, dir: Str) -> Str:
+  var d = dir + ""
+  while d.len > 0:
+    let text = fs.read(d + "/go.mod") else ""
+    if text.len > 0:
+      for raw in text.split("\n"):
+        let line = raw.strip()
+        if line.startswith("module ") or line.startswith("module\t"):
+          var m = line[7..line.len].strip()
+          let cpos = m.find("//")
+          if cpos >= 0: m = m[0..cpos].strip()
+          if m.len >= 2 and m[0] == '"': m = tc.unquote(m)
+          return m
+      return ""
+    let k = d.rfind("/")
+    if k <= 0: break
+    d = d[0..k]
+  return ""

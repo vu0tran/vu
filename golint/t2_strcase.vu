@@ -1,0 +1,164 @@
+# github.com/ettle/strcase v0.2.0: the conversions (without initialisms, with Go's initialisms, and a
+# Caser's with its own), on Go's unicode classes (Vu's tables above ASCII).
+
+const ORIGINAL = 0
+const LOWER = 1
+const UPPER = 2
+const TITLE = 3
+const CAMEL = 4
+
+fn is_upper(r: Int) -> Bool:
+  if r < 128: return r >= 65 and r <= 90
+  return chr(r).is_upper()
+
+fn is_lower(r: Int) -> Bool:
+  if r < 128: return r >= 97 and r <= 122
+  return chr(r).is_lower()
+
+# unicode.IsNumber (Nd, Nl, No)
+fn is_number(r: Int) -> Bool:
+  if r < 128: return r >= 48 and r <= 57
+  if r == 0xb2 or r == 0xb3 or r == 0xb9 or (r >= 0xbc and r <= 0xbe): return true
+  return chr(r).is_decimal()
+
+fn is_space(r: Int) -> Bool:
+  if r == 32 or r == 9 or r == 10 or r == 13: return true
+  if r < 128: return false
+  return r == 0x85 or r == 0xA0 or r == 0x1680 or (r >= 0x2000 and r <= 0x200a) or r == 0x2028 or r == 0x2029 or r == 0x202f or r == 0x205f or r == 0x3000
+
+fn to_upper(r: Int) -> Int:
+  if r >= 97 and r <= 122: return r - 32
+  if r < 128: return r
+  let u = chr(r).upper().codes()
+  return u[0] if u.len == 1 else r
+
+fn to_lower(r: Int) -> Int:
+  if r >= 65 and r <= 90: return r + 32
+  if r < 128: return r
+  let u = chr(r).lower().codes()
+  return u[0] if u.len == 1 else r
+
+# strings.TrimSpace
+fn trim(s: Str) -> [Int]:
+  let cs = s.codes()
+  var a = 0
+  var b = cs.len
+  while a < b and ws(cs[a]): a += 1
+  while b > a and ws(cs[b - 1]): b -= 1
+  var out: [Int] = []
+  for i in a..b: out.push(cs[i])
+  return out
+
+fn ws(r: Int) -> Bool:
+  if r == 9 or r == 10 or r == 11 or r == 12 or r == 13 or r == 32: return true
+  if r < 128: return false
+  return is_space(r)
+
+# 0 noop, 1 split, 2 skip and split
+fn split(prev: Int, curr: Int, next: Int) -> Int:
+  if is_lower(curr): return 0
+  if curr == 95 or curr == 45 or is_space(curr): return 2
+  if is_upper(curr):
+    if is_lower(prev): return 1
+    if is_upper(prev) and is_lower(next): return 1
+  if is_number(prev):
+    if (curr == 46 or curr == 44) and is_number(next): return 0
+    if not is_number(curr) and curr != 46: return 1
+  if curr == 46: return 2
+  return 0
+
+fn without(input: Str, delim: Int, wc: Int) -> Str:
+  let rs = trim(input)
+  if rs.len == 0: return ""
+  var b = ""
+  var prev = 0
+  var curr = 0
+  var next = rs[0]
+  var in_word = false
+  var first = true
+  for i in 0..rs.len:
+    prev = curr
+    curr = next
+    next = 0 if i + 1 == rs.len else rs[i + 1]
+    let sp = split(prev, curr, next)
+    if sp == 2:
+      if in_word and delim != 0: b += chr(delim)
+      in_word = false
+      continue
+    if sp == 1:
+      if in_word and delim != 0: b += chr(delim)
+      in_word = false
+    if wc == UPPER: b += chr(to_upper(curr))
+    elif wc == LOWER: b += chr(to_lower(curr))
+    elif wc == TITLE:
+      if in_word: b += chr(to_lower(curr))
+      else: b += chr(to_upper(curr))
+    elif wc == CAMEL:
+      if in_word: b += chr(to_lower(curr))
+      elif first:
+        b += chr(to_lower(curr))
+        first = false
+      else: b += chr(to_upper(curr))
+    else: b += chr(curr)
+    in_word = true
+  return b
+
+fn golint() -> {Str: Bool}:
+  var m: {Str: Bool} = {}
+  for w in ["ACL", "API", "ASCII", "CPU", "CSS", "DNS", "EOF", "GUID", "HTML", "HTTP", "HTTPS", "ID", "IP", "JSON", "LHS", "QPS", "RAM", "RHS", "RPC", "SLA", "SMTP", "SQL", "SSH", "TCP", "TLS", "TTL", "UDP", "UI", "UID", "UUID", "URI", "URL", "UTF8", "VM", "XML", "XMPP", "XSRF", "XSS"]: m[w] = true
+  return m
+
+# convertWithGoInitialisms (golang=true: words of at most 5 runes checked) and convert (a Caser's:
+# every word checked against inits when has_inits)
+fn with_inits(input: Str, delim: Int, wc: Int, inits: {Str: Bool}, has_inits: Bool, golang: Bool) -> Str:
+  let rs = trim(input)
+  if rs.len == 0: return ""
+  var b = ""
+  var first = true
+  var starts: [Int] = []
+  var ends: [Int] = []
+  var prev = 0
+  var curr = 0
+  var next = rs[0]
+  var ws0 = 0
+  for i in 0..rs.len:
+    prev = curr
+    curr = next
+    next = 0 if i + 1 == rs.len else rs[i + 1]
+    let sp = split(prev, curr, next)
+    if sp == 1:
+      starts.push(ws0)
+      ends.push(i)
+      ws0 = i
+    elif sp == 2:
+      starts.push(ws0)
+      ends.push(i)
+      ws0 = i + 1
+  if ws0 != rs.len:
+    starts.push(ws0)
+    ends.push(rs.len)
+  for wi in 0..starts.len:
+    let st = starts[wi]
+    let en = ends[wi]
+    if st == en: continue
+    if not first and delim != 0: b += chr(delim)
+    if has_inits and (not golang or en - st <= 5):
+      var w = ""
+      for i in st..en: w += chr(to_upper(rs[i]))
+      if inits.get(w, false) and (not first or wc != CAMEL):
+        b += w
+        first = false
+        continue
+    for i in st..en:
+      let r = rs[i]
+      if wc == UPPER: b += chr(to_upper(r))
+      elif wc == LOWER: b += chr(to_lower(r))
+      elif wc == TITLE:
+        if i == st: b += chr(to_upper(r))
+        else: b += chr(to_lower(r))
+      elif wc == CAMEL:
+        if not first and i == st: b += chr(to_upper(r))
+        else: b += chr(to_lower(r))
+      else: b += chr(r)
+    first = false
+  return b
