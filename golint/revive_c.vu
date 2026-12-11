@@ -79,11 +79,34 @@ fn is_exported_name(s: Str) -> Bool:
   return cs.len > 0 and chr(cs[0]).is_upper()
 
 # Whether package q is one revive's type check couldn't import (not the standard library, not the
-# package itself)
+# package itself). importer.Default() finds the standard library's export data by running
+# $GOROOT/bin/go list -export, GOROOT being runtime.GOROOT(): in golangci-lint's release binaries
+# (built with -trimpath) that is the GOROOT environment variable, so with it unset no import at all
+# succeeds (unsafe is go/types' own). VGOLINT_REVIVE_STD=1 or 0 says which (a golangci-lint built
+# with go install knows its GOROOT).
 fn bad_pkg(g: tc.Prog, pi: Int, q: Int) -> Bool:
   if q < 0 or q == pi: return false
   if q >= g.pk.len: return false
-  return not g.pk[q].std and g.pk[q].path != "unsafe"
+  if g.pk[q].path == "unsafe": return false
+  if g.pk[q].std: return not std_importable(g)
+  return true
+
+# Whether object o is declared in a generated file of package pi (revive leaves those files out of its
+# package: to its type check the name is undefined)
+fn gen_obj(g: tc.Prog, pi: Int, o: Int) -> Bool:
+  if o < 0 or g.opkg[o] != pi: return false
+  let rg = g.pk[pi].rgen
+  if rg.len == 0: return false
+  let n = g.onode[o]
+  if n <= 0 or n >= g.pk[pi].t.file.len: return false
+  let f = g.pk[pi].t.file[n]
+  return f >= 0 and f < rg.len and rg[f]
+
+fn std_importable(g: tc.Prog) -> Bool:
+  let o = g.env.get("VGOLINT_REVIVE_STD", "")
+  if o == "1": return true
+  if o == "0": return false
+  return g.env.get("GOROOT", "") != ""
 
 # Whether type t involves a type from a package revive couldn't import
 fn bad_type(var g: tc.Prog, fs: Fs, pi: Int, t: Int, depth: Int) -> Bool:
@@ -91,7 +114,7 @@ fn bad_type(var g: tc.Prog, fs: Fs, pi: Int, t: Int, depth: Int) -> Bool:
   let k = g.tk[t]
   if k == tc.TY_NAMED:
     let o = g.ta[t]
-    if bad_pkg(g, pi, g.opkg[o]): return true
+    if bad_pkg(g, pi, g.opkg[o]) or gen_obj(g, pi, o): return true
     for a in tc.tlist(g, t):
       if bad_type(&g, fs, pi, a, depth + 1): return true
     return false
@@ -123,8 +146,13 @@ fn tainted(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
       if o >= 0:
         if g.ok[o] == tc.O_PKGNAME:
           if bad_pkg(g, pi, g.oaux[o]): return true
-        elif bad_pkg(g, pi, g.opkg[o]): return true
+        elif bad_pkg(g, pi, g.opkg[o]) or gen_obj(g, pi, o): return true
+    if k == ast.N_SELECTOR and gen_obj(g, pi, g.pk[pi].sobj.get(m, -1)): return true
     if k != ast.N_LIST and bad_type(&g, fs, pi, vet.ty(g, pi, m), 0): return true
+    # (a composite literal's type is its type's, whatever its elements)
+    if k == ast.N_COMPOSITE:
+      stack.push(g.pk[pi].t.a[m])
+      continue
     vet.push_kids(g.pk[pi].t, m, &stack)
   return false
 
@@ -135,7 +163,7 @@ fn rv_str(var g: tc.Prog, fs: Fs, pi: Int, t: Int) -> Str:
   if k == tc.TY_NAMED:
     let o = g.ta[t]
     let q = g.opkg[o]
-    if bad_pkg(g, pi, q): return "invalid type"
+    if bad_pkg(g, pi, q) or gen_obj(g, pi, o): return "invalid type"
     var s = g.oname[o] + ""
     if q >= 0:
       if q == pi: s = g.pk[q].name + "." + s
@@ -495,6 +523,16 @@ fn basic_name(t: Int, sp: Str) -> Str:
   let names = ["invalid type", "bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32", "float64", "complex64", "complex128", "string", "unsafe.Pointer", "untyped bool", "untyped int", "untyped rune", "untyped float", "untyped complex", "untyped string", "untyped nil"]
   return names[t] + ""
 
+fn untyped_name(t: Int) -> Str:
+  let names = ["untyped bool", "untyped int", "untyped rune", "untyped float", "untyped complex", "untyped string", "untyped nil"]
+  if t == tc.B_UBOOL: return names[0] + ""
+  if t == tc.B_UINT_: return names[1] + ""
+  if t == tc.B_URUNE: return names[2] + ""
+  if t == tc.B_UFLOAT: return names[3] + ""
+  if t == tc.B_UCOMPLEX: return names[4] + ""
+  if t == tc.B_USTRING: return names[5] + ""
+  return names[6] + ""
+
 fn context_keys_type(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg):
   let pi = x.pi
   for n in file_nodes(g, pi, x.fi):
@@ -508,7 +546,9 @@ fn context_keys_type(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg)
     if t <= 0 or t >= tc.NBASIC: continue
     let sp = spelled(&g, pi, key, 0)
     if sp == "alias": continue
-    let bn = basic_name(t, sp)
+    var bn = basic_name(t, sp)
+    # (a call to a function revive couldn't import: its untyped arguments keep their untyped type)
+    if tc.is_untyped(t) and tainted(&g, fs, pi, g.pk[pi].t.a[n]): bn = untyped_name(t)
     rfail(&x, g, "context-keys-type", "should not use basic type " + bn + " as key in context.WithValue", 1.0, n)
 
 # ---- context-as-argument

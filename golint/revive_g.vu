@@ -1,0 +1,28 @@
+# revive rules, group g (mgechev/revive v1.17.0's rule/*.go)
+# Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
+# rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
+# Configure: the error golangci-lint's setup reports for bad arguments.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import revive_core
+
+# The rules this file has (names() lists only the ones ported so far)
+fn names() -> [Str]:
+  return []
+
+fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
+  let _ = d
+  let _ = name
+  let _ = an
+  return ""
+
+fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
+  let _ = fs
+  let _ = p
+  let _ = c
+  let _ = name
+  let _ = g.pk[x.pi].roots[x.fi]

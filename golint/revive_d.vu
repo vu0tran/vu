@@ -1,0 +1,50 @@
+# revive rules, group d (mgechev/revive v1.17.0's rule/*.go)
+# Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
+# rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
+# Configure: the error golangci-lint's setup reports for bad arguments.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import revive_core
+
+# The rules this file has (names() lists only the ones ported so far)
+fn names() -> [Str]:
+  return ["argument-limit"]
+
+fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
+  if name == "argument-limit":
+    match al_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
+  return ""
+
+fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
+  let _ = fs
+  let _ = p
+  let t = g.pk[x.pi].t
+  let root = g.pk[x.pi].roots[x.fi]
+  let an = x.args.get(name, -1)
+  if name == "argument-limit": argument_limit(t, &x, root, al_max(c.d, an) else 8)
+
+fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
+  revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
+
+# ---- argument-limit
+
+fn al_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 8
+  if revive_core.atype(d, it[0]) != "int": fail "invalid value passed as argument number to the \"argument-limit\" rule"
+  return revive_core.aint(d, it[0])
+
+fn argument_limit(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL: continue
+    let ft = t.c[dcl]
+    var n = 0
+    for f in ast.items(t, t.b[ft]): n += ast.count(t, t.a[f])
+    if n <= mx: continue
+    add_node(t, &x, "argument-limit", "maximum number of arguments per function exceeded; max {mx} but got {n}", 1.0, ft)

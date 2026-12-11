@@ -17,10 +17,25 @@ import revive_core
 import revive_a
 import revive_b
 import revive_c
+import revive_d
+import revive_e
+import revive_f
+import revive_g
 from revive_core import Fail, Ctx
 
 fn default_rules() -> [Str]:
   return ["var-declaration", "package-comments", "dot-imports", "blank-imports", "exported", "var-naming", "indent-error-flow", "range", "errorf", "error-naming", "error-strings", "receiver-naming", "increment-decrement", "error-return", "unexported-return", "time-naming", "context-keys-type", "context-as-argument", "empty-block", "superfluous-else", "unused-parameter", "unreachable-code", "redefines-builtin-id"]
+
+# revive's allRules, in its order (config.go): the defaults, then the others
+fn all_rules() -> [Str]:
+  var out = default_rules()
+  for r in ["argument-limit", "cyclomatic", "file-header", "confusing-naming", "get-return", "modifies-parameter", "confusing-results", "deep-exit", "add-constant", "flag-parameter", "unnecessary-stmt", "struct-tag", "modifies-value-receiver", "constant-logical-expr", "bool-literal-in-expr", "imports-blocklist", "function-result-limit", "max-public-structs", "range-val-in-closure", "range-val-address", "waitgroup-by-value", "atomic", "empty-lines", "line-length-limit", "call-to-gc", "duplicated-imports", "import-shadowing", "bare-return", "unused-receiver", "unhandled-error", "cognitive-complexity", "string-of-int", "string-format", "early-return", "unconditional-recursion", "identical-branches", "defer", "unexported-naming", "function-length", "nested-structs", "useless-break", "unchecked-type-assertion", "time-equal", "time-date", "banned-characters", "optimize-operands-order", "use-any", "datarace", "comment-spacings", "if-return", "redundant-import-alias", "import-alias-naming", "enforce-map-style", "enforce-repeated-arg-type-style", "enforce-slice-style", "max-control-nesting", "comments-density", "file-length-limit", "filename-format", "redundant-build-tag", "use-errors-new", "redundant-test-main-exit", "unnecessary-format", "use-fmt-print", "enforce-switch-style", "identical-switch-conditions", "identical-ifelseif-conditions", "identical-ifelseif-branches", "identical-switch-branches", "useless-fallthrough", "package-directory-mismatch", "use-waitgroup-go", "unsecure-url-scheme", "inefficient-map-lookup", "forbidden-call-in-wg-go", "unnecessary-if", "epoch-naming", "use-slices-sort", "use-slices-concat", "package-naming", "multiline-if-init", "marshal-receiver"]: out.push(r)
+  return out
+
+# config.actualRuleName
+fn actual_name(n: Str) -> Str:
+  if n == "imports-blacklist": return "imports-blocklist"
+  return n + ""
 
 # The rules that run: name -> its arguments node (-1 none); confidence in thousandths
 type Conf:
@@ -47,7 +62,7 @@ fn conf_of(c: cfg.Cfg) -> Conf:
   var listed: {Str: Bool} = {}
   if rl >= 0 and d.kind[rl] == doc.K_SEQ:
     for e in d.kids[rl]:
-      let nm = doc.str_of(d, doc.get(d, e, "name"), "")
+      let nm = actual_name(doc.str_of(d, doc.get(d, e, "name"), ""))
       if nm == "": continue
       listed[nm] = true
       if doc.bool_of(d, doc.get(d, e, "disabled"), false):
@@ -58,11 +73,46 @@ fn conf_of(c: cfg.Cfg) -> Conf:
   let all = doc.bool_of(d, doc.get(d, s, "enable-all-rules"), false)
   let dflt = doc.bool_of(d, doc.get(d, s, "enable-default-rules"), false)
   if all or dflt:
-    for r in default_rules():
+    for r in (all_rules() if all else default_rules()):
       if not (r in listed):
         out.rules[r] = -1
         out.order.push(r)
   return out
+
+# The error golangci-lint's setup of revive stops at ("" for none): a rule name revive doesn't know,
+# or arguments a rule's Configure rejects (config.GetLintingRules; it goes over the rules in Go map
+# order, so of several bad ones which is reported varies: here, the first listed).
+fn setup_error(c: cfg.Cfg) -> Str:
+  let d = c.d
+  let s = cfg.lsettings(c, "revive")
+  if s < 0 or d.kind[s] != doc.K_MAP: return ""
+  let rl = doc.get(d, s, "rules")
+  if rl < 0 or d.kind[rl] != doc.K_SEQ: return ""
+  let known = all_rules()
+  # (the listed rules, last entry for a name winning as in a map)
+  var names: [Str] = []
+  var ent: {Str: Int} = {}
+  for e in d.kids[rl]:
+    let nm = doc.str_of(d, doc.get(d, e, "name"), "")
+    if nm == "": continue
+    if not (nm in ent): names.push(nm + "")
+    ent[nm + ""] = e
+  for nm in names:
+    if not (actual_name(nm) in known): return "cannot find rule: " + nm
+  for nm in names:
+    let e = ent[nm]
+    if doc.bool_of(d, doc.get(d, e, "disabled"), false): continue
+    let err = configure(d, actual_name(nm), doc.get(d, e, "arguments"))
+    if err != "": return "cannot configure rule: \"" + nm + "\": " + err
+  return ""
+
+# A rule's Configure: the error its arguments give ("" for none)
+fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
+  if name in revive_d.names(): return revive_d.configure(d, name, an)
+  if name in revive_e.names(): return revive_e.configure(d, name, an)
+  if name in revive_f.names(): return revive_f.configure(d, name, an)
+  if name in revive_g.names(): return revive_g.configure(d, name, an)
+  return ""
 
 # ---- //revive:disable directives
 
@@ -202,19 +252,32 @@ fn implemented_rules() -> [Str]:
   for n in revive_a.names(): out.push(n + "")
   for n in revive_b.names(): out.push(n + "")
   for n in revive_c.names(): out.push(n + "")
+  for n in revive_d.names(): out.push(n + "")
+  for n in revive_e.names(): out.push(n + "")
+  for n in revive_f.names(): out.push(n + "")
+  for n in revive_g.names(): out.push(n + "")
   return out
 
 fn apply(var g: tc.Prog, fs: Fs, var x: Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
   if name in revive_a.names(): revive_a.apply(&g, fs, &x, p, name, c)
   elif name in revive_b.names(): revive_b.apply(&g, fs, &x, p, name, c)
   elif name in revive_c.names(): revive_c.apply(&g, fs, &x, p, name, c)
+  elif name in revive_d.names(): revive_d.apply(&g, fs, &x, p, name, c)
+  elif name in revive_e.names(): revive_e.apply(&g, fs, &x, p, name, c)
+  elif name in revive_f.names(): revive_f.apply(&g, fs, &x, p, name, c)
+  elif name in revive_g.names(): revive_g.apply(&g, fs, &x, p, name, c)
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg.Issue]):
+  if c.rv_err != "": return
   let rc = conf_of(c)
   var active: [Str] = []
   for nm in rc.order:
     if nm in rc.rules and implemented(nm): active.push(nm + "")
   if active.len == 0: return
+  if g.pk[pi].rgen.len != p.hgen.len:
+    var rg: [Bool] = []
+    for h in p.hgen: rg.push(h)
+    g.pk[pi].rgen = rg
   for fi in 0..p.srcs.len:
     if p.hgen[fi]: continue
     var x = Ctx(pi, fi, {}, [])

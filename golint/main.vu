@@ -561,7 +561,7 @@ fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own dsrc: Memo
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
-  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
+  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "GOROOT", "VGOLINT_REVIVE_STD"]: g.env[ev] = os.env(ev)
   g.msrc = msrc
   g.dsrc = dsrc
   g.dast = dast
@@ -659,7 +659,7 @@ fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: 
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
-  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
+  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "GOROOT", "VGOLINT_REVIVE_STD"]: g.env[ev] = os.env(ev)
   g.mfile = mf.share()
   g.dsrc = dsrc
   g.dast = dast
@@ -1573,7 +1573,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     for a in vet_missing():
       if vet_enabled(c, a, 99): vskip.push(a + "")
   var rskip: [Str] = []
-  if cfg.is_enabled(c, "revive"):
+  if cfg.is_enabled(c, "revive"): c.rv_err = revive.setup_error(c)
+  if cfg.is_enabled(c, "revive") and c.rv_err == "":
     let rc = revive.conf_of(c)
     for nm in rc.order:
       if nm in rc.rules and not revive.implemented(nm): rskip.push(nm + "")
@@ -1858,6 +1859,8 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     hash_feed(&h, gs)
     hash_feed(&h, doc.dump(c.d, c.d.root))
     hash_feed(&h, c.cwd + "\n" + c.base + "\n" + ",".join(c.enabled) + "\n" + ",".join(roots))
+    # (revive's type check imports the standard library only with GOROOT set: revive_c.bad_pkg)
+    if cfg.is_enabled(c, "revive"): hash_feed(&h, "revive-std=" + os.env("GOROOT") + "|" + os.env("VGOLINT_REVIVE_STD"))
   # (walked by main while the go command gave the build context; a fix run walks again: its
   # rewrites came first)
   var dirs: [load.Dir] = []
@@ -2173,6 +2176,7 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
       for ii in 0..all.len:
         if not (ii in fixed): rest.push(proc.dup(all[ii]))
       all = rest
+  if c.rv_err != "": eprint("level=error msg=\"[linters_context] setup revive: " + c.rv_err.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
   for e in perrs: eprint("level=error msg=\"[linters_context] typechecking error: " + e + "\"")
   var wi = 0
   while wi + 1 < warnings.len:
@@ -2215,7 +2219,7 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
         print("* " + nm + ": {k}")
   if tm: eprint("T printed: {os.clock() - t0} at {os.time()}")
   if shown.len > 0: exit(c.issues_exit)
-  if perrs.len > 0: exit(7)
+  if perrs.len > 0 or c.rv_err != "": exit(7)
   # (as the two above: the program ends without freeing what the run built)
   exit(0)
 

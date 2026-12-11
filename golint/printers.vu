@@ -208,6 +208,7 @@ fn json(issues: [proc.Iss], c: cfg.Cfg, warnings: [Str]) -> Str:
     if cfg.is_enabled(c, n) or n == "typecheck": ls.push("{{\"Name\":" + json_str(n) + ",\"Enabled\":true}}")
     else: ls.push("{{\"Name\":" + json_str(n) + "}}")
   rep.push("\"Linters\":[" + ",".join(ls) + "]")
+  if c.rv_err != "": rep.push("\"Error\":" + json_str("setup revive: " + c.rv_err))
   return "{{\"Issues\":[" + ",".join(parts) + "],\"Report\":{{" + ",".join(rep) + "}}}}\n"
 
 fn checkstyle(issues: [proc.Iss]) -> Str:

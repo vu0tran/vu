@@ -67,6 +67,7 @@ type Cfg:
   d: doc.Doc
   settings: Int        # the linters.settings node
   fsettings: Int       # the formatters.settings node
+  rv_err: Str = ""     # revive's setup error (revive.setup_error): logged, revive runs nothing
 
 fn new_cfg() -> Cfg:
   return Cfg("", "", "", "", "", "", 0, "", [], 1, true, "", "", "", "", "", "", "", "", "", true, true, true, true, true, false, [], true, "", "", [], "strict", false, [], [], [], 50, 3, true, "", "", "", false, false, false, "", [], doc.new_doc(), -1, -1)
