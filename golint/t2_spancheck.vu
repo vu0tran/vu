@@ -94,14 +94,16 @@ fn report(g: tc.Prog, var sc: Sc, n: Int, pos: Int, msg: Str):
 
 # ---- types.ObjectString(obj, nil)
 
-fn ostr(var g: tc.Prog, fs: Fs, var sc: Sc, o: Int) -> Str:
+fn ostr(var g: tc.Prog, fs: Fs, var sc: Sc, o: Int, via_sel: Bool) -> Str:
   if o < 0: return ""
-  if o in sc.ostr: return sc.ostr[o]
-  let s = obj_string(&g, fs, o)
-  sc.ostr[o] = s
+  let key = o * 2 + (1 if via_sel else 0)
+  if key in sc.ostr: return sc.ostr[key]
+  let s = obj_string(&g, fs, o, via_sel)
+  sc.ostr[key] = s
   return s
 
-fn obj_string(var g: tc.Prog, fs: Fs, o: Int) -> Str:
+# (a var declared by a field is a struct field when reached through a selector, else a parameter)
+fn obj_string(var g: tc.Prog, fs: Fs, o: Int, via_sel: Bool) -> Str:
   let kd = g.ok[o]
   let name = g.oname[o] + ""
   let pi = g.opkg[o]
@@ -128,7 +130,7 @@ fn obj_string(var g: tc.Prog, fs: Fs, o: Int) -> Str:
   if kd == tc.O_VAR:
     var w = "var "
     let d = g.odecl[o]
-    if pi >= 0 and d > 0 and g.pk[pi].t.k[d] == ast.N_FIELD and not param_field(g, o): w = "field "
+    if pi >= 0 and d > 0 and g.pk[pi].t.k[d] == ast.N_FIELD and via_sel: w = "field "
     return w + q + " " + t2.tstr(&g, fs, t)
   if kd == tc.O_CONST: return "const " + q + " " + t2.tstr(&g, fs, t)
   if kd == tc.O_TYPE:
@@ -156,19 +158,6 @@ fn top_specs(g: tc.Prog, pi: Int) -> {Int: Bool}:
       if t.k[d] == ast.N_GENDECL:
         for sp in ast.items(t, t.a[d]): out[sp] = true
   return out
-
-# a parameter or result (a field of a function type, not of a struct)
-fn param_field(g: tc.Prog, o: Int) -> Bool:
-  return not in_struct(g, g.opkg[o], g.odecl[o])
-
-fn in_struct(g: tc.Prog, pi: Int, field: Int) -> Bool:
-  let t = g.pk[pi].t
-  let fi = t.file[field]
-  for n in t2.sub(g, pi, g.pk[pi].roots[fi]):
-    if t.k[n] == ast.N_STRUCTTYPE and t.a[n] > 0:
-      for f in ast.items(t, t.a[n]):
-        if f == field: return true
-  return false
 
 # the signature with parameter and result names (from the declaration), as types writes it
 fn sig_named(var g: tc.Prog, fs: Fs, o: Int) -> Str:
@@ -224,7 +213,7 @@ fn is_start(var g: tc.Prog, fs: Fs, var sc: Sc, n: Int) -> Int:
   if n <= 0 or g.pk[sc.pi].t.k[n] != ast.N_SELECTOR: return 0
   let o = g.pk[sc.pi].sobj.get(n, -1)
   if o < 0: return 0
-  let s = ostr(&g, fs, &sc, o)
+  let s = ostr(&g, fs, &sc, o, true)
   for i in 0..sc.rx.len:
     if rx.matches(sc.rx[i], s): return sc.rtype[i]
   return 0
@@ -274,7 +263,7 @@ fn run_func(var g: tc.Prog, fs: Fs, var sc: Sc, n: Int):
     body = g.pk[pi].t.d[n]
     if sc.has_custom:
       let o = t2.obj_of(g, pi, g.pk[pi].t.b[n])
-      let os = ostr(&g, fs, &sc, o)
+      let os = ostr(&g, fs, &sc, o, false)
       if o >= 0 and rx.matches(sc.custom, os): return
   sc.body = body
   sc.fnode = n
@@ -429,7 +418,7 @@ fn pre(var g: tc.Prog, fs: Fs, var sc: Sc, var u: U, n: Int, sv: Sv, sel: Str, d
     let f = g.pk[pi].t.a[n]
     if f > 0 and g.pk[pi].t.k[f] == ast.N_IDENT and sc.has_ignore:
       let o = t2.obj_of(g, pi, f)
-      let os = ostr(&g, fs, &sc, o)
+      let os = ostr(&g, fs, &sc, o, false)
       if rx.matches(sc.ignore, os):
         u.found = true
         return false
@@ -462,6 +451,6 @@ fn pre(var g: tc.Prog, fs: Fs, var sc: Sc, var u: U, n: Int, sv: Sv, sel: Str, d
       u.found = x > 0 and g.pk[pi].t.k[x] == ast.N_IDENT and decl_of(sc, x) >= 0 and decl_of(sc, x) == decl_of(sc, sv.id)
     if sc.has_ignore:
       let o = g.pk[pi].sobj.get(n, -1)
-      let os = ostr(&g, fs, &sc, o)
+      let os = ostr(&g, fs, &sc, o, true)
       if rx.matches(sc.ignore, os): u.found = true
   return not u.found
