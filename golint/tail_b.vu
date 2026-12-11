@@ -16,7 +16,7 @@ import tail_core
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -30,6 +30,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "gochecknoglobals"): gochecknoglobals(&g, fs, &l, p)
   if cfg.is_enabled(c, "godox"): godox(&l, p, c)
   if cfg.is_enabled(c, "funcorder"): funcorder(g, &l, c, nodes)
+  if cfg.is_enabled(c, "exptostd"): exptostd(&g, fs, &l, nodes)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -933,3 +934,129 @@ fn fo_analyze(g: tc.Prog, var l: L, t: ast.Ast, names: [Str], hs: {Str: FoHolder
       if fnm == "init": continue
       if is_upper_start(fnm) or t.pos[f] >= t.pos[last]: continue
       tail_core.report(g, &l, f, t.pos[f], "funcorder", "unexported function " + fo_q(fnm) + " should be placed after the exported function " + fo_q(tail_core.nm(t, t.b[last])))
+
+# ---- exptostd (ldez/exptostd v0.4.5)
+
+fn ets_maps(name: Str) -> Str:
+  if name == "Keys": return "slices.AppendSeq(make([]T, 0, len(data)), maps.Keys(data))"
+  if name == "Values": return "slices.AppendSeq(make([]T, 0, len(data)), maps.Values(data))"
+  if name in ["Equal", "EqualFunc", "Clone", "Copy", "DeleteFunc"]: return "maps." + name + "()"
+  if name == "Clear": return "clear()"
+  return ""
+
+fn ets_slices(name: Str) -> Str:
+  if name in ["Equal", "EqualFunc", "Compare", "CompareFunc", "Index", "IndexFunc", "Contains", "ContainsFunc", "Insert", "Delete", "DeleteFunc", "Replace", "Clone", "Compact", "CompactFunc", "Grow", "Clip", "Reverse", "Sort", "SortFunc", "SortStableFunc", "IsSorted", "IsSortedFunc", "Min", "MinFunc", "Max", "MaxFunc", "BinarySearch", "BinarySearchFunc"]: return "slices." + name + "()"
+  return ""
+
+# Whether identifier x names the import of path (types.PkgName, its package's path)
+fn ets_pkg_is(g: tc.Prog, pi: Int, x: Int, path: Str) -> Bool:
+  let o = g.pk[pi].use[x]
+  if o < 0 or g.ok[o] != tc.O_PKGNAME or g.oaux[o] < 0: return false
+  var pp = g.pk[g.oaux[o]].path + ""
+  let sp = pp.find(" ")
+  if sp > 0: pp = pp[0..sp]
+  return pp == path
+
+type Ets:
+  keep: Bool
+  issues: [pkg.Issue]
+
+fn ets_args(t: ast.Ast, call: Int) -> Str:
+  var parts: [Str] = []
+  for a in ast.items(t, t.b[call]): parts.push(format.expr(t, a))
+  var s = ", ".join(parts)
+  if t.f[call] == 1: s += "..."
+  return s
+
+fn ets_call(g: tc.Prog, pi: Int, var l: L, call: Int, sel: Int, path: Str, text: Str, gov: Int, var keep: Bool) -> Bool:
+  let t = g.pk[pi].t
+  let x = t.a[sel]
+  if text == "" or 121 > gov or (text.startswith("slices.AppendSeq") and 123 > gov) or not ets_pkg_is(g, pi, x, path):
+    keep = true
+    return false
+  let name = tail_core.nm(t, t.b[sel])
+  let fi = t.file[call]
+  let msg = path + "." + name + "() can be replaced by " + text
+  var fix = ""
+  if name == "Clear" and path.endswith("maps"):
+    fix = fix_json("", [t.pos[call]], [t.end[call]], ["clear(" + ets_args(t, call) + ")"])
+  elif (name == "Keys" or name == "Values") and path.endswith("maps"):
+    var inner = ets_args(t, call)
+    if t.f[call] == 1: inner = inner[0..inner.len - 3]
+    let lenc = "len(" + inner + ")"
+    fix = fix_json("", [t.pos[call]], [t.end[call]], ["slices.AppendSeq(make([]FIXME, 0, " + lenc + "), " + format.expr(t, call) + ")"])
+  l.out.push(pkg.Issue(fi, t.pos[call], "exptostd", msg, l.out.len, -1, "", false, fix))
+  return true
+
+fn ets_constraint(g: tc.Prog, pi: Int, var l: L, e: Int, gov: Int, var keep: Bool):
+  let t = g.pk[pi].t
+  if e <= 0: return
+  let k = t.k[e]
+  if k == ast.N_SELECTOR:
+    let x = t.a[e]
+    if t.k[x] != ast.N_IDENT: return
+    if not ets_pkg_is(g, pi, x, "golang.org/x/exp/constraints"): return
+    let name = tail_core.nm(t, t.b[e])
+    if name != "Ordered" or 121 > gov:
+      keep = true
+      return
+    let fix = fix_json("", [t.pos[e]], [t.end[e]], ["cmp.Ordered"])
+    l.out.push(pkg.Issue(t.file[e], t.pos[e], "exptostd", "golang.org/x/exp/constraints.Ordered can be replaced by cmp.Ordered", l.out.len, -1, "", false, fix))
+  elif k == ast.N_BINARY:
+    ets_constraint(g, pi, &l, t.a[e], gov, &keep)
+    ets_constraint(g, pi, &l, t.b[e], gov, &keep)
+  elif k == ast.N_UNARY: ets_constraint(g, pi, &l, t.a[e], gov, &keep)
+
+fn exptostd(var g: tc.Prog, fs: Fs, var l: L, nodes: [Int]):
+  let pi = l.pi
+  var gov = tc.go_minor(fs, g.mod_dir)
+  if gov == 0: gov = 666
+  else: gov = int("1{gov}") else 116
+  let t = g.pk[pi].t
+  var imports: {Str: Int} = {}
+  var keep_maps = false
+  var keep_slices = false
+  var keep_cons = false
+  var sl = L(pi, [])
+  for n in nodes:
+    let k = t.k[n]
+    if k == ast.N_CALL:
+      let f = t.a[n]
+      if t.k[f] != ast.N_SELECTOR: continue
+      let x = t.a[f]
+      if t.k[x] != ast.N_IDENT: continue
+      let xn = tail_core.nm(t, x)
+      let sn = tail_core.nm(t, t.b[f])
+      if xn == "maps": let _ = ets_call(g, pi, &l, n, f, "golang.org/x/exp/maps", ets_maps(sn), gov, &keep_maps)
+      elif xn == "slices": let _ = ets_call(g, pi, &sl, n, f, "golang.org/x/exp/slices", ets_slices(sn), gov, &keep_slices)
+    elif k == ast.N_FUNCDECL:
+      for fl in ast.items(t, t.a[t.c[n]]): ets_constraint(g, pi, &l, t.b[fl], gov, &keep_cons)
+    elif k == ast.N_TYPESPEC:
+      for fl in ast.items(t, t.b[n]): ets_constraint(g, pi, &l, t.b[fl], gov, &keep_cons)
+      let ty = t.c[n]
+      if ty > 0 and t.k[ty] == ast.N_IFACETYPE:
+        for m in ast.items(t, t.a[ty]):
+          let mt = t.b[m]
+          if mt > 0 and (t.k[mt] == ast.N_BINARY or t.k[mt] == ast.N_SELECTOR): ets_constraint(g, pi, &l, mt, gov, &keep_cons)
+  # (the import specs, as the inspector meets them: by file; the last one for a path wins)
+  for root in g.pk[pi].roots:
+    for im in ast.items(t, t.b[root]):
+      let nn = t.a[im]
+      if nn > 0 and tail_core.nm(t, nn) != "": continue
+      let lit = tail_core.nm(t, t.b[im])
+      imports[lit[1..lit.len - 1]] = im
+  ets_import(g, pi, &l, imports, keep_maps, "golang.org/x/exp/maps", "maps")
+  if keep_slices:
+    for is in sl.out: l.out.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", l.out.len, -1, "", false, is.fix + ""))
+  else: ets_import(g, pi, &l, imports, false, "golang.org/x/exp/slices", "slices")
+  ets_import(g, pi, &l, imports, keep_cons, "golang.org/x/exp/constraints", "cmp")
+
+fn ets_import(g: tc.Prog, pi: Int, var l: L, imports: {Str: Int}, keep: Bool, path: Str, std: Str):
+  if keep or not (path in imports): return
+  let t = g.pk[pi].t
+  let im = imports[path]
+  let pn = t.b[im]
+  let lit = tail_core.nm(t, pn)
+  let q = lit[0..1]
+  let fix = fix_json("", [t.pos[pn]], [t.end[pn]], [q + std + q])
+  l.out.push(pkg.Issue(t.file[im], t.pos[im], "exptostd", "Import statement '" + path + "' may be replaced by '" + std + "'", l.out.len, -1, "", false, fix))
