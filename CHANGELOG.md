@@ -16888,3 +16888,101 @@ Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
 - With them off: 1.231 G -> 1.272 G (+3.3%).
 - The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
 - Not measured on a large real repository.
+
+## vgolint: gosec's AST rules (branch vgl-gosec)
+
+vgolint runs gosec as golangci-lint 2.14.0 runs it (gosec v2.29.0):
+
+- **Rules.** All 39 AST rules, G101-G601, with gosec's messages, positions, severities and
+  confidences. G101's entropy check is a port of zxcvbn-go v1.0.4: its lists and keyboards are
+  generated into `gs_zxdata.vu` by `tools/gen_zx.py`.
+- **Suppressions.** `#nosec` and `//gosec:disable` (rule lists, `--` justifications), found
+  through a port of go/ast's CommentMap. `//nolint:gosec` works as for any linter.
+- **Settings.** `includes`, `excludes`, `severity`, `confidence`, and `config`: G101, G104,
+  G111, G117, the G30x modes and `global` (nosec, show-ignored, audit, `#nosec`,
+  nosec-require-rules, nosec-require-justification). Values count only with the types gosec
+  reads through viper: an unquoted `G301: 0750` is ignored, as it is upstream.
+- **Warnings.** golangci-lint's warning for an invalid severity or confidence, once per package
+  that has a gosec issue.
+- **Not implemented: the 22 SSA analyzers** (G113, G115, G118-G124, G407, G408, G602,
+  G701-G710). They need go/ssa, and vgolint has no SSA builder. A run that leaves any of them
+  enabled says so: a warning normally, exit 3 in strict runs.
+- gosec has no suggested fixes in golangci-lint, so there's nothing for `--fix` to do.
+
+**Checked** against golangci-lint 2.14.0 with `--enable-only gosec`: text, JSON, stderr and exit
+code, leaving out the SSA analyzers' issues.
+- Three corpora:
+  - a subset of x/tools v0.24.0 (`corp`): 240 issues;
+  - std packages that build alone (`stdc`): 144 issues;
+  - x/crypto v0.31.0 (43 packages): 73 issues.
+
+  All three together are 153,731 lines. stdc and x/crypto are identical. corp differs on 4 lines,
+  where two rules fire on one call (G302 and G304 on `os.OpenFile`).
+- Seven test modules (c1-c7) with 12 configs.
+- G101's entropy matches zxcvbn-go's on 80,000 generated strings, including invalid UTF-8.
+
+**Where golangci-lint's output isn't stable.** It varies from run to run in two places,
+confirmed by running it 6-10 times:
+- When several rules fire on one node, gosec runs them in Go map order. So which of G104/G202,
+  G303/G306 or G302/G304 comes first varies, and that decides which one uniq-by-line keeps.
+  vgolint runs them in ID order.
+- `#nosec` ranges are added and looked up in CommentMap's map order. Where an issue's lines
+  overlap several ranges, which range decides varies. The case found was G116's whole-file
+  range: reported on some runs, not on others. vgolint uses source order, which gives one of
+  golangci-lint's outcomes.
+
+**Measured.** Instructions retired, median of 3-5 runs, `--no-cache`, every core. The rows
+without "std" enable only gosec, with the SSA analyzers excluded on both sides:
+
+| corpus | vgolint std | vgolint std+gosec | vgolint gosec | golangci-lint gosec |
+|---|---:|---:|---:|---:|
+| corp | 2.67 G, 0.07 s | 5.66 G, 0.11 s | 4.05 G, 0.09 s | 12.10 G, 0.86 s |
+| stdc | 2.67 G, 0.07 s | 5.16 G, 0.12 s | 3.28 G, 0.08 s | 10.91 G, 0.69 s |
+| x/crypto | 1.61 G, 0.06 s | 3.04 G, 0.08 s | 2.04 G, 0.08 s | 7.05 G, 0.57 s |
+
+golangci-lint ran with an empty cache. With its SSA analyzers on, it used 16.2, 15.1 and 8.2 G.
+- On one core, corp's gosec run is about 1.75 G on top of parsing and type checking (0.68 G).
+  No one rule dominates; G101 is the largest at 0.35 G.
+- The first version used 49.6 G on corp. G101 tried each of its 30 secret patterns as a
+  regular expression on every string, and compiled them again in every package. Now a pattern
+  is tried only when the literal text every match must contain is present, and the patterns are
+  compiled once per worker.
+
+**Attack rounds** (new files each round, against golangci-lint):
+1. c2: G101's names, patterns, entropy and min length; G104 with a custom allow list;
+   G107/G201/G202/G204 with constants, concatenation, closures and package-level variables;
+   G303, G304 after Clean or Join; G305; G402 version constants; G601; nosec variants (rule
+   lists, `--`, `//gosec:disable`, block comments, a doc comment on a function); a generated
+   file; a `_test.go` file. Configs: none and s2-s5. Found nothing but the unstable rule order.
+2. c3 and c4, plus configs r1-r3:
+   - c3: external modules (x/crypto, yaml.v3, BurntSushi/toml) for G106, G406, G506, G507, and
+     G117 across json, xml, yaml and toml, struct tags, `-`, omitempty, marshalers, []byte
+     fields and nesting.
+   - c4: G402 by assignment, `!false`, MinVersion and MaxVersion 0; G107 with shadowed and
+     parameter URLs; G109 across files; G304 through a cleaned package-level variable; G202 on
+     `q = q + v`; G101 on fields, assignments and comparisons; G204 in closures and range
+     loops; G601.
+   - r1-r3: lower-case IDs in includes (ignored, as upstream); severity HIGH; nosec as the
+     string "false"; G101 with a custom pattern; G30x modes `"0644"`, `"0x1ff"` and
+     `"invalid"`; confidence `wrong`; G104 with two functions.
+
+   Found nothing but the unstable rule order.
+3. c5 and c6:
+   - G108 with an import alias; G110 on zip.File.Open and gzip; G111 with a custom pattern;
+     G112 and G114; G116 bidirectional text; G305 in a range over zip files.
+   - nosec on a package doc, a function doc, a block comment before `package`, a declaration,
+     and multi-line calls; `#nosecG304`, `g304`, `G1234`.
+
+   Found the unstable `#nosec` range order above. No vgolint bug.
+4. c7: G401-G405 and G501-G505 with aliased imports (crypto/des as `cr`, math/rand/v2); G403
+   through a constant; G203 with text/template and html/template side by side; G103; G204 on
+   syscall.Exec; G402 cipher suites and SSL 3.0; G301, G302, G306 and G307 modes; G303 with
+   concatenated paths. Found nothing.
+
+**Not checked:**
+- The SSA analyzers (not implemented). In corp they are 133 of golangci-lint's 373 issues
+  (G115 alone is 108). In stdc there are 318 G115 issues and 2 G602.
+- `GOSECGOVERSION`: vgolint takes the Go version from go.mod.
+- zxcvbn's floating point where Go would use FMA. Any difference would be in the last bit
+  before rounding to 3 decimals, and none appeared on the 80,000 strings.
+- Two files' issues on the same line, column and rule in one package.

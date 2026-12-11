@@ -487,7 +487,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
 | bodyclose | 94 | not yet |
 | gocritic | 90 | not yet |
-| gosec | 86 | not yet |
+| gosec | 86 | its AST rules G101-G601 (gosec v2.29.0, all 39), `#nosec`/`//gosec:disable` as golangci-lint configures them, `includes`, `excludes`, `severity`, `confidence`, `config` (G101, G104, G111, G117, the G30x modes, `global`); not its 22 SSA analyzers (G115, G602, the G70x taint ones, ...): listed as skipped, an error in strict runs |
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
 | unparam | 77 | not yet |
@@ -534,8 +534,8 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   error on stderr and exit code 3; bolt, gopher-lua and synth differ by SA4006/SA4009/SA5011/SA4017,
   testify and websocket by which errcheck issues the 50-per-linter limit keeps; the rest differ only by the unimplemented SSA checks,
   by which issues the limits keep where golangci-lint's own order isn't stable (above), and on
-  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which doesn't run
-  gosec, leaves alone.
+  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which didn't run
+  gosec when this was measured, left alone (not measured again since gosec's AST rules came).
 - 16 command-line scenarios (subfolders, path prefix/abs, stats, json/checkstyle/sarif with
   severities, exit code, enable-only, groups, limits, `linters`, tests off, tab) and the diff modes
   (`--new`, `--new-from-rev`, `--whole-files`) against golangci-lint: identical but json's
@@ -583,7 +583,10 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules; gocritic, gosec, bodyclose, unparam and the rest of the long tail.
+- revive's 82 non-default rules; gocritic, bodyclose, unparam and the rest of the long tail.
+- gosec's SSA analyzers (G113, G115, G118-G124, G407, G408, G602, G701-G710): they need go/ssa
+  (vgolint has no SSA builder) and gosec's range and taint engines on top of it. Rules that depend
+  on the Go version take it from go.mod; gosec's `GOSECGOVERSION` variable isn't read.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
