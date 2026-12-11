@@ -17,6 +17,7 @@ import depbody
 import fparse
 import printer
 import ginkgo
+import load
 from fparse import FT
 from tail_core import L
 
@@ -25,7 +26,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes"]
 
 type Md:
   pi: Int
@@ -41,6 +42,8 @@ type Md:
   ftfi: Int            # (the file parsed by fparse for printing, and its expressions by span)
   ft: FT
   fspan: {Int: Int}
+  ftext: Str = ""
+  fjson: Str = ""
 
 # One TextEdit: NewText null when none was given (null: true)
 type Ed:
@@ -121,6 +124,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "slicescontains" in on and not within(g.pk[pi].path, "slices") and not within(g.pk[pi].path, "runtime"): slicescontains(&g, fs, &l, p, &md)
   if "mapsloop" in on and not within(g.pk[pi].path, "maps") and not within(g.pk[pi].path, "bytes") and not within(g.pk[pi].path, "runtime"): mapsloop(&g, fs, &l, p, &md)
   if "stringscutprefix" in on: stringscutprefix(&g, fs, &l, p, &md)
+  if "atomictypes" in on and vet.imports(g, pi, "sync/atomic"): atomictypes(&g, fs, &l, p, &md, c)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -2724,3 +2728,132 @@ fn scp_trim(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, ifs: Int, 
     let lo = g.pk[pi].use[lhs]
     if lo >= 0 and obj_uses(g, &md, lo).len < 2: eds.push(ed(g.pk[pi].t.pos[lhs], g.pk[pi].t.end[lhs], "_"))
   report(&l, fi, g.pk[pi].t.pos[asg], "stringscutprefix", msg, fix_json(fmsg, eds))
+
+# ---- atomictypes (var v int32 used only through atomic.AddInt32(&v, ...) -> atomic.Int32, go1.19)
+
+fn atomic_funcs() -> [Str]:
+  var out: [Str] = []
+  for verb in ["Add", "CompareAndSwap", "Load", "Store", "Swap", "And", "Or"]:
+    for ty in ["Int32", "Int64", "Uint32", "Uint64", "Uintptr"]: out.push(verb + ty)
+  return out
+
+fn in_atomic(g: tc.Prog, o: Int) -> Bool:
+  if o < 0 or g.ok[o] != tc.O_FUNC: return false
+  let q = g.opkg[o]
+  return q >= 0 and g.pk[q].path == "sync/atomic"
+
+# go/packages' IgnoredFiles is not empty: a .go file of the folder its build constraints leave out
+fn has_ignored(fs: Fs, p: pkg.Pkg, c: cfg.Cfg) -> Bool:
+  let names = fs.list(p.dir) else return false
+  for nm0 in names:
+    if not nm0.endswith(".go") or nm0.startswith(".") or nm0.startswith("_"): continue
+    if not load.good_name(nm0, c.build_tags): continue
+    if not c.tests and nm0.endswith("_test.go"): continue
+    var path = p.dir + "/" + nm0
+    if p.dir == ".": path = nm0 + ""
+    let src = fs.read(path) else continue
+    if not load.good_constraints(src, c.build_tags): return true
+  return false
+
+fn atomictypes(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, c: cfg.Cfg):
+  let pi = md.pi
+  let names = atomic_funcs()
+  var vars: [Int] = []
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    let o = vet.callee(g, pi, n)
+    if not in_atomic(g, o) or not (g.oname[o] in names): continue
+    if ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) < 1: continue
+    let un = ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0)
+    if g.pk[pi].t.k[un] != ast.N_UNARY or g.pk[pi].t.f[un] != scan.T_AND: continue
+    let x = g.pk[pi].t.a[un]
+    var v = -1
+    if g.pk[pi].t.k[x] == ast.N_IDENT: v = g.pk[pi].use[x]
+    elif g.pk[pi].t.k[x] == ast.N_SELECTOR and g.pk[pi].skind.get(x, 0) == tc.S_FIELD: v = g.pk[pi].sobj.get(x, -1)
+    if v < 0 or g.ok[v] != tc.O_VAR: continue
+    if vet.exported(g.oname[v]): continue
+    if v in vars: continue
+    vars.push(v)
+  if vars.len == 0: return
+  var ign = -1
+  for v in vars:
+    let r = at_var(&g, fs, &md, p, v)
+    if r.len == 0: continue
+    let fi = r[0]
+    let local = r[1] == 1
+    if not local:
+      # (an external test package has none)
+      if ign < 0: ign = 1 if not g.pk[pi].path.endswith("_test") and has_ignored(fs, p, c) else 0
+      if ign == 1: continue
+    let ri = r[2]
+    report(&l, fi, ri, "atomictypes", md.ftext, md.fjson)
+
+# The fix for candidate v: [file, local, report offset] (message and fix left in md.ftext / md.fjson), or []
+fn at_var(var g: tc.Prog, fs: Fs, var md: Md, p: pkg.Pkg, v: Int) -> [Int]:
+  let pi = md.pi
+  let def = g.onode[v]
+  if g.opkg[v] != pi or def <= 0 or def >= md.par.len: return []
+  let par = md.par[def]
+  if par <= 0: return []
+  var typ = -1
+  var local = false
+  let pk = g.pk[pi].t.k[par]
+  if pk == ast.N_FIELD:
+    let sp = md.par[par]
+    if sp <= 0 or g.pk[pi].t.k[sp] != ast.N_STRUCTTYPE: return []
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[par]) != 1: return []
+    typ = g.pk[pi].t.b[par]
+    let stt = tc.type_expr(&g, fs, pi, g.pk[pi].t.file[sp], sp)
+    if stt <= 0: return []
+    # an unkeyed literal of the struct
+    for ni in 0..md.nodes.len:
+      let n = md.nodes[ni]
+      if g.pk[pi].t.k[n] != ast.N_COMPOSITE: continue
+      let els = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+      if els.len == 0 or g.pk[pi].t.k[els[0]] == ast.N_KEYVALUE: continue
+      var lt = ty(&g, fs, pi, n)
+      if lt > 0 and g.tk[lt] == tc.TY_PTR: lt = g.ta[lt]
+      if lt > 0 and tc.under(&g, fs, lt) == stt: return []
+  elif pk == ast.N_VALUESPEC:
+    if g.pk[pi].t.c[par] > 0 and ast.count(g.pk[pi].t, g.pk[pi].t.c[par]) > 0: return []
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[par]) != 1: return []
+    typ = g.pk[pi].t.b[par]
+    local = enclosing_func(g.pk[pi].t, md, def) > 0
+  else: return []
+  if typ <= 0: return []
+  let fi = g.pk[pi].t.file[def]
+  let old_t = ty(&g, fs, pi, typ)
+  let ut = tc.under(&g, fs, old_t)
+  let base = tc.type_str(&g, fs, ut, "")
+  let new_t = base[0..1].upper() + base[1..base.len]
+  let im = add_import(&g, fs, &md, p, fi, "atomic", "sync/atomic", "", g.pk[pi].t.pos[def])
+  var eds: [Ed] = []
+  for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  eds.push(ed(g.pk[pi].t.pos[typ], g.pk[pi].t.end[typ], im.prefix + new_t))
+  let is_field = pk == ast.N_FIELD
+  for u0 in obj_uses(g, &md, v):
+    var u = u0
+    let up = md.par[u]
+    if is_field and up > 0 and g.pk[pi].t.k[up] == ast.N_KEYVALUE and g.pk[pi].t.a[up] == u: return []
+    if up > 0 and g.pk[pi].t.k[up] == ast.N_SELECTOR and g.pk[pi].t.b[up] == u: u = up
+    let un = md.par[u]
+    if un <= 0 or g.pk[pi].t.k[un] != ast.N_UNARY or g.pk[pi].t.f[un] != scan.T_AND: return []
+    let call = md.par[un]
+    if call <= 0 or g.pk[pi].t.k[call] != ast.N_CALL or ast.count(g.pk[pi].t, g.pk[pi].t.b[call]) == 0 or ast.item(g.pk[pi].t, g.pk[pi].t.b[call], 0) != un: return []
+    let fo = vet.callee(g, pi, call)
+    if not in_atomic(g, fo): return []
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+    var after = g.pk[pi].t.end[u]
+    if args.len > 1: after = g.pk[pi].t.pos[args[1]]
+    var verb = g.oname[fo] + ""
+    if verb.endswith(new_t): verb = verb[0..verb.len - new_t.len]
+    # (golangci-lint keeps only the edits in the diagnostic's file)
+    if g.pk[pi].t.file[call] == fi:
+      eds.push(ed_del(g.pk[pi].t.pos[call], g.pk[pi].t.pos[u]))
+      eds.push(ed(g.pk[pi].t.end[u], after, "." + verb + "("))
+  if md.fver[fi] < 19: return []
+  let old_s = tc.type_str(&g, fs, old_t, "")
+  md.ftext = "var " + g.oname[v] + " " + old_s + " may be simplified using atomic." + new_t
+  md.fjson = fix_json("Replace " + old_s + " by atomic." + new_t, eds)
+  return [fi, 1 if local else 0, g.pk[pi].t.pos[def]]
