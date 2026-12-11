@@ -10,10 +10,11 @@ import doc
 import vet
 import t2_nonamed
 import t2_prealloc
+import t2_wrapcheck
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "prealloc"]
+  return ["nonamedreturns", "prealloc", "wrapcheck"]
 
 fn wanted(c: cfg.Cfg) -> Bool:
   for n in names():
@@ -23,3 +24,4 @@ fn wanted(c: cfg.Cfg) -> Bool:
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: vet.Walk, var issues: [pkg.Issue]):
   if cfg.is_enabled(c, "nonamedreturns"): t2_nonamed.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "prealloc"): t2_prealloc.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "wrapcheck"): t2_wrapcheck.run(&g, fs, pi, p, c, w, &issues)

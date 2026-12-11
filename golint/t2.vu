@@ -7,6 +7,7 @@ import cfg
 import doc
 import scan
 import vet
+import depguard
 
 # ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
 
@@ -257,3 +258,392 @@ fn write_fields(t: ast.Ast, l: Int, sep: Str, iface: Bool, var b: [Str]):
       continue
     if named: b.push(" ")
     write_expr(t, ty, &b)
+
+# ---- types.TypeString and types.ObjectString with the nil qualifier (full package paths). Where the
+# declaration's syntax is known (hp, hn: a package and a type expression in its tree), it gives what
+# tc's types don't keep: parameter names, `any`, `byte` and `rune`.
+
+fn hint_kid(g: tc.Prog, hp: Int, hn: Int, kind: Int, which: Int) -> Int:
+  if hp < 0 or hn <= 0: return 0
+  var x = hn
+  while g.pk[hp].t.k[x] == ast.N_PAREN: x = g.pk[hp].t.a[x]
+  if g.pk[hp].t.k[x] != kind: return 0
+  if which == 0: return g.pk[hp].t.a[x]
+  if which == 1: return g.pk[hp].t.b[x]
+  return x
+
+fn hint_name(g: tc.Prog, hp: Int, hn: Int) -> Str:
+  if hp < 0 or hn <= 0: return ""
+  var x = hn
+  while g.pk[hp].t.k[x] == ast.N_PAREN: x = g.pk[hp].t.a[x]
+  if g.pk[hp].t.k[x] != ast.N_IDENT: return ""
+  return g.pk[hp].t.names[g.pk[hp].t.s[x]] + ""
+
+fn type_string(var g: tc.Prog, fs: Fs, t: Int, hp: Int, hn: Int) -> Str:
+  if t <= 0: return "invalid type"
+  let kk = g.tk[t]
+  let hname = hint_name(g, hp, hn)
+  let an = alias_name(&g, fs, hp, hn)
+  if an != "": return an
+  if kk == tc.TY_BASIC:
+    if t == tc.B_UINT8 and hname == "byte": return "byte"
+    if t == tc.B_INT32 and hname == "rune": return "rune"
+    return tc.type_str(&g, fs, t, "")
+  if kk == tc.TY_NAMED:
+    var o = g.ta[t]
+    var s = g.oname[o] + ""
+    let opi = g.opkg[o]
+    if opi >= 0: s = pkg_path(g, opi) + "." + s
+    let args = tc.tlist(g, t)
+    if args.len > 0:
+      s += "["
+      for i in 0..args.len:
+        if i > 0: s += ", "
+        s += type_string(&g, fs, args[i], -1, 0)
+      s += "]"
+    return s
+  if kk == tc.TY_PTR: return "*" + type_string(&g, fs, g.ta[t], hp, hint_kid(g, hp, hn, ast.N_STAR, 0))
+  if kk == tc.TY_SLICE: return "[]" + type_string(&g, fs, g.ta[t], hp, hint_kid(g, hp, hn, ast.N_ARRAYTYPE, 1))
+  if kk == tc.TY_ARRAY: return "[{g.tb[t]}]" + type_string(&g, fs, g.ta[t], hp, hint_kid(g, hp, hn, ast.N_ARRAYTYPE, 1))
+  if kk == tc.TY_MAP: return "map[" + type_string(&g, fs, g.ta[t], hp, hint_kid(g, hp, hn, ast.N_MAPTYPE, 0)) + "]" + type_string(&g, fs, g.tb[t], hp, hint_kid(g, hp, hn, ast.N_MAPTYPE, 1))
+  if kk == tc.TY_CHAN:
+    let e = type_string(&g, fs, g.ta[t], hp, hint_kid(g, hp, hn, ast.N_CHANTYPE, 0))
+    if g.tb[t] == 1: return "chan<- " + e
+    if g.tb[t] == 2: return "<-chan " + e
+    return "chan " + e
+  if kk == tc.TY_FUNC: return "func" + sig_string(&g, fs, t, hp, hint_kid(g, hp, hn, ast.N_FUNCTYPE, 2))
+  if kk == tc.TY_TPARAM: return g.oname[g.ta[t]] + ""
+  if kk == tc.TY_IFACE:
+    let ms = tc.tlist(g, t)
+    if ms.len == 0 and g.tb[t] <= 0:
+      if g.ta[t] == 1: return "comparable"
+      if hname == "any": return "any"
+      return "interface{{}}"
+    var s = "interface{{"
+    var first = true
+    for m in ms:
+      if not first: s += "; "
+      first = false
+      let mt = tc.obj_type(&g, fs, m)
+      var mh = 0
+      let mp = g.opkg[m]
+      if mp >= 0 and g.odecl[m] > 0: mh = g.pk[mp].t.b[g.odecl[m]]
+      s += g.oname[m] + sig_string(&g, fs, mt, mp, mh)
+    if g.tb[t] > 0:
+      for e in tc.tlist(g, g.tb[t]):
+        if not first: s += "; "
+        first = false
+        s += type_string(&g, fs, e, -1, 0)
+    return s + "}}"
+  if kk == tc.TY_STRUCT:
+    var s = "struct{{"
+    let fl = tc.tlist(g, t)
+    for i in 0..fl.len:
+      if i > 0: s += "; "
+      let f = fl[i]
+      let ft = tc.obj_type(&g, fs, f)
+      let fp = g.opkg[f]
+      var fh = 0
+      if fp >= 0 and g.odecl[f] > 0: fh = g.pk[fp].t.b[g.odecl[f]]
+      if g.orecv[f] != 1: s += g.oname[f] + " "
+      s += type_string(&g, fs, ft, fp, fh)
+      if fp >= 0 and g.odecl[f] > 0:
+        let tag = g.pk[fp].t.c[g.odecl[f]]
+        if tag > 0: s += " " + go_quote(tc.unquote(g.pk[fp].t.names[g.pk[fp].t.s[tag]]))
+    return s + "}}"
+  return tc.type_str(&g, fs, t, "")
+
+# strconv.Quote (printable ASCII kept, the rest escaped as Go does for the common cases)
+fn go_quote(s: Str) -> Str:
+  var out = "\""
+  for cp in s.codes():
+    if cp == 34: out += "\\\""
+    elif cp == 92: out += "\\\\"
+    elif cp == 10: out += "\\n"
+    elif cp == 9: out += "\\t"
+    elif cp == 13: out += "\\r"
+    elif cp < 32 or cp == 127:
+      let hx = "0123456789abcdef"
+      out += "\\x" + hx[cp >> 4..(cp >> 4) + 1] + hx[cp & 15..(cp & 15) + 1]
+    else: out += chr(cp)
+  return out + "\""
+
+# A signature "(names types) results"; hn is its N_FUNCTYPE (0: unknown, no names)
+fn sig_string(var g: tc.Prog, fs: Fs, ft: Int, hp: Int, hn: Int) -> Str:
+  if ft <= 0 or g.tk[ft] != tc.TY_FUNC: return "()"
+  let ps = tc.tlist(g, g.ta[ft])
+  let rs = tc.tlist(g, g.tb[ft])
+  let variadic = tc.tlist(g, ft).len > 0
+  var pn: [Str] = []
+  var ph: [Int] = []
+  var rn: [Str] = []
+  var rh: [Int] = []
+  if hp >= 0 and hn > 0:
+    field_hints(g, hp, g.pk[hp].t.b[hn], &pn, &ph)
+    field_hints(g, hp, g.pk[hp].t.c[hn], &rn, &rh)
+  var s = "("
+  for i in 0..ps.len:
+    if i > 0: s += ", "
+    if i < pn.len and pn[i] != "": s += pn[i] + " "
+    let h = ph[i] if i < ph.len else 0
+    if variadic and i == ps.len - 1 and g.tk[ps[i]] == tc.TY_SLICE: s += "..." + type_string(&g, fs, g.ta[ps[i]], hp, hint_kid(g, hp, h, ast.N_ELLIPSIS, 0))
+    else: s += type_string(&g, fs, ps[i], hp, h)
+  s += ")"
+  if rs.len == 0: return s
+  let named = rn.len > 0 and rn[0] != ""
+  if rs.len == 1 and not named: return s + " " + type_string(&g, fs, rs[0], hp, rh[0] if rh.len > 0 else 0)
+  s += " ("
+  for i in 0..rs.len:
+    if i > 0: s += ", "
+    if i < rn.len and rn[i] != "": s += rn[i] + " "
+    s += type_string(&g, fs, rs[i], hp, rh[i] if i < rh.len else 0)
+  return s + ")"
+
+fn field_hints(g: tc.Prog, hp: Int, l: Int, var names: [Str], var hints: [Int]):
+  if l <= 0: return
+  let t = g.pk[hp].t
+  for f in ast.items(t, l):
+    if t.a[f] > 0 and ast.count(t, t.a[f]) > 0:
+      for x in ast.items(t, t.a[f]):
+        names.push(t.names[t.s[x]] + "")
+        hints.push(t.b[f])
+    else:
+      names.push("")
+      hints.push(t.b[f])
+
+fn is_pkg_level(var g: tc.Prog, fs: Fs, o: Int) -> Bool:
+  let opi = g.opkg[o]
+  if opi < 0: return false
+  let name = g.oname[o] + ""
+  return tc.scope_get(&g, fs, opi, name) == o
+
+# types.ObjectString(obj, nil); xt: the type of the selector's operand, for a method of an unnamed
+# interface (its receiver)
+fn obj_string(var g: tc.Prog, fs: Fs, o: Int, xt: Int) -> Str:
+  return obj_string2(&g, fs, o, xt, 0)
+
+# st: the selector's type (a method of an instantiated generic type: its signature with the type
+# arguments)
+fn obj_string2(var g: tc.Prog, fs: Fs, o: Int, xt: Int, st: Int) -> Str:
+  if o < 0: return "<nil>"
+  let kk = g.ok[o]
+  let opi = g.opkg[o]
+  let d = g.odecl[o]
+  var dk = 0
+  if opi >= 0 and d > 0: dk = g.pk[opi].t.k[d]
+  if kk == tc.O_FUNC:
+    var ft = tc.obj_type(&g, fs, o)
+    var s = "func "
+    var hn = 0
+    if dk == ast.N_FUNCDECL:
+      hn = g.pk[opi].t.c[d]
+      let recv = g.pk[opi].t.a[d]
+      if recv > 0 and ast.count(g.pk[opi].t, recv) > 0:
+        let rte = g.pk[opi].t.b[ast.item(g.pk[opi].t, recv, 0)]
+        var base = rte
+        var star = false
+        while g.pk[opi].t.k[base] == ast.N_PAREN or g.pk[opi].t.k[base] == ast.N_STAR:
+          if g.pk[opi].t.k[base] == ast.N_STAR: star = true
+          base = g.pk[opi].t.a[base]
+        var inst = 0
+        if g.pk[opi].t.k[base] == ast.N_INDEX and xt > 0:
+          inst = xt
+          if g.tk[inst] == tc.TY_PTR: inst = g.ta[inst]
+          if g.tk[inst] != tc.TY_NAMED or tc.tlist(g, inst).len == 0: inst = 0
+        if inst > 0:
+          s += "(" + ("*" if star else "") + type_string(&g, fs, inst, -1, 0) + ")."
+          if st > 0 and g.tk[st] == tc.TY_FUNC: ft = st
+        else: s += "(" + recv_string(g, opi, rte) + ")."
+      elif opi >= 0: s += pkg_path(g, opi) + "."
+    elif dk == ast.N_FIELD:
+      hn = g.pk[opi].t.b[d]
+      let owner = g.mowner.get(o, -1)
+      if owner >= 0:
+        let ot = tc.obj_type(&g, fs, owner)
+        s += "(" + type_string(&g, fs, ot, -1, 0) + ")."
+      elif xt > 0:
+        if g.tk[xt] == tc.TY_NAMED: s += "(" + type_string(&g, fs, xt, -1, 0) + ")."
+        else: s += "(interface)."
+    elif opi >= 0: s += pkg_path(g, opi) + "."
+    s += g.oname[o]
+    if dk == ast.N_FUNCDECL and hn > 0 and g.pk[opi].t.a[hn] > 0: s += tparams_string(&g, fs, opi, g.pk[opi].t.a[hn])
+    return s + sig_string(&g, fs, ft, opi, hn)
+  if kk == tc.O_VAR:
+    let vt = tc.obj_type(&g, fs, o)
+    var hn = 0
+    var hp = opi
+    if dk == ast.N_FIELD or dk == ast.N_VALUESPEC: hn = g.pk[opi].t.b[d]
+    if hn <= 0 and (dk == ast.N_VALUESPEC or dk == ast.N_ASSIGN): value_hint(&g, fs, o, &hp, &hn)
+    if g.oaux[o] == 7: return "field " + g.oname[o] + " " + type_string(&g, fs, vt, opi, hn)
+    var s = "var "
+    if is_pkg_level(&g, fs, o): s += pkg_path(g, opi) + "."
+    return s + g.oname[o] + " " + type_string(&g, fs, vt, hp, hn)
+  if kk == tc.O_TYPE:
+    let tt = tc.obj_type(&g, fs, o)
+    var s = "type "
+    if opi >= 0 and is_pkg_level(&g, fs, o): s += pkg_path(g, opi) + "."
+    s += g.oname[o]
+    if tt > 0 and g.tk[tt] == tc.TY_NAMED:
+      let u = under(&g, fs, tt)
+      var uh = 0
+      if dk == ast.N_TYPESPEC: uh = g.pk[opi].t.c[d]
+      return s + " " + type_string(&g, fs, u, opi, uh)
+    return s
+  return g.oname[o] + ""
+
+fn recv_string(g: tc.Prog, pi: Int, te: Int) -> Str:
+  let t = g.pk[pi].t
+  let kk = t.k[te]
+  if kk == ast.N_PAREN: return recv_string(g, pi, t.a[te])
+  if kk == ast.N_STAR: return "*" + recv_string(g, pi, t.a[te])
+  if kk == ast.N_INDEX:
+    var s = recv_string(g, pi, t.a[te]) + "["
+    var i = 0
+    for x in ast.items(t, t.b[te]):
+      if i > 0: s += ", "
+      s += t.names[t.s[x]] + ""
+      i += 1
+    return s + "]"
+  if kk == ast.N_IDENT: return pkg_path(g, pi) + "." + t.names[t.s[te]]
+  return "?"
+
+fn tparams_string(var g: tc.Prog, fs: Fs, pi: Int, l: Int) -> Str:
+  var s = "["
+  var i = 0
+  for f in ast.items(g.pk[pi].t, l):
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.a[f]):
+      if i > 0: s += ", "
+      s += g.pk[pi].t.names[g.pk[pi].t.s[x]] + ""
+      i += 1
+    let te = g.pk[pi].t.b[f]
+    s += " " + qual_expr(&g, fs, pi, te)
+  return s + "]"
+
+# gobwas/glob without separators ('*' and '?' match '/' too)
+fn glob(p: Str, s: Str) -> Bool:
+  return gmatch(p, 0, s, 0)
+
+fn gmatch(p: Str, pi: Int, s: Str, si: Int) -> Bool:
+  if pi >= p.len: return si == s.len
+  let c = p[pi]
+  if c == '*':
+    var q = pi + 1
+    while q < p.len and p[q] == '*': q += 1
+    var k = si
+    while k <= s.len:
+      if gmatch(p, q, s, k): return true
+      k += 1
+    return false
+  if c == '?':
+    if si >= s.len: return false
+    return gmatch(p, pi + 1, s, si + depguard.rune_len(s, si))
+  if c == '[':
+    if si >= s.len: return false
+    let cm = depguard.class_match(p, pi, s, si)
+    if cm[0] < 0 or cm[1] == 0: return false
+    return gmatch(p, cm[0], s, si + depguard.rune_len(s, si))
+  if c == '{':
+    let e = depguard.brace_end(p, pi)
+    if e < 0: return false
+    let rest = p[e + 1..p.len]
+    for alt in depguard.alternatives(p, pi, e):
+      if gmatch(alt + rest, 0, s, si): return true
+    return false
+  var pc = pi
+  if c == '\\' and pi + 1 < p.len: pc = pi + 1
+  if si >= s.len or s[si] != p[pc]: return false
+  return gmatch(p, pc + 1, s, si + 1)
+
+# The alias a type expression names (types prints an alias by its name), "" if it names none.
+fn alias_name(var g: tc.Prog, fs: Fs, hp: Int, hn: Int) -> Str:
+  if hp < 0 or hn <= 0: return ""
+  var x = hn
+  while g.pk[hp].t.k[x] == ast.N_PAREN: x = g.pk[hp].t.a[x]
+  let xk = g.pk[hp].t.k[x]
+  var o = -1
+  if xk == ast.N_IDENT:
+    let name = g.pk[hp].t.names[g.pk[hp].t.s[x]] + ""
+    o = tc.scope_get(&g, fs, hp, name)
+  elif xk == ast.N_SELECTOR and g.pk[hp].t.k[g.pk[hp].t.a[x]] == ast.N_IDENT:
+    let pn = g.pk[hp].t.names[g.pk[hp].t.s[g.pk[hp].t.a[x]]] + ""
+    let sn = g.pk[hp].t.names[g.pk[hp].t.s[g.pk[hp].t.b[x]]] + ""
+    let fi = g.pk[hp].t.file[x]
+    let q = tc.file_import(&g, fs, hp, fi, pn)
+    if q < 0: return ""
+    o = tc.scope_get(&g, fs, q, sn)
+  else: return ""
+  if o < 0 or g.ok[o] != tc.O_TYPE: return ""
+  let op = g.opkg[o]
+  let d = g.odecl[o]
+  if op < 0 or d <= 0 or g.pk[op].t.k[d] != ast.N_TYPESPEC or g.pk[op].t.f[d] != 1: return ""
+  return pkg_path(g, op) + "." + g.oname[o]
+
+# A constraint as types prints it: names qualified with their package's path.
+fn qual_expr(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Str:
+  if n <= 0: return ""
+  let kk = g.pk[pi].t.k[n]
+  if kk == ast.N_IDENT:
+    let name = g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+    if tc.scope_get(&g, fs, pi, name) >= 0: return pkg_path(g, pi) + "." + name
+    return name
+  if kk == ast.N_SELECTOR and g.pk[pi].t.k[g.pk[pi].t.a[n]] == ast.N_IDENT:
+    let pn = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[n]]] + ""
+    let fi = g.pk[pi].t.file[n]
+    let q = tc.file_import(&g, fs, pi, fi, pn)
+    if q >= 0: return pkg_path(g, q) + "." + g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[n]]]
+  if kk == ast.N_BINARY:
+    let a = qual_expr(&g, fs, pi, g.pk[pi].t.a[n])
+    return a + " " + scan.tok_str(g.pk[pi].t.f[n]) + " " + qual_expr(&g, fs, pi, g.pk[pi].t.b[n])
+  if kk == ast.N_UNARY: return scan.tok_str(g.pk[pi].t.f[n]) + qual_expr(&g, fs, pi, g.pk[pi].t.a[n])
+  if kk == ast.N_INDEX:
+    var s = qual_expr(&g, fs, pi, g.pk[pi].t.a[n]) + "["
+    var i = 0
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.b[n]):
+      if i > 0: s += ", "
+      s += qual_expr(&g, fs, pi, x)
+      i += 1
+    return s + "]"
+  return expr_string(g, pi, n)
+
+# The syntax of a variable's function type when it has no type written: its initializer's (a function
+# literal, or a function named by it).
+fn value_hint(var g: tc.Prog, fs: Fs, o: Int, var hp: Int, var hn: Int):
+  let opi = g.opkg[o]
+  let d = g.odecl[o]
+  let id = g.onode[o]
+  var lhs = -1
+  var rhs = -1
+  if g.pk[opi].t.k[d] == ast.N_VALUESPEC:
+    lhs = g.pk[opi].t.a[d]
+    rhs = g.pk[opi].t.c[d]
+  else:
+    lhs = g.pk[opi].t.a[d]
+    rhs = g.pk[opi].t.b[d]
+  if lhs <= 0 or rhs <= 0: return
+  let ls = ast.items(g.pk[opi].t, lhs)
+  let rs = ast.items(g.pk[opi].t, rhs)
+  if ls.len != rs.len: return
+  for i in 0..ls.len:
+    if ls[i] != id: continue
+    var v = rs[i]
+    while g.pk[opi].t.k[v] == ast.N_PAREN: v = g.pk[opi].t.a[v]
+    let vk = g.pk[opi].t.k[v]
+    if vk == ast.N_FUNCLIT:
+      hp = opi
+      hn = g.pk[opi].t.a[v]
+      return
+    if vk == ast.N_IDENT or vk == ast.N_SELECTOR:
+      let fo = obj_of(g, opi, v)
+      if fo < 0: return
+      let fp = g.opkg[fo]
+      let fd = g.odecl[fo]
+      if fp < 0 or fd <= 0: return
+      if g.ok[fo] == tc.O_VAR and (g.pk[fp].t.k[fd] == ast.N_FIELD or g.pk[fp].t.k[fd] == ast.N_VALUESPEC) and g.pk[fp].t.b[fd] > 0:
+        hp = fp
+        hn = g.pk[fp].t.b[fd]
+        return
+      if g.ok[fo] != tc.O_FUNC: return
+      if g.pk[fp].t.k[fd] == ast.N_FUNCDECL:
+        hp = fp
+        hn = g.pk[fp].t.c[fd]
+    return

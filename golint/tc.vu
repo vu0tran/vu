@@ -2297,6 +2297,8 @@ fn call(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
     ats.push(expr(&g, fs, pi, fi, args[i], h))
   var res = g.tb[u]
   let fo = generic_func(g, pi, fun)
+  # (f(g()) with g's several results: each result is an argument)
+  if fo >= 0 and ats.len == 1 and ats[0] > 0 and g.tk[ats[0]] == TY_TUPLE: ats = tlist(g, ats[0])
   if fo >= 0:
     # infer the type arguments from the arguments
     var tps: [Int] = []
