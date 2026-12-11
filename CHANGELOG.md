@@ -16889,6 +16889,17 @@ Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
 - The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
 - Not measured on a large real repository.
 
+## LeakSanitizer at a panic: moved values kept in globals too (branch vu-lsan-keep)
+
+targeted/4652 (a panic in a function a Str had just moved into) failed again on ubuntu-24.04 CI, in
+two PRs that don't touch the compiler, with the leak of that Str reported. The copies of the last
+moved values that ASan builds keep for LeakSanitizer (92f5936b) are thread-locals; a second copy now
+goes into a ring of 64 in plain globals, which LeakSanitizer always scans. Not reproduced here
+(LeakSanitizer doesn't run on macOS): the explanation (its static-TLS scan missing the thread-locals
+on some runs) is a guess that fits the failures (only on Linux x86-64, only some runs). Checked:
+run_quick on 76 panic and leak tests, try.sh on 4652 (ASan clean, same output); CI on Linux is the
+real check.
+
 ## vgolint: golangci-lint's `fmt` and its formatters gofumpt, gci and golines (branch vgl-fmt)
 
 golangci-lint 2.14.0's formatters, in `fmt`, in `run` ("File is not properly formatted") and in
@@ -17025,6 +17036,21 @@ evalOrder on a struct field of function type (go-critic panics there); boolExprS
 typeUnparen on expressions spanning several lines, where go/printer keeps line breaks that vgolint's
 single-line printer doesn't.
 
+## LeakSanitizer at a panic: the kept copies were optimized away (branch vu-lsan-keep2)
+
+The global ring above didn't fix targeted/4652: it failed the same way on the next Linux CI run
+(PR 50). The cause: in a one-file build `VU_G` is `static`, and a static array that is written but
+never read loses every store to dead-store elimination. Compiling 4652's C with clang -O1/-O2/-O3
+and gcc's `__SANITIZE_ADDRESS__` defined: no reference to the ring at all, with 92f5936b's
+thread-local ring as with the global one. So no copy ever existed, and the test passed or failed by
+gcc's register choice. Now each copy is followed by an empty `asm volatile` that takes the slot's
+address and clobbers memory: 7 references at each level. The global ring (a guess, wrong) is gone.
+Checked: run_quick on 153 panic, leak and move tests; try.sh on 4652. Not reproduced on Linux here
+(no Linux machine; LeakSanitizer doesn't run on macOS): CI is the check.
+
+## vgolint: golangci-lint's `fmt` and its formatters gofumpt, gci and golines (branch vgl-fmt)
+
+
 ## vgolint: the remaining drop-in gaps (branch vgl-misc)
 
 vgl-fmt and vgl-gocritic merged, then six parts: goimports' import fixing, gocritic's two regexp
@@ -17044,6 +17070,11 @@ Before, goimports only gave the result for code that compiles (package names fro
 checker). Formatters' issues in cgo files are reported too, as golangci-lint reports them with cgo
 on: positions in cgo's output (the JSON offset counts cgo's header and `import "C"`'s rewrite), no
 fixes; `run --fix` formats those files.
+
+Not done or not the same: swaggo (an enabled swaggo is skipped with a warning); goimports in `fmt`
+doesn't add missing imports or remove unused ones (gofumpt's testdata with goimports enabled
+differs for that); a file that doesn't parse gets only go/parser's first error, without "(and N
+more errors)". Not checked: Windows, and code outside the four modules and the cases above.
 
 - x/tools' own imports test sources (150 files, 882 diff lines), 20 hand-written cases, 360 package
   folders from the module cache with imports dropped, thinned or padded (953 files): `fmt -d`
