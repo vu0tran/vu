@@ -44,6 +44,7 @@ import gofmt
 import goimports
 import gofumpt
 import gci
+import golines
 import fmtcmd
 import metafmt
 
@@ -169,6 +170,7 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
   if cfg.is_enabled(c, "gofumpt"): gofumpt_issues(c, p, &issues)
   if cfg.is_enabled(c, "gci"): gci_issues(c, metafmt.gci_opts(c), p, &issues)
+  if cfg.is_enabled(c, "golines"): golines_issues(c, p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
   # (revive's rules read go/parser's object resolution, which ineffassign computes when it runs)
   if cfg.is_enabled(c, "revive") and p.pobj.len == 0:
@@ -470,6 +472,15 @@ fn gofumpt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
     if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
     if imports_c(p.t, p.roots[fi]): continue
     let _ = gofumpt.file_issues(p.srcs[fi], fi, o, &issues)
+
+# golines' issues
+fn golines_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
+  let o = metafmt.golines_opts(c)
+  for fi in 0..p.paths.len:
+    if c.gen_mode == "strict" and p.strict_gen[fi]: continue
+    if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
+    if imports_c(p.t, p.roots[fi]): continue
+    let _ = golines.file_issues(p.srcs[fi], fi, o, &issues)
 
 # gci's issues
 fn gci_issues(c: cfg.Cfg, o: gci.Opts, p: pkg.Pkg, var issues: [pkg.Issue]):

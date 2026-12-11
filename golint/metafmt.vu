@@ -9,6 +9,7 @@ import fparse
 import gofmt
 import gofumpt
 import gci
+import golines
 import goimports
 
 type FCfg:
@@ -19,13 +20,14 @@ type FCfg:
   pnames: {Str: Str}    # goimports: each import path's package name
   fumpt: gofumpt.Opts
   gci: gci.Opts
+  golines: golines.Opts
 
 fn order() -> [Str]:
   return ["gofmt", "gofumpt", "goimports", "swaggo", "gci", "golines"]
 
 # What vgolint formats with (swaggo isn't ported).
 fn implemented(n: Str) -> Bool:
-  return n in ["gofmt", "gofumpt", "goimports", "gci"]
+  return n in ["gofmt", "gofumpt", "goimports", "gci", "golines"]
 
 # The settings node of a formatter: formatters.settings.NAME (the MetaFormatter reads only those,
 # and golangci-lint copies them over the linter settings of every enabled formatter).
@@ -76,6 +78,11 @@ fn gci_opts(c: cfg.Cfg) -> gci.Opts:
   let s = fsettings(c, "gci")
   return gci.opts(gci_sections(c), doc.bool_of(c.d, doc.get(c.d, s, "custom-order"), false), doc.bool_of(c.d, doc.get(c.d, s, "no-lex-order"), false), c.gci_mod, c.gci_cwd_mod)
 
+fn golines_opts(c: cfg.Cfg) -> golines.Opts:
+  let s = fsettings(c, "golines")
+  let d = c.d
+  return golines.Opts(doc.int_of(d, doc.get(d, s, "max-len"), 100), doc.int_of(d, doc.get(d, s, "tab-len"), 4), doc.bool_of(d, doc.get(d, s, "shorten-comments"), false), doc.bool_of(d, doc.get(d, s, "reformat-tags"), true), doc.bool_of(d, doc.get(d, s, "chain-split-dots"), true))
+
 fn fcfg(c: cfg.Cfg, enabled: [Str]) -> FCfg:
   let g = gci_opts(c)
   var names: [Str] = []
@@ -90,7 +97,7 @@ fn fcfg(c: cfg.Cfg, enabled: [Str]) -> FCfg:
   let local = ",".join(doc.strs_of(c.d, doc.get(c.d, fsettings(c, "goimports"), "local-prefixes")))
   var go = gci.Opts([], g.err + "")
   for x in g.sections: go.sections.push(gci.Sec(x.kind + "", x.prefix + ""))
-  return FCfg(names, simplify, rules, local, {}, fumpt_opts(c), go)
+  return FCfg(names, simplify, rules, local, {}, fumpt_opts(c), go, golines_opts(c))
 
 # go/parser's "LINE:COL: msg" for fparse's "OFFSET: msg"
 fn parse_err(src: Str, err: Str) -> Str:
@@ -121,6 +128,9 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, var err: Str) -> Str:
   elif name == "goimports":
     out = goimports.process(src, fc.local, fc.pnames, &e)
     if e.len > 0: err = path + ":" + parse_err(src, e)
+  elif name == "golines":
+    out = golines.format(src, fc.golines, &e)
+    if e.len > 0: err = e + ""
   elif name == "gci":
     out = gci.format(src, path, fc.gci, &e)
     if e.len > 0: err = e + ""

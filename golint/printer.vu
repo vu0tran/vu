@@ -449,7 +449,7 @@ fn intersperse_comments(var p: Pr, t: FT, next: Ps, tok: Int) -> Int:
       cts.push(t.s[at(t, gl, i)] + "")
     var changed = false
     let first = at(t, gl, 0)
-    if tok != T_IDENT and p.last_tok != K_IMPORT and pos_for(t, t.p0[first]).col == 1 and same_ps(pos_for(t, fparse.nend(t, g) + 1), next):
+    if not t.nodoc and tok != T_IDENT and p.last_tok != K_IMPORT and pos_for(t, t.p0[first]).col == 1 and same_ps(pos_for(t, fparse.nend(t, g) + 1), next):
       var nts: [Str] = []
       let did = doccmt.format_doc(cts, &nts)
       changed = true

@@ -110,6 +110,10 @@ type FT:
   size: Int
   root: Int
   lmap: [Int] = []    # (for the printer: each offset's line, when built)
+  src: Str = ""       # (golines: the source, and its comments by start and end offset)
+  cstart: {Int: Int} = {}
+  cend: {Int: Int} = {}
+  nodoc: Bool = false # (golines: print without reformatting doc comments, as dst's restorer does)
 
 fn new_ft() -> FT:
   var t = FT([], [], [], [], [], [], [], [], [], [], [], [], [], [0], 0, -1)

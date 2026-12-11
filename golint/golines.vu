@@ -1,0 +1,1097 @@
+# golines as golangci-lint 2.14.0 runs it: github.com/golangci/golines v0.15.0's shorten.Process.
+#
+# Process formats the file (go/format.Source), then in rounds (at most 21) puts an annotation line
+# ("//golines:shorten:LENGTH") before every line longer than max-len (tabs counted as tab-len), parses
+# the file into dave/dst's decorated tree, sets line breaks before and after the nodes of the
+# annotated lines (call arguments, parameters, composite literal elements, case lists, && and ||
+# operands, chained calls), aligns struct tags, and prints it again; it stops when no line got
+# shorter. Then the annotations go, long comments are rewrapped (shorten-comments) and the file is
+# formatted once more.
+#
+# dst keeps, for every node, the line breaks before and after it ("Before", "After": none, a new
+# line, an empty line) and its comments; restoring it gives every token a position that keeps them,
+# and go/printer breaks lines where positions change lines. Here the tree is fparse's, and a line
+# break is set the same way: in the line table, between the tokens around the node (after a
+# separating comma), with the number of line breaks the restorer emits for the two sides (a side
+# golines didn't touch keeps the source's).
+
+import fparse
+import gofmt
+import gofumpt
+import printer
+import doccmt
+import pkg
+from fparse import FT, LABELED, IMPORTSPEC, npos, nend, llen, at, IDENT, BASIC, CALL, SELECTOR, BINARY, COMPOSITE, FUNCLIT, FUNCTYPE, IFACETYPE, KEYVALUE, STRUCTTYPE, UNARY, FIELD, FIELDLIST, ASSIGN, BLOCK, CASE, COMM, DECLSTMT, DEFER, EXPRSTMT, FOR, GO, IF, RANGE, RETURN, SELECT, SWITCH, TYPESWITCH, VALUESPEC, TYPESPEC, GENDECL, FUNCDECL, ARRAYTYPE, CHANTYPE, MAPTYPE, STAR, COMMENT, GROUP
+from scan import T_LAND, T_LOR
+
+type Opts:
+  max_len: Int
+  tab_len: Int
+  shorten_comments: Bool
+  reformat_tags: Bool
+  chain_split_dots: Bool
+
+const PREFIX = "//golines:shorten:"
+
+# ---- annotations (shorten/annotations.go, internal/annotation)
+
+fn line_length(line: Str, tab_len: Int) -> Int:
+  var n = 0
+  var i = 0
+  while i < line.len:
+    let c = line[i]
+    if c == '\t': n += tab_len
+    elif c < 0x80 or c >= 0xC0: n += 1
+    i += 1
+  return n
+
+fn trim_st(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and (s[a] == ' ' or s[a] == '\t'): a += 1
+  while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t'): b -= 1
+  return s[a..b]
+
+fn is_annotation(line: Str) -> Bool:
+  return trim_st(line).startswith(PREFIX)
+
+fn is_comment_line(line: Str) -> Bool:
+  return trim_st(line).startswith("//")
+
+fn parse_annotation(line: Str) -> Int:
+  if not is_annotation(line): return -1
+  let parts = line.split(":")
+  if parts.len < 3: return -1
+  var rest = parts[2]
+  for k in 3..parts.len: rest += ":" + parts[k]
+  return atoi(rest)
+
+# strconv.Atoi (-1 when it isn't a number)
+fn atoi(s: Str) -> Int:
+  if s.len == 0: return -1
+  var i = 0
+  var neg = false
+  if s[0] == '+' or s[0] == '-':
+    neg = s[0] == '-'
+    i = 1
+    if s.len == 1: return -1
+  var v = 0
+  while i < s.len:
+    if s[i] < '0' or s[i] > '9': return -1
+    v = v * 10 + int(s[i] - '0')
+    if v > 1000000000000: return -1
+    i += 1
+  if neg: return -v
+  return v
+
+fn annotate(lines: [Str], o: Opts, var n: Int) -> [Str]:
+  var out: [Str] = []
+  n = 0
+  var prev = -1
+  for line in lines:
+    let length = line_length(line, o.tab_len)
+    if prev > -1:
+      if length <= o.max_len: out.pop()
+      elif length < prev:
+        out[out.len - 1] = PREFIX + "{length}"
+        n += 1
+    elif not is_comment_line(line) and length > o.max_len:
+      out.push(PREFIX + "{length}")
+      n += 1
+    out.push(line + "")
+    prev = parse_annotation(line)
+  return out
+
+fn remove_annotations(content: Str) -> Str:
+  var keep: [Str] = []
+  for l in content.split("\n"):
+    if not is_annotation(l): keep.push(l + "")
+  return "\n".join(keep)
+
+# ---- struct tags with several entries (tags.HasMultipleEntries): `( *[a-zA-Z0-9_-]+:".*" *){2,}`
+
+fn tag_key_char(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
+
+fn entries_from(s: Str, i0: Int, count: Int, var budget: Int) -> Bool:
+  budget -= 1
+  if budget < 0: return false
+  var i = i0
+  while i < s.len and s[i] == ' ': i += 1
+  let ks = i
+  while i < s.len and tag_key_char(s[i]): i += 1
+  if i == ks or i + 1 >= s.len or s[i] != ':' or s[i + 1] != '"': return false
+  # ".*": any closing quote further on (backtracking from the last, as a greedy match does)
+  var j = s.len - 1
+  while j > i + 1:
+    if s[j] == '"':
+      var k = j + 1
+      while k < s.len and s[k] == ' ': k += 1
+      if count + 1 >= 2 and k < s.len and s[k] == '`': return true
+      if entries_from(s, j + 1, count + 1, &budget): return true
+      # the spaces after the quote may belong to the next entry instead
+    j -= 1
+  return false
+
+fn line_has_multi_tags(s: Str) -> Bool:
+  var i = 0
+  while i < s.len:
+    if s[i] == '`':
+      var budget = 10000
+      if entries_from(s, i + 1, 0, &budget): return true
+    i += 1
+  return false
+
+fn has_multiple_entries(lines: [Str]) -> Bool:
+  for l in lines:
+    if line_has_multi_tags(l): return true
+  return false
+
+# ---- the walk (shorten/format.go)
+
+type Gl:
+  o: Opts
+  owner: {Int: Bool}      # the nodes whose Start decorations end with an annotation
+  before: {Int: Int}      # Before set by golines: 0 none, 1 a new line
+  after: {Int: Int}
+  tags: {Int: Str}        # struct tags golines aligned
+
+fn has(g: Gl, n: Int) -> Bool:
+  return n >= 0 and n in g.owner
+
+fn has_recursive(g: Gl, t: FT, n: Int) -> Bool:
+  if n < 0: return false
+  if has(g, n): return true
+  let k = t.k[n]
+  if k == FUNCDECL:
+    let ft = t.d[n]
+    return ft >= 0 and t.b[ft] >= 0 and has_recursive(g, t, t.b[ft])
+  if k == FIELD: return has_recursive(g, t, t.c[n])
+  if k == SELECTOR: return has(g, t.b[n]) or has(g, t.a[n])
+  if k == CALL:
+    if has_recursive(g, t, t.a[n]): return true
+    for i in 0..llen(t, t.b[n]):
+      if has(g, at(t, t.b[n], i)): return true
+    return false
+  if k == IFACETYPE: return has_recursive(g, t, t.a[n])
+  if k == FIELDLIST:
+    for i in 0..llen(t, t.a[n]):
+      if has_recursive(g, t, at(t, t.a[n], i)): return true
+    return false
+  if k == COMPOSITE:
+    for i in 0..llen(t, t.b[n]):
+      if has_recursive(g, t, at(t, t.b[n], i)): return true
+    return false
+  return false
+
+fn format_file(var g: Gl, var t: FT):
+  let dl = t.c[t.root]
+  for i in 0..llen(t, dl): format_decl(&g, &t, at(t, dl, i))
+
+fn format_decl(var g: Gl, var t: FT, d: Int):
+  if d < 0: return
+  if t.k[d] == FUNCDECL:
+    let ft = t.d[d]
+    if ft >= 0 and t.b[ft] >= 0 and has_recursive(g, t, d): format_field_list(&g, t, t.b[ft])
+    format_stmt(&g, &t, t.e[d], false)
+  elif t.k[d] == GENDECL:
+    let should = has(g, d)
+    for i in 0..llen(t, t.b[d]): format_spec(&g, &t, at(t, t.b[d], i), should)
+
+fn format_stmt(var g: Gl, var t: FT, s: Int, force: Bool):
+  if s < 0: return
+  let should = force or has(g, s)
+  let k = t.k[s]
+  if k == ASSIGN: format_exprs(&g, &t, t.b[s], should, false)
+  elif k == BLOCK: format_stmts(&g, &t, t.a[s])
+  elif k == CASE:
+    if should:
+      for i in 0..llen(t, t.a[s]):
+        let arg = at(t, t.a[s], i)
+        g.after[arg] = 1
+        format_expr(&g, &t, arg, false, false)
+    format_stmts(&g, &t, t.b[s])
+  elif k == COMM: format_stmts(&g, &t, t.b[s])
+  elif k == DECLSTMT: format_decl(&g, &t, t.a[s])
+  elif k == DEFER or k == GO: format_expr(&g, &t, t.a[s], should, false)
+  elif k == EXPRSTMT: format_expr(&g, &t, t.a[s], should, false)
+  elif k == FOR or k == RANGE: format_stmt(&g, &t, t.d[s], false)
+  elif k == IF:
+    format_expr(&g, &t, t.b[s], should, false)
+    format_stmt(&g, &t, t.c[s], false)
+    if t.a[s] >= 0: format_stmt(&g, &t, t.a[s], should)
+    if t.d[s] >= 0: format_stmt(&g, &t, t.d[s], should)
+  elif k == RETURN: format_exprs(&g, &t, t.a[s], should, false)
+  elif k == SELECT: format_stmt(&g, &t, t.a[s], false)
+  elif k == SWITCH:
+    format_stmt(&g, &t, t.c[s], false)
+    if t.b[s] >= 0: format_expr(&g, &t, t.b[s], should, false)
+  elif k == TYPESWITCH: format_stmt(&g, &t, t.c[s], false)
+
+fn format_stmts(var g: Gl, var t: FT, l: Int):
+  for i in 0..llen(t, l): format_stmt(&g, &t, at(t, l, i), false)
+
+fn format_exprs(var g: Gl, var t: FT, l: Int, force: Bool, chain: Bool):
+  for i in 0..llen(t, l): format_expr(&g, &t, at(t, l, i), force, chain)
+
+fn chain_length(t: FT, call: Int) -> Int:
+  var n = 1
+  var cur = call
+  while true:
+    let f = t.a[cur]
+    if f < 0 or t.k[f] != SELECTOR: break
+    let x = t.a[f]
+    if x < 0 or t.k[x] != CALL: break
+    cur = x
+    n += 1
+  return n
+
+fn format_list(var g: Gl, n: Int, index: Int):
+  if index == 0: g.before[n] = 1
+  else: g.before[n] = 0
+  g.after[n] = 1
+
+fn format_field_list(var g: Gl, t: FT, fl: Int):
+  for i in 0..llen(t, t.a[fl]): format_list(&g, at(t, t.a[fl], i), i)
+
+fn format_expr(var g: Gl, var t: FT, e: Int, force: Bool, chain: Bool):
+  if e < 0: return
+  let should = force or has(g, e)
+  let k = t.k[e]
+  if k == BINARY:
+    if (t.tok[e] == T_LAND or t.tok[e] == T_LOR) and should:
+      if before_value(g, t, t.b[e]) == 1: format_expr(&g, &t, t.a[e], force, chain)
+      else: g.before[t.b[e]] = 1
+    else:
+      format_expr(&g, &t, t.a[e], should, chain)
+      format_expr(&g, &t, t.b[e], should, chain)
+  elif k == CALL:
+    let child = should or has_recursive(g, t, e)
+    let fun = t.a[e]
+    let sel = fun >= 0 and t.k[fun] == SELECTOR
+    if sel and child and g.o.chain_split_dots and (chain or chain_length(t, e) > 1):
+      g.after[e] = 1
+      format_exprs(&g, &t, t.b[e], false, true)
+      format_expr(&g, &t, fun, should, true)
+    else:
+      for i in 0..llen(t, t.b[e]):
+        let arg = at(t, t.b[e], i)
+        if child: format_list(&g, arg, i)
+        format_expr(&g, &t, arg, false, chain)
+      format_expr(&g, &t, fun, should, chain)
+  elif k == COMPOSITE:
+    if should or has_recursive(g, t, e):
+      for i in 0..llen(t, t.b[e]):
+        let el = at(t, t.b[e], i)
+        if i == 0: g.before[el] = 1
+        g.after[el] = 1
+    format_exprs(&g, &t, t.b[e], false, chain)
+  elif k == FUNCLIT: format_stmt(&g, &t, t.b[e], false)
+  elif k == FUNCTYPE:
+    if should and t.b[e] >= 0: format_field_list(&g, t, t.b[e])
+  elif k == IFACETYPE:
+    let ml = t.a[e]
+    if ml >= 0:
+      for i in 0..llen(t, t.a[ml]):
+        let m = at(t, t.a[ml], i)
+        if has(g, m): format_expr(&g, &t, t.c[m], true, chain)
+  elif k == KEYVALUE: format_expr(&g, &t, t.b[e], should, chain)
+  elif k == SELECTOR: format_expr(&g, &t, t.a[e], should, chain)
+  elif k == STRUCTTYPE:
+    if g.o.reformat_tags: format_struct_tags(&g, t, t.a[e])
+  elif k == UNARY: format_expr(&g, &t, t.a[e], should, chain)
+
+fn format_spec(var g: Gl, var t: FT, sp: Int, force: Bool):
+  let should = has(g, sp) or force
+  if t.k[sp] == VALUESPEC: format_exprs(&g, &t, t.d[sp], should, false)
+  elif t.k[sp] == TYPESPEC: format_expr(&g, &t, t.d[sp], false, false)
+
+# ---- struct tags (internal/tags)
+
+fn format_struct_tags(var g: Gl, t: FT, fl: Int):
+  if fl < 0 or llen(t, t.a[fl]) == 0: return
+  var block: [Int] = []
+  for i in 0..llen(t, t.a[fl]):
+    let f = at(t, t.a[fl], i)
+    if end_of_fields_block(g, t, f):
+      align(&g, t, block)
+      block = []
+    block.push(f)
+  align(&g, t, block)
+
+fn end_of_fields_block(g: Gl, t: FT, f: Int) -> Bool:
+  var sp = Space(-1, -1, 0, false)
+  space_before(t, f, &sp)
+  if sp.count >= 2: return true
+  # a comment (not an annotation) in its Start decorations
+  for c in leading_comments(t, f):
+    if not is_annotation(t.s[c]): return true
+  return false
+
+fn type_width(t: FT, n: Int, var bad: Bool) -> Int:
+  if n < 0:
+    bad = true
+    return 0
+  let k = t.k[n]
+  if k == ARRAYTYPE: return 2 + type_width(t, t.b[n], &bad)
+  if k == CHANTYPE:
+    let w = type_width(t, t.a[n], &bad)
+    if t.tok[n] == 3: return 5 + w
+    return 7 + w
+  if k == IDENT: return t.s[n].len
+  if k == MAPTYPE: return 5 + type_width(t, t.a[n], &bad) + type_width(t, t.b[n], &bad)
+  if k == STAR: return 1 + type_width(t, t.a[n], &bad)
+  bad = true
+  return 0
+
+fn spaces(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += " "
+  return s
+
+fn rune_count(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] < 0x80 or s[i] >= 0xC0: n += 1
+  return n
+
+fn align(var g: Gl, t: FT, fields: [Int]):
+  if fields.len == 0: return
+  var max_w: {Str: Int} = {}
+  var keys: [Str] = []
+  var kvs: [{Str: Str}] = []
+  var has_kv: [Bool] = []
+  var max_type = 0
+  var invalid = false
+  for f in fields:
+    kvs.push({})
+    has_kv.push(false)
+    let fi = kvs.len - 1
+    if llen(t, t.b[f]) > 0:
+      var bad = false
+      let w = type_width(t, t.c[f], &bad)
+      if bad: invalid = true
+      elif w > max_type: max_type = w
+    let tag = t.d[f]
+    if tag < 0: continue
+    let v = t.s[tag]
+    if v.len < 2 or v[0] != '`' or v[v.len - 1] != '`': continue
+    var ok = true
+    let entries = parse_tag(v[1..v.len - 1], &ok)
+    if not ok: return
+    for en in entries:
+      let key = en[0]
+      let content = en[1]
+      let w = rune_count(content)
+      if not (key in max_w):
+        max_w[key] = w
+        keys.push(key + "")
+      elif w > max_w[key]: max_w[key] = w
+      has_kv[fi] = true
+      kvs[fi][key] = content + ""
+  for fi in 0..fields.len:
+    if not has_kv[fi]: continue
+    let f = fields[fi]
+    var comps: [Str] = []
+    let named = llen(t, t.b[f]) > 0
+    if not named and max_type > 0 and not invalid: comps.push(spaces(max_type))
+    for key in keys:
+      var used = 0
+      if key in kvs[fi]:
+        comps.push(kvs[fi][key] + "")
+        used = rune_count(kvs[fi][key])
+      else: comps.push("")
+      if named or not invalid:
+        let rem = max_w[key] - used
+        if rem > 0: comps[comps.len - 1] = comps[comps.len - 1] + spaces(rem)
+    let nv = "`" + " ".join(comps).rstrip(" ") + "`"
+    if nv != t.s[t.d[f]]: g.tags[t.d[f]] = nv
+
+# structtags' parser with golines' filler: each key's "key:\"value\"" entries (a repeated key's
+# joined with a space), in first-seen order; ok false on a syntax error
+fn parse_tag(tag0: Str, var ok: Bool) -> [[Str]]:
+  var out: [[Str]] = []
+  var idx: {Str: Int} = {}
+  var tag = tag0 + ""
+  ok = true
+  while tag.len > 0:
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..tag.len]
+    if tag.len == 0: break
+    i = 0
+    while i < tag.len and tag[i] > ' ' and tag[i] != ':' and tag[i] != '"' and tag[i] != 0x7f: i += 1
+    if i == 0 or i + 1 >= tag.len or tag[i] != ':' or tag[i + 1] != '"':
+      ok = false
+      return []
+    let name = tag[0..i]
+    tag = tag[i + 1..tag.len]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len:
+      ok = false
+      return []
+    let q = tag[0..i + 1]
+    tag = tag[i + 1..tag.len]
+    var uok = true
+    let value = unquote(q, &uok)
+    if not uok:
+      ok = false
+      return []
+    let content = name + ":" + quote(value)
+    if name in idx: out[idx[name]][1] = out[idx[name]][1] + " " + content
+    else:
+      idx[name] = out.len
+      out.push([name + "", content])
+  return out
+
+fn hexval(c: Byte) -> Int:
+  if c >= '0' and c <= '9': return int(c - '0')
+  if c >= 'a' and c <= 'f': return int(c - 'a') + 10
+  if c >= 'A' and c <= 'F': return int(c - 'A') + 10
+  return -1
+
+fn utf8_of(cp: Int) -> Str:
+  return chr(cp)
+
+# strconv.Unquote of a double-quoted Go string
+fn unquote(q: Str, var ok: Bool) -> Str:
+  ok = true
+  if q.len < 2 or q[0] != '"' or q[q.len - 1] != '"':
+    ok = false
+    return ""
+  let s = q[1..q.len - 1]
+  var out: [Byte] = []
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c == '"' or c == '\n':
+      ok = false
+      return ""
+    if c != '\\':
+      out.push(c)
+      i += 1
+      continue
+    if i + 1 >= s.len:
+      ok = false
+      return ""
+    let e = s[i + 1]
+    i += 2
+    if e == 'a': out.push(7)
+    elif e == 'b': out.push(8)
+    elif e == 'f': out.push(12)
+    elif e == 'n': out.push(10)
+    elif e == 'r': out.push(13)
+    elif e == 't': out.push(9)
+    elif e == 'v': out.push(11)
+    elif e == '\\': out.push('\\')
+    elif e == '"': out.push('"')
+    elif e >= '0' and e <= '7':
+      if i + 1 >= s.len + 0 and i + 2 > s.len:
+        ok = false
+        return ""
+      var v = int(e - '0')
+      for k in 0..2:
+        if i >= s.len or s[i] < '0' or s[i] > '7':
+          ok = false
+          return ""
+        v = v * 8 + int(s[i] - '0')
+        i += 1
+      if v > 255:
+        ok = false
+        return ""
+      out.push(byte(v))
+    elif e == 'x' or e == 'u' or e == 'U':
+      var n = 2
+      if e == 'u': n = 4
+      if e == 'U': n = 8
+      var v = 0
+      for k in 0..n:
+        if i >= s.len or hexval(s[i]) < 0:
+          ok = false
+          return ""
+        v = v * 16 + hexval(s[i])
+        i += 1
+      if e == 'x': out.push(byte(v))
+      else:
+        if v > 0x10FFFF or (v >= 0xD800 and v < 0xE000):
+          ok = false
+          return ""
+        for b in bytes(utf8_of(v)): out.push(b)
+    else:
+      ok = false
+      return ""
+  return str(out)
+
+# strconv.Quote (%q)
+fn quote(s: Str) -> Str:
+  var out = "\""
+  let hex = "0123456789abcdef"
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c < 0x80:
+      if c == '"': out += "\\\""
+      elif c == '\\': out += "\\\\"
+      elif c == 7: out += "\\a"
+      elif c == 8: out += "\\b"
+      elif c == 12: out += "\\f"
+      elif c == 10: out += "\\n"
+      elif c == 13: out += "\\r"
+      elif c == 9: out += "\\t"
+      elif c == 11: out += "\\v"
+      elif c < 32 or c == 127: out += "\\x" + hex[int(c) >> 4..(int(c) >> 4) + 1] + hex[int(c) & 15..(int(c) & 15) + 1]
+      else: out += s[i..i + 1]
+      i += 1
+      continue
+    var size = 0
+    let r = doccmt.rune_at(s, i, &size)
+    if r == 0xFFFD and size <= 1:
+      out += "\\x" + hex[int(c) >> 4..(int(c) >> 4) + 1] + hex[int(c) & 15..(int(c) & 15) + 1]
+      i += 1
+      continue
+    if is_print(r): out += s[i..i + size]
+    elif r < 0x10000:
+      out += "\\u" + hex4(r)
+    else: out += "\\U" + hex8(r)
+    i += size
+  return out + "\""
+
+fn hex4(v: Int) -> Str:
+  let h = "0123456789abcdef"
+  var s = ""
+  for k in 0..4: s = h[(v >> (4 * k)) & 15..((v >> (4 * k)) & 15) + 1] + s
+  return s
+
+fn hex8(v: Int) -> Str:
+  return hex4(v >> 16) + hex4(v & 0xFFFF)
+
+# unicode.IsPrint, near enough: not a control, a format character or a separator other than space
+fn is_print(r: Int) -> Bool:
+  if r < 0xA0: return r >= 0x20 and r < 0x7F
+  if r == 0xAD or r == 0xA0: return false
+  if r >= 0x2000 and r <= 0x200F: return false
+  if r >= 0x2028 and r <= 0x202F: return false
+  if r >= 0x205F and r <= 0x206F: return false
+  if r == 0x3000 or r == 0xFEFF or r == 0x1680 or r == 0x180E: return false
+  if r >= 0xFFF9 and r <= 0xFFFB: return false
+  if r >= 0xE000 and r <= 0xF8FF: return false
+  if r >= 0xFFFE and (r & 0xFFFE) == 0xFFFE: return false
+  return true
+
+# ---- the line breaks around nodes (dst's Before and After)
+
+type Space:
+  from: Int     # the offset where the space starts (after the token before it and its comments on that line)
+  to: Int       # where it ends (the next comment on a line of its own, or the next token)
+  count: Int    # line breaks in it (2 at most)
+  ok: Bool
+  lc: Bool = false    # it ends at a line comment on the node's line
+  op: Str = ""        # it goes on over a selector's dot or a binary operator (to the next operand)
+
+fn is_ws(c: Byte) -> Bool:
+  return c == ' ' or c == '\t' or c == '\n' or c == '\r'
+
+# the comment (COMMENT node) ending at offset e, or -1
+fn comment_ending(t: FT, e: Int) -> Int:
+  if e in t.cend: return t.cend[e]
+  return -1
+
+fn comment_starting(t: FT, s: Int) -> Int:
+  if s in t.cstart: return t.cstart[s]
+  return -1
+
+fn count_lines(t: FT, from: Int, to: Int) -> Int:
+  var n = 0
+  for i in from..to:
+    if t.src[i] == '\n': n += 1
+  if n > 2: n = 2
+  return n
+
+# the comments right before n (only spaces between), not on the line of the token before them
+fn leading_comments(t: FT, n: Int) -> [Int]:
+  var sp = Space(-1, -1, 0, false)
+  space_before(t, n, &sp)
+  var out: [Int] = []
+  if not sp.ok: return out
+  var i = sp.to
+  let end = npos(t, n) - 1
+  while i < end:
+    if is_ws(t.src[i]):
+      i += 1
+      continue
+    let c = comment_starting(t, i)
+    if c < 0: break
+    out.push(c)
+    i = nend(t, c) - 1
+  return out
+
+fn space_before(t: FT, n: Int, var sp: Space):
+  sp.ok = false
+  let s = npos(t, n) - 1
+  if s < 0: return
+  # back over spaces and comments to the token before
+  var i = s
+  while i > 0:
+    if is_ws(t.src[i - 1]):
+      i -= 1
+      continue
+    let c = comment_ending(t, i)
+    if c >= 0:
+      i = npos(t, c) - 1
+      continue
+    break
+  let p = i
+  # forward over the comments on that token's line
+  var j = p
+  while j < s:
+    if t.src[j] == ' ' or t.src[j] == '\t' or t.src[j] == '\r':
+      j += 1
+      continue
+    if t.src[j] == '\n': break
+    let c = comment_starting(t, j)
+    if c < 0: break
+    j = nend(t, c) - 1
+  var k = j
+  while k < s and is_ws(t.src[k]): k += 1
+  sp.from = j
+  sp.to = k
+  sp.count = count_lines(t, j, k)
+  sp.ok = true
+
+fn space_after(t: FT, n: Int, var sp: Space):
+  sp.ok = false
+  var j = nend(t, n) - 1
+  if j < 0: return
+  # its comments on the same line, then a separating comma and the comments after it
+  var comma = false
+  while j < t.src.len:
+    let ch = t.src[j]
+    if ch == ' ' or ch == '\t' or ch == '\r':
+      j += 1
+      continue
+    if ch == ',' and not comma:
+      comma = true
+      j += 1
+      continue
+    let c = comment_starting(t, j)
+    if c >= 0 and t.src[j + 1] == '*':
+      j = nend(t, c) - 1
+      continue
+    # a line comment right after the node is its parent's: the line break comes first
+    if c >= 0 and comma:
+      j = nend(t, c) - 1
+      continue
+    if c >= 0:
+      sp.from = j
+      while sp.from > 0 and (t.src[sp.from - 1] == ' ' or t.src[sp.from - 1] == '\t'): sp.from -= 1
+      sp.to = j
+      sp.count = 0
+      sp.ok = true
+      sp.lc = true
+      return
+    break
+  var k = j
+  while k < t.src.len and is_ws(t.src[k]): k += 1
+  sp.from = j
+  sp.to = k
+  sp.count = count_lines(t, j, k)
+  sp.ok = true
+  # a selector's dot or a binary operator: go/printer ends the line with it
+  var ol = 0
+  if not comma: ol = op_len(t.src, k)
+  if ol > 0:
+    var k2 = k + ol
+    while k2 < t.src.len and is_ws(t.src[k2]): k2 += 1
+    sp.to = k2
+    sp.count = count_lines(t, j, k) + count_lines(t, k + ol, k2)
+    if sp.count > 2: sp.count = 2
+    sp.op = t.src[k..k + ol]
+
+# the length of the selector dot or binary operator at k (0 for anything else)
+fn op_len(s: Str, k: Int) -> Int:
+  if k >= s.len: return 0
+  let c = s[k]
+  var d: Byte = 0
+  if k + 1 < s.len: d = s[k + 1]
+  var e: Byte = 0
+  if k + 2 < s.len: e = s[k + 2]
+  if c == '.':
+    if d == '.': return 0
+    return 1
+  if c == '=' or c == '!':
+    if d == '=': return 2
+    return 0
+  if c == '&' and d == '^':
+    if e == '=': return 0
+    return 2
+  if (c == '&' or c == '|') and d == c: return 2
+  if (c == '<' or c == '>') and d == c:
+    if e == '=': return 0
+    return 2
+  if c == '<' and d == '-': return 0
+  if (c == '<' or c == '>') and d == '=': return 2
+  if c == '<' or c == '>': return 1
+  if c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '&' or c == '|' or c == '^':
+    if d == '=' or ((c == '+' or c == '-') and d == c): return 0
+    if c == '/' and (d == '/' or d == '*'): return 0
+    return 1
+  return 0
+
+# the kind of the outermost node ending at offset e
+fn outer_end_kind(t: FT, e: Int) -> Int:
+  let n = outer_end(t, e)
+  if n < 0: return -1
+  return t.k[n]
+
+fn outer_end(t: FT, e: Int) -> Int:
+  var stack: [Int] = [t.root]
+  var best = -1
+  while stack.len > 0:
+    let n = stack.pop()
+    if n < 0: continue
+    let k = t.k[n]
+    if k == COMMENT or k == GROUP: continue
+    let p = npos(t, n) - 1
+    let q = nend(t, n) - 1
+    if p > e or q < e: continue
+    if q == e: return n
+    var kids: [Int] = []
+    printer.children(t, n, &kids)
+    for c in kids: stack.push(c)
+  return best
+
+fn line_indent(t: FT, off: Int) -> Int:
+  var l = off
+  while l > 0 and t.src[l - 1] != '\n': l -= 1
+  var e = l
+  while e < t.src.len and (t.src[e] == ' ' or t.src[e] == '\t'): e += 1
+  return e - l + 1
+
+fn hanging(t: FT, e: Int, c: Int) -> Bool:
+  if comment_starting(t, c) < 0: return false
+  let s = outer_end(t, e)
+  if s < 0: return false
+  # no decoration point after the comments (an empty line, or a closing token, comes first): they
+  # attach back, to the End of the outermost node ending at e
+  var i = c
+  var nls = 0
+  var blank = false
+  while i < t.src.len:
+    let ch = t.src[i]
+    if ch == '\n':
+      nls += 1
+      if nls >= 2: blank = true
+      i += 1
+      continue
+    if ch == ' ' or ch == '\t' or ch == '\r':
+      i += 1
+      continue
+    let cm = comment_starting(t, i)
+    if cm >= 0:
+      nls = 0
+      i = nend(t, cm) - 1
+      continue
+    break
+  if blank or i >= t.src.len or t.src[i] == ')' or t.src[i] == ']' or t.src[i] == '}': return true
+  let k = t.k[s]
+  let stmt = k >= 30 and k <= 50 and k != LABELED
+  if not stmt and k != GENDECL and k != FUNCDECL and k != 63: return false
+  let start = line_indent(t, npos(t, s) - 1)
+  let end = line_indent(t, e)
+  if end != start + 1: return false
+  return line_indent(t, c) == end
+
+# the indentation of the line of the first token after the comments at or after off
+fn next_indent(t: FT, off: Int) -> Str:
+  var i = off
+  while i < t.src.len:
+    if is_ws(t.src[i]):
+      i += 1
+      continue
+    let c = comment_starting(t, i)
+    if c >= 0:
+      i = nend(t, c) - 1
+      continue
+    break
+  var l = i
+  while l > 0 and t.src[l - 1] != '\n': l -= 1
+  var e = l
+  while e < i and (t.src[e] == ' ' or t.src[e] == '\t'): e += 1
+  return t.src[l..e]
+
+# whether a newline after the token ending at (or before the comments ending at) off would end the
+# statement there
+fn semi_before(t: FT, off: Int) -> Bool:
+  var i = off
+  while i > 0:
+    if is_ws(t.src[i - 1]):
+      i -= 1
+      continue
+    let c = comment_ending(t, i)
+    if c >= 0:
+      i = npos(t, c) - 1
+      continue
+    break
+  if i == 0: return false
+  let c = t.src[i - 1]
+  if tag_key_char(c) or c == '"' or c == '`' or c == '\'' or c == ')' or c == ']' or c == '}' or c >= 0x80: return true
+  if (c == '+' or c == '-') and i >= 2 and t.src[i - 2] == c: return true
+  return false
+
+fn before_value(g: Gl, t: FT, n: Int) -> Int:
+  if n in g.before: return g.before[n]
+  var sp = Space(-1, -1, 0, false)
+  space_before(t, n, &sp)
+  return sp.count
+
+# The line breaks golines set, as the restorer emits them: a side's newlines, then the other's
+# less one when a newline was just emitted. They're edits of the text (go/printer breaks lines where
+# the restored positions change lines, and a token's end and the next one's start can be the same
+# offset, which a line table can't separate).
+fn apply_spaces(g: Gl, t: FT) -> Str:
+  var spaces: {Int: Space} = {}
+  var a: {Int: Int} = {}
+  var b: {Int: Int} = {}
+  for n, v in g.after:
+    var sp = Space(-1, -1, 0, false)
+    space_after(t, n, &sp)
+    if not sp.ok: continue
+    let key = sp.from
+    a[key] = v
+    spaces[key] = sp
+  for n, v in g.before:
+    var sp = Space(-1, -1, 0, false)
+    space_before(t, n, &sp)
+    if not sp.ok: continue
+    let key = sp.from
+    b[key] = v
+    if not (key in spaces): spaces[key] = sp
+  var edits: {Int: Int} = {}    # from: to
+  var texts: {Int: Str} = {}
+  for key, sp in spaces:
+    var x = sp.count
+    var y = sp.count
+    if key in a: x = a[key]
+    if key in b: y = b[key]
+    var n = x
+    var rest = y
+    if x > 0: rest -= 1
+    if rest > 0: n += rest
+    if n > 2: n = 2
+    # after a line comment there's a new line whatever the decorations say
+    let ce = comment_ending(t, key)
+    if n == 0 and ce >= 0 and t.s[ce].startswith("//"): n = 1
+    # Comments on the lines after a node that dst attaches to the End of the outermost node ending
+    # there (a statement's hanging indent: one that ends one column further in than it starts, and
+    # comments at that indent; or comments with no decoration point after them) carry the line
+    # break before them: restored after the one golines put after the node, they leave an empty line
+    if key in a and a[key] > 0 and sp.op.len == 0 and not sp.lc and sp.count == 1 and n == 1 and hanging(t, key, sp.to): n = 2
+    if n == sp.count: continue
+    var nl = ""
+    if n == 1: nl = "\n"
+    if n == 2: nl = "\n\n"
+    var txt = ""
+    if sp.op.len > 0: txt = sp.op + nl
+    elif sp.lc:
+      # the comment goes on a line of its own, aligned with the token after it (so go/printer
+      # indents it as it indents that token, as it does dst's restored comment)
+      # A comment on the line of a value spec, field, type or import spec becomes its Comment and
+      # lines up with the token after it; other nodes' End decorations are restored one column
+      # further in, which go/printer reads as a comment indented under the line before.
+      if n == 0: continue
+      let k = outer_end_kind(t, sp.from)
+      if k == VALUESPEC or k == FIELD or k == TYPESPEC or k == IMPORTSPEC: txt = nl + next_indent(t, sp.to)
+      else: txt = nl
+    elif n == 0:
+      if sp.to > sp.from: txt = " "
+    elif semi_before(t, sp.from):
+      # go/printer breaks the line before a closing parenthesis or brace of a list (adding the
+      # comma) and nowhere else after such a token
+      let c = t.src[sp.to]
+      if c == ')' or c == '}': txt = "," + nl
+      elif comment_starting(t, sp.to) >= 0: txt = nl
+      else: continue
+    else: txt = nl
+    edits[sp.from] = sp.to
+    texts[sp.from] = txt
+  for n, v in g.tags:
+    edits[npos(t, n) - 1] = nend(t, n) - 1
+    texts[npos(t, n) - 1] = v + ""
+  # An annotation is the Start decoration of the node after it: restored at that node's column,
+  # which go/printer reads as a comment indented like the node.
+  for cg in t.comments:
+    for ci in 0..llen(t, t.a[cg]):
+      let c = at(t, t.a[cg], ci)
+      let p = npos(t, c) - 1
+      if not t.s[c].startswith(PREFIX) or (p > 0 and t.src[p - 1] != '\n') or (p in edits): continue
+      edits[p] = p
+      texts[p] = next_indent(t, nend(t, c) - 1)
+  var keys: [Int] = []
+  for key, v in edits: keys.push(key)
+  keys.sort()
+  var out = ""
+  var last = 0
+  for key in keys:
+    if key < last: continue
+    out += t.src[last..key]
+    out += texts[key]
+    last = edits[key]
+  out += t.src[last..t.src.len]
+  return out
+
+# ---- the annotations' nodes: the outermost node starting at the first token after each
+
+fn owners(t: FT) -> {Int: Bool}:
+  var first: {Int: Int} = {}
+  var stack: [Int] = [t.root]
+  while stack.len > 0:
+    let n = stack.pop()
+    if n < 0: continue
+    let k = t.k[n]
+    if k == COMMENT or k == GROUP: continue
+    let p = npos(t, n)
+    if p > 0 and not ((p - 1) in first): first[p - 1] = n
+    var kids: [Int] = []
+    printer.children(t, n, &kids)
+    var i = kids.len - 1
+    while i >= 0:
+      stack.push(kids[i])
+      i -= 1
+  var out: {Int: Bool} = {}
+  for g in t.comments:
+    for ci in 0..llen(t, t.a[g]):
+      let c = at(t, t.a[g], ci)
+      if not t.s[c].startswith(PREFIX): continue
+      var i = nend(t, c) - 1
+      while i < t.src.len and is_ws(t.src[i]): i += 1
+      if comment_starting(t, i) >= 0: continue
+      if i in first: out[first[i]] = true
+  return out
+
+# ---- comments (internal/comments)
+
+fn is_directive_line(l: Str) -> Bool:
+  var i = l.find("//")
+  while i >= 0:
+    let r = l[i + 2..l.len]
+    if r.startswith("line ") or r.startswith("extern ") or r.startswith("export "): return true
+    var k = 0
+    while k < r.len and ((r[k] >= 'a' and r[k] <= 'z') or (r[k] >= '0' and r[k] <= '9')): k += 1
+    if k > 0 and k + 1 < r.len and r[k] == ':' and ((r[k + 1] >= 'a' and r[k + 1] <= 'z') or (r[k + 1] >= '0' and r[k + 1] <= '9')): return true
+    let nx = l[i + 2..l.len].find("//")
+    if nx < 0: break
+    i = i + 2 + nx
+  return false
+
+fn shorten_comments(content: Str, o: Opts) -> Str:
+  if content.len == 0: return content + ""
+  var out: [Str] = []
+  var words: [Str] = []
+  var prefix = ""
+  for line in content.split("\n"):
+    if is_comment_line(line) and not is_annotation(line) and not is_directive_line(line) and line_length(line, o.tab_len) > o.max_len:
+      let st = line.find("//")
+      prefix = line[0..st + 2]
+      let trimmed = line[st + 2..line.len].strip(" ")
+      for w in trimmed.split(" "): words.push(w + "")
+    else:
+      var cur = 0
+      var cw: [Str] = []
+      let max = o.max_len - line_length(prefix, o.tab_len)
+      for w in words:
+        if cur > 0 and cur + 1 + w.len > max:
+          out.push(prefix + " " + " ".join(cw))
+          cw = []
+          cur = 0
+        cw.push(w + "")
+        cur += 1 + w.len
+      if cur > 0: out.push(prefix + " " + " ".join(cw))
+      words = []
+      out.push(line + "")
+  return "\n".join(out)
+
+# ---- Process
+
+fn line_col_err(src: Str, err: Str) -> Str:
+  let k = err.find(": ")
+  if k <= 0: return err + ""
+  let off = int(err[0..k]) else -1
+  if off < 0: return err + ""
+  var line = 1
+  var start = 0
+  var i = 0
+  while i < off and i < src.len:
+    if src[i] == '\n' and i + 1 < src.len:
+      line += 1
+      start = i + 1
+    i += 1
+  return "{line}:{off - start + 1}: " + err[k + 2..err.len]
+
+fn format(src: Str, o: Opts, var err: Str) -> Str:
+  var e = ""
+  var content = gofmt.format(src, false, [], &e)
+  if e.len > 0:
+    err = "error formatting source: " + line_col_err(src, e)
+    return ""
+  var round = 0
+  while true:
+    let lines = content.split("\n")
+    var n = 0
+    let ann = annotate(lines, o, &n)
+    if not (n > 0 or (round == 0 and o.reformat_tags and has_multiple_entries(lines))): break
+    content = "\n".join(ann)
+    var pe = ""
+    var t = fparse.parse(content, &pe)
+    if pe.len > 0:
+      err = line_col_err(content, pe)
+      return ""
+    index_comments(&t, content)
+    var g = Gl(o, owners(t), {}, {}, {})
+    format_file(&g, &t)
+    let edited = apply_spaces(g, t)
+    var t2 = fparse.parse(edited, &pe)
+    if pe.len > 0:
+      err = line_col_err(edited, pe)
+      return ""
+    # dst's restorer never gives a doc comment the position go/printer reformats; go/format.Node
+    # prints a file with an import block once more, after parsing and sorting its imports
+    t2.nodoc = true
+    content = printer.fprint(&t2)
+    if gofumpt.has_unsorted_imports(t2):
+      var fe = ""
+      let again = gofmt.format(content, false, [], &fe)
+      if fe.len > 0:
+        err = "format.Node internal error ({fe})"
+        return ""
+      content = again
+    round += 1
+    if round > 20: break
+  content = remove_annotations(content)
+  if o.shorten_comments: content = shorten_comments(content, o)
+  let out = gofmt.format(content, false, [], &e)
+  if e.len > 0:
+    err = "error formatting source: " + line_col_err(content, e)
+    return ""
+  return out
+
+fn index_comments(var t: FT, src: Str):
+  t.src = src + ""
+  var cs: {Int: Int} = {}
+  var ce: {Int: Int} = {}
+  for g in t.comments:
+    for ci in 0..llen(t, t.a[g]):
+      let c = at(t, t.a[g], ci)
+      cs[npos(t, c) - 1] = c
+      ce[nend(t, c) - 1] = c
+  t.cstart = cs
+  t.cend = ce
+
+fn file_issues(src: Str, fi: Int, o: Opts, var out: [pkg.Issue]) -> Str:
+  var err = ""
+  let res = format(src, o, &err)
+  if err.len > 0: return err
+  gofmt.issues_of(src, res, fi, "golines", &out)
+  return ""
