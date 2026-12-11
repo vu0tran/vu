@@ -17,6 +17,7 @@ import resolve
 import rx
 import resyntax
 import revive_core
+import revive_f
 import revive_c
 import sc_g1
 import vet
@@ -153,8 +154,13 @@ fn is_pkg_dot(t: ast.Ast, e: Int, pk: Str, name: Str) -> Bool:
   if nk(t, e) != ast.N_SELECTOR: return false
   return is_ident(t, t.a[e], pk) and is_ident(t, t.b[e], name)
 
-fn gofmt(t: ast.Ast, n: Int) -> Str:
+fn gofmt0(t: ast.Ast, n: Int) -> Str:
   return format.expr(t, n)
+
+# astutils.GoFmt (file.Render) for a message: a function literal's body printed in full
+fn gofmt(t: ast.Ast, x: revive_core.Ctx, n: Int) -> Str:
+  if x.src == "": return format.expr(t, n)
+  return revive_f.go_fmt_src(t, x.src, n, 0, false)
 
 fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
   revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
@@ -256,7 +262,7 @@ fn ufp_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int, rp: Bool, rpl: Bool):
       if rpl: return
     else: return
     var parts: [Str] = []
-    for a in call_args(t, n): parts.push(gofmt(t, a))
+    for a in call_args(t, n): parts.push(gofmt(t, x, a))
     add_node(t, &x, "use-fmt-print", "avoid using built-in function \"" + name + "\", replace it by \"fmt.F" + name + "(os.Stderr, " + ", ".join(parts) + ")\"", 1.0, n)
   for i in 0..resolve.nkids(t, n): ufp_walk(t, &x, resolve.kid(t, n, i), rp, rpl)
 
@@ -308,12 +314,12 @@ fn uf_spec(name: Str) -> Str:
 fn uf_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
   if n <= 0: return
   if t.k[n] == ast.N_CALL and ast.count(t, t.b[n]) >= 1:
-    let fname = gofmt(t, t.a[n])
+    let fname = gofmt(t, x, t.a[n])
     let spec = uf_spec(fname)
     if spec != "":
       let pos = int(spec[0]) - 48
       let args = call_args(t, n)
-      if args.len > pos and is_string_lit(t, args[pos]) and gofmt(t, args[pos]).find("%") < 0:
+      if args.len > pos and is_string_lit(t, args[pos]) and gofmt(t, x, args[pos]).find("%") < 0:
         add_node(t, &x, "unnecessary-format", "unnecessary use of formatting function \"" + fname + "\", you can replace it with " + spec[1..spec.len], 0.8, t.a[n])
   for i in 0..resolve.nkids(t, n): uf_walk(t, &x, resolve.kid(t, n, i))
 
@@ -494,7 +500,7 @@ fn fwg_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
     if nk(t, fl) != ast.N_FUNCLIT: return
     let fc = seek_forbidden(t, t.b[fl])
     if fc <= 0: return
-    var callee = gofmt(t, fc)
+    var callee = gofmt(t, x, fc)
     let cut = callee.find("(")
     if cut >= 0: callee = callee[0..cut]
     add_node(t, &x, "forbidden-call-in-wg-go", "do not call " + callee + " inside wg.Go", 1.0, fc)
@@ -518,7 +524,7 @@ fn uta_opts(d: doc.Doc, an: Int) -> Bool throws:
   return acc
 
 fn uta_fail(t: ast.Ast, var x: revive_core.Ctx, e: Int, why: Str):
-  add_node(t, &x, "unchecked-type-assertion", "type cast result is unchecked in " + gofmt(t, e) + " - " + why, 1.0, e)
+  add_node(t, &x, "unchecked-type-assertion", "type cast result is unchecked in " + gofmt(t, x, e) + " - " + why, 1.0, e)
 
 fn uta_require(t: ast.Ast, var x: revive_core.Ctx, e: Int):
   if nk(t, e) == ast.N_TYPEASSERT and t.b[e] > 0: uta_fail(t, &x, e, "type assertion will panic if not matched")
@@ -686,8 +692,8 @@ fn td_sign(t: ast.Ast, var x: revive_core.Ctx, arg: Int, field: Str) -> Int:
   if nk(t, bl) != ast.N_BASICLIT: return -1
   let op = t.f[arg]
   if field == "year" and op == T_SUB: return bl
-  if op == T_SUB: td_fail(t, &x, "time.Date " + field + " argument is negative: " + gofmt(t, arg), 0.5, arg)
-  elif op == T_ADD: td_fail(t, &x, "time.Date " + field + " argument contains a useless plus sign: " + gofmt(t, arg), 0.8, arg)
+  if op == T_SUB: td_fail(t, &x, "time.Date " + field + " argument is negative: " + gofmt(t, x, arg), 0.5, arg)
+  elif op == T_ADD: td_fail(t, &x, "time.Date " + field + " argument contains a useless plus sign: " + gofmt(t, x, arg), 0.8, arg)
   return -1
 
 fn td_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
@@ -736,12 +742,12 @@ fn td_call(t: ast.Ast, var x: revive_core.Ctx, call: Int):
           if month <= td_days(year, v):
             td_fail(t, &x, "time.Date month and day arguments appear to be swapped: {year}-" + pad2(v) + "-" + pad2(month) + " vs {year}-" + pad2(month) + "-" + pad2(v), 0.5, arg)
       if v < mn or v > mx:
-        td_fail(t, &x, "time.Date " + field + " argument should be between {mn} and {mx}: " + gofmt(t, arg), 0.8, arg)
+        td_fail(t, &x, "time.Date " + field + " argument should be between {mn} and {mx}: " + gofmt(t, x, arg), 0.8, arg)
       continue
     if pr.status == TD_INVALID: continue
     var conf = 0.8
     let repl = "{pr.val}"
-    var instr = "use " + repl + " instead of " + gofmt(t, arg)
+    var instr = "use " + repl + " instead of " + gofmt(t, x, arg)
     if pr.msg == "octal notation with leading zero": conf = 0.5
     elif pr.msg == "octal notation with padding zeroes":
       conf = 1.0
@@ -1277,8 +1283,8 @@ fn atomic_walk(g: tc.Prog, var x: revive_core.Ctx, n: Int, typed: Bool):
       if args.len != 2: continue
       let arg = args[0]
       var broken = false
-      if nk(t, arg) == ast.N_UNARY and t.f[arg] == T_AND: broken = gofmt(t, left) == gofmt(t, t.a[arg])
-      elif nk(t, left) == ast.N_STAR: broken = gofmt(t, t.a[left]) == gofmt(t, arg)
+      if nk(t, arg) == ast.N_UNARY and t.f[arg] == T_AND: broken = gofmt0(t, left) == gofmt0(t, t.a[arg])
+      elif nk(t, left) == ast.N_STAR: broken = gofmt0(t, t.a[left]) == gofmt0(t, arg)
       if broken: add_node(t, &x, "atomic", "direct assignment to atomic value", 1.0, n)
   for i in 0..resolve.nkids(t, n): atomic_walk(g, &x, resolve.kid(t, n, i), typed)
 
@@ -1351,7 +1357,7 @@ fn te_walk(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, n: Int, bad: {Int: Bo
         neg = "!"
         op = "!="
       let t = g.pk[pi].t
-      add_node(t, &x, "time-equal", "use " + neg + gofmt(t, q.a) + ".Equal(" + gofmt(t, q.b) + ") instead of \"" + op + "\" operator", 1.0, n)
+      add_node(t, &x, "time-equal", "use " + neg + gofmt(t, x, q.a) + ".Equal(" + gofmt(t, x, q.b) + ") instead of \"" + op + "\" operator", 1.0, n)
   for c in q.kids: te_walk(&g, fs, &x, c, bad)
 
 # ---- inefficient-map-lookup
@@ -1539,7 +1545,7 @@ fn ue_fail(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, call: Int, ign: [rx.R
   var name = ""
   if o < 0:
     if nd(g, pi, fun).k == ast.N_FUNCLIT: name = funclit_fmt(g.pk[pi].t, src, fun)
-    else: name = gofmt(g.pk[pi].t, fun)
+    else: name = gofmt(g.pk[pi].t, x, fun)
   else: name = ue_full_name(&g, fs, pi, call, o).replace("(", "").replace(")", "").replace("*", "")
   if ue_ignored(ign, name): return
   # isSafeFprintfToBuffer

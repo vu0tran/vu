@@ -405,7 +405,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg
   let dirs = directives(c)
   for fi in 0..p.srcs.len:
     if p.hgen[fi]: continue
-    var x = Ctx(pi, fi, {}, [])
+    var x = Ctx(pi, fi, {}, [], p.srcs[fi])
     for nm in active: x.args[nm + ""] = rc.rules[nm]
     # (a rule's exclude filters match the file's absolute path, as golangci-lint names it)
     var apath = ""

@@ -169,6 +169,9 @@ fn has_kind(t: ast.Ast, n: Int, k: Int) -> Bool:
 # literal's body is printed as go/printer prints it with an empty FileSet (every position on an
 # unknown line), so here the file's own printer does it, with the positions' lines hidden.
 fn go_fmt(t: ast.Ast, p: pkg.Pkg, fi: Int, n: Int, op: Int, swap: Bool) -> Str:
+  return go_fmt_src(t, p.srcs[fi], n, op, swap)
+
+fn go_fmt_src(t: ast.Ast, src: Str, n: Int, op: Int, swap: Bool) -> Str:
   if not has_kind(t, n, ast.N_FUNCLIT):
     if op == 0 and not swap: return format.expr(t, n)
     var t2 = copy(t)
@@ -178,7 +181,7 @@ fn go_fmt(t: ast.Ast, p: pkg.Pkg, fi: Int, n: Int, op: Int, swap: Bool) -> Str:
       t2.b[n] = t.a[n]
     return format.expr(t2, n)
   var err = ""
-  var ft = fparse.parse(p.srcs[fi], &err)
+  var ft = fparse.parse(src, &err)
   if err != "": return format.expr(t, n)
   # (the outermost expression spanning n's source)
   var x = -1
@@ -200,7 +203,7 @@ fn go_fmt(t: ast.Ast, p: pkg.Pkg, fi: Int, n: Int, op: Int, swap: Bool) -> Str:
   q.isemi = false
   printer.flush(&q, ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
   let out = q.out + ""
-  return printer.trim_text(printer.tabwriter(out))
+  return printer.trim_text(printer.tabwriter_fprint(out))
 
 # ---- structure keys (astutils.GoFmt / NodeHash compared)
 
