@@ -102,6 +102,13 @@ fn is_fast(n: Str) -> Bool:
 fn standard() -> [Str]:
   return ["errcheck", "govet", "ineffassign", "staticcheck", "unused"]
 
+# The linters golangci-lint loads types for (WithLoadForGoAnalysis: go list -export, the compiler's
+# errors as typecheck issues); the others, formatters included, only parse.
+fn needs_types(c: Cfg) -> Bool:
+  for n in c.enabled:
+    if n in ["arangolint", "asasalint", "bodyclose", "canonicalheader", "clickhouselint", "containedctx", "contextcheck", "durationcheck", "errcheck", "errchkjson", "errname", "errorlint", "exhaustive", "exhaustruct", "exhaustruct_v5", "exptostd", "forbidigo", "forcetypeassert", "fatcontext", "ginkgolinter", "gochecknoglobals", "gochecksumtype", "goconst", "gocritic", "err113", "modernize", "gosec", "gosmopolitan", "govet", "iface", "importas", "intrange", "ireturn", "loggercheck", "makezero", "mirror", "musttag", "nilerr", "nilnesserr", "nilnil", "noctx", "noinlineerr", "nonamedreturns", "paralleltest", "perfsprint", "prealloc", "protogetter", "reassign", "recvcheck", "rowserrcheck", "sloglint", "sqlclosecheck", "spancheck", "staticcheck", "tagliatelle", "testifylint", "thelper", "tparallel", "unconvert", "unparam", "unused", "usetesting", "varnamelen", "wastedassign", "wrapcheck", "wsl_v5", "zerologlint"]: return true
+  return false
+
 # What vgolint implements.
 fn implemented() -> [Str]:
   return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gci", "gofmt", "gofumpt", "goimports", "golines", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "swaggo", "unconvert", "whitespace"]
@@ -132,6 +139,9 @@ fn rfind_slash(p: Str) -> Int:
   var i = p.len - 1
   while i >= 0 and p[i] != '/': i -= 1
   return i
+
+fn base_of(p: Str) -> Str:
+  return p[rfind_slash(p) + 1..p.len]
 
 fn dir_of(p: Str) -> Str:
   let i = rfind_slash(p)
