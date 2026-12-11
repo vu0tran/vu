@@ -1,0 +1,542 @@
+# gosec (securego/gosec v2.29.0, as golangci-lint 2.14.0 runs it: pkg/golinters/gosec): the settings
+# turned into gosec's Config, the rules (gs_rules.vu) walked over every file of the package in
+# ast.Walk's order, the #nosec and //gosec:disable comments found through go/ast's CommentMap
+# (on fparse's tree), then the severity and confidence filter and golangci-lint's issue text.
+
+import ast
+import tc
+import pkg
+import doc
+import cfg
+import fparse
+import gs_core
+import gs_rules
+from gs_core import St, RConf, GI, LOW, MEDIUM, HIGH
+
+# gosec's global options and filters, from linters.settings.gosec
+type Conf:
+  on: {Str: Bool}
+  rc: RConf
+  ignore_nosec: Bool = false
+  show_ignored: Bool = false
+  tag: Str = "#nosec"
+  alt: Str = "#nosec"
+  req_rules: Bool = false
+  req_just: Bool = false
+  sev: Int = 0
+  conf: Int = 0
+  bad_sev: Str = ""
+  bad_conf: Str = ""
+
+# gosec's SSA analyzers (analyzers.Generate's default list), which vgolint doesn't have
+fn ssa_analyzers() -> [Str]:
+  return ["G113", "G115", "G118", "G119", "G120", "G121", "G122", "G123", "G124", "G602", "G407", "G408", "G701", "G702", "G703", "G704", "G705", "G706", "G707", "G708", "G709", "G710"]
+
+# The analyzers the settings leave on (includes, then excludes, as createAnalyzerFilters): not run.
+fn missing(c: cfg.Cfg) -> [Str]:
+  let d = c.d
+  let s = cfg.lsettings(c, "gosec")
+  let inc = doc.strs_of(d, doc.get(d, s, "includes"))
+  let exc = doc.strs_of(d, doc.get(d, s, "excludes"))
+  var out: [Str] = []
+  for a in ssa_analyzers():
+    if inc.len > 0 and not (a in inc): continue
+    if exc.len > 0 and a in exc: continue
+    out.push(a)
+  return out
+
+# a scalar as fmt's %v prints what viper read (true/false for YAML booleans)
+fn scalar_v(d: doc.Doc, n: Int) -> Str:
+  if n < 0 or d.kind[n] != doc.K_SCALAR: return ""
+  let t = d.text[n]
+  if not d.quoted[n]:
+    let l = doc.lower(t)
+    if l == "true" or l == "false": return l
+  return t + ""
+
+fn is_str(d: doc.Doc, n: Int) -> Bool:
+  if n < 0 or d.kind[n] != doc.K_SCALAR: return false
+  if d.quoted[n]: return true
+  let l = doc.lower(d.text[n])
+  if l == "true" or l == "false" or l == "null" or l == "~" or l == "": return false
+  let _ = float(d.text[n]) else return true
+  return false
+
+fn is_bool(d: doc.Doc, n: Int) -> Bool:
+  if n < 0 or d.kind[n] != doc.K_SCALAR or d.quoted[n]: return false
+  let l = doc.lower(d.text[n])
+  return l == "true" or l == "false"
+
+# strconv.ParseInt(s, 0, 64)
+fn parse_int0(s: Str, var ok: Bool) -> Int:
+  ok = false
+  var body = s
+  var neg = false
+  if body.startswith("+") or body.startswith("-"):
+    neg = body.startswith("-")
+    body = body[1..]
+  if body == "": return 0
+  let cv = tc.parse_int_lit(body)
+  if cv.k != 1: return 0
+  ok = true
+  if neg: return 0 - cv.i
+  return cv.i
+
+fn score(s: Str, var bad: Bool) -> Int:
+  bad = false
+  let l = doc.lower(s)
+  if l == "" or l == "low": return LOW
+  if l == "medium": return MEDIUM
+  if l == "high": return HIGH
+  bad = true
+  return LOW
+
+# Config.IsGlobalEnabled
+fn enabled(gl: {Str: Str}, k: Str) -> Bool:
+  let v = gl.get(k, "")
+  return v == "true" or v == "enabled"
+
+fn conf_of(c: cfg.Cfg, gover: Int) -> Conf:
+  let d = c.d
+  let s = cfg.lsettings(c, "gosec")
+  var on: {Str: Bool} = {}
+  let inc = doc.strs_of(d, doc.get(d, s, "includes"))
+  let exc = doc.strs_of(d, doc.get(d, s, "excludes"))
+  for r in gs_rules.ast_rules():
+    if inc.len > 0 and not (r in inc): continue
+    if exc.len > 0 and r in exc: continue
+    on[r] = true
+  var rc = RConf()
+  rc.gomin = gover
+  var out = Conf(on, rc)
+  var globals: {Str: Str} = {}
+  let cn = doc.get(d, s, "config")
+  if cn >= 0 and d.kind[cn] == doc.K_MAP:
+    for i in 0..d.keys[cn].len:
+      let key = doc.lower(d.keys[cn][i])
+      let v = d.kids[cn][i]
+      if key == "global":
+        if d.kind[v] != doc.K_MAP: continue
+        for j in 0..d.keys[v].len:
+          let gk = doc.lower(d.keys[v][j])
+          let gv = d.kids[v][j]
+          if gk == "nosec" and is_bool(d, gv) and doc.lower(d.text[gv]) == "false": continue
+          globals[gk] = scalar_v(d, gv)
+        continue
+      let id = key.upper()
+      if id == "G101" and d.kind[v] == doc.K_MAP:
+        let p = doc.get(d, v, "pattern")
+        if is_str(d, p): out.rc.g101_pattern = d.text[p] + ""
+        let ie = doc.get(d, v, "ignore_entropy")
+        if is_bool(d, ie): out.rc.g101_ignore_entropy = doc.lower(d.text[ie]) == "true"
+        let et = doc.get(d, v, "entropy_threshold")
+        if is_str(d, et):
+          let f = float(d.text[et]) else -1.0
+          if f >= 0.0: out.rc.g101_entropy = f
+        let pc = doc.get(d, v, "per_char_threshold")
+        if is_str(d, pc):
+          let f = float(d.text[pc]) else -1.0
+          if f >= 0.0: out.rc.g101_per_char = f
+        let tr = doc.get(d, v, "truncate")
+        if is_str(d, tr):
+          let x = int(d.text[tr]) else -1
+          if x >= 0: out.rc.g101_truncate = x
+        let ml = doc.get(d, v, "min_entropy_length")
+        if is_str(d, ml):
+          let x = int(d.text[ml]) else -1
+          if x >= 0: out.rc.g101_min_len = x
+      elif id == "G104" and d.kind[v] == doc.K_MAP:
+        for j in 0..d.keys[v].len:
+          let fl = d.kids[v][j]
+          if d.kind[fl] != doc.K_SEQ: continue
+          var names: [Str] = []
+          for x in d.kids[fl]:
+            if is_str(d, x): names.push(d.text[x] + "")
+          let pk = doc.lower(d.keys[v][j])
+          if not (pk in out.rc.g104_allow): out.rc.g104_allow[pk] = []
+          for nm in names: out.rc.g104_allow[pk].push(nm)
+      elif id == "G111" and d.kind[v] == doc.K_MAP:
+        let p = doc.get(d, v, "pattern")
+        if is_str(d, p): out.rc.g111_pattern = d.text[p] + ""
+      elif id == "G117" and d.kind[v] == doc.K_MAP:
+        let p = doc.get(d, v, "pattern")
+        if is_str(d, p) and d.text[p] != "": out.rc.g117_pattern = d.text[p] + ""
+      elif id == "G301" or id == "G302" or id == "G306" or id == "G307":
+        if is_str(d, v):
+          var ok = false
+          let m = parse_int0(d.text[v], &ok)
+          if ok: out.rc.modes[id] = m
+  out.ignore_nosec = enabled(globals, "nosec")
+  out.show_ignored = enabled(globals, "show-ignored")
+  out.rc.audit = enabled(globals, "audit")
+  out.req_rules = enabled(globals, "nosec-require-rules")
+  out.req_just = enabled(globals, "nosec-require-justification")
+  if "nosec" in globals: out.tag = "#" + globals["nosec"].lstrip("#")
+  out.alt = out.tag + ""
+  if "#nosec" in globals: out.alt = "#" + globals["#nosec"].lstrip("#")
+  var bad = false
+  let sv = doc.str_of(d, doc.get(d, s, "severity"), "")
+  out.sev = score(sv, &bad)
+  if bad: out.bad_sev = doc.lower(sv)
+  let cv = doc.str_of(d, doc.get(d, s, "confidence"), "")
+  out.conf = score(cv, &bad)
+  if bad: out.bad_conf = doc.lower(cv)
+  return out
+
+# ---- #nosec: go/ast's CommentMap and gosec's ignores
+
+type Ign:
+  start: Int
+  end: Int
+  rules: {Str: Bool}
+
+# go/ast's children of a node, in Walk's order, comment groups left out
+fn kids(t: fparse.FT, n: Int) -> [Int]:
+  var out: [Int] = []
+  let k = t.k[n]
+  var fields: [Int] = []
+  var lists: [Bool] = []
+  if k == fparse.ELLIPSIS: fields = [t.a[n]]
+  elif k == fparse.FUNCLIT: fields = [t.a[n], t.b[n]]
+  elif k == fparse.COMPOSITE:
+    fields = [t.a[n], t.b[n]]
+    lists = [false, true]
+  elif k == fparse.PAREN or k == fparse.STAR or k == fparse.UNARY: fields = [t.a[n]]
+  elif k == fparse.SELECTOR or k == fparse.INDEX or k == fparse.BINARY or k == fparse.KEYVALUE or k == fparse.TYPEASSERT: fields = [t.a[n], t.b[n]]
+  elif k == fparse.INDEXLIST:
+    fields = [t.a[n], t.b[n]]
+    lists = [false, true]
+  elif k == fparse.SLICE: fields = [t.a[n], t.b[n], t.c[n], t.d[n]]
+  elif k == fparse.CALL:
+    fields = [t.a[n], t.b[n]]
+    lists = [false, true]
+  elif k == fparse.ARRAYTYPE or k == fparse.MAPTYPE: fields = [t.a[n], t.b[n]]
+  elif k == fparse.STRUCTTYPE or k == fparse.IFACETYPE or k == fparse.CHANTYPE: fields = [t.a[n]]
+  elif k == fparse.FUNCTYPE: fields = [t.a[n], t.b[n], t.c[n]]
+  elif k == fparse.FIELD:
+    fields = [t.b[n], t.c[n], t.d[n]]
+    lists = [true, false, false]
+  elif k == fparse.FIELDLIST:
+    fields = [t.a[n]]
+    lists = [true]
+  elif k == fparse.DECLSTMT or k == fparse.EXPRSTMT or k == fparse.INCDEC or k == fparse.GO or k == fparse.DEFER or k == fparse.BRANCH or k == fparse.SELECT: fields = [t.a[n]]
+  elif k == fparse.LABELED or k == fparse.SEND: fields = [t.a[n], t.b[n]]
+  elif k == fparse.ASSIGN:
+    fields = [t.a[n], t.b[n]]
+    lists = [true, true]
+  elif k == fparse.RETURN or k == fparse.BLOCK:
+    fields = [t.a[n]]
+    lists = [true]
+  elif k == fparse.IF or k == fparse.FOR or k == fparse.RANGE: fields = [t.a[n], t.b[n], t.c[n], t.d[n]]
+  elif k == fparse.CASE or k == fparse.COMM:
+    fields = [t.a[n], t.b[n]]
+    lists = [k == fparse.CASE, true]
+  elif k == fparse.SWITCH or k == fparse.TYPESWITCH: fields = [t.a[n], t.b[n], t.c[n]]
+  elif k == fparse.IMPORTSPEC: fields = [t.b[n], t.c[n]]
+  elif k == fparse.VALUESPEC:
+    fields = [t.b[n], t.c[n], t.d[n]]
+    lists = [true, false, true]
+  elif k == fparse.TYPESPEC: fields = [t.b[n], t.c[n], t.d[n]]
+  elif k == fparse.GENDECL:
+    fields = [t.b[n]]
+    lists = [true]
+  elif k == fparse.FUNCDECL: fields = [t.b[n], t.c[n], t.d[n], t.e[n]]
+  elif k == fparse.FILE:
+    fields = [t.b[n], t.c[n]]
+    lists = [false, true]
+  for i in 0..fields.len:
+    let f = fields[i]
+    if f < 0: continue
+    if i < lists.len and lists[i]:
+      for x in t.ls[f]: out.push(x)
+    else: out.push(f)
+  return out
+
+fn node_list(t: fparse.FT) -> [Int]:
+  var out: [Int] = []
+  var stack: [Int] = [t.root]
+  while stack.len > 0:
+    let n = stack.pop()
+    out.push(n)
+    let ks = kids(t, n)
+    var i = ks.len - 1
+    while i >= 0:
+      stack.push(ks[i])
+      i -= 1
+  return out
+
+fn is_group_node(t: fparse.FT, n: Int) -> Bool:
+  let k = t.k[n]
+  return k == fparse.FILE or k == fparse.FIELD or k == fparse.GENDECL or k == fparse.FUNCDECL or k == fparse.BADDECL or k == fparse.IMPORTSPEC or k == fparse.VALUESPEC or k == fparse.TYPESPEC or (k >= fparse.BADSTMT and k <= fparse.RANGE)
+
+# ast.NewCommentMap: node -> its comment groups, as a list of [node, group] pairs in the order made
+fn comment_map(t: fparse.FT) -> [[Int]]:
+  var out: [[Int]] = []
+  let groups = t.comments
+  if groups.len == 0: return out
+  var gi = 0
+  var rpos = fparse.npos(t, groups[0])
+  var rend = fparse.nend(t, groups[0])
+  let nodes = node_list(t)
+  var p = -1
+  var pend = 0
+  var pg = -1
+  var pgend = 0
+  var stack: [Int] = []
+  let inf = 1 << 40
+  for qi in 0..nodes.len + 1:
+    var q = -1
+    var qpos = inf
+    var qline = inf
+    if qi < nodes.len:
+      q = nodes[qi]
+      qpos = fparse.npos(t, q)
+      qline = fparse.line_of(t, qpos)
+    while rend <= qpos:
+      # stack.pop(r.comment.Pos())
+      var top = -1
+      var i = stack.len
+      while i > 0 and fparse.nend(t, stack[i - 1]) <= rpos:
+        top = stack[i - 1]
+        i -= 1
+      while stack.len > i: stack.pop()
+      if top >= 0:
+        pg = top
+        pgend = fparse.line_of(t, fparse.nend(t, pg))
+      let rl = fparse.line_of(t, rpos)
+      let rel = fparse.line_of(t, rend)
+      var assoc = -1
+      if pg >= 0 and (pgend == rl or (pgend + 1 == rl and rel + 1 < qline)): assoc = pg
+      elif p >= 0 and (pend == rl or (pend + 1 == rl and rel + 1 < qline) or q < 0): assoc = p
+      else: assoc = q
+      if assoc >= 0: out.push([assoc, groups[gi]])
+      gi += 1
+      if gi >= groups.len: return out
+      rpos = fparse.npos(t, groups[gi])
+      rend = fparse.nend(t, groups[gi])
+    if q < 0: break
+    p = q
+    pend = fparse.line_of(t, fparse.nend(t, p))
+    if is_group_node(t, q):
+      let qp = fparse.npos(t, q)
+      var i = stack.len
+      while i > 0 and fparse.nend(t, stack[i - 1]) <= qp: i -= 1
+      while stack.len > i: stack.pop()
+      stack.push(q)
+  return out
+
+fn is_directive(c: Str) -> Bool:
+  if c.startswith("line ") or c.startswith("extern ") or c.startswith("export "): return true
+  let colon = c.find(":")
+  if colon <= 0 or colon + 1 >= c.len: return false
+  for i in 0..colon + 2:
+    if i == colon: continue
+    let b = c[i]
+    if not ((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')): return false
+  return true
+
+fn rstrip_ws(s: Str) -> Str:
+  var i = s.len
+  while i > 0 and (s[i - 1] == ' ' or s[i - 1] == '\t' or s[i - 1] == '\n' or s[i - 1] == '\r'): i -= 1
+  return s[0..i]
+
+# CommentGroup.Text
+fn group_text(t: fparse.FT, g: Int) -> Str:
+  var lines: [Str] = []
+  for c0 in t.ls[t.a[g]]:
+    var c = t.s[c0] + ""
+    if c[1] == '/':
+      c = c[2..]
+      if c.len > 0:
+        if c[0] == ' ': c = c[1..]
+        elif is_directive(c): continue
+    else: c = c[2..c.len - 2]
+    for l in c.split("\n"): lines.push(rstrip_ws(l))
+  var kept: [Str] = []
+  for l in lines:
+    if l != "" or (kept.len > 0 and kept[kept.len - 1] != ""): kept.push(l)
+  while kept.len > 0 and kept[kept.len - 1] == "": kept.pop()
+  if kept.len > 0: kept.push("")
+  return "\n".join(kept)
+
+fn is_space(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 11 or b == 12
+
+fn trim_space(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and is_space(s[a]): a += 1
+  while b > a and is_space(s[b - 1]): b -= 1
+  return s[a..b]
+
+fn find_tag(text0: Str, tag: Str, var args: Str) -> Bool:
+  let text = trim_space(text0)
+  if text == "": return false
+  if text.startswith(tag):
+    args = text[tag.len..]
+    return true
+  let idx = text.find(tag)
+  if idx > 0:
+    var i = idx - 1
+    while i >= 0:
+      if text[i] == '\n':
+        args = text[idx + tag.len..]
+        return true
+      if text[i] != ' ' and text[i] != '\t': break
+      i -= 1
+  return false
+
+fn find_directive(t: fparse.FT, g: Int, tag: Str, alt: Str, var args: Str) -> Bool:
+  let text = group_text(t, g)
+  for tg in [tag, alt]:
+    if find_tag(text, tg, &args): return true
+  for c0 in t.ls[t.a[g]]:
+    let c = t.s[c0]
+    if c.startswith("//gosec:disable"):
+      let after = c[15..]
+      if after.len == 0 or after[0] == ' ':
+        args = trim_space(after)
+        return true
+  return false
+
+# the rules a node's comments suppress ({} for none), and the group that does
+fn ignore_of(t: fparse.FT, cf: Conf, groups: [Int], var grp: Int) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  for g in groups:
+    var args = ""
+    if not find_directive(t, g, cf.tag, cf.alt, &args): continue
+    var just = ""
+    var has_delim = false
+    let idx = args.find("--")
+    if idx > -1:
+      has_delim = true
+      just = trim_space(args[idx + 2..].lstrip("-"))
+      args = args[0..idx]
+    let dir = trim_space(args)
+    var rules: {Str: Bool} = {}
+    if dir.len != 0 and dir != "block":
+      var i = 0
+      while i < dir.len:
+        if dir[i] == 'G' and i + 4 <= dir.len:
+          var valid = true
+          for j in 1..4:
+            if dir[i + j] < '0' or dir[i + j] > '9':
+              valid = false
+              break
+          if valid:
+            rules[dir[i..i + 4]] = true
+            i += 4
+            continue
+        i += 1
+    let naked = rules.len == 0
+    if cf.req_rules and naked: continue
+    if cf.req_just and (not has_delim or just == ""): continue
+    if naked: rules["*"] = true
+    grp = g
+    return rules
+  return out
+
+fn ignores_of(src: Str, cf: Conf) -> [Ign]:
+  var out: [Ign] = []
+  var err = ""
+  let t = fparse.parse(src, &err)
+  if t.root < 0: return out
+  let cm = comment_map(t)
+  # per node, its groups in order; nodes in the order first met
+  var order: [Int] = []
+  var gs: {Int: [Int]} = {}
+  for pr in cm:
+    if not (pr[0] in gs):
+      gs[pr[0]] = []
+      order.push(pr[0])
+    gs[pr[0]].push(pr[1])
+  for n in order:
+    var grp = -1
+    let rules = ignore_of(t, cf, gs[n], &grp)
+    if rules.len == 0: continue
+    var sp = fparse.npos(t, n)
+    var ep = fparse.nend(t, n)
+    if grp >= 0:
+      if fparse.npos(t, grp) < sp: sp = fparse.npos(t, grp)
+      if fparse.nend(t, grp) > ep: ep = fparse.nend(t, grp)
+    let sl = fparse.line_of(t, sp)
+    let el = fparse.line_of(t, ep)
+    var found = false
+    for k in 0..out.len:
+      if out[k].start <= sl and out[k].end >= el:
+        found = true
+        for r in rules: out[k].rules[r] = true
+        break
+    if not found: out.push(Ign(sl, el, rules))
+  return out
+
+fn ignored(igs: [Ign], start: Int, end: Int, rule: Str) -> Bool:
+  for ig in igs:
+    if (ig.start <= start and ig.end >= end) or (start <= ig.start and end >= ig.end):
+      return "*" in ig.rules or rule in ig.rules
+  return false
+
+# ---- the run
+
+fn has_bidi(src: Str) -> Bool:
+  # U+202A..U+202E, U+2066..U+2069 (E2 80 AA..AE, E2 81 A6..A9), U+200E, U+200F (E2 80 8E, 8F)
+  var i = 0
+  let n = src.len
+  while i + 2 < n:
+    if src[i] == 226:
+      let b1 = int(src[i + 1])
+      let b2 = int(src[i + 2])
+      if b1 == 128 and ((b2 >= 170 and b2 <= 174) or b2 == 142 or b2 == 143): return true
+      if b1 == 129 and b2 >= 166 and b2 <= 169: return true
+    i += 1
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var issues: [pkg.Issue], var warns: [Str]):
+  var cf = conf_of(c, gover)
+  if cf.on.len == 0: return
+  var st = St(pi)
+  swap(&st.rc, &cf.rc)
+  st.pkgname = g.pk[pi].name + ""
+  gs_core.resolve_pkg(g, &st)
+  var base = 0
+  for fi in 0..g.pk[pi].roots.len:
+    st.fbase.push(base)
+    base += p.srcs[fi].len + 1
+  var igs: [[Ign]] = []
+  for fi in 0..g.pk[pi].roots.len:
+    st.fi = fi
+    st.atoi_vars = {}
+    st.reader_vars = {}
+    st.cinfo = {}
+    let root = g.pk[pi].roots[fi]
+    gs_core.track_file(g, &st, root)
+    var ig: [Ign] = []
+    let src = p.srcs[fi]
+    if not cf.ignore_nosec and (src.find(cf.tag) >= 0 or src.find(cf.alt) >= 0 or src.find("//gosec:disable") >= 0): ig = ignores_of(src, cf)
+    igs.push(ig)
+    if "G116" in cf.on and has_bidi(src): gs_core.report(&st, g, root, "G116", "Potential Trojan Source vulnerability via use of bidirectional text control characters", HIGH, MEDIUM)
+    let nodes = gs_core.sub_nodes(g, pi, root)
+    for n in nodes:
+      if n == root: continue
+      gs_rules.visit(&g, fs, &st, cf.on, n)
+  var kept: [GI] = []
+  for is in st.out:
+    let sl = pkg.line_of(p.lines[is.fi], is.pos)
+    let el = pkg.line_of(p.lines[is.fi], is.end)
+    if not cf.ignore_nosec and ignored(igs[is.fi], sl, el, is.rule) and not cf.show_ignored: continue
+    kept.push(GI(is.rule + "", is.msg + "", is.sev, is.conf, is.fi, is.pos, is.end))
+  if kept.len == 0: return
+  if cf.bad_sev != "": warns.push("The provided severity '" + cf.bad_sev + "' is invalid, use low instead. Valid options: low, medium, high")
+  if cf.bad_conf != "": warns.push("The provided confidence '" + cf.bad_conf + "' is invalid, use low instead. Valid options: low, medium, high")
+  var rank = 0
+  for is in kept:
+    if is.sev < cf.sev or is.conf < cf.conf: continue
+    let sl = pkg.line_of(p.lines[is.fi], is.pos)
+    let el = pkg.line_of(p.lines[is.fi], is.end)
+    var endp = -1
+    if el != sl: endp = is.end
+    var sev = "low"
+    if is.sev == MEDIUM: sev = "medium"
+    elif is.sev == HIGH: sev = "high"
+    issues.push(pkg.Issue(is.fi, is.pos, "gosec", is.rule + ": " + is.msg, rank, endp, sev, true))
+    rank += 1

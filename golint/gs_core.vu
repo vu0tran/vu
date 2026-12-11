@@ -1,0 +1,575 @@
+# What gosec's rules (gs_rules.vu) share: one package's state, its issues, and gosec v2.29.0's
+# helpers (helpers.go, resolve.go, call_list.go, import_tracker.go): GetCallInfo, the import
+# tracker, CallList matching, TryResolve, GetString and the rest, on vgolint's tree with go/parser's
+# object resolution (resolve.vu) where gosec reads ast.Ident.Obj.
+
+import ast
+import tc
+import resolve
+import rx
+from scan import T_INT, T_STRING, T_ADD, T_DEFINE, T_AND
+
+const LOW = 0
+const MEDIUM = 1
+const HIGH = 2
+
+# an issue: its rule, text, scores, and the node it's on (file, start and end offsets)
+type GI:
+  rule: Str
+  msg: Str
+  sev: Int
+  conf: Int
+  fi: Int
+  pos: Int
+  end: Int
+
+type CI:
+  sel: Str
+  name: Str
+  ok: Bool
+
+# the settings the rules read (gosec.Config): per rule, its keys as strings ("" unset)
+type RConf:
+  g101_pattern: Str = ""
+  g101_ignore_entropy: Bool = false
+  g101_entropy: Float = 80.0
+  g101_per_char: Float = 3.0
+  g101_truncate: Int = 16
+  g101_min_len: Int = 8
+  g104_allow: {Str: [Str]} = {}
+  g111_pattern: Str = ""
+  g117_pattern: Str = ""
+  modes: {Str: Int} = {}      # G301, G302, G306, G307: the configured mode
+  audit: Bool = false
+  gomaj: Int = 1
+  gomin: Int = 26
+
+type St:
+  pi: Int
+  fi: Int = 0
+  pkgname: Str = ""
+  # go/parser's resolution: identifier -> declaring identifier, and the declaring identifier's kind
+  # and declaration node
+  pobj: [Int] = []
+  pkind: [Int] = []
+  pdecl: [Int] = []
+  # the file's imports as gosec's ImportTracker keeps them: path -> names, paths in import order
+  imported: {Str: [Str]} = {}
+  ipaths: [Str] = []
+  cinfo: {Int: CI} = {}
+  out: [GI] = []
+  rc: RConf = RConf()
+  # each file's first offset in one numbering of the package's files (token.Pos order)
+  fbase: [Int] = []
+  # rule states: per file (PassedValues), per package (the rule objects)
+  atoi_vars: {Int: Bool} = {}
+  reader_vars: {Int: Bool} = {}
+  cleaned: {Int: Int} = {}
+  joined: {Int: Int} = {}
+  aliases: {Int: Bool} = {}
+  rbrace: Int = -1
+  acceptable: [Int] = []
+  tls_min_set: Bool = false
+  tls_max_set: Bool = false
+  tls_min: Int = 0
+  tls_max: Int = 0
+  sens: {Str: Str} = {}       # G117's per type answers
+  entropy: {Str: Bool} = {}
+  secret: {Str: Str} = {}
+
+fn report(var st: St, g: tc.Prog, n: Int, rule: Str, msg: Str, sev: Int, conf: Int):
+  st.out.push(GI(rule + "", msg + "", sev, conf, g.pk[st.pi].t.file[n], g.pk[st.pi].t.pos[n], g.pk[st.pi].t.end[n]))
+
+# ---- the tree
+
+fn k(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn nm(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn items(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+fn count(g: tc.Prog, pi: Int, l: Int) -> Int:
+  return ast.count(g.pk[pi].t, l)
+
+fn is_ident(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return k(g, pi, n) == ast.N_IDENT
+
+fn gpos(st: St, g: tc.Prog, n: Int) -> Int:
+  return st.fbase[g.pk[st.pi].t.file[n]] + g.pk[st.pi].t.pos[n]
+
+fn gend(st: St, g: tc.Prog, n: Int) -> Int:
+  return st.fbase[g.pk[st.pi].t.file[n]] + g.pk[st.pi].t.end[n]
+
+# ---- types and objects
+
+fn ty(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+
+fn tstr(var g: tc.Prog, fs: Fs, t: Int) -> Str:
+  return tc.type_str(&g, fs, t, "")
+
+# Info.ObjectOf / Uses: the object an identifier (or a selector's selected name) denotes, -1 if none
+fn obj_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return -1
+  if g.pk[pi].t.k[n] == ast.N_SELECTOR: return g.pk[pi].sobj.get(n, -1)
+  if n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+fn is_var_obj(g: tc.Prog, o: Int) -> Bool:
+  return o >= 0 and g.ok[o] == tc.O_VAR
+
+# whether an object is declared in the package's scope (obj.Parent() == pkg.Scope())
+fn pkg_level(g: tc.Prog, pi: Int, o: Int) -> Bool:
+  if o < 0 or g.opkg[o] != pi: return false
+  let name = g.oname[o]
+  return g.pk[pi].scope.get(name, -1) == o
+
+# ---- go/parser's resolution (ast.Ident.Obj)
+
+fn resolve_pkg(g: tc.Prog, var st: St):
+  var r = resolve.new_res(g.pk[st.pi].t.k.len)
+  for root in g.pk[st.pi].roots: resolve.resolve_file(g.pk[st.pi].t, &r, root)
+  swap(&st.pobj, &r.obj)
+  swap(&st.pkind, &r.kind)
+  swap(&st.pdecl, &r.decl)
+
+# the declaring identifier of an identifier's Obj, -1 for none
+fn pobj(st: St, n: Int) -> Int:
+  if n <= 0 or n >= st.pobj.len: return -1
+  return st.pobj[n]
+
+fn pobj_is_var(st: St, n: Int) -> Bool:
+  let o = pobj(st, n)
+  return o >= 0 and st.pkind[o] == resolve.O_VAR
+
+fn pobj_decl(st: St, n: Int) -> Int:
+  let o = pobj(st, n)
+  if o < 0: return -1
+  return st.pdecl[o]
+
+# ---- literals
+
+# GetString: a string literal's value (ok false for anything else)
+fn get_string(g: tc.Prog, pi: Int, n: Int, var ok: Bool) -> Str:
+  ok = false
+  if k(g, pi, n) != ast.N_BASICLIT or g.pk[pi].t.f[n] != T_STRING: return ""
+  ok = true
+  return tc.unquote(nm(g, pi, n))
+
+# GetStringRecursive: a literal, or a binary expression of them; "" (ok) for anything else
+fn get_string_rec(g: tc.Prog, pi: Int, n: Int, var ok: Bool) -> Str:
+  ok = true
+  if k(g, pi, n) == ast.N_BASICLIT and g.pk[pi].t.f[n] == T_STRING: return tc.unquote(nm(g, pi, n))
+  if k(g, pi, n) == ast.N_BINARY:
+    var ok1 = false
+    let x = get_string_rec(g, pi, g.pk[pi].t.a[n], &ok1)
+    if not ok1:
+      ok = false
+      return ""
+    var ok2 = false
+    let y = get_string_rec(g, pi, g.pk[pi].t.b[n], &ok2)
+    if not ok2:
+      ok = false
+      return ""
+    return x + y
+  return ""
+
+# GetInt: an integer literal (strconv.ParseInt(v, 0, 64))
+fn get_int(g: tc.Prog, pi: Int, n: Int, var ok: Bool) -> Int:
+  ok = false
+  if k(g, pi, n) != ast.N_BASICLIT or g.pk[pi].t.f[n] != T_INT: return 0
+  let s = nm(g, pi, n)
+  # (base 0 needs an underscore only after a prefix or between digits; vgolint's parser accepted the literal)
+  let cv = tc.parse_int_lit(s)
+  if cv.k != 1: return 0
+  ok = true
+  return cv.i
+
+# getIdentStringValues: the values of the Obj's declaration (ValueSpec values, assignment right sides)
+fn ident_string_values(g: tc.Prog, st: St, id: Int, recursive: Bool) -> [Str]:
+  var out: [Str] = []
+  let pi = st.pi
+  let d = pobj_decl(st, id)
+  if d <= 0: return out
+  var vals = -1
+  if g.pk[pi].t.k[d] == ast.N_VALUESPEC: vals = g.pk[pi].t.c[d]
+  elif g.pk[pi].t.k[d] == ast.N_ASSIGN: vals = g.pk[pi].t.b[d]
+  else: return out
+  for v in items(g, pi, vals):
+    var ok = false
+    var s = ""
+    if recursive: s = get_string_rec(g, pi, v, &ok)
+    else: s = get_string(g, pi, v, &ok)
+    if ok: out.push(s)
+  return out
+
+# GetCallStringArgsValues
+fn call_string_args(g: tc.Prog, st: St, n: Int) -> [Str]:
+  var out: [Str] = []
+  let pi = st.pi
+  if k(g, pi, n) != ast.N_CALL: return out
+  for a in items(g, pi, g.pk[pi].t.b[n]):
+    if k(g, pi, a) == ast.N_BASICLIT:
+      var ok = false
+      let s = get_string(g, pi, a, &ok)
+      if ok: out.push(s)
+    elif k(g, pi, a) == ast.N_IDENT:
+      for s in ident_string_values(g, st, a, false): out.push(s)
+  return out
+
+# GetBinaryExprOperands: the leaves of a tree of binary expressions, left to right
+fn binary_operands(g: tc.Prog, pi: Int, be: Int, var out: [Int]):
+  let x = g.pk[pi].t.a[be]
+  let y = g.pk[pi].t.b[be]
+  if g.pk[pi].t.k[x] == ast.N_BINARY: binary_operands(g, pi, x, &out)
+  else: out.push(x)
+  if g.pk[pi].t.k[y] == ast.N_BINARY: binary_operands(g, pi, y, &out)
+  else: out.push(y)
+
+# ---- the import tracker
+
+fn import_name(path: Str) -> Str:
+  let parts = path.split("/")
+  var name = path + ""
+  if parts.len > 0: name = parts[parts.len - 1] + ""
+  if parts.len > 1 and versioned(name): name = parts[parts.len - 2] + ""
+  return name
+
+# `v[0-9]+$` matches anywhere at the end
+fn versioned(s: Str) -> Bool:
+  var i = s.len
+  while i > 0 and s[i - 1] >= '0' and s[i - 1] <= '9': i -= 1
+  return i < s.len and i > 0 and s[i - 1] == 'v'
+
+fn track_file(g: tc.Prog, var st: St, root: Int):
+  st.imported = {}
+  st.ipaths = []
+  for d in items(g, st.pi, g.pk[st.pi].t.c[root]):
+    if g.pk[st.pi].t.k[d] != ast.N_GENDECL: continue
+    for sp in items(g, st.pi, g.pk[st.pi].t.a[d]):
+      if g.pk[st.pi].t.k[sp] != ast.N_IMPORT: continue
+      let lit = g.pk[st.pi].t.names[g.pk[st.pi].t.s[g.pk[st.pi].t.b[sp]]]
+      let path = lit.strip("\"")
+      var name = ""
+      if g.pk[st.pi].t.a[sp] > 0:
+        name = g.pk[st.pi].t.names[g.pk[st.pi].t.s[g.pk[st.pi].t.a[sp]]] + ""
+        if name == "_": continue
+      else: name = import_name(path)
+      if not (path in st.imported):
+        st.imported[path] = []
+        st.ipaths.push(path + "")
+      st.imported[path].push(name)
+
+fn import_path_of(st: St, name: Str, var ok: Bool) -> Str:
+  ok = false
+  for p in st.ipaths:
+    for n in st.imported[p]:
+      if n == name:
+        ok = true
+        return p + ""
+  return ""
+
+# ---- GetCallInfo
+
+fn call_info(var g: tc.Prog, fs: Fs, var st: St, n: Int) -> CI:
+  if n in st.cinfo:
+    let c = st.cinfo[n]
+    return CI(c.sel + "", c.name + "", c.ok)
+  let r = call_info0(&g, fs, st, n)
+  st.cinfo[n] = CI(r.sel + "", r.name + "", r.ok)
+  return r
+
+fn call_info0(var g: tc.Prog, fs: Fs, st: St, n: Int) -> CI:
+  let pi = st.pi
+  if k(g, pi, n) != ast.N_CALL: return CI("", "", false)
+  let fun = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[fun] == ast.N_IDENT: return CI(st.pkgname + "", nm(g, pi, fun), true)
+  if g.pk[pi].t.k[fun] != ast.N_SELECTOR: return CI("", "", false)
+  let x = g.pk[pi].t.a[fun]
+  let sel = nm(g, pi, g.pk[pi].t.b[fun])
+  let xk = g.pk[pi].t.k[x]
+  if xk == ast.N_IDENT:
+    if pobj_is_var(st, x):
+      let tt = ty(&g, fs, pi, x)
+      if tt > 0: return CI(tstr(&g, fs, tt), sel, true)
+      return CI("undefined", sel, false)
+    return CI(nm(g, pi, x), sel, true)
+  if xk == ast.N_SELECTOR:
+    let o = obj_of(g, pi, x)
+    if o >= 0:
+      let tt = tc.obj_type(&g, fs, o)
+      if tt > 0: return CI(tstr(&g, fs, tt), sel, true)
+    return CI("undefined", sel, false)
+  if xk == ast.N_CALL:
+    let cf = g.pk[pi].t.a[x]
+    if g.pk[pi].t.k[cf] == ast.N_IDENT:
+      let args = items(g, pi, g.pk[pi].t.b[x])
+      if nm(g, pi, cf) == "new" and args.len > 0:
+        let tt = ty(&g, fs, pi, args[0])
+        if tt > 0: return CI(tstr(&g, fs, tt), sel, true)
+        return CI("undefined", sel, false)
+      let d = pobj_decl(st, cf)
+      if d > 0 and g.pk[pi].t.k[d] == ast.N_FUNCDECL:
+        let res = g.pk[pi].t.c[g.pk[pi].t.c[d]]
+        if res > 0 and count(g, pi, res) > 0:
+          let f0 = ast.item(g.pk[pi].t, res, 0)
+          let tt = ty(&g, fs, pi, g.pk[pi].t.b[f0])
+          if tt > 0: return CI(tstr(&g, fs, tt), sel, true)
+          return CI("undefined", sel, false)
+  return CI("", "", false)
+
+# ---- CallList
+
+type CL:
+  m: {Str: {Str: Bool}}
+
+fn cl() -> CL:
+  return CL({})
+
+fn cl_add(var c: CL, sel: Str, names: [Str]):
+  if not (sel in c.m): c.m[sel] = {}
+  for n in names: c.m[sel][n] = true
+
+fn cl_has(c: CL, sel: Str, name: Str) -> Bool:
+  if not (sel in c.m): return false
+  return name in c.m[sel]
+
+fn cl_has_ptr(c: CL, sel: Str, name: Str) -> Bool:
+  if not sel.startswith("*"): return false
+  if cl_has(c, sel, name): return true
+  return cl_has(c, sel[1..], name)
+
+# ContainsPkgCallExpr: the call if it calls one of the list's package functions (by import name)
+fn has_pkg_call(var g: tc.Prog, fs: Fs, var st: St, c: CL, n: Int, strip_vendor: Bool) -> Bool:
+  let ci = call_info(&g, fs, &st, n)
+  if not ci.ok: return false
+  var sel = ci.sel + ""
+  if sel.find(".") < 0:
+    var ok = false
+    let p = import_path_of(st, sel, &ok)
+    if not ok: return false
+    sel = p
+  if strip_vendor:
+    let vi = sel.find("vendor/")
+    if vi >= 0: sel = sel[vi + 7..]
+  return cl_has(c, sel, ci.name)
+
+# ContainsCallExpr: by the selector as GetCallInfo gives it (a type, or the name written)
+fn has_call(var g: tc.Prog, fs: Fs, var st: St, c: CL, n: Int) -> Bool:
+  let ci = call_info(&g, fs, &st, n)
+  if not ci.ok: return false
+  return cl_has(c, ci.sel, ci.name) or cl_has_ptr(c, ci.sel, ci.name)
+
+# MatchCallByPackage
+fn match_call_by_pkg(var g: tc.Prog, fs: Fs, var st: St, n: Int, path: Str, names: [Str]) -> Bool:
+  if not (path in st.imported): return false
+  if k(g, st.pi, n) != ast.N_CALL: return false
+  let ci = call_info(&g, fs, &st, n)
+  if not ci.ok: return false
+  for imp in st.imported[path]:
+    if ci.sel != imp: continue
+    if ci.name in names: return true
+  return false
+
+fn call_args(g: tc.Prog, pi: Int, call: Int) -> [Int]:
+  return items(g, pi, g.pk[pi].t.b[call])
+
+# ---- TryResolve
+
+fn try_resolve(var g: tc.Prog, fs: Fs, var st: St, n: Int, depth: Int) -> Bool:
+  if n <= 0 or depth > 200: return false
+  let pi = st.pi
+  let kk = g.pk[pi].t.k[n]
+  if kk == ast.N_BASICLIT: return true
+  if kk == ast.N_COMPOSITE:
+    let es = items(g, pi, g.pk[pi].t.b[n])
+    if es.len == 0: return false
+    for e in es:
+      if not try_resolve(&g, fs, &st, e, depth + 1): return false
+    return true
+  if kk == ast.N_IDENT:
+    if not pobj_is_var(st, n): return true
+    let d = pobj_decl(st, n)
+    if d <= 0: return false
+    return try_resolve(&g, fs, &st, d, depth + 1)
+  if kk == ast.N_VALUESPEC:
+    let vs = items(g, pi, g.pk[pi].t.c[n])
+    if vs.len == 0: return false
+    for v in vs:
+      if not try_resolve(&g, fs, &st, v, depth + 1): return false
+    return true
+  if kk == ast.N_ASSIGN:
+    let vs = items(g, pi, g.pk[pi].t.b[n])
+    if vs.len == 0: return false
+    for v in vs:
+      if not try_resolve(&g, fs, &st, v, depth + 1): return false
+    return true
+  if kk == ast.N_CALL: return resolve_call(&g, fs, &st, n, depth)
+  if kk == ast.N_BINARY: return try_resolve(&g, fs, &st, g.pk[pi].t.a[n], depth + 1) and try_resolve(&g, fs, &st, g.pk[pi].t.b[n], depth + 1)
+  if kk == ast.N_KEYVALUE: return try_resolve(&g, fs, &st, g.pk[pi].t.a[n], depth + 1) and try_resolve(&g, fs, &st, g.pk[pi].t.b[n], depth + 1)
+  if kk == ast.N_INDEX or kk == ast.N_SLICE: return try_resolve(&g, fs, &st, g.pk[pi].t.a[n], depth + 1)
+  return false
+
+fn is_builder_type(var g: tc.Prog, fs: Fs, t0: Int) -> Bool:
+  var t = t0
+  if t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  let opi = g.opkg[o]
+  if opi < 0: return false
+  let s = g.pk[opi].path + "." + g.oname[o]
+  return s == "strings.Builder" or s == "bytes.Buffer"
+
+# resolveCallExpr: b.String() of a local strings.Builder or bytes.Buffer whose every write is constant
+fn resolve_call(var g: tc.Prog, fs: Fs, var st: St, n: Int, depth: Int) -> Bool:
+  let pi = st.pi
+  let fun = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[fun] != ast.N_SELECTOR or nm(g, pi, g.pk[pi].t.b[fun]) != "String" or count(g, pi, g.pk[pi].t.b[n]) != 0: return false
+  let x = g.pk[pi].t.a[fun]
+  if g.pk[pi].t.k[x] != ast.N_IDENT: return false
+  let xt = ty(&g, fs, pi, x)
+  if not is_builder_type(&g, fs, xt): return false
+  let o = obj_of(g, pi, x)
+  if o < 0: return false
+  if pkg_level(g, pi, o): return false
+  # builderWritesAreConst over the call's file
+  let root = g.pk[pi].roots[g.pk[pi].t.file[n]]
+  var safe = true
+  var all_refs: [Int] = []
+  var acc: {Int: Bool} = {}
+  for m in sub_nodes(g, pi, root):
+    let mk = g.pk[pi].t.k[m]
+    if mk == ast.N_IDENT:
+      if obj_of(g, pi, m) == o: all_refs.push(m)
+    elif mk == ast.N_VALUESPEC:
+      for id in items(g, pi, g.pk[pi].t.a[m]):
+        if obj_of(g, pi, id) == o: acc[id] = true
+    elif mk == ast.N_ASSIGN:
+      if g.pk[pi].t.f[m] != T_DEFINE: continue
+      let lhs = items(g, pi, g.pk[pi].t.a[m])
+      let rhs = items(g, pi, g.pk[pi].t.b[m])
+      for i in 0..lhs.len:
+        let id = lhs[i]
+        if g.pk[pi].t.k[id] != ast.N_IDENT or obj_of(g, pi, id) != o: continue
+        acc[id] = true
+        if rhs.len != lhs.len or not empty_composite(g, pi, rhs[i]): safe = false
+    elif mk == ast.N_CALL:
+      let f = g.pk[pi].t.a[m]
+      if g.pk[pi].t.k[f] != ast.N_SELECTOR: continue
+      let recv = g.pk[pi].t.a[f]
+      if g.pk[pi].t.k[recv] != ast.N_IDENT or obj_of(g, pi, recv) != o: continue
+      acc[recv] = true
+      let mn = nm(g, pi, g.pk[pi].t.b[f])
+      if mn == "WriteString" or mn == "WriteByte" or mn == "WriteRune" or mn == "Write":
+        for a in items(g, pi, g.pk[pi].t.b[m]):
+          if not try_resolve(&g, fs, &st, a, depth + 1): safe = false
+      elif not (mn == "String" or mn == "Len" or mn == "Cap" or mn == "Reset" or mn == "Grow"): safe = false
+  if not safe: return false
+  for id in all_refs:
+    if not (id in acc): return false
+  return true
+
+fn empty_composite(g: tc.Prog, pi: Int, e0: Int) -> Bool:
+  var e = e0
+  if g.pk[pi].t.k[e] == ast.N_UNARY and g.pk[pi].t.f[e] == T_AND: e = g.pk[pi].t.a[e]
+  return g.pk[pi].t.k[e] == ast.N_COMPOSITE and count(g, pi, g.pk[pi].t.b[e]) == 0
+
+# a subtree in preorder (ast.Inspect's order)
+fn sub_nodes(g: tc.Prog, pi: Int, n: Int) -> [Int]:
+  if n <= 0: return []
+  return vet_sub(g, pi, n)
+
+fn vet_sub(g: tc.Prog, pi: Int, n: Int) -> [Int]:
+  if n > 0 and n < g.pk[pi].wpos.len:
+    let at = g.pk[pi].wpos[n]
+    if at >= 0:
+      var out = g.pk[pi].wnodes[at..at + g.pk[pi].wsize[n]]
+      return out
+  return preorder(g.pk[pi].t, n)
+
+fn preorder(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  var stack: [Int] = [root]
+  while stack.len > 0:
+    let n = stack.pop()
+    out.push(n)
+    push_kids(t, n, &stack)
+  return out
+
+fn push_kids(t: ast.Ast, n: Int, var stack: [Int]):
+  let kk = t.k[n]
+  if kk == ast.N_LIST:
+    let st = t.a[n]
+    var i = t.b[n] - 1
+    while i >= 0:
+      stack.push(t.L[st + i])
+      i -= 1
+    return
+  push_child(t, t.d[n], &stack)
+  push_child(t, t.c[n], &stack)
+  if kk != ast.N_FILE: push_child(t, t.b[n], &stack)
+  push_child(t, t.a[n], &stack)
+
+fn push_child(t: ast.Ast, c: Int, var stack: [Int]):
+  if c <= 0: return
+  if t.k[c] == ast.N_LIST:
+    let st = t.a[c]
+    var i = t.b[c] - 1
+    while i >= 0:
+      stack.push(t.L[st + i])
+      i -= 1
+  else: stack.push(c)
+
+# ConcatString: a string literal, an identifier's string values, or a + of those
+fn concat_string(var g: tc.Prog, fs: Fs, var st: St, e: Int, var ok: Bool) -> Str:
+  ok = false
+  if e <= 0 or not try_resolve(&g, fs, &st, e, 0): return ""
+  var out = ""
+  if not concat_walk(g, st, e, &out): return ""
+  ok = true
+  return out
+
+fn concat_walk(g: tc.Prog, st: St, e: Int, var out: Str) -> Bool:
+  let pi = st.pi
+  let kk = g.pk[pi].t.k[e]
+  if kk == ast.N_BASICLIT:
+    var ok = false
+    let s = get_string(g, pi, e, &ok)
+    if not ok: return false
+    out += s
+    return true
+  if kk == ast.N_IDENT:
+    let vs = ident_string_values(g, st, e, true)
+    for v in vs: out += v
+    return vs.len > 0
+  if kk == ast.N_BINARY:
+    if g.pk[pi].t.f[e] != T_ADD: return false
+    return concat_walk(g, st, g.pk[pi].t.a[e], &out) and concat_walk(g, st, g.pk[pi].t.b[e], &out)
+  return false
+
+# FindVarIdentities: the operands of a + chain that are variables TryResolve can't resolve
+fn find_var_identities(var g: tc.Prog, fs: Fs, var st: St, be: Int) -> Bool:
+  let pi = st.pi
+  let y = g.pk[pi].t.b[be]
+  if g.pk[pi].t.k[y] == ast.N_IDENT:
+    if is_var_obj(g, obj_of(g, pi, y)) and not try_resolve(&g, fs, &st, y, 0): return true
+  let x = g.pk[pi].t.a[be]
+  if g.pk[pi].t.k[x] == ast.N_BINARY:
+    if find_var_identities(&g, fs, &st, x): return true
+  elif g.pk[pi].t.k[x] == ast.N_IDENT:
+    if is_var_obj(g, obj_of(g, pi, x)) and not try_resolve(&g, fs, &st, x, 0): return true
+  return false
+
+# ContainingFile's test: the file holding a position (an object of the package: its file), -1 if none
+fn obj_file(g: tc.Prog, pi: Int, o: Int) -> Int:
+  if o < 0 or g.opkg[o] != pi: return -1
+  return g.ofile[o]
+
+fn rx_match(var g: tc.Prog, pat: Str, s: Str) -> Bool:
+  if not (pat in g.gs_rx): g.gs_rx[pat] = rx.compile(pat)
+  return rx.matches(g.gs_rx[pat], s)

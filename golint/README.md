@@ -487,7 +487,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | gofmt | 114 | yes (simplify, rewrite-rules), byte for byte as Go 1.27.3's gofmt |
 | bodyclose | 94 | yes (check-consumption), on an SSA port of x/tools v0.50.0's go/ssa; a `//bodyclose:handled` directive is read only on the linted package's functions |
 | gocritic | 90 | not yet |
-| gosec | 86 | not yet |
+| gosec | 86 | its AST rules G101-G601 (gosec v2.29.0, all 39), `#nosec`/`//gosec:disable` as golangci-lint configures them, `includes`, `excludes`, `severity`, `confidence`, `config` (G101, G104, G111, G117, the G30x modes, `global`); not its 22 SSA analyzers (G115, G602, the G70x taint ones, ...): listed as skipped, an error in strict runs |
 | whitespace | 81 | yes (multi-if, multi-func) |
 | nolintlint | 80 | yes (allow-unused, require-explanation, require-specific, allow-no-explanation) |
 | unparam | 77 | yes (check-exported), on the same SSA; see Not done for its nondeterminism |
@@ -534,8 +534,8 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   error on stderr and exit code 3; bolt, gopher-lua and synth differ by SA4006/SA4009/SA5011/SA4017,
   testify and websocket by which errcheck issues the 50-per-linter limit keeps; the rest differ only by the unimplemented SSA checks,
   by which issues the limits keep where golangci-lint's own order isn't stable (above), and on
-  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which doesn't run
-  gosec, leaves alone.
+  cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which didn't run
+  gosec when this was measured, left alone (not measured again since gosec's AST rules came).
 - bodyclose and unparam (2026-12-11), against golangci-lint 2.14.0, text, JSON, stderr and exit
   code: 42 modules (30 http-heavy ones and Go's standard library copied as modules, 12 more from the
   module cache), with no config and with `check-consumption` and `check-exported` on: bodyclose
@@ -593,11 +593,14 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules; gocritic, gosec and the rest of the long tail.
+- revive's 82 non-default rules; gocritic and the rest of the long tail.
 - unparam: where golangci-lint itself varies from run to run, vgolint picks one answer. Two issues
   at one position (a result that is "always X" and "never used") come out of unparam's unstable
   sort in either order, so uniq-by-line keeps either; vgolint keeps "always X". A file in the
   folder that doesn't parse is skipped silently where unparam prints the parse error.
+- gosec's SSA analyzers (G113, G115, G118-G124, G407, G408, G602, G701-G710): they need gosec's
+  range and taint engines on the SSA. Rules that depend on the Go version take it from go.mod;
+  gosec's `GOSECGOVERSION` variable isn't read.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).

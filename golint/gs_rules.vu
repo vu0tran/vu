@@ -1,0 +1,1332 @@
+# gosec v2.29.0's AST rules (rules/*.go), one function each, called for the node kinds each
+# registers (visit, in ast.Walk's order). Their state lives in gs_core.St: per file what the
+# rules keep in Context.PassedValues, per package what they keep in themselves.
+
+import ast
+import tc
+import gs_core
+import gs_zx
+from gs_core import St, CL, LOW, MEDIUM, HIGH, k, nm, items, count, report, call_info, has_pkg_call, has_call, match_call_by_pkg, try_resolve, obj_of, is_var_obj, ty, tstr, get_string, get_int, call_args, rx_match, cl, cl_add, cl_has, gpos, gend
+from scan import T_STRING, T_EQL, T_NEQ, T_NOT, T_AND, T_ADD, T_ASSIGN, T_ADD_ASSIGN, T_DEFINE
+
+# the rules, in gosec's list (rules.Generate)
+fn ast_rules() -> [Str]:
+  return ["G101", "G102", "G103", "G104", "G106", "G107", "G108", "G109", "G110", "G111", "G112", "G114", "G116", "G117", "G201", "G202", "G203", "G204", "G301", "G302", "G303", "G304", "G305", "G306", "G307", "G401", "G402", "G403", "G404", "G405", "G406", "G501", "G502", "G503", "G504", "G505", "G506", "G507", "G601"]
+
+# Every rule registered for node n's kind, in ID order (gosec runs them in its map's order).
+fn visit(var g: tc.Prog, fs: Fs, var st: St, on: {Str: Bool}, n: Int):
+  let kk = k(g, st.pi, n)
+  if kk == ast.N_CALL:
+    if "G102" in on: g102(&g, fs, &st, n)
+    if "G103" in on: call_list(&g, fs, &st, n, "G103", "unsafe", ["Pointer", "String", "StringData", "Slice", "SliceData"], "Use of unsafe calls should be audited", LOW, HIGH)
+    if "G106" in on: call_list(&g, fs, &st, n, "G106", "golang.org/x/crypto/ssh", ["InsecureIgnoreHostKey"], "Use of ssh InsecureIgnoreHostKey should be audited", MEDIUM, HIGH)
+    if "G107" in on: g107(&g, fs, &st, n)
+    if "G109" in on: g109_call(&g, fs, &st, n)
+    if "G110" in on: g110_call(&g, fs, &st, n)
+    if "G111" in on: g111(&g, fs, &st, n)
+    if "G114" in on: call_list(&g, fs, &st, n, "G114", "net/http", ["ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS"], "Use of net/http serve function that has no support for setting timeouts", MEDIUM, HIGH)
+    if "G117" in on: g117(&g, fs, &st, n)
+    if "G203" in on: g203(&g, fs, &st, n)
+    if "G204" in on: g204(&g, fs, &st, n)
+    if "G301" in on: perms(&g, fs, &st, n, "G301", ["os"], ["Mkdir", "MkdirAll"], "directory", 488)
+    if "G302" in on: perms(&g, fs, &st, n, "G302", ["os"], ["OpenFile", "Chmod"], "file", 384)
+    if "G303" in on: g303(&g, fs, &st, n)
+    if "G304" in on: g304(&g, fs, &st, n)
+    if "G305" in on: g305(&g, fs, &st, n)
+    if "G306" in on: perms(&g, fs, &st, n, "G306", ["io/ioutil", "os"], ["WriteFile"], "WriteFile", 384)
+    if "G307" in on: g307(&g, fs, &st, n)
+    if "G401" in on: weak(&g, fs, &st, n, "G401", [["crypto/md5", "New", "Sum"], ["crypto/sha1", "New", "Sum"]], "Use of weak cryptographic primitive")
+    if "G403" in on: g403(&g, fs, &st, n)
+    if "G404" in on:
+      weak2(&g, fs, &st, n, "G404", [["math/rand", "New", "Read", "ExpFloat64", "Float32", "Float64", "Int", "Int31", "Int31n", "Int63", "Int63n", "Intn", "NormFloat64", "Perm", "Shuffle", "Uint32", "Uint64"], ["math/rand/v2", "New", "ExpFloat64", "Float32", "Float64", "Int", "Int32", "Int32N", "Int64", "Int64N", "IntN", "N", "NormFloat64", "Perm", "Shuffle", "Uint", "Uint32", "Uint32N", "Uint64", "Uint64N", "UintN"]], "Use of weak random number generator (math/rand or math/rand/v2 instead of crypto/rand)", HIGH, MEDIUM)
+    if "G405" in on: weak(&g, fs, &st, n, "G405", [["crypto/des", "NewCipher", "NewTripleDESCipher"], ["crypto/rc4", "NewCipher"]], "Use of weak cryptographic primitive")
+    if "G406" in on: weak(&g, fs, &st, n, "G406", [["golang.org/x/crypto/md4", "New"], ["golang.org/x/crypto/ripemd160", "New"]], "Use of deprecated weak cryptographic primitive")
+  elif kk == ast.N_ASSIGN:
+    if "G101" in on: g101_assign(&g, fs, &st, n)
+    if "G104" in on and st.rc.audit: g104_assign(&g, fs, &st, n)
+    if "G109" in on: g109_assign(&g, fs, &st, n)
+    if "G110" in on: g110_assign(&g, fs, &st, n)
+    if "G201" in on: g201(&g, fs, &st, n)
+    if "G202" in on: g202(&g, fs, &st, n)
+    if "G304" in on: g304_track(&g, fs, &st, n)
+    if "G402" in on: g402_assign(&g, fs, &st, n)
+  elif kk == ast.N_EXPRSTMT:
+    if "G104" in on: g104_expr(&g, fs, &st, n)
+    if "G201" in on: g201(&g, fs, &st, n)
+    if "G202" in on: g202(&g, fs, &st, n)
+  elif kk == ast.N_VALUESPEC:
+    if "G101" in on: g101_spec(&g, fs, &st, n)
+  elif kk == ast.N_BINARY:
+    if "G101" in on: g101_binary(&g, fs, &st, n)
+  elif kk == ast.N_COMPOSITE:
+    if "G101" in on: g101_lit(&g, fs, &st, n)
+    if "G112" in on: g112(&g, fs, &st, n)
+    if "G402" in on: g402_lit(&g, fs, &st, n)
+  elif kk == ast.N_IMPORT:
+    if "G108" in on: g108(&g, fs, &st, n)
+    for r in [["G501", "crypto/md5", "Blocklisted import crypto/md5: weak cryptographic primitive"], ["G502", "crypto/des", "Blocklisted import crypto/des: weak cryptographic primitive"], ["G503", "crypto/rc4", "Blocklisted import crypto/rc4: weak cryptographic primitive"], ["G504", "net/http/cgi", "Blocklisted import net/http/cgi: Go versions < 1.6.3 are vulnerable to Httpoxy attack: (CVE-2016-5386)"], ["G505", "crypto/sha1", "Blocklisted import crypto/sha1: weak cryptographic primitive"], ["G506", "golang.org/x/crypto/md4", "Blocklisted import golang.org/x/crypto/md4: deprecated and weak cryptographic primitive"], ["G507", "golang.org/x/crypto/ripemd160", "Blocklisted import golang.org/x/crypto/ripemd160: deprecated and weak cryptographic primitive"]]:
+      if r[0] in on and import_path(g, st.pi, n) == r[1]: report(&st, g, n, r[0], r[2], MEDIUM, HIGH)
+  elif kk == ast.N_RANGE or kk == ast.N_UNARY or kk == ast.N_RETURN:
+    if "G601" in on: g601(&g, fs, &st, n)
+
+# ---- helpers
+
+fn call_list(var g: tc.Prog, fs: Fs, var st: St, n: Int, rule: Str, path: Str, names: [Str], msg: Str, sev: Int, conf: Int):
+  var c = cl()
+  cl_add(&c, path, names)
+  if has_pkg_call(&g, fs, &st, c, n, false): report(&st, g, n, rule, msg, sev, conf)
+
+# lists of [path, names...]
+fn mk_cl(lists: [[Str]]) -> CL:
+  var c = cl()
+  for l in lists:
+    var names: [Str] = []
+    for x in l[1..]: names.push(x + "")
+    cl_add(&c, l[0], names)
+  return c
+
+fn weak(var g: tc.Prog, fs: Fs, var st: St, n: Int, rule: Str, lists: [[Str]], msg: Str):
+  weak2(&g, fs, &st, n, rule, lists, msg, MEDIUM, HIGH)
+
+fn weak2(var g: tc.Prog, fs: Fs, var st: St, n: Int, rule: Str, lists: [[Str]], msg: Str, sev: Int, conf: Int):
+  if has_pkg_call(&g, fs, &st, mk_cl(lists), n, false): report(&st, g, n, rule, msg, sev, conf)
+
+# blocklist.go's unquote: the import path without its double quotes
+fn import_path(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let lit = nm(g, pi, g.pk[pi].t.b[n])
+  return lit.strip().lstrip("\"").rstrip("\"")
+
+# ---- G101: hardcoded credentials
+
+fn cred_pattern(st: St) -> Str:
+  if st.rc.g101_pattern != "": return st.rc.g101_pattern + ""
+  return "(?i)passwd|pass|password|pwd|secret|token|pw|apiKey|bearer|cred"
+
+fn high_entropy(var g: tc.Prog, var st: St, s0: Str) -> Bool:
+  if s0.len < st.rc.g101_min_len: return false
+  var s = s0 + ""
+  if st.rc.g101_truncate < s.len: s = s0[0..st.rc.g101_truncate]
+  if s in st.entropy: return st.entropy[s]
+  let e = gs_zx.entropy(&g, s)
+  let per = e / float(s.len)
+  let thr = st.rc.g101_entropy
+  let res = e >= thr or (e >= thr / 2.0 and per >= st.rc.g101_per_char)
+  st.entropy[s] = res
+  return res
+
+fn secret_patterns() -> [[Str]]:
+  return [
+    ["RSA private key", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN RSA"],
+    ["SSH (DSA) private key", "-----BEGIN DSA PRIVATE KEY-----", "-----BEGIN DSA"],
+    ["SSH (EC) private key", "-----BEGIN EC PRIVATE KEY-----", "-----BEGIN EC"],
+    ["PGP private key block", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----BEGIN PGP"],
+    ["Slack Token", "xox[pborsa]-[0-9]{{12}}-[0-9]{{12}}-[0-9]{{12}}-[a-z0-9]{{32}}", "xox"],
+    ["AWS API Key", "AKIA[0-9A-Z]{{16}}", "AKIA"],
+    ["AWS Temporary Access Key", "ASIA[0-9A-Z]{{16}}", "ASIA"],
+    ["Amazon MWS Auth Token", "amzn\\.mws\\.[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}", "amzn.mws."],
+    ["AWS AppSync GraphQL Key", "da2-[a-z0-9]{{26}}", "da2-"],
+    ["GitHub personal access token", "ghp_[a-zA-Z0-9]{{36}}", "ghp_"],
+    ["GitHub fine-grained access token", "github_pat_[a-zA-Z0-9]{{22}}_[a-zA-Z0-9]{{59}}", "github_pat_"],
+    ["GitHub action temporary token", "ghs_[a-zA-Z0-9]{{36}}", "ghs_"],
+    ["Google API Key", "AIza[0-9A-Za-z\\-_]{{35}}", "AIza"],
+    ["Google Cloud Platform OAuth", "[0-9]+-[0-9A-Za-z_]{{32}}\\.apps\\.googleusercontent\\.com", ".apps.googleusercontent.com"],
+    ["Google (GCP) Service-account", "\"type\": \"service_account\"", "service_account"],
+    ["Google OAuth Access Token", "ya29\\.[0-9A-Za-z\\-_]+", "ya29."],
+    ["Generic API Key", "[aA][pP][iI]_?[kK][eE][yY].*[''|\"][0-9a-zA-Z]{{32,45}}[''|\"]", "~api"],
+    ["Generic Secret", "[sS][eE][cC][rR][eE][tT].*[''|\"][0-9a-zA-Z]{{32,45}}[''|\"]", "~secret"],
+    ["Heroku API Key", "[hH][eE][rR][oO][kK][uU].*[0-9A-F]{{8}}-[0-9A-F]{{4}}-[0-9A-F]{{4}}-[0-9A-F]{{4}}-[0-9A-F]{{12}}", "~heroku"],
+    ["MailChimp API Key", "[0-9a-f]{{32}}-us[0-9]{{1,2}}", "-us"],
+    ["Mailgun API Key", "key-[0-9a-zA-Z]{{32}}", "key-"],
+    ["Password in URL", "[a-zA-Z]{{3,10}}://[a-zA-Z0-9\\.\\-\\_\\+]{{1,64}}:[a-zA-Z0-9\\.\\-\\_\\!\\$\\%\\&\\*\\+\\=\\^\\(\\)]{{1,128}}@[a-zA-Z0-9\\.\\-\\_]+(:[0-9]+)?(/[^\"'\\s]*)?([\"'\\s]|$)", "://"],
+    ["Slack Webhook", "https://hooks\\.slack\\.com/services/T[a-zA-Z0-9_]{{8}}/B[a-zA-Z0-9_]{{8}}/[a-zA-Z0-9_]{{24}}", "https://hooks.slack.com/services/T"],
+    ["Stripe API Key", "sk_live_[0-9a-zA-Z]{{24}}", "sk_live_"],
+    ["Stripe Restricted API Key", "rk_live_[0-9a-zA-Z]{{24}}", "rk_live_"],
+    ["Square Access Token", "sq0atp-[0-9A-Za-z\\-_]{{22}}", "sq0atp-"],
+    ["Square OAuth Secret", "sq0csp-[0-9A-Za-z\\-_]{{43}}", "sq0csp-"],
+    ["Telegram Bot API Key", "[0-9]+:AA[0-9A-Za-z\\-_]{{33}}", ":AA"],
+    ["Twilio API Key", "SK[0-9a-fA-F]{{32}}", "SK"],
+    ["Twitter Access Token", "[tT][wW][iI][tT][tT][eE][rR].*[1-9][0-9]+-[0-9a-zA-Z]{{40}}", "~twitter"],
+    ["Twitter OAuth", "[tT][wW][iI][tT][tT][eE][rR].*[''|\"][0-9a-zA-Z]{{35,44}}[''|\"]", "~twitter"]]
+
+# isSecretPattern: the first pattern matching, "" for none. Each pattern: its name, its regular
+# expression, and a substring every match contains (~: in lower case)
+fn secret_of(var g: tc.Prog, var st: St, s: Str) -> Str:
+  if s.len < st.rc.g101_min_len: return ""
+  if s in st.secret: return st.secret[s] + ""
+  var res = ""
+  let low = s.lower()
+  for p in secret_patterns():
+    # (a substring every match has: the regular expression only when it's there)
+    let h = p[2]
+    if h.startswith("~"):
+      if low.find(h[1..]) < 0: continue
+    elif s.find(h) < 0: continue
+    if rx_match(&g, p[1], s):
+      res = p[0] + ""
+      break
+  st.secret[s] = res + ""
+  return res
+
+fn strong(var g: tc.Prog, var st: St, s: Str) -> Bool:
+  return st.rc.g101_ignore_entropy or high_entropy(&g, &st, s)
+
+fn g101_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let pat = cred_pattern(st)
+  let rhs = items(g, pi, g.pk[pi].t.b[n])
+  for l in items(g, pi, g.pk[pi].t.a[n]):
+    if g.pk[pi].t.k[l] != ast.N_IDENT: continue
+    if rx_match(&g, pat, nm(g, pi, l)):
+      for e in rhs:
+        var ok = false
+        let v = get_string(g, pi, e, &ok)
+        if ok and strong(&g, &st, v):
+          report(&st, g, n, "G101", "Potential hardcoded credentials", HIGH, LOW)
+          return
+    for e in rhs:
+      var ok = false
+      let v = get_string(g, pi, e, &ok)
+      if not ok: continue
+      if strong(&g, &st, v):
+        let name = secret_of(&g, &st, v)
+        if name != "":
+          report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
+          return
+
+fn g101_spec(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let pat = cred_pattern(st)
+  let names = items(g, pi, g.pk[pi].t.a[n])
+  let vals = items(g, pi, g.pk[pi].t.c[n])
+  for i in 0..names.len:
+    if rx_match(&g, pat, nm(g, pi, names[i])) and g.pk[pi].t.c[n] > 0:
+      var idx = i
+      if vals.len <= idx: idx = vals.len - 1
+      if idx < 0: continue
+      var ok = false
+      let v = get_string(g, pi, vals[idx], &ok)
+      if ok and strong(&g, &st, v):
+        report(&st, g, n, "G101", "Potential hardcoded credentials", HIGH, LOW)
+        return
+  for e in vals:
+    var ok = false
+    let v = get_string(g, pi, e, &ok)
+    if not ok: continue
+    if strong(&g, &st, v):
+      let name = secret_of(&g, &st, v)
+      if name != "":
+        report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
+        return
+
+fn g101_binary(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let op = g.pk[pi].t.f[n]
+  if op != T_EQL and op != T_NEQ: return
+  let x = g.pk[pi].t.a[n]
+  let y = g.pk[pi].t.b[n]
+  let xid = g.pk[pi].t.k[x] == ast.N_IDENT
+  var id = -1
+  if xid: id = x
+  elif g.pk[pi].t.k[y] == ast.N_IDENT: id = y
+  if id > 0 and rx_match(&g, cred_pattern(st), nm(g, pi, id)):
+    var vn = y
+    if not xid: vn = x
+    var ok = false
+    let v = get_string(g, pi, vn, &ok)
+    if ok and strong(&g, &st, v):
+      report(&st, g, n, "G101", "Potential hardcoded credentials", HIGH, LOW)
+      return
+  var lit = -1
+  if g.pk[pi].t.k[x] == ast.N_BASICLIT: lit = x
+  elif g.pk[pi].t.k[y] == ast.N_BASICLIT: lit = y
+  if lit > 0 and g.pk[pi].t.f[lit] == T_STRING:
+    var ok = false
+    let s = get_string(g, pi, lit, &ok)
+    if strong(&g, &st, s):
+      let name = secret_of(&g, &st, s)
+      if name != "": report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
+
+fn g101_lit(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let pat = cred_pattern(st)
+  for e in items(g, pi, g.pk[pi].t.b[n]):
+    if g.pk[pi].t.k[e] != ast.N_KEYVALUE: continue
+    let key = g.pk[pi].t.a[e]
+    var matched = false
+    if g.pk[pi].t.k[key] == ast.N_IDENT and rx_match(&g, pat, nm(g, pi, key)): matched = true
+    var kok = false
+    let ks = get_string(g, pi, key, &kok)
+    if kok and rx_match(&g, pat, ks): matched = true
+    var ok = false
+    let v = get_string(g, pi, g.pk[pi].t.b[e], &ok)
+    if matched and ok and strong(&g, &st, v):
+      report(&st, g, n, "G101", "Potential hardcoded credentials", HIGH, LOW)
+      return
+    if ok and strong(&g, &st, v):
+      let name = secret_of(&g, &st, v)
+      if name != "":
+        report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
+        return
+
+# ---- G102: binding to all interfaces
+
+fn g102(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["net", "Listen"], ["crypto/tls", "Listen"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  let pi = st.pi
+  let pat = "^(0.0.0.0|:).*$"
+  let args = call_args(g, pi, n)
+  if args.len > 1:
+    let a = args[1]
+    if k(g, pi, a) == ast.N_BASICLIT:
+      var ok = false
+      let s = get_string(g, pi, a, &ok)
+      if ok and rx_match(&g, pat, s): report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
+    elif k(g, pi, a) == ast.N_IDENT:
+      for v in gs_core.ident_string_values(g, st, a, false):
+        if rx_match(&g, pat, v):
+          report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
+          return
+  elif args.len > 0:
+    for v in gs_core.call_string_args(g, st, args[0]):
+      if rx_match(&g, pat, v):
+        report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
+        return
+
+# ---- G104: errors unhandled
+
+fn g104_list(st: St) -> CL:
+  var c = mk_cl([["bytes.Buffer", "Write", "WriteByte", "WriteRune", "WriteString"], ["fmt", "Print", "Printf", "Println", "Fprint", "Fprintf", "Fprintln"], ["strings.Builder", "Write", "WriteByte", "WriteRune", "WriteString"], ["io.PipeWriter", "CloseWithError"], ["hash.Hash", "Write"], ["os", "Unsetenv"], ["rand", "Read"]])
+  for p in st.rc.g104_allow: cl_add(&c, p, st.rc.g104_allow[p])
+  return c
+
+# returnsError: the position of the first error result, -1 for none
+fn returns_error(var g: tc.Prog, fs: Fs, pi: Int, call: Int) -> Int:
+  let t = ty(&g, fs, pi, call)
+  if t <= 0: return -1
+  if g.tk[t] == tc.TY_TUPLE:
+    let xs = tc.tlist(g, t)
+    for i in 0..xs.len:
+      if tstr(&g, fs, xs[i]) == "error": return i
+    return -1
+  if g.tk[t] == tc.TY_NAMED and tstr(&g, fs, t) == "error": return 0
+  return -1
+
+fn g104_expr(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let x = g.pk[pi].t.a[n]
+  if k(g, pi, x) != ast.N_CALL: return
+  if has_call(&g, fs, &st, g104_list(st), x): return
+  if returns_error(&g, fs, pi, x) >= 0: report(&st, g, n, "G104", "Errors unhandled", LOW, HIGH)
+
+fn g104_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let lhs = items(g, pi, g.pk[pi].t.a[n])
+  for e in items(g, pi, g.pk[pi].t.b[n]):
+    if g.pk[pi].t.k[e] != ast.N_CALL: continue
+    if has_call(&g, fs, &st, g104_list(st), e): continue
+    let p = returns_error(&g, fs, pi, e)
+    if p < 0 or p >= lhs.len: return
+    let l = lhs[p]
+    if g.pk[pi].t.k[l] == ast.N_IDENT and nm(g, pi, l) == "_":
+      report(&st, g, n, "G104", "Errors unhandled", LOW, HIGH)
+    return
+
+# ---- G107: SSRF
+
+fn g107(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["net/http", "Do", "Get", "Head", "Post", "PostForm", "RoundTrip"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  let pi = st.pi
+  let args = call_args(g, pi, n)
+  if args.len == 0: return
+  let a = args[0]
+  if k(g, pi, a) != ast.N_IDENT: return
+  if not is_var_obj(g, obj_of(g, pi, a)): return
+  if nm(g, pi, a) in g.pk[pi].scope or not try_resolve(&g, fs, &st, a, 0):
+    report(&st, g, n, "G107", "Potential HTTP request made with variable url", MEDIUM, MEDIUM)
+
+# ---- G108: pprof
+
+fn g108(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  if import_path(g, pi, n) == "net/http/pprof" and g.pk[pi].t.a[n] > 0 and nm(g, pi, g.pk[pi].t.a[n]) == "_":
+    report(&st, g, n, "G108", "Profiling endpoint is automatically exposed on /debug/pprof", HIGH, HIGH)
+
+# ---- G109: strconv.Atoi converted to int32/int16
+
+fn g109_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let c = mk_cl([["strconv", "Atoi"]])
+  let lhs = items(g, pi, g.pk[pi].t.a[n])
+  for e in items(g, pi, g.pk[pi].t.b[n]):
+    if g.pk[pi].t.k[e] != ast.N_CALL or not has_pkg_call(&g, fs, &st, c, e, false): continue
+    if lhs.len > 0 and g.pk[pi].t.k[lhs[0]] == ast.N_IDENT and nm(g, pi, lhs[0]) != "_":
+      let o = obj_of(g, pi, lhs[0])
+      if is_var_obj(g, o): st.atoi_vars[o] = true
+
+fn g109_call(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let f = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[f] != ast.N_IDENT: return
+  let fname = nm(g, pi, f)
+  if fname != "int32" and fname != "int16": return
+  let args = call_args(g, pi, n)
+  if args.len == 0 or g.pk[pi].t.k[args[0]] != ast.N_IDENT: return
+  let o = obj_of(g, pi, args[0])
+  if is_var_obj(g, o) and o in st.atoi_vars:
+    report(&st, g, n, "G109", "Potential Integer overflow made by strconv.Atoi result conversion to int16/32", HIGH, MEDIUM)
+
+# ---- G110: decompression bombs
+
+fn reader_list() -> CL:
+  return mk_cl([["compress/gzip", "NewReader"], ["compress/zlib", "NewReader", "NewReaderDict"], ["compress/bzip2", "NewReader"], ["compress/flate", "NewReader", "NewReaderDict"], ["compress/lzw", "NewReader"], ["archive/tar", "NewReader"], ["archive/zip", "NewReader"], ["*archive/zip.File", "Open"]])
+
+fn g110_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let c = reader_list()
+  let lhs = items(g, pi, g.pk[pi].t.a[n])
+  let rhs = items(g, pi, g.pk[pi].t.b[n])
+  for i in 0..rhs.len:
+    let e = rhs[i]
+    if g.pk[pi].t.k[e] != ast.N_CALL: continue
+    var hit = has_pkg_call(&g, fs, &st, c, e, false)
+    if not hit:
+      let ci = call_info(&g, fs, &st, e)
+      hit = cl_has(c, ci.sel, ci.name)
+    if not hit: continue
+    if i < lhs.len and g.pk[pi].t.k[lhs[i]] == ast.N_IDENT and nm(g, pi, lhs[i]) != "_":
+      let o = obj_of(g, pi, lhs[i])
+      if is_var_obj(g, o): st.reader_vars[o] = true
+
+fn g110_call(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["io", "Copy", "CopyBuffer"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  let pi = st.pi
+  let args = call_args(g, pi, n)
+  if args.len > 1 and k(g, pi, args[1]) == ast.N_IDENT:
+    let o = obj_of(g, pi, args[1])
+    if is_var_obj(g, o) and o in st.reader_vars:
+      report(&st, g, n, "G110", "Potential DoS vulnerability via decompression bomb", MEDIUM, MEDIUM)
+
+# ---- G111: http.Dir("/")
+
+fn g111(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  var pat = "http\\.Dir\\(\"\\/\"\\)|http\\.Dir\\('\\/'\\)"
+  if st.rc.g111_pattern != "": pat = st.rc.g111_pattern + ""
+  let f = g.pk[pi].t.a[n]
+  for a in call_args(g, pi, n):
+    if g.pk[pi].t.k[a] != ast.N_BASICLIT: continue
+    if g.pk[pi].t.k[f] != ast.N_SELECTOR or g.pk[pi].t.k[g.pk[pi].t.a[f]] != ast.N_IDENT: continue
+    let s = nm(g, pi, g.pk[pi].t.a[f]) + "." + nm(g, pi, g.pk[pi].t.b[f]) + "(" + nm(g, pi, a) + ")"
+    if rx_match(&g, pat, s):
+      report(&st, g, n, "G111", "Potential directory traversal", MEDIUM, MEDIUM)
+      return
+
+# ---- G112: slowloris
+
+fn g112(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  if g.pk[pi].t.a[n] <= 0: return
+  let tt = ty(&g, fs, pi, g.pk[pi].t.a[n])
+  if tt <= 0 or tstr(&g, fs, tt) != "net/http.Server": return
+  for e in items(g, pi, g.pk[pi].t.b[n]):
+    if g.pk[pi].t.k[e] != ast.N_KEYVALUE or g.pk[pi].t.k[g.pk[pi].t.a[e]] != ast.N_IDENT: continue
+    let key = nm(g, pi, g.pk[pi].t.a[e])
+    if key == "ReadHeaderTimeout" or key == "ReadTimeout": return
+  report(&st, g, n, "G112", "Potential Slowloris Attack because ReadHeaderTimeout is not configured in the http.Server", MEDIUM, LOW)
+
+# ---- G117: secrets serialized
+
+fn g117_pattern(st: St) -> Str:
+  if st.rc.g117_pattern != "": return st.rc.g117_pattern + ""
+  return "(?i)\\b((?:api|access|auth|bearer|client|oauth|private|refresh|session|jwt)[_-]?(?:key|secret|token)s?|password|passwd|pwd|pass|secret|cred|jwt)\\b"
+
+fn pkg_path(g: tc.Prog, pi: Int) -> Str:
+  if pi < 0: return ""
+  var p = g.pk[pi].path + ""
+  let sp = p.find(" [")
+  if sp > 0: p = p[0..sp]
+  return p
+
+fn path_matches(actual: Str, expected: Str) -> Bool:
+  if actual == expected: return true
+  if expected.find("toml") >= 0: return actual.lower().find("toml") >= 0
+  return false
+
+fn last_seg(path: Str) -> Str:
+  let i = path.rfind("/")
+  if i >= 0 and i + 1 < path.len: return path[i + 1..]
+  return path + ""
+
+fn file_imports(g: tc.Prog, pi: Int, fi: Int) -> [[Str]]:
+  var out: [[Str]] = []
+  let root = g.pk[pi].roots[fi]
+  for d in items(g, pi, g.pk[pi].t.c[root]):
+    if g.pk[pi].t.k[d] != ast.N_GENDECL: continue
+    for sp in items(g, pi, g.pk[pi].t.a[d]):
+      if g.pk[pi].t.k[sp] != ast.N_IMPORT: continue
+      let lit = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[sp]]]
+      let path = tc.unquote(lit)
+      var alias = last_seg(path)
+      if g.pk[pi].t.a[sp] > 0: alias = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[sp]]] + ""
+      out.push([path, alias])
+  return out
+
+fn alias_matches(g: tc.Prog, st: St, alias: Str, path: Str) -> Bool:
+  for imp in file_imports(g, st.pi, st.fi):
+    if path_matches(imp[0], path) and imp[1] == alias: return true
+  return false
+
+fn alias_contains(g: tc.Prog, st: St, alias: Str, frag: Str) -> Bool:
+  for imp in file_imports(g, st.pi, st.fi):
+    if imp[1] == alias and imp[0].lower().find(frag.lower()) >= 0: return true
+  return false
+
+fn matches_pkg_func(var g: tc.Prog, fs: Fs, var st: St, call: Int, path: Str, names: [Str]) -> Bool:
+  let pi = st.pi
+  let f = g.pk[pi].t.a[call]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR: return false
+  if not (nm(g, pi, g.pk[pi].t.b[f]) in names): return false
+  let o = obj_of(g, pi, f)
+  if o >= 0 and g.opkg[o] >= 0 and path_matches(pkg_path(g, g.opkg[o]), path): return true
+  if match_call_by_pkg(&g, fs, &st, call, path, names): return true
+  let x = g.pk[pi].t.a[f]
+  if g.pk[pi].t.k[x] != ast.N_IDENT: return false
+  return alias_matches(g, st, nm(g, pi, x), path)
+
+fn named_in_pkg(var g: tc.Prog, fs: Fs, t0: Int, path: Str, name: Str) -> Bool:
+  var t = t0
+  while t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  return g.oname[o] == name and g.opkg[o] >= 0 and pkg_path(g, g.opkg[o]) == path
+
+fn matches_method_sink(var g: tc.Prog, fs: Fs, var st: St, call: Int, path: Str, tname: Str, method: Str) -> Bool:
+  let pi = st.pi
+  let f = g.pk[pi].t.a[call]
+  if g.pk[pi].t.k[f] != ast.N_SELECTOR or nm(g, pi, g.pk[pi].t.b[f]) != method: return false
+  let x = g.pk[pi].t.a[f]
+  let xt = ty(&g, fs, pi, x)
+  if named_in_pkg(&g, fs, xt, path, tname): return true
+  if g.pk[pi].t.k[x] != ast.N_CALL: return false
+  let ctor = "New" + tname
+  if matches_pkg_func(&g, fs, &st, x, path, [ctor]): return true
+  if path.lower().find("toml") >= 0:
+    let cf = g.pk[pi].t.a[x]
+    if g.pk[pi].t.k[cf] != ast.N_SELECTOR or nm(g, pi, g.pk[pi].t.b[cf]) != ctor: return false
+    if g.pk[pi].t.k[g.pk[pi].t.a[cf]] != ast.N_IDENT: return false
+    return alias_contains(g, st, nm(g, pi, g.pk[pi].t.a[cf]), "toml")
+  return false
+
+# [format name, tag key, marshaler method]; its function sinks [path, names...]; method sinks [path, type, method]
+fn g117_formats() -> [[Str]]:
+  return [["JSON", "json", "MarshalJSON"], ["YAML", "yaml", "MarshalYAML"], ["XML", "xml", "MarshalXML"], ["TOML", "toml", ""]]
+
+fn g117_funcs(i: Int) -> [[Str]]:
+  if i == 0: return [["encoding/json", "Marshal", "MarshalIndent"]]
+  if i == 1: return [["go.yaml.in/yaml/v3", "Marshal"], ["gopkg.in/yaml.v3", "Marshal"], ["gopkg.in/yaml.v2", "Marshal"], ["sigs.k8s.io/yaml", "Marshal"]]
+  if i == 2: return [["encoding/xml", "Marshal", "MarshalIndent"]]
+  return [["github.com/pelletier/go-toml", "Marshal"], ["github.com/pelletier/go-toml/v2", "Marshal"]]
+
+fn g117_methods(i: Int) -> [[Str]]:
+  if i == 0: return [["encoding/json", "Encoder", "Encode"]]
+  if i == 1: return [["go.yaml.in/yaml/v3", "Encoder", "Encode"], ["gopkg.in/yaml.v3", "Encoder", "Encode"], ["gopkg.in/yaml.v2", "Encoder", "Encode"]]
+  if i == 2: return [["encoding/xml", "Encoder", "Encode"]]
+  return [["github.com/pelletier/go-toml", "Encoder", "Encode"], ["github.com/pelletier/go-toml/v2", "Encoder", "Encode"], ["github.com/BurntSushi/toml", "Encoder", "Encode"]]
+
+fn g117(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  var fmt_i = -1
+  for i in 0..4:
+    for s in g117_funcs(i):
+      var names: [Str] = []
+      for x in s[1..]: names.push(x + "")
+      if fmt_i < 0 and matches_pkg_func(&g, fs, &st, n, s[0], names): fmt_i = i
+    if fmt_i >= 0: break
+    for s in g117_methods(i):
+      if fmt_i < 0 and matches_method_sink(&g, fs, &st, n, s[0], s[1], s[2]): fmt_i = i
+    if fmt_i >= 0: break
+  if fmt_i < 0: return
+  let args = call_args(g, pi, n)
+  if args.len == 0: return
+  let arg = args[0]
+  if inside_custom_marshaler(g, pi, n): return
+  let at = ty(&g, fs, pi, arg)
+  if at <= 0: return
+  let fl = g117_formats()
+  let f = fl[fmt_i]
+  if implements_marshaler(&g, fs, at, f[2]): return
+  var visited: {Int: Bool} = {}
+  var key = ""
+  let field = sensitive_field(&g, fs, &st, at, f[1], &visited, &key)
+  if field == "": return
+  if lit_field_transformed(g, pi, arg, field): return
+  report(&st, g, n, "G117", "Marshaled struct field " + go_quote(field) + " (" + f[0] + " key " + go_quote(key) + ") matches secret pattern", MEDIUM, MEDIUM)
+
+fn inside_custom_marshaler(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  let root = g.pk[pi].roots[g.pk[pi].t.file[call]]
+  let pos = g.pk[pi].t.pos[call]
+  for d in items(g, pi, g.pk[pi].t.c[root]):
+    if g.pk[pi].t.k[d] != ast.N_FUNCDECL or g.pk[pi].t.d[d] <= 0: continue
+    let body = g.pk[pi].t.d[d]
+    if pos < g.pk[pi].t.pos[body] or pos >= g.pk[pi].t.end[body]: continue
+    if g.pk[pi].t.a[d] > 0 and count(g, pi, g.pk[pi].t.a[d]) > 0:
+      return g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[d]]] in ["MarshalJSON", "MarshalYAML", "MarshalXML", "MarshalText", "MarshalTOML", "MarshalBSON"]
+    return false
+  return false
+
+fn element_named(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  let kk = g.tk[t]
+  if kk == tc.TY_NAMED: return t
+  if kk == tc.TY_PTR or kk == tc.TY_SLICE or kk == tc.TY_ARRAY: return element_named(&g, fs, g.ta[t])
+  if kk == tc.TY_MAP: return element_named(&g, fs, g.tb[t])
+  return 0
+
+fn implements_marshaler(var g: tc.Prog, fs: Fs, t: Int, method: Str) -> Bool:
+  if method == "": return false
+  let nt = element_named(&g, fs, t)
+  if nt <= 0: return false
+  let u = tc.under(&g, fs, nt)
+  if u > 0 and g.tk[u] == tc.TY_IFACE: return false
+  let pt = tc.ptr_to(&g, nt)
+  return tc.has_method(&g, fs, pt, method)
+
+fn exported(name: Str) -> Bool:
+  if name.len == 0: return false
+  let cs = name.codes()
+  let c = chr(cs[0])
+  return c.upper() == c and c.lower() != c
+
+fn secret_candidate(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 50: return false
+  let kk = g.tk[t]
+  if kk == tc.TY_NAMED:
+    let u = tc.under(&g, fs, t)
+    return secret_candidate(&g, fs, u, depth + 1)
+  if kk == tc.TY_BASIC: return t == tc.B_STRING
+  if kk == tc.TY_PTR: return secret_candidate(&g, fs, g.ta[t], depth + 1)
+  if kk == tc.TY_SLICE or kk == tc.TY_ARRAY:
+    if g.ta[t] == tc.B_UINT8: return true
+    return secret_candidate(&g, fs, g.ta[t], depth + 1)
+  return false
+
+# findSensitiveFieldForType: the field's name ("" for none), and its serialized key
+fn sensitive_field(var g: tc.Prog, fs: Fs, var st: St, t: Int, tag: Str, var visited: {Int: Bool}, var key: Str) -> Str:
+  if t <= 0: return ""
+  if t in visited: return ""
+  visited[t] = true
+  let kk = g.tk[t]
+  if kk == tc.TY_NAMED:
+    let u = tc.under(&g, fs, t)
+    return sensitive_field(&g, fs, &st, u, tag, &visited, &key)
+  if kk == tc.TY_PTR or kk == tc.TY_SLICE or kk == tc.TY_ARRAY: return sensitive_field(&g, fs, &st, g.ta[t], tag, &visited, &key)
+  if kk == tc.TY_MAP: return sensitive_field(&g, fs, &st, g.tb[t], tag, &visited, &key)
+  if kk != tc.TY_STRUCT: return ""
+  let pat = g117_pattern(st)
+  for f in tc.tlist(g, t):
+    let name = g.oname[f] + ""
+    if not exported(name) or name == "_": continue
+    let ft = tc.obj_type(&g, fs, f)
+    if not secret_candidate(&g, fs, ft, 0): continue
+    var omitted = false
+    let k2 = serialized_name(name, field_tag(g, f), tag, &omitted)
+    if omitted: continue
+    if rx_match(&g, pat, name) or rx_match(&g, pat, k2):
+      key = k2
+      return name
+  return ""
+
+fn field_tag(g: tc.Prog, f: Int) -> Str:
+  let pi = g.opkg[f]
+  let d = g.odecl[f]
+  if pi < 0 or d <= 0 or d >= g.pk[pi].t.k.len: return ""
+  if g.pk[pi].t.k[d] != ast.N_FIELD or g.pk[pi].t.c[d] <= 0: return ""
+  return tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.c[d]]])
+
+# reflect.StructTag.Get
+fn tag_get(tag0: Str, key: Str) -> Str:
+  var tag = tag0
+  while tag != "":
+    var i = 0
+    while i < tag.len and tag[i] == ' ': i += 1
+    tag = tag[i..]
+    if tag == "": break
+    i = 0
+    while i < tag.len and tag[i] > ' ' and tag[i] != ':' and tag[i] != '"' and tag[i] != 127: i += 1
+    if i == 0 or i + 1 >= tag.len or tag[i] != ':' or tag[i + 1] != '"': break
+    let name = tag[0..i]
+    tag = tag[i + 1..]
+    i = 1
+    while i < tag.len and tag[i] != '"':
+      if tag[i] == '\\': i += 1
+      i += 1
+    if i >= tag.len: break
+    let qv = tag[0..i + 1]
+    tag = tag[i + 1..]
+    if key == name: return tc.unquote(qv)
+  return ""
+
+fn serialized_name(dflt: Str, tag: Str, key: Str, var omitted: Bool) -> Str:
+  omitted = false
+  if tag == "": return dflt + ""
+  let v = tag_get(tag, key)
+  if v == "": return dflt + ""
+  if v == "-":
+    omitted = true
+    return ""
+  var name = v
+  let c = v.find(",")
+  if c >= 0: name = v[0..c]
+  if name == "": return dflt + ""
+  return name
+
+fn lit_field_transformed(g: tc.Prog, pi: Int, e0: Int, field: Str) -> Bool:
+  var e = e0
+  if g.pk[pi].t.k[e] == ast.N_UNARY: e = g.pk[pi].t.a[e]
+  if g.pk[pi].t.k[e] != ast.N_COMPOSITE: return false
+  for el in items(g, pi, g.pk[pi].t.b[e]):
+    if g.pk[pi].t.k[el] != ast.N_KEYVALUE: continue
+    let key = g.pk[pi].t.a[el]
+    if g.pk[pi].t.k[key] != ast.N_IDENT or g.pk[pi].t.names[g.pk[pi].t.s[key]] != field: continue
+    return g.pk[pi].t.k[g.pk[pi].t.b[el]] == ast.N_CALL
+  return false
+
+# strconv.Quote
+fn go_quote(s: Str) -> Str:
+  var out = "\""
+  for c in s.codes():
+    if c == 34: out += "\\\""
+    elif c == 92: out += "\\\\"
+    elif c == 7: out += "\\a"
+    elif c == 8: out += "\\b"
+    elif c == 12: out += "\\f"
+    elif c == 10: out += "\\n"
+    elif c == 13: out += "\\r"
+    elif c == 9: out += "\\t"
+    elif c == 11: out += "\\v"
+    elif c < 32 or c == 127: out += "\\x{c:02x}"
+    elif c == 65533: out += "\\ufffd"
+    else: out += chr(c)
+  return out + "\""
+
+# ---- G201, G202: SQL
+
+fn sql_list() -> CL:
+  var c = cl()
+  for ty_ in ["*database/sql.DB", "*database/sql.Tx"]:
+    cl_add(&c, ty_, ["Exec", "ExecContext", "Query", "QueryContext", "QueryRow", "QueryRowContext", "Prepare", "PrepareContext"])
+  cl_add(&c, "*database/sql.Conn", ["ExecContext", "QueryContext", "QueryRowContext", "PrepareContext"])
+  return c
+
+fn sql_query_arg(var g: tc.Prog, fs: Fs, var st: St, call: Int) -> Int:
+  let ci = call_info(&g, fs, &st, call)
+  if not ci.ok: return -1
+  var idx = -1
+  if ci.sel == "*database/sql.Conn":
+    if ci.name in ["ExecContext", "QueryContext", "QueryRowContext", "PrepareContext"]: idx = 1
+  elif ci.sel == "*database/sql.DB" or ci.sel == "*database/sql.Tx":
+    if ci.name in ["Exec", "Query", "QueryRow", "Prepare"]: idx = 0
+    elif ci.name in ["ExecContext", "QueryContext", "QueryRowContext", "PrepareContext"]: idx = 1
+  if idx < 0: return -1
+  let args = call_args(g, st.pi, call)
+  if idx >= args.len: return -1
+  return args[idx]
+
+fn sql_rx() -> Str:
+  return "(?i)(SELECT|DELETE|INSERT|UPDATE|INTO|FROM|WHERE)( |\n|\r|\t)"
+
+fn g202(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let c = sql_list()
+  if g.pk[pi].t.k[n] == ast.N_ASSIGN:
+    for e in items(g, pi, g.pk[pi].t.b[n]):
+      if g.pk[pi].t.k[e] == ast.N_CALL and has_call(&g, fs, &st, c, e):
+        g202_check(&g, fs, &st, e)
+        return
+  else:
+    let x = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[x] == ast.N_CALL and has_call(&g, fs, &st, c, x): g202_check(&g, fs, &st, x)
+
+fn g202_check(var g: tc.Prog, fs: Fs, var st: St, call: Int):
+  let pi = st.pi
+  let q = sql_query_arg(&g, fs, &st, call)
+  if q < 0: return
+  if g.pk[pi].t.k[q] == ast.N_BINARY:
+    var ops: [Int] = []
+    gs_core.binary_operands(g, pi, q, &ops)
+    if g.pk[pi].t.k[ops[0]] == ast.N_BASICLIT:
+      var ok = false
+      let s = get_string(g, pi, ops[0], &ok)
+      if ok and rx_match(&g, sql_rx(), s):
+        for op in ops[1..]:
+          if try_resolve(&g, fs, &st, op, 0): continue
+          report(&st, g, q, "G202", "SQL string concatenation", MEDIUM, HIGH)
+          return
+    return
+  if g.pk[pi].t.k[q] != ast.N_IDENT: return
+  let v = obj_of(g, pi, q)
+  if not is_var_obj(g, v): return
+  let pkgl = gs_core.pkg_level(g, pi, v)
+  var files: [Int] = []
+  if pkgl:
+    for i in 0..g.pk[pi].roots.len: files.push(i)
+  else: files.push(g.pk[pi].t.file[call])
+  let vf = gs_core.obj_file(g, pi, v)
+  var decl_file = -1
+  for f in files:
+    if f == vf: decl_file = f
+  if decl_file < 0: return
+  var rhs: [Int] = []
+  var found = false
+  let vnode = g.onode[v]
+  for m in gs_core.sub_nodes(g, pi, g.pk[pi].roots[decl_file]):
+    if found: break
+    if g.pk[pi].t.k[m] == ast.N_VALUESPEC:
+      for id in items(g, pi, g.pk[pi].t.a[m]):
+        if id == vnode and obj_of(g, pi, id) == v:
+          rhs = items(g, pi, g.pk[pi].t.c[m])
+          found = true
+    elif g.pk[pi].t.k[m] == ast.N_ASSIGN and g.pk[pi].t.f[m] == T_DEFINE:
+      for id in items(g, pi, g.pk[pi].t.a[m]):
+        if id == vnode and g.pk[pi].t.k[id] == ast.N_IDENT and obj_of(g, pi, id) == v:
+          rhs = items(g, pi, g.pk[pi].t.b[m])
+          found = true
+  if not found: return
+  var has_sql = false
+  for e in rhs:
+    var ok = false
+    let s = gs_core.get_string_rec(g, pi, e, &ok)
+    if ok and rx_match(&g, sql_rx(), s):
+      has_sql = true
+      break
+  for e in rhs:
+    if g.pk[pi].t.k[e] != ast.N_BINARY: continue
+    var ops: [Int] = []
+    gs_core.binary_operands(g, pi, e, &ops)
+    for op in ops:
+      if try_resolve(&g, fs, &st, op, 0): continue
+      report(&st, g, e, "G202", "SQL string concatenation", MEDIUM, HIGH)
+      return
+  if not has_sql: return
+  for f in files:
+    var hit = -1
+    for m in gs_core.sub_nodes(g, pi, g.pk[pi].roots[f]):
+      if g.pk[pi].t.k[m] != ast.N_ASSIGN: continue
+      let lhs = items(g, pi, g.pk[pi].t.a[m])
+      let rs = items(g, pi, g.pk[pi].t.b[m])
+      if lhs.len != 1 or rs.len != 1: continue
+      if g.pk[pi].t.k[lhs[0]] != ast.N_IDENT or obj_of(g, pi, lhs[0]) != v: continue
+      var app = -1
+      if g.pk[pi].t.f[m] == T_ADD_ASSIGN: app = rs[0]
+      elif g.pk[pi].t.f[m] == T_ASSIGN:
+        let be = rs[0]
+        if g.pk[pi].t.k[be] != ast.N_BINARY or g.pk[pi].t.f[be] != T_ADD: continue
+        let l = g.pk[pi].t.a[be]
+        if g.pk[pi].t.k[l] != ast.N_IDENT or obj_of(g, pi, l) != v: continue
+        app = g.pk[pi].t.b[be]
+      else: continue
+      if not try_resolve(&g, fs, &st, app, 0): hit = m
+    if hit > 0:
+      report(&st, g, hit, "G202", "SQL string concatenation", MEDIUM, HIGH)
+      return
+
+fn g201(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let c = sql_list()
+  if g.pk[pi].t.k[n] == ast.N_ASSIGN:
+    for e in items(g, pi, g.pk[pi].t.b[n]):
+      if g.pk[pi].t.k[e] != ast.N_CALL: continue
+      let f = g.pk[pi].t.a[e]
+      if g.pk[pi].t.k[f] == ast.N_SELECTOR:
+        let x = g.pk[pi].t.a[f]
+        if g.pk[pi].t.k[x] == ast.N_CALL and has_call(&g, fs, &st, c, x):
+          g201_check(&g, fs, &st, x)
+          return
+      if has_call(&g, fs, &st, c, e):
+        g201_check(&g, fs, &st, e)
+        return
+  else:
+    let x = g.pk[pi].t.a[n]
+    if g.pk[pi].t.k[x] == ast.N_CALL and has_call(&g, fs, &st, c, x): g201_check(&g, fs, &st, x)
+
+fn g201_check(var g: tc.Prog, fs: Fs, var st: St, call: Int):
+  let pi = st.pi
+  let q = sql_query_arg(&g, fs, &st, call)
+  if q < 0 or g.pk[pi].t.k[q] != ast.N_IDENT: return
+  let v = obj_of(g, pi, q)
+  if not is_var_obj(g, v): return
+  let vnode = g.onode[v]
+  for m in gs_core.sub_nodes(g, pi, g.pk[pi].roots[g.pk[pi].t.file[call]]):
+    if g.pk[pi].t.k[m] != ast.N_ASSIGN or g.pk[pi].t.f[m] != T_DEFINE: continue
+    for id in items(g, pi, g.pk[pi].t.a[m]):
+      if id == vnode and g.pk[pi].t.k[id] == ast.N_IDENT and obj_of(g, pi, id) == v:
+        for e in items(g, pi, g.pk[pi].t.b[m]):
+          if g201_format(&g, fs, &st, e): return
+        return
+
+fn g201_format(var g: tc.Prog, fs: Fs, var st: St, n: Int) -> Bool:
+  let pi = st.pi
+  if not has_pkg_call(&g, fs, &st, mk_cl([["fmt", "Sprint", "Sprintf", "Sprintln", "Fprintf"]]), n, false): return false
+  let args = call_args(g, pi, n)
+  var ai = 0
+  let f = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[f] == ast.N_SELECTOR and nm(g, pi, g.pk[pi].t.b[f]) == "Fprintf":
+    if args.len > 0 and g.pk[pi].t.k[args[0]] == ast.N_SELECTOR:
+      let x = g.pk[pi].t.a[args[0]]
+      if g.pk[pi].t.k[x] == ast.N_IDENT and nm(g, pi, x) == "os" and nm(g, pi, g.pk[pi].t.b[args[0]]) in ["Stdout", "Stderr"]: return false
+    ai = 1
+  if args.len == 0 or ai >= args.len: return false
+  var ok = false
+  let fmt_s = gs_core.concat_string(&g, fs, &st, args[ai], &ok)
+  if not ok or fmt_s == "": return false
+  if ai + 1 < args.len:
+    var safe = true
+    let q = mk_cl([["github.com/lib/pq", "QuoteIdentifier"]])
+    for a in args[ai + 1..]:
+      if not has_pkg_call(&g, fs, &st, q, a, true) and not try_resolve(&g, fs, &st, a, 0):
+        safe = false
+        break
+    if safe: return false
+  if rx_match(&g, sql_rx(), fmt_s) and rx_match(&g, "%[^bdoxXfFp]", fmt_s):
+    report(&st, g, n, "G201", "SQL string formatting", MEDIUM, HIGH)
+    return true
+  return false
+
+# ---- G203: html/template's unescaped types
+
+fn g203(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["html/template", "CSS", "HTML", "HTMLAttr", "JS", "JSStr", "Srcset", "URL"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  for a in call_args(g, st.pi, n):
+    if k(g, st.pi, a) != ast.N_BASICLIT:
+      report(&st, g, n, "G203", "The used method does not auto-escape HTML. This can potentially lead to 'Cross-site Scripting' vulnerabilities, in case the attacker controls the input.", MEDIUM, LOW)
+      return
+
+# ---- G204: subprocesses
+
+fn body_start(g: tc.Prog, st: St, pos: Int) -> Int:
+  let pi = st.pi
+  var best = -1
+  for m in gs_core.sub_nodes(g, pi, g.pk[pi].roots[st.fi]):
+    var body = -1
+    if g.pk[pi].t.k[m] == ast.N_FUNCDECL: body = g.pk[pi].t.d[m]
+    elif g.pk[pi].t.k[m] == ast.N_FUNCLIT: body = g.pk[pi].t.b[m]
+    if body > 0 and g.pk[pi].t.pos[body] <= pos and pos < g.pk[pi].t.end[body]: best = body
+  return best
+
+fn g204(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["os/exec", "Command", "CommandContext"], ["syscall", "Exec", "ForkExec", "StartProcess"], ["golang.org/x/sys/execabs", "Command", "CommandContext"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  let pi = st.pi
+  let all = call_args(g, pi, n)
+  let ci = call_info(&g, fs, &st, n)
+  var args: [Int] = []
+  var skip = 0
+  if ci.ok and ci.sel == "exec" and ci.name == "CommandContext": skip = 1
+  for i in skip..all.len: args.push(all[i])
+  for i in 0..args.len:
+    let a = args[i]
+    if g.pk[pi].t.k[a] == ast.N_IDENT:
+      let o = obj_of(g, pi, a)
+      if not is_var_obj(g, o): continue
+      if i == 0:
+        let b = body_start(g, st, g.pk[pi].t.pos[a])
+        if b > 0 and obj_before(g, st, o, gpos(st, g, b)): continue
+      if not try_resolve(&g, fs, &st, a, 0):
+        report(&st, g, n, "G204", "Subprocess launched with variable", MEDIUM, HIGH)
+        return
+    elif not try_resolve(&g, fs, &st, a, 0):
+      report(&st, g, n, "G204", "Subprocess launched with a potential tainted input or cmd arguments", MEDIUM, HIGH)
+      return
+
+# obj.Pos() < pos, positions numbered across the package's files
+fn obj_before(g: tc.Prog, st: St, o: Int, p: Int) -> Bool:
+  if g.opkg[o] != st.pi: return false
+  let fi = g.ofile[o]
+  let nd = g.onode[o]
+  if fi < 0 or nd <= 0: return false
+  return st.fbase[fi] + g.pk[st.pi].t.pos[nd] < p
+
+# ---- G301, G302, G306, G307: file permissions
+
+fn oct(m: Int) -> Str:
+  if m == 0: return "0"
+  var x = m
+  var neg = false
+  if x < 0:
+    neg = true
+    x = 0 - x
+  var s = ""
+  while x > 0:
+    s = "{x % 8}" + s
+    x = x / 8
+  if neg: return "-0" + s
+  return "0" + s
+
+fn mode_of(st: St, rule: Str, dflt: Int) -> Int:
+  return st.rc.modes.get(rule, dflt)
+
+fn perms(var g: tc.Prog, fs: Fs, var st: St, n: Int, rule: Str, pkgs: [Str], calls: [Str], what: Str, dflt: Int):
+  let pi = st.pi
+  let mode = mode_of(st, rule, dflt)
+  for p in pkgs:
+    if not match_call_by_pkg(&g, fs, &st, n, p, calls): continue
+    let args = call_args(g, pi, n)
+    if args.len == 0: continue
+    let ma = args[args.len - 1]
+    var ok = false
+    let m = get_int(g, pi, ma, &ok)
+    if (ok and (m | mode) != mode) or is_os_perm(g, pi, ma):
+      var msg = "Expect " + what + " permissions to be " + oct(mode) + " or less"
+      if what == "WriteFile": msg = "Expect WriteFile permissions to be " + oct(mode) + " or less"
+      report(&st, g, n, rule, msg, MEDIUM, HIGH)
+      return
+
+fn is_os_perm(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  if g.pk[pi].t.k[n] != ast.N_SELECTOR or g.pk[pi].t.k[g.pk[pi].t.a[n]] != ast.N_IDENT: return false
+  return nm(g, pi, g.pk[pi].t.a[n]) == "os" and nm(g, pi, g.pk[pi].t.b[n]) == "ModePerm"
+
+fn g307(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let mode = mode_of(st, "G307", 438)
+  if not match_call_by_pkg(&g, fs, &st, n, "os", ["Create"]): return
+  if (438 | mode) != mode:
+    report(&st, g, n, "G307", "Expect file permissions to be " + oct(mode) + " or less but os.Create used with default permissions 0666", MEDIUM, HIGH)
+
+# ---- G303: temporary files in a shared folder
+
+fn g303(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["io/ioutil", "WriteFile"], ["os", "Create", "WriteFile"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  let args = call_args(g, st.pi, n)
+  if args.len == 0: return
+  if temp_arg(&g, fs, &st, args[0], 0): report(&st, g, n, "G303", "File creation in shared tmp directory without using ioutil.Tempfile", MEDIUM, HIGH)
+
+fn temp_arg(var g: tc.Prog, fs: Fs, var st: St, s: Int, depth: Int) -> Bool:
+  if depth > 100: return false
+  let pi = st.pi
+  var ok = false
+  let v = get_string(g, pi, s, &ok)
+  if ok: return rx_match(&g, "^(/(usr|var))?/tmp(/.*)?$", v)
+  if has_pkg_call(&g, fs, &st, mk_cl([["os", "TempDir"]]), s, false): return true
+  if g.pk[pi].t.k[s] == ast.N_BINARY:
+    var ops: [Int] = []
+    gs_core.binary_operands(g, pi, s, &ops)
+    if ops.len != 0: return temp_arg(&g, fs, &st, ops[0], depth + 1)
+    return false
+  if has_pkg_call(&g, fs, &st, mk_cl([["path", "Join"], ["path/filepath", "Join"]]), s, false):
+    let args = call_args(g, pi, s)
+    if args.len == 0: return false
+    return temp_arg(&g, fs, &st, args[0], depth + 1)
+  return false
+
+# ---- G304: file inclusion
+
+fn join_list() -> CL:
+  return mk_cl([["path/filepath", "Join"], ["path", "Join"]])
+
+fn clean_list() -> CL:
+  return mk_cl([["path/filepath", "Clean", "Rel", "EvalSymlinks"]])
+
+fn g304_track(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let rhs = items(g, pi, g.pk[pi].t.b[n])
+  let lhs = items(g, pi, g.pk[pi].t.a[n])
+  if rhs.len == 0: return
+  let r0 = rhs[0]
+  if g.pk[pi].t.k[r0] != ast.N_CALL: return
+  if has_pkg_call(&g, fs, &st, clean_list(), r0, false) and lhs.len > 0 and g.pk[pi].t.k[lhs[0]] == ast.N_IDENT:
+    let o = obj_of(g, pi, lhs[0])
+    if is_var_obj(g, o): st.cleaned[o] = r0
+  if has_pkg_call(&g, fs, &st, join_list(), r0, false) and lhs.len > 0 and g.pk[pi].t.k[lhs[0]] == ast.N_IDENT:
+    let o = obj_of(g, pi, lhs[0])
+    if is_var_obj(g, o): st.joined[o] = r0
+
+fn is_join_func(var g: tc.Prog, fs: Fs, var st: St, call: Int) -> Bool:
+  if not has_pkg_call(&g, fs, &st, join_list(), call, false): return false
+  let pi = st.pi
+  for a in call_args(g, pi, call):
+    if g.pk[pi].t.k[a] == ast.N_BINARY and gs_core.find_var_identities(&g, fs, &st, a): return true
+    if g.pk[pi].t.k[a] == ast.N_IDENT:
+      let o = obj_of(g, pi, a)
+      if o >= 0 and is_var_obj(g, o) and not try_resolve(&g, fs, &st, a, 0): return true
+  return false
+
+fn is_safe_join(var g: tc.Prog, fs: Fs, var st: St, call: Int) -> Bool:
+  if not has_pkg_call(&g, fs, &st, join_list(), call, false): return false
+  let pi = st.pi
+  var base = false
+  var clean = false
+  for a in call_args(g, pi, call):
+    let kk = g.pk[pi].t.k[a]
+    if kk == ast.N_BASICLIT: base = true
+    elif kk == ast.N_IDENT:
+      if try_resolve(&g, fs, &st, a, 0): base = true
+      else:
+        let o = obj_of(g, pi, a)
+        if is_var_obj(g, o) and o in st.cleaned: clean = true
+    elif kk == ast.N_CALL:
+      if has_pkg_call(&g, fs, &st, clean_list(), a, false): clean = true
+  return base and clean
+
+fn g304(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let c = mk_cl([["io/ioutil", "ReadFile"], ["os", "ReadFile", "Open", "OpenFile", "Create"]])
+  if not has_pkg_call(&g, fs, &st, c, n, false): return
+  let pi = st.pi
+  let args = call_args(g, pi, n)
+  if args.len == 0: return
+  let a = args[0]
+  let msg = "Potential file inclusion via variable"
+  if g.pk[pi].t.k[a] == ast.N_CALL:
+    if has_pkg_call(&g, fs, &st, clean_list(), a, false): return
+    if is_safe_join(&g, fs, &st, a): return
+    if is_join_func(&g, fs, &st, a):
+      report(&st, g, n, "G304", msg, MEDIUM, HIGH)
+      return
+  if g.pk[pi].t.k[a] == ast.N_IDENT:
+    let o = obj_of(g, pi, a)
+    if is_var_obj(g, o) and o in st.joined:
+      if o in st.cleaned: return
+      if is_safe_join(&g, fs, &st, st.joined[o]): return
+      report(&st, g, n, "G304", msg, MEDIUM, HIGH)
+      return
+  if g.pk[pi].t.k[a] == ast.N_BINARY and gs_core.find_var_identities(&g, fs, &st, a):
+    report(&st, g, n, "G304", msg, MEDIUM, HIGH)
+    return
+  if g.pk[pi].t.k[a] == ast.N_IDENT:
+    let o = obj_of(g, pi, a)
+    if is_var_obj(g, o):
+      if try_resolve(&g, fs, &st, a, 0) or o in st.cleaned: return
+      report(&st, g, n, "G304", msg, MEDIUM, HIGH)
+
+# ---- G305: archive paths
+
+fn g305(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  if not has_pkg_call(&g, fs, &st, join_list(), n, false): return
+  let pi = st.pi
+  for a in call_args(g, pi, n):
+    var bt = 0
+    if g.pk[pi].t.k[a] == ast.N_SELECTOR: bt = ty(&g, fs, pi, g.pk[pi].t.a[a])
+    elif g.pk[pi].t.k[a] == ast.N_IDENT:
+      let o = obj_of(g, pi, a)
+      if is_var_obj(g, o):
+        let vnode = g.onode[o]
+        for m in gs_core.sub_nodes(g, pi, g.pk[pi].roots[g.pk[pi].t.file[n]]):
+          if g.pk[pi].t.k[m] != ast.N_ASSIGN or g.pk[pi].t.f[m] != T_DEFINE: continue
+          let lhs = items(g, pi, g.pk[pi].t.a[m])
+          let rhs = items(g, pi, g.pk[pi].t.b[m])
+          var done = false
+          for i in 0..lhs.len:
+            if lhs[i] == vnode and g.pk[pi].t.k[lhs[i]] == ast.N_IDENT and obj_of(g, pi, lhs[i]) == o:
+              if i < rhs.len and g.pk[pi].t.k[rhs[i]] == ast.N_SELECTOR: bt = ty(&g, fs, pi, g.pk[pi].t.a[rhs[i]])
+              done = true
+              break
+          if done: break
+    if bt > 0:
+      let s = tstr(&g, fs, bt)
+      if s == "*archive/zip.File" or s == "*archive/tar.Header":
+        report(&st, g, n, "G305", "File traversal when extracting zip/tar archive", MEDIUM, HIGH)
+        return
+
+# ---- G402: TLS settings
+
+fn good_ciphers() -> [Str]:
+  return ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256", "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"]
+
+fn tls_version(name: Str) -> Int:
+  if name == "VersionTLS10": return 769
+  if name == "VersionTLS11": return 770
+  if name == "VersionTLS12": return 771
+  if name == "VersionTLS13": return 772
+  return 0
+
+# findDefinition: the initializer of the variable or constant declared at the object's position
+fn find_definition(g: tc.Prog, st: St, o: Int) -> Int:
+  let pi = st.pi
+  let fi = gs_core.obj_file(g, pi, o)
+  if fi < 0: return -1
+  let opos = g.pk[pi].t.pos[g.onode[o]]
+  for m in gs_core.sub_nodes(g, pi, g.pk[pi].roots[fi]):
+    if g.pk[pi].t.k[m] == ast.N_VALUESPEC:
+      let names = items(g, pi, g.pk[pi].t.a[m])
+      let vals = items(g, pi, g.pk[pi].t.c[m])
+      for i in 0..names.len:
+        if g.pk[pi].t.pos[names[i]] == opos and i < vals.len: return vals[i]
+    elif g.pk[pi].t.k[m] == ast.N_ASSIGN:
+      let lhs = items(g, pi, g.pk[pi].t.a[m])
+      let rhs = items(g, pi, g.pk[pi].t.b[m])
+      for i in 0..lhs.len:
+        if g.pk[pi].t.k[lhs[i]] == ast.N_IDENT and g.pk[pi].t.pos[lhs[i]] == opos and i < rhs.len: return rhs[i]
+  return -1
+
+fn tls_sel_version(var g: tc.Prog, st: St, e: Int) -> Int:
+  let pi = st.pi
+  if g.pk[pi].t.k[e] == ast.N_SELECTOR and g.pk[pi].t.k[g.pk[pi].t.a[e]] == ast.N_IDENT:
+    var ok = false
+    let p = gs_core.import_path_of(st, nm(g, pi, g.pk[pi].t.a[e]), &ok)
+    if ok and p == "crypto/tls": return tls_version(nm(g, pi, g.pk[pi].t.b[e]))
+  return -1
+
+fn resolve_tls_version(var g: tc.Prog, fs: Fs, st: St, e: Int) -> Int:
+  let pi = st.pi
+  var ok = false
+  let v = get_int(g, pi, e, &ok)
+  if ok: return v
+  let sv = tls_sel_version(&g, st, e)
+  if sv >= 0: return sv
+  if k(g, pi, e) == ast.N_IDENT:
+    let o = obj_of(g, pi, e)
+    if o >= 0:
+      let init = find_definition(g, st, o)
+      if init > 0:
+        var ok2 = false
+        let v2 = get_int(g, pi, init, &ok2)
+        if ok2: return v2
+        let sv2 = tls_sel_version(&g, st, init)
+        if sv2 >= 0: return sv2
+  return 0
+
+# resolveBoolConst: 1 true, 0 false, -1 unknown
+fn bool_lit(g: tc.Prog, pi: Int, e: Int) -> Int:
+  if g.pk[pi].t.k[e] == ast.N_IDENT:
+    if nm(g, pi, e) == "true": return 1
+    if nm(g, pi, e) == "false": return 0
+  if g.pk[pi].t.k[e] == ast.N_UNARY and g.pk[pi].t.f[e] == T_NOT and g.pk[pi].t.k[g.pk[pi].t.a[e]] == ast.N_IDENT:
+    if nm(g, pi, g.pk[pi].t.a[e]) == "true": return 0
+    if nm(g, pi, g.pk[pi].t.a[e]) == "false": return 1
+  return -1
+
+fn resolve_bool(g: tc.Prog, st: St, e: Int) -> Int:
+  let pi = st.pi
+  let b = bool_lit(g, pi, e)
+  if b >= 0: return b
+  if k(g, pi, e) == ast.N_IDENT:
+    let o = obj_of(g, pi, e)
+    if o >= 0:
+      let init = find_definition(g, st, o)
+      if init > 0: return bool_lit(g, pi, init)
+  return -1
+
+# processTLSConfVal: true when it reported
+fn tls_conf_val(var g: tc.Prog, fs: Fs, var st: St, key: Int, val: Int) -> Bool:
+  let pi = st.pi
+  if g.pk[pi].t.k[key] != ast.N_IDENT: return false
+  let name = nm(g, pi, key)
+  if name == "InsecureSkipVerify":
+    let b = resolve_bool(g, st, val)
+    if b == 1:
+      report(&st, g, val, "G402", "TLS InsecureSkipVerify set to true.", HIGH, HIGH)
+      return true
+    if b < 0:
+      report(&st, g, val, "G402", "TLS InsecureSkipVerify may be set to true.", HIGH, LOW)
+      return true
+  elif name == "PreferServerCipherSuites":
+    let b = resolve_bool(g, st, val)
+    if b == 0:
+      report(&st, g, val, "G402", "TLS PreferServerCipherSuites set to false.", MEDIUM, HIGH)
+      return true
+    if b < 0:
+      report(&st, g, val, "G402", "TLS PreferServerCipherSuites may be set to false.", MEDIUM, LOW)
+      return true
+  elif name == "MinVersion":
+    st.tls_min_set = true
+    st.tls_min = resolve_tls_version(&g, fs, st, val)
+  elif name == "MaxVersion":
+    st.tls_max_set = true
+    st.tls_max = resolve_tls_version(&g, fs, st, val)
+  elif name == "CipherSuites":
+    if g.pk[pi].t.k[val] == ast.N_COMPOSITE:
+      let good = good_ciphers()
+      for e in items(g, pi, g.pk[pi].t.b[val]):
+        if g.pk[pi].t.k[e] != ast.N_SELECTOR: continue
+        let cn = nm(g, pi, g.pk[pi].t.b[e])
+        if not (cn in good):
+          report(&st, g, e, "G402", "TLS Bad Cipher Suite: " + cn, HIGH, HIGH)
+          return true
+  return false
+
+fn g402_lit(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  if g.pk[pi].t.a[n] <= 0: return
+  let tt = ty(&g, fs, pi, g.pk[pi].t.a[n])
+  if tt <= 0 or tstr(&g, fs, tt) != "crypto/tls.Config": return
+  var done = false
+  for e in items(g, pi, g.pk[pi].t.b[n]):
+    if g.pk[pi].t.k[e] == ast.N_KEYVALUE and tls_conf_val(&g, fs, &st, g.pk[pi].t.a[e], g.pk[pi].t.b[e]):
+      done = true
+      break
+  if not done:
+    if st.tls_min_set and st.tls_min < 771:
+      if not (st.tls_min == 0 and (st.rc.gomaj > 1 or (st.rc.gomaj == 1 and st.rc.gomin >= 18))):
+        report(&st, g, n, "G402", "TLS MinVersion too low.", HIGH, HIGH)
+    elif st.tls_max_set and st.tls_max != 0 and st.tls_max < 772:
+      report(&st, g, n, "G402", "TLS MaxVersion too low.", HIGH, HIGH)
+  st.tls_min = 0
+  st.tls_max = 0
+  st.tls_min_set = false
+  st.tls_max_set = false
+
+fn g402_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  let pi = st.pi
+  let lhs = items(g, pi, g.pk[pi].t.a[n])
+  if lhs.len == 0 or g.pk[pi].t.k[lhs[0]] != ast.N_SELECTOR: return
+  let tt = ty(&g, fs, pi, g.pk[pi].t.a[lhs[0]])
+  if tt <= 0 or tstr(&g, fs, tt) != "crypto/tls.Config": return
+  let rhs = items(g, pi, g.pk[pi].t.b[n])
+  if rhs.len < 1: return
+  let _ = tls_conf_val(&g, fs, &st, g.pk[pi].t.b[lhs[0]], rhs[0])
+
+# ---- G403: RSA key size
+
+fn g403(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  if not has_pkg_call(&g, fs, &st, mk_cl([["crypto/rsa", "GenerateKey"]]), n, false): return
+  let args = call_args(g, st.pi, n)
+  if args.len < 2: return
+  var ok = false
+  let bits = get_int(g, st.pi, args[1], &ok)
+  if ok and bits < 2048: report(&st, g, n, "G403", "RSA keys should be at least 2048 bits", MEDIUM, HIGH)
+
+# ---- G601: implicit memory aliasing (Go before 1.22)
+
+fn ident_expr(g: tc.Prog, pi: Int, e: Int, var has_sel: Bool) -> Int:
+  let kk = g.pk[pi].t.k[e]
+  if kk == ast.N_IDENT: return e
+  if kk == ast.N_SELECTOR:
+    has_sel = true
+    return ident_expr(g, pi, g.pk[pi].t.a[e], &has_sel)
+  if kk == ast.N_UNARY: return ident_expr(g, pi, g.pk[pi].t.a[e], &has_sel)
+  has_sel = false
+  return -1
+
+fn g601(var g: tc.Prog, fs: Fs, var st: St, n: Int):
+  if st.rc.gomaj > 1 or (st.rc.gomaj == 1 and st.rc.gomin >= 22): return
+  let pi = st.pi
+  let kk = g.pk[pi].t.k[n]
+  if kk == ast.N_RANGE:
+    let v = g.pk[pi].t.b[n]
+    if v > 0 and g.pk[pi].t.k[v] == ast.N_IDENT:
+      let o = obj_of(g, pi, v)
+      if is_var_obj(g, o):
+        st.aliases[o] = true
+        let rb = gend(st, g, g.pk[pi].t.d[n]) - 1
+        if st.rbrace < rb: st.rbrace = rb
+  elif kk == ast.N_UNARY:
+    if gpos(st, g, n) > st.rbrace:
+      st.aliases = {}
+      st.acceptable = []
+    if st.aliases.len == 0: return
+    if n in st.acceptable: return
+    if g.pk[pi].t.f[n] != T_AND: return
+    var has_sel = false
+    let id = ident_expr(g, pi, g.pk[pi].t.a[n], &has_sel)
+    if id <= 0: return
+    let o = obj_of(g, pi, id)
+    if not is_var_obj(g, o) or not (o in st.aliases): return
+    let it = ty(&g, fs, pi, id)
+    let is_ptr = it > 0 and g.tk[it] == tc.TY_PTR
+    if not has_sel or not is_ptr: report(&st, g, n, "G601", "Implicit memory aliasing in for loop.", MEDIUM, MEDIUM)
+  elif kk == ast.N_RETURN:
+    for r in items(g, pi, g.pk[pi].t.a[n]):
+      if g.pk[pi].t.k[r] == ast.N_UNARY and g.pk[pi].t.f[r] == T_AND: st.acceptable.push(r)

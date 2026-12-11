@@ -5,6 +5,7 @@
 
 import scan
 import ast
+import rx
 import parse
 import load
 from scan import T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_DEFINE, T_ASSIGN, T_AND, T_ARROW, T_NOT, T_SUB, T_ADD, T_XOR, T_TILDE, T_MUL, T_LAND, T_LOR
@@ -207,6 +208,12 @@ type Prog:
   tp_depth: Int = 0   # inside a generic type's declared type (named_origin): its fields are typed while T is in scope
   mod_go: Str = ""         # mod_dir/go.mod's text, read once by read_gomod (vet_g6.module_go)
   mod_go_read: Bool = false
+  # (gosec's G101: zxcvbn's word lists, word -> its rank, one map per list, the
+  # keyboard graphs, and the entropies worked out; built on first use: gs_zx)
+  zx_words: [{Str: Int}] = []
+  zx_graphs: [{Str: [Str]}] = []
+  zx_ent: {Str: Float} = {}
+  gs_rx: {Str: rx.Rx} = {}   # (gosec's regular expressions, compiled once per worker: gs_core.rx_match)
 
 fn empty_srcs() -> {Str: Str}:
   return {}

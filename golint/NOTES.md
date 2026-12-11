@@ -39,6 +39,7 @@ this file says where things are. Keep it current when you move things.
 | `goimports.vu` | the goimports formatter (x/tools v0.50.0's imports.Process): fix.go's effect on code that compiles (`set_import_names`: unnamed imports whose package name isn't the assumed one get it), `merge_imports`, x/tools' own `sort_imports`/`sort_specs` (groups by `import_group` and LocalPrefix, comments moved after their spec, lines merged), `add_import_spaces`, then gofmt without -s; `pdq_sort` is Go's sort.Sort (not stable: equal specs and comments land where Go puts them); called from main.vu's `goimports_issues`, which takes the package names from the type checker |
 | `fparse.vu` | go/parser for the printer: its own flat tree (`FT`) with every go/ast position (token.Pos: offset + 1), comment groups and lead/line comments as go/parser forms them; `npos`/`nend` are go/ast's Pos/End. Separate from parse.vu, which the linters use |
 | `printer.vu` | go/printer (printer.go and nodes.go, function for function), `nodeSize`'s RawFormat printer (it stops once the node can't fit), gobuild.go, text/tabwriter and the trimmer |
+| `gosec.vu`, `gs_core.vu`, `gs_rules.vu`, `gs_zx.vu`, `gs_zxdata.vu` | gosec v2.29.0 (golangci-lint 2.14.0's glue: `gosec.run`): the settings into gosec's Config (`conf_of`; viper's types matter: G101's thresholds and the G30x modes count only when quoted), the rules walked over every file (generated ones too) in ast.Walk's order (`gs_rules.visit`, one function per rule; on one node they run in ID order, where gosec uses its map's order, so golangci-lint's pick between two issues on one line varies from run to run), `#nosec` through go/ast's CommentMap on fparse's tree (`comment_map`, `ignores_of`: only for files that mention the tag); gosec's helpers (GetCallInfo, TryResolve, the import tracker) in gs_core; G101's entropy is zxcvbn-go v1.0.4 (`gs_zx.entropy`, its lists and keyboards generated into gs_zxdata by `tools/gen_zx.py`). The SSA analyzers aren't there: `gosec.missing` lists them |
 | `doccmt.vu` | formatDocComment with go/doc/comment's parser and Printer.Comment (only what changes the text: curly quotes, list and code indentation, headings, link definitions moved to the end) |
 
 To find a check: `grep -n 'SA4006\|"S1002"' *.vu`.
@@ -115,10 +116,18 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `cmp_cfg.py`, `own_cmp.py` | any config; each repo's own config, printed blocks in order |
 | `scen.sh DIR ARGS...` | one command line, both tools: stdout, stderr, exit code |
 | `bench2.sh DIR...`, `bench_edit.sh` | wall time, cold and cached; after editing one file |
-| `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py` | generated tables |
+| `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py`, `gen_zx.py` | generated tables (`gen_zx.py ZXCVBN_DIR OUT.vu`: zxcvbn-go v1.0.4's word lists and keyboards for gosec's G101) |
 | `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.
+
+gosec: compare with `--enable-only gosec` and `--uniq-by-line=false`, leaving out the SSA analyzers'
+IDs (G113, G115, G118-G124, G407, G408, G602, G70x), and expect golangci-lint itself to vary from
+run to run in two places: which of two rules on one node reports first (so which one
+uniq-by-line keeps), and, where a file has several `#nosec` ranges that overlap an issue's lines
+(G116's whole-file range), which range decides (gosec adds and looks up its ignore ranges in the
+order it iterates a CommentMap, a Go map; vgolint uses the nodes' order). Run golangci-lint a
+few times before calling a difference a bug.
 
 ## What more workers cost (measured)
 
