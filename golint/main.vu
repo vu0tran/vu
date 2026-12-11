@@ -188,9 +188,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     for f in 0..p.gen.len: p.gen[f] = false
   if cfg.is_enabled(c, "gofmt"): gofmt_issues(c, p, &issues)
   if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
-  # (revive's rules, govet's sigchanyzer and testinggoroutine, and wrapcheck read go/parser's object
-  # resolution, which ineffassign computes when it runs)
-  if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet") or cfg.is_enabled(c, "wrapcheck") or cfg.is_enabled(c, "protogetter")) and p.pobj.len == 0:
+  # (revive's rules, govet's sigchanyzer and testinggoroutine, and some tail2 linters read go/parser's
+  # object resolution, which ineffassign computes when it runs)
+  if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet") or tail2.needs_resolve(c)) and p.pobj.len == 0:
     var r = resolve.new_res(p.t.k.len)
     for fi in 0..p.roots.len: resolve.resolve_file(p.t, &r, p.roots[fi])
     for x in r.obj: p.pobj.push(x)
@@ -1682,6 +1682,10 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     for nm in rc.order:
       if nm in rc.rules and not revive.implemented(nm): rskip.push(nm + "")
   var gskip: [Str] = []
+  let t2b = tail2.build_err(c)
+  if t2b != "":
+    eprint("level=error msg=\"[linter] " + t2b + "\"")
+    exit(3)
   if cfg.is_enabled(c, "gocritic"):
     let gc = gocritic.conf_of(c)
     for w in gc.warns: eprint("level=warning msg=\"[linters_context] " + w + "\"")
@@ -1695,6 +1699,12 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     gskip = gocritic.skipped(c)
   var sskip: [Str] = []
   if cfg.is_enabled(c, "gosec"): sskip = gosec.missing(c)
+  let t2err = tail2.run_err(c)
+  if t2err != "":
+    let qe = t2err.replace("\\", "\\\\").replace("\"", "\\\"")
+    eprint("level=warning msg=\"[runner] Can't run linter goanalysis_metalinter: " + qe + "\"")
+    eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + qe + "\"")
+    exit(3)
   if strict and skipped.len + vskip.len + rskip.len + gskip.len + sskip.len > 0:
     var all: [Str] = []
     for n in skipped: all.push(n + "")

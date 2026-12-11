@@ -12,6 +12,9 @@ import fparse
 import gosec
 import gossa
 import printer
+import format
+import gofmt
+import gc_core
 
 # ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
 
@@ -711,3 +714,96 @@ fn format_node_nopos(src: Str) -> Str:
   var out = ""
   swap(&out, &p.out)
   return printer.trim_text(printer.tabwriter(out))
+
+# The node printed as go/printer prints it alone (gc_core.node_str with the file's source): on one
+# line when it's on one line in the source; else the snippet as gofmt formats it.
+fn node_str(src: Str, g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  var multi = false
+  for i in t.pos[n]..t.end[n]:
+    if src[i] == '\n':
+      multi = true
+      break
+  if not multi:
+    var lit = false
+    for x in sub(g, pi, n):
+      if t.k[x] == ast.N_FUNCLIT:
+        lit = true
+        break
+    if not lit: return format.expr(t, n)
+  let snip = src[t.pos[n]..t.end[n]]
+  var err = ""
+  let pre = "package p\n\nvar _ = "
+  let out = gofmt.format(pre + snip + "\n", false, [], &err)
+  if err.len > 0 or not out.startswith(pre): return format.expr(t, n)
+  var s = out[pre.len..out.len]
+  while s.endswith("\n"): s = s[0..s.len - 1]
+  return s
+
+# the package's files (their N_FILE nodes), copied out of g
+fn roots(g: tc.Prog, pi: Int) -> [Int]:
+  var out: [Int] = []
+  for r in g.pk[pi].roots: out.push(r)
+  return out
+
+# The type go/types records for the expression n: an untyped constant gets its default type when it
+# is converted to an interface (an argument to a ...any parameter), and keeps its constant type
+# otherwise; nil stays untyped nil.
+fn rtype(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  let t = ty(&g, fs, pi, n)
+  if t > 0 and tc.is_untyped(t):
+    if t == tc.B_UNIL: return t
+    return tc.default_type(t)
+  let c = gc_core.C(pi, 0, 0, {}, [], [], [], false)
+  if gc_core.untyped(&g, fs, c, n):
+    if t > 0:
+      let u = tc.under(&g, fs, t)
+      if u > 0 and g.tk[u] != tc.TY_IFACE: return t
+    return tc.default_type(gc_core.const_type(&g, fs, c, n))
+  return t
+
+# The minor version of the go directive of the go.mod above dir (go/version's view of
+# Module.GoVersion: 24 for "1.24.1"), -1 when there is none.
+fn module_go_minor(fs: Fs, dir: Str) -> Int:
+  var d = dir + ""
+  while d.len > 0:
+    let text = fs.read(d + "/go.mod") else ""
+    if text.len > 0:
+      for raw in text.split("\n"):
+        let line = raw.strip()
+        if line.startswith("go ") or line.startswith("go\t"):
+          let v = line[3..line.len].strip()
+          let parts = v.split(".")
+          if parts.len >= 2:
+            var m = ""
+            for ch in parts[1].codes():
+              if ch >= 48 and ch <= 57: m += chr(ch)
+              else: break
+            return int(m) else 0
+          return 0
+      return -1
+    let k = d.rfind("/")
+    if k <= 0: break
+    d = d[0..k]
+  return -1
+
+# The module path of the go.mod above dir (an absolute directory), "" when there is none.
+fn module_path(fs: Fs, dir: Str) -> Str:
+  var d = dir + ""
+  while d.len > 0:
+    let text = fs.read(d + "/go.mod") else ""
+    if text.len > 0:
+      for raw in text.split("\n"):
+        let line = raw.strip()
+        if line.startswith("module ") or line.startswith("module\t"):
+          var m = line[7..line.len].strip()
+          let cpos = m.find("//")
+          if cpos >= 0: m = m[0..cpos].strip()
+          if m.len >= 2 and m[0] == '"': m = tc.unquote(m)
+          return m
+      return ""
+    let k = d.rfind("/")
+    if k <= 0: break
+    d = d[0..k]
+  return ""

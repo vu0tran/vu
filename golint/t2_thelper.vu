@@ -1,0 +1,325 @@
+# thelper (kulti/thelper v0.7.1, as golangci-lint 2.14.0 runs it): test helpers (functions taking a
+# *testing.T, *testing.F, *testing.B or testing.TB) should start with t.Helper(), take it first (or
+# after a context.Context) and name it t (f, b, tb). Functions passed to t.Run (b.Run, f.Fuzz,
+# synctest.Test) aren't helpers, unless they are also called directly.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import t2
+import gc_core
+
+type Opts:
+  skip: Str
+  var_name: Str
+  helper: Int    # the Helper method's object
+  run: Int       # the Run (Fuzz) method's object, -1 for none
+  sub_fn: Int    # func(t *testing.T), 0 for none
+  hp: Int        # the parameter's type
+  hp_str: Str
+  ctx: Int
+  begin: Bool
+  first: Bool
+  name: Bool
+
+type Rep:
+  file: Int
+  pos: Int
+  msg: Str
+
+type TH:
+  pi: Int
+  reps: [Rep]
+  filter: {Str: Bool}
+  nofilter: {Str: Bool}
+
+fn opt(c: cfg.Cfg, group: Str, key: Str) -> Bool:
+  return doc.bool_of(c.d, doc.get(c.d, doc.get(c.d, cfg.lsettings(c, "thelper"), group), key), true)
+
+# golangci-lint stops before running anything when every check is off.
+fn fatal_err(c: cfg.Cfg) -> Str:
+  for gr in ["test", "fuzz", "benchmark", "tb"]:
+    for k in ["name", "begin", "first"]:
+      if opt(c, gr, k): return ""
+  return "thelper: at least one option must be enabled"
+
+# the type object NAME of an imported package named PKG (findTypeObject: the package's own imports,
+# by package name), -1 if none
+fn find_type(var g: tc.Prog, fs: Fs, pi: Int, pkgname: Str, name: Str) -> Int:
+  var paths: [Str] = []
+  for r in t2.roots(g, pi):
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[r]):
+      let p = tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[im]]])
+      if not (p in paths): paths.push(p)
+  for p in paths:
+    let opi = tc.load_pkg(&g, fs, p, false)
+    if opi < 0 or g.pk[opi].name != pkgname: continue
+    let o = tc.scope_get(&g, fs, opi, name)
+    if o >= 0: return o
+  return -1
+
+fn ptr_of(var g: tc.Prog, fs: Fs, o: Int) -> Int:
+  let t = tc.obj_type(&g, fs, o)
+  return tc.ptr_to(&g, t)
+
+fn method(var g: tc.Prog, fs: Fs, t: Int, name: Str) -> Int:
+  let r = tc.method_in_set(&g, fs, t, name)
+  if r.len == 0: return -1
+  return r[0]
+
+fn none() -> Opts:
+  return Opts("", "", -1, -1, 0, 0, "", 0, false, false, false)
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  if fatal_err(c) != "": return
+  var ctx = 0
+  let co = find_type(&g, fs, pi, "context", "Context")
+  if co >= 0: ctx = tc.obj_type(&g, fs, co)
+  # testing.T, .B and .TB must be there; testing.F may be missing
+  let to = find_type(&g, fs, pi, "testing", "T")
+  let bo = find_type(&g, fs, pi, "testing", "B")
+  let tbo = find_type(&g, fs, pi, "testing", "TB")
+  let fo = find_type(&g, fs, pi, "testing", "F")
+  if to < 0 or bo < 0 or tbo < 0: return
+  let tp = ptr_of(&g, fs, to)
+  let th = method(&g, fs, tp, "Helper")
+  let tr = method(&g, fs, tp, "Run")
+  if th < 0 or tr < 0: return
+  let tsub = tc.mk_func(&g, [tp], [], false)
+  let topt = Opts("Test", "t", th, tr, tsub, tp, "*" + type_name(g, to), ctx, opt(c, "test", "begin"), opt(c, "test", "first"), opt(c, "test", "name"))
+  var fopt = none()
+  if fo >= 0:
+    let fp = ptr_of(&g, fs, fo)
+    let fh = method(&g, fs, fp, "Helper")
+    let ff = method(&g, fs, fp, "Fuzz")
+    if fh < 0 or ff < 0: return
+    fopt = Opts("Fuzz", "f", fh, ff, 0, fp, "*" + type_name(g, fo), ctx, opt(c, "fuzz", "begin"), opt(c, "fuzz", "first"), opt(c, "fuzz", "name"))
+  let bp = ptr_of(&g, fs, bo)
+  let bh = method(&g, fs, bp, "Helper")
+  let br = method(&g, fs, bp, "Run")
+  if bh < 0 or br < 0: return
+  let bsub = tc.mk_func(&g, [bp], [], false)
+  let bopt = Opts("Benchmark", "b", bh, br, bsub, bp, "*" + type_name(g, bo), ctx, opt(c, "benchmark", "begin"), opt(c, "benchmark", "first"), opt(c, "benchmark", "name"))
+  let tbt = tc.obj_type(&g, fs, tbo)
+  let tbh = method(&g, fs, tbt, "Helper")
+  if tbh < 0: return
+  let tbopt = Opts("", "tb", tbh, -1, 0, tbt, type_name(g, tbo), ctx, opt(c, "tb", "begin"), opt(c, "tb", "first"), opt(c, "tb", "name"))
+  var x = TH(pi, [], {}, {})
+  for n in w.nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_FUNCLIT:
+      let ft = g.pk[pi].t.a[n]
+      let body = g.pk[pi].t.b[n]
+      let pos = g.pk[pi].t.pos[n]
+      check_all(&g, fs, &x, pos, "", ft, body, topt, fopt, bopt, tbopt)
+    elif k == ast.N_FUNCDECL:
+      let nm = g.pk[pi].t.b[n]
+      let pos = g.pk[pi].t.pos[nm]
+      let name = g.pk[pi].t.names[g.pk[pi].t.s[nm]] + ""
+      check_all(&g, fs, &x, pos, name, g.pk[pi].t.c[n], g.pk[pi].t.d[n], topt, fopt, bopt, tbopt)
+    elif k == ast.N_CALL:
+      var subs = subtest(&g, fs, x, n, topt.run, topt.sub_fn)
+      if subs.len == 0: subs = subtest(&g, fs, x, n, bopt.run, bopt.sub_fn)
+      if subs.len == 0: subs = fuzz_sub(g, x, n, fopt.run)
+      if subs.len == 0: subs = synctest_sub(&g, fs, x, n, topt.sub_fn)
+      if subs.len > 0:
+        for e in subs:
+          let key = def_pos(g, x, e)
+          if key != "": x.filter[key] = true
+      else:
+        let key = def_pos(g, x, g.pk[pi].t.a[n])
+        if key != "": x.nofilter[key] = true
+  for r in x.reps:
+    let key = "{r.file}:{r.pos}"
+    if x.filter.get(key, false) and not x.nofilter.get(key, false): continue
+    out.push(pkg.Issue(r.file, r.pos, "thelper", r.msg + "", out.len))
+
+fn type_name(g: tc.Prog, o: Int) -> Str:
+  return t2.pkg_path(g, g.opkg[o]) + "." + g.oname[o]
+
+fn check_all(var g: tc.Prog, fs: Fs, var x: TH, pos: Int, name: Str, ft: Int, body: Int, a: Opts, b: Opts, c: Opts, d: Opts):
+  check(&g, fs, &x, pos, name, ft, body, a)
+  check(&g, fs, &x, pos, name, ft, body, b)
+  check(&g, fs, &x, pos, name, ft, body, c)
+  check(&g, fs, &x, pos, name, ft, body, d)
+
+fn report(g: tc.Prog, var x: TH, pos: Int, ft: Int, msg: Str):
+  x.reps.push(Rep(g.pk[x.pi].t.file[ft], pos, msg))
+
+# the index of the first parameter field whose type is t, -1 if none
+fn search_param(var g: tc.Prog, fs: Fs, pi: Int, ft: Int, t: Int) -> Int:
+  if t <= 0: return -1
+  let pl = g.pk[pi].t.b[ft]
+  if pl <= 0: return -1
+  let fi = g.pk[pi].t.file[ft]
+  var i = 0
+  for f in ast.items(g.pk[pi].t, pl):
+    let te = g.pk[pi].t.b[f]
+    if g.pk[pi].t.k[te] != ast.N_ELLIPSIS:
+      let pt = tc.type_expr(&g, fs, pi, fi, te)
+      if pt > 0 and gc_core.identical(&g, fs, pt, t): return i
+    i += 1
+  return -1
+
+fn check(var g: tc.Prog, fs: Fs, var x: TH, pos: Int, name: Str, ft: Int, body: Int, o: Opts):
+  if not o.first and not o.begin and not o.name: return
+  if o.helper < 0: return
+  if o.skip != "" and name.startswith(o.skip): return
+  let pi = x.pi
+  let i = search_param(&g, fs, pi, ft, o.hp)
+  if i < 0: return
+  if o.first and i != 0:
+    var ok = false
+    if i == 1 and o.ctx > 0: ok = search_param(&g, fs, pi, ft, o.ctx) == 0
+    if not ok: report(g, &x, pos, ft, "parameter " + o.hp_str + " should be the first or after context.Context")
+  let f = ast.item(g.pk[pi].t, g.pk[pi].t.b[ft], i)
+  let names = g.pk[pi].t.a[f]
+  if names <= 0 or ast.count(g.pk[pi].t, names) == 0: return
+  let n0 = g.pk[pi].t.names[g.pk[pi].t.s[ast.item(g.pk[pi].t, names, 0)]] + ""
+  if n0 == "_": return
+  if o.name and n0 != o.var_name: report(g, &x, pos, ft, "parameter " + o.hp_str + " should have name " + o.var_name)
+  if o.begin:
+    var ok = false
+    if body > 0:
+      let st = t2.items(g, pi, g.pk[pi].t.a[body])
+      if st.len > 0 and g.pk[pi].t.k[st[0]] == ast.N_EXPRSTMT:
+        let ce = g.pk[pi].t.a[st[0]]
+        if g.pk[pi].t.k[ce] == ast.N_CALL:
+          ok = is_sel_call(g, pi, g.pk[pi].t.a[ce], o.helper)
+    if not ok: report(g, &x, pos, ft, "test helper function should start from " + o.var_name + ".Helper()")
+
+fn norm(g: tc.Prog, o: Int) -> Int:
+  if o >= 0 and g.oorig[o] >= 0: return g.oorig[o]
+  return o
+
+# a selection (not a qualified identifier) whose object is m
+fn is_sel_call(g: tc.Prog, pi: Int, se: Int, m: Int) -> Bool:
+  if m < 0 or g.pk[pi].t.k[se] != ast.N_SELECTOR: return false
+  let sk = g.pk[pi].skind.get(se, 0)
+  if sk != tc.S_FIELD and sk != tc.S_METHOD and sk != tc.S_MEXPR: return false
+  let o = g.pk[pi].sobj.get(se, -1)
+  return o >= 0 and norm(g, o) == norm(g, m)
+
+fn subtest(var g: tc.Prog, fs: Fs, x: TH, ce: Int, run: Int, sub_fn: Int) -> [Int]:
+  let pi = x.pi
+  if run < 0: return []
+  if not is_sel_call(g, pi, g.pk[pi].t.a[ce], run): return []
+  let xs = t2.items(g, pi, g.pk[pi].t.b[ce])
+  if xs.len != 2: return []
+  let fns = unwrap_builder(&g, fs, x, xs[1], sub_fn)
+  if fns.len > 0: return fns
+  return [xs[1]]
+
+fn fuzz_sub(g: tc.Prog, x: TH, ce: Int, run: Int) -> [Int]:
+  let pi = x.pi
+  if run < 0: return []
+  if not is_sel_call(g, pi, g.pk[pi].t.a[ce], run): return []
+  let xs = t2.items(g, pi, g.pk[pi].t.b[ce])
+  if xs.len != 1: return []
+  return [xs[0]]
+
+fn synctest_sub(var g: tc.Prog, fs: Fs, x: TH, ce: Int, sub_fn: Int) -> [Int]:
+  let pi = x.pi
+  let se = g.pk[pi].t.a[ce]
+  if g.pk[pi].t.k[se] != ast.N_SELECTOR: return []
+  if g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[se]]] != "Test": return []
+  let id = g.pk[pi].t.a[se]
+  if g.pk[pi].t.k[id] != ast.N_IDENT: return []
+  let o = t2.obj_of(g, pi, id)
+  if o < 0 or g.ok[o] != tc.O_PKGNAME or g.oaux[o] < 0 or t2.pkg_path(g, g.oaux[o]) != "testing/synctest": return []
+  let xs = t2.items(g, pi, g.pk[pi].t.b[ce])
+  if xs.len != 2: return []
+  let fns = unwrap_builder(&g, fs, x, xs[1], sub_fn)
+  if fns.len > 0: return fns
+  return [xs[1]]
+
+# t.Run("x", build(...)): the values build's return statements give, when it returns a test function
+fn unwrap_builder(var g: tc.Prog, fs: Fs, x: TH, e: Int, sub_fn: Int) -> [Int]:
+  let pi = x.pi
+  if sub_fn <= 0 or g.pk[pi].t.k[e] != ast.N_CALL: return []
+  let f = g.pk[pi].t.a[e]
+  let fk = g.pk[pi].t.k[f]
+  var ft = -1
+  var body = -1
+  if fk == ast.N_FUNCLIT:
+    ft = g.pk[pi].t.a[f]
+    body = g.pk[pi].t.b[f]
+  elif fk == ast.N_IDENT:
+    let o = t2.obj_of(g, pi, f)
+    if o < 0: return []
+    let fd = decl_at(g, pi, o)
+    if fd < 0: return []
+    ft = g.pk[pi].t.c[fd]
+    body = g.pk[pi].t.d[fd]
+  elif fk == ast.N_SELECTOR:
+    let fd = sel_decl(&g, fs, pi, f)
+    if fd < 0: return []
+    ft = g.pk[pi].t.c[fd]
+    body = g.pk[pi].t.d[fd]
+  else: return []
+  let rl = g.pk[pi].t.c[ft]
+  if rl <= 0: return []
+  let rs = t2.items(g, pi, rl)
+  if rs.len != 1: return []
+  let rt = tc.type_expr(&g, fs, pi, g.pk[pi].t.file[ft], g.pk[pi].t.b[rs[0]])
+  if rt <= 0 or not gc_core.identical(&g, fs, rt, sub_fn): return []
+  var out: [Int] = []
+  if body <= 0: return out
+  for n in vet.preorder(g.pk[pi].t, [body]):
+    if g.pk[pi].t.k[n] == ast.N_RETURN:
+      let xs = t2.items(g, pi, g.pk[pi].t.a[n])
+      if xs.len == 1: out.push(xs[0])
+  return out
+
+# the package's function declaration whose name is at the object's position
+fn decl_at(g: tc.Prog, pi: Int, o: Int) -> Int:
+  if g.opkg[o] != pi: return -1
+  let on = g.onode[o]
+  if on < 0: return -1
+  for r in t2.roots(g, pi):
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[r]):
+      if g.pk[pi].t.k[d] == ast.N_FUNCDECL and g.pk[pi].t.b[d] == on: return d
+  return -1
+
+# findSelectorDeclaration: a method declared with a plain (not pointer) receiver type identical to the
+# selection's receiver, with the selected name
+fn sel_decl(var g: tc.Prog, fs: Fs, pi: Int, se: Int) -> Int:
+  let sk = g.pk[pi].skind.get(se, 0)
+  if sk != tc.S_FIELD and sk != tc.S_METHOD and sk != tc.S_MEXPR: return -1
+  let recv = t2.ty(&g, fs, pi, g.pk[pi].t.a[se])
+  if recv <= 0: return -1
+  let name = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[se]]] + ""
+  for r in t2.roots(g, pi):
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[r]):
+      if g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+      let rl = g.pk[pi].t.a[d]
+      if rl <= 0 or ast.count(g.pk[pi].t, rl) != 1: continue
+      let rte = g.pk[pi].t.b[ast.item(g.pk[pi].t, rl, 0)]
+      if g.pk[pi].t.k[rte] != ast.N_IDENT: continue
+      let ro = t2.obj_of(g, pi, rte)
+      if ro < 0: continue
+      let rt = tc.obj_type(&g, fs, ro)
+      if rt <= 0 or not gc_core.identical(&g, fs, rt, recv): continue
+      if g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[d]]] == name: return d
+  return -1
+
+# funcDefPosition: where the function is defined ("file:offset"), "" if unknown
+fn def_pos(g: tc.Prog, x: TH, e: Int) -> Str:
+  let pi = x.pi
+  let k = g.pk[pi].t.k[e]
+  if k == ast.N_FUNCLIT: return "{g.pk[pi].t.file[e]}:{g.pk[pi].t.pos[e]}"
+  var id = e
+  if k == ast.N_SELECTOR: id = g.pk[pi].t.b[e]
+  elif k != ast.N_IDENT: return ""
+  var o = -1
+  if k == ast.N_SELECTOR:
+    o = g.pk[pi].sobj.get(e, -1)
+    if o < 0: o = t2.obj_of(g, pi, id)
+  else: o = t2.obj_of(g, pi, id)
+  o = norm(g, o)
+  if o < 0 or g.opkg[o] != pi or g.onode[o] < 0: return ""
+  let on = g.onode[o]
+  return "{g.pk[pi].t.file[on]}:{g.pk[pi].t.pos[on]}"

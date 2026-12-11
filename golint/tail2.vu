@@ -9,6 +9,17 @@ import cfg
 import doc
 import vet
 import t2_nonamed
+import t2_testify
+import t2_thelper
+import t2_parallel
+import t2_perfsprint
+import t2_sloglint
+import t2_usetesting
+import t2_testpackage
+import t2_testable
+import t2_varnamelen
+import t2_tagliatelle
+import t2_tagalign
 import t2_prealloc
 import t2_wrapcheck
 import t2_protogetter
@@ -27,7 +38,7 @@ import t2
 
 # What this file runs (cfg.implemented lists them too).
 fn names() -> [Str]:
-  return ["nonamedreturns", "protogetter", "nestif", "prealloc", "wrapcheck", "wastedassign", "spancheck"]
+  return ["nonamedreturns", "protogetter", "nestif", "prealloc", "wrapcheck", "wastedassign", "spancheck", "testifylint", "thelper", "paralleltest", "perfsprint", "sloglint", "usetesting", "testpackage", "testableexamples", "varnamelen", "tagliatelle", "tagalign"]
 
 # The linters that read the package's SSA (main.vu builds it once for all of them).
 fn ssa_names() -> [Str]:
@@ -61,3 +72,40 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: v
   if cfg.is_enabled(c, "wastedassign"): t2_wasted.run(&g, fs, pi, p, gover, w.nodes, &issues)
   if cfg.is_enabled(c, "nestif"): t2_nestif.run(&g, fs, pi, p, c, w, &issues)
   if cfg.is_enabled(c, "protogetter"): t2_protogetter.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "testifylint"): t2_testify.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "thelper"): t2_thelper.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "paralleltest"): t2_parallel.run(&g, fs, pi, p, c, gover, w, &issues)
+  if cfg.is_enabled(c, "perfsprint"): t2_perfsprint.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "sloglint"): t2_sloglint.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "usetesting"): t2_usetesting.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "testpackage"): t2_testpackage.run(g, pi, p, c, &issues)
+  if cfg.is_enabled(c, "testableexamples"): t2_testable.run(g, pi, p, &issues)
+  if cfg.is_enabled(c, "varnamelen"): t2_varnamelen.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "tagliatelle"): t2_tagliatelle.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "tagalign"): t2_tagalign.run(g, pi, p, c, w, &issues)
+
+# The error running the tail2 linters gives with these settings (golangci-lint stops: "Can't run
+# linter goanalysis_metalinter"), "" for none.
+fn run_err(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "testifylint"):
+    let e = t2_testify.run_err(c)
+    if e != "": return e
+  if cfg.is_enabled(c, "sloglint"):
+    let e = t2_sloglint.run_err(c)
+    if e != "": return e
+  if cfg.is_enabled(c, "testpackage"):
+    let e = t2_testpackage.run_err(c)
+    if e != "": return e
+  if cfg.is_enabled(c, "varnamelen"):
+    let e = t2_varnamelen.run_err(c)
+    if e != "": return e
+  return ""
+
+# The error golangci-lint stops with while it builds its linters, whether or not they are enabled
+# ("[linter] ..."), "" for none.
+fn build_err(c: cfg.Cfg) -> Str:
+  return t2_thelper.fatal_err(c)
+
+# Whether a tail2 linter enabled reads go/parser's object resolution (pkg.Pkg.pobj).
+fn needs_resolve(c: cfg.Cfg) -> Bool:
+  return cfg.is_enabled(c, "sloglint") or cfg.is_enabled(c, "varnamelen") or cfg.is_enabled(c, "wrapcheck") or cfg.is_enabled(c, "protogetter")

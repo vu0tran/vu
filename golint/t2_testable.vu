@@ -1,0 +1,78 @@
+# testableexamples (github.com/maratori/testableexamples v1.0.1, as golangci-lint 2.14.0 runs it):
+# go/doc.Examples of the package's _test.go files, reported when there's no output comment.
+
+import ast
+import pkg
+import tc
+import vet_g6
+import deprecated
+import t2
+from scan import K_IMPORT
+
+fn is_test(name: Str, prefix: Str) -> Bool:
+  if not name.startswith(prefix): return false
+  if name.len == prefix.len: return true
+  let r = name[prefix.len..name.len].codes()[0]
+  if r < 128: return not (r >= 97 and r <= 122)
+  if r == 0xFFFD: return true
+  return not chr(r).is_lower()
+
+fn run(g: tc.Prog, pi: Int, p: pkg.Pkg, var out: [pkg.Issue]):
+  let t = g.pk[pi].t
+  for fi in 0..p.paths.len:
+    if not p.paths[fi].endswith("_test.go"): continue
+    let root = g.pk[pi].roots[fi]
+    let src = p.srcs[fi]
+    var groups: [[Int]] = []
+    var have_groups = false
+    var has_tests = false
+    var ndecl = 0
+    var found: [Int] = []
+    for d in t2.items(g, pi, t.c[root]):
+      let k = t.k[d]
+      if k == ast.N_GENDECL:
+        if t.f[d] != K_IMPORT: ndecl += 1
+        continue
+      if k != ast.N_FUNCDECL or t.a[d] > 0: continue
+      ndecl += 1
+      let name = t2.nm(g, pi, t.b[d])
+      if is_test(name, "Test") or is_test(name, "Benchmark") or is_test(name, "Fuzz"):
+        has_tests = true
+        continue
+      if not is_test(name, "Example"): continue
+      let ft = t.c[d]
+      if t2.count(g, pi, t.b[ft]) != 0: continue
+      if t2.count(g, pi, t.c[ft]) != 0: continue
+      let body = t.d[d]
+      if body <= 0: continue
+      if not have_groups:
+        groups = vet_g6.comment_groups(p, fi)
+        have_groups = true
+      if not has_output(src, p.comments[fi], groups, t.pos[body], t.end[body]): found.push(body)
+      else: found.push(-body)
+    if not has_tests and ndecl > 1 and found.len == 1:
+      if found[0] > 0: out.push(pkg.Issue(t.file[root], t.pos[root], "testableexamples", "missing output for example, go test can't validate it", out.len))
+      continue
+    for b in found:
+      if b > 0: out.push(pkg.Issue(t.file[b], t.pos[b], "testableexamples", "missing output for example, go test can't validate it", out.len))
+
+fn has_output(src: Str, cm: [Int], groups: [[Int]], pos: Int, end: Int) -> Bool:
+  var last = -1
+  for gi in 0..groups.len:
+    let gr = groups[gi]
+    let a = cm[gr[0] * 3]
+    let b = cm[gr[gr.len - 1] * 3 + 1]
+    if a < pos: continue
+    if b > end: break
+    last = gi
+  if last < 0: return false
+  var ws: [Int] = []
+  for i in groups[last]:
+    ws.push(cm[i * 3])
+    ws.push(cm[i * 3 + 1])
+    ws.push(cm[i * 3 + 2])
+  var text = deprecated.group_text(src, ws, 0, ws.len)
+  var i = 0
+  while i < text.len and (int(text[i]) == 32 or (int(text[i]) >= 9 and int(text[i]) <= 13)): i += 1
+  let rest = text[i..text.len].lower()
+  return rest.startswith("output:") or rest.startswith("unordered output:")
