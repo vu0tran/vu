@@ -6,8 +6,11 @@ Unsupported linters and rules can leave gaps. Set `VGOLINT_REQUIRE_ALL=1`
 to reject known gaps. `CI=true` and `CI=1` also enable strict checks.
 
 Strict runs use `go list -export` with the selected packages, build tags
-and test setting. Cache reads overlap compilation. Compiler failures stop
-the run before results are accepted or fixes applied. Scoped cache keys
+and test setting. Cache reads overlap compilation. A package the compiler
+rejects (an undefined name, a wrong return type, a parse error) is reported
+as golangci-lint reports it: one `typecheck` issue per package, at line 1 of
+its first file, with the go command's errors as the text, and no other
+linter's issues; no fixes are applied. Runs that aren't strict don't compile. Scoped cache keys
 include local dependency sources. The default worker count honors
 `GOMAXPROCS` or the Linux cgroup v2 CPU quota.
 
@@ -15,10 +18,16 @@ Native checks follow printf wrappers, purity, nilness, even-length arguments
 and non-returning functions across packages in the main module.
 Body analysis outside that module is limited to known standard library facts.
 
-Native `--fix` applies filtered gofmt, goimports, spelling, printf and
-selected Staticcheck edits. It checks source hashes before replacing files
-and reruns lint after edits. When SA1006 changes a formatted call to a
-print-style call, the overlapping printf format insertion is discarded.
+Native `--fix` works as golangci-lint's fixer: the SuggestedFixes of
+spelling, printf, whitespace (blank lines removed or added), nolintlint (an
+unused directive naming at most one linter removed, a leading space dropped)
+and selected Staticcheck edits (QF1011/ST1023 included) are applied, a linter
+whose edits overlap in a file is skipped there with golangci-lint's warning,
+and each changed file is formatted (with the enabled gofmt and goimports
+settings, gofmt alone when no formatter is on). What it prints is the first
+pass's issues without the fixed ones, with the source as it was. It checks
+source hashes before replacing files. Checked against golangci-lint v2.14.0 by
+`tools/fixtest.sh` (the files, stdout, stderr and status of each case).
 
 Set `VGOLINT_GOLANGCI_LINT` to an absolute path to a separate pinned
 golangci-lint executable for upstream analysis and fixes in strict runs.
@@ -581,5 +590,5 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 - Full suggested-fix coverage. Some native fixes combine upstream edits into one replacement.
 - errcheck's `check-type-assertions` and `check-blank`; unused's settings; staticcheck's
   `http-status-code-whitelist`.
-- Parse errors are printed as vgolint's own `typechecking error` lines, not as golangci-lint's
-  `typecheck` issues.
+- Outside strict runs, compile errors aren't reported, and parse errors are printed as vgolint's
+  own `typechecking error` lines, not as golangci-lint's `typecheck` issues.

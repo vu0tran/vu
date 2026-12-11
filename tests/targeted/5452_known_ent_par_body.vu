@@ -1,0 +1,41 @@
+# attack: an `if k in m:` entry kept in the enclosing function, read inside a loop the compiler runs in parallel (its body is a function of its own)
+# expect: output 26
+type Edit:
+  start: Int
+  end: Int
+  after: Str
+  idx: Int = -1
+
+fn total(by_file: {Str: {Str: [Edit]}}, files: [Str]) -> Int:
+  var n = 0
+  for path in files:
+    if path in by_file:
+      var linters: [Str] = []
+      for ln, _ in by_file[path]: linters.push(ln + "")
+      linters.sort()
+      var excluded: {Str: Bool} = {}
+      for ln in linters:
+        var eds: [Edit] = []
+        for e in by_file[path][ln]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
+        if eds.len > 1: excluded[ln] = true
+      for xi in 0..linters.len:
+        for yi in xi + 1..linters.len:
+          let x = linters[xi]
+          let y = linters[yi]
+          if x in excluded or y in excluded: continue
+          var eds: [Edit] = []
+          for e in by_file[path][x]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
+          for e in by_file[path][y]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
+          n += eds.len
+      for ln in linters:
+        if ln in excluded: continue
+        for e in by_file[path][ln]: n += e.end
+  return n
+
+fn main():
+  var m: {Str: {Str: [Edit]}} = {}
+  m["a"] = {}
+  m["a"]["x"] = [Edit(1, 2, "q")]
+  m["a"]["y"] = [Edit(3, 4, "r"), Edit(5, 6, "s")]
+  m["a"]["z"] = [Edit(7, 9, "t")]
+  print("{total(m, ["a", "b", "a"])}")

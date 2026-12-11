@@ -1,0 +1,7 @@
+c.go:15:9: directive `//nolint:misspell,errcheck // two` is unused for linter "misspell" (nolintlint)
+	w := z //nolint:misspell,errcheck // two
+	       ^
+1 issues:
+* nolintlint: 1
+level=warning msg="[runner] Changes related to \"nolintlint\" are skipped for the file \"W/c.go\": conflicting edits from nolintlint and nolintlint on W/c.go\nfirst edits:\n--- base\n+++ nolintlint\n@@ -11,7 +11,7 @@\n \t}\n \t//nolint:misspell\n \ty += 2\n-\tz := y // nolint:misspell // why\n+\tz := y //nolint:misspell // why\n \tw := z //nolint:misspell,errcheck // two\n \treturn w\n }\n\nsecond edits:\n--- base\n+++ nolintlint\n@@ -11,7 +11,7 @@\n \t}\n \t//nolint:misspell\n \ty += 2\n-\tz := y // nolint:misspell // why\n+\tz := y \n \tw := z //nolint:misspell,errcheck // two\n \treturn w\n }\n"
+rc=1

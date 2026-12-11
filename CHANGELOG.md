@@ -16789,3 +16789,51 @@ change in time.
 **Tests:** the C and errors of 162 programs (the memo tests, the examples, vlint, vtsc, golint, the
 compiler, every 15th targeted test), the previous compiler against this one: all the same.
 run_memo.sh: 21 passed; run_quick.sh memo: 38 passed; run_pbuild.py: 2,017 passed.
+
+## vgolint: `--fix` and compile errors as golangci-lint has them (branch vu-toolfix)
+
+A team trying vgolint 0.6.0 in place of golangci-lint 2.14.0 found four gaps: a wrong return type and
+an undefined function weren't reported, `--fix` left files unformatted, and SA4023 across packages
+was missed. The SA4023 and formatting cases they sent already matched on this branch (the
+formatting one since the `--fix` commit before this one). This round closes the other two and makes
+`--fix` print what golangci-lint prints. Every comparison is against the golangci-lint v2.14.0
+release binary (checksum verified), on 27 cases (`CI=true`, stdout, stderr and exit status, and
+the JSON `Issues`): 27 the same, where the last build matched 14.
+
+- **Compile errors** (strict runs: `CI=true`, `VGOLINT_REQUIRE_ALL`): the go command's output was
+  passed through and the run stopped. Now each package the compiler rejects is one `typecheck` issue,
+  as golangci-lint has it: line 1 of the package's first file (by name; for an external test
+  package, its tests' first), the text ": " then the go command's "# PKG" block, and no other
+  linter's issues. A missing folder (`./nope`, `./nope/...`) gives golangci-lint's error line for
+  its kind of pattern, and the others are still linted (with typecheck issues dropped then, as
+  upstream). Runs that aren't strict still don't compile: that's what keeps them fast.
+- **`--fix`** is a port of golangci-lint's fixer: fixed issues and formatter issues aren't printed;
+  the rest are, with the source as it was (no second lint). Edits are grouped per file and linter; a
+  linter whose edits overlap is skipped in that file with upstream's warning (both edits as unified
+  diffs). Each changed file is formatted, with gofmt alone when no formatter is enabled (as upstream:
+  a whitespace fix with no formatter on was left unindented before). whitespace and nolintlint now
+  make upstream's exact edits, which matters: vgolint's equivalent nolintlint edits didn't overlap
+  where upstream's do, so it fixed what golangci-lint skips.
+- `golint/tools/fixtest.sh` compares stdout, stderr and status too, and `fixwant.sh` writes the
+  expected files from golangci-lint itself. Four cases (directives, format, mixed, typecheck): this
+  build 4 of 4, the build before this branch 0 of 4.
+
+**A compiler bug** found on the way: `if k in m:` keeps the entry it found in a local, and `m[k]`
+inside the block reads it. A loop the compiler runs in parallel inside that block, or the cold `else`
+of an unordered loop, is compiled as a function of its own, where that local doesn't exist: the C
+didn't compile ("use of undeclared identifier"). Both now set the kept entries aside, as they did the
+probe-fusion entries. Test 5452 (fails to compile on the old compiler, 26 on the new).
+
+Attack rounds: (1) `--fix` against upstream on the four fix cases: 3 differences (nolintlint and
+whitespace edits not upstream's, the conflict warning's path relative): fixed. (2) Compile errors:
+the issue's file for a test package was the first error's file, not the package's first: fixed.
+(3) Missing folders: the message for a single package was the recursive one, JSON wasn't printed,
+and one missing pattern ended the run: fixed. (4) The 27 cases again: nothing found.
+
+Not checked: the user's own Go services (their checkout isn't run here); golangci-lint's fixer
+order when three linters conflict in a chain (upstream's map order is random there).
+
+Gate (before merging main with round 26C): the same as round 26C's gate on this machine, suite by
+suite, but for the new test (targeted, split and differential each one more) and run_profile 11 of
+12 (its sampling check, which fails 1 to 3 of 12 on the old compiler too). After the merge:
+`run_quick.sh 5452 memo` 39 of 39, fixtest 4 of 4, the 27 cases the same.

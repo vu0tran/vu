@@ -1218,6 +1218,7 @@ fn redundant_type(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, nodes: [Int], pa
           break
       if not ok: continue
       report(g, &c, te, code, verb + " omit type " + fmt_expr(g, pi, te) + " from declaration; it will be inferred from the right-hand side")
+      c.out[c.out.len - 1].fix = pkg.text_fix(g.pk[pi].t.pos[te], g.pk[pi].t.end[te], "", "Remove redundant type")
 
 # ---- ST1017: Yoda conditions
 

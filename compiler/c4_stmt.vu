@@ -4296,7 +4296,10 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   swap(&s_pfv, &g.pf_vt)
   var s_pfo: [Int] = []
   swap(&s_pfo, &g.pf_off)
+  var s_kent: [Str] = []
+  swap(&s_kent, &g.known_ents)
   let div = block(&g, n.kids[2], false)
+  swap(&s_kent, &g.known_ents)
   swap(&s_pfk, &g.pf_key)
   swap(&s_pfn, &g.pf_names)
   swap(&s_pfe, &g.pf_ev)
@@ -4575,6 +4578,9 @@ fn s_range(var g: G, n: Node) -> Bool:
     let hi = tmp(&g)
     var outer: [Str] = []
     swap(&outer, &g.lines)
+    # (an `if k in m:` entry found around the loop is a local of the function there: if_chain)
+    var s_kent: [Str] = []
+    swap(&s_kent, &g.known_ents)
     let sind = g.ind
     g.ind = 1
     if step == "1" and not n.flag:
@@ -4607,6 +4613,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     var wlines: [Str] = []
     swap(&wlines, &g.lines)
     swap(&outer, &g.lines)
+    swap(&s_kent, &g.known_ents)
     g.ind = sind
     let text = join(wlines, "\n")
     g.npar += 1

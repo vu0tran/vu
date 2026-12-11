@@ -79,12 +79,19 @@ fn ws_block(g: tc.Prog, var l: L, p: pkg.Pkg, fi: Int, groups: [Int], n: Int, lb
         if ce > lend: lend = ce
   var start_msg = false
   if fpos >= 0 and line(p, fi, opening) + 1 < line(p, fi, fpos): start_msg = true
+  # (the fixes, as ultraware/whitespace makes them: a newline inserted before the first statement, or
+  # what's between the brace and the first statement, or the last statement and the closing brace,
+  # replaced by one newline; the formatter that runs after --fix's edits puts the indentation back)
   if want and not start_msg and stmts.len >= 1:
     report(g, &l, n, opening, "whitespace", "multi-line statement should be followed by a newline")
+    let at = fpos if fpos >= 0 else opening
+    l.out[l.out.len - 1].fix = pkg.text_fix(at, at, "\n", "")
   elif not want and start_msg:
     report(g, &l, n, opening, "whitespace", "unnecessary leading newline")
+    l.out[l.out.len - 1].fix = pkg.text_fix(opening, fpos, "\n", "")
   if lend >= 0 and line(p, fi, rbrace) - 1 > line(p, fi, lend):
     report(g, &l, n, rbrace, "whitespace", "unnecessary trailing newline")
+    l.out[l.out.len - 1].fix = pkg.text_fix(lend, rbrace, "\n", "")
 
 fn ws_walk(g: tc.Prog, var l: L, p: pkg.Pkg, fi: Int, groups: [Int], n: Int, multi_if: Bool, multi_func: Bool, var want: [Int]):
   let t = g.pk[l.pi].t
