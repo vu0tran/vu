@@ -25,7 +25,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "rangeint"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "rangeint", "slicesbackward", "stringsseq", "waitgroupgo"]
 
 type Md:
   pi: Int
@@ -113,6 +113,9 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "forvar" in on: forvar(g, &l, p, md)
   if "newexpr" in on: newexpr(&g, fs, &l, p, &md)
   if "minmax" in on: minmax(&g, fs, &l, p, &md)
+  if "waitgroupgo" in on: waitgroupgo(&g, fs, &l, p, &md)
+  if "stringsseq" in on: stringsseq(&g, fs, &l, p, &md)
+  if "slicesbackward" in on and not within(g.pk[pi].path, "slices"): slicesbackward(&g, fs, &l, p, &md)
 
 # ---- helpers
 
@@ -1264,3 +1267,399 @@ fn mm_pattern(t: ast.Ast, ifs: Int, f: Int, name: Str, p0: Str, p1: Str) -> Bool
   elif eq_syntax(t, tr, y) and eq_syntax(t, f, x): sign = 0 - sign
   else: return false
   return if_str(sign < 0, "min", "max") == name
+
+# ---- imports (refactor.AddImport)
+
+type Imp:
+  prefix: Str
+  eds: [Ed]
+
+fn std_path(path: Str) -> Bool:
+  var slash = path.find("/")
+  if slash < 0: slash = path.len
+  return path[0..slash].find(".") < 0 and path != "testdata"
+
+fn last_seg(path: Str) -> Str:
+  var i = path.len - 1
+  while i >= 0 and path[i] != '/': i -= 1
+  return path[i + 1..path.len]
+
+# The name an import spec binds (its own, or its package's), "" if not known
+fn import_name(g: tc.Prog, pi: Int, fi: Int, im: Int) -> Str:
+  let t = g.pk[pi].t
+  if t.a[im] > 0: return nm(t, t.a[im])
+  let path = unquote_path(nm(t, t.b[im]))
+  if fi < g.pk[pi].iname.len:
+    for k in g.pk[pi].iname[fi]:
+      let q = g.pk[pi].iname[fi][k]
+      if q >= 0 and g.pk[q].path == path: return k + ""
+  return last_seg(path)
+
+fn unquote_path(s: Str) -> Str:
+  if s.len >= 2: return s[1..s.len - 1]
+  return s
+
+fn add_import(var g: tc.Prog, fs: Fs, var md: Md, p: pkg.Pkg, fi: Int, preferred: Str, path: Str, member: Str, pos: Int) -> Imp:
+  let pi = md.pi
+  var specs: [Int] = []
+  if fi < g.pk[pi].imps.len:
+    for im in g.pk[pi].imps[fi]: specs.push(im)
+  for im in specs:
+    let ip = unquote_path(nm(g.pk[pi].t, g.pk[pi].t.b[im]))
+    if ip != path: continue
+    let name = import_name(g, pi, fi, im)
+    if preferred == "_": return Imp("", [])
+    if name == ".":
+      if lookup_local(g, md, fi, pos, member) < 0 and tc.scope_get(&g, fs, pi, member) < 0: return Imp("", [])
+    elif name != "_":
+      let o = lookup(&g, fs, &md, fi, pos, name)
+      if o >= 1000000000 and g.pk[o - 1000000000].path == path: return Imp(name + ".", [])
+  var new_name = preferred + ""
+  var prefix = ""
+  if preferred != "_":
+    new_name = fresh_name(&g, fs, &md, fi, pos, preferred)
+    prefix = new_name + "."
+  if new_name == preferred and new_name == last_seg(path): new_name = ""
+  return Imp(prefix, add_import_edits(g, p, pi, fi, new_name, path))
+
+fn fresh_name(var g: tc.Prog, fs: Fs, var md: Md, fi: Int, pos: Int, preferred: Str) -> Str:
+  var name = preferred + ""
+  var i = 0
+  while lookup(&g, fs, &md, fi, pos, name) >= 0 or name in universe_names():
+    name = preferred + "{i}"
+    i += 1
+  return name
+
+fn universe_names() -> [Str]:
+  return ["any", "append", "bool", "byte", "cap", "clear", "close", "comparable", "complex", "complex128", "complex64", "copy", "delete", "error", "false", "float32", "float64", "imag", "int", "int16", "int32", "int64", "int8", "iota", "len", "make", "max", "min", "new", "nil", "panic", "print", "println", "real", "recover", "rune", "string", "true", "uint", "uint16", "uint32", "uint64", "uint8", "uintptr"]
+
+fn add_import_edits(g: tc.Prog, p: pkg.Pkg, pi: Int, fi: Int, name: Str, path: Str) -> [Ed]:
+  let t = g.pk[pi].t
+  var text = "\"" + path + "\""
+  if name != "": text = name + " " + text
+  let root = g.pk[pi].roots[fi]
+  let decls = ast.items(t, t.c[root])
+  var before = p.srcs[fi].len
+  var d0 = -1
+  if decls.len > 0:
+    d0 = decls[0]
+    before = t.pos[d0]
+    if t.k[d0] == ast.N_GENDECL or t.k[d0] == ast.N_FUNCDECL:
+      let groups = cgroups(p, fi)
+      let dg = doc_group(p, fi, groups, t.pos[d0])
+      if dg >= 0: before = groups[dg * 5]
+  var pos = before
+  if d0 > 0 and t.k[d0] == ast.N_GENDECL and t.f[d0] == scan.K_IMPORT and t.s[d0] == 1:
+    let specs = ast.items(t, t.a[d0])
+    if std_path(path) and specs.len > 0:
+      let first = specs[0]
+      pos = t.pos[first]
+      if not std_path(nm(t, t.b[first])): text += "\n"
+      text += "\n\t"
+    else:
+      pos = t.end[d0] - 1
+      text = "\t" + text + "\n"
+  else: text = "import " + text + "\n\n"
+  return [ed(pos, pos, text)]
+
+# ---- waitgroupgo (wg.Add(1); go func() { defer wg.Done(); ... }() -> wg.Go(func() { ... }), go1.25)
+
+fn is_wg(g: tc.Prog, o: Int, name: Str) -> Bool:
+  return vet.is_method_named(g, o, "sync", "WaitGroup", name)
+
+fn sel_recv(t: ast.Ast, call: Int) -> Int:
+  let f = unparen(t, t.a[call])
+  if f <= 0 or t.k[f] != ast.N_SELECTOR: return -1
+  return t.a[f]
+
+fn waitgroupgo(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  var used = false
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] == ast.N_SELECTOR and is_wg(g, g.pk[pi].sobj.get(n, -1), "Done"):
+      used = true
+      break
+  if not used: return
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_CALL: continue
+    if not is_wg(g, vet.callee(g, pi, n), "Add"): continue
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    if args.len != 1 or not is_int_lit(&g, fs, pi, args[0], 1): continue
+    wg_check(g, &l, p, &md, n)
+
+fn wg_check(g: tc.Prog, var l: L, p: pkg.Pkg, var md: Md, add: Int):
+  let pi = md.pi
+  let t = g.pk[pi].t
+  let recv = sel_recv(t, add)
+  if recv <= 0: return
+  let st = md.par[add]
+  if st <= 0 or t.k[st] != ast.N_EXPRSTMT: return
+  let next = siblings(t, md.par[st], st)[1]
+  if next <= 0 or t.k[next] != ast.N_GO: return
+  let call = t.a[next]
+  let lit = t.a[call]
+  if t.k[lit] != ast.N_FUNCLIT or ast.count(t, t.b[call]) != 0: return
+  let lt = t.a[lit]
+  if t.c[lt] > 0 and ast.count(t, t.c[lt]) > 0: return
+  let body = t.b[lit]
+  let list = ast.items(t, t.a[body])
+  if list.len == 0: return
+  var done = -1
+  if t.k[list[0]] == ast.N_DEFER and is_wg(g, vet.callee(g, pi, t.a[list[0]]), "Done") and eq_syntax(t, sel_recv(t, t.a[list[0]]), recv): done = list[0]
+  else:
+    let last = list[list.len - 1]
+    if t.k[last] == ast.N_EXPRSTMT and cannot_recover(g, pi, body):
+      let dc = t.a[last]
+      if t.k[dc] == ast.N_CALL and is_wg(g, vet.callee(g, pi, dc), "Done") and eq_syntax(t, sel_recv(t, dc), recv): done = last
+  if done < 0: return
+  let fi = t.file[add]
+  if md.fver[fi] < 25: return
+  let rtext = pformat(g, &md, p, recv)
+  var eds: [Ed] = []
+  for e in delete_stmt(g, md, p, st): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  for e in delete_stmt(g, md, p, done): eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  let src = p.srcs[fi]
+  let lparen = next_tok(src, t.end[lit])
+  eds.push(ed(t.pos[next], t.pos[call], rtext + ".Go("))
+  eds.push(ed_del(lparen, t.end[call] - 1))
+  report(&l, fi, t.pos[next], "waitgroupgo", "Goroutine creation can be simplified using WaitGroup.Go", fix_json("Simplify by using WaitGroup.Go", eds))
+
+fn cannot_recover(g: tc.Prog, pi: Int, body: Int) -> Bool:
+  let t = g.pk[pi].t
+  var st = [body]
+  while st.len > 0:
+    let n = st.pop()
+    if n <= 0: continue
+    let k = t.k[n]
+    if k == ast.N_DEFER:
+      let f = unparen(t, t.a[t.a[n]])
+      if t.k[f] != ast.N_FUNCLIT or contains_recover(g, pi, t.b[f]): return false
+      continue
+    if k == ast.N_FUNCLIT: continue
+    vet.push_kids(t, n, &st)
+  return true
+
+fn contains_recover(g: tc.Prog, pi: Int, body: Int) -> Bool:
+  let t = g.pk[pi].t
+  var st = [body]
+  while st.len > 0:
+    let n = st.pop()
+    if n <= 0: continue
+    let k = t.k[n]
+    if k == ast.N_CALL and builtin_of(g, pi, n) == "recover": return true
+    if k == ast.N_FUNCLIT: continue
+    vet.push_kids(t, n, &st)
+  return false
+
+# ---- stringsseq (for _, s := range strings.Split(...) -> strings.SplitSeq, go1.24)
+
+fn is_func(g: tc.Prog, o: Int, path: Str, name: Str) -> Bool:
+  return vet.is_func_named(g, o, path, name)
+
+# The offset of the range keyword of a range statement
+fn range_pos(g: tc.Prog, pi: Int, p: pkg.Pkg, n: Int) -> Int:
+  let t = g.pk[pi].t
+  let src = p.srcs[t.file[n]]
+  var i = t.pos[n] + 3
+  if t.b[n] > 0: i = t.end[t.b[n]]
+  elif t.a[n] > 0: i = t.end[t.a[n]]
+  i = next_tok(src, i)
+  while i < src.len and not (src[i..min(i + 5, src.len)] == "range" and (i + 5 >= src.len or not ident_byte(src[i + 5]))):
+    i = next_tok(src, i + 1)
+  return i
+
+fn ident_byte(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' or b >= 128
+
+fn stringsseq(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  var any_use = false
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_IDENT: continue
+    let o = g.pk[pi].use[n]
+    if o < 0: continue
+    if is_func(g, o, "strings", "Split") or is_func(g, o, "strings", "Fields") or is_func(g, o, "bytes", "Split") or is_func(g, o, "bytes", "Fields"):
+      any_use = true
+      break
+  if not any_use: return
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_RANGE: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 24: continue
+    ss_range(&g, &l, p, &md, n)
+
+fn ss_range(var g: tc.Prog, var l: L, p: pkg.Pkg, var md: Md, rng: Int):
+  let pi = md.pi
+  let key = g.pk[pi].t.a[rng]
+  if key > 0 and g.pk[pi].t.k[key] == ast.N_IDENT and nm(g.pk[pi].t, key) != "_": return
+  var call = -1
+  let x = g.pk[pi].t.c[rng]
+  if g.pk[pi].t.k[x] == ast.N_CALL: call = x
+  elif g.pk[pi].t.k[x] == ast.N_IDENT:
+    let v = g.pk[pi].use[x]
+    let par = md.par[rng]
+    if v >= 0 and g.ok[v] == tc.O_VAR and par > 0 and g.pk[pi].t.k[par] == ast.N_BLOCK:
+      let prev = siblings(g.pk[pi].t, par, rng)[0]
+      if prev > 0 and g.pk[pi].t.k[prev] == ast.N_ASSIGN and g.pk[pi].t.f[prev] == scan.T_DEFINE and ast.count(g.pk[pi].t, g.pk[pi].t.a[prev]) == 1 and ast.count(g.pk[pi].t, g.pk[pi].t.b[prev]) == 1:
+        let lh = ast.item(g.pk[pi].t, g.pk[pi].t.a[prev], 0)
+        if g.pk[pi].t.k[lh] == ast.N_IDENT and is_def(g, pi, lh) and g.pk[pi].use[lh] == v:
+          let us = obj_uses(g, &md, v)
+          if us.len == 1 and us[0] == x:
+            let r = ast.item(g.pk[pi].t, g.pk[pi].t.b[prev], 0)
+            if g.pk[pi].t.k[r] == ast.N_CALL: call = r
+  if call < 0: return
+  let t = g.pk[pi].t
+  var eds: [Ed] = []
+  if key > 0:
+    var end = range_pos(g, pi, p, rng)
+    if t.b[rng] > 0: end = t.pos[t.b[rng]]
+    eds.push(ed_del(t.pos[key], end))
+  let sel = t.a[call]
+  if t.k[sel] != ast.N_SELECTOR: return
+  let o = vet.callee(g, pi, call)
+  if o < 0: return
+  if not (is_func(g, o, "strings", "Split") or is_func(g, o, "strings", "Fields") or is_func(g, o, "bytes", "Split") or is_func(g, o, "bytes", "Fields")): return
+  let old = g.oname[o] + ""
+  let seq = old + "Seq"
+  let fi = t.file[rng]
+  let sid = t.b[sel]
+  eds.push(ed(t.pos[sid], t.end[sid], seq))
+  report(&l, fi, t.pos[sel], "stringsseq", "Ranging over " + seq + " is more efficient", fix_json("Replace " + old + " with " + seq, eds))
+
+# within(pass, pkgs...): a standard package the named ones depend on (approximated by the few
+# packages these analyzers name and their small dependencies)
+fn within(path: Str, root: Str) -> Bool:
+  if not std_path(path): return false
+  if path == root: return true
+  let deps = {"slices": ["cmp", "iter", "math/bits", "unsafe", "runtime", "sync/atomic"], "strings": ["bytes", "errors", "io", "iter", "math", "math/bits", "slices", "cmp", "sync", "sync/atomic", "unicode", "unicode/utf8", "unsafe", "runtime"], "maps": ["iter", "unsafe", "runtime"], "fmt": ["errors", "io", "math", "os", "reflect", "slices", "sort", "strconv", "sync", "unicode/utf8", "unsafe", "runtime"]}
+  if root in deps:
+    for d in deps[root]:
+      if d == path: return true
+  return path.startswith("internal/") or path.startswith("runtime/")
+
+# go/token.IsIdentifier
+fn is_identifier(s: Str) -> Bool:
+  if s.len == 0 or is_keyword(s): return false
+  for i in 0..s.len:
+    let c = s[i]
+    if not ident_byte(c): return false
+    if i == 0 and c >= '0' and c <= '9': return false
+  return true
+
+fn is_keyword(s: Str) -> Bool:
+  return s in ["break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var"]
+
+# modernize's freshName: preferred unless it names something visible at def_pos that is used in
+# use_node (then a name free at pos)
+fn fresh_name_used(var g: tc.Prog, fs: Fs, var md: Md, fi: Int, def_pos: Int, use_node: Int, pos: Int, preferred: Str) -> Str:
+  let pi = md.pi
+  let o = lookup(&g, fs, &md, fi, def_pos, preferred)
+  let a = g.pk[pi].t.pos[use_node]
+  let b = g.pk[pi].t.end[use_node]
+  var used = false
+  if o >= 1000000000:
+    for x in kids(md, use_node):
+      if g.pk[pi].t.k[x] == ast.N_SELECTOR and g.pk[pi].skind.get(x, 0) == tc.S_PKG and g.pk[pi].t.k[g.pk[pi].t.a[x]] == ast.N_IDENT and nm(g.pk[pi].t, g.pk[pi].t.a[x]) == preferred: used = true
+  elif o >= 0:
+    for u in obj_uses(g, &md, o):
+      if g.pk[pi].t.file[u] == fi and g.pk[pi].t.pos[u] >= a and g.pk[pi].t.end[u] <= b: used = true
+  elif preferred in universe_names():
+    for x in kids(md, use_node):
+      if g.pk[pi].t.k[x] != ast.N_IDENT or nm(g.pk[pi].t, x) != preferred: continue
+      let u = g.pk[pi].use[x]
+      if u >= 0 and g.opkg[u] < 0: used = true
+  if not used: return preferred + ""
+  return fresh_name(&g, fs, &md, fi, pos, preferred)
+
+# ---- slicesbackward (for i := len(s) - 1; i >= 0; i-- -> range slices.Backward(s), go1.23)
+
+fn slicesbackward(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_FOR: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 23: continue
+    sb_loop(&g, fs, &l, p, &md, n, fi)
+
+fn sb_loop(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md, loop: Int, fi: Int):
+  let pi = md.pi
+  let init = g.pk[pi].t.a[loop]
+  if not simple_assign(g.pk[pi].t, init) or g.pk[pi].t.f[init] != scan.T_DEFINE: return
+  let iid = ast.item(g.pk[pi].t, g.pk[pi].t.a[init], 0)
+  if g.pk[pi].t.k[iid] != ast.N_IDENT: return
+  let iobj = g.pk[pi].use[iid]
+  if iobj < 0: return
+  let bin = ast.item(g.pk[pi].t, g.pk[pi].t.b[init], 0)
+  if g.pk[pi].t.k[bin] != ast.N_BINARY or g.pk[pi].t.f[bin] != scan.T_SUB: return
+  if not is_int_lit(&g, fs, pi, g.pk[pi].t.b[bin], 1): return
+  let lc = g.pk[pi].t.a[bin]
+  if g.pk[pi].t.k[lc] != ast.N_CALL or builtin_of(g, pi, lc) != "len": return
+  let largs = ast.items(g.pk[pi].t, g.pk[pi].t.b[lc])
+  if largs.len != 1: return
+  let sx = largs[0]
+  let st = ty(&g, fs, pi, sx)
+  if not is_slice(&g, fs, st): return
+  let cond = g.pk[pi].t.b[loop]
+  if cond <= 0 or g.pk[pi].t.k[cond] != ast.N_BINARY or g.pk[pi].t.f[cond] != scan.T_GEQ: return
+  if not eq_syntax(g.pk[pi].t, g.pk[pi].t.a[cond], iid): return
+  if not is_int_lit(&g, fs, pi, g.pk[pi].t.b[cond], 0): return
+  let post = g.pk[pi].t.c[loop]
+  if post <= 0 or g.pk[pi].t.k[post] != ast.N_INCDEC or g.pk[pi].t.f[post] != scan.T_DEC: return
+  if not eq_syntax(g.pk[pi].t, g.pk[pi].t.a[post], iid): return
+  let body = g.pk[pi].t.d[loop]
+  let bpos = g.pk[pi].t.pos[body]
+  let bend = g.pk[pi].t.end[body]
+  let uses = obj_uses(g, &md, iobj)
+  for u in uses:
+    if not assigned_or_addr(&g, fs, md, u): continue
+    if g.pk[pi].t.file[u] == fi and g.pk[pi].t.pos[u] >= bpos and g.pk[pi].t.end[u] <= bend: return
+  var first_assign = -1
+  var repl: [Int] = []
+  var nidx = 0
+  var other = 0
+  for u in uses:
+    if not (g.pk[pi].t.file[u] == fi and g.pk[pi].t.pos[u] >= bpos and g.pk[pi].t.end[u] <= bend): continue
+    let par = md.par[u]
+    if par > 0 and g.pk[pi].t.k[par] == ast.N_INDEX and g.pk[pi].t.a[par] != u:
+      if assigned_or_addr(&g, fs, md, par): return
+      if eq_syntax(g.pk[pi].t, g.pk[pi].t.a[par], sx):
+        nidx += 1
+        let pp = md.par[par]
+        if first_assign < 0 and pp > 0 and g.pk[pi].t.k[pp] == ast.N_ASSIGN and in_list(g.pk[pi].t, g.pk[pi].t.b[pp], par):
+          if ast.count(g.pk[pi].t, g.pk[pi].t.a[pp]) == 1 and g.pk[pi].t.f[pp] == scan.T_DEFINE:
+            first_assign = pp
+            continue
+        repl.push(par)
+        continue
+    other += 1
+  let sstr = pformat(g, &md, p, sx)
+  let lpos = g.pk[pi].t.pos[loop]
+  let im = add_import(&g, fs, &md, p, fi, "slices", "slices", "Backward", lpos)
+  var elem = "v"
+  if first_assign > 0: elem = nm(g.pk[pi].t, ast.item(g.pk[pi].t, g.pk[pi].t.a[first_assign], 0))
+  elif is_identifier(sstr) and sstr.len > 1:
+    if sstr.endswith("s") and not is_keyword(sstr[0..sstr.len - 1]): elem = sstr[0..sstr.len - 1]
+    else: elem = sstr[0..1]
+  elem = fresh_name_used(&g, fs, &md, fi, bpos, body, lpos, elem)
+  var eds: [Ed] = []
+  for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  for x in repl: eds.push(ed(g.pk[pi].t.pos[x], g.pk[pi].t.end[x], elem))
+  if first_assign > 0: eds.push(ed_del(g.pk[pi].t.pos[first_assign], g.pk[pi].t.end[first_assign]))
+  var vars = ""
+  let iname = nm(g.pk[pi].t, iid)
+  if other == 0: vars = "_, " + elem
+  elif nidx == 0: vars = iname
+  else: vars = iname + ", " + elem
+  eds.push(ed(g.pk[pi].t.pos[init], g.pk[pi].t.end[post], vars + " := range " + im.prefix + "Backward(" + sstr + ")"))
+  report(&l, fi, g.pk[pi].t.pos[init], "slicesbackward", "backward loop over slice can be modernized using slices.Backward", fix_json("Replace with range slices.Backward(" + sstr + ")", eds))
+
+fn in_list(t: ast.Ast, lst: Int, x: Int) -> Bool:
+  if lst <= 0: return false
+  for y in ast.items(t, lst):
+    if y == x: return true
+  return false
