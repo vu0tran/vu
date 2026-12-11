@@ -12,6 +12,7 @@ import rx
 import scan
 import gofmt
 import goimports
+import impenv
 import fparse
 import metafmt
 import gci
@@ -426,7 +427,7 @@ fn flush_warns(var ws: [Str]):
   ws = []
 
 # The command. names: goimports' package names, asked of the go command when goimports is on.
-fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(Str, Str) -> Bool, gomod_go: Str, names_of: fn([Str]) -> {Str: Str}):
+fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(Str, Str) -> Bool, gomod_go: Str):
   let o = parse_flags(argv, 2)
   if o.help:
     print_help()
@@ -480,8 +481,8 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
     if g:
       write(input)
       return
-    if "goimports" in enabled or "swaggo" in enabled: fc.pnames = names_of(import_paths([input]))
-    let out = metafmt.format(fc, "<standard input>", input, &warns)
+    var env = impenv.new_env(cwd)
+    let out = metafmt.format(fc, "<standard input>", input, &env, fs, os, &warns)
     flush_warns(&warns)
     write(out)
     return
@@ -506,12 +507,7 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
     all_files.push(files)
     all_errs.push(werr)
     if werr.len > 0: break
-  if "goimports" in enabled or "swaggo" in enabled:
-    var srcs: [Str] = []
-    for files in all_files:
-      for path in files: srcs.push(fs.read(path) else "")
-    let paths = import_paths(srcs)
-    if paths.len > 0: fc.pnames = names_of(paths)
+  var env = impenv.new_env(cwd)
   for ri0 in 0..all_files.len:
     let files = all_files[ri0]
     let werr = all_errs[ri0]
@@ -533,7 +529,7 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
         flush_warns(&warns)
         fail_cmd("failed to process files: " + gerr)
       if g: continue
-      let out = metafmt.format(fc, path, input, &warns)
+      let out = metafmt.format(fc, path, input, &env, fs, os, &warns)
       flush_warns(&warns)
       if out == input: continue
       if o.diff or o.colored:
@@ -549,18 +545,3 @@ fn run(fs: Fs, os: Os, cwd: Str, argv: [Str], lstat: fn(Str) -> Int, wfile: fn(S
     for ri in 0..pats.len:
       if counts[ri] == 0: warn("The pattern " + gq(pats[ri]) + " match no issues")
   if exit_code != 0: exit(exit_code)
-
-# the import paths of these files (sorted, once each), for goimports' package names
-fn import_paths(srcs: [Str]) -> [Str]:
-  var seen: {Str: Bool} = {}
-  for src in srcs:
-    var err = ""
-    let t = fparse.parse(src, &err)
-    if err.len > 0: continue
-    for sp in goimports.file_imports(t):
-      let p = goimports.trim_quotes(t.s[t.c[sp]])
-      if p.len > 0 and p != "C": seen[p] = true
-  var out: [Str] = []
-  for p, _ in seen: out.push(p + "")
-  out.sort()
-  return out

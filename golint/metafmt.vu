@@ -11,6 +11,8 @@ import gofumpt
 import gci
 import golines
 import goimports
+import impenv
+from impenv import IEnv
 import swaggo
 
 type FCfg:
@@ -18,7 +20,6 @@ type FCfg:
   simplify: Bool
   rules: [gofmt.Rule]
   local: Str
-  pnames: {Str: Str}    # goimports: each import path's package name
   fumpt: gofumpt.Opts
   gci: gci.Opts
   golines: golines.Opts
@@ -98,7 +99,7 @@ fn fcfg(c: cfg.Cfg, enabled: [Str]) -> FCfg:
   let local = ",".join(doc.strs_of(c.d, doc.get(c.d, fsettings(c, "goimports"), "local-prefixes")))
   var go = gci.Opts([], g.err + "")
   for x in g.sections: go.sections.push(gci.Sec(x.kind + "", x.prefix + ""))
-  return FCfg(names, simplify, rules, local, {}, fumpt_opts(c), go, golines_opts(c))
+  return FCfg(names, simplify, rules, local, fumpt_opts(c), go, golines_opts(c))
 
 # go/parser's "LINE:COL: msg" for fparse's "OFFSET: msg"
 fn parse_err(src: Str, err: Str) -> Str:
@@ -118,7 +119,7 @@ fn parse_err(src: Str, err: Str) -> Str:
 
 # One formatter on src: the result, or err set (as that formatter words it).
 # (printed: a formatter before it succeeded, so src is its output: swaggo's in_place)
-fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var err: Str) -> Str:
+fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var env: IEnv, fs: Fs, os: Os, var err: Str) -> Str:
   var e = ""
   var out = ""
   if name == "gofmt":
@@ -128,7 +129,7 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var err: 
     out = gofumpt.format(src, fc.fumpt, &e)
     if e.len > 0: err = parse_err(src, e)
   elif name == "goimports":
-    out = goimports.process(src, fc.local, fc.pnames, &e)
+    out = goimports.process(src, path, fc.local, &env, fs, os, &e)
     if e.len > 0: err = path + ":" + parse_err(src, e)
   elif name == "swaggo":
     # (imports.LocalPrefix is a global that only goimports' constructor sets)
@@ -138,7 +139,7 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var err: 
     var kept = ""
     var made = swaggo.CLONE
     if printed: made = swaggo.PRINTED
-    out = swaggo.format(src, made, local, fc.pnames, &e, &parsed, &kept)
+    out = swaggo.format(src, path, made, local, &env, fs, os, &e, &parsed, &kept)
     if e.len > 0:
       err = path + ":" + parse_err(parsed, e)
       out = kept
@@ -152,7 +153,7 @@ fn format_one(fc: FCfg, name: Str, path: Str, src: Str, printed: Bool, var err: 
   return out
 
 # MetaFormatter.Format: warnings (golangci-lint's messages) appended to warns
-fn format(fc: FCfg, path: Str, src: Str, var warns: [Str]) -> Str:
+fn format(fc: FCfg, path: Str, src: Str, var env: IEnv, fs: Fs, os: Os, var warns: [Str]) -> Str:
   if fc.names.len == 0:
     var e = ""
     let out = gofmt.format(src, false, [], &e)
@@ -165,7 +166,7 @@ fn format(fc: FCfg, path: Str, src: Str, var warns: [Str]) -> Str:
   for n in fc.names:
     if not implemented(n): continue
     var err = ""
-    let out = format_one(fc, n, path, data, printed, &err)
+    let out = format_one(fc, n, path, data, printed, &env, fs, os, &err)
     if err.len > 0:
       warns.push("(" + n + ") formatting file " + path + ": " + err)
       # (swaggo's failure leaves its edits in the slice when they fitted: in_place)

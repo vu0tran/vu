@@ -9,6 +9,8 @@
 
 import fparse
 import goimports
+import impenv
+from impenv import IEnv
 import printer
 from fparse import FT
 
@@ -40,7 +42,7 @@ fn edit(src: Str, var err: Str, var begins: [Int], var ends: [Int], var reps: [S
 # kept: what the caller's slice (made as `made` says) holds afterwards, as edits.apply writes into it
 # (in_place): the "before" side of the analyzer's diff in `run` (READ, always set), the text the
 # MetaFormatter goes on with when imports.Process fails (CLONE, PRINTED: set on an error).
-fn format(src: Str, made: Int, local: Str, names: {Str: Str}, var err: Str, var parsed: Str, var kept: Str) -> Str:
+fn format(src: Str, filename: Str, made: Int, local: Str, var env: IEnv, fs: Fs, os: Os, var err: Str, var parsed: Str, var kept: Str) -> Str:
   parsed = src + ""
   kept = src + ""
   var begins: [Int] = []
@@ -49,7 +51,7 @@ fn format(src: Str, made: Int, local: Str, names: {Str: Str}, var err: Str, var 
   let edited = edit(src, &err, &begins, &ends, &reps)
   if err.len > 0: return ""
   parsed = edited + ""
-  let out = goimports.process(edited, local, names, &err)
+  let out = goimports.process(edited, filename, local, &env, fs, os, &err)
   if begins.len > 0 and (made == READ or err.len > 0):
     var cap = read_cap(src.len)
     if made == CLONE: cap = clone_cap(src.len)
