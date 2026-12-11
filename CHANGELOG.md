@@ -16970,6 +16970,18 @@ evalOrder on a struct field of function type (go-critic panics there); boolExprS
 typeUnparen on expressions spanning several lines, where go/printer keeps line breaks that vgolint's
 single-line printer doesn't.
 
+## LeakSanitizer at a panic: the kept copies were optimized away (branch vu-lsan-keep2)
+
+The global ring above didn't fix targeted/4652: it failed the same way on the next Linux CI run
+(PR 50). The cause: in a one-file build `VU_G` is `static`, and a static array that is written but
+never read loses every store to dead-store elimination. Compiling 4652's C with clang -O1/-O2/-O3
+and gcc's `__SANITIZE_ADDRESS__` defined: no reference to the ring at all, with 92f5936b's
+thread-local ring as with the global one. So no copy ever existed, and the test passed or failed by
+gcc's register choice. Now each copy is followed by an empty `asm volatile` that takes the slot's
+address and clobbers memory: 7 references at each level. The global ring (a guess, wrong) is gone.
+Checked: run_quick on 153 panic, leak and move tests; try.sh on 4652. Not reproduced on Linux here
+(no Linux machine; LeakSanitizer doesn't run on macOS): CI is the check.
+
 ## vgolint: bodyclose and unparam on a port of go/ssa (branch vgl-bcup)
 
 bodyclose (94 of the 248 surveyed configs enable it) and unparam (77) both read go/ssa, which
