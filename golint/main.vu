@@ -32,6 +32,7 @@ import sc_g4
 import sc_g5
 import sc_g7
 import vet_g6
+import gossa
 import cfg
 import proc
 import printers
@@ -203,6 +204,9 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
       sc_g4.run(&g, fs, pi, p, &issues, gover, &w)
       sc_g5.run(&g, fs, pi, p, &issues, gover, w.nodes)
       sc_g7.run(&g, fs, pi, p, &issues, gover, w.nodes, sc_inits(c))
+  if cfg.is_enabled(c, "bodyclose") or cfg.is_enabled(c, "unparam"):
+    var ss = gossa.build_pkg(&g, fs, pi, gover, g.env.get("VGOLINT_SSA_DUMP", "") != "nonr", p.srcs)
+    if g.env.get("VGOLINT_SSA_DUMP", "") != "": eprint(gossa.dump(&g, fs, ss))
   if any_lints(c):
     # (the same walk when no file is generated: vet and staticcheck give its lists back as they were)
     if have_w and no_gen: lints.run(&g, fs, pi, p, c, &dict, w.nodes, &issues)
@@ -561,7 +565,7 @@ fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own dsrc: Memo
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
-  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
+  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "VGOLINT_SSA_DUMP"]: g.env[ev] = os.env(ev)
   g.msrc = msrc
   g.dsrc = dsrc
   g.dast = dast
@@ -659,7 +663,7 @@ fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: 
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
-  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
+  for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "VGOLINT_SSA_DUMP"]: g.env[ev] = os.env(ev)
   g.mfile = mf.share()
   g.dsrc = dsrc
   g.dast = dast
