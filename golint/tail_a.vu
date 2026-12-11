@@ -10,6 +10,7 @@ import tail_core
 import errorlint
 import exhaustive
 import rx
+import rxsyn
 import vet
 import sc_g1
 import fparse
@@ -17,13 +18,14 @@ from scan import K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["err113", "errorlint", "exhaustive", "funlen", "goconst"]
+  return ["err113", "errorlint", "exhaustive", "forbidigo", "funlen", "goconst"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
   if cfg.is_enabled(c, "err113"): err113(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "errorlint"): errorlint.run(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "exhaustive"): exhaustive.run(&g, fs, &l, p, c, nodes)
+  if cfg.is_enabled(c, "forbidigo"): forbidigo(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "funlen"): funlen(g, &l, p, c)
   if cfg.is_enabled(c, "goconst"): goconst(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
@@ -575,3 +577,235 @@ fn e113_def(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var src: tail_core.Src
   let pos = g.pk[pi].t.pos[n]
   let txt = tail_core.node_text(&src, p.srcs[fi], fi, fparse.CALL, pos, g.pk[pi].t.end[n])
   tail_core.report_fix(&l, fi, pos, "err113", "do not define dynamic errors, use wrapped static errors instead: " + sc_g1.go_quote(txt), "")
+
+# ---- forbidigo (ashanbrown/forbidigo v2.3.1)
+
+type FbPat:
+  src: Str
+  re: rx.Rx
+  pkg: Str
+  pre: rx.Rx
+  msg: Str
+
+type Fb:
+  pats: [FbPat]
+  types: Bool
+  src: tail_core.Src
+  selof: {Int: Int}     # a selector's Sel identifier, while walking under it -> the selector
+
+fn forbidigo(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var x = Fb([], tail_core.sbool(c, "forbidigo", "analyze-types", false), tail_core.new_src(), {})
+  let ex_examples = tail_core.sbool(c, "forbidigo", "exclude-godoc-examples", true)
+  let fl = tail_core.sset(c, "forbidigo", "forbid")
+  if fl >= 0 and c.d.kind[fl] == doc.K_SEQ:
+    for it in c.d.kids[fl]:
+      var pat = ""
+      var pk = ""
+      var msg = ""
+      if c.d.kind[it] == doc.K_MAP:
+        pat = doc.str_of(c.d, doc.get(c.d, it, "pattern"), "")
+        pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+        msg = doc.str_of(c.d, doc.get(c.d, it, "msg"), "")
+      else: pat = doc.str_of(c.d, it, "")
+      x.pats.push(fb_pattern(pat, pk, msg))
+  if x.pats.len == 0: x.pats.push(fb_pattern("^(fmt\\.Print(|f|ln)|print|println)$", "", ""))
+  for fi in 0..p.roots.len:
+    let is_test = p.paths[fi].endswith("_test.go")
+    let root = p.roots[fi]
+    if ex_examples and is_test and fb_whole_example(g, pi, root): continue
+    fb_file(&g, fs, &x, &l, p, fi, root, is_test and ex_examples)
+
+# the error golangci's runner stops with (a forbidigo pattern that doesn't compile), or ""
+fn run_error(c: cfg.Cfg) -> Str:
+  if not cfg.is_enabled(c, "forbidigo"): return ""
+  let fl = tail_core.sset(c, "forbidigo", "forbid")
+  if fl < 0 or c.d.kind[fl] != doc.K_SEQ: return ""
+  for it in c.d.kids[fl]:
+    var pat = ""
+    var pk = ""
+    if c.d.kind[it] == doc.K_MAP:
+      pat = doc.str_of(c.d, doc.get(c.d, it, "pattern"), "")
+      pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+    else: pat = doc.str_of(c.d, it, "")
+    let e = rx.check(pat)
+    if e != "": return "forbidigo: failed to create linter \"forbidigo\": unable to compile source code pattern `" + pat + "`: " + e
+    if pk != "":
+      let e2 = rx.check(pk)
+      if e2 != "": return "forbidigo: failed to create linter \"forbidigo\": unable to compile package pattern `" + pk + "`: " + e2
+  return ""
+
+fn fb_whole_example(g: tc.Prog, pi: Int, root: Int) -> Bool:
+  let t = g.pk[pi].t
+  let decls = ast.items(t, t.c[root])
+  if decls.len <= 1: return false
+  var nex = 0
+  for d in decls:
+    if t.k[d] != ast.N_FUNCDECL or t.a[d] >= 0: continue
+    let fname = tail_core.nm(t, t.b[d])
+    if fname.startswith("Test") or fname.startswith("Benchmark"): return false
+    if fname.startswith("Example"): nex += 1
+  return nex == 1
+
+fn fb_pattern(pat: Str, pk: Str, msg0: Str) -> FbPat:
+  var msg = msg0
+  if pat.find("#") >= 0:
+    let m = rxsyn.comment(pat)
+    if m != "": msg = m
+  var pre = rx.Rx(false, nil)
+  if pk != "": pre = rx.compile(pk)
+  return FbPat(pat, rx.compile(pat), pk, pre, msg)
+
+fn fb_file(var g: tc.Prog, fs: Fs, var x: Fb, var l: L, p: pkg.Pkg, fi: Int, root: Int, skip_examples: Bool):
+  let pi = l.pi
+  var stack = [root]
+  while stack.len > 0:
+    let n = stack.pop()
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_FUNCDECL:
+      if skip_examples and g.pk[pi].t.a[n] < 0 and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n]).startswith("Example"): continue
+      fb_push(g, pi, g.pk[pi].t.d[n], &stack)
+      fb_push(g, pi, g.pk[pi].t.c[n], &stack)
+      continue
+    if k == ast.N_VALUESPEC:
+      fb_push(g, pi, g.pk[pi].t.c[n], &stack)
+      fb_push(g, pi, g.pk[pi].t.b[n], &stack)
+      continue
+    if k == ast.N_IMPORT: continue
+    if k == ast.N_TYPESPEC:
+      fb_push(g, pi, g.pk[pi].t.c[n], &stack)
+      fb_push(g, pi, g.pk[pi].t.b[n], &stack)
+      continue
+    if k == ast.N_FIELD:
+      fb_push(g, pi, g.pk[pi].t.b[n], &stack)
+      continue
+    if k == ast.N_SELECTOR or k == ast.N_IDENT:
+      fb_check(&g, fs, &x, &l, p, fi, n)
+      if k == ast.N_SELECTOR:
+        let xx = g.pk[pi].t.a[n]
+        if g.pk[pi].t.k[xx] != ast.N_IDENT:
+          x.selof[g.pk[pi].t.b[n]] = n
+          stack.push(g.pk[pi].t.b[n])
+          stack.push(xx)
+      continue
+    vet.push_kids(g.pk[pi].t, n, &stack)
+
+fn fb_push(g: tc.Prog, pi: Int, c: Int, var stack: [Int]):
+  if c <= 0: return
+  if g.pk[pi].t.k[c] == ast.N_LIST:
+    var items = ast.items(g.pk[pi].t, c)
+    var i = items.len - 1
+    while i >= 0:
+      stack.push(items[i])
+      i -= 1
+  else: stack.push(c)
+
+fn fb_check(var g: tc.Prog, fs: Fs, var x: Fb, var l: L, p: pkg.Pkg, fi: Int, n: Int):
+  let pi = l.pi
+  var text = ""
+  if g.pk[pi].t.k[n] == ast.N_IDENT: text = tail_core.nm(g.pk[pi].t, n)
+  else:
+    let s = p.srcs[fi][g.pk[pi].t.pos[n]..g.pk[pi].t.end[n]]
+    var simple = true
+    for i in 0..s.len:
+      let ch = s[i]
+      if not ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '.' or ch >= 128):
+        simple = false
+        break
+    if simple: text = s
+    else: text = tail_core.node_text(&x.src, p.srcs[fi], fi, fparse.SELECTOR, g.pk[pi].t.pos[n], g.pk[pi].t.end[n])
+  var texts = [text + ""]
+  var pkg_text = ""
+  if x.types: fb_expand(&g, fs, &x, pi, n, text, &texts, &pkg_text)
+  for pt in x.pats:
+    var hit = false
+    for s in texts:
+      if rx.matches(pt.re, s):
+        hit = true
+        break
+    if not hit: continue
+    if pt.pkg != "" and not rx.matches(pt.pre, pkg_text): continue
+    var expl = " by pattern `" + pt.src + "`"
+    if pt.msg != "": expl = " because " + sc_g1.go_quote(pt.msg)
+    tail_core.report_fix(&l, fi, g.pk[pi].t.pos[n], "forbidigo", "use of `" + text + "` forbidden" + expl, "")
+
+# expandMatchText with type information
+fn fb_expand(var g: tc.Prog, fs: Fs, var x: Fb, pi: Int, n: Int, text: Str, var texts: [Str], var pkg_text: Str):
+  let fi = g.pk[pi].t.file[n]
+  if g.pk[pi].t.k[n] == ast.N_IDENT:
+    var o = -1
+    if n in x.selof:
+      let sx = x.selof[n]
+      tc.expr(&g, fs, pi, fi, sx, 0)
+      o = g.pk[pi].sobj.get(sx, -1)
+    else:
+      tc.expr(&g, fs, pi, fi, n, 0)
+      o = g.pk[pi].use[n]
+      # (definitions aren't uses; an embedded field's identifier uses its type's name)
+      if o >= 0 and g.onode[o] == n:
+        o = g.pk[pi].etn.get(n, -1)
+    if o < 0: return
+    let op = g.opkg[o]
+    if op < 0 or g.ok[o] == tc.O_PKGNAME: return
+    pkg_text = g.pk[op].path + ""
+    if not fb_is_method(g, o):
+      texts.truncate(0)
+      texts.push(g.pk[op].name + "." + text)
+      texts.push(text + "")
+    return
+  # a selector
+  let sx = g.pk[pi].t.a[n]
+  let field = tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[n])
+  tc.expr(&g, fs, pi, fi, n, 0)
+  var xo = -1
+  if g.pk[pi].t.k[sx] == ast.N_IDENT: xo = g.pk[pi].use[sx]
+  let is_pkg = xo >= 0 and g.ok[xo] == tc.O_PKGNAME
+  if not is_pkg:
+    let xt = tc.expr(&g, fs, pi, fi, sx, 0)
+    var tn = ""
+    var tp = ""
+    if fb_type_name(g, xt, &tn, &tp):
+      texts.truncate(0)
+      texts.push(tn + "." + field)
+      pkg_text = tp
+    else: texts.truncate(0)
+  if xo >= 0:
+    if is_pkg:
+      let q = g.oaux[xo]
+      if q >= 0:
+        pkg_text = g.pk[q].path + ""
+        texts.truncate(0)
+        texts.push(g.pk[q].name + "." + field)
+    elif g.ok[xo] == tc.O_VAR:
+      let vt = tc.obj_type(&g, fs, xo)
+      var tn = ""
+      var tp = ""
+      texts.truncate(0)
+      if fb_type_name(g, vt, &tn, &tp):
+        texts.push(tn + "." + field)
+        pkg_text = tp
+
+fn fb_is_method(g: tc.Prog, o: Int) -> Bool:
+  if g.ok[o] != tc.O_FUNC: return false
+  let d = g.odecl[o]
+  let pi = g.opkg[o]
+  if d < 0 or pi < 0: return false
+  let dk = g.pk[pi].t.k[d]
+  if dk == ast.N_FIELD: return true
+  return dk == ast.N_FUNCDECL and g.pk[pi].t.a[d] >= 0
+
+# typeNameWithPackage
+fn fb_type_name(g: tc.Prog, t0: Int, var name: Str, var path: Str) -> Bool:
+  var t = t0
+  if t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  let op = g.opkg[o]
+  if op < 0:
+    name = g.oname[o] + ""
+    path = ""
+    return true
+  name = g.pk[op].name + "." + g.oname[o]
+  path = g.pk[op].path + ""
+  return true
+

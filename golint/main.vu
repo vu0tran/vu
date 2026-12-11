@@ -27,6 +27,7 @@ import resolve
 import vet
 import sc
 import sc_g1
+import tail_a
 import sc_g2
 import sc_g3
 import sc_g4
@@ -1681,6 +1682,11 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       eprint("level=error msg=\"Running error: can't run linter goanalysis_metalinter\\n" + gc.run_err + "\"")
       exit(3)
     gskip = gocritic.skipped(c)
+  let terr = tail_a.run_error(c)
+  if terr != "":
+    eprint("level=warning msg=" + sc_g1.go_quote("[runner] Can't run linter goanalysis_metalinter: " + terr))
+    eprint("level=error msg=" + sc_g1.go_quote("Running error: can't run linter goanalysis_metalinter\n" + terr))
+    exit(3)
   if strict and skipped.len + vskip.len + rskip.len + gskip.len > 0:
     var all: [Str] = []
     for n in skipped: all.push(n + "")
