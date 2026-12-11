@@ -48,6 +48,7 @@ import gci
 import golines
 import fmtcmd
 import metafmt
+import gc_rx
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -1598,6 +1599,14 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       eprint(err)
       exit(2)
     write(out)
+    return
+  if cmd == "rx-check":
+    gc_rx.check_main(fs, argv[2])
+    return
+  if cmd == "rx-debug":
+    # (hidden: vgolint rx-debug FILE prints quasilyte/regex/syntax's tree of each hex-encoded
+    # pattern line of FILE)
+    gc_rx.debug_main(fs, argv[2])
     return
   if cmd == "imp-debug":
     # (hidden: vgolint imp-debug [-l LOCAL-PREFIXES] [-d] FILE prints the file as goimports formats

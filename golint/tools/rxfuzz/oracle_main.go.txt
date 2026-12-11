@@ -1,0 +1,60 @@
+package main
+
+import (
+	"bufio"
+	"encoding/hex"
+	"fmt"
+	"go/ast"
+	"os"
+	"strings"
+
+	"github.com/quasilyte/regex/syntax"
+)
+
+type Ctx struct{ ws []string }
+
+func (c *Ctx) Warn(_ ast.Node, format string, args ...interface{}) {
+	c.ws = append(c.ws, fmt.Sprintf(format, args...))
+}
+
+func main() {
+	ctx := &Ctx{}
+	b := &badRegexpChecker{ctx: ctx, parser: syntax.NewParser(&syntax.ParserOptions{})}
+	s := &regexpSimplifyChecker{ctx: ctx, parser: syntax.NewParser(&syntax.ParserOptions{NoLiterals: true}), out: &strings.Builder{}}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1<<20), 1<<24)
+	for sc.Scan() {
+		bs, _ := hex.DecodeString(sc.Text())
+		pat := string(bs)
+		out := ""
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					out = "PANIC"
+				}
+			}()
+			ctx.ws = nil
+			b.checkPattern(pat)
+			for _, w := range ctx.ws {
+				out += w + " ;; "
+			}
+			out += "|| "
+			ctx.ws = nil
+			// VisitExpr's body
+			if len(pat) <= 60 {
+				simplified := pat
+				for pass := 0; pass < 2; pass++ {
+					candidate := s.simplify(pass, simplified)
+					if candidate == "" {
+						break
+					}
+					simplified = candidate
+				}
+				if simplified != "" && simplified != pat {
+					out += simplified
+				}
+			}
+		}()
+		fmt.Println(hex.EncodeToString([]byte(out)))
+	}
+}

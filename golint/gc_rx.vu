@@ -1,0 +1,1455 @@
+# quasilyte/regex/syntax (v0.0.0-20210819130434-b3f0c404a727, the version go-critic v0.15.0 pins):
+# its lexer and Pratt parser, and gocritic's badRegexp and regexpSimplify on its trees. The
+# tree is flat: node i has op[i], form[i], its span b[i]..e[i] in the pattern (Expr.Pos) and its
+# arguments args[i]. A node's Value is the pattern between its span (setValues). Go's ParseError
+# panics are `err` here: once set, every function returns at once and the result is thrown away.
+
+import ast
+import tc
+from gc_core import C, warn, items, cval
+
+# ---- operations (syntax.Operation, same numbers)
+const OP_NONE = 0
+const OP_CONCAT = 1
+const OP_DOT = 2
+const OP_ALT = 3
+const OP_STAR = 4
+const OP_PLUS = 5
+const OP_QUESTION = 6
+const OP_NONGREEDY = 7
+const OP_POSSESSIVE = 8
+const OP_CARET = 9
+const OP_DOLLAR = 10
+const OP_LITERAL = 11
+const OP_CHAR = 12
+const OP_STRING = 13
+const OP_QUOTE = 14
+const OP_ESCAPE_CHAR = 15
+const OP_ESCAPE_META = 16
+const OP_ESCAPE_OCTAL = 17
+const OP_ESCAPE_HEX = 18
+const OP_ESCAPE_UNI = 19
+const OP_CHAR_CLASS = 20
+const OP_NEG_CHAR_CLASS = 21
+const OP_CHAR_RANGE = 22
+const OP_POSIX_CLASS = 23
+const OP_REPEAT = 24
+const OP_CAPTURE = 25
+const OP_NAMED_CAPTURE = 26
+const OP_GROUP = 27
+const OP_GROUP_WITH_FLAGS = 28
+const OP_ATOMIC_GROUP = 29
+const OP_POS_LOOKAHEAD = 30
+const OP_NEG_LOOKAHEAD = 31
+const OP_POS_LOOKBEHIND = 32
+const OP_NEG_LOOKBEHIND = 33
+const OP_FLAG_ONLY_GROUP = 34
+const OP_COMMENT = 35
+
+const FORM_DEFAULT = 0
+const FORM_ESCAPE_HEX_FULL = 1
+const FORM_ESCAPE_UNI_FULL = 2
+const FORM_NAMED_CAPTURE_ANGLE = 3
+const FORM_NAMED_CAPTURE_QUOTE = 4
+const FORM_QUOTE_UNCLOSED = 5
+
+# ---- tokens (tokenKind, same numbers)
+const TK_NONE = 0
+const TK_CHAR = 1
+const TK_GROUP_FLAGS = 2
+const TK_POSIX_CLASS = 3
+const TK_CONCAT = 4
+const TK_REPEAT = 5
+const TK_ESCAPE_CHAR = 6
+const TK_ESCAPE_META = 7
+const TK_ESCAPE_OCTAL = 8
+const TK_ESCAPE_UNI = 9
+const TK_ESCAPE_UNI_FULL = 10
+const TK_ESCAPE_HEX = 11
+const TK_ESCAPE_HEX_FULL = 12
+const TK_COMMENT = 13
+const TK_Q = 14
+const TK_MINUS = 15
+const TK_LBRACKET = 16
+const TK_LBRACKET_CARET = 17
+const TK_RBRACKET = 18
+const TK_DOLLAR = 19
+const TK_CARET = 20
+const TK_QUESTION = 21
+const TK_DOT = 22
+const TK_PLUS = 23
+const TK_STAR = 24
+const TK_PIPE = 25
+const TK_LPAREN = 26
+const TK_LPAREN_NAME = 27
+const TK_LPAREN_NAME_ANGLE = 28
+const TK_LPAREN_NAME_QUOTE = 29
+const TK_LPAREN_FLAGS = 30
+const TK_LPAREN_ATOMIC = 31
+const TK_LPAREN_POS_LOOKAHEAD = 32
+const TK_LPAREN_POS_LOOKBEHIND = 33
+const TK_LPAREN_NEG_LOOKAHEAD = 34
+const TK_LPAREN_NEG_LOOKBEHIND = 35
+const TK_RPAREN = 36
+
+type Re:
+  s: Str
+  # tokens
+  tk: [Int]
+  tb: [Int]
+  te: [Int]
+  pos: Int
+  # nodes
+  op: [Int]
+  form: [Int]
+  b: [Int]
+  e: [Int]
+  args: [[Int]]
+  root: Int
+  cc: [Int]        # Parser.charClass
+  err: Bool
+  no_literals: Bool
+
+# positions are uint16 in the original
+fn u16(x: Int) -> Int:
+  return x & 0xFFFF
+
+fn byte_at(r: Re, i: Int) -> Int:
+  if i >= 0 and i < r.s.len: return int(r.s[i])
+  return 0
+
+fn is_digit(c: Int) -> Bool:
+  return c >= 48 and c <= 57
+
+fn is_octal(c: Int) -> Bool:
+  return c >= 48 and c <= 55
+
+fn is_hex(c: Int) -> Bool:
+  return (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+
+# utf8.DecodeRuneInString's size at byte i (1 for invalid UTF-8)
+fn rune_size(s: Str, i: Int) -> Int:
+  let b0 = int(s[i])
+  if b0 < 128: return 1
+  var need = 0
+  var lo = 128
+  var hi = 191
+  if b0 >= 194 and b0 <= 223: need = 1
+  elif b0 >= 224 and b0 <= 239:
+    need = 2
+    if b0 == 224: lo = 160
+    if b0 == 237: hi = 159
+  elif b0 >= 240 and b0 <= 244:
+    need = 3
+    if b0 == 240: lo = 144
+    if b0 == 244: hi = 143
+  else: return 1
+  if i + need >= s.len: return 1
+  for k in 1..need + 1:
+    let b = int(s[i + k])
+    var l2 = 128
+    var h2 = 191
+    if k == 1:
+      l2 = lo
+      h2 = hi
+    if b < l2 or b > h2: return 1
+  return need + 1
+
+# utf8.DecodeRuneInString's rune (0xFFFD for invalid or empty)
+fn rune_of(s: Str, i: Int) -> Int:
+  if i >= s.len: return 0xFFFD
+  let b0 = int(s[i])
+  if b0 < 128: return b0
+  let n = rune_size(s, i)
+  if n == 1: return 0xFFFD
+  var r = 0
+  if n == 2: r = b0 & 31
+  elif n == 3: r = b0 & 15
+  else: r = b0 & 7
+  for k in 1..n: r = r * 64 + (int(s[i + k]) & 63)
+  return r
+
+# strings.Index(s[from:], sub), or -1
+fn index_from(s: Str, from: Int, sub: Str) -> Int:
+  if from > s.len: return -1
+  let j = s[from..s.len].find(sub)
+  return j
+
+# ---- the lexer
+
+fn push_tok(var r: Re, kind: Int, size: Int):
+  r.tk.push(kind)
+  r.tb.push(u16(r.pos))
+  r.te.push(u16(r.pos + size))
+  r.pos += size
+
+fn throw(var r: Re):
+  r.err = true
+
+fn concat_x(k: Int) -> Bool:
+  return k == TK_PIPE or k == TK_LPAREN or k == TK_LPAREN_FLAGS or k == TK_LPAREN_NAME or k == TK_LPAREN_NAME_ANGLE or k == TK_LPAREN_NAME_QUOTE or k == TK_LPAREN_ATOMIC or k == TK_LBRACKET or k == TK_LBRACKET_CARET or k == TK_LPAREN_POS_LOOKAHEAD or k == TK_LPAREN_POS_LOOKBEHIND or k == TK_LPAREN_NEG_LOOKAHEAD or k == TK_LPAREN_NEG_LOOKBEHIND
+
+fn concat_y(k: Int) -> Bool:
+  return k == TK_PIPE or k == TK_RPAREN or k == TK_RBRACKET or k == TK_PLUS or k == TK_STAR or k == TK_QUESTION or k == TK_REPEAT
+
+fn maybe_insert_concat(var r: Re):
+  let n = r.tk.len
+  if n < 2: return
+  if concat_x(r.tk[n - 2]): return
+  if concat_y(r.tk[n - 1]): return
+  let k = r.tk[n - 1]
+  let b = r.tb[n - 1]
+  let e = r.te[n - 1]
+  r.tk[n - 1] = TK_CONCAT
+  r.tk.push(k)
+  r.tb.push(b)
+  r.te.push(e)
+
+fn is_re_meta(c: Int) -> Bool:
+  return c == 92 or c == 124 or c == 42 or c == 43 or c == 63 or c == 46 or c == 91 or c == 93 or c == 94 or c == 36 or c == 40 or c == 41
+
+fn scan_escape(var r: Re, in_class: Bool):
+  let s = r.s
+  let p = r.pos
+  if p + 1 >= s.len:
+    throw(&r)
+    return
+  let c1 = int(s[p + 1])
+  if c1 == 112 or c1 == 80:   # p P
+    if p + 2 >= s.len:
+      throw(&r)
+      return
+    if int(s[p + 2]) == 123:
+      let j = index_from(s, p + 2, "}}")
+      if j < 0:
+        throw(&r)
+        return
+      push_tok(&r, TK_ESCAPE_UNI_FULL, 3 + j)
+    else: push_tok(&r, TK_ESCAPE_UNI, 3)
+  elif c1 == 120:   # x
+    if p + 2 >= s.len:
+      throw(&r)
+      return
+    if int(s[p + 2]) == 123:
+      let j = index_from(s, p + 2, "}}")
+      if j < 0:
+        throw(&r)
+        return
+      push_tok(&r, TK_ESCAPE_HEX_FULL, 3 + j)
+    elif is_hex(byte_at(r, p + 3)): push_tok(&r, TK_ESCAPE_HEX, 4)
+    else: push_tok(&r, TK_ESCAPE_HEX, 3)
+  elif is_octal(c1):
+    var digits = 1
+    if is_octal(byte_at(r, p + 2)):
+      if is_octal(byte_at(r, p + 3)): digits = 3
+      else: digits = 2
+    push_tok(&r, TK_ESCAPE_OCTAL, 1 + digits)
+  elif c1 == 81:   # Q
+    var size = s.len - p
+    let j = index_from(s, p + 2, "\\E")
+    if j >= 0: size = j + 4
+    push_tok(&r, TK_Q, size)
+  else:
+    if c1 >= 128:
+      push_tok(&r, TK_ESCAPE_CHAR, 1 + rune_size(s, p + 1))
+      return
+    var kind = TK_ESCAPE_CHAR
+    if in_class:
+      if c1 == 45 or c1 == 93: kind = TK_ESCAPE_META
+    elif is_re_meta(c1): kind = TK_ESCAPE_META
+    push_tok(&r, kind, 2)
+
+fn scan_char_class(var r: Re):
+  maybe_insert_concat(&r)
+  if byte_at(r, r.pos) == 93: push_tok(&r, TK_CHAR, 1)
+  while r.pos < r.s.len:
+    let ch = int(r.s[r.pos])
+    if ch >= 128:
+      push_tok(&r, TK_CHAR, rune_size(r.s, r.pos))
+      continue
+    if ch == 92:
+      scan_escape(&r, true)
+      if r.err: return
+    elif ch == 91:
+      var posix = false
+      if byte_at(r, r.pos + 1) == 58:
+        let j = index_from(r.s, r.pos + 2, ":]")
+        if j >= 0:
+          posix = true
+          push_tok(&r, TK_POSIX_CLASS, j + 4)
+      if not posix: push_tok(&r, TK_CHAR, 1)
+    elif ch == 45: push_tok(&r, TK_MINUS, 1)
+    elif ch == 93:
+      push_tok(&r, TK_RBRACKET, 1)
+      return
+    else: push_tok(&r, TK_CHAR, 1)
+
+fn try_scan_group_name(var r: Re, p: Int) -> Bool:
+  var tok = TK_LPAREN_NAME
+  var end_ch = ">"
+  var offset = 1
+  let c = byte_at(r, p)
+  if c == 39:
+    end_ch = "'"
+    tok = TK_LPAREN_NAME_QUOTE
+  elif c == 60: tok = TK_LPAREN_NAME_ANGLE
+  elif c == 80: offset = 2
+  else: return false
+  if p + offset >= r.s.len: return false
+  let end = index_from(r.s, p + offset, end_ch)
+  if end < 0: return false
+  push_tok(&r, tok, 2 + offset + end + 1)
+  return true
+
+fn try_scan_group_flags(var r: Re, p: Int) -> Bool:
+  let colon = index_from(r.s, p, ":")
+  let paren = index_from(r.s, p, ")")
+  if paren < 0: return false
+  var end = paren
+  if colon >= 0 and colon < paren: end = colon + 1
+  push_tok(&r, TK_LPAREN_FLAGS, 2 + end)
+  return true
+
+fn try_scan_comment(var r: Re, p: Int) -> Bool:
+  if byte_at(r, p) != 35: return false
+  let paren = index_from(r.s, p, ")")
+  if paren < 0: return false
+  push_tok(&r, TK_COMMENT, 2 + paren + 1)
+  return true
+
+fn repeat_width(r: Re, p: Int) -> Int:
+  var j = p
+  while is_digit(byte_at(r, j)): j += 1
+  if j == p: return -1
+  if byte_at(r, j) == 125: return j + 1 - p
+  if byte_at(r, j) != 44: return -1
+  j += 1
+  while is_digit(byte_at(r, j)): j += 1
+  if byte_at(r, j) == 125: return j + 1 - p
+  return -1
+
+fn scan(var r: Re):
+  while r.pos < r.s.len:
+    let ch = int(r.s[r.pos])
+    if ch >= 128:
+      push_tok(&r, TK_CHAR, rune_size(r.s, r.pos))
+      maybe_insert_concat(&r)
+      continue
+    if ch == 92: scan_escape(&r, false)
+    elif ch == 46: push_tok(&r, TK_DOT, 1)
+    elif ch == 43: push_tok(&r, TK_PLUS, 1)
+    elif ch == 42: push_tok(&r, TK_STAR, 1)
+    elif ch == 94: push_tok(&r, TK_CARET, 1)
+    elif ch == 36: push_tok(&r, TK_DOLLAR, 1)
+    elif ch == 63: push_tok(&r, TK_QUESTION, 1)
+    elif ch == 41: push_tok(&r, TK_RPAREN, 1)
+    elif ch == 124: push_tok(&r, TK_PIPE, 1)
+    elif ch == 91:
+      if byte_at(r, r.pos + 1) == 94: push_tok(&r, TK_LBRACKET_CARET, 2)
+      else: push_tok(&r, TK_LBRACKET, 1)
+      scan_char_class(&r)
+    elif ch == 40:
+      if byte_at(r, r.pos + 1) == 63:
+        let c2 = byte_at(r, r.pos + 2)
+        let c3 = byte_at(r, r.pos + 3)
+        if c2 == 62: push_tok(&r, TK_LPAREN_ATOMIC, 3)
+        elif c2 == 61: push_tok(&r, TK_LPAREN_POS_LOOKAHEAD, 3)
+        elif c2 == 33: push_tok(&r, TK_LPAREN_NEG_LOOKAHEAD, 3)
+        elif c2 == 60 and c3 == 61: push_tok(&r, TK_LPAREN_POS_LOOKBEHIND, 4)
+        elif c2 == 60 and c3 == 33: push_tok(&r, TK_LPAREN_NEG_LOOKBEHIND, 4)
+        else:
+          let p2 = r.pos + 2
+          if not try_scan_comment(&r, p2) and not try_scan_group_name(&r, p2) and not try_scan_group_flags(&r, p2): throw(&r)
+      else: push_tok(&r, TK_LPAREN, 1)
+    elif ch == 123:
+      let j = repeat_width(r, r.pos + 1)
+      if j >= 0: push_tok(&r, TK_REPEAT, 1 + j)
+      else: push_tok(&r, TK_CHAR, 1)
+    else: push_tok(&r, TK_CHAR, 1)
+    if r.err: return
+    maybe_insert_concat(&r)
+
+# ---- the parser
+
+fn new_expr(var r: Re, op: Int, b: Int, e: Int, args: [Int]) -> Int:
+  r.op.push(op)
+  r.form.push(FORM_DEFAULT)
+  r.b.push(u16(b))
+  r.e.push(u16(e))
+  var a: [Int] = []
+  for x in args: a.push(x)
+  r.args.push(a)
+  return r.op.len - 1
+
+fn new_form(var r: Re, op: Int, form: Int, b: Int, e: Int, args: [Int]) -> Int:
+  let n = new_expr(&r, op, b, e, args)
+  r.form[n] = form
+  return n
+
+fn next_tok(var r: Re) -> Int:
+  if r.pos < r.tk.len:
+    r.pos += 1
+    return r.pos - 1
+  return -1
+
+fn peek_kind(r: Re) -> Int:
+  if r.pos < r.tk.len: return r.tk[r.pos]
+  return TK_NONE
+
+fn tk_kind(r: Re, t: Int) -> Int:
+  return r.tk[t] if t >= 0 else TK_NONE
+
+fn tk_b(r: Re, t: Int) -> Int:
+  return r.tb[t] if t >= 0 else 0
+
+fn tk_e(r: Re, t: Int) -> Int:
+  return r.te[t] if t >= 0 else 0
+
+# a node's Value (the pattern between its span)
+fn val(r: Re, n: Int) -> Str:
+  let b = r.b[n]
+  let e = r.e[n]
+  if b > e or e > r.s.len: return ""
+  return r.s[b..e]
+
+fn prec_of(k: Int) -> Int:
+  if k == TK_PIPE: return 1
+  if k == TK_CONCAT or k == TK_MINUS: return 2
+  if k == TK_PLUS or k == TK_STAR or k == TK_QUESTION or k == TK_REPEAT: return 3
+  return 0
+
+fn elementary_op(k: Int) -> Int:
+  if k == TK_DOLLAR: return OP_DOLLAR
+  if k == TK_CARET: return OP_CARET
+  if k == TK_DOT: return OP_DOT
+  if k == TK_CHAR or k == TK_MINUS: return OP_CHAR
+  if k == TK_POSIX_CLASS: return OP_POSIX_CLASS
+  if k == TK_COMMENT: return OP_COMMENT
+  return 0
+
+fn parse_escape(var r: Re, op: Int, plen: Int, t: Int) -> Int:
+  let lit = new_expr(&r, OP_STRING, tk_b(r, t) + plen, tk_e(r, t), [])
+  return new_expr(&r, op, tk_b(r, t), tk_e(r, t), [lit])
+
+fn expect_rparen(var r: Re) -> Int:
+  let t = next_tok(&r)
+  if tk_kind(r, t) != TK_RPAREN: throw(&r)
+  return tk_e(r, t)
+
+fn parse_group_item(var r: Re, t: Int) -> Int:
+  if peek_kind(r) == TK_RPAREN: return new_expr(&r, OP_CONCAT, tk_b(r, t), tk_e(r, t), [])
+  return parse_expr(&r, 0)
+
+fn parse_group(var r: Re, op: Int, t: Int) -> Int:
+  let x = parse_group_item(&r, t)
+  if r.err: return 0
+  let n = new_expr(&r, op, tk_b(r, t), tk_e(r, t), [x])
+  r.e[n] = u16(expect_rparen(&r))
+  return n
+
+fn parse_named_capture(var r: Re, form: Int, t: Int) -> Int:
+  let plen = 4 if form == FORM_DEFAULT else 3
+  let name = new_expr(&r, OP_STRING, tk_b(r, t) + plen, tk_e(r, t) - 1, [])
+  let x = parse_group_item(&r, t)
+  if r.err: return 0
+  let n = new_form(&r, OP_NAMED_CAPTURE, form, tk_b(r, t), tk_e(r, t), [x, name])
+  r.e[n] = u16(expect_rparen(&r))
+  return n
+
+fn parse_group_with_flags(var r: Re, t: Int) -> Int:
+  let tb = tk_b(r, t)
+  let te = tk_e(r, t)
+  let v = r.s[tb + 1..te]
+  var n = 0
+  if not v.endswith(":"):
+    let flags = new_expr(&r, OP_STRING, tb + 2, te, [])
+    n = new_expr(&r, OP_FLAG_ONLY_GROUP, tb, te, [flags])
+  elif v == "?:":
+    let x = parse_group_item(&r, t)
+    if r.err: return 0
+    n = new_expr(&r, OP_GROUP, tb, te, [x])
+  else:
+    let flags = new_expr(&r, OP_STRING, tb + 2, te - 1, [])
+    let x = parse_group_item(&r, t)
+    if r.err: return 0
+    n = new_expr(&r, OP_GROUP_WITH_FLAGS, tb, te, [x, flags])
+  r.e[n] = u16(expect_rparen(&r))
+  return n
+
+fn parse_char_class(var r: Re, op: Int, t: Int) -> Int:
+  var end_e = 0
+  r.cc = []
+  while true:
+    # (append(p.charClass, *p.parseExpr(0)): gc reads p.charClass after the call, so what
+    # parseMinus appends to it stays)
+    let x = parse_expr(&r, 0)
+    if r.err: return 0
+    r.cc.push(x)
+    let nk = peek_kind(r)
+    if nk == TK_RBRACKET:
+      end_e = r.te[r.pos]
+      r.pos += 1
+      break
+    if nk == TK_NONE:
+      throw(&r)
+      return 0
+  let n = new_expr(&r, op, tk_b(r, t), end_e, [])
+  for ci in 0..r.cc.len:
+    let x = r.cc[ci]
+    r.args[n].push(x)
+  return n
+
+fn valid_range_operand(r: Re, n: Int) -> Bool:
+  let o = r.op[n]
+  if o == OP_ESCAPE_HEX or o == OP_ESCAPE_OCTAL or o == OP_ESCAPE_META or o == OP_CHAR: return true
+  if o == OP_ESCAPE_CHAR:
+    return val(r, n) in ["\\\\", "\\|", "\\*", "\\+", "\\?", "\\.", "\\[", "\\^", "\\$", "\\(", "\\)"]
+  return false
+
+fn prefix(var r: Re, t: Int) -> Int:
+  let k = tk_kind(r, t)
+  let tb = tk_b(r, t)
+  let te = tk_e(r, t)
+  let eo = elementary_op(k)
+  if eo != 0: return new_expr(&r, eo, tb, te, [])
+  if k == TK_Q:
+    var form = FORM_QUOTE_UNCLOSED
+    var le = te
+    if r.s[tb..te].endswith("\\E"):
+      le = te - 2
+      form = FORM_DEFAULT
+    let lit = new_expr(&r, OP_STRING, tb + 2, le, [])
+    return new_form(&r, OP_QUOTE, form, tb, te, [lit])
+  if k == TK_ESCAPE_HEX_FULL:
+    let lit = new_expr(&r, OP_STRING, tb + 3, te - 1, [])
+    return new_form(&r, OP_ESCAPE_HEX, FORM_ESCAPE_HEX_FULL, tb, te, [lit])
+  if k == TK_ESCAPE_UNI_FULL:
+    let lit = new_expr(&r, OP_STRING, tb + 3, te - 1, [])
+    return new_form(&r, OP_ESCAPE_UNI, FORM_ESCAPE_UNI_FULL, tb, te, [lit])
+  if k == TK_ESCAPE_HEX: return parse_escape(&r, OP_ESCAPE_HEX, 2, t)
+  if k == TK_ESCAPE_OCTAL: return parse_escape(&r, OP_ESCAPE_OCTAL, 1, t)
+  if k == TK_ESCAPE_CHAR: return parse_escape(&r, OP_ESCAPE_CHAR, 1, t)
+  if k == TK_ESCAPE_META: return parse_escape(&r, OP_ESCAPE_META, 1, t)
+  if k == TK_ESCAPE_UNI: return parse_escape(&r, OP_ESCAPE_UNI, 2, t)
+  if k == TK_LPAREN: return parse_group(&r, OP_CAPTURE, t)
+  if k == TK_LPAREN_ATOMIC: return parse_group(&r, OP_ATOMIC_GROUP, t)
+  if k == TK_LPAREN_POS_LOOKAHEAD: return parse_group(&r, OP_POS_LOOKAHEAD, t)
+  if k == TK_LPAREN_NEG_LOOKAHEAD: return parse_group(&r, OP_NEG_LOOKAHEAD, t)
+  if k == TK_LPAREN_POS_LOOKBEHIND: return parse_group(&r, OP_POS_LOOKBEHIND, t)
+  if k == TK_LPAREN_NEG_LOOKBEHIND: return parse_group(&r, OP_NEG_LOOKBEHIND, t)
+  if k == TK_LPAREN_NAME: return parse_named_capture(&r, FORM_DEFAULT, t)
+  if k == TK_LPAREN_NAME_ANGLE: return parse_named_capture(&r, FORM_NAMED_CAPTURE_ANGLE, t)
+  if k == TK_LPAREN_NAME_QUOTE: return parse_named_capture(&r, FORM_NAMED_CAPTURE_QUOTE, t)
+  if k == TK_LPAREN_FLAGS: return parse_group_with_flags(&r, t)
+  if k == TK_PIPE:
+    let right = parse_expr(&r, 1)
+    if r.err: return 0
+    let empty = new_expr(&r, OP_CONCAT, tb, te, [])
+    return new_expr(&r, OP_ALT, tb, te, [empty, right])
+  if k == TK_LBRACKET: return parse_char_class(&r, OP_CHAR_CLASS, t)
+  if k == TK_LBRACKET_CARET: return parse_char_class(&r, OP_NEG_CHAR_CLASS, t)
+  throw(&r)
+  return 0
+
+fn infix(var r: Re, left: Int, t: Int) -> Int:
+  let k = tk_kind(r, t)
+  let tb = tk_b(r, t)
+  let te = tk_e(r, t)
+  if k == TK_REPEAT:
+    let lit = new_expr(&r, OP_STRING, tb, te, [])
+    return new_expr(&r, OP_REPEAT, r.b[left], te, [left, lit])
+  if k == TK_STAR: return new_expr(&r, OP_STAR, r.b[left], te, [left])
+  if k == TK_CONCAT:
+    let right = parse_expr(&r, 2)
+    if r.err: return 0
+    if r.op[left] == OP_CONCAT:
+      r.args[left].push(right)
+      r.e[left] = r.e[right]
+      return left
+    return new_expr(&r, OP_CONCAT, r.b[left], r.e[right], [left, right])
+  if k == TK_PIPE:
+    var right = 0
+    let pk = peek_kind(r)
+    if pk == TK_RPAREN or pk == TK_NONE: right = new_expr(&r, OP_CONCAT, tb, te, [])
+    else:
+      right = parse_expr(&r, 1)
+      if r.err: return 0
+    if r.op[left] == OP_ALT:
+      r.args[left].push(right)
+      r.e[left] = r.e[right]
+      return left
+    return new_expr(&r, OP_ALT, r.b[left], r.e[right], [left, right])
+  if k == TK_MINUS:
+    if valid_range_operand(r, left):
+      if peek_kind(r) != TK_RBRACKET:
+        let right = parse_expr(&r, 2)
+        if r.err: return 0
+        return new_expr(&r, OP_CHAR_RANGE, r.b[left], r.e[right], [left, right])
+    r.cc.push(left)
+    return new_expr(&r, OP_CHAR, tb, te, [])
+  if k == TK_PLUS or k == TK_QUESTION:
+    let lo = r.op[left]
+    var op = OP_PLUS if k == TK_PLUS else OP_QUESTION
+    if lo == OP_PLUS or lo == OP_STAR or lo == OP_QUESTION or lo == OP_REPEAT:
+      op = OP_POSSESSIVE if k == TK_PLUS else OP_NONGREEDY
+    return new_expr(&r, op, r.b[left], te, [left])
+  throw(&r)
+  return 0
+
+fn parse_expr(var r: Re, precedence: Int) -> Int:
+  let t = next_tok(&r)
+  var left = prefix(&r, t)
+  if r.err: return 0
+  while precedence < prec_of(peek_kind(r)):
+    let t2 = next_tok(&r)
+    left = infix(&r, left, t2)
+    if r.err: return 0
+  return left
+
+# mergeChars: runs of OpChar in a concatenation become one OpLiteral; a concatenation left with
+# one argument is replaced by it (the node to put in n's place is returned)
+fn merge_chars(var r: Re, n: Int) -> Int:
+  for i in 0..r.args[n].len:
+    let a = r.args[n][i]
+    let m = merge_chars(&r, a)
+    r.args[n][i] = m
+  if r.op[n] != OP_CONCAT or r.args[n].len < 2: return n
+  var xs: [Int] = []
+  for q in 0..r.args[n].len: xs.push(r.args[n][q])
+  var out: [Int] = []
+  var i = 0
+  while i < xs.len:
+    var chars = 0
+    var j = i
+    while j < xs.len and r.op[xs[j]] == OP_CHAR:
+      chars += 1
+      j += 1
+    if chars > 1:
+      let lit = new_expr(&r, OP_LITERAL, r.b[xs[i]], r.e[xs[i + chars - 1]], [])
+      for q in 0..chars: r.args[lit].push(xs[i + q])
+      out.push(lit)
+      i += chars
+    else:
+      out.push(xs[i])
+      i += 1
+  if out.len == 1: return out[0]
+  r.args[n] = out
+  return n
+
+# Parser.Parse: false when the pattern doesn't parse
+fn parse(pat: Str, no_literals: Bool) -> Re:
+  var r = Re(pat, [], [], [], 0, [], [], [], [], [], 0, [], false, no_literals)
+  scan(&r)
+  if r.err: return r
+  r.pos = 0
+  if pat.len == 0: r.root = new_expr(&r, OP_CONCAT, 0, 0, [])
+  else: r.root = parse_expr(&r, 0)
+  if r.err: return r
+  if not no_literals: r.root = merge_chars(&r, r.root)
+  return r
+
+# the tree as text, for comparing with the original's (vgolint rx-debug)
+fn dump(r: Re, n: Int) -> Str:
+  var s = "{r.op[n]}/{r.form[n]}[{r.b[n]}:{r.e[n]}]"
+  if r.args[n].len > 0:
+    s = s + "("
+    for i in 0..r.args[n].len:
+      if i > 0: s = s + " "
+      s = s + dump(r, r.args[n][i])
+    s = s + ")"
+  return s
+
+# vgolint rx-debug FILE: each line of FILE a pattern in hex; prints each one's tree or ERR
+fn debug_main(fs: Fs, path: Str):
+  let text = fs.read(path) else ""
+  for line in text.split("\n"):
+    if line.len == 0: continue
+    let pat = unhex_str(line)
+    let r = parse(pat, false)
+    let r2 = parse(pat, true)
+    if r.err: print("ERR")
+    else: print(dump(r, r.root) + " | " + dump(r2, r2.root))
+
+fn unhex_str(h: Str) -> Str:
+  var out: [Byte] = []
+  var i = 0
+  while i + 1 < h.len:
+    out.push(byte(hexd(int(h[i])) * 16 + hexd(int(h[i + 1]))))
+    i += 2
+  return str(out)
+
+fn hexd(c: Int) -> Int:
+  if c >= 97: return c - 87
+  if c >= 65: return c - 55
+  return c - 48
+
+# ---- the checkers on a file: calls of regexp.Compile and regexp.MustCompile (by name, as
+# qualifiedName) with a constant string pattern; warnings at the pattern argument
+
+fn patterns(var g: tc.Prog, fs: Fs, var c: C) -> [[Int]]:
+  let pi = c.pi
+  var out: [[Int]] = []
+  let t = g.pk[pi].t
+  for e in c.ex:
+    if t.k[e] != ast.N_CALL: continue
+    # (qualifiedName == "regexp.Compile" or "regexp.MustCompile", without making the string)
+    let f = t.a[e]
+    if t.k[f] != ast.N_SELECTOR or t.k[t.a[f]] != ast.N_IDENT or t.names[t.s[t.a[f]]] != "regexp": continue
+    let sel = t.names[t.s[t.b[f]]]
+    if sel != "Compile" and sel != "MustCompile": continue
+    let as = items(g, pi, t.b[e])
+    if as.len == 0: continue
+    out.push([e, as[0]])
+  return out
+
+fn bad_regexp_check(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for pe in patterns(&g, fs, &c):
+    let v = cval(&g, fs, c, pe[1])
+    if v.k != 2: continue
+    for w in bad_regexp(v.s): warn(&c, g.pk[pi].t.pos[pe[1]], w)
+
+fn regexp_simplify_check(var g: tc.Prog, fs: Fs, var c: C):
+  let pi = c.pi
+  for pe in patterns(&g, fs, &c):
+    let v = cval(&g, fs, c, pe[1])
+    if v.k != 2: continue
+    let s = regexp_simplify(v.s)
+    if s != "": warn(&c, g.pk[pi].t.pos[pe[1]], "can re-write `" + v.s + "` as `" + s + "`")
+
+# ---- badRegexp (go-critic v0.15.0 checkers/badRegexp_checker.go)
+
+type Bx:
+  r: Re
+  ws: [Str]
+  flags: [[Bool]]   # the flag states, innermost last (128 entries each)
+  good: [Int]       # the good anchors' positions (b << 16 | e)
+
+fn in_ranges(t: [Int], r: Int) -> Bool:
+  var i = 0
+  while i < t.len:
+    if r < t[i]: return false
+    if r <= t[i + 1]: return (r - t[i]) % t[i + 2] == 0
+    i += 3
+  return false
+
+# unicode.IsLetter, unicode.IsPunct (Go 1.27's tables)
+fn is_letter(r: Int) -> Bool:
+  if r < 128: return (r >= 97 and r <= 122) or (r >= 65 and r <= 90)
+  return in_ranges(letter_ranges(), r)
+
+fn is_punct(r: Int) -> Bool:
+  if r < 0: return false
+  return in_ranges(punct_ranges(), r)
+
+fn bad_regexp(pat: Str) -> [Str]:
+  let r = parse(pat, false)
+  if r.err: return []
+  var f: [Bool] = []
+  for i in 0..128: f.push(false)
+  var x = Bx(r, [], [f], [])
+  let root = x.r.root
+  mark_good_carets(&x, root)
+  bwalk(&x, root)
+  var out: [Str] = []
+  for w in x.ws: out.push(w + "")
+  return out
+
+fn can_skip(r: Re, n: Int) -> Bool:
+  if r.op[n] == OP_FLAG_ONLY_GROUP: return true
+  if r.op[n] == OP_GROUP:
+    let a = r.args[n][0]
+    return r.op[a] == OP_CONCAT and r.args[a].len == 0
+  return false
+
+fn mark_good_carets(var x: Bx, n: Int):
+  if x.r.op[n] == OP_CONCAT and x.r.args[n].len > 1:
+    var i = 0
+    while i < x.r.args[n].len and can_skip(x.r, x.r.args[n][i]): i += 1
+    if i < x.r.args[n].len: mark_good_carets(&x, x.r.args[n][i])
+    return
+  if x.r.op[n] == OP_CARET: x.good.push(x.r.b[n] * 65536 + x.r.e[n])
+  for i in 0..x.r.args[n].len: mark_good_carets(&x, x.r.args[n][i])
+
+fn bwarn(var x: Bx, msg: Str):
+  x.ws.push(msg)
+
+fn bwalk(var x: Bx, n: Int):
+  let o = x.r.op[n]
+  if o == OP_ALT:
+    let ws = check_alt_anchor(x.r, n)
+    for w in ws: x.ws.push(w + "")
+    check_alt_dups(&x, n)
+    for i in 0..x.r.args[n].len: bwalk(&x, x.r.args[n][i])
+  elif o == OP_CHAR_CLASS or o == OP_NEG_CHAR_CLASS:
+    if check_char_class_ranges(&x, n): check_char_class_dups(&x, n)
+  elif o == OP_STAR or o == OP_PLUS:
+    check_nested_quantifier(&x, n)
+    bwalk(&x, x.r.args[n][0])
+  elif o == OP_FLAG_ONLY_GROUP:
+    update_flags(&x, n, val(x.r, x.r.args[n][0]))
+  elif o == OP_GROUP_WITH_FLAGS:
+    let nflags = x.flags.len
+    push_flags(&x)
+    update_flags(&x, n, val(x.r, x.r.args[n][1]))
+    bwalk(&x, x.r.args[n][0])
+    while x.flags.len > nflags: x.flags.pop()
+  elif o == OP_GROUP or o == OP_CAPTURE or o == OP_NAMED_CAPTURE:
+    let nflags = x.flags.len
+    push_flags(&x)
+    bwalk(&x, x.r.args[n][0])
+    while x.flags.len > nflags: x.flags.pop()
+  elif o == OP_CARET:
+    if not (x.r.b[n] * 65536 + x.r.e[n] in x.good): bwarn(&x, "dangling or redundant ^, maybe \\^ is intended?")
+  else:
+    for i in 0..x.r.args[n].len: bwalk(&x, x.r.args[n][i])
+
+fn push_flags(var x: Bx):
+  var f: [Bool] = []
+  let top = x.flags.len - 1
+  for i in 0..128: f.push(x.flags[top][i])
+  x.flags.push(f)
+
+fn update_flags(var x: Bx, n: Int, fl: Str):
+  let top = x.flags.len - 1
+  var clearing = false
+  for i in 0..fl.len:
+    let ch = int(fl[i])
+    if ch == 45:
+      clearing = true
+      continue
+    if ch >= 128: continue
+    if clearing:
+      if not x.flags[top][ch]: bwarn(&x, "clearing unset flag " + chr(ch) + " in " + val(x.r, n))
+    elif x.flags[top][ch]: bwarn(&x, "redundant flag " + chr(ch) + " in " + val(x.r, n))
+    x.flags[top][ch] = not clearing
+
+fn check_nested_quantifier(var x: Bx, n: Int):
+  var a = x.r.args[n][0]
+  let ao = x.r.op[a]
+  if ao == OP_GROUP or ao == OP_CAPTURE or ao == OP_GROUP_WITH_FLAGS:
+    if x.r.args[n].len == 1: a = x.r.args[a][0]
+  if x.r.op[a] == OP_PLUS or x.r.op[a] == OP_STAR: bwarn(&x, "repeated greedy quantifier in " + val(x.r, n))
+
+fn check_alt_dups(var x: Bx, n: Int):
+  var set: {Str: Bool} = {}
+  for i in 0..x.r.args[n].len:
+    let v = val(x.r, x.r.args[n][i])
+    if v in set: bwarn(&x, "`" + v + "` is duplicated in " + val(x.r, n))
+    set[v] = true
+
+fn char_or_lit(r: Re, n: Int) -> Bool:
+  return r.op[n] == OP_CHAR or r.op[n] == OP_LITERAL
+
+fn check_alt_anchor(r: Re, n: Int) -> [Str]:
+  var ws: [Str] = []
+  let na = r.args[n].len
+  let first = r.args[n][0]
+  if r.op[first] == OP_CONCAT and r.args[first].len == 2 and r.op[r.args[first][0]] == OP_CARET and char_or_lit(r, r.args[first][1]):
+    var matched = true
+    for i in 1..na:
+      if not char_or_lit(r, r.args[n][i]):
+        matched = false
+        break
+    if matched:
+      let v = val(r, first)
+      ws.push("^ applied only to `" + v[1..v.len] + "` in " + val(r, n))
+  let last = r.args[n][na - 1]
+  if r.op[last] == OP_CONCAT and r.args[last].len == 2 and r.op[r.args[last][1]] == OP_DOLLAR and char_or_lit(r, r.args[last][0]):
+    var matched = true
+    for i in 0..na - 1:
+      if not char_or_lit(r, r.args[n][i]):
+        matched = false
+        break
+    if matched:
+      let v = val(r, last)
+      ws.push("$ applied only to `" + v[0..v.len - 1] + "` in " + val(r, n))
+  return ws
+
+# strconv.ParseInt(s, base, 32) as badRegexp uses it (0 on a syntax error, the bound on overflow)
+fn parse_int32(s: Str, base: Int) -> Int:
+  if s.len == 0: return 0
+  var i = 0
+  var neg = false
+  if s[0] == byte(43) or s[0] == byte(45):
+    neg = s[0] == byte(45)
+    i = 1
+    if s.len == 1: return 0
+  var v = 0
+  var over = false
+  while i < s.len:
+    let c = int(s[i])
+    var d = 99
+    if c >= 48 and c <= 57: d = c - 48
+    elif c >= 97 and c <= 122: d = c - 87
+    elif c >= 65 and c <= 90: d = c - 55
+    if d >= base: return 0
+    if not over:
+      v = v * base + d
+      if v > 4294967296: over = true
+    i += 1
+  if neg:
+    if over or v > 2147483648: return -2147483648
+    return 0 - v
+  if over or v > 2147483647: return 2147483647
+  return v
+
+fn octal_rune(r: Re, n: Int) -> Int:
+  let v = val(r, n)
+  return parse_int32(v[1..v.len], 8)
+
+fn hex_rune(r: Re, n: Int) -> Int:
+  let v = val(r, n)
+  if r.form[n] == FORM_ESCAPE_HEX_FULL: return parse_int32(v[3..v.len - 1], 16)
+  return parse_int32(v[2..v.len], 16)
+
+fn bound_rune(r: Re, n: Int) -> Int:
+  let o = r.op[n]
+  if o == OP_CHAR: return rune_of(val(r, n), 0)
+  if o == OP_ESCAPE_HEX: return hex_rune(r, n)
+  if o == OP_ESCAPE_OCTAL: return octal_rune(r, n)
+  return 0
+
+fn check_char_class_ranges(var x: Bx, cc: Int) -> Bool:
+  for i in 0..x.r.args[cc].len:
+    let e = x.r.args[cc][i]
+    if x.r.op[e] != OP_CHAR_RANGE: continue
+    let a0 = x.r.args[e][0]
+    if x.r.op[a0] == OP_ESCAPE_OCTAL or x.r.op[a0] == OP_ESCAPE_HEX: continue
+    let ch = bound_rune(x.r, a0)
+    if ch == 0: return false
+    let good = is_letter(ch) or (ch >= 48 and ch <= 57)
+    if not good: bwarn(&x, "suspicious char range `" + val(x.r, e) + "` in " + val(x.r, cc))
+  return true
+
+type Rng:
+  lo: Int
+  hi: Int
+  src: Str
+
+fn check_char_class_dups(var x: Bx, cc: Int):
+  let w = char_class_dups(x.r, cc)
+  if w != "": x.ws.push(w)
+
+fn char_class_dups(r: Re, cc: Int) -> Str:
+  if r.args[cc].len == 1: return ""
+  var rs: [Rng] = []
+  for i in 0..r.args[cc].len:
+    let e = r.args[cc][i]
+    let o = r.op[e]
+    let v = val(r, e)
+    if o == OP_ESCAPE_OCTAL:
+      let c = octal_rune(r, e)
+      rs.push(Rng(c, c, v))
+    elif o == OP_ESCAPE_HEX:
+      let c = hex_rune(r, e)
+      rs.push(Rng(c, c, v))
+    elif o == OP_CHAR:
+      let c = rune_of(v, 0)
+      rs.push(Rng(c, c, v))
+    elif o == OP_CHAR_RANGE: rs.push(Rng(bound_rune(r, r.args[e][0]), bound_rune(r, r.args[e][1]), v))
+    elif o == OP_ESCAPE_META:
+      let c = int(v[1])
+      rs.push(Rng(c, c, v))
+    elif o == OP_ESCAPE_CHAR:
+      let ch = rune_of(v, 1)
+      if is_punct(ch): rs.push(Rng(ch, ch, v))
+      elif v in ["\\|", "\\<", "\\>", "\\+", "\\="]: rs.push(Rng(ch, ch, v))
+      elif v == "\\t": rs.push(Rng(9, 9, v))
+      elif v == "\\n": rs.push(Rng(10, 10, v))
+      elif v == "\\r": rs.push(Rng(13, 13, v))
+      elif v == "\\v": rs.push(Rng(11, 11, v))
+      elif v == "\\d": rs.push(Rng(48, 57, v))
+      elif v == "\\D":
+        rs.push(Rng(0, 47, v))
+        rs.push(Rng(58, 0x10FFFF, v))
+      elif v == "\\s":
+        rs.push(Rng(9, 10, v))
+        rs.push(Rng(12, 13, v))
+        rs.push(Rng(32, 32, v))
+      elif v == "\\S":
+        rs.push(Rng(0, 8, v))
+        rs.push(Rng(11, 11, v))
+        rs.push(Rng(14, 31, v))
+        rs.push(Rng(33, 0x10FFFF, v))
+      elif v == "\\w":
+        rs.push(Rng(48, 57, v))
+        rs.push(Rng(65, 90, v))
+        rs.push(Rng(95, 95, v))
+        rs.push(Rng(97, 122, v))
+      elif v == "\\W":
+        rs.push(Rng(0, 47, v))
+        rs.push(Rng(58, 64, v))
+        rs.push(Rng(91, 94, v))
+        rs.push(Rng(96, 96, v))
+        rs.push(Rng(123, 0x10FFFF, v))
+      else: return ""
+    else: return ""
+  # (sort.SliceStable by low: an insertion sort)
+  for i in 1..rs.len:
+    var j = i
+    while j > 0 and rs[j].lo < rs[j - 1].lo:
+      rs.swap(j, j - 1)
+      j -= 1
+  for i in 0..rs.len - 1:
+    if rs[i].hi >= rs[i + 1].lo:
+      let a = rs[i].src + ""
+      let b = rs[i + 1].src + ""
+      if a == b: return "`" + a + "` is duplicated in " + val(r, cc)
+      return "`" + a + "` intersects with `" + b + "` in " + val(r, cc)
+  return ""
+
+# ---- regexpSimplify (go-critic v0.15.0 checkers/regexpSimplify_checker.go)
+
+type Sx:
+  r: Re
+  out: Str
+  score: Int
+
+# the suggested pattern, or "" for none
+fn regexp_simplify(pat: Str) -> Str:
+  if pat.len > 60: return ""
+  var simplified = pat
+  for pass in 0..2:
+    let cand = simplify_pass(simplified)
+    if cand == "": break
+    simplified = cand
+  if simplified != "" and simplified != pat: return simplified
+  return ""
+
+fn simplify_pass(pat: Str) -> Str:
+  let r = parse(pat, true)
+  if r.err: return ""
+  var x = Sx(r, "", 0)
+  let root = x.r.root
+  swalk(&x, root)
+  if x.score > 0: return x.out
+  return ""
+
+fn swalk(var x: Sx, n: Int):
+  let o = x.r.op[n]
+  if o == OP_CONCAT: walk_concat(&x, n)
+  elif o == OP_ALT: walk_alt(&x, n)
+  elif o == OP_CHAR_RANGE:
+    let s = simplify_char_range(x.r, n)
+    if s != "":
+      x.out += s
+      x.score += 1
+    else: x.out += val(x.r, n)
+  elif o == OP_GROUP_WITH_FLAGS:
+    x.out += "(" + val(x.r, x.r.args[n][1]) + ":"
+    swalk(&x, x.r.args[n][0])
+    x.out += ")"
+  elif o == OP_GROUP: walk_group(&x, n)
+  elif o == OP_CAPTURE:
+    x.out += "("
+    swalk(&x, x.r.args[n][0])
+    x.out += ")"
+  elif o == OP_NAMED_CAPTURE:
+    x.out += "(?P<" + val(x.r, x.r.args[n][1]) + ">"
+    swalk(&x, x.r.args[n][0])
+    x.out += ")"
+  elif o == OP_REPEAT:
+    let rep = val(x.r, x.r.args[n][1])
+    let a = x.r.args[n][0]
+    if rep == "{{0,1}}":
+      swalk(&x, a)
+      x.out += "?"
+      x.score += 1
+    elif rep == "{{1,}}":
+      swalk(&x, a)
+      x.out += "+"
+      x.score += 1
+    elif rep == "{{0,}}":
+      swalk(&x, a)
+      x.out += "*"
+      x.score += 1
+    elif rep == "{{0}}": x.score += 1
+    elif rep == "{{1}}":
+      swalk(&x, a)
+      x.score += 1
+    else:
+      swalk(&x, a)
+      x.out += rep
+  elif o == OP_POSIX_CLASS: x.out += val(x.r, n)
+  elif o == OP_NEG_CHAR_CLASS:
+    let s = simplify_neg_char_class(val(x.r, n))
+    if s != "":
+      x.out += s
+      x.score += 1
+    else:
+      x.out += "[^"
+      for i in 0..x.r.args[n].len: swalk(&x, x.r.args[n][i])
+      x.out += "]"
+  elif o == OP_CHAR_CLASS:
+    let s = simplify_char_class(x.r, n)
+    if s != "":
+      x.out += s
+      x.score += 1
+    else:
+      x.out += "["
+      for i in 0..x.r.args[n].len: swalk(&x, x.r.args[n][i])
+      x.out += "]"
+  elif o == OP_ESCAPE_CHAR:
+    let v = val(x.r, n)
+    if v in ["\\&", "\\#", "\\!", "\\@", "\\%", "\\<", "\\>", "\\:", "\\;", "\\/", "\\,", "\\=", "\\."]:
+      x.score += 1
+      x.out += v[1..v.len]
+    else: x.out += v
+  elif o == OP_QUESTION or o == OP_NONGREEDY:
+    swalk(&x, x.r.args[n][0])
+    x.out += "?"
+  elif o == OP_STAR:
+    swalk(&x, x.r.args[n][0])
+    x.out += "*"
+  elif o == OP_PLUS:
+    swalk(&x, x.r.args[n][0])
+    x.out += "+"
+  else: x.out += val(x.r, n)
+
+fn walk_group(var x: Sx, g: Int):
+  let a = x.r.args[g][0]
+  let o = x.r.op[a]
+  if o == OP_CHAR or o == OP_ESCAPE_CHAR or o == OP_ESCAPE_META or o == OP_CHAR_CLASS:
+    swalk(&x, a)
+    x.score += 1
+    return
+  x.out += "(?:"
+  swalk(&x, a)
+  x.out += ")"
+
+fn simplify_neg_char_class(v: Str) -> Str:
+  if v == "[^0-9]": return "\\D"
+  if v == "[^\\s]": return "\\S"
+  if v == "[^\\S]": return "\\s"
+  if v == "[^\\w]": return "\\W"
+  if v == "[^\\W]": return "\\w"
+  if v == "[^\\d]": return "\\D"
+  if v == "[^\\D]": return "\\d"
+  if v == "[^[:^space:]]": return "\\s"
+  if v == "[^[:space:]]": return "\\S"
+  if v == "[^[:^word:]]": return "\\w"
+  if v == "[^[:word:]]": return "\\W"
+  if v == "[^[:^digit:]]": return "\\d"
+  if v == "[^[:digit:]]": return "\\D"
+  return ""
+
+fn simplify_char_class(r: Re, n: Int) -> Str:
+  let v = val(r, n)
+  if v == "[0-9]": return "\\d"
+  if v == "[[:word:]]": return "\\w"
+  if v == "[[:^word:]]": return "\\W"
+  if v == "[[:digit:]]": return "\\d"
+  if v == "[[:^digit:]]": return "\\D"
+  if v == "[[:space:]]": return "\\s"
+  if v == "[[:^space:]]": return "\\S"
+  if v == "[][]": return "\\]\\["
+  if v == "[]]": return "\\]"
+  if r.args[n].len == 1:
+    let a = r.args[n][0]
+    if r.op[a] == OP_CHAR:
+      let av = val(r, a)
+      if not (av in ["|", "*", "+", "?", ".", "[", "^", "$", "(", ")"]): return av
+    elif r.op[a] == OP_ESCAPE_CHAR: return val(r, a)
+  return ""
+
+fn can_merge(r: Re, a: Int, b: Int) -> Bool:
+  let o = r.op[a]
+  if o != r.op[b]: return false
+  if o == OP_CHAR or o == OP_CHAR_CLASS or o == OP_ESCAPE_META or o == OP_ESCAPE_CHAR or o == OP_NEG_CHAR_CLASS or o == OP_GROUP: return val(r, a) == val(r, b)
+  return false
+
+# canCombine's threshold, or 0 when it can't
+fn can_combine(r: Re, a: Int, b: Int) -> Int:
+  let o = r.op[a]
+  if o != r.op[b]: return 0
+  if o == OP_DOT: return 3
+  if o == OP_CHAR:
+    let v = val(r, a)
+    if v != val(r, b): return 0
+    if v == " ": return 1
+    return 4
+  if o == OP_ESCAPE_META or o == OP_ESCAPE_CHAR:
+    if val(r, a) == val(r, b): return 2
+    return 0
+  if o == OP_CHAR_CLASS or o == OP_NEG_CHAR_CLASS or o == OP_GROUP:
+    if val(r, a) == val(r, b): return 1
+  return 0
+
+fn all_chars(r: Re, n: Int) -> Bool:
+  for i in 0..r.args[n].len:
+    if r.op[r.args[n][i]] != OP_CHAR: return false
+  return true
+
+fn concat_literal(r: Re, n: Int) -> Str:
+  if r.op[n] == OP_CONCAT and all_chars(r, n): return val(r, n)
+  return ""
+
+# utf8.RuneCountInString
+fn rune_count(s: Str) -> Int:
+  var i = 0
+  var c = 0
+  while i < s.len:
+    i += rune_size(s, i)
+    c += 1
+  return c
+
+fn factor_prefix_suffix(var x: Sx, alt: Int) -> Bool:
+  if x.r.args[alt].len != 2: return false
+  var a = concat_literal(x.r, x.r.args[alt][0])
+  var b = concat_literal(x.r, x.r.args[alt][1])
+  if a == b: return false
+  if a.len > b.len:
+    let t = a
+    a = b
+    b = t
+  var tail = b
+  if b.startswith(a): tail = b[a.len..b.len]
+  if tail.len <= 4 and rune_count(tail) == 1:
+    x.out += a + tail + "?"
+    x.score += 1
+    return true
+  var head = b
+  if b.endswith(a): head = b[0..b.len - a.len]
+  if head.len <= 4 and rune_count(head) == 1:
+    x.out += head + "?" + a
+    x.score += 1
+    return true
+  return false
+
+fn walk_alt(var x: Sx, alt: Int):
+  if all_chars(x.r, alt):
+    x.score += 1
+    x.out += "["
+    for i in 0..x.r.args[alt].len: x.out += val(x.r, x.r.args[alt][i])
+    x.out += "]"
+    return
+  if factor_prefix_suffix(&x, alt): return
+  let na = x.r.args[alt].len
+  for i in 0..na:
+    swalk(&x, x.r.args[alt][i])
+    if i != na - 1: x.out += "|"
+
+fn walk_concat(var x: Sx, cc: Int):
+  let na = x.r.args[cc].len
+  var i = 0
+  while i < na:
+    let a = x.r.args[cc][i]
+    swalk(&x, a)
+    i += 1
+    if i >= na: break
+    let nx = x.r.args[cc][i]
+    if x.r.op[nx] == OP_STAR:
+      if can_merge(x.r, a, x.r.args[nx][0]):
+        x.out += "+"
+        x.score += 1
+        i += 1
+        continue
+    let threshold = can_combine(x.r, a, nx)
+    if threshold == 0: continue
+    var n = 1
+    var j = i + 1
+    while j < na:
+      if can_combine(x.r, a, x.r.args[cc][j]) == 0: break
+      n += 1
+      j += 1
+    if n >= threshold:
+      x.out += "{{{n + 1}}}"
+      x.score += 1
+      i += n
+
+fn simplify_char_range(r: Re, n: Int) -> Str:
+  let a = r.args[n][0]
+  let b = r.args[n][1]
+  if r.op[a] != OP_CHAR or r.op[b] != OP_CHAR: return ""
+  let lo = val(r, a)
+  let hi = val(r, b)
+  if lo.len == 1 and hi.len == 1:
+    let d = (int(hi[0]) - int(lo[0])) & 255
+    if d == 0: return lo
+    if d == 1: return lo + hi
+    if d == 2: return lo + chr((int(lo[0]) + 1) & 255) + hi
+  return ""
+
+# vgolint rx-check FILE: each line a pattern in hex; prints badRegexp's warnings and
+# regexpSimplify's suggestion, as the oracle does
+fn check_main(fs: Fs, path: Str):
+  let text = fs.read(path) else ""
+  let lines = text.split("\n")
+  for li in 0..lines.len:
+    let line = lines[li]
+    if li == lines.len - 1 and line.len == 0: continue
+    let pat = unhex_str(line)
+    var s = ""
+    for w in bad_regexp(pat): s += w + " ;; "
+    s += "|| " + regexp_simplify(pat)
+    print(hex_of(s))
+
+fn hex_of(s: Str) -> Str:
+  let d = "0123456789abcdef"
+  var out = ""
+  for i in 0..s.len:
+    let c = int(s[i])
+    out += d[c >> 4..(c >> 4) + 1] + d[c & 15..(c & 15) + 1]
+  return out
+
+# ---- unicode.L and unicode.P (Go 1.27.0, the toolchain golangci-lint 2.14.0 is built with): lo, hi, stride triples
+fn letter_ranges() -> [Int]:
+  return [65, 90, 1, 97, 122, 1, 170, 181, 11, 186, 192, 6, 193, 214, 1, 216, 246, 1, 248, 705, 1,
+    710, 721, 1, 736, 740, 1, 748, 750, 2, 880, 884, 1, 886, 887, 1, 890, 893, 1, 895, 902, 7,
+    904, 906, 1, 908, 910, 2, 911, 929, 1, 931, 1013, 1, 1015, 1153, 1, 1162, 1327, 1,
+    1329, 1366, 1, 1369, 1376, 7, 1377, 1416, 1, 1488, 1514, 1, 1519, 1522, 1, 1568, 1610, 1,
+    1646, 1647, 1, 1649, 1747, 1, 1749, 1765, 16, 1766, 1774, 8, 1775, 1786, 11, 1787, 1788, 1,
+    1791, 1808, 17, 1810, 1839, 1, 1869, 1957, 1, 1969, 1994, 25, 1995, 2026, 1, 2036, 2037, 1,
+    2042, 2048, 6, 2049, 2069, 1, 2074, 2084, 10, 2088, 2112, 24, 2113, 2136, 1, 2144, 2154, 1,
+    2160, 2183, 1, 2185, 2191, 1, 2208, 2249, 1, 2308, 2361, 1, 2365, 2384, 19, 2392, 2401, 1,
+    2417, 2432, 1, 2437, 2444, 1, 2447, 2448, 1, 2451, 2472, 1, 2474, 2480, 1, 2482, 2486, 4,
+    2487, 2489, 1, 2493, 2510, 17, 2524, 2525, 1, 2527, 2529, 1, 2544, 2545, 1, 2556, 2565, 9,
+    2566, 2570, 1, 2575, 2576, 1, 2579, 2600, 1, 2602, 2608, 1, 2610, 2611, 1, 2613, 2614, 1,
+    2616, 2617, 1, 2649, 2652, 1, 2654, 2674, 20, 2675, 2676, 1, 2693, 2701, 1, 2703, 2705, 1,
+    2707, 2728, 1, 2730, 2736, 1, 2738, 2739, 1, 2741, 2745, 1, 2749, 2768, 19, 2784, 2785, 1,
+    2809, 2821, 12, 2822, 2828, 1, 2831, 2832, 1, 2835, 2856, 1, 2858, 2864, 1, 2866, 2867, 1,
+    2869, 2873, 1, 2877, 2908, 31, 2909, 2911, 2, 2912, 2913, 1, 2929, 2947, 18, 2949, 2954, 1,
+    2958, 2960, 1, 2962, 2965, 1, 2969, 2970, 1, 2972, 2974, 2, 2975, 2979, 4, 2980, 2984, 4,
+    2985, 2986, 1, 2990, 3001, 1, 3024, 3077, 53, 3078, 3084, 1, 3086, 3088, 1, 3090, 3112, 1,
+    3114, 3129, 1, 3133, 3160, 27, 3161, 3162, 1, 3164, 3165, 1, 3168, 3169, 1, 3200, 3205, 5,
+    3206, 3212, 1, 3214, 3216, 1, 3218, 3240, 1, 3242, 3251, 1, 3253, 3257, 1, 3261, 3292, 31,
+    3293, 3294, 1, 3296, 3297, 1, 3313, 3314, 1, 3332, 3340, 1, 3342, 3344, 1, 3346, 3386, 1,
+    3389, 3406, 17, 3412, 3414, 1, 3423, 3425, 1, 3450, 3455, 1, 3461, 3478, 1, 3482, 3505, 1,
+    3507, 3515, 1, 3517, 3520, 3, 3521, 3526, 1, 3585, 3632, 1, 3634, 3635, 1, 3648, 3654, 1,
+    3713, 3714, 1, 3716, 3718, 2, 3719, 3722, 1, 3724, 3747, 1, 3749, 3751, 2, 3752, 3760, 1,
+    3762, 3763, 1, 3773, 3776, 3, 3777, 3780, 1, 3782, 3804, 22, 3805, 3807, 1, 3840, 3904, 64,
+    3905, 3911, 1, 3913, 3948, 1, 3976, 3980, 1, 4096, 4138, 1, 4159, 4176, 17, 4177, 4181, 1,
+    4186, 4189, 1, 4193, 4197, 4, 4198, 4206, 8, 4207, 4208, 1, 4213, 4225, 1, 4238, 4256, 18,
+    4257, 4293, 1, 4295, 4301, 6, 4304, 4346, 1, 4348, 4680, 1, 4682, 4685, 1, 4688, 4694, 1,
+    4696, 4698, 2, 4699, 4701, 1, 4704, 4744, 1, 4746, 4749, 1, 4752, 4784, 1, 4786, 4789, 1,
+    4792, 4798, 1, 4800, 4802, 2, 4803, 4805, 1, 4808, 4822, 1, 4824, 4880, 1, 4882, 4885, 1,
+    4888, 4954, 1, 4992, 5007, 1, 5024, 5109, 1, 5112, 5117, 1, 5121, 5740, 1, 5743, 5759, 1,
+    5761, 5786, 1, 5792, 5866, 1, 5873, 5880, 1, 5888, 5905, 1, 5919, 5937, 1, 5952, 5969, 1,
+    5984, 5996, 1, 5998, 6000, 1, 6016, 6067, 1, 6103, 6108, 5, 6176, 6264, 1, 6272, 6276, 1,
+    6279, 6312, 1, 6314, 6320, 6, 6321, 6389, 1, 6400, 6430, 1, 6480, 6509, 1, 6512, 6516, 1,
+    6528, 6571, 1, 6576, 6601, 1, 6656, 6678, 1, 6688, 6740, 1, 6823, 6917, 94, 6918, 6963, 1,
+    6981, 6988, 1, 7043, 7072, 1, 7086, 7087, 1, 7098, 7141, 1, 7168, 7203, 1, 7245, 7247, 1,
+    7258, 7293, 1, 7296, 7306, 1, 7312, 7354, 1, 7357, 7359, 1, 7401, 7404, 1, 7406, 7411, 1,
+    7413, 7414, 1, 7418, 7424, 6, 7425, 7615, 1, 7680, 7957, 1, 7960, 7965, 1, 7968, 8005, 1,
+    8008, 8013, 1, 8016, 8023, 1, 8025, 8031, 2, 8032, 8061, 1, 8064, 8116, 1, 8118, 8124, 1,
+    8126, 8130, 4, 8131, 8132, 1, 8134, 8140, 1, 8144, 8147, 1, 8150, 8155, 1, 8160, 8172, 1,
+    8178, 8180, 1, 8182, 8188, 1, 8305, 8319, 14, 8336, 8348, 1, 8450, 8455, 5, 8458, 8467, 1,
+    8469, 8473, 4, 8474, 8477, 1, 8484, 8490, 2, 8491, 8493, 1, 8495, 8505, 1, 8508, 8511, 1,
+    8517, 8521, 1, 8526, 8579, 53, 8580, 11264, 2684, 11265, 11492, 1, 11499, 11502, 1,
+    11506, 11507, 1, 11520, 11557, 1, 11559, 11565, 6, 11568, 11623, 1, 11631, 11648, 17,
+    11649, 11670, 1, 11680, 11686, 1, 11688, 11694, 1, 11696, 11702, 1, 11704, 11710, 1,
+    11712, 11718, 1, 11720, 11726, 1, 11728, 11734, 1, 11736, 11742, 1, 11823, 12293, 470,
+    12294, 12337, 43, 12338, 12341, 1, 12347, 12348, 1, 12353, 12438, 1, 12445, 12447, 1,
+    12449, 12538, 1, 12540, 12543, 1, 12549, 12591, 1, 12593, 12686, 1, 12704, 12735, 1,
+    12784, 12799, 1, 13312, 19903, 1, 19968, 42124, 1, 42192, 42237, 1, 42240, 42508, 1,
+    42512, 42527, 1, 42538, 42539, 1, 42560, 42606, 1, 42623, 42653, 1, 42656, 42725, 1,
+    42775, 42783, 1, 42786, 42888, 1, 42891, 42972, 1, 42993, 43009, 1, 43011, 43013, 1,
+    43015, 43018, 1, 43020, 43042, 1, 43072, 43123, 1, 43138, 43187, 1, 43250, 43255, 1,
+    43259, 43261, 2, 43262, 43274, 12, 43275, 43301, 1, 43312, 43334, 1, 43360, 43388, 1,
+    43396, 43442, 1, 43471, 43488, 17, 43489, 43492, 1, 43494, 43503, 1, 43514, 43518, 1,
+    43520, 43560, 1, 43584, 43586, 1, 43588, 43595, 1, 43616, 43638, 1, 43642, 43646, 4,
+    43647, 43695, 1, 43697, 43701, 4, 43702, 43705, 3, 43706, 43709, 1, 43712, 43714, 2,
+    43739, 43741, 1, 43744, 43754, 1, 43762, 43764, 1, 43777, 43782, 1, 43785, 43790, 1,
+    43793, 43798, 1, 43808, 43814, 1, 43816, 43822, 1, 43824, 43866, 1, 43868, 43881, 1,
+    43888, 44002, 1, 44032, 55203, 1, 55216, 55238, 1, 55243, 55291, 1, 63744, 64109, 1,
+    64112, 64217, 1, 64256, 64262, 1, 64275, 64279, 1, 64285, 64287, 2, 64288, 64296, 1,
+    64298, 64310, 1, 64312, 64316, 1, 64318, 64320, 2, 64321, 64323, 2, 64324, 64326, 2,
+    64327, 64433, 1, 64467, 64829, 1, 64848, 64911, 1, 64914, 64967, 1, 65008, 65019, 1,
+    65136, 65140, 1, 65142, 65276, 1, 65313, 65338, 1, 65345, 65370, 1, 65382, 65470, 1,
+    65474, 65479, 1, 65482, 65487, 1, 65490, 65495, 1, 65498, 65500, 1, 65536, 65547, 1,
+    65549, 65574, 1, 65576, 65594, 1, 65596, 65597, 1, 65599, 65613, 1, 65616, 65629, 1,
+    65664, 65786, 1, 66176, 66204, 1, 66208, 66256, 1, 66304, 66335, 1, 66349, 66368, 1,
+    66370, 66377, 1, 66384, 66421, 1, 66432, 66461, 1, 66464, 66499, 1, 66504, 66511, 1,
+    66560, 66717, 1, 66736, 66771, 1, 66776, 66811, 1, 66816, 66855, 1, 66864, 66915, 1,
+    66928, 66938, 1, 66940, 66954, 1, 66956, 66962, 1, 66964, 66965, 1, 66967, 66977, 1,
+    66979, 66993, 1, 66995, 67001, 1, 67003, 67004, 1, 67008, 67059, 1, 67072, 67382, 1,
+    67392, 67413, 1, 67424, 67431, 1, 67456, 67461, 1, 67463, 67504, 1, 67506, 67514, 1,
+    67584, 67589, 1, 67592, 67594, 2, 67595, 67637, 1, 67639, 67640, 1, 67644, 67647, 3,
+    67648, 67669, 1, 67680, 67702, 1, 67712, 67742, 1, 67808, 67826, 1, 67828, 67829, 1,
+    67840, 67861, 1, 67872, 67897, 1, 67904, 67929, 1, 67968, 68023, 1, 68030, 68031, 1,
+    68096, 68112, 16, 68113, 68115, 1, 68117, 68119, 1, 68121, 68149, 1, 68192, 68220, 1,
+    68224, 68252, 1, 68288, 68295, 1, 68297, 68324, 1, 68352, 68405, 1, 68416, 68437, 1,
+    68448, 68466, 1, 68480, 68497, 1, 68608, 68680, 1, 68736, 68786, 1, 68800, 68850, 1,
+    68864, 68899, 1, 68938, 68965, 1, 68975, 68997, 1, 69248, 69289, 1, 69296, 69297, 1,
+    69314, 69319, 1, 69376, 69404, 1, 69415, 69424, 9, 69425, 69445, 1, 69488, 69505, 1,
+    69552, 69572, 1, 69600, 69622, 1, 69635, 69687, 1, 69745, 69746, 1, 69749, 69763, 14,
+    69764, 69807, 1, 69840, 69864, 1, 69891, 69926, 1, 69956, 69959, 3, 69968, 70002, 1,
+    70006, 70019, 13, 70020, 70066, 1, 70081, 70084, 1, 70106, 70108, 2, 70144, 70161, 1,
+    70163, 70187, 1, 70207, 70208, 1, 70272, 70278, 1, 70280, 70282, 2, 70283, 70285, 1,
+    70287, 70301, 1, 70303, 70312, 1, 70320, 70366, 1, 70405, 70412, 1, 70415, 70416, 1,
+    70419, 70440, 1, 70442, 70448, 1, 70450, 70451, 1, 70453, 70457, 1, 70461, 70480, 19,
+    70493, 70497, 1, 70528, 70537, 1, 70539, 70542, 3, 70544, 70581, 1, 70583, 70609, 26,
+    70611, 70656, 45, 70657, 70708, 1, 70727, 70730, 1, 70751, 70753, 1, 70784, 70831, 1,
+    70852, 70853, 1, 70855, 71040, 185, 71041, 71086, 1, 71128, 71131, 1, 71168, 71215, 1,
+    71236, 71296, 60, 71297, 71338, 1, 71352, 71424, 72, 71425, 71450, 1, 71488, 71494, 1,
+    71680, 71723, 1, 71840, 71903, 1, 71935, 71942, 1, 71945, 71948, 3, 71949, 71955, 1,
+    71957, 71958, 1, 71960, 71983, 1, 71999, 72001, 2, 72096, 72103, 1, 72106, 72144, 1,
+    72161, 72163, 2, 72192, 72203, 11, 72204, 72242, 1, 72250, 72272, 22, 72284, 72329, 1,
+    72349, 72368, 19, 72369, 72440, 1, 72640, 72672, 1, 72704, 72712, 1, 72714, 72750, 1,
+    72768, 72818, 50, 72819, 72847, 1, 72960, 72966, 1, 72968, 72969, 1, 72971, 73008, 1,
+    73030, 73056, 26, 73057, 73061, 1, 73063, 73064, 1, 73066, 73097, 1, 73112, 73136, 24,
+    73137, 73179, 1, 73440, 73458, 1, 73474, 73476, 2, 73477, 73488, 1, 73490, 73523, 1,
+    73648, 73728, 80, 73729, 74649, 1, 74880, 75075, 1, 77712, 77808, 1, 77824, 78895, 1,
+    78913, 78918, 1, 78944, 82938, 1, 82944, 83526, 1, 90368, 90397, 1, 92160, 92728, 1,
+    92736, 92766, 1, 92784, 92862, 1, 92880, 92909, 1, 92928, 92975, 1, 92992, 92995, 1,
+    93027, 93047, 1, 93053, 93071, 1, 93504, 93548, 1, 93760, 93823, 1, 93856, 93880, 1,
+    93883, 93907, 1, 93952, 94026, 1, 94032, 94099, 67, 94100, 94111, 1, 94176, 94177, 1,
+    94179, 94194, 15, 94195, 94208, 13, 94209, 101589, 1, 101631, 101662, 1, 101760, 101874, 1,
+    110576, 110579, 1, 110581, 110587, 1, 110589, 110590, 1, 110592, 110882, 1, 110898, 110928, 30,
+    110929, 110930, 1, 110933, 110948, 15, 110949, 110951, 1, 110960, 111355, 1, 113664, 113770, 1,
+    113776, 113788, 1, 113792, 113800, 1, 113808, 113817, 1, 119808, 119892, 1, 119894, 119964, 1,
+    119966, 119967, 1, 119970, 119973, 3, 119974, 119977, 3, 119978, 119980, 1, 119982, 119993, 1,
+    119995, 119997, 2, 119998, 120003, 1, 120005, 120069, 1, 120071, 120074, 1, 120077, 120084, 1,
+    120086, 120092, 1, 120094, 120121, 1, 120123, 120126, 1, 120128, 120132, 1, 120134, 120138, 4,
+    120139, 120144, 1, 120146, 120485, 1, 120488, 120512, 1, 120514, 120538, 1, 120540, 120570, 1,
+    120572, 120596, 1, 120598, 120628, 1, 120630, 120654, 1, 120656, 120686, 1, 120688, 120712, 1,
+    120714, 120744, 1, 120746, 120770, 1, 120772, 120779, 1, 122624, 122654, 1, 122661, 122666, 1,
+    122928, 122989, 1, 123136, 123180, 1, 123191, 123197, 1, 123214, 123536, 322,
+    123537, 123565, 1, 123584, 123627, 1, 124112, 124139, 1, 124368, 124397, 1,
+    124400, 124608, 208, 124609, 124638, 1, 124640, 124642, 1, 124644, 124645, 1,
+    124647, 124653, 1, 124656, 124660, 1, 124670, 124671, 1, 124896, 124902, 1, 124904, 124907, 1,
+    124909, 124910, 1, 124912, 124926, 1, 124928, 125124, 1, 125184, 125251, 1,
+    125259, 126464, 1205, 126465, 126467, 1, 126469, 126495, 1, 126497, 126498, 1,
+    126500, 126503, 3, 126505, 126514, 1, 126516, 126519, 1, 126521, 126523, 2, 126530, 126535, 5,
+    126537, 126541, 2, 126542, 126543, 1, 126545, 126546, 1, 126548, 126551, 3, 126553, 126561, 2,
+    126562, 126564, 2, 126567, 126570, 1, 126572, 126578, 1, 126580, 126583, 1, 126585, 126588, 1,
+    126590, 126592, 2, 126593, 126601, 1, 126603, 126619, 1, 126625, 126627, 1, 126629, 126633, 1,
+    126635, 126651, 1, 131072, 173791, 1, 173824, 178205, 1, 178208, 183981, 1, 183984, 191456, 1,
+    191472, 192093, 1, 194560, 195101, 1, 196608, 201546, 1, 201552, 210041, 1]
+
+fn punct_ranges() -> [Int]:
+  return [33, 35, 1, 37, 42, 1, 44, 47, 1, 58, 59, 1, 63, 64, 1, 91, 93, 1, 95, 123, 28, 125, 161, 36,
+    167, 171, 4, 182, 183, 1, 187, 191, 4, 894, 903, 9, 1370, 1375, 1, 1417, 1418, 1,
+    1470, 1472, 2, 1475, 1478, 3, 1523, 1524, 1, 1545, 1546, 1, 1548, 1549, 1, 1563, 1565, 2,
+    1566, 1567, 1, 1642, 1645, 1, 1748, 1792, 44, 1793, 1805, 1, 2039, 2041, 1, 2096, 2110, 1,
+    2142, 2404, 262, 2405, 2416, 11, 2557, 2678, 121, 2800, 3191, 391, 3204, 3572, 368,
+    3663, 3674, 11, 3675, 3844, 169, 3845, 3858, 1, 3860, 3898, 38, 3899, 3901, 1, 3973, 4048, 75,
+    4049, 4052, 1, 4057, 4058, 1, 4170, 4175, 1, 4347, 4960, 613, 4961, 4968, 1, 5120, 5742, 622,
+    5787, 5788, 1, 5867, 5869, 1, 5941, 5942, 1, 6100, 6102, 1, 6104, 6106, 1, 6144, 6154, 1,
+    6468, 6469, 1, 6686, 6687, 1, 6816, 6822, 1, 6824, 6829, 1, 6990, 6991, 1, 7002, 7008, 1,
+    7037, 7039, 1, 7164, 7167, 1, 7227, 7231, 1, 7294, 7295, 1, 7360, 7367, 1, 7379, 8208, 829,
+    8209, 8231, 1, 8240, 8259, 1, 8261, 8273, 1, 8275, 8286, 1, 8317, 8318, 1, 8333, 8334, 1,
+    8968, 8971, 1, 9001, 9002, 1, 10088, 10101, 1, 10181, 10182, 1, 10214, 10223, 1,
+    10627, 10648, 1, 10712, 10715, 1, 10748, 10749, 1, 11513, 11516, 1, 11518, 11519, 1,
+    11632, 11776, 144, 11777, 11822, 1, 11824, 11855, 1, 11858, 11869, 1, 12289, 12291, 1,
+    12296, 12305, 1, 12308, 12319, 1, 12336, 12349, 13, 12448, 12539, 91, 42238, 42239, 1,
+    42509, 42511, 1, 42611, 42622, 11, 42738, 42743, 1, 43124, 43127, 1, 43214, 43215, 1,
+    43256, 43258, 1, 43260, 43310, 50, 43311, 43359, 48, 43457, 43469, 1, 43486, 43487, 1,
+    43612, 43615, 1, 43742, 43743, 1, 43760, 43761, 1, 44011, 64830, 20819, 64831, 65040, 209,
+    65041, 65049, 1, 65072, 65106, 1, 65108, 65121, 1, 65123, 65128, 5, 65130, 65131, 1,
+    65281, 65283, 1, 65285, 65290, 1, 65292, 65295, 1, 65306, 65307, 1, 65311, 65312, 1,
+    65339, 65341, 1, 65343, 65371, 28, 65373, 65375, 2, 65376, 65381, 1, 65792, 65794, 1,
+    66463, 66512, 49, 66927, 67671, 744, 67871, 67903, 32, 68176, 68184, 1, 68223, 68336, 113,
+    68337, 68342, 1, 68409, 68415, 1, 68505, 68508, 1, 68974, 69293, 319, 69328, 69461, 133,
+    69462, 69465, 1, 69510, 69513, 1, 69703, 69709, 1, 69819, 69820, 1, 69822, 69825, 1,
+    69952, 69955, 1, 70004, 70005, 1, 70085, 70088, 1, 70093, 70107, 14, 70109, 70111, 1,
+    70200, 70205, 1, 70313, 70612, 299, 70613, 70615, 2, 70616, 70731, 115, 70732, 70735, 1,
+    70746, 70747, 1, 70749, 70854, 105, 71105, 71127, 1, 71233, 71235, 1, 71264, 71276, 1,
+    71353, 71484, 131, 71485, 71486, 1, 71739, 72004, 265, 72005, 72006, 1, 72162, 72255, 93,
+    72256, 72262, 1, 72346, 72348, 1, 72350, 72354, 1, 72448, 72457, 1, 72673, 72769, 96,
+    72770, 72773, 1, 72816, 72817, 1, 73463, 73464, 1, 73539, 73551, 1, 73727, 74864, 1137,
+    74865, 74868, 1, 77809, 77810, 1, 92782, 92783, 1, 92917, 92983, 66, 92984, 92987, 1,
+    92996, 93549, 553, 93550, 93551, 1, 93847, 93850, 1, 94178, 113823, 19645, 121479, 121483, 1,
+    124415, 125278, 863, 125279, 125279, 1]
+
