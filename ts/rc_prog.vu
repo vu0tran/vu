@@ -25,8 +25,17 @@ import rc_imae
 import rc_imar
 import rc_dce
 import rc_rik
+import rc_rf
+import rc_rsv
+import rc_scopes
+import rc_psd
+import rc_brf
+import rc_rprune
+import rc_rfin
+import rc_vpmm
 import rc_irp
 import rc_ved
+import rc_gdefs
 import scan
 from scan import T_ASSIGN, T_COMMA, T_AND, T_OR, T_QQ, T_INC, T_DEC
 from rc_hir import Sp
@@ -554,6 +563,36 @@ fn walk_jsx_children(c: Ctx, var w: Walker, lst: Int):
 # taking each function by its node instead of its scope finds every function it finds (a scope
 # already taken or missing only rejects more, and a function taken stops the walk only below it),
 # so false means it finds none.
+# may_contain_react_code (oxlint 1.94's linter, from eslint-plugin-react-hooks' mayContainReactCode):
+# a file is compiled only when a top-level function is named like a component or hook (declared,
+# or a variable's function or arrow initializer), or is an anonymous default-exported function
+fn may_contain_react_code(c: Ctx, root: Int) -> Bool:
+  for s in items(c, root):
+    let k = nk(c, s)
+    if k == ast.N_FUNC:
+      let f = c.t.nd[s].f
+      if c.t.nd[s].d < 0 or (f & ast.M_DECLARE) != 0: continue
+      if c.t.nd[s].s < 0:
+        if (f & ast.M_DEFAULT) != 0: return true
+        continue
+      if is_react_name(nm(c, s)): return true
+    elif k == ast.N_VAR:
+      if (c.t.nd[s].d & ast.M_DECLARE) != 0: continue
+      for d in items(c, c.t.nd[s].a):
+        let id = c.t.nd[d].a
+        let init = c.t.nd[d].c
+        if init > 0 and nk(c, id) == ast.N_ID and is_react_name(nm(c, id)):
+          let x = rc_lower.without_parens(c, init)
+          if nk(c, x) == ast.N_FUNCEXPR or nk(c, x) == ast.N_ARROW: return true
+    elif k == ast.N_EXPORTDEFAULT:
+      let x = rc_lower.without_parens(c, c.t.nd[s].a)
+      if nk(c, x) == ast.N_FUNCEXPR or nk(c, x) == ast.N_ARROW: return true
+  return false
+
+# /^[A-Z]/ or /^use[A-Z0-9]/
+fn is_react_name(s: Str) -> Bool:
+  return is_component_name(s) or is_hook_name(s)
+
 fn any_candidates(c: Ctx, root: Int) -> Bool:
   var w = Walker()
   w.relaxed = true
@@ -717,6 +756,29 @@ fn compile_fn(c: Ctx, src: Source, var reg: rc_shapes.Registry) -> Result:
   swap(&e.reg, &reg)
   return r
 
+const os_debug = false
+
+fn has_start_memoize(f: rc_hir.HirFunction) -> Bool:
+  for ins in f.instructions:
+    match ins.value:
+      rc_hir.StartMemoize(_, _, _, _, _, _, _): return true
+      _: continue
+  return false
+
+# an effect hook's call (CallExpression's callee or MethodCall's property typed as one)
+fn calls_effect_hook(f: rc_hir.HirFunction, e: Env) -> Bool:
+  for ins in f.instructions:
+    var callee = -1
+    match ins.value:
+      rc_hir.CallExpression(c, _, _): callee = c.identifier
+      rc_hir.MethodCall(_, p, _, _): callee = p.identifier
+      _: continue
+    match e.types[e.identifiers[callee].type_]:
+      rc_hir.TFunction(sh, has, _, _):
+        if has and (sh == rc_gdefs.BUILT_IN_USE_EFFECT_HOOK_ID or sh == rc_gdefs.BUILT_IN_USE_LAYOUT_EFFECT_HOOK_ID or sh == rc_gdefs.BUILT_IN_USE_INSERTION_EFFECT_HOOK_ID): return true
+      _: continue
+  return false
+
 fn compile_in(c: Ctx, src: Source, var e: Env) -> Result:
   var events: [Diag] = []
   var f = rc_lower.lower(c, &e, src.node)
@@ -780,6 +842,21 @@ fn compile_in(c: Ctx, src: Source, var e: Env) -> Result:
     swap(&d, &jt[i])
     events.push(d)
   rc_valid1.validate_no_freezing_known_mutable_functions(f, &e)
+  # (oxlint 1.94: without useMemo/useCallback, and with react/todo and react/invariant off, the
+  # passes below report nothing that's shown: they're skipped)
+  if not c.todo_invariant and not has_start_memoize(f):
+    var sc0 = rc_valid2.validate_static_components(f, e)
+    for i in 0..sc0.len:
+      var d = rc_env.diag(0, "")
+      swap(&d, &sc0[i])
+      events.push(d)
+    if calls_effect_hook(f, e):
+      rc_irp.infer_reactive_places(&f, &e)
+      if e.failed: return Result(false, take_thrown(&e), events)
+      rc_ved.validate_exhaustive_dependencies(&f, &e)
+      if e.failed: return Result(false, take_thrown(&e), events)
+    if e.errors.len > 0: return Result(false, take_errors(&e), events)
+    return Result(true, [], events)
   rc_irp.infer_reactive_places(&f, &e)
   if e.failed: return Result(false, take_thrown(&e), events)
   rc_ved.validate_exhaustive_dependencies(&f, &e)
@@ -790,7 +867,58 @@ fn compile_in(c: Ctx, src: Source, var e: Env) -> Result:
     var d = rc_env.diag(0, "")
     swap(&d, &sc[i])
     events.push(d)
-  # (the reactive scope passes are ported next)
+  rc_rsv.infer_reactive_scope_variables(f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  # (memoize_fbt_and_macro_operands_in_same_scope is not ported: it only touches fbt/fbs and
+  # custom macro operands; outline_jsx and name_anonymous_functions are off by default)
+  if os_debug: rc_scopes.dump_hir(f, e, "rsv")
+  rc_scopes.outline_functions(&f, &e, {})
+  rc_scopes.align_method_call_scopes(&f, &e)
+  rc_scopes.align_object_method_scopes(&f, &e)
+  rc_scopes.prune_unused_labels_hir(&f)
+  rc_scopes.align_reactive_scopes_to_block_scopes_hir(&f, &e)
+  rc_scopes.merge_overlapping_reactive_scopes_hir(&f, &e)
+  rc_scopes.assert_valid_block_nesting(f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_scopes.build_reactive_scope_terminals_hir(&f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_scopes.assert_valid_block_nesting(f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_scopes.flatten_reactive_loops_hir(&f)
+  rc_scopes.flatten_scopes_with_hooks_or_use_hir(&f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  if os_debug: rc_scopes.dump_hir(f, e, "scopes")
+  rc_scopes.assert_terminal_successors_exist(f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_scopes.assert_terminal_preds_exist(f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_psd.propagate_scope_dependencies_hir(&f, &e)
+  var rf = rc_brf.build_reactive_function(f, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  # (assert_well_formed_break_targets returns nothing: an assertion that can't fail the compile)
+  rc_brf.prune_unused_labels(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_brf.assert_scope_instructions_within_scopes(rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_rprune.prune_non_escaping_scopes(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_rprune.prune_non_reactive_dependencies(&rf, &e)
+  rc_rprune.prune_unused_scopes(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_rprune.merge_reactive_scopes_that_invalidate_together(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_rprune.prune_always_invalidating_scopes(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_rfin.propagate_early_returns(&rf, &e)
+  rc_rfin.prune_unused_lvalues(&rf, &e)
+  rc_rfin.promote_used_temporaries(&rf, &e)
+  rc_rfin.extract_scope_declarations_from_destructuring(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  # (stabilize_block_ids only renumbers labels for codegen)
+  rc_rfin.rename_variables(&rf, &e)
+  rc_rfin.prune_hoisted_contexts(&rf, &e)
+  if e.failed: return Result(false, take_thrown(&e), events)
+  rc_vpmm.validate_preserved_manual_memoization(rf, &e)
   if e.errors.len > 0: return Result(false, take_errors(&e), events)
   return Result(true, [], events)
 

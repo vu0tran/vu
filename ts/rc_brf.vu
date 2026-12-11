@@ -1,0 +1,826 @@
+# BuildReactiveFunction (oxc_react_compiler react_compiler_reactive_scopes/build_reactive_function.rs):
+# the HIR's control-flow graph back into a tree (rc_rf.RF) of blocks, scopes and terminals, value
+# blocks (logical, ternary, optional, sequence) becoming nested reactive values. Also
+# PruneUnusedLabels (prune_unused_labels.rs) and AssertScopeInstructionsWithinScopes
+# (assert_scope_instructions_within_scopes.rs). Names follow the Rust source; a Rust Err becomes
+# rc_env.throw and an early return (the caller checks e.failed).
+
+import rc_hir
+import rc_env
+import rc_diags
+import rc_visit
+import rc_ops
+import rc_rf
+from rc_hir import HirFunction, Place, Sp, InstrValue, Terminal
+from rc_env import Env, Diag
+from rc_rf import RF, RStmt, RInstr, RVal, RTerm, RCase, VInstr, VLogical, VCond, VSeq, VOpt
+
+# ---- diagnostics not in rc_diags
+
+fn expected_branch_terminal(terminal_kind: Str, actual: Str) -> Diag:
+  return rc_env.diag(rc_env.EC_INVARIANT, "Expected a branch terminal for {terminal_kind} test block, got {actual}")
+
+fn instruction_in_completed_scope(id: Int, scope_id: Int) -> Diag:
+  return rc_env.with_help(rc_env.diag(rc_env.EC_INVARIANT, "Encountered an instruction that should be part of a scope, but where that scope has already completed"), "Instruction [{id}] is part of scope @{scope_id}, but that scope has already completed")
+
+# ---- Context
+
+# ControlFlowTarget: kind CF_IF / CF_SWITCH / CF_CASE / CF_LOOP (continue_block, loop_block -1 none,
+# owns_loop for a loop)
+const CF_IF = 0
+const CF_SWITCH = 1
+const CF_CASE = 2
+const CF_LOOP = 3
+
+type CFT:
+  kind: Int
+  block: Int
+  continue_block: Int
+  loop_block: Int
+  owns_loop: Bool
+  id: Int
+
+# (the Rust sets are only queried, never iterated: maps are enough)
+type Ctx:
+  next_schedule_id: Int = 0
+  emitted: {Int: Bool} = {}
+  scope_fallthroughs: {Int: Bool} = {}
+  scheduled: {Int: Bool} = {}
+  catch_handlers: {Int: Bool} = {}
+  control_flow_stack: [CFT] = []
+
+fn reachable(f: HirFunction, id: Int) -> Bool:
+  match f.body.blocks[id].terminal:
+    rc_hir.Unreachable(_, _): return false
+    _: return true
+  return true
+
+fn schedule(var cx: Ctx, var e: Env, block: Int, target_type: Str) -> Int:
+  let id = cx.next_schedule_id
+  cx.next_schedule_id += 1
+  if block in cx.scheduled:
+    rc_env.throw(&e, rc_diags.break_block_already_scheduled("{block}"))
+    return -1
+  cx.scheduled[block] = true
+  var k = -1
+  if target_type == "if": k = CF_IF
+  elif target_type == "switch": k = CF_SWITCH
+  elif target_type == "case": k = CF_CASE
+  else:
+    rc_env.throw(&e, rc_diags.unknown_target_type(target_type))
+    return -1
+  cx.control_flow_stack.push(CFT(k, block, -1, -1, false, id))
+  return id
+
+fn schedule_loop(var cx: Ctx, var e: Env, fallthrough_block: Int, continue_block: Int, loop_block: Int) -> Int:
+  let id = cx.next_schedule_id
+  cx.next_schedule_id += 1
+  cx.scheduled[fallthrough_block] = true
+  if continue_block in cx.scheduled:
+    rc_env.throw(&e, rc_diags.continue_block_already_scheduled("{continue_block}"))
+    return -1
+  cx.scheduled[continue_block] = true
+  var owns_loop = false
+  if loop_block >= 0:
+    owns_loop = not (loop_block in cx.scheduled)
+    cx.scheduled[loop_block] = true
+  cx.control_flow_stack.push(CFT(CF_LOOP, fallthrough_block, continue_block, loop_block, owns_loop, id))
+  return id
+
+fn unschedule(var cx: Ctx, var e: Env, schedule_id: Int):
+  let last = cx.control_flow_stack.pop()
+  if last.id != schedule_id:
+    rc_env.throw(&e, rc_diags.invariant_can_only_unschedule_last_target())
+    return
+  if last.kind == CF_LOOP:
+    cx.scheduled.remove(last.block)
+    cx.scheduled.remove(last.continue_block)
+    if last.owns_loop and last.loop_block >= 0: cx.scheduled.remove(last.loop_block)
+  else:
+    cx.scheduled.remove(last.block)
+
+fn unschedule_all(var cx: Ctx, var e: Env, schedule_ids: [Int]):
+  var i = schedule_ids.len - 1
+  while i >= 0:
+    unschedule(&cx, &e, schedule_ids[i])
+    if e.failed: return
+    i -= 1
+
+fn is_scheduled(cx: Ctx, block: Int) -> Bool:
+  return (block in cx.scheduled) or (block in cx.catch_handlers)
+
+# a break or continue target: block (-1: none) and its ReactiveTerminalTargetKind
+type Target:
+  block: Int
+  kind: Int
+
+fn get_break_target(cx: Ctx, block: Int) -> Target:
+  var has_preceding_loop = false
+  var i = cx.control_flow_stack.len - 1
+  while i >= 0:
+    let t = cx.control_flow_stack[i]
+    if t.block == block:
+      var kind = rc_rf.TK_LABELED
+      if t.kind == CF_LOOP:
+        if has_preceding_loop: kind = rc_rf.TK_LABELED
+        else: kind = rc_rf.TK_UNLABELED
+      elif i == cx.control_flow_stack.len - 1: kind = rc_rf.TK_IMPLICIT
+      return Target(t.block, kind)
+    has_preceding_loop = has_preceding_loop or t.kind == CF_LOOP
+    i -= 1
+  return Target(-1, 0)
+
+fn get_continue_target(cx: Ctx, block: Int) -> Target:
+  var has_preceding_loop = false
+  var i = cx.control_flow_stack.len - 1
+  while i >= 0:
+    let t = cx.control_flow_stack[i]
+    if t.kind == CF_LOOP and t.continue_block == block:
+      var kind = rc_rf.TK_UNLABELED
+      if has_preceding_loop: kind = rc_rf.TK_LABELED
+      elif i == cx.control_flow_stack.len - 1: kind = rc_rf.TK_IMPLICIT
+      return Target(t.block, kind)
+    has_preceding_loop = has_preceding_loop or t.kind == CF_LOOP
+    i -= 1
+  return Target(-1, 0)
+
+# ---- results of value blocks (values are RVal ids)
+
+type VBR:
+  block: Int
+  place: Place
+  value: Int
+  id: Int
+
+type TBR:
+  test: VBR
+  consequent: Int
+  alternate: Int
+  branch_sp: Sp
+
+type VTR:
+  value: Int
+  place: Place
+  fallthrough: Int
+  id: Int
+
+fn no_vbr() -> VBR:
+  return VBR(-1, rc_hir.place(-1, rc_hir.nosp()), -1, 0)
+
+fn no_vtr() -> VTR:
+  return VTR(-1, rc_hir.place(-1, rc_hir.nosp()), -1, 0)
+
+# ---- the driver
+
+fn build_reactive_function(f: HirFunction, var e: Env) -> RF:
+  var rf = RF()
+  var cx = Ctx()
+  rf.body = rc_rf.new_block(&rf)
+  for p in f.params: rf.params.push(rc_hir.Param(p.spread, p.place, p.sp))
+  rf.fn_type = f.fn_type
+  if f.has_self: rf.self_id = f.self_binding.identifier
+  rf.sp = f.sp
+  visit_block(f, &e, &cx, &rf, f.body.entry, rf.body)
+  return rf
+
+# a ReactiveInstruction for the HIR instruction iid (its value copied)
+fn hir_instr(f: HirFunction, var rf: RF, iid: Int) -> Int:
+  let ins = f.instructions[iid]
+  let v = rc_rf.add_val(&rf, VInstr(copy(ins.value)))
+  return rc_rf.add_instr(&rf, RInstr(ins.id, true, ins.lvalue, v, ins.sp))
+
+fn push_stmt(var rf: RF, b: Int, own s: RStmt):
+  let id = rc_rf.add_stmt(&rf, s)
+  rf.blocks[b].push(id)
+
+fn push_term(var rf: RF, b: Int, own t: RTerm, label: Int, sp: Sp):
+  let x = rc_rf.add_term(&rf, t)
+  push_stmt(&rf, b, RStmt(kind: rc_rf.ST_TERM, x: x, has_label: label >= 0, label: label, implicit: false, sp: sp))
+
+fn traverse_block(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, block_id: Int) -> Int:
+  let b = rc_rf.new_block(&rf)
+  visit_block(f, &e, &cx, &rf, block_id, b)
+  return b
+
+# (terminal.span().unwrap_or_default(): Span::default() is 0..0)
+fn source_sp(t: Terminal) -> Sp:
+  let sp = rc_visit.term_sp(t)
+  if sp.s < 0: return Sp(0, 0)
+  return sp
+
+fn visit_block(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, start: Int, out: Int):
+  var block_id = start
+  while true:
+    let bid = f.body.blocks[block_id].id
+    let tsp = source_sp(f.body.blocks[block_id].terminal)
+    if bid in cx.emitted:
+      rc_env.throw(&e, rc_diags.block_already_emitted("{bid}"))
+      return
+    cx.emitted[bid] = true
+    for iid in f.body.blocks[block_id].instructions:
+      let ri = hir_instr(f, &rf, iid)
+      push_stmt(&rf, out, RStmt(kind: rc_rf.ST_INSTR, x: ri))
+    var schedule_ids: [Int] = []
+    var next_block = -1
+    match f.body.blocks[block_id].terminal:
+      rc_hir.If(test, consequent, consequent_sp, alternate, alternate_sp, fallthrough, id, _):
+        var fallthrough_id = -1
+        if reachable(f, fallthrough) and not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        var alternate_id = -1
+        if alternate != fallthrough: alternate_id = alternate
+        if fallthrough_id >= 0:
+          schedule_ids.push(schedule(&cx, &e, fallthrough_id, "if"))
+          if e.failed: return
+        if is_scheduled(cx, consequent):
+          rc_env.throw(&e, rc_diags.if_consequent_already_scheduled("{consequent}"))
+          return
+        let cb = traverse_block(f, &e, &cx, &rf, consequent)
+        if e.failed: return
+        var ab = -1
+        if alternate_id >= 0:
+          if is_scheduled(cx, alternate_id):
+            rc_env.throw(&e, rc_diags.if_alternate_already_scheduled("{alternate_id}"))
+            return
+          ab = traverse_block(f, &e, &cx, &rf, alternate_id)
+          if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TIf(test, cb, consequent_sp, ab, alternate_sp, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.Switch(test, cases, fallthrough, id, _):
+        var fallthrough_id = -1
+        if reachable(f, fallthrough) and not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        if fallthrough_id >= 0:
+          schedule_ids.push(schedule(&cx, &e, fallthrough_id, "switch"))
+          if e.failed: return
+        var rcases: [RCase] = []
+        var ci = cases.len - 1
+        while ci >= 0:
+          let cs = cases[ci]
+          ci -= 1
+          let case_block_id = cs.block
+          if is_scheduled(cx, case_block_id):
+            if case_block_id != fallthrough:
+              rc_env.throw(&e, rc_diags.invariant_unexpected_switch_where_case_already_scheduled_and_block_not_fallthrough())
+              return
+            continue
+          let consequent = traverse_block(f, &e, &cx, &rf, case_block_id)
+          if e.failed: return
+          let csid = schedule(&cx, &e, case_block_id, "case")
+          if e.failed: return
+          schedule_ids.push(csid)
+          rcases.push(RCase(cs.has_test, cs.test, consequent, cs.sp))
+        var rev: [RCase] = []
+        var ri = rcases.len - 1
+        while ri >= 0:
+          rev.push(rcases[ri])
+          ri -= 1
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TSwitch(test, rev, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.DoWhile(loop_block, loop_sp, test, fallthrough, id, sp):
+        var fallthrough_id = -1
+        if not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        var loop_id = -1
+        if not is_scheduled(cx, loop_block) and loop_block != fallthrough: loop_id = loop_block
+        schedule_ids.push(schedule_loop(&cx, &e, fallthrough, test, loop_block))
+        if e.failed: return
+        if loop_id < 0:
+          rc_env.throw(&e, rc_diags.invariant_unexpected_do_while_where_loop_already_scheduled())
+          return
+        let body = traverse_block(f, &e, &cx, &rf, loop_id)
+        if e.failed: return
+        let tr = visit_value_block(f, &e, &cx, &rf, test, sp, -1)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TDoWhile(body, loop_sp, tr.value, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.While(test, loop_block, loop_sp, fallthrough, id, sp):
+        var fallthrough_id = -1
+        if reachable(f, fallthrough) and not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        var loop_id = -1
+        if not is_scheduled(cx, loop_block) and loop_block != fallthrough: loop_id = loop_block
+        schedule_ids.push(schedule_loop(&cx, &e, fallthrough, test, loop_block))
+        if e.failed: return
+        let tr = visit_value_block(f, &e, &cx, &rf, test, sp, -1)
+        if e.failed: return
+        if loop_id < 0:
+          rc_env.throw(&e, rc_diags.invariant_unexpected_while_where_loop_already_scheduled())
+          return
+        let body = traverse_block(f, &e, &cx, &rf, loop_id)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TWhile(tr.value, body, loop_sp, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.For(init, test, update, loop_block, loop_sp, fallthrough, id, sp):
+        var loop_id = -1
+        if not is_scheduled(cx, loop_block) and loop_block != fallthrough: loop_id = loop_block
+        var fallthrough_id = -1
+        if not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        var continue_block = test
+        if update >= 0: continue_block = update
+        schedule_ids.push(schedule_loop(&cx, &e, fallthrough, continue_block, loop_block))
+        if e.failed: return
+        let ir = visit_value_block(f, &e, &cx, &rf, init, sp, -1)
+        if e.failed: return
+        let init_value = value_block_result_to_sequence(&rf, ir, sp)
+        let tr = visit_value_block(f, &e, &cx, &rf, test, sp, -1)
+        if e.failed: return
+        var upd = -1
+        if update >= 0:
+          let ur = visit_value_block(f, &e, &cx, &rf, update, sp, -1)
+          if e.failed: return
+          upd = ur.value
+        if loop_id < 0:
+          rc_env.throw(&e, rc_diags.invariant_unexpected_where_loop_already_scheduled())
+          return
+        let body = traverse_block(f, &e, &cx, &rf, loop_id)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TFor(init_value, tr.value, upd, body, loop_sp, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.ForOf(init, test, loop_block, loop_sp, left_sp, fallthrough, id, sp):
+        var loop_id = -1
+        if not is_scheduled(cx, loop_block) and loop_block != fallthrough: loop_id = loop_block
+        var fallthrough_id = -1
+        if not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        schedule_ids.push(schedule_loop(&cx, &e, fallthrough, init, loop_block))
+        if e.failed: return
+        let ir = visit_value_block(f, &e, &cx, &rf, init, sp, -1)
+        if e.failed: return
+        let init_value = value_block_result_to_sequence(&rf, ir, sp)
+        let tr = visit_value_block(f, &e, &cx, &rf, test, sp, -1)
+        if e.failed: return
+        let test_value = value_block_result_to_sequence(&rf, tr, sp)
+        if loop_id < 0:
+          rc_env.throw(&e, rc_diags.invariant_unexpected_where_loop_already_scheduled_2())
+          return
+        let body = traverse_block(f, &e, &cx, &rf, loop_id)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TForOf(init_value, test_value, body, loop_sp, left_sp, id, sp), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.ForIn(init, loop_block, loop_sp, left_sp, fallthrough, id, sp):
+        var loop_id = -1
+        if not is_scheduled(cx, loop_block) and loop_block != fallthrough: loop_id = loop_block
+        var fallthrough_id = -1
+        if not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        schedule_ids.push(schedule_loop(&cx, &e, fallthrough, init, loop_block))
+        if e.failed: return
+        let ir = visit_value_block(f, &e, &cx, &rf, init, sp, -1)
+        if e.failed: return
+        let init_value = value_block_result_to_sequence(&rf, ir, sp)
+        if loop_id < 0:
+          rc_env.throw(&e, rc_diags.invariant_unexpected_where_loop_already_scheduled_3())
+          return
+        let body = traverse_block(f, &e, &cx, &rf, loop_id)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TForIn(init_value, body, loop_sp, left_sp, id, sp), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.Label(label_block, block_sp, fallthrough, id, _):
+        var fallthrough_id = -1
+        if reachable(f, fallthrough) and not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        if fallthrough_id >= 0:
+          schedule_ids.push(schedule(&cx, &e, fallthrough_id, "if"))
+          if e.failed: return
+        if is_scheduled(cx, label_block):
+          rc_env.throw(&e, rc_diags.invariant_unexpected_label_where_block_already_scheduled())
+          return
+        let body = traverse_block(f, &e, &cx, &rf, label_block)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TLabel(body, block_sp, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.Sequence(_, fallthrough, _, sp):
+        next_block = value_terminal_stmt(f, &e, &cx, &rf, block_id, fallthrough, sp, out)
+        if e.failed: return
+      rc_hir.Optional(_, _, fallthrough, _, sp):
+        next_block = value_terminal_stmt(f, &e, &cx, &rf, block_id, fallthrough, sp, out)
+        if e.failed: return
+      rc_hir.Ternary(_, fallthrough, _, sp):
+        next_block = value_terminal_stmt(f, &e, &cx, &rf, block_id, fallthrough, sp, out)
+        if e.failed: return
+      rc_hir.Logical(_, _, fallthrough, _, sp):
+        next_block = value_terminal_stmt(f, &e, &cx, &rf, block_id, fallthrough, sp, out)
+        if e.failed: return
+      rc_hir.Goto(goto_block, variant, id, _):
+        if variant == rc_hir.GV_BREAK:
+          let st = visit_break(cx, &e, &rf, goto_block, id, tsp)
+          if e.failed: return
+          if st >= 0: rf.blocks[out].push(st)
+        elif variant == rc_hir.GV_CONTINUE:
+          let st = visit_continue(cx, &e, &rf, goto_block, id, tsp)
+          if e.failed: return
+          rf.blocks[out].push(st)
+      rc_hir.MaybeThrow(continuation, _, _, _, _, _):
+        if not is_scheduled(cx, continuation): next_block = continuation
+      rc_hir.Try(try_block, block_sp, has_binding, binding, handler, handler_sp, fallthrough, id, _):
+        var fallthrough_id = -1
+        if reachable(f, fallthrough) and not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+        if fallthrough_id >= 0:
+          schedule_ids.push(schedule(&cx, &e, fallthrough_id, "if"))
+          if e.failed: return
+        cx.catch_handlers[handler] = true
+        let tb = traverse_block(f, &e, &cx, &rf, try_block)
+        if e.failed: return
+        let hb = traverse_block(f, &e, &cx, &rf, handler)
+        if e.failed: return
+        unschedule_all(&cx, &e, schedule_ids)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TTry(tb, block_sp, has_binding, binding, hb, handler_sp, id), fallthrough_id, tsp)
+        next_block = fallthrough_id
+      rc_hir.Scope(fallthrough, scope_block, scope, _, _):
+        next_block = scope_stmt(f, &e, &cx, &rf, fallthrough, scope_block, scope, false, out)
+        if e.failed: return
+      rc_hir.PrunedScope(fallthrough, scope_block, scope, _, _):
+        next_block = scope_stmt(f, &e, &cx, &rf, fallthrough, scope_block, scope, true, out)
+        if e.failed: return
+      rc_hir.Return(value, _, id, _, _, _):
+        push_term(&rf, out, rc_rf.TReturn(value, id), -1, tsp)
+      rc_hir.Throw(value, id, _):
+        push_term(&rf, out, rc_rf.TThrow(value, id), -1, tsp)
+      rc_hir.Unreachable(_, _): nop()
+      rc_hir.Branch(test, consequent, alternate, _, id, _):
+        var cb = -1
+        if is_scheduled(cx, consequent):
+          cb = rc_rf.new_block(&rf)
+          let st = visit_break(cx, &e, &rf, consequent, id, tsp)
+          if e.failed: return
+          if st >= 0: rf.blocks[cb].push(st)
+        else:
+          cb = traverse_block(f, &e, &cx, &rf, consequent)
+          if e.failed: return
+        if is_scheduled(cx, alternate):
+          rc_env.throw(&e, rc_diags.invariant_unexpected_branch_where_alternate_already_scheduled())
+          return
+        let ab = traverse_block(f, &e, &cx, &rf, alternate)
+        if e.failed: return
+        push_term(&rf, out, rc_rf.TIf(test, cb, rc_hir.nosp(), ab, rc_hir.nosp(), id), -1, tsp)
+    if next_block < 0: return
+    block_id = next_block
+
+# Sequence / Optional / Ternary / Logical in a statement position: the value as one instruction
+fn value_terminal_stmt(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, block_id: Int, fallthrough: Int, sp: Sp, out: Int) -> Int:
+  var schedule_ids: [Int] = []
+  var fallthrough_id = -1
+  if not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+  if fallthrough_id >= 0:
+    schedule_ids.push(schedule(&cx, &e, fallthrough_id, "if"))
+    if e.failed: return -1
+  let r = visit_value_block_terminal(f, &e, &cx, &rf, block_id)
+  if e.failed: return -1
+  unschedule_all(&cx, &e, schedule_ids)
+  if e.failed: return -1
+  let ri = rc_rf.add_instr(&rf, RInstr(r.id, true, r.place, r.value, sp))
+  push_stmt(&rf, out, RStmt(kind: rc_rf.ST_INSTR, x: ri))
+  return fallthrough_id
+
+fn scope_stmt(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, fallthrough: Int, scope_block: Int, scope: Int, pruned: Bool, out: Int) -> Int:
+  var schedule_ids: [Int] = []
+  var fallthrough_id = -1
+  if not is_scheduled(cx, fallthrough): fallthrough_id = fallthrough
+  if fallthrough_id >= 0:
+    schedule_ids.push(schedule(&cx, &e, fallthrough_id, "if"))
+    if e.failed: return -1
+    cx.scope_fallthroughs[fallthrough_id] = true
+  if is_scheduled(cx, scope_block):
+    if pruned: rc_env.throw(&e, rc_diags.invariant_unexpected_scope_where_block_already_scheduled_2())
+    else: rc_env.throw(&e, rc_diags.invariant_unexpected_scope_where_block_already_scheduled())
+    return -1
+  let body = traverse_block(f, &e, &cx, &rf, scope_block)
+  if e.failed: return -1
+  unschedule_all(&cx, &e, schedule_ids)
+  if e.failed: return -1
+  let st = rc_rf.scope_stmt(&rf, scope, body, pruned)
+  rf.blocks[out].push(st)
+  return fallthrough_id
+
+fn hir_instrs(f: HirFunction, var rf: RF, iids: [Int]) -> [Int]:
+  var out: [Int] = []
+  for iid in iids: out.push(hir_instr(f, &rf, iid))
+  return out
+
+fn visit_value_block(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, block_id: Int, sp: Sp, fallthrough: Int) -> VBR:
+  let bid = f.body.blocks[block_id].id
+  let instructions = rc_rf.copy_ints(f.body.blocks[block_id].instructions)
+  if fallthrough >= 0 and block_id == fallthrough:
+    rc_env.throw(&e, rc_diags.unexpected_value_block_fallthrough("{block_id}"))
+    return no_vbr()
+  match f.body.blocks[block_id].terminal:
+    rc_hir.Branch(test, _, _, _, term_id, _):
+      if instructions.len == 0:
+        let v = rc_rf.add_val(&rf, VInstr(rc_hir.LoadLocal(test, test.sp)))
+        return VBR(bid, test, v, term_id)
+      return extract_value_block_result(f, &rf, e, instructions, bid)
+    rc_hir.Goto(_, _, _, _):
+      if instructions.len == 0:
+        rc_env.throw(&e, rc_diags.empty_goto("{block_id}", rc_hir.nosp()))
+        return no_vbr()
+      return extract_value_block_result(f, &rf, e, instructions, bid)
+    rc_hir.MaybeThrow(continuation, _, _, _, _, _):
+      let cb = f.body.blocks[continuation]
+      var cont_is_goto = false
+      match cb.terminal:
+        rc_hir.Goto(_, _, _, _): cont_is_goto = true
+        _: nop()
+      if cb.instructions.len == 0 and cont_is_goto:
+        return extract_value_block_result(f, &rf, e, instructions, cb.id)
+      let cont = visit_value_block(f, &e, &cx, &rf, continuation, sp, fallthrough)
+      if e.failed: return no_vbr()
+      return wrap_with_sequence(f, &rf, instructions, cont)
+    _: nop()
+  let init = visit_value_block_terminal(f, &e, &cx, &rf, block_id)
+  if e.failed: return no_vbr()
+  let init_instr = rc_rf.add_instr(&rf, RInstr(init.id, true, init.place, init.value, sp))
+  let final_result = visit_value_block(f, &e, &cx, &rf, init.fallthrough, sp, -1)
+  if e.failed: return no_vbr()
+  var all_instrs = hir_instrs(f, &rf, instructions)
+  all_instrs.push(init_instr)
+  let fid = final_result.id
+  let v = rc_rf.add_val(&rf, VSeq(all_instrs, fid, final_result.value))
+  return VBR(final_result.block, final_result.place, v, fid)
+
+# (actual: Rust prints the terminal's discriminant with Debug; this prints its kind)
+fn visit_test_block(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, test_block_id: Int, sp: Sp, terminal_kind: Str) -> TBR:
+  let test = visit_value_block(f, &e, &cx, &rf, test_block_id, sp, -1)
+  if e.failed: return TBR(no_vbr(), -1, -1, rc_hir.nosp())
+  match f.body.blocks[test.block].terminal:
+    rc_hir.Branch(_, consequent, alternate, _, _, bsp): return TBR(test, consequent, alternate, bsp)
+    _:
+      rc_env.throw(&e, expected_branch_terminal(terminal_kind, "Discriminant"))
+      return TBR(no_vbr(), -1, -1, rc_hir.nosp())
+  return TBR(no_vbr(), -1, -1, rc_hir.nosp())
+
+fn visit_value_block_terminal(f: HirFunction, var e: Env, var cx: Ctx, var rf: RF, block_id: Int) -> VTR:
+  match f.body.blocks[block_id].terminal:
+    rc_hir.Sequence(block, fallthrough, id, sp):
+      let br = visit_value_block(f, &e, &cx, &rf, block, sp, fallthrough)
+      if e.failed: return no_vtr()
+      return VTR(br.value, br.place, fallthrough, id)
+    rc_hir.Optional(optional, test, fallthrough, id, sp):
+      let tr = visit_test_block(f, &e, &cx, &rf, test, sp, "optional")
+      if e.failed: return no_vtr()
+      let consequent = visit_value_block(f, &e, &cx, &rf, tr.consequent, sp, fallthrough)
+      if e.failed: return no_vtr()
+      let ti = rc_rf.add_instr(&rf, RInstr(tr.test.id, true, tr.test.place, tr.test.value, tr.branch_sp))
+      let call = rc_rf.add_val(&rf, VSeq([ti], consequent.id, consequent.value))
+      let v = rc_rf.add_val(&rf, VOpt(call, optional))
+      return VTR(v, consequent.place, fallthrough, id)
+    rc_hir.Logical(op, test, fallthrough, id, sp):
+      let tr = visit_test_block(f, &e, &cx, &rf, test, sp, "logical")
+      if e.failed: return no_vtr()
+      let left_final = visit_value_block(f, &e, &cx, &rf, tr.consequent, sp, fallthrough)
+      if e.failed: return no_vtr()
+      let ti = rc_rf.add_instr(&rf, RInstr(tr.test.id, true, tr.test.place, tr.test.value, sp))
+      let left = rc_rf.add_val(&rf, VSeq([ti], left_final.id, left_final.value))
+      let right = visit_value_block(f, &e, &cx, &rf, tr.alternate, sp, fallthrough)
+      if e.failed: return no_vtr()
+      let v = rc_rf.add_val(&rf, VLogical(op, left, right.value))
+      return VTR(v, left_final.place, fallthrough, id)
+    rc_hir.Ternary(test, fallthrough, id, sp):
+      let tr = visit_test_block(f, &e, &cx, &rf, test, sp, "ternary")
+      if e.failed: return no_vtr()
+      let consequent = visit_value_block(f, &e, &cx, &rf, tr.consequent, sp, fallthrough)
+      if e.failed: return no_vtr()
+      let alternate = visit_value_block(f, &e, &cx, &rf, tr.alternate, sp, fallthrough)
+      if e.failed: return no_vtr()
+      let v = rc_rf.add_val(&rf, VCond(tr.test.value, consequent.value, alternate.value))
+      return VTR(v, consequent.place, fallthrough, id)
+    rc_hir.MaybeThrow(_, _, _, _, _, _):
+      rc_env.throw(&e, rc_diags.invariant_unexpected_maybe_throw_visit_value_block_terminal())
+      return no_vtr()
+    rc_hir.Label(_, _, _, _, _):
+      rc_env.throw(&e, rc_diags.todo_support_labeled_statements_combined_value_blocks_not_yet_implemented())
+      return no_vtr()
+    _:
+      rc_env.throw(&e, rc_diags.invariant_unsupported_terminal_kind_value_block())
+      return no_vtr()
+  return no_vtr()
+
+fn extract_value_block_result(f: HirFunction, var rf: RF, e: Env, instructions: [Int], block_id: Int) -> VBR:
+  let last_iid = instructions[instructions.len - 1]
+  let last = f.instructions[last_iid]
+  let head = instructions[0..instructions.len - 1]
+  let remaining = hir_instrs(f, &rf, head)
+  var value = -1
+  var place = last.lvalue
+  var done = false
+  match last.value:
+    rc_hir.StoreLocal(lv, sv, _):
+      if e.identifiers[lv.place.identifier].name_kind == 0:
+        value = rc_rf.add_val(&rf, VInstr(rc_hir.LoadLocal(sv, sv.sp)))
+        place = lv.place
+        done = true
+    _: nop()
+  if not done: value = rc_rf.add_val(&rf, VInstr(copy(last.value)))
+  let id = last.id
+  if remaining.len == 0: return VBR(block_id, place, value, id)
+  let v = rc_rf.add_val(&rf, VSeq(remaining, id, value))
+  return VBR(block_id, place, v, id)
+
+fn wrap_with_sequence(f: HirFunction, var rf: RF, instructions: [Int], own cont: VBR) -> VBR:
+  if instructions.len == 0: return cont
+  let ris = hir_instrs(f, &rf, instructions)
+  let v = rc_rf.add_val(&rf, VSeq(ris, cont.id, cont.value))
+  return VBR(cont.block, cont.place, v, cont.id)
+
+fn value_block_result_to_sequence(var rf: RF, result: VBR, sp: Sp) -> Int:
+  var instructions: [Int] = []
+  var inner = result.value
+  var more = true
+  while more:
+    more = false
+    match rf.vals[inner]:
+      VSeq(ins, _, v):
+        for x in ins: instructions.push(x)
+        inner = v
+        more = true
+      _: nop()
+  var same = false
+  match rf.vals[inner]:
+    VInstr(iv):
+      match iv:
+        rc_hir.LoadLocal(p, _): same = p.identifier == result.place.identifier
+        _: nop()
+    _: nop()
+  if not same:
+    instructions.push(rc_rf.add_instr(&rf, RInstr(result.id, true, result.place, inner, sp)))
+  let undef = rc_rf.add_val(&rf, VInstr(rc_hir.Primitive(rc_hir.Prim(1, false, 0.0, ""), sp)))
+  return rc_rf.add_val(&rf, VSeq(instructions, result.id, undef))
+
+# a break statement's id (-1: none, an implicit break out of a scope)
+fn visit_break(cx: Ctx, var e: Env, var rf: RF, block: Int, id: Int, sp: Sp) -> Int:
+  let t = get_break_target(cx, block)
+  if t.block < 0:
+    rc_env.throw(&e, rc_diags.expected_break_target("{block}"))
+    return -1
+  if t.block in cx.scope_fallthroughs:
+    if t.kind != rc_rf.TK_IMPLICIT:
+      rc_env.throw(&e, rc_diags.invariant_expected_reactive_scope_implicitly_break_fallthrough())
+    return -1
+  let x = rc_rf.add_term(&rf, rc_rf.TBreak(t.block, id, t.kind))
+  return rc_rf.add_stmt(&rf, RStmt(kind: rc_rf.ST_TERM, x: x, sp: sp))
+
+fn visit_continue(cx: Ctx, var e: Env, var rf: RF, block: Int, id: Int, sp: Sp) -> Int:
+  let t = get_continue_target(cx, block)
+  if t.block < 0:
+    rc_env.throw(&e, rc_diags.expected_continue_target("{block}"))
+    return -1
+  let x = rc_rf.add_term(&rf, rc_rf.TContinue(t.block, id, t.kind))
+  return rc_rf.add_stmt(&rf, RStmt(kind: rc_rf.ST_TERM, x: x, sp: sp))
+
+# ---- PruneUnusedLabels: a label terminal nothing breaks to (labeled) is replaced by its block's
+# statements; another terminal's unused label becomes implicit. (The Rust state is a set only
+# queried; the transform visits terminals after their blocks.)
+
+fn prune_unused_labels(var rf: RF, var e: Env):
+  var labels: {Int: Bool} = {}
+  pul_block(&rf, rf.body, &labels)
+
+fn pul_block(var rf: RF, b: Int, var labels: {Int: Bool}):
+  let stmts = rc_rf.block_stmts(rf, b)
+  var out: [Int] = []
+  var changed = false
+  for sid in stmts:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_SCOPE or k == rc_rf.ST_PRUNED:
+      pul_block(&rf, rf.stmts[sid].block, &labels)
+      out.push(sid)
+    elif k == rc_rf.ST_TERM:
+      let x = rf.stmts[sid].x
+      for cb in rc_rf.term_blocks(rf.terms[x]): pul_block(&rf, cb, &labels)
+      match rf.terms[x]:
+        rc_rf.TBreak(target, _, kind):
+          if kind == rc_rf.TK_LABELED: labels[target] = true
+        rc_rf.TContinue(target, _, kind):
+          if kind == rc_rf.TK_LABELED: labels[target] = true
+        _: nop()
+      let reachable_label = rf.stmts[sid].has_label and (rf.stmts[sid].label in labels)
+      var flat = -1
+      match rf.terms[x]:
+        rc_rf.TLabel(lb, _, _):
+          if not reachable_label: flat = lb
+        _: nop()
+      if flat >= 0:
+        for s2 in rc_rf.block_stmts(rf, flat): out.push(s2)
+        rf.blocks[flat] = []
+        changed = true
+      else:
+        if not reachable_label and rf.stmts[sid].has_label: rf.stmts[sid].implicit = true
+        out.push(sid)
+    else:
+      out.push(sid)
+  if changed: rf.blocks[b] = out
+
+# ---- AssertScopeInstructionsWithinScopes
+
+fn assert_scope_instructions_within_scopes(rf: RF, var e: Env):
+  var existing: {Int: Bool} = {}
+  find_all_scopes(rf, rf.body, &existing)
+  var active: {Int: Bool} = {}
+  var err_id = -1
+  var err_scope = -1
+  check_block(rf, e, rf.body, existing, &active, &err_id, &err_scope)
+  if err_id >= 0 or err_scope >= 0: rc_env.throw(&e, instruction_in_completed_scope(err_id, err_scope))
+
+fn find_all_scopes(rf: RF, b: Int, var out: {Int: Bool}):
+  for sid in rf.blocks[b]:
+    let k = rf.stmts[sid].kind
+    if k == rc_rf.ST_SCOPE:
+      find_all_scopes(rf, rf.stmts[sid].block, &out)
+      out[rf.stmts[sid].scope] = true
+    elif k == rc_rf.ST_PRUNED:
+      find_all_scopes(rf, rf.stmts[sid].block, &out)
+    elif k == rc_rf.ST_TERM:
+      for cb in rc_rf.term_blocks(rf.terms[rf.stmts[sid].x]): find_all_scopes(rf, cb, &out)
+    # (instructions: the visitor's sequence values hold no scopes)
+
+# (the last error found wins, as the Rust overwrites state.error)
+fn check_place(e: Env, id: Int, p: Place, existing: {Int: Bool}, active: {Int: Bool}, var err_id: Int, var err_scope: Int):
+  let sid = e.identifiers[p.identifier].scope
+  if sid < 0: return
+  let r = e.scopes[sid].range
+  if id >= r.start and id < r.end and (sid in existing) and not (sid in active):
+    err_id = id
+    err_scope = sid
+
+fn check_value(rf: RF, e: Env, id: Int, v: Int, existing: {Int: Bool}, active: {Int: Bool}, var err_id: Int, var err_scope: Int):
+  match rf.vals[v]:
+    VOpt(inner, _): check_value(rf, e, id, inner, existing, active, &err_id, &err_scope)
+    VLogical(_, l, r):
+      check_value(rf, e, id, l, existing, active, &err_id, &err_scope)
+      check_value(rf, e, id, r, existing, active, &err_id, &err_scope)
+    VCond(t, c, a):
+      check_value(rf, e, id, t, existing, active, &err_id, &err_scope)
+      check_value(rf, e, id, c, existing, active, &err_id, &err_scope)
+      check_value(rf, e, id, a, existing, active, &err_id, &err_scope)
+    VSeq(ins, sid, inner):
+      for i in ins: check_value(rf, e, rf.instrs[i].id, rf.instrs[i].value, existing, active, &err_id, &err_scope)
+      check_value(rf, e, sid, inner, existing, active, &err_id, &err_scope)
+    VInstr(iv):
+      for p in rc_ops.value_operands(iv, e): check_place(e, id, p, existing, active, &err_id, &err_scope)
+
+fn check_block(rf: RF, e: Env, b: Int, existing: {Int: Bool}, var active: {Int: Bool}, var err_id: Int, var err_scope: Int):
+  for sid in rf.blocks[b]:
+    let st = rf.stmts[sid]
+    if st.kind == rc_rf.ST_INSTR:
+      let ins = rf.instrs[st.x]
+      check_value(rf, e, ins.id, ins.value, existing, active, &err_id, &err_scope)
+    elif st.kind == rc_rf.ST_SCOPE:
+      active[st.scope] = true
+      check_block(rf, e, st.block, existing, &active, &err_id, &err_scope)
+      active.remove(st.scope)
+    elif st.kind == rc_rf.ST_PRUNED:
+      check_block(rf, e, st.block, existing, &active, &err_id, &err_scope)
+    else:
+      check_term(rf, e, st.x, existing, &active, &err_id, &err_scope)
+
+# (ReactiveFunctionVisitor::traverse_terminal's order: For visits its loop block before its update)
+fn check_term(rf: RF, e: Env, x: Int, existing: {Int: Bool}, var active: {Int: Bool}, var err_id: Int, var err_scope: Int):
+  match rf.terms[x]:
+    rc_rf.TReturn(v, id): check_place(e, id, v, existing, active, &err_id, &err_scope)
+    rc_rf.TThrow(v, id): check_place(e, id, v, existing, active, &err_id, &err_scope)
+    rc_rf.TFor(init, test, upd, lb, _, id):
+      check_value(rf, e, id, init, existing, active, &err_id, &err_scope)
+      check_value(rf, e, id, test, existing, active, &err_id, &err_scope)
+      check_block(rf, e, lb, existing, &active, &err_id, &err_scope)
+      if upd >= 0: check_value(rf, e, id, upd, existing, active, &err_id, &err_scope)
+    rc_rf.TForOf(init, test, lb, _, _, id, _):
+      check_value(rf, e, id, init, existing, active, &err_id, &err_scope)
+      check_value(rf, e, id, test, existing, active, &err_id, &err_scope)
+      check_block(rf, e, lb, existing, &active, &err_id, &err_scope)
+    rc_rf.TForIn(init, lb, _, _, id, _):
+      check_value(rf, e, id, init, existing, active, &err_id, &err_scope)
+      check_block(rf, e, lb, existing, &active, &err_id, &err_scope)
+    rc_rf.TDoWhile(lb, _, test, id):
+      check_block(rf, e, lb, existing, &active, &err_id, &err_scope)
+      check_value(rf, e, id, test, existing, active, &err_id, &err_scope)
+    rc_rf.TWhile(test, lb, _, id):
+      check_value(rf, e, id, test, existing, active, &err_id, &err_scope)
+      check_block(rf, e, lb, existing, &active, &err_id, &err_scope)
+    rc_rf.TIf(test, c, _, a, _, id):
+      check_place(e, id, test, existing, active, &err_id, &err_scope)
+      check_block(rf, e, c, existing, &active, &err_id, &err_scope)
+      if a >= 0: check_block(rf, e, a, existing, &active, &err_id, &err_scope)
+    rc_rf.TSwitch(test, cases, id):
+      check_place(e, id, test, existing, active, &err_id, &err_scope)
+      for cs in cases:
+        if cs.has_test: check_place(e, id, cs.test, existing, active, &err_id, &err_scope)
+        if cs.block >= 0: check_block(rf, e, cs.block, existing, &active, &err_id, &err_scope)
+    rc_rf.TLabel(b, _, _): check_block(rf, e, b, existing, &active, &err_id, &err_scope)
+    rc_rf.TTry(b, _, hb, binding, h, _, id):
+      check_block(rf, e, b, existing, &active, &err_id, &err_scope)
+      if hb: check_place(e, id, binding, existing, active, &err_id, &err_scope)
+      check_block(rf, e, h, existing, &active, &err_id, &err_scope)
+    _: nop()
+
+fn nop():
+  return

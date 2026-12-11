@@ -36,6 +36,7 @@ and how well; this file says where things are. Keep it current when you move thi
 | `lout.vu` | reporters (`Diag`, `Lab`, `Rec`, `make_rec`) |
 | `lpart.vu` | `.vue`/`.astro`/`.svelte` script sections |
 | `ltsgo.vu` | type-aware rules via tsgolint |
+| `rc_*.vu` | react(...) compiler rules: oxc_react_compiler 1.94 ported (`rc_prog.lint` runs the pipeline; lowering `rc_lower`, SSA `rc_ssa`, effects `rc_imae`/`rc_imar`, reactive scopes `rc_rsv`/`rc_scopes`/`rc_psd`, the reactive function `rc_rf`/`rc_brf`/`rc_rprune`/`rc_rfin`, preserve-manual-memoization `rc_vpmm`; below, "preserve-manual-memoization natively") |
 | `ljs.vu`, `lhost.vu`, `jsplug/` | JS plugins in node processes (`jsplug/estree.js` turns vlint's tree into oxc's ESTree; `gen_host.py --snapshot` the host's startup snapshot, embedded by ljs_glue.c) |
 | `fixgen.vu` | `--fix` code printed as oxc_codegen prints it |
 | `lmeta.vu` | generated rule table (`M_*` rule ids, categories, fixability) |
@@ -2145,7 +2146,7 @@ On the copy, the JS plugin 139 diagnostics, the native rules 187; 80 match by sp
 | purity | | | 6 | `new Date()` impure natively, not in 7.1.1 (`Date.now()`, `Math.random()` are in both) |
 | refs | 3 | 1 | 3 | the two versions' ValidateNoRefAccessInRender |
 | memo-dependencies | 1 | 6 | 1 | the two versions' ValidateExhaustiveDependencies |
-| preserve-manual-memoization | | 1 | | not implemented natively (it needs the reactive scopes pipeline) |
+| preserve-manual-memoization | | 1 | | not implemented natively then (it needs the reactive scopes pipeline; ported 2026-12-10, below) |
 | use-memo, static-components, no-deriving-state-in-effects | 4 | | | |
 
 And of the 80 that match by span, 77 have another description: oxc rewrote them (and
@@ -2238,7 +2239,7 @@ on; counts are diagnostics, JS 139, native 187):
 | memo-dependencies: a local of the callback (a self-referencing arrow, a `let` set in a nested function, a `setTimeout` id) said to be missing | 3 | 7.1.1's false positives |
 | memo-dependencies in a function the port bails out of (a try without catch, a finally) | 2 | the port's gap: 7.1.1 records a lowering Todo and goes on validating; the port stops at the first |
 | memo-dependencies at another place in the same list, refs at another span | 1, 1 | presentation (the native-only rows above are their other halves) |
-| preserve-manual-memoization | 1 | not ported (stays in node) |
+| preserve-manual-memoization | 1 | not ported then (stays in node; ported 2026-12-10, below) |
 | refs in a function with an exhaustive-deps suppression (with directives kept) | 2 | the port's (it skipped the function): fixed, see Suppressions |
 
 Not fixed, and why: throw inside try and going on after a lowering Todo are the two places where
@@ -2777,6 +2778,60 @@ reference's mapper made once (days, about 1% of the checks, a tenth of a second 
 the ones worth a gate. (B): a by-file loader saves nothing (95% of the bytes are parsed anyway); a
 by-statement one about 3% of the instructions and 0.8-2.6 s of the modeled job, for six to eight
 weeks and a binder that must find every declaration a name can reach before the check starts.
+
+### preserve-manual-memoization natively: the reactive scopes pipeline (2026-12-10)
+
+`react(preserve-manual-memoization)` (and `react-hooks-js/preserve-manual-memoization`, np_native(0)
+index 5) runs on the rest of oxc_react_compiler's pipeline, ported from oxlint 1.94 (the version
+the other compiler rules track; 1.79 differs, and panics in merge_consecutive_blocks on the
+fixture corpus). After validate_static_components, rc_prog.lint runs, in pipeline.rs's order:
+
+| pass | where |
+|---|---|
+| infer_reactive_scope_variables | rc_rsv (already there) |
+| outline_functions | rc_scopes (`_temp`, `_temp2` names in `Env.outlined`) |
+| align_method_call_scopes, align_object_method_scopes, prune_unused_labels_hir, align_reactive_scopes_to_block_scopes_hir, merge_overlapping_reactive_scopes_hir, build_reactive_scope_terminals_hir, flatten_reactive_loops_hir, flatten_scopes_with_hooks_or_use_hir, the asserts between them | rc_scopes |
+| propagate_scope_dependencies_hir | rc_psd (1.94: assumed-invoked functions only in unconditional blocks, `rc_dom.compute_unconditional_blocks_or_none`; a dependency path cut at `.current` in an inner function) |
+| build_reactive_function | rc_brf (`RF.self_id` for a named function expression's own name) |
+| prune_unused_labels, assert_scope_instructions_within_scopes, prune_non_escaping_scopes, prune_non_reactive_dependencies, prune_unused_scopes, merge_reactive_scopes_that_invalidate_together (1.94's manual-memo merging and inherit_dependencies), prune_always_invalidating_scopes | rc_rprune |
+| propagate_early_returns, prune_unused_lvalues, promote_used_temporaries (1.94's hook results), extract_scope_declarations_from_destructuring, rename_variables, prune_hoisted_contexts | rc_rfin |
+| validate_preserved_manual_memoization | rc_vpmm (its own help texts: one space after "preserved.", unlike rc_diags) |
+
+Not ported, and why it doesn't change a diagnostic:
+- memoize_fbt_and_macro_operands_in_same_scope: only fbt and macro tags (`fbt`, `fbs`, configured
+  macros), which merge scopes for codegen.
+- stabilize_block_ids: renumbers labels for the printed code.
+- assert_well_formed_break_targets: reports nothing in 1.94.
+- outline_functions' `has_outer_lexical_reference` check: only a function nested in a
+  non-declaration root that names a binding outside the compiled function; not seen in the
+  fixtures or the probes (not proved irrelevant).
+
+1.94's linter behaviors it needed (rc_prog, rmore10):
+- `lint_skip_reactive_scope_passes`: unless react/todo or react/invariant is on (Ctx.todo_invariant,
+  from the severities and the JS alias's categories), a function without a StartMemoize runs only
+  validate_static_components, and irp+validate_exhaustive_dependencies if it calls an effect hook.
+- `may_contain_react_code` (`rc_prog.may_contain_react_code`, ANDed with any_candidates): a file is
+  compiled only when a top-level function or a variable's function/arrow initializer is named like a
+  component or hook, or `export default` is an anonymous function. `export default memo(function
+  X() {...})` alone isn't; this removed 7 rule-suppression and hooks diagnostics on the fixtures
+  that oxlint doesn't report either.
+- rc_imae: 1.94's hoisted function declarations (`IC.hfi`: the StoreContext of a hoisted function
+  doesn't report its own mutation).
+- rules.vu: pmm's diagnostics on one function keep the order reported in (the mutated dependency
+  before the unmemoized callback, as oxlint prints them).
+
+Fixed on the way: rc_pass1.inline_iifes made its Label terminal with the fallthrough and id swapped
+(an "Expected a break target" invariant once the scope passes ran).
+
+Checked: the saved probes (139, with 4 new `probes/pmm-*`), and the 1,846 React Compiler fixtures
+(scratch copy) against oxlint 1.94, with all 22 compiler rules on and with todo/invariant off: pmm
+14 = 14 diagnostics, identical; no react(...) diagnostic differs from oxlint that didn't before.
+Not checked: react-hooks-js/preserve-manual-memoization through a real 7.1.1 install
+(rh_native_test.sh; none was on this machine).
+
+Cost (instructions retired, the fixtures, median of 3): with todo/invariant on 1.234 G -> 1.615 G
+(every function runs the scope passes); with them off 1.231 G -> 1.272 G; the react plugin's
+defaults (pmm on) 1.230 G -> 1.271 G.
 
 ## Keeping the caches in CI
 

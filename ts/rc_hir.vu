@@ -148,6 +148,29 @@ type ManualMemoDep:
   path: [DepPathEntry]
   sp: Sp
 
+# ReactiveScopeDependency
+type ScopeDep:
+  identifier: Int
+  reactive: Bool
+  path: [DepPathEntry]
+  sp: Sp
+
+fn cp_path(xs: [DepPathEntry]) -> [DepPathEntry]:
+  var r: [DepPathEntry] = []
+  for x in xs: r.push(DepPathEntry(PropLit(x.property.is_num, x.property.s, x.property.num), x.computed, x.optional, x.sp))
+  return r
+
+fn cp_dep(d: ScopeDep) -> ScopeDep:
+  return ScopeDep(d.identifier, d.reactive, cp_path(d.path), d.sp)
+
+fn plit_eq(a: PropLit, b: PropLit) -> Bool:
+  return a.is_num == b.is_num and a.s == b.s
+
+# ReactiveScopeDeclaration
+type ScopeDecl:
+  identifier: Int
+  scope: Int
+
 # JsxAttribute: spread (argument) or attribute (name, place)
 type JsxAttr:
   spread: Bool

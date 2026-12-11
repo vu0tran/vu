@@ -16789,3 +16789,54 @@ change in time.
 **Tests:** the C and errors of 162 programs (the memo tests, the examples, vlint, vtsc, golint, the
 compiler, every 15th targeted test), the previous compiler against this one: all the same.
 run_memo.sh: 21 passed; run_quick.sh memo: 38 passed; run_pbuild.py: 2,017 passed.
+
+## vlint: react(preserve-manual-memoization) natively (branch vu-pmm)
+
+The rest of oxc_react_compiler 1.94's pipeline is ported: the HIR reactive-scope passes (rc_scopes),
+propagate_scope_dependencies_hir (rc_psd), build_reactive_function (rc_brf), the prune and merge
+passes (rc_rprune), the later passes (rc_rfin), and validate_preserved_manual_memoization (rc_vpmm).
+`react/preserve-manual-memoization` and `react-hooks-js/preserve-manual-memoization` now run
+natively; they used to be "not implemented" (the JS alias stayed in node). ts/NOTES.md
+("preserve-manual-memoization natively") has where each pass lives. Not ported:
+- memoize_fbt_and_macro_operands_in_same_scope (fbt and macros only);
+- stabilize_block_ids (codegen labels);
+- assert_well_formed_break_targets (reports nothing);
+- outline_functions' outer-lexical-reference check (not proved irrelevant; not seen).
+
+Also from 1.94:
+- the linter's skip of the scope passes when react/todo and react/invariant are off and a function has
+  no useMemo/useCallback;
+- its `may_contain_react_code` file gate;
+- hoisted function declarations in InferMutationAliasingEffects.
+
+Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
+
+**Checked** against oxlint 1.94:
+- The saved probes: 139 the same, the 4 new `probes/pmm-*` included.
+- The 1,846 React Compiler fixtures, with all 22 compiler rules on and again with todo/invariant off:
+  - pmm: 14 diagnostics, identical to oxlint's.
+  - Every other react(...) diagnostic: the same as before or now matching oxlint. 28 fewer differences with todo/invariant on, among them 7 hooks and rule-suppression false positives the file gate removed.
+- oxlint 1.79 gives the same pmm diagnostics on the probes, but it panics on the fixture corpus.
+- Not checked: the JS alias through an installed eslint-plugin-react-hooks 7.1.1 (none here).
+
+**Attack rounds** (new files, vlint against oxlint 1.94 and 1.79):
+1. Dependencies less or more specific than inferred, `ref.current`, no deps, setState, early returns,
+   optional chains, globals: pmm the same. Found 2 exhaustive-deps messages that differ (`ref`
+   for `ref.current`, `window` for `window.innerWidth`). They were already there before this change, aren't pmm, and are left; they were taken out of the probe.
+2. Variants of the fixtures' pmm errors (overlapping scopes, a hook between, a reassigned context,
+   optional/non-optional chains): the same.
+3. Loops, switch, computed keys, a non-inline callback, async, `React.useMemo`, chained memos, a nested
+   component, try/finally, labels: the same.
+4. The same files with todo/invariant off (the skip path): the same.
+5. The file gate (`memo(function ...)`, forwardRef, a suppression, `'use no memo'`, an object method,
+   an arrow hook, an anonymous default export): the same.
+6. The default output format on the fixtures: two files printed a function's two pmm diagnostics by
+   position, where oxlint prints them in the order they're reported. Fixed (rules.vu keeps the report order for this rule).
+7. Rest spreads, JSX deps, two mutated deps, a ref in deps, functional setState, `identity` then mutate,
+   useMemo inside JSX, a `let` assigned a memo: the same, default order too.
+
+**Measured** (instructions retired over the fixtures, median of 3):
+- With todo/invariant on: 1.234 G -> 1.615 G (+31%). Every function now runs the scope passes.
+- With them off: 1.231 G -> 1.272 G (+3.3%).
+- The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
+- Not measured on a large real repository.
