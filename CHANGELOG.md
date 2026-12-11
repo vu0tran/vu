@@ -17243,3 +17243,89 @@ runs).
 - staticcheck's suggested fixes; `GOSECGOVERSION`; taint with yaml sinks; call graphs over 32
   callers (map order upstream).
 - The `--fix` warning for an unparsable result lists only the first parse error.
+
+## vgolint: the long tail, nestif to zerologlint (branch vgl-tail2)
+
+On top of vgl-ssa2. golangci-lint 2.14.0's optional linters from nestif to zerologlint, 35 of
+them, each in its own `golint/t2_*.vu` behind one driver (`tail2.vu`, helpers in `t2.vu`):
+
+- **On the syntax and types:** nestif, nilnil, nlreturn, noinlineerr, nonamedreturns,
+  nosprintfhostport, paralleltest, perfsprint (all checks; fiximports is off in golangci-lint),
+  prealloc, promlinter (promlint v1.12.1's checks, strict, disabled-linters), protogetter,
+  reassign, recvcheck, sloglint, spancheck (on go/cfg's blocks, kinds added to `vet_g6`'s CB),
+  tagalign, tagliatelle, testableexamples, testifylint (all 25
+  checkers), testpackage, thelper, unqueryvet, usestdlibvars (its tables generated from its
+  mapping package), usetesting, varnamelen, wrapcheck, wsl_v5.
+- **On the SSA** (one build per package, shared with bodyclose and unparam): nilerr, nilnesserr,
+  noctx, rowserrcheck, sqlclosecheck, tparallel, zerologlint. buildssa's functions named `_` are
+  built for these (`gossa.build_blanks`), after the older SSA linters ran. wastedassign has its own
+  build: go/ssa's NaiveForm without noReturn facts (`gossa.build_pkg_naive`).
+- Settings as golangci-lint passes them, with its quirks: protogetter's `skip-any-generated` has
+  no effect (flag.BoolVar resets it); nlreturn's `block-size` defaults to 0; an empty YAML list
+  keeps the default (testpackage's `allow-packages`); unqueryvet's SQL builder checkers only run
+  when another enabled linter loads types (golangci-lint's syntax load mode leaves TypesInfo nil);
+  usetesting's Go 1.24 gate reads go.mod only. Errors golangci-lint stops with, to the byte:
+  nilnil's checked-types and reassign's pattern (Go's regexp error, `resyntax.check`) before the
+  run, the runner errors of testifylint, sloglint, testpackage and varnamelen, thelper's all-off.
+- Printing as upstream does: nestif's condition with `printer.Config{}` (no indentation),
+  protogetter's nodes with format.Node on a fresh FileSet (every position on line 0: `printer.vu`'s
+  `pos_for` keeps it, `t2.format_node_nopos`), noinlineerr's fix with printer.Fprint's tab padding
+  (`printer.fprint_tabs`), wrapcheck's types.ObjectString with parameter names.
+- golangci-lint's issue sort is pdqsort: `proc.vu` sorts that way when every issue comes from
+  spancheck or promlinter (for every linter it changed revive's order on one module).
+- tc: generic inference from `f(g())` with several results.
+
+**Parity** (text, JSON with SuggestedFixes, stderr, exit code; `CI=true --enable-only NAME`,
+limits off; each linter by default and with its settings changed):
+- Upstream testdata as modules, every linter that ships it (zerologlint's and spancheck's weren't in
+  the module cache: their own sources and tests instead): the same.
+- Real code: x/tools, Go's standard library and its tests, the 30-module http corpus and 12 more,
+  plus per linter: protobuf v1.36.12 and a grpc subset for protogetter (574 issues by default, up to
+  8,282 with settings), client_golang v1.22.0 for promlinter (60, strict 95), pq, sqlx, go-sqlmock,
+  pgx, bun, go-mssqldb for noctx/rowserrcheck/sqlclosecheck/unqueryvet, the OpenTelemetry SDK v1.44
+  for spancheck, zerolog, stripe-go/echo/kin-openapi/testify for the test linters. Largest counts:
+  nlreturn 11,647, testifylint 7,523 (one module), nestif 4,496, tagliatelle 3,838, varnamelen
+  5,976 (std with d1). The same, but for golangci-lint's own nondeterminism (below).
+- The 33 other than varnamelen and wsl_v5 together: x/tools 1,925 issues, std 2,926, redis 879,
+  the same; the seven batch-2 linters with every setting on: x/tools 1,224, the same.
+
+**Speed** (instructions retired; vgolint `--no-cache` against golangci-lint with an empty cache;
+M1, 2026-12-11): the 33 together on x/tools 11.6G against 46.4G, on std 7.0G against 41.9G; the 7
+linters on the shared SSA build add about 0.4G on x/tools (1.4G against 1.0G for nonamedreturns
+alone; golangci-lint 26.6G); spancheck alone 4.0G (it builds each
+called function's full signature for its regexes). The default set: x/tools 2.97G and std 2.90G,
+before and after.
+
+**Attack rounds** (hand-made modules per linter, rounds until one found nothing):
+- noctx: gossa skipped functions named `_`. rowserrcheck: duplicate issues, a package's own Rows
+  type counted. zerologlint: generic instantiations counted as zerolog's functions. spancheck: three
+  fixes (selector field vars, block kinds, sort). Then nothing; nilerr, tparallel, sqlclosecheck,
+  wastedassign and nilnesserr found nothing.
+- testpackage: `allow-packages: []` keeps `["main"]`. varnamelen: go/types records `[]T` for a
+  variadic `...T`. tagliatelle: identical issues collapsed, the IndexExpr text ending in ": ".
+  sloglint: module_go_minor needed an absolute dir. Then nothing; testifylint (2 rounds),
+  thelper, paralleltest (2), perfsprint, usetesting, testableexamples, tagalign found nothing.
+- noinlineerr: raw-string lines were de-indented and go/printer pads with tabs (corpora).
+  reassign: a bad pattern wasn't reported, then the message wasn't Go's. Then nothing; nilnil,
+  nlreturn, usestdlibvars, nosprintfhostport, recvcheck found nothing.
+- nestif: multi-line conditions were indented. protogetter: `use(d.Name)` reported (object
+  resolution wasn't computed for it), function literals and structs printed with positions.
+  promlinter: issue order at one position (pdqsort). unqueryvet: the stub module's replace
+  directives (a fixture mistake, not counted). Then nothing.
+
+**Upstream nondeterminism** (golangci-lint run 4-5 times, its output changes; vgolint picks one):
+varnamelen's and tagliatelle's issues on one line (map order), promlinter's order across packages
+with `uniq-by-line: false`, spancheck with two spans in one function.
+
+**Not done / not checked:**
+- unqueryvet's N+1, SQL injection and transaction-leak detectors (off by default; turning one on
+  gives the "settings not implemented yet" warning).
+- nestif with a multi-line composite literal in the condition (go/printer's spacing in it).
+- golangci-lint's crashes (varnamelen's `ignore-decls` panic stack line, tagalign on a tag of only
+  spaces, testifylint's go-require on mutually recursive helpers, where vgolint stops at depth 50);
+  tagliatelle's error text with the node's JSON; spancheck's `[WARN]` lines for invalid
+  signatures.
+- A bad setting together with a load error: vgolint reports the setting first.
+- JSON `Offset` in cgo files (vgolint-wide).
+- `rx.check`'s "missing closing ]" quotes the whole pattern where Go quotes from the `[`
+  (config validation; not changed here).

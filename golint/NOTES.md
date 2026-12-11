@@ -57,6 +57,38 @@ this file says where things are. Keep it current when you move things.
 
 To find a check: `grep -n 'SA4006\|"S1002"' *.vu`.
 
+## The long tail (tail2.vu, t2*.vu)
+
+The optional linters from nestif to zerologlint (golangci-lint 2.14.0's second half of the
+alphabet) each live in one `t2_NAME.vu` (a few under a shorter name: `t2_nonamed` nonamedreturns,
+`t2_parallel` paralleltest, `t2_testable` testableexamples, `t2_testify` testifylint, `t2_wasted`
+wastedassign, `t2_zerolog` zerologlint, `t2_rowserr`, `t2_sqlclose`, `t2_usvdata` usestdlibvars'
+generated tables, `t2_strcase` an ettle/strcase v0.2.0 port). `tail2.vu` is the driver:
+
+- `names()` (the ones on the syntax and types, run by `run` from main.lint_one with the package's
+  `vet.Walk`) and `ssa_names()` (on the SSA: `run_ssa`, sharing the one build per package with
+  bodyclose/unparam; `gossa.build_blanks` adds the functions named `_` after the others ran,
+  wastedassign uses `gossa.build_pkg_naive`: NaiveForm without noReturn facts). `cfg.tail2_names()`
+  lists them all for `implemented()`.
+- Errors golangci-lint stops with: `config_err` (pre-run, e.g. nilnil's checked-types, reassign's
+  pattern), `run_err` (the runner's two lines and exit 3: testifylint, sloglint, testpackage,
+  varnamelen), `build_err` (thelper's all-off fatal). `missing(c)` names settings not implemented
+  (unqueryvet's N+1/injection/tx-leak checks), printed with the skipped-linter warning.
+- `needs_resolve(c)`: linters that read go/parser's object resolution (`p.pobj`, `p.pdecl`).
+- `t2.vu`: shared helpers: settings (`sstrs`, `sbool`, ...), `ty`, `pkg_path`, `nm`,
+  `expr_string` (types.ExprString), `node_str`, `format_node_nopos` (format.Node with a fresh
+  FileSet: every position on line 0, so go/printer keeps everything on one line; printer.vu's
+  `pos_for` returns line 0 for it), `glob`, `module_go_minor`/`module_path` (an absolute dir).
+
+Things that bit: golangci-lint's issue sort is pdqsort, not stable; proc.vu emulates it only when
+every issue comes from spancheck or promlinter (doing it for all linters broke revive's order). In
+LoadModeSyntax (every enabled linter syntax-only) pass.TypesInfo is nil: unqueryvet's SQL builder
+checks only run when some enabled linter loads types (`t2_unqueryvet.types_loaded`). Settings
+lists that are empty in YAML keep the default slice (mapstructure). Several upstream analyzers
+report in Go map order (varnamelen, tagliatelle, promlinter with `uniq-by-line: false`, spancheck
+with two spans in one function): compare those with `uniq-by-line: false` as multisets
+(`cmpm.sh` in the scratch) and run golangci-lint several times before calling a difference a bug.
+
 ## Comparing with golangci-lint 2.14.0 on the monorepo
 
 The session's scratch `gocmp/` has the scripts: `cmp.sh TAG CONFIG PATTERN` (counts per linter, the

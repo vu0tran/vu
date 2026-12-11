@@ -541,7 +541,14 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | predeclared | 35 | yes (ignore, qualified-name) |
 | gocyclo | 31 | yes (min-complexity, `//gocyclo:ignore`) |
 
-Also: lll and depguard (as golangci-lint 2.14.0 runs them).
+Also: lll and depguard (as golangci-lint 2.14.0 runs them), and the long tail from nestif to
+zerologlint, with all their settings unless Not done says otherwise: nestif, nilerr, nilnesserr,
+nilnil, nlreturn, noctx, noinlineerr, nonamedreturns, nosprintfhostport, paralleltest, perfsprint,
+prealloc, promlinter, protogetter, reassign, recvcheck, rowserrcheck, sloglint, spancheck,
+sqlclosecheck, tagalign, tagliatelle, testableexamples, testifylint, testpackage, thelper,
+tparallel, unqueryvet, usestdlibvars, usetesting, varnamelen, wastedassign, wrapcheck, wsl_v5,
+zerologlint (nilerr, noctx, tparallel, rowserrcheck, sqlclosecheck, nilnesserr and zerologlint on
+the same SSA, wastedassign on its own naive build of it).
 
 Enabled linters that vgolint doesn't implement are skipped with one stderr warning
 (`VGOLINT_QUIET=1` silences it); nolintlint then doesn't judge directives naming them.
@@ -588,6 +595,14 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   nondeterminism (Not done).
   vgolint's SSA itself, against x/tools v0.50.0's `ssadump` on the 30 modules: 20,683 functions the
   same, 295 different, none of which changes an issue.
+- The long tail, nestif .. zerologlint (2026-12-11), against golangci-lint 2.14.0, each linter
+  alone (`--enable-only`, limits off), text, JSON with SuggestedFixes, stderr and exit code: its
+  upstream testdata as a module, hand-made adversarial modules, and real code (x/tools, Go's
+  standard library and its tests as modules, the http corpus, and modules the linter is about:
+  protobuf and grpc for protogetter, client_golang for promlinter, pq/sqlx/go-sqlmock/pgx for the
+  SQL ones, the OpenTelemetry SDK for spancheck, zerolog, stripe-go/echo/kin-openapi for the test
+  linters), by default and with settings changed: the same, but for what Not done lists. The 33
+  other than varnamelen and wsl_v5 at once: x/tools 1,925 issues, the standard library 2,926, redis 879, the same.
 - 16 command-line scenarios (subfolders, path prefix/abs, stats, json/checkstyle/sarif with
   severities, exit code, enable-only, groups, limits, `linters`, tests off, tab) and the diff modes
   (`--new`, `--new-from-rev`, `--whole-files`) against golangci-lint: identical but json's
@@ -624,6 +639,11 @@ costs the no-change run of x/text 99 ms where one entry took 54. Cached and unca
 the same byte for byte (stdout, stderr, exit code) on the 21 corpus modules under the four
 configs, cold and warm (168 runs), and on x/text, net and dns.
 
+Instructions retired (the measure that holds up on a loaded machine), `--no-cache` against
+golangci-lint with an empty cache, 2026-12-11: the long tail (the 33 linters other than varnamelen and
+wsl_v5) on x/tools 11.6G against 46.4G, on the standard library 7.0G against 41.9G. The default
+set's cost didn't change with them (x/tools 2.97G, std 2.90G, before and after).
+
 ## Tools
 
 `tools/gd.py` (default linters vs saved golangci-lint findings), `tools/cmp_cfg.py` (any config),
@@ -635,7 +655,26 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 ## Not done
 
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
-- revive's 82 non-default rules and the rest of the long tail.
+- revive's 82 non-default rules, and the optional linters before nestif in the alphabet that
+  aren't listed under Coverage.
+- The long tail (nestif .. zerologlint), where it differs from golangci-lint 2.14.0:
+  - unqueryvet's `check-n1-queries`, `check-sql-injection` and `check-tx-leaks` (off by default):
+    turning one on gives the "settings not implemented yet" warning.
+  - Where golangci-lint itself varies from run to run, vgolint picks one answer: varnamelen's and
+    tagliatelle's issues on one line (map order), promlinter's order across packages with
+    `uniq-by-line: false`, spancheck's two spans in one function, and the order of issues at one
+    position when spancheck or promlinter runs together with other linters.
+  - golangci-lint's crashes aren't reproduced: varnamelen's `ignore-decls` panic (the warning and
+    error lines are, the stack trace line isn't), tagalign on a tag made only of spaces (vgolint
+    accepts it), testifylint's go-require on mutually recursive helpers (vgolint stops at depth 50).
+  - tagliatelle's "unable to get field name" text where golangci-lint embeds the node's JSON.
+  - nestif with a multi-line composite literal in the condition: go/printer's spacing inside it.
+  - spancheck: the `[WARN]` lines for invalid signature settings; interface type strings for
+    custom regexes leave out parameter names.
+  - A bad setting (nilnil, reassign) is reported before loading, golangci-lint reports it after:
+    with a load error too, the order differs.
+  - In files that import "C", JSON `Offset` (golangci-lint counts in cgo's generated file; this is
+    vgolint-wide).
 - unparam: where golangci-lint itself varies from run to run, vgolint picks one answer. Two issues
   at one position (a result that is "always X" and "never used") come out of unparam's unstable
   sort in either order, so uniq-by-line keeps either; vgolint keeps "always X". A file in the
