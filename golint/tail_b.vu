@@ -6,12 +6,142 @@ import pkg
 import tc
 import cfg
 import doc
+import rx
+import scan
 import tail_core
 from tail_core import L
 
 fn names() -> [Str]:
-  return []
+  return ["gochecknoinits", "mnd"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
+  if cfg.is_enabled(c, "gochecknoinits"): gochecknoinits(g, &l, nodes)
+  if cfg.is_enabled(c, "mnd"): mnd(g, &l, p, c, nodes)
   tail_core.flush(&l, &issues)
+
+fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
+  return cfg.abs_path(c.cwd, p.paths[fi])
+
+# ---- gochecknoinits (golangci-lint's own)
+
+fn gochecknoinits(g: tc.Prog, var l: L, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  for n in nodes:
+    if t.k[n] != ast.N_FUNCDECL: continue
+    if tail_core.nm(t, t.b[n]) != "init": continue
+    if t.a[n] >= 0 and fields_count(t, t.a[n]) > 0: continue
+    tail_core.report(g, &l, n, t.pos[n], "gochecknoinits", "don't use `init` function")
+
+# FieldList.NumFields: names, or 1 for an unnamed field
+fn fields_count(t: ast.Ast, lst: Int) -> Int:
+  var n = 0
+  for f in ast.items(t, lst):
+    if t.a[f] >= 0 and ast.count(t, t.a[f]) > 0: n += ast.count(t, t.a[f])
+    else: n += 1
+  return n
+
+# ---- mnd (tommy-muehle/go-mnd v2.5.1)
+
+type Mnd:
+  ign_nums: {Str: Bool}
+  ign_fns: [rx.Rx]
+
+fn mnd_magic(t: ast.Ast, m: Mnd, n: Int) -> Bool:
+  if n <= 0 or t.k[n] != ast.N_BASICLIT: return false
+  if t.f[n] != scan.T_INT and t.f[n] != scan.T_FLOAT: return false
+  return not (t.names[t.s[n]].replace("_", "") in m.ign_nums)
+
+fn mnd_lit(g: tc.Prog, var l: L, m: Mnd, n: Int, check: Str):
+  let t = g.pk[l.pi].t
+  if mnd_magic(t, m, n): tail_core.report(g, &l, n, t.pos[n], "mnd", "Magic number: " + t.names[t.s[n]] + ", in <" + check + "> detected")
+
+fn mnd_bin(g: tc.Prog, var l: L, m: Mnd, n: Int, check: Str):
+  let t = g.pk[l.pi].t
+  if n <= 0 or t.k[n] != ast.N_BINARY: return
+  mnd_lit(g, &l, m, t.a[n], check)
+  mnd_lit(g, &l, m, t.b[n], check)
+
+fn mnd(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  var checks = ["argument", "case", "condition", "operation", "return", "assign"]
+  let cs = tail_core.sstrs(c, "mnd", "checks")
+  if cs.len > 0:
+    checks = []
+    for x in cs:
+      if x != "": checks.push(x + "")
+  var m = Mnd({"0": true, "0.0": true, "1": true, "1.0": true}, [])
+  for x in tail_core.sstrs(c, "mnd", "ignored-numbers"):
+    if x != "": m.ign_nums[x.replace("_", "")] = true
+  for x in ["time.Date", "strconv.FormatInt", "strconv.FormatUint", "strconv.FormatFloat", "strconv.ParseInt", "strconv.ParseUint", "strconv.ParseFloat"]: m.ign_fns.push(rx.compile(x))
+  for x in tail_core.sstrs(c, "mnd", "ignored-functions"):
+    if x != "": m.ign_fns.push(rx.compile(x))
+  var ign_files = [rx.compile("_test.go")]
+  for x in tail_core.sstrs(c, "mnd", "ignored-files"):
+    if x != "": ign_files.push(rx.compile(x))
+  # (each file: whether one of the patterns matches its name)
+  var skip: [Bool] = []
+  for fi in 0..p.paths.len:
+    let name = abs_file(c, p, fi)
+    var sk = false
+    for r in ign_files:
+      if rx.matches(r, name): sk = true
+    skip.push(sk)
+  for check in ["argument", "case", "condition", "operation", "return", "assign"]:
+    if not (check in checks): continue
+    var consts: {Str: Bool} = {}
+    for n in nodes:
+      let k = t.k[n]
+      if skip[t.file[n]]: continue
+      if check == "argument":
+        if k == ast.N_GENDECL and t.f[n] == scan.K_CONST:
+          for sp in ast.items(t, t.a[n]):
+            consts["{t.file[sp]}:{tail_core.line(p, t.file[sp], t.pos[sp])}"] = true
+        elif k == ast.N_CALL:
+          if "{t.file[n]}:{tail_core.line(p, t.file[n], t.pos[n])}" in consts: continue
+          let f = t.a[n]
+          var fname = ""
+          var has = false
+          if t.k[f] == ast.N_SELECTOR and t.k[t.a[f]] == ast.N_IDENT:
+            fname = tail_core.nm(t, t.a[f]) + "." + tail_core.nm(t, t.b[f])
+            has = true
+          elif t.k[f] == ast.N_IDENT:
+            fname = tail_core.nm(t, f)
+            has = true
+          if has:
+            var ign = false
+            for r in m.ign_fns:
+              if rx.matches(r, fname): ign = true
+            if ign: continue
+          for a in ast.items(t, t.b[n]):
+            if t.k[a] == ast.N_BASICLIT: mnd_lit(g, &l, m, a, check)
+            elif t.k[a] == ast.N_BINARY: mnd_bin(g, &l, m, a, check)
+      elif check == "case":
+        if k == ast.N_CASE and t.a[n] >= 0:
+          for x in ast.items(t, t.a[n]):
+            if t.k[x] == ast.N_BASICLIT: mnd_lit(g, &l, m, x, check)
+            elif t.k[x] == ast.N_BINARY: mnd_bin(g, &l, m, x, check)
+      elif check == "condition":
+        if k == ast.N_IF: mnd_bin(g, &l, m, t.b[n], check)
+      elif check == "operation":
+        if k == ast.N_PAREN: mnd_bin(g, &l, m, t.a[n], check)
+        elif k == ast.N_ASSIGN:
+          for x in ast.items(t, t.b[n]):
+            if t.k[x] != ast.N_BINARY: continue
+            mnd_bin(g, &l, m, t.a[x], check)
+            mnd_bin(g, &l, m, t.b[x], check)
+            mnd_bin(g, &l, m, x, check)
+      elif check == "return":
+        if k == ast.N_RETURN:
+          for x in ast.items(t, t.a[n]):
+            if t.k[x] == ast.N_BASICLIT: mnd_lit(g, &l, m, x, check)
+            elif t.k[x] == ast.N_BINARY: mnd_bin(g, &l, m, x, check)
+      elif check == "assign":
+        if k == ast.N_KEYVALUE:
+          let v = t.b[n]
+          if t.k[v] == ast.N_BASICLIT: mnd_lit(g, &l, m, v, check)
+          elif t.k[v] == ast.N_BINARY: mnd_bin(g, &l, m, v, check)
+        elif k == ast.N_ASSIGN:
+          for x in ast.items(t, t.b[n]):
+            if t.k[x] == ast.N_UNARY: mnd_lit(g, &l, m, t.a[x], check)
+            elif t.k[x] == ast.N_BINARY and t.k[t.b[x]] == ast.N_UNARY: mnd_lit(g, &l, m, t.a[t.b[x]], check)
