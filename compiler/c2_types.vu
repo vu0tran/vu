@@ -496,6 +496,9 @@ type G:
   # in index (from, to), for the next check's state
   inc_restore: {Int: [IndexEntry]} = {}
   fn_ix: {Int: [Int]} = {}
+  pc_off: Bool = false       # (VU_PCHECK=0: vu check generates its functions in order: pcheck)
+  pc_parts: Int = 17        # (VU_PCHECK_PARTS: how many parts, for measuring)
+  pc_all: Bool = false       # (VU_PCHECK=all: in parts however small the program, for tests)
   # generic interfaces (interface Store[T]): the template, which template each function name belongs
   # to, and the instances made (Store__G3_Int...). An instance's functions are in ifns as "INST::name".
   giface_nodes: {Str: Node} = {}
