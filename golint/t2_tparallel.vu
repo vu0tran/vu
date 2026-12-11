@@ -1,0 +1,122 @@
+# tparallel (github.com/moricho/tparallel v0.3.2) over the package's SSA: top-level Test functions
+# whose subtests (t.Run's function arguments, also through a helper taking *testing.T) call
+# t.Parallel when the top doesn't (or the other way round), and tops that defer without t.Cleanup.
+
+import tc
+import pkg
+import gossa
+import t2
+import t2_noctx
+from gossa import S, V_FUNC, I_CALL, I_GO, I_DEFER, I_MAKECLOSURE
+
+type Tp:
+  run_m: Int
+  par_m: Int
+  clean_m: Int
+  ptr_t: Int
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var out: [pkg.Issue]):
+  let pi = s.pi
+  let imps = t2_noctx.imports(g, pi)
+  var tpi = -1
+  if "testing" in imps: tpi = g.bypath.get("testing", -1)
+  if tpi < 0:
+    if g.pk[pi].name == "testing": tpi = pi
+    else: return
+  let to = tc.scope_get(&g, fs, tpi, "T")
+  if to < 0 or g.ok[to] != tc.O_TYPE: return
+  let tt = tc.obj_type(&g, fs, to)
+  let pt = tc.ptr_to(&g, tt)
+  var tp = Tp(-1, -1, -1, pt)
+  # (MethodOf: T's own methods; LookupFieldOrMethod: promoted ones too)
+  for m in tc.methods_of(&g, fs, to):
+    if g.oname[m] == "Run": tp.run_m = g.oorig[m]
+  let pr = tc.lookup_fm(&g, fs, pt, "Parallel")
+  if pr.len > 0 and pr[2] == tc.S_METHOD: tp.par_m = g.oorig[pr[0]]
+  let cr = tc.lookup_fm(&g, fs, pt, "Cleanup")
+  if cr.len > 0 and cr[2] == tc.S_METHOD: tp.clean_m = g.oorig[cr[0]]
+  for f in t2.src_funcs(g, s):
+    if s.fns[f].parent >= 0 or not s.fns[f].name.startswith("Test"): continue
+    var subs: [Int] = []
+    for b in s.fns[f].blocks:
+      for ins in s.bins[b]:
+        let called = is_called(g, s, ins, tp.run_m)
+        if not called and has_arg(&g, fs, s, ins, pt):
+          var found: [Int] = []
+          if lookup_called(g, s, ins, tp.run_m, &found):
+            for v in found: add_subs(s, v, &subs)
+        elif called: add_subs(s, ins, &subs)
+    if subs.len == 0: continue
+    let par_top = is_called_fn(g, s, f, tp.par_m)
+    var par_sub = false
+    for sb in subs:
+      par_sub = sb >= 0 and is_called_fn(g, s, sb, tp.par_m)
+      if par_sub: break
+    let pos = s.vpos[s.fns[f].val]
+    let name = s.fns[f].name
+    if has_defer(s, f):
+      let cl = is_called_fn(g, s, f, tp.clean_m)
+      if par_sub and not cl: out.push(pkg.Issue(s.fns[f].file, pos, "tparallel", name + " should use t.Cleanup instead of defer", out.len))
+    if par_top == par_sub: continue
+    if par_sub: out.push(pkg.Issue(s.fns[f].file, pos, "tparallel", name + " should call t.Parallel on the top level as well as its subtests", out.len))
+    elif par_top: out.push(pkg.Issue(s.fns[f].file, pos, "tparallel", name + "'s subtests should call t.Parallel", out.len))
+
+fn is_call_instr(s: S, ins: Int) -> Bool:
+  let kd = s.vk[ins]
+  return kd == I_CALL or kd == I_GO or kd == I_DEFER
+
+# analysisutil.Called(instr, nil, fn)
+fn is_called(g: tc.Prog, s: S, ins: Int, fo: Int) -> Bool:
+  if fo < 0 or not is_call_instr(s, ins): return false
+  let cf = t2_noctx.static_callee(s, ins)
+  if cf < 0: return false
+  let o = s.fns[cf].obj
+  return o >= 0 and g.oorig[o] == fo
+
+# ssainstr.LookupCalled: a call (not go or defer) of a function value: the calls of fo in its body
+fn lookup_called(g: tc.Prog, s: S, ins: Int, fo: Int, var found: [Int]) -> Bool:
+  if s.vk[ins] != I_CALL or s.vi[ins] >= 0: return false
+  let v = s.vops[ins][0]
+  if v < 0 or s.vk[v] != V_FUNC: return false
+  var called = false
+  for b in s.fns[s.vi[v]].blocks:
+    for x in s.bins[b]:
+      if is_called(g, s, x, fo):
+        called = true
+        found.push(x)
+  return called
+
+fn has_arg(var g: tc.Prog, fs: Fs, s: S, ins: Int, pt: Int) -> Bool:
+  if s.vk[ins] != I_CALL: return false
+  let ops = s.vops[ins]
+  for i in 1..ops.len:
+    if ops[i] >= 0 and gossa.identical(&g, fs, s.vt[ops[i]], pt): return true
+  return false
+
+# appendTestMap: a call's function arguments (functions, closures' functions); -1 for a closure of
+# something else
+fn add_subs(s: S, ins: Int, var subs: [Int]):
+  if s.vk[ins] != I_CALL: return
+  let ops = s.vops[ins]
+  for i in 1..ops.len:
+    let a = ops[i]
+    if a < 0: continue
+    if s.vk[a] == V_FUNC: subs.push(s.vi[a])
+    elif s.vk[a] == I_MAKECLOSURE:
+      let fv = s.vops[a][0]
+      if fv >= 0 and s.vk[fv] == V_FUNC: subs.push(s.vi[fv])
+      else: subs.push(-1)
+
+fn has_defer(s: S, f: Int) -> Bool:
+  for b in s.fns[f].blocks:
+    for x in s.bins[b]:
+      if s.vk[x] == I_DEFER: return true
+  return false
+
+# ssafunc.IsCalled: fo called in the function's entry block, directly or by a function called there
+fn is_called_fn(g: tc.Prog, s: S, f: Int, fo: Int) -> Bool:
+  if s.fns[f].blocks.len == 0: return false
+  for x in s.bins[s.fns[f].blocks[0]]:
+    var found: [Int] = []
+    if lookup_called(g, s, x, fo, &found) or is_called(g, s, x, fo): return true
+  return false
