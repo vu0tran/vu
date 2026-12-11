@@ -14,6 +14,7 @@ import rxsyn
 import resyntax
 import vet
 import sc_g1
+import gofmt
 import fparse
 from scan import T_MUL, T_MUL_ASSIGN, K_CONST, K_VAR, T_STRING, T_INT, T_FLOAT, T_EQL, T_NEQ, T_LAND, T_LOR
 import resolve
@@ -53,7 +54,8 @@ fn funlen(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if lines_lim == 0: lines_lim = 60
   if stmt_lim == 0: stmt_lim = 40
   for fi in 0..p.roots.len:
-    let groups = file_groups(p, fi)
+    var groups: [Int] = []
+    var have = false
     for d in ast.items(t, t.c[p.roots[fi]]):
       if t.k[d] != ast.N_FUNCDECL or t.d[d] <= 0: continue
       let name = t.b[d]
@@ -66,32 +68,32 @@ fn funlen(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
         let sl = tail_core.line(p, fi, t.pos[d])
         let el = tail_core.line(p, fi, t.end[d])
         var n = el - sl - 1
-        if ign:
+        if ign and n > lines_lim:
+          if not have:
+            groups = fl_groups(p.srcs[fi])
+            have = true
+          # the groups ast.NewCommentMap associates with the declaration or a node in it
           var i = 0
           while i < groups.len:
-            if tail_core.line(p, fi, groups[i]) > sl and tail_core.line(p, fi, groups[i + 1]) < el: n -= groups[i + 2]
-            i += 3
+            if groups[i + 3] >= t.pos[d] and groups[i + 4] <= t.end[d] and tail_core.line(p, fi, groups[i]) > sl and tail_core.line(p, fi, groups[i + 1]) < el: n -= groups[i + 2]
+            i += 5
         if n > lines_lim: tail_core.report(g, &l, d, t.pos[name], "funlen", "Function '" + tail_core.nm(t, name) + "' is too long ({n} > {lines_lim})")
 
-# go/parser's comment groups of file fi: start, end, number of comments
-fn file_groups(p: pkg.Pkg, fi: Int) -> [Int]:
-  let cm = p.comments[fi]
-  let lines = p.lines[fi]
+# each comment group of a file: start, end, number of comments, and the start and end of the node
+# ast.NewCommentMap associates it with (groups with none are left out)
+fn fl_groups(src: Str) -> [Int]:
+  var err = ""
+  let ft = fparse.parse(src, &err)
   var out: [Int] = []
-  var i = 0
-  while i < cm.len:
-    let gs = i
-    var n = 1
-    if cm[i + 2] > 0 and pkg.line_of(lines, cm[i + 2]) == pkg.line_of(lines, cm[i]): n = 0
-    var endl = pkg.line_of(lines, cm[i + 1])
-    var j = i + 3
-    while j < cm.len and cm[j + 2] == cm[gs + 2] and pkg.line_of(lines, cm[j]) <= endl + n:
-      endl = pkg.line_of(lines, cm[j + 1])
-      j += 3
-    out.push(cm[gs])
-    out.push(cm[j - 2])
-    out.push((j - gs) / 3)
-    i = j
+  let assoc = gofmt.comment_map(ft)
+  for i in 0..ft.comments.len:
+    if i >= assoc.len or assoc[i] < 0: continue
+    let gr = ft.comments[i]
+    out.push(fparse.npos(ft, gr) - 1)
+    out.push(fparse.nend(ft, gr) - 1)
+    out.push(exhaustive.fparse_items(ft, ft.a[gr]).len)
+    out.push(fparse.npos(ft, assoc[i]) - 1)
+    out.push(fparse.nend(ft, assoc[i]) - 1)
   return out
 
 fn fl_stmts(t: ast.Ast, lst: Int) -> Int:
