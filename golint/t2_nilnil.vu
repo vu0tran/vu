@@ -1,0 +1,119 @@
+# nilnil (github.com/Antonboom/nilnil v1.1.2): returning nil (or 0 for a uintptr) together with a nil
+# error, and with detect-opposite a valid value together with a non-nil error. Settings: only-two,
+# detect-opposite, checked-types.
+
+import ast
+import tc
+import pkg
+import cfg
+import resolve
+import t2
+from scan import T_INT
+
+type Nn:
+  pi: Int
+  only_two: Bool
+  opposite: Bool
+  types: {Str: Bool}
+  stack: [Int]
+  out: [pkg.Issue]
+
+# the checked-types setting, as its flag's Set reads the joined list ("" when valid, else the error)
+fn checked(c: cfg.Cfg, var types: {Str: Bool}) -> Str:
+  for x in ["chan", "func", "iface", "map", "ptr", "uintptr", "unsafeptr"]: types[x] = true
+  let vals = t2.sstrs(c, "nilnil", "checked-types")
+  if vals.len == 0: return ""
+  var parts: [Str] = []
+  for p in ",".join(vals).split(","):
+    if p != "": parts.push(p + "")
+  if parts.len == 0: return ""
+  types = {}
+  for p in parts:
+    if not (p in ["chan", "func", "iface", "map", "ptr", "uintptr", "unsafeptr"]): return "unknown checked type name " + t2.go_quote(p) + " (see help)"
+    types[p] = true
+  return ""
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var out: [pkg.Issue]):
+  var n = Nn(pi, t2.sbool(c, "nilnil", "only-two", true), t2.sbool(c, "nilnil", "detect-opposite", false), {}, [], [])
+  let _ = checked(c, &n.types)
+  var roots: [Int] = []
+  for r in g.pk[pi].roots: roots.push(r)
+  for r in roots: walk(&g, fs, &n, r)
+  for is in n.out: out.push(pkg.Issue(is.file, is.pos, "nilnil", is.msg + "", out.len))
+
+fn walk(var g: tc.Prog, fs: Fs, var n: Nn, x: Int):
+  let k = g.pk[n.pi].t.k[x]
+  var pushed = false
+  if k == ast.N_FUNCDECL:
+    n.stack.push(g.pk[n.pi].t.c[x])
+    pushed = true
+  elif k == ast.N_FUNCLIT:
+    n.stack.push(g.pk[n.pi].t.a[x])
+    pushed = true
+  elif k == ast.N_RETURN:
+    if not check_return(&g, fs, &n, x): return
+  let kids = resolve.kids(g.pk[n.pi].t, x)
+  for c in kids: walk(&g, fs, &n, c)
+  if pushed: n.stack.pop()
+
+fn is_nil(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  if g.pk[pi].t.k[e] != ast.N_IDENT: return false
+  let o = t2.obj_of(g, pi, e)
+  return o >= 0 and g.ok[o] == tc.O_NIL
+
+fn is_zero(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  let t = g.pk[pi].t
+  if t.k[e] != ast.N_BASICLIT or t.f[e] != T_INT: return false
+  var s = t.names[t.s[e]].lower()
+  if s.startswith("0x") or s.startswith("0b") or s.startswith("0o"): s = s[2..s.len]
+  s = s.replace("_", "")
+  if s.len == 0: return false
+  for i in 0..s.len:
+    if s[i] != '0': return false
+  return true
+
+# isDangerNilType: 1 nil, 2 zero, 0 not checked
+fn danger(var g: tc.Prog, fs: Fs, n: Nn, t0: Int) -> Int:
+  if t0 <= 0 or g.tk[t0] == tc.TY_TPARAM: return 0
+  let t = tc.under(&g, fs, t0)
+  if t <= 0: return 0
+  let k = g.tk[t]
+  if k == tc.TY_PTR: return 1 if "ptr" in n.types else 0
+  if k == tc.TY_FUNC: return 1 if "func" in n.types else 0
+  if k == tc.TY_IFACE: return 1 if "iface" in n.types else 0
+  if k == tc.TY_MAP: return 1 if "map" in n.types else 0
+  if k == tc.TY_CHAN: return 1 if "chan" in n.types else 0
+  if k == tc.TY_BASIC:
+    if t == tc.B_UINTPTR: return 2 if "uintptr" in n.types else 0
+    if t == tc.B_UNSAFEPTR: return 1 if "unsafeptr" in n.types else 0
+  return 0
+
+# false: don't look inside the return statement
+fn check_return(var g: tc.Prog, fs: Fs, var n: Nn, r: Int) -> Bool:
+  let pi = n.pi
+  let res = t2.items(g, pi, g.pk[pi].t.a[r])
+  if res.len < 2: return false
+  if n.stack.len == 0: return false
+  let ft = n.stack[n.stack.len - 1]
+  let rl = g.pk[pi].t.c[ft]
+  if rl <= 0: return false
+  let fields = t2.items(g, pi, rl)
+  if fields.len != res.len: return false
+  var last = fields.len - 1
+  if n.only_two: last = 1
+  let lt = t2.ty(&g, fs, pi, g.pk[pi].t.b[fields[last]])
+  let lu = tc.under(&g, fs, lt)
+  if lu <= 0 or g.tk[lu] != tc.TY_IFACE or not tc.implements_error(&g, fs, lt): return false
+  let re = res[last]
+  for i in 0..last:
+    let rv = res[i]
+    let ftype = t2.ty(&g, fs, pi, g.pk[pi].t.b[fields[i]])
+    let zv = danger(&g, fs, n, ftype)
+    if zv == 0: continue
+    if (zv == 1 and is_nil(g, pi, rv) and is_nil(g, pi, re)) or (zv == 2 and is_zero(g, pi, rv) and is_nil(g, pi, re)):
+      n.out.push(pkg.Issue(g.pk[pi].t.file[r], g.pk[pi].t.pos[r], "nilnil", "return both a `nil` error and an invalid value: use a sentinel error instead", n.out.len))
+      return false
+    if n.opposite and ((zv == 1 and not is_nil(g, pi, rv) and not is_nil(g, pi, re)) or (zv == 2 and not is_zero(g, pi, rv) and not is_nil(g, pi, re))):
+      n.out.push(pkg.Issue(g.pk[pi].t.file[r], g.pk[pi].t.pos[r], "nilnil", "return both a non-nil error and a valid value: use separate returns instead", n.out.len))
+      return false
+  return true

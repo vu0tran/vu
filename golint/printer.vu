@@ -2158,6 +2158,7 @@ type TW:
   lstart: [Int]     # each line's first cell
   widths: [Int]
   out: Str
+  tabs: Bool = false  # padchar '\t' and minwidth 8 (printer.Fprint's Config{Tabwidth: 8}), no TabIndent
 
 fn tw_ncells(w: TW, i: Int) -> Int:
   if i + 1 < w.lstart.len: return w.lstart[i + 1] - w.lstart[i]
@@ -2174,7 +2175,7 @@ fn tw_terminate(var w: TW, size: Int, htab: Bool) -> Int:
   return w.cells.len / 4 - w.lstart[w.lstart.len - 1]
 
 fn tw_padding(var w: TW, textw: Int, cellw0: Int, use_tabs: Bool):
-  if use_tabs:
+  if use_tabs or w.tabs:
     let cellw = (cellw0 + 7) / 8 * 8
     let n = cellw - textw
     for _ in 0..(n + 7) / 8: w.out += "\t"
@@ -2211,7 +2212,7 @@ fn tw_format(var w: TW, line0_: Int, line1: Int, csize: Int):
       continue
     tw_write_lines(&w, line0, this, csize)
     line0 = this
-    var width = 0
+    var width = 8 if w.tabs else 0
     var discardable = true
     while this < line1:
       if column >= tw_ncells(w, this) - 1: break
@@ -2244,8 +2245,17 @@ fn tw_flush(var w: TW, end: Int):
   w.cwidth = 0
 
 fn tabwriter(own s: Str) -> Str:
+  return tabwriter_x(s, false)
+
+# printer.Fprint's output for a node: the printer's text through printer.Config{Tabwidth: 8}'s
+# tabwriter (tabs for padding) and the trimmer
+fn fprint_tabs(var t: FT) -> Str:
+  build_lmap(&t)
+  return trim_text(tabwriter_x(fprint_raw(t), true))
+
+fn tabwriter_x(own s: Str, tabs: Bool) -> Str:
   let ln = s.len
-  var w = TW(s, 0, 0, false, [], [0], [], "")
+  var w = TW(s, 0, 0, false, [], [0], [], "", tabs)
   w.out.reserve(ln + ln / 4)
   var i = 0
   while i < ln:
