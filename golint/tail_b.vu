@@ -13,10 +13,12 @@ import resolve
 import format
 import scan
 import tail_core
+import fparse
+import printer
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -30,7 +32,8 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "gochecknoglobals"): gochecknoglobals(&g, fs, &l, p)
   if cfg.is_enabled(c, "godox"): godox(&l, p, c)
   if cfg.is_enabled(c, "funcorder"): funcorder(g, &l, c, nodes)
-  if cfg.is_enabled(c, "exptostd"): exptostd(&g, fs, &l, nodes)
+  if cfg.is_enabled(c, "exptostd"): exptostd(&g, fs, &l, p, nodes)
+  if cfg.is_enabled(c, "fatcontext"): fatcontext(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -968,7 +971,7 @@ fn ets_args(t: ast.Ast, call: Int) -> Str:
   if t.f[call] == 1: s += "..."
   return s
 
-fn ets_call(g: tc.Prog, pi: Int, var l: L, call: Int, sel: Int, path: Str, text: Str, gov: Int, var keep: Bool) -> Bool:
+fn ets_call(g: tc.Prog, pi: Int, var l: L, p: pkg.Pkg, call: Int, sel: Int, path: Str, text: Str, gov: Int, var keep: Bool) -> Bool:
   let t = g.pk[pi].t
   let x = t.a[sel]
   if text == "" or 121 > gov or (text.startswith("slices.AppendSeq") and 123 > gov) or not ets_pkg_is(g, pi, x, path):
@@ -978,13 +981,16 @@ fn ets_call(g: tc.Prog, pi: Int, var l: L, call: Int, sel: Int, path: Str, text:
   let fi = t.file[call]
   let msg = path + "." + name + "() can be replaced by " + text
   var fix = ""
-  if name == "Clear" and path.endswith("maps"):
-    fix = fix_json("", [t.pos[call]], [t.end[call]], ["clear(" + ets_args(t, call) + ")"])
-  elif (name == "Keys" or name == "Values") and path.endswith("maps"):
-    var inner = ets_args(t, call)
-    if t.f[call] == 1: inner = inner[0..inner.len - 3]
-    let lenc = "len(" + inner + ")"
-    fix = fix_json("", [t.pos[call]], [t.end[call]], ["slices.AppendSeq(make([]FIXME, 0, " + lenc + "), " + format.expr(t, call) + ")"])
+  if (name == "Clear" or name == "Keys" or name == "Values") and path.endswith("maps"):
+    var whole = src_print(p.srcs[fi], t.pos[call], fparse.CALL, false, true)
+    if whole == "": whole = format.expr(t, call)
+    let head = format.expr(t, t.a[call])
+    let rest = whole[head.len..whole.len]
+    if name == "Clear": fix = fix_json("", [t.pos[call]], [t.end[call]], ["clear" + rest])
+    else:
+      var inner = rest
+      if t.f[call] == 1: inner = inner[0..inner.len - 4] + ")"
+      fix = fix_json("", [t.pos[call]], [t.end[call]], ["slices.AppendSeq(make([]FIXME, 0, len" + inner + "), " + whole + ")"])
   l.out.push(pkg.Issue(fi, t.pos[call], "exptostd", msg, l.out.len, -1, "", false, fix))
   return true
 
@@ -1007,7 +1013,7 @@ fn ets_constraint(g: tc.Prog, pi: Int, var l: L, e: Int, gov: Int, var keep: Boo
     ets_constraint(g, pi, &l, t.b[e], gov, &keep)
   elif k == ast.N_UNARY: ets_constraint(g, pi, &l, t.a[e], gov, &keep)
 
-fn exptostd(var g: tc.Prog, fs: Fs, var l: L, nodes: [Int]):
+fn exptostd(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, nodes: [Int]):
   let pi = l.pi
   var gov = tc.go_minor(fs, g.mod_dir)
   if gov == 0: gov = 666
@@ -1027,8 +1033,8 @@ fn exptostd(var g: tc.Prog, fs: Fs, var l: L, nodes: [Int]):
       if t.k[x] != ast.N_IDENT: continue
       let xn = tail_core.nm(t, x)
       let sn = tail_core.nm(t, t.b[f])
-      if xn == "maps": let _ = ets_call(g, pi, &l, n, f, "golang.org/x/exp/maps", ets_maps(sn), gov, &keep_maps)
-      elif xn == "slices": let _ = ets_call(g, pi, &sl, n, f, "golang.org/x/exp/slices", ets_slices(sn), gov, &keep_slices)
+      if xn == "maps": let _ = ets_call(g, pi, &l, p, n, f, "golang.org/x/exp/maps", ets_maps(sn), gov, &keep_maps)
+      elif xn == "slices": let _ = ets_call(g, pi, &sl, p, n, f, "golang.org/x/exp/slices", ets_slices(sn), gov, &keep_slices)
     elif k == ast.N_FUNCDECL:
       for fl in ast.items(t, t.a[t.c[n]]): ets_constraint(g, pi, &l, t.b[fl], gov, &keep_cons)
     elif k == ast.N_TYPESPEC:
@@ -1060,3 +1066,213 @@ fn ets_import(g: tc.Prog, pi: Int, var l: L, imports: {Str: Int}, keep: Bool, pa
   let q = lit[0..1]
   let fix = fix_json("", [t.pos[pn]], [t.end[pn]], [q + std + q])
   l.out.push(pkg.Issue(t.file[im], t.pos[im], "exptostd", "Import statement '" + path + "' may be replaced by '" + std + "'", l.out.len, -1, "", false, fix))
+
+# ---- fatcontext (go.augendre.info/fatcontext v0.10.1)
+
+type Fc:
+  pointers: Bool
+  loops: Bool
+  funclits: Bool
+
+fn fatcontext(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let fc = Fc(tail_core.sbool(c, "fatcontext", "check-struct-pointers", false), tail_core.sbool(c, "fatcontext", "check-loops", true), tail_core.sbool(c, "fatcontext", "check-function-literals", true))
+  let pi = l.pi
+  let r = resolution(g.pk[pi].t, g.pk[pi].roots)
+  var roots: [Int] = []
+  for x in g.pk[pi].roots: roots.push(x)
+  for root in roots:
+    # (preorder with each node's ancestors)
+    var st = [root]
+    var depth = [0]
+    var anc: [Int] = []
+    while st.len > 0:
+      let n = st.pop()
+      let d = depth.pop()
+      while anc.len > d: let _ = anc.pop()
+      let k = g.pk[pi].t.k[n]
+      if k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_FUNCLIT or k == ast.N_FUNCDECL:
+        fc_check(&g, fs, &l, p, fc, r, n, anc)
+      anc.push(n)
+      let before = st.len
+      vet_kids(g.pk[pi].t, n, &st)
+      for _ in before..st.len: depth.push(d + 1)
+
+fn fc_check(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, fc: Fc, r: resolve.Res, n: Int, anc: [Int]):
+  let pi = l.pi
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_FUNCLIT and fc_run_once(&g, fs, pi, n, anc): return
+  var body = -1
+  if k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_FUNCDECL: body = g.pk[pi].t.d[n]
+  else: body = g.pk[pi].t.b[n]
+  if body <= 0: return
+  let a = fc_find(&g, fs, pi, r, n, ast.items(g.pk[pi].t, g.pk[pi].t.a[body]))
+  if a < 0: return
+  var cat = ""
+  if k == ast.N_FOR or k == ast.N_RANGE: cat = "nested context in loop"
+  elif fc_pointer(&g, fs, pi, ast.item(g.pk[pi].t, g.pk[pi].t.a[a], 0)): cat = "potential nested context in struct pointer"
+  else: cat = "nested context in function literal"
+  if cat == "nested context in loop" and not fc.loops: return
+  if cat == "nested context in function literal" and not fc.funclits: return
+  if cat == "potential nested context in struct pointer" and not fc.pointers: return
+  var fix = ""
+  if cat != "potential nested context in struct pointer":
+    let t = g.pk[pi].t
+    var ls: [Str] = []
+    for x in ast.items(t, t.a[a]): ls.push(format.expr(t, x))
+    var rs: [Str] = []
+    for x in ast.items(t, t.b[a]): rs.push(format.expr(t, x))
+    var txt = ", ".join(ls) + " := " + ", ".join(rs)
+    let fi = t.file[a]
+    let pr = src_print(p.srcs[fi], t.pos[a], fparse.ASSIGN, true, false)
+    if pr != "": txt = pr
+    fix = ",\"SuggestedFixes\":[{{\"Message\":\"replace `=` with `:=`\",\"TextEdits\":[{{\"Pos\":{t.pos[a]},\"End\":{t.end[a]},\"NewText\":\"" + b64encode(txt) + "\"}}]}}]"
+  l.out.push(pkg.Issue(g.pk[pi].t.file[a], g.pk[pi].t.pos[a], "fatcontext", cat, l.out.len, -1, "", false, fix))
+
+fn fc_run_once(var g: tc.Prog, fs: Fs, pi: Int, lit: Int, anc: [Int]) -> Bool:
+  if anc.len < 1: return false
+  let call = anc[anc.len - 1]
+  if g.pk[pi].t.k[call] != ast.N_CALL: return false
+  var once = false
+  if g.pk[pi].t.a[call] == lit:
+    if anc.len < 2: return false
+    once = g.pk[pi].t.k[anc[anc.len - 2]] == ast.N_DEFER
+  else:
+    let f = g.pk[pi].t.a[call]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR and tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[f]) == "Cleanup":
+      let x = g.pk[pi].t.a[f]
+      var ty = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, -1)
+      if ty > 0 and g.tk[ty] == tc.TY_PTR: ty = g.ta[ty]
+      if ty > 0 and g.tk[ty] == tc.TY_NAMED:
+        let o = g.ta[ty]
+        let q = g.opkg[o]
+        if q >= 0 and g.pk[q].path == "testing" and g.oname[o] in ["T", "B", "TB"]: once = true
+  if not once: return false
+  for a in anc:
+    let k = g.pk[pi].t.k[a]
+    if k == ast.N_FOR or k == ast.N_RANGE: return false
+  return true
+
+# getStmtList
+fn fc_list(t: ast.Ast, s: Int) -> [Int]:
+  let k = t.k[s]
+  if k == ast.N_BLOCK: return ast.items(t, t.a[s])
+  if k == ast.N_IF: return ast.items(t, t.a[t.c[s]])
+  if k == ast.N_SWITCH: return ast.items(t, t.c[s])
+  if k == ast.N_CASE or k == ast.N_COMM: return ast.items(t, t.b[s])
+  if k == ast.N_SELECT: return ast.items(t, t.a[s])
+  return []
+
+fn fc_is_ctx(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
+  let ty = tc.expr(&g, fs, pi, g.pk[pi].t.file[e], e, -1)
+  if ty <= 0 or g.tk[ty] != tc.TY_NAMED: return false
+  let o = g.ta[ty]
+  let q = g.opkg[o]
+  return q >= 0 and g.pk[q].path == "context" and g.oname[o] == "Context"
+
+fn fc_find(var g: tc.Prog, fs: Fs, pi: Int, r: resolve.Res, node: Int, stmts: [Int]) -> Int:
+  var reset: {Str: Bool} = {}
+  for s in stmts:
+    let f = fc_find(&g, fs, pi, r, node, fc_list(g.pk[pi].t, s))
+    if f >= 0: return f
+    if g.pk[pi].t.k[s] != ast.N_ASSIGN: continue
+    let lhs0 = ast.item(g.pk[pi].t, g.pk[pi].t.a[s], 0)
+    if tail_core.nm(g.pk[pi].t, lhs0) == "_" and g.pk[pi].t.k[lhs0] == ast.N_IDENT: continue
+    if not fc_is_ctx(&g, fs, pi, lhs0): continue
+    if g.pk[pi].t.f[s] == scan.T_DEFINE: continue
+    var vn = ""
+    if g.pk[pi].t.k[lhs0] == ast.N_IDENT: vn = tail_core.nm(g.pk[pi].t, lhs0)
+    elif g.pk[pi].t.k[lhs0] == ast.N_SELECTOR: vn = format.expr(g.pk[pi].t, lhs0)
+    if fc_empty(g.pk[pi].t, r, ast.item(g.pk[pi].t, g.pk[pi].t.b[s], 0)):
+      if vn != "": reset[vn] = true
+      continue
+    if vn != "" and (vn in reset): continue
+    if fc_pointer(&g, fs, pi, lhs0): return s
+    if fc_within(&g, fs, pi, lhs0, node): continue
+    return s
+  return -1
+
+fn fc_empty(t: ast.Ast, r: resolve.Res, e: Int) -> Bool:
+  if t.k[e] != ast.N_CALL: return false
+  let f = t.a[e]
+  if t.k[f] != ast.N_SELECTOR: return false
+  let x = t.a[f]
+  if t.k[x] != ast.N_IDENT: return false
+  let sn = tail_core.nm(t, t.b[f])
+  if tail_core.nm(t, x) == "context" and (sn == "Background" or sn == "TODO"): return true
+  if sn != "Context": return false
+  let o = r.obj[x]
+  if o < 0: return false
+  let d = r.decl[o]
+  if d < 0 or t.k[d] != ast.N_FIELD: return false
+  var dt = t.b[d]
+  if dt > 0 and t.k[dt] == ast.N_STAR: dt = t.a[dt]
+  if dt <= 0 or t.k[dt] != ast.N_SELECTOR: return false
+  let di = t.a[dt]
+  if t.k[di] != ast.N_IDENT or tail_core.nm(t, di) != "testing": return false
+  return tail_core.nm(t, t.b[dt]) in ["T", "B", "TB"]
+
+# Selection.Indirect for a field selector: x or an embedded field on the way is a pointer
+fn fc_indirect(var g: tc.Prog, fs: Fs, pi: Int, sel: Int) -> Bool:
+  if not (sel in g.pk[pi].skind): return false
+  let sk = g.pk[pi].skind[sel]
+  if sk != tc.S_FIELD and sk != tc.S_METHOD: return false
+  let x = g.pk[pi].t.a[sel]
+  let xt = tc.expr(&g, fs, pi, g.pk[pi].t.file[x], x, -1)
+  if xt > 0:
+    let u = tc.under(&g, fs, xt)
+    if u > 0 and g.tk[u] == tc.TY_PTR: return true
+  var path: [Int] = []
+  if sel in g.pk[pi].spath:
+    for e in g.pk[pi].spath[sel]: path.push(e)
+  for e in path:
+    let et = tc.obj_type(&g, fs, e)
+    if et > 0:
+      let u = tc.under(&g, fs, et)
+      if u > 0 and g.tk[u] == tc.TY_PTR: return true
+  return false
+
+fn fc_pointer(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
+  if g.pk[pi].t.k[e] != ast.N_SELECTOR: return false
+  return fc_indirect(&g, fs, pi, e)
+
+fn fc_within(var g: tc.Prog, fs: Fs, pi: Int, e0: Int, node: Int) -> Bool:
+  var e = e0
+  while true:
+    let k = g.pk[pi].t.k[e]
+    if k == ast.N_IDENT: break
+    if k == ast.N_INDEX: e = g.pk[pi].t.a[e]
+    elif k == ast.N_SELECTOR:
+      if fc_indirect(&g, fs, pi, e): return false
+      e = g.pk[pi].t.a[e]
+    else: return false
+  let o = g.pk[pi].use[e]
+  if o < 0 or g.ok[o] != tc.O_VAR: return false
+  let dn = g.onode[o]
+  if dn < 0 or g.opkg[o] != pi: return false
+  if dn >= g.pk[pi].t.k.len or g.pk[pi].t.file[dn] != g.pk[pi].t.file[node]: return false
+  return g.pk[pi].t.pos[dn] >= g.pk[pi].t.pos[node] and g.pk[pi].t.pos[dn] < g.pk[pi].t.end[node]
+
+# ---- printing a node as go/printer.Fprint does
+# The node of kind (fparse's) starting at byte offset off in src, printed. define: an assignment printed
+# with := (a copy of it with Tok DEFINE). fresh: as printed with an empty token.FileSet (every position
+# valid but on line 0), else with the file's lines. "" when no such node.
+fn src_print(src: Str, off: Int, kind: Int, define: Bool, fresh: Bool) -> Str:
+  var err = ""
+  var ft = fparse.parse(src, &err)
+  var n = -1
+  for i in 0..ft.k.len:
+    if ft.k[i] == kind and ft.a[i] >= 0 and fparse.npos(ft, i) == off + 1:
+      n = i
+      break
+  if n < 0: return ""
+  if define: ft.tok[n] = scan.T_DEFINE
+  if fresh: ft.size = -1
+  else: printer.build_lmap(&ft)
+  var p = printer.new_pr(false)
+  if kind >= fparse.BADSTMT and kind <= fparse.RANGE: printer.stmt(&p, ft, n, false)
+  else: printer.expr(&p, ft, n)
+  p.isemi = false
+  printer.flush(&p, ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(printer.tabwriter(out))
