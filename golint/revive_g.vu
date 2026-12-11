@@ -1,18 +1,25 @@
-# revive rules, group g (mgechev/revive v1.17.0's rule/*.go)
+# revive rules, group g (mgechev/revive v1.17.0's rule/*.go): calls, types and API misuse
 # Each rule adds its failures for file x.fi of package x.pi (revive_core.add); x.args[rule] is the
 # rule's `arguments` node in the config (-1: none, the rule's defaults). configure() is the rule's
 # Configure: the error golangci-lint's setup reports for bad arguments.
+#
+# The walks follow ast.Walk's order (resolve.kid). A rule's "return nil" (children not visited) is a
+# walk function that returns without recursing. Expressions quoted in messages are astutils.GoFmt's
+# (format.expr: go/printer on one line).
 
 import ast
 import pkg
 import tc
 import cfg
 import doc
+import format
+import resolve
 import revive_core
+from scan import T_STRING, T_INT, T_FLOAT, T_ADD, T_SUB, T_AND, T_DEFINE, T_ASSIGN, T_EQL, T_NEQ
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return []
+  return ["call-to-gc", "use-errors-new", "waitgroup-by-value", "marshal-receiver", "use-fmt-print", "unsecure-url-scheme", "unnecessary-format", "use-slices-sort", "use-slices-concat", "use-waitgroup-go", "forbidden-call-in-wg-go"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
   let _ = d
@@ -22,7 +29,391 @@ fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
 
 fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, c: cfg.Cfg):
   let _ = fs
-  let _ = p
-  let _ = c
-  let _ = name
-  let _ = g.pk[x.pi].roots[x.fi]
+  let t = g.pk[x.pi].t
+  let root = g.pk[x.pi].roots[x.fi]
+  if name == "call-to-gc": gc_walk(t, &x, root)
+  elif name == "use-errors-new":
+    if not go_at_least(c, 26): uen_walk(t, &x, root)
+  elif name == "waitgroup-by-value": wgv_walk(t, &x, root)
+  elif name == "marshal-receiver": marshal_receiver(t, &x, root)
+  elif name == "use-fmt-print": use_fmt_print(t, &x, root)
+  elif name == "unsecure-url-scheme":
+    if not p.test[x.fi]: uus_walk(t, &x, root)
+  elif name == "unnecessary-format": uf_walk(t, &x, root)
+  elif name == "use-slices-sort":
+    if go_at_least(c, 21): uss_walk(t, &x, root)
+  elif name == "use-slices-concat":
+    if go_at_least(c, 22): usc_walk(t, &x, root)
+  elif name == "use-waitgroup-go":
+    if go_at_least(c, 25):
+      for dcl in ast.items(t, t.c[root]):
+        if t.k[dcl] == ast.N_FUNCDECL and t.d[dcl] > 0: uwg_walk(t, &x, t.d[dcl])
+  elif name == "forbidden-call-in-wg-go":
+    if go_at_least(c, 25):
+      for dcl in ast.items(t, t.c[root]):
+        if t.k[dcl] == ast.N_FUNCDECL and t.d[dcl] > 0: fwg_walk(t, &x, t.d[dcl])
+
+# ---- helpers
+
+fn nk(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return 0
+  return t.k[n]
+
+fn nm(t: ast.Ast, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn is_ident(t: ast.Ast, n: Int, s: Str) -> Bool:
+  return nk(t, n) == ast.N_IDENT and t.names[t.s[n]] == s
+
+# astutils.IsPkgDotName
+fn is_pkg_dot(t: ast.Ast, e: Int, pk: Str, name: Str) -> Bool:
+  if nk(t, e) != ast.N_SELECTOR: return false
+  return is_ident(t, t.a[e], pk) and is_ident(t, t.b[e], name)
+
+fn gofmt(t: ast.Ast, n: Int) -> Str:
+  return format.expr(t, n)
+
+fn add_node(t: ast.Ast, var x: revive_core.Ctx, rule: Str, msg: Str, conf: Float, n: Int):
+  revive_core.add(&x, rule, msg, conf, t.pos[n], t.end[n])
+
+# Package.IsAtLeastGoVersion(1.MINOR), with golangci-lint's go version (run.go or go.mod's)
+fn go_at_least(c: cfg.Cfg, minor: Int) -> Bool:
+  var s = c.go_ver + ""
+  if s.startswith("go"): s = s[2..s.len]
+  let parts = s.split(".")
+  let major = int(parts[0]) else 0
+  if major != 1: return major > 1
+  if parts.len < 2: return minor <= 0
+  var digits = ""
+  for ch in bytes(parts[1]):
+    if ch < '0' or ch > '9': break
+    digits += chr(int(ch))
+  let mi = int(digits) else 0
+  return mi >= minor
+
+fn is_string_lit(t: ast.Ast, n: Int) -> Bool:
+  return nk(t, n) == ast.N_BASICLIT and t.f[n] == T_STRING
+
+fn call_args(t: ast.Ast, call: Int) -> [Int]:
+  return ast.items(t, t.b[call])
+
+# ---- call-to-gc
+
+fn gc_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    if not is_pkg_dot(t, t.a[n], "runtime", "GC"): return
+    add_node(t, &x, "call-to-gc", "explicit call to the garbage collector", 1.0, n)
+  for i in 0..resolve.nkids(t, n): gc_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-errors-new
+
+fn uen_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and is_pkg_dot(t, t.a[n], "fmt", "Errorf") and ast.count(t, t.b[n]) <= 1:
+    add_node(t, &x, "use-errors-new", "replace fmt.Errorf by errors.New", 1.0, n)
+  for i in 0..resolve.nkids(t, n): uen_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- waitgroup-by-value
+
+fn wgv_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_FUNCDECL:
+    for f in ast.items(t, t.b[t.c[n]]):
+      if is_pkg_dot(t, t.b[f], "sync", "WaitGroup"):
+        add_node(t, &x, "waitgroup-by-value", "sync.WaitGroup passed by value, the function will get a copy of the original one", 1.0, f)
+    return
+  for i in 0..resolve.nkids(t, n): wgv_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- marshal-receiver
+
+# typeparams.ReceiverType
+fn receiver_type(t: ast.Ast, fd: Int) -> Str:
+  var e = t.b[ast.item(t, t.a[fd], 0)]
+  if nk(t, e) == ast.N_STAR: e = t.a[e]
+  if nk(t, e) == ast.N_INDEX: e = t.a[e]
+  if nk(t, e) == ast.N_IDENT: return nm(t, e)
+  return "invalid-type"
+
+fn marshal_receiver(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.a[dcl] <= 0 or ast.count(t, t.a[dcl]) == 0: continue
+    let name = nm(t, t.b[dcl])
+    let is_m = name == "MarshalJSON" or name == "MarshalText" or name == "MarshalYAML"
+    let is_u = not is_m and (name == "UnmarshalJSON" or name == "UnmarshalText" or name == "UnmarshalYAML")
+    if not is_m and not is_u: continue
+    let is_ptr = nk(t, t.b[ast.item(t, t.a[dcl], 0)]) == ast.N_STAR
+    var msg = ""
+    if is_m and is_ptr: msg = " method should use a value receiver, not a pointer receiver"
+    elif is_u and not is_ptr: msg = " method should use a pointer receiver, not a value receiver"
+    else: continue
+    add_node(t, &x, "marshal-receiver", receiver_type(t, dcl) + "." + name + msg, 1.0, dcl)
+
+# ---- use-fmt-print
+
+fn use_fmt_print(t: ast.Ast, var x: revive_core.Ctx, root: Int):
+  var rp = false
+  var rpl = false
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.a[dcl] > 0: continue
+    let name = nm(t, t.b[dcl])
+    if name == "print": rp = true
+    if name == "println": rpl = true
+  ufp_walk(t, &x, root, rp, rpl)
+
+fn ufp_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int, rp: Bool, rpl: Bool):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    let f = t.a[n]
+    if nk(t, f) != ast.N_IDENT: return
+    let name = nm(t, f)
+    if name == "print":
+      if rp: return
+    elif name == "println":
+      if rpl: return
+    else: return
+    var parts: [Str] = []
+    for a in call_args(t, n): parts.push(gofmt(t, a))
+    add_node(t, &x, "use-fmt-print", "avoid using built-in function \"" + name + "\", replace it by \"fmt.F" + name + "(os.Stderr, " + ", ".join(parts) + ")\"", 1.0, n)
+  for i in 0..resolve.nkids(t, n): ufp_walk(t, &x, resolve.kid(t, n, i), rp, rpl)
+
+# ---- unsecure-url-scheme
+
+fn uus_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if is_string_lit(t, n):
+    let raw = nm(t, n)
+    let v = tc.unquote(raw)
+    var scheme = ""
+    var plen = 0
+    if v.startswith("http://"):
+      scheme = "http"
+      plen = 7
+    elif v.startswith("ws://"):
+      scheme = "ws"
+      plen = 5
+    else: return
+    if v.len <= plen: return
+    if v.find("localhost") >= 0 or v.find("127.0.0.1") >= 0 or v.find("0.0.0.0") >= 0 or v.find("//::") >= 0: return
+    add_node(t, &x, "unsecure-url-scheme", "prefer secure protocol " + scheme + "s over " + scheme + " in " + raw, 1.0, n)
+    return
+  for i in 0..resolve.nkids(t, n): uus_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- unnecessary-format
+
+fn uf_spec(name: Str) -> Str:
+  # "POS ALTERNATIVE"
+  if name == "fmt.Appendf": return "1\"fmt.Append\""
+  if name == "fmt.Errorf": return "0\"errors.New\""
+  if name == "fmt.Fprintf": return "1\"fmt.Fprint\""
+  if name == "fmt.Fscanf": return "1\"fmt.Fscan\" or \"fmt.Fscanln\""
+  if name == "fmt.Printf": return "0\"fmt.Print\" or \"fmt.Println\""
+  if name == "fmt.Scanf": return "0\"fmt.Scan\""
+  if name == "fmt.Sprintf": return "0\"fmt.Sprint\" or just the string itself\""
+  if name == "fmt.Sscanf": return "1\"fmt.Sscan\""
+  if name == "trace.Logf": return "2\"trace.Log\""
+  let parts = name.split(".")
+  if parts.len != 2: return ""
+  let r = parts[0]
+  let m = parts[1]
+  if r == "log" or r == "logger":
+    if m == "Fatalf" or m == "Panicf" or m == "Printf": return "0\"" + r + "." + m[0..m.len - 1] + "\""
+  if r == "t" or r == "b" or r == "f":
+    if m == "Errorf" or m == "Fatalf" or m == "Logf" or m == "Skipf": return "0\"" + r + "." + m[0..m.len - 1] + "\""
+  return ""
+
+fn uf_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and ast.count(t, t.b[n]) >= 1:
+    let fname = gofmt(t, t.a[n])
+    let spec = uf_spec(fname)
+    if spec != "":
+      let pos = int(spec[0]) - 48
+      let args = call_args(t, n)
+      if args.len > pos and is_string_lit(t, args[pos]) and gofmt(t, args[pos]).find("%") < 0:
+        add_node(t, &x, "unnecessary-format", "unnecessary use of formatting function \"" + fname + "\", you can replace it with " + spec[1..spec.len], 0.8, t.a[n])
+  for i in 0..resolve.nkids(t, n): uf_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-slices-sort
+
+fn sort_repl(m: Str) -> Str:
+  if m == "Float64s" or m == "Ints" or m == "Strings": return "Sort"
+  if m == "Slice" or m == "Sort": return "SortFunc"
+  if m == "SliceStable" or m == "Stable": return "SortStableFunc"
+  if m == "Float64sAreSorted" or m == "IntsAreSorted" or m == "StringsAreSorted": return "IsSorted"
+  if m == "IsSorted" or m == "SliceIsSorted": return "IsSortedFunc"
+  return ""
+
+fn uss_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL:
+    let f = t.a[n]
+    if nk(t, f) == ast.N_SELECTOR and is_ident(t, t.a[f], "sort"):
+      let m = nm(t, t.b[f])
+      let r = sort_repl(m)
+      if r != "":
+        add_node(t, &x, "use-slices-sort", "replace sort." + m + " by slices." + r, 1.0, n)
+        return
+  for i in 0..resolve.nkids(t, n): uss_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-slices-concat
+
+fn is_variadic_append(t: ast.Ast, call: Int) -> Bool:
+  if nk(t, call) != ast.N_CALL: return false
+  if not is_ident(t, t.a[call], "append") or t.f[call] != 1 or ast.count(t, t.b[call]) != 2: return false
+  return not is_string_lit(t, ast.item(t, t.b[call], 1))
+
+fn is_empty_slice_lit(t: ast.Ast, e: Int) -> Bool:
+  if nk(t, e) != ast.N_COMPOSITE or ast.count(t, t.b[e]) != 0: return false
+  let ty = t.a[e]
+  return nk(t, ty) == ast.N_ARRAYTYPE and t.a[ty] <= 0
+
+# appendedSlices: nil (ok false) or the slices appended
+fn appended_slices(t: ast.Ast, e: Int, var out: [Int]) -> Bool:
+  if not is_variadic_append(t, e): return false
+  let a0 = ast.item(t, t.b[e], 0)
+  let a1 = ast.item(t, t.b[e], 1)
+  if is_empty_slice_lit(t, a0):
+    out.push(a1)
+    return true
+  if not appended_slices(t, a0, &out): return false
+  out.push(a1)
+  return true
+
+fn side_effect_free(t: ast.Ast, e: Int) -> Bool:
+  let k = nk(t, e)
+  if k == ast.N_IDENT or k == ast.N_BASICLIT: return true
+  if k == ast.N_PAREN or k == ast.N_STAR or k == ast.N_SELECTOR: return side_effect_free(t, t.a[e])
+  if k == ast.N_INDEX:
+    # (an IndexExpr has one index; several make an IndexListExpr, which isn't side effect free)
+    if ast.count(t, t.b[e]) != 1: return false
+    return side_effect_free(t, t.a[e]) and side_effect_free(t, ast.item(t, t.b[e], 0))
+  if k == ast.N_SLICE:
+    return side_effect_free(t, t.a[e]) and (t.b[e] <= 0 or side_effect_free(t, t.b[e])) and (t.c[e] <= 0 or side_effect_free(t, t.c[e])) and (t.d[e] <= 0 or side_effect_free(t, t.d[e]))
+  if k == ast.N_CALL:
+    return nk(t, t.a[e]) == ast.N_ARRAYTYPE and ast.count(t, t.b[e]) == 1 and side_effect_free(t, ast.item(t, t.b[e], 0))
+  return false
+
+fn uses_ident(t: ast.Ast, e: Int, name: Str) -> Bool:
+  if e <= 0: return false
+  if is_ident(t, e, name): return true
+  for i in 0..resolve.nkids(t, e):
+    if uses_ident(t, resolve.kid(t, e, i), name): return true
+  return false
+
+fn usc_consecutive(t: ast.Ast, var x: revive_core.Ctx, l: Int):
+  let stmts = ast.items(t, l)
+  var i = 0
+  while i + 1 < stmts.len:
+    let s = stmts[i]
+    let s2 = stmts[i + 1]
+    i += 1
+    if nk(t, s) != ast.N_ASSIGN or t.f[s] != T_DEFINE or ast.count(t, t.a[s]) != 1 or ast.count(t, t.b[s]) != 1: continue
+    let target = ast.item(t, t.a[s], 0)
+    if nk(t, target) != ast.N_IDENT or nm(t, target) == "_": continue
+    var sl: [Int] = []
+    if not appended_slices(t, ast.item(t, t.b[s], 0), &sl) or sl.len != 1: continue
+    let name = nm(t, target)
+    if nk(t, s2) != ast.N_ASSIGN or t.f[s2] != T_ASSIGN or ast.count(t, t.a[s2]) != 1 or ast.count(t, t.b[s2]) != 1: continue
+    if not is_ident(t, ast.item(t, t.a[s2], 0), name): continue
+    let call = ast.item(t, t.b[s2], 0)
+    if not is_variadic_append(t, call) or not is_ident(t, ast.item(t, t.b[call], 0), name): continue
+    let a1 = ast.item(t, t.b[call], 1)
+    if uses_ident(t, a1, name) or not side_effect_free(t, a1): continue
+    add_node(t, &x, "use-slices-concat", "replace consecutive appends by a call to slices.Concat", 0.8, s)
+
+fn usc_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_BLOCK: usc_consecutive(t, &x, t.a[n])
+  elif k == ast.N_CASE or k == ast.N_COMM: usc_consecutive(t, &x, t.b[n])
+  elif k == ast.N_CALL:
+    var sl: [Int] = []
+    if appended_slices(t, n, &sl) and sl.len > 1:
+      var free = true
+      for j in 1..sl.len:
+        if not side_effect_free(t, sl[j]): free = false
+      if free:
+        add_node(t, &x, "use-slices-concat", "replace nested appends by a call to slices.Concat", 0.8, n)
+        for s in sl: usc_walk(t, &x, s)
+        return
+  for i in 0..resolve.nkids(t, n): usc_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- use-waitgroup-go
+
+fn has_wg_done(t: ast.Ast, n: Int) -> Bool:
+  if n <= 0: return false
+  if t.k[n] == ast.N_CALL and is_pkg_dot(t, t.a[n], "wg", "Done"): return true
+  for i in 0..resolve.nkids(t, n):
+    if has_wg_done(t, resolve.kid(t, n, i)): return true
+  return false
+
+fn go_with_done(t: ast.Ast, s: Int) -> Bool:
+  if nk(t, s) != ast.N_GO: return false
+  let f = t.a[t.a[s]]
+  if nk(t, f) != ast.N_FUNCLIT: return false
+  return has_wg_done(t, t.b[f])
+
+fn find_go_done(t: ast.Ast, s: Int) -> Bool:
+  let k = nk(t, s)
+  if k == ast.N_GO: return go_with_done(t, s)
+  if k == ast.N_FOR or k == ast.N_RANGE:
+    let b = t.d[s]
+    if b <= 0: return false
+    for s2 in ast.items(t, t.a[b]):
+      if go_with_done(t, s2): return true
+  return false
+
+fn uwg_block(t: ast.Ast, var x: revive_core.Ctx, l: Int):
+  let stmts = ast.items(t, l)
+  var i = 0
+  while i < stmts.len:
+    let s = stmts[i]
+    var add = false
+    if nk(t, s) == ast.N_EXPRSTMT and nk(t, t.a[s]) == ast.N_CALL and is_pkg_dot(t, t.a[t.a[s]], "wg", "Add"): add = true
+    if not add:
+      i += 1
+      continue
+    i += 1
+    while i < stmts.len:
+      if find_go_done(t, stmts[i]):
+        add_node(t, &x, "use-waitgroup-go", "replace wg.Add()...go {{...wg.Done()...}} with wg.Go(...)", 1.0, s)
+        break
+      i += 1
+    i += 1
+
+fn uwg_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_BLOCK: uwg_block(t, &x, t.a[n])
+  for i in 0..resolve.nkids(t, n): uwg_walk(t, &x, resolve.kid(t, n, i))
+
+# ---- forbidden-call-in-wg-go
+
+fn forbidden_call(t: ast.Ast, n: Int) -> Bool:
+  if t.k[n] != ast.N_CALL: return false
+  let f = t.a[n]
+  return is_pkg_dot(t, f, "wg", "Done") or is_ident(t, f, "panic") or is_pkg_dot(t, f, "log", "Panic") or is_pkg_dot(t, f, "log", "Panicf") or is_pkg_dot(t, f, "log", "Panicln")
+
+# SeekNode: the first node (pre-order) selected
+fn seek_forbidden(t: ast.Ast, n: Int) -> Int:
+  if n <= 0: return -1
+  if forbidden_call(t, n): return n
+  for i in 0..resolve.nkids(t, n):
+    let r = seek_forbidden(t, resolve.kid(t, n, i))
+    if r > 0: return r
+  return -1
+
+fn fwg_walk(t: ast.Ast, var x: revive_core.Ctx, n: Int):
+  if n <= 0: return
+  if t.k[n] == ast.N_CALL and is_pkg_dot(t, t.a[n], "wg", "Go"):
+    if ast.count(t, t.b[n]) != 1: return
+    let fl = ast.item(t, t.b[n], 0)
+    if nk(t, fl) != ast.N_FUNCLIT: return
+    let fc = seek_forbidden(t, t.b[fl])
+    if fc <= 0: return
+    var callee = gofmt(t, fc)
+    let cut = callee.find("(")
+    if cut >= 0: callee = callee[0..cut]
+    add_node(t, &x, "forbidden-call-in-wg-go", "do not call " + callee + " inside wg.Go", 1.0, fc)
+    return
+  for i in 0..resolve.nkids(t, n): fwg_walk(t, &x, resolve.kid(t, n, i))
