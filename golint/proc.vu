@@ -7,6 +7,7 @@ import pkg
 import cfg
 import rx
 import doc
+import goimports
 
 # One issue as it is printed.
 type Iss:
@@ -543,7 +544,21 @@ fn sort_issues(var all: [Iss], order0: [Str]):
   var order: [Str] = []
   for o in order0: order.push(o + "")
   if order.len == 0: order = ["linter", "file"]
-  all.sort(by: fn(a, b) => cmp_iss(a, b, order) < 0)
+  # golangci-lint sorts with slices.SortFunc (pdqsort, not stable). Where vgolint's issues come in
+  # golangci-lint's own order (spancheck alone, whose reports often share a position), sort as it
+  # does; elsewhere a stable sort keeps the order linters report in.
+  var pdq = all.len > 0
+  for is in all:
+    if is.linter != "spancheck": pdq = false
+  if not pdq:
+    all.sort(by: fn(a, b) => cmp_iss(a, b, order) < 0)
+    return
+  var idx: [Int] = []
+  for i in 0..all.len: idx.push(i)
+  goimports.pdq_sort(&idx, fn(a, b) => cmp_iss(all[a], all[b], order) < 0)
+  var out: [Iss] = []
+  for i in idx: out.push(dup(all[i]))
+  all = out
 
 # ---- the cache's record form
 
