@@ -533,7 +533,7 @@ fn goimports_issues(c: cfg.Cfg, var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var
   for fi in 0..p.paths.len:
     if c.gen_mode == "strict" and p.strict_gen[fi]: continue
     if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
-    if imports_c(g.pk[pi].t, g.pk[pi].roots[fi]): continue
+    if not swag and imports_c(g.pk[pi].t, g.pk[pi].roots[fi]): continue
     var names: {Str: Str} = {}
     if fi < g.pk[pi].imps.len:
       var imps: [Int] = []
@@ -550,9 +550,15 @@ fn goimports_issues(c: cfg.Cfg, var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var
       var err = ""
       var parsed = ""
       var kept = ""
-      let res = swaggo.format(p.srcs[fi], swaggo.read_cap(p.srcs[fi].len), local, names, &err, &parsed, &kept)
+      let res = swaggo.format(p.srcs[fi], swaggo.READ, local, names, &err, &parsed, &kept)
       # (the analyzer diffs the file's slice after the edits wrote into it)
-      if err.len == 0: gofmt.diff_issues(p.srcs[fi], kept, res, fi, "swaggo", &issues)
+      if err.len == 0:
+        let n0 = issues.len
+        gofmt.diff_issues(p.srcs[fi], kept, res, fi, "swaggo", &issues)
+        # (a cgo file: golangci-lint formats the .go file but places the issues in cgo's output,
+        # whose fixes it then drops; the offsets there aren't modelled)
+        if g.pk[pi].t.k.len > 0 and imports_c(g.pk[pi].t, g.pk[pi].roots[fi]):
+          for k in n0..issues.len: issues[k].fix = ""
       elif rerr.len == 0:
         # (its edits can break the file: a form feed in a comment; the analyzer's error)
         let ap = cfg.abs_path(c.cwd, p.paths[fi])
@@ -1626,6 +1632,10 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     # it, without the package names fix.go loads)
     imp_debug(argv, fs)
     return
+  if cmd == "swag-cap" and argv.len >= 3:
+    # (hidden: vgolint swag-cap FILE...: the capacity go/printer's buffer ends with, printing each)
+    for f in argv[2..argv.len]: print("{f} {swaggo.printed_cap(fs.read(f) else "")}")
+    return
   if cmd == "swag-debug" and argv.len == 4:
     # (hidden: vgolint swag-debug FILE OUT writes OUT (swaggo's result) and OUT.kept (the file's
     # os.ReadFile slice after swaggo's edits); errors on stderr)
@@ -1633,7 +1643,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     var err = ""
     var parsed = ""
     var kept = ""
-    let out = swaggo.format(src, swaggo.read_cap(src.len), "", {}, &err, &parsed, &kept)
+    let out = swaggo.format(src, swaggo.READ, "", {}, &err, &parsed, &kept)
     if err.len > 0: eprint(err)
     fs.write(argv[3], out) else 0
     fs.write(argv[3] + ".kept", kept) else 0

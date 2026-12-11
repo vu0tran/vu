@@ -9,21 +9,23 @@
 
 import fparse
 import goimports
+import printer
 from fparse import FT
 
-# The comments' edits applied; err set (go/parser's "OFFSET: msg") when src doesn't parse. aliased:
-# what the caller's slice holds afterwards (below).
-fn edit(src: Str, cap: Int, var err: Str, var aliased: Str) -> Str:
-  aliased = src + ""
+# The slice swaggo's Format is given, for in_place: os.ReadFile's (the analyzer in `run`),
+# bytes.Clone's (the MetaFormatter's, swaggo being the first formatter), or a formatter's output
+# (go/printer's bytes.Buffer).
+const READ = 0
+const CLONE = 1
+const PRINTED = 2
+
+# The comments' edits applied; err set (go/parser's "OFFSET: msg") when src doesn't parse.
+fn edit(src: Str, var err: Str, var begins: [Int], var ends: [Int], var reps: [Str]) -> Str:
   let t = fparse.parse(src, &err)
   if err.len > 0: return ""
-  var begins: [Int] = []
-  var ends: [Int] = []
-  var reps: [Str] = []
   for g in t.comments:
     group_edits(t, t.ls[t.a[g]], &begins, &ends, &reps)
   if begins.len == 0: return src + ""
-  aliased = in_place(src, cap, begins, ends, reps)
   # (comments come in source order: the edits are applied from the highest offset down, as edits.apply)
   var out = ""
   var at = 0
@@ -34,24 +36,52 @@ fn edit(src: Str, cap: Int, var err: Str, var aliased: Str) -> Str:
   return out
 
 # imports.Process after the edits: the swaggo formatter's output; on an error, parsed is the text
-# that failed to parse (the edits can break a file: a form feed in a comment becomes a line break)
-# kept: what the caller's slice holds afterwards (edits.apply writes into it, see in_place), given
-# its capacity cap: the text the MetaFormatter goes on with when imports.Process fails, and the
-# "before" side of the analyzer's diff in `run`.
-fn format(src: Str, cap: Int, local: Str, names: {Str: Str}, var err: Str, var parsed: Str, var kept: Str) -> Str:
+# that failed to parse (the edits can break a file: a form feed in a comment becomes a line break).
+# kept: what the caller's slice (made as `made` says) holds afterwards, as edits.apply writes into it
+# (in_place): the "before" side of the analyzer's diff in `run` (READ, always set), the text the
+# MetaFormatter goes on with when imports.Process fails (CLONE, PRINTED: set on an error).
+fn format(src: Str, made: Int, local: Str, names: {Str: Str}, var err: Str, var parsed: Str, var kept: Str) -> Str:
   parsed = src + ""
   kept = src + ""
-  let edited = edit(src, cap, &err, &kept)
+  var begins: [Int] = []
+  var ends: [Int] = []
+  var reps: [Str] = []
+  let edited = edit(src, &err, &begins, &ends, &reps)
   if err.len > 0: return ""
   parsed = edited + ""
-  return goimports.process(edited, local, names, &err)
+  let out = goimports.process(edited, local, names, &err)
+  if begins.len > 0 and (made == READ or err.len > 0):
+    var cap = read_cap(src.len)
+    if made == CLONE: cap = clone_cap(src.len)
+    elif made == PRINTED: cap = printed_cap(src)
+    kept = in_place(src, cap, begins, ends, reps)
+  return out
+
+# The capacity of go/printer's bytes.Buffer after printing src (a formatter's output, which prints
+# the same again): the Buffer grown by the trimmer's writes (Buffer.grow: 64 bytes first, then
+# growSlice's max(len + n, 2 * cap) rounded up to an allocation size).
+fn printed_cap(src: Str) -> Int:
+  var err = ""
+  var t = fparse.parse(src, &err)
+  if err.len > 0: return clone_cap(src.len)
+  var cap = 0
+  var ln = 0
+  for n in printer.fprint_writes(&t):
+    if n == 0 or n <= cap - ln:
+      ln += n
+      continue
+    if cap == 0 and n <= 64: cap = 64
+    else:
+      var c = ln + n
+      if c < 2 * cap: c = 2 * cap
+      cap = clone_cap(c)
+    ln += n
+  return cap
 
 # edits.apply does `append(contents[:begin], append(replacement, contents[end:]...)...)` from the last
 # edit to the first: while the result fits the capacity of the caller's array it is written into it,
 # so the caller's slice (its length unchanged) sees each such result, until one doesn't fit and
-# moves to a new array. The MetaFormatter's slice is bytes.Clone(src) when swaggo is the first
-# formatter (capacity: clone_cap); after another formatter it is that formatter's buffer, whose
-# capacity isn't modelled (taken as the same). The analyzer's (`run`) is os.ReadFile's: read_cap.
+# moves to a new array.
 fn in_place(src: Str, cap: Int, begins: [Int], ends: [Int], reps: [Str]) -> Str:
   var arr = src + ""
   var cur = src + ""
