@@ -2799,7 +2799,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
   if f.k != "name": return die_ct(g, e.line, "only named functions can be called")
   let n = f.name
   if is_builtin_type(n):
-    let efk = e.line >> 24
+    let efk = lfile(e.line)
     if n == "Ffi" and nargs_of(e) == 0 and efk < g.file_caps.len and g.file_caps[efk] == "std":
       # the standard library's own C (dir, stdio) is part of Vu, like the runtime: it makes its Ffi
       return CT("((vu_cap){{0}})", "Ffi")

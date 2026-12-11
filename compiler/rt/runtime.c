@@ -305,10 +305,13 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
 #define VU_X28_FN(L, R, name, params, args) L R name params
 #define VU_X28_VOID(L, name, params, args) L void name params
 #endif
-/* Where a panic happened. A location is (file index << 24) | line; vu_files names the files.
+/* Where a panic happened. A location is (file index << VU_LOC_BITS) | line; vu_files names the files.
+   (VU_LOC_BITS must equal LOC_BITS in c1_front.vu: 20 bits of line, 11 of file, in an int.)
    Quick builds (vu run, --debug) define VU_TRACE: every function then keeps a frame on a per-thread
    shadow stack holding the line it is running, so a panic can print the whole chain of calls.
    Optimized builds compile VU_ENTER and VU_AT away and report only the panic's own line. */
+#define VU_LOC_BITS 20
+#define VU_LOC_LINE ((1 << VU_LOC_BITS) - 1)
 VU_G const char *const *vu_files;
 VU_G bool vu_json;   /* report panics as JSON (vu run --json, or VU_PANIC=json at run time) */
 /* (tp: where vu_top is, for --profile builds: a thread-local's address is a function call on macOS,
@@ -656,8 +659,9 @@ __attribute__((visibility("hidden"))) int vu_lb_find(int loc);
 __attribute__((weak, visibility("hidden"), cold, noinline)) int vu_lb_find(int loc) { (void)loc; return 0; }
 #endif
 static int vu_loc(int loc) { return loc < 0 ? vu_lb_find(loc) : loc; }
-static const char *vu_file_of(int loc) { loc = vu_loc(loc); return vu_files ? vu_files[loc >> 24] : "?"; }
-static void vu_ploc(int loc) { loc = vu_loc(loc); vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(loc & 0xFFFFFF); }
+static const char *vu_file_of(int loc) { loc = vu_loc(loc); return vu_files ? vu_files[loc >> VU_LOC_BITS] : "?"; }
+static int vu_line_of(int loc) { return vu_loc(loc) & VU_LOC_LINE; }
+static void vu_ploc(int loc) { vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(vu_line_of(loc)); }
 /* One report at a time. A thread that panics while another is reporting waits for the process to
    exit; the thread already reporting (re-entered by a signal) carries on. (vu_reporter: above) */
 VU_ONCE void vu_report_lock(void);
@@ -702,7 +706,7 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
     long long more = 0, times;
     if (vu_json) {
         vu_pstr("{\"type\": \"panic\", \"message\": "); vu_pjson(msg, n);
-        if (loc) { vu_pstr(", \"file\": "); vu_pjson(vu_file_of(loc), strlen(vu_file_of(loc))); vu_pstr(", \"line\": "); vu_pint(vu_loc(loc) & 0xFFFFFF); }
+        if (loc) { vu_pstr(", \"file\": "); vu_pjson(vu_file_of(loc), strlen(vu_file_of(loc))); vu_pstr(", \"line\": "); vu_pint(vu_line_of(loc)); }
         vu_pstr(", \"backtrace\": [");
         for (vu_frame *g = f; g; g = g->prev) {
             int l = g == f ? loc : g->loc;
@@ -711,7 +715,7 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
             if (shown++) vu_pstr(", ");
             vu_pstr("{\"function\": "); vu_pjson(g->name, strlen(g->name));
             vu_pstr(", \"file\": "); vu_pjson(vu_file_of(l), strlen(vu_file_of(l)));
-            vu_pstr(", \"line\": "); vu_pint(vu_loc(l) & 0xFFFFFF);
+            vu_pstr(", \"line\": "); vu_pint(vu_line_of(l));
             if (times > 1) { vu_pstr(", \"times\": "); vu_pint(times); }
             vu_pstr("}");
             g = e;
@@ -5864,7 +5868,7 @@ static vu_pent *vu_prof_slot(vu_pent *t, size_t cap, const char *name, int loc) 
 }
 static void vu_prof_where(char *out, size_t n, int loc) {
     loc = vu_loc(loc);
-    int fi = (loc >> 24) & 255, line = loc & 0xFFFFFF;
+    int fi = loc >> VU_LOC_BITS, line = loc & VU_LOC_LINE;
     const char *file = vu_files && vu_files[fi] ? vu_files[fi] : "?";
     const char *slash = strrchr(file, '/');
     snprintf(out, n, "%s:%d", slash ? slash + 1 : file, line);

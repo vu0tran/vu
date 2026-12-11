@@ -17142,3 +17142,56 @@ nor a global copy of the ring, tried first on this branch and failed the same wa
 The ring is now in every ASan build. Checked: run_quick on the 228 panic, leak and move tests passed;
 try.sh on 4652 is clean with no new C warnings. Linux CI is the real check.
 
+
+## Up to 2047 modules a program (branch vu-modules)
+
+vgolint, with every branch merged, loads more than 127 modules, and `vu build golint/main.vu` stopped
+with "a program can have at most 127 modules". A source location is `(file index << bits) | line` in
+a 32-bit C `int` (the generated C's `VU_L`, `VU_AT`, the panic reports, the profiler), and the split
+was 24 bits of line and 7 of file. It is now 20 and 11: `LOC_BITS`, `LOC_MASK`, `LOC_LINES` and
+`LOC_FILES` in c1_front.vu, with `lfile(line)` beside `lnum(line)`, and `VU_LOC_BITS`/`VU_LOC_LINE`
+in rt/runtime.c. A program can have 2047 modules (the 2048th import is an error naming its line),
+and a file 1,048,574 lines (was 16,777,215), one fewer than the field holds because the lexer puts
+the end of the file on the line after the last. The biggest file in the repository is 39,319 lines
+(compiler/vuc.vu). Locations stayed 32-bit. 64-bit locations would mean changing every `int line`
+in the runtime, the frame struct and the split build's line keys, and nothing needs more than this.
+
+Every `>> 24` in the compiler now calls `lfile`. The masks (`& 16777215`, `& 0xFFFFFF`), the
+module-load and main-file limits, `lex_parts`'s base and the split build's base for `VU_L` now use
+the constants. The profiler's `(loc >> 24) & 255` read 8 bits of file index, one more than there
+were; it is now the plain shift.
+
+Measured (Apple M1 Max, instructions retired, the old and new compilers on the same vuc.vu):
+`vuc check vuc.vu` 1.846 to 1.859 G before and 1.843 to 1.851 G after (noise); `--emit-c` 5.804 G
+before and 5.814 G after (+0.2%); the generated C is 220 bytes larger (26,232,405 to 26,232,625) and
+the seed 26 lines longer. Wall time: 78 ms a check both. `golint/main.vu`
+(a merge of the vgolint branches, 131 files with definitions) failed with the 127-module error
+before. It now builds in 20.5 s and the binary runs (`--version`).
+
+Tests: `tests/modules/68_many_modules` has 300 modules (an index past 7 and 8 bits). A panic in the
+last one is reported at `m299.vu:8`. run_modules.py's generated case moved from 127/128 to
+2047/2048 modules. At 2047, a panic in the module of index 2047 (every file bit set) has to name
+`m2046.vu:6` and its caller `main.vu:4099` in the JSON backtrace. New in run_modules.py: a module of
+1,048,574 lines whose panic on the last line is reported there, one of 1,048,575 lines that is a
+clear error, and one ending in a header whose error is at the end of the file, line 1,048,575.
+run_debug.py's main-file line limit moved to 1,048,574.
+
+Attack rounds:
+1. Split builds (`VU_SPLIT_LINES=200`, quick and optimized) with a panic in module 300: the report
+   goes through `vu_lb_find` correctly. Also clean: `#line` directives naming `m299.vu` in a
+   `--debug` build (lldb resolves `m299.vu:8` to 2 locations, but the sandbox stopped lldb from
+   running the program), `--profile` with the hot loop in module 300 (`m299.vu:9 in m299.spin`),
+   `vu check` and `--json` errors in it, and a panic in a task spawned there (both frames in
+   m299.vu). Nothing found.
+2. The end of a file at the line limit: a module of exactly 1,048,575 lines ending in a header got
+   "long.vu: error: ... found end of file" with no line. Its end-of-file token was on line
+   1,048,576, which spilled into the file bits (file index + 1, line 0). The same was true before at
+   16,777,215 lines. Fixed by allowing one line fewer (`LOC_LINES = LOC_MASK - 1`), with a test.
+3. vu def, --dups and the lsp index across 300 modules (the decode sites `g.index_file` and
+   `only_file`): nothing.
+
+Checked: build.sh to a fixed point; try.sh on two panic tests and the examples (clean, no C
+warnings); run_quick.sh on panic, trace, line, module and debug (93 passed); run_modules.py 89
+passed (on macOS with `detect_leaks=0`, which macOS ASan doesn't support); run_debug.py 37 passed;
+run_tools.py 63 passed; run_cli.sh 85 passed and 1 failed (`build --static`, which macOS can't link).
+Not run: the gate, gdb (not installed here), and Linux.

@@ -225,21 +225,58 @@ split_case("a tuple type error in a later module after a parse error in a big mo
 split_case('an unclosed """ string before a cut', 'big.vu:1498: error: this """ string isn\'t closed',
            [('big', 1498, '  let s = """')])
 
-# The module limit: the file index lives in the top bits of a 32-bit location, so 127 modules at most.
-for n, ok in [(127, True), (128, False)]:
+# The module limit: a location is (file index << 20) | line in a 32-bit int (lnum in c1_front.vu), so
+# 2047 modules at most. At the limit, a panic in the last module (index 2047, every file bit set) and
+# its caller in main.vu are reported at their files and lines.
+for n, ok in [(2047, True), (2048, False)]:
     big = os.path.join(work, f'many{n}')
     os.makedirs(big)
     with open(os.path.join(big, 'main.vu'), 'w') as f:
         f.write(''.join(f'import m{i}\n' for i in range(n)) + '\nfn main():\n  var t = 0\n'
-                + ''.join(f'  t += m{i}.v()\n' for i in range(n)) + '  print("{t}")\n')
+                + ''.join(f'  t += m{i}.v()\n' for i in range(n)) + '  print("{t}")\n'
+                + f'  print("{{m{n - 1}.pick(t)}}")\n')
     for i in range(n):
         with open(os.path.join(big, f'm{i}.vu'), 'w') as f:
-            f.write(f'fn v() -> Int:\n  return {i}\n')
-    rc, out, err = run(VU + ['run', 'main.vu'], cwd=big)
+            f.write(f'fn v() -> Int:\n  return {i}\n\nfn pick(t: Int) -> Int:\n  let xs = [t]\n  return xs[t]\n')
+    rc, out, err = run(VU + ['run'] + (['--json'] if ok else []) + ['main.vu'], cwd=big, timeout=900)
     if ok:
-        check(f'{n} modules: allowed', rc == 0 and out == f'{n * (n - 1) // 2}\n', err[:300])
+        try:
+            j = json.loads(err.strip().split('\n')[-1])
+        except ValueError:
+            j = None
+        main_line = n + 3 + n + 2    # the imports, a blank line, fn main, var t, the sums, print(t), then pick
+        check(f'{n} modules: allowed; a panic in module {n} is at m{n - 1}.vu:6, called from main.vu:{main_line}',
+              rc == 101 and out == f'{n * (n - 1) // 2}\n' and j
+              and j['backtrace'][0] == {'function': f'm{n - 1}.pick', 'file': f'm{n - 1}.vu', 'line': 6}
+              and j['backtrace'][1] == {'function': 'main', 'file': 'main.vu', 'line': main_line}, err[:300])
     else:
-        check(f'{n} modules: a clear error', rc == 1 and 'at most 127 modules' in err, err[:300])
+        check(f'{n} modules: a clear error', rc == 1 and f'main.vu:{n}: error: a program can have at most 2047 modules' in err, err[:300])
+
+# The line limit in a module: 1,048,574 lines at most (a line has 20 bits, and the end of the file is
+# on the line after the last). A panic on the last line is reported there, and an error at the end of
+# the file on the line after it; one more line is a clear error naming the module.
+big = os.path.join(work, 'longmod')
+os.makedirs(big)
+with open(os.path.join(big, 'main.vu'), 'w') as f:
+    f.write('import long\n\nfn main():\n  print("{long.f([1])}")\n')
+for lines, ok in [(1048574, True), (1048575, False)]:
+    with open(os.path.join(big, 'long.vu'), 'w') as f:
+        f.write('fn f(xs: [Int]) -> Int:\n' + '\n' * (lines - 2) + '  return xs[3]\n')
+    rc, out, err = run(VU + ['run', '--json', 'main.vu'], cwd=big, timeout=900)
+    if ok:
+        try:
+            j = json.loads(err.strip().split('\n')[-1])
+        except ValueError:
+            j = None
+        check(f'a module of {lines:,} lines: a panic on its last line is reported there',
+              rc == 101 and j and j['file'] == 'long.vu' and j['line'] == lines and j['backtrace'][1]['line'] == 4, err[:300])
+    else:
+        check(f'a module of {lines:,} lines: a clear error', rc == 1 and "module 'long' has more than 1,048,574 lines" in err, err[:300])
+with open(os.path.join(big, 'long.vu'), 'w') as f:
+    f.write('fn g() -> Int:\n  return 1\n' + '\n' * (1048574 - 3) + 'fn f(xs: [Int]) -> Int:\n')
+rc, out, err = run(VU + ['check', 'main.vu'], cwd=big, timeout=900)
+check('a module of 1,048,574 lines ending in a header: the error is at the end of the file, on line 1,048,575',
+      rc == 1 and 'long.vu:1048575: error: expected an indented block, found end of file' in err, err[:300])
 
 shutil.rmtree(work)
 print(f'{passed} passed, {failed} failed')

@@ -2199,7 +2199,7 @@ Vu source lines: `gdb -ex "break deep.vu:5" ./prog`.
 
 Source files must be UTF-8 (a file that isn't gets an error naming the line). Windows line
 endings (`\r\n`) are accepted, and so is a byte-order mark at the start. A file can have at
-most 16,777,215 lines.
+most 1,048,574 lines.
 
 ## Modules
 
@@ -2225,7 +2225,7 @@ fn main():
 - Everything a module defines can be used from outside: functions, types, variants and
   constants, written `geo.name`. Names never clash between modules.
 - Imports go at the top level, anywhere in the file. Each module is read once; modules may
-  import each other in a cycle. A program can have up to 127 modules, and a module's name
+  import each other in a cycle. A program can have up to 2047 modules, and a module's name
   starts with a letter. A local variable can't be named like a module the file imports.
 - Constants are evaluated in the order they use each other, across modules.
 - Errors, panics and backtraces name the file each line is in (`at geo.vu:12 in geo.area`).
