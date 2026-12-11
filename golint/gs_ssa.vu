@@ -1,0 +1,53 @@
+# gosec v2.29.0's SSA analyzers (analyzers.Generate's list), run as golangci-lint 2.14.0 runs them:
+# after the AST rules, on the package's SSA built as gosec's buildSSA builds it (gossa with
+# ctrlflow's facts left out), each analyzer's issues in its own order. gosec keeps its analyzers in
+# a map, so the order between two analyzers varies from run to run upstream; here it is ID order,
+# the taint analyzers last.
+
+import tc
+import pkg
+import gossa
+import gs_core
+import gs_ssautil
+import gs_g113
+import gs_g115
+import gs_g118
+import gs_g119
+import gs_g121
+import gs_g122
+import gs_g123
+import gs_g124
+import gs_g407
+import gs_g408
+import gs_g602
+import gs_taint
+from gs_core import GI
+
+# the analyzers vgolint has (gosec.missing lists the others)
+fn implemented() -> [Str]:
+  var out: [Str] = ["G113", "G115", "G118", "G119", "G121", "G122", "G123", "G124", "G407", "G408", "G602"]
+  for id in gs_taint.ids(): out.push(id)
+  return out
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, gover: Int, on: {Str: Bool}, var out: [GI]):
+  var any = false
+  for id in implemented():
+    if id in on: any = true
+  if not any: return
+  # (with the package initializer: its calls are callers in the taint analyzers' call graph)
+  let s = gossa.build_pkg_facts(&g, fs, pi, gover, true, p.srcs, true, true, false)
+  var c = gs_ssautil.new_ctx(g, s)
+  if "G113" in on: gs_g113.run(&g, fs, s, &c)
+  if "G115" in on: gs_g115.run(&g, fs, s, &c)
+  if "G118" in on: gs_g118.run(&g, fs, s, &c)
+  if "G119" in on: gs_g119.run(&g, fs, s, &c)
+  if "G121" in on: gs_g121.run(&g, fs, s, &c)
+  if "G122" in on: gs_g122.run(&g, fs, s, &c)
+  if "G123" in on: gs_g123.run(&g, fs, s, &c)
+  if "G124" in on: gs_g124.run(&g, fs, s, &c)
+  if "G407" in on: gs_g407.run(&g, fs, s, &c)
+  if "G408" in on: gs_g408.run(&g, fs, s, &c)
+  if "G602" in on: gs_g602.run(&g, fs, s, &c)
+  # (G120, G701-G710)
+  gs_taint.run(&g, fs, s, &c, on)
+  for gi in c.out: out.push(GI(gi.rule + "", gi.msg + "", gi.sev, gi.conf, gi.fi, gi.pos, gi.end))

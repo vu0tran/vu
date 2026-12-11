@@ -120,7 +120,49 @@ fn needs_types(c: Cfg) -> Bool:
 
 # What vgolint implements.
 fn implemented() -> [Str]:
-  return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gci", "gofmt", "gofumpt", "goimports", "golines", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "swaggo", "unconvert", "whitespace"]
+  var out = ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gci", "gofmt", "gofumpt", "goimports", "golines", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "swaggo", "unconvert", "whitespace", "unparam", "bodyclose", "gosec"]
+  for n in tail2_names(): out.push(n + "")
+  return out
+
+# The t2_*.vu linters (tail2.names() has them too).
+fn tail2_names() -> [Str]:
+  return [
+    "nonamedreturns",
+    "prealloc",
+    "wrapcheck",
+    "protogetter",
+    "promlinter",
+    "unqueryvet",
+    "nestif",
+    "nilerr",
+    "noctx",
+    "tparallel",
+    "rowserrcheck",
+    "sqlclosecheck",
+    "wastedassign",
+    "nilnesserr",
+    "zerologlint",
+    "spancheck",
+    "testifylint",
+    "thelper",
+    "paralleltest",
+    "perfsprint",
+    "sloglint",
+    "usetesting",
+    "testpackage",
+    "testableexamples",
+    "varnamelen",
+    "tagliatelle",
+    "tagalign",
+    "usestdlibvars",
+    "nilnil",
+    "nlreturn",
+    "noinlineerr",
+    "nosprintfhostport",
+    "reassign",
+    "recvcheck",
+    "wsl_v5",
+  ]
 
 # ---- paths
 

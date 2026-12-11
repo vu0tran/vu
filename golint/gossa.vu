@@ -1,0 +1,5027 @@
+# x/tools/go/ssa v0.50.0 for the package being linted, as golangci-lint's buildssa builds it (mode 0,
+# the package's direct imports created from types only, ctrlflow's noReturn facts): what bodyclose
+# and unparam read. A port of builder.go, emit.go, lvalue.go, func.go, blockopt.go, dom.go and lift.go,
+# function for function, over vgolint's tree and type checker.
+#
+# Values and instructions live in one table per package (S): kind, type (a tc type), position (a
+# byte offset in the function's file, -1 for token.NoPos), operands in Operands() order (-1 for a
+# nil operand), two aux ints, a string, the syntax node, and the referrers. Blocks and functions
+# have their own tables. The builder's order (instructions, blocks, anonymous functions, referrers)
+# is go/ssa's, so what the linters read in order (referrers, block instructions) comes out the same.
+#
+# Not modelled (not read by the linters): DebugRef (debug mode is off), the defer stack (its Call,
+# Alloc and Store are removed by lift when nothing makes it escape; range-over-func yields share
+# their parent's), sanity checks, synthetic promotion wrappers (unparam skips them), and generic
+# instantiation (mode 0: a call of an instance goes through an "instantiation wrapper" whose body
+# calls the generic function).
+
+import ast
+import tc
+import vet
+import errcheck
+import vet_g6
+from scan import T_ADD, T_SUB, T_MUL, T_QUO, T_REM, T_AND, T_OR, T_XOR, T_SHL, T_SHR, T_ANDNOT, T_LAND, T_LOR, T_ARROW, T_INC, T_DEC, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_NOT, T_ASSIGN, T_DEFINE, T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_ADD_ASSIGN
+from scan import K_VAR, K_CONST, K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH
+
+# values that aren't instructions
+const V_CONST = 1
+const V_PARAM = 2
+const V_FREEVAR = 3
+const V_GLOBAL = 4
+const V_FUNC = 5
+const V_BUILTIN = 6
+# instructions that are values
+const I_ALLOC = 10
+const I_PHI = 11
+const I_CALL = 12
+const I_BINOP = 13
+const I_UNOP = 14
+const I_CHANGETYPE = 15
+const I_CONVERT = 16
+const I_MULTICONVERT = 17
+const I_CHANGEIFACE = 18
+const I_SLICE2PTR = 19
+const I_MAKEIFACE = 20
+const I_MAKECLOSURE = 21
+const I_MAKEMAP = 22
+const I_MAKECHAN = 23
+const I_MAKESLICE = 24
+const I_SLICE = 25
+const I_FIELDADDR = 26
+const I_FIELD = 27
+const I_INDEXADDR = 28
+const I_INDEX = 29
+const I_LOOKUP = 30
+const I_SELECT = 31
+const I_RANGE = 32
+const I_NEXT = 33
+const I_TYPEASSERT = 34
+const I_EXTRACT = 35
+# instructions that aren't values
+const I_JUMP = 40
+const I_IF = 41
+const I_RETURN = 42
+const I_RUNDEFERS = 43
+const I_PANIC = 44
+const I_GO = 45
+const I_DEFER = 46
+const I_SEND = 47
+const I_STORE = 48
+const I_MAPUPDATE = 49
+
+# a constant: k 0 the zero value (Value nil), 1 integer, 2 float, 3 string, 4 bool, 5 complex
+type Cst:
+  k: Int
+  i: Int
+  f: Float
+  s: Str
+  big: Bool = false     # an integer outside int64 (s holds its decimal text)
+  w: [Int] = []         # while evaluating: the integer as 128 bits (8 limbs of 16, two's complement)
+
+type Fn:
+  name: Str
+  node: Int             # FuncDecl, FuncLit or (a range-over-func yield) RangeStmt; -1 synthetic
+  parent: Int
+  anons: [Int]
+  params: [Int]
+  fvs: [Int]
+  fvouter: [Int]
+  blocks: [Int]
+  recover: Int
+  obj: Int              # the *types.Func (declared functions and methods, wrappers' methods), -1
+  sig: Int              # its signature (a tc func type, receiver not included)
+  recv_t: Int           # the receiver's type (methods), 0
+  synth: Str
+  val: Int              # the Function value
+  results: [Int]
+  rvars: [Int]          # (result objects: a yield function's are its parent's)
+  vars: {Int: Int}
+  cur: Int
+  locals: [Int]
+  pkg: Bool             # Pkg is the package (not an instantiation wrapper or another package's)
+  file: Int
+  ext: Bool             # no body
+  lbl: {Str: Int}       # label name -> lblock
+  tbrk: [Int]           # the targets stack
+  tcont: [Int]
+  tfall: [Int]
+  target: Int = -1      # bound/thunk/instance wrapper: the function it calls
+  jump: Int = -1        # a yield function: its jump variable's alloc in the parent (object key)
+  source: Int = -1      # the enclosing source function (a yield's is its parent's source)
+  tparams: Bool = false # generic
+  exits: [Int] = []     # (yield functions and their parents) exits not handled yet
+
+type S:
+  pi: Int
+  file: Int             # the file being built (positions are offsets in it)
+  gover: Int
+  # values
+  vk: [Int]
+  vt: [Int]
+  vpos: [Int]
+  vfn: [Int]
+  vblk: [Int]
+  vops: [[Int]]
+  vi: [Int]
+  vj: [Int]
+  vs: [Str]
+  vnode: [Int]
+  refs: [[Int]]
+  vheap: [Bool]
+  vidx: [Int]           # an Alloc's lifting index (-1 not lifted)
+  vdead: [Bool]         # removed from its block (lifted loads/stores/allocs, dead phis)
+  # blocks
+  bins: [[Int]]
+  bpred: [[Int]]
+  bsucc: [[Int]]
+  bfn: [Int]
+  bidx: [Int]
+  bcom: [Str]
+  bidom: [Int]
+  bkids: [[Int]]
+  bpre: [Int]
+  bpost: [Int]
+  # functions
+  fns: [Fn]
+  fbyobj: {Int: Int}
+  globals: {Int: Int}
+  consts: [Cst]
+  builtins: {Str: Int}
+  vtrue: Int
+  cur_fn: Int
+  # labels (lblocks)
+  lgoto: [Int]
+  lbrk: [Int]
+  lcont: [Int]
+  # what the type checker doesn't say directly
+  pkglevel: {Int: Bool}        # objects declared at package level (this package)
+  casevar: {Int: Int}          # N_CASE -> the variable its type switch declares there
+  noret: {Int: Int}            # functions of this package: 1 never returns, 0 returns, 2 being worked out
+  std_noret: {Str: Bool}
+  srcs: [Str]
+  bound: {Int: Int}            # method -> its $bound wrapper
+  thunks: {Str: Int}           # recv type, method -> its $thunk
+  insts: {Str: Int}            # generic function, type arguments -> its instantiation wrapper
+  init_fn: Int = -1
+  lifted: Bool = true
+  mkiface: [Int] = []          # every MakeInterface emitted (unparam's typesImplementing)
+  lres: [Bool] = []            # lblocks: resolved
+  ex_id: [Int] = []            # exits from yield functions: id, from, to (-1 for a label), pos, label, block
+  ex_to: [Int] = []
+  ex_pos: [Int] = []
+  ex_label: [Str] = []
+  ex_block: [Int] = []
+  uniq: Int = 0
+  ecalled: {Int: Bool} = {}
+  noret_on: Bool = true
+  lite: Bool = false           # leave out what no linter reads (package-level tables of constants)
+  vnum: [Int] = []             # register numbers (-1: not a register)
+  blanks: {Int: Int} = {}      # (build_blanks) a function named _: its object -> its function
+  blanks_done: Bool = false
+
+# ---- tree helpers
+
+fn k(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn na(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.a[n]
+
+fn nb(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.b[n]
+
+fn nc(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.c[n]
+
+fn nd(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.d[n]
+
+fn nf(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.f[n]
+
+fn its(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  if l <= 0: return []
+  if g.pk[pi].t.k[l] != ast.N_LIST: return [l]
+  return ast.items(g.pk[pi].t, l)
+
+fn nm(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]]
+
+fn unparen(g: tc.Prog, pi: Int, n: Int) -> Int:
+  var x = n
+  while x > 0 and g.pk[pi].t.k[x] == ast.N_PAREN: x = g.pk[pi].t.a[x]
+  return x
+
+fn is_blank(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  let x = unparen(g, pi, n)
+  return k(g, pi, x) == ast.N_IDENT and nm(g, pi, x) == "_"
+
+fn obj(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0 or n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+fn ty(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return vet.ty(g, pi, n)
+
+fn is_type_expr(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return n > 0 and n < g.pk[pi].emd.len and g.pk[pi].emd[n] == tc.M_TYPE
+
+# the offset of the first byte c at or after i in the file's source, past spaces and comments
+fn tok_at(s: S, i: Int, c: Byte) -> Int:
+  let src = s.srcs[s.file]
+  var j = i
+  while j < src.len:
+    let b = src[j]
+    if b == c: return j
+    if b == '/' and j + 1 < src.len and src[j + 1] == '/':
+      while j < src.len and src[j] != '\n': j += 1
+      continue
+    if b == '/' and j + 1 < src.len and src[j + 1] == '*':
+      j += 2
+      while j + 1 < src.len and not (src[j] == '*' and src[j + 1] == '/'): j += 1
+      j += 2
+      continue
+    j += 1
+  return i
+
+fn lparen(g: tc.Prog, s: S, call: Int) -> Int:
+  return tok_at(s, g.pk[s.pi].t.end[na(g, s.pi, call)], '(')
+
+fn rparen(g: tc.Prog, s: S, call: Int) -> Int:
+  return g.pk[s.pi].t.end[call] - 1
+
+fn lbrack(g: tc.Prog, s: S, n: Int) -> Int:
+  return tok_at(s, g.pk[s.pi].t.end[na(g, s.pi, n)], '[')
+
+# a binary expression's operator
+fn oppos(g: tc.Prog, s: S, n: Int) -> Int:
+  let src = s.srcs[s.file]
+  var j = g.pk[s.pi].t.end[na(g, s.pi, n)]
+  while j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r' or src[j] == ')'): j += 1
+  if j < src.len and src[j] == '/': return tok_at(s, j, src[j])
+  return j
+
+fn colon(g: tc.Prog, s: S, kv: Int) -> Int:
+  return tok_at(s, g.pk[s.pi].t.end[na(g, s.pi, kv)], ':')
+
+fn lbrace(g: tc.Prog, s: S, cl: Int) -> Int:
+  let te = na(g, s.pi, cl)
+  if te > 0: return tok_at(s, g.pk[s.pi].t.end[te], '{')
+  return g.pk[s.pi].t.pos[cl]
+
+fn npos(g: tc.Prog, s: S, n: Int) -> Int:
+  return g.pk[s.pi].t.pos[n]
+
+# ---- types
+
+fn under(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  return tc.under(&g, fs, t)
+
+fn tkind(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  return g.tk[t]
+
+fn ukind(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = tc.core(&g, fs, t)
+  if u <= 0: return 0
+  return g.tk[u]
+
+fn is_ptr(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  return u > 0 and g.tk[u] == tc.TY_PTR
+
+fn is_ptr_core(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return ukind(&g, fs, t) == tc.TY_PTR
+
+fn elem_of_ptr(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = tc.core(&g, fs, t)
+  if u > 0 and g.tk[u] == tc.TY_PTR: return g.ta[u]
+  return 0
+
+fn is_iface(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] == tc.TY_TPARAM: return false
+  let u = under(&g, fs, t)
+  return u > 0 and g.tk[u] == tc.TY_IFACE
+
+fn is_basic(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  return u > 0 and g.tk[u] == tc.TY_BASIC
+
+fn is_untyped(t: Int) -> Bool:
+  return tc.is_untyped(t)
+
+fn tuple_len(g: tc.Prog, t: Int) -> Int:
+  if t > 0 and g.tk[t] == tc.TY_TUPLE: return g.tlen[t]
+  return -1
+
+fn tuple_at(g: tc.Prog, t: Int, i: Int) -> Int:
+  return g.tl[g.tc[t] + i]
+
+fn sig_params(var g: tc.Prog, fs: Fs, sig: Int) -> [Int]:
+  let u = tc.core(&g, fs, sig)
+  if u <= 0 or g.tk[u] != tc.TY_FUNC: return []
+  return tc.tlist(g, g.ta[u])
+
+fn sig_results(var g: tc.Prog, fs: Fs, sig: Int) -> [Int]:
+  let u = tc.core(&g, fs, sig)
+  if u <= 0 or g.tk[u] != tc.TY_FUNC: return []
+  return tc.tlist(g, g.tb[u])
+
+fn sig_variadic(var g: tc.Prog, fs: Fs, sig: Int) -> Bool:
+  let u = tc.core(&g, fs, sig)
+  return tc.is_variadic(g, u)
+
+# a call's result type: the one result, else the tuple
+fn results_type(var g: tc.Prog, fs: Fs, sig: Int) -> Int:
+  let u = tc.core(&g, fs, sig)
+  if u <= 0 or g.tk[u] != tc.TY_FUNC: return g.empty_tuple
+  let rs = tc.tlist(g, g.tb[u])
+  if rs.len == 1: return rs[0]
+  return g.tb[u]
+
+# types.Identical, for interned types (structs differing only in tags count as identical too)
+fn identical(var g: tc.Prog, fs: Fs, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if a <= 0 or b <= 0: return false
+  let ka = g.tk[a]
+  if ka != g.tk[b]: return false
+  if ka == tc.TY_BASIC or ka == tc.TY_TPARAM: return false
+  if ka == tc.TY_NAMED:
+    if g.ta[a] != g.ta[b]: return false
+    let xs = tc.tlist(g, a)
+    let ys = tc.tlist(g, b)
+    if xs.len != ys.len: return false
+    for i in 0..xs.len:
+      if not identical(&g, fs, xs[i], ys[i]): return false
+    return true
+  if ka == tc.TY_PTR or ka == tc.TY_SLICE: return identical(&g, fs, g.ta[a], g.ta[b])
+  if ka == tc.TY_ARRAY: return g.tb[a] == g.tb[b] and identical(&g, fs, g.ta[a], g.ta[b])
+  if ka == tc.TY_MAP:
+    return identical(&g, fs, g.ta[a], g.ta[b]) and identical(&g, fs, g.tb[a], g.tb[b])
+  if ka == tc.TY_CHAN: return g.tb[a] == g.tb[b] and identical(&g, fs, g.ta[a], g.ta[b])
+  if ka == tc.TY_TUPLE:
+    let xs = tc.tlist(g, a)
+    let ys = tc.tlist(g, b)
+    if xs.len != ys.len: return false
+    for i in 0..xs.len:
+      if not identical(&g, fs, xs[i], ys[i]): return false
+    return true
+  if ka == tc.TY_FUNC:
+    return tc.is_variadic(g, a) == tc.is_variadic(g, b) and identical(&g, fs, g.ta[a], g.ta[b]) and identical(&g, fs, g.tb[a], g.tb[b])
+  if ka == tc.TY_STRUCT:
+    let xs = tc.tlist(g, a)
+    let ys = tc.tlist(g, b)
+    if xs.len != ys.len: return false
+    for i in 0..xs.len:
+      if g.oname[xs[i]] != g.oname[ys[i]] or g.orecv[xs[i]] != g.orecv[ys[i]]: return false
+      let xt = tc.obj_type(&g, fs, xs[i])
+      let yt = tc.obj_type(&g, fs, ys[i])
+      if not identical(&g, fs, xt, yt): return false
+    return true
+  if ka == tc.TY_IFACE:
+    let xs = iface_methods(&g, fs, a)
+    let ys = iface_methods(&g, fs, b)
+    if xs.len != ys.len: return false
+    for i in 0..xs.len:
+      if g.oname[xs[i]] != g.oname[ys[i]]: return false
+      let xt = tc.obj_type(&g, fs, xs[i])
+      let yt = tc.obj_type(&g, fs, ys[i])
+      if not identical(&g, fs, xt, yt): return false
+    return g.ta[a] == g.ta[b]
+  return false
+
+# an interface's methods with the embedded interfaces', sorted by name (as types.Interface keeps them)
+fn iface_methods(var g: tc.Prog, fs: Fs, u: Int) -> [Int]:
+  var out: [Int] = []
+  var seen: {Str: Bool} = {}
+  iface_collect(&g, fs, u, &out, &seen, 0)
+  out.sort(by: fn(a, b) => g.oname[a] < g.oname[b])
+  return out
+
+fn iface_collect(var g: tc.Prog, fs: Fs, t: Int, var out: [Int], var seen: {Str: Bool}, depth: Int):
+  if depth > 20: return
+  let u = under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return
+  for m in tc.tlist(g, u):
+    if not (g.oname[m] in seen):
+      seen[g.oname[m] + ""] = true
+      out.push(m)
+  let emb = g.tb[u]
+  if emb > 0:
+    for e in tc.tlist(g, emb): iface_collect(&g, fs, e, &out, &seen, depth + 1)
+
+# isValuePreserving(ut_src, ut_dst)
+fn value_preserving(var g: tc.Prog, fs: Fs, us: Int, ud: Int) -> Bool:
+  if identical(&g, fs, us, ud): return true
+  let kd = tkind(&g, fs, ud)
+  if kd == tc.TY_CHAN: return tkind(&g, fs, us) == tc.TY_CHAN
+  if kd == tc.TY_PTR: return tkind(&g, fs, us) == tc.TY_PTR
+  return false
+
+fn is_bytestring(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return false
+
+# ---- the table
+
+fn new_s(pi: Int, gover: Int, srcs: [Str]) -> S:
+  var ss: [Str] = []
+  for x in srcs: ss.push(x + "")
+  var s = S(pi, 0, gover, [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], {}, {}, [], {}, -1, -1, [], [], [], {}, {}, {}, {}, ss, {}, {}, {})
+  s.vtrue = new_const(&s, Cst(4, 1, 0.0, ""), tc.B_BOOL)
+  return s
+
+fn new_value(var s: S, kind: Int, t: Int) -> Int:
+  let v = s.vk.len
+  s.vk.push(kind)
+  s.vt.push(t)
+  s.vpos.push(-1)
+  s.vfn.push(s.cur_fn)
+  s.vblk.push(-1)
+  s.vops.push([])
+  s.vi.push(-1)
+  s.vj.push(0)
+  s.vs.push("")
+  s.vnode.push(-1)
+  s.refs.push([])
+  s.vheap.push(false)
+  s.vidx.push(-1)
+  s.vdead.push(false)
+  return v
+
+fn new_const(var s: S, c: Cst, t: Int) -> Int:
+  let v = new_value(&s, V_CONST, t)
+  s.vi[v] = s.consts.len
+  s.consts.push(Cst(c.k, c.i, c.f, c.s + "", c.big))
+  s.vfn[v] = -1
+  return v
+
+fn zero_const(var s: S, t: Int) -> Int:
+  return new_const(&s, Cst(0, 0, 0.0, ""), t)
+
+fn int_const(var s: S, i: Int) -> Int:
+  return new_const(&s, Cst(1, i, 0.0, ""), tc.B_INT)
+
+fn is_const(s: S, v: Int) -> Bool:
+  return v >= 0 and s.vk[v] == V_CONST
+
+fn const_of(s: S, v: Int) -> Cst:
+  let c = s.consts[s.vi[v]]
+  return Cst(c.k, c.i, c.f, c.s + "", c.big)
+
+fn is_instr(s: S, v: Int) -> Bool:
+  return v >= 0 and s.vk[v] >= I_ALLOC
+
+fn is_value_kind(kind: Int) -> Bool:
+  return kind < I_JUMP
+
+# Referrers() is nil for constants, globals, built-ins and functions that aren't anonymous
+fn has_refs(s: S, v: Int) -> Bool:
+  if v < 0: return false
+  let kd = s.vk[v]
+  if kd == V_CONST or kd == V_GLOBAL or kd == V_BUILTIN: return false
+  if kd == V_FUNC: return s.fns[s.vi[v]].parent >= 0
+  return is_value_kind(kd)
+
+# ---- blocks and emitting
+
+fn new_block(var s: S, comment: Str) -> Int:
+  let b = s.bins.len
+  s.bins.push([])
+  s.bpred.push([])
+  s.bsucc.push([])
+  s.bfn.push(s.cur_fn)
+  s.bidx.push(s.fns[s.cur_fn].blocks.len)
+  s.bcom.push(comment)
+  s.bidom.push(-1)
+  s.bkids.push([])
+  s.bpre.push(0)
+  s.bpost.push(0)
+  s.fns[s.cur_fn].blocks.push(b)
+  return b
+
+fn cur_block(s: S) -> Int:
+  return s.fns[s.cur_fn].cur
+
+fn set_block(var s: S, b: Int):
+  s.fns[s.cur_fn].cur = b
+
+fn emit_in(var s: S, b: Int, v: Int) -> Int:
+  s.vblk[v] = b
+  s.vfn[v] = s.bfn[b]
+  s.bins[b].push(v)
+  return v
+
+# emit an instruction (made with instr) to the current block
+fn emit(var s: S, v: Int) -> Int:
+  let b = cur_block(s)
+  if b < 0: return v
+  return emit_in(&s, b, v)
+
+fn instr(var s: S, kind: Int, t: Int, own ops: [Int]) -> Int:
+  let v = new_value(&s, kind, t)
+  s.vops[v] = ops
+  return v
+
+fn add_edge(var s: S, from: Int, to: Int):
+  s.bsucc[from].push(to)
+  s.bpred[to].push(from)
+
+fn emit_jump(var s: S, target: Int):
+  let b = cur_block(s)
+  if b < 0: return
+  let _i1 = instr(&s, I_JUMP, 0, [])
+  emit_in(&s, b, _i1)
+  add_edge(&s, b, target)
+  set_block(&s, -1)
+
+fn emit_if(var s: S, cond: Int, tb: Int, fb: Int):
+  let b = cur_block(s)
+  if b < 0: return
+  let _i2 = instr(&s, I_IF, 0, [cond])
+  emit_in(&s, b, _i2)
+  add_edge(&s, b, tb)
+  add_edge(&s, b, fb)
+  set_block(&s, -1)
+
+fn emit_alloc(var s: S, t: Int, pos: Int, comment: Str, heap: Bool) -> Int:
+  var g0 = 0
+  let v = instr(&s, I_ALLOC, 0, [])
+  s.vt[v] = t   # (the pointer type is made by the caller: ptr_to needs the type checker)
+  s.vpos[v] = pos
+  s.vs[v] = comment
+  s.vheap[v] = heap
+  emit(&s, v)
+  if not heap: s.fns[s.cur_fn].locals.push(v)
+  return v
+
+fn emit_new(var g: tc.Prog, var s: S, t: Int, pos: Int, comment: Str) -> Int:
+  return emit_alloc(&s, tc.ptr_to(&g, t), pos, comment, true)
+
+fn emit_local(var g: tc.Prog, var s: S, t: Int, pos: Int, comment: Str) -> Int:
+  return emit_alloc(&s, tc.ptr_to(&g, t), pos, comment, false)
+
+fn emit_local_var(var g: tc.Prog, var s: S, o: Int) -> Int:
+  let _h1 = obj_pos(g, s, o)
+  let v = emit_local(&g, &s, g.otype[o], _h1, g.oname[o] + "")
+  s.fns[s.cur_fn].vars[o] = v
+  return v
+
+fn obj_pos(g: tc.Prog, s: S, o: Int) -> Int:
+  if o < 0 or g.onode[o] < 0 or g.opkg[o] != s.pi: return -1
+  return g.pk[s.pi].t.pos[g.onode[o]]
+
+fn emit_load(var g: tc.Prog, fs: Fs, var s: S, addr: Int) -> Int:
+  let _h2 = elem_of_ptr(&g, fs, s.vt[addr])
+  let v = instr(&s, I_UNOP, _h2, [addr])
+  s.vi[v] = T_MUL
+  return emit(&s, v)
+
+fn emit_store(var g: tc.Prog, fs: Fs, var s: S, addr: Int, val: Int, pos: Int) -> Int:
+  let t = elem_of_ptr(&g, fs, s.vt[addr])
+  let cv = emit_conv(&g, fs, &s, val, t)
+  let v = instr(&s, I_STORE, 0, [addr, cv])
+  s.vpos[v] = pos
+  return emit(&s, v)
+
+fn emit_extract(var g: tc.Prog, var s: S, tuple: Int, i: Int) -> Int:
+  let tt = s.vt[tuple]
+  var et = 0
+  if tuple_len(g, tt) > i: et = tuple_at(g, tt, i)
+  let v = instr(&s, I_EXTRACT, et, [tuple])
+  s.vi[v] = i
+  return emit(&s, v)
+
+fn emit_type_assert(var s: S, x: Int, t: Int, pos: Int) -> Int:
+  let v = instr(&s, I_TYPEASSERT, t, [x])
+  s.vi[v] = t
+  s.vpos[v] = pos
+  return emit(&s, v)
+
+fn emit_type_test(var g: tc.Prog, var s: S, x: Int, t: Int, pos: Int) -> Int:
+  let v = instr(&s, I_TYPEASSERT, tc.tuple_of(&g, [t, tc.B_BOOL]), [x])
+  s.vi[v] = t
+  s.vj[v] = 1
+  s.vpos[v] = pos
+  return emit(&s, v)
+
+fn emit_arith(var g: tc.Prog, fs: Fs, var s: S, op: Int, x0: Int, y0: Int, t: Int, pos: Int) -> Int:
+  var x = x0
+  var y = y0
+  if op == T_SHL or op == T_SHR:
+    x = emit_conv(&g, fs, &s, x, t)
+    if is_untyped(under(&g, fs, s.vt[y])): y = emit_conv(&g, fs, &s, y, tc.B_UINT)
+  else:
+    x = emit_conv(&g, fs, &s, x, t)
+    y = emit_conv(&g, fs, &s, y, t)
+  let v = instr(&s, I_BINOP, t, [x, y])
+  s.vi[v] = op
+  s.vpos[v] = pos
+  return emit(&s, v)
+
+fn emit_compare(var g: tc.Prog, fs: Fs, var s: S, op: Int, x0: Int, y0: Int, pos: Int) -> Int:
+  var x = x0
+  var y = y0
+  let xt = under(&g, fs, s.vt[x])
+  let yt = under(&g, fs, s.vt[y])
+  if x == s.vtrue and op == T_EQL:
+    if yt > 0 and (yt == tc.B_BOOL or yt == tc.B_UBOOL): return y
+  if not identical(&g, fs, xt, yt):
+    let tx = s.vt[x]
+    let ty0 = s.vt[y]
+    if is_iface(&g, fs, tx): y = emit_conv(&g, fs, &s, y, tx)
+    elif is_iface(&g, fs, ty0): x = emit_conv(&g, fs, &s, x, ty0)
+    elif is_const(s, x): x = emit_conv(&g, fs, &s, x, ty0)
+    elif is_const(s, y): y = emit_conv(&g, fs, &s, y, tx)
+  let v = instr(&s, I_BINOP, tc.B_BOOL, [x, y])
+  s.vi[v] = op
+  s.vpos[v] = pos
+  return emit(&s, v)
+
+# emitConv: val converted to exactly type t
+fn emit_conv(var g: tc.Prog, fs: Fs, var s: S, val0: Int, t: Int) -> Int:
+  var val = val0
+  if val < 0 or t <= 0: return val
+  let ts = s.vt[val]
+  if identical(&g, fs, ts, t): return val
+  let ud = under(&g, fs, t)
+  let us = under(&g, fs, ts)
+  # (a non-constant untyped expression, 1 << n: go/types gives it, and its untyped constant
+  # operands, the type its context wants)
+  if us > 0 and is_untyped(us) and us != tc.B_UNIL and not is_const(s, val) and (s.vk[val] == I_BINOP or s.vk[val] == I_UNOP):
+    var tt = t
+    if ud <= 0 or g.tk[ud] != tc.TY_BASIC: tt = tc.default_type(us)
+    retype(&g, fs, &s, val, tt)
+    return emit_conv(&g, fs, &s, val, t)
+  # (an untyped constant operand of a type parameter's type: go/types records it with that type)
+  if is_const(s, val) and us > 0 and is_untyped(us) and us != tc.B_UNIL and t > 0 and g.tk[t] == tc.TY_TPARAM:
+    return new_const(&s, const_of(s, val), t)
+  if is_iface(&g, fs, t):
+    if value_preserving(&g, fs, us, ud):
+      let _i3 = instr(&s, I_CHANGETYPE, t, [val])
+      return emit(&s, _i3)
+    if is_iface(&g, fs, ts):
+      let _i4 = instr(&s, I_CHANGEIFACE, t, [val])
+      return emit(&s, _i4)
+    if us == tc.B_UNIL: return zero_const(&s, t)
+    if us > 0 and is_untyped(us): val = emit_conv(&g, fs, &s, val, tc.default_type(us))
+    let _i5 = instr(&s, I_MAKEIFACE, t, [val])
+    let mi = emit(&s, _i5)
+    s.mkiface.push(mi)
+    return mi
+  # the conversion's case (classify), over the type parameters' term sets: one case for every pair
+  # of terms is that case, several are a MultiConvert
+  var case = conv_case(&g, fs, us, ud)
+  if tkind(&g, fs, us) == tc.TY_TPARAM or tkind(&g, fs, ud) == tc.TY_TPARAM:
+    case = 0
+    for a in term_unders(&g, fs, us):
+      for b in term_unders(&g, fs, ud):
+        let c = conv_case(&g, fs, a, b)
+        if case == 0: case = c
+        elif case != c: case = -1
+  if is_const(s, val):
+    if ud > 0 and g.tk[ud] == tc.TY_BASIC:
+      let _h1 = conv_cst(&g, fs, const_of(s, val), t)
+      return new_const(&s, _h1, t)
+    if const_of(s, val).k == 0 and case != 2 and case != 3: return zero_const(&s, t)
+  let _i6 = instr(&s, I_CHANGETYPE, t, [val])
+  if case == 1: return emit(&s, _i6)
+  let _i7 = instr(&s, I_SLICE2PTR, t, [val])
+  if case == 3 or case == 5: return emit(&s, _i7)
+  if case == 2:
+    let _i8 = instr(&s, I_SLICE2PTR, tc.ptr_to(&g, t), [val])
+    let p = emit(&s, _i8)
+    let u = instr(&s, I_UNOP, t, [p])
+    s.vi[u] = T_MUL
+    return emit(&s, u)
+  if case == 4: return zero_const(&s, t)
+  if case <= 0 or ud <= 0 or us <= 0:
+    let _i9 = instr(&s, I_MULTICONVERT, t, [val])
+    return emit(&s, _i9)
+  let _i10 = instr(&s, I_CONVERT, t, [val])
+  return emit(&s, _i10)
+
+# classify's case for two underlying types: 1 change type, 2 slice to array, 3 slice to array
+# pointer, 4 slice to empty array, 5 slice to empty array pointer, 6 convert
+fn conv_case(var g: tc.Prog, fs: Fs, us: Int, ud: Int) -> Int:
+  if value_preserving(&g, fs, us, ud): return 1
+  if tkind(&g, fs, us) == tc.TY_SLICE:
+    var arr = 0
+    var ptr = false
+    if tkind(&g, fs, ud) == tc.TY_ARRAY: arr = ud
+    elif tkind(&g, fs, ud) == tc.TY_PTR:
+      let pe = under(&g, fs, g.ta[ud])
+      if pe > 0 and g.tk[pe] == tc.TY_ARRAY:
+        arr = pe
+        ptr = true
+    if arr > 0 and identical(&g, fs, g.ta[us], g.ta[arr]):
+      if g.tb[arr] == 0:
+        if ptr: return 5
+        return 4
+      if ptr: return 3
+      return 2
+  return 6
+
+# underIs's types: a type parameter's terms' underlying types (none without terms), else the type
+fn term_unders(var g: tc.Prog, fs: Fs, u: Int) -> [Int]:
+  var out: [Int] = []
+  if u <= 0: return out
+  if g.tk[u] != tc.TY_TPARAM:
+    out.push(u)
+    return out
+  term_collect(&g, fs, g.tb[u], &out, 0)
+  return out
+
+fn term_collect(var g: tc.Prog, fs: Fs, c: Int, var out: [Int], depth: Int):
+  if c <= 0 or depth > 10: return
+  let cu = under(&g, fs, c)
+  if cu <= 0: return
+  if g.tk[cu] == tc.TY_TPARAM:
+    term_collect(&g, fs, g.tb[cu], &out, depth + 1)
+  elif g.tk[cu] == tc.TY_UNION:
+    for x in tc.tlist(g, cu):
+      let xu = under(&g, fs, x)
+      if xu > 0 and g.tk[xu] == tc.TY_IFACE: term_collect(&g, fs, xu, &out, depth + 1)
+      elif xu > 0: out.push(xu)
+  elif g.tk[cu] == tc.TY_IFACE:
+    if g.tb[cu] > 0:
+      for e in tc.tlist(g, g.tb[cu]): term_collect(&g, fs, e, &out, depth + 1)
+  else: out.push(cu)
+
+fn retype(var g: tc.Prog, fs: Fs, var s: S, v: Int, t: Int):
+  s.vt[v] = t
+  var n = s.vops[v].len
+  if s.vk[v] == I_BINOP and (s.vi[v] == T_SHL or s.vi[v] == T_SHR): n = 1
+  for i in 0..n:
+    let x = s.vops[v][i]
+    if x < 0: continue
+    let xu = under(&g, fs, s.vt[x])
+    if xu <= 0 or not is_untyped(xu): continue
+    if is_const(s, x):
+      let _c = conv_cst(&g, fs, const_of(s, x), t)
+      s.vops[v][i] = new_const(&s, _c, t)
+    elif s.vk[x] == I_BINOP or s.vk[x] == I_UNOP: retype(&g, fs, &s, x, t)
+
+fn is_tparam(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return t > 0 and g.tk[t] == tc.TY_TPARAM
+
+# the constant c as a constant of type t (go/types gives a converted constant its value in t's kind)
+fn conv_cst(var g: tc.Prog, fs: Fs, c: Cst, t: Int) -> Cst:
+  let u = under(&g, fs, t)
+  if c.k == 0: return Cst(c.k, c.i, c.f, c.s + "", c.big)
+  if (u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128 or u == tc.B_UCOMPLEX) and (c.k == 1 or c.k == 2):
+    if c.k == 1: return Cst(5, 0, float(c.i), "0")
+    return Cst(5, 0, c.f, "0")
+  if u >= tc.B_FLOAT32 and u <= tc.B_FLOAT64 or u == tc.B_UFLOAT:
+    if c.k == 1 and not c.big: return Cst(2, 0, float(c.i), "")
+    return Cst(c.k, c.i, c.f, c.s + "", c.big)
+  if u >= tc.B_INT and u <= tc.B_UINTPTR or u == tc.B_UINT_ or u == tc.B_URUNE:
+    if c.k == 2 and c.f < 9.0e18 and c.f > -9.0e18:
+      let i = int(c.f)
+      if float(i) == c.f: return Cst(1, i, 0.0, "")
+    if c.k == 2 and c.f >= 9.0e18 and c.f < 18446744073709551616.0:
+      return fin_int(int(c.f - 18446744073709551616.0), 64)
+    return Cst(c.k, c.i, c.f, c.s + "", c.big)
+  if u == tc.B_STRING and c.k == 1 and not c.big:
+    # string(rune)
+    return Cst(3, 0, 0.0, rune_str(c.i))
+  return Cst(c.k, c.i, c.f, c.s + "", c.big)
+
+fn rune_str(r: Int) -> Str:
+  var bs: [Byte] = []
+  var x = r
+  if x < 0 or x > 1114111 or (x >= 55296 and x <= 57343): x = 65533
+  if x < 128: bs.push(byte(x))
+  elif x < 2048:
+    bs.push(byte(192 + (x >> 6)))
+    bs.push(byte(128 + (x & 63)))
+  elif x < 65536:
+    bs.push(byte(224 + (x >> 12)))
+    bs.push(byte(128 + ((x >> 6) & 63)))
+    bs.push(byte(128 + (x & 63)))
+  else:
+    bs.push(byte(240 + (x >> 18)))
+    bs.push(byte(128 + ((x >> 12) & 63)))
+    bs.push(byte(128 + ((x >> 6) & 63)))
+    bs.push(byte(128 + (x & 63)))
+  return str_of_bytes(bs)
+
+fn str_of_bytes(bs: [Byte]) -> Str:
+  return str(bs)
+
+# ctrlflow's NoReturn: the package's functions that never return, and the imported ones its
+# statement calls asked about
+fn is_noret(var g: tc.Prog, fs: Fs, var s: S, o0: Int) -> Bool:
+  if o0 < 0: return false
+  let o = g.oorig[o0]
+  if g.opkg[o] != s.pi and not (o in s.ecalled): return false
+  return vet_g6.obj_noreturn(&g, fs, &s.noret, o)
+
+# the callees of the package's call statements (callMayReturn's questions)
+fn note_calls(var g: tc.Prog, var s: S):
+  let pi = s.pi
+  s.noret[-1] = pi
+  for n in 0..g.pk[pi].t.k.len:
+    if g.pk[pi].t.k[n] != ast.N_EXPRSTMT: continue
+    let x = g.pk[pi].t.a[n]
+    if k(g, pi, x) != ast.N_CALL: continue
+    let o = vet_g6.static_callee(g, pi, x)
+    if o >= 0: s.ecalled[g.oorig[o]] = true
+
+# emitCall: a call of a function that never returns ends its block with a panic
+fn emit_call(var g: tc.Prog, fs: Fs, var s: S, call: Int) -> Int:
+  let res = emit(&s, call)
+  let callee = static_callee(s, call)
+  if callee >= 0:
+    let o = s.fns[callee].obj
+    if o >= 0 and s.noret_on and is_noret(&g, fs, &s, o):
+      let c = new_const(&s, Cst(3, 0, 0.0, "noreturn"), tc.B_STRING)
+      let x = emit_conv(&g, fs, &s, c, g.any_t)
+      let p = instr(&s, I_PANIC, 0, [x])
+      s.vpos[p] = s.vpos[call]
+      emit(&s, p)
+      let _h3 = new_block(&s, "unreachable.noreturn")
+      set_block(&s, _h3)
+  return res
+
+# StaticCallee: the function a call (Call, Go or Defer) calls statically, -1
+fn static_callee(s: S, call: Int) -> Int:
+  if s.vi[call] >= 0: return -1   # invoke mode
+  let fv = s.vops[call][0]
+  if fv < 0: return -1
+  if s.vk[fv] == V_FUNC: return s.vi[fv]
+  if s.vk[fv] == I_MAKECLOSURE:
+    let f2 = s.vops[fv][0]
+    if f2 >= 0 and s.vk[f2] == V_FUNC: return s.vi[f2]
+  return -1
+
+fn field_type(var g: tc.Prog, fs: Fs, st: Int, idx: Int) -> Int:
+  let u = tc.core(&g, fs, st)
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return 0
+  let fl = tc.tlist(g, u)
+  if idx < 0 or idx >= fl.len: return 0
+  return tc.obj_type(&g, fs, fl[idx])
+
+fn emit_implicit_selections(var g: tc.Prog, fs: Fs, var s: S, v0: Int, indices: [Int], pos: Int) -> Int:
+  var v = v0
+  for index in indices:
+    if is_ptr_core(&g, fs, s.vt[v]):
+      let _h4 = elem_of_ptr(&g, fs, s.vt[v])
+      let ft = field_type(&g, fs, _h4, index)
+      let fa = instr(&s, I_FIELDADDR, tc.ptr_to(&g, ft), [v])
+      s.vi[fa] = index
+      s.vpos[fa] = pos
+      v = emit(&s, fa)
+      if is_ptr_core(&g, fs, ft): v = emit_load(&g, fs, &s, v)
+    else:
+      let ft = field_type(&g, fs, s.vt[v], index)
+      let f = instr(&s, I_FIELD, ft, [v])
+      s.vi[f] = index
+      s.vpos[f] = pos
+      v = emit(&s, f)
+  return v
+
+fn emit_field_selection(var g: tc.Prog, fs: Fs, var s: S, v: Int, index: Int, want_addr: Bool, pos: Int) -> Int:
+  if is_ptr_core(&g, fs, s.vt[v]):
+    let _h5 = elem_of_ptr(&g, fs, s.vt[v])
+    let ft = field_type(&g, fs, _h5, index)
+    let fa = instr(&s, I_FIELDADDR, tc.ptr_to(&g, ft), [v])
+    s.vi[fa] = index
+    s.vpos[fa] = pos
+    let r = emit(&s, fa)
+    if not want_addr: return emit_load(&g, fs, &s, r)
+    return r
+  let ft = field_type(&g, fs, s.vt[v], index)
+  let f = instr(&s, I_FIELD, ft, [v])
+  s.vi[f] = index
+  s.vpos[f] = pos
+  return emit(&s, f)
+
+fn create_recover_block(var g: tc.Prog, fs: Fs, var s: S, fi: Int):
+  if s.fns[fi].recover >= 0: return
+  let saved_fn = s.cur_fn
+  s.cur_fn = fi
+  let saved = cur_block(s)
+  let rb = new_block(&s, "recover")
+  s.fns[fi].recover = rb
+  set_block(&s, rb)
+  var results: [Int] = []
+  for r in cp(s.fns[fi].results): results.push(emit_load(&g, fs, &s, r))
+  let _i11 = instr(&s, I_RETURN, 0, results)
+  emit(&s, _i11)
+  set_block(&s, saved)
+  s.cur_fn = saved_fn
+
+# ---- functions
+
+fn new_fn(var s: S, name: Str, node: Int, parent: Int, o: Int, sig: Int, pkg: Bool) -> Int:
+  let fi = s.fns.len
+  let v = new_value(&s, V_FUNC, sig)
+  s.vi[v] = fi
+  s.vfn[v] = -1
+  s.vs[v] = name
+  s.fns.push(Fn(name, node, parent, [], [], [], [], [], -1, o, sig, 0, "", v, [], [], {}, -1, [], pkg, s.file, false, {}, [], [], []))
+  return fi
+
+fn fn_value(s: S, fi: Int) -> Int:
+  return s.fns[fi].val
+
+# lookup: the address of local variable o in the current function, through enclosing functions
+fn lookup(var g: tc.Prog, var s: S, fi: Int, o: Int, escaping: Bool) -> Int:
+  if o in s.fns[fi].vars:
+    let v = s.fns[fi].vars[o]
+    if escaping:
+      if s.vk[v] == I_ALLOC: s.vheap[v] = true
+      elif s.vk[v] == I_PHI:
+        for e in cp(s.vops[v]):
+          if e >= 0 and s.vk[e] == I_ALLOC: s.vheap[e] = true
+    return v
+  let p = s.fns[fi].parent
+  if p < 0: return -1
+  let outer = lookup(&g, &s, p, o, true)
+  if outer < 0: return -1
+  let fv = new_value(&s, V_FREEVAR, s.vt[outer])
+  s.vfn[fv] = fi
+  if o >= 0: s.vs[fv] = g.oname[o] + ""
+  else: s.vs[fv] = "jump"
+  s.vi[fv] = o
+  s.vpos[fv] = s.vpos[outer]
+  s.fns[fi].vars[o] = fv
+  s.fns[fi].fvs.push(fv)
+  s.fns[fi].fvouter.push(outer)
+  return fv
+
+# ---- lvalues: kind 1 address, 2 map element, 3 lazy field address, 4 lazy index address, 0 blank
+
+type Lv:
+  kind: Int
+  addr: Int      # address; map; base value
+  key: Int       # map key; index value; field index
+  t: Int         # the location's type
+  pos: Int
+
+fn lv_load(var g: tc.Prog, fs: Fs, var s: S, l: Lv) -> Int:
+  if l.kind == 2:
+    let v = instr(&s, I_LOOKUP, l.t, [l.addr, l.key])
+    s.vpos[v] = l.pos
+    return emit(&s, v)
+  let a = lv_address(&g, fs, &s, l)
+  let v = emit_load(&g, fs, &s, a)
+  s.vpos[v] = l.pos
+  return v
+
+fn lv_store(var g: tc.Prog, fs: Fs, var s: S, l: Lv, v: Int):
+  if l.kind == 0: return
+  if l.kind == 2:
+    let cv = emit_conv(&g, fs, &s, v, l.t)
+    let up = instr(&s, I_MAPUPDATE, 0, [l.addr, l.key, cv])
+    s.vpos[up] = l.pos
+    emit(&s, up)
+    return
+  let a = lv_address(&g, fs, &s, l)
+  emit_store(&g, fs, &s, a, v, l.pos)
+
+fn lv_address(var g: tc.Prog, fs: Fs, var s: S, l: Lv) -> Int:
+  if l.kind == 1: return l.addr
+  if l.kind == 3: return emit_field_selection(&g, fs, &s, l.addr, l.key, true, l.pos)
+  if l.kind == 4:
+    let v = instr(&s, I_INDEXADDR, tc.ptr_to(&g, l.t), [l.addr, l.key])
+    s.vpos[v] = l.pos
+    return emit(&s, v)
+  return -1
+
+fn lv_type(var g: tc.Prog, fs: Fs, s: S, l: Lv) -> Int:
+  if l.kind == 1: return elem_of_ptr(&g, fs, s.vt[l.addr])
+  return l.t
+
+# ---- selections
+
+type Sel:
+  kind: Int      # tc.S_FIELD, S_METHOD (a method value), S_MEXPR; 0 none
+  o: Int         # the field or method
+  index: [Int]   # field indices (embedded fields, then the field; for methods only the embedded ones)
+  indirect: Bool
+  recv: Int      # the receiver expression's type
+
+fn selection(var g: tc.Prog, fs: Fs, s: S, n: Int) -> Sel:
+  let pi = s.pi
+  let kd = g.pk[pi].skind.get(n, 0)
+  if kd != tc.S_FIELD and kd != tc.S_METHOD and kd != tc.S_MEXPR: return Sel(0, -1, [], false, 0)
+  let o = g.pk[pi].sobj.get(n, -1)
+  let x = na(g, pi, n)
+  var xt = ty(g, pi, x)
+  if kd == tc.S_MEXPR: xt = ty(g, pi, x)
+  var indirect = is_ptr(&g, fs, xt)
+  var cur = xt
+  if is_ptr(&g, fs, cur): cur = elem_of_ptr(&g, fs, cur)
+  var index: [Int] = []
+  var path: [Int] = []
+  if n in g.pk[pi].spath: path = cp(g.pk[pi].spath[n])
+  for ef in path:
+    let i = field_index(&g, fs, cur, ef)
+    index.push(i)
+    var ft = tc.obj_type(&g, fs, ef)
+    if is_ptr(&g, fs, ft):
+      indirect = true
+      ft = elem_of_ptr(&g, fs, ft)
+    cur = ft
+  if kd == tc.S_FIELD: index.push(field_index(&g, fs, cur, o))
+  else: index.push(-1)
+  return Sel(kd, o, index, indirect, xt)
+
+fn field_index(var g: tc.Prog, fs: Fs, st: Int, f: Int) -> Int:
+  let u = tc.core(&g, fs, st)
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return 0
+  let fl = tc.tlist(g, u)
+  for i in 0..fl.len:
+    if fl[i] == f: return i
+  for i in 0..fl.len:
+    if g.oname[fl[i]] == g.oname[f]: return i
+  return 0
+
+# the receiver type of method m: interface methods' is their interface, else what the declaration says
+fn method_recv_ptr(var g: tc.Prog, m: Int) -> Bool:
+  let pi = g.opkg[m]
+  if pi < 0: return false
+  let d = g.odecl[m]
+  if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL: return false
+  let recv = g.pk[pi].t.a[d]
+  if recv < 0: return false
+  var rt = g.pk[pi].t.b[ast.item(g.pk[pi].t, recv, 0)]
+  while g.pk[pi].t.k[rt] == ast.N_PAREN: rt = g.pk[pi].t.a[rt]
+  return g.pk[pi].t.k[rt] == ast.N_STAR
+
+fn is_iface_method(g: tc.Prog, m: Int) -> Bool:
+  let pi = g.opkg[m]
+  # (error's Error, the universe's one method)
+  if pi < 0: return true
+  let d = g.odecl[m]
+  return d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL
+
+# the receiver type a method is declared with (the named type, or a pointer to it)
+fn method_recv_type(var g: tc.Prog, fs: Fs, m: Int) -> Int:
+  let pi = g.opkg[m]
+  if pi < 0: return 0
+  let d = g.odecl[m]
+  if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL:
+    let ow = g.mowner.get(m, -1)
+    if ow >= 0: return tc.obj_type(&g, fs, ow)
+    return 0
+  let recv = g.pk[pi].t.a[d]
+  if recv < 0: return 0
+  let f = ast.item(g.pk[pi].t, recv, 0)
+  let ids = its(g, pi, g.pk[pi].t.a[f])
+  if ids.len > 0 and ids[0] < g.pk[pi].use.len and g.pk[pi].use[ids[0]] >= 0:
+    let t = g.otype[g.pk[pi].use[ids[0]]]
+    if t > 0: return t
+  var rt = g.pk[pi].t.b[f]
+  var star = false
+  while g.pk[pi].t.k[rt] == ast.N_PAREN or g.pk[pi].t.k[rt] == ast.N_STAR:
+    if g.pk[pi].t.k[rt] == ast.N_STAR: star = true
+    rt = g.pk[pi].t.a[rt]
+  if g.pk[pi].t.k[rt] == ast.N_INDEX: rt = g.pk[pi].t.a[rt]
+  var to = -1
+  if rt < g.pk[pi].use.len: to = g.pk[pi].use[rt]
+  if to < 0 and g.pk[pi].t.k[rt] == ast.N_IDENT:
+    let bn = g.pk[pi].t.names[g.pk[pi].t.s[rt]] + ""
+    to = tc.scope_get(&g, fs, pi, bn)
+  if to < 0: return 0
+  var t = tc.obj_type(&g, fs, to)
+  if star: t = tc.ptr_to(&g, t)
+  return t
+
+# ---- constants
+
+# go/types' Value for a constant expression: Cst k -1 when n isn't constant
+fn cval0(var g: tc.Prog, fs: Fs, s: S, n: Int) -> Cst:
+  let pi = s.pi
+  if not tc.is_const(&g, fs, pi, n): return xconst(&g, fs, s, n)
+  # (integers first through the evaluator that knows unsigned types: ^uint(0), x >> 63)
+  let t0 = ty(g, pi, n)
+  if t0 > 0 and t0 != tc.B_STRING and t0 != tc.B_USTRING and t0 != tc.B_BOOL and t0 != tc.B_UBOOL:
+    let fc = fconst(&g, fs, pi, s.file, n, -1, 0)
+    if fc.k == 1:
+      var bits = ubits(&g, fs, t0)
+      var r = cp(fc.w)
+      if bits > 0: r = w_wrap(r, bits)
+      return w_final(r)
+  let cv = tc.const_val(&g, fs, pi, s.file, n, -1, 0)
+  if cv.k == 1 and t0 > 0 and (tc.under(&g, fs, t0) == tc.B_STRING or t0 == tc.B_USTRING): return Cst(3, 0, 0.0, rune_str(cv.i))
+  if cv.k == 1: return Cst(1, cv.i, 0.0, "")
+  if cv.k == 2: return Cst(3, 0, 0.0, cv.s)
+  if cv.k == 4: return Cst(4, cv.i, 0.0, "")
+  let f = fconst(&g, fs, pi, s.file, n, -1, 0)
+  if f.k >= 0: return f
+  # (a value the evaluator can't work out: kept as its source text)
+  let src = s.srcs[s.file]
+  return Cst(6, 0, 0.0, src[g.pk[pi].t.pos[n]..g.pk[pi].t.end[n]])
+
+# go/types' Value for a constant expression, in the kind of its type (a float-typed constant is a
+# float, a complex-typed one complex); Cst k -1 when n isn't constant
+fn cval(var g: tc.Prog, fs: Fs, s: S, n: Int) -> Cst:
+  let c = cval0(&g, fs, s, n)
+  if c.k != 1 and c.k != 2: return c
+  let t0 = ty(g, s.pi, n)
+  if t0 <= 0: return c
+  let u = tc.under(&g, fs, t0)
+  if (u == tc.B_FLOAT32 or u == tc.B_FLOAT64) and c.k == 1:
+    if c.big: return Cst(2, 0, float(c.s) else 0.0, "")
+    return Cst(2, 0, float(c.i), "")
+  if u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128 or u == tc.B_UCOMPLEX:
+    var re = c.f
+    if c.k == 1: re = float(c.i)
+    return Cst(5, 0, re, "0")
+  return c
+
+# constants go/types knows and this checker doesn't: len and cap of an array (with no calls or
+# receives in the operand), and integer operations on them
+fn xconst(var g: tc.Prog, fs: Fs, s: S, n: Int) -> Cst:
+  let pi = s.pi
+  let none = Cst(-1, 0, 0.0, "")
+  let kd = k(g, pi, n)
+  if kd == ast.N_PAREN: return xconst(&g, fs, s, na(g, pi, n))
+  if kd == ast.N_CALL:
+    let fun = unparen(g, pi, na(g, pi, n))
+    if k(g, pi, fun) != ast.N_IDENT: return none
+    let o = obj(g, pi, fun)
+    if o < 0 or g.ok[o] != tc.O_BUILTIN or not (g.oname[o] == "len" or g.oname[o] == "cap"): return none
+    let args = ast.items(g.pk[pi].t, nb(g, pi, n))
+    if args.len != 1: return none
+    let _at = ty(g, pi, args[0])
+    let at = tc.deref(&g, fs, _at)
+    let u = tc.core(&g, fs, at)
+    if u <= 0 or g.tk[u] != tc.TY_ARRAY or g.tb[u] < 0: return none
+    if has_call_or_recv(g, pi, args[0]): return none
+    return Cst(1, g.tb[u], 0.0, "")
+  if kd == ast.N_BINARY:
+    let op = nf(g, pi, n)
+    if op == T_LAND or op == T_LOR: return none
+    let a = cval(&g, fs, s, na(g, pi, n))
+    if a.k != 1 or a.big: return none
+    let b = cval(&g, fs, s, nb(g, pi, n))
+    if b.k != 1 or b.big: return none
+    if op == T_EQL: return Cst(4, 1 if a.i == b.i else 0, 0.0, "")
+    if op == T_NEQ: return Cst(4, 1 if a.i != b.i else 0, 0.0, "")
+    if op == T_LSS: return Cst(4, 1 if a.i < b.i else 0, 0.0, "")
+    if op == T_LEQ: return Cst(4, 1 if a.i <= b.i else 0, 0.0, "")
+    if op == T_GTR: return Cst(4, 1 if a.i > b.i else 0, 0.0, "")
+    if op == T_GEQ: return Cst(4, 1 if a.i >= b.i else 0, 0.0, "")
+    let cv = tc.int_op(op, a.i, b.i)
+    if cv.k == 1: return Cst(1, cv.i, 0.0, "")
+    return none
+  return none
+
+fn has_call_or_recv(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  if n <= 0: return false
+  let kd = g.pk[pi].t.k[n]
+  if kd == ast.N_CALL:
+    # (conversions are fine)
+    if not is_type_expr(g, pi, g.pk[pi].t.a[n]): return true
+  if kd == ast.N_UNARY and g.pk[pi].t.f[n] == T_ARROW: return true
+  if kd == ast.N_FUNCLIT or kd == ast.N_IDENT or kd == ast.N_BASICLIT: return false
+  if kd == ast.N_LIST:
+    for c in ast.items(g.pk[pi].t, n):
+      if has_call_or_recv(g, pi, c): return true
+    return false
+  for c in [g.pk[pi].t.a[n], g.pk[pi].t.b[n], g.pk[pi].t.c[n], g.pk[pi].t.d[n]]:
+    if c > 0 and has_call_or_recv(g, pi, c): return true
+  return false
+
+# a numeric constant expression as an integer (k 1) or float (k 2); k -1 if it can't be worked out
+fn fconst(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, n: Int, iota: Int, depth: Int) -> Cst:
+  let none = Cst(-1, 0, 0.0, "")
+  if n <= 0 or depth > 40: return none
+  let kd = g.pk[pi].t.k[n]
+  if kd == ast.N_BASICLIT:
+    let f = g.pk[pi].t.f[n]
+    let lit = g.pk[pi].t.names[g.pk[pi].t.s[n]].replace("_", "")
+    if f == T_INT:
+      let lw = w_parse(lit)
+      if lw.len == 0: return none
+      return wc(lw, "")
+    if f == T_CHAR:
+      let r = char_lit(g.pk[pi].t.names[g.pk[pi].t.s[n]])
+      if r < 0: return none
+      return wc(w_from(r), "")
+    if f == T_IMAG:
+      let im = float(lit[0..lit.len - 1]) else 0.0
+      return Cst(5, 0, 0.0, "{im}")
+    if f == T_FLOAT and (lit.startswith("0x") or lit.startswith("0X")):
+      let hx = hex_float(lit)
+      if hx < 0.0: return none
+      return num_cst(hx)
+    if f == T_FLOAT:
+      let x = float(lit) else -0.5
+      if x == -0.5 and lit != "-0.5": return none
+      return num_cst(x)
+    return none
+  if kd == ast.N_PAREN: return fconst(&g, fs, pi, fi, g.pk[pi].t.a[n], iota, depth + 1)
+  if kd == ast.N_IDENT or kd == ast.N_SELECTOR:
+    var o = -1
+    if kd == ast.N_IDENT:
+      if n < g.pk[pi].use.len: o = g.pk[pi].use[n]
+    else: o = g.pk[pi].sobj.get(n, -1)
+    if o < 0 and kd == ast.N_IDENT:
+      let nm0 = g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+      o = tc.scope_get(&g, fs, pi, nm0)
+      if o < 0 and nm0 == "iota" and iota >= 0: return wc(w_from(iota), "")
+    if o < 0 and kd == ast.N_SELECTOR:
+      # pkg.Name in a package checked without bodies: the import's scope
+      let px = g.pk[pi].t.a[n]
+      if g.pk[pi].t.k[px] == ast.N_IDENT:
+        let pxn = g.pk[pi].t.names[g.pk[pi].t.s[px]] + ""
+        let ipk = tc.file_import(&g, fs, pi, fi, pxn)
+        if ipk >= 0:
+          let sn = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[n]]] + ""
+          o = tc.scope_get(&g, fs, ipk, sn)
+    if o < 0: return none
+    if g.opkg[o] < 0 and g.oname[o] == "iota":
+      if iota >= 0: return wc(w_from(iota), "")
+      return none
+    if g.ok[o] != tc.O_CONST: return none
+    let opi = g.opkg[o]
+    if opi < 0: return none
+    let d = g.odecl[o]
+    if d < 0 or g.pk[opi].t.k[d] != ast.N_VALUESPEC: return none
+    var vals = g.pk[opi].t.c[d]
+    if vals < 0:
+      let prev = tc.prev_const_spec(g, opi, d)
+      if prev < 0: return none
+      vals = g.pk[opi].t.c[prev]
+    let idx = g.oaux[o]
+    if vals < 0 or idx >= ast.count(g.pk[opi].t, vals): return none
+    let _h6 = ast.item(g.pk[opi].t, vals, idx)
+    let r = fconst(&g, fs, opi, g.ofile[o], _h6, g.pk[opi].t.f[d], depth + 1)
+    if r.k == 1:
+      let ot = tc.obj_type(&g, fs, o)
+      let bits = ubits(&g, fs, ot)
+      if bits > 0: return wc(w_wrap(r.w, bits), "u{bits}")
+      return wc(r.w, "")
+    if r.k >= 0: return r
+    let cv = tc.obj_const(&g, fs, o)
+    if cv.k == 1: return wc(w_from(cv.i), "")
+    return none
+  if kd == ast.N_UNARY:
+    let x = fconst(&g, fs, pi, fi, g.pk[pi].t.a[n], iota, depth + 1)
+    if x.k < 0: return x
+    let op = g.pk[pi].t.f[n]
+    if op == T_ADD: return x
+    if op == T_SUB:
+      if x.k == 1: return wc(w_neg(x.w), x.s + "")
+      return num_cst(0.0 - x.f)
+    if op == T_XOR and x.k == 1:
+      if x.s.startswith("u"):
+        let bits = int(x.s[1..]) else 64
+        return wc(w_wrap(w_not(x.w), bits), x.s + "")
+      return wc(w_not(x.w), "")
+    return none
+  if kd == ast.N_BINARY:
+    let a = fconst(&g, fs, pi, fi, g.pk[pi].t.a[n], iota, depth + 1)
+    if a.k < 0: return a
+    let b = fconst(&g, fs, pi, fi, g.pk[pi].t.b[n], iota, depth + 1)
+    if b.k < 0: return b
+    let op = g.pk[pi].t.f[n]
+    if op == T_EQL or op == T_NEQ or op == T_LSS or op == T_LEQ or op == T_GTR or op == T_GEQ:
+      if (a.k != 1 and a.k != 2) or (b.k != 1 and b.k != 2): return none
+      var cmp = 0
+      if a.k == 1 and b.k == 1:
+        let d = w_add(a.w, w_neg(b.w))
+        if w_neg_sign(d): cmp = -1
+        else:
+          for x in d:
+            if x != 0: cmp = 1
+      else:
+        let x = cst_float(a)
+        let y = cst_float(b)
+        if x < y: cmp = -1
+        elif x > y: cmp = 1
+      var r = false
+      if op == T_EQL: r = cmp == 0
+      elif op == T_NEQ: r = cmp != 0
+      elif op == T_LSS: r = cmp < 0
+      elif op == T_LEQ: r = cmp <= 0
+      elif op == T_GTR: r = cmp > 0
+      else: r = cmp >= 0
+      return Cst(4, 1 if r else 0, 0.0, "")
+    if a.k == 1 and b.k == 1:
+      var us = a.s + ""
+      if op != T_SHL and op != T_SHR and us == "": us = b.s + ""
+      var bits = 0
+      if us.startswith("u"): bits = int(us[1..]) else 64
+      var r: [Int] = []
+      if op == T_ADD: r = w_add(a.w, b.w)
+      elif op == T_SUB: r = w_add(a.w, w_neg(b.w))
+      elif op == T_MUL: r = w_mul(a.w, b.w)
+      elif op == T_AND: r = w_bit(a.w, b.w, 0)
+      elif op == T_OR: r = w_bit(a.w, b.w, 1)
+      elif op == T_XOR: r = w_bit(a.w, b.w, 2)
+      elif op == T_ANDNOT: r = w_bit(a.w, w_not(b.w), 0)
+      elif op == T_SHL or op == T_SHR:
+        if not w_fits(b.w) or b.i < 0 or b.i > 127: return none
+        if op == T_SHL: r = w_shl(a.w, b.i)
+        else: r = w_shr(a.w, b.i)
+      elif op == T_QUO or op == T_REM:
+        if not w_fits(a.w) or not w_fits(b.w):
+          # (an unsigned 64-bit value: divided as unsigned through floats is wrong; only exact cases)
+          return none
+        if b.i == 0: return none
+        let cv = tc.int_op(op, a.i, b.i)
+        if cv.k != 1: return none
+        if op == T_QUO and us == "" and a.s == "" and b.s == "" and a.i % b.i != 0 and untyped_quo(&g, fs, pi, n): return num_cst(float(a.i) / float(b.i))
+        r = w_from(cv.i)
+      else: return none
+      if bits > 0: r = w_wrap(r, bits)
+      return wc(r, us)
+    if a.k == 5 or b.k == 5:
+      # complex: only a real times an imaginary (1i*math.Pi) or a sum of parts
+      let ar = 0.0 if a.k == 5 else cst_float(a)
+      let br = 0.0 if b.k == 5 else cst_float(b)
+      let ai = (float(a.s) else 0.0) if a.k == 5 else 0.0
+      let bi = (float(b.s) else 0.0) if b.k == 5 else 0.0
+      let are = a.f if a.k == 5 else ar
+      let bre = b.f if b.k == 5 else br
+      if op == T_ADD: return Cst(5, 0, are + bre, "{ai + bi}")
+      if op == T_SUB: return Cst(5, 0, are - bre, "{ai - bi}")
+      if op == T_MUL: return Cst(5, 0, are * bre - ai * bi, "{are * bi + ai * bre}")
+      return none
+    let x = cst_float(a)
+    let y = cst_float(b)
+    if op == T_ADD: return num_cst(x + y)
+    if op == T_SUB: return num_cst(x - y)
+    if op == T_MUL: return num_cst(x * y)
+    if op == T_QUO and y != 0.0: return num_cst(x / y)
+    return none
+  if kd == ast.N_CALL:
+    let uc = unsafe_const(&g, fs, pi, n)
+    if uc >= 0: return wc(w_from(uc), "")
+    let al = array_len_call(&g, fs, pi, n)
+    if al >= 0: return wc(w_from(al), "")
+    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+    let fun = g.pk[pi].t.a[n]
+    var bits = -1
+    var to_str = false
+    if fun < g.pk[pi].emd.len and g.pk[pi].emd[fun] == tc.M_TYPE:
+      let _ft = ty(g, pi, fun)
+      bits = ubits(&g, fs, _ft)
+      to_str = tc.under(&g, fs, _ft) == tc.B_STRING
+    elif g.pk[pi].t.k[fun] == ast.N_IDENT:
+      let fname = g.pk[pi].t.names[g.pk[pi].t.s[fun]] + ""
+      if fname == "string":
+        bits = 0
+        to_str = true
+      elif fname in ["uint", "uint64", "uintptr"]: bits = 64
+      elif fname == "uint32": bits = 32
+      elif fname == "uint16": bits = 16
+      elif fname in ["uint8", "byte"]: bits = 8
+      elif fname in ["int", "int64", "int32", "int16", "int8", "rune", "float64", "float32"]: bits = 0
+      else:
+        let fo = tc.scope_get(&g, fs, pi, fname)
+        if fo >= 0 and g.ok[fo] == tc.O_TYPE:
+          let _fot = tc.obj_type(&g, fs, fo)
+          bits = ubits(&g, fs, _fot)
+    if args.len == 1 and bits >= 0:
+      let x = fconst(&g, fs, pi, fi, args[0], iota, depth + 1)
+      if to_str:
+        if x.k == 1 and w_fits(x.w): return Cst(3, 0, 0.0, rune_str(x.i))
+        return none
+      if x.k == 1 and bits > 0: return wc(w_wrap(x.w, bits), "u{bits}")
+      if x.k == 1: return wc(x.w, "")
+      return x
+    return none
+  return none
+
+# ---- 128-bit integers for constant evaluation: 8 limbs of 16 bits, least significant first,
+# two's complement
+
+fn wc(w: [Int], tag: Str) -> Cst:
+  var c = Cst(1, w_low(w), 0.0, tag)
+  c.w = cp(w)
+  return c
+
+fn w_from(x: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..4: out.push((x >> (16 * i)) & 65535)
+  let ext = 65535 if x < 0 else 0
+  for i in 0..4: out.push(ext)
+  return out
+
+fn w_neg_sign(w: [Int]) -> Bool:
+  return w[7] >= 32768
+
+# the low 64 bits as an Int
+fn w_low(w: [Int]) -> Int:
+  var hi = w[3]
+  if hi >= 32768: hi = hi - 65536
+  return (hi << 48) | (w[2] << 32) | (w[1] << 16) | w[0]
+
+# whether the value fits an int64
+fn w_fits(w: [Int]) -> Bool:
+  let ext = 65535 if w[3] >= 32768 else 0
+  for i in 4..8:
+    if w[i] != ext: return false
+  return true
+
+fn w_add(a: [Int], b: [Int]) -> [Int]:
+  var out: [Int] = []
+  var carry = 0
+  for i in 0..8:
+    let x = a[i] + b[i] + carry
+    out.push(x & 65535)
+    carry = x >> 16
+  return out
+
+fn w_not(a: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in a: out.push(65535 - x)
+  return out
+
+fn w_neg(a: [Int]) -> [Int]:
+  return w_add(w_not(a), w_from(1))
+
+fn w_bit(a: [Int], b: [Int], op: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..8:
+    if op == 0: out.push(a[i] & b[i])
+    elif op == 1: out.push(a[i] | b[i])
+    else: out.push(a[i] ^ b[i])
+  return out
+
+fn w_mul(a0: [Int], b0: [Int]) -> [Int]:
+  let neg = w_neg_sign(a0) != w_neg_sign(b0)
+  let a = w_neg(a0) if w_neg_sign(a0) else cp(a0)
+  let b = w_neg(b0) if w_neg_sign(b0) else cp(b0)
+  var acc = [0] * 16
+  for i in 0..8:
+    for j in 0..8:
+      if i + j < 9: acc[i + j] += a[i] * b[j]
+  var out: [Int] = []
+  var carry = 0
+  for i in 0..8:
+    let x = acc[i] + carry
+    out.push(x & 65535)
+    carry = x >> 16
+  if neg: return w_neg(out)
+  return out
+
+fn w_shl(a: [Int], n: Int) -> [Int]:
+  var out = cp(a)
+  for step in 0..n:
+    var carry = 0
+    for i in 0..8:
+      let x = (out[i] << 1) | carry
+      out[i] = x & 65535
+      carry = x >> 16
+  return out
+
+# arithmetic shift right
+fn w_shr(a: [Int], n: Int) -> [Int]:
+  var out = cp(a)
+  for step in 0..n:
+    let top = out[7] & 32768
+    var carry = top
+    var i = 7
+    while i >= 0:
+      let low = out[i] & 1
+      out[i] = (out[i] >> 1) | carry
+      carry = low << 15
+      i -= 1
+  return out
+
+# the low `bits` bits, as an unsigned value
+fn w_wrap(a: [Int], bits: Int) -> [Int]:
+  var out = cp(a)
+  for i in 0..8:
+    let lo = 16 * i
+    if lo >= bits: out[i] = 0
+    elif lo + 16 > bits: out[i] = out[i] & ((1 << (bits - lo)) - 1)
+  return out
+
+fn w_float(a: [Int]) -> Float:
+  let neg = w_neg_sign(a)
+  let m = w_neg(a) if neg else cp(a)
+  var x = 0.0
+  var i = 7
+  while i >= 0:
+    x = x * 65536.0 + float(m[i])
+    i -= 1
+  return 0.0 - x if neg else x
+
+fn w_parse(lit: Str) -> [Int]:
+  var base = 10
+  var i = 0
+  if lit.len > 1 and lit[0] == '0':
+    let c = lit[1]
+    if c == 'x' or c == 'X':
+      base = 16
+      i = 2
+    elif c == 'b' or c == 'B':
+      base = 2
+      i = 2
+    elif c == 'o' or c == 'O':
+      base = 8
+      i = 2
+    else:
+      base = 8
+      i = 1
+  var v = w_from(0)
+  let bw = w_from(base)
+  while i < lit.len:
+    let c = int(lit[i])
+    i += 1
+    if c == 95: continue
+    var d = 99
+    if c >= 48 and c <= 57: d = c - 48
+    elif c >= 97 and c <= 102: d = c - 87
+    elif c >= 65 and c <= 70: d = c - 55
+    if d >= base: return []
+    if v[7] >= 2048: return []
+    v = w_add(w_mul(v, bw), w_from(d))
+  return v
+
+# the decimal text of a value
+fn w_dec(a: [Int]) -> Str:
+  let neg = w_neg_sign(a)
+  var m = w_neg(a) if neg else cp(a)
+  var out = ""
+  var zero = false
+  while not zero:
+    var rem = 0
+    var i = 7
+    while i >= 0:
+      let cur = rem * 65536 + m[i]
+      m[i] = cur / 10
+      rem = cur % 10
+      i -= 1
+    out = chr(48 + rem) + out
+    zero = true
+    for x in m:
+      if x != 0: zero = false
+  if neg: return "-" + out
+  return out
+
+# a finished integer constant: an Int when it fits, else its decimal text
+fn w_final(a: [Int]) -> Cst:
+  if w_fits(a): return Cst(1, w_low(a), 0.0, "")
+  return Cst(1, w_low(a), 0.0, w_dec(a), true)
+
+# whether constants a / b divide as floats (a float or complex type, or float operands when no type is recorded)
+fn untyped_quo(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
+  let t = ty(g, pi, n)
+  if t > 0: return float_kind(&g, fs, t)
+  return float_operand(&g, fs, pi, n, 0)
+
+fn float_kind(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let u = tc.under(&g, fs, t)
+  return u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128 or u == tc.B_UFLOAT or u == tc.B_UCOMPLEX
+
+# (no recorded type: a float literal or a float constant among the operands)
+fn float_operand(var g: tc.Prog, fs: Fs, pi: Int, n: Int, depth: Int) -> Bool:
+  if n <= 0 or depth > 40: return false
+  let kd = g.pk[pi].t.k[n]
+  if kd == ast.N_BASICLIT: return g.pk[pi].t.f[n] == T_FLOAT or g.pk[pi].t.f[n] == T_IMAG
+  if kd == ast.N_PAREN or kd == ast.N_UNARY: return float_operand(&g, fs, pi, g.pk[pi].t.a[n], depth + 1)
+  if kd == ast.N_BINARY: return float_operand(&g, fs, pi, g.pk[pi].t.a[n], depth + 1) or float_operand(&g, fs, pi, g.pk[pi].t.b[n], depth + 1)
+  if kd == ast.N_IDENT and n < g.pk[pi].use.len:
+    let o = g.pk[pi].use[n]
+    if o >= 0 and g.ok[o] == tc.O_CONST:
+      let ot = tc.obj_type(&g, fs, o)
+      return float_kind(&g, fs, ot)
+  return false
+
+# ---- sizes (types.SizesFor("gc", "arm64"/"amd64"): 8-byte words); -1 when unknown
+
+fn t_size(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  if t <= 0 or depth > 30: return -1
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return -1
+  let kd = g.tk[u]
+  if kd == tc.TY_BASIC:
+    if u == tc.B_BOOL or u == tc.B_INT8 or u == tc.B_UINT8: return 1
+    if u == tc.B_INT16 or u == tc.B_UINT16: return 2
+    if u == tc.B_INT32 or u == tc.B_UINT32 or u == tc.B_FLOAT32: return 4
+    if u == tc.B_COMPLEX128 or u == tc.B_STRING: return 16
+    if u >= tc.B_BOOL and u <= tc.B_UNSAFEPTR: return 8
+    return -1
+  if kd == tc.TY_PTR or kd == tc.TY_MAP or kd == tc.TY_CHAN or kd == tc.TY_FUNC: return 8
+  if kd == tc.TY_SLICE: return 24
+  if kd == tc.TY_IFACE: return 16
+  if kd == tc.TY_ARRAY:
+    let n = g.tb[u]
+    if n < 0: return -1
+    if n == 0: return 0
+    let es = t_size(&g, fs, g.ta[u], depth + 1)
+    if es < 0: return -1
+    return es * n
+  if kd == tc.TY_STRUCT:
+    var off = 0
+    var maxa = 1
+    var last = -1
+    let fields = tc.tlist(g, u)
+    for f in fields:
+      let ft = tc.obj_type(&g, fs, f)
+      let fsz = t_size(&g, fs, ft, depth + 1)
+      let fal = t_align(&g, fs, ft, depth + 1)
+      if fsz < 0 or fal < 0: return -1
+      if fal > maxa: maxa = fal
+      off = (off + fal - 1) / fal * fal
+      off += fsz
+      last = fsz
+    # (gc pads a struct whose last field is zero-sized, so a pointer to it stays inside)
+    if fields.len > 0 and last == 0 and off > 0: off += 1
+    return (off + maxa - 1) / maxa * maxa
+  return -1
+
+fn t_align(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  if t <= 0 or depth > 30: return -1
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return -1
+  let kd = g.tk[u]
+  if kd == tc.TY_BASIC:
+    if u == tc.B_COMPLEX128 or u == tc.B_STRING: return 8
+    if u == tc.B_COMPLEX64: return 4
+    return t_size(&g, fs, u, depth + 1)
+  if kd == tc.TY_ARRAY: return t_align(&g, fs, g.ta[u], depth + 1)
+  if kd == tc.TY_STRUCT:
+    var maxa = 1
+    for f in tc.tlist(g, u):
+      let _ft = tc.obj_type(&g, fs, f)
+      let a = t_align(&g, fs, _ft, depth + 1)
+      if a < 0: return -1
+      if a > maxa: maxa = a
+    return maxa
+  if kd == tc.TY_TPARAM or kd == tc.TY_TUPLE: return -1
+  return 8
+
+# len or cap of an array (a constant when the operand has no calls or receives), or -1
+fn array_len_call(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  let fun = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[fun] != ast.N_IDENT or fun >= g.pk[pi].use.len: return -1
+  let o = g.pk[pi].use[fun]
+  if o < 0 or g.ok[o] != tc.O_BUILTIN or not (g.oname[o] == "len" or g.oname[o] == "cap"): return -1
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+  if args.len != 1: return -1
+  let _at = ty(g, pi, args[0])
+  let at = tc.deref(&g, fs, _at)
+  let u = tc.core(&g, fs, at)
+  if u <= 0 or g.tk[u] != tc.TY_ARRAY or g.tb[u] < 0: return -1
+  if has_call_or_recv(g, pi, args[0]): return -1
+  return g.tb[u]
+
+# a rune literal's value ('a', '\xff', '\u00e9', '\377'), or -1
+fn char_lit(lit: Str) -> Int:
+  if lit.len < 3: return -1
+  let body = lit[1..lit.len - 1]
+  if body[0] != '\\':
+    let cs = body.codes()
+    if cs.len == 0: return -1
+    return cs[0]
+  let c = body[1]
+  if c == 'x' or c == 'u' or c == 'U':
+    var v = 0
+    for i in 2..body.len:
+      let d = int(body[i])
+      var x = -1
+      if d >= 48 and d <= 57: x = d - 48
+      elif d >= 97 and d <= 102: x = d - 87
+      elif d >= 65 and d <= 70: x = d - 55
+      if x < 0: return -1
+      v = v * 16 + x
+    return v
+  if c >= '0' and c <= '7':
+    var v = 0
+    for i in 1..body.len: v = v * 8 + int(body[i]) - 48
+    return v
+  if c == 'a': return 7
+  if c == 'b': return 8
+  if c == 'f': return 12
+  if c == 'n': return 10
+  if c == 'r': return 13
+  if c == 't': return 9
+  if c == 'v': return 11
+  return int(c)
+
+# unsafe.Sizeof/Alignof/Offsetof(x) as a constant, or -1
+fn unsafe_const(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if g.pk[pi].t.k[n] != ast.N_CALL: return -1
+  let fun = g.pk[pi].t.a[n]
+  if g.pk[pi].t.k[fun] != ast.N_SELECTOR: return -1
+  let o = g.pk[pi].sobj.get(fun, -1)
+  if o < 0 or g.opkg[o] < 0 or g.pk[g.opkg[o]].path != "unsafe": return -1
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+  if args.len != 1: return -1
+  let at = ty(g, pi, args[0])
+  if g.oname[o] == "Sizeof": return t_size(&g, fs, tc.default_type(at), 0)
+  if g.oname[o] == "Alignof": return t_align(&g, fs, tc.default_type(at), 0)
+  if g.oname[o] == "Offsetof":
+    let x = unparen(g, pi, args[0])
+    if g.pk[pi].t.k[x] != ast.N_SELECTOR: return -1
+    let base = g.pk[pi].t.a[x]
+    let bt = tc.deref(&g, fs, ty(g, pi, base))
+    let bu = tc.under(&g, fs, bt)
+    if bu <= 0 or g.tk[bu] != tc.TY_STRUCT: return -1
+    let fname = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[x]]] + ""
+    var off = 0
+    for f in tc.tlist(g, bu):
+      let ft = tc.obj_type(&g, fs, f)
+      let fal = t_align(&g, fs, ft, 1)
+      let fsz = t_size(&g, fs, ft, 1)
+      if fal < 0 or fsz < 0: return -1
+      off = (off + fal - 1) / fal * fal
+      if g.oname[f] == fname: return off
+      off += fsz
+    return -1
+  return -1
+
+# the size in bits of an unsigned integer type (0 for any other type)
+fn ubits(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  let u = tc.under(&g, fs, t)
+  if u == tc.B_UINT or u == tc.B_UINT64 or u == tc.B_UINTPTR: return 64
+  if u == tc.B_UINT32: return 32
+  if u == tc.B_UINT16: return 16
+  if u == tc.B_UINT8: return 8
+  return 0
+
+fn wrap(x: Int, bits: Int) -> Int:
+  if bits <= 0 or bits >= 64: return x
+  return x & ((1 << bits) - 1)
+
+# an integer constant of a type with that many bits unsigned: past int64 as its decimal text
+fn fin_int(x: Int, bits: Int) -> Cst:
+  if bits != 64 or x >= 0: return Cst(1, x, 0.0, "")
+  # x + 2^64 = (x + 2^63) + 2^63, the second sum in decimal
+  let y = "{x + 9223372036854775807 + 1}"
+  let z = "9223372036854775808"
+  var out = ""
+  var carry = 0
+  var i = 0
+  while i < z.len:
+    var dy = 0
+    if i < y.len: dy = int(y[y.len - 1 - i]) - 48
+    let dz = int(z[z.len - 1 - i]) - 48
+    let sum = dy + dz + carry
+    out = chr(48 + sum % 10) + out
+    carry = sum / 10
+    i += 1
+  if carry > 0: out = "1" + out
+  return Cst(1, x, 0.0, out, true)
+
+
+
+# a hexadecimal float literal (0x1p-23), or -1.0
+fn hex_float(lit0: Str) -> Float:
+  let lit = lit0.replace("_", "")
+  var i = 2
+  var m = 0.0
+  var e = 0
+  var dot = false
+  while i < lit.len and lit[i] != 'p' and lit[i] != 'P':
+    let c = int(lit[i])
+    i += 1
+    if c == 46:
+      dot = true
+      continue
+    var d = -1
+    if c >= 48 and c <= 57: d = c - 48
+    elif c >= 97 and c <= 102: d = c - 87
+    elif c >= 65 and c <= 70: d = c - 55
+    if d < 0: return -1.0
+    m = m * 16.0 + float(d)
+    if dot: e -= 4
+  if i < lit.len:
+    i += 1
+    var neg = false
+    if i < lit.len and lit[i] == '-':
+      neg = true
+      i += 1
+    elif i < lit.len and lit[i] == '+': i += 1
+    let ev = int(lit[i..]) else 0
+    e += -ev if neg else ev
+  var x = m
+  while e > 0:
+    x = x * 2.0
+    e -= 1
+  while e < 0:
+    x = x / 2.0
+    e += 1
+  return x
+
+fn cst_float(c: Cst) -> Float:
+  if c.k == 1 and c.w.len == 8: return w_float(c.w)
+  if c.k == 1: return float(c.i)
+  return c.f
+
+# a float value as a constant: an integer when it is one (as constant.MakeFromLiteral normalizes)
+fn num_cst(x: Float) -> Cst:
+  if x < 9.0e18 and x > -9.0e18 and x == float(int(x)): return wc(w_from(int(x)), "")
+  return Cst(2, 0, x, "")
+
+# ---- the builder
+
+fn ex(var g: tc.Prog, fs: Fs, var s: S, n0: Int) -> Int:
+  let pi = s.pi
+  let n = unparen(g, pi, n0)
+  let c = cval(&g, fs, s, n)
+  if c.k >= 0:
+    var t = ty(g, pi, n)
+    if t <= 0: t = tc.B_UINT_
+    return new_const(&s, c, t)
+  if addressable(&g, fs, s, n):
+    let _h2 = ad(&g, fs, &s, n, false)
+    return lv_load(&g, fs, &s, _h2)
+  return ex0(&g, fs, &s, n)
+
+# types.TypeAndValue.Addressable
+fn addressable(var g: tc.Prog, fs: Fs, s: S, n: Int) -> Bool:
+  let pi = s.pi
+  let kd = k(g, pi, n)
+  if kd == ast.N_PAREN: return addressable(&g, fs, s, na(g, pi, n))
+  if kd == ast.N_IDENT:
+    let o = obj(g, pi, n)
+    return o >= 0 and g.ok[o] == tc.O_VAR
+  if kd == ast.N_SELECTOR:
+    let sk = g.pk[pi].skind.get(n, 0)
+    if sk == tc.S_PKG:
+      let o = g.pk[pi].sobj.get(n, -1)
+      return o >= 0 and g.ok[o] == tc.O_VAR
+    if sk != tc.S_FIELD: return false
+    let sel = selection(&g, fs, s, n)
+    let _h7 = na(g, pi, n)
+    return sel.indirect or addressable(&g, fs, s, _h7)
+  if kd == ast.N_INDEX:
+    let x = na(g, pi, n)
+    if is_type_expr(g, pi, x) or is_generic_ref(&g, s, x): return false
+    let _h8 = ty(g, pi, x)
+    let u = tc.core(&g, fs, _h8)
+    if u <= 0: return false
+    let uk = g.tk[u]
+    if uk == tc.TY_SLICE: return true
+    if uk == tc.TY_PTR: return true
+    if uk == tc.TY_ARRAY: return addressable(&g, fs, s, x)
+    return false
+  if kd == ast.N_STAR: return true
+  return false
+
+fn is_generic_ref(var g: tc.Prog, s: S, x: Int) -> Bool:
+  return vet_generic(g, s.pi, x) >= 0
+
+fn vet_generic(g: tc.Prog, pi: Int, x0: Int) -> Int:
+  let x = unparen(g, pi, x0)
+  var o = -1
+  if g.pk[pi].t.k[x] == ast.N_IDENT and x < g.pk[pi].use.len: o = g.pk[pi].use[x]
+  elif g.pk[pi].t.k[x] == ast.N_SELECTOR: o = g.pk[pi].sobj.get(x, -1)
+  if o >= 0 and o in g.otp and g.ok[o] == tc.O_FUNC: return o
+  return -1
+
+fn is_local_obj(s: S, o: Int) -> Bool:
+  return not (o in s.pkglevel)
+
+# the address of a package-level variable
+fn global(var g: tc.Prog, fs: Fs, var s: S, o: Int) -> Int:
+  if o in s.globals: return s.globals[o]
+  let _h9 = tc.obj_type(&g, fs, o)
+  let v = new_value(&s, V_GLOBAL, tc.ptr_to(&g, _h9))
+  s.vfn[v] = -1
+  s.vi[v] = o
+  s.vs[v] = g.oname[o] + ""
+  s.globals[o] = v
+  return v
+
+fn builtin_val(var s: S, name: Str, t: Int) -> Int:
+  let v = new_value(&s, V_BUILTIN, t)
+  s.vfn[v] = -1
+  s.vs[v] = name
+  return v
+
+fn is_pkg_var(g: tc.Prog, s: S, o: Int) -> Bool:
+  if o < 0 or g.ok[o] != tc.O_VAR: return false
+  if g.opkg[o] != s.pi: return g.opkg[o] >= 0
+  return o in s.pkglevel
+
+fn ad(var g: tc.Prog, fs: Fs, var s: S, n0: Int, escaping: Bool) -> Lv:
+  let pi = s.pi
+  let n = unparen(g, pi, n0)
+  let kd = k(g, pi, n)
+  if kd == ast.N_IDENT:
+    if nm(g, pi, n) == "_": return Lv(0, -1, -1, 0, -1)
+    let o = obj(g, pi, n)
+    var v = -1
+    if is_pkg_var(g, s, o): v = global(&g, fs, &s, o)
+    else: v = lookup(&g, &s, s.cur_fn, o, escaping)
+    return Lv(1, v, -1, 0, npos(g, s, n))
+  if kd == ast.N_COMPOSITE:
+    let _h10 = ty(g, pi, n)
+    let t = tc.deref(&g, fs, _h10)
+    var v = -1
+    if escaping: v = emit_new(&g, &s, t, lbrace(g, s, n), "complit")
+    else: v = emit_local(&g, &s, t, lbrace(g, s, n), "complit")
+    var sb: [Lv] = []
+    var sv: [Int] = []
+    comp_lit(&g, fs, &s, v, n, true, &sb, &sv)
+    for i in 0..sb.len: lv_store(&g, fs, &s, sb[i], sv[i])
+    return Lv(1, v, -1, 0, lbrace(g, s, n))
+  if kd == ast.N_SELECTOR:
+    let sk = g.pk[pi].skind.get(n, 0)
+    if sk != tc.S_FIELD: return ad(&g, fs, &s, nb(g, pi, n), escaping)
+    let sel = selection(&g, fs, s, n)
+    let _h11 = na(g, pi, n)
+    let v = receiver(&g, fs, &s, _h11, true, escaping, sel)
+    let index = sel.index[sel.index.len - 1]
+    let _h12 = elem_of_ptr(&g, fs, s.vt[v])
+    let ft = field_type(&g, fs, _h12, index)
+    return Lv(3, v, index, ft, npos(g, s, nb(g, pi, n)))
+  if kd == ast.N_INDEX:
+    let x = na(g, pi, n)
+    let xt = ty(g, pi, x)
+    let u = tc.core(&g, fs, xt)
+    let idx = ast.item(g.pk[pi].t, nb(g, pi, n), 0)
+    if u > 0 and g.tk[u] == tc.TY_MAP:
+      let m = ex(&g, fs, &s, x)
+      let _h13 = ex(&g, fs, &s, idx)
+      let key = emit_conv(&g, fs, &s, _h13, g.ta[u])
+      return Lv(2, m, key, g.tb[u], lbrack(g, s, n))
+    var xv = -1
+    var et = 0
+    if u > 0 and g.tk[u] == tc.TY_ARRAY:
+      let _h14 = ad(&g, fs, &s, x, escaping)
+      xv = lv_address(&g, fs, &s, _h14)
+      et = g.ta[u]
+    else:
+      xv = ex(&g, fs, &s, x)
+      if u > 0 and g.tk[u] == tc.TY_SLICE: et = g.ta[u]
+      elif u > 0 and g.tk[u] == tc.TY_PTR:
+        let au = under(&g, fs, g.ta[u])
+        if au > 0 and g.tk[au] == tc.TY_ARRAY: et = g.ta[au]
+    var iv = ex(&g, fs, &s, idx)
+    if is_untyped(under(&g, fs, s.vt[iv])): iv = emit_conv(&g, fs, &s, iv, tc.B_INT)
+    return Lv(4, xv, iv, et, lbrack(g, s, n))
+  if kd == ast.N_STAR:
+    let _h15 = na(g, pi, n)
+    return Lv(1, ex(&g, fs, &s, _h15), -1, 0, npos(g, s, n))
+  # (not addressable: shouldn't happen in well-typed code)
+  let v = ex0(&g, fs, &s, n)
+  return Lv(1, emit_spill(&g, fs, &s, v), -1, 0, -1)
+
+fn emit_spill(var g: tc.Prog, fs: Fs, var s: S, v: Int) -> Int:
+  let a = emit_local(&g, &s, s.vt[v], -1, "spill")
+  emit_store(&g, fs, &s, a, v, -1)
+  return a
+
+# a.store for an lvalue that may be blank
+fn store_lv(var g: tc.Prog, fs: Fs, var s: S, l: Lv, v: Int):
+  lv_store(&g, fs, &s, l, v)
+
+fn assign(var g: tc.Prog, fs: Fs, var s: S, l: Lv, e: Int, is_zero: Bool, var sb: [Lv], var sv: [Int], buffered: Bool):
+  let pi = s.pi
+  let x = unparen(g, pi, e)
+  let lt0 = lv_type(&g, fs, s, l)
+  if k(g, pi, x) == ast.N_COMPOSITE and l.kind != 0 and is_ptr_core(&g, fs, lt0):
+    let _h16 = ad(&g, fs, &s, x, true)
+    let ptr = lv_address(&g, fs, &s, _h16)
+    if buffered:
+      sb.push(l)
+      sv.push(ptr)
+    else: lv_store(&g, fs, &s, l, ptr)
+    return
+  let rhs = ex(&g, fs, &s, e)
+  if buffered:
+    sb.push(l)
+    sv.push(rhs)
+  else: lv_store(&g, fs, &s, l, rhs)
+
+fn array_len(var g: tc.Prog, fs: Fs, var s: S, elts: [Int]) -> Int:
+  var mx = -1
+  var i = -1
+  for e in elts:
+    if k(g, s.pi, e) == ast.N_KEYVALUE:
+      let _h17 = na(g, s.pi, e)
+      let c = cval(&g, fs, s, _h17)
+      i = c.i
+    else: i += 1
+    if i > mx: mx = i
+  return mx + 1
+
+fn comp_lit(var g: tc.Prog, fs: Fs, var s: S, addr: Int, e: Int, is_zero0: Bool, var sb: [Lv], var sv: [Int]):
+  let pi = s.pi
+  var is_zero = is_zero0
+  let _h18 = ty(g, pi, e)
+  let typ = tc.deref(&g, fs, _h18)
+  let u = tc.core(&g, fs, typ)
+  let elts = ast.items(g.pk[pi].t, nb(g, pi, e))
+  let lb = lbrace(g, s, e)
+  if u <= 0: return
+  let uk = g.tk[u]
+  if uk == tc.TY_STRUCT:
+    let fields = tc.tlist(g, u)
+    if not is_zero and elts.len != fields.len:
+      sb.push(Lv(1, addr, -1, 0, lb))
+      let _h19 = elem_of_ptr(&g, fs, s.vt[addr])
+      sv.push(zero_const(&s, _h19))
+      is_zero = true
+    for i in 0..elts.len:
+      var el = elts[i]
+      var pos = 0
+      var fidx: [Int] = []
+      var ftype = 0
+      if k(g, pi, el) == ast.N_KEYVALUE:
+        let key = na(g, pi, el)
+        let fname = nm(g, pi, key)
+        var fo = -1
+        for j in 0..fields.len:
+          if g.oname[fields[j]] == fname:
+            fo = fields[j]
+            fidx = [j]
+        if fo < 0:
+          # a promoted field (not allowed in literals: shouldn't happen)
+          fidx = [0]
+        else: ftype = tc.obj_type(&g, fs, fo)
+        pos = colon(g, s, el)
+        el = nb(g, pi, el)
+      else:
+        fidx = [i]
+        pos = npos(g, s, el)
+        if i < fields.len: ftype = tc.obj_type(&g, fs, fields[i])
+      let fa = instr(&s, I_FIELDADDR, tc.ptr_to(&g, ftype), [addr])
+      s.vi[fa] = fidx[0]
+      s.vpos[fa] = pos
+      emit(&s, fa)
+      assign(&g, fs, &s, Lv(1, fa, -1, 0, pos), el, is_zero, &sb, &sv, true)
+    return
+  if uk == tc.TY_ARRAY or uk == tc.TY_SLICE:
+    var array = addr
+    var elem = g.ta[u]
+    let is_slice = uk == tc.TY_SLICE
+    if is_slice:
+      let _h20 = array_len(&g, fs, &s, elts)
+      let at = tc.mk(&g, tc.TY_ARRAY, elem, _h20, 0, [])
+      array = emit_new(&g, &s, at, lb, "slicelit")
+    elif not is_zero and elts.len != g.tb[u]:
+      sb.push(Lv(1, array, -1, 0, lb))
+      let _h21 = elem_of_ptr(&g, fs, s.vt[array])
+      sv.push(zero_const(&s, _h21))
+    var idx = -1
+    for el0 in elts:
+      var el = el0
+      var pos = npos(g, s, el)
+      if k(g, pi, el) == ast.N_KEYVALUE:
+        let _h22 = na(g, pi, el)
+        idx = ex(&g, fs, &s, _h22)
+        pos = colon(g, s, el)
+        el = nb(g, pi, el)
+      else:
+        var iv = 0
+        if idx >= 0: iv = const_of(s, idx).i + 1
+        idx = int_const(&s, iv)
+      let ia = instr(&s, I_INDEXADDR, tc.ptr_to(&g, elem), [array, idx])
+      emit(&s, ia)
+      if is_slice:
+        var nsb: [Lv] = []
+        var nsv: [Int] = []
+        assign(&g, fs, &s, Lv(1, ia, -1, 0, pos), el, true, &nsb, &nsv, false)
+      else: assign(&g, fs, &s, Lv(1, ia, -1, 0, pos), el, true, &sb, &sv, true)
+    if is_slice:
+      let sl = instr(&s, I_SLICE, typ, [array, -1, -1, -1])
+      s.vpos[sl] = lb
+      emit(&s, sl)
+      sb.push(Lv(1, addr, -1, 0, lb))
+      sv.push(sl)
+    return
+  if uk == tc.TY_MAP:
+    let _h23 = [int_const(&s, elts.len)]
+    let m = instr(&s, I_MAKEMAP, typ, _h23)
+    s.vpos[m] = lb
+    emit(&s, m)
+    for el in elts:
+      if k(g, pi, el) != ast.N_KEYVALUE: continue
+      let kx = unparen(g, pi, na(g, pi, el))
+      var key = -1
+      if k(g, pi, kx) == ast.N_COMPOSITE and is_ptr_core(&g, fs, g.ta[u]):
+        let _h24 = ad(&g, fs, &s, kx, true)
+        key = lv_address(&g, fs, &s, _h24)
+      else: key = ex(&g, fs, &s, na(g, pi, el))
+      let loc = Lv(2, m, emit_conv(&g, fs, &s, key, g.ta[u]), g.tb[u], colon(g, s, el))
+      var nsb: [Lv] = []
+      var nsv: [Int] = []
+      let _h25 = nb(g, pi, el)
+      assign(&g, fs, &s, loc, _h25, true, &nsb, &nsv, false)
+    sb.push(Lv(1, addr, -1, 0, lb))
+    sv.push(m)
+
+fn receiver(var g: tc.Prog, fs: Fs, var s: S, e: Int, want_addr: Bool, escaping: Bool, sel: Sel) -> Int:
+  var v = -1
+  if want_addr and not sel.indirect and not is_ptr_core(&g, fs, ty(g, s.pi, e)):
+    let _h26 = ad(&g, fs, &s, e, escaping)
+    v = lv_address(&g, fs, &s, _h26)
+  else: v = ex(&g, fs, &s, e)
+  var pre: [Int] = []
+  for i in 0..sel.index.len - 1: pre.push(sel.index[i])
+  let _h27 = npos(g, s, e)
+  v = emit_implicit_selections(&g, fs, &s, v, pre, _h27)
+  if is_iface(&g, fs, s.vt[v]): return v
+  if not want_addr and is_ptr_core(&g, fs, s.vt[v]): v = emit_load(&g, fs, &s, v)
+  return v
+
+fn ex0(var g: tc.Prog, fs: Fs, var s: S, n: Int) -> Int:
+  let pi = s.pi
+  let kd = k(g, pi, n)
+  # (go/types records a comparison's final type: untyped bool becomes bool)
+  let t = tc.B_BOOL if ty(g, pi, n) == tc.B_UBOOL else ty(g, pi, n)
+  if kd == ast.N_FUNCLIT:
+    let parent = s.cur_fn
+    let anon = new_fn(&s, s.fns[parent].name + "$" + "{s.fns[parent].anons.len + 1}", n, parent, -1, t, s.fns[parent].pkg)
+    s.fns[anon].tparams = s.fns[parent].tparams
+    s.fns[parent].anons.push(anon)
+    s.vpos[s.fns[anon].val] = npos(g, s, n)
+    build_body(&g, fs, &s, anon)
+    s.cur_fn = parent
+    if s.fns[anon].fvs.len == 0: return s.fns[anon].val
+    var ops = [s.fns[anon].val]
+    for o in cp(s.fns[anon].fvouter): ops.push(o)
+    let mc = instr(&s, I_MAKECLOSURE, t, ops)
+    return emit(&s, mc)
+  if kd == ast.N_TYPEASSERT:
+    let _h28 = na(g, pi, n)
+    let xv = ex(&g, fs, &s, _h28)
+    let lp = tok_at(s, g.pk[pi].t.end[na(g, pi, n)], '(')
+    return emit_type_assert(&s, xv, t, lp)
+  if kd == ast.N_CALL:
+    let fun = na(g, pi, n)
+    if is_type_expr(g, pi, fun) or is_type_expr(g, pi, unparen(g, pi, fun)):
+      let _h29 = ast.item(g.pk[pi].t, nb(g, pi, n), 0)
+      let x = ex(&g, fs, &s, _h29)
+      let y = emit_conv(&g, fs, &s, x, t)
+      if y != x and is_instr(s, y):
+        s.vpos[y] = lparen(g, s, n)
+        s.vnode[y] = n
+      return y
+    let uf = unparen(g, pi, fun)
+    if k(g, pi, uf) == ast.N_IDENT:
+      let bo = obj(g, pi, uf)
+      if bo >= 0 and g.ok[bo] == tc.O_BUILTIN:
+        let _h30 = ast.items(g.pk[pi].t, nb(g, pi, n))
+        let _h31 = lparen(g, s, n)
+        let v = builtin(&g, fs, &s, g.oname[bo] + "", _h30, t, _h31)
+        if v >= 0: return v
+    let c = set_call(&g, fs, &s, n, I_CALL)
+    s.vt[c] = t
+    return emit_call(&g, fs, &s, c)
+  if kd == ast.N_UNARY:
+    let op = nf(g, pi, n)
+    let x = na(g, pi, n)
+    if op == T_AND:
+      let l = ad(&g, fs, &s, x, true)
+      if k(g, pi, unparen(g, pi, x)) == ast.N_STAR: lv_load(&g, fs, &s, l)
+      return lv_address(&g, fs, &s, l)
+    if op == T_ADD: return ex(&g, fs, &s, x)
+    let _h32 = [ex(&g, fs, &s, x)]
+    let u = instr(&s, I_UNOP, t, _h32)
+    s.vi[u] = op
+    s.vpos[u] = npos(g, s, n)
+    return emit(&s, u)
+  if kd == ast.N_BINARY:
+    let op = nf(g, pi, n)
+    if op == T_LAND or op == T_LOR: return logical_binop(&g, fs, &s, n)
+    if op == T_EQL or op == T_NEQ or op == T_GTR or op == T_LSS or op == T_LEQ or op == T_GEQ:
+      let _h33 = na(g, pi, n)
+      let x = ex(&g, fs, &s, _h33)
+      let _h34 = nb(g, pi, n)
+      let y = ex(&g, fs, &s, _h34)
+      let _h35 = oppos(g, s, n)
+      let cmp = emit_compare(&g, fs, &s, op, x, y, _h35)
+      return emit_conv(&g, fs, &s, cmp, tc.default_type(t))
+    let _h36 = na(g, pi, n)
+    let x = ex(&g, fs, &s, _h36)
+    let _h37 = nb(g, pi, n)
+    let y = ex(&g, fs, &s, _h37)
+    let _h38 = oppos(g, s, n)
+    return emit_arith(&g, fs, &s, op, x, y, t, _h38)
+  if kd == ast.N_SLICE:
+    let xe = na(g, pi, n)
+    let _h39 = ty(g, pi, xe)
+    let xu = tc.core(&g, fs, _h39)
+    var x = -1
+    if xu > 0 and g.tk[xu] == tc.TY_ARRAY:
+      let _h3 = ad(&g, fs, &s, xe, true)
+      x = lv_address(&g, fs, &s, _h3)
+    else: x = ex(&g, fs, &s, xe)
+    var lo = -1
+    var hi = -1
+    var mx = -1
+    if nb(g, pi, n) > 0: lo = ex(&g, fs, &s, nb(g, pi, n))
+    if nc(g, pi, n) > 0: hi = ex(&g, fs, &s, nc(g, pi, n))
+    if nd(g, pi, n) > 0: mx = ex(&g, fs, &s, nd(g, pi, n))
+    let sl = instr(&s, I_SLICE, t, [x, lo, hi, mx])
+    s.vpos[sl] = lbrack(g, s, n)
+    return emit(&s, sl)
+  if kd == ast.N_IDENT:
+    let o = obj(g, pi, n)
+    if o >= 0 and g.ok[o] == tc.O_BUILTIN: return builtin_val(&s, g.oname[o] + "", t)
+    if o >= 0 and g.ok[o] == tc.O_NIL: return zero_const(&s, t)
+    if o >= 0 and g.ok[o] == tc.O_FUNC: return func_ref(&g, fs, &s, o, n, t)
+    if is_pkg_var(g, s, o):
+      let _h4 = global(&g, fs, &s, o)
+      return emit_load(&g, fs, &s, _h4)
+    let _h40 = lookup(&g, &s, s.cur_fn, o, false)
+    return emit_load(&g, fs, &s, _h40)
+  if kd == ast.N_SELECTOR:
+    let sk = g.pk[pi].skind.get(n, 0)
+    if sk == tc.S_PKG or sk == 0:
+      let o = g.pk[pi].sobj.get(n, -1)
+      if o >= 0 and g.ok[o] == tc.O_BUILTIN: return builtin_val(&s, g.oname[o] + "", t)
+      if o >= 0 and g.ok[o] == tc.O_FUNC: return func_ref(&g, fs, &s, o, nb(g, pi, n), t)
+      if o >= 0 and g.ok[o] == tc.O_VAR:
+        let _h5 = global(&g, fs, &s, o)
+        return emit_load(&g, fs, &s, _h5)
+      return zero_const(&s, t)
+    let sel = selection(&g, fs, s, n)
+    if sk == tc.S_MEXPR: return thunk(&g, fs, &s, sel, t)
+    if sk == tc.S_METHOD:
+      let m = sel.o
+      let rt = method_recv_type(&g, fs, m)
+      let iface_m = is_iface_method(g, m) or tkind(&g, fs, sel.recv) == tc.TY_TPARAM
+      let want_addr = not iface_m and method_recv_ptr(&g, m)
+      let _h41 = na(g, pi, n)
+      var v = receiver(&g, fs, &s, _h41, want_addr, true, sel)
+      if iface_m:
+        if tkind(&g, fs, sel.recv) != tc.TY_TPARAM: emit_type_assert(&s, v, s.vt[v], npos(g, s, nb(g, pi, n)))
+      let b = bound(&g, fs, &s, m, s.vt[v])
+      v = emit_conv(&g, fs, &s, v, s.vt[s.fns[b].fvs[0]])
+      let mc = instr(&s, I_MAKECLOSURE, t, [s.fns[b].val, v])
+      s.vpos[mc] = npos(g, s, nb(g, pi, n))
+      return emit(&s, mc)
+    # a field
+    let _h42 = na(g, pi, n)
+    var v = ex(&g, fs, &s, _h42)
+    var pre: [Int] = []
+    for i in 0..sel.index.len - 1: pre.push(sel.index[i])
+    let _h43 = npos(g, s, n)
+    v = emit_implicit_selections(&g, fs, &s, v, pre, _h43)
+    let _h44 = npos(g, s, nb(g, pi, n))
+    return emit_field_selection(&g, fs, &s, v, sel.index[sel.index.len - 1], false, _h44)
+  if kd == ast.N_INDEX:
+    let x = na(g, pi, n)
+    let gfo = vet_generic(g, pi, x)
+    if gfo >= 0:
+      if is_method_obj(g, gfo): return ex(&g, fs, &s, x)
+      let isig = inst_sig(&g, fs, s, gfo, n, -1)
+      let gfi = fn_for_obj(&g, fs, &s, gfo)
+      let w = instance(&g, fs, &s, gfi, isig)
+      return s.fns[w].val
+    let xt = ty(g, pi, x)
+    let u = tc.core(&g, fs, xt)
+    let idx = ast.item(g.pk[pi].t, nb(g, pi, n), 0)
+    if u > 0 and g.tk[u] == tc.TY_MAP:
+      let xv = ex(&g, fs, &s, x)
+      let _h45 = ex(&g, fs, &s, idx)
+      let kv = emit_conv(&g, fs, &s, _h45, g.ta[u])
+      let l = instr(&s, I_LOOKUP, g.tb[u], [xv, kv])
+      s.vpos[l] = lbrack(g, s, n)
+      return emit(&s, l)
+    if u > 0 and (g.tk[u] == tc.TY_SLICE or g.tk[u] == tc.TY_PTR):
+      let _h46 = ad(&g, fs, &s, n, false)
+      return lv_load(&g, fs, &s, _h46)
+    var iv = ex(&g, fs, &s, idx)
+    if is_untyped(under(&g, fs, s.vt[iv])): iv = emit_conv(&g, fs, &s, iv, tc.B_INT)
+    var et = t
+    if u > 0 and g.tk[u] == tc.TY_ARRAY: et = g.ta[u]
+    elif u == tc.B_STRING or u == tc.B_USTRING: et = tc.B_UINT8
+    let xv = ex(&g, fs, &s, x)
+    let ix = instr(&s, I_INDEX, et, [xv, iv])
+    s.vpos[ix] = lbrack(g, s, n)
+    return emit(&s, ix)
+  if kd == ast.N_COMPOSITE or kd == ast.N_STAR:
+    let _h47 = ad(&g, fs, &s, n, false)
+    return lv_load(&g, fs, &s, _h47)
+  if kd == ast.N_BASICLIT:
+    let _h48 = cval(&g, fs, s, n)
+    return new_const(&s, _h48, t)
+  return zero_const(&s, t)
+
+# a reference to a function object: its Function (an instantiation wrapper for a generic one)
+fn func_ref(var g: tc.Prog, fs: Fs, var s: S, o: Int, id: Int, t: Int) -> Int:
+  let fi = fn_for_obj(&g, fs, &s, o)
+  if o in g.otp and not is_method_obj(g, o):
+    let w = instance(&g, fs, &s, fi, t)
+    return s.fns[w].val
+  return s.fns[fi].val
+
+fn is_method_obj(g: tc.Prog, o: Int) -> Bool:
+  let pi = g.opkg[o]
+  if pi < 0: return false
+  let d = g.odecl[o]
+  return d >= 0 and g.pk[pi].t.k[d] == ast.N_FUNCDECL and g.pk[pi].t.a[d] >= 0
+
+fn logical_binop(var g: tc.Prog, fs: Fs, var s: S, n: Int) -> Int:
+  let pi = s.pi
+  let rhs = new_block(&s, "binop.rhs")
+  let done = new_block(&s, "binop.done")
+  let t = tc.B_BOOL if ty(g, pi, n) == tc.B_UBOOL else ty(g, pi, n)
+  var short = -1
+  if nf(g, pi, n) == T_LAND:
+    let _h49 = na(g, pi, n)
+    cond(&g, fs, &s, _h49, rhs, done)
+    short = new_const(&s, Cst(4, 0, 0.0, ""), t)
+  else:
+    let _h50 = na(g, pi, n)
+    cond(&g, fs, &s, _h50, done, rhs)
+    short = new_const(&s, Cst(4, 1, 0.0, ""), t)
+  if s.bpred[rhs].len == 0:
+    set_block(&s, done)
+    return short
+  if s.bpred[done].len == 0:
+    set_block(&s, rhs)
+    let _h51 = nb(g, pi, n)
+    return ex(&g, fs, &s, _h51)
+  var edges: [Int] = []
+  for p in cp(s.bpred[done]): edges.push(short)
+  set_block(&s, rhs)
+  let _h52 = nb(g, pi, n)
+  var rv = ex(&g, fs, &s, _h52)
+  # (an untyped constant operand gets the expression's type, as go/types records it)
+  if is_const(s, rv) and is_untyped(s.vt[rv]): rv = new_const(&s, const_of(s, rv), t)
+  edges.push(rv)
+  emit_jump(&s, done)
+  set_block(&s, done)
+  let phi = instr(&s, I_PHI, t, edges)
+  s.vpos[phi] = oppos(g, s, n)
+  if nf(g, pi, n) == T_LAND: s.vs[phi] = "&&"
+  else: s.vs[phi] = "||"
+  return emit_in(&s, done, phi)
+
+fn cond(var g: tc.Prog, fs: Fs, var s: S, e: Int, t: Int, f: Int):
+  let pi = s.pi
+  let kd = k(g, pi, e)
+  if kd == ast.N_PAREN:
+    let _h53 = na(g, pi, e)
+    cond(&g, fs, &s, _h53, t, f)
+    return
+  if kd == ast.N_BINARY:
+    let op = nf(g, pi, e)
+    if op == T_LAND:
+      let lt = new_block(&s, "cond.true")
+      let _h54 = na(g, pi, e)
+      cond(&g, fs, &s, _h54, lt, f)
+      set_block(&s, lt)
+      let _h55 = nb(g, pi, e)
+      cond(&g, fs, &s, _h55, t, f)
+      return
+    if op == T_LOR:
+      let lf = new_block(&s, "cond.false")
+      let _h56 = na(g, pi, e)
+      cond(&g, fs, &s, _h56, t, lf)
+      set_block(&s, lf)
+      let _h57 = nb(g, pi, e)
+      cond(&g, fs, &s, _h57, t, f)
+      return
+  if kd == ast.N_UNARY and nf(g, pi, e) == T_NOT:
+    let _h58 = na(g, pi, e)
+    cond(&g, fs, &s, _h58, f, t)
+    return
+  let _h59 = ex(&g, fs, &s, e)
+  emit_if(&s, _h59, t, f)
+
+# exprN: a tuple-valued expression (call, comma-ok index, type assertion, receive)
+fn ex_n(var g: tc.Prog, fs: Fs, var s: S, e0: Int, nres: Int) -> Int:
+  let pi = s.pi
+  let e = unparen(g, pi, e0)
+  let kd = k(g, pi, e)
+  if kd == ast.N_CALL:
+    let c = set_call(&g, fs, &s, e, I_CALL)
+    s.vt[c] = ty(g, pi, e)
+    return emit_call(&g, fs, &s, c)
+  if kd == ast.N_INDEX:
+    let _h60 = ty(g, pi, na(g, pi, e))
+    let mt = tc.core(&g, fs, _h60)
+    let _h61 = na(g, pi, e)
+    let xv = ex(&g, fs, &s, _h61)
+    var kt = 0
+    var vt = 0
+    if mt > 0 and g.tk[mt] == tc.TY_MAP:
+      kt = g.ta[mt]
+      vt = g.tb[mt]
+    let _h62 = ast.item(g.pk[pi].t, nb(g, pi, e), 0)
+    let _h63 = ex(&g, fs, &s, _h62)
+    let kv = emit_conv(&g, fs, &s, _h63, kt)
+    let l = instr(&s, I_LOOKUP, tc.tuple_of(&g, [vt, tc.B_BOOL]), [xv, kv])
+    s.vj[l] = 1
+    s.vpos[l] = lbrack(g, s, e)
+    return emit(&s, l)
+  if kd == ast.N_TYPEASSERT:
+    let _h64 = na(g, pi, e)
+    let xv = ex(&g, fs, &s, _h64)
+    let lp = tok_at(s, g.pk[pi].t.end[na(g, pi, e)], '(')
+    let _h1 = ty(g, pi, e)
+    return emit_type_test(&g, &s, xv, _h1, lp)
+  # <-ch, comma-ok
+  let _h65 = na(g, pi, e)
+  let ch = ex(&g, fs, &s, _h65)
+  let cu = tc.core(&g, fs, s.vt[ch])
+  var et = 0
+  if cu > 0 and g.tk[cu] == tc.TY_CHAN: et = g.ta[cu]
+  let u = instr(&s, I_UNOP, tc.tuple_of(&g, [et, tc.B_BOOL]), [ch])
+  s.vi[u] = T_ARROW
+  s.vj[u] = 1
+  s.vpos[u] = npos(g, s, e)
+  return emit(&s, u)
+
+# the instantiated signature of generic function fo, named by fun (F or F[T...]) and called by call
+# (or -1): explicit type arguments, then inference from the arguments' types and from core types
+fn inst_sig(var g: tc.Prog, fs: Fs, s: S, fo: Int, fun: Int, call: Int) -> Int:
+  let pi = s.pi
+  let gsig = tc.obj_type(&g, fs, fo)
+  var tps: [Int] = []
+  for x in g.otp[fo]: tps.push(x)
+  var bound = [0] * tps.len
+  if k(g, pi, fun) == ast.N_INDEX:
+    let xs = ast.items(g.pk[pi].t, nb(g, pi, fun))
+    for i in 0..xs.len:
+      if i < bound.len: bound[i] = ty(g, pi, xs[i])
+  if call >= 0:
+    let params = sig_params(&g, fs, gsig)
+    let variadic = sig_variadic(&g, fs, gsig)
+    var ats: [Int] = []
+    let args = ast.items(g.pk[pi].t, nb(g, pi, call))
+    for a in args:
+      let at = ty(g, pi, a)
+      if args.len == 1 and at > 0 and g.tk[at] == tc.TY_TUPLE:
+        for y in tc.tlist(g, at): ats.push(y)
+      else: ats.push(at)
+    for i in 0..ats.len:
+      var pt = 0
+      if i < params.len: pt = params[i]
+      if variadic and i >= params.len - 1 and params.len > 0 and nf(g, pi, call) == 0:
+        let last = params[params.len - 1]
+        if g.tk[last] == tc.TY_SLICE: pt = g.ta[last]
+      if not tc.is_untyped(ats[i]): tc.unify(&g, fs, pt, ats[i], tps, &bound)
+    # untyped constants last (their default types)
+    for i in 0..ats.len:
+      var pt = 0
+      if i < params.len: pt = params[i]
+      if tc.is_untyped(ats[i]) and ats[i] != tc.B_UNIL: tc.unify(&g, fs, pt, ats[i], tps, &bound)
+  # core types of the constraints (M ~map[K]V gives K and V)
+  for round in 0..2:
+    for i in 0..tps.len:
+      if bound[i] <= 0: continue
+      let c = g.tb[tps[i]]
+      if c <= 0: continue
+      let cc = tc.core(&g, fs, tps[i])
+      if cc <= 0 or g.tk[cc] == tc.TY_IFACE: continue
+      let _bu = tc.under(&g, fs, bound[i])
+      tc.unify(&g, fs, cc, _bu, tps, &bound)
+  var to: [Int] = []
+  for i in 0..tps.len:
+    if bound[i] > 0: to.push(bound[i])
+    else: to.push(tps[i])
+  return tc.subst(&g, fs, gsig, tps, to)
+
+# the signature go/types records for a built-in at a call (recordBuiltinType)
+fn builtin_sig(var g: tc.Prog, fs: Fs, s: S, name: Str, e: Int) -> Int:
+  let pi = s.pi
+  let args = ast.items(g.pk[pi].t, nb(g, pi, e))
+  var ps: [Int] = []
+  for a in args: ps.push(tc.default_type(ty(g, pi, a)))
+  let res = ty(g, pi, e)
+  var rs: [Int] = []
+  if res > 0 and g.tk[res] != tc.TY_TUPLE: rs.push(res)
+  if name == "append" and ps.len >= 1:
+    let st = ps[0]
+    let u = tc.core(&g, fs, st)
+    var el = 0
+    if u > 0 and g.tk[u] == tc.TY_SLICE: el = g.ta[u]
+    if ps.len == 2 and nf(g, pi, e) == 1:
+      let yu = tc.core(&g, fs, ps[1])
+      if yu > 0 and g.tk[yu] == tc.TY_BASIC and (yu == tc.B_STRING or yu == tc.B_USTRING) and el == tc.B_UINT8:
+        return tc.mk_func(&g, [st, ps[1]], [st], true)
+    let sl = tc.slice_of(&g, el)
+    return tc.mk_func(&g, [st, sl], [st], true)
+  if name == "delete" and ps.len == 2:
+    let mu = tc.core(&g, fs, ps[0])
+    if mu > 0 and g.tk[mu] == tc.TY_MAP: ps[1] = g.ta[mu]
+  if name == "panic": return tc.mk_func(&g, [g.any_t], [], false)
+  if name == "complex" and ps.len == 2:
+    # both converted to the operands' common (float) type
+    if tc.is_untyped(ty(g, pi, args[0])) and not tc.is_untyped(ty(g, pi, args[1])): ps[0] = ps[1]
+    elif tc.is_untyped(ty(g, pi, args[1])) and not tc.is_untyped(ty(g, pi, args[0])): ps[1] = ps[0]
+  if name == "min" or name == "max":
+    # all operands converted to the result type
+    for i in 0..ps.len: ps[i] = res
+  return tc.mk_func(&g, ps, rs, false)
+
+# setCall: a Call, Go or Defer instruction (not emitted) for call expression e
+fn set_call(var g: tc.Prog, fs: Fs, var s: S, e: Int, kind: Int) -> Int:
+  let pi = s.pi
+  let c = instr(&s, kind, 0, [-1])
+  s.vpos[c] = lparen(g, s, e)
+  s.vnode[c] = e
+  var args: [Int] = []
+  var msig = 0
+  var m = unparen(g, pi, na(g, pi, e))
+  if k(g, pi, m) == ast.N_INDEX and vet_generic(g, pi, na(g, pi, m)) < 0 and is_method_sel(g, pi, na(g, pi, m)): m = na(g, pi, m)
+  var done = false
+  if k(g, pi, m) == ast.N_SELECTOR and g.pk[pi].skind.get(m, 0) == tc.S_METHOD:
+    let sel = selection(&g, fs, s, m)
+    let o = sel.o
+    let _h66 = under(&g, fs, sel.recv)
+    let iface_m = is_iface_method(g, o) or tkind(&g, fs, _h66) == tc.TY_TPARAM or tkind(&g, fs, sel.recv) == tc.TY_TPARAM
+    let want_addr = not iface_m and method_recv_ptr(&g, o)
+    let _h67 = na(g, pi, m)
+    let v = receiver(&g, fs, &s, _h67, want_addr, true, sel)
+    if iface_m:
+      s.vops[c][0] = v
+      s.vi[c] = o
+    else:
+      let mf = method_fn(&g, fs, &s, o, sel.recv)
+      s.vops[c][0] = s.fns[mf].val
+      if s.fns[mf].target >= 0: msig = s.fns[mf].sig
+      args.push(v)
+    done = true
+  var sig = msig
+  if not done:
+    # a generic function: called through the instance for the inferred type arguments
+    let gf = unparen(g, pi, na(g, pi, e))
+    var gx = gf
+    if k(g, pi, gf) == ast.N_INDEX: gx = unparen(g, pi, na(g, pi, gf))
+    let fo = vet_generic(g, pi, gx)
+    if fo >= 0 and not is_method_obj(g, fo):
+      sig = inst_sig(&g, fs, s, fo, gf, e)
+      let fi0 = fn_for_obj(&g, fs, &s, fo)
+      let w = instance(&g, fs, &s, fi0, sig)
+      s.vops[c][0] = s.fns[w].val
+      done = true
+  if not done: s.vops[c][0] = ex(&g, fs, &s, na(g, pi, e))
+  let bf = unparen(g, pi, na(g, pi, e))
+  let bo = obj(g, pi, bf) if k(g, pi, bf) == ast.N_IDENT else -1
+  if sig > 0:
+    sig = sig
+  elif bo >= 0 and g.ok[bo] == tc.O_BUILTIN: sig = builtin_sig(&g, fs, s, g.oname[bo] + "", e)
+  else:
+    let _h68 = ty(g, pi, na(g, pi, e))
+    sig = tc.core(&g, fs, _h68)
+  let av = call_args(&g, fs, &s, sig, e, args)
+  for a in av: s.vops[c].push(a)
+  return c
+
+fn is_method_sel(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  return k(g, pi, x) == ast.N_SELECTOR and g.pk[pi].skind.get(x, 0) == tc.S_METHOD
+
+fn call_args(var g: tc.Prog, fs: Fs, var s: S, sig: Int, e: Int, args0: [Int]) -> [Int]:
+  let pi = s.pi
+  var args: [Int] = []
+  for a in args0: args.push(a)
+  let params = sig_params(&g, fs, sig)
+  let eargs = ast.items(g.pk[pi].t, nb(g, pi, e))
+  if nf(g, pi, e) == 1:
+    for i in 0..eargs.len:
+      var pt = 0
+      if i < params.len: pt = params[i]
+      let _h69 = ex(&g, fs, &s, eargs[i])
+      args.push(emit_conv(&g, fs, &s, _h69, pt))
+    return args
+  let offset = args.len
+  for a in eargs:
+    let at = ty(g, pi, a)
+    if tuple_len(g, at) >= 0 and k(g, pi, unparen(g, pi, a)) == ast.N_CALL:
+      let _h70 = tuple_len(g, at)
+      let v = ex_n(&g, fs, &s, a, _h70)
+      for i in 0..tuple_len(g, at): args.push(emit_extract(&g, &s, v, i))
+    else: args.push(ex(&g, fs, &s, a))
+  let variadic = sig_variadic(&g, fs, sig)
+  var np = params.len
+  if variadic: np -= 1
+  for i in 0..np:
+    if offset + i < args.len: args[offset + i] = emit_conv(&g, fs, &s, args[offset + i], params[i])
+  if variadic:
+    let st = params[np]
+    let stc = tc.core(&g, fs, st)
+    let vt = g.ta[stc]
+    let nva = args.len - offset - np
+    if nva <= 0:
+      while args.len > offset + np: args.pop()
+      args.push(zero_const(&s, st))
+    else:
+      let at = tc.mk(&g, tc.TY_ARRAY, vt, nva, 0, [])
+      let a = emit_new(&g, &s, at, -1, "varargs")
+      s.vpos[a] = rparen(g, s, e)
+      for i in 0..nva:
+        let _h71 = [a, int_const(&s, i)]
+        let ia = instr(&s, I_INDEXADDR, tc.ptr_to(&g, vt), _h71)
+        emit(&s, ia)
+        let arg = args[offset + np + i]
+        emit_store(&g, fs, &s, ia, arg, s.vpos[arg])
+      let sl = instr(&s, I_SLICE, st, [a, -1, -1, -1])
+      emit(&s, sl)
+      while args.len > offset + np: args.pop()
+      args.push(sl)
+  return args
+
+fn builtin(var g: tc.Prog, fs: Fs, var s: S, name: Str, args: [Int], typ: Int, pos: Int) -> Int:
+  let pi = s.pi
+  if name == "make":
+    let ct = tc.core(&g, fs, typ)
+    if ct <= 0: return -1
+    let kd = g.tk[ct]
+    if kd == tc.TY_SLICE:
+      let n = ex(&g, fs, &s, args[1])
+      var m = n
+      if args.len == 3: m = ex(&g, fs, &s, args[2])
+      if is_const(s, m):
+        let cap = const_of(s, m).i
+        let at = tc.mk(&g, tc.TY_ARRAY, g.ta[ct], cap, 0, [])
+        let x = emit_new(&g, &s, at, pos, "makeslice")
+        let v = instr(&s, I_SLICE, typ, [x, -1, n, -1])
+        s.vpos[v] = pos
+        return emit(&s, v)
+      let v = instr(&s, I_MAKESLICE, typ, [n, m])
+      s.vpos[v] = pos
+      return emit(&s, v)
+    if kd == tc.TY_MAP:
+      var res = -1
+      if args.len == 2: res = ex(&g, fs, &s, args[1])
+      let v = instr(&s, I_MAKEMAP, typ, [res])
+      s.vpos[v] = pos
+      return emit(&s, v)
+    if kd == tc.TY_CHAN:
+      var sz = -1
+      if args.len == 2: sz = ex(&g, fs, &s, args[1])
+      else: sz = int_const(&s, 0)
+      let v = instr(&s, I_MAKECHAN, typ, [sz])
+      s.vpos[v] = pos
+      return emit(&s, v)
+    return -1
+  if name == "new":
+    let et = elem_of_ptr(&g, fs, typ)
+    let alloc = emit_new(&g, &s, et, pos, "new")
+    if not is_type_expr(g, pi, args[0]) and not is_type_expr(g, pi, unparen(g, pi, args[0])):
+      let v = ex(&g, fs, &s, args[0])
+      emit_store(&g, fs, &s, alloc, v, pos)
+    return alloc
+  if name == "len" or name == "cap":
+    let _h72 = ty(g, pi, args[0])
+    let t = tc.deref(&g, fs, _h72)
+    let u = tc.core(&g, fs, t)
+    if u > 0 and g.tk[u] == tc.TY_ARRAY:
+      ex(&g, fs, &s, args[0])
+      return int_const(&s, g.tb[u])
+    return -1
+  if name == "panic":
+    let _h73 = ex(&g, fs, &s, args[0])
+    let x = emit_conv(&g, fs, &s, _h73, g.any_t)
+    let p = instr(&s, I_PANIC, 0, [x])
+    s.vpos[p] = pos
+    emit(&s, p)
+    let _h74 = new_block(&s, "unreachable")
+    set_block(&s, _h74)
+    return s.vtrue
+  return -1
+
+# ---- functions of objects, wrappers
+
+fn obj_sig(var g: tc.Prog, fs: Fs, o: Int) -> Int:
+  return tc.obj_type(&g, fs, o)
+
+# the Function of a function or method object (created from type information when it isn't this
+# package's)
+fn fn_for_obj(var g: tc.Prog, fs: Fs, var s: S, o0: Int) -> Int:
+  let o = g.oorig[o0]
+  if o in s.fbyobj: return s.fbyobj[o]
+  let saved = s.cur_fn
+  let fi = new_fn(&s, g.oname[o] + "", -1, -1, o, obj_sig(&g, fs, o), false)
+  s.cur_fn = saved
+  s.fns[fi].ext = true
+  if is_method_obj(g, o): s.fns[fi].recv_t = method_recv_type(&g, fs, o)
+  if g.opkg[o] < 0: s.fns[fi].synth = ""
+  else: s.fns[fi].synth = "from type information (on demand)"
+  s.fbyobj[o] = fi
+  return fi
+
+# the method's Function as a call's static callee: an instantiation wrapper for a method of an
+# instantiated generic type
+fn method_fn(var g: tc.Prog, fs: Fs, var s: S, m0: Int, recv: Int) -> Int:
+  let m = g.oorig[m0]
+  let fi = fn_for_obj(&g, fs, &s, m)
+  var rt = recv
+  if is_ptr(&g, fs, rt): rt = elem_of_ptr(&g, fs, rt)
+  if rt > 0 and g.tk[rt] == tc.TY_NAMED and tc.tlist(g, rt).len > 0 and m in g.otp:
+    return instance(&g, fs, &s, fi, 0 - rt)
+  return fi
+
+# an instantiation wrapper of generic function fi (t: the instance's type, or -recv type for a method)
+fn instance(var g: tc.Prog, fs: Fs, var s: S, fi: Int, t: Int) -> Int:
+  let key = "{fi}:{t}"
+  if key in s.insts: return s.insts[key]
+  let saved = s.cur_fn
+  let o = s.fns[fi].obj
+  var name = s.fns[fi].name + ""
+  var sig = t
+  var recv_t = s.fns[fi].recv_t
+  if t < 0:
+    # a method of an instantiated type: the receiver's type arguments substituted
+    let rt = 0 - t
+    var tps: [Int] = []
+    if o in g.otp:
+      for x in g.otp[o]: tps.push(x)
+    let targs = tc.tlist(g, rt)
+    sig = tc.subst(&g, fs, s.fns[fi].sig, tps, targs)
+    recv_t = rt
+    if method_recv_ptr(&g, o): recv_t = tc.ptr_to(&g, rt)
+  else:
+    name += targs_str(&g, fs, o, t)
+  let w = new_fn(&s, name, -1, -1, o, sig, false)
+  s.fns[w].synth = "instantiation wrapper of " + s.fns[fi].name
+  s.fns[w].target = fi
+  s.fns[w].recv_t = recv_t
+  s.insts[key] = w
+  # body: call the generic function with the parameters
+  s.cur_fn = w
+  let _h75 = new_block(&s, "entry")
+  set_block(&s, _h75)
+  var ps: [Int] = []
+  if recv_t > 0:
+    let p = add_param(&g, &s, w, "arg0", recv_t, -1)
+    ps.push(p)
+  var i = 0
+  for pt in sig_params(&g, fs, sig):
+    ps.push(add_param(&g, &s, w, "arg{ps.len}", pt, -1))
+    i += 1
+  let c = instr(&s, I_CALL, results_type(&g, fs, sig), [s.fns[fi].val])
+  for p in ps: s.vops[c].push(p)
+  let r = emit_call(&g, fs, &s, c)
+  let rs = sig_results(&g, fs, sig)
+  var rets: [Int] = []
+  if rs.len == 1: rets.push(r)
+  elif rs.len > 1:
+    for j in 0..rs.len: rets.push(emit_extract(&g, &s, r, j))
+  let _i12 = instr(&s, I_RETURN, 0, rets)
+  emit(&s, _i12)
+  set_block(&s, -1)
+  finish_body(&g, fs, &s, w)
+  s.cur_fn = saved
+  return w
+
+fn targs_str(var g: tc.Prog, fs: Fs, o: Int, t: Int) -> Str:
+  # the type arguments: matched against the generic signature's type parameters
+  if not (o in g.otp): return ""
+  var tps: [Int] = []
+  for x in g.otp[o]: tps.push(x)
+  var args: [Int] = []
+  for tp in tps: args.push(0)
+  let _h76 = tc.obj_type(&g, fs, o)
+  infer_targs(&g, fs, _h76, t, tps, &args, 0)
+  var out = "["
+  for i in 0..args.len:
+    if i > 0: out += ", "
+    out += tc.type_str(&g, fs, args[i], "")
+  return out + "]"
+
+fn infer_targs(var g: tc.Prog, fs: Fs, gen: Int, inst: Int, tps: [Int], var args: [Int], depth: Int):
+  if gen <= 0 or inst <= 0 or depth > 20: return
+  for i in 0..tps.len:
+    if gen == tps[i]:
+      if args[i] == 0: args[i] = inst
+      return
+  if g.tk[gen] != g.tk[inst]: return
+  let kd = g.tk[gen]
+  if kd == tc.TY_PTR or kd == tc.TY_SLICE or kd == tc.TY_ARRAY or kd == tc.TY_CHAN:
+    infer_targs(&g, fs, g.ta[gen], g.ta[inst], tps, &args, depth + 1)
+  elif kd == tc.TY_MAP or kd == tc.TY_FUNC:
+    infer_targs(&g, fs, g.ta[gen], g.ta[inst], tps, &args, depth + 1)
+    infer_targs(&g, fs, g.tb[gen], g.tb[inst], tps, &args, depth + 1)
+  elif kd == tc.TY_TUPLE or kd == tc.TY_NAMED:
+    let xs = tc.tlist(g, gen)
+    let ys = tc.tlist(g, inst)
+    if xs.len == ys.len:
+      for j in 0..xs.len: infer_targs(&g, fs, xs[j], ys[j], tps, &args, depth + 1)
+
+fn add_param(var g: tc.Prog, var s: S, fi: Int, name: Str, t: Int, o: Int) -> Int:
+  let p = new_value(&s, V_PARAM, t)
+  s.vfn[p] = fi
+  s.vs[p] = name
+  s.vi[p] = o
+  s.vj[p] = s.fns[fi].params.len
+  if o >= 0: s.vpos[p] = obj_pos(g, s, o)
+  s.fns[fi].params.push(p)
+  return p
+
+# a bound method wrapper (x.M as a value)
+fn bound(var g: tc.Prog, fs: Fs, var s: S, m: Int, recv_t: Int) -> Int:
+  let key = "b{m}"
+  if key in s.thunks: return s.thunks[key]
+  let saved = s.cur_fn
+  let sig = obj_sig(&g, fs, m)
+  let w = new_fn(&s, g.oname[m] + "$bound", -1, -1, m, sig, false)
+  s.fns[w].synth = "bound method wrapper for " + errcheck.full_name(&g, fs, m)
+  s.thunks[key] = w
+  s.cur_fn = w
+  let iface_m = is_iface_method(g, m)
+  var rt = method_recv_type(&g, fs, m)
+  if rt <= 0: rt = recv_t
+  let fv = new_value(&s, V_FREEVAR, rt)
+  s.vfn[fv] = w
+  s.vs[fv] = "recv"
+  s.fns[w].fvs.push(fv)
+  let _h77 = new_block(&s, "entry")
+  set_block(&s, _h77)
+  var ps: [Int] = []
+  for pt in sig_params(&g, fs, sig): ps.push(add_param(&g, &s, w, "arg{ps.len}", pt, -1))
+  let c = instr(&s, I_CALL, results_type(&g, fs, sig), [fv])
+  if iface_m: s.vi[c] = m
+  else:
+    let mf = method_fn(&g, fs, &s, m, recv_t)
+    s.vops[c][0] = s.fns[mf].val
+    s.vops[c].push(fv)
+  for p in ps: s.vops[c].push(p)
+  tail_call(&g, fs, &s, c, sig)
+  finish_body(&g, fs, &s, w)
+  s.cur_fn = saved
+  return w
+
+fn tail_call(var g: tc.Prog, fs: Fs, var s: S, c: Int, sig: Int):
+  let r = emit_call(&g, fs, &s, c)
+  let rs = sig_results(&g, fs, sig)
+  var rets: [Int] = []
+  if rs.len == 1: rets.push(r)
+  elif rs.len > 1:
+    for j in 0..rs.len: rets.push(emit_extract(&g, &s, r, j))
+  let _i13 = instr(&s, I_RETURN, 0, rets)
+  emit(&s, _i13)
+  set_block(&s, -1)
+
+# a method expression T.M: a thunk taking the receiver first
+fn thunk(var g: tc.Prog, fs: Fs, var s: S, sel: Sel, t: Int) -> Int:
+  let m = sel.o
+  let key = "t{m}:{sel.recv}"
+  if key in s.thunks: return s.fns[s.thunks[key]].val
+  let saved = s.cur_fn
+  let w = new_fn(&s, g.oname[m] + "$thunk", -1, -1, m, t, false)
+  s.fns[w].synth = "thunk for " + errcheck.full_name(&g, fs, m)
+  s.thunks[key] = w
+  s.cur_fn = w
+  let _h78 = new_block(&s, "entry")
+  set_block(&s, _h78)
+  let ps = sig_params(&g, fs, t)
+  var params: [Int] = []
+  for i in 0..ps.len: params.push(add_param(&g, &s, w, "arg{i}", ps[i], -1))
+  if params.len == 0:
+    s.cur_fn = saved
+    return s.fns[w].val
+  # the spilled receiver
+  let sp = emit_local(&g, &s, ps[0], -1, "recv")
+  emit_store(&g, fs, &s, sp, params[0], -1)
+  var v = sp
+  if is_ptr(&g, fs, sel.recv): v = emit_load(&g, fs, &s, v)
+  var pre: [Int] = []
+  for i in 0..sel.index.len - 1: pre.push(sel.index[i])
+  v = emit_implicit_selections(&g, fs, &s, v, pre, -1)
+  let c = instr(&s, I_CALL, results_type(&g, fs, t), [-1])
+  if is_iface_method(g, m):
+    s.vi[c] = m
+    s.vops[c][0] = emit_load(&g, fs, &s, v)
+  else:
+    if not method_recv_ptr(&g, m) and is_ptr_core(&g, fs, s.vt[v]): v = emit_load(&g, fs, &s, v)
+    let mf = method_fn(&g, fs, &s, m, sel.recv)
+    s.vops[c][0] = s.fns[mf].val
+    s.vops[c].push(v)
+  for i in 1..params.len: s.vops[c].push(params[i])
+  tail_call(&g, fs, &s, c, t)
+  finish_body(&g, fs, &s, w)
+  s.cur_fn = saved
+  return s.fns[w].val
+
+# ---- statements
+
+fn lblock_of(var s: S, name: Str) -> Int:
+  let fi = s.cur_fn
+  if name in s.fns[fi].lbl: return s.fns[fi].lbl[name]
+  let li = s.lgoto.len
+  s.lgoto.push(new_block(&s, name))
+  s.lbrk.push(-1)
+  s.lcont.push(-1)
+  s.lres.push(false)
+  s.fns[fi].lbl[name] = li
+  return li
+
+fn push_targets(var s: S, brk: Int, cont: Int, fall: Int):
+  let fi = s.cur_fn
+  s.fns[fi].tbrk.push(brk)
+  s.fns[fi].tcont.push(cont)
+  s.fns[fi].tfall.push(fall)
+
+fn pop_targets(var s: S):
+  let fi = s.cur_fn
+  s.fns[fi].tbrk.pop()
+  s.fns[fi].tcont.pop()
+  s.fns[fi].tfall.pop()
+
+fn stmt_list(var g: tc.Prog, fs: Fs, var s: S, l: Int):
+  for x in its(g, s.pi, l): stmt(&g, fs, &s, x, -1)
+
+fn stmt(var g: tc.Prog, fs: Fs, var s: S, n0: Int, label0: Int):
+  let pi = s.pi
+  var n = n0
+  var label = label0
+  while k(g, pi, n) == ast.N_LABELED:
+    let lname = nm(g, pi, na(g, pi, n))
+    if lname != "_":
+      label = lblock_of(&s, lname)
+      s.lres[label] = true
+      let gb = s.lgoto[label]
+      emit_jump(&s, gb)
+      set_block(&s, gb)
+    n = nb(g, pi, n)
+  let kd = k(g, pi, n)
+  if n <= 0 or kd == ast.N_EMPTY: return
+  if kd == ast.N_LIST:
+    stmt_list(&g, fs, &s, n)
+  elif kd == ast.N_BLOCK:
+    let _h79 = na(g, pi, n)
+    stmt_list(&g, fs, &s, _h79)
+  elif kd == ast.N_DECLSTMT:
+    let d = na(g, pi, n)
+    if nf(g, pi, d) == K_VAR:
+      for sp in its(g, pi, na(g, pi, d)):
+        if k(g, pi, sp) == ast.N_VALUESPEC: local_value_spec(&g, fs, &s, sp)
+  elif kd == ast.N_EXPRSTMT:
+    let _h80 = na(g, pi, n)
+    ex(&g, fs, &s, _h80)
+  elif kd == ast.N_SEND:
+    let _h81 = na(g, pi, n)
+    let ch = ex(&g, fs, &s, _h81)
+    let _h82 = ty(g, pi, na(g, pi, n))
+    let cu = tc.core(&g, fs, _h82)
+    var et = 0
+    if cu > 0 and g.tk[cu] == tc.TY_CHAN: et = g.ta[cu]
+    let _h83 = nb(g, pi, n)
+    let _h84 = ex(&g, fs, &s, _h83)
+    let x = emit_conv(&g, fs, &s, _h84, et)
+    let v = instr(&s, I_SEND, 0, [ch, x])
+    s.vpos[v] = tok_at(s, g.pk[pi].t.end[na(g, pi, n)], '<')
+    emit(&s, v)
+  elif kd == ast.N_INCDEC:
+    var op = T_ADD
+    if nf(g, pi, n) == T_DEC: op = T_SUB
+    let _h85 = na(g, pi, n)
+    let l = ad(&g, fs, &s, _h85, false)
+    let _h86 = lv_type(&g, fs, s, l)
+    let one = new_const(&s, Cst(1, 1, 0.0, ""), _h86)
+    let _h87 = npos(g, s, n)
+    assign_op(&g, fs, &s, l, one, op, _h87)
+  elif kd == ast.N_ASSIGN:
+    let tok = nf(g, pi, n)
+    if tok == T_ASSIGN or tok == T_DEFINE:
+      let _h88 = its(g, pi, na(g, pi, n))
+      let _h89 = its(g, pi, nb(g, pi, n))
+      assign_stmt(&g, fs, &s, _h88, _h89, tok == T_DEFINE)
+    else:
+      let op = tok - T_ADD_ASSIGN + T_ADD
+      let _h90 = ast.item(g.pk[pi].t, na(g, pi, n), 0)
+      let l = ad(&g, fs, &s, _h90, false)
+      let _h91 = ast.item(g.pk[pi].t, nb(g, pi, n), 0)
+      let r = ex(&g, fs, &s, _h91)
+      let _h92 = npos(g, s, n)
+      assign_op(&g, fs, &s, l, r, op, _h92)
+  elif kd == ast.N_GO:
+    let call = unparen(g, pi, na(g, pi, n))
+    let c = set_call(&g, fs, &s, call, I_GO)
+    s.vpos[c] = npos(g, s, n)
+    emit(&s, c)
+  elif kd == ast.N_DEFER:
+    let call = unparen(g, pi, na(g, pi, n))
+    let c = set_call(&g, fs, &s, call, I_DEFER)
+    s.vpos[c] = npos(g, s, n)
+    emit(&s, c)
+    create_recover_block(&g, fs, &s, s.fns[s.cur_fn].source)
+  elif kd == ast.N_RETURN:
+    return_stmt(&g, fs, &s, n)
+  elif kd == ast.N_BRANCH:
+    branch_stmt(&g, fs, &s, n)
+  elif kd == ast.N_IF:
+    if na(g, pi, n) > 0: stmt(&g, fs, &s, na(g, pi, n), -1)
+    let then = new_block(&s, "if.then")
+    let done = new_block(&s, "if.done")
+    var els = done
+    if nd(g, pi, n) > 0: els = new_block(&s, "if.else")
+    let _h93 = nb(g, pi, n)
+    cond(&g, fs, &s, _h93, then, els)
+    set_block(&s, then)
+    let _h94 = nc(g, pi, n)
+    stmt(&g, fs, &s, _h94, -1)
+    emit_jump(&s, done)
+    if nd(g, pi, n) > 0:
+      set_block(&s, els)
+      let _h95 = nd(g, pi, n)
+      stmt(&g, fs, &s, _h95, -1)
+      emit_jump(&s, done)
+    set_block(&s, done)
+  elif kd == ast.N_SWITCH:
+    switch_stmt(&g, fs, &s, n, label)
+  elif kd == ast.N_TYPESWITCH:
+    type_switch_stmt(&g, fs, &s, n, label)
+  elif kd == ast.N_SELECT:
+    select_stmt(&g, fs, &s, n, label)
+  elif kd == ast.N_FOR:
+    for_stmt(&g, fs, &s, n, label)
+  elif kd == ast.N_RANGE:
+    range_stmt(&g, fs, &s, n, label)
+
+fn assign_op(var g: tc.Prog, fs: Fs, var s: S, l: Lv, val: Int, op: Int, pos: Int):
+  let old = lv_load(&g, fs, &s, l)
+  let _h96 = lv_type(&g, fs, s, l)
+  let _h97 = emit_arith(&g, fs, &s, op, old, val, _h96, pos)
+  lv_store(&g, fs, &s, l, _h97)
+
+fn ident_var(g: tc.Prog, s: S, id: Int) -> Int:
+  return obj(g, s.pi, id)
+
+fn local_value_spec(var g: tc.Prog, fs: Fs, var s: S, sp: Int):
+  let pi = s.pi
+  let names = its(g, pi, na(g, pi, sp))
+  let vals = its(g, pi, nc(g, pi, sp))
+  if vals.len == names.len:
+    for i in 0..names.len:
+      if nm(g, pi, names[i]) != "_": emit_local_var(&g, &s, ident_var(g, s, names[i]))
+      let l = ad(&g, fs, &s, names[i], false)
+      var sb: [Lv] = []
+      var sv: [Int] = []
+      assign(&g, fs, &s, l, vals[i], true, &sb, &sv, false)
+  elif vals.len == 0:
+    for id in names:
+      if nm(g, pi, id) != "_": emit_local_var(&g, &s, ident_var(g, s, id))
+  else:
+    let tuple = ex_n(&g, fs, &s, vals[0], names.len)
+    for i in 0..names.len:
+      if nm(g, pi, names[i]) != "_":
+        let _h98 = ident_var(g, s, names[i])
+        emit_local_var(&g, &s, _h98)
+        let l = ad(&g, fs, &s, names[i], false)
+        let _h99 = emit_extract(&g, &s, tuple, i)
+        lv_store(&g, fs, &s, l, _h99)
+
+# whether a := statement declares the identifier (rather than reusing a variable)
+fn defines(g: tc.Prog, s: S, id: Int) -> Bool:
+  let o = obj(g, s.pi, id)
+  return o >= 0 and g.onode[o] == id and g.ok[o] == tc.O_VAR
+
+fn assign_stmt(var g: tc.Prog, fs: Fs, var s: S, lhss: [Int], rhss: [Int], is_def: Bool):
+  let pi = s.pi
+  var lvals: [Lv] = []
+  var zero: [Bool] = []
+  for lhs in lhss:
+    var l = Lv(0, -1, -1, 0, -1)
+    var z = false
+    if not is_blank(g, pi, lhs):
+      if is_def and k(g, pi, lhs) == ast.N_IDENT and defines(g, s, lhs):
+        let _h100 = ident_var(g, s, lhs)
+        emit_local_var(&g, &s, _h100)
+        z = true
+      l = ad(&g, fs, &s, lhs, false)
+    lvals.push(l)
+    zero.push(z)
+  if lhss.len == rhss.len:
+    var sb: [Lv] = []
+    var sv: [Int] = []
+    for i in 0..rhss.len: assign(&g, fs, &s, lvals[i], rhss[i], zero[i], &sb, &sv, true)
+    for i in 0..sb.len: lv_store(&g, fs, &s, sb[i], sv[i])
+  else:
+    let tuple = ex_n(&g, fs, &s, rhss[0], lhss.len)
+    for i in 0..lvals.len:
+      let _h2 = emit_extract(&g, &s, tuple, i)
+      lv_store(&g, fs, &s, lvals[i], _h2)
+
+fn switch_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int, label: Int):
+  let pi = s.pi
+  if na(g, pi, n) > 0: stmt(&g, fs, &s, na(g, pi, n), -1)
+  var tag = s.vtrue
+  if nb(g, pi, n) > 0: tag = ex(&g, fs, &s, nb(g, pi, n))
+  let done = new_block(&s, "switch.done")
+  if label >= 0: s.lbrk[label] = done
+  var dflt_body = -1
+  var dflt_fall = -1
+  var fallthru = -1
+  var dflt_block = -1
+  let clauses = its(g, pi, nc(g, pi, n))
+  let ncases = clauses.len
+  for i in 0..ncases:
+    let cc = clauses[i]
+    var body = fallthru
+    if body < 0: body = new_block(&s, "switch.body")
+    fallthru = done
+    if i + 1 < ncases: fallthru = new_block(&s, "switch.body")
+    if na(g, pi, cc) < 0:
+      dflt_body = cc
+      dflt_fall = fallthru
+      dflt_block = body
+      continue
+    var next_cond = -1
+    for c in its(g, pi, na(g, pi, cc)):
+      next_cond = new_block(&s, "switch.next")
+      if tag == s.vtrue and not is_iface(&g, fs, ty(g, pi, c)):
+        cond(&g, fs, &s, c, body, next_cond)
+      else:
+        let _h101 = ex(&g, fs, &s, c)
+        let _h102 = npos(g, s, c)
+        let cv = emit_compare(&g, fs, &s, T_EQL, tag, _h101, _h102)
+        emit_if(&s, cv, body, next_cond)
+      set_block(&s, next_cond)
+    set_block(&s, body)
+    push_targets(&s, done, -1, fallthru)
+    let _h103 = nb(g, pi, cc)
+    stmt_list(&g, fs, &s, _h103)
+    pop_targets(&s)
+    emit_jump(&s, done)
+    set_block(&s, next_cond)
+  if dflt_block >= 0:
+    emit_jump(&s, dflt_block)
+    set_block(&s, dflt_block)
+    push_targets(&s, done, -1, dflt_fall)
+    let _h104 = nb(g, pi, dflt_body)
+    stmt_list(&g, fs, &s, _h104)
+    pop_targets(&s)
+  emit_jump(&s, done)
+  set_block(&s, done)
+
+fn type_switch_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int, label: Int):
+  let pi = s.pi
+  if na(g, pi, n) > 0: stmt(&g, fs, &s, na(g, pi, n), -1)
+  let guard = nb(g, pi, n)
+  var ta = -1
+  if k(g, pi, guard) == ast.N_ASSIGN: ta = unparen(g, pi, ast.item(g.pk[pi].t, nb(g, pi, guard), 0))
+  else: ta = unparen(g, pi, na(g, pi, guard))
+  let _h105 = na(g, pi, ta)
+  let x = ex(&g, fs, &s, _h105)
+  let done = new_block(&s, "typeswitch.done")
+  if label >= 0: s.lbrk[label] = done
+  var dflt = -1
+  for cc in its(g, pi, nc(g, pi, n)):
+    if na(g, pi, cc) < 0:
+      dflt = cc
+      continue
+    let body = new_block(&s, "typeswitch.body")
+    var next = -1
+    var ti = -1
+    let list = its(g, pi, na(g, pi, cc))
+    for c in list:
+      next = new_block(&s, "typeswitch.next")
+      let ct = ty(g, pi, c)
+      var condv = -1
+      if ct == tc.B_UNIL or (k(g, pi, c) == ast.N_IDENT and nm(g, pi, c) == "nil" and obj(g, pi, c) >= 0 and g.ok[obj(g, pi, c)] == tc.O_NIL):
+        let _h106 = zero_const(&s, s.vt[x])
+        let _h107 = npos(g, s, c)
+        condv = emit_compare(&g, fs, &s, T_EQL, x, _h106, _h107)
+        ti = x
+      else:
+        let _h108 = npos(g, s, cc)
+        let yok = emit_type_test(&g, &s, x, ct, _h108)
+        ti = emit_extract(&g, &s, yok, 0)
+        condv = emit_extract(&g, &s, yok, 1)
+      emit_if(&s, condv, body, next)
+      set_block(&s, next)
+    if list.len != 1: ti = x
+    set_block(&s, body)
+    type_case_body(&g, fs, &s, cc, ti, done)
+    set_block(&s, next)
+  if dflt >= 0: type_case_body(&g, fs, &s, dflt, x, done)
+  else: emit_jump(&s, done)
+  set_block(&s, done)
+
+fn type_case_body(var g: tc.Prog, fs: Fs, var s: S, cc: Int, x: Int, done: Int):
+  let o = s.casevar.get(cc, -1)
+  if o >= 0:
+    let a = emit_local_var(&g, &s, o)
+    let _h109 = obj_pos(g, s, o)
+    emit_store(&g, fs, &s, a, x, _h109)
+  push_targets(&s, done, -1, -1)
+  let _h110 = nb(g, s.pi, cc)
+  stmt_list(&g, fs, &s, _h110)
+  pop_targets(&s)
+  emit_jump(&s, done)
+
+fn select_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int, label: Int):
+  let pi = s.pi
+  let clauses = its(g, pi, na(g, pi, n))
+  if clauses.len == 1 and na(g, pi, clauses[0]) > 0:
+    let _h111 = na(g, pi, clauses[0])
+    stmt(&g, fs, &s, _h111, -1)
+    let done = new_block(&s, "select.done")
+    if label >= 0: s.lbrk[label] = done
+    push_targets(&s, done, -1, -1)
+    let _h112 = nb(g, pi, clauses[0])
+    stmt_list(&g, fs, &s, _h112)
+    pop_targets(&s)
+    emit_jump(&s, done)
+    set_block(&s, done)
+    return
+  var ops: [Int] = []
+  var dirs: [Int] = []
+  var blocking = true
+  var rtypes: [Int] = [tc.B_INT, tc.B_BOOL]
+  for cl in clauses:
+    let comm = na(g, pi, cl)
+    if comm <= 0:
+      blocking = false
+      continue
+    let ck = k(g, pi, comm)
+    if ck == ast.N_SEND:
+      let _h113 = na(g, pi, comm)
+      let ch = ex(&g, fs, &s, _h113)
+      let cu = tc.core(&g, fs, s.vt[ch])
+      var et = 0
+      if cu > 0 and g.tk[cu] == tc.TY_CHAN: et = g.ta[cu]
+      let _h114 = nb(g, pi, comm)
+      let _h115 = ex(&g, fs, &s, _h114)
+      let sv = emit_conv(&g, fs, &s, _h115, et)
+      ops.push(ch)
+      ops.push(sv)
+      dirs.push(1)
+    else:
+      var recv = -1
+      if ck == ast.N_ASSIGN: recv = unparen(g, pi, ast.item(g.pk[pi].t, nb(g, pi, comm), 0))
+      else: recv = unparen(g, pi, na(g, pi, comm))
+      let _h116 = na(g, pi, recv)
+      let ch = ex(&g, fs, &s, _h116)
+      ops.push(ch)
+      ops.push(-1)
+      dirs.push(2)
+      let cu = tc.core(&g, fs, s.vt[ch])
+      var et = 0
+      if cu > 0 and g.tk[cu] == tc.TY_CHAN: et = g.ta[cu]
+      rtypes.push(et)
+  let sel = instr(&s, I_SELECT, tc.tuple_of(&g, rtypes), ops)
+  s.vpos[sel] = npos(g, s, n)
+  if blocking: s.vj[sel] = 1
+  s.vs[sel] = dirs_str(dirs)
+  emit(&s, sel)
+  let idx = emit_extract(&g, &s, sel, 0)
+  let done = new_block(&s, "select.done")
+  if label >= 0: s.lbrk[label] = done
+  var dflt = -1
+  var state = 0
+  var r = 2
+  for cl in clauses:
+    let comm = na(g, pi, cl)
+    if comm <= 0:
+      dflt = cl
+      continue
+    let body = new_block(&s, "select.body")
+    let next = new_block(&s, "select.next")
+    let _h117 = int_const(&s, state)
+    let _h118 = emit_compare(&g, fs, &s, T_EQL, idx, _h117, -1)
+    emit_if(&s, _h118, body, next)
+    set_block(&s, body)
+    push_targets(&s, done, -1, -1)
+    let ck = k(g, pi, comm)
+    if ck == ast.N_EXPRSTMT: r += 1
+    elif ck == ast.N_ASSIGN:
+      let lhs = its(g, pi, na(g, pi, comm))
+      if nf(g, pi, comm) == T_DEFINE and nm(g, pi, lhs[0]) != "_": emit_local_var(&g, &s, ident_var(g, s, lhs[0]))
+      let x = ad(&g, fs, &s, lhs[0], false)
+      let v = emit_extract(&g, &s, sel, r)
+      lv_store(&g, fs, &s, x, v)
+      if lhs.len == 2:
+        if nf(g, pi, comm) == T_DEFINE and nm(g, pi, lhs[1]) != "_": emit_local_var(&g, &s, ident_var(g, s, lhs[1]))
+        let okl = ad(&g, fs, &s, lhs[1], false)
+        let _h119 = emit_extract(&g, &s, sel, 1)
+        lv_store(&g, fs, &s, okl, _h119)
+      r += 1
+    let _h120 = nb(g, pi, cl)
+    stmt_list(&g, fs, &s, _h120)
+    pop_targets(&s)
+    emit_jump(&s, done)
+    set_block(&s, next)
+    state += 1
+  if dflt >= 0:
+    push_targets(&s, done, -1, -1)
+    let _h121 = nb(g, pi, dflt)
+    stmt_list(&g, fs, &s, _h121)
+    pop_targets(&s)
+  else:
+    let c = new_const(&s, Cst(3, 0, 0.0, "blocking select matched no case"), tc.B_STRING)
+    let _cv = emit_conv(&g, fs, &s, c, g.any_t)
+    let p = instr(&s, I_PANIC, 0, [_cv])
+    emit(&s, p)
+    let _h122 = new_block(&s, "unreachable")
+    set_block(&s, _h122)
+  emit_jump(&s, done)
+  set_block(&s, done)
+
+fn dirs_str(dirs: [Int]) -> Str:
+  var out = ""
+  for d in dirs: out += "{d}"
+  return out
+
+fn return_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int):
+  let pi = s.pi
+  let fi = s.cur_fn
+  let src = s.fns[fi].source
+  let rts = sig_results(&g, fs, s.fns[src].sig)
+  let rs = its(g, pi, na(g, pi, n))
+  var results: [Int] = []
+  if rs.len == 1 and rts.len > 1:
+    let tuple = ex_n(&g, fs, &s, rs[0], rts.len)
+    for i in 0..rts.len:
+      let _h3 = emit_extract(&g, &s, tuple, i)
+      results.push(emit_conv(&g, fs, &s, _h3, rts[i]))
+  else:
+    for i in 0..rs.len:
+      var rt = 0
+      if i < rts.len: rt = rts[i]
+      let _h123 = ex(&g, fs, &s, rs[i])
+      results.push(emit_conv(&g, fs, &s, _h123, rt))
+  let rpos = npos(g, s, n)
+  for i in 0..results.len:
+    var r = -1
+    if fi == src: r = s.fns[fi].results[i]
+    else: r = lookup(&g, &s, fi, s.fns[fi].rvars[i], false)
+    emit_store(&g, fs, &s, r, results[i], rpos)
+  if s.fns[fi].jump >= 0:
+    yield_return(&g, fs, &s, rpos)
+    return
+  let _i14 = instr(&s, I_RUNDEFERS, 0, [])
+  emit(&s, _i14)
+  var loads: [Int] = []
+  for r in cp(s.fns[fi].results): loads.push(emit_load(&g, fs, &s, r))
+  let ret = instr(&s, I_RETURN, 0, loads)
+  s.vpos[ret] = rpos
+  emit(&s, ret)
+  let _h124 = new_block(&s, "unreachable")
+  set_block(&s, _h124)
+
+fn targeted_block(s: S, fi: Int, tok: Int) -> Int:
+  var i = s.fns[fi].tbrk.len - 1
+  while i >= 0:
+    var b = -1
+    if tok == K_BREAK: b = s.fns[fi].tbrk[i]
+    elif tok == K_CONTINUE: b = s.fns[fi].tcont[i]
+    elif tok == K_FALLTHROUGH: b = s.fns[fi].tfall[i]
+    if b >= 0: return b
+    i -= 1
+  let p = s.fns[fi].parent
+  if p >= 0 and s.fns[fi].jump >= 0: return targeted_block(s, p, tok)
+  return -1
+
+fn labelled_block(s: S, fi: Int, name: Str, tok: Int) -> Int:
+  if name in s.fns[fi].lbl:
+    let li = s.fns[fi].lbl[name]
+    if li >= 0:
+      var b = -1
+      if tok == K_BREAK: b = s.lbrk[li]
+      elif tok == K_CONTINUE: b = s.lcont[li]
+      elif tok == K_GOTO: b = s.lgoto[li]
+      if b >= 0: return b
+  let p = s.fns[fi].parent
+  if p >= 0 and s.fns[fi].jump >= 0 and (tok == K_BREAK or tok == K_CONTINUE): return labelled_block(s, p, name, tok)
+  return -1
+
+fn branch_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int):
+  let pi = s.pi
+  let tok = nf(g, pi, n)
+  var block = -1
+  if na(g, pi, n) <= 0: block = targeted_block(s, s.cur_fn, tok)
+  else:
+    let name = nm(g, pi, na(g, pi, n))
+    block = labelled_block(s, s.cur_fn, name, tok)
+    if block < 0:
+      let li = lblock_of(&s, name)
+      block = s.lgoto[li]
+      if s.fns[s.cur_fn].jump >= 0: yield_label_exit(&g, fs, &s, name, npos(g, s, n))
+  if block < 0: block = new_block(&s, "unreachable")
+  if s.bfn[block] == s.cur_fn: emit_jump(&s, block)
+  else: yield_block_exit(&g, fs, &s, block, npos(g, s, n))
+  let _h125 = new_block(&s, "unreachable")
+  set_block(&s, _h125)
+
+fn for_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int, label: Int):
+  let pi = s.pi
+  let init = na(g, pi, n)
+  if init > 0 and k(g, pi, init) == ast.N_ASSIGN and nf(g, pi, init) == T_DEFINE and s.gover >= 22:
+    for_stmt_122(&g, fs, &s, n, label)
+    return
+  if init > 0: stmt(&g, fs, &s, init, -1)
+  let body = new_block(&s, "for.body")
+  let done = new_block(&s, "for.done")
+  var loop = body
+  if nb(g, pi, n) > 0: loop = new_block(&s, "for.loop")
+  var cont = loop
+  if nc(g, pi, n) > 0: cont = new_block(&s, "for.post")
+  if label >= 0:
+    s.lbrk[label] = done
+    s.lcont[label] = cont
+  emit_jump(&s, loop)
+  set_block(&s, loop)
+  if loop != body:
+    let _h126 = nb(g, pi, n)
+    cond(&g, fs, &s, _h126, body, done)
+    set_block(&s, body)
+  push_targets(&s, done, cont, -1)
+  let _h127 = nd(g, pi, n)
+  stmt(&g, fs, &s, _h127, -1)
+  pop_targets(&s)
+  emit_jump(&s, cont)
+  if nc(g, pi, n) > 0:
+    set_block(&s, cont)
+    let _h128 = nc(g, pi, n)
+    stmt(&g, fs, &s, _h128, -1)
+    emit_jump(&s, loop)
+  set_block(&s, done)
+
+fn for_stmt_122(var g: tc.Prog, fs: Fs, var s: S, n: Int, label: Int):
+  let pi = s.pi
+  let fi = s.cur_fn
+  let init = na(g, pi, n)
+  let start_blocks = s.fns[fi].blocks.len
+  let pre = cur_block(s)
+  let loop = new_block(&s, "for.loop")
+  let body = new_block(&s, "for.body")
+  let post = new_block(&s, "for.post")
+  let done = new_block(&s, "for.done")
+  let lhs = its(g, pi, na(g, pi, init))
+  var objs: [Int] = []
+  var outers: [Int] = []
+  var phis: [Int] = []
+  var loads: [Int] = []
+  var nexts: [Int] = []
+  var stores: [Int] = []
+  for id in lhs:
+    let o = ident_var(g, s, id)
+    let t = g.otype[o]
+    set_block(&s, pre)
+    let _h129 = obj_pos(g, s, o)
+    let outer = emit_local(&g, &s, t, _h129, g.oname[o] + "")
+    set_block(&s, loop)
+    let phi = instr(&s, I_PHI, s.vt[outer], [])
+    s.vs[phi] = g.oname[o] + ""
+    s.vpos[phi] = obj_pos(g, s, o)
+    emit(&s, phi)
+    set_block(&s, post)
+    let load = emit_load(&g, fs, &s, phi)
+    let _h130 = obj_pos(g, s, o)
+    let next = emit_local(&g, &s, t, _h130, g.oname[o] + "")
+    let st = emit_store(&g, fs, &s, next, load, -1)
+    s.vops[phi] = [outer, next]
+    objs.push(o)
+    outers.push(outer)
+    phis.push(phi)
+    loads.push(load)
+    nexts.push(next)
+    stores.push(st)
+  set_block(&s, pre)
+  for i in 0..objs.len: s.fns[fi].vars[objs[i]] = outers[i]
+  let _h131 = its(g, pi, nb(g, pi, init))
+  assign_stmt(&g, fs, &s, lhs, _h131, false)
+  if label >= 0:
+    s.lbrk[label] = done
+    s.lcont[label] = post
+  emit_jump(&s, loop)
+  set_block(&s, loop)
+  for i in 0..objs.len: s.fns[fi].vars[objs[i]] = phis[i]
+  if nb(g, pi, n) > 0: cond(&g, fs, &s, nb(g, pi, n), body, done)
+  else: emit_jump(&s, body)
+  set_block(&s, body)
+  push_targets(&s, done, post, -1)
+  let _h132 = nd(g, pi, n)
+  stmt(&g, fs, &s, _h132, -1)
+  pop_targets(&s)
+  emit_jump(&s, post)
+  for i in 0..objs.len: s.fns[fi].vars[objs[i]] = nexts[i]
+  set_block(&s, post)
+  if nc(g, pi, n) > 0: stmt(&g, fs, &s, nc(g, pi, n), -1)
+  emit_jump(&s, loop)
+  set_block(&s, done)
+  var replace: {Int: Int} = {}
+  var dead: {Int: Bool} = {}
+  for i in 0..objs.len:
+    if not s.vheap[nexts[i]]:
+      replace[nexts[i]] = outers[i]
+      replace[phis[i]] = outers[i]
+      dead[phis[i]] = true
+      dead[nexts[i]] = true
+      dead[loads[i]] = true
+      dead[stores[i]] = true
+  if replace.len == 0: return
+  for bi in start_blocks..s.fns[fi].blocks.len:
+    let b = s.fns[fi].blocks[bi]
+    for v in cp(s.bins[b]):
+      for j in 0..s.vops[v].len:
+        let x = s.vops[v][j]
+        if x >= 0 and x in replace: s.vops[v][j] = replace[x]
+  for b in [loop, post]:
+    var keep: [Int] = []
+    for v in cp(s.bins[b]):
+      if not (v in dead): keep.push(v)
+    s.bins[b] = keep
+  # (the removed nexts aren't locals any more)
+  var locs: [Int] = []
+  for l in cp(s.fns[fi].locals):
+    if not (l in dead): locs.push(l)
+  s.fns[fi].locals = locs
+
+fn range_stmt(var g: tc.Prog, fs: Fs, var s: S, n: Int, label: Int):
+  let pi = s.pi
+  let key = na(g, pi, n)
+  let val = nb(g, pi, n)
+  var tk = 0
+  var tv = 0
+  if key > 0 and not is_blank(g, pi, key): tk = ty(g, pi, key)
+  if val > 0 and not is_blank(g, pi, val): tv = ty(g, pi, val)
+  if tk <= 0 and key > 0 and not is_blank(g, pi, key): tk = var_type(g, s, key)
+  if tv <= 0 and val > 0 and not is_blank(g, pi, val): tv = var_type(g, s, val)
+  let has_k = key > 0 and not is_blank(g, pi, key)
+  let has_v = val > 0 and not is_blank(g, pi, val)
+  let after122 = s.gover >= 22
+  let define = nf(g, pi, n) == T_DEFINE
+  if define and not after122: range_vars(&g, &s, n, has_k, has_v)
+  let _h133 = nc(g, pi, n)
+  let x = ex(&g, fs, &s, _h133)
+  let xu = tc.core(&g, fs, s.vt[x])
+  var kv = -1
+  var vv = -1
+  var loop = -1
+  var done = -1
+  let rpos = npos(g, s, n)
+  var uk = 0
+  if xu > 0: uk = g.tk[xu]
+  if uk == tc.TY_FUNC:
+    range_func(&g, fs, &s, x, n, label)
+    return
+  var r: [Int] = []
+  if uk == tc.TY_SLICE or uk == tc.TY_ARRAY or uk == tc.TY_PTR: r = range_indexed(&g, fs, &s, x, has_v, tv, rpos)
+  elif uk == tc.TY_CHAN: r = range_chan(&g, fs, &s, x, has_k, rpos)
+  elif uk == tc.TY_MAP or xu == tc.B_STRING or xu == tc.B_USTRING: r = range_iter(&g, fs, &s, x, has_k, has_v, tk, tv, rpos)
+  else: r = range_int(&g, fs, &s, x, has_k, rpos)
+  kv = r[0]
+  vv = r[1]
+  loop = r[2]
+  done = r[3]
+  if define and after122: range_vars(&g, &s, n, has_k, has_v)
+  var kl = Lv(0, -1, -1, 0, -1)
+  var vl = Lv(0, -1, -1, 0, -1)
+  if has_k: kl = ad(&g, fs, &s, key, false)
+  if has_v: vl = ad(&g, fs, &s, val, false)
+  if has_k: lv_store(&g, fs, &s, kl, kv)
+  if has_v: lv_store(&g, fs, &s, vl, vv)
+  if label >= 0:
+    s.lbrk[label] = done
+    s.lcont[label] = loop
+  push_targets(&s, done, loop, -1)
+  let _h134 = nd(g, pi, n)
+  stmt(&g, fs, &s, _h134, -1)
+  pop_targets(&s)
+  emit_jump(&s, loop)
+  set_block(&s, done)
+
+fn var_type(g: tc.Prog, s: S, id: Int) -> Int:
+  let o = obj(g, s.pi, id)
+  if o < 0: return 0
+  return g.otype[o]
+
+fn range_vars(var g: tc.Prog, var s: S, n: Int, has_k: Bool, has_v: Bool):
+  if has_k: emit_local_var(&g, &s, ident_var(g, s, na(g, s.pi, n)))
+  if has_v: emit_local_var(&g, &s, ident_var(g, s, nb(g, s.pi, n)))
+
+fn range_indexed(var g: tc.Prog, fs: Fs, var s: S, x: Int, has_v: Bool, tv: Int, pos: Int) -> [Int]:
+  var length = -1
+  let dt = tc.deref(&g, fs, s.vt[x])
+  let du = tc.core(&g, fs, dt)
+  if du > 0 and g.tk[du] == tc.TY_ARRAY: length = int_const(&s, g.tb[du])
+  else:
+    let _h135 = [builtin_val(&s, "len", 0), x]
+    let c = instr(&s, I_CALL, tc.B_INT, _h135)
+    length = emit(&s, c)
+  let index = emit_local(&g, &s, tc.B_INT, -1, "rangeindex")
+  let _h136 = int_const(&s, -1)
+  emit_store(&g, fs, &s, index, _h136, pos)
+  let loop = new_block(&s, "rangeindex.loop")
+  emit_jump(&s, loop)
+  set_block(&s, loop)
+  let _h137 = [emit_load(&g, fs, &s, index), int_const(&s, 1)]
+  let incr = instr(&s, I_BINOP, tc.B_INT, _h137)
+  s.vi[incr] = T_ADD
+  emit(&s, incr)
+  emit_store(&g, fs, &s, index, incr, pos)
+  let body = new_block(&s, "rangeindex.body")
+  let done = new_block(&s, "rangeindex.done")
+  let _h138 = emit_compare(&g, fs, &s, T_LSS, incr, length, -1)
+  emit_if(&s, _h138, body, done)
+  set_block(&s, body)
+  let kv = emit_load(&g, fs, &s, index)
+  var v = -1
+  if has_v:
+    let xu = tc.core(&g, fs, s.vt[x])
+    if xu > 0 and g.tk[xu] == tc.TY_ARRAY:
+      let ix = instr(&s, I_INDEX, g.ta[xu], [x, kv])
+      s.vpos[ix] = s.vpos[x]
+      v = emit(&s, ix)
+    elif xu > 0 and g.tk[xu] == tc.TY_PTR:
+      let au = under(&g, fs, g.ta[xu])
+      var et = 0
+      if au > 0: et = g.ta[au]
+      let ia = instr(&s, I_INDEXADDR, tc.ptr_to(&g, et), [x, kv])
+      s.vpos[ia] = s.vpos[x]
+      let _h139 = emit(&s, ia)
+      v = emit_load(&g, fs, &s, _h139)
+    else:
+      var et = 0
+      if xu > 0: et = g.ta[xu]
+      let ia = instr(&s, I_INDEXADDR, tc.ptr_to(&g, et), [x, kv])
+      s.vpos[ia] = s.vpos[x]
+      let _h140 = emit(&s, ia)
+      v = emit_load(&g, fs, &s, _h140)
+  return [kv, v, loop, done]
+
+fn range_iter(var g: tc.Prog, fs: Fs, var s: S, x: Int, has_k: Bool, has_v: Bool, tk: Int, tv: Int, pos: Int) -> [Int]:
+  let rng = instr(&s, I_RANGE, 0, [x])
+  s.vpos[rng] = pos
+  let it = emit(&s, rng)
+  let loop = new_block(&s, "rangeiter.loop")
+  emit_jump(&s, loop)
+  set_block(&s, loop)
+  let xu = tc.core(&g, fs, s.vt[x])
+  var ak = tc.B_INT
+  var av = tc.B_INT32
+  var is_string = true
+  if xu > 0 and g.tk[xu] == tc.TY_MAP:
+    ak = g.ta[xu]
+    av = g.tb[xu]
+    is_string = false
+  if not has_k: ak = 0
+  if not has_v: av = 0
+  let okv = instr(&s, I_NEXT, tc.tuple_of(&g, [tc.B_BOOL, ak, av]), [it])
+  if is_string: s.vj[okv] = 1
+  emit(&s, okv)
+  let body = new_block(&s, "rangeiter.body")
+  let done = new_block(&s, "rangeiter.done")
+  let _h141 = emit_extract(&g, &s, okv, 0)
+  emit_if(&s, _h141, body, done)
+  set_block(&s, body)
+  var kv = -1
+  var vv = -1
+  if has_k:
+    let _h6 = emit_extract(&g, &s, okv, 1)
+    kv = emit_conv(&g, fs, &s, _h6, tk)
+  if has_v:
+    let _h7 = emit_extract(&g, &s, okv, 2)
+    vv = emit_conv(&g, fs, &s, _h7, tv)
+  return [kv, vv, loop, done]
+
+fn range_chan(var g: tc.Prog, fs: Fs, var s: S, x: Int, has_k: Bool, pos: Int) -> [Int]:
+  let loop = new_block(&s, "rangechan.loop")
+  emit_jump(&s, loop)
+  set_block(&s, loop)
+  let cu = tc.core(&g, fs, s.vt[x])
+  var et = 0
+  if cu > 0 and g.tk[cu] == tc.TY_CHAN: et = g.ta[cu]
+  let recv = instr(&s, I_UNOP, tc.tuple_of(&g, [et, tc.B_BOOL]), [x])
+  s.vi[recv] = T_ARROW
+  s.vj[recv] = 1
+  s.vpos[recv] = pos
+  let ko = emit(&s, recv)
+  let body = new_block(&s, "rangechan.body")
+  let done = new_block(&s, "rangechan.done")
+  let _h142 = emit_extract(&g, &s, ko, 1)
+  emit_if(&s, _h142, body, done)
+  set_block(&s, body)
+  var kv = -1
+  if has_k: kv = emit_extract(&g, &s, ko, 0)
+  return [kv, -1, loop, done]
+
+fn range_int(var g: tc.Prog, fs: Fs, var s: S, x0: Int, has_k: Bool, pos: Int) -> [Int]:
+  var x = x0
+  if is_untyped(under(&g, fs, s.vt[x])): x = emit_conv(&g, fs, &s, x, tc.B_INT)
+  let t = s.vt[x]
+  let iter = emit_local(&g, &s, t, -1, "rangeint.iter")
+  let body = new_block(&s, "rangeint.body")
+  let done = new_block(&s, "rangeint.done")
+  let _h143 = zero_const(&s, t)
+  let _h144 = emit_compare(&g, fs, &s, T_LSS, _h143, x, -1)
+  emit_if(&s, _h144, body, done)
+  let loop = new_block(&s, "rangeint.loop")
+  set_block(&s, loop)
+  let _h145 = int_const(&s, 1)
+  let one = emit_conv(&g, fs, &s, _h145, t)
+  let _h146 = [emit_load(&g, fs, &s, iter), one]
+  let incr = instr(&s, I_BINOP, t, _h146)
+  s.vi[incr] = T_ADD
+  emit(&s, incr)
+  emit_store(&g, fs, &s, iter, incr, pos)
+  let _h147 = emit_compare(&g, fs, &s, T_LSS, incr, x, -1)
+  emit_if(&s, _h147, body, done)
+  set_block(&s, body)
+  var kv = -1
+  if has_k: kv = emit_load(&g, fs, &s, iter)
+  return [kv, -1, loop, done]
+
+# ---- function bodies
+
+fn result_key(fi: Int, i: Int) -> Int:
+  return -1000000 - fi * 1000 - i
+
+fn add_spilled_param(var g: tc.Prog, fs: Fs, var s: S, fi: Int, o: Int):
+  let p = add_param(&g, &s, fi, g.oname[o] + "", g.otype[o], o)
+  let a = emit_local_var(&g, &s, o)
+  let st = instr(&s, I_STORE, 0, [a, p])
+  emit(&s, st)
+
+fn field_names(g: tc.Prog, pi: Int, f: Int) -> [Int]:
+  if na(g, pi, f) <= 0: return []
+  return its(g, pi, na(g, pi, f))
+
+# buildFromSyntax for a FuncDecl or FuncLit
+fn build_body(var g: tc.Prog, fs: Fs, var s: S, fi: Int):
+  let pi = s.pi
+  let node = s.fns[fi].node
+  var recv = -1
+  var ftype = -1
+  var body = -1
+  if k(g, pi, node) == ast.N_FUNCDECL:
+    recv = na(g, pi, node)
+    ftype = nc(g, pi, node)
+    body = nd(g, pi, node)
+  else:
+    ftype = na(g, pi, node)
+    body = nb(g, pi, node)
+  s.cur_fn = fi
+  if body <= 0:
+    # no body: parameters only
+    if recv > 0:
+      for f in its(g, pi, recv):
+        let ids = field_names(g, pi, f)
+        if ids.len == 0: add_param(&g, &s, fi, "arg0", s.fns[fi].recv_t, -1)
+        for id in ids: add_param(&g, &s, fi, nm(g, pi, id), var_type(g, s, id), ident_var(g, s, id))
+    var i = 0
+    let pts = sig_params(&g, fs, s.fns[fi].sig)
+    for f in its(g, pi, nb(g, pi, ftype)):
+      let ids = field_names(g, pi, f)
+      if ids.len == 0:
+        var pt = 0
+        if i < pts.len: pt = pts[i]
+        add_param(&g, &s, fi, "arg{s.fns[fi].params.len}", pt, -1)
+        i += 1
+      for id in ids:
+        let _h148 = nm(g, pi, id)
+        let _h149 = var_type(g, s, id)
+        let _h150 = ident_var(g, s, id)
+        add_param(&g, &s, fi, _h148, _h149, _h150)
+        i += 1
+    return
+  s.fns[fi].source = fi
+  let _h151 = new_block(&s, "entry")
+  set_block(&s, _h151)
+  if recv > 0:
+    for f in its(g, pi, recv):
+      let ids = field_names(g, pi, f)
+      if ids.len == 0: add_param(&g, &s, fi, "arg0", s.fns[fi].recv_t, -1)
+      for id in ids: add_spilled_param(&g, fs, &s, fi, ident_var(g, s, id))
+  let nrecv = s.fns[fi].params.len
+  let pts = sig_params(&g, fs, s.fns[fi].sig)
+  for f in its(g, pi, nb(g, pi, ftype)):
+    let ids = field_names(g, pi, f)
+    if ids.len == 0:
+      let j = s.fns[fi].params.len - nrecv
+      var pt = 0
+      if j < pts.len: pt = pts[j]
+      add_param(&g, &s, fi, "arg{s.fns[fi].params.len}", pt, -1)
+    for id in ids: add_spilled_param(&g, fs, &s, fi, ident_var(g, s, id))
+  let rts = sig_results(&g, fs, s.fns[fi].sig)
+  for f in its(g, pi, nc(g, pi, ftype)):
+    let ids = field_names(g, pi, f)
+    if ids.len == 0:
+      let i = s.fns[fi].results.len
+      var rt = 0
+      if i < rts.len: rt = rts[i]
+      let key = result_key(fi, i)
+      let a = emit_local(&g, &s, rt, -1, "")
+      s.fns[fi].vars[key] = a
+      s.fns[fi].results.push(a)
+      s.fns[fi].rvars.push(key)
+    for id in ids:
+      let o = ident_var(g, s, id)
+      let a = emit_local_var(&g, &s, o)
+      s.fns[fi].results.push(a)
+      s.fns[fi].rvars.push(o)
+  stmt(&g, fs, &s, body, -1)
+  let cb = cur_block(s)
+  if cb >= 0 and (cb == s.fns[fi].blocks[0] or cb == s.fns[fi].recover or s.bpred[cb].len > 0):
+    let _i15 = instr(&s, I_RUNDEFERS, 0, [])
+    emit(&s, _i15)
+    let _i16 = instr(&s, I_RETURN, 0, [])
+    emit(&s, _i16)
+  set_block(&s, -1)
+  finish_body(&g, fs, &s, fi)
+
+# ---- finishBody: optimizeBlocks, buildReferrers, buildDomTree, lift
+
+fn finish_body(var g: tc.Prog, fs: Fs, var s: S, fi: Int):
+  optimize_blocks(&s, fi)
+  for b in cp(s.fns[fi].blocks):
+    for v in cp(s.bins[b]):
+      for o in cp(s.vops[v]):
+        if o >= 0 and has_refs(s, o): s.refs[o].push(v)
+  build_dom_tree(&s, fi)
+  if s.lifted: lift(&g, fs, &s, fi)
+
+fn remove_pred(var s: S, b: Int, p: Int):
+  let phis = block_phis(s, b)
+  var j = 0
+  let n = s.bpred[b].len
+  for i in 0..n:
+    if s.bpred[b][i] != p:
+      s.bpred[b][j] = s.bpred[b][i]
+      for ph in phis: s.vops[ph][j] = s.vops[ph][i]
+      j += 1
+  while s.bpred[b].len > j: s.bpred[b].pop()
+  for ph in phis:
+    while s.vops[ph].len > j: s.vops[ph].pop()
+
+fn block_phis(s: S, b: Int) -> [Int]:
+  var out: [Int] = []
+  for v in cp(s.bins[b]):
+    if s.vk[v] != I_PHI: return out
+    out.push(v)
+  return out
+
+fn has_phi(s: S, b: Int) -> Bool:
+  return s.bins[b].len > 0 and s.vk[s.bins[b][0]] == I_PHI
+
+fn remove_nil_blocks(var s: S, fi: Int):
+  var out: [Int] = []
+  for b in cp(s.fns[fi].blocks):
+    if b >= 0:
+      s.bidx[b] = out.len
+      out.push(b)
+  s.fns[fi].blocks = out
+
+fn mark_reachable(var s: S, b: Int):
+  s.bidx[b] = -1
+  for c in cp(s.bsucc[b]):
+    if s.bidx[c] == 0: mark_reachable(&s, c)
+
+fn optimize_blocks(var s: S, fi: Int):
+  # deleteUnreachableBlocks
+  for b in cp(s.fns[fi].blocks): s.bidx[b] = 0
+  mark_reachable(&s, s.fns[fi].blocks[0])
+  if s.fns[fi].recover >= 0: mark_reachable(&s, s.fns[fi].recover)
+  let nb0 = s.fns[fi].blocks.len
+  for i in 0..nb0:
+    let b = s.fns[fi].blocks[i]
+    if s.bidx[b] == 0:
+      for c in cp(s.bsucc[b]):
+        if s.bidx[c] == -1: remove_pred(&s, c, b)
+      s.fns[fi].blocks[i] = -1
+  remove_nil_blocks(&s, fi)
+  var changed = true
+  while changed:
+    changed = false
+    let n = s.fns[fi].blocks.len
+    for i in 0..n:
+      let b = s.fns[fi].blocks[i]
+      if b < 0: continue
+      if fuse_blocks(&s, fi, b): changed = true
+      if jump_threading(&s, fi, b): changed = true
+  remove_nil_blocks(&s, fi)
+
+fn replace_pred(var s: S, b: Int, p: Int, q: Int):
+  for i in 0..s.bpred[b].len:
+    if s.bpred[b][i] == p: s.bpred[b][i] = q
+
+fn replace_succ(var s: S, b: Int, p: Int, q: Int):
+  for i in 0..s.bsucc[b].len:
+    if s.bsucc[b][i] == p: s.bsucc[b][i] = q
+
+fn fuse_blocks(var s: S, fi: Int, a: Int) -> Bool:
+  if s.bsucc[a].len != 1: return false
+  let b = s.bsucc[a][0]
+  if s.bpred[b].len != 1: return false
+  if has_phi(s, b): return false
+  s.bins[a].pop()
+  for v in cp(s.bins[b]):
+    s.bins[a].push(v)
+    s.vblk[v] = a
+  var ns: [Int] = []
+  for c in cp(s.bsucc[b]): ns.push(c)
+  for c in ns: replace_pred(&s, c, b, a)
+  s.bsucc[a] = ns
+  s.fns[fi].blocks[s.bidx[b]] = -1
+  return true
+
+fn jump_threading(var s: S, fi: Int, b: Int) -> Bool:
+  if s.bidx[b] == 0: return false
+  if s.bins[b].len == 0: return false
+  if s.vk[s.bins[b][0]] != I_JUMP: return false
+  let c = s.bsucc[b][0]
+  if c == b: return false
+  if has_phi(s, c): return false
+  let preds = cp(s.bpred[b])
+  for j in 0..preds.len:
+    let a = preds[j]
+    replace_succ(&s, a, b, c)
+    if s.bsucc[a].len == 2 and s.bsucc[a][0] == c and s.bsucc[a][1] == c:
+      let jmp = new_value(&s, I_JUMP, 0)
+      s.vfn[jmp] = fi
+      s.vblk[jmp] = a
+      s.bins[a][s.bins[a].len - 1] = jmp
+      s.bsucc[a].pop()
+      remove_pred(&s, c, b)
+    elif j == 0: replace_pred(&s, c, b, a)
+    else: s.bpred[c].push(a)
+  s.fns[fi].blocks[s.bidx[b]] = -1
+  return true
+
+# ---- dominator tree (Lengauer-Tarjan, as dom.go)
+
+type Lt:
+  sdom: [Int]
+  parent: [Int]
+  ancestor: [Int]
+  pre: [Int]
+
+fn lt_dfs(var s: S, var lt: Lt, v: Int, i0: Int, var preorder: [Int]) -> Int:
+  var i = i0
+  preorder[i] = v
+  lt.pre[s.bidx[v]] = i
+  i += 1
+  lt.sdom[s.bidx[v]] = v
+  lt.ancestor[s.bidx[v]] = -1
+  for w in cp(s.bsucc[v]):
+    if lt.sdom[s.bidx[w]] < 0:
+      lt.parent[s.bidx[w]] = v
+      i = lt_dfs(&s, &lt, w, i, &preorder)
+  return i
+
+fn lt_eval(s: S, lt: Lt, v0: Int) -> Int:
+  var u = v0
+  var v = v0
+  while lt.ancestor[s.bidx[v]] >= 0:
+    if lt.pre[s.bidx[lt.sdom[s.bidx[v]]]] < lt.pre[s.bidx[lt.sdom[s.bidx[u]]]]: u = v
+    v = lt.ancestor[s.bidx[v]]
+  return u
+
+fn build_dom_tree(var s: S, fi: Int):
+  let blocks = cp(s.fns[fi].blocks)
+  let n = blocks.len
+  for b in blocks:
+    s.bidom[b] = -1
+    s.bkids[b] = []
+  var lt = Lt([-1] * n, [-1] * n, [-1] * n, [0] * n)
+  var preorder = [-1] * n
+  let root = blocks[0]
+  let prenum = lt_dfs(&s, &lt, root, 0, &preorder)
+  let rec = s.fns[fi].recover
+  if rec >= 0: lt_dfs(&s, &lt, rec, prenum, &preorder)
+  var buckets = cp(preorder)
+  var i = n - 1
+  while i > 0:
+    let w = preorder[i]
+    var v = buckets[i]
+    while v != w:
+      let u = lt_eval(s, lt, v)
+      if lt.pre[s.bidx[lt.sdom[s.bidx[u]]]] < i: s.bidom[v] = u
+      else: s.bidom[v] = w
+      v = buckets[lt.pre[s.bidx[v]]]
+    lt.sdom[s.bidx[w]] = lt.parent[s.bidx[w]]
+    for v2 in cp(s.bpred[w]):
+      let u = lt_eval(s, lt, v2)
+      if lt.pre[s.bidx[lt.sdom[s.bidx[u]]]] < lt.pre[s.bidx[lt.sdom[s.bidx[w]]]]: lt.sdom[s.bidx[w]] = lt.sdom[s.bidx[u]]
+    lt.ancestor[s.bidx[w]] = lt.parent[s.bidx[w]]
+    if lt.parent[s.bidx[w]] == lt.sdom[s.bidx[w]]: s.bidom[w] = lt.parent[s.bidx[w]]
+    else:
+      let sp = lt.pre[s.bidx[lt.sdom[s.bidx[w]]]]
+      buckets[i] = buckets[sp]
+      buckets[sp] = w
+    i -= 1
+  var v = buckets[0]
+  while v != root:
+    s.bidom[v] = root
+    v = buckets[lt.pre[s.bidx[v]]]
+  for j in 1..n:
+    let w = preorder[j]
+    if w < 0: continue
+    if w == root or w == rec: s.bidom[w] = -1
+    else:
+      if s.bidom[w] != lt.sdom[s.bidx[w]]: s.bidom[w] = s.bidom[s.bidom[w]]
+      s.bkids[s.bidom[w]].push(w)
+  let pp = number_dom(&s, root, 0, 0)
+  if rec >= 0: number_dom(&s, rec, pp[0], pp[1])
+
+fn number_dom(var s: S, v: Int, pre0: Int, post0: Int) -> [Int]:
+  var pre = pre0
+  var post = post0
+  s.bpre[v] = pre
+  pre += 1
+  for c in cp(s.bkids[v]):
+    let r = number_dom(&s, c, pre, post)
+    pre = r[0]
+    post = r[1]
+  s.bpost[v] = post
+  post += 1
+  return [pre, post]
+
+# ---- lift (lift.go): allocs whose address doesn't escape become SSA values
+
+fn df_build(s: S, var df: [[Int]], u: Int):
+  for c in cp(s.bkids[u]): df_build(s, &df, c)
+  for v in cp(s.bsucc[u]):
+    if s.bidom[v] != u: df[s.bidx[u]].push(v)
+  for w in cp(s.bkids[u]):
+    for v in cp(df[s.bidx[w]]):
+      if s.bidom[v] != u: df[s.bidx[u]].push(v)
+
+fn lift(var g: tc.Prog, fs: Fs, var s: S, fi: Int):
+  let blocks = cp(s.fns[fi].blocks)
+  let n = blocks.len
+  var df: [[Int]] = []
+  for b in blocks: df.push([])
+  df_build(s, &df, blocks[0])
+  if s.fns[fi].recover >= 0: df_build(s, &df, s.fns[fi].recover)
+  var nphis: [[Int]] = []      # per block index: phis
+  var nallocs: [[Int]] = []    # per block index: their allocs
+  for b in blocks:
+    nphis.push([])
+    nallocs.push([])
+  var uses_defer = false
+  var num_allocs = 0
+  var allocs: [Int] = []
+  for b in blocks:
+    for v in cp(s.bins[b]):
+      let kd = s.vk[v]
+      if kd == I_ALLOC:
+        var index = -1
+        if lift_alloc(&g, fs, &s, fi, df, v, &nphis, &nallocs): 
+          index = num_allocs
+          num_allocs += 1
+          allocs.push(v)
+        s.vidx[v] = index
+      elif kd == I_DEFER: uses_defer = true
+  var renaming = [-1] * num_allocs
+  rename(&g, fs, &s, blocks[0], &renaming, nphis, nallocs)
+  # removeDeadPhis
+  var live: {Int: Bool} = {}
+  for bi in 0..n:
+    for ph in nphis[bi]:
+      if not (ph in live) and phi_direct_ref(s, ph): mark_live_phi(s, &live, ph)
+  for b in blocks:
+    for ph in block_phis(s, b): mark_live_phi(s, &live, ph)
+  for bi in 0..n:
+    var keep: [Int] = []
+    for ph in nphis[bi]:
+      if ph in live: keep.push(ph)
+      else:
+        for e in cp(s.vops[ph]):
+          if e >= 0 and has_refs(s, e): s.refs[e] = remove_ref(s.refs[e], ph)
+        s.vdead[ph] = true
+    nphis[bi] = keep
+  for bi in 0..n:
+    let b = blocks[bi]
+    var out: [Int] = []
+    for ph in nphis[bi]:
+      s.vblk[ph] = b
+      s.vfn[ph] = fi
+      out.push(ph)
+    for v in cp(s.bins[b]):
+      if s.vdead[v]: continue
+      if not uses_defer and s.vk[v] == I_RUNDEFERS: continue
+      out.push(v)
+    s.bins[b] = out
+
+fn remove_ref(refs: [Int], x: Int) -> [Int]:
+  var out: [Int] = []
+  for r in refs:
+    if r != x: out.push(r)
+  return out
+
+fn phi_direct_ref(s: S, ph: Int) -> Bool:
+  for r in cp(s.refs[ph]):
+    if s.vk[r] != I_PHI: return true
+  return false
+
+fn mark_live_phi(s: S, var live: {Int: Bool}, ph: Int):
+  live[ph] = true
+  for e in cp(s.vops[ph]):
+    if e >= 0 and s.vk[e] == I_PHI and not (e in live): mark_live_phi(s, &live, e)
+
+fn lift_alloc(var g: tc.Prog, fs: Fs, var s: S, fi: Int, df: [[Int]], alloc: Int, var nphis: [[Int]], var nallocs: [[Int]]) -> Bool:
+  if s.fns[fi].recover >= 0:
+    for r in cp(s.fns[fi].results):
+      if r == alloc: return false
+  let nblocks = s.fns[fi].blocks.len
+  var defblocks = [false] * nblocks
+  for r in cp(s.refs[alloc]):
+    let kd = s.vk[r]
+    if kd == I_STORE:
+      if s.vops[r][1] == alloc: return false
+      defblocks[s.bidx[s.vblk[r]]] = true
+    elif kd == I_UNOP:
+      if s.vi[r] != T_MUL: return false
+    else: return false
+  defblocks[s.bidx[s.vblk[alloc]]] = true
+  var has_already = [false] * nblocks
+  var work = cpb(defblocks)
+  var w = cpb(defblocks)
+  var t = elem_of_ptr(&g, fs, s.vt[alloc])
+  while true:
+    var i = -1
+    for j in 0..nblocks:
+      if w[j]:
+        i = j
+        break
+    if i < 0: break
+    w[i] = false
+    for v in df[i]:
+      let vi = s.bidx[v]
+      if not has_already[vi]:
+        has_already[vi] = true
+        let ph = new_value(&s, I_PHI, t)
+        s.vfn[ph] = fi
+        s.vs[ph] = s.vs[alloc] + ""
+        s.vpos[ph] = s.vpos[alloc]
+        s.vblk[ph] = v
+        for p in cp(s.bpred[v]): s.vops[ph].push(-1)
+        nphis[vi].push(ph)
+        nallocs[vi].push(alloc)
+        if not work[vi]:
+          work[vi] = true
+          w[vi] = true
+  return true
+
+fn replace_all(var s: S, x: Int, y: Int):
+  let yrefs = has_refs(s, y)
+  for r in cp(s.refs[x]):
+    for j in 0..s.vops[r].len:
+      if s.vops[r][j] == x: s.vops[r][j] = y
+    if yrefs: s.refs[y].push(r)
+  s.refs[x] = []
+
+fn renamed(var g: tc.Prog, fs: Fs, var s: S, var renaming: [Int], alloc: Int) -> Int:
+  var v = renaming[s.vidx[alloc]]
+  if v < 0:
+    let _h152 = elem_of_ptr(&g, fs, s.vt[alloc])
+    v = zero_const(&s, _h152)
+    renaming[s.vidx[alloc]] = v
+  return v
+
+fn rename(var g: tc.Prog, fs: Fs, var s: S, u: Int, var renaming: [Int], nphis: [[Int]], nallocs: [[Int]]):
+  let ui = s.bidx[u]
+  for j in 0..nphis[ui].len: renaming[s.vidx[nallocs[ui][j]]] = nphis[ui][j]
+  for v in cp(s.bins[u]):
+    let kd = s.vk[v]
+    if kd == I_ALLOC:
+      if s.vidx[v] >= 0:
+        renaming[s.vidx[v]] = -1
+        s.vdead[v] = true
+    elif kd == I_STORE:
+      let a = s.vops[v][0]
+      if a >= 0 and s.vk[a] == I_ALLOC and s.vidx[a] >= 0:
+        let val = s.vops[v][1]
+        renaming[s.vidx[a]] = val
+        if has_refs(s, val): s.refs[val] = remove_ref(s.refs[val], v)
+        s.vdead[v] = true
+    elif kd == I_UNOP and s.vi[v] == T_MUL:
+      let a = s.vops[v][0]
+      if a >= 0 and s.vk[a] == I_ALLOC and s.vidx[a] >= 0:
+        let nv = renamed(&g, fs, &s, &renaming, a)
+        replace_all(&s, v, nv)
+        s.vdead[v] = true
+  for v in cp(s.bsucc[u]):
+    let vi = s.bidx[v]
+    if nphis[vi].len == 0: continue
+    var i = 0
+    for p in 0..s.bpred[v].len:
+      if s.bpred[v][p] == u:
+        i = p
+        break
+    for j in 0..nphis[vi].len:
+      let ph = nphis[vi][j]
+      let nv = renamed(&g, fs, &s, &renaming, nallocs[vi][j])
+      s.vops[ph][i] = nv
+      if has_refs(s, nv): s.refs[nv].push(ph)
+  let kids = cp(s.bkids[u])
+  for ci in 0..kids.len:
+    if ci < kids.len - 1:
+      var r = cp(renaming)
+      rename(&g, fs, &s, kids[ci], &r, nphis, nallocs)
+    else: rename(&g, fs, &s, kids[ci], &renaming, nphis, nallocs)
+
+# ---- range over a function: the body is a synthetic yield function
+
+fn jump_key(var s: S) -> Int:
+  s.uniq += 1
+  return -3000000 - s.uniq
+
+fn new_exit(var s: S, to: Int, pos: Int, label: Str, block: Int) -> Int:
+  s.uniq += 1
+  let e = s.ex_id.len
+  s.ex_id.push(s.uniq)
+  s.ex_to.push(to)
+  s.ex_pos.push(pos)
+  s.ex_label.push(label)
+  s.ex_block.push(block)
+  s.fns[s.cur_fn].exits.push(e)
+  return e
+
+fn store_var(var g: tc.Prog, fs: Fs, var s: S, key: Int, v: Int, pos: Int):
+  let _h153 = lookup(&g, &s, s.cur_fn, key, true)
+  emit_store(&g, fs, &s, _h153, v, pos)
+
+fn yield_return(var g: tc.Prog, fs: Fs, var s: S, pos: Int):
+  let e = new_exit(&s, s.fns[s.cur_fn].source, pos, "", -1)
+  let _h154 = int_const(&s, s.ex_id[e])
+  store_var(&g, fs, &s, s.fns[s.cur_fn].jump, _h154, pos)
+  let _h155 = [new_const(&s, Cst(4, 0, 0.0, ""), tc.B_BOOL)]
+  let r = instr(&s, I_RETURN, 0, _h155)
+  s.vpos[r] = pos
+  emit(&s, r)
+  let _h156 = new_block(&s, "unreachable")
+  set_block(&s, _h156)
+
+fn yield_label_exit(var g: tc.Prog, fs: Fs, var s: S, name: Str, pos: Int):
+  new_exit(&s, -1, pos, name, -1)
+
+fn yield_block_exit(var g: tc.Prog, fs: Fs, var s: S, block: Int, pos: Int):
+  let e = new_exit(&s, s.bfn[block], pos, "", block)
+  let _h157 = int_const(&s, s.ex_id[e])
+  store_var(&g, fs, &s, s.fns[s.cur_fn].jump, _h157, pos)
+  let _h158 = [new_const(&s, Cst(4, 0, 0.0, ""), tc.B_BOOL)]
+  let r = instr(&s, I_RETURN, 0, _h158)
+  s.vpos[r] = pos
+  emit(&s, r)
+
+fn range_func(var g: tc.Prog, fs: Fs, var s: S, x: Int, rng: Int, label: Int):
+  let pi = s.pi
+  let fi = s.cur_fn
+  let loop = new_block(&s, "rangefunc.loop")
+  let done = new_block(&s, "rangefunc.done")
+  push_targets(&s, done, -1, -1)
+  if label >= 0: s.lbrk[label] = done
+  emit_jump(&s, loop)
+  set_block(&s, loop)
+  let anon_idx = s.fns[fi].anons.len
+  let jump = jump_key(&s)
+  let ja = emit_local(&g, &s, tc.B_INT, -1, "jump$" + "{anon_idx + 1}")
+  s.fns[fi].vars[jump] = ja
+  let xsig = tc.core(&g, fs, s.vt[x])
+  let xps = sig_params(&g, fs, xsig)
+  var ysig = 0
+  if xps.len > 0: ysig = tc.core(&g, fs, xps[0])
+  let y = new_fn(&s, s.fns[fi].name + "$" + "{anon_idx + 1}", rng, fi, -1, ysig, s.fns[fi].pkg)
+  s.fns[y].synth = "range-over-func yield"
+  s.fns[y].jump = jump
+  s.fns[y].tparams = s.fns[fi].tparams
+  s.vpos[s.fns[y].val] = npos(g, s, rng)
+  for r in cp(s.fns[fi].rvars): s.fns[y].rvars.push(r)
+  if label >= 0:
+    var lnames: [Str] = []
+    for nm2, li2 in s.fns[fi].lbl:
+      if li2 == label: lnames.push(nm2 + "")
+    for nm2 in lnames: s.fns[y].lbl[nm2] = -2
+  s.fns[fi].anons.push(y)
+  let unresolved = s.fns[fi].exits.len
+  build_yield(&g, fs, &s, y)
+  s.cur_fn = fi
+  var ops = [s.fns[y].val]
+  for o in cp(s.fns[y].fvouter): ops.push(o)
+  let mc = instr(&s, I_MAKECLOSURE, ysig, ops)
+  emit(&s, mc)
+  let c = instr(&s, I_CALL, results_type(&g, fs, xsig), [x, mc])
+  emit(&s, c)
+  var exits: [Int] = []
+  for i in unresolved..s.fns[fi].exits.len: exits.push(s.fns[fi].exits[i])
+  yield_resume(&g, fs, &s, jump, exits, done)
+  emit_jump(&s, done)
+  set_block(&s, done)
+  pop_targets(&s)
+
+fn yield_resume(var g: tc.Prog, fs: Fs, var s: S, jump: Int, exits: [Int], done: Int):
+  let fi = s.cur_fn
+  let _h159 = lookup(&g, &s, fi, jump, false)
+  let v = emit_load(&g, fs, &s, _h159)
+  let isbusy = new_block(&s, "rangefunc.resume.busy")
+  let ifready = new_block(&s, "rangefunc.resume.ready.check")
+  let _h160 = int_const(&s, -1)
+  let _h161 = emit_compare(&g, fs, &s, T_EQL, v, _h160, -1)
+  emit_if(&s, _h161, isbusy, ifready)
+  set_block(&s, isbusy)
+  let c = new_const(&s, Cst(3, 0, 0.0, "iterator call did not preserve panic"), tc.B_STRING)
+  let _cv = emit_conv(&g, fs, &s, c, g.any_t)
+  let _i17 = instr(&s, I_PANIC, 0, [_cv])
+  emit(&s, _i17)
+  set_block(&s, ifready)
+  let isready = new_block(&s, "rangefunc.resume.ready")
+  let ifexit = new_block(&s, "rangefunc.resume.exits")
+  let _h162 = int_const(&s, 0)
+  let _h163 = emit_compare(&g, fs, &s, T_EQL, v, _h162, -1)
+  emit_if(&s, _h163, isready, ifexit)
+  set_block(&s, isready)
+  let _h164 = int_const(&s, -2)
+  store_var(&g, fs, &s, jump, _h164, -1)
+  emit_jump(&s, done)
+  set_block(&s, ifexit)
+  for e in exits:
+    let id = int_const(&s, s.ex_id[e])
+    let cv = emit_compare(&g, fs, &s, T_EQL, v, id, s.ex_pos[e])
+    let matchb = new_block(&s, "rangefunc.resume.match")
+    let cndb = new_block(&s, "rangefunc.resume.cnd")
+    emit_if(&s, cv, matchb, cndb)
+    set_block(&s, matchb)
+    if s.ex_label[e] != "":
+      let lname = s.ex_label[e] + ""
+      let li = lblock_of(&s, lname)
+      emit_jump(&s, s.lgoto[li])
+    elif s.ex_to[e] != fi:
+      store_var(&g, fs, &s, s.fns[fi].jump, id, -1)
+      let _h165 = [new_const(&s, Cst(4, 0, 0.0, ""), tc.B_BOOL)]
+      let r = instr(&s, I_RETURN, 0, _h165)
+      s.vpos[r] = s.ex_pos[e]
+      emit(&s, r)
+    elif s.ex_block[e] < 0:
+      let _i18 = instr(&s, I_RUNDEFERS, 0, [])
+      emit(&s, _i18)
+      var loads: [Int] = []
+      for r in cp(s.fns[fi].results): loads.push(emit_load(&g, fs, &s, r))
+      let r = instr(&s, I_RETURN, 0, loads)
+      s.vpos[r] = s.ex_pos[e]
+      emit(&s, r)
+    else: emit_jump(&s, s.ex_block[e])
+    set_block(&s, cndb)
+
+fn build_yield(var g: tc.Prog, fs: Fs, var s: S, y: Int):
+  let pi = s.pi
+  let rng = s.fns[y].node
+  s.cur_fn = y
+  s.fns[y].source = s.fns[s.fns[y].parent].source
+  let _h166 = new_block(&s, "entry")
+  set_block(&s, _h166)
+  let pts = sig_params(&g, fs, s.fns[y].sig)
+  for i in 0..pts.len: add_param(&g, &s, y, "arg{i}", pts[i], -1)
+  let ycont = new_block(&s, "yield-continue")
+  var lnames: [Str] = []
+  for nm2 in s.fns[y].lbl: lnames.push(nm2 + "")
+  for nm2 in lnames:
+    let li = s.lgoto.len
+    s.lgoto.push(-1)
+    s.lbrk.push(-1)
+    s.lcont.push(ycont)
+    s.lres.push(true)
+    s.fns[y].lbl[nm2] = li
+  push_targets(&s, -1, ycont, -1)
+  let saved = cur_block(s)
+  set_block(&s, ycont)
+  let rbrace = g.pk[pi].t.end[nd(g, pi, rng)] - 1
+  let _h167 = int_const(&s, 0)
+  store_var(&g, fs, &s, s.fns[y].jump, _h167, rbrace)
+  let _i19 = instr(&s, I_RETURN, 0, [s.vtrue])
+  emit(&s, _i19)
+  set_block(&s, saved)
+  let yloop = new_block(&s, "yield-loop")
+  let invalid = new_block(&s, "yield-invalid")
+  let _h168 = lookup(&g, &s, y, s.fns[y].jump, true)
+  let jv = emit_load(&g, fs, &s, _h168)
+  let _h169 = int_const(&s, 0)
+  let _h170 = emit_compare(&g, fs, &s, T_EQL, jv, _h169, -1)
+  emit_if(&s, _h170, yloop, invalid)
+  set_block(&s, invalid)
+  let c = new_const(&s, Cst(3, 0, 0.0, "yield function called after range loop exit"), tc.B_STRING)
+  let _cv = emit_conv(&g, fs, &s, c, g.any_t)
+  let _i20 = instr(&s, I_PANIC, 0, [_cv])
+  emit(&s, _i20)
+  set_block(&s, yloop)
+  let _h171 = int_const(&s, -1)
+  store_var(&g, fs, &s, s.fns[y].jump, _h171, rbrace)
+  let key = na(g, pi, rng)
+  let val = nb(g, pi, rng)
+  let has_k = key > 0 and not is_blank(g, pi, key)
+  let has_v = val > 0 and not is_blank(g, pi, val)
+  if nf(g, pi, rng) == T_DEFINE: range_vars(&g, &s, rng, has_k, has_v)
+  var kv = -1
+  var vv = -1
+  if s.fns[y].params.len > 0: kv = s.fns[y].params[0]
+  if s.fns[y].params.len > 1: vv = s.fns[y].params[1]
+  var kl = Lv(0, -1, -1, 0, -1)
+  var vl = Lv(0, -1, -1, 0, -1)
+  if has_k: kl = ad(&g, fs, &s, key, false)
+  if has_v: vl = ad(&g, fs, &s, val, false)
+  if has_k: lv_store(&g, fs, &s, kl, kv)
+  if has_v: lv_store(&g, fs, &s, vl, vv)
+  let _h172 = nd(g, pi, rng)
+  stmt(&g, fs, &s, _h172, -1)
+  let cb = cur_block(s)
+  if cb >= 0 and (cb == s.fns[y].blocks[0] or cb == s.fns[y].recover or s.bpred[cb].len > 0): emit_jump(&s, ycont)
+  pop_targets(&s)
+  for e in cp(s.fns[y].exits):
+    if s.ex_label[e] != "":
+      let li = s.fns[y].lbl.get(s.ex_label[e], -1)
+      if li >= 0 and s.lres[li]: continue
+      if li >= 0 and s.lgoto[li] >= 0:
+        set_block(&s, s.lgoto[li])
+        let id = int_const(&s, s.ex_id[e])
+        store_var(&g, fs, &s, s.fns[y].jump, id, s.ex_pos[e])
+        let _h173 = [new_const(&s, Cst(4, 0, 0.0, ""), tc.B_BOOL)]
+        let r = instr(&s, I_RETURN, 0, _h173)
+        s.vpos[r] = s.ex_pos[e]
+        emit(&s, r)
+    if s.ex_to[e] != y: s.fns[s.fns[y].parent].exits.push(e)
+  set_block(&s, -1)
+  finish_body(&g, fs, &s, y)
+
+# ---- the package
+
+# Build the package's SSA (buildssa): every function declared in it, their anonymous functions,
+# the package initializer, and the wrappers they refer to.
+# (with_init false: the package initializer is left empty; bodyclose alone never reads it)
+fn build_pkg(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, srcs: [Str], with_init: Bool, lite: Bool) -> S:
+  return build_pkg_facts(&g, fs, pi, gover, noret, srcs, with_init, lite, true)
+
+# facts false: as gosec builds it (ctrlflow run without facts: only this package's functions can
+# be found never to return; another package's are taken to return, os.Exit too)
+fn build_pkg_facts(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, srcs: [Str], with_init: Bool, lite: Bool, facts: Bool) -> S:
+  return build_pkg_x(&g, fs, pi, gover, noret, srcs, with_init, lite, facts, true)
+
+# ssa.NaiveForm, as wastedassign builds it: locals stay allocs, loads and stores (no lifting), and no
+# noReturn facts (its program has none)
+fn build_pkg_naive(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, srcs: [Str]) -> S:
+  return build_pkg_x(&g, fs, pi, gover, false, srcs, false, true, true, false)
+
+fn build_pkg_x(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, srcs: [Str], with_init: Bool, lite: Bool, facts: Bool, lifted: Bool) -> S:
+  var s = new_s(pi, gover, srcs)
+  s.lifted = lifted
+  s.lite = lite
+  s.noret_on = noret
+  note_calls(&g, &s)
+  if not facts: s.noret[-2] = 1
+  let roots = cp(g.pk[pi].roots)
+  for fi in 0..roots.len:
+    for d in its(g, pi, nc(g, pi, roots[fi])):
+      if k(g, pi, d) == ast.N_GENDECL and nf(g, pi, d) == K_VAR:
+        for sp in its(g, pi, na(g, pi, d)):
+          for id in its(g, pi, na(g, pi, sp)):
+            let o = obj(g, pi, id)
+            if o >= 0: s.pkglevel[o] = true
+  for o in g.locals:
+    if g.opkg[o] == pi:
+      let d = g.odecl[o]
+      if d > 0 and g.pk[pi].t.k[d] == ast.N_CASE: s.casevar[d] = o
+  # members
+  let initf = new_fn(&s, "init", -1, -1, -1, 0, true)
+  s.fns[initf].synth = "package initializer"
+  s.init_fn = initf
+  var decls: [Int] = []
+  var ninit = 0
+  for fi in 0..roots.len:
+    for d in its(g, pi, nc(g, pi, roots[fi])):
+      if k(g, pi, d) != ast.N_FUNCDECL: continue
+      let id = nb(g, pi, d)
+      let o = obj(g, pi, id)
+      if o < 0: continue
+      var name = nm(g, pi, id)
+      if name == "init" and na(g, pi, d) < 0:
+        ninit += 1
+        name = "init#{ninit}"
+      if name == "_": continue
+      s.file = fi
+      let f = new_fn(&s, name, d, -1, o, tc.obj_type(&g, fs, o), true)
+      s.fns[f].file = fi
+      s.vpos[s.fns[f].val] = npos(g, s, id)
+      if na(g, pi, d) >= 0: s.fns[f].recv_t = method_recv_type(&g, fs, o)
+      if o in g.otp: s.fns[f].tparams = true
+      s.fbyobj[o] = f
+      decls.push(f)
+  if with_init: build_init(&g, fs, &s, initf)
+  for f in decls:
+    s.file = s.fns[f].file
+    build_body(&g, fs, &s, f)
+  number_all(&s)
+  return s
+
+# The functions declared with the name _ (go/ssa v0.50 builds them, and buildssa's SrcFuncs has
+# them; build_pkg leaves them out): built after the others, so what the other linters read is
+# unchanged; blanks maps each declaration's object to its function.
+fn build_blanks(var g: tc.Prog, fs: Fs, var s: S):
+  if s.blanks_done: return
+  s.blanks_done = true
+  let pi = s.pi
+  let roots = cp(g.pk[pi].roots)
+  var decls: [Int] = []
+  for fi in 0..roots.len:
+    for d in its(g, pi, nc(g, pi, roots[fi])):
+      if k(g, pi, d) != ast.N_FUNCDECL: continue
+      let id = nb(g, pi, d)
+      let o = obj(g, pi, id)
+      if o < 0 or nm(g, pi, id) != "_": continue
+      s.file = fi
+      let f = new_fn(&s, "_", d, -1, o, tc.obj_type(&g, fs, o), true)
+      s.fns[f].file = fi
+      s.vpos[s.fns[f].val] = npos(g, s, id)
+      if na(g, pi, d) >= 0: s.fns[f].recv_t = method_recv_type(&g, fs, o)
+      if o in g.otp: s.fns[f].tparams = true
+      s.blanks[o] = f
+      decls.push(f)
+  if decls.len == 0: return
+  for f in decls:
+    s.file = s.fns[f].file
+    build_body(&g, fs, &s, f)
+  number_all(&s)
+
+fn build_init(var g: tc.Prog, fs: Fs, var s: S, fi: Int):
+  let pi = s.pi
+  s.cur_fn = fi
+  s.fns[fi].source = fi
+  let _h174 = new_block(&s, "entry")
+  set_block(&s, _h174)
+  let guard = new_value(&s, V_GLOBAL, tc.ptr_to(&g, tc.B_BOOL))
+  s.vfn[guard] = -1
+  s.vs[guard] = "init$guard"
+  s.vi[guard] = -1
+  let doinit = new_block(&s, "init.start")
+  let done = new_block(&s, "init.done")
+  let _h175 = emit_load(&g, fs, &s, guard)
+  emit_if(&s, _h175, done, doinit)
+  set_block(&s, doinit)
+  emit_store(&g, fs, &s, guard, s.vtrue, -1)
+  var seen: {Str: Bool} = {}
+  let roots = cp(g.pk[pi].roots)
+  for fi2 in 0..roots.len:
+    for imp in its(g, pi, nb(g, pi, roots[fi2])):
+      let path = tc.unquote(nm(g, pi, nb(g, pi, imp)))
+      if path == "C" or path in seen: continue
+      seen[path] = true
+      let f = new_fn(&s, "init", -1, -1, -1, 0, false)
+      s.fns[f].ext = true
+      s.vs[s.fns[f].val] = path
+      s.cur_fn = fi
+      let c = instr(&s, I_CALL, g.empty_tuple, [s.fns[f].val])
+      emit(&s, c)
+  for fi2 in 0..roots.len:
+    s.file = fi2
+    for d in its(g, pi, nc(g, pi, roots[fi2])):
+      if k(g, pi, d) != ast.N_GENDECL or nf(g, pi, d) != K_VAR: continue
+      for sp in its(g, pi, na(g, pi, d)):
+        let ids = its(g, pi, na(g, pi, sp))
+        let vals = its(g, pi, nc(g, pi, sp))
+        if vals.len == 0: continue
+        if vals.len == ids.len:
+          for i in 0..ids.len:
+            if s.lite and const_table(&g, fs, pi, vals[i], ty(g, pi, vals[i]), 0): continue
+            var l = Lv(0, -1, -1, 0, -1)
+            if nm(g, pi, ids[i]) != "_": l = Lv(1, global(&g, fs, &s, obj(g, pi, ids[i])), -1, 0, npos(g, s, ids[i]))
+            var sb: [Lv] = []
+            var sv: [Int] = []
+            assign(&g, fs, &s, l, vals[i], true, &sb, &sv, false)
+        else:
+          let tuple = ex_n(&g, fs, &s, vals[0], ids.len)
+          for i in 0..ids.len:
+            if nm(g, pi, ids[i]) == "_": continue
+            let _h176 = obj(g, pi, ids[i])
+            let _h177 = global(&g, fs, &s, _h176)
+            let _h178 = emit_extract(&g, &s, tuple, i)
+            let _h179 = npos(g, s, ids[i])
+            emit_store(&g, fs, &s, _h177, _h178, _h179)
+  for f in 0..s.fns.len:
+    if s.fns[f].name.startswith("init#") and s.fns[f].parent < 0 and s.fns[f].node > 0:
+      let c = instr(&s, I_CALL, g.empty_tuple, [s.fns[f].val])
+      emit(&s, c)
+  emit_jump(&s, done)
+  set_block(&s, done)
+  let _i21 = instr(&s, I_RETURN, 0, [])
+  emit(&s, _i21)
+  set_block(&s, -1)
+  finish_body(&g, fs, &s, fi)
+
+# a composite literal of constants none of which becomes an interface value (a table: its stores into
+# the global are all the initializer would hold, and unparam reads none of them)
+fn const_table(var g: tc.Prog, fs: Fs, pi: Int, n: Int, t: Int, depth: Int) -> Bool:
+  if depth > 50 or n <= 0: return false
+  let kd = g.pk[pi].t.k[n]
+  if depth > 0 and (t <= 0 or is_iface(&g, fs, t) or tkind(&g, fs, t) == tc.TY_TPARAM): return false
+  if kd != ast.N_COMPOSITE:
+    if depth == 0: return false
+    return tc.is_const(&g, fs, pi, n)
+  var lt = ty(g, pi, n)
+  if lt <= 0: lt = t
+  let dt = tc.deref(&g, fs, lt)
+  let u = tc.core(&g, fs, dt)
+  if u <= 0: return false
+  let uk = g.tk[u]
+  var fields: [Int] = []
+  if uk == tc.TY_STRUCT: fields = tc.tlist(g, u)
+  elif uk != tc.TY_ARRAY and uk != tc.TY_SLICE and uk != tc.TY_MAP: return false
+  var i = 0
+  for e in its(g, pi, nb(g, pi, n)):
+    var v = e
+    if k(g, pi, e) == ast.N_KEYVALUE:
+      v = nb(g, pi, e)
+      if uk == tc.TY_MAP:
+        if not const_table(&g, fs, pi, na(g, pi, e), g.ta[u], depth + 1): return false
+      elif uk != tc.TY_STRUCT and not tc.is_const(&g, fs, pi, na(g, pi, e)): return false
+    var et = 0
+    if uk == tc.TY_STRUCT:
+      if k(g, pi, e) == ast.N_KEYVALUE:
+        let fo = obj(g, pi, na(g, pi, e))
+        if fo < 0: return false
+        et = tc.obj_type(&g, fs, fo)
+      elif i < fields.len: et = tc.obj_type(&g, fs, fields[i])
+      else: return false
+    elif uk == tc.TY_MAP: et = g.tb[u]
+    else: et = g.ta[u]
+    if not const_table(&g, fs, pi, v, et, depth + 1): return false
+    i += 1
+  return true
+
+fn number_all(var s: S):
+  while s.vnum.len < s.vk.len: s.vnum.push(-1)
+  for fi in 0..s.fns.len:
+    var n = 0
+    for b in cp(s.fns[fi].blocks):
+      for v in cp(s.bins[b]):
+        if is_value_kind(s.vk[v]):
+          s.vnum[v] = n
+          n += 1
+
+# ---- printing (as ssa's print.go, roughly: for debugging and unparam's harmless-call check)
+
+# a complex constant's part: an integer as one, else %.6g
+fn num_str(x: Float) -> Str:
+  if x > -1.0e15 and x < 1.0e15 and x == float(int(x)): return "{int(x)}"
+  return fmt_g6(x)
+
+# constant.Value's String (unparam's constValueString: "nil" for a zero value)
+fn cst_str(s: S, c: Cst) -> Str:
+  if c.k == 0: return "nil"
+  if c.k == 5:
+    let im = float(c.s) else 0.0
+    return "(" + num_str(c.f) + " + " + num_str(im) + "i)"
+  if c.k == 1:
+    if c.big: return c.s + ""
+    return "{c.i}"
+  if c.k == 2: return fmt_g6(c.f)
+  if c.k == 3:
+    let q = go_quote(c.s)
+    if q.char_count() <= 72: return q
+    var out = ""
+    var n = 0
+    for ch in q.chars():
+      if n >= 69: break
+      out += ch
+      n += 1
+    return out + "..."
+  if c.k == 4:
+    if c.i != 0: return "true"
+    return "false"
+  return c.s + ""
+
+# Const.RelString's value part: strings cut at 20 bytes, zero values spelled out
+fn cst_rel(var g: tc.Prog, fs: Fs, s: S, c: Cst, t: Int) -> Str:
+  if c.k == 0: return zero_str(&g, fs, t, s.pi)
+  if c.k == 3:
+    var x = c.s + ""
+    if x.len > 20: x = x[0..17] + "..."
+    return go_quote(x)
+  return cst_str(s, c)
+
+# typesinternal.ZeroString
+fn zero_str(var g: tc.Prog, fs: Fs, t: Int, from: Int) -> Str:
+  if t <= 0: return "invalid"
+  let kd = g.tk[t]
+  if kd == tc.TY_BASIC:
+    if t == tc.B_BOOL or t == tc.B_UBOOL: return "false"
+    if t == tc.B_STRING or t == tc.B_USTRING: return "\"\""
+    if t == tc.B_UNSAFEPTR or t == tc.B_UNIL: return "nil"
+    return "0"
+  if kd == tc.TY_NAMED:
+    let u = tc.under(&g, fs, t)
+    if u > 0 and (g.tk[u] == tc.TY_STRUCT or g.tk[u] == tc.TY_ARRAY): return rel_type(&g, fs, t, from) + "{{}}"
+    return zero_str(&g, fs, u, from)
+  if kd == tc.TY_STRUCT or kd == tc.TY_ARRAY: return rel_type(&g, fs, t, from) + "{{}}"
+  if kd == tc.TY_TPARAM: return "*new(" + rel_type(&g, fs, t, from) + ")"
+  if kd == tc.TY_TUPLE:
+    var out = "("
+    let ts = tc.tlist(g, t)
+    for i in 0..ts.len:
+      if i > 0: out += ", "
+      out += zero_str(&g, fs, ts[i], from)
+    return out + ")"
+  return "nil"
+
+# strconv.Quote
+fn go_quote(x: Str) -> Str:
+  var out = "\""
+  let bs = bytes(x)
+  var i = 0
+  while i < bs.len:
+    let b = int(bs[i])
+    if b < 128:
+      if b == 34: out += "\\\""
+      elif b == 92: out += "\\\\"
+      elif b == 7: out += "\\a"
+      elif b == 8: out += "\\b"
+      elif b == 12: out += "\\f"
+      elif b == 10: out += "\\n"
+      elif b == 13: out += "\\r"
+      elif b == 9: out += "\\t"
+      elif b == 11: out += "\\v"
+      elif b < 32 or b == 127: out += "\\x" + hex2(b)
+      else: out += chr(b)
+      i += 1
+      continue
+    # a UTF-8 sequence: kept when valid and printable (approximated: valid)
+    var n = 0
+    if b >= 0xC2 and b <= 0xDF: n = 2
+    elif b >= 0xE0 and b <= 0xEF: n = 3
+    elif b >= 0xF0 and b <= 0xF4: n = 4
+    var ok = n > 0 and i + n <= bs.len
+    if ok:
+      for j in 1..n:
+        if int(bs[i + j]) < 0x80 or int(bs[i + j]) > 0xBF: ok = false
+    if ok:
+      var cp = b & (0xFF >> (n + 1))
+      for j in 1..n: cp = (cp << 6) | (int(bs[i + j]) & 0x3F)
+      if (n == 3 and cp < 0x800) or (n == 4 and (cp < 0x10000 or cp > 0x10FFFF)) or (cp >= 0xD800 and cp <= 0xDFFF): ok = false
+      elif cp == 0xFEFF or (cp >= 0x80 and cp < 0xA0) or cp == 0xAD:
+        out += "\\u" + hex4(cp)
+        i += n
+        continue
+    if ok:
+      out += x[i..i + n]
+      i += n
+    else:
+      out += "\\x" + hex2(b)
+      i += 1
+  return out + "\""
+
+fn hex2(b: Int) -> Str:
+  let d = "0123456789abcdef"
+  return d[(b >> 4) & 15..((b >> 4) & 15) + 1] + d[b & 15..(b & 15) + 1]
+
+fn hex4(x: Int) -> Str:
+  return hex2((x >> 8) & 255) + hex2(x & 255)
+
+# %.6g, as constant.Value's String gives a float
+fn fmt_g6(x0: Float) -> Str:
+  if x0 == 0.0: return "0"
+  var neg = x0 < 0.0
+  var x = x0
+  if neg: x = 0.0 - x
+  var e = 0
+  var m = x
+  while m >= 10.0:
+    m = m / 10.0
+    e += 1
+  while m < 1.0:
+    m = m * 10.0
+    e -= 1
+  # six significant digits
+  var digits = int(m * 100000.0 + 0.5)
+  if digits >= 1000000:
+    digits = digits / 10
+    e += 1
+  var ds = "{digits}"
+  var sign = ""
+  if neg: sign = "-"
+  if e < -4 or e >= 6:
+    var frac = ds[1..ds.len]
+    while frac.len > 0 and frac[frac.len - 1] == '0': frac = frac[0..frac.len - 1]
+    var es = "{e}"
+    var esign = "+"
+    if e < 0:
+      esign = "-"
+      es = "{0 - e}"
+    if es.len < 2: es = "0" + es
+    if frac.len > 0: return sign + ds[0..1] + "." + frac + "e" + esign + es
+    return sign + ds[0..1] + "e" + esign + es
+  var s2 = ""
+  if e >= 0:
+    s2 = ds[0..e + 1] + "." + ds[e + 1..ds.len]
+  else:
+    var z = ""
+    for i in 0..(0 - e - 1): z += "0"
+    s2 = "0." + z + ds
+  while s2.endswith("0"): s2 = s2[0..s2.len - 1]
+  if s2.endswith("."): s2 = s2[0..s2.len - 1]
+  return sign + s2
+
+# Function.RelString(from): from is the package index or -1 (nil)
+fn fn_rel(var g: tc.Prog, fs: Fs, s: S, fi: Int, from: Int) -> Str:
+  let f = s.fns[fi]
+  if f.parent >= 0:
+    let p = fn_rel(&g, fs, s, f.parent, from)
+    for i in 0..s.fns[f.parent].anons.len:
+      if s.fns[f.parent].anons[i] == fi: return p + "$" + "{i + 1}"
+    return f.name
+  if f.recv_t > 0 and f.target < 0 and not f.name.endswith("$bound") and not f.name.endswith("$thunk"):
+    return "(" + rel_type(&g, fs, f.recv_t, from) + ")." + f.name
+  if f.recv_t > 0 and f.target >= 0:
+    return "(" + rel_type(&g, fs, f.recv_t, from) + ")." + f.name
+  if f.obj >= 0 and (f.name.endswith("$bound") or f.name.endswith("$thunk")) and is_method_obj(g, f.obj):
+    let _h180 = method_recv_type(&g, fs, f.obj)
+    return "(" + rel_type(&g, fs, _h180, from) + ")." + f.name
+  if f.obj >= 0:
+    let opi = g.opkg[f.obj]
+    if opi >= 0 and opi != from and f.target < 0: return g.pk[opi].path + "." + f.name
+    return f.name
+  if f.pkg and s.pi != from: return g.pk[s.pi].path + "." + f.name
+  if s.vs[f.val] != "" and f.ext: return s.vs[f.val] + "." + f.name
+  return f.name
+
+fn rel_type(var g: tc.Prog, fs: Fs, t: Int, from: Int) -> Str:
+  if from < 0: return tc.type_str(&g, fs, t, "")
+  let path = g.pk[from].path + ""
+  return tc.type_str(&g, fs, t, path)
+
+fn val_name(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
+  if v < 0: return "nil"
+  let kd = s.vk[v]
+  if kd == V_CONST: return cst_rel(&g, fs, s, const_of(s, v), s.vt[v]) + ":" + rel_type(&g, fs, s.vt[v], s.pi)
+  if kd == V_PARAM or kd == V_FREEVAR or kd == V_BUILTIN: return s.vs[v]
+  if kd == V_GLOBAL:
+    if s.vi[v] >= 0 and g.opkg[s.vi[v]] != s.pi and g.opkg[s.vi[v]] >= 0: return g.pk[g.opkg[s.vi[v]]].path + "." + s.vs[v]
+    return s.vs[v]
+  if kd == V_FUNC: return fn_rel(&g, fs, s, s.vi[v], s.pi)
+  if v < s.vnum.len and s.vnum[v] >= 0: return "t{s.vnum[v]}"
+  return "t?"
+
+# Value.String(): a register's instruction text, else the value's description
+fn val_string(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
+  if v < 0: return "nil"
+  let kd = s.vk[v]
+  if kd == V_FUNC: return fn_rel(&g, fs, s, s.vi[v], -1)
+  if kd == V_BUILTIN: return "builtin " + s.vs[v]
+  if kd == V_PARAM: return "parameter " + s.vs[v] + " : " + rel_type(&g, fs, s.vt[v], s.pi)
+  if kd == V_FREEVAR: return "freevar " + s.vs[v] + " : " + rel_type(&g, fs, s.vt[v], s.pi)
+  if kd == V_GLOBAL:
+    if s.vi[v] >= 0 and g.opkg[s.vi[v]] >= 0: return g.pk[g.opkg[s.vi[v]]].path + "." + s.vs[v]
+    return g.pk[s.pi].path + "." + s.vs[v]
+  if kd == V_CONST: return val_name(&g, fs, s, v)
+  return instr_str(&g, fs, s, v)
+
+fn ops_str(var g: tc.Prog, fs: Fs, s: S, xs: [Int]) -> Str:
+  var out = ""
+  for i in 0..xs.len:
+    if i > 0: out += ", "
+    out += val_name(&g, fs, s, xs[i])
+  return out
+
+fn op_tok(op: Int) -> Str:
+  if op == T_ADD: return "+"
+  if op == T_SUB: return "-"
+  if op == T_MUL: return "*"
+  if op == T_QUO: return "/"
+  if op == T_REM: return "%"
+  if op == T_AND: return "&"
+  if op == T_OR: return "|"
+  if op == T_XOR: return "^"
+  if op == T_SHL: return "<<"
+  if op == T_SHR: return ">>"
+  if op == T_ANDNOT: return "&^"
+  if op == T_EQL: return "=="
+  if op == T_NEQ: return "!="
+  if op == T_LSS: return "<"
+  if op == T_GTR: return ">"
+  if op == T_LEQ: return "<="
+  if op == T_GEQ: return ">="
+  if op == T_NOT: return "!"
+  if op == T_ARROW: return "<-"
+  return "?"
+
+fn call_str(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
+  let ops = s.vops[v]
+  var args: [Int] = []
+  for i in 1..ops.len: args.push(ops[i])
+  if s.vi[v] >= 0:
+    return "invoke " + val_name(&g, fs, s, ops[0]) + "." + g.oname[s.vi[v]] + "(" + ops_str(&g, fs, s, args) + ")"
+  return val_name(&g, fs, s, ops[0]) + "(" + ops_str(&g, fs, s, args) + ")"
+
+fn instr_str(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Str:
+  let kd = s.vk[v]
+  let ops = s.vops[v]
+  let t = s.vt[v]
+  if kd == I_ALLOC:
+    var w = "local"
+    if s.vheap[v]: w = "new"
+    let _h181 = elem_of_ptr(&g, fs, t)
+    return w + " " + rel_type(&g, fs, _h181, s.pi) + " (" + s.vs[v] + ")"
+  if kd == I_PHI:
+    var out = "phi ["
+    let b = s.vblk[v]
+    for i in 0..ops.len:
+      if i > 0: out += ", "
+      var p = 0
+      if b >= 0 and i < s.bpred[b].len: p = s.bidx[s.bpred[b][i]]
+      out += "{p}: " + val_name(&g, fs, s, ops[i])
+    return out + "] #" + s.vs[v]
+  if kd == I_CALL: return call_str(&g, fs, s, v)
+  if kd == I_GO: return "go " + call_str(&g, fs, s, v)
+  if kd == I_DEFER: return "defer " + call_str(&g, fs, s, v)
+  if kd == I_BINOP:
+    return val_name(&g, fs, s, ops[0]) + " " + op_tok(s.vi[v]) + " " + val_name(&g, fs, s, ops[1])
+  if kd == I_UNOP:
+    var ok = ""
+    if s.vj[v] == 1: ok = ",ok"
+    return op_tok(s.vi[v]) + val_name(&g, fs, s, ops[0]) + ok
+  if kd == I_CHANGETYPE:
+    return "changetype " + rel_type(&g, fs, t, s.pi) + " <- " + rel_type(&g, fs, s.vt[ops[0]], s.pi) + " (" + val_name(&g, fs, s, ops[0]) + ")"
+  if kd == I_CONVERT:
+    return "convert " + rel_type(&g, fs, t, s.pi) + " <- " + rel_type(&g, fs, s.vt[ops[0]], s.pi) + " (" + val_name(&g, fs, s, ops[0]) + ")"
+  if kd == I_MULTICONVERT:
+    return "multiconvert " + rel_type(&g, fs, t, s.pi) + " <- " + rel_type(&g, fs, s.vt[ops[0]], s.pi) + " (" + val_name(&g, fs, s, ops[0]) + ")"
+  if kd == I_CHANGEIFACE:
+    return "change interface " + rel_type(&g, fs, t, s.pi) + " <- " + rel_type(&g, fs, s.vt[ops[0]], s.pi) + " (" + val_name(&g, fs, s, ops[0]) + ")"
+  if kd == I_SLICE2PTR:
+    return "slice to array pointer " + rel_type(&g, fs, t, s.pi) + " <- " + rel_type(&g, fs, s.vt[ops[0]], s.pi) + " (" + val_name(&g, fs, s, ops[0]) + ")"
+  if kd == I_MAKEIFACE:
+    return "make " + rel_type(&g, fs, t, s.pi) + " <- " + rel_type(&g, fs, s.vt[ops[0]], s.pi) + " (" + val_name(&g, fs, s, ops[0]) + ")"
+  if kd == I_MAKECLOSURE:
+    var bs: [Int] = []
+    for i in 1..ops.len: bs.push(ops[i])
+    return "make closure " + val_name(&g, fs, s, ops[0]) + " [" + ops_str(&g, fs, s, bs) + "]"
+  if kd == I_MAKEMAP:
+    var r = ""
+    if ops[0] >= 0: r = " " + val_name(&g, fs, s, ops[0])
+    return "make " + rel_type(&g, fs, t, s.pi) + r
+  if kd == I_MAKECHAN:
+    return "make " + rel_type(&g, fs, t, s.pi) + " " + val_name(&g, fs, s, ops[0])
+  if kd == I_MAKESLICE:
+    return "make " + rel_type(&g, fs, t, s.pi) + " " + val_name(&g, fs, s, ops[0]) + " " + val_name(&g, fs, s, ops[1])
+  if kd == I_SLICE:
+    var out = "slice " + val_name(&g, fs, s, ops[0]) + "["
+    if ops[1] >= 0: out += val_name(&g, fs, s, ops[1])
+    out += ":"
+    if ops[2] >= 0: out += val_name(&g, fs, s, ops[2])
+    if ops[3] >= 0: out += ":" + val_name(&g, fs, s, ops[3])
+    return out + "]"
+  if kd == I_FIELDADDR: return "&" + val_name(&g, fs, s, ops[0]) + ".? [#{s.vi[v]}]"
+  if kd == I_FIELD: return val_name(&g, fs, s, ops[0]) + ".? [#{s.vi[v]}]"
+  if kd == I_INDEXADDR:
+    return "&" + val_name(&g, fs, s, ops[0]) + "[" + val_name(&g, fs, s, ops[1]) + "]"
+  if kd == I_INDEX or kd == I_LOOKUP:
+    var ok = ""
+    if s.vj[v] == 1: ok = ",ok"
+    return val_name(&g, fs, s, ops[0]) + "[" + val_name(&g, fs, s, ops[1]) + "]" + ok
+  if kd == I_SELECT:
+    var out = "select "
+    if s.vj[v] == 1: out += "blocking ["
+    else: out += "nonblocking ["
+    var i = 0
+    while i + 1 < ops.len:
+      if i > 0: out += ", "
+      if ops[i + 1] >= 0:
+        out += val_name(&g, fs, s, ops[i]) + "<-" + val_name(&g, fs, s, ops[i + 1])
+      else: out += "<-" + val_name(&g, fs, s, ops[i])
+      i += 2
+    return out + "]"
+  if kd == I_RANGE: return "range " + val_name(&g, fs, s, ops[0])
+  if kd == I_NEXT: return "next " + val_name(&g, fs, s, ops[0])
+  if kd == I_TYPEASSERT:
+    var ok = ""
+    if s.vj[v] == 1: ok = ",ok"
+    return "typeassert" + ok + " " + val_name(&g, fs, s, ops[0]) + ".(" + rel_type(&g, fs, s.vi[v], s.pi) + ")"
+  if kd == I_EXTRACT: return "extract " + val_name(&g, fs, s, ops[0]) + " #{s.vi[v]}"
+  if kd == I_JUMP:
+    var to = 0
+    if s.vblk[v] >= 0 and s.bsucc[s.vblk[v]].len > 0: to = s.bidx[s.bsucc[s.vblk[v]][0]]
+    return "jump {to}"
+  if kd == I_IF:
+    var a = 0
+    var b2 = 0
+    if s.vblk[v] >= 0 and s.bsucc[s.vblk[v]].len > 1:
+      a = s.bidx[s.bsucc[s.vblk[v]][0]]
+      b2 = s.bidx[s.bsucc[s.vblk[v]][1]]
+    return "if " + val_name(&g, fs, s, ops[0]) + " goto {a} else {b2}"
+  if kd == I_RETURN: return ("return " + ops_str(&g, fs, s, ops)).strip()
+  if kd == I_RUNDEFERS: return "rundefers"
+  if kd == I_PANIC: return "panic " + val_name(&g, fs, s, ops[0])
+  if kd == I_SEND:
+    return "send " + val_name(&g, fs, s, ops[0]) + " <- " + val_name(&g, fs, s, ops[1])
+  if kd == I_STORE:
+    return "*" + val_name(&g, fs, s, ops[0]) + " = " + val_name(&g, fs, s, ops[1])
+  if kd == I_MAPUPDATE:
+    return val_name(&g, fs, s, ops[0]) + "[" + val_name(&g, fs, s, ops[1]) + "] = " + val_name(&g, fs, s, ops[2])
+  return "?"
+
+fn dump_fn(var g: tc.Prog, fs: Fs, s: S, fi: Int) -> Str:
+  let f = s.fns[fi]
+  var out = "# Name: " + fn_rel(&g, fs, s, fi, -1) + "\n"
+  if f.synth != "": out += "# Synthetic: " + f.synth + "\n"
+  out += "func " + f.name + "\n"
+  for b in f.blocks:
+    var idom = ""
+    if s.bidom[b] >= 0: idom = " idom:{s.bidx[s.bidom[b]]}"
+    out += "{s.bidx[b]}: " + s.bcom[b] + " P:{s.bpred[b].len} S:{s.bsucc[b].len}" + idom + "\n"
+    for v in s.bins[b]:
+      if is_value_kind(s.vk[v]): out += "\t" + val_name(&g, fs, s, v) + " = " + instr_str(&g, fs, s, v) + "\n"
+      else: out += "\t" + instr_str(&g, fs, s, v) + "\n"
+  return out
+
+fn dump(var g: tc.Prog, fs: Fs, s: S) -> Str:
+  var out = ""
+  for fi in 0..s.fns.len:
+    if s.fns[fi].blocks.len == 0: continue
+    out += dump_fn(&g, fs, s, fi) + "\n"
+  return out
+
+
+fn cp(xs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(x)
+  return out
+
+fn cpb(xs: [Bool]) -> [Bool]:
+  var out: [Bool] = []
+  for x in xs: out.push(x)
+  return out

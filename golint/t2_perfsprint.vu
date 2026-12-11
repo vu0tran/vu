@@ -1,0 +1,278 @@
+# perfsprint (catenacyber/perfsprint v0.10.1, as golangci-lint 2.14.0 runs it, fiximports off):
+# fmt.Sprintf/Sprint/Errorf calls with one value that strconv, errors.New, hex.EncodeToString, the
+# string itself or a concatenation do faster, and string concatenation in loops (concat-loop).
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+import sc_g1
+import printers
+from scan import T_ADD, T_ASSIGN, T_ADD_ASSIGN, T_DEFINE, T_STRING
+
+type PS:
+  pi: Int
+  srcs: [Str]
+  int_on: Bool
+  int_conv: Bool
+  err_on: Bool
+  err_error: Bool
+  errorf: Bool
+  str_on: Bool
+  sprintf1: Bool
+  strconcat: Bool
+  bool_on: Bool
+  hex_on: Bool
+  loop_on: Bool
+  loop_other: Bool
+
+type Ed:
+  pos: Int
+  end: Int
+  text: Str
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let L = "perfsprint"
+  var srcs: [Str] = []
+  for s in p.srcs: srcs.push(s + "")
+  var x = PS(pi, srcs, t2.sbool(c, L, "integer-format", true), t2.sbool(c, L, "int-conversion", true), t2.sbool(c, L, "error-format", true), t2.sbool(c, L, "err-error", false), t2.sbool(c, L, "errorf", true), t2.sbool(c, L, "string-format", true), t2.sbool(c, L, "sprintf1", true), t2.sbool(c, L, "strconcat", true), t2.sbool(c, L, "bool-format", true), t2.sbool(c, L, "hex-format", true), t2.sbool(c, L, "concat-loop", true), t2.sbool(c, L, "loop-other-ops", false))
+  if not x.int_on: x.int_conv = false
+  if not x.err_on:
+    x.err_error = false
+    x.errorf = false
+  if not x.str_on:
+    x.sprintf1 = false
+    x.strconcat = false
+  if x.loop_on:
+    for n in w.nodes:
+      let k = g.pk[pi].t.k[n]
+      if k == ast.N_RANGE or k == ast.N_FOR: concat_loop(&g, fs, x, p, n, &out)
+  for n in w.nodes:
+    if g.pk[pi].t.k[n] == ast.N_CALL: call(&g, fs, x, n, &out)
+
+fn K(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn NM(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn P(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.pos[n]
+
+fn E(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.end[n]
+
+fn fix_json(msg: Str, eds: [Ed]) -> Str:
+  var es: [Str] = []
+  for e in eds: es.push("{{\"Pos\":{e.pos},\"End\":{e.end},\"NewText\":\"" + b64encode(e.text) + "\"}}")
+  return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(msg) + ",\"TextEdits\":[" + ",".join(es) + "]}}]"
+
+fn report(g: tc.Prog, x: PS, n: Int, msg: Str, fmsg: Str, eds: [Ed], var out: [pkg.Issue]):
+  out.push(pkg.Issue(g.pk[x.pi].t.file[n], P(g, x.pi, n), "perfsprint", msg, out.len, -1, "", false, fix_json(fmsg, eds)))
+
+fn node_str(g: tc.Prog, x: PS, n: Int) -> Str:
+  return t2.node_str(x.srcs[g.pk[x.pi].t.file[n]], g, x.pi, n)
+
+# the fmt function a selector names ("" if none)
+fn fmt_fn(g: tc.Prog, pi: Int, se: Int) -> Str:
+  let o = t2.obj_of(g, pi, g.pk[pi].t.b[se])
+  var o2 = o
+  if o2 < 0: o2 = g.pk[pi].sobj.get(se, -1)
+  if o2 < 0 or g.ok[o2] != tc.O_FUNC or g.opkg[o2] < 0: return ""
+  if t2.pkg_path(g, g.opkg[o2]) != "fmt" or vet.is_method(g, o2): return ""
+  return g.oname[o2] + ""
+
+fn is_concatable(v: Str) -> Bool:
+  let pre = (v.startswith("%s") and not ("%[1]s" in v)) or (v.startswith("%[1]s") and not ("%s" in v))
+  let suf = (v.endswith("%s") and not ("%[1]s" in v)) or (v.endswith("%[1]s") and not ("%s" in v))
+  if v.count("%[1]s") > 1: return false
+  return (pre or suf) and not (pre and suf)
+
+fn call(var g: tc.Prog, fs: Fs, x: PS, ce: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  let se = g.pk[pi].t.a[ce]
+  if K(g, pi, se) != ast.N_SELECTOR: return
+  let f = fmt_fn(g, pi, se)
+  if f == "": return
+  let xs = t2.items(g, pi, g.pk[pi].t.b[ce])
+  var fname = ""
+  var verb = ""
+  var value = -1
+  if f == "Errorf" and xs.len == 1 and x.errorf:
+    fname = "fmt.Errorf"
+    verb = "%s"
+    value = xs[0]
+  elif f == "Sprint" and xs.len == 1:
+    fname = "fmt.Sprint"
+    verb = "%v"
+    value = xs[0]
+  elif f == "Sprintf" and xs.len == 1 and x.sprintf1:
+    fname = "fmt.Sprintf"
+    verb = "%s"
+    value = xs[0]
+  elif f == "Sprintf" and xs.len == 2:
+    let vl = xs[0]
+    if K(g, pi, vl) != ast.N_BASICLIT: return
+    let lit = NM(g, pi, vl)
+    if g.pk[pi].t.f[vl] != T_STRING: return
+    verb = tc.unquote(lit)
+    if verb.startswith("%[1]"): verb = "%" + verb[4..verb.len]
+    fname = "fmt.Sprintf"
+    value = xs[1]
+  else: return
+  if not (verb in ["%d", "%v", "%x", "%t", "%s"]):
+    if not (fname == "fmt.Sprintf" and is_concatable(verb) and x.strconcat): return
+  let vt = t2.rtype(&g, fs, pi, value)
+  if vt <= 0: return
+  let vk = g.tk[vt]
+  let ce_pos = P(g, pi, ce)
+  let ce_end = E(g, pi, ce)
+  let vp = P(g, pi, value)
+  let ve = E(g, pi, value)
+  let sv = verb == "%v" or verb == "%s"
+  let dv = verb == "%v" or verb == "%d"
+  let dvx = dv or verb == "%x"
+  if vt == tc.B_STRING and sv:
+    if fname == "fmt.Errorf" and x.err_on:
+      report(g, x, ce, "error-format: " + fname + " can be replaced with errors.New", "Use errors.New", [Ed(ce_pos, vp, "errors.New(")], &out)
+    elif fname != "fmt.Errorf" and x.str_on:
+      report(g, x, ce, "string-format: " + fname + " can be replaced with just using the string", "Just use string value", [Ed(ce_pos, ce_end, node_str(g, x, value))], &out)
+  elif sv and x.err_error and implements_error(&g, fs, vt):
+    let em = node_str(g, x, value) + ".Error()"
+    report(g, x, ce, "error-format: " + fname + " can be replaced with " + em, "Use " + em, [Ed(ce_pos, ce_end, em)], &out)
+  elif vt == tc.B_BOOL and (verb == "%v" or verb == "%t") and x.bool_on:
+    report(g, x, ce, "bool-format: " + fname + " can be replaced with faster strconv.FormatBool", "Use strconv.FormatBool", [Ed(ce_pos, vp, "strconv.FormatBool(")], &out)
+  elif vk == tc.TY_ARRAY and g.ta[vt] == tc.B_UINT8 and verb == "%x" and x.hex_on:
+    if K(g, pi, value) != ast.N_IDENT: return
+    report(g, x, ce, "hex-format: " + fname + " can be replaced with faster hex.EncodeToString", "Use hex.EncodeToString", [Ed(ce_pos, vp, "hex.EncodeToString("), Ed(ve, ve, "[:]")], &out)
+  elif vk == tc.TY_SLICE and g.ta[vt] == tc.B_UINT8 and verb == "%x" and x.hex_on:
+    report(g, x, ce, "hex-format: " + fname + " can be replaced with faster hex.EncodeToString", "Use hex.EncodeToString", [Ed(ce_pos, vp, "hex.EncodeToString(")], &out)
+  elif (vt == tc.B_INT8 or vt == tc.B_INT16 or vt == tc.B_INT32) and dv and x.int_conv:
+    report(g, x, ce, "integer-format: " + fname + " can be replaced with faster strconv.Itoa", "Use strconv.Itoa", [Ed(ce_pos, vp, "strconv.Itoa(int("), Ed(ve, ve, ")")], &out)
+  elif vt == tc.B_INT and dv and x.int_on:
+    report(g, x, ce, "integer-format: " + fname + " can be replaced with faster strconv.Itoa", "Use strconv.Itoa", [Ed(ce_pos, vp, "strconv.Itoa(")], &out)
+  elif vt == tc.B_INT64 and dv and x.int_on:
+    report(g, x, ce, "integer-format: " + fname + " can be replaced with faster strconv.FormatInt", "Use strconv.FormatInt", [Ed(ce_pos, vp, "strconv.FormatInt("), Ed(ve, ve, ", 10")], &out)
+  elif (vt == tc.B_UINT8 or vt == tc.B_UINT16 or vt == tc.B_UINT32 or vt == tc.B_UINT) and dvx and x.int_conv:
+    let base = "), 16" if verb == "%x" else "), 10"
+    report(g, x, ce, "integer-format: " + fname + " can be replaced with faster strconv.FormatUint", "Use strconv.FormatUint", [Ed(ce_pos, vp, "strconv.FormatUint(uint64("), Ed(ve, ve, base)], &out)
+  elif vt == tc.B_UINT64 and dvx and x.int_on:
+    let base = ", 16" if verb == "%x" else ", 10"
+    report(g, x, ce, "integer-format: " + fname + " can be replaced with faster strconv.FormatUint", "Use strconv.FormatUint", [Ed(ce_pos, vp, "strconv.FormatUint("), Ed(ve, ve, base)], &out)
+  elif vt == tc.B_STRING and fname == "fmt.Sprintf" and is_concatable(verb) and x.str_on:
+    let vs = node_str(g, x, value)
+    var fix = ""
+    if verb.endswith("%s"): fix = sc_g1.go_quote(verb[0..verb.len - 2]).replace("%%", "%") + "+" + vs
+    elif verb.endswith("%[1]s"): fix = sc_g1.go_quote(verb[0..verb.len - 5]).replace("%%", "%") + "+" + vs
+    elif verb.startswith("%s"): fix = vs + "+" + sc_g1.go_quote(verb[2..verb.len]).replace("%%", "%")
+    else: fix = vs + "+" + sc_g1.go_quote(verb[5..verb.len]).replace("%%", "%")
+    report(g, x, ce, "string-format: " + fname + " can be replaced with string concatenation", "Use string concatenation", [Ed(ce_pos, ce_end, fix)], &out)
+
+# types.Implements(t, error's interface)
+fn implements_error(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t == tc.B_UNIL: return false
+  if t == g.error_t: return true
+  let r = tc.method_in_set(&g, fs, t, "Error")
+  if r.len == 0 or g.ok[r[0]] != tc.O_FUNC: return false
+  let ft = r[1]
+  if ft <= 0 or g.tk[ft] != tc.TY_FUNC: return false
+  let ps = tc.tlist(g, g.ta[ft])
+  let rs = tc.tlist(g, g.tb[ft])
+  return ps.len == 0 and rs.len == 1 and rs[0] == tc.B_STRING and not (tc.tlist(g, ft).len > 0)
+
+# ---- concat-loop
+
+fn string_add(g: tc.Prog, pi: Int, st: Int, name: Str) -> Int:
+  let rs = t2.items(g, pi, g.pk[pi].t.b[st])
+  if rs.len != 1: return -1
+  let add = rs[0]
+  if K(g, pi, add) != ast.N_BINARY or g.pk[pi].t.f[add] != T_ADD: return -1
+  let l = g.pk[pi].t.a[add]
+  if K(g, pi, l) != ast.N_IDENT or NM(g, pi, l) != name: return -1
+  return g.pk[pi].t.b[add]
+
+fn concat_loop(var g: tc.Prog, fs: Fs, x: PS, p: pkg.Pkg, loop: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  let body = g.pk[pi].t.d[loop]
+  if body <= 0: return
+  var bl = t2.items(g, pi, g.pk[pi].t.a[body])
+  var decl: {Str: Bool} = {}
+  var keys: [Str] = []
+  var adds: {Str: [Int]} = {}
+  var bs = 0
+  while bs < bl.len:
+    let st = bl[bs]
+    bs += 1
+    let k = K(g, pi, st)
+    if k == ast.N_IF:
+      let b = g.pk[pi].t.c[st]
+      if b > 0:
+        for s in t2.items(g, pi, g.pk[pi].t.a[b]): bl.push(s)
+      let el = g.pk[pi].t.d[st]
+      if el > 0 and K(g, pi, el) == ast.N_BLOCK:
+        for s in t2.items(g, pi, g.pk[pi].t.a[el]): bl.push(s)
+    elif k == ast.N_DECLSTMT:
+      let gd = g.pk[pi].t.a[st]
+      let specs = t2.items(g, pi, g.pk[pi].t.a[gd])
+      if specs.len != 1 or K(g, pi, specs[0]) != ast.N_VALUESPEC: continue
+      for nm in t2.items(g, pi, g.pk[pi].t.a[specs[0]]): decl[NM(g, pi, nm)] = true
+    elif k == ast.N_ASSIGN:
+      let tok = g.pk[pi].t.f[st]
+      let ls = t2.items(g, pi, g.pk[pi].t.a[st])
+      for i in 0..ls.len:
+        let id = ls[i]
+        if K(g, pi, id) != ast.N_IDENT: break
+        let name = NM(g, pi, id)
+        if tok == T_DEFINE: decl[name] = true
+        elif tok == T_ASSIGN or tok == T_ADD_ASSIGN:
+          if i > 0: continue
+          if decl.get(name, false): continue
+          let t = t2.ty(&g, fs, pi, id)
+          if t != tc.B_STRING: continue
+          if tok == T_ASSIGN and string_add(g, pi, st, name) < 0: continue
+          if not (name in adds):
+            adds[name] = []
+            keys.push(name)
+          adds[name].push(st)
+  if keys.len == 0: return
+  keys = sorted(keys)
+  # anything else done with these strings in the loop
+  var todo = ""
+  var stack = [loop]
+  while stack.len > 0 and todo == "":
+    let n = stack.pop()
+    let k = K(g, pi, n)
+    if k == ast.N_ASSIGN:
+      let tok = g.pk[pi].t.f[n]
+      let ls = t2.items(g, pi, g.pk[pi].t.a[n])
+      if (tok == T_ASSIGN or tok == T_ADD_ASSIGN) and ls.len == 1 and K(g, pi, ls[0]) == ast.N_IDENT and NM(g, pi, ls[0]) in adds:
+        if tok == T_ASSIGN and string_add(g, pi, n, NM(g, pi, ls[0])) < 0: todo = NM(g, pi, ls[0])
+        continue
+    elif k == ast.N_IDENT:
+      if NM(g, pi, n) in adds:
+        todo = NM(g, pi, n)
+        continue
+    var ks: [Int] = []
+    vet.push_kids(g.pk[pi].t, n, &ks)
+    for kid in ks: stack.push(kid)
+  var prefix = ""
+  var suffix = ""
+  if todo != "":
+    if not x.loop_other: return
+    prefix = "// FIXME check usages of string identifier " + todo + " (and mayber others) in loop\n"
+  let ln = t2.line(p, g, pi, loop, P(g, pi, loop))
+  for k in keys:
+    prefix += "var " + k + "Sb{ln} strings.Builder\n"
+    suffix += "\n" + k + " += " + k + "Sb{ln}.String()"
+  var eds = [Ed(P(g, pi, loop), P(g, pi, loop), prefix)]
+  for k in keys:
+    for st in adds[k]:
+      var added = t2.items(g, pi, g.pk[pi].t.b[st])[0]
+      if g.pk[pi].t.f[st] == T_ASSIGN: added = string_add(g, pi, st, k)
+      eds.push(Ed(P(g, pi, st), P(g, pi, added), k + "Sb{ln}.WriteString("))
+      eds.push(Ed(E(g, pi, added), E(g, pi, added), ")"))
+  eds.push(Ed(E(g, pi, loop), E(g, pi, loop), suffix))
+  report(g, x, adds[keys[0]][0], "concat-loop: string concatenation in a loop", "Use a strings.Builder", eds, &out)

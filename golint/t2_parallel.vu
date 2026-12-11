@@ -1,0 +1,262 @@
+# paralleltest (kunwardeep/paralleltest v1.0.15, as golangci-lint 2.14.0 runs it): tests in _test.go
+# files (TestX(t *testing.T), read from the syntax) that don't call t.Parallel(), subtests run in a
+# range loop without it, the loop variable used in them (before Go 1.22), and with check-cleanup,
+# defer in a parallel test. Names are matched by text, as upstream does.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import T_ASSIGN, T_DEFINE
+
+type PA:
+  pi: Int
+  ignore_missing: Bool
+  ignore_sub: Bool
+  ignore_loop: Bool
+  cleanup: Bool
+
+type FA:
+  has_par: Bool
+  cant_par: Bool
+  range_exists: Bool
+  range_par: Bool
+  range_cant: Bool
+  has_defer: Bool
+  loop_var: Str
+  has_loop_var: Bool
+  nruns: Int
+  run_nodes: [Int]
+  range_node: Int
+  defers: [Int]
+
+type RA:
+  has_par: Bool
+  cant_par: Bool
+  nruns: Int
+  run_nodes: [Int]
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: vet.Walk, var out: [pkg.Issue]):
+  let x = PA(pi, t2.sbool(c, "paralleltest", "ignore-missing", false), t2.sbool(c, "paralleltest", "ignore-missing-subtests", false), gover >= 22, t2.sbool(c, "paralleltest", "check-cleanup", false))
+  for n in w.nodes:
+    if g.pk[pi].t.k[n] != ast.N_FUNCDECL: continue
+    if not p.test[g.pk[pi].t.file[n]]: continue
+    analyze(&g, fs, x, n, &out)
+
+fn K(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn NM(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn walk(g: tc.Prog, pi: Int, n: Int) -> [Int]:
+  if n <= 0: return []
+  var out: [Int] = []
+  for m in vet.preorder(g.pk[pi].t, [n]):
+    if g.pk[pi].t.k[m] != ast.N_LIST: out.push(m)
+  return out
+
+# isTestFunction / isFunctionReceivingTestContext: one parameter field `NAME *testing.T` (by text);
+# the name, or "" when it isn't
+fn t_param(g: tc.Prog, pi: Int, fd: Int) -> Str:
+  let ft = g.pk[pi].t.c[fd]
+  let ps = t2.items(g, pi, g.pk[pi].t.b[ft])
+  if ps.len != 1: return ""
+  let f = ps[0]
+  let st = g.pk[pi].t.b[f]
+  if K(g, pi, st) != ast.N_STAR: return ""
+  let se = g.pk[pi].t.a[st]
+  if K(g, pi, se) != ast.N_SELECTOR or NM(g, pi, g.pk[pi].t.b[se]) != "T": return ""
+  let id = g.pk[pi].t.a[se]
+  if K(g, pi, id) != ast.N_IDENT: return ""
+  let names = t2.items(g, pi, g.pk[pi].t.a[f])
+  if names.len == 0: return ""
+  if NM(g, pi, id) != "testing": return ""
+  return NM(g, pi, names[0])
+
+# exprCallHasMethod: n is RECV.METHOD(...) with RECV an identifier
+fn calls(g: tc.Prog, pi: Int, n: Int, recv: Str, m: Str) -> Bool:
+  if K(g, pi, n) != ast.N_CALL: return false
+  let f = g.pk[pi].t.a[n]
+  if K(g, pi, f) != ast.N_SELECTOR: return false
+  let r = g.pk[pi].t.a[f]
+  if K(g, pi, r) != ast.N_IDENT: return false
+  return NM(g, pi, r) == recv and NM(g, pi, g.pk[pi].t.b[f]) == m
+
+fn callback_param(g: tc.Prog, pi: Int, n: Int) -> Str:
+  if K(g, pi, n) != ast.N_CALL: return ""
+  let xs = t2.items(g, pi, g.pk[pi].t.b[n])
+  if xs.len < 2: return ""
+  let fl = xs[1]
+  if K(g, pi, fl) != ast.N_FUNCLIT: return ""
+  let ps = t2.items(g, pi, g.pk[pi].t.b[g.pk[pi].t.a[fl]])
+  if ps.len < 1: return ""
+  let names = t2.items(g, pi, g.pk[pi].t.a[ps[0]])
+  if names.len < 1: return ""
+  return NM(g, pi, names[0])
+
+fn decls(g: tc.Prog, pi: Int) -> [Int]:
+  var out: [Int] = []
+  for r in t2.roots(g, pi):
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[r]):
+      if g.pk[pi].t.k[d] == ast.N_FUNCDECL: out.push(d)
+  return out
+
+fn test_run(g: tc.Prog, x: PA, n: Int, tv: Str) -> RA:
+  let pi = x.pi
+  var r = RA(false, false, 0, [])
+  if not calls(g, pi, n, tv, "Run"): return r
+  let inner = callback_param(g, pi, n)
+  r.nruns += 1
+  let xs = t2.items(g, pi, g.pk[pi].t.b[n])
+  if xs.len > 1:
+    let a1 = xs[1]
+    let k = K(g, pi, a1)
+    if k == ast.N_FUNCLIT:
+      for p in walk(g, pi, a1):
+        if not r.has_par: r.has_par = calls(g, pi, p, inner, "Parallel")
+        if not r.cant_par: r.cant_par = calls(g, pi, p, inner, "Setenv")
+    elif k == ast.N_IDENT:
+      let name = NM(g, pi, a1)
+      for fd in decls(g, pi):
+        if NM(g, pi, g.pk[pi].t.b[fd]) != name: continue
+        let pn = t_param(g, pi, fd)
+        if pn == "": continue
+        for p in walk(g, pi, fd):
+          if not r.has_par: r.has_par = calls(g, pi, p, pn, "Parallel")
+    elif k == ast.N_CALL:
+      r.has_par = builder_par(g, pi, a1)
+  if not r.has_par and not r.cant_par: r.run_nodes.push(n)
+  return r
+
+fn builder_par(g: tc.Prog, pi: Int, bc: Int) -> Bool:
+  let f = g.pk[pi].t.a[bc]
+  var name = ""
+  if K(g, pi, f) == ast.N_IDENT: name = NM(g, pi, f)
+  elif K(g, pi, f) == ast.N_SELECTOR: name = NM(g, pi, g.pk[pi].t.b[f])
+  else: return false
+  if name == "": return false
+  for fd in decls(g, pi):
+    if NM(g, pi, g.pk[pi].t.b[fd]) != name: continue
+    # (the first declaration with that name decides; returns are visited in order, and the search
+    # stops at the first returned function literal calling Parallel)
+    for n in walk(g, pi, fd):
+      if K(g, pi, n) != ast.N_RETURN: continue
+      for res in t2.items(g, pi, g.pk[pi].t.a[n]):
+        if K(g, pi, res) != ast.N_FUNCLIT: continue
+        let ps = t2.items(g, pi, g.pk[pi].t.b[g.pk[pi].t.a[res]])
+        if ps.len == 0: continue
+        let names = t2.items(g, pi, g.pk[pi].t.a[ps[0]])
+        if names.len == 0: continue
+        let pn = NM(g, pi, names[0])
+        if pn == "": continue
+        for q in walk(g, pi, res):
+          if calls(g, pi, q, pn, "Parallel"): return true
+    return false
+  return false
+
+# the object an identifier stands for, -2 for go/types' nil (a blank on the left of `=`, the symbol
+# of a type switch)
+fn obj_or_nil(g: tc.Prog, pi: Int, id: Int, nils: {Int: Bool}) -> Int:
+  if nils.get(id, false): return -2
+  return t2.obj_of(g, pi, id)
+
+fn nil_idents(g: tc.Prog, pi: Int, root: Int) -> {Int: Bool}:
+  var out: {Int: Bool} = {}
+  for n in walk(g, pi, root):
+    let k = K(g, pi, n)
+    if k == ast.N_ASSIGN and g.pk[pi].t.f[n] == T_ASSIGN:
+      for l in t2.items(g, pi, g.pk[pi].t.a[n]):
+        let u = t2.unparen(g, pi, l)
+        if K(g, pi, u) == ast.N_IDENT and NM(g, pi, u) == "_": out[u] = true
+    elif k == ast.N_RANGE and g.pk[pi].t.f[n] == T_ASSIGN:
+      for l in [g.pk[pi].t.a[n], g.pk[pi].t.b[n]]:
+        let u = t2.unparen(g, pi, l)
+        if u > 0 and K(g, pi, u) == ast.N_IDENT and NM(g, pi, u) == "_": out[u] = true
+    elif k == ast.N_TYPESWITCH:
+      let gd = g.pk[pi].t.b[n]
+      if K(g, pi, gd) == ast.N_ASSIGN:
+        let ls = t2.items(g, pi, g.pk[pi].t.a[gd])
+        if ls.len == 1 and K(g, pi, ls[0]) == ast.N_IDENT: out[ls[0]] = true
+  return out
+
+fn analyze(var g: tc.Prog, fs: Fs, x: PA, fd: Int, var out: [pkg.Issue]):
+  let pi = x.pi
+  let fname = NM(g, pi, g.pk[pi].t.b[fd])
+  if not fname.startswith("Test"): return
+  let tv = t_param(g, pi, fd)
+  if tv == "": return
+  let body = g.pk[pi].t.d[fd]
+  if body <= 0: return
+  let nils = nil_idents(g, pi, fd)
+  var a = FA(false, false, false, false, false, false, "", false, 0, [], -1, [])
+  for l in t2.items(g, pi, g.pk[pi].t.a[body]):
+    let k = K(g, pi, l)
+    if k == ast.N_DEFER:
+      if x.cleanup:
+        a.has_defer = true
+        a.defers.push(l)
+    elif k == ast.N_EXPRSTMT:
+      for n in walk(g, pi, l):
+        if not a.has_par: a.has_par = calls(g, pi, n, tv, "Parallel")
+        if not a.cant_par: a.cant_par = calls(g, pi, n, tv, "Setenv")
+        let r = test_run(g, x, n, tv)
+        a.nruns += r.nruns
+        for q in r.run_nodes: a.run_nodes.push(q)
+    elif k == ast.N_RANGE:
+      a.range_node = l
+      var lv: [Int] = []
+      for e in [g.pk[pi].t.a[l], g.pk[pi].t.b[l]]:
+        if e > 0 and K(g, pi, e) == ast.N_IDENT: lv.push(obj_or_nil(g, pi, e, nils))
+      for n in walk(g, pi, l):
+        if K(g, pi, n) != ast.N_EXPRSTMT: continue
+        let rx = g.pk[pi].t.a[n]
+        if not calls(g, pi, rx, tv, "Run"): continue
+        let inner = callback_param(g, pi, rx)
+        a.range_exists = true
+        if not a.range_par: a.range_par = in_run(g, pi, rx, inner, "Parallel")
+        if not a.range_cant: a.range_cant = in_run(g, pi, rx, inner, "Setenv")
+        if not x.ignore_loop and not a.has_loop_var:
+          let xs = t2.items(g, pi, g.pk[pi].t.b[rx])
+          if xs.len == 2:
+            for id in walk(g, pi, xs[1]):
+              if K(g, pi, id) != ast.N_IDENT: continue
+              let o = obj_or_nil(g, pi, id, nils)
+              if o == -1: continue
+              for v in lv:
+                if o == v:
+                  a.loop_var = NM(g, pi, id)
+                  a.has_loop_var = true
+        let xs = t2.items(g, pi, g.pk[pi].t.b[rx])
+        if xs.len > 1 and K(g, pi, xs[1]) == ast.N_FUNCLIT:
+          for p in walk(g, pi, xs[1]):
+            let r = test_run(g, x, p, inner)
+            a.nruns += r.nruns
+            for q in r.run_nodes: a.run_nodes.push(q)
+  if a.range_cant: a.cant_par = true
+  let file = g.pk[pi].t.file[fd]
+  if not x.ignore_missing and not a.has_par and not a.cant_par:
+    out.push(pkg.Issue(file, g.pk[pi].t.pos[fd], "paralleltest", "Function " + fname + " missing the call to method parallel\n", out.len))
+  if a.range_exists and a.range_node > 0:
+    if not a.range_par and not a.range_cant:
+      if not x.ignore_missing and not x.ignore_sub:
+        out.push(pkg.Issue(file, g.pk[pi].t.pos[a.range_node], "paralleltest", "Range statement for test " + fname + " missing the call to method parallel in test Run\n", out.len))
+    elif a.has_loop_var and not x.ignore_loop:
+      out.push(pkg.Issue(file, g.pk[pi].t.pos[a.range_node], "paralleltest", "Range statement for test " + fname + " does not reinitialise the variable " + a.loop_var + "\n", out.len))
+  if not x.ignore_missing and not x.ignore_sub:
+    if a.nruns > 1 and a.run_nodes.len > 0:
+      for n in a.run_nodes:
+        out.push(pkg.Issue(file, g.pk[pi].t.pos[n], "paralleltest", "Function " + fname + " missing the call to method parallel in the test run\n", out.len))
+  if x.cleanup and a.has_par and a.has_defer:
+    for d in a.defers:
+      out.push(pkg.Issue(file, g.pk[pi].t.pos[d], "paralleltest", "Function " + fname + " uses defer with t.Parallel, use t.Cleanup instead to ensure cleanup runs after parallel subtests complete", out.len))
+
+# targetMethodIsCalledInMethodRun: some argument of the call holds RECV.METHOD(...)
+fn in_run(g: tc.Prog, pi: Int, call: Int, recv: Str, m: Str) -> Bool:
+  for a in t2.items(g, pi, g.pk[pi].t.b[call]):
+    for n in walk(g, pi, a):
+      if calls(g, pi, n, recv, m): return true
+  return false

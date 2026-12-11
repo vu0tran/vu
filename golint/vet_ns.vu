@@ -1,0 +1,888 @@
+# govet's analyzers that golangci-lint 2.14.0 doesn't run by default (x/tools v0.50.0), the ones on
+# the syntax and types: atomicalign, deepequalerrors, fieldalignment, findcall, httpmux,
+# reflectvaluecompare, shadow (with its strict flag), sortslice. Each is run only when it is on.
+
+import ast
+import tc
+import pkg
+import format
+import resolve
+import vet
+import vet_inline
+import gossa
+import gofmt
+import vet_g6
+import goimports
+from scan import T_ASSIGN, T_DEFINE, T_EQL, T_NEQ, T_AND, T_STRING
+from scan import K_VAR, K_CONST, K_TYPE
+
+fn tk(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn its(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+fn nm(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn use_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0 or n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+fn args_of(g: tc.Prog, pi: Int, call: Int) -> [Int]:
+  return its(g, pi, g.pk[pi].t.b[call])
+
+# ---- deepequalerrors
+
+# whether a type reached through a named type is error's interface (types.Universe's error, or a
+# type declared as error); an interface literal with the same methods is a different type
+fn de_is_error_named(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 20 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  if g.oname[o] == "error" and g.opkg[o] < 0: return true
+  let pi = g.opkg[o]
+  if pi < 0: return false
+  let d = g.odecl[o]
+  if d <= 0 or g.pk[pi].t.k[d] != ast.N_TYPESPEC: return false
+  let rhs = g.pk[pi].t.c[d]
+  if rhs <= 0: return false
+  let k = g.pk[pi].t.k[rhs]
+  if k == ast.N_IDENT or k == ast.N_SELECTOR or k == ast.N_PAREN:
+    let u = tc.under(&g, fs, t)
+    if u > 0 and g.tk[u] == tc.TY_IFACE:
+      var r = rhs
+      while g.pk[pi].t.k[r] == ast.N_PAREN: r = g.pk[pi].t.a[r]
+      var ro = -1
+      if g.pk[pi].t.k[r] == ast.N_IDENT: ro = use_of(g, pi, r)
+      elif g.pk[pi].t.k[r] == ast.N_SELECTOR: ro = use_of(g, pi, g.pk[pi].t.b[r])
+      if ro < 0:
+        return g.pk[pi].t.k[r] == ast.N_IDENT and nm(g, pi, r) == "error"
+      if g.ok[ro] != tc.O_TYPE: return false
+      let rt = tc.obj_type(&g, fs, ro)
+      return de_is_error_named(&g, fs, rt, depth + 1)
+  return false
+
+fn contains_error(var g: tc.Prog, fs: Fs, t: Int, var seen: {Int: Bool}) -> Bool:
+  if t <= 0: return false
+  if g.tk[t] == tc.TY_NAMED:
+    if de_is_error_named(&g, fs, t, 0): return true
+    if t in seen: return false
+    seen[t] = true
+    let u = tc.under(&g, fs, t)
+    return contains_error(&g, fs, u, &seen)
+  if t in seen: return false
+  seen[t] = true
+  let k = g.tk[t]
+  if k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_ARRAY: return contains_error(&g, fs, g.ta[t], &seen)
+  if k == tc.TY_MAP: return contains_error(&g, fs, g.ta[t], &seen) or contains_error(&g, fs, g.tb[t], &seen)
+  if k == tc.TY_STRUCT:
+    for f in tc.tlist(g, t):
+      let ft = tc.obj_type(&g, fs, f)
+      if contains_error(&g, fs, ft, &seen): return true
+  return false
+
+fn has_error(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
+  let t = vet.ty(g, pi, e)
+  if t <= 0: return false
+  var seen: {Int: Bool} = {}
+  return contains_error(&g, fs, t, &seen)
+
+fn deepequalerrors(var g: tc.Prog, fs: Fs, var v: vet.V, nodes: [Int]):
+  let pi = v.pi
+  if not vet.imports(g, pi, "reflect"): return
+  for n in nodes:
+    if tk(g, pi, n) != ast.N_CALL: continue
+    if not vet.is_func_named(g, vet.callee(g, pi, n), "reflect", "DeepEqual"): continue
+    let a = args_of(g, pi, n)
+    if a.len < 2: continue
+    if has_error(&g, fs, pi, a[0]) and has_error(&g, fs, pi, a[1]): vet.report(g, &v, n, "deepequalerrors", "avoid using reflect.DeepEqual with errors")
+
+# ---- reflectvaluecompare
+
+fn is_reflect_value(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  let t = vet.ty(g, pi, e)
+  if not vet.is_named_type(g, t, "reflect", "Value"): return false
+  return tk(g, pi, e) != ast.N_COMPOSITE
+
+fn reflectvaluecompare(var g: tc.Prog, var v: vet.V, nodes: [Int]):
+  let pi = v.pi
+  for n in nodes:
+    let k = tk(g, pi, n)
+    if k == ast.N_BINARY:
+      let op = g.pk[pi].t.f[n]
+      if op != T_EQL and op != T_NEQ: continue
+      if is_reflect_value(g, pi, g.pk[pi].t.a[n]) or is_reflect_value(g, pi, g.pk[pi].t.b[n]):
+        if op == T_EQL: vet.report(g, &v, n, "reflectvaluecompare", "avoid using == with reflect.Value")
+        else: vet.report(g, &v, n, "reflectvaluecompare", "avoid using != with reflect.Value")
+    elif k == ast.N_CALL:
+      if not vet.is_func_named(g, vet.callee(g, pi, n), "reflect", "DeepEqual"): continue
+      let a = args_of(g, pi, n)
+      if a.len < 2: continue
+      if is_reflect_value(g, pi, a[0]) or is_reflect_value(g, pi, a[1]): vet.report(g, &v, n, "reflectvaluecompare", "avoid using reflect.DeepEqual with reflect.Value")
+
+# ---- sortslice
+
+fn sortslice(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, nodes: [Int]):
+  let pi = v.pi
+  if not vet.imports(g, pi, "sort"): return
+  for n in nodes:
+    if tk(g, pi, n) != ast.N_CALL: continue
+    let o = vet.callee(g, pi, n)
+    var fname = ""
+    for f in ["Slice", "SliceStable", "SliceIsSorted"]:
+      if vet.is_func_named(g, o, "sort", f): fname = f
+    if fname == "": continue
+    let a = args_of(g, pi, n)
+    if a.len == 0: continue
+    let arg = a[0]
+    var t0 = vet.ty(g, pi, arg)
+    if t0 <= 0: continue
+    if tc.is_untyped(t0): t0 = tc.default_type(t0)
+    var t = t0
+    if g.tk[t] == tc.TY_TUPLE:
+      let xs = tc.tlist(g, t)
+      if xs.len == 0: continue
+      t = xs[0]
+    let u = tc.under(&g, fs, t)
+    if u > 0 and (g.tk[u] == tc.TY_SLICE or g.tk[u] == tc.TY_IFACE): continue
+    let u0 = tc.under(&g, fs, t0)
+    var fix = ""
+    let st = g.pk[pi].t.pos[arg]
+    let en = g.pk[pi].t.end[arg]
+    # (go/printer's form of the argument: its source, as gofmt left it)
+    let text = p.srcs[g.pk[pi].t.file[n]][st..en]
+    if u0 > 0 and g.tk[u0] == tc.TY_ARRAY: fix = pkg.text_fix(st, en, text + "[:]", "Get a slice of the full array")
+    elif u0 > 0 and g.tk[u0] == tc.TY_PTR:
+      let eu = tc.under(&g, fs, g.ta[u0])
+      if eu > 0 and g.tk[eu] == tc.TY_SLICE: fix = pkg.text_fix(st, en, "*" + text, "Dereference the pointer to the slice")
+    elif u0 > 0 and g.tk[u0] == tc.TY_FUNC:
+      let ps = tc.tlist(g, g.ta[u0])
+      let rs = tc.tlist(g, g.tb[u0])
+      if ps.len == 0 and rs.len == 1:
+        let ru = tc.under(&g, fs, rs[0])
+        if ru > 0 and g.tk[ru] == tc.TY_SLICE: fix = pkg.text_fix(st, en, text + "()", "Call the function")
+    let msg = "sort." + fname + "'s argument must be a slice; is called with " + tc.type_str(&g, fs, t0, "")
+    let r = 1000 + v.ranks.get("sortslice", 99)
+    v.out.push(pkg.Issue(g.pk[pi].t.file[n], g.pk[pi].t.pos[n], "govet", "sortslice: " + msg, r, -1, "", false, fix))
+
+# ---- findcall
+
+fn findcall(var g: tc.Prog, var v: vet.V, nodes: [Int], name: Str):
+  let pi = v.pi
+  if name == "": return
+  for n in nodes:
+    if tk(g, pi, n) != ast.N_CALL: continue
+    let fun = g.pk[pi].t.a[n]
+    var id = -1
+    if tk(g, pi, fun) == ast.N_IDENT:
+      if fun < g.pk[pi].emd.len and g.pk[pi].emd[fun] == tc.M_TYPE: continue
+      id = fun
+    elif tk(g, pi, fun) == ast.N_SELECTOR: id = g.pk[pi].t.b[fun]
+    if id <= 0 or nm(g, pi, id) != name: continue
+    let lp = g.pk[pi].t.pos[g.pk[pi].t.b[n]]
+    let r = 1000 + v.ranks.get("findcall", 99)
+    v.out.push(pkg.Issue(g.pk[pi].t.file[n], lp, "govet", "findcall: call of " + name + "(...)", r, -1, "", false, pkg.text_fix(lp, lp, "_TEST_", "Add '_TEST_'")))
+
+# ---- httpmux
+
+fn semver_after_121(v: Str) -> Bool:
+  # (versionFromGoVersion, then semver.Compare(version, "v1.21") > 0)
+  if v == "": return true
+  if v == "go1": return false
+  if not v.startswith("go1."): return false
+  var j = 4
+  while j < v.len and v[j] >= '0' and v[j] <= '9': j += 1
+  if j == 4: return false
+  let minor = int(v[4..j]) else 0
+  var patch = 0
+  var pre = false
+  if j < v.len and v[j] == '.':
+    var k = j + 1
+    while k < v.len and v[k] >= '0' and v[k] <= '9': k += 1
+    if k == j + 1: return false
+    patch = int(v[j + 1..k]) else 0
+    j = k
+  if j < v.len:
+    let rest = v[j..v.len]
+    if not (rest.startswith("rc") or rest.startswith("beta")): return false
+    pre = true
+  if minor != 21: return minor > 21
+  if patch > 0: return true
+  return false and pre
+
+fn likely_enhanced(pat: Str) -> Bool:
+  if pat.find(" ") >= 0: return true
+  # (/\{[_\pL][_\pL\p{Nd}]*(\.\.\.)?\})
+  let cs = pat.codes()
+  for i in 0..cs.len:
+    if cs[i] != 47 or i + 2 >= cs.len or cs[i + 1] != 123: continue
+    var j = i + 2
+    if not (cs[j] == 95 or chr(cs[j]).is_alpha()): continue
+    j += 1
+    while j < cs.len and (cs[j] == 95 or chr(cs[j]).is_alpha() or chr(cs[j]).is_decimal()): j += 1
+    if j + 3 < cs.len and cs[j] == 46 and cs[j + 1] == 46 and cs[j + 2] == 46 and cs[j + 3] == 125: return true
+    if j < cs.len and cs[j] == 125: return true
+  return false
+
+fn httpmux(var g: tc.Prog, fs: Fs, var v: vet.V, nodes: [Int]):
+  let pi = v.pi
+  if semver_after_121(vet_g6.module_go(fs, g)): return
+  if not vet.imports(g, pi, "net/http"): return
+  for n in nodes:
+    if tk(g, pi, n) != ast.N_CALL: continue
+    let o = vet.callee(g, pi, n)
+    if o < 0 or vet.obj_pkg_path(g, o) != "net/http": continue
+    let name = g.oname[o]
+    if name != "Handle" and name != "HandleFunc": continue
+    if vet.is_method(g, o):
+      if gossa.is_iface_method(g, o): continue
+      if not (vet.recv_type_name(g, o) == "ServeMux" and gossa.method_recv_ptr(&g, o)): continue
+    let a = args_of(g, pi, n)
+    if a.len == 0: continue
+    let cv = tc.const_val(&g, fs, pi, g.pk[pi].t.file[n], a[0], -1, 0)
+    if cv.k != 2: continue
+    if likely_enhanced(cv.s): vet.report(g, &v, a[0], "httpmux", "possible enhanced ServeMux pattern used with Go version before 1.22 (update go.mod file?)")
+
+# ---- atomicalign: only on 32-bit platforms, where vgolint's sizes aren't modelled
+
+fn atomicalign(var g: tc.Prog, var v: vet.V, nodes: [Int], goarch: Str):
+  return
+
+# ---- fieldalignment (its own gcSizes: word 8, max align 8)
+
+fn fa_under(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  if g.tk[t] == tc.TY_TPARAM: return -1
+  return tc.under(&g, fs, t)
+
+fn fa_alignof(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  let u = fa_under(&g, fs, t)
+  if u > 0 and depth < 40:
+    if g.tk[u] == tc.TY_ARRAY: return fa_alignof(&g, fs, g.ta[u], depth + 1)
+    if g.tk[u] == tc.TY_STRUCT:
+      var mx = 1
+      for f in tc.tlist(g, u):
+        let ft = tc.obj_type(&g, fs, f)
+        let a = fa_alignof(&g, fs, ft, depth + 1)
+        if a > mx: mx = a
+      return mx
+  let a = fa_sizeof(&g, fs, t, depth + 1)
+  if a < 1: return 1
+  if a > 8: return 8
+  return a
+
+fn fa_sizeof(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  let u = fa_under(&g, fs, t)
+  if u < 0: return 16
+  if u == 0 or depth > 40: return 8
+  let k = g.tk[u]
+  if k == tc.TY_BASIC:
+    if u == tc.B_BOOL or u == tc.B_INT8 or u == tc.B_UINT8: return 1
+    if u == tc.B_INT16 or u == tc.B_UINT16: return 2
+    if u == tc.B_INT32 or u == tc.B_UINT32 or u == tc.B_FLOAT32: return 4
+    if u == tc.B_INT64 or u == tc.B_UINT64 or u == tc.B_FLOAT64 or u == tc.B_COMPLEX64: return 8
+    if u == tc.B_COMPLEX128 or u == tc.B_STRING: return 16
+    return 8
+  if k == tc.TY_ARRAY:
+    let n = g.tb[u]
+    if n <= 0: return 0
+    return n * fa_sizeof(&g, fs, g.ta[u], depth + 1)
+  if k == tc.TY_SLICE: return 24
+  if k == tc.TY_IFACE: return 16
+  if k == tc.TY_STRUCT:
+    let fl = tc.tlist(g, u)
+    if fl.len == 0: return 0
+    var o = 0
+    var mx = 1
+    for i in 0..fl.len:
+      let ft = tc.obj_type(&g, fs, fl[i])
+      let a = fa_alignof(&g, fs, ft, depth + 1)
+      var sz = fa_sizeof(&g, fs, ft, depth + 1)
+      if a > mx: mx = a
+      if i == fl.len - 1 and sz == 0 and o != 0: sz = 1
+      o = fa_align(o, a) + sz
+    return fa_align(o, mx)
+  return 8
+
+fn fa_align(x: Int, a: Int) -> Int:
+  let y = x + a - 1
+  return y - y % a
+
+fn fa_ptrdata(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  let u = fa_under(&g, fs, t)
+  if u < 0: return 16
+  if u == 0 or depth > 40: return 0
+  let k = g.tk[u]
+  if k == tc.TY_BASIC:
+    if u == tc.B_STRING or u == tc.B_UNSAFEPTR: return 8
+    return 0
+  if k == tc.TY_CHAN or k == tc.TY_MAP or k == tc.TY_PTR or k == tc.TY_FUNC or k == tc.TY_SLICE: return 8
+  if k == tc.TY_IFACE: return 16
+  if k == tc.TY_ARRAY:
+    let n = g.tb[u]
+    if n <= 0: return 0
+    let a = fa_ptrdata(&g, fs, g.ta[u], depth + 1)
+    if a == 0: return 0
+    let z = fa_sizeof(&g, fs, g.ta[u], depth + 1)
+    return (n - 1) * z + a
+  if k == tc.TY_STRUCT:
+    let fl = tc.tlist(g, u)
+    var o = 0
+    var p = 0
+    for f in fl:
+      let ft = tc.obj_type(&g, fs, f)
+      let a = fa_alignof(&g, fs, ft, depth + 1)
+      let sz = fa_sizeof(&g, fs, ft, depth + 1)
+      let fp = fa_ptrdata(&g, fs, ft, depth + 1)
+      o = fa_align(o, a)
+      if fp != 0: p = o + fp
+      o += sz
+    return p
+  return 0
+
+# sizes of a struct laid out in the given field order (types)
+fn fa_struct_size(var g: tc.Prog, fs: Fs, fts: [Int]) -> Int:
+  if fts.len == 0: return 0
+  var o = 0
+  var mx = 1
+  for i in 0..fts.len:
+    let a = fa_alignof(&g, fs, fts[i], 0)
+    var sz = fa_sizeof(&g, fs, fts[i], 0)
+    if a > mx: mx = a
+    if i == fts.len - 1 and sz == 0 and o != 0: sz = 1
+    o = fa_align(o, a) + sz
+  return fa_align(o, mx)
+
+fn fa_struct_ptrs(var g: tc.Prog, fs: Fs, fts: [Int]) -> Int:
+  var o = 0
+  var p = 0
+  for ft in fts:
+    let a = fa_alignof(&g, fs, ft, 0)
+    let sz = fa_sizeof(&g, fs, ft, 0)
+    let fp = fa_ptrdata(&g, fs, ft, 0)
+    o = fa_align(o, a)
+    if fp != 0: p = o + fp
+    o += sz
+  return p
+
+fn class_size(size: Int) -> Int:
+  if size > 32768: return -1
+  if size > 32760: return 32768
+  for c in [0, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576, 27264, 28672, 32768]:
+    if c >= size: return c
+  return size
+
+# sort.Slice's less in fieldalignment's optimalOrder
+fn fa_less(a: [Int], b: [Int]) -> Bool:
+  # (index, alignof, sizeof, ptrdata)
+  let zi = a[2] == 0
+  let zj = b[2] == 0
+  if zi != zj: return zi
+  if a[1] != b[1]: return a[1] > b[1]
+  let npi = a[3] == 0
+  let npj = b[3] == 0
+  if npi != npj: return npj
+  if not npi:
+    let ti = a[2] - a[3]
+    let tj = b[2] - b[3]
+    if ti != tj: return ti < tj
+  if a[2] != b[2]: return a[2] > b[2]
+  return false
+
+# A type expression printed as go/printer prints a cloned node with no line information: struct and
+# interface types with more than one element on several lines, everything else on one.
+fn fa_type_src(g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  let k = tk(g, pi, n)
+  if k == ast.N_STRUCTTYPE:
+    let fl = its(g, pi, t.a[n])
+    if fl.len == 0: return "struct{{}}"
+    if fl.len == 1: return "struct{{ " + fa_field_src(g, pi, fl[0]) + " }}"
+    var s = "struct {{\n"
+    for f in fl: s += fa_field_src(g, pi, f) + "\n"
+    return s + "}}"
+  if k == ast.N_IFACETYPE:
+    let fl = its(g, pi, t.a[n])
+    if fl.len == 0: return "interface{{}}"
+    var parts: [Str] = []
+    for f in fl:
+      if t.a[f] >= 0: parts.push(nm(g, pi, ast.item(t, t.a[f], 0)) + fa_sig_src(g, pi, t.b[f]))
+      else: parts.push(fa_type_src(g, pi, t.b[f]))
+    if parts.len == 1: return "interface{{ " + parts[0] + " }}"
+    var s = "interface {{\n"
+    for p in parts: s += p + "\n"
+    return s + "}}"
+  if k == ast.N_STAR: return "*" + fa_type_src(g, pi, t.a[n])
+  if k == ast.N_ARRAYTYPE:
+    var l = ""
+    if t.a[n] > 0: l = format.expr(t, t.a[n])
+    return "[" + l + "]" + fa_type_src(g, pi, t.b[n])
+  if k == ast.N_MAPTYPE: return "map[" + fa_type_src(g, pi, t.a[n]) + "]" + fa_type_src(g, pi, t.b[n])
+  if k == ast.N_CHANTYPE:
+    if t.f[n] == 2: return "<-chan " + fa_type_src(g, pi, t.a[n])
+    if t.f[n] == 1: return "chan<- " + fa_type_src(g, pi, t.a[n])
+    return "chan " + fa_type_src(g, pi, t.a[n])
+  if k == ast.N_FUNCTYPE: return "func" + fa_sig_src(g, pi, n)
+  if k == ast.N_ELLIPSIS: return "..." + fa_type_src(g, pi, t.a[n])
+  return format.expr(t, n)
+
+fn fa_params_src(g: tc.Prog, pi: Int, l: Int) -> Str:
+  var s = "("
+  let fl = its(g, pi, l)
+  for i in 0..fl.len:
+    if i > 0: s += ", "
+    let f = fl[i]
+    let names = g.pk[pi].t.a[f]
+    if names >= 0:
+      let ns = its(g, pi, names)
+      for j in 0..ns.len:
+        if j > 0: s += ", "
+        s += nm(g, pi, ns[j])
+      s += " "
+    s += fa_type_src(g, pi, g.pk[pi].t.b[f])
+  return s + ")"
+
+fn fa_sig_src(g: tc.Prog, pi: Int, ft: Int) -> Str:
+  var s = ""
+  if g.pk[pi].t.a[ft] >= 0:
+    let tp = fa_params_src(g, pi, g.pk[pi].t.a[ft])
+    s += "[" + tp[1..tp.len - 1] + "]"
+  s += fa_params_src(g, pi, g.pk[pi].t.b[ft])
+  let rl = g.pk[pi].t.c[ft]
+  if rl >= 0:
+    let rs = its(g, pi, rl)
+    if rs.len == 1 and g.pk[pi].t.a[rs[0]] < 0: s += " " + fa_type_src(g, pi, g.pk[pi].t.b[rs[0]])
+    elif rs.len > 0: s += " " + fa_params_src(g, pi, rl)
+  return s
+
+fn fa_field_src(g: tc.Prog, pi: Int, f: Int) -> Str:
+  var s = ""
+  let names = g.pk[pi].t.a[f]
+  if names >= 0:
+    let ns = its(g, pi, names)
+    for i in 0..ns.len:
+      if i > 0: s += ", "
+      s += nm(g, pi, ns[i])
+    s += " "
+  s += fa_type_src(g, pi, g.pk[pi].t.b[f])
+  if g.pk[pi].t.c[f] > 0: s += " " + nm(g, pi, g.pk[pi].t.c[f])
+  return s
+
+fn fieldalignment(var g: tc.Prog, fs: Fs, var v: vet.V, nodes: [Int], parent: [Int]):
+  let pi = v.pi
+  for n in nodes:
+    if tk(g, pi, n) != ast.N_STRUCTTYPE: continue
+    var name = "struct"
+    let par = parent[n] if n < parent.len else -1
+    if par > 0 and tk(g, pi, par) == ast.N_TYPESPEC and g.pk[pi].t.c[par] == n: name = nm(g, pi, g.pk[pi].t.a[par])
+    # (the struct's fields, flattened: one per name, in order)
+    var ftypes: [Int] = []
+    var fnames: [Int] = []
+    var fnodes: [Int] = []
+    var bad = false
+    for f in its(g, pi, g.pk[pi].t.a[n]):
+      let te = g.pk[pi].t.b[f]
+      let names = g.pk[pi].t.a[f]
+      var ids: [Int] = []
+      if names >= 0: ids = its(g, pi, names)
+      var ft = vet.ty(g, pi, te)
+      if ids.len > 0:
+        let o = use_of(g, pi, ids[0])
+        if o >= 0: ft = tc.obj_type(&g, fs, o)
+      if ft <= 0: bad = true
+      if ids.len == 0:
+        ftypes.push(ft)
+        fnames.push(-1)
+        fnodes.push(f)
+      else:
+        for id in ids:
+          ftypes.push(ft)
+          fnames.push(id)
+          fnodes.push(f)
+    if bad: continue
+    var elems: [[Int]] = []
+    for i in 0..ftypes.len: elems.push([i, fa_alignof(&g, fs, ftypes[i], 0), fa_sizeof(&g, fs, ftypes[i], 0), fa_ptrdata(&g, fs, ftypes[i], 0)])
+    # (sort.Slice: pdqsort, not stable, so fields that compare equal end up where Go puts them)
+    var order: [Int] = []
+    for i in 0..elems.len: order.push(i)
+    goimports.pdq_sort(&order, fn(a, b) => fa_less(elems[a], elems[b]))
+    var sorted: [[Int]] = []
+    for i in order: sorted.push([elems[i][0], elems[i][1], elems[i][2], elems[i][3]])
+    swap(&elems, &sorted)
+    var opt: [Int] = []
+    for e in elems: opt.push(ftypes[e[0]])
+    let asz = fa_struct_size(&g, fs, ftypes)
+    let aptr = fa_struct_ptrs(&g, fs, ftypes)
+    let osz = fa_struct_size(&g, fs, opt)
+    let optr = fa_struct_ptrs(&g, fs, opt)
+    var msg = ""
+    if asz != osz:
+      msg = name + " has size {asz}"
+      var ac = class_size(asz)
+      if ac == -1:
+        ac = asz
+        msg += " (uses global allocator)"
+      elif ac != asz: msg += " (allocator size class {ac})"
+      msg += " but the optimal size is {osz}"
+      var oc = class_size(osz)
+      if oc == -1: oc = osz
+      elif oc != osz: msg += " (allocator size class {oc})"
+      let w = ac - oc
+      if w > 0: msg += " leading to a waste of {w} bytes ({w * 100 / ac}%)"
+    elif aptr != optr: msg = name + " has {aptr} leading bytes of pointer data but optimal value is {optr}"
+    else: continue
+    # (the fix: the fields one per line in the new order, comments dropped, printed by gofmt)
+    var src = "package p\n\ntype _ struct {{\n"
+    for e in elems:
+      let i = e[0]
+      let f = fnodes[i]
+      var line = ""
+      if fnames[i] > 0: line = nm(g, pi, fnames[i]) + " "
+      line += fa_type_src(g, pi, g.pk[pi].t.b[f])
+      if g.pk[pi].t.c[f] > 0: line += " " + nm(g, pi, g.pk[pi].t.c[f])
+      src += line + "\n"
+    src += "}}\n"
+    var err = ""
+    let out = gofmt.format(src, false, [], &err)
+    var fix = ""
+    let at = out.find("type _ ")
+    if err == "" and at >= 0:
+      var body = out[at + 7..out.len]
+      while body.endswith("\n"): body = body[0..body.len - 1]
+      fix = pkg.text_fix(g.pk[pi].t.pos[n], g.pk[pi].t.end[n], body, "Rearrange fields")
+    let r = 1000 + v.ranks.get("fieldalignment", 99)
+    v.out.push(pkg.Issue(g.pk[pi].t.file[n], g.pk[pi].t.pos[n], "govet", "fieldalignment: " + msg, r, -1, "", false, fix))
+
+# ---- shadow
+
+type Sh:
+  names: [Str]
+  objs: [Int]
+  spos: [Int]
+  depth: [Int]
+  cur: Int
+  strict: Bool
+  smin: {Int: Int}
+  smax: {Int: Int}
+  pkgobj: {Str: Int}
+  casevar: {Int: Int}
+
+fn gpos(g: tc.Prog, pi: Int, fi: Int, off: Int) -> Int:
+  return (fi << 32) + off
+
+fn sh_open(var sh: Sh):
+  sh.cur += 1
+
+fn sh_close(var sh: Sh):
+  while sh.depth.len > 0 and sh.depth[sh.depth.len - 1] >= sh.cur:
+    sh.names.pop()
+    sh.objs.pop()
+    sh.spos.pop()
+    sh.depth.pop()
+  sh.cur -= 1
+
+fn sh_add(var sh: Sh, name: Str, o: Int, sp: Int):
+  if name == "_": return
+  sh.names.push(name)
+  sh.objs.push(o)
+  sh.spos.push(sp)
+  sh.depth.push(sh.cur)
+
+fn sh_def(g: tc.Prog, pi: Int, var sh: Sh, id: Int, sp: Int):
+  if tk(g, pi, id) != ast.N_IDENT: return
+  let o = use_of(g, pi, id)
+  if o < 0 or g.onode[o] != id or g.opkg[o] != pi: return
+  sh_add(&sh, nm(g, pi, id), o, sp)
+
+# LookupParent from the scope enclosing the current one, at position at
+fn sh_lookup(g: tc.Prog, sh: Sh, name: Str, at: Int) -> Int:
+  var i = sh.names.len - 1
+  while i >= 0:
+    if sh.depth[i] < sh.cur and sh.names[i] == name and sh.spos[i] <= at: return sh.objs[i]
+    i -= 1
+  return sh.pkgobj.get(name, -1)
+
+fn sh_check(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, var sh: Sh, id: Int):
+  let pi = v.pi
+  let name = nm(g, pi, id)
+  if name == "_": return
+  let o = use_of(g, pi, id)
+  if o < 0 or g.onode[o] != id: return
+  let fi = g.pk[pi].t.file[id]
+  let at = gpos(g, pi, fi, g.pk[pi].t.pos[id])
+  let sh_o = sh_lookup(g, sh, name, at)
+  if sh_o < 0: return
+  if g.ok[sh_o] == tc.O_PKGNAME: return
+  if sh.strict:
+    let so_n = g.onode[sh_o]
+    if so_n > 0 and g.opkg[sh_o] == pi and gpos(g, pi, g.pk[pi].t.file[so_n], g.pk[pi].t.pos[so_n]) > at: return
+  else:
+    if not (sh_o in sh.smin): return
+    if not (sh.smin[sh_o] <= at and at < sh.smax[sh_o]): return
+  let t1 = tc.obj_type(&g, fs, o)
+  let t2 = tc.obj_type(&g, fs, sh_o)
+  if t1 <= 0 or t2 <= 0: return
+  if not gossa.identical(&g, fs, t1, t2): return
+  let so_n = g.onode[sh_o]
+  if so_n <= 0 or g.opkg[sh_o] != pi: return
+  let sfi = g.pk[pi].t.file[so_n]
+  let line = pkg.line_of(p.lines[sfi], g.pk[pi].t.pos[so_n])
+  vet.report(g, &v, id, "shadow", "declaration of " + vet.go_quote(name) + " shadows declaration at line {line}")
+
+fn sh_idiomatic_short(g: tc.Prog, pi: Int, a: Int) -> Bool:
+  let lhs = its(g, pi, g.pk[pi].t.a[a])
+  let rhs = its(g, pi, g.pk[pi].t.b[a])
+  if lhs.len != rhs.len: return false
+  for i in 0..lhs.len:
+    if tk(g, pi, lhs[i]) != ast.N_IDENT: return true
+    let r = rhs[i]
+    if tk(g, pi, r) == ast.N_IDENT:
+      if nm(g, pi, lhs[i]) != nm(g, pi, r): return false
+    elif tk(g, pi, r) == ast.N_TYPEASSERT:
+      let x = g.pk[pi].t.a[r]
+      if tk(g, pi, x) == ast.N_IDENT and nm(g, pi, lhs[i]) != nm(g, pi, x): return false
+    else: return false
+  return true
+
+fn sh_idiomatic_spec(g: tc.Prog, pi: Int, sp: Int) -> Bool:
+  let names = its(g, pi, g.pk[pi].t.a[sp])
+  let vals = its(g, pi, g.pk[pi].t.c[sp])
+  if names.len != vals.len: return false
+  for i in 0..names.len:
+    let r = vals[i]
+    if tk(g, pi, r) != ast.N_IDENT or nm(g, pi, names[i]) != nm(g, pi, r): return false
+  return true
+
+fn sh_end(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return gpos(g, pi, g.pk[pi].t.file[n], g.pk[pi].t.end[n])
+
+fn sh_pos(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return gpos(g, pi, g.pk[pi].t.file[n], g.pk[pi].t.pos[n])
+
+# declares a function's receiver, type parameters, parameters and results in the current scope
+fn sh_functype(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, var sh: Sh, recv: Int, ft: Int):
+  let pi = v.pi
+  let sp = sh_end(g, pi, ft)
+  if g.pk[pi].t.a[ft] >= 0:
+    let tsp = sh_pos(g, pi, g.pk[pi].t.a[ft])
+    for f in its(g, pi, g.pk[pi].t.a[ft]):
+      for id in its(g, pi, g.pk[pi].t.a[f]): sh_def(g, pi, &sh, id, tsp)
+  for l in [recv, g.pk[pi].t.b[ft], g.pk[pi].t.c[ft]]:
+    if l < 0: continue
+    for f in its(g, pi, l):
+      sh_walk(&g, fs, &v, p, &sh, g.pk[pi].t.b[f])
+      if g.pk[pi].t.a[f] >= 0:
+        for id in its(g, pi, g.pk[pi].t.a[f]): sh_def(g, pi, &sh, id, sp)
+
+fn sh_list(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, var sh: Sh, l: Int):
+  if l < 0: return
+  for x in its(g, v.pi, l): sh_walk(&g, fs, &v, p, &sh, x)
+
+fn sh_walk(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, var sh: Sh, n: Int):
+  let pi = v.pi
+  if n <= 0: return
+  let k = g.pk[pi].t.k[n]
+  let na = g.pk[pi].t.a[n]
+  let nb = g.pk[pi].t.b[n]
+  let nc = g.pk[pi].t.c[n]
+  let nd = g.pk[pi].t.d[n]
+  let nf = g.pk[pi].t.f[n]
+  if k == ast.N_LIST:
+    let xs = its(g, pi, n)
+    for x in xs: sh_walk(&g, fs, &v, p, &sh, x)
+  elif k == ast.N_FUNCDECL:
+    sh_open(&sh)
+    sh_functype(&g, fs, &v, p, &sh, na, nc)
+    let body = nd
+    if body > 0: sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.a[body])
+    sh_close(&sh)
+  elif k == ast.N_FUNCLIT:
+    sh_open(&sh)
+    sh_functype(&g, fs, &v, p, &sh, -1, na)
+    let body = nb
+    if body > 0: sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.a[body])
+    sh_close(&sh)
+  elif k == ast.N_BLOCK:
+    sh_open(&sh)
+    sh_list(&g, fs, &v, p, &sh, na)
+    sh_close(&sh)
+  elif k == ast.N_IF:
+    sh_open(&sh)
+    sh_walk(&g, fs, &v, p, &sh, na)
+    sh_walk(&g, fs, &v, p, &sh, nb)
+    sh_walk(&g, fs, &v, p, &sh, nc)
+    sh_walk(&g, fs, &v, p, &sh, nd)
+    sh_close(&sh)
+  elif k == ast.N_FOR:
+    sh_open(&sh)
+    sh_walk(&g, fs, &v, p, &sh, na)
+    sh_walk(&g, fs, &v, p, &sh, nb)
+    sh_walk(&g, fs, &v, p, &sh, nc)
+    sh_walk(&g, fs, &v, p, &sh, nd)
+    sh_close(&sh)
+  elif k == ast.N_RANGE:
+    sh_open(&sh)
+    sh_walk(&g, fs, &v, p, &sh, nc)
+    if nf == T_DEFINE:
+      let sp = sh_pos(g, pi, nd)
+      if na > 0: sh_def(g, pi, &sh, na, sp)
+      if nb > 0: sh_def(g, pi, &sh, nb, sp)
+    else:
+      sh_walk(&g, fs, &v, p, &sh, na)
+      sh_walk(&g, fs, &v, p, &sh, nb)
+    sh_walk(&g, fs, &v, p, &sh, nd)
+    sh_close(&sh)
+  elif k == ast.N_SWITCH:
+    sh_open(&sh)
+    sh_walk(&g, fs, &v, p, &sh, na)
+    sh_walk(&g, fs, &v, p, &sh, nb)
+    for c in its(g, pi, nc):
+      sh_open(&sh)
+      sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.a[c])
+      sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.b[c])
+      sh_close(&sh)
+    sh_close(&sh)
+  elif k == ast.N_TYPESWITCH:
+    sh_open(&sh)
+    sh_walk(&g, fs, &v, p, &sh, na)
+    let guard = nb
+    if tk(g, pi, guard) == ast.N_ASSIGN: sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.b[guard])
+    else: sh_walk(&g, fs, &v, p, &sh, guard)
+    for c in its(g, pi, nc):
+      sh_open(&sh)
+      sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.a[c])
+      let cv = sh.casevar.get(c, -1)
+      if cv >= 0:
+        var colon = sh_pos(g, pi, c)
+        if g.pk[pi].t.a[c] >= 0:
+          let xs = its(g, pi, g.pk[pi].t.a[c])
+          if xs.len > 0: colon = sh_end(g, pi, xs[xs.len - 1])
+        sh_add(&sh, g.oname[cv] + "", cv, colon)
+      sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.b[c])
+      sh_close(&sh)
+    sh_close(&sh)
+  elif k == ast.N_SELECT:
+    for c in its(g, pi, na):
+      sh_open(&sh)
+      sh_walk(&g, fs, &v, p, &sh, g.pk[pi].t.a[c])
+      sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.b[c])
+      sh_close(&sh)
+  elif k == ast.N_ASSIGN:
+    sh_list(&g, fs, &v, p, &sh, nb)
+    if nf == T_DEFINE:
+      let lhs = its(g, pi, na)
+      let rhs = its(g, pi, nb)
+      if not sh_idiomatic_short(g, pi, n):
+        for id in lhs:
+          if tk(g, pi, id) == ast.N_IDENT: sh_check(&g, fs, &v, p, &sh, id)
+      var sp = sh_end(g, pi, n)
+      if rhs.len > 0: sp = sh_end(g, pi, rhs[rhs.len - 1])
+      for id in lhs: sh_def(g, pi, &sh, id, sp)
+    else: sh_list(&g, fs, &v, p, &sh, na)
+  elif k == ast.N_GENDECL:
+    let tok = nf
+    var stop = false
+    for sp in its(g, pi, na):
+      if tok == K_VAR or tok == K_CONST:
+        sh_walk(&g, fs, &v, p, &sh, g.pk[pi].t.b[sp])
+        sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.c[sp])
+        if tok == K_VAR and not stop and sh.cur > 0:
+          if sh_idiomatic_spec(g, pi, sp): stop = true
+          else:
+            for id in its(g, pi, g.pk[pi].t.a[sp]): sh_check(&g, fs, &v, p, &sh, id)
+        if sh.cur > 0:
+          for id in its(g, pi, g.pk[pi].t.a[sp]): sh_def(g, pi, &sh, id, sh_end(g, pi, sp))
+      elif tok == K_TYPE:
+        if sh.cur > 0: sh_def(g, pi, &sh, g.pk[pi].t.a[sp], sh_pos(g, pi, g.pk[pi].t.a[sp]))
+        sh_walk(&g, fs, &v, p, &sh, g.pk[pi].t.c[sp])
+  elif k == ast.N_STRUCTTYPE or k == ast.N_IFACETYPE:
+    for f in its(g, pi, na):
+      if k == ast.N_IFACETYPE and g.pk[pi].t.a[f] >= 0:
+        let ft = g.pk[pi].t.b[f]
+        sh_open(&sh)
+        sh_functype(&g, fs, &v, p, &sh, -1, ft)
+        sh_close(&sh)
+      else: sh_walk(&g, fs, &v, p, &sh, g.pk[pi].t.b[f])
+  elif k == ast.N_FUNCTYPE:
+    sh_open(&sh)
+    sh_functype(&g, fs, &v, p, &sh, -1, n)
+    sh_close(&sh)
+  elif k == ast.N_LABELED: sh_walk(&g, fs, &v, p, &sh, nb)
+  elif k == ast.N_SELECTOR: sh_walk(&g, fs, &v, p, &sh, na)
+  elif k == ast.N_KEYVALUE:
+    sh_walk(&g, fs, &v, p, &sh, na)
+    sh_walk(&g, fs, &v, p, &sh, nb)
+  elif k == ast.N_IDENT or k == ast.N_BASICLIT or k == ast.N_BRANCH or k == ast.N_IMPORT: return
+  else:
+    var kids: [Int] = []
+    for ci in 0..resolve.nkids(g.pk[pi].t, n): kids.push(resolve.kid(g.pk[pi].t, n, ci))
+    for x in kids: sh_walk(&g, fs, &v, p, &sh, x)
+
+fn shadow(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, strict: Bool):
+  let pi = v.pi
+  var sh = Sh([], [], [], [], 0, strict, {}, {}, {}, {})
+  for o in g.locals:
+    if g.opkg[o] == pi:
+      let d = g.odecl[o]
+      if d > 0 and g.pk[pi].t.k[d] == ast.N_CASE: sh.casevar[d] = o
+  var symbolic: {Int: Bool} = {}
+  for c, o in sh.casevar: symbolic[g.onode[o]] = true
+  # (spans: every mention of each object in the package's files)
+  if not strict:
+    for fi in 0..g.pk[pi].roots.len:
+      for x in vet.preorder(g.pk[pi].t, [g.pk[pi].roots[fi]]):
+        if g.pk[pi].t.k[x] != ast.N_IDENT: continue
+        if x in symbolic: continue
+        let o = use_of(g, pi, x)
+        if o < 0: continue
+        let a = gpos(g, pi, fi, g.pk[pi].t.pos[x])
+        let b = gpos(g, pi, fi, g.pk[pi].t.end[x])
+        if o in sh.smin:
+          if a < sh.smin[o]: sh.smin[o] = a
+          if b > sh.smax[o]: sh.smax[o] = b
+        else:
+          sh.smin[o] = a
+          sh.smax[o] = b
+    var cvs: [Int] = []
+    for c, o in sh.casevar:
+      cvs.push(c)
+      cvs.push(o)
+    for ci in 0..cvs.len / 2:
+      let c = cvs[ci * 2]
+      let o = cvs[ci * 2 + 1]
+      let t = g.pk[pi].t
+      var colon = sh_pos(g, pi, c)
+      if t.a[c] >= 0:
+        let xs = its(g, pi, t.a[c])
+        if xs.len > 0: colon = sh_end(g, pi, xs[xs.len - 1])
+      if o in sh.smin:
+        if colon < sh.smin[o]: sh.smin[o] = colon
+        if colon > sh.smax[o]: sh.smax[o] = colon
+      else:
+        sh.smin[o] = colon
+        sh.smax[o] = colon
+  # (the package scope)
+  for name, o in g.pk[pi].scope: sh.pkgobj[name] = o
+  for fi in 0..g.pk[pi].roots.len:
+    if p.gen[fi]: continue
+    let root = g.pk[pi].roots[fi]
+    sh_list(&g, fs, &v, p, &sh, g.pk[pi].t.c[root])
+
+# ---- the driver
+
+fn setting(settings: {Str: {Str: Str}}, a: Str, f: Str, dflt: Str) -> Str:
+  if not (a in settings): return dflt
+  if not (f in settings[a]): return dflt
+  return settings[a][f] + ""
+
+fn run(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, nodes: [Int], parent: [Int], on: {Str: Bool}, settings: {Str: {Str: Str}}, goarch: Str):
+  if "atomicalign" in on: atomicalign(&g, &v, nodes, goarch)
+  if "deepequalerrors" in on: deepequalerrors(&g, fs, &v, nodes)
+  if "fieldalignment" in on: fieldalignment(&g, fs, &v, nodes, parent)
+  if "findcall" in on: findcall(&g, &v, nodes, setting(settings, "findcall", "name", ""))
+  if "httpmux" in on: httpmux(&g, fs, &v, nodes)
+  if "reflectvaluecompare" in on: reflectvaluecompare(&g, &v, nodes)
+  if "shadow" in on: shadow(&g, fs, &v, p, setting(settings, "shadow", "strict", "false") == "true")
+  if "sortslice" in on: sortslice(&g, fs, &v, p, nodes)
+  if "inline" in on: vet_inline.run(&g, fs, &v, p, nodes, parent, setting(settings, "inline", "allow_binding_decl", "false") == "true")

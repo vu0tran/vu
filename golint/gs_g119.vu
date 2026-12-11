@@ -1,0 +1,48 @@
+# gosec v2.29.0's G119 (analyzers/redirect_header_propagation.go): a redirect policy (a function taking
+# a *http.Request and a []*http.Request) copying the request's headers or re-adding sensitive ones.
+
+import tc
+import gossa
+import gs_ssautil
+import gs_httputil
+from gossa import S, I_CALL, I_STORE, I_FIELDADDR
+from gs_core import HIGH, MEDIUM
+
+fn report(var c: gs_ssautil.Ctx, s: S, var seen: {Int: Bool}, f: Int, pos: Int, msg: Str, sev: Int, conf: Int):
+  if pos < 0 or pos in seen: return
+  seen[pos] = true
+  gs_ssautil.report(&c, s, f, pos, "G119", msg, sev, conf)
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var seen: {Int: Bool} = {}
+  for f in gs_httputil.collect_functions(s, c.funcs):
+    var req = -1
+    var via = false
+    for p in s.fns[f].params:
+      if req < 0 and gs_httputil.is_request_ptr(g, s.vt[p]) and not gs_httputil.param_has_alias(g, s, p):
+        req = p
+        continue
+      let t = s.vt[p]
+      if t > 0 and g.tk[t] == tc.TY_SLICE and gs_httputil.is_request_ptr(g, g.ta[t]) and not gs_httputil.param_has_alias(g, s, p): via = true
+    if req < 0 or not via: continue
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        let k = s.vk[x]
+        if k == I_STORE:
+          let a = s.vops[x][0]
+          if a >= 0 and s.vk[a] == I_FIELDADDR and gs_httputil.is_header(g, s.vt[a]) and gs_httputil.depends_on(s, s.vops[a][0], req):
+            report(&c, s, &seen, f, s.vpos[x], "Unsafe redirect policy may propagate sensitive headers across origins", HIGH, HIGH)
+        elif k == I_CALL:
+          let callee = gossa.static_callee(s, x)
+          if callee < 0: continue
+          let nm = s.fns[callee].name
+          if nm != "Set" and nm != "Add": continue
+          let rt = gs_httputil.recv_type(s, callee)
+          if rt <= 0 or not gs_httputil.is_header(g, rt): continue
+          let args = gs_httputil.call_args(s, x)
+          if args.len < 2: continue
+          let v = args[0]
+          if not (gs_httputil.is_header(g, s.vt[v]) and gs_httputil.depends_on(s, v, req)): continue
+          let h = gs_httputil.string_const(&g, fs, s, args[1]).lower()
+          if h == "authorization" or h == "proxy-authorization" or h == "cookie":
+            report(&c, s, &seen, f, s.vpos[x], "Sensitive headers should not be re-added in redirect policy callbacks", HIGH, MEDIUM)

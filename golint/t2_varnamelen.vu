@@ -1,0 +1,255 @@
+# varnamelen (github.com/blizzy78/varnamelen v0.8.0, as golangci-lint 2.14.0 runs it): short names
+# used far from their declaration. Uses go/parser's object resolution (ast.Ident.Obj): every
+# identifier resolved to a variable, constant, parameter, named result or type parameter counts, and
+# a declaration's distance is the line of the last such identifier (in tree order) minus the line of
+# the declaration.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import T_ARROW, T_DEFINE, K_CONST
+
+type Decl:
+  name: Str
+  constant: Bool
+  typ: Str
+
+type VN:
+  pi: Int
+  maxd: Int
+  minl: Int
+  names: [Str]
+  decls: [Decl]
+  recv: Bool
+  ret: Bool
+  tparam: Bool
+  ta_ok: Bool
+  map_ok: Bool
+  chan_ok: Bool
+
+# flags.go's Set: "" (after trimming) is no values; else the parts, trimmed
+fn split_flag(s: Str) -> [Str]:
+  if s.strip() == "": return []
+  var out: [Str] = []
+  for p in s.split(","): out.push(p.strip())
+  return out
+
+fn parse_decl(d: Str) -> Decl:
+  if d.startswith("const "): return Decl(d[6..d.len], true, "")
+  let sp = d.find(" ")
+  if sp < 0: return Decl(d + "", false, "")
+  return Decl(d[0..sp], false, d[sp + 1..d.len])
+
+fn conventional() -> [Decl]:
+  var out: [Decl] = []
+  for d in ["ctx context.Context", "b *testing.B", "f *testing.F", "m *testing.M", "pb *testing.PB", "t *testing.T", "tb testing.TB"]: out.push(parse_decl(d))
+  return out
+
+fn match_any(ds: [Decl], name: Str, constant: Bool, typ: Str, is_var: Bool) -> Bool:
+  for d in ds:
+    if d.name != name: continue
+    if is_var:
+      if d.constant != constant: continue
+      if constant: return true
+      if typ == "": continue
+    if d.typ == typ: return true
+  return false
+
+type Imp:
+  name: Str
+  path: Str
+  self: Bool
+
+fn short_type(s0: Str, imps: [Imp]) -> Str:
+  var s = s0
+  for im in imps:
+    if im.self: s = s.replace(im.path + ".", "")
+    else: s = s.replace(im.path + ".", im.name + ".")
+  return s
+
+# The error running varnamelen gives with these settings ("" for none): a declaration in
+# ignore-decls that isn't "const NAME" and has no space makes parseDeclaration panic.
+fn run_err(c: cfg.Cfg) -> Str:
+  for d in split_flag(",".join(t2.sstrs(c, "varnamelen", "ignore-decls"))):
+    if not d.startswith("const ") and d.find(" ") < 0: return "panic occurred: runtime error: index out of range [1] with length 1"
+  return ""
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let L = "varnamelen"
+  if run_err(c) != "": return
+  var maxd = t2.sint(c, L, "max-distance", 5)
+  if maxd <= 0: maxd = 5
+  var minl = t2.sint(c, L, "min-name-length", 3)
+  if minl <= 0: minl = 3
+  var decls: [Decl] = []
+  for d in split_flag(",".join(t2.sstrs(c, L, "ignore-decls"))): decls.push(parse_decl(d))
+  let x = VN(pi, maxd, minl, split_flag(",".join(t2.sstrs(c, L, "ignore-names"))), decls, t2.sbool(c, L, "check-receiver", false), t2.sbool(c, L, "check-return", false), t2.sbool(c, L, "check-type-param", false), t2.sbool(c, L, "ignore-type-assert-ok", false), t2.sbool(c, L, "ignore-map-index-ok", false), t2.sbool(c, L, "ignore-chan-recv-ok", false))
+  if p.pobj.len != g.pk[pi].t.k.len: return
+  # the imports: an alias, or the imported package's name
+  var imps: [Imp] = []
+  for r in t2.roots(g, pi):
+    for im in t2.items(g, pi, g.pk[pi].t.b[r]):
+      let path = tc.unquote(t2.nm(g, pi, g.pk[pi].t.b[im]))
+      let al = g.pk[pi].t.a[im]
+      if al > 0: imps.push(Imp(t2.nm(g, pi, al), path, false))
+      else:
+        let opi = tc.load_pkg(&g, fs, path, false)
+        if opi >= 0: imps.push(Imp(g.pk[opi].name + "", path, false))
+  imps.push(Imp("", g.pk[pi].path + "", true))
+  let selfp = t2.pkg_path(g, pi)
+  if selfp != g.pk[pi].path: imps.push(Imp("", selfp, true))
+  # (longest path first; sort.Slice isn't stable, but ties don't overlap in practice)
+  var sorted: [Imp] = []
+  var used = [false] * imps.len
+  for _ in 0..imps.len:
+    var best = -1
+    for i in 0..imps.len:
+      if used[i]: continue
+      if best < 0 or imps[i].path.len > imps[best].path.len: best = i
+    used[best] = true
+    sorted.push(Imp(imps[best].name + "", imps[best].path + "", imps[best].self))
+  let ents = collect(g, pi, p, w, x)
+  # key -> distance, and key -> [kind, decl, pos, file, constant]
+  var dist: {Str: Int} = {}
+  var info: {Str: [Int]} = {}
+  var keys: [Str] = []
+  var kname: {Str: Str} = {}
+  var ktyp: {Str: Str} = {}
+  for e in ents:
+    let n = e[0]
+    let d = e[1]
+    let kind = e[2]
+    var typ = ""
+    if e[5] == 3: typ = "<type-switched>"
+    elif e[5] == 1:
+      typ = id_type(&g, fs, pi, n, sorted)
+      # (the universe's any prints as any: the declared type written as any)
+      let dk = g.pk[pi].t.k[d]
+      if typ == "interface{{}}" and (dk == ast.N_VALUESPEC or dk == ast.N_FIELD) and t2.is_ident(g, pi, g.pk[pi].t.b[d], "any"): typ = "any"
+    elif e[5] == 2:
+      let te = g.pk[pi].t.b[d]
+      if t2.is_ident(g, pi, te, "any") and p.pobj[te] < 0: typ = "any"
+      elif g.pk[pi].t.k[te] == ast.N_ELLIPSIS:
+        # (go/types records the slice type for a variadic parameter's ...T)
+        let tt = t2.ty(&g, fs, pi, g.pk[pi].t.a[te])
+        if tt > 0: typ = "[]" + short_type(tc.type_str(&g, fs, tt, ""), sorted)
+      else:
+        let tt = t2.ty(&g, fs, pi, te)
+        if tt > 0: typ = short_type(tc.type_str(&g, fs, tt, ""), sorted)
+    let name = t2.nm(g, pi, n)
+    let key = "{kind}|{name}|{e[4]}|{typ}|{d}"
+    let fi = g.pk[pi].t.file[n]
+    let dline = pkg.line_of(p.lines[fi], e[3])
+    let uline = pkg.line_of(p.lines[fi], g.pk[pi].t.pos[n])
+    if not (key in dist):
+      keys.push(key)
+      kname[key] = name
+      ktyp[key] = typ
+      info[key] = [kind, d, e[3], fi, e[4]]
+    dist[key] = uline - dline
+  let conv = conventional()
+  for key in keys:
+    let inf = info[key]
+    let kind = inf[0]
+    let d = inf[1]
+    let name = kname[key]
+    let typ = ktyp[key]
+    let constant = inf[4] == 1
+    if name in x.names: continue
+    let is_var = kind <= 2
+    if match_any(x.decls, name, constant, typ, is_var): continue
+    if name.len >= x.minl or dist[key] <= x.maxd: continue
+    var msg = ""
+    if is_var:
+      if kind == 1 and name == "ok" and ok_kind(g, pi, d) > 0:
+        let ok = ok_kind(g, pi, d)
+        if (ok == 1 and x.ta_ok) or (ok == 2 and x.map_ok) or (ok == 3 and x.chan_ok): continue
+      if match_any(conv, name, constant, typ, true): continue
+      msg = "constant" if constant else "variable"
+      msg = msg + " name '" + name + "' is too short for the scope of its usage"
+    elif kind == 3 or kind == 6:
+      if match_any(conv, name, false, typ, false): continue
+      msg = "parameter name '" + name + "' is too short for the scope of its usage"
+    elif kind == 4: msg = "return value name '" + name + "' is too short for the scope of its usage"
+    else: msg = "type parameter name '" + name + "' is too short for the scope of its usage"
+    out.push(pkg.Issue(inf[3], inf[2], "varnamelen", msg, out.len))
+
+# 1: v, ok := x.(T); 2: v, ok := m[k]; 3: v, ok := <-ch; 0 otherwise
+fn ok_kind(g: tc.Prog, pi: Int, d: Int) -> Int:
+  let t = g.pk[pi].t
+  if t.k[d] != ast.N_ASSIGN: return 0
+  let lhs = t2.items(g, pi, t.a[d])
+  let rhs = t2.items(g, pi, t.b[d])
+  if lhs.len != 2 or rhs.len != 1: return 0
+  if t.k[lhs[1]] != ast.N_IDENT or t2.nm(g, pi, lhs[1]) != "ok": return 0
+  let r = rhs[0]
+  if t.k[r] == ast.N_TYPEASSERT: return 1
+  if t.k[r] == ast.N_INDEX and t2.count(g, pi, t.b[r]) == 1: return 2
+  if t.k[r] == ast.N_UNARY and t.f[r] == T_ARROW: return 3
+  return 0
+
+fn id_type(var g: tc.Prog, fs: Fs, pi: Int, n: Int, imps: [Imp]) -> Str:
+  let tt = t2.rtype(&g, fs, pi, n)
+  if tt <= 0: return ""
+  return short_type(tc.type_str(&g, fs, tt, ""), imps)
+
+fn collect(g: tc.Prog, pi: Int, p: pkg.Pkg, w: vet.Walk, x: VN) -> [[Int]]:
+  # the fields of funcs (receivers, results, type params, params) and composite literal keys seen
+  var fkind: {Int: Int} = {}
+  var ckeys: {Int: Bool} = {}
+  var tswitch: {Int: Bool} = {}
+  # the identifiers that count: [ident, decl, kind, decl pos, constant, type mode] (type mode 0: none,
+  # 1: the identifier's, 2: the field type's, 3: type-switched)
+  var ents: [[Int]] = []
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    let k = t.k[n]
+    if k == ast.N_FUNCDECL or k == ast.N_FUNCLIT:
+      var ft = t.a[n]
+      if k == ast.N_FUNCDECL:
+        ft = t.c[n]
+        for f in t2.items(g, pi, t.a[n]): fkind[f] = 1
+      for f in t2.items(g, pi, t.c[ft]):
+        if not (f in fkind): fkind[f] = 2
+      for f in t2.items(g, pi, t.a[ft]):
+        if not (f in fkind): fkind[f] = 3
+      for f in t2.items(g, pi, t.b[ft]):
+        if not (f in fkind): fkind[f] = 4
+      continue
+    if k == ast.N_COMPOSITE:
+      let ty = t.a[n]
+      if not (ty > 0 and t.k[ty] == ast.N_MAPTYPE):
+        for e in t2.items(g, pi, t.b[n]):
+          if t.k[e] == ast.N_KEYVALUE: ckeys[t.a[e]] = true
+      continue
+    if k == ast.N_TYPESWITCH:
+      if t.b[n] > 0: tswitch[t.b[n]] = true
+      continue
+    if k != ast.N_IDENT: continue
+    let o = p.pobj[n]
+    if o < 0: continue
+    if n in ckeys: continue
+    let d = p.pdecl[o]
+    if d < 0: continue
+    let dk = t.k[d]
+    if dk == ast.N_ASSIGN or dk == ast.N_RANGE:
+      if dk == ast.N_ASSIGN and t.f[d] != T_DEFINE: continue
+      var dpos = t.pos[d]
+      if dk == ast.N_RANGE:
+        dpos = t.pos[t.a[d]] if t.a[d] > 0 else t.pos[t.b[d]]
+      ents.push([n, d, 1, dpos, 0, 3 if (dk == ast.N_ASSIGN and d in tswitch) else 1])
+    elif dk == ast.N_VALUESPEC:
+      let gd = w.parent[d]
+      let constant = gd >= 0 and t.k[gd] == ast.N_GENDECL and t.f[gd] == K_CONST
+      ents.push([n, d, 2, t.pos[d], 1 if constant else 0, 1])
+    elif dk == ast.N_FIELD:
+      let fk = fkind.get(d, 0)
+      if fk == 0: continue
+      if fk == 1 and not x.recv: continue
+      if fk == 2 and not x.ret: continue
+      if fk == 3 and not x.tparam: continue
+      ents.push([n, d, 2 + fk, t.pos[d], 0, 1 if fk == 2 else 2])
+  return ents

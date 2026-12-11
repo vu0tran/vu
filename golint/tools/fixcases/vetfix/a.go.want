@@ -1,0 +1,55 @@
+package vetfix
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"time"
+)
+
+type MyStr string
+
+type P struct{ a, b int }
+
+func Assign(p *P, x, y int) (int, int) {
+	y = 3
+	x = 1 // trailing
+	if x > 0 {
+		y++
+	}
+	return x, y
+}
+
+func Unreachable(x int) int {
+	if x > 0 {
+		return 1
+	}
+	for {
+		x++
+	}
+	println()
+	return x
+}
+
+func Formats(t time.Time) (string, error) {
+	_, err := time.Parse(`x 2006-01-02 y`, "z")
+	return t.Format("2006-01-02 15:04"), err
+}
+
+func Signals() {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt)
+}
+
+func Dial(h string, p int) {
+	_, _ = net.Dial("tcp", net.JoinHostPort(h, fmt.Sprintf("%d", p)))
+	addr := net.JoinHostPort(h, "80")
+	_, _ = net.Dial("tcp", addr)
+}
+
+func Conv(x int) string {
+	s := "a"
+	fmt.Printf("%s", s)
+	return fmt.Sprint(rune(x))
+}

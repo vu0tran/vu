@@ -1,0 +1,86 @@
+# wastedassign (github.com/sanposhiho/wastedassign/v2 v2.1.0) over the package's SSA in naive form
+# (built for it alone: locals stay allocs with loads and stores, no noReturn facts): a store to a
+# local that is overwritten, or never read, before the next use.
+
+import ast
+import tc
+import pkg
+import gossa
+import t2
+from gossa import S, I_STORE
+
+const W_NOT = 0
+const W_UNUSED = 1
+const W_SOON = 2
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, gover: Int, nodes: [Int], var out: [pkg.Issue]):
+  var s = gossa.build_pkg_naive(&g, fs, pi, gover, p.srcs)
+  # (the lines of type switches, in any of the package's files)
+  var ts_lines: {Int: Bool} = {}
+  for n in nodes:
+    if g.pk[pi].t.k[n] == ast.N_TYPESWITCH: ts_lines[pkg.line_of(p.lines[g.pk[pi].t.file[n]], g.pk[pi].t.pos[n])] = true
+  for f in t2.src_funcs(g, s):
+    var locals: {Int: Bool} = {}
+    for l in s.fns[f].locals:
+      if not s.vheap[l]: locals[l] = true
+    let fl = s.fns[f].file
+    for b in s.fns[f].blocks:
+      let ins = s.bins[b]
+      for i in 0..ins.len:
+        let st = ins[i]
+        if s.vk[st] != I_STORE: continue
+        for op in s.vops[st]:
+          if op < 0 or not (op in locals): continue
+          var checked: {Int: Int} = {}
+          let r = next_store(s, [b], [i + 1], [true], op, &checked)
+          if r == W_NOT: continue
+          let pos = s.vpos[st]
+          if pos < 0: continue
+          if pkg.line_of(p.lines[fl], pos) in ts_lines: continue
+          var msg = "assigned to " + s.vs[op] + ", but never used afterwards"
+          if r == W_SOON: msg = "assigned to " + s.vs[op] + ", but reassigned without using the value"
+          out.push(pkg.Issue(fl, pos, "wastedassign", msg, out.len))
+
+# isNextOperationToOpIsStore over blocks bls, each from instruction starts[i]; copies[i]: the block is
+# the first one's copy (rmSameBlock doesn't take it for its successors' self-loop)
+fn next_store(s: S, bls: [Int], starts: [Int], copies: [Bool], cur: Int, var checked: {Int: Int}) -> Int:
+  var reasons: [Int] = []
+  var here: [Int] = []
+  for bi in 0..bls.len:
+    let bl = bls[bi]
+    if checked.get(bl, 0) == 2: continue
+    checked[bl] = checked.get(bl, 0) + 1
+    var brk = false
+    let ins = s.bins[bl]
+    var j = starts[bi]
+    while j < ins.len and not brk:
+      let x = ins[j]
+      j += 1
+      if s.vk[x] == I_STORE:
+        for op in s.vops[x]:
+          if op == cur:
+            if s.vops[x][0] == cur:
+              here.push(W_SOON)
+              brk = true
+              break
+            return W_NOT
+      else:
+        for op in s.vops[x]:
+          if op == cur: return W_NOT
+    let succ = s.bsucc[bl]
+    if succ.len != 0 and not brk:
+      var nb: [Int] = []
+      var ns: [Int] = []
+      var nc: [Bool] = []
+      for x in succ:
+        if x == bl and not copies[bi]: continue
+        nb.push(x)
+        ns.push(0)
+        nc.push(false)
+      let r = next_store(s, nb, ns, nc, cur, &checked)
+      if r == W_NOT: return W_NOT
+      reasons.push(r)
+  for r in here: reasons.push(r)
+  for r in reasons:
+    if r == W_SOON: return W_SOON
+  return W_UNUSED

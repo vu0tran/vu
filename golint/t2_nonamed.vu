@@ -1,0 +1,140 @@
+# nonamedreturns (firefart/nonamedreturns v1.0.8): named results, with its two settings.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import T_ASSIGN, T_DEFINE
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let in_defer = t2.sbool(c, "nonamedreturns", "report-error-in-defer", false)
+  let allow_unused = t2.sbool(c, "nonamedreturns", "allow-unused-named-returns", false)
+  # (the result types that are error, worked out before the tree is borrowed)
+  var errf: {Int: Bool} = {}
+  if not in_defer and not allow_unused:
+    for n in w.nodes:
+      let kk = g.pk[pi].t.k[n]
+      var ft = -1
+      if kk == ast.N_FUNCDECL: ft = g.pk[pi].t.c[n]
+      elif kk == ast.N_FUNCLIT: ft = g.pk[pi].t.a[n]
+      else: continue
+      let res = g.pk[pi].t.c[ft]
+      if res <= 0: continue
+      for f in ast.items(g.pk[pi].t, res):
+        let te = g.pk[pi].t.b[f]
+        if t2.ty(&g, fs, pi, te) == g.error_t: errf[f] = true
+  let t = g.pk[pi].t
+  for n in w.nodes:
+    let kk = t.k[n]
+    var ft = -1
+    var body = -1
+    if kk == ast.N_FUNCDECL:
+      ft = t.c[n]
+      body = t.d[n]
+    elif kk == ast.N_FUNCLIT:
+      ft = t.a[n]
+      body = t.b[n]
+    else: continue
+    if body <= 0: continue
+    let res = t.c[ft]
+    if res <= 0: continue
+    if allow_unused:
+      var computed = false
+      var refd: {Int: Bool} = {}
+      var naked = false
+      for f in ast.items(t, res):
+        if t.a[f] <= 0: continue
+        for x in ast.items(t, t.a[f]):
+          if t2.nm(g, pi, x) == "_": continue
+          if not computed:
+            usage(g, pi, body, false, &refd, &naked)
+            computed = true
+          let o = t2.obj_of(g, pi, x)
+          if (o >= 0 and refd.get(o, false)) or naked:
+            t2.issue(g, pi, &out, x, t.pos[x], "nonamedreturns", "named return " + q(t2.nm(g, pi, x)) + " with type " + q(t2.expr_string(g, pi, t.b[f])) + " must not be referenced or used by a naked return")
+      continue
+    var have = false
+    var dused: {Int: Bool} = {}
+    var assigned: {Int: Bool} = {}
+    var ret_res = false
+    for f in ast.items(t, res):
+      if t.a[f] <= 0 or ast.count(t, t.a[f]) == 0: continue
+      let is_err = errf.get(f, false)
+      for x in ast.items(t, t.a[f]):
+        if t2.nm(g, pi, x) == "_": continue
+        if not in_defer and is_err:
+          if not have:
+            defer_usage(g, pi, body, false, &dused, &assigned, &ret_res)
+            have = true
+          let o = t2.obj_of(g, pi, x)
+          if o >= 0 and dused.get(o, false) and (assigned.get(o, false) or ret_res): continue
+        t2.issue(g, pi, &out, x, t.pos[x], "nonamedreturns", "named return " + q(t2.nm(g, pi, x)) + " with type " + q(t2.expr_string(g, pi, t.b[f])) + " found")
+
+# strconv.Quote for the names and types it prints (no control characters in them)
+fn q(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn mark(g: tc.Prog, pi: Int, x: Int, var m: {Int: Bool}):
+  if t2.k(g, pi, x) != ast.N_IDENT: return
+  let o = t2.obj_of(g, pi, x)
+  if o >= 0: m[o] = true
+
+fn defer_usage(g: tc.Prog, pi: Int, body: Int, in_closure: Bool, var dused: {Int: Bool}, var assigned: {Int: Bool}, var ret_res: Bool):
+  let t = g.pk[pi].t
+  let ns = vet.preorder(t, [body])
+  var skip_to = -1
+  var i = 0
+  while i < ns.len:
+    let n = ns[i]
+    let kk = t.k[n]
+    if kk == ast.N_ASSIGN:
+      for x in ast.items(t, t.a[n]): mark(g, pi, x, &assigned)
+    elif kk == ast.N_RANGE:
+      if t.f[n] == T_ASSIGN:
+        if t.a[n] > 0: mark(g, pi, t.a[n], &assigned)
+        if t.b[n] > 0: mark(g, pi, t.b[n], &assigned)
+    elif kk == ast.N_RETURN:
+      if not in_closure and t.a[n] > 0 and ast.count(t, t.a[n]) > 0: ret_res = true
+    elif kk == ast.N_DEFER:
+      let fun = t.a[t.a[n]]
+      if fun > 0 and t.k[fun] == ast.N_FUNCLIT:
+        for y in vet.preorder(t, [t.b[fun]]):
+          if t.k[y] == ast.N_IDENT:
+            let o = t2.obj_of(g, pi, y)
+            if o >= 0: dused[o] = true
+    elif kk == ast.N_FUNCLIT:
+      defer_usage(g, pi, t.b[n], true, &dused, &assigned, &ret_res)
+      i = skip(ns, i, t.end[n], t)
+      continue
+    i += 1
+
+# the index after node ns[i]'s subtree (its descendants end by end)
+fn skip(ns: [Int], i: Int, end: Int, t: ast.Ast) -> Int:
+  var j = i + 1
+  let start = t.pos[ns[i]]
+  while j < ns.len and t.pos[ns[j]] >= start and t.end[ns[j]] <= end and ns[j] > 0: j += 1
+  return j
+
+fn usage(g: tc.Prog, pi: Int, body: Int, in_closure: Bool, var refd: {Int: Bool}, var naked: Bool):
+  let t = g.pk[pi].t
+  let ns = vet.preorder(t, [body])
+  var i = 0
+  while i < ns.len:
+    let n = ns[i]
+    let kk = t.k[n]
+    if kk == ast.N_IDENT:
+      let o = t2.obj_of(g, pi, n)
+      if o >= 0: refd[o] = true
+    elif kk == ast.N_SELECTOR:
+      # (the selected name is an identifier in go/ast too)
+      let o = t2.obj_of(g, pi, n)
+      if o >= 0: refd[o] = true
+    elif kk == ast.N_RETURN:
+      if not in_closure and (t.a[n] <= 0 or ast.count(t, t.a[n]) == 0): naked = true
+    elif kk == ast.N_FUNCLIT:
+      usage(g, pi, t.b[n], true, &refd, &naked)
+      i = skip(ns, i, t.end[n], t)
+      continue
+    i += 1

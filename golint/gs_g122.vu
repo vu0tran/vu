@@ -1,0 +1,166 @@
+# gosec v2.29.0's G122 (analyzers/walk_symlink_race.go): in a callback given to
+# filepath.Walk/WalkDir or fs.WalkDir, a filesystem call (os.Open, os.Remove, ...) on a path that
+# depends on the callback's path parameter. One issue per call position.
+
+import tc
+import gossa
+import gs_core
+import gs_ssautil
+import gs_g118
+from gossa import S, V_FUNC, I_PHI, I_CALL, I_GO, I_DEFER, I_UNOP, I_BINOP, I_CHANGETYPE, I_CONVERT, I_MAKEIFACE, I_MAKECLOSURE, I_EXTRACT, I_STORE, I_FIELDADDR, I_FIELD, I_INDEXADDR, I_INDEX, I_SLICE, I_TYPEASSERT
+from gs_core import MEDIUM, HIGH
+from scan import T_MUL
+
+const MAX_DEPTH = 20
+
+# collectAnalyzerFunctions: SrcFuncs, then (breadth first) the functions their closures make and
+# their calls call statically
+fn analyzer_funcs(s: S, src: [Int]) -> [Int]:
+  var seen: {Int: Bool} = {}
+  var all: [Int] = []
+  for f in src:
+    if not (f in seen):
+      seen[f] = true
+      all.push(f)
+  var i = 0
+  while i < all.len:
+    let f = all[i]
+    i += 1
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        var nf = -1
+        if s.vk[x] == I_MAKECLOSURE:
+          let fv = s.vops[x][0]
+          if fv >= 0 and s.vk[fv] == V_FUNC: nf = s.vi[fv]
+        elif gs_g118.is_call_instr(s, x): nf = gossa.static_callee(s, x)
+        if nf >= 0 and not (nf in seen):
+          seen[nf] = true
+          all.push(nf)
+  return all
+
+fn walk_arg(g: tc.Prog, s: S, c: Int) -> Int:
+  let fi = gossa.static_callee(s, c)
+  if fi < 0: return -1
+  let pk = gs_g118.callee_pkg(g, s, fi)
+  let name = s.fns[fi].name
+  if pk == "path/filepath" and (name == "Walk" or name == "WalkDir"): return 1
+  if pk == "io/fs" and name == "WalkDir": return 2
+  return -1
+
+fn sink_args(g: tc.Prog, s: S, c: Int) -> [Int]:
+  let fi = gossa.static_callee(s, c)
+  if fi < 0: return []
+  let pk = gs_g118.callee_pkg(g, s, fi)
+  if pk == "": return []
+  # (os.Root's methods are root-scoped)
+  let rt = s.fns[fi].recv_t
+  if rt > 0:
+    var t = rt
+    if g.tk[t] == tc.TY_PTR: t = g.ta[t]
+    if gs_g118.named_is(g, t, "os", "Root"): return []
+  let name = s.fns[fi].name
+  if pk == "os":
+    if name in ["Open", "OpenFile", "Create", "WriteFile", "ReadFile", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Chmod", "Chown", "Lchown", "Chtimes"]: return [0]
+    if name in ["Rename", "Symlink", "Link"]: return [0, 1]
+  elif pk == "io/ioutil":
+    if name == "ReadFile" or name == "WriteFile": return [0]
+  return []
+
+# dependencyChecker.dependsOnDepth (one checker per question, memo and visiting by value)
+type Dc:
+  memo: {Int: Bool}
+  visiting: {Int: Bool}
+
+fn dep(s: S, var d: Dc, v: Int, target: Int, depth: Int) -> Bool:
+  if v < 0 or target < 0 or depth > MAX_DEPTH: return false
+  if v == target: return true
+  if v in d.memo: return d.memo[v]
+  if v in d.visiting: return false
+  d.visiting[v] = true
+  var r = false
+  let k = s.vk[v]
+  let ops = s.vops[v]
+  if k == I_CHANGETYPE or k == I_MAKEIFACE or k == I_TYPEASSERT or k == I_UNOP or k == I_FIELDADDR or k == I_FIELD or k == I_EXTRACT:
+    r = dep(s, &d, ops[0], target, depth + 1)
+  elif k == I_INDEXADDR or k == I_INDEX:
+    r = dep(s, &d, ops[0], target, depth + 1) or dep(s, &d, ops[1], target, depth + 1)
+  elif k == I_SLICE:
+    for o in ops:
+      if o >= 0 and dep(s, &d, o, target, depth + 1):
+        r = true
+        break
+  elif k == I_PHI:
+    for e in ops:
+      if dep(s, &d, e, target, depth + 1):
+        r = true
+        break
+  elif k == I_CALL:
+    for o in ops:
+      if o >= 0 and dep(s, &d, o, target, depth + 1):
+        r = true
+        break
+  d.visiting.remove(v)
+  d.memo[v] = r
+  return r
+
+fn path_depends(s: S, v: Int, target: Int, depth: Int, var visited: {Int: Bool}) -> Bool:
+  if v < 0 or target < 0 or depth > MAX_DEPTH: return false
+  if v == target: return true
+  if v in visited: return false
+  visited[v] = true
+  var d = Dc({}, {})
+  if dep(s, &d, v, target, depth): return true
+  let k = s.vk[v]
+  let ops = s.vops[v]
+  if k == I_BINOP: return path_depends(s, ops[0], target, depth + 1, &visited) or path_depends(s, ops[1], target, depth + 1, &visited)
+  if k == I_CONVERT: return path_depends(s, ops[0], target, depth + 1, &visited)
+  if k == I_UNOP:
+    if path_depends(s, ops[0], target, depth + 1, &visited): return true
+    if s.vi[v] == T_MUL and ops[0] >= 0:
+      for r in gs_g118.live_refs(s, ops[0]):
+        if s.vk[r] == I_STORE and s.vops[r][0] == ops[0]:
+          if path_depends(s, s.vops[r][1], target, depth + 1, &visited): return true
+  if k == I_CALL:
+    for i in 1..ops.len:
+      if path_depends(s, ops[i], target, depth + 1, &visited): return true
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  var seen: {Int: Bool} = {}
+  var src: [Int] = []
+  for f in c.funcs: src.push(f)
+  let funcs = analyzer_funcs(s, src)
+  for f in funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if not gs_g118.is_call_instr(s, x): continue
+        let ai = walk_arg(g, s, x)
+        if ai < 0 or ai + 1 >= s.vops[x].len: continue
+        var r = gs_g118.Rf({}, 0)
+        var cbs: [Int] = []
+        gs_g118.resolve_funcs(s, &r, s.vops[x][ai + 1], &cbs)
+        var useen: {Int: Bool} = {}
+        for cb in cbs:
+          if cb in useen: continue
+          useen[cb] = true
+          if s.fns[cb].params.len == 0: continue
+          let pp = s.fns[cb].params[0]
+          let pu = tc.under(&g, fs, s.vt[pp])
+          if pu != tc.B_STRING: continue
+          scan_callback(g, s, &c, &seen, cb, pp)
+
+fn scan_callback(g: tc.Prog, s: S, var c: gs_ssautil.Ctx, var seen: {Int: Bool}, cb: Int, pp: Int):
+  for b in s.fns[cb].blocks:
+    for x in gs_ssautil.instrs(s, b):
+      if not gs_g118.is_call_instr(s, x): continue
+      for idx in sink_args(g, s, x):
+        if idx + 1 >= s.vops[x].len: continue
+        var visited: {Int: Bool} = {}
+        if path_depends(s, s.vops[x][idx + 1], pp, 0, &visited):
+          let pos = s.vpos[x]
+          if pos >= 0:
+            let key = s.fns[cb].file * 1000000000 + pos
+            if not (key in seen):
+              seen[key] = true
+              gs_ssautil.report(&c, s, cb, pos, "G122", "Filesystem operation in filepath.Walk/WalkDir callback uses race-prone path; consider root-scoped APIs (e.g. os.Root) to prevent symlink TOCTOU traversal", HIGH, MEDIUM)
+          break

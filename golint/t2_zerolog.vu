@@ -1,0 +1,125 @@
+# zerologlint (github.com/ykadowak/zerologlint v0.1.5) over the package's SSA: zerolog events (from
+# github.com/rs/zerolog/log's functions or a zerolog.Logger's methods) never dispatched with Send,
+# Msg, Msgf or MsgFunc.
+
+import ast
+import tc
+import pkg
+import gossa
+import t2
+import t2_noctx
+from gossa import S, V_FUNC, I_CALL, I_DEFER, I_PHI
+
+type Z:
+  events: {Int: Bool}
+  later: {Int: Bool}
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var out: [pkg.Issue]):
+  var z = Z({}, {})
+  for f in t2.src_funcs(g, s):
+    for b in s.fns[f].blocks:
+      for x in s.bins[b]:
+        if s.vdead[x]: continue
+        if s.vk[x] == I_CALL or s.vk[x] == I_DEFER: inspect(&g, fs, s, &z, x)
+  for x in z.events:
+    if x in z.later: continue
+    let fi = s.vfn[x]
+    out.push(pkg.Issue(s.fns[fi].file, s.vpos[x], "zerologlint", "must be dispatched by Msg or Send method", out.len))
+
+fn is_event(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  if v < 0: return false
+  return t2.tstr(&g, fs, s.vt[v]).endswith("github.com/rs/zerolog.Event")
+
+# a function value's type string ends with zerolog.Event: one unnamed result of that type
+fn returns_event(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  if not is_event(&g, fs, s, v): return false
+  let o = s.fns[s.vi[v]].obj
+  return o < 0 or not named_results(g, o)
+
+fn named_results(g: tc.Prog, o: Int) -> Bool:
+  let pi = g.opkg[o]
+  let d = g.odecl[o]
+  if pi < 0 or d <= 0: return false
+  let t = g.pk[pi].t
+  if t.k[d] != ast.N_FUNCDECL: return false
+  let ft = t.c[d]
+  if ft <= 0 or t.c[ft] <= 0: return false
+  for f in ast.items(t, t.c[ft]):
+    if t.a[f] > 0: return true
+  return false
+
+fn in_log_pkg(g: tc.Prog, s: S, v: Int) -> Bool:
+  let o = s.fns[s.vi[v]].obj
+  if o < 0 or g.opkg[o] < 0: return false
+  # (an instantiation's Package is nil)
+  if "[" in s.fns[s.vi[v]].name: return false
+  return t2.pkg_path(g, g.opkg[o]).endswith("github.com/rs/zerolog/log")
+
+fn logger_recv(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  let f = s.vi[v]
+  let rt = s.fns[f].recv_t
+  if rt <= 0: return false
+  let nm = s.fns[f].name
+  if nm.endswith("$bound") or nm.endswith("$thunk"): return false
+  return t2.tstr(&g, fs, rt).endswith("zerolog.Logger")
+
+fn is_dispatch(s: S, f: Int) -> Bool:
+  if f < 0: return false
+  let m = s.fns[f].name
+  return m == "Send" or m == "Msg" or m == "Msgf" or m == "MsgFunc"
+
+fn dispatches(var g: tc.Prog, fs: Fs, s: S, x: Int) -> Bool:
+  if not is_dispatch(s, t2_noctx.static_callee(s, x)): return false
+  let ops = s.vops[x]
+  for i in 1..ops.len:
+    if is_event(&g, fs, s, ops[i]): return true
+  return false
+
+fn inspect(var g: tc.Prog, fs: Fs, s: S, var z: Z, x: Int):
+  let ops = s.vops[x]
+  let v = ops[0]
+  if v >= 0 and s.vk[v] == V_FUNC and s.vi[x] < 0:
+    if in_log_pkg(g, s, v) or logger_recv(&g, fs, s, v):
+      if returns_event(&g, fs, s, v):
+        z.events[x] = true
+        return
+  let f = t2_noctx.static_callee(s, x)
+  if f < 0: return
+  if not is_dispatch(s, f):
+    var ret = true
+    for prm in s.fns[f].params:
+      if is_event(&g, fs, s, prm):
+        for b in s.fns[f].blocks:
+          for y in s.bins[b]:
+            if s.vdead[y]: continue
+            if (s.vk[y] == I_CALL or s.vk[y] == I_DEFER) and dispatches(&g, fs, s, y): ret = false
+    if ret: return
+  for i in 1..ops.len:
+    let a = ops[i]
+    if not is_event(&g, fs, s, a): continue
+    if s.vk[a] == I_PHI:
+      for e in s.vops[a]:
+        var seen: {Int: Bool} = {}
+        dfs_edge(&g, fs, s, &z, e, &seen, 0)
+    else:
+      let r = root(&g, fs, s, a)
+      z.events.remove(r)
+
+fn dfs_edge(var g: tc.Prog, fs: Fs, s: S, var z: Z, v: Int, var seen: {Int: Bool}, cnt: Int):
+  if cnt > 100: return
+  if v in seen: return
+  seen[v] = true
+  let r = root(&g, fs, s, v)
+  if r < 0 or s.vk[r] != I_PHI:
+    z.later[r] = true
+    return
+  for e in s.vops[r]: dfs_edge(&g, fs, s, &z, e, &seen, cnt + 1)
+
+fn root(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Int:
+  var x = v
+  while x >= 0 and s.vk[x] == I_CALL:
+    let ops = s.vops[x]
+    if ops.len < 2: return x
+    if not is_event(&g, fs, s, ops[1]): return x
+    x = ops[1]
+  return x

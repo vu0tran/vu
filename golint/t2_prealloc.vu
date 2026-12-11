@@ -1,0 +1,828 @@
+# prealloc (alexkohler/prealloc v1.1.0): slices that could be preallocated, with the capacity it
+# works out (expressions built and printed as go/format prints them). The expressions it builds go
+# into a copy of the package's tree (x), so the original's node numbers stay valid in both.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import format
+import t2
+from scan import T_INT, T_STRING, T_ADD, T_SUB, T_MUL, T_QUO, T_AND, T_OR, T_XOR, T_LAND, T_LOR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_ASSIGN, T_ADD_ASSIGN, T_SUB_ASSIGN, T_INC, T_DEC
+
+type Decl:
+  name: Str
+  node: Int
+  level: Int
+  len_expr: Int
+  exclude: Bool = false
+  has_return: Bool = false
+  assigning: Bool = false
+  detached: Bool = false
+
+type App:
+  index: Int
+  count: Int
+  live: Bool = true
+
+type V:
+  pi: Int
+  simple: Bool
+  ranges: Bool
+  fors: Bool
+  decls: [Decl]
+  apps: [App]
+  loop_vars: [Int]
+  level: Int = 0
+  has_return: Bool = false
+  has_goto: Bool = false
+  has_branch: Bool = false
+  x: ast.Ast
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  var v = V(pi, t2.sbool(c, "prealloc", "simple", true), t2.sbool(c, "prealloc", "range-loops", true), t2.sbool(c, "prealloc", "for-loops", false), [], [], [], 0, false, false, false, copy(g.pk[pi].t))
+  var roots: [Int] = []
+  for r in g.pk[pi].roots: roots.push(r)
+  for r in roots: walk(&g, fs, &v, r, &out)
+
+# ---- the walk (ast.Walk with the visitor's Visit)
+
+fn walk(var g: tc.Prog, fs: Fs, var v: V, n: Int, var out: [pkg.Issue]):
+  if n <= 0: return
+  if visit(&g, fs, &v, n, &out): walk_kids(&g, fs, &v, n, &out)
+
+fn walk_kids(var g: tc.Prog, fs: Fs, var v: V, n: Int, var out: [pkg.Issue]):
+  var st: [Int] = []
+  vet.push_kids(v.x, n, &st)
+  var i = st.len - 1
+  while i >= 0:
+    walk(&g, fs, &v, st[i], &out)
+    i -= 1
+
+fn kids_of(v: V, l: Int) -> [Int]:
+  if l <= 0: return []
+  return ast.items(v.x, l)
+
+# Visit: whether to walk n's children.
+fn visit(var g: tc.Prog, fs: Fs, var v: V, n: Int, var out: [pkg.Issue]) -> Bool:
+  let kk = v.x.k[n]
+  if kk == ast.N_FUNCDECL:
+    let body = v.x.d[n]
+    if body <= 0: return false
+    v.level = 0
+    v.has_return = false
+    v.has_goto = false
+    walk(&g, fs, &v, body, &out)
+    return false
+  if kk == ast.N_FUNCLIT:
+    let body = v.x.b[n]
+    if body <= 0: return false
+    let was_ret = v.has_return
+    let was_goto = v.has_goto
+    v.has_return = false
+    walk(&g, fs, &v, body, &out)
+    v.has_return = was_ret
+    v.has_goto = was_goto
+    return false
+  if kk == ast.N_BLOCK:
+    block(&g, fs, &v, n, &out)
+    return false
+  if kk == ast.N_VALUESPEC:
+    value_spec(&g, fs, &v, n)
+    return true
+  if kk == ast.N_ASSIGN: return assign(&g, fs, &v, n)
+  if kk == ast.N_CALL:
+    call(&g, fs, &v, n)
+    return true
+  if kk == ast.N_RANGE: return walk_range(&g, fs, &v, n, &out)
+  if kk == ast.N_FOR: return walk_for(&g, fs, &v, n, &out)
+  if kk == ast.N_SWITCH or kk == ast.N_TYPESWITCH:
+    switch_body(&g, fs, &v, n, v.x.c[n], &out)
+    return false
+  if kk == ast.N_SELECT:
+    switch_body(&g, fs, &v, n, v.x.a[n], &out)
+    return false
+  if kk == ast.N_RETURN:
+    if not v.simple: return false
+    v.has_return = true
+    for ai in 0..v.apps.len:
+      if v.apps[ai].live: v.decls[v.apps[ai].index].has_return = true
+    return true
+  if kk == ast.N_BRANCH:
+    if not v.simple: return false
+    if v.x.a[n] > 0: v.has_goto = true
+    else: v.has_branch = true
+    return true
+  return true
+
+# walkSwitchSelect: Walk(body), the body being the statement's BlockStmt (its clauses)
+fn switch_body(var g: tc.Prog, fs: Fs, var v: V, n: Int, body: Int, var out: [pkg.Issue]):
+  let had = v.has_branch
+  v.has_branch = false
+  block_of(&g, fs, &v, kids_of(v, body), n, &out)
+  v.has_branch = had
+
+fn block(var g: tc.Prog, fs: Fs, var v: V, n: Int, var out: [pkg.Issue]):
+  block_of(&g, fs, &v, kids_of(v, v.x.a[n]), n, &out)
+
+# A BlockStmt's visit: its statements walked a level deeper, then the slices declared in it reported.
+fn block_of(var g: tc.Prog, fs: Fs, var v: V, stmts: [Int], n: Int, var out: [pkg.Issue]):
+  let decl_idx = v.decls.len
+  var app_idx = v.apps.len
+  v.level += 1
+  for s in stmts: walk(&g, fs, &v, s, &out)
+  v.level -= 1
+  for i in decl_idx..v.decls.len:
+    if v.decls[i].exclude or v.has_goto: continue
+    var cap = v.decls[i].len_expr
+    for j in app_idx..v.apps.len:
+      if v.apps[j].live and v.apps[j].index == i: cap = add_expr(&v.x, cap, v.apps[j].count)
+    if cap == v.decls[i].len_expr: continue
+    var cv = 0
+    if int_value(v.x, cap, &cv) and cv <= 0: continue
+    var msg = "Consider preallocating " + v.decls[i].name
+    if cap > 0: msg += " with capacity " + format.expr(v.x, cap)
+    let dn = v.decls[i].node
+    t2.issue(g, v.pi, &out, dn, g.pk[v.pi].t.pos[dn], "prealloc", msg)
+  v.decls.truncate(decl_idx)
+  for i in app_idx..v.apps.len:
+    if v.apps[i].live:
+      if v.apps[i].index >= decl_idx: v.apps[i].live = false
+      else: app_idx = i + 1
+  v.apps.truncate(app_idx)
+
+fn new_decl(var v: V, name: Str, node: Int, len_expr: Int):
+  v.decls.push(Decl(name + "", node, v.level, len_expr))
+
+fn is_arr_or_slice(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let u = t2.under(&g, fs, t)
+  return u > 0 and (g.tk[u] == tc.TY_ARRAY or g.tk[u] == tc.TY_SLICE)
+
+fn value_spec(var g: tc.Prog, fs: Fs, var v: V, s: Int):
+  let te = v.x.b[s]
+  var arr = false
+  if te > 0:
+    let tt = t2.ty(&g, fs, v.pi, te)
+    arr = is_arr_or_slice(&g, fs, tt)
+  let names = kids_of(v, v.x.a[s])
+  let vals = kids_of(v, v.x.c[s])
+  for i in 0..names.len:
+    var le = 0
+    if i >= vals.len:
+      if not arr: continue
+      le = int_expr(&v.x, 0)
+    else:
+      le = create_array(&g, fs, &v, vals[i])
+      if le <= 0:
+        if not is_ident_name(v.x, vals[i], "nil"): continue
+        le = int_expr(&v.x, 0)
+    let nmv = v.x.names[v.x.s[names[i]]] + ""
+    new_decl(&v, nmv, s, le)
+
+fn assign(var g: tc.Prog, fs: Fs, var v: V, s: Int) -> Bool:
+  let lhs = kids_of(v, v.x.a[s])
+  let rhs = kids_of(v, v.x.b[s])
+  if v.loop_vars.len > 0:
+    if lhs.len == rhs.len:
+      for i in 0..lhs.len:
+        if has_any(v.x, rhs[i], v.loop_vars): v.loop_vars.push(lhs[i])
+    elif rhs.len == 1 and has_any(v.x, rhs[0], v.loop_vars):
+      for l in lhs: v.loop_vars.push(l)
+  if lhs.len != rhs.len: return false
+  for i in 0..lhs.len:
+    let id = lhs[i]
+    if v.x.k[id] != ast.N_IDENT: continue
+    let name = v.x.names[v.x.s[id]] + ""
+    let le = create_array(&g, fs, &v, rhs[i])
+    if le > 0:
+      new_decl(&v, name, s, le)
+      continue
+    var di = -1
+    var j = v.decls.len - 1
+    while j >= 0:
+      if v.decls[j].name == name:
+        di = j
+        break
+      j -= 1
+    if di < 0: continue
+    let r = rhs[i]
+    let rk = v.x.k[r]
+    if rk == ast.N_IDENT:
+      if v.x.f[s] == T_ASSIGN and v.x.names[v.x.s[r]] == "nil":
+        let z = int_expr(&v.x, 0)
+        new_decl(&v, name, s, z)
+        continue
+    elif rk == ast.N_CALL:
+      let args = kids_of(v, v.x.b[r])
+      if args.len >= 2 and not v.decls[di].has_return and v.decls[di].level == v.level:
+        if is_ident_name(v.x, v.x.a[r], "append"):
+          if v.x.k[args[0]] == ast.N_IDENT and v.x.names[v.x.s[args[0]]] == name:
+            v.decls[di].assigning = true
+            continue
+    v.decls[di].exclude = true
+  return true
+
+fn call(var g: tc.Prog, fs: Fs, var v: V, s: Int):
+  if not is_ident_name(v.x, v.x.a[s], "append"): return
+  let args = kids_of(v, v.x.b[s])
+  if args.len < 2: return
+  let a0 = args[0]
+  if v.x.k[a0] != ast.N_IDENT: return
+  let name = v.x.names[v.x.s[a0]] + ""
+  var di = -1
+  var j = v.decls.len - 1
+  while j >= 0:
+    if v.decls[j].name == name:
+      di = j
+      break
+    j -= 1
+  if di < 0: return
+  if v.decls[di].exclude: return
+  if v.decls[di].has_return or v.decls[di].level != v.level or v.decls[di].detached:
+    v.decls[di].exclude = true
+    return
+  let ce = append_count(&g, fs, &v, s)
+  if ce > 0 and (has_any(v.x, ce, v.loop_vars) or has_var_ref(v.x, ce, name)):
+    v.decls[di].exclude = true
+    return
+  if v.decls[di].assigning: v.decls[di].assigning = false
+  else: v.decls[di].detached = true
+  v.apps.push(App(di, ce))
+
+# the loops' shared end: exclude the slices appended in the loop, or multiply their appends
+fn loop_end(var v: V, app_idx: Int, exclude: Bool, loop_count: Int):
+  if exclude:
+    for i in app_idx..v.apps.len:
+      if v.apps[i].live: v.decls[v.apps[i].index].exclude = true
+    return
+  for i in 0..v.decls.len:
+    if v.decls[i].exclude: continue
+    var prev = -1
+    var j = v.apps.len - 1
+    while j >= app_idx:
+      if v.apps[j].live and v.apps[j].index == i:
+        if prev < 0:
+          if loop_count <= 0: v.apps[j].count = 0
+          elif has_var_ref(v.x, loop_count, v.decls[i].name):
+            v.decls[i].exclude = true
+            break
+        else:
+          v.apps[j].count = add_expr(&v.x, v.apps[j].count, v.apps[prev].count)
+          v.apps[prev].live = false
+        prev = j
+      j -= 1
+    if prev >= 0: v.apps[prev].count = mul_expr(&v.x, v.apps[prev].count, loop_count)
+
+fn walk_range(var g: tc.Prog, fs: Fs, var v: V, s: Int, var out: [pkg.Issue]) -> Bool:
+  if v.decls.len == 0: return true
+  let body = v.x.d[s]
+  if body <= 0: return false
+  let app_idx = v.apps.len
+  let had = v.has_branch
+  v.has_branch = false
+  v.level -= 1
+  let vars_idx = v.loop_vars.len
+  if v.x.a[s] > 0: v.loop_vars.push(v.x.a[s])
+  if v.x.b[s] > 0: v.loop_vars.push(v.x.b[s])
+  walk(&g, fs, &v, body, &out)
+  v.level += 1
+  v.loop_vars.truncate(vars_idx)
+  var exclude = not v.ranges or v.has_return or v.has_goto or v.has_branch
+  var lc = 0
+  if not exclude:
+    var ok = true
+    lc = range_count(&g, fs, &v, s, &ok)
+    exclude = not ok
+  loop_end(&v, app_idx, exclude, lc)
+  v.has_branch = had
+  return false
+
+fn walk_for(var g: tc.Prog, fs: Fs, var v: V, s: Int, var out: [pkg.Issue]) -> Bool:
+  if v.decls.len == 0: return true
+  let body = v.x.d[s]
+  if body <= 0: return false
+  let app_idx = v.apps.len
+  let had = v.has_branch
+  v.has_branch = false
+  v.level -= 1
+  let vars_idx = v.loop_vars.len
+  let init = v.x.a[s]
+  if init > 0 and v.x.k[init] == ast.N_ASSIGN:
+    for l in kids_of(v, v.x.a[init]): v.loop_vars.push(l)
+  walk(&g, fs, &v, body, &out)
+  v.level += 1
+  v.loop_vars.truncate(vars_idx)
+  var exclude = not v.fors or v.has_return or v.has_goto or v.has_branch
+  var lc = 0
+  if not exclude:
+    var ok = true
+    lc = for_count(&v, s, &ok)
+    exclude = not ok
+  loop_end(&v, app_idx, exclude, lc)
+  v.has_branch = had
+  return false
+
+# isCreateArray: the length a slice is created with ([]T{...}, []T(nil), make([]T, n)), or 0
+fn create_array(var g: tc.Prog, fs: Fs, var v: V, e: Int) -> Int:
+  let kk = v.x.k[e]
+  if kk == ast.N_COMPOSITE:
+    let et = t2.ty(&g, fs, v.pi, e)
+    if is_arr_or_slice(&g, fs, et): return int_expr(&v.x, ast.count(v.x, v.x.b[e]))
+  elif kk == ast.N_CALL:
+    let args = kids_of(v, v.x.b[e])
+    if args.len == 1:
+      if not is_ident_name(v.x, args[0], "nil"): return 0
+      let ft = t2.ty(&g, fs, v.pi, v.x.a[e])
+      if ft > 0:
+        let u = t2.under(&g, fs, ft)
+        if u > 0 and g.tk[u] == tc.TY_SLICE: return int_expr(&v.x, 0)
+    elif args.len == 2:
+      if is_ident_name(v.x, v.x.a[e], "make"): return args[1]
+  return 0
+
+fn is_ident_name(x: ast.Ast, e: Int, name: Str) -> Bool:
+  return e > 0 and x.k[e] == ast.N_IDENT and x.names[x.s[e]] == name
+
+fn is_int_t(t: Int) -> Bool:
+  return (t >= tc.B_INT and t <= tc.B_UINTPTR) or t == tc.B_UINT_ or t == tc.B_URUNE
+
+fn is_str_t(t: Int) -> Bool:
+  return t == tc.B_STRING or t == tc.B_USTRING
+
+fn str_lit_len(x: ast.Ast, e: Int) -> Int:
+  if e > 0 and x.k[e] == ast.N_BASICLIT and x.f[e] == T_STRING: return tc.unquote(x.names[x.s[e]]).len
+  return -1
+
+# the expression x.High - Low of a slice expression, or len(x)
+fn slice_or_len(var v: V, x: Int) -> Int:
+  if v.x.k[x] == ast.N_SLICE:
+    var high = v.x.c[x]
+    if high <= 0: high = len_call(&v.x, v.x.a[x])
+    if v.x.b[x] > 0: return sub_expr(&v.x, high, v.x.b[x])
+    return high
+  return len_call(&v.x, x)
+
+fn range_count(var g: tc.Prog, fs: Fs, var v: V, s: Int, var ok: Bool) -> Int:
+  let sx = v.x.c[s]
+  var x = sx
+  if has_any(v.x, x, v.loop_vars):
+    ok = false
+    return 0
+  if v.x.k[x] == ast.N_CALL:
+    let args = kids_of(v, v.x.b[x])
+    if args.len == 1:
+      if v.x.k[v.x.a[x]] == ast.N_ARRAYTYPE: x = args[0]
+    elif args.len >= 2:
+      if is_ident_name(v.x, v.x.a[x], "append"):
+        let sl = slice_length(&g, fs, &v, args[0])
+        let ac = append_count(&g, fs, &v, x)
+        return add_expr(&v.x, sl, ac)
+  let xt = t2.ty(&g, fs, v.pi, x)
+  var u = 0
+  if xt > 0: u = t2.under(&g, fs, xt)
+  if u <= 0: return 0
+  let uk = g.tk[u]
+  if uk == tc.TY_CHAN or uk == tc.TY_FUNC:
+    ok = false
+    return 0
+  if uk == tc.TY_ARRAY:
+    if v.x.k[sx] == ast.N_COMPOSITE and g.tb[u] >= 0: return int_expr(&v.x, g.tb[u])
+  elif uk == tc.TY_SLICE:
+    if v.x.k[sx] == ast.N_COMPOSITE: return int_expr(&v.x, ast.count(v.x, v.x.b[sx]))
+  elif uk == tc.TY_MAP:
+    if v.x.k[x] == ast.N_COMPOSITE: return int_expr(&v.x, ast.count(v.x, v.x.b[x]))
+  elif uk == tc.TY_PTR:
+    let el = g.ta[u]
+    if el <= 0 or g.tk[el] != tc.TY_ARRAY: return 0
+    if v.x.k[x] == ast.N_UNARY and v.x.f[x] == T_AND:
+      if v.x.k[v.x.a[x]] == ast.N_COMPOSITE and g.tb[el] >= 0: return int_expr(&v.x, g.tb[el])
+  elif uk == tc.TY_BASIC:
+    if is_str_t(u):
+      let n = str_lit_len(v.x, x)
+      if n >= 0: return int_expr(&v.x, n)
+  else: return 0
+  if has_call(v.x, x): return 0
+  if uk == tc.TY_BASIC:
+    if is_int_t(u): return x
+    if not is_str_t(u): return 0
+  return slice_or_len(&v, x)
+
+fn append_count(var g: tc.Prog, fs: Fs, var v: V, call: Int) -> Int:
+  let args = kids_of(v, v.x.b[call])
+  if v.x.f[call] == 1: return slice_length(&g, fs, &v, args[1])
+  return int_expr(&v.x, args.len - 1)
+
+fn slice_length(var g: tc.Prog, fs: Fs, var v: V, e0: Int) -> Int:
+  var e = e0
+  if v.x.k[e] == ast.N_CALL:
+    let args = kids_of(v, v.x.b[e])
+    if args.len == 1:
+      if v.x.k[v.x.a[e]] == ast.N_ARRAYTYPE: e = args[0]
+    elif args.len >= 2:
+      if is_ident_name(v.x, v.x.a[e], "append"):
+        let sl = slice_length(&g, fs, &v, args[0])
+        let ac = append_count(&g, fs, &v, e)
+        return add_expr(&v.x, sl, ac)
+  let xt = t2.ty(&g, fs, v.pi, e)
+  if xt <= 0: return 0
+  let u = t2.under(&g, fs, xt)
+  if u <= 0: return 0
+  let uk = g.tk[u]
+  if uk == tc.TY_ARRAY or uk == tc.TY_SLICE:
+    if v.x.k[e] == ast.N_COMPOSITE: return int_expr(&v.x, ast.count(v.x, v.x.b[e]))
+  elif uk == tc.TY_BASIC:
+    if is_str_t(u):
+      let n = str_lit_len(v.x, e)
+      if n >= 0: return int_expr(&v.x, n)
+  else: return 0
+  if has_call(v.x, e): return 0
+  return slice_or_len(&v, e)
+
+fn for_count(var v: V, s: Int, var ok: Bool) -> Int:
+  let init = v.x.a[s]
+  let cond = v.x.b[s]
+  let post = v.x.c[s]
+  if init <= 0 or cond <= 0 or post <= 0:
+    ok = false
+    return 0
+  if has_any(v.x, init, v.loop_vars) or has_any(v.x, cond, v.loop_vars):
+    ok = false
+    return 0
+  if v.x.k[init] != ast.N_ASSIGN: return 0
+  let ilhs = kids_of(v, v.x.a[init])
+  let irhs = kids_of(v, v.x.b[init])
+  if ilhs.len != irhs.len: return 0
+  for i in 0..ilhs.len:
+    let iid = ilhs[i]
+    if v.x.k[iid] != ast.N_IDENT: continue
+    let name = v.x.names[v.x.s[iid]] + ""
+    var reverse = false
+    var step = 0
+    let pk = v.x.k[post]
+    if pk == ast.N_INCDEC:
+      if is_ident_name(v.x, v.x.a[post], name):
+        reverse = v.x.f[post] == T_DEC
+        step = int_expr(&v.x, 1)
+    elif pk == ast.N_ASSIGN:
+      let pl = kids_of(v, v.x.a[post])
+      let pr = kids_of(v, v.x.b[post])
+      if pl.len != pr.len: return 0
+      for j in 0..pl.len:
+        if not is_ident_name(v.x, pl[j], name): continue
+        let tok = v.x.f[post]
+        if tok == T_ADD_ASSIGN or tok == T_SUB_ASSIGN:
+          step = pr[j]
+          reverse = tok == T_SUB_ASSIGN
+        elif tok == T_ASSIGN:
+          let rb = pr[j]
+          if v.x.k[rb] == ast.N_BINARY:
+            # (as upstream: reverse = s.Tok == token.SUB, never true here)
+            reverse = false
+            if v.x.f[rb] == T_ADD or reverse:
+              if is_ident_name(v.x, v.x.a[rb], name): step = v.x.b[rb]
+              elif is_ident_name(v.x, v.x.b[rb], name): step = v.x.a[rb]
+          else:
+            ok = false
+            return 0
+        else:
+          ok = false
+          return 0
+        if step > 0: break
+    if step <= 0: continue
+    var lower = irhs[i]
+    if has_call(v.x, lower): continue
+    var op = 0
+    var upper = upper_bound(&v.x, cond, name, &op)
+    if not reverse:
+      if op == T_GTR or op == T_GEQ:
+        ok = false
+        return 0
+    else:
+      if op == T_LSS or op == T_LEQ:
+        ok = false
+        return 0
+      let tmp = lower
+      lower = upper
+      upper = tmp
+    if op == T_LEQ or op == T_GEQ: upper = inc_expr(&v.x, upper)
+    var rounded = false
+    let diff = sub_expr(&v.x, upper, lower)
+    var ce = div_expr(&v.x, diff, step, &rounded)
+    if rounded: ce = inc_expr(&v.x, ce)
+    return ce
+  return 0
+
+fn upper_bound(var x: ast.Ast, e: Int, name: Str, var op: Int) -> Int:
+  op = 0
+  if e <= 0 or x.k[e] != ast.N_BINARY: return 0
+  let bop = x.f[e]
+  if bop == T_LAND or bop == T_LOR:
+    var xop = 0
+    let xe = upper_bound(&x, x.a[e], name, &xop)
+    if xe > 0:
+      var yop = 0
+      let ye = upper_bound(&x, x.b[e], name, &yop)
+      if ye > 0 and xop == yop:
+        let fun = "min" if bop == T_LAND else "max"
+        if x.k[xe] == ast.N_CALL and is_ident_name(x, x.a[xe], fun):
+          add_arg(&x, xe, ye)
+          op = xop
+          return xe
+        if x.k[ye] == ast.N_CALL and is_ident_name(x, x.a[ye], fun):
+          add_arg(&x, ye, xe)
+          op = yop
+          return ye
+        op = xop
+        return call2(&x, fun, xe, ye)
+    return 0
+  if bop == T_LSS or bop == T_GTR or bop == T_LEQ or bop == T_GEQ or bop == T_NEQ:
+    if is_ident_name(x, x.a[e], name):
+      if has_call(x, x.b[e]): return 0
+      op = bop
+      return x.b[e]
+    if is_ident_name(x, x.b[e], name):
+      if has_call(x, x.a[e]): return 0
+      var o = bop
+      if o == T_LSS: o = T_GTR
+      elif o == T_GTR: o = T_LSS
+      elif o == T_LEQ: o = T_GEQ
+      elif o == T_GEQ: o = T_LEQ
+      op = o
+      return x.a[e]
+  return 0
+
+# ---- building expressions (math.go)
+
+fn int_expr(var x: ast.Ast, n: Int) -> Int:
+  let id = ast.node(&x, ast.N_BASICLIT, 0, 0, 0)
+  x.f[id] = T_INT
+  x.s[id] = ast.intern(&x, "{n}")
+  return id
+
+fn ident(var x: ast.Ast, name: Str) -> Int:
+  let id = ast.node(&x, ast.N_IDENT, 0, 0, 0)
+  x.s[id] = ast.intern(&x, name)
+  return id
+
+fn binary(var x: ast.Ast, a: Int, op: Int, b: Int) -> Int:
+  let id = ast.node(&x, ast.N_BINARY, 0, 0, 0)
+  x.a[id] = a
+  x.b[id] = b
+  x.f[id] = op
+  return id
+
+fn unary(var x: ast.Ast, op: Int, a: Int) -> Int:
+  let id = ast.node(&x, ast.N_UNARY, 0, 0, 0)
+  x.a[id] = a
+  x.f[id] = op
+  return id
+
+fn len_call(var x: ast.Ast, arg: Int) -> Int:
+  let f = ident(&x, "len")
+  let l = ast.list(&x, [arg], 0, 0, 0)
+  let id = ast.node(&x, ast.N_CALL, 0, 0, 0)
+  x.a[id] = f
+  x.b[id] = l
+  return id
+
+fn call2(var x: ast.Ast, fun: Str, a: Int, b: Int) -> Int:
+  let f = ident(&x, fun)
+  let l = ast.list(&x, [a, b], 0, 0, 0)
+  let id = ast.node(&x, ast.N_CALL, 0, 0, 0)
+  x.a[id] = f
+  x.b[id] = l
+  return id
+
+fn add_arg(var x: ast.Ast, call: Int, a: Int):
+  var args = ast.items(x, x.b[call])
+  args.push(a)
+  x.b[call] = ast.list(&x, args, 0, 0, 0)
+
+fn int_value(x: ast.Ast, e0: Int, var out: Int) -> Bool:
+  var e = e0
+  var neg = false
+  while e > 0:
+    let kk = x.k[e]
+    if kk == ast.N_UNARY and x.f[e] == T_SUB:
+      neg = not neg
+      e = x.a[e]
+      continue
+    if kk == ast.N_CALL and x.k[x.a[e]] == ast.N_IDENT and ast.count(x, x.b[e]) == 1:
+      let fn_name = x.names[x.s[x.a[e]]]
+      if fn_name in ["byte", "rune", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr"]:
+        e = ast.item(x, x.b[e], 0)
+        continue
+    break
+  if e <= 0 or x.k[e] != ast.N_BASICLIT or x.f[e] != T_INT: return false
+  let s = x.names[x.s[e]]
+  var st = 0
+  var sneg = false
+  if s.len > 0 and (s[0] == '-' or s[0] == '+'):
+    sneg = s[0] == '-'
+    st = 1
+  if s.len - st == 0 or s.len - st > 18: return false
+  var v = 0
+  for i in st..s.len:
+    if s[i] < '0' or s[i] > '9': return false
+    v = v * 10 + int(s[i] - '0')
+  if sneg: v = -v
+  out = -v if neg else v
+  return true
+
+fn add_expr(var x: ast.Ast, a: Int, b: Int) -> Int:
+  if a <= 0 or b <= 0: return 0
+  var ai = 0
+  var bi = 0
+  let aok = int_value(x, a, &ai)
+  let bok = int_value(x, b, &bi)
+  if aok and bok: return int_expr(&x, ai + bi)
+  if aok:
+    if ai == 0: return b
+    if ai < 0:
+      let ne = int_expr(&x, -ai)
+      return binary(&x, b, T_SUB, ne)
+  if bok:
+    if bi == 0: return a
+    if bi < 0:
+      let ne = int_expr(&x, -bi)
+      return binary(&x, a, T_SUB, ne)
+  if x.k[b] == ast.N_UNARY and x.f[b] == T_SUB: return binary(&x, a, T_SUB, x.a[b])
+  return binary(&x, a, T_ADD, b)
+
+fn inc_expr(var x: ast.Ast, a: Int) -> Int:
+  if a <= 0: return 0
+  var ai = 0
+  if int_value(x, a, &ai): return int_expr(&x, ai + 1)
+  if x.k[a] == ast.N_BINARY and x.f[a] == T_SUB:
+    var yi = 0
+    if int_value(x, x.b[a], &yi) and yi == 1: return x.a[a]
+  let one = int_expr(&x, 1)
+  return binary(&x, a, T_ADD, one)
+
+fn sub_expr(var x: ast.Ast, a: Int, b0: Int) -> Int:
+  var b = b0
+  if a > 0 and x.k[a] == ast.N_BINARY and x.f[a] == T_ADD:
+    if expr_equal(x, x.a[a], b): return x.b[a]
+    if expr_equal(x, x.b[a], b): return x.a[a]
+  if b > 0 and x.k[b] == ast.N_UNARY and x.f[b] == T_SUB: b = x.a[b]
+  else: b = unary(&x, T_SUB, b)
+  return add_expr(&x, a, b)
+
+fn mul_expr(var x: ast.Ast, a: Int, b: Int) -> Int:
+  if a <= 0 or b <= 0: return 0
+  var ai = 0
+  var bi = 0
+  let aok = int_value(x, a, &ai)
+  let bok = int_value(x, b, &bi)
+  if aok and bok: return int_expr(&x, ai * bi)
+  if aok:
+    if ai == 0: return int_expr(&x, 0)
+    if ai == 1: return b
+  if bok:
+    if bi == 0: return int_expr(&x, 0)
+    if bi == 1: return a
+  return binary(&x, a, T_MUL, b)
+
+fn div_expr(var x: ast.Ast, a: Int, b: Int, var rounded: Bool) -> Int:
+  rounded = false
+  if a <= 0 or b <= 0: return 0
+  var ai = 0
+  var bi = 0
+  let aok = int_value(x, a, &ai)
+  let bok = int_value(x, b, &bi)
+  if aok and bok:
+    if bi == 0: return 0
+    rounded = ai % bi != 0
+    return int_expr(&x, go_div(ai, bi))
+  if bok and bi == 0: return 0
+  if (aok and ai == 0) or (bok and bi == 1): return a
+  rounded = true
+  return binary(&x, a, T_QUO, b)
+
+# Go's integer division (truncated toward zero)
+fn go_div(a: Int, b: Int) -> Int:
+  let q = (a if a >= 0 else -a) / (b if b >= 0 else -b)
+  if (a < 0) != (b < 0): return -q
+  return q
+
+# ---- comparing and searching (cmp.go, hasAny, hasCall, hasVarReference)
+
+fn is_expr_kind(kk: Int) -> Bool:
+  return (kk >= ast.N_FUNCTYPE and kk <= ast.N_ELLIPSIS) or (kk >= ast.N_IDENT and kk <= ast.N_BAD)
+
+fn list_equal(x: ast.Ast, a: Int, b: Int) -> Bool:
+  let na = ast.count(x, a) if a > 0 else 0
+  let nb = ast.count(x, b) if b > 0 else 0
+  if na != nb: return false
+  for i in 0..na:
+    if not expr_equal(x, ast.item(x, a, i), ast.item(x, b, i)): return false
+  return true
+
+# a field list (nil when absent: go/ast's FieldList pointer)
+fn fields_equal(x: ast.Ast, a: Int, b: Int) -> Bool:
+  if a <= 0 or b <= 0: return a <= 0 and b <= 0
+  let na = ast.count(x, a)
+  if na != ast.count(x, b): return false
+  for i in 0..na:
+    let fa = ast.item(x, a, i)
+    let fb = ast.item(x, b, i)
+    let la = x.a[fa]
+    let lb = x.a[fb]
+    let ca = ast.count(x, la) if la > 0 else 0
+    let cb = ast.count(x, lb) if lb > 0 else 0
+    if ca != cb: return false
+    for j in 0..ca:
+      if x.names[x.s[ast.item(x, la, j)]] != x.names[x.s[ast.item(x, lb, j)]]: return false
+    if not expr_equal(x, x.b[fa], x.b[fb]): return false
+  return true
+
+fn expr_equal(x: ast.Ast, a: Int, b: Int) -> Bool:
+  if a <= 0 or b <= 0: return a <= 0 and b <= 0
+  let kk = x.k[a]
+  if x.k[b] != kk: return false
+  if kk == ast.N_IDENT: return x.names[x.s[a]] == x.names[x.s[b]]
+  if kk == ast.N_BASICLIT: return x.f[a] == x.f[b] and x.names[x.s[a]] == x.names[x.s[b]]
+  if kk == ast.N_FUNCLIT: return functype_equal(x, x.a[a], x.a[b])
+  if kk == ast.N_COMPOSITE: return expr_equal(x, x.a[a], x.a[b]) and list_equal(x, x.b[a], x.b[b])
+  if kk == ast.N_PAREN or kk == ast.N_STAR: return expr_equal(x, x.a[a], x.a[b])
+  if kk == ast.N_SELECTOR: return expr_equal(x, x.a[a], x.a[b]) and x.names[x.s[x.b[a]]] == x.names[x.s[x.b[b]]]
+  if kk == ast.N_INDEX:
+    # (an IndexExpr and an IndexListExpr never compare equal)
+    let na = ast.count(x, x.b[a])
+    let nb = ast.count(x, x.b[b])
+    if (na == 1) != (nb == 1): return false
+    return expr_equal(x, x.a[a], x.a[b]) and list_equal(x, x.b[a], x.b[b])
+  if kk == ast.N_SLICE: return expr_equal(x, x.a[a], x.a[b]) and expr_equal(x, x.b[a], x.b[b]) and expr_equal(x, x.c[a], x.c[b]) and expr_equal(x, x.d[a], x.d[b])
+  if kk == ast.N_TYPEASSERT: return expr_equal(x, x.a[a], x.a[b]) and expr_equal(x, x.b[a], x.b[b])
+  if kk == ast.N_CALL: return expr_equal(x, x.a[a], x.a[b]) and list_equal(x, x.b[a], x.b[b]) and x.f[a] == x.f[b]
+  if kk == ast.N_UNARY: return x.f[a] == x.f[b] and expr_equal(x, x.a[a], x.a[b])
+  if kk == ast.N_BINARY:
+    if x.f[a] != x.f[b]: return false
+    if expr_equal(x, x.a[a], x.a[b]) and expr_equal(x, x.b[a], x.b[b]): return true
+    let op = x.f[a]
+    if op == T_ADD or op == T_MUL or op == T_AND or op == T_OR or op == T_XOR or op == T_LAND or op == T_LOR or op == T_EQL or op == T_NEQ:
+      return expr_equal(x, x.a[a], x.b[b]) and expr_equal(x, x.b[a], x.a[b])
+    return false
+  if kk == ast.N_KEYVALUE or kk == ast.N_MAPTYPE: return expr_equal(x, x.a[a], x.a[b]) and expr_equal(x, x.b[a], x.b[b])
+  if kk == ast.N_ARRAYTYPE:
+    # ([...]T's length is an Ellipsis with no element)
+    return expr_equal(x, x.a[a], x.a[b]) and expr_equal(x, x.b[a], x.b[b])
+  if kk == ast.N_STRUCTTYPE or kk == ast.N_IFACETYPE: return fields_equal(x, x.a[a], x.a[b])
+  if kk == ast.N_FUNCTYPE: return functype_equal(x, a, b)
+  if kk == ast.N_CHANTYPE: return x.f[a] == x.f[b] and expr_equal(x, x.a[a], x.a[b])
+  if kk == ast.N_ELLIPSIS: return expr_equal(x, x.a[a], x.a[b])
+  return false
+
+fn functype_equal(x: ast.Ast, a: Int, b: Int) -> Bool:
+  if a <= 0 or b <= 0: return a <= 0 and b <= 0
+  return fields_equal(x, x.b[a], x.b[b]) and fields_equal(x, x.c[a], x.c[b]) and fields_equal(x, x.a[a], x.a[b])
+
+fn has_any(x: ast.Ast, n: Int, exprs: [Int]) -> Bool:
+  if n <= 0 or exprs.len == 0: return false
+  var st = [n]
+  while st.len > 0:
+    let m = st.pop()
+    if is_expr_kind(x.k[m]):
+      for e in exprs:
+        if expr_equal(x, m, e): return true
+    vet.push_kids(x, m, &st)
+  return false
+
+fn has_call(x: ast.Ast, n: Int) -> Bool:
+  if n <= 0: return false
+  var st = [n]
+  while st.len > 0:
+    let m = st.pop()
+    if x.k[m] == ast.N_CALL:
+      let fun = x.a[m]
+      let fk = x.k[fun]
+      let nargs = ast.count(x, x.b[m])
+      var allowed = false
+      if fk == ast.N_ARRAYTYPE or fk == ast.N_MAPTYPE: allowed = true
+      elif fk == ast.N_IDENT:
+        let fname = x.names[x.s[fun]]
+        if fname in ["bool", "error", "string", "any", "byte", "rune", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32", "float64", "complex64", "complex128"]:
+          allowed = nargs == 1
+        elif fname in ["len", "cap", "real", "imag", "min", "max", "complex"]: allowed = true
+      elif fk == ast.N_SELECTOR: allowed = nargs == 0
+      if not allowed: return true
+    vet.push_kids(x, m, &st)
+  return false
+
+fn has_var_ref(x: ast.Ast, n: Int, name: Str) -> Bool:
+  if n <= 0: return false
+  let kk = x.k[n]
+  if kk == ast.N_SELECTOR: return has_var_ref(x, x.a[n], name)
+  if kk == ast.N_CALL:
+    for a in ast.items(x, x.b[n]):
+      if has_var_ref(x, a, name): return true
+    return false
+  if kk == ast.N_KEYVALUE: return has_var_ref(x, x.b[n], name)
+  if kk == ast.N_IDENT: return x.names[x.s[n]] == name
+  var st: [Int] = []
+  vet.push_kids(x, n, &st)
+  for m in st:
+    if has_var_ref(x, m, name): return true
+  return false

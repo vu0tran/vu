@@ -1,0 +1,155 @@
+# The second half of golangci-lint 2.14.0's optional linters (nestif .. zerologlint): which are
+# implemented, and running the enabled ones on a package. Each linter is in its own module
+# (t2_NAME.vu), with a `run` taking the package's nodes in preorder; the shared helpers are here.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import t2_nonamed
+import t2_testify
+import t2_thelper
+import t2_parallel
+import t2_perfsprint
+import t2_sloglint
+import t2_usetesting
+import t2_testpackage
+import t2_testable
+import t2_varnamelen
+import t2_tagliatelle
+import t2_tagalign
+import t2_prealloc
+import t2_wrapcheck
+import t2_protogetter
+import t2_promlinter
+import t2_unqueryvet
+import t2_nestif
+import gossa
+import t2_nilerr
+import t2_noctx
+import t2_tparallel
+import t2_rowserr
+import t2_sqlclose
+import t2_wasted
+import t2_nilnesserr
+import t2_zerolog
+import t2_spancheck
+import t2_usestdlibvars
+import t2_nilnil
+import t2_nlreturn
+import t2_noinlineerr
+import t2_nosprintfhostport
+import t2_reassign
+import resyntax
+import t2_recvcheck
+import t2_wsl
+import t2
+
+# What this file runs (cfg.implemented lists them too).
+fn names() -> [Str]:
+  return ["nonamedreturns", "protogetter", "promlinter", "unqueryvet", "nestif", "prealloc", "wrapcheck", "wastedassign", "spancheck", "testifylint", "thelper", "paralleltest", "perfsprint", "sloglint", "usetesting", "testpackage", "testableexamples", "varnamelen", "tagliatelle", "tagalign", "usestdlibvars", "nilnil", "nlreturn", "noinlineerr", "nosprintfhostport", "reassign", "recvcheck", "wsl_v5"]
+
+# The linters that read the package's SSA (main.vu builds it once for all of them).
+fn ssa_names() -> [Str]:
+  return ["nilerr", "noctx", "tparallel", "rowserrcheck", "sqlclosecheck", "nilnesserr", "zerologlint"]
+
+fn ssa_wanted(c: cfg.Cfg) -> Bool:
+  for n in ssa_names():
+    if cfg.is_enabled(c, n): return true
+  return false
+
+fn run_ssa(var g: tc.Prog, fs: Fs, var s: gossa.S, p: pkg.Pkg, c: cfg.Cfg, var issues: [pkg.Issue]):
+  gossa.build_blanks(&g, fs, &s)
+  if cfg.is_enabled(c, "nilerr"): t2_nilerr.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "noctx"): t2_noctx.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "tparallel"): t2_tparallel.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "zerologlint"): t2_zerolog.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "nilnesserr"): t2_nilnesserr.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "sqlclosecheck"): t2_sqlclose.run(&g, fs, &s, p, &issues)
+  if cfg.is_enabled(c, "rowserrcheck"): t2_rowserr.run(&g, fs, &s, p, t2.sstrs(c, "rowserrcheck", "packages"), &issues)
+
+# A setting an enabled linter's analyzer refuses (golangci-lint's pre-run error), "" for none
+fn config_err(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "nilnil"):
+    var types: {Str: Bool} = {}
+    let e = t2_nilnil.checked(c, &types)
+    if e != "":
+      var q: [Str] = []
+      for v in t2.sstrs(c, "nilnil", "checked-types"): q.push(t2.go_quote(v))
+      return "failed to pre-run nilnil: failed to configure analyzers: failed to configure analyzer nilnil: failed to set analyzer setting \"checked-types\" with value [" + " ".join(q) + "]: " + e
+  if cfg.is_enabled(c, "reassign"):
+    let e = resyntax.check(t2_reassign.pattern(c))
+    if e != "": return "reassign: invalid pattern: " + e
+  return ""
+
+fn wanted(c: cfg.Cfg) -> Bool:
+  for n in names():
+    if cfg.is_enabled(c, n): return true
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: vet.Walk, var issues: [pkg.Issue]):
+  if cfg.is_enabled(c, "nonamedreturns"): t2_nonamed.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "prealloc"): t2_prealloc.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "wrapcheck"): t2_wrapcheck.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "spancheck"): t2_spancheck.run(&g, fs, pi, p, c, w.nodes, &issues)
+  if cfg.is_enabled(c, "wastedassign"): t2_wasted.run(&g, fs, pi, p, gover, w.nodes, &issues)
+  if cfg.is_enabled(c, "nestif"): t2_nestif.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "protogetter"): t2_protogetter.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "promlinter"): t2_promlinter.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "unqueryvet"): t2_unqueryvet.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "testifylint"): t2_testify.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "thelper"): t2_thelper.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "paralleltest"): t2_parallel.run(&g, fs, pi, p, c, gover, w, &issues)
+  if cfg.is_enabled(c, "perfsprint"): t2_perfsprint.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "sloglint"): t2_sloglint.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "usetesting"): t2_usetesting.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "testpackage"): t2_testpackage.run(g, pi, p, c, &issues)
+  if cfg.is_enabled(c, "testableexamples"): t2_testable.run(g, pi, p, &issues)
+  if cfg.is_enabled(c, "varnamelen"): t2_varnamelen.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "tagliatelle"): t2_tagliatelle.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "tagalign"): t2_tagalign.run(g, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "usestdlibvars"): t2_usestdlibvars.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "nilnil"): t2_nilnil.run(&g, fs, pi, p, c, &issues)
+  if cfg.is_enabled(c, "nlreturn"): t2_nlreturn.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "noinlineerr"): t2_noinlineerr.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "nosprintfhostport"): t2_nosprintfhostport.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "reassign"): t2_reassign.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "recvcheck"): t2_recvcheck.run(&g, fs, pi, p, c, w, &issues)
+  if cfg.is_enabled(c, "wsl_v5"): t2_wsl.run(&g, fs, pi, p, c, w, &issues)
+
+# The error running the tail2 linters gives with these settings (golangci-lint stops: "Can't run
+# linter goanalysis_metalinter"), "" for none.
+fn run_err(c: cfg.Cfg) -> Str:
+  if cfg.is_enabled(c, "testifylint"):
+    let e = t2_testify.run_err(c)
+    if e != "": return e
+  if cfg.is_enabled(c, "sloglint"):
+    let e = t2_sloglint.run_err(c)
+    if e != "": return e
+  if cfg.is_enabled(c, "testpackage"):
+    let e = t2_testpackage.run_err(c)
+    if e != "": return e
+  if cfg.is_enabled(c, "varnamelen"):
+    let e = t2_varnamelen.run_err(c)
+    if e != "": return e
+  return ""
+
+# The error golangci-lint stops with while it builds its linters, whether or not they are enabled
+# ("[linter] ..."), "" for none.
+fn build_err(c: cfg.Cfg) -> Str:
+  let e = t2_thelper.fatal_err(c)
+  if e != "": return e
+  return t2_wsl.fatal_err(c)
+
+# Whether a tail2 linter enabled reads go/parser's object resolution (pkg.Pkg.pobj).
+fn needs_resolve(c: cfg.Cfg) -> Bool:
+  return cfg.is_enabled(c, "sloglint") or cfg.is_enabled(c, "varnamelen") or cfg.is_enabled(c, "wrapcheck") or cfg.is_enabled(c, "protogetter") or cfg.is_enabled(c, "promlinter") or cfg.is_enabled(c, "unqueryvet")
+
+# Settings of tail2 linters that aren't ported, when set ("LINTER SETTING", for VGOLINT_REQUIRE_ALL).
+fn missing(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  if cfg.is_enabled(c, "unqueryvet"):
+    for m in t2_unqueryvet.missing(c): out.push("unqueryvet " + m)
+  return out

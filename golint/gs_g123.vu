@@ -1,0 +1,192 @@
+# gosec v2.29.0's G123 (analyzers/tls_resumption_verifypeer.go): a crypto/tls Config whose
+# VerifyPeerCertificate is set while VerifyConnection isn't and session tickets aren't disabled
+# (resumed sessions skip the custom check), directly or through GetConfigForClient.
+
+import tc
+import gossa
+import gs_ssautil
+import gs_core
+from gossa import S, V_CONST, V_FUNC, I_STORE, I_FIELDADDR, I_CHANGETYPE, I_MAKEIFACE, I_TYPEASSERT, I_UNOP, I_PHI, I_EXTRACT, I_MAKECLOSURE, I_CALL, I_GO, I_DEFER, I_RETURN
+from scan import T_MUL
+from gs_core import HIGH
+
+const MAX_DEPTH = 20
+const MSG = "tls.Config uses VerifyPeerCertificate while session resumption may remain enabled and VerifyConnection is not set; resumed sessions can bypass custom certificate checks"
+
+type Cf:
+  verify_peer: Bool = false
+  verify_peer_pos: Int = -1
+  verify_conn: Bool = false
+  tickets_off: Bool = false
+  gcfc: Bool = false
+  gcfc_pos: Int = -1
+  gcfc_fns: [Int] = []
+
+# collectAnalyzerFunctions: SrcFuncs, then the closures and static callees they reach (breadth first)
+fn collect_funcs(s: S, src: [Int]) -> [Int]:
+  var seen: {Int: Bool} = {}
+  var all: [Int] = []
+  for f in src:
+    if not (f in seen):
+      seen[f] = true
+      all.push(f)
+  var i = 0
+  while i < all.len:
+    let f = all[i]
+    i += 1
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        let k = s.vk[x]
+        if k == I_MAKECLOSURE:
+          let fv = s.vops[x][0]
+          if fv >= 0 and s.vk[fv] == V_FUNC and not (s.vi[fv] in seen):
+            seen[s.vi[fv]] = true
+            all.push(s.vi[fv])
+        if k == I_CALL or k == I_GO or k == I_DEFER:
+          let callee = gossa.static_callee(s, x)
+          if callee >= 0 and not (callee in seen):
+            seen[callee] = true
+            all.push(callee)
+  return all
+
+fn is_tls_config_ptr(g: tc.Prog, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_PTR: return false
+  let e = g.ta[t]
+  if e <= 0 or g.tk[e] != tc.TY_NAMED: return false
+  let o = g.ta[e]
+  if g.oname[o] != "Config": return false
+  let pi = g.opkg[o]
+  return pi >= 0 and g.pk[pi].path == "crypto/tls"
+
+fn field_name(var g: tc.Prog, fs: Fs, s: S, fa: Int) -> Str:
+  let t = s.vt[s.vops[fa][0]]
+  if not is_tls_config_ptr(g, t): return ""
+  let u = tc.under(&g, fs, g.ta[t])
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return ""
+  let fl = tc.tlist(g, u)
+  if s.vi[fa] < 0 or s.vi[fa] >= fl.len: return ""
+  return g.oname[fl[s.vi[fa]]] + ""
+
+fn root_of(g: tc.Prog, s: S, v: Int, depth: Int) -> Int:
+  if v < 0 or depth > MAX_DEPTH: return -1
+  if is_tls_config_ptr(g, s.vt[v]): return v
+  let k = s.vk[v]
+  if k == I_CHANGETYPE or k == I_MAKEIFACE or k == I_TYPEASSERT or k == I_UNOP or k == I_FIELDADDR: return root_of(g, s, s.vops[v][0], depth + 1)
+  if k == I_PHI and s.vops[v].len > 0: return root_of(g, s, s.vops[v][0], depth + 1)
+  return -1
+
+fn nillable(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return false
+  let k = g.tk[u]
+  if k == tc.TY_BASIC: return u == tc.B_UNSAFEPTR
+  return k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_CHAN or k == tc.TY_MAP or k == tc.TY_FUNC or k == tc.TY_IFACE
+
+fn is_nil(var g: tc.Prog, fs: Fs, s: S, v: Int) -> Bool:
+  if v < 0 or s.vk[v] != V_CONST: return false
+  return gossa.const_of(s, v).k == 0 and nillable(&g, fs, s.vt[v])
+
+# ResolveFuncs: the functions a value may be (closures, phis, conversions, loads)
+fn resolve_funcs(s: S, v: Int, var cache: {Int: Bool}, depth: Int, var out: [Int]):
+  if v < 0 or depth > MAX_DEPTH: return
+  if v in cache: return
+  cache[v] = true
+  let k = s.vk[v]
+  if k == V_FUNC: out.push(s.vi[v])
+  elif k == I_MAKECLOSURE:
+    let f = s.vops[v][0]
+    if f >= 0 and s.vk[f] == V_FUNC: out.push(s.vi[f])
+  elif k == I_PHI:
+    for e in s.vops[v]: resolve_funcs(s, e, &cache, depth + 1, &out)
+  elif k == I_CHANGETYPE: resolve_funcs(s, s.vops[v][0], &cache, depth + 1, &out)
+  elif k == I_UNOP and s.vi[v] == T_MUL: resolve_funcs(s, s.vops[v][0], &cache, depth + 1, &out)
+
+fn run(var g: tc.Prog, fs: Fs, s: S, var c: gs_ssautil.Ctx):
+  let funcs = collect_funcs(s, c.funcs)
+  var cfgs: {Int: Cf} = {}
+  var corder: [Int] = []
+  var cfile: {Int: Int} = {}
+  for f in funcs:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] != I_STORE: continue
+        let fa = s.vops[x][0]
+        if fa < 0 or s.vk[fa] != I_FIELDADDR: continue
+        if not is_tls_config_ptr(g, s.vt[s.vops[fa][0]]): continue
+        let name = field_name(&g, fs, s, fa)
+        if name == "": continue
+        let root = root_of(g, s, s.vops[fa][0], 0)
+        if root < 0: continue
+        if not (root in cfgs):
+          cfgs[root] = Cf()
+          corder.push(root)
+        let val = s.vops[x][1]
+        if name == "VerifyPeerCertificate":
+          if not is_nil(&g, fs, s, val):
+            cfgs[root].verify_peer = true
+            cfgs[root].verify_peer_pos = key(s, f, x)
+            cfile[key(s, f, x)] = s.fns[f].file
+        elif name == "VerifyConnection":
+          if not is_nil(&g, fs, s, val): cfgs[root].verify_conn = true
+        elif name == "SessionTicketsDisabled":
+          if val >= 0 and s.vk[val] == V_CONST:
+            let cv = gossa.const_of(s, val)
+            if cv.k == 4: cfgs[root].tickets_off = cv.i != 0
+        elif name == "GetConfigForClient":
+          if is_nil(&g, fs, s, val): continue
+          cfgs[root].gcfc = true
+          cfgs[root].gcfc_pos = key(s, f, x)
+          cfile[key(s, f, x)] = s.fns[f].file
+          var out: [Int] = []
+          var cache: {Int: Bool} = {}
+          resolve_funcs(s, val, &cache, 0, &out)
+          var uniq: [Int] = []
+          var seen: {Int: Bool} = {}
+          for fx in out:
+            if fx in seen: continue
+            seen[fx] = true
+            uniq.push(fx)
+          cfgs[root].gcfc_fns = uniq
+  # (issues by position: gosec keeps them in a map; here in position order)
+  var issues: {Int: Bool} = {}
+  for r in corder:
+    let cf = cfgs[r]
+    if cf.verify_peer and not cf.verify_conn and not cf.tickets_off and cf.verify_peer_pos >= 0: issues[cf.verify_peer_pos] = true
+  for r in corder:
+    let cf = cfgs[r]
+    if not cf.gcfc or cf.tickets_off: continue
+    var risky = false
+    for fx in cf.gcfc_fns:
+      for b in s.fns[fx].blocks:
+        for x in gs_ssautil.instrs(s, b):
+          if s.vk[x] != I_RETURN or s.vops[x].len == 0: continue
+          var visited: {Int: Bool} = {}
+          var roots: [Int] = []
+          extract_configs2(g, s, cfgs, s.vops[x][0], &visited, 0, &roots)
+          for rr in roots:
+            let c2 = cfgs[rr]
+            if c2.verify_peer and not c2.verify_conn and not c2.tickets_off: risky = true
+    if risky and cf.gcfc_pos >= 0: issues[cf.gcfc_pos] = true
+  var ps: [Int] = []
+  for p, _ in issues: ps.push(p)
+  ps.sort()
+  for p in ps: c.out.push(gs_core.GI("G123", MSG, HIGH, HIGH, cfile[p], p % KEYB, p % KEYB))
+
+const KEYB = 1000000000
+
+# a position unique in the package (token.Pos): file, offset; -1 for none
+fn key(s: S, f: Int, x: Int) -> Int:
+  if s.vpos[x] < 0: return -1
+  return s.fns[f].file * KEYB + s.vpos[x]
+
+fn extract_configs2(g: tc.Prog, s: S, cfgs: {Int: Cf}, v: Int, var visited: {Int: Bool}, depth: Int, var out: [Int]):
+  if v < 0 or depth > MAX_DEPTH or v in visited: return
+  visited[v] = true
+  let r = root_of(g, s, v, 0)
+  if r >= 0 and r in cfgs:
+    out.push(r)
+    return
+  let k = s.vk[v]
+  if k == I_PHI:
+    for e in s.vops[v]: extract_configs2(g, s, cfgs, e, &visited, depth + 1, &out)
+  elif k == I_EXTRACT or k == I_CHANGETYPE or k == I_TYPEASSERT or k == I_MAKEIFACE: extract_configs2(g, s, cfgs, s.vops[v][0], &visited, depth + 1, &out)

@@ -1,0 +1,43 @@
+package vet
+
+import (
+	"image"
+	"io"
+	"io/ioutil"
+	"net"
+	"reflect"
+	"sort"
+)
+
+type Wide struct {
+	a bool
+	b int64
+	c bool
+}
+
+func Read(r io.Reader) ([]byte, error) {
+	b, err := ioutil.ReadAll(r)
+	return b, err
+}
+
+func Kind(t reflect.Type) bool {
+	return t.Kind() == reflect.Ptr
+}
+
+func Sort(a [3]int) {
+	sort.Slice(a, func(i, j int) bool { return a[i] < a[j] })
+}
+
+//go:fix inline
+func Old(x int) int { return New(x) }
+
+func New(x int) int { return x + 1 }
+
+func Use() image.Point {
+	_ = Old(2)
+	return image.Point{1, 2}
+}
+
+func Addr() *net.TCPAddr {
+	return &net.TCPAddr{nil, 80, ""}
+}

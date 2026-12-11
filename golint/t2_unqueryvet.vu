@@ -1,0 +1,554 @@
+# unqueryvet (MirrexOne/unqueryvet v1.5.4): SELECT * in string literals, concatenations, format
+# strings and SQL builders, with the settings golangci-lint passes. The N+1, SQL injection and
+# transaction leak detectors (check-n1-queries, check-sql-injection, check-tx-leaks, off by
+# default) are not here: missing() names them when they're on.
+#
+# golangci-lint loads unqueryvet in syntax mode: pass.TypesInfo is nil unless another enabled
+# linter needs types, and the SQL builder checkers only apply with types.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import rx
+import resyntax
+import t2
+import printer
+from scan import T_ADD, T_STRING, K_CONST, K_VAR
+
+const DEFAULT_MSG = "avoid SELECT * - explicitly specify needed columns for better performance, maintainability and stability"
+
+type Set:
+  builders: Bool
+  aliased: Bool
+  concat: Bool
+  format: Bool
+  subqueries: Bool
+  allowed: [Str]
+  allowed_rx: [rx.Rx]
+  allowed_ok: [Bool]
+  ignored_rx: [rx.Rx]
+  filter: Bool              # (NewFilterContext succeeded: every pattern compiles)
+  squirrel: Bool
+  gorm: Bool
+  sqlx: Bool
+  ent: Bool
+  pgx: Bool
+  bun: Bool
+  sqlboiler: Bool
+  jet: Bool
+  types: Bool
+
+fn sub_bool(c: cfg.Cfg, key: Str, dflt: Bool) -> Bool:
+  let s = doc.get(c.d, cfg.lsettings(c, "unqueryvet"), "sql-builders")
+  return doc.bool_of(c.d, doc.get(c.d, s, key), dflt)
+
+# The settings not ported, when set (for VGOLINT_REQUIRE_ALL).
+fn missing(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  for k in ["check-n1-queries", "check-sql-injection", "check-tx-leaks"]:
+    if t2.sbool(c, "unqueryvet", k, false): out.push(k)
+  return out
+
+# The linters golangci-lint 2.14.0 loads in syntax mode (goanalysis.LoadModeSyntax).
+fn syntax_linters() -> [Str]:
+  return ["asciicheck", "bidichk", "copyloopvar", "cyclop", "decorder", "depguard", "dogsled", "dupl", "dupword", "embeddedstructfieldcheck", "funcorder", "funlen", "gci", "gocheckcompilerdirectives", "gochecknoinits", "gocognit", "gocyclo", "godoclint", "godot", "godox", "gofmt", "gofumpt", "goheader", "goimports", "golines", "gomoddirectives", "gomodguard", "gomodguard_v2", "goprintffuncname", "grouper", "inamedparam", "ineffassign", "interfacebloat", "iotamixing", "lll", "maintidx", "misspell", "mnd", "nakedret", "nestif", "nlreturn", "nolintlint", "nosprintfhostport", "predeclared", "promlinter", "revive", "swaggo", "tagalign", "testableexamples", "testpackage", "unqueryvet", "usestdlibvars", "whitespace", "wsl"]
+
+fn types_loaded(c: cfg.Cfg) -> Bool:
+  let syn = syntax_linters()
+  for n in c.enabled:
+    if not (n in syn): return true
+  return false
+
+fn settings(c: cfg.Cfg) -> Set:
+  let l = "unqueryvet"
+  var allowed = ["(?i)COUNT\\(\\s*\\*\\s*\\)", "(?i)MAX\\(\\s*\\*\\s*\\)", "(?i)MIN\\(\\s*\\*\\s*\\)", "(?i)SELECT \\* FROM information_schema\\..*", "(?i)SELECT \\* FROM pg_catalog\\..*", "(?i)SELECT \\* FROM sys\\..*"]
+  let ap = t2.sstrs(c, l, "allowed-patterns")
+  if ap.len > 0:
+    allowed = []
+    for x in ap: allowed.push(x + "")
+  var filter = true
+  var arx: [rx.Rx] = []
+  var aok: [Bool] = []
+  for p in allowed:
+    let ok = resyntax.check(p) == ""
+    aok.push(ok)
+    if not ok: filter = false
+    arx.push(rx.compile(p))
+  var irx: [rx.Rx] = []
+  for p in t2.sstrs(c, l, "ignored-functions"):
+    if resyntax.check(p) != "": filter = false
+    irx.push(rx.compile(p))
+  return Set(t2.sbool(c, l, "check-sql-builders", true), t2.sbool(c, l, "check-aliased-wildcard", true), t2.sbool(c, l, "check-string-concat", true), t2.sbool(c, l, "check-format-strings", true), t2.sbool(c, l, "check-subqueries", true), allowed, arx, aok, irx, filter, sub_bool(c, "squirrel", true), sub_bool(c, "gorm", true), sub_bool(c, "sqlx", true), sub_bool(c, "ent", true), sub_bool(c, "pgx", true), sub_bool(c, "bun", true), sub_bool(c, "sqlboiler", true), sub_bool(c, "jet", true), types_loaded(c))
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  let s = settings(c)
+  for n in w.nodes:
+    let kk = g.pk[pi].t.k[n]
+    if kk == ast.N_ASSIGN:
+      for e in t2.items(g, pi, g.pk[pi].t.b[n]): check_lit(g, pi, s, e, &out)
+    elif kk == ast.N_GENDECL:
+      let tok = g.pk[pi].t.f[n]
+      if tok != K_CONST and tok != K_VAR: continue
+      for sp in t2.items(g, pi, g.pk[pi].t.a[n]):
+        if g.pk[pi].t.k[sp] != ast.N_VALUESPEC: continue
+        for e in t2.items(g, pi, g.pk[pi].t.c[sp]): check_lit(g, pi, s, e, &out)
+    elif kk == ast.N_CALL: call(&g, fs, pi, p, s, w, n, &out)
+    elif kk == ast.N_BINARY:
+      if s.concat and g.pk[pi].t.f[n] == T_ADD:
+        var parts: [Str] = []
+        concat_parts(g, pi, p, w, n, &parts)
+        let comb = "".join(parts)
+        if parts.len > 0 and comb != "" and is_select_star(s, normalize("\"" + comb + "\"")):
+          t2.issue(g, pi, &out, n, g.pk[pi].t.pos[n], "unqueryvet", "avoid SELECT * in concatenated query - explicitly specify needed columns")
+
+fn is_str_lit(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  return t2.k(g, pi, e) == ast.N_BASICLIT and g.pk[pi].t.f[e] == T_STRING
+
+fn check_lit(g: tc.Prog, pi: Int, s: Set, e: Int, var out: [pkg.Issue]):
+  if not is_str_lit(g, pi, e): return
+  if is_select_star(s, normalize(t2.nm(g, pi, e))):
+    t2.issue(g, pi, &out, e, g.pk[pi].t.pos[e], "unqueryvet", DEFAULT_MSG)
+
+# strings.Trim(v, "`\"")
+fn trim_q(v: Str) -> Str:
+  var a = 0
+  var b = v.len
+  while a < b and (v[a] == '"' or v[a] == '`'): a += 1
+  while b > a and (v[b - 1] == '"' or v[b - 1] == '`'): b -= 1
+  return v[a..b]
+
+# an identifier of a const (go/parser's ast.Con) declared by a ValueSpec: its values
+fn const_values(g: tc.Prog, pi: Int, p: pkg.Pkg, w: vet.Walk, id: Int) -> [Int]:
+  var none: [Int] = []
+  if id >= p.pobj.len: return none
+  let o = p.pobj[id]
+  if o < 0: return none
+  let d = p.pdecl[o]
+  if d <= 0 or g.pk[pi].t.k[d] != ast.N_VALUESPEC: return none
+  let gd = w.parent[d] if d < w.parent.len else -1
+  if gd <= 0 or g.pk[pi].t.k[gd] != ast.N_GENDECL or g.pk[pi].t.f[gd] != K_CONST: return none
+  return t2.items(g, pi, g.pk[pi].t.c[d])
+
+fn concat_parts(g: tc.Prog, pi: Int, p: pkg.Pkg, w: vet.Walk, e: Int, var parts: [Str]):
+  let k = t2.k(g, pi, e)
+  if k == ast.N_BASICLIT:
+    if g.pk[pi].t.f[e] == T_STRING: parts.push(trim_q(t2.nm(g, pi, e)))
+  elif k == ast.N_BINARY:
+    if g.pk[pi].t.f[e] == T_ADD:
+      concat_parts(g, pi, p, w, g.pk[pi].t.a[e], &parts)
+      concat_parts(g, pi, p, w, g.pk[pi].t.b[e], &parts)
+  elif k == ast.N_IDENT:
+    for v in const_values(g, pi, p, w, e):
+      if is_str_lit(g, pi, v): parts.push(trim_q(t2.nm(g, pi, v)))
+  elif k == ast.N_PAREN: concat_parts(g, pi, p, w, g.pk[pi].t.a[e], &parts)
+
+fn format_arg(name: Str) -> Int:
+  let one = ["fmt.Fprintf", "fmt.Fscanf", "fmt.Sscanf", "log.Logf", "errors.Wrapf", "errors.WithMessagef"]
+  if name in one: return 1
+  let zero = ["fmt.Sprintf", "fmt.Printf", "fmt.Errorf", "Sprintf", "Printf", "Errorf", "log.Printf", "log.Fatalf", "log.Panicf", "Logger.Printf", "Logger.Fatalf", "Logger.Panicf", "testing.T.Logf", "testing.T.Errorf", "testing.T.Fatalf", "testing.T.Skipf", "testing.B.Logf", "testing.B.Errorf", "testing.B.Fatalf", "T.Logf", "T.Errorf", "T.Fatalf", "B.Logf", "B.Errorf", "B.Fatalf", "errors.Errorf", "logrus.Infof", "logrus.Warnf", "logrus.Errorf", "logrus.Debugf", "logrus.Fatalf", "logrus.Panicf", "logrus.Tracef", "logrus.Printf", "Entry.Infof", "Entry.Warnf", "Entry.Errorf", "Entry.Debugf", "zap.S.Infof", "zap.S.Warnf", "zap.S.Errorf", "zap.S.Debugf", "zap.S.Fatalf", "zap.S.Panicf", "SugaredLogger.Infof", "SugaredLogger.Warnf", "SugaredLogger.Errorf", "SugaredLogger.Debugf"]
+  if name in zero: return 0
+  return -1
+
+# getFunctionName (format.go); with filter, extractFunctionName (filter.go), which differs for a
+# selector of a selector of something not an identifier
+fn func_name(g: tc.Prog, pi: Int, call: Int, filter: Bool) -> Str:
+  let fun = g.pk[pi].t.a[call]
+  let fk = t2.k(g, pi, fun)
+  if fk == ast.N_IDENT: return t2.nm(g, pi, fun)
+  if fk != ast.N_SELECTOR: return ""
+  let x = g.pk[pi].t.a[fun]
+  let sel = t2.nm(g, pi, g.pk[pi].t.b[fun])
+  let xk = t2.k(g, pi, x)
+  if xk == ast.N_IDENT: return t2.nm(g, pi, x) + "." + sel
+  if xk == ast.N_SELECTOR:
+    let xx = g.pk[pi].t.a[x]
+    let xsel = t2.nm(g, pi, g.pk[pi].t.b[x])
+    if t2.k(g, pi, xx) == ast.N_IDENT: return t2.nm(g, pi, xx) + "." + xsel + "." + sel
+    if filter: return sel
+    return xsel + "." + sel
+  return sel
+
+fn ignored(g: tc.Prog, pi: Int, s: Set, call: Int) -> Bool:
+  if not s.filter or s.ignored_rx.len == 0: return false
+  let name = func_name(g, pi, call, true)
+  if name == "": return false
+  for r in s.ignored_rx:
+    if rx.matches(r, name): return true
+  return false
+
+fn call(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, s: Set, w: vet.Walk, n: Int, var out: [pkg.Issue]):
+  if ignored(g, pi, s, n): return
+  let args = t2.items(g, pi, g.pk[pi].t.b[n])
+  if s.format:
+    let ai = format_arg(func_name(g, pi, n, false))
+    if ai >= 0 and ai < args.len:
+      let a = args[ai]
+      var fstr = ""
+      var ok = false
+      if is_str_lit(g, pi, a):
+        fstr = trim_q(t2.nm(g, pi, a))
+        ok = true
+      elif t2.k(g, pi, a) == ast.N_IDENT:
+        for v in const_values(g, pi, p, w, a):
+          if is_str_lit(g, pi, v):
+            fstr = trim_q(t2.nm(g, pi, v))
+            ok = true
+            break
+      if ok and is_select_star(s, normalize("\"" + fstr + "\"")):
+        t2.issue(g, pi, &out, n, g.pk[pi].t.pos[n], "unqueryvet", "avoid SELECT * in format string - explicitly specify needed columns")
+        return
+  if s.builders and s.types:
+    let before = out.len
+    builders(&g, fs, pi, s, n, &out)
+    if out.len > before: return
+  for a in args: check_lit(g, pi, s, a, &out)
+
+# ---- normalizeSQLQuery and isSelectStarQuery
+
+fn is_go_space(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\n' or b == 12 or b == '\r'
+
+fn normalize(q0: Str) -> Str:
+  var q = q0
+  if q.len < 2: return q
+  let first = q[0]
+  let last = q[q.len - 1]
+  if first == '"' and last == '"':
+    if q.find("\\") < 0: q = q[1..q.len - 1]
+    else:
+      var ok = true
+      let u = go_unquote(q, &ok)
+      q = u if ok else q[1..q.len - 1]
+  elif first == '`' and last == '`': q = q[1..q.len - 1]
+  var parts: [Str] = []
+  for line0 in q.split("\n"):
+    var line = line0
+    let i = line.find("--")
+    if i >= 0: line = line[0..i]
+    let tr = t2_trim_space(line)
+    if tr != "": parts.push(tr)
+  q = " ".join(parts).upper().replace("\t", " ")
+  # \s+ -> " "
+  var o = ""
+  var i = 0
+  while i < q.len:
+    if is_go_space(q[i]):
+      o += " "
+      while i < q.len and is_go_space(q[i]): i += 1
+      continue
+    o += q[i..i + 1]
+    i += 1
+  return t2_trim_space(o)
+
+fn t2_trim_space(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and (is_go_space(s[a]) or s[a] == 11): a += 1
+  while b > a and (is_go_space(s[b - 1]) or s[b - 1] == 11): b -= 1
+  return s[a..b]
+
+fn go_unquote(q: Str, var ok: Bool) -> Str:
+  return printer.go_unquote(q, &ok)
+
+fn is_select_star(s: Set, q: Str) -> Bool:
+  for i in 0..s.allowed.len:
+    if s.allowed_ok[i] and rx.matches(s.allowed_rx[i], q): return false
+  let up = q.upper()
+  if up.find("SELECT *") >= 0:
+    for kw in ["FROM", "WHERE", "JOIN", "GROUP", "ORDER", "HAVING", "UNION", "LIMIT"]:
+      if up.find(kw) >= 0: return true
+    if t2_trim_space(up) == "SELECT *": return true
+  if s.aliased and alias_star(q): return true
+  if s.subqueries and sub_star(q): return true
+  return false
+
+fn is_word(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or (b >= '0' and b <= '9')
+
+fn select_at(q: Str, i: Int) -> Bool:
+  return i + 6 <= q.len and q[i..i + 6].upper() == "SELECT"
+
+# (?i)SELECT\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*\*\s*,?\s*)+
+fn alias_star(q: Str) -> Bool:
+  for i in 0..q.len:
+    if not select_at(q, i): continue
+    var j = i + 6
+    if j >= q.len or not is_go_space(q[j]): continue
+    while j < q.len and is_go_space(q[j]): j += 1
+    if j >= q.len or not (is_word(q[j]) and not (q[j] >= '0' and q[j] <= '9')): continue
+    while j < q.len and is_word(q[j]): j += 1
+    while j < q.len and is_go_space(q[j]): j += 1
+    if j >= q.len or q[j] != '.': continue
+    j += 1
+    while j < q.len and is_go_space(q[j]): j += 1
+    if j < q.len and q[j] == '*': return true
+  return false
+
+# (?i)\(\s*SELECT\s+\*
+fn sub_star(q: Str) -> Bool:
+  for i in 0..q.len:
+    if q[i] != '(': continue
+    var j = i + 1
+    while j < q.len and is_go_space(q[j]): j += 1
+    if not select_at(q, j): continue
+    j += 6
+    if j >= q.len or not is_go_space(q[j]): continue
+    while j < q.len and is_go_space(q[j]): j += 1
+    if j < q.len and q[j] == '*': return true
+  return false
+
+# ---- the SQL builder checkers (sqlbuilders/*.go), in the registry's order
+
+type Viol:
+  pos: Int
+  node: Int
+  msg: Str
+
+fn type_from(var g: tc.Prog, fs: Fs, pi: Int, x: Int, prefix: Str) -> Bool:
+  var t = t2.ty(&g, fs, pi, x)
+  if t <= 0: return false
+  if t2.k(g, pi, x) == ast.N_IDENT:
+    let o = t2.obj_of(g, pi, x)
+    if o >= 0 and g.ok[o] == tc.O_PKGNAME: return false
+  while t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  let o = g.ta[t]
+  return t2.pkg_path(g, g.opkg[o]).startswith(prefix)
+
+fn pkgname_from(var g: tc.Prog, fs: Fs, pi: Int, x: Int, prefix: Str) -> Bool:
+  if t2.k(g, pi, x) != ast.N_IDENT: return false
+  let _t = t2.ty(&g, fs, pi, x)
+  let o = t2.obj_of(g, pi, x)
+  if o < 0 or g.ok[o] != tc.O_PKGNAME: return false
+  return t2.pkg_path(g, g.oaux[o]).startswith(prefix)
+
+fn sel_name(g: tc.Prog, pi: Int, call: Int) -> Str:
+  let fun = g.pk[pi].t.a[call]
+  if t2.k(g, pi, fun) != ast.N_SELECTOR: return ""
+  return t2.nm(g, pi, g.pk[pi].t.b[fun])
+
+# the call this call's method is called on (sel.X a call), or -1
+fn inner_call(g: tc.Prog, pi: Int, call: Int) -> Int:
+  let fun = g.pk[pi].t.a[call]
+  if t2.k(g, pi, fun) != ast.N_SELECTOR: return -1
+  let x = g.pk[pi].t.a[fun]
+  return x if t2.k(g, pi, x) == ast.N_CALL else -1
+
+fn lit_vals(g: tc.Prog, pi: Int, call: Int) -> [Str]:
+  var out: [Str] = []
+  for a in t2.items(g, pi, g.pk[pi].t.b[call]):
+    if is_str_lit(g, pi, a): out.push(trim_q(t2.nm(g, pi, a)))
+  return out
+
+fn has_star_lit(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  for v in lit_vals(g, pi, call):
+    if v == "*": return true
+  return false
+
+fn has_select_star_lit(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  for v in lit_vals(g, pi, call):
+    if v.upper().find("SELECT *") >= 0: return true
+  return false
+
+fn report(g: tc.Prog, pi: Int, var out: [pkg.Issue], at: Int, msg: Str):
+  t2.issue(g, pi, &out, at, g.pk[pi].t.pos[at], "unqueryvet", msg)
+
+fn builders(var g: tc.Prog, fs: Fs, pi: Int, s: Set, call: Int, var out: [pkg.Issue]):
+  let fun = g.pk[pi].t.a[call]
+  let is_sel = t2.k(g, pi, fun) == ast.N_SELECTOR
+  let x = g.pk[pi].t.a[fun] if is_sel else -1
+  let m = sel_name(g, pi, call)
+  let nargs = t2.count(g, pi, g.pk[pi].t.b[call])
+  if s.squirrel and is_sel and (type_from(&g, fs, pi, x, "github.com/Masterminds/squirrel") or pkgname_from(&g, fs, pi, x, "github.com/Masterminds/squirrel")):
+    squirrel(g, pi, call, m, nargs, &out)
+  if s.gorm and is_sel and type_from(&g, fs, pi, x, "gorm.io/gorm"): gorm(g, pi, call, m, &out)
+  if s.sqlx and is_sel and type_from(&g, fs, pi, x, "github.com/jmoiron/sqlx"):
+    var qi = -1
+    if m == "Select" or m == "Get": qi = 1
+    elif m == "Queryx" or m == "QueryRowx" or m == "MustExec" or m == "NamedExec" or m == "NamedQuery": qi = 0
+    if qi >= 0: raw_arg(g, pi, call, qi, "sqlx " + m + "() with SELECT * - specify columns explicitly", &out)
+  if s.ent and is_sel and type_from(&g, fs, pi, x, "entgo.io/ent"): ent(g, pi, call, &out)
+  if s.pgx and is_sel and type_from(&g, fs, pi, x, "github.com/jackc/pgx"):
+    if m == "Query" or m == "QueryRow" or m == "Exec" or m == "Prepare" or m == "QueryFunc":
+      raw_arg(g, pi, call, 1, "pgx " + m + "() with SELECT * - specify columns explicitly", &out)
+  if s.bun and is_sel and type_from(&g, fs, pi, x, "github.com/uptrace/bun"): bun(g, pi, call, m, &out)
+  if s.sqlboiler and is_sel and (type_from(&g, fs, pi, x, "github.com/volatiletech/sqlboiler") or pkgname_from(&g, fs, pi, x, "github.com/volatiletech/sqlboiler")):
+    sqlboiler(g, pi, call, m, &out)
+  if s.jet:
+    var app = false
+    if is_sel: app = type_from(&g, fs, pi, x, "github.com/go-jet/jet")
+    elif t2.k(g, pi, fun) == ast.N_IDENT:
+      let _t = t2.ty(&g, fs, pi, fun)
+      let o = t2.obj_of(g, pi, fun)
+      if o >= 0 and g.opkg[o] >= 0: app = t2.pkg_path(g, g.opkg[o]).startswith("github.com/go-jet/jet")
+    if app: jet(g, pi, call, &out)
+
+fn raw_arg(g: tc.Prog, pi: Int, call: Int, qi: Int, msg: Str, var out: [pkg.Issue]):
+  let args = t2.items(g, pi, g.pk[pi].t.b[call])
+  if qi >= args.len: return
+  let a = args[qi]
+  if is_str_lit(g, pi, a) and trim_q(t2.nm(g, pi, a)).upper().find("SELECT *") >= 0: report(g, pi, &out, call, msg)
+
+fn squirrel(g: tc.Prog, pi: Int, call: Int, m: Str, nargs: Int, var out: [pkg.Issue]):
+  # CheckSelectStar
+  if m == "Select":
+    if nargs == 0: report(g, pi, &out, call, "Squirrel Select() without columns defaults to SELECT * - add specific columns")
+    else:
+      for v in lit_vals(g, pi, call):
+        if v == "*" or v == "":
+          report(g, pi, &out, call, "Squirrel Select(\"*\") - explicitly specify columns")
+          break
+  elif m == "Columns" or m == "Column":
+    if has_star_lit(g, pi, call): report(g, pi, &out, call, "Squirrel Columns(\"*\") - explicitly specify columns")
+  # CheckChainedCalls
+  var has_select = false
+  var has_columns = false
+  var select_call = -1
+  var cur = call
+  while cur > 0:
+    let fun = g.pk[pi].t.a[cur]
+    if t2.k(g, pi, fun) != ast.N_SELECTOR: break
+    let cm = t2.nm(g, pi, g.pk[pi].t.b[fun])
+    if cm == "Select":
+      has_select = true
+      select_call = cur
+      if t2.count(g, pi, g.pk[pi].t.b[cur]) > 0:
+        has_columns = true
+        if has_star_lit(g, pi, cur): report(g, pi, &out, cur, "Squirrel Select(\"*\") in chain - specify columns explicitly")
+    elif cm == "Columns" or cm == "Column":
+      has_columns = true
+      if has_star_lit(g, pi, cur): report(g, pi, &out, cur, "Squirrel Columns(\"*\") in chain - specify columns explicitly")
+    elif cm == "From" or cm == "Where" or cm == "Join" or cm == "LeftJoin" or cm == "RightJoin" or cm == "InnerJoin":
+      if has_select and not has_columns and select_call > 0 and t2.count(g, pi, g.pk[pi].t.b[select_call]) == 0:
+        report(g, pi, &out, select_call, "Squirrel Select() without columns in chain defaults to SELECT *")
+    cur = inner_call(g, pi, cur)
+
+fn gorm(g: tc.Prog, pi: Int, call: Int, m: Str, var out: [pkg.Issue]):
+  if m == "Select":
+    for v in lit_vals(g, pi, call):
+      if v == "*":
+        report(g, pi, &out, call, "GORM Select(\"*\") - explicitly specify columns")
+        break
+      if v.upper().find("SELECT *") >= 0:
+        report(g, pi, &out, call, "GORM Select() contains SELECT * - specify columns explicitly")
+        break
+  elif m == "Raw":
+    if has_select_star_lit(g, pi, call): report(g, pi, &out, call, "GORM Raw() with SELECT * - specify columns explicitly")
+  elif m == "Exec":
+    if has_select_star_lit(g, pi, call): report(g, pi, &out, call, "GORM Exec() with SELECT * - specify columns explicitly")
+  var has_model = false
+  var has_select = false
+  var model_call = -1
+  var cur = call
+  while cur > 0:
+    let fun = g.pk[pi].t.a[cur]
+    if t2.k(g, pi, fun) != ast.N_SELECTOR: break
+    let cm = t2.nm(g, pi, g.pk[pi].t.b[fun])
+    if cm == "Model" or cm == "Table":
+      has_model = true
+      model_call = cur
+    elif cm == "Select":
+      has_select = true
+      if has_star_lit(g, pi, cur): report(g, pi, &out, cur, "GORM Select(\"*\") in chain - specify columns explicitly")
+    elif cm == "Find" or cm == "First" or cm == "Last" or cm == "Take" or cm == "Scan":
+      if has_model and not has_select and model_call > 0: report(g, pi, &out, model_call, "GORM Model() with Find/First without Select() defaults to SELECT *")
+    cur = inner_call(g, pi, cur)
+
+fn ent(g: tc.Prog, pi: Int, call: Int, var out: [pkg.Issue]):
+  var has_query = false
+  var has_select = false
+  var query_call = -1
+  var cur = call
+  while cur > 0:
+    let fun = g.pk[pi].t.a[cur]
+    if t2.k(g, pi, fun) != ast.N_SELECTOR: break
+    let cm = t2.nm(g, pi, g.pk[pi].t.b[fun])
+    if cm == "Query":
+      has_query = true
+      query_call = cur
+    elif cm == "Select": has_select = true
+    elif cm == "All" or cm == "Only" or cm == "OnlyX" or cm == "First" or cm == "FirstX":
+      if has_query and not has_select and query_call > 0: report(g, pi, &out, query_call, "ent Query() with All/Only without Select() fetches all columns - use Select() to specify columns")
+    cur = inner_call(g, pi, cur)
+
+fn bun(g: tc.Prog, pi: Int, call: Int, m: Str, var out: [pkg.Issue]):
+  var done = false
+  if m == "ColumnExpr" or m == "Column":
+    if has_star_lit(g, pi, call):
+      report(g, pi, &out, call, "bun " + m + "(\"*\") - explicitly specify columns")
+      done = true
+  if not done and (m == "NewRaw" or m == "Raw"):
+    if has_select_star_lit(g, pi, call): report(g, pi, &out, call, "bun Raw() with SELECT * - specify columns explicitly")
+  var has_new = false
+  var has_col = false
+  var sel_call = -1
+  var cur = call
+  while cur > 0:
+    let fun = g.pk[pi].t.a[cur]
+    if t2.k(g, pi, fun) != ast.N_SELECTOR: break
+    let cm = t2.nm(g, pi, g.pk[pi].t.b[fun])
+    if cm == "NewSelect":
+      has_new = true
+      sel_call = cur
+    elif cm == "Column" or cm == "ColumnExpr":
+      has_col = true
+      for v in lit_vals(g, pi, cur):
+        if v == "*": report(g, pi, &out, cur, "bun Column(\"*\") in chain - specify columns explicitly")
+    elif cm == "Scan" or cm == "Exec":
+      if has_new and not has_col and sel_call > 0: report(g, pi, &out, sel_call, "bun NewSelect() with Scan/Exec without Column() defaults to SELECT *")
+    cur = inner_call(g, pi, cur)
+
+fn sqlboiler(g: tc.Prog, pi: Int, call: Int, m: Str, var out: [pkg.Issue]):
+  let fun = g.pk[pi].t.a[call]
+  if m == "Select" and t2.is_ident(g, pi, g.pk[pi].t.a[fun], "qm") and has_star_lit(g, pi, call):
+    report(g, pi, &out, call, "SQLBoiler qm.Select(\"*\") - explicitly specify columns")
+  if m == "All" or m == "One":
+    let ic = inner_call(g, pi, call)
+    if ic > 0:
+      var has_sel = false
+      for a in t2.items(g, pi, g.pk[pi].t.b[ic]):
+        if t2.k(g, pi, a) == ast.N_CALL and sel_name(g, pi, a) == "Select":
+          has_sel = true
+          break
+      if not has_sel and t2.count(g, pi, g.pk[pi].t.b[ic]) == 0: report(g, pi, &out, ic, "SQLBoiler model().All() without qm.Select() defaults to SELECT *")
+
+fn all_cols_or_star(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  let k = t2.k(g, pi, e)
+  if k == ast.N_SELECTOR:
+    let n = t2.nm(g, pi, g.pk[pi].t.b[e])
+    return n == "AllColumns" or n == "STAR"
+  if k == ast.N_CALL:
+    let n = sel_name(g, pi, e)
+    return n == "AllColumns" or n == "Star"
+  if k == ast.N_IDENT:
+    let n = t2.nm(g, pi, e)
+    return n == "STAR" or n == "AllColumns"
+  return false
+
+fn jet(g: tc.Prog, pi: Int, call: Int, var out: [pkg.Issue]):
+  let fun = g.pk[pi].t.a[call]
+  let fk = t2.k(g, pi, fun)
+  if fk == ast.N_IDENT:
+    let n = t2.nm(g, pi, fun)
+    if n == "SELECT":
+      for a in t2.items(g, pi, g.pk[pi].t.b[call]):
+        if all_cols_or_star(g, pi, a):
+          report(g, pi, &out, call, "Jet SELECT with AllColumns/STAR - specify columns explicitly")
+          break
+    elif n == "RawStatement":
+      if has_select_star_lit(g, pi, call): report(g, pi, &out, call, "Jet RawStatement with SELECT * - specify columns explicitly")
+  elif fk == ast.N_SELECTOR:
+    let m = t2.nm(g, pi, g.pk[pi].t.b[fun])
+    if m == "AllColumns": report(g, pi, &out, call, "Jet AllColumns fetches all columns (SELECT *) - specify columns explicitly")
+    elif m == "Star": report(g, pi, &out, call, "Jet Star() - avoid SELECT * and specify columns explicitly")
+    elif m == "RawStatement" or m == "Raw":
+      if has_select_star_lit(g, pi, call): report(g, pi, &out, call, "Jet Raw/RawStatement with SELECT * - specify columns explicitly")
+  var cur = call
+  while cur > 0:
+    for a in t2.items(g, pi, g.pk[pi].t.b[cur]):
+      if all_cols_or_star(g, pi, a): report(g, pi, &out, cur, "Jet SELECT chain contains AllColumns/STAR - specify columns explicitly")
+    if t2.k(g, pi, g.pk[pi].t.a[cur]) != ast.N_SELECTOR: break
+    cur = inner_call(g, pi, cur)

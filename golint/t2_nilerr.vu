@@ -1,0 +1,155 @@
+# nilerr (github.com/gostaticanalysis/nilerr v0.1.2) over the package's SSA (gossa.vu): a block
+# ending in `if err != nil` whose true successor returns nil errors without using err, and one
+# ending in `if err == nil` whose true successor (with no other predecessor) returns err.
+
+import tc
+import pkg
+import gossa
+import t2
+from gossa import S, V_CONST, I_PHI, I_CALL, I_BINOP, I_IF, I_RETURN, I_EXTRACT, I_SLICE, I_CHANGEIFACE, I_MAKEIFACE, I_INDEXADDR, I_STORE
+from scan import T_EQL, T_NEQ
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, var out: [pkg.Issue]):
+  var ign: {Int: {Int: Bool}} = {}
+  for f in t2.src_funcs(g, s):
+    let fl = s.fns[f].file
+    for b in s.fns[f].blocks:
+      var v = bin_err_nil(&g, fs, s, b, T_NEQ)
+      if v >= 0:
+        let s0 = s.bsucc[b][0]
+        let ret = return_nil(&g, fs, s, s0)
+        if ret >= 0 and not uses_err(s, s0, v):
+          report(&g, fs, s, p, fl, v, ret, "error is not nil (", ") but it returns nil", &ign, &out)
+        continue
+      v = bin_err_nil(&g, fs, s, b, T_EQL)
+      if v >= 0:
+        let s0 = s.bsucc[b][0]
+        if s.bpred[s0].len == 1:
+          let ret = return_err(s, s0, v)
+          if ret >= 0: report(&g, fs, s, p, fl, v, ret, "error is nil (", ") but it returns error", &ign, &out)
+
+fn report(var g: tc.Prog, fs: Fs, s: S, p: pkg.Pkg, fl: Int, v: Int, ret: Int, pre: Str, post: Str, var ign: {Int: {Int: Bool}}, var out: [pkg.Issue]):
+  let pos = s.vpos[ret]
+  if not (fl in ign): ign[fl] = t2.lint_ignores(p.srcs[fl], "nilerr")
+  if pos in ign[fl]: return
+  var seen: {Str: Bool} = {}
+  let lines = value_lines(&g, fs, s, p, fl, v, &seen)
+  var txt = ""
+  if lines.len == 1: txt = "line {lines[0]}"
+  else:
+    var parts: [Str] = []
+    for l in lines: parts.push("{l}")
+    txt = "lines [" + " ".join(parts) + "]"
+  out.push(pkg.Issue(fl, pos, "nilerr", pre + txt + post, out.len))
+
+fn value_lines(var g: tc.Prog, fs: Fs, s: S, p: pkg.Pkg, fl: Int, v: Int, var seen: {Str: Bool}) -> [Int]:
+  if s.vk[v] == I_PHI:
+    var res: [Int] = []
+    for e in s.vops[v]:
+      let name = gossa.val_name(&g, fs, s, e)
+      if name in seen:
+        if s.vpos[e] < 0: continue
+        res.push(pkg.line_of(p.lines[fl], s.vpos[e]))
+        continue
+      seen[name] = true
+      for l in value_lines(&g, fs, s, p, fl, e, &seen): res.push(l)
+    return sorted(res)
+  var x = v
+  if s.vk[x] == I_EXTRACT: x = s.vops[x][0]
+  if s.vpos[x] < 0: return []
+  return [pkg.line_of(p.lines[fl], s.vpos[x])]
+
+fn last(s: S, b: Int) -> Int:
+  let ins = s.bins[b]
+  if ins.len == 0: return -1
+  return ins[ins.len - 1]
+
+fn is_err(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  return tc.implements_error(&g, fs, t)
+
+fn bin_err_nil(var g: tc.Prog, fs: Fs, s: S, b: Int, op: Int) -> Int:
+  let i = last(s, b)
+  if i < 0 or s.vk[i] != I_IF: return -1
+  let c = s.vops[i][0]
+  if c < 0 or s.vk[c] != I_BINOP or s.vi[c] != op: return -1
+  let x = s.vops[c][0]
+  let y = s.vops[c][1]
+  if not is_err(&g, fs, s.vt[x]) or not is_err(&g, fs, s.vt[y]): return -1
+  let xc = s.vk[x] == V_CONST
+  let yc = s.vk[y] == V_CONST
+  if not xc and yc: return x
+  if xc and not yc: return y
+  return -1
+
+fn nillable(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return false
+  let kk = g.tk[u]
+  if kk == tc.TY_BASIC: return u == tc.B_UNSAFEPTR or u == tc.B_UNIL
+  return kk == tc.TY_PTR or kk == tc.TY_SLICE or kk == tc.TY_MAP or kk == tc.TY_CHAN or kk == tc.TY_FUNC or kk == tc.TY_IFACE or kk == tc.TY_TPARAM
+
+fn return_nil(var g: tc.Prog, fs: Fs, s: S, b: Int) -> Int:
+  let r = last(s, b)
+  if r < 0 or s.vk[r] != I_RETURN: return -1
+  var n = 0
+  for v in s.vops[r]:
+    if not is_err(&g, fs, s.vt[v]): continue
+    n += 1
+    if s.vk[v] != V_CONST: return -1
+    if gossa.const_of(s, v).k != 0 or not nillable(&g, fs, s.vt[v]): return -1
+  if n == 0: return -1
+  return r
+
+fn return_err(s: S, b: Int, ev: Int) -> Int:
+  let r = last(s, b)
+  if r < 0 or s.vk[r] != I_RETURN: return -1
+  for v in s.vops[r]:
+    if v == ev: return r
+  return -1
+
+fn uses_err(s: S, b: Int, ev: Int) -> Bool:
+  for ins in s.bins[b]:
+    if s.vk[ins] != I_CALL: continue
+    let ops = s.vops[ins]
+    for i in 1..ops.len:
+      let a = ops[i]
+      if a < 0: continue
+      if used_in(s, a, ev): return true
+      if s.vk[a] == I_SLICE and used_in_slice(s, a, ev): return true
+  return false
+
+fn used_in(s: S, v: Int, want: Int) -> Bool:
+  if v == want: return true
+  if v < 0: return false
+  let kk = s.vk[v]
+  if kk == I_CHANGEIFACE or kk == I_MAKEIFACE: return used_in(s, s.vops[v][0], want)
+  if kk == I_CALL and s.vi[v] >= 0: return used_in(s, s.vops[v][0], want)
+  return false
+
+fn used_in_slice(s: S, sl: Int, want: Int) -> Bool:
+  var vals: [Int] = []
+  var nodes: [Int] = []
+  var visited: {Int: Bool} = {}
+  for o in s.vops[sl]:
+    if o < 0: continue
+    if gossa.has_refs(s, o):
+      for r in s.refs[o]:
+        if s.vdead[r] or r in visited: continue
+        visited[r] = true
+        nodes.push(r)
+    vals.push(o)
+  var i = 0
+  while i < nodes.len:
+    let n = nodes[i]
+    if s.vk[n] == I_INDEXADDR and gossa.has_refs(s, n):
+      for r in s.refs[n]:
+        if s.vdead[r] or r in visited: continue
+        visited[r] = true
+        nodes.push(r)
+    elif s.vk[n] == I_STORE:
+      if s.vops[n][1] >= 0: vals.push(s.vops[n][1])
+    i += 1
+  for x in vals:
+    if used_in(s, x, want): return true
+  return false

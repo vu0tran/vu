@@ -1,0 +1,490 @@
+# promlinter (yeya24/promlinter v0.3.0, with client_golang v1.12.1's promlint): Prometheus metric
+# names found in the syntax (opts literals, NewDesc, kube-state-metrics' NewFamilyGenerator),
+# linted as promlint lints a metric family.
+
+import ast
+import pkg
+import tc
+import cfg
+import vet
+import t2
+from scan import T_ADD, T_STRING
+
+# dto.MetricType
+const COUNTER = 0
+const GAUGE = 1
+const SUMMARY = 2
+const UNTYPED = 3
+const HISTOGRAM = 4
+
+type Fam:
+  name: Str
+  help: Str
+  has_help: Bool
+  typ: Int              # -1: not set (GetType() is COUNTER)
+  labels: [Str]         # label names
+  lvals: [Str]          # their values (chr(0) for none)
+  has_metric: Bool
+  pos: Int
+  node: Int
+
+type Opt:
+  ok: Bool
+  namespace: Str = ""
+  subsystem: Str = ""
+  name: Str = ""
+  help: Str = ""
+  help_set: Bool = false
+  labels: [Str] = []
+  ckeys: [Str] = []
+  cvals: [Str] = []
+
+type V:
+  pi: Int
+  strict: Bool
+  fams: [Fam] = []
+  keys: {Str: Bool} = {}
+  issues: [pkg.Issue] = []
+
+fn metric_type(name: Str) -> Int:
+  if name == "Counter" or name == "NewCounter" or name == "NewCounterVec": return COUNTER
+  if name == "Gauge" or name == "NewGauge" or name == "NewGaugeVec": return GAUGE
+  if name == "NewHistogram" or name == "NewHistogramVec": return HISTOGRAM
+  if name == "NewSummary" or name == "NewSummaryVec": return SUMMARY
+  return -1
+
+fn const_arg_num(name: Str) -> Int:
+  if name == "MustNewConstMetric" or name == "NewLazyConstMetric": return 3
+  if name == "MustNewHistogram" or name == "MustNewSummary": return 4
+  return -1
+
+# %T of a go/ast node
+fn ast_type(kk: Int) -> Str:
+  let names = {ast.N_FILE: "File", ast.N_IMPORT: "ImportSpec", ast.N_GENDECL: "GenDecl", ast.N_VALUESPEC: "ValueSpec", ast.N_TYPESPEC: "TypeSpec", ast.N_FUNCDECL: "FuncDecl", ast.N_FIELD: "Field", ast.N_FUNCTYPE: "FuncType", ast.N_STRUCTTYPE: "StructType", ast.N_IFACETYPE: "InterfaceType", ast.N_ARRAYTYPE: "ArrayType", ast.N_MAPTYPE: "MapType", ast.N_CHANTYPE: "ChanType", ast.N_ELLIPSIS: "Ellipsis", ast.N_IDENT: "Ident", ast.N_BASICLIT: "BasicLit", ast.N_COMPOSITE: "CompositeLit", ast.N_KEYVALUE: "KeyValueExpr", ast.N_FUNCLIT: "FuncLit", ast.N_PAREN: "ParenExpr", ast.N_SELECTOR: "SelectorExpr", ast.N_INDEX: "IndexExpr", ast.N_SLICE: "SliceExpr", ast.N_TYPEASSERT: "TypeAssertExpr", ast.N_CALL: "CallExpr", ast.N_STAR: "StarExpr", ast.N_UNARY: "UnaryExpr", ast.N_BINARY: "BinaryExpr", ast.N_BAD: "BadExpr", ast.N_LABELED: "LabeledStmt", ast.N_ASSIGN: "AssignStmt", ast.N_RANGE: "AssignStmt", ast.N_TYPESWITCH: "TypeSwitchStmt", ast.N_CASE: "CaseClause"}
+  if kk == ast.N_INDEX: return "*ast.IndexExpr"
+  if not (kk in names): return "<nil>"
+  return "*ast." + names[kk]
+
+fn index_type(g: tc.Prog, pi: Int, n: Int) -> Str:
+  if t2.k(g, pi, n) == ast.N_INDEX and t2.count(g, pi, g.pk[pi].t.b[n]) > 1: return "*ast.IndexListExpr"
+  return ast_type(t2.k(g, pi, n))
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
+  var v = V(pi, t2.sbool(c, "promlinter", "strict", false))
+  for n in w.nodes:
+    let kk = g.pk[pi].t.k[n]
+    if kk == ast.N_CALL: caller(g, p, &v, n)
+    elif kk == ast.N_SEND: send(g, p, &v, n)
+  let disabled = t2.sstrs(c, "promlinter", "disabled-linters")
+  for is in v.issues: out.push(copy(is))
+  for f in v.fams:
+    let probs = lint(f)
+    for pr in probs:
+      if is_disabled(pr, disabled): continue
+      t2.issue(g, pi, &out, f.node, f.pos, "promlinter", "Metric: " + f.name + " Error: " + pr)
+
+fn is_disabled(text: Str, disabled: [Str]) -> Bool:
+  for d in disabled:
+    for pat in lint_func_text(d):
+      if text.find(pat) >= 0: return true
+  return false
+
+fn lint_func_text(d: Str) -> [Str]:
+  if d == "Help": return ["no help text"]
+  if d == "MetricUnits": return ["use base unit"]
+  if d == "Counter": return ["counter metrics should"]
+  if d == "HistogramSummaryReserved": return ["non-histogram", "non-summary"]
+  if d == "MetricTypeInName": return ["metric name should not include type"]
+  if d == "ReservedChars": return ["metric names should not contain ':'"]
+  if d == "CamelCase": return ["'snake_case' not 'camelCase'"]
+  if d == "lintUnitAbbreviations": return ["metric names should not contain abbreviated units"]
+  return []
+
+fn strict_issue(g: tc.Prog, var v: V, n: Int, text: Str):
+  if not v.strict: return
+  let pi = v.pi
+  t2.issue(g, pi, &v.issues, n, g.pk[pi].t.pos[n], "promlinter", "Metric:  Error: " + text)
+
+fn add(var v: V, own f: Fam):
+  var key = f.name + chr(1) + ("{f.has_help}" + chr(1) + f.help) + chr(1) + "{f.typ}" + chr(1) + "{f.has_metric}"
+  for i in 0..f.labels.len: key = key + chr(1) + f.labels[i] + "=" + f.lvals[i]
+  if key in v.keys: return
+  v.keys[key] = true
+  v.fams.push(f)
+
+fn fun_name(g: tc.Prog, pi: Int, fun: Int) -> Str:
+  let k = t2.k(g, pi, fun)
+  if k == ast.N_IDENT: return t2.nm(g, pi, fun)
+  if k == ast.N_SELECTOR: return t2.nm(g, pi, g.pk[pi].t.b[fun])
+  return ""
+
+fn caller(g: tc.Prog, p: pkg.Pkg, var v: V, call: Int):
+  let pi = v.pi
+  let fun = g.pk[pi].t.a[call]
+  let fk = t2.k(g, pi, fun)
+  if fk != ast.N_IDENT and fk != ast.N_SELECTOR: return
+  let name = fun_name(g, pi, fun)
+  let args = t2.items(g, pi, g.pk[pi].t.b[call])
+  if name == "NewCounterFunc":
+    opts(g, p, &v, args, COUNTER)
+    return
+  if name == "NewGaugeFunc":
+    opts(g, p, &v, args, GAUGE)
+    return
+  if fk == ast.N_SELECTOR and name == "NewFamilyGenerator" and args.len == 5:
+    ksm(g, p, &v, args[0], args[1], args[2])
+    return
+  let mt = metric_type(name)
+  if mt < 0: return
+  let argn = 2 if name.endswith("Vec") else 1
+  if args.len < argn and v.strict:
+    strict_issue(g, &v, call, "{name} should have at least {argn} arguments")
+    return
+  if args.len == 0: return
+  opts(g, p, &v, args, mt)
+
+fn opts(g: tc.Prog, p: pkg.Pkg, var v: V, args: [Int], mt: Int):
+  # (optArgs[0] with no arguments: an index out of range, which golangci-lint reports as a panic)
+  if args.len == 0: return
+  let pi = v.pi
+  let o = opts_expr(g, p, &v, args[0])
+  var labels: [Str] = []
+  var has_metric = false
+  if args.len > 1:
+    let lo = opts_expr(g, p, &v, args[1])
+    if lo.ok and lo.labels.len > 0:
+      has_metric = true
+      for l in lo.labels: labels.push(l + "")
+  if not o.ok: return
+  let name = fq_name(o.namespace, o.subsystem, o.name)
+  if name == "": return
+  var lv: [Str] = []
+  for l in labels: lv.push(chr(0))
+  add(&v, Fam(name, o.help + "", o.help_set, mt, labels, lv, has_metric, g.pk[pi].t.pos[args[0]], args[0]))
+
+fn fq_name(ns: Str, sub: Str, name: Str) -> Str:
+  if name == "": return ""
+  if ns != "" and sub != "": return ns + "_" + sub + "_" + name
+  if ns != "": return ns + "_" + name
+  if sub != "": return sub + "_" + name
+  return name
+
+fn ksm(g: tc.Prog, p: pkg.Pkg, var v: V, name_arg: Int, help_arg: Int, type_arg: Int):
+  let pi = v.pi
+  var ok = false
+  let name = value(g, p, &v, "name", name_arg, &ok)
+  if not ok: return
+  let help = value(g, p, &v, "help", help_arg, &ok)
+  if not ok: return
+  var typ = -1
+  if t2.k(g, pi, type_arg) == ast.N_SELECTOR:
+    typ = metric_type(t2.nm(g, pi, g.pk[pi].t.b[type_arg]))
+    if typ < 0: return
+  add(&v, Fam(name, help, true, typ, [], [], false, g.pk[pi].t.pos[name_arg], name_arg))
+
+fn send(g: tc.Prog, p: pkg.Pkg, var v: V, s: Int):
+  let pi = v.pi
+  let call = g.pk[pi].t.b[s]
+  if t2.k(g, pi, call) != ast.N_CALL: return
+  let fun = g.pk[pi].t.a[call]
+  let fk = t2.k(g, pi, fun)
+  var req = 0
+  var method = ""
+  if fk == ast.N_IDENT or fk == ast.N_SELECTOR:
+    method = fun_name(g, pi, fun)
+    req = const_arg_num(method)
+    if req < 0: return
+  let args = t2.items(g, pi, g.pk[pi].t.b[call])
+  if args.len < req and v.strict:
+    strict_issue(g, &v, call, "{method} should have at least {req} arguments")
+    return
+  if args.len == 0: return
+  var d = Desc(false, "", "", [], [], [])
+  const_opts(g, p, &v, args[0], &d)
+  if not d.ok: return
+  var labels: [Str] = []
+  var lv: [Str] = []
+  var has_metric = false
+  if d.labels.len > 0:
+    has_metric = true
+    for l in d.labels:
+      labels.push(l + "")
+      lv.push(chr(0))
+    for i in 0..d.ckeys.len:
+      labels.push(d.ckeys[i] + "")
+      lv.push(d.cvals[i] + "")
+  var typ = -1
+  if method == "MustNewConstMetric" or method == "NewLazyConstMetric":
+    # (call.Args[1]: golangci-lint reports the panic when there's no second argument)
+    if args.len > 1:
+      let a1 = args[1]
+      let k1 = t2.k(g, pi, a1)
+      if k1 == ast.N_IDENT: typ = const_type(t2.nm(g, pi, a1))
+      elif k1 == ast.N_SELECTOR: typ = const_type(t2.nm(g, pi, g.pk[pi].t.b[a1]))
+  elif method == "MustNewHistogram": typ = HISTOGRAM
+  elif method == "MustNewSummary": typ = SUMMARY
+  add(&v, Fam(d.name, d.help, true, typ, labels, lv, has_metric, g.pk[pi].t.pos[call], call))
+
+fn const_type(name: Str) -> Int:
+  if name == "CounterValue": return COUNTER
+  if name == "GaugeValue": return GAUGE
+  return UNTYPED
+
+type Desc:
+  ok: Bool
+  name: Str
+  help: Str
+  labels: [Str]
+  ckeys: [Str]
+  cvals: [Str]
+
+fn decl_of(g: tc.Prog, p: pkg.Pkg, pi: Int, id: Int) -> Int:
+  if id >= p.pobj.len: return -2
+  let o = p.pobj[id]
+  if o < 0: return -2
+  return p.pdecl[o]
+
+fn const_opts(g: tc.Prog, p: pkg.Pkg, var v: V, n: Int, var d: Desc):
+  let pi = v.pi
+  let k = t2.k(g, pi, n)
+  if k == ast.N_CALL:
+    new_desc(g, p, &v, n, &d)
+    return
+  if k == ast.N_IDENT:
+    let dc = decl_of(g, p, pi, n)
+    if dc == -2: return
+    let dk = t2.k(g, pi, dc)
+    if dk == ast.N_ASSIGN:
+      let rhs = t2.items(g, pi, g.pk[pi].t.b[dc])
+      if rhs.len > 0 and t2.k(g, pi, rhs[0]) == ast.N_CALL:
+        new_desc(g, p, &v, rhs[0], &d)
+        return
+    elif dk == ast.N_VALUESPEC:
+      let vals = t2.items(g, pi, g.pk[pi].t.c[dc])
+      if vals.len > 0 and t2.k(g, pi, vals[0]) == ast.N_CALL:
+        new_desc(g, p, &v, vals[0], &d)
+        return
+    strict_issue(g, &v, n, "parsing desc of type " + ast_type(dk) + " is not supported")
+    return
+  strict_issue(g, &v, n, "parsing desc of type " + index_type(g, pi, n) + " is not supported")
+
+fn new_desc(g: tc.Prog, p: pkg.Pkg, var v: V, call: Int, var d: Desc):
+  let pi = v.pi
+  let fun = g.pk[pi].t.a[call]
+  let fk = t2.k(g, pi, fun)
+  if fk == ast.N_IDENT:
+    if t2.nm(g, pi, fun) != "NewDesc":
+      strict_issue(g, &v, fun, "parsing desc with function " + t2.nm(g, pi, fun) + " is not supported")
+      return
+  elif fk == ast.N_SELECTOR:
+    let sel = g.pk[pi].t.b[fun]
+    if t2.nm(g, pi, sel) != "NewDesc":
+      strict_issue(g, &v, sel, "parsing desc with function " + t2.nm(g, pi, sel) + " is not supported")
+      return
+  else:
+    strict_issue(g, &v, fun, "parsing desc of " + index_type(g, pi, fun) + " is not supported")
+    return
+  let args = t2.items(g, pi, g.pk[pi].t.b[call])
+  if args.len < 4 and v.strict:
+    strict_issue(g, &v, call, "NewDesc should have at least 4 args")
+    return
+  # (fewer than 4 arguments without strict: an index out of range upstream)
+  if args.len < 2: return
+  var ok = false
+  let name = value(g, p, &v, "fqName", args[0], &ok)
+  if not ok: return
+  let help = value(g, p, &v, "help", args[1], &ok)
+  if not ok: return
+  if args.len < 4: return
+  var labels: [Str] = []
+  var ckeys: [Str] = []
+  var cvals: [Str] = []
+  if t2.k(g, pi, args[2]) == ast.N_COMPOSITE:
+    let o = composite(g, p, &v, args[2])
+    if not o.ok: return
+    for l in o.labels: labels.push(l + "")
+  if t2.k(g, pi, args[3]) == ast.N_COMPOSITE:
+    let o = composite(g, p, &v, args[3])
+    if not o.ok: return
+    for i in 0..o.ckeys.len:
+      ckeys.push(o.ckeys[i] + "")
+      cvals.push(o.cvals[i] + "")
+  d = Desc(true, name, help, labels, ckeys, cvals)
+
+fn no_opt() -> Opt:
+  return Opt(false)
+
+fn opts_expr(g: tc.Prog, p: pkg.Pkg, var v: V, n: Int) -> Opt:
+  let pi = v.pi
+  let k = t2.k(g, pi, n)
+  if k == ast.N_COMPOSITE: return composite(g, p, &v, n)
+  if k == ast.N_IDENT:
+    let dc = decl_of(g, p, pi, n)
+    if dc >= 0 and t2.k(g, pi, dc) == ast.N_ASSIGN:
+      let rhs = t2.items(g, pi, g.pk[pi].t.b[dc])
+      if rhs.len > 0 and t2.k(g, pi, rhs[0]) == ast.N_COMPOSITE: return composite(g, p, &v, rhs[0])
+  elif k == ast.N_UNARY: return opts_expr(g, p, &v, g.pk[pi].t.a[n])
+  return no_opt()
+
+fn trim_quotes(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and s[a] == '"': a += 1
+  while b > a and s[b - 1] == '"': b -= 1
+  return s[a..b]
+
+fn composite(g: tc.Prog, p: pkg.Pkg, var v: V, n: Int) -> Opt:
+  let pi = v.pi
+  var o = Opt(true)
+  for e in t2.items(g, pi, g.pk[pi].t.b[n]):
+    let ek = t2.k(g, pi, e)
+    if ek == ast.N_BASICLIT:
+      o.labels.push(trim_quotes(t2.nm(g, pi, e)))
+      continue
+    if ek != ast.N_KEYVALUE: continue
+    let key = g.pk[pi].t.a[e]
+    let val = g.pk[pi].t.b[e]
+    let kk = t2.k(g, pi, key)
+    if kk == ast.N_BASICLIT:
+      let ks = t2.nm(g, pi, key)
+      let vs = t2.nm(g, pi, val) if t2.k(g, pi, val) == ast.N_BASICLIT else "?"
+      var i = -1
+      for j in 0..o.ckeys.len:
+        if o.ckeys[j] == ks: i = j
+      if i >= 0: o.cvals[i] = vs
+      else:
+        o.ckeys.push(ks)
+        o.cvals.push(vs)
+      continue
+    if kk != ast.N_IDENT: continue
+    let field = t2.nm(g, pi, key)
+    if field != "Name" and field != "Namespace" and field != "Subsystem" and field != "Help": continue
+    var ok = false
+    let s = value(g, p, &v, field, val, &ok)
+    if not ok: return no_opt()
+    if field == "Namespace": o.namespace = s
+    elif field == "Subsystem": o.subsystem = s
+    elif field == "Name": o.name = s
+    else:
+      o.help = s
+      o.help_set = true
+  return o
+
+fn value(g: tc.Prog, p: pkg.Pkg, var v: V, object: Str, n: Int, var ok: Bool) -> Str:
+  ok = false
+  let pi = v.pi
+  let k = t2.k(g, pi, n)
+  if k == ast.N_BASICLIT:
+    if g.pk[pi].t.f[n] == T_STRING:
+      ok = true
+      return tc.unquote(t2.nm(g, pi, n))
+    return ""
+  if k == ast.N_IDENT:
+    let dc = decl_of(g, p, pi, n)
+    if dc == -2: return ""
+    if t2.k(g, pi, dc) == ast.N_VALUESPEC:
+      let vals = t2.items(g, pi, g.pk[pi].t.c[dc])
+      if vals.len == 0: return ""
+      return value(g, p, &v, object, vals[0], &ok)
+    return ""
+  if k == ast.N_BINARY:
+    if g.pk[pi].t.f[n] == T_ADD:
+      let x = value(g, p, &v, object, g.pk[pi].t.a[n], &ok)
+      if not ok: return ""
+      let y = value(g, p, &v, object, g.pk[pi].t.b[n], &ok)
+      if not ok: return ""
+      return x + y
+    return ""
+  if k == ast.N_CALL: return value_call(g, p, &v, object, n, &ok)
+  strict_issue(g, &v, n, "parsing " + object + " with type " + index_type(g, pi, n) + " is not supported")
+  return ""
+
+fn value_call(g: tc.Prog, p: pkg.Pkg, var v: V, object: Str, call: Int, var ok: Bool) -> Str:
+  ok = false
+  let pi = v.pi
+  let fun = g.pk[pi].t.a[call]
+  let fk = t2.k(g, pi, fun)
+  if fk != ast.N_IDENT and fk != ast.N_SELECTOR: return ""
+  let method = fun_name(g, pi, fun)
+  let args = t2.items(g, pi, g.pk[pi].t.b[call])
+  if method == "BuildFQName" and args.len == 3:
+    let ns = value(g, p, &v, "namespace", args[0], &ok)
+    if not ok: return ""
+    let sub = value(g, p, &v, "subsystem", args[1], &ok)
+    if not ok: return ""
+    let name = value(g, p, &v, "name", args[2], &ok)
+    if not ok: return ""
+    return fq_name(ns, sub, name)
+  strict_issue(g, &v, call, "parsing " + object + " with function " + method + " is not supported")
+  return ""
+
+# ---- promlint
+
+fn get_type(f: Fam) -> Int:
+  return COUNTER if f.typ < 0 else f.typ
+
+fn lint(f: Fam) -> [Str]:
+  var out: [Str] = []
+  if not f.has_help: out.push("no help text")
+  # lintMetricUnits
+  let u = metric_unit(f.name)
+  if u.len == 2 and u[0] != u[1]: out.push("use base unit \"" + u[1] + "\" instead of \"" + u[0] + "\"")
+  let t = get_type(f)
+  let is_counter = t == COUNTER
+  let is_untyped = t == UNTYPED
+  let total = f.name.endswith("_total")
+  if is_counter and not total: out.push("counter metrics should have \"_total\" suffix")
+  elif not is_untyped and not is_counter and total: out.push("non-counter metrics should not have \"_total\" suffix")
+  if t != UNTYPED:
+    let is_h = t == HISTOGRAM
+    let is_s = t == SUMMARY
+    if not is_h and f.name.endswith("_bucket"): out.push("non-histogram metrics should not have \"_bucket\" suffix")
+    if not is_h and not is_s and f.name.endswith("_count"): out.push("non-histogram and non-summary metrics should not have \"_count\" suffix")
+    if not is_h and not is_s and f.name.endswith("_sum"): out.push("non-histogram and non-summary metrics should not have \"_sum\" suffix")
+    for ln in f.labels:
+      if not is_h and ln == "le": out.push("non-histogram metrics should not have \"le\" label")
+      if not is_s and ln == "quantile": out.push("non-summary metrics should not have \"quantile\" label")
+  let low = f.name.lower()
+  for tn in ["counter", "gauge", "summary", "histogram"]:
+    if low.find("_" + tn + "_") >= 0 or low.endswith("_" + tn): out.push("metric name should not include type '" + tn + "'")
+  if f.name.find(":") >= 0: out.push("metric names should not contain ':'")
+  if camel(f.name): out.push("metric names should be written in 'snake_case' not 'camelCase'")
+  for ln in f.labels:
+    if camel(ln): out.push("label names should be written in 'snake_case' not 'camelCase'")
+  for s in ["s", "ms", "us", "ns", "sec", "b", "kb", "mb", "gb", "tb", "pb", "m", "h", "d"]:
+    if low.find("_" + s + "_") >= 0 or low.endswith("_" + s): out.push("metric names should not contain abbreviated units")
+  # (sort.SliceStable by Metric, then Text: one metric here)
+  var idx: [Int] = []
+  for i in 0..out.len: idx.push(i)
+  # insertion sort keeps equal texts in order
+  var i = 1
+  while i < idx.len:
+    var j = i
+    while j > 0 and out[idx[j]] < out[idx[j - 1]]:
+      let tmp = idx[j]
+      idx[j] = idx[j - 1]
+      idx[j - 1] = tmp
+      j -= 1
+    i += 1
+  var res: [Str] = []
+  for x in idx: res.push(out[x] + "")
+  return res
+
+fn camel(s: Str) -> Bool:
+  var i = 0
+  while i + 1 < s.len:
+    if s[i] >= 'a' and s[i] <= 'z' and s[i + 1] >= 'A' and s[i + 1] <= 'Z': return true
+    i += 1
+  return false
+
+# metricUnits: [unit, base] or [] (upstream ranges over a map: with several units in one name the
+# one it finds is random; this takes them in the map's source order)
+fn metric_unit(m: Str) -> [Str]:
+  let units = [["amperes", "amperes"], ["bytes", "bytes"], ["celsius", "celsius"], ["grams", "grams"], ["joules", "joules"], ["kelvin", "kelvin"], ["meters", "meters"], ["metres", "metres"], ["seconds", "seconds"], ["volts", "volts"], ["minutes", "seconds"], ["hours", "seconds"], ["days", "seconds"], ["weeks", "seconds"], ["kelvins", "kelvin"], ["fahrenheit", "celsius"], ["rankine", "celsius"], ["inches", "meters"], ["yards", "meters"], ["miles", "meters"], ["bits", "bytes"], ["calories", "joules"], ["pounds", "grams"], ["ounces", "grams"]]
+  let prefixes = ["pico", "nano", "micro", "milli", "centi", "deci", "deca", "hecto", "kilo", "kibi", "mega", "mibi", "giga", "gibi", "tera", "tebi", "peta", "pebi", ""]
+  let ss = m.split("_")
+  for u in units:
+    for pf in prefixes:
+      for s in ss:
+        if s == pf + u[0]: return [pf + u[0], u[1]]
+  return []

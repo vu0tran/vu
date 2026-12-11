@@ -1,0 +1,314 @@
+# bodyclose (github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c, passes/bodyclose) over
+# the package's SSA (gossa.vu), as golangci-lint 2.14.0 runs it, with check-consumption.
+#
+# Not ported: a //bodyclose:handled directive on a function of another package (golangci-lint reads
+# that package's source file; here only the linted package's are read).
+
+import ast
+import tc
+import pkg
+import gossa
+from gossa import S, V_FUNC, V_GLOBAL, I_PHI, I_CALL, I_UNOP, I_MAKECLOSURE, I_FIELDADDR, I_CHANGEIFACE, I_RETURN, I_DEFER, I_STORE, I_ALLOC
+
+type R:
+  res_t: Int            # *net/http.Response
+  res_s: Str
+  body_t: Int           # io.ReadCloser (Response.Body's type)
+  consumption: Bool
+  tstr: {Int: Str}      # type strings computed
+  handled: {Int: Bool}  # functions with a //bodyclose:handled doc line
+  skipf: {Int: Bool}    # files that don't import net/http
+  depth: Int
+
+fn tstr(var g: tc.Prog, fs: Fs, var r: R, t: Int) -> Str:
+  if t in r.tstr: return r.tstr[t] + ""
+  let x = tc.type_str(&g, fs, t, "")
+  r.tstr[t] = x + ""
+  return x
+
+fn imports_http(g: tc.Prog, pi: Int, fi: Int) -> Bool:
+  for imp in g.pk[pi].imps[fi]:
+    let lit = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[imp]]]
+    if tc.unquote(lit) == "net/http": return true
+  return false
+
+# the package imports net/http (bodyclose looks for http.Response among its imports)
+fn wanted(g: tc.Prog, pi: Int) -> Bool:
+  for fi in 0..g.pk[pi].imps.len:
+    if imports_http(g, pi, fi): return true
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, var s: S, p: pkg.Pkg, consumption: Bool, var issues: [pkg.Issue]):
+  let pi = s.pi
+  if not wanted(g, pi): return
+  let hpi = g.bypath.get("net/http", -1)
+  if hpi < 0: return
+  let ro = tc.scope_get(&g, fs, hpi, "Response")
+  if ro < 0 or g.ok[ro] != tc.O_TYPE: return
+  let rt = tc.obj_type(&g, fs, ro)
+  let su = tc.under(&g, fs, rt)
+  if su <= 0 or g.tk[su] != tc.TY_STRUCT: return
+  var body_t = -1
+  for f in tc.tlist(g, su):
+    if g.oname[f] == "Body": body_t = tc.obj_type(&g, fs, f)
+  if body_t <= 0: return
+  let res_t = tc.ptr_to(&g, rt)
+  var r = R(res_t, "", body_t, consumption, {}, {}, {}, 0)
+  r.res_s = tstr(&g, fs, &r, res_t)
+  # //bodyclose:handled doc comments on this package's functions
+  for fi in 0..g.pk[pi].roots.len:
+    for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
+      if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
+      if handled_doc(p.srcs[fi], g.pk[pi].t.pos[d]):
+        let o = gossa.obj(g, pi, gossa.nb(g, pi, d))
+        if o >= 0: r.handled[o] = true
+  let msg = "response body must be closed and consumed" if consumption else "response body must be closed"
+  # SrcFuncs: each declared function, then its anonymous functions (preorder)
+  var funcs: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    for d in gossa.its(g, pi, gossa.nc(g, pi, g.pk[pi].roots[fi])):
+      if gossa.k(g, pi, d) != ast.N_FUNCDECL: continue
+      let o = gossa.obj(g, pi, gossa.nb(g, pi, d))
+      if o < 0 or not (o in s.fbyobj): continue
+      add_anons(s, s.fbyobj[o], &funcs)
+  var n = 0
+  for f in funcs:
+    var skip = false
+    for t in gossa.sig_results(&g, fs, s.fns[f].sig):
+      if tstr(&g, fs, &r, t) == r.res_s: skip = true
+    if skip: continue
+    for b in s.fns[f].blocks:
+      let ins = s.bins[b]
+      for i in 0..ins.len:
+        r.depth = 0
+        if is_open(&g, fs, s, &r, b, i):
+          issues.push(pkg.Issue(s.fns[f].file, s.vpos[ins[i]], "bodyclose", msg, n))
+          n += 1
+
+fn add_anons(s: S, f: Int, var out: [Int]):
+  out.push(f)
+  for a in s.fns[f].anons: add_anons(s, a, &out)
+
+# a doc comment line "//bodyclose:handled" above the declaration at pos
+fn handled_doc(src: Str, pos: Int) -> Bool:
+  var i = pos
+  while i > 0 and src[i - 1] != '\n': i -= 1
+  while i > 0:
+    var j = i - 1
+    while j > 0 and src[j - 1] != '\n': j -= 1
+    var a = j
+    while a < i and (src[a] == ' ' or src[a] == '\t'): a += 1
+    if a + 2 > i or src[a] != '/' or src[a + 1] != '/': return false
+    let text = src[a + 2..i - 1].strip()
+    if text == "bodyclose:handled": return true
+    i = j
+  return false
+
+fn static_callee(s: S, c: Int) -> Int:
+  if s.vi[c] >= 0: return -1
+  let v = s.vops[c][0]
+  if v < 0: return -1
+  if s.vk[v] == V_FUNC: return s.vi[v]
+  if s.vk[v] == I_MAKECLOSURE:
+    let f = s.vops[v][0]
+    if f >= 0 and s.vk[f] == V_FUNC: return s.vi[f]
+  return -1
+
+# the function's package path, "" for none (synthetic wrappers, imports' init)
+fn fn_pkg(g: tc.Prog, s: S, f: Int) -> Str:
+  if s.fns[f].pkg: return g.pk[s.pi].path + ""
+  let o = s.fns[f].obj
+  if o >= 0 and s.fns[f].target < 0 and (s.fns[f].synth == "" or s.fns[f].synth.startswith("from type")) and g.opkg[o] >= 0: return g.pk[g.opkg[o]].path + ""
+  return ""
+
+fn is_open(var g: tc.Prog, fs: Fs, s: S, var r: R, b: Int, i: Int) -> Bool:
+  r.depth += 1
+  if r.depth > 200: return false
+  let call = s.bins[b][i]
+  if s.vk[call] != I_CALL: return false
+  let ct = tstr(&g, fs, &r, s.vt[call])
+  if ct.find(r.res_s) < 0 or ct.find("net/http.ResponseController") >= 0: return false
+  let callee = static_callee(s, call)
+  if callee >= 0:
+    let co = s.fns[callee].obj
+    if co >= 0 and g.oorig[co] in r.handled: return false
+  if s.refs[call].len == 0: return true
+  if callee >= 0 and s.fns[callee].name == "Result" and s.fns[callee].recv_t > 0 and s.fns[callee].obj >= 0:
+    let cp = fn_pkg(g, s, callee)
+    let o = g.oorig[s.fns[callee].obj]
+    if cp != "" and o >= 0 and g.pk[g.opkg[o]].name == "httptest" and tstr(&g, fs, &r, s.fns[callee].recv_t) == "*net/http/httptest.ResponseRecorder": return false
+  for cref in s.refs[call]:
+    let val = res_val(&g, fs, s, &r, cref)
+    if val < 0: continue
+    if s.refs[val].len == 0: return true
+    for rr in s.refs[val]:
+      let kd = s.vk[rr]
+      if kd == I_STORE:
+        let addr = s.vops[rr][0]
+        if addr >= 0 and s.vk[addr] == V_GLOBAL: return false
+        if addr < 0 or s.refs[addr].len == 0: return true
+        for aref in s.refs[addr]:
+          if s.vk[aref] == I_MAKECLOSURE:
+            let fv = s.vops[aref][0]
+            let f = s.vi[fv]
+            if no_http(g, s, &r, f): return false
+            let called = closure_called(s, aref)
+            return called_in(&g, fs, s, &r, f, called)
+          if s.vk[aref] == I_STORE:
+            let fa = s.vops[aref][0]
+            if fa >= 0 and s.vk[fa] == I_FIELDADDR:
+              for bref in s.bins[s.vblk[fa]]:
+                if not body_op(s, r, bref): continue
+                for cc in s.refs[bref]:
+                  if is_close(&g, fs, s, &r, cc): return false
+      elif kd == I_CALL or kd == I_DEFER:
+        let cv = s.vops[rr][0]
+        if s.vi[rr] < 0 and cv >= 0 and s.vk[cv] == V_FUNC:
+          let f = s.vi[cv]
+          for fb in s.fns[f].blocks:
+            let fins = s.bins[fb]
+            for j in 0..fins.len:
+              if is_close(&g, fs, s, &r, fins[j]): return false
+              if is_open(&g, fs, s, &r, fb, j): return true
+      elif kd == I_FIELDADDR:
+        for bref in s.refs[rr]:
+          if not body_op(s, r, bref): continue
+          if s.refs[bref].len == 0: return true
+          if properly_handled(&g, fs, s, &r, bref): return false
+      elif kd == I_PHI:
+        for pref in s.refs[rr]:
+          if s.vk[pref] != I_FIELDADDR: continue
+          for bref in s.refs[pref]:
+            if not body_op(s, r, bref): continue
+            if s.refs[bref].len == 0: return true
+            if properly_handled(&g, fs, s, &r, bref): return false
+  return true
+
+# getResVal
+fn res_val(var g: tc.Prog, fs: Fs, s: S, var r: R, i: Int) -> Int:
+  let kd = s.vk[i]
+  if kd == I_FIELDADDR:
+    let x = s.vops[i][0]
+    if x >= 0 and tstr(&g, fs, &r, s.vt[x]) == r.res_s: return x
+    return -1
+  if gossa.is_value_kind(kd):
+    if tstr(&g, fs, &r, s.vt[i]) == r.res_s: return i
+    return -1
+  if kd == I_STORE:
+    let v = s.vops[i][1]
+    if v >= 0 and tstr(&g, fs, &r, s.vt[v]) == r.res_s: return v
+  return -1
+
+# getBodyOp: a UnOp of the Body field's type
+fn body_op(s: S, r: R, i: Int) -> Bool:
+  return s.vk[i] == I_UNOP and s.vt[i] == r.body_t
+
+fn properly_handled(var g: tc.Prog, fs: Fs, s: S, var r: R, bop: Int) -> Bool:
+  for cc in s.refs[bop]:
+    if is_close(&g, fs, s, &r, cc):
+      if not r.consumption: return true
+      return consumed(&g, fs, s, &r, bop)
+  return false
+
+# hasConsumptionForBody
+fn consumed(var g: tc.Prog, fs: Fs, s: S, var r: R, bop: Int) -> Bool:
+  let f = s.bfn[s.vblk[bop]]
+  let fa = s.vops[bop][0]
+  for b in s.fns[f].blocks:
+    for c in s.bins[b]:
+      if s.vk[c] != I_CALL or not consumer(g, s, c): continue
+      if fa < 0 or s.vk[fa] != I_FIELDADDR: continue
+      for ai in 1..s.vops[c].len:
+        if same_body(s, s.vops[c][ai], fa): return true
+  return false
+
+fn consumer(g: tc.Prog, s: S, c: Int) -> Bool:
+  let callee = static_callee(s, c)
+  if callee < 0: return false
+  let p = fn_pkg(g, s, callee)
+  if p == "": return false
+  let name = s.fns[callee].name
+  return (p == "io" and (name == "Copy" or name == "ReadAll")) or (p == "io/ioutil" and name == "ReadAll") or (p == "encoding/json" and name == "NewDecoder") or (p == "bufio" and (name == "NewScanner" or name == "NewReader"))
+
+fn same_fa(s: S, a: Int, fa: Int) -> Bool:
+  return a >= 0 and s.vk[a] == I_FIELDADDR and s.vops[a][0] == s.vops[fa][0] and s.vi[a] == s.vi[fa]
+
+# isArgumentMatchingBody
+fn same_body(s: S, arg: Int, fa: Int) -> Bool:
+  if arg < 0: return false
+  let kd = s.vk[arg]
+  if kd == I_FIELDADDR: return same_fa(s, arg, fa)
+  if kd == I_UNOP: return same_fa(s, s.vops[arg][0], fa)
+  if kd == I_CHANGEIFACE:
+    let x = s.vops[arg][0]
+    if x >= 0 and s.vk[x] == I_UNOP: return same_fa(s, s.vops[x][0], fa)
+  return false
+
+fn is_close(var g: tc.Prog, fs: Fs, s: S, var r: R, i: Int) -> Bool:
+  let kd = s.vk[i]
+  if kd == I_DEFER or kd == I_CALL:
+    return s.vi[i] >= 0 and g.oname[s.vi[i]] == "Close"
+  if kd == I_CHANGEIFACE:
+    if tstr(&g, fs, &r, s.vt[i]) != "io.Closer": return false
+    let ms = gossa.iface_methods(&g, fs, s.vt[i])
+    var cm = -1
+    if ms.len > 0: cm = g.oorig[ms[0]]
+    for cs in s.refs[i]:
+      if s.vk[cs] == I_DEFER and s.vi[cs] < 0:
+        let v = s.vops[cs][0]
+        if v >= 0 and s.vk[v] == V_FUNC:
+          for b in s.fns[s.vi[v]].blocks:
+            for c in s.bins[b]:
+              if s.vk[c] == I_CALL and s.vi[c] >= 0 and g.oorig[s.vi[c]] == cm: return true
+      if s.vk[cs] == I_RETURN:
+        for x in s.vops[cs]:
+          if x >= 0 and tstr(&g, fs, &r, s.vt[x]) == "io.Closer": return true
+    return false
+  if kd == I_RETURN:
+    for x in s.vops[i]:
+      if x >= 0 and tstr(&g, fs, &r, s.vt[x]) == "io.ReadCloser": return true
+  return false
+
+fn closure_called(s: S, c: Int) -> Bool:
+  for x in s.refs[c]:
+    if s.vk[x] == I_CALL or s.vk[x] == I_DEFER: return true
+  return false
+
+# noImportedNetHTTP: a function with an object, declared in a file of this package not importing net/http
+fn no_http(g: tc.Prog, s: S, var r: R, f: Int) -> Bool:
+  let o = s.fns[f].obj
+  if o < 0: return false
+  let oo = g.oorig[o]
+  if g.opkg[oo] != s.pi: return false
+  let fi = g.ofile[oo]
+  if fi < 0: return false
+  if fi in r.skipf: return r.skipf[fi]
+  let v = not imports_http(g, s.pi, fi)
+  r.skipf[fi] = v
+  return v
+
+fn called_in(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int, called: Bool) -> Bool:
+  for b in s.fns[f].blocks:
+    let ins = s.bins[b]
+    for i in 0..ins.len:
+      let x = ins[i]
+      if s.vk[x] == I_UNOP:
+        if s.refs[x].len == 0: return true
+        for rf in s.refs[x]:
+          if not gossa.is_value_kind(s.vk[rf]): continue
+          if not ptr_to_readcloser(g, s.vt[rf]): continue
+          for vref in s.refs[rf]:
+            if s.vk[vref] != I_UNOP: continue
+            if s.refs[vref].len == 0: return true
+            for c in s.refs[vref]:
+              if s.vk[c] == I_CALL and s.vi[c] >= 0 and g.oname[s.vi[c]] == "Close": return not called
+      else:
+        return is_open(&g, fs, s, &r, b, i) or not called
+  return false
+
+fn ptr_to_readcloser(g: tc.Prog, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_PTR: return false
+  let e = g.ta[t]
+  if e <= 0 or g.tk[e] != tc.TY_NAMED: return false
+  let o = g.ta[e]
+  return o >= 0 and g.oname[o] == "ReadCloser" and g.opkg[o] >= 0 and g.pk[g.opkg[o]].path == "io"
