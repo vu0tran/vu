@@ -13,6 +13,7 @@ import gc_r
 import gc_b
 import gc_c
 import gc_r2
+import gc_d
 from gc_core import C, W
 
 # go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
@@ -85,7 +86,7 @@ fn params_of(name: Str) -> [Str]:
 
 # the checkers vgolint has
 fn implemented(name: Str) -> Bool:
-  return name in ["yodaStyleExpr", "emptyDecl", "stringsCompare", "timeExprSimplify", "preferDecodeRune", "httpNoBody", "preferFilepathJoin", "zeroByteRepeat", "badSorting", "stringConcatSimplify", "equalFold", "dynamicFmtString", "externalErrorReassign", "sprintfQuotedString", "sliceClear", "exposedSyncMutex", "redundantSprint", "preferStringWriter", "preferWriteByte", "preferFprint", "uncheckedInlineErr", "returnAfterHttpError", "badLock", "deferUnlambda", "syncMapLoadAndDelete", "badSyncOnceFunc", "emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
+  return name in ["appendCombine", "dupOption", "evalOrder", "filepathJoin", "rangeAppendAll", "regexpPattern", "sortSlice", "sqlQuery", "typeUnparen", "yodaStyleExpr", "emptyDecl", "stringsCompare", "timeExprSimplify", "preferDecodeRune", "httpNoBody", "preferFilepathJoin", "zeroByteRepeat", "badSorting", "stringConcatSimplify", "equalFold", "dynamicFmtString", "externalErrorReassign", "sprintfQuotedString", "sliceClear", "exposedSyncMutex", "redundantSprint", "preferStringWriter", "preferWriteByte", "preferFprint", "uncheckedInlineErr", "returnAfterHttpError", "badLock", "deferUnlambda", "syncMapLoadAndDelete", "badSyncOnceFunc", "emptyFallthrough", "hexLiteral", "initClause", "nestingReduce", "ptrToRefParam", "todoCommentWithoutDetail", "tooManyResultsChecker", "typeAssertChain", "typeDefFirst", "unlabelStmt", "unnecessaryBlock", "unnecessaryDefer", "weakCond", "deferInLoop", "nilValReturn", "builtinShadowDecl", "dupImport", "docStub", "commentedOutImport", "methodExprCall", "truncateCmp", "builtinShadow", "commentedOutCode", "emptyStringTest", "hugeParam", "importShadow", "indexAlloc", "octalLiteral", "paramTypeCombine", "rangeExprCopy", "rangeValCopy", "sloppyReassign", "stringXbytes", "unnamedResult", "whyNoLint", "appendAssign", "argOrder", "assignOp", "badCall", "badCond", "captLocal", "caseOrder", "codegenComment", "commentFormatting", "defaultCaseOrder", "deprecatedComment", "dupArg", "dupBranchBody", "dupCase", "dupSubExpr", "elseif", "exitAfterDefer", "flagDeref", "flagName", "ifElseChain", "mapKey", "newDeref", "offBy1", "regexpMust", "singleCaseSwitch", "sloppyLen", "sloppyTypeAssert", "switchTrue", "typeSwitchVar", "underef", "unlambda", "unslice", "valSwap", "wrapperFunc"]
 
 type Conf:
   enabled: [Str]        # in name order
@@ -288,6 +289,15 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
   elif name == "commentedOutImport": gc_c.commented_out_import(g, &x, p)
   elif name == "methodExprCall": gc_c.method_expr_call(g, &x, p)
   elif name == "truncateCmp": gc_c.truncate_cmp(&g, fs, &x)
+  elif name == "appendCombine": gc_d.append_combine(g, &x)
+  elif name == "dupOption": gc_d.dup_option(&g, fs, &x, p)
+  elif name == "evalOrder": gc_d.eval_order(&g, fs, &x, p)
+  elif name == "filepathJoin": gc_d.filepath_join(g, &x)
+  elif name == "rangeAppendAll": gc_d.range_append_all(g, &x)
+  elif name == "regexpPattern": gc_d.regexp_pattern(&g, fs, &x)
+  elif name == "sortSlice": gc_d.sort_slice(g, &x, p)
+  elif name == "sqlQuery": gc_d.sql_query(&g, fs, &x, p)
+  elif name == "typeUnparen": gc_d.type_unparen(g, &x, p)
   elif name == "hugeParam": gc_b.huge_param(&g, fs, &x)
   elif name == "rangeValCopy": gc_b.range_copy(&g, fs, &x, p, false)
   elif name == "rangeExprCopy": gc_b.range_copy(&g, fs, &x, p, true)
