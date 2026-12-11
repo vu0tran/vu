@@ -16982,14 +16982,13 @@ address and clobbers memory: 7 references at each level. The global ring (a gues
 Checked: run_quick on 153 panic, leak and move tests; try.sh on 4652. Not reproduced on Linux here
 (no Linux machine; LeakSanitizer doesn't run on macOS): CI is the check.
 
-## LeakSanitizer at a panic: a global copy of moved values too (branch vu-lsan-keep3)
+## LeakSanitizer at a panic: the keep ring was off in `--san` builds (branch vu-lsan-keep3)
 
-Targeted 4652 still failed now and then on x86-64 Linux after the thread-local keep ring's stores were
-kept (PR 54): it passed on PR 56's run and failed on PR 49's, at the same commit of main. Its main runs
-on a thread of its own, and that thread's thread-local copy was apparently not found by LeakSanitizer
-there (not reproduced on this Mac, which has no LeakSanitizer). ASan builds now also copy each moved
-value into a global ring of 64 slots (an atomic index; LeakSanitizer always scans globals), with the same
-empty asm so the stores survive. Release builds are unchanged. Checked: clang -O2 with
-`-D__SANITIZE_ADDRESS__` keeps the global stores (merged into `__MergedGlobals`); try.sh on 4652 is clean
-under ASan and UBSan with no new C warnings; run_quick on the 228 panic, leak and move tests passed. Linux
-CI is the real check.
+Targeted 4652 still failed now and then on x86-64 Linux after PR 54. The leak trace showed the string
+coming straight from malloc in vu_salloc, which happens only with the string pool off: `vu build --san`
+adds `-DVU_MALLOC`, and the keep ring of moved values was compiled only `#if defined(__SANITIZE_ADDRESS__)
+&& !defined(VU_MALLOC)`, so in the build the targeted suite runs it never existed (neither PR 54's fix
+nor a global copy of the ring, tried first on this branch and failed the same way on CI, could help).
+The ring is now in every ASan build. Checked: run_quick on the 228 panic, leak and move tests passed;
+try.sh on 4652 is clean with no new C warnings. Linux CI is the real check.
+
