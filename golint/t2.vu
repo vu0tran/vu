@@ -1,0 +1,259 @@
+# What the t2_*.vu linters share: settings, issues, the tree and types.ExprString.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import scan
+import vet
+
+# ---- settings (linters.settings.NAME.KEY, golangci-lint's default when absent)
+
+fn sbool(c: cfg.Cfg, linter: Str, key: Str, dflt: Bool) -> Bool:
+  return doc.bool_of(c.d, doc.get(c.d, cfg.lsettings(c, linter), key), dflt)
+
+fn sint(c: cfg.Cfg, linter: Str, key: Str, dflt: Int) -> Int:
+  return doc.int_of(c.d, doc.get(c.d, cfg.lsettings(c, linter), key), dflt)
+
+fn sstr(c: cfg.Cfg, linter: Str, key: Str, dflt: Str) -> Str:
+  return doc.str_of(c.d, doc.get(c.d, cfg.lsettings(c, linter), key), dflt)
+
+fn sstrs(c: cfg.Cfg, linter: Str, key: Str) -> [Str]:
+  return doc.strs_of(c.d, doc.get(c.d, cfg.lsettings(c, linter), key))
+
+fn sset(c: cfg.Cfg, linter: Str, key: Str) -> Bool:
+  return doc.is_set(c.d, doc.get(c.d, cfg.lsettings(c, linter), key))
+
+# ---- issues
+
+fn issue(g: tc.Prog, pi: Int, var out: [pkg.Issue], n: Int, pos: Int, linter: Str, msg: Str):
+  let fi = g.pk[pi].t.file[n]
+  out.push(pkg.Issue(fi, pos, linter + "", msg + "", out.len))
+
+fn issue_fix(g: tc.Prog, pi: Int, var out: [pkg.Issue], n: Int, pos: Int, linter: Str, msg: Str, fix: Str):
+  let fi = g.pk[pi].t.file[n]
+  out.push(pkg.Issue(fi, pos, linter + "", msg + "", out.len, -1, "", false, fix + ""))
+
+# ---- the tree
+
+fn k(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn nm(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn is_ident(g: tc.Prog, pi: Int, n: Int, name: Str) -> Bool:
+  return n > 0 and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.names[g.pk[pi].t.s[n]] == name
+
+fn items(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  if l <= 0: return []
+  return ast.items(g.pk[pi].t, l)
+
+fn count(g: tc.Prog, pi: Int, l: Int) -> Int:
+  if l <= 0: return 0
+  return ast.count(g.pk[pi].t, l)
+
+fn unparen(g: tc.Prog, pi: Int, n: Int) -> Int:
+  var x = n
+  while x > 0 and g.pk[pi].t.k[x] == ast.N_PAREN: x = g.pk[pi].t.a[x]
+  return x
+
+# n's subtree in ast.Inspect order
+fn sub(g: tc.Prog, pi: Int, n: Int) -> [Int]:
+  if n <= 0: return []
+  return vet.sub(g, pi, n)
+
+# the object an identifier (or a selector's selected name) denotes, -1 if none
+fn obj_of(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n > 0 and g.pk[pi].t.k[n] == ast.N_SELECTOR: return g.pk[pi].sobj.get(n, -1)
+  if n <= 0 or n >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[n]
+
+fn line(p: pkg.Pkg, g: tc.Prog, pi: Int, n: Int, pos: Int) -> Int:
+  return pkg.line_of(p.lines[g.pk[pi].t.file[n]], pos)
+
+fn src_of(p: pkg.Pkg, g: tc.Prog, pi: Int, n: Int) -> Str:
+  let t = g.pk[pi].t
+  return p.srcs[t.file[n]][t.pos[n]..t.end[n]]
+
+# ---- types
+
+fn ty(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return tc.expr(&g, fs, pi, g.pk[pi].t.file[n], n, 0)
+
+fn under(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  return tc.under(&g, fs, t)
+
+fn tstr(var g: tc.Prog, fs: Fs, t: Int) -> Str:
+  return tc.type_str(&g, fs, t, "")
+
+# The import path of a package (its test variants' suffix dropped).
+fn pkg_path(g: tc.Prog, opi: Int) -> Str:
+  if opi < 0: return ""
+  var path = g.pk[opi].path + ""
+  let sp = path.find(" [")
+  if sp > 0: path = path[0..sp]
+  return path
+
+# Whether t is the named type path.name (an instance of it too).
+fn is_named(var g: tc.Prog, fs: Fs, t: Int, path: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  var o = g.ta[t]
+  if g.oorig[o] >= 0: o = g.oorig[o]
+  if g.oname[o] != name: return false
+  return pkg_path(g, g.opkg[o]) == path
+
+# ---- types.ExprString
+
+fn expr_string(g: tc.Prog, pi: Int, n: Int) -> Str:
+  var b: [Str] = []
+  write_expr(g.pk[pi].t, n, &b)
+  return "".join(b)
+
+fn write_expr(t: ast.Ast, n: Int, var b: [Str]):
+  if n <= 0:
+    b.push("(ast: <nil>)")
+    return
+  let kk = t.k[n]
+  if kk == ast.N_IDENT or kk == ast.N_BASICLIT: b.push(t.names[t.s[n]] + "")
+  elif kk == ast.N_ELLIPSIS:
+    b.push("...")
+    if t.a[n] > 0: write_expr(t, t.a[n], &b)
+  elif kk == ast.N_FUNCLIT:
+    b.push("(")
+    write_expr(t, t.a[n], &b)
+    b.push(" literal)")
+  elif kk == ast.N_COMPOSITE:
+    write_expr(t, t.a[n], &b)
+    b.push("{{")
+    if t.b[n] > 0 and ast.count(t, t.b[n]) > 0: b.push("…")
+    b.push("}}")
+  elif kk == ast.N_PAREN:
+    b.push("(")
+    write_expr(t, t.a[n], &b)
+    b.push(")")
+  elif kk == ast.N_SELECTOR:
+    write_expr(t, t.a[n], &b)
+    b.push(".")
+    b.push(t.names[t.s[t.b[n]]] + "")
+  elif kk == ast.N_INDEX:
+    write_expr(t, t.a[n], &b)
+    b.push("[")
+    write_list(t, t.b[n], &b)
+    b.push("]")
+  elif kk == ast.N_SLICE:
+    write_expr(t, t.a[n], &b)
+    b.push("[")
+    if t.b[n] > 0: write_expr(t, t.b[n], &b)
+    b.push(":")
+    if t.c[n] > 0: write_expr(t, t.c[n], &b)
+    if t.f[n] == 1:
+      b.push(":")
+      if t.d[n] > 0: write_expr(t, t.d[n], &b)
+    b.push("]")
+  elif kk == ast.N_TYPEASSERT:
+    write_expr(t, t.a[n], &b)
+    b.push(".(")
+    write_expr(t, t.b[n], &b)
+    b.push(")")
+  elif kk == ast.N_CALL:
+    write_expr(t, t.a[n], &b)
+    b.push("(")
+    write_list(t, t.b[n], &b)
+    if t.f[n] == 1: b.push("...")
+    b.push(")")
+  elif kk == ast.N_STAR:
+    b.push("*")
+    write_expr(t, t.a[n], &b)
+  elif kk == ast.N_UNARY:
+    b.push(scan.tok_str(t.f[n]))
+    write_expr(t, t.a[n], &b)
+  elif kk == ast.N_BINARY:
+    write_expr(t, t.a[n], &b)
+    b.push(" " + scan.tok_str(t.f[n]) + " ")
+    write_expr(t, t.b[n], &b)
+  elif kk == ast.N_ARRAYTYPE:
+    b.push("[")
+    if t.a[n] > 0: write_expr(t, t.a[n], &b)
+    b.push("]")
+    write_expr(t, t.b[n], &b)
+  elif kk == ast.N_STRUCTTYPE:
+    b.push("struct{{")
+    write_fields(t, t.a[n], "; ", false, &b)
+    b.push("}}")
+  elif kk == ast.N_FUNCTYPE:
+    b.push("func")
+    write_sig(t, n, &b)
+  elif kk == ast.N_IFACETYPE:
+    b.push("interface{{")
+    write_fields(t, t.a[n], "; ", true, &b)
+    b.push("}}")
+  elif kk == ast.N_MAPTYPE:
+    b.push("map[")
+    write_expr(t, t.a[n], &b)
+    b.push("]")
+    write_expr(t, t.b[n], &b)
+  elif kk == ast.N_CHANTYPE:
+    if t.f[n] == 1: b.push("chan<- ")
+    elif t.f[n] == 2: b.push("<-chan ")
+    else: b.push("chan ")
+    write_expr(t, t.a[n], &b)
+  elif kk == ast.N_KEYVALUE: b.push("(ast: *ast.KeyValueExpr)")
+  else: b.push("(ast: *ast.BadExpr)")
+
+fn write_list(t: ast.Ast, l: Int, var b: [Str]):
+  if l <= 0: return
+  var i = 0
+  for x in ast.items(t, l):
+    if i > 0: b.push(", ")
+    write_expr(t, x, &b)
+    i += 1
+
+fn nfields(t: ast.Ast, l: Int) -> Int:
+  if l <= 0: return 0
+  var n = 0
+  for f in ast.items(t, l):
+    let c = ast.count(t, t.a[f]) if t.a[f] > 0 else 0
+    n += c if c > 0 else 1
+  return n
+
+fn write_sig(t: ast.Ast, ft: Int, var b: [Str]):
+  b.push("(")
+  write_fields(t, t.b[ft], ", ", false, &b)
+  b.push(")")
+  let res = t.c[ft]
+  let n = nfields(t, res)
+  if n == 0: return
+  b.push(" ")
+  let f0 = ast.item(t, res, 0)
+  if n == 1 and (t.a[f0] <= 0 or ast.count(t, t.a[f0]) == 0):
+    write_expr(t, t.b[f0], &b)
+    return
+  b.push("(")
+  write_fields(t, res, ", ", false, &b)
+  b.push(")")
+
+fn write_fields(t: ast.Ast, l: Int, sep: Str, iface: Bool, var b: [Str]):
+  if l <= 0: return
+  var i = 0
+  for f in ast.items(t, l):
+    if i > 0: b.push(sep)
+    i += 1
+    var named = false
+    if t.a[f] > 0:
+      var j = 0
+      for x in ast.items(t, t.a[f]):
+        if j > 0: b.push(", ")
+        b.push(t.names[t.s[x]] + "")
+        j += 1
+        named = true
+    let ty = t.b[f]
+    if iface and ty > 0 and t.k[ty] == ast.N_FUNCTYPE:
+      write_sig(t, ty, &b)
+      continue
+    if named: b.push(" ")
+    write_expr(t, ty, &b)

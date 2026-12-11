@@ -1,0 +1,23 @@
+# The second half of golangci-lint 2.14.0's optional linters (nestif .. zerologlint): which are
+# implemented, and running the enabled ones on a package. Each linter is in its own module
+# (t2_NAME.vu), with a `run` taking the package's nodes in preorder; the shared helpers are here.
+
+import ast
+import pkg
+import tc
+import cfg
+import doc
+import vet
+import t2_nonamed
+
+# What this file runs (cfg.implemented lists them too).
+fn names() -> [Str]:
+  return ["nonamedreturns"]
+
+fn wanted(c: cfg.Cfg) -> Bool:
+  for n in names():
+    if cfg.is_enabled(c, n): return true
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, w: vet.Walk, var issues: [pkg.Issue]):
+  if cfg.is_enabled(c, "nonamedreturns"): t2_nonamed.run(&g, fs, pi, p, c, w, &issues)

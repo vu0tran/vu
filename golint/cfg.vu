@@ -101,7 +101,15 @@ fn standard() -> [Str]:
 
 # What vgolint implements.
 fn implemented() -> [Str]:
-  return ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace"]
+  var out = ["errcheck", "govet", "ineffassign", "staticcheck", "unused", "nolintlint", "gofmt", "goimports", "asciicheck", "copyloopvar", "depguard", "dogsled", "gocritic", "gocyclo", "lll", "misspell", "nakedret", "predeclared", "revive", "unconvert", "whitespace"]
+  for n in tail2_names(): out.push(n + "")
+  return out
+
+# The t2_*.vu linters (tail2.names() has them too).
+fn tail2_names() -> [Str]:
+  return [
+    "nonamedreturns",
+  ]
 
 # ---- paths
 

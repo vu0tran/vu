@@ -33,6 +33,7 @@ import sc_g4
 import sc_g5
 import sc_g7
 import vet_g6
+import tail2
 import cfg
 import proc
 import printers
@@ -213,6 +214,14 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
       for r in g.pk[pi].roots: all_roots.push(r)
       let w2 = vet.walk_pkg(g.pk[pi].t, all_roots)
       lints.run(&g, fs, pi, p, c, &dict, w2.nodes, &issues)
+  if tail2.wanted(c):
+    if have_w and no_gen: tail2.run(&g, fs, pi, p, c, gover, w, &issues)
+    else:
+      var all_roots2: [Int] = []
+      for r in g.pk[pi].roots: all_roots2.push(r)
+      let w3 = vet.walk_pkg(g.pk[pi].t, all_roots2)
+      vet.keep_walk(&g, pi, w3)
+      tail2.run(&g, fs, pi, p, c, gover, w3, &issues)
   if cfg.is_enabled(c, "copyloopvar") and gover < 22: issues = drop_linter(issues, "copyloopvar")
   # (its exported functions' facts, for the packages importing it: ssa.pk_facts)
   if want_sc and not path.endswith("_test"): ssa.publish(&g, fs, pi, p.test)
