@@ -536,6 +536,16 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   by which issues the limits keep where golangci-lint's own order isn't stable (above), and on
   cobra by a `//nolint:gosec` that golangci-lint reports as unused and vgolint, which doesn't run
   gosec, leaves alone.
+- bodyclose and unparam (2026-12-11), against golangci-lint 2.14.0, text, JSON, stderr and exit
+  code: 42 modules (30 http-heavy ones and Go's standard library copied as modules, 12 more from the
+  module cache), with no config and with `check-consumption` and `check-exported` on: bodyclose
+  306 of 306 issues by default, 345 of 345 with check-consumption; unparam 52 of 52 and 239 of 239,
+  none extra. The standard library's default run is left out: golangci-lint reports a typecheck
+  error there, from a different package from run to run. Ten hand-made modules of edge cases
+  (124 unparam and 41 bodyclose issues with the settings on): the same, but for unparam's own
+  nondeterminism (Not done).
+  vgolint's SSA itself, against x/tools v0.50.0's `ssadump` on the 30 modules: 20,683 functions the
+  same, 295 different, none of which changes an issue.
 - 16 command-line scenarios (subfolders, path prefix/abs, stats, json/checkstyle/sarif with
   severities, exit code, enable-only, groups, limits, `linters`, tests off, tab) and the diff modes
   (`--new`, `--new-from-rev`, `--whole-files`) against golangci-lint: identical but json's

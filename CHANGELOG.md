@@ -16888,3 +16888,78 @@ Fixed: inline_iifes' Label terminal had its fallthrough and id swapped.
 - With them off: 1.231 G -> 1.272 G (+3.3%).
 - The react plugin's defaults, which turn pmm on: 1.230 G -> 1.271 G (+3.3%).
 - Not measured on a large real repository.
+
+## vgolint: bodyclose and unparam on a port of go/ssa (branch vgl-bcup)
+
+bodyclose (94 of the 248 surveyed configs enable it) and unparam (77) both read go/ssa, which
+vgolint didn't have. `golint/gossa.vu` is x/tools v0.50.0's SSA builder for the linted package, as
+golangci-lint's buildssa builds it (mode 0, imported packages from types, ctrlflow's noReturn
+facts): builder.go, emit.go, lvalue.go, blockopt.go, dom.go and lift.go function for function, with
+go/types' constant folding where vgolint's checker doesn't keep the values (128-bit integers,
+unsigned wrap, floats, complex, unsafe.Sizeof). On it:
+
+- **unparam** (`unparam.vu`, mvdan.cc/unparam v0.0.0-20260823230713): unused parameters, parameters
+  that always receive one constant (with the argument's source text), results always the same
+  constant and results never used, with every exemption of Check: signatures fixed by a use as a
+  value, interface methods (MakeInterface and `var _ I = v`), dummy bodies, go:linkname, multiple
+  implementations by build tags (the folder's other files), generated files. `check-exported`.
+- **bodyclose** (`bodyclose.vu`, timakin/bodyclose v0.0.0-20260723120731): the isopen walk over the
+  response's referrers (closures, called functions, struct fields, phis, io.Closer conversions,
+  httptest's ResponseRecorder, `//bodyclose:handled`), `check-consumption`.
+
+**Checked** against golangci-lint 2.14.0 (text, JSON, stderr, exit code; `CI=true`):
+- 42 modules: 30 http-heavy ones and Go's standard library copied as modules, and 12 more from the
+  module cache. Without config: bodyclose 306 of 306, unparam 52 of 52. With `check-consumption`
+  and `check-exported`: 345 of 345 and 239 of 239. None extra. The standard library's run without
+  config is left out: golangci-lint reports one typecheck error there and nothing else, from a
+  different package from run to run.
+- Ten hand-made modules of edge cases (124 unparam and 41 bodyclose issues with the settings on):
+  the same, but for one case where golangci-lint itself varies (below).
+- The SSA, against x/tools' `ssadump` on the 30 modules: 20,683 functions the same, 295 different
+  (wrapper names, escape decisions, register order, range-over-func jump variables, init order); none
+  of them changes an issue.
+- The default linters and 11 opt-in ones on the 30 modules: the same output as before the branch
+  (an array type's length from a constant expression is now a known length in the checker).
+
+**Attack rounds** (each module new; vgolint against golangci-lint):
+1. Basic cases of both linters, then the 30 modules: `any` and `byte` printed as `interface{}` and
+   `[]uint8` in "result 0 (T)". go/types keeps alias names. Fixed: these types are printed from the
+   source.
+2. Constants of every kind, closures, method values and expressions, generics, build tags, generated
+   files, linkname, main packages: `fl(3.0 / 2)` was folded as an integer division (1). Fixed: a
+   division is float when its type is.
+3. check-consumption on the modules: 36 extra issues, because the consumer's package (io,
+   bufio, ...) was missed for functions created from types. Fixed.
+4. Lifting-sensitive parameters (reassigned, address taken, captured, used after panic, recursive
+   reuse), rune, uint64, time.Duration and named string constants, range-over-func, select, goto:
+   nothing found in vgolint. golangci-lint itself prints either "result 0 (any) is always 1" or "is
+   never used" for one result from run to run (both at one position; unparam's sort isn't stable;
+   uniq-by-line keeps whichever comes first). vgolint keeps "always 1".
+5. bodyclose: loops, reassignments, captured responses, struct fields, method values, channel
+   sends, conversions to interfaces, `Body` replaced: nothing found.
+6. A constant passed in a `go` or `defer` call: the argument's source text was left out
+   ("always receives 1" where golangci-lint says "K (1)"). Fixed.
+7. The speedups below on everything above: package-level tables were left out of the initializer
+   even when an element becomes an interface value (two extra issues on x/tools: methods then
+   seemed unused). Fixed: such tables stay. Then tables with interface elements of every kind, and
+   the hand-written harmless-call match on 23 callees (log, slog, fmt, errors, look-alike names):
+   nothing found.
+
+**Measured** (instructions retired, median of 5, `run --no-cache --no-config`, on the copies of the
+standard library, x/tools, opensearch-go and x/net):
+- Default linters: 3.79, 2.24, 4.25, 2.35 G, the same as before the branch (no SSA is built).
+- With bodyclose and unparam too: 4.99, 2.69, 4.65, 2.80 G (+32%, +20%, +9%, +19%).
+- Only those two: 2.37, 1.35, 1.24, 1.18 G. golangci-lint for the same two on x/tools, opensearch
+  and x/net: 27.8, 26.8, 25.6 G with its cache empty, 4.2-5.9 G with it warm; wall time 1.1-2.0 s
+  cold, 0.46-0.99 s warm, against vgolint's 0.05-0.11 s.
+- Speedups during the round: SSA only for unparam, or for bodyclose in a package importing net/http
+  (and then without the package initializer); package-level tables of constants left out of the
+  initializer; unparam's harmless-call pattern matched by hand (the regexp was compiled per
+  package; standard library, both linters, 2.82 -> 2.37 G); the folder scan for multiple implementations only for a
+  function with an issue. Together: standard library, both linters 3.31 -> 2.37 G; bodyclose alone
+  2.46 -> 1.18 G.
+
+**Not checked / not done**: a `//bodyclose:handled` directive on a function of another package
+(golangci-lint reads that package's file; vgolint reads only the linted package's); unparam's
+message for a folder file that doesn't parse (it prints the parse error); the user's own
+repositories (nothing here runs on them).
