@@ -17,11 +17,12 @@ import format
 import sc_g1
 import sc_g3
 import errcheck
+import ginkgo
 from tail_core import L
 from scan import K_CONST, K_VAR, K_TYPE, K_IMPORT
 
 fn names() -> [Str]:
-  return ["clickhouselint", "grouper", "iface", "inamedparam", "interfacebloat", "intrange", "iotamixing", "ireturn", "loggercheck", "maintidx", "mirror", "musttag"]
+  return ["clickhouselint", "ginkgolinter", "grouper", "iface", "inamedparam", "interfacebloat", "intrange", "iotamixing", "ireturn", "loggercheck", "maintidx", "mirror", "musttag"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -37,6 +38,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "mirror"): mirror(&g, fs, &l, p, nodes)
   if cfg.is_enabled(c, "musttag"): musttag(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "clickhouselint"): clickhouselint(&g, fs, &l, nodes)
+  if cfg.is_enabled(c, "ginkgolinter"): ginkgo.ginkgolinter(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 # ---- grouper (leonklingele/grouper v1.1.2)

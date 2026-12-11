@@ -1,0 +1,1952 @@
+# ginkgolinter (nunnatsa/ginkgolinter v0.24.0, as golangci-lint 2.14.0 runs it): gomega assertions
+# (linter/ginkgo_linter.go, internal/expression, internal/rules) and ginkgo containers
+# (internal/ginkgohandler). The rules edit a clone of the assertion and suggest it printed: here the
+# file is parsed again with fparse (gofmt's tree, with every position go/ast keeps), the edits are
+# made in that tree and undone after each assertion, and the clone is printed as printer.Fprint
+# prints an expression (numbers as written; the tabwriter pads with tabs, minwidth 8).
+
+import ast
+import pkg
+import tc
+import cfg
+import tail_core
+import resolve
+import fparse
+import printer
+import gofmt
+import sc_g1
+import sc_g3
+import scan
+from tail_core import L
+from fparse import FT
+
+# actual.ArgType
+const A_UNKNOWN = 1
+const A_ERR = 2
+const A_LENFUNC = 4
+const A_CAPFUNC = 8
+const A_CMP = 16
+const A_LENCMP = 32
+const A_CAPCMP = 64
+const A_NILCMP = 128
+const A_BINCMP = 256
+const A_FUNCSIG = 512
+const A_ERRFUNC = 1024
+const A_GOMEGAPARAM = 2048
+const A_TBPARAM = 4096
+const A_MULTIRETS = 8192
+const A_ERRMETHOD = 16384
+const A_ERRMETHODNOERR = 32768
+const A_ERRTYPE = 65536
+const A_EQZERO = 131072
+const A_GTZERO = 262144
+
+# the actual's payload
+const P_REGULAR = 1
+const P_FUNCCALL = 2
+const P_ERR = 3
+const P_ERRMNOERR = 4
+const P_ERRM = 5
+const P_FUNCCMP = 6
+const P_CMP = 7
+const P_NILCMP = 8
+const P_FUNCSIG = 9
+
+# matcher.Type
+const M_UNSPEC = 1
+const M_EQUAL = 2
+const M_BEZERO = 4
+const M_BEEMPTY = 8
+const M_BETRUE = 16
+const M_BEFALSE = 32
+const M_BENUM = 64
+const M_HAVELEN0 = 128
+const M_BEEQUIV = 256
+const M_BEIDENT = 512
+const M_BENIL = 1024
+const M_MATCHERR = 2048
+const M_MULTI = 4096
+const M_HAVEVALUE = 8192
+const M_WITHTRANSFORM = 16384
+const M_EQBOOL = 32768
+const M_EQVALUE = 65536
+const M_HAVEOCC = 131072
+const M_SUCCEED = 262144
+const M_EQNIL = 524288
+const M_BOOLFALSE = 1048576
+const M_BOOLTRUE = 2097152
+const M_OR = 4194304
+const M_AND = 8388608
+const M_ERRWITHERR = 16777216
+const M_ERRWITHFUNC = 33554432
+const M_ERRWITHSTR = 67108864
+const M_ERRWITHMATCHER = 134217728
+const M_EQZERO = 268435456
+const M_GTZERO = 536870912
+
+# the matcher info's Go type
+const I_UNSPEC = 0
+const I_EQUAL = 1
+const I_EQNIL = 2
+const I_EQTRUE = 3
+const I_EQFALSE = 4
+const I_BEZERO = 5
+const I_BEEMPTY = 6
+const I_BETRUE = 7
+const I_BEFALSE = 8
+const I_BENIL = 9
+const I_BENUM = 10
+const I_HAVELEN0 = 11
+const I_BEEQUIV = 12
+const I_BEIDENT = 13
+const I_ME_INVALID = 14
+const I_ME_ERR = 15
+const I_ME_FUNC = 16
+const I_ME_STR = 17
+const I_ME_MATCHER = 18
+const I_HAVEVALUE = 19
+const I_WITHTRANSFORM = 20
+const I_MULTI = 21
+const I_SUCCEED = 22
+const I_HAVEOCC = 23
+
+# intervals.DurationValue's Go type (a value or a pointer, as the code makes them)
+const D_NONE = 0
+const D_REAL_PTR = 1
+const D_REAL_VAL = 2
+const D_UTYPE_PTR = 3
+const D_UTYPE_VAL = 4
+const D_NUMERIC = 5
+const D_STRING = 6
+const D_UNKNOWN = 7
+
+const SEC = 1000000000
+
+type Gc:
+  slen: Bool
+  snil: Bool
+  serr: Bool
+  scmp: Bool
+  sasync: Bool
+  ffocus: Bool
+  stype: Bool
+  hl0: Bool
+  fexp: Bool
+  vint: Bool
+  fpol: Bool
+  fsucc: Bool
+  fdesc: Bool
+  ftonot: Bool
+
+# value.Valuer: kind 0 UnspecifiedValue, 1 ErrValue, 2 IntValue
+type Vl:
+  e: Int
+  t: Int
+  kind: Int
+  iv: Int
+  cvk: Int
+  isnil: Bool
+
+type Dv:
+  kind: Int
+  dur: Int
+  e: Int
+  off: Int
+  nsec: Int
+  useorig: Bool
+
+type Mt:
+  name: Str
+  orig: Int
+  clone: Int
+  rev: Bool
+  hasnot: Bool
+  ik: Int
+  ty: Int
+  v: Vl
+  op: Int
+  nargs: Int
+  sstr: Bool
+  first: Int
+  nested: [Int]
+  ftype: Int
+
+type Gx:
+  ok: Bool
+  missing: Bool
+  orig: Int
+  afn: Str
+  aname: Str
+  oaname: Str
+  async: Bool
+  clone: Int
+  root: Int
+  aclone: Int
+  off: Int
+  arg: Int
+  pk: Int
+  at: Int
+  agt: Int
+  tuple: Bool
+  v: Vl
+  left: Vl
+  right: Vl
+  op: Int
+  farg: Int
+  avalid: Bool
+  afun: Int
+  tmo: Dv
+  pol: Dv
+  tmt: Bool
+  tmp: Bool
+  m: Int
+
+type Bi:
+  ok: Bool
+  name: Str
+  haserr: Bool
+  root: Int
+  ct: Int
+
+type Gk:
+  pi: Int
+  fi: Int
+  hname: Str
+  ia: Int
+  iasync: Int
+  im: Int
+  timepkg: Str
+  ginkgo: Int       # 0 none, 1 dot import, 2 by name
+  gname: Str
+  ftok: Bool
+  ft: FT
+  span: {Int: Int}
+  undo: [Int]
+  ms: [Mt]
+  impl: {Int: Bool}
+  issues: [Str]
+  fix: Bool
+
+fn vl_none() -> Vl:
+  return Vl(-1, 0, 0, 0, 0, false)
+
+fn dv_none() -> Dv:
+  return Dv(D_NONE, 0, -1, 0, 0, false)
+
+fn gx_none() -> Gx:
+  return Gx(false, false, -1, "", "", "", false, -1, -1, -1, 0, -1, 0, 0, 0, false, vl_none(), vl_none(), vl_none(), 0, -1, true, -1, dv_none(), dv_none(), false, false, -1)
+
+fn gc_copy(c: Gc) -> Gc:
+  return Gc(c.slen, c.snil, c.serr, c.scmp, c.sasync, c.ffocus, c.stype, c.hl0, c.fexp, c.vint, c.fpol, c.fsucc, c.fdesc, c.ftonot)
+
+fn gc_all_true(c: Gc) -> Bool:
+  return c.slen and c.snil and c.serr and c.scmp and c.sasync and not c.ffocus
+
+# Config.UpdateFromComment: each group is its comments' texts
+fn gc_update(var c: Gc, groups: [[Str]]):
+  for grp in groups:
+    if gc_all_true(c): break
+    for txt in grp:
+      for line0 in txt.split("\n"):
+        var s = line0 + ""
+        if s.startswith("//"): s = s[2..s.len]
+        if s.startswith("/*"): s = s[2..s.len]
+        if s.endswith("*/"): s = s[0..s.len - 2]
+        s = s.strip()
+        if s == "ginkgo-linter:ignore-len-assert-warning": c.slen = true
+        elif s == "ginkgo-linter:ignore-nil-assert-warning": c.snil = true
+        elif s == "ginkgo-linter:ignore-err-assert-warning": c.serr = true
+        elif s == "ginkgo-linter:ignore-compare-assert-warning": c.scmp = true
+        elif s == "ginkgo-linter:ignore-async-assert-warning": c.sasync = true
+        elif s == "ginkgo-linter:ignore-focus-container-warning": c.ffocus = false
+        elif s == "ginkgo-linter:ignore-type-compare-warning": c.stype = true
+
+fn settings(c: cfg.Cfg) -> Gc:
+  let n = "ginkgolinter"
+  return Gc(tail_core.sbool(c, n, "suppress-len-assertion", false), tail_core.sbool(c, n, "suppress-nil-assertion", false), tail_core.sbool(c, n, "suppress-err-assertion", false), tail_core.sbool(c, n, "suppress-compare-assertion", false), tail_core.sbool(c, n, "suppress-async-assertion", false), tail_core.sbool(c, n, "forbid-focus-container", false), tail_core.sbool(c, n, "suppress-type-compare-assertion", false), tail_core.sbool(c, n, "allow-havelen-zero", false), tail_core.sbool(c, n, "force-expect-to", false), tail_core.sbool(c, n, "validate-async-intervals", false), tail_core.sbool(c, n, "forbid-spec-pollution", false), tail_core.sbool(c, n, "force-succeed", false), tail_core.sbool(c, n, "force-assertion-description", false), tail_core.sbool(c, n, "force-tonot", false))
+
+# ---- the linter
+
+fn ginkgolinter(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let base = settings(c)
+  var k = Gk(pi, 0, "gomega", 0, 0, 0, "time", 0, "", false, fparse.new_ft(), {}, [], [], {}, [], false)
+  # gomegahandler.GetGomegaHandler: the package (or one it imports) gomega/types
+  let tp = types_pkg(&g, fs, pi)
+  if tp >= 0:
+    k.ia = iface_of(&g, fs, tp, "Assertion")
+    k.iasync = iface_of(&g, fs, tp, "AsyncAssertion")
+    k.im = iface_of(&g, fs, tp, "GomegaMatcher")
+  for fi in 0..p.roots.len:
+    let file = p.roots[fi]
+    k.fi = fi
+    k.ftok = false
+    file_imports(g, &k, file)
+    if tp < 0 and k.ginkgo == 0: continue
+    var fc = gc_copy(base)
+    var stmt_cmts: {Int: [[Str]]} = {}
+    if "ginkgo-linter:" in p.srcs[fi]:
+      ensure_ft(&k, p)
+      file_comments(&k, &fc, &stmt_cmts)
+    walk(&g, fs, &l, &k, p, fc, stmt_cmts, tp >= 0, file)
+
+fn file_imports(g: tc.Prog, var k: Gk, file: Int):
+    let t = g.pk[k.pi].t
+    k.ginkgo = 0
+    k.gname = ""
+    k.hname = "gomega"
+    k.timepkg = "time"
+    for im in ast.items(t, t.b[file]):
+      let path = tail_core.nm(t, t.b[im])
+      let name = tail_core.nm(t, t.a[im])
+      if path == "\"github.com/onsi/gomega\"":
+        if t.a[im] > 0:
+          if name == ".": k.hname = ""
+          else: k.hname = name
+      if path == "\"time\"" and t.a[im] > 0: k.timepkg = name
+      if k.ginkgo == 0 and (path == "\"github.com/onsi/ginkgo\"" or path == "\"github.com/onsi/ginkgo/v2\""):
+        if t.a[im] > 0 and name == ".": k.ginkgo = 1
+        else:
+          k.ginkgo = 2
+          k.gname = name if t.a[im] > 0 else "ginkgo"
+
+fn types_pkg(var g: tc.Prog, fs: Fs, pi: Int) -> Int:
+  var seen: {Int: Bool} = {}
+  var st = [pi]
+  while st.len > 0:
+    let q = st.pop()
+    if q in seen: continue
+    seen[q] = true
+    if g.pk[q].path.endswith("github.com/onsi/gomega/types"): return q
+    for m in g.pk[q].iname:
+      for _, v in m:
+        if v >= 0 and not (v in seen): st.push(v)
+  # (an import of gomega whose files weren't read: its types package directly)
+  var paths: [Str] = []
+  for r in g.pk[pi].roots:
+    for im in ast.items(g.pk[pi].t, g.pk[pi].t.b[r]):
+      let path = tc.unquote(tail_core.nm(g.pk[pi].t, g.pk[pi].t.b[im]))
+      if path.endswith("github.com/onsi/gomega"): paths.push(path + "/types")
+  for path in paths:
+    let q = tc.load_pkg(&g, fs, path, false)
+    if q >= 0: return q
+  return -1
+
+fn iface_of(var g: tc.Prog, fs: Fs, q: Int, name: Str) -> Int:
+  let o = tc.scope_get(&g, fs, q, name)
+  if o < 0: return 0
+  let t = tc.obj_type(&g, fs, o)
+  if t <= 0: return 0
+  let u = tc.under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return 0
+  return u
+
+# ast.NewCommentMap: the GenDecls' directives apply to the file, an ExprStmt's to it
+fn file_comments(var k: Gk, var fc: Gc, var sc: {Int: [[Str]]}):
+  let assoc = gofmt.comment_map(k.ft)
+  var decl_groups: [[Str]] = []
+  for i in 0..k.ft.comments.len:
+    let a = assoc[i]
+    if a < 0: continue
+    let grp = k.ft.comments[i]
+    var texts: [Str] = []
+    for cm in k.ft.ls[k.ft.a[grp]]: texts.push(k.ft.s[cm] + "")
+    let kd = k.ft.k[a]
+    if kd == fparse.GENDECL: decl_groups.push(texts)
+    elif kd == fparse.EXPRSTMT:
+      let x = k.ft.a[a]
+      let key = fparse.npos(k.ft, x) * 4294967296 + fparse.nend(k.ft, x)
+      if not (key in sc): sc[key] = []
+      sc[key].push(texts)
+  gc_update(&fc, decl_groups)
+
+fn walk(var g: tc.Prog, fs: Fs, var l: L, var k: Gk, p: pkg.Pkg, fc: Gc, sc: {Int: [[Str]]}, gomega: Bool, n: Int):
+  if n <= 0: return
+  let kd = g.pk[k.pi].t.k[n]
+  if k.ginkgo != 0 and kd == ast.N_VALUESPEC and g.pk[k.pi].t.c[n] > 0:
+    for v in ast.items(g.pk[k.pi].t, g.pk[k.pi].t.c[n]): ginkgo_specs(g, &l, &k, v, fc)
+  if kd == ast.N_EXPRSTMT and tail_core.kd(g.pk[k.pi].t, g.pk[k.pi].t.a[n]) == ast.N_CALL:
+    let call = g.pk[k.pi].t.a[n]
+    var c = gc_copy(fc)
+    let key = (g.pk[k.pi].t.pos[call] + 1) * 4294967296 + g.pk[k.pi].t.end[call] + 1
+    if key in sc: gc_update(&c, sc[key])
+    var deeper = true
+    if k.ginkgo != 0 and ginkgo_specs(g, &l, &k, call, c): deeper = true
+    elif gomega:
+      var x = gx_new(&g, fs, &k, p, call)
+      if x.ok: deeper = check(&g, fs, &l, &k, p, &x, c)
+      k.ms.truncate(0)
+      undo(&k)
+    if not deeper: return
+  let nk = resolve.nkids(g.pk[k.pi].t, n)
+  for i in 0..nk:
+    let c = resolve.kid(g.pk[k.pi].t, n, i)
+    walk(&g, fs, &l, &k, p, fc, sc, gomega, c)
+
+# ---- the parsed copy of the file (the clone) and its edits
+
+fn ensure_ft(var k: Gk, p: pkg.Pkg):
+  if k.ftok: return
+  var err = ""
+  k.ft = fparse.parse(p.srcs[k.fi], &err)
+  printer.build_lmap(&k.ft)
+  k.span = {}
+  for n in 1..k.ft.k.len:
+    let kd = k.ft.k[n]
+    if kd >= 1 and kd <= 23:
+      let a = fparse.npos(k.ft, n)
+      if a > 0: k.span[a * 4294967296 + fparse.nend(k.ft, n)] = n
+  k.ftok = true
+
+# the clone's node for ast node n
+fn cl(g: tc.Prog, k: Gk, n: Int) -> Int:
+  if n <= 0: return -1
+  let t = g.pk[k.pi].t
+  return k.span.get((t.pos[n] + 1) * 4294967296 + t.end[n] + 1, -1)
+
+fn ft_set(var k: Gk, n: Int, f: Int, v: Int):
+  k.undo.push(n)
+  k.undo.push(f)
+  if f == 0:
+    k.undo.push(k.ft.a[n])
+    k.ft.a[n] = v
+  else:
+    k.undo.push(k.ft.b[n])
+    k.ft.b[n] = v
+
+fn undo(var k: Gk):
+  var i = k.undo.len - 3
+  while i >= 0:
+    let n = k.undo[i]
+    if k.undo[i + 1] == 0: k.ft.a[n] = k.undo[i + 2]
+    else: k.ft.b[n] = k.undo[i + 2]
+    i -= 3
+  k.undo.truncate(0)
+
+fn ft_ident(var k: Gk, pos: Int, name: Str) -> Int:
+  return fparse.ident_at(&k.ft, pos, name)
+
+fn ft_sel(var k: Gk, x: Int, name: Str) -> Int:
+  let id = ft_ident(&k, 0, name)
+  let n = fparse.node(&k.ft, fparse.SELECTOR)
+  k.ft.a[n] = x
+  k.ft.b[n] = id
+  return n
+
+fn ft_call(var k: Gk, fun: Int, args: [Int]) -> Int:
+  var xs: [Int] = []
+  for a in args: xs.push(a)
+  let lst = fparse.newlist(&k.ft, xs)
+  let n = fparse.node(&k.ft, fparse.CALL)
+  k.ft.a[n] = fun
+  k.ft.b[n] = lst
+  return n
+
+fn ft_bin(var k: Gk, x: Int, tok: Int, y: Int) -> Int:
+  let n = fparse.node(&k.ft, fparse.BINARY)
+  k.ft.a[n] = x
+  k.ft.tok[n] = tok
+  k.ft.b[n] = y
+  return n
+
+fn ft_lit(var k: Gk, kind: Int, v: Str) -> Int:
+  let n = fparse.node(&k.ft, fparse.BASIC)
+  k.ft.tok[n] = kind
+  k.ft.s[n] = v
+  return n
+
+fn ft_args(k: Gk, call: Int) -> [Int]:
+  var out: [Int] = []
+  let l = k.ft.b[call]
+  if l < 0: return out
+  for x in k.ft.ls[l]: out.push(x)
+  return out
+
+fn ft_set_args(var k: Gk, call: Int, xs: [Int]):
+  var ys: [Int] = []
+  for x in xs: ys.push(x)
+  let lst = fparse.newlist(&k.ft, ys)
+  ft_set(&k, call, 1, lst)
+
+fn ft_set_arg(var k: Gk, call: Int, i: Int, x: Int):
+  var xs = ft_args(k, call)
+  if i >= xs.len: return
+  xs[i] = x
+  ft_set_args(&k, call, xs)
+
+# printer.Fprint(expr) with printer.Config{Tabwidth: 8}
+fn ft_print(var k: Gk, x: Int) -> Str:
+  if x < 0: return ""
+  var p = printer.new_pr(true)
+  printer.next_comment(&p, k.ft)
+  printer.expr(&p, k.ft, x)
+  p.isemi = false
+  printer.flush(&p, k.ft, printer.Ps(printer.INFINITY, printer.INFINITY, 0), scan.T_EOF)
+  var out = ""
+  swap(&out, &p.out)
+  return printer.trim_text(tabwriter(out))
+
+# text/tabwriter as Fprint sets it up: minwidth 8, tabwidth 8, padding 1, padchar '\t',
+# DiscardEmptyColumns (printer.vu's tabwriter is gofmt's)
+fn tabwriter(own s: Str) -> Str:
+  let ln = s.len
+  var w = printer.TW(s, 0, 0, false, [], [0], [], "")
+  var i = 0
+  while i < ln:
+    let c = int(w.src[i])
+    if w.esc:
+      if c == 255:
+        w.esc = false
+        i += 1
+        continue
+    elif c == 9 or c == 11 or c == 10 or c == 12:
+      let ncells = printer.tw_terminate(&w, i - w.cstart, c == 9)
+      w.cstart = i + 1
+      if c == 10 or c == 12:
+        w.lstart.push(w.cells.len / 4)
+        if c == 12 or ncells == 1: tw_flush(&w, i + 1)
+      i += 1
+      continue
+    elif c == 255:
+      w.esc = true
+      i += 1
+      continue
+    w.cwidth += 1
+    if c < 0x80:
+      i += 1
+      continue
+    i += printer.utf8_size(w.src, i, ln)
+  tw_flush(&w, ln)
+  var out = ""
+  swap(&out, &w.out)
+  return out
+
+fn tw_padding(var w: printer.TW, textw: Int, cellw0: Int):
+  let cellw = (cellw0 + 7) / 8 * 8
+  let n = cellw - textw
+  for _ in 0..(n + 7) / 8: w.out += "\t"
+
+fn tw_write_lines(var w: printer.TW, line0: Int, line1: Int, csize: Int):
+  for i in line0..line1:
+    let nc = printer.tw_ncells(w, i)
+    let base = 4 * w.lstart[i]
+    for j in 0..nc:
+      let st = w.cells[base + 4 * j]
+      let size = w.cells[base + 4 * j + 1]
+      let width = w.cells[base + 4 * j + 2]
+      if size == 0:
+        if j < w.widths.len: tw_padding(&w, width, w.widths[j])
+      else:
+        w.out += w.src[st..st + size]
+        if j < w.widths.len: tw_padding(&w, width, w.widths[j])
+    if i + 1 == w.lstart.len:
+      if csize > 0: w.out += w.src[w.cstart..w.cstart + csize]
+    else: w.out += "\n"
+
+fn tw_format(var w: printer.TW, line0_: Int, line1: Int, csize: Int):
+  var line0 = line0_
+  let column = w.widths.len
+  var this = line0
+  while this < line1:
+    if column >= printer.tw_ncells(w, this) - 1:
+      this += 1
+      continue
+    tw_write_lines(&w, line0, this, csize)
+    line0 = this
+    var width = 8
+    var discardable = true
+    while this < line1:
+      if column >= printer.tw_ncells(w, this) - 1: break
+      let at = 4 * (w.lstart[this] + column)
+      let cw = w.cells[at + 2]
+      if cw + 1 > width: width = cw + 1
+      if cw > 0 or w.cells[at + 3] == 1: discardable = false
+      this += 1
+    if discardable: width = 0
+    w.widths.push(width)
+    tw_format(&w, line0, this, csize)
+    w.widths.truncate(w.widths.len - 1)
+    line0 = this
+  tw_write_lines(&w, line0, line1, csize)
+
+fn tw_flush(var w: printer.TW, end: Int):
+  var csize = end - w.cstart
+  if csize > 0:
+    if w.esc:
+      w.cwidth -= 1
+      w.esc = false
+    printer.tw_terminate(&w, csize, false)
+    csize = 0
+  tw_format(&w, 0, w.lstart.len, csize)
+  w.cells.truncate(0)
+  w.lstart.truncate(0)
+  w.lstart.push(0)
+  w.widths.truncate(0)
+  w.cwidth = 0
+
+# ---- types
+
+fn kd(g: tc.Prog, k: Gk, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[k.pi].t.k[n]
+
+fn nm(g: tc.Prog, k: Gk, n: Int) -> Str:
+  return tail_core.nm(g.pk[k.pi].t, n)
+
+fn args_of(g: tc.Prog, k: Gk, call: Int) -> [Int]:
+  return ast.items(g.pk[k.pi].t, g.pk[k.pi].t.b[call])
+
+# TypesInfo.TypeOf (an untyped constant is recorded at its default type, as passed to an any)
+fn ty(var g: tc.Prog, fs: Fs, k: Gk, n: Int) -> Int:
+  if n <= 0: return 0
+  var t = tc.expr(&g, fs, k.pi, k.fi, n, 0)
+  if t > 0 and tc.is_untyped(t) and t != tc.B_UNIL: t = tc.default_type(t)
+  return t
+
+fn cv(var g: tc.Prog, fs: Fs, k: Gk, n: Int) -> tc.Cv:
+  if n <= 0: return tc.cv_none()
+  return tc.const_val(&g, fs, k.pi, k.fi, n, -1, 0)
+
+fn is_nil(var g: tc.Prog, fs: Fs, k: Gk, n: Int) -> Bool:
+  if kd(g, k, n) != ast.N_IDENT: return false
+  return tc.expr(&g, fs, k.pi, k.fi, n, 0) == tc.B_UNIL
+
+fn implements(var g: tc.Prog, fs: Fs, var k: Gk, t: Int, iu: Int) -> Bool:
+  if iu <= 0 or t <= 0: return false
+  let key = t * 2147483648 + iu
+  if key in k.impl: return k.impl[key]
+  var r = false
+  if g.tk[t] != tc.TY_TUPLE: r = sc_g3.implements(&g, fs, t, iu)
+  k.impl[key] = r
+  return r
+
+fn impl_error(var g: tc.Prog, fs: Fs, var k: Gk, t: Int) -> Bool:
+  let et = g.error_t
+  let eu = tc.under(&g, fs, et)
+  return implements(&g, fs, &k, t, eu)
+
+fn is_iface(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] == tc.TY_TPARAM: return false
+  let u = tc.under(&g, fs, t)
+  return u > 0 and g.tk[u] == tc.TY_IFACE
+
+fn is_ptr(g: tc.Prog, t: Int) -> Bool:
+  return t > 0 and g.tk[t] == tc.TY_PTR
+
+# value.IsExprError
+fn is_expr_error(var g: tc.Prog, fs: Fs, var k: Gk, n: Int, witherr: Bool) -> Bool:
+  let t = ty(&g, fs, k, n)
+  if t <= 0: return false
+  let tk = g.tk[t]
+  if tk == tc.TY_NAMED: return impl_error(&g, fs, &k, t)
+  if tk == tc.TY_PTR:
+    if impl_error(&g, fs, &k, t): return true
+    let e = g.ta[t]
+    if e > 0 and g.tk[e] == tc.TY_NAMED: return impl_error(&g, fs, &k, e)
+    return false
+  if tk == tc.TY_TUPLE:
+    let xs = tc.tlist(g, t)
+    if xs.len > 0:
+      var r = xs[0]
+      if witherr: r = xs[xs.len - 1]
+      if r > 0 and (g.tk[r] == tc.TY_NAMED or g.tk[r] == tc.TY_PTR) and impl_error(&g, fs, &k, r): return true
+  return false
+
+fn is_gomega_type(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  if g.tk[t] == tc.TY_PTR: return is_gomega_type(&g, fs, g.ta[t])
+  if g.tk[t] == tc.TY_NAMED:
+    let s = tc.type_str(&g, fs, t, "")
+    return s.endswith("github.com/onsi/gomega/internal.Gomega") or s.endswith("github.com/onsi/gomega/types.Gomega")
+  return false
+
+fn is_any_slice(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_SLICE: return false
+  let e = g.ta[t]
+  if e <= 0: return false
+  let u = tc.under(&g, fs, e)
+  return u > 0 and g.tk[u] == tc.TY_IFACE and tc.tlist(g, u).len == 0 and g.tb[u] <= 0
+
+# typecheck.ImplementsTB: Error(...any), Errorf(string, ...any), Fatal or Fatalf
+fn impl_tb(var g: tc.Prog, fs: Fs, t0: Int) -> Bool:
+  if t0 <= 0: return false
+  var t = t0
+  if g.tk[t] == tc.TY_TPARAM:
+    t = g.tb[t]
+    if t <= 0: return false
+  let names = ["Error", "Errorf", "Fatal", "Fatalf"]
+  for i in 0..4:
+    let r = tc.method_in_set(&g, fs, t, names[i])
+    if r.len < 2: continue
+    let mt = r[1]
+    if mt <= 0 or g.tk[mt] != tc.TY_FUNC: continue
+    if not tc.is_variadic(g, mt): continue
+    if tc.tlist(g, g.tb[mt]).len != 0: continue
+    let ps = tc.tlist(g, g.ta[mt])
+    if i % 2 == 1:
+      if ps.len == 2 and ps[0] == tc.B_STRING and is_any_slice(&g, fs, ps[1]): return true
+    elif ps.len == 1 and is_any_slice(&g, fs, ps[0]): return true
+  return false
+
+fn ginkgo_ctx(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let s = tc.type_str(&g, fs, t, "")
+  return s == "context.Context" or s.endswith("github.com/onsi/ginkgo/v2/internal.SpecContext")
+
+# value.GetValuerWithError (other: the comparison's other operand, for an untyped constant's type)
+fn valuer(var g: tc.Prog, fs: Fs, var k: Gk, n: Int, witherr: Bool, other: Int) -> Vl:
+  if n <= 0: return vl_none()
+  var t = tc.expr(&g, fs, k.pi, k.fi, n, 0)
+  if t > 0 and tc.is_untyped(t) and t != tc.B_UNIL:
+    var done = false
+    if other > 0:
+      let ot = tc.expr(&g, fs, k.pi, k.fi, other, 0)
+      if ot > 0 and not tc.is_untyped(ot) and not is_iface(&g, fs, ot):
+        t = ot
+        done = true
+    if not done: t = tc.default_type(t)
+  let c = cv(&g, fs, k, n)
+  var v = Vl(n, t, 0, 0, c.k, t == tc.B_UNIL and kd(g, k, n) == ast.N_IDENT)
+  if is_expr_error(&g, fs, &k, n, witherr):
+    v.kind = 1
+    return v
+  if c.k == 1:
+    v.kind = 2
+    v.iv = c.i
+  return v
+
+fn vl_zero(v: Vl) -> Bool:
+  return v.kind == 2 and v.iv == 0
+
+fn vl_numeric(v: Vl) -> Bool:
+  return v.kind == 2
+
+fn vl_func(g: tc.Prog, k: Gk, v: Vl) -> Bool:
+  if v.kind == 2: return false
+  return kd(g, k, v.e) == ast.N_CALL
+
+fn vl_iface(var g: tc.Prog, fs: Fs, v: Vl) -> Bool:
+  return is_iface(&g, fs, v.t)
+
+# ---- gomegahandler
+
+fn assert_name(s: Str) -> Bool:
+  return s == "To" or s == "ToNot" or s == "NotTo" or s == "Should" or s == "ShouldNot"
+
+fn call_type(var g: tc.Prog, fs: Fs, var k: Gk, e: Int) -> Int:
+  let t = tc.expr(&g, fs, k.pi, k.fi, e, 0)
+  if implements(&g, fs, &k, t, k.ia): return 1
+  if implements(&g, fs, &k, t, k.iasync): return 2
+  if implements(&g, fs, &k, t, k.im): return 3
+  return 0
+
+# Handler.GetGomegaBasicInfo
+fn basic_info(var g: tc.Prog, fs: Fs, var k: Gk, call: Int) -> Bi:
+  var e = call
+  var haserr = false
+  while true:
+    let f = g.pk[k.pi].t.a[e]
+    if kd(g, k, f) == ast.N_SELECTOR:
+      let x = g.pk[k.pi].t.a[f]
+      let xt = tc.expr(&g, fs, k.pi, k.fi, x, 0)
+      if implements(&g, fs, &k, xt, k.ia) or implements(&g, fs, &k, xt, k.iasync) or implements(&g, fs, &k, xt, k.im):
+        if kd(g, k, x) != ast.N_CALL: return Bi(false, "", false, -1, 0)
+        if nm(g, k, g.pk[k.pi].t.b[f]) == "Error": haserr = true
+        e = x
+        continue
+    let ct = call_type(&g, fs, &k, e)
+    if ct == 0: return Bi(false, "", false, -1, 0)
+    var name = ""
+    let fk = kd(g, k, f)
+    if fk == ast.N_IDENT: name = nm(g, k, f)
+    elif fk == ast.N_SELECTOR: name = nm(g, k, g.pk[k.pi].t.b[f])
+    return Bi(true, name, haserr, e, ct)
+
+fn arg_offset(name: Str) -> Int:
+  if name == "ExpectWithOffset" or name == "EventuallyWithOffset" or name == "ConsistentlyWithOffset": return 1
+  return 0
+
+# ---- expression.New
+
+fn gx_new(var g: tc.Prog, fs: Fs, var k: Gk, p: pkg.Pkg, call: Int) -> Gx:
+  var x = gx_none()
+  if k.ia <= 0 and k.iasync <= 0 and k.im <= 0: return x
+  let bi = basic_info(&g, fs, &k, call)
+  if not bi.ok or (bi.ct != 1 and bi.ct != 2): return x
+  x.orig = call
+  x.afn = bi.name
+  let f = g.pk[k.pi].t.a[call]
+  if kd(g, k, f) != ast.N_SELECTOR or not assert_name(nm(g, k, g.pk[k.pi].t.b[f])):
+    x.ok = true
+    x.missing = true
+    return x
+  # GetActualExprClone: the chain of calls down to the root
+  var of = f
+  while true:
+    let ox = g.pk[k.pi].t.a[of]
+    if kd(g, k, ox) != ast.N_CALL: return x
+    if ox == bi.root: break
+    let fun = g.pk[k.pi].t.a[ox]
+    if kd(g, k, fun) != ast.N_SELECTOR: return x
+    of = fun
+  ensure_ft(&k, p)
+  x.clone = cl(g, k, call)
+  x.aclone = cl(g, k, bi.root)
+  if x.clone < 0 or x.aclone < 0: return x
+  x.root = bi.root
+  x.async = bi.ct == 2
+  # actual.getActualArg
+  var off = arg_offset(bi.name)
+  let rargs = args_of(g, k, bi.root)
+  if rargs.len <= off: return x
+  var arg = rargs[off]
+  let at0 = tc.expr(&g, fs, k.pi, k.fi, arg, 0)
+  if x.async and ginkgo_ctx(&g, fs, at0):
+    off += 1
+    if rargs.len <= off: return x
+    arg = rargs[off]
+  x.off = off
+  x.arg = arg
+  # the payload
+  if is_expr_error(&g, fs, &k, arg, bi.haserr):
+    x.v = valuer(&g, fs, &k, arg, bi.haserr, -1)
+    if bi.haserr:
+      x.pk = P_ERRM
+      x.at = A_ERRMETHOD + A_ERR + A_ERRTYPE
+    else:
+      x.pk = P_ERR
+      x.at = A_ERR + A_ERRTYPE
+  elif bi.haserr:
+    x.pk = P_ERRMNOERR
+    x.at = A_ERRMETHODNOERR
+  else:
+    let ak = kd(g, k, arg)
+    if ak == ast.N_CALL:
+      let bn = builtin_name(g, k, arg)
+      if bn == "len" or bn == "cap":
+        x.pk = P_FUNCCALL
+        x.at = A_LENFUNC if bn == "len" else A_CAPFUNC
+        x.farg = args_of(g, k, arg)[0]
+    elif ak == ast.N_BINARY: parse_binary(&g, fs, &k, &x, arg)
+  if x.pk == 0:
+    let st = tc.expr(&g, fs, k.pi, k.fi, arg, 0)
+    if st > 0 and g.tk[st] == tc.TY_FUNC:
+      x.pk = P_FUNCSIG
+      x.at = func_sig_type(&g, fs, &k, st)
+    else:
+      x.pk = P_REGULAR
+      x.at = A_UNKNOWN
+      x.v = Vl(arg, ty(&g, fs, k, arg), 0, 0, 0, is_nil(&g, fs, k, arg))
+  # the actual's type
+  var at = ty(&g, fs, k, rargs[off])
+  if at > 0 and g.tk[at] == tc.TY_TUPLE:
+    let xs = tc.tlist(g, at)
+    x.tuple = xs.len > 1
+    at = xs[0] if xs.len > 0 else 0
+  x.agt = at
+  if x.async: async_arg(&g, fs, &k, &x, f, rargs, at)
+  # the matcher
+  let margs = args_of(g, k, call)
+  if margs.len == 0 or kd(g, k, margs[0]) != ast.N_CALL: return x
+  let m = matcher_new(&g, fs, &k, margs[0])
+  if m < 0: return x
+  x.m = m
+  x.ok = true
+  x.aname = nm(g, k, g.pk[k.pi].t.b[f])
+  x.oaname = x.aname + ""
+  # exprClone.Args[0] = mtchr.Clone
+  let mc = k.ms[m].clone
+  ft_set_arg(&k, x.clone, 0, mc)
+  if k.ms[m].rev: reverse(&k, &x)
+  return x
+
+fn builtin_name(g: tc.Prog, k: Gk, call: Int) -> Str:
+  let f = g.pk[k.pi].t.a[call]
+  if kd(g, k, f) != ast.N_IDENT: return ""
+  if args_of(g, k, call).len != 1: return ""
+  let n = nm(g, k, f)
+  if n == "len" or n == "cap" or n == "min" or n == "max": return n
+  return ""
+
+fn func_sig_type(var g: tc.Prog, fs: Fs, var k: Gk, sig: Int) -> Int:
+  var at = A_FUNCSIG
+  let res = tc.tlist(g, g.tb[sig])
+  let prm = tc.tlist(g, g.ta[sig])
+  if res.len == 1:
+    let u = tc.under(&g, fs, res[0])
+    if impl_error(&g, fs, &k, u): at = at | A_ERRFUNC | A_ERRTYPE
+  if prm.len > 0 and res.len == 0:
+    if is_gomega_type(&g, fs, prm[0]): at = at | A_GOMEGAPARAM
+    if impl_tb(&g, fs, prm[0]): at = at | A_TBPARAM
+  if res.len > 1: at = at | A_MULTIRETS
+  return at
+
+fn rev_op(op: Int) -> Int:
+  if op == scan.T_LSS: return scan.T_GTR
+  if op == scan.T_GTR: return scan.T_LSS
+  if op == scan.T_LEQ: return scan.T_GEQ
+  if op == scan.T_GEQ: return scan.T_LEQ
+  return op
+
+# actual.parseBinaryExpr
+fn parse_binary(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx, bin: Int):
+  var left = g.pk[k.pi].t.a[bin]
+  var right = g.pk[k.pi].t.b[bin]
+  var op = g.pk[k.pi].t.f[bin]
+  var replace = false
+  let lk = kd(g, k, left)
+  if lk == ast.N_IDENT:
+    var lt = tc.expr(&g, fs, k.pi, k.fi, left, 0)
+    if lt > 0 and lt != tc.B_UNIL and tc.is_untyped(lt):
+      let rt = tc.expr(&g, fs, k.pi, k.fi, right, 0)
+      if rt > 0 and not tc.is_untyped(rt):
+        if is_iface(&g, fs, rt): lt = tc.default_type(lt)
+        else: lt = rt
+    if lt > 0 and g.tk[lt] == tc.TY_BASIC and (cv(&g, fs, k, left).k != 0 or lt == tc.B_UNIL): replace = true
+  elif lk == ast.N_BASICLIT: replace = true
+  if replace:
+    let tmp = left
+    left = right
+    right = tmp
+  if op == scan.T_EQL or op == scan.T_NEQ: replace = replace
+  elif op == scan.T_GTR or op == scan.T_GEQ or op == scan.T_LSS or op == scan.T_LEQ:
+    if replace: op = rev_op(op)
+  else: return
+  let lv = valuer(&g, fs, &k, left, false, right)
+  let rv = valuer(&g, fs, &k, right, false, left)
+  x.op = op
+  if is_nil(&g, fs, k, right):
+    x.pk = P_NILCMP
+    x.at = A_NILCMP
+    x.left = lv
+    x.right = rv
+    return
+  if kd(g, k, left) == ast.N_CALL:
+    let bn = builtin_name(g, k, left)
+    if bn == "len" or bn == "cap":
+      var at = A_CMP
+      var ok = true
+      if bn == "len":
+        at = at | A_LENCMP
+        if vl_numeric(rv):
+          if vl_zero(rv):
+            if op == scan.T_EQL: at = at | A_EQZERO
+            elif op == scan.T_NEQ or op == scan.T_GTR: at = at | A_GTZERO
+          elif rv.iv == 1 and op == scan.T_GEQ: at = at | A_GTZERO
+        if (at & A_GTZERO) == 0 and op != scan.T_EQL and op != scan.T_NEQ: ok = false
+      else:
+        if op != scan.T_EQL and op != scan.T_NEQ: ok = false
+        at = at | A_CAPCMP
+      if ok:
+        x.pk = P_FUNCCMP
+        x.at = at
+        x.left = lv
+        x.right = rv
+        x.farg = args_of(g, k, left)[0]
+        return
+  x.pk = P_CMP
+  x.at = A_BINCMP | A_CMP
+  x.left = lv
+  x.right = rv
+
+# actual.newAsyncArg
+fn async_arg(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx, sel0: Int, rargs: [Int], at: Int):
+  if kd(g, k, x.arg) == ast.N_CALL:
+    x.afun = x.arg
+    x.avalid = valid_async(&g, fs, at)
+  let toff = x.off + 1
+  if rargs.len > toff:
+    x.tmo = duration(&g, fs, k, toff, rargs[toff])
+    let poff = x.off + 2
+    if rargs.len > poff: x.pol = duration(&g, fs, k, poff, rargs[poff])
+  var sel = sel0
+  while true:
+    let c = g.pk[k.pi].t.a[sel]
+    if kd(g, k, c) != ast.N_CALL: break
+    let fun = g.pk[k.pi].t.a[c]
+    if kd(g, k, fun) != ast.N_SELECTOR: break
+    let name = nm(g, k, g.pk[k.pi].t.b[fun])
+    let cargs = args_of(g, k, c)
+    if name == "WithTimeout" or name == "Within":
+      if x.tmo.kind != D_NONE: x.tmt = true
+      elif cargs.len == 1: x.tmo = duration_value(&g, fs, k, cargs[0])
+    elif name == "WithPolling" or name == "ProbeEvery":
+      if x.pol.kind != D_NONE: x.tmp = true
+      elif cargs.len == 1: x.pol = duration_value(&g, fs, k, cargs[0])
+    sel = fun
+
+fn valid_async(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  if t <= 0: return false
+  let tk = g.tk[t]
+  if tk == tc.TY_FUNC or tk == tc.TY_CHAN or tk == tc.TY_PTR: return true
+  if tk == tc.TY_NAMED:
+    let u = tc.under(&g, fs, t)
+    if u <= 0: return false
+    let uk = g.tk[u]
+    return uk == tc.TY_FUNC or uk == tc.TY_CHAN or uk == tc.TY_PTR
+  return false
+
+# intervals.GetDuration
+fn duration(var g: tc.Prog, fs: Fs, k: Gk, off: Int, n: Int) -> Dv:
+  let t = ty(&g, fs, k, n)
+  let c = cv(&g, fs, k, n)
+  if t > 0 and g.tk[t] == tc.TY_NAMED and tc.type_str(&g, fs, t, "") == "time.Duration":
+    if c.k == 1: return Dv(D_REAL_PTR, c.i, n, off, 0, false)
+    return Dv(D_UTYPE_PTR, 0, n, off, 0, false)
+  if t > 0 and g.tk[t] == tc.TY_BASIC and c.k != 0:
+    if (t >= tc.B_INT and t <= tc.B_UINTPTR) or t == tc.B_UINT_ or t == tc.B_URUNE:
+      if c.k == 1: return Dv(D_NUMERIC, c.i * SEC, n, off, c.i, t == tc.B_INT)
+    if t == tc.B_FLOAT32 or t == tc.B_FLOAT64 or t == tc.B_UFLOAT:
+      var ok = true
+      var f = 0.0
+      if c.k == 1: f = float(c.i)
+      else: f = parse_float(c.s, &ok)
+      if ok:
+        let ns = int(f)
+        return Dv(D_NUMERIC, ns * SEC, n, off, ns, false)
+    if t == tc.B_STRING or t == tc.B_USTRING:
+      if c.k == 2:
+        var ok = true
+        let d = parse_duration(c.s, &ok)
+        if not ok: return Dv(D_UNKNOWN, 0, n, off, 0, false)
+        return Dv(D_STRING, d, n, off, 0, false)
+  return Dv(D_UNKNOWN, 0, n, off, 0, false)
+
+# intervals.GetDurationFromValue
+fn duration_value(var g: tc.Prog, fs: Fs, k: Gk, n: Int) -> Dv:
+  let c = cv(&g, fs, k, n)
+  if c.k == 1: return Dv(D_REAL_VAL, c.i, n, 0, 0, false)
+  return Dv(D_UTYPE_VAL, 0, n, 0, 0, false)
+
+fn parse_float(s: Str, var ok: Bool) -> Float:
+  # (a decimal literal: digits, a fraction, an exponent)
+  var mant = 0.0
+  var i = 0
+  var digits = 0
+  var scale = 1.0
+  var frac = false
+  while i < s.len:
+    let c = s[i]
+    if c == '_':
+      i += 1
+      continue
+    if c == '.':
+      frac = true
+      i += 1
+      continue
+    if c >= '0' and c <= '9':
+      mant = mant * 10.0 + float(int(c) - 48)
+      if frac: scale = scale * 10.0
+      digits += 1
+      i += 1
+      continue
+    break
+  var e = 0
+  if i < s.len and (s[i] == 'e' or s[i] == 'E'):
+    i += 1
+    var neg = false
+    if i < s.len and (s[i] == '-' or s[i] == '+'):
+      neg = s[i] == '-'
+      i += 1
+    while i < s.len and s[i] >= '0' and s[i] <= '9':
+      e = e * 10 + int(s[i]) - 48
+      i += 1
+    if neg: e = -e
+  if digits == 0 or i != s.len:
+    ok = false
+    return 0.0
+  var v = mant / scale
+  while e > 0:
+    v = v * 10.0
+    e -= 1
+  while e < 0:
+    v = v / 10.0
+    e += 1
+  return v
+
+# time.ParseDuration (values past 2^62 count as overflow)
+fn parse_duration(s0: Str, var ok: Bool) -> Int:
+  var s = s0 + ""
+  var neg = false
+  if s.len > 0 and (s[0] == '-' or s[0] == '+'):
+    neg = s[0] == '-'
+    s = s[1..s.len]
+  if s == "0": return 0
+  if s == "":
+    ok = false
+    return 0
+  let lim = 4611686018427387904
+  var d = 0
+  while s.len > 0:
+    let c0 = s[0]
+    if not (c0 == '.' or (c0 >= '0' and c0 <= '9')):
+      ok = false
+      return 0
+    var v = 0
+    var i = 0
+    while i < s.len and s[i] >= '0' and s[i] <= '9':
+      if v > lim / 10:
+        ok = false
+        return 0
+      v = v * 10 + int(s[i]) - 48
+      i += 1
+    let pre = i > 0
+    s = s[i..s.len]
+    var post = false
+    var f = 0
+    var scale = 1.0
+    if s.len > 0 and s[0] == '.':
+      s = s[1..s.len]
+      var j = 0
+      var over = false
+      while j < s.len and s[j] >= '0' and s[j] <= '9':
+        if not over:
+          if f > lim / 10: over = true
+          else:
+            f = f * 10 + int(s[j]) - 48
+            scale = scale * 10.0
+        j += 1
+      post = j > 0
+      s = s[j..s.len]
+    if not pre and not post:
+      ok = false
+      return 0
+    var u = 0
+    while u < s.len and not (s[u] == '.' or (s[u] >= '0' and s[u] <= '9')): u += 1
+    if u == 0:
+      ok = false
+      return 0
+    let unit_s = s[0..u]
+    s = s[u..s.len]
+    var unit = 0
+    if unit_s == "ns": unit = 1
+    elif unit_s == "us" or unit_s == "µs" or unit_s == "μs": unit = 1000
+    elif unit_s == "ms": unit = 1000000
+    elif unit_s == "s": unit = SEC
+    elif unit_s == "m": unit = 60 * SEC
+    elif unit_s == "h": unit = 3600 * SEC
+    if unit == 0 or v > lim / unit:
+      ok = false
+      return 0
+    v = v * unit
+    if f > 0: v += int(float(f) * (float(unit) / scale))
+    d += v
+    if d > lim:
+      ok = false
+      return 0
+  if neg: return -d
+  return d
+
+# ---- matcher.New
+
+fn matcher_new(var g: tc.Prog, fs: Fs, var k: Gk, orig0: Int) -> Int:
+  var orig = orig0
+  var rev = false
+  var hasnot = false
+  var name = ""
+  while true:
+    let bi = basic_info(&g, fs, &k, orig)
+    if not bi.ok: return -1
+    if bi.name != "Not":
+      name = bi.name
+      break
+    hasnot = true
+    rev = not rev
+    let a = args_of(g, k, orig)
+    if a.len == 0 or kd(g, k, a[0]) != ast.N_CALL: return -1
+    orig = a[0]
+  let c = cl(g, k, orig)
+  if c < 0: return -1
+  let idx = k.ms.len
+  k.ms.push(Mt(name, orig, c, rev, hasnot, I_UNSPEC, M_UNSPEC, vl_none(), 0, 0, false, -1, [], 0))
+  matcher_info(&g, fs, &k, idx)
+  return idx
+
+fn set_info(var k: Gk, m: Int, ik: Int, ty: Int):
+  k.ms[m].ik = ik
+  k.ms[m].ty = ty
+
+fn compare_op(s: Str) -> Int:
+  if s == "\"==\"": return scan.T_EQL
+  if s == "\"<\"": return scan.T_LSS
+  if s == "\">\"": return scan.T_GTR
+  if s == "\"=\"": return scan.T_ASSIGN
+  if s == "\"!=\"": return scan.T_NEQ
+  if s == "\"<=\"": return scan.T_LEQ
+  if s == "\">=\"": return scan.T_GEQ
+  return 0
+
+fn matcher_info(var g: tc.Prog, fs: Fs, var k: Gk, m: Int):
+  let name = k.ms[m].name + ""
+  let a = args_of(g, k, k.ms[m].orig)
+  if name == "Equal" and a.len > 0:
+    let c = cv(&g, fs, k, a[0])
+    if c.k == 4:
+      if c.i != 0: set_info(&k, m, I_EQTRUE, M_EQUAL | M_EQBOOL | M_BOOLTRUE)
+      else: set_info(&k, m, I_EQFALSE, M_EQUAL | M_EQBOOL | M_BOOLFALSE)
+      return
+    if is_nil(&g, fs, k, a[0]):
+      set_info(&k, m, I_EQNIL, M_EQNIL | M_EQUAL | M_EQVALUE)
+      k.ms[m].v = Vl(a[0], tc.B_UNIL, 0, 0, 0, true)
+      return
+    k.ms[m].v = valuer(&g, fs, &k, a[0], false, -1)
+    set_info(&k, m, I_EQUAL, M_EQUAL)
+    return
+  if name == "BeZero":
+    set_info(&k, m, I_BEZERO, M_BEZERO)
+    return
+  if name == "BeEmpty":
+    set_info(&k, m, I_BEEMPTY, M_BEEMPTY)
+    return
+  if name == "BeTrue":
+    set_info(&k, m, I_BETRUE, M_BETRUE | M_BOOLTRUE)
+    return
+  if name == "BeFalse":
+    set_info(&k, m, I_BEFALSE, M_BEFALSE | M_BOOLFALSE)
+    return
+  if name == "BeNil":
+    set_info(&k, m, I_BENIL, M_BENIL)
+    return
+  if name == "BeNumerically" and a.len == 2:
+    var op = 0
+    if kd(g, k, a[0]) == ast.N_BASICLIT and g.pk[k.pi].t.f[a[0]] == scan.T_STRING: op = compare_op(nm(g, k, a[0]))
+    if op == 0: return
+    let v = valuer(&g, fs, &k, a[1], false, -1)
+    var t = M_BENUM
+    if vl_numeric(v):
+      if v.iv == 0:
+        if op == scan.T_EQL: t = t | M_EQZERO
+        elif op == scan.T_NEQ or op == scan.T_GTR: t = t | M_GTZERO
+      elif v.iv == 1 and op == scan.T_GEQ: t = t | M_GTZERO
+    k.ms[m].v = v
+    k.ms[m].op = op
+    set_info(&k, m, I_BENUM, t)
+    return
+  if name == "HaveLen" and a.len > 0:
+    let v = valuer(&g, fs, &k, a[0], false, -1)
+    if vl_zero(v): set_info(&k, m, I_HAVELEN0, M_HAVELEN0)
+    return
+  if (name == "BeEquivalentTo" or name == "BeIdenticalTo") and a.len > 0:
+    k.ms[m].v = Vl(a[0], ty(&g, fs, k, a[0]), 0, 0, 0, is_nil(&g, fs, k, a[0]))
+    if name == "BeEquivalentTo": set_info(&k, m, I_BEEQUIV, M_BEEQUIV)
+    else: set_info(&k, m, I_BEIDENT, M_BEIDENT)
+    return
+  if name == "MatchError" and a.len > 0:
+    k.ms[m].nargs = a.len
+    k.ms[m].first = a[0]
+    if is_expr_error(&g, fs, &k, a[0], false):
+      set_info(&k, m, I_ME_ERR, M_MATCHERR | M_ERRWITHERR)
+      return
+    let t = ty(&g, fs, k, a[0])
+    if t == tc.B_STRING:
+      set_info(&k, m, I_ME_STR, M_MATCHERR | M_ERRWITHSTR)
+      return
+    if t > 0 and implements(&g, fs, &k, t, k.im):
+      set_info(&k, m, I_ME_MATCHER, M_MATCHERR | M_ERRWITHMATCHER)
+      return
+    if func_err_bool(&g, fs, &k, t):
+      if a.len > 1: k.ms[m].sstr = ty(&g, fs, k, a[1]) == tc.B_STRING
+      set_info(&k, m, I_ME_FUNC, M_MATCHERR | M_ERRWITHFUNC)
+      return
+    set_info(&k, m, I_ME_INVALID, M_MATCHERR)
+    return
+  if name == "HaveValue" and a.len > 0:
+    if kd(g, k, a[0]) == ast.N_CALL:
+      let n = matcher_new(&g, fs, &k, a[0])
+      if n >= 0:
+        k.ms[m].nested = [n]
+        set_info(&k, m, I_HAVEVALUE, M_HAVEVALUE)
+    return
+  if name == "WithTransform" and a.len > 1:
+    if kd(g, k, a[1]) == ast.N_CALL:
+      let n = matcher_new(&g, fs, &k, a[1])
+      if n >= 0:
+        var ft = ty(&g, fs, k, a[0])
+        if ft > 0 and g.tk[ft] == tc.TY_FUNC:
+          let res = tc.tlist(g, g.tb[ft])
+          if res.len > 0: ft = res[0]
+        k.ms[m].nested = [n]
+        k.ms[m].ftype = ft
+        set_info(&k, m, I_WITHTRANSFORM, M_WITHTRANSFORM)
+    return
+  if name == "Or" or name == "And":
+    var ns: [Int] = []
+    for x in a:
+      if kd(g, k, x) != ast.N_CALL: return
+      let n = matcher_new(&g, fs, &k, x)
+      if n < 0: return
+      k.ms[n].rev = false
+      ns.push(n)
+    k.ms[m].nested = ns
+    set_info(&k, m, I_MULTI, M_MULTI | (M_OR if name == "Or" else M_AND))
+    return
+  if name == "Succeed":
+    set_info(&k, m, I_SUCCEED, M_SUCCEED)
+    return
+  if name == "HaveOccurred":
+    set_info(&k, m, I_HAVEOCC, M_HAVEOCC)
+    return
+
+fn func_err_bool(var g: tc.Prog, fs: Fs, var k: Gk, t: Int) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_FUNC: return false
+  let ps = tc.tlist(g, g.ta[t])
+  let rs = tc.tlist(g, g.tb[t])
+  if ps.len != 1 or rs.len != 1: return false
+  if not impl_error(&g, fs, &k, ps[0]): return false
+  return rs[0] == tc.B_BOOL
+
+# ---- the clone's edits (GomegaExpression's methods)
+
+fn rev_name(s: Str) -> Str:
+  if s == "To": return "ToNot"
+  if s == "ToNot" or s == "NotTo": return "To"
+  if s == "Should": return "ShouldNot"
+  if s == "ShouldNot": return "Should"
+  return s
+
+fn rename_sel(var k: Gk, clone: Int, name: Str):
+  let sel = k.ft.a[clone]
+  if sel < 0 or k.ft.k[sel] != fparse.SELECTOR: return
+  let old = k.ft.b[sel]
+  let pos = k.ft.p0[old]
+  let id = ft_ident(&k, pos, name)
+  ft_set(&k, sel, 1, id)
+
+fn cur_assert(k: Gk, clone: Int) -> Str:
+  let sel = k.ft.a[clone]
+  return k.ft.s[k.ft.b[sel]] + ""
+
+fn reverse(var k: Gk, var x: Gx):
+  let nn = rev_name(cur_assert(k, x.clone))
+  rename_sel(&k, x.clone, nn)
+  x.aname = nn
+
+fn negative(x: Gx) -> Bool:
+  return x.aname == "ToNot" or x.aname == "NotTo" or x.aname == "ShouldNot"
+
+fn m_rename(var k: Gk, x: Gx, name: Str):
+  let c = k.ms[x.m].clone
+  let f = k.ft.a[c]
+  if f < 0: return
+  if k.ft.k[f] == fparse.IDENT:
+    let id = ft_ident(&k, 0, name)
+    ft_set(&k, c, 0, id)
+  elif k.ft.k[f] == fparse.SELECTOR:
+    let id = ft_ident(&k, 0, name)
+    ft_set(&k, f, 1, id)
+
+fn m_args(var k: Gk, x: Gx, xs: [Int]):
+  let c = k.ms[x.m].clone
+  ft_set_args(&k, c, xs)
+
+fn m_noargs(var k: Gk, x: Gx, name: Str):
+  m_rename(&k, x, name)
+  let c = k.ms[x.m].clone
+  ft_set(&k, c, 1, -1)
+
+fn m_one(var k: Gk, x: Gx, name: Str, a: Int):
+  m_rename(&k, x, name)
+  m_args(&k, x, [a])
+
+fn set_have_value(var k: Gk, x: Gx):
+  let old = k.ms[x.m].clone
+  var fun = -1
+  if k.hname == "": fun = ft_ident(&k, 0, "HaveValue")
+  else:
+    let hn = k.hname + ""
+    let id = ft_ident(&k, 0, hn)
+    fun = ft_sel(&k, id, "HaveValue")
+  let n = ft_call(&k, fun, [old])
+  ft_set_arg(&k, x.clone, 0, n)
+  k.ms[x.m].clone = n
+
+fn replace_actual(var k: Gk, x: Gx, n: Int):
+  ft_set_arg(&k, x.aclone, x.off, n)
+
+fn replace_actual_first_arg(var k: Gk, x: Gx):
+  let xs = ft_args(k, x.aclone)
+  if x.off >= xs.len: return
+  let c = xs[x.off]
+  if k.ft.k[c] != fparse.CALL: return
+  let ys = ft_args(k, c)
+  if ys.len == 0: return
+  replace_actual(&k, x, ys[0])
+
+# the matcher's value as Valuer (EqualMatcher, BeNumericallyMatcher)
+fn m_value(k: Gk, x: Gx) -> Vl:
+  return k.ms[x.m].v
+
+fn set_len_numeric(var g: tc.Prog, var k: Gk, x: Gx):
+  let v = m_value(k, x)
+  if vl_zero(v): m_noargs(&k, x, "BeEmpty")
+  else:
+    let a = cl(g, k, v.e)
+    m_one(&k, x, "HaveLen", a)
+
+fn set_be_numerically(var k: Gk, x: Gx, op: Int, a: Int):
+  m_rename(&k, x, "BeNumerically")
+  let lit = ft_lit(&k, scan.T_STRING, "\"" + scan.tok_str(op) + "\"")
+  m_args(&k, x, [lit, a])
+
+fn set_cap_zero(var k: Gk, x: Gx):
+  m_rename(&k, x, "HaveCap")
+  let lit = ft_lit(&k, scan.T_INT, "0")
+  m_args(&k, x, [lit])
+
+fn append_with_args(var k: Gk, var x: Gx, fun: Int):
+  if fun < 0: return
+  let fargs = ft_args(k, fun)
+  if fargs.len > 0:
+    let ofun = k.ft.a[x.aclone]
+    var oargs = ft_args(k, x.aclone)
+    if x.off < oargs.len: oargs[x.off] = k.ft.a[fun]
+    let inner = ft_call(&k, ofun, oargs)
+    let sel = ft_sel(&k, inner, "WithArguments")
+    ft_set(&k, x.aclone, 0, sel)
+    ft_set_args(&k, x.aclone, fargs)
+    x.aclone = inner
+  else:
+    let ff = k.ft.a[fun]
+    ft_set_arg(&k, x.aclone, x.off, ff)
+
+fn add(var k: Gk, fix: Bool, msg: Str):
+  k.issues.push(msg)
+  if fix: k.fix = true
+
+# ---- the rules
+
+fn has(x: Gx, bits: Int) -> Bool:
+  return (x.at & bits) != 0
+
+fn mhas(k: Gk, x: Gx, bits: Int) -> Bool:
+  return (k.ms[x.m].ty & bits) != 0
+
+fn check(var g: tc.Prog, fs: Fs, var l: L, var k: Gk, p: pkg.Pkg, var x: Gx, c: Gc) -> Bool:
+  k.issues.truncate(0)
+  k.fix = false
+  var nested = false
+  if x.missing:
+    let an = x.afn + ""
+    var allowed = "one of \"To/NotTo/ToNot\" (for Expect assertions) or \"Should/ShouldNot\" (for Eventually/Consistently assertions)"
+    if an == "Expect" or an == "ExpectWithOffset": allowed = "\"To()\", \"ToNot()\" or \"NotTo()\""
+    elif an == "Eventually" or an == "EventuallyWithOffset" or an == "Consistently" or an == "ConsistentlyWithOffset": allowed = "\"Should()\" or \"ShouldNot()\""
+    elif an == "Ω": allowed = "\"Should()\", \"To()\", \"ShouldNot()\", \"ToNot()\" or \"NotTo()\""
+    add(&k, false, sc_g1.go_quote(an) + ": missing assertion method. Expected " + allowed)
+    nested = true
+  elif x.async:
+    async_rules(&g, fs, &k, &x, c)
+    nested = true
+  else: sync_rules(&g, fs, &k, &x, c)
+  if k.issues.len == 0: return nested
+  let t = g.pk[k.pi].t
+  var offer = ""
+  var old = ""
+  if k.fix and x.clone >= 0:
+    offer = ft_print(&k, x.clone)
+    undo(&k)
+    old = ft_print(&k, x.clone)
+    if offer == old: offer = ""
+  var msg = "ginkgo-linter: "
+  if k.issues.len > 1: msg += "multiple issues: "
+  msg += "; ".join(k.issues)
+  var fix = ""
+  if k.fix and offer != "":
+    msg += ". Consider using `" + offer + "` instead"
+    fix = pkg.text_fix(t.pos[x.orig], t.end[x.orig], offer, "should replace " + old + " with " + offer)
+  tail_core.report_fix(&l, k.fi, t.pos[x.orig], "ginkgolinter", msg, fix)
+  return nested
+
+fn sync_rules(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx, c: Gc):
+  r_force_expect_to(&k, &x, c)
+  if r_len(&g, &k, &x, c): return
+  if r_cap(&g, &k, &x, c): return
+  if r_comparison(&g, fs, &k, &x, c): return
+  if r_nil_compare(&g, &k, &x, c): return
+  if r_compare_pointer(&g, fs, &k, &x, c): return
+  if r_error_equal_nil(&g, &k, &x, c): return
+  if r_match_error(&g, fs, &k, &x): return
+  if matcher_only(&k, &x, c): return
+  if r_equal_types(&g, fs, &k, x, x.m, false, c): return
+  if r_have_occurred(&g, &k, &x, c): return
+  if r_succeed(&g, &k, &x, c): return
+  r_description(g, &k, x, c)
+
+fn async_rules(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx, c: Gc):
+  if not c.sasync and x.async and not x.avalid:
+    let fun = cl(g, k, x.afun)
+    append_with_args(&k, &x, fun)
+    add(&k, true, "use a function call in " + x.afn + ". This actually checks nothing, because " + x.afn + " receives the function returned value, instead of function itself, and this value is never changed")
+  if not c.sasync and c.vint and x.async:
+    if x.tmt: add(&k, false, "timeout defined more than once")
+    if x.tmp: add(&k, false, "polling defined more than once")
+    let td = check_interval(&g, &k, x, x.tmo)
+    let pd = check_interval(&g, &k, x, x.pol)
+    if td > 0 and pd > 0 and pd > td: add(&k, false, "timeout must not be shorter than the polling interval")
+  if r_error_equal_nil(&g, &k, &x, c): return
+  if r_match_error(&g, fs, &k, &x): return
+  if x.async and mhas(k, x, M_SUCCEED) and has(x, A_FUNCSIG) and not has(x, A_ERRTYPE | A_GOMEGAPARAM | A_TBPARAM):
+    if has(x, A_MULTIRETS): add(&k, false, "Success matcher does not support multiple values")
+    else: add(&k, false, "Success matcher only support a single error value, or function with Gomega as its first parameter")
+  if r_description(g, &k, x, c): return
+  matcher_only(&k, &x, c)
+
+fn check_interval(var g: tc.Prog, var k: Gk, x: Gx, d: Dv) -> Int:
+  if d.kind == D_NONE: return 0
+  let msg = "only use time.Duration for timeout and polling in Eventually() or Consistently()"
+  if d.kind == D_NUMERIC or d.kind == D_STRING:
+    if d.off > 0:
+      let e = duration_expr(&g, &k, d)
+      if e >= 0: ft_set_arg(&k, x.aclone, d.off, e)
+      add(&k, true, msg)
+  elif d.kind == D_UNKNOWN: add(&k, true, msg)
+  return d.dur
+
+fn unit(var k: Gk, name: Str) -> Int:
+  let tp = k.timepkg + ""
+  let id = ft_ident(&k, 0, tp)
+  return ft_sel(&k, id, name)
+
+fn duration_expr(var g: tc.Prog, var k: Gk, d: Dv) -> Int:
+  if d.kind == D_NUMERIC:
+    let second = unit(&k, "Second")
+    if d.nsec == 1: return second
+    var y = -1
+    if d.useorig: y = cl(g, k, d.e)
+    else: y = ft_lit(&k, scan.T_INT, "{d.nsec}")
+    return ft_bin(&k, second, scan.T_MUL, y)
+  # durationToExpr
+  var dur = d.dur
+  var e = -1
+  let units = ["Hour", "Minute", "Second", "Millisecond", "Microsecond"]
+  let sizes = [3600 * SEC, 60 * SEC, SEC, 1000000, 1000]
+  for i in 0..5:
+    if dur >= sizes[i]:
+      let n = dur / sizes[i]
+      dur -= n * sizes[i]
+      let x = dur_part(&k, units[i], n)
+      if e < 0: e = x
+      else: e = ft_bin(&k, e, scan.T_ADD, x)
+  if dur > 0:
+    let x = dur_part(&k, "Nanosecond", dur)
+    if e < 0: e = x
+    else: e = ft_bin(&k, e, scan.T_ADD, x)
+  return e
+
+fn dur_part(var k: Gk, name: Str, n: Int) -> Int:
+  let u = unit(&k, name)
+  if n == 1: return u
+  let lit = ft_lit(&k, scan.T_INT, "{n}")
+  return ft_bin(&k, u, scan.T_MUL, lit)
+
+fn r_force_expect_to(var k: Gk, var x: Gx, c: Gc):
+  if not c.fexp: return
+  if x.afn != "Expect" and x.afn != "ExpectWithOffset": return
+  var nn = ""
+  if x.aname == "Should": nn = "To"
+  elif x.aname == "ShouldNot": nn = "ToNot"
+  else: return
+  rename_sel(&k, x.clone, nn)
+  add(&k, true, "must not use " + x.afn + " with " + x.oaname)
+
+fn bn_ok(k: Gk, x: Gx) -> Bool:
+  let op = k.ms[x.m].op
+  return op == scan.T_EQL or op == scan.T_NEQ or mhas(k, x, M_EQZERO | M_GTZERO)
+
+fn r_len(var g: tc.Prog, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if c.slen: return false
+  var applied = false
+  if has(x, A_LENFUNC):
+    if mhas(k, x, M_EQUAL | M_BEZERO): applied = true
+    elif mhas(k, x, M_BENUM): applied = k.ms[x.m].ik == I_BENUM and bn_ok(k, x)
+  if not applied and has(x, A_LENCMP) and mhas(k, x, M_BETRUE | M_BEFALSE | M_EQBOOL): applied = true
+  if not applied: return false
+  if has(x, A_LENFUNC):
+    if mhas(k, x, M_EQUAL):
+      let ik = k.ms[x.m].ik
+      if ik != I_EQUAL and ik != I_BENUM: return false
+      set_len_numeric(&g, &k, x)
+    elif mhas(k, x, M_BEZERO): m_noargs(&k, x, "BeEmpty")
+    elif mhas(k, x, M_BENUM):
+      let op = k.ms[x.m].op
+      if op == scan.T_EQL: set_len_numeric(&g, &k, x)
+      elif op == scan.T_NEQ:
+        reverse(&k, &x)
+        set_len_numeric(&g, &k, x)
+      elif mhas(k, x, M_GTZERO):
+        reverse(&k, &x)
+        m_noargs(&k, x, "BeEmpty")
+      else: return false
+    else: return false
+    replace_actual_first_arg(&k, x)
+  elif has(x, A_LENCMP):
+    if x.op == scan.T_NEQ: reverse(&k, &x)
+    elif x.op != scan.T_EQL: return false
+    if mhas(k, x, M_BOOLFALSE): reverse(&k, &x)
+    let a = cl(g, k, x.right.e)
+    let fa = cl(g, k, x.farg)
+    if vl_zero(x.right): m_noargs(&k, x, "BeEmpty")
+    else: m_one(&k, x, "HaveLen", a)
+    replace_actual(&k, x, fa)
+  else: return false
+  add(&k, true, "wrong length assertion")
+  return true
+
+fn r_cap(var g: tc.Prog, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if c.slen: return false
+  var applied = false
+  if has(x, A_CAPFUNC):
+    if mhas(k, x, M_EQUAL | M_BEZERO): applied = true
+    elif mhas(k, x, M_BENUM): applied = k.ms[x.m].ik == I_BENUM and bn_ok(k, x)
+  if not applied and has(x, A_CAPCMP) and mhas(k, x, M_BETRUE | M_BEFALSE | M_EQBOOL): applied = true
+  if not applied: return false
+  if has(x, A_CAPFUNC):
+    let ik = k.ms[x.m].ik
+    let mv = cl(g, k, k.ms[x.m].v.e)
+    if ik == I_EQUAL: m_one(&k, x, "HaveCap", mv)
+    elif ik == I_BEZERO: set_cap_zero(&k, x)
+    elif ik == I_BENUM:
+      let op = k.ms[x.m].op
+      if op == scan.T_EQL: m_one(&k, x, "HaveCap", mv)
+      elif op == scan.T_NEQ:
+        reverse(&k, &x)
+        m_one(&k, x, "HaveCap", mv)
+      elif mhas(k, x, M_GTZERO):
+        reverse(&k, &x)
+        set_cap_zero(&k, x)
+      else: return false
+    else: return false
+    replace_actual_first_arg(&k, x)
+  elif has(x, A_CAPCMP):
+    if x.op == scan.T_NEQ: reverse(&k, &x)
+    elif x.op != scan.T_EQL: return false
+    let a = cl(g, k, x.right.e)
+    let fa = cl(g, k, x.farg)
+    m_one(&k, x, "HaveCap", a)
+    replace_actual(&k, x, fa)
+    if mhas(k, x, M_BOOLFALSE): reverse(&k, &x)
+  else: return false
+  add(&k, true, "wrong cap assertion")
+  return true
+
+fn r_comparison(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if c.scmp or not has(x, A_CMP): return false
+  if x.pk != P_FUNCCMP and x.pk != P_CMP and x.pk != P_NILCMP: return false
+  if x.op == scan.T_EQL: cmp_equal(&g, fs, &k, x)
+  elif x.op == scan.T_NEQ:
+    reverse(&k, &x)
+    cmp_equal(&g, fs, &k, x)
+  elif x.op == scan.T_GTR or x.op == scan.T_GEQ or x.op == scan.T_LSS or x.op == scan.T_LEQ:
+    if not vl_numeric(x.right): return false
+    let a = cl(g, k, x.right.e)
+    set_be_numerically(&k, x, x.op, a)
+  else: return false
+  if mhas(k, x, M_BOOLFALSE): reverse(&k, &x)
+  let le = cl(g, k, x.left.e)
+  replace_actual(&k, x, le)
+  add(&k, true, "wrong comparison assertion")
+  return true
+
+fn cmp_equal(var g: tc.Prog, fs: Fs, var k: Gk, x: Gx):
+  if vl_zero(x.right):
+    m_noargs(&k, x, "BeZero")
+    return
+  let a = cl(g, k, x.right.e)
+  if vl_iface(&g, fs, x.left) or is_ptr(g, x.left.t): m_one(&k, x, "BeIdenticalTo", a)
+  else: m_one(&k, x, "Equal", a)
+
+fn r_nil_compare(var g: tc.Prog, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if not mhas(k, x, M_EQBOOL | M_BETRUE | M_BEFALSE): return false
+  if x.pk != P_NILCMP: return false
+  let is_err = x.left.kind == 1 and not c.serr
+  if not is_err and c.snil: return false
+  if mhas(k, x, M_BOOLFALSE): reverse(&k, &x)
+  var tmpl = "wrong nil assertion"
+  if is_err:
+    tmpl = "wrong error assertion"
+    if vl_func(g, k, x.left): m_noargs(&k, x, "Succeed")
+    else:
+      reverse(&k, &x)
+      m_noargs(&k, x, "HaveOccurred")
+  else: m_noargs(&k, x, "BeNil")
+  let le = cl(g, k, x.left.e)
+  replace_actual(&k, x, le)
+  if x.op == scan.T_NEQ: reverse(&k, &x)
+  add(&k, true, tmpl)
+  return true
+
+fn r_compare_pointer(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if x.pk != P_REGULAR or not is_ptr(g, x.v.t): return false
+  let ik = k.ms[x.m].ik
+  let v = k.ms[x.m].v
+  if ik == I_EQUAL:
+    if is_ptr(g, v.t) or is_iface(&g, fs, v.t): return false
+  elif ik == I_BEEQUIV or ik == I_BEIDENT:
+    if is_ptr(g, v.t) or is_iface(&g, fs, v.t) or v.isnil: return false
+  elif not (ik == I_BETRUE or ik == I_BEFALSE or ik == I_BENUM or ik == I_EQTRUE or ik == I_EQFALSE): return false
+  matcher_only(&k, &x, c)
+  set_have_value(&k, x)
+  add(&k, true, "comparing a pointer to a value will always fail")
+  return true
+
+fn r_error_equal_nil(var g: tc.Prog, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if c.serr: return false
+  if not x.async and has(x, A_FUNCSIG): return false
+  if not (has(x, A_ERRTYPE) and mhas(k, x, M_BENIL | M_EQNIL)): return false
+  let valuer_ok = x.pk == P_ERR or x.pk == P_ERRM
+  if (valuer_ok and vl_func(g, k, x.v) and not has(x, A_ERRMETHOD)) or has(x, A_ERRFUNC): m_noargs(&k, x, "Succeed")
+  else:
+    reverse(&k, &x)
+    m_noargs(&k, x, "HaveOccurred")
+  add(&k, true, "wrong error assertion")
+  return true
+
+fn r_match_error(var g: tc.Prog, fs: Fs, var k: Gk, var x: Gx) -> Bool:
+  if not mhas(k, x, M_MATCHERR | M_MULTI): return false
+  let ik = k.ms[x.m].ik
+  if ik >= I_ME_INVALID and ik <= I_ME_MATCHER: return match_error(&g, &k, x, x.m)
+  if ik == I_MULTI:
+    var res = false
+    var ns: [Int] = []
+    for n in k.ms[x.m].nested: ns.push(n)
+    for n in ns:
+      let nk = k.ms[n].ik
+      if nk >= I_ME_INVALID and nk <= I_ME_MATCHER:
+        if match_error(&g, &k, x, n): res = true
+    return res
+  return false
+
+fn match_error(var g: tc.Prog, var k: Gk, x: Gx, info: Int) -> Bool:
+  if not has(x, A_ERRTYPE):
+    let xs = ft_args(k, x.aclone)
+    var s = ""
+    if x.off < xs.len: s = ft_print(&k, xs[x.off])
+    add(&k, false, "the MatchError matcher used to assert a non error type (" + s + ")")
+  let ik = k.ms[info].ik
+  let nargs = k.ms[info].nargs
+  var allowed = 1
+  if ik == I_ME_INVALID:
+    let ys = ft_args(k, k.ms[x.m].clone)
+    var s = ""
+    if ys.len > 0: s = ft_print(&k, ys[0])
+    add(&k, false, "MatchError first parameter (" + s + ") must be error, string, GomegaMatcher or func(error)bool are allowed")
+  elif ik == I_ME_FUNC:
+    allowed = 2
+    if nargs == 2:
+      if not k.ms[info].sstr: add(&k, false, "The second parameter of MatchError must be the function description (string)")
+      return true
+    if nargs == 1:
+      add(&k, false, "missing function description as second parameter of MatchError")
+      return true
+  elif ik != I_ME_ERR and ik != I_ME_MATCHER and ik != I_ME_STR: return false
+  if nargs == allowed: return true
+  if nargs > allowed:
+    let ys = ft_args(k, k.ms[x.m].clone)
+    var keep: [Int] = []
+    for i in 0..allowed:
+      if i < ys.len: keep.push(ys[i])
+    let mc = k.ms[x.m].clone
+    ft_set_args(&k, mc, keep)
+    add(&k, false, "redundant MatchError arguments; consider removing them")
+    return true
+  return false
+
+fn matcher_only(var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if mhas(k, x, M_HAVELEN0) and not c.hl0:
+    m_noargs(&k, x, "BeEmpty")
+    add(&k, true, "wrong length assertion")
+    return true
+  if mhas(k, x, M_EQBOOL):
+    if mhas(k, x, M_BOOLTRUE): m_noargs(&k, x, "BeTrue")
+    elif negative(x):
+      reverse(&k, &x)
+      m_noargs(&k, x, "BeTrue")
+    else: m_noargs(&k, x, "BeFalse")
+    add(&k, true, "wrong boolean assertion")
+    return true
+  if not c.snil and mhas(k, x, M_EQVALUE):
+    m_noargs(&k, x, "BeNil")
+    add(&k, true, "wrong nil assertion")
+    return true
+  if mhas(k, x, M_BEFALSE) and negative(x):
+    reverse(&k, &x)
+    m_noargs(&k, x, "BeTrue")
+    add(&k, true, "avoid double negative assertion")
+    return true
+  if c.ftonot and k.ms[x.m].hasnot:
+    add(&k, true, "simplify negation by removing the 'Not' matcher")
+    return true
+  return false
+
+fn identical(t1: Int, t2: Int) -> Bool:
+  return t1 == t2
+
+fn implementing(var g: tc.Prog, fs: Fs, var k: Gk, ifs: Int, impl: Int) -> Bool:
+  if not is_iface(&g, fs, ifs): return false
+  let u = tc.under(&g, fs, ifs)
+  if impl <= 0: return false
+  return implements(&g, fs, &k, impl, u)
+
+fn r_equal_types(var g: tc.Prog, fs: Fs, var k: Gk, x: Gx, m: Int, parent_ptr: Bool, c: Gc) -> Bool:
+  if c.stype: return false
+  var at = x.agt
+  if parent_ptr and at > 0 and g.tk[at] == tc.TY_PTR: at = g.ta[at]
+  var mt = 0
+  var name = ""
+  let ik = k.ms[m].ik
+  if ik == I_EQUAL or ik == I_BEIDENT or ik == I_EQNIL:
+    mt = k.ms[m].v.t
+    name = "Equal" if ik != I_BEIDENT else "BeIdenticalTo"
+  elif ik == I_HAVEVALUE: return r_equal_types(&g, fs, &k, x, k.ms[m].nested[0], true, c)
+  elif ik == I_MULTI:
+    var found = false
+    var ns: [Int] = []
+    for n in k.ms[m].nested: ns.push(n)
+    for n in ns:
+      if r_equal_types(&g, fs, &k, x, n, parent_ptr, c): found = true
+    return found
+  elif ik == I_WITHTRANSFORM:
+    let n = k.ms[m].nested[0]
+    let nk = k.ms[n].ik
+    if nk == I_EQUAL or nk == I_BEIDENT:
+      mt = k.ms[n].v.t
+      name = "Equal" if nk == I_EQUAL else "BeIdenticalTo"
+    else: return false
+    at = k.ms[m].ftype
+  else: return false
+  if at <= 0 or mt <= 0: return false
+  if identical(mt, at): return false
+  if implementing(&g, fs, &k, mt, at) or implementing(&g, fs, &k, at, mt): return false
+  add(&k, false, "use " + name + " with different types: Comparing " + tc.type_str(&g, fs, at, "") + " with " + tc.type_str(&g, fs, mt, "") + "; either change the expected value type if possible, or use the BeEquivalentTo() matcher, instead of " + name + "()")
+  return true
+
+fn r_have_occurred(var g: tc.Prog, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if not mhas(k, x, M_HAVEOCC): return false
+  if not has(x, A_ERRTYPE):
+    add(&k, false, "asserting a non-error type with HaveOccurred matcher")
+    return true
+  if c.fsucc and x.pk == P_ERR and vl_func(g, k, x.v):
+    reverse(&k, &x)
+    m_noargs(&k, x, "Succeed")
+    add(&k, true, "prefer using the Succeed matcher for error function, instead of HaveOccurred")
+    return true
+  return false
+
+fn r_succeed(var g: tc.Prog, var k: Gk, var x: Gx, c: Gc) -> Bool:
+  if x.async or not mhas(k, x, M_SUCCEED): return false
+  if not has(x, A_ERRTYPE):
+    if x.tuple and not has(x, A_ERRMETHODNOERR): add(&k, false, "the Success matcher does not support multiple values")
+    else: add(&k, false, "asserting a non-error type with Succeed matcher")
+    return true
+  if c.fsucc and x.pk == P_ERR and not vl_func(g, k, x.v):
+    reverse(&k, &x)
+    m_noargs(&k, x, "HaveOccurred")
+    add(&k, true, "prefer using the HaveOccurred matcher for non-function error value, instead of Succeed")
+    return true
+  return false
+
+fn r_description(g: tc.Prog, var k: Gk, x: Gx, c: Gc) -> Bool:
+  if not c.fdesc: return false
+  if args_of(g, k, x.orig).len > 1: return false
+  add(&k, false, "missing assertion description")
+  return true
+
+# ---- ginkgohandler
+
+fn is_focus_container(s: Str) -> Bool:
+  return s == "FDescribe" or s == "FContext" or s == "FWhen" or s == "FIt" or s == "FDescribeTable" or s == "FEntry"
+
+fn is_container(s: Str) -> Bool:
+  if s == "It" or s == "When" or s == "Context" or s == "Describe" or s == "DescribeTable" or s == "Entry": return true
+  if s == "PIt" or s == "PWhen" or s == "PContext" or s == "PDescribe" or s == "PDescribeTable" or s == "PEntry": return true
+  if s == "XIt" or s == "XWhen" or s == "XContext" or s == "XDescribe" or s == "XDescribeTable" or s == "XEntry": return true
+  return is_focus_container(s)
+
+fn is_wrap_container(s: Str) -> Bool:
+  return s == "When" or s == "Context" or s == "Describe" or s == "FWhen" or s == "FContext" or s == "FDescribe" or s == "PWhen" or s == "PContext" or s == "PDescribe" or s == "XWhen" or s == "XContext" or s == "XDescribe"
+
+# the container's name identifier (-1: not one of the handler's)
+fn container_id(g: tc.Prog, k: Gk, call: Int) -> Int:
+  let f = g.pk[k.pi].t.a[call]
+  if k.ginkgo == 1:
+    if kd(g, k, f) == ast.N_IDENT: return f
+    return -1
+  if kd(g, k, f) == ast.N_SELECTOR:
+    let x = g.pk[k.pi].t.a[f]
+    if kd(g, k, x) == ast.N_IDENT and nm(g, k, x) == k.gname: return g.pk[k.pi].t.b[f]
+  return -1
+
+fn is_focus_spec(g: tc.Prog, k: Gk, e: Int) -> Bool:
+  if k.ginkgo == 1: return kd(g, k, e) == ast.N_IDENT and nm(g, k, e) == "Focus"
+  if kd(g, k, e) != ast.N_SELECTOR: return false
+  let x = g.pk[k.pi].t.a[e]
+  return kd(g, k, x) == ast.N_IDENT and nm(g, k, x) == k.gname and nm(g, k, g.pk[k.pi].t.b[e]) == "Focus"
+
+fn ginkgo_specs(g: tc.Prog, var l: L, var k: Gk, e: Int, c: Gc) -> Bool:
+  if kd(g, k, e) != ast.N_CALL: return false
+  var deeper = false
+  if c.ffocus and check_focus(g, &l, &k, e): deeper = true
+  if c.fpol and check_pollution(g, &l, &k, e): deeper = true
+  return deeper
+
+fn check_focus(g: tc.Prog, var l: L, var k: Gk, call: Int) -> Bool:
+  let t = g.pk[k.pi].t
+  var found = false
+  let id = container_id(g, k, call)
+  if id < 0: return false
+  let name = nm(g, k, id)
+  if is_focus_container(name):
+    let nn = name[1..name.len]
+    let fix = pkg.text_fix(t.pos[id], t.end[id], nn, "should replace " + name + " with " + nn)
+    tail_core.report_fix(&l, k.fi, t.pos[id], "ginkgolinter", "ginkgo-linter: Focus container found. This is used only for local debug and should not be part of the actual source code. Consider to replace with " + sc_g1.go_quote(nn), fix)
+    found = true
+  if is_container(name):
+    for a in args_of(g, k, call):
+      if is_focus_spec(g, k, a):
+        tail_core.report(g, &l, a, t.pos[a], "ginkgolinter", "ginkgo-linter: Focus spec found. This is used only for local debug and should not be part of the actual source code. Consider to remove it")
+        found = true
+      elif kd(g, k, a) == ast.N_CALL:
+        if check_focus(g, &l, &k, a): found = true
+  return found
+
+fn check_pollution(g: tc.Prog, var l: L, var k: Gk, call: Int) -> Bool:
+  let id = container_id(g, k, call)
+  if id < 0 or not is_wrap_container(nm(g, k, id)): return false
+  for a in args_of(g, k, call):
+    if kd(g, k, a) == ast.N_FUNCLIT:
+      let body = g.pk[k.pi].t.b[a]
+      if body > 0: return check_assignments(g, &l, &k, ast.items(g.pk[k.pi].t, g.pk[k.pi].t.a[body]))
+  return false
+
+fn pollution(g: tc.Prog, var l: L, id: Int):
+  let t = g.pk[l.pi].t
+  tail_core.report(g, &l, id, t.pos[id], "ginkgolinter", "use BeforeEach() to assign variable " + tail_core.nm(t, id))
+
+fn check_assignments(g: tc.Prog, var l: L, var k: Gk, stmts: [Int]) -> Bool:
+  let t = g.pk[k.pi].t
+  var found = false
+  for s in stmts:
+    let sk = t.k[s]
+    if sk == ast.N_DECLSTMT:
+      let d = t.a[s]
+      if t.k[d] != ast.N_GENDECL or t.f[d] != scan.K_VAR: continue
+      for spec in ast.items(t, t.a[d]):
+        if t.k[spec] != ast.N_VALUESPEC or t.c[spec] <= 0: continue
+        let names = ast.items(t, t.a[spec])
+        let vals = ast.items(t, t.c[spec])
+        for i in 0..vals.len:
+          if t.k[vals[i]] != ast.N_FUNCLIT and i < names.len:
+            pollution(g, &l, names[i])
+            found = true
+    elif sk == ast.N_ASSIGN:
+      let lhs = ast.items(t, t.a[s])
+      let rhs = ast.items(t, t.b[s])
+      for i in 0..rhs.len:
+        if t.k[rhs[i]] != ast.N_FUNCLIT and i < lhs.len and t.k[lhs[i]] == ast.N_IDENT and tail_core.nm(t, lhs[i]) != "_":
+          pollution(g, &l, lhs[i])
+          found = true
+    elif sk == ast.N_IF:
+      let body = t.c[s]
+      if body > 0 and check_assignments(g, &l, &k, ast.items(t, t.a[body])): found = true
+      let el = t.d[s]
+      if el > 0 and t.k[el] == ast.N_BLOCK and check_assignments(g, &l, &k, ast.items(t, t.a[el])): found = true
+  return found
