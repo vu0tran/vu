@@ -1,0 +1,387 @@
+# dupword (Abirdcfly/dupword v0.1.8): repeated words in comments and string literals, with its fixes.
+# Its word walk is ported as it is, quirks included: a last word of one byte right after a space is
+# never written to the fix, and a string "ends with a space" when its last byte, read as a rune, is
+# one (so a rune whose UTF-8 ends in 0x85 or 0xA0 counts).
+
+import ast
+import pkg
+import cfg
+import scan
+import tc
+import dupword_data
+import tail_core
+from tail_core import L
+
+type Tab:
+  lo: [Int]
+  hi: [Int]
+
+fn tab(text: Str) -> Tab:
+  var t = Tab([], [])
+  for r in text.split(" "):
+    let d = r.find("-")
+    t.lo.push(int(r[0..d]) else 0)
+    t.hi.push(int(r[d + 1..r.len]) else 0)
+  return t
+
+fn in_tab(t: Tab, r: Int) -> Bool:
+  var a = 0
+  var b = t.lo.len
+  while a < b:
+    let m = (a + b) / 2
+    if r > t.hi[m]: a = m + 1
+    elif r < t.lo[m]: b = m
+    else: return true
+  return false
+
+type Uni:
+  nd: Tab
+  p: Tab
+  s: Tab
+  pr: Tab
+
+fn uni() -> Uni:
+  return Uni(tab(dupword_data.digit_ranges()), tab(dupword_data.punct_ranges()), tab(dupword_data.symbol_ranges()), tab(dupword_data.print_ranges()))
+
+fn is_space(r: Int) -> Bool:
+  if r == 9 or r == 10 or r == 11 or r == 12 or r == 13 or r == 32 or r == 0x85 or r == 0xA0: return true
+  return r == 0x1680 or (r >= 0x2000 and r <= 0x200a) or r == 0x2028 or r == 0x2029 or r == 0x202f or r == 0x205f or r == 0x3000
+
+# utf8.DecodeRuneInString at i: [rune, size]
+fn decode(s: Str, i: Int) -> [Int]:
+  let c = int(s[i])
+  if c < 0x80: return [c, 1]
+  var n = 0
+  var lo = 0x80
+  var hi = 0xBF
+  var r = 0
+  if c >= 0xC2 and c <= 0xDF:
+    n = 2
+    r = c & 0x1F
+  elif c >= 0xE0 and c <= 0xEF:
+    n = 3
+    r = c & 0x0F
+    if c == 0xE0: lo = 0xA0
+    if c == 0xED: hi = 0x9F
+  elif c >= 0xF0 and c <= 0xF4:
+    n = 4
+    r = c & 0x07
+    if c == 0xF0: lo = 0x90
+    if c == 0xF4: hi = 0x8F
+  else: return [0xFFFD, 1]
+  if i + n > s.len: return [0xFFFD, 1]
+  for k in 1..n:
+    let b = int(s[i + k])
+    if k == 1:
+      if b < lo or b > hi: return [0xFFFD, 1]
+    elif b < 0x80 or b > 0xBF: return [0xFFFD, 1]
+    r = (r << 6) | (b & 0x3F)
+  return [r, n]
+
+# strings.Fields
+fn fields(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  var start = -1
+  while i < s.len:
+    let d = decode(s, i)
+    if is_space(d[0]):
+      if start >= 0:
+        out.push(s[start..i])
+        start = -1
+    elif start < 0: start = i
+    i += d[1]
+  if start >= 0: out.push(s[start..s.len])
+  return out
+
+type DW:
+  keywords: [Str]
+  ignore: {Str: Bool}
+  u: Uni
+
+fn exclude(w: DW, word: Str) -> Bool:
+  var r = 0xFFFD
+  if word.len > 0: r = decode(word, 0)[0]
+  if r < 256:
+    if r >= 48 and r <= 57: return true
+  elif in_tab(w.u.nd, r): return true
+  if in_tab(w.u.p, r) or in_tab(w.u.s, r): return true
+  return word in w.ignore
+
+fn cut_comma(s: Str) -> Str:
+  if s.endswith(","): return s[0..s.len - 1]
+  return s + ""
+
+fn key_ok(key: Str, word: Str) -> Bool:
+  return (key != "" and word == key) or key == ""
+
+# checkOneKey: [found ("1"/""), the new text, the words found]
+fn check_one(w: DW, raw: Str, key: Str) -> [Str]:
+  if key == "":
+    let fs = fields(raw)
+    var has = false
+    for i in 0..fs.len - 1:
+      if fs[i] == fs[i + 1]: has = true
+    if not has: return ["", "", ""]
+  elif raw.find(key) < 0: return ["", "", ""]
+  var found: [Str] = []
+  var find = false
+  var nl = ""
+  var word_start = 0
+  var space_start = 0
+  var cur = ""
+  var pre = ""
+  var last_space = ""
+  var last = 0
+  var i = 0
+  while i < raw.len:
+    let d = decode(raw, i)
+    let r = d[0]
+    if not is_space(r) and is_space(last):
+      var symbol = raw[space_start..i]
+      if key_ok(key, cur) and cur == pre and cur != "":
+        if not exclude(w, cut_comma(cur)):
+          find = true
+          if not (cur in found): found.push(cur + "")
+          nl += last_space
+          symbol = ""
+      else:
+        nl += last_space
+        nl += cur
+      last_space = symbol
+      pre = cur + ""
+      word_start = i
+    elif is_space(r) and not is_space(last):
+      space_start = i
+      cur = raw[word_start..i]
+    elif i == raw.len - 1 and not is_space(r):
+      let word = raw[word_start..raw.len]
+      if key_ok(key, word) and word == pre:
+        if not exclude(w, cut_comma(word)):
+          find = true
+          if not (word in found): found.push(word + "")
+      else:
+        nl += last_space
+        nl += word
+    last = r
+    i += d[1]
+  if raw.len > 0 and is_space(int(raw[raw.len - 1])):
+    if cur != "":
+      if key_ok(key, cur) and cur == pre and cur != "":
+        if not exclude(w, cut_comma(cur)):
+          find = true
+          if not (cur in found): found.push(cur + "")
+        else:
+          nl += last_space
+          nl += cur
+      else:
+        nl += last_space
+        nl += cur
+    nl += raw[space_start..raw.len]
+  if not find: return ["", "", ""]
+  found.sort()
+  return ["1", nl, ",".join(found)]
+
+fn check(w: DW, raw0: Str) -> [Str]:
+  if w.keywords.len == 0: return check_one(w, raw0, "")
+  var raw = raw0 + ""
+  var update = ""
+  var keyword = ""
+  var find = false
+  for key in w.keywords:
+    let r = check_one(w, raw, key)
+    if r[0] == "1":
+      raw = r[1] + ""
+      find = true
+      update = r[1] + ""
+      if keyword == "": keyword = key + ""
+      else: keyword = keyword + "," + key
+  return ["1" if find else "", update, keyword]
+
+# ---- strconv.Quote
+
+fn hexd(v: Int, n: Int) -> Str:
+  let h = "0123456789abcdef"
+  var out = ""
+  var k = n - 1
+  while k >= 0:
+    let x = (v >> (4 * k)) & 15
+    out += h[x..x + 1]
+    k -= 1
+  return out
+
+fn is_print(w: DW, r: Int) -> Bool:
+  if r < 256:
+    if r >= 0x20 and r <= 0x7E: return true
+    if r >= 0xA1 and r <= 0xFF: return r != 0xAD
+    return false
+  return in_tab(w.u.pr, r)
+
+fn quote(w: DW, s: Str) -> Str:
+  var out = "\""
+  var i = 0
+  while i < s.len:
+    let d = decode(s, i)
+    let r = d[0]
+    if r == 0xFFFD and d[1] == 1:
+      out += "\\x" + hexd(int(s[i]), 2)
+      i += 1
+      continue
+    i += d[1]
+    if r == 34 or r == 92: out += "\\" + chr(r)
+    elif r < 128 and r >= 32 and r != 127: out += chr(r)
+    elif is_print(w, r): out += chr(r)
+    elif r == 7: out += "\\a"
+    elif r == 8: out += "\\b"
+    elif r == 12: out += "\\f"
+    elif r == 10: out += "\\n"
+    elif r == 13: out += "\\r"
+    elif r == 9: out += "\\t"
+    elif r == 11: out += "\\v"
+    elif r < 32 or r == 127: out += "\\x" + hexd(r, 2)
+    elif r < 0x10000: out += "\\u" + hexd(r, 4)
+    else: out += "\\U" + hexd(r, 8)
+  return out + "\""
+
+# ---- the run
+
+# go/scanner's comment text: a line comment's final \r dropped, then every other \r (in a block
+# comment, but one between a * and the closing /)
+fn comment_text(raw: Str) -> Str:
+  var s = raw + ""
+  if s.len >= 2 and s[1] == '/' and s.endswith("\r"): s = s[0..s.len - 1]
+  if s.find("\r") < 0: return s
+  let blk = s.len >= 2 and s[1] == '*'
+  var out: [Byte] = []
+  for j in 0..s.len:
+    let ch = s[j]
+    if ch != '\r' or (blk and out.len > 2 and out[out.len - 1] == '*' and j + 1 < s.len and s[j + 1] == '/'): out.push(ch)
+  return out.take_str()
+
+fn example_output(t: Str) -> Bool:
+  return t.startswith("// Output:") or t.startswith("// output:") or t.startswith("// Unordered output:") or t.startswith("// unordered output:")
+
+fn fix_of(pos: Int, end: Int, text: Str) -> Str:
+  return ",\"SuggestedFixes\":[{{\"Message\":\"Update\",\"TextEdits\":[{{\"Pos\":{pos},\"End\":{end},\"NewText\":\"" + b64encode(text) + "\"}}]}}]"
+
+fn msg(kw: Str) -> Str:
+  return "Duplicate words (" + kw + ") found"
+
+fn dupword(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "dupword"
+  var w = DW([], {}, uni())
+  for k in tail_core.sstrs(c, LN, "keywords"):
+    for x in k.split(","): w.keywords.push(x + "")
+  # (the joined list split again; golangci-lint always passes the ignore flag, so "" is ignored too)
+  var ig = ""
+  var first = true
+  for k in tail_core.sstrs(c, LN, "ignore"):
+    if not first: ig += ","
+    ig += k
+    first = false
+  for x in ig.split(","): w.ignore[x + ""] = true
+  let comments_only = tail_core.sbool(c, LN, "comments-only", false)
+  let skip_raw = tail_core.sbool(c, LN, "skip-raw-strings", false)
+  var files: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    if p.paths[fi].endswith(".go"): files.push(fi)
+  for fi in files:
+    let src = p.srcs[fi]
+    let cm = p.comments[fi]
+    let is_test = p.paths[fi].endswith("_test.go")
+    let gs = groups(p, fi)
+    var gi = 0
+    while gi < gs.len:
+      let a = gs[gi]
+      let b = gs[gi + 1]
+      gi += 2
+      if is_test and example_output(comment_text(src[cm[3 * a]..cm[3 * a + 1]])): continue
+      var pre = ""
+      var has_pre = false
+      for k in a..b + 1:
+        let st = cm[3 * k]
+        let text = comment_text(src[st..cm[3 * k + 1]])
+        let en = st + text.len
+        let r = check(w, text)
+        if r[0] == "1": l.out.push(pkg.Issue(fi, st, LN, msg(r[2]), l.out.len, -1, "", false, fix_of(st, en, r[1])))
+        if has_pre:
+          let fs = fields(pre)
+          if fs.len < 1: continue
+          let plc = fs[fs.len - 1] + "\n"
+          var this = text + ""
+          if r[0] == "1": this = r[1] + ""
+          var before = this + ""
+          var after = ""
+          let ci = this.find("//")
+          if ci >= 0:
+            before = this[0..ci]
+            after = this[ci + 2..this.len]
+          let r2 = check(w, plc + after)
+          if r2[0] == "1":
+            var fix = ""
+            if r2[1].find(plc) >= 0:
+              var up = r2[1] + ""
+              if up.startswith(plc): up = up[plc.len..up.len]
+              fix = fix_of(st, en, before + "//" + up)
+            l.out.push(pkg.Issue(fi, st, LN, msg(r2[2]), l.out.len, -1, "", false, fix))
+        pre = text + ""
+        has_pre = true
+  if comments_only: return
+  let t = g.pk[pi].t
+  for fi in files:
+    for n in lits(t, g.pk[pi].roots[fi]):
+      var raw = t.names[t.s[n]] + ""
+      if skip_raw and raw.len > 0 and raw[0] == '`': continue
+      if raw.len > 0 and raw[0] == '`' and raw.find("\r") >= 0: raw = raw.replace("\r", "")
+      let value = tc.unquote(raw)
+      let is_raw = raw.len > 0 and raw[0] == '`'
+      let r = check(w, value)
+      if r[0] != "1": continue
+      var up = r[1] + ""
+      if value != raw:
+        if is_raw: up = "`" + up + "`"
+        else: up = quote(w, up)
+      l.out.push(pkg.Issue(fi, t.pos[n], LN, msg(r[2]), l.out.len, -1, "", false, fix_of(t.pos[n], t.end[n], up)))
+
+# The file's string literals in ast.Inspect's order
+fn lits(t: ast.Ast, root: Int) -> [Int]:
+  var out: [Int] = []
+  var st = [root]
+  while st.len > 0:
+    let n = st.pop()
+    let k = t.k[n]
+    if k == ast.N_BASICLIT:
+      if t.f[n] == scan.T_STRING: out.push(n)
+      continue
+    if k == ast.N_LIST:
+      var i = t.b[n] - 1
+      while i >= 0:
+        st.push(t.L[t.a[n] + i])
+        i -= 1
+      continue
+    for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+      if x > 0: st.push(x)
+  out.sort(by: fn(x, y) => t.pos[x] < t.pos[y])
+  return out
+
+# go/parser's comment groups: first and last comment index of each
+fn groups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  let n3 = cm.len / 3
+  while i < n3:
+    let gs = i
+    var n = 1
+    if cm[3 * i + 2] > 0 and pkg.line_of(lines, cm[3 * i + 2]) == pkg.line_of(lines, cm[3 * i]): n = 0
+    var endl = pkg.line_of(lines, cm[3 * i + 1])
+    var j = i + 1
+    while j < n3 and cm[3 * j + 2] == cm[3 * gs + 2] and pkg.line_of(lines, cm[3 * j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[3 * j + 1])
+      j += 1
+    out.push(gs)
+    out.push(j - 1)
+    i = j
+  return out

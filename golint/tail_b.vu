@@ -24,11 +24,12 @@ import tail_b2
 import gosmo_data
 import exstruct
 import dupl
+import dupword
 import proc
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -51,6 +52,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "gosmopolitan"): gosmopolitan(g, &l, c)
   if cfg.is_enabled(c, "exhaustruct_v5"): exstruct.exhaustruct(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "dupl"): dupl.dupl(g, &l, p, c)
+  if cfg.is_enabled(c, "dupword"): dupword.dupword(g, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
