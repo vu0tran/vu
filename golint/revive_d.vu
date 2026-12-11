@@ -18,7 +18,7 @@ import load
 
 # The rules this file has (names() lists only the ones ported so far)
 fn names() -> [Str]:
-  return ["argument-limit", "cyclomatic", "function-result-limit", "max-public-structs", "function-length", "max-control-nesting", "nested-structs", "line-length-limit", "file-length-limit", "comments-density", "banned-characters", "file-header", "filename-format", "empty-lines", "comment-spacings", "redundant-build-tag", "package-directory-mismatch", "package-naming", "add-constant"]
+  return ["argument-limit", "cyclomatic", "function-result-limit", "max-public-structs", "function-length", "max-control-nesting", "nested-structs", "line-length-limit", "file-length-limit", "comments-density", "banned-characters", "file-header", "filename-format", "empty-lines", "comment-spacings", "redundant-build-tag", "package-directory-mismatch", "package-naming", "add-constant", "cognitive-complexity"]
 
 fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
   if name == "argument-limit":
@@ -81,6 +81,10 @@ fn configure(d: doc.Doc, name: Str, an: Int) -> Str:
     match pn_opts(d, an):
       ok(v): let _ = v
       err(e): return e
+  elif name == "cognitive-complexity":
+    match cc_max(d, an):
+      ok(v): let _ = v
+      err(e): return e
   elif name == "add-constant":
     match ac_opts(d, an):
       ok(v): let _ = v
@@ -106,7 +110,8 @@ fn apply(var g: tc.Prog, fs: Fs, var x: revive_core.Ctx, p: pkg.Pkg, name: Str, 
   elif name == "file-header": file_header(t, p, &x, root, fh_header(d, an) else "")
   elif name == "filename-format": filename_format(t, p, &x, root, ff_format(d, an) else FF_DEFAULT)
   elif name == "empty-lines": empty_lines(t, p, &x, root)
-  elif name == "add-constant": add_constant(t, &x, root, ac_opts(d, an) else AcOpts([], [], [], [], 2))
+  elif name == "cognitive-complexity": cognitive_complexity(t, &x, root, cc_max(d, an) else 7)
+  elif name == "add-constant": add_constant(t, p.srcs[x.fi], &x, root, ac_opts(d, an) else AcOpts([], [], [], [], 2))
   elif name == "comment-spacings": comment_spacings(p, &x, cs_allow(d, an) else ["//#nosec"])
   elif name == "redundant-build-tag": redundant_build_tag(p, &x, c.go_ver)
   elif name == "package-directory-mismatch": package_directory_mismatch(fs, c.cwd, t, p, &x, root, pdm_opts(d, an) else ["testdata"])
@@ -1189,9 +1194,10 @@ fn atoi(s: Str) -> Int throws:
 type Ac:
   lits: {Str: Int}
   tags: {Int: Bool}
+  src: Str
 
-fn add_constant(t: ast.Ast, var x: revive_core.Ctx, root: Int, o: AcOpts):
-  var w = Ac({}, {})
+fn add_constant(t: ast.Ast, src: Str, var x: revive_core.Ctx, root: Int, o: AcOpts):
+  var w = Ac({}, {}, src)
   ac_visit(t, &x, &w, o, root)
 
 fn ac_visit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
@@ -1241,11 +1247,113 @@ fn ac_lit(t: ast.Ast, var x: revive_core.Ctx, var w: Ac, o: AcOpts, n: Int):
     if kind == scan.T_FLOAT and v in o.floats: return
     add_node(t, &x, "add-constant", "avoid magic numbers like '" + v + "', create a named constant for it", 1.0, n)
   elif kind == scan.T_STRING:
-    if v in o.strs: return
-    let cnt = w.lits.get(v, 0)
+    # (BasicLit.Value is the source: a raw string keeps its carriage returns)
+    let sv = w.src[t.pos[n]..t.end[n]]
+    if sv in o.strs: return
+    let cnt = w.lits.get(sv, 0)
     if cnt < 0: return
-    w.lits[v] = cnt + 1
-    if v == "\"\"" or v == "``": return
+    w.lits[sv] = cnt + 1
+    if sv == "\"\"" or sv.replace("\r", "") == "``": return
     if cnt + 1 > o.limit:
-      add_node(t, &x, "add-constant", "string literal " + v + " appears, at least, {cnt + 1} times, create a named constant for it", 1.0, n)
-      w.lits[v] = -1
+      add_node(t, &x, "add-constant", "string literal " + sv + " appears, at least, {cnt + 1} times, create a named constant for it", 1.0, n)
+      w.lits[sv] = -1
+
+# ---- cognitive-complexity
+
+fn cc_max(d: doc.Doc, an: Int) -> Int throws:
+  let it = revive_core.aitems(d, an)
+  if it.len == 0: return 7
+  if revive_core.atype(d, it[0]) != "int": fail "invalid argument type for cognitive-complexity, expected int64, got " + gotype(d, it[0])
+  return revive_core.aint(d, it[0])
+
+type Cc:
+  c: Int
+  nest: Int
+  name: Int
+  ops: [Int]
+  sub: Bool
+
+fn cognitive_complexity(t: ast.Ast, var x: revive_core.Ctx, root: Int, mx: Int):
+  var r = resolve.new_res(0)
+  var resolved = false
+  for dcl in ast.items(t, t.c[root]):
+    if t.k[dcl] != ast.N_FUNCDECL or t.d[dcl] <= 0: continue
+    if not resolved:
+      r = resolve.new_res(t.k.len)
+      resolve.resolve_file(t, &r, root)
+      resolved = true
+    var v = Cc(0, 0, t.b[dcl], [], false)
+    cc_visit(t, r.obj, &v, t.d[dcl])
+    if v.c > mx: add_node(t, &x, "cognitive-complexity", "function " + func_name(t, dcl) + " has cognitive complexity {v.c} (> max enabled {mx})", 1.0, dcl)
+
+fn cc_walk(t: ast.Ast, obj: [Int], var v: Cc, inc: Int, targets: [Int]):
+  v.c += inc + v.nest
+  let nest = v.nest
+  v.nest += 1
+  for n in targets: cc_visit(t, obj, &v, n)
+  v.nest = nest
+
+fn cc_visit(t: ast.Ast, obj: [Int], var v: Cc, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  if k == ast.N_IF:
+    v.c += 1 + v.nest
+    v.nest += 1
+    var e = n
+    while true:
+      cc_visit(t, obj, &v, t.b[e])
+      cc_visit(t, obj, &v, t.c[e])
+      let el = t.d[e]
+      if el <= 0: break
+      if t.k[el] == ast.N_IF:
+        v.c += 1
+        e = el
+        continue
+      cc_visit(t, obj, &v, el)
+      break
+    v.nest -= 1
+    return
+  if k == ast.N_FOR:
+    cc_walk(t, obj, &v, 1, [t.b[n], t.d[n]])
+    return
+  if k == ast.N_RANGE:
+    cc_walk(t, obj, &v, 1, [t.d[n]])
+    return
+  if k == ast.N_SELECT:
+    cc_walk(t, obj, &v, 1, [t.a[n]])
+    return
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+    cc_walk(t, obj, &v, 1, [t.c[n]])
+    return
+  if k == ast.N_FUNCLIT:
+    cc_walk(t, obj, &v, 0, [t.b[n]])
+    return
+  if k == ast.N_BINARY:
+    v.ops = []
+    v.sub = false
+    cc_bin(t, &v, n)
+    return
+  if k == ast.N_BRANCH and t.a[n] > 0: v.c += 1
+  if k == ast.N_CALL and nk(t, t.a[n]) == ast.N_IDENT:
+    let f = t.a[n]
+    let fo = obj[f] if f < obj.len else -1
+    let no = obj[v.name] if v.name < obj.len else -1
+    if fo == no and t.s[f] == t.s[v.name]:
+      v.c += 1
+      return
+  for i in 0..resolve.nkids(t, n): cc_visit(t, obj, &v, resolve.kid(t, n, i))
+
+# binExprComplexity: a run of the same boolean operator counts once, a parenthesis starts a new run
+fn cc_bin(t: ast.Ast, var v: Cc, n: Int):
+  if n <= 0: return
+  let k = t.k[n]
+  let bop = k == ast.N_BINARY and (t.f[n] == scan.T_LAND or t.f[n] == scan.T_LOR)
+  if bop:
+    if v.ops.len == 0 or v.sub or t.f[n] != v.ops[v.ops.len - 1]:
+      v.c += 1
+      v.sub = false
+    v.ops.push(t.f[n])
+  elif k == ast.N_PAREN: v.sub = true
+  for i in 0..resolve.nkids(t, n): cc_bin(t, &v, resolve.kid(t, n, i))
+  if bop: v.ops.pop()
+  elif k == ast.N_PAREN: v.sub = false
