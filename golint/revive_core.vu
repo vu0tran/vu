@@ -1,3 +1,5 @@
+import doc
+
 # What revive's rules (revive_*.vu) and its driver (revive.vu) share: a failure, a file's context.
 
 type Fail:
@@ -7,12 +9,14 @@ type Fail:
   pos: Int          # byte offsets in the file: start and end of the failure's node
   endp: Int
   zoff: Bool = false  # a position revive makes from a line and column (no offset)
+  col0: Bool = false  # a position with a line only (column 0)
 
 type Ctx:
   pi: Int
   fi: Int
   args: {Str: Int}  # rule -> its `arguments` node in the config (-1 none)
   out: [Fail]
+  src: Str = ""     # the file's source (Render of a function literal prints its body from it)
 
 fn add(var x: Ctx, rule: Str, msg: Str, conf: Float, pos: Int, endp: Int):
   x.out.push(Fail(rule + "", msg + "", conf, pos, endp))
@@ -20,3 +24,139 @@ fn add(var x: Ctx, rule: Str, msg: Str, conf: Float, pos: Int, endp: Int):
 # a failure positioned by line and column only (revive's token.Position without an Offset)
 fn add_lc(var x: Ctx, rule: Str, msg: Str, conf: Float, pos: Int, endp: Int):
   x.out.push(Fail(rule + "", msg + "", conf, pos, endp, true))
+
+# ---- rule arguments
+#
+# golangci-lint hands revive a rule's `arguments` as Go values: the config file's YAML (go-yaml v3)
+# decoded into []any, written as TOML and read back. So a scalar is an int64, a float64, a bool or a
+# string by how YAML resolves it (quoted: a string), a list is []any and a map map[string]any.
+
+# The Go type revive sees for argument node n: "int", "float", "bool", "string", "null", "list", "map"
+fn atype(d: doc.Doc, n: Int) -> Str:
+  if n < 0: return "null"
+  let k = d.kind[n]
+  if k == doc.K_SEQ: return "list"
+  if k == doc.K_MAP: return "map"
+  if k == doc.K_NULL: return "null"
+  if d.quoted[n]: return "string"
+  let s = d.text[n]
+  if s == "true" or s == "True" or s == "TRUE" or s == "false" or s == "False" or s == "FALSE": return "bool"
+  if s == "" or s == "~" or s == "null" or s == "Null" or s == "NULL": return "null"
+  if yaml_int(s): return "int"
+  if yaml_float(s): return "float"
+  return "string"
+
+fn yaml_int(s0: Str) -> Bool:
+  let s = s0.replace("_", "")
+  var i = 0
+  if s.len > 0 and (s[0] == '-' or s[0] == '+'): i = 1
+  if i >= s.len: return false
+  var base = 10
+  if s.len - i > 2 and s[i] == '0' and (s[i + 1] == 'x' or s[i + 1] == 'X'):
+    base = 16
+    i += 2
+  elif s.len - i > 2 and s[i] == '0' and (s[i + 1] == 'o' or s[i + 1] == 'O'):
+    base = 8
+    i += 2
+  elif s.len - i > 2 and s[i] == '0' and (s[i + 1] == 'b' or s[i + 1] == 'B'):
+    base = 2
+    i += 2
+  elif s.len - i > 1 and s[i] == '0': base = 8
+  for j in i..s.len:
+    let c = s[j]
+    var v = 99
+    if c >= '0' and c <= '9': v = int(c) - 48
+    elif c >= 'a' and c <= 'f': v = int(c) - 87
+    elif c >= 'A' and c <= 'F': v = int(c) - 55
+    if v >= base: return false
+  return true
+
+# yaml.v3's float pattern ^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$ and .inf/.nan
+fn yaml_float(s: Str) -> Bool:
+  let l = doc.lower(s)
+  if l == ".inf" or l == "-.inf" or l == "+.inf" or l == ".nan": return true
+  var i = 0
+  if s.len > 0 and (s[0] == '-' or s[0] == '+'): i = 1
+  var digits = 0
+  while i < s.len and s[i] >= '0' and s[i] <= '9':
+    i += 1
+    digits += 1
+  if i < s.len and s[i] == '.':
+    i += 1
+    var fd = 0
+    while i < s.len and s[i] >= '0' and s[i] <= '9':
+      i += 1
+      fd += 1
+    if digits == 0 and fd == 0: return false
+  elif digits == 0: return false
+  if i < s.len and (s[i] == 'e' or s[i] == 'E'):
+    i += 1
+    if i < s.len and (s[i] == '-' or s[i] == '+'): i += 1
+    var ed = 0
+    while i < s.len and s[i] >= '0' and s[i] <= '9':
+      i += 1
+      ed += 1
+    if ed == 0: return false
+  return i == s.len
+
+# An int argument's value (as yaml.v3 parses it: underscores dropped, base prefixes)
+fn aint(d: doc.Doc, n: Int) -> Int:
+  var s = d.text[n].replace("_", "")
+  var neg = false
+  if s.startswith("-"):
+    neg = true
+    s = s[1..s.len]
+  elif s.startswith("+"): s = s[1..s.len]
+  var base = 10
+  if s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X'):
+    base = 16
+    s = s[2..s.len]
+  elif s.len > 2 and s[0] == '0' and (s[1] == 'o' or s[1] == 'O'):
+    base = 8
+    s = s[2..s.len]
+  elif s.len > 2 and s[0] == '0' and (s[1] == 'b' or s[1] == 'B'):
+    base = 2
+    s = s[2..s.len]
+  elif s.len > 1 and s[0] == '0': base = 8
+  var v = 0
+  for c in bytes(s):
+    var dv = 0
+    if c >= '0' and c <= '9': dv = int(c) - 48
+    elif c >= 'a' and c <= 'f': dv = int(c) - 87
+    elif c >= 'A' and c <= 'F': dv = int(c) - 55
+    v = v * base + dv
+  if neg: return -v
+  return v
+
+# The items of the arguments list (an empty list for none)
+fn aitems(d: doc.Doc, an: Int) -> [Int]:
+  # (a single value, not in a list, is decoded as a list of it)
+  if an >= 0 and atype(d, an) != "null" and d.kind[an] != doc.K_SEQ: return [an]
+  if an < 0 or d.kind[an] != doc.K_SEQ: return []
+  var out: [Int] = []
+  for k in d.kids[an]: out.push(k)
+  return out
+
+# config.NormalizeOption: lower case, without "-"
+fn norm_key(s: Str) -> Str:
+  return doc.lower(s.replace("-", ""))
+
+# Go's %v of an argument as revive's messages print it (fmt of int64, float64, bool, string)
+fn agov(d: doc.Doc, n: Int) -> Str:
+  let t = atype(d, n)
+  if t == "null": return "<nil>"
+  if t == "int": return "{aint(d, n)}"
+  if t == "list":
+    var ps: [Str] = []
+    for k in d.kids[n]: ps.push(agov(d, k))
+    return "[" + " ".join(ps) + "]"
+  if t == "map":
+    var ps: [Str] = []
+    for i in 0..d.keys[n].len: ps.push(d.keys[n][i] + ":" + agov(d, d.kids[n][i]))
+    return "map[" + " ".join(sorted(ps)) + "]"
+  return d.text[n] + ""
+
+# a failure positioned by line only (column 0, no offset): pos is any offset on the start line, endp
+# one on the end line (-1: none, golangci-lint's LineRange To 0)
+fn add_line(var x: Ctx, rule: Str, msg: Str, conf: Float, pos: Int, endp: Int):
+  x.out.push(Fail(rule + "", msg + "", conf, pos, endp, true, true))
