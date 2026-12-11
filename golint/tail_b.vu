@@ -16,7 +16,7 @@ import tail_core
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -24,6 +24,11 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "mnd"): mnd(g, &l, p, c, nodes)
   if cfg.is_enabled(c, "importas"): importas(g, &l, p, c)
   if cfg.is_enabled(c, "makezero"): makezero(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "forcetypeassert"): forcetypeassert(&g, fs, &l)
+  if cfg.is_enabled(c, "goprintffuncname"): goprintffuncname(g, &l, nodes)
+  if cfg.is_enabled(c, "gocheckcompilerdirectives"): gocheckcompilerdirectives(&l, p)
+  if cfg.is_enabled(c, "gochecknoglobals"): gochecknoglobals(&g, fs, &l, p)
+  if cfg.is_enabled(c, "godox"): godox(&l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -555,3 +560,257 @@ fn vet_kids(t: ast.Ast, n: Int, var st: [Int]):
         st.push(t.L[t.a[x] + i])
         i -= 1
     else: st.push(x)
+
+# ---- forcetypeassert (gostaticanalysis/forcetypeassert v0.2.0)
+
+fn is_any_type(var g: tc.Prog, fs: Fs, pi: Int, te: Int) -> Bool:
+  let fi = g.pk[pi].t.file[te]
+  let ty = tc.expr(&g, fs, pi, fi, te, -1)
+  if ty <= 0: return false
+  if ty == g.any_t: return true
+  return g.tk[ty] == tc.TY_IFACE and g.tb[ty] == 0 and tc.tlist(g, ty).len == 0
+
+# The first type assertion in exprs (function literals not entered)
+fn find_assert(t: ast.Ast, exprs: [Int]) -> Int:
+  for e in exprs:
+    var st = [e]
+    while st.len > 0:
+      let n = st.pop()
+      let k = t.k[n]
+      if k == ast.N_FUNCLIT: continue
+      if k == ast.N_TYPEASSERT: return n
+      vet_kids(t, n, &st)
+  return -1
+
+fn forcetypeassert(var g: tc.Prog, fs: Fs, var l: L):
+  let pi = l.pi
+  var roots: [Int] = []
+  for r in g.pk[pi].roots: roots.push(r)
+  for root in roots:
+    var st = [root]
+    while st.len > 0:
+      let n = st.pop()
+      let k = g.pk[pi].t.k[n]
+      var descend = true
+      if k == ast.N_ASSIGN or k == ast.N_VALUESPEC:
+        var lhs_n = 0
+        var rhs: [Int] = []
+        if k == ast.N_ASSIGN:
+          lhs_n = ast.count(g.pk[pi].t, g.pk[pi].t.a[n])
+          rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+        else:
+          lhs_n = ast.count(g.pk[pi].t, g.pk[pi].t.a[n])
+          rhs = ast.items(g.pk[pi].t, g.pk[pi].t.c[n])
+        let tae = find_assert(g.pk[pi].t, rhs)
+        if tae > 0:
+          if rhs.len == 1 and g.pk[pi].t.k[rhs[0]] == ast.N_CALL:
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "right hand must be only type assertion")
+            descend = false
+          elif rhs.len > 1:
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "right hand must be only type assertion")
+            descend = false
+          elif lhs_n != 2 and g.pk[pi].t.b[tae] > 0 and not is_any_type(&g, fs, pi, g.pk[pi].t.b[tae]):
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "type assertion must be checked")
+            descend = false
+          elif lhs_n == 2: descend = false
+      elif k == ast.N_TYPEASSERT:
+        descend = false
+        if g.pk[pi].t.b[n] > 0 and not is_any_type(&g, fs, pi, g.pk[pi].t.b[n]):
+          tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "forcetypeassert", "type assertion must be checked")
+      if descend: vet_kids(g.pk[pi].t, n, &st)
+
+# ---- goprintffuncname (golangci/go-printf-func-name v0.1.1)
+
+fn goprintffuncname(g: tc.Prog, var l: L, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  for n in nodes:
+    if t.k[n] != ast.N_FUNCDECL: continue
+    let ft = t.c[n]
+    if ast.count(t, t.c[ft]) != 0: continue
+    let ps = ast.items(t, t.b[ft])
+    if ps.len < 2: continue
+    let fp = ps[ps.len - 2]
+    let fty = t.b[fp]
+    if t.k[fty] != ast.N_IDENT or tail_core.nm(t, fty) != "string": continue
+    let nms = t.a[fp]
+    if ast.count(t, nms) == 0 or tail_core.nm(t, ast.item(t, nms, ast.count(t, nms) - 1)) != "format": continue
+    let aty = t.b[ps[ps.len - 1]]
+    if t.k[aty] != ast.N_ELLIPSIS: continue
+    let el = t.a[aty]
+    var any = false
+    if t.k[el] == ast.N_IFACETYPE: any = ast.count(t, t.a[el]) == 0
+    elif t.k[el] == ast.N_IDENT: any = tail_core.nm(t, el) == "any"
+    if not any: continue
+    let name = tail_core.nm(t, t.b[n])
+    if name.endswith("f"): continue
+    tail_core.report(g, &l, n, t.pos[n], "goprintffuncname", "printf-like formatting function '" + name + "' should be named '" + name + "f'")
+
+# ---- gocheckcompilerdirectives (4d63.com/gocheckcompilerdirectives v1.4.0)
+
+fn gocheckcompilerdirectives(var l: L, p: pkg.Pkg):
+  let known = ["build", "cgo_dynamic_linker", "cgo_export_dynamic", "cgo_export_static", "cgo_import_dynamic", "cgo_import_static", "cgo_ldflag", "cgo_unsafe_args", "debug", "embed", "fix", "generate", "linkname", "nocheckptr", "noescape", "noinline", "nointerface", "norace", "nosplit", "notinheap", "nowritebarrier", "nowritebarrierrec", "systemstack", "uintptrescapes", "uintptrkeepalive", "wasmimport", "wasmexport", "yeswritebarrierrec"]
+  for fi in 0..p.paths.len:
+    let cm = p.comments[fi]
+    var i = 0
+    while i < cm.len:
+      let text = p.srcs[fi][cm[i]..cm[i + 1]]
+      let pos = cm[i]
+      i += 3
+      if not text.startswith("//"): continue
+      var start = 2
+      var spaces = 0
+      while start + spaces < text.len and text[start + spaces] == ' ': spaces += 1
+      start += spaces
+      if not text[start..text.len].startswith("go:"): continue
+      start += 3
+      let end = text[start..text.len].find(" ")
+      if end <= 0: continue
+      let directive = text[start..start + end]
+      let prefix = text[0..start + end]
+      if spaces > 0: tail_core.report_fix(&l, fi, pos, "gocheckcompilerdirectives", "compiler directive contains space: " + prefix, "")
+      if not (directive in known): tail_core.report_fix(&l, fi, pos, "gocheckcompilerdirectives", "compiler directive unrecognized: " + prefix, "")
+
+# ---- gochecknoglobals (4d63.com/gochecknoglobals v0.2.2)
+
+# Whether a node at n_pos has a //go:embed comment group associated with it by ast.NewCommentMap:
+# the groups after pe (where what comes before ends) and before n_pos, except those that belong to
+# what comes before (starting on its last line, or on the next one with a blank line after them)
+fn embed_above(p: pkg.Pkg, fi: Int, groups: [Int], pe: Int, n_pos: Int) -> Bool:
+  let cm = p.comments[fi]
+  let nl = tail_core.line(p, fi, n_pos)
+  var gi = 0
+  while gi < groups.len:
+    let k0 = groups[gi]
+    let cnt = groups[gi + 1]
+    gi += 2
+    let gs = cm[3 * k0]
+    let gend = cm[3 * (k0 + cnt - 1) + 1]
+    if gend > n_pos: break
+    if gs < pe: continue
+    let prev = cm[3 * k0 + 2]
+    let gl = tail_core.line(p, fi, gs)
+    let gel = tail_core.line(p, fi, gend)
+    if prev > 0:
+      let pl = tail_core.line(p, fi, prev)
+      if pl == gl or (pl + 1 == gl and gel + 1 < nl): continue
+    for k in k0..k0 + cnt:
+      if p.srcs[fi][cm[3 * k]..cm[3 * k + 1]].startswith("//go:embed "): return true
+  return false
+
+fn gochecknoglobals(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg):
+  let pi = l.pi
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let groups = cgroups(p, fi)
+    var pe = 0
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].roots[fi]]):
+      let dpe = pe
+      pe = g.pk[pi].t.end[d]
+      if g.pk[pi].t.k[d] != ast.N_GENDECL or g.pk[pi].t.f[d] != scan.K_VAR: continue
+      if embed_above(p, fi, groups, dpe, g.pk[pi].t.pos[d]): continue
+      for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+        var only = false
+        for v in ast.items(g.pk[pi].t, g.pk[pi].t.c[sp]):
+          if gng_allowed(&g, fs, pi, p, fi, groups, d, v):
+            only = true
+            continue
+          only = false
+          break
+        if only: continue
+        for nn in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+          if gng_allowed(&g, fs, pi, p, fi, groups, d, nn): continue
+          tail_core.report(g, &l, nn, g.pk[pi].t.pos[nn], "gochecknoglobals", tail_core.nm(g.pk[pi].t, nn) + " is a global variable")
+
+fn gng_allowed(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, fi: Int, groups: [Int], d: Int, v: Int) -> Bool:
+  let k = g.pk[pi].t.k[v]
+  if k == ast.N_IDENT:
+    let name = tail_core.nm(g.pk[pi].t, v)
+    if name == "_" or name == "version": return true
+    var prefix = "err"
+    if tail_core.nm(g.pk[pi].t, v).len > 0 and is_upper_start(name): prefix = "Err"
+    if name.startswith(prefix):
+      let o = g.pk[pi].use[v]
+      if o >= 0:
+        let ty = tc.obj_type(&g, fs, o)
+        if ty > 0 and tc.implements_error(&g, fs, ty): return true
+    # (identHasEmbedComment: the identifier's ValueSpec, when the parser resolved it, has the comment;
+    # a declared name's spec is the one its declaration is in)
+    var spe = g.pk[pi].t.pos[d]
+    for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[d]):
+      var mine = false
+      for nn in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+        if nn == v: mine = true
+      if mine:
+        if g.pk[pi].t.pos[sp] != g.pk[pi].t.pos[d] and embed_above(p, fi, groups, spe, g.pk[pi].t.pos[sp]): return true
+        break
+      spe = g.pk[pi].t.end[sp]
+    return false
+  if k == ast.N_CALL:
+    let f = g.pk[pi].t.a[v]
+    if g.pk[pi].t.k[f] == ast.N_SELECTOR: return gng_sel(g.pk[pi].t, f)
+  if k == ast.N_COMPOSITE:
+    let f = g.pk[pi].t.a[v]
+    if f > 0 and g.pk[pi].t.k[f] == ast.N_SELECTOR: return gng_sel(g.pk[pi].t, f)
+  return false
+
+fn gng_sel(t: ast.Ast, f: Int) -> Bool:
+  let x = t.a[f]
+  if t.k[x] != ast.N_IDENT: return false
+  return tail_core.nm(t, x) == "regexp" and tail_core.nm(t, t.b[f]) == "MustCompile"
+
+fn is_upper_start(s: Str) -> Bool:
+  let cs = s.codes()
+  if cs.len == 0: return false
+  return chr(cs[0]).is_upper()
+
+# ---- godox (matoous/godox v1.1.0)
+
+fn godox(var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  var kws = tail_core.sstrs(c, "godox", "keywords")
+  if kws.len == 0: kws = ["TODO", "BUG", "FIXME"]
+  let joined = "/".join(kws)
+  for fi in 0..p.paths.len:
+    let cm = p.comments[fi]
+    var i = 0
+    while i < cm.len:
+      let text = p.srcs[fi][cm[i]..cm[i + 1]]
+      let pos = cm[i]
+      i += 3
+      var body = text + ""
+      if text[1] == '/':
+        body = text[2..text.len]
+        if body.startswith(" "): body = body[1..body.len]
+      elif text[1] == '*': body = text[2..text.len - 2]
+      # (the column right after the comment's first character, on its first line)
+      let at = pos + 1
+      for ln0 in body.split("\n"):
+        var ln = ln0 + ""
+        if ln.endswith("\r"): ln = ln[0..ln.len - 1]
+        let sc = ln.strip()
+        if sc.len < 4: continue
+        for kw in kws:
+          if sc.len < kw.len: continue
+          if not tail_core_eqfold(kw, sc[0..kw.len]): continue
+          if alnum_adjacent(sc[kw.len..sc.len]): continue
+          var shown = sc + ""
+          if sc.len > 40:
+            let cs = sc.codes()
+            if cs.len > 40:
+              var tr = ""
+              for q in 0..40: tr += chr(cs[q])
+              shown = tr + "..."
+            else: shown = sc + "..."
+          tail_core.report_fix(&l, fi, at, "godox", "Line contains " + joined + ": " + go_quote(shown), "")
+          break
+
+fn tail_core_eqfold(a: Str, b: Str) -> Bool:
+  return a.lower() == b.lower()
+
+fn alnum_adjacent(rest: Str) -> Bool:
+  if rest.len == 0: return false
+  let c = rest[0]
+  if c == ':' or c == ' ' or c == '(': return false
+  let cs = rest.codes()
+  if cs.len == 0: return false
+  let ch = chr(cs[0])
+  return ch.is_alpha() or ch.is_digit() or (cs[0] >= 0x80 and ch.is_alnum())
