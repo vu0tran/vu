@@ -16753,3 +16753,37 @@ compiler 4.61 -> 6.04 G and 357 -> 505 MB (the copies of `g`).
 this Mac with the compiler from before this round too (3 runs each), so the sampling is the cause,
 not this change. The rest are the Linux-only checks gate 54 also failed (no `/proc`, no static
 linking, servers on Linux sockets).
+
+## Round 26C: two serial steps of a build taken off the main thread (branch vu-r26c)
+
+After 26B, vlint's build front end: about 80% in `build`, of which pbuild about 58% and the prepare passes most of
+the rest. Main-thread samples (`sample -wait` from launch, 3 runs) pointed at two serial steps that
+needed no change to what's generated:
+
+- **memo_why** scanned every C function's body one after another (vlint: 22 ms) for what it calls and
+  whether it has effects. Each body's scan is its own: a `par for` now (`memo_one`).
+- **Freeing the tree and the tables** as `compile_source` returned (vlint: 26 ms) is gone: they go to
+  `main`, which ends a build with `exit`. `vu run` frees them before the program starts, so a long
+  run doesn't hold the compiler's memory.
+
+**Measured** (vlint, `--time` front end back to back, 5 runs each): 740 -> 690 ms. Whole process,
+median of 5 alternated, with the load average 6-9 from other sessions: vlint 0.824 -> 0.792 s, golint
+0.345 -> 0.333 s, the compiler 0.366 -> 0.363 s, vtsc 0.757 -> 0.772 s (noise at this load).
+Instructions retired are unchanged (vlint 16.45 -> 16.49 G, vtsc 16.28 -> 16.23 G): the work was
+taken off the main thread, not removed.
+
+**Tried, not kept:** merging the parts' type caches (`tcache`, about 400k entries on vlint) by taking
+the last part's whole and adding only missing keys. The lookups cost what the inserts did: no
+change in time.
+
+**Looked at, left:**
+- Copying `g` is about 20% of each part's work, and `Ctx.lines` (every source line its own string) is
+  a third of that: about 9 ms of wall time on vlint.
+- A rebuild with every part cached still spends about 290 ms after the front end:
+  - the link: about 80 ms;
+  - arranging parts for inlining: 45 ms;
+  - splitting the C: 29 ms.
+
+**Tests:** the C and errors of 162 programs (the memo tests, the examples, vlint, vtsc, golint, the
+compiler, every 15th targeted test), the previous compiler against this one: all the same.
+run_memo.sh: 21 passed; run_quick.sh memo: 38 passed; run_pbuild.py: 2,017 passed.
