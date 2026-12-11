@@ -59,7 +59,6 @@ type St:
   cinfo: {Int: CI} = {}
   out: [GI] = []
   rc: RConf = RConf()
-  rxs: {Str: rx.Rx} = {}
   # each file's first offset in one numbering of the package's files (token.Pos order)
   fbase: [Int] = []
   # rule states: per file (PassedValues), per package (the rule objects)
@@ -571,6 +570,6 @@ fn obj_file(g: tc.Prog, pi: Int, o: Int) -> Int:
   if o < 0 or g.opkg[o] != pi: return -1
   return g.ofile[o]
 
-fn rx_match(var st: St, pat: Str, s: Str) -> Bool:
-  if not (pat in st.rxs): st.rxs[pat] = rx.compile(pat)
-  return rx.matches(st.rxs[pat], s)
+fn rx_match(var g: tc.Prog, pat: Str, s: Str) -> Bool:
+  if not (pat in g.gs_rx): g.gs_rx[pat] = rx.compile(pat)
+  return rx.matches(g.gs_rx[pat], s)

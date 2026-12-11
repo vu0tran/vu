@@ -5,6 +5,7 @@
 
 import scan
 import ast
+import rx
 import parse
 import load
 from scan import T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_DEFINE, T_ASSIGN, T_AND, T_ARROW, T_NOT, T_SUB, T_ADD, T_XOR, T_TILDE, T_MUL, T_LAND, T_LOR
@@ -212,6 +213,7 @@ type Prog:
   zx_words: [{Str: Int}] = []
   zx_graphs: [{Str: [Str]}] = []
   zx_ent: {Str: Float} = {}
+  gs_rx: {Str: rx.Rx} = {}   # (gosec's regular expressions, compiled once per worker: gs_core.rx_match)
 
 fn empty_srcs() -> {Str: Str}:
   return {}

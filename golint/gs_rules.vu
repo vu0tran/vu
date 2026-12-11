@@ -116,45 +116,52 @@ fn high_entropy(var g: tc.Prog, var st: St, s0: Str) -> Bool:
 
 fn secret_patterns() -> [[Str]]:
   return [
-    ["RSA private key", "-----BEGIN RSA PRIVATE KEY-----"],
-    ["SSH (DSA) private key", "-----BEGIN DSA PRIVATE KEY-----"],
-    ["SSH (EC) private key", "-----BEGIN EC PRIVATE KEY-----"],
-    ["PGP private key block", "-----BEGIN PGP PRIVATE KEY BLOCK-----"],
-    ["Slack Token", "xox[pborsa]-[0-9]{{12}}-[0-9]{{12}}-[0-9]{{12}}-[a-z0-9]{{32}}"],
-    ["AWS API Key", "AKIA[0-9A-Z]{{16}}"],
-    ["AWS Temporary Access Key", "ASIA[0-9A-Z]{{16}}"],
-    ["Amazon MWS Auth Token", "amzn\\.mws\\.[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}"],
-    ["AWS AppSync GraphQL Key", "da2-[a-z0-9]{{26}}"],
-    ["GitHub personal access token", "ghp_[a-zA-Z0-9]{{36}}"],
-    ["GitHub fine-grained access token", "github_pat_[a-zA-Z0-9]{{22}}_[a-zA-Z0-9]{{59}}"],
-    ["GitHub action temporary token", "ghs_[a-zA-Z0-9]{{36}}"],
-    ["Google API Key", "AIza[0-9A-Za-z\\-_]{{35}}"],
-    ["Google Cloud Platform OAuth", "[0-9]+-[0-9A-Za-z_]{{32}}\\.apps\\.googleusercontent\\.com"],
-    ["Google (GCP) Service-account", "\"type\": \"service_account\""],
-    ["Google OAuth Access Token", "ya29\\.[0-9A-Za-z\\-_]+"],
-    ["Generic API Key", "[aA][pP][iI]_?[kK][eE][yY].*[''|\"][0-9a-zA-Z]{{32,45}}[''|\"]"],
-    ["Generic Secret", "[sS][eE][cC][rR][eE][tT].*[''|\"][0-9a-zA-Z]{{32,45}}[''|\"]"],
-    ["Heroku API Key", "[hH][eE][rR][oO][kK][uU].*[0-9A-F]{{8}}-[0-9A-F]{{4}}-[0-9A-F]{{4}}-[0-9A-F]{{4}}-[0-9A-F]{{12}}"],
-    ["MailChimp API Key", "[0-9a-f]{{32}}-us[0-9]{{1,2}}"],
-    ["Mailgun API Key", "key-[0-9a-zA-Z]{{32}}"],
-    ["Password in URL", "[a-zA-Z]{{3,10}}://[a-zA-Z0-9\\.\\-\\_\\+]{{1,64}}:[a-zA-Z0-9\\.\\-\\_\\!\\$\\%\\&\\*\\+\\=\\^\\(\\)]{{1,128}}@[a-zA-Z0-9\\.\\-\\_]+(:[0-9]+)?(/[^\"'\\s]*)?([\"'\\s]|$)"],
-    ["Slack Webhook", "https://hooks\\.slack\\.com/services/T[a-zA-Z0-9_]{{8}}/B[a-zA-Z0-9_]{{8}}/[a-zA-Z0-9_]{{24}}"],
-    ["Stripe API Key", "sk_live_[0-9a-zA-Z]{{24}}"],
-    ["Stripe Restricted API Key", "rk_live_[0-9a-zA-Z]{{24}}"],
-    ["Square Access Token", "sq0atp-[0-9A-Za-z\\-_]{{22}}"],
-    ["Square OAuth Secret", "sq0csp-[0-9A-Za-z\\-_]{{43}}"],
-    ["Telegram Bot API Key", "[0-9]+:AA[0-9A-Za-z\\-_]{{33}}"],
-    ["Twilio API Key", "SK[0-9a-fA-F]{{32}}"],
-    ["Twitter Access Token", "[tT][wW][iI][tT][tT][eE][rR].*[1-9][0-9]+-[0-9a-zA-Z]{{40}}"],
-    ["Twitter OAuth", "[tT][wW][iI][tT][tT][eE][rR].*[''|\"][0-9a-zA-Z]{{35,44}}[''|\"]"]]
+    ["RSA private key", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN RSA"],
+    ["SSH (DSA) private key", "-----BEGIN DSA PRIVATE KEY-----", "-----BEGIN DSA"],
+    ["SSH (EC) private key", "-----BEGIN EC PRIVATE KEY-----", "-----BEGIN EC"],
+    ["PGP private key block", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----BEGIN PGP"],
+    ["Slack Token", "xox[pborsa]-[0-9]{{12}}-[0-9]{{12}}-[0-9]{{12}}-[a-z0-9]{{32}}", "xox"],
+    ["AWS API Key", "AKIA[0-9A-Z]{{16}}", "AKIA"],
+    ["AWS Temporary Access Key", "ASIA[0-9A-Z]{{16}}", "ASIA"],
+    ["Amazon MWS Auth Token", "amzn\\.mws\\.[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}", "amzn.mws."],
+    ["AWS AppSync GraphQL Key", "da2-[a-z0-9]{{26}}", "da2-"],
+    ["GitHub personal access token", "ghp_[a-zA-Z0-9]{{36}}", "ghp_"],
+    ["GitHub fine-grained access token", "github_pat_[a-zA-Z0-9]{{22}}_[a-zA-Z0-9]{{59}}", "github_pat_"],
+    ["GitHub action temporary token", "ghs_[a-zA-Z0-9]{{36}}", "ghs_"],
+    ["Google API Key", "AIza[0-9A-Za-z\\-_]{{35}}", "AIza"],
+    ["Google Cloud Platform OAuth", "[0-9]+-[0-9A-Za-z_]{{32}}\\.apps\\.googleusercontent\\.com", ".apps.googleusercontent.com"],
+    ["Google (GCP) Service-account", "\"type\": \"service_account\"", "service_account"],
+    ["Google OAuth Access Token", "ya29\\.[0-9A-Za-z\\-_]+", "ya29."],
+    ["Generic API Key", "[aA][pP][iI]_?[kK][eE][yY].*[''|\"][0-9a-zA-Z]{{32,45}}[''|\"]", "~api"],
+    ["Generic Secret", "[sS][eE][cC][rR][eE][tT].*[''|\"][0-9a-zA-Z]{{32,45}}[''|\"]", "~secret"],
+    ["Heroku API Key", "[hH][eE][rR][oO][kK][uU].*[0-9A-F]{{8}}-[0-9A-F]{{4}}-[0-9A-F]{{4}}-[0-9A-F]{{4}}-[0-9A-F]{{12}}", "~heroku"],
+    ["MailChimp API Key", "[0-9a-f]{{32}}-us[0-9]{{1,2}}", "-us"],
+    ["Mailgun API Key", "key-[0-9a-zA-Z]{{32}}", "key-"],
+    ["Password in URL", "[a-zA-Z]{{3,10}}://[a-zA-Z0-9\\.\\-\\_\\+]{{1,64}}:[a-zA-Z0-9\\.\\-\\_\\!\\$\\%\\&\\*\\+\\=\\^\\(\\)]{{1,128}}@[a-zA-Z0-9\\.\\-\\_]+(:[0-9]+)?(/[^\"'\\s]*)?([\"'\\s]|$)", "://"],
+    ["Slack Webhook", "https://hooks\\.slack\\.com/services/T[a-zA-Z0-9_]{{8}}/B[a-zA-Z0-9_]{{8}}/[a-zA-Z0-9_]{{24}}", "https://hooks.slack.com/services/T"],
+    ["Stripe API Key", "sk_live_[0-9a-zA-Z]{{24}}", "sk_live_"],
+    ["Stripe Restricted API Key", "rk_live_[0-9a-zA-Z]{{24}}", "rk_live_"],
+    ["Square Access Token", "sq0atp-[0-9A-Za-z\\-_]{{22}}", "sq0atp-"],
+    ["Square OAuth Secret", "sq0csp-[0-9A-Za-z\\-_]{{43}}", "sq0csp-"],
+    ["Telegram Bot API Key", "[0-9]+:AA[0-9A-Za-z\\-_]{{33}}", ":AA"],
+    ["Twilio API Key", "SK[0-9a-fA-F]{{32}}", "SK"],
+    ["Twitter Access Token", "[tT][wW][iI][tT][tT][eE][rR].*[1-9][0-9]+-[0-9a-zA-Z]{{40}}", "~twitter"],
+    ["Twitter OAuth", "[tT][wW][iI][tT][tT][eE][rR].*[''|\"][0-9a-zA-Z]{{35,44}}[''|\"]", "~twitter"]]
 
-# isSecretPattern: the first pattern matching, "" for none
-fn secret_of(var st: St, s: Str) -> Str:
+# isSecretPattern: the first pattern matching, "" for none. Each pattern: its name, its regular
+# expression, and a substring every match contains (~: in lower case)
+fn secret_of(var g: tc.Prog, var st: St, s: Str) -> Str:
   if s.len < st.rc.g101_min_len: return ""
   if s in st.secret: return st.secret[s] + ""
   var res = ""
+  let low = s.lower()
   for p in secret_patterns():
-    if rx_match(&st, p[1], s):
+    # (a substring every match has: the regular expression only when it's there)
+    let h = p[2]
+    if h.startswith("~"):
+      if low.find(h[1..]) < 0: continue
+    elif s.find(h) < 0: continue
+    if rx_match(&g, p[1], s):
       res = p[0] + ""
       break
   st.secret[s] = res + ""
@@ -169,7 +176,7 @@ fn g101_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
   let rhs = items(g, pi, g.pk[pi].t.b[n])
   for l in items(g, pi, g.pk[pi].t.a[n]):
     if g.pk[pi].t.k[l] != ast.N_IDENT: continue
-    if rx_match(&st, pat, nm(g, pi, l)):
+    if rx_match(&g, pat, nm(g, pi, l)):
       for e in rhs:
         var ok = false
         let v = get_string(g, pi, e, &ok)
@@ -181,7 +188,7 @@ fn g101_assign(var g: tc.Prog, fs: Fs, var st: St, n: Int):
       let v = get_string(g, pi, e, &ok)
       if not ok: continue
       if strong(&g, &st, v):
-        let name = secret_of(&st, v)
+        let name = secret_of(&g, &st, v)
         if name != "":
           report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
           return
@@ -192,7 +199,7 @@ fn g101_spec(var g: tc.Prog, fs: Fs, var st: St, n: Int):
   let names = items(g, pi, g.pk[pi].t.a[n])
   let vals = items(g, pi, g.pk[pi].t.c[n])
   for i in 0..names.len:
-    if rx_match(&st, pat, nm(g, pi, names[i])) and g.pk[pi].t.c[n] > 0:
+    if rx_match(&g, pat, nm(g, pi, names[i])) and g.pk[pi].t.c[n] > 0:
       var idx = i
       if vals.len <= idx: idx = vals.len - 1
       if idx < 0: continue
@@ -206,7 +213,7 @@ fn g101_spec(var g: tc.Prog, fs: Fs, var st: St, n: Int):
     let v = get_string(g, pi, e, &ok)
     if not ok: continue
     if strong(&g, &st, v):
-      let name = secret_of(&st, v)
+      let name = secret_of(&g, &st, v)
       if name != "":
         report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
         return
@@ -221,7 +228,7 @@ fn g101_binary(var g: tc.Prog, fs: Fs, var st: St, n: Int):
   var id = -1
   if xid: id = x
   elif g.pk[pi].t.k[y] == ast.N_IDENT: id = y
-  if id > 0 and rx_match(&st, cred_pattern(st), nm(g, pi, id)):
+  if id > 0 and rx_match(&g, cred_pattern(st), nm(g, pi, id)):
     var vn = y
     if not xid: vn = x
     var ok = false
@@ -236,7 +243,7 @@ fn g101_binary(var g: tc.Prog, fs: Fs, var st: St, n: Int):
     var ok = false
     let s = get_string(g, pi, lit, &ok)
     if strong(&g, &st, s):
-      let name = secret_of(&st, s)
+      let name = secret_of(&g, &st, s)
       if name != "": report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
 
 fn g101_lit(var g: tc.Prog, fs: Fs, var st: St, n: Int):
@@ -246,17 +253,17 @@ fn g101_lit(var g: tc.Prog, fs: Fs, var st: St, n: Int):
     if g.pk[pi].t.k[e] != ast.N_KEYVALUE: continue
     let key = g.pk[pi].t.a[e]
     var matched = false
-    if g.pk[pi].t.k[key] == ast.N_IDENT and rx_match(&st, pat, nm(g, pi, key)): matched = true
+    if g.pk[pi].t.k[key] == ast.N_IDENT and rx_match(&g, pat, nm(g, pi, key)): matched = true
     var kok = false
     let ks = get_string(g, pi, key, &kok)
-    if kok and rx_match(&st, pat, ks): matched = true
+    if kok and rx_match(&g, pat, ks): matched = true
     var ok = false
     let v = get_string(g, pi, g.pk[pi].t.b[e], &ok)
     if matched and ok and strong(&g, &st, v):
       report(&st, g, n, "G101", "Potential hardcoded credentials", HIGH, LOW)
       return
     if ok and strong(&g, &st, v):
-      let name = secret_of(&st, v)
+      let name = secret_of(&g, &st, v)
       if name != "":
         report(&st, g, n, "G101", "Potential hardcoded credentials: " + name, HIGH, LOW)
         return
@@ -274,15 +281,15 @@ fn g102(var g: tc.Prog, fs: Fs, var st: St, n: Int):
     if k(g, pi, a) == ast.N_BASICLIT:
       var ok = false
       let s = get_string(g, pi, a, &ok)
-      if ok and rx_match(&st, pat, s): report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
+      if ok and rx_match(&g, pat, s): report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
     elif k(g, pi, a) == ast.N_IDENT:
       for v in gs_core.ident_string_values(g, st, a, false):
-        if rx_match(&st, pat, v):
+        if rx_match(&g, pat, v):
           report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
           return
   elif args.len > 0:
     for v in gs_core.call_string_args(g, st, args[0]):
-      if rx_match(&st, pat, v):
+      if rx_match(&g, pat, v):
         report(&st, g, n, "G102", "Binds to all network interfaces", MEDIUM, HIGH)
         return
 
@@ -413,7 +420,7 @@ fn g111(var g: tc.Prog, fs: Fs, var st: St, n: Int):
     if g.pk[pi].t.k[a] != ast.N_BASICLIT: continue
     if g.pk[pi].t.k[f] != ast.N_SELECTOR or g.pk[pi].t.k[g.pk[pi].t.a[f]] != ast.N_IDENT: continue
     let s = nm(g, pi, g.pk[pi].t.a[f]) + "." + nm(g, pi, g.pk[pi].t.b[f]) + "(" + nm(g, pi, a) + ")"
-    if rx_match(&st, pat, s):
+    if rx_match(&g, pat, s):
       report(&st, g, n, "G111", "Potential directory traversal", MEDIUM, MEDIUM)
       return
 
@@ -627,7 +634,7 @@ fn sensitive_field(var g: tc.Prog, fs: Fs, var st: St, t: Int, tag: Str, var vis
     var omitted = false
     let k2 = serialized_name(name, field_tag(g, f), tag, &omitted)
     if omitted: continue
-    if rx_match(&st, pat, name) or rx_match(&st, pat, k2):
+    if rx_match(&g, pat, name) or rx_match(&g, pat, k2):
       key = k2
       return name
   return ""
@@ -753,7 +760,7 @@ fn g202_check(var g: tc.Prog, fs: Fs, var st: St, call: Int):
     if g.pk[pi].t.k[ops[0]] == ast.N_BASICLIT:
       var ok = false
       let s = get_string(g, pi, ops[0], &ok)
-      if ok and rx_match(&st, sql_rx(), s):
+      if ok and rx_match(&g, sql_rx(), s):
         for op in ops[1..]:
           if try_resolve(&g, fs, &st, op, 0): continue
           report(&st, g, q, "G202", "SQL string concatenation", MEDIUM, HIGH)
@@ -792,7 +799,7 @@ fn g202_check(var g: tc.Prog, fs: Fs, var st: St, call: Int):
   for e in rhs:
     var ok = false
     let s = gs_core.get_string_rec(g, pi, e, &ok)
-    if ok and rx_match(&st, sql_rx(), s):
+    if ok and rx_match(&g, sql_rx(), s):
       has_sql = true
       break
   for e in rhs:
@@ -883,7 +890,7 @@ fn g201_format(var g: tc.Prog, fs: Fs, var st: St, n: Int) -> Bool:
         safe = false
         break
     if safe: return false
-  if rx_match(&st, sql_rx(), fmt_s) and rx_match(&st, "%[^bdoxXfFp]", fmt_s):
+  if rx_match(&g, sql_rx(), fmt_s) and rx_match(&g, "%[^bdoxXfFp]", fmt_s):
     report(&st, g, n, "G201", "SQL string formatting", MEDIUM, HIGH)
     return true
   return false
@@ -1002,7 +1009,7 @@ fn temp_arg(var g: tc.Prog, fs: Fs, var st: St, s: Int, depth: Int) -> Bool:
   let pi = st.pi
   var ok = false
   let v = get_string(g, pi, s, &ok)
-  if ok: return rx_match(&st, "^(/(usr|var))?/tmp(/.*)?$", v)
+  if ok: return rx_match(&g, "^(/(usr|var))?/tmp(/.*)?$", v)
   if has_pkg_call(&g, fs, &st, mk_cl([["os", "TempDir"]]), s, false): return true
   if g.pk[pi].t.k[s] == ast.N_BINARY:
     var ops: [Int] = []
