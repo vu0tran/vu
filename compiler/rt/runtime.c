@@ -1351,8 +1351,13 @@ static void *vu_bump(size_t n, size_t al) {
    move is still reported at a normal exit.) */
 VU_G __thread struct vu_mv_slot { unsigned char b[32]; } vu_mv_keep[16];
 VU_G __thread unsigned vu_mv_k;
-#define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memcpy(&vu_mv_keep[vu_mv_k++ & 15], &vu_mv_, sizeof(x) < 32 ? sizeof(x) : 32); memset(&(x), 0, sizeof(x)); vu_mv_; })
-#define VU_MV_KEEP_CLEAR() memset(vu_mv_keep, 0, sizeof vu_mv_keep)
+/* (and in a ring in plain globals, which LeakSanitizer always scans: its scan of threads' static TLS
+   missed the copies above on some Linux runs (4652 failed in 2 of about 10 CI runs on ubuntu-24.04,
+   gcc, glibc 2.39). Every thread writes it; a race only loses a copy, and this is ASan builds only.) */
+VU_G struct vu_mv_slot vu_mv_gkeep[64];
+VU_G unsigned vu_mv_gk;
+#define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); size_t vu_mvn_ = sizeof(x) < 32 ? sizeof(x) : 32; memcpy(&vu_mv_keep[vu_mv_k++ & 15], &vu_mv_, vu_mvn_); memcpy(&vu_mv_gkeep[__atomic_fetch_add(&vu_mv_gk, 1, __ATOMIC_RELAXED) & 63], &vu_mv_, vu_mvn_); memset(&(x), 0, sizeof(x)); vu_mv_; })
+#define VU_MV_KEEP_CLEAR() (memset(vu_mv_keep, 0, sizeof vu_mv_keep), memset(vu_mv_gkeep, 0, sizeof vu_mv_gkeep))
 #else
 #define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memset(&(x), 0, sizeof(x)); vu_mv_; })
 #define VU_MV_KEEP_CLEAR() ((void)0)
