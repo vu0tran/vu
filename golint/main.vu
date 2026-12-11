@@ -39,6 +39,7 @@ import printers
 import doc
 import lintersdb
 import lints
+import tail_b
 import rx
 import upstream
 import gofmt
@@ -1595,6 +1596,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if (fix or strict) and os.env("VGOLINT_GOLANGCI_LINT") != "":
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   deprecated_warnings(c)
+  for e in tail_b.config_errors(c): eprint("level=error msg=\"[linters_context] " + e.replace("\"", "\\\"") + "\"")
   var skipped: [Str] = []
   for n in c.enabled:
     if not (n in cfg.implemented()): skipped.push(n + "")
@@ -2237,7 +2239,12 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   var text_path = c.text_path + ""
   if text_path.len == 0 and not any_fmt: text_path = "stdout"
   if text_path.len > 0: emit(fs, c, text_path, printers.text(shown, c, colors))
-  if c.json_path.len > 0: emit(fs, c, c.json_path, printers.json(shown, c, warnings))
+  if c.json_path.len > 0:
+    var js = printers.json(shown, c, warnings)
+    # (the last error a linter's setup logged: Report.Error)
+    let lerrs = tail_b.config_errors(c)
+    if lerrs.len > 0: js = js[0..js.len - 3] + ",\"Error\":" + printers.json_str(lerrs[lerrs.len - 1]) + "}}}}\n"
+    emit(fs, c, c.json_path, js)
   if c.tab_path.len > 0: emit(fs, c, c.tab_path, printers.tab(shown, c, colors))
   if c.html_path.len > 0: emit(fs, c, c.html_path, printers.html(shown))
   if c.checkstyle_path.len > 0: emit(fs, c, c.checkstyle_path, printers.checkstyle(shown))
@@ -2260,6 +2267,7 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   if tm: eprint("T printed: {os.clock() - t0} at {os.time()}")
   if shown.len > 0: exit(c.issues_exit)
   if perrs.len > 0: exit(7)
+  if tail_b.config_errors(c).len > 0: exit(7)
   # (as the two above: the program ends without freeing what the run built)
   exit(0)
 

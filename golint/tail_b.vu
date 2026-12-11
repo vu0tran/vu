@@ -7,17 +7,23 @@ import tc
 import cfg
 import doc
 import rx
+import re
+import printers
+import resolve
+import format
 import scan
 import tail_core
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd"]
+  return ["gochecknoinits", "mnd", "importas", "makezero"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
   if cfg.is_enabled(c, "gochecknoinits"): gochecknoinits(g, &l, nodes)
   if cfg.is_enabled(c, "mnd"): mnd(g, &l, p, c, nodes)
+  if cfg.is_enabled(c, "importas"): importas(g, &l, p, c)
+  if cfg.is_enabled(c, "makezero"): makezero(&g, fs, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -145,3 +151,407 @@ fn mnd(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int]):
           for x in ast.items(t, t.b[n]):
             if t.k[x] == ast.N_UNARY: mnd_lit(g, &l, m, t.a[x], check)
             elif t.k[x] == ast.N_BINARY and t.k[t.b[x]] == ast.N_UNARY: mnd_lit(g, &l, m, t.a[t.b[x]], check)
+
+
+# One SuggestedFix with several edits (start, end, text triples), as golangci-lint prints them
+fn fix_json(label: Str, starts: [Int], ends: [Int], texts: [Str]) -> Str:
+  var parts: [Str] = []
+  for i in 0..starts.len:
+    parts.push("{{\"Pos\":{starts[i]},\"End\":{ends[i]},\"NewText\":\"" + b64encode(texts[i]) + "\"}}")
+  return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[" + ",".join(parts) + "]}}]"
+
+# ---- importas (julz/importas v0.2.0)
+
+# The capturing groups' names of a Go pattern, in order ("" for unnamed)
+fn group_names(p: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  var cls = false
+  while i < p.len:
+    let ch = p[i]
+    if ch == '\\':
+      i += 2
+      continue
+    if cls:
+      if ch == ']': cls = false
+    elif ch == '[':
+      cls = true
+      if i + 1 < p.len and p[i + 1] == ']': i += 1
+    elif ch == '(':
+      if i + 1 < p.len and p[i + 1] == '?':
+        var j = i + 2
+        if j < p.len and p[j] == 'P': j += 1
+        if j < p.len and p[j] == '<':
+          let k = p.find(">", j)
+          if k > j: out.push(p[j + 1..k])
+      else: out.push("")
+    i += 1
+  return out
+
+fn is_word(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+# regexp.Expand's template for a match of s
+fn expand(tmpl: Str, s: Str, m: re.Match, names: [Str]) -> Str:
+  var out = ""
+  var i = 0
+  while i < tmpl.len:
+    let ch = tmpl[i]
+    if ch != '$' or i + 1 >= tmpl.len:
+      out += tmpl[i..i + 1]
+      i += 1
+      continue
+    if tmpl[i + 1] == '$':
+      out += "$"
+      i += 2
+      continue
+    var name = ""
+    var j = i + 1
+    var ok = false
+    if tmpl[j] == '{':
+      var k = j + 1
+      while k < tmpl.len and is_word(tmpl[k]): k += 1
+      if k < tmpl.len and tmpl[k] == '}' and k > j + 1:
+        name = tmpl[j + 1..k]
+        j = k + 1
+        ok = true
+    else:
+      var k = j
+      while k < tmpl.len and is_word(tmpl[k]): k += 1
+      if k > j:
+        name = tmpl[j..k]
+        j = k
+        ok = true
+    if not ok:
+      out += "$"
+      i += 1
+      continue
+    i = j
+    var idx = -1
+    var num = true
+    for bi in 0..name.len:
+      if name[bi] < '0' or name[bi] > '9': num = false
+    if num:
+      let v = int(name) else -1
+      if name.len < 10: idx = v
+    else:
+      for gi in 0..names.len:
+        if names[gi] == name:
+          idx = gi + 1
+          break
+    if idx >= 0 and idx <= names.len:
+      if gs = re.group(m, s, idx): out += gs
+  return out
+
+fn importas(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let t = g.pk[l.pi].t
+  let no_unaliased = tail_core.sbool(c, "importas", "no-unaliased", false)
+  let no_extra = tail_core.sbool(c, "importas", "no-extra-aliases", false)
+  var rpkgs: [Str] = []
+  var raliases: [Str] = []
+  let al = tail_core.sset(c, "importas", "alias")
+  if al >= 0 and c.d.kind[al] == doc.K_SEQ:
+    for it in c.d.kids[al]:
+      let pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+      if pk == "": continue
+      let a = doc.str_of(c.d, doc.get(c.d, it, "alias"), "")
+      # (aliasList.Set: a value whose last colon is at 0 or 1 is refused)
+      let v = pk + ":" + a
+      var lc = v.len - 1
+      while lc >= 0 and v[lc] != ':': lc -= 1
+      if lc <= 1: continue
+      rpkgs.push(v[0..lc])
+      raliases.push(v[lc + 1..v.len])
+  var rules: [rx.Rx] = []
+  var rnames: [[Str]] = []
+  for x in rpkgs:
+    rules.push(rx.compile("^" + x + "$"))
+    rnames.push(group_names(x))
+  for fi in 0..p.roots.len:
+    for im in ast.items(t, t.b[p.roots[fi]]):
+      let nn = t.a[im]
+      if not no_unaliased and nn <= 0: continue
+      var alias = ""
+      if nn > 0: alias = tail_core.nm(t, nn)
+      if alias == "." or alias.startswith("_"): continue
+      let lit = tail_core.nm(t, t.b[im])
+      let path = tc.unquote(lit)
+      # (cgo's output, which golangci-lint lints, has no import "C")
+      if path == "C": continue
+      var exists = false
+      var required = ""
+      for ri in 0..rules.len:
+        if not rules[ri].ok: continue
+        if r = rules[ri].r:
+          if m = re.search(r, path):
+            exists = true
+            let ms = re.group(m, path, 0) else ""
+            if ms.len == 0: exists = false
+            else: required = expand(raliases[ri], path, m, rnames[ri])
+            break
+      if exists and required != alias:
+        var msg = "import " + go_quote(path) + " imported as " + go_quote(alias) + " but must be " + go_quote(required) + " according to config"
+        if alias == "": msg = "import " + go_quote(path) + " imported without alias but must be with alias " + go_quote(required) + " according to config"
+        tail_core.report_fix(&l, fi, t.pos[im], "importas", msg, ia_edits(g, l.pi, fi, im, path, alias, required, "Use correct alias"))
+      elif not exists and no_extra:
+        tail_core.report_fix(&l, fi, t.pos[im], "importas", "import " + go_quote(path) + " has alias " + go_quote(alias) + " which is not part of config", ia_edits(g, l.pi, fi, im, path, alias, "", "remove alias"))
+
+fn ia_edits(g: tc.Prog, pi: Int, fi: Int, im: Int, path: Str, original: Str, required: Str, label: Str) -> Str:
+  let t = g.pk[pi].t
+  var line = go_quote(path)
+  if required != "": line = required + " " + line
+  var starts = [t.pos[im]]
+  var ends = [t.end[im]]
+  var texts = [line]
+  var repl = required + ""
+  if required == "":
+    let parts = path.split("/")
+    repl = parts[parts.len - 1] + ""
+  # (the identifiers referring to this import's package name: its local name, resolved to a package)
+  let fr = g.pk[pi].roots[fi]
+  var st = [fr]
+  var found: [Int] = []
+  while st.len > 0:
+    let n = st.pop()
+    if t.k[n] == ast.N_SELECTOR:
+      let x = t.a[n]
+      if t.k[x] == ast.N_IDENT:
+        let o = g.pk[pi].use[x]
+        if o >= 0 and g.ok[o] == tc.O_PKGNAME and g.oaux[o] >= 0:
+          let q = g.oaux[o]
+          var pp = g.pk[q].path + ""
+          let sp = pp.find(" ")
+          if sp > 0: pp = pp[0..sp]
+          var want = original + ""
+          if want == "": want = g.pk[q].name + ""
+          if pp == path and tail_core.nm(t, x) == want: found.push(x)
+    push_kids_all(t, n, &st)
+  found.sort()
+  for x in found:
+    var e = t.end[x]
+    var rp = repl + ""
+    if repl == ".":
+      rp = ""
+      e += 1
+    starts.push(t.pos[x])
+    ends.push(e)
+    texts.push(rp)
+  return fix_json(label, starts, ends, texts)
+
+fn import_pkg_name(g: tc.Prog, pi: Int, path: Str) -> Str:
+  if path in g.bypath:
+    let q = g.bypath[path]
+    return g.pk[q].name + ""
+  return ""
+
+fn push_kids_all(t: ast.Ast, n: Int, var st: [Int]):
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    for i in 0..t.b[n]: st.push(t.L[t.a[n] + i])
+    return
+  for x in [t.a[n], t.b[n], t.c[n], t.d[n]]:
+    if x > 0: st.push(x)
+
+# strconv.Quote
+fn go_quote(s: Str) -> Str:
+  var out = "\""
+  for cp in s.codes():
+    if cp == 34: out += "\\\""
+    elif cp == 92: out += "\\\\"
+    elif cp == 7: out += "\\a"
+    elif cp == 8: out += "\\b"
+    elif cp == 12: out += "\\f"
+    elif cp == 10: out += "\\n"
+    elif cp == 13: out += "\\r"
+    elif cp == 9: out += "\\t"
+    elif cp == 11: out += "\\v"
+    elif cp < 32 or cp == 127: out += "\\x" + hex2(cp)
+    else: out += chr(cp)
+  return out + "\""
+
+fn hex2(v: Int) -> Str:
+  let d = "0123456789abcdef"
+  return d[(v >> 4) & 15..((v >> 4) & 15) + 1] + d[v & 15..(v & 15) + 1]
+
+# What the linters' setup logs as errors (golangci-lint goes on): importas's settings
+fn config_errors(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  if not cfg.is_enabled(c, "importas"): return out
+  var pk_seen: {Str: Str} = {}
+  var al_seen: {Str: Str} = {}
+  let al = tail_core.sset(c, "importas", "alias")
+  if al < 0 or c.d.kind[al] != doc.K_SEQ: return out
+  for it in c.d.kids[al]:
+    let pk = doc.str_of(c.d, doc.get(c.d, it, "pkg"), "")
+    let a = doc.str_of(c.d, doc.get(c.d, it, "alias"), "")
+    if pk == "":
+      out.push("invalid configuration, empty package: pkg=" + pk + " alias=" + a)
+      continue
+    if pk in pk_seen: out.push("invalid configuration, multiple aliases for the same package: pkg=" + pk + " aliases=[" + a + "," + pk_seen[pk] + "]")
+    else: pk_seen[pk] = a + ""
+    if a in al_seen and a != "" and a.find("$") < 0: out.push("invalid configuration, multiple packages with the same alias: alias=" + a + " packages=[" + pk + "," + al_seen[a] + "]")
+    else: al_seen[a] = pk + ""
+    let v = pk + ":" + a
+    var lc = v.len - 1
+    while lc >= 0 and v[lc] != ':': lc -= 1
+    if lc <= 1: out.push("failed to parse configuration: import flag must be of form path:alias")
+  return out
+
+# ---- shared: go/parser's object resolution, comment groups
+
+fn resolution(t: ast.Ast, roots: [Int]) -> resolve.Res:
+  var r = resolve.new_res(t.k.len)
+  for root in roots: resolve.resolve_file(t, &r, root)
+  return r
+
+# go/parser's comment groups of file fi: each group's comments' indexes into p.comments[fi] (start, count)
+fn cgroups(p: pkg.Pkg, fi: Int) -> [Int]:
+  let cm = p.comments[fi]
+  let lines = p.lines[fi]
+  var out: [Int] = []
+  var i = 0
+  while i < cm.len:
+    let gs = i
+    var n = 1
+    if cm[i + 2] > 0 and pkg.line_of(lines, cm[i + 2]) == pkg.line_of(lines, cm[i]): n = 0
+    var endl = pkg.line_of(lines, cm[i + 1])
+    var j = i + 3
+    while j < cm.len and cm[j + 2] == cm[gs + 2] and pkg.line_of(lines, cm[j]) <= endl + n:
+      endl = pkg.line_of(lines, cm[j + 1])
+      j += 3
+    out.push(gs / 3)
+    out.push((j - gs) / 3)
+    i = j
+  return out
+
+# CommentGroup.Text of comments k0..k0+n of file fi
+fn group_text(p: pkg.Pkg, fi: Int, k0: Int, n: Int) -> Str:
+  let cm = p.comments[fi]
+  let src = p.srcs[fi]
+  var lines: [Str] = []
+  for k in k0..k0 + n:
+    var c = src[cm[3 * k]..cm[3 * k + 1]]
+    if c.startswith("//"):
+      c = c[2..c.len]
+      if c.len > 0 and c[0] == ' ': c = c[1..c.len]
+      elif is_directive(c): continue
+    else: c = c[2..c.len - 2]
+    for ln in c.split("\n"): lines.push(ln.rstrip() + "")
+  # (leading and trailing blank lines dropped, runs of blank lines made one)
+  var out: [Str] = []
+  var n2 = 0
+  for ln in lines:
+    if ln != "" or (n2 > 0 and out[n2 - 1] != ""):
+      out.push(ln + "")
+      n2 += 1
+  while out.len > 0 and out[out.len - 1] == "": let _ = out.pop()
+  if out.len == 0: return ""
+  return "\n".join(out) + "\n"
+
+# go/ast's isDirective: //line, //extern, //export, or [a-z0-9]+:[a-z0-9]
+fn is_directive(c: Str) -> Bool:
+  if c.startswith("line ") or c.startswith("extern ") or c.startswith("export "): return true
+  let col = c.find(":")
+  if col <= 0 or col + 1 >= c.len: return false
+  for i in 0..col:
+    let b = c[i]
+    if not ((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')): return false
+  let b = c[col + 1]
+  return (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')
+
+# ---- makezero (ashanbrown/makezero v2.2.1)
+
+fn makezero(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let always = tail_core.sbool(c, "makezero", "always", false)
+  let pi = l.pi
+  let r = resolution(g.pk[pi].t, g.pk[pi].roots)
+  for fi in 0..g.pk[pi].roots.len:
+    # (the lines where a comment group starting there reads "nozero")
+    var nozero: {Int: Bool} = {}
+    let gr = cgroups(p, fi)
+    var gi = 0
+    while gi < gr.len:
+      let txt = group_text(p, fi, gr[gi], gr[gi + 1])
+      if mz_nozero(txt): nozero[tail_core.line(p, fi, p.comments[fi][3 * gr[gi]])] = true
+      gi += 2
+    var recorded: {Int: Bool} = {}
+    var st = [g.pk[pi].roots[fi]]
+    while st.len > 0:
+      let n = st.pop()
+      let k = g.pk[pi].t.k[n]
+      if k == ast.N_CALL:
+        let f = g.pk[pi].t.a[n]
+        if g.pk[pi].t.k[f] == ast.N_IDENT and tail_core.nm(g.pk[pi].t, f) == "append" and ast.count(g.pk[pi].t, g.pk[pi].t.b[n]) > 0:
+          let a0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[n], 0)
+          if g.pk[pi].t.k[a0] == ast.N_IDENT and r.obj[a0] >= 0 and (r.obj[a0] in recorded) and not (tail_core.line(p, fi, g.pk[pi].t.pos[f]) in nozero):
+            tail_core.report(g, &l, f, g.pk[pi].t.pos[f], "makezero", "append to slice `" + tail_core.nm(g.pk[pi].t, a0) + "` with non-zero initialized length")
+      elif k == ast.N_ASSIGN:
+        let lhs = ast.items(g.pk[pi].t, g.pk[pi].t.a[n])
+        let rhs = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
+        for i in 0..rhs.len:
+          let rr = rhs[i]
+          if g.pk[pi].t.k[rr] != ast.N_CALL: continue
+          let f = g.pk[pi].t.a[rr]
+          if g.pk[pi].t.k[f] != ast.N_IDENT or tail_core.nm(g.pk[pi].t, f) != "make": continue
+          if i >= lhs.len: continue
+          let left = lhs[i]
+          if ast.count(g.pk[pi].t, g.pk[pi].t.b[rr]) != 2: continue
+          let a0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[rr], 0)
+          let a1 = ast.item(g.pk[pi].t, g.pk[pi].t.b[rr], 1)
+          if not mz_is_slice(&g, fs, pi, r, a0): continue
+          if g.pk[pi].t.k[a1] == ast.N_BASICLIT and g.pk[pi].t.f[a1] == scan.T_INT and tail_core.nm(g.pk[pi].t, a1) == "0": continue
+          if always and not (tail_core.line(p, fi, g.pk[pi].t.pos[f]) in nozero):
+            tail_core.report(g, &l, n, g.pk[pi].t.pos[n], "makezero", "slice `" + format.expr(g.pk[pi].t, left) + "` does not have non-zero initial length")
+          if g.pk[pi].t.k[left] == ast.N_IDENT and r.obj[left] >= 0: recorded[r.obj[left]] = true
+      vet_kids(g.pk[pi].t, n, &st)
+
+fn mz_nozero(txt: Str) -> Bool:
+  var i = 0
+  while i < txt.len and (txt[i] == ' ' or (int(txt[i]) >= 9 and int(txt[i]) <= 13)): i += 1
+  if not txt[i..txt.len].startswith("nozero"): return false
+  let j = i + 6
+  if j >= txt.len: return true
+  return not is_word(txt[j])
+
+fn mz_is_slice(var g: tc.Prog, fs: Fs, pi: Int, r: resolve.Res, n0: Int) -> Bool:
+  var n = n0
+  if g.pk[pi].t.k[n] == ast.N_IDENT:
+    let o = r.obj[n]
+    if o < 0:
+      let to = g.pk[pi].use[n]
+      if to < 0: return false
+      let ty = tc.obj_type(&g, fs, to)
+      return mz_slice_type(&g, fs, ty)
+    let d = r.decl[o]
+    if d < 0 or g.pk[pi].t.k[d] != ast.N_TYPESPEC: return false
+    n = g.pk[pi].t.c[d]
+  if g.pk[pi].t.k[n] == ast.N_SELECTOR:
+    var to = g.pk[pi].use[g.pk[pi].t.b[n]]
+    if to < 0: to = g.pk[pi].sobj.get(n, -1)
+    if to < 0: return false
+    let ty = tc.obj_type(&g, fs, to)
+    return mz_slice_type(&g, fs, ty)
+  return g.pk[pi].t.k[n] == ast.N_ARRAYTYPE and g.pk[pi].t.a[n] < 0
+
+fn mz_slice_type(var g: tc.Prog, fs: Fs, ty: Int) -> Bool:
+  if ty <= 0: return false
+  let u = tc.under(&g, fs, ty)
+  return u > 0 and g.tk[u] == tc.TY_SLICE
+
+# vet.push_kids's order without the import: children pushed so they pop in source order
+fn vet_kids(t: ast.Ast, n: Int, var st: [Int]):
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    var i = t.b[n] - 1
+    while i >= 0:
+      st.push(t.L[t.a[n] + i])
+      i -= 1
+    return
+  for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+    if x <= 0: continue
+    if t.k[x] == ast.N_LIST:
+      var i = t.b[x] - 1
+      while i >= 0:
+        st.push(t.L[t.a[x] + i])
+        i -= 1
+    else: st.push(x)
