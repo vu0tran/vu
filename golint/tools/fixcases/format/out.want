@@ -1,0 +1,13 @@
+check.go:9:11: Error return value of `os.Remove` is not checked (errcheck)
+ os.Remove("example")
+          ^
+check.go:10:14: printf: fmt.Printf format %d has arg "hello" of wrong type string (govet)
+ fmt.Printf("%d", "hello")
+             ^
+tagged.go:8:14: printf: fmt.Printf format %d has arg "tagged" of wrong type string (govet)
+ fmt.Printf("%d", "tagged")
+             ^
+3 issues:
+* errcheck: 1
+* govet: 2
+rc=1

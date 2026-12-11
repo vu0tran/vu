@@ -277,63 +277,119 @@ type Edit:
   start: Int
   end: Int
   after: Str
+  idx: Int = -1   # the issue it fixes
 
-# Native analyzer suggestions replace one contiguous source range.
-fn suggestion(issue: proc.Iss) -> Edit throws:
+# Every TextEdit of an issue's SuggestedFixes (none for a fix that only has a message).
+fn fix_edits(issue: proc.Iss) -> [Edit] throws:
   let d = doc.parse_json("{{" + issue.fix[1..issue.fix.len] + "}}")
   let fixes = doc.get(d, d.root, "SuggestedFixes")
-  if fixes < 0 or d.kids[fixes].len != 1: fail "invalid suggested fix"
-  let edits = doc.get(d, d.kids[fixes][0], "TextEdits")
-  if edits < 0 or d.kids[edits].len != 1: fail "invalid suggested edits"
-  let ed = d.kids[edits][0]
-  let start = doc.int_of(d, doc.get(d, ed, "Pos"), -1)
-  let end = doc.int_of(d, doc.get(d, ed, "End"), -1)
-  if start < 0 or end < start: fail "invalid suggested range"
-  let text = b64decode(doc.str_of(d, doc.get(d, ed, "NewText"), ""))?
-  return Edit(start, end, text)
+  var out: [Edit] = []
+  if fixes < 0 or d.kind[fixes] != doc.K_SEQ: return out
+  for fx in d.kids[fixes]:
+    let edits = doc.get(d, fx, "TextEdits")
+    if edits < 0 or d.kind[edits] != doc.K_SEQ: continue
+    for ed in d.kids[edits]:
+      let start = doc.int_of(d, doc.get(d, ed, "Pos"), -1)
+      let end = doc.int_of(d, doc.get(d, ed, "End"), -1)
+      if start < 0 or end < 0: fail "invalid suggested range"
+      if start > end: fail issue.linter + " suggests invalid fix: pos ({start}) > end ({end})"
+      let text = b64decode(doc.str_of(d, doc.get(d, ed, "NewText"), ""))?
+      out.push(Edit(start, end, text))
+  return out
 
-fn edited_source(src: Str, var edits: [Edit]) -> Str throws:
-  edits.sort(key: fn(e) => e.start)
+# x/tools' diff.SortEdits order (by start, then end: an insertion before a deletion at the same
+# place), exact duplicates dropped; at returns where two edits overlap (-1 for none)
+fn sort_edits(var edits: [Edit], var at: Int):
+  edits.sort(key: fn(e) => e.start * 4294967296 + e.end)
+  var out: [Edit] = []
+  at = -1
+  for e in edits:
+    if out.len > 0:
+      let pv = out.len - 1
+      if out[pv].start == e.start and out[pv].end == e.end and out[pv].after == e.after: continue
+      if out[pv].end > e.start and at < 0: at = out.len
+    out.push(Edit(e.start, e.end, e.after + "", e.idx))
+  edits = out
+
+fn apply_edits(src: Str, edits: [Edit]) -> Str:
   var pos = 0
   var result = ""
-  var last_start = -1
   for e in edits:
-    if e.start < pos or e.start == last_start: continue
-    last_start = e.start
-    if e.end > src.len: fail "invalid suggested range"
     result += src[pos..e.start] + e.after
     pos = e.end
   return result + src[pos..src.len]
 
-# Apply only suggestions that survived the exclusion and nolint filters. A
-# file can occur in both the package and its test variant.
-fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package_args: [Str]) -> Bool throws:
+# Go's %q, as logrus quotes a message
+fn gq(s: Str) -> Str:
+  var out = "\""
+  let hex = "0123456789abcdef"
+  for i in 0..s.len:
+    let b = s[i]
+    if b == '"': out += "\\\""
+    elif b == '\\': out += "\\\\"
+    elif b == '\n': out += "\\n"
+    elif b == '\t': out += "\\t"
+    elif b == '\r': out += "\\r"
+    elif b < 32 or b == 127:
+      let v = int(b)
+      out += "\\x" + hex[v >> 4..(v >> 4) + 1] + hex[v & 15..(v & 15) + 1]
+    else: out += s[i..i + 1]
+  return out + "\""
+
+fn fix_warning(msg: Str):
+  let q = gq("[runner] " + msg)
+  eprint("level=warning msg=" + q)
+
+# diff3Conflict: the two overlapping edits, each as a unified diff against the file
+fn conflict_text(path: Str, src: Str, x: Str, y: Str, ex: Edit, ey: Edit) -> Str:
+  let a = "--- base\n+++ " + x + "\n" + gofmt.diff(src, apply_edits(src, [Edit(ex.start, ex.end, ex.after + "")]))
+  let b = "--- base\n+++ " + y + "\n" + gofmt.diff(src, apply_edits(src, [Edit(ey.start, ey.end, ey.after + "")]))
+  return "conflicting edits from " + x + " and " + y + " on " + path + "\nfirst edits:\n" + a + "\nsecond edits:\n" + b
+
+# golangci-lint's fixer (pkg/result/processors/fixer.go): the formatters' issues and every issue
+# with text edits are left out of what's printed (whether their edits apply or not); per file, a
+# linter whose own edits overlap is skipped there, then of two linters whose edits overlap the
+# first by name is; the rest are applied and the file formatted (gofmt alone when no formatter is
+# on), as are the files of formatter issues. Returns the issues left out, by their index.
+fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package_args: [Str]) -> {Int: Bool} throws:
+  var dropped: {Int: Bool} = {}
   var check_fmt: {Str: Bool} = {}
   var hashes: {Str: Str} = {}
-  var edits: {Str: [Edit]} = {}
-  var formatters: {Str: Int} = {}
-  for issue in issues:
-    var bit = 0
-    if issue.linter == "gofmt": bit = 1
-    elif issue.linter == "goimports": bit = 2
-    elif issue.fix != "" and issue.linter in ["govet", "misspell", "staticcheck", "whitespace", "nolintlint"]:
+  var by_file: {Str: {Str: [Edit]}} = {}
+  var files: [Str] = []
+  var to_format: {Str: Bool} = {}
+  for ii in 0..issues.len:
+    let issue = issues[ii]
+    if issue.linter in ["gofmt", "goimports", "gofumpt", "gci", "golines", "swaggo"]:
+      dropped[ii] = true
+      to_format[issue.path] = true
+    elif issue.fix != "":
+      let eds = fix_edits(issue)?
+      if eds.len == 0: continue
+      dropped[ii] = true
       if issue.msg.startswith("S1025:"): check_fmt[issue.path] = true
-      let edit = suggestion(issue)?
-      if not (issue.path in edits): edits[issue.path] = []
-      edits[issue.path].push(edit)
+      if not (issue.path in by_file):
+        by_file[issue.path] = {}
+        files.push(issue.path + "")
+      if not (issue.linter in by_file[issue.path]): by_file[issue.path][issue.linter] = []
+      for e in eds: by_file[issue.path][issue.linter].push(Edit(e.start, e.end, e.after + "", ii))
     else: continue
     if issue.source_hash == "": fail "missing source hash for fix"
     if issue.path in hashes and hashes[issue.path] != issue.source_hash: fail "source changed during lint"
     hashes[issue.path] = issue.source_hash + ""
-    formatters[issue.path] = formatters.get(issue.path, 0) | bit
+  for path, _ in to_format:
+    if not (path in by_file): files.push(path + "")
+  # the formatters a file is formatted with: those on (gofmt alone when none is)
+  var fmask = 0
+  if cfg.is_enabled(c, "gofmt"): fmask |= 1
+  if cfg.is_enabled(c, "goimports"): fmask |= 2
   let rules = rewrite_rules(c)
   let gs = cfg.lsettings(c, "gofmt")
   let simplify = doc.bool_of(c.d, doc.get(c.d, gs, "simplify"), true)
   let imports = cfg.lsettings(c, "goimports")
   let local = ",".join(doc.strs_of(c.d, doc.get(c.d, imports, "local-prefixes")))
   var names: {Str: Str} = {}
-  for path, mask in formatters:
-    if (mask & 2) == 0: continue
+  if (fmask & 2) != 0 and files.len > 0:
     var cmd = ["go", "list", "-deps", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
     for arg in package_args: cmd.push(arg + "")
     let packages = os.output(cmd)?
@@ -341,31 +397,66 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
       let pair = line.split(" ")
       if pair.len == 2: names[pair[0]] = pair[1] + ""
     if names.len == 0: fail "go list returned no import names"
-    break
   var replacements: {Str: Str} = {}
-  for path, mask in formatters:
+  for path in files:
     let src = fs.read(path)?
     if sha256(src).hex() != hashes[path]: fail path + ": changed during lint"
     var text = src + ""
-    if path in edits: text = edited_source(src, &edits[path])?
+    if path in by_file:
+      var linters: [Str] = []
+      for ln, _ in by_file[path]: linters.push(ln + "")
+      linters.sort()
+      var excluded: {Str: Bool} = {}
+      for ln in linters:
+        var eds: [Edit] = []
+        for e in by_file[path][ln]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
+        var at = -1
+        sort_edits(&eds, &at)
+        if at >= 0:
+          excluded[ln] = true
+          let ap = cfg.abs_path(c.cwd, path)
+          fix_warning("Changes related to " + gq(ln) + " are skipped for the file " + gq(ap) + ": " + conflict_text(ap, src, ln, ln, eds[at - 1], eds[at]))
+      for xi in 0..linters.len:
+        for yi in xi + 1..linters.len:
+          let x = linters[xi]
+          let y = linters[yi]
+          if x in excluded or y in excluded: continue
+          var eds: [Edit] = []
+          for e in by_file[path][x]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
+          for e in by_file[path][y]: eds.push(Edit(e.start, e.end, e.after + "", e.idx))
+          var at = -1
+          sort_edits(&eds, &at)
+          if at >= 0:
+            excluded[x] = true
+            fix_warning("Changes related to " + gq(x) + " are skipped for the file " + gq(cfg.abs_path(c.cwd, path)) + " due to conflicts with " + gq(y) + ".")
+      var all: [Edit] = []
+      for ln in linters:
+        if ln in excluded: continue
+        for e in by_file[path][ln]: all.push(Edit(e.start, e.end, e.after + "", e.idx))
+      var at = -1
+      sort_edits(&all, &at)
+      if all.len > 0:
+        for e in all:
+          if e.end > src.len: fail path + ": invalid suggested range"
+        text = apply_edits(src, all)
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
     var err = ""
-    if mask == 0:
+    if fmask == 0:
       text = gofmt.format(text, false, [], &err)
       if err != "": fail path + ": " + err
-    if (mask & 1) != 0:
+    if (fmask & 1) != 0:
       text = gofmt.format(text, simplify, rules, &err)
       if err != "": fail path + ": " + err
-    if (mask & 2) != 0:
+    if (fmask & 2) != 0:
       text = goimports.process(text, local, names, &err)
       if err != "": fail path + ": " + err
     if text != src: replacements[path] = text
-  # Parse and format every proposed change before replacing any file.
+  # every file's new text made before any file is replaced
   for path, text in replacements:
     let current = fs.read(path)?
     if sha256(current).hex() != hashes[path]: fail path + ": changed during formatting"
     if not gl_replace(ffi, path, text): fail path + ": could not replace file"
-  return replacements.len > 0
+  return dropped
 
 # gofmt's issues for the package's files (not the generated ones whose issues are dropped anyway)
 fn gofmt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
@@ -1560,13 +1651,87 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
 fn go_output(os: Os, own cmd: [Str], own result: Chan[Str]):
   result.send(os.output(cmd) else "")
 
-fn compile_packages(os: Os, own args: [Str], own result: Chan[Int]):
-  let status = os.run(args) else 3
-  result.send(status)
+# (through sh, to have the go command's exit status after what it wrote)
+fn compile_packages(os: Os, own args: [Str], own result: Chan[Str]):
+  var cmd = ["sh", "-c", "\"$@\" 2>&1; echo \"vgolint-status=$?\"", "sh"]
+  for a in args: cmd.push(a + "")
+  let text = os.output(cmd) else "vgolint-status=3"
+  result.send(text)
 
-fn require_compiled(result: Chan[Int]) throws:
-  let status = result.recv()?
-  if status != 0: exit(status)
+# The file golangci-lint puts a package's typecheck issue on: the package's first file by name (of
+# the folder of a file with an error, as the build context and tags keep them), its tests' first
+# for an external test package ("# P_test [P.test]") or one of tests alone; err_file when none is.
+fn pkg_first_file(fs: Fs, c: cfg.Cfg, err_file: Str, header: Str) -> Str:
+  let sl = cfg.rfind_slash(err_file)
+  let dir = err_file[0..sl] if sl >= 0 else "."
+  let names = sorted(fs.list(dir) else return err_file + "")
+  let xtest = header.find("_test [", 0) >= 0
+  var first_test = ""
+  for nm in names:
+    if not nm.endswith(".go") or not load.good_name(nm, c.build_tags): continue
+    let path = nm + "" if dir == "." else dir + "/" + nm
+    let src = fs.read(path) else ""
+    if not load.good_constraints(src, c.build_tags): continue
+    let is_test = nm.endswith("_test.go")
+    if xtest:
+      if is_test and go_pkg_name(src).endswith("_test"): return path
+      continue
+    if not is_test: return path
+    if first_test == "" and not go_pkg_name(src).endswith("_test"): first_test = path
+  return first_test if first_test != "" else err_file + ""
+
+# The name in a Go file's package clause ("" when there's none to find)
+fn go_pkg_name(src: Str) -> Str:
+  for l in src.split("\n"):
+    let t = l.strip()
+    if t.startswith("package "): return t[8..t.len].split("//")[0].strip()
+  return ""
+
+# The compiler's errors, as golangci-lint reports them: per package, one issue of the linter
+# "typecheck" at line 1 of the file of its first error, its text ": " then what the go command
+# printed for that package ("# PATH" and the errors). Other failures (no block) end the run with the
+# go command's status, its output on stderr.
+fn require_compiled(fs: Fs, c: cfg.Cfg, result: Chan[Str]) -> [proc.Iss] throws:
+  let text = result.recv()?
+  var lines = text.rstrip("\n").split("\n")
+  var status = 3
+  if lines.len > 0 and lines[lines.len - 1].startswith("vgolint-status="):
+    status = int(lines[lines.len - 1][15..lines[lines.len - 1].len]) else 3
+    lines.pop()
+  var out: [proc.Iss] = []
+  if status == 0: return out
+  var other: [Str] = []
+  var i = 0
+  while i < lines.len:
+    if not lines[i].startswith("# "):
+      if lines[i].strip() != "": other.push(lines[i] + "")
+      i += 1
+      continue
+    var block = [lines[i] + ""]
+    i += 1
+    while i < lines.len and not lines[i].startswith("# "):
+      if lines[i].strip() != "": block.push(lines[i] + "")
+      i += 1
+    var file = ""
+    for b in block[1..block.len]:
+      let k = b.find(".go:", 0)
+      if k > 0 and not b.startswith("\t") and not b.startswith(" "):
+        file = b[0..k + 3]
+        break
+    if file == "" or block.len < 2:
+      for b in block: other.push(b + "")
+      continue
+    file = pkg_first_file(fs, c, file, block[0])
+    let src = fs.read(file) else ""
+    let nl = src.find("\n", 0)
+    let first = src[0..nl] if nl >= 0 else src + ""
+    let rel = cfg.rel_path(c.base, cfg.abs_path(c.cwd, file))
+    out.push(proc.Iss(file, rel, 1, 0, 0, "typecheck", ": " + "\n".join(block), first, "", "", 0))
+  if out.len == 0:
+    for l in other: eprint(l)
+    exit(status)
+  for l in other: eprint(l)
+  return out
 
 # The folders the patterns name (roots) and whether each takes the folders under it too.
 fn arg_roots(o: Opts, var roots: [Str], var recs: [Bool]):
@@ -1612,21 +1777,40 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   var roots: [Str] = []
   var recs: [Bool] = []
   arg_roots(o, &roots, &recs)
-  for r in roots:
-    if not fs.exists(r):
-      print("0 issues.")
-      eprint("level=error msg=\"[linters_context] typechecking error: pattern " + r + "/...: lstat " + r + "/: no such file or directory\"")
-      exit(7)
+  # (a folder that isn't there: go list's error for the pattern as given, or go/packages' for a
+  # single package; the run goes on with the other patterns, and fails when they're all missing)
+  var missing_errs: [Str] = []
+  var missing_args: [Str] = []
+  var kroots: [Str] = []
+  var krecs: [Bool] = []
+  var rargs: [Str] = []
+  for ri in 0..roots.len:
+    let r = roots[ri]
+    let arg = o.args[ri] + "" if ri < o.args.len else r + "/..."
+    if fs.exists(r):
+      kroots.push(r + "")
+      krecs.push(recs[ri])
+      rargs.push(arg + "")
+      continue
+    if recs[ri]: missing_errs.push("pattern " + arg + ": lstat " + arg[0..arg.len - 3] + ": no such file or directory")
+    else: missing_errs.push("stat " + cfg.abs_path(c.cwd, r) + ": directory not found")
+    missing_args.push(arg + "")
+  if kroots.len == 0: report(fs, os, ffi, o, c, [], missing_errs, [], false, package_args, tm, t0)?
+  roots = kroots
+  recs = krecs
+  var pkargs: [Str] = []
+  for a in package_args:
+    if not (a in missing_args): pkargs.push(a + "")
   # (a folder named without /... is a package to go list even when nothing in it builds: no .go file
   # at all fails the load; files that build constraints all leave out are that package's error)
   var pre_errs: [Str] = []
+  for e in missing_errs: pre_errs.push(e + "")
   for ri in 0..roots.len:
     if recs[ri]: continue
     var one: [load.Dir] = []
     load.walk2(fs, roots[ri], true, false, &one)
     if one.len == 0:
-      var arg = roots[ri] + ""
-      if ri < o.args.len: arg = o.args[ri] + ""
+      let arg = rargs[ri] + ""
       eprint("level=error msg=\"Running error: context loading failed: failed to load packages: failed to load packages: package " + arg + ": no go files to analyze\"")
       exit(5)
     var builds = false
@@ -1642,10 +1826,10 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if diff: ch = git_changes(os, c, fs)
   # Overlap compiler validation with dependency hashing and cache reads.
   # Wait before running analyzers, accepting cached results or editing files.
-  let compiled: Chan[Int] = chan(1)
+  let compiled: Chan[Str] = chan(1)
   if strict:
     var cmd = ["go", "list", "-export", "-f", "{{{{\"\"}}}}"]
-    for arg in package_args: cmd.push(arg + "")
+    for arg in pkargs: cmd.push(arg + "")
     spawn compile_packages(os, cmd, compiled)
   var use_cache = not o.no_cache and not diff
   var h = [2166136261, 84696351]
@@ -1721,7 +1905,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   let keep: Chan[tc.Prog] = chan(1024)
   let facts: SharedMap[Str, Int] = shared_map()
   let pfacts: Memo[Str, {Str: Int}] = memo()
-  if stream and strict: require_compiled(compiled)?
+  if stream and strict:
+    let tci = require_compiled(fs, c, compiled)?
+    if tci.len > 0: report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), pre_errs, [], false, pkargs, tm, t0)?
   if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot)?
   else:
     var specs: [Spec] = []
@@ -1819,7 +2005,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
           var t = ""
           swap(&t, &ct[q][x])
           ctext.push(t)
-    if strict: require_compiled(compiled)?
+    if strict:
+      let tci = require_compiled(fs, c, compiled)?
+      if tci.len > 0: report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), pre_errs, [], false, pkargs, tm, t0)?
     for k in 0..n:
       var hit = false
       if use_cache:
@@ -1970,8 +2158,21 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if results.len == 0 and perrs.len == 0 and not test_pkg:
     eprint("level=error msg=\"Running error: context loading failed: no go files to analyze: running `go mod tidy` may solve the problem\"")
     exit(5)
+  report(fs, os, ffi, o, c, all, perrs, warnings, fix, pkargs, tm, t0)?
+
+# The run's end: --fix's edits, then the issues printed in every format asked for, and the exit
+# status. (A package the compiler rejects ends the run here with its typecheck issues alone, as
+# golangci-lint, which prints no other linter's issues then.)
+fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], perrs: [Str], warnings: [Str], fix: Bool, package_args: [Str], tm: Bool, t0: Float) throws:
+  # (--fix: what was fixed isn't printed; the rest is, as found before the files changed, as
+  # golangci-lint's fixer does)
   if fix and perrs.len == 0:
-    if apply_fixes(fs, os, ffi, c, all, package_args)?: return
+    let fixed = apply_fixes(fs, os, ffi, c, all, package_args)?
+    if fixed.len > 0:
+      var rest: [proc.Iss] = []
+      for ii in 0..all.len:
+        if not (ii in fixed): rest.push(proc.dup(all[ii]))
+      all = rest
   for e in perrs: eprint("level=error msg=\"[linters_context] typechecking error: " + e + "\"")
   var wi = 0
   while wi + 1 < warnings.len:

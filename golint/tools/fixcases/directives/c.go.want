@@ -9,8 +9,9 @@ func G(x int) int {
 
 		y++
 	}
+	//nolint:misspell
 	y += 2
-	z := y
+	z := y // nolint:misspell // why
 	w := z //nolint:misspell,errcheck // two
 	return w
 }

@@ -3040,6 +3040,9 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_pfv, &g.pf_vt)
   var s_pfo: [Int] = []
   swap(&s_pfo, &g.pf_off)
+  # (an `if k in m:` entry found in the enclosing function is a local there: if_chain)
+  var s_kent: [Str] = []
+  swap(&s_kent, &g.known_ents)
   let s_ind = g.ind
   let s_par = g.par_on
   let s_fails = g.fails
@@ -3145,6 +3148,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_pfe, &g.pf_ev)
   swap(&s_pfv, &g.pf_vt)
   swap(&s_pfo, &g.pf_off)
+  swap(&s_kent, &g.known_ents)
   g.ind = s_ind
   g.par_on = s_par
   g.fails = s_fails
