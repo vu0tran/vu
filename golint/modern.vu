@@ -26,7 +26,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators", "stringsbuilder"]
 
 type Md:
   pi: Int
@@ -126,6 +126,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   if "stringscutprefix" in on: stringscutprefix(&g, fs, &l, p, &md)
   if "atomictypes" in on and vet.imports(g, pi, "sync/atomic"): atomictypes(&g, fs, &l, p, &md, c)
   if "stditerators" in on: stditerators(&g, fs, &l, p, &md)
+  if "stringsbuilder" in on and not within(g.pk[pi].path, "strings") and not within(g.pk[pi].path, "runtime"): stringsbuilder(&g, fs, &l, p, &md)
   if "reflecttypefor" in on: reflecttypefor(&g, fs, &l, p, &md)
   if "testingcontext" in on: testingcontext(&g, fs, &l, p, &md)
   if "plusbuild" in on: plusbuild(g, &l, p, md, roots)
@@ -3015,3 +3016,123 @@ fn si_choose(var g: tc.Prog, fs: Fs, var md: Md, r: SiRow, body: Int, loop: Int,
   let fi = g.pk[pi].t.file[loop]
   let bpos = g.pk[pi].t.pos[body]
   return SiName(fresh_name_used(&g, fs, &md, fi, bpos, body, g.pk[pi].t.pos[loop], r.elem), -1)
+
+# ---- stringsbuilder (s += x in a loop -> strings.Builder)
+
+fn empty_str(var g: tc.Prog, fs: Fs, pi: Int, e: Int) -> Bool:
+  if not tc.is_const(&g, fs, pi, e): return false
+  let v = tc.const_val(&g, fs, pi, g.pk[pi].t.file[e], e, -1, 0)
+  return v.k == 2 and v.s == ""
+
+fn stringsbuilder(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  var cands: [Int] = []
+  for ni in 0..md.nodes.len:
+    let n = md.nodes[ni]
+    if g.pk[pi].t.k[n] != ast.N_ASSIGN or g.pk[pi].t.f[n] != scan.T_ADD_ASSIGN: continue
+    let lhs = ast.item(g.pk[pi].t, g.pk[pi].t.a[n], 0)
+    if g.pk[pi].t.k[lhs] != ast.N_IDENT: continue
+    let v = g.pk[pi].use[lhs]
+    if v < 0 or g.ok[v] != tc.O_VAR or g.opkg[v] != pi or v in cands: continue
+    let d = g.onode[v]
+    if d <= 0 or d >= md.par.len: continue
+    let dp = md.par[d]
+    if dp <= 0 or g.pk[pi].t.k[dp] == ast.N_FIELD: continue
+    if enclosing_func(g.pk[pi].t, md, d) <= 0: continue
+    if tc.obj_type(&g, fs, v) != tc.B_STRING: continue
+    cands.push(v)
+  # (in lexical order)
+  var keyed: [Int] = []
+  for i in 0..cands.len:
+    let d = g.onode[cands[i]]
+    keyed.push((g.pk[pi].t.file[d] * 4294967296 + g.pk[pi].t.pos[d]) * 1048576 + i)
+  keyed.sort()
+  var order: [Int] = []
+  for k in keyed: order.push(k % 1048576)
+  var last_file = -1
+  var last_end = -1
+  for oi in order:
+    let v = cands[oi]
+    let d = g.onode[v]
+    let fi = g.pk[pi].t.file[d]
+    if fi == last_file and g.pk[pi].t.pos[d] < last_end: continue
+    if p.test[fi]: continue
+    let r = sb_cand(&g, fs, &md, p, v)
+    if r.len == 0: continue
+    last_file = fi
+    last_end = r[1]
+    report(&l, fi, r[0], "stringsbuilder", "using string += string in a loop is inefficient", md.fjson)
+
+# [report offset, end of the last edit] with the fix in md.fjson, or []
+fn sb_cand(var g: tc.Prog, fs: Fs, var md: Md, p: pkg.Pkg, v: Int) -> [Int]:
+  let pi = md.pi
+  let d = g.onode[v]
+  let fi = g.pk[pi].t.file[d]
+  let dp = md.par[d]
+  let vpos = g.pk[pi].t.pos[d]
+  let name = g.oname[v] + ""
+  var eds: [Ed] = []
+  var post: [Ed] = []
+  if g.pk[pi].t.k[dp] == ast.N_ASSIGN and in_list(g.pk[pi].t, g.pk[pi].t.a[dp], d) and ast.count(g.pk[pi].t, g.pk[pi].t.a[dp]) == 1:
+    let bp = md.par[dp]
+    if bp <= 0: return []
+    let bk = g.pk[pi].t.k[bp]
+    if bk != ast.N_BLOCK and bk != ast.N_CASE and bk != ast.N_COMM: return []
+    let im = add_import(&g, fs, &md, p, fi, "strings", "strings", "Builder", vpos)
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    let rhs = ast.item(g.pk[pi].t, g.pk[pi].t.b[dp], 0)
+    if empty_str(&g, fs, pi, rhs):
+      eds.push(ed(g.pk[pi].t.pos[dp], g.pk[pi].t.end[dp], "var " + name + " " + im.prefix + "Builder"))
+    else:
+      eds.push(ed(g.pk[pi].t.pos[dp], g.pk[pi].t.pos[rhs], "var " + name + " " + im.prefix + "Builder; " + name + ".WriteString("))
+      eds.push(ed(g.pk[pi].t.end[dp], g.pk[pi].t.end[dp], ")"))
+  elif g.pk[pi].t.k[dp] == ast.N_VALUESPEC and ast.count(g.pk[pi].t, g.pk[pi].t.a[dp]) == 1:
+    let gd = md.par[dp]
+    if gd <= 0 or g.pk[pi].t.k[gd] != ast.N_GENDECL: return []
+    let specs = ast.items(g.pk[pi].t, g.pk[pi].t.a[gd])
+    if specs.len == 0 or specs[specs.len - 1] != dp: return []
+    let im = add_import(&g, fs, &md, p, fi, "strings", "strings", "Builder", vpos)
+    for e in im.eds: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+    let nend = g.pk[pi].t.end[d]
+    var init = nend
+    if g.pk[pi].t.b[dp] > 0: init = g.pk[pi].t.end[g.pk[pi].t.b[dp]]
+    eds.push(ed(nend, init, " " + im.prefix + "Builder"))
+    var vals: [Int] = []
+    if g.pk[pi].t.c[dp] > 0: vals = ast.items(g.pk[pi].t, g.pk[pi].t.c[dp])
+    if vals.len > 0 and not empty_str(&g, fs, pi, vals[0]):
+      if g.pk[pi].t.s[gd] == 1:
+        eds.push(ed(init, init, ")"))
+        eds.push(ed_del(g.pk[pi].t.end[vals[0]], g.pk[pi].t.end[gd]))
+      eds.push(ed(init, g.pk[pi].t.pos[vals[0]], "; " + name + ".WriteString("))
+      eds.push(ed(g.pk[pi].t.end[vals[0]], g.pk[pi].t.end[vals[0]], ")"))
+    else: eds.push(ed_del(init, g.pk[pi].t.end[dp]))
+  else: return []
+  var loops = 0
+  var loop_asg = -1
+  var rvalue = false
+  for u0 in obj_uses(g, &md, v):
+    let u = unparen_up(g, md, u0)
+    let up = md.par[u]
+    if up > 0 and g.pk[pi].t.k[up] == ast.N_ASSIGN and in_list(g.pk[pi].t, g.pk[pi].t.a[up], u):
+      if rvalue: return []
+      if g.pk[pi].t.f[up] != scan.T_ADD_ASSIGN: return []
+      var x = md.par[up]
+      var in_loop = false
+      while x > 0:
+        let xk = g.pk[pi].t.k[x]
+        if (xk == ast.N_FOR or xk == ast.N_RANGE) and g.pk[pi].t.file[x] == fi and g.pk[pi].t.pos[x] >= vpos: in_loop = true
+        x = md.par[x]
+      if in_loop:
+        loops += 1
+        if loop_asg < 0: loop_asg = up
+      let r0 = ast.item(g.pk[pi].t, g.pk[pi].t.b[up], 0)
+      eds.push(ed(g.pk[pi].t.end[ast.item(g.pk[pi].t, g.pk[pi].t.a[up], 0)], g.pk[pi].t.pos[r0], ".WriteString("))
+      post.push(ed(g.pk[pi].t.end[up], g.pk[pi].t.end[up], ")"))
+    elif up > 0 and g.pk[pi].t.k[up] == ast.N_UNARY and g.pk[pi].t.f[up] == scan.T_AND: return []
+    else:
+      rvalue = true
+      eds.push(ed(g.pk[pi].t.end[u], g.pk[pi].t.end[u], ".String()"))
+  if not rvalue or loops == 0: return []
+  for e in post: eds.push(Ed(e.pos, e.end, e.text + "", e.null))
+  md.fjson = fix_json("Replace string += string with strings.Builder", eds)
+  return [g.pk[pi].t.pos[loop_asg], eds[eds.len - 1].end]
