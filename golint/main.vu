@@ -1602,6 +1602,10 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     for nm in rc.order:
       if nm in rc.rules and not revive.implemented(nm): rskip.push(nm + "")
   var gskip: [Str] = []
+  let t2b = tail2.build_err(c)
+  if t2b != "":
+    eprint("level=error msg=\"[linter] " + t2b + "\"")
+    exit(3)
   if cfg.is_enabled(c, "gocritic"):
     let gc = gocritic.conf_of(c)
     for w in gc.warns: eprint("level=warning msg=\"[linters_context] " + w + "\"")

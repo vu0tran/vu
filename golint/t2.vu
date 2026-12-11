@@ -284,3 +284,9 @@ fn node_str(src: Str, g: tc.Prog, pi: Int, n: Int) -> Str:
   var s = out[pre.len..out.len]
   while s.endswith("\n"): s = s[0..s.len - 1]
   return s
+
+# the package's files (their N_FILE nodes), copied out of g
+fn roots(g: tc.Prog, pi: Int) -> [Int]:
+  var out: [Int] = []
+  for r in g.pk[pi].roots: out.push(r)
+  return out
