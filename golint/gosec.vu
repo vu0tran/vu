@@ -28,6 +28,23 @@ type Conf:
   bad_sev: Str = ""
   bad_conf: Str = ""
 
+# gosec's SSA analyzers (analyzers.Generate's default list), which vgolint doesn't have
+fn ssa_analyzers() -> [Str]:
+  return ["G113", "G115", "G118", "G119", "G120", "G121", "G122", "G123", "G124", "G602", "G407", "G408", "G701", "G702", "G703", "G704", "G705", "G706", "G707", "G708", "G709", "G710"]
+
+# The analyzers the settings leave on (includes, then excludes, as createAnalyzerFilters): not run.
+fn missing(c: cfg.Cfg) -> [Str]:
+  let d = c.d
+  let s = cfg.lsettings(c, "gosec")
+  let inc = doc.strs_of(d, doc.get(d, s, "includes"))
+  let exc = doc.strs_of(d, doc.get(d, s, "excludes"))
+  var out: [Str] = []
+  for a in ssa_analyzers():
+    if inc.len > 0 and not (a in inc): continue
+    if exc.len > 0 and a in exc: continue
+    out.push(a)
+  return out
+
 # a scalar as fmt's %v prints what viper read (true/false for YAML booleans)
 fn scalar_v(d: doc.Doc, n: Int) -> Str:
   if n < 0 or d.kind[n] != doc.K_SCALAR: return ""
