@@ -1,0 +1,205 @@
+# golangci-lint 2.14.0's `migrate` command (pkg/commands/migrate.go): find and read the v1 config as
+# its loaders do, check it, write the backup and the v2 file, and print the same messages.
+
+import cfg
+import doc
+import migrate
+import menc
+import cli
+import jschema
+
+# The lipgloss box callForAction prints (always with these colors: lipgloss writes to a buffer).
+fn donation_box() -> Str:
+  let esc = str([byte(27)])
+  let b = esc + "[38;5;161m"
+  let r = esc + "[m"
+  let w = 75
+  var lines: [Str] = []
+  lines.push(b + "╭" + migrate.rep("─", w) + "╮" + r)
+  let body = ["", esc + "[1mWe need you!" + esc + "[m", "", "Donations help fund the ongoing development and maintenance of this tool.", "If golangci-lint has been useful to you, please consider contributing.", "", "Donate now: https://donate.golangci.org", ""]
+  let vis = ["", "We need you!", "", "Donations help fund the ongoing development and maintenance of this tool.", "If golangci-lint has been useful to you, please consider contributing.", "", "Donate now: https://donate.golangci.org", ""]
+  for i in 0..body.len:
+    let pad = w - vis[i].len
+    let left = pad / 2
+    lines.push(b + "│" + r + migrate.rep(" ", left) + body[i] + migrate.rep(" ", pad - left) + b + "│" + r)
+  lines.push(b + "╰" + migrate.rep("─", w) + "╯" + r)
+  return "\n".join(lines)
+
+fn ext_of(p: Str) -> Str:
+  var i = p.len - 1
+  while i >= 0 and p[i] != '/':
+    if p[i] == '.': return p[i..p.len]
+    i -= 1
+  return ""
+
+fn base_of(p: Str) -> Str:
+  let s = cfg.rfind_slash(p)
+  return p[s + 1..p.len]
+
+# The first YAML document of src (yaml.v3 reads only that one), with "--- " before content dropped;
+# has_doc is false when the stream has none (only comments and blank lines: io.EOF).
+fn first_doc(src: Str, var has_doc: Bool, var line: Int) -> Str:
+  var out: [Str] = []
+  var started = false
+  has_doc = false
+  var ln = 0
+  for l0 in src.split("\n"):
+    ln += 1
+    var l = l0 + ""
+    if l.endswith("\r"): l = l[0..l.len - 1]
+    let marker = l == "---" or l.startswith("--- ") or l.startswith("---\t")
+    if marker or l == "..." or l.startswith("... "):
+      if started or l.startswith("..."): break
+      started = true
+      has_doc = true
+      let rest = l[3..l.len].strip()
+      if rest.len > 0 and not rest.startswith("#"):
+        out.push(rest)
+        line = ln
+      continue
+    let st = l.strip()
+    if st.len > 0 and not st.startswith("#") and not (st.startswith("%") and not started):
+      if line == 0: line = ln
+      started = true
+      has_doc = true
+    out.push(l)
+  return "\n".join(out)
+
+# yaml.v3's tag for a root scalar viper can't unmarshal into a map, as its error shows it.
+fn root_tag(t: migrate.MT, n: Int) -> Str:
+  let k = t.kind[n]
+  if k == migrate.K_SEQ: return "!!seq"
+  let txt = t.text[n]
+  var tag = "!!str"
+  if k == migrate.K_BOOL: tag = "!!bool"
+  elif k == migrate.K_INT or k == migrate.K_UINT: tag = "!!int"
+  elif k == migrate.K_FLOAT: tag = "!!float"
+  elif k == migrate.K_TIME: tag = "!!timestamp"
+  return tag + " `" + txt + "`"
+
+fn terminated(msg: Str):
+  eprint("The command is terminated due to an error: " + msg)
+  exit(3)
+
+fn info(on: Bool, msg: Str):
+  if on: eprint("level=info msg=\"" + msg.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
+
+# BaseLoader.getConfigSearchPaths, as -v shows them.
+fn search_paths(cwd: Str, home: Str) -> Str:
+  var paths: [Str] = ["./"]
+  var cur = cwd + ""
+  while true:
+    paths.push(cur + "")
+    let parent = cfg.dir_of(cur)
+    if parent == cur: break
+    cur = parent
+  if home.len > 0 and not (home in paths): paths.push(home + "")
+  return "[" + " ".join(paths) + "]"
+
+fn warn(msg: Str):
+  eprint("level=warning msg=\"" + msg.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
+
+fn run(p: cli.P, fs: Fs, os: Os, cwd: Str, fstat: fn(Str) -> Int, wmode: fn(Str, Str, Int) -> Str):
+  let config = cli.flag(p, "config")
+  let no_config = cli.flag(p, "no-config") == "true"
+  let format = cli.flag(p, "format")
+  let verbose = cli.flag(p, "verbose") == "true"
+  info(verbose, "golangci-lint has version 2.14.0 built with vgolint (Vu) from vu on 2026-11-24")
+  let home = os.env("HOME")
+  # persistentPreRunE: the BaseLoader, then fakeloader.Load
+  if no_config and config.len > 0: terminated("can't load config: can't parse --config option: can't combine option --config and --no-config")
+  var file = ""
+  if not no_config:
+    if config.len > 0:
+      file = config + ""
+      if file == "~" or file.startswith("~/"): file = home + file[1..file.len]
+    else:
+      info(verbose, "[config_reader] Config search paths: " + search_paths(cwd, home))
+      file = cfg.find_config(fs, cwd, home, "")
+  if file.len == 0:
+    warn("No config file detected")
+    exit(6)
+  let ext = ext_of(file)
+  let vext = doc.lower(ext)
+  let src = fs.read(file) else ""
+  if not fs.exists(file): terminated("can't load config: can't read viper config: open " + file + ": no such file or directory")
+  if not (vext in ["", ".json", ".toml", ".yaml", ".yml"]): terminated("can't load config: can't read viper config: Unsupported Config Type \"" + vext[1..vext.len] + "\"")
+  var has_doc = true
+  var root_line = 0
+  var ysrc = src
+  if vext != ".toml" and vext != ".json": ysrc = first_doc(src, &has_doc, &root_line)
+  let vd = doc.parse_file(".yaml" if vext == "" else vext, ysrc)
+  if vd.err.len > 0: terminated("can't load config: can't read viper config: While parsing config: " + vd.err)
+  if vext == ".json" and vd.kind[vd.root] != doc.K_MAP and vd.kind[vd.root] != doc.K_NULL:
+    # (encoding/json into viper's map)
+    let k = vd.kind[vd.root]
+    var what = "array" if k == doc.K_SEQ else "string"
+    if k == doc.K_SCALAR and not vd.quoted[vd.root]: what = "bool" if vd.text[vd.root] in ["true", "false"] else "number"
+    terminated("can't load config: can't read viper config: While parsing config: json: cannot unmarshal " + what + " into Go value of type map[string]interface {{}}")
+  info(verbose, "[config_reader] Used config file " + cfg.shortest_rel(cwd, file))
+  if not (vext in [".json", ".toml", ".yaml", ".yml"]): terminated("unsupported file type: " + ext)
+  var t = migrate.new_mt()
+  t.toml = vext == ".toml"
+  if vext == ".json": ysrc = first_doc(src, &has_doc, &root_line)
+  let d = doc.parse_file(".yaml" if vext == ".json" else vext, ysrc)
+  if d.err.len > 0:
+    let kind = "TOML" if t.toml else "YAML"
+    terminated(kind + " decode file " + file + ": " + d.err)
+  let raw = migrate.from_doc(&t, d, d.root)
+  if not t.toml and t.kind[raw] != migrate.K_MAP and t.kind[raw] != migrate.K_NIL:
+    terminated("can't load config: can't read viper config: While parsing config: yaml: unmarshal errors:\n  line {root_line}: cannot unmarshal " + root_tag(t, raw) + " into map[string]interface {{}}")
+  var old = -1
+  if t.kind[raw] == migrate.K_MAP:
+    old = migrate.decode(&t, raw, "Config", "")
+  if old < 0: old = migrate.new_struct(&t, "Config")
+  if t.errs.len > 0: terminated("decoding configuration file: decoding failed due to the following error(s):\n\n" + "\n".join(t.errs))
+  # preRunE
+  if not (doc.lower(format) in ["", "yml", "yaml", "toml", "json"]): terminated("unsupported format: " + format)
+  let ver = migrate.deref_str(t, migrate.get(t, old, "Version"))
+  if ver != "": terminated("configuration version is already set: " + ver)
+  if cli.flag(p, "skip-validation") != "true":
+    info(verbose, "Validating v1 configuration file: " + file)
+    if not has_doc and not t.toml: terminated("[" + file + "] validate: [" + file + "] YAML decode: EOF")
+    let verr = jschema.validate(t, raw)
+    if verr != "":
+      eprint(verr)
+      terminated("the configuration contains invalid elements")
+  # execute: the backup
+  let mode = fstat(file)
+  let sl = cfg.rfind_slash(file)
+  let dir = "." if sl < 0 else ("/" if sl == 0 else file[0..sl])
+  let bck_path = cfg.clean_path(dir + "/" + base_of(file)[0..base_of(file).len - ext.len] + ".bck" + ext)
+  info(verbose, "Saving the v1 configuration to: " + bck_path)
+  let berr = wmode(bck_path, src, mode)
+  if berr != "": terminated(berr)
+  warn("The configuration comments are not migrated.")
+  warn("Details about the migration: https://golangci-lint.run/docs/product/migration-guide/")
+  info(verbose, "Migrating v1 configuration file: " + file)
+  var dext = ext
+  if format != "": dext = "." + format
+  if migrate.deref_str(t, migrate.get(t, migrate.get(t, old, "Run"), "Timeout")) not in ["", "0"]:
+    warn("The configuration `run.timeout` is ignored. By default, in v2, the timeout is disabled.")
+  let nc = migrate.to_config(&t, old)
+  let dst = file[0..file.len - ext.len] + dext
+  let lext = doc.lower(dext)
+  var out = ""
+  if lext == ".yml" or lext == ".yaml": out = menc.yaml(t, nc)
+  elif lext == ".toml":
+    var terr = ""
+    out = menc.toml(t, nc, &terr)
+    if terr != "":
+      wmode(dst, "", -1)
+      if doc.lower(ext) != lext: fs.remove(file) else 0
+      terminated("saving configuration file: " + terr)
+  elif lext == ".json":
+    var jerr = ""
+    out = menc.json(t, nc, &jerr)
+    if jerr != "":
+      wmode(dst, "", -1)
+      if doc.lower(ext) != lext: fs.remove(file) else 0
+      terminated("saving configuration file: " + jerr)
+  let werr = wmode(dst, out, -1)
+  if doc.lower(ext) != lext: fs.remove(file) else 0
+  if werr != "": terminated("saving configuration file: " + werr)
+  info(verbose, "Migration done: " + dst)
+  print(donation_box())

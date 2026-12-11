@@ -1,0 +1,255 @@
+# golangci-lint's commands as cobra runs them: which command the arguments name, pflag's parsing
+# of that command's flags (read from its help text), -h, argument checks, and how an error is
+# reported (cobra's "Error:" line and usage, as each command silences them, then main's line).
+
+import clihelp
+
+type P:
+  path: Str          # the command ("" for the root, "config path", ...)
+  start: Int         # where its flags and arguments begin in argv
+  names: [Str]       # the flags set, in order
+  vals: [Str]
+  args: [Str]
+  err: Str
+
+fn subcommands(path: Str) -> [Str]:
+  if path == "": return ["cache", "completion", "config", "custom", "fmt", "formatters", "help", "linters", "migrate", "run", "version"]
+  if path == "cache": return ["clean", "status"]
+  if path == "completion": return ["bash", "fish", "powershell", "zsh"]
+  if path == "config": return ["path", "verify"]
+  if path == "help": return ["formatters", "linters"]
+  return []
+
+# The command argv names: leading words that are subcommands.
+fn find(argv: [Str], var start: Int) -> Str:
+  var path = ""
+  var i = 1
+  while i < argv.len and argv[i] in subcommands(path):
+    path = argv[i] if path == "" else path + " " + argv[i]
+    i += 1
+  start = i
+  return path
+
+fn help_text(path: Str) -> Str:
+  return clihelp.help(path)
+
+# The usage cobra prints after an error: the help from "Usage:" on.
+fn usage(path: Str) -> Str:
+  let h = clihelp.help(path)
+  let i = h.find("Usage:")
+  return h[i..h.len]
+
+# A flag of the command's help: "long|short|type" ("bool" when it takes no value).
+fn specs(path: Str) -> [Str]:
+  var out: [Str] = []
+  for line in clihelp.help(path).split("\n"):
+    if not line.startswith("  -") and not line.startswith("      --"): continue
+    var s = line.strip()
+    var short = ""
+    if s.startswith("-") and not s.startswith("--"):
+      short = s[1..2]
+      s = s[4..s.len]
+    let sp = s.find(" ")
+    let long = s[2..sp] if sp >= 0 else s[2..s.len]
+    var ty = "bool"
+    if sp >= 0 and s[sp + 1] != ' ':
+      let rest = s[sp + 1..s.len]
+      let e = rest.find(" ")
+      ty = rest[0..e] if e >= 0 else rest
+    out.push(long + "|" + short + "|" + ty)
+  return out
+
+fn spec_of(specs: [Str], long: Str, short: Str) -> [Str]:
+  for s in specs:
+    let p = s.split("|")
+    if (long != "" and p[0] == long) or (short != "" and p[1] == short): return p
+  return []
+
+fn parse_bool(v: Str) -> Str:
+  if v in ["1", "t", "T", "TRUE", "true", "True"]: return "true"
+  if v in ["0", "f", "F", "FALSE", "false", "False"]: return "false"
+  return ""
+
+fn label(sp: [Str]) -> Str:
+  if sp[1] != "": return "-" + sp[1] + ", --" + sp[0]
+  return "--" + sp[0]
+
+fn set(var p: P, sp: [Str], val: Str) -> Bool:
+  var v = val + ""
+  if sp[2] == "bool":
+    v = parse_bool(val)
+    if v == "":
+      p.err = "invalid argument \"" + val + "\" for \"" + label(sp) + "\" flag: strconv.ParseBool: parsing \"" + val + "\": invalid syntax"
+      return false
+  p.names.push(sp[0] + "")
+  p.vals.push(v)
+  return true
+
+# pflag's parsing of argv[start..] with the command's flags; p.err is its error.
+fn parse_with(argv: [Str], start: Int, path: Str, specs: [Str]) -> P:
+  var p = P(path + "", start, [], [], [], "")
+  var i = start
+  while i < argv.len:
+    let a = argv[i]
+    i += 1
+    if a == "--":
+      while i < argv.len:
+        p.args.push(argv[i] + "")
+        i += 1
+      break
+    if a.len < 2 or a[0] != '-':
+      p.args.push(a + "")
+      continue
+    if a.startswith("--"):
+      var name = a[2..a.len]
+      if name.len == 0 or name[0] == '-' or name[0] == '=':
+        p.err = "bad flag syntax: " + a
+        return p
+      var val = ""
+      var has = false
+      let eq = name.find("=")
+      if eq >= 0:
+        val = name[eq + 1..name.len]
+        name = name[0..eq]
+        has = true
+      let sp = spec_of(specs, name, "")
+      if sp.len == 0:
+        p.err = "unknown flag: --" + name
+        return p
+      if sp[2] == "bool":
+        if not has: val = "true"
+      elif not has:
+        if i >= argv.len:
+          p.err = "flag needs an argument: " + a
+          return p
+        val = argv[i] + ""
+        i += 1
+      if not set(&p, sp, val): return p
+      continue
+    var j = 1
+    while j < a.len:
+      let c = a[j..j + 1]
+      let sp = spec_of(specs, "", c)
+      if sp.len == 0:
+        p.err = "unknown shorthand flag: '" + c + "' in -" + a[j..a.len]
+        return p
+      if j + 1 < a.len and a[j + 1] == '=':
+        if not set(&p, sp, a[j + 2..a.len]): return p
+        break
+      if sp[2] == "bool":
+        if not set(&p, sp, "true"): return p
+        j += 1
+        continue
+      var val = ""
+      if j + 1 < a.len: val = a[j + 1..a.len]
+      else:
+        if i >= argv.len:
+          p.err = "flag needs an argument: '" + c + "' in -" + c
+          return p
+        val = argv[i] + ""
+        i += 1
+      if not set(&p, sp, val): return p
+      break
+  return p
+
+fn parse(argv: [Str], start: Int, path: Str) -> P:
+  return parse_with(argv, start, path, specs(path))
+
+# A flag's last value ("" when not set); a slice flag's values, comma-split, in order.
+fn flag(p: P, name: Str) -> Str:
+  var v = ""
+  for i in 0..p.names.len:
+    if p.names[i] == name: v = p.vals[i]
+  return v
+
+fn has(p: P, name: Str) -> Bool:
+  return name in p.names
+
+fn list(p: P, name: Str) -> [Str]:
+  var out: [Str] = []
+  for i in 0..p.names.len:
+    if p.names[i] == name and p.vals[i].len > 0:
+      for x in p.vals[i].split(","): out.push(x + "")
+  return out
+
+# cobra's report of an error from a command, then main's line; exit 3.
+fn report(path: Str, msg: Str):
+  let silent = path in ["config verify", "migrate"]
+  let no_usage = path in ["custom", "fmt", "formatters", "linters", "run"]
+  if not silent:
+    eprint("Error: " + msg)
+    if not no_usage: eprint(usage(path))
+  eprint("The command is terminated due to an error: " + msg)
+  exit(3)
+
+fn root_fail(msg: Str):
+  eprint("The command is terminated due to an error: can't parse args: " + msg)
+  exit(3)
+
+# setupLogger's forceRootParsePersistentFlags: --help, --verbose and --color read from all of argv
+# first (other flags ignored, short ones but -h and -v turned into an unknown --potato), then
+# --color checked.
+fn preparse(argv: [Str]):
+  var color = "auto"
+  var i = 1
+  while i < argv.len:
+    var a = argv[i]
+    i += 1
+    if a == "--": break
+    if a.len < 2 or a[0] != '-': continue
+    if a[1] != '-' and a[1] != 'h' and a[1] != 'v': a = "--potato"
+    if a.startswith("--"):
+      var name = a[2..a.len]
+      if name.len == 0 or name[0] == '-' or name[0] == '=': root_fail("bad flag syntax: " + a)
+      var val = ""
+      var has = false
+      let eq = name.find("=")
+      if eq >= 0:
+        val = name[eq + 1..name.len]
+        name = name[0..eq]
+        has = true
+      if name == "help" or name == "verbose":
+        if has and parse_bool(val) == "": root_fail("invalid argument \"" + val + "\" for \"-" + name[0..1] + ", --" + name + "\" flag: strconv.ParseBool: parsing \"" + val + "\": invalid syntax")
+      elif name == "color":
+        if not has:
+          if i >= argv.len: root_fail("flag needs an argument: " + a)
+          val = argv[i] + ""
+          i += 1
+        color = val + ""
+      elif not has and i < argv.len and not argv[i].startswith("-"):
+        i += 1
+      continue
+    var j = 1
+    while j < a.len:
+      let c = a[j..j + 1]
+      if c != "h" and c != "v":
+        if not (a.len > j + 1 and a[j + 1] == '=') and j == a.len - 1 and i < argv.len and not argv[i].startswith("-"): i += 1
+        break
+      if j + 1 < a.len and a[j + 1] == '=':
+        let val = a[j + 2..a.len]
+        if parse_bool(val) == "":
+          let long = "help" if c == "h" else "verbose"
+          root_fail("invalid argument \"" + val + "\" for \"-" + c + ", --" + long + "\" flag: strconv.ParseBool: parsing \"" + val + "\": invalid syntax")
+        break
+      j += 1
+  if not (color in ["always", "auto", "never"]):
+    eprint("level=error msg=\"invalid value \\\"" + color + "\\\" for --color; must be 'always', 'auto', or 'never'\"")
+    exit(3)
+
+# What cobra does before the command runs: flag errors, -h, arguments. Returns the parsed flags; prints
+# the help and exits for -h (and for commands whose run is their help).
+fn prepare(argv: [Str]) -> P:
+  preparse(argv)
+  var start = 0
+  let path = find(argv, &start)
+  let p = parse(argv, start, path)
+  if p.err != "": report(path, p.err)
+  if flag(p, "help") == "true":
+    write(help_text(path))
+    exit(0)
+  if path == "completion":
+    write(help_text(path))
+    exit(0)
+  if p.args.len > 0 and not (path in ["run", "fmt"]):
+    report(path, "unknown command \"" + p.args[0] + "\" for \"golangci-lint" + ("" if path == "" else " " + path) + "\"")
+  return p
