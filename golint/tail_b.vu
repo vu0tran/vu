@@ -16,7 +16,7 @@ import tail_core
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -29,6 +29,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "gocheckcompilerdirectives"): gocheckcompilerdirectives(&l, p)
   if cfg.is_enabled(c, "gochecknoglobals"): gochecknoglobals(&g, fs, &l, p)
   if cfg.is_enabled(c, "godox"): godox(&l, p, c)
+  if cfg.is_enabled(c, "funcorder"): funcorder(g, &l, c, nodes)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:
@@ -814,3 +815,121 @@ fn alnum_adjacent(rest: Str) -> Bool:
   if cs.len == 0: return false
   let ch = chr(cs[0])
   return ch.is_alpha() or ch.is_digit() or (cs[0] >= 0x80 and ch.is_alnum())
+
+# ---- funcorder (manuelarte/funcorder v0.6.0)
+
+type FoHolder:
+  st: Int
+  ctors: [Int]
+  methods: [Int]
+
+fn fo_ident(t: ast.Ast, e: Int) -> Int:
+  if e <= 0: return -1
+  if t.k[e] == ast.N_STAR: return fo_ident(t, t.a[e])
+  if t.k[e] == ast.N_IDENT: return e
+  return -1
+
+fn fo_q(s: Str) -> Str:
+  return go_quote(s)
+
+fn funcorder(g: tc.Prog, var l: L, c: cfg.Cfg, nodes: [Int]):
+  let t = g.pk[l.pi].t
+  let f_ctor = tail_core.sbool(c, "funcorder", "constructor", true)
+  let f_meth = tail_core.sbool(c, "funcorder", "struct-method", true)
+  let f_alpha = tail_core.sbool(c, "funcorder", "alphabetical", false)
+  let f_func = tail_core.sbool(c, "funcorder", "function", false)
+  var names: [Str] = []
+  var hs: {Str: FoHolder} = {}
+  var tops: [Int] = []
+  var started = false
+  for ni in 0..nodes.len + 1:
+    let n = -1 if ni == nodes.len else nodes[ni]
+    let k = 0 if n < 0 else t.k[n]
+    if n < 0 or k == ast.N_FILE:
+      if started: fo_analyze(g, &l, t, names, hs, tops, f_ctor, f_meth, f_alpha, f_func)
+      started = true
+      names = []
+      hs = {}
+      tops = []
+      continue
+    if k == ast.N_FUNCDECL:
+      let name = tail_core.nm(t, t.b[n])
+      let recv = t.a[n]
+      if f_func and recv < 0: tops.push(n)
+      # (a constructor: exported, no receiver, named New... or Must..., its first result T or *T)
+      var ctor = -1
+      if recv < 0 and is_upper_start(name) and ast.count(t, t.c[t.c[n]]) > 0:
+        let ln = name.lower()
+        if (ln.startswith("new") and name.len > 3) or (ln.startswith("must") and name.len > 4):
+          ctor = fo_ident(t, t.b[ast.item(t, t.c[t.c[n]], 0)])
+      if ctor > 0:
+        let sn = tail_core.nm(t, ctor)
+        if not (sn in hs):
+          hs[sn] = FoHolder(-1, [], [])
+          names.push(sn + "")
+        hs[sn].ctors.push(n)
+        continue
+      if recv >= 0 and ast.count(t, recv) == 1:
+        let id = fo_ident(t, t.b[ast.item(t, recv, 0)])
+        if id > 0:
+          let sn = tail_core.nm(t, id)
+          if not (sn in hs):
+            hs[sn] = FoHolder(-1, [], [])
+            names.push(sn + "")
+          hs[sn].methods.push(n)
+    elif k == ast.N_TYPESPEC:
+      let sn = tail_core.nm(t, t.a[n])
+      if not (sn in hs):
+        hs[sn] = FoHolder(-1, [], [])
+        names.push(sn + "")
+      hs[sn].st = n
+
+fn fo_analyze(g: tc.Prog, var l: L, t: ast.Ast, names: [Str], hs: {Str: FoHolder}, tops: [Int], f_ctor: Bool, f_meth: Bool, f_alpha: Bool, f_func: Bool):
+  for sn in names:
+    let h = hs[sn]
+    if h.st < 0: continue
+    var ms: [Int] = []
+    for m in h.methods: ms.push(m)
+    ms.sort(key: fn(m) => t.pos[m])
+    let stn = fo_q(sn)
+    if f_ctor:
+      for i in 0..h.ctors.len:
+        let ct = h.ctors[i]
+        let cn = tail_core.nm(t, t.b[ct])
+        if t.pos[ct] < t.pos[h.st]: tail_core.report(g, &l, ct, t.pos[ct], "funcorder", "constructor " + fo_q(cn) + " for struct " + stn + " should be placed after the struct declaration")
+        if ms.len > 0 and t.pos[ct] > t.pos[ms[0]]: tail_core.report(g, &l, ct, t.pos[ct], "funcorder", "constructor " + fo_q(cn) + " for struct " + stn + " should be placed before struct method " + fo_q(tail_core.nm(t, t.b[ms[0]])))
+        if f_alpha and i < h.ctors.len - 1:
+          let nx = tail_core.nm(t, t.b[h.ctors[i + 1]])
+          if cn > nx: tail_core.report(g, &l, h.ctors[i + 1], t.pos[h.ctors[i + 1]], "funcorder", "constructor " + fo_q(nx) + " for struct " + stn + " should be placed before constructor " + fo_q(cn))
+    if f_meth:
+      var last = -1
+      for m in ms:
+        if not is_upper_start(tail_core.nm(t, t.b[m])): continue
+        if last < 0 or t.pos[last] < t.pos[m]: last = m
+      if last >= 0:
+        for m in ms:
+          if is_upper_start(tail_core.nm(t, t.b[m])) or t.pos[m] >= t.pos[last]: continue
+          tail_core.report(g, &l, m, t.pos[m], "funcorder", "unexported method " + fo_q(tail_core.nm(t, t.b[m])) + " for struct " + stn + " should be placed after the exported method " + fo_q(tail_core.nm(t, t.b[last])))
+      if f_alpha:
+        var ex: [Int] = []
+        var un: [Int] = []
+        for m in ms:
+          if is_upper_start(tail_core.nm(t, t.b[m])): ex.push(m)
+          else: un.push(m)
+        for grp in [ex, un]:
+          for i in 0..grp.len - 1:
+            let a = tail_core.nm(t, t.b[grp[i]])
+            let b = tail_core.nm(t, t.b[grp[i + 1]])
+            if a > b: tail_core.report(g, &l, grp[i + 1], t.pos[grp[i + 1]], "funcorder", "method " + fo_q(b) + " for struct " + stn + " should be placed before method " + fo_q(a))
+  if f_func:
+    var last = -1
+    for f in tops:
+      let fnm = tail_core.nm(t, t.b[f])
+      if fnm == "init" or not is_upper_start(fnm): continue
+      if last < 0 or t.pos[f] > t.pos[last]: last = f
+    if last < 0: return
+    for f in tops:
+      let fnm = tail_core.nm(t, t.b[f])
+      if fnm == "init": continue
+      if is_upper_start(fnm) or t.pos[f] >= t.pos[last]: continue
+      tail_core.report(g, &l, f, t.pos[f], "funcorder", "unexported function " + fo_q(fnm) + " should be placed after the exported function " + fo_q(tail_core.nm(t, t.b[last])))
