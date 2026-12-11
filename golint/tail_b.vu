@@ -29,7 +29,7 @@ import proc
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword", "decorder"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword", "decorder", "embeddedstructfieldcheck"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -54,6 +54,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "dupl"): dupl.dupl(g, &l, p, c)
   if cfg.is_enabled(c, "dupword"): dupword.dupword(g, &l, p, c)
   if cfg.is_enabled(c, "decorder"): tail_b2.decorder(g, &l, p, c)
+  if cfg.is_enabled(c, "embeddedstructfieldcheck"): tail_b2.esfc(g, &l, p, c)
   tail_core.flush(&l, &issues)
 
 fn abs_file(c: cfg.Cfg, p: pkg.Pkg, fi: Int) -> Str:

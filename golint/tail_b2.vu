@@ -12,6 +12,7 @@ import re
 import proc
 import tail_core
 import scan
+import deprecated
 from tail_core import L
 
 # One directive line: its verb (the block's, inside a block), its tokens (without the verb at the
@@ -986,6 +987,65 @@ fn dec_preorder(t: ast.Ast, root: Int) -> [Int]:
     let n = st.pop()
     let k = t.k[n]
     if k == ast.N_FUNCDECL or k == ast.N_GENDECL: out.push(n)
+    if k == ast.N_LIST:
+      var i = t.b[n] - 1
+      while i >= 0:
+        st.push(t.L[t.a[n] + i])
+        i -= 1
+      continue
+    for x in [t.d[n], t.c[n], t.b[n], t.a[n]]:
+      if x > 0: st.push(x)
+  return out
+
+# ---- embeddedstructfieldcheck (manuelarte/embeddedstructfieldcheck v0.4.0)
+
+fn esfc(g: tc.Prog, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  let LN = "embeddedstructfieldcheck"
+  let t = g.pk[pi].t
+  let empty_line = tail_core.sbool(c, LN, "empty-line", true)
+  let forbid = tail_core.sbool(c, LN, "forbid-mutex", false)
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    let src = p.srcs[fi]
+    let cm = p.comments[fi]
+    let ls = p.lines[fi]
+    for st in dec_kind(t, g.pk[pi].roots[fi], ast.N_STRUCTTYPE):
+      var last_emb = -1
+      var first_reg = -1
+      var misplaced = false
+      for f in ast.items(t, t.a[st]):
+        if t.a[f] <= 0 or ast.count(t, t.a[f]) == 0:
+          if forbid:
+            var ty = t.b[f]
+            if t.k[ty] == ast.N_STAR: ty = t.a[ty]
+            if t.k[ty] == ast.N_SELECTOR and t.k[t.a[ty]] == ast.N_IDENT:
+              let pk = tail_core.nm(t, t.a[ty])
+              let sel = tail_core.nm(t, t.b[ty])
+              if pk == "sync" and (sel == "Mutex" or sel == "RWMutex"): tail_core.report(g, &l, ty, t.pos[ty], LN, pk + "." + sel + " should not be embedded")
+          last_emb = f
+          if first_reg >= 0:
+            tail_core.report(g, &l, f, t.pos[f], LN, "embedded fields should be listed before regular fields")
+            misplaced = true
+            break
+        elif first_reg < 0: first_reg = f
+      if misplaced or not empty_line or last_emb < 0 or first_reg < 0: continue
+      let line = pkg.line_of(ls, t.end[last_emb])
+      var at = t.pos[first_reg]
+      let dg = deprecated.doc_group(src, cm, t.pos[first_reg])
+      if dg.len > 0: at = cm[dg[0]]
+      if pkg.line_of(ls, at) != line + 2:
+        let fix = ",\"SuggestedFixes\":[{{\"Message\":\"adding extra line separating embedded fields from regular fields\",\"TextEdits\":[{{\"Pos\":{at},\"End\":{at},\"NewText\":\"" + b64encode("\n\n") + "\"}}]}}]"
+        l.out.push(pkg.Issue(fi, t.pos[last_emb], LN, "there must be an empty line separating embedded fields from regular fields", l.out.len, -1, "", false, fix))
+
+# The file's nodes of kind k in ast.Inspect's order
+fn dec_kind(t: ast.Ast, root: Int, kind: Int) -> [Int]:
+  var out: [Int] = []
+  var st = [root]
+  while st.len > 0:
+    let n = st.pop()
+    let k = t.k[n]
+    if k == kind: out.push(n)
     if k == ast.N_LIST:
       var i = t.b[n] - 1
       while i >= 0:
