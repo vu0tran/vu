@@ -16981,3 +16981,15 @@ gcc's register choice. Now each copy is followed by an empty `asm volatile` that
 address and clobbers memory: 7 references at each level. The global ring (a guess, wrong) is gone.
 Checked: run_quick on 153 panic, leak and move tests; try.sh on 4652. Not reproduced on Linux here
 (no Linux machine; LeakSanitizer doesn't run on macOS): CI is the check.
+
+## LeakSanitizer at a panic: a global copy of moved values too (branch vu-lsan-keep3)
+
+Targeted 4652 still failed now and then on x86-64 Linux after the thread-local keep ring's stores were
+kept (PR 54): it passed on PR 56's run and failed on PR 49's, at the same commit of main. Its main runs
+on a thread of its own, and that thread's thread-local copy was apparently not found by LeakSanitizer
+there (not reproduced on this Mac, which has no LeakSanitizer). ASan builds now also copy each moved
+value into a global ring of 64 slots (an atomic index; LeakSanitizer always scans globals), with the same
+empty asm so the stores survive. Release builds are unchanged. Checked: clang -O2 with
+`-D__SANITIZE_ADDRESS__` keeps the global stores (merged into `__MergedGlobals`); try.sh on 4652 is clean
+under ASan and UBSan with no new C warnings; run_quick on the 228 panic, leak and move tests passed. Linux
+CI is the real check.

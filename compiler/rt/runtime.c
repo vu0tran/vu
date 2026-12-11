@@ -1355,8 +1355,14 @@ VU_G __thread unsigned vu_mv_k;
    is written but never read loses every store to dead-store elimination (clang -O2 emitted no reference
    to vu_mv_keep at all, with gcc's __SANITIZE_ADDRESS__ defined), so LeakSanitizer never saw a copy and 4652 still failed on Linux CI. The empty
    asm takes the slot's address and clobbers memory, so the store must happen.) */
-#define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); struct vu_mv_slot *vu_mvs_ = &vu_mv_keep[vu_mv_k++ & 15]; memcpy(vu_mvs_, &vu_mv_, sizeof(x) < 32 ? sizeof(x) : 32); __asm__ volatile("" : : "r"(vu_mvs_) : "memory"); memset(&(x), 0, sizeof(x)); vu_mv_; })
-#define VU_MV_KEEP_CLEAR() ({ memset(vu_mv_keep, 0, sizeof vu_mv_keep); __asm__ volatile("" : : "r"(vu_mv_keep) : "memory"); })
+/* (A second copy goes to a global ring, which LeakSanitizer scans on every platform: on x86-64 Linux
+   with gcc 13, 4652 still failed now and then with the thread-local copy in place (its main runs on a
+   thread of its own, and that thread's static TLS was apparently not scanned), while the global ring
+   of PR 51 had failed only because its stores were optimized away, which the asm now prevents.) */
+VU_G struct vu_mv_slot vu_mv_gkeep[64];
+VU_G unsigned vu_mv_gk;
+#define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); unsigned vu_mvn_ = sizeof(x) < 32 ? sizeof(x) : 32; struct vu_mv_slot *vu_mvs_ = &vu_mv_keep[vu_mv_k++ & 15]; memcpy(vu_mvs_, &vu_mv_, vu_mvn_); __asm__ volatile("" : : "r"(vu_mvs_) : "memory"); vu_mvs_ = &vu_mv_gkeep[__atomic_fetch_add(&vu_mv_gk, 1, __ATOMIC_RELAXED) & 63]; memcpy(vu_mvs_, &vu_mv_, vu_mvn_); __asm__ volatile("" : : "r"(vu_mvs_) : "memory"); memset(&(x), 0, sizeof(x)); vu_mv_; })
+#define VU_MV_KEEP_CLEAR() ({ memset(vu_mv_keep, 0, sizeof vu_mv_keep); memset(vu_mv_gkeep, 0, sizeof vu_mv_gkeep); __asm__ volatile("" : : "r"(vu_mv_keep), "r"(vu_mv_gkeep) : "memory"); })
 #else
 #define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memset(&(x), 0, sizeof(x)); vu_mv_; })
 #define VU_MV_KEEP_CLEAR() ((void)0)
