@@ -40,6 +40,13 @@ fn is_maybe_throw_not_to(f: HirFunction, pred: Int, id: Int) -> Bool:
 # pdom.idom holds the immediate post-dominator (itself for the exit, or for a block that doesn't
 # reach it when throws aren't exits). ok false: the invariant was thrown into e.
 fn post_dominator_tree(f: HirFunction, var e: Env, next_block: Int, throws_exit: Bool, exc: Bool) -> PDom:
+  var bad = -1
+  let d = post_dominator_tree_or(f, next_block, throws_exit, exc, &bad)
+  if bad >= 0: rc_env.throw(&e, rc_env.diag(rc_env.EC_INVARIANT, "At least one predecessor must have been visited for block BlockId({bad})"))
+  return d
+
+# (bad: the block whose invariant failed, else -1)
+fn post_dominator_tree_or(f: HirFunction, next_block: Int, throws_exit: Bool, exc: Bool, var bad: Int) -> PDom:
   let exit = next_block
   var raw: {Int: GNode} = {}
   raw[exit] = GNode(exit)
@@ -80,7 +87,7 @@ fn post_dominator_tree(f: HirFunction, var e: Env, next_block: Int, throws_exit:
       for p in raw[nid].preds:
         if nd < 0 and p in doms: nd = p
       if nd < 0:
-        rc_env.throw(&e, rc_env.diag(rc_env.EC_INVARIANT, "At least one predecessor must have been visited for block BlockId({nid})"))
+        bad = nid
         return PDom(exit)
       for p in raw[nid].preds:
         if p == nd: continue
@@ -119,6 +126,17 @@ fn compute_unconditional_blocks(f: HirFunction, var e: Env, next_block: Int) -> 
   var out: {Int: Bool} = {}
   let d = post_dominator_tree(f, &e, next_block, false, true)
   if e.failed: return out
+  return unconditional_from(f, d)
+
+# (an error gives none, as the Rust's unwrap_or_default)
+fn compute_unconditional_blocks_or_none(f: HirFunction, next_block: Int) -> {Int: Bool}:
+  var bad = -1
+  let d = post_dominator_tree_or(f, next_block, false, true, &bad)
+  if bad >= 0: return {}
+  return unconditional_from(f, d)
+
+fn unconditional_from(f: HirFunction, d: PDom) -> {Int: Bool}:
+  var out: {Int: Bool} = {}
   var cur = f.body.entry
   while cur >= 0:
     if cur == d.exit: break

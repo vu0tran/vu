@@ -1,0 +1,1121 @@
+# PropagateScopeDependenciesHIR (oxc_react_compiler 1.90.0, react_compiler_inference/
+# propagate_scope_dependencies_hir.rs): each reactive scope's dependencies (the values from outside
+# it that it reads, as minimal property paths), its declarations (values made inside that are used
+# after it) and its reassignments. Also ScopeBlockTraversal (react_compiler_hir/visitors.rs) and
+# find_semantic_only_caught_instructions (dead_code_elimination.rs). Names follow the Rust source.
+#
+# The Rust mutates env.scopes while it collects; here the collection reads Env and keeps the scopes'
+# new declarations and reassignments in the context (each scope's list starts empty in this pass),
+# and they're added to the scopes at the end, in the order they were found.
+
+import rc_hir
+import rc_dom
+import rc_env
+import rc_ops
+import rc_cfg
+import rc_dce
+import rc_shapes
+from rc_hir import HirFunction, Instruction, InstrValue, Terminal, Place, Sp, ScopeDep, ScopeDecl, DepPathEntry, PropLit, MutableRange
+from rc_env import Env
+
+# ---- helpers
+
+fn sp_or(a: Sp, b: Sp) -> Sp:
+  if a.s >= 0: return a
+  return b
+
+fn plit_key(p: PropLit) -> Str:
+  if p.is_num: return "n" + p.s
+  return "s" + p.s
+
+fn cp_plit(p: PropLit) -> PropLit:
+  return PropLit(p.is_num, p.s, p.num)
+
+fn cp_entry(x: DepPathEntry) -> DepPathEntry:
+  return DepPathEntry(cp_plit(x.property), x.computed, x.optional, x.sp)
+
+fn is_string(p: PropLit, s: Str) -> Bool:
+  return not p.is_num and p.s == s
+
+fn root_dep(p: Place) -> ScopeDep:
+  return ScopeDep(p.identifier, p.reactive, [], p.sp)
+
+fn copy_ints(xs: [Int]) -> [Int]:
+  var r = xs[0..xs.len]
+  return r
+
+fn in_range(id: Int, r: MutableRange) -> Bool:
+  return id >= r.start and id < r.end
+
+fn obj_shape_is(e: Env, id: Int, shape: Str) -> Bool:
+  match e.types[e.identifiers[id].type_]:
+    rc_hir.TObject(sh, has): return has and sh == shape
+    _: return false
+  return false
+
+fn is_ref_value_type(e: Env, id: Int) -> Bool:
+  return obj_shape_is(e, id, "BuiltInRefValue")
+
+fn is_use_ref_type(e: Env, id: Int) -> Bool:
+  return obj_shape_is(e, id, "BuiltInUseRefId")
+
+fn is_object_method_type(e: Env, id: Int) -> Bool:
+  match e.types[e.identifiers[id].type_]:
+    rc_hir.TObjectMethod: return true
+    _: return false
+  return false
+
+fn is_named(e: Env, id: Int) -> Bool:
+  return e.identifiers[id].name_kind != 0
+
+fn term_of_kind_branch(t: Terminal) -> Bool:
+  match t:
+    rc_hir.Branch(_, _, _, _, _, _): return true
+    _: return false
+  return false
+
+# ---- ScopeBlockTraversal (react_compiler_hir/visitors.rs)
+
+type SBT:
+  active: [Int] = []
+  info_begin: {Int: Bool} = {}   # block -> true: Begin, false: End
+  info_scope: {Int: Int} = {}
+  info_pruned: {Int: Bool} = {}
+
+fn record_scopes(var t: SBT, f: HirFunction, bid: Int):
+  if bid in t.info_begin:
+    if t.info_begin[bid]: t.active.push(t.info_scope[bid])
+    elif t.active.len > 0: t.active.pop()
+  match f.body.blocks[bid].terminal:
+    rc_hir.Scope(ft, block, scope, _, _):
+      t.info_begin[block] = true
+      t.info_scope[block] = scope
+      t.info_pruned[block] = false
+      t.info_begin[ft] = false
+      t.info_scope[ft] = scope
+      t.info_pruned[ft] = false
+    rc_hir.PrunedScope(ft, block, scope, _, _):
+      t.info_begin[block] = true
+      t.info_scope[block] = scope
+      t.info_pruned[block] = true
+      t.info_begin[ft] = false
+      t.info_scope[ft] = scope
+      t.info_pruned[ft] = true
+    _: nop()
+
+fn is_scope_active(t: SBT, scope: Int) -> Bool:
+  return scope in t.active
+
+fn current_scope(t: SBT) -> Int:
+  if t.active.len == 0: return -1
+  return t.active[t.active.len - 1]
+
+# ---- find_semantic_only_caught_instructions (dead_code_elimination.rs): instruction ids (into
+# f.instructions) whose value may throw in a block caught by a handler and whose lvalue nothing
+# reads (empty: none)
+
+fn find_semantic_only_caught_instructions(f: HirFunction, e: Env) -> {Int: Bool}:
+  var candidates: [Int] = []
+  for bid in f.body.order:
+    var caught = false
+    match f.body.blocks[bid].terminal:
+      rc_hir.MaybeThrow(_, h, _, _, _, _): caught = h >= 0
+      _: nop()
+    if not caught: continue
+    for iid in f.body.blocks[bid].instructions:
+      if rc_cfg.value_may_throw(f.instructions[iid].value): candidates.push(iid)
+  var out: {Int: Bool} = {}
+  if candidates.len == 0: return out
+  let s = rc_dce.find_referenced_identifiers(f, e, false)
+  for iid in candidates:
+    if not rc_dce.used(s, e, f.instructions[iid].lvalue.identifier): out[iid] = true
+  return out
+
+# ---- find_temporaries_used_outside_declaring_scope
+
+fn find_temporaries_used_outside_declaring_scope(f: HirFunction, e: Env) -> {Int: Bool}:
+  var declarations: {Int: Int} = {}
+  var pruned_scopes: {Int: Bool} = {}
+  var t = SBT()
+  var used_outside: {Int: Bool} = {}
+  for bid in f.body.order:
+    record_scopes(&t, f, bid)
+    if bid in t.info_begin:
+      if t.info_begin[bid] and t.info_pruned[bid]: pruned_scopes[t.info_scope[bid]] = true
+    for iid in f.body.blocks[bid].instructions:
+      for op in rc_ops.value_operands(f.instructions[iid].value, e):
+        uo_handle_place(op.identifier, declarations, t, pruned_scopes, &used_outside, e)
+      let cur = current_scope(t)
+      if cur >= 0 and not (cur in pruned_scopes):
+        var decl = false
+        match f.instructions[iid].value:
+          rc_hir.LoadLocal(_, _): decl = true
+          rc_hir.LoadContext(_, _, _): decl = true
+          rc_hir.PropertyLoad(_, _, _, _, _): decl = true
+          _: nop()
+        if decl: declarations[e.identifiers[f.instructions[iid].lvalue.identifier].declaration_id] = cur
+    for op in rc_ops.term_operands(f.body.blocks[bid].terminal):
+      uo_handle_place(op.identifier, declarations, t, pruned_scopes, &used_outside, e)
+  return used_outside
+
+fn uo_handle_place(pid: Int, declarations: {Int: Int}, t: SBT, pruned: {Int: Bool}, var used_outside: {Int: Bool}, e: Env):
+  let d = e.identifiers[pid].declaration_id
+  if d in declarations:
+    let ds = declarations[d]
+    if not is_scope_active(t, ds) and not (ds in pruned): used_outside[d] = true
+
+# ---- collect_temporaries_sidemap (identifier -> the dependency it stands for)
+
+fn collect_temporaries_sidemap(f: HirFunction, e: Env, used_outside: {Int: Bool}) -> {Int: ScopeDep}:
+  var temps: {Int: ScopeDep} = {}
+  collect_temporaries_sidemap_impl(f, e, used_outside, &temps, -1)
+  return temps
+
+fn is_load_context_mutable(place: Place, id: Int, e: Env) -> Bool:
+  let s = e.identifiers[place.identifier].scope
+  if s >= 0: return id >= e.scopes[s].range.end
+  return false
+
+fn context_has(f: HirFunction, id: Int) -> Bool:
+  for c in f.context:
+    if c.identifier == id: return true
+  return false
+
+# inner_fn_context -1: none
+fn collect_temporaries_sidemap_impl(f: HirFunction, e: Env, used_outside: {Int: Bool}, var temps: {Int: ScopeDep}, inner_fn_context: Int):
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let ins = f.instructions[iid]
+      var order = ins.id
+      if inner_fn_context >= 0: order = inner_fn_context
+      let lid = ins.lvalue.identifier
+      let uo = e.identifiers[lid].declaration_id in used_outside
+      match ins.value:
+        rc_hir.PropertyLoad(object, property, computed, psp, sp):
+          if not uo:
+            if inner_fn_context < 0 or object.identifier in temps:
+              temps[lid] = get_property(object, property, computed, false, sp, psp, temps)
+        rc_hir.LoadLocal(place, sp):
+          if not is_named(e, lid) and is_named(e, place.identifier) and not uo:
+            if inner_fn_context < 0 or context_has(f, place.identifier):
+              temps[lid] = ScopeDep(place.identifier, place.reactive, [], sp)
+        rc_hir.LoadContext(place, sp, _):
+          if is_load_context_mutable(place, order, e) and not is_named(e, lid) and is_named(e, place.identifier) and not uo:
+            if inner_fn_context < 0 or context_has(f, place.identifier):
+              temps[lid] = ScopeDep(place.identifier, place.reactive, [], sp)
+        rc_hir.FunctionExpression(_, _, _, fid, _, _):
+          var ctx = ins.id
+          if inner_fn_context >= 0: ctx = inner_fn_context
+          collect_temporaries_sidemap_impl(e.functions[fid], e, used_outside, &temps, ctx)
+        rc_hir.ObjectMethod(_, fid):
+          var ctx = ins.id
+          if inner_fn_context >= 0: ctx = inner_fn_context
+          collect_temporaries_sidemap_impl(e.functions[fid], e, used_outside, &temps, ctx)
+        _: nop()
+
+fn get_property(object: Place, property: PropLit, computed: Bool, optional: Bool, sp: Sp, property_sp: Sp, temps: {Int: ScopeDep}) -> ScopeDep:
+  let psp = sp_or(property_sp, sp)
+  let entry = DepPathEntry(cp_plit(property), computed, optional, psp)
+  if object.identifier in temps:
+    let r = temps[object.identifier]
+    var path = rc_hir.cp_path(r.path)
+    path.push(entry)
+    return ScopeDep(r.identifier, r.reactive, path, sp)
+  return ScopeDep(object.identifier, object.reactive, [entry], sp)
+
+# ---- collect_optional_chain_sidemap
+
+type OptCtx:
+  seen_optionals: {Int: Bool} = {}
+  processed_instr: {Int: Bool} = {}   # ProcessedInstr::Instruction (an lvalue identifier)
+  processed_term: {Int: Bool} = {}    # ProcessedInstr::Terminal (a block)
+  temporaries_read_in_optional: {Int: ScopeDep} = {}
+  hoistable_objects: {Int: ScopeDep} = {}
+
+fn collect_optional_chain_sidemap(f: HirFunction, e: Env) -> OptCtx:
+  var ctx = OptCtx()
+  traverse_function_optional(f, e, &ctx)
+  return ctx
+
+fn traverse_function_optional(f: HirFunction, e: Env, var ctx: OptCtx):
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let fid = rc_ops.value_func(f.instructions[iid].value)
+      if fid >= 0: traverse_function_optional(e.functions[fid], e, &ctx)
+    var opt = false
+    match f.body.blocks[bid].terminal:
+      rc_hir.Optional(_, _, _, _, _): opt = true
+      _: nop()
+    if opt and not (bid in ctx.seen_optionals):
+      let r = traverse_optional_block(bid, f, &ctx, -1)
+
+type MatchRes:
+  ok: Bool
+  consequent_id: Int = -1
+  property: PropLit = PropLit(false, "", 0.0)
+  computed: Bool = false
+  property_id: Int = -1
+  store_local_lvalue_id: Int = -1
+  consequent_goto: Int = -1
+  property_load_sp: Sp = Sp(-1, -1)
+  property_sp: Sp = Sp(-1, -1)
+
+fn match_optional_test_block(test: Terminal, f: HirFunction) -> MatchRes:
+  var tid = -1
+  var cons = -1
+  var alt = -1
+  match test:
+    rc_hir.Branch(t, c, a, _, _, _):
+      tid = t.identifier
+      cons = c
+      alt = a
+    _: return MatchRes(false)
+  if not (cons in f.body.blocks): return MatchRes(false)
+  let cb = f.body.blocks[cons]
+  if cb.instructions.len != 2: return MatchRes(false)
+  let i0 = f.instructions[cb.instructions[0]]
+  let i1 = f.instructions[cb.instructions[1]]
+  var r = MatchRes(true)
+  var obj = -1
+  match i0.value:
+    rc_hir.PropertyLoad(object, property, computed, psp, sp):
+      obj = object.identifier
+      r.property = cp_plit(property)
+      r.computed = computed
+      r.property_load_sp = sp
+      r.property_sp = psp
+    _: return MatchRes(false)
+  match i1.value:
+    rc_hir.StoreLocal(lv, value, _):
+      if value.identifier != i0.lvalue.identifier: return MatchRes(false)
+      r.consequent_id = lv.place.identifier
+    _: return MatchRes(false)
+  if obj != tid: return MatchRes(false)
+  match cb.terminal:
+    rc_hir.Goto(gb, variant, _, _):
+      if variant != rc_hir.GV_BREAK: return MatchRes(false)
+      if not (alt in f.body.blocks): return MatchRes(false)
+      let ab = f.body.blocks[alt]
+      if ab.instructions.len != 2: return MatchRes(false)
+      var prim = false
+      match f.instructions[ab.instructions[0]].value:
+        rc_hir.Primitive(_, _): prim = true
+        _: nop()
+      var store = false
+      match f.instructions[ab.instructions[1]].value:
+        rc_hir.StoreLocal(_, _, _): store = true
+        _: nop()
+      if not prim or not store: return MatchRes(false)
+      r.property_id = i0.lvalue.identifier
+      r.store_local_lvalue_id = i1.lvalue.identifier
+      r.consequent_goto = gb
+      return r
+    _: return MatchRes(false)
+  return MatchRes(false)
+
+# Some((consequent id, test block id)): [consequent, test block]; None: []
+fn traverse_optional_block(obid: Int, f: HirFunction, var ctx: OptCtx, outer_alternate: Int) -> [Int]:
+  ctx.seen_optionals[obid] = true
+  var test_id = -1
+  var is_optional = false
+  var fallthrough = -1
+  match f.body.blocks[obid].terminal:
+    rc_hir.Optional(optional, test, ft, _, _):
+      test_id = test
+      is_optional = optional
+      fallthrough = ft
+    _: return []
+  if not (test_id in f.body.blocks): return []
+  var inner_guard = -1
+  var test_block = -1
+  var base = ScopeDep(-1, false, [], rc_hir.nosp())
+  var kind = 0
+  match f.body.blocks[test_id].terminal:
+    rc_hir.Branch(_, _, _, _, _, _): kind = 1
+    rc_hir.Optional(_, _, _, _, _): kind = 2
+    _: return []
+  if kind == 1:
+    if not is_optional: return []
+    let mt = f.body.blocks[test_id]
+    if mt.instructions.len == 0: return []
+    let first = f.instructions[mt.instructions[0]]
+    var fplace = rc_hir.place(-1, rc_hir.nosp())
+    match first.value:
+      rc_hir.LoadLocal(p, _): fplace = p
+      _: return []
+    var path: [DepPathEntry] = []
+    for i in 1..mt.instructions.len:
+      let cur = f.instructions[mt.instructions[i]]
+      let prev_l = f.instructions[mt.instructions[i - 1]].lvalue.identifier
+      match cur.value:
+        rc_hir.PropertyLoad(object, property, computed, psp, sp):
+          if object.identifier != prev_l: return []
+          path.push(DepPathEntry(cp_plit(property), computed, false, sp_or(psp, sp)))
+        _: return []
+    let last_l = f.instructions[mt.instructions[mt.instructions.len - 1]].lvalue.identifier
+    var tident = -1
+    match mt.terminal:
+      rc_hir.Branch(t, _, _, _, _, _): tident = t.identifier
+      _: return []
+    if tident != last_l: return []
+    base = ScopeDep(fplace.identifier, fplace.reactive, path, fplace.sp)
+    test_block = test_id
+  else:
+    var inner_ft = -1
+    match f.body.blocks[test_id].terminal:
+      rc_hir.Optional(_, _, ft, _, _): inner_ft = ft
+      _: return []
+    if not (inner_ft in f.body.blocks): return []
+    var inner_alternate = -1
+    var tident = -1
+    match f.body.blocks[inner_ft].terminal:
+      rc_hir.Branch(t, _, a, _, _, _):
+        inner_alternate = a
+        tident = t.identifier
+      _: return []
+    let inner = traverse_optional_block(test_id, f, &ctx, inner_alternate)
+    if inner.len == 0: return []
+    let inner_optional_id = inner[0]
+    let inner_guard_block = inner[1]
+    if not is_optional:
+      ctx.processed_term.remove(inner_guard_block)
+      inner_guard = inner_guard_block
+    if tident != inner_optional_id: return []
+    if not is_optional:
+      if inner_optional_id in ctx.temporaries_read_in_optional:
+        ctx.hoistable_objects[obid] = rc_hir.cp_dep(ctx.temporaries_read_in_optional[inner_optional_id])
+    if not (inner_optional_id in ctx.temporaries_read_in_optional): return []
+    base = rc_hir.cp_dep(ctx.temporaries_read_in_optional[inner_optional_id])
+    test_block = inner_ft
+  if outer_alternate >= 0:
+    var talt = -1
+    match f.body.blocks[test_block].terminal:
+      rc_hir.Branch(_, _, a, _, _, _): talt = a
+      _: return []
+    if talt == outer_alternate:
+      if f.body.blocks[obid].instructions.len > 0: return []
+  let m = match_optional_test_block(f.body.blocks[test_block].terminal, f)
+  if not m.ok: return []
+  if m.consequent_goto != fallthrough: return []
+  var lpath = rc_hir.cp_path(base.path)
+  lpath.push(DepPathEntry(cp_plit(m.property), m.computed, is_optional, sp_or(m.property_sp, m.property_load_sp)))
+  let load = ScopeDep(base.identifier, base.reactive, lpath, m.property_load_sp)
+  if inner_guard >= 0: ctx.processed_term[inner_guard] = true
+  ctx.processed_instr[m.store_local_lvalue_id] = true
+  ctx.processed_term[test_block] = true
+  ctx.temporaries_read_in_optional[m.consequent_id] = rc_hir.cp_dep(load)
+  ctx.temporaries_read_in_optional[m.property_id] = load
+  return [m.consequent_id, test_block]
+
+# ---- PropertyPathRegistry
+
+type PNode:
+  props: {Str: Int} = {}
+  oprops: {Str: Int} = {}
+  full: ScopeDep = ScopeDep(-1, false, [], Sp(-1, -1))
+  has_optional: Bool = false
+
+type Reg:
+  nodes: [PNode] = []
+  roots: {Int: Int} = {}
+
+fn get_or_create_identifier(var r: Reg, id: Int, reactive: Bool, sp: Sp) -> Int:
+  if id in r.roots: return r.roots[id]
+  let idx = r.nodes.len
+  r.nodes.push(PNode(full: ScopeDep(id, reactive, [], sp)))
+  r.roots[id] = idx
+  return idx
+
+fn get_or_create_property_entry(var r: Reg, parent: Int, entry: DepPathEntry) -> Int:
+  let k = plit_key(entry.property)
+  if entry.optional:
+    if k in r.nodes[parent].oprops: return r.nodes[parent].oprops[k]
+  elif k in r.nodes[parent].props: return r.nodes[parent].props[k]
+  let pho = r.nodes[parent].has_optional
+  let ident = r.nodes[parent].full.identifier
+  let reactive = r.nodes[parent].full.reactive
+  var path = rc_hir.cp_path(r.nodes[parent].full.path)
+  path.push(cp_entry(entry))
+  let idx = r.nodes.len
+  r.nodes.push(PNode(full: ScopeDep(ident, reactive, path, entry.sp), has_optional: pho or entry.optional))
+  if entry.optional: r.nodes[parent].oprops[k] = idx
+  else: r.nodes[parent].props[k] = idx
+  return idx
+
+fn get_or_create_property(var r: Reg, dep: ScopeDep) -> Int:
+  var cur = get_or_create_identifier(&r, dep.identifier, dep.reactive, dep.sp)
+  for x in dep.path: cur = get_or_create_property_entry(&r, cur, x)
+  return cur
+
+# PropertyPathSet: a sorted list of node indices
+
+fn set_has(xs: [Int], x: Int) -> Bool:
+  var lo = 0
+  var hi = xs.len
+  while lo < hi:
+    let mid = (lo + hi) / 2
+    if xs[mid] == x: return true
+    if xs[mid] < x: lo = mid + 1
+    else: hi = mid
+  return false
+
+fn insert_property_path(var xs: [Int], x: Int):
+  var i = 0
+  while i < xs.len and xs[i] < x: i += 1
+  if i < xs.len and xs[i] == x: return
+  xs.push(x)
+  var j = xs.len - 1
+  while j > i:
+    xs[j] = xs[j - 1]
+    j -= 1
+  xs[i] = x
+
+fn remove_property_path(var xs: [Int], x: Int):
+  var out: [Int] = []
+  for y in xs:
+    if y != x: out.push(y)
+  xs = out
+
+fn union_property_paths(a: [Int], b: [Int]) -> [Int]:
+  var out: [Int] = []
+  var i = 0
+  var j = 0
+  while i < a.len and j < b.len:
+    let x = a[i]
+    let y = b[j]
+    if x < y: out.push(x)
+    else: out.push(y)
+    if x <= y: i += 1
+    if y <= x: j += 1
+  while i < a.len:
+    out.push(a[i])
+    i += 1
+  while j < b.len:
+    out.push(b[j])
+    j += 1
+  return out
+
+fn reduce_maybe_optional_chains(var nodes: [Int], var r: Reg):
+  var opt_nodes: [Int] = []
+  for x in nodes:
+    if r.nodes[x].has_optional: opt_nodes.push(x)
+  if opt_nodes.len == 0: return
+  while true:
+    var changed = false
+    let to_process = copy_ints(opt_nodes)
+    for orig in to_process:
+      let full = rc_hir.cp_dep(r.nodes[orig].full)
+      var cur = get_or_create_identifier(&r, full.identifier, full.reactive, full.sp)
+      for x in full.path:
+        if x.optional and set_has(nodes, cur):
+          cur = get_or_create_property_entry(&r, cur, DepPathEntry(cp_plit(x.property), x.computed, false, x.sp))
+        else: cur = get_or_create_property_entry(&r, cur, x)
+      if cur != orig:
+        changed = true
+        remove_property_path(&opt_nodes, orig)
+        insert_property_path(&opt_nodes, cur)
+        remove_property_path(&nodes, orig)
+        insert_property_path(&nodes, cur)
+    if not changed: break
+
+# ---- collect_hoistable_and_propagate
+
+type HCtx:
+  known_immutable: {Int: Bool} = {}
+  has_nested: Bool = false
+  nested: {Int: Bool} = {}
+  assumed_invoked: {Int: Bool} = {}
+
+fn is_immutable_at_instr(id: Int, instr_id: Int, e: Env, ctx: HCtx) -> Bool:
+  if ctx.has_nested: return id in ctx.nested
+  let ident = e.identifiers[id]
+  var mutable_at = false
+  if ident.mutable_range.end > ident.mutable_range.start + 1 and ident.scope >= 0:
+    mutable_at = in_range(instr_id, e.scopes[ident.scope].range)
+  return not mutable_at or id in ctx.known_immutable
+
+# get_maybe_non_null_in_instruction: [] none, else [the dependency]
+fn get_maybe_non_null_in_instruction(v: InstrValue, temps: {Int: ScopeDep}) -> [ScopeDep]:
+  match v:
+    rc_hir.PropertyLoad(object, _, _, _, _):
+      if object.identifier in temps: return [rc_hir.cp_dep(temps[object.identifier])]
+      return [root_dep(object)]
+    rc_hir.Destructure(_, _, val, _):
+      if val.identifier in temps: return [rc_hir.cp_dep(temps[val.identifier])]
+    rc_hir.ComputedLoad(object, _, _):
+      if object.identifier in temps: return [rc_hir.cp_dep(temps[object.identifier])]
+    _: return []
+  return []
+
+# temporaries: identifier -> (function, the functions it may call); one map each
+type AIF:
+  fn_of: {Int: Int} = {}
+  calls: {Int: [Int]} = {}
+
+fn get_assumed_invoked_functions(f: HirFunction, e: Env) -> {Int: Bool}:
+  var t = AIF()
+  return get_assumed_invoked_functions_impl(f, e, &t)
+
+fn aif_copy(var t: AIF, from: Int, to: Int):
+  if from in t.fn_of:
+    t.fn_of[to] = t.fn_of[from]
+    t.calls[to] = copy_ints(t.calls[from])
+
+fn get_assumed_invoked_functions_impl(f: HirFunction, e: Env, var t: AIF) -> {Int: Bool}:
+  var hoistable: {Int: Bool} = {}
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let ins = f.instructions[iid]
+      match ins.value:
+        rc_hir.FunctionExpression(_, _, _, fid, _, _):
+          t.fn_of[ins.lvalue.identifier] = fid
+          t.calls[ins.lvalue.identifier] = []
+        rc_hir.StoreLocal(lv, val, _): aif_copy(&t, val.identifier, lv.place.identifier)
+        rc_hir.LoadLocal(p, _): aif_copy(&t, p.identifier, ins.lvalue.identifier)
+        _: nop()
+  if t.fn_of.len == 0: return hoistable
+  # (oxlint 1.94: only a call in a block that always runs proves a closure runs during render)
+  let unconditional = rc_dom.compute_unconditional_blocks_or_none(f, e.next_block)
+  for bid in f.body.order:
+    for iid in f.body.blocks[bid].instructions:
+      let ins = f.instructions[iid]
+      match ins.value:
+        rc_hir.CallExpression(callee, args, _):
+          if not (bid in unconditional): continue
+          let hook = rc_shapes.hook_kind_of(e.reg, e.types[e.identifiers[callee.identifier].type_]) >= 0
+          if callee.identifier in t.fn_of: hoistable[t.fn_of[callee.identifier]] = true
+          elif hook:
+            for a in args:
+              if a.kind == 0 and a.place.identifier in t.fn_of: hoistable[t.fn_of[a.place.identifier]] = true
+        # (oxlint 1.94: functions passed to JSX aren't assumed invoked)
+        rc_hir.FunctionExpression(_, _, _, fid, _, _):
+          let called = get_assumed_invoked_functions_impl(e.functions[fid], e, &t)
+          let lid = ins.lvalue.identifier
+          if lid in t.fn_of:
+            for c in called:
+              if not (c in t.calls[lid]): t.calls[lid].push(c)
+        _: nop()
+    match f.body.blocks[bid].terminal:
+      rc_hir.Return(v, _, _, _, _, _):
+        if v.identifier in t.fn_of: hoistable[t.fn_of[v.identifier]] = true
+      _: nop()
+  # (a fixpoint: the order the entries are visited in doesn't change the result)
+  var changed = true
+  while changed:
+    changed = false
+    var to_add: [Int] = []
+    for k in t.fn_of:
+      if t.fn_of[k] in hoistable:
+        for c in t.calls[k]:
+          if not (c in hoistable): to_add.push(c)
+    for x in to_add:
+      changed = true
+      hoistable[x] = true
+  return hoistable
+
+fn collect_non_nulls_in_blocks(f: HirFunction, e: Env, temps: {Int: ScopeDep}, hfo: {Int: ScopeDep}, ctx: HCtx, var r: Reg) -> {Int: [Int]}:
+  var known_non_null: [Int] = []
+  if f.fn_type == rc_hir.FN_COMPONENT and f.params.len > 0 and not f.params[0].spread:
+    let p = f.params[0].place
+    insert_property_path(&known_non_null, get_or_create_identifier(&r, p.identifier, true, p.sp))
+  var nodes: {Int: [Int]} = {}
+  for bid in f.body.order:
+    var assumed = copy_ints(known_non_null)
+    if bid in hfo:
+      insert_property_path(&assumed, get_or_create_property(&r, hfo[bid]))
+    for iid in f.body.blocks[bid].instructions:
+      let ins = f.instructions[iid]
+      let mp = get_maybe_non_null_in_instruction(ins.value, temps)
+      if mp.len > 0:
+        if is_immutable_at_instr(mp[0].identifier, ins.id, e, ctx):
+          insert_property_path(&assumed, get_or_create_property(&r, mp[0]))
+      # (enable_preserve_existing_memoization_guarantees is on)
+      match ins.value:
+        rc_hir.StartMemoize(_, has_deps, deps, _, _, _, _):
+          if has_deps:
+            for d in deps:
+              if d.global: continue
+              if not is_immutable_at_instr(d.value.identifier, ins.id, e, ctx): continue
+              for i in 0..d.path.len:
+                if d.path[i].optional: break
+                var sub: [DepPathEntry] = []
+                for j in 0..i: sub.push(cp_entry(d.path[j]))
+                insert_property_path(&assumed, get_or_create_property(&r, ScopeDep(d.value.identifier, d.value.reactive, sub, d.sp)))
+        rc_hir.FunctionExpression(_, _, _, fid, _, _):
+          if fid in ctx.assumed_invoked:
+            let inner = e.functions[fid]
+            var nested: {Int: Bool} = {}
+            if ctx.has_nested:
+              for k in ctx.nested: nested[k] = true
+            else:
+              for p in inner.context:
+                if is_immutable_at_instr(p.identifier, ins.id, e, ctx): nested[p.identifier] = true
+            let inner_assumed = get_assumed_invoked_functions(inner, e)
+            let ictx = HCtx(has_nested: true, nested: nested, assumed_invoked: inner_assumed)
+            let inner_nodes = collect_non_nulls_in_blocks(inner, e, temps, hfo, ictx, &r)
+            let inner_working = propagate_non_null(inner, inner_nodes, &r)
+            if inner.body.entry in inner_working:
+              for n in inner_working[inner.body.entry]: insert_property_path(&assumed, n)
+        _: nop()
+    nodes[bid] = assumed
+  return nodes
+
+fn propagate_non_null(f: HirFunction, nodes: {Int: [Int]}, var r: Reg) -> {Int: [Int]}:
+  var succ: {Int: [Int]} = {}
+  for bid in f.body.order:
+    for p in f.body.blocks[bid].preds:
+      if not (p in succ): succ[p] = []
+      if not (bid in succ[p]): succ[p].push(bid)
+  # (BTreeSet: sorted)
+  for k, var xs in succ: xs.sort()
+  var working: {Int: [Int]} = {}
+  for k in nodes: working[k] = copy_ints(nodes[k])
+  let ids = copy_ints(f.body.order)
+  var rev: [Int] = []
+  var i = ids.len - 1
+  while i >= 0:
+    rev.push(ids[i])
+    i -= 1
+  for _ in 0..100:
+    var changed = false
+    var ts: {Int: Int} = {}
+    for bid in ids:
+      if recursively_propagate_non_null(bid, true, &ts, &working, f, succ, &r): changed = true
+    ts = {}
+    for bid in rev:
+      if recursively_propagate_non_null(bid, false, &ts, &working, f, succ, &r): changed = true
+    if not changed: break
+  return working
+
+# traversal state: 1 active, 2 done; forward: neighbors are the predecessors, backward the successors
+fn recursively_propagate_non_null(node: Int, forward: Bool, var ts: {Int: Int}, var working: {Int: [Int]}, f: HirFunction, succ: {Int: [Int]}, var r: Reg) -> Bool:
+  if node in ts: return false
+  ts[node] = 1
+  var neighbors: [Int] = []
+  if forward:
+    if node in f.body.blocks: neighbors = copy_ints(f.body.blocks[node].preds)
+  elif node in succ: neighbors = copy_ints(succ[node])
+  var changed = false
+  for n in neighbors:
+    if not (n in ts):
+      if recursively_propagate_non_null(n, forward, &ts, &working, f, succ, &r): changed = true
+  var inter: [Int] = []
+  var has_done = false
+  for n in neighbors:
+    if ts.get(n, 0) != 2: continue
+    if not (n in working): continue
+    if has_done:
+      var kept: [Int] = []
+      for x in inter:
+        if set_has(working[n], x): kept.push(x)
+      inter = kept
+    else:
+      inter = copy_ints(working[n])
+      has_done = true
+  if not (node in working): working[node] = []
+  let prev = copy_ints(working[node])
+  var objects = copy_ints(prev)
+  if has_done: objects = union_property_paths(prev, inter)
+  reduce_maybe_optional_chains(&objects, &r)
+  ts[node] = 2
+  if not ints_eq(prev, objects): changed = true
+  working[node] = objects
+  return changed
+
+fn ints_eq(a: [Int], b: [Int]) -> Bool:
+  if a.len != b.len: return false
+  for i in 0..a.len:
+    if a[i] != b[i]: return false
+  return true
+
+fn collect_hoistable_and_propagate(f: HirFunction, e: Env, temps: {Int: ScopeDep}, hfo: {Int: ScopeDep}, var r: Reg) -> {Int: [Int]}:
+  let assumed = get_assumed_invoked_functions(f, e)
+  var known: {Int: Bool} = {}
+  if f.fn_type == rc_hir.FN_COMPONENT or f.fn_type == rc_hir.FN_HOOK:
+    for p in f.params:
+      if not p.spread: known[p.place.identifier] = true
+  let ctx = HCtx(known_immutable: known, assumed_invoked: assumed)
+  let nodes = collect_non_nulls_in_blocks(f, e, temps, hfo, ctx, &r)
+  return propagate_non_null(f, nodes, &r)
+
+# ---- ReactiveScopeDependencyTreeHIR
+
+# PropertyAccessType
+const PA_OPTIONAL_ACCESS = 0
+const PA_UNCONDITIONAL_ACCESS = 1
+const PA_OPTIONAL_DEPENDENCY = 2
+const PA_UNCONDITIONAL_DEPENDENCY = 3
+
+fn is_optional_access(a: Int) -> Bool:
+  return a == PA_OPTIONAL_ACCESS or a == PA_OPTIONAL_DEPENDENCY
+
+fn is_dependency_access(a: Int) -> Bool:
+  return a == PA_OPTIONAL_DEPENDENCY or a == PA_UNCONDITIONAL_DEPENDENCY
+
+fn merge_access(a: Int, b: Int) -> Int:
+  let uncond = not (is_optional_access(a) and is_optional_access(b))
+  let dep = is_dependency_access(a) or is_dependency_access(b)
+  if uncond and dep: return PA_UNCONDITIONAL_DEPENDENCY
+  if uncond: return PA_UNCONDITIONAL_ACCESS
+  if dep: return PA_OPTIONAL_DEPENDENCY
+  return PA_OPTIONAL_ACCESS
+
+# HoistableAccessType: false optional, true non-null
+type HNode:
+  props: {Str: Int} = {}
+  nonnull: Bool = false
+
+type DNode:
+  keys: [Str] = []
+  props: {Str: Int} = {}
+  prop: PropLit = PropLit(false, "", 0.0)
+  access: Int = 1
+  computed: Bool = false
+  sp: Sp = Sp(-1, -1)
+
+type Tree:
+  hn: [HNode] = []
+  hroots: {Int: Int} = {}
+  dn: [DNode] = []
+  droot_ids: [Int] = []
+  droots: {Int: Int} = {}
+  dreactive: {Int: Bool} = {}
+
+fn first_optional(d: ScopeDep) -> Bool:
+  return d.path.len > 0 and d.path[0].optional
+
+fn new_tree(hoistables: [ScopeDep]) -> Tree:
+  var t = Tree()
+  # (sort_unstable_by on a short list is an insertion sort, stable: the deps whose first entry is
+  # optional first, each group in its order)
+  var sorted: [Int] = []
+  for i in 0..hoistables.len:
+    if first_optional(hoistables[i]): sorted.push(i)
+  for i in 0..hoistables.len:
+    if not first_optional(hoistables[i]): sorted.push(i)
+  for si in sorted:
+    let d = hoistables[si]
+    if not (d.identifier in t.hroots):
+      t.hroots[d.identifier] = t.hn.len
+      t.hn.push(HNode(nonnull: not first_optional(d)))
+    var cur = t.hroots[d.identifier]
+    for i in 0..d.path.len:
+      let nn = not (i + 1 < d.path.len and d.path[i + 1].optional)
+      let k = plit_key(d.path[i].property)
+      if not (k in t.hn[cur].props):
+        let idx = t.hn.len
+        t.hn.push(HNode(nonnull: nn))
+        t.hn[cur].props[k] = idx
+      cur = t.hn[cur].props[k]
+  return t
+
+fn add_dependency(var t: Tree, dep: ScopeDep):
+  var hp = t.hroots.get(dep.identifier, -1)
+  var path_len = dep.path.len
+  for index in 0..dep.path.len:
+    let nonnull = hp >= 0 and t.hn[hp].nonnull
+    if not nonnull and not dep.path[index].optional:
+      var pl = index
+      var j = index - 1
+      while j >= 0:
+        if dep.path[j].optional:
+          pl = j
+          break
+        j -= 1
+      path_len = pl
+      break
+    if hp >= 0: hp = t.hn[hp].props.get(plit_key(dep.path[index].property), -1)
+  if not (dep.identifier in t.droots):
+    t.droots[dep.identifier] = t.dn.len
+    t.droot_ids.push(dep.identifier)
+    t.dreactive[dep.identifier] = dep.reactive
+    t.dn.push(DNode(access: PA_UNCONDITIONAL_ACCESS, sp: dep.sp))
+  var cur = t.droots[dep.identifier]
+  hp = t.hroots.get(dep.identifier, -1)
+  for i in 0..path_len:
+    let x = dep.path[i]
+    let k = plit_key(x.property)
+    var next_h = -1
+    if hp >= 0: next_h = t.hn[hp].props.get(k, -1)
+    var access = PA_UNCONDITIONAL_ACCESS
+    if hp >= 0 and t.hn[hp].nonnull: access = PA_UNCONDITIONAL_ACCESS
+    elif x.optional: access = PA_OPTIONAL_ACCESS
+    else: break
+    var child = t.dn[cur].props.get(k, -1)
+    if child < 0:
+      child = t.dn.len
+      t.dn.push(DNode(prop: cp_plit(x.property), access: access, computed: x.computed, sp: x.sp))
+      t.dn[cur].props[k] = child
+      t.dn[cur].keys.push(k)
+    t.dn[child].access = merge_access(t.dn[child].access, access)
+    if x.computed: t.dn[child].computed = true
+    cur = child
+    hp = next_h
+  t.dn[cur].access = merge_access(t.dn[cur].access, PA_OPTIONAL_DEPENDENCY)
+
+fn derive_minimal_dependencies(t: Tree) -> [ScopeDep]:
+  var out: [ScopeDep] = []
+  for id in t.droot_ids:
+    collect_minimal_deps_in_subtree(t, t.droots[id], t.dreactive[id], id, [], &out)
+  return out
+
+fn collect_minimal_deps_in_subtree(t: Tree, node: Int, reactive: Bool, root: Int, path: [DepPathEntry], var out: [ScopeDep]):
+  let acc = t.dn[node].access
+  if is_dependency_access(acc): out.push(ScopeDep(root, reactive, rc_hir.cp_path(path), t.dn[node].sp))
+  var preserve = false
+  for x in path:
+    if x.optional: preserve = true
+  if not is_dependency_access(acc) or preserve:
+    for k in t.dn[node].keys:
+      let c = t.dn[node].props[k]
+      if is_dependency_access(acc) and is_optional_access(t.dn[c].access): continue
+      var np = rc_hir.cp_path(path)
+      np.push(DepPathEntry(cp_plit(t.dn[c].prop), t.dn[c].computed, is_optional_access(t.dn[c].access), t.dn[c].sp))
+      collect_minimal_deps_in_subtree(t, c, reactive, root, np, &out)
+
+# ---- collect_dependencies (DependencyCollectionContext)
+
+type DCtx:
+  decl_id: {Int: Int} = {}         # declarations: declaration id -> Decl.id
+  decl_stack: {Int: [Int]} = {}    # declarations: declaration id -> Decl.scope_stack
+  reass_id: {Int: Int} = {}        # reassignments: identifier -> Decl.id
+  scope_stack: [Int] = []
+  dep_stack: [[ScopeDep]] = []
+  dep_order: [Int] = []            # deps (an FxIndexMap): its keys in order
+  deps: {Int: [ScopeDep]} = {}
+  inner_fn_context: Int = -1
+  # the scopes' declarations and reassignments this pass adds (env.scopes in the Rust)
+  scope_decls: {Int: [ScopeDecl]} = {}
+  scope_reass: {Int: [Int]} = {}
+
+fn enter_scope(var c: DCtx, scope: Int):
+  c.dep_stack.push([])
+  c.scope_stack.push(scope)
+
+fn exit_scope(var c: DCtx, scope: Int, pruned: Bool, e: Env):
+  var scoped = c.dep_stack.pop()
+  c.scope_stack.pop()
+  for d in scoped:
+    if check_valid_dependency(c, d, e) and c.dep_stack.len > 0:
+      c.dep_stack[c.dep_stack.len - 1].push(rc_hir.cp_dep(d))
+  if not pruned:
+    if not (scope in c.deps): c.dep_order.push(scope)
+    c.deps[scope] = scoped
+
+fn dctx_current_scope(c: DCtx) -> Int:
+  if c.scope_stack.len == 0: return -1
+  return c.scope_stack[c.scope_stack.len - 1]
+
+fn declare(var c: DCtx, id: Int, order: Int, e: Env):
+  if c.inner_fn_context >= 0: return
+  let d = e.identifiers[id].declaration_id
+  if not (d in c.decl_id):
+    c.decl_id[d] = order
+    c.decl_stack[d] = copy_ints(c.scope_stack)
+  c.reass_id[id] = order
+
+fn has_declared(c: DCtx, id: Int, e: Env) -> Bool:
+  return e.identifiers[id].declaration_id in c.decl_id
+
+fn check_valid_dependency(c: DCtx, dep: ScopeDep, e: Env) -> Bool:
+  let cs = dctx_current_scope(c)
+  if cs < 0: return false
+  return check_valid_dependency_in_scope(c, dep, cs, e)
+
+fn check_valid_dependency_in_scope(c: DCtx, dep: ScopeDep, cs: Int, e: Env) -> Bool:
+  if is_ref_value_type(e, dep.identifier): return false
+  if is_object_method_type(e, dep.identifier): return false
+  var cur_decl = -1
+  var has = false
+  if dep.identifier in c.reass_id:
+    cur_decl = c.reass_id[dep.identifier]
+    has = true
+  else:
+    let d = e.identifiers[dep.identifier].declaration_id
+    if d in c.decl_id:
+      cur_decl = c.decl_id[d]
+      has = true
+  if has: return cur_decl < e.scopes[cs].range.start
+  return false
+
+fn visit_operand(var c: DCtx, p: Place, temps: {Int: ScopeDep}, e: Env):
+  if p.identifier in temps: visit_dependency(&c, rc_hir.cp_dep(temps[p.identifier]), e)
+  else: visit_dependency(&c, root_dep(p), e)
+
+fn visit_operand_root(var c: DCtx, p: Place, temps: {Int: ScopeDep}, e: Env):
+  if p.identifier in temps:
+    let r = temps[p.identifier]
+    visit_dependency(&c, ScopeDep(r.identifier, r.reactive, [], r.sp), e)
+  else: visit_dependency(&c, root_dep(p), e)
+
+fn visit_dependency(var c: DCtx, own dep0: ScopeDep, e: Env):
+  var dep = dep0
+  let did = e.identifiers[dep.identifier].declaration_id
+  if did in c.decl_stack:
+    let orig = copy_ints(c.decl_stack[did])
+    if orig.len > 0:
+      for sid in orig:
+        if not (sid in c.scope_stack):
+          var already = false
+          if sid in c.scope_decls:
+            for x in c.scope_decls[sid]:
+              if e.identifiers[x.identifier].declaration_id == did: already = true
+          if not already:
+            if not (sid in c.scope_decls): c.scope_decls[sid] = []
+            c.scope_decls[sid].push(ScopeDecl(dep.identifier, orig[orig.len - 1]))
+  if is_use_ref_type(e, dep.identifier) and dep.path.len > 0 and is_string(dep.path[0].property, "current"): dep.path = []
+  elif c.inner_fn_context >= 0:
+    # (oxlint 1.94: a function reads `x.current` when it runs: depend on the path before it)
+    var idx = -1
+    for i in 0..dep.path.len:
+      if idx < 0 and is_string(dep.path[i].property, "current"): idx = i
+    if idx >= 0: dep.path.truncate(idx)
+  if check_valid_dependency(c, dep, e) and c.dep_stack.len > 0:
+    c.dep_stack[c.dep_stack.len - 1].push(dep)
+
+# (oxlint 1.94: every enclosing scope that starts after the declaration, not only the innermost)
+fn visit_reassignment(var c: DCtx, p: Place, e: Env):
+  let did = e.identifiers[p.identifier].declaration_id
+  let stack = copy_ints(c.scope_stack)
+  for cs in stack:
+    var already = false
+    if cs in c.scope_reass:
+      for x in c.scope_reass[cs]:
+        if e.identifiers[x].declaration_id == did: already = true
+    if not already and check_valid_dependency_in_scope(c, root_dep(p), cs, e):
+      if not (cs in c.scope_reass): c.scope_reass[cs] = []
+      c.scope_reass[cs].push(p.identifier)
+
+fn is_deferred_dependency_instr(lid: Int, temps: {Int: ScopeDep}, o: OptCtx) -> Bool:
+  return lid in o.processed_instr or lid in temps
+
+fn is_hoisted_kind(k: Int) -> Bool:
+  return k == rc_hir.IK_HOISTED_LET or k == rc_hir.IK_HOISTED_CONST or k == rc_hir.IK_HOISTED_FUNCTION
+
+fn visit_inner_function_blocks(fid: Int, var c: DCtx, temps: {Int: ScopeDep}, o: OptCtx, e: Env):
+  let inner = e.functions[fid]
+  let sem = find_semantic_only_caught_instructions(inner, e)
+  for bid in inner.body.order:
+    for ph in inner.body.blocks[bid].phis:
+      for op in ph.ops:
+        if op.identifier in temps: visit_dependency(&c, rc_hir.cp_dep(temps[op.identifier]), e)
+    for iid in inner.body.blocks[bid].instructions:
+      let ins = inner.instructions[iid]
+      let ifid = rc_ops.value_func(ins.value)
+      if ifid >= 0:
+        declare(&c, ins.lvalue.identifier, ins.id, e)
+        visit_inner_function_blocks(ifid, &c, temps, o, e)
+      else: handle_instruction(ins, sem.get(iid, false), &c, temps, o, e)
+    if not (bid in o.processed_term):
+      for op in rc_ops.term_operands(inner.body.blocks[bid].terminal): visit_operand(&c, op, temps, e)
+
+fn handle_instruction(ins: Instruction, semantic_only: Bool, var c: DCtx, temps: {Int: ScopeDep}, o: OptCtx, e: Env):
+  let id = ins.id
+  declare(&c, ins.lvalue.identifier, id, e)
+  if semantic_only:
+    for op in rc_ops.value_operands(ins.value, e): visit_operand_root(&c, op, temps, e)
+    return
+  if is_deferred_dependency_instr(ins.lvalue.identifier, temps, o): return
+  match ins.value:
+    rc_hir.PropertyLoad(object, property, computed, psp, sp):
+      visit_dependency(&c, get_property(object, property, computed, false, sp, psp, temps), e)
+    rc_hir.StoreLocal(lv, val, _):
+      visit_operand(&c, val, temps, e)
+      if lv.kind == rc_hir.IK_REASSIGN: visit_reassignment(&c, lv.place, e)
+      declare(&c, lv.place.identifier, id, e)
+    rc_hir.DeclareLocal(lv, _):
+      if not is_hoisted_kind(lv.kind): declare(&c, lv.place.identifier, id, e)
+    rc_hir.DeclareContext(lv, _):
+      if not is_hoisted_kind(lv.kind): declare(&c, lv.place.identifier, id, e)
+    rc_hir.Destructure(pat, kind, val, _):
+      visit_operand(&c, val, temps, e)
+      for p in rc_ops.pattern_operands(pat):
+        if kind == rc_hir.IK_REASSIGN: visit_reassignment(&c, p, e)
+        declare(&c, p.identifier, id, e)
+    rc_hir.StoreContext(lv, val, _):
+      if not has_declared(c, lv.place.identifier, e) or lv.kind != rc_hir.IK_REASSIGN:
+        declare(&c, lv.place.identifier, id, e)
+      visit_operand(&c, lv.place, temps, e)
+      visit_operand(&c, val, temps, e)
+    _:
+      for op in rc_ops.value_operands(ins.value, e): visit_operand(&c, op, temps, e)
+
+fn collect_dependencies(f: HirFunction, e: Env, temps: {Int: ScopeDep}, o: OptCtx) -> DCtx:
+  let sem = find_semantic_only_caught_instructions(f, e)
+  var c = DCtx()
+  for p in f.params: declare(&c, p.place.identifier, 0, e)
+  var t = SBT()
+  for bid in f.body.order:
+    record_scopes(&t, f, bid)
+    if bid in t.info_begin:
+      if t.info_begin[bid]: enter_scope(&c, t.info_scope[bid])
+      else: exit_scope(&c, t.info_scope[bid], t.info_pruned[bid], e)
+    for ph in f.body.blocks[bid].phis:
+      for op in ph.ops:
+        if op.identifier in temps: visit_dependency(&c, rc_hir.cp_dep(temps[op.identifier]), e)
+    for iid in f.body.blocks[bid].instructions:
+      let ins = f.instructions[iid]
+      let fid = rc_ops.value_func(ins.value)
+      if fid >= 0:
+        declare(&c, ins.lvalue.identifier, ins.id, e)
+        let prev = c.inner_fn_context
+        if c.inner_fn_context < 0: c.inner_fn_context = ins.id
+        visit_inner_function_blocks(fid, &c, temps, o, e)
+        c.inner_fn_context = prev
+      else: handle_instruction(ins, sem.get(iid, false), &c, temps, o, e)
+    if not (bid in o.processed_term):
+      for op in rc_ops.term_operands(f.body.blocks[bid].terminal): visit_operand(&c, op, temps, e)
+  return c
+
+# ---- the pass
+
+fn are_equal_paths(a: [DepPathEntry], b: [DepPathEntry]) -> Bool:
+  if a.len != b.len: return false
+  for i in 0..a.len:
+    if not rc_hir.plit_eq(a[i].property, b[i].property) or a[i].optional != b[i].optional: return false
+  return true
+
+fn propagate_scope_dependencies_hir(var f: HirFunction, var e: Env):
+  let used_outside = find_temporaries_used_outside_declaring_scope(f, e)
+  let temps = collect_temporaries_sidemap(f, e, used_outside)
+  let o = collect_optional_chain_sidemap(f, e)
+  var reg = Reg()
+  let working = collect_hoistable_and_propagate(f, e, temps, o.hoistable_objects, &reg)
+  var keyed: {Int: [ScopeDep]} = {}
+  for bid in f.body.order:
+    match f.body.blocks[bid].terminal:
+      rc_hir.Scope(_, block, scope, _, _):
+        if block in working:
+          var ds: [ScopeDep] = []
+          for n in working[block]: ds.push(rc_hir.cp_dep(reg.nodes[n].full))
+          keyed[scope] = ds
+      _: nop()
+  var merged: {Int: ScopeDep} = {}
+  for k in temps: merged[k] = rc_hir.cp_dep(temps[k])
+  for k in o.temporaries_read_in_optional: merged[k] = rc_hir.cp_dep(o.temporaries_read_in_optional[k])
+  var c = collect_dependencies(f, e, merged, o)
+  # the declarations and reassignments found (each scope's in order)
+  for sid in c.scope_decls:
+    for d in c.scope_decls[sid]:
+      e.scopes[sid].decl_ids.push(d.identifier)
+      e.scopes[sid].decls.push(ScopeDecl(d.identifier, d.scope))
+  for sid in c.scope_reass:
+    for x in c.scope_reass[sid]: e.scopes[sid].reassignments.push(x)
+  for sid in c.dep_order:
+    if c.deps[sid].len == 0: continue
+    # (the Rust panics when the scope has no hoistables entry; an empty list here)
+    var hoist: [ScopeDep] = []
+    if sid in keyed:
+      for h in keyed[sid]: hoist.push(rc_hir.cp_dep(h))
+    var tree = new_tree(hoist)
+    for d in c.deps[sid]: add_dependency(&tree, d)
+    let cands = derive_minimal_dependencies(tree)
+    for cd in cands:
+      let cdid = e.identifiers[cd.identifier].declaration_id
+      var exists = false
+      for x in e.scopes[sid].dependencies:
+        if e.identifiers[x.identifier].declaration_id == cdid and are_equal_paths(x.path, cd.path): exists = true
+      if not exists: e.scopes[sid].dependencies.push(rc_hir.cp_dep(cd))
+
+fn nop():
+  return

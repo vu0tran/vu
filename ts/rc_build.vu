@@ -18,6 +18,9 @@ type Ctx:
   m: Sem
   par: [Int]
   ts: Bool
+  # react/todo or react/invariant reported (oxlint 1.94's report_todo_and_invariant): else a
+  # function without useMemo/useCallback skips the reactive scope passes
+  todo_invariant: Bool = true
 
 # IdentifierLocIndex: the references and declarations inside the compiled function
 type LocIndex:
