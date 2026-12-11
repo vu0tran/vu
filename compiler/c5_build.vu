@@ -3542,7 +3542,7 @@ fn pcheck(var g: G, items: [Node]) -> Int:
     let name = g.fn_queue[qi]
     let ii = g.fns[name].item
     var w = 1
-    if g.only_file >= 0 and g.fns[name].line >> 24 != g.only_file: w = 0
+    if g.only_file >= 0 and lfile(g.fns[name].line) != g.only_file: w = 0
     elif items[ii].kids.len >= 2 and items[ii].kids[1].v == "(skipped)": w = 0
     elif items[ii].kids.len >= 2 and items[ii].kids[1].ival > 0: w = 1 + lnum(items[ii].kids[1].ival) - lnum(items[ii].line)
     wts.push(w)
@@ -3978,7 +3978,7 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
 # One entry of build's queue: a function, a generic instance, or a function's copy.
 fn gen_entry(var g: G, items: [Node], name: Str):
   # (an incremental check: only the edited file's functions, and the generic instances they use)
-  if g.only_file >= 0 and not (name in g.fn_inst) and g.fns[name].line >> 24 != g.only_file: return
+  if g.only_file >= 0 and not (name in g.fn_inst) and lfile(g.fns[name].line) != g.only_file: return
   if name in g.fn_inst:
     g.index_mute = true
     var saved: {Str: Str} = {}
@@ -3996,7 +3996,7 @@ fn gen_entry(var g: G, items: [Node], name: Str):
     swap(&saved, &g.tenv)
   else:
     let ii = g.fns[name].item
-    let own_ix = ii >= 0 and g.index_on and items[ii].k == "fn" and items[ii].line >> 24 == g.index_file
+    let own_ix = ii >= 0 and g.index_on and items[ii].k == "fn" and lfile(items[ii].line) == g.index_file
     let i0 = g.index.len
     if ii >= 0 and items[ii].kids.len >= 2 and items[ii].kids[1].v == "(skipped)":
       # (Round 25C: a body skipped, unchanged since the last check; only in an incremental check, of
@@ -4511,7 +4511,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
 # ============================================================================ modules
 # `import geo` reads geo.vu next to the importing file; each module is read once, and cycles are fine.
 # A name defined in module geo becomes geo__name everywhere, so the rest of the compiler sees one
-# program with no clashes. A line number carries its file's index in the bits above 24 (see ln).
+# program with no clashes. A line number carries its file's index in the bits above LOC_BITS (see lnum).
 
 # os.path.dirname
 fn dir_of(path: Str) -> Str:
@@ -4543,7 +4543,7 @@ fn too_many_lines(src: Str) -> Bool:
   let ls = split_lines(src)
   var n = ls.len
   if ls[n - 1] == "": n -= 1
-  return n > 16777215
+  return n > LOC_LINES
 
 type Res:
   tps: {Str: Bool}   # the type parameters of the item being resolved
@@ -4807,7 +4807,7 @@ type NpScan:
   ndef: Int = 0            # how many of them have a default
 
 fn np_report(files: [Ctx], line: Int, msg: Str):
-  var fi = line >> 24
+  var fi = lfile(line)
   if fi >= files.len: fi = 0
   report(files[fi], line, msg)
 
@@ -5216,8 +5216,8 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
           derr_msg = "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)"
           break
         let k = items.len + pend_path.len
-        if k > 127:
-          derr_msg = "a program can have at most 127 modules"
+        if k > LOC_FILES:
+          derr_msg = "a program can have at most {LOC_FILES} modules"
           break
         var msrc = ""
         var rerr = ""
@@ -5240,7 +5240,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         msrc = replace_all(msrc, "\r\n", "\n")
         if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
         if too_many_lines(msrc):
-          derr_msg = "module '" + iname + "' has more than 16,777,215 lines"
+          derr_msg = "module '" + iname + "' has more than " + LOC_LINES_TEXT + " lines"
           break
         index[mpath] = k
         prefix_of[iname] = mpath + ""
@@ -5541,7 +5541,7 @@ type ModParse:
 const PARSE_PAR_MIN = 4000
 
 # The files paths[j] (module k0 + j), each lexed and parsed with node ids from (k0 + j) << 32 and
-# lines numbered from (k0 + j) << 24, as load_program would one at a time. With PARSE_PAR_MIN lines
+# lines numbered from (k0 + j) << LOC_BITS, as load_program would one at a time. With PARSE_PAR_MIN lines
 # or more, on the par pool, quietly (Parser.quiet): then the first file whose parse found an error
 # (in the list's order, as files parsed one at a time would stop at) is parsed again, in order, which
 # reports it. pmode (VU_PARSE, for tests): 1 the pool for any number of files, 2 a quiet parse of every
@@ -5587,8 +5587,8 @@ fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool, 
   let skel = want != "" and want != "-" and h == want
   let isf = not skel and fonly.len > 0 and norm_path(path) == fpath
   var mtoks: [Tok] = []
-  if isf: mtoks = lex_parts(mctx, src, k << 24, quiet, split_part(pmode), pmode == 3, &heads, true, fonly)
-  else: mtoks = lex_parts(mctx, src, k << 24, quiet, split_part(pmode), pmode == 3, &heads, skel, {})
+  if isf: mtoks = lex_parts(mctx, src, k << LOC_BITS, quiet, split_part(pmode), pmode == 3, &heads, true, fonly)
+  else: mtoks = lex_parts(mctx, src, k << LOC_BITS, quiet, split_part(pmode), pmode == 3, &heads, skel, {})
   if mtoks.len == 0: return ModParse([], 0, [], [], [], true)
   # node ids must be unique across files: the caches are keyed by them
   var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
@@ -5649,11 +5649,11 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
 fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float, inc: IncOpts, var keep: [Node], var keep_g: [G]) -> Str:
-  # Panic locations pack the line into 24 bits (the file into the rest).
+  # Locations pack the line into LOC_BITS bits (the file into the rest: see lnum).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
   if ctx.lines[nlines - 1] == "": nlines -= 1
-  if nlines > 16777215: report(ctx, 16777216, "a source file can have at most 16,777,215 lines")
+  if nlines > LOC_LINES: report(ctx, LOC_MASK + 1, "a source file can have at most " + LOC_LINES_TEXT + " lines")
   var files: [Ctx] = []
   var file_caps: [Str] = []
   # (with every parallel map off, the parser makes no parallel forms for the generator to skip)
@@ -6306,7 +6306,7 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
     if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
       names.push(it.name + "")
       why.push(pw[it.name] + "")
-      let fi = it.line >> 24
+      let fi = lfile(it.line)
       lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
     elif it.k == "impl":
       for m in it.kids:
@@ -6314,7 +6314,7 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
         let mk = it.ty + "." + m.name
         names.push(mk + "")
         why.push(pw[mk] + "")
-        let fi = m.line >> 24
+        let fi = lfile(m.line)
         lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
   var out: [Str] = []
   var npure = 0
@@ -6975,13 +6975,13 @@ fn face_hash(path: Str, caps: Str, lines: [Str], items: [Node], fi: Int) -> Str:
   var skip: [Bool] = []
   for i in 0..lines.len: skip.push(false)
   for it in items:
-    if it.line >> 24 != fi or it.k != "fn" or it.names.len > 0 or it.op == "extern" or it.kids.len < 2: continue
+    if lfile(it.line) != fi or it.k != "fn" or it.names.len > 0 or it.op == "extern" or it.kids.len < 2: continue
     let body = it.kids[1]
     # (a body skipped (Round 25C): its first statement's line is its first line that has a token)
     var a = 0
-    if body.v == "(skipped)" and body.kids.len == 0 and body.prec >> 24 == fi: a = lnum(body.prec)
+    if body.v == "(skipped)" and body.kids.len == 0 and lfile(body.prec) == fi: a = lnum(body.prec)
     else:
-      if body.kids.len == 0 or body.kids[0].line >> 24 != fi: continue
+      if body.kids.len == 0 or lfile(body.kids[0].line) != fi: continue
       a = lnum(body.kids[0].line)
     if a <= lnum(it.line) or a > lines.len: continue
     var b = a
@@ -7181,7 +7181,7 @@ fn index_text(g: G, items: [Node]) -> Str:
     var k = it.k
     if k != "fn" and k != "type" and k != "enum" and k != "const" and k != "iface": continue
     if k == "fn" and it.v == "(library)": continue
-    let fi = it.line >> 24
+    let fi = lfile(it.line)
     if fi >= g.files.len: continue
     let lines = g.files[fi].lines
     let ln = lnum(it.line)
@@ -7417,7 +7417,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   for it in items:
     if it.k != "fn" and it.k != "type" and it.k != "enum" and it.k != "const" and it.k != "impl" and it.k != "iface": continue
     if it.k == "fn" and it.v == "(library)": continue
-    let fi = it.line >> 24
+    let fi = lfile(it.line)
     if fi >= files.len: continue
     let fp = files[fi].path + ""
     if fp.startswith(stdd + "/"): continue
@@ -7426,7 +7426,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
     if ln >= 1 and ln <= files[fi].lines.len: head = files[fi].lines[ln - 1].strip()
     if it.k == "impl" or it.k == "iface":
       for m in it.kids:
-        let mfi = m.line >> 24
+        let mfi = lfile(m.line)
         let mln = lnum(m.line)
         var mh = ""
         if mfi < files.len and mln >= 1 and mln <= files[mfi].lines.len: mh = files[mfi].lines[mln - 1].strip()
@@ -8035,8 +8035,8 @@ fn sp_lines(t: Str, key: Int) -> SpLines:
       while j < n and is_digit(t[j]):
         v = v * 10 + int(t[j]) - 48
         j += 1
-      let ln = v & 16777215
-      if base < 0 and ln >= lo and ln - lo < 4096: base = (v >> 24 << 24) + lo
+      let ln = lnum(v)
+      if base < 0 and ln >= lo and ln - lo < 4096: base = (lfile(v) << LOC_BITS) + lo
       if j > i + 5 and j < n and t[j] == ')' and base >= 0 and v >= base and v - base < 4096:
         out += t[at..i] + "({-(1 + key * 4096 + v - base)})"
         at = j + 1
