@@ -12,6 +12,7 @@ import vet_inline
 import gossa
 import gofmt
 import vet_g6
+import goimports
 from scan import T_ASSIGN, T_DEFINE, T_EQL, T_NEQ, T_AND, T_STRING
 from scan import K_VAR, K_CONST, K_TYPE
 
@@ -372,7 +373,7 @@ fn class_size(size: Int) -> Int:
     if c >= size: return c
   return size
 
-# sort.Slice's order (pdqsort; insertion sort below 12 elements, which keeps equal elements in place)
+# sort.Slice's less in fieldalignment's optimalOrder
 fn fa_less(a: [Int], b: [Int]) -> Bool:
   # (index, alignof, sizeof, ptrdata)
   let zi = a[2] == 0
@@ -502,14 +503,13 @@ fn fieldalignment(var g: tc.Prog, fs: Fs, var v: vet.V, nodes: [Int], parent: [I
     if bad: continue
     var elems: [[Int]] = []
     for i in 0..ftypes.len: elems.push([i, fa_alignof(&g, fs, ftypes[i], 0), fa_sizeof(&g, fs, ftypes[i], 0), fa_ptrdata(&g, fs, ftypes[i], 0)])
-    # (insertion sort for fewer than 13 elements, as pdqsort does; else a stable sort, which pdqsort
-    # isn't: a struct of 13 or more fields may come out in another order where fields compare equal)
-    let ne = elems.len
-    for i in 1..ne:
-      var j = i
-      while j > 0 and fa_less(elems[j], elems[j - 1]):
-        elems.swap(j, j - 1)
-        j -= 1
+    # (sort.Slice: pdqsort, not stable, so fields that compare equal end up where Go puts them)
+    var order: [Int] = []
+    for i in 0..elems.len: order.push(i)
+    goimports.pdq_sort(&order, fn(a, b) => fa_less(elems[a], elems[b]))
+    var sorted: [[Int]] = []
+    for i in order: sorted.push([elems[i][0], elems[i][1], elems[i][2], elems[i][3]])
+    swap(&elems, &sorted)
     var opt: [Int] = []
     for e in elems: opt.push(ftypes[e[0]])
     let asz = fa_struct_size(&g, fs, ftypes)
