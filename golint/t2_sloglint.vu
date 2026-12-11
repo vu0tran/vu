@@ -75,7 +75,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var
     for e in c.d.kids[cl]: cks.push(e)
   for e in cks:
     funcs.push(CF(doc.str_of(c.d, doc.get(c.d, e, "name"), ""), doc.int_of(c.d, doc.get(c.d, e, "msg-pos"), 0), doc.int_of(c.d, doc.get(c.d, e, "args-pos"), 0)))
-  let gm = t2.module_go_minor(fs, p.dir)
+  let gm = t2.module_go_minor(fs, cfg.abs_path(c.cwd, p.dir))
   var x = SL(pi, srcs, t2.sstr(c, L, "no-global", ""), t2.sstr(c, L, "context", ""), t2.sbool(c, L, "static-msg", false), t2.sstr(c, L, "msg-style", ""), t2.sbool(c, L, "no-mixed-args", true), t2.sbool(c, L, "kv-only", false), t2.sbool(c, L, "attr-only", false), t2.sbool(c, L, "args-on-sep-lines", false), t2.sbool(c, L, "no-raw-keys", false), t2.sstrs(c, L, "allowed-keys"), t2.sstrs(c, L, "forbidden-keys"), t2.sstr(c, L, "key-naming-case", ""), funcs, nb, gm < 0 or gm >= 24)
   for n in w.nodes:
     let k = g.pk[pi].t.k[n]
