@@ -219,14 +219,19 @@ fn skipped(c: cfg.Cfg) -> [Str]:
   let cf = conf_of(c)
   var out: [Str] = []
   for n in cf.enabled:
-    if not implemented(n): out.push(n + "")
+    if not active_ok(n, cf): out.push(n + "")
   return out
+
+# ruleguard without a rules file does nothing (go-critic makes no engine); with one it isn't here
+fn active_ok(n: Str, cf: Conf) -> Bool:
+  if n == "ruleguard": return cf.params.get("ruleguard.rules", "") == ""
+  return implemented(n)
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var issues: [pkg.Issue]):
   let cf = conf_of(c)
   var active: [Str] = []
   for n in cf.enabled:
-    if implemented(n): active.push(n + "")
+    if active_ok(n, cf) and n != "ruleguard": active.push(n + "")
   if active.len == 0: return
   var rank = 0
   for fi in 0..g.pk[pi].roots.len:
