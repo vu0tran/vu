@@ -546,9 +546,28 @@ fn openmp_flags(fs: Fs, os: Os) -> [Str]:
     if fs.exists(p + "/include/omp.h"): return ["-Xpreprocessor", "-fopenmp", "-I" + p + "/include", "-L" + p + "/lib", "-lomp"]
   return []
 
+# Whether CC (empty: the default) is this machine's own C compiler: cc, clang or gcc, by path or name,
+# with a version after a dash (clang-18, gcc-14)
+fn host_cc(cc: Str) -> Bool:
+  if cc == "": return true
+  if cc.find(" ", 0) >= 0: return false
+  var b = cc + ""
+  let k = b.rfind("/")
+  if k >= 0: b = b[k + 1..b.len]
+  let d = b.find("-", 0)
+  if d >= 0:
+    let v = b[d + 1..b.len]
+    if v == "": return false
+    for c in v.chars():
+      if not (c >= "0" and c <= "9") and c != ".": return false
+    b = b[0..d]
+  return b == "cc" or b == "clang" or b == "gcc"
+
 # Where OpenSSL's headers and libraries are on macOS, which has none of its own: Homebrew's.
+# (also when CC names the Mac's own C compiler, cc, clang or gcc, by path or with a version: CC=clang
+# couldn't build a program using TLS; not for another, which may build for another system)
 fn openssl_flags(fs: Fs, os: Os) -> [Str]:
-  if not fs.exists("/System/Library/CoreServices/SystemVersion.plist") or os.env("CC") != "": return []
+  if not fs.exists("/System/Library/CoreServices/SystemVersion.plist") or not host_cc(os.env("CC")): return []
   for p in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"]:
     if fs.exists(p + "/include/openssl/ssl.h"): return ["-I" + p + "/include", "-L" + p + "/lib"]
   return []

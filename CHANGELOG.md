@@ -17928,3 +17928,40 @@ unchanged source. A missed edit now fails the suite, and the signature is the cu
 Apple's linker makes no static binaries. `run_selfhost.sh`'s 20,000-link chain crashes Apple clang 21
 ("Illegal instruction"), whichever compiler wrote the C.
 
+
+## The gate's cache links, not copies: 3x faster suites on macOS (branch vu-speed2)
+
+macOS checks a new executable file the first time it runs (XprotectService), and the check runs one
+file at a time across the whole machine: 40 new copies of one small binary, started together, took
+6.0 s on a 10-core M1 Max, about 0.15 s each. The second run of the same file takes 0.003 s. The gate's
+build cache (`VU_CACHE`) copied the cached binary to `-o` on every hit, and a copy is a new file, so
+every one of the gate's ten thousand or so runs of a cached build waited its turn for the check.
+
+A hit is now a hard link to the cached file, which was checked the first time it ran. A new build goes
+into the cache the same way. The output is removed first, so nothing is ever written into a file the
+cache shares, and the C compiler's linker replaces its output too (checked: `cc -o` onto a hard link
+leaves the other name's file as it was). A cache on another volume, where `ln` fails, gets a copy as
+before. `-o /dev/null` is never removed or linked.
+
+| `SHARD=3/10 run_differential.sh` (107 programs, five builds each, warm cache) | time |
+|---|---|
+| main's compiler | 72 s |
+| this one, first run (each cached file checked once) | 108 s |
+| this one, after | **23 s** |
+
+(Measured while Blender, not started by these runs, used about 4.5 cores; the run of main's
+compiler and the second run were back to back.)
+
+**Found, fixed (macOS):** with `CC` set at all, a build didn't look for Homebrew's OpenSSL, so
+`CC=clang` couldn't build a program that uses TLS ("'openssl/ssl.h' file not found"):
+run_differential's clang builds of `729_pg_from_url` and `745_web_cors` failed every gate here.
+`CC` naming the Mac's own compiler (`cc`, `clang`, `gcc`, by path or with a version, `clang-18`)
+now finds it; another (`zig cc`, a cross compiler) still doesn't. The shard above went from 2
+different to 0.
+
+**Attack round 1:** a hit and the build it came from share one inode; a second program built onto a
+name linked to the cache leaves the cached program as it was; a hit onto a name linked to another
+cache entry replaces the name; `-o /dev/null` with a hit leaves `/dev/null` a device; with `ln`
+failing (a stand-in `ln` on PATH) hits and stores fall back to copies. Nothing found. `run_cli.sh`
+checks the link, the overwrite and `/dev/null`, and on macOS `CC=clang`, `/usr/bin/clang` and `gcc`
+with TLS.

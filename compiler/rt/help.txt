@@ -23,7 +23,8 @@ Usage:
   vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS]
       optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
       kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same
-      build again is a copy (not for programs with extern C files). --static links every library in
+      build again is a hard link to it (a copy on another volume; -o's file is replaced, not
+      written into). --static links every library in
       (the binary runs anywhere with the same CPU and kernel; with glibc, host name lookups need glibc there).
       --wasm: a WebAssembly (WASI) module, with zig's C compiler (no tasks, sockets or processes)
       --profile (build or run): optimized, and at exit the program reports where its CPU time went
