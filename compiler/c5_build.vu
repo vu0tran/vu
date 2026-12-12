@@ -9275,14 +9275,17 @@ fn main(fs: Fs, os: Os):
   if out.startswith(work + "/"): temps.push(out + "")
   # A quick build of a big program is split: its functions are compiled in parts, in parallel, and
   # each part is kept (see split_build). VU_SPLIT=always splits any program, VU_SPLIT=off none.
+  # (--emit-c too: the whole C is written as well. build.sh's stage 2 is one: as a single file it was
+  # 64 s on one core; split, 19 s cold and 2.5-8 s after an edit, the same binary's speed; but not
+  # with CC=true, the scripts' way to write the C and compile nothing, where no part's object is made)
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
+  if not lib and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # (a split build writes its parts, not the whole C: vlint's is 70 MB, 0.14 s to write)
   var write_err = ""
-  if not split:
+  if not split or emit_c != "":
     match fs.write(cfile, csrc):
       ok: write_err = ""
       err(e): write_err = e + ""

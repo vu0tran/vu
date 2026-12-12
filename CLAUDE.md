@@ -8,7 +8,9 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
 
 ## The loop
 
-1. Change `compiler/*.vu` (map below) and rebuild: `compiler/build.sh` (about 40 s). It builds
+1. Change `compiler/*.vu` (map below) and rebuild: `compiler/build.sh` (about 22 s from nothing, 4-10 s
+   after an edit on a 10-core Mac: the optimized stage is compiled in parts, in parallel, and the
+   parts are kept in `~/.cache/vu/parts`). It builds
    the compiler with itself until it reaches a fixed point, then installs it as `compiler/vuc`
    and refreshes `vuc_seed.c`; on any failure the old compiler stays. Commit the new seed with
    the change.
