@@ -4445,7 +4445,7 @@ fn build_pkg_x(var g: tc.Prog, fs: Fs, pi: Int, gover: Int, noret: Bool, srcs: [
   s.lite = lite
   s.noret_on = noret
   note_calls(&g, &s)
-  if not facts: s.noret[-2] = 1
+  if not facts: s.noret[-3] = 1
   let roots = cp(g.pk[pi].roots)
   for fi in 0..roots.len:
     for d in its(g, pi, nc(g, pi, roots[fi])):

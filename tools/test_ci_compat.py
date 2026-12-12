@@ -65,7 +65,8 @@ def golint(d, reference):
     (d / "check.go").write_text("package check\n")
     (d / "bad_test.go").write_text('//go:build integration\n\npackage check\nfunc f() int { return "bad" }\n')
     result = run(d, "vgolint", "run", "./...", status=1, VGOLINT_REQUIRE_ALL="1")
-    assert "cannot use" in result.stderr
+    # a compile error is a typecheck issue, printed with the others (golangci-lint 2's output)
+    assert "cannot use" in result.stdout + result.stderr
     run(d, "vgolint", "run", "--tests=false", "./...")
     run(d, "vgolint", "run", "--tests=false", "./...", status=2, VU_REQUIRE_UPSTREAM="1")
     run(d, "vgolint", "run", "--tests=false", "./...", status=17, VGOLINT_GOLANGCI_LINT=reference)
