@@ -17894,3 +17894,37 @@ The release workflow's dry run failed on all four platforms. Its smoke test foun
 
 After the fix the smoke test passes (`tools/test_ci_compat.py BIN vgolint`), and so do the fix
 tests (11 of 11).
+
+## The compiler rebuilds in 10 s, not 111 (branch vu-speed1)
+
+`compiler/build.sh`, run after every change to the compiler, took 111 s on a 10-core M1 Max. 64 s of
+that was stage 2, the optimized build of the 19 MB of C the compiler makes of itself: one clang
+`-O3` run on one core. Big programs' builds are split into parts compiled in parallel and kept
+(Round 26 onward), but not a build with `--emit-c`, and build.sh needs stage 2's C for the fixed-point
+check. Now `--emit-c` builds split too, writing the whole C as well. `CC=true` with `--emit-c`
+(the scripts' way to write the C and compile nothing) still makes one file, since no part's object
+would be made.
+
+| `compiler/build.sh` (M1 Max, 10 cores) | before | now |
+|---|---|---|
+| from nothing (empty parts cache) | 111 s | **22.5 s** |
+| nothing changed | 111 s | **4.3 s** |
+| one function added | 111 s | **9.8 s** |
+
+The compiler built split is as fast: checking `vuc.vu` takes 1.849 and 1.848 billion
+instructions (whole, split), and generating its C 4.955 and 4.941 billion. Both make the same C.
+
+**Attack round 1** (the change): a split build's `--emit-c` file is byte-for-byte the C-only
+build's, and the compiler built from it rebuilds itself. It works with a relative path from another
+folder, writes the C when the C compiler fails, and leaves no temporary folder. `VU_SPLIT=off` and
+small programs make the same C as before. Nothing found.
+
+**Found, fixed:** `tests/run_split.sh` measures optimized rebuilds after edits to `lex_lines`, but its
+edits looked for the signature `lex_lines` had before it gained two parameters. The Python edit
+failed, and the three "rebuild after an edit compiles at most N parts" checks passed on rebuilds of
+unchanged source. A missed edit now fails the suite, and the signature is the current one.
+
+**Found, not fixed (macOS, also on main):** `run_cli.sh`'s `build --static` check fails, because
+Apple's linker makes no static binaries. `run_selfhost.sh`'s 20,000-link chain crashes Apple clang 21
+("Illegal instruction"), whichever compiler wrote the C.
+

@@ -22,6 +22,8 @@ ls = open(p).read().split("\n")
 ls[ls.index(old)] = new
 open(p, "w").write("\n".join(ls))
 PY
+  # (an edit that finds nothing fails: the rebuilds after it would measure nothing)
+  check "edit: the line to change is there: ${2%%(*}" $? "not found in $1"
 }
 check() {  # name, condition result (0 = ok), detail
   if [ "$2" -eq 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL  $1: $3"; fi
@@ -151,7 +153,7 @@ orebuild() {  # name, the most parts it may compile
 }
 # (lex_lines: lex_q is a small wrapper since Round 22P, copied into its callers' parts, so editing it
 # rebuilds those parts too)
-lq="fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int) -> [Tok]:"
+lq="fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int, skel: Bool, only: {Int: Bool}) -> [Tok]:"
 edit "$work/c3/vuc.vu" "$lq" "$lq
   var unused_a = 1
   unused_a += 1
