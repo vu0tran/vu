@@ -17879,3 +17879,18 @@ nothing):
 - arangolint, loggercheck and clickhouselint: there is no upstream testdata or driver in the
   module cache, so they were checked on stubs.
 - embedlit (above).
+
+## vgolint: the 0.7.0 release check (branch ci-compat-stdout)
+
+The release workflow's dry run failed on all four platforms. Its smoke test found two problems:
+
+- **lostcancel lost cross-package facts.** gosec's SSA driver marked "no facts from other
+  packages" with key -2 in the never-returns table, which lostcancel already used for "facts
+  computed". With gosec off, lostcancel then treated every function from another package as one that returns:
+  `if flag { other.Stop(); return }` (where `other.Stop` panics) was reported as a leaked cancel,
+  which golangci-lint doesn't report. gosec's mark is now key -3. Found by `git bisect` (f3a2c633).
+- **The smoke test** still looked for compile errors on stderr. They became `typecheck` issues on
+  stdout, as golangci-lint 2 prints them (85f57cdc), so it now accepts either.
+
+After the fix the smoke test passes (`tools/test_ci_compat.py BIN vgolint`), and so do the fix
+tests (11 of 11).
