@@ -37461,6 +37461,7 @@ fn main(fs: Fs, os: Os):
   let cache = os.env("VU_CACHE")
   var key = ""
   var rc = -1
+  let dev = out.startswith("/dev/")
   if cache != "":
     var parts: [Str] = []
     for a in argl:
@@ -37472,16 +37473,28 @@ fn main(fs: Fs, os: Os):
     if has_ext: glue = glue_text(fs, csrc)
     key = sha256(join(parts, "\n") + "\n" + ver + "\n" + cpu + csrc + glue).hex()
     let hit = cache + "/" + key
+    # (a hit is a hard link to the cached file, and a new binary goes into the cache the same way: macOS
+    # checks a file the first time it runs, about 0.15 s here and one file at a time across the whole
+    # machine, so a copy, a new file, made every hit cost that again; a link is the file already checked.
+    # The output is removed first, so nothing is ever written into a file the cache shares: a copy's
+    # fallback, or a link left there by an earlier build; and the C compiler replaces its output file.
+    # Under VU_CACHE, -o naming a symbolic link replaces the link.)
     if fs.exists(hit):
-      rc = os.run(["cp", hit + "", out + ""]) else -1
+      if not dev: fs.remove(out) else 0
+      rc = -1
+      if not dev: rc = os.run(["ln", hit + "", out + ""]) else -1
+      if rc != 0: rc = os.run(["cp", hit + "", out + ""]) else -1
       if rc == 0: os.run(["touch", hit + ""]) else 0   # (the gate drops entries it didn't use)
       else: rc = -1
   if rc == -1:
+    if key != "" and not dev: fs.remove(out) else 0
     rc = run_cc(fs, os, split, csrc, path, argl, cfile, out, work)
-    if rc == 0 and key != "" and not out.startswith("/dev/"):   # (-o /dev/null: nothing to keep)
+    if rc == 0 and key != "" and not dev:   # (-o /dev/null: nothing to keep)
       fs.mkdir(cache) else 0
       let tmpf = cache + "/." + key + "." + random_bytes(8).hex()
-      if (os.run(["cp", out + "", tmpf + ""]) else 1) == 0: fs.rename(tmpf, cache + "/" + key) else 0
+      var stored = (os.run(["ln", out + "", tmpf + ""]) else 1) == 0
+      if not stored: stored = (os.run(["cp", out + "", tmpf + ""]) else 1) == 0
+      if stored: fs.rename(tmpf, cache + "/" + key) else 0
   let t2 = os.clock()
   if rc != 0:
     clean_up(fs, work, temps)
@@ -38302,9 +38315,28 @@ fn openmp_flags(fs: Fs, os: Os) -> [Str]:
     if fs.exists(p + "/include/omp.h"): return ["-Xpreprocessor", "-fopenmp", "-I" + p + "/include", "-L" + p + "/lib", "-lomp"]
   return []
 
+# Whether CC (empty: the default) is this machine's own C compiler: cc, clang or gcc, by path or name,
+# with a version after a dash (clang-18, gcc-14)
+fn host_cc(cc: Str) -> Bool:
+  if cc == "": return true
+  if cc.find(" ", 0) >= 0: return false
+  var b = cc + ""
+  let k = b.rfind("/")
+  if k >= 0: b = b[k + 1..b.len]
+  let d = b.find("-", 0)
+  if d >= 0:
+    let v = b[d + 1..b.len]
+    if v == "": return false
+    for c in v.chars():
+      if not (c >= "0" and c <= "9") and c != ".": return false
+    b = b[0..d]
+  return b == "cc" or b == "clang" or b == "gcc"
+
 # Where OpenSSL's headers and libraries are on macOS, which has none of its own: Homebrew's.
+# (also when CC names the Mac's own C compiler, cc, clang or gcc, by path or with a version: CC=clang
+# couldn't build a program using TLS; not for another, which may build for another system)
 fn openssl_flags(fs: Fs, os: Os) -> [Str]:
-  if not fs.exists("/System/Library/CoreServices/SystemVersion.plist") or os.env("CC") != "": return []
+  if not fs.exists("/System/Library/CoreServices/SystemVersion.plist") or not host_cc(os.env("CC")): return []
   for p in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"]:
     if fs.exists(p + "/include/openssl/ssl.h"): return ["-I" + p + "/include", "-L" + p + "/lib"]
   return []
@@ -39187,7 +39219,7 @@ fn rt_ffi() -> Str:
 
 fn rt_help() -> Str:
   var s = ""
-  s += "Vu 0.4.0 compiler: translates .vu source to C, then builds a native binary with the C compiler.\n\nUsage:\n  vu check FILE.vu [--time] [--json] [--checks] [--caps]\n      report errors only: no binary and no C compiler, so it takes milliseconds.\n      --checks: for each loop, the index and arithmetic checks it still makes on every pass\n      --caps: what the program can reach outside itself (files, programs, network, C code)\n      --buffer F TEXT: read file F's text from TEXT; --focus F: index F's variables; --state S:\n      incremental after a check that found nothing (vu lsp's check)\n  vu check --dups FILE.vu\n      the functions defined under the same name in more than one of the program's modules\n  vu def NAME FILE.vu\n      where NAME (a function, type, const or method) is defined in FILE.vu and the modules it\n      imports: file, line and the definition's first line\n  vu run [--release] [--json] FILE.vu [ARGS...]\n      quick unoptimized build (-O0), then run it with ARGS; --release builds optimized first.\n      A panic prints the chain of calls that led to it (in quick builds).\n      The binary is kept (in ~/.cache/vu/run), so the same program runs again without building;\n      VU_RUN_CACHE=off builds every time. A script can start with: #!/usr/bin/env -S vu run\n      Quick builds use clang when it's there (and CC isn't set); a big program's quick build is\n      compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed\n      (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).\n  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS]\n      optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is\n      kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same\n      build again is a copy (not for programs with extern C files). --static links every library in\n      (the binary runs anywhere with the same CPU and kernel; with glibc, host name lookups need glibc there).\n      --wasm: a WebAssembly (WASI) module, with zig's C compiler (no tasks, sockets or processes)\n      --profile (build or run): optimized, and at exit the program reports where its CPU time went\n      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n      a small function with no loop and no calls is counted in its caller, as if inlined\n      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n      --memo-train ARGS (repeatable): adaptive memoization: built with the functions that could be\n      cached counted, run with ARGS (as --pgo), built again with a cache for those whose repeated calls\n      cost clearly more than a lookup; the others' C is unchanged (--memo-use/--memo-save PROFILE)\n      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n  vu get [FILE.vu]\n      fetch the packages in vu.pkg (and the ones they need) and write vu.lock\n  vu search [WORDS...] / vu add NAME [VERSION]\n      the registry (VU_REGISTRY, else https://vulang.org/registry/index.txt): list packages, or add\n      one to vu.pkg with the capabilities it takes, then fetch it (checked against the registry)\n  vu publish NAME VERSION [DIR] [fs net os ffi]\n      print the registry's lines for a git tag of a package (they go in by pull request)\n  vu version\n      prints the release (vu 0.4.0)\n  vu new web NAME\n      a folder NAME with a web app to start from: main.vu, public/, a Dockerfile, fly.toml,\n      railway.json, README.md\n  vu new app NAME\n      a folder NAME with a web app with accounts on PostgreSQL, rendered on the server: sign-up,\n      sign-in, a page for each user; main.vu, migrations/, public/, a Dockerfile, railway.json\n  vu new api NAME\n      a folder NAME with a JSON API on PostgreSQL, with accounts and sessions: main.vu,\n      migrations/, a Dockerfile, railway.json, README.md\n  vu speedup FILE.py:FUNC [--port FILE.vu] [--model NAME] [--record SCRIPT ARGS...] [--no-apply] [--prompt]\n      a slow Python function (with type hints) ported to Vu, checked to give the same answers as\n      the original on thousands of inputs, measured, and swapped in (a few lines after it). The port\n      comes from --port (yours or a coding agent's) or from a model (ANTHROPIC_API_KEY or\n      OPENAI_API_KEY); --prompt prints what to ask an agent. Needs Python 3 and a C compiler.\n  --json: compile errors and panics are printed to stderr as one JSON object per line"
+  s += "Vu 0.4.0 compiler: translates .vu source to C, then builds a native binary with the C compiler.\n\nUsage:\n  vu check FILE.vu [--time] [--json] [--checks] [--caps]\n      report errors only: no binary and no C compiler, so it takes milliseconds.\n      --checks: for each loop, the index and arithmetic checks it still makes on every pass\n      --caps: what the program can reach outside itself (files, programs, network, C code)\n      --buffer F TEXT: read file F's text from TEXT; --focus F: index F's variables; --state S:\n      incremental after a check that found nothing (vu lsp's check)\n  vu check --dups FILE.vu\n      the functions defined under the same name in more than one of the program's modules\n  vu def NAME FILE.vu\n      where NAME (a function, type, const or method) is defined in FILE.vu and the modules it\n      imports: file, line and the definition's first line\n  vu run [--release] [--json] FILE.vu [ARGS...]\n      quick unoptimized build (-O0), then run it with ARGS; --release builds optimized first.\n      A panic prints the chain of calls that led to it (in quick builds).\n      The binary is kept (in ~/.cache/vu/run), so the same program runs again without building;\n      VU_RUN_CACHE=off builds every time. A script can start with: #!/usr/bin/env -S vu run\n      Quick builds use clang when it's there (and CC isn't set); a big program's quick build is\n      compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed\n      (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).\n  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS]\n      optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is\n      kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same\n      build again is a hard link to it (a copy on another volume; -o's file is replaced, not\n      written into). --static links every library in\n      (the binary runs anywhere with the same CPU and kernel; with glibc, host name lookups need glibc there).\n      --wasm: a WebAssembly (WASI) module, with zig's C compiler (no tasks, sockets or processes)\n      --profile (build or run): optimized, and at exit the program reports where its CPU time went\n      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n      a small function with no loop and no calls is counted in its caller, as if inlined\n      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n      --memo-train ARGS (repeatable): adaptive memoization: built with the functions that could be\n      cached counted, run with ARGS (as --pgo), built again with a cache for those whose repeated calls\n      cost clearly more than a lookup; the others' C is unchanged (--memo-use/--memo-save PROFILE)\n      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n  vu get [FILE.vu]\n      fetch the packages in vu.pkg (and the ones they need) and write vu.lock\n  vu search [WORDS...] / vu add NAME [VERSION]\n      the registry (VU_REGISTRY, else https://vulang.org/registry/index.txt): list packages, or add\n      one to vu.pkg with the capabilities it takes, then fetch it (checked against the registry)\n  vu publish NAME VERSION [DIR] [fs net os ffi]\n      print the registry's lines for a git tag of a package (they go in by pull request)\n  vu version\n      prints the release (vu 0.4.0)\n  vu new web NAME\n      a folder NAME with a web app to start from: main.vu, public/, a Dockerfile, fly.toml,\n      railway.json, README.md\n  vu new app NAME\n      a folder NAME with a web app with accounts on PostgreSQL, rendered on the server: sign-up,\n      sign-in, a page for each user; main.vu, migrations/, public/, a Dockerfile, railway.json\n  vu new api NAME\n      a folder NAME with a JSON API on PostgreSQL, with accounts and sessions: main.vu,\n      migrations/, a Dockerfile, railway.json, README.md\n  vu speedup FILE.py:FUNC [--port FILE.vu] [--model NAME] [--record SCRIPT ARGS...] [--no-apply] [--prompt]\n      a slow Python function (with type hints) ported to Vu, checked to give the same answers as\n      the original on thousands of inputs, measured, and swapped in (a few lines after it). The port\n      comes from --port (yours or a coding agent's) or from a model (ANTHROPIC_API_KEY or\n      OPENAI_API_KEY); --prompt prints what to ask an agent. Needs Python 3 and a C compiler.\n  --json: compile errors and panics are printed to stderr as one JSON object per line"
   return s
 
 fn rt_speedup_py() -> Str:

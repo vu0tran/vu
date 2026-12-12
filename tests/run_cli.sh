@@ -543,5 +543,26 @@ if [ "$(uname -s)" = Darwin ]; then
   [ "$o1" = "42" ] && [ "$o2" = "7" ] && [ "$u1" -eq 0 ] && [ "$g2" -eq 1 ]; check "build (macOS): a one-thread program's imports trimmed; a map makes the hash key" $? "out=[$o1/$o2] imports=[$u1] entropy=[$g2]"
 fi
 
+# VU_CACHE: a hit is a hard link to the cached binary (macOS checks a new file the first time it runs,
+# one at a time across the machine), the output is replaced, never written into (a second program built
+# onto a link leaves the cached one as it was), and -o /dev/null stays a device
+cw=$(mktemp -d)
+printf 'fn main():\n  print("one")\n' > "$cw/a.vu"; printf 'fn main():\n  print("two")\n' > "$cw/b.vu"
+VU_CACHE="$cw/c" $VU build "$cw/a.vu" -o "$cw/a1" >/dev/null 2>&1
+VU_CACHE="$cw/c" $VU build "$cw/a.vu" -o "$cw/a2" >/dev/null 2>&1
+i1=$(ls -i "$cw/a1" | awk '{print $1}'); i2=$(ls -i "$cw/a2" | awk '{print $1}')
+VU_CACHE="$cw/c" $VU build "$cw/b.vu" -o "$cw/a2" >/dev/null 2>&1
+VU_CACHE="$cw/c" $VU build "$cw/a.vu" -o /dev/null >/dev/null 2>&1; rn=$?
+oa=$("$cw/a1"); ob=$("$cw/a2")
+[ -n "$i1" ] && [ "$i1" = "$i2" ] && [ "$oa" = one ] && [ "$ob" = two ] && [ $rn -eq 0 ] && [ -c /dev/null ]
+check "VU_CACHE: a hit is a link to the cached binary; building onto it leaves the cache as it was" $? "inodes=[$i1/$i2] out=[$oa/$ob] rc=$rn"
+rm -rf "$cw"
+# macOS: CC naming the Mac's own compiler (clang, /usr/bin/clang, gcc) still finds Homebrew's OpenSSL
+if [ "$(uname -s)" = Darwin ] && [ -n "$(ls /opt/homebrew/opt/openssl*/include/openssl/ssl.h /usr/local/opt/openssl*/include/openssl/ssl.h 2>/dev/null)" ]; then
+  printf 'import web\nfn main():\n  print("tls")\n' > "$work/tls.vu"
+  r=""; for c in clang /usr/bin/clang gcc; do CC=$c $VU build "$work/tls.vu" -o "$work/tls" >/dev/null 2>"$work/tls.err" && r="$r$("$work/tls") " || r="$r[$c: $(head -c 200 "$work/tls.err")] "; done
+  [ "$r" = "tls tls tls " ]; check "build (macOS): CC=clang, /usr/bin/clang or gcc finds Homebrew's OpenSSL" $? "$r"
+fi
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
