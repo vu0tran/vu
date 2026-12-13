@@ -1410,7 +1410,18 @@ repeat, is still forked. Str arguments and results count too, for a recursion on
 (`lev(a[1..a.len], b)`, 512 entries; a key over 64 bytes isn't looked up): a loop over a Str is mostly
 a scanner going through a whole file, and a recursion passing its Strs on unchanged with indexes
 (`match(p, i + 1, s, j)`) would hash both whole Strs to save one cheap step. Edit distance recursing
-on slices of eight words: 10.0 billion instructions uncached, 21 million cached. Each cache turns itself off when fewer than 1 in 10 lookups hit, as below, so a
+on slices of eight words: 10.0 billion instructions uncached, 21 million cached. A recursion that passes its Strs and lists on as they are (`ed(a, b, i + 1, j)`,
+`best(items, i + 1, cap - items[i].w)`, `wb(text, dict, i + w.len)` in a loop) is cached too, keyed
+within each call from outside: those parameters, which can be any plain data (a `[[Int]]` grid, a list
+of structs, a map; no handle), are the same all the way down, so the key is the other parameters
+and that outer call, and nothing is hashed, copied or compared by its bytes. The recursion must branch
+(two calls of itself or more, or one in a loop), and every call of itself must pass those parameters
+by their own names; a call from anywhere else (through another function too) starts a new outer call,
+which reuses nothing from an earlier one. The other arguments must be such a parameter plus or minus
+something, a literal or a variant (`i + 1`, `cap - items[i].w`), and the calls must differ (two calls
+with different arguments, or one in a loop): a walk over a tree, `f(t, t.kids[n])` or `f(h, 2 * i + 1)`,
+reaches each node once and isn't cached. Edit distance of 4,000 pairs of 7- to 10-letter words,
+`ed(a, b, i, j)`: 13.1 billion instructions before, 0.11 billion now. Each cache turns itself off when fewer than 1 in 10 lookups hit, as below, so a
 function whose keys don't repeat pays a load and a branch a call from then on. `VU_MEMO=off` builds
 without. A loop on threads summing such a function over 400,000 keys, 20,000 distinct: 0.59 s and
 5.4 cpu-s uncached, 0.05 s and 0.28 cpu-s cached.

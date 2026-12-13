@@ -1,0 +1,123 @@
+# attack: by default, a recursion passing its Strs and lists on as they are is cached within each outer
+# call (the key leaves them out): edit distance on two Strs, a knapsack on two lists, a grid of costs, a
+# word-break parser calling itself in a loop; a sum split at a computed midpoint stays forked, not cached; the lists changed between outer calls; an outer call made
+# from inside another through a helper with other values; a linear recursion (no overlap) not cached
+# memo: 
+# cached: best,ed,edx,mincost,wb
+type Item:
+  w: Int
+  v: Int
+  name: Str
+
+fn ed(a: Str, b: Str, i: Int, j: Int) -> Int:
+  if i == a.len: return b.len - j
+  if j == b.len: return a.len - i
+  if a[i] == b[j]: return ed(a, b, i + 1, j + 1)
+  let x = ed(a, b, i + 1, j)
+  let y = ed(a, b, i, j + 1)
+  let z = ed(a, b, i + 1, j + 1)
+  var m = x
+  if y < m: m = y
+  if z < m: m = z
+  return m + 1
+
+fn best(its: [Item], i: Int, cap: Int) -> Int:
+  if i == its.len: return 0
+  var r = best(its, i + 1, cap)
+  if its[i].w <= cap:
+    let t = its[i].v + best(its, i + 1, cap - its[i].w)
+    if t > r: r = t
+  return r
+
+fn mincost(g: [[Int]], r: Int, c: Int) -> Int:
+  if r == g.len - 1 and c == g[0].len - 1: return g[r][c]
+  if r == g.len - 1: return g[r][c] + mincost(g, r, c + 1)
+  if c == g[0].len - 1: return g[r][c] + mincost(g, r + 1, c)
+  let a = mincost(g, r + 1, c)
+  let b = mincost(g, r, c + 1)
+  return g[r][c] + (a if a < b else b)
+
+fn wb(text: Str, dict: [Str], i: Int) -> Int:
+  if i == text.len: return 1
+  var total = 0
+  for w in dict:
+    if i + w.len <= text.len and text[i..i + w.len] == w:
+      total = (total + wb(text, dict, i + w.len)) % 1000000007
+  return total
+
+# an outer call of ed made from inside ed's recursion, through a helper, on other Strs
+fn edx(a: Str, b: Str, i: Int, j: Int, d: Int) -> Int:
+  if i == a.len or j == b.len: return d + helper(a, b, i, j)
+  if a[i] == b[j]: return edx(a, b, i + 1, j + 1, d)
+  let x = edx(a, b, i + 1, j, d + 1)
+  let y = edx(a, b, i, j + 1, d + 1)
+  return x if x < y else y
+
+fn helper(a: Str, b: Str, i: Int, j: Int) -> Int:
+  return ed(a[i..a.len] + "x", b[j..b.len] + "yz", 0, 0)
+
+fn rsum(xs: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo <= 2000:
+    var t = 0
+    for i in lo..hi: t += xs[i] * 3 % 7
+    return t
+  let mid = lo + (hi - lo) / 2
+  let a = rsum(xs, lo, mid)
+  let b = rsum(xs, mid, hi)
+  return a + b
+
+fn total(xs: [Int], i: Int) -> Int:
+  if i == xs.len: return 0
+  return xs[i] + total(xs, i + 1)
+
+fn main():
+  let n = arg(1, 300)
+  var seed = 42
+  var sum = 0
+  for p in 0..n:
+    var a = ""
+    var b = ""
+    for k in 0..9:
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      a += "abcd"[(seed >>> 33) % 4..(seed >>> 33) % 4 + 1]
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      b += "abcd"[(seed >>> 33) % 4..(seed >>> 33) % 4 + 1]
+    sum += ed(a, b, 0, 0) * (p + 1)
+    if p % 50 == 0: sum += edx(a, b, 0, 0, 0)
+  print("ed {sum}")
+  var its: [Item] = []
+  for k in 0..22:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    its.push(Item(1 + (seed >>> 40) % 30, 1 + (seed >>> 20) % 100, "i{k}"))
+  print("knap {best(its, 0, 200)}")
+  its[3].w = 1
+  its[3].v = 1000
+  print("knap {best(its, 0, 200)}")
+  its.pop()
+  print("knap {best(its, 0, 200)}")
+  var g: [[Int]] = []
+  for r in 0..12:
+    var row: [Int] = []
+    for c in 0..12:
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      row.push((seed >>> 40) % 10)
+    g.push(row)
+  print("grid {mincost(g, 0, 0)}")
+  g[0][0] = 100
+  g[11][11] = 50
+  print("grid {mincost(g, 0, 0)}")
+  var text = ""
+  for i in 0..22: text += "a"
+  text += "b"
+  var dict = ["a", "aa", "aaa", "aaaa", "ab", "b"]
+  print("wb {wb(text, dict, 0)}")
+  dict.push("aaaaa")
+  print("wb {wb(text, dict, 0)}")
+  dict = ["b"]
+  print("wb {wb(text, dict, 0)}")
+  var xs: [Int] = []
+  for i in 0..100: xs.push(i * i)
+  print("total {total(xs, 0)}")
+  var big: [Int] = []
+  for i in 0..300000: big.push(i)
+  print("rsum {rsum(big, 0, big.len)}")

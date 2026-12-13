@@ -1,0 +1,8 @@
+# attack: a module's recursion calling itself as a method, once with its Strs swapped (not cached within each outer call) and once passing them on (cached so)
+# expect: output 17 19 8 17 19
+import dp
+
+fn main():
+  let a = "kitchensinkx"
+  let b = "sittingkit"
+  print("{dp.ed(a, b, 0, 0)} {dp.ed(b, a, 0, 0)} {dp.ed("abcabcabca", "cbacb", 0, 0)} {dp.ed2(a, b, 0, 0)} {dp.ed2(b, a, 0, 0)}")

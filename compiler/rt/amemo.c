@@ -68,6 +68,13 @@ static inline bool vu_am_deep(void) {
     return hi && vu_am_sp() < hi - (hi - vu_t_lo) / 64;
 }
 #endif
+/* A recursion cached within each outer call (memo_inv_find in c5_build.vu): the number of the outer call
+   this thread is in, and the last number given out. Its parameters passed on as they are aren't in the
+   key; this number is. Numbers are never given out twice, so an entry made in one outer call never
+   matches in another (the caches are per thread, and so are these: a task that has started never
+   moves to another thread). */
+VU_G VU_TL uint64_t vu_am_gcur;
+VU_G VU_TL uint64_t vu_am_gnext;
 /* A second level shared by every thread (a function whose key and result are numbers, in a program that
    runs threads): a value one thread computed is found by the others instead of computed again in each
    thread's own cache. Open addressing, 8 probes; an entry's tag is 0 (empty), 2 (being written) or its
