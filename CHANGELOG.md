@@ -18462,3 +18462,19 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Scanning loops bounded by their own length: no self-comparison in the guard (branch vu-selfcmp)
+
+A scanning loop such as `while i < s.len: ... s[i] ...` is versioned with a guard that its index
+stays in range (c4d_scan.vu). When the loop's bound was the scanned list's own length, the guard
+wrote `s.len <= s.len`, always true, and gcc 14 warns about a value compared with itself
+(`-Wtautological-compare`), which the gate counts as a failure. Found in vuredis's RESP parser (12
+warnings with gcc 14 and the gate's flags), and likely behind some of the C warnings Linux's
+differential suite reported (not yet checked there). That half of the guard is now left out when the
+bound and the length are the same; the other half (the start isn't below the smallest index read) is
+unchanged, so the loop's checks and results are the same.
+
+Checked: vuredis's C under gcc 14 with the gate's warning flags, 12 self-comparison warnings to 0;
+the compiler rebuilds to a fixed point; new test 5620 (a negative start still panics with the same
+message; normal starts give Python's values); `run_quick.sh` over scan, while_, loop_idx, guard and
+lt_: 86 passed. Not checked: the full gate, and Linux's differential suite.
