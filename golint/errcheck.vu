@@ -1,6 +1,7 @@
-# errcheck (github.com/kisielk/errcheck v1.9.0 as golangci-lint runs it): calls whose error result
-# is dropped, in expression statements, go and defer. Blank assignments and type assertions are
-# not checked (golangci-lint's defaults); errcheck's default exclusions apply.
+# errcheck (github.com/kisielk/errcheck v1.20.0 as golangci-lint 2.14.0 runs it): calls whose error
+# result is dropped, in expression statements, go and defer; with check-blank, errors assigned to _;
+# with check-type-assertions, type assertions without the ok result. errcheck's default exclusions
+# apply unless disable-default-exclusions; verbose names the function by its full name.
 
 import ast
 import scan
@@ -134,31 +135,107 @@ fn returns_error(var g: tc.Prog, fs: Fs, pi: Int, call: Int) -> Bool:
 
 type EC:
   ex: {Str: Bool}
-  out: [Int]      # call nodes
+  out: [Int]      # issue positions (offsets)
+  files: [Int]
   names: [Str]
+  blank: Bool     # check-blank
+  asserts: Bool   # check-type-assertions
+  verbose: Bool
+
+# The call's names (excluded, the name its message prints), or ok false when errcheck ignores it.
+fn call_ignored(var g: tc.Prog, fs: Fs, pi: Int, e: EC, call: Int) -> Bool:
+  let fun = g.pk[pi].t.a[call]
+  let o = callee_func(g, pi, fun)
+  if o < 0: return false
+  let names = exclude_names(&g, fs, pi, fun, o)
+  let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
+  var a0 = ""
+  if args.len > 0: a0 = arg_name(&g, fs, pi, args[0])
+  for nm in names:
+    if nm in e.ex: return true
+    if a0.len > 0 and (nm + "(" + a0 + ")") in e.ex: return true
+  return false
+
+fn callee_func(g: tc.Prog, pi: Int, fun: Int) -> Int:
+  if g.pk[pi].t.k[fun] == ast.N_SELECTOR:
+    let so = g.pk[pi].sobj.get(fun, -1)
+    if so >= 0 and g.ok[so] == tc.O_FUNC: return so
+  return -1
+
+# The code the message names: the selector (x.y.f), else the function's full name; with verbose the
+# full name.
+fn call_name(var g: tc.Prog, fs: Fs, pi: Int, e: EC, call: Int) -> Str:
+  let fun = g.pk[pi].t.a[call]
+  let o = callee_func(g, pi, fun)
+  if o < 0: return ""
+  if e.verbose: return full_name(&g, fs, o)
+  let name = selector_name(g.pk[pi].t, fun)
+  if name.len == 0: return full_name(&g, fs, o)
+  return name
+
+fn add(var g: tc.Prog, fs: Fs, pi: Int, var e: EC, at: Int, call: Int):
+  e.out.push(g.pk[pi].t.pos[at])
+  e.files.push(g.pk[pi].t.file[at])
+  if call < 0: e.names.push("")
+  else: e.names.push(call_name(&g, fs, pi, e, call))
 
 fn check_call(var g: tc.Prog, fs: Fs, pi: Int, var e: EC, call: Int):
   if g.pk[pi].t.k[call] != ast.N_CALL: return
-  let fun = g.pk[pi].t.a[call]
-  var o = -1
-  if g.pk[pi].t.k[fun] == ast.N_SELECTOR:
-    let so = g.pk[pi].sobj.get(fun, -1)
-    if so >= 0 and g.ok[so] == tc.O_FUNC: o = so
-  if o >= 0:
-    let names = exclude_names(&g, fs, pi, fun, o)
-    let args = ast.items(g.pk[pi].t, g.pk[pi].t.b[call])
-    var a0 = ""
-    if args.len > 0: a0 = arg_name(&g, fs, pi, args[0])
-    for nm in names:
-      if nm in e.ex: return
-      if a0.len > 0 and (nm + "(" + a0 + ")") in e.ex: return
+  if call_ignored(&g, fs, pi, e, call): return
   if not returns_error(&g, fs, pi, call): return
-  var name = ""
-  if o >= 0:
-    name = selector_name(g.pk[pi].t, fun)
-    if name.len == 0: name = full_name(&g, fs, o)
-  e.out.push(call)
-  e.names.push(name)
+  e.out.push(g.pk[pi].t.pos[g.pk[pi].t.b[call]])
+  e.files.push(g.pk[pi].t.file[call])
+  e.names.push(call_name(&g, fs, pi, e, call))
+
+fn is_recover(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  let fun = g.pk[pi].t.a[call]
+  if g.pk[pi].t.k[fun] != ast.N_IDENT: return false
+  let o = g.pk[pi].use[fun]
+  return o >= 0 and g.ok[o] == tc.O_BUILTIN and g.oname[o] == "recover"
+
+# errorsByArg: for each result, whether it's an error (a named or pointer type implementing error)
+fn errors_by_arg(var g: tc.Prog, fs: Fs, pi: Int, call: Int) -> [Bool]:
+  let t = g.pk[pi].ety[call]
+  if t <= 0: return [false]
+  if g.tk[t] == tc.TY_TUPLE:
+    var out: [Bool] = []
+    for x in tc.tlist(g, t): out.push(is_err(&g, fs, x))
+    return out
+  return [is_err(&g, fs, t)]
+
+fn is_blank_id(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.names[g.pk[pi].t.s[n]] == "_"
+
+# checkAssignment: whether the visitor goes on into the statement's children.
+fn check_assign(var g: tc.Prog, fs: Fs, pi: Int, var e: EC, lhs: [Int], rhs: [Int]) -> Bool:
+  if rhs.len == 1:
+    let r = rhs[0]
+    if g.pk[pi].t.k[r] == ast.N_CALL:
+      if not e.blank: return true
+      if call_ignored(&g, fs, pi, e, r): return true
+      let ie = errors_by_arg(&g, fs, pi, r)
+      let rec = is_recover(g, pi, r)
+      for i in 0..lhs.len:
+        if is_blank_id(g, pi, lhs[i]) and (rec or (i < ie.len and ie[i])): add(&g, fs, pi, &e, lhs[i], r)
+      return true
+    if g.pk[pi].t.k[r] == ast.N_TYPEASSERT:
+      if not e.asserts: return false
+      if g.pk[pi].t.b[r] < 0: return false
+      if lhs.len < 2: add(&g, fs, pi, &e, r, -1)
+      elif e.blank and is_blank_id(g, pi, lhs[1]): add(&g, fs, pi, &e, lhs[1], -1)
+      return false
+    return true
+  for i in 0..lhs.len:
+    if i >= rhs.len or g.pk[pi].t.k[lhs[i]] != ast.N_IDENT: continue
+    let r = rhs[i]
+    if g.pk[pi].t.k[r] == ast.N_CALL:
+      if not e.blank: continue
+      if call_ignored(&g, fs, pi, e, r): continue
+      if is_blank_id(g, pi, lhs[i]) and returns_error(&g, fs, pi, r): add(&g, fs, pi, &e, lhs[i], r)
+    elif g.pk[pi].t.k[r] == ast.N_TYPEASSERT:
+      if not e.asserts or g.pk[pi].t.b[r] < 0: continue
+      add(&g, fs, pi, &e, lhs[i], -1)
+  return true
 
 fn visit(var g: tc.Prog, fs: Fs, pi: Int, var e: EC, n: Int):
   if n <= 0: return
@@ -172,26 +249,24 @@ fn visit(var g: tc.Prog, fs: Fs, pi: Int, var e: EC, n: Int):
     if g.pk[pi].t.f[n] == scan.K_VAR:
       for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
         let vals = g.pk[pi].t.c[sp]
-        if vals < 0: continue
-        if ast.count(g.pk[pi].t, vals) == 1 and g.pk[pi].t.k[ast.item(g.pk[pi].t, vals, 0)] == ast.N_TYPEASSERT: return
+        if vals < 0 or ast.count(g.pk[pi].t, vals) == 0: continue
+        if not check_assign(&g, fs, pi, &e, ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]), ast.items(g.pk[pi].t, vals)): return
   elif k == ast.N_ASSIGN:
-    let rhs = g.pk[pi].t.b[n]
-    if ast.count(g.pk[pi].t, rhs) == 1 and g.pk[pi].t.k[ast.item(g.pk[pi].t, rhs, 0)] == ast.N_TYPEASSERT: return
-  elif k == ast.N_TYPEASSERT: return
+    if not check_assign(&g, fs, pi, &e, ast.items(g.pk[pi].t, g.pk[pi].t.a[n]), ast.items(g.pk[pi].t, g.pk[pi].t.b[n])): return
+  elif k == ast.N_TYPEASSERT:
+    if e.asserts and g.pk[pi].t.b[n] >= 0: add(&g, fs, pi, &e, n, -1)
+    return
   for i in 0..resolve.nkids(g.pk[pi].t, n): visit(&g, fs, pi, &e, resolve.kid(g.pk[pi].t, n, i))
 
-fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], extra: [Str], no_defaults: Bool):
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], extra: [Str], no_defaults: Bool, blank: Bool, asserts: Bool, verbose: Bool):
   var ex: {Str: Bool} = {}
   if not no_defaults: ex = excluded()
   for x in extra: ex[x.strip()] = true
-  var e = EC(ex, [], [])
+  var e = EC(ex, [], [], [], blank, asserts, verbose)
   for fi in 0..g.pk[pi].roots.len:
     if p.gen[fi]: continue
     visit(&g, fs, pi, &e, g.pk[pi].roots[fi])
   for i in 0..e.out.len:
-    let call = e.out[i]
-    let lp = g.pk[pi].t.pos[g.pk[pi].t.b[call]]
-    let fi = g.pk[pi].t.file[call]
     var msg = "Error return value is not checked"
     if e.names[i].len > 0: msg = "Error return value of `" + e.names[i] + "` is not checked"
-    issues.push(pkg.Issue(fi, lp, "errcheck", msg, 0))
+    issues.push(pkg.Issue(e.files[i], e.out[i], "errcheck", msg, 0))

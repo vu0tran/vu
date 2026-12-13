@@ -71,6 +71,7 @@ type Cfg:
   gci_mod: Str = ""    # gci: the module of the go.mod the go command finds (when localmodule is used)
   gci_cwd_mod: Str? = nil   # gci: ./go.mod's text
   rv_err: Str = ""     # revive's setup error (revive.setup_error): logged, revive runs nothing
+  cc_roots: {Str: Bool} = {}   # contextcheck: the linted packages' roots (getPkgRoot), set by main
 
 fn new_cfg() -> Cfg:
   return Cfg("", "", "", "", "", "", 0, "", [], 1, true, "", "", "", "", "", "", "", "", "", true, true, true, true, true, false, [], true, "", "", [], "strict", false, [], [], [], 50, 3, true, "", "", "", false, false, false, "", [], doc.new_doc(), -1, -1, [])
@@ -188,6 +189,8 @@ fn tail2_names() -> [Str]:
     "reassign",
     "recvcheck",
     "wsl_v5",
+    "contextcheck",
+    "wsl",
   ]
 
 # ---- paths
