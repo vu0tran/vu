@@ -1,0 +1,11 @@
+package st
+
+import "net/http"
+
+func H(w http.ResponseWriter, r *http.Request) {
+	http.Error(w, "x", 404)
+	http.Error(w, "x", 418)
+	http.Error(w, "x", 500)
+	http.Redirect(w, r, "/", 301)
+	_ = http.StatusText(200)
+}

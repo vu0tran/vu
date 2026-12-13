@@ -1,0 +1,35 @@
+# attack: 4 producers hand Str values to one receiver through a chan(1), so most values go straight to a waiting receiver or come from a waiting sender: each producer's values arrive in order, none lost, none twice
+# expect: output 20000 4 ordered
+fn producer(k: Int, n: Int, own out: Chan[Str], own done: Chan[Int]):
+  for i in 0..n:
+    out.send("{k}:{i}")
+  done.send(1)
+
+fn closer(own c: Chan[Str], own done: Chan[Int]):
+  for p in 0..4:
+    let x = done.recv() else return
+  c.close()
+
+fn main() throws:
+  let c: Chan[Str] = chan(1)
+  let done: Chan[Int] = chan(4)
+  for k in 0..4:
+    spawn producer(k, 5000, c, done)
+  spawn closer(c, done)
+  var next = [0, 0, 0, 0]
+  var count = 0
+  var ok = true
+  while true:
+    let s = c.recv() else break
+    let parts = s.split(":")
+    let k = int(parts[0]) else -1
+    let i = int(parts[1]) else -1
+    if i != next[k]:
+      ok = false
+    next[k] = i + 1
+    count += 1
+  var seen = 0
+  for k in 0..4:
+    if next[k] == 5000:
+      seen += 1
+  print("{count} {seen} {"ordered" if ok else "out-of-order"}")

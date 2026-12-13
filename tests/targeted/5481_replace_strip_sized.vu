@@ -1,0 +1,33 @@
+# attack: replace sized once (no match, one-byte old to longer new, longer old, shorter and empty new, overlapping olds, UTF-8) and strip with a byte set (UTF-8 bytes, whitespace, temporaries and views), against Python's bytes methods
+# expect: output 400000 100000 400000 300000 627668 d001f008e914084d2a3e3aee24a1665b8452aa3ab6fc7d6343ebec536d81c4ef
+fn main():
+  let frags = ["a", "=", "==", "ab", "é", "日本", "<", ">", ":", " ", "\t", "x=y", "aaa", "<<>>"]
+  let olds = ["=", "a", "aa", "ab", "é", "日", "<>", "x=y", "zz", "\t"]
+  let news = ["", "-", ": ", "===", "日本語", "ab"]
+  let sets = ["<>:", "a", "é", " \t", "=<>", "日", "xyz"]
+  var seed = 777
+  var out = ""
+  for round in 0..400:
+    var s = ""
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let n = (seed >>> 33) % (round + 1)
+    for i in 0..n:
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      s += frags[(seed >>> 33) % 14]
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let o = olds[(seed >>> 33) % 10]
+    let w = news[(seed >>> 40) % 6]
+    let c = sets[(seed >>> 45) % 7]
+    let r = s.replace(o, w)
+    out += r + "|" + s.strip(c) + "|" + s.lstrip(c) + "|" + s.rstrip(c) + "|" + s.strip() + "|{s.count(o)}|{r.len}\n"
+    let t = (s + "").strip(c)
+    let v = s.strip(c)
+    out += t + v + "\n"
+  var bl: [Str] = []
+  for i in 0..100000: bl.push("ab=")
+  let big = "".join(bl)
+  let b2 = big.replace("=", "::")
+  let b3 = big.replace("b=", "")
+  let b4 = big.replace("ab=", "xyzw")
+  let b5 = big.replace("q", "zz")
+  print("{b2.len} {b3.len} {b4.len} {b5.len} {out.len} {sha256(out + b2 + b3 + b4 + b5).hex()}")
