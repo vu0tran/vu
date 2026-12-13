@@ -1,0 +1,34 @@
+# attack: 3 producers and 3 receivers on a chan(2), values handed over in both directions while others wait: the sum and count come out exact, and close ends every receiver
+# expect: output 30000 449985000
+fn producer(k: Int, n: Int, own out: Chan[Int], own done: Chan[Int]):
+  for i in 0..n:
+    out.send(k * n + i)
+  done.send(1)
+
+fn consumer(own c: Chan[Int], own res: Chan[Int]):
+  var total = 0
+  var count = 0
+  while true:
+    let v = c.recv() else break
+    total += v
+    count += 1
+  res.send(total)
+  res.send(count)
+
+fn main() throws:
+  let c: Chan[Int] = chan(2)
+  let done: Chan[Int] = chan(3)
+  let res: Chan[Int] = chan(6)
+  for k in 0..3:
+    spawn producer(k, 10000, c, done)
+  for k in 0..3:
+    spawn consumer(c, res)
+  for p in 0..3:
+    let x = done.recv()?
+  c.close()
+  var total = 0
+  var count = 0
+  for k in 0..3:
+    total += res.recv()?
+    count += res.recv()?
+  print("{count} {total}")

@@ -18671,3 +18671,71 @@ Not checked: the full gate (not run: about 20 sessions share the machine); Linux
 other C compilers (only Apple clang here); the rare exact ties at 15-17 digits (0.45% of the
 harness's deliberately tie-heavy values, such as 2^-25) still go to printf, as before, so they weren't
 made faster.
+## Channels: values handed over directly, a cheaper lock on macOS, selects that look before locking (branch vu-idea-chan)
+
+Only the channel and select code in `compiler/rt/tasks.c` changed (the scheduler is untouched, apart
+from the timer's channel branch taking the channel's lock through the new lock functions):
+
+- **A value goes straight to a waiting receiver.** A send on an empty channel with a receiver waiting
+  copies the value into the receiver's result and wakes it done; it doesn't take the channel's lock
+  again to fetch the value. Likewise a receive from a full channel with a sender waiting moves that
+  sender's value into the place it freed (the sender was next in line) and wakes the sender done.
+  The waiting task points `xfer` at its value and finds `xfer_done` set when it wakes (set under the
+  channel's lock, and seen through the locked ready queue that wakes it). Select arms use the same
+  `vu_chan_put`/`vu_chan_take`, so a select's send hands to a waiting `recv` and a select's recv
+  completes a waiting `send`.
+- **The lock is `os_unfair_lock` on macOS** (pthread mutexes there are slow, and much slower
+  contended); Linux keeps its pthread mutex (a futex already).
+- **No division per value**: the ring index wraps with a compare instead of `% cap`, and 8- and
+  16-byte values are copied inline.
+- **A select looks at each arm's channel without the lock first** (`len` and `closed` are now
+  written with relaxed atomic stores, under the lock as before). An arm that can't go ahead is
+  skipped without locking; a stale "no" is safe because the select registers with every channel
+  (under its lock) and looks again before it sleeps, and a "yes" is checked again under the lock.
+
+What a program can see: the order of the values on a channel, close (values sent before it are still
+received; receivers and waiting senders are woken), timeouts and deadlock detection are as before (a
+timed-out waiter is taken off the wait list under the lock, so it can't also be handed a value). One
+thing is different: a value handed to a waiting receiver no longer sits in the buffer until that
+receiver runs, so the sender can put `cap` more values in before it waits (as Go's channels do). A
+program whose output depended on that interleaving already depended on scheduling.
+
+Measured on the M1 Max (10 cores), instructions retired for the whole process (minimum of 5-7 runs)
+per message; the machine was shared with about 20 other sessions (load average 60 to 266), so the
+wall times swung widely and only the instructions are firm. Benchmarks are in the PR description:
+
+| benchmark | messages | before | after | |
+|---|---|---|---|---|
+| ping-pong between two tasks, chan(1) each way | 400,000 | 422 | 311 | -26% |
+| producer/consumer, chan(1) | 1,000,000 | 1,221 | 420 | -66% |
+| producer/consumer, chan(16) | 1,000,000 | 345 | 227 | -34% |
+| producer/consumer, chan(1024) | 1,000,000 | 288 | 189 | -34% |
+| fan-in, 8 producers into one chan(64) | 1,000,000 | 1,104-1,270 | 951-1,194 | noise (contention) |
+| select over 2 channels (+2 closed arms) | 500,000 | 1,968 | 1,536 | -22% |
+| select over 4 channels (+4 closed arms) | 500,000 | 1,694-1,802 | 1,193 | -30% |
+
+Median wall time per message, same runs (noisy, see above): chan(1) producer/consumer 1,296-1,338 ns
+to 307-408 ns (the clearest: fewer lock round trips while the two threads hand values back and
+forth); the others moved within the noise. Test programs, whole runs: `696_select_stress` 198 M to
+55 M instructions, `697_select_pingpong` 45 M to 31 M; `340_chan_workers`, `mt/steal.vu` and
+`memory/tasks_cross_thread.vu` within 3%; `2660_tasks_skew_pingpong` swings from 231 M to 736 M
+instructions run to run on both compilers (where its tasks land), so it says nothing either way.
+
+Tests: five targeted tests (5466-5470): four producers handing Str values through a chan(1) to one
+receiver, in order per producer, none lost (20,000); three producers and three receivers on a chan(2),
+exact count and sum; sends with a timeout completed by the receiver taking their value, then one that
+times out and one on a closed channel (Str values, so a double free or leak shows under the
+sanitizers); a select's send arm handing to a waiting receiver and its recv arm completing a waiting
+sender; deadlock still reported after handoffs. `tests/run_quick.sh` with chan, select, mt_,
+deadlock, timeout, tasks, spawn, pingpong, signals and the new tests: 123 passed. `tests/try.sh` on
+5466, 5468 and 5469: ASan/UBSan/LSan clean, C audit clean. ThreadSanitizer (`CC=clang vu build
+--tsan`, macOS's TSan runtime linked, 3 rounds each, the suite's suppressions file): the five new
+tests and 340, 478, 486, 691, 696, 697, 2660: no reports, same output, exit codes as expected.
+
+Not checked: the full gate (not run, by agreement: the machine was shared); `run_mt.sh` as a whole
+and anything on Linux (the Linux lock path is the pthread mutex as before, but this branch's C was
+compiled only on macOS: CI is the check); `run_net.py` and other suites whose selects wait on
+connections (the select change keeps their path, but they weren't run). Not done: a lock-free
+single-producer/single-consumer path (it needs the compiler to prove one sender and one receiver),
+batching wakeups beyond what handoff gives (a wake already happens only when someone waits), and
+registering a select with each channel in the same lock hold as its last look.
