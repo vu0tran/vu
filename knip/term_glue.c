@@ -249,10 +249,26 @@ vu_str vk_take(const vu_str *path) {
 static pthread_mutex_t vkq_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned char *vkq_taken = NULL;
 static int64_t vkq_n = 0, vkq_seq = 0, vkq_given = 0;
-void vk_jobs_init(int64_t n) {
+static char *vkq_paths = NULL;        /* the files, one per line (vk_job_path), and where each starts */
+static int64_t *vkq_poff = NULL;
+/* paths: the n files, one per line */
+void vk_jobs_init(const vu_str *paths) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < paths->len; i++) if (paths->data[i] == '\n') n++;
+    if (paths->len && paths->data[paths->len - 1] != '\n') n++;
     pthread_mutex_lock(&vkq_mu);
     free(vkq_taken);
     free(vkq_first);
+    free(vkq_paths);
+    free(vkq_poff);
+    vkq_paths = malloc((size_t)paths->len + 1);
+    memcpy(vkq_paths, paths->data, (size_t)paths->len);
+    vkq_paths[paths->len] = '\n';
+    vkq_poff = malloc(sizeof(int64_t) * (size_t)(n + 1));
+    int64_t k = 0;
+    vkq_poff[0] = 0;
+    for (int64_t i = 0; i <= paths->len && k < n; i++)
+        if (vkq_paths[i] == '\n') vkq_poff[++k] = i + 1;
     vkq_taken = calloc((size_t)(n > 0 ? n : 1), 1);
     vkq_first = NULL;
     vkq_n = n; vkq_seq = 0; vkq_given = 0; vkq_nfirst = vkq_ifirst = 0;
@@ -308,6 +324,11 @@ static int64_t vkq_next_joined(void) {
         if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
         pthread_cond_timedwait(&vkr_wcv, &vkr_mu, &ts);
     }
+}
+/* the path of the queue's file i (set once by vk_jobs_init: read without the lock) */
+vu_str vk_job_path(int64_t i) {
+    if (i < 0 || i >= vkq_n || !vkq_poff) return vu_str_from("", 0);
+    return vu_str_from(vkq_paths + vkq_poff[i], vkq_poff[i + 1] - vkq_poff[i] - 1);
 }
 /* the next index to parse, -1 when every one was given out */
 int64_t vk_job_next(void) {

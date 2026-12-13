@@ -12,7 +12,8 @@ extern "term_glue.c":
   fn vk_read_meta(ffi: Ffi, path: Str) -> Str
   fn vk_prelist(ffi: Ffi, root: Str)
   fn vk_yield_if_ready(ffi: Ffi)
-  fn vk_jobs_init(ffi: Ffi, n: Int)
+  fn vk_jobs_init(ffi: Ffi, paths: Str)
+  fn vk_job_path(ffi: Ffi, i: Int) -> Str
   fn vk_job_next(ffi: Ffi) -> Int
   fn vk_jobs_first(ffi: Ffi, idxs: Str)
   fn vk_readahead(ffi: Ffi, root: Str, paths: Str)
@@ -64,8 +65,12 @@ fn take(ffi: Ffi, path: Str) -> Str:
 # the speculative parse's queue (term_glue.c): indexes 0..n given out in order, those passed to
 # jobs_first before the rest; job_next gives -1 at the end. Started right after readahead for the
 # same files, it gives them out as they are read (and the readers read jobs_first's first)
-fn jobs_init(ffi: Ffi, n: Int):
-  vk_jobs_init(ffi, n)
+fn jobs_init(ffi: Ffi, paths: [Str]):
+  vk_jobs_init(ffi, "\n".join(paths))
+
+# the path of the queue's file i
+fn job_path(ffi: Ffi, i: Int) -> Str:
+  return vk_job_path(ffi, i)
 
 fn job_next(ffi: Ffi) -> Int:
   return vk_job_next(ffi)

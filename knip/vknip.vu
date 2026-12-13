@@ -6239,17 +6239,20 @@ fn worker(fs: Fs, os: Os, ffi: Ffi, timed: Bool, own root: Str, own tags: [Str],
 
 # (the speculative parse) a worker that takes its files from term.job_next: in order, but the ones a
 # wave waits for first
-fn spec_worker(fs: Fs, os: Os, ffi: Ffi, own root: Str, own tags: [Str], own files: [Str], own res: Chan[Done]):
+# (the files' paths come from the queue: a copy of the list for each worker was 10 copies of 30,000
+# paths on a large monorepo)
+fn spec_worker(fs: Fs, os: Os, ffi: Ffi, own root: Str, own tags: [Str], own res: Chan[Done]):
   var kw = scan.keywords()
   var t = ast.new_ast()
   while true:
     term.yield_if_ready(ffi)
     let i = term.job_next(ffi)
-    if i < 0 or i >= files.len: return
+    if i < 0: return
+    let path = term.job_path(ffi, i)
     var tm: [Float] = []
-    let src = term.take(ffi, files[i])
-    if not (src.len == 1 and src[0] == 0): res.send(Done(i, analyze_src(files[i], "", src, &kw, &t, tags, fn() => 0.0, &tm), []))
-    else: res.send(Done(i, read_file(fs, root, files[i], "", "", &kw, &t, tags), []))
+    let src = term.take(ffi, path)
+    if not (src.len == 1 and src[0] == 0): res.send(Done(i, analyze_src(path, "", src, &kw, &t, tags, fn() => 0.0, &tm), []))
+    else: res.send(Done(i, read_file(fs, root, path, "", "", &kw, &t, tags), []))
 
 # Reads a batch of files (on all cores when there are several), from the cache where it has them.
 fn read_batch_c(fs: Fs, os: Os, ffi: Ffi, timed: Bool, var tms: [[Float]], root: Str, paths: [Str], comps: [Str], pres: [Str], jobs_n: Int, var kw: {Str: Int}, var t: ast.Ast, tags: [Str], var c: kcache.Cache) -> [Raw]:
@@ -9850,8 +9853,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   sjc.close()
   if spec_on:
     term.readahead(ffi, root, spec_files)
-    term.jobs_init(ffi, spec_files.len)
-    for _ in 0..jobs: spawn spec_worker(fs, os, ffi, root + "", sc(spec_tags), sc(spec_files), spec_rc)
+    term.jobs_init(ffi, spec_files)
+    for _ in 0..jobs: spawn spec_worker(fs, os, ffi, root + "", sc(spec_tags), spec_rc)
   if p.report_deps and meta_late:
     for wi in 0..p.ws.len:
       if not p.ws[wi].has_manifest: continue
