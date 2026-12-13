@@ -109,13 +109,17 @@ if not os.environ.get("NOPGO"):
 # as packaging/tools/build.sh trains them
 tools = []
 if os.environ.get("TOOLS") == "1":
+    # (TOOLMARCH=x86-64-v2: also each built for that CPU, as packaging/tools/build.sh builds them: "-m" after the name)
+    tm = os.environ.get("TOOLMARCH", "")
     for cc in ("gcc", "clang"):
-        for pg in ("", "-pgo"):
+        for pg in ("", "-pgo") + (("-m", "-pgo-m") if tm else ()):
             t = time.time()
-            vl = f"--pgo vtests" if pg else ""
-            vj = f"--pgo '-L tests/modules --run-tests tests/jq.test'" if pg else ""
-            sh(f"cd {root}/ts && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o {work}/vlint.{cc}{pg} {vl}")
-            sh(f"cd {root}/jq && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vjq.vu -o {work}/vjq.{cc}{pg} {vj}")
+            menv = f"VU_MARCH={tm} " if pg.endswith("-m") else ""
+            pgf = pg.replace("-m", "") if pg != "-m" else ""
+            vl = f"--pgo vtests" if pgf else ""
+            vj = f"--pgo '-L tests/modules --run-tests tests/jq.test'" if pgf else ""
+            sh(f"cd {root}/ts && {menv}CC={cc} VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o {work}/vlint.{cc}{pg} {vl}")
+            sh(f"cd {root}/jq && {menv}CC={cc} VU_SPLIT=off ../compiler/vuc build --release vjq.vu -o {work}/vjq.{cc}{pg} {vj}")
             print(f"compiled tools {cc}{pg}: {time.time() - t:.1f} s, vlint {os.path.getsize(work + '/vlint.' + cc + pg)}", flush=True)
             tools.append((cc + pg, cc, ""))
 # (perf counts only where it prints a number: on some hosts it's there and counts nothing)
