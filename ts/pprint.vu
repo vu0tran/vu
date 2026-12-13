@@ -40,7 +40,7 @@ fn k(p: P, n: Int) -> Int:
 
 fn un(p: P, n: Int) -> Int:
   var x = n
-  while x > 0 and p.t.nd[x].k == ast.N_PAREN: x = p.t.nd[x].a
+  while x > 0 and (p.t.nd[x].k == ast.N_PAREN or p.t.nd[x].k == ast.N_TPAREN): x = p.t.nd[x].a
   return x
 
 fn nm(p: P, n: Int) -> Str:
@@ -2172,10 +2172,15 @@ fn pr_binary(var p: P, n: Int) -> Doc:
   if should_not_indent or (inl and not same_prec_sub) or (not inl and should_indent_if_inlining):
     return grp(cat(parts))
   if parts.len == 0: return none()
+  # a JSX element on the right: outside the indent, indented only if the chain breaks
+  let jsx_right = k(p, un(p, p.t.nd[n].b)) == ast.N_JSXELEM
+  let upto = parts.len - 1 if jsx_right else parts.len
   var rest: [Doc] = []
-  for i in 1..parts.len: rest.push(copy(parts[i]))
+  for i in 1..upto: rest.push(copy(parts[i]))
   let gid = new_id(&p)
-  return pdoc.dgroup_id(cat([copy(parts[0]), ind(cat(rest))]), gid, false)
+  let head = pdoc.dgroup_id(cat([copy(parts[0]), ind(cat(rest))]), gid, false)
+  if not jsx_right: return head
+  return grp(cat([head, pdoc.dindent_if_break(copy(parts[parts.len - 1]), gid)]))
 
 fn pr_prefix(var p: P, n: Int) -> Doc:
   let op = p.t.nd[n].f
@@ -2729,7 +2734,13 @@ fn type_members(var p: P, owner: Int, l: Int, always_break: Bool) -> Doc:
   let sp = ln() if p.o.bspace else sl()
   var brk = always_break
   if not brk: brk = has_newline_in(p, p.t.nd[owner].pos, start_of(p, xs[0]))
-  return grpb(cat([tx("{{"), ind(cat([copy(sp), cat(parts)])), sp, tx("}}")]), brk)
+  let body = cat([tx("{{"), ind(cat([copy(sp), cat(parts)])), sp, tx("}}")])
+  # the type of a hugged only parameter: no group of its own (it breaks with the parameter)
+  let par = parent(p)
+  if not brk and k(p, owner) == ast.N_TOBJ and k(p, par) == ast.N_PARAM and p.t.nd[par].b == owner and p.stack.len >= 3:
+    let fnode = gparent(p)
+    if hug_only_param(p, p.t.nd[fnode].b): return body
+  return grpb(body, brk)
 
 fn pr_typealias(var p: P, n: Int) -> Doc:
   let f = p.t.nd[n].d
