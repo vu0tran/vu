@@ -18562,3 +18562,48 @@ the rules for this run), Linux, text that isn't UTF-8 beyond the existing inner-
 and the random suites' non-ASCII characters, DFAs near the table's size limit, and patterns with
 many texts in `|` (each text is one memmem per occurrence; with hundreds of texts an Aho-Corasick
 search would be better).
+## Str methods: split() and strip() 16 bytes a step, replace() sized once (branch vu-idea-str)
+
+Most of the Str search methods were already vectorized (`find`, `in`, `count` and `replace` go through
+`vu_memmem`: memchr on the needle's rarest byte, then a three-byte vector filter; one-byte counts 16
+at a time; `lower`/`upper` 8 ASCII bytes a word; `==`, `<` and short appends without calls). Three
+places still worked a byte at a time or grew a buffer step by step:
+
+- `s.split()` (on whitespace) tested each byte to find where a word or a run of spaces ends. It now
+  tests 16 bytes at once (`vu_ws_skip`: `' '` or `'\t'..'\r'`, two vector compares, the SSE2/NEON
+  helpers the byte scans use), for `split()` and its view form.
+- `s.strip(chars)` called memchr on `chars` for every byte it looked at. The bytes of `chars` are now
+  put in a 256-bit set once per call (`vu_strip_ends`, shared by `strip`, `strip_take` and
+  `strip_view`), so each byte is a bit test.
+- `s.replace(old, new)` grew its result by doubling from the first piece. It now finds the first `old`
+  before allocating (no match: one exact copy), and takes one buffer of s's size, or, when `new` is
+  longer and `old` is one byte, of the exact final size (the bytes counted 16 at a time first). A
+  longer `new` for a longer `old` starts at s's size and grows from there. (A `new` shorter than `old`
+  leaves the buffer up to s's size: at most the input's size unused.)
+
+Instructions retired (Apple M1 Max, `/usr/bin/time -l`, the median of 5 runs, old and new binaries
+alternated; the machine was loaded, so wall time wasn't used), outputs identical:
+
+| program (bench/lib) | before | after | change |
+|---|---|---|---|
+| strings 300000 | 1,165.9 M | 963.7 M | -17.4% |
+| wordfreq words.txt (60 MB) | 3,233.2 M | 2,731.5 M | -15.5% |
+| textops rows.csv (72 MB) | 3,585.5 M | 3,536.4 M | -1.4% |
+
+Attack round 1 (two targeted tests, expected values from Python's `bytes` methods): `5480` splits 300
+generated strings on whitespace (every ASCII whitespace byte, words and runs crossing 16-byte block
+edges, UTF-8, control bytes that aren't whitespace: 8, 14, 31, 127) and hashes the pieces; `5481`
+runs `replace` (no match, one-byte old to a longer new, longer olds, empty and shorter news,
+overlapping olds like `"aa"` in `"aaa"`, UTF-8), `count`, and `strip`/`lstrip`/`rstrip` with byte sets
+(UTF-8 bytes, whitespace, on temporaries and views) on 400 generated strings, and replaces in a 300 KB
+string four ways. Both matched Python on the first run and ran clean under ASan/UBSan/LSan, with no C
+warnings (`tests/try.sh`). Found nothing. `tests/run_quick.sh 5480 5481 strip split replace` ran 63
+tests: 62 passed; `4852_split_names_per_fn` was killed at the runner's 60 s limit (load average 219;
+its build took 7.8 s of CPU and 30 s of wall time), and built and run by hand it printed the expected
+output.
+
+Not checked: the full gate (not run: the machine was shared); `tests/run_arm64.sh` and Linux x86-64
+(the SSE2 path of `vu_ws_skip` compiled only through the existing macros, not run); vlint, vjq and
+examples/json weren't measured. `split(sep)` with a separator of several bytes, `rfind`, and
+interpolation/concatenation chains were looked at and left as they were (`vu_str_tmpl` and the
+append forms already size once).
