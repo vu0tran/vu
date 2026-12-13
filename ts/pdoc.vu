@@ -237,6 +237,50 @@ fn djoin(sep: Doc, own xs: [Doc]) -> Doc:
     i += 1
   return DCat(out)
 
+# removeLines: lines become spaces (soft lines nothing), ifBreak its flat contents; hard lines stay.
+fn remove_lines(d: Doc) -> Doc:
+  match d:
+    DText(s): return DText(s + "")
+    DCat(xs):
+      var out: [Doc] = []
+      for x in xs: out.push(remove_lines(x))
+      return DCat(out)
+    DFill(xs):
+      var out: [Doc] = []
+      for x in xs: out.push(remove_lines(x))
+      return DFill(out)
+    DGroup(c, brk, id, states):
+      var cc: [Doc] = []
+      for x in c: cc.push(remove_lines(x))
+      var ss: [Doc] = []
+      for x in states: ss.push(remove_lines(x))
+      if ss.len > 0: return DGroup([], brk, id, ss)
+      return DGroup(cc, brk, id, [])
+    DIndent(c):
+      var cc: [Doc] = []
+      for x in c: cc.push(remove_lines(x))
+      return DIndent(cc)
+    DAlign(n, c):
+      var cc: [Doc] = []
+      for x in c: cc.push(remove_lines(x))
+      return DAlign(n, cc)
+    DIndentIfBreak(c, id):
+      var cc: [Doc] = []
+      for x in c: cc.push(remove_lines(x))
+      return DIndentIfBreak(cc, id)
+    DLine(f):
+      if f == 0: return DText(" ")
+      if f == 1: return DNone
+      return DLine(f)
+    DIfBreak(_, fl, _):
+      if fl.len == 0: return DNone
+      return remove_lines(fl[0])
+    DLSuffix(c):
+      return DLSuffix(copy(c))
+    DLSBound: return DLSBound
+    DBreakParent: return DBreakParent
+    DNone: return DNone
+
 # willBreak: a hard line, a breakParent or a group marked broken inside (not inside line suffixes)
 fn will_break(d: Doc) -> Bool:
   match d:
@@ -249,8 +293,8 @@ fn will_break(d: Doc) -> Bool:
       if brk: return true
       for x in c:
         if will_break(x): return true
-      for x in states:
-        if will_break(x): return true
+      # (a conditional group: only its first state, as traverseDoc sees it)
+      if states.len > 0: return will_break(states[0])
       return false
     DIndent(c), DAlign(_, c), DIndentIfBreak(c, _):
       for x in c:
@@ -500,6 +544,10 @@ fn print_doc(var d: Docs, root: Int, width: Int, tabw: Int, tabs: Bool) -> Str:
       cmds.push(Cmd(make_ind(&p, c.ind, 0), c.mode, d.n[x].a, 0))
     elif k == D_ALIGN:
       if d.n[x].b > 0: cmds.push(Cmd(make_ind(&p, c.ind, d.n[x].b), c.mode, d.n[x].a, 0))
+      elif d.n[x].b < 0:
+        # dedent to the root
+        let r = p.inds[c.ind].root
+        cmds.push(Cmd(r if r >= 0 else 0, c.mode, d.n[x].a, 0))
       else: cmds.push(Cmd(c.ind, c.mode, d.n[x].a, 0))
     elif k == D_TRIM:
       p.pos -= trim_out(&p)

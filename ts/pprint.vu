@@ -8,7 +8,7 @@
 import ast
 import scan
 import pdoc
-from pdoc import Doc, DNone
+from pdoc import Doc, DNone, DLine
 
 type Opts:
   width: Int = 80
@@ -30,6 +30,7 @@ type P:
   stack: [Int] = []   # the nodes being printed (parents of the current one)
   expand_last: Int = 0  # the arrow/function printed as an expanded last (1) or first (2) argument
   stmt_head: Int = -1   # (an expression statement's expression)
+  bailout: Bool = false  # an expanded argument's parameters would break (ArgExpansionBailout)
 
 # ---- small helpers
 
@@ -250,7 +251,13 @@ fn trailing(var p: P, end: Int) -> Doc:
   while p.ci < p.cst.len:
     let c = p.ci
     let s = p.cst[c]
-    if s < end: break
+    if s < end:
+      # a comment inside the construct that nothing printed: kept, after it
+      p.ci += 1
+      let cd0 = comment_doc(&p, c)
+      parts.push(pdoc.dline_suffix(cat([tx(" "), cd0])))
+      if not is_block(p, c): parts.push(pdoc.dbp())
+      continue
     # only spaces (and a comma or semicolon) between
     var ok = true
     for j in end..s:
@@ -267,6 +274,26 @@ fn trailing(var p: P, end: Int) -> Doc:
       parts.push(pdoc.dline_suffix(cat([tx(" "), cd])))
       if not is_block(p, c): parts.push(pdoc.dbp())
   if parts.len == 0: return none()
+  return cat(parts)
+
+# Comments on their own lines after a list's last element (before pos, its closing bracket): trailing
+# comments of that element, printed after it (and after its separator) as Prettier does.
+fn own_trailing(var p: P, pos: Int) -> Doc:
+  if p.ci >= p.cst.len or p.cst[p.ci] >= pos: return none()
+  var parts: [Doc] = []
+  while p.ci < p.cst.len and p.cst[p.ci] < pos:
+    let c = p.ci
+    p.ci += 1
+    let cd = comment_doc(&p, c)
+    var blank = false
+    var i = p.cst[c] - 1
+    while i >= 0 and is_space(int(p.src[i])): i -= 1
+    if i >= 0 and p.src[i] == '\n':
+      i -= 1
+      while i >= 0 and is_space(int(p.src[i])): i -= 1
+      blank = i >= 0 and p.src[i] == '\n'
+    if blank: parts.push(pdoc.dline_suffix(cat([hl(), hl(), cd])))
+    else: parts.push(pdoc.dline_suffix(cat([hl(), cd])))
   return cat(parts)
 
 # Comments before pos (inside a construct ending there): printed on their own lines.
@@ -340,18 +367,14 @@ fn make_string(body: Str, q: Byte) -> Str:
   return str(out)
 
 fn print_number(s0: Str) -> Str:
-  var s = s0.lower()
-  if s.startswith("0x") or s.startswith("0b") or s.startswith("0o"):
-    # prefix lowercased, digits uppercased (keeping a bigint's n)
-    var big = s.endswith("n")
-    var digits = s[2..s.len - (1 if big else 0)].upper()
-    return s[0..2] + digits + ("n" if big else "")
-  if s.endswith("n"): return s
-  # split the exponent
+  let s = s0.lower()
+  if s.startswith("0x") or s.startswith("0b") or s.startswith("0o") or s.endswith("n"): return s
   var mant = s
   var ex = ""
+  var has_e = false
   let ei = s.find("e")
   if ei >= 0:
+    has_e = true
     mant = s[0..ei]
     ex = s[ei + 1..s.len]
     var sign = ""
@@ -362,16 +385,31 @@ fn print_number(s0: Str) -> Str:
     var j = 0
     while j < ex.len - 1 and ex[j] == '0': j += 1
     ex = ex[j..ex.len]
-    if ex == "0": ex = ""
+    # 1e0, 1e-0, 1e+00: no exponent
+    var allz = true
+    for i in 0..ex.len:
+      if ex[i] != '0': allz = false
+    if allz: has_e = false
     else: ex = sign + ex
   if mant.startswith("."): mant = "0" + mant
-  if mant.find(".") >= 0:
+  let dot = mant.find(".")
+  if dot >= 0:
+    # (\.\d+?)0+$ : trailing zeros go, one digit stays
     var e = mant.len
-    while e > 0 and mant[e - 1] == '0': e -= 1
+    while e > dot + 2 and mant[e - 1] == '0': e -= 1
     mant = mant[0..e]
     if mant.endswith("."): mant = mant[0..mant.len - 1]
-  if ex != "": return mant + "e" + ex
+  if has_e: return mant + "e" + ex
   return mant
+
+fn es5_ident(s: Str) -> Bool:
+  if s.len == 0: return false
+  for i in 0..s.len:
+    let c = int(s[i])
+    let alpha = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 36
+    if i == 0 and not alpha: return false
+    if not alpha and not (c >= 48 and c <= 57): return false
+  return true
 
 # ---- the parent stack
 
@@ -684,7 +722,8 @@ fn clause(var p: P, body: Int, force_space: Bool) -> Doc:
 fn pr_if(var p: P, n: Int) -> Doc:
   let cons = p.t.nd[n].b
   let alt = p.t.nd[n].c
-  let opening = grp(cat([tx("if ("), grp(pr(&p, p.t.nd[n].a)), tx(")"), clause(&p, cons, false)]))
+  let test = grp(cat([ind(cat([sl(), pr(&p, p.t.nd[n].a)])), sl()]))
+  let opening = grp(cat([tx("if ("), test, tx(")"), clause(&p, cons, false)]))
   var parts: [Doc] = [opening]
   if alt > 0:
     # a comment between the consequent and else
@@ -1064,6 +1103,16 @@ fn params_doc(var p: P, fnode: Int, ps: Int) -> Doc:
     let dg = none() if ps <= 0 else dangling(&p, p.t.nd[ps].end)
     if some(dg): return cat([tx("("), dg, tx(")")])
     return tx("()")
+  # an expanded last/first argument: the parameters on one line (removeLines), or no expansion
+  if p.expand_last > 0 and fnode == p.expand_last:
+    var flat: [Doc] = []
+    for i in 0..xs.len:
+      if i > 0: flat.push(tx(", "))
+      flat.push(pr(&p, xs[i]))
+    let fd0 = cat(flat)
+    if pdoc.will_break(fd0): p.bailout = true
+    let fd = pdoc.remove_lines(fd0)
+    return cat([tx("("), fd, tx(")")])
   if hug_only_param(p, ps):
     return cat([tx("("), pr(&p, xs[0]), tx(")")])
   var printed: [Doc] = []
@@ -1074,13 +1123,6 @@ fn params_doc(var p: P, fnode: Int, ps: Int) -> Doc:
     let lead = leading(&p, p.t.nd[xs[i]].pos)
     if some(lead): printed.push(lead)
     printed.push(pr(&p, xs[i]))
-  # expanded last/first argument: the parameters stay on one line
-  if p.expand_last > 0 and p.stack.len > 0 and fnode == p.expand_last:
-    var flat: [Doc] = []
-    for i in 0..xs.len:
-      if i > 0: flat.push(tx(", "))
-      flat.push(pr(&p, xs[i]))
-    return cat([tx("("), cat(flat), tx(")")])
   let last = xs[xs.len - 1]
   var tc = none()
   if p.o.trailing == 2 and (p.t.nd[last].f & ast.M_REST) == 0: tc = ifb(tx(","), none())
@@ -1230,6 +1272,18 @@ fn pr_call(var p: P, n: Int) -> Doc:
     var parts: [Doc] = [tx("new "), pr(&p, p.t.nd[n].a), type_args(&p, p.t.nd[n].b)]
     parts.push(call_args(&p, n, p.t.nd[n].c))
     return cat(parts)
+  if is_test_call(p, n):
+    var tparts: [Doc] = [pr(&p, p.t.nd[n].a), type_args(&p, p.t.nd[n].b), tx("(")]
+    let saved = p.expand_last
+    var i = 0
+    for a in items(p, p.t.nd[n].c):
+      if i > 0: tparts.push(tx(", "))
+      if is_fn_like(p, un(p, a)): p.expand_last = un(p, a)
+      tparts.push(pr(&p, a))
+      p.expand_last = saved
+      i += 1
+    tparts.push(tx(")"))
+    return cat(tparts)
   # member chains
   let kc = k(p, callee)
   if (kc == ast.N_PROPACCESS or kc == ast.N_ELEMACCESS or kc == ast.N_NONNULL) and not is_simple_require_like(p, n):
@@ -1242,6 +1296,34 @@ fn pr_call(var p: P, n: Int) -> Doc:
 
 fn is_simple_require_like(p: P, n: Int) -> Bool:
   return false
+
+fn callee_path(p: P, c0: Int) -> Str:
+  let c = un(p, c0)
+  if k(p, c) == ast.N_ID: return nm(p, c)
+  if k(p, c) == ast.N_PROPACCESS and (p.t.nd[c].f & 1) == 0:
+    let l = callee_path(p, p.t.nd[c].a)
+    if l == "": return ""
+    return l + "." + nm(p, c)
+  return ""
+
+const TEST_CALLEES = " it it.only it.skip describe describe.only describe.skip test test.only test.skip test.step test.describe test.describe.only test.describe.parallel test.describe.parallel.only test.describe.serial test.describe.serial.only skip xit xdescribe xtest fit fdescribe ftest "
+
+# isTestCall: it("name", () => {...}) and its kin stay on one line
+fn is_test_call(p: P, n: Int) -> Bool:
+  if k(p, n) != ast.N_CALL or (p.t.nd[n].f & 1) != 0: return false
+  let xs = items(p, p.t.nd[n].c)
+  if xs.len != 2 and xs.len != 3: return false
+  let a0 = un(p, xs[0])
+  if k(p, a0) != ast.N_STR and k(p, a0) != ast.N_TEMPL and k(p, a0) != ast.N_NOSUBTEMPL: return false
+  let cp = callee_path(p, p.t.nd[n].a)
+  if cp == "" or TEST_CALLEES.find(" " + cp + " ") < 0: return false
+  let a1 = un(p, xs[1])
+  if xs.len == 3:
+    if k(p, un(p, xs[2])) != ast.N_NUM: return false
+    if not is_fn_like(p, a1): return false
+    if k(p, un(p, p.t.nd[a1].d)) != ast.N_BLOCK: return false
+    return cnt(p, p.t.nd[a1].b) <= 1
+  return is_fn_like(p, a1)
 
 fn is_fn_like(p: P, x: Int) -> Bool:
   let kx = k(p, x)
@@ -1260,7 +1342,10 @@ fn could_expand(p: P, x0: Int, chain_rec: Bool) -> Bool:
     let body = un(p, p.t.nd[x].d)
     let kb = k(p, body)
     if ret > 0 and k(p, ret) == ast.N_TREF and not (kb == ast.N_BLOCK and cnt(p, p.t.nd[body].a) > 0): return false
-    if kb == ast.N_BLOCK or kb == ast.N_ARROW or kb == ast.N_OBJECT or kb == ast.N_ARRAY or kb == ast.N_AS or kb == ast.N_SATISFIES or kb == ast.N_JSXELEM: return true
+    if kb == ast.N_BLOCK or kb == ast.N_ARROW or kb == ast.N_OBJECT or kb == ast.N_ARRAY or kb == ast.N_JSXELEM: return true
+    if kb == ast.N_AS or kb == ast.N_SATISFIES:
+      let ke = k(p, un(p, p.t.nd[body].a))
+      return ke == ast.N_OBJECT or ke == ast.N_ARRAY
     if not chain_rec and (kb == ast.N_CALL or kb == ast.N_NEW or kb == ast.N_COND or kb == ast.N_IMPORTCALL): return true
     return false
   return false
@@ -1314,7 +1399,10 @@ fn group_first_arg(p: P, xs: [Int]) -> Bool:
 fn is_simple_arg(p: P, x0: Int, depth: Int) -> Bool:
   let x = un(p, x0)
   let kx = k(p, x)
-  if kx == ast.N_REGEX: return true
+  if kx == ast.N_REGEX:
+    let r = raw(p, x)
+    let e = r.rfind("/")
+    return e - 1 <= 5
   if kx == ast.N_ID or kx == ast.N_THIS or kx == ast.N_NULL or kx == ast.N_TRUE or kx == ast.N_FALSE or kx == ast.N_NUM or kx == ast.N_BIGINT or kx == ast.N_STR or kx == ast.N_NOSUBTEMPL or kx == ast.N_SUPER or kx == ast.N_PRIVNAME or kx == ast.N_METAPROP: return true
   if kx == ast.N_TEMPL:
     for sp in items(p, p.t.nd[x].a):
@@ -1392,16 +1480,20 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
       let dg = dangling(&p, p.t.nd[call].end)
       if some(dg): return cat([tx("("), dg, tx(")")])
     return tx("()")
+  if xs.len == 1 and template_own_line(p, un(p, xs[0])):
+    return cat([tx("("), pr(&p, xs[0]), tx(")")])
   if is_hook_deps(p, xs):
     return cat([tx("("), pr(&p, xs[0]), tx(", "), pr(&p, xs[1]), tx(")")])
-  # (the comments before each argument, taken first so all printings agree)
-  var leads: [Doc] = []
-  for x in xs: leads.push(leading_arg(&p, x))
   var any_empty = false
   var printed: [Doc] = []
+  var ci0: [Int] = []     # the comment cursor before each argument (its leading comments printed)
+  var leads: [Doc] = []
   for i in 0..xs.len:
     var parts: [Doc] = []
-    if some(leads[i]): parts.push(copy(leads[i]))
+    let lead = leading_arg(&p, xs[i])
+    ci0.push(p.ci)
+    parts.push(copy(lead))
+    leads.push(lead)
     parts.push(pr(&p, xs[i]))
     if i < xs.len - 1:
       if next_line_empty(p, end_of(p, xs[i])):
@@ -1419,17 +1511,25 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     return all_broken(printed, tc)
   if group_first_arg(p, xs):
     let saved = p.expand_last
-    let fx = un(p, xs[0])
-    p.expand_last = fx
-    var exp_first = pr(&p, xs[0])
+    let saved_ci = p.ci
+    p.ci = ci0[0]
+    p.expand_last = un(p, xs[0])
+    let bo = p.bailout
+    p.bailout = false
+    var fp: [Doc] = [copy(leads[0])]
+    fp.push(pr(&p, xs[0]))
+    let exp_first = cat(fp)
     p.expand_last = saved
-    
+    if p.ci < saved_ci: p.ci = saved_ci
+    let bailed = p.bailout
+    p.bailout = bo
+    if bailed: return all_broken(printed, tc)
     if pdoc.will_break(printed[1]):
       return all_broken(printed, tc)
     var all_flat: [Doc] = [tx("(")]
     for x in printed: all_flat.push(copy(x))
     all_flat.push(tx(")"))
-    var st1: [Doc] = [tx("("), grpb(cat([exp_first, tx(","), ln()]), true)]
+    var st1: [Doc] = [tx("("), grpb(exp_first, true), tx(", ")]
     for x in printed[1..printed.len]: st1.push(copy(x))
     st1.push(tx(")"))
     let cg = pdoc.dcond([cat(all_flat), cat(st1), all_broken(printed, tc)])
@@ -1438,17 +1538,22 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     var head_break = false
     for i in 0..printed.len - 1:
       if pdoc.will_break(printed[i]): head_break = true
+    if head_break: return all_broken(printed, tc)
     let saved = p.expand_last
-    let lx = un(p, xs[xs.len - 1])
-    p.expand_last = lx
-    var lp: [Doc] = []
-    if some(leads[xs.len - 1]): lp.push(copy(leads[xs.len - 1]))
-    lp.push(pr(&p, xs[xs.len - 1]))
+    let saved_ci = p.ci
+    let li = xs.len - 1
+    p.ci = ci0[li]
+    p.expand_last = un(p, xs[li])
+    let bo = p.bailout
+    p.bailout = false
+    var lp: [Doc] = [copy(leads[li])]
+    lp.push(pr(&p, xs[li]))
     let exp_last = cat(lp)
     p.expand_last = saved
-    if head_break: return all_broken(printed, tc)
-    # a last function whose expanded printing can't fit its head on the line: Prettier checks the
-    # simple concat first, then the hugged form, then all broken out
+    if p.ci < saved_ci: p.ci = saved_ci
+    let bailed = p.bailout
+    p.bailout = bo
+    if bailed: return all_broken(printed, tc)
     var st0: [Doc] = [tx("(")]
     for i in 0..printed.len - 1: st0.push(copy(printed[i]))
     st0.push(copy(exp_last))
@@ -1465,6 +1570,17 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     return cg
   var parts: [Doc] = [tx("("), ind(cat([sl(), cat(printed)])), ifb(tc, none()), sl(), tx(")")]
   return grp(cat(parts))
+
+fn template_own_line(p: P, x: Int) -> Bool:
+  var t = x
+  if k(p, x) == ast.N_TAGGED: t = un(p, p.t.nd[x].c)
+  let kt = k(p, t)
+  if kt != ast.N_TEMPL and kt != ast.N_NOSUBTEMPL: return false
+  if not has_newline_in(p, p.t.nd[t].pos, p.t.nd[t].end): return false
+  # (only the text parts count: approximated by the whole literal)
+  var i = p.t.nd[x].pos - 1
+  while i >= 0 and is_space(int(p.src[i])): i -= 1
+  return i < 0 or p.src[i] != '\n'
 
 fn leading_arg(var p: P, x: Int) -> Doc:
   if p.ci >= p.cst.len or p.cst[p.ci] >= p.t.nd[x].pos: return none()
@@ -1575,10 +1691,7 @@ fn trailing_inline(var p: P, y: Int) -> Doc:
 
 fn pr_chain_head(var p: P, x: Int, nodes: [Int]) -> Doc:
   # print the head with the chain's links on the stack (so its parent is the first link)
-  var j = nodes.len - 1
-  while j >= 0:
-    p.stack.push(nodes[j])
-    j -= 1
+  for j in 0..nodes.len: p.stack.push(nodes[j])
   let d = pr(&p, x)
   for i in 0..nodes.len: p.stack.pop()
   return d
@@ -1909,25 +2022,64 @@ fn pr_cond(var p: P, n: Int) -> Doc:
 
 # ---- templates
 
+# printTemplateLiteral (template-literal.js): an interpolation stays as printed with no width limit
+# unless the source broke a line around it or its printing forces one.
 fn pr_template(var p: P, n: Int) -> Doc:
   let spans = items(p, p.t.nd[n].a)
-  var parts: [Doc] = []
-  var pos = p.t.nd[n].pos
+  # the quasis: [qs[i], qe[i]) holds quasi i's text with its delimiters
+  var qs: [Int] = [p.t.nd[n].pos]
+  var qe: [Int] = []
   for sp in spans:
     let e = p.t.nd[sp].a
-    # the text up to ${
     var i = p.t.nd[e].pos - 1
-    while i > pos and not (p.src[i] == '{' and p.src[i - 1] == '$'): i -= 1
-    parts.push(raw_lines(&p, p.src[pos..i + 1]))
-    let ed = pr(&p, e)
-    parts.push(ed)
-    parts.push(pdoc.dls_boundary())
-    # the } after the expression
+    while i > qs[qs.len - 1] and not (p.src[i] == '{' and p.src[i - 1] == '$'): i -= 1
+    qe.push(i + 1)
     var j = p.t.nd[e].end
     while j < p.src.len and p.src[j] != '}': j += 1
-    pos = j
-  parts.push(raw_lines(&p, p.src[pos..p.t.nd[n].end]))
+    qs.push(j + 1)
+  qe.push(p.t.nd[n].end)
+  var parts: [Doc] = [pdoc.dls_boundary()]
+  var prev_ind = 0
+  for c in 0..qs.len:
+    # the quasi's text (without the ${ that ends it or the } that starts it)
+    let a0 = qs[c]
+    let b0 = qe[c] - 2 if c < spans.len else qe[c]
+    parts.push(raw_lines(&p, p.src[a0..b0]))
+    if c >= spans.len: break
+    let rawq = p.src[a0..b0]
+    var isz = prev_ind
+    if rawq.find("\n") >= 0: isz = indent_size(rawq, p.o.tabw)
+    prev_ind = isz
+    let e = p.t.nd[spans[c]].a
+    var d = pr(&p, e)
+    var brk = has_newline_in(p, qs[c], qe[c + 1])
+    if not brk:
+      let flat = pdoc.format_doc(d, p.nid, 1 << 40, p.o.tabw, p.o.tabs)
+      if flat.find("\n") >= 0: brk = true
+      else: d = tx(flat)
+    let ue = un(p, e)
+    let ke = k(p, ue)
+    if brk and (ke == ast.N_ID or ke == ast.N_PROPACCESS or ke == ast.N_ELEMACCESS or ke == ast.N_COND or ke == ast.N_AS or ke == ast.N_SATISFIES or (ke == ast.N_BINARY and p.t.nd[ue].f == scan.T_COMMA) or is_binaryish(p, ue)):
+      d = cat([ind(cat([sl(), d])), sl()])
+    if isz == 0 and rawq.endswith("\n"):
+      d = pdoc.dalign(-1, d)
+    elif isz > 0:
+      for t in 0..isz / p.o.tabw: d = ind(d)
+      d = pdoc.dalign(isz % p.o.tabw, d)
+      d = pdoc.dalign(-1, d)
+    let al = d
+    parts.push(grp(cat([tx("${{"), al, pdoc.dls_boundary(), tx("}}")])))
   return cat(parts)
+
+fn indent_size(s: Str, tabw: Int) -> Int:
+  let i = s.rfind("\n")
+  var n = 0
+  var j = i + 1
+  while j < s.len and (s[j] == ' ' or s[j] == '\t'):
+    if s[j] == '\t': n = n + tabw - n % tabw
+    else: n += 1
+    j += 1
+  return n
 
 fn raw_lines(var p: P, s: Str) -> Doc:
   if s.find("\n") < 0: return tx(s)
@@ -1996,11 +2148,8 @@ fn pr_array(var p: P, n: Int) -> Doc:
       if next_line_empty(p, end_of(p, xs[i])): parts.push(sl())
   let tr = trailing(&p, end_of(p, last))
   if some(tr): parts.push(tr)
-  let dg = dangling(&p, p.t.nd[n].end)
+  parts.push(own_trailing(&p, p.t.nd[n].end))
   var inner: [Doc] = [sl(), cat(parts), tc]
-  if some(dg):
-    inner.push(hl())
-    inner.push(dg)
   var d = grpb(cat([tx("["), ind(cat(inner)), sl(), tx("]")]), should_break)
   return d
 
@@ -2034,11 +2183,8 @@ fn pr_object(var p: P, n: Int) -> Doc:
   let is_rest = (k(p, last) == ast.N_BINDEL and (p.t.nd[last].f & ast.M_REST) != 0) or (k(p, last) == ast.N_SPREAD and k(p, n) == ast.N_OBJPAT)
   var tc = none()
   if not is_rest and p.o.trailing > 0: tc = ifb(tx(","), none())
-  let dg = dangling(&p, p.t.nd[n].end)
-  var inner: [Doc] = [copy(sp), body]
-  if some(dg):
-    inner.push(hl())
-    inner.push(dg)
+  let ot = own_trailing(&p, p.t.nd[n].end)
+  var inner: [Doc] = [copy(sp), body, ot]
   let content = cat([tx("{{"), ind(cat(inner)), tc, sp, tx("}}")])
   # a destructuring pattern hugged as the only parameter, or an assignment's left side: no group
   if k(p, n) == ast.N_OBJPAT and k(p, par) == ast.N_PARAM and hug_only_param(p, p.t.nd[gparent(p)].b if gparent(p) > 0 else -1) and not should_break:
@@ -2070,8 +2216,12 @@ fn members_doc(var p: P, xs: [Int], sep: Str, owner: Int) -> Doc:
 fn prop_key(var p: P, key: Int) -> Doc:
   let kk = k(p, key)
   if kk == ast.N_STR:
-    # quotes kept unless... (Prettier's quoteProps "as-needed": unquoted when every quoted key can be)
-    return tx(print_string(p, raw(p, key)))
+    # quoteProps "as-needed": a key that is an identifier name loses its quotes
+    let r = raw(p, key)
+    if r.len >= 2 and r.find("\\") < 0:
+      let body = r[1..r.len - 1]
+      if es5_ident(body): return tx(body)
+    return tx(print_string(p, r))
   if kk == ast.N_NUM: return tx(print_number(raw(p, key)))
   return pr(&p, key)
 
@@ -2088,7 +2238,9 @@ fn is_short_key(p: P, n: Int, key_w: Int) -> Bool:
   # isObjectPropertyWithShortKey: key width < tabWidth (and not computed)
   let key = p.t.nd[n].a
   if k(p, key) == ast.N_COMPUTED: return false
-  return key_w < p.o.tabw
+  let kk = k(p, key)
+  if kk != ast.N_ID and kk != ast.N_STR and kk != ast.N_NUM: return false
+  return key_w < p.o.tabw + 3
 
 fn pr_bindel(var p: P, n: Int) -> Doc:
   var parts: [Doc] = []
@@ -2283,10 +2435,7 @@ fn type_members(var p: P, owner: Int, l: Int, always_break: Bool) -> Doc:
       parts.push(ifb(tx(sep), none()))
       let tr = trailing(&p, end_of(p, x))
       if some(tr): parts.push(tr)
-  let dg = dangling(&p, endp)
-  if some(dg):
-    parts.push(hl())
-    parts.push(dg)
+  parts.push(own_trailing(&p, endp))
   let sp = ln() if p.o.bspace else sl()
   var brk = always_break
   if not brk: brk = has_newline_in(p, p.t.nd[owner].pos, start_of(p, xs[0]))
@@ -2314,11 +2463,8 @@ fn pr_enum(var p: P, n: Int) -> Doc:
     return tx(pre + "enum " + nm(p, n) + " {{}}")
   let body = members_doc(&p, xs, ",", n)
   let tc = tx("," if p.o.trailing > 0 else "")
-  let dg = dangling(&p, p.t.nd[n].end)
-  var inner: [Doc] = [hl(), body, tc]
-  if some(dg):
-    inner.push(hl())
-    inner.push(dg)
+  let ot = own_trailing(&p, p.t.nd[n].end)
+  var inner: [Doc] = [hl(), body, ot, tc]
   return cat([tx(pre + "enum " + nm(p, n) + " {{"), ind(cat(inner)), hl(), tx("}}")])
 
 fn pr_module(var p: P, n: Int) -> Doc:
@@ -2557,20 +2703,15 @@ fn needs_parens(p: P, n: Int) -> Bool:
     if kn == ast.N_BINARY and not is_assign_op(p.t.nd[n].f) and p.t.nd[n].f != scan.T_COMMA:
       let cop = p.t.nd[n].f
       let is_right = un(p, p.t.nd[par].b) == n
-      let pr_ = prec(op)
-      let cp = prec(cop)
-      if cp < pr_: return true
-      if is_right and cp == pr_: return true
-      if cp == pr_ and not should_flatten(op, cop): return true
-      if cp > pr_ and (is_mul(op) and cop == scan.T_PCT): return true
-      if is_shift(op) and is_shift(cop) and cp == pr_: return true
-      # mixing ?? with && / || needs them
-      if (op == scan.T_QQ and (cop == scan.T_AND or cop == scan.T_OR)) or (cop == scan.T_QQ and (op == scan.T_AND or op == scan.T_OR)): return true
-      # Prettier adds parentheses for clarity: % mixed with * or /, bitwise inside other ops, ** ...
-      if cp > pr_ and is_bitwise(op) and is_bitwise(cop) and false: return true
-      if cp > pr_ and (pr_ == prec(scan.T_SHL) and (cop == scan.T_PLUS or cop == scan.T_MINUS or is_mul(cop))): return true
-      if cp > pr_ and is_bitwise(op) and (is_shift(cop) or cop == scan.T_PLUS or cop == scan.T_MINUS or is_mul(cop)): return false
-      if op == scan.T_STAR2 and not is_right and cp == pr_: return true
+      let pp_ = prec(op)
+      let np_ = prec(cop)
+      if pp_ > np_: return true
+      if pp_ == np_ and is_right: return true
+      if pp_ == np_ and not should_flatten(op, cop): return true
+      if pp_ < np_ and cop == scan.T_PCT: return op == scan.T_PLUS or op == scan.T_MINUS
+      if is_bitwise(op): return true
+      # mixed logical operators (a && b) || c, and ?? with either
+      if is_logical(op) and is_logical(cop) and op != cop: return true
       return false
     if kn == ast.N_PREFIX or kn == ast.N_TYPEOF or kn == ast.N_AWAIT or kn == ast.N_VOIDEXPR or kn == ast.N_DELETE:
       if op == scan.T_STAR2 and un(p, p.t.nd[par].a) == n: return true
@@ -2585,11 +2726,13 @@ fn needs_parens(p: P, n: Int) -> Bool:
     return pp < 30
   if kp == ast.N_POSTFIX: return pp < 31
   if kp == ast.N_COND:
+    if kn == ast.N_AS or kn == ast.N_SATISFIES: return true
     let is_test = un(p, p.t.nd[par].a) == n
     if is_test: return pp <= 3 or kn == ast.N_AS or kn == ast.N_SATISFIES
     return pp < 2 or (kn == ast.N_BINARY and p.t.nd[n].f == scan.T_COMMA)
   if kp == ast.N_AS or kp == ast.N_SATISFIES or kp == ast.N_TYPEASSERT:
     return pp < 30 and kn != ast.N_CALL
+  if kp == ast.N_SPREAD and (kn == ast.N_AS or kn == ast.N_SATISFIES): return true
   if kp == ast.N_SPREAD or kp == ast.N_PROPASSIGN or kp == ast.N_DECL or kp == ast.N_RETURN or kp == ast.N_ARRAY or kp == ast.N_TSPAN or kp == ast.N_EXPRSTMT or kp == ast.N_THROW:
     return kn == ast.N_BINARY and p.t.nd[n].f == scan.T_COMMA and kp != ast.N_EXPRSTMT and kp != ast.N_RETURN and kp != ast.N_THROW and kp != ast.N_TSPAN
   if kp == ast.N_CALL or kp == ast.N_NEW or kp == ast.N_IMPORTCALL:
