@@ -1068,17 +1068,20 @@ fn same(data: Str, at: Int, end: Int) -> Bool:
     if data[i] != b: return false
   return true
 
-# How many bytes from a and b (a < b) are the same, up to end for b.
-fn match_len(data: Str, a: Int, b: Int, end: Int) -> Int:
+const DEBRUIJN = 285870213051386505   # 0x03F79D71B4CB0A89
+
+# The table that turns DEBRUIJN times a power of two (its top 6 bits) into the power.
+fn ctz_table() -> [Int]:
+  var t = [0] * 64
+  for i in 0..64: t[((1 << i) *% DEBRUIJN) >>> 58] = i
+  return t
+
+# How many bytes from a and b (a < b) are the same, up to end for b (ctz: ctz_table()).
+fn match_len(data: Str, a: Int, b: Int, end: Int, ctz: [Int]) -> Int:
   var i = 0
   while b + i + 8 <= end:
     let x = data.read_le(a + i, 8) ^ data.read_le(b + i, 8)
-    if x != 0:
-      var y = x
-      while y & 255 == 0:
-        y = y >>> 8
-        i += 1
-      return i
+    if x != 0: return i + (ctz[(((x & (0 -% x)) *% DEBRUIJN) >>> 58) & 63] >> 3)
     i += 8
   while b + i < end and data[a + i] == data[b + i]: i += 1
   return i
@@ -1119,27 +1122,31 @@ fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
   e.oc.truncate(0)
   var head: [Int] = []
   swap(&head, &e.head)
+  let ctz = ctz_table()
   var anchor = at
   var i = at
   let stop = end - 8
   let win = e.window
+  var r1 = e.r1
+  var r2 = e.r2
+  var r3 = e.r3
   while i < stop:
     let v = data.read_le(i, 8)
     let h = ((v << 24) *% P1) >>> (64 - HLOG)
-    let cand = head[h] - 1
-    head[h] = i + 1
+    let cand = head[h & 131071] -% 1
+    head[h & 131071] = i +% 1
     var off = 0
     var len = 0
     # the last offset, one byte on (a literal before it)
-    let rp = i - e.r1
+    let rp = i -% r1
     if rp >= 0 and data.read_le(rp, 4) == v & 4294967295:
-      off = e.r1
-      len = 4 + match_len(data, rp + 4, i + 4, end)
-    if len == 0 and cand >= 0 and i - cand < win and data.read_le(cand, 4) == v & 4294967295:
+      off = r1
+      len = 4 + match_len(data, rp + 4, i + 4, end, ctz)
+    if len == 0 and cand >= 0 and i -% cand < win and data.read_le(cand, 4) == v & 4294967295:
       off = i - cand
-      len = 4 + match_len(data, cand + 4, i + 4, end)
+      len = 4 + match_len(data, cand + 4, i + 4, end, ctz)
     if len == 0:
-      i += 1 + ((i - anchor) >> 8)
+      i +%= 1 +% ((i -% anchor) >> 8)
       continue
     # back over equal bytes before the match
     while i > anchor and i - off > 0 and data[i - 1] == data[i - off - 1]:
@@ -1149,24 +1156,24 @@ fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
     for j in anchor..i: e.lits.push(data[j])
     var ov = off + 3
     if ll > 0:
-      if off == e.r1: ov = 1
-      elif off == e.r2: ov = 2
-      elif off == e.r3: ov = 3
-    elif off == e.r2: ov = 1
-    elif off == e.r3: ov = 2
-    elif off == e.r1 - 1: ov = 3
+      if off == r1: ov = 1
+      elif off == r2: ov = 2
+      elif off == r3: ov = 3
+    elif off == r2: ov = 1
+    elif off == r3: ov = 2
+    elif off == r1 - 1: ov = 3
     # the repeat offsets, as the decoder will update them
     if ov > 3:
-      e.r3 = e.r2
-      e.r2 = e.r1
-      e.r1 = off
+      r3 = r2
+      r2 = r1
+      r1 = off
     else:
       var idx = ov - 1
       if ll == 0: idx += 1
       if idx > 0:
-        if idx > 1: e.r3 = e.r2
-        e.r2 = e.r1
-        e.r1 = off
+        if idx > 1: r3 = r2
+        r2 = r1
+        r1 = off
     e.ll.push(ll)
     e.ml.push(len)
     e.ov.push(ov)
@@ -1177,9 +1184,12 @@ fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
     let mend = i + len
     if mend - 2 < stop:
       let p = mend - 2
-      head[((data.read_le(p, 8) << 24) *% P1) >>> (64 - HLOG)] = p + 1
+      head[(((data.read_le(p, 8) << 24) *% P1) >>> (64 - HLOG)) & 131071] = p + 1
     i = mend
     anchor = i
+  e.r1 = r1
+  e.r2 = r2
+  e.r3 = r3
   for j in anchor..end: e.lits.push(data[j])
   swap(&head, &e.head)
 
@@ -1577,10 +1587,16 @@ fn put_sequences(var w: BW, var e: Enc):
     w.out.push(255)
     put_le(&w, n - 32512, 2)
   if n == 0: return
-  let lb = ll_base()
-  let lx = ll_bits()
-  let mbase = ml_base()
-  let mx = ml_bits()
+  var lb = ll_base()
+  var lx = ll_bits()
+  var mbase = ml_base()
+  var mx = ml_bits()
+  while lb.len < 64:
+    lb.push(0)
+    lx.push(0)
+  while mbase.len < 64:
+    mbase.push(0)
+    mx.push(0)
   var llc: [Int] = []
   var mlc: [Int] = []
   var ofc: [Int] = []
@@ -1600,15 +1616,68 @@ fn put_sequences(var w: BW, var e: Enc):
   put_bits(&w, e.ll[k] - lb[llc[k]], lx[llc[k]])
   put_bits(&w, e.ml[k] - mbase[mlc[k]], mx[mlc[k]])
   put_bits(&w, e.ov[k] - (1 << ofc[k]), ofc[k])
+  # the rest with the bit buffer in locals: at most 26 bits of states, 32 of lengths and 21 of
+  # offset a sequence, with whole 32-bit words written out between them
+  var acc = w.acc
+  var cnt = w.cnt
+  let lls = tl.sym
+  let lln = tl.next
+  let mls = tm.sym
+  let mln = tm.next
+  let ofs = to.sym
+  let ofn = to.next
   k -= 1
   while k >= 0:
-    so = fse_put(&w, to, so, ofc[k])
-    sm = fse_put(&w, tm, sm, mlc[k])
-    sl = fse_put(&w, tl, sl, llc[k])
-    put_bits(&w, e.ll[k] - lb[llc[k]], lx[llc[k]])
-    put_bits(&w, e.ml[k] - mbase[mlc[k]], mx[mlc[k]])
-    put_bits(&w, e.ov[k] - (1 << ofc[k]), ofc[k])
+    let oc = ofc[k]
+    let mc = mlc[k]
+    let lc = llc[k]
+    var d = ofs[oc]
+    var nb = (so +% (d >> 32)) >> 16
+    acc = acc | (so & ((1 << nb) -% 1)) << cnt
+    cnt +%= nb
+    so = ofn[(so >> nb) +% (d & 4294967295) -% 65536]
+    d = mls[mc]
+    nb = (sm +% (d >> 32)) >> 16
+    acc = acc | (sm & ((1 << nb) -% 1)) << cnt
+    cnt +%= nb
+    sm = mln[(sm >> nb) +% (d & 4294967295) -% 65536]
+    d = lls[lc]
+    nb = (sl +% (d >> 32)) >> 16
+    acc = acc | (sl & ((1 << nb) -% 1)) << cnt
+    cnt +%= nb
+    sl = lln[(sl >> nb) +% (d & 4294967295) -% 65536]
+    if cnt >= 32:
+      w.out.push(byte(acc & 255))
+      w.out.push(byte(acc >>> 8 & 255))
+      w.out.push(byte(acc >>> 16 & 255))
+      w.out.push(byte(acc >>> 24 & 255))
+      acc = acc >>> 32
+      cnt -%= 32
+    nb = lx[lc & 63]
+    acc = acc | ((e.ll[k] -% lb[lc & 63]) & ((1 << nb) -% 1)) << cnt
+    cnt +%= nb
+    nb = mx[mc & 63]
+    acc = acc | ((e.ml[k] -% mbase[mc & 63]) & ((1 << nb) -% 1)) << cnt
+    cnt +%= nb
+    if cnt >= 32:
+      w.out.push(byte(acc & 255))
+      w.out.push(byte(acc >>> 8 & 255))
+      w.out.push(byte(acc >>> 16 & 255))
+      w.out.push(byte(acc >>> 24 & 255))
+      acc = acc >>> 32
+      cnt -%= 32
+    acc = acc | ((e.ov[k] -% (1 << oc)) & ((1 << oc) -% 1)) << cnt
+    cnt +%= oc
+    if cnt >= 32:
+      w.out.push(byte(acc & 255))
+      w.out.push(byte(acc >>> 8 & 255))
+      w.out.push(byte(acc >>> 16 & 255))
+      w.out.push(byte(acc >>> 24 & 255))
+      acc = acc >>> 32
+      cnt -%= 32
     k -= 1
+  w.acc = acc
+  w.cnt = cnt
   put_bits(&w, sm, tm.log)
   put_bits(&w, so, to.log)
   put_bits(&w, sl, tl.log)

@@ -18513,10 +18513,13 @@ the literal copy always 16 bytes first, 1.31 G; the short-offset distance from a
 division and the three checks of a sequence in one branch, 1.21 G. Sampling (`sample`) puts 83% of
 what's left in the sequence loop itself, 8% in the literals and 8% building FSE tables.
 
-Compressing the same 80 MB at level 1: 0.52 s and 5.36 G instructions against `zstd -1
---single-thread`'s 0.19 s and 2.14 G, 20,837,676 bytes against 19,712,938 (+5.7%). Most of the gap
-is in writing the sequences; looking up length codes in tables built once (they were built on every
-call) took it from 6.78 G to 5.36 G.
+Compressing the same 80 MB at level 1: 0.41 s and 4.37 G instructions against `zstd -1
+--single-thread`'s 0.20 s and 2.15 G, 20,837,676 bytes against 19,712,938 (+5.7%). It started at
+6.78 G: length codes looked up in tables built once (they were built on every call) 5.36 G; the
+sequences written with the bit buffer in locals (a 32-bit word out at a time) 4.79 G; a match's last
+differing byte found with a de Bruijn multiply instead of a byte loop 4.36 G. Of what's left, finding
+the matches (with reading the input and the checksum) is 2.54 G, Huffman-coding the literals 0.16 G
+and writing the sequences 1.68 G (7.4 million of them, 227 instructions each).
 
 **Attack rounds.**
 
