@@ -161,7 +161,7 @@ fn decompress_max(data: Str, max: Int) -> Str throws:
 fn room(var f: Frame, size: Int):
   if size <= f.out.len: return
   var cap = f.out.len * 2
-  while cap < size: cap = cap * 2
+  if cap < size: cap = size
   var bigger: [Byte] = [0] * cap
   for i in 0..f.n: bigger[i] = f.out[i]
   swap(&f.out, &bigger)
@@ -383,20 +383,90 @@ fn literals(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int) -> (Int, Int) 
     let a3 = a2 + s2
     let a4 = a3 + s3
     if a4 > end: fail "corrupted literals"
-    huf_stream(data, a1, a2, t, tb, &f.out, lits, seg)?
-    huf_stream(data, a2, a3, t, tb, &f.out, lits + seg, seg)?
-    huf_stream(data, a3, a4, t, tb, &f.out, lits + 2 * seg, seg)?
-    huf_stream(data, a4, end, t, tb, &f.out, lits + 3 * seg, regen - 3 * seg)?
+    huf4(data, a1, a2, a3, a4, end, t, tb, &f.out, lits, seg, regen)?
   swap(&t, &f.huf)
   return (end, regen)
+
+# Four Huffman-coded streams (at a1, a2, a3 and a4, ending at end) of seg symbols each (the last:
+# what is left of regen), into out from to: the four decoded together, 4 symbols from each between
+# loads (at most 11 bits a symbol), then each finished alone.
+fn huf4(data: Str, a1: Int, a2: Int, a3: Int, a4: Int, end: Int, t: [Int], tb: Int, var out: [Byte], to: Int, seg: Int, regen: Int) throws:
+  var b1 = br_init(data, a1, a2)?
+  var b2 = br_init(data, a2, a3)?
+  var b3 = br_init(data, a3, a4)?
+  var b4 = br_init(data, a4, end)?
+  var c1 = b1.c
+  var c2 = b2.c
+  var c3 = b3.c
+  var c4 = b4.c
+  var u1 = b1.used
+  var u2 = b2.used
+  var u3 = b3.used
+  var u4 = b4.used
+  var p1 = b1.p
+  var p2 = b2.p
+  var p3 = b3.p
+  var p4 = b4.p
+  let l1 = a1 + 8
+  let l2 = a2 + 8
+  let l3 = a3 + 8
+  let l4 = a4 + 8
+  let sh = 64 - tb
+  let mask = t.len - 1
+  let q2 = seg
+  let q3 = 2 * seg
+  let q4 = 3 * seg
+  let e4 = to + regen   # (the last stream is the shortest)
+  var o = to
+  while o + q4 + 4 <= e4:
+    if p1 < l1 or p2 < l2 or p3 < l3 or p4 < l4: break
+    if u1 > 64 or u2 > 64 or u3 > 64 or u4 > 64: break
+    p1 -= u1 >> 3
+    u1 = u1 & 7
+    c1 = data.read_le(p1, 8)
+    p2 -= u2 >> 3
+    u2 = u2 & 7
+    c2 = data.read_le(p2, 8)
+    p3 -= u3 >> 3
+    u3 = u3 & 7
+    c3 = data.read_le(p3, 8)
+    p4 -= u4 >> 3
+    u4 = u4 & 7
+    c4 = data.read_le(p4, 8)
+    for j in 0..4:
+      var e = t[((c1 << u1) >>> sh) & mask]
+      out[o + j] = byte(e & 255)
+      u1 += e >> 8
+      e = t[((c2 << u2) >>> sh) & mask]
+      out[o + q2 + j] = byte(e & 255)
+      u2 += e >> 8
+      e = t[((c3 << u3) >>> sh) & mask]
+      out[o + q3 + j] = byte(e & 255)
+      u3 += e >> 8
+      e = t[((c4 << u4) >>> sh) & mask]
+      out[o + q4 + j] = byte(e & 255)
+      u4 += e >> 8
+    o += 4
+  b1 = BR(c1, u1, p1, a1)
+  b2 = BR(c2, u2, p2, a2)
+  b3 = BR(c3, u3, p3, a3)
+  b4 = BR(c4, u4, p4, a4)
+  huf_rest(data, &b1, t, tb, &out, o, to + seg)?
+  huf_rest(data, &b2, t, tb, &out, o + q2, to + 2 * seg)?
+  huf_rest(data, &b3, t, tb, &out, o + q3, to + 3 * seg)?
+  huf_rest(data, &b4, t, tb, &out, o + q4, to + regen)?
 
 # One Huffman-coded stream of count symbols into out from to.
 fn huf_stream(data: Str, lo: Int, hi: Int, t: [Int], tb: Int, var out: [Byte], to: Int, count: Int) throws:
   var b = br_init(data, lo, hi)?
-  for i in 0..count:
+  huf_rest(data, &b, t, tb, &out, to, to + count)?
+
+# The rest of a Huffman-coded stream: symbols into out from `from` to `to`; the stream must end there.
+fn huf_rest(data: Str, var b: BR, t: [Int], tb: Int, var out: [Byte], from: Int, to: Int) throws:
+  for i in from..to:
     if not reload(data, &b): fail "corrupted Huffman stream"
     let e = t[look(b, tb)]
-    out[to + i] = byte(e & 255)
+    out[i] = byte(e & 255)
     b.used += e >> 8
   if not done(b): fail "corrupted Huffman stream"
 
@@ -699,27 +769,79 @@ fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, b
   var so = bits(&b, l2)
   var sm = bits(&b, l3)
   if not reload(data, &b): fail "corrupted sequences"
+  # (the tables and the output are moved into locals for the loop, and back after)
+  var llt: [Int] = []
+  var oft: [Int] = []
+  var mlt: [Int] = []
+  var out: [Byte] = []
+  swap(&llt, &f.ll)
+  swap(&oft, &f.of)
+  swap(&mlt, &f.ml)
+  swap(&out, &f.out)
+  var c = b.c
+  var used = b.used
+  var p = b.p
+  let blo = b.lo
   var lp = lits
   let lend = lits + nlits
   var n = f.n
-  let limit = n0 + bmax
+  var limit = n0 + bmax
+  if f.max > 0 and f.max < limit: limit = f.max
+  let start = f.start
   var r1 = f.rep1
   var r2 = f.rep2
   var r3 = f.rep3
-  for k in 0..nseq:
-    let le = f.ll[sl]
-    let oe = f.of[so]
-    let me = f.ml[sm]
-    var ov = (oe >>> 32) + bits(&b, oe >> 24 & 255)
-    if not reload(data, &b): fail "corrupted sequences"
-    let ml = (me >>> 32) + bits(&b, me >> 24 & 255)
-    let ll = (le >>> 32) + bits(&b, le >> 24 & 255)
-    if not reload(data, &b): fail "corrupted sequences"
-    if k + 1 < nseq:
-      sl = (le & 65535) + bits(&b, le >> 16 & 255)
-      sm = (me & 65535) + bits(&b, me >> 16 & 255)
-      so = (oe & 65535) + bits(&b, oe >> 16 & 255)
-      if not reload(data, &b): fail "corrupted sequences"
+  var bad = ""
+  var k = 0
+  while k < nseq:
+    k += 1
+    let le = llt[sl]
+    let oe = oft[so]
+    let me = mlt[sm]
+    let ob = oe >> 24 & 255
+    let mb = me >> 24 & 255
+    let lb = le >> 24 & 255
+    var ov = (oe >>> 32) + ((c << (used & 63)) >>> 1 >>> ((63 - ob) & 63))
+    used += ob
+    if ob + mb + lb > 30:
+      # (more than the 57 bits a reload guarantees, with the 26 of the next states)
+      if p >= blo + 8:
+        p -= used >> 3
+        used = used & 7
+        c = data.read_le(p, 8)
+      elif p > blo:
+        var q = used >> 3
+        if p - q < blo: q = p - blo
+        p -= q
+        used -= q * 8
+        c = data.read_le(p, 8)
+    let ml = (me >>> 32) + ((c << (used & 63)) >>> 1 >>> ((63 - mb) & 63))
+    used += mb
+    let ll = (le >>> 32) + ((c << (used & 63)) >>> 1 >>> ((63 - lb) & 63))
+    used += lb
+    if k < nseq:
+      var nb = le >> 16 & 255
+      sl = (le & 65535) + ((c << (used & 63)) >>> 1 >>> ((63 - nb) & 63))
+      used += nb
+      nb = me >> 16 & 255
+      sm = (me & 65535) + ((c << (used & 63)) >>> 1 >>> ((63 - nb) & 63))
+      used += nb
+      nb = oe >> 16 & 255
+      so = (oe & 65535) + ((c << (used & 63)) >>> 1 >>> ((63 - nb) & 63))
+      used += nb
+    if used > 64:
+      bad = "corrupted sequences"
+      break
+    if p >= blo + 8:
+      p -= used >> 3
+      used = used & 7
+      c = data.read_le(p, 8)
+    elif p > blo:
+      var q = used >> 3
+      if p - q < blo: q = p - blo
+      p -= q
+      used -= q * 8
+      c = data.read_le(p, 8)
     # the offset: a new one, or one of the last three
     var off = 0
     if ov > 3:
@@ -728,34 +850,66 @@ fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, b
       r2 = r1
       r1 = off
     else:
-      var idx = ov - 1
-      if ll == 0: idx += 1
-      if idx == 0: off = r1
+      if ll == 0: ov += 1
+      if ov == 1: off = r1
       else:
-        if idx == 3: off = r1 - 1
-        elif idx == 1: off = r2
+        if ov == 4: off = r1 - 1
+        elif ov == 2: off = r2
         else: off = r3
-        if off == 0: fail "corrupted sequences: offset 0"
-        if idx > 1: r3 = r2
+        if off == 0:
+          bad = "corrupted sequences: offset 0"
+          break
+        if ov > 2: r3 = r2
         r2 = r1
         r1 = off
-    # the literals, then the match
-    if lp + ll > lend: fail "corrupted sequences: too many literals"
-    if n + ll + ml > limit: fail "corrupted sequences: block too large"
-    if f.max > 0 and n + ll + ml > f.max: fail "the result is longer than {f.max} bytes"
-    f.out.copy_within(n, lp, ll)
+    # the literals, then the match: copies of 16 bytes at a time may write past the end (the room
+    # past the block is there for it); later copies overwrite what they wrote
+    let m = n + ll + ml
+    if lp + ll > lend:
+      bad = "corrupted sequences: too many literals"
+      break
+    if m > limit:
+      bad = "corrupted sequences: block too large"
+      if f.max > 0 and m > f.max: bad = "the result is longer than {f.max} bytes"
+      break
+    if ll <= 16: out.copy_within(n, lp, 16)
+    else: out.copy_within(n, lp, ll)
     n += ll
     lp += ll
-    if off > n - f.start: fail "corrupted sequences: offset too far back"
-    let m = n + ml
-    if off >= ml: f.out.copy_within(n, n - off, ml)
+    if off > n - start:
+      bad = "corrupted sequences: offset too far back"
+      break
+    if off >= 16:
+      out.copy_within(n, n - off, 16)
+      var i = n + 16
+      while i < m:
+        out.copy_within(i, i - off, 16)
+        i += 16
     else:
-      for i in n..m: f.out[i] = f.out[i - off]
+      # a pattern shorter than 16 bytes, repeated: byte by byte until it is 16 or more behind
+      let d = off * ((15 + off) / off)
+      var i = n
+      let pre = min(m, n + d - off)
+      while i < pre:
+        out[i] = out[i - off]
+        i += 1
+      while i < m:
+        out.copy_within(i, i - d, 16)
+        i += 16
     n = m
+  swap(&llt, &f.ll)
+  swap(&oft, &f.of)
+  swap(&mlt, &f.ml)
+  swap(&out, &f.out)
+  if bad != "": fail bad
+  b.c = c
+  b.used = used
+  b.p = p
   if not done(b): fail "corrupted sequences"
   let rest = lend - lp
-  if n + rest > limit: fail "corrupted sequences: block too large"
-  if f.max > 0 and n + rest > f.max: fail "the result is longer than {f.max} bytes"
+  if n + rest > limit:
+    if f.max > 0 and n + rest > f.max: fail "the result is longer than {f.max} bytes"
+    fail "corrupted sequences: block too large"
   f.out.copy_within(n, lp, rest)
   n += rest
   f.n = n
