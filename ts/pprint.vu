@@ -674,16 +674,16 @@ fn pr_var(var p: P, n: Int, with_semi: Bool) -> Doc:
   if printed.len > 0:
     parts.push(tx(" "))
     parts.push(copy(printed[0]))
+  # (in a for header: no semicolon, no forced line breaks)
+  let par = parent(p)
+  let in_for = par > 0 and (k(p, par) == ast.N_FOR or k(p, par) == ast.N_FORIN)
   if printed.len > 1:
     var rest: [Doc] = []
     for i in 1..printed.len:
       rest.push(tx(","))
-      rest.push(hl() if has_value else ln())
+      rest.push(hl() if has_value and not in_for else ln())
       rest.push(copy(printed[i]))
     parts.push(ind(cat(rest)))
-  # (in a for header: no semicolon)
-  let par = parent(p)
-  let in_for = par > 0 and (k(p, par) == ast.N_FOR or k(p, par) == ast.N_FORIN)
   if with_semi and not in_for: parts.push(semi(p))
   return grp(cat(parts))
 
@@ -773,12 +773,13 @@ fn pr_for(var p: P, n: Int) -> Doc:
   let a = p.t.nd[n].a
   let b = p.t.nd[n].b
   let c = p.t.nd[n].c
-  if a <= 0 and b <= 0 and c <= 0: return cat([tx("for (;;)"), body])
+  if a <= 0 and b <= 0 and c <= 0: return grp(cat([tx("for (;;)"), body]))
   let ad = pr(&p, a)
   let bd = pr(&p, b)
-  let cd = pr(&p, c)
-  let head = cat([ind(cat([sl(), ad, tx(";"), ln(), bd, tx(";"), ln(), cd])), sl()])
-  return cat([tx("for ("), grp(head), tx(")"), body])
+  var upd = ifb(none(), ln())
+  if c > 0: upd = cat([ln(), pr(&p, c)])
+  let head = cat([ind(cat([sl(), ad, tx(";"), ln(), bd, tx(";"), upd])), sl()])
+  return grp(cat([tx("for ("), grp(head), tx(")"), body]))
 
 fn pr_forin(var p: P, n: Int) -> Doc:
   let f = p.t.nd[n].f
@@ -1276,9 +1277,8 @@ fn arrow_head(var p: P, n: Int) -> Doc:
 # mayBreakAfterShortPrefix: bodies kept on the arrow's line
 fn body_same_line(p: P, b: Int) -> Bool:
   let kb = k(p, b)
-  if kb == ast.N_BLOCK or kb == ast.N_OBJECT or kb == ast.N_ARRAY or kb == ast.N_ARROW or kb == ast.N_JSXELEM or kb == ast.N_CLASSEXPR: return true
-  if kb == ast.N_TEMPL or kb == ast.N_NOSUBTEMPL or kb == ast.N_TAGGED: return true
-  return false
+  if kb == ast.N_BLOCK or kb == ast.N_OBJECT or kb == ast.N_ARRAY or kb == ast.N_ARROW or kb == ast.N_JSXELEM: return true
+  return template_own_line(p, b)
 
 fn pr_arrow(var p: P, n: Int) -> Doc:
   # a chain a => b => c
@@ -2412,7 +2412,8 @@ fn pr_object(var p: P, n: Int) -> Doc:
     if some(dg): return grp(cat([tx("{{"), ind(cat([hl(), dg])), sl(), tx("}}")]))
     return tx("{{}}")
   # preserved expansion: a line break between { and the first key (not for patterns)
-  var should_break = k(p, n) != ast.N_OBJPAT and has_newline_in(p, p.t.nd[n].pos, first_member_pos(p, n))
+  let as_pattern = k(p, par) == ast.N_BINARY and is_assign_op(p.t.nd[par].f) and un(p, p.t.nd[par].a) == n
+  var should_break = k(p, n) != ast.N_OBJPAT and not as_pattern and has_newline_in(p, p.t.nd[n].pos, first_member_pos(p, n))
   # an object pattern (not a function's parameter) with a nested pattern breaks
   if k(p, n) == ast.N_OBJPAT:
     var excluded = k(p, par) == ast.N_PARAM and k(p, gparent(p)) != ast.N_FUNC
@@ -2983,7 +2984,7 @@ fn needs_parens(p: P, n: Int) -> Bool:
       if pp_ == np_ and is_right: return true
       if pp_ == np_ and not should_flatten(op, cop): return true
       if pp_ < np_ and cop == scan.T_PCT: return op == scan.T_PLUS or op == scan.T_MINUS
-      if is_bitwise(op): return true
+      if is_bitwise(op) or is_shift(op): return true
       # mixed logical operators (a && b) || c, and ?? with either
       if is_logical(op) and is_logical(cop) and op != cop: return true
       return false
