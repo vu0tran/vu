@@ -182,6 +182,7 @@ typedef struct vu_sock {
     vu_task *reader, *writer;
     void *ssl, *tls_ctx;
     bool hs, moved;               /* moved: was watched by another thread's poller before */
+    bool wwatch;                  /* (macOS) its poller watches it for room to write too */
     int rpend, wpend;             /* readiness that arrived while no task was waiting */
     vu_loop *loop;
 } vu_sock;
@@ -207,7 +208,7 @@ VU_G bool vu_workers_started;
 VU_G uint32_t vu_next_loop;
 VU_G int64_t vu_nactive;        /* tasks that can still run: every task not waiting forever on a channel */
 VU_G int vu_last_wait_line;
-VU_G bool vu_place_local, vu_wake_claim;
+VU_G bool vu_place_local, vu_wake_claim, vu_lazy_write;
 VU_G bool vu_blk_always;        /* VU_BLK_ALWAYS set: every blocking call goes to a blocking-call thread (tests) */
 /* This thread's scheduler state: one VU_FTL (a few instructions to reach on macOS, not a call each) */
 typedef struct {
@@ -272,6 +273,7 @@ static void vu_tasks_init(void) {
     vu_blk_always = vu_env_on("VU_BLK_ALWAYS");
     vu_place_local = vu_env_on("VU_PLACE_LOCAL");
     vu_wake_claim = vu_env_on("VU_WAKE_CLAIM");
+    vu_lazy_write = vu_env_on("VU_LAZY_WRITE");
     vu_thread_tasks(&vu_loops[0]);
 }
 /* Every task operation: tasks run on the task threads, so par loop threads can't use them. */
@@ -328,11 +330,11 @@ static void vu_heap_remove(vu_task *t) {
 /* -- ready queues */
 static inline bool vu_has_started(vu_task *t) { return __atomic_load_n(&t->started, __ATOMIC_RELAXED); }
 /* Wakes one sleeping thread other than busy, so it can take new tasks queued on busy (vu_steal). */
-static void vu_wake_idle(vu_loop *busy) {
+static void vu_wake_idle2(vu_loop *busy, vu_loop *also) {
     if (__atomic_load_n(&vu_nsleeping, __ATOMIC_RELAXED) <= 0) return;
     int nl = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);
     for (int i = 0; i < nl; i++)
-        if (&vu_loops[i] != busy && __atomic_load_n(&vu_loops[i].sleeping, __ATOMIC_RELAXED)) {
+        if (&vu_loops[i] != busy && &vu_loops[i] != also && __atomic_load_n(&vu_loops[i].sleeping, __ATOMIC_RELAXED)) {
             if (vu_wake_claim) {
                 /* (claimed: the next wake goes to another sleeper; this one's signal is on its way) */
                 int one = 1;
@@ -342,6 +344,7 @@ static void vu_wake_idle(vu_loop *busy) {
             return;
         }
 }
+static void vu_wake_idle(vu_loop *busy) { vu_wake_idle2(busy, NULL); }
 static void vu_ready(vu_task *t) {
     vu_loop *L = vu_my;
     /* (read before t is queued: once it is, another thread may take it, run it and free it) */
@@ -427,7 +430,7 @@ static bool vu_steal(void) {
             /* more where it came from: wake another idle thread to take some (each wakes the next) */
             if (vu_wake_claim && (__atomic_load_n(&V->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&V->rhead, __ATOMIC_RELAXED))) {
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                vu_wake_idle(V);
+                vu_wake_idle2(V, me);
             }
             return true;
         }
@@ -733,7 +736,16 @@ static void vu_sock_watch(vu_sock *s, int line) {
         epoll_ctl(s->loop->ep, EPOLL_CTL_DEL, s->fd, NULL);
         s->moved = true;
     }
-    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data = {.ptr = s}};
+#ifdef __APPLE__
+    /* kqueue reports room to write each time the other side acknowledges data (an edge-triggered
+       epoll only after a write found no room), so a server sending small replies was woken for every
+       one: the write filter is added only once a task waits to write (vu_wait_fd) */
+    uint32_t want = vu_lazy_write ? EPOLLIN | EPOLLRDHUP | EPOLLET : EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    s->wwatch = !vu_lazy_write;
+#else
+    uint32_t want = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+#endif
+    struct epoll_event ev = {.events = want, .data = {.ptr = s}};
     if (epoll_ctl(L->ep, EPOLL_CTL_ADD, s->fd, &ev) < 0) vu_fail(line, "can't watch a socket: %s", strerror(errno));
     s->loop = L;
 }
@@ -741,6 +753,14 @@ static void vu_sock_watch(vu_sock *s, int line) {
 static bool vu_wait_fd(vu_sock *s, bool write, int64_t deadline, int line) {
     vu_task *t = vu_cur_task;
     vu_sock_watch(s, line);
+#ifdef __APPLE__
+    if (write && !s->wwatch) {
+        /* (reported at once if there is room already: no wake is lost) */
+        struct epoll_event ev = {.events = EPOLLOUT | EPOLLET, .data = {.ptr = s}};
+        if (epoll_ctl(s->loop->ep, EPOLL_CTL_ADD, s->fd, &ev) < 0) vu_fail(line, "can't watch a socket: %s", strerror(errno));
+        s->wwatch = true;
+    }
+#endif
     vu_task **slot = write ? &s->writer : &s->reader;
     int *pend = write ? &s->wpend : &s->rpend;
     t->wait_kind = VU_W_FD;
