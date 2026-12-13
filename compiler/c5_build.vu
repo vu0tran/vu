@@ -6541,8 +6541,10 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
     elif fi.fails: why = "can fail (throws)"
     elif not memo_ret_ok_g(g, fi.ret): why = "returns " + tn(fi.ret) + " (only Int, Float, Bool, Byte, Str, a struct of up to 8 of the first four, or an enum whose variants carry nothing)"
     else:
-      for pa in fi.params:
+      for k in 0..fi.params.len:
+        let pa = fi.params[k]
         if why != "": break
+        if memo_is_inv(g, name, k): continue   # (passed on as it is: no part of the key, memo_inv_find)
         if pa.is_var: why = "has var parameter " + pa.name
         elif pa.is_own: why = "has own parameter " + pa.name
         elif not memo_arg_ok(g, pa.ty): why = "takes " + tn(pa.ty) + " (only Int, Float, Bool, Byte, Str, [Int], [Float], [Byte], a struct of up to 8 of the first four, or an enum whose variants carry nothing)"
@@ -6630,7 +6632,10 @@ fn memo_pass(var g: G, items: [Node]):
     for name, why in mw:
       # (a Str key: 512 entries, so the first window, 4 lookups an entry, ends after 4,096: a cache that
       # doesn't pay stops copying keys sooner)
-      if why == "" and memo_auto(g, items, name, cg): g.memo_picks[name] = "512 6554 64" if memo_strs(g.fns[name]) else "4096 6554 64"
+      if why == "" and memo_auto(g, items, name, cg):
+        # (a recursion keyed within each outer call, memo_inv: its subproblems, a table's worth of them)
+        if name in g.memo_inv: g.memo_picks[name] = "16384 6554 64"
+        else: g.memo_picks[name] = "512 6554 64" if memo_strs(g.fns[name]) else "4096 6554 64"
       if g.memo_rep:
         var w = why + ""
         if w == "": w = memo_auto_why(g, items, name, cg)
@@ -6668,8 +6673,18 @@ fn memo_pass(var g: G, items: [Node]):
     var keeps: [Str] = []
     var frees: [Str] = []
     var kwords: [Str] = []   # (the number keys' words, for the level every thread shares)
+    # (memo_inv: the parameters passed on as they are aren't in the key; the outer call's number is)
+    let scoped = not train and name in g.memo_inv
+    if scoped:
+      hash.push("vu_h = vu_am_mix(vu_h, vu_gn);")
+      eqs.push("vu_e[vu_w].kg == vu_gn")
+      kargs.push("vu_gn")
+      fields.push("uint64_t kg;")
+      kparams.push("uint64_t kg")
+      keeps.push("e[w].kg = kg;")
     for k in 0..params.len:
       args.push("v_" + params[k].name)
+      if scoped and memo_is_inv(g, name, k): continue
       let a = memo_arg_c(g, params[k], k)
       for wd in a[8].split(" "):
         if wd != "": kwords.push(wd + "")
@@ -6738,7 +6753,7 @@ fn memo_pass(var g: G, items: [Node]):
       if sret: d += " e[w].vp = vu_am_keep(r->data, r->len); e[w].vn = r->len;\n}}"
       else: d += " e[w].v = r;\n}}"
       # (the level shared by every thread, VU_AMS_ON in amemo.c: number keys and a number result)
-      let shared = kbytes.len == 0 and not sret
+      let shared = kbytes.len == 0 and not sret and not scoped
       if shared:
         let se = "vu_amse_" + name
         var sf = ""
@@ -6786,6 +6801,7 @@ fn memo_pass(var g: G, items: [Node]):
       if kbytes.len > 0: cond += " || " + kb + " > {maxkey}"   # (a key this big: not worth hashing and keeping)
       front = "    if (" + cond + ") return " + call + ";\n"
       w = "    uint64_t " + hcode + "\n"
+      if scoped: w = "    uint64_t vu_gn = vu_am_gcur;\n" + w
       w += "    " + c + " *vu_c = vu_amt_" + name + ";\n    if (__builtin_expect(!vu_c, 0) && !(vu_c = vu_amn_" + name + "())) return " + call + ";\n"
       w += "    " + e + " *vu_e = vu_c->e + ((vu_h >> 1) & vu_c->hd.mask) * 4;\n    vu_c->hd.look++;\n"
       w += "    for (int vu_w = 0; vu_w < 4; vu_w++)\n        if (" + eq + ") {{ vu_e[vu_w].ref = 1; vu_c->hd.hit++; return " + hit + "; }}\n"
@@ -6802,8 +6818,18 @@ fn memo_pass(var g: G, items: [Node]):
       if shared: w += "#if VU_AMS_ON\n        vu_amss_" + name + "(vu_h" + ka + ", vu_r);\n#endif\n"
       w += "    }}\n    return vu_r;"
     front += "    return vu_amw_" + name + "(" + join(args, ", ") + ");"
-    g.sigs.push(sig)
-    g.bodies.push(front)
+    if scoped:
+      # (fn_f, called from outside: a new number for this call, its body's own calls of f going to the
+      # cache, fn_f__mi, under it; the number before it is put back after, for an outer call that
+      # called this one through another function)
+      g.bodies[si] = memo_recall(g.bodies[si], "fn_" + name + "(", "fn_" + name + "__mi(")
+      g.sigs.push(sig[0..at] + " fn_" + name + "__mi(" + sig[at + head.len..sig.len])
+      g.bodies.push(front)
+      g.sigs.push(sig)
+      g.bodies.push("    uint64_t vu_g0 = vu_am_gcur;\n    vu_am_gcur = ++vu_am_gnext;\n    " + rc + " vu_r = " + call + ";\n    vu_am_gcur = vu_g0;\n    return vu_r;")
+    else:
+      g.sigs.push(sig)
+      g.bodies.push(front)
     g.sigs.push("static __attribute__((noinline)) " + rc + " vu_amw_" + name + "(" + sig[at + head.len..sig.len])
     g.bodies.push(w)
 
@@ -6840,7 +6866,9 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
   # Str is hashed and compared by its bytes: one over the cache's longest key, 64 bytes, isn't cached)
   # (a Float, though, when the function recurses: the same x * 0.5 reached by several paths repeats)
   var fwhy = ""
-  for pa in f.params:
+  for k in 0..f.params.len:
+    let pa = f.params[k]
+    if memo_is_inv(g, name, k): continue
     if pa.is_var or pa.is_own: return "auto: takes " + pa.ty
     if has_str(["Int", "Bool", "Byte", "Str"], pa.ty): continue
     if pa.ty == "Int?" or pa.ty == "Bool?" or pa.ty == "Byte?": continue
@@ -6855,6 +6883,8 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
       if wd.endswith("|S"): return "auto: takes " + pa.ty + " (a Str in it)"
       if wd.endswith("|F"): fwhy = "auto: takes " + pa.ty + " (a Float in it), and no recursion"
   let body = items[f.item].kids[1]
+  # (a recursion passing its Strs and lists on as they are: keyed within each outer call, memo_inv_find)
+  if name in g.memo_inv: return ""
   # (with a Str, only recursion on a different Str: lev(a[1..a.len], b). A loop over a Str argument is
   # mostly a scanner going through a whole file, a key too long to cache that still costs the wrapper's
   # checks (vlint has 230); a recursion passing its Str on unchanged with indexes into it, a glob
@@ -6880,14 +6910,26 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
 fn memo_first_prepare(var g: G, items: [Node]):
   if g.memo != "auto" and g.memo != "autoreport": return
   var cg = memo_calls(g, items)
+  # (first the recursions keyed within each outer call, memo_inv_find, which the rest then takes)
+  var invs: {Str: [Int]} = {}
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.item >= items.len or f.fails or name in g.fn_inst or name in g.fj_fns: continue
+    if g.pw_false.get(name, "?") != "" or not memo_ret_ok_g(g, f.ret): continue
+    let iv = memo_inv_find(g, items, name)
+    if iv.len > 0: invs[name] = iv
+  swap(&invs, &g.memo_inv)
+  var gone: [Str] = []
+  for name, _ in g.memo_inv:
+    if memo_auto_why(g, items, name, cg) != "": gone.push(name + "")
+  for n in gone: g.memo_inv.remove(n)
   var found: [Str] = []
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.item >= items.len or f.fails or name in g.fn_inst: continue
     if g.pw_false.get(name, "?") != "": continue
     if not memo_ret_ok_g(g, f.ret): continue
     var ok = true
-    for pa in f.params:
-      if not memo_arg_ok(g, pa.ty): ok = false
+    for k in 0..f.params.len:
+      if not memo_arg_ok(g, f.params[k].ty) and not memo_is_inv(g, name, k): ok = false
     if not ok or items[f.item].kids.len < 2: continue
     let ps = items[f.item].kids[0].kids
     var pn: {Str: Bool} = {}
@@ -7001,6 +7043,169 @@ fn memo_cycle(cg: {Str: [Str]}, name: Str) -> Bool:
     for d in cg[c]:
       if not (d in seen): todo.push(d + "")
   return false
+
+# Whether parameter k of name is one its recursion passes on as it is (memo_inv)
+fn memo_is_inv(g: G, name: Str, k: Int) -> Bool:
+  if not (name in g.memo_inv): return false
+  for i in g.memo_inv[name]:
+    if i == k: return true
+  return false
+
+# A recursion whose own calls pass some parameters on as they are (ed(a, b, i + 1, j), wb(text, dict,
+# i + n), best(ws, vs, i + 1, cap - ws[i])): within one call from outside, those are the same values all
+# the way down, and a pure function can't change them, so the default cache keys the calls on the other
+# parameters and on that outer call (a number each outer call takes, vu_am_gcur), instead of hashing and
+# comparing a Str or a list at every lookup. Any plain data can be passed on this way (a [[Int]] grid, a
+# list of structs, a map): it's never hashed, copied or compared. The positions of those parameters ([]
+# when the function isn't such a recursion): every parameter that isn't a number (or an optional
+# number, a struct of numbers or a plain enum, keyed as they are) must be passed on unchanged by every
+# call of the function in its body, and the recursion must branch (two calls or more, or one in a
+# loop), so its calls can meet the same arguments again. (Called from elsewhere, through another
+# function, it's an outer call: a number of its own.)
+fn memo_inv_find(g: G, items: [Node], name: Str) -> [Int]:
+  if not (name in g.fns): return []
+  let f = g.fns[name]
+  if f.item < 0 or f.item >= items.len or items[f.item].k != "fn" or items[f.item].kids.len < 2: return []
+  var cand: [Int] = []
+  for i in 0..f.params.len:
+    let pa = f.params[i]
+    if pa.is_var or pa.is_own: return []
+    if memo_auto_key(g, pa.ty): continue
+    var seen: {Str: Bool} = {}
+    if not memo_plain(g, pa.ty, &seen): return []
+    cand.push(i)
+  if cand.len == 0: return []
+  var calls = 0
+  var looped = false
+  var changed: [Bool] = []
+  for i in 0..f.params.len: changed.push(false)
+  var pn: {Str: Bool} = {}
+  for pa in f.params: pn[pa.name] = true
+  var shapes: {Str: Bool} = {}
+  if not memo_passes(g, items[f.item].kids[1], name, f.params, cand, pn, false, &calls, &looped, &changed, &shapes): return []
+  # (calls that can meet again: two of different arguments, or one in a loop; a walk down a list,
+  # f(xs, i + 1) in two branches, reaches each i once)
+  if shapes.len < 2 and not looped: return []
+  # (not when a call changes one: lev(a[1..a.len], b) is keyed by both Strs' bytes, as before, so its
+  # calls from outside can meet again; a walk over a type's text, c_align(g, inner_of(t)), visits each
+  # part once a call, and is worth caching only across calls)
+  for i in cand:
+    if changed[i]: return []
+  return cand
+
+# A type the default cache keys on as it is: a number, an optional number, a struct of numbers or a plain enum.
+fn memo_auto_key(g: G, t: Str) -> Bool:
+  if has_str(["Int", "Float", "Bool", "Byte", "Int?", "Float?", "Bool?", "Byte?"], t): return true
+  let ws = memo_words(g, t)
+  for w in ws:
+    if w.endswith("|S"): return false
+  return ws.len > 0
+
+# Whether a value of type t is plain data: numbers, Strs, and lists, maps, optionals, structs and enums of
+# them (no handle, function, channel or capability anywhere in it).
+fn memo_plain(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if t == "Int" or t == "Float" or t == "Bool" or t == "Byte" or t == "Str": return true
+  if t in seen: return true
+  let k = tkind(g, t)
+  if k == "opt" or k == "list": return memo_plain(g, inner_of(t), &seen)
+  if k == "map":
+    let s = map_split(t)
+    if s < 0: return memo_plain(g, t[1..t.len - 1], &seen)
+    return memo_plain(g, map_key(t), &seen) and memo_plain(g, map_val(t), &seen)
+  if k == "struct":
+    seen[t] = true
+    for fd in g.structs[t].fields:
+      if not memo_plain(g, fd.ty, &seen): return false
+    return true
+  if k == "enum":
+    seen[t] = true
+    for v in g.enums[t].variants:
+      for fd in v.fields:
+        if not memo_plain(g, fd.ty, &seen): return false
+    return true
+  return false
+
+# Whether every call of name in e passes each argument by position and names name nowhere else (not as a
+# value, not as a method: x.f(...)), and passes its other arguments as a recursion whose calls meet
+# again does (memo_step); changed[k], for k in inv: a call passes something other than parameter k
+# itself there. calls: how many calls; looped: one is in a loop; shapes: the calls' arguments, each
+# call's as text.
+fn memo_passes(g: G, e: Node, name: Str, ps: [Param], inv: [Int], pn: {Str: Bool}, inloop: Bool, var calls: Int, var looped: Bool, var changed: [Bool], var shapes: {Str: Bool}) -> Bool:
+  if e.k == "name" and e.name == name: return false
+  var skip0 = false
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "field" and c.name == name: return false
+    if c.k == "name" and c.name == name:
+      skip0 = true
+      calls += 1
+      if inloop: looped = true
+      if e.kids.len != ps.len + 1: return false
+      for j in 1..e.kids.len:
+        if e.kids[j].k == "arg" and (e.kids[j].kids.len != 1 or e.kids[j].name != ""): return false
+      var shape = ""
+      for j in 1..e.kids.len:
+        var isinv = false
+        for k in inv:
+          if k == j - 1: isinv = true
+        var ch = false
+        var ok = true
+        if e.kids[j].k == "arg": ok = memo_pass_arg(g, e.kids[j].kids[0], ps[j - 1].name, pn, isinv, &ch, &shape)
+        else: ok = memo_pass_arg(g, e.kids[j], ps[j - 1].name, pn, isinv, &ch, &shape)
+        if not ok: return false
+        if ch: changed[j - 1] = true
+      shapes[shape] = true
+  let lp = inloop or e.k == "range" or e.k == "while" or e.k == "each"
+  for i in 0..e.kids.len:
+    if skip0 and i == 0: continue
+    if not memo_passes(g, e.kids[i], name, ps, inv, pn, lp, &calls, &looped, &changed, &shapes): return false
+  return true
+
+# One argument of a call memo_passes looks at (pname: its parameter's name; inv: one passed on)
+fn memo_pass_arg(g: G, a: Node, pname: Str, pn: {Str: Bool}, inv: Bool, var ch: Bool, var shape: Str) -> Bool:
+  let same = a.k == "name" and a.name == pname
+  if inv:
+    if not same: ch = true
+  elif not same and not memo_step(g, a, pn): return false
+  shape += memo_text(a) + ","
+  return true
+
+# An argument a recursion whose calls meet again passes: a literal, a parameter or a variant, a struct of
+# such (memo_lattice), or a parameter plus or minus anything (i + 1, cap - items[i].w, i + w.len). Not a
+# value read from what's passed on (a tree's child, l.t.nd[n].a), nor a call's result: a walk over a
+# tree reaches each node once.
+fn memo_step(g: G, a: Node, pn: {Str: Bool}) -> Bool:
+  # (a call only as a struct or variant made of such values: P(p.r + 1, p.c), not inner_of(t))
+  if a.k == "call" and not (a.kids.len > 0 and a.kids[0].k == "name" and (a.kids[0].name in g.structs or a.kids[0].name in g.variants)): return false
+  if memo_lattice(g, a, pn): return true
+  if a.k == "bin" and (a.op == "+" or a.op == "-") and a.kids.len == 2:
+    if a.kids[0].k == "name" and a.kids[0].name in pn: return true
+    if a.op == "+" and a.kids[1].k == "name" and a.kids[1].name in pn: return true
+  return false
+
+# e as text, enough to tell two calls' arguments apart
+fn memo_text(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "int":
+    if e.big: return e.v + ""
+    return "{e.ival}"
+  var s = e.k + ":" + e.op + ":" + e.name + "("
+  for k in e.kids: s += memo_text(k) + ","
+  return s + ")"
+
+# body with each call of the C function `from` (its name and "(", not inside a longer name) calling `to`
+fn memo_recall(body: Str, from: Str, to: Str) -> Str:
+  var out = ""
+  var i = 0
+  var j = body.find(from, 0)
+  while j >= 0:
+    if j > 0 and is_name_char(body[j - 1]):
+      out += body[i..j + from.len]
+    else:
+      out += body[i..j] + to
+    i = j + from.len
+    j = body.find(from, i)
+  return out + body[i..body.len]
 
 fn names_call(e: Node, name: Str) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
