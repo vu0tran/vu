@@ -18477,13 +18477,18 @@ two (145 instructions a double), where C copies them in one move. New, mirroring
   float32; a finite double past the largest float32 rounds to it or to infinity in the runtime, since
   C's conversion of one is undefined.
 
+`write` copies up to 32 bytes inline (two overlapping loads and stores of the widest size that fits),
+since a call to memcpy cost more than the copy for short strings: with memcpy alone it ran 10% more
+instructions than the fused push loop it replaces on strings of 1-64 bytes; now 8% fewer (618M ->
+570M). Test 5626 copies every length 0 to 40.
+
 A list grown by these doubles as pushes do, so many small writes copy the buffer a logarithmic number
 of times.
 
 Measured (instructions retired, M1 Max, medians of 3 alternated runs):
 - 8-byte fixed64 plus a 21-byte string, 4 million times: 71 -> 38 instructions per pass (-46%).
 - vuproto's encoder (bench.proto's 1,024-byte Order, 200,000 times) with its wire.vu using these:
-  16,290 -> 10,570 instructions per message (-35%; hand-written C: 9,500). Decode: -1.3%. Its protoc
+  16,290 -> 9,670 instructions per message (-41%; hand-written C: 9,500). Decode: -1.3%. Its protoc
   round trip still gives 1,000 of 1,000 encodings byte-identical. (vuproto's PR switches to them
   once this is merged.)
 

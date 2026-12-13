@@ -2548,16 +2548,33 @@ static inline __attribute__((always_inline)) void vu_write_int(uint8_t **data, i
     memcpy(p, &x, (size_t)n);
     *len += n;
 }
-static inline void vu_write_bytes(uint8_t **data, int64_t *len, int64_t *cap, const uint8_t *src, int64_t n) {
+/* (n bytes from s to d, which don't overlap: up to 32 inline, as two overlapping loads and stores of
+   the largest width that fits, where a call to memcpy costs more than the copy for short strings;
+   every load comes before the stores) */
+static inline __attribute__((always_inline)) void vu_copy_short(uint8_t *d, const uint8_t *s, size_t n) {
+    if (n > 32) { memcpy(d, s, n); return; }
+    if (n >= 16) {
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, s, 8); memcpy(&a1, s + 8, 8); memcpy(&b0, s + n - 16, 8); memcpy(&b1, s + n - 8, 8);
+        memcpy(d, &a0, 8); memcpy(d + 8, &a1, 8); memcpy(d + n - 16, &b0, 8); memcpy(d + n - 8, &b1, 8);
+    } else if (n >= 8) {
+        uint64_t a, b; memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8); memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8);
+    } else if (n >= 4) {
+        uint32_t a, b; memcpy(&a, s, 4); memcpy(&b, s + n - 4, 4); memcpy(d, &a, 4); memcpy(d + n - 4, &b, 4);
+    } else if (n) {
+        uint8_t a = s[0], b = s[n >> 1], c = s[n - 1]; d[0] = a; d[n >> 1] = b; d[n - 1] = c;
+    }
+}
+static inline __attribute__((always_inline)) void vu_write_bytes(uint8_t **data, int64_t *len, int64_t *cap, const uint8_t *src, int64_t n) {
     if (n <= 0) return;
     uintptr_t s = (uintptr_t)src, d = (uintptr_t)*data;
-    if (*data && s >= d && s < d + (uintptr_t)*cap) {   /* (the list's own bytes: bs.write(bs)) */
+    if (__builtin_expect(s - d < (uintptr_t)*cap, 0)) {   /* (the list's own bytes: bs.write(bs)) */
         int64_t off = (int64_t)(s - d);
         uint8_t *p = vu_bytes_room(data, *len, cap, n);
         memmove(p, *data + off, (size_t)n);
     } else {
         uint8_t *p = vu_bytes_room(data, *len, cap, n);
-        memcpy(p, src, (size_t)n);
+        vu_copy_short(p, src, (size_t)n);
     }
     *len += n;
 }
