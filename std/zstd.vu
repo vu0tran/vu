@@ -1,0 +1,809 @@
+# zstd: Zstandard (RFC 8878) in Vu alone, no C library: decompression of every frame the reference
+# zstd makes (raw, RLE and compressed blocks; Huffman literals in 1 or 4 streams or reusing the last
+# table; FSE sequences predefined, RLE, compressed or repeated; repeat offsets; any window; the XXH64
+# checksum; skippable frames; several frames in a row), and compression at a level 1-like speed
+# (greedy matching, FSE and Huffman coding) that the reference zstd reads back. Like zlib it needs no
+# capability: whatever it is handed, all it can do is return bytes or fail.
+#
+#   import zstd
+#   let text = zstd.decompress(data)?              # every frame, one after another
+#   let small = zstd.decompress_max(data, 1 << 20)?   # at most 1 MB out, or it fails
+#   let z = zstd.compress(text)                    # a frame with its checksum
+#   zstd.xxh64(data, 0)                            # the 64-bit xxHash (zstd checks its low 32 bits)
+#
+# Dictionaries aren't supported: a frame that needs one fails.
+
+const MAGIC = 4247762216        # 0xFD2FB528
+const BLOCK_MAX = 131072
+const SLACK = 64
+
+# ---- XXH64
+
+const P1 = -7046029288634856825   # 0x9E3779B185EBCA87
+const P2 = -4417276706812531889   # 0xC2B2AE3D27D4EB4F
+const P3 = 1609587929392839161    # 0x165667B19E3779F9
+const P4 = -8796714831421723037   # 0x85EBCA77C2B2AE63
+const P5 = 2870177450012600261    # 0x27D4EB2F165667C5
+
+fn rotl(x: Int, r: Int) -> Int:
+  return x << r | x >>> (64 - r)
+
+fn xround(acc: Int, v: Int) -> Int:
+  return rotl(acc +% v *% P2, 31) *% P1
+
+fn xmerge(acc: Int, v: Int) -> Int:
+  return (acc ^ xround(0, v)) *% P1 +% P4
+
+# The 64-bit xxHash of data with a seed (zstd's checksum is its low 32 bits, seed 0).
+fn xxh64(data: Str, seed: Int) -> Int:
+  return xxh64_at(data, 0, data.len, seed)
+
+fn xxh64_at(data: Str, from: Int, to: Int, seed: Int) -> Int:
+  var i = from
+  var h = 0
+  let len = to - from
+  if len >= 32:
+    var v1 = seed +% P1 +% P2
+    var v2 = seed +% P2
+    var v3 = seed
+    var v4 = seed -% P1
+    while i + 32 <= to:
+      v1 = xround(v1, data.read_le(i, 8))
+      v2 = xround(v2, data.read_le(i + 8, 8))
+      v3 = xround(v3, data.read_le(i + 16, 8))
+      v4 = xround(v4, data.read_le(i + 24, 8))
+      i += 32
+    h = rotl(v1, 1) +% rotl(v2, 7) +% rotl(v3, 12) +% rotl(v4, 18)
+    h = xmerge(h, v1)
+    h = xmerge(h, v2)
+    h = xmerge(h, v3)
+    h = xmerge(h, v4)
+  else:
+    h = seed +% P5
+  h = h +% len
+  while i + 8 <= to:
+    h = rotl(h ^ xround(0, data.read_le(i, 8)), 27) *% P1 +% P4
+    i += 8
+  if i + 4 <= to:
+    h = rotl(h ^ data.read_le(i, 4) *% P1, 23) *% P2 +% P3
+    i += 4
+  while i < to:
+    h = rotl(h ^ int(data[i]) *% P5, 11) *% P1
+    i += 1
+  h = (h ^ h >>> 33) *% P2
+  h = (h ^ h >>> 29) *% P3
+  return h ^ h >>> 32
+
+# The same over the first bytes of a [Byte] list.
+fn xxh64_bytes(data: [Byte], from: Int, to: Int, seed: Int) -> Int:
+  var i = from
+  var h = 0
+  let len = to - from
+  if len >= 32:
+    var v1 = seed +% P1 +% P2
+    var v2 = seed +% P2
+    var v3 = seed
+    var v4 = seed -% P1
+    while i + 32 <= to:
+      v1 = xround(v1, data.read_le(i, 8))
+      v2 = xround(v2, data.read_le(i + 8, 8))
+      v3 = xround(v3, data.read_le(i + 16, 8))
+      v4 = xround(v4, data.read_le(i + 24, 8))
+      i += 32
+    h = rotl(v1, 1) +% rotl(v2, 7) +% rotl(v3, 12) +% rotl(v4, 18)
+    h = xmerge(h, v1)
+    h = xmerge(h, v2)
+    h = xmerge(h, v3)
+    h = xmerge(h, v4)
+  else:
+    h = seed +% P5
+  h = h +% len
+  while i + 8 <= to:
+    h = rotl(h ^ xround(0, data.read_le(i, 8)), 27) *% P1 +% P4
+    i += 8
+  if i + 4 <= to:
+    h = rotl(h ^ data.read_le(i, 4) *% P1, 23) *% P2 +% P3
+    i += 4
+  while i < to:
+    h = rotl(h ^ int(data[i]) *% P5, 11) *% P1
+    i += 1
+  h = (h ^ h >>> 33) *% P2
+  h = (h ^ h >>> 29) *% P3
+  return h ^ h >>> 32
+
+# ---- decoding
+
+# The highest set bit of v > 0.
+fn highbit(v: Int) -> Int:
+  var r = 0
+  var x = v
+  while x > 1:
+    x = x >> 1
+    r += 1
+  return r
+
+# What carries from one block to the next in a frame.
+type Frame:
+  out: [Byte]        # everything decoded (from 0 to n), then room; a block's literals sit past it
+  n: Int
+  start: Int         # where this frame's output starts in out
+  max: Int           # the result's size limit, or 0
+  huf: [Int]         # the last Huffman table: symbol | bits << 8, by the next hbits bits
+  hbits: Int
+  ll, of, ml: [Int]  # the last FSE tables of the sequences (see seq_table)
+  llog, olog, mlog: Int
+  rep1, rep2, rep3: Int
+
+fn decompress(data: Str) -> Str throws:
+  return decompress_max(data, 0)?
+
+# Every frame of data, one after another (skippable frames skipped). max: fail when the result would
+# be longer than this many bytes (0: no limit).
+fn decompress_max(data: Str, max: Int) -> Str throws:
+  var f = Frame([0] * 1024, 0, 0, max, [], 0, [], [], [], 0, 0, 0, 1, 4, 8)
+  var at = 0
+  while at < data.len:
+    if at + 4 > data.len: fail "unknown frame descriptor"
+    let magic = data.read_le(at, 4)
+    if magic >> 4 == 25481893:   # 0x184D2A5?: a skippable frame
+      if at + 8 > data.len: fail "truncated skippable frame"
+      let size = data.read_le(at + 4, 4)
+      if at + 8 + size > data.len: fail "truncated skippable frame"
+      at += 8 + size
+    elif magic == MAGIC:
+      at = frame(data, at + 4, &f)?
+    else:
+      fail "unknown frame descriptor"
+  f.out.truncate(f.n)
+  return f.out.take_str()
+
+# Makes f.out at least size bytes long.
+fn room(var f: Frame, size: Int):
+  if size <= f.out.len: return
+  var cap = f.out.len * 2
+  while cap < size: cap = cap * 2
+  var bigger: [Byte] = [0] * cap
+  for i in 0..f.n: bigger[i] = f.out[i]
+  swap(&f.out, &bigger)
+
+fn frame(data: Str, at0: Int, var f: Frame) -> Int throws:
+  var at = at0
+  if at >= data.len: fail "truncated frame header"
+  let fhd = int(data[at])
+  at += 1
+  let fcs_flag = fhd >> 6
+  let single = fhd >> 5 & 1 == 1
+  if fhd & 8 != 0: fail "reserved frame header bit set"
+  let check = fhd >> 2 & 1 == 1
+  let did = fhd & 3
+  var window = 0
+  if not single:
+    if at >= data.len: fail "truncated frame header"
+    let wd = int(data[at])
+    at += 1
+    let wlog = 10 + (wd >> 3)
+    if wlog > 41: fail "window too large"
+    let base = 1 << wlog
+    window = base + (base >> 3) * (wd & 7)
+  let dsize = [0, 1, 2, 4][did]
+  if at + dsize > data.len: fail "truncated frame header"
+  if dsize > 0:
+    if data.read_le(at, dsize) != 0: fail "a dictionary is needed"
+    at += dsize
+  var csize = 0
+  if fcs_flag == 0 and single: csize = 1
+  elif fcs_flag == 1: csize = 2
+  elif fcs_flag == 2: csize = 4
+  elif fcs_flag == 3: csize = 8
+  var content = -1
+  if csize > 0:
+    if at + csize > data.len: fail "truncated frame header"
+    content = data.read_le(at, csize)
+    if csize == 2: content += 256
+    at += csize
+  if single: window = content
+  if content < -1: fail "frame content size too large"
+  var bmax = BLOCK_MAX
+  if window < bmax: bmax = max(window, 0)
+  f.start = f.n
+  f.huf = []
+  f.hbits = 0
+  f.ll = []
+  f.of = []
+  f.ml = []
+  f.rep1 = 1
+  f.rep2 = 4
+  f.rep3 = 8
+  if content > 0:
+    if f.max > 0 and f.n + content > f.max: fail "the result is longer than {f.max} bytes"
+    if content < (1 << 40): room(&f, f.n + content + 2 * BLOCK_MAX + 4 * SLACK)
+  var last = false
+  while not last:
+    if at + 3 > data.len: fail "truncated block"
+    let bh = data.read_le(at, 3)
+    at += 3
+    last = bh & 1 == 1
+    let kind = bh >> 1 & 3
+    let size = bh >> 3
+    if kind == 0:
+      if size > bmax: fail "block too large"
+      if at + size > data.len: fail "truncated block"
+      grow(&f, size)?
+      for i in 0..size: f.out[f.n + i] = data[at + i]
+      f.n += size
+      at += size
+    elif kind == 1:
+      if size > bmax: fail "block too large"
+      if at + 1 > data.len: fail "truncated block"
+      grow(&f, size)?
+      let b = data[at]
+      for i in 0..size: f.out[f.n + i] = b
+      f.n += size
+      at += 1
+    elif kind == 2:
+      if size > bmax: fail "block too large"
+      if at + size > data.len: fail "truncated block"
+      block(data, at, at + size, &f, bmax)?
+      at += size
+    else:
+      fail "reserved block type"
+  if content >= 0 and f.n - f.start != content: fail "frame content size doesn't match"
+  if check:
+    if at + 4 > data.len: fail "truncated checksum"
+    let want = data.read_le(at, 4)
+    if xxh64_bytes(f.out, f.start, f.n, 0) & 4294967295 != want: fail "checksum mismatch"
+    at += 4
+  return at
+
+# Room for size more bytes of output, with the room a block needs past it (its literals and the
+# copies' overshoot), checked against the limit.
+fn grow(var f: Frame, size: Int) throws:
+  if f.max > 0 and f.n + size > f.max: fail "the result is longer than {f.max} bytes"
+  room(&f, f.n + size + 2 * BLOCK_MAX + 4 * SLACK)
+
+# ---- the backward bit stream of Huffman and FSE data: read from its end towards its start
+
+type BR:
+  c: Int      # 8 bytes loaded from p (fewer at the start of a short stream)
+  used: Int   # bits of c read already, from its top
+  p: Int
+  lo: Int
+
+fn br_init(data: Str, lo: Int, hi: Int) -> BR throws:
+  if hi <= lo: fail "corrupted bit stream"
+  let last = int(data[hi - 1])
+  if last == 0: fail "corrupted bit stream"
+  let skip = 8 - highbit(last)
+  let size = hi - lo
+  if size >= 8: return BR(data.read_le(hi - 8, 8), skip, hi - 8, lo)
+  return BR(data.read_le(lo, size), skip + (8 - size) * 8, lo, lo)
+
+# The next n bits (0 to 56) without reading them.
+fn look(b: BR, n: Int) -> Int:
+  return (b.c << (b.used & 63)) >>> 1 >>> (63 - n)
+
+fn bits(var b: BR, n: Int) -> Int:
+  let v = (b.c << (b.used & 63)) >>> 1 >>> (63 - n)
+  b.used += n
+  return v
+
+# Loads more bits; false when more were read than the stream has.
+fn reload(data: Str, var b: BR) -> Bool:
+  if b.used > 64: return false
+  if b.p >= b.lo + 8:
+    b.p -= b.used >> 3
+    b.used = b.used & 7
+    b.c = data.read_le(b.p, 8)
+    return true
+  if b.p == b.lo: return true
+  var k = b.used >> 3
+  if b.p - k < b.lo: k = b.p - b.lo
+  b.p -= k
+  b.used -= k * 8
+  b.c = data.read_le(b.p, 8)
+  return true
+
+fn done(b: BR) -> Bool:
+  return b.p == b.lo and b.used == 64
+
+# ---- a compressed block
+
+fn block(data: Str, lo: Int, hi: Int, var f: Frame, bmax: Int) throws:
+  grow(&f, bmax)?
+  let lits = f.n + BLOCK_MAX + SLACK   # the literals go here, past what this block can write
+  let (at, nlits) = literals(data, lo, hi, &f, lits)?
+  sequences(data, at, hi, &f, lits, nlits, bmax)?
+
+# The literals section at lo: decodes them into f.out from lits; returns where the section ends and
+# how many literals there are.
+fn literals(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int) -> (Int, Int) throws:
+  if lo >= hi: fail "truncated literals"
+  let b0 = int(data[lo])
+  let kind = b0 & 3
+  let sf = b0 >> 2 & 3
+  if kind < 2:
+    var regen = 0
+    var at = lo
+    if sf & 1 == 0:
+      regen = b0 >> 3
+      at += 1
+    elif sf == 1:
+      if lo + 2 > hi: fail "truncated literals"
+      regen = data.read_le(lo, 2) >> 4
+      at += 2
+    else:
+      if lo + 3 > hi: fail "truncated literals"
+      regen = data.read_le(lo, 3) >> 4
+      at += 3
+    if regen > BLOCK_MAX: fail "literals too large"
+    if kind == 0:
+      if at + regen > hi: fail "truncated literals"
+      for i in 0..regen: f.out[lits + i] = data[at + i]
+      return (at + regen, regen)
+    if at + 1 > hi: fail "truncated literals"
+    let b = data[at]
+    for i in 0..regen: f.out[lits + i] = b
+    return (at + 1, regen)
+  # Huffman-coded
+  var hsize = 3
+  var nbits = 10
+  if sf == 2:
+    hsize = 4
+    nbits = 14
+  elif sf == 3:
+    hsize = 5
+    nbits = 18
+  if lo + hsize > hi: fail "truncated literals"
+  let h = data.read_le(lo, hsize)
+  let mask = (1 << nbits) - 1
+  let regen = h >> 4 & mask
+  let comp = h >> (4 + nbits) & mask
+  if regen > BLOCK_MAX: fail "literals too large"
+  var at = lo + hsize
+  let end = at + comp
+  if end > hi: fail "truncated literals"
+  if kind == 2:
+    at = huf_table(data, at, end, &f)?
+  elif f.hbits == 0:
+    fail "no Huffman table to repeat"
+  var t: [Int] = []
+  swap(&t, &f.huf)
+  let tb = f.hbits
+  if sf == 0:
+    huf_stream(data, at, end, t, tb, &f.out, lits, regen)?
+  else:
+    if at + 6 > end: fail "truncated literals"
+    let s1 = data.read_le(at, 2)
+    let s2 = data.read_le(at + 2, 2)
+    let s3 = data.read_le(at + 4, 2)
+    let seg = (regen + 3) / 4
+    if 3 * seg > regen: fail "corrupted literals"
+    let a1 = at + 6
+    let a2 = a1 + s1
+    let a3 = a2 + s2
+    let a4 = a3 + s3
+    if a4 > end: fail "corrupted literals"
+    huf_stream(data, a1, a2, t, tb, &f.out, lits, seg)?
+    huf_stream(data, a2, a3, t, tb, &f.out, lits + seg, seg)?
+    huf_stream(data, a3, a4, t, tb, &f.out, lits + 2 * seg, seg)?
+    huf_stream(data, a4, end, t, tb, &f.out, lits + 3 * seg, regen - 3 * seg)?
+  swap(&t, &f.huf)
+  return (end, regen)
+
+# One Huffman-coded stream of count symbols into out from to.
+fn huf_stream(data: Str, lo: Int, hi: Int, t: [Int], tb: Int, var out: [Byte], to: Int, count: Int) throws:
+  var b = br_init(data, lo, hi)?
+  for i in 0..count:
+    if not reload(data, &b): fail "corrupted Huffman stream"
+    let e = t[look(b, tb)]
+    out[to + i] = byte(e & 255)
+    b.used += e >> 8
+  if not done(b): fail "corrupted Huffman stream"
+
+# The Huffman tree description at lo: makes f.huf; returns where it ends.
+fn huf_table(data: Str, lo: Int, hi: Int, var f: Frame) -> Int throws:
+  if lo >= hi: fail "truncated Huffman table"
+  let hb = int(data[lo])
+  var w: [Int] = []
+  var at = lo + 1
+  if hb >= 128:
+    let n = hb - 127
+    let bytes = (n + 1) / 2
+    if at + bytes > hi: fail "truncated Huffman table"
+    for i in 0..n:
+      let v = int(data[at + i / 2])
+      w.push(v >> 4 if i % 2 == 0 else v & 15)
+    at += bytes
+  else:
+    if at + hb > hi: fail "truncated Huffman table"
+    w = huf_weights(data, at, at + hb)?
+    at += hb
+  # the last weight makes the total a power of two
+  var total = 0
+  for x in w:
+    if x > 11: fail "corrupted Huffman table"
+    if x > 0: total += 1 << (x - 1)
+  if total == 0: fail "corrupted Huffman table"
+  let tlog = highbit(total) + 1
+  if tlog > 11: fail "corrupted Huffman table"
+  let rest = (1 << tlog) - total
+  let rb = highbit(rest)
+  if 1 << rb != rest: fail "corrupted Huffman table"
+  w.push(rb + 1)
+  if w.len > 256: fail "corrupted Huffman table"
+  var count = [0] * 13
+  for x in w: count[x] += 1
+  if count[1] < 2 or count[1] & 1 == 1: fail "corrupted Huffman table"
+  var next = [0] * 13
+  var pos = 0
+  for k in 1..tlog + 1:
+    next[k] = pos
+    pos += count[k] << (k - 1)
+  var t = [0] * (1 << tlog)
+  for s in 0..w.len:
+    let x = w[s]
+    if x > 0:
+      let e = s | (tlog + 1 - x) << 8
+      let p = next[x]
+      for j in p..p + (1 << (x - 1)): t[j] = e
+      next[x] = p + (1 << (x - 1))
+  f.huf = t
+  f.hbits = tlog
+  return at
+
+# Huffman weights compressed with FSE (two states taking turns).
+fn huf_weights(data: Str, lo: Int, hi: Int) -> [Int] throws:
+  var norm: [Int] = []
+  let (al, at) = ncount(data, lo, hi, 255, 6, &norm)?
+  let t = fse_table(norm, al)?
+  var b = br_init(data, at, hi)?
+  var s1 = bits(&b, al)
+  var s2 = bits(&b, al)
+  var w: [Int] = []
+  while true:
+    if w.len > 253: fail "corrupted Huffman table"
+    var e = t[s1]
+    w.push(e & 255)
+    s1 = (e >>> 16 & 65535) + bits(&b, e >> 8 & 255)
+    if not reload(data, &b):
+      w.push(t[s2] & 255)
+      break
+    e = t[s2]
+    w.push(e & 255)
+    s2 = (e >>> 16 & 65535) + bits(&b, e >> 8 & 255)
+    if not reload(data, &b):
+      w.push(t[s1] & 255)
+      break
+  return w
+
+# ---- FSE tables
+
+# A table's normalized counts at lo (forward bits): fills norm, returns the accuracy log and where
+# the description ends.
+fn ncount(data: Str, lo: Int, hi: Int, maxsym: Int, maxlog: Int, var norm: [Int]) -> (Int, Int) throws:
+  var pos = lo * 8   # in bits
+  let end = hi * 8
+  let al = fbits(data, &pos, end, 4)? + 5
+  if al > maxlog: fail "FSE table log too large"
+  var remaining = (1 << al) + 1
+  var threshold = 1 << al
+  var nb = al + 1
+  var sym = 0
+  var prev0 = false
+  while remaining > 1 and sym <= maxsym:
+    if prev0:
+      var n0 = sym
+      while true:
+        let r = fbits(data, &pos, end, 2)?
+        n0 += r
+        if r != 3: break
+      if n0 > maxsym: fail "corrupted FSE table"
+      while sym < n0:
+        norm.push(0)
+        sym += 1
+      if sym > maxsym: break
+    let mx = 2 * threshold - 1 - remaining
+    let v = fpeek(data, pos, nb)
+    var count = 0
+    if v & (threshold - 1) < mx:
+      count = v & (threshold - 1)
+      pos += nb - 1
+    else:
+      count = v & (2 * threshold - 1)
+      if count >= threshold: count -= mx
+      pos += nb
+    if pos > end: fail "truncated FSE table"
+    count -= 1
+    if count < 0: remaining += count
+    else: remaining -= count
+    norm.push(count)
+    sym += 1
+    prev0 = count == 0
+    while remaining < threshold:
+      nb -= 1
+      threshold = threshold >> 1
+  if remaining != 1: fail "corrupted FSE table"
+  if pos > end: fail "truncated FSE table"
+  return (al, (pos + 7) / 8)
+
+# n bits (up to 25) at bit pos, little-endian, zeros past the data.
+fn fpeek(data: Str, pos: Int, n: Int) -> Int:
+  let byte_at = pos >> 3
+  var v = 0
+  if byte_at + 4 <= data.len: v = data.read_le(byte_at, 4)
+  else:
+    var k = 0
+    while byte_at + k < data.len and k < 4:
+      v = v | int(data[byte_at + k]) << (8 * k)
+      k += 1
+  return v >> (pos & 7) & ((1 << n) - 1)
+
+fn fbits(data: Str, var pos: Int, end: Int, n: Int) -> Int throws:
+  let v = fpeek(data, pos, n)
+  pos += n
+  if pos > end: fail "truncated FSE table"
+  return v
+
+# An FSE decoding table from normalized counts: each entry is symbol | bits << 8 | next state base
+# << 16.
+fn fse_table(norm: [Int], al: Int) -> [Int] throws:
+  let size = 1 << al
+  var sym = [0] * size
+  var next = [0] * norm.len
+  var high = size - 1
+  for s in 0..norm.len:
+    if norm[s] == -1:
+      sym[high] = s
+      high -= 1
+      next[s] = 1
+    else:
+      next[s] = norm[s]
+  let step = (size >> 1) + (size >> 3) + 3
+  let mask = size - 1
+  var pos = 0
+  for s in 0..norm.len:
+    for i in 0..norm[s]:
+      sym[pos] = s
+      pos = (pos + step) & mask
+      while pos > high: pos = (pos + step) & mask
+  if pos != 0: fail "corrupted FSE table"
+  var t = [0] * size
+  for u in 0..size:
+    let s = sym[u]
+    let x = next[s]
+    next[s] = x + 1
+    if x <= 0: fail "corrupted FSE table"
+    let nb = al - highbit(x)
+    t[u] = s | nb << 8 | ((x << nb) - size) << 16
+  return t
+
+# ---- sequences
+
+fn ll_base() -> [Int]:
+  return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+
+fn ll_bits() -> [Int]:
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+fn ml_base() -> [Int]:
+  return [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+
+fn ml_bits() -> [Int]:
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+fn ll_default() -> [Int]:
+  return [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+
+fn ml_default() -> [Int]:
+  return [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+
+fn of_default() -> [Int]:
+  return [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+# A sequence decoding table: FSE entries with the symbol's value: base << 32 | extra bits << 24 |
+# state bits << 16 | next state base.
+fn seq_table(fse: [Int], base: [Int], extra: [Int]) -> [Int]:
+  var t = [0] * fse.len
+  for u in 0..fse.len:
+    let e = fse[u]
+    let s = e & 255
+    t[u] = base[s] << 32 | extra[s] << 24 | (e >> 8 & 255) << 16 | (e >>> 16 & 65535)
+  return t
+
+fn of_base() -> [Int]:
+  return [1 << i for i in 0..32]
+
+fn of_bits() -> [Int]:
+  return [i for i in 0..32]
+
+# One of the three tables of a sequences section, by its mode; returns where its description ends and
+# its log (the table goes in t).
+fn one_table(data: Str, at: Int, hi: Int, mode: Int, kind: Int, var t: [Int], prev_log: Int) -> (Int, Int) throws:
+  var base: [Int] = []
+  var extra: [Int] = []
+  var maxsym = 0
+  var maxlog = 0
+  if kind == 0:
+    base = ll_base()
+    extra = ll_bits()
+    maxsym = 35
+    maxlog = 9
+  elif kind == 1:
+    base = of_base()
+    extra = of_bits()
+    maxsym = 31
+    maxlog = 8
+  else:
+    base = ml_base()
+    extra = ml_bits()
+    maxsym = 52
+    maxlog = 9
+  if mode == 0:
+    var norm = ll_default()
+    var al = 6
+    if kind == 1:
+      norm = of_default()
+      al = 5
+    elif kind == 2:
+      norm = ml_default()
+    t = seq_table(fse_table(norm, al)?, base, extra)
+    return (at, al)
+  if mode == 1:
+    if at >= hi: fail "truncated sequences"
+    let s = int(data[at])
+    if s > maxsym: fail "corrupted sequences"
+    t = [base[s] << 32 | extra[s] << 24]
+    return (at + 1, 0)
+  if mode == 2:
+    var norm: [Int] = []
+    let (al, end) = ncount(data, at, hi, maxsym, maxlog, &norm)?
+    t = seq_table(fse_table(norm, al)?, base, extra)
+    return (end, al)
+  if t.len == 0: fail "no sequence table to repeat"
+  return (at, prev_log)
+
+fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, bmax: Int) throws:
+  if lo >= hi: fail "truncated sequences"
+  var at = lo
+  let b0 = int(data[at])
+  var nseq = 0
+  if b0 < 128:
+    nseq = b0
+    at += 1
+  elif b0 < 255:
+    if at + 2 > hi: fail "truncated sequences"
+    nseq = (b0 - 128) << 8 | int(data[at + 1])
+    at += 2
+  else:
+    if at + 3 > hi: fail "truncated sequences"
+    nseq = data.read_le(at + 1, 2) + 32512
+    at += 3
+  let n0 = f.n
+  if nseq == 0:
+    if at != hi: fail "corrupted sequences"
+    f.out.copy_within(f.n, lits, nlits)
+    f.n += nlits
+    return
+  if at >= hi: fail "truncated sequences"
+  let modes = int(data[at])
+  at += 1
+  if modes & 3 != 0: fail "corrupted sequences"
+  let (a1, l1) = one_table(data, at, hi, modes >> 6, 0, &f.ll, f.llog)?
+  f.llog = l1
+  let (a2, l2) = one_table(data, a1, hi, modes >> 4 & 3, 1, &f.of, f.olog)?
+  f.olog = l2
+  let (a3, l3) = one_table(data, a2, hi, modes >> 2 & 3, 2, &f.ml, f.mlog)?
+  f.mlog = l3
+  var b = br_init(data, a3, hi)?
+  var sl = bits(&b, l1)
+  var so = bits(&b, l2)
+  var sm = bits(&b, l3)
+  if not reload(data, &b): fail "corrupted sequences"
+  var lp = lits
+  let lend = lits + nlits
+  var n = f.n
+  let limit = n0 + bmax
+  var r1 = f.rep1
+  var r2 = f.rep2
+  var r3 = f.rep3
+  for k in 0..nseq:
+    let le = f.ll[sl]
+    let oe = f.of[so]
+    let me = f.ml[sm]
+    var ov = (oe >>> 32) + bits(&b, oe >> 24 & 255)
+    if not reload(data, &b): fail "corrupted sequences"
+    let ml = (me >>> 32) + bits(&b, me >> 24 & 255)
+    let ll = (le >>> 32) + bits(&b, le >> 24 & 255)
+    if not reload(data, &b): fail "corrupted sequences"
+    if k + 1 < nseq:
+      sl = (le & 65535) + bits(&b, le >> 16 & 255)
+      sm = (me & 65535) + bits(&b, me >> 16 & 255)
+      so = (oe & 65535) + bits(&b, oe >> 16 & 255)
+      if not reload(data, &b): fail "corrupted sequences"
+    # the offset: a new one, or one of the last three
+    var off = 0
+    if ov > 3:
+      off = ov - 3
+      r3 = r2
+      r2 = r1
+      r1 = off
+    else:
+      var idx = ov - 1
+      if ll == 0: idx += 1
+      if idx == 0: off = r1
+      else:
+        if idx == 3: off = r1 - 1
+        elif idx == 1: off = r2
+        else: off = r3
+        if off == 0: fail "corrupted sequences: offset 0"
+        if idx > 1: r3 = r2
+        r2 = r1
+        r1 = off
+    # the literals, then the match
+    if lp + ll > lend: fail "corrupted sequences: too many literals"
+    if n + ll + ml > limit: fail "corrupted sequences: block too large"
+    if f.max > 0 and n + ll + ml > f.max: fail "the result is longer than {f.max} bytes"
+    f.out.copy_within(n, lp, ll)
+    n += ll
+    lp += ll
+    if off > n - f.start: fail "corrupted sequences: offset too far back"
+    let m = n + ml
+    if off >= ml: f.out.copy_within(n, n - off, ml)
+    else:
+      for i in n..m: f.out[i] = f.out[i - off]
+    n = m
+  if not done(b): fail "corrupted sequences"
+  let rest = lend - lp
+  if n + rest > limit: fail "corrupted sequences: block too large"
+  if f.max > 0 and n + rest > f.max: fail "the result is longer than {f.max} bytes"
+  f.out.copy_within(n, lp, rest)
+  n += rest
+  f.n = n
+  f.rep1 = r1
+  f.rep2 = r2
+  f.rep3 = r3
+
+# ---- compression
+
+fn compress(data: Str) -> Str:
+  return compress_level(data, 1)
+
+fn compress_level(data: Str, level: Int) -> Str:
+  return raw_frame(data)
+
+# A frame of raw and RLE blocks (and the checksum): what any decoder reads.
+fn raw_frame(data: Str) -> Str:
+  var out = ""
+  out.reserve(data.len + data.len / BLOCK_MAX * 3 + 32)
+  out += le(MAGIC, 4)
+  out += le(228, 1)   # 8-byte content size, single segment, checksum
+  out += le(data.len, 8)
+  var at = 0
+  while true:
+    let end = min(at + BLOCK_MAX, data.len)
+    let last = if_int(end == data.len)
+    if end > at and same(data, at, end):
+      out += le(last | 2 | (end - at) << 3, 3)
+      out += data[at..at + 1]
+    else:
+      out += le(last | (end - at) << 3, 3)
+      out += data[at..end]
+    at = end
+    if last == 1: break
+  out += le(xxh64(data, 0), 4)
+  return out
+
+fn if_int(b: Bool) -> Int:
+  return 1 if b else 0
+
+# Whether data[at..end] is one byte repeated.
+fn same(data: Str, at: Int, end: Int) -> Bool:
+  let b = data[at]
+  for i in at..end:
+    if data[i] != b: return false
+  return true
+
+fn le(v: Int, n: Int) -> Str:
+  var bs: [Byte] = []
+  for i in 0..n: bs.push(byte(v >> (8 * i) & 255))
+  return bs.take_str()
