@@ -146,3 +146,36 @@ vu_str vg_env(const vu_str *name) {
     free(n);
     return v ? vu_str_from(v, (int64_t)strlen(v)) : vu_str_from("", 0);
 }
+
+/* UTF-16 text (after its byte-order mark: FF FE little-endian, FE FF big-endian) as UTF-8, as rg
+   transcodes it; a lone surrogate or an odd last byte becomes U+FFFD */
+vu_str vg_utf16(const vu_str *s) {
+    const uint8_t *d = s->data;
+    int64_t n = s->len;
+    bool le = n >= 2 && d[0] == 0xFF && d[1] == 0xFE;
+    uint8_t *out = malloc((size_t)(n / 2 * 3 + 8));
+    int64_t o = 0, i = 2;
+    while (i < n) {
+        uint32_t c;
+        if (i + 1 >= n) { c = 0xFFFD; i = n; }
+        else {
+            uint32_t u = le ? (uint32_t)d[i] | ((uint32_t)d[i + 1] << 8) : ((uint32_t)d[i] << 8) | d[i + 1];
+            i += 2;
+            c = u;
+            if (u >= 0xD800 && u < 0xDC00) {
+                if (i + 1 < n) {
+                    uint32_t v = le ? (uint32_t)d[i] | ((uint32_t)d[i + 1] << 8) : ((uint32_t)d[i] << 8) | d[i + 1];
+                    if (v >= 0xDC00 && v < 0xE000) { c = 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00); i += 2; }
+                    else c = 0xFFFD;
+                } else c = 0xFFFD;
+            } else if (u >= 0xDC00 && u < 0xE000) c = 0xFFFD;
+        }
+        if (c < 0x80) out[o++] = (uint8_t)c;
+        else if (c < 0x800) { out[o++] = (uint8_t)(0xC0 | (c >> 6)); out[o++] = (uint8_t)(0x80 | (c & 63)); }
+        else if (c < 0x10000) { out[o++] = (uint8_t)(0xE0 | (c >> 12)); out[o++] = (uint8_t)(0x80 | ((c >> 6) & 63)); out[o++] = (uint8_t)(0x80 | (c & 63)); }
+        else { out[o++] = (uint8_t)(0xF0 | (c >> 18)); out[o++] = (uint8_t)(0x80 | ((c >> 12) & 63)); out[o++] = (uint8_t)(0x80 | ((c >> 6) & 63)); out[o++] = (uint8_t)(0x80 | (c & 63)); }
+    }
+    vu_str r = vu_str_from(out, o);
+    free(out);
+    return r;
+}

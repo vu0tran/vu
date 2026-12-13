@@ -16,6 +16,7 @@ extern "glue.c":
   fn vg_byte(ffi: Ffi, s: Str, i: Int) -> Int
   fn vg_find(ffi: Ffi, s: Str, lit: Str, i: Int) -> Int
   fn vg_realpath(ffi: Ffi, path: Str) -> Str
+  fn vg_utf16(ffi: Ffi, s: Str) -> Str
   fn vg_env(ffi: Ffi, name: Str) -> Str
 
 const LIT = 0      # the pattern is a literal: memmem finds every hit, and a hit is a match
@@ -40,6 +41,7 @@ type Cfg:
   globs: [Str]     # -g, in order ("!" first: exclude)
   types: [Str]     # the globs of -t's types (a file must match one)
   threads: Int
+  list_files: Bool
 
 type Out:
   text: Str

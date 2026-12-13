@@ -31,7 +31,8 @@ const HELP = r"""
     -t, --type TYPE        only files of TYPE (--type-list lists them)
     -A/-B/-C NUM           lines of context after, before, or both
     --color WHEN           never, always or auto
-    --json                 JSON lines, as rg --json (begin, match, context, end)
+    --files                list the files that would be searched
+  --json                 JSON lines, as rg --json (begin, match, context, end)
     --hidden               search hidden files and folders
     --no-ignore            don't read .gitignore or .ignore files
     -j, --threads NUM      search tasks (default: one per core)
@@ -189,6 +190,7 @@ type Opts:
   globs: [Str]
   types: [Str]
   threads: Int
+  list_files: Bool
 
 fn usage_error(msg: Str):
   eprint("vugrep: " + msg)
@@ -200,13 +202,13 @@ fn num_arg(a: [Str], i: Int, name: Str) -> Int:
   return int(a[i]) else -1
 
 fn parse_args(a: [Str]) -> Opts:
-  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0)
+  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false)
   var i = 1
   var rest_only = false
   while i < a.len:
     let x = a[i]
     if rest_only or x.len < 2 or x[0] != '-':
-      if not o.have_pattern:
+      if not o.have_pattern and not o.list_files:
         o.pattern = x + ""
         o.have_pattern = true
       else: o.paths.push(x + "")
@@ -254,6 +256,11 @@ fn parse_args(a: [Str]) -> Opts:
         "--heading": o.heading = 1
         "--no-heading": o.heading = 0
         "--json": o.json = true
+        "--files":
+          o.list_files = true
+          if o.have_pattern:
+            o.paths.push(o.pattern + "")
+          o.have_pattern = true
         "--hidden": o.hidden = true
         "--no-ignore": o.no_ignore = true
         "--glob": o.globs.push(val)
@@ -386,14 +393,29 @@ fn push_ignores(fs: Fs, w: Walk, dir: Str, base: Str, has_git: Bool, has_ign: Bo
       n += 1
   return n
 
-fn walk_dir(fs: Fs, ffi: Ffi, w: Walk, dir: Str, base: Str, var stack: [IgnoreFile], jobs: Chan[Str]):
-  let listing = search.vg_list(ffi, dir)
+# A folder to list: its path, the walk's name for it (ending in "/"), and the ignore files that apply
+# to it (its own are added when it's listed).
+type DirJob:
+  dir: Str
+  base: Str
+  stack: [IgnoreFile]
+
+type DirDone:
+  subs: [DirJob]
+
+fn has_entry(listing: Str, ent: Str) -> Bool:
+  return listing.startswith(ent + "\n") or listing.find("\n" + ent + "\n") >= 0
+
+# Lists one folder: its files go to the search tasks, its folders come back as new jobs.
+fn list_dir(fs: Fs, ffi: Ffi, w: Walk, own job: DirJob, jobs: Chan[Str]) -> DirDone:
+  var done = DirDone([])
+  let listing = search.vg_list(ffi, job.dir)
   if listing.len > 0 and listing[0] == '!':
-    eprint("vugrep: {dir}: {listing[1..listing.len]}")
-    return
-  let has_git = listing.find("f.gitignore\n") >= 0 or listing.startswith("f.gitignore\n")
-  let has_ign = listing.find("f.ignore\n") >= 0
-  let pushed = push_ignores(fs, w, dir, base, has_git, has_ign, &stack)
+    jobs.send(chr(1) + "?" + job.dir + ": " + listing[1..listing.len])
+    return done
+  var stack: [IgnoreFile] = []
+  swap(&stack, &job.stack)
+  let pushed = push_ignores(fs, w, job.dir, job.base, has_entry(listing, "f.gitignore"), has_entry(listing, "f.ignore"), &stack)
   var subdirs: [Str] = []
   for ent in listing.split("\n"):
     if ent.len < 2: continue
@@ -401,7 +423,7 @@ fn walk_dir(fs: Fs, ffi: Ffi, w: Walk, dir: Str, base: Str, var stack: [IgnoreFi
     let name = ent[1..ent.len]
     if kind != 'f' and kind != 'd': continue
     let is_dir = kind == 'd'
-    let path = base + name
+    let path = job.base + name
     let ov = override(w, path, name, is_dir)
     if ov < 0: continue
     if ov == 0:
@@ -411,8 +433,13 @@ fn walk_dir(fs: Fs, ffi: Ffi, w: Walk, dir: Str, base: Str, var stack: [IgnoreFi
     else:
       if not type_ok(w, name): continue
       jobs.send(path)
-  for d in subdirs: walk_dir(fs, ffi, w, d, d + "/", &stack, jobs)
-  for k in 0..pushed: stack.pop()
+  for d in subdirs: done.subs.push(DirJob(d + "", d + "/", copy(stack)))
+  return done
+
+fn lister(fs: Fs, ffi: Ffi, own w: Shared[Walk], own dirs: Chan[DirJob], own back: Chan[DirDone], own jobs: Chan[Str]):
+  while true:
+    let job = dirs.recv() else break
+    back.send(list_dir(fs, ffi, w.value, job, jobs))
 
 # whether a folder is inside a git repository (looked for up to 40 levels above it)
 fn in_git(fs: Fs, dir: Str) -> Bool:
@@ -467,17 +494,36 @@ fn rel_from(d: Str, real: Str) -> Str:
   if d == "/": return real[1..real.len] + "/"
   return real[d.len + 1..real.len] + "/"
 
-fn walker(fs: Fs, ffi: Ffi, own w: Walk, own roots: [Str], own jobs: Chan[Str]):
+# The walk: a coordinator handing folders to `nl` listing tasks, so folders are listed in parallel.
+# It keeps every job it can't hand out yet; a listing task never waits on it (the channels have room
+# for every job out), so the walk can't deadlock. When no job is out and none is left, every file has
+# been sent: the search tasks' channel is closed.
+fn walker(fs: Fs, ffi: Ffi, own w: Shared[Walk], own roots: [Str], own jobs: Chan[Str], nl: Int):
+  let cap = 256
+  let dirs: Chan[DirJob] = chan(cap)
+  let back: Chan[DirDone] = chan(cap)
+  for k in 0..nl: spawn lister(fs, ffi, w, dirs, back, jobs)
+  var queue: [DirJob] = []
   for r in roots:
     let kind = 2 if r == "" else search.vg_kind(ffi, r)
     if kind == 2 or (kind == 3 and fs.exists(r + "/.")):
       var stack: [IgnoreFile] = []
-      if not w.no_ignore: parent_ignores(fs, ffi, w, r, &stack)
+      if not w.value.no_ignore: parent_ignores(fs, ffi, w.value, r, &stack)
       let base = "" if r == "" else (r if r.endswith("/") else r + "/")
       let start = r if r != "" else "."
-      walk_dir(fs, ffi, w, start, base, &stack, jobs)
-    elif kind == -1: jobs.send("!" + r)
+      queue.push(DirJob(start, base, stack))
+    elif kind == -1: jobs.send(chr(1) + "!" + r)
     else: jobs.send(r)
+  var out = 0
+  while true:
+    while queue.len > 0 and out < cap:
+      dirs.send(queue.pop())
+      out += 1
+    if out == 0: break
+    var d = back.recv() else break
+    out -= 1
+    while d.subs.len > 0: queue.push(d.subs.pop())
+  dirs.close()
   jobs.close()
 
 # ---- the search tasks
@@ -485,14 +531,27 @@ fn walker(fs: Fs, ffi: Ffi, own w: Walk, own roots: [Str], own jobs: Chan[Str]):
 fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own results: Chan[Str]):
   while true:
     let p = jobs.recv() else break
-    if p.len > 0 and p[0] == '!':
-      results.send("E" + p[1..p.len] + ": No such file or directory (os error 2)")
+    if p.startswith(chr(1)):
+      if p[1] == '!': results.send("E" + p[2..p.len] + ": No such file or directory (os error 2)")
+      else: results.send("E" + p[2..p.len])
+      continue
+    if cfg.value.list_files:
+      results.send("M" + p + "\n")
       continue
     match fs.read(p):
       ok(text):
+        let b0 = search.vg_byte(ffi, text, 0)
+        let b1 = search.vg_byte(ffi, text, 1)
+        if (b0 == 0xFF and b1 == 0xFE) or (b0 == 0xFE and b1 == 0xFF):
+          # UTF-16 with a byte-order mark: searched as UTF-8, as rg does
+          let t8 = search.vg_utf16(ffi, text)
+          if search.vg_has_nul(ffi, t8, t8.len): continue
+          let out = search.search_text(ffi, cfg.value, p, t8)
+          if out.len > 0: results.send("M" + out)
+          continue
         if search.vg_has_nul(ffi, text, text.len): continue
         # (a UTF-8 byte-order mark isn't part of the first line)
-        let bom = text.len >= 3 and search.vg_byte(ffi, text, 0) == 0xEF and search.vg_byte(ffi, text, 1) == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF
+        let bom = text.len >= 3 and b0 == 0xEF and b1 == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF
         let out = search.search_text(ffi, cfg.value, p, text[3..text.len]) if bom else search.search_text(ffi, cfg.value, p, text)
         if out.len > 0: results.send("M" + out)
       err(e): results.send("E" + p + ": " + e)
@@ -538,7 +597,7 @@ fn main(fs: Fs, ffi: Ffi) throws:
   let heading = o.heading == 1 or (o.heading < 0 and tty)
   if mode == LINES:
     lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
-  var cfg = Cfg(mode, lit, rx, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0)
+  var cfg = Cfg(mode, lit, rx, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
   # the walk's options
   var globs: [Rule] = []
   var any_positive = false
@@ -555,7 +614,7 @@ fn main(fs: Fs, ffi: Ffi) throws:
   let shared = share(cfg)
   let jobs: Chan[Str] = chan(4096)
   let results: Chan[Str] = chan(1024)
-  spawn walker(fs, ffi, w, paths, jobs)
+  spawn walker(fs, ffi, share(w), paths, jobs, max(1, min(nt, 4)))
   for k in 0..nt: spawn worker(fs, ffi, shared, jobs, results)
   var done = 0
   var matched = false
@@ -573,7 +632,7 @@ fn main(fs: Fs, ffi: Ffi) throws:
       continue
     matched = true
     if not first:
-      if heading and not o.files and not o.count and not o.json: write("\n")
+      if heading and not o.files and not o.count and not o.json and not o.list_files: write("\n")
       elif ctx: write("--\n")
     first = false
     write(r[1..r.len])
