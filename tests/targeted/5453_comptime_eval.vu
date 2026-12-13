@@ -1,0 +1,73 @@
+# attack: compile-time evaluation of pure calls with constant arguments: block-scoped locals of the same name in two branches, continue/break/..= and by in range loops, while true with break, truncating / and % and >> and >>> of negatives, << past the sign, wrapping *%, mutual recursion, INT64_MIN as a result, and calls it can't finish (recursion past its depth, past its step budget) left to run, all as the program computes them
+# expect: output 5200 741008 2717 17007 75025 111 -881112140876454344 true false 150 1000 368001 999718 -9223372036854775808
+fn shadow(n: Int) -> Int:
+  var t = 0
+  for i in 0..n:
+    if i % 2 == 0:
+      let k = i * 3
+      t += k
+    else:
+      let k = i - 1
+      t -= k
+  return t
+
+fn loops(n: Int) -> Int:
+  var t = 0
+  for i in 0..=n by 3:
+    if i == 9: continue
+    if i > 40: break
+    for j in 0..i:
+      t += j % 7
+  var w = 0
+  while true:
+    w += 1
+    if w * w > n: break
+  return t * 1000 + w
+
+fn neg(a: Int, b: Int) -> Int:
+  var t = 0
+  for i in 0..50: t += (a - i) / b + (a - i) % b + ((a - i) >> 2) + ((a + i) << 3) + ((a - i) >>> 60)
+  return t
+
+fn fib(n: Int) -> Int:
+  if n < 2: return n
+  return fib(n - 1) + fib(n - 2)
+
+fn collatz(n: Int) -> Int:
+  var x = n
+  var steps = 0
+  while x != 1:
+    if x % 2 == 0: x = x / 2
+    else: x = 3 * x + 1
+    steps += 1
+  return steps
+
+fn hashy(n: Int) -> Int:
+  var h = 1469598103934665603
+  for i in 0..n: h = (h ^ i) *% 1099511628211
+  return h >> 3
+
+fn odd(n: Int) -> Bool:
+  if n == 0: return false
+  return even(n - 1)
+
+fn even(n: Int) -> Bool:
+  if n == 0: return true
+  return odd(n - 1)
+
+fn deep(n: Int) -> Int:
+  if n == 0: return 0
+  return deep(n - 1) + 1
+
+fn spin(n: Int) -> Int:
+  var t = 0
+  for i in 0..n: t = (t + i * i) % 1000003
+  return t
+
+fn lowest(n: Int) -> Int:
+  var x = 0
+  for i in 0..n: x -= 1
+  return x * 4611686018427387904 * 2 + n - n
+
+fn main():
+  print("{shadow(101)} {loops(50)} {neg(-17, 5)} {neg(17, -5)} {fib(25)} {collatz(27)} {hashy(1000)} {odd(31)} {even(31)} {deep(150)} {deep(1000)} {spin(100000)} {spin(3000000)} {lowest(1)}")

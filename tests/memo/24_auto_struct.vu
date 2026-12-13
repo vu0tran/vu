@@ -1,7 +1,8 @@
-# attack: by default, a recursion keyed by a struct of Ints and a plain enum is cached; one whose struct
-# holds a Float isn't (Floats rarely repeat), nor one taking an enum with a payload
+# attack: by default, a recursion keyed by a struct of Ints and a plain enum is cached, and so is one
+# whose struct holds a Float (a recursion reaches the same Floats again); a loop over a Float-holding
+# struct that doesn't recurse isn't (Floats rarely repeat), nor a function taking an enum with a payload
 # memo: 
-# cached: ways
+# cached: ways,fl
 type P:
   r: Int
   c: Int
@@ -40,6 +41,11 @@ fn hop(h: Hop, n: Int) -> Int:
     Stay: return hop(Jump(1), n - 1) + 1
     Jump(len): return hop(Stay, n - len - 1)
 
+fn spread(f: F) -> Int:
+  var t = 0
+  for i in 0..2000: t += int(f.x * float(i)) % (f.r + 3)
+  return t
+
 fn main():
   let n = arg(1, 9)
-  print("{(ways(P(0, 0), Right, 4, n) + ways(P(0, 0), Down, 4, n)) % 1000000007} {fl(F(16, 1.0))} {hop(Stay, 30)}")
+  print("{(ways(P(0, 0), Right, 4, n) + ways(P(0, 0), Down, 4, n)) % 1000000007} {fl(F(16, 1.0))} {hop(Stay, 30)} {spread(F(4, 0.5))}")

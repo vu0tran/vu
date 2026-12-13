@@ -1,0 +1,23 @@
+# attack: a recursion forked onto threads whose second call passes an enum variant with nothing in it (walk(Down, m)): the C took the address of nothing (m, a local, keeps it forked rather than cached)
+# expect: output 49151 2048
+type Way:
+  Up
+  Down
+
+fn walk(d: Way, n: Int) -> Int:
+  if n <= 1: return 1
+  var t = 0
+  match d:
+    Up:
+      let m = n - 1
+      let k = n - 2
+      t += walk(Up, k)
+      t += walk(Down, m)
+    Down:
+      let m = n - 1
+      t += walk(Up, m)
+      t += 1
+  return t
+
+fn main():
+  print("{walk(Up, 30)} {walk(Down, 22)}")

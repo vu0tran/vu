@@ -18003,3 +18003,57 @@ memo tests: `22_auto_mutual` (a pair, a cycle of three, a pair taking a list tha
 `23_struct_keys` (Bool, Byte and Float fields, `0.0` and `-0.0` as two keys, an enum tag, eviction,
 struct and enum results, a par loop under TSan), `24_auto_struct` (a struct of Ints and a plain
 enum cached by default; a Float-holding struct and an enum with a payload not).
+
+## Caching more: compile-time evaluation, repeated calls, caching over forking, more key types (branch vu-speed4)
+
+- **Compile-time evaluation.** A pure function of Ints and Bools called with literal arguments runs
+  in the compiler, and its value goes into the C: `fib(80)`, `collatz(27)`, counting the primes to
+  20,000, a 1,000-step hash. The evaluator runs only what it can run exactly as the program would
+  (checked arithmetic that gives up instead of overflowing, truncating `/` and `%`, shifts, `if`,
+  `while`, range loops with `..=` and `by`, `break`, `continue`, calls of such functions, each call's
+  value kept as it goes). On anything else, an overflow, a zero divisor, an out-of-range shift,
+  recursion past 160 deep or 2 million steps (16 million in all), the call is left to run, and a
+  panic stays a panic at its line. A test program's build with 4 million steps run took 0.37 s in
+  all. `VU_COMPTIME=off`, `VU_COMPTIME_REPORT=1`.
+- **Calls computed once missed every `for` loop.** `once_worth` looked for a node kind `"for"`, but
+  range loops are `"range"` and list loops `"each"`, so a pure function whose only work was a `for`
+  loop never had its constant-argument calls kept. Fixed. (The prefetch heuristic, `pf_count`, has the
+  same slip; it isn't changed here, since fixing it moves prefetch decisions across many programs.)
+- **A repeated pure call in one statement is made once.** `if dist(a, b) > lo and dist(a, b) < hi`
+  and `dist(a, b) * 2 + (dist(b, a) if a > b else dist(a, b))`: each repeated call gets a slot
+  declared before the statement, filled by whichever call runs first. A loop of 2 million such
+  statements: 1.43 cpu-s to 0.92 (0.40 s to 0.37 s on its threads). Clang didn't merge these calls
+  itself. In vlint it fires 5 times.
+- **Caching over forking.** A recursion whose calls of itself pass parameters as they are, plus or
+  minus a literal, literals or variants (fib, grid paths, edit distance) is cached by default rather
+  than forked onto threads: `fib(90)` forked never finished; cached it takes no time. A range split
+  at a computed midpoint still forks. The default picks are now made before code generation
+  (`memo_first_prepare`), when fork-join decides.
+- **More key and result types.** A Str field in a struct key (by its bytes), `Int?`, `Bool?`,
+  `Byte?`, `Float?` and `Str?` arguments (`nil` and `0` two keys; a nil's leftover value never
+  compared), optional number results. Untrained, a Float argument (or a Float field) counts in a
+  recursion: `half(x * 0.5, n - 1) + half(x, n - 2)` reaches the same Floats many ways.
+- **A program's own `Dir` type** made every function taking it impure (`Dir` was read as std's
+  directory handle, which is `dir.Dir` at that point). Now only when the program defines no `Dir`.
+- **Fork-join with a variant argument** (`walk(Down, m)` in the second call): the C took the address
+  of nothing, `&()`, and didn't compile. It was on main too. The variant now goes into a temporary.
+
+`VU_CSE=off` turns off the reuse of repeated calls (`VU_COMPTIME=off`, compile-time evaluation).
+Compiling vlint retires 1.1% more instructions than before (30.03 billion against 29.69). Each new
+pass was trimmed (the repeated-call scan runs only on statements with two calls or more; the
+evaluator copies only bodies it can run; the call graph is built once, not twice), and switching
+each off doesn't account for what's left: not attributed.
+
+**Attack rounds.** Round 1 on the evaluator: two locals named `k` in sibling branches, `continue`,
+`break`, `..=` and `by`, `while true`, truncating `/` and `%` and `>>`/`>>>` of negatives, `<<`
+into the sign, `*%`, mutual recursion, an INT64_MIN result, recursion past its depth, a step budget
+run out: found that the budget was shared by the whole program, so one long call left every later
+call to run (now 2 million a call, 16 million a program). Every value was checked against Python and
+against `VU_COMPTIME=off`. Round 2 on the caches: Str fields and optionals forced into the cache
+under ASan, a user `Dir` enum, Float recursion: found the fork-join variant bug (above, on main too)
+and that a recursion forked rather than cached ran forever (caching over forking, above). Round 3:
+the repeated-call reuse with `and`, an if expression's arms, a loop on threads, ASan and the C
+audit: nothing found. New tests: memo 25 (Str fields, optionals), 26 (caching over forking);
+targeted 5453 (compile-time evaluation), 5454 (an overflow left to panic at run time), 5455
+(fork-join with a variant argument; the old compiler's C doesn't compile). The targeted suite: 1,942
+passed, 0 failed; the memo suite 26 of 26.

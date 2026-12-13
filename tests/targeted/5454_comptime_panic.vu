@@ -1,0 +1,10 @@
+# attack: a call with constant arguments that overflows isn't run at compile time: it runs, and panics, where it is
+# expect: panic integer overflow
+fn boom(n: Int) -> Int:
+  var x = 1
+  for i in 0..n: x *= 10
+  return x
+
+fn main():
+  print("{boom(18)}")
+  print("{boom(19)}")

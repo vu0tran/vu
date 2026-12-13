@@ -111,6 +111,18 @@ type Param:
   is_own: Bool
   is_const: Bool   # const sql: Str: the argument must be a string literal (see const_text)
 
+# Compile-time evaluation's state (ce_call, c3b_calls.vu): its step budget, why it stopped (bad), the
+# value a return gave, its depth, and the calls already evaluated ("name,a,b" -> value).
+type CEs:
+  steps: Int = 0
+  limit: Int = 0   # (this call's budget: CE_CALL_STEPS, less near the end of the program's CE_STEPS)
+  used: Int = 0    # (the steps every call so far took)
+  bad: Str = ""
+  ret: Int = 0
+  depth: Int = 0
+  memo: {Str: Int} = {}
+  failed: {Str: Str} = {}
+
 type FnInfo:
   params: [Param]
   ret: Str
@@ -252,6 +264,10 @@ type G:
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
   memo_rep: Bool = false    # VU_MEMO_REPORT=auto: why each function is or isn't cached by default
   memo: Str = ""            # adaptive memoization: "train" (instrument the candidates) or "use" (cache memo_picks)
+  cse_on: Bool = false
+  cse: {Str: Str} = {}   # the current statement's repeated pure calls: "f(a,b)" -> its slot (cse_scan, c4_stmt.vu)
+  memo_first: {Str: Bool} = {}
+  memo_cg: {Str: [Str]} = {}     # the call graph memo_first_prepare made, for memo_pass   # recursions the default cache will take, not forked (memo_first_prepare)
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
   memo_decls_t: [Str] = []  # ... a cache whose result is a struct or enum: after the program's types
@@ -436,6 +452,11 @@ type G:
   scan_plans: {Int: ScanPlan} = {}  # range loop node id -> its skip, for loop_copy (c4d_scan.vu)
   tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
+  # compile-time evaluation (ce_*, c3b_calls.vu): the pure functions it may run, as written; its state
+  ce_on: Bool = false
+  ce_report: Bool = false
+  ce_fns: {Str: Node} = {}
+  ce_s: CEs = CEs()
   once_fns: {Str: Bool} = {}   # pure functions whose calls with constant arguments compute once (once_prepare, c3b_calls.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   rl_fns: {Str: Bool} = {}     # recursive functions whose searches a laid-out tree speeds up (tree_layout, c4_stmt.vu)
