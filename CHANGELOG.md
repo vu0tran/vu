@@ -18834,6 +18834,21 @@ three runs. run_cors.sh skipped both its runs (no Playwright here) and run_sse.s
 (Python's h2 module isn't installed), so neither checked anything. Not checked: those two, run_auth,
 run_net, run_h2 and the http/web targeted tests (not run within this round's time), the full gate, Linux, TLS and HTTP/2
 under load, and the speed on Linux.
+## Scanning loops bounded by their own length: no self-comparison in the guard (branch vu-selfcmp)
+
+A scanning loop such as `while i < s.len: ... s[i] ...` is versioned with a guard that its index
+stays in range (c4d_scan.vu). When the loop's bound was the scanned list's own length, the guard
+wrote `s.len <= s.len`, always true, and gcc 14 warns about a value compared with itself
+(`-Wtautological-compare`), which the gate counts as a failure. Found in vuredis's RESP parser (12
+warnings with gcc 14 and the gate's flags), and likely behind some of the C warnings Linux's
+differential suite reported (not yet checked there). That half of the guard is now left out when the
+bound and the length are the same; the other half (the start isn't below the smallest index read) is
+unchanged, so the loop's checks and results are the same.
+
+Checked: vuredis's C under gcc 14 with the gate's warning flags, 12 self-comparison warnings to 0;
+the compiler rebuilds to a fixed point; new test 5620 (a negative start still panics with the same
+message; normal starts give Python's values); `run_quick.sh` over scan, while_, loop_idx, guard and
+lt_: 86 passed. Not checked: the full gate, and Linux's differential suite.
 ## Medium buffers carved by size class (branch vu-alloc)
 
 The goal was cheaper allocation by default. Profiling came first (M1 Max, instructions retired, medians
@@ -18881,14 +18896,14 @@ below its run-to-run noise.
 
 **Attack rounds.** (1) Strings grown a byte at a time across every class edge to 20,000 bytes,
 doubling joins, interpolation, reserve, take_str, slices kept across growth, lists popped, truncated,
-regrown and sliced, structs moved through own parameters, maps of Str and of [Int] (5600); (2) par
+regrown and sliced, structs moved through own parameters, maps of Str and of [Int] (5630); (2) par
 workers, tasks and channels and own closures passing medium strings and lists between threads, freed
-on a thread other than the one that made them (5601, run_mt under TSan); (3) spare buffers, `s =
+on a thread other than the one that made them (5631, run_mt under TSan); (3) spare buffers, `s =
 s[a..b]` in place, take_str then growth, views read while other buffers churn, split, join, sort, map
-keys over 256 bytes, to_json and from_json (5602); memory/medium_par: buffers made on par workers and
+keys over 256 bytes, to_json and from_json (5632); memory/medium_par: buffers made on par workers and
 freed by main stay bounded (checked on Linux, where it reads /proc). Results against Python models;
 sanitizer runs clean. Sanitizer builds don't carve, so those runs check the code around the classes,
-not the classes: (4) the C of 5600, 5601, 5602 and medium_par built with ASan+UBSan and with TSan and
+not the classes: (4) the C of 5630, 5631, 5632 and medium_par built with ASan+UBSan and with TSan and
 carving forced on (VU_EXIT_FREES removed), so freed medium buffers are poisoned and the shared list is
 seen by TSan: same output, no reports. 5601's release build 30 times: the same output each time. The
 targeted tests on strings, lists, spares, slices, maps and JSON (343) and the memory suite pass. Round
