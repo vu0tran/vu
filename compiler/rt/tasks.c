@@ -147,6 +147,22 @@ const char *__asan_default_options(void) { return "detect_stack_use_after_return
 #define VU_TASK_GUARD ((size_t)64 << 10)
 #define VU_MAX_LOOPS 256
 enum { VU_W_NONE, VU_W_FD, VU_W_CHAN, VU_W_SLEEP, VU_W_SEL, VU_W_BLK };
+/* A channel's lock. macOS's pthread mutex costs about twice os_unfair_lock uncontended and much more
+   contended; Linux's is a futex already. Held only for a few instructions, never across a switch. */
+#ifdef __APPLE__
+#include <os/lock.h>
+typedef os_unfair_lock vu_chan_lock_t;
+#define vu_chan_lock_init(l) (*(l) = OS_UNFAIR_LOCK_INIT)
+#define vu_chan_lock(l) os_unfair_lock_lock(l)
+#define vu_chan_unlock(l) os_unfair_lock_unlock(l)
+#define vu_chan_lock_destroy(l) ((void)(l))
+#else
+typedef pthread_mutex_t vu_chan_lock_t;
+#define vu_chan_lock_init(l) pthread_mutex_init(l, NULL)
+#define vu_chan_lock(l) pthread_mutex_lock(l)
+#define vu_chan_unlock(l) pthread_mutex_unlock(l)
+#define vu_chan_lock_destroy(l) pthread_mutex_destroy(l)
+#endif
 typedef struct vu_task vu_task;
 typedef struct vu_loop vu_loop;
 struct vu_task {
@@ -166,7 +182,9 @@ struct vu_task {
     int line;                     /* where it was spawned */
     int wait_kind, wait_line;
     void *wait_obj;               /* the socket, or the channel wait list, it waits on */
-    void *wait_chan;              /* the channel it waits on */
+    void *wait_chan;              /* the channel it waits on (its lock) */
+    void *xfer;                   /* waiting on a channel: where a value handed over goes (recv), or comes from (send) */
+    bool xfer_done;               /* the value was handed over while it waited: the operation is done */
     bool timed_out, writing;
     bool started;                 /* has run: then it stays on its thread (see vu_steal); read by other
                                      threads, so only through vu_has_started */
@@ -673,13 +691,13 @@ static void vu_poll(void) {
             if (!__atomic_compare_exchange_n(t->writing ? &s->writer : &s->reader, &expected, NULL, false,
                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
         } else if (t->wait_kind == VU_W_CHAN) {
-            pthread_mutex_t *cl = (pthread_mutex_t *)t->wait_chan;
-            pthread_mutex_lock(cl);
+            vu_chan_lock_t *cl = (vu_chan_lock_t *)t->wait_chan;
+            vu_chan_lock(cl);
             vu_task **q = (vu_task **)t->wait_obj;
             while (*q && *q != t) q = &(*q)->next;
             bool found = *q != NULL;
             if (found) *q = t->next;
-            pthread_mutex_unlock(cl);
+            vu_chan_unlock(cl);
             if (!found) continue;   /* a sender or receiver woke it meanwhile */
         } else if (t->wait_kind == VU_W_SEL) {
             int one = 1;
@@ -1010,7 +1028,7 @@ static void vu_blk_run(void (*fn)(void *), void *arg) {
 /* -- channels: a queue of up to cap values, shared by the tasks holding it (counted references).
    Tasks on any thread use it, under its lock. */
 typedef struct vu_chan {
-    pthread_mutex_t lock;         /* first: a waiting task's wait_chan points here */
+    vu_chan_lock_t lock;          /* first: a waiting task's wait_chan points here */
     int64_t refs, cap, len, head;
     size_t esz;
     char *buf;
@@ -1019,6 +1037,11 @@ typedef struct vu_chan {
     struct vu_watch *watch;       /* selects waiting for it to change */
     void (*drop)(void *);         /* frees a value left in the channel */
 } vu_chan;
+/* the slot i places after the head (no division: cap is any size) */
+static inline int64_t vu_chan_at(vu_chan *c, int64_t i) {
+    int64_t k = c->head + i;
+    return k >= c->cap ? k - c->cap : k;
+}
 /* A select waiting on a channel: woken when anything changes there (a value in or out, a close). With a
    socket among its arms it waits on that socket's reader slot (sock), and is woken by taking it from the
    slot, as the timer and the poller do; otherwise through sel_state. */
@@ -1041,7 +1064,7 @@ static vu_chan *vu_chan_new(int64_t cap, size_t esz, void (*drop)(void *), int l
         vu_fail(line, "chan(%lld): a channel holds 1 or more values", (long long)cap);
     vu_chan *c = (vu_chan *)calloc(1, sizeof *c);
     if (!c) vu_oom();
-    pthread_mutex_init(&c->lock, NULL);
+    vu_chan_lock_init(&c->lock);
     c->refs = 1;
     c->cap = cap;
     c->esz = esz;
@@ -1056,19 +1079,22 @@ static void vu_chan_release(vu_chan **p) {
     *p = NULL;
     if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     if (c->drop)
-        for (int64_t i = 0; i < c->len; i++) c->drop(c->buf + (size_t)((c->head + i) % c->cap) * c->esz);
-    pthread_mutex_destroy(&c->lock);
+        for (int64_t i = 0; i < c->len; i++) c->drop(c->buf + (size_t)vu_chan_at(c, i) * c->esz);
+    vu_chan_lock_destroy(&c->lock);
     free(c->buf);
     free(c);
 }
 VU_G vu_chan *vu_sig_chan;   /* os.signals(): a signal, not a task, can wake its receivers */
-/* With c locked: waits on the list at head until woken (or the deadline passes); c is locked again after. */
-static void vu_chan_wait(vu_chan *c, vu_task **head, int64_t deadline, int line) {
+/* With c locked: waits on the list at head until woken (or the deadline passes). True if a value was
+   handed over meanwhile (to or from xfer: the operation is done, and c is not locked); else c is locked again. */
+static bool vu_chan_wait(vu_chan *c, vu_task **head, void *xfer, int64_t deadline, int line) {
     vu_task *t = vu_cur_task;
     t->next = NULL;
     vu_task **q = head;
     while (*q) q = &(*q)->next;
     *q = t;
+    t->xfer = xfer;
+    t->xfer_done = false;
     t->wait_kind = VU_W_CHAN;
     t->wait_obj = (void *)head;   /* the list's head: a timeout removes t from wherever it is then */
     t->wait_chan = &c->lock;
@@ -1080,9 +1106,12 @@ static void vu_chan_wait(vu_chan *c, vu_task **head, int64_t deadline, int line)
         __atomic_store_n(&vu_last_wait_line, line, __ATOMIC_RELAXED);
         if (__atomic_sub_fetch(&vu_nactive, 1, __ATOMIC_SEQ_CST) == 0) vu_deadlock(line);
     }
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_unlock(&c->lock);
     vu_block();
-    pthread_mutex_lock(&c->lock);
+    /* (xfer_done was set under c's lock before the wake, which reached this thread through a locked queue) */
+    if (t->xfer_done) return true;
+    vu_chan_lock(&c->lock);
+    return false;
 }
 /* With c locked: wakes the first task on list q. */
 static void vu_chan_wake(vu_task **q) {
@@ -1095,84 +1124,104 @@ static void vu_chan_wake(vu_task **q) {
     }
     vu_wake(t);
 }
-static void vu_chan_send(vu_chan *c, const void *v, int line) {
-    vu_task_here("send() on a channel", line);
-    pthread_mutex_lock(&c->lock);
-    while (!c->closed && c->len == c->cap) vu_chan_wait(c, &c->sq, -1, line);
-    if (c->closed) { pthread_mutex_unlock(&c->lock); vu_fail(line, "send() on a closed channel"); }
-    memcpy(c->buf + (size_t)((c->head + c->len) % c->cap) * c->esz, v, c->esz);
-    c->len++;
+/* (the common sizes copied inline, not through a call) */
+static inline void vu_chan_copy(void *d, const void *s, size_t n) {
+    if (n == 8) memcpy(d, s, 8);
+    else if (n == 16) memcpy(d, s, 16);
+    else memcpy(d, s, n);
+}
+/* With c locked, open and not full: puts v in. A receiver waiting on an empty channel gets it directly
+   (it was first in line for it anyway), so it doesn't take the lock again to fetch it. */
+static void vu_chan_put(vu_chan *c, const void *v) {
+    vu_task *r = c->rq;
+    if (r && c->len == 0) {
+        vu_chan_copy(r->xfer, v, c->esz);
+        r->xfer_done = true;
+    } else {
+        vu_chan_copy(c->buf + (size_t)vu_chan_at(c, c->len) * c->esz, v, c->esz);
+        __atomic_store_n(&c->len, c->len + 1, __ATOMIC_RELAXED);   /* (a select peeks at it unlocked) */
+    }
     vu_chan_wake(&c->rq);
     vu_chan_notify(c);
-    pthread_mutex_unlock(&c->lock);
+}
+/* With c locked and not empty: takes the first value into out. When it was full and a sender waits, that
+   sender's value takes the freed place (it was next in line), and the sender is done. */
+static void vu_chan_take(vu_chan *c, void *out) {
+    char *slot = c->buf + (size_t)c->head * c->esz;
+    vu_chan_copy(out, slot, c->esz);
+    c->head = c->head + 1 == c->cap ? 0 : c->head + 1;
+    vu_task *s = c->sq;
+    if (s && c->len == c->cap) {
+        vu_chan_copy(slot, s->xfer, c->esz);   /* (full: the slot just freed is the last place) */
+        s->xfer_done = true;
+    } else __atomic_store_n(&c->len, c->len - 1, __ATOMIC_RELAXED);
+    vu_chan_wake(&c->sq);
+    if (c->len > 0) vu_chan_wake(&c->rq);   /* another receiver can take the next value */
+    vu_chan_notify(c);
+}
+static void vu_chan_send(vu_chan *c, const void *v, int line) {
+    vu_task_here("send() on a channel", line);
+    vu_chan_lock(&c->lock);
+    while (!c->closed && c->len == c->cap)
+        if (vu_chan_wait(c, &c->sq, (void *)v, -1, line)) return;
+    if (c->closed) { vu_chan_unlock(&c->lock); vu_fail(line, "send() on a closed channel"); }
+    vu_chan_put(c, v);
+    vu_chan_unlock(&c->lock);
 }
 /* ch.send(v, timeout: s): fails if the channel stays full that long, or is closed (v is then freed). */
 static bool vu_chan_send_t(vu_chan *c, void *v, double timeout, bool has, vu_str *err, int line) {
     vu_task_here("send() on a channel", line);
     int64_t deadline = vu_deadline(timeout, has, line);
-    pthread_mutex_lock(&c->lock);
+    vu_chan_lock(&c->lock);
     while (!c->closed && c->len == c->cap) {
         if (deadline >= 0 && vu_now_ns() >= deadline) break;
-        vu_chan_wait(c, &c->sq, deadline, line);
+        if (vu_chan_wait(c, &c->sq, v, deadline, line)) return true;
     }
     if (c->closed || c->len == c->cap) {
         bool closed = c->closed;
-        pthread_mutex_unlock(&c->lock);
+        vu_chan_unlock(&c->lock);
         if (c->drop) c->drop(v);
         *err = vu_errf(closed ? "the channel is closed" : "timed out");
         return false;
     }
-    memcpy(c->buf + (size_t)((c->head + c->len) % c->cap) * c->esz, v, c->esz);
-    c->len++;
-    vu_chan_wake(&c->rq);
-    vu_chan_notify(c);
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_put(c, v);
+    vu_chan_unlock(&c->lock);
     return true;
 }
 static bool vu_chan_recv(vu_chan *c, void *out, double timeout, bool has, vu_str *err, int line) {
     vu_task_here("recv() on a channel", line);
     int64_t deadline = vu_deadline(timeout, has, line);
-    pthread_mutex_lock(&c->lock);
+    vu_chan_lock(&c->lock);
     while (c->len == 0) {
-        if (c->closed) { pthread_mutex_unlock(&c->lock); *err = vu_errf("the channel is closed"); return false; }
-        if (deadline >= 0 && vu_now_ns() >= deadline) { pthread_mutex_unlock(&c->lock); *err = vu_errf("timed out"); return false; }
-        vu_chan_wait(c, &c->rq, deadline, line);
+        if (c->closed) { vu_chan_unlock(&c->lock); *err = vu_errf("the channel is closed"); return false; }
+        if (deadline >= 0 && vu_now_ns() >= deadline) { vu_chan_unlock(&c->lock); *err = vu_errf("timed out"); return false; }
+        if (vu_chan_wait(c, &c->rq, out, deadline, line)) return true;
     }
-    memcpy(out, c->buf + (size_t)c->head * c->esz, c->esz);
-    c->head = (c->head + 1) % c->cap;
-    c->len--;
-    vu_chan_wake(&c->sq);
-    if (c->len > 0) vu_chan_wake(&c->rq);   /* another receiver can take the next value */
-    vu_chan_notify(c);
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_take(c, out);
+    vu_chan_unlock(&c->lock);
     return true;
 }
 static void vu_chan_close(vu_chan *c, int line) {
     vu_task_here("close() on a channel", line);
-    pthread_mutex_lock(&c->lock);
-    c->closed = true;
+    vu_chan_lock(&c->lock);
+    __atomic_store_n(&c->closed, true, __ATOMIC_RELAXED);
     while (c->rq) vu_chan_wake(&c->rq);
     while (c->sq) vu_chan_wake(&c->sq);
     vu_chan_notify(c);
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_unlock(&c->lock);
 }
 /* ch.closed(): whether close() was called (a closed channel is how one task tells many to stop) */
 static bool vu_chan_closed(vu_chan *c) {
-    pthread_mutex_lock(&c->lock);
+    vu_chan_lock(&c->lock);
     bool r = c->closed;
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_unlock(&c->lock);
     return r;
 }
 /* Puts v on c without waiting, from a thread that isn't running a task; a value that doesn't fit is dropped. */
 static void vu_chan_offer(vu_chan *c, const void *v) {
-    pthread_mutex_lock(&c->lock);
-    if (!c->closed && c->len < c->cap) {
-        memcpy(c->buf + (size_t)((c->head + c->len) % c->cap) * c->esz, v, c->esz);
-        c->len++;
-        vu_chan_wake(&c->rq);
-        vu_chan_notify(c);
-    }
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_lock(&c->lock);
+    if (!c->closed && c->len < c->cap) vu_chan_put(c, v);
+    vu_chan_unlock(&c->lock);
 }
 /* -- os.signals(): SIGTERM, SIGINT and SIGHUP arrive on a channel, as "TERM", "INT" and "HUP", instead of
    ending the program, so that a server can finish what it's doing and stop. The handler only writes
@@ -2033,33 +2082,31 @@ static bool vu_sel_try(vu_sel *a) {
         return poll(&p, 1, 0) > 0;
     }
     vu_chan *c = a->ch;
+    /* a look without the lock first: most arms of a waiting select can't go ahead, and need no lock to
+       see so. A stale answer is safe: "no" is looked at again under the lock once the select has
+       registered with the channel (which then wakes it on any change), and "yes" is checked again below. */
+    int64_t len = __atomic_load_n(&c->len, __ATOMIC_RELAXED);
+    bool closed = __atomic_load_n(&c->closed, __ATOMIC_RELAXED);
+    if (a->kind == VU_SEL_CLOSED ? !closed || len : a->kind == VU_SEL_RECV ? !len : closed || len == c->cap) return false;
     bool ok = false;
-    pthread_mutex_lock(&c->lock);
+    vu_chan_lock(&c->lock);
     if (a->kind == VU_SEL_CLOSED) ok = c->closed && c->len == 0;   /* (closed, and nothing left to take) */
     else if (a->kind == VU_SEL_RECV && c->len > 0) {
-        memcpy(a->buf, c->buf + (size_t)c->head * c->esz, c->esz);
-        c->head = (c->head + 1) % c->cap;
-        c->len--;
-        vu_chan_wake(&c->sq);
-        if (c->len > 0) vu_chan_wake(&c->rq);
-        vu_chan_notify(c);
+        vu_chan_take(c, a->buf);
         ok = true;
     } else if (a->kind == VU_SEL_SEND && !c->closed && c->len < c->cap) {
-        memcpy(c->buf + (size_t)((c->head + c->len) % c->cap) * c->esz, a->buf, c->esz);
-        c->len++;
-        vu_chan_wake(&c->rq);
-        vu_chan_notify(c);
+        vu_chan_put(c, a->buf);
         ok = true;
     }
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_unlock(&c->lock);
     return ok;
 }
 static void vu_watch_drop(vu_chan *c, vu_watch *w) {
-    pthread_mutex_lock(&c->lock);
+    vu_chan_lock(&c->lock);
     vu_watch **q = &c->watch;
     while (*q && *q != w) q = &(*q)->next;
     if (*q) *q = w->next;
-    pthread_mutex_unlock(&c->lock);
+    vu_chan_unlock(&c->lock);
 }
 /* The arm that went ahead (its index), or n when the deadline came first. Arms are tried from a
    random one on, so a busy one can't keep the others waiting forever. */
@@ -2097,10 +2144,10 @@ static int vu_select(vu_sel *a, int n, double timeout, bool has, int line) {
             ws[i].sock = sock;
             ws[i].next = NULL;
             if (a[i].kind == VU_SEL_READABLE || a[i].kind == VU_SEL_OFF) continue;
-            pthread_mutex_lock(&a[i].ch->lock);
+            vu_chan_lock(&a[i].ch->lock);
             ws[i].next = a[i].ch->watch;
             a[i].ch->watch = &ws[i];
-            pthread_mutex_unlock(&a[i].ch->lock);
+            vu_chan_unlock(&a[i].ch->lock);
         }
         int got = -1;
         for (int k = 0; k < n && got < 0; k++) {
