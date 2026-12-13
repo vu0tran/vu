@@ -18265,8 +18265,11 @@ swapped) wasn't seen as a call of itself at all, and its C call was sent to the 
 a swapped call could have read entries made for the other order. Now a method call `x.f(...)` (and a
 bare `f`) is matched by the function's own name too, and counts as a call with `x` its first argument:
 the swapped one keeps `ed` out, and one passing its receiver on (`self.best(r + 1, c)`,
-`a.ed2(b, i + 1, j)`) is taken. tests/modules/69_memo_method_self, memo test 29 (`best`, `m1`). The
-memo suite 29 of 29; the targeted tests matching memo, fj, fork, recur, pure, once and comptime 110 of
+`a.ed2(b, i + 1, j)`) is taken. tests/modules/69_memo_method_self, memo test 29 (`best`, `m1`).
+Operators and interface implementations, whose calls aren't calls by name, are now left out too
+(none could qualify, having no call of themselves by name; the guard is for later). Round 4 (memo test
+30): a call of itself as an argument (`nest(xs, nest(xs, i + 1, j), j + 1)`: not taken), a cached one
+from two tasks at once and from main under TSan, against Python: nothing found. The memo suite 30 of 30; the targeted tests matching memo, fj, fork, recur, pure, once and comptime 110 of
 110.
 
 The gate on this Mac: the targeted suite 1,951 of 1,951, the memo suite, run_mt (122), differential

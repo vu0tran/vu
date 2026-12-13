@@ -35527,7 +35527,8 @@ fn memo_is_inv(g: G, name: Str, k: Int) -> Bool:
 # loop), so its calls can meet the same arguments again. (Called from elsewhere, through another
 # function, it's an outer call: a number of its own.)
 fn memo_inv_find(g: G, items: [Node], name: Str) -> [Int]:
-  if not (name in g.fns): return []
+  # (not an operator, called as a + b, or an interface's implementation: their calls aren't calls by name)
+  if not (name in g.fns) or op_mark(name) >= 0 or impl_mark(name) > 0: return []
   let f = g.fns[name]
   if f.item < 0 or f.item >= items.len or items[f.item].k != "fn" or items[f.item].kids.len < 2: return []
   var cand: [Int] = []
