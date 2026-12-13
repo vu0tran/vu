@@ -6453,6 +6453,10 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
     return s;
 }
 /* File operations fail with an error value (handled with ?, else or match), never a crash. */
+#ifdef VU_MT
+static inline bool vu_blk_wanted(void);
+static void vu_blk_run(void (*fn)(void *), void *arg);
+#endif
 /* fs.read: a regular file's bytes go straight into a buffer of the size fstat gives (one allocation,
    no copy, a read call or two); past that size (a file that grew), or with no size (a pipe, a
    device), they're appended in 64 KB pieces. (vgolint read its dependencies' files through a FILE:
@@ -6463,7 +6467,7 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
    fills the spare byte and is read on to its end as before; one that shrank reads short of the
    size and goes on to the read that returns 0. Linux keeps that last read (its pseudo-files'
    sizes say little; and a call there costs a tenth of what it does on macOS). */
-static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6507,6 +6511,16 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
     *out = s;
     return true;
 }
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; } vu_fs_read_job;
+static void vu_fs_read_run(void *p) { vu_fs_read_job *a = (vu_fs_read_job *)p; a->r = vu_fs_read_now(a->fs, a->path, a->out, a->err); }
+#endif
+static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_read_job a = {fs, path, out, err, 0}; vu_blk_run(vu_fs_read_run, &a); return a.r; }
+#endif
+    return vu_fs_read_now(fs, path, out, err);
+}
 static bool vu_fs_temp_dir(vu_cap fs, vu_str *out, vu_str *err) {
     (void)fs;
     const char *base = getenv("TMPDIR");
@@ -6528,7 +6542,7 @@ static int vu_cmp_str(const void *a, const void *b) {
     int c = n ? memcmp(x->data, y->data, (size_t)n) : 0;
     return c ? c : (x->len < y->len ? -1 : x->len > y->len);
 }
-static bool vu_fs_list(vu_cap fs, const vu_str *path, vu_str **out, int64_t *count, vu_str *err) {
+static bool vu_fs_list_now(vu_cap fs, const vu_str *path, vu_str **out, int64_t *count, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6559,8 +6573,18 @@ static bool vu_fs_list(vu_cap fs, const vu_str *path, vu_str **out, int64_t *cou
     *count = n;
     return true;
 }
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str **out; int64_t *count; vu_str *err; bool r; } vu_fs_list_job;
+static void vu_fs_list_run(void *p) { vu_fs_list_job *a = (vu_fs_list_job *)p; a->r = vu_fs_list_now(a->fs, a->path, a->out, a->count, a->err); }
+#endif
+static bool vu_fs_list(vu_cap fs, const vu_str *path, vu_str **out, int64_t *count, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_list_job a = {fs, path, out, count, err, 0}; vu_blk_run(vu_fs_list_run, &a); return a.r; }
+#endif
+    return vu_fs_list_now(fs, path, out, count, err);
+}
 /* fs.mkdir(path): makes the directory and any missing parents; one that exists already is fine. */
-static bool vu_fs_mkdir(vu_cap fs, const vu_str *path, vu_str *err) {
+static bool vu_fs_mkdir_now(vu_cap fs, const vu_str *path, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6577,7 +6601,17 @@ static bool vu_fs_mkdir(vu_cap fs, const vu_str *path, vu_str *err) {
     free(p);
     return true;
 }
-static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str *err; bool r; } vu_fs_mkdir_job;
+static void vu_fs_mkdir_run(void *p) { vu_fs_mkdir_job *a = (vu_fs_mkdir_job *)p; a->r = vu_fs_mkdir_now(a->fs, a->path, a->err); }
+#endif
+static bool vu_fs_mkdir(vu_cap fs, const vu_str *path, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_mkdir_job a = {fs, path, err, 0}; vu_blk_run(vu_fs_mkdir_run, &a); return a.r; }
+#endif
+    return vu_fs_mkdir_now(fs, path, err);
+}
+static bool vu_fs_exists_now(vu_cap fs, const vu_str *path) {
     (void)fs;
     vu_str err = {0};
     char *p = vu_cpath(path, &err);
@@ -6587,8 +6621,18 @@ static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
     free(p);
     return ok;
 }
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; bool r; } vu_fs_exists_job;
+static void vu_fs_exists_run(void *p) { vu_fs_exists_job *a = (vu_fs_exists_job *)p; a->r = vu_fs_exists_now(a->fs, a->path); }
+#endif
+static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_exists_job a = {fs, path, 0}; vu_blk_run(vu_fs_exists_run, &a); return a.r; }
+#endif
+    return vu_fs_exists_now(fs, path);
+}
 /* fs.remove(path): a file, or an empty directory. */
-static bool vu_fs_remove(vu_cap fs, const vu_str *path, vu_str *err) {
+static bool vu_fs_remove_now(vu_cap fs, const vu_str *path, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6596,7 +6640,17 @@ static bool vu_fs_remove(vu_cap fs, const vu_str *path, vu_str *err) {
     free(p);
     return true;
 }
-static bool vu_fs_rename(vu_cap fs, const vu_str *from, const vu_str *to, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str *err; bool r; } vu_fs_remove_job;
+static void vu_fs_remove_run(void *p) { vu_fs_remove_job *a = (vu_fs_remove_job *)p; a->r = vu_fs_remove_now(a->fs, a->path, a->err); }
+#endif
+static bool vu_fs_remove(vu_cap fs, const vu_str *path, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_remove_job a = {fs, path, err, 0}; vu_blk_run(vu_fs_remove_run, &a); return a.r; }
+#endif
+    return vu_fs_remove_now(fs, path, err);
+}
+static bool vu_fs_rename_now(vu_cap fs, const vu_str *from, const vu_str *to, vu_str *err) {
     (void)fs;
     char *a = vu_cpath(from, err);
     if (!a) return false;
@@ -6606,6 +6660,16 @@ static bool vu_fs_rename(vu_cap fs, const vu_str *from, const vu_str *to, vu_str
     free(a);
     free(b);
     return true;
+}
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *from; const vu_str *to; vu_str *err; bool r; } vu_fs_rename_job;
+static void vu_fs_rename_run(void *p) { vu_fs_rename_job *a = (vu_fs_rename_job *)p; a->r = vu_fs_rename_now(a->fs, a->from, a->to, a->err); }
+#endif
+static bool vu_fs_rename(vu_cap fs, const vu_str *from, const vu_str *to, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_rename_job a = {fs, from, to, err, 0}; vu_blk_run(vu_fs_rename_run, &a); return a.r; }
+#endif
+    return vu_fs_rename_now(fs, from, to, err);
 }
 /* The operating-system capability: running programs, reading environment variables, the clock. */
 static double vu_os_clock(vu_cap os) {
@@ -6634,7 +6698,7 @@ static vu_str vu_os_env(vu_cap os, const vu_str *name) {
    code, or 128 + the signal number if a signal stopped it. */
 /* os.output(args): runs a program like os.run and returns what it wrote to standard output and
    standard error (together, in order), whatever its exit code. */
-static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out, vu_str *err) {
+static bool vu_os_output_now(vu_cap os, const vu_str *items, int64_t n, vu_str *out, vu_str *err) {
     (void)os;
     if (n <= 0) { *err = vu_errf("os.output() needs at least the program to run"); return false; }
     char **argv = (char **)vu_malloc(((size_t)n + 1) * sizeof(char *));
@@ -6689,11 +6753,21 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
     return true;
 #endif
 }
+#ifdef VU_MT
+typedef struct { vu_cap os; const vu_str *items; int64_t n; vu_str *out; vu_str *err; bool r; } vu_os_output_job;
+static void vu_os_output_run(void *p) { vu_os_output_job *a = (vu_os_output_job *)p; a->r = vu_os_output_now(a->os, a->items, a->n, a->out, a->err); }
+#endif
+static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_output_job a = {os, items, n, out, err, 0}; vu_blk_run(vu_os_output_run, &a); return a.r; }
+#endif
+    return vu_os_output_now(os, items, n, out, err);
+}
 /* os.read_stdin(n): up to n bytes from standard input, as they arrive; "" at its end. What print and
    write have buffered is written out first: a program reading its input as it arrives (a server over
    stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
-static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
+static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
@@ -6707,7 +6781,17 @@ static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
     *out = s;
     return true;
 }
-static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap os; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_all_job;
+static void vu_os_read_stdin_all_run(void *p) { vu_os_read_stdin_all_job *a = (vu_os_read_stdin_all_job *)p; a->r = vu_os_read_stdin_all_now(a->os, a->out, a->err); }
+#endif
+static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_read_stdin_all_job a = {os, out, err, 0}; vu_blk_run(vu_os_read_stdin_all_run, &a); return a.r; }
+#endif
+    return vu_os_read_stdin_all_now(os, out, err);
+}
+static bool vu_os_read_stdin_now(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     (void)os;
     if (n < 1 || n > (1 << 26)) { *err = vu_errf("os.read_stdin(%lld): it reads 1 to 67,108,864 bytes", (long long)n); return false; }
     vu_oflush();
@@ -6723,10 +6807,20 @@ static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     *out = s;
     return true;
 }
+#ifdef VU_MT
+typedef struct { vu_cap os; int64_t n; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_job;
+static void vu_os_read_stdin_run(void *p) { vu_os_read_stdin_job *a = (vu_os_read_stdin_job *)p; a->r = vu_os_read_stdin_now(a->os, a->n, a->out, a->err); }
+#endif
+static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_read_stdin_job a = {os, n, out, err, 0}; vu_blk_run(vu_os_read_stdin_run, &a); return a.r; }
+#endif
+    return vu_os_read_stdin_now(os, n, out, err);
+}
 /* os.stdin_ready(wait): whether os.read_stdin(n) would return at once (bytes waiting, or the input's
    end), waiting at most `wait` seconds for it (vu lsp: a document's changes typed while a check ran
    are read before the next check) */
-static bool vu_os_stdin_ready(vu_cap os, double wait) {
+static bool vu_os_stdin_ready_now(vu_cap os, double wait) {
     (void)os;
 #ifdef VU_WASI
     (void)wait;
@@ -6740,7 +6834,17 @@ static bool vu_os_stdin_ready(vu_cap os, double wait) {
     return r > 0;
 #endif
 }
-static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap os; double wait; bool r; } vu_os_stdin_ready_job;
+static void vu_os_stdin_ready_run(void *p) { vu_os_stdin_ready_job *a = (vu_os_stdin_ready_job *)p; a->r = vu_os_stdin_ready_now(a->os, a->wait); }
+#endif
+static bool vu_os_stdin_ready(vu_cap os, double wait) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_stdin_ready_job a = {os, wait, 0}; vu_blk_run(vu_os_stdin_ready_run, &a); return a.r; }
+#endif
+    return vu_os_stdin_ready_now(os, wait);
+}
+static bool vu_os_run_now(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
     (void)os;
     if (n <= 0) { *err = vu_errf("os.run() needs at least the program to run"); return false; }
     char **argv = (char **)vu_malloc(((size_t)n + 1) * sizeof(char *));
@@ -6779,7 +6883,17 @@ static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, v
     return true;
 #endif
 }
-static bool vu_fs_write(vu_cap fs, const vu_str *path, const uint8_t *data, int64_t n, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap os; const vu_str *items; int64_t n; int64_t *out; vu_str *err; bool r; } vu_os_run_job;
+static void vu_os_run_run(void *p) { vu_os_run_job *a = (vu_os_run_job *)p; a->r = vu_os_run_now(a->os, a->items, a->n, a->out, a->err); }
+#endif
+static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_run_job a = {os, items, n, out, err, 0}; vu_blk_run(vu_os_run_run, &a); return a.r; }
+#endif
+    return vu_os_run_now(os, items, n, out, err);
+}
+static bool vu_fs_write_now(vu_cap fs, const vu_str *path, const uint8_t *data, int64_t n, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6790,4 +6904,14 @@ static bool vu_fs_write(vu_cap fs, const vu_str *path, const uint8_t *data, int6
     if (!ok) *err = vu_errf("error writing '%.1000s'", p);
     free(p);
     return ok;
+}
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; const uint8_t *data; int64_t n; vu_str *err; bool r; } vu_fs_write_job;
+static void vu_fs_write_run(void *p) { vu_fs_write_job *a = (vu_fs_write_job *)p; a->r = vu_fs_write_now(a->fs, a->path, a->data, a->n, a->err); }
+#endif
+static bool vu_fs_write(vu_cap fs, const vu_str *path, const uint8_t *data, int64_t n, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_write_job a = {fs, path, data, n, err, 0}; vu_blk_run(vu_fs_write_run, &a); return a.r; }
+#endif
+    return vu_fs_write_now(fs, path, data, n, err);
 }

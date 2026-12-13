@@ -146,7 +146,7 @@ const char *__asan_default_options(void) { return "detect_stack_use_after_return
 #define VU_TASK_STACK ((size_t)8 << 20)
 #define VU_TASK_GUARD ((size_t)64 << 10)
 #define VU_MAX_LOOPS 256
-enum { VU_W_NONE, VU_W_FD, VU_W_CHAN, VU_W_SLEEP, VU_W_SEL };
+enum { VU_W_NONE, VU_W_FD, VU_W_CHAN, VU_W_SLEEP, VU_W_SEL, VU_W_BLK };
 typedef struct vu_task vu_task;
 typedef struct vu_loop vu_loop;
 struct vu_task {
@@ -198,6 +198,7 @@ struct vu_loop {
     pthread_mutex_t qlock;        /* the ready queue, which other threads may steal from */
     vu_task *qhead, *qtail;
     int64_t nready;
+    int64_t nstarted;             /* its tasks that have started and not ended (main's own included) */
 };
 VU_G int vu_nsleeping;          /* loops asleep in epoll_wait (that could take work)*/
 VU_G vu_loop vu_loops[VU_MAX_LOOPS];
@@ -206,6 +207,8 @@ VU_G bool vu_workers_started;
 VU_G uint32_t vu_next_loop;
 VU_G int64_t vu_nactive;        /* tasks that can still run: every task not waiting forever on a channel */
 VU_G int vu_last_wait_line;
+VU_G bool vu_place_local, vu_wake_claim;
+VU_G bool vu_blk_always;        /* VU_BLK_ALWAYS set: every blocking call goes to a blocking-call thread (tests) */
 /* This thread's scheduler state: one VU_FTL (a few instructions to reach on macOS, not a call each) */
 typedef struct {
     vu_loop *my;
@@ -264,6 +267,10 @@ static void vu_tasks_init(void) {
     vu_loop_init(&vu_loops[0]);
     __atomic_store_n(&vu_nloops, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vu_nactive, 1, __ATOMIC_SEQ_CST);
+    vu_loops[0].nstarted = 1;   /* main */
+    vu_blk_always = getenv("VU_BLK_ALWAYS") != NULL;
+    vu_place_local = getenv("VU_PLACE_LOCAL") != NULL;
+    vu_wake_claim = getenv("VU_WAKE_CLAIM") != NULL;
     vu_thread_tasks(&vu_loops[0]);
 }
 /* Every task operation: tasks run on the task threads, so par loop threads can't use them. */
@@ -325,6 +332,11 @@ static void vu_wake_idle(vu_loop *busy) {
     int nl = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);
     for (int i = 0; i < nl; i++)
         if (&vu_loops[i] != busy && __atomic_load_n(&vu_loops[i].sleeping, __ATOMIC_RELAXED)) {
+            if (vu_wake_claim) {
+                /* (claimed: the next wake goes to another sleeper; this one's signal is on its way) */
+                int one = 1;
+                if (!__atomic_compare_exchange_n(&vu_loops[i].sleeping, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) continue;
+            }
             vu_efd_signal(vu_loops[i].efd);
             return;
         }
@@ -411,6 +423,11 @@ static bool vu_steal(void) {
             t->loop = me;
             t->wait_kind = VU_W_NONE;
             vu_ready(t);
+            /* more where it came from: wake another idle thread to take some (each wakes the next) */
+            if (vu_wake_claim && (__atomic_load_n(&V->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&V->rhead, __ATOMIC_RELAXED))) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                vu_wake_idle(V);
+            }
             return true;
         }
     }
@@ -527,7 +544,10 @@ static void vu_reap(void) {
 static void vu_switch_to(vu_task *t) {
     vu_task *from = vu_cur_task;
     if (t == from) return;
-    if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
+    if (!vu_has_started(t)) {
+        __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
+        if (t->mem) vu_my->nstarted++;
+    }
     /* (a thread's own context only waits for a task to run: switching out of it, a task starts running) */
     if (from == &vu_base_task) __atomic_add_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
     else if (t == &vu_base_task) __atomic_sub_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
@@ -743,6 +763,7 @@ static bool vu_wait_fd(vu_sock *s, bool write, int64_t deadline, int line) {
 /* -- spawning */
 static void vu_task_exit(void) {
     vu_dead = vu_cur_task;
+    vu_my->nstarted--;
     if (__atomic_sub_fetch(&vu_nactive, 1, __ATOMIC_SEQ_CST) == 0)
         vu_deadlock(__atomic_load_n(&vu_last_wait_line, __ATOMIC_RELAXED));
     vu_block();   /* never returns: the next task to run on this thread frees this one */
@@ -847,9 +868,12 @@ static void vu_task_spawn(void (*entry)(void *), void *arg, int line) {
     t->uc.uc_link = NULL;
     makecontext(&t->uc, vu_task_boot, 0);
 #endif
+    if (vu_place_local) t->loop = vu_my;
+    else {
     /* new tasks go to the threads in turn */
     int n = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);
     t->loop = &vu_loops[__atomic_fetch_add(&vu_next_loop, 1, __ATOMIC_RELAXED) % (uint32_t)n];
+    }
     __atomic_add_fetch(&vu_nactive, 1, __ATOMIC_SEQ_CST);
     vu_wake(t);
 }
@@ -875,6 +899,98 @@ static void vu_task_yield(void) {
     t->wait_kind = VU_W_SLEEP;
     t->wait_line = 0;
     vu_wait_until(vu_now_ns());
+    vu_block();
+}
+/* -- calls that can block the thread (a file read, a program run): run on a thread of their own while
+   the task waits as it does for the network, so that the other tasks of its thread keep running (fs.read
+   of a FIFO no one has opened yet waits for a writer; os.run waits for the program). A task alone on its
+   thread makes the call itself: nothing else of that thread can be held up then (a new task queued there
+   meanwhile hasn't started, so an idle thread takes it: vu_steal), and the hand-off costs ~10 us a call.
+   The blocking-call threads start as needed (one per call in progress, up to VU_BLK_MAX; more wait their
+   turn) and end after 10 s with nothing to do. */
+#define VU_BLK_MAX 512
+typedef struct vu_blk { void (*fn)(void *); void *arg; vu_task *t; struct vu_blk *next; } vu_blk;
+VU_G pthread_mutex_t vu_blk_lock VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G pthread_cond_t vu_blk_cond VU_GI(PTHREAD_COND_INITIALIZER);
+VU_G vu_blk *vu_blk_head, *vu_blk_tail;
+VU_G int vu_blk_idle, vu_blk_nthreads, vu_blk_queued;
+VU_X28_FN(static, void *, vu_blk_thread, (void *p), (p)) {
+    (void)p;
+    vu_ftl_fill();
+    pthread_mutex_lock(&vu_blk_lock);
+    for (;;) {
+        while (!vu_blk_head) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 10;
+            vu_blk_idle++;
+            int rc = pthread_cond_timedwait(&vu_blk_cond, &vu_blk_lock, &ts);
+            vu_blk_idle--;
+            if (rc == ETIMEDOUT && !vu_blk_head) {
+                vu_blk_nthreads--;
+                pthread_mutex_unlock(&vu_blk_lock);
+                return NULL;
+            }
+        }
+        vu_blk *j = vu_blk_head;
+        vu_blk_head = j->next;
+        if (!vu_blk_head) vu_blk_tail = NULL;
+        vu_blk_queued--;
+        pthread_mutex_unlock(&vu_blk_lock);
+        vu_task *t = j->t;
+        j->fn(j->arg);
+        vu_wake(t);   /* (j, on t's stack, is gone once t runs) */
+        pthread_mutex_lock(&vu_blk_lock);
+    }
+}
+/* Whether a blocking call from here should go to a blocking-call thread: from a task that shares its
+   thread with others that have started (not from a par loop's thread, or a Memo value being computed). */
+static inline bool vu_blk_wanted(void) {
+    vu_task *t = vu_cur_task;
+    if (!t || vu_in_par()) return false;
+#ifdef VU_MEMO
+    if (vu_memo_depth) return false;
+#endif
+    return vu_my->nstarted > 1 || vu_blk_always;
+}
+/* Runs fn(arg) on a blocking-call thread; the current task waits meanwhile. */
+static void vu_blk_run(void (*fn)(void *), void *arg) {
+    vu_task *t = vu_cur_task;
+    vu_blk j = {fn, arg, t, NULL};
+    t->wait_kind = VU_W_BLK;
+    t->wait_line = 0;
+    pthread_mutex_lock(&vu_blk_lock);
+    if (vu_blk_tail) vu_blk_tail->next = &j;
+    else vu_blk_head = &j;
+    vu_blk_tail = &j;
+    vu_blk_queued++;
+    bool start = vu_blk_queued > vu_blk_idle && vu_blk_nthreads < VU_BLK_MAX;
+    if (start) vu_blk_nthreads++;
+    pthread_cond_signal(&vu_blk_cond);
+    pthread_mutex_unlock(&vu_blk_lock);
+    if (start) {
+        pthread_t th;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&at, (size_t)1 << 20);
+        int rc = pthread_create(&th, &at, vu_blk_thread, NULL);
+        pthread_attr_destroy(&at);
+        if (rc != 0) {
+            pthread_mutex_lock(&vu_blk_lock);
+            vu_blk_nthreads--;
+            bool none = vu_blk_nthreads == 0;
+            /* no thread at all to run it: take the call back and make it here */
+            bool mine = false;
+            if (none) {
+                vu_blk **q = &vu_blk_head, *prev = NULL;
+                while (*q && *q != &j) { prev = *q; q = &(*q)->next; }
+                if (*q) { *q = j.next; if (vu_blk_tail == &j) vu_blk_tail = prev; vu_blk_queued--; mine = true; }
+            }
+            pthread_mutex_unlock(&vu_blk_lock);
+            if (mine) { t->wait_kind = VU_W_NONE; fn(arg); return; }
+        }
+    }
     vu_block();
 }
 /* -- channels: a queue of up to cap values, shared by the tasks holding it (counted references).
