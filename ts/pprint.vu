@@ -2829,9 +2829,27 @@ fn pr_type(var p: P, n: Int) -> Doc:
   if kk == ast.N_TTHIS: return tx("this")
   if kk == ast.N_TUNION: return pr_union(&p, n)
   if kk == ast.N_TINTER:
+    # printIntersectionType: objects stay inline, other types may go to the next line
+    let xs = items(p, p.t.nd[n].a)
     var ps: [Doc] = []
-    for x in items(p, p.t.nd[n].a): ps.push(pr(&p, x))
-    return grp(pdoc.djoin(tx(" & "), ps))
+    var was_ind = false
+    for u in 0..xs.len:
+      let d = pr(&p, xs[u])
+      if u == 0:
+        ps.push(d)
+        continue
+      let c = is_object_type(p, xs[u])
+      let y = is_object_type(p, xs[u - 1])
+      if y and c:
+        ps.push(tx(" & "))
+        ps.push(ind(d) if was_ind else d)
+      elif not y and not c:
+        ps.push(ind(cat([tx(" &"), ln(), d])))
+      else:
+        if u > 1: was_ind = true
+        ps.push(tx(" & "))
+        ps.push(ind(d) if u > 1 else d)
+    return grp(cat(ps))
   if kk == ast.N_TARRAY: return cat([pr(&p, p.t.nd[n].a), tx("[]")])
   if kk == ast.N_TTUPLE:
     let xs = items(p, p.t.nd[n].a)
@@ -3064,6 +3082,7 @@ fn needs_parens(p: P, n: Int) -> Bool:
     if is_test: return pp <= 3 or kn == ast.N_AS or kn == ast.N_SATISFIES
     return pp < 2 or (kn == ast.N_BINARY and p.t.nd[n].f == scan.T_COMMA)
   if kp == ast.N_AS or kp == ast.N_SATISFIES or kp == ast.N_TYPEASSERT:
+    if (kn == ast.N_AS or kn == ast.N_SATISFIES) and kp != ast.N_TYPEASSERT: return false
     return pp < 30 and kn != ast.N_CALL
   if kp == ast.N_SPREAD and (kn == ast.N_AS or kn == ast.N_SATISFIES): return true
   if kp == ast.N_SPREAD or kp == ast.N_PROPASSIGN or kp == ast.N_DECL or kp == ast.N_RETURN or kp == ast.N_ARRAY or kp == ast.N_TSPAN or kp == ast.N_EXPRSTMT or kp == ast.N_THROW:
@@ -3215,10 +3234,16 @@ fn pr_jsx(var p: P, n: Int) -> Doc:
   if par <= 0 or kp == ast.N_ARRAY or kp == ast.N_JSXATTR or kp == ast.N_JSXELEM or kp == ast.N_JSXEXPR or kp == ast.N_EXPRSTMT or kp == ast.N_NEW or kp == ast.N_CALL or kp == ast.N_COND or kp == ast.N_IMPORTCALL:
     return d
   var brk = false
-  if kp == ast.N_ARROW and un(p, p.t.nd[par].d) == n and p.stack.len >= 4:
-    let g = p.stack[p.stack.len - 3]
-    let gg = p.stack[p.stack.len - 4]
-    if k(p, g) == ast.N_CALL and k(p, gg) == ast.N_JSXEXPR: brk = true
+  if kp == ast.N_ARROW and un(p, p.t.nd[par].d) == n:
+    var si = p.stack.len - 3
+    while si >= 0 and p.stack[si] == par: si -= 1
+    if si >= 0 and k(p, p.stack[si]) == ast.N_CALL:
+      let call = p.stack[si]
+      var is_arg = false
+      for a in items(p, p.t.nd[call].c):
+        if un(p, a) == par: is_arg = true
+      while si >= 0 and p.stack[si] == call: si -= 1
+      if is_arg and si >= 0 and k(p, p.stack[si]) == ast.N_JSXEXPR: brk = true
   return grpb(cat([ifb(tx("("), none()), ind(cat([sl(), d])), sl(), ifb(tx(")"), none())]), brk)
 
 fn pr_jsx_elem(var p: P, n: Int) -> Doc:
@@ -3459,3 +3484,7 @@ fn pr_jsx_expr(var p: P, n: Int) -> Doc:
   let ed = pr(&p, e)
   if hug: return grp(cat([tx("{{"), ed, pdoc.dls_boundary(), tx("}}")]))
   return grp(cat([tx("{{"), ind(cat([sl(), ed])), sl(), pdoc.dls_boundary(), tx("}}")]))
+
+fn is_object_type(p: P, x: Int) -> Bool:
+  let kx = k(p, un(p, x))
+  return kx == ast.N_TOBJ or kx == ast.N_TMAPPED
