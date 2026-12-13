@@ -1,0 +1,31 @@
+# attack: sends with a timeout wait on a full chan(1) and are completed by the receiver taking their value (heap Str values, so a value freed twice or never shows under the sanitizers); then a send that does time out frees its value, and a closed channel fails the waiting sender
+# expect: output 2000 0 timed-out the-channel-is-closed
+fn producer(n: Int, own out: Chan[Str], own res: Chan[Int]):
+  var failed = 0
+  for i in 0..n:
+    match out.send("value number {i} with some length", timeout: 5.0):
+      ok: failed += 0
+      err(e): failed += 1
+  res.send(failed)
+
+fn main(os: Os) throws:
+  let c: Chan[Str] = chan(1)
+  let res: Chan[Int] = chan(1)
+  spawn producer(2000, c, res)
+  var got = 0
+  for i in 0..2000:
+    let s = c.recv()?
+    if s == "value number {i} with some length":
+      got += 1
+  let failed = res.recv()?
+  c.send("fills it")
+  var r1 = "sent"
+  match c.send("times out", timeout: 0.01):
+    ok: r1 = "sent"
+    err(e): r1 = e.replace(" ", "-")
+  c.close()
+  var r2 = "sent"
+  match c.send("closed", timeout: 0.01):
+    ok: r2 = "sent"
+    err(e): r2 = e.replace(" ", "-")
+  print("{got} {failed} {r1} {r2}")
