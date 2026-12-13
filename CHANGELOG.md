@@ -18392,3 +18392,73 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## std/re: a byte table, ^ that ends the search, and texts found with memmem (branch vu-idea-re)
+
+Three changes in `std/re.vu` (plain Vu; no compiler or runtime change, so no new seed):
+
+- **The DFAs' byte table.** Each DFA (forward, anchored, reversed, and the inner literal's `pre`) gets
+  `bt[state * 128 + byte]`: for an ASCII byte other than `\n`, the next state, whether the DFA
+  accepts there, and whether the next state is idle, packed in one Int. `dfa_end` and `rev_start`
+  run a tight loop over it after each general step, leaving it for a non-ASCII byte, `\n`, a dead
+  state, or (with a `stop`, which the inner literal's search uses) an idle one. The forward DFA's
+  idle states are in the table too when there's no leading text to look for with memmem and no `^`
+  that ends the search: stepping through them finds what skipping ahead byte by byte did (the
+  argument is at `byte_table`). The table is built only up to 262,144 cells (2 MB); bigger DFAs take
+  the general path as before.
+- **`^` ends the search.** A pattern whose every match starts with `^` (or `\A`) now stops as soon as
+  the forward DFA is idle past the text's start. Before, `^\d+` on text that doesn't start with a
+  digit read all of it (every byte is a possible start once the pattern starts with an assertion).
+- **Texts and `|` between texts** (`timeout`, `error|timeout|failed`, `(GET|POST)`, `(?:ti)me`;
+  no assertions, no groups but ones around the whole pattern) are found with memmem alone, no DFA:
+  the leftmost, and of those at one place the first in the pattern, as `|` prefers. finditer
+  (so findall, sub, split) remembers where each text was found last, so each text is looked for
+  once per occurrence, not once per match.
+
+Not done: caching compiled patterns (`re.compile` is explicit, and programs keep the Regex), fewer
+allocations per match (the per-match cost that is left, about 700 instructions a match for `\w+`, is
+mostly the three DFA calls and the Match), and a prefilter for `|` between texts inside a larger
+pattern (`(?:alpha|beta|gamma)\d+`).
+
+Measured with `bench/re/bench.vu` (finditer, the match count and total length) on `bench/re/gen.py`'s
+4 MB of log text, macOS arm64, a heavily loaded machine: instructions retired (`/usr/bin/time -l`),
+the median of 7 runs alternated between the old and new binaries. The process floor (a program that
+prints one line) is 12.4M. Every pattern's count and total length are the same before and after and
+agree with Python 3.13's `re` (`refp.py`).
+
+| pattern | matches | before | after | after / before |
+|---|---|---|---|---|
+| `timeout` | 46904 | 90.0M | 41.6M | 0.46 |
+| `\w+@\w+\.com` | 3620 | 30.9M | 27.6M | 0.89 |
+| `[a-z]+[0-9]+` | 3620 | 254.6M | 106.3M | 0.42 |
+| `\w+` | 673962 | 679.9M | 526.1M | 0.77 |
+| `error\|timeout\|failed` | 97360 | 239.0M | 74.1M | 0.31 |
+| `(?:alpha\|beta\|gamma)\d+` | 928 | 125.1M | 100.1M | 0.80 |
+| `[A-Z]+` | 22036 | 73.6M | 69.6M | 0.95 |
+| `[0-9]{3,}` | 38681 | 89.2M | 84.1M | 0.94 |
+| `\d+ ms$` | 0 | 43.6M | 41.5M | 0.95 |
+| `^\d+` (no match) | 0 | 339.4M | 18.3M | 0.05 |
+| `(\d+) (INFO\|ERROR)` | 22036 | 192.2M | 180.1M | 0.94 |
+
+Patterns whose time goes to skipping ahead (`[A-Z]+`, `[0-9]{3,}`: the first-byte skip, unchanged) or
+to the groups (`(\d+) (INFO|ERROR)`: the bit-state search per match) gain 5-6%. Wall times weren't
+compared (the machine was loaded by about 20 other sessions).
+
+Tests: `tests/run_re.sh` (Python 3.13: the script needs `re._parser`, so not the system's 3.9), 3102
+of 3102 agree with Python, optimized and under the sanitizers; `tests/run_re_inner.sh` 3812 of 3812.
+The random patterns there use all three paths (most take the byte table; texts with `|` such as
+`a|bc` take the memmem path), but no count of how many take the memmem path was kept. Targeted
+5470 (texts and `|` between them: overlapping texts, a shorter one first or last, ties at one place,
+a non-ASCII text, groups around it all, escapes, newlines; search, match, fullmatch, finditer, sub,
+split, against Python on bytes, and that all 13 take the path) and 5471 (the byte table and `^`:
+`^` with and without a match at 0, `$` before a final newline, `\n` both ways, `\b` `\B` `\Z`,
+non-ASCII characters among ASCII ones, groups, empty matches, a negated class; spans in bytes
+against Python), both clean under `tests/try.sh` (sanitizers, C audit). The existing re targeted
+tests (1051-1055) pass when run one by one; under `tests/run_quick.sh` on the loaded machine five
+of them hit its 60 s compile limit ("COMPILER HUNG") and were rerun outside it.
+
+The attack round: one, the tests above; it found nothing. Not checked: the full gate (not run, by
+the rules for this run), Linux, text that isn't UTF-8 beyond the existing inner-literal test (1054)
+and the random suites' non-ASCII characters, DFAs near the table's size limit, and patterns with
+many texts in `|` (each text is one memmem per occurrence; with hundreds of texts an Aho-Corasick
+search would be better).
