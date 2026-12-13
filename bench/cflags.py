@@ -18,6 +18,12 @@ def sh(cmd, **kw):
     if r.returncode != 0: print("FAILED:", cmd, flush=True); sys.exit(1)
 benches = [("binarytrees", "19"), ("nbody", "20000000"), ("spectralnorm", "4000"), ("nsieve", "12"),
            ("fannkuch", "10"), ("mandelbrot", "4000")]
+# (PROGS=nbody,spectralnorm: only those, and not the compiler (nor its profile-guided builds): a run of
+# minutes, for trying a change to one program's C)
+quick = os.environ.get("PROGS", "")
+if quick:
+    benches = [b for b in benches if b[0] in quick.split(",")]
+    os.environ["NOPGO"] = "1"
 for b, _ in benches:
     sh(f"{vuc} build {root}/examples/{b}.vu -o {work}/{b}.vu --emit-c {work}/{b}.c")
 sh(f"cp {root}/compiler/vuc_seed.c {work}/vuc.c")
@@ -52,9 +58,12 @@ if not x86:
     variants += [("gcc-mcpu", "gcc", gccb.replace("-march=native", "-mcpu=native")),
                  ("gcc-mcpu-nosp", "gcc", gccb.replace("-march=native", "-mcpu=native") + " " + nosp),
                  ("clang-mcpu", "clang", clangb.replace("-march=native", "-mcpu=native"))]
+# (EXTRA="-fno-tree-slp-vectorize": gcc-x and clang-x, the plain variants with these flags added)
+if os.environ.get("EXTRA"):
+    variants += [("gcc-x", "gcc", gccb + " " + os.environ["EXTRA"]), ("clang-x", "clang", clangb + " " + os.environ["EXTRA"])]
 only = os.environ.get("VARIANTS") or "gcc,gcc-nosp,gcc-noclash,gcc-align,gcc-nosp-align,gcc-mcpu,gcc-mcpu-nosp,clang-mcpu"
 if only != "all": variants = [v for v in variants if v[0] in only.split(",")]
-progs = [b for b, _ in benches] + ["vuc"]
+progs = [b for b, _ in benches] + ([] if quick else ["vuc"])
 print("gcc:", subprocess.run("gcc --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
 print("clang:", subprocess.run("clang --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
 print("cpu:", subprocess.run("grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model", shell=True, capture_output=True, text=True).stdout.strip(), os.cpu_count(), "cpus", flush=True)
@@ -72,7 +81,14 @@ for name, cc, fl in variants:
         t = time.time()
         sh(f"{cc} {fl}{omp} {work}/{p}.c -o {work}/{p}.{name} -lm")
         ctime[(name, p)] = time.time() - t
-    print(f"compiled {name}: vuc {ctime[(name, 'vuc')]:.1f} s, size vuc {os.path.getsize(work + '/vuc.' + name)}", flush=True)
+    if quick: print(f"compiled {name}", flush=True)
+    else: print(f"compiled {name}: vuc {ctime[(name, 'vuc')]:.1f} s, size vuc {os.path.getsize(work + '/vuc.' + name)}", flush=True)
+    # (ASM=fn_advance__len: that function's instructions in each program built with this variant)
+    for fn in [f for f in os.environ.get("ASM", "").split(",") if f]:
+        for p in progs:
+            out = subprocess.run(f"objdump -d --no-show-raw-insn --disassemble={fn} {work}/{p}.{name}", shell=True, capture_output=True, text=True).stdout
+            body = [l for l in out.splitlines() if l.startswith(" ") and ":" in l]
+            if body: print(f"== {name} {p} {fn}: {len(body)} instructions\n" + "\n".join(body), flush=True)
 # the compiler profile-guided (vu build --pgo), with each C compiler
 pgo = []
 if not os.environ.get("NOPGO"):
@@ -117,7 +133,7 @@ def run(cmd):
                 try: ins = int(f[0])
                 except ValueError: pass
     return w, ins, hashlib.md5(p.stdout).hexdigest()
-cases = [(b, [b], [a]) for b, a in benches] + [("vuc-self", ["vuc"], ["check", "compiler/vuc.vu"]), ("vuc-vlint", ["vuc"], ["check", "ts/vlint.vu"])]
+cases = [(b, [b], [a]) for b, a in benches] + ([] if quick else [("vuc-self", ["vuc"], ["check", "compiler/vuc.vu"]), ("vuc-vlint", ["vuc"], ["check", "ts/vlint.vu"])])
 if tools:
     cases += [("vlint-probes", ["vlint"], ["--threads", "1", root + "/ts/probes"]),
               ("vjq-man", ["vjq"], ["-L", root + "/jq/tests/modules", "--run-tests", root + "/jq/tests/man.test"])]
