@@ -18325,3 +18325,27 @@ issues and the same files after `--fix`. ST1013 with and without a whitelist, th
 Still not done, by use in the 79 configs: **wsl** (the deprecated v4 linter, enabled in 18; vgolint
 skips it with a warning), gocritic's ruleguard (3), and contextcheck's facts for a package in
 another module under the same root.
+
+## vgolint: wsl, the deprecated v4 linter (branch vu-golint-wsl4)
+
+`wsl` (bombsimon/wsl v4.7.0, which golangci-lint 2.14.0 still runs, deprecated in favor of
+wsl_v5) was the most used linter vgolint didn't have: enabled in 18 of the 79 real configs (wsl_v5
+in 8). Enabling it gave the skipped-linter warning. It's ported now (`golint/t2_wsl4.vu`): the
+processor's rules over fparse's go/ast tree, with ast.NewCommentMap's grouping for the comments
+it looks past, its fixes (a blank line added or removed), every setting, and the generated files
+it checks (golangci-lint forces `include-generated`). golangci-lint's warnings come too: the
+deprecation, a `[linter]` line for each v4 setting wsl_v5 drops, and the suggested wsl_v5 config
+built from the v4 settings; the `[linter]` lines go to stderr only, as golangci-lint's JSON report
+doesn't keep them. A file that imports "C" is skipped, as wsl skips cgo's output.
+
+Checked against golangci-lint 2.14.0 (fresh cache, no limits): wsl's own default_config testdata
+(140 issues) and every with_config case (12 configs: case trailing whitespace, multi-line
+assigns, assign-and-call, trailing comments, leading whitespace, error checks, short decls,
+strict append, assign-and-anything, declarations, cuddling used in a block, generated files),
+golangci-lint's wsl testdata with its cgo file: stdout, stderr, the JSON report and the exit code
+the same. A new fixcase (`tools/fixcases/wsl4`, err cuddling and case trailing whitespace on):
+the same files after `--fix` and the same output; `tools/fixtest.sh`: 14 passed.
+On aws-sdk-go v1.55.7 (3848 issues): one line differs, where two of wsl's issues share a line and
+uniq-by-line keeps one. wsl reports from a Go map, so which one golangci-lint keeps varies: on
+that package alone it gave vgolint's answer six runs out of six. The other corpus modules weren't
+run (stopped to leave the machine to two gates).

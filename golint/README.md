@@ -790,10 +790,10 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 
 - The optional linters before nestif in the alphabet that aren't listed under Coverage.
 - The long tail (nestif .. zerologlint), where it differs from golangci-lint 2.14.0:
-  - unqueryvet's `check-n1-queries`, `check-sql-injection` and `check-tx-leaks` (off by default):
+  - unqueryvet's `check-n1`, `check-sql-injection` and `check-tx-leaks` (off by default):
     turning one on gives the "settings not implemented yet" warning.
   - Where golangci-lint itself varies from run to run, vgolint picks one answer: varnamelen's,
-    tagliatelle's and wsl_v5's issues on one line (map order, so which one uniq-by-line keeps), promlinter's order across packages with
+    tagliatelle's, wsl_v5's and wsl's issues on one line (map order, so which one uniq-by-line keeps), promlinter's order across packages with
     `uniq-by-line: false`, spancheck's two spans in one function, and the order of issues at one
     position when spancheck or promlinter runs together with other linters.
   - golangci-lint's crashes aren't reproduced: varnamelen's `ignore-decls` panic (the warning and
