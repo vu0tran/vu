@@ -157,6 +157,16 @@ fn fmt_float(f: Float) -> Str:
     return "{int(f)}"
   return "{f}"
 
+# INCRBYFLOAT's text: 17 decimals, then trailing zeros (and a bare point) removed, as Redis does.
+fn human_float(f: Float) -> Str:
+  let s = "{f:.17}"
+  if not ("." in s): return s
+  var e = s.len
+  while e > 0 and s[e - 1] == '0':
+    e -= 1
+  if e > 0 and s[e - 1] == '.': e -= 1
+  return s[..e]
+
 fn parse_float(s: Str) -> Float?:
   let l = s.lower()
   if l == "inf" or l == "+inf" or l == "infinity" or l == "+infinity": return 1e308 * 10.0
@@ -177,7 +187,8 @@ fn arity(name: Str) -> Int:
     "ping": return -1
     "echo": return 2
     "get", "incr", "decr", "ttl", "pttl", "persist", "type", "llen", "hgetall", "hlen", "hkeys", "hvals", "smembers", "scard", "zcard", "strlen", "getdel": return 2
-    "set", "zadd": return -3
+    "set": return -3
+    "zadd": return -4
     "setnx", "incrby", "decrby", "expire", "pexpire", "expireat", "pexpireat", "getset", "hget", "hexists", "sismember", "zscore", "lindex", "append", "incrbyfloat", "zrank", "zrevrank": return -3
     "del", "exists", "mget", "unlink", "touch": return -2
     "mset", "msetnx": return -3
@@ -191,8 +202,8 @@ fn arity(name: Str) -> Int:
 
 fn exact_arity(name: Str) -> Int:
   match name:
-    "setnx", "incrby", "decrby", "getset", "hget", "hexists", "sismember", "zscore", "lindex", "append", "incrbyfloat", "hsetnx": return 3
-    "setex", "psetex", "lset", "hincrby", "zincrby", "zcount", "ltrim", "getrange", "setrange": return 4
+    "setnx", "incrby", "decrby", "getset", "hget", "hexists", "sismember", "zscore", "lindex", "append", "incrbyfloat": return 3
+    "setex", "psetex", "lset", "hincrby", "zincrby", "zcount", "ltrim", "getrange", "setrange", "hsetnx": return 4
     "expire", "pexpire", "expireat", "pexpireat": return -3
     "lrange": return 4
     _: return 0
@@ -375,7 +386,7 @@ fn exec(var db: Db, var out: Str, name: Str, a: [Str], now: Int):
       if v != v or v > 1.7976931348623157e308 or v < -1.7976931348623157e308:
         error(&out, "ERR increment would produce NaN or Infinity")
         return
-      let s = fmt_float(v)
+      let s = human_float(v)
       db.strs[k] = s
       bulk(&out, s)
     "mset":
