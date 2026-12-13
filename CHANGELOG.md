@@ -18503,6 +18503,14 @@ zstd (MB/s of output; Apple M1 Max shared with other work, load about 25; instru
 | zstd -3 --no-check | 1,320 MB/s | 1,011 MB/s | 0.77 | 1.06 G / 0.83 G |
 | zstd -19 | 1,483 MB/s | 1,182 MB/s | 0.80 | 0.90 G / 0.69 G |
 
+Literal-heavy data is where the gap is widest: three copies of the `vuc` binary (21 MB, zstd -3)
+decode at 733 MB/s against zstd's 975 (0.75; 0.46 G instructions against 0.27 G), and 20 MB of
+random letters (almost all Huffman-coded literals, ratio 1.8) at 588 MB/s against 1,238 (0.48; 0.60 G
+against 0.20 G): `sample` puts 56% of that in the four-stream Huffman loop, about 3.3 cycles a
+symbol. Two things tried there didn't pay and were dropped: a table giving two symbols per lookup
+(zstd's X2) took 9% more cycles (each stream's next position then waits on its lookup), and 5
+symbols per stream between loads instead of 4 took 15% more instructions for the same cycles.
+
 How the -3 file got there (instructions per decode): first version 2.93 G (0.25 s); the sequence
 loop with its bit reader in locals and 16-byte copies (`copy_within` with a constant size, which C
 makes two moves) where it used one `memmove` of the match's length, 1.83 G; the four Huffman streams
