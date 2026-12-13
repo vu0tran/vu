@@ -1,9 +1,21 @@
-# attack: recursions that look like ones cached within each outer call but aren't taken that way: one
-# calling itself as a method (s.f(...)), one with named arguments (keyed by its Str, as before), one
-# passing on a struct that holds a channel; a deep one (200,000 calls) that fits as it does uncached;
-# and one that overflows deep in an outer call after others filled its cache (the same panic and line)
+# attack: recursions next to ones cached within each outer call: one calling itself as a method
+# (s.m1(i + 1), taken: a method call is a call), one with named arguments (not taken that way: keyed by
+# its Str, as before), one passing on a struct that holds a channel (not taken); a deep one (200,000 calls) that fits as it does uncached;
+# one that overflows deep in an outer call after others filled its cache (the same panic and line); and
+# one calling itself as a method on what it passes on (self.best(r + 1, c)), which is taken
 # memo: 
-# cached: deep,grow,m2
+# cached: best,deep,grow,m1,m2
+type Grid:
+  cells: [[Int]]
+
+fn best(self: Grid, r: Int, c: Int) -> Int:
+  if r == self.cells.len - 1 and c == self.cells[0].len - 1: return self.cells[r][c]
+  if r == self.cells.len - 1: return self.cells[r][c] + self.best(r, c + 1)
+  if c == self.cells[0].len - 1: return self.cells[r][c] + self.best(r + 1, c)
+  let a = self.best(r + 1, c)
+  let b = best(self, r, c + 1)
+  return self.cells[r][c] + (a if a < b else b)
+
 type Ctx:
   name: Str
   c: Chan[Int]
@@ -40,6 +52,12 @@ fn main():
   print("m1 {m1(s, 0)} m2 {m2(s, 0)}")
   let c: Chan[Int] = chan(1)
   print("m3 {m3(Ctx("abc", c.share()), 25)}")
+  var cells: [[Int]] = []
+  for r in 0..13:
+    var row: [Int] = []
+    for q in 0..13: row.push((r * 7 + q * 3) % 10)
+    cells.push(row)
+  print("best {Grid(cells).best(0, 0)}")
   var xs: [Int] = []
   for i in 0..200000: xs.push(i % 7)
   print("deep {deep(xs, 0)}")

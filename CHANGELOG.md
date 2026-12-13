@@ -18255,11 +18255,19 @@ struct of Strs and lists, an enum with payloads, a `Str?` nil and not, a Str res
 loop under TSan, a split build): every value right, but the survey of the tools found the AST walks
 above taken (fixed: `memo_step` and the different-arguments rule), and type-text walks with a changed
 Str taken within outer calls, where keyed across calls was the better cache (fixed: not taken). Round 2
-(memo test 29): a call of itself as a method (`s.m1(i + 1)`: not taken), named arguments in another
+(memo test 29): named arguments in another
 order (not taken this way), a struct holding a channel (not taken), 200,000 calls deep (fits as
 uncached), an overflow deep in an outer call after others filled the cache (the same panic, line and
-output), a function in a module: nothing found. The memo suite 29 of 29; the targeted tests matching
-memo, fj, fork, recur, pure, once and comptime 110 of 110.
+output), a function in a module: nothing found. Round 3 (a module's function calling itself as a
+method): found a real bug. A function `dp.ed` is `dp__ed` to the compiler, and the check for a call of
+itself as a method compared the method's name, `ed`, with `dp__ed`, so `b.ed(a, 1, 2)` (the Strs
+swapped) wasn't seen as a call of itself at all, and its C call was sent to the cache like the others:
+a swapped call could have read entries made for the other order. Now a method call `x.f(...)` (and a
+bare `f`) is matched by the function's own name too, and counts as a call with `x` its first argument:
+the swapped one keeps `ed` out, and one passing its receiver on (`self.best(r + 1, c)`,
+`a.ed2(b, i + 1, j)`) is taken. tests/modules/69_memo_method_self, memo test 29 (`best`, `m1`). The
+memo suite 29 of 29; the targeted tests matching memo, fj, fork, recur, pure, once and comptime 110 of
+110.
 
 The gate on this Mac: the targeted suite 1,951 of 1,951, the memo suite, run_mt (122), differential
 (one program different in the gate, under load; 1,078 of 1,078 identical when run again alone; the

@@ -35595,35 +35595,52 @@ fn memo_plain(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
 # itself there. calls: how many calls; looped: one is in a loop; shapes: the calls' arguments, each
 # call's as text.
 fn memo_passes(g: G, e: Node, name: Str, ps: [Param], inv: [Int], pn: {Str: Bool}, inloop: Bool, var calls: Int, var looped: Bool, var changed: [Bool], var shapes: {Str: Bool}) -> Bool:
-  if e.k == "name" and e.name == name: return false
+  # (a module's function is mod__f: called as f, or as a method, x.f(...), by its own name. A call of
+  # another function of that name counts too, which only makes this stricter)
+  var base = name
+  let us = find_last(name, "__")
+  if us > 0: base = name[us + 2..name.len]
+  if e.k == "name" and (e.name == name or e.name == base): return false
   var skip0 = false
   if e.k == "call" and e.kids.len > 0:
     let c = e.kids[0]
-    if c.k == "field" and c.name == name: return false
-    if c.k == "name" and c.name == name:
-      skip0 = true
+    # (x.f(a, b): f(x, a, b), the receiver the first argument)
+    let meth = c.k == "field" and c.kids.len == 1 and (c.name == name or c.name == base)
+    if c.k == "field" and (c.name == name or c.name == base) and not meth: return false
+    if meth or (c.k == "name" and (c.name == name or c.name == base)):
+      skip0 = not meth
       calls += 1
       if inloop: looped = true
-      if e.kids.len != ps.len + 1: return false
+      var off = 0
+      if meth: off = 1
+      if e.kids.len - 1 + off != ps.len: return false
       for j in 1..e.kids.len:
         if e.kids[j].k == "arg" and (e.kids[j].kids.len != 1 or e.kids[j].name != ""): return false
       var shape = ""
+      if meth:
+        var ch0 = false
+        if not memo_pass_arg(g, c.kids[0], ps[0].name, pn, memo_in(inv, 0), &ch0, &shape): return false
+        if ch0: changed[0] = true
       for j in 1..e.kids.len:
-        var isinv = false
-        for k in inv:
-          if k == j - 1: isinv = true
+        let pi = j - 1 + off
+        let isinv = memo_in(inv, pi)
         var ch = false
         var ok = true
-        if e.kids[j].k == "arg": ok = memo_pass_arg(g, e.kids[j].kids[0], ps[j - 1].name, pn, isinv, &ch, &shape)
-        else: ok = memo_pass_arg(g, e.kids[j], ps[j - 1].name, pn, isinv, &ch, &shape)
+        if e.kids[j].k == "arg": ok = memo_pass_arg(g, e.kids[j].kids[0], ps[pi].name, pn, isinv, &ch, &shape)
+        else: ok = memo_pass_arg(g, e.kids[j], ps[pi].name, pn, isinv, &ch, &shape)
         if not ok: return false
-        if ch: changed[j - 1] = true
+        if ch: changed[pi] = true
       shapes[shape] = true
   let lp = inloop or e.k == "range" or e.k == "while" or e.k == "each"
   for i in 0..e.kids.len:
     if skip0 and i == 0: continue
     if not memo_passes(g, e.kids[i], name, ps, inv, pn, lp, &calls, &looped, &changed, &shapes): return false
   return true
+
+fn memo_in(xs: [Int], x: Int) -> Bool:
+  for v in xs:
+    if v == x: return true
+  return false
 
 # One argument of a call memo_passes looks at (pname: its parameter's name; inv: one passed on)
 fn memo_pass_arg(g: G, a: Node, pname: Str, pn: {Str: Bool}, inv: Bool, var ch: Bool, var shape: Str) -> Bool:
