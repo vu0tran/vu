@@ -1,0 +1,36 @@
+# attack: a match on a Str dispatched by length: empty value, values sharing a length across arms, braces, a tab, UTF-8, 36-byte values differing in the last byte, an arm changing the matched variable, slices
+# expect: output empty,abc,abc,abc,b1,b1,b2,b2,other:abc,other:c,brace,other:{{x}},tab,other:tab q,utf,other:hello,long,long2,other:abcdefghijklmnopqrstuvwxyz012345678Y,other:aaaa,go->stop,stopped,?,b2,abc
+fn cls(s: Str) -> Str:
+  match s:
+    "": return "empty"
+    "a", "bb", "ccc": return "abc"
+    "b", "ab": return "b1"
+    "ba", "abd": return "b2"
+    "{{x}}": return "brace"
+    "tab\tq": return "tab"
+    "héllo": return "utf"
+    "abcdefghijklmnopqrstuvwxyz0123456789": return "long"
+    "abcdefghijklmnopqrstuvwxyz012345678X": return "long2"
+    _: return "other:" + s
+
+fn change(s: Str) -> Str:
+  var x = s + ""
+  match x:
+    "go":
+      x = "stop"
+      return "go->" + x
+    "stop": return "stopped"
+    _: return "?"
+
+fn main():
+  var out: [Str] = []
+  let ins = ["", "a", "bb", "ccc", "b", "ab", "ba", "abd", "abc", "c", "{{x}}", "{{{{x}}}}", "tab\tq", "tab q", "héllo", "hello", "abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnopqrstuvwxyz012345678X", "abcdefghijklmnopqrstuvwxyz012345678Y", "aaaa"]
+  for s in ins: out.push(cls(s))
+  out.push(change("go"))
+  out.push(change("stop"))
+  out.push(change("gox"))
+  # a Str built at run time, and a slice
+  let w = "xxabdyy"
+  out.push(cls(w[2..5]))
+  out.push(cls(w[2..3]))
+  print(",".join(out))
