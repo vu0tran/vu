@@ -1,0 +1,39 @@
+# bench/compare.sh (Vu against C, C++, Rust and Go on six benchmarks, median of 5) on Linux runners,
+# x86-64 and ARM64: the README's performance table, measured again. Run by hand (Actions >
+# bench-compare > Run workflow), or by a push to a bench-compare-* branch (a new workflow can't be run
+# by hand before it's on main). Runners are shared machines: compare within one run, not across runs.
+name: bench-compare
+on:
+  push:
+    branches: ["bench-compare-*"]
+  workflow_dispatch:
+    inputs:
+      names: { description: "benchmarks (bench/compare.sh names; empty: all six)", default: "" }
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22" }
+      - name: Tools and sources
+        run: |
+          sudo apt-get install -y -q libssl-dev >/dev/null
+          git clone -q --depth 1 https://github.com/hanabi1224/Programming-Language-Benchmarks "$RUNNER_TEMP/plb"
+          cargo new -q "$RUNNER_TEMP/mbrs" && cd "$RUNNER_TEMP/mbrs" && echo 'md5 = "0.7"' >> Cargo.toml && cargo build -q --release
+      - name: Build the compiler from the seed
+        run: ./vu version
+      - name: Measure
+        env:
+          PLB: ${{ runner.temp }}/plb/bench/algorithm
+          MBRS: ${{ runner.temp }}/mbrs
+        run: |
+          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
+          gcc --version | head -1; rustc --version; go version
+          bench/compare.sh ${{ inputs.names }} 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
