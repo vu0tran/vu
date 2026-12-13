@@ -3565,8 +3565,10 @@ fn pcheck(var g: G, items: [Node]) -> Int:
     his.push(qi)
   var res: [PRes] = []
   for i in 0..np * PCHK_GAP: res.push(PRes([], [], [], [], [], [], [], [], []))
+  let files = cut_files(&g)
   for i in 0..np * PCHK_GAP:
     if i % PCHK_GAP == 0: res[i] = pchk_part(g, items, los[i / PCHK_GAP], his[i / PCHK_GAP])
+  uncut_files(&g, files)
   for k in 0..np:
     var r = PRes([], [], [], [], [], [], [], [], [])
     swap(&r, &res[k * PCHK_GAP])
@@ -3688,6 +3690,8 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.scache = {}
   if not w.c_later: w.ety = {}
   w.files = []
+  w.ftext = []
+  w.fstart = []
   w.psigs = {}
   w.fdefs = {}
   w.fn_nodes = {}
@@ -3766,10 +3770,12 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   let s0 = g.synth
   var pre: [PreFn] = []
   swap(&pre, &g.pre)
+  let files = cut_files(&g)
   for i in 0..npt * PCHK_GAP:
     if i % PCHK_GAP == 0:
       let k = i / PCHK_GAP
       res[i] = pb_part(g, pre, items, parts[k], s0 - (k + 1) * (1 << 40), g.np_nid + k * (1 << 26), 0 if nnl == 0 else (1 if k == np else 2))
+  uncut_files(&g, files)
   var rs: [PBRes] = []
   for k in 0..npt:
     var r = PBRes([], [], [], [])

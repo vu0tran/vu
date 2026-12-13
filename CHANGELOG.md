@@ -18739,3 +18739,52 @@ connections (the select change keeps their path, but they weren't run). Not done
 single-producer/single-consumer path (it needs the compiler to prove one sender and one receiver),
 batching wakeups beyond what handoff gives (a wake already happens only when someone waits), and
 registering a select with each channel in the same lock hold as its last look.
+## The parts of a check or build don't copy every source line (branch vu-idea-ctime)
+
+A profile of `vuc check ts/vlint.vu` (`sample`, 4 runs, `VU_THREADS=1`) put 14-28% of the samples
+of `build` in `copy(g)`, the copy of the checker's state each of pcheck's and pbuild's 17 parts
+starts from (Round 26A, 26B), and about half of that in copying `g.files`: every line of every
+source file as a Str of its own (vlint: 95 files, about 140,000 lines), 17 times. A part reads the
+files only to report an error (`file_of`) and for an `assert`'s source text (`file_src`).
+
+- Before the parts start, `cut_files` leaves `g.files` with their paths only and puts each file's
+  lines into `g.ftext` (the file's text, one Str) and `g.fstart` (where each line starts). A part's
+  copy is then two allocations a file instead of one a line. `file_of` splits the text again when an
+  error is reported; `file_src` takes the line from its offsets. `uncut_files` puts the files back
+  when the parts are done, before anything else reads them. pbuild's parts free the text with the
+  rest of what the merge doesn't read.
+- Nothing else changes: the C and the errors are the same.
+
+**Measured** (instructions retired, `/usr/bin/time -l`, default threads, median of 5 runs, the two
+compilers alternated; build.sh's compilers, before = origin/main at 0b1f2762; Apple M1 Max with the
+load average 9-13 from other sessions, so wall time wasn't used):
+
+| | before | after | change |
+|---|---|---|---|
+| `vuc check compiler/vuc.vu` | 1.888 G | 1.800 G | -4.7% |
+| `vuc check ts/vlint.vu` | 6.698 G | 6.341 G | -5.3% |
+| `vuc check ts/vtsc.vu` | 3.565 G | 3.423 G | -4.0% |
+| `vuc check golint/main.vu` | 5.781 G | 5.531 G | -4.3% |
+| front end of `vu build` (`CC=true --emit-c`), compiler/vuc.vu | 6.218 G | 6.156 G | -1.0% |
+| front end of `vu build`, ts/vlint.vu | 29.450 G | 28.868 G | -2.0% |
+| front end of `vu build`, golint/main.vu | 17.484 G | 17.242 G | -1.4% |
+
+The check's five runs don't overlap (vlint 6.655-6.729 G before, 6.316-6.365 G after); golint's front
+end does (17.37-17.63 before, 17.10-17.52 after). Peak resident memory of the vlint check, 3 runs:
+819-851 MB before, 806-814 MB after.
+
+**Tests.**
+1. The C of vlint, vtsc, golint and the compiler, optimized (`CC=true VU_MEMO=off`) and `--debug`:
+   the same bytes from both compilers.
+2. Every targeted test that expects a rejection (536) and every module program (61), with both
+   compilers: `vu check` and `vu check --json` in parts (`VU_PCHECK=all`) and the C or the error of a
+   build in parts (`VU_PBUILD=all`, `CC=true`). No difference in output, exit code or C.
+3. Programs of two modules with `assert`s in both files, one on a file's last line with no newline
+   after it, and errors on the last line of an imported module, in parts: the same C (the asserts'
+   source text) and the same errors, plain and `--json`.
+4. build.sh's fixed point holds. run_selfhost.sh: fixed point, the seed alone builds the same
+   compiler, 272 edge cases as expected; r22_13_chain_20000 fails as it does on this Mac without the
+   change (Apple clang 21 crashes on the 20,000-link chain; Round 26A, vu-speed1).
+
+Not checked: the full gate (not run: the machine is shared), the language server's checks
+(lsp_replay.py, run_tools.py), and random errors injected into the big programs.
