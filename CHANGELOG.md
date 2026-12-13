@@ -18393,6 +18393,36 @@ On aws-sdk-go v1.55.7 (3848 issues): one line differs, where two of wsl's issues
 uniq-by-line keeps one. wsl reports from a Go map, so which one golangci-lint keeps varies: on
 that package alone it gave vgolint's answer six runs out of six. The other corpus modules weren't
 run (stopped to leave the machine to two gates).
+## A cache hit in 35 instructions instead of 60 (branch vu-memo-hit)
+
+A hit in a cached function's cache cost about 60 instructions on arm64 (`vu_amw_f` disassembled), a
+third of them overhead:
+
+- **The miss's registers saved on every hit.** The lookup and the miss (make the cache, check the
+  window, call the body, keep its value) were one function, so clang saved and restored five pairs of
+  registers around every call, hits included (12 instructions). Now `vu_amw_f` is only the lookup, a
+  leaf that saves nothing, and a miss tail-calls `vu_amm_f` with the hash (and the outer call's number,
+  for a recursion cached within each outer call).
+- **Three 64-bit constants** (a seed, the mixing multiplier and the finalizer's), each four
+  instructions to make. The hash now starts from 0 and the finalizer uses the mixing multiplier, so
+  one constant is made once.
+- **Two counters on every lookup.** A hit now counts hits and a miss counts misses; the window
+  (`vu_am_window`) adds them, and is checked on a miss (a cache that only hits has no reason to stop).
+
+Measured (M1 Max, median of 5 alternated runs, instructions from `/usr/bin/time -l`, the same output):
+
+| | before | after |
+|---|---|---|
+| 10M calls of `part(40 + x, 30)`, every one a hit, one thread | 1.005 G | 0.723 G (-28%) |
+| the same from a task (thread-local caches) | 0.387 G (3M calls) | 0.309 G (-20%) |
+| bench/memo 3: `part(300, 300)`, a cache too small for its states | 1.308 G | 1.127 G (-14%) |
+| bench/memo 1: edit distance, 4,000 pairs (cached within each outer call) | 0.106 G | 0.099 G |
+
+A function with no parameters (its miss takes only the hash) was checked by hand: cached by default
+and forced, the same value. The memo suite 30 of 30 (each test plain, cached, under ASan/UBSan and the
+C check; TSan for the threaded ones), the targeted tests matching memo, fj, fork, recur, pure, once
+and comptime 110 of 110. `memo_ccheck.py` now expects three parts for each cached function.
+
 ## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
 
 On this M1 Max, vknip on the generated monorepo (`knip/test/genmono.py DIR 100 300 0`: 32,944 files,
