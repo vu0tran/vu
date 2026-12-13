@@ -12401,6 +12401,12 @@ tests/ffi (09, 37-46) give what their headers expect; run_ffi's check of which f
 check passes; run_quick autopar/parpipe/memo passed. The memo cache's base names come from the same
 function and were wrong the same way for noinline functions.
 
+**Also: test 5601 fixed (the test, not the runtime).** It failed once on ARM64 Linux (#87's CI) with
+`400210941 49804059` for `30000 449985000`: the two add up to the same total. Each consumer sent its
+total and then its count on one shared channel, so two consumers ending at once could interleave and
+main paired one's total with another's. The count now has a channel of its own. Ran 3 times at 4
+threads and in run_quick: exact.
+
 ## Round 14C: the IndVarSimplify bug (branch vu-r14c)
 
 Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
