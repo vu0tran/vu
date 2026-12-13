@@ -1,0 +1,69 @@
+# What each suite of the gate costs, in seconds of a 4-vCPU GitHub runner given the whole machine, for
+# tests/gate_plan.py to balance CI's gate parts. Estimated (not measured on such a runner yet) from:
+#   - CI's ci.yml jobs on ubuntu-24.04 (run 49130443140): the targeted tests ~2600 s in 3 jobs, the split
+#     builds ~2000 s (shard 1 carries ~800 s of checks on the compiler and vgolint that don't shard);
+#   - gates on the 10-core M1 Max (Dec 11-13: gate.log, gate10.log, gate_gc2.log), scaled by the targeted
+#     tests' ratio: run side by side, 0.4 runner-s per local second per shard; run alone, 1.5.
+# Replace a line with the measured time once CI's gate has run (each part prints its suites' times).
+# suite	seconds	shards (1: can't shard; N: SHARD=I/N, at most N)	fixed (seconds only shard 1 has)
+run_differential.sh	4500	64	0
+run_targeted.sh	2600	64	0
+run_split.sh	2000	16	800
+run_loops.sh	530	32	0
+run_tile.sh	230	16	0
+run_mt.sh	900	1	0
+run_cli.sh	150	1	0
+run_selfhost.sh	130	1	0
+run_fmt.sh	70	1	0
+run_modules.sh	55	1	0
+run_memo.sh	160	1	0
+run_debug.sh	40	1	0
+run_ffi.sh	40	1	0
+run_tests.sh	25	1	0
+run_lib.sh	25	1	0
+run_speedup.sh	150	1	0
+run_ai.sh	50	1	0
+run_json.sh	15	1	0
+run_zlib.sh	15	1	0
+run_tools.sh	15	1	0
+run_mcp_fetch.sh	300	1	0
+run_mcp.sh	60	1	0
+run_mcp_time.sh	60	1	0
+run_mcp_sqlite.sh	60	1	0
+run_mcp_git.sh	60	1	0
+run_mcp_vu.sh	10	1	0
+run_time_zones.sh	10	1	0
+run_pkg.sh	10	1	0
+run_profile.sh	10	1	0
+run_arm64.sh	200	1	0
+run_macos.sh	120	1	0
+run_wasm.sh	200	1	0
+run_re.sh	5	1	0
+run_re_inner.sh	5	1	0
+run_crypto.sh	5	1	0
+run_text.sh	5	1	0
+run_path.sh	5	1	0
+run_norm.sh	5	1	0
+run_cli_std.sh	5	1	0
+run_sqlite.sh	5	1	0
+run_stripe.sh	30	1	0
+run_s3.sh	30	1	0
+run_mail.sh	20	1	0
+run_pure.sh	5	1	0
+run_net.sh	30	1	0
+run_tls.sh	20	1	0
+run_http.sh	30	1	0
+run_web.sh	20	1	0
+run_h2.sh	20	1	0
+run_ws.sh	20	1	0
+run_pg.sh	60	1	0
+run_pg_hostile.sh	15	1	0
+run_pg_tls.sh	10	1	0
+run_auth.sh	30	1	0
+run_saas.sh	60	1	0
+run_jobs.sh	30	1	0
+run_sse.sh	20	1	0
+run_cors.sh	5	1	0
+run_http_client.sh	10	1	0
+run_web_sockets.sh	10	1	0
+run_memory.sh	20	1	0
