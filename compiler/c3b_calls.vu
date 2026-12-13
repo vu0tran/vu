@@ -3584,18 +3584,25 @@ fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:
     if mentions_except(k, skip, name): return true
   return false
 
-# ---- compile-time evaluation: a call of a pure function with constant Int and Bool arguments, run by
-# the compiler, its value written into the C in place of the call (fib(40) costs nothing at run time,
-# and the C compiler folds what uses it). It runs only what it can run exactly as the program would:
-# functions taking and returning Int or Bool, pure (pw_false, aborting allowed), whose bodies use only
-# Int and Bool locals, literals, operators, if, while, range loops and calls of such functions. Anything
-# else (a Float, a Str, a list, a method, a field, a call of another function), an overflow, a division
-# by zero, a shift out of range, recursion over CE_DEPTH deep or more than CE_CALL_STEPS steps (CE_STEPS
-# over the whole program: about 0.1 s of compiling per million), and the call is left as it was (computed once at run time, once_call): a panic stays where it
-# is. VU_COMPTIME=off turns it off; VU_COMPTIME_REPORT=1 says, for each call, what it gave or why not.
+# ---- compile-time evaluation: a call of a pure function with constant Int, Bool and Float arguments,
+# run by the compiler, its value written into the C in place of the call (fib(40) costs nothing at run
+# time, and the C compiler folds what uses it). It runs only what it can run exactly as the program
+# would: functions taking and returning Int, Bool or Float, pure (pw_false, aborting allowed), whose
+# bodies use only such locals, literals, consts of an Int literal, operators, if, while, range loops,
+# float(i) and calls of such functions. Float math is strict IEEE in the program and in the compiler
+# (itself a Vu program) alike, and a Float result is written as the shortest text that reads back as
+# it (an infinity or a NaN isn't written: the call runs). Anything else (a Str, a list, a method, a
+# field, another function), an overflow, a division by zero, a shift out of range, recursion over
+# CE_DEPTH deep or more than CE_CALL_STEPS steps (CE_STEPS over the whole program: about 0.1 s of
+# compiling per million), and the call is left as it was (computed once at run time, once_call): a
+# panic stays where it is. VU_COMPTIME=off turns it off; VU_COMPTIME_REPORT=1 says, for each call,
+# what it gave or why not.
 const CE_STEPS = 16000000
 const CE_CALL_STEPS = 2000000
 const CE_DEPTH = 160
+
+fn ce_ty(t: Str) -> Bool:
+  return t == "Int" or t == "Bool" or t == "Float"
 
 fn ce_prepare(var g: G, items: [Node]):
   var found: [Str] = []
@@ -3605,34 +3612,56 @@ fn ce_prepare(var g: G, items: [Node]):
     if it.op == "extern" or it.k != "fn" or it.kids.len < 2: continue
     let w = g.pw_false.get(name, "?")
     if w != "" and not w.startswith("aborts"): continue
-    if f.ret != "Int" and f.ret != "Bool": continue
+    if not ce_ty(f.ret): continue
     var ok = true
     for pa in f.params:
-      if (pa.ty != "Int" and pa.ty != "Bool") or pa.is_var or pa.is_own: ok = false
+      if not ce_ty(pa.ty) or pa.is_var or pa.is_own: ok = false
     if ok and it.kids[0].kids.len == f.params.len and ce_kinds(it.kids[1]): found.push(name + "")
   for name in found: g.ce_fns[name] = copy_node(items[g.fns[name].item])
 
-# Whether every node in e is of a kind the evaluator runs (a body with a field, an index, a Str or a
-# Float in it isn't kept: most of a program's functions, whose copies would cost for nothing).
+# Whether every node in e is of a kind the evaluator runs (a body with a field, an index or a Str in
+# it isn't kept: most of a program's functions, whose copies would cost for nothing).
 fn ce_kinds(e: Node) -> Bool:
   let k = e.k
-  if not (k == "block" or k == "let" or k == "assign" or k == "exprstmt" or k == "if" or k == "while" or k == "range" or k == "break" or k == "continue" or k == "return" or k == "int" or k == "bool" or k == "name" or k == "un" or k == "bin" or k == "ifx" or k == "call" or k == "arg"): return false
+  if not (k == "block" or k == "let" or k == "assign" or k == "exprstmt" or k == "if" or k == "while" or k == "range" or k == "break" or k == "continue" or k == "return" or k == "int" or k == "float" or k == "bool" or k == "name" or k == "un" or k == "bin" or k == "ifx" or k == "call" or k == "arg"): return false
   for x in e.kids:
     if not ce_kinds(x): return false
   return true
 
+fn ce_int(i: Int) -> CV:
+  return CV(i: i)
+
+fn ce_flt(f: Float) -> CV:
+  return CV(f: f, fl: true)
+
+# A Float literal's value, as the C compiler reads the same text ("" when it can't be read)
+fn ce_lit_float(x: Node) -> Str:
+  if x.k != "float": return ""
+  return x.v + ""
+
 # The call e of name with constant arguments: its value as C, or "" (left to run).
 fn ce_at_call(var g: G, e: Node, name: Str) -> Str:
-  var args: [Int] = []
+  var args: [CV] = []
+  let ps = copy_params(g.fns[name].params)
   for j in 0..nargs_of(e):
     let a = e.kids[j + 1]
     if a.k != "arg" or a.name != "" or a.kids.len != 1: return ""
-    let x = a.kids[0]
-    if x.k == "int" and not x.big: args.push(x.ival)
-    elif x.k == "bool":
-      if x.flag: args.push(1)
-      else: args.push(0)
-    elif x.k == "un" and x.op == "-" and x.kids.len == 1 and x.kids[0].k == "int" and not x.kids[0].big: args.push(0 - x.kids[0].ival)
+    var x = copy_node(a.kids[0])
+    var neg = false
+    if x.k == "un" and x.op == "-" and x.kids.len == 1 and (x.kids[0].k == "int" or x.kids[0].k == "float"):
+      neg = true
+      x = copy_node(x.kids[0])
+    if x.k == "int" and not x.big and ps[j].ty == "Int":
+      if neg: args.push(ce_int(0 - x.ival))
+      else: args.push(ce_int(x.ival))
+    elif x.k == "float" and ps[j].ty == "Float":
+      let f = float(x.v) else -1.0
+      if f < 0.0 or x.v == "": return ""
+      if neg: args.push(ce_flt(-f))
+      else: args.push(ce_flt(f))
+    elif x.k == "bool" and not neg:
+      args.push(ce_int(1 if x.flag else 0))
+    elif x.k == "name" and not neg and lookup(g, x.name) < 0 and x.name in g.const_ival and ps[j].ty == "Int": args.push(ce_int(g.const_ival[x.name]))
     else: return ""
   var s = CEs()
   swap(&s, &g.ce_s)
@@ -3642,39 +3671,50 @@ fn ce_at_call(var g: G, e: Node, name: Str) -> Str:
   s.limit = min(CE_CALL_STEPS, CE_STEPS - s.used)
   let v = ce_call(g, &s, name, args)
   s.used += s.steps
-  let bad = s.bad + ""
+  var bad = s.bad + ""
   swap(&s, &g.ce_s)
-  var shown = name + "("
+  var shown = disp(name) + "("
   for j in 0..args.len:
     if j > 0: shown += ", "
-    shown += "{args[j]}"
+    shown += ce_show(args[j])
   shown += ")"
+  var lit = ""
+  if bad == "":
+    let rt = g.fns[name].ret
+    if rt == "Bool": lit = "true" if v.i != 0 else "false"
+    elif rt == "Float":
+      let t = "{v.f}"
+      if t.find("n", 0) >= 0 or t.find("N", 0) >= 0: bad = "a result of " + t
+      elif t.find(".", 0) < 0 and t.find("e", 0) < 0: lit = "(" + t + ".0)"
+      else: lit = "(" + t + ")"
+    elif v.i == -9223372036854775807 - 1: lit = "((int64_t)(-9223372036854775807LL - 1))"
+    else: lit = "((int64_t){v.i}LL)"
   if bad != "":
     if g.ce_report: eprint("vu: comptime: line {e.line}: " + shown + ": not run: " + bad)
     return ""
-  if g.ce_report: eprint("vu: comptime: line {e.line}: " + shown + " = {v}")
-  if g.fns[name].ret == "Bool":
-    if v != 0: return "true"
-    return "false"
-  if v == -9223372036854775807 - 1: return "((int64_t)(-9223372036854775807LL - 1))"
-  return "((int64_t){v}LL)"
+  if g.ce_report: eprint("vu: comptime: line {e.line}: " + shown + " = " + ce_show(v))
+  return lit
 
-fn ce_call(g: G, var s: CEs, name: Str, args: [Int]) -> Int:
-  if s.bad != "": return 0
+fn ce_show(v: CV) -> Str:
+  if v.fl: return "{v.f}"
+  return "{v.i}"
+
+fn ce_call(g: G, var s: CEs, name: Str, args: [CV]) -> CV:
+  if s.bad != "": return CV()
   if not (name in g.ce_fns):
     s.bad = "calls " + disp(name) + "(), which it can't run"
-    return 0
+    return CV()
   var key = name
-  for a in args: key += ",{a}"
+  for a in args: key += "," + ce_show(a)
   if key in s.memo: return s.memo[key]
   if key in s.failed:
     s.bad = s.failed[key] + ""
-    return 0
+    return CV()
   if s.depth >= CE_DEPTH:
     s.bad = "recursion over {CE_DEPTH} deep"
-    return 0
+    return CV()
   let f = g.ce_fns[name]
-  var env: {Str: Int} = {}
+  var env: {Str: CV} = {}
   let ps = f.kids[0].kids
   for i in 0..ps.len: env[ps[i].name] = args[i]
   s.depth += 1
@@ -3683,15 +3723,15 @@ fn ce_call(g: G, var s: CEs, name: Str, args: [Int]) -> Int:
   if s.bad != "":
     # (a budget run out isn't kept: a later call, with what's cached by then, may finish)
     if not s.bad.startswith("over "): s.failed[key] = s.bad + ""
-    return 0
+    return CV()
   if r != 3:
     s.bad = "ends without a return"
-    return 0
+    return CV()
   s.memo[key] = s.ret
   return s.ret
 
 # 0: on to the next statement, 1: break, 2: continue, 3: return (s.ret), 4: stopped (s.bad)
-fn ce_block(g: G, var s: CEs, b: Node, var env: {Str: Int}) -> Int:
+fn ce_block(g: G, var s: CEs, b: Node, var env: {Str: CV}) -> Int:
   var decl: [Str] = []
   var r = 0
   for st in b.kids:
@@ -3704,15 +3744,20 @@ fn ce_stop(var s: CEs, why: Str) -> Int:
   if s.bad == "": s.bad = why
   return 4
 
-fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: Int}, var decl: [Str]) -> Int:
+fn ce_stop_v(var s: CEs, why: Str) -> CV:
+  if s.bad == "": s.bad = why
+  return CV()
+
+fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: CV}, var decl: [Str]) -> Int:
   s.steps += 1
   if s.steps > s.limit: return ce_stop(&s, "over {s.limit} steps")
   let k = st.k
   if k == "let":
-    if st.ty != "" and st.ty != "Int" and st.ty != "Bool": return ce_stop(&s, "a " + st.ty + " local")
+    if st.ty != "" and not ce_ty(st.ty): return ce_stop(&s, "a " + st.ty + " local")
     if st.name in env: return ce_stop(&s, "a local shadowing another (" + st.name + ")")
     let v = ce_expr(g, &s, st.kids[0], env)
     if s.bad != "": return 4
+    if st.ty == "Float" and not v.fl: return ce_stop(&s, "an Int literal as a Float")
     env[st.name] = v
     decl.push(st.name + "")
     return 0
@@ -3725,7 +3770,8 @@ fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: Int}, var decl: [Str]) -> 
     var nv = v
     if op != "=":
       if not op.endswith("="): return ce_stop(&s, "assignment " + op)
-      nv = ce_bin(&s, op[0..op.len - 1], env[t.name], v)
+      let old = env[t.name]
+      nv = ce_bin(&s, op[0..op.len - 1], CV(old.f, old.i, old.fl), v)
       if s.bad != "": return 4
     env[t.name] = nv
     return 0
@@ -3737,7 +3783,7 @@ fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: Int}, var decl: [Str]) -> 
     if st.name != "" or st.flag2 or st.kids.len < 2: return ce_stop(&s, "an if binding")
     let c = ce_expr(g, &s, st.kids[0], env)
     if s.bad != "": return 4
-    if c != 0: return ce_block(g, &s, st.kids[1], &env)
+    if c.i != 0: return ce_block(g, &s, st.kids[1], &env)
     if st.kids.len > 2: return ce_block(g, &s, st.kids[2], &env)
     return 0
   if k == "while":
@@ -3746,7 +3792,7 @@ fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: Int}, var decl: [Str]) -> 
       if s.steps > s.limit: return ce_stop(&s, "over {s.limit} steps")
       let c = ce_expr(g, &s, st.kids[0], env)
       if s.bad != "": return 4
-      if c == 0: return 0
+      if c.i == 0: return 0
       let r = ce_block(g, &s, st.kids[1], &env)
       if r == 1: return 0
       if r == 3 or r == 4: return r
@@ -3755,18 +3801,20 @@ fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: Int}, var decl: [Str]) -> 
     let a = ce_expr(g, &s, st.kids[0], env)
     let b = ce_expr(g, &s, st.kids[1], env)
     var step = 1
-    if st.flag2: step = ce_expr(g, &s, st.kids[2], env)
+    if st.flag2: step = ce_expr(g, &s, st.kids[2], env).i
     if s.bad != "": return 4
+    if a.fl or b.fl: return ce_stop(&s, "a loop over Floats")
     if step <= 0: return ce_stop(&s, "a loop step of {step}")
     let body = st.kids[st.kids.len - 1]
-    var i = a
+    var i = a.i
+    let hi = b.i
     var out = 0
-    while (st.flag and i <= b) or (not st.flag and i < b):
+    while (st.flag and i <= hi) or (not st.flag and i < hi):
       s.steps += 1
       if s.steps > s.limit:
         out = ce_stop(&s, "over {s.limit} steps")
         break
-      env[st.name] = i
+      env[st.name] = ce_int(i)
       let r = ce_block(g, &s, body, &env)
       if r == 1: break
       if r == 3 or r == 4:
@@ -3789,128 +3837,123 @@ fn ce_stmt(g: G, var s: CEs, st: Node, var env: {Str: Int}, var decl: [Str]) -> 
   if k == "block": return ce_block(g, &s, st, &env)
   return ce_stop(&s, "a statement it can't run (" + k + ")")
 
-fn ce_expr(g: G, var s: CEs, e: Node, env: {Str: Int}) -> Int:
-  if s.bad != "": return 0
+fn ce_expr(g: G, var s: CEs, e: Node, env: {Str: CV}) -> CV:
+  if s.bad != "": return CV()
   let k = e.k
   if k == "int":
-    if e.big:
-      let _ = ce_stop(&s, "a big literal")
-      return 0
-    return e.ival
-  if k == "bool":
-    if e.flag: return 1
-    return 0
+    if e.big: return ce_stop_v(&s, "a big literal")
+    return ce_int(e.ival)
+  if k == "float":
+    let f = float(e.v) else -1.0
+    if f < 0.0 or e.v == "": return ce_stop_v(&s, "a Float literal it can't read (" + e.v + ")")
+    return ce_flt(f)
+  if k == "bool": return ce_int(1 if e.flag else 0)
   if k == "name":
-    if e.name in env: return env[e.name]
-    let _ = ce_stop(&s, "reads " + e.name)
-    return 0
+    if e.name in env:
+      let v = env[e.name]
+      return CV(v.f, v.i, v.fl)
+    # (a const of an Int literal: const N = 30)
+    if e.name in g.const_ival: return ce_int(g.const_ival[e.name])
+    return ce_stop_v(&s, "reads " + e.name)
   if k == "un" and e.kids.len == 1:
     let v = ce_expr(g, &s, e.kids[0], env)
     if e.op == "-":
-      if v == -9223372036854775807 - 1:
-        let _ = ce_stop(&s, "an overflow")
-        return 0
-      return 0 - v
-    if e.op == "not": return 1 - v
-    let _ = ce_stop(&s, "operator " + e.op)
-    return 0
+      if v.fl: return ce_flt(-v.f)
+      if v.i == -9223372036854775807 - 1: return ce_stop_v(&s, "an overflow")
+      return ce_int(0 - v.i)
+    if e.op == "not": return ce_int(1 - v.i)
+    return ce_stop_v(&s, "operator " + e.op)
   if k == "bin" and e.kids.len == 2:
     if e.op == "and":
-      if ce_expr(g, &s, e.kids[0], env) == 0: return 0
+      if ce_expr(g, &s, e.kids[0], env).i == 0: return ce_int(0)
       return ce_expr(g, &s, e.kids[1], env)
     if e.op == "or":
-      if ce_expr(g, &s, e.kids[0], env) != 0: return 1
+      if ce_expr(g, &s, e.kids[0], env).i != 0: return ce_int(1)
       return ce_expr(g, &s, e.kids[1], env)
     let a = ce_expr(g, &s, e.kids[0], env)
     let b = ce_expr(g, &s, e.kids[1], env)
-    if s.bad != "": return 0
+    if s.bad != "": return CV()
     return ce_bin(&s, e.op, a, b)
   if k == "ifx" and e.kids.len == 3:
-    if ce_expr(g, &s, e.kids[0], env) != 0: return ce_expr(g, &s, e.kids[1], env)
+    if ce_expr(g, &s, e.kids[0], env).i != 0: return ce_expr(g, &s, e.kids[1], env)
     return ce_expr(g, &s, e.kids[2], env)
   if k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and e.kids[0].name2 == "":
     let n = e.kids[0].name
-    var args: [Int] = []
+    var args: [CV] = []
     for j in 1..e.kids.len:
       let a = e.kids[j]
-      if a.k != "arg" or a.name != "" or a.kids.len != 1:
-        let _ = ce_stop(&s, "a named argument")
-        return 0
+      if a.k != "arg" or a.name != "" or a.kids.len != 1: return ce_stop_v(&s, "a named argument")
       args.push(ce_expr(g, &s, a.kids[0], env))
-    if s.bad != "": return 0
-    if n in env:
-      let _ = ce_stop(&s, "calls a local")
-      return 0
-    if not (n in g.fns) and (n == "min" or n == "max") and args.len == 2:
-      if (n == "min") == (args[0] <= args[1]): return args[0]
-      return args[1]
+    if s.bad != "": return CV()
+    if n in env: return ce_stop_v(&s, "calls a local")
+    if not (n in g.fns):
+      if (n == "min" or n == "max") and args.len == 2 and not args[0].fl and not args[1].fl:
+        if (n == "min") == (args[0].i <= args[1].i): return args[0]
+        return args[1]
+      # (float(i): exact below 2^53, rounded to nearest even above, as the C conversion)
+      if n == "float" and args.len == 1 and not args[0].fl: return ce_flt(float(args[0].i))
     return ce_call(g, &s, n, args)
-  let _ = ce_stop(&s, "an expression it can't run (" + k + ")")
-  return 0
+  return ce_stop_v(&s, "an expression it can't run (" + k + ")")
 
-fn ce_bin(var s: CEs, op: Str, a: Int, b: Int) -> Int:
+fn ce_bin(var s: CEs, op: Str, x: CV, y: CV) -> CV:
+  if x.fl != y.fl: return ce_stop_v(&s, "operator " + op + " on an Int and a Float")
+  if x.fl:
+    let a = x.f
+    let b = y.f
+    if op == "+": return ce_flt(a + b)
+    if op == "-": return ce_flt(a - b)
+    if op == "*": return ce_flt(a * b)
+    if op == "/": return ce_flt(a / b)
+    if op == "==": return ce_int(1 if a == b else 0)
+    if op == "!=": return ce_int(1 if a != b else 0)
+    if op == "<": return ce_int(1 if a < b else 0)
+    if op == "<=": return ce_int(1 if a <= b else 0)
+    if op == ">": return ce_int(1 if a > b else 0)
+    if op == ">=": return ce_int(1 if a >= b else 0)
+    return ce_stop_v(&s, "Float operator " + op)
+  let a = x.i
+  let b = y.i
   let mn = -9223372036854775807 - 1
   if op == "+":
     let r = a +% b
-    if (a >= 0) == (b >= 0) and (r >= 0) != (a >= 0): return ce_ovf(&s)
-    return r
+    if (a >= 0) == (b >= 0) and (r >= 0) != (a >= 0): return ce_stop_v(&s, "an overflow")
+    return ce_int(r)
   if op == "-":
     let r = a -% b
-    if (a >= 0) != (b >= 0) and (r >= 0) != (a >= 0): return ce_ovf(&s)
-    return r
+    if (a >= 0) != (b >= 0) and (r >= 0) != (a >= 0): return ce_stop_v(&s, "an overflow")
+    return ce_int(r)
   if op == "*":
-    if a == 0 or b == 0: return 0
+    if a == 0 or b == 0: return ce_int(0)
     if a == -1:
-      if b == mn: return ce_ovf(&s)
-      return 0 - b
+      if b == mn: return ce_stop_v(&s, "an overflow")
+      return ce_int(0 - b)
     if b == -1:
-      if a == mn: return ce_ovf(&s)
-      return 0 - a
+      if a == mn: return ce_stop_v(&s, "an overflow")
+      return ce_int(0 - a)
     let r = a *% b
-    if r / a != b or r / b != a: return ce_ovf(&s)
-    return r
+    if r / a != b or r / b != a: return ce_stop_v(&s, "an overflow")
+    return ce_int(r)
   if op == "/" or op == "%":
-    if b == 0:
-      let _ = ce_stop(&s, "a division by zero")
-      return 0
-    if b == -1 and a == mn: return ce_ovf(&s)
-    if op == "/": return a / b
-    if b == -1: return 0
-    return a % b
-  if op == "+%": return a +% b
-  if op == "-%": return a -% b
-  if op == "*%": return a *% b
-  if op == "==":
-    if a == b: return 1
-    return 0
-  if op == "!=":
-    if a != b: return 1
-    return 0
-  if op == "<":
-    if a < b: return 1
-    return 0
-  if op == "<=":
-    if a <= b: return 1
-    return 0
-  if op == ">":
-    if a > b: return 1
-    return 0
-  if op == ">=":
-    if a >= b: return 1
-    return 0
-  if op == "&": return a & b
-  if op == "|": return a | b
-  if op == "^": return a ^ b
+    if b == 0: return ce_stop_v(&s, "a division by zero")
+    if b == -1 and a == mn: return ce_stop_v(&s, "an overflow")
+    if op == "/": return ce_int(a / b)
+    if b == -1: return ce_int(0)
+    return ce_int(a % b)
+  if op == "+%": return ce_int(a +% b)
+  if op == "-%": return ce_int(a -% b)
+  if op == "*%": return ce_int(a *% b)
+  if op == "==": return ce_int(1 if a == b else 0)
+  if op == "!=": return ce_int(1 if a != b else 0)
+  if op == "<": return ce_int(1 if a < b else 0)
+  if op == "<=": return ce_int(1 if a <= b else 0)
+  if op == ">": return ce_int(1 if a > b else 0)
+  if op == ">=": return ce_int(1 if a >= b else 0)
+  if op == "&": return ce_int(a & b)
+  if op == "|": return ce_int(a | b)
+  if op == "^": return ce_int(a ^ b)
   if op == "<<" or op == ">>" or op == ">>>":
-    if b < 0 or b > 63:
-      let _ = ce_stop(&s, "a shift by {b}")
-      return 0
-    if op == "<<": return a << b
-    if op == ">>": return a >> b
-    return a >>> b
-  let _ = ce_stop(&s, "operator " + op)
-  return 0
-
-fn ce_ovf(var s: CEs) -> Int:
-  let _ = ce_stop(&s, "an overflow")
-  return 0
+    if b < 0 or b > 63: return ce_stop_v(&s, "a shift by {b}")
+    if op == "<<": return ce_int(a << b)
+    if op == ">>": return ce_int(a >> b)
+    return ce_int(a >>> b)
+  return ce_stop_v(&s, "operator " + op)

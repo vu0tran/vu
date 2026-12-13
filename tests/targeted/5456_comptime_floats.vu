@@ -1,0 +1,58 @@
+# attack: compile-time evaluation of Float functions and Int consts: a series summed with alternating signs, a recursion on x * 0.5, Newton's iteration down near the smallest Floats, a quotient underflowing to 0, -0.0 kept as -0.0, 0.1 + 0.2 sums compared exactly, float(i) rounding above 2^53, a const as the argument and read in the body, and an infinity left to run (written at run time, the same)
+# expect: output 832040 3.1410926536210413 0.0047357529401779175 1.414213562373095 8.673617379884035e-19 0 -0 0 false 2.702159776422298e+16 0 inf 30
+const N = 30
+const STEPS = 2000
+
+fn fib(n: Int) -> Int:
+  if n < 2: return n
+  return fib(n - 1) + fib(n - 2)
+
+fn leibniz(n: Int) -> Float:
+  var s = 0.0
+  var sign = 1.0
+  for i in 0..n:
+    s += sign / float(2 * i + 1)
+    sign = 0.0 - sign
+  return 4.0 * s
+
+fn half(x: Float, n: Int) -> Float:
+  if n <= 0: return x
+  return half(x * 0.5, n - 1) + half(x, n - 2) * 0.25
+
+fn newton(x: Float) -> Float:
+  var r = x
+  for i in 0..60: r = 0.5 * (r + x / r)
+  return r
+
+fn blowup(n: Int) -> Float:
+  var x = 1.0
+  for i in 0..n: x = x * 1.0e10
+  return x
+
+fn tiny(n: Int) -> Float:
+  var x = 1.0
+  for i in 0..n: x = x / 3.0
+  return x
+
+fn negz(x: Float) -> Float:
+  var y = x
+  for i in 0..3: y = y * 0.0
+  return y
+
+fn cmp(a: Float, b: Float) -> Bool:
+  var t = a
+  for i in 0..10: t = t + b
+  return t == a + 10.0 * b
+
+fn big(n: Int) -> Float:
+  var t = 0.0
+  for i in 0..n: t += float(9007199254740993 + i)
+  return t
+
+fn uses_const(k: Int) -> Int:
+  var t = 0
+  for i in 0..N: t += k
+  return t / k
+
+fn main():
+  print("{fib(N)} {leibniz(STEPS)} {half(1.0, 25)} {newton(2.0)} {newton(1.0e-300)} {tiny(700)} {negz(-2.5)} {negz(2.5)} {cmp(0.1, 0.2)} {big(3)} {leibniz(-1)} {blowup(40)} {uses_const(7)}")

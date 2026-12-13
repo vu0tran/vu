@@ -1482,13 +1482,16 @@ if dist(a, b) > lo and dist(a, b) < hi: ...      # dist(a, b) made once
   constant arguments (literals, consts), gives the same value every time: in an optimized build its
   first call's value is kept, at the call, and later calls get a copy (a value over 1 MB is never
   kept).
-- When those arguments are Int and Bool literals and the function takes and returns Int or Bool, the
-  compiler runs it: the value itself goes into the C. It runs only what it can run exactly as the
-  program would: Int and Bool locals, literals, operators, `if`, `while`, range loops and calls of
-  such functions, each call's value kept as it goes (so `fib(80)` is 80 calls). Anything else (a
-  Float, a Str, a list, a method, a field, another function), an overflow, a division by zero, a
-  shift out of range, recursion deeper than 160 or more than 2 million steps (16 million in all a
-  program), and the call is left to run, where a panic stays a panic at its line.
+- When those arguments are Int, Bool and Float literals (or consts of an Int literal) and the
+  function takes and returns Int, Bool or Float, the compiler runs it: the value itself goes into the
+  C. It runs only what it can run exactly as the program would: such locals, literals and consts,
+  operators, `float(i)`, `if`, `while`, range loops and calls of such functions, each call's value
+  kept as it goes (so `fib(80)` is 80 calls). Float math is strict IEEE in the program and in the
+  compiler alike, and a Float result goes into the C as the shortest text that reads back as it
+  (`-0.0` and subnormals included). Anything else (a Str, a list, a method such as `x.sqrt()`, a
+  field, another function), an overflow, a division by zero, a shift out of range, an infinite or NaN
+  result, recursion deeper than 160 or more than 2 million steps (16 million in all a program), and
+  the call is left to run, where a panic stays a panic at its line.
   `VU_COMPTIME=off` turns it off; `VU_COMPTIME_REPORT=1` prints each call's value or why it wasn't run.
 - A pure function of numbers and Bools called twice in one statement with the same local names and
   literals as arguments (`f(x) > 0 and f(x) < 9`) is called once: whichever call runs first fills a
