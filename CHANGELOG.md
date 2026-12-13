@@ -18788,3 +18788,49 @@ end does (17.37-17.63 before, 17.10-17.52 after). Peak resident memory of the vl
 
 Not checked: the full gate (not run: the machine is shared), the language server's checks
 (lsp_replay.py, run_tools.py), and random errors injected into the big programs.
+## The `http` module's request path: fewer copies per request (branch vu-idea-http)
+
+`std/http.vu` only (no compiler or runtime change). What a request cost the server, measured on
+bench/http (`VU_THREADS=1`, `wrk -t1 -c50`, 5 s runs) as instructions retired by the server process
+(`/usr/bin/time -l`) divided by the requests wrk completed; the machine was shared with about 20
+other sessions, so requests per second are not reported. Two runs each, interleaved:
+
+| per request | before | after | minimal server (server.vu) |
+|---|---|---|---|
+| JSON POST /order (post.lua) | 145.0k, 145.9k | 140.2k, 139.9k (-3.6%) | 137.1k, 136.7k |
+| GET / | 34.9k, 35.0k | 33.5k, 34.1k (-3.3%) | 30.8k, 31.5k |
+
+The gap to the minimal server on the JSON load went from about 8.4k instructions to about 3k. Most of
+a request's cost is the system calls (sendto, read, kevent) and from_json, which both servers share;
+`sample` put the module's own functions at a few percent of the server's time before the change.
+
+- Common header names (host, content-type, content-length, connection, accept, cookie, user-agent and
+  9 more) are recognized in the buffer ignoring case and stored as the lowercase literal: no copy of
+  the name, no lowercasing (and no character check, since the literal's characters are all allowed).
+  Other names are copied and lowercased as before.
+- The request line isn't copied again: the method (GET, POST and 5 others) and the version are
+  literals, and the path and query are sliced from the line once (the target was copied, then the
+  path copied from it).
+- `keep_alive` (called twice per request, by `reply` and by the serve loop) reads the Connection
+  header's tokens in place, ignoring case and trimming the same whitespace as `strip()`, instead of
+  lowercasing, splitting and stripping into new strings.
+- `fill` moves what `recv` returned into the buffer instead of copying it (a match arm's binding can
+  be moved now; the old comment said it couldn't).
+- `http.response`, `http.text` and `http.json` take the body (and content type) as `own`: a reply
+  built for the response is moved into it, not copied. Callers that use the body again still get a
+  copy, so nothing changes for them.
+- `encode_response` reserves its buffer before writing the status line (one allocation, was two).
+
+Checked: the old and the new module built into the same echo server (every Request field,
+keep_alive, the reply headers, a 100 kB body, HEAD, reply headers the module must drop or refuse, a
+status out of range) answer 66 hand-written requests (malformed request lines, versions, methods,
+targets, header names and values, folding, duplicate Host, Content-Length and Transfer-Encoding
+conflicts, chunked bodies, Expect, Connection token lists, pipelining, too many and too large
+headers) and 1,500 random mutations of them byte for byte the same; bench/http/check.py passes; the
+bench server's replies are the same for the same 53 requests. The net suites were run on macOS from a
+copy of tests/ whose nettest.py waits for the listening socket with lsof instead of /proc/net/tcp
+: run_http.sh passed 76 of 76 plain, with ASan and with TSan; run_web.sh 35 of 35 in each of its
+three runs. run_cors.sh skipped both its runs (no Playwright here) and run_sse.sh can't run here
+(Python's h2 module isn't installed), so neither checked anything. Not checked: those two, run_auth,
+run_net, run_h2 and the http/web targeted tests (not run within this round's time), the full gate, Linux, TLS and HTTP/2
+under load, and the speed on Linux.
