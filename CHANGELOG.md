@@ -18462,3 +18462,76 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## vuzstd: Zstandard in Vu, no C library (branch vuzstd)
+
+`std/zstd.vu` reads and writes Zstandard (RFC 8878), written in Vu alone: `zstd.decompress(data)?`,
+`decompress_max(data, limit)?`, `compress(data)`, `compress_level(data, level)` and `xxh64(data,
+seed)`, shaped like `std/zlib`; `zstd/vuzstd.vu` is a command-line tool around it, and
+`tests/run_zstd.py` (`run_zstd.sh`) checks both against the reference `zstd` 1.5.7 (it skips, saying
+so, when `zstd` isn't installed).
+
+**Decoding** covers the whole format but dictionaries: frame headers (every window and content-size
+form, single-segment frames), raw, RLE and compressed blocks; literals raw, RLE, Huffman-coded in 1
+or 4 streams (weights given directly or FSE-coded) or reusing the last table; sequences with
+predefined, RLE, FSE-coded and repeated tables; repeat offsets; the XXH64 checksum (equal to
+`xxh64sum` on the empty string, "a" and the 80 MB file below); skippable frames and several frames in
+a row. A frame that names a dictionary fails. Every output zstd made in the tests decodes byte for
+byte: levels 1, 3, 9, 19, `--ultra -22`, `--long=27`, `--fast=5`, `--no-check`, `--no-content-size`,
+two frames with a skippable one between, on 20 inputs (empty, 1 byte, zeros, random, short-period
+patterns, words, the compiler's sources, `vuc_seed.c`, the `vuc` binary, prefixes of 2 to 4096 bytes).
+
+**Encoding**: greedy matching (a hash of the next 5 bytes, the last offset tried first, matches
+extended backwards), over a 2 MB window (single-segment frames up to 2 MB); literals Huffman-coded
+(lengths at most 11 bits; weights as nibbles, or FSE-coded past 128 symbols), in 4 streams past 1023
+bytes, raw when that's smaller; sequences with each block's own FSE tables (RLE for one symbol,
+predefined below 16 sequences); a raw block when compressing doesn't pay; the checksum always.
+`compress_level(data, 0)` writes raw and RLE blocks only. `zstd -d` reads back everything it wrote in
+the tests. Sizes against `zstd -1`: the compiler's sources 963,686 vs 927,796 bytes (+3.9%), words
++12%, `vuc_seed.c` +14%, the `vuc` binary 2,850,846 vs 3,112,268 (-8.4%), zeros and short patterns
+smaller than zstd's.
+
+**Speed**, decoding 80 MB of the repository's sources (`.vu .c .py .md .ts .go .js .sh .h` files
+joined, repeated to 80 MiB) in memory, 10 times in one process for vuzstd, `zstd -b -d -i3` for
+zstd (MB/s of output; Apple M1 Max shared with other work, load about 25; instructions from
+`/usr/bin/time -l`, one decode each, vuzstd's including reading the file and an 80 MB output buffer):
+
+| file | zstd | vuzstd | vuzstd / zstd | instructions vuzstd / zstd -d |
+|---|---|---|---|---|
+| zstd -1 | 1,298 MB/s | 922 MB/s | 0.71 | 1.26 G / 0.81 G |
+| zstd -3 | 1,247 MB/s | 999 MB/s | 0.80 | 1.16 G / 0.89 G |
+| zstd -3 --no-check | 1,320 MB/s | 1,011 MB/s | 0.77 | 1.06 G / 0.83 G |
+| zstd -19 | 1,483 MB/s | 1,182 MB/s | 0.80 | 0.90 G / 0.69 G |
+
+How the -3 file got there (instructions per decode): first version 2.93 G (0.25 s); the sequence
+loop with its bit reader in locals and 16-byte copies (`copy_within` with a constant size, which C
+makes two moves) where it used one `memmove` of the match's length, 1.83 G; the four Huffman streams
+decoded together, 4 symbols from each between loads, 1.63 G; the loop's arithmetic wrapping (`+%`,
+no overflow checks; the values can't overflow) and the tables padded to 512 entries so `t[s & 511]`
+needs no bounds check, 1.55 G; a branch-free `highbit` (it was a loop, in every table build) and
+the literal copy always 16 bytes first, 1.31 G; the short-offset distance from a table instead of a
+division and the three checks of a sequence in one branch, 1.21 G. Sampling (`sample`) puts 83% of
+what's left in the sequence loop itself, 8% in the literals and 8% building FSE tables.
+
+Compressing the same 80 MB at level 1: 0.52 s and 5.36 G instructions against `zstd -1
+--single-thread`'s 0.19 s and 2.14 G, 20,837,676 bytes against 19,712,938 (+5.7%). Most of the gap
+is in writing the sequences; looking up length codes in tables built once (they were built on every
+call) took it from 6.78 G to 5.36 G.
+
+**Attack rounds.**
+
+1. `run_zstd.py`'s first run: zstd -19 and -22 output panicked (index out of bounds): the Huffman
+   table was swapped out of the frame's state twice on the one-stream path, so the next block that
+   reused it ("treeless" literals) found it empty. Fixed; 282 of 282 then.
+2. 550 random inputs (random bytes, pieces of the sources and of `vuc`, runs, short patterns, mixes
+   with repeats; sizes around the 128 KB block boundary and up to 600 KB) through `vuzstd -z` at levels
+   0, 1 and 3 into `zstd -d`, and the same inputs compressed by zstd, damaged (bits flipped, bytes
+   replaced, deleted, inserted, cut short) and decoded by vuzstd, in a release build and 150 of them
+   under ASan/UBSan: no wrong output from zstd -d, no crash, hang or sanitizer report.
+3. Matches just under, at and past the 2 MB window vuzstd declares, and 1 GB of zeros (30 KB of zstd,
+   with and without the content size) under a 1 MB limit: zstd -d reads the first back; the bombs stop
+   at the limit in 4.7 MB of memory.
+
+The third and second rounds found nothing; they're in `run_zstd.py` now (the damaged frames, 300 in
+the release build and 100 under the sanitizers, the windows and the bombs). Not done: dictionaries,
+levels past 1's greedy matching (`compress_level` takes 1 and up but matches the same way), streaming.
