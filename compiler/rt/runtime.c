@@ -6463,12 +6463,40 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
    fills the spare byte and is read on to its end as before; one that shrank reads short of the
    size and goes on to the read that returns 0. Linux keeps that last read (its pseudo-files'
    sizes say little; and a call there costs a tenth of what it does on macOS). */
+/* fs.read lets at most 2 threads open files at once on macOS, whose kernel serializes open: with
+   10 threads opening at once each open costs several times what it does alone (vknip on a 33,000-file
+   project: 0.99 -> 0.86 s, 7.5 -> 4.6 CPU-seconds). VU_OPEN_GATE=n sets the number, 0 turns it off.
+   Only a hint: a thread that waits 10 ms opens anyway, so an open that blocks (a FIFO with no writer
+   yet) can't hold up the rest. Linux's open scales with threads: no gate there. */
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+VU_G dispatch_semaphore_t vu_open_sem;
+VU_G int vu_open_max VU_GI(-1);
+VU_G pthread_once_t vu_open_once VU_GI(PTHREAD_ONCE_INIT);
+static void vu_open_init(void) {
+    const char *e = getenv("VU_OPEN_GATE");
+    int m = e && *e ? atoi(e) : 2;
+    if (m > 0) vu_open_sem = dispatch_semaphore_create(m);
+    __atomic_store_n(&vu_open_max, m, __ATOMIC_RELEASE);
+}
+/* true when it holds a place (to give back with vu_open_leave) */
+static bool vu_open_enter(void) {
+    if (__atomic_load_n(&vu_open_max, __ATOMIC_ACQUIRE) < 0) pthread_once(&vu_open_once, vu_open_init);
+    return vu_open_sem && dispatch_semaphore_wait(vu_open_sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) == 0;
+}
+static void vu_open_leave(bool held) { if (held) dispatch_semaphore_signal(vu_open_sem); }
+#else
+static inline bool vu_open_enter(void) { return false; }
+static inline void vu_open_leave(bool held) { (void)held; }
+#endif
 static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
     int fd;
+    bool held = vu_open_enter();
     do fd = open(p, O_RDONLY | O_CLOEXEC); while (fd < 0 && errno == EINTR);
+    vu_open_leave(held);
     if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
     vu_str s = {0};
     struct stat st;
