@@ -1,0 +1,616 @@
+# pdoc: Prettier's document IR and its printer (prettier/src/document/printer.js, 3.x), ported
+# faithfully: groups, indent, align, line/softline/hardline/literalline, ifBreak, indentIfBreak,
+# fill, lineSuffix, lineSuffixBoundary, breakParent, conditional groups (expanded states).
+# Docs are nodes in one flat list (Docs.n); a concat's or fill's children are a run of Docs.kids.
+
+const D_TEXT = 1          # a: index in strs; b: its width
+const D_CAT = 2           # a: start in kids, b: count
+const D_GROUP = 3         # a: contents; f: 1 should break; id: group id (0 none); b/c: expanded states in kids (c count, 0 none)
+const D_INDENT = 4        # a
+const D_ALIGN = 5         # a; b: spaces (-1: dedent to root, -2: root marker... unused)
+const D_LINE = 6          # f: 0 line, 1 soft, 2 hard (no breakParent), 3 literal (no breakParent)
+const D_IFBREAK = 7       # a: break contents, b: flat contents (0 none); id: group id
+const D_FILL = 8          # a: start in kids, b: count
+const D_LSUFFIX = 9       # a
+const D_LSBOUND = 10
+const D_BREAKPARENT = 11
+const D_INDENTIFBREAK = 12  # a; id: group id
+const D_TRIM = 13
+
+const MODE_BREAK = 1
+const MODE_FLAT = 2
+
+type DN:
+  k: Int
+  a: Int
+  b: Int
+  c: Int
+  f: Int
+  id: Int
+
+type Docs:
+  n: [DN]
+  kids: [Int]
+  strs: [Str]
+  ngroups: Int = 0
+  empty: Int = 0
+  hardline: Int = 0
+  softline: Int = 0
+  line: Int = 0
+  literalline: Int = 0
+  hard_nb: Int = 0      # hardline without breakParent
+  bp: Int = 0
+
+fn new_docs() -> Docs:
+  var d = Docs([DN(0, 0, 0, 0, 0, 0)], [], [""])
+  d.empty = cat(&d, [])
+  d.bp = mk(&d, D_BREAKPARENT, 0, 0, 0)
+  d.hard_nb = mk(&d, D_LINE, 0, 0, 2)
+  d.hardline = cat(&d, [d.hard_nb, d.bp])
+  d.softline = mk(&d, D_LINE, 0, 0, 1)
+  d.line = mk(&d, D_LINE, 0, 0, 0)
+  let lit = mk(&d, D_LINE, 0, 0, 3)
+  d.literalline = cat(&d, [lit, d.bp])
+  return d
+
+fn mk(var d: Docs, k: Int, a: Int, b: Int, f: Int) -> Int:
+  d.n.push(DN(k, a, b, 0, f, 0))
+  return d.n.len - 1
+
+# The display width of s: code points, CJK and other wide characters counted 2 (Prettier's getStringWidth).
+fn width_of(s: Str) -> Int:
+  var ascii = true
+  for i in 0..s.len:
+    if int(s[i]) >= 128:
+      ascii = false
+      break
+  if ascii: return s.len
+  var w = 0
+  for c in s.codes():
+    if c < 32: continue
+    if c >= 0x300 and c <= 0x36F: continue
+    if c == 0x200D or (c >= 0xFE00 and c <= 0xFE0F): continue
+    if (c >= 0x1100 and c <= 0x115F) or (c >= 0x2E80 and c <= 0xA4CF) or (c >= 0xAC00 and c <= 0xD7A3) or (c >= 0xF900 and c <= 0xFAFF) or (c >= 0xFE30 and c <= 0xFE4F) or (c >= 0xFF00 and c <= 0xFF60) or (c >= 0xFFE0 and c <= 0xFFE6) or (c >= 0x1F300 and c <= 0x1F64F) or (c >= 0x1F900 and c <= 0x1F9FF) or (c >= 0x20000 and c <= 0x3FFFD):
+      w += 2
+    else:
+      w += 1
+  return w
+
+fn text(var d: Docs, s: Str) -> Int:
+  if s.len == 0: return d.empty
+  d.strs.push(s)
+  d.n.push(DN(D_TEXT, d.strs.len - 1, width_of(s), 0, 0, 0))
+  return d.n.len - 1
+
+fn cat(var d: Docs, xs: [Int]) -> Int:
+  let st = d.kids.len
+  for x in xs: d.kids.push(x)
+  d.n.push(DN(D_CAT, st, xs.len, 0, 0, 0))
+  return d.n.len - 1
+
+fn fill(var d: Docs, xs: [Int]) -> Int:
+  let st = d.kids.len
+  for x in xs: d.kids.push(x)
+  d.n.push(DN(D_FILL, st, xs.len, 0, 0, 0))
+  return d.n.len - 1
+
+fn new_id(var d: Docs) -> Int:
+  d.ngroups += 1
+  return d.ngroups
+
+fn group(var d: Docs, x: Int) -> Int:
+  d.n.push(DN(D_GROUP, x, 0, 0, 0, 0))
+  return d.n.len - 1
+
+fn group_b(var d: Docs, x: Int, brk: Bool) -> Int:
+  d.n.push(DN(D_GROUP, x, 0, 0, 1 if brk else 0, 0))
+  return d.n.len - 1
+
+fn group_id(var d: Docs, x: Int, id: Int, brk: Bool) -> Int:
+  d.n.push(DN(D_GROUP, x, 0, 0, 1 if brk else 0, id))
+  return d.n.len - 1
+
+# conditionalGroup(states): tries each state flat, the last one broken.
+fn cond_group(var d: Docs, states: [Int]) -> Int:
+  let st = d.kids.len
+  for x in states: d.kids.push(x)
+  d.n.push(DN(D_GROUP, states[0], st, states.len, 0, 0))
+  return d.n.len - 1
+
+fn indent(var d: Docs, x: Int) -> Int:
+  return mk(&d, D_INDENT, x, 0, 0)
+
+fn align(var d: Docs, n: Int, x: Int) -> Int:
+  return mk(&d, D_ALIGN, x, n, 0)
+
+fn if_break(var d: Docs, brk: Int, flat: Int, gid: Int) -> Int:
+  d.n.push(DN(D_IFBREAK, brk, flat, 0, 0, gid))
+  return d.n.len - 1
+
+fn indent_if_break(var d: Docs, x: Int, gid: Int) -> Int:
+  d.n.push(DN(D_INDENTIFBREAK, x, 0, 0, 0, gid))
+  return d.n.len - 1
+
+fn line_suffix(var d: Docs, x: Int) -> Int:
+  return mk(&d, D_LSUFFIX, x, 0, 0)
+
+fn ls_boundary(var d: Docs) -> Int:
+  return mk(&d, D_LSBOUND, 0, 0, 0)
+
+# join(sep, xs)
+fn join(var d: Docs, sep: Int, xs: [Int]) -> Int:
+  var out: [Int] = []
+  for i in 0..xs.len:
+    if i > 0: out.push(sep)
+    out.push(xs[i])
+  return cat(&d, out)
+
+# ---- documents as values: built by pure functions (so a printer passing its state by `&` can nest
+# them freely), flattened into the arena above before printing.
+
+type Doc:
+  DText(s: Str)
+  DCat(xs: [Doc])
+  DGroup(c: [Doc], brk: Bool, id: Int, states: [Doc])
+  DIndent(c: [Doc])
+  DAlign(n: Int, c: [Doc])
+  DLine(f: Int)
+  DIfBreak(b: [Doc], fl: [Doc], id: Int)
+  DFill(xs: [Doc])
+  DLSuffix(c: [Doc])
+  DLSBound
+  DBreakParent
+  DIndentIfBreak(c: [Doc], id: Int)
+  DNone
+
+fn tx(own s: Str) -> Doc:
+  return DText(s)
+
+fn none() -> Doc:
+  return DNone
+
+fn is_none(d: Doc) -> Bool:
+  match d:
+    DNone: return true
+    _: return false
+
+fn some(d: Doc) -> Bool:
+  return not is_none(d)
+
+fn dcat(own xs: [Doc]) -> Doc:
+  return DCat(xs)
+
+fn dfill(own xs: [Doc]) -> Doc:
+  return DFill(xs)
+
+fn dgroup(own x: Doc) -> Doc:
+  return DGroup([x], false, 0, [])
+
+fn dgroup_b(own x: Doc, brk: Bool) -> Doc:
+  return DGroup([x], brk, 0, [])
+
+fn dgroup_id(own x: Doc, id: Int, brk: Bool) -> Doc:
+  return DGroup([x], brk, id, [])
+
+fn dcond(own states: [Doc]) -> Doc:
+  return DGroup([], false, 0, states)
+
+fn dindent(own x: Doc) -> Doc:
+  return DIndent([x])
+
+fn dalign(n: Int, own x: Doc) -> Doc:
+  return DAlign(n, [x])
+
+fn dif_break(own b: Doc, own f: Doc, id: Int) -> Doc:
+  return DIfBreak([b], [f], id)
+
+fn dindent_if_break(own x: Doc, id: Int) -> Doc:
+  return DIndentIfBreak([x], id)
+
+fn dline_suffix(own x: Doc) -> Doc:
+  return DLSuffix([x])
+
+fn dls_boundary() -> Doc:
+  return DLSBound
+
+fn dbp() -> Doc:
+  return DBreakParent
+
+fn dhardline() -> Doc:
+  return DCat([DLine(2), DBreakParent])
+
+fn dliteralline() -> Doc:
+  return DCat([DLine(3), DBreakParent])
+
+fn dline() -> Doc:
+  return DLine(0)
+
+fn dsoftline() -> Doc:
+  return DLine(1)
+
+fn djoin(sep: Doc, own xs: [Doc]) -> Doc:
+  var out: [Doc] = []
+  var i = 0
+  for x in xs:
+    if i > 0: out.push(copy(sep))
+    out.push(copy(x))
+    i += 1
+  return DCat(out)
+
+# willBreak: a hard line, a breakParent or a group marked broken inside (not inside line suffixes)
+fn will_break(d: Doc) -> Bool:
+  match d:
+    DText(_): return false
+    DCat(xs), DFill(xs):
+      for x in xs:
+        if will_break(x): return true
+      return false
+    DGroup(c, brk, _, states):
+      if brk: return true
+      for x in c:
+        if will_break(x): return true
+      for x in states:
+        if will_break(x): return true
+      return false
+    DIndent(c), DAlign(_, c), DIndentIfBreak(c, _):
+      for x in c:
+        if will_break(x): return true
+      return false
+    DLine(f): return f >= 2
+    DIfBreak(b, fl, _):
+      for x in b:
+        if will_break(x): return true
+      for x in fl:
+        if will_break(x): return true
+      return false
+    DLSuffix(_): return false
+    DLSBound: return false
+    DBreakParent: return true
+    DNone: return false
+
+fn flat1(var d: Docs, c: [Doc]) -> Int:
+  if c.len == 0: return 0
+  return flatten(&d, c[0])
+
+# The value doc's arena form.
+fn flatten(var d: Docs, x: Doc) -> Int:
+  match x:
+    DText(s): return text(&d, s)
+    DCat(xs):
+      var ids: [Int] = []
+      for y in xs: ids.push(flatten(&d, y))
+      return cat(&d, ids)
+    DFill(xs):
+      var ids: [Int] = []
+      for y in xs: ids.push(flatten(&d, y))
+      return fill(&d, ids)
+    DGroup(c, brk, id, states):
+      if states.len > 0:
+        var ids: [Int] = []
+        for y in states: ids.push(flatten(&d, y))
+        return cond_group(&d, ids)
+      let a = flat1(&d, c)
+      return group_id(&d, a, id, brk)
+    DIndent(c):
+      let a = flat1(&d, c)
+      return indent(&d, a)
+    DAlign(n, c):
+      let a = flat1(&d, c)
+      return align(&d, n, a)
+    DLine(f):
+      if f == 0: return d.line
+      if f == 1: return d.softline
+      if f == 2: return d.hard_nb
+      return mk(&d, D_LINE, 0, 0, 3)
+    DIfBreak(b, fl, id):
+      let a = flat1(&d, b)
+      let f = flat1(&d, fl)
+      return if_break(&d, a, f, id)
+    DLSuffix(c):
+      let a = flat1(&d, c)
+      return line_suffix(&d, a)
+    DLSBound: return ls_boundary(&d)
+    DBreakParent: return d.bp
+    DIndentIfBreak(c, id):
+      let a = flat1(&d, c)
+      return indent_if_break(&d, a, id)
+    DNone: return d.empty
+
+fn format_doc(root: Doc, ngroups: Int, width: Int, tabw: Int, tabs: Bool) -> Str:
+  var d = new_docs()
+  d.ngroups = ngroups
+  let r = flatten(&d, root)
+  return print_doc(&d, r, width, tabw, tabs)
+
+# ---- propagateBreaks: a group holding a hard line (a breakParent), or a broken group, breaks.
+
+fn propagate(var d: Docs, root: Int):
+  var seen: [Byte] = []
+  for i in 0..d.n.len: seen.push(0)
+  prop(&d, root, &seen)
+
+# returns whether x holds a breakParent (that reaches its parent)
+fn prop(var d: Docs, x: Int, var seen: [Byte]) -> Bool:
+  let k = d.n[x].k
+  if k == D_TEXT or k == D_LINE or k == D_LSBOUND or k == D_TRIM: return false
+  if k == D_BREAKPARENT: return true
+  if seen[x] != 0: return seen[x] == 2
+  seen[x] = 1
+  var r = false
+  if k == D_CAT or k == D_FILL:
+    let st = d.n[x].a
+    let cnt = d.n[x].b
+    for i in 0..cnt:
+      if prop(&d, d.kids[st + i], &seen): r = true
+  elif k == D_GROUP:
+    var hb = prop(&d, d.n[x].a, &seen)
+    let c = d.n[x].c
+    if c > 0:
+      let st = d.n[x].b
+      for i in 0..c:
+        if prop(&d, d.kids[st + i], &seen): hb = true
+      # a conditional group isn't marked broken by its contents
+      r = d.n[x].f == 1
+    else:
+      if hb: d.n[x].f = 1
+      r = d.n[x].f == 1
+  elif k == D_IFBREAK:
+    if d.n[x].a > 0 and prop(&d, d.n[x].a, &seen): r = true
+    if d.n[x].b > 0 and prop(&d, d.n[x].b, &seen): r = true
+  else:
+    if d.n[x].a > 0: r = prop(&d, d.n[x].a, &seen)
+  if r: seen[x] = 2
+  return r
+
+# ---- the printer
+
+type Cmd:
+  ind: Int
+  mode: Int
+  doc: Int
+  off: Int     # a fill: the parts before off are done
+
+type Ind:
+  val: Str
+  w: Int
+  root: Int     # the indentation a literal line goes back to (-1: none)
+
+type Pr:
+  width: Int
+  tabw: Int
+  tabs: Bool
+  inds: [Ind]
+  imemo: {Int: Int}
+  gmode: [Int]
+  out: [Byte]
+  pos: Int
+
+fn make_ind(var p: Pr, parent: Int, n: Int) -> Int:
+  # n: 0 one indent level, >0 align n spaces
+  let key = (parent << 16) | n
+  if key in p.imemo: return p.imemo[key]
+  var v = p.inds[parent].val + ""
+  var w = p.inds[parent].w
+  if n == 0:
+    if p.tabs:
+      v += "\t"
+      w += p.tabw
+    else:
+      for i in 0..p.tabw: v += " "
+      w += p.tabw
+  else:
+    for i in 0..n: v += " "
+    w += n
+  p.inds.push(Ind(v, w, p.inds[parent].root))
+  p.imemo[key] = p.inds.len - 1
+  return p.inds.len - 1
+
+fn trim_out(var p: Pr) -> Int:
+  var n = 0
+  while p.out.len > 0:
+    let c = p.out[p.out.len - 1]
+    if c == ' ' or c == '\t':
+      p.out.pop()
+      n += 1
+    else:
+      break
+  return n
+
+fn put(var p: Pr, s: Str):
+  for i in 0..s.len: p.out.push(s[i])
+
+fn kid(d: Docs, x: Int, i: Int) -> Int:
+  return d.kids[d.n[x].a + i]
+
+fn fits(d: Docs, p: Pr, next: Cmd, rest: [Cmd], width0: Int, has_ls0: Bool, must_flat: Bool) -> Bool:
+  var width = width0
+  var has_ls = has_ls0
+  var rest_i = rest.len
+  var cmds: [Cmd] = [next]
+  while width >= 0:
+    if cmds.len == 0:
+      if rest_i == 0: return true
+      rest_i -= 1
+      cmds.push(rest[rest_i])
+      continue
+    let c = cmds.pop()
+    let x = c.doc
+    let k = d.n[x].k
+    if k == D_TEXT:
+      width -= d.n[x].b
+    elif k == D_CAT or k == D_FILL:
+      let cnt = d.n[x].b
+      var i = cnt - 1
+      while i >= c.off:
+        cmds.push(Cmd(c.ind, c.mode, kid(d, x, i), 0))
+        i -= 1
+    elif k == D_INDENT or k == D_ALIGN or k == D_INDENTIFBREAK:
+      cmds.push(Cmd(c.ind, c.mode, d.n[x].a, 0))
+    elif k == D_GROUP:
+      if must_flat and d.n[x].f == 1: return false
+      let gm = MODE_BREAK if d.n[x].f == 1 else c.mode
+      var contents = d.n[x].a
+      if d.n[x].c > 0 and gm == MODE_BREAK: contents = d.kids[d.n[x].b + d.n[x].c - 1]
+      cmds.push(Cmd(c.ind, gm, contents, 0))
+    elif k == D_IFBREAK:
+      var gm = c.mode
+      if d.n[x].id > 0:
+        gm = p.gmode[d.n[x].id] if d.n[x].id < p.gmode.len else 0
+        if gm == 0: gm = MODE_FLAT
+      let contents = d.n[x].a if gm == MODE_BREAK else d.n[x].b
+      if contents > 0: cmds.push(Cmd(c.ind, c.mode, contents, 0))
+    elif k == D_LINE:
+      if c.mode == MODE_BREAK or d.n[x].f >= 2: return true
+      if d.n[x].f == 0: width -= 1
+    elif k == D_LSUFFIX:
+      has_ls = true
+    elif k == D_LSBOUND:
+      if has_ls: return true
+  return false
+
+fn print_doc(var d: Docs, root: Int, width: Int, tabw: Int, tabs: Bool) -> Str:
+  propagate(&d, root)
+  var p = Pr(width, tabw, tabs, [Ind("", 0, -1)], {}, [], [], 0)
+  for i in 0..d.ngroups + 2: p.gmode.push(0)
+  var cmds: [Cmd] = [Cmd(0, MODE_BREAK, root, 0)]
+  var lsuf: [Cmd] = []
+  var remeasure = false
+  while true:
+    if cmds.len == 0:
+      if lsuf.len == 0: break
+      var i = lsuf.len - 1
+      while i >= 0:
+        cmds.push(lsuf[i])
+        i -= 1
+      lsuf.truncate(0)
+      continue
+    let c = cmds.pop()
+    let x = c.doc
+    let k = d.n[x].k
+    if k == D_TEXT:
+      put(&p, d.strs[d.n[x].a])
+      p.pos += d.n[x].b
+    elif k == D_CAT:
+      let cnt = d.n[x].b
+      var i = cnt - 1
+      while i >= 0:
+        cmds.push(Cmd(c.ind, c.mode, kid(d, x, i), 0))
+        i -= 1
+    elif k == D_INDENT:
+      cmds.push(Cmd(make_ind(&p, c.ind, 0), c.mode, d.n[x].a, 0))
+    elif k == D_ALIGN:
+      if d.n[x].b > 0: cmds.push(Cmd(make_ind(&p, c.ind, d.n[x].b), c.mode, d.n[x].a, 0))
+      else: cmds.push(Cmd(c.ind, c.mode, d.n[x].a, 0))
+    elif k == D_TRIM:
+      p.pos -= trim_out(&p)
+    elif k == D_GROUP:
+      var handled = false
+      if c.mode == MODE_FLAT and not remeasure:
+        cmds.push(Cmd(c.ind, MODE_BREAK if d.n[x].f == 1 else MODE_FLAT, d.n[x].a, 0))
+        handled = true
+      if not handled:
+        remeasure = false
+        let next = Cmd(c.ind, MODE_FLAT, d.n[x].a, 0)
+        let rem = p.width - p.pos
+        let has_ls = lsuf.len > 0
+        if d.n[x].f != 1 and fits(d, p, next, cmds, rem, has_ls, false):
+          cmds.push(next)
+        elif d.n[x].c > 0:
+          let st = d.n[x].b
+          let cnt = d.n[x].c
+          let most = d.kids[st + cnt - 1]
+          if d.n[x].f == 1:
+            cmds.push(Cmd(c.ind, MODE_BREAK, most, 0))
+          else:
+            var i = 1
+            while i < cnt + 1:
+              if i >= cnt:
+                cmds.push(Cmd(c.ind, MODE_BREAK, most, 0))
+                break
+              let cmd = Cmd(c.ind, MODE_FLAT, d.kids[st + i], 0)
+              if fits(d, p, cmd, cmds, rem, has_ls, false):
+                cmds.push(cmd)
+                break
+              i += 1
+        else:
+          cmds.push(Cmd(c.ind, MODE_BREAK, d.n[x].a, 0))
+      if d.n[x].id > 0: p.gmode[d.n[x].id] = cmds[cmds.len - 1].mode
+    elif k == D_FILL:
+      let rem = p.width - p.pos
+      let cnt = d.n[x].b - c.off
+      if cnt > 0:
+        let content = kid(d, x, c.off)
+        let cflat = Cmd(c.ind, MODE_FLAT, content, 0)
+        let cbrk = Cmd(c.ind, MODE_BREAK, content, 0)
+        let cfits = fits(d, p, cflat, [], rem, lsuf.len > 0, true)
+        if cnt == 1:
+          if cfits: cmds.push(cflat)
+          else: cmds.push(cbrk)
+        else:
+          let ws = kid(d, x, c.off + 1)
+          let wflat = Cmd(c.ind, MODE_FLAT, ws, 0)
+          let wbrk = Cmd(c.ind, MODE_BREAK, ws, 0)
+          if cnt == 2:
+            if cfits:
+              cmds.push(wflat)
+              cmds.push(cflat)
+            else:
+              cmds.push(wbrk)
+              cmds.push(cbrk)
+          else:
+            let remaining = Cmd(c.ind, c.mode, x, c.off + 2)
+            let second = kid(d, x, c.off + 2)
+            let both = cat(&d, [content, ws, second])
+            let bfits = fits(d, p, Cmd(c.ind, MODE_FLAT, both, 0), [], rem, lsuf.len > 0, true)
+            cmds.push(remaining)
+            if bfits:
+              cmds.push(wflat)
+              cmds.push(cflat)
+            elif cfits:
+              cmds.push(wbrk)
+              cmds.push(cflat)
+            else:
+              cmds.push(wbrk)
+              cmds.push(cbrk)
+    elif k == D_IFBREAK or k == D_INDENTIFBREAK:
+      var gm = c.mode
+      if d.n[x].id > 0: gm = p.gmode[d.n[x].id]
+      if k == D_IFBREAK:
+        let contents = d.n[x].a if gm == MODE_BREAK else d.n[x].b
+        if contents > 0: cmds.push(Cmd(c.ind, c.mode, contents, 0))
+      else:
+        if gm == MODE_BREAK: cmds.push(Cmd(make_ind(&p, c.ind, 0), c.mode, d.n[x].a, 0))
+        else: cmds.push(Cmd(c.ind, c.mode, d.n[x].a, 0))
+    elif k == D_LSUFFIX:
+      lsuf.push(Cmd(c.ind, c.mode, d.n[x].a, 0))
+    elif k == D_LSBOUND:
+      if lsuf.len > 0: cmds.push(Cmd(c.ind, c.mode, d.hard_nb, 0))
+    elif k == D_LINE:
+      let f = d.n[x].f
+      var brk = c.mode == MODE_BREAK
+      if not brk:
+        if f < 2:
+          if f == 0:
+            p.out.push(32)
+            p.pos += 1
+        else:
+          remeasure = true
+          brk = true
+      if brk:
+        if lsuf.len > 0:
+          cmds.push(c)
+          var i = lsuf.len - 1
+          while i >= 0:
+            cmds.push(lsuf[i])
+            i -= 1
+          lsuf.truncate(0)
+        elif f == 3:
+          p.out.push(10)
+          p.pos = 0
+        else:
+          trim_out(&p)
+          p.out.push(10)
+          let iv = p.inds[c.ind].val + ""
+          put(&p, iv)
+          p.pos = p.inds[c.ind].w
+  return str(p.out)

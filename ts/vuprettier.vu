@@ -1,0 +1,151 @@
+# vuprettier: a Prettier-compatible formatter for TypeScript and JavaScript, on vtsc's parser
+# (scan.vu, parse.vu, ast.vu). pdoc.vu is Prettier's document printer; pprint.vu turns the tree
+# into documents as Prettier's estree printer does.
+#
+#   vuprettier [options] [FILE|DIR ...]     formatted output on stdout (one file), or:
+#     --check                 list files that aren't formatted; exit 1 if any
+#     --write                 rewrite files in place
+#     --print-width N         (80)  --tab-width N (2)  --use-tabs
+#     --single-quote          --no-semi    --trailing-comma all|es5|none (all)
+#     --no-bracket-spacing    --stdin-filepath NAME (read stdin)
+
+import ast
+import scan
+import parse
+import pdoc
+import pprint
+
+const VERSION = "vuprettier 0.1.0 (prettier 3.x style)"
+
+type Job:
+  path: Str
+  src: Str
+
+type Res:
+  out: Str
+  err: Str
+
+fn is_source(name: Str) -> Bool:
+  for e in [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]:
+    if name.endswith(e) and not name.endswith(".d.ts") or name.endswith(".d.ts") and e == ".ts": return true
+  return false
+
+# Formats one source; the error text when it doesn't parse.
+fn format(path: Str, src: Str, o: pprint.Opts) -> Res:
+  var kw = scan.keywords()
+  var t = ast.new_ast()
+  let jsx = path.endswith(".tsx") or path.endswith(".jsx") or path.endswith(".js") or path.endswith(".mjs") or path.endswith(".cjs")
+  let ds = parse.parse_file_x(&t, src, 1, &kw, true, jsx)
+  if ds.len > 0:
+    let d = ds[0]
+    return Res("", "{path}: SyntaxError: {d.msg} ({d.pos})")
+  let root = t.nd.len - 1
+  var p = pprint.P(t, src, 0, o, [], [])
+  let doc = pprint.print_program(&p, root)
+  let out = pdoc.format_doc(doc, p.nid, o.width, o.tabw, o.tabs)
+  return Res(out, "")
+
+fn walk(fs: Fs, dir: Str, var out: [Str]):
+  let names = fs.list(dir) else return
+  for nm in names:
+    if nm == "node_modules/" or nm.startswith("."): continue
+    let path = dir + "/" + nm if not dir.endswith("/") else dir + nm
+    if nm.endswith("/"): walk(fs, path[0..path.len - 1], &out)
+    elif is_source(nm): out.push(path)
+
+fn is_dir(fs: Fs, path: Str) -> Bool:
+  if not fs.exists(path): return false
+  let names = fs.list(path) else return false
+  return true
+
+fn usage():
+  eprint("usage: vuprettier [--check|--write] [--print-width N] [--tab-width N] [--use-tabs] [--single-quote] [--no-semi] [--trailing-comma all|es5|none] [--no-bracket-spacing] [FILE|DIR ...]")
+  exit(2)
+
+fn main(fs: Fs, os: Os) throws:
+  var o = pprint.Opts()
+  var check = false
+  var write_ = false
+  var paths: [Str] = []
+  var stdin_path = ""
+  let a = args()
+  var i = 1
+  while i < a.len:
+    let s = a[i]
+    if s == "--check" or s == "-c": check = true
+    elif s == "--write" or s == "-w": write_ = true
+    elif s == "--use-tabs": o.tabs = true
+    elif s == "--single-quote": o.single = true
+    elif s == "--no-semi": o.semi = false
+    elif s == "--no-bracket-spacing": o.bspace = false
+    elif s == "--version":
+      print(VERSION)
+      exit(0)
+    elif s == "--help" or s == "-h": usage()
+    elif s == "--print-width" or s == "--tab-width" or s == "--trailing-comma" or s == "--stdin-filepath":
+      if i + 1 >= a.len: usage()
+      let v = a[i + 1]
+      i += 1
+      if s == "--print-width": o.width = int(v) else 80
+      elif s == "--tab-width": o.tabw = int(v) else 2
+      elif s == "--stdin-filepath": stdin_path = v + ""
+      else:
+        if v == "all": o.trailing = 2
+        elif v == "es5": o.trailing = 1
+        elif v == "none": o.trailing = 0
+        else: usage()
+    elif s.startswith("--print-width="): o.width = int(s[14..s.len]) else 80
+    elif s.startswith("--tab-width="): o.tabw = int(s[12..s.len]) else 2
+    elif s.startswith("--trailing-comma="):
+      let v = s[17..s.len]
+      if v == "all": o.trailing = 2
+      elif v == "es5": o.trailing = 1
+      else: o.trailing = 0
+    elif s.startswith("-"):
+      eprint("vuprettier: unknown option {s}")
+      usage()
+    else: paths.push(s + "")
+    i += 1
+  if stdin_path != "" or paths.len == 0:
+    let src = fs.read("/dev/stdin")?
+    let nm = stdin_path if stdin_path != "" else "stdin.ts"
+    let r = format(nm, src, o)
+    if r.err != "":
+      eprint(r.err)
+      exit(2)
+    write(r.out)
+    return
+  var files: [Str] = []
+  for pth in paths:
+    if is_dir(fs, pth): walk(fs, pth, &files)
+    else: files.push(pth + "")
+  var jobs: [Job] = []
+  for f in files:
+    let src = fs.read(f) else ""
+    jobs.push(Job(f + "", src))
+  # formatting runs on every core (each file on its own)
+  var res: [Res] = []
+  for j in jobs: res.push(format(j.path, j.src, o))
+  var bad = 0
+  var errs = 0
+  for ii in 0..jobs.len:
+    let r = res[ii]
+    if r.err != "":
+      eprint(r.err)
+      errs += 1
+      continue
+    if check:
+      if r.out != jobs[ii].src:
+        print("[warn] " + jobs[ii].path)
+        bad += 1
+    elif write_:
+      if r.out != jobs[ii].src:
+        fs.write(jobs[ii].path, r.out)?
+        print(jobs[ii].path)
+    else:
+      write(r.out)
+  if check:
+    if bad > 0: eprint("[warn] Code style issues found in {bad} file(s). Run vuprettier --write to fix.")
+    else: eprint("All matched files use Prettier code style!")
+  if errs > 0: exit(2)
+  if bad > 0: exit(1)
