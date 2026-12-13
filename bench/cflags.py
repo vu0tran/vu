@@ -30,6 +30,8 @@ sh(f"cp {root}/compiler/vuc_seed.c {work}/vuc.c")
 base = "-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -march=native"
 gccb = base + " --param=max-completely-peeled-insns=100"
 clangb = base + " -fbracket-depth=1000000"
+# (as vu build gives clang on x86-64: its loops that sum Floats vectorized with the sum kept in order)
+if os.uname().machine == "x86_64": clangb += " -mllvm -force-ordered-reductions"
 hard = "-fno-stack-protector -fcf-protection=none -fno-stack-clash-protection"
 x86 = os.uname().machine == "x86_64"
 if not x86: hard = "-fno-stack-protector -fno-stack-clash-protection"
