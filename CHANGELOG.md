@@ -18266,4 +18266,6 @@ functions themselves): `break`, `continue`, an inner loop, a function returning 
 reading one list at three indexes. All against Python, with clang and with gcc 14, sanitizers clean, gcc
 `-Wall -Wextra` adding no warnings (the 212 programs' C and the tools' all compile with gcc 14). Found
 nothing in the code under test; my own mistakes were test ones (a name `by`, a keyword; `xs + []` moving a
-list a view had frozen).
+list a view had frozen). The gate found one: the pointers were numbered across the whole
+program, so a build whose queue is generated in parts (pbuild) named them differently from one built in
+order (12 programs' C differed); they're now numbered in each function, like the compiler's other names.

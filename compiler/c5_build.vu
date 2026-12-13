@@ -517,12 +517,15 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # (and the names it makes for C of its own: fname_seq)
   let s_fcur = g.fcur
   let s_fseq = g.fseq
+  let s_rpn = g.rpn
   # (a copy of a function, generated under its name, numbered after it: name__2; no name has a '__' and
   # digits)
   let ng = g.fgen.get(name, 0) + 1
   g.fgen[name] = ng
   g.fcur = name + ("" if ng == 1 else "__{ng}")
   g.fseq = 0
+  # (vu_rp<n> counted in each function: the same names whatever order build's queue makes them in)
+  g.rpn = 0
   let params = copy_params(g.fns[name].params)
   let ret = g.fns[name].ret
   g.lines = []
@@ -693,6 +696,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.ffi_ck = s_ffi
   g.fcur = s_fcur
   g.fseq = s_fseq
+  g.rpn = s_rpn
   # (vu check throws the C away, never reading a function's body: the lines aren't joined)
   if g.c_off:
     g.bodies.push("")
