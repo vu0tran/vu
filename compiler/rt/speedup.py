@@ -188,7 +188,8 @@ def context_of(t):
                 out.append(f"{n} = {r if len(r) < 4000 else r[:4000] + ' ...'}")
         for c in f.__code__.co_consts:
             if isinstance(c, types.CodeType):
-                visit(types.FunctionType(c, f.__globals__))
+                # (empty cells for its free variables: only its names are read; Python 3.9 requires them)
+                visit(types.FunctionType(c, f.__globals__, None, None, tuple(types.CellType() for _ in c.co_freevars)))
     visit(t.func)
     return "\n\n".join(out)
 

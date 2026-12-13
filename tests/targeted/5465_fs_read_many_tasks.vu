@@ -1,0 +1,39 @@
+# attack: fs.read from 16 tasks at once (on macOS at most 2 threads open files at a time): every read must still return its own file, and missing files their own errors
+# expect: output 16 tasks: 3200 reads, 632400 bytes, 800 missing
+fn body(n: Int) -> Str:
+  var s = ""
+  for i in 0..n * 2 + 1:
+    s += "x"
+  return s + "\n"
+
+fn reader(fs: Fs, own dir: Str, k: Int, own results: Chan[Int]):
+  var bytes = 0
+  var missing = 0
+  for i in 0..250:
+    let n = (k * 31 + i) % 200
+    if i % 5 == 4:
+      let s = fs.read("{dir}/none{n}") else ""
+      if s == "": missing += 1
+      continue
+    let s = fs.read("{dir}/f{n}") else ""
+    if s != body(n): bytes -= 1000000000
+    bytes += s.len
+  results.send(bytes * 1000 + missing)
+
+fn main(fs: Fs):
+  let dir = fs.temp_dir() else ""
+  for n in 0..200:
+    fs.write("{dir}/f{n}", body(n)) else print("write failed")
+  let results: Chan[Int] = chan(16)
+  for k in 0..16:
+    spawn reader(fs, dir, k, results)
+  var bytes = 0
+  var missing = 0
+  for k in 0..16:
+    let r = results.recv() else 0
+    bytes += r / 1000
+    missing += r % 1000
+  for n in 0..200:
+    fs.remove("{dir}/f{n}") else print("remove failed")
+  fs.remove(dir) else print("remove failed")
+  print("16 tasks: {16 * 200} reads, {bytes} bytes, {missing} missing")

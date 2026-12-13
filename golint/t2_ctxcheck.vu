@@ -1,0 +1,545 @@
+# contextcheck (github.com/kkHAIKE/contextcheck v1.1.6, as golangci-lint 2.14.0 runs it: facts on,
+# NewRun with the linted packages) over the package's SSA (gossa.vu). A function that takes a
+# context (a parameter or a free variable of type context.Context or *context.Context) must hand
+# contexts derived from it to what it calls; a function without one that passes some context on,
+# directly or through what it calls, gets a fact "invalid" with its call chain, and calling it from
+# a function with a context reports the chain. HTTP handlers count r.Context() as their context.
+#
+# Facts cross packages: an imported package's are worked out from its function bodies
+# (depbody.package_body, its SSA built here) when getPkgRoot puts it in the run's packages' roots
+# (c.cc_roots: the first path element, or the first three when the first holds a dot), once per
+# run (tc.Prog.pfacts, keyed "C\n" + its path; only the invalid facts, which are all the analysis
+# reads of another package's). A package outside the main module gets none (vgolint has its bodies
+# only for the module's packages).
+
+import ast
+import tc
+import pkg
+import cfg
+import gossa
+import depbody
+import t2
+from gossa import S, V_FUNC, I_CALL, I_GO, I_DEFER, I_MAKECLOSURE, I_STORE, I_UNOP, I_EXTRACT, I_PHI, I_FIELDADDR
+
+const CTX_IN = 1
+const CTX_OUT = 2
+const CTX_FIELD = 4
+
+const E_NONE = 0
+const E_NORMAL = 1
+const E_CTX = 2
+const E_HTTP = 3
+
+type R:
+  valid: {Str: Bool}          # currentFact: key -> Valid
+  funcs: {Str: [Str]}         # key -> Funcs (invalid ones)
+  entry: {Str: Int}           # the "entry:" facts
+  keys: {Int: Str}            # function -> RelString
+  imp: {Str: {Str: [Str]}}    # imported packages' invalid facts: path -> key -> Funcs
+  roots: {Str: Bool}
+  report: Bool
+  gover: Int
+  out: [pkg.Issue]
+
+fn pkg_root(p: Str) -> Str:
+  let arr = p.split("/")
+  if arr.len < 3: return arr[0] + ""
+  if arr[0].find(".") < 0: return arr[0] + ""
+  return arr[0] + "/" + arr[1] + "/" + arr[2]
+
+# a package path without go list's test-variant suffix
+fn clean_path(p: Str) -> Str:
+  let sp = p.find(" [")
+  if sp > 0: return p[0..sp]
+  return p + ""
+
+# RelString(nil) with test-variant suffixes dropped
+fn clean_key(k: Str) -> Str:
+  var out = ""
+  var i = 0
+  while i < k.len:
+    if k[i] == ' ' and i + 1 < k.len and k[i + 1] == '[':
+      var j = i + 2
+      while j < k.len and k[j] != ']': j += 1
+      i = j + 1
+      continue
+    out += k[i..i + 1]
+    i += 1
+  return out
+
+fn key_of(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int) -> Str:
+  if f in r.keys: return r.keys[f] + ""
+  let k = clean_key(gossa.fn_rel(&g, fs, s, f, -1))
+  r.keys[f] = k + ""
+  return k
+
+fn is_ctx(var g: tc.Prog, t: Int) -> Bool:
+  if t <= 0: return false
+  var x = t
+  if g.tk[x] == tc.TY_PTR: x = g.ta[x]
+  return named(g, x, "context", "Context")
+
+fn named(g: tc.Prog, t: Int, path: Str, name: Str) -> Bool:
+  if t <= 0 or g.tk[t] != tc.TY_NAMED: return false
+  var o = g.ta[t]
+  if g.oorig[o] >= 0: o = g.oorig[o]
+  if g.oname[o] != name or g.opkg[o] < 0: return false
+  return clean_path(g.pk[g.opkg[o]].path) == path
+
+# whether package pi imports path directly: buildssa creates only the direct imports, so contextcheck
+# finds context.Context (or net/http's types) only then (getRequiedType)
+fn imports(g: tc.Prog, pi: Int, path: Str) -> Bool:
+  for fi in 0..g.pk[pi].imps.len:
+    for imp in g.pk[pi].imps[fi]:
+      if tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[imp]]]) == path: return true
+  return false
+
+fn is_http_req(g: tc.Prog, t: Int) -> Bool:
+  return t > 0 and g.tk[t] == tc.TY_PTR and named(g, g.ta[t], "net/http", "Request")
+
+fn live_refs(s: S, v: Int) -> [Int]:
+  var out: [Int] = []
+  if not gossa.has_refs(s, v): return out
+  for x in s.refs[v]:
+    if not s.vdead[x]: out.push(x)
+  return out
+
+fn is_call(s: S, i: Int) -> Bool:
+  let kd = s.vk[i]
+  return kd == I_CALL or kd == I_GO or kd == I_DEFER
+
+# ---- the analysis
+
+fn new_r(roots: {Str: Bool}, report: Bool, gover: Int) -> R:
+  var rs: {Str: Bool} = {}
+  for k in roots: rs[k + ""] = true
+  return R({}, {}, {}, {}, {}, rs, report, gover, [])
+
+# run: the package's functions; with report, its issues in r.out
+fn run_pkg(var g: tc.Prog, fs: Fs, s: S, var r: R, funcs: [Int], srcs: [Str]):
+  var tmp: [Int] = []
+  var tmp_tp: [Int] = []
+  for f in funcs:
+    let key = key_of(&g, fs, s, &r, f)
+    if key in r.valid: continue
+    let et = entry_type(&g, fs, s, &r, f, srcs)
+    if et == E_NORMAL:
+      if has_value(&g, fs, s, &r, key, f): continue
+      var checking: {Str: Bool} = {}
+      checking[key] = true
+      let v = check_without(&g, fs, s, &r, f, &checking, srcs)
+      set_fact(&r, key, v, [s.fns[f].name + ""])
+      continue
+    if et == E_CTX or et == E_HTTP:
+      tmp.push(f)
+      tmp_tp.push(et)
+  for i in 0..tmp.len: check_with(&g, fs, s, &r, tmp[i], tmp_tp[i], srcs)
+
+fn set_fact(var r: R, key: Str, valid: Bool, add: [Str]):
+  r.valid[key] = valid
+  if valid:
+    if key in r.funcs: r.funcs.remove(key)
+    return
+  var names: [Str] = []
+  if key in r.funcs:
+    for x in r.funcs[key]: names.push(x + "")
+  for x in add: names.push(x + "")
+  r.funcs[key] = names
+
+# getValue: whether a fact for key is known (this package's, or the function's package's)
+fn has_value(var g: tc.Prog, fs: Fs, s: S, var r: R, key: Str, f: Int) -> Bool:
+  if key in r.valid: return true
+  let ip = imp_path(g, s, f)
+  if ip == "" or not (ip in r.imp): return false
+  return key in r.imp[ip]
+
+# the value's Valid and Funcs, when has_value
+fn value_valid(r: R, s: S, g: tc.Prog, key: Str, f: Int) -> Bool:
+  if key in r.valid: return r.valid[key]
+  let ip = imp_path(g, s, f)
+  if ip != "" and ip in r.imp and key in r.imp[ip]: return false
+  return true
+
+fn value_funcs(r: R, s: S, g: tc.Prog, key: Str, f: Int) -> [Str]:
+  var out: [Str] = []
+  if key in r.valid:
+    if key in r.funcs:
+      for x in r.funcs[key]: out.push(x + "")
+    return out
+  let ip = imp_path(g, s, f)
+  if ip != "" and ip in r.imp and key in r.imp[ip]:
+    for x in r.imp[ip][key]: out.push(x + "")
+  return out
+
+# The path whose facts f's come from (another package's function, with its facts loaded), "" for none.
+fn imp_path(g: tc.Prog, s: S, f: Int) -> Str:
+  if not s.fns[f].ext or s.fns[f].obj < 0: return ""
+  let opi = g.opkg[s.fns[f].obj]
+  if opi < 0 or opi == s.pi: return ""
+  return clean_path(g.pk[opi].path)
+
+# Loads the facts of f's package (when it's another package's function) into r.imp.
+fn load_imp(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int):
+  if not s.fns[f].ext or s.fns[f].obj < 0: return
+  let opi = g.opkg[s.fns[f].obj]
+  if opi < 0 or opi == s.pi: return
+  let path = clean_path(g.pk[opi].path)
+  if path in r.imp: return
+  var m: {Str: [Str]} = {}
+  if pkg_root(path) in r.roots and not g.pk[opi].std:
+    let sh = g.pfacts.get("C\n" + g.pk[opi].path) else dep_facts(&g, fs, opi, r.roots, r.gover)
+    for k in sh.value:
+      let tab = k.find("\t")
+      if tab < 0: continue
+      var fl: [Str] = []
+      let rest = k[tab + 1..k.len]
+      if rest.len > 0:
+        for x in rest.split("\n"): fl.push(x + "")
+      m[k[0..tab]] = fl
+  r.imp[path] = m
+
+# An imported package's invalid facts: "key\tF1\nF2..." -> 0
+fn dep_facts(var g: tc.Prog, fs: Fs, dep: Int, roots: {Str: Bool}, gover: Int) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  let bpi = depbody.package_body(&g, fs, dep)
+  if bpi < 0: return out
+  if not imports(g, bpi, "context"): return out
+  tc.check_bodies(&g, fs, bpi)
+  var srcs: [Str] = []
+  for x in g.pk[bpi].srcs: srcs.push(x + "")
+  var locals: [Int] = []
+  if bpi in g.body_locals:
+    for x in g.body_locals[bpi]: locals.push(x)
+  swap(&locals, &g.locals)
+  var s = gossa.build_pkg(&g, fs, bpi, gover, true, srcs, false, true)
+  swap(&locals, &g.locals)
+  var r = new_r(roots, false, gover)
+  run_pkg(&g, fs, s, &r, t2.src_funcs(g, s), srcs)
+  for k in r.funcs:
+    out[k + "\t" + "\n".join(r.funcs[k])] = 0
+  return out
+
+# checkIsEntry
+fn entry_type(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int, srcs: [Str]) -> Int:
+  let key = "entry:" + key_of(&g, fs, s, &r, f)
+  if key in r.entry: return r.entry[key]
+  let et = entry_type0(&g, fs, s, f, srcs)
+  r.entry[key] = et
+  return et
+
+fn entry_type0(var g: tc.Prog, fs: Fs, s: S, f: Int, srcs: [Str]) -> Int:
+  var cin = false
+  var cout = false
+  for t in gossa.sig_params(&g, fs, s.fns[f].sig):
+    if is_ctx(&g, t):
+      cin = true
+      break
+  if not cin:
+    for v in s.fns[f].fvs:
+      if is_ctx(&g, s.vt[v]):
+        cin = true
+        break
+  for t in gossa.sig_results(&g, fs, s.fns[f].sig):
+    if is_ctx(&g, t):
+      cout = true
+      break
+  if cout: return E_NONE
+  if cin: return E_CTX
+  var reqctx = false
+  var skip = false
+  for c in doc_lines(g, s, f, srcs):
+    if nolint_prefix(c) and c.find("contextcheck") >= 0: skip = true
+    elif c.startswith("// @contextcheck(req_has_ctx)"): reqctx = true
+  if is_handler(&g, fs, s, f, reqctx): return E_HTTP
+  if skip: return E_NONE
+  return E_NORMAL
+
+# ^//\s?nolint:
+fn nolint_prefix(c: Str) -> Bool:
+  if not c.startswith("//"): return false
+  var i = 2
+  if i < c.len and (c[i] == ' ' or c[i] == '\t' or c[i] == '\n' or c[i] == '\r' or c[i] == 12 or c[i] == 11): i += 1
+  return c[i..c.len].startswith("nolint:")
+
+# The comments of the doc of the FuncDecl whose name is at f's position (only declared functions
+# and methods have one: analysisutil.File finds the file, then the FuncDecl by its name's position).
+fn doc_lines(g: tc.Prog, s: S, f: Int, srcs: [Str]) -> [Str]:
+  var out: [Str] = []
+  let pi = s.pi
+  var d = s.fns[f].node
+  if d < 0 and s.fns[f].obj >= 0 and s.fns[f].target >= 0:
+    let o = s.fns[f].obj
+    if g.opkg[o] == pi: d = g.odecl[o]
+  if d < 0 or s.fns[f].ext or g.pk[pi].t.k[d] != ast.N_FUNCDECL: return out
+  let fi = g.pk[pi].t.file[d]
+  if fi < 0 or fi >= srcs.len: return out
+  let src = srcs[fi]
+  # (the comment lines right above the declaration's line: go/parser's lead comment group)
+  var ls = g.pk[pi].t.pos[d]
+  while ls > 0 and src[ls - 1] != '\n': ls -= 1
+  var lines: [Str] = []
+  var e = ls - 1
+  while e > 0:
+    var b = e
+    while b > 0 and src[b - 1] != '\n': b -= 1
+    let text = src[b..e].strip()
+    if not text.startswith("//"): break
+    lines.push(text + "")
+    e = b - 1
+  var i = lines.len - 1
+  while i >= 0:
+    out.push(lines[i] + "")
+    i -= 1
+  return out
+
+fn is_handler(var g: tc.Prog, fs: Fs, s: S, f: Int, reqctx: Bool) -> Bool:
+  if not imports(g, s.pi, "net/http"): return false
+  let ps = gossa.sig_params(&g, fs, s.fns[f].sig)
+  var has_req = false
+  for t in ps:
+    if is_http_req(g, t):
+      has_req = true
+      break
+  if not has_req: return false
+  if reqctx: return true
+  # (isHttpResType compares the ResponseWriter type with itself: any first parameter)
+  if gossa.sig_results(&g, fs, s.fns[f].sig).len == 0 and ps.len == 2 and is_http_req(g, ps[1]): return true
+  return s.fns[f].blocks.len > 0 and http_req_ctx(&g, fs, s, f).len > 0
+
+# getHttpReqCtx: the results of r.Context() calls on the function's *http.Request parameters
+fn http_req_ctx(var g: tc.Prog, fs: Fs, s: S, f: Int) -> [Int]:
+  var rets: [Int] = []
+  if not imports(g, s.pi, "net/http"): return rets
+  var checked: {Int: Bool} = {}
+  var work: [Int] = []
+  var waddr: [Bool] = []
+  for p in s.fns[f].params:
+    if is_http_req(g, s.vt[p]):
+      work.push(p)
+      waddr.push(false)
+  var wi = 0
+  while wi < work.len:
+    let val = work[wi]
+    let from_addr = waddr[wi]
+    wi += 1
+    if val < 0 or not gossa.has_refs(s, val) or val in checked: continue
+    checked[val] = true
+    for ins in live_refs(s, val):
+      let kd = s.vk[ins]
+      if is_call(s, ins):
+        if s.vops[ins].len != 2: continue
+        if call_ctx_type(&g, s, ins) & CTX_OUT != CTX_OUT: continue
+        let cf = callee(s, ins)
+        if cf < 0 or s.fns[cf].name != "Context": continue
+        if s.fns[cf].recv_t > 0: rets.push(ins)
+      elif kd == I_STORE:
+        if not from_addr:
+          work.push(s.vops[ins][0])
+          waddr.push(true)
+      elif kd == I_UNOP or kd == I_PHI:
+        work.push(ins)
+        waddr.push(false)
+  return rets
+
+# getCallInstrCtxType
+fn call_ctx_type(var g: tc.Prog, s: S, c: Int) -> Int:
+  var tp = 0
+  let ops = s.vops[c]
+  for i in 1..ops.len:
+    let v = ops[i]
+    if v < 0: continue
+    if is_ctx(&g, s.vt[v]):
+      if s.vk[v] == I_UNOP and s.vops[v].len > 0 and s.vops[v][0] >= 0 and s.vk[s.vops[v][0]] == I_FIELDADDR: tp = tp | CTX_FIELD
+      tp = tp | CTX_IN
+      break
+  if s.vk[c] == I_CALL:
+    let t = s.vt[c]
+    if is_ctx(&g, t): tp = tp | CTX_OUT
+    elif t > 0 and g.tk[t] == tc.TY_TUPLE:
+      for x in tc.tlist(g, t):
+        if is_ctx(&g, x):
+          tp = tp | CTX_OUT
+          break
+  return tp
+
+fn closure_ctx_type(var g: tc.Prog, s: S, c: Int) -> Int:
+  var tp = 0
+  let ops = s.vops[c]
+  for i in 1..ops.len:
+    let v = ops[i]
+    if v < 0: continue
+    if is_ctx(&g, s.vt[v]):
+      if s.vk[v] == I_UNOP and s.vops[v].len > 0 and s.vops[v][0] >= 0 and s.vk[s.vops[v][0]] == I_FIELDADDR: tp = tp | CTX_FIELD
+      tp = tp | CTX_IN
+      break
+  return tp
+
+# getCtxType: -1 for an instruction that is neither a call nor a closure
+fn ctx_type(var g: tc.Prog, s: S, ins: Int) -> Int:
+  if is_call(s, ins): return call_ctx_type(&g, s, ins)
+  if s.vk[ins] == I_MAKECLOSURE: return closure_ctx_type(&g, s, ins)
+  return -1
+
+# getFunction: a static callee, or a closure's function; -1 for none
+fn callee(s: S, ins: Int) -> Int:
+  if s.vk[ins] == I_MAKECLOSURE:
+    let fv = s.vops[ins][0]
+    if fv >= 0 and s.vk[fv] == V_FUNC: return s.vi[fv]
+    return -1
+  if s.vi[ins] >= 0: return -1
+  let v = s.vops[ins][0]
+  if v >= 0 and s.vk[v] == V_FUNC: return s.vi[v]
+  return -1
+
+fn fn_pos(s: S, f: Int) -> Int:
+  return s.vpos[s.fns[f].val]
+
+fn report_at(var r: R, s: S, f: Int, ins: Int, msg: Str):
+  if not r.report: return
+  var pos = s.vpos[ins]
+  if pos < 0: pos = fn_pos(s, f)
+  if pos < 0: return
+  r.out.push(pkg.Issue(s.fns[f].file, pos, "contextcheck", msg, r.out.len))
+
+# collectCtxRef: the calls and closures handed a context derived from the function's (ok false
+# after reporting a store or phi of a context that isn't)
+fn collect_refs(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int, http: Bool, var ref: {Int: Bool}) -> Bool:
+  var ok = true
+  var checked: {Int: Bool} = {}
+  var stores: [Int] = []
+  var phis: [Int] = []
+  var seen_ins: {Int: Bool} = {}
+  var work: [Int] = []
+  var waddr: [Bool] = []
+  if http:
+    for v in http_req_ctx(&g, fs, s, f):
+      work.push(v)
+      waddr.push(false)
+  else:
+    for p in s.fns[f].params:
+      if is_ctx(&g, s.vt[p]):
+        work.push(p)
+        waddr.push(false)
+    for p in s.fns[f].fvs:
+      if is_ctx(&g, s.vt[p]):
+        work.push(p)
+        waddr.push(false)
+  # (depth first, as the recursive checkRefs: a value's referrers in order)
+  check_refs(&g, s, work, waddr, &checked, &ref, &stores, &phis, &seen_ins)
+  for st in stores:
+    if not (s.vops[st][1] in checked):
+      report_at(&r, s, f, st, "Non-inherited new context, use function like `context.WithXXX` instead")
+      ok = false
+  for ph in phis:
+    for e in s.vops[ph]:
+      if not (e in checked):
+        report_at(&r, s, f, ph, "Non-inherited new context, use function like `context.WithXXX` instead")
+        ok = false
+  return ok
+
+fn check_refs(var g: tc.Prog, s: S, vals: [Int], addrs: [Bool], var checked: {Int: Bool}, var ref: {Int: Bool}, var stores: [Int], var phis: [Int], var seen_ins: {Int: Bool}):
+  for i in 0..vals.len: check_ref(&g, s, vals[i], addrs[i], &checked, &ref, &stores, &phis, &seen_ins)
+
+fn check_ref(var g: tc.Prog, s: S, val: Int, from_addr: Bool, var checked: {Int: Bool}, var ref: {Int: Bool}, var stores: [Int], var phis: [Int], var seen_ins: {Int: Bool}):
+  if val < 0 or not gossa.has_refs(s, val) or val in checked: return
+  checked[val] = true
+  for ins in live_refs(s, val):
+    let kd = s.vk[ins]
+    if is_call(s, ins):
+      ref[ins] = true
+      if call_ctx_type(&g, s, ins) & CTX_OUT != 0 and kd == I_CALL: check_ref(&g, s, ins, false, &checked, &ref, &stores, &phis, &seen_ins)
+    elif kd == I_STORE:
+      if from_addr:
+        if not (ins in seen_ins):
+          seen_ins[ins] = true
+          stores.push(ins)
+      else: check_ref(&g, s, s.vops[ins][0], true, &checked, &ref, &stores, &phis, &seen_ins)
+    elif kd == I_UNOP: check_ref(&g, s, ins, false, &checked, &ref, &stores, &phis, &seen_ins)
+    elif kd == I_MAKECLOSURE:
+      let ops = s.vops[ins]
+      for j in 1..ops.len:
+        if ops[j] >= 0 and is_ctx(&g, s.vt[ops[j]]):
+          ref[ins] = true
+          break
+    elif kd == I_EXTRACT:
+      if is_ctx(&g, s.vt[ins]): check_ref(&g, s, ins, false, &checked, &ref, &stores, &phis, &seen_ins)
+    elif kd == I_PHI:
+      if not (ins in seen_ins):
+        seen_ins[ins] = true
+        phis.push(ins)
+      check_ref(&g, s, ins, false, &checked, &ref, &stores, &phis, &seen_ins)
+
+fn reverse_join(xs: [Str]) -> Str:
+  var parts: [Str] = []
+  var i = xs.len - 1
+  while i >= 0:
+    parts.push(xs[i] + "")
+    i -= 1
+  return "->".join(parts)
+
+# checkFuncWithCtx
+fn check_with(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int, tp: Int, srcs: [Str]):
+  let http = tp == E_HTTP
+  var ref: {Int: Bool} = {}
+  if not collect_refs(&g, fs, s, &r, f, http, &ref): return
+  for b in s.fns[f].blocks:
+    for ins in s.bins[b]:
+      if s.vdead[ins]: continue
+      let ct = ctx_type(&g, s, ins)
+      if ct < 0: continue
+      if ct & CTX_OUT != 0: continue
+      if ct & CTX_IN != 0 and not (ins in ref):
+        if http: report_at(&r, s, f, ins, "Non-inherited new context, use function like `context.WithXXX` or `r.Context` instead")
+        else: report_at(&r, s, f, ins, "Non-inherited new context, use function like `context.WithXXX` instead")
+      let ff = callee(s, ins)
+      if ff < 0: continue
+      load_imp(&g, fs, s, &r, ff)
+      let key = key_of(&g, fs, s, &r, ff)
+      if has_value(&g, fs, s, &r, key, ff) and not value_valid(r, s, g, key, ff):
+        let msg = "Function `" + reverse_join(value_funcs(r, s, g, key, ff)) + "` should pass the context parameter"
+        if s.vpos[ins] >= 0: report_at(&r, s, f, ins, msg)
+        elif r.report and not s.fns[ff].ext and fn_pos(s, ff) >= 0: r.out.push(pkg.Issue(s.fns[ff].file, fn_pos(s, ff), "contextcheck", msg, r.out.len))
+
+# checkFuncWithoutCtx: whether f hands no context on (its fact's Valid)
+fn check_without(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int, var checking: {Str: Bool}, srcs: [Str]) -> Bool:
+  var ret = true
+  let org = key_of(&g, fs, s, &r, f)
+  var seted = false
+  for b in s.fns[f].blocks:
+    for ins in s.bins[b]:
+      if s.vdead[ins]: continue
+      let ct = ctx_type(&g, s, ins)
+      if ct < 0: continue
+      if ct & CTX_OUT != 0: continue
+      if ct & CTX_IN != 0 and ct & CTX_FIELD == 0: ret = false
+      let ff = callee(s, ins)
+      if ff < 0: continue
+      load_imp(&g, fs, s, &r, ff)
+      let key = key_of(&g, fs, s, &r, ff)
+      if has_value(&g, fs, s, &r, key, ff):
+        if not value_valid(r, s, g, key, ff):
+          ret = false
+          if not seted:
+            seted = true
+            set_fact(&r, org, false, value_funcs(r, s, g, key, ff))
+        continue
+      if key.endswith("$thunk") or key.endswith("$bound"): continue
+      if entry_type(&g, fs, s, &r, ff, srcs) == E_NORMAL:
+        if s.fns[ff].blocks.len == 0: continue
+        if key in checking: continue
+        checking[key] = true
+        let valid = check_without(&g, fs, s, &r, ff, &checking, srcs)
+        set_fact(&r, key, valid, [s.fns[ff].name + ""])
+        if not valid and not seted:
+          seted = true
+          set_fact(&r, org, false, value_funcs(r, s, g, key, ff))
+        if not valid: ret = false
+  return ret
+
+# The linted package's issues. (Without context.Context in the program upstream stops at once; here
+# no value has its type then, so nothing is found either.)
+fn run(var g: tc.Prog, fs: Fs, s: S, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var out: [pkg.Issue]):
+  if not imports(g, s.pi, "context"): return
+  var r = new_r(c.cc_roots, true, gover)
+  run_pkg(&g, fs, s, &r, t2.src_funcs(g, s), p.srcs)
+  for is in r.out: out.push(pkg.Issue(is.file, is.pos, "contextcheck", is.msg + "", out.len))
