@@ -18462,3 +18462,25 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Parallel loops' C builds without Vu's pool (branch vu-rsite)
+
+A program with an automatic parallel sum, search, pipeline or map emitted C that compiled only with
+`-DVU_PAR` (vu build's own flags): the helpers those loops call (`vu_red_nch_s`, `vu_par_run_try`,
+`vu_par_run_pipe`, `vu_find_hit`, `vu_pipe_n` and seven more) and the `vu_rsite` type were defined only
+in the runtime's VU_PAR block. A plain cc of `--emit-c` output failed (tests/run_macos.sh, zig's cross
+build to macOS: 8 of 16 builds, found by the Linux gate on CI, #77), and under `-fopenmp` without
+VU_PAR, as run_differential.sh audits the C, the calls had no declaration: gcc 13 (Ubuntu 24.04) warns
+about that rather than stopping, which likely accounts for much of that suite's "with C warnings" count
+on Linux (not yet checked there). Now: `vu_rsite` is defined outside the block, and outside VU_PAR (or
+under _OPENMP) single-thread versions run the loop's one chunk in order, as it is written; the
+`vu_par_run` fallback's guard matches.
+
+Checked: the C of every parallel-loop test (318 targeted tests with par, autopar, unordered, pipe,
+red or find in the name, valid/par.vu) and the examples, built with plain clang and no VU_PAR, run
+against vu build's binary: 250 same output and exit code, 6 different, all explained: four unordered
+Float sums (allowed to differ in the last bits; without the pool they come out as the loop is
+written), mandelbrot (the comparison build lacked vu's -ffp-contract=off; identical with it), and
+326_net_par (os.sleep inside a par loop is stopped through the pool's per-thread state; without the
+pool the loop runs in order and the check doesn't fire). Before the change, 78 of them didn't build.
+The compiler rebuilds to a fixed point. Not run: the full gate, Linux.
