@@ -1,0 +1,30 @@
+import wire
+# Checks wire.vu's Float <-> bits conversions on stdin's hex patterns against Python's struct.
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var bad = 0
+  for line in text.split("\n"):
+    if line == "": continue
+    let parts = line.split(" ")
+    let kind = parts[0]
+    let b = int(parts[1])?
+    if kind == "d":
+      let x = wire.f64_from(b)
+      let back = wire.f64_bits(x)
+      if back != b and x == x:
+        print("d {b} -> {x} -> {back}")
+        bad += 1
+    elif kind == "f":
+      let x = wire.f32_from(b)
+      let back = wire.f32_bits(x)
+      if back != b and x == x:
+        print("f {b} -> {x} -> {back}")
+        bad += 1
+    else:
+      # r: a double's bits, and the float32 bits C rounds it to
+      let want = int(parts[2])?
+      let got = wire.f32_bits(wire.f64_from(b))
+      if got != want and want & 0x7FFFFFFF <= 0x7F800000:
+        print("r {b}: {got} vs {want}")
+        bad += 1
+  print("{bad} bad")

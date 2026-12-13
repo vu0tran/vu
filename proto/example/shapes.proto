@@ -1,0 +1,19 @@
+syntax = "proto3";
+package shapes;
+
+enum Kind {
+  SQUARE = 0;
+  CIRCLE = 1;
+}
+
+message Point {
+  sint32 x = 1;
+  sint32 y = 2;
+}
+
+message Shape {
+  string name = 1;
+  Kind kind = 2;
+  Point center = 3;
+  repeated string tags = 4;
+}

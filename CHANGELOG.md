@@ -18462,3 +18462,39 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## vuproto: Protocol Buffers (2026-12-13)
+
+`proto/vuprotoc.vu` reads `.proto` files (proto3, and proto2's required, optional, defaults and
+packed options) and writes a Vu module: a struct per message, an enum per enum (with a variant for
+numbers it doesn't list), a oneof as an optional enum, `M_encode(m) -> [Byte]` and
+`M_decode(bs) -> M throws`. `proto/wire.vu` is the runtime. Vu has no way to see a Float's bits, so
+wire.vu computes them (and rounds a double to a float32, ties to even) from exact powers of two;
+`proto/tests/floats` checks 300,000 patterns against Python's `struct`. See `proto/README.md`.
+
+**Correctness, against protoc 3.21.7** (Python's protobuf isn't installed here; protoc's text format
+is the reference): 300 random messages of a schema with every scalar type, packed and unpacked
+repeated fields, maps of every key kind, oneofs, optional fields, nested, recursive and imported
+messages: 600 of 600 encodings byte-identical to protoc's (the Vu value encoded, and protoc's bytes
+decoded and encoded again), and every decode `==` the value built in Vu. Decoding the same bytes
+with a schema that knows 5 of the fields kept what protoc keeps (300 of 300). proto2 cases with a
+group to skip: byte-identical.
+
+**Attack rounds.**
+
+1. The first round trip: every negative float and double came out positive (`x.copysign(1.0)` is
+   x's magnitude; the sign test is `(1.0).copysign(x)`). The test generator's own mistake: it used
+   1e-45 as a float, which isn't one.
+2. Mutated messages, protoc and Vu asked whether each parses (`agree.py`): 4 of 500 disagreed.
+   protoc drops a 10-byte varint's bits past the 64th (Vu refused it); protoc reads a key as at most
+   5 bytes and keeps 32 bits of it (Vu read 10 bytes and refused field numbers past 2^29); Vu didn't
+   refuse field number 0. Fixed; then 3,000, 2,000 and 5,000 mutated messages: all agree.
+3. 60,000 mutated messages under ASan and UBSan: none crashed, every one that decoded re-encoded to
+   the same bytes. (A first version compared the decoded values with `==` and reported a NaN.)
+
+Found nothing more after round 3.
+
+**Speed** (`proto/bench/run.sh`: a 1,024-byte message of nested, repeated and string fields, 200,000
+times; instructions retired per message on an Apple M1 Max; the machine was loaded, so no wall times):
+encoding 16,300 (protoc's C++ 18,700; C written by hand for this message 9,500), decoding 33,500
+(C++ 85,700; the hand-written C 52,100, most of it malloc and free for every string).

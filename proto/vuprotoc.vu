@@ -134,6 +134,7 @@ type Field:
   packed: Int = -1      # [packed = ...]: -1 when not given
   dflt: Str = ""        # [default = ...]
   dflt_k: Str = ""
+  variant: Str = ""     # a oneof field's variant name
   kind: Str = ""        # after resolving: "scalar", "msg" or "enum"
   ref: Int = -1         # the message's or enum's index
 
@@ -482,6 +483,12 @@ fn resolve(var g: Gen, pkgs: [Str]) throws:
       let want = g.msgs[i].vu + "_" + camel(g.msgs[i].oneofs[j])
       let vu = claim(&g, want)
       g.msgs[i].oneof_vu.push(vu)
+  for i in 0..g.msgs.len:
+    for j in 0..g.msgs[i].fields.len:
+      if g.msgs[i].fields[j].oneof >= 0:
+        let want = g.msgs[i].vu + "_" + camel(g.msgs[i].fields[j].name)
+        let vu = claim(&g, want)
+        g.msgs[i].fields[j].variant = vu
   # Enum values: the value's own name, unless something else has it.
   for i in 0..g.enums.len:
     var seen: {Int: Bool} = {}
@@ -498,6 +505,15 @@ fn resolve(var g: Gen, pkgs: [Str]) throws:
         g.enums[i].vnames.push(got)
     let unk = claim(&g, g.enums[i].vu + "_Unknown")
     g.enums[i].unknown = unk
+  # The generated functions' names must not be types' or variants' names.
+  var fns: [Str] = []
+  for m in g.msgs:
+    for suffix in ["_write", "_encode", "_put", "_decode", "_get", "_merge"]: fns.push(m.vu + suffix)
+    for o in m.oneof_vu: fns.push(o + "_field")
+  for e in g.enums:
+    for suffix in ["_num", "_of", "_name"]: fns.push(e.vu + suffix)
+  for f in fns:
+    if f in g.taken: fail "the generated function {f} would have the name of a type or variant"
   for i in 0..g.msgs.len:
     let scope = g.msgs[i].full + ""
     for j in 0..g.msgs[i].fields.len:
@@ -862,7 +878,7 @@ fn gen_message(var o: Str, g: Gen, m: Msg):
   o += "      _: wire.skip(bs, &pos, end, key >>> 3, key & 7)?\n\n"
 
 fn variant(g: Gen, m: Msg, f: Field) -> Str:
-  return m.vu + "_" + camel(f.name)
+  return f.variant + ""
 
 fn main(fs: Fs) throws:
   let av = args()
