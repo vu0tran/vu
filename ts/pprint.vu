@@ -441,7 +441,10 @@ fn print_program(var p: P, root: Int) -> Doc:
   if cnt(p, root) == 0 and not has_rest: return none()
   var parts: [Doc] = [body]
   if has_rest:
-    if cnt(p, root) > 0: parts.push(hl())
+    if cnt(p, root) > 0:
+      parts.push(hl())
+      let xs = items(p, root)
+      if next_line_empty(p, end_of(p, xs[xs.len - 1])): parts.push(hl())
     parts.push(rest)
   parts.push(hl())
   return cat(parts)
@@ -472,7 +475,11 @@ fn stmt_list(var p: P, l: Int, endpos: Int) -> Doc:
   if endpos > 0:
     let dg = dangling(&p, endpos)
     if some(dg):
-      if not first: parts.push(hl())
+      if not first:
+        parts.push(hl())
+        var li = xs.len - 1
+        while li >= 0 and k(p, xs[li]) == ast.N_EMPTY: li -= 1
+        if li >= 0 and next_line_empty(p, end_of(p, xs[li])): parts.push(hl())
       parts.push(dg)
   return cat(parts)
 
@@ -482,7 +489,7 @@ fn pr(var p: P, n0: Int) -> Doc:
   if n <= 0: return none()
   # comments before the node that nothing printed yet: its leading comments
   var lc = none()
-  if p.ci < p.cst.len and p.cst[p.ci] < p.t.nd[n0].pos: lc = leading(&p, p.t.nd[n0].pos)
+  if p.ci < p.cst.len and p.cst[p.ci] < p.t.nd[n].pos: lc = leading(&p, p.t.nd[n].pos)
   p.stack.push(n)
   var doc = pr_node(&p, n)
   if needs_parens(p, n):
@@ -3242,7 +3249,7 @@ fn pr_jsx(var p: P, n: Int) -> Doc:
       var is_arg = false
       for a in items(p, p.t.nd[call].c):
         if un(p, a) == par: is_arg = true
-      while si >= 0 and p.stack[si] == call: si -= 1
+      while si >= 0 and k(p, p.stack[si]) != ast.N_JSXEXPR and p.t.nd[p.stack[si]].pos == p.t.nd[call].pos: si -= 1
       if is_arg and si >= 0 and k(p, p.stack[si]) == ast.N_JSXEXPR: brk = true
   return grpb(cat([ifb(tx("("), none()), ind(cat([sl(), d])), sl(), ifb(tx(")"), none())]), brk)
 
@@ -3430,6 +3437,8 @@ fn jsx_open(var p: P, n: Int) -> Doc:
     if k(p, a) == ast.N_JSXATTR and p.t.nd[a].b > 0 and k(p, p.t.nd[a].b) == ast.N_STR and raw(p, p.t.nd[a].b).find("\n") >= 0: any_nl = true
     ad.push(ln())
     ad.push(pr(&p, a))
+    let tr = trailing(&p, end_of(p, a))
+    if some(tr): ad.push(tr)
   var parts: [Doc] = [tx("<"), name, ind(cat(ad))]
   if selfc:
     parts.push(ln())
