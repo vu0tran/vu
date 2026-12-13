@@ -825,7 +825,16 @@ fn ref_pats(ids: {Str: Int}) -> [Str]:
   return r
 
 fn c_fn_name(sig: Str) -> Str:
-  let p = sig.find("(", 0)
+  # (past any __attribute__((...)) first: a par loop's body is declared noinline, and its name read as
+  # "__attribute__" kept it out of ffi_reach's graph, so C called in it was never checked)
+  var from = 0
+  var at = sig.find("__attribute__((", 0)
+  while at >= 0:
+    let e = sig.find("))", at)
+    if e < 0: return ""
+    from = e + 2
+    at = sig.find("__attribute__((", from)
+  let p = sig.find("(", from)
   if p <= 0: return ""
   var a = p
   while a > 0 and is_name_char(sig[a - 1]): a -= 1

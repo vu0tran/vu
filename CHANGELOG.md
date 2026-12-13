@@ -12392,6 +12392,15 @@ build.sh reached a fixed point at every commit.
   is macOS arm64 asm, and the rest is plain C.
 
 The whole targeted suite (tests/run_targeted.sh) passed 1,792 programs with 0 failures.
+**Also: C called inside a par loop was no longer stopped** (found by #77's Linux gate: ffi tests 09, 37 and
+46 exited 0). A par loop's body is its own `noinline` function, and `c_fn_name` took the name before
+the signature's first `(`: `__attribute__` for that function. So the body was missing from
+`ffi_reach`'s call graph, and the functions it called were marked `VU_FFI_OFF`. `c_fn_name` now skips
+attributes. On this Mac (built without leak detection, which Apple's ASan lacks): the 11 par tests of
+tests/ffi (09, 37-46) give what their headers expect; run_ffi's check of which functions keep the
+check passes; run_quick autopar/parpipe/memo passed. The memo cache's base names come from the same
+function and were wrong the same way for noinline functions.
+
 ## Round 14C: the IndVarSimplify bug (branch vu-r14c)
 
 Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
