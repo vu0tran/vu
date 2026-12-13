@@ -1,0 +1,72 @@
+package b
+
+type In struct {
+	X int
+	Y string
+}
+
+type Out struct {
+	In
+	Z int
+}
+
+type P struct {
+	*In
+	W int
+}
+
+type Two struct {
+	Out
+	Q int
+}
+
+func F() {
+	o := Out{Z: 1}
+	o.X = 2
+	o.Y = "a"
+	_ = o
+
+	var v = Out{Z: 1,}
+	v.X = 3
+	_ = v
+
+	w := Out{Z: 1 /* , */}
+	w.X = 4
+	_ = w
+
+	p := P{W: 1}
+	p.X = 1
+	_ = p
+
+	n := Out{}
+	n.Z = 1
+	n.X = n.Z
+	_ = n
+
+	e := Out{}
+	e.In = In{X: 1}
+	_ = e
+
+	t := Two{Q: 1}
+	t.X = 1
+	t.Z = 2
+	_ = t
+
+	c := Out{In: In{X: 1}}
+	c.Y = "b"
+	_ = c
+
+	d := Out{Z: 1}
+	d.Z = 2
+	_ = d
+
+	x := Two{
+		Out: Out{
+			In: In{X: 1, Y: "z"},
+			Z:  3,
+		},
+		Q: 2,
+	}
+	_ = x
+	_ = Two{Out: Out{In: In{X: 1} /* c */}}
+}

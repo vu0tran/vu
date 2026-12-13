@@ -18323,6 +18323,52 @@ that fail the same way on main here today, in the gate run on main's compiler at
 AddressSanitizer refusing `detect_leaks` on macOS (run_modules, run_ffi, run_json), `--static` (run_cli)
 and selfhost's r22_13_chain_20000. CI is the check for those.
 
+## vgolint: contextcheck, embedlit and the settings that were ignored without a word (branch vu-golint-dropin)
+
+Goal: a team's own `.golangci.yml` gives the same output with vgolint as with golangci-lint 2.14.0.
+To find what real configs use, 247 `.golangci.*` files in the module cache were read; 79 are valid
+v2 configs (golangci-lint 2.14.0's `linters -c` accepts them). By use in those 79: contextcheck is
+enabled in 28 and modernize in 31; errcheck's `check-type-assertions` is set in 4 and `check-blank`
+in 1; unused's settings, `http-status-code-whitelist` and unqueryvet's unported settings in none.
+
+- **contextcheck** (kkHAIKE/contextcheck v1.1.6), the one linter of 2.14.0 vgolint didn't have, is
+  `t2_ctxcheck.vu` on the go/ssa port. Its facts cross packages the way golangci-lint's do: an
+  imported package in the main module gets them when its path's root (getPkgRoot: the first three
+  segments) is one of the linted packages' roots, worked out once per run from its bodies. A
+  package that doesn't import `context` itself gets no facts and no reports (buildssa creates only
+  the direct imports, so contextcheck doesn't find `context.Context`); the same goes for
+  `net/http` and the handler rules. Found on the way: depbody packages check their bodies lazily,
+  so the facts' SSA build first asks for every body (`tc.check_bodies`).
+- **modernize's embedlit**, its 26th analyzer (`T{U: U{f: v}}` to `T{f: v}`, and `t.f = v` after
+  `t := T{...}` moved into the literal; files at go1.27 or later), with its fixes.
+- **errcheck's `check-blank`, `check-type-assertions` and `verbose`** (v1.20.0's visitor:
+  checkAssignment, the type assertion's report, FuncName in the message) were read and ignored
+  without a warning; they are ported.
+- **staticcheck's `http-status-code-whitelist`** (ST1013) was ignored; it is read now, and ST1013
+  carries its fix ("Use http.X instead of N"), so `--fix` and the JSON's SuggestedFixes match.
+- What still isn't ported now says so: unused's six settings when set to other than their
+  defaults, and unqueryvet's `check-n1` (vgolint looked for a key named `check-n1-queries`, which
+  golangci-lint doesn't have) and `custom-rules`, give the "settings not implemented yet" warning
+  and fail strict runs (`CI=true`, `VGOLINT_REQUIRE_ALL`); ineffassign's `check-escaping-errors: true` too.
+- `golint/tools/parity.sh DIR ARGS...` runs both tools (text, then JSON) and compares stdout, stderr
+  and the exit code. Two new `tools/fixcases` (embedlit, ST1013 with a whitelist), their expected
+  files from golangci-lint.
+
+Checked against golangci-lint 2.14.0 (`--max-same-issues 0 --max-issues-per-linter 0`, a fresh
+cache each run): contextcheck on its own testdata, golangci-lint's, and cross-package cases
+(closures, methods, recursion, `go`/`defer`, http handlers, `//nolint`, external tests, a module
+with a two-segment path): 35 issues, text and JSON the same except one JSON Offset in a cgo file
+(a known vgolint-wide gap); on ten modules from the module cache whose dependencies are all there
+(expr, goccy/go-json, goccy/go-yaml, growthbook, lib/pq, go-openai, wazero, go-sse, chi, gorilla/mux):
+all the same (69 issues in all). go-json differed at first (2 issues golangci-lint doesn't give),
+which found the direct-import rule. errcheck: 5 configs over the settings' combinations, 23 to 39
+issues each, the same. embedlit: x/tools' testdata (36 issues) and a file of combine cases, the same
+issues and the same files after `--fix`. ST1013 with and without a whitelist, the same, `--fix` too.
+`tools/variants.sh` finds nothing; `tools/fixtest.sh`: 13 passed.
+
+Still not done, by use in the 79 configs: **wsl** (the deprecated v4 linter, enabled in 18; vgolint
+skips it with a warning), gocritic's ruleguard (3), and contextcheck's facts for a package in
+another module under the same root.
 ## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
 
 On this M1 Max, vknip on the generated monorepo (`knip/test/genmono.py DIR 100 300 0`: 32,944 files,

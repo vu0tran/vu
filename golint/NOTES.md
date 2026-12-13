@@ -76,7 +76,7 @@ this file says where things are. Keep it current when you move things.
 | `tail_a.vu` | the first batch: asasalint, bidichk, canonicalheader, cyclop, durationcheck, err113, errname, forbidigo, funlen, gocognit, goconst, godot (errorlint and exhaustive call out to `errorlint.vu`, `exhaustive.vu`); `names()` = `cfg.tail_a()`; `run_error` gives golangci-lint's runner error (exit 3) for a bad forbidigo pattern or godot exclude |
 | `rxsyn.vu` | Go's regexp/syntax Parse (Perl flags) and Regexp.String, for forbidigo's `(# comment)` messages |
 | `tail_b.vu`, `tail_b2.vu`, `exstruct.vu`, `dupl.vu`, `dupword.vu`, `errchkjson.vu` | the second batch (`cfg.tail_b()`): gochecknoinits .. gosmopolitan, decorder, embeddedstructfieldcheck (tail_b2), exhaustruct_v5 (exstruct), dupl (its suffix tree and SHA-1 grouping; issues with no column: `Issue.nocol`), dupword (Unicode tables in `dupword_data.vu`), errchkjson and containedctx |
-| `tail_c.vu`, `ginkgo.vu`, `modern.vu` | the third batch (`cfg.tail_c()`): arangolint, clickhouselint, grouper .. musttag; ginkgolinter; modernize (x/tools v0.50.0, one function per analyzer; `done()` lists the 25 ported, embedlit not) |
+| `tail_c.vu`, `ginkgo.vu`, `modern.vu` | the third batch (`cfg.tail_c()`): arangolint, clickhouselint, grouper .. musttag; ginkgolinter; modernize (x/tools v0.50.0, one function per analyzer; `done()` lists all 26; embedlit last in the file) |
 
 To find a check: `grep -n 'SA4006\|"S1002"' *.vu`.
 
@@ -98,6 +98,11 @@ generated tables, `t2_strcase` an ettle/strcase v0.2.0 port). `tail2.vu` is the 
   varnamelen), `build_err` (thelper's all-off fatal). `missing(c)` names settings not implemented
   (unqueryvet's N+1/injection/tx-leak checks), printed with the skipped-linter warning.
 - `needs_resolve(c)`: linters that read go/parser's object resolution (`p.pobj`, `p.pdecl`).
+- contextcheck is `t2_ctxcheck.vu` (an SSA linter of tail2's): run on the linted package's S; an
+  imported package's facts (only the invalid ones: key, call chain) come from `tc.Prog.pfacts` keyed
+  `"C\n"` + its path, computed by `dep_facts` on `depbody.package_body`'s checked copy with its own
+  gossa build. Whether a package gets facts follows getPkgRoot against `cfg.Cfg.cc_roots`, which
+  main fills from the walked folders before the workers start (`cc_roots`).
 - `t2.vu`: shared helpers: settings (`sstrs`, `sbool`, ...), `ty`, `pkg_path`, `nm`,
   `expr_string` (types.ExprString), `node_str`, `format_node_nopos` (format.Node with a fresh
   FileSet: every position on line 0, so go/printer keeps everything on one line; printer.vu's
@@ -219,6 +224,7 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `scen.sh DIR ARGS...` | one command line, both tools: stdout, stderr, exit code |
 | `bench2.sh DIR...`, `bench_edit.sh` | wall time, cold and cached; after editing one file |
 | `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py`, `gen_zx.py` | generated tables (`gen_zx.py ZXCVBN_DIR OUT.vu`: zxcvbn-go v1.0.4's word lists and keyboards for gosec's G101) |
+| `parity.sh DIR ARGS...` | `GCL=` golangci-lint, `VGL=` vgolint: both in DIR with ARGS, text then JSON, stdout, stderr and exit code compared (`OUT=` keeps the outputs) |
 | `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.

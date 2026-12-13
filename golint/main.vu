@@ -20,6 +20,7 @@ import ineff
 import tc
 import ssa
 import errcheck
+import t2_ctxcheck
 import unused
 import revive
 import gocritic
@@ -141,6 +142,27 @@ fn sc_dotw(c: cfg.Cfg) -> [Str]:
   if doc.is_set(c.d, v): return doc.strs_of(c.d, v)
   return ["simd/archsimd", "github.com/mmcloughlin/avo/build", "github.com/mmcloughlin/avo/operand", "github.com/mmcloughlin/avo/reg"]
 
+# unused's settings (and ineffassign's check-escaping-errors) that aren't ported, when set to something
+# other than their default
+fn unused_missing(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  if cfg.is_enabled(c, "ineffassign") and doc.bool_of(c.d, doc.get(c.d, cfg.lsettings(c, "ineffassign"), "check-escaping-errors"), false): out.push("ineffassign check-escaping-errors")
+  if not cfg.is_enabled(c, "unused"): return out
+  let s = cfg.lsettings(c, "unused")
+  let keys = ["field-writes-are-uses", "post-statements-are-reads", "exported-fields-are-used", "parameters-are-used", "local-variables-are-used", "generated-is-used"]
+  let dflt = [true, false, true, true, true, true]
+  for i in 0..keys.len:
+    let v = doc.get(c.d, s, keys[i])
+    if doc.is_set(c.d, v) and doc.bool_of(c.d, v, dflt[i]) != dflt[i]: out.push("unused " + keys[i])
+  return out
+
+# http-status-code-whitelist (ST1013), staticcheck's default unless set
+fn sc_httpw(c: cfg.Cfg) -> [Str]:
+  let s = cfg.lsettings(c, "staticcheck")
+  let v = doc.get(c.d, s, "http-status-code-whitelist")
+  if doc.is_set(c.d, v): return doc.strs_of(c.d, v)
+  return ["200", "400", "404", "500"]
+
 fn vet_default(name: Str) -> Bool:
   return name in ["appends", "asmdecl", "assign", "atomic", "bools", "buildtag", "cgocall", "composites", "copylocks", "defers", "directive", "errorsas", "framepointer", "httpresponse", "ifaceassert", "inline", "loopclosure", "lostcancel", "nilfunc", "printf", "shift", "sigchanyzer", "slog", "stdmethods", "stdversion", "stringintconv", "structtag", "testinggoroutine", "tests", "timeformat", "unmarshal", "unreachable", "unsafeptr", "unusedresult", "hostport", "waitgroup"]
 
@@ -237,7 +259,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   if rerr.len > 0: return Res(0, [], cnt, [RUN_ERR + rerr])
   if cfg.is_enabled(c, "errcheck"):
     let es = cfg.lsettings(c, "errcheck")
-    errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false))
+    errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false), doc.bool_of(c.d, doc.get(c.d, es, "check-blank"), false), doc.bool_of(c.d, doc.get(c.d, es, "check-type-assertions"), false), doc.bool_of(c.d, doc.get(c.d, es, "verbose"), false))
   if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues)
   if cfg.is_enabled(c, "revive"): revive.run(&g, fs, pi, p, c, &issues)
   var gw: [Str] = []
@@ -268,7 +290,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
         vet_ns.run(&g, fs, &vv, p, w.nodes, w.parent, von, vset, "")
         for is in vv.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
     if want_sc:
-      sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c))
+      sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c), sc_httpw(c))
       sc_g1.run(&g, fs, pi, p, &issues, gover, &w)
       sc_g2.run(&g, fs, pi, p, &issues, gover, w.nodes)
       sc_g3.run(&g, fs, pi, p, &issues, gover, w.nodes)
@@ -292,7 +314,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
       let us = cfg.lsettings(c, "unparam")
       unparam.run(&g, fs, &ss, p, doc.bool_of(c.d, doc.get(c.d, us, "check-exported"), false), &kw, &issues)
     # (last: it adds the functions named _ to the SSA)
-    if want_t2: tail2.run_ssa(&g, fs, &ss, p, c, &issues)
+    if want_t2: tail2.run_ssa(&g, fs, &ss, p, c, gover, &issues)
   if any_lints(c):
     # (the same walk when no file is generated: vet and staticcheck give its lists back as they were)
     if have_w and no_gen: lints.run(&g, fs, pi, p, c, &dict, w.nodes, &issues)
@@ -2031,7 +2053,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     exit(3)
   var sskip: [Str] = []
   if cfg.is_enabled(c, "gosec"): sskip = gosec.missing(c)
-  let t2skip = tail2.missing(c)
+  var t2skip = tail2.missing(c)
+  for m in unused_missing(c): t2skip.push(m + "")
   let t2err = tail2.run_err(c)
   if t2err != "":
     let qe = t2err.replace("\\", "\\\\").replace("\"", "\\\"")
@@ -2098,6 +2121,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
         let v = int(t[4..t.len]) else 0
         if v > gmax: gmax = v
     if gmax > 0: c.build_tags.push("@gover={gmax}")
+  if cfg.is_enabled(c, "contextcheck"): c.cc_roots = cc_roots(fs, o, pre)
   let shc = share(c)
   # as golangci-lint finds them: from the go command on PATH (setup-go, Homebrew, a GOPATH of its own)
   if ask_env:
@@ -2114,6 +2138,29 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     # A successful rewrite returns for a fresh compiler and lint pass.
     run_lint(fs, os, ffi, o, shc.share(), package_args, strict, true, goroot, modcache, [], false)?
   run_lint(fs, os, ffi, o, shc, package_args, strict, false, goroot, modcache, pre, not fix)?
+
+# contextcheck's roots of the linted packages (getPkgRoot of each import path: the module path and
+# the folders, as dir_specs names them)
+fn cc_roots(fs: Fs, o: Opts, pre: [load.Dir]) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  var probe = tc.new_prog("", "")
+  tc.read_gomod(fs, &probe, ".")
+  let modpath = probe.mod_path + ""
+  var dirs: [Str] = []
+  for d in pre: dirs.push(d.path + "")
+  if pre.len == 0:
+    var roots: [Str] = []
+    var recs: [Bool] = []
+    arg_roots(o, &roots, &recs)
+    for d in walk_roots(fs, roots, recs): dirs.push(d.path + "")
+  for d in dirs:
+    var ip = modpath + ""
+    if d != ".": ip = modpath + "/" + d
+    if (modpath == "std" or modpath == "cmd") and d != ".": ip = d + ""
+    if modpath == "cmd" and d != ".": ip = "cmd/" + d
+    out[t2_ctxcheck.pkg_root(ip)] = true
+    out[t2_ctxcheck.pkg_root(ip + "_test")] = true
+  return out
 
 fn go_output(os: Os, own cmd: [Str], own result: Chan[Str]):
   result.send(os.output(cmd) else "")
