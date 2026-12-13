@@ -1,6 +1,6 @@
 /* vugrep's glue: isatty, the number of cores, a folder's entries with their kinds (readdir's d_type,
    so no stat per entry), reading a file whole, and the byte scans the search does around a match
-   (memchr, memrchr, a newline count) so that a file is never split into lines. */
+   (memchr, packed-pair literal search, a newline count) so that a file is never split into lines. */
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
@@ -78,13 +78,8 @@ int64_t vg_lstart(const vu_str *s, int64_t i) {
     if (i <= 0) return 0;
     if (i > s->len) i = s->len;
     const char *d = (const char *)s->data;
-#ifdef __APPLE__
-    for (int64_t j = i - 1; j >= 0; j--) if (d[j] == '\n') return j + 1;
+    for (int64_t j = i - 1; j >= 0; j--) if (d[j] == '\n') return j + 1;   /* (lines are short; memrchr isn't everywhere) */
     return 0;
-#else
-    const char *q = memrchr(d, '\n', (size_t)i);
-    return q ? (int64_t)(q - d) + 1 : 0;
-#endif
 }
 
 /* the end of the line holding byte i: its newline's index, or the length */
