@@ -32,7 +32,10 @@ void vk_yield_if_ready(void) {
    the readers instead of opening files itself: the kernel serializes open (and each open is slow:
    about 27 us on an M1 Max), so more threads opening at once only make every open slower (38,000
    files took 0.35 s on 4 threads, 0.85 s on 10), while parsing a file takes a fraction of that. On
-   Linux, where open scales with threads, such a worker reads the next file itself. */
+   Linux, where open scales with threads, such a worker reads the next file itself.
+   Locks: the readers pick their next file under vkr_pmu, and an entry leaves the queued state (0)
+   by a compare-and-swap, so they don't wait on the workers, who take files under vkr_mu (a file's
+   text is handed over with its index: vk_job_text). Lock order: vkq_mu, vkr_mu, vkr_pmu. */
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -51,18 +54,19 @@ static size_t vkr_hcap = 0;
 static size_t *vkr_h = NULL;          /* open addressing: entry index + 1, 0 empty */
 static char *vkr_root = NULL;
 static size_t vkr_rlen = 0;
-static size_t vkr_held = 0;
+static atomic_size_t vkr_held = 0;
 static atomic_bool vkr_on = false;
 static bool vkr_fresh = false;        /* started and not yet joined to a queue */
 static pthread_mutex_t vkr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t vkr_pmu = PTHREAD_MUTEX_INITIALIZER;  /* the readers' picking */
 static pthread_cond_t vkr_cv = PTHREAD_COND_INITIALIZER;    /* a file read (for vk_take) */
 static pthread_cond_t vkr_wcv = PTHREAD_COND_INITIALIZER;   /* one more file to give out (for vk_job_next) */
-/* the readers' place in the queue's firsts (when joined), then in the rest */
+/* (vkr_pmu) the readers' place in the queue's firsts (when joined), then in the rest */
 static int64_t vkr_ifirst = 0, vkr_seq = 0;
 /* (joined to the queue) the files done reading, to give out, in the order they were done */
 static int64_t *vkr_ready = NULL;
 static int64_t vkr_rhead = 0, vkr_rtail = 0;
-static bool vkr_joined = false;
+static bool vkr_joined = false;       /* (changed with vkr_mu and vkr_pmu held) */
 static int vkr_alive = 0;            /* readers not done */
 static int64_t *vkq_first = NULL;     /* (the queue's, below: the readers' firsts too when joined) */
 static int64_t vkq_nfirst = 0, vkq_ifirst = 0;
@@ -87,15 +91,21 @@ static void vkr_settle(int64_t i) {
     vkr_ready[vkr_rtail++] = i;
     pthread_cond_signal(&vkr_wcv);   /* (one file: one worker, not all of them) */
 }
-/* (vkr_mu held) the next file to read, -1 when none is left */
-static int64_t vkr_pick(void) {
+static int vkr_st(int64_t i) { return __atomic_load_n(&vkr_e[i].st, __ATOMIC_ACQUIRE); }
+/* an entry out of the queued state (to `to`): false when another thread had it first */
+static bool vkr_claim(int64_t i, int to) {
+    int z = 0;
+    return __atomic_compare_exchange_n(&vkr_e[i].st, &z, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+/* (vkr_pmu held) the next file to read, claimed (its state set to `to`); -1 when none is left */
+static int64_t vkr_pick(int to) {
     while (vkr_joined && vkr_ifirst < vkq_nfirst) {
         int64_t i = vkq_first[vkr_ifirst++];
-        if (vkr_e[i].st == 0) return i;
+        if (vkr_st(i) == 0 && vkr_claim(i, to)) return i;
     }
     while (vkr_seq < vkr_n) {
         int64_t i = vkr_seq++;
-        if (vkr_e[i].st == 0) return i;
+        if (vkr_st(i) == 0 && vkr_claim(i, to)) return i;
     }
     return -1;
 }
@@ -103,15 +113,20 @@ static void *vkr_run(void *arg) {
     (void)arg;
     char path[4096];
     for (;;) {
-        pthread_mutex_lock(&vkr_mu);
-        int64_t i;
-        for (;;) {
-            i = vkr_pick();
-            if (i < 0 || vkr_held < vkr_cap) break;
-            vkr_e[i].st = 4;   /* (past the cap: the worker's) */
+        pthread_mutex_lock(&vkr_pmu);
+        int64_t i = vkr_pick(1);
+        pthread_mutex_unlock(&vkr_pmu);
+        if (i >= 0 && atomic_load_explicit(&vkr_held, memory_order_relaxed) >= vkr_cap) {
+            /* (past the cap: the worker's) */
+            pthread_mutex_lock(&vkr_mu);
+            __atomic_store_n(&vkr_e[i].st, 4, __ATOMIC_RELEASE);
             vkr_settle(i);
+            pthread_cond_broadcast(&vkr_cv);
+            pthread_mutex_unlock(&vkr_mu);
+            continue;
         }
         if (i < 0) {
+            pthread_mutex_lock(&vkr_mu);
             /* (VKNIP_PHASES: when the last reader is done, as vknip's phases are timed) */
             if (--vkr_alive == 0) pthread_cond_broadcast(&vkr_wcv);
             if (vkr_alive == 0 && getenv("VKNIP_PHASES")) {
@@ -123,8 +138,6 @@ static void *vkr_run(void *arg) {
             return NULL;
         }
         vkr_ent *e = &vkr_e[i];
-        e->st = 1;
-        pthread_mutex_unlock(&vkr_mu);
         bool ok = false;
         char *buf = NULL;
         size_t len = 0;
@@ -158,8 +171,8 @@ static void *vkr_run(void *arg) {
             if (fd >= 0) close(fd);
         }
         pthread_mutex_lock(&vkr_mu);
-        if (ok) { e->buf = buf; e->len = len; e->st = 2; vkr_held += len; }
-        else { free(buf); e->st = 4; }   /* (the worker reads it, and reports the error as it would) */
+        if (ok) { e->buf = buf; e->len = len; atomic_fetch_add(&vkr_held, len); __atomic_store_n(&e->st, 2, __ATOMIC_RELEASE); }
+        else { free(buf); __atomic_store_n(&e->st, 4, __ATOMIC_RELEASE); }   /* (the worker reads it, and reports the error as it would) */
         vkr_settle(i);
         pthread_cond_broadcast(&vkr_cv);
         pthread_mutex_unlock(&vkr_mu);
@@ -224,19 +237,28 @@ vu_str vk_take(const vu_str *path) {
     if (!atomic_load(&vkr_on)) return vu_str_from("\0", 1);
     pthread_mutex_lock(&vkr_mu);
     vkr_ent *e = vkr_find((const char *)path->data, (size_t)path->len);
-    if (!e || e->st == 3) { pthread_mutex_unlock(&vkr_mu); return vu_str_from("\0", 1); }
-    while (e->st == 1) pthread_cond_wait(&vkr_cv, &vkr_mu);
-    if (e->st != 2) {
-        if (e->st == 0) vkr_settle(e - vkr_e);   /* (the queue still gives it out) */
-        e->st = 3;
+    int64_t i = e ? e - vkr_e : -1;
+    for (;;) {
+        if (!e || vkr_st(i) == 3) { pthread_mutex_unlock(&vkr_mu); return vu_str_from("\0", 1); }
+        if (vkr_st(i) == 1) { pthread_cond_wait(&vkr_cv, &vkr_mu); continue; }
+        if (vkr_st(i) == 0) {
+            if (!vkr_claim(i, 3)) continue;   /* (a reader has it now) */
+            vkr_settle(i);   /* (the queue still gives it out) */
+            pthread_mutex_unlock(&vkr_mu);
+            return vu_str_from("\0", 1);
+        }
+        break;
+    }
+    if (vkr_st(i) != 2) {
+        __atomic_store_n(&e->st, 3, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&vkr_mu);
         return vu_str_from("\0", 1);
     }
     char *buf = e->buf;
     size_t len = e->len;
     e->buf = NULL;
-    e->st = 3;
-    vkr_held -= len;
+    __atomic_store_n(&e->st, 3, __ATOMIC_RELEASE);
+    atomic_fetch_sub(&vkr_held, len);
     pthread_mutex_unlock(&vkr_mu);
     vu_str r = vu_str_from(buf ? buf : "", (int64_t)len);
     free(buf);
@@ -273,16 +295,39 @@ void vk_jobs_init(const vu_str *paths) {
     vkq_first = NULL;
     vkq_n = n; vkq_seq = 0; vkq_given = 0; vkq_nfirst = vkq_ifirst = 0;
     pthread_mutex_lock(&vkr_mu);
-    vkr_joined = vkr_fresh && n == vkr_n && !getenv("VKNIP_NO_JOIN");
+    pthread_mutex_lock(&vkr_pmu);
+    bool joined = vkr_fresh && n == vkr_n && !getenv("VKNIP_NO_JOIN");
     vkr_fresh = false;
-    if (vkr_joined) {
+    if (joined) {
         vkr_ready = malloc(sizeof(int64_t) * (size_t)(n > 0 ? n : 1));
         vkr_rhead = vkr_rtail = 0;
+        /* (the files settled so far: those settled later go to the list as they settle) */
         for (int64_t i = 0; i < n; i++)
-            if (vkr_e[i].st != 0 && vkr_e[i].st != 1) vkr_ready[vkr_rtail++] = i;
+            if (vkr_st(i) != 0 && vkr_st(i) != 1) vkr_ready[vkr_rtail++] = i;
     }
+    vkr_joined = joined;
+    pthread_mutex_unlock(&vkr_pmu);
     pthread_mutex_unlock(&vkr_mu);
     pthread_mutex_unlock(&vkq_mu);
+}
+/* (joined) the text of the file vk_job_next gave this thread last (vk_job_text) */
+static __thread char *vkq_tbuf = NULL;
+static __thread size_t vkq_tlen = 0;
+static __thread bool vkq_thave = false;
+/* (vkr_mu held) file i given out: its text, when read, kept for vk_job_text */
+static int64_t vkq_give(int64_t i) {
+    vkq_taken[i] = 1;
+    vkq_given++;
+    vkr_ent *e = &vkr_e[i];
+    if (vkr_st(i) == 2) {
+        vkq_tbuf = e->buf;
+        vkq_tlen = e->len;
+        vkq_thave = true;
+        e->buf = NULL;
+        atomic_fetch_sub(&vkr_held, e->len);
+    }
+    __atomic_store_n(&e->st, 3, __ATOMIC_RELEASE);
+    return i;
 }
 /* (joined) the next index to parse; vkr_mu held */
 static int64_t vkq_next_joined(void) {
@@ -291,19 +336,20 @@ static int64_t vkq_next_joined(void) {
         while (vkq_ifirst < vkq_nfirst && vkq_taken[vkq_first[vkq_ifirst]]) vkq_ifirst++;
         for (int64_t j = vkq_ifirst; j < vkq_nfirst && j < vkq_ifirst + 64; j++) {
             int64_t i = vkq_first[j];
-            int st = vkr_e[i].st;
-            if (!vkq_taken[i] && st != 0 && st != 1) { vkq_taken[i] = 1; vkq_given++; return i; }
+            int st = vkr_st(i);
+            if (!vkq_taken[i] && st != 0 && st != 1) return vkq_give(i);
         }
         while (vkr_rhead < vkr_rtail) {
             int64_t i = vkr_ready[vkr_rhead++];
-            if (!vkq_taken[i]) { vkq_taken[i] = 1; vkq_given++; return i; }
+            if (!vkq_taken[i]) return vkq_give(i);
         }
         if (vkq_given >= vkq_n) return -1;
 #ifndef __APPLE__
         /* (opening scales here: the next file not being read is this worker's to read) */
-        int64_t i = vkr_pick();
+        pthread_mutex_lock(&vkr_pmu);
+        int64_t i = vkr_pick(3);
+        pthread_mutex_unlock(&vkr_pmu);
         if (i >= 0) {
-            vkr_e[i].st = 3;
             vkq_taken[i] = 1;
             vkq_given++;
             return i;
@@ -330,9 +376,20 @@ vu_str vk_job_path(int64_t i) {
     if (i < 0 || i >= vkq_n || !vkq_poff) return vu_str_from("", 0);
     return vu_str_from(vkq_paths + vkq_poff[i], vkq_poff[i + 1] - vkq_poff[i] - 1);
 }
+/* the text of the file vk_job_next just gave this thread, when it was read ahead; "\0" otherwise
+   (then vk_take, or the worker reads it) */
+vu_str vk_job_text(void) {
+    if (!vkq_thave) return vu_str_from("\0", 1);
+    vu_str r = vu_str_from(vkq_tbuf ? vkq_tbuf : "", (int64_t)vkq_tlen);
+    free(vkq_tbuf);
+    vkq_tbuf = NULL;
+    vkq_thave = false;
+    return r;
+}
 /* the next index to parse, -1 when every one was given out */
 int64_t vk_job_next(void) {
     int64_t r = -1;
+    if (vkq_thave) { free(vkq_tbuf); vkq_tbuf = NULL; vkq_thave = false; }   /* (one not asked for) */
     pthread_mutex_lock(&vkq_mu);
     if (vkr_joined) {
         pthread_mutex_unlock(&vkq_mu);
@@ -357,7 +414,7 @@ int64_t vk_job_next(void) {
 void vk_jobs_first(const vu_str *idxs) {
     pthread_mutex_lock(&vkq_mu);
     bool joined = vkr_joined;
-    if (joined) pthread_mutex_lock(&vkr_mu);
+    if (joined) { pthread_mutex_lock(&vkr_mu); pthread_mutex_lock(&vkr_pmu); }
     int64_t cnt = 0;
     for (int64_t i = 0; i < idxs->len; i++) if (idxs->data[i] == '\n') cnt++;
     int64_t *nf = malloc(sizeof(int64_t) * (size_t)(vkq_nfirst - vkq_ifirst + cnt + 1));
@@ -372,7 +429,7 @@ void vk_jobs_first(const vu_str *idxs) {
     }
     free(vkq_first);
     vkq_first = nf; vkq_nfirst = m; vkq_ifirst = 0;
-    if (joined) { vkr_ifirst = 0; pthread_mutex_unlock(&vkr_mu); }
+    if (joined) { vkr_ifirst = 0; pthread_mutex_unlock(&vkr_pmu); pthread_mutex_unlock(&vkr_mu); }
     pthread_mutex_unlock(&vkq_mu);
 }
 

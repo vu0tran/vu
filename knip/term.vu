@@ -14,6 +14,7 @@ extern "term_glue.c":
   fn vk_yield_if_ready(ffi: Ffi)
   fn vk_jobs_init(ffi: Ffi, paths: Str)
   fn vk_job_path(ffi: Ffi, i: Int) -> Str
+  fn vk_job_text(ffi: Ffi) -> Str
   fn vk_job_next(ffi: Ffi) -> Int
   fn vk_jobs_first(ffi: Ffi, idxs: Str)
   fn vk_readahead(ffi: Ffi, root: Str, paths: Str)
@@ -71,6 +72,10 @@ fn jobs_init(ffi: Ffi, paths: [Str]):
 # the path of the queue's file i
 fn job_path(ffi: Ffi, i: Int) -> Str:
   return vk_job_path(ffi, i)
+
+# the text of the file job_next just gave, when it was read ahead ("\0" otherwise: take, or read it)
+fn job_text(ffi: Ffi) -> Str:
+  return vk_job_text(ffi)
 
 fn job_next(ffi: Ffi) -> Int:
   return vk_job_next(ffi)

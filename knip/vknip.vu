@@ -6250,7 +6250,8 @@ fn spec_worker(fs: Fs, os: Os, ffi: Ffi, own root: Str, own tags: [Str], own res
     if i < 0: return
     let path = term.job_path(ffi, i)
     var tm: [Float] = []
-    let src = term.take(ffi, path)
+    var src = term.job_text(ffi)
+    if src.len == 1 and src[0] == 0: src = term.take(ffi, path)
     if not (src.len == 1 and src[0] == 0): res.send(Done(i, analyze_src(path, "", src, &kw, &t, tags, fn() => 0.0, &tm), []))
     else: res.send(Done(i, read_file(fs, root, path, "", "", &kw, &t, tags), []))
 
