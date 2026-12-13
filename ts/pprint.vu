@@ -604,7 +604,13 @@ fn pr_node(var p: P, n: Int) -> Doc:
   if kk == ast.N_JSXEXPR or kk == ast.N_JSXSPREAD: return pr_jsx_expr(&p, n)
   if kk == ast.N_AS or kk == ast.N_SATISFIES:
     let w = " as " if kk == ast.N_AS else " satisfies "
-    return cat([pr(&p, p.t.nd[n].a), tx(w), pr(&p, p.t.nd[n].b)])
+    let d = cat([pr(&p, p.t.nd[n].a), tx(w), pr(&p, p.t.nd[n].b)])
+    # a callee or member object: may break inside its parentheses
+    let par = parent(p)
+    let kp = k(p, par)
+    if (kp == ast.N_CALL or kp == ast.N_PROPACCESS or kp == ast.N_ELEMACCESS) and un(p, p.t.nd[par].a) == n:
+      return grp(cat([ind(cat([sl(), d])), sl()]))
+    return d
   if kk == ast.N_TYPEASSERT: return cat([tx("<"), pr(&p, p.t.nd[n].b), tx(">"), pr(&p, p.t.nd[n].a)])
   if kk == ast.N_TYPEOF: return cat([tx("typeof "), pr(&p, p.t.nd[n].a)])
   if kk == ast.N_VOIDEXPR: return cat([tx("void "), pr(&p, p.t.nd[n].a)])
@@ -1299,7 +1305,7 @@ fn pr_arrow(var p: P, n: Int) -> Doc:
   var tc = none()
   if el and p.o.trailing == 2: tc = ifb(tx(","), none())
   var tsl = none()
-  if el: tsl = sl()
+  if el or (k(p, parent(p)) == ast.N_JSXEXPR and not has_comment_in(p, p.t.nd[n].pos, p.t.nd[n].end)): tsl = sl()
   if same and cond_body:
     return grp(cat([head, tx(" "), grp(cat([ifb(none(), tx("(")), ind(cat([sl(), bd])), ifb(none(), tx(")")), tc, tsl]))]))
   if same:
@@ -1362,7 +1368,7 @@ fn type_args(var p: P, l: Int) -> Doc:
   for x in xs: printed.push(pr(&p, x))
   if xs.len == 1:
     let kx = k(p, xs[0])
-    if kx == ast.N_TKW or kx == ast.N_TOBJ or kx == ast.N_TREF and cnt(p, p.t.nd[xs[0]].b) == 0 or kx == ast.N_TLIT:
+    if kx == ast.N_TKW or kx == ast.N_TOBJ or kx == ast.N_TREF and cnt(p, p.t.nd[xs[0]].b) == 0 or kx == ast.N_TLIT or (kx == ast.N_TUNION and should_hug_union(p, xs[0])):
       return cat([tx("<"), copy(printed[0]), tx(">")])
   return grp(cat([tx("<"), ind(cat([sl(), pdoc.djoin(cat([tx(","), ln()]), printed)])), sl(), tx(">")]))
 
@@ -2800,8 +2806,9 @@ fn should_hug_union(p: P, n: Int) -> Bool:
   var nkw = 0
   for x in xs:
     let kx = k(p, x)
-    if kx == ast.N_TOBJ: nobj += 1
-    elif kx == ast.N_TKW and (p.t.nd[x].f == scan.W_NULL or p.t.nd[x].f == scan.W_VOID or p.t.nd[x].f == scan.W_UNDEFINED): nkw += 1
+    if has_comment_in(p, p.t.nd[x].pos - 1, p.t.nd[x].end): return false
+    if kx == ast.N_TOBJ or kx == ast.N_TREF: nobj += 1
+    elif kx == ast.N_TKW and (p.t.nd[x].f == scan.W_NULL or p.t.nd[x].f == scan.W_VOID): nkw += 1
     elif kx == ast.N_TLIT and k(p, p.t.nd[x].a) == ast.N_NULL: nkw += 1
   return nobj == 1 and nobj + nkw == xs.len
 
