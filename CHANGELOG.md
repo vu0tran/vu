@@ -18392,3 +18392,42 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Needless Str copies: counted, none removed (branch vu-idea-copies, a negative result)
+
+The idea: drop copies of a Str whose source isn't used again, copies into functions that only read,
+copies of temporaries, and fields passed by copy instead of by view. Before changing the compiler, the
+copies were counted where they run. `tools/copycount.sh PROG.vu OUT` (new) builds a program with
+every `vu_str_copy`/`vu_str_dup` wrapped in a counter keyed by the Vu line it comes from (the C's
+`#line`); `VU_CNT=FILE OUT ARGS` writes the counts. A copy of static or empty text (cap 0) is counted
+though it costs nothing, so these counts are upper bounds on real copies.
+
+| run | instructions retired | Str copies counted | top site |
+|---|---|---|---|
+| `vuc check compiler/vuc.vu` | 1.89 G (3 runs: 1.905, 1.885, 1.888) | 4.52 M | struct clones `vu_cp_S_Var` 0.84 M, `vu_cp_S_Node` 0.72 M; `copy_node` 0.52 M; `peek`'s `p.toks[j].k + ""` 0.41 M |
+| vlint `--threads=1` on 4000 .ts files (43 MB) | 4.96 G | 0.66 M | `rules.name_of` (`l.t.names[...] + ""`) 0.42 M; `parse.vu:213` 0.12 M |
+| vjq on a 35 MB array of 200k objects | 2.49 G | 1641 | builtin definitions parsed at startup |
+| examples/json.vu on the same file, printed back | 2.49 G | 0 | |
+
+What the counts say:
+
+- The compiler-inserted copies the idea targets (a last use moved, a read-only callee, a temporary)
+  are already gone on these hot paths: `move_place`/`str_last_use`, field moves at a struct's last use
+  (`fld_moves`) and the lending copies (`gen_vr_copies`, `gen_vl_copies`) handle them. vjq and the
+  json example make essentially no Str copies per element.
+- What remains is copies the Vu code asks for: `x + ""`, `copy_node`, and struct clones. In vlint,
+  `name_of` is called 636 times in the C, 403 of them already through its lending copy
+  (`fn_rules__name_of__v`); the other 233 calls keep or change the result, so they need it. Which of
+  those 233 are the hot ones wasn't measured (it needs a per-caller count, and a counting build of
+  vlint took over 20 minutes on the loaded machine).
+- Even counted in full, at an assumed 50-100 instructions for a short copy and its free (not
+  measured), vlint's 0.66 M copies are 0.7-1.3% of its instructions. The compiler's 4.5 M (many of
+  them empty fields of cloned Nodes and Vars, which cost nothing) are the only place a change could
+  show; the fix there is in the compiler's own source (cloning less), not in code generation.
+
+No compiler change was made, so no seed changed and no targeted tests were added. Not checked:
+vgolint and vknip (their counting builds didn't finish in the time; their C has 596 and 149
+`vu_str_dup` and 3063 and 2160 `vu_str_copy` sites, statically); per-caller counts; the real cost of
+a copy. One caveat: the scratchpad holding the JSON input was shared with another session, which
+rewrote the file, so the vjq and json rows may have run on a different 200k-object file than
+described (both still made no copies per element).
