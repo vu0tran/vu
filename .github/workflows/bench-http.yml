@@ -36,6 +36,11 @@ jobs:
           for test in hello json; do
             for t in 1 2; do
               cpus=0; [ $t = 2 ] && cpus=0,1
-              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vu vustd go goraw' }} | tee -a "$GITHUB_STEP_SUMMARY"
+              for v in base local claim both; do
+                pl=; wc=; [ $v = local -o $v = both ] && pl=1; [ $v = claim -o $v = both ] && wc=1
+                echo "variant $v" | tee -a "$GITHUB_STEP_SUMMARY"
+                VU_PLACE_LOCAL=$pl VU_WAKE_CLAIM=$wc TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh vu vustd | tee -a "$GITHUB_STEP_SUMMARY"
+              done
+              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh goraw | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done

@@ -261,6 +261,7 @@ static void vu_thread_tasks(vu_loop *L) {
 #endif
     vu_cur_task = &vu_base_task;
 }
+static bool vu_env_on(const char *name) { const char *e = getenv(name); return e && *e && strcmp(e, "0") != 0; }
 static void vu_tasks_init(void) {
     if (vu_cur_task) return;
     /* the first task operation, on the main thread: main is the first task */
@@ -268,9 +269,9 @@ static void vu_tasks_init(void) {
     __atomic_store_n(&vu_nloops, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vu_nactive, 1, __ATOMIC_SEQ_CST);
     vu_loops[0].nstarted = 1;   /* main */
-    vu_blk_always = getenv("VU_BLK_ALWAYS") != NULL;
-    vu_place_local = getenv("VU_PLACE_LOCAL") != NULL;
-    vu_wake_claim = getenv("VU_WAKE_CLAIM") != NULL;
+    vu_blk_always = vu_env_on("VU_BLK_ALWAYS");
+    vu_place_local = vu_env_on("VU_PLACE_LOCAL");
+    vu_wake_claim = vu_env_on("VU_WAKE_CLAIM");
     vu_thread_tasks(&vu_loops[0]);
 }
 /* Every task operation: tasks run on the task threads, so par loop threads can't use them. */
