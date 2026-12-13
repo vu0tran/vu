@@ -1,0 +1,34 @@
+# attack: a recursion passing its own call's result as an argument (nest(xs, nest(xs, i + 1, j), j + 1): not
+# taken), and one cached within each outer call run from two tasks at once and from main (TSan)
+# memo: 
+# cached: walk
+# tsan: yes
+fn nest(xs: [Int], i: Int, j: Int) -> Int:
+  if i >= xs.len or j >= xs.len: return i + j
+  if i == j: return nest(xs, nest(xs, i + 1, j), j + 1) % 1000
+  return (nest(xs, i + 1, j) + nest(xs, i, j + 1) + xs[i] * xs[j]) % 1000003
+
+fn walk(xs: [Int], i: Int, d: Int) -> Int:
+  if i >= xs.len: return d
+  return (walk(xs, i + 1, d + xs[i]) + walk(xs, i + 2, d)) % 1000003
+
+fn deep(own c: Chan[Int], own xs: [Int]):
+  c.send(walk(xs, 0, 0))
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..14: xs.push(i * 7 % 11)
+  print("nest {nest(xs, 0, 0)}")
+  var ys: [Int] = []
+  for i in 0..30: ys.push(i % 3)
+  let c: Chan[Int] = chan(2)
+  var y1: [Int] = []
+  var y2: [Int] = []
+  for v in ys:
+    y1.push(v)
+    y2.push(v)
+  spawn deep(c.share(), y1)
+  spawn deep(c.share(), y2)
+  let a = c.recv() else 0
+  let b = c.recv() else 0
+  print("walk {a} {b} {walk(ys, 0, 0)}")

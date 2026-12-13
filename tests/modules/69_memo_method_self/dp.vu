@@ -1,0 +1,20 @@
+# a recursion in a module that calls itself once as a method with its Strs swapped (b.ed(a, ...)): its
+# C names the function dp__ed, so the default cache must see that call too, and not take the Strs as
+# passed on unchanged (deleting costs 1, inserting 2, so the swapped call's values differ)
+fn ed(a: Str, b: Str, i: Int, j: Int) -> Int:
+  if i >= a.len: return 2 * (b.len - j)
+  if j >= b.len: return a.len - i
+  if i == 2 and j == 1 and a.len > b.len: return b.ed(a, 1, 2)
+  if a[i] == b[j]: return ed(a, b, i + 1, j + 1)
+  let x = 1 + ed(a, b, i + 1, j)
+  let y = 2 + ed(a, b, i, j + 1)
+  return x if x < y else y
+
+# the same with the method call passing them on as they are: cached within each outer call
+fn ed2(a: Str, b: Str, i: Int, j: Int) -> Int:
+  if i >= a.len: return 2 * (b.len - j)
+  if j >= b.len: return a.len - i
+  if a[i] == b[j]: return a.ed2(b, i + 1, j + 1)
+  let x = 1 + a.ed2(b, i + 1, j)
+  let y = 2 + ed2(a, b, i, j + 1)
+  return x if x < y else y
