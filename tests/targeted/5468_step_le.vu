@@ -1,0 +1,8 @@
+# attack: x <= n proves nothing about x + 1 (x == n == the largest Int): still checked
+# expect: panic 5468_step_le.vu:7
+fn main():
+  let n = 9223372036854775807
+  var x = arg(1, n)
+  while x <= n:
+    x += 1
+  print("{x}")

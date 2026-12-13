@@ -1,0 +1,8 @@
+# attack: i + 1 in a ..= range loop up to the largest Int (i may equal the end): still checked
+# expect: panic 5476_step_range_incl.vu:7
+fn main():
+  let big = arg(1, 9223372036854775807)
+  var t = 0
+  for i in big - 2..=big:
+    t = i + 1
+  print("{t}")

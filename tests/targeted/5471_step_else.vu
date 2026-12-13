@@ -1,0 +1,22 @@
+# attack: the else-block, after the if-block, an or, and after a loop that assigns x: x < n doesn't hold there, every step still checked
+# expect: panic 5471_step_else.vu:21
+fn main():
+  let big = 9223372036854775807
+  var x = arg(1, big)
+  var n = arg(2, 5)
+  if x < n or n == 5:
+    if x < n:
+      n += 0
+    else:
+      n -= 1
+  var k = 0
+  while x < big - 2:
+    while k < 3:
+      x += 1
+      k += 1
+    x += 1
+  if x < n:
+    n += 0
+  else:
+    x += 1
+  print("{x}")

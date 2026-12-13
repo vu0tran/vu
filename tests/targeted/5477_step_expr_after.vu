@@ -1,0 +1,10 @@
+# attack: x + 1 after x is assigned under x < n (the assignment ends the fact): still checked
+# expect: panic 5477_step_expr_after.vu:8
+fn main():
+  let big = 9223372036854775807
+  var x = arg(1, 0)
+  if x < big:
+    x = big
+    let y = x + 1
+    print("{y}")
+  print("{x}")

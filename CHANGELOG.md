@@ -18392,3 +18392,71 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Overflow checks: what a comparison proves about a step of 1 (branch vu-idea-ovf)
+
+**Measured first: how much could overflow checks cost at most?** Each example was built twice with
+clang (`VU_SPLIT=off VU_X28=0`, so all the C goes through one compile), once as is and once with
+`VU_OVF(line)` redefined as `__builtin_unreachable()` in the generated C: every Int overflow check
+assumed never to fire, the most any removal of checks could gain (more than removal itself: the C
+compiler may also use the assumption). Instructions retired, medians of 3 alternated runs on the M1
+Max, the machine shared with about 20 other sessions:
+
+| program | as is | no overflow checks |
+|---|---|---|
+| fannkuch 10 | 1,234.4 M | 1,143.7 M (-7.35%) |
+| binarytrees 16 | 757.4 M | 748.6 M (-1.16%) |
+| mandelbrot 2000 | 833.8 M | 831.4 M (-0.29%) |
+| nbody 2,000,000 | 357.8 M | 358.6 M (+0.21%, noise) |
+| nsieve 10 | 326.7 M | 326.4 M (-0.08%) |
+| spectralnorm 1500 | 708.5 M | 708.0 M (-0.07%) |
+
+So of the examples only fannkuch pays for overflow checks in a way worth working on; the others'
+checks were already out of their loops or free. (The same measurement on the compiler itself wasn't
+finished: a one-part -O3 build of its 359,000 lines of C twice was too slow on the loaded machine.)
+
+**The change** (`lr_facts` in c3_expr.vu, next to `lt_facts`, whose mark 2 it reuses): where `x < e`
+holds, x + 1 can't overflow (x < e <= the largest Int), and where `e < x` holds, x - 1 can't (`>` the
+same, turned around), whatever e is. The test holds at the start of a `while` body and an `if`'s
+then-block when it is the condition or a part of an `and` chain, and at the start of a range loop's
+body (`for i in a..e`, no `..=`, no `by`, not par), and stays true statement by statement until x is
+assigned (lt_stmt's walk: a branch that leaves doesn't reach the code after it; a loop, a `&x`, a
+closure or any statement that may assign x ends it). There, `x += 1` / `x -= 1` and the expressions
+`x + 1` / `x - 1` (also on the right of `x = ...`, computed before x changes) are made without a
+check. x must be a local or parameter bound once in the function (a range counter: not bound again
+in its body) and named in no closure. In fannkuch, `lo += 1` and `hi -= 1` in `while lo < hi:` (the
+flips loop, the hottest) and `perm1[i + 1]` in `for i in 0..r:` lose their checks: `vu check --checks`
+shows those loops with none left. In the compiler's own C, `vu_add(` appears 1,149 times (was 1,337)
+and `vu_sub(` 822 (was 863).
+
+Instructions retired, before (origin/main's compiler) and after, medians of alternated runs:
+
+| program | before | after |
+|---|---|---|
+| fannkuch 10 (7 runs) | 1,224.9 M | 1,205.7 M (-1.57%) |
+| fannkuch 11 (5 runs) | 15,005.6 M | 14,759.0 M (-1.64%) |
+| `vuc check vuc.vu` (7 runs; the compiler built by each compiler, so after includes the new pass's own cost) | 1,899.7 M | 1,881.9 M (-0.94%; runs spread 1.89-1.92 G and 1.87-1.93 G) |
+| nbody 2,000,000 (5 runs; 4 lines of its C changed, outside the hot loop) | 357.1 M | 357.0 M (-0.03%) |
+
+nsieve, binarytrees, mandelbrot and spectralnorm: their C is unchanged. So the gain is real but
+small: fannkuch's remaining cost (to the -7.35% ceiling) is in checks this doesn't reach, `flips += 1`
+under `while k != 0`, `checksum += flips`, and `count[r] -= 1`, whose bounds come from the program's
+logic (permutation counts), not from a comparison the code makes. The other ideas for this round
+(one check for several operations, other `__builtin_*_overflow` forms, loop versioning for overflow
+as vhoist does for bounds) weren't tried: the ceiling above says they have little to win on these
+programs, fannkuch aside.
+
+**Attack round 1** (tests/targeted/5466-5479): the facts at the edges of Int (x stepped up to the
+largest Int under `x < big`, down to the smallest under `small < x`, `>` turned around, and-chains,
+elif, then-blocks that leave, e changing after the test, x + 1 as an index, in a condition and on the
+right of `x = x + 1`, range loops ending at the largest Int) give the same values; and each overflow
+that must still happen still stops the program on the same line: a second `x += 1` after the first,
+`x <= n`, each side stepped the wrong way (`n -= 1` under `x > n`, `y -= 1` under `y < m`, `x += 1`
+under `x > n`), x passed with `&` between test and step, an else-block, an `or`, after an if-block
+and after a loop that assigns x, `i + 2` in a range loop, `i + 1` in a `..=` loop, x + 1 after x is
+assigned in the then-block, the range's end + 1, and a second loop reusing the counter's name. Found
+nothing beyond my own test mistakes (a print of an Int, a panic message format). The C of the panic
+tests was read: the checks are there; that of the output tests: the steps are plain.
+
+Not checked: the full gate (not run, by the rules of this round: about 20 sessions share the
+machine), the other suites, Linux and gcc, and bench/ programs other than those above.
