@@ -1,4 +1,4 @@
-# attack: Str arguments and results cached by default: an edit distance recursing on slices, a Str-returning recursion with far more keys than its 512 entries (evicted results must stay valid), keys over the 64-byte limit (not cached, computed as written), and a glob match passing its Strs on unchanged (not cached) with the same answers
+# attack: Str arguments and results cached by default: an edit distance recursing on slices, a Str-returning recursion with far more keys than its 512 entries (evicted results must stay valid), keys over the 64-byte limit (not cached, computed as written), and a glob match passing its Strs on unchanged (cached within each outer call, by its indexes) with the same answers
 # expect: output 1578 66654 862708771 84 A_B|HELLO_WORLD|ABCD 15
 fn lev(a: Str, b: Str) -> Int:
   if a.len == 0: return b.len

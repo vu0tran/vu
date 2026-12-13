@@ -18234,3 +18234,10 @@ order (not taken this way), a struct holding a channel (not taken), 200,000 call
 uncached), an overflow deep in an outer call after others filled the cache (the same panic, line and
 output), a function in a module: nothing found. The memo suite 29 of 29; the targeted tests matching
 memo, fj, fork, recur, pure, once and comptime 110 of 110.
+
+The gate on this Mac: the targeted suite 1,951 of 1,951, the memo suite, run_mt (122), differential
+(one program different in the gate, under load; 1,078 of 1,078 identical when run again alone; the
+only targeted program whose C changed, 1779, identical every time). It printed GATE FAILED for suites
+that fail the same way on main here today, in the gate run on main's compiler at the same time:
+AddressSanitizer refusing `detect_leaks` on macOS (run_modules, run_ffi, run_json), `--static` (run_cli)
+and selfhost's r22_13_chain_20000. CI is the check for those.
