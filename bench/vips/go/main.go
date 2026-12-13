@@ -40,7 +40,13 @@ func main() {
 		dir = os.Args[2]
 	}
 	vips.LoggingSettings(nil, vips.LogLevelError)
-	vips.Startup(nil)
+	// govips limits libvips to 1 thread unless told otherwise (defaultConcurrencyLevel = 1);
+	// GOVIPS_THREADS=0 gives libvips its own default (all cores), as vuvips and the C side use
+	if os.Getenv("GOVIPS_THREADS") == "0" {
+		vips.Startup(&vips.Config{ConcurrencyLevel: 0})
+	} else {
+		vips.Startup(nil)
+	}
 	defer vips.Shutdown()
 	switch mode {
 	case "thumb":

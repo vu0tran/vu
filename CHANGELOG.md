@@ -18489,3 +18489,19 @@ image is an extern handle whose drop calls `g_object_unref`, so it's freed exact
   1600x1200 JPEGs: 4.62 s both, 112.5G both). The `vips` CLI took 0.15, 0.43 and 53.4 s (a process
   per step, with .v files between). The govips side is written (bench/vips/go) and not run: fetching
   it needs approval.
+
+**govips comparison** (govips v2.20.0, fetched with the user's approval; `GO=1 GOVIPS_THREADS=0 bench/vips/run.sh`,
+median of 5 alternated runs, a loaded machine): govips limits libvips to one thread unless told otherwise
+(`defaultConcurrencyLevel = 1`), so the Go side was run both ways. With libvips's own thread count on
+every side:
+
+| 200-image pipeline | wall s | CPU s | instructions |
+|---|---|---|---|
+| vuvips | 5.62 | 11.02 | 112.2 G |
+| C | 4.89 | 10.73 | 112.3 G |
+| govips | 7.12 | 12.81 | 133.4 G |
+| govips, its default (one thread) | 10.31 | 10.37 | 128.0 G |
+
+vuvips does the same work as C (instructions within 0.1%) and 16% fewer instructions than govips; wall
+times on this machine moved by 10-15% between runs. Thumbnail and resize: all three within 3% in
+instructions (govips 4.65 G against 4.53 G for resize).
