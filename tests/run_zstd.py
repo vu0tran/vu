@@ -18,6 +18,7 @@ VU = os.environ.get('VU', f'{ROOT}/vu').split()
 ZSTD = shutil.which('zstd')
 if not ZSTD:
     print('skip: zstd is not installed')
+    print('0 passed, 0 failed')
     sys.exit(0)
 work = tempfile.mkdtemp()
 rng = random.Random(8878)
