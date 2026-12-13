@@ -165,6 +165,10 @@ if shutil.which("rustc") and not os.environ.get("NORUST"):
     for b, a in benches:
         ext = f" --edition 2021 --extern md5={work}/libmd5.rlib" if b == "mandelbrot" else ""
         sh(f"rustc {rf}{ext} {srcs[b]} -o {work}/{b}.rs")
+        if os.environ.get("ASM"):
+            # (the Rust twin's divides and square roots, scalar or packed: whether it does several at once)
+            out = subprocess.run(f"objdump -d --no-show-raw-insn {work}/{b}.rs | grep -oE '\\b(v?(div|sqrt)[sp][sd]|fdiv|fsqrt)\\b[^,]*' | sort | uniq -c", shell=True, capture_output=True, text=True).stdout
+            print(f"== rust {b} divides and square roots:\n{out}", flush=True)
         ws, iss = [], []
         h0 = run([f"{work}/{b}.{variants[0][0]}", a])[2]
         for _ in range(R):
