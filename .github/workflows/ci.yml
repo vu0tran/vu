@@ -15,23 +15,37 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  # The test matrix: a draft pull request runs only core on Linux x86-64 (agents open many drafts, and
+  # the full matrix of each would fill the plan's concurrent jobs); marking it ready for review, a push
+  # to main and a manual run get the full matrix, with the same job names.
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      m: ${{ steps.m.outputs.m }}
+    steps:
+      - id: m
+        env:
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+        run: |
+          if [ "$DRAFT" = true ]; then
+            echo 'm={"os":["ubuntu-24.04"],"group":["core"]}' >> "$GITHUB_OUTPUT"
+          else
+            # (the targeted tests and the split builds are the longest steps: the targeted tests run as 4 jobs
+            # and the split builds as 3 (run_split.sh deals its checks after the programs to all 3), so the run
+            # takes as long as the longest of the others, not their sum)
+            echo 'm={"os":["ubuntu-24.04","ubuntu-24.04-arm","macos-15"],"group":["core","services","mcp","fetch","split","targeted1","targeted2","targeted3","targeted4","split2","split3"],"exclude":[{"os":"macos-15","group":"fetch"}]}' >> "$GITHUB_OUTPUT"
+          fi
   test:
     name: ${{ matrix.group }} (${{ matrix.os }})
+    needs: matrix
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-        # (the targeted tests and the split builds are the longest steps: the targeted tests run as 4 jobs
-        # and the split builds as 3 (run_split.sh deals its checks after the programs to all 3), so the run
-        # takes as long as the longest of the others, not their sum)
-        group: [core, services, mcp, fetch, split, targeted1, targeted2, targeted3, targeted4, split2, split3]
-        exclude:
-          - os: macos-15
-            group: fetch
+      matrix: ${{ fromJSON(needs.matrix.outputs.m) }}
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
     env:
       VU_CACHE: ${{ github.workspace }}/../vu-cache
