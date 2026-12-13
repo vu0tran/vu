@@ -94,7 +94,7 @@ def main():
             skip = struct.pack('<II', 0x184D2A53, 5) + b'12345'
             check(f'{name} frames', zstd(['-1'], data) + skip + zstd(['-19'], data[:1000]), data + data[:1000])
             # vuzstd's output must read back with zstd -d, at every level it has
-            for level in (1, 3):
+            for level in (0, 1, 3):
                 src = os.path.join(work, 'plain')
                 out = os.path.join(work, 'packed.zst')
                 open(src, 'wb').write(data)
@@ -102,6 +102,7 @@ def main():
                 back = subprocess.run([ZSTD, '-q', '-d', '-c', out], capture_output=True) if p.returncode == 0 else None
                 if back is not None and back.returncode == 0 and back.stdout == data:
                     passed += 1
+                    check(f'{name} vuzstd -{level} | vuzstd -d', open(out, 'rb').read(), data)
                     if level == 1 and len(data) > 100000:
                         print(f'ok    {name:8} {len(data):8} bytes: vuzstd -{level} {os.path.getsize(out):8}, zstd -1 {len(zstd(["-1"], data)):8}')
                 else:

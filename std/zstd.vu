@@ -1144,7 +1144,7 @@ fn put_literals(var w: BW, lits: [Byte]):
     lit_header(&w, 1, n)
     w.out.push(lits[0])
     return
-  if n < 64 or maxsym > 128:
+  if n < 64:
     raw_literals(&w, lits)
     return
   let lens = huf_lengths(freq, maxsym + 1)
@@ -1166,17 +1166,27 @@ fn put_literals(var w: BW, lits: [Byte]):
       let x = tb + 1 - l
       codes[s] = next[x] >> (x - 1)
       next[x] += 1 << (x - 1)
-  # the table description: maxsym weights, 4 bits each (the last symbol's is implied)
+  # the table description: maxsym weights (the last symbol's is implied), 4 bits each or FSE-coded
+  var weights = [0] * maxsym
+  for k in 0..maxsym:
+    if lens[k] > 0: weights[k] = tb + 1 - lens[k]
   var desc: [Byte] = []
-  desc.push(byte(127 + maxsym))
-  var k = 0
-  while k < maxsym:
-    var hi = 0
-    if lens[k] > 0: hi = tb + 1 - lens[k]
-    var lo = 0
-    if k + 1 < maxsym and lens[k + 1] > 0: lo = tb + 1 - lens[k + 1]
-    desc.push(byte(hi << 4 | lo))
-    k += 2
+  if maxsym <= 128:
+    desc.push(byte(127 + maxsym))
+    var k = 0
+    while k < maxsym:
+      var lo = 0
+      if k + 1 < maxsym: lo = weights[k + 1]
+      desc.push(byte(weights[k] << 4 | lo))
+      k += 2
+  else:
+    var fw = BW([], 0, 0)
+    fw.out.push(0)
+    if not fse_weights(&fw, weights) or fw.out.len > 128:
+      raw_literals(&w, lits)
+      return
+    fw.out[0] = byte(fw.out.len - 1)
+    swap(&desc, &fw.out)
   var body = BW([], 0, 0)
   body.out.reserve(n)
   for b in desc: body.out.push(b)
@@ -1366,7 +1376,139 @@ fn ml_code(ml: Int) -> Int:
   while base[c + 1] <= ml: c += 1
   return c
 
-# The sequences section, with the predefined tables.
+# Counts normalized to sum to 1 << al, every symbol counted at least once getting at least 1.
+fn normalize(count: [Int], al: Int) -> [Int]:
+  var last = 0
+  var total = 0
+  for s in 0..count.len:
+    if count[s] > 0:
+      last = s
+      total += count[s]
+  let size = 1 << al
+  var norm = [0] * (last + 1)
+  var sum = 0
+  var big = 0
+  for s in 0..last + 1:
+    let c = count[s]
+    if c > 0:
+      var v = (c * size + total / 2) / total
+      if v < 1: v = 1
+      norm[s] = v
+      sum += v
+      if v > norm[big]: big = s
+  if sum < size: norm[big] += size - sum
+  while sum > size:
+    # take from the largest
+    var m = 0
+    for s in 0..last + 1:
+      if norm[s] > norm[m]: m = s
+    let take = min(sum - size, (norm[m] + 1) / 2)
+    norm[m] -= take
+    sum -= take
+  return norm
+
+# The normalized counts as a table description (what ncount reads).
+fn put_ncount(var w: BW, norm: [Int], al: Int):
+  put_bits(&w, al - 5, 4)
+  let size = 1 << al
+  var remaining = size + 1
+  var threshold = size
+  var nb = al + 1
+  var s = 0
+  var prev0 = false
+  while s < norm.len and remaining > 1:
+    if prev0:
+      var start = s
+      while s < norm.len and norm[s] == 0: s += 1
+      while s >= start + 3:
+        start += 3
+        put_bits(&w, 3, 2)
+      put_bits(&w, s - start, 2)
+    var c = norm[s]
+    s += 1
+    let mx = 2 * threshold - 1 - remaining
+    if c < 0: remaining += c
+    else: remaining -= c
+    c += 1
+    if c >= threshold: c += mx
+    if c < mx: put_bits(&w, c, nb - 1)
+    else: put_bits(&w, c, nb)
+    prev0 = c == 1
+    while remaining < threshold:
+      nb -= 1
+      threshold = threshold >> 1
+  flush_bits(&w)
+
+# The last bits to a whole byte (a forward stream).
+fn flush_bits(var w: BW):
+  while w.cnt > 0:
+    w.out.push(byte(w.acc & 255))
+    w.acc = w.acc >>> 8
+    w.cnt -= 8
+  w.acc = 0
+  w.cnt = 0
+
+# Huffman weights FSE-coded with two states (as huf_weights reads them); false when they can't be.
+fn fse_weights(var w: BW, weights: [Int]) -> Bool:
+  let n = weights.len
+  var count = [0] * 13
+  for x in weights: count[x] += 1
+  var distinct = 0
+  for c in count:
+    if c > 0: distinct += 1
+  if distinct < 2 or n < 2: return false
+  let al = 6
+  let norm = normalize(count, al)
+  put_ncount(&w, norm, al)
+  let t = ctable(norm, al)
+  var k = n
+  var s1 = 0
+  var s2 = 0
+  if n & 1 == 1:
+    s1 = fse_init(t, weights[k - 1])
+    s2 = fse_init(t, weights[k - 2])
+    s1 = fse_put(&w, t, s1, weights[k - 3])
+    k -= 3
+  else:
+    s2 = fse_init(t, weights[k - 1])
+    s1 = fse_init(t, weights[k - 2])
+    k -= 2
+  while k > 0:
+    s2 = fse_put(&w, t, s2, weights[k - 1])
+    s1 = fse_put(&w, t, s1, weights[k - 2])
+    k -= 2
+  put_bits(&w, s2, al)
+  put_bits(&w, s1, al)
+  close_bits(&w)
+  return true
+
+# One table of the sequences: its mode (RLE for one symbol, predefined for few sequences, else its
+# own counts, described in w), and the encoding table.
+fn seq_ctable(var w: BW, codes: [Int], size: Int, maxlog: Int, def: [Int], deflog: Int) -> (Int, CTable):
+  var count = [0] * size
+  for c in codes: count[c] += 1
+  var distinct = 0
+  var last = 0
+  for s in 0..size:
+    if count[s] > 0:
+      distinct += 1
+      last = s
+  if distinct == 1:
+    w.out.push(byte(last))
+    var norm = [0] * (last + 1)
+    norm[last] = 1
+    return (1, ctable(norm, 0))
+  if codes.len < 16 and last < def.len:
+    return (0, ctable(def, deflog))
+  var al = highbit(codes.len) + 1
+  if al > maxlog: al = maxlog
+  if al < 5: al = 5
+  while 1 << al < distinct: al += 1
+  let norm = normalize(count, al)
+  put_ncount(&w, norm, al)
+  return (2, ctable(norm, al))
+
+# The sequences section.
 fn put_sequences(var w: BW, var e: Enc):
   let n = e.ll.len
   if n < 128: w.out.push(byte(n))
@@ -1377,10 +1519,6 @@ fn put_sequences(var w: BW, var e: Enc):
     w.out.push(255)
     put_le(&w, n - 32512, 2)
   if n == 0: return
-  w.out.push(0)   # all three tables predefined
-  let tl = ctable(ll_default(), 6)
-  let to = ctable(of_default(), 5)
-  let tm = ctable(ml_default(), 6)
   let lb = ll_base()
   let lx = ll_bits()
   let mbase = ml_base()
@@ -1392,6 +1530,12 @@ fn put_sequences(var w: BW, var e: Enc):
     llc[k] = ll_code(e.ll[k])
     mlc[k] = ml_code(e.ml[k])
     ofc[k] = highbit(e.ov[k])
+  let mpos = w.out.len
+  w.out.push(0)
+  let (lm, tl) = seq_ctable(&w, llc, 36, 9, ll_default(), 6)
+  let (om, to) = seq_ctable(&w, ofc, 32, 8, of_default(), 5)
+  let (mm, tm) = seq_ctable(&w, mlc, 53, 9, ml_default(), 6)
+  w.out[mpos] = byte(lm << 6 | om << 4 | mm << 2)
   var k = n - 1
   var sm = fse_init(tm, mlc[k])
   var so = fse_init(to, ofc[k])
@@ -1408,7 +1552,7 @@ fn put_sequences(var w: BW, var e: Enc):
     put_bits(&w, e.ml[k] - mbase[mlc[k]], mx[mlc[k]])
     put_bits(&w, e.ov[k] - (1 << ofc[k]), ofc[k])
     k -= 1
-  put_bits(&w, sm, 6)
-  put_bits(&w, so, 5)
-  put_bits(&w, sl, 6)
+  put_bits(&w, sm, tm.log)
+  put_bits(&w, so, to.log)
+  put_bits(&w, sl, tl.log)
   close_bits(&w)
