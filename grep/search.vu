@@ -15,18 +15,24 @@ extern "glue.c":
   fn vg_has_nul(ffi: Ffi, s: Str, n: Int) -> Bool
   fn vg_byte(ffi: Ffi, s: Str, i: Int) -> Int
   fn vg_find(ffi: Ffi, s: Str, lit: Str, i: Int) -> Int
+  fn vg_find_ci(ffi: Ffi, s: Str, lit: Str, i: Int) -> Int
   fn vg_realpath(ffi: Ffi, path: Str) -> Str
   fn vg_utf16(ffi: Ffi, s: Str) -> Str
   fn vg_now(ffi: Ffi) -> Int
+  fn vg_stdin_searchable(ffi: Ffi) -> Bool
+  fn vg_read_stdin(ffi: Ffi) -> Str
+  fn vg_nul_to_nl(ffi: Ffi, s: Str) -> Str
   fn vg_env(ffi: Ffi, name: Str) -> Str
 
 const LIT = 0      # the pattern is a literal: memmem finds every hit, and a hit is a match
 const BUF = 1      # a regex run over the whole buffer (it has no ^ or $)
 const LINES = 2    # a regex with ^ or $: each candidate line is searched alone (after a literal prefilter)
+const LITI = 3     # an ASCII literal, ignoring case: lit (lower-case) found by vg_find_ci
 
 type Cfg:
   mode: Int
   lit: Str         # LIT: the literal; LINES: a literal every match contains ("" if none)
+  lit_ci: Bool     # LINES: lit is lower-case, found ignoring ASCII case
   rx: re.Regex
   pre: re.Regex    # LINES: finds candidates over the whole buffer, when has_pre
   has_pre: Bool
@@ -174,8 +180,8 @@ fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
   while pos < buf.len:
     var cand = -1
     var cand_end = -1
-    if c.mode == LIT:
-      cand = vg_find(ffi, buf, c.lit, pos)
+    if c.mode == LIT or c.mode == LITI:
+      cand = vg_find(ffi, buf, c.lit, pos) if c.mode == LIT else vg_find_ci(ffi, buf, c.lit, pos)
       if cand < 0: return (-1, -1)
       return (vg_lstart(ffi, buf, cand), vg_lend(ffi, buf, cand))
     if c.mode == BUF:
@@ -188,7 +194,7 @@ fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
       else: return (-1, -1)
     else:
       if c.lit.len > 0:
-        cand = vg_find(ffi, buf, c.lit, pos)
+        cand = vg_find_ci(ffi, buf, c.lit, pos) if c.lit_ci else vg_find(ffi, buf, c.lit, pos)
         if cand < 0: return (-1, -1)
       else: cand = pos
     let ls = vg_lstart(ffi, buf, cand)

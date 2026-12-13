@@ -10,7 +10,7 @@
 import re
 import search
 import ignore
-from search import Cfg, LIT, BUF, LINES
+from search import Cfg, LIT, BUF, LINES, LITI
 from ignore import IgnoreFile, Rule
 
 const HELP = r"""
@@ -192,6 +192,61 @@ fn compile_or_exit(src: Str) -> re.Regex:
     err(e):
       eprint("vugrep: regex parse error: {e}")
       exit(2)
+
+fn is_ascii(s: Str) -> Bool:
+  for i in 0..s.len:
+    if s[i] >= 0x80: return false
+  return true
+
+# The longest run of plain characters that every match of the pattern holds, "" if none: read at the
+# top level only (not inside groups or classes), and given up on at a | there.
+fn required_literal(p: Str) -> Str:
+  var best = ""
+  var run = ""
+  var i = 0
+  var depth = 0
+  while i < p.len:
+    let b = p[i]
+    var piece = ""        # a literal character, when this item is one
+    var next = i + 1
+    if b == '\\':
+      if i + 1 >= p.len: return ""
+      let e = p[i + 1]
+      next = i + 2
+      if not ((e >= 'a' and e <= 'z') or (e >= 'A' and e <= 'Z') or (e >= '0' and e <= '9')): piece = str([e])
+    elif b == '[':
+      var j = i + 1
+      if j < p.len and p[j] == '^': j += 1
+      if j < p.len and p[j] == ']': j += 1
+      while j < p.len and p[j] != ']':
+        j += 1 if p[j] != '\\' else 2
+      next = j + 1
+    elif b == '(':
+      depth += 1
+    elif b == ')':
+      depth -= 1
+    elif b == '|':
+      if depth == 0: return ""
+    elif b == '{':
+      let close = p.find("}}", i)
+      next = close + 1 if close > 0 else p.len
+    elif b == '.' or b == '^' or b == '$' or b == '*' or b == '+' or b == '?':
+      piece = ""
+    elif depth == 0 and b < 0x80: piece = str([b])
+    # what follows: a quantifier that allows zero drops this piece; + keeps one copy and ends the run
+    let q = p[next] if next < p.len else byte(0)
+    let opt = q == '?' or q == '*' or (q == '{' and next + 1 < p.len and p[next + 1] == '0')
+    if piece != "" and depth == 0 and not opt:
+      run += piece
+      if q == '+' or q == '{':
+        if run.len > best.len: best = run + ""
+        run = ""
+    else:
+      if run.len > best.len: best = run + ""
+      run = ""
+    i = next
+  if run.len > best.len: best = run + ""
+  return best
 
 # whether a regex has \n (a newline: lines never hold one)
 fn escapes_newline(p: Str) -> Bool:
@@ -551,7 +606,7 @@ fn walker(fs: Fs, ffi: Ffi, own w: Shared[Walk], own roots: [Str], own jobs: Cha
       let start = r if r != "" else "."
       queue.push(DirJob(start, base, stack))
     elif kind == -1: jobs.send(chr(1) + "!" + r)
-    else: jobs.send(r)
+    else: jobs.send(chr(2) + r)
   var out = 0
   while true:
     while queue.len > 0 and out < cap:
@@ -566,6 +621,30 @@ fn walker(fs: Fs, ffi: Ffi, own w: Shared[Walk], own roots: [Str], own jobs: Cha
 
 # ---- the search tasks
 
+# A file's output: UTF-16 (with a byte-order mark) is searched as UTF-8 and a UTF-8 mark is
+# dropped, as rg does. A file with a zero byte is binary: one found by the walk is skipped; one named
+# on the command line is searched up to the line with the zero, and a match after it is reported as
+# rg reports it.
+fn search_file(ffi: Ffi, c: Cfg, path: Str, text: Str, explicit: Bool, var stats: [Int]) -> Str:
+  let b0 = search.vg_byte(ffi, text, 0)
+  let b1 = search.vg_byte(ffi, text, 1)
+  if (b0 == 0xFF and b1 == 0xFE) or (b0 == 0xFE and b1 == 0xFF):
+    let t8 = search.vg_utf16(ffi, text)
+    return search_file(ffi, c, path, t8, explicit, &stats)
+  if b0 == 0xEF and b1 == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF:
+    return search_file(ffi, c, path, text[3..text.len], explicit, &stats)
+  let k = search.vg_find(ffi, text, "\0", 0)
+  if k < 0: return search.search_text(ffi, c, path, text, &stats)
+  if not explicit: return ""
+  # (-c and -l: the whole file, each zero byte a line break)
+  if c.count or c.files: return search.search_text(ffi, c, path, search.vg_nul_to_nl(ffi, text), &stats)
+  let cut = search.vg_lstart(ffi, text, k)
+  var out = search.search_text(ffi, c, path, text[0..cut], &stats)
+  let (ls, le) = search.next_line(ffi, c, text, cut)
+  if ls < 0: return out
+  let who = (path + ": ") if c.with_name else ""
+  return out + who + "binary file matches (found \"\\0\" byte around offset {k})\n"
+
 fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own results: Chan[Str]):
   var stats = [0, 0, 0, 0, 0, 0, 0]
   while true:
@@ -577,23 +656,13 @@ fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own resul
     if cfg.value.list_files:
       results.send("M" + p + "\n")
       continue
-    match fs.read(p):
+    let explicit = p.startswith(chr(2))
+    let path = p[1..p.len] if explicit else p + ""
+    match fs.read(path):
       ok(text):
-        let b0 = search.vg_byte(ffi, text, 0)
-        let b1 = search.vg_byte(ffi, text, 1)
-        if (b0 == 0xFF and b1 == 0xFE) or (b0 == 0xFE and b1 == 0xFF):
-          # UTF-16 with a byte-order mark: searched as UTF-8, as rg does
-          let t8 = search.vg_utf16(ffi, text)
-          if search.vg_has_nul(ffi, t8, t8.len): continue
-          let out = search.search_text(ffi, cfg.value, p, t8, &stats)
-          if out.len > 0: results.send("M" + out)
-          continue
-        if search.vg_has_nul(ffi, text, text.len): continue
-        # (a UTF-8 byte-order mark isn't part of the first line)
-        let bom = text.len >= 3 and b0 == 0xEF and b1 == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF
-        let out = search.search_text(ffi, cfg.value, p, text[3..text.len], &stats) if bom else search.search_text(ffi, cfg.value, p, text, &stats)
+        let out = search_file(ffi, cfg.value, path, text, explicit, &stats)
         if out.len > 0: results.send("M" + out)
-      err(e): results.send("E" + p + ": " + e)
+      err(e): results.send("E" + path + ": " + e)
   results.send("D{stats[0]} {stats[1]} {stats[2]} {stats[3]} {stats[4]} {stats[5]} {stats[6]}")
 
 fn main(fs: Fs, ffi: Ffi) throws:
@@ -638,9 +707,26 @@ fn main(fs: Fs, ffi: Ffi) throws:
     mode = LINES
   let rx = compile_or_exit(rx_src)
   let pre = compile_or_exit(pre_src)
+  # an ASCII literal ignoring case: a case-blind memchr search, no regex
+  if ignore_case and not o.word and is_ascii(pattern) and pattern.len > 0:
+    if o.fixed or plain_literal(pattern) != nil:
+      mode = LITI
+      lit = pattern.lower()
+  # a regex: a literal every match holds (memchr-fast, ignoring ASCII case with -i) finds the
+  # candidate lines, which the regex then checks one by one
+  var lit_ci = false
+  var use_pre = pre_src != ""
+  if mode == BUF or mode == LINES:
+    let req = pattern + "" if o.fixed else required_literal(pattern)
+    if req.len >= 2 and (not ignore_case or is_ascii(req)):
+      mode = LINES
+      lit = req.lower() if ignore_case else req + ""
+      lit_ci = ignore_case
+      use_pre = false
   var paths: [Str] = []
   swap(&paths, &o.paths)
   let no_paths = paths.len == 0
+  let from_stdin = no_paths and search.vg_stdin_searchable(ffi) and not o.list_files
   if no_paths: paths.push("")
   let tty = search.vg_isatty(ffi, 1)
   let color = o.color == "always" or (o.color == "auto" and tty)
@@ -649,9 +735,16 @@ fn main(fs: Fs, ffi: Ffi) throws:
     with_name = paths.len > 1 or no_paths or search.vg_kind(ffi, paths[0]) == 2
   let numbers = o.numbers == 1 or (o.numbers < 0 and tty)
   let heading = o.heading == 1 or (o.heading < 0 and tty)
-  if mode == LINES and pre_src == "":
+  if mode == LINES and not use_pre and lit == "":
     lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
-  var cfg = Cfg(mode, lit, rx, pre, pre_src != "", o.word, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  var cfg = Cfg(mode, lit, lit_ci, rx, pre, use_pre, o.word, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  if from_stdin:
+    # no path and input from a pipe or a file: search that, as rg does
+    var st = [0, 0, 0, 0, 0, 0, 0]
+    cfg.with_name = o.with_name == 1
+    let out = search_file(ffi, cfg, "<stdin>", search.vg_read_stdin(ffi), true, &st)
+    write(out)
+    exit(0 if out.len > 0 else 1)
   # the walk's options
   var globs: [Rule] = []
   var any_positive = false

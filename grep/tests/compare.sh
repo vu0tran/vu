@@ -8,10 +8,10 @@ rgc() { if [ -n "$RG_ARGV0" ]; then (exec -a rg "$RG" "$@"); else "$RG" "$@"; fi
 pass=0; fail=0
 check() {
   local a b ea eb
-  a=$(rgc --no-heading --color never "$@" 2>/dev/null | LC_ALL=C sort); ea=${PIPESTATUS[0]}
-  b=$("$V" --no-heading --color never "$@" 2>/dev/null | LC_ALL=C sort); eb=${PIPESTATUS[0]}
-  ea=$(rgc --no-heading --color never "$@" >/dev/null 2>&1; echo $?)
-  eb=$("$V" --no-heading --color never "$@" >/dev/null 2>&1; echo $?)
+  a=$(rgc --no-heading --color never "$@" 2>/dev/null </dev/null | LC_ALL=C sort); ea=${PIPESTATUS[0]}
+  b=$("$V" --no-heading --color never "$@" 2>/dev/null </dev/null | LC_ALL=C sort); eb=${PIPESTATUS[0]}
+  ea=$(rgc --no-heading --color never "$@" >/dev/null 2>&1 </dev/null; echo $?)
+  eb=$("$V" --no-heading --color never "$@" >/dev/null 2>&1 </dev/null; echo $?)
   if [ "$a" == "$b" ] && [ "$ea" == "$eb" ]; then pass=$((pass+1))
   else
     fail=$((fail+1))
