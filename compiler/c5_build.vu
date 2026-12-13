@@ -139,7 +139,15 @@ fn vis_clone(sig: Str, body: Str) -> Str:
   let v = vis(sig)
   if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find(".data[", 0) < 0: return v
   if v.find(" vu_main(", 0) >= 0: return v
-  return "VU_FN VU_CLONE " + v[6..v.len]
+  # (clang refuses target_clones beside noinline, and never inlines such a function anyway:
+  # VU_CLONE_NI is both under gcc, the versions alone under clang; other attributes: no versions)
+  var r = v[6..v.len]
+  var mac = "VU_CLONE "
+  if r.startswith("__attribute__((noinline)) "):
+    r = r[26..r.len]
+    mac = "VU_CLONE_NI "
+  if r.find("__attribute__", 0) >= 0: return v
+  return "VU_FN " + mac + r
 
 # export fn f: the C function f, in C's terms. A Str arrives as (const char *, int64_t length; a
 # negative length: up to the NUL), a list as (const T *, int64_t count), both borrowed for the call. A
@@ -8282,7 +8290,7 @@ fn sp_renamed(t: Str, from: Int, calls: [Int], ren: [Bool]) -> Str:
 fn sp_copyable(f: Str, lines: Int) -> Bool:
   if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
   let nl = f.find("\n", 0)
-  if nl < 0 or f[0..nl].find("noinline", 0) >= 0: return false
+  if nl < 0 or f[0..nl].find("noinline", 0) >= 0 or f[0..nl].find("VU_CLONE_NI", 0) >= 0: return false
   if f.count("\n") > lines: return false
   var s = f.find("static ", 0)
   while s >= 0:

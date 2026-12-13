@@ -2770,8 +2770,14 @@ VU_G VU_TL int vu_draining;
     !defined(__AVX2__) && !defined(__SANITIZE_ADDRESS__) && \
     ((defined(__clang__) && __clang_major__ >= 14) || (!defined(__clang__) && __GNUC__ >= 12))
 #define VU_CLONE __attribute__((target_clones("default", "arch=x86-64-v3", "arch=x86-64-v4")))
+#if defined(__clang__)
+#define VU_CLONE_NI VU_CLONE
+#else
+#define VU_CLONE_NI VU_CLONE __attribute__((noinline))
+#endif
 #else
 #define VU_CLONE
+#define VU_CLONE_NI __attribute__((noinline))
 #endif
 #if !defined(VU_RPF)
 #if defined(__GNUC__) && !defined(__clang__)
