@@ -108,6 +108,12 @@ fn fold_case(p: Str) -> Str:
         out += str([b]) + swap_case(b)
         i += 1
         continue
+      if b >= 0xC0:
+        let n = utf8_len(b)
+        let ch = p[i..min(i + n, p.len)]
+        out += ch + other_cases(ch)
+        i += n
+        continue
       out += str([b])
       i += 1
       continue
@@ -129,9 +135,30 @@ fn fold_case(p: Str) -> Str:
         out += p[i..close + 1]
         i = close + 1
         continue
+    if b >= 0xC0:
+      let n = utf8_len(b)
+      let ch = p[i..min(i + n, p.len)]
+      out += "[" + ch + other_cases(ch) + "]" if other_cases(ch) != "" else ch
+      i += n
+      continue
     if is_letter(b): out += "[" + str([b]) + swap_case(b) + "]"
     else: out += str([b])
     i += 1
+  return out
+
+fn utf8_len(b: Byte) -> Int:
+  if b >= 0xF0: return 4
+  if b >= 0xE0: return 3
+  if b >= 0xC0: return 2
+  return 1
+
+# a character's other single-character cases (Unicode), "" if none
+fn other_cases(ch: Str) -> Str:
+  var out = ""
+  let l = ch.lower()
+  let u = ch.upper()
+  if l != ch and l.char_count() == 1: out += l
+  if u != ch and u.char_count() == 1 and u != l: out += u
   return out
 
 fn has_anchor(p: Str) -> Bool:
@@ -165,6 +192,17 @@ fn compile_or_exit(src: Str) -> re.Regex:
     err(e):
       eprint("vugrep: regex parse error: {e}")
       exit(2)
+
+# whether a regex has \n (a newline: lines never hold one)
+fn escapes_newline(p: Str) -> Bool:
+  var i = 0
+  while i + 1 < p.len:
+    if p[i] == '\\':
+      if p[i + 1] == 'n': return true
+      i += 2
+      continue
+    i += 1
+  return false
 
 fn has_upper(p: Str) -> Bool:
   var i = 0
@@ -529,6 +567,7 @@ fn walker(fs: Fs, ffi: Ffi, own w: Shared[Walk], own roots: [Str], own jobs: Cha
 # ---- the search tasks
 
 fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own results: Chan[Str]):
+  var stats = [0, 0, 0, 0, 0, 0, 0]
   while true:
     let p = jobs.recv() else break
     if p.startswith(chr(1)):
@@ -546,21 +585,28 @@ fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own resul
           # UTF-16 with a byte-order mark: searched as UTF-8, as rg does
           let t8 = search.vg_utf16(ffi, text)
           if search.vg_has_nul(ffi, t8, t8.len): continue
-          let out = search.search_text(ffi, cfg.value, p, t8)
+          let out = search.search_text(ffi, cfg.value, p, t8, &stats)
           if out.len > 0: results.send("M" + out)
           continue
         if search.vg_has_nul(ffi, text, text.len): continue
         # (a UTF-8 byte-order mark isn't part of the first line)
         let bom = text.len >= 3 and b0 == 0xEF and b1 == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF
-        let out = search.search_text(ffi, cfg.value, p, text[3..text.len]) if bom else search.search_text(ffi, cfg.value, p, text)
+        let out = search.search_text(ffi, cfg.value, p, text[3..text.len], &stats) if bom else search.search_text(ffi, cfg.value, p, text, &stats)
         if out.len > 0: results.send("M" + out)
       err(e): results.send("E" + p + ": " + e)
-  results.send("D")
+  results.send("D{stats[0]} {stats[1]} {stats[2]} {stats[3]} {stats[4]} {stats[5]} {stats[6]}")
 
 fn main(fs: Fs, ffi: Ffi) throws:
   var o = parse_args(args())
   var pattern = o.pattern + ""
-  let ignore_case = o.ignore_case or (o.smart_case and not has_upper(pattern))
+  var inline_i = false
+  if not o.fixed and pattern.startswith("(?i)"):
+    pattern = pattern[4..pattern.len]
+    inline_i = true
+  if pattern.find("\n") >= 0 or (not o.fixed and escapes_newline(pattern)):
+    eprint("vugrep: the literal \"\\n\" is not allowed in a regex")
+    exit(2)
+  let ignore_case = inline_i or o.ignore_case or (o.smart_case and not has_upper(pattern))
   var mode = BUF
   var lit = ""
   var rx_src = ""
@@ -575,15 +621,23 @@ fn main(fs: Fs, ffi: Ffi) throws:
       if l = plain_literal(pattern):
         mode = LIT
         lit = l + ""
+  let anchored = not o.fixed and has_anchor(pattern)
   if mode != LIT:
     if ignore_case: rx_src = fold_case(rx_src)
-    if o.word: rx_src = "\\b(?:" + rx_src + ")\\b"
-    if has_anchor(pattern): mode = LINES
+    if anchored: mode = LINES
   if lit.len == 0 and mode == LIT:
     # the empty pattern matches every line
     mode = BUF
     rx_src = ""
+  # -w: a match with no word character just before or after it (rg's -w), checked line by line;
+  # the pattern itself finds the candidates over the whole buffer
+  var pre_src = ""
+  if o.word:
+    if not anchored: pre_src = rx_src + ""
+    rx_src = "(?:^|\\W)(" + rx_src + ")(?:\\W|$)"
+    mode = LINES
   let rx = compile_or_exit(rx_src)
+  let pre = compile_or_exit(pre_src)
   var paths: [Str] = []
   swap(&paths, &o.paths)
   let no_paths = paths.len == 0
@@ -595,9 +649,9 @@ fn main(fs: Fs, ffi: Ffi) throws:
     with_name = paths.len > 1 or no_paths or search.vg_kind(ffi, paths[0]) == 2
   let numbers = o.numbers == 1 or (o.numbers < 0 and tty)
   let heading = o.heading == 1 or (o.heading < 0 and tty)
-  if mode == LINES:
+  if mode == LINES and pre_src == "":
     lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
-  var cfg = Cfg(mode, lit, rx, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  var cfg = Cfg(mode, lit, rx, pre, pre_src != "", o.word, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
   # the walk's options
   var globs: [Rule] = []
   var any_positive = false
@@ -617,6 +671,8 @@ fn main(fs: Fs, ffi: Ffi) throws:
   spawn walker(fs, ffi, share(w), paths, jobs, max(1, min(nt, 4)))
   for k in 0..nt: spawn worker(fs, ffi, shared, jobs, results)
   var done = 0
+  var totals = [0, 0, 0, 0, 0, 0, 0]
+  let t0 = search.vg_now(ffi)
   var matched = false
   var errors = false
   var first = true
@@ -625,6 +681,8 @@ fn main(fs: Fs, ffi: Ffi) throws:
     let r = results.recv() else break
     if r[0] == 'D':
       done += 1
+      let parts = r[1..r.len].split(" ")
+      for k in 0..min(parts.len, 7): totals[k] += int(parts[k]) else 0
       continue
     if r[0] == 'E':
       eprint("vugrep: " + r[1..r.len])
@@ -636,5 +694,13 @@ fn main(fs: Fs, ffi: Ffi) throws:
       elif ctx: write("--\n")
     first = false
     write(r[1..r.len])
+  if o.json:
+    let ns = search.vg_now(ffi) - t0
+    let secs = float(ns) / 1e9
+    let ens = totals[6]
+    let esecs = float(ens) / 1e9
+    let el0 = "{{\"human\":\"{esecs:.6}s\",\"nanos\":{ens % 1000000000},\"secs\":{ens / 1000000000}}}"
+    let el = "{{\"human\":\"{secs:.6}s\",\"nanos\":{ns % 1000000000},\"secs\":{ns / 1000000000}}}"
+    write("{{\"data\":{{\"elapsed_total\":{el},\"stats\":{{\"bytes_printed\":{totals[5]},\"bytes_searched\":{totals[2]},\"elapsed\":{el0},\"matched_lines\":{totals[3]},\"matches\":{totals[4]},\"searches\":{totals[0]},\"searches_with_match\":{totals[1]}}}}},\"type\":\"summary\"}}\n")
   if errors: exit(2)
   exit(0 if matched else 1)

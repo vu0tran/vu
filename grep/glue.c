@@ -179,3 +179,11 @@ vu_str vg_utf16(const vu_str *s) {
     free(out);
     return r;
 }
+
+#include <time.h>
+/* a monotonic clock, in nanoseconds */
+int64_t vg_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
