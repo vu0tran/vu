@@ -307,6 +307,11 @@ type G:
   src_line: Int = 0 # the Vu line being generated (0: none); every C line is tagged with it via #line
   cpaths: [Str] = [] # each file's path as a C string literal, by file index
   files: [Ctx] = [] # each file (path and lines), by file index, for error reports
+  # (while pcheck's and pbuild's parts run, each copying g: files without their lines, and each file's
+  # text in one Str with its lines' offsets, so a copy is a few allocations a file, not one a line:
+  # cut_files)
+  ftext: [Str] = []
+  fstart: [[Int]] = []
   synth: Int = 0  # ids for nodes the compiler makes itself (min(a, b, c)): negative, so never a parser id
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
@@ -579,10 +584,21 @@ fn no_place() -> Place:
 
 # The file a line is in (see ln).
 fn file_of(g: G, line: Int) -> Ctx:
+  let fi = file_ix(g, line)
+  if fi >= 0 and fi < g.fstart.len and g.fstart[fi].len > 0:
+    if fi == 0: return Ctx(g.ctx.path + "", split_lines(g.ftext[0]), g.ctx.json)
+    return Ctx(g.files[fi].path + "", split_lines(g.ftext[fi]), g.files[fi].json)
   let k = lfile(line)
   if k > 0 and k < g.files.len: return Ctx(g.files[k].path, copy_strs(g.files[k].lines), g.files[k].json)
   if g.ctx.lines.len == 0 and g.files.len > 0: return Ctx(g.ctx.path, copy_strs(g.files[0].lines), g.ctx.json)
   return Ctx(g.ctx.path, copy_strs(g.ctx.lines), g.ctx.json)
+
+# The index in g.files whose lines file_of and file_src read for line (-1: g.ctx's own)
+fn file_ix(g: G, line: Int) -> Int:
+  let k = lfile(line)
+  if k > 0 and k < g.files.len: return k
+  if g.ctx.lines.len == 0 and g.files.len > 0: return 0
+  return -1
 
 # file_of's path, and the text of line in it (no copy of the file's lines)
 fn file_path(g: G, line: Int) -> Str:
@@ -591,10 +607,41 @@ fn file_path(g: G, line: Int) -> Str:
   return g.ctx.path + ""
 
 fn file_src(g: G, line: Int) -> Str:
+  let fi = file_ix(g, line)
+  if fi >= 0 and fi < g.fstart.len and g.fstart[fi].len > 0:
+    let n = lnum(line) - 1
+    let a = g.fstart[fi][n]
+    let b = g.fstart[fi][n + 1] - 1 if n + 1 < g.fstart[fi].len else g.ftext[fi].len
+    return g.ftext[fi][a..b]
   let k = lfile(line)
   if k > 0 and k < g.files.len: return g.files[k].lines[lnum(line) - 1] + ""
   if g.ctx.lines.len == 0 and g.files.len > 0: return g.files[0].lines[lnum(line) - 1] + ""
   return g.ctx.lines[lnum(line) - 1] + ""
+
+# Before pcheck's or pbuild's parts copy g: g.files keep their paths, and each file's lines go into
+# g.ftext and g.fstart (file_of and file_src read them there). Returns the files as they were, for
+# uncut_files.
+fn cut_files(var g: G) -> [Ctx]:
+  var files: [Ctx] = []
+  swap(&files, &g.files)
+  for f in files:
+    var st: [Int] = []
+    var t = ""
+    if f.lines.len > 0:
+      var at = 0
+      for ln in f.lines:
+        st.push(at)
+        at += ln.len + 1
+      t = "\n".join(f.lines)
+    g.files.push(Ctx(f.path + "", [], f.json))
+    g.ftext.push(t)
+    g.fstart.push(st)
+  return files
+
+fn uncut_files(var g: G, own files: [Ctx]):
+  g.files = files
+  g.ftext = []
+  g.fstart = []
 
 fn err(g: G, line: Int, msg: Str):
   report(file_of(g, line), line, msg + g.note)
