@@ -1394,10 +1394,12 @@ vu: memo: fib: cached (2692537 calls, 100.0% would hit, a hit saves 224 ns, a lo
 ```
 
 Without `--memo-*`, an optimized build (`vu build`, `vu run --release`) caches some functions by default,
-with no training: those that can be cached (below) whose arguments are Int, Bool or Byte and whose
-result is a number (a Float argument, from a continuous range, almost never repeats), and whose call
-does enough to beat a lookup: it calls itself, or its loops make about 256 passes or more (a loop to a
-literal bound counts its passes; any other, 1,000). A function whose recursion forks (Parallel
+with no training: those that can be cached (below) whose arguments are Int, Bool or Byte, structs of
+those or enums whose variants carry nothing, and whose result is a number or such a struct or enum (a Float argument, from a
+continuous range, almost never repeats), and whose call does enough to beat a lookup: it calls
+itself, directly or through other functions (`a(n)` calling `b(n - 1)` calling `a(n - 2)`), or its
+loops make about 256 passes or more (a loop to a literal bound counts its passes; any other, 1,000).
+A pair recursing through each other, `a(56)`: 33.7 s uncached, instant cached. A function whose recursion forks (Parallel
 recursion) isn't. Str arguments and results count too, for a recursion on a different Str
 (`lev(a[1..a.len], b)`, 512 entries; a key over 64 bytes isn't looked up): a loop over a Str is mostly
 a scanner going through a whole file, and a recursion passing its Strs on unchanged with indexes
@@ -1417,7 +1419,10 @@ has without the option, and a program with nothing worth caching is built exactl
 - A function can be cached when it's pure (what `vu check --pure` says, followed through the
   functions each call resolved to: no capability, handle, `var` parameter, function value, output,
   task or channel, anywhere below it), takes only `Int`, `Float`, `Bool`, `Byte`, `Str`, `[Int]`,
-  `[Float]` and `[Byte]` (not `own`), and returns one of the first five without `throws`. A panic
+  `[Float]` and `[Byte]`, structs of up to 8 fields of the first four (not generic), and enums whose
+  variants carry nothing (not `own`), and returns one of the first five, or such a struct or enum,
+  without `throws`. A struct's fields are a key word each, as that many number arguments, and an
+  enum is its tag. A panic
   never returns, so nothing of it is kept.
 - A `Shared` value read through `.value` is no handle there: it can't change while it's read, so a
   function that takes one (or a struct holding one) and only reads it is pure. It stays impure when

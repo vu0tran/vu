@@ -17965,3 +17965,41 @@ cache entry replaces the name; `-o /dev/null` with a hit leaves `/dev/null` a de
 failing (a stand-in `ln` on PATH) hits and stores fall back to copies. Nothing found. `run_cli.sh`
 checks the link, the overwrite and `/dev/null`, and on macOS `CC=clang`, `/usr/bin/clang` and `gcc`
 with TLS.
+
+## Memoizing more by default: mutual recursion, struct and enum keys and results (branch vu-speed3)
+
+The untrained default (no `--memo-*` option) cached a function only when it called itself directly, and
+memoization in any mode took only numbers, Str and lists of numbers. Three widenings:
+
+- **Recursion through other functions.** A function counts as recursive when the program's call graph
+  leads from it back to itself (`a(n)` calling `b(n - 1)` calling `a(n - 2)`). A ping-pong pair,
+  `a(56)`: 33.7 s before (the pair was "too little work"), 0.29 s now, with the same result.
+- **Structs and enums as keys.** A struct of up to 8 Int, Float, Bool or Byte fields (not generic) is
+  a key word per field, as that many number arguments; an enum whose variants carry nothing is its
+  tag. Untrained, a struct with a Float field isn't taken (Floats rarely repeat), as for Float
+  arguments. Counting paths through an n×n grid with at most k turns, keyed by a position struct and a
+  direction enum: 16×16, k=10, 0.23 s user to 0.00; 24×24, k=16, instant cached and still running after
+  10 minutes without the cache.
+- **Structs and enums as results**, of the same shapes: kept by value in the cache. A recursion
+  returning a `(cost, ways)` struct, n=40: 0.45 s to 0.00 s user. Their caches are declared after
+  the program's types, in a block of their own that `memo_ccheck.py` removes like the runtime's.
+
+Compiles don't slow measurably: vlint's front end 1.49–1.60 s before, 1.62–1.64 s after (with another
+suite running), and the same 16 of its functions cached.
+
+`run_mt.sh` now builds every program in parallel and runs several at once (`MT_JOBS`, a quarter of
+the cores by default, since each run is itself threaded): 983 s to 447 s on this Mac, 122 passed both
+ways.
+
+**Attack rounds.** Round 1 found three bugs, all fixed: a cache whose result is a struct was declared
+before the program's types (the C didn't compile); when every cache had such a result, the
+memoization runtime wasn't emitted; and the zero-overhead check didn't know the new block. It also
+found an older limit, not changed here: a user type named `Dir` (the name of the std directory handle)
+makes a function that takes it impure. Round 2 tried a cached struct function as a sort key and as a
+function value, list elements changed between calls, a 9-field struct and a struct holding a Str
+(both refused, with the reason), types from another module, training (`--memo-train`), split builds
+(`VU_SPLIT=always`), and ASan: every build printed the uncached build's output. Nothing found. New
+memo tests: `22_auto_mutual` (a pair, a cycle of three, a pair taking a list that stays uncached),
+`23_struct_keys` (Bool, Byte and Float fields, `0.0` and `-0.0` as two keys, an enum tag, eviction,
+struct and enum results, a par loop under TSan), `24_auto_struct` (a struct of Ints and a plain
+enum cached by default; a Float-holding struct and an enum with a payload not).

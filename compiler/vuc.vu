@@ -5185,6 +5185,7 @@ type G:
   memo: Str = ""            # adaptive memoization: "train" (instrument the candidates) or "use" (cache memo_picks)
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
+  memo_decls_t: [Str] = []  # ... a cache whose result is a struct or enum: after the program's types
   tcache: {Int: Str} = {}
   scache: {Int: Str} = {}
   ecache: {Int: Bool} = {}
@@ -28967,10 +28968,10 @@ fn oc_prepare(var g: G, items: [Node]):
       if k == "fn" or k == "lfn": ok = false
       if fps[j].ty == "Str" and not fps[j].is_own and not fps[j].is_var and not fps[j].is_const and j < 30 and not node_declares(it.kids[1], fps[j].name): ps[fps[j].name] = j
     # (nor one memo may cache, whose calls of the copy would miss the cache: memo_why's shape)
-    if g.memo != "" and memo_ret_ok(g.fns[it.name].ret):
+    if g.memo != "" and memo_ret_ok_g(g, g.fns[it.name].ret):
       var mk = true
       for pa in fps:
-        if pa.is_var or pa.is_own or not memo_key_ok(pa.ty): mk = false
+        if pa.is_var or pa.is_own or not memo_arg_ok(g, pa.ty): mk = false
       if mk: ok = false
     # (small functions only: a copy of a big one costs more C than the copy it saves is worth)
     if not ok or ps.len == 0 or node_count(it.kids[1], 0) > OC_MAX_NODES: continue
@@ -31993,7 +31994,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push(rt_memo())
   if g.uses_smap: out.push(rt_smap())
   if g.uses_tasks: out.push(rt_tasks())
-  if g.memo_decls.len > 0:
+  if g.memo_decls.len > 0 or g.memo_decls_t.len > 0:
     if g.memo == "train": out.push("#define VU_MEMO_TRAIN 1")
     out.push(rt_amemo())
     for d in g.memo_decls: out.push(d)
@@ -32163,6 +32164,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   for k in 1..nlam + 1:
     if k in g.lam_drops: out.push(g.lam_drops[k] + "")
   for d in g.const_decls: out.push(d)
+  if g.memo_decls_t.len > 0:
+    out.push("/* -- Adaptive memoization: the caches of struct and enum results */")
+    for d in g.memo_decls_t: out.push(d)
+    out.push("/* end of the caches of struct and enum results */")
   for sig in g.sigs:
     if starts_with(sig, "static"): out.push(vis(sig) + ";")
   for k in 1..nlam + 1:
@@ -34241,6 +34246,36 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
 fn memo_key_ok(t: Str) -> Bool:
   return t == "Int" or t == "Float" or t == "Bool" or t == "Byte" or t == "Str" or t == "[Int]" or t == "[Float]" or t == "[Byte]"
 
+# A struct or enum argument's part of a key, a word for each value in it: a struct whose fields are
+# all Int, Float, Bool or Byte (at most 8), each field a word ("->f_x|", a Float's "|F": by its bits,
+# as a Float argument), or an enum none of whose variants carries fields, its tag. [] for any other type.
+fn memo_words(g: G, t: Str) -> [Str]:
+  if t.find("[", 0) >= 0: return []
+  if t in g.structs:
+    let fs = g.structs[t].fields
+    if fs.len == 0 or fs.len > 8: return []
+    var out: [Str] = []
+    for f in fs:
+      if f.ty == "Int" or f.ty == "Bool" or f.ty == "Byte": out.push("->" + cf(f.name) + "|")
+      elif f.ty == "Float": out.push("->" + cf(f.name) + "|F")
+      else: return []
+    return out
+  if t in g.enums:
+    for v in g.enums[t].variants:
+      if v.fields.len > 0: return []
+    return ["->tag|"]
+  return []
+
+# What memo_why lets a cached function take: a number, a Str, a list of numbers, or a struct or enum
+# memo_words takes apart.
+fn memo_arg_ok(g: G, t: Str) -> Bool:
+  return memo_key_ok(t) or memo_words(g, t).len > 0
+
+# What a cached function may return: a number or a Str, or a struct of numbers or a plain enum (memo_words:
+# no pointer in it, so the cache keeps a copy and hands back copies).
+fn memo_ret_ok_g(g: G, t: Str) -> Bool:
+  return memo_ret_ok(t) or memo_words(g, t).len > 0
+
 fn memo_ret_ok(t: Str) -> Bool:
   return t == "Int" or t == "Float" or t == "Bool" or t == "Byte" or t == "Str"
 
@@ -34366,13 +34401,13 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
     var why = ""
     if name in pw and pw[name] != "" and not pw[name].startswith("aborts"): why = "not pure: " + pw[name]
     elif fi.fails: why = "can fail (throws)"
-    elif not memo_ret_ok(fi.ret): why = "returns " + tn(fi.ret) + " (only Int, Float, Bool, Byte or Str)"
+    elif not memo_ret_ok_g(g, fi.ret): why = "returns " + tn(fi.ret) + " (only Int, Float, Bool, Byte, Str, a struct of up to 8 of the first four, or an enum whose variants carry nothing)"
     else:
       for pa in fi.params:
         if why != "": break
         if pa.is_var: why = "has var parameter " + pa.name
         elif pa.is_own: why = "has own parameter " + pa.name
-        elif not memo_key_ok(pa.ty): why = "takes " + tn(pa.ty) + " (only Int, Float, Bool, Byte, Str, [Int], [Float] or [Byte])"
+        elif not memo_arg_ok(g, pa.ty): why = "takes " + tn(pa.ty) + " (only Int, Float, Bool, Byte, Str, [Int], [Float], [Byte], a struct of up to 8 of the first four, or an enum whose variants carry nothing)"
     if why == "":
       let cn = "fn_" + name
       if not (cn in ids): why = "has no C function of its own"
@@ -34382,16 +34417,39 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
 
 # One argument's part of the key: how it's hashed, compared with an entry, passed to the insert, its
 # bytes, the entry's field, the insert's parameter, how the insert keeps it and how it's freed.
-fn memo_arg_c(pa: Param, k: Int) -> [Str]:
+fn memo_arg_c(g: G, pa: Param, k: Int) -> [Str]:
   let v = "v_" + pa.name
+  let ws = memo_words(g, pa.ty)
+  if ws.len > 0:
+    # (a word per field, k{k}_{j}, as a number argument's k{k}: the struct or enum comes by pointer)
+    var h: [Str] = []
+    var eq: [Str] = []
+    var ka: [Str] = []
+    var fl: [Str] = []
+    var kp: [Str] = []
+    var kk: [Str] = []
+    var names: [Str] = []
+    for j in 0..ws.len:
+      let bar = ws[j].find("|", 0)
+      var x = "(uint64_t)" + v + ws[j][0..bar]
+      if ws[j][bar + 1..ws[j].len] == "F": x = "vu_am_dbits(" + v + ws[j][0..bar] + ")"
+      let kn = "k{k}_{j}"
+      h.push("vu_h = vu_am_mix(vu_h, " + x + ");")
+      eq.push("vu_e[vu_w]." + kn + " == " + x)
+      ka.push(x)
+      fl.push("uint64_t " + kn + ";")
+      kp.push("uint64_t " + kn)
+      kk.push("e[w]." + kn + " = " + kn + ";")
+      names.push(kn)
+    return [join(h, " "), join(eq, " && "), join(ka, ", "), "", join(fl, " "), join(kp, ", "), join(kk, " "), "", join(names, " ")]
   if pa.ty == "Str" or pa.ty.startswith("["):
     let p = "(const uint8_t *)" + v + "->data"
     var n = v + "->len"
     if pa.ty != "Str": n = "(" + v + "->len * (int64_t)sizeof *" + v + "->data)"
-    return ["vu_h = vu_am_bytes(vu_h, " + p + ", " + n + ");", "vu_am_same(vu_e[vu_w].p{k}, vu_e[vu_w].n{k}, " + p + ", " + n + ")", p + ", " + n, n, "uint8_t *p{k}; int64_t n{k};", "const uint8_t *p{k}, int64_t n{k}", "e[w].p{k} = vu_am_keep(p{k}, n{k}); e[w].n{k} = n{k};", "free(e[w].p{k});"]
+    return ["vu_h = vu_am_bytes(vu_h, " + p + ", " + n + ");", "vu_am_same(vu_e[vu_w].p{k}, vu_e[vu_w].n{k}, " + p + ", " + n + ")", p + ", " + n, n, "uint8_t *p{k}; int64_t n{k};", "const uint8_t *p{k}, int64_t n{k}", "e[w].p{k} = vu_am_keep(p{k}, n{k}); e[w].n{k} = n{k};", "free(e[w].p{k});", ""]
   var x = "(uint64_t)" + v
   if pa.ty == "Float": x = "vu_am_dbits(" + v + ")"
-  return ["vu_h = vu_am_mix(vu_h, " + x + ");", "vu_e[vu_w].k{k} == " + x, x, "", "uint64_t k{k};", "uint64_t k{k}", "e[w].k{k} = k{k};", ""]
+  return ["vu_h = vu_am_mix(vu_h, " + x + ");", "vu_e[vu_w].k{k} == " + x, x, "", "uint64_t k{k};", "uint64_t k{k}", "e[w].k{k} = k{k};", "", "k{k}"]
 
 # Rewrites the cached (or, for training, instrumented) functions; the declarations they need go in
 # g.memo_decls.
@@ -34401,13 +34459,14 @@ fn memo_pass(var g: G, items: [Node]):
   # (automatic, in every optimized build without --memo-*: memo_auto picks; each cache turns itself off
   # when its hits are too few to pay for its lookups)
   if g.memo == "auto":
+    let cg = memo_calls(g, items)
     for name, why in mw:
       # (a Str key: 512 entries, so the first window, 4 lookups an entry, ends after 4,096: a cache that
       # doesn't pay stops copying keys sooner)
-      if why == "" and memo_auto(g, items, name): g.memo_picks[name] = "512 6554 64" if memo_strs(g.fns[name]) else "4096 6554 64"
+      if why == "" and memo_auto(g, items, name, cg): g.memo_picks[name] = "512 6554 64" if memo_strs(g.fns[name]) else "4096 6554 64"
       if g.memo_rep:
         var w = why + ""
-        if w == "": w = memo_auto_why(g, items, name)
+        if w == "": w = memo_auto_why(g, items, name, cg)
         if w == "": w = "CACHED"
         eprint("vu: memo-auto: " + disp(name) + ": " + w)
   if not train:
@@ -34441,9 +34500,12 @@ fn memo_pass(var g: G, items: [Node]):
     var kparams: [Str] = []
     var keeps: [Str] = []
     var frees: [Str] = []
+    var kwords: [Str] = []   # (the number keys' words, for the level every thread shares)
     for k in 0..params.len:
       args.push("v_" + params[k].name)
-      let a = memo_arg_c(params[k], k)
+      let a = memo_arg_c(g, params[k], k)
+      for wd in a[8].split(" "):
+        if wd != "": kwords.push(wd + "")
       hash.push(a[0] + "")
       eqs.push(a[1] + "")
       kargs.push(a[2] + "")
@@ -34515,10 +34577,10 @@ fn memo_pass(var g: G, items: [Node]):
         var sf = ""
         var seq = ""
         var sset = ""
-        for k in 0..params.len:
-          sf += " uint64_t k{k};"
-          seq += " && t[i].k{k} == k{k}"
-          sset += " t[i].k{k} = k{k};"
+        for kn in kwords:
+          sf += " uint64_t " + kn + ";"
+          seq += " && t[i]." + kn + " == " + kn
+          sset += " t[i]." + kn + " = " + kn + ";"
         var sn = 4 * ents
         if sn < 4096: sn = 4096
         # (by default, no training to size it: 65,536 entries, calloc'd when a value is first stored, so
@@ -34540,7 +34602,9 @@ fn memo_pass(var g: G, items: [Node]):
         d += "        if (g == h" + seq + ") return;\n"
         d += "        if (!g && __atomic_compare_exchange_n(&t[i].tag, &g, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {{" + sset + " t[i].v = r; __atomic_store_n(&t[i].tag, h, __ATOMIC_RELEASE); return; }}\n"
         d += "    }}\n}}\n#endif"
-      g.memo_decls.push(d)
+      # (a struct or enum result: its C type is defined after the runtime, with the program's types)
+      if memo_words(g, ret).len > 0: g.memo_decls_t.push(d)
+      else: g.memo_decls.push(d)
       var hit = "vu_e[vu_w].v"
       if sret: hit = "vu_am_str(vu_e[vu_w].vp, vu_e[vu_w].vn)"
       var eq = "vu_e[vu_w].h == vu_h"
@@ -34595,20 +34659,26 @@ fn memo_setup(var g: G, memo: Str):
 # few hashes and compares, a Str or a list key would cost its bytes), and a call does enough to beat a
 # lookup when it repeats: it has a loop or calls itself. Not one whose recursion forks (fj_find): a
 # fork splits work that doesn't repeat, which a cache would only slow, and the two can't share.
-fn memo_auto(g: G, items: [Node], name: Str) -> Bool:
-  return memo_auto_why(g, items, name) == ""
+fn memo_auto(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Bool:
+  return memo_auto_why(g, items, name, cg) == ""
 
-fn memo_auto_why(g: G, items: [Node], name: Str) -> Str:
+fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
   if name == "main" or not (name in g.fns): return "main"
   if name in g.fj_fns: return "forks"
   if name in g.fn_inst: return "generic"
   let f = g.fns[name]
   if f.fails or f.item < 0 or f.item >= items.len or items[f.item].kids.len < 2: return "no body"
-  if not has_str(["Int", "Float", "Bool", "Byte", "Str"], f.ret): return "auto: returns " + f.ret
+  if not has_str(["Int", "Float", "Bool", "Byte", "Str"], f.ret) and memo_words(g, f.ret).len == 0: return "auto: returns " + f.ret
   # (no Float argument: Floats from a continuous range, a pixel's or a body's, almost never repeat. A
   # Str is hashed and compared by its bytes: one over the cache's longest key, 64 bytes, isn't cached)
   for pa in f.params:
-    if pa.is_var or pa.is_own or not has_str(["Int", "Bool", "Byte", "Str"], pa.ty): return "auto: takes " + pa.ty
+    if pa.is_var or pa.is_own: return "auto: takes " + pa.ty
+    if has_str(["Int", "Bool", "Byte", "Str"], pa.ty): continue
+    # (a struct of numbers or a plain enum: a word each, as Int arguments; not with a Float among them)
+    let ws = memo_words(g, pa.ty)
+    if ws.len == 0: return "auto: takes " + pa.ty
+    for wd in ws:
+      if wd.endswith("|F"): return "auto: takes " + pa.ty + " (a Float in it)"
   let body = items[f.item].kids[1]
   # (with a Str, only recursion on a different Str: lev(a[1..a.len], b). A loop over a Str argument is
   # mostly a scanner going through a whole file, a key too long to cache that still costs the wrapper's
@@ -34622,6 +34692,8 @@ fn memo_auto_why(g: G, items: [Node], name: Str) -> Str:
     if memo_str_rec(body, name, f.params, sk): return ""
     return "auto: a Str, and no recursion on a different one"
   if names_call(body, name): return ""
+  # (or calls itself through others: a(n) calling b(n - 1) calling a(n - 2), which repeats as much)
+  if memo_cycle(cg, name): return ""
   if memo_work(body) >= 256: return ""
   return "auto: too little work"
 
@@ -34660,6 +34732,41 @@ fn memo_str_rec(e: Node, name: Str, ps: [Param], sk: [Int]) -> Bool:
       elif not (a.k == "name" and a.name == ps[k].name): return true
   for x in e.kids:
     if memo_str_rec(x, name, ps, sk): return true
+  return false
+
+# The program's functions (named fn items with a body) and the functions of the program each calls by
+# name, once each: the call graph memo_cycle walks.
+fn memo_calls(g: G, items: [Node]) -> {Str: [Str]}:
+  var out: {Str: [Str]} = {}
+  for name, fi in g.fns:
+    if fi.item < 0 or fi.item >= items.len or items[fi.item].k != "fn" or items[fi.item].kids.len < 2: continue
+    var seen: {Str: Bool} = {}
+    var cs: [Str] = []
+    memo_call_names(g, items[fi.item].kids[1], &seen, &cs)
+    out[name] = cs
+  return out
+
+fn memo_call_names(g: G, e: Node, var seen: {Str: Bool}, var cs: [Str]):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name":
+    let n = e.kids[0].name
+    if n in g.fns and not (n in seen):
+      seen[n] = true
+      cs.push(n + "")
+  for k in e.kids: memo_call_names(g, k, &seen, &cs)
+
+# Whether name can call itself through the functions it calls (a cycle in cg through name).
+fn memo_cycle(cg: {Str: [Str]}, name: Str) -> Bool:
+  if not (name in cg): return false
+  var seen: {Str: Bool} = {}
+  var todo: [Str] = []
+  for c in cg[name]: todo.push(c + "")
+  while todo.len > 0:
+    let c = todo.pop()
+    if c == name: return true
+    if c in seen or not (c in cg): continue
+    seen[c] = true
+    for d in cg[c]:
+      if not (d in seen): todo.push(d + "")
   return false
 
 fn names_call(e: Node, name: Str) -> Bool:

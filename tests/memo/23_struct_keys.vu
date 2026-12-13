@@ -1,0 +1,83 @@
+# attack: struct and plain-enum arguments as keys (a word per field): values that differ in one field,
+# in a Bool, a Byte or a Float field (by its bits: 0.0 and -0.0 are two keys), an enum's tag; a cache
+# small enough to evict; a par loop on threads sharing the second level; a struct and an enum as the result
+# memo: --memo-force score:64:0,mix:64:0,tagged:64:0,best:64:0,turn:64:0
+# cached: score,mix,tagged,best,turn
+# tsan: yes
+type P:
+  x: Int
+  y: Int
+  on: Bool
+  b: Byte
+
+type Q:
+  w: Float
+  k: Int
+
+type Mood:
+  Calm
+  Busy
+  Lost
+
+fn score(p: P) -> Int:
+  var t = p.x * 31 + p.y
+  if p.on: t += 1000
+  return t + int(p.b) * 7
+
+fn mix(q: Q, m: Mood) -> Float:
+  var base = q.w * 2.0
+  match m:
+    Calm: base += 1.0
+    Busy: base -= 1.0
+    Lost: base = 0.0 - base
+  if q.k % 2 == 1: return 1.0 / base
+  return base
+
+fn tagged(m: Mood, p: P) -> Int:
+  match m:
+    Calm: return score(p)
+    Busy: return score(p) * 2
+    Lost: return 0 - score(p)
+
+type Best:
+  cost: Int
+  ways: Int
+  odd: Bool
+
+fn best(n: Int) -> Best:
+  if n <= 1: return Best(n, 1, n % 2 == 1)
+  let a = best(n - 1)
+  let b = best(n - 2)
+  if a.cost + 1 < b.cost + 2: return Best(a.cost + 1, a.ways, not a.odd)
+  if a.cost + 1 > b.cost + 2: return Best(b.cost + 2, b.ways, b.odd)
+  return Best(a.cost + 1, (a.ways + b.ways) % 1000000007, a.odd != b.odd)
+
+fn turn(m: Mood, k: Int) -> Mood:
+  if k <= 0: return m
+  match m:
+    Calm: return turn(Busy, k - 1)
+    Busy: return turn(Lost, k - 1)
+    Lost: return turn(Calm, k - 1)
+
+fn main():
+  let bb = best(25)
+  var tc = 0
+  for i in 0..3000:
+    match turn(Calm if i % 3 == 0 else Busy, i % 50):
+      Calm: tc += 1
+      Busy: tc += 2
+      Lost: tc += 5
+  print("{bb.cost} {bb.ways} {bb.odd} {tc}")
+  var s = 0
+  for i in 0..20000:
+    let p = P(i % 37, (i * 7) % 11, i % 3 == 0, byte(i % 5))
+    s += score(p) + tagged(Calm if i % 2 == 0 else Lost, p)
+  var f = ""
+  f += "{mix(Q(0.0, 1), Calm)} {mix(Q(-0.0, 1), Calm)} {mix(Q(0.0, 1), Lost)} {mix(Q(-0.0, 1), Lost)} "
+  f += "{mix(Q(1.5, 2), Busy)} {mix(Q(1.5, 3), Busy)}"
+  var par_out = [0] * 4000
+  par for i in 0..4000:
+    par_out[i] = tagged(Busy, P(i % 19, i % 23, i % 2 == 0, byte(i % 3)))
+  var t = 0
+  for v in par_out: t += v
+  print("{s} {t} {f}")
