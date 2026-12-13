@@ -66,6 +66,7 @@ type Reader:
   at: Int
   rs: Resume
   quiet: Bool   # the last read failed because nothing arrived in time (the connection may still be open)
+  peer: Str = ""   # the client's address, asked for once a connection (a system call and a formatting each)
 
 # How far reading the current message got, so that each new piece of input is looked at once (a client
 # sending a request a byte at a time must not make the server rescan everything each time).
@@ -455,7 +456,8 @@ fn next(net: Net, c: Conn, var r: Reader, timeout: Float) -> Request throws Erro
           # all used: don't keep a big buffer while the connection waits for its next request
           r.buf = ""
           r.at = 0
-        return request_of(net, c, &s)?
+        if r.peer == "": r.peer = net.peer(c)
+        return request_of(net, c, r.peer, &s)?
       if s.state == INVALID: reject(net, c, s.status, s.why)?
       # need counts from the start of the buffer, which fill may move: wait for that many bytes after r.at
       let want = s.need - r.at
@@ -469,7 +471,7 @@ fn find_expect(hs: [Header]) -> Str?:
     if h.name == "expect" and eq_ci(h.value, "100-continue"): return h.value + ""
   return nil
 
-fn request_of(net: Net, c: Conn, var s: Scan) -> Request throws Error:
+fn request_of(net: Net, c: Conn, peer: Str, var s: Scan) -> Request throws Error:
   let line = s.start + ""
   var sp1 = -1
   var sp2 = -1
@@ -511,7 +513,7 @@ fn request_of(net: Net, c: Conn, var s: Scan) -> Request throws Error:
   swap(&headers, &s.headers)
   var body = ""
   swap(&body, &s.body)
-  return Request(method, path, query, version, headers, body, net.peer(c))
+  return Request(method, path, query, version, headers, body, peer + "")
 
 # Whether the connection stays open after answering req (HTTP/1.1 unless "Connection: close";
 # HTTP/1.0 only with "Connection: keep-alive").

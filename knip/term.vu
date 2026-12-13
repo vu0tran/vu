@@ -9,9 +9,12 @@ extern "term_glue.c":
   fn vk_links(ffi: Ffi, path: Str) -> Str
   fn vk_realpath(ffi: Ffi, path: Str) -> Str
   fn vk_list(ffi: Ffi, path: Str) -> Str
+  fn vk_read_meta(ffi: Ffi, path: Str) -> Str
   fn vk_prelist(ffi: Ffi, root: Str)
   fn vk_yield_if_ready(ffi: Ffi)
-  fn vk_jobs_init(ffi: Ffi, n: Int)
+  fn vk_jobs_init(ffi: Ffi, paths: Str)
+  fn vk_job_path(ffi: Ffi, i: Int) -> Str
+  fn vk_job_text(ffi: Ffi) -> Str
   fn vk_job_next(ffi: Ffi) -> Int
   fn vk_jobs_first(ffi: Ffi, idxs: Str)
   fn vk_readahead(ffi: Ffi, root: Str, paths: Str)
@@ -61,9 +64,18 @@ fn take(ffi: Ffi, path: Str) -> Str:
   return vk_take(ffi, path)
 
 # the speculative parse's queue (term_glue.c): indexes 0..n given out in order, those passed to
-# jobs_first before the rest; job_next gives -1 at the end
-fn jobs_init(ffi: Ffi, n: Int):
-  vk_jobs_init(ffi, n)
+# jobs_first before the rest; job_next gives -1 at the end. Started right after readahead for the
+# same files, it gives them out as they are read (and the readers read jobs_first's first)
+fn jobs_init(ffi: Ffi, paths: [Str]):
+  vk_jobs_init(ffi, "\n".join(paths))
+
+# the path of the queue's file i
+fn job_path(ffi: Ffi, i: Int) -> Str:
+  return vk_job_path(ffi, i)
+
+# the text of the file job_next just gave, when it was read ahead ("\0" otherwise: take, or read it)
+fn job_text(ffi: Ffi) -> Str:
+  return vk_job_text(ffi)
 
 fn job_next(ffi: Ffi) -> Int:
   return vk_job_next(ffi)
@@ -90,6 +102,13 @@ fn list(ffi: Ffi, path: Str) -> [Str] throws:
       a = i + 1
     i += 1
   return out
+
+# fs.read, once per run (term_glue.c's cache: package.json and tsconfig.json, which every resolver
+# thread reads)
+fn read_meta(ffi: Ffi, path: Str) -> Str throws:
+  let t = vk_read_meta(ffi, path)
+  if t == "0": fail "can't read '" + path + "'"
+  return t[1..t.len]
 
 # stat, once per run: 0 nothing there, 1 a file, 2 a folder
 fn kind(ffi: Ffi, path: Str) -> Int:

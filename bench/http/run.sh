@@ -10,7 +10,11 @@
 #   bench/http/run.sh [vu vustd vutree go goraw node bun noderaw bunraw]   (default: all that are installed)
 # go/node/bun use each language's standard HTTP server; goraw/noderaw/bunraw do the same minimal
 # HTTP handling as server.vu over plain TCP. The JSON work is each language's standard JSON.
+# THREADS=2 SRV_CPUS=0,1 WRK_CPUS=2,3 WRK_THREADS=2: the servers with 2 threads each (VU_THREADS,
+# GOMAXPROCS) on cores 0 and 1, wrk with 2 threads on cores 2 and 3 (default: 1 thread on core 0,
+# wrk's 1 on core 1). Server CPU is then a share of one core: 200% is both of two.
 cd "$(dirname "$0")" || exit 1
+THREADS=${THREADS:-1}; SRV_CPUS=${SRV_CPUS:-0}; WRK_CPUS=${WRK_CPUS:-1}; WRK_THREADS=${WRK_THREADS:-1}
 VU=${VU:-../../vu}
 DUR=${DUR:-10s}
 CONNS=${CONNS:-50}
@@ -25,7 +29,7 @@ esac
 port=18080
 ticks() { awk '{print $14 + $15}' /proc/$1/stat; }
 ts=(node --no-warnings --experimental-strip-types)
-echo "TEST=$TEST, $CONNS connections, $DUR"
+echo "TEST=$TEST, $CONNS connections, $DUR, server threads $THREADS on cores $SRV_CPUS, wrk -t$WRK_THREADS on cores $WRK_CPUS"
 for n in "${names[@]}"; do
   case $n in
     vu)      $VU build --release server.vu -o "$work/vu" || exit 1; cmd=("$work/vu" $port) ;;
@@ -34,7 +38,7 @@ for n in "${names[@]}"; do
     go|goraw) command -v go >/dev/null || continue
              [ -x "$work/go" ] || (cd go && go build -o "$work/go" .) || exit 1
              mode=http; [ $n = goraw ] && mode=raw
-             cmd=(env GOMAXPROCS=1 "$work/go" $port $mode) ;;
+             cmd=(env GOMAXPROCS=$THREADS "$work/go" $port $mode) ;;
     node)    command -v node >/dev/null || continue; cmd=("${ts[@]}" ts/node_http.ts $port) ;;
     noderaw) command -v node >/dev/null || continue; cmd=("${ts[@]}" ts/raw.ts $port) ;;
     bun)     command -v bun >/dev/null || continue; cmd=(bun ts/bun.ts $port) ;;
@@ -43,14 +47,14 @@ for n in "${names[@]}"; do
   esac
   rates=()
   for run in 1 2 3; do
-    taskset -c 0 "${cmd[@]}" >/dev/null 2>&1 & pid=$!
+    VU_THREADS=$THREADS taskset -c $SRV_CPUS "${cmd[@]}" >/dev/null 2>&1 & pid=$!
     for _ in $(seq 100); do curl -s -o /dev/null localhost:$port/ && break; sleep 0.05; done
     if [ $run = 1 ]; then
       c=$(python3 check.py $port) || { echo "$n: wrong answers: $c"; kill $pid; continue 2; }
     fi
-    taskset -c 1 wrk -t1 -c$CONNS -d1s "${load[@]}" http://127.0.0.1:$port/ >/dev/null   # warm-up
+    taskset -c $WRK_CPUS wrk -t$WRK_THREADS -c$CONNS -d1s "${load[@]}" http://127.0.0.1:$port/ >/dev/null   # warm-up
     t0=$(ticks $pid); s0=$(date +%s.%N)
-    out=$(taskset -c 1 wrk -t1 -c$CONNS -d$DUR --latency "${load[@]}" http://127.0.0.1:$port/)
+    out=$(taskset -c $WRK_CPUS wrk -t$WRK_THREADS -c$CONNS -d$DUR --latency "${load[@]}" http://127.0.0.1:$port/)
     t1=$(ticks $pid); s1=$(date +%s.%N)
     kill $pid; wait $pid 2>/dev/null
     rate=$(echo "$out" | awk '/Requests\/sec/ {print int($2)}')
