@@ -1,0 +1,47 @@
+# attack: a length copy (one list length, 8) with small loops unrolled whole by gcc too now (VU_UNROLL_LEN): continue and break in the inner loop, a return from the second, elements written mid-loop, a for-each over the list; Floats against Python
+# expect: output 24056 662.6909818007172
+type B:
+  x, y, v: Float
+  k: Int
+
+fn make(n: Int) -> [B]:
+  let f = float(n)
+  return [B(0.0, -2.0 + f, 0.0, 0), B(1.5, -1.0, 0.0, 1), B(3.0, 2.0 - f, 0.0, 2), B(4.5, 7.0, 0.0, 3), B(6.0, 14.0, 0.0, 4), B(7.5, 23.0 + f, 0.0, 5), B(9.0, 34.0, 0.0, 6), B(10.5, 47.0, 0.0, 7)]
+
+fn step(var bs: [B], dt: Float) -> Int:
+  var hits = 0
+  for i in 0..bs.len:
+    var a = bs[i]
+    for j in i + 1..bs.len:
+      let dx = a.x - bs[j].x
+      let dy = a.y - bs[j].y
+      let d2 = dx * dx + dy * dy + 0.01
+      if d2 > 1.0e6: continue
+      let m = dt / d2
+      a.v -= dx * m
+      bs[j].v += dy * m
+      bs[j].k += a.k % 3
+      if bs[j].k > 1000000: break
+      hits += 1
+    for j in 0..bs.len:
+      if bs[j].k < 0: return -1
+      a.k = (a.k + bs[j].k) % 97
+    bs[i] = a
+    bs[i].x += a.v * dt
+    bs[i].y -= a.v * dt * 0.5
+  return hits
+
+fn sumk(bs: [B]) -> Int:
+  var s = 0
+  for b in bs: s += b.k
+  return s
+
+fn main():
+  var t = 0
+  var f = 0.0
+  for n in [0, 1, 2, 3]:
+    var bs = make(n)
+    for r in 0..200: t += step(&bs, 0.01)
+    t += sumk(bs)
+    for b in bs: f += b.x + b.y + b.v
+  print("{t} {f}")

@@ -1,0 +1,65 @@
+# attack: a length copy (one list length, 6) whose outer loop body is big enough for VU_UNROLL_LENB (gcc unrolls it whole) around three inner loops, with continue, break out of an inner and the outer loop, an early return, and the list's elements written through ps[j] and a copy; Floats against Python
+# expect: output 5106 63.510090326154945
+type P:
+  x, y, z, vx, vy, vz, m: Float
+
+fn start(s: Float) -> [P]:
+  return [P(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 39.0), P(4.8, -1.1 * s, -0.1, 0.6, 2.8, -0.02, 0.037), P(8.3, 4.1, -0.4 * s, -1.0, 1.8, 0.008, 0.011), P(12.8, -15.1, -0.2, 1.0, 0.8, -0.01, 0.0017), P(15.3, -25.9, 0.17, 0.97, 0.59, -0.03 * s, 0.002), P(-3.0, 2.0, 1.0, 0.1, 0.2, 0.3, 0.5)]
+
+fn advance(var ps: [P], dt: Float) -> Int:
+  var near = 0
+  for i in 0..ps.len:
+    var p = ps[i]
+    for j in i + 1..ps.len:
+      let dx = p.x - ps[j].x
+      let dy = p.y - ps[j].y
+      let dz = p.z - ps[j].z
+      let d2 = dx * dx + dy * dy + dz * dz
+      if d2 < 1.0: near += 1
+      let mag = dt / (d2 * sqrt(d2))
+      let mj = ps[j].m * mag
+      p.vx -= dx * mj
+      p.vy -= dy * mj
+      p.vz -= dz * mj
+      let mi = p.m * mag
+      ps[j].vx += dx * mi
+      ps[j].vy += dy * mi
+      ps[j].vz += dz * mi
+    if p.vx > 1.0e9: break
+    var c = 0
+    for j in 0..ps.len:
+      if j == i: continue
+      let ex = p.x - ps[j].x
+      let ey = p.y - ps[j].y
+      if ex * ex + ey * ey < 4.0: c += 1
+      if c > 3: break
+    if c == 5: near += 100
+    let q = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz
+    if q > 1.0e6: return -1
+    near += c
+    ps[i] = p
+  for i in 0..ps.len:
+    ps[i].x += dt * ps[i].vx
+    ps[i].y += dt * ps[i].vy
+    ps[i].z += dt * ps[i].vz
+  return near
+
+fn energy(ps: [P]) -> Float:
+  var e = 0.0
+  for i in 0..ps.len:
+    e += 0.5 * ps[i].m * (ps[i].vx * ps[i].vx + ps[i].vy * ps[i].vy + ps[i].vz * ps[i].vz)
+    for j in i + 1..ps.len:
+      let dx = ps[i].x - ps[j].x
+      let dy = ps[i].y - ps[j].y
+      let dz = ps[i].z - ps[j].z
+      e -= ps[i].m * ps[j].m / sqrt(dx * dx + dy * dy + dz * dz)
+  return e
+
+fn main():
+  var t = 0
+  var e = 0.0
+  for s in [1.0, 2.0, -1.0]:
+    var ps = start(s)
+    for r in 0..3000: t += advance(&ps, 0.001)
+    e += energy(ps)
+  print("{t} {e}")
