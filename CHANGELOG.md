@@ -18392,3 +18392,63 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Loop index facts through fields and length lets (branch vu-idea-bce)
+
+`vu check --checks` over examples/, ts/vlint.vu, golint/main.vu, jq/vjq.vu and knip/vknip.vu listed
+25,189 index checks left on every pass of some loop. Sorted by shape (a script over the report and the
+source lines), most of them can't be proved from the loop: 9,096 index a list by an element of
+another list (`for n in nodes: t.k[n]`, the tools' node arenas), 3,749 index a list reached through
+another index (`g.pk[pi].t.pos[n]`), 2,831 index by a name the loop doesn't count with. The ones the
+loop's own test does prove but that stayed checked were mostly lists reached through fields:
+`for x in 1..l.t.nd.len: l.t.nd[x]` (624 checks of `X[ctr]` under `..X.len`) and `while i < p.src.len:
+p.src[i]`, and a length held in a let: `let n = xs.len` then `while i < n: xs[i]`.
+
+What changed (lt_facts, c3_expr.vu):
+- The list a loop's test bounds (`i < X.len`, `for i in a..X.len`) may be a chain of fields of a
+  variable bound once. Its index is marked 16 instead of 1, and it's read without a check only when
+  each step of the chain is a struct's field (`lt_in_range`, checked where the index is generated: not
+  a Shared value's, a map's or anything else's). A change through a path holding X or held by it
+  (`l = ...`, `&l.t`, `l.t.nd.push(...)`, a method on `l.t`) counts as resizing X; one through X
+  followed by an index (`l.t.nd[x].k = 1`, `l.t.rows[x].push(...)`) or a path apart from X
+  (`l.count += 1`, `l.log.push(...)`) doesn't.
+- `let n = X.len` (n bound once, not in a closure) stands for X.len in a `while i < n` or
+  `for i in a..n` later in the same block or a block inside it, until a statement that may resize X;
+  a loop between them that resizes X anywhere in its body drops it for the code inside that loop.
+- As before, the index must be the test's own counter and known >= 0; the upper half only is never
+  enough (a counter starting at an argument stays checked).
+
+Checks left (index checks in `vu check --checks`, before -> after): vlint 7,971 -> 7,763, vgolint
+14,643 -> 14,564, vknip 1,817 -> 1,770, vjq 754 -> 746, examples/json.vu 4 -> 4 (its loops read
+`p.src[i]` with `var i = p.pos`, not known >= 0).
+
+Measured (instructions retired, `/usr/bin/time -l`, medians of 7 alternated runs on a heavily loaded
+M1 Max; run-to-run spread was about 1% for vjq and json and up to 8% for vlint):
+
+| program | input | before | after | change |
+|---|---|---|---|---|
+| vlint `--jobs 1` | ts/probes (139 folders) | 771,956,685 | 767,790,145 | -0.54% |
+| vjq `[.[] \| select(.ok) \| .nested.s \| length] \| add` | 26 MB JSON, 120,000 objects | 1,327,762,480 | 1,335,598,688 | +0.59% |
+| examples/json | the same file | 983,253,312 | 984,681,812 | +0.15% |
+
+**No measurable speedup**: every change is inside the noise. The checks removed are a small share of
+the ones left and sit mostly in rule loops that run once a file over the node arena (each one a
+compare and a branch the CPU predicts); the hot loops of these programs index by node ids taken from
+other lists, which no loop test bounds. Kept because it's correct, cheap to compile, and removes
+checks the report listed; the outputs were the same (vlint's 1,133 lines on the probes, vjq's and
+json's results).
+
+Attack round 1 (tests/targeted/5491-5495), all passed with the same output and panic messages as the
+compiler before the change: lists through fields with element writes, sibling lists grown and a
+struct counter changed in the loop, a Str through fields under `while i < p.src.len and ...`, the
+alias in while and range loops and inside an outer loop (5491, output computed with Python); a list
+shrunk through `&l.t` inside the loop (5492: index 3 out of bounds, length 3); `let n = xs.len` gone
+stale by a pop in an earlier pass of an outer loop (5493); a negative start under `i < p.src.len` and
+under `i < n` (5494: index -1); `l.t = T(...)` replacing the list mid-loop (5495). The round found
+nothing in the change. `tests/try.sh` on 5491: sanitizers clean, same output, no C warnings.
+`tests/run_quick.sh` with the patterns lt_, len_guard, slice, guard, so_, loop_idx, while and the new
+tests: 94 passed.
+
+Not checked: the full gate (not run, by the rules of this run), the other targeted tests, gcc's
+warnings on the new C (only the clang audit in try.sh), and the other tools' outputs (vgolint, vknip
+weren't rebuilt or measured).
