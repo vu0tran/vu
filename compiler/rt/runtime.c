@@ -2340,6 +2340,21 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     if (v < 0) *--p = '-';
     s->len += n;
 }
+static char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
+/* A Float as vu_shortest writes it: straight into s's buffer when it has room for 40 bytes (a normal
+   number), else through a buffer here (so that a new string's first allocation stays its size) */
+static void vu_str_cat_float(vu_str *s, double v) {
+    int64_t room = s->cap > 0 ? s->cap : s->cap < -1 ? -s->cap - 1 : 0;
+    if (room - s->len >= 40) {
+        char *e = vu_shortest_to(v, (char *)s->data + s->len);
+        if (e) { s->len = (int64_t)((uint8_t *)e - s->data); return; }
+    }
+    char b[40];
+    char *e = vu_shortest_to(v, b);
+    if (e) { vu_str_cat_bytes(s, (const uint8_t *)b, (int64_t)(e - b)); return; }
+    const char *q = vu_shortest(v, b);
+    vu_str_cat_bytes(s, (const uint8_t *)q, (int64_t)strlen(q));
+}
 /* Interpolations with a format spec ({n:8}, {n:04x}, {x:.3}, {b:6}), written as printf would write
    them but without it. Text padded on the left to w: with spaces, or (zero) with zeros after any sign. */
 static void vu_str_cat_pad(vu_str *s, const char *t, int64_t n, int64_t w, bool zero) {
@@ -3283,28 +3298,63 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
         }
         return r;
     }
+    /* The result's buffer taken once, at its final size (or, for a longer new of several bytes, at
+       least s's size), not grown by doubling as the pieces are added: s with no old is one copy; a new
+       no longer than old fits in s's size; a one-byte old is counted first (16 bytes at a time). */
+    const uint8_t *p = old->len <= s->len ? (const uint8_t *)vu_memmem(s->data, (size_t)s->len, old->data, (size_t)old->len) : NULL;
+    if (!p) { vu_str_cat_bytes(&r, s->data, s->len); return r; }
+    int64_t room = s->len;
+    if (nw->len > old->len && old->len == 1) {
+        int64_t k = vu_count_byte(p, s->len - (int64_t)(p - s->data), old->data[0]), more;
+        if (__builtin_mul_overflow(k, nw->len - 1, &more) || __builtin_add_overflow(room, more, &room)) vu_oom();
+    }
+    vu_str_reserve(&r, room);
     int64_t i = 0;
-    while (i < s->len) {
-        const void *p = i + old->len <= s->len ? vu_memmem(s->data + i, (size_t)(s->len - i), old->data, (size_t)old->len) : NULL;
-        if (!p) break;
-        int64_t at = (int64_t)((const uint8_t *)p - s->data);
+    while (p) {
+        int64_t at = (int64_t)(p - s->data);
         vu_str_cat_bytes(&r, s->data + i, at - i);
         vu_str_cat_bytes(&r, nw->data, nw->len);
         i = at + old->len;
+        p = i + old->len <= s->len ? (const uint8_t *)vu_memmem(s->data + i, (size_t)(s->len - i), old->data, (size_t)old->len) : NULL;
     }
-    vu_str_cat_bytes(&r, s->data ? s->data + i : NULL, s->len - i);
+    vu_str_cat_bytes(&r, s->data + i, s->len - i);
     return r;
 }
 /* ---- Python's string methods. Strings are bytes; whitespace is ASCII (space \t \n \r \v \f). */
 static inline bool vu_is_ws(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
-static bool vu_in_set(uint8_t c, const vu_str *chars) {
-    return chars ? memchr(chars->data ? chars->data : (const uint8_t *)"", c, (size_t)chars->len) != NULL : vu_is_ws(c);
+/* How many bytes from d[i] on (up to n) are whitespace (ws true) or not (ws false): 16 at a time
+   while there are 16, the lanes that are ' ' or '\t'..'\r' found with two vector compares. A word or
+   a run of spaces split() steps over is then one or two blocks, not a test of each byte. */
+static inline int64_t vu_ws_skip(const uint8_t *d, int64_t i, int64_t n, bool ws) {
+    while (n - i >= 16) {
+        vu_b16 v = vu_b16_load(d + i);
+        vu_b16 m = (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
+        int k = vu_b16_run(ws ? m : ~m);
+        i += k;
+        if (k < 16) return i;
+    }
+    while (i < n && vu_is_ws(d[i]) == ws) i++;
+    return i;
+}
+/* The ends strip() keeps of d[0..n): [*a, *b). chars NULL means whitespace; otherwise the bytes of
+   chars, put in a 256-bit set once (a test of a bit for each byte, not a call of memchr). */
+static inline void vu_strip_ends(const uint8_t *d, int64_t n, const vu_str *chars, bool left, bool right, int64_t *pa, int64_t *pb) {
+    int64_t a = 0, b = n;
+    if (!chars) {
+        if (left) while (a < b && vu_is_ws(d[a])) a++;
+        if (right) while (b > a && vu_is_ws(d[b - 1])) b--;
+    } else {
+        uint64_t set[4] = {0, 0, 0, 0};
+        for (int64_t k = 0; k < chars->len; k++) set[chars->data[k] >> 6] |= (uint64_t)1 << (chars->data[k] & 63);
+        if (left) while (a < b && (set[d[a] >> 6] >> (d[a] & 63) & 1)) a++;
+        if (right) while (b > a && (set[d[b - 1] >> 6] >> (d[b - 1] & 63) & 1)) b--;
+    }
+    *pa = a; *pb = b;
 }
 /* strip/lstrip/rstrip: chars NULL means whitespace; otherwise any byte that appears in chars */
 static vu_str vu_strip(const vu_str *s, const vu_str *chars, bool left, bool right) {
-    int64_t a = 0, b = s->len;
-    if (left) while (a < b && vu_in_set(s->data[a], chars)) a++;
-    if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;
+    int64_t a, b;
+    vu_strip_ends(s->data, s->len, chars, left, right, &a, &b);
     vu_str r = {0};
     vu_str_cat_bytes(&r, s->data ? s->data + a : NULL, b - a);
     return r;
@@ -3312,18 +3362,16 @@ static vu_str vu_strip(const vu_str *s, const vu_str *chars, bool left, bool rig
 /* s.strip() of a temporary: the result in s's own buffer (moved down), nothing allocated */
 static vu_str vu_strip_take(vu_str s, const vu_str *chars, bool left, bool right) {
     if (s.cap <= 0) { vu_str r = vu_strip(&s, chars, left, right); drop_Str(&s); return r; }
-    int64_t a = 0, b = s.len;
-    if (left) while (a < b && vu_in_set(s.data[a], chars)) a++;
-    if (right) while (b > a && vu_in_set(s.data[b - 1], chars)) b--;
+    int64_t a, b;
+    vu_strip_ends(s.data, s.len, chars, left, right, &a, &b);
     if (a) memmove(s.data, s.data + a, (size_t)(b - a));
     s.len = b - a;
     return s;
 }
 /* let t = s.strip(): a view of s's bytes without the stripped ends (cap -1) */
 static vu_str vu_strip_view(const vu_str *s, const vu_str *chars, bool left, bool right) {
-    int64_t a = 0, b = s->len;
-    if (left) while (a < b && vu_in_set(s->data[a], chars)) a++;
-    if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;
+    int64_t a, b;
+    vu_strip_ends(s->data, s->len, chars, left, right, &a, &b);
     vu_str r = {s->data ? s->data + a : NULL, b - a, -1};
     return r;
 }
@@ -3340,10 +3388,9 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     int64_t i = *pos;
     if (i < 0) return false;
     if (!sep) {
-        while (i < s->len && vu_is_ws(s->data[i])) i++;
+        i = vu_ws_skip(s->data, i, s->len, true);
         if (i >= s->len) { *pos = -1; return false; }
-        int64_t j = i;
-        while (j < s->len && !vu_is_ws(s->data[j])) j++;
+        int64_t j = vu_ws_skip(s->data, i, s->len, false);
         *out = vu_str_piece(s, i, j - i);
         *pos = j;
         return true;
@@ -3370,10 +3417,9 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     int64_t i = *pos;
     if (i < 0) return false;
     if (!sep) {
-        while (i < s->len && vu_is_ws(s->data[i])) i++;
+        i = vu_ws_skip(s->data, i, s->len, true);
         if (i >= s->len) { *pos = -1; return false; }
-        int64_t j = i;
-        while (j < s->len && !vu_is_ws(s->data[j])) j++;
+        int64_t j = vu_ws_skip(s->data, i, s->len, false);
         *out = (vu_str){s->data + i, j - i, -1};
         *pos = j;
         return true;

@@ -48,8 +48,10 @@ fn sub_bool(c: cfg.Cfg, key: Str, dflt: Bool) -> Bool:
 # The settings not ported, when set (for VGOLINT_REQUIRE_ALL).
 fn missing(c: cfg.Cfg) -> [Str]:
   var out: [Str] = []
-  for k in ["check-n1-queries", "check-sql-injection", "check-tx-leaks"]:
+  for k in ["check-n1", "check-sql-injection", "check-tx-leaks"]:
     if t2.sbool(c, "unqueryvet", k, false): out.push(k)
+  let cr = doc.get(c.d, cfg.lsettings(c, "unqueryvet"), "custom-rules")
+  if cr >= 0 and c.d.kind[cr] == doc.K_SEQ and c.d.kids[cr].len > 0: out.push("custom-rules")
   return out
 
 # The linters golangci-lint 2.14.0 loads in syntax mode (goanalysis.LoadModeSyntax).
