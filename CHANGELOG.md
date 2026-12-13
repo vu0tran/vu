@@ -18434,5 +18434,7 @@ conflicts, chunked bodies, Expect, Connection token lists, pipelining, too many 
 headers) and 1,500 random mutations of them byte for byte the same; bench/http/check.py passes; the
 bench server's replies are the same for the same 53 requests. The net suites were run on macOS from a
 copy of tests/ whose nettest.py waits for the listening socket with lsof instead of /proc/net/tcp
-(results below). Not checked: the full gate, the Linux-only parts of the suites, TLS and HTTP/2
-loads, and the speed on Linux.
+: run_http.sh passed 76 of 76 plain, with ASan and with TSan; run_web.sh 35 of 35 in each of its
+three runs; run_cors.sh 2 of 2. Not checked: run_sse, run_auth, run_net, run_h2 and the http/web
+targeted tests (started, not finished within this round's time), the full gate, Linux, TLS and HTTP/2
+under load, and the speed on Linux.
