@@ -113,7 +113,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_@@M@@(@@M@@ *m, @@
     bool probe = false;
     if (!m->nidx) {
         if (m->nents >= VU_SMALL_MAP) { vu_mbig_@@M@@(m); h = vu_mhash_@@M@@(m, k); probe = true; }
-    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_@@M@@(m, (m->live + 1) * 2); probe = true; }
+    } else if ((m->nents + 1) * VU_MLOAD_D > m->nidx * VU_MLOAD_N) { vu_mindex_@@M@@(m, (m->live + 1) * VU_MGROW); probe = true; }
     if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_@@M@@) / 2)) vu_oom();
