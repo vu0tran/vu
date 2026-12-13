@@ -1,0 +1,28 @@
+# attack: Str-key maps under heavy remove and re-add (removed entries stay in the index until a reindex compacts them), lookups of removed keys and of "", and insertion order after reindexing (expected from a Python dict)
+# expect: output 1710 1710 4804089 958783428
+fn rnd(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn main():
+  var m: {Str: Int} = {}
+  var o: {Str: Str} = {}
+  var seed = 3
+  var acc = 0
+  for i in 0..60000:
+    let r = rnd(&seed) % 10
+    let k = "k{rnd(&seed) % 3000}"
+    if r < 4:
+      m[k] = i
+      o[k] = "v{i}"
+    elif r < 7:
+      if m.remove(k): acc += 1
+      if o.remove(k): acc += 2
+    else:
+      acc += m.get(k, -1) % 1000
+      if k in o: acc += o[k].len
+      if "" in m: acc += 1000000
+  var h = 0
+  for k, v in m: h = (h * 31 + v + k.len) % 1000000007
+  for k, v in o: h = (h * 37 + v.len + k.len) % 1000000007
+  print("{m.len} {o.len} {acc} {h}")

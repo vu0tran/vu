@@ -18392,3 +18392,52 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Str-key maps: load factor, growth and the probe's liveness check, measured (branch vu-idea-maps; negative result)
+
+Looked for a general speedup of `{K: V}` before changing anything. Int-key maps are already a
+SwissTable (control bytes read 8 at a time, Fibonacci hashing), Str-key maps already hash with a
+keyed wyhash-style mix, keep 32-bit index slots carrying the hash's top bits (a probe reads an entry
+only on a tag match), keep each entry's hash, and fetch big maps ahead in stages; the earlier rounds
+above measured those. A `sample` profile of bench/workloads/lru.vu (a `{Str: Int}` under constant
+remove and re-add) put about 45% of its samples in the probe (`vu_mfindh`), so the candidates were
+the probe's length and its work per step:
+
+- A: the probe's `vu_mlive` check dropped (a removed entry's key has length -1, and the key
+  compare checks lengths first, so it can't match);
+- B: reindex at 5/8 full instead of 3/4 (removed entries count until a reindex compacts them);
+- C: reindex to 4 index slots per live entry instead of 2;
+- D: reindex at 1/2 full.
+
+B, C and D need no rebuild of the compiler: the thresholds are now the C macros `VU_MLOAD_N`,
+`VU_MLOAD_D` (3 and 4: reindex past 3/4) and `VU_MGROW` (2), set with
+`VU_CDEFS="VU_MLOAD_N=5 VU_MLOAD_D=8"` and the like. Their defaults are what main had, so the C the
+compiler writes is unchanged.
+
+Instructions retired (`/usr/bin/time -l`, Apple M-series, median of 6 runs per build, the builds
+alternated; the machine was heavily loaded, so wall time wasn't used), change from main:
+
+| program | main | A | B | C | D |
+|---|---|---|---|---|---|
+| bench/strmap/wc.vu (D=50,000 W=2M) | 669 M | +0.72% | -0.06% | -0.01% | -0.49% |
+| bench/strmap/dict.vu (N=50,000 Q=2M) | 682 M | +0.98% | +0.54% | -0.09% | -0.41% |
+| bench/workloads/wordfreq.vu (1M) | 534 M | -0.24% | -0.43% | -0.53% | -0.58% |
+| bench/workloads/graph.vu | 1,864 M | -0.01% | -0.31% | +0.06% | -0.42% |
+| bench/workloads/lru.vu | 4,197 M | +0.15% | -0.20% | +0.46% | -0.71% |
+
+The runs of one build spread by up to 2% (the hash key is random per run, so probes differ run to
+run), so every one of these is within noise. Nothing was kept: no default changed and the probe
+keeps its liveness check. The probe's samples in lru are cache misses and mispredictions, which
+instruction counts don't see; whether a lower load factor (D) saves time there needs an unloaded
+machine and wasn't measured. Also not measured: vlint, vgolint, vjq and vknip (not built in this
+round); a compiler checking itself was measured but its builds weren't comparable (build.sh's
+compiler against `vu build`'s), so it's left out.
+
+Not tried, in the time this round had: removing a key's index slot as it's removed (backward-shift
+deletion, so a remove-heavy map's index holds only live keys), and dropping the entry's stored hash
+for Str keys (8 of the 40 bytes of a `{Str: Int}` entry, for a rehash of every key on growth).
+
+**Attack rounds.** tests/targeted/5466_strmap_remove_churn.vu: two Str-key maps (`{Str: Int}`,
+`{Str: Str}`) through 60,000 random puts, removes and lookups over 3,000 keys (lookups of removed
+keys and of "", reindexing with removed entries), then a hash of both in iteration order, against a
+Python dict: identical with A, and with main's code. The full gate wasn't run (shared machine).

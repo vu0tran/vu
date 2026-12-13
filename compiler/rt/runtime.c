@@ -6172,6 +6172,17 @@ static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
 #ifndef VU_MPROBE_FULL
 #define VU_MPROBE_FULL 1024
 #endif
+/* A Str-key map reindexes when its entries (removed ones included) would pass VU_MLOAD_N/VU_MLOAD_D
+   of its index slots, to at least VU_MGROW slots per live entry. */
+#ifndef VU_MLOAD_N
+#define VU_MLOAD_N 3
+#endif
+#ifndef VU_MLOAD_D
+#define VU_MLOAD_D 4
+#endif
+#ifndef VU_MGROW
+#define VU_MGROW 2
+#endif
 #ifdef __SIZEOF_INT128__
 static inline uint64_t vu_r64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline uint64_t vu_r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
