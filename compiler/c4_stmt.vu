@@ -4964,6 +4964,8 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   push_scope(&g, true)
   let lv_id = new_var(&g, n.name, "Int", cn, "loop", false, false, n.line)
   declare(&g, lv_id)
+  # (a counter going up from a start of 0 or more never goes below it: vhoist's guards, len_sure)
+  if not range_down(n) and nonneg_node(g, n.kids[0], 0): g.nn_ctr[nn_key(g, lv_id)] = true
   if decl != "": emit(&g, decl)
   elif n.id in g.scan_plans and not g.spec:
     # (passes that do nothing skipped 16 at a time: c4d_scan.vu)
@@ -5230,6 +5232,36 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
 
 # For a range loop: xs[lv + c] (in range on every pass when the first and largest counter values are:
 # ta, and tb - 1, or tb for a..=b; a `by` step only skips values) and xs[c].
+# The key of a counter in nn_ctr: its variable, name and line (variables' places are reused).
+fn nn_key(g: G, v: Int) -> Str:
+  return "{v}:" + g.vars[v].name + ":{g.vars[v].line}"
+
+# Whether e is never below 0: a literal of 0 or more, a .len, a counter going up from 0 or more
+# (nn_ctr), or a sum of those (a sum that overflows stops the program before the loop).
+fn nonneg_node(g: G, e: Node, depth: Int) -> Bool:
+  if depth > 6: return false
+  if e.k == "int": return not e.big and e.ival >= 0
+  if e.k == "field" and e.name == "len" and e.kids.len == 1: return true
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    return v >= 0 and g.vars[v].kind == "loop" and nn_key(g, v) in g.nn_ctr
+  if e.k == "bin" and e.op == "+" and e.kids.len == 2: return nonneg_node(g, e.kids[0], depth + 1) and nonneg_node(g, e.kids[1], depth + 1)
+  return false
+
+# The constant e is in a length copy (len_prepare): a literal, p.len of the copy's parameter p, or a
+# let of one of those; -1 if not known.
+fn len_const(g: G, e: Node, depth: Int) -> Int:
+  if depth > 6: return -1
+  if e.k == "int" and not e.big and e.ival >= 0: return e.ival
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name in g.const_len:
+    let v = lookup(g, e.kids[0].name)
+    if v >= 0 and g.vars[v].kind == "param": return g.const_len[e.kids[0].name]
+    return -1
+  if e.k == "name" and e.name in g.fn_lets:
+    let v = lookup(g, e.name)
+    if v >= 0 and g.vars[v].kind == "local" and not g.vars[v].mutable: return len_const(g, g.fn_lets[e.name], depth + 1)
+  return -1
+
 fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> VPlan:
   var plan = VPlan("", {})
   if n.name in s.decl: return plan
@@ -5240,6 +5272,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var sym: {Str: Str} = {}
   var lists: {Str: Str} = {}
   var order: [Str] = []
+  var lnames: {Str: Str} = {}
   var consts: [Str] = []
   for x in s.idx:
     if x.kind == 2 or not stable_list(g, s, x.list): continue
@@ -5269,6 +5302,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
       hi[key] = x.off
       sym[key] = sc + ""
       lists[key] = llv
+      lnames[key] = x.list + ""
       order.push(key + "")
     if x.off < lo[key]: lo[key] = x.off
     if x.off > hi[key]: hi[key] = x.off
@@ -5313,7 +5347,21 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
       lists[ck] = llv
       order.push(ck)
   var conds: [Str] = []
+  # (in a length copy, a loop from 0 or more up to a constant over the copy's list, xs[i + c] with the
+  # constant plus c within its length: in range on every pass, so no guard, and no checked copy when
+  # nothing else is guarded: the copy's loops then unroll whole, and their divisions pair up, x86-64
+  # n-body)
+  let top = len_const(g, n.kids[1], 0)
+  let start_nn = g.const_len.len > 0 and top >= 0 and nonneg_node(g, n.kids[0], 0)
+  var dropped = 0
   for key in order:
+    if start_nn and sym[key] == "" and lo[key] >= 0 and key in lnames and lnames[key] in g.const_len:
+      let lv = lookup(g, lnames[key])
+      let room = g.const_len[lnames[key]]
+      let past = top + hi[key] + (1 if n.flag else 0)
+      if lv >= 0 and g.vars[lv].kind == "param" and past <= room:
+        dropped += 1
+        continue
     let w = replace_all(sym[key], " + ", " + (__int128)")
     let w2 = replace_all(w, " - ", " - (__int128)")
     # the counter's last value: b - 1 (b for a..=b), or with a step, the last one it reaches
@@ -5324,6 +5372,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var empty = ta + " >= " + tb
   if n.flag: empty = ta + " > " + tb
   if conds.len > 0: plan.pre = "(" + empty + " || (" + join(conds, " && ") + "))"
+  elif dropped > 0 and consts.len == 0: plan.pre = "1"
   if consts.len > 0:
     let c = join(dedup(consts), " && ")
     if plan.pre == "": plan.pre = c
@@ -6736,7 +6785,13 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
   if spec:
     rep_note(&g, "runs first with its checks deferred (never stopping, so it can be vectorized); the checks are made only if one failed")
     g.rep_mute += 1
-  if plan.pre != "":
+  if plan.pre == "1":
+    # (every guard always holds: the unchecked copy only, vhoist)
+    rep_note(&g, "indexes it can show are in range aren't checked")
+    plain_on(&g, plan)
+    div = loop_copy(&g, n, header, cn, "", &lp)
+    plain_off(&g, plan)
+  elif plan.pre != "":
     rep_note(&g, "indexes or sums it can show are in range are checked once before it")
     open(&g, "if (" + plan.pre + ") {{")
     plain_on(&g, plan)

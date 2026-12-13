@@ -18134,3 +18134,38 @@ The benchmark script (bench/cflags.py) built Vu's par programs with OpenMP, whic
 since par loops moved to Vu's own pool (OpenMP only with VU_PAR_OMP=1), and binarytrees, whose sum is
 now a parallel loop, without the pool: the two runs before this one stopped at those links. Now every
 program whose C uses the pool is built as vu build builds it, with -pthread -DVU_PAR.
+
+## n-body with clang level with Rust on x86-64: length copies unrolled whole (branch vu-speed9)
+
+On x86-64 Rust's n-body divides and takes square roots of two bodies' distances in one instruction
+(vdivpd, vsqrtpd), and Vu's did each alone. Rust's IR and Vu's C, both put through clang 19's pipeline
+for x86-64 (opt and llc on the M1, retargeted), show why: once the step loop and `advance` are inlined
+together and both of `advance`'s loops are unrolled whole, LLVM keeps the five bodies in registers and
+pairs the work of two pairs of bodies. Vu's copy for the bodies' one length (5) unrolled the inner
+loop only (`VU_UNROLL_LEN`); now clang unrolls the outer one whole too (`VU_UNROLL_LENB`), except on
+Apple's arm64, where it was slower. Quick runs (bench-cflags with progs=nbody, 20M steps):
+
+| | before | after | Rust |
+|---|---|---|---|
+| AMD EPYC 9V45, clang 18 | 0.739 s | 0.549 s | 0.537 s |
+| Neoverse-N2, clang 18 | 1.133 s (6.58G) | 1.018 s (5.80G) | 1.112 s (7.34G) |
+| M1, Apple clang (not taken) | 1.19 s (8.6G) | 1.50 s (13.3G) | 1.77 s |
+
+gcc, the C compiler vu build uses on Linux, doesn't pair them either way (0.888 s on the EPYC).
+
+Also: in a length copy, a loop from 0 (or from a counter that goes up from 0) to the copy's constant
+length, over the copy's list, needs no guard: every index is in range. Such a loop is now one copy,
+without the checked one beside it (`nn_ctr`, `len_const`, `vhoist`). n-body's C is 121 lines shorter;
+its speed is unchanged (8.62G instructions on the M1 either way). On the way: LLVM's pairing depends
+on the order it unrolls, not on the checked copy: with the guard left and nothing else changed, it
+paired them; with no guard and no checked copy, it didn't.
+
+The benchmark workflow takes `progs` (a few benchmarks, without the compiler: minutes, not an hour),
+`extra` (more flag sets, `;` between them) and `asm` (a function's instructions, and the Rust twins'
+divisions and square roots).
+
+**Attack rounds.** Length copies (4) with loops whose guards go (from 0, from `i + 1`, `i..n`, a let of
+`ps.len`) beside ones that must stay: reads at `j + 1` and `j - 1`, a start from a parameter, another
+list by the same counter, a bound in a var that changes, the ordinary copy for a 5th element; against
+Python, sanitizers clean. A loop to `..=n` one past the end, and `j - a` with a = 1, still stop at the
+first index out of range. Nothing found. Tests 5462, 5463, 5464.

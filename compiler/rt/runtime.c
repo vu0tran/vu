@@ -2714,15 +2714,22 @@ VU_G VU_TL int vu_draining;
 /* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */
 #define VU_MAX_DROP_DEPTH 1000
 /* A loop in a copy of a function for a list's one length L: unrolled L times, so whole. clang, on a
-   loop with a small body (VU_UNROLL_LEN): n-body 15.2 -> 8.6 G instructions; on the outer loop too
-   (VU_UNROLL_LENB, a bigger body) it was 12.6 G. gcc, on both loops: n-body 1.96 -> 1.41 s (M1, gcc 14),
-   where only the inner one was 2.50 s and only the outer one 1.67 s. Not under AddressSanitizer, where
-   gcc's whole unrolling reported a stack-use-after-scope that isn't one (VU_UNROLL16, below). */
+   loop with a small body (VU_UNROLL_LEN): n-body 15.2 -> 8.6 G instructions. On the outer loop too
+   (VU_UNROLL_LENB, a bigger body), whole: then clang pairs the divisions and square roots of two
+   bodies in one instruction, as Rust's n-body does: 0.739 -> 0.549 s on an AMD EPYC 9V45 (Rust 0.537)
+   and 1.133 -> 1.018 s on a Neoverse-N2 (clang 18), but 1.19 -> 1.50 s on an M1 (8.6 -> 13.3 G, with
+   Apple's clang and with clang 19 alike): not on Apple's arm64. gcc, on both loops: n-body 1.96 ->
+   1.41 s (M1, gcc 14), where only the inner one was 2.50 s and only the outer one 1.67 s. Not under
+   AddressSanitizer, where gcc's whole unrolling reported a stack-use-after-scope that isn't one
+   (VU_UNROLL16, below). */
 #define VU_PRAGMA_(x) _Pragma(#x)
 #if defined(VU_UNROLL_LEN)
-#elif defined(__clang__)
+#elif defined(__clang__) && defined(__APPLE__) && defined(__aarch64__)
 #define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
 #define VU_UNROLL_LENB(n)
+#elif defined(__clang__)
+#define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
+#define VU_UNROLL_LENB(n) VU_PRAGMA_(clang loop unroll(full))
 #elif defined(__SANITIZE_ADDRESS__)
 #define VU_UNROLL_LEN(n)
 #define VU_UNROLL_LENB(n)

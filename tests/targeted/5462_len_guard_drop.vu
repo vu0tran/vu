@@ -1,0 +1,53 @@
+# attack: loops in length copies (one list length, 4) whose guards can go now (from 0 or a counter going up from 0, to the constant length) beside ones that must stay: reads at j + 1 and j - 1, a start from a parameter, another list indexed by the same counter, a bound held in a var that changes, a call of the ordinary copy with a 5th element; against Python
+# expect: output 7419
+type P:
+  x, y: Int
+
+fn start(k: Int) -> [P]:
+  return [P(k, 1), P(k + 1, 2), P(k + 2, 3), P(k + 3, 4)]
+
+fn tri(ps: [P]) -> Int:
+  let n = ps.len
+  var s = 0
+  for i in 0..n:
+    for j in i + 1..n:
+      s += ps[i].x * ps[j].y - ps[j].x
+  return s
+
+fn ahead(ps: [P], other: [Int]) -> Int:
+  var s = 0
+  for i in 0..ps.len:
+    for j in i..ps.len - 1:
+      s += ps[j + 1].x - ps[j].y
+    for j in 1..ps.len:
+      s += ps[j - 1].y
+    for j in 0..ps.len:
+      if j < other.len: s += other[j] * ps[j].x
+  return s
+
+fn neg(ps: [P], a: Int) -> Int:
+  var s = 0
+  for k in a..ps.len:
+    s += ps[k].y
+  return s
+
+fn upd(var ps: [P], d: Int):
+  let n = ps.len
+  for i in 0..n:
+    for j in i..n:
+      ps[j].x += d + i
+  var m = 2
+  for j in 0..m: ps[j].y += 100
+  m = 4
+  for j in 0..m: ps[j].y += 1
+
+fn main():
+  var t = 0
+  for k in 0..3:
+    var ps = start(k)
+    upd(&ps, k)
+    t += tri(ps) + ahead(ps, [5, 6]) + ahead(ps, [1, 2, 3, 4, 5, 6]) + neg(ps, 1) + neg(ps, 0)
+    var q = start(k)
+    q.push(P(9, 9))
+    t += tri(q) + ahead(q, [7]) + neg(q, 2)
+  print("{t}")
