@@ -254,6 +254,7 @@ type G:
   memo: Str = ""            # adaptive memoization: "train" (instrument the candidates) or "use" (cache memo_picks)
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
+  memo_decls_t: [Str] = []  # ... a cache whose result is a struct or enum: after the program's types
   tcache: {Int: Str} = {}
   scache: {Int: Str} = {}
   ecache: {Int: Bool} = {}

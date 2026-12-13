@@ -44,6 +44,11 @@ def main():
             mh = mh[:a] + mh[b + len("/* end of adaptive memoization */\n"):]
     elif a >= 0:
         bad.append("nothing is cached, but the memo build has the runtime part")
+    # (the caches whose result is a struct or enum: after the program's types, in a part of their own)
+    a = mh.find("/* -- Adaptive memoization: the caches of struct and enum results */\n")
+    b = mh.find("/* end of the caches of struct and enum results */\n")
+    if a >= 0 and b > a:
+        mh = mh[:a] + mh[b + len("/* end of the caches of struct and enum results */\n"):]
     lines = mh.split("\n")
     for f in cached:
         decl = [i for i, l in enumerate(lines) if re.match(r"^VU_FNI? .*\bfn_%s\(" % re.escape(f), l) and l.endswith(");")]

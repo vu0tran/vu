@@ -1,0 +1,45 @@
+# attack: by default, a recursion keyed by a struct of Ints and a plain enum is cached; one whose struct
+# holds a Float isn't (Floats rarely repeat), nor one taking an enum with a payload
+# memo: 
+# cached: ways
+type P:
+  r: Int
+  c: Int
+
+type Way:
+  Right
+  Down
+
+type F:
+  r: Int
+  x: Float
+
+type Hop:
+  Stay
+  Jump(len: Int)
+
+fn ways(p: P, d: Way, k: Int, n: Int) -> Int:
+  if p.r == n - 1 and p.c == n - 1: return 1
+  var t = 0
+  match d:
+    Right:
+      if p.c + 1 < n: t += ways(P(p.r, p.c + 1), Right, k, n)
+      if k > 0 and p.r + 1 < n: t += ways(P(p.r + 1, p.c), Down, k - 1, n)
+    Down:
+      if p.r + 1 < n: t += ways(P(p.r + 1, p.c), Down, k, n)
+      if k > 0 and p.c + 1 < n: t += ways(P(p.r, p.c + 1), Right, k - 1, n)
+  return t % 1000000007
+
+fn fl(f: F) -> Int:
+  if f.r <= 0: return 1
+  return fl(F(f.r - 1, f.x * 0.5)) + fl(F(f.r - 2, f.x))
+
+fn hop(h: Hop, n: Int) -> Int:
+  if n <= 0: return 1
+  match h:
+    Stay: return hop(Jump(1), n - 1) + 1
+    Jump(len): return hop(Stay, n - len - 1)
+
+fn main():
+  let n = arg(1, 9)
+  print("{(ways(P(0, 0), Right, 4, n) + ways(P(0, 0), Down, 4, n)) % 1000000007} {fl(F(16, 1.0))} {hop(Stay, 30)}")
