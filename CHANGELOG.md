@@ -18169,3 +18169,63 @@ divisions and square roots).
 list by the same counter, a bound in a var that changes, the ordinary copy for a 5th element; against
 Python, sanitizers clean. A loop to `..=n` one past the end, and `j - a` with a = 1, still stop at the
 first index out of range. Nothing found. Tests 5462, 5463, 5464.
+
+## Lists that can't overlap, told to gcc: restrict parameters for loops (branch vu-vec)
+
+Two Vu lists never share elements that either of them changes: a view (`xs[a..b]`, `let y = s.field`)
+freezes what it views, a `var` argument can't appear twice in a call, closures only read what they
+capture, rows of a list of lists are lists of their own, and there are no globals. The C didn't say so:
+a loop over `xs` and `ys` reaches both through plain `double *` loaded from the lists, so the C compiler
+must assume a store to `ys[i]` may change `xs[j]`, and either checks at run time that the two ranges
+don't overlap (and keeps a second, scalar copy of the loop) or gives up vectorizing.
+
+Now (`rst_wrap` in c4_stmt.vu) a loop copy whose C reaches a list only through `(X).data` and `.len`
+gets the list's data pointer as a restrict parameter. Under gcc the loop becomes the body of a nested
+function, called right there and inlined (always_inline), with each list's elements reached through
+its parameter. The text is checked, not only the language's rules: every use of the list's variable in
+the loop must be `(X).data` (not assigned, its address not taken) or a `.len` read; a push, a `&X`, a
+checked index, a call taking the list, or a tried read leaves that list out. So nothing in the loop
+resizes the list and every access to its elements goes through the parameter. A row of a list of lists,
+`m[i][j]`, counts when every use of `m` in the loop is that one row and nothing in the loop changes `i`
+(Floyd-Warshall's `d[i][j]` beside `d[k][j]` is left out: `k` may be `i`). Loops that return or jump
+aren't made functions, nor loops that change a variable declared outside them: gcc keeps such a
+variable in the caller's frame, in memory, even once the function is inlined, and a sum into one
+stopped vectorizing (bench/design/unordered_mv lost 2 vector loops that way before the rule).
+
+**Only gcc.** Neither gcc nor clang uses restrict on a local pointer: `{ double *restrict a = xs.data;
+...}` (what this branch first emitted) left every runtime check in place (clang: 91 -> 92 `vector.memcheck`
+blocks over the 212 programs of examples/ and bench/; gcc: the soa2 loop still "exceeds 10" alias
+checks), and on clang it slowed n-body (0.357G -> 0.615G instructions at 2M steps: the extra pointers
+changed what it unrolled). Both honor restrict on a parameter, also once inlined; clang has no nested
+functions, and outlining the loop into a real function would mean passing every variable it touches.
+So for clang (and zig's cc) `vu_rp<n>` is a macro for `((X).data)` and the C means what it did; the
+same macro switch, `VU_RPF`, is 1 for gcc (`VU_CDEFS=VU_RPF=0` turns it off).
+
+**Measured** (gcc 14 on the M1, `-O3 -mcpu=native`, `-fopt-info-vec` over the C of the 212 programs in
+examples/ and bench/): loops versioned for possible aliasing 51 -> 43, loops not vectorized because they
+needed more than 10 alias checks 1 -> 0 (soa2's `integrate`, six field lists). In bench/zlib, gcc turned
+more copy loops into `memcpy` calls once it knew the lists apart (its "library call" loop messages: 8 -> 25),
+so fewer are counted as vectorized there (16 -> 11). Instructions retired (median of 5,
+alternated, outputs identical):
+
+| program (gcc 14) | before | after |
+|---|---|---|
+| bench/design/soa2 (1M particles, 100 steps) | 3.597G | 2.339G (-35.0%) |
+| n-body 5M, spectral-norm 2000, fannkuch 10, mandelbrot 2000, nsieve 10, binary-trees 17 | | within 0.1% |
+| bench/design/soa3 | 5.076G | 5.080G |
+| vjq, vlint, vgolint (whole runs) | | within the machine's noise (several % between runs) |
+
+With clang (Apple clang 21) nothing changes: n-body, spectral-norm, fannkuch and soa2 within 0.07%.
+
+**Attack rounds.** 1 (targeted 5750-5753): the same list to two read-only parameters, a list and a view
+of it in one loop, struct fields side by side, a prefix sum (`xs[i] += xs[i - 1]`), a closure reading the
+list the loop writes, a par loop writing two lists from one, pushes between inner loops, rows: the same
+row twice, two rows that can be one (Floyd-Warshall), a matrix plus its own transpose, a row index changed
+in the loop, a row pushed to in the loop, matrix multiply; tasks filling lists they own, `for var` over
+structs holding lists. 2 (5754): an element passed with `&`, a swap, a sort and a push in the loop,
+checked and unchecked indexes of one list in one loop, a `[Bool]`, a narrow Int list. 3 (5755, the nested
+functions themselves): `break`, `continue`, an inner loop, a function returning after the loop, stencils
+reading one list at three indexes. All against Python, with clang and with gcc 14, sanitizers clean, gcc
+`-Wall -Wextra` adding no warnings (the 212 programs' C and the tools' all compile with gcc 14). Found
+nothing in the code under test; my own mistakes were test ones (a name `by`, a keyword; `xs + []` moving a
+list a view had frozen).

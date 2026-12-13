@@ -2740,6 +2740,19 @@ VU_G VU_TL int vu_draining;
 #ifndef VU_UNROLL_LENB
 #define VU_UNROLL_LENB(n)
 #endif
+/* A loop whose lists the compiler shows can't overlap (rst_wrap in c4_stmt.vu) becomes, under gcc, the
+   body of a nested function that takes the lists' data pointers as restrict parameters, called right
+   there and inlined: gcc honors restrict on a parameter (also once inlined), not on a local pointer, so
+   it needn't check at run time that the lists don't overlap, or give up (bench/design/soa2's six lists:
+   3.56 -> 2.31 G instructions). clang ignores restrict on a local and has no nested functions: there
+   the names are macros for the lists' data, and its C is as before. VU_RPF=0 turns it off. */
+#if !defined(VU_RPF)
+#if defined(__GNUC__) && !defined(__clang__)
+#define VU_RPF 1
+#else
+#define VU_RPF 0
+#endif
+#endif
 /* (the depth of nested map drops, and of the compiler's drops where the stack can't be read: a field of
    the thread's string pool, a VU_FTL, as a __thread int of its own it cost a call of _tlv_get_addr at
    every map's drop on macOS) */
