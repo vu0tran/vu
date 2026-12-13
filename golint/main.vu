@@ -21,6 +21,7 @@ import tc
 import ssa
 import errcheck
 import t2_ctxcheck
+import t2_wsl4
 import unused
 import revive
 import gocritic
@@ -825,6 +826,15 @@ fn deprecated_pairs(c: cfg.Cfg) -> [Str]:
     out.push("The linter 'gomodguard' is deprecated (since v2.12.0) due to: new major version. Replaced by gomodguard_v2.")
     out.push("")
     out.push("Suggested new configuration:\n" + unesc_log(gomodguard_suggestion(c)))
+  if cfg.is_enabled(c, "wsl"):
+    out.push("")
+    out.push("The linter 'wsl' is deprecated (since v2.2.0) due to: new major version. Replaced by wsl_v5.")
+    # ("!": the linters' own logger, which the JSON report's Warnings don't keep)
+    for m in t2_wsl4.migration_warnings(c):
+      out.push("!linter")
+      out.push(m)
+    out.push("")
+    out.push("Suggested new configuration:\n" + t2_wsl4.suggestion(c))
   return out
 
 fn deprecated_warnings(c: cfg.Cfg):
@@ -832,7 +842,7 @@ fn deprecated_warnings(c: cfg.Cfg):
   var i = 0
   while i + 1 < ws.len:
     var tag = ""
-    if ws[i] != "": tag = "[" + ws[i] + "] "
+    if ws[i] != "": tag = "[" + ws[i].replace("!", "") + "] "
     eprint("level=warning msg=\"" + tag + ws[i + 1].replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"")
     i += 2
 
@@ -2919,7 +2929,14 @@ fn report(fs: Fs, os: Os, ffi: Ffi, o: Opts, c: cfg.Cfg, own all: [proc.Iss], pe
   if text_path.len == 0 and not any_fmt: text_path = "stdout"
   if text_path.len > 0: emit(fs, c, text_path, printers.text(shown, c, colors))
   if c.json_path.len > 0:
-    var jw = deprecated_pairs(c)
+    var jw: [Str] = []
+    let dps = deprecated_pairs(c)
+    var di = 0
+    while di + 1 < dps.len:
+      if not dps[di].startswith("!"):
+        jw.push(dps[di] + "")
+        jw.push(dps[di + 1] + "")
+      di += 2
     for w in warnings: jw.push(w + "")
     var js = printers.json(shown, c, jw)
     # (the last error a linter's setup logged: Report.Error)

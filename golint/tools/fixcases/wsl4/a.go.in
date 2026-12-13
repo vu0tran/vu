@@ -1,0 +1,71 @@
+package wsl
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+type T struct {
+	mu sync.Mutex
+	n  int
+}
+
+func run() error { return errors.New("x") }
+
+func F(t *T, xs []int) (int, error) {
+
+	x := 1
+	y := 2
+	if x > 0 {
+		fmt.Println(x)
+	}
+	fmt.Println(y)
+	var z int
+	z = 3
+	t.mu.Lock()
+	t.n++
+	t.mu.Unlock()
+	err := run()
+
+	if err != nil {
+		return 0, err
+	}
+	for _, v := range xs {
+		z += v
+	}
+	switch z {
+	case 1:
+		fmt.Println("one")
+		fmt.Println("one")
+	case 2:
+		fmt.Println("two")
+	}
+	defer fmt.Println("done")
+	go func() {
+		fmt.Println(y)
+	}()
+	xs = append(xs, x)
+	return z, nil
+
+}
+
+func G() {
+	// leading
+
+	// separated
+	a := 1
+	b := 2
+	c := 3
+	if a > b {
+		fmt.Println(c)
+	} // trailing
+
+	return
+}
+
+func ExampleH() {
+	fmt.Println("x")
+
+	// Output: x
+}
