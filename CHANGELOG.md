@@ -18392,3 +18392,61 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Startup: standard output by write(2), no atexit, in one-thread programs (branch vu-idea-startup)
+
+Where a trivial program's start goes, measured on macOS arm64 (`fn main(): print("hi")`, built with
+`vu build`): about 11.8M instructions, of which a C hello world (`puts`) already costs 11.3M. Almost
+all of it is dyld and libSystem's initializers. Earlier rounds already removed the main thread
+(VU_MAIN_LINKED), stdio's locks and `getenv` (VU_SOLO), and the thread-local keys in one-thread builds.
+What was left of Vu's own startup: `vu_seed_init` (getrandom), `isatty`, the stack overflow handler
+(`sigaltstack`, two `sigaction`), and `atexit`. There is no thread pool, memo table or buffer to set
+up eagerly in a one-thread program (vu_obuf is a static array, untouched pages until the first print),
+so the cost that remained is imports: dyld binds each one at every launch through libSystem's
+re-exports (Round 23C, about 40,000 instructions apiece). A hello world imported 15 functions.
+
+What changed (rt/runtime.c VU_WOUT): when the program runs on one thread (VU_SOLO), has no extern C
+(the compiler now defines VU_NO_EXT) and exports nothing, standard output is written with write(2)
+instead of stdio: `fwrite`, `fflush`, `__stdoutp` and `__swbuf` are no longer imported. The 64 KB
+buffer works as before for files and pipes. A terminal gets everything through the last newline at
+once and keeps a partial line until the next newline or flush, as stdio's line buffering did (the
+first version wrote a partial line at once; the attack round below found that a partial line before a
+stack overflow then showed on a terminal where it was lost before, and it was changed back to stdio's
+behavior). `atexit` is gone too: every `exit()` the runtime can reach flushes first (`vu_exit`, the
+panics, and now `vu_oom` and the number-formatting failure). The panic report counts its strings with
+a loop of its own instead of `strlen`. A hello world imports 11 functions instead of 15 (`__error`,
+for write's EINTR retry, is new).
+
+Measured (`/usr/bin/time -l`, 15 runs each, three rounds, on a machine shared with about 20 agents,
+load average near 200):
+
+| hello world | instructions (min) | instructions (median) | page reclaims | wall, median of 50 |
+|---|---|---|---|---|
+| before | 11.71M to 11.74M | 11.78M to 11.96M | 255 | 9.2 to 11.2 ms |
+| after | 11.55M to 11.58M | 11.72M to 11.78M | 253 | 11.1 to 13.0 ms |
+| C (`puts`) | 11.04M | 11.27M | 247 | 11.2 ms |
+
+About 140,000 instructions fewer (1.2%), two page reclaims fewer. The wall times are noise on this
+machine: the C program itself measured 8.4 to 11.2 ms in different runs, and an interleaved run of 150
+each gave 13.6 ms before and 13.0 ms after. No wall-time gain is claimed.
+
+What it doesn't reach: vjq, vlint and vknip have extern C glue (and vlint and vknip par loops), so
+they keep stdio and gain nothing; their `--version` was not measured. A follow-up could allow
+VU_WOUT for glue that never touches standard output (scanned as `carve_ok` scans it) and for programs
+with threads (a lock of the runtime's own). `vsnprintf` (panic messages, with `%g`), `isatty`,
+`sigaltstack` and `sigaction` remain; the overflow handler can't be installed lazily.
+
+Attacks: 13 programs built with the compiler from main and with this one, run to a pipe, a file, a
+terminal (`script`), stdout and stderr together, and a reader that stops after 100 bytes (SIGPIPE),
+comparing the bytes and the exit codes: 100,000 lines then exit(3), a 200,000-byte line and write()
+past the buffer, a partial line then panic, exit from a nested call after write(), an index out of
+bounds after prints, eprint between writes and `stdio.flush()`, a stack overflow after a partial
+line, reading standard input after a prompt with no newline, empty output, 300,000 bytes of `[Byte]`,
+and tasks (which keep stdio). The first round found the partial-line difference on a terminal
+(above); the second found nothing (the task program's lines come in a different order from run to
+run, with either compiler). Added: targeted tests 5466 to 5468 (exit after write, panic and an index
+out of bounds after buffered output, under AddressSanitizer and the pool) and five checks in
+`tests/run_cli.sh` (bytes compared by SHA-256 against Python's, SIGPIPE's 141, the terminal). Not run:
+the full gate (by instruction), Linux (VU_WOUT applies there too, untested), the ARM64 and macOS
+cross builds. `tests/run_cli.sh`'s `build --static` check fails on this Mac (`-static` doesn't link
+on macOS); not checked whether it fails on main too.

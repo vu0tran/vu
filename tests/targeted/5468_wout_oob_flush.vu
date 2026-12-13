@@ -1,0 +1,9 @@
+# attack: an index out of bounds (vu_fail, formatted with vsnprintf) after buffered output with VU_WOUT: the report and exit code 101 as before
+# expect: panic index 9 out of bounds for a list of length 3
+fn main():
+  let xs = [1, 2, 3]
+  var k = 0
+  for i in 0..9:
+    print("v {i}")
+    k += 1
+  print("{xs[k]}")

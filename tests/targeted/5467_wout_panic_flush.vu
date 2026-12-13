@@ -1,0 +1,7 @@
+# attack: with standard output written by write(2) (VU_WOUT), a panic after 40 KB of buffered prints and a partial line still writes them first and exits 101
+# expect: panic boom after partial
+fn main():
+  for i in 0..4000:
+    print("line {i} of the buffered output")
+  write("partial")
+  panic("boom after partial")

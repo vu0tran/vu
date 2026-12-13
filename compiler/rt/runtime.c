@@ -118,6 +118,20 @@ VU_G char **vu_argv;
 #define flockfile(f) ((void)(f))
 #define funlockfile(f) ((void)(f))
 #endif
+/* VU_WOUT: standard output goes out with write(2), not stdio, when nothing else could write to it
+   through stdio (one thread, no extern C, not a library). On macOS dyld binds every imported function
+   at each launch, through libSystem's re-exports (Round 23C): fwrite, fflush, __stdoutp and __swbuf
+   were four of a hello world's 15. A terminal gets what's written through its last newline, at once,
+   as stdio's line buffering wrote it; a file or a pipe gets vu_obuf's 64 KB at a time, as before. */
+#if defined(VU_SOLO) && defined(VU_NO_EXT) && defined(VU_NO_LIB)
+#define VU_WOUT 1
+#endif
+/* (every stdio stream, before an _exit: with VU_WOUT the runtime writes through none) */
+#ifdef VU_WOUT
+#define VU_FFLUSH_ALL() ((void)0)
+#else
+#define VU_FFLUSH_ALL() fflush(NULL)
+#endif
 /* VU_FTL(T, name): a thread-local T, reached by name##_p(), for the state touched on every allocation,
    free, nested drop and task switch. On macOS a __thread variable's address is a call to
    _tlv_get_addr (12 instructions, two of them branches through registers). On arm64 macOS each
@@ -418,7 +432,7 @@ static inline void vu_ap_lose(void) {
     if (r && r != (uintptr_t)&vu_tid) VU_PARK();   /* (not the ending thread itself: an exit function's loop) */
 }
 __attribute__((noreturn)) static void vu_exit101(void) {
-    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { fflush(NULL); _exit(101); }
+    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { VU_FFLUSH_ALL(); _exit(101); }
     exit(101);
 }
 #if defined(VU_TRACE) && defined(VU_PROF)
@@ -489,13 +503,38 @@ void __tsan_release(void *addr);
 #define VU_OUNLOCK() funlockfile(stdout)
 #endif
 #endif
+#ifdef VU_WOUT
+/* (all of it, as fwrite: a short write is continued, an interrupted one retried (tasks.c's SIGTERM
+   handler); an error drops the
+   rest, as stdio's did: a closed pipe's SIGPIPE ends the program either way) */
+static void vu_wall(const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(1, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return; }
+        p += w;
+        n -= (size_t)w;
+    }
+}
+static void vu_oflush(void) {
+    if (vu_olen) { vu_wall(vu_obuf, vu_olen); vu_olen = 0; }
+}
+#else
 static void vu_oflush(void) {
     VU_OLOCK();
     if (vu_olen) { fwrite(vu_obuf, 1, vu_olen, stdout); vu_olen = 0; }
     fflush(stdout);
     VU_OUNLOCK();
 }
+#endif
+/* (the runtime's own exit() calls outside vu_exit: with VU_WOUT no atexit function flushes) */
+#ifdef VU_WOUT
+#define VU_OFLUSH_EXIT() vu_oflush()
+#else
+#define VU_OFLUSH_EXIT() ((void)0)
+#endif
+#ifndef VU_WOUT
 VU_X28_VOID(static, vu_oflush_atexit, (void), ()) { vu_oflush(); }
+#endif
 /* In a chunk of a parallel loop (vu_ap_jmp set), exit and eprint jump out as a panic does: the chunk
    is run again, in order, on the loop's own thread, where they take effect as the loop in order
    would (a later pass never shows its message first, and an earlier pass's panic comes first). */
@@ -507,9 +546,37 @@ static inline void vu_ap_effect(void) {
 /* (a chunk jumped out of lost what it had allocated: the program then ends without the leak check,
    vu_exit101) */
 static void vu_lost_end(int rc) {
-    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { vu_oflush(); fflush(NULL); _exit(rc & 255); }
+    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { vu_oflush(); VU_FFLUSH_ALL(); _exit(rc & 255); }
 }
 /* n bytes, then (nl) a newline, in one piece */
+#ifdef VU_WOUT
+static void vu_out(const void *p, size_t n, bool nl) {
+    size_t m = n + nl;
+    if (vu_olen + m > VU_OBUF) {
+        vu_oflush();
+        if (m > VU_OBUF) {
+            vu_wall((const char *)p, n);
+            if (nl) vu_wall("\n", 1);
+            return;
+        }
+    }
+    if (n) memcpy(vu_obuf + vu_olen, p, n);
+    if (nl) vu_obuf[vu_olen + n] = '\n';
+    vu_olen += m;
+    if (!vu_ocap) {
+        /* (a terminal: through the last newline, as stdio's line buffering wrote; the rest waits for
+           the next newline or a flush, so a partial line is lost at a crash just as before) */
+        size_t k = vu_olen;
+        while (k > vu_olen - m && vu_obuf[k - 1] != '\n') k--;
+        if (k > vu_olen - m) {
+            vu_wall(vu_obuf, k);
+            /* (the rest to the front, by hand: a memmove call would be one more import) */
+            for (size_t j = k; j < vu_olen; j++) { vu_obuf[j - k] = vu_obuf[j]; __asm__("" : "+r"(j)); }
+            vu_olen -= k;
+        }
+    }
+}
+#else
 static void vu_out(const void *p, size_t n, bool nl) {
     if (!vu_ocap) {
         flockfile(stdout);
@@ -534,6 +601,7 @@ static void vu_out(const void *p, size_t n, bool nl) {
     vu_olen += m;
     VU_OUNLOCK();
 }
+#endif
 /* The report is built with write() only, so the stack-overflow signal handler can use it too. */
 /* par loops running in the process now (the C runtime's check that an extern call isn't inside one
    asks OpenMP only while one is) */
@@ -603,7 +671,14 @@ static void vu_pput(const char *s, size_t n) {
         memcpy(vu_pbuf + vu_plen, s, k); vu_plen += k; s += k; n -= k;
     }
 }
-static void vu_pstr(const char *s) { vu_pput(s, strlen(s)); }
+/* (strlen for the panic report, a loop the C compiler doesn't turn back into strlen: the report is
+   all a hello world needed it for, and every import costs dyld time at each launch, VU_WOUT) */
+__attribute__((unused)) static size_t vu_slen(const char *s) {
+    size_t n = 0;
+    while (s[n]) { n++; __asm__("" : "+r"(n)); }
+    return n;
+}
+static void vu_pstr(const char *s) { vu_pput(s, vu_slen(s)); }
 VU_ONCE void vu_pint(long long v);
 #ifndef VU_PART
 VU_ONCE void vu_pint(long long v) {
@@ -706,15 +781,15 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
     long long more = 0, times;
     if (vu_json) {
         vu_pstr("{\"type\": \"panic\", \"message\": "); vu_pjson(msg, n);
-        if (loc) { vu_pstr(", \"file\": "); vu_pjson(vu_file_of(loc), strlen(vu_file_of(loc))); vu_pstr(", \"line\": "); vu_pint(vu_line_of(loc)); }
+        if (loc) { vu_pstr(", \"file\": "); vu_pjson(vu_file_of(loc), vu_slen(vu_file_of(loc))); vu_pstr(", \"line\": "); vu_pint(vu_line_of(loc)); }
         vu_pstr(", \"backtrace\": [");
         for (vu_frame *g = f; g; g = g->prev) {
             int l = g == f ? loc : g->loc;
             vu_frame *e = vu_run_end(g, l, &times);
             if (shown == VU_MAX_TRACE * 4) { more += times; g = e; continue; }
             if (shown++) vu_pstr(", ");
-            vu_pstr("{\"function\": "); vu_pjson(g->name, strlen(g->name));
-            vu_pstr(", \"file\": "); vu_pjson(vu_file_of(l), strlen(vu_file_of(l)));
+            vu_pstr("{\"function\": "); vu_pjson(g->name, vu_slen(g->name));
+            vu_pstr(", \"file\": "); vu_pjson(vu_file_of(l), vu_slen(vu_file_of(l)));
             vu_pstr(", \"line\": "); vu_pint(vu_line_of(l));
             if (times > 1) { vu_pstr(", \"times\": "); vu_pint(times); }
             vu_pstr("}");
@@ -857,7 +932,7 @@ __attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_ovf_j(int64_t li
 #endif
 __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oom(void);
 #ifndef VU_PART
-__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oom(void) { fputs("out of memory\n", stderr); exit(102); }
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oom(void) { VU_OFLUSH_EXIT(); fputs("out of memory\n", stderr); exit(102); }
 #endif
 /* A string's or list's length, read by the program. Lengths are kept by the runtime and can't
    exceed what memory holds, so telling the C compiler so lets it drop overflow checks on index
@@ -2306,7 +2381,7 @@ __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const c
     char b[128];
     va_list ap;
     va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
-    if (n < 0) { fputs("formatting a number failed\n", stderr); exit(101); }
+    if (n < 0) { VU_OFLUSH_EXIT(); fputs("formatting a number failed\n", stderr); exit(101); }
     if ((size_t)n < sizeof b) { vu_str_cat_bytes(s, (const uint8_t *)b, n); return; }
     vu_str_reserve(s, n + 1);
     va_start(ap, fmt); vsnprintf((char *)s->data + s->len, (size_t)n + 1, fmt, ap); va_end(ap);
@@ -6044,7 +6119,12 @@ VU_X28_FN(static, int, vu_start, (int argc, char **argv, int (*fn)(void), const 
 #endif
 #ifndef VU_WASI
     /* Output to a file or a pipe is kept in vu_obuf, 64 KB at a time (see vu_out) */
+#ifdef VU_WOUT
+    /* (no atexit: every exit() the program can reach flushes first, VU_OFLUSH_EXIT: one import fewer) */
+    if (!isatty(1)) vu_ocap = VU_OBUF;
+#else
     if (!isatty(1)) { vu_ocap = VU_OBUF; atexit(vu_oflush_atexit); }
+#endif
 #endif
     vu_guard_init(__builtin_frame_address(0));
     vu_main_fn = fn;

@@ -564,5 +564,34 @@ if [ "$(uname -s)" = Darwin ] && [ -n "$(ls /opt/homebrew/opt/openssl*/include/o
   [ "$r" = "tls tls tls " ]; check "build (macOS): CC=clang, /usr/bin/clang or gcc finds Homebrew's OpenSSL" $? "$r"
 fi
 
+# Standard output written with write(2), not stdio (rt/runtime.c VU_WOUT): 100,000 lines to a pipe and
+# to a file, exit(3) after them, a 200,000-byte line (past the 64 KB buffer), a closed pipe (SIGPIPE),
+# a partial line before a panic, and a terminal (script(1)) getting whole lines as stdio did
+ow=$(mktemp -d)
+printf 'fn main():\n  for i in 0..100000:\n    print("line {i}")\n  exit(3)\n' > "$ow/many.vu"
+printf 'fn main():\n  print("small")\n  var s = ""\n  for i in 0..20000:\n    s += "0123456789"\n  print(s)\n  write("partial")\n  write(s)\n  print("tail")\n' > "$ow/big.vu"
+printf 'fn main():\n  print("one")\n  write("partial")\n  panic("boom")\n' > "$ow/pan.vu"
+for p in many big pan; do $VU build "$ow/$p.vu" -o "$ow/$p" >/dev/null 2>&1; done
+"$ow/many" | cat > "$ow/m.out"; rp=${PIPESTATUS[0]}; "$ow/many" > "$ow/m2.out"; rf=$?
+want=$(python3 -c 'import hashlib; print(hashlib.sha256("".join(f"line {i}\n" for i in range(100000)).encode()).hexdigest())')
+got1=$(shasum -a 256 < "$ow/m.out" | cut -d" " -f1); got2=$(shasum -a 256 < "$ow/m2.out" | cut -d" " -f1)
+[ $rp -eq 3 ] && [ $rf -eq 3 ] && [ "$got1" = "$want" ] && [ "$got2" = "$want" ]; check "stdout by write(2): 100,000 lines to a pipe and a file, then exit(3)" $? "rc=$rp/$rf sha=$got1/$got2"
+"$ow/big" | cat > "$ow/b.out"
+want=$(python3 -c 'import hashlib; s="0123456789"*20000; print(hashlib.sha256(("small\n"+s+"\npartial"+s+"tail\n").encode()).hexdigest())')
+got=$(shasum -a 256 < "$ow/b.out" | cut -d" " -f1)
+[ "$got" = "$want" ]; check "stdout by write(2): a 200,000-byte line and write() past the 64 KB buffer, in order" $? "sha=$got"
+"$ow/many" | head -c 11 > "$ow/h.out"; rh=${PIPESTATUS[0]}
+[ "$(cat "$ow/h.out")" = "line 0
+line" ] && [ $rh -eq 141 ]; check "stdout by write(2): a reader that stops early ends the program by SIGPIPE" $? "rc=$rh out=[$(cat "$ow/h.out")]"
+out=$("$ow/pan" 2>/dev/null); rc=$?
+[ "$out" = "one
+partial" ] && [ $rc -eq 101 ]; check "stdout by write(2): a panic writes the buffered output, the partial line included" $? "rc=$rc out=[$out]"
+if [ "$(uname -s)" = Darwin ]; then
+  # (script echoes the end of its empty input, "^D" and two backspaces, before the program's output)
+  t=$(script -q /dev/null "$ow/big" < /dev/null | python3 -c 'import sys; b=sys.stdin.buffer.read().replace(b"\r", b""); sys.stdout.buffer.write(b[4:] if b.startswith(b"^D\b\b") else b)' | shasum -a 256 | cut -d" " -f1)
+  [ "$t" = "$want" ]; check "stdout by write(2): a terminal gets the same bytes" $? "sha=$t"
+fi
+rm -rf "$ow"
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

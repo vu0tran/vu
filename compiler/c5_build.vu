@@ -5778,6 +5778,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   let exports = g.exports
   # (no exported functions: no thread is ever inside one, rt/runtime.c vu_lib_on)
   if not exports: cpre.push("#define VU_NO_LIB 1")
+  # (no extern C: nothing but the runtime writes to standard output, which may then skip stdio, rt/runtime.c VU_WOUT)
+  if not g.has_extern: cpre.push("#define VU_NO_EXT 1")
   # (carved buffers, rt/runtime.c VU_CARVE, redirect free and realloc by macro, which C glue's own
   # code, such as a struct member named free, may not survive; and a library's buffers may be freed
   # by the program that loaded it, or should go back to it. Glue that only calls free and realloc,

@@ -1,0 +1,9 @@
+# attack: standard output written with write(2) instead of stdio (VU_WOUT, no atexit flush): text with no newline, then exit(0) from a nested call, must still reach the pipe
+# expect: output first second x0
+fn stop(n: Int):
+  write(" x{n}")
+  exit(n)
+fn main():
+  write("first")
+  write(" second")
+  stop(0)
