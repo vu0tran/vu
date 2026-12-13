@@ -1,0 +1,68 @@
+# attack: recursions next to ones cached within each outer call: one calling itself as a method
+# (s.m1(i + 1), taken: a method call is a call), one with named arguments (not taken that way: keyed by
+# its Str, as before), one passing on a struct that holds a channel (not taken); a deep one (200,000 calls) that fits as it does uncached;
+# one that overflows deep in an outer call after others filled its cache (the same panic and line); and
+# one calling itself as a method on what it passes on (self.best(r + 1, c)), which is taken
+# memo: 
+# cached: best,deep,grow,m1,m2
+type Grid:
+  cells: [[Int]]
+
+fn best(self: Grid, r: Int, c: Int) -> Int:
+  if r == self.cells.len - 1 and c == self.cells[0].len - 1: return self.cells[r][c]
+  if r == self.cells.len - 1: return self.cells[r][c] + self.best(r, c + 1)
+  if c == self.cells[0].len - 1: return self.cells[r][c] + self.best(r + 1, c)
+  let a = self.best(r + 1, c)
+  let b = best(self, r, c + 1)
+  return self.cells[r][c] + (a if a < b else b)
+
+type Ctx:
+  name: Str
+  c: Chan[Int]
+
+fn m1(s: Str, i: Int) -> Int:
+  if i >= s.len: return 0
+  let a = s.m1(i + 1)
+  let b = m1(s, i + 2)
+  return (a + b + int(s[i])) % 1000003
+
+fn m2(s: Str, i: Int) -> Int:
+  if i >= s.len: return 1
+  return (m2(s: s, i: i + 1) + m2(s, i + 2)) % 1000003
+
+fn m3(x: Ctx, i: Int) -> Int:
+  if i <= 1: return x.name.len
+  return (m3(x, i - 1) + m3(x, i - 2)) % 1000003
+
+fn deep(xs: [Int], i: Int) -> Int:
+  if i >= xs.len: return 0
+  var t = deep(xs, i + 1)
+  if i % 100000 == 0: t += deep(xs, i + 3)
+  return (t + xs[i]) % 1000003
+
+fn grow(xs: [Int], i: Int, acc: Int) -> Int:
+  if i >= xs.len: return acc
+  let a = grow(xs, i + 1, acc + (acc + xs[i]))
+  let b = grow(xs, i + 2, acc + xs[i])
+  return a if a > b else b
+
+fn main():
+  var s = ""
+  for i in 0..30: s += "ab"[i % 2..i % 2 + 1]
+  print("m1 {m1(s, 0)} m2 {m2(s, 0)}")
+  let c: Chan[Int] = chan(1)
+  print("m3 {m3(Ctx("abc", c.share()), 25)}")
+  var cells: [[Int]] = []
+  for r in 0..13:
+    var row: [Int] = []
+    for q in 0..13: row.push((r * 7 + q * 3) % 10)
+    cells.push(row)
+  print("best {Grid(cells).best(0, 0)}")
+  var xs: [Int] = []
+  for i in 0..200000: xs.push(i % 7)
+  print("deep {deep(xs, 0)}")
+  var ys: [Int] = []
+  for i in 0..20: ys.push(i % 5)
+  print("small {grow(ys, 0, 1)}")
+  for i in 0..60: ys.push(9)
+  print("big {grow(ys, 0, 1)}")

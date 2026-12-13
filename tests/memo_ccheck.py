@@ -5,7 +5,9 @@ program's functions; the runtime part (from "/* -- Adaptive memoization" to "/* 
 memoization */") and the wrappers' declarations are added. Everything else must be byte-identical.
 A cached function doesn't fork its recursion (fj_find): what the plain build has for that (fn_f's
 trampolines vu_fjf_f_N, its copy without sites fn_f__fjs, and the sites in fn_f's body) is dropped
-from the plain build, and fn_f__mb's body isn't compared.
+from the plain build, and fn_f__mb's body isn't compared. A recursion cached within each outer call
+(memo_inv_find) has a third part, fn_f__mi (the cache's entry, which its body's own calls of f reach),
+with fn_f the outer call: fn_f__mb's calls of fn_f__mi are read as calls of fn_f.
   python3 memo_ccheck.py plain.c memo.c CACHED...   (prints what differs; exit 1 if anything does)"""
 import re
 import sys
@@ -56,6 +58,7 @@ def main():
             bad.append("no declaration of the wrapper fn_%s" % f)
             continue
         del lines[decl[-1]]
+        lines = [l for l in lines if not (re.match(r"^VU_FNI? .*\bfn_%s__mi\(" % re.escape(f), l) and l.endswith(");"))]
         lines = [l for l in lines if not re.match(r"^VU_FN __attribute__\(\(noinline\)\) .*\bvu_amw_%s\(.*\);$" % re.escape(f), l)]
         lines = [l.replace(" fn_%s__mb(" % f, " fn_%s(" % f) if l.endswith(");") else l for l in lines]
     mh = "\n".join(lines)
@@ -68,7 +71,10 @@ def main():
         else:
             bad.append("the head differs in length: %d vs %d lines" % (len(pl), len(ml)))
     # the functions: each plain one unchanged (a cached one renamed), and one wrapper per cached function
+    scoped = [f for f in cached if ("fn_%s__mi(" % f) in memo]
     rest = list(mp)
+    for f in scoped:
+        rest = [r.replace("fn_%s__mi(" % f, "fn_%s(" % f) if re.match(r"^VU_FNI? [^\n]*?\bfn_%s__mb\(" % re.escape(f), r) else r for r in rest]
     for part in pp:
         want = part
         for f in cached:
@@ -82,8 +88,8 @@ def main():
         else:
             first = part.split("\n", 1)[0]
             bad.append("a function's C changed: %s" % first[:160])
-    if len(rest) != 2 * len(cached):
-        bad.append("%d parts left over, not %d (a wrapper and its cache for each)" % (len(rest), 2 * len(cached)))
+    if len(rest) != 2 * len(cached) + len(scoped):
+        bad.append("%d parts left over, not %d (a wrapper and its cache for each)" % (len(rest), 2 * len(cached) + len(scoped)))
     for f in cached:
         if not any(re.match(r"^VU_FNI? [^\n]*?\bfn_%s\(" % re.escape(f), r) for r in rest):
             bad.append("no wrapper for %s" % f)
