@@ -7,10 +7,10 @@ V=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); RG=${2:-rg}
 rgc() { if [ -n "$RG_ARGV0" ]; then (exec -a rg "$RG" "$@"); else "$RG" "$@"; fi; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 cd "$T" && git init -q . && mkdir -p a/b/c build sub/dist .hid d2/x
-printf 'build/\n*.log\n!keep.log\n/top.txt\nsub/**/*.tmp\n' > .gitignore
+printf 'build/\n*.log\n!keep.log\n/top.txt\nsub/**/*.tmp\n!.hf2\n' > .gitignore
 printf '*.skip\n!a/b/c/x.skip\n' > a/.gitignore
 printf 'c/\n' > a/b/.ignore
-for f in a/x.txt a/b/y.txt a/b/c/z.txt build/o.txt keep.log other.log top.txt a/top.txt sub/q.tmp sub/r/s.tmp .hid/h.txt .hf a/w.skip a/b/c/x.skip d2/x/y.txt sub/dist/z.txt; do
+for f in a/x.txt a/b/y.txt a/b/c/z.txt build/o.txt keep.log other.log top.txt a/top.txt sub/q.tmp sub/r/s.tmp .hid/h.txt .hf a/w.skip a/b/c/x.skip d2/x/y.txt sub/dist/z.txt .hf2 .hid/x.json .y.json; do
   mkdir -p "$(dirname $f)"; printf 'alpha line one\nbeta two\nfoo bar\ngamma foo foo\n\nlast foo' > $f
 done
 printf 'foo\0bin\n' > bin.dat; printf 'foo\r\nbar foo\r\n' > crlf.txt; printf '\xef\xbb\xbffoo first\n' > bom.txt
@@ -30,5 +30,6 @@ cmp -n '^$'; cmp -n 'foo\s*$'; cmp -n foo bin.dat; cmp -c foo bin.dat; cmp -n no
 for p in 'error' 'Error' 'ERROR' 'len' '\.len' 'self' 'ab?c?d' 'a(bc)?d' 'abc|abd' 'x{0,2}len' 'fo+\.len' '(?i)error' 'E[0-9]' 'sel(f)ish' 'len\(' '[a-z]+_len'; do
   cmp -n "$p" words.txt; cmp -n -i "$p" words.txt; cmp -n -w "$p" words.txt; cmp -n -w -i "$p" words.txt
 done
+cmp -l foo; cmp -l -t json foo; cmp -l -t txt foo; cmp -l -g '*.json' foo; cmp -l -g '.hid/*' foo
 cmp -n -F -i 'FOO.LEN' words.txt; cmp -n -F 'len(' words.txt; cmp -n -F -w 'len' words.txt
 echo "passed $pass, failed $fail"

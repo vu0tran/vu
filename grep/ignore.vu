@@ -56,16 +56,17 @@ fn file_verdict(f: IgnoreFile, rel: Str, name: Str, is_dir: Bool) -> Int:
     i -= 1
   return 0
 
-# path: as the walk names it (relative to the start, under each file's base)
-fn ignored(files: [IgnoreFile], path: Str, name: Str, is_dir: Bool) -> Bool:
+# 1: ignored, -1: re-included by a ! rule, 0: no rule matched. path: as the walk names it (relative
+# to the start, under each file's base)
+fn verdict(files: [IgnoreFile], path: Str, name: Str, is_dir: Bool) -> Int:
   var i = files.len - 1
   while i >= 0:
     let f = files[i]
     if path.startswith(f.base):
       let v = file_verdict(f, f.pre + path[f.base.len..path.len], name, is_dir)
-      if v != 0: return v > 0
+      if v != 0: return v
     i -= 1
-  return false
+  return 0
 
 # gitignore globs: * and ? don't match /, ** matches across folders, [...] classes
 fn glob_match(p: Str, s: Str, pi0: Int, si0: Int) -> Bool:

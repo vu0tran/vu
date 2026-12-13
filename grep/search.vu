@@ -266,7 +266,6 @@ fn search_text(ffi: Ffi, c: Cfg, path: Str, buf: Str, var stats: [Int]) -> Str:
   let t0 = vg_now(ffi) if c.json else 0
   let out = search_text1(ffi, c, path, buf, &stats, t0)
   if c.json: stats[6] += vg_now(ffi) - t0
-  stats[0] += 1
   stats[2] += buf.len
   if out.len > 0: stats[1] += 1
   stats[5] += out.len

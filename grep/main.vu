@@ -43,27 +43,225 @@ const HELP = r"""
     -j, --threads NUM      search tasks (default: one per core)
   """
 
-fn type_globs(t: Str) -> [Str]:
-  match t:
-    "c": return ["*.c", "*.h", "*.H", "*.cats"]
-    "cpp": return ["*.cpp", "*.cc", "*.cxx", "*.c++", "*.hpp", "*.hh", "*.hxx", "*.h", "*.inl"]
-    "go": return ["*.go"]
-    "js": return ["*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue"]
-    "ts": return ["*.ts", "*.tsx", "*.mts", "*.cts"]
-    "py": return ["*.py", "*.pyi"]
-    "rust": return ["*.rs"]
-    "md": return ["*.md", "*.markdown", "*.mdown", "*.mdwn", "*.mkd", "*.mkdn", "*.mdx"]
-    "markdown": return ["*.md", "*.markdown", "*.mdown", "*.mdwn", "*.mkd", "*.mkdn", "*.mdx"]
-    "json": return ["*.json", "*.sarif", "composer.lock", "*.jsonl"]
-    "sh": return ["*.sh", "*.bash", "*.zsh", "*.ksh", "*.csh", "*.tcsh", ".bashrc", ".bash_profile", ".profile", ".zshrc", "*.ebuild", "*.eclass"]
-    "yaml": return ["*.yaml", "*.yml"]
-    "toml": return ["*.toml", "Cargo.lock"]
-    "html": return ["*.htm", "*.html", "*.ejs"]
-    "css": return ["*.css", "*.scss"]
-    "vu": return ["*.vu"]
-    _: return []
+# the file types (rg 14.1.1's, from its --type-list), plus vu
+const TYPES = r"""
+  ada: *.adb, *.ads
+  agda: *.agda, *.lagda
+  aidl: *.aidl
+  alire: alire.toml
+  amake: *.bp, *.mk
+  asciidoc: *.adoc, *.asc, *.asciidoc
+  asm: *.S, *.asm, *.s
+  asp: *.ascx, *.ascx.cs, *.ascx.vb, *.asp, *.aspx, *.aspx.cs, *.aspx.vb
+  ats: *.ats, *.dats, *.hats, *.sats
+  avro: *.avdl, *.avpr, *.avsc
+  awk: *.awk
+  bat: *.bat
+  batch: *.bat
+  bazel: *.BUILD, *.bazel, *.bazelrc, *.bzl, BUILD, MODULE.bazel, WORKSPACE, WORKSPACE.bazel
+  bitbake: *.bb, *.bbappend, *.bbclass, *.conf, *.inc
+  brotli: *.br
+  buildstream: *.bst
+  bzip2: *.bz2, *.tbz2
+  c: *.[chH], *.[chH].in, *.cats
+  cabal: *.cabal
+  candid: *.did
+  carp: *.carp
+  cbor: *.cbor
+  ceylon: *.ceylon
+  clojure: *.clj, *.cljc, *.cljs, *.cljx
+  cmake: *.cmake, CMakeLists.txt
+  cmd: *.bat, *.cmd
+  cml: *.cml
+  coffeescript: *.coffee
+  config: *.cfg, *.conf, *.config, *.ini
+  coq: *.v
+  cpp: *.[ChH], *.[ChH].in, *.[ch]pp, *.[ch]pp.in, *.[ch]xx, *.[ch]xx.in, *.cc, *.cc.in, *.hh, *.hh.in, *.inl
+  creole: *.creole
+  crystal: *.cr, *.ecr, Projectfile, shard.yml
+  cs: *.cs
+  csharp: *.cs
+  cshtml: *.cshtml
+  csproj: *.csproj
+  css: *.css, *.scss
+  csv: *.csv
+  cuda: *.cu, *.cuh
+  cython: *.pxd, *.pxi, *.pyx
+  d: *.d
+  dart: *.dart
+  devicetree: *.dts, *.dtsi
+  dhall: *.dhall
+  diff: *.diff, *.patch
+  dita: *.dita, *.ditamap, *.ditaval
+  docker: *Dockerfile*
+  dockercompose: docker-compose.*.yml, docker-compose.yml
+  dts: *.dts, *.dtsi
+  dvc: *.dvc, Dvcfile
+  ebuild: *.ebuild, *.eclass
+  edn: *.edn
+  elisp: *.el
+  elixir: *.eex, *.ex, *.exs, *.heex, *.leex, *.livemd
+  elm: *.elm
+  erb: *.erb
+  erlang: *.erl, *.hrl
+  fennel: *.fnl
+  fidl: *.fidl
+  fish: *.fish
+  flatbuffers: *.fbs
+  fortran: *.F, *.F77, *.F90, *.F95, *.f, *.f77, *.f90, *.f95, *.pfo
+  fsharp: *.fs, *.fsi, *.fsx
+  fut: *.fut
+  gap: *.g, *.gap, *.gd, *.gi, *.tst
+  gn: *.gn, *.gni
+  go: *.go
+  gprbuild: *.gpr
+  gradle: *.gradle, *.gradle.kts, gradle-wrapper.*, gradle.properties, gradlew, gradlew.bat
+  graphql: *.graphql, *.graphqls
+  groovy: *.gradle, *.groovy
+  gzip: *.gz, *.tgz
+  h: *.h, *.hh, *.hpp
+  haml: *.haml
+  hare: *.ha
+  haskell: *.c2hs, *.cpphs, *.hs, *.hsc, *.lhs
+  hbs: *.hbs
+  hs: *.hs, *.lhs
+  html: *.ejs, *.htm, *.html
+  hy: *.hy
+  idris: *.idr, *.lidr
+  janet: *.janet
+  java: *.java, *.jsp, *.jspx, *.properties
+  jinja: *.j2, *.jinja, *.jinja2
+  jl: *.jl
+  js: *.cjs, *.js, *.jsx, *.mjs, *.vue
+  json: *.json, *.sarif, composer.lock
+  jsonl: *.jsonl
+  julia: *.jl
+  jupyter: *.ipynb, *.jpynb
+  k: *.k
+  kotlin: *.kt, *.kts
+  lean: *.lean
+  less: *.less
+  license: *[.-]LICEN[CS]E*, AGPL-*[0-9]*, APACHE-*[0-9]*, BSD-*[0-9]*, CC-BY-*, COPYING, COPYING[.-]*, COPYRIGHT, COPYRIGHT[.-]*, EULA, EULA[.-]*, GFDL-*[0-9]*, GNU-*[0-9]*, GPL-*[0-9]*, LGPL-*[0-9]*, LICEN[CS]E, LICEN[CS]E[.-]*, MIT-*[0-9]*, MPL-*[0-9]*, NOTICE, NOTICE[.-]*, OFL-*[0-9]*, PATENTS, PATENTS[.-]*, UNLICEN[CS]E, UNLICEN[CS]E[.-]*, agpl[.-]*, gpl[.-]*, lgpl[.-]*, licen[cs]e, licen[cs]e.*
+  lilypond: *.ily, *.ly
+  lisp: *.el, *.jl, *.lisp, *.lsp, *.sc, *.scm
+  lock: *.lock, package-lock.json
+  log: *.log
+  lua: *.lua
+  lz4: *.lz4
+  lzma: *.lzma
+  m4: *.ac, *.m4
+  make: *.mak, *.mk, [Gg][Nn][Uu]makefile, [Gg][Nn][Uu]makefile.am, [Gg][Nn][Uu]makefile.in, [Mm]akefile, [Mm]akefile.am, [Mm]akefile.in
+  mako: *.mako, *.mao
+  man: *.[0-9][cEFMmpSx], *.[0-9lnpx]
+  markdown: *.markdown, *.md, *.mdown, *.mdwn, *.mdx, *.mkd, *.mkdn
+  matlab: *.m
+  md: *.markdown, *.md, *.mdown, *.mdwn, *.mdx, *.mkd, *.mkdn
+  meson: meson.build, meson.options, meson_options.txt
+  minified: *.min.css, *.min.html, *.min.js
+  mint: *.mint
+  mk: mkfile
+  ml: *.ml
+  motoko: *.mo
+  msbuild: *.csproj, *.fsproj, *.proj, *.props, *.sln, *.targets, *.vcxproj
+  nim: *.nim, *.nimble, *.nimf, *.nims
+  nix: *.nix
+  objc: *.h, *.m
+  objcpp: *.h, *.mm
+  ocaml: *.ml, *.mli, *.mll, *.mly
+  org: *.org, *.org_archive
+  pants: BUILD
+  pascal: *.dpr, *.inc, *.lpr, *.pas, *.pp
+  pdf: *.pdf
+  perl: *.PL, *.perl, *.pl, *.plh, *.plx, *.pm, *.t
+  php: *.php, *.php3, *.php4, *.php5, *.php7, *.php8, *.pht, *.phtml
+  po: *.po
+  pod: *.pod
+  postscript: *.eps, *.ps
+  prolog: *.P, *.pl, *.pro, *.prolog
+  protobuf: *.proto
+  ps: *.cdxml, *.ps1, *.ps1xml, *.psd1, *.psm1
+  puppet: *.epp, *.erb, *.pp, *.rb
+  purs: *.purs
+  py: *.py, *.pyi
+  python: *.py, *.pyi
+  qmake: *.prf, *.pri, *.pro
+  qml: *.qml
+  r: *.R, *.Rmd, *.Rnw, *.r
+  racket: *.rkt
+  raku: *.p6, *.pl6, *.pm6, *.raku, *.rakudoc, *.rakumod, *.rakutest
+  rdoc: *.rdoc
+  readme: *README, README*
+  reasonml: *.re, *.rei
+  red: *.r, *.red, *.reds
+  rescript: *.res, *.resi
+  robot: *.robot
+  rst: *.rst
+  ruby: *.gemspec, *.rb, *.rbw, .irbrc, Gemfile, Rakefile, config.ru
+  rust: *.rs
+  sass: *.sass, *.scss
+  scala: *.sbt, *.scala
+  sh: *.bash, *.bashrc, *.csh, *.cshrc, *.ksh, *.kshrc, *.sh, *.tcsh, *.zsh, .bash_login, .bash_logout, .bash_profile, .bashrc, .cshrc, .kshrc, .login, .logout, .profile, .tcshrc, .zlogin, .zlogout, .zprofile, .zshenv, .zshrc, bash_login, bash_logout, bash_profile, bashrc, profile, zlogin, zlogout, zprofile, zshenv, zshrc
+  slim: *.skim, *.slim, *.slime
+  smarty: *.tpl
+  sml: *.sig, *.sml
+  solidity: *.sol
+  soy: *.soy
+  spark: *.spark
+  spec: *.spec
+  sql: *.psql, *.sql
+  stylus: *.styl
+  sv: *.h, *.sv, *.svh, *.v, *.vg
+  svelte: *.svelte
+  svg: *.svg
+  swift: *.swift
+  swig: *.def, *.i
+  systemd: *.automount, *.conf, *.device, *.link, *.mount, *.path, *.scope, *.service, *.slice, *.socket, *.swap, *.target, *.timer
+  taskpaper: *.taskpaper
+  tcl: *.tcl
+  tex: *.bib, *.cls, *.dtx, *.ins, *.ltx, *.sty, *.tex
+  texinfo: *.texi
+  textile: *.textile
+  tf: *.auto.tfvars, *.auto.tfvars.json, *.terraform.lock.hcl, *.terraformrc, *.tf, *.tf.json, *.tfrc, terraform.rc, terraform.tfvars, terraform.tfvars.json
+  thrift: *.thrift
+  toml: *.toml, Cargo.lock
+  ts: *.cts, *.mts, *.ts, *.tsx
+  twig: *.twig
+  txt: *.txt
+  typescript: *.cts, *.mts, *.ts, *.tsx
+  typoscript: *.ts, *.typoscript
+  usd: *.usd, *.usda, *.usdc
+  v: *.v, *.vsh
+  vala: *.vala
+  vb: *.vb
+  vcl: *.vcl
+  verilog: *.sv, *.svh, *.v, *.vh
+  vhdl: *.vhd, *.vhdl
+  vim: *.vim, .gvimrc, .vimrc, _gvimrc, _vimrc, gvimrc, vimrc
+  vimscript: *.vim, .gvimrc, .vimrc, _gvimrc, _vimrc, gvimrc, vimrc
+  vue: *.vue
+  webidl: *.idl, *.webidl, *.widl
+  wgsl: *.wgsl
+  wiki: *.mediawiki, *.wiki
+  xml: *.dtd, *.rng, *.sch, *.xhtml, *.xjb, *.xml, *.xml.dist, *.xsd, *.xsl, *.xslt
+  xz: *.txz, *.xz
+  yacc: *.y
+  yaml: *.yaml, *.yml
+  yang: *.yang
+  z: *.Z
+  zig: *.zig
+  zsh: *.zsh, .zlogin, .zlogout, .zprofile, .zshenv, .zshrc, zlogin, zlogout, zprofile, zshenv, zshrc
+  zstd: *.zst, *.zstd
+  vu: *.vu
+  """
 
-const TYPE_NAMES = "c cpp css go html js json markdown md py rust sh toml ts vu yaml"
+fn type_globs(t: Str) -> [Str]:
+  for line in TYPES.split("\n"):
+    let colon = line.find(": ")
+    if colon > 0 and line[0..colon] == t:
+      var out: [Str] = []
+      for g in line[colon + 2..line.len].split(", "): out.push(g + "")
+      return out
+  return []
 
 fn is_meta(b: Byte) -> Bool:
   return "\\.+*?()|[]{{}}^$".find(str([b])) >= 0
@@ -417,7 +615,7 @@ fn parse_args(a: [Str]) -> Opts:
           if type_globs(val).len == 0: usage_error("unrecognized file type: {val}")
           o.types.push(val)
         "--type-list":
-          for t in TYPE_NAMES.split(" "): print(t + ": " + ", ".join(type_globs(t)))
+          for line in TYPES.split("\n"): print(line)
           exit(0)
         "--after-context": o.after = int(val) else -1
         "--before-context": o.before = int(val) else -1
@@ -615,12 +813,16 @@ fn list_dir(fs: Fs, ffi: Ffi, w: Walk, own job: DirJob, jobs: Chan[Str]) -> DirD
     let ov = override(w, path[job.root_len..path.len], name, is_dir)
     if ov < 0: continue
     if ov == 0:
-      if not w.hidden and name[0] == '.': continue
-      if ignore.ignored(stack, path, name, is_dir): continue
+      # as rg's: an ignore rule's ! or a -t type re-includes a hidden file
+      let v = ignore.verdict(stack, path, name, is_dir)
+      if v > 0: continue
+      var white = v < 0
+      if not is_dir and w.types.len > 0:
+        if not type_ok(w, name): continue
+        white = true
+      if not white and not w.hidden and name[0] == '.': continue
     if is_dir: subdirs.push(path)
-    else:
-      if not type_ok(w, name): continue
-      jobs.send(path)
+    else: jobs.send(path)
   for d in subdirs: done.subs.push(DirJob(d + "", d + "/", job.root_len, copy(stack)))
   return done
 
@@ -757,6 +959,7 @@ fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own resul
     let path = p[1..p.len] if explicit else p + ""
     match fs.read(path):
       ok(text):
+        stats[0] += 1
         let out = search_file(ffi, cfg.value, path, text, explicit, &stats)
         if out.len > 0: results.send("M" + out)
       err(e): results.send("E" + path + ": " + e)
@@ -914,5 +1117,8 @@ fn main(fs: Fs, ffi: Ffi) throws:
     let el0 = "{{\"human\":\"{esecs:.6}s\",\"nanos\":{ens % 1000000000},\"secs\":{ens / 1000000000}}}"
     let el = "{{\"human\":\"{secs:.6}s\",\"nanos\":{ns % 1000000000},\"secs\":{ns / 1000000000}}}"
     write("{{\"data\":{{\"elapsed_total\":{el},\"stats\":{{\"bytes_printed\":{totals[5]},\"bytes_searched\":{totals[2]},\"elapsed\":{el0},\"matched_lines\":{totals[3]},\"matches\":{totals[4]},\"searches\":{totals[0]},\"searches_with_match\":{totals[1]}}}}},\"type\":\"summary\"}}\n")
+  if no_paths and totals[0] == 0 and not o.list_files:
+    eprint("vugrep: No files were searched, which means vugrep probably applied a filter you didn't expect.")
+    exit(2)
   if errors: exit(2)
   exit(0 if matched else 1)

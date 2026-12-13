@@ -50,6 +50,7 @@ for d in compiler ts golint knip std jq tests/targeted .; do
   check -n -m 2 -A 1 'return' "$d"
   check -c -m 3 -i 'error' "$d"
   check -l -a 'ELF' "$d"
+  check -l -t json -t yaml 'name' "$d"
   check -n -i 'deadlock|panic|FN_CALL' "$d"
   check -c -w 'len|nil' "$d"
   check -c -o '[a-z]+_[a-z]+' "$d"
