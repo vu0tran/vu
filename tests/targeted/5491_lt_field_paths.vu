@@ -1,0 +1,60 @@
+# attack: lists reached through fields (l.t.nd[x], p.src[i]) under `for x in a..l.t.nd.len` and `while i < p.src.len`, and `let n = xs.len` before `while i < n` / `for i in 0..n`: element writes, sibling lists resized, a Str read through fields; every index stays in range, so the output is the same with or without checks
+# expect: output 240 60 1 310 18 132 16 10
+type T:
+  nd: [Int]
+  other: [Int]
+  name: Str
+
+type L:
+  t: T
+  count: Int
+
+type P:
+  src: Str
+  pos: Int
+
+fn sum_nodes(var l: L) -> Int:
+  var s = 0
+  for x in 1..l.t.nd.len:
+    l.t.nd[x] = l.t.nd[x] * 2
+    l.t.other.push(x)
+    l.count += 1
+    s += l.t.nd[x]
+  return s
+
+fn digits(var p: P) -> Int:
+  var i = 0
+  var c = 0
+  while i < p.src.len and p.src[i] >= '0':
+    if p.src[i] <= '9': c += 1
+    i += 1
+  p.pos = i
+  return c
+
+fn alias_sum(xs: [Int]) -> Int:
+  let n = xs.len
+  var s = 0
+  var i = 0
+  while i < n:
+    s += xs[i]
+    i += 1
+  for j in 0..n:
+    if j % 2 == 0: s += xs[j]
+  return s
+
+fn nested(var l: L) -> Int:
+  let n = l.t.nd.len
+  var s = 0
+  for r in 0..3:
+    for k in 0..n:
+      s += l.t.nd[k] % 7
+    l.count += 1
+  return s
+
+fn main():
+  var l = L(T([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [], "t"), 0)
+  let a = sum_nodes(&l)
+  var p = P("12345a678", 0)
+  let d = digits(&p)
+  let b = alias_sum([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+  print("{a} {l.count * 4} {l.t.other[0]} {b} {d + 10} {nested(&l)} {l.count - 2} {p.pos + 1}")

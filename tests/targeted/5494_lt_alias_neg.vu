@@ -1,0 +1,24 @@
+# attack: `while i < p.src.len` and `while i < n` (n = xs.len) with a counter that starts below 0 (from an argument): the loop's test proves only the upper end, so the index stays checked and a negative one fails
+# expect: panic index -1 out of bounds for a list of length 3
+type P:
+  src: [Int]
+
+fn walk(p: P, start: Int) -> Int:
+  var i = start
+  var s = 0
+  while i < p.src.len:
+    s += p.src[i]
+    i += 1
+  return s
+
+fn main():
+  let p = P([1, 2, 3])
+  print("{walk(p, 0)}")
+  let xs = [4, 5, 6]
+  let n = xs.len
+  var i = arg(1, 0) - 1
+  var t = 0
+  while i < n:
+    t += xs[i]
+    i += 1
+  print("{t}")

@@ -8729,7 +8729,8 @@ fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
   lt_binds(body, &binds, &lets, &lam, false)
   if loops:
     let nn = lt_nonneg(g, body, binds, lets)
-    lt_find(g, body, binds, lam, nn, &out)
+    let al: {Str: Str} = {}
+    lt_find(g, body, binds, lam, nn, al, &out)
   if slices:
     # (Round 22O: the guards before a slice, and a slice's start that trails a range loop's counter)
     var f: {Str: Str} = {}
@@ -8842,21 +8843,22 @@ fn lt_guards(c: Node, binds: {Str: Int}, lets: {Str: Bool}, var gs: {Str: Bool})
     let n = c.kids[0].name
     if n in lets and binds.get(n, 0) == 1: gs[n] = true
 
-# Finds the loops (not inside closures) and marks what each one's test proves.
-fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, var out: {Int: Int}):
+# Finds the loops (not inside closures) and marks what each one's test proves. al: names bound by
+# `let n = X.len` earlier in an enclosing block, with X not resized since (lt_alias), n -> X.
+fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, al: {Str: Str}, var out: {Int: Int}):
   let k = e.k
   if k == "lambda" or k == "fnstmt": return
   if k == "while" and e.kids.len == 2:
     let iv = lt_test_var(e.kids[0])
-    let xv = lt_test_len(e.kids[0])
+    let xv = lt_test_len(e.kids[0], al)
     if iv != "" and xv != "" and lt_ok_loop(e, iv, xv, binds, lam):
       let pos = iv in nn
       lt_cond(e.kids[0], iv, xv, pos, &out)
       lt_block(e.kids[1], iv, xv, pos, 1, &out)
   if k == "range" and e.kids.len == 3 and not e.flag and not e.flag2 and not e.is_par:
-    let b = e.kids[1]
-    if b.k == "field" and b.name == "len" and b.kids.len == 1 and b.kids[0].k == "name":
-      let xv = b.kids[0].name + ""
+    let xv = lt_len_of(e.kids[1], al)
+    if xv != "":
+      let xr = gd_root(xv)
       # (a range's counter is its own variable: the body must not bind the name again, and it is >= 0
       # when its start is; the same loop may appear twice, as the parallel forms copy loops)
       var inner: {Str: Int} = {}
@@ -8864,10 +8866,44 @@ fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, 
       var ic: {Str: Bool} = {}
       lt_binds(e.kids[2], &inner, &il, &ic, false)
       let iv = e.name + ""
-      if iv != xv and iv.find("__") < 0 and xv.find("__") < 0 and binds.get(xv, 0) == 1 and not (xv in lam) and not (iv in lam) and inner.get(iv, 0) == 0 and not lt_resizes(e, xv):
+      if iv != xr and iv.find("__") < 0 and xv.find("__") < 0 and binds.get(xr, 0) == 1 and not (xr in lam) and not (iv in lam) and inner.get(iv, 0) == 0 and not lt_resizes(e, xv):
         let pos = nn_expr(g, e.kids[0], nn)
         lt_block(e.kids[2], iv, xv, pos, 1, &out)
-  for c in e.kids: lt_find(g, c, binds, lam, nn, &out)
+  if k == "block":
+    # (Round 27: `let n = X.len` then `while i < n` / `for i in a..n` in the same block or one inside
+    # it, with no statement between them that may resize X)
+    var al2: {Str: Str} = {}
+    for a, x in al: al2[a] = x + ""
+    for c in e.kids:
+      lt_find(g, c, binds, lam, nn, al2, &out)
+      var gone: [Str] = []
+      for a, x in al2:
+        if lt_resizes(c, x): gone.push(a + "")
+      for a in gone: al2.remove(a)
+      if c.k == "let" and not c.flag and c.kids.len == 1 and binds.get(c.name, 0) == 1 and not (c.name in lam) and c.name.find("__") < 0:
+        let x = lt_len_path(c.kids[0])
+        if x != "" and binds.get(gd_root(x), 0) == 1 and not (gd_root(x) in lam): al2[c.name] = x
+    return
+  var al3: {Str: Str} = {}
+  if k == "while" or k == "range" or k == "each":
+    # (a loop's body runs again after the rest of it: X must not be resized anywhere in the loop)
+    for a, x in al:
+      if not lt_resizes(e, x): al3[a] = x + ""
+  else:
+    for a, x in al: al3[a] = x + ""
+  for c in e.kids: lt_find(g, c, binds, lam, nn, al3, &out)
+
+# X when e is X.len, X a name or a chain of fields of one ("" else)
+fn lt_len_path(e: Node) -> Str:
+  if e.k == "field" and e.name == "len" and e.kids.len == 1: return gd_path(e.kids[0])
+  return ""
+
+# X when e is X.len or a name bound to X.len (al)
+fn lt_len_of(e: Node, al: {Str: Str}) -> Str:
+  let x = lt_len_path(e)
+  if x != "": return x
+  if e.k == "name" and e.name in al: return al[e.name] + ""
+  return ""
 
 # (of the condition's first part: i < X.len)
 fn lt_test_var(t: Node) -> Str:
@@ -8875,23 +8911,23 @@ fn lt_test_var(t: Node) -> Str:
   if t.k == "bin" and t.op == "<" and t.kids.len == 2 and t.kids[0].k == "name": return t.kids[0].name + ""
   return ""
 
-fn lt_test_len(t: Node) -> Str:
-  if t.k == "bin" and t.op == "and" and t.kids.len == 2: return lt_test_len(t.kids[0])
-  if t.k == "bin" and t.op == "<" and t.kids.len == 2:
-    let b = t.kids[1]
-    if b.k == "field" and b.name == "len" and b.kids.len == 1 and b.kids[0].k == "name": return b.kids[0].name + ""
+fn lt_test_len(t: Node, al: {Str: Str}) -> Str:
+  if t.k == "bin" and t.op == "and" and t.kids.len == 2: return lt_test_len(t.kids[0], al)
+  if t.k == "bin" and t.op == "<" and t.kids.len == 2: return lt_len_of(t.kids[1], al)
   return ""
 
 # i and X each bound once in the function, neither named in a closure, distinct, and X not resized in
 # the loop (an assignment to an element of X is allowed; any other assignment, &X, a method called on X
 # or on anything in it is not)
 fn lt_ok_loop(loop: Node, iv: Str, xv: Str, binds: {Str: Int}, lam: {Str: Bool}) -> Bool:
-  if iv == xv or iv.find("__") >= 0 or xv.find("__") >= 0: return false
-  if binds.get(iv, 0) != 1 or binds.get(xv, 0) != 1: return false
-  if iv in lam or xv in lam: return false
+  let xr = gd_root(xv)
+  if iv == xr or iv.find("__") >= 0 or xv.find("__") >= 0: return false
+  if binds.get(iv, 0) != 1 or binds.get(xr, 0) != 1: return false
+  if iv in lam or xr in lam: return false
   return not lt_resizes(loop, xv)
 
 fn lt_resizes(e: Node, xv: Str) -> Bool:
+  if xv.find(".") >= 0: return lt_resizes_p(e, xv)
   let k = e.k
   if k == "assign" and e.kids.len == 2:
     let t = e.kids[0]
@@ -8904,6 +8940,43 @@ fn lt_resizes(e: Node, xv: Str) -> Bool:
   for c in e.kids:
     if lt_resizes(c, xv): return true
   return false
+
+# (Round 27) lt_resizes for X a chain of fields (p.src, l.t.nd): whether e may change X's length. A
+# change through a path P (an assignment's target, a & argument, a method's receiver, up to the first
+# index in it) may when P and X are the same or one holds the other; only an element changes when P is
+# X followed by an index (l.t.nd[x].k = 1); a path apart from X (l.count += 1) leaves it alone. A
+# target this can't follow that starts at X's root counts as a change.
+fn lt_resizes_p(e: Node, xv: Str) -> Bool:
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  if k == "assign" and e.kids.len == 2 and lt_touches(e.kids[0], xv): return true
+  if k == "ref" and e.kids.len == 1 and lt_touches(e.kids[0], xv): return true
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and lt_touches(e.kids[0].kids[0], xv): return true
+  for c in e.kids:
+    if lt_resizes_p(c, xv): return true
+  return false
+
+fn lt_touches(t: Node, xv: Str) -> Bool:
+  let pp = lt_ppath(t)
+  if pp == "": return root_name_node(t) == gd_root(xv)
+  var p = pp + ""
+  var indexed = false
+  if p.endswith("#"):
+    p = p[0..p.len - 1]
+    indexed = true
+  if indexed and p == xv: return false
+  return p == xv or xv.startswith(p + ".") or p.startswith(xv + ".")
+
+# The chain of fields before the first index of t, with "#" after it when an index follows ("" when t
+# doesn't start with a name)
+fn lt_ppath(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if (e.k == "field" or e.k == "index" or e.k == "slice") and e.kids.len >= 1:
+    let b = lt_ppath(e.kids[0])
+    if b == "" or b.endswith("#"): return b
+    if e.k == "field": return b + "." + e.name
+    return b + "#"
+  return ""
 
 # Whether e assigns i anywhere (or holds something this doesn't follow)
 fn lt_assigns(e: Node, iv: Str) -> Bool:
@@ -8925,7 +8998,9 @@ fn lt_cond(c: Node, iv: Str, xv: Str, pos: Bool, var out: {Int: Int}):
 fn lt_mark(e: Node, iv: Str, xv: Str, pos: Bool, var out: {Int: Int}):
   let k = e.k
   if k == "lambda" or k == "fnstmt": return
-  if k == "index" and e.kids.len == 2 and pos and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[1].k == "name" and e.kids[1].name == iv: out[e.id] = 1
+  if k == "index" and e.kids.len == 2 and pos and e.kids[1].k == "name" and e.kids[1].name == iv and gd_path(e.kids[0]) == xv:
+    # (16: X is a chain of fields, in range only when each is a struct's field: lt_path_ok)
+    out[e.id] = 1 if xv.find(".") < 0 else 16
   if k == "slice" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[2].k == "name" and e.kids[2].name == iv: out[e.id] = out.get(e.id, 0) | 4
   for c in e.kids: lt_mark(c, iv, xv, pos, &out)
 
@@ -9289,10 +9364,28 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
     if pi == "*": return "(&(" + b + ").data[" + i + "])"
     return "(&(" + b + ").data[" + pi + "])"
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
-  if g.lt_ids.get(e.id, 0) == 1: return "(&(" + b + ").data[" + i + "])"   # (in range: lt_facts)
+  if lt_in_range(g, e): return "(&(" + b + ").data[" + i + "])"   # (in range: lt_facts)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
   if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
+
+# Whether lt_facts showed index e in range: 1, or 16 for a list reached through fields (l.t.nd[x]) when
+# each step is a field of a struct (not a shared value's, a map's or anything else's)
+fn lt_in_range(g: G, e: Node) -> Bool:
+  let lt = g.lt_ids.get(e.id, 0)
+  if lt == 1: return true
+  return lt == 16 and e.kids.len == 2 and lt_path_ty(g, e.kids[0], 0) != ""
+
+fn lt_path_ty(g: G, e: Node, depth: Int) -> Str:
+  if depth > 12: return ""
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    return g.vars[v].ty + ""
+  if e.k != "field" or e.kids.len != 1: return ""
+  let t = lt_path_ty(g, e.kids[0], depth + 1)
+  if t == "" or tkind(g, t) != "struct" or not (t in g.structs): return ""
+  return struct_field(g, t, e.name)
 
 fn node_desc(e: Node) -> Str:
   if e.k == "name": return e.name + ""
@@ -9662,7 +9755,7 @@ fn g_index(var g: G, e: Node) -> CT:
       if at == "*": at = i.code + ""
       sc = "((" + b.code + ").data[" + at + "])"
     elif g.spec: sc = "vu_vf_str_at(&" + b.code + ", " + i.code + ", " + g.spec_flag + ")"
-    elif g.lt_ids.get(e.id, 0) == 1: sc = "((" + b.code + ").data[" + i.code + "])"   # (in range: lt_facts)
+    elif lt_in_range(g, e): sc = "((" + b.code + ").data[" + i.code + "])"   # (in range: lt_facts)
     else: rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
     return bw_end(&g, e.kids[0], b, sc, "Byte")
   if is_set(t): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")

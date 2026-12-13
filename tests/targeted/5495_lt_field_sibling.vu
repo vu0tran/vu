@@ -1,0 +1,22 @@
+# attack: a field path's list read under its own length while the loop changes other paths: the struct's other list grows, an element's own list grows (l.t.rows[x].push), the counter of the struct changes; and a path through a shared struct value whose list is replaced in the loop (l.t = ...), which must stay checked and fail
+# expect: panic index 2 out of bounds for a list of length 2
+type T:
+  nd: [Int]
+  rows: [[Int]]
+
+type L:
+  t: T
+  log: [Int]
+
+fn main():
+  var l = L(T([5, 6, 7], [[1], [2], [3]]), [])
+  var s = 0
+  for x in 0..l.t.rows.len:
+    l.t.rows[x].push(x)
+    l.log.push(l.t.rows[x].len)
+    s += l.t.nd[x] + l.t.rows[x][1]
+  print("{s} {l.log.len}")
+  for x in 0..l.t.nd.len:
+    if x == 1: l.t = T([9, 9], [])
+    s += l.t.nd[x]
+  print("{s}")

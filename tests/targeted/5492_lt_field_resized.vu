@@ -1,0 +1,18 @@
+# attack: a list reached through fields, read by a range loop up to its length, but shrunk in the loop through `&l.t` (a path that holds it): the index must stay checked and fail on the same line with the same message
+# expect: panic index 3 out of bounds for a list of length 3
+type T:
+  nd: [Int]
+
+type L:
+  t: T
+
+fn shrink(var t: T):
+  let _ = t.nd.pop()
+
+fn main():
+  var l = L(T([1, 2, 3, 4]))
+  var s = 0
+  for i in 0..l.t.nd.len:
+    if i == 2: shrink(&l.t)
+    s += l.t.nd[i]
+  print("{s}")

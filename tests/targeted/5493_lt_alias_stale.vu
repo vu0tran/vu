@@ -1,0 +1,27 @@
+# attack: `let n = xs.len`, then the list shrinks before `while i < n` (directly, and in an earlier pass of a loop around it): n is stale, so every index must stay checked and fail with the list's message
+# expect: panic index 4 out of bounds for a list of length 4
+fn first(xs: [Int]) -> Int:
+  var ys: [Int] = []
+  for x in xs: ys.push(x)
+  let n = ys.len
+  var s = 0
+  for r in 0..2:
+    var i = 0
+    while i < n:
+      s += ys[i]
+      i += 1
+    if r == 0: s += 0
+  return s
+
+fn main():
+  var xs = [1, 2, 3, 4, 5]
+  print("{first(xs)}")
+  let n = xs.len
+  var t = 0
+  for r in 0..2:
+    var i = 0
+    while i < n:
+      t += xs[i]
+      i += 1
+    let _ = xs.pop()
+  print("{t}")
