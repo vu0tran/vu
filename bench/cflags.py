@@ -24,8 +24,14 @@ quick = os.environ.get("PROGS", "")
 if quick:
     benches = [b for b in benches if b[0] in quick.split(",")]
     os.environ["NOPGO"] = "1"
+# (MORE="soa2=bench/design/soa2.vu=1000000;...": more programs, NAME=PATH=ARG, PATH from the repository's
+# root; no Rust twin)
+srcpath = {}
+for m in [m for m in os.environ.get("MORE", "").split(";") if m.strip()]:
+    n, pth, a = m.split("=")
+    benches.append((n, a)); srcpath[n] = pth
 for b, _ in benches:
-    sh(f"{vuc} build {root}/examples/{b}.vu -o {work}/{b}.vu --emit-c {work}/{b}.c")
+    sh(f"{vuc} build {root}/{srcpath.get(b, 'examples/' + b + '.vu')} -o {work}/{b}.vu --emit-c {work}/{b}.c")
 sh(f"cp {root}/compiler/vuc_seed.c {work}/vuc.c")
 base = "-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -march=native"
 gccb = base + " --param=max-completely-peeled-insns=100"
@@ -103,13 +109,17 @@ if not os.environ.get("NOPGO"):
 # as packaging/tools/build.sh trains them
 tools = []
 if os.environ.get("TOOLS") == "1":
+    # (TOOLMARCH=x86-64-v2: also each built for that CPU, as packaging/tools/build.sh builds them: "-m" after the name)
+    tm = os.environ.get("TOOLMARCH", "")
     for cc in ("gcc", "clang"):
-        for pg in ("", "-pgo"):
+        for pg in ("", "-pgo") + (("-m", "-pgo-m") if tm else ()):
             t = time.time()
-            vl = f"--pgo vtests" if pg else ""
-            vj = f"--pgo '-L tests/modules --run-tests tests/jq.test'" if pg else ""
-            sh(f"cd {root}/ts && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o {work}/vlint.{cc}{pg} {vl}")
-            sh(f"cd {root}/jq && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vjq.vu -o {work}/vjq.{cc}{pg} {vj}")
+            menv = f"VU_MARCH={tm} " if pg.endswith("-m") else ""
+            pgf = pg.replace("-m", "") if pg != "-m" else ""
+            vl = f"--pgo vtests" if pgf else ""
+            vj = f"--pgo '-L tests/modules --run-tests tests/jq.test'" if pgf else ""
+            sh(f"cd {root}/ts && {menv}CC={cc} VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o {work}/vlint.{cc}{pg} {vl}")
+            sh(f"cd {root}/jq && {menv}CC={cc} VU_SPLIT=off ../compiler/vuc build --release vjq.vu -o {work}/vjq.{cc}{pg} {vj}")
             print(f"compiled tools {cc}{pg}: {time.time() - t:.1f} s, vlint {os.path.getsize(work + '/vlint.' + cc + pg)}", flush=True)
             tools.append((cc + pg, cc, ""))
 # (perf counts only where it prints a number: on some hosts it's there and counts nothing)
@@ -165,6 +175,7 @@ if shutil.which("rustc") and not os.environ.get("NORUST"):
     srcs = {"binarytrees": fd + "/bt.rs", "nbody": fd + "/nbody.rs", "spectralnorm": root + "/bench/snt.rs",
             "nsieve": root + "/bench/ns.rs", "fannkuch": root + "/bench/fk.rs", "mandelbrot": root + "/bench/mbt.rs"}
     for b, a in benches:
+        if b in srcpath: continue
         ext = f" --edition 2021 --extern md5={work}/libmd5.rlib" if b == "mandelbrot" else ""
         sh(f"rustc {rf}{ext} {srcs[b]} -o {work}/{b}.rs")
         if os.environ.get("ASM"):

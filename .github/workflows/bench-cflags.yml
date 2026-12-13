@@ -11,6 +11,8 @@ on:
       progs: { description: "comma-separated benchmarks only, without the compiler (empty: all)", default: "" }
       extra: { description: "flags for two more variants, gcc-x and clang-x", default: "" }
       asm: { description: "comma-separated C function names to disassemble in each build", default: "" }
+      toolmarch: { description: "with tools=1: also the tools built for this CPU (VU_MARCH)", default: "" }
+      more: { description: "more programs, NAME=PATH=ARG separated by ;", default: "" }
 permissions:
   contents: read
 jobs:
@@ -37,4 +39,6 @@ jobs:
           PROGS: ${{ inputs.progs }}
           EXTRA: ${{ inputs.extra }}
           ASM: ${{ inputs.asm }}
+          MORE: ${{ inputs.more }}
+          TOOLMARCH: ${{ inputs.toolmarch }}
         run: python3 bench/cflags.py "${{ inputs.rounds || '5' }}" | tee -a "$GITHUB_STEP_SUMMARY"
