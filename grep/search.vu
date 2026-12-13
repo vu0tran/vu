@@ -33,6 +33,7 @@ type Cfg:
   mode: Int
   lit: Str         # LIT: the literal; LINES: a literal every match contains ("" if none)
   lit_ci: Bool     # LINES: lit is lower-case, found ignoring ASCII case
+  lits: [Str]      # LINES: several literals, one of which every match holds (lit is then "")
   rx: re.Regex
   pre: re.Regex    # LINES: finds candidates over the whole buffer, when has_pre
   has_pre: Bool
@@ -195,7 +196,18 @@ fn line_has(c: Cfg, line: Str) -> Bool:
   return false
 
 # the next matching line at or after pos (a line start): its start and end, or -1, -1
-fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
+# The first of several literals at or after pos; nx holds each one's next position found (-2: not
+# searched yet, -1: none left), so that each is searched for again only once it's been passed.
+fn find_any(ffi: Ffi, c: Cfg, buf: Str, pos: Int, var nx: [Int]) -> Int:
+  while nx.len < c.lits.len: nx.push(-2)
+  var best = -1
+  for k in 0..c.lits.len:
+    if nx[k] != -1 and nx[k] < pos:
+      nx[k] = vg_find_ci(ffi, buf, c.lits[k], pos) if c.lit_ci else vg_find(ffi, buf, c.lits[k], pos)
+    if nx[k] >= 0 and (best < 0 or nx[k] < best): best = nx[k]
+  return best
+
+fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int, var nx: [Int]) -> (Int, Int):
   var pos = pos0
   while pos < buf.len:
     var cand = -1
@@ -213,7 +225,10 @@ fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
       if m = re.search_from(c.pre, buf, pos, -1, false, false): cand = m.start
       else: return (-1, -1)
     else:
-      if c.lit.len > 0:
+      if c.lits.len > 0:
+        cand = find_any(ffi, c, buf, pos, &nx)
+        if cand < 0: return (-1, -1)
+      elif c.lit.len > 0:
         cand = vg_find_ci(ffi, buf, c.lit, pos) if c.lit_ci else vg_find(ffi, buf, c.lit, pos)
         if cand < 0: return (-1, -1)
       else: cand = pos
@@ -226,12 +241,12 @@ fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
 
 # the next selected line at or after pos: the next matching one, or with -v the next one that
 # doesn't match (nm holds the next matching line found, -2 before the first search, -1 when none)
-fn select_line(ffi: Ffi, c: Cfg, buf: Str, pos: Int, var nm: [Int]) -> (Int, Int):
-  if not c.invert: return next_line(ffi, c, buf, pos)
+fn select_line(ffi: Ffi, c: Cfg, buf: Str, pos: Int, var nm: [Int], var nx: [Int]) -> (Int, Int):
+  if not c.invert: return next_line(ffi, c, buf, pos, &nx)
   var p = pos
   while p < buf.len:
     if nm[0] != -1 and nm[0] < p:
-      let (a, b) = next_line(ffi, c, buf, p)
+      let (a, b) = next_line(ffi, c, buf, p, &nx)
       nm[0] = a
       nm[1] = b
     if nm[0] == p:
@@ -258,10 +273,12 @@ fn search_text1(ffi: Ffi, c: Cfg, path: Str, buf: Str, var stats: [Int], t0: Int
   var pos = 0
   let ctx = c.before > 0 or c.after > 0
   var nm = [-2, -2]
+  var nx: [Int] = []
   while pos < buf.len:
-    let (ls, le) = select_line(ffi, c, buf, pos, &nm)
+    let (ls, le) = select_line(ffi, c, buf, pos, &nm, &nx)
     if ls < 0: break
-    st.matches += 1
+    # (-c -o counts matches, not lines)
+    st.matches += match_spans(ffi, c, buf[ls..le]).len / 2 if c.count and c.only else 1
     if c.files: return paint(c, "35", path) + "\n"
     if not c.count:
       if ctx:

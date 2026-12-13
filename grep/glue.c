@@ -95,17 +95,23 @@ int64_t vg_lend(const vu_str *s, int64_t i) {
     return q ? (int64_t)(q - d) : s->len;
 }
 
-/* newlines in s[a..b] */
+/* newlines in s[a..b]: 16 bytes a step, compared at once and counted with popcount */
+typedef uint8_t vg_c16 __attribute__((vector_size(16)));
 int64_t vg_count_nl(const vu_str *s, int64_t a, int64_t b) {
     if (b > s->len) b = s->len;
-    const char *d = (const char *)s->data;
+    const uint8_t *d = s->data;
     int64_t n = 0;
-    while (a < b) {
-        const char *q = memchr(d + a, '\n', (size_t)(b - a));
-        if (!q) break;
-        n++;
-        a = (int64_t)(q - d) + 1;
+    const vg_c16 nl = (vg_c16){0} + '\n';
+    while (a + 16 <= b) {
+        vg_c16 v;
+        memcpy(&v, d + a, 16);
+        vg_c16 m = (v == nl) & 1;
+        uint64_t w[2];
+        memcpy(w, &m, 16);
+        n += __builtin_popcountll(w[0]) + __builtin_popcountll(w[1]);
+        a += 16;
     }
+    for (; a < b; a++) n += d[a] == '\n';
     return n;
 }
 

@@ -196,6 +196,35 @@ fn compile_or_exit(src: Str) -> re.Regex:
       eprint("vugrep: regex parse error: {e}")
       exit(2)
 
+# The branches of a top-level alternation when each is a plain literal (or one wrapped in (?:...),
+# as several -e patterns are joined); [] otherwise.
+fn alt_literals(p: Str) -> [Str]:
+  var out: [Str] = []
+  var depth = 0
+  var a = 0
+  var i = 0
+  var in_cls = false
+  while i <= p.len:
+    if i == p.len or (p[i] == '|' and depth == 0 and not in_cls):
+      var br = p[a..i]
+      if br.startswith("(?:") and br.endswith(")"): br = br[3..br.len - 1]
+      if b = plain_literal(br): out.push(b + "")
+      else: return []
+      a = i + 1
+      i += 1
+      continue
+    let c = p[i]
+    if c == '\\':
+      i += 2
+      continue
+    if in_cls:
+      if c == ']': in_cls = false
+    elif c == '[': in_cls = true
+    elif c == '(': depth += 1
+    elif c == ')': depth -= 1
+    i += 1
+  return out
+
 fn is_ascii(s: Str) -> Bool:
   for i in 0..s.len:
     if s[i] >= 0x80: return false
@@ -699,7 +728,8 @@ fn search_file(ffi: Ffi, c: Cfg, path: Str, text: Str, explicit: Bool, var stats
   if c.count or c.files: return search.search_text(ffi, c, path, search.vg_nul_to_nl(ffi, text), &stats)
   let cut = search.vg_lstart(ffi, text, k)
   var out = search.search_text(ffi, c, path, text[0..cut], &stats)
-  let (ls, le) = search.next_line(ffi, c, text, cut)
+  var nx: [Int] = []
+  let (ls, le) = search.next_line(ffi, c, text, cut, &nx)
   if ls < 0: return out
   let who = (path + ": ") if c.with_name else ""
   return out + who + "binary file matches (found \"\\0\" byte around offset {k})\n"
@@ -781,7 +811,21 @@ fn main(fs: Fs, ffi: Ffi) throws:
   # candidate lines, which the regex then checks one by one
   var lit_ci = false
   var use_pre = pre_src != ""
+  var lits: [Str] = []
   if mode == BUF or mode == LINES:
+    # an alternation of literals (foo|bar, or several -e): each found by memchr, the earliest first
+    var alts: [Str] = []
+    if not o.fixed: alts = alt_literals(pattern)
+    var ok = alts.len > 1
+    for x in alts:
+      if x.len < 2 or (ignore_case and not is_ascii(x)): ok = false
+    if ok:
+      mode = LINES
+      lit = ""
+      lit_ci = ignore_case
+      use_pre = false
+      for x in alts: lits.push(x.lower() if ignore_case else x + "")
+  if lits.len == 0 and (mode == BUF or mode == LINES):
     let req = pattern + "" if o.fixed else required_literal(pattern)
     if req.len >= 2 and (not ignore_case or is_ascii(req)):
       mode = LINES
@@ -800,9 +844,9 @@ fn main(fs: Fs, ffi: Ffi) throws:
     with_name = paths.len > 1 or no_paths or search.vg_kind(ffi, paths[0]) == 2
   let numbers = o.numbers == 1 or (o.numbers < 0 and tty)
   let heading = o.heading == 1 or (o.heading < 0 and tty)
-  if mode == LINES and not use_pre and lit == "":
+  if mode == LINES and not use_pre and lit == "" and lits.len == 0:
     lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
-  var cfg = Cfg(mode, lit, lit_ci, rx, pre, use_pre, o.invert, o.only and not o.invert, o.word, o.count, o.files or o.quiet, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  var cfg = Cfg(mode, lit, lit_ci, lits, rx, pre, use_pre, o.invert, o.only and not o.invert, o.word, o.count, o.files or o.quiet, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
   if from_stdin:
     # no path and input from a pipe or a file: search that, as rg does
     var st = [0, 0, 0, 0, 0, 0, 0]

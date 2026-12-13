@@ -47,6 +47,10 @@ for d in compiler ts golint knip std jq tests/targeted .; do
   check -n -o 'fn_[a-z]+' "$d"
   check -o -i -w 'nil|self' "$d"
   check -q fn_call "$d"
+  check -n -i 'deadlock|panic|FN_CALL' "$d"
+  check -c -w 'len|nil' "$d"
+  check -c -o '[a-z]+_[a-z]+' "$d"
+  check -n -e 'struct' -e 'enum' -e 'a.b' "$d"
   check -q xyzzy_none "$d"
 done
 echo "passed $pass, failed $fail"
