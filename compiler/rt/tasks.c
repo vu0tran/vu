@@ -905,8 +905,9 @@ static void vu_task_yield(void) {
 /* -- calls that can block the thread (a file read, a program run): run on a thread of their own while
    the task waits as it does for the network, so that the other tasks of its thread keep running (fs.read
    of a FIFO no one has opened yet waits for a writer; os.run waits for the program). A task alone on its
-   thread makes the call itself: nothing else of that thread can be held up then (a new task queued there
-   meanwhile hasn't started, so an idle thread takes it: vu_steal), and the hand-off costs ~10 us a call.
+   thread, with no task queued there, makes the call itself: nothing else of that thread can be held up
+   then (a task queued there meanwhile hasn't started, and an idle thread is woken to take it: vu_wake,
+   vu_steal), and the hand-off costs a few microseconds a call.
    The blocking-call threads start as needed (one per call in progress, up to VU_BLK_MAX; more wait their
    turn) and end after 10 s with nothing to do. */
 #define VU_BLK_MAX 512
@@ -952,7 +953,11 @@ static inline bool vu_blk_wanted(void) {
 #ifdef VU_MEMO
     if (vu_memo_depth) return false;
 #endif
-    return vu_my->nstarted > 1 || vu_blk_always;
+    vu_loop *L = vu_my;
+    /* (a task queued here, even one that hasn't started, could be the one that would end the call:
+       a FIFO's writer) */
+    return L->nstarted > 1 || __atomic_load_n(&L->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&L->rhead, __ATOMIC_RELAXED) ||
+           vu_blk_always;
 }
 /* Runs fn(arg) on a blocking-call thread; the current task waits meanwhile. */
 static void vu_blk_run(void (*fn)(void *), void *arg) {
