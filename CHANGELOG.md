@@ -18721,7 +18721,7 @@ forth); the others moved within the noise. Test programs, whole runs: `696_selec
 `memory/tasks_cross_thread.vu` within 3%; `2660_tasks_skew_pingpong` swings from 231 M to 736 M
 instructions run to run on both compilers (where its tasks land), so it says nothing either way.
 
-Tests: five targeted tests (5466-5470): four producers handing Str values through a chan(1) to one
+Tests: five targeted tests (5600-5604): four producers handing Str values through a chan(1) to one
 receiver, in order per producer, none lost (20,000); three producers and three receivers on a chan(2),
 exact count and sum; sends with a timeout completed by the receiver taking their value, then one that
 times out and one on a closed channel (Str values, so a double free or leak shows under the
