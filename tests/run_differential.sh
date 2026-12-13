@@ -27,14 +27,19 @@ one() {
   # through exit() really never returns), not a mistake in the generated C.
   # (the count depends only on the C and gcc: cached under their hash next to the binaries)
   key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
-  if [ -n "$key" ] && [ -f "$key" ]; then w=$(cat "$key"); touch "$key"
+  if [ -n "$key" ] && [ -f "$key" ] && { [ "$(cat "$key")" = 0 ] || [ -f "$key.txt" ]; }; then
+    w=$(cat "$key"); touch "$key"; [ -f "$key.txt" ] && cp "$key.txt" "$work/w3.txt"
   else
-    w=$(gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
-          -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -O2 -c "$work/c.c" -o /dev/null 2>&1 | grep -c 'warning:')
+    gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
+        -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -O2 -c "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1
+    w=$(grep -c 'warning:' "$work/w.txt")
+    # (a fresh audit keeps its first warnings to show: a count alone says nothing of what to fix)
+    [ "$w" -gt 0 ] && grep -a 'warning:' "$work/w.txt" | head -3 | sed -E 's/^[^:]*c\.c:/c.c:/; s/^/        /' > "$work/w3.txt"
+    [ -n "$key" ] && [ -s "$work/w3.txt" ] && cp "$work/w3.txt" "$key.txt"
     [ -n "$key" ] && echo "$w" > "$key.$$" && mv "$key.$$" "$key"
   fi
+  if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; [ -s "$work/w3.txt" ] && cat "$work/w3.txt"; fi
   rm -rf "$work"
-  if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; fi
   if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; echo "      $why"; fi
 }
 if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
