@@ -39,6 +39,8 @@ type Cfg:
   has_pre: Bool
   invert: Bool     # -v: the lines without a match are the ones selected
   only: Bool       # -o: each match printed on a line of its own
+  max_count: Int   # -m: at most this many matching lines a file (0: no limit)
+  text: Bool       # -a: binary files searched as text
   word: Bool       # -w: rx is (?:^|\W)(P)(?:\W|$), and a match's span is its group 1
   count: Bool
   files: Bool      # -l
@@ -139,6 +141,7 @@ type St:
   out: Str
   matches: Int
   nsub: Int
+  past_max: Bool      # -m was reached: trailing context lines that match show as matches (as rg's)
 
 fn line_no(ffi: Ffi, c: Cfg, buf: Str, var st: St, at: Int) -> Int:
   if not (c.numbers or c.json): return 0
@@ -187,7 +190,8 @@ fn emit_line(ffi: Ffi, c: Cfg, path: Str, buf: Str, var st: St, ls: Int, le: Int
 fn flush_after(ffi: Ffi, c: Cfg, path: Str, buf: Str, var st: St, limit: Int):
   while st.after_left > 0 and st.printed < limit and st.printed < buf.len:
     let le = vg_lend(ffi, buf, st.printed)
-    emit_line(ffi, c, path, buf, &st, st.printed, le, false)
+    let m = st.past_max and (line_has(c, buf[st.printed..le]) != c.invert)
+    emit_line(ffi, c, path, buf, &st, st.printed, le, m)
     st.after_left -= 1
 
 # whether the line buf[ls..le] has a match (the candidate's own check)
@@ -269,7 +273,7 @@ fn search_text(ffi: Ffi, c: Cfg, path: Str, buf: Str, var stats: [Int]) -> Str:
   return out
 
 fn search_text1(ffi: Ffi, c: Cfg, path: Str, buf: Str, var stats: [Int], t0: Int) -> Str:
-  var st = St(0, 1, -1, 0, "", 0, 0)
+  var st = St(0, 1, -1, 0, "", 0, 0, false)
   var pos = 0
   let ctx = c.before > 0 or c.after > 0
   var nm = [-2, -2]
@@ -298,6 +302,9 @@ fn search_text1(ffi: Ffi, c: Cfg, path: Str, buf: Str, var stats: [Int], t0: Int
       emit_line(ffi, c, path, buf, &st, ls, le, true)
       st.after_left = c.after
     pos = le + 1
+    if c.max_count > 0 and st.matches >= c.max_count:
+      st.past_max = true
+      break
   if st.matches == 0: return ""
   stats[3] += st.matches
   stats[4] += st.nsub

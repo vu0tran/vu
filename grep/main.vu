@@ -25,6 +25,8 @@ const HELP = r"""
     -v, --invert-match     select the lines that don't match
   -o, --only-matching    print each match alone (with -n, its line's number)
   -q, --quiet            print nothing; exit 0 at the first match
+  -m, --max-count NUM    at most NUM matching lines a file
+  -a, --text             search binary files as text
   -l, --files-with-matches   only the names of files with a match
     -c, --count            the number of matching lines per file
     -n, --line-number      show line numbers (the default on a terminal); -N: don't
@@ -318,6 +320,8 @@ type Opts:
   list_files: Bool
   extra: [Str]        # patterns from -e after the first (any of them matches)
   invert, only, quiet: Bool
+  max_count: Int
+  text: Bool
   e_count: Int
 
 fn usage_error(msg: Str):
@@ -342,7 +346,7 @@ fn add_pattern(var o: Opts, p: Str):
   o.e_count += 1
 
 fn parse_args(a: [Str]) -> Opts:
-  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false, [], false, false, false, 0)
+  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false, [], false, false, false, 0, false, 0)
   var i = 1
   var rest_only = false
   while i < a.len:
@@ -368,7 +372,7 @@ fn parse_args(a: [Str]) -> Opts:
         val = x[eq + 1..x.len]
         has_val = true
       # options that take a value
-      let takes = name == "--glob" or name == "--type" or name == "--after-context" or name == "--before-context" or name == "--context" or name == "--color" or name == "--colour" or name == "--threads" or name == "--regexp"
+      let takes = name == "--glob" or name == "--type" or name == "--after-context" or name == "--before-context" or name == "--context" or name == "--color" or name == "--colour" or name == "--threads" or name == "--regexp" or name == "--max-count"
       if takes and not has_val:
         if i + 1 >= a.len: usage_error("{name} needs a value")
         val = a[i + 1] + ""
@@ -390,6 +394,8 @@ fn parse_args(a: [Str]) -> Opts:
         "--invert-match": o.invert = true
         "--only-matching": o.only = true
         "--quiet": o.quiet = true
+        "--text": o.text = true
+        "--max-count": o.max_count = int(val) else -1
         "--files-with-matches": o.files = true
         "--count": o.count = true
         "--line-number": o.numbers = 1
@@ -423,7 +429,7 @@ fn parse_args(a: [Str]) -> Opts:
         "--threads": o.threads = int(val) else -1
         "--regexp": add_pattern(&o, val)
         _: usage_error("unknown option {name}")
-      if o.after < 0 or o.before < 0 or o.threads < 0: usage_error("{name}: not a number")
+      if o.after < 0 or o.before < 0 or o.threads < 0 or o.max_count < 0: usage_error("{name}: not a number")
       i += 1
       continue
     # short options, possibly clustered (-in); a value-taking one ends the cluster
@@ -431,7 +437,7 @@ fn parse_args(a: [Str]) -> Opts:
     var used_next = false
     while k < x.len:
       let c = x[k]
-      let value_opt = c == 'A' or c == 'B' or c == 'C' or c == 'g' or c == 't' or c == 'e' or c == 'j'
+      let value_opt = c == 'A' or c == 'B' or c == 'C' or c == 'g' or c == 't' or c == 'e' or c == 'j' or c == 'm'
       if value_opt:
         var val = x[k + 1..x.len]
         if val.len == 0:
@@ -451,6 +457,7 @@ fn parse_args(a: [Str]) -> Opts:
           elif c == 'C':
             o.after = n
             o.before = n
+          elif c == 'm': o.max_count = n
           else: o.threads = n
         break
       if c == 'i': o.ignore_case = true
@@ -463,6 +470,7 @@ fn parse_args(a: [Str]) -> Opts:
       elif c == 'v': o.invert = true
       elif c == 'o': o.only = true
       elif c == 'q': o.quiet = true
+      elif c == 'a': o.text = true
       elif c == 'l': o.files = true
       elif c == 'c': o.count = true
       elif c == 'n': o.numbers = 1
@@ -721,7 +729,7 @@ fn search_file(ffi: Ffi, c: Cfg, path: Str, text: Str, explicit: Bool, var stats
     return search_file(ffi, c, path, t8, explicit, &stats)
   if b0 == 0xEF and b1 == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF:
     return search_file(ffi, c, path, text[3..text.len], explicit, &stats)
-  let k = search.vg_find(ffi, text, "\0", 0)
+  let k = -1 if c.text else search.vg_find(ffi, text, "\0", 0)
   if k < 0: return search.search_text(ffi, c, path, text, &stats)
   if not explicit: return ""
   # (-c and -l: the whole file, each zero byte a line break)
@@ -846,7 +854,7 @@ fn main(fs: Fs, ffi: Ffi) throws:
   let heading = o.heading == 1 or (o.heading < 0 and tty)
   if mode == LINES and not use_pre and lit == "" and lits.len == 0:
     lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
-  var cfg = Cfg(mode, lit, lit_ci, lits, rx, pre, use_pre, o.invert, o.only and not o.invert, o.word, o.count, o.files or o.quiet, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  var cfg = Cfg(mode, lit, lit_ci, lits, rx, pre, use_pre, o.invert, o.only and not o.invert, o.max_count, o.text, o.word, o.count, o.files or o.quiet, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
   if from_stdin:
     # no path and input from a pipe or a file: search that, as rg does
     var st = [0, 0, 0, 0, 0, 0, 0]
