@@ -5366,6 +5366,10 @@ type G:
   lex_tmp: Str = ""
   lex_lt_id: Int = 0
   lex_eq_id: Int = 0
+  # an if/elif chain on one Str's literals (str_elif in c4_stmt.vu): the ids of the conditions the
+  # length dispatch decided, and the C test that replaces each
+  chain_ids: [Int] = []
+  chain_codes: [Str] = []
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
   self_free: {Int: Bool} = {}   # fn node ids whose body has no name token spelled as the function (load_program)
@@ -7812,6 +7816,69 @@ fn in_literals(var g: G, e: Node) -> CT:
   rep_note(&g, "x in [...] of consts scanned in place, no list made")
   return bw_end(&g, e.kids[0], xb, "({{ const vu_str *" + xv + " = &(" + xb.code + "); bool " + rv + " = false; switch (" + xv + "->len) {{ " + cases + "default: break; }} " + rv + "; }})", "Bool")
 
+# x == "a" or x == "b" ...: appends to lits the literals condition e compares one Str place with (a
+# name or a field chain, lex_path: nothing called, nothing changed), in order; at holds that place (the
+# first one met sets it). False when e is anything else (then lits may hold part of e's literals).
+fn eq_lits(e: Node, var at: [Node], var lits: [Str]) -> Bool:
+  if e.k != "bin": return false
+  if e.op == "or":
+    if not eq_lits(e.kids[0], &at, &lits): return false
+    return eq_lits(e.kids[1], &at, &lits)
+  if e.op != "==": return false
+  var li = -1
+  if e.kids[1].k == "str" and all_text(e.kids[1]): li = 1
+  elif e.kids[0].k == "str" and all_text(e.kids[0]): li = 0
+  if li < 0: return false
+  let o = e.kids[1 - li]
+  if not lex_path(o): return false
+  if at.len == 0: at.push(copy_node(o))
+  elif not same_key(at[0], o): return false
+  lits.push(text_of(e.kids[li]))
+  return true
+
+# The number (nums[i]) of the first of lits that the Str place x equals, or -1, as an int64_t: one switch
+# on x's length, then the bytes of only that length's literals, in their order (match_values' form in
+# c4_stmt.vu: vu_str_eq_lit, whose loads of 8 bytes clang folds; with memcmp, as in_literals has it, a
+# chain of 10 keywords took 23% more instructions than the plain tests). A literal met again can't be
+# the first to match: it's left out.
+fn lit_dispatch(var g: G, x: Node, lits: [Str], nums: [Int]) -> CT:
+  let xb = bw_begin(&g, x, "Str")
+  if xb.ty != "Str": return CT("", "")
+  let xv = tmp(&g)
+  let rv = tmp(&g)
+  var lens: [Int] = []
+  var conds: [Str] = []
+  var seen: {Str: Bool} = {}
+  for i in 0..lits.len:
+    let t = lits[i]
+    if t in seen: continue
+    seen[t] = true
+    var test = "if (vu_str_eq_lit(" + xv + ", " + cstr(t) + ", {t.len})) " + rv + " = {nums[i]};"
+    if t.len == 0: test = rv + " = {nums[i]};"
+    var at = -1
+    for j in 0..lens.len:
+      if lens[j] == t.len: at = j
+    if at < 0:
+      lens.push(t.len)
+      conds.push(test)
+    else: conds[at] = conds[at] + " else " + test
+  var cases = ""
+  for j in 0..lens.len: cases += "case {lens[j]}: " + conds[j] + " break; "
+  return bw_end(&g, x, xb, "({{ const vu_str *" + xv + " = &(" + xb.code + "); int64_t " + rv + " = -1; switch (" + xv + "->len) {{ " + cases + "default: break; }} " + rv + "; }})", "Int")
+
+# x == "a" or x == "b" or ... of 4 or more literals on one Str place: the length dispatch above (as
+# x in ["a", "b", ...] is), not one test after another. CT("", "") when e isn't one.
+fn or_lits(var g: G, e: Node) -> CT:
+  var at: [Node] = []
+  var lits: [Str] = []
+  if not eq_lits(e, &at, &lits) or lits.len < 4: return CT("", "")
+  if probe_type(&g, at[0]) != "Str": return CT("", "")
+  var nums: [Int] = []
+  for i in 0..lits.len: nums.push(0)
+  let d = lit_dispatch(&g, at[0], lits, nums)
+  if d.ty == "": return CT("", "")
+  return CT("(" + d.code + " >= 0)", "Bool")
+
 fn key_ptr(g: G, b: Bw, key: Str) -> Str:
   if b.p.ok or key == "Str": return "&" + b.code
   return "&(" + ct(g, key) + "){{" + b.code + "}}"
@@ -9402,6 +9469,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if op == "or":
     let lx = lex_or(&g, e)
     if lx.ty != "": return lx
+    let ol = or_lits(&g, e)
+    if ol.ty != "": return ol
   if op == "and" or op == "or":
     let l = value(&g, e.kids[0], "Bool")
     let snap = snapshot(g)
@@ -19427,6 +19496,60 @@ fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
   return ""
 
+# An if/elif chain whose conditions each compare one Str place (a name or a field chain) with literals
+# (x == "a", or several joined by 'or'), 4 or more literals in all, from its first condition on: the
+# number of the first condition that holds is worked out before the first test, with one switch on the
+# length and the bytes of only that length's literals (lit_dispatch in c3_expr.vu), and each of those
+# conditions becomes a test of that number. Nothing else is read in between, the conditions call and
+# change nothing, and a branch runs only after the number is known, so the same branch runs as with
+# the tests one after another. The chain's later conditions (after the first other one) are as written.
+# Returns the C test of n's condition, or "" when n isn't one.
+fn str_elif(var g: G, n: Node) -> Str:
+  let cid = n.kids[0].id
+  var i = g.chain_ids.len - 1
+  while i >= 0:
+    if g.chain_ids[i] == cid:
+      let c = g.chain_codes[i] + ""
+      g.chain_ids[i] = CHAIN_DONE
+      while g.chain_ids.len > 0 and g.chain_ids[g.chain_ids.len - 1] == CHAIN_DONE:
+        g.chain_ids.pop()
+        g.chain_codes.pop()
+      return c
+    i -= 1
+  var at: [Node] = []
+  var lits: [Str] = []
+  var nums: [Int] = []
+  var ids: [Int] = []
+  chain_walk(n, &at, &lits, &nums, &ids)
+  if lits.len < 4 or at.len == 0: return ""
+  if probe_type(&g, at[0]) != "Str": return ""
+  let d = lit_dispatch(&g, at[0], lits, nums)
+  if d.ty == "": return ""
+  let av = tmp(&g)
+  emit(&g, "int64_t " + av + " = " + d.code + ";")
+  # (pushed last first, so the ones still to come stay at the end, popped as they're used)
+  var k = ids.len - 1
+  while k >= 1:
+    g.chain_ids.push(ids[k])
+    g.chain_codes.push(av + " == {k}")
+    k -= 1
+  return av + " == 0"
+
+const CHAIN_DONE = -9223372036854775807
+
+fn chain_walk(n: Node, var at: [Node], var lits: [Str], var nums: [Int], var ids: [Int]):
+  if n.flag2 or n.op == "likely": return
+  let before = lits.len
+  if not eq_lits(n.kids[0], &at, &lits):
+    while lits.len > before: lits.pop()
+    return
+  while nums.len < lits.len: nums.push(ids.len)
+  ids.push(n.kids[0].id)
+  if n.kids.len < 3: return
+  let els = n.kids[2]
+  if els.kids.len == 1 and els.kids[0].elif_ and not has_try(els.kids[0].kids[0]):
+    chain_walk(els.kids[0], &at, &lits, &nums, &ids)
+
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if not n.flag2 and in_fusion(&g, n):
     let c = n.kids[0]
@@ -19447,7 +19570,10 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     else_part(&g, n, &ends)
     return
   if not n.flag2:
-    let c = value(&g, n.kids[0], "Bool")
+    var cc = ""
+    if n.op != "likely": cc = str_elif(&g, n)
+    if cc == "": cc = value(&g, n.kids[0], "Bool").code
+    let c = CT(cc, "Bool")
     let snap = snapshot(g)
     # (an unordered loop of one chunk, unordered_loop in c1_front.vu: the branch to lay out first; with
     # the chunks' code beside it as an equal, clang scheduled spectral-norm's 8 lanes 12% worse)

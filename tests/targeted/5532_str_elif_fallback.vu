@@ -1,0 +1,64 @@
+# attack: str_elif chains that must partly fall back: a non-literal condition in the middle, a condition calling a function with an effect (called only when reached), two places mixed, a body changing the compared variable and a compared field
+# expect: output AA,BB,CN,DN,EFN,EFN,GN,HN,IN,-N,7ppppppp,xaxa,yaxb,yaxc,yaxd,ya-,two,three,one,111,xy|xyz||x|
+type Ctr:
+  calls: Int
+  log: Str
+
+fn probe(var c: Ctr, tag: Str, res: Bool) -> Bool:
+  c.calls += 1
+  c.log += tag
+  return res
+
+fn mixed(x: Str, n: Int, var c: Ctr) -> Str:
+  if x == "a": return "A"
+  elif x == "b": return "B"
+  elif n > 5: return "N"
+  elif x == "c": return "C"
+  elif probe(&c, "p", x == "d"): return "D"
+  elif x == "e" or x == "f": return "EF"
+  elif x == "g": return "G"
+  elif x == "h": return "H"
+  elif x == "i": return "I"
+  else: return "-"
+
+fn two_places(x: Str, y: Str) -> Str:
+  if x == "a": return "xa"
+  elif y == "a": return "ya"
+  elif x == "b": return "xb"
+  elif x == "c": return "xc"
+  elif x == "d": return "xd"
+  else: return "-"
+
+fn main():
+  var out = ""
+  var c = Ctr(0, "")
+  for x in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "z"]:
+    out += mixed(x, 1, &c) + mixed(x, 9, &c) + ","
+  out += "{c.calls}{c.log},"
+  for x in ["a", "b", "c", "d", "q"]:
+    out += two_places(x, "a") + two_places(x, "q") + ","
+  # a body changes the compared variable: the chain still runs one branch, chosen on the old value
+  var v = "one"
+  var hits = 0
+  for i in 0..3:
+    if v == "one":
+      v = "two"
+      hits += 1
+    elif v == "two":
+      v = "three"
+      hits += 10
+    elif v == "three":
+      v = "one"
+      hits += 100
+    elif v == "four": hits += 1000
+    out += v + ","
+  out += "{hits},"
+  # a mutated field compared in a chain
+  var t = Ctr(0, "x")
+  for i in 0..4:
+    if t.log == "x": t.log = "xy"
+    elif t.log == "xy": t.log = "xyz"
+    elif t.log == "xyz": t.log = ""
+    elif t.log == "": t.log = "x"
+    out += t.log + "|"
+  print(out)

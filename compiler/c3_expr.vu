@@ -212,6 +212,69 @@ fn in_literals(var g: G, e: Node) -> CT:
   rep_note(&g, "x in [...] of consts scanned in place, no list made")
   return bw_end(&g, e.kids[0], xb, "({{ const vu_str *" + xv + " = &(" + xb.code + "); bool " + rv + " = false; switch (" + xv + "->len) {{ " + cases + "default: break; }} " + rv + "; }})", "Bool")
 
+# x == "a" or x == "b" ...: appends to lits the literals condition e compares one Str place with (a
+# name or a field chain, lex_path: nothing called, nothing changed), in order; at holds that place (the
+# first one met sets it). False when e is anything else (then lits may hold part of e's literals).
+fn eq_lits(e: Node, var at: [Node], var lits: [Str]) -> Bool:
+  if e.k != "bin": return false
+  if e.op == "or":
+    if not eq_lits(e.kids[0], &at, &lits): return false
+    return eq_lits(e.kids[1], &at, &lits)
+  if e.op != "==": return false
+  var li = -1
+  if e.kids[1].k == "str" and all_text(e.kids[1]): li = 1
+  elif e.kids[0].k == "str" and all_text(e.kids[0]): li = 0
+  if li < 0: return false
+  let o = e.kids[1 - li]
+  if not lex_path(o): return false
+  if at.len == 0: at.push(copy_node(o))
+  elif not same_key(at[0], o): return false
+  lits.push(text_of(e.kids[li]))
+  return true
+
+# The number (nums[i]) of the first of lits that the Str place x equals, or -1, as an int64_t: one switch
+# on x's length, then the bytes of only that length's literals, in their order (match_values' form in
+# c4_stmt.vu: vu_str_eq_lit, whose loads of 8 bytes clang folds; with memcmp, as in_literals has it, a
+# chain of 10 keywords took 23% more instructions than the plain tests). A literal met again can't be
+# the first to match: it's left out.
+fn lit_dispatch(var g: G, x: Node, lits: [Str], nums: [Int]) -> CT:
+  let xb = bw_begin(&g, x, "Str")
+  if xb.ty != "Str": return CT("", "")
+  let xv = tmp(&g)
+  let rv = tmp(&g)
+  var lens: [Int] = []
+  var conds: [Str] = []
+  var seen: {Str: Bool} = {}
+  for i in 0..lits.len:
+    let t = lits[i]
+    if t in seen: continue
+    seen[t] = true
+    var test = "if (vu_str_eq_lit(" + xv + ", " + cstr(t) + ", {t.len})) " + rv + " = {nums[i]};"
+    if t.len == 0: test = rv + " = {nums[i]};"
+    var at = -1
+    for j in 0..lens.len:
+      if lens[j] == t.len: at = j
+    if at < 0:
+      lens.push(t.len)
+      conds.push(test)
+    else: conds[at] = conds[at] + " else " + test
+  var cases = ""
+  for j in 0..lens.len: cases += "case {lens[j]}: " + conds[j] + " break; "
+  return bw_end(&g, x, xb, "({{ const vu_str *" + xv + " = &(" + xb.code + "); int64_t " + rv + " = -1; switch (" + xv + "->len) {{ " + cases + "default: break; }} " + rv + "; }})", "Int")
+
+# x == "a" or x == "b" or ... of 4 or more literals on one Str place: the length dispatch above (as
+# x in ["a", "b", ...] is), not one test after another. CT("", "") when e isn't one.
+fn or_lits(var g: G, e: Node) -> CT:
+  var at: [Node] = []
+  var lits: [Str] = []
+  if not eq_lits(e, &at, &lits) or lits.len < 4: return CT("", "")
+  if probe_type(&g, at[0]) != "Str": return CT("", "")
+  var nums: [Int] = []
+  for i in 0..lits.len: nums.push(0)
+  let d = lit_dispatch(&g, at[0], lits, nums)
+  if d.ty == "": return CT("", "")
+  return CT("(" + d.code + " >= 0)", "Bool")
+
 fn key_ptr(g: G, b: Bw, key: Str) -> Str:
   if b.p.ok or key == "Str": return "&" + b.code
   return "&(" + ct(g, key) + "){{" + b.code + "}}"
@@ -1802,6 +1865,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if op == "or":
     let lx = lex_or(&g, e)
     if lx.ty != "": return lx
+    let ol = or_lits(&g, e)
+    if ol.ty != "": return ol
   if op == "and" or op == "or":
     let l = value(&g, e.kids[0], "Bool")
     let snap = snapshot(g)

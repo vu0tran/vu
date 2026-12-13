@@ -1,0 +1,44 @@
+# attack: an if/elif chain on one Str's literals (length dispatch): first true wins (a literal repeated later), else, 'or' joins, literal on the left, the empty string, UTF-8, braces, a 36-byte literal and a near miss, equal-length literals, a field chain
+# expect: output 1,2,2,3,4,5,6,7,8,0,0,0,0,0,A,B,C,D,none,none,ident,number,text,text,other,other,
+type Tok:
+  kind: Str
+  n: Int
+
+type Wrap:
+  tok: Tok
+
+fn cls(x: Str) -> Int:
+  if x == "add": return 1
+  elif x == "sub" or x == "mul": return 2
+  elif "" == x: return 3
+  elif x == "ab": return 4
+  elif x == "add": return 99
+  elif x == "héllo": return 5
+  elif x == "héll": return 6
+  elif x == "{{x}}": return 7
+  elif x == "abcdefghijklmnopqrstuvwxyz0123456789": return 8
+  else: return 0
+
+fn same_len(x: Str) -> Str:
+  var r = "none"
+  if x == "aaa": r = "A"
+  elif x == "aab" or x == "aaa": r = "B"
+  elif x == "aba": r = "C"
+  elif x == "baa": r = "D"
+  return r
+
+fn field(w: Wrap) -> Str:
+  if w.tok.kind == "id": return "ident"
+  elif w.tok.kind == "num": return "number"
+  elif w.tok.kind == "str" or w.tok.kind == "chr": return "text"
+  else: return "other"
+
+fn main():
+  var out = ""
+  for w in ["add", "sub", "mul", "", "ab", "héllo", "héll", "{{x}}", "abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnopqrstuvwxyz012345678X", "x", "adds", "hell", "a"]:
+    out += "{cls(w)},"
+  for w in ["aaa", "aab", "aba", "baa", "bbb", "aa"]:
+    out += same_len(w) + ","
+  for k in ["id", "num", "str", "chr", "op", ""]:
+    out += field(Wrap(Tok(k + "", 1))) + ","
+  print(out)

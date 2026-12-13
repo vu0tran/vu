@@ -435,6 +435,10 @@ type G:
   lex_tmp: Str = ""
   lex_lt_id: Int = 0
   lex_eq_id: Int = 0
+  # an if/elif chain on one Str's literals (str_elif in c4_stmt.vu): the ids of the conditions the
+  # length dispatch decided, and the C test that replaces each
+  chain_ids: [Int] = []
+  chain_codes: [Str] = []
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
   self_free: {Int: Bool} = {}   # fn node ids whose body has no name token spelled as the function (load_program)

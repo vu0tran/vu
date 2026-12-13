@@ -18438,3 +18438,56 @@ targeted tests matching `match`/`str_match` pass. Found nothing.
 Not checked: the full gate (not run, by the rules for this run: the machine is shared), the arm64
 and macOS cross builds, and Int/Byte matches (left as if chains, which clang already turns into
 switches; not measured). Nothing was done for enum layout, niche packing or drops, as above.
+
+## if/elif chains and `or` chains on one Str's literals dispatched by length (branch vu-idea-strchain)
+
+Stacked on vu-idea-enum (#78), whose `match` on a Str of 4 or more values switches on the length
+first. This extends the same dispatch to the chains written without `match`:
+
+- an if/elif chain whose conditions each compare one Str place (a local, a parameter or a field
+  chain like `w.tok.kind`: nothing called) with literals (`x == "a"`, `"a" == x`, several joined by
+  `or`), 4 or more literals in all from the first condition on (`str_elif` in c4_stmt.vu). The
+  number of the first condition that holds is worked out before the first test (one switch on the
+  length, then `vu_str_eq_lit` on only that length's literals, in order), and each of those
+  conditions becomes a test of that number. Order is kept (the first true condition wins, a literal
+  repeated later never matches there), the else runs as before, and a branch runs only after the
+  number is known, so a branch that changes the compared variable changes nothing about which branch
+  ran. The chain's conditions after the first one of another kind (a different place, a call, a
+  number test, `if v = opt`) are compiled as written, in place, so nothing is evaluated earlier or
+  more often than before. A `Str?` place is left alone (the checker's error is unchanged).
+- `x == "a" or x == "b" or ...` of 4 or more literals anywhere else (a Bool, inside `and`, a while
+  condition) gets the same dispatch (`or_lits` in c3_expr.vu), as `x in ["a", ...]` already did.
+
+How many there are (a quick regex scan of if/elif chains of 4+ literals, approximate): compiler 117
+chains (691 literals), ts/ 68 (417), golint/ 100 (769), knip/ 45 (412), jq/ 1 (14). The compiler's
+own C has 227 dispatches after the change.
+
+Measured (instructions retired, `/usr/bin/time -l`, the old and new builds alternated, medians; the
+machine was heavily loaded, so wall time wasn't used; output compared with `cmp`, identical):
+
+| workload | runs | before | after | change |
+|---|---|---|---|---|
+| `vuc check vuc.vu` (the compiler checking itself) | 7 + 7 | 1.8697 G | 1.8679 G | -0.09% |
+| vlint `--jobs 1 -c {}` on a JS monorepo's packages/ (890 lines out) | 5 + 5 | 38.897 G | 38.879 G | -0.04% |
+| vgolint `run --no-cache --no-config --default=standard -j 1 ./...` on a Go module (262 lines out) | 5 + 5 | 14.559 G | 14.573 G | +0.10% |
+| a 10-keyword elif chain called 20 M times (micro) | 5 + 5 | 0.7222 G | 0.7215 G | -0.10% |
+
+**It doesn't pay off**: every difference is within the run-to-run spread (about 0.1-0.2%). The
+plain chain was already cheap: each test is `vu_str_eq_lit`, inlined to a length compare and one or
+two 8-byte loads compared with constants, and clang turns a run of compares of the same length
+against constants into a switch itself, so the explicit switch adds nothing it didn't already do.
+The first version of the dispatch compared the bytes with `memcmp` (as `in_literals` does) and was
+**23% worse** on the micro (0.890 G against 0.722 G): with `vu_str_eq_lit` it's even.
+
+Tests: tests/targeted/5531-5534 (order with a literal repeated later, the else, `or` joins, a literal
+on the left, the empty string, UTF-8 literals and a UTF-8 prefix, doubled braces, a 36-byte literal
+and a near miss in its last byte, equal-length literals, a field chain; a number test and a call with
+an effect in the middle of a chain (the call counted: made only when reached), two places mixed, a
+body changing the compared local and a compared field; `or` chains as a Bool, inside `and` and in a
+while condition with a different place joined last; a chain on a `Str?` rejected as before), expected
+values from Python equivalents, each through tests/try.sh (ASan/UBSan clean, C audited with no
+warnings), and the targeted tests matching str_, match, elif, _if, _or, chain, keyword and lex (258)
+passed with the memcmp version; after the change to `vu_str_eq_lit`, the 6 matching str_elif,
+str_or_lit and str_match passed (the 258 weren't run again). Not checked: the full gate (not run, by the rules of this run: about 20 agents share the
+machine), other targeted suites, TSan, arm64, and the tools' parity suites (only the two outputs above
+compared).

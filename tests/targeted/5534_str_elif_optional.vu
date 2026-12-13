@@ -1,0 +1,11 @@
+# attack: a chain of == on a Str? is not dispatched: the checker's error is unchanged
+# expect: reject can't compare Str? with Str using '=='
+fn pick(x: Str?) -> Int:
+  if x == "a": return 1
+  elif x == "b": return 2
+  elif x == "c": return 3
+  elif x == "d": return 4
+  return 0
+
+fn main():
+  print("{pick("a")}")

@@ -1,0 +1,23 @@
+# attack: x == "a" or x == "b" or ... of 4+ literals outside an if chain (a Bool, inside 'and', a while condition with a different place joined last)
+# expect: output truefalsefalse,truefalsefalse,truefalsetrue,truefalsefalse,truefalsetrue,truefalsefalse,falsetruefalse,falsefalsefalse,falsefalsefalse,falsetruefalse,3
+type R:
+  op: Str
+
+fn is_kw(s: Str) -> Bool:
+  return s == "if" or s == "elif" or s == "else" or s == "while" or s == "for" or s == ""
+
+fn main():
+  var out = ""
+  for w in ["if", "elif", "else", "while", "for", "", "fo", "iff", "whilE", "é"]:
+    let k = is_kw(w)
+    let n = w == "é" or w == "fo" or w == "x" or w == "yy"
+    let mix = (w == "if" or w == "for" or w == "else" or w == "fo") and w.len > 2
+    out += "{k}{n}{mix},"
+  let r = R("op")
+  var i = 0
+  var s = "a"
+  while s == "a" or s == "aa" or s == "aaa" or s == "b" or r.op == "zz":
+    s += "a"
+    i += 1
+  out += "{i}"
+  print(out)
