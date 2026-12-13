@@ -125,3 +125,24 @@ int64_t vg_find(const vu_str *s, const vu_str *lit, int64_t i) {
     const void *q = memmem(s->data + i, (size_t)(s->len - i), lit->data, (size_t)lit->len);
     return q ? (int64_t)((const char *)q - (const char *)s->data) : -1;
 }
+
+/* the absolute path with links resolved, or "" */
+vu_str vg_realpath(const vu_str *path) {
+    char *p = vu_cstr(path);
+    if (!p) return vu_str_from("", 0);
+    char *r = realpath(p, NULL);
+    free(p);
+    if (!r) return vu_str_from("", 0);
+    vu_str s = vu_str_from(r, (int64_t)strlen(r));
+    free(r);
+    return s;
+}
+
+/* an environment variable, or "" */
+vu_str vg_env(const vu_str *name) {
+    char *n = vu_cstr(name);
+    if (!n) return vu_str_from("", 0);
+    const char *v = getenv(n);
+    free(n);
+    return v ? vu_str_from(v, (int64_t)strlen(v)) : vu_str_from("", 0);
+}

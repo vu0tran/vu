@@ -344,8 +344,8 @@ fn glob_rule(g: Str) -> Rule:
   var rules = ignore.parse_rules(g)
   if rules.len == 0: return Rule("", false, false, false)
   let r = rules[0]
-  # (a -g glob's ! excludes; as gitignore's it would re-include: flip it)
-  return Rule(r.glob + "", not r.neg, r.dir_only, r.anchored)
+  # (neg: a -g glob's ! excludes)
+  return Rule(r.glob + "", r.neg, r.dir_only, r.anchored)
 
 # 1: include, -1: exclude, 0: no override
 fn override(w: Walk, rel: Str, name: Str, is_dir: Bool) -> Int:
@@ -377,12 +377,12 @@ fn push_ignores(fs: Fs, w: Walk, dir: Str, base: Str, has_git: Bool, has_ign: Bo
   if has_git and w.git:
     let rules = read_rules(fs, dir + "/.gitignore")
     if rules.len > 0:
-      stack.push(IgnoreFile(base + "", rules))
+      stack.push(IgnoreFile(base + "", "", rules))
       n += 1
   if has_ign:
     let rules = read_rules(fs, dir + "/.ignore")
     if rules.len > 0:
-      stack.push(IgnoreFile(base + "", rules))
+      stack.push(IgnoreFile(base + "", "", rules))
       n += 1
   return n
 
@@ -422,12 +422,58 @@ fn in_git(fs: Fs, dir: Str) -> Bool:
     p = p + "/.."
   return false
 
+# The ignore files that apply from above the start: the global gitignore, the repository's
+# info/exclude, and the .gitignore and .ignore files of the folders from the repository's root down
+# to the start's parent (their rules see the start's path from their folder).
+fn parent_ignores(fs: Fs, ffi: Ffi, w: Walk, root: Str, var stack: [IgnoreFile]):
+  let real = search.vg_realpath(ffi, "." if root == "" else root)
+  if real == "": return
+  let base = "" if root == "" else (root if root.endswith("/") else root + "/")
+  # the folders above, nearest first, up to the one holding .git
+  var ups: [Str] = []
+  var git_root = real + "" if fs.exists(real + "/.git") else ""
+  var p = real + ""
+  while git_root == "" and p != "/":
+    let slash = p.rfind("/")
+    if slash < 0: break
+    let parent = "/" if slash == 0 else p[0..slash]
+    ups.push(parent + "")
+    if fs.exists(parent + "/.git"): git_root = parent + ""
+    p = parent + ""
+  if w.git:
+    let home = search.vg_env(ffi, "HOME")
+    let xdg = search.vg_env(ffi, "XDG_CONFIG_HOME")
+    let gpath = (xdg + "/git/ignore") if xdg != "" else (home + "/.config/git/ignore")
+    if home != "" or xdg != "":
+      let rules = read_rules(fs, gpath)
+      if rules.len > 0: stack.push(IgnoreFile(base + "", rel_from("", real), rules))
+    if git_root != "":
+      let rules = read_rules(fs, git_root + "/.git/info/exclude")
+      if rules.len > 0: stack.push(IgnoreFile(base + "", rel_from(git_root, real), rules))
+  var k = ups.len - 1
+  while k >= 0:
+    let d = ups[k]
+    let pre = rel_from(d, real)
+    if w.git:
+      let rules = read_rules(fs, d + "/.gitignore")
+      if rules.len > 0: stack.push(IgnoreFile(base + "", pre + "", rules))
+    let rules2 = read_rules(fs, d + "/.ignore")
+    if rules2.len > 0: stack.push(IgnoreFile(base + "", pre + "", rules2))
+    k -= 1
+
+# real's path from the folder d (both absolute), ending in "/"; "" when d is "" (any depth only)
+fn rel_from(d: Str, real: Str) -> Str:
+  if d == "": return ""
+  if d == "/": return real[1..real.len] + "/"
+  return real[d.len + 1..real.len] + "/"
+
 fn walker(fs: Fs, ffi: Ffi, own w: Walk, own roots: [Str], own jobs: Chan[Str]):
   for r in roots:
-    let kind = search.vg_kind(ffi, r)
+    let kind = 2 if r == "" else search.vg_kind(ffi, r)
     if kind == 2 or (kind == 3 and fs.exists(r + "/.")):
       var stack: [IgnoreFile] = []
-      let base = "" if r == "." or r == "./" else (r if r.endswith("/") else r + "/")
+      if not w.no_ignore: parent_ignores(fs, ffi, w, r, &stack)
+      let base = "" if r == "" else (r if r.endswith("/") else r + "/")
       let start = r if r != "" else "."
       walk_dir(fs, ffi, w, start, base, &stack, jobs)
     elif kind == -1: jobs.send("!" + r)
@@ -445,7 +491,9 @@ fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own resul
     match fs.read(p):
       ok(text):
         if search.vg_has_nul(ffi, text, text.len): continue
-        let out = search.search_text(ffi, cfg.value, p, text)
+        # (a UTF-8 byte-order mark isn't part of the first line)
+        let bom = text.len >= 3 and search.vg_byte(ffi, text, 0) == 0xEF and search.vg_byte(ffi, text, 1) == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF
+        let out = search.search_text(ffi, cfg.value, p, text[3..text.len]) if bom else search.search_text(ffi, cfg.value, p, text)
         if out.len > 0: results.send("M" + out)
       err(e): results.send("E" + p + ": " + e)
   results.send("D")
@@ -480,12 +528,12 @@ fn main(fs: Fs, ffi: Ffi) throws:
   var paths: [Str] = []
   swap(&paths, &o.paths)
   let no_paths = paths.len == 0
-  if no_paths: paths.push(".")
+  if no_paths: paths.push("")
   let tty = search.vg_isatty(ffi, 1)
   let color = o.color == "always" or (o.color == "auto" and tty)
   var with_name = o.with_name == 1
   if o.with_name < 0:
-    with_name = paths.len > 1 or search.vg_kind(ffi, paths[0]) == 2
+    with_name = paths.len > 1 or no_paths or search.vg_kind(ffi, paths[0]) == 2
   let numbers = o.numbers == 1 or (o.numbers < 0 and tty)
   let heading = o.heading == 1 or (o.heading < 0 and tty)
   if mode == LINES:
@@ -501,7 +549,7 @@ fn main(fs: Fs, ffi: Ffi) throws:
   var types: [Rule] = []
   for t in o.types:
     for g in type_globs(t): types.push(Rule(g, false, false, false))
-  let w = Walk(o.hidden, o.no_ignore, (not o.no_ignore) and in_git(fs, paths[0]), globs, any_positive, types)
+  let w = Walk(o.hidden, o.no_ignore, (not o.no_ignore) and in_git(fs, "." if no_paths else paths[0]), globs, any_positive, types)
   var nt = o.threads
   if nt == 0: nt = min(search.vg_cpus(ffi), 12)
   let shared = share(cfg)

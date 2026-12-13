@@ -13,6 +13,7 @@ type Rule:
 
 type IgnoreFile:
   base: Str        # the folder's path as the walk names it, ending in "/" ("" for the start)
+  pre: Str         # for a file above the start: the start's path from that file's folder, with "/"
   rules: [Rule]
 
 fn parse_rules(text: Str) -> [Rule]:
@@ -61,7 +62,7 @@ fn ignored(files: [IgnoreFile], path: Str, name: Str, is_dir: Bool) -> Bool:
   while i >= 0:
     let f = files[i]
     if path.startswith(f.base):
-      let v = file_verdict(f, path[f.base.len..path.len], name, is_dir)
+      let v = file_verdict(f, f.pre + path[f.base.len..path.len], name, is_dir)
       if v != 0: return v > 0
     i -= 1
   return false

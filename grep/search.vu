@@ -15,6 +15,8 @@ extern "glue.c":
   fn vg_has_nul(ffi: Ffi, s: Str, n: Int) -> Bool
   fn vg_byte(ffi: Ffi, s: Str, i: Int) -> Int
   fn vg_find(ffi: Ffi, s: Str, lit: Str, i: Int) -> Int
+  fn vg_realpath(ffi: Ffi, path: Str) -> Str
+  fn vg_env(ffi: Ffi, name: Str) -> Str
 
 const LIT = 0      # the pattern is a literal: memmem finds every hit, and a hit is a match
 const BUF = 1      # a regex run over the whole buffer (it has no ^ or $)
@@ -48,26 +50,39 @@ fn paint(c: Cfg, code: Str, s: Str) -> Str:
   let e = chr(27)
   return e + "[0m" + e + "[" + code + "m" + s + e + "[0m"
 
+# the matches in a line: start, end pairs (empty matches left out)
+fn match_spans(ffi: Ffi, c: Cfg, line: Str) -> [Int]:
+  var out: [Int] = []
+  if c.mode == LIT:
+    if c.lit.len == 0: return out
+    var at = 0
+    while true:
+      let k = vg_find(ffi, line, c.lit, at)
+      if k < 0: break
+      out.push(k)
+      out.push(k + c.lit.len)
+      at = k + c.lit.len
+  else:
+    for m in re.finditer(c.rx, line):
+      if m.end == m.start: continue
+      out.push(m.start)
+      out.push(m.end)
+  return out
+
 fn paint_matches(ffi: Ffi, c: Cfg, line: Str) -> Str:
   if not c.color: return line
   let e = chr(27)
   let on = e + "[0m" + e + "[1m" + e + "[31m"
   let off = e + "[0m"
+  let spans = match_spans(ffi, c, line)
+  if spans.len == 0: return line
   var out = ""
   var at = 0
-  if c.mode == LIT:
-    if c.lit.len == 0: return line
-    while true:
-      let k = vg_find(ffi, line, c.lit, at)
-      if k < 0: break
-      out += line[at..k] + on + c.lit + off
-      at = k + c.lit.len
-  else:
-    for m in re.finditer(c.rx, line):
-      if m.end == m.start: continue
-      out += line[at..m.start] + on + line[m.start..m.end] + off
-      at = m.end
-  if at == 0: return line
+  var k = 0
+  while k < spans.len:
+    out += line[at..spans[k]] + on + line[spans[k]..spans[k + 1]] + off
+    at = spans[k + 1]
+    k += 2
   return out + line[at..line.len]
 
 fn json_str(s: Str) -> Str:
@@ -93,6 +108,7 @@ type St:
   after_left: Int
   out: Str
   matches: Int
+  nsub: Int
 
 fn line_no(ffi: Ffi, c: Cfg, buf: Str, var st: St, at: Int) -> Int:
   if not (c.numbers or c.json): return 0
@@ -104,8 +120,18 @@ fn emit_line(ffi: Ffi, c: Cfg, path: Str, buf: Str, var st: St, ls: Int, le: Int
   let n = line_no(ffi, c, buf, &st, ls)
   let line = buf[ls..le]
   if c.json:
-    if not is_match: st.out += "{{\"type\":\"context\",\"data\":{{\"path\":{{\"text\":{json_str(path)}}},\"lines\":{{\"text\":{json_str(line + "\n")}}},\"line_number\":{n}}}}}\n"
-    else: st.out += "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":{json_str(path)}}},\"lines\":{{\"text\":{json_str(line + "\n")}}},\"line_number\":{n}}}}}\n"
+    var subs = ""
+    if is_match:
+      let spans = match_spans(ffi, c, line)
+      var k = 0
+      while k < spans.len:
+        if k > 0: subs += ","
+        subs += "{{\"match\":{{\"text\":{json_str(line[spans[k]..spans[k + 1]])}}},\"start\":{spans[k]},\"end\":{spans[k + 1]}}}"
+        st.nsub += 1
+        k += 2
+    let kind = "match" if is_match else "context"
+    let nl = "\n" if le < buf.len else ""
+    st.out += "{{\"type\":\"{kind}\",\"data\":{{\"path\":{{\"text\":{json_str(path)}}},\"lines\":{{\"text\":{json_str(line + nl)}}},\"line_number\":{n},\"absolute_offset\":{ls},\"submatches\":[{subs}]}}}}\n"
     st.printed = le + 1
     return
   let sep = ":" if is_match else "-"
@@ -155,7 +181,7 @@ fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
 
 # the output for one file ("" when nothing matched)
 fn search_text(ffi: Ffi, c: Cfg, path: Str, buf: Str) -> Str:
-  var st = St(0, 1, -1, 0, "", 0)
+  var st = St(0, 1, -1, 0, "", 0, 0)
   var pos = 0
   let ctx = c.before > 0 or c.after > 0
   while pos < buf.len:
@@ -188,7 +214,7 @@ fn search_text(ffi: Ffi, c: Cfg, path: Str, buf: Str) -> Str:
   if ctx: flush_after(ffi, c, path, buf, &st, buf.len)
   if c.json:
     let begin = "{{\"type\":\"begin\",\"data\":{{\"path\":{{\"text\":{json_str(path)}}}}}}}\n"
-    let end = "{{\"type\":\"end\",\"data\":{{\"path\":{{\"text\":{json_str(path)}}},\"stats\":{{\"matched_lines\":{st.matches}}}}}}}\n"
+    let end = "{{\"type\":\"end\",\"data\":{{\"path\":{{\"text\":{json_str(path)}}},\"binary_offset\":null,\"stats\":{{\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{buf.len},\"matched_lines\":{st.matches},\"matches\":{st.nsub}}}}}}}\n"
     return begin + st.out + end
   if c.heading and c.with_name: return paint(c, "35", path) + "\n" + st.out
   return st.out
