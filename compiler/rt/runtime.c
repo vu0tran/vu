@@ -2340,6 +2340,21 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     if (v < 0) *--p = '-';
     s->len += n;
 }
+static char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
+/* A Float as vu_shortest writes it: straight into s's buffer when it has room for 40 bytes (a normal
+   number), else through a buffer here (so that a new string's first allocation stays its size) */
+static void vu_str_cat_float(vu_str *s, double v) {
+    int64_t room = s->cap > 0 ? s->cap : s->cap < -1 ? -s->cap - 1 : 0;
+    if (room - s->len >= 40) {
+        char *e = vu_shortest_to(v, (char *)s->data + s->len);
+        if (e) { s->len = (int64_t)((uint8_t *)e - s->data); return; }
+    }
+    char b[40];
+    char *e = vu_shortest_to(v, b);
+    if (e) { vu_str_cat_bytes(s, (const uint8_t *)b, (int64_t)(e - b)); return; }
+    const char *q = vu_shortest(v, b);
+    vu_str_cat_bytes(s, (const uint8_t *)q, (int64_t)strlen(q));
+}
 /* Interpolations with a format spec ({n:8}, {n:04x}, {x:.3}, {b:6}), written as printf would write
    them but without it. Text padded on the left to w: with spaces, or (zero) with zeros after any sign. */
 static void vu_str_cat_pad(vu_str *s, const char *t, int64_t n, int64_t w, bool zero) {
