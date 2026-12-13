@@ -26,7 +26,7 @@ one() {
   # -Wno-infinite-recursion: that warning describes the Vu program (a function that can only end
   # through exit() really never returns), not a mistake in the generated C.
   # (the count depends only on the C and gcc: cached under their hash next to the binaries)
-  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
+  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit2-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
   if [ -n "$key" ] && [ -f "$key" ] && { [ "$(cat "$key")" = 0 ] || [ -f "$key.txt" ]; }; then
     w=$(cat "$key"); touch "$key"; [ -f "$key.txt" ] && cp "$key.txt" "$work/w3.txt"
   else
@@ -34,7 +34,13 @@ one() {
         -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -O2 -c "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1
     w=$(grep -c 'warning:' "$work/w.txt")
     # (a fresh audit keeps its first warnings to show: a count alone says nothing of what to fix)
-    [ "$w" -gt 0 ] && grep -a 'warning:' "$work/w.txt" | head -3 | sed -E 's/^[^:]*c\.c:/c.c:/; s/^/        /' > "$work/w3.txt"
+    # (a warning in the generated C itself, c.c:LINE, shows that line too: the C isn't kept)
+    if [ "$w" -gt 0 ]; then
+      grep -a 'warning:' "$work/w.txt" | head -3 | sed -E 's/^[^:]*c\.c:/c.c:/' | while IFS= read -r wl; do
+        echo "        $wl"
+        case "$wl" in c.c:[0-9]*) ln=${wl#c.c:}; ln=${ln%%:*}; echo "          | $(sed -n "${ln}p" "$work/c.c" | cut -c1-240)";; esac
+      done > "$work/w3.txt"
+    fi
     [ -n "$key" ] && [ -s "$work/w3.txt" ] && cp "$work/w3.txt" "$key.txt"
     [ -n "$key" ] && echo "$w" > "$key.$$" && mv "$key.$$" "$key"
   fi
