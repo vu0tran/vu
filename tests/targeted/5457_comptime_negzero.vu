@@ -1,0 +1,28 @@
+# attack: compile-time evaluation given -0.0 (negating 0.0 must give -0.0, not 0.0 - 0.0), a subnormal, a NaN compared with itself, a while loop on a Float, and a NaN result (left to run)
+# expect: output -0 0 -1.5e-320 false 11 1001 nan
+fn sq(x: Float) -> Float:
+  var t = x
+  for i in 0..3: t = t * 1.0
+  return t
+
+fn nanny(n: Int) -> Float:
+  var z = 0.0
+  for i in 0..n: z = z * 0.0
+  return z / z
+
+fn isn(n: Int) -> Bool:
+  var z = 0.0
+  for i in 0..n: z = z + 0.0
+  let q = z / z
+  return q == q
+
+fn cnt(lim: Float) -> Int:
+  var x = 0.0
+  var c = 0
+  while x < lim:
+    x = x + 0.1
+    c += 1
+  return c
+
+fn main():
+  print("{sq(-0.0)} {sq(0.0)} {sq(-1.5e-320)} {isn(2)} {cnt(1.0)} {cnt(100.0)} {nanny(3)}")

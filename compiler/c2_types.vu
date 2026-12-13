@@ -111,6 +111,12 @@ type Param:
   is_own: Bool
   is_const: Bool   # const sql: Str: the argument must be a string literal (see const_text)
 
+# A value compile-time evaluation computes: an Int (a Bool as 0 or 1) or a Float (fl)
+type CV:
+  f: Float = 0.0
+  i: Int = 0
+  fl: Bool = false
+
 # Compile-time evaluation's state (ce_call, c3b_calls.vu): its step budget, why it stopped (bad), the
 # value a return gave, its depth, and the calls already evaluated ("name,a,b" -> value).
 type CEs:
@@ -118,9 +124,9 @@ type CEs:
   limit: Int = 0   # (this call's budget: CE_CALL_STEPS, less near the end of the program's CE_STEPS)
   used: Int = 0    # (the steps every call so far took)
   bad: Str = ""
-  ret: Int = 0
+  ret: CV = CV()
   depth: Int = 0
-  memo: {Str: Int} = {}
+  memo: {Str: CV} = {}
   failed: {Str: Str} = {}
 
 type FnInfo:

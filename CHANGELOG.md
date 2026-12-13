@@ -18057,3 +18057,20 @@ audit: nothing found. New tests: memo 25 (Str fields, optionals), 26 (caching ov
 targeted 5453 (compile-time evaluation), 5454 (an overflow left to panic at run time), 5455
 (fork-join with a variant argument; the old compiler's C doesn't compile). The targeted suite: 1,942
 passed, 0 failed; the memo suite 26 of 26.
+
+## Compile-time evaluation of Floats and consts (branch vu-speed5)
+
+The compile-time evaluator (vu-speed4) now runs Float functions and reads Int consts. Values are
+typed (an Int, a Bool as 0 or 1, or a Float); Float `+ - * /` and comparisons are the compiler's
+own, which is strict IEEE as the program's is, and a Float result is written into the C as the
+shortest text that reads back as it (Vu's own formatting). An infinite or NaN result isn't written:
+the call runs. `fib(N)` with `const N = 30` is evaluated, and a function body may read such a const.
+Checked against the program run with `VU_COMPTIME=off` and against Python: a 2,000-term Leibniz
+series, a recursion on `x * 0.5`, Newton's iteration from 1e-300, a quotient underflowing to 0,
+`float(i)` above 2^53.
+
+**Attack rounds.** Round 1 (the values above, `-0.0` from a product, `0.1 + 0.2` sums compared
+exactly, an infinity left to run): nothing found. Round 2 found that negating a Float as `0.0 - f`
+gave `0.0` for `-0.0` (an argument `-0.0`, or `-x` in a body, where the program gives `-0.0`):
+negation is now the compiler's own `-x`. Also tried: a subnormal argument, NaN compared with itself,
+a `while` over a Float, a NaN result (left to run). New targeted tests 5456 and 5457.
