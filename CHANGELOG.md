@@ -18214,9 +18214,10 @@ load average 13 to 140 during this work, so the walls are from the quietest stre
 The open count is now close to what the project needs (the 30,341 source files, about 3,500 folders
 listed, 400 manifests), so on this machine the rest of the run is mostly the opens themselves:
 listing the folders while reading files didn't make the two faster than one after the other (C
-program, 3 threads each). On Linux (the bench-vknip workflow, 4-core x86-64 and ARM64 runners,
-genmono 100 300 1000) the walls were the same before and after (about 1.9 s, most of it the slow
-config node loads); the workflow doesn't record CPU time.
+program, 3 threads each). On the CI runners (the bench-vknip workflow, genmono 100 300 1000, the
+first of these commits, medians of 7 runs) the walls barely moved, as most of each run there is node
+loading the slow config: x86-64 Linux 1.97 to 1.91 s, ARM64 Linux 1.83 to 1.76 s, macOS (3 cores)
+2.39 to 2.28 s, within each run's spread. The workflow doesn't record CPU time.
 
 **Attack rounds.** The outputs (stdout, stderr, exit code, and for `--fix` the files left behind) of
 the build before and after, compared:
