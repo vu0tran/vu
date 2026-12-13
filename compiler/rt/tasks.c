@@ -208,7 +208,9 @@ VU_G bool vu_workers_started;
 VU_G uint32_t vu_next_loop;
 VU_G int64_t vu_nactive;        /* tasks that can still run: every task not waiting forever on a channel */
 VU_G int vu_last_wait_line;
-VU_G bool vu_place_local, vu_wake_claim, vu_lazy_write;
+#ifdef __APPLE__
+VU_G bool vu_lazy_write VU_GI(true);   /* (VU_LAZY_WRITE=0: the write filter from the start, for measuring) */
+#endif
 VU_G bool vu_blk_always;        /* VU_BLK_ALWAYS set: every blocking call goes to a blocking-call thread (tests) */
 /* This thread's scheduler state: one VU_FTL (a few instructions to reach on macOS, not a call each) */
 typedef struct {
@@ -271,9 +273,9 @@ static void vu_tasks_init(void) {
     __atomic_store_n(&vu_nactive, 1, __ATOMIC_SEQ_CST);
     vu_loops[0].nstarted = 1;   /* main */
     vu_blk_always = vu_env_on("VU_BLK_ALWAYS");
-    vu_place_local = vu_env_on("VU_PLACE_LOCAL");
-    vu_wake_claim = vu_env_on("VU_WAKE_CLAIM");
-    vu_lazy_write = vu_env_on("VU_LAZY_WRITE");
+#ifdef __APPLE__
+    { const char *e = getenv("VU_LAZY_WRITE"); if (e && !strcmp(e, "0")) vu_lazy_write = false; }
+#endif
     vu_thread_tasks(&vu_loops[0]);
 }
 /* Every task operation: tasks run on the task threads, so par loop threads can't use them. */
@@ -330,21 +332,15 @@ static void vu_heap_remove(vu_task *t) {
 /* -- ready queues */
 static inline bool vu_has_started(vu_task *t) { return __atomic_load_n(&t->started, __ATOMIC_RELAXED); }
 /* Wakes one sleeping thread other than busy, so it can take new tasks queued on busy (vu_steal). */
-static void vu_wake_idle2(vu_loop *busy, vu_loop *also) {
+static void vu_wake_idle(vu_loop *busy) {
     if (__atomic_load_n(&vu_nsleeping, __ATOMIC_RELAXED) <= 0) return;
     int nl = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);
     for (int i = 0; i < nl; i++)
-        if (&vu_loops[i] != busy && &vu_loops[i] != also && __atomic_load_n(&vu_loops[i].sleeping, __ATOMIC_RELAXED)) {
-            if (vu_wake_claim) {
-                /* (claimed: the next wake goes to another sleeper; this one's signal is on its way) */
-                int one = 1;
-                if (!__atomic_compare_exchange_n(&vu_loops[i].sleeping, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) continue;
-            }
+        if (&vu_loops[i] != busy && __atomic_load_n(&vu_loops[i].sleeping, __ATOMIC_RELAXED)) {
             vu_efd_signal(vu_loops[i].efd);
             return;
         }
 }
-static void vu_wake_idle(vu_loop *busy) { vu_wake_idle2(busy, NULL); }
 static void vu_ready(vu_task *t) {
     vu_loop *L = vu_my;
     /* (read before t is queued: once it is, another thread may take it, run it and free it) */
@@ -427,11 +423,6 @@ static bool vu_steal(void) {
             t->loop = me;
             t->wait_kind = VU_W_NONE;
             vu_ready(t);
-            /* more where it came from: wake another idle thread to take some (each wakes the next) */
-            if (vu_wake_claim && (__atomic_load_n(&V->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&V->rhead, __ATOMIC_RELAXED))) {
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                vu_wake_idle2(V, me);
-            }
             return true;
         }
     }
@@ -889,12 +880,9 @@ static void vu_task_spawn(void (*entry)(void *), void *arg, int line) {
     t->uc.uc_link = NULL;
     makecontext(&t->uc, vu_task_boot, 0);
 #endif
-    if (vu_place_local) t->loop = vu_my;
-    else {
     /* new tasks go to the threads in turn */
     int n = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);
     t->loop = &vu_loops[__atomic_fetch_add(&vu_next_loop, 1, __ATOMIC_RELAXED) % (uint32_t)n];
-    }
     __atomic_add_fetch(&vu_nactive, 1, __ATOMIC_SEQ_CST);
     vu_wake(t);
 }
