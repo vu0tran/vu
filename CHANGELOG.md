@@ -18462,3 +18462,103 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## vugrep: a ripgrep-style recursive search (branch vugrep)
+
+`grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the
+manner of ripgrep: `vugrep [OPTIONS] PATTERN [PATH...]`. About 1,700 lines: `main.vu` (options, the
+walk, the search tasks), `search.vu` (one file's search and its output), `ignore.vu` (gitignore
+rules and globs), and `glue.c` (readdir with d_type, the byte scans, isatty).
+
+- **The walk** respects `.gitignore` (in a git repository: nested ones, those of the folders above
+  the start up to the repository's root, `.git/info/exclude` and the global `~/.config/git/ignore`),
+  `.ignore` files and hidden files, skips symbolic links, and skips binary files (a zero byte
+  anywhere; a file named on the command line is searched up to it, and a later match is reported as
+  rg reports it). A coordinator task hands folders to up to 4 listing tasks, which send files to one
+  search task per core (at most 12); each file's output is written in one piece.
+- **The search** never splits a file into lines. A literal is found with a packed-pair search (the
+  needle's two rarest bytes tested 16 positions at a time, as rg's memchr crate does: macOS's
+  `memmem` compares at every position and was 3-4 times slower here); with `-i`, the same comparing
+  `byte | 0x20`. An alternation of literals (`foo|bar`, several `-e`) finds each literal by itself,
+  earliest first. A regex with a literal that every match holds (`[A-Z][a-z]+Error`: `Error`) finds the
+  candidate lines with that literal and checks each line with std/re; one without runs std/re's DFA
+  over the whole buffer, and only a match that spans a newline is checked again on its line. Line
+  boundaries are found around each hit, and line numbers by counting newlines between hits (16
+  bytes a step), only when they're shown.
+- **Options**: `-i -s -S -w -F -e -v -o -q -l -c -n -N -H --no-filename --heading --no-heading -g
+  (with `{a,b}`) -t (rg's 206 types, `--type-list`) -A -B -C -m -a --color --json --files --hidden
+  --no-ignore -j`. The output, its
+  colors and the exit codes (0 a match, 1 none, 2 an error) are rg's; the `--json` messages are rg's
+  (begin, match with submatches and offsets, context, end, summary). `-w` is rg's: no word character
+  just before or after the match (`\b` is not the same for `-w '= 0'`). `(?i)` at the start, Unicode
+  `-i` for single characters, and a pattern with `\n` refused, as rg does. Standard input is
+  searched when no path is given and it's a pipe or a file.
+
+**Correctness**: `grep/tests/compare.sh` runs 40 option/pattern combinations on 8 folders of this
+repository (compiler, ts, golint, knip, std, jq, tests/targeted, and the whole checkout) through rg
+14.1.1 and vugrep, and compares their sorted outputs (rg's order varies from run to run) and exit codes: 319 of 320
+identical. The one
+difference is rg's: `;$` under `ts/` finds `ts/vtests/packages/node_modules/@sc/pkg/dist/index.d.ts`
+for vugrep and not for rg, which ignores that `dist/` from the root .gitignore's `dist/` although the
+same file's `!ts/vtests/**/dist/` re-includes it (`git check-ignore` agrees with vugrep, and so does
+rg itself when started at `ts/vtests/packages`). `grep/tests/fixture.sh` builds a small repository
+with nested ignore files, negations, anchored and folder-only rules, hidden files, binary files,
+CRLF, a byte-order mark, context edge cases and the literal prefilters: 100 of 100 identical. ASan/UBSan (`tests/try.sh` on
+four argument sets, and the `--san` build over the whole checkout with five) and ThreadSanitizer
+(`--tsan`, two runs over the checkout): no reports; the C audit: no warnings.
+
+**Speed** (`grep/tests/bench.sh`: the two tools' runs interleaved, medians of 11; M1 Max, 10 cores,
+the machine shared with other sessions at a load average of 15 to 30, so the absolute times moved
+between runs; rg 14.1.1). The whole checkout (8,400 files searched, 92 MB), measured before `-v`/`-o`/`-m` and the types were
+added (they don't touch this path):
+
+| pattern | rg wall | vugrep wall | rg CPU | vugrep CPU |
+|---|---|---|---|---|
+| `fn_call` | 0.112 s | 0.100 s | 0.83 s | 0.57 s |
+| `xyzzy_nothing` | 0.112 | 0.099 | 0.85 | 0.54 |
+| `-c return` | 0.115 | 0.099 | 0.88 | 0.57 |
+| `'fn [a-z_]+\('` | 0.113 | 0.098 | 0.90 | 0.56 |
+| `-i error` | 0.113 | 0.096 | 0.93 | 0.55 |
+| `-w len` | 0.115 | 0.105 | 0.88 | 0.52 |
+| `'[0-9]{6,}'` | 0.114 | 0.104 | 0.87 | 0.53 |
+| `'^import '` | 0.112 | 0.096 | 0.82 | 0.49 |
+| `-l panic` | 0.113 | 0.103 | 0.86 | 0.50 |
+| `-n -C2 deadlock` | 0.113 | 0.098 | 0.88 | 0.55 |
+
+Two later runs, when opening files cost about twice as much on this machine, gave rg 0.23-0.30 s
+and vugrep 0.16-0.26 s, with 1.6-2.4 against 0.66-1.16 CPU-seconds. Both tools spend most of it in
+the kernel opening files: macOS serializes `open`, and fs.read lets only 2 threads open at once by
+default; vugrep sets the gate to 6 (VU_OPEN_GATE still wins): 2 took 0.127 s and 0.34 CPU-seconds,
+4 took 0.106 s and 0.51, 6 took 0.100 s and 0.53 (rg 0.111 s, 0.88).
+
+One 170 MB file (this repository's .vu, .md, .c, .go and .ts files three times over), best of 3:
+rg is faster on a single big file, mostly because it maps the file where vugrep reads it whole (a
+search that finds nothing: 0.030 s against 0.041 s); `-c fn_call` 0.030 / 0.043, `-c -i error`
+0.043 / 0.042, `-c '[A-Z][a-z]+Error'` 0.028 / 0.043, `-c '[0-9]{6,}'` 0.165 / 0.195, `-c -w len`
+0.052 / 0.114, `-c '\w+_x\b'` 0.029 / 0.077, `-c -o '[a-z]+_[a-z]+'` 0.304 / 0.455 (rg / vugrep).
+Before the packed-pair search, a literal that isn't there took 0.150 s (macOS's memmem), and
+`-c '\w+_x\b'` 0.77 s before the required-literal prefilter.
+
+Attack rounds (each a comparison against rg; my own harness mistakes aren't counted):
+
+1. The repository's folders: an explicit `.` printed paths without rg's `./`; `-g '!x'` was read
+   backwards; a UTF-8 byte-order mark stayed in the first line; the .gitignore files above the start
+   weren't read; a UTF-16 file (with its mark) wasn't transcoded as rg transcodes it.
+2. A fixture repository and single patterns: `-w` was `\b...\b` (rg's differs: `-w '= 0'` found nothing);
+   `(?i)` was refused; a pattern with `\n` was accepted; `--json` had no summary or offsets.
+3. A 170 MB file: a binary file named on the command line was skipped (rg searches it, `-c` through
+   the zero bytes); the required-literal reader took `{6,}`'s digits for text (`[0-9]{6,}` found
+   nothing); `-c -o` counted lines, not matches.
+4. Globs: `-g` globs were matched from the start folder (rg matches the path as shown, less `./`);
+   `{a,b}` wasn't expanded; a second `-e` replaced the first.
+5. `-v`, `-o`, `-q`, `-m`, alternations: `-m` with `-A` showed trailing lines that match as context
+   (rg shows them as matches).
+6. Types and hidden files: rg's `-t` and an ignore file's `!` rule re-include a hidden file
+   (`.oxlintrc.json` under `-t json`); only 16 types were known (`-t txt` failed); with no path and
+   nothing searched rg exits 2 with a message.
+7. Both suites again after the last changes: nothing found besides rg's own difference above.
+
+Not done: multiline search (`-U`), `--sort`, `--replace`, `-L` (following links), PCRE2, other
+encodings than UTF-8/UTF-16 with a mark, Unicode classes (`\w` is ASCII, `\p{..}` unsupported), the
+rest of rg's options, `.rgignore`, core.excludesFile set elsewhere than the default path, and
+`info/exclude` in a worktree (whose `.git` is a file). Files are read whole (no mmap or streaming), so a file is held in memory while it's searched.
