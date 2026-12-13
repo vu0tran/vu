@@ -103,7 +103,7 @@ jobs:
           echo "suites: $GATE_SUITES"
           tests/gate.sh 2>&1 | tee gate.log
           tail -1 gate.log | grep -q 'GATE PASSED' || {
-            fails=$(grep -a -A3 'FAIL' gate.log | head -40 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::$fails"; exit 1; }
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
 

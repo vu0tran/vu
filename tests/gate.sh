@@ -60,6 +60,8 @@ export -f suite; export out
 # first (it runs its programs on every core, then checks that take minutes on one), then the shards of
 # the suites that check one program after another
 sharded=(run_differential.sh run_targeted.sh run_loops.sh run_tile.sh)
+# (run_split.sh takes SHARD too: run whole here, in shards on CI)
+shardable=("${sharded[@]}" run_split.sh)
 together=(run_split.sh)
 for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
 together+=(run_cli.sh run_selfhost.sh run_fmt.sh run_arm64.sh run_macos.sh run_json.sh
@@ -71,14 +73,14 @@ alone=(run_net.sh run_tls.sh run_http.sh run_web.sh run_h2.sh run_ws.sh run_pg.s
 if [ -n "$GATE_SUITES" ]; then
   pick() { local u; for u in "$@"; do case " $GATE_SUITES " in *" $u "*) echo "$u" ;; esac; done; }
   # (a sharded suite's shards as named, in any number; named whole, it runs as one unit, SHARD unset)
-  sh_units=$(for u in $GATE_SUITES; do for s in "${sharded[@]}"; do case "$u" in ("$s"|"$s@"*of*) echo "$u" ;; esac; done; done)
+  sh_units=$(for u in $GATE_SUITES; do for s in "${shardable[@]}"; do case "$u" in ("$s"|"$s@"*of*) echo "$u" ;; esac; done; done)
   together=($(pick "${together[@]}" | grep -v @) $sh_units); alone=($(pick "${alone[@]}"))
   unknown=$(for u in $GATE_SUITES; do case " ${together[*]} ${alone[*]} " in (*" $u "*) ;; (*) echo "$u" ;; esac; done)
   [ -z "$unknown" ] || { echo "GATE FAILED: GATE_SUITES names no suite of the gate: $unknown"; exit 1; }
 fi
 [ ${#together[@]} -gt 0 ] && printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
 # a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
-for s in "${sharded[@]}"; do
+for s in "${shardable[@]}"; do
   units=(); for u in "${together[@]}"; do [ "${u%@*}" = "$s" ] && [ "$u" != "$s" ] && units+=("$u"); done
   [ ${#units[@]} -gt 0 ] || continue
   rc=0; t=0; a=0; b=0; c=0
@@ -116,7 +118,7 @@ for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run
   if [ "${GATE_NO_SKIPS:-0}" = 1 ] && echo "$r" | grep -a -q -E '^[0-9]+ passed.*skipped|^skipped:|smoke test only'; then
     fail=1; echo "  FAIL: skipped (GATE_NO_SKIPS): $(echo "$r" | grep -a -E 'skipped|smoke test only' | head -2 | tr '\n' ' ')"
   fi
-  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 '^FAIL' | head -20; }
+  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 -E '^(FAIL|BAD|WARN)' | head -20; }
 done
 if [ -n "$VU_CACHE" ]; then
   # the next gate replays what this one built; entries this one didn't use go
