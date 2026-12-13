@@ -19,7 +19,27 @@ on:
 permissions:
   contents: read
 jobs:
+  # which groups a pull request needs, from the files it changes (tests/ci_select.py): docs only, none;
+  # only tool folders (golint/, ts/, ...), core; anything else, or a push or a manual run, every group
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      groups: ${{ steps.select.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: select
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            g=$(python3 tests/ci_select.py "${{ github.event.pull_request.base.sha }}") || g=all
+          else g=all; fi
+          echo "groups: $g"
+          echo "groups=$g" >> "$GITHUB_OUTPUT"
   test:
+    needs: changes
+    if: needs.changes.outputs.groups != '[]'
     name: ${{ matrix.group }} (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -27,7 +47,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
         # (the targeted tests and the split builds are the longest steps: each runs as 3 jobs, so the run
         # takes as long as the longest of the others, not their sum)
-        group: [core, services, mcp, fetch, split, targeted2, targeted3, split2, split3]
+        # (a pull request runs only the groups it needs: the list, or 'all' for this one)
+        group: ${{ needs.changes.outputs.groups == 'all' && fromJSON('["core", "services", "mcp", "fetch", "split", "targeted2", "targeted3", "split2", "split3"]') || fromJSON(needs.changes.outputs.groups) }}
         exclude:
           - os: macos-15
             group: fetch
