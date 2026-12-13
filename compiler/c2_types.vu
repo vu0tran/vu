@@ -275,6 +275,7 @@ type G:
   memo_first: {Str: Bool} = {}
   memo_cg: {Str: [Str]} = {}     # the call graph memo_first_prepare made, for memo_pass   # recursions the default cache will take, not forked (memo_first_prepare)
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
+  memo_inv: {Str: [Int]} = {}   # a recursion cached by default within each outer call: the parameters its own calls pass on as they are, left out of the key (memo_inv_find)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
   memo_decls_t: [Str] = []  # ... a cache whose result is a struct or enum: after the program's types
   tcache: {Int: Str} = {}

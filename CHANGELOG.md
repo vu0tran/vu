@@ -18170,6 +18170,298 @@ list by the same counter, a bound in a var that changes, the ordinary copy for a
 Python, sanitizers clean. A loop to `..=n` one past the end, and `j - a` with a = 1, still stop at the
 first index out of range. Nothing found. Tests 5462, 5463, 5464.
 
+## fs.read on macOS: at most 2 threads opening files at once (branch vu-speed10)
+
+vknip on a generated monorepo (genmono.py 100 300 0: 32,944 files) spent more CPU in the kernel than
+in its own code: 6.3 s of system time against 1.5 s of user time for 1.0 s of wall time, on the M1 Max
+with 10 task threads. The profile put it in `open`: macOS serializes it in the kernel, so each open
+gets dearer the more threads open files at once (934 samples in `open` on 1 thread, 3,819 on 10),
+and vknip with 4 threads (0.78 s) beat it with all 10 (0.89 s).
+
+`fs.read` now lets at most 2 threads open files at once on macOS (a dispatch semaphore, no system
+call when nobody waits). It's only a hint: a thread that has waited 10 ms opens anyway, so an open
+that blocks, such as a FIFO's with no writer yet, can't hold up the program's other reads (checked
+with a cap of 1 and a FIFO left waiting: the other read went ahead after 15 ms). `VU_OPEN_GATE=n`
+sets the number, 0 lifts it. Linux's open scales with threads: no cap there.
+
+vknip, 10 runs alternated, medians (the machine loaded by other sessions, load average about 10):
+
+| | no cap | cap of 2 (now the default) |
+|---|---|---|
+| wall | 1.01 s | **0.88 s** (-13%) |
+| CPU (user + system, with vknip's node processes) | 7.5 s | **4.6 s** (-39%) |
+
+Same output. A cap of 1 used the least CPU (4.2 s) but no less wall time than none; a waiting
+loop of `sched_yield` instead of the semaphore was as fast but used more CPU.
+
+Also on this branch: `http` (the standard module) asks for the client's address once a connection
+instead of once a request (a `getpeername` and a formatting: 9% of the hello server's samples on
+the M1), and a bench-http workflow runs bench/http with the servers on 1 and then 2 cores of their
+own and wrk on the other two. Its first run (Linux, 4 vCPUs), requests a second:
+
+| | hello, 1 thread | hello, 2 | json, 1 thread | json, 2 |
+|---|---|---|---|---|
+| EPYC 9V74: vu / vustd | 131,988 / 120,962 | 195,590 / 184,094 | 66,417 / 62,418 | 89,962 / 82,842 |
+| EPYC 9V74: Go raw / net/http | 113,982 / 71,485 | 189,333 / 101,855 | 15,397 / 12,280 | 20,212 / 16,003 |
+| Neoverse-N2: vu / vustd | 141,411 / 123,427 | **314,558** / 288,605 | 60,395 / 49,892 | 127,603 / 112,037 |
+| Neoverse-N2: Go raw / net/http | 129,102 / 58,576 | 280,460 / 111,128 | 13,924 / 10,620 | 27,549 / 19,015 |
+
+On Linux Vu gets faster with a second thread (1.5x to 2.2x), unlike on the M1, where local TCP in
+the kernel gets dearer per call with more threads (Go's too).
+
+**Attack rounds.** 16 tasks reading 200 files and 50 missing ones each, every read checked against
+its own file's text, under the sanitizers; a FIFO's open left blocking with a cap of 1. Nothing
+found in the cap. Found on the way, older than it and not fixed here: a task whose `fs.read` blocks
+(a FIFO with no writer) blocks every task on its thread, the main one too when it lands there. Test
+5465.
+## Optimized builds on Linux use clang when it's installed (branch vu-clang-linux)
+
+`vu build` on Linux compiled with `cc` (gcc, on most systems) unless `CC` said otherwise; quick
+builds already used clang when it was there. Now optimized builds do too, with the same exceptions:
+OpenMP par loops (`VU_PAR_OMP=1`), the sanitizers, WebAssembly, libraries, and C nested 200 deep or
+more. `CC=gcc` keeps gcc. macOS is unchanged (its `cc` is clang).
+
+bench-cflags on GitHub's runners (4 vCPUs; medians of alternated runs; Rust 1.85 for reference):
+
+| program | EPYC 9V74, clang vs gcc | Neoverse-N2, clang vs gcc (instructions) |
+|---|---|---|
+| the compiler checking itself | -6.2% | -11.9% (-17.8%) |
+| the compiler checking ts/vlint.vu | -9.3% | -12.4% (-16.4%) |
+| n-body | -42.0% (0.727 s; Rust 0.678) | -12.0% (-13.7%) |
+| nsieve | -10.9% | -9.5% (-20.7%) |
+| fannkuch | -9.1% | +5.0% (+5.1%) |
+| spectralnorm | -6.4% | -2.8% (-8.3%) |
+| mandelbrot | -2.7% | +1.8% (-3.2%) |
+| binarytrees | +2.4% | +4.4% (+4.7%) |
+| vlint on ts/probes | -5.7% | -6.4% (-8.3%) |
+| vjq's manual tests | +14.1%, then -4.3% in a second run | +0.9% (-5.4%) |
+
+Outputs: every program's the same with either compiler. vlint's differed only in its last line,
+"Finished in N ms" (checked with the diff the bench printed for a second run). Building the compiler
+itself took 7% longer with clang on the EPYC and 19% less on the N2.
+
+## Memoizing recursions that pass their Strs and lists on: keyed within each outer call (branch vu-memo-more)
+
+The default cache (no `--memo-*`) didn't take the most common shape of a recursion with overlapping
+subproblems: one that indexes into Strs or lists it passes on unchanged, `ed(a, b, i + 1, j)`,
+`best(items, i + 1, cap - items[i].w)`, `wb(text, dict, i + w.len)`. A Str argument was hashed and
+compared by its bytes on every lookup (so a recursion passing its Str on unchanged wasn't taken), and a
+list of anything but numbers, a struct holding a Str or a list, or a map couldn't be a key at all.
+`ed` was forked onto threads instead.
+
+Now such a recursion is cached keyed within each call from outside (`memo_inv_find` in c5_build.vu):
+
+- The parameters every call of itself passes on by their own names (`a`, `b`, `items`) are left out of
+  the key. Within one call from outside they are the same values all the way down, and the function
+  is pure, so nothing can change them. They can be any plain data: a `[[Int]]` grid, a list of structs,
+  a struct of Strs and lists, a map, an enum with payloads, a `Str?` (no handle, function or channel
+  anywhere in it). They're never hashed, copied or compared.
+- What the key has instead is the outer call's number. `fn_f`, which every other caller reaches, takes
+  a new number from a per-thread counter (`vu_am_gnext`), makes it current (`vu_am_gcur`), runs the body
+  and puts the previous number back. The body's own calls of `f` go to `fn_f__mi`, the cache, whose key is
+  the current number and the other arguments. A call through another function (`f` calling `g` calling
+  `f` on other Strs) is an outer call with a number of its own, and the number before it is back in
+  place when it returns. Numbers are never given out twice, so an entry from one outer call never
+  matches in another; old entries are evicted as any are. The counters and the caches are per
+  thread, and a task that has started never moves to another thread. A panic caught on its way out (a
+  par chunk run again, an exported function's error) can leave a number current that isn't put back;
+  it's never read, since the body only runs under an outer call that set its own (reasoned, not tested).
+- Taken only when the calls can meet again: every other argument is a parameter plus or minus
+  something, a literal, a variant or a struct of such (`memo_step`), and either two calls of itself
+  pass different arguments or one is in a loop. A walk down a list (`f(xs, i + 1)` in two branches),
+  over a tree (`has_call(l, l.t.nd[n].a)`, `f(h, 2 * i + 1)`) or over a type's text
+  (`c_align(g, inner_of(t))`) reaches each argument once in an outer call, and isn't taken: the first
+  version took 33 of vlint's functions and 25 of vgolint's, mostly AST walks, each paying a window of
+  lookups and a 640 KB table per thread before its cache turned itself off. Now the cached sets of
+  vlint (8 by the report), vgolint (5), vknip (4), vtsc (8) and the compiler's own source (3) are what
+  they were, and their C is unchanged. A changed Str argument keeps the old rule (keyed by its bytes,
+  so calls from outside can meet again: `lev(a[1..a.len], b)`).
+- 16,384 entries a thread (a DP's table), no level shared between threads (the number is the
+  thread's own), the usual off switch. Training and `--memo-force` are unchanged (full keys).
+
+Measured (M1 Max, shared machine, median of 5 alternated runs, instructions from `/usr/bin/time -l`),
+bench/memo, the same output:
+
+| | before | after |
+|---|---|---|
+| 1: edit distance, 4,000 word pairs, `ed(a, b, i, j)` | 13.12 G, 0.86 s (forked) | 0.107 G, 0.01 s |
+| 2: word-break parser, `wb(text, dict, i)`, 26 | 20.01 G, 1.50 s | 0.036 G, 0.00 s |
+
+The first is below both the trained build's 0.51 G (which hashes both words at every lookup) and
+the hand-written Rust HashMap memo's 0.17 G in the round 39 table. Peak memory 1.9 -> 2.2 MB and 1.5
+-> 2.0 MB. Compiling vlint (C not compiled) 35.7 G instructions before, 35.3 G after.
+
+**Attack rounds.** Round 1 (memo tests 27 and 28, values from Python models with `lru_cache`: edit
+distance with an outer call made from inside the recursion through a helper on other Strs, a knapsack
+over a list of structs changed between outer calls and shortened, a grid of costs changed between
+calls, a word-break parser calling itself in a loop over a list of Strs changed between calls, a
+struct of Strs and lists, an enum with payloads, a `Str?` nil and not, a Str result, 6 tasks and a par
+loop under TSan, a split build): every value right, but the survey of the tools found the AST walks
+above taken (fixed: `memo_step` and the different-arguments rule), and type-text walks with a changed
+Str taken within outer calls, where keyed across calls was the better cache (fixed: not taken). Round 2
+(memo test 29): named arguments in another
+order (not taken this way), a struct holding a channel (not taken), 200,000 calls deep (fits as
+uncached), an overflow deep in an outer call after others filled the cache (the same panic, line and
+output), a function in a module: nothing found. Round 3 (a module's function calling itself as a
+method): found a real bug. A function `dp.ed` is `dp__ed` to the compiler, and the check for a call of
+itself as a method compared the method's name, `ed`, with `dp__ed`, so `b.ed(a, 1, 2)` (the Strs
+swapped) wasn't seen as a call of itself at all, and its C call was sent to the cache like the others:
+a swapped call could have read entries made for the other order. Now a method call `x.f(...)` (and a
+bare `f`) is matched by the function's own name too, and counts as a call with `x` its first argument:
+the swapped one keeps `ed` out, and one passing its receiver on (`self.best(r + 1, c)`,
+`a.ed2(b, i + 1, j)`) is taken. tests/modules/69_memo_method_self, memo test 29 (`best`, `m1`).
+Operators and interface implementations, whose calls aren't calls by name, are now left out too
+(none could qualify, having no call of themselves by name; the guard is for later). Round 4 (memo test
+30): a call of itself as an argument (`nest(xs, nest(xs, i + 1, j), j + 1)`: not taken), a cached one
+from two tasks at once and from main under TSan, against Python: nothing found. The memo suite 30 of 30; the targeted tests matching memo, fj, fork, recur, pure, once and comptime 110 of
+110.
+
+The gate on this Mac: the targeted suite 1,951 of 1,951, the memo suite, run_mt (122), differential
+(one program different in the gate, under load; 1,078 of 1,078 identical when run again alone; the
+only targeted program whose C changed, 1779, identical every time). It printed GATE FAILED for suites
+that fail the same way on main here today, in the gate run on main's compiler at the same time:
+AddressSanitizer refusing `detect_leaks` on macOS (run_modules, run_ffi, run_json), `--static` (run_cli)
+and selfhost's r22_13_chain_20000. CI is the check for those.
+
+## vgolint: contextcheck, embedlit and the settings that were ignored without a word (branch vu-golint-dropin)
+
+Goal: a team's own `.golangci.yml` gives the same output with vgolint as with golangci-lint 2.14.0.
+To find what real configs use, 247 `.golangci.*` files in the module cache were read; 79 are valid
+v2 configs (golangci-lint 2.14.0's `linters -c` accepts them). By use in those 79: contextcheck is
+enabled in 28 and modernize in 31; errcheck's `check-type-assertions` is set in 4 and `check-blank`
+in 1; unused's settings, `http-status-code-whitelist` and unqueryvet's unported settings in none.
+
+- **contextcheck** (kkHAIKE/contextcheck v1.1.6), the one linter of 2.14.0 vgolint didn't have, is
+  `t2_ctxcheck.vu` on the go/ssa port. Its facts cross packages the way golangci-lint's do: an
+  imported package in the main module gets them when its path's root (getPkgRoot: the first three
+  segments) is one of the linted packages' roots, worked out once per run from its bodies. A
+  package that doesn't import `context` itself gets no facts and no reports (buildssa creates only
+  the direct imports, so contextcheck doesn't find `context.Context`); the same goes for
+  `net/http` and the handler rules. Found on the way: depbody packages check their bodies lazily,
+  so the facts' SSA build first asks for every body (`tc.check_bodies`).
+- **modernize's embedlit**, its 26th analyzer (`T{U: U{f: v}}` to `T{f: v}`, and `t.f = v` after
+  `t := T{...}` moved into the literal; files at go1.27 or later), with its fixes.
+- **errcheck's `check-blank`, `check-type-assertions` and `verbose`** (v1.20.0's visitor:
+  checkAssignment, the type assertion's report, FuncName in the message) were read and ignored
+  without a warning; they are ported.
+- **staticcheck's `http-status-code-whitelist`** (ST1013) was ignored; it is read now, and ST1013
+  carries its fix ("Use http.X instead of N"), so `--fix` and the JSON's SuggestedFixes match.
+- What still isn't ported now says so: unused's six settings when set to other than their
+  defaults, and unqueryvet's `check-n1` (vgolint looked for a key named `check-n1-queries`, which
+  golangci-lint doesn't have) and `custom-rules`, give the "settings not implemented yet" warning
+  and fail strict runs (`CI=true`, `VGOLINT_REQUIRE_ALL`); ineffassign's `check-escaping-errors: true` too.
+- `golint/tools/parity.sh DIR ARGS...` runs both tools (text, then JSON) and compares stdout, stderr
+  and the exit code. Two new `tools/fixcases` (embedlit, ST1013 with a whitelist), their expected
+  files from golangci-lint.
+
+Checked against golangci-lint 2.14.0 (`--max-same-issues 0 --max-issues-per-linter 0`, a fresh
+cache each run): contextcheck on its own testdata, golangci-lint's, and cross-package cases
+(closures, methods, recursion, `go`/`defer`, http handlers, `//nolint`, external tests, a module
+with a two-segment path): 35 issues, text and JSON the same except one JSON Offset in a cgo file
+(a known vgolint-wide gap); on ten modules from the module cache whose dependencies are all there
+(expr, goccy/go-json, goccy/go-yaml, growthbook, lib/pq, go-openai, wazero, go-sse, chi, gorilla/mux):
+all the same (69 issues in all). go-json differed at first (2 issues golangci-lint doesn't give),
+which found the direct-import rule. errcheck: 5 configs over the settings' combinations, 23 to 39
+issues each, the same. embedlit: x/tools' testdata (36 issues) and a file of combine cases, the same
+issues and the same files after `--fix`. ST1013 with and without a whitelist, the same, `--fix` too.
+`tools/variants.sh` finds nothing; `tools/fixtest.sh`: 13 passed.
+
+Still not done, by use in the 79 configs: **wsl** (the deprecated v4 linter, enabled in 18; vgolint
+skips it with a warning), gocritic's ruleguard (3), and contextcheck's facts for a package in
+another module under the same root.
+
+## vgolint: wsl, the deprecated v4 linter (branch vu-golint-wsl4)
+
+`wsl` (bombsimon/wsl v4.7.0, which golangci-lint 2.14.0 still runs, deprecated in favor of
+wsl_v5) was the most used linter vgolint didn't have: enabled in 18 of the 79 real configs (wsl_v5
+in 8). Enabling it gave the skipped-linter warning. It's ported now (`golint/t2_wsl4.vu`): the
+processor's rules over fparse's go/ast tree, with ast.NewCommentMap's grouping for the comments
+it looks past, its fixes (a blank line added or removed), every setting, and the generated files
+it checks (golangci-lint forces `include-generated`). golangci-lint's warnings come too: the
+deprecation, a `[linter]` line for each v4 setting wsl_v5 drops, and the suggested wsl_v5 config
+built from the v4 settings; the `[linter]` lines go to stderr only, as golangci-lint's JSON report
+doesn't keep them. A file that imports "C" is skipped, as wsl skips cgo's output.
+
+Checked against golangci-lint 2.14.0 (fresh cache, no limits): wsl's own default_config testdata
+(140 issues) and every with_config case (12 configs: case trailing whitespace, multi-line
+assigns, assign-and-call, trailing comments, leading whitespace, error checks, short decls,
+strict append, assign-and-anything, declarations, cuddling used in a block, generated files),
+golangci-lint's wsl testdata with its cgo file: stdout, stderr, the JSON report and the exit code
+the same. A new fixcase (`tools/fixcases/wsl4`, err cuddling and case trailing whitespace on):
+the same files after `--fix` and the same output; `tools/fixtest.sh`: 14 passed.
+On aws-sdk-go v1.55.7 (3848 issues): one line differs, where two of wsl's issues share a line and
+uniq-by-line keeps one. wsl reports from a Go map, so which one golangci-lint keeps varies: on
+that package alone it gave vgolint's answer six runs out of six. The other corpus modules weren't
+run (stopped to leave the machine to two gates).
+## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
+
+On this M1 Max, vknip on the generated monorepo (`knip/test/genmono.py DIR 100 300 0`: 32,944 files,
+30,341 of them TypeScript, 400 packages in node_modules) spends its time opening files. Measured with
+a C program: opening a file the process hasn't opened before costs about 27 us (opening the same file
+again 0.8 us, a stat 0.5 us), and reading the 30,341 files took 0.50-1.05 s on 1 to 10 threads, best
+on 2 to 4 (more threads made each open slower). An interposer (`DYLD_INSERT_LIBRARIES`) counted
+vknip's calls, and `sample` showed where they came from:
+
+- **11,002 of its 42,059 opens were repeats.** The root tsconfig.json was opened 1,202 times and each
+  package.json in node_modules about 25 times: each resolver thread's copy of the resolver loads them
+  again, every workspace's dependencies' manifests were read for that workspace (load_dep_meta), and
+  the tsconfig chains and the TypeScript plugin read each workspace's tsconfig and its `extends`.
+  These reads (the resolver's `read_json`, load_dep_meta, tsconfig_chain, typescript_configs) now go
+  through a cache of the run in term_glue.c (`vk_read_meta`; a thread asking for a file another is
+  reading waits for it): 31,759 opens. (vknip writes files only after the analysis, and `--watch`
+  runs each analysis in a process of its own.)
+- **The parse workers opened files themselves.** A worker that asked for a file the 3 read-ahead
+  threads hadn't read yet read it itself, so up to 13 threads opened files at once: 2,078 of 3,956
+  sampled opens were the workers'. Now the speculative parse's queue and the read-ahead are one: the
+  readers read in the queue's order (the first wave's files first), the workers take the files read
+  so far, and on macOS a worker with nothing to take waits for the readers (on Linux, where opens
+  scale, it reads the next file itself, as before). A reader wakes one worker, not all ten. On this
+  machine, workers reading for themselves (the Linux behavior) against waiting: wall 0.895x, CPU
+  0.708x, instructions 1.022x for waiting (10 ABBA pairs).
+- **The readers waited for the workers' lock** (365 ms of waits in a 2 s sample): they now pick files
+  under a lock of their own and claim an entry with a compare-and-swap, and a worker gets a file's
+  text with its index (one lock a file instead of two). Each worker also had its own copy of the
+  30,341 paths; they come from the queue now. The dependencies' manifests are read after the
+  read-ahead starts (with `--performance`, where they're timed, in place as before).
+
+Measured (interleaved runs, medians; the machine was shared with other sessions' builds and tests,
+load average 13 to 140 during this work, so the walls are from the quietest stretch):
+
+| project | before: wall, instructions, CPU | after |
+|---|---|---|
+| genmono 100 300 0 (32,944 files, 10 runs) | 1.268 s, 22.10 G, 7.16 s | 0.856 s, 21.07 G (-4.7%), 4.23 s |
+| the same, 16 ABBA pairs earlier (load 13-20) | | wall 0.766x, CPU 0.710x, instructions 0.943x |
+| genmono 20 100 (2,063 files, no node; 25 runs) | 88.0 ms, 1,405 M | 75.8 ms, 1,293 M (-8.0%) |
+| genmono 5 50 (268 files; 30 runs) | 18.6 ms, 192 M | 18.0 ms, 188 M |
+
+The open count is now close to what the project needs (the 30,341 source files, about 3,500 folders
+listed, 400 manifests), so on this machine the rest of the run is mostly the opens themselves:
+listing the folders while reading files didn't make the two faster than one after the other (C
+program, 3 threads each). On the CI runners (the bench-vknip workflow, genmono 100 300 1000, the
+first of these commits, medians of 7 runs) the walls barely moved, as most of each run there is node
+loading the slow config: x86-64 Linux 1.97 to 1.91 s, ARM64 Linux 1.83 to 1.76 s, macOS (3 cores)
+2.39 to 2.28 s, within each run's spread. The workflow doesn't record CPU time.
+
+**Attack rounds.** The outputs (stdout, stderr, exit code, and for `--fix` the files left behind) of
+the build before and after, compared:
+
+1. Every case of knip/test/cases*.py and random_cases.py (cases12.py needs packages not installed
+   here), each with no options, `--reporter json` and `--production` and its own command lines:
+   732 of 732 identical (a first run found 5 `--fix` differences: the harness ran the second build on
+   the files the first had fixed; it now writes the case again for each run).
+2. Large projects, where the read-ahead runs (1,000 files or more): the generated monorepo, and a
+   1,522-file one with an unreadable file, a 9.6 MB file (past the read-ahead's 8 MB limit), a folder
+   named `dir.ts`, a symbolic link, a BOM and an empty file, all imported. 18 command lines and
+   settings each (`--production`, `--strict`, `-W`, `--jobs 1` and `2`, `--include`, `--isolate-workspaces`,
+   one and 8 readers, `VKNIP_NO_READAHEAD`, `VKNIP_NO_JOIN`, `VKNIP_PRERESOLVE=0`, `VKNIP_OVERLAP=1`...):
+   identical. With a 50,000-byte and a 0 memory cap (`VKNIP_READAHEAD_CAP`, added for this: files past
+   it are the workers'), and with the waves not taking the speculative parse's results (a test build),
+   so the waves' workers take files the queue still gives out: identical.
+3. The Linux behavior (workers reading for themselves) built on macOS with the same tests: identical.
+   ThreadSanitizer builds of both behaviors on both projects, with and without the small cap and the
+   waves not taking the speculative results: no reports.
+
+Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
 ## Medium buffers carved by size class (branch vu-alloc)
 
 The goal was cheaper allocation by default. Profiling came first (M1 Max, instructions retired, medians

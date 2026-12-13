@@ -75,7 +75,14 @@ type Resolver:
   memo: {Str: Str}             # (find_package, to_source and ws_for answers, by their arguments)
   lister: fn(Str) -> [Str] throws  # fs.list (vknip's: each folder read once per run)
   kind: fn(Str) -> Int         # 0 nothing there, 1 a file, 2 a folder
+  reader: fn(Str) -> Str throws  # fs.read of package.json and tsconfig.json files ("\0": read with fs; vknip's: once per run)
   prefer_runtime: Bool = false
+
+# a package.json or tsconfig.json file's JSON (the reader's, else fs's)
+fn read_json(r: Resolver, fs: Fs, path: Str) -> Value:
+  let s = r.reader(path) else return json.Null
+  if s.len == 1 and s[0] == 0: return pkg.read_json(fs, path)
+  return pkg.parse_jsonc(s)
 
 fn exts() -> [Str]:
   return [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts", ".json", ".jsonc"]
@@ -92,7 +99,7 @@ type RootDirs:
   dirs: [Str]
 
 fn new_resolver(root: Str) -> Resolver:
-  return Resolver(root + "", {}, [], "", false, [], {}, {}, {}, -2, false, [], {}, [], [], {}, {}, [], {}, {}, own fn(d: Str) => [], own fn(x: Str) => 0)
+  return Resolver(root + "", {}, [], "", false, [], {}, {}, {}, -2, false, [], {}, [], [], {}, {}, [], {}, {}, own fn(d: Str) => [], own fn(x: Str) => 0, own fn(x: Str) => "\0")
 
 # A resolver for another thread: this one's configuration (what vknip set up: path maps, workspaces,
 # source maps, rootDirs, the compilers' extensions), with its own caches; the tsconfig files it meets
@@ -254,7 +261,7 @@ fn load_dir(var r: Resolver, fs: Fs, p: Str) -> Str:
   if not is_dir(&r, fs, p): return ""
   let pj = join(p, "package.json")
   if real_file(&r, fs, pj):
-    let m = pkg.read_json(fs, r.root + pj)
+    let m = read_json(r, fs, r.root + pj)
     let main = pkg.str_of(pkg.get(m, "main"))
     if main != "":
       let target = join(p, main)
@@ -468,7 +475,7 @@ fn find_package_u(var r: Resolver, fs: Fs, name: Str, from_dir: Str) -> Str:
 # tenth of resolving on large workspaces)
 fn exports_of(var r: Resolver, fs: Fs, dir: Str) -> Value:
   if dir in r.pkgs: return json.copy(r.pkgs[dir])
-  let v = pkg.get(pkg.read_json(fs, r.root + join(dir, "package.json")), "exports")
+  let v = pkg.get(read_json(r, fs, r.root + join(dir, "package.json")), "exports")
   r.pkgs[dir] = json.copy(v)
   return v
 
@@ -721,7 +728,7 @@ fn load_tsc(var r: Resolver, fs: Fs, f: Str) -> Int:
       let st = key.find("*")
       if st >= 0: t.paths.push(PathMap(key[0..st], true, vals, ""))
       else: t.paths.push(PathMap(key + "", false, vals, ""))
-  let top = pkg.read_json(fs, r.root + f)
+  let top = read_json(r, fs, r.root + f)
   let fdir = dirname(f)
   for rf in pkg.items(pkg.get(top, "references")):
     let rp = pkg.str_of(pkg.get(rf, "path"))
@@ -782,7 +789,7 @@ fn tsc_for_file(var r: Resolver, fs: Fs, from: Str) -> Int:
 
 fn tsc_chain(var r: Resolver, fs: Fs, f: Str, var t: Tsc, var paths_dir: Str, var has_paths: Bool, var pm: Value, depth: Int):
   if depth > 8: return
-  let v = pkg.read_json(fs, r.root + f)
+  let v = read_json(r, fs, r.root + f)
   if not pkg.is_obj(v): return
   let dir = dirname(f)
   for e in pkg.strs(pkg.get(v, "extends")):
@@ -796,7 +803,7 @@ fn tsc_chain(var r: Resolver, fs: Fs, f: Str, var t: Tsc, var paths_dir: Str, va
       if pdir != "":
         let sub = e[name.len..e.len]
         if sub == "":
-          let m = pkg.read_json(fs, r.root + join(pdir, "package.json"))
+          let m = read_json(r, fs, r.root + join(pdir, "package.json"))
           var tsc = pkg.str_of(pkg.get(m, "tsconfig"))
           if tsc == "": tsc = "tsconfig.json"
           target = join(pdir, tsc)
