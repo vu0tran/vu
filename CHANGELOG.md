@@ -18170,6 +18170,32 @@ list by the same counter, a bound in a var that changes, the ordinary copy for a
 Python, sanitizers clean. A loop to `..=n` one past the end, and `j - a` with a = 1, still stop at the
 first index out of range. Nothing found. Tests 5462, 5463, 5464.
 
+## Optimized builds on Linux use clang when it's installed (branch vu-clang-linux)
+
+`vu build` on Linux compiled with `cc` (gcc, on most systems) unless `CC` said otherwise; quick
+builds already used clang when it was there. Now optimized builds do too, with the same exceptions:
+OpenMP par loops (`VU_PAR_OMP=1`), the sanitizers, WebAssembly, libraries, and C nested 200 deep or
+more. `CC=gcc` keeps gcc. macOS is unchanged (its `cc` is clang).
+
+bench-cflags on GitHub's runners (4 vCPUs; medians of alternated runs; Rust 1.85 for reference):
+
+| program | EPYC 9V74, clang vs gcc | Neoverse-N2, clang vs gcc (instructions) |
+|---|---|---|
+| the compiler checking itself | -6.2% | -11.9% (-17.8%) |
+| the compiler checking ts/vlint.vu | -9.3% | -12.4% (-16.4%) |
+| n-body | -42.0% (0.727 s; Rust 0.678) | -12.0% (-13.7%) |
+| nsieve | -10.9% | -9.5% (-20.7%) |
+| fannkuch | -9.1% | +5.0% (+5.1%) |
+| spectralnorm | -6.4% | -2.8% (-8.3%) |
+| mandelbrot | -2.7% | +1.8% (-3.2%) |
+| binarytrees | +2.4% | +4.4% (+4.7%) |
+| vlint on ts/probes | -5.7% | -6.4% (-8.3%) |
+| vjq's manual tests | +14.1%, then -4.3% in a second run | +0.9% (-5.4%) |
+
+Outputs: every program's the same with either compiler. vlint's differed only in its last line,
+"Finished in N ms" (checked with the diff the bench printed for a second run). Building the compiler
+itself took 7% longer with clang on the EPYC and 19% less on the N2.
+
 ## Lists that can't overlap, told to gcc: restrict parameters for loops (branch vu-vec)
 
 Two Vu lists never share elements that either of them changes: a view (`xs[a..b]`, `let y = s.field`)
@@ -18199,7 +18225,8 @@ checks), and on clang it slowed n-body (0.357G -> 0.615G instructions at 2M step
 changed what it unrolled). Both honor restrict on a parameter, also once inlined; clang has no nested
 functions, and outlining the loop into a real function would mean passing every variable it touches.
 So for clang (and zig's cc) `vu_rp<n>` is a macro for `((X).data)` and the C means what it did; the
-same macro switch, `VU_RPF`, is 1 for gcc (`VU_CDEFS=VU_RPF=0` turns it off).
+same macro switch, `VU_RPF`, is 1 for gcc (`VU_CDEFS=VU_RPF=0` turns it off). Since optimized builds on Linux now use clang
+when it's installed (above), this is for gcc: `CC=gcc`, or a Linux with no clang.
 
 **Measured** (gcc 14 on the M1, `-O3 -mcpu=native`, `-fopt-info-vec` over the C of the 212 programs in
 examples/ and bench/): loops versioned for possible aliasing 51 -> 43, loops not vectorized because they

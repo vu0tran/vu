@@ -20245,20 +20245,27 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   return div
 
 # ============================================================================ restrict data pointers
-# A loop copy whose C reaches a list only through its elements ((X).data) and its length gets a
-# restrict-qualified copy of the list's data pointer, declared in a block around the loop:
-#   { __typeof__((X).data) restrict vu_rp1 = (X).data; for (...) { ... vu_rp1[i] ... } }
-# so the C compiler knows that stores through it change no other list (and nothing else changes
-# its elements), and needn't check at run time that two lists don't overlap, or give up.
+# A loop copy whose C reaches a list only through its elements ((X).data) and its length gets the
+# list's data pointer as a restrict-qualified parameter: under gcc the loop becomes the body of a
+# nested function, called right there (and inlined), with each list's (X).data replaced by vu_rp<n>:
+#   { inline void vu_rpf3(__typeof__((X).data) restrict vu_rp1, ...) { for (...) { ... vu_rp1[i] ... } }
+#     vu_rpf3((X).data, ...); }
+# so the C compiler knows that stores through one change no other list (and nothing else changes its
+# elements), and needn't check at run time that two lists don't overlap, or give up. gcc and clang
+# both ignore restrict on a local pointer (measured: the same runtime checks either way), and clang has
+# no nested functions: for any other compiler (VU_RPF 0, rt/runtime.c) vu_rp<n> is a macro for
+# ((X).data), and the C means what it did. A row of a list of lists, (*(&(Y).data[IDX])).data, counts
+# as a list when every use of Y in the loop is that one row (or its .len) and nothing changes IDX.
 # It holds in Vu: two variables never share a list's elements unless both only read them (a view,
 # `let y = s.field`, freezes what it views), a `var` argument can't appear twice in a call, closures
-# only read what they capture, and there are no globals. In the C it's checked again, by the text:
-# every use of the list's variable (X's first name) in the loop is a `(X).data` that isn't assigned
-# or have its address taken, or a read of a `.len`; anything else (passing it, &X, a push, a checked
-# index, a tried read) leaves the variable out. So nothing in the loop resizes the list (the copy
-# stays the data pointer) and every access to its elements in the block is through the copy. The
-# copies of loops inside are themselves (X).data, replaced by the outer copy (a pointer based on it).
-# (clang honors a restrict local; gcc only a restrict parameter, CHANGELOG "restrict data pointers")
+# only read what they capture, rows are lists of their own, and there are no globals. In the C it's
+# checked again, by the text: every use of the list's variable (X's first name) in the loop is a
+# `(X).data` that isn't assigned or have its address taken, or a read of a `.len`; anything else
+# (passing it, &X, a push, a checked index, a tried read) leaves the variable out. So nothing in the
+# loop resizes the list and every access to its elements in the function is through the parameter.
+# The parameters of loops inside are themselves (X).data, replaced by the outer one (based on it).
+# Loops that return, jump, or change a variable declared outside them (gcc keeps those in memory)
+# aren't made functions.
 type RstUse:
   li, a, b: Int
   key, root, code: Str
@@ -36606,6 +36613,9 @@ fn cpu_key(fs: Fs, os: Os, flags: [Str]) -> Str:
   return cpu
 
 # How deep the C's brackets nest (strings and characters included: an upper bound).
+fn mac_host(fs: Fs) -> Bool:
+  return fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+
 fn nesting(c: Str) -> Int:
   var d = 0
   var most = 0
@@ -38397,6 +38407,12 @@ fn main(fs: Fs, os: Os):
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
     # gcc (bench/rebuild). (Not for par loops, whose OpenMP clang may lack, or the sanitizers.)
     if quick and not uses_par and not san and not san_pool and not tsan and not wasm and not lib:
+      if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
+    # An optimized build on Linux uses clang too when it's there: its code ran faster on most
+    # programs (x86-64 and arm64: the compiler 6-12%, vlint 6-9%, n-body 12-42%; binarytrees 2-4%
+    # slower), with the same output (bench-cflags, CHANGELOG). Not for OpenMP par loops
+    # (VU_PAR_OMP=1), the sanitizers, or C nested 200 deep or more (clang's parser). CC=gcc keeps gcc.
+    elif not quick and not mac_host(fs) and not (uses_par and os.env("VU_PAR_OMP") == "1") and not san and not san_pool and not tsan and not wasm and not lib:
       if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
   var argl = [cc, "-std=gnu11", "-fwrapv", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", "-w"]
   # clang stops at 256 nested brackets, which a long chain of operators passes (a + b + ... in
