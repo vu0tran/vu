@@ -321,3 +321,9 @@ vu_str vg_read_stdin(void) {
     free(buf);
     return s;
 }
+
+/* fs.read lets 2 threads open files at once on macOS by default (its kernel serializes open). For a
+   search, which does little per file, more at once pays: on a 10-core M1 Max over this repository
+   (8,400 files), 2 took 0.127 s and 0.34 CPU-seconds, 4 took 0.106 s and 0.51, 6 took 0.100 s and
+   0.53 (rg: 0.111 s, 0.88). VU_OPEN_GATE set by the user still wins. */
+__attribute__((constructor)) static void vg_gate(void) { setenv("VU_OPEN_GATE", "6", 0); }
