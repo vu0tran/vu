@@ -26,7 +26,7 @@ fn suite() -> [Str]:
   return ["any", "atomictypes", "embedlit", "errorsastype", "forvar", "importcomment", "mapsloop", "minmax", "newexpr", "omitzero", "plusbuild", "rangeint", "reflecttypeassert", "reflecttypefor", "slicesbackward", "slicesclip", "slicescontains", "slicessort", "stditerators", "stringscut", "stringscutprefix", "stringsseq", "stringsbuilder", "testingcontext", "unsafefuncs", "waitgroupgo"]
 
 fn done() -> [Str]:
-  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators", "stringsbuilder", "stringscut"]
+  return ["any", "forvar", "importcomment", "minmax", "newexpr", "plusbuild", "errorsastype", "reflecttypeassert", "rangeint", "slicesbackward", "slicesclip", "slicessort", "stringsseq", "unsafefuncs", "waitgroupgo", "omitzero", "reflecttypefor", "testingcontext", "slicescontains", "mapsloop", "stringscutprefix", "atomictypes", "stditerators", "stringsbuilder", "stringscut", "embedlit"]
 
 type Md:
   pi: Int
@@ -111,6 +111,7 @@ fn modernize(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
   for x in w.parent: par.push(x)
   var md = Md(pi, ns, par, wpos, wsize, fver, false, {}, false, {}, -1, fparse.new_ft(), {})
   if "any" in on: m_any(&g, fs, &l, &md)
+  if "embedlit" in on: embedlit(&g, fs, &l, p, &md)
   if "importcomment" in on: importcomment(g, &l, p, roots)
   if "rangeint" in on: rangeint(&g, fs, &l, p, &md)
   if "forvar" in on: forvar(g, &l, p, md)
@@ -3485,3 +3486,248 @@ fn sc_one(var g: tc.Prog, fs: Fs, var l: L, var md: Md, pk: Str, fname: Str, cal
       eds.push(ed(g.pk[pi].t.end[sub], g.pk[pi].t.end[sub], "}}"))
   counts[skey] = cnt + 1
   report(&l, fi, g.pk[pi].t.pos[g.pk[pi].t.a[call]], "stringscut", pk + "." + fname + " can be simplified using " + pk + "." + repl, fix_json("Simplify " + pk + "." + fname + " call using " + pk + "." + repl, eds))
+
+# ---- embedlit (go1.27: T{U: U{f: v}} -> T{f: v}; t := T{...}; t.x = v -> t := T{..., x: v})
+
+fn embedlit(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, var md: Md):
+  let pi = md.pi
+  for n in md.nodes:
+    if g.pk[pi].t.k[n] != ast.N_COMPOSITE: continue
+    let par = md.par[n]
+    if par > 0 and g.pk[pi].t.k[par] == ast.N_KEYVALUE and g.pk[pi].t.b[par] == n: continue
+    let fi = g.pk[pi].t.file[n]
+    if md.fver[fi] < 27: continue
+    if not el_unnest(&g, fs, &l, p, md, n): el_combine(&g, fs, &l, p, md, n)
+
+# comments overlapping start..end (astutil.Comments: one ending at start or starting at end counts)
+fn el_comments(p: pkg.Pkg, fi: Int, start: Int, end: Int) -> Bool:
+  let cm = p.comments[fi]
+  var i = 0
+  while i < cm.len:
+    if cm[i + 1] >= start and cm[i] <= end: return true
+    i += 3
+  return false
+
+fn el_lbrace(t: ast.Ast, src: Str, lit: Int) -> Int:
+  if t.a[lit] > 0: return lbrace_after(src, t.end[t.a[lit]])
+  return lbrace_after(src, t.pos[lit])
+
+# token.File.LineCount and LineStart (lines start after each line break but one ending the file)
+fn el_line_count(src: Str) -> Int:
+  var n = 1
+  for i in 0..src.len:
+    if src[i] == '\n' and i + 1 < src.len: n += 1
+  return n
+
+fn el_struct_lit(var g: tc.Prog, fs: Fs, pi: Int, lit: Int) -> Bool:
+  let lt = ty(&g, fs, pi, lit)
+  var u = tc.under(&g, fs, lt)
+  if u > 0 and g.tk[u] == tc.TY_PTR: u = tc.under(&g, fs, g.ta[u])
+  return u > 0 and g.tk[u] == tc.TY_STRUCT
+
+# keyedField: the field kv's key names, -1 for none
+fn el_keyed_field(var g: tc.Prog, fs: Fs, pi: Int, lit: Int, kv: Int) -> Int:
+  let k = g.pk[pi].t.a[kv]
+  if g.pk[pi].t.k[k] != ast.N_IDENT: return -1
+  if not el_struct_lit(&g, fs, pi, lit): return -1
+  let o = g.pk[pi].use[k]
+  if o < 0 or g.ok[o] != tc.O_VAR: return -1
+  return o
+
+fn el_same_obj(g: tc.Prog, a: Int, b: Int) -> Bool:
+  if a == b: return true
+  if a < 0 or b < 0: return false
+  return g.oorig[a] >= 0 and g.oorig[a] == g.oorig[b]
+
+# isEmbeddedFieldLit: the inner literal of kv "U: U{...}" whose type can go, -1 for none
+fn el_embedded_lit(var g: tc.Prog, fs: Fs, pi: Int, top: Int, lit: Int, kv: Int) -> Int:
+  let o = el_keyed_field(&g, fs, pi, lit, kv)
+  if o < 0 or g.orecv[o] != 1: return -1
+  let inner = g.pk[pi].t.b[kv]
+  if g.pk[pi].t.k[inner] != ast.N_COMPOSITE: return -1
+  let elts = ast.items(g.pk[pi].t, g.pk[pi].t.b[inner])
+  if elts.len == 0: return -1
+  for e in elts:
+    if g.pk[pi].t.k[e] != ast.N_KEYVALUE: return -1
+    let fo = el_keyed_field(&g, fs, pi, inner, e)
+    if fo < 0: return -1
+    let name = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[e]]] + ""
+    let r = tc.lookup_fm(&g, fs, top, name)
+    if r.len < 3 or not el_same_obj(g, r[0], fo): return -1
+  return inner
+
+fn el_unnest(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, md: Md, lit: Int) -> Bool:
+  let top = ty(&g, fs, md.pi, lit)
+  var reported = false
+  el_check_lit(&g, fs, &l, p, md, top, lit, &reported)
+  return reported
+
+fn el_check_lit(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, md: Md, top: Int, lit: Int, var reported: Bool):
+  let pi = md.pi
+  let fi = g.pk[pi].t.file[lit]
+  let src = p.srcs[fi]
+  let elts = ast.items(g.pk[pi].t, g.pk[pi].t.b[lit])
+  for i in 0..elts.len:
+    let kv = elts[i]
+    if g.pk[pi].t.k[kv] != ast.N_KEYVALUE: continue
+    let inner = el_embedded_lit(&g, fs, pi, top, lit, kv)
+    if inner < 0: continue
+    let ielts = ast.items(g.pk[pi].t, g.pk[pi].t.b[inner])
+    let closing = g.pk[pi].t.end[ielts[ielts.len - 1]]
+    let ilb = el_lbrace(g.pk[pi].t, src, inner)
+    let irb = g.pk[pi].t.end[inner] - 1
+    let kpos = g.pk[pi].t.pos[kv]
+    if el_comments(p, fi, kpos, ilb + 1) or el_comments(p, fi, closing, irb + 1): continue
+    var start = kpos
+    var end = ilb + 1
+    let lines = p.lines[fi]
+    let cur = pkg.line_of(lines, kpos)
+    var prev = 0
+    if i == 0: prev = pkg.line_of(lines, el_lbrace(g.pk[pi].t, src, lit))
+    else: prev = pkg.line_of(lines, g.pk[pi].t.end[elts[i - 1]])
+    if prev < cur and cur < el_line_count(src) and pkg.line_of(lines, g.pk[pi].t.pos[ielts[0]]) > cur:
+      let ls = lines[cur - 1]
+      let nls = lines[cur]
+      if not el_comments(p, fi, ls, nls):
+        start = ls
+        end = nls
+    let key = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[kv]]] + ""
+    report(&l, fi, kpos, "embedlit", "embedded field type can be removed from struct literal", fix_json("Remove embedded field type " + key, [ed_del(start, end), ed_del(closing, irb + 1)]))
+    reported = true
+    el_check_lit(&g, fs, &l, p, md, top, inner, &reported)
+
+# LookupFieldOrMethod's field and index path (as the fields walked: embedded ones, then the field),
+# and whether it goes through an embedded pointer; [] for none (or a method)
+fn el_field_path(var g: tc.Prog, fs: Fs, t: Int, name: Str, var indirect: Bool) -> [Int]:
+  indirect = false
+  let r = tc.lookup_fm(&g, fs, t, name)
+  if r.len < 3 or r[2] != tc.S_FIELD: return []
+  var path: [Int] = []
+  for i in 3..r.len:
+    path.push(r[i])
+    let ft = tc.obj_type(&g, fs, r[i])
+    if ft > 0 and g.tk[ft] == tc.TY_PTR: indirect = true
+  path.push(r[0])
+  return path
+
+fn el_conflicts(a: [Int], b: [Int]) -> Bool:
+  let n = a.len if a.len < b.len else b.len
+  for i in 0..n:
+    if a[i] != b[i]: return false
+  return true
+
+fn el_uses(g: tc.Prog, md: Md, n: Int, o: Int) -> Bool:
+  for x in kids(md, n):
+    if g.pk[md.pi].t.k[x] == ast.N_IDENT and x < g.pk[md.pi].use.len and g.pk[md.pi].use[x] == o: return true
+  return false
+
+fn el_combine(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, md: Md, lit: Int):
+  let pi = md.pi
+  let elts = ast.items(g.pk[pi].t, g.pk[pi].t.b[lit])
+  for e in elts:
+    if g.pk[pi].t.k[e] != ast.N_KEYVALUE: return
+  let par = md.par[lit]
+  if par <= 0: return
+  var lhs = -1
+  var cur = -1
+  if g.pk[pi].t.k[par] == ast.N_ASSIGN:
+    var in_rhs = false
+    for x in ast.items(g.pk[pi].t, g.pk[pi].t.b[par]):
+      if x == lit: in_rhs = true
+    if not in_rhs: return
+    let lh = ast.items(g.pk[pi].t, g.pk[pi].t.a[par])
+    if lh.len != 1: return
+    if g.pk[pi].t.k[lh[0]] == ast.N_IDENT:
+      lhs = lh[0]
+      cur = par
+  elif g.pk[pi].t.k[par] == ast.N_VALUESPEC:
+    var in_vals = false
+    if g.pk[pi].t.c[par] > 0:
+      for x in ast.items(g.pk[pi].t, g.pk[pi].t.c[par]):
+        if x == lit: in_vals = true
+    if not in_vals: return
+    let names = ast.items(g.pk[pi].t, g.pk[pi].t.a[par])
+    if names.len != 1: return
+    lhs = names[0]
+    var x = md.par[par]
+    while x > 0 and g.pk[pi].t.k[x] != ast.N_DECLSTMT: x = md.par[x]
+    if x > 0:
+      let gd = g.pk[pi].t.a[x]
+      if g.pk[pi].t.k[gd] == ast.N_GENDECL and ast.count(g.pk[pi].t, g.pk[pi].t.a[gd]) == 1: cur = x
+  else: return
+  if lhs < 0 or cur < 0: return
+  let lt = ty(&g, fs, pi, lit)
+  if lt <= 0: return
+  let tobj = g.pk[pi].use[lhs]
+  var paths: [[Int]] = []
+  for e in elts:
+    let k = g.pk[pi].t.a[e]
+    if g.pk[pi].t.k[k] != ast.N_IDENT: return
+    var ind = false
+    let path = el_field_path(&g, fs, lt, g.pk[pi].t.names[g.pk[pi].t.s[k]] + "", &ind)
+    if path.len == 0: return
+    paths.push(path)
+  var first = -1
+  var last = -1
+  var has_emb = false
+  var stmts: [Int] = []
+  let block = md.par[cur]
+  if block <= 0: return
+  var st = siblings(g.pk[pi].t, block, cur)[1]
+  while st > 0:
+    if g.pk[pi].t.k[st] != ast.N_ASSIGN: break
+    let tok = g.pk[pi].t.f[st]
+    if ast.count(g.pk[pi].t, g.pk[pi].t.a[st]) != 1 or not (tok == scan.T_ASSIGN or tok == scan.T_DEFINE): break
+    let ex = ast.item(g.pk[pi].t, g.pk[pi].t.a[st], 0)
+    if g.pk[pi].t.k[ex] != ast.N_SELECTOR: break
+    let sx = g.pk[pi].t.a[ex]
+    if g.pk[pi].t.k[sx] != ast.N_IDENT or g.pk[pi].use[sx] != tobj or tobj < 0: break
+    var ind = false
+    let path = el_field_path(&g, fs, lt, g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[ex]]] + "", &ind)
+    if path.len == 0 or ind: break
+    var conflict = false
+    for q in paths:
+      if el_conflicts(q, path): conflict = true
+    if conflict: break
+    if g.orecv[path[path.len - 1]] == 1 or path.len > 1: has_emb = true
+    if ast.count(g.pk[pi].t, g.pk[pi].t.b[st]) < 1: break
+    let rhs = ast.item(g.pk[pi].t, g.pk[pi].t.b[st], 0)
+    if el_uses(g, md, rhs, tobj): break
+    paths.push(path)
+    if first < 0: first = st
+    last = st
+    stmts.push(st)
+    st = siblings(g.pk[pi].t, block, st)[1]
+  if first < 0 or not has_emb: return
+  let fi = g.pk[pi].t.file[lit]
+  let src = p.srcs[fi]
+  let rb = g.pk[pi].t.end[lit] - 1
+  var trailing = false
+  if elts.len > 0:
+    let le = g.pk[pi].t.end[elts[elts.len - 1]]
+    let cm = p.comments[fi]
+    var i = le
+    while i < rb:
+      var in_cm = false
+      var j = 0
+      while j < cm.len:
+        if i >= cm[j] and i < cm[j + 1]: in_cm = true
+        j += 3
+      if not in_cm and src[i] == ',': trailing = true
+      i += 1
+  var eds: [Ed] = []
+  if elts.len > 0 and not trailing: eds.push(ed(rb, rb + 1, ","))
+  else: eds.push(ed_del(rb, rb + 1))
+  for si in 0..stmts.len:
+    let a = stmts[si]
+    let ex = ast.item(g.pk[pi].t, g.pk[pi].t.a[a], 0)
+    eds.push(ed_del(g.pk[pi].t.pos[a], g.pk[pi].t.pos[g.pk[pi].t.b[ex]]))
+    let tokp = next_tok(src, g.pk[pi].t.end[ex])
+    eds.push(ed(g.pk[pi].t.end[ex], tokp + 1, ":"))
+    if si > 0:
+      let pe = g.pk[pi].t.end[stmts[si - 1]]
+      eds.push(ed(pe, pe, ","))
+    if a == last:
+      let ae = g.pk[pi].t.end[a]
+      eds.push(ed(ae, ae, "}}"))
+  report(&l, fi, g.pk[pi].t.pos[lit], "embedlit", "embedded field assignment can be moved to struct literal", fix_json("Move embedded field assignment to struct literal", eds))

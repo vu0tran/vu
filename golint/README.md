@@ -587,7 +587,7 @@ how often the 248 configs of the 500 most-starred Go repositories on GitHub (sta
 | ineffassign | 210 | yes |
 | staticcheck | 206 | all 161 of v0.8.1's checks, as staticcheck v0.8.1 has them; `checks` (globs, `-X`, golangci-lint's defaults), `dot-import-whitelist`, `initialisms` |
 | unused | 196 | yes |
-| errcheck | 168 | yes; `exclude-functions`, `disable-default-exclusions` |
+| errcheck | 168 | yes; `exclude-functions`, `disable-default-exclusions`, `check-type-assertions`, `check-blank`, `verbose` |
 | misspell | 145 | yes (locale US/UK, ignore-rules, extra-words, mode) |
 | goimports | 132 | yes (`local-prefixes`), x/tools v0.50.0's imports.Process: imports removed and added (standard library, sibling files, the module cache) |
 | unconvert | 132 | yes (fast-math) |
@@ -629,7 +629,12 @@ exptostd, fatcontext, forbidigo, forcetypeassert, funcorder, funlen, ginkgolinte
 gocheckcompilerdirectives, gochecknoglobals, gochecknoinits, gochecksumtype, gocognit, goconst,
 godoclint, godot, godox, goheader, gomoddirectives, gomodguard_v2, goprintffuncname, gosmopolitan,
 grouper, iface, importas, inamedparam, interfacebloat, intrange, iotamixing, ireturn, loggercheck,
-maintidx, makezero, mirror, mnd, modernize (25 of its 26 analyzers: not embedlit), musttag.
+maintidx, makezero, mirror, mnd, modernize (all 26 analyzers, embedlit included), musttag.
+
+contextcheck (kkHAIKE/contextcheck v1.1.6) on the same SSA, with its facts across packages: an
+imported package's are worked out from its bodies when golangci-lint would compute them (its
+path's root, getPkgRoot, is one of the linted packages' roots) and it is in the main module (see Not
+done).
 
 Enabled linters that vgolint doesn't implement are skipped with one stderr warning
 (`VGOLINT_QUIET=1` silences it); nolintlint then doesn't judge directives naming them.
@@ -827,8 +832,9 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
   setup error); in syntax-only runs (every enabled linter syntax-only, as revive alone), `go list`'s
   load errors (a forbidden internal import) and parse errors aren't golangci-lint's `typecheck`
   issues.
-- contextcheck (it needs go/ssa with facts from the module's other packages), and modernize's
-  embedlit (its rewrites need go1.27 files).
+- contextcheck: facts of a package outside the main module that shares the linted packages' root
+  (another module under the same `github.com/org/repo` prefix) aren't computed (vgolint has bodies
+  only for the main module's packages), so calls into it aren't followed.
 - Where golangci-lint's own output varies from run to run, vgolint gives one of its answers:
   bidichk's pick among several characters on one line, and canonicalheader in a package that uses
   both `http.Header` and a method named `Header` (both depend on a Go map's order). err113's
@@ -858,7 +864,12 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 - Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
 - Full suggested-fix coverage. Some native fixes combine upstream edits into one replacement.
-- errcheck's `check-type-assertions` and `check-blank`; unused's settings; staticcheck's
-  `http-status-code-whitelist`.
+- unused's settings: a value other than the default gives the "settings not implemented yet"
+  warning (and fails strict runs).
+- ineffassign's `check-escaping-errors: true`: the same warning.
+- unqueryvet's `check-n1`, `check-sql-injection`, `check-tx-leaks` and `custom-rules`: the same
+  warning.
+- wsl (golangci-lint's deprecated v4 linter; wsl_v5 is ported): enabling it gives the
+  skipped-linter warning.
 - The linters list lacks 2.14's clickhouselint and gomodguard_v2 and names exhaustruct where 2.14
   has exhaustruct_v5.

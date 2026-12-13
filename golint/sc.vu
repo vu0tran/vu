@@ -21,6 +21,7 @@ type C:
   out: [pkg.Issue]
   cname: {Int: Str}      # call -> its callee's full name
   dotw: [Str] = []       # dot-import-whitelist (ST1001)
+  httpw: {Str: Bool} = {}  # http-status-code-whitelist (ST1013)
   written: {Int: Bool} = {}  # locals staticcheck's IR doesn't lift to one value (SA1000), once wk_done
   wk_done: Bool = false
 
@@ -730,9 +731,10 @@ fn s1003(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, nodes: [Int]):
 
 # ---- the driver
 
-fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, var w: vet.Walk, dotw: [Str]):
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, var w: vet.Walk, dotw: [Str], httpw: [Str]):
   var c = C(pi, [], {})
   for x in dotw: c.dotw.push(x + "")
+  for x in httpw: c.httpw[x + ""] = true
   var roots: [Int] = []
   for fi in 0..g.pk[pi].roots.len:
     if not p.gen[fi]: roots.push(g.pk[pi].roots[fi])
@@ -1797,10 +1799,11 @@ fn st1013(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, nodes: [Int]):
     if k(g, pi, lit) != ast.N_BASICLIT or g.pk[pi].t.f[lit] != scan.T_INT: continue
     let cv = tc.const_val(&g, fs, pi, g.pk[pi].t.file[n], x, -1, 0)
     if cv.k != 1: continue
-    if cv.i == 200 or cv.i == 400 or cv.i == 404 or cv.i == 500: continue
+    if "{cv.i}" in c.httpw: continue
     let s = http_status(cv.i)
     if s.len == 0: continue
     report(g, &c, a, "ST1013", "should use constant http." + s + " instead of numeric literal {cv.i}")
+    c.out[c.out.len - 1].fix = pkg.text_fix(g.pk[pi].t.pos[a], g.pk[pi].t.end[a], "http." + s, "Use http." + s + " instead of {cv.i}")
 
 # ---- S1007: regexp patterns with doubled backslashes
 
