@@ -18392,3 +18392,42 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Specializing on constant arguments, inline hints, devirtualizing: measured, not worth adding (branch vu-idea-spec)
+
+A negative result. Before writing constant-argument specialization (a copy of `f` for `f(x, 3)`, the
+way `len_prepare` copies for list lengths), stronger inline hints, or devirtualization, the ceiling of
+each was measured on the generated C, by having clang do the transformation itself on the same C:
+
+- **Inlining**: `-mllvm -inline-threshold=1000` (four times clang's -O3 threshold) on fannkuch,
+  json, mandelbrot, nbody, nsieve, spectralnorm and render: -0.4% to +0.4% instructions retired,
+  the noise of this machine (three of the seven gave byte-identical code under another flag and still
+  moved 0.3-0.4%). Every function of these programs is static in one C file, and clang already
+  inlines them all into `vu_main` or their loop. The compiler's own C with that threshold didn't
+  finish compiling in the time there was: **not measured**.
+- **Specializing on constant arguments**: LLVM's function specialization with literal constants on
+  (`-funcspec-for-literal-constant=true -funcspec-min-function-size=10`): byte-identical code for
+  nsieve, json and render, noise for the rest but fannkuch (-1.0%, code reshuffled inside `vu_main`,
+  no specialized function left), and the compiler checking itself +0.37% (1,837.7M to 1,844.5M,
+  medians of 5 alternated runs). Small functions are already inlined with their constants; IPSCCP
+  takes a parameter that's the same constant at every call. What's left was too little to write a
+  pass for.
+- **Devirtualizing**: no call through a function pointer in the C of any example (`vu_call_`, `.fn)(`,
+  or a table) and 2 in the compiler's 4,076 functions. Closures known at a call already get a copy
+  that calls them directly (kspec, `f__K<n>`), and an interface with at most 4 types already tests
+  the type and calls directly; only an interface of 5 or more types goes through its table, and
+  none of the measured programs has a hot one. Not measured: the tools (vlint, vgolint, vknip).
+- **Split builds**: the compiler built split (as release builds of big programs are) against the
+  same C as one file: 1,870.3M against 1,873.7M instructions checking `vuc.vu`, so the copies
+  `split_link` makes already give back what splitting took.
+
+One finding on the side, not acted on: the compiler's C built with clang's ConstraintElimination pass
+on (which big programs turn off for build time, round 22O) checked `vuc.vu` in 1.9% fewer
+instructions (1,837.7M against 1,873.7M), the same output. It costs 6-7% of the build's clang time.
+
+Test: `5466_spec_devirt_shapes` (constant arguments that pick branches and loop counts, including
+zero trips; two closures at two call sites; an interface of 5 types called with one type and with
+all five), expected values from Python; try.sh: same output under ASan/UBSan, no C warnings.
+Measured with Apple clang 21 on macOS arm64 only (instructions retired from `/usr/bin/time -l`,
+medians of 5 alternated runs); gcc and x86-64 not measured. binarytrees wasn't measured (its C
+needs the parallel runtime's flags, which the harness didn't pass).

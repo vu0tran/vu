@@ -1,0 +1,64 @@
+# attack: calls the C compiler may specialize or inline: constant arguments that select loops and branches, one closure per call site, an interface with more than 4 types and only one reaching a call
+# expect: output 208570 1729 -60 200 12 18 4
+interface Sh:
+  fn area(s: Self) -> Int
+
+type A:
+  n: Int
+type B:
+  n: Int
+type C:
+  n: Int
+type D:
+  n: Int
+type E:
+  n: Int
+
+impl Sh for A:
+  fn area(s: A) -> Int: return s.n
+impl Sh for B:
+  fn area(s: B) -> Int: return s.n * 2
+impl Sh for C:
+  fn area(s: C) -> Int: return s.n * 3
+impl Sh for D:
+  fn area(s: D) -> Int: return s.n * 4
+impl Sh for E:
+  fn area(s: E) -> Int: return s.n * 5
+
+fn mix(x: Int, mode: Int, k: Int) -> Int:
+  var r = x
+  for i in 0..k:
+    if mode == 0: r = (r * 31 + i) % 1000003
+    elif mode == 1: r = r - i
+    else: r = r ^ i
+  return r
+
+fn apply(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var t = 0
+  for x in xs: t += f(x)
+  return t
+
+fn total(xs: [Sh]) -> Int:
+  var t = 0
+  for s in xs: t += s.area()
+  return t
+
+fn main():
+  let a = mix(7, 0, 3)
+  let b = mix(1729, 2, 0)
+  let c = mix(0, 1, 11) + mix(-5, 1, 0) + 0
+  var xs: [Int] = []
+  for i in 0..10: xs.push(i)
+  let d = apply(xs, fn(v) => v * 5) + apply(xs, fn(v) => v - 4) - 9 * 0 + 6 * 0 - 30 + 0 * 1
+  var only: [Sh] = []
+  only.push(A(n: 12))
+  var all: [Sh] = []
+  all.push(A(n: 1))
+  all.push(B(n: 1))
+  all.push(C(n: 1))
+  all.push(D(n: 1))
+  all.push(E(n: 1))
+  let e = total(only)
+  let f = total(all) + 3
+  let g = mix(5, 2, 2)
+  print("{a} {b} {c} {d} {e} {f} {g}")
