@@ -44,10 +44,9 @@ fn owner(os: Os, own reqs: Chan[Req]):
               hello(&out, a)
             else:
               db.exec(&d, &out, name, a, now)
-          if pubsub.subscribed(ps, r.id):
-            r.out.send((true, out), timeout: 0.0) else pubsub.drop(&ps, r.id)
-          else:
-            r.out.send((true, out))
+          # Never waits: an ordinary client has room for its one batch's reply; a subscriber
+          # whose outbox is full has stopped reading and is dropped (its outbox closed).
+          r.out.send((true, out), timeout: 0.0) else pubsub.close_out(&ps, r.id, r.out)
         if now - last >= 100:
           db.expire_cycle(&d, now)
           last = now

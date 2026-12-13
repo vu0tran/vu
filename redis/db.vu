@@ -147,15 +147,65 @@ fn matches(pat: Str, s: Str) -> Bool:
   if pat == "*": return true
   return glob(pat, s, 0, 0, 0)
 
-# A Float as Redis writes a score: integers without a fraction, inf and -inf by name.
+# A Float as Redis 7 writes a score (fpconv_dtoa): the shortest digits that read back the same,
+# plainly when the decimal point is near them, else as d.ddde+X. Integral values below 1e18 are
+# written whole (Redis's Grisu digits make the cut-off ragged from 1e18 to 2e19; this doesn't follow it).
 fn fmt_float(f: Float) -> Str:
   if f != f: return "nan"
   if f > 1.7976931348623157e308: return "inf"
   if f < -1.7976931348623157e308: return "-inf"
-  if f == f.floor() and f < 1e17 and f > -1e17:
-    if f == 0.0: return "0"
-    return "{int(f)}"
-  return "{f}"
+  if f == 0.0: return "0"
+  if f == f.floor() and f < 1e18 and f > -1e18: return "{int(f)}"
+  let s = "{f}"
+  var neg = false
+  var i = 0
+  if s[0] == '-':
+    neg = true
+    i = 1
+  var digits: [Byte] = []
+  var frac = 0
+  var seen_point = false
+  var ex = 0
+  while i < s.len:
+    let c = s[i]
+    if c == '.': seen_point = true
+    elif c == 'e' or c == 'E':
+      var j = i + 1
+      var eneg = false
+      if j < s.len and (s[j] == '+' or s[j] == '-'):
+        eneg = s[j] == '-'
+        j += 1
+      while j < s.len:
+        ex = ex * 10 + (int(s[j]) - 48)
+        j += 1
+      if eneg: ex = -ex
+      break
+    else:
+      if not (digits.len == 0 and c == '0'):
+        digits.push(c)
+        if seen_point: frac += 1
+      elif seen_point:
+        frac += 1
+    i += 1
+  var k = ex - frac
+  while digits.len > 1 and digits[digits.len - 1] == '0':
+    digits.pop()
+    k += 1
+  let d = str(digits)
+  let nd = d.len
+  let e10 = k + nd - 1
+  var out = "-" if neg else ""
+  if k < 0 and (k > -7 or abs(e10) < 4):
+    let off = nd + k
+    if off <= 0:
+      out += "0."
+      for z in 0..-off: out += "0"
+      return out + d
+    return out + d[..off] + "." + d[off..]
+  out += d[..1]
+  if nd > 1: out += "." + d[1..]
+  out += "e" + ("-" if e10 < 0 else "+") + "{abs(e10)}"
+  return out
 
 # INCRBYFLOAT's text: 17 decimals, then trailing zeros (and a bare point) removed, as Redis does.
 fn human_float(f: Float) -> Str:
@@ -173,9 +223,20 @@ fn parse_float(s: Str) -> Float?:
   if l == "-inf" or l == "-infinity": return -1e308 * 10.0
   if s.len == 0 or s[0] == ' ' or s[s.len - 1] == ' ': return nil
   var t = s
+  var sign = 1.0
   if s[0] == '+': t = s[1..]
+  elif s[0] == '-' and s.len > 1 and (s[1] == '0') and s.len > 2 and (s[2] == 'x' or s[2] == 'X'):
+    t = s[1..]
+    sign = -1.0
+  if t.len > 2 and t[0] == '0' and (t[1] == 'x' or t[1] == 'X'):
+    var v = 0.0
+    for j in 2..t.len:
+      let c = t[j]
+      if not resp.is_hex(c): return nil
+      v = v * 16.0 + float(resp.hexv(c))
+    return sign * v
   let f = float(t) else return nil
-  if f != f: return nil
+  if f != f or f > 1.7976931348623157e308 or f < -1.7976931348623157e308: return nil
   return f
 
 fn wrong_args(var out: Str, name: Str):
@@ -310,7 +371,7 @@ fn exec(var db: Db, var out: Str, name: Str, a: [Str], now: Int):
         integer(&out, 1)
     "setex", "psetex":
       let n = int_arg(&out, a[2]) else return
-      if n <= 0 or (name == "setex" and n > 9223372036854775 - now / 1000):
+      if n <= 0 or (name == "setex" and n > 9223372036854775 - now / 1000) or (name == "psetex" and n > 9223372036854775807 - now):
         error(&out, "ERR invalid expire time in '{name}' command")
         return
       let k = a[1]

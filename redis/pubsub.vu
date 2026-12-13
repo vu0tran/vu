@@ -45,6 +45,10 @@ fn drop(var h: Hub, id: Int):
     h.boxes[id].close()
     h.boxes.remove(id)
 
+fn close_out(var h: Hub, id: Int, box: Chan[(Bool, Str)]):
+  drop(&h, id)
+  box.close()
+
 fn reply3(var out: Str, kind: Str, name: Str, n: Int):
   resp.array(&out, 3)
   resp.bulk(&out, kind)

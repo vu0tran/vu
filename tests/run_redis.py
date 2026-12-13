@@ -263,6 +263,20 @@ CASES = [
     ['ZCARD', 'z'], ['ZRANK', 'z', 'b'], ['ZREVRANK', 'z', 'b'], ['ZRANK', 'z', 'zz'], ['ZREM', 'z', 'a', 'zz'],
     ['ZRANGE', 'nope', '0', '-1'], ['ZSCORE', 'k', 'a'], ['ZADD', 'k', '1', 'a'],
     ['ECHO'], ['ECHO', 'a', 'b'], ['PING', 'a', 'b'], ['GET', 'a', 'b'], ['nosuch'], ['NoSuch', 'a', 'b c'],
+    ['ZADD', 'z2', '-0', 'a'], ['ZSCORE', 'z2', 'a'], ['ZADD', 'z2', 'nan', 'b'], ['ZADD', 'z2', '1e400', 'c'],
+    ['ZADD', 'z2', '.5', 'd'], ['ZADD', 'z2', '5.', 'e'], ['ZADD', 'z2', ' 1', 'f'], ['ZADD', 'z2', '0x10', 'g'],
+    ['ZADD', 'z2', '1.5e-7', 'h'], ['ZADD', 'z2', '123456789012345678', 'j'], ['ZADD', 'z2', '-1e-300', 'k'],
+    ['ZADD', 'z2', '+inf', 'l'], ['ZADD', 'z2', 'Infinity', 'm'], ['ZRANGE', 'z2', '0', '-1', 'WITHSCORES'],
+    ['INCRBYFLOAT', 'f2', '-0'], ['INCRBYFLOAT', 'f2', '1e308'], ['INCRBYFLOAT', 'f2', '1e308'], ['INCRBYFLOAT', 'f3', '3.0e-5'],
+    ['SETEX', 'k', '0', 'v'], ['SETEX', 'k', '-5', 'v'], ['SETEX', 'k', '9223372036854775807', 'v'],
+    ['PSETEX', 'k', '9223372036854775807', 'v'], ['PSETEX', 'k', '100000', 'v'], ['PTTL', 'k'], ['SETEX', 'k', 'x', 'v'],
+    ['RPUSH', 'r', '1', '2', '3'], ['LRANGE', 'r', '-9223372036854775808', '9223372036854775807'], ['LPOP', 'r', 'x'],
+    ['LINDEX', 'r', '-9223372036854775808'], ['SET', 'k', 'v', 'PX', '9223372036854775807'],
+    ['SET', 'k', 'v', 'EXAT', '1'], ['EXISTS', 'k'], ['SET', 'k', 'v', 'EX', '1', 'PX', '1'], ['SET', 'k', 'v', 'GET', 'GET'],
+    ['EXPIREAT', 'r', '1'], ['EXISTS', 'r'], ['HINCRBY', 'hh', 'f', '9223372036854775807'], ['HINCRBY', 'hh', 'f', '1'],
+    ['ZADD', 'z3', '1e10', 'a', '1e17', 'b', '1e20', 'c', '1.25e-6', 'd', '0.000001', 'e', '0.00001234', 'f', '-2.5e25', 'g',
+     '1234.5678', 'h', '1.7976931348623157e308', 'i', '-0x1F', 'j', '0.1', 'k', '1e-7', 'l', '123.456e-3', 'm'],
+    ['ZRANGE', 'z3', '0', '-1', 'WITHSCORES'],
     ['TTL'], ['SELECT', '0'], ['SELECT', 'x'], ['DBSIZE'], ['FLUSHALL'], ['DBSIZE'],
 ]
 ORDERLESS = {'SMEMBERS', 'HGETALL', 'KEYS'}
@@ -306,7 +320,7 @@ if real:
         a.close()
         b.close()
     # protocol errors: the reply, then the connection is closed
-    for bad in [b'*x\r\n', b'*1\r\n$x\r\n', b'*1\r\n+foo\r\n', b'*2\r\n$-5\r\n']:
+    for bad in [b'*0\r\n*-1\r\nPING\r\n', b'*x\r\n', b'*1\r\n$x\r\n', b'*1\r\n+foo\r\n', b'*2\r\n$-5\r\n']:
         out = []
         for port in (vport, real.port):
             cl = Client(port)
