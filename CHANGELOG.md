@@ -18435,6 +18435,7 @@ headers) and 1,500 random mutations of them byte for byte the same; bench/http/c
 bench server's replies are the same for the same 53 requests. The net suites were run on macOS from a
 copy of tests/ whose nettest.py waits for the listening socket with lsof instead of /proc/net/tcp
 : run_http.sh passed 76 of 76 plain, with ASan and with TSan; run_web.sh 35 of 35 in each of its
-three runs; run_cors.sh 2 of 2. Not checked: run_sse, run_auth, run_net, run_h2 and the http/web
-targeted tests (started, not finished within this round's time), the full gate, Linux, TLS and HTTP/2
+three runs. run_cors.sh skipped both its runs (no Playwright here) and run_sse.sh can't run here
+(Python's h2 module isn't installed), so neither checked anything. Not checked: those two, run_auth,
+run_net, run_h2 and the http/web targeted tests (not run within this round's time), the full gate, Linux, TLS and HTTP/2
 under load, and the speed on Linux.
