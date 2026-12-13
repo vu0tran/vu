@@ -599,6 +599,9 @@ fn pr_node(var p: P, n: Int) -> Doc:
   if kk == ast.N_PREFIX: return pr_prefix(&p, n)
   if kk == ast.N_POSTFIX: return cat([pr(&p, p.t.nd[n].a), tx(scan_op(p.t.nd[n].f))])
   if kk == ast.N_COND: return pr_cond(&p, n)
+  if kk == ast.N_JSXELEM: return pr_jsx(&p, n)
+  if kk == ast.N_JSXATTR: return pr_jsx_attr(&p, n)
+  if kk == ast.N_JSXEXPR or kk == ast.N_JSXSPREAD: return pr_jsx_expr(&p, n)
   if kk == ast.N_AS or kk == ast.N_SATISFIES:
     let w = " as " if kk == ast.N_AS else " satisfies "
     return cat([pr(&p, p.t.nd[n].a), tx(w), pr(&p, p.t.nd[n].b)])
@@ -990,6 +993,7 @@ fn inline_logical(p: P, n: Int) -> Bool:
   let r = un(p, p.t.nd[n].b)
   if k(p, r) == ast.N_OBJECT and cnt(p, p.t.nd[r].a) > 0: return true
   if k(p, r) == ast.N_ARRAY and cnt(p, p.t.nd[r].a) > 0: return true
+  if k(p, r) == ast.N_JSXELEM: return true
   return false
 
 fn is_member_chain(p: P, n: Int) -> Bool:
@@ -2209,6 +2213,23 @@ fn pr_cond(var p: P, n: Int) -> Doc:
   let alt = p.t.nd[n].c
   var testd = pr(&p, test)
   if is_alt_of_parent: testd = pdoc.dalign(2, testd)
+  # JSX mode: a JSX branch (here or in a nested conditional) is wrapped in parentheses when broken
+  if cond_jsx_mode(p, n) or cond_jsx_mode(p, bnode):
+    let consd0 = pr(&p, cons)
+    let altd0 = pr(&p, alt)
+    var z: [Doc] = [tx(" ? ")]
+    if is_nil_lit(p, cons): z.push(consd0)
+    else: z.push(jsx_paren_wrap(consd0))
+    z.push(tx(" : "))
+    if k(p, un(p, alt)) == ast.N_COND or is_nil_lit(p, alt): z.push(altd0)
+    else: z.push(jsx_paren_wrap(altd0))
+    var parts0: [Doc] = [testd, cat(z)]
+    let brk_paren0 = kp == ast.N_PROPACCESS and un(p, p.t.nd[par].a) == n
+    let extra0 = extra_indent_cond(p, n)
+    var fe0 = cat(parts0)
+    if par == first_non_cond: fe0 = grp(fe0)
+    if is_parent_test or extra0: return grp(cat([ind(cat([sl(), fe0])), sl()]))
+    return fe0
   let cons_cond = k(p, un(p, cons)) == ast.N_COND
   var consd = pr(&p, cons)
   var altd = pr(&p, alt)
@@ -2237,6 +2258,25 @@ fn pr_cond(var p: P, n: Int) -> Doc:
   if par == first_non_cond: fe = grp(fe)
   if is_parent_test or extra: return grp(cat([ind(cat([sl(), fe])), sl()]))
   return fe
+
+fn jsx_paren_wrap(own d: Doc) -> Doc:
+  return cat([ifb(tx("("), none()), ind(cat([sl(), d])), sl(), ifb(tx(")"), none())])
+
+fn is_nil_lit(p: P, x: Int) -> Bool:
+  let u = un(p, x)
+  return k(p, u) == ast.N_NULL or (k(p, u) == ast.N_ID and nm(p, u) == "undefined")
+
+# a conditional whose test or branches (or a nested conditional's) are JSX elements
+fn cond_jsx_mode(p: P, n: Int) -> Bool:
+  if k(p, n) != ast.N_COND: return false
+  let a = un(p, p.t.nd[n].a)
+  let b = un(p, p.t.nd[n].b)
+  let c = un(p, p.t.nd[n].c)
+  if k(p, a) == ast.N_JSXELEM or k(p, b) == ast.N_JSXELEM or k(p, c) == ast.N_JSXELEM: return true
+  if k(p, a) == ast.N_COND and cond_jsx_mode(p, a): return true
+  if k(p, b) == ast.N_COND and cond_jsx_mode(p, b): return true
+  if k(p, c) == ast.N_COND and cond_jsx_mode(p, c): return true
+  return false
 
 # shouldExtraIndentForConditionalExpression: a conditional heading a member chain that is an
 # assignment's, return's or await's value
@@ -3057,3 +3097,347 @@ fn type_needs_parens(p: P, n: Int, par: Int) -> Bool:
   if kn == ast.N_TUNION and kp == ast.N_TINTER: return true
   if kn == ast.N_TINFER and kp == ast.N_TREST: return false
   return false
+
+# ---- JSX (jsx.js)
+
+# an item of an element's children list: content (even places) or a separator
+type JI:
+  k: Int        # 0 content, 1 line, 2 hardline, 3 softline, 4 JSX whitespace ({" "} or a space)
+  d: Doc
+  empty: Bool   # content nothing was added to ("")
+
+const JC = 0
+const JLINE = 1
+const JHARD = 2
+const JSOFT = 3
+const JWS = 4
+
+fn jsx_name_doc(var p: P, x: Int) -> Doc:
+  if x <= 0: return none()
+  let kx = k(p, x)
+  if kx == ast.N_EXPRTARGS: return cat([jsx_name_doc(&p, p.t.nd[x].a), type_args(&p, p.t.nd[x].b)])
+  if kx == ast.N_PROPACCESS: return cat([jsx_name_doc(&p, p.t.nd[x].a), tx("." + nm(p, x))])
+  var s = p.src[p.t.nd[x].pos..p.t.nd[x].end]
+  return tx(s.strip())
+
+fn jsx_self_closing(p: P, x: Int) -> Bool:
+  return x > 0 and k(p, x) == ast.N_JSXELEM and p.t.nd[x].f != 1 and p.t.nd[x].c <= 0
+
+# isMeaningfulJsxText
+fn jsx_meaningful(p: P, x: Int) -> Bool:
+  if k(p, x) != ast.N_JSXTEXT: return false
+  let s = p.src[p.t.nd[x].pos..p.t.nd[x].end]
+  var nl = false
+  for i in 0..s.len:
+    let c = s[i]
+    if c == '\n': nl = true
+    elif not (c == ' ' or c == '\t' or c == '\r'): return true
+  return not nl
+
+fn jsx_ws(c: Byte) -> Bool:
+  return c == ' ' or c == '\n' or c == '\r' or c == '\t'
+
+# split on runs of JSX white space, keeping the runs: "  a b " -> ["", "  ", "a", " ", "b", " ", ""]
+fn jsx_split(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  var start = 0
+  while i < s.len:
+    if jsx_ws(s[i]):
+      out.push(s[start..i])
+      var j = i
+      while j < s.len and jsx_ws(s[j]): j += 1
+      out.push(s[i..j])
+      i = j
+      start = j
+    else:
+      i += 1
+  out.push(s[start..s.len])
+  return out
+
+fn jsx_sep_doc(p: P, kd: Int) -> Doc:
+  if kd == JLINE: return ln()
+  if kd == JHARD: return hl()
+  if kd == JSOFT: return sl()
+  let q = "{{' '}}" if p.o.single else "{{\" \"}}"
+  return ifb(cat([tx(q), sl()]), tx(" "))
+
+fn ji_add(var d: [JI], own x: Doc):
+  let i = d.len - 1
+  let prev = copy(d[i].d)
+  d[i] = JI(JC, cat([prev, x]), false)
+
+fn ji_sep(var d: [JI], kd: Int):
+  d.push(JI(kd, none(), false))
+  d.push(JI(JC, none(), true))
+
+# separatorWithWhitespace / separatorNoWhitespace
+fn jsx_sep_ws(p: P, word: Str, cur: Int, nx: Int) -> Int:
+  if word.len == 1:
+    if jsx_self_closing(p, cur) or jsx_self_closing(p, nx): return JHARD
+    return JSOFT
+  return JHARD
+
+fn jsx_sep_nows(p: P, word: Str, cur: Int, nx: Int) -> Int:
+  if jsx_self_closing(p, cur) or jsx_self_closing(p, nx):
+    return JSOFT if word.len == 1 else JHARD
+  return JSOFT
+
+fn is_e(d: [JI], i: Int) -> Bool:
+  return i >= 0 and i < d.len and d[i].k == JC and d[i].empty
+
+fn is_k(d: [JI], i: Int, kd: Int) -> Bool:
+  return i >= 0 and i < d.len and d[i].k == kd
+
+fn pr_jsx(var p: P, n: Int) -> Doc:
+  let d = pr_jsx_elem(&p, n)
+  # maybeWrapJsxElementInParens
+  let par = parent(p)
+  let kp = k(p, par)
+  if par <= 0 or kp == ast.N_ARRAY or kp == ast.N_JSXATTR or kp == ast.N_JSXELEM or kp == ast.N_JSXEXPR or kp == ast.N_EXPRSTMT or kp == ast.N_NEW or kp == ast.N_CALL or kp == ast.N_COND or kp == ast.N_IMPORTCALL:
+    return d
+  var brk = false
+  if kp == ast.N_ARROW and un(p, p.t.nd[par].d) == n and p.stack.len >= 4:
+    let g = p.stack[p.stack.len - 3]
+    let gg = p.stack[p.stack.len - 4]
+    if k(p, g) == ast.N_CALL and k(p, gg) == ast.N_JSXEXPR: brk = true
+  return grpb(cat([ifb(tx("("), none()), ind(cat([sl(), d])), sl(), ifb(tx(")"), none())]), brk)
+
+fn pr_jsx_elem(var p: P, n: Int) -> Doc:
+  let frag = p.t.nd[n].f == 1
+  let open = jsx_open(&p, n)
+  if not frag and p.t.nd[n].c <= 0: return open
+  var close = tx("</>")
+  if not frag: close = cat([tx("</"), jsx_name_doc(&p, p.t.nd[n].d), tx(">")])
+  let kids0 = items(p, p.t.nd[n].c)
+  if kids0.len == 0 or (kids0.len == 1 and k(p, kids0[0]) == ast.N_JSXTEXT and not jsx_meaningful(p, kids0[0])):
+    return cat([open, close])
+  if kids0.len == 1 and k(p, kids0[0]) == ast.N_JSXEXPR and p.t.nd[kids0[0]].a > 0:
+    let ke = k(p, un(p, p.t.nd[kids0[0]].a))
+    if ke == ast.N_TEMPL or ke == ast.N_NOSUBTEMPL or ke == ast.N_TAGGED:
+      return cat([open, pr(&p, kids0[0]), close])
+  # {" "} children are white space text
+  var kids: [Int] = []
+  var ws_kid: [Bool] = []
+  for x in kids0:
+    kids.push(x)
+    ws_kid.push(jsx_space_expr(p, x))
+  var has_elem = false
+  var nexpr = 0
+  var any_text = false
+  for i in 0..kids.len:
+    if k(p, kids[i]) == ast.N_JSXELEM: has_elem = true
+    if k(p, kids[i]) == ast.N_JSXEXPR and not ws_kid[i]: nexpr += 1
+    if ws_kid[i] or jsx_meaningful(p, kids[i]): any_text = true
+  let multi_attr = not frag and cnt(p, p.t.nd[n].b) > 1
+  var forced = pdoc.will_break(open) or has_elem or multi_attr or nexpr > 1
+  # printJsxChildren
+  var d: [JI] = [JI(JC, none(), true)]
+  for i in 0..kids.len:
+    let x = kids[i]
+    let nx = kids[i + 1] if i + 1 < kids.len else -1
+    let is_text = ws_kid[i] or k(p, x) == ast.N_JSXTEXT
+    if is_text:
+      let raw = " " if ws_kid[i] else p.src[p.t.nd[x].pos..p.t.nd[x].end]
+      if ws_kid[i] or jsx_meaningful(p, x):
+        var f = jsx_split(raw)
+        var fi = 0
+        var fe = f.len
+        if f[0] == "":
+          fi = 1
+          if f[fi].find("\n") >= 0:
+            let w1 = f[fi + 1] if fi + 1 < fe else ""
+            ji_sep(&d, jsx_sep_ws(p, w1, x, nx))
+          else:
+            ji_sep(&d, JWS)
+          fi += 1
+        var trail = ""
+        var has_trail = false
+        if fe > fi and f[fe - 1] == "":
+          fe -= 1
+          if fe > fi:
+            trail = f[fe - 1]
+            has_trail = true
+            fe -= 1
+        if fe <= fi: continue
+        var last_word = ""
+        for j in fi..fe:
+          if (j - fi) % 2 == 1: ji_sep(&d, JLINE)
+          else:
+            ji_add(&d, tx(f[j]))
+            last_word = f[j]
+        if has_trail:
+          if trail.find("\n") >= 0: ji_sep(&d, jsx_sep_ws(p, last_word, x, nx))
+          else: ji_sep(&d, JWS)
+        else:
+          ji_sep(&d, jsx_sep_nows(p, last_word, x, nx))
+      else:
+        if raw.count("\n") > 1: ji_sep(&d, JHARD)
+    else:
+      let cd = pr(&p, x)
+      ji_add(&d, cd)
+      if nx > 0 and not (i + 1 < kids.len and ws_kid[i + 1]) and jsx_meaningful(p, nx):
+        let t = p.src[p.t.nd[nx].pos..p.t.nd[nx].end]
+        let words = jsx_split(jsx_trim(t))
+        ji_sep(&d, jsx_sep_nows(p, words[0], x, nx))
+      elif nx > 0 and i + 1 < kids.len and ws_kid[i + 1]:
+        # (the next is a {" "}: its first word is empty)
+        ji_sep(&d, jsx_sep_nows(p, "", x, nx))
+      else:
+        ji_sep(&d, JHARD)
+  # clean up the separators
+  var g = d.len - 2
+  while g >= 0:
+    if g + 1 < d.len:
+      let s_ = is_e(d, g) and is_e(d, g + 1)
+      let j_ = is_k(d, g, JHARD) and is_e(d, g + 1) and is_k(d, g + 2, JHARD)
+      let u_ = (is_k(d, g, JSOFT) or is_k(d, g, JHARD)) and is_e(d, g + 1) and is_k(d, g + 2, JWS)
+      let fe_ = is_k(d, g, JWS) and is_e(d, g + 1) and (is_k(d, g + 2, JSOFT) or is_k(d, g + 2, JHARD))
+      let y_ = is_k(d, g, JWS) and is_e(d, g + 1) and is_k(d, g + 2, JWS)
+      let z_ = (is_k(d, g, JSOFT) and is_e(d, g + 1) and is_k(d, g + 2, JHARD)) or (is_k(d, g, JHARD) and is_e(d, g + 1) and is_k(d, g + 2, JSOFT))
+      if (j_ and any_text) or s_ or u_ or y_ or z_: ji_remove(&d, g)
+      elif fe_: ji_remove(&d, g + 1)
+    g -= 1
+  while d.len > 0 and ji_ms(d, d.len - 1): d.pop()
+  while d.len > 1 and ji_ms(d, 0) and ji_ms(d, 1):
+    ji_remove(&d, 0)
+  # the fill's parts
+  let q = "{{' '}}" if p.o.single else "{{\" \"}}"
+  var b: [Doc] = [none()]
+  for gi in 0..d.len:
+    let s = d[gi]
+    if s.k == JWS:
+      if gi == 1 and d[0].k == JC and (d[0].empty or not jsx_has_content(d[0].d)):
+        if d.len == 2:
+          let last = copy(b[b.len - 1])
+          b[b.len - 1] = cat([last, tx(q)])
+          continue
+        b.push(cat([tx(q), hl()]))
+        b.push(none())
+        continue
+      elif gi == d.len - 1:
+        let last = copy(b[b.len - 1])
+        b[b.len - 1] = cat([last, tx(q)])
+        continue
+      elif is_e(d, gi - 1) and is_k(d, gi - 2, JHARD):
+        let last = copy(b[b.len - 1])
+        b[b.len - 1] = cat([last, tx(q)])
+        continue
+    if gi % 2 == 0:
+      let last = copy(b[b.len - 1])
+      b[b.len - 1] = cat([last, copy(s.d)])
+      if pdoc.will_break(s.d): forced = true
+    else:
+      b.push(jsx_sep_doc(p, s.k))
+      b.push(none())
+      if s.k == JHARD: forced = true
+  var content = none()
+  if any_text: content = pdoc.dfill(b)
+  else: content = grpb(cat(b), true)
+  let h = grp(cat([copy(open), ind(cat([hl(), content])), hl(), copy(close)]))
+  if forced: return h
+  var flat: [Doc] = [open]
+  for x in d:
+    if x.k == JC: flat.push(copy(x.d))
+    else: flat.push(jsx_sep_doc(p, x.k))
+  flat.push(close)
+  return pdoc.dcond([grp(cat(flat)), h])
+
+fn jsx_has_content(d: Doc) -> Bool:
+  return not pdoc.is_none(d)
+
+fn ji_ms(d: [JI], i: Int) -> Bool:
+  let x = d[i]
+  return (x.k == JC and x.empty) or x.k == JLINE or x.k == JHARD or x.k == JSOFT
+
+fn ji_remove(var d: [JI], at: Int):
+  # removes d[at] and d[at + 1]
+  var out: [JI] = []
+  for i in 0..d.len:
+    if i != at and i != at + 1: out.push(JI(d[i].k, copy(d[i].d), d[i].empty))
+  d = out
+
+fn jsx_trim(s: Str) -> Str:
+  var a = 0
+  var b = s.len
+  while a < b and jsx_ws(s[a]): a += 1
+  while b > a and jsx_ws(s[b - 1]): b -= 1
+  return s[a..b]
+
+# {" "}: a white space child
+fn jsx_space_expr(p: P, x: Int) -> Bool:
+  if k(p, x) != ast.N_JSXEXPR or p.t.nd[x].a <= 0: return false
+  let e = p.t.nd[x].a
+  if k(p, e) != ast.N_STR: return false
+  let r = raw(p, e)
+  if not (r == "\" \"" or r == "' '"): return false
+  return not has_comment_in(p, p.t.nd[x].pos, p.t.nd[x].end)
+
+fn jsx_open(var p: P, n: Int) -> Doc:
+  if p.t.nd[n].f == 1: return tx("<>")
+  let name = jsx_name_doc(&p, p.t.nd[n].a)
+  let attrs = items(p, p.t.nd[n].b)
+  let selfc = p.t.nd[n].c <= 0
+  if selfc and attrs.len == 0: return cat([tx("<"), name, tx(" />")])
+  if attrs.len == 1 and k(p, attrs[0]) == ast.N_JSXATTR and p.t.nd[attrs[0]].b > 0 and k(p, p.t.nd[attrs[0]].b) == ast.N_STR and raw(p, p.t.nd[attrs[0]].b).find("\n") < 0 and not has_comment_in(p, p.t.nd[n].pos, p.t.nd[attrs[0]].end):
+    return grp(cat([tx("<"), name, tx(" "), pr(&p, attrs[0]), tx(" />" if selfc else ">")]))
+  var any_nl = false
+  var ad: [Doc] = []
+  for a in attrs:
+    if k(p, a) == ast.N_JSXATTR and p.t.nd[a].b > 0 and k(p, p.t.nd[a].b) == ast.N_STR and raw(p, p.t.nd[a].b).find("\n") >= 0: any_nl = true
+    ad.push(ln())
+    ad.push(pr(&p, a))
+  var parts: [Doc] = [tx("<"), name, ind(cat(ad))]
+  if selfc:
+    parts.push(ln())
+    parts.push(tx("/>"))
+  elif attrs.len == 0:
+    parts.push(tx(">"))
+  else:
+    parts.push(sl())
+    parts.push(tx(">"))
+  return grpb(cat(parts), any_nl)
+
+fn pr_jsx_attr(var p: P, n: Int) -> Doc:
+  let name = jsx_name_doc(&p, p.t.nd[n].a)
+  let v = p.t.nd[n].b
+  if v <= 0: return name
+  if k(p, v) == ast.N_STR:
+    let r = raw(p, v)
+    var u = r[1..r.len - 1].replace("&apos;", "'").replace("&quot;", "\"")
+    let dq = u.count("\"")
+    let sq = u.count("'")
+    var q = "\""
+    if dq > sq: q = "'"
+    if q == "\"": u = u.replace("\"", "&quot;")
+    else: u = u.replace("'", "&apos;")
+    let lines = (q + u + q).split("\n")
+    var parts: [Doc] = [name, tx("=")]
+    for i in 0..lines.len:
+      if i > 0: parts.push(pdoc.dliteralline())
+      parts.push(tx(lines[i]))
+    return cat(parts)
+  return cat([name, tx("="), pr(&p, v)])
+
+fn pr_jsx_expr(var p: P, n: Int) -> Doc:
+  let e = p.t.nd[n].a
+  if k(p, n) == ast.N_JSXSPREAD:
+    return cat([tx("{{..."), pr(&p, e), tx("}}")])
+  if e <= 0:
+    let has_line = p.ci < p.cst.len and p.cst[p.ci] < p.t.nd[n].end and not is_block(p, p.ci)
+    let dg = dangling(&p, p.t.nd[n].end)
+    if has_line: return cat([tx("{{"), ind(dg), hl(), tx("}}")])
+    return cat([tx("{{"), dg, tx("}}")])
+  let par = parent(p)
+  let ue = un(p, e)
+  let ke = k(p, ue)
+  var hug = false
+  if not has_comment_in(p, p.t.nd[n].pos, p.t.nd[e].pos):
+    hug = ke == ast.N_ARRAY or ke == ast.N_OBJECT or ke == ast.N_ARROW or ke == ast.N_CALL or ke == ast.N_IMPORTCALL or ke == ast.N_FUNCEXPR or ke == ast.N_TEMPL or ke == ast.N_NOSUBTEMPL or ke == ast.N_TAGGED
+    if ke == ast.N_AWAIT:
+      let ka = k(p, un(p, p.t.nd[ue].a))
+      hug = ka == ast.N_ARRAY or ka == ast.N_OBJECT or ka == ast.N_ARROW or ka == ast.N_CALL or ka == ast.N_FUNCEXPR or ka == ast.N_TEMPL or ka == ast.N_NOSUBTEMPL or ka == ast.N_TAGGED or ka == ast.N_JSXELEM
+    if k(p, par) == ast.N_JSXELEM and (ke == ast.N_COND or is_binaryish(p, ue)): hug = true
+  let ed = pr(&p, e)
+  if hug: return grp(cat([tx("{{"), ed, pdoc.dls_boundary(), tx("}}")]))
+  return grp(cat([tx("{{"), ind(cat([sl(), ed])), sl(), pdoc.dls_boundary(), tx("}}")]))
