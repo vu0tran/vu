@@ -1204,7 +1204,7 @@ fn ap_root(e: Node) -> Str:
   return "?"
 
 fn ap_mutating(m: Str) -> Bool:
-  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove"
+  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove" or m == "write_le" or m == "write_be" or m == "write"
 
 fn ap_effect_builtin(n: Str) -> Bool:
   # (eprint and exit jump out of a chunk on the pool, which runs again in order: vu_ap_effect)
@@ -2438,7 +2438,7 @@ fn plus_text(e: Node) -> Bool:
 
 # (the built-in methods of lists, strings and maps that borrow the value they're called on)
 fn spare_builtin(m: Str) -> Bool:
-  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
+  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "write_le", "write_be", "write", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
 
 # Does e use name only where it's borrowed (ok: e itself is in such a place)? A use that could keep
 # the value (move it) answers false.

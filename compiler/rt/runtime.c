@@ -2508,6 +2508,59 @@ static inline int64_t vu_read_int(const uint8_t *p, int64_t len, int64_t at, int
     }
     return (int64_t)v;
 }
+/* x.bits(), x.bits32(), float_from_bits(i), float_from_bits32(i): a Float's bits and back. */
+static inline int64_t vu_f64_bits(double x) { int64_t b; memcpy(&b, &x, 8); return b; }
+static inline int64_t vu_f32_bits(double x) {
+    /* (a finite double past the largest float is undefined behavior in C's conversion: it rounds to
+       the largest float, or to infinity from the midpoint up, where ties go since FLT_MAX is odd) */
+    if (__builtin_expect(__builtin_fabs(x) > 3.4028234663852886e38 && __builtin_fabs(x) < __builtin_inf(), 0))
+        x = __builtin_copysign(__builtin_fabs(x) >= 3.4028235677973366e38 ? __builtin_inf() : 3.4028234663852886e38, x);
+    float f = (float)x; uint32_t b; memcpy(&b, &f, 4); return (int64_t)b;
+}
+static inline double vu_f64_from_bits(int64_t b) { double x; memcpy(&x, &b, 8); return x; }
+static inline double vu_f32_from_bits(int64_t b) { uint32_t u = (uint32_t)b; float f; memcpy(&f, &u, 4); return (double)f; }
+/* Writing to a [Byte] list in bulk (bs.write_le(v, n), bs.write_be(v, n), bs.write(x)): room for n
+   more bytes, growing by doubling as pushes do, so a buffer built from many small writes is copied a
+   logarithmic number of times; then one store or one memcpy, where pushing each byte checks for room
+   every byte. */
+static __attribute__((noinline)) uint8_t *vu_bytes_grow(uint8_t **data, int64_t len, int64_t *cap, int64_t n) {
+    if (n > (int64_t)(PTRDIFF_MAX / 2) - len) vu_oom();
+    int64_t c = *cap > 0 ? *cap : 16;
+    while (c - len < n) c *= 2;
+    *data = (uint8_t *)vu_lgrow(*data, (size_t)*cap, (size_t)c, (size_t)len);
+    *cap = c;
+    return *data + len;
+}
+static inline __attribute__((always_inline)) uint8_t *vu_bytes_room(uint8_t **data, int64_t len, int64_t *cap, int64_t n) {
+    if (__builtin_expect(n <= *cap - len, 1)) return *data + len;
+    return vu_bytes_grow(data, len, cap, n);
+}
+static inline __attribute__((always_inline)) void vu_write_int(uint8_t **data, int64_t *len, int64_t *cap, int64_t v, int64_t n, int big, int line) {
+    if (__builtin_expect(n < 1 || n > 8, 0))
+        vu_fail(line, "%s(v, %lld): n is how many bytes to write, 1 to 8", big ? "write_be" : "write_le", (long long)n);
+    uint64_t x = (uint64_t)v;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (!big) x = __builtin_bswap64(x); else x <<= 8 * (8 - n);
+#else
+    if (big) x = __builtin_bswap64(x) >> (8 * (8 - n));
+#endif
+    uint8_t *p = vu_bytes_room(data, *len, cap, n);
+    memcpy(p, &x, (size_t)n);
+    *len += n;
+}
+static inline void vu_write_bytes(uint8_t **data, int64_t *len, int64_t *cap, const uint8_t *src, int64_t n) {
+    if (n <= 0) return;
+    uintptr_t s = (uintptr_t)src, d = (uintptr_t)*data;
+    if (*data && s >= d && s < d + (uintptr_t)*cap) {   /* (the list's own bytes: bs.write(bs)) */
+        int64_t off = (int64_t)(s - d);
+        uint8_t *p = vu_bytes_room(data, *len, cap, n);
+        memmove(p, *data + off, (size_t)n);
+    } else {
+        uint8_t *p = vu_bytes_room(data, *len, cap, n);
+        memcpy(p, src, (size_t)n);
+    }
+    *len += n;
+}
 /* A [Byte] list's bytes as a Str (bs.take_str()), leaving the list empty: a buffer over 256 bytes is
    handed over as it is (the Str allocator frees those with free(), as lists do); smaller ones are
    copied, since short Str buffers live in size classes. */

@@ -398,7 +398,7 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
         if g.variants[f.name] in g.gtype_nodes: return ""
         return g.variants[f.name] + ""
       if f.name == "str": return "Str"
-      if f.name == "sqrt" or f.name == "fma" or f.name == "float": return "Float"
+      if f.name == "sqrt" or f.name == "fma" or f.name == "float" or f.name == "float_from_bits" or f.name == "float_from_bits32": return "Float"
       if f.name == "arg" and e.kids.len == 3 and probe_type(&g, e.kids[2].kids[0]) == "Str": return "Str"
       if f.name == "int" or f.name == "arg" or f.name == "ord": return "Int"
       if f.name == "chr" or (is_crypto_builtin(f.name) and lookup(g, f.name) < 0): return "Str"
@@ -2659,7 +2659,7 @@ fn builtin_type_msg(n: Str) -> Str:
 # Whether name is one of the built-in methods of values of kind kd (those come first).
 fn builtin_method(kd: Str, name: Str) -> Bool:
   if kd == "str": return is_str_method(name) or name == "reserve" or name == "read_le" or name == "read_be"
-  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
+  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "write_le" or name == "write_be" or name == "write" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
   if kd == "map": return name == "get" or name == "remove"
   return false
 
@@ -2760,6 +2760,9 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     if fname == "copy_within": return copy_within_call(&g, e)
     if fname == "take_str": return take_str_call(&g, e)
     if fname == "read_le" or fname == "read_be": return read_int_call(&g, e, fname)
+    if fname == "write_le" or fname == "write_be": return write_int_call(&g, e, fname)
+    if fname == "write":
+      if probe_type(&g, f.kids[0]) == "[Byte]": return write_bytes_call(&g, e)
     if is_str_method(fname): return str_method(&g, e)
     if fname == "sort": return sort_method(&g, e)
     if fname == "sift_up" or fname == "sift_down":

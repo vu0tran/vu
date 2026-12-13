@@ -1,0 +1,5 @@
+# attack: a list borrowed by a for loop cannot be written to inside it
+# expect: reject can't be modified while the loop/binding on line 5 is borrowing it
+fn main():
+  var w: [Byte] = [1]
+  for b in w: w.write("x")
