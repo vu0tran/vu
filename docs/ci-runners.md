@@ -42,8 +42,8 @@ below are GitHub's documented standard-runner limits at the time of writing; che
   Settings > Actions > Runners > New self-hosted runner, follow the steps, and give it a label when
   configuring: `./config.sh --url https://github.com/vu0tran/vu --token TOKEN --labels vu-linux-x64`
   (then `./svc.sh install && ./svc.sh start` to run it as a service). Set `CI_RUNNER_LINUX_X64` to
-  `vu-linux-x64`. Gains: as many cores as the machine has, no minute charges, and a warm cache
-  between runs. A self-hosted runner runs one job at a time: register several runners (each with
+  `vu-linux-x64`. Gains: as many cores as the machine has and a warm cache between runs (whether
+  GitHub bills self-hosted minutes is on the pricing page too: check it). A self-hosted runner runs one job at a time: register several runners (each with
   the same label) for parallel jobs.
 
   **Security:** this repository is public, and a self-hosted runner runs the code of whatever job it
