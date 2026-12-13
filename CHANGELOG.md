@@ -18214,3 +18214,111 @@ its own file's text, under the sanitizers; a FIFO's open left blocking with a ca
 found in the cap. Found on the way, older than it and not fixed here: a task whose `fs.read` blocks
 (a FIFO with no writer) blocks every task on its thread, the main one too when it lands there. Test
 5465.
+## Optimized builds on Linux use clang when it's installed (branch vu-clang-linux)
+
+`vu build` on Linux compiled with `cc` (gcc, on most systems) unless `CC` said otherwise; quick
+builds already used clang when it was there. Now optimized builds do too, with the same exceptions:
+OpenMP par loops (`VU_PAR_OMP=1`), the sanitizers, WebAssembly, libraries, and C nested 200 deep or
+more. `CC=gcc` keeps gcc. macOS is unchanged (its `cc` is clang).
+
+bench-cflags on GitHub's runners (4 vCPUs; medians of alternated runs; Rust 1.85 for reference):
+
+| program | EPYC 9V74, clang vs gcc | Neoverse-N2, clang vs gcc (instructions) |
+|---|---|---|
+| the compiler checking itself | -6.2% | -11.9% (-17.8%) |
+| the compiler checking ts/vlint.vu | -9.3% | -12.4% (-16.4%) |
+| n-body | -42.0% (0.727 s; Rust 0.678) | -12.0% (-13.7%) |
+| nsieve | -10.9% | -9.5% (-20.7%) |
+| fannkuch | -9.1% | +5.0% (+5.1%) |
+| spectralnorm | -6.4% | -2.8% (-8.3%) |
+| mandelbrot | -2.7% | +1.8% (-3.2%) |
+| binarytrees | +2.4% | +4.4% (+4.7%) |
+| vlint on ts/probes | -5.7% | -6.4% (-8.3%) |
+| vjq's manual tests | +14.1%, then -4.3% in a second run | +0.9% (-5.4%) |
+
+Outputs: every program's the same with either compiler. vlint's differed only in its last line,
+"Finished in N ms" (checked with the diff the bench printed for a second run). Building the compiler
+itself took 7% longer with clang on the EPYC and 19% less on the N2.
+
+## Memoizing recursions that pass their Strs and lists on: keyed within each outer call (branch vu-memo-more)
+
+The default cache (no `--memo-*`) didn't take the most common shape of a recursion with overlapping
+subproblems: one that indexes into Strs or lists it passes on unchanged, `ed(a, b, i + 1, j)`,
+`best(items, i + 1, cap - items[i].w)`, `wb(text, dict, i + w.len)`. A Str argument was hashed and
+compared by its bytes on every lookup (so a recursion passing its Str on unchanged wasn't taken), and a
+list of anything but numbers, a struct holding a Str or a list, or a map couldn't be a key at all.
+`ed` was forked onto threads instead.
+
+Now such a recursion is cached keyed within each call from outside (`memo_inv_find` in c5_build.vu):
+
+- The parameters every call of itself passes on by their own names (`a`, `b`, `items`) are left out of
+  the key. Within one call from outside they are the same values all the way down, and the function
+  is pure, so nothing can change them. They can be any plain data: a `[[Int]]` grid, a list of structs,
+  a struct of Strs and lists, a map, an enum with payloads, a `Str?` (no handle, function or channel
+  anywhere in it). They're never hashed, copied or compared.
+- What the key has instead is the outer call's number. `fn_f`, which every other caller reaches, takes
+  a new number from a per-thread counter (`vu_am_gnext`), makes it current (`vu_am_gcur`), runs the body
+  and puts the previous number back. The body's own calls of `f` go to `fn_f__mi`, the cache, whose key is
+  the current number and the other arguments. A call through another function (`f` calling `g` calling
+  `f` on other Strs) is an outer call with a number of its own, and the number before it is back in
+  place when it returns. Numbers are never given out twice, so an entry from one outer call never
+  matches in another; old entries are evicted as any are. The counters and the caches are per
+  thread, and a task that has started never moves to another thread. A panic caught on its way out (a
+  par chunk run again, an exported function's error) can leave a number current that isn't put back;
+  it's never read, since the body only runs under an outer call that set its own (reasoned, not tested).
+- Taken only when the calls can meet again: every other argument is a parameter plus or minus
+  something, a literal, a variant or a struct of such (`memo_step`), and either two calls of itself
+  pass different arguments or one is in a loop. A walk down a list (`f(xs, i + 1)` in two branches),
+  over a tree (`has_call(l, l.t.nd[n].a)`, `f(h, 2 * i + 1)`) or over a type's text
+  (`c_align(g, inner_of(t))`) reaches each argument once in an outer call, and isn't taken: the first
+  version took 33 of vlint's functions and 25 of vgolint's, mostly AST walks, each paying a window of
+  lookups and a 640 KB table per thread before its cache turned itself off. Now the cached sets of
+  vlint (8 by the report), vgolint (5), vknip (4), vtsc (8) and the compiler's own source (3) are what
+  they were, and their C is unchanged. A changed Str argument keeps the old rule (keyed by its bytes,
+  so calls from outside can meet again: `lev(a[1..a.len], b)`).
+- 16,384 entries a thread (a DP's table), no level shared between threads (the number is the
+  thread's own), the usual off switch. Training and `--memo-force` are unchanged (full keys).
+
+Measured (M1 Max, shared machine, median of 5 alternated runs, instructions from `/usr/bin/time -l`),
+bench/memo, the same output:
+
+| | before | after |
+|---|---|---|
+| 1: edit distance, 4,000 word pairs, `ed(a, b, i, j)` | 13.12 G, 0.86 s (forked) | 0.107 G, 0.01 s |
+| 2: word-break parser, `wb(text, dict, i)`, 26 | 20.01 G, 1.50 s | 0.036 G, 0.00 s |
+
+The first is below both the trained build's 0.51 G (which hashes both words at every lookup) and
+the hand-written Rust HashMap memo's 0.17 G in the round 39 table. Peak memory 1.9 -> 2.2 MB and 1.5
+-> 2.0 MB. Compiling vlint (C not compiled) 35.7 G instructions before, 35.3 G after.
+
+**Attack rounds.** Round 1 (memo tests 27 and 28, values from Python models with `lru_cache`: edit
+distance with an outer call made from inside the recursion through a helper on other Strs, a knapsack
+over a list of structs changed between outer calls and shortened, a grid of costs changed between
+calls, a word-break parser calling itself in a loop over a list of Strs changed between calls, a
+struct of Strs and lists, an enum with payloads, a `Str?` nil and not, a Str result, 6 tasks and a par
+loop under TSan, a split build): every value right, but the survey of the tools found the AST walks
+above taken (fixed: `memo_step` and the different-arguments rule), and type-text walks with a changed
+Str taken within outer calls, where keyed across calls was the better cache (fixed: not taken). Round 2
+(memo test 29): named arguments in another
+order (not taken this way), a struct holding a channel (not taken), 200,000 calls deep (fits as
+uncached), an overflow deep in an outer call after others filled the cache (the same panic, line and
+output), a function in a module: nothing found. Round 3 (a module's function calling itself as a
+method): found a real bug. A function `dp.ed` is `dp__ed` to the compiler, and the check for a call of
+itself as a method compared the method's name, `ed`, with `dp__ed`, so `b.ed(a, 1, 2)` (the Strs
+swapped) wasn't seen as a call of itself at all, and its C call was sent to the cache like the others:
+a swapped call could have read entries made for the other order. Now a method call `x.f(...)` (and a
+bare `f`) is matched by the function's own name too, and counts as a call with `x` its first argument:
+the swapped one keeps `ed` out, and one passing its receiver on (`self.best(r + 1, c)`,
+`a.ed2(b, i + 1, j)`) is taken. tests/modules/69_memo_method_self, memo test 29 (`best`, `m1`).
+Operators and interface implementations, whose calls aren't calls by name, are now left out too
+(none could qualify, having no call of themselves by name; the guard is for later). Round 4 (memo test
+30): a call of itself as an argument (`nest(xs, nest(xs, i + 1, j), j + 1)`: not taken), a cached one
+from two tasks at once and from main under TSan, against Python: nothing found. The memo suite 30 of 30; the targeted tests matching memo, fj, fork, recur, pure, once and comptime 110 of
+110.
+
+The gate on this Mac: the targeted suite 1,951 of 1,951, the memo suite, run_mt (122), differential
+(one program different in the gate, under load; 1,078 of 1,078 identical when run again alone; the
+only targeted program whose C changed, 1779, identical every time). It printed GATE FAILED for suites
+that fail the same way on main here today, in the gate run on main's compiler at the same time:
+AddressSanitizer refusing `detect_leaks` on macOS (run_modules, run_ffi, run_json), `--static` (run_cli)
+and selfhost's r22_13_chain_20000. CI is the check for those.
