@@ -1,0 +1,48 @@
+# attack: strings of every size class made and dropped on many separate paths of one function (early returns, loop breaks, a match), on the main thread and in tasks, so each drop goes through vu_sfree_ (rt/runtime.c drop_Str): the pool it frees into must be the thread's own; built with VU_X28=0 too
+# expect: output 600 3 1996 125388
+fn grow(n: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    s += "x"
+  return s
+
+fn pick(k: Int) -> Int:
+  let a = grow(k % 40)
+  let b = grow(k % 300)
+  if k % 3 == 0:
+    let c = a + b
+    return c.len
+  let d = grow(k % 5000)
+  match k % 4:
+    1:
+      let e = d + a
+      return e.len
+    2:
+      return d.len + b.len
+    _:
+      let f = b + "{k}"
+      if f.len > 100: return f.len - 100
+  return a.len
+
+fn job(own out: Chan[Int], k: Int):
+  var t = 0
+  for i in 0..200:
+    t += pick(i * 7 + k)
+  out.send(t)
+
+fn main():
+  let ch: Chan[Int] = chan(8)
+  for k in 0..3:
+    spawn job(ch, k)
+  var tot = 0
+  var n = 0
+  for k in 0..3:
+    tot += ch.recv() else 0
+    n += 1
+  var m = 0
+  var w = 0
+  for i in 0..600:
+    m += 1
+    w += pick(i)
+    if w < 0: break
+  print("{m} {n} {tot % 100000} {w}")

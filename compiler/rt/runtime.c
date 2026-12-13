@@ -1655,7 +1655,12 @@ static VU_AINL void vu_sfree_body(vu_spool *sp, uint8_t *p, int64_t cap) {
 __attribute__((noinline)) VU_ONCE void vu_sfree_(uint8_t *p, int64_t cap) { vu_sfree_body(vu_sp_p(), p, cap); }
 __attribute__((noinline)) VU_ONCE void vu_sfree_sp(vu_spool *sp, uint8_t *p, int64_t cap) { vu_sfree_body(sp, p, cap); }
 #endif
-#if defined(VU_FTL_ON) && !defined(VU_MALLOC)
+/* (Only with x28's lookup, one load. The TPIDRRO_EL0 way is eight instructions inline, and the C
+   compiler can share one only between drops on the same path: each drop is behind its own cap test, so
+   in practice nearly every drop made its own (the compiler itself: 9,300 drops, 12,700 lookups of the
+   string pool, about 6% of its machine code). There the drop calls vu_sfree_, which looks the pool up
+   once, out of line: the same instructions run, in one place.) */
+#if defined(VU_FTL_X28) && !defined(VU_MALLOC)
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_sp(vu_sp_p(), s->data, s->cap); }
 #else
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }

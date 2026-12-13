@@ -18392,3 +18392,55 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Smaller machine code: string drops call out of line on the TPIDRRO_EL0 way (branch vu-idea-size)
+
+The goal was smaller generated machine code without slowing hot paths. A size survey of the compiler
+(`vuc` built from the seed, macOS arm64, function sizes from symbol gaps) found that the templates the
+task suggested looking at are already small or already cold: every list, map and box instance together
+is about 250 KB of 5.37 MB of functions, and the bounds, overflow and string-index panics already jump
+to shared `cold, noinline` stubs (`vu_oob_j`, `vu_ovf_j`, `vu_str_oob_j`). 92% of the code is the
+program's own functions, and the single largest pattern inside them was the inline thread-local
+lookup of the string pool: 12,740 copies of the TPIDRRO_EL0 sequence (eight instructions, 32 bytes),
+9,318 of them in front of a `vu_sfree_sp` call from an inlined `drop_Str`. `drop_Str` passed the pool
+so that the C compiler could share one lookup between a function's drops, but each drop is behind its
+own `cap > 0` test, so the lookup can't be hoisted and in practice almost every drop made its own (the
+disassembly of `fn_g_bin`: 130 drops, 147 lookups).
+
+The change (rt/runtime.c): `drop_Str` passes the pool only on the x28 way (`VU_FTL_X28`, where the lookup
+is one load). On the TPIDRRO_EL0 way it calls `vu_sfree_`, which looks the pool up itself: the same
+instructions run, in one place. Linux (plain `__thread`) and x28 builds get the same C as before.
+
+Who takes the TPIDRRO_EL0 way: macOS arm64 builds on several threads that can't use x28 (exported
+functions, OpenMP, `--profile`, linked C libraries, C glue that `x28_glue_ok` refuses, `VU_X28=0`), and
+the compiler built from its seed by `bootstrap.sh` / `./vu`'s first run. The compiler that `build.sh`
+installs uses x28, so it is unchanged.
+
+Measured (macOS arm64, Apple clang, the machine under a load average of about 200; instructions retired
+from `/usr/bin/time -l`, medians of alternated runs; wall time not used):
+
+| program (TPIDRRO_EL0 way) | `__TEXT` before | after | instructions retired before | after |
+|---|---|---|---|---|
+| vuc from the seed (bootstrap.sh's command), `check vuc.vu`, 7 runs | 6,684,672 | **6,275,072 (-6.1%)** | 1,910.8 M | 1,909.9 M (-0.05%, noise) |
+| the same, emitting vuc.vu's C (`CC=true build`), 5 runs | | | 6,245.9 M | 6,261.6 M (+0.25%, within the runs' 1% spread) |
+| vjq (`VU_X28=0 build --release`), a filter over a 19 MB JSON array, 5 runs | 1,277,952 | **1,245,184 (-2.6%)** | 1,298.9 M | 1,299.1 M (+0.02%, noise) |
+| vknip (`VU_X28=0 build --release`) | 9,273,344 | **9,027,584 (-2.7%)** | not measured | |
+| vgolint (`VU_X28=0 build --release`) | 22,429,696 | **21,544,960 (-3.9%)** | not measured | |
+
+The functions of the seed-built compiler: 5,372,328 bytes to 4,957,588 (-7.7%); the lookups of the
+string pool left in it: 3,091 (allocations, `vu_salloc`/`vu_spop16`, which stay inline).
+
+Tests: a new targeted test (5466_str_drops_paths: strings of every size class dropped on early returns,
+a match and loop paths, on the main thread and in three tasks; expected output from a Python model)
+passes in a default build, a `VU_X28=0` build (the changed path: 78 TPIDRRO_EL0 sequences in it) and
+`tests/try.sh` (sanitizers clean, C audit clean). The x28 thread tests 4400, 4403, 4404 and 4406 built
+with `VU_X28=0` give their expected output. The C the seed-built compiler emits for vuc.vu before and
+after differs only in the 7 lines of `drop_Str`'s definition. build.sh reached its fixed point.
+
+Not checked: the full gate and the targeted suite (other agents share the machine; not run), Linux and
+x86-64 (their C is unchanged, so their code is too), instruction counts of vknip's and vgolint's workloads, vlint (not built), and the tools' default (x28) builds, whose C is unchanged.
+The attack round found nothing.
+
+Not done (looked at, left for later): the remaining 3,091 inline lookups in allocations, and the 787 of
+the list pool; on the x28 way, the 450 `vu_cp_fn_*` loop copies (319 KB in the installed compiler)
+are the next largest group.
