@@ -36,6 +36,8 @@ type Cfg:
   rx: re.Regex
   pre: re.Regex    # LINES: finds candidates over the whole buffer, when has_pre
   has_pre: Bool
+  invert: Bool     # -v: the lines without a match are the ones selected
+  only: Bool       # -o: each match printed on a line of its own
   word: Bool       # -w: rx is (?:^|\W)(P)(?:\W|$), and a match's span is its group 1
   count: Bool
   files: Bool      # -l
@@ -90,6 +92,11 @@ fn match_spans(ffi: Ffi, c: Cfg, line: Str) -> [Int]:
       out.push(m.start)
       out.push(m.end)
   return out
+
+fn paint_hit(c: Cfg, s: Str) -> Str:
+  if not c.color: return s
+  let e = chr(27)
+  return e + "[0m" + e + "[1m" + e + "[31m" + s + e + "[0m"
 
 fn paint_matches(ffi: Ffi, c: Cfg, line: Str) -> Str:
   if not c.color: return line
@@ -157,6 +164,19 @@ fn emit_line(ffi: Ffi, c: Cfg, path: Str, buf: Str, var st: St, ls: Int, le: Int
     st.printed = le + 1
     return
   let sep = ":" if is_match else "-"
+  if c.only:
+    if not is_match:
+      st.printed = le + 1
+      return
+    let spans = match_spans(ffi, c, line)
+    var k = 0
+    while k < spans.len:
+      if c.with_name and not c.heading: st.out += paint(c, "35", path) + sep
+      if c.numbers: st.out += paint(c, "32", "{n}") + sep
+      st.out += paint_hit(c, line[spans[k]..spans[k + 1]]) + "\n"
+      k += 2
+    st.printed = le + 1
+    return
   if c.with_name and not c.heading: st.out += paint(c, "35", path) + sep
   if c.numbers: st.out += paint(c, "32", "{n}") + sep
   st.out += (paint_matches(ffi, c, line) if is_match else line) + "\n"
@@ -204,6 +224,22 @@ fn next_line(ffi: Ffi, c: Cfg, buf: Str, pos0: Int) -> (Int, Int):
     pos = le + 1
   return (-1, -1)
 
+# the next selected line at or after pos: the next matching one, or with -v the next one that
+# doesn't match (nm holds the next matching line found, -2 before the first search, -1 when none)
+fn select_line(ffi: Ffi, c: Cfg, buf: Str, pos: Int, var nm: [Int]) -> (Int, Int):
+  if not c.invert: return next_line(ffi, c, buf, pos)
+  var p = pos
+  while p < buf.len:
+    if nm[0] != -1 and nm[0] < p:
+      let (a, b) = next_line(ffi, c, buf, p)
+      nm[0] = a
+      nm[1] = b
+    if nm[0] == p:
+      p = nm[1] + 1
+      continue
+    return (p, vg_lend(ffi, buf, p))
+  return (-1, -1)
+
 # the output for one file ("" when nothing matched)
 # stats (for --json's summary): searches, searches with a match, bytes searched, matched lines,
 # matches, bytes printed
@@ -221,8 +257,9 @@ fn search_text1(ffi: Ffi, c: Cfg, path: Str, buf: Str, var stats: [Int], t0: Int
   var st = St(0, 1, -1, 0, "", 0, 0)
   var pos = 0
   let ctx = c.before > 0 or c.after > 0
+  var nm = [-2, -2]
   while pos < buf.len:
-    let (ls, le) = next_line(ffi, c, buf, pos)
+    let (ls, le) = select_line(ffi, c, buf, pos, &nm)
     if ls < 0: break
     st.matches += 1
     if c.files: return paint(c, "35", path) + "\n"

@@ -42,5 +42,11 @@ for d in compiler ts golint knip std jq tests/targeted .; do
   check -l -g 'compiler/*.vu' -g '!*seed*' fn_call "$d"
   check -c -i -F 'A.B' "$d"
   check -n '[A-Z][a-z]+Error' "$d"
+  check -c -v 'e' "$d"
+  check -n -v -C1 '[a-z]' "$d"
+  check -n -o 'fn_[a-z]+' "$d"
+  check -o -i -w 'nil|self' "$d"
+  check -q fn_call "$d"
+  check -q xyzzy_none "$d"
 done
 echo "passed $pass, failed $fail"

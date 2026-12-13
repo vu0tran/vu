@@ -22,7 +22,10 @@ const HELP = r"""
     -w, --word-regexp      only matches surrounded by word boundaries
     -F, --fixed-strings    the pattern is a literal
     -e PATTERN             the pattern (one that starts with -)
-    -l, --files-with-matches   only the names of files with a match
+    -v, --invert-match     select the lines that don't match
+  -o, --only-matching    print each match alone (with -n, its line's number)
+  -q, --quiet            print nothing; exit 0 at the first match
+  -l, --files-with-matches   only the names of files with a match
     -c, --count            the number of matching lines per file
     -n, --line-number      show line numbers (the default on a terminal); -N: don't
     -H, --with-filename    show file names (the default for more than one file); --no-filename: don't
@@ -285,6 +288,7 @@ type Opts:
   threads: Int
   list_files: Bool
   extra: [Str]        # patterns from -e after the first (any of them matches)
+  invert, only, quiet: Bool
   e_count: Int
 
 fn usage_error(msg: Str):
@@ -309,7 +313,7 @@ fn add_pattern(var o: Opts, p: Str):
   o.e_count += 1
 
 fn parse_args(a: [Str]) -> Opts:
-  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false, [], 0)
+  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false, [], false, false, false, 0)
   var i = 1
   var rest_only = false
   while i < a.len:
@@ -354,6 +358,9 @@ fn parse_args(a: [Str]) -> Opts:
         "--smart-case": o.smart_case = true
         "--word-regexp": o.word = true
         "--fixed-strings": o.fixed = true
+        "--invert-match": o.invert = true
+        "--only-matching": o.only = true
+        "--quiet": o.quiet = true
         "--files-with-matches": o.files = true
         "--count": o.count = true
         "--line-number": o.numbers = 1
@@ -424,6 +431,9 @@ fn parse_args(a: [Str]) -> Opts:
       elif c == 'S': o.smart_case = true
       elif c == 'w': o.word = true
       elif c == 'F': o.fixed = true
+      elif c == 'v': o.invert = true
+      elif c == 'o': o.only = true
+      elif c == 'q': o.quiet = true
       elif c == 'l': o.files = true
       elif c == 'c': o.count = true
       elif c == 'n': o.numbers = 1
@@ -792,13 +802,13 @@ fn main(fs: Fs, ffi: Ffi) throws:
   let heading = o.heading == 1 or (o.heading < 0 and tty)
   if mode == LINES and not use_pre and lit == "":
     lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
-  var cfg = Cfg(mode, lit, lit_ci, rx, pre, use_pre, o.word, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  var cfg = Cfg(mode, lit, lit_ci, rx, pre, use_pre, o.invert, o.only and not o.invert, o.word, o.count, o.files or o.quiet, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
   if from_stdin:
     # no path and input from a pipe or a file: search that, as rg does
     var st = [0, 0, 0, 0, 0, 0, 0]
     cfg.with_name = o.with_name == 1
     let out = search_file(ffi, cfg, "<stdin>", search.vg_read_stdin(ffi), true, &st)
-    write(out)
+    if not o.quiet: write(out)
     exit(0 if out.len > 0 else 1)
   # the walk's options
   var globs: [Rule] = []
@@ -838,6 +848,7 @@ fn main(fs: Fs, ffi: Ffi) throws:
       errors = true
       continue
     matched = true
+    if o.quiet: exit(0)
     if not first:
       if heading and not o.files and not o.count and not o.json and not o.list_files: write("\n")
       elif ctx: write("--\n")
