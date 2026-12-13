@@ -18217,6 +18217,14 @@ alternated, outputs identical):
 
 With clang (Apple clang 21) nothing changes: n-body, spectral-norm, fannkuch and soa2 within 0.07%.
 
+On Linux (bench-cflags, Intel Xeon 6975P, gcc 13.3, -march=native, median of 7; `-DVU_RPF=0` is before):
+
+| program | before | after |
+|---|---|---|
+| bench/design/soa2 1M | 0.373 s, 2.529G | 0.340 s, 1.404G (-44% instructions) |
+| bench/design/msort 1M | 0.381 s, 2.487G | 0.374 s, 2.145G (-14%) |
+| n-body, spectral-norm, nsieve, fannkuch, mandelbrot, tmplist, topk | | the same instructions |
+
 **Attack rounds.** 1 (targeted 5750-5753): the same list to two read-only parameters, a list and a view
 of it in one loop, struct fields side by side, a prefix sum (`xs[i] += xs[i - 1]`), a closure reading the
 list the loop writes, a par loop writing two lists from one, pushes between inner loops, rows: the same
