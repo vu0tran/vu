@@ -7937,6 +7937,9 @@ fn cpu_key(fs: Fs, os: Os, flags: [Str]) -> Str:
   return cpu
 
 # How deep the C's brackets nest (strings and characters included: an upper bound).
+fn mac_host(fs: Fs) -> Bool:
+  return fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+
 fn nesting(c: Str) -> Int:
   var d = 0
   var most = 0
@@ -9728,6 +9731,12 @@ fn main(fs: Fs, os: Os):
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
     # gcc (bench/rebuild). (Not for par loops, whose OpenMP clang may lack, or the sanitizers.)
     if quick and not uses_par and not san and not san_pool and not tsan and not wasm and not lib:
+      if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
+    # An optimized build on Linux uses clang too when it's there: its code ran faster on most
+    # programs (x86-64 and arm64: the compiler 6-12%, vlint 6-9%, n-body 12-42%; binarytrees 2-4%
+    # slower), with the same output (bench-cflags, CHANGELOG). Not for OpenMP par loops
+    # (VU_PAR_OMP=1), the sanitizers, or C nested 200 deep or more (clang's parser). CC=gcc keeps gcc.
+    elif not quick and not mac_host(fs) and not (uses_par and os.env("VU_PAR_OMP") == "1") and not san and not san_pool and not tsan and not wasm and not lib:
       if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
   var argl = [cc, "-std=gnu11", "-fwrapv", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", "-w"]
   # clang stops at 256 nested brackets, which a long chain of operators passes (a + b + ... in

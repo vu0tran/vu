@@ -18170,6 +18170,32 @@ list by the same counter, a bound in a var that changes, the ordinary copy for a
 Python, sanitizers clean. A loop to `..=n` one past the end, and `j - a` with a = 1, still stop at the
 first index out of range. Nothing found. Tests 5462, 5463, 5464.
 
+## Optimized builds on Linux use clang when it's installed (branch vu-clang-linux)
+
+`vu build` on Linux compiled with `cc` (gcc, on most systems) unless `CC` said otherwise; quick
+builds already used clang when it was there. Now optimized builds do too, with the same exceptions:
+OpenMP par loops (`VU_PAR_OMP=1`), the sanitizers, WebAssembly, libraries, and C nested 200 deep or
+more. `CC=gcc` keeps gcc. macOS is unchanged (its `cc` is clang).
+
+bench-cflags on GitHub's runners (4 vCPUs; medians of alternated runs; Rust 1.85 for reference):
+
+| program | EPYC 9V74, clang vs gcc | Neoverse-N2, clang vs gcc (instructions) |
+|---|---|---|
+| the compiler checking itself | -6.2% | -11.9% (-17.8%) |
+| the compiler checking ts/vlint.vu | -9.3% | -12.4% (-16.4%) |
+| n-body | -42.0% (0.727 s; Rust 0.678) | -12.0% (-13.7%) |
+| nsieve | -10.9% | -9.5% (-20.7%) |
+| fannkuch | -9.1% | +5.0% (+5.1%) |
+| spectralnorm | -6.4% | -2.8% (-8.3%) |
+| mandelbrot | -2.7% | +1.8% (-3.2%) |
+| binarytrees | +2.4% | +4.4% (+4.7%) |
+| vlint on ts/probes | -5.7% | -6.4% (-8.3%) |
+| vjq's manual tests | +14.1%, then -4.3% in a second run | +0.9% (-5.4%) |
+
+Outputs: every program's the same with either compiler. vlint's differed only in its last line,
+"Finished in N ms" (checked with the diff the bench printed for a second run). Building the compiler
+itself took 7% longer with clang on the EPYC and 19% less on the N2.
+
 ## Memoizing recursions that pass their Strs and lists on: keyed within each outer call (branch vu-memo-more)
 
 The default cache (no `--memo-*`) didn't take the most common shape of a recursion with overlapping
