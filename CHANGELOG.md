@@ -18437,7 +18437,7 @@ Attack rounds (expected values from Python models):
    lists, an empty inner list, `not (x in ...)`, a literal list of a field. Found nothing.
 
 All three pass `tests/try.sh` (ASan/UBSan/LSan the same output, the C audited with the gate's
-warnings: none), and the targeted tests that use Byte or Bool lists, `min`/`max` of lists, sorts and
-`in` pass. Not checked: the full gate (not run on a machine shared by 20 agents), gcc on Linux
+warnings: none), and the 153 targeted tests that use Byte or Bool lists, `min`/`max` of lists, sorts and
+`in` (by name or content) pass. Not checked: the full gate (not run on a machine shared by 20 agents), gcc on Linux
 (whether it vectorizes `fmax` without -ffast-math: the results don't depend on it), arm64 Linux and
 x86-64 instruction counts.
