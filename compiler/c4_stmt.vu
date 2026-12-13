@@ -3977,7 +3977,7 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
     pf_count(e.kids[1], w, &out)
     return
   var w2 = w
-  if e.k == "while" or e.k == "each" or e.k == "for": w2 = 2
+  if e.k == "while" or e.k == "each" or e.k == "range": w2 = 2
   # (a leaf reads no pair)
   for x in e.kids:
     if x.kids.len > 0: pf_count(x, w2, &out)

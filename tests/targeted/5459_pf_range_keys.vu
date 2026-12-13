@@ -1,0 +1,47 @@
+# attack: probe fusion in counted loops where the key is the counter (a different entry each pass, also ..= and by), an outer variable named like nothing in the loop, in-checks of the counter and of a fixed key, break and continue around the read, a struct's two maps with writes mid-loop, a closure in the loop changing the map's value, a loop that returns from inside
+# expect: output 288732
+type Box:
+  m: {Int: Int}
+  names: {Str: Int}
+
+fn first_big(m: {Int: Int}, k: Int) -> Int:
+  for i in 0..100:
+    if m[k] > i * 10: continue
+    return i
+  return -1
+
+fn main():
+  var mi: {Int: Int} = {}
+  for i in 0..64: mi[i] = i * i
+  var t = 0
+  # the key is the counter: a different entry every pass
+  for i in 0..64: t += mi[i]
+  for i in 0..=63: t += mi[i] * 2
+  for i in 0..64 by 3: t += mi[i]
+  # an outer variable of the same name as a later counter
+  let k = 5
+  for j in 0..10: t += mi[k] + j
+  for k2 in 0..10: t += mi[k2]
+  # in checks
+  for i in 0..100:
+    if i in mi: t += 1
+    if k in mi: t += 2
+  # break and continue
+  for i in 0..100:
+    if i % 3 == 0: continue
+    t += mi[k]
+    if i > 50: break
+  # a struct's map
+  var b = Box({1: 10, 2: 20}, {"z": 9})
+  for i in 0..20:
+    t += b.m[1] + b.names["z"]
+    if i == 10: b.m[1] = 100
+    if i == 15: b.names["z"] = -9
+  # a closure that changes the map, called in the loop
+  var cm: {Int: Int} = {7: 1}
+  var add = fn(x: Int) => x + 1
+  for i in 0..10:
+    t += cm[7]
+    cm[7] = add(cm[7])
+  t += first_big(mi, 9)
+  print("{t}")
