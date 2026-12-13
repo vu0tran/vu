@@ -2,6 +2,7 @@
 # faithfully: groups, indent, align, line/softline/hardline/literalline, ifBreak, indentIfBreak,
 # fill, lineSuffix, lineSuffixBoundary, breakParent, conditional groups (expanded states).
 # Docs are nodes in one flat list (Docs.n); a concat's or fill's children are a run of Docs.kids.
+import pwidth
 
 const D_TEXT = 1          # a: index in strs; b: its width
 const D_CAT = 2           # a: start in kids, b: count
@@ -66,14 +67,27 @@ fn width_of(s: Str) -> Int:
       break
   if ascii: return s.len
   var w = 0
-  for c in s.codes():
-    if c < 32: continue
-    if c >= 0x300 and c <= 0x36F: continue
-    if c == 0x200D or (c >= 0xFE00 and c <= 0xFE0F): continue
-    if (c >= 0x1100 and c <= 0x115F) or (c >= 0x2E80 and c <= 0xA4CF) or (c >= 0xAC00 and c <= 0xD7A3) or (c >= 0xF900 and c <= 0xFAFF) or (c >= 0xFE30 and c <= 0xFE4F) or (c >= 0xFF00 and c <= 0xFF60) or (c >= 0xFFE0 and c <= 0xFFE6) or (c >= 0x1F300 and c <= 0x1F64F) or (c >= 0x1F900 and c <= 0x1F9FF) or (c >= 0x20000 and c <= 0x3FFFD):
-      w += 2
-    else:
-      w += 1
+  let cs = s.codes()
+  var i = 0
+  var prev_emoji = false
+  while i < cs.len:
+    let c = cs[i]
+    i += 1
+    if c < 128:
+      if c >= 32 and c != 127: w += 1
+      prev_emoji = false
+      continue
+    # emoji sequences count as one: a joiner and what follows it, and skin tones
+    if c == 0x200D and prev_emoji:
+      if i < cs.len: i += 1
+      while i < cs.len and (cs[i] == 0xFE0F or (cs[i] >= 0x1F3FB and cs[i] <= 0x1F3FF)): i += 1
+      continue
+    if c >= 0x1F3FB and c <= 0x1F3FF and prev_emoji: continue
+    if c == 0xFE0F: continue
+    var cw = pwidth.cp_width(c)
+    if cw == 1 and i < cs.len and cs[i] == 0xFE0F and pwidth.vs16_wide(c): cw = 2
+    w += cw
+    prev_emoji = cw == 2
   return w
 
 fn text(var d: Docs, s: Str) -> Int:

@@ -276,6 +276,16 @@ fn trailing(var p: P, end: Int) -> Doc:
   if parts.len == 0: return none()
   return cat(parts)
 
+# trailing() for a list's last element: only a comment before the closing bracket
+fn trailing_tight(var p: P, end: Int) -> Doc:
+  if p.ci >= p.cst.len: return none()
+  let s = p.cst[p.ci]
+  if s >= end:
+    for j in end..s:
+      let b = p.src[j]
+      if not (is_space(int(b)) or b == ','): return none()
+  return trailing(&p, end)
+
 # Comments on their own lines after a list's last element (before pos, its closing bracket): trailing
 # comments of that element, printed after it (and after its separator) as Prettier does.
 fn own_trailing(var p: P, pos: Int) -> Doc:
@@ -470,11 +480,15 @@ fn stmt_list(var p: P, l: Int, endpos: Int) -> Doc:
 fn pr(var p: P, n0: Int) -> Doc:
   let n = un(p, n0)
   if n <= 0: return none()
+  # comments before the node that nothing printed yet: its leading comments
+  var lc = none()
+  if p.ci < p.cst.len and p.cst[p.ci] < p.t.nd[n0].pos: lc = leading(&p, p.t.nd[n0].pos)
   p.stack.push(n)
   var doc = pr_node(&p, n)
   if needs_parens(p, n):
     doc = cat([tx("("), doc, tx(")")])
   p.stack.pop()
+  if some(lc): return cat([lc, doc])
   return doc
 
 fn src_text(var p: P, n: Int) -> Doc:
@@ -864,7 +878,7 @@ fn pr_import(var p: P, n: Int) -> Doc:
     any = true
   if named > 0:
     if any: parts.push(tx(", "))
-    parts.push(specifiers(&p, named))
+    parts.push(specifiers(&p, named, any))
     any = true
   if any: parts.push(tx(" from "))
   parts.push(pr(&p, p.t.nd[n].a))
@@ -886,7 +900,7 @@ fn attrs_text(var p: P, n: Int) -> Doc:
     return tx(" " + s)
   return none()
 
-fn specifiers(var p: P, l: Int) -> Doc:
+fn specifiers(var p: P, l: Int, standalone: Bool) -> Doc:
   let xs = items(p, l)
   if xs.len == 0: return tx("{{}}")
   var printed: [Doc] = []
@@ -899,7 +913,7 @@ fn specifiers(var p: P, l: Int) -> Doc:
     printed.push(pr(&p, xs[i]))
   let sp = ln() if p.o.bspace else sl()
   # a single specifier that isn't renamed stays on one line (Prettier: canBreak = specifiers > 1 or ...)
-  if xs.len == 1 and p.t.nd[xs[0]].b <= 0 and not has_comment_in(p, p.t.nd[l].pos, p.t.nd[l].end):
+  if xs.len == 1 and not standalone and not has_comment_in(p, p.t.nd[l].pos, p.t.nd[l].end):
     let s = " " if p.o.bspace else ""
     return cat([tx("{{" + s), copy(printed[0]), tx(s + "}}")])
   return grp(cat([tx("{{"), ind(cat([copy(sp), cat(printed)])), ifb(tx("," if p.o.trailing > 0 else ""), none()), sp, tx("}}")]))
@@ -944,7 +958,7 @@ fn pr_export(var p: P, n: Int) -> Doc:
       parts.push(tx(" as "))
       parts.push(pr(&p, p.t.nd[n].c))
   else:
-    parts.push(specifiers(&p, b))
+    parts.push(specifiers(&p, b, false))
   if p.t.nd[n].a > 0:
     parts.push(tx(" from "))
     parts.push(pr(&p, p.t.nd[n].a))
@@ -1620,6 +1634,9 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     parts.push(copy(lead))
     leads.push(lead)
     parts.push(pr(&p, xs[i]))
+    if i == xs.len - 1:
+      let tr = trailing_tight(&p, end_of(p, xs[i]))
+      if some(tr): parts.push(tr)
     if i < xs.len - 1:
       if next_line_empty(p, end_of(p, xs[i])):
         any_empty = true
@@ -1651,14 +1668,15 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     if bailed: return all_broken(printed, tc)
     if pdoc.will_break(printed[1]):
       return all_broken(printed, tc)
-    var all_flat: [Doc] = [tx("(")]
-    for x in printed: all_flat.push(copy(x))
-    all_flat.push(tx(")"))
-    var st1: [Doc] = [tx("("), grpb(exp_first, true), tx(", ")]
+    var st1: [Doc] = [tx("("), grpb(copy(exp_first), true), tx(", ")]
     for x in printed[1..printed.len]: st1.push(copy(x))
     st1.push(tx(")"))
-    let cg = pdoc.dcond([cat(all_flat), cat(st1), all_broken(printed, tc)])
-    return cg
+    if pdoc.will_break(exp_first):
+      return cat([pdoc.dbp(), pdoc.dcond([cat(st1), all_broken(printed, tc)])])
+    var st0: [Doc] = [tx("("), exp_first, tx(", ")]
+    for x in printed[1..printed.len]: st0.push(copy(x))
+    st0.push(tx(")"))
+    return pdoc.dcond([cat(st0), cat(st1), all_broken(printed, tc)])
   if group_last_arg(p, xs):
     var head_break = false
     for i in 0..printed.len - 1:
@@ -1685,14 +1703,11 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     st0.push(tx(")"))
     var st1: [Doc] = [tx("(")]
     for i in 0..printed.len - 1: st1.push(copy(printed[i]))
-    st1.push(grpb(exp_last, true))
+    st1.push(grpb(copy(exp_last), true))
     st1.push(tx(")"))
-    var any_wb = false
-    for x in printed:
-      if pdoc.will_break(x): any_wb = true
-    let cg = pdoc.dcond([cat(st0), cat(st1), all_broken(printed, tc)])
-    if any_wb: return cat([pdoc.dbp(), cg])
-    return cg
+    if pdoc.will_break(exp_last):
+      return cat([pdoc.dbp(), pdoc.dcond([cat(st1), all_broken(printed, tc)])])
+    return pdoc.dcond([cat(st0), cat(st1), all_broken(printed, tc)])
   var parts: [Doc] = [tx("("), ind(cat([sl(), cat(printed)])), ifb(tc, none()), sl(), tx(")")]
   return grp(cat(parts))
 
@@ -1944,14 +1959,20 @@ fn chain_layout(var p: P, n: Int, links: [Link]) -> Doc:
   for gi in 0..gdocs.len - 1:
     if pdoc.will_break(gdocs[gi]): head_breaks = true
   if complex_args or head_breaks: return grp(expanded)
-  # the last group breaking and the others fitting: oneLine if it fits (conditionalGroup)
-  let lastd = gdocs[gdocs.len - 1]
-  if pdoc.will_break(one_line) or last_group_will_break_fn(p, links, groups):
+  # the last group breaks while an earlier call takes a function: expanded
+  let lg = groups[groups.len - 1]
+  if links[lg[lg.len - 1]].kind == 1 and pdoc.will_break(gdocs[gdocs.len - 1]):
+    var calls: [Int] = []
+    if k(p, links[0].node) == ast.N_CALL: calls.push(links[0].node)
+    for l in links:
+      if l.kind == 1: calls.push(l.node)
+    for ci in 0..calls.len - 1:
+      for a in items(p, p.t.nd[calls[ci]].c):
+        let ka = k(p, un(p, a))
+        if ka == ast.N_ARROW or ka == ast.N_FUNCEXPR: return grp(expanded)
+  if pdoc.will_break(one_line):
     return cat([pdoc.dbp(), pdoc.dcond([one_line, expanded])])
   return pdoc.dcond([one_line, expanded])
-
-fn last_group_will_break_fn(p: P, links: [Link], groups: [[Int]]) -> Bool:
-  return false
 
 fn is_memberish(kd: Int) -> Bool:
   return kd == 2 or kd == 3 or kd == 4
@@ -2275,7 +2296,7 @@ fn pr_template(var p: P, n: Int) -> Doc:
     prev_ind = isz
     let e = p.t.nd[spans[c]].a
     var d = pr(&p, e)
-    var brk = has_newline_in(p, qs[c], qe[c + 1])
+    var brk = has_newline_in(p, qe[c] - 2, qs[c + 1])
     if not brk:
       let flat = pdoc.format_doc(d, p.nid, 1 << 40, p.o.tabw, p.o.tabs)
       if flat.find("\n") >= 0: brk = true
@@ -2388,17 +2409,20 @@ fn pr_object(var p: P, n: Int) -> Doc:
   let par = parent(p)
   if xs.len == 0:
     let dg = dangling(&p, p.t.nd[n].end)
-    if some(dg): return grp(cat([tx("{{"), ind(cat([sl(), dg])), sl(), tx("}}")]))
+    if some(dg): return grp(cat([tx("{{"), ind(cat([hl(), dg])), sl(), tx("}}")]))
     return tx("{{}}")
-  # preserved expansion: a line break between { and the first key
-  var should_break = has_newline_in(p, p.t.nd[n].pos, first_member_pos(p, n))
-  # an object pattern parameter with a nested object pattern holding content breaks
-  if k(p, n) == ast.N_OBJPAT and k(p, par) == ast.N_PARAM:
-    let gp = gparent(p)
-    if k(p, gp) != ast.N_FUNC:
+  # preserved expansion: a line break between { and the first key (not for patterns)
+  var should_break = k(p, n) != ast.N_OBJPAT and has_newline_in(p, p.t.nd[n].pos, first_member_pos(p, n))
+  # an object pattern (not a function's parameter) with a nested pattern breaks
+  if k(p, n) == ast.N_OBJPAT:
+    var excluded = k(p, par) == ast.N_PARAM and k(p, gparent(p)) != ast.N_FUNC
+    if k(p, par) == ast.N_PARAM and p.t.nd[par].c > 0: excluded = true
+    if k(p, par) == ast.N_BINDEL and p.t.nd[par].c > 0: excluded = true
+    if k(p, par) == ast.N_DECL and k(p, gparent(p)) == ast.N_TRY: excluded = true
+    if not excluded:
       for x in xs:
         let t = un(p, p.t.nd[x].b)
-        if (k(p, t) == ast.N_OBJPAT) and cnt(p, p.t.nd[t].a) > 0 and k(p, x) == ast.N_BINDEL and p.t.nd[x].c <= 0:
+        if (k(p, t) == ast.N_OBJPAT or k(p, t) == ast.N_ARRPAT) and k(p, x) == ast.N_BINDEL and p.t.nd[x].c <= 0:
           should_break = true
   let body = members_doc(&p, xs, ",", n)
   let sp = ln() if p.o.bspace else sl()
@@ -2412,7 +2436,9 @@ fn pr_object(var p: P, n: Int) -> Doc:
   # a destructuring pattern hugged as the only parameter, or an assignment's left side: no group
   if k(p, n) == ast.N_OBJPAT and k(p, par) == ast.N_PARAM and hug_only_param(p, p.t.nd[gparent(p)].b if gparent(p) > 0 else -1) and not should_break:
     return content
-  if k(p, n) == ast.N_OBJPAT and k(p, par) == ast.N_DECL and un(p, p.t.nd[par].a) == n:
+  if not should_break and k(p, n) == ast.N_OBJPAT and k(p, par) == ast.N_DECL and un(p, p.t.nd[par].a) == n:
+    return content
+  if not should_break and k(p, par) == ast.N_BINARY and is_assign_op(p.t.nd[par].f) and un(p, p.t.nd[par].a) == n:
     return content
   return grpb(content, should_break)
 
@@ -2916,6 +2942,7 @@ fn needs_parens(p: P, n: Int) -> Bool:
       while si >= 0 and k(p, p.stack[si]) == ast.N_BINARY and p.t.nd[p.stack[si]].f == scan.T_COMMA: si -= 1
       if si >= 0 and k(p, p.stack[si]) == ast.N_FOR: return false
     return true
+  if kn == ast.N_BINARY and (kp == ast.N_SPREAD or kp == ast.N_AWAIT or kp == ast.N_TAGGED or kp == ast.N_NONNULL or kp == ast.N_POSTFIX): return true
   if kn == ast.N_COND:
     if kp == ast.N_TAGGED or kp == ast.N_PREFIX or kp == ast.N_TYPEOF or kp == ast.N_VOIDEXPR or kp == ast.N_DELETE or kp == ast.N_SPREAD or kp == ast.N_AWAIT or kp == ast.N_AS or kp == ast.N_SATISFIES or kp == ast.N_NONNULL or kp == ast.N_TYPEASSERT or kp == ast.N_EXPORTDEFAULT: return true
     if kp == ast.N_BINARY and not is_assign_op(p.t.nd[par].f) and p.t.nd[par].f != scan.T_COMMA: return true
