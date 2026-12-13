@@ -1,0 +1,201 @@
+# RESP2: reading requests (multibulk and inline) and writing replies.
+
+const MAX_INLINE = 65536
+const MAX_BULK = 536870912
+const MAX_MULTIBULK = 1048576
+
+# What one pass over a connection's buffer found: the complete commands, where the unread bytes
+# start, and a protocol error ("" when there is none; the connection is closed after replying).
+type Parsed:
+  cmds: [[Str]]
+  pos: Int
+  err: Str
+
+fn index_crlf(buf: Str, from: Int) -> Int:
+  var i = from
+  while i + 1 < buf.len:
+    if buf[i] == '\r' and buf[i + 1] == '\n': return i
+    i += 1
+  return -1
+
+# A decimal Int as Redis's string2ll reads it: an optional '-', digits, no leading zeros, in range.
+fn parse_int(s: Str) -> Int?:
+  if s.len == 0 or s.len > 20: return nil
+  var i = 0
+  var neg = false
+  if s[0] == '-':
+    neg = true
+    i = 1
+    if s.len == 1: return nil
+  if s[i] == '0':
+    if s.len == i + 1 and not neg: return 0
+    return nil
+  var v = 0
+  while i < s.len:
+    let c = s[i]
+    if c < '0' or c > '9': return nil
+    let d = int(c) - 48
+    # accumulate negatively so the most negative Int fits
+    if v < -922337203685477580 or (v == -922337203685477580 and d > 8): return nil
+    v = v * 10 - d
+    i += 1
+  if neg: return v
+  if v == -9223372036854775807 - 1: return nil
+  return -v
+
+# The inline form: words separated by spaces, with "..." (escapes) and '...' quoting, as Redis's
+# sdssplitargs. nil for unbalanced quotes.
+fn split_inline(line: Str) -> [Str]?:
+  var out: [Str] = []
+  var i = 0
+  while true:
+    while i < line.len and (line[i] == ' ' or line[i] == '\t' or line[i] == '\r' or line[i] == '\n'):
+      i += 1
+    if i >= line.len: return out
+    var cur: [Byte] = []
+    if line[i] == '"':
+      i += 1
+      var closed = false
+      while i < line.len:
+        let c = line[i]
+        if c == '\\' and i + 3 < line.len and line[i + 1] == 'x' and is_hex(line[i + 2]) and is_hex(line[i + 3]):
+          cur.push(byte(hexv(line[i + 2]) * 16 + hexv(line[i + 3])))
+          i += 4
+        elif c == '\\' and i + 1 < line.len:
+          let e = line[i + 1]
+          match e:
+            'n': cur.push('\n')
+            'r': cur.push('\r')
+            't': cur.push('\t')
+            'b': cur.push(8)
+            'a': cur.push(7)
+            _: cur.push(e)
+          i += 2
+        elif c == '"':
+          i += 1
+          if i < line.len and line[i] != ' ' and line[i] != '\t': return nil
+          closed = true
+          break
+        else:
+          cur.push(c)
+          i += 1
+      if not closed: return nil
+    elif line[i] == '\'':
+      i += 1
+      var closed = false
+      while i < line.len:
+        let c = line[i]
+        if c == '\\' and i + 1 < line.len and line[i + 1] == '\'':
+          cur.push('\'')
+          i += 2
+        elif c == '\'':
+          i += 1
+          if i < line.len and line[i] != ' ' and line[i] != '\t': return nil
+          closed = true
+          break
+        else:
+          cur.push(c)
+          i += 1
+      if not closed: return nil
+    else:
+      while i < line.len and line[i] != ' ' and line[i] != '\t' and line[i] != '\r' and line[i] != '\n':
+        cur.push(line[i])
+        i += 1
+    out.push(cur.take_str())
+  return out
+
+fn is_hex(c: Byte) -> Bool:
+  return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+
+fn hexv(c: Byte) -> Int:
+  if c >= '0' and c <= '9': return int(c) - 48
+  if c >= 'a' and c <= 'f': return int(c) - 87
+  return int(c) - 55
+
+# Every complete command in buf[start..].
+fn parse(buf: Str, start: Int) -> Parsed:
+  var p = start
+  var cmds: [[Str]] = []
+  while p < buf.len:
+    if buf[p] == '*':
+      let eol = index_crlf(buf, p)
+      if eol < 0:
+        if buf.len - p > MAX_INLINE:
+          return Parsed(cmds, p, "Protocol error: too big mbulk count string")
+        break
+      let n = parse_int(buf[p + 1..eol]) else -2
+      if n == -2 or n > MAX_MULTIBULK:
+        return Parsed(cmds, p, "Protocol error: invalid multibulk length")
+      var q = eol + 2
+      var args: [Str] = []
+      var complete = true
+      var i = 0
+      while i < n:
+        if q >= buf.len:
+          complete = false
+          break
+        if buf[q] != '$':
+          return Parsed(cmds, p, "Protocol error: expected '$', got '{str([buf[q]])}'")
+        let e2 = index_crlf(buf, q)
+        if e2 < 0:
+          if buf.len - q > MAX_INLINE:
+            return Parsed(cmds, p, "Protocol error: too big bulk count string")
+          complete = false
+          break
+        let len = parse_int(buf[q + 1..e2]) else -1
+        if len < 0 or len > MAX_BULK:
+          return Parsed(cmds, p, "Protocol error: invalid bulk length")
+        if e2 + 2 + len + 2 > buf.len:
+          complete = false
+          break
+        args.push(buf[e2 + 2..e2 + 2 + len])
+        q = e2 + 2 + len + 2
+        i += 1
+      if not complete: break
+      if args.len > 0: cmds.push(args)
+      p = q
+    else:
+      var eol = p
+      while eol < buf.len and buf[eol] != '\n':
+        eol += 1
+      if eol >= buf.len:
+        if buf.len - p > MAX_INLINE:
+          return Parsed(cmds, p, "Protocol error: too big inline request")
+        break
+      var le = eol
+      if le > p and buf[le - 1] == '\r': le -= 1
+      let words = split_inline(buf[p..le]) else []
+      if words.len == 0 and buf[p..le].strip().len > 0:
+        return Parsed(cmds, p, "Protocol error: unbalanced quotes in request")
+      if words.len > 0: cmds.push(words)
+      p = eol + 1
+  return Parsed(cmds, p, "")
+
+# ---- replies
+
+fn bulk(var out: Str, s: Str):
+  out += "${s.len}\r\n"
+  out += s
+  out += "\r\n"
+
+fn nil_bulk(var out: Str):
+  out += "$-1\r\n"
+
+fn integer(var out: Str, n: Int):
+  out += ":{n}\r\n"
+
+fn simple(var out: Str, s: Str):
+  out += "+"
+  out += s
+  out += "\r\n"
+
+fn error(var out: Str, msg: Str):
+  out += "-"
+  out += msg
+  out += "\r\n"
+
+fn ok(var out: Str):
+  out += "+OK\r\n"
+
+fn array(var out: Str, n: Int):
+  out += "*{n}\r\n"

@@ -1,0 +1,162 @@
+# vuredis: a Redis-compatible in-memory server.
+#
+#   vu build redis/main.vu -o vuredis && ./vuredis [port]
+#
+# One task per connection reads and parses requests; one owner task holds the keyspace and runs
+# every command, so nothing is shared between threads but channels. A connection hands the owner
+# every complete command it has (a pipelined batch at once) and waits for the replies before it
+# reads more, so the owner never waits on a full reply channel for an ordinary client.
+import resp
+import db
+import pubsub
+
+# A batch of commands from connection `id`; `out` is where its replies (and pub/sub messages) go.
+type Req:
+  id: Int
+  cmds: [[Str]]
+  out: Chan[(Bool, Str)]
+  closing: Bool = false
+
+fn now_ms(os: Os) -> Int:
+  return int(os.time() * 1000.0)
+
+fn owner(os: Os, own reqs: Chan[Req]):
+  var d = db.new_db()
+  var ps = pubsub.new_hub()
+  var last = now_ms(os)
+  while true:
+    select:
+      let r = reqs.recv():
+        let now = now_ms(os)
+        if r.closing:
+          pubsub.drop(&ps, r.id)
+        else:
+          var out = ""
+          for a in r.cmds:
+            let name = a[0].lower()
+            if pubsub.is_pubsub(name) or pubsub.subscribed(ps, r.id):
+              pubsub.exec(&ps, &out, name, a, r.id, r.out)
+            elif name == "quit" or name == "reset":
+              resp.ok(&out)
+            elif name == "client":
+              client_cmd(&out, a)
+            elif name == "hello":
+              hello(&out, a)
+            else:
+              db.exec(&d, &out, name, a, now)
+          if pubsub.subscribed(ps, r.id):
+            r.out.send((true, out), timeout: 0.0) else pubsub.drop(&ps, r.id)
+          else:
+            r.out.send((true, out))
+        if now - last >= 100:
+          db.expire_cycle(&d, now)
+          last = now
+      timeout 0.1:
+        let now = now_ms(os)
+        db.expire_cycle(&d, now)
+        last = now
+
+fn client_cmd(var out: Str, a: [Str]):
+  if a.len < 2:
+    db.wrong_args(&out, "client")
+    return
+  let sub = a[1].lower()
+  match sub:
+    "setname":
+      if a.len != 3:
+        db.wrong_args(&out, "client|setname")
+        return
+      for i in 0..a[2].len:
+        if a[2][i] <= ' ' or a[2][i] > '~':
+          resp.error(&out, "ERR Client names cannot contain spaces, newlines or special characters.")
+          return
+      resp.ok(&out)
+    "getname": resp.nil_bulk(&out)
+    "setinfo", "no-evict", "no-touch", "reply": resp.ok(&out)
+    "id": resp.integer(&out, 1)
+    _: resp.error(&out, "ERR unknown subcommand '{a[1]}'. Try CLIENT HELP.")
+
+fn hello(var out: Str, a: [Str]):
+  if a.len >= 2:
+    let v = resp.parse_int(a[1]) else -1
+    if v != 2:
+      if v < 0:
+        resp.error(&out, "ERR Protocol version is not an integer or out of range")
+      else:
+        resp.error(&out, "NOPROTO unsupported protocol version")
+      return
+  resp.array(&out, 14)
+  resp.bulk(&out, "server")
+  resp.bulk(&out, "redis")
+  resp.bulk(&out, "version")
+  resp.bulk(&out, "7.2.0")
+  resp.bulk(&out, "proto")
+  resp.integer(&out, 2)
+  resp.bulk(&out, "id")
+  resp.integer(&out, 1)
+  resp.bulk(&out, "mode")
+  resp.bulk(&out, "standalone")
+  resp.bulk(&out, "role")
+  resp.bulk(&out, "master")
+  resp.bulk(&out, "modules")
+  resp.array(&out, 0)
+
+fn conn_task(net: Net, own c: Conn, own reqs: Chan[Req], id: Int):
+  let out: Chan[(Bool, Str)] = chan(256)
+  var buf = ""
+  var waiting = false
+  var quitting = false
+  while true:
+    select:
+      let m = out.recv():
+        net.send(c, m.1) else break
+        if m.0:
+          waiting = false
+          if quitting: break
+      out.closed():
+        break
+      net.readable(c) if not waiting:
+        let data = net.recv(c) else break
+        if data.len == 0: break
+        buf += data
+        var p = resp.parse(buf, 0)
+        var cmds: [[Str]] = []
+        swap(&cmds, &p.cmds)
+        if p.err != "":
+          # answer what came before the bad bytes, then the error, then close
+          if cmds.len > 0:
+            reqs.send(Req(id, cmds, out.share()))
+            let r = out.recv() else break
+            net.send(c, r.1) else break
+          net.send(c, "-ERR " + p.err + "\r\n") else break
+          break
+        if p.pos > 0: buf = buf[p.pos..]
+        if cmds.len > 0:
+          for i in 0..cmds.len:
+            if cmds[i][0].lower() == "quit":
+              cmds.truncate(i + 1)
+              quitting = true
+              break
+          reqs.send(Req(id, cmds, out.share()))
+          waiting = true
+  reqs.send(Req(id, [], out.share(), true))
+
+fn main(net: Net, os: Os) throws:
+  var port = 6379
+  let av = args()
+  var i = 1
+  while i < av.len:
+    if av[i] == "--port" and i + 1 < av.len:
+      port = int(av[i + 1])?
+      i += 2
+    else:
+      port = int(av[i])?
+      i += 1
+  let l = net.listen(port)?
+  let reqs: Chan[Req] = chan(4096)
+  spawn owner(os, reqs)
+  var id = 0
+  while true:
+    let c = net.accept(l) else continue
+    id += 1
+    spawn conn_task(net, c, reqs, id)
