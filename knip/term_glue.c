@@ -39,7 +39,8 @@ void vk_yield_if_ready(void) {
 #include <stdatomic.h>
 #include <time.h>
 #define VKR_THREADS 3
-#define VKR_CAP ((size_t)512 << 20)   /* bytes read and not taken yet, at most */
+#define VKR_CAP ((size_t)512 << 20)   /* bytes read and not taken yet, at most (VKNIP_READAHEAD_CAP) */
+static size_t vkr_cap = VKR_CAP;
 #define VKR_BIG ((off_t)8 << 20)      /* larger files are left to the workers */
 /* st: 0 queued, 1 reading, 2 read, 3 taken (or the worker's), 4 the worker's to read (failed, too
    big, past the cap, a duplicate) */
@@ -106,7 +107,7 @@ static void *vkr_run(void *arg) {
         int64_t i;
         for (;;) {
             i = vkr_pick();
-            if (i < 0 || vkr_held < VKR_CAP) break;
+            if (i < 0 || vkr_held < vkr_cap) break;
             vkr_e[i].st = 4;   /* (past the cap: the worker's) */
             vkr_settle(i);
         }
@@ -207,6 +208,8 @@ void vk_readahead(const vu_str *root, const vu_str *paths) {
     const char *ev = getenv("VKNIP_READAHEAD_THREADS");
     if (ev && atoi(ev) > 0) nt = atoi(ev);
     vkr_alive = nt;
+    const char *ec = getenv("VKNIP_READAHEAD_CAP");
+    if (ec && *ec) vkr_cap = (size_t)strtoull(ec, NULL, 10);
     for (int t = 0; t < nt; t++) {
         pthread_t th;
         pthread_attr_t at;
