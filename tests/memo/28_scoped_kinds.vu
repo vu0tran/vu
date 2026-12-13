@@ -1,0 +1,108 @@
+# attack: recursions cached within each outer call, with what's passed on being a struct holding Strs
+# and lists, an enum with payloads, a Str? and a Str result; calls made from tasks and a par loop at
+# once. Not taken: one whose other arguments aren't a parameter plus or minus something ((acc + v) %
+# 1000), a list changed in its calls (xs[1..]), a walk over a heap-ordered tree (2 * i + 1: each node
+# once)
+# memo: 
+# cached: area,pick,spell,walk
+# tsan: yes
+type Board:
+  name: Str
+  cells: [[Int]]
+  tags: [Str]
+
+type Shape:
+  Box(w: Int, h: Int)
+  Label(text: Str)
+  Empty
+
+fn walk(b: Board, r: Int, c: Int) -> Int:
+  if r >= b.cells.len or c >= b.cells[0].len: return 0
+  let here = b.cells[r][c] + b.tags[(r + c) % b.tags.len].len
+  let a = walk(b, r + 1, c)
+  let d = walk(b, r, c + 1)
+  return here + (a if a > d else d)
+
+fn score(m: {Str: Int}, keys: [Str], i: Int, acc: Int) -> Int:
+  if i == keys.len: return acc % 97
+  let v = m.get(keys[i], 0)
+  let x = score(m, keys, i + 1, (acc + v) % 1000)
+  let y = score(m, keys, i + 1, (acc * 3) % 1000)
+  return x if x > y else y
+
+fn area(s: Shape, n: Int) -> Int:
+  if n <= 0:
+    match s:
+      Box(w, h): return w * h
+      Label(text): return text.len
+      Empty: return 0
+  return (area(s, n - 1) + area(s, n - 2) + n) % 1000003
+
+fn pick(p: Str?, n: Int) -> Int:
+  if n <= 1:
+    if p == nil: return 7
+    return (p else "").len
+  return (pick(p, n - 1) + pick(p, n - 2)) % 1000003
+
+fn spell(words: [Str], i: Int, k: Int) -> Str:
+  if i == words.len or k == 0: return ""
+  let a = spell(words, i + 1, k)
+  let b = words[i][0..1] + spell(words, i + 1, k - 1)
+  return a if a.len >= b.len else b
+
+fn mix(xs: [Int], ys: [Int], i: Int) -> Int:
+  if xs.len == 0 or i >= ys.len: return i
+  let rest = xs[1..xs.len]
+  return (mix(rest, ys, i + 1) + mix(rest, ys, i + 2) + xs[0] * ys[i]) % 1000003
+
+fn tree(h: [Int], i: Int) -> Int:
+  if i >= h.len: return 0
+  return h[i] + tree(h, 2 * i + 1) + tree(h, 2 * i + 2)
+
+fn worker(own c: Chan[Int], k: Int):
+  var t = 0
+  for j in 0..40:
+    t += area(Box(k, j), 20 + j % 5)
+  c.send(t)
+
+fn main():
+  var cells: [[Int]] = []
+  for r in 0..11:
+    var row: [Int] = []
+    for c in 0..11: row.push((r * 7 + c * 3) % 10)
+    cells.push(row)
+  var b = Board("b", cells, ["x", "yy", "zzz"])
+  print("walk {walk(b, 0, 0)}")
+  b.tags.push("wwwwwwww")
+  print("walk {walk(b, 0, 0)}")
+  b.cells[5][5] = 99
+  print("walk {walk(b, 0, 0)}")
+  var m: {Str: Int} = {"a": 5, "b": 11, "c": 13}
+  let keys = ["a", "b", "c", "a", "d", "b", "c", "c", "a", "b", "a", "b", "c", "a", "b", "c", "a", "b"]
+  print("score {score(m, keys, 0, 1)}")
+  m["d"] = 400
+  print("score {score(m, keys, 0, 1)}")
+  print("area {area(Box(3, 4), 25)} {area(Label("hello"), 25)} {area(Empty, 25)}")
+  var p: Str? = nil
+  print("pick {pick(p, 25)}")
+  p = "abc"
+  print("pick {pick(p, 25)}")
+  print("spell {spell(["apple", "banana", "cherry", "date", "egg", "fig", "grape", "kiwi", "lime", "mango", "nut", "olive", "pear", "quince", "rasp", "sloe", "tang", "ugli"], 0, 6)}")
+  var ys: [Int] = []
+  for i in 0..30: ys.push(i * 3 + 1)
+  print("mix {mix([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], ys, 0)}")
+  var h: [Int] = []
+  for i in 0..200000: h.push(i % 13)
+  var tt = 0
+  for r in 0..3: tt += tree(h, r)
+  print("tree {tt}")
+  let ch: Chan[Int] = chan(8)
+  for k in 0..6: spawn worker(ch.share(), k)
+  var tot = 0
+  for k in 0..6: tot += ch.recv() else 0
+  print("tasks {tot}")
+  var outs: [Int] = []
+  for k in 0..6000: outs.push(area(Box(k % 50, k % 7), 10 + k % 9))
+  var s = 0
+  for x in outs: s = (s + x) % 1000003
+  print("par {s}")
