@@ -1,0 +1,46 @@
+# attack: keys with a Str inside a struct (by its bytes: "" and "a" two keys, a long one past the key
+# limit not cached), Str? (nil and "" two keys), Int?, Bool? and Float? (nil and 0 two keys; a nil's
+# value never compared), and an Int? result (nil kept as nil); a cache small enough to evict; ASan
+# memo: --memo-force score:64:0,sopt:64:0,iopt:64:0,fopt:64:0,maybe:64:0
+# cached: score,sopt,iopt,fopt,maybe
+type Key:
+  name: Str
+  n: Int
+  on: Bool
+
+fn score(k: Key) -> Int:
+  var t = 0
+  for i in 0..50: t += (k.name.len * i + k.n) % 11
+  if k.on: t += 1
+  return t + (int(k.name[0]) if k.name.len > 0 else 0)
+
+fn sopt(s: Str?, n: Int) -> Int:
+  let v = s else "<nil>"
+  return v.len * 100 + n
+
+fn iopt(a: Int?, b: Bool?) -> Int:
+  var t = a else -1
+  let bb = b else false
+  if bb: t += 1000
+  return t
+
+fn fopt(x: Float?) -> Int:
+  let v = x else 99.0
+  return int(v * 10.0)
+
+fn maybe(n: Int) -> Int?:
+  if n % 3 == 0: return nil
+  return n * 7
+
+fn main():
+  var s = 0
+  var long = ""
+  for i in 0..300: long += "x"
+  for i in 0..3000:
+    s += score(Key("" if i % 3 == 0 else "a" if i % 3 == 1 else "ab", i % 7, i % 2 == 0))
+    s += score(Key(long, i % 2, false))
+    s += sopt(nil if i % 4 == 0 else "" if i % 4 == 1 else "zz", i % 3)
+    s += iopt(nil if i % 5 == 0 else i % 3, nil if i % 2 == 0 else i % 4 == 1)
+    s += fopt(nil if i % 3 == 0 else float(i % 2) * 0.5 - 0.25)
+    s += maybe(i % 10) else 5
+  print("{s} {fopt(0.0)} {fopt(-0.0)} {fopt(nil)} {iopt(0, nil)} {iopt(nil, nil)} {sopt("", 0)} {sopt(nil, 0)}")

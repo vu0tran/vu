@@ -1394,13 +1394,19 @@ vu: memo: fib: cached (2692537 calls, 100.0% would hit, a hit saves 224 ns, a lo
 ```
 
 Without `--memo-*`, an optimized build (`vu build`, `vu run --release`) caches some functions by default,
-with no training: those that can be cached (below) whose arguments are Int, Bool or Byte, structs of
-those or enums whose variants carry nothing, and whose result is a number or such a struct or enum (a Float argument, from a
-continuous range, almost never repeats), and whose call does enough to beat a lookup: it calls
-itself, directly or through other functions (`a(n)` calling `b(n - 1)` calling `a(n - 2)`), or its
-loops make about 256 passes or more (a loop to a literal bound counts its passes; any other, 1,000).
-A pair recursing through each other, `a(56)`: 33.7 s uncached, instant cached. A function whose recursion forks (Parallel
-recursion) isn't. Str arguments and results count too, for a recursion on a different Str
+with no training: those that can be cached (below) whose arguments are Int, Bool or Byte (or optional),
+structs of those or enums whose variants carry nothing, and whose result is a number, an optional
+number or such a struct or enum, and whose call does enough to beat a lookup: it calls itself,
+directly or through other functions (`a(n)` calling `b(n - 1)` calling `a(n - 2)`), or its loops make
+about 256 passes or more (a loop to a literal bound counts its passes; any other, 1,000). A Float
+argument (or a struct with a Float field) counts only in a recursion: from a continuous range it
+almost never repeats, but a recursion reaches the same `x * 0.5` by many paths. A pair recursing
+through each other, `a(56)`: 33.7 s uncached, instant cached. A recursion whose subproblems overlap
+(its calls of itself pass parameters as they are, a parameter plus or minus a literal, literals or
+variants: `fib(n - 1) + fib(n - 2)`, `paths(P(p.r + 1, p.c))`) is cached rather than forked onto
+threads (Parallel recursion), which only divides by the cores what the cache makes linear: `fib(90)`
+forked never ends, cached it takes no time. A range split at a computed midpoint, whose calls never
+repeat, is still forked. Str arguments and results count too, for a recursion on a different Str
 (`lev(a[1..a.len], b)`, 512 entries; a key over 64 bytes isn't looked up): a loop over a Str is mostly
 a scanner going through a whole file, and a recursion passing its Strs on unchanged with indexes
 (`match(p, i + 1, s, j)`) would hash both whole Strs to save one cheap step. Edit distance recursing
@@ -1419,10 +1425,13 @@ has without the option, and a program with nothing worth caching is built exactl
 - A function can be cached when it's pure (what `vu check --pure` says, followed through the
   functions each call resolved to: no capability, handle, `var` parameter, function value, output,
   task or channel, anywhere below it), takes only `Int`, `Float`, `Bool`, `Byte`, `Str`, `[Int]`,
-  `[Float]` and `[Byte]`, structs of up to 8 fields of the first four (not generic), and enums whose
-  variants carry nothing (not `own`), and returns one of the first five, or such a struct or enum,
-  without `throws`. A struct's fields are a key word each, as that many number arguments, and an
-  enum is its tag. A panic
+  `[Float]` and `[Byte]`, optionals of the first five, structs of up to 8 fields of the first five
+  (not generic), and enums whose variants carry nothing (not `own`), and returns one of the first
+  five, an optional of the first four, or such a struct (with no Str field) or enum, without
+  `throws`. A struct's fields are a key word each, as that many number arguments (a Str field by its
+  bytes, as a Str argument); an enum is its tag; an optional is a word for whether it's there and one
+  for its value (a `Str?` its bytes), so `nil` and `0` (or `""`) are two keys. Untrained, a struct with
+  a Str field and a `Str?` aren't taken; training and `--memo-force` take them. A panic
   never returns, so nothing of it is kept.
 - A `Shared` value read through `.value` is no handle there: it can't change while it's read, so a
   function that takes one (or a struct holding one) and only reads it is pure. It stays impure when
@@ -1457,6 +1466,34 @@ has without the option, and a program with nothing worth caching is built exactl
 - `--memo-force f,g:256:1000` caches named functions whatever a profile says (entries, and the hits
   in 65,536 lookups below which the cache turns off; 0: never), for tests; `VU_MEMO_DEBUG=1` says
   when a cache turns off.
+
+### Pure calls computed once, at compile time, or once a statement
+
+```
+fn fib(n: Int) -> Int:
+  if n < 2: return n
+  return fib(n - 1) + fib(n - 2)
+
+print(fib(80))                                   # 23416728348467685 in the C: nothing runs
+if dist(a, b) > lo and dist(a, b) < hi: ...      # dist(a, b) made once
+```
+
+- A pure function (as for memoization, aborting allowed) with a loop or a call in it, called with
+  constant arguments (literals, consts), gives the same value every time: in an optimized build its
+  first call's value is kept, at the call, and later calls get a copy (a value over 1 MB is never
+  kept).
+- When those arguments are Int and Bool literals and the function takes and returns Int or Bool, the
+  compiler runs it: the value itself goes into the C. It runs only what it can run exactly as the
+  program would: Int and Bool locals, literals, operators, `if`, `while`, range loops and calls of
+  such functions, each call's value kept as it goes (so `fib(80)` is 80 calls). Anything else (a
+  Float, a Str, a list, a method, a field, another function), an overflow, a division by zero, a
+  shift out of range, recursion deeper than 160 or more than 2 million steps (16 million in all a
+  program), and the call is left to run, where a panic stays a panic at its line.
+  `VU_COMPTIME=off` turns it off; `VU_COMPTIME_REPORT=1` prints each call's value or why it wasn't run.
+- A pure function of numbers and Bools called twice in one statement with the same local names and
+  literals as arguments (`f(x) > 0 and f(x) < 9`) is called once: whichever call runs first fills a
+  slot, the others read it, even when the first is on a branch not taken. Only where nothing in the
+  statement can change those locals (no `&` argument, closure or `spawn`).
 
 ## Python: vu speedup
 

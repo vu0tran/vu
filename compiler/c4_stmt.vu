@@ -908,6 +908,12 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = fj_first(&g, st, b.kids[i + 1])
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] == "|done": div = false
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
+    elif g.cse_on and not g.lean and g.pw_false.len > 0 and cse_may(st):
+      # (a pure call made twice in the statement with the same arguments: made once, cse_scan)
+      var cse = cse_scan(&g, st)
+      swap(&cse, &g.cse)
+      div = stmt(&g, st)
+      swap(&cse, &g.cse)
     else: div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
@@ -1036,8 +1042,16 @@ fn fj_begin(var g: G, s1: Node, s2: Node):
       continue
     if fj_shared(g, ty):
       # (the second call's list, map, struct or Str is a name, which the first call can't change: its pointer)
-      let lp = place(&g, a)
-      sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&(" + lp.code + ");")
+      if not (a.k == "name" and lookup(g, a.name) < 0 and a.name in g.variants):
+        let lp = place(&g, a)
+        sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&(" + lp.code + ");")
+        continue
+      # (or a variant with nothing in it, Down, which has no place: made here, kept until the join,
+      # which comes before this block ends)
+      let av = value(&g, a, ty)
+      let vt = tmp(&g)
+      emit(&g, ct(g, ty) + " " + vt + " = " + av.code + ";")
+      sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&" + vt + ";")
       continue
     let av = value(&g, a, ty)
     if ty == "Float": sets.push("{{ double vu_f = " + av.code + "; memcpy(&" + tk + "->c[{j}], &vu_f, 8); }}")
@@ -10591,3 +10605,104 @@ fn pz_names(e: Node, x: Str) -> Bool:
   for k in e.kids:
     if pz_names(k, x): return true
   return false
+
+# ---- a pure call repeated in one statement, f(x) > 0 and f(x) < 9 or d(a, b) * d(a, b): the first
+# that runs computes it, the others read what it got. Its arguments are locals of a number or Bool
+# type (or literals), which nothing in the statement can change: no & argument, no closure, no spawn.
+# Each repeated call gets a slot declared before the statement, a flag and a value, so whichever runs
+# first (one may be on a branch not taken: the right side of an and, an if expression's arm) fills it.
+# Two calls or more in the statement (its condition, for an if): the cheap test before cse_scan
+fn cse_may(st: Node) -> Bool:
+  let k = st.k
+  if k != "let" and k != "assign" and k != "exprstmt" and k != "return" and k != "if": return false
+  var n = 0
+  if k == "if":
+    if st.kids.len > 0: n = cse_calls(st.kids[0], 0)
+  else:
+    for x in st.kids: n = cse_calls(x, n)
+  return n >= 2
+
+fn cse_calls(e: Node, n: Int) -> Int:
+  var m = n
+  if e.k == "call": m += 1
+  for x in e.kids:
+    if m >= 2: return m
+    m = cse_calls(x, m)
+  return m
+
+fn cse_scan(var g: G, st: Node) -> {Str: Str}:
+  var out: {Str: Str} = {}
+  let k = st.k
+  if k != "let" and k != "assign" and k != "exprstmt" and k != "return" and k != "if": return out
+  if k == "if" and (st.name != "" or st.flag2 or st.op != ""): return out
+  var counts: {Str: Int} = {}
+  var tys: {Str: Str} = {}
+  var dup = false
+  if k == "if": cse_count(g, st.kids[0], &counts, &tys, &dup)
+  else:
+    for x in st.kids: cse_count(g, x, &counts, &tys, &dup)
+  # (the safety walk only for a statement with a call repeated: most have none)
+  if not dup or cse_unsafe(st, k == "if"): return out
+  for key, n in counts:
+    if n < 2: continue
+    let v = tmp(&g)
+    out[key] = v + ""
+    emit(&g, ct(g, tys[key]) + " " + v + " __attribute__((unused)) = 0; bool " + v + "s __attribute__((unused)) = 0;")
+  return out
+
+fn cse_unsafe(e: Node, top_if: Bool) -> Bool:
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "compr" or k == "block": return not (top_if and k == "block")
+  if k == "arg" and e.flag: return true
+  var n = e.kids.len
+  if top_if: n = 1   # (an if: its condition; its blocks are statements of their own)
+  for i in 0..n:
+    if cse_unsafe(e.kids[i], false): return true
+  return false
+
+fn cse_count(g: G, e: Node, var counts: {Str: Int}, var tys: {Str: Str}, var dup: Bool):
+  if e.k == "call":
+    let key = cse_key(g, e)
+    if key != "":
+      let n = counts.get(key, 0) + 1
+      if n == 2: dup = true
+      counts[key] = n
+      tys[key] = g.fns[e.kids[0].name].ret + ""
+  for x in e.kids: cse_count(g, x, &counts, &tys, &dup)
+
+# "f(a,1)" for a call of a pure function of the program taking and returning numbers or Bools, with
+# local names and literals as its arguments, a local among them ("" for any other node)
+fn cse_key(g: G, e: Node) -> Str:
+  if e.k != "call" or e.kids.len < 2 or e.kids[0].k != "name" or e.kids[0].name2 != "": return ""
+  let name = e.kids[0].name
+  if not (name in g.fns) or lookup(g, name) >= 0 or name in g.fn_inst or name in g.extern_fns: return ""
+  let f = g.fns[name]
+  if f.fails or not cse_ty(f.ret) or f.params.len != e.kids.len - 1: return ""
+  let w = g.pw_false.get(name, "?")
+  if w != "" and not w.startswith("aborts"): return ""
+  var key = name + "("
+  var local = false
+  for j in 1..e.kids.len:
+    let a = e.kids[j]
+    if a.k != "arg" or a.name != "" or a.flag or a.kids.len != 1 or not cse_ty(f.params[j - 1].ty): return ""
+    let x = a.kids[0]
+    if x.k == "name":
+      if lookup(g, x.name) < 0: return ""
+      local = true
+      key += x.name + ","
+    elif x.k == "int" and not x.big: key += "{x.ival},"
+    elif x.k == "bool":
+      key += "true," if x.flag else "false,"
+    else: return ""
+  if not local: return ""
+  return key + ")"
+
+fn cse_ty(t: Str) -> Bool:
+  return t == "Int" or t == "Float" or t == "Bool" or t == "Byte"
+
+# The call's C made to fill its slot the first time and read it after (r: the call as made)
+fn cse_call(g: G, e: Node, own r: CT) -> CT:
+  let key = cse_key(g, e)
+  if key == "" or not (key in g.cse): return r
+  let v = g.cse[key]
+  return CT("(" + v + "s ? " + v + " : (" + v + "s = 1, " + v + " = " + r.code + "))", r.ty + "")

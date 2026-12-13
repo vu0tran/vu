@@ -1,0 +1,27 @@
+# attack: by default, a recursion whose subproblems overlap (fib(n - 1) + fib(n - 2), a grid's p.r + 1
+# and p.c + 1) is cached rather than forked onto threads (fib(90) takes no time; forked, it never ends);
+# a range split at a computed midpoint, whose calls never repeat, is still forked, not cached
+# memo: 
+# cached: fib,paths
+type P:
+  r: Int
+  c: Int
+
+fn fib(n: Int) -> Int:
+  if n < 2: return n
+  return fib(n - 1) + fib(n - 2)
+
+fn paths(p: P, n: Int) -> Int:
+  if p.r == n or p.c == n: return 1
+  return (paths(P(p.r + 1, p.c), n) + paths(P(p.r, p.c + 1), n)) % 1000000007
+
+fn psum(lo: Int, hi: Int) -> Int:
+  if hi - lo < 4096:
+    var t = 0
+    for i in lo..hi: t += i % 7
+    return t
+  let mid = lo + (hi - lo) / 2
+  return psum(lo, mid) + psum(mid, hi)
+
+fn main():
+  print("{fib(arg(1, 30))} {paths(P(0, 0), arg(2, 13))} {psum(0, 3000000)}")
