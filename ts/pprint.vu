@@ -667,8 +667,10 @@ fn scan_op(op: Int) -> Str:
 
 fn pr_exprstmt(var p: P, n: Int) -> Doc:
   let a = p.t.nd[n].a
+  let saved = p.stmt_head
   p.stmt_head = un(p, a)
   let e = pr(&p, a)
+  p.stmt_head = saved
   return cat([e, semi(p)])
 
 fn pr_var(var p: P, n: Int, with_semi: Bool) -> Doc:
@@ -1211,6 +1213,16 @@ fn sig_doc(var p: P, n: Int, tps: Int, ps: Int, ret: Int, sep: Str) -> Doc:
   let pd = params_doc(&p, n, ps)
   var rd = none()
   if ret > 0: rd = cat([tx(sep), pr(&p, ret)])
+  # shouldGroupFunctionParameters: one parameter and an object return type: the return type breaks first
+  var group_params = cnt(p, ps) == 1 and ret > 0
+  if group_params:
+    let tl = items(p, tps)
+    if tl.len > 1: group_params = false
+    elif tl.len == 1 and (p.t.nd[tl[0]].a > 0 or p.t.nd[tl[0]].b > 0): group_params = false
+  if group_params:
+    let rt = un(p, ret)
+    group_params = k(p, rt) == ast.N_TOBJ or k(p, rt) == ast.N_TMAPPED or pdoc.will_break(rd)
+  if group_params: return cat([tpd, grp(cat([grp(pd), rd]))])
   return cat([tpd, grp(cat([pd, rd]))])
 
 fn pr_sig(var p: P, sig: Int, sep: Str) -> Doc:
@@ -2603,32 +2615,51 @@ fn pr_class(var p: P, n: Int) -> Doc:
   var head: [Doc] = [tx(pre)]
   if p.t.nd[n].s > 0: head.push(tx(" " + nm(p, n)))
   head.push(type_params(&p, p.t.nd[n].a))
+  # printHeritageClauses (class.js): grouped and indented only when shouldIndentOnlyHeritageClauses
+  let sc = p.t.nd[n].b
+  let ims = items(p, p.t.nd[n].c)
+  let total = (1 if sc > 0 else 0) + ims.len
+  let many = total > 1
+  var o = many
+  if not o and sc > 0:
+    let par = parent(p)
+    o = not (k(p, par) == ast.N_BINARY and is_assign_op(p.t.nd[par].f)) and k(p, un(p, sc)) == ast.N_PROPACCESS
+  elif not o and ims.len > 0:
+    o = k(p, un(p, ims[0])) == ast.N_PROPACCESS
   var heritage: [Doc] = []
-  if p.t.nd[n].b > 0:
-    heritage.push(ln())
-    heritage.push(tx("extends "))
-    heritage.push(pr(&p, p.t.nd[n].b))
-  if p.t.nd[n].c > 0:
-    let ims = items(p, p.t.nd[n].c)
-    var ip: [Doc] = []
-    for x in ims: ip.push(pr(&p, x))
-    heritage.push(ln())
-    heritage.push(tx("implements "))
-    heritage.push(ind(pdoc.djoin(cat([tx(","), ln()]), ip)))
-  let partsGroup = heritage.len > 0
-  if partsGroup:
-    # printHardlineAfterHeritage: a class with clauses that break puts the body's { on its own line
-    let hd = ind(cat(heritage))
+  if sc > 0:
+    let dd = cat([tx("extends "), pr(&p, sc)])
+    if o:
+      heritage.push(ln())
+      heritage.push(grp(dd))
+    else:
+      heritage.push(tx(" "))
+      heritage.push(dd)
+  if ims.len > 0:
+    heritage.push(heritage_clause(&p, "implements", ims, many, o))
+  if o:
+    head.push(ind(cat(heritage)))
     let gid = new_id(&p)
-    head.push(hd)
     parts.push(pdoc.dgroup_id(cat(head), gid, false))
     parts.push(tx(" "))
     parts.push(class_body(&p, n, gid))
   else:
+    for h in heritage: head.push(copy(h))
     parts.push(cat(head))
     parts.push(tx(" "))
     parts.push(class_body(&p, n, 0))
   return cat(parts)
+
+# printHeritageClauses' list: `extends A, B` / `implements A, B`
+fn heritage_clause(var p: P, name: Str, xs: [Int], many: Bool, o: Bool) -> Doc:
+  var ps: [Doc] = []
+  for x in xs: ps.push(pr(&p, x))
+  let joined = pdoc.djoin(cat([tx(","), ln()]), ps)
+  if not many:
+    let u = cat([tx(name + " "), joined])
+    if o: return cat([ln(), grp(u)])
+    return cat([tx(" "), u])
+  return cat([ln(), tx(name), grp(ind(cat([ln(), joined])))])
 
 fn class_body(var p: P, n: Int, gid: Int) -> Doc:
   let l = p.t.nd[n].d
@@ -2715,13 +2746,17 @@ fn pr_interface(var p: P, n: Int) -> Doc:
   if (f & ast.M_DECLARE) != 0: pre += "declare "
   var parts: [Doc] = [tx(pre + "interface " + nm(p, n)), type_params(&p, p.t.nd[n].a)]
   let ext = items(p, p.t.nd[n].b)
+  let o = ext.len > 1 or (ext.len == 1 and k(p, un(p, ext[0])) == ast.N_PROPACCESS)
   if ext.len > 0:
-    var ep: [Doc] = []
-    for x in ext: ep.push(pr(&p, x))
-    parts.push(grp(ind(cat([ln(), tx("extends "), (ind(pdoc.djoin(cat([tx(","), ln()]), ep)) if ext.len > 1 else copy(ep[0]))]))))
+    let hc = heritage_clause(&p, "extends", ext, ext.len > 1, o)
+    if o:
+      let head = cat(parts)
+      parts = [grp(cat([head, ind(hc)]))]
+    else:
+      parts.push(hc)
   parts.push(tx(" "))
   parts.push(type_members(&p, n, p.t.nd[n].c, true))
-  return grp(cat(parts))
+  return cat(parts)
 
 # An interface body or a type literal: members separated by ; (interfaces always broken).
 fn type_members(var p: P, owner: Int, l: Int, always_break: Bool) -> Doc:
