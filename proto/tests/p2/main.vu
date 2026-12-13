@@ -20,3 +20,8 @@ fn main(fs: Fs) throws:
   # Defaults: a required field's [default] is its value in Req(); an optional one's is nil.
   let d = Req()
   print("defaults: {p2_pb.Mood_name(d.mood2)} {d.data.len} {d.name == nil}")
+  # Only id (field 1) present: mood2 and data are required, so decoding fails, as C++'s
+  # ParseFromString does (protoc --decode parses partially and prints it).
+  match p2_pb.Req_decode([8, 1]):
+    ok(_): print("missing required fields: decoded")
+    err(e): print("missing required fields: {e}")

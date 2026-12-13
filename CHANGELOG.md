@@ -18475,10 +18475,10 @@ wire.vu computes them (and rounds a double to a float32, ties to even) from exac
 **Correctness, against protoc 3.21.7** (Python's protobuf isn't installed here; protoc's text format
 is the reference): 300 random messages of a schema with every scalar type, packed and unpacked
 repeated fields, maps of every key kind, oneofs, optional fields, nested, recursive and imported
-messages: 600 of 600 encodings byte-identical to protoc's (the Vu value encoded, and protoc's bytes
+messages: 1,000 of 1,000 encodings (500 messages) byte-identical to protoc's (the Vu value encoded, and protoc's bytes
 decoded and encoded again), and every decode `==` the value built in Vu. Decoding the same bytes
-with a schema that knows 5 of the fields kept what protoc keeps (300 of 300). proto2 cases with a
-group to skip: byte-identical.
+with a schema that knows 5 of the fields kept what protoc keeps (500 of 500). proto2 cases with a
+group to skip: byte-identical; a message missing a required field fails to decode.
 
 **Attack rounds.**
 
@@ -18488,13 +18488,14 @@ group to skip: byte-identical.
 2. Mutated messages, protoc and Vu asked whether each parses (`agree.py`): 4 of 500 disagreed.
    protoc drops a 10-byte varint's bits past the 64th (Vu refused it); protoc reads a key as at most
    5 bytes and keeps 32 bits of it (Vu read 10 bytes and refused field numbers past 2^29); Vu didn't
-   refuse field number 0. Fixed; then 3,000, 2,000 and 5,000 mutated messages: all agree.
+   refuse field number 0. Fixed; then 3,000 and (with the final code) 5,000 mutated messages: all agree.
 3. 60,000 mutated messages under ASan and UBSan: none crashed, every one that decoded re-encoded to
    the same bytes. (A first version compared the decoded values with `==` and reported a NaN.)
+   The round trip itself under the sanitizers: clean.
 
 Found nothing more after round 3.
 
 **Speed** (`proto/bench/run.sh`: a 1,024-byte message of nested, repeated and string fields, 200,000
 times; instructions retired per message on an Apple M1 Max; the machine was loaded, so no wall times):
-encoding 16,300 (protoc's C++ 18,700; C written by hand for this message 9,500), decoding 33,500
-(C++ 85,700; the hand-written C 52,100, most of it malloc and free for every string).
+encoding 16,200 (protoc's C++ 18,700; C written by hand for this message 9,500), decoding 33,500
+(C++ 85,700; the hand-written C 52,300, most of it malloc and free for every string).

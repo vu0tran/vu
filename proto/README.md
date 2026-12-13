@@ -5,7 +5,7 @@ and functions to encode and decode them. `wire.vu` is the runtime those modules 
 zigzag, fixed32/64, length-delimited values, keys, skipping unknown fields, Float bits).
 
 ```
-vu run proto/vuprotoc.vu --out gen shapes.proto     # writes gen/shapes_pb.vu
+vu run proto/vuprotoc.vu --out gen shapes.proto     # writes gen/shapes_pb.vu (-I DIR for imports)
 cp proto/wire.vu gen/
 ```
 
@@ -23,8 +23,8 @@ fn main(fs: Fs) throws:
 
 ## What's read
 
-proto3, and proto2's basics: `syntax`, `package`, `import` (a file in the importing file's folder;
-its types go into the same module), `message` (nested to any depth), `enum` (`allow_alias`),
+proto3, and proto2's basics: `syntax`, `package`, `import` (from the importing file's folder, then
+each `-I DIR`; the imported types go into the same module), `message` (nested to any depth), `enum` (`allow_alias`),
 every scalar type, `repeated` (packed by default in proto3, `[packed = ...]` either way), `map<K, V>`,
 `oneof`, `optional`, `required`, `[default = ...]`, `reserved`, `extensions`, and options (read past).
 `service` and `extend` blocks are read past. Groups, `google/protobuf/*` imports (the well-known
@@ -89,9 +89,9 @@ hand-written C encoder and decoder for this one message (`bench.c`). Instruction
 
 | | encode | decode |
 |---|---|---|
-| Vu (vuprotoc) | 16,300 | 33,500 |
+| Vu (vuprotoc) | 16,200 | 33,500 |
 | C++ (protoc, libprotobuf 3.21) | 18,700 | 85,700 |
-| C by hand | 9,500 | 52,100 |
+| C by hand | 9,500 | 52,300 |
 
 Decoding allocates every string and list; the C++ and hand-written C decoders use malloc and free
 for each, which most of their decode time is. The machine was loaded while measuring, so wall
@@ -101,8 +101,8 @@ times aren't reported.
 
 - No JSON mapping, no text format, no services, no extensions, no groups, no well-known types.
 - Unknown fields are skipped, not kept (re-encoding drops them).
-- proto2: a missing `required` field isn't an error when decoding; an `optional` field's
-  `[default]` isn't applied (it's `nil` when absent); closed enums keep unknown numbers in
-  `E_Unknown` instead of moving them to unknown fields.
+- proto2: an `optional` field's `[default]` isn't applied (it's `nil` when absent); closed enums
+  keep unknown numbers in `E_Unknown` instead of moving them to unknown fields. A missing
+  `required` field fails the decode (as C++'s ParseFromString does), checked per occurrence of the
+  message rather than after merging.
 - A oneof's message member that appears twice is replaced, not merged.
-- `import` reads files from the importing file's folder only (no `-I` paths).
