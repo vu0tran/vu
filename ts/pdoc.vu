@@ -470,6 +470,7 @@ fn fits(d: Docs, p: Pr, next: Cmd, rest: [Cmd], width0: Int, has_ls0: Bool, must
   var width = width0
   var has_ls = has_ls0
   var rest_i = rest.len
+  var pending = false   # a flat line's space, counted once text follows it
   var cmds: [Cmd] = [next]
   while width >= 0:
     if cmds.len == 0:
@@ -481,7 +482,11 @@ fn fits(d: Docs, p: Pr, next: Cmd, rest: [Cmd], width0: Int, has_ls0: Bool, must
     let x = c.doc
     let k = d.n[x].k
     if k == D_TEXT:
-      width -= d.n[x].b
+      if d.n[x].b > 0:
+        if pending:
+          width -= 1
+          pending = false
+        width -= d.n[x].b
     elif k == D_CAT or k == D_FILL:
       let cnt = d.n[x].b
       var i = cnt - 1
@@ -505,11 +510,11 @@ fn fits(d: Docs, p: Pr, next: Cmd, rest: [Cmd], width0: Int, has_ls0: Bool, must
       if contents > 0: cmds.push(Cmd(c.ind, c.mode, contents, 0))
     elif k == D_LINE:
       if c.mode == MODE_BREAK or d.n[x].f >= 2: return true
-      if d.n[x].f == 0: width -= 1
+      if d.n[x].f == 0: pending = true
     elif k == D_LSUFFIX:
       has_ls = true
     elif k == D_LSBOUND:
-      if has_ls: return true
+      if has_ls: return false
   return false
 
 fn print_doc(var d: Docs, root: Int, width: Int, tabw: Int, tabs: Bool) -> Str:

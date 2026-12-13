@@ -42,7 +42,18 @@ fn format(path: Str, src: Str, o: pprint.Opts) -> Res:
   let root = t.nd.len - 1
   var p = pprint.P(t, src, 0, o, [], [])
   let doc = pprint.print_program(&p, root)
-  let out = pdoc.format_doc(doc, p.nid, o.width, o.tabw, o.tabs)
+  var out = pdoc.format_doc(doc, p.nid, o.width, o.tabw, o.tabs)
+  # a #! line is kept as it is (the scanner skips it), with a blank line after it if the source had one
+  if src.startswith("#!"):
+    var e = src.find("\n")
+    if e < 0: e = src.len
+    var blank = false
+    var j = e + 1
+    while j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\r'): j += 1
+    if j < src.len and src[j] == '\n': blank = true
+    let line = src[0..e].rstrip()
+    if out.len == 0: out = line + "\n"
+    else: out = line + ("\n\n" if blank else "\n") + out
   return Res(out, "")
 
 fn walk(fs: Fs, dir: Str, var out: [Str]):

@@ -706,7 +706,15 @@ fn pr_block(var p: P, n: Int) -> Doc:
       break
   if not has:
     let dg = dangling(&p, endp)
-    if not some(dg): return tx("{{}}")
+    if not some(dg):
+      # an empty block stays {} only as a function's, a loop's or a catch clause without finally
+      let par = parent(p)
+      let kp = k(p, par)
+      var short = kp == ast.N_FOR or kp == ast.N_WHILE or kp == ast.N_DO or kp == ast.N_FUNC or kp == ast.N_FUNCEXPR or kp == ast.N_ARROW or kp == ast.N_METHOD or kp == ast.N_CTOR or kp == ast.N_GET or kp == ast.N_SET or kp == ast.N_STATICBLOCK or kp == ast.N_MODULE
+      if kp == ast.N_TRY and p.t.nd[par].c == n and p.t.nd[par].d <= 0: short = true
+      if par < 0 and false: short = true
+      if short: return tx("{{}}")
+      return cat([tx("{{"), hl(), tx("}}")])
     return cat([tx("{{"), ind(cat([hl(), dg])), hl(), tx("}}")])
   let body = stmt_list(&p, l, endp)
   return cat([tx("{{"), ind(cat([hl(), body])), hl(), tx("}}")])
@@ -988,9 +996,108 @@ fn break_after_op(p: P, r0: Int, short_key: Bool) -> Bool:
   if kr == ast.N_TCOND: return false
   if short_key: return false
   var x = r
-  while k(p, x) == ast.N_PREFIX or k(p, x) == ast.N_NONNULL or k(p, x) == ast.N_TYPEOF: x = un(p, p.t.nd[x].a)
-  if k(p, x) == ast.N_STR or is_member_chain(p, x): return true
+  while k(p, x) == ast.N_PREFIX or k(p, x) == ast.N_NONNULL or k(p, x) == ast.N_TYPEOF or k(p, x) == ast.N_VOIDEXPR or k(p, x) == ast.N_DELETE or k(p, x) == ast.N_AWAIT or (k(p, x) == ast.N_YIELD and p.t.nd[x].a > 0): x = un(p, p.t.nd[x].a)
+  if k(p, x) == ast.N_STR or poorly_breakable(p, x, false): return true
   return false
+
+# isPoorlyBreakableMemberOrCallChain: a short chain of members and calls with no or one short argument
+fn poorly_breakable(p: P, n: Int, deep: Bool) -> Bool:
+  let kn = k(p, n)
+  if kn == ast.N_NONNULL: return poorly_breakable(p, un(p, p.t.nd[n].a), true)
+  if kn == ast.N_CALL:
+    if chain_is_labeled(p, n): return false
+    let args = items(p, p.t.nd[n].c)
+    if not (args.len == 0 or (args.len == 1 and is_short_call_arg(p, args[0]))): return false
+    if p.t.nd[n].b > 0:
+      let ta = items(p, p.t.nd[n].b)
+      if ta.len > 1: return false
+      if ta.len == 1:
+        let kt = k(p, ta[0])
+        if kt == ast.N_TOBJ or kt == ast.N_TUNION or kt == ast.N_TINTER: return false
+    return poorly_breakable(p, un(p, p.t.nd[n].a), true)
+  if kn == ast.N_PROPACCESS or kn == ast.N_ELEMACCESS: return poorly_breakable(p, un(p, p.t.nd[n].a), true)
+  return deep and (kn == ast.N_ID or kn == ast.N_THIS)
+
+# isShortCallArgument (with printWidth/4 as the limit)
+fn is_short_call_arg(p: P, a0: Int) -> Bool:
+  let a = un(p, a0)
+  if has_comment_in(p, p.t.nd[a0].pos - 1, p.t.nd[a0].end + 1): return false
+  let lim = p.o.width / 4
+  let ka = k(p, a)
+  if ka == ast.N_THIS: return true
+  if ka == ast.N_ID: return raw(p, a).len <= lim
+  if ka == ast.N_PREFIX and (p.t.nd[a].f == scan.T_PLUS or p.t.nd[a].f == scan.T_MINUS) and k(p, un(p, p.t.nd[a].a)) == ast.N_NUM: return true
+  if ka == ast.N_REGEX: return raw(p, a).len - 2 <= lim + 10 and regex_pattern_len(raw(p, a)) <= lim
+  if ka == ast.N_STR: return raw(p, a).len <= lim
+  if ka == ast.N_NOSUBTEMPL: return raw(p, a).len - 2 <= lim and raw(p, a).find("\n") < 0
+  if ka == ast.N_PREFIX or ka == ast.N_TYPEOF or ka == ast.N_VOIDEXPR or ka == ast.N_DELETE: return is_short_call_arg(p, p.t.nd[a].a)
+  if ka == ast.N_CALL and cnt(p, p.t.nd[a].c) == 0 and k(p, un(p, p.t.nd[a].a)) == ast.N_ID: return raw(p, un(p, p.t.nd[a].a)).len <= lim - 2
+  return ka == ast.N_NUM or ka == ast.N_BIGINT or ka == ast.N_TRUE or ka == ast.N_FALSE or ka == ast.N_NULL
+
+fn regex_pattern_len(r: Str) -> Int:
+  var i = r.len - 1
+  while i > 0 and r[i] != '/': i -= 1
+  return i - 1
+
+# Whether printing call n goes through the member chain's full layout (more groups than the cutoff).
+fn chain_is_labeled(p: P, n: Int) -> Bool:
+  if not (k(p, un(p, p.t.nd[n].a)) == ast.N_PROPACCESS or k(p, un(p, p.t.nd[n].a)) == ast.N_ELEMACCESS): return false
+  var nodes: [Int] = []
+  var x = n
+  while true:
+    let kx = k(p, x)
+    if kx == ast.N_CALL or kx == ast.N_PROPACCESS or kx == ast.N_ELEMACCESS or kx == ast.N_NONNULL:
+      nodes.push(x)
+      x = un(p, p.t.nd[x].a)
+    else:
+      break
+  var kinds: [Int] = [0]
+  var ids: [Int] = [x]
+  var j = nodes.len - 1
+  while j >= 0:
+    let y = nodes[j]
+    let ky = k(p, y)
+    if ky == ast.N_CALL: kinds.push(1)
+    elif ky == ast.N_PROPACCESS: kinds.push(2)
+    elif ky == ast.N_ELEMACCESS: kinds.push(3)
+    else: kinds.push(4)
+    ids.push(y)
+    j -= 1
+  var i = 1
+  var g0 = 1
+  while i < kinds.len and (kinds[i] == 4 or kinds[i] == 1 or (kinds[i] == 3 and is_literal_index(p, ids[i]))):
+    i += 1
+    g0 += 1
+  if k(p, x) != ast.N_CALL:
+    while i + 1 < kinds.len and is_memberish(kinds[i]) and is_memberish(kinds[i + 1]):
+      i += 1
+      g0 += 1
+  var ngroups = 1
+  var first_of_g1 = i
+  var cur = 0
+  var seen_call = false
+  while i < kinds.len:
+    if seen_call and is_memberish(kinds[i]):
+      if not (kinds[i] == 3 and not is_literal_index(p, ids[i])):
+        ngroups += 1
+        cur = 0
+        seen_call = false
+    if kinds[i] == 1: seen_call = true
+    cur += 1
+    i += 1
+  if cur > 0: ngroups += 1
+  var merge = false
+  if ngroups >= 2 and first_of_g1 < kinds.len:
+    let has_computed = kinds[first_of_g1] == 3 and is_literal_index(p, ids[first_of_g1])
+    if g0 == 1:
+      let kh = k(p, x)
+      if kh == ast.N_THIS: merge = true
+      elif kh == ast.N_ID: merge = is_factory(nm(p, x)) or has_computed
+    else:
+      let last = ids[g0 - 1]
+      if kinds[g0 - 1] == 2: merge = is_factory(nm(p, last)) or has_computed
+  let cutoff = 3 if merge else 2
+  return ngroups > cutoff
 
 fn never_break_after_op(p: P, r0: Int, short_key: Bool) -> Bool:
   let r = un(p, r0)
@@ -1012,7 +1119,7 @@ fn is_complex_destructuring(p: P, n: Int) -> Bool:
   let ps = items(p, p.t.nd[left].a)
   if ps.len <= 2: return false
   for x in ps:
-    if k(p, x) == ast.N_BINDEL and p.t.nd[x].a > 0 and p.t.nd[x].c > 0: return true
+    if k(p, x) == ast.N_BINDEL and (p.t.nd[x].f & ast.M_REST) == 0 and (p.t.nd[x].a > 0 or p.t.nd[x].c > 0): return true
     if k(p, x) == ast.N_PROPASSIGN and k(p, un(p, p.t.nd[x].b)) == ast.N_BINARY and p.t.nd[un(p, p.t.nd[x].b)].f == scan.T_ASSIGN: return true
   return false
 
@@ -1166,20 +1273,38 @@ fn pr_arrow(var p: P, n: Int) -> Doc:
     return pr_arrow_chain(&p, n)
   let head = arrow_head(&p, n)
   let bd = pr(&p, p.t.nd[n].d)
-  if body_same_line(p, body):
+  let kb = k(p, body)
+  let is_seq = kb == ast.N_BINARY and p.t.nd[body].f == scan.T_COMMA
+  let cond_body = kb == ast.N_COND and not has_object_inside(p, body)
+  let same = not has_comment_in(p, p.t.nd[n].pos, start_of(p, body)) and (body_same_line(p, body) or is_seq or cond_body)
+  let el = p.expand_last == n
+  var tc = none()
+  if el and p.o.trailing == 2: tc = ifb(tx(","), none())
+  var tsl = none()
+  if el: tsl = sl()
+  if same and cond_body:
+    return grp(cat([head, tx(" "), grp(cat([ifb(none(), tx("(")), ind(cat([sl(), bd])), ifb(none(), tx(")")), tc, tsl]))]))
+  if same:
     return grp(cat([head, tx(" "), bd]))
-  if k(p, body) == ast.N_BINARY and p.t.nd[body].f == scan.T_COMMA:
-    return grp(cat([head, grp(cat([ind(cat([ln(), tx("("), bd, tx(")")])), sl()]))]))
-  let add_parens = k(p, body) == ast.N_COND
-  var inner: [Doc] = [ln()]
-  if add_parens: inner.push(ifb(none(), tx("(")))
-  inner.push(bd)
-  if add_parens: inner.push(ifb(none(), tx(")")))
-  var tail: [Doc] = [ind(cat(inner))]
-  if p.expand_last == n:
-    tail.push(ifb(tx("," if p.o.trailing == 2 else ""), none()))
-    tail.push(sl())
-  return grp(cat([head, grp(cat(tail))]))
+  return grp(cat([head, grp(cat([ind(cat([ln(), bd])), tc, tsl]))]))
+
+# a conditional arrow body with an object literal inside breaks onto its own line
+# the expressions of a sequence (a, b, c) parsed as nested commas
+fn seq_items(p: P, n: Int, var out: [Int]):
+  let a = p.t.nd[n].a
+  let ua = un(p, a)
+  if k(p, ua) == ast.N_BINARY and p.t.nd[ua].f == scan.T_COMMA and ua == a: seq_items(p, ua, &out)
+  else: out.push(a)
+  out.push(p.t.nd[n].b)
+
+fn has_object_inside(p: P, n: Int) -> Bool:
+  let a = p.t.nd[n].pos
+  let e = p.t.nd[n].end
+  var i = n - 1
+  while i >= 0 and p.t.nd[i].pos >= a:
+    if p.t.nd[i].k == ast.N_OBJECT and p.t.nd[i].end <= e: return true
+    i -= 1
+  return false
 
 fn pr_arrow_chain(var p: P, n: Int) -> Doc:
   var heads: [Doc] = []
@@ -1633,8 +1758,26 @@ fn member_suffix(var p: P, n: Int) -> Doc:
 fn pr_member(var p: P, n: Int) -> Doc:
   let obj = pr(&p, p.t.nd[n].a)
   let suf = member_suffix(&p, n)
-  # (a computed access to a non-literal is wrapped in a group with the object)
-  return cat([obj, suf])
+  # printMemberExpression: a property lookup may move to the next line unless inlined
+  if k(p, n) != ast.N_PROPACCESS: return cat([obj, suf])
+  var si = p.stack.len - 2
+  while si >= 0 and (k(p, p.stack[si]) == ast.N_PROPACCESS or k(p, p.stack[si]) == ast.N_ELEMACCESS or k(p, p.stack[si]) == ast.N_NONNULL): si -= 1
+  let fnm = p.stack[si] if si >= 0 else -1
+  let kf = k(p, fnm)
+  var inline = (kf == ast.N_NEW and un(p, p.t.nd[fnm].a) == p.stack[si + 1]) or (kf == ast.N_BINARY and is_assign_op(p.t.nd[fnm].f) and k(p, un(p, p.t.nd[fnm].a)) != ast.N_ID)
+  var ob = un(p, p.t.nd[n].a)
+  let ko = k(p, ob)
+  var pi = p.stack.len - 2
+  while pi >= 0 and k(p, p.stack[pi]) == ast.N_NONNULL: pi -= 1
+  let par = p.stack[pi] if pi >= 0 else -1
+  let kp = k(p, par)
+  if ko == ast.N_ID:
+    if not (kp == ast.N_PROPACCESS or kp == ast.N_ELEMACCESS): inline = true
+  if kp == ast.N_DECL or (kp == ast.N_BINARY and is_assign_op(p.t.nd[par].f)):
+    if k(p, ob) == ast.N_NONNULL: ob = un(p, p.t.nd[ob].a)
+    if k(p, ob) == ast.N_CALL and (cnt(p, p.t.nd[ob].c) > 0 or chain_is_labeled(p, ob)): inline = true
+  if inline: return cat([obj, suf])
+  return cat([obj, grp(ind(cat([sl(), suf])))])
 
 # printMemberChain: flatten callee links into printed nodes, group them, choose one line or expanded.
 type Link:
@@ -1955,36 +2098,58 @@ fn is_bitwise(op: Int) -> Bool:
 fn pr_binary(var p: P, n: Int) -> Doc:
   let op = p.t.nd[n].f
   if op == scan.T_COMMA:
-    return grp(cat([pr(&p, p.t.nd[n].a), tx(","), ln(), pr(&p, p.t.nd[n].b)]))
+    # printSequenceExpression
+    var xs: [Int] = []
+    seq_items(p, n, &xs)
+    let par0 = parent(p)
+    let kp0 = k(p, par0)
+    if kp0 == ast.N_EXPRSTMT or kp0 == ast.N_FOR:
+      var u: [Doc] = []
+      for i in 0..xs.len:
+        if i == 0: u.push(pr(&p, xs[i]))
+        else:
+          u.push(tx(","))
+          u.push(ind(cat([ln(), pr(&p, xs[i])])))
+      return grp(cat(u))
+    var ps: [Doc] = []
+    for x in xs: ps.push(pr(&p, x))
+    let o = pdoc.djoin(cat([tx(","), ln()]), ps)
+    if kp0 == ast.N_RETURN or kp0 == ast.N_THROW or (kp0 == ast.N_ARROW and un(p, p.t.nd[par0].d) == n):
+      return grp(ifb(cat([ind(cat([sl(), copy(o)])), sl()]), o))
+    return grp(o)
   if is_assign_op(op):
     let left = pr(&p, p.t.nd[n].a)
     return pr_assignment(&p, n, left, " " + bin_text(op), p.t.nd[n].b)
   let par = parent(p)
   let kp = k(p, par)
-  # inside if (...), while (...), switch (...), do-while: no indent
+  let gp = gparent(p)
+  let kg = k(p, gp)
+  # printBinaryish (binaryish.js)
   var in_parens = false
-  if kp == ast.N_IF or kp == ast.N_WHILE or kp == ast.N_SWITCH or kp == ast.N_DO:
-    in_parens = true
+  if kp == ast.N_IF or kp == ast.N_WHILE or kp == ast.N_SWITCH: in_parens = un(p, p.t.nd[par].a) == n
+  if kp == ast.N_DO: in_parens = un(p, p.t.nd[par].b) == n
   var parts: [Doc] = []
   bin_parts(&p, n, in_parens, &parts)
   if in_parens: return cat(parts)
-  # a call's argument or the body of an arrow... (shouldNotIndent: return/throw handled by the
-  # statement; JSX)
-  let should_not_indent = kp == ast.N_RETURN or kp == ast.N_THROW or (kp == ast.N_ARROW and p.t.nd[par].d > 0 and un(p, p.t.nd[par].d) == n) or kp == ast.N_FOR
+  let is_callee = (kp == ast.N_CALL or kp == ast.N_NEW) and un(p, p.t.nd[par].a) == n
+  let is_unary = kp == ast.N_PREFIX or kp == ast.N_TYPEOF or kp == ast.N_VOIDEXPR or kp == ast.N_DELETE
+  let is_member_obj = kp == ast.N_PROPACCESS and un(p, p.t.nd[par].a) == n
+  if is_callee or is_unary or is_member_obj:
+    return grp(cat([ind(cat([sl(), cat(parts)])), sl()]))
+  let is_arrow_body = kp == ast.N_ARROW and un(p, p.t.nd[par].d) == n
+  let is_for_part = kp == ast.N_FOR and un(p, p.t.nd[par].d) != n
+  let cond_ok = kp == ast.N_COND and kg != ast.N_RETURN and kg != ast.N_THROW and kg != ast.N_CALL and kg != ast.N_NEW
+  let should_not_indent = kp == ast.N_RETURN or kp == ast.N_THROW or is_arrow_body or is_for_part or cond_ok or kp == ast.N_TEMPL
+  let should_indent_if_inlining = kp == ast.N_DECL or (kp == ast.N_BINARY and is_assign_op(p.t.nd[par].f)) or kp == ast.N_PROP or kp == ast.N_PROPASSIGN
   let ln_ = un(p, p.t.nd[n].a)
   let same_prec_sub = is_binaryish(p, ln_) and should_flatten(op, p.t.nd[ln_].f)
-  let should_indent_if_inlining = kp == ast.N_DECL or (kp == ast.N_BINARY and is_assign_op(p.t.nd[par].f)) or kp == ast.N_PROP or kp == ast.N_PROPASSIGN or kp == ast.N_TYPEALIAS
   let inl = inline_logical(p, n)
   if should_not_indent or (inl and not same_prec_sub) or (not inl and should_indent_if_inlining):
     return grp(cat(parts))
   if parts.len == 0: return none()
-  # a binary in a conditional's test, or in a binary of another kind: indented rest
-  let is_inside_parens = kp == ast.N_COND and un(p, p.t.nd[par].a) == n
   var rest: [Doc] = []
   for i in 1..parts.len: rest.push(copy(parts[i]))
   let gid = new_id(&p)
-  if is_inside_parens:
-    return cat([copy(parts[0]), ind(cat(rest))])
   return pdoc.dgroup_id(cat([copy(parts[0]), ind(cat(rest))]), gid, false)
 
 fn pr_prefix(var p: P, n: Int) -> Doc:
@@ -2003,22 +2168,80 @@ fn pr_prefix(var p: P, n: Int) -> Doc:
 
 fn pr_cond(var p: P, n: Int) -> Doc:
   let par = parent(p)
+  let kp = k(p, par)
+  let is_parent_test = kp == ast.N_COND and un(p, p.t.nd[par].a) == n
+  let force_no_indent = kp == ast.N_COND and not is_parent_test
+  let is_alt_of_parent = kp == ast.N_COND and un(p, p.t.nd[par].c) == n
+  # the first parent that isn't a conditional this one is a branch of
+  var si = p.stack.len - 1
+  var bnode = n
+  while si - 1 >= 0:
+    let b = p.stack[si - 1]
+    if k(p, b) == ast.N_COND and un(p, p.t.nd[b].a) != bnode:
+      bnode = b
+      si -= 1
+    else:
+      break
+  let first_non_cond = p.stack[si - 1] if si - 1 >= 0 else -1
   let test = p.t.nd[n].a
   let cons = p.t.nd[n].b
   let alt = p.t.nd[n].c
-  let is_nested_alt = k(p, par) == ast.N_COND and un(p, p.t.nd[par].c) == n
-  let is_nested_cons = k(p, par) == ast.N_COND and un(p, p.t.nd[par].b) == n
+  var testd = pr(&p, test)
+  if is_alt_of_parent: testd = pdoc.dalign(2, testd)
+  let cons_cond = k(p, un(p, cons)) == ast.N_COND
   var consd = pr(&p, cons)
-  let altd = pr(&p, alt)
-  let testd = pr(&p, test)
-  let body = cat([ln(), tx("? "), (pdoc.dalign(2, consd) if k(p, un(p, cons)) == ast.N_COND else consd), ln(), tx(": "), altd])
-  # a chain is one group: the nested ones aren't grouped by themselves
-  let parts = cat([testd, ind(body)])
-  let is_member_obj = (k(p, par) == ast.N_PROPACCESS or k(p, par) == ast.N_ELEMACCESS) and un(p, p.t.nd[par].a) == n
-  if is_nested_alt or is_nested_cons: return parts
-  if is_member_obj:
-    return grp(cat([ind(cat([sl(), parts])), sl()]))
-  return grp(parts)
+  var altd = pr(&p, alt)
+  if p.o.tabs:
+    consd = ind(consd)
+    altd = ind(altd)
+  else:
+    consd = pdoc.dalign(2, consd)
+    altd = pdoc.dalign(2, altd)
+  var z: [Doc] = [ln(), tx("? ")]
+  if cons_cond: z.push(ifb(none(), tx("(")))
+  z.push(consd)
+  if cons_cond: z.push(ifb(none(), tx(")")))
+  z.push(ln())
+  z.push(tx(": "))
+  z.push(altd)
+  var y = cat(z)
+  if not (kp != ast.N_COND or is_alt_of_parent or is_parent_test):
+    y = ind(y) if p.o.tabs else pdoc.dalign(max(0, p.o.tabw - 2), y)
+  let brk_paren = kp == ast.N_PROPACCESS and un(p, p.t.nd[par].a) == n
+  let extra = extra_indent_cond(p, n)
+  var parts: [Doc] = [testd]
+  parts.push(y if force_no_indent else ind(y))
+  if brk_paren and not extra: parts.push(sl())
+  var fe = cat(parts)
+  if par == first_non_cond: fe = grp(fe)
+  if is_parent_test or extra: return grp(cat([ind(cat([sl(), fe])), sl()]))
+  return fe
+
+# shouldExtraIndentForConditionalExpression: a conditional heading a member chain that is an
+# assignment's, return's or await's value
+fn extra_indent_cond(p: P, n: Int) -> Bool:
+  var cur = n
+  var si = p.stack.len - 2
+  var r = -1
+  while r < 0:
+    if si < 0: return false
+    let x = p.stack[si]
+    let kx = k(p, x)
+    if (kx == ast.N_CALL and un(p, p.t.nd[x].a) == cur) or ((kx == ast.N_PROPACCESS or kx == ast.N_ELEMACCESS or kx == ast.N_NONNULL) and un(p, p.t.nd[x].a) == cur):
+      cur = x
+      si -= 1
+      continue
+    if (kx == ast.N_NEW and un(p, p.t.nd[x].a) == cur) or ((kx == ast.N_AS or kx == ast.N_SATISFIES) and un(p, p.t.nd[x].a) == cur):
+      r = p.stack[si - 1] if si - 1 >= 0 else -2
+      cur = x
+    else:
+      r = x
+  if cur == n or r < 0: return false
+  let kr = k(p, r)
+  if kr == ast.N_BINARY and is_assign_op(p.t.nd[r].f): return un(p, p.t.nd[r].b) == cur
+  if kr == ast.N_DECL: return un(p, p.t.nd[r].c) == cur
+  if kr == ast.N_RETURN or kr == ast.N_THROW or kr == ast.N_PREFIX or kr == ast.N_YIELD or kr == ast.N_AWAIT or kr == ast.N_TYPEOF or kr == ast.N_VOIDEXPR or kr == ast.N_DELETE: return un(p, p.t.nd[r].a) == cur
+  return false
 
 # ---- templates
 
@@ -2672,14 +2895,38 @@ fn needs_parens(p: P, n: Int) -> Bool:
   # arrow body that is an object literal / sequence
   if kp == ast.N_ARROW and un(p, p.t.nd[par].d) == n:
     if kn == ast.N_OBJECT: return true
-    if kn == ast.N_BINARY and p.t.nd[n].f == scan.T_COMMA: return false   # (printed by pr_arrow)
-    return false
   # types
   if kn == ast.N_TUNION or kn == ast.N_TINTER or kn == ast.N_TFUNC or kn == ast.N_TCOND or kn == ast.N_TINFER or kn == ast.N_TOP:
     return type_needs_parens(p, n, par)
   if kn == ast.N_TQUERY and (kp == ast.N_TARRAY or (kp == ast.N_TINDEXED and un(p, p.t.nd[par].a) == n)): return true
   if not is_expr_kind(kn): return false
   let pp = expr_prec(p, n)
+  # needs-parens.js: assignments and sequences
+  if kn == ast.N_BINARY and p.t.nd[n].f == scan.T_COMMA:
+    if kp == ast.N_FOR: return false
+    if kp == ast.N_EXPRSTMT: return true
+    return true
+  if kn == ast.N_BINARY and is_assign_op(p.t.nd[n].f):
+    if kp == ast.N_FOR and un(p, p.t.nd[par].d) != n: return false
+    if kp == ast.N_EXPRSTMT: return k(p, un(p, p.t.nd[n].a)) == ast.N_OBJECT
+    if kp == ast.N_BINARY and is_assign_op(p.t.nd[par].f): return false
+    if kp == ast.N_BINARY and p.t.nd[par].f == scan.T_COMMA:
+      # a sequence in a for header
+      var si = p.stack.len - 2
+      while si >= 0 and k(p, p.stack[si]) == ast.N_BINARY and p.t.nd[p.stack[si]].f == scan.T_COMMA: si -= 1
+      if si >= 0 and k(p, p.stack[si]) == ast.N_FOR: return false
+    return true
+  if kn == ast.N_COND:
+    if kp == ast.N_TAGGED or kp == ast.N_PREFIX or kp == ast.N_TYPEOF or kp == ast.N_VOIDEXPR or kp == ast.N_DELETE or kp == ast.N_SPREAD or kp == ast.N_AWAIT or kp == ast.N_AS or kp == ast.N_SATISFIES or kp == ast.N_NONNULL or kp == ast.N_TYPEASSERT or kp == ast.N_EXPORTDEFAULT: return true
+    if kp == ast.N_BINARY and not is_assign_op(p.t.nd[par].f) and p.t.nd[par].f != scan.T_COMMA: return true
+    if (kp == ast.N_CALL or kp == ast.N_NEW or kp == ast.N_PROPACCESS or kp == ast.N_ELEMACCESS or kp == ast.N_COND or kp == ast.N_TAGGED) and un(p, p.t.nd[par].a) == n: return true
+    return false
+  if kn == ast.N_AWAIT or kn == ast.N_YIELD:
+    if kn == ast.N_YIELD and (kp == ast.N_AWAIT or kp == ast.N_TYPEASSERT): return true
+    if kp == ast.N_TAGGED or kp == ast.N_PREFIX or kp == ast.N_TYPEOF or kp == ast.N_VOIDEXPR or kp == ast.N_DELETE or kp == ast.N_SPREAD or kp == ast.N_AS or kp == ast.N_SATISFIES or kp == ast.N_NONNULL: return true
+    if kp == ast.N_BINARY and not is_assign_op(p.t.nd[par].f) and p.t.nd[par].f != scan.T_COMMA: return true
+    if (kp == ast.N_PROPACCESS or kp == ast.N_ELEMACCESS or kp == ast.N_CALL or kp == ast.N_NEW or kp == ast.N_COND) and un(p, p.t.nd[par].a) == n: return true
+    return false
   # member objects and callees
   if (kp == ast.N_PROPACCESS or kp == ast.N_ELEMACCESS or kp == ast.N_NONNULL) and un(p, p.t.nd[par].a) == n:
     if kn == ast.N_NEW and p.t.nd[n].c <= 0: return true
@@ -2763,6 +3010,8 @@ fn starts_stmt(p: P, n: Int) -> Bool:
     if kx == ast.N_CALL or kx == ast.N_PROPACCESS or kx == ast.N_ELEMACCESS or kx == ast.N_NONNULL or kx == ast.N_TAGGED or kx == ast.N_POSTFIX or kx == ast.N_AS or kx == ast.N_SATISFIES:
       x = un(p, p.t.nd[x].a)
     elif kx == ast.N_BINARY or kx == ast.N_COND:
+      if kx == ast.N_BINARY and is_assign_op(p.t.nd[x].f) and k(p, un(p, p.t.nd[x].a)) == ast.N_OBJECT: return false
+      if kx == ast.N_BINARY and p.t.nd[x].f == scan.T_COMMA: return false
       x = un(p, p.t.nd[x].a)
     else:
       return false
