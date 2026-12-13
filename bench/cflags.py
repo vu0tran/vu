@@ -65,12 +65,10 @@ def uses_pool(p):
 ctime = {}
 for name, cc, fl in variants:
     for p in progs:
-        omp = " -fopenmp -DVU_PAR" if p in ("spectralnorm", "mandelbrot") else ""
-        # (a program whose own C runs loops on Vu's thread pool, as binarytrees does since its sum became
-        # a parallel loop, needs the pool, as vu build gives it: -pthread -DVU_PAR)
-        if not omp and uses_pool(p): omp = " -pthread -DVU_PAR"
-        if cc == "clang" and omp and not os.path.exists("/usr/lib/llvm-18/lib/libomp.so") and subprocess.run("echo 'int main(){}' | clang -fopenmp -x c - -o /dev/null", shell=True).returncode != 0:
-            omp = ""
+        # (a program whose C runs loops on Vu's thread pool (spectralnorm, mandelbrot, and binarytrees since
+        # its sum became a parallel loop) is built as vu build builds it: -pthread -DVU_PAR. Vu's par loops
+        # are OpenMP regions only with VU_PAR_OMP=1, and the C calls the pool otherwise)
+        omp = " -pthread -DVU_PAR" if uses_pool(p) else ""
         t = time.time()
         sh(f"{cc} {fl}{omp} {work}/{p}.c -o {work}/{p}.{name} -lm")
         ctime[(name, p)] = time.time() - t
