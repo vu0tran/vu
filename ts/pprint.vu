@@ -1025,7 +1025,7 @@ fn break_after_op(p: P, r0: Int, short_key: Bool) -> Bool:
   if kr == ast.N_COND:
     let test = un(p, p.t.nd[r].a)
     if is_binaryish(p, test) and not inline_logical(p, test): return true
-  if kr == ast.N_TCOND: return false
+  if kr == ast.N_TCOND: return has_type_args(p, p.t.nd[r].a) or has_type_args(p, p.t.nd[r].b)
   if short_key: return false
   var x = r
   while k(p, x) == ast.N_PREFIX or k(p, x) == ast.N_NONNULL or k(p, x) == ast.N_TYPEOF or k(p, x) == ast.N_VOIDEXPR or k(p, x) == ast.N_DELETE or k(p, x) == ast.N_AWAIT or (k(p, x) == ast.N_YIELD and p.t.nd[x].a > 0): x = un(p, p.t.nd[x].a)
@@ -1534,11 +1534,21 @@ fn group_last_arg(p: P, xs: [Int]) -> Bool:
     if is_concise_array(p, last): return false
   return true
 
+# isHopefullyShortCallArgument
 fn is_hopefully_short(p: P, x0: Int) -> Bool:
   let x = un(p, x0)
-  let w = p.t.nd[x].end - p.t.nd[x].pos
-  if has_newline_in(p, p.t.nd[x].pos, p.t.nd[x].end): return false
-  return w <= p.o.width / 4 or is_simple_arg(p, x, 0)
+  let kx = k(p, x)
+  if kx == ast.N_AS or kx == ast.N_SATISFIES:
+    var t = un(p, p.t.nd[x].b)
+    if k(p, t) == ast.N_TARRAY:
+      t = un(p, p.t.nd[t].a)
+      if k(p, t) == ast.N_TARRAY: t = un(p, p.t.nd[t].a)
+    if k(p, t) == ast.N_TREF and cnt(p, p.t.nd[t].b) == 1: t = un(p, items(p, p.t.nd[t].b)[0])
+    let simple_t = k(p, t) == ast.N_TKW or (k(p, t) == ast.N_TREF and cnt(p, p.t.nd[t].b) == 0)
+    return simple_t and is_simple_arg(p, p.t.nd[x].a, 1)
+  if (kx == ast.N_CALL or kx == ast.N_NEW or kx == ast.N_IMPORTCALL) and cnt(p, p.t.nd[x].c) > 1: return false
+  if is_binaryish(p, x): return is_simple_arg(p, p.t.nd[x].a, 1) and is_simple_arg(p, p.t.nd[x].b, 1)
+  return is_simple_arg(p, x, 2)
 
 fn group_first_arg(p: P, xs: [Int]) -> Bool:
   if xs.len != 2: return false
@@ -1551,65 +1561,60 @@ fn group_first_arg(p: P, xs: [Int]) -> Bool:
   if kb == ast.N_FUNCEXPR or kb == ast.N_ARROW or kb == ast.N_COND: return false
   return is_hopefully_short(p, b) and not could_expand(p, b, false)
 
-# isSimpleCallArgument
-fn is_simple_arg(p: P, x0: Int, depth: Int) -> Bool:
+# isSimpleCallArgument (3.8): t is the depth left (2 at the top)
+fn is_simple_arg(p: P, x0: Int, t: Int) -> Bool:
+  if t <= 0: return false
   let x = un(p, x0)
   let kx = k(p, x)
-  if kx == ast.N_REGEX:
-    let r = raw(p, x)
-    let e = r.rfind("/")
-    return e - 1 <= 5
-  if kx == ast.N_ID or kx == ast.N_THIS or kx == ast.N_NULL or kx == ast.N_TRUE or kx == ast.N_FALSE or kx == ast.N_NUM or kx == ast.N_BIGINT or kx == ast.N_STR or kx == ast.N_NOSUBTEMPL or kx == ast.N_SUPER or kx == ast.N_PRIVNAME or kx == ast.N_METAPROP: return true
+  if kx == ast.N_NONNULL: return is_simple_arg(p, p.t.nd[x].a, t)
+  if kx == ast.N_REGEX: return regex_pattern_len(raw(p, x)) <= 5
+  if kx == ast.N_ID or kx == ast.N_THIS or kx == ast.N_NULL or kx == ast.N_TRUE or kx == ast.N_FALSE or kx == ast.N_NUM or kx == ast.N_BIGINT or kx == ast.N_STR or kx == ast.N_SUPER or kx == ast.N_PRIVNAME: return true
+  if kx == ast.N_NOSUBTEMPL: return raw(p, x).find("\n") < 0
   if kx == ast.N_TEMPL:
+    if raw(p, x).find("\n") >= 0:
+      # (only the text parts count)
+      if template_text_has_newline(p, x): return false
     for sp in items(p, p.t.nd[x].a):
-      if not is_simple_arg(p, p.t.nd[sp].a, depth): return false
+      if not is_simple_arg(p, p.t.nd[sp].a, t - 1): return false
     return true
   if kx == ast.N_OBJECT:
     for pp in items(p, p.t.nd[x].a):
       let kp = k(p, pp)
       if kp == ast.N_SHORTHAND: continue
-      if kp == ast.N_PROPASSIGN and k(p, p.t.nd[pp].a) != ast.N_COMPUTED and is_simple_arg(p, p.t.nd[pp].b, depth): continue
-      if kp == ast.N_SPREAD and is_simple_arg(p, p.t.nd[pp].a, depth): continue
+      if kp == ast.N_PROPASSIGN and k(p, p.t.nd[pp].a) != ast.N_COMPUTED and is_simple_arg(p, p.t.nd[pp].b, t - 1): continue
       return false
     return true
   if kx == ast.N_ARRAY:
     for e in items(p, p.t.nd[x].a):
       if k(p, e) == ast.N_OMIT: continue
-      if not is_simple_arg(p, e, depth): return false
+      if not is_simple_arg(p, e, t - 1): return false
     return true
-  if kx == ast.N_IMPORTCALL:
-    if depth > 1: return false
-    for a in items(p, p.t.nd[x].c):
-      if not is_simple_arg(p, a, depth + 1): return false
-    return true
-  if kx == ast.N_CALL or kx == ast.N_NEW:
-    if depth > 1: return false
-    if not is_simple_callee(p, p.t.nd[x].a, depth): return false
-    for a in items(p, p.t.nd[x].c):
-      if not is_simple_arg(p, a, depth + 1): return false
-    return true
-  if kx == ast.N_PROPACCESS or kx == ast.N_ELEMACCESS or kx == ast.N_NONNULL:
-    var y = x
-    while k(p, y) == ast.N_PROPACCESS or k(p, y) == ast.N_ELEMACCESS or k(p, y) == ast.N_NONNULL:
-      if k(p, y) == ast.N_ELEMACCESS:
-        let pr_ = un(p, p.t.nd[y].b)
-        let kp = k(p, pr_)
-        if not (kp == ast.N_STR or kp == ast.N_NUM or kp == ast.N_ID): return false
-      y = un(p, p.t.nd[y].a)
-    return is_simple_arg(p, y, depth)
+  if kx == ast.N_CALL or kx == ast.N_NEW or kx == ast.N_IMPORTCALL:
+    if kx == ast.N_IMPORTCALL or is_simple_arg(p, p.t.nd[x].a, t):
+      let args = items(p, p.t.nd[x].c)
+      if args.len > t: return false
+      for a in args:
+        if not is_simple_arg(p, a, t - 1): return false
+      return true
+    return false
+  if kx == ast.N_PROPACCESS: return is_simple_arg(p, p.t.nd[x].a, t)
+  if kx == ast.N_ELEMACCESS: return is_simple_arg(p, p.t.nd[x].a, t) and is_simple_arg(p, p.t.nd[x].b, t)
   if kx == ast.N_PREFIX:
     let op = p.t.nd[x].f
-    if op == scan.T_BANG or op == scan.T_MINUS or op == scan.T_PLUS or op == scan.T_TILDE: return is_simple_arg(p, p.t.nd[x].a, depth)
+    if op == scan.T_BANG or op == scan.T_MINUS or op == scan.T_PLUS or op == scan.T_TILDE or op == scan.T_INC or op == scan.T_DEC: return is_simple_arg(p, p.t.nd[x].a, t)
     return false
-  if kx == ast.N_TYPEOF: return is_simple_arg(p, p.t.nd[x].a, depth)
-  if kx == ast.N_POSTFIX: return is_simple_arg(p, p.t.nd[x].a, depth)
-  if kx == ast.N_ARROW:
-    let b = un(p, p.t.nd[x].d)
-    if p.t.nd[x].c > 0: return false
-    if k(p, b) == ast.N_BLOCK: return true
-    if k(p, b) == ast.N_CALL or k(p, b) == ast.N_NEW or k(p, b) == ast.N_COND: return false
-    return is_simple_arg(p, b, depth)
+  if kx == ast.N_POSTFIX: return is_simple_arg(p, p.t.nd[x].a, t)
   return false
+
+fn template_text_has_newline(p: P, x: Int) -> Bool:
+  # the text between the interpolations
+  var i = p.t.nd[x].pos
+  var depth = 0
+  for sp in items(p, p.t.nd[x].a):
+    let e = p.t.nd[sp].a
+    if has_newline_in(p, i, p.t.nd[e].pos): return true
+    i = p.t.nd[e].end
+  return has_newline_in(p, i, p.t.nd[x].end)
 
 fn is_simple_callee(p: P, c0: Int, depth: Int) -> Bool:
   let c = un(p, c0)
@@ -1971,7 +1976,7 @@ fn chain_layout(var p: P, n: Int, links: [Link]) -> Doc:
     for l in links:
       if l.kind == 1:
         for a in items(p, p.t.nd[l.node].c):
-          if not is_simple_arg(p, a, 0): complex_args = true
+          if not is_simple_arg(p, a, 2): complex_args = true
   var head_breaks = false
   for gi in 0..gdocs.len - 1:
     if pdoc.will_break(gdocs[gi]): head_breaks = true
@@ -2941,14 +2946,43 @@ fn pr_union(var p: P, n: Int) -> Doc:
   if should_indent: return grp(ind(c))
   return grp(c)
 
+# printTernary for conditional types: nested conditionals in the branches break with the outer one
 fn pr_tcond(var p: P, n: Int) -> Doc:
   let par = parent(p)
-  let nested = k(p, par) == ast.N_TCOND and un(p, p.t.nd[par].d) == n
-  let head = cat([pr(&p, p.t.nd[n].a), tx(" extends "), pr(&p, p.t.nd[n].b)])
-  let body = cat([ln(), tx("? "), pr(&p, p.t.nd[n].c), ln(), tx(": "), pr(&p, p.t.nd[n].d)])
-  let parts = cat([head, ind(body)])
-  if nested: return parts
-  return grp(parts)
+  let kp = k(p, par)
+  let is_check = kp == ast.N_TCOND and (un(p, p.t.nd[par].a) == n or un(p, p.t.nd[par].b) == n)
+  let in_branch = kp == ast.N_TCOND and not is_check
+  let is_alt = kp == ast.N_TCOND and un(p, p.t.nd[par].d) == n
+  # the first ancestor that isn't a conditional this one is a branch of
+  var si = p.stack.len - 1
+  var bnode = n
+  while si - 1 >= 0:
+    let b = p.stack[si - 1]
+    if k(p, b) == ast.N_TCOND and un(p, p.t.nd[b].a) != bnode and un(p, p.t.nd[b].b) != bnode:
+      bnode = b
+      si -= 1
+    else:
+      break
+  let h = p.stack[si - 1] if si - 1 >= 0 else -1
+  var head = cat([pr(&p, p.t.nd[n].a), tx(" extends "), pr(&p, p.t.nd[n].b)])
+  if is_alt: head = pdoc.dalign(2, head)
+  let cons_cond = k(p, un(p, p.t.nd[n].c)) == ast.N_TCOND
+  var z: [Doc] = [ln(), tx("? ")]
+  if cons_cond: z.push(ifb(none(), tx("(")))
+  let cd = pr(&p, p.t.nd[n].c)
+  z.push(ind(cd) if p.o.tabs else pdoc.dalign(2, cd))
+  if cons_cond: z.push(ifb(none(), tx(")")))
+  z.push(ln())
+  z.push(tx(": "))
+  let ad = pr(&p, p.t.nd[n].d)
+  z.push(ind(ad) if p.o.tabs else pdoc.dalign(2, ad))
+  var y = cat(z)
+  if not (kp != ast.N_TCOND or is_alt or is_check):
+    y = ind(y) if p.o.tabs else pdoc.dalign(max(0, p.o.tabw - 2), y)
+  var fe = cat([head, y if in_branch else ind(y)])
+  if par == h: fe = grp(fe)
+  if is_check: return grp(cat([ind(cat([sl(), fe])), sl()]))
+  return fe
 
 fn pr_mapped(var p: P, n: Int) -> Doc:
   let f = p.t.nd[n].f
@@ -3138,7 +3172,8 @@ fn type_needs_parens(p: P, n: Int, par: Int) -> Bool:
   if kn == ast.N_TFUNC or kn == ast.N_TCOND:
     if kp == ast.N_TUNION or kp == ast.N_TINTER: return true
     if kp == ast.N_TCOND and (un(p, p.t.nd[par].a) == n or un(p, p.t.nd[par].b) == n): return true
-  if kn == ast.N_TUNION and kp == ast.N_TINTER: return true
+  if kn == ast.N_TUNION and (kp == ast.N_TINTER or kp == ast.N_TUNION): return true
+  if kn == ast.N_TINTER and kp == ast.N_TUNION: return true
   if kn == ast.N_TINFER and kp == ast.N_TREST: return false
   return false
 
@@ -3497,3 +3532,11 @@ fn pr_jsx_expr(var p: P, n: Int) -> Doc:
 fn is_object_type(p: P, x: Int) -> Bool:
   let kx = k(p, un(p, x))
   return kx == ast.N_TOBJ or kx == ast.N_TMAPPED
+
+fn has_type_args(p: P, t0: Int) -> Bool:
+  let t = un(p, t0)
+  if k(p, t) == ast.N_TREF: return cnt(p, p.t.nd[t].b) > 0
+  if k(p, t) == ast.N_TFUNC:
+    let sg = p.t.nd[t].b
+    return sg > 0 and cnt(p, p.t.nd[sg].a) > 0
+  return false
