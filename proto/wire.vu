@@ -201,7 +201,7 @@ fn inf() -> Float:
 
 fn f64_bits(x: Float) -> Int:
   if x != x: return 0x7FF8000000000000
-  let neg = x.copysign(1.0) < 0.0
+  let neg = (1.0).copysign(x) < 0.0
   let a = abs(x)
   var bits = 0
   if a == inf():
@@ -236,7 +236,7 @@ fn f64_from(b: Int) -> Float:
 
 fn f32_bits(x: Float) -> Int:
   if x != x: return 0x7FC00000
-  let sign = 0x80000000 if x.copysign(1.0) < 0.0 else 0
+  let sign = 0x80000000 if (1.0).copysign(x) < 0.0 else 0
   let a = abs(x)
   if a == inf(): return sign | 0x7F800000
   let b = f64_bits(a)

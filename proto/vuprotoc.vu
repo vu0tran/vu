@@ -661,7 +661,7 @@ fn put_tagged(var o: Str, g: Gen, f: Field, ty: Str, num: Int, v: Str, ind: Str)
 fn nonzero(g: Gen, f: Field, v: Str) -> Str:
   if f.kind == "enum": return "{g.enums[f.ref].vu}_num({v}) != 0"
   match f.ty:
-    "double", "float": return "({v} != 0.0 or {v}.copysign(1.0) < 0.0)"
+    "double", "float": return "({v} != 0.0 or (1.0).copysign({v}) < 0.0)"
     "bool": return v
     "string", "bytes": return "{v}.len > 0"
     _: return "{v} != 0"
