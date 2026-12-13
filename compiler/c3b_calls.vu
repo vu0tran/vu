@@ -1505,6 +1505,10 @@ fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
   if kind == 'f': return "vu_str_cat_fixed(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
   if kind == 'e': return "vu_str_cat_sci(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
   if kind == 'x': return "vu_str_cat_hexw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+  # a Float with no width: its text written straight into tv (vu_shortest's call, its buffer dropped)
+  let sh = ", (char[40]){{0}})"
+  if kind == 's' and w == "0" and starts_with(val, "vu_shortest(") and ends_with(val, sh):
+    return "vu_str_cat_float(&" + tv + ", " + val[12..val.len - sh.len] + ");"
   if kind == 's': return "vu_str_cat_padded(&" + tv + ", " + val + ", " + w + ");"
   if spec == "%lld": return "vu_str_cat_int(&" + tv + ", " + val + ");"
   return "vu_str_cat_intw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
