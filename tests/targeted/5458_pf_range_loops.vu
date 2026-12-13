@@ -1,0 +1,43 @@
+# attack: a map entry read in a counted loop (for i in 0..n) is looked up once and kept (probe fusion, as for list loops), and the kept entry is dropped whenever the loop may change it: inserts that grow and rehash the map, the entry itself written, the key reassigned, the key removed and put back, the map replaced, a var parameter changing it, an outer loop inserting around an inner one reading, a missing key read with get then inserted
+# expect: output 1512228 53 5004
+fn bump(var m: {Str: Int}, k: Str):
+  m[k] = m.get(k, 0) + 1000
+
+fn main():
+  var m: {Str: Int} = {"a": 1, "b": 2}
+  var key = "a"
+  var t = 0
+  # (1) inserts that grow the map (rehash) while the entry is read
+  for i in 0..300:
+    t += m[key]
+    m["x{i}"] = i
+  # (2) the entry itself changed
+  for i in 0..10:
+    t += m[key]
+    m[key] = m[key] + i
+  # (3) the key changed
+  for i in 0..10:
+    t += m[key]
+    key = "b" if i % 2 == 0 else "a"
+  # (4) removed and put back
+  for i in 0..10:
+    t += m[key]
+    m.remove(key)
+    m[key] = i * 3
+  # (5) the map replaced
+  for i in 0..5:
+    t += m[key]
+    m = {"a": i, "b": i + 1}
+  # (6) changed through a var parameter
+  for i in 0..5:
+    t += m[key]
+    bump(&m, key)
+  # (7) a nested loop reading it, the outer one inserting
+  for i in 0..50:
+    for j in 0..4: t += m[key] * j
+    m["y{i}"] = i
+  # (8) a missing key read with get, then inserted
+  for i in 0..5:
+    t += m.get("new", -1)
+    if i == 2: m["new"] = 77
+  print("{t} {m.len} {m[key]}")

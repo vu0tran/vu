@@ -18057,3 +18057,37 @@ audit: nothing found. New tests: memo 25 (Str fields, optionals), 26 (caching ov
 targeted 5453 (compile-time evaluation), 5454 (an overflow left to panic at run time), 5455
 (fork-join with a variant argument; the old compiler's C doesn't compile). The targeted suite: 1,942
 passed, 0 failed; the memo suite 26 of 26.
+
+## Probe fusion in counted loops; the shared runtime, measured and not kept (branch vu-speed6)
+
+A map entry read in a loop by a key the loop doesn't change is looked up once and kept (probe
+fusion, `pf_count` in c4_stmt.vu): a read inside a loop counts twice, as the loop repeats it. The
+check named the loop kinds `while`, `each` and `for`, and a counted loop (`for i in 0..n:`) is
+`range` in the tree: no `for` node exists, so counted loops never qualified. Now they do. A loop
+adding `m[key] + i` 2 million times: 12 ms -> 1.4 ms (M1 Max), the same output. The compiler's own
+C has 520 fused sites (518 before); its check of itself is unchanged (1.93G instructions either way,
+within noise).
+
+**Attack rounds.** Round 1 (inserts that grow and rehash the map mid-loop, the entry written, the
+key reassigned, removed and put back, the map replaced, a var parameter changing it, nested loops,
+get of a missing key then inserted; against Python, and under ASan/UBSan): nothing found. Round 2
+(the counter as the key, `..=` and `by`, an outer variable, in-checks, break and continue, a
+struct's maps written mid-loop, a closure in the loop, a return from inside): nothing found. Both
+programs have fused sites in their C (4 and 3), so the rounds reach the new path. Tests 5458, 5459.
+
+**Tried and not kept: the runtime compiled once and shared.** A small program's optimized build is
+mostly clang (calc.vu: front end 3.6 ms, C compiler 555 ms), and a third of clang's optimizing and
+code generation was the runtime's own functions, compiled again in every build. Compiled once per
+set of options into a cached object, with the macros switching mode where the runtime ends (static,
+declared, or defined), builds were faster: hello world 153 -> 113 ms, calc.vu 560 -> 367 ms. But
+clang no longer sees the runtime's bodies, so it can't infer what they do (that `vu_str_grow` keeps
+no pointer it's given, for one): of 16 benchmarks and workloads, `hof` ran 5.7% more instructions,
+`wordfreq` 1.4% (the rest within 0.7%), and declaring `noescape` on `vu_str_grow` won back 15M of
+the 200M. Quick builds (`vu run`, -O0) were unchanged (0.35 s both ways). Not kept: programs' speed
+comes first. Most of `vu run`'s 0.35 s on a small program is macOS checking a new executable on its
+first run (0.15-0.25 s; 3 ms after), which a new dylib loaded with dlopen pays too.
+
+Also measured (M1 Max): bench/workloads/graph.vu 0.62 s wall against the same program in plain C
+0.69 s; calc.vu 0.53 s against 0.78 s (4.0G against 8.9G instructions); n-body 50M 1.18 s against
+a Rust version written alike (fixed array of bodies, mul_add) 1.77 s; 2 million `print` lines 0.03 s
+against C's printf 0.48 s.
