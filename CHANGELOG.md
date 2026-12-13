@@ -18225,6 +18225,9 @@ On Linux (bench-cflags, Intel Xeon 6975P, gcc 13.3, -march=native, median of 7; 
 | bench/design/msort 1M | 0.381 s, 2.487G | 0.374 s, 2.145G (-14%) |
 | n-body, spectral-norm, nsieve, fannkuch, mandelbrot, tmplist, topk | | the same instructions |
 
+On the ARM runner (Neoverse-V3, gcc 13.3, -mcpu=native): soa2 0.363 s, 3.555G -> 0.261 s, 2.555G (-28% time);
+msort 0.281 s, 2.518G -> 0.270 s, 2.214G; the others the same instructions. clang unchanged on both.
+
 **Attack rounds.** 1 (targeted 5750-5753): the same list to two read-only parameters, a list and a view
 of it in one loop, struct fields side by side, a prefix sum (`xs[i] += xs[i - 1]`), a closure reading the
 list the loop writes, a par loop writing two lists from one, pushes between inner loops, rows: the same
