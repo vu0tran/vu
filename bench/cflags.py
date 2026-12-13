@@ -24,8 +24,14 @@ quick = os.environ.get("PROGS", "")
 if quick:
     benches = [b for b in benches if b[0] in quick.split(",")]
     os.environ["NOPGO"] = "1"
+# (MORE="soa2=bench/design/soa2.vu=1000000;...": more programs, NAME=PATH=ARG, PATH from the repository's
+# root; no Rust twin)
+srcpath = {}
+for m in [m for m in os.environ.get("MORE", "").split(";") if m.strip()]:
+    n, pth, a = m.split("=")
+    benches.append((n, a)); srcpath[n] = pth
 for b, _ in benches:
-    sh(f"{vuc} build {root}/examples/{b}.vu -o {work}/{b}.vu --emit-c {work}/{b}.c")
+    sh(f"{vuc} build {root}/{srcpath.get(b, 'examples/' + b + '.vu')} -o {work}/{b}.vu --emit-c {work}/{b}.c")
 sh(f"cp {root}/compiler/vuc_seed.c {work}/vuc.c")
 base = "-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -march=native"
 gccb = base + " --param=max-completely-peeled-insns=100"
@@ -165,6 +171,7 @@ if shutil.which("rustc") and not os.environ.get("NORUST"):
     srcs = {"binarytrees": fd + "/bt.rs", "nbody": fd + "/nbody.rs", "spectralnorm": root + "/bench/snt.rs",
             "nsieve": root + "/bench/ns.rs", "fannkuch": root + "/bench/fk.rs", "mandelbrot": root + "/bench/mbt.rs"}
     for b, a in benches:
+        if b in srcpath: continue
         ext = f" --edition 2021 --extern md5={work}/libmd5.rlib" if b == "mandelbrot" else ""
         sh(f"rustc {rf}{ext} {srcs[b]} -o {work}/{b}.rs")
         if os.environ.get("ASM"):
