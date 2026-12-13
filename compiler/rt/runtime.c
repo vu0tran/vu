@@ -6472,7 +6472,7 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
 #include <dispatch/dispatch.h>
 VU_G dispatch_semaphore_t vu_open_sem;
 VU_G int vu_open_max VU_GI(-1);
-static pthread_once_t vu_open_once = PTHREAD_ONCE_INIT;
+VU_G pthread_once_t vu_open_once VU_GI(PTHREAD_ONCE_INIT);
 static void vu_open_init(void) {
     const char *e = getenv("VU_OPEN_GATE");
     int m = e && *e ? atoi(e) : 2;
