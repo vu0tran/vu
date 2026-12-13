@@ -18462,3 +18462,30 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## vuvips: libvips for Vu
+
+`vips/` is a package binding libvips 8.16 the way govips does for Go: init and shutdown; load from a
+file or bytes; save by suffix, or encode to JPEG, PNG, WebP (lossy or lossless) and AVIF; thumbnail
+(file, bytes, image), resize, crop, smartcrop, rotate, autorotate, flip; sRGB and grayscale, sharpen,
+Gaussian blur, composite, embed, invert, modulate, strip; width, height, bands, format,
+interpretation, alpha, EXIF orientation and average; libvips's error buffer as the call's error. An
+image is an extern handle whose drop calls `g_object_unref`, so it's freed exactly once with no
+`close()`; the glue counts live images (`vips.live_images`) and both tests end with 0.
+
+- The compiler: on macOS, an extern block's `link` lines now find libraries in /opt/homebrew/lib or
+  /usr/local/lib (`-L` added when the library is there; Apple's clang doesn't look there).
+- Tests: tests/ffi/54_vips and 55_vips_ops, expected values from the `vips` CLI (`vips thumbnail`,
+  `vips avg`, `vips embed`, `vips flip`), clean under ASan/UBSan (macOS: LeakSanitizer doesn't run
+  there, so leaks were checked by the live-image count, not LSan; not run on Linux). run_ffi.py
+  skips them where libvips isn't installed.
+- Attack round 1 found one bug: a thumbnail is read sequentially from its source, so using it twice
+  (an average, then a PNG) failed with "out of order read". Thumbnails are now made in memory once
+  (they're small). Round 2 (the remaining surface, errors, rotate by 45) found nothing.
+- Benchmark (bench/vips, Apple silicon, loaded shared machine, median of 5 alternated runs): Vu and C
+  against libvips were the same within noise in wall time, CPU time and instructions retired
+  (thumbnail of a 4000x3000 JPEG to 300 px: 0.14 s both, 1.31G instructions; resize to 0.25 and save
+  JPEG and WebP: 0.27 / 0.26 s, 4.53G / 4.52G; load, autorotate, resize, sharpen, save over 200
+  1600x1200 JPEGs: 4.62 s both, 112.5G both). The `vips` CLI took 0.15, 0.43 and 53.4 s (a process
+  per step, with .v files between). The govips side is written (bench/vips/go) and not run: fetching
+  it needs approval.

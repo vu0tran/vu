@@ -1,0 +1,50 @@
+# attack: vuvips: the rest of the surface (bytes, composite, embed, modulate, strip, flips, formats) and errors; every image freed once
+# expect: output bytes 400x300 tb 64x48 gray 1 b-w 118 embed 80x80 189 comp 400x300 mod 3 flip 119 orient 1 smart 50 png 80 webp RIFF avif yes rot45 refused err true live 0
+import vips
+
+fn run(ffi: Ffi) -> Str throws:
+  var out = ""
+  let src = vips.load(ffi, "in.jpg")?
+  let enc = vips.jpeg(ffi, src, 90, false)?
+  let raw = bytes(enc)
+  let img = vips.load_bytes(ffi, raw)?
+  out += "bytes {vips.width(ffi, img)}x{vips.height(ffi, img)}"
+  let t = vips.thumbnail_bytes(ffi, raw, 64, 64)?
+  out += " tb {vips.width(ffi, t)}x{vips.height(ffi, t)}"
+  let g = vips.to_grayscale(ffi, img)?
+  let ga = vips.average(ffi, g)?
+  out += " gray {vips.bands(ffi, g)} {vips.interpretation(ffi, g)} {int(ga)}"
+  let e = vips.embed(ffi, t, 8, 8, 80, 80, 4)?
+  let ea = vips.average(ffi, e)?
+  out += " embed {vips.width(ffi, e)}x{vips.height(ffi, e)} {int(ea)}"
+  let ti = vips.invert(ffi, t)?
+  let c = vips.composite(ffi, img, ti, 10, 10)?
+  out += " comp {vips.width(ffi, c)}x{vips.height(ffi, c)}"
+  let m = vips.modulate(ffi, img, 1.0, 0.0, 0.0)?
+  out += " mod {vips.bands(ffi, m)}"
+  let fh = vips.flip_horizontal(ffi, img)?
+  let f = vips.flip_vertical(ffi, fh)?
+  let fa = vips.average(ffi, f)?
+  out += " flip {int(fa)}"
+  let b = vips.blur(ffi, img, 2.0)?
+  let s = vips.strip(ffi, b)?
+  out += " orient {vips.orientation(ffi, s)}"
+  let sc = vips.smartcrop(ffi, img, 50, 50)?
+  out += " smart {vips.width(ffi, sc)}"
+  let png = vips.png(ffi, t, 6, true)?
+  let webp = vips.webp(ffi, t, 75, true)?
+  out += " png {bytes(png)[1]} webp {webp[0..4]}"
+  let av = vips.avif(ffi, t, 50, true) else ""
+  out += " avif {"yes" if av.len > 0 else "no"}"
+  match vips.rotate(ffi, img, 45):
+    ok(r): out += " rot45 {vips.width(ffi, r)}"
+    err(why): out += " rot45 refused"
+  return out
+
+fn main(ffi: Ffi) throws:
+  vips.init(ffi)?
+  var line = run(ffi)?
+  match vips.load(ffi, "missing.jpg"):
+    ok(v): line += " loaded {vips.width(ffi, v)}"
+    err(e): line += " err {e.find("missing.jpg", 0) >= 0}"
+  print("{line} live {vips.live_images(ffi)}")
