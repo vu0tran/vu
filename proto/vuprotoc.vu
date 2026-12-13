@@ -1,0 +1,908 @@
+# vuprotoc: Protocol Buffers for Vu. Reads .proto files (proto3, and proto2's basics) and writes a
+# Vu module with a struct per message, an enum per enum, and encode and decode functions.
+#
+#   vu run proto/vuprotoc.vu -- [--out DIR] file.proto ...
+#
+# For a.proto it writes DIR/a_pb.vu (DIR defaults to the .proto's folder), which imports `wire`:
+# copy proto/wire.vu next to it. Imports are read from the importing file's folder, and their types
+# go into the same module. See proto/README.md for the mapping.
+
+# ---------------------------------------------------------------- lexer
+
+type Tok:
+  k: Str        # id, num, str, sym, eof
+  v: Str
+  line: Int
+
+fn is_id_start(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+
+fn is_id(c: Byte) -> Bool:
+  return is_id_start(c) or (c >= '0' and c <= '9')
+
+fn is_digit(c: Byte) -> Bool:
+  return c >= '0' and c <= '9'
+
+fn hexval(c: Byte) -> Int:
+  if c >= '0' and c <= '9': return int(c) - 48
+  if c >= 'a' and c <= 'f': return int(c) - 87
+  if c >= 'A' and c <= 'F': return int(c) - 55
+  return -1
+
+fn lex(src: Str, file: Str) -> [Tok] throws:
+  var toks: [Tok] = []
+  var i = 0
+  var line = 1
+  let n = src.len
+  while i < n:
+    let c = src[i]
+    if c == '\n':
+      line += 1
+      i += 1
+    elif c == ' ' or c == '\t' or c == '\r' or c == 12 or c == 11:
+      i += 1
+    elif c == '/' and i + 1 < n and src[i + 1] == '/':
+      while i < n and src[i] != '\n': i += 1
+    elif c == '/' and i + 1 < n and src[i + 1] == '*':
+      i += 2
+      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'):
+        if src[i] == '\n': line += 1
+        i += 1
+      if i + 1 >= n: fail "{file}:{line}: unterminated comment"
+      i += 2
+    elif is_id_start(c) or (c == '.' and i + 1 < n and is_id_start(src[i + 1])):
+      let a = i
+      i += 1
+      while i < n and (is_id(src[i]) or (src[i] == '.' and i + 1 < n and is_id_start(src[i + 1]))): i += 1
+      toks.push(Tok("id", src[a..i], line))
+    elif is_digit(c) or (c == '.' and i + 1 < n and is_digit(src[i + 1])):
+      let a = i
+      i += 1
+      while i < n:
+        let d = src[i]
+        if is_id(d) or d == '.':
+          i += 1
+        elif (d == '+' or d == '-') and (src[i - 1] == 'e' or src[i - 1] == 'E') and not (src[a] == '0' and i > a + 1 and (src[a + 1] == 'x' or src[a + 1] == 'X')):
+          i += 1
+        else:
+          break
+      toks.push(Tok("num", src[a..i], line))
+    elif c == '"' or c == '\'':
+      i += 1
+      var s: [Byte] = []
+      while i < n and src[i] != c:
+        var d = src[i]
+        if d == '\n': fail "{file}:{line}: newline in string"
+        if d == '\\':
+          i += 1
+          if i >= n: break
+          d = src[i]
+          if d == 'n':
+            s.push(10)
+          elif d == 't':
+            s.push(9)
+          elif d == 'r':
+            s.push(13)
+          elif d == 'a':
+            s.push(7)
+          elif d == 'b':
+            s.push(8)
+          elif d == 'f':
+            s.push(12)
+          elif d == 'v':
+            s.push(11)
+          elif d == 'x' or d == 'X':
+            var v = 0
+            var k = 0
+            while k < 2 and i + 1 < n and hexval(src[i + 1]) >= 0:
+              i += 1
+              v = v * 16 + hexval(src[i])
+              k += 1
+            s.push(byte(v))
+          elif d >= '0' and d <= '7':
+            var v = int(d) - 48
+            var k = 1
+            while k < 3 and i + 1 < n and src[i + 1] >= '0' and src[i + 1] <= '7':
+              i += 1
+              v = v * 8 + int(src[i]) - 48
+              k += 1
+            s.push(byte(v & 255))
+          else:
+            s.push(d)
+          i += 1
+        else:
+          s.push(d)
+          i += 1
+      if i >= n: fail "{file}:{line}: unterminated string"
+      i += 1
+      toks.push(Tok("str", s.take_str(), line))
+    else:
+      toks.push(Tok("sym", src[i..i + 1], line))
+      i += 1
+  toks.push(Tok("eof", "", line))
+  return toks
+
+# ---------------------------------------------------------------- model
+
+type Field:
+  name: Str
+  num: Int
+  label: Str            # "", "optional", "required", "repeated"
+  ty: Str               # the type as written (the value type, for a map)
+  key: Str = ""         # a map's key type, or ""
+  oneof: Int = -1       # index into the message's oneofs
+  packed: Int = -1      # [packed = ...]: -1 when not given
+  dflt: Str = ""        # [default = ...]
+  dflt_k: Str = ""
+  kind: Str = ""        # after resolving: "scalar", "msg" or "enum"
+  ref: Int = -1         # the message's or enum's index
+
+type Msg:
+  full: Str
+  vu: Str = ""
+  proto3: Bool
+  fields: [Field] = []
+  oneofs: [Str] = []
+  oneof_vu: [Str] = []
+  map_entry: Bool = false
+
+type Enm:
+  full: Str
+  vu: Str = ""
+  names: [Str] = []
+  nums: [Int] = []
+  vnames: [Str] = []    # each value's Vu variant name ("" for an alias)
+  unknown: Str = ""
+
+type Gen:
+  msgs: [Msg] = []
+  enums: [Enm] = []
+  files: [Str] = []
+  mfull: {Str: Int} = {}
+  efull: {Str: Int} = {}
+  taken: {Str: Bool} = {}
+
+type P:
+  toks: [Tok]
+  i: Int = 0
+  file: Str
+  pkg: Str = ""
+  proto3: Bool = false
+
+fn peek(p: P) -> Str:
+  return p.toks[p.i].v + ""
+
+fn kind(p: P) -> Str:
+  return p.toks[p.i].k + ""
+
+fn take(var p: P) -> Str:
+  let v = p.toks[p.i].v + ""
+  if p.toks[p.i].k != "eof": p.i += 1
+  return v
+
+fn where(p: P) -> Str:
+  return "{p.file}:{p.toks[p.i].line}"
+
+fn expect(var p: P, s: Str) throws:
+  if p.toks[p.i].v != s or p.toks[p.i].k == "str": fail "{where(p)}: expected '{s}', found '{peek(p)}'"
+  p.i += 1
+
+fn ident(var p: P) -> Str throws:
+  if kind(p) != "id": fail "{where(p)}: expected a name, found '{peek(p)}'"
+  return take(&p)
+
+fn number(var p: P) -> Int throws:
+  var neg = false
+  if peek(p) == "-" and kind(p) == "sym":
+    p.i += 1
+    neg = true
+  if kind(p) != "num": fail "{where(p)}: expected a number, found '{peek(p)}'"
+  let t = take(&p)
+  var v = 0
+  if t.startswith("0x") or t.startswith("0X"):
+    for j in 2..t.len: v = v * 16 + hexval(t[j])
+  elif t.len > 1 and t[0] == '0':
+    for j in 1..t.len: v = v * 8 + int(t[j]) - 48
+  else:
+    v = int(t) else fail "{where(p)}: bad number {t}"
+  return -v if neg else v
+
+# Skips to the end of a statement: past the next ';' at this nesting, or a balanced { } block.
+fn skip_stmt(var p: P) throws:
+  var depth = 0
+  while true:
+    if kind(p) == "eof": fail "{where(p)}: unexpected end of file"
+    let k = kind(p)
+    let t = take(&p)
+    if k == "str":
+      continue
+    if t == "{{":
+      depth += 1
+    elif t == "}}":
+      depth -= 1
+      if depth == 0: return
+    elif t == ";" and depth == 0:
+      return
+
+fn skip_block(var p: P) throws:
+  while peek(p) != "{{":
+    if kind(p) == "eof": fail "{where(p)}: expected a block"
+    p.i += 1
+  skip_stmt(&p)?
+
+# Reads [a = b, default = c, packed = true] after a field.
+fn field_opts(var p: P, var f: Field) throws:
+  if peek(p) != "[": return
+  p.i += 1
+  while true:
+    var name = ""
+    if peek(p) == "(":
+      while peek(p) != ")":
+        if kind(p) == "eof": fail "{where(p)}: unterminated option"
+        p.i += 1
+      p.i += 1
+      while kind(p) == "id" and peek(p).startswith("."): p.i += 1
+    else:
+      name = ident(&p)?
+    expect(&p, "=")?
+    let neg = peek(p) == "-" and kind(p) == "sym"
+    if neg: p.i += 1
+    let k = kind(p)
+    if peek(p) == "{{":
+      skip_stmt(&p)?
+    else:
+      let v = take(&p)
+      if name == "default":
+        f.dflt = ("-" if neg else "") + v
+        f.dflt_k = k
+      elif name == "packed":
+        f.packed = 1 if v == "true" else 0
+    if peek(p) == ",":
+      p.i += 1
+    else:
+      break
+  expect(&p, "]")?
+
+const SCALARS = ["double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes"]
+
+fn parse_field(var p: P, var fields: [Field], label: Str, oneof: Int) throws:
+  var ty = ""
+  var key = ""
+  if peek(p) == "map" and p.toks[p.i + 1].v == "<":
+    p.i += 2
+    key = ident(&p)?
+    expect(&p, ",")?
+    ty = ident(&p)?
+    expect(&p, ">")?
+  else:
+    ty = ident(&p)?
+  if ty == "group": fail "{where(p)}: groups aren't supported"
+  let name = ident(&p)?
+  expect(&p, "=")?
+  let num = number(&p)?
+  if num < 1 or num > 536870911: fail "{where(p)}: field number {num} out of range"
+  var f = Field(name: name, num: num, label: label, ty: ty, key: key, oneof: oneof)
+  field_opts(&p, &f)?
+  expect(&p, ";")?
+  fields.push(f)
+
+fn parse_enum(var p: P, var g: Gen, scope: Str) throws:
+  let name = ident(&p)?
+  var e = Enm(full: scope + "." + name if scope != "" else name)
+  expect(&p, "{{")?
+  while peek(p) != "}}":
+    if kind(p) == "eof": fail "{where(p)}: unterminated enum"
+    let t = peek(p)
+    if t == ";":
+      p.i += 1
+    elif t == "option" or t == "reserved":
+      skip_stmt(&p)?
+    else:
+      let vn = ident(&p)?
+      expect(&p, "=")?
+      let v = number(&p)?
+      var dummy = Field(name: "", num: 0, label: "", ty: "")
+      field_opts(&p, &dummy)?
+      expect(&p, ";")?
+      e.names.push(vn)
+      e.nums.push(v)
+  p.i += 1
+  if e.names.len == 0: fail "{where(p)}: enum {name} has no values"
+  g.enums.push(e)
+
+fn parse_message(var p: P, var g: Gen, scope: Str) throws:
+  let name = ident(&p)?
+  let full = scope + "." + name if scope != "" else name
+  var m = Msg(full: full, proto3: p.proto3)
+  expect(&p, "{{")?
+  while peek(p) != "}}":
+    if kind(p) == "eof": fail "{where(p)}: unterminated message {name}"
+    let t = peek(p)
+    if t == ";":
+      p.i += 1
+    elif t == "message":
+      p.i += 1
+      parse_message(&p, &g, full)?
+    elif t == "enum":
+      p.i += 1
+      parse_enum(&p, &g, full)?
+    elif t == "option" or t == "reserved" or t == "extensions":
+      skip_stmt(&p)?
+    elif t == "extend":
+      skip_block(&p)?
+    elif t == "oneof":
+      p.i += 1
+      let on = ident(&p)?
+      let idx = m.oneofs.len
+      m.oneofs.push(on)
+      expect(&p, "{{")?
+      while peek(p) != "}}":
+        if kind(p) == "eof": fail "{where(p)}: unterminated oneof"
+        if peek(p) == "option":
+          skip_stmt(&p)?
+        elif peek(p) == ";":
+          p.i += 1
+        else:
+          parse_field(&p, &m.fields, "", idx)?
+      p.i += 1
+    elif t == "repeated" or t == "optional" or t == "required":
+      p.i += 1
+      parse_field(&p, &m.fields, t, -1)?
+    else:
+      parse_field(&p, &m.fields, "", -1)?
+  p.i += 1
+  g.msgs.push(m)
+
+fn dirname(path: Str) -> Str:
+  let k = path.rfind("/")
+  if k < 0: return "."
+  return path[..k]
+
+fn parse_file(fs: Fs, var g: Gen, path: Str) throws:
+  if path in g.files: return
+  g.files.push(path)
+  let src = fs.read(path) else fail "can't read {path}"
+  var p = P(toks: lex(src, path)?, file: path)
+  while kind(p) != "eof":
+    let t = peek(p)
+    if t == "syntax" or t == "edition":
+      p.i += 1
+      expect(&p, "=")?
+      if kind(p) != "str": fail "{where(p)}: expected a string"
+      let s = take(&p)
+      if t == "edition": fail "{where(p)}: editions aren't supported"
+      p.proto3 = s == "proto3"
+      if s != "proto3" and s != "proto2": fail "{where(p)}: unknown syntax {s}"
+      expect(&p, ";")?
+    elif t == "package":
+      p.i += 1
+      p.pkg = ident(&p)?
+      expect(&p, ";")?
+    elif t == "import":
+      p.i += 1
+      if peek(p) == "public" or peek(p) == "weak": p.i += 1
+      if kind(p) != "str": fail "{where(p)}: expected a file name"
+      let f = take(&p)
+      expect(&p, ";")?
+      if not f.startswith("google/protobuf/"):
+        parse_file(fs, &g, dirname(path) + "/" + f)?
+      else:
+        fail "{where(p)}: well-known types ({f}) aren't supported yet"
+    elif t == "option":
+      skip_stmt(&p)?
+    elif t == "message":
+      p.i += 1
+      let pk = p.pkg + ""
+      parse_message(&p, &g, pk)?
+    elif t == "enum":
+      p.i += 1
+      let pk = p.pkg + ""
+      parse_enum(&p, &g, pk)?
+    elif t == "service" or t == "extend":
+      skip_block(&p)?
+    elif t == ";":
+      p.i += 1
+    else:
+      fail "{where(p)}: unexpected '{t}'"
+
+# ---------------------------------------------------------------- names
+
+const KEYWORDS = ["fn", "type", "let", "var", "const", "if", "elif", "else", "while", "for", "in", "by", "return", "break", "continue", "and", "or", "not", "true", "false", "nil", "match", "fail", "throws", "interface", "impl", "import", "from", "extern", "own", "par", "spawn", "as", "link", "pass", "self", "test", "Int", "Float", "Bool", "Byte", "Str", "Int32", "Set", "Chan", "Fs", "Os", "Net", "Ffi", "Shared", "Memo", "SharedMap", "ok", "err", "wire"]
+
+fn clean(s: Str) -> Str:
+  var o = ""
+  for ci in 0..s.len:
+    let c = s[ci]
+    if is_id(c):
+      if not (c == '_' and o.endswith("_")): o += chr(int(c))
+    else:
+      if not o.endswith("_"): o += "_"
+  while o.startswith("_"): o = o[1..]
+  if o == "" or is_digit(o[0]): o = "P" + o
+  if o in KEYWORDS: o += "_"
+  return o
+
+fn field_name(s: Str) -> Str:
+  return clean(s)
+
+fn claim(var g: Gen, want: Str) -> Str:
+  var n = clean(want)
+  while n in g.taken: n += "_"
+  g.taken[n] = true
+  return n
+
+fn camel(s: Str) -> Str:
+  var o = ""
+  var up = true
+  for ci in 0..s.len:
+    let c = s[ci]
+    if c == '_':
+      up = true
+    elif up and c >= 'a' and c <= 'z':
+      o += chr(int(c) - 32)
+      up = false
+    else:
+      o += chr(int(c))
+      up = false
+  return o
+
+fn lookup(g: Gen, scope: Str, name: Str) -> (Str, Int):
+  if name.startswith("."):
+    let n = name[1..]
+    if n in g.mfull: return "msg", g.mfull[n]
+    if n in g.efull: return "enum", g.efull[n]
+    return "", -1
+  var sc = scope + ""
+  while true:
+    let cand = sc + "." + name if sc != "" else name + ""
+    if cand in g.mfull: return "msg", g.mfull[cand]
+    if cand in g.efull: return "enum", g.efull[cand]
+    if sc == "": return "", -1
+    let k = sc.rfind(".")
+    sc = sc[..k] if k >= 0 else ""
+
+fn resolve(var g: Gen, pkgs: [Str]) throws:
+  for i in 0..g.msgs.len:
+    let full = g.msgs[i].full + ""
+    g.mfull[full] = i
+  for i in 0..g.enums.len:
+    let full = g.enums[i].full + ""
+    g.efull[full] = i
+  # Vu names: the full name without its package, dots made underscores.
+  for i in 0..g.msgs.len:
+    let short = short_name(g.msgs[i].full, pkgs)
+    let vu = claim(&g, short)
+    g.msgs[i].vu = vu
+  for i in 0..g.enums.len:
+    let short = short_name(g.enums[i].full, pkgs)
+    let vu = claim(&g, short)
+    g.enums[i].vu = vu
+  for i in 0..g.msgs.len:
+    for j in 0..g.msgs[i].oneofs.len:
+      let want = g.msgs[i].vu + "_" + camel(g.msgs[i].oneofs[j])
+      let vu = claim(&g, want)
+      g.msgs[i].oneof_vu.push(vu)
+  # Enum values: the value's own name, unless something else has it.
+  for i in 0..g.enums.len:
+    var seen: {Int: Bool} = {}
+    for j in 0..g.enums[i].names.len:
+      let num = g.enums[i].nums[j]
+      if num in seen:
+        g.enums[i].vnames.push("")
+      else:
+        seen[num] = true
+        let want = g.enums[i].names[j] + ""
+        var vn = clean(want)
+        if vn in g.taken: vn = g.enums[i].vu + "_" + want
+        let got = claim(&g, vn)
+        g.enums[i].vnames.push(got)
+    let unk = claim(&g, g.enums[i].vu + "_Unknown")
+    g.enums[i].unknown = unk
+  for i in 0..g.msgs.len:
+    let scope = g.msgs[i].full + ""
+    for j in 0..g.msgs[i].fields.len:
+      let ty = g.msgs[i].fields[j].ty + ""
+      if ty in SCALARS:
+        g.msgs[i].fields[j].kind = "scalar"
+      else:
+        let (k, r) = lookup(g, scope, ty)
+        if r < 0: fail "{scope}.{g.msgs[i].fields[j].name}: unknown type {ty}"
+        g.msgs[i].fields[j].kind = k
+        g.msgs[i].fields[j].ref = r
+      let key = g.msgs[i].fields[j].key + ""
+      if key != "" and (key not in SCALARS or key == "float" or key == "double" or key == "bytes"):
+        fail "{scope}.{g.msgs[i].fields[j].name}: bad map key type {key}"
+
+fn short_name(full: Str, pkgs: [Str]) -> Str:
+  var best = ""
+  for pk in pkgs:
+    if pk != "" and full.startswith(pk + ".") and pk.len > best.len: best = pk + ""
+  if best == "": return full.replace(".", "_")
+  return full[best.len + 1..].replace(".", "_")
+
+# ---------------------------------------------------------------- generating
+
+fn vu_scalar(t: Str) -> Str:
+  match t:
+    "double", "float": return "Float"
+    "bool": return "Bool"
+    "string", "bytes": return "Str"
+    _: return "Int"
+
+fn zero_scalar(t: Str) -> Str:
+  match t:
+    "double", "float": return "0.0"
+    "bool": return "false"
+    "string", "bytes": return "\"\""
+    _: return "0"
+
+fn wire_type(t: Str) -> Int:
+  match t:
+    "double", "fixed64", "sfixed64": return 1
+    "float", "fixed32", "sfixed32": return 5
+    "string", "bytes": return 2
+    _: return 0
+
+# The Vu type of one value of a field (a map's value; a list's element).
+fn elem_type(g: Gen, f: Field) -> Str:
+  if f.kind == "msg": return g.msgs[f.ref].vu + ""
+  if f.kind == "enum": return g.enums[f.ref].vu + ""
+  return vu_scalar(f.ty)
+
+fn enum_default(g: Gen, r: Int) -> Str:
+  return g.enums[r].vnames[0] + ""
+
+fn is_packable(f: Field) -> Bool:
+  if f.kind == "enum": return true
+  if f.kind == "msg": return false
+  return f.ty != "string" and f.ty != "bytes"
+
+fn is_packed(m: Msg, f: Field) -> Bool:
+  if not is_packable(f): return false
+  if f.packed >= 0: return f.packed == 1
+  return m.proto3
+
+# Has the field presence (a T? in Vu)?
+fn has_presence(m: Msg, f: Field) -> Bool:
+  if f.label == "repeated" or f.key != "" or f.oneof >= 0: return false
+  if f.kind == "msg": return true
+  if f.label == "optional": return true
+  if not m.proto3 and f.label != "required": return true
+  return false
+
+fn vu_literal(s: Str) -> Str:
+  var o: [Byte] = ['"']
+  for ci in 0..s.len:
+    let c = s[ci]
+    if c == '\\' or c == '"':
+      o.push('\\')
+      o.push(c)
+    elif c == '{' or c == '}':
+      o.push(c)
+      o.push(c)
+    elif c == '\n':
+      o.push('\\')
+      o.push('n')
+    elif c == '\t':
+      o.push('\\')
+      o.push('t')
+    elif c == '\r':
+      o.push('\\')
+      o.push('r')
+    elif c == 0:
+      o.push('\\')
+      o.push('0')
+    else:
+      o.push(c)
+  o.push('"')
+  return o.take_str()
+
+fn field_default(g: Gen, m: Msg, f: Field) -> Str:
+  if f.key != "": return "{{}}"
+  if f.label == "repeated": return "[]"
+  if f.oneof >= 0 or has_presence(m, f): return "nil"
+  if f.dflt != "":
+    if f.kind == "enum":
+      let e = g.enums[f.ref]
+      for j in 0..e.names.len:
+        if e.names[j] == f.dflt and e.vnames[j] != "": return e.vnames[j] + ""
+    elif f.ty == "string" or f.ty == "bytes":
+      return vu_literal(f.dflt)
+    elif f.ty == "float" or f.ty == "double":
+      if f.dflt_k == "num":
+        if "." in f.dflt or "e" in f.dflt or "E" in f.dflt: return f.dflt + ""
+        return f.dflt + ".0"
+    else:
+      return f.dflt + ""
+  if f.kind == "enum": return enum_default(g, f.ref)
+  return zero_scalar(f.ty)
+
+fn field_type(g: Gen, m: Msg, f: Field) -> Str:
+  let et = elem_type(g, f)
+  if f.key != "": return "{{{vu_scalar(f.key)}: {et}}}"
+  if f.label == "repeated": return "[{et}]"
+  if has_presence(m, f): return et + "?"
+  return et
+
+# A statement writing value `v` of field f without its tag.
+fn put_value(g: Gen, f: Field, ty: Str, v: Str) -> Str:
+  if f.kind == "enum" and ty == f.ty: return "wire.put_varint(&w, {g.enums[f.ref].vu}_num({v}))"
+  if f.kind == "msg" and ty == f.ty: return "{g.msgs[f.ref].vu}_put(&w, {v})"
+  match ty:
+    "sint32", "sint64": return "wire.put_varint(&w, wire.zigzag({v}))"
+    "bool": return "wire.put_bool(&w, {v})"
+    "fixed32", "sfixed32": return "wire.put_fixed32(&w, {v})"
+    "fixed64", "sfixed64": return "wire.put_fixed64(&w, {v})"
+    "float": return "wire.put_float(&w, {v})"
+    "double": return "wire.put_double(&w, {v})"
+    "string", "bytes": return "wire.put_str(&w, {v})"
+    _: return "wire.put_varint(&w, {v})"
+
+fn wt_of(f: Field, ty: Str) -> Int:
+  if ty == f.ty and f.kind == "enum": return 0
+  if ty == f.ty and f.kind == "msg": return 2
+  return wire_type(ty)
+
+fn key_of(num: Int, wt: Int) -> Int:
+  return (num << 3) | wt
+
+# The statements writing value v with its tag, at indentation ind.
+fn put_tagged(var o: Str, g: Gen, f: Field, ty: Str, num: Int, v: Str, ind: Str):
+  let wt = wt_of(f, ty)
+  o += "{ind}wire.put_varint(&w, {key_of(num, wt)})\n"
+  if wt == 2 and ty == f.ty and f.kind == "msg":
+    o += "{ind}let st{num} = wire.begin(&w)\n"
+    o += "{ind}{g.msgs[f.ref].vu}_write(&w, {v})\n"
+    o += "{ind}wire.finish(&w, st{num})\n"
+  else:
+    o += "{ind}{put_value(g, f, ty, v)}\n"
+
+# A test for a value that proto3 doesn't write (its default).
+fn nonzero(g: Gen, f: Field, v: Str) -> Str:
+  if f.kind == "enum": return "{g.enums[f.ref].vu}_num({v}) != 0"
+  match f.ty:
+    "double", "float": return "({v} != 0.0 or {v}.copysign(1.0) < 0.0)"
+    "bool": return v
+    "string", "bytes": return "{v}.len > 0"
+    _: return "{v} != 0"
+
+# An expression reading one value of type ty (f's own type, or a map's key) up to `e`.
+fn get_value(g: Gen, f: Field, ty: Str, e: Str, proto3: Bool) -> Str:
+  let rd = "wire.varint(bs, &pos, {e})?"
+  if ty == f.ty and f.kind == "enum": return "{g.enums[f.ref].vu}_of(wire.to_int32({rd}))"
+  if ty == f.ty and f.kind == "msg": return "{g.msgs[f.ref].vu}_get(bs, &pos, {e})?"
+  match ty:
+    "int32": return "wire.to_int32({rd})"
+    "uint32": return "wire.to_uint32({rd})"
+    "sint32": return "wire.sint32({rd})"
+    "sint64": return "wire.unzigzag({rd})"
+    "bool": return "{rd} != 0"
+    "fixed32": return "wire.fixed32(bs, &pos, {e})?"
+    "sfixed32": return "wire.sfixed32(bs, &pos, {e})?"
+    "fixed64", "sfixed64": return "wire.fixed64(bs, &pos, {e})?"
+    "float": return "wire.read_float(bs, &pos, {e})?"
+    "double": return "wire.read_double(bs, &pos, {e})?"
+    "string":
+      if proto3: return "wire.read_utf8(bs, &pos, {e})?"
+      return "wire.read_str(bs, &pos, {e})?"
+    "bytes": return "wire.read_str(bs, &pos, {e})?"
+    _: return rd
+
+fn gen_enum(var o: Str, g: Gen, e: Enm):
+  o += "type {e.vu}:\n"
+  for j in 0..e.names.len:
+    if e.vnames[j] != "": o += "  {e.vnames[j]}\n"
+  o += "  {e.unknown}(value: Int)\n\n"
+  o += "fn {e.vu}_num(e: {e.vu}) -> Int:\n  match e:\n"
+  for j in 0..e.names.len:
+    if e.vnames[j] != "": o += "    {e.vnames[j]}: return {e.nums[j]}\n"
+  o += "    {e.unknown}(v): return v\n\n"
+  o += "fn {e.vu}_of(n: Int) -> {e.vu}:\n  match n:\n"
+  for j in 0..e.names.len:
+    if e.vnames[j] != "": o += "    {e.nums[j]}: return {e.vnames[j]}\n"
+  o += "    _: return {e.unknown}(n)\n\n"
+  o += "fn {e.vu}_name(e: {e.vu}) -> Str:\n  match e:\n"
+  for j in 0..e.names.len:
+    if e.vnames[j] != "": o += "    {e.vnames[j]}: return {vu_literal(e.names[j])}\n"
+  o += "    {e.unknown}(v): return \"{{v}}\"\n\n"
+
+fn sorted_fields(m: Msg) -> [Int]:
+  var idx: [Int] = []
+  for j in 0..m.fields.len: idx.push(j)
+  idx.sort(key: fn(j) => m.fields[j].num)
+  return idx
+
+fn gen_message(var o: Str, g: Gen, m: Msg):
+  # The oneofs' enums.
+  for k in 0..m.oneofs.len:
+    o += "type {m.oneof_vu[k]}:\n"
+    for f in m.fields:
+      if f.oneof == k: o += "  {variant(g, m, f)}(value: {elem_type(g, f)})\n"
+    o += "\n"
+  o += "type {m.vu}:\n"
+  if m.fields.len == 0 and m.oneofs.len == 0: o += "  _unused: Bool = false\n"
+  for f in m.fields:
+    if f.oneof < 0: o += "  {field_name(f.name)}: {field_type(g, m, f)} = {field_default(g, m, f)}\n"
+  for k in 0..m.oneofs.len:
+    o += "  {field_name(m.oneofs[k])}: {m.oneof_vu[k]}? = nil\n"
+  o += "\n"
+  # Writing.
+  let order = sorted_fields(m)
+  o += "fn {m.vu}_write(var w: [Byte], m: {m.vu}):\n"
+  o += "  w.reserve(0)\n"
+  var at = 0
+  while at < order.len:
+    let f = m.fields[order[at]]
+    let fname = "m." + field_name(f.name)
+    if f.oneof >= 0:
+      # A run of this oneof's fields, consecutive by number.
+      var last = at
+      while last + 1 < order.len and m.fields[order[last + 1]].oneof == f.oneof: last += 1
+      let lo = f.num
+      let hi = m.fields[order[last]].num
+      var whole = true
+      for g2 in m.fields:
+        if g2.oneof == f.oneof and (g2.num < lo or g2.num > hi): whole = false
+      o += "  if o = m.{field_name(m.oneofs[f.oneof])}:\n"
+      var ind = "    "
+      if not whole:
+        o += "    let fn_ = {m.oneof_vu[f.oneof]}_field(o)\n"
+        o += "    if fn_ >= {lo} and fn_ <= {hi}:\n"
+        ind = "      "
+      o += "{ind}match o:\n"
+      for k in at..last + 1:
+        let f2 = m.fields[order[k]]
+        o += "{ind}  {variant(g, m, f2)}(v):\n"
+        put_tagged(&o, g, f2, f2.ty, f2.num, "v", ind + "    ")
+      if not whole:
+        o += "{ind}  _: w.reserve(0)\n"
+      at = last + 1
+      continue
+    at += 1
+    if f.key != "":
+      let kf = Field(name: "key", num: 1, label: "", ty: f.key, kind: "scalar")
+      o += "  for k, v in {fname}:\n"
+      o += "    wire.put_varint(&w, {key_of(f.num, 2)})\n"
+      o += "    let st = wire.begin(&w)\n"
+      put_tagged(&o, g, kf, f.key, 1, "k", "    ")
+      put_tagged(&o, g, f, f.ty, 2, "v", "    ")
+      o += "    wire.finish(&w, st)\n"
+    elif f.label == "repeated":
+      if is_packed(m, f):
+        o += "  if {fname}.len > 0:\n"
+        o += "    wire.put_varint(&w, {key_of(f.num, 2)})\n"
+        o += "    let st = wire.begin(&w)\n"
+        o += "    for v in {fname}: {put_value(g, f, f.ty, "v")}\n"
+        o += "    wire.finish(&w, st)\n"
+      else:
+        o += "  for v in {fname}:\n"
+        put_tagged(&o, g, f, f.ty, f.num, "v", "    ")
+    elif has_presence(m, f):
+      o += "  if v = {fname}:\n"
+      put_tagged(&o, g, f, f.ty, f.num, "v", "    ")
+    elif f.label == "required":
+      put_tagged(&o, g, f, f.ty, f.num, fname, "  ")
+    else:
+      o += "  if {nonzero(g, f, fname)}:\n"
+      put_tagged(&o, g, f, f.ty, f.num, fname, "    ")
+  o += "\n"
+  # A oneof's field numbers, when a oneof's fields aren't consecutive.
+  for k in 0..m.oneofs.len:
+    o += "fn {m.oneof_vu[k]}_field(o: {m.oneof_vu[k]}) -> Int:\n  match o:\n"
+    for f in m.fields:
+      if f.oneof == k: o += "    {variant(g, m, f)}(_): return {f.num}\n"
+    o += "\n"
+  o += "fn {m.vu}_encode(m: {m.vu}) -> [Byte]:\n"
+  o += "  var w: [Byte] = []\n"
+  o += "  {m.vu}_write(&w, m)\n"
+  o += "  return w\n\n"
+  o += "fn {m.vu}_put(var w: [Byte], m: {m.vu}):\n"
+  o += "  let st = wire.begin(&w)\n"
+  o += "  {m.vu}_write(&w, m)\n"
+  o += "  wire.finish(&w, st)\n\n"
+  # Reading.
+  o += "fn {m.vu}_decode(bs: [Byte]) -> {m.vu} throws:\n"
+  o += "  var m = {m.vu}()\n"
+  o += "  var pos = 0\n"
+  o += "  {m.vu}_merge(bs, &pos, bs.len, &m)?\n"
+  o += "  return m\n\n"
+  o += "fn {m.vu}_get(bs: [Byte], var pos: Int, end: Int) -> {m.vu} throws:\n"
+  o += "  let e = wire.len_end(bs, &pos, end)?\n"
+  o += "  var m = {m.vu}()\n"
+  o += "  {m.vu}_merge(bs, &pos, e, &m)?\n"
+  o += "  return m\n\n"
+  o += "fn {m.vu}_merge(bs: [Byte], var pos: Int, end: Int, var m: {m.vu}) throws:\n"
+  o += "  while pos < end:\n"
+  o += "    let key = wire.varint(bs, &pos, end)?\n"
+  if m.fields.len == 0:
+    o += "    wire.skip(bs, &pos, end, key >>> 3, key & 7)?\n\n"
+    return
+  o += "    match key:\n"
+  for j in order:
+    let f = m.fields[j]
+    let fname = "m." + field_name(f.name)
+    let ind = "        "
+    if f.key != "":
+      let kf = Field(name: "key", num: 1, label: "", ty: f.key, kind: "scalar")
+      o += "      {key_of(f.num, 2)}:\n"
+      o += "{ind}let e = wire.len_end(bs, &pos, end)?\n"
+      o += "{ind}var k = {zero_scalar(f.key)}\n"
+      if f.kind == "msg":
+        o += "{ind}var v = {elem_type(g, f)}()\n"
+      elif f.kind == "enum":
+        o += "{ind}var v = {enum_default(g, f.ref)}\n"
+      else:
+        o += "{ind}var v = {zero_scalar(f.ty)}\n"
+      o += "{ind}while pos < e:\n"
+      o += "{ind}  let k2 = wire.varint(bs, &pos, e)?\n"
+      o += "{ind}  if k2 == {key_of(1, wire_type(f.key))}: k = {get_value(g, kf, f.key, "e", m.proto3)}\n"
+      o += "{ind}  elif k2 == {key_of(2, wt_of(f, f.ty))}: v = {get_value(g, f, f.ty, "e", m.proto3)}\n"
+      o += "{ind}  else: wire.skip(bs, &pos, e, k2 >>> 3, k2 & 7)?\n"
+      o += "{ind}{fname}[k] = v\n"
+      continue
+    let wt = wt_of(f, f.ty)
+    let val = get_value(g, f, f.ty, "end", m.proto3)
+    if f.label == "repeated":
+      o += "      {key_of(f.num, wt)}: {fname}.push({val})\n"
+      if is_packable(f):
+        o += "      {key_of(f.num, 2)}:\n"
+        o += "{ind}let e = wire.len_end(bs, &pos, end)?\n"
+        o += "{ind}while pos < e: {fname}.push({get_value(g, f, f.ty, "e", m.proto3)})\n"
+    elif f.oneof >= 0:
+      o += "      {key_of(f.num, wt)}: m.{field_name(m.oneofs[f.oneof])} = {variant(g, m, f)}({val})\n"
+    elif f.kind == "msg":
+      o += "      {key_of(f.num, wt)}:\n"
+      o += "{ind}if var s = {fname}:\n"
+      o += "{ind}  let e = wire.len_end(bs, &pos, end)?\n"
+      o += "{ind}  {g.msgs[f.ref].vu}_merge(bs, &pos, e, &s)?\n"
+      o += "{ind}else:\n"
+      o += "{ind}  {fname} = {val}\n"
+    else:
+      o += "      {key_of(f.num, wt)}: {fname} = {val}\n"
+  o += "      _: wire.skip(bs, &pos, end, key >>> 3, key & 7)?\n\n"
+
+fn variant(g: Gen, m: Msg, f: Field) -> Str:
+  return m.vu + "_" + camel(f.name)
+
+fn main(fs: Fs) throws:
+  let av = args()
+  var out = ""
+  var files: [Str] = []
+  var i = 1
+  while i < av.len:
+    if av[i] == "--out" and i + 1 < av.len:
+      out = av[i + 1] + ""
+      i += 2
+    else:
+      files.push(av[i] + "")
+      i += 1
+  if files.len == 0:
+    eprint("usage: vuprotoc [--out DIR] file.proto ...")
+    exit(2)
+  for path in files:
+    var g = Gen()
+    parse_file(fs, &g, path)?
+    resolve(&g, packages(fs, g)?)?
+    var o = "# Generated by vuprotoc from {path}. Don't edit.\n\nimport wire\n\n"
+    for e in g.enums: gen_enum(&o, g, e)
+    for m in g.msgs: gen_message(&o, g, m)
+    var base = path
+    let k = base.rfind("/")
+    if k >= 0: base = base[k + 1..]
+    if base.endswith(".proto"): base = base[..base.len - 6]
+    let dir = out if out != "" else dirname(path)
+    let target = dir + "/" + clean(base) + "_pb.vu"
+    fs.write(target, o)?
+    print(target)
+
+# The package of each file read (parsed again, cheaply, for its `package` line).
+fn packages(fs: Fs, g: Gen) -> [Str] throws:
+  var pk: [Str] = []
+  for f in g.files:
+    let src = fs.read(f) else ""
+    let toks = lex(src, f)?
+    for i in 0..toks.len:
+      if toks[i].k == "id" and toks[i].v == "package" and i + 1 < toks.len:
+        pk.push(toks[i + 1].v + "")
+        break
+  return pk
