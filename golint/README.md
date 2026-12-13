@@ -618,6 +618,7 @@ nilnil, nlreturn, noctx, noinlineerr, nonamedreturns, nosprintfhostport, paralle
 prealloc, promlinter, protogetter, reassign, recvcheck, rowserrcheck, sloglint, spancheck,
 sqlclosecheck, tagalign, tagliatelle, testableexamples, testifylint, testpackage, thelper,
 tparallel, unqueryvet, usestdlibvars, usetesting, varnamelen, wastedassign, wrapcheck, wsl_v5,
+wsl (the deprecated v4, with golangci-lint's deprecation warnings and suggested wsl_v5 settings),
 zerologlint (nilerr, noctx, tparallel, rowserrcheck, sqlclosecheck, nilnesserr and zerologlint on
 the same SSA, wastedassign on its own naive build of it).
 
@@ -869,7 +870,5 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 - ineffassign's `check-escaping-errors: true`: the same warning.
 - unqueryvet's `check-n1`, `check-sql-injection`, `check-tx-leaks` and `custom-rules`: the same
   warning.
-- wsl (golangci-lint's deprecated v4 linter; wsl_v5 is ported): enabling it gives the
-  skipped-linter warning.
 - The linters list lacks 2.14's clickhouselint and gomodguard_v2 and names exhaustruct where 2.14
   has exhaustruct_v5.

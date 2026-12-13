@@ -98,6 +98,11 @@ generated tables, `t2_strcase` an ettle/strcase v0.2.0 port). `tail2.vu` is the 
   varnamelen), `build_err` (thelper's all-off fatal). `missing(c)` names settings not implemented
   (unqueryvet's N+1/injection/tx-leak checks), printed with the skipped-linter warning.
 - `needs_resolve(c)`: linters that read go/parser's object resolution (`p.pobj`, `p.pdecl`).
+- wsl (v4.7.0, the deprecated linter) is `t2_wsl4.vu`: wsl.go's processor on fparse's go/ast tree,
+  file by file, with ast.NewCommentMap rooted at each block or case it looks at (every comment of
+  the file is mapped: the ones before the root go to the root). Its deprecation warnings
+  (`migration_warnings`, `suggestion`) are main's `deprecated_pairs`; the `[linter]` ones go to
+  stderr only (tag `!linter`), as golangci-lint's JSON Warnings don't keep them.
 - contextcheck is `t2_ctxcheck.vu` (an SSA linter of tail2's): run on the linted package's S; an
   imported package's facts (only the invalid ones: key, call chain) come from `tc.Prog.pfacts` keyed
   `"C\n"` + its path, computed by `dep_facts` on `depbody.package_body`'s checked copy with its own
