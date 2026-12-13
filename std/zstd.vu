@@ -695,6 +695,37 @@ fn seq_table(fse: [Int], base: [Int], extra: [Int]) -> [Int]:
     t[u] = base[s] << 32 | extra[s] << 24 | (e >> 8 & 255) << 16 | (e >>> 16 & 65535)
   return t
 
+# A sequence decoding table built in place (as fse_table, then seq_table, in one pass over t: the
+# spread symbols first, then each entry): t keeps its 512 entries from block to block.
+fn seq_build(var t: [Int], norm: [Int], al: Int, base: [Int], extra: [Int]) throws:
+  if t.len < 512: t = [0] * 512
+  let size = 1 << al
+  var next = [0] * norm.len
+  var high = size - 1
+  for s in 0..norm.len:
+    if norm[s] == -1:
+      t[high] = s
+      high -= 1
+      next[s] = 1
+    else:
+      next[s] = norm[s]
+  let step = (size >> 1) + (size >> 3) + 3
+  let mask = size - 1
+  var pos = 0
+  for s in 0..norm.len:
+    for i in 0..norm[s]:
+      t[pos & 511] = s
+      pos = (pos + step) & mask
+      while pos > high: pos = (pos + step) & mask
+  if pos != 0: fail "corrupted FSE table"
+  for u in 0..size:
+    let s = t[u & 511]
+    let x = next[s]
+    next[s] = x + 1
+    if x <= 0: fail "corrupted FSE table"
+    let nb = al - highbit(x)
+    t[u & 511] = base[s] << 32 | extra[s] << 24 | nb << 16 | ((x << nb) - size)
+
 fn of_base() -> [Int]:
   return [1 << i for i in 0..32]
 
@@ -731,19 +762,19 @@ fn one_table(data: Str, at: Int, hi: Int, mode: Int, kind: Int, var t: [Int], pr
       al = 5
     elif kind == 2:
       norm = ml_default()
-    t = seq_table(fse_table(norm, al)?, base, extra)
+    seq_build(&t, norm, al, base, extra)?
     return (at, al)
   if mode == 1:
     if at >= hi: fail "truncated sequences"
     let s = int(data[at])
     if s > maxsym: fail "corrupted sequences"
-    t = [0] * 512
+    if t.len < 512: t = [0] * 512
     t[0] = base[s] << 32 | extra[s] << 24
     return (at + 1, 0)
   if mode == 2:
     var norm: [Int] = []
     let (al, end) = ncount(data, at, hi, maxsym, maxlog, &norm)?
-    t = seq_table(fse_table(norm, al)?, base, extra)
+    seq_build(&t, norm, al, base, extra)?
     return (end, al)
   if t.len == 0: fail "no sequence table to repeat"
   return (at, prev_log)
@@ -808,6 +839,7 @@ fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, b
   var r2 = f.rep2
   var r3 = f.rep3
   var bad = ""
+  let reach = [16, 16, 16, 18, 16, 20, 18, 21, 16, 18, 20, 22, 24, 26, 28, 30]
   var k = 0
   while k < nseq:
     k += 1
@@ -880,19 +912,17 @@ fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, b
         r1 = off
     # the literals, then the match: copies of 16 bytes at a time may write past the end (the room
     # past the block is there for it); later copies overwrite what they wrote
-    let m = n + ll + ml
-    if lp + ll > lend:
-      bad = "corrupted sequences: too many literals"
-      break
-    if m > limit:
-      bad = "corrupted sequences: block too large"
-      if f.max > 0 and m > f.max: bad = "the result is longer than {f.max} bytes"
+    let m = n +% ll +% ml
+    if lp +% ll > lend or m > limit:
+      if lp + ll > lend: bad = "corrupted sequences: too many literals"
+      elif f.max > 0 and m > f.max: bad = "the result is longer than {f.max} bytes"
+      else: bad = "corrupted sequences: block too large"
       break
     out.copy_within(n, lp, 16)
-    if ll > 16: out.copy_within(n + 16, lp + 16, ll - 16)
-    n += ll
-    lp += ll
-    if off > n - start:
+    if ll > 16: out.copy_within(n +% 16, lp +% 16, ll -% 16)
+    n +%= ll
+    lp +%= ll
+    if off > n -% start:
       bad = "corrupted sequences: offset too far back"
       break
     if off >= 16:
@@ -902,16 +932,17 @@ fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, b
         i +%= 16
         if i >= m: break
     else:
-      # a pattern shorter than 16 bytes, repeated: byte by byte until it is 16 or more behind
-      let d = off * ((15 + off) / off)
+      # a pattern shorter than 16 bytes, repeated: byte by byte until it is 16 or more behind (d,
+      # the smallest multiple of off that is), then 16 at a time from d back
+      let d = reach[off & 15]
       var i = n
-      let pre = min(m, n + d - off)
+      let pre = min(m, n +% d -% off)
       while i < pre:
-        out[i] = out[i - off]
-        i += 1
+        out[i] = out[i -% off]
+        i +%= 1
       while i < m:
-        out.copy_within(i, i - d, 16)
-        i += 16
+        out.copy_within(i, i -% d, 16)
+        i +%= 16
     n = m
   swap(&llt, &f.ll)
   swap(&oft, &f.of)
