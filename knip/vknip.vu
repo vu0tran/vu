@@ -1019,7 +1019,7 @@ fn dep_location(manifest_str: Str, section: Str, name: Str) -> [Int]:
 
 fn tsconfig_chain(var p: Proj, fs: Fs, path: Str, var opts_: {Str: Value}, var top: {Str: Value}, depth: Int):
   if depth > 8: return
-  let v = pkg.read_json(fs, fspath(p, path))
+  let v = resolve.read_json(p.rs, fs, fspath(p, path))
   if not pkg.is_obj(v): return
   let dir = resolve.dirname(path)
   let ex = pkg.get(v, "extends")
@@ -1034,7 +1034,7 @@ fn tsconfig_chain(var p: Proj, fs: Fs, path: Str, var opts_: {Str: Value}, var t
       if pdir != "":
         let sub = e[name.len..e.len]
         if sub == "":
-          let m = pkg.read_json(fs, fspath(p, resolve.join(pdir, "package.json")))
+          let m = resolve.read_json(p.rs, fs, fspath(p, resolve.join(pdir, "package.json")))
           var tsc = pkg.str_of(pkg.get(m, "tsconfig"))
           if tsc == "": tsc = "tsconfig.json"
           target = resolve.join(pdir, tsc)
@@ -1342,7 +1342,7 @@ fn load_dep_meta(var p: Proj, fs: Fs):
   for name in names:
     let pdir = resolve.find_package(&p.rs, fs, name, dir)
     var m = json.Null
-    if pdir != "": m = pkg.read_json(fs, fspath(p, resolve.join(pdir, "package.json")))
+    if pdir != "": m = resolve.read_json(p.rs, fs, fspath(p, resolve.join(pdir, "package.json")))
     if not pkg.is_obj(m):
       if opts.has(p.ws[wi].opt_deps, name): p.ws[wi].uninstalled_opt.push(name + "")
       continue
@@ -5772,7 +5772,7 @@ fn typescript_configs(var p: Proj, fs: Fs, queue0: [Str]):
     # (extends and references go through knip's input handler: gitignored files are skipped)
     if k > queue0.len and is_ignored_path(p, f, false): continue
     config_entry(&p, f)
-    let v = pkg.read_json(fs, fspath(p, f))
+    let v = resolve.read_json(p.rs, fs, fspath(p, f))
     if not pkg.is_obj(v): continue
     let dir = resolve.dirname(f)
     for e in pkg.strs(pkg.get(v, "extends")):
@@ -6239,17 +6239,21 @@ fn worker(fs: Fs, os: Os, ffi: Ffi, timed: Bool, own root: Str, own tags: [Str],
 
 # (the speculative parse) a worker that takes its files from term.job_next: in order, but the ones a
 # wave waits for first
-fn spec_worker(fs: Fs, os: Os, ffi: Ffi, own root: Str, own tags: [Str], own files: [Str], own res: Chan[Done]):
+# (the files' paths come from the queue: a copy of the list for each worker was 10 copies of 30,000
+# paths on a large monorepo)
+fn spec_worker(fs: Fs, os: Os, ffi: Ffi, own root: Str, own tags: [Str], own res: Chan[Done]):
   var kw = scan.keywords()
   var t = ast.new_ast()
   while true:
     term.yield_if_ready(ffi)
     let i = term.job_next(ffi)
-    if i < 0 or i >= files.len: return
+    if i < 0: return
+    let path = term.job_path(ffi, i)
     var tm: [Float] = []
-    let src = term.take(ffi, files[i])
-    if not (src.len == 1 and src[0] == 0): res.send(Done(i, analyze_src(files[i], "", src, &kw, &t, tags, fn() => 0.0, &tm), []))
-    else: res.send(Done(i, read_file(fs, root, files[i], "", "", &kw, &t, tags), []))
+    var src = term.job_text(ffi)
+    if src.len == 1 and src[0] == 0: src = term.take(ffi, path)
+    if not (src.len == 1 and src[0] == 0): res.send(Done(i, analyze_src(path, "", src, &kw, &t, tags, fn() => 0.0, &tm), []))
+    else: res.send(Done(i, read_file(fs, root, path, "", "", &kw, &t, tags), []))
 
 # Reads a batch of files (on all cores when there are several), from the cache where it has them.
 fn read_batch_c(fs: Fs, os: Os, ffi: Ffi, timed: Bool, var tms: [[Float]], root: Str, paths: [Str], comps: [Str], pres: [Str], jobs_n: Int, var kw: {Str: Int}, var t: ast.Ast, tags: [Str], var c: kcache.Cache) -> [Raw]:
@@ -6662,6 +6666,7 @@ fn res_worker_b(fs: Fs, ffi: Ffi, slot: Int, own r0: Resolver, own jc: Chan[RJob
 fn res_loop(fs: Fs, ffi: Ffi, var r: Resolver, jc: Chan[RJob], rc: Chan[RDone]):
   r.lister = own fn(d: Str) => term.list(ffi, d)?
   r.kind = own fn(x: Str) => term.kind(ffi, x)
+  r.reader = own fn(x: Str) => term.read_meta(ffi, x)?
   while true:
     let j = jc.recv() else break
     var out: [Res] = []
@@ -9560,6 +9565,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   p.kind = own fn(x: Str) => term.kind(ffi, x)
   p.rs.lister = own fn(d: Str) => term.list(ffi, d)?
   p.rs.kind = own fn(x: Str) => term.kind(ffi, x)
+  p.rs.reader = own fn(x: Str) => term.read_meta(ffi, x)?
   p.realp = own fn(x: Str) => term.realpath(ffi, x)
   if not opts.flag(a, "watch"): term.prelist(ffi, fspath(p, ""))
   # --cache: the configs' values from an earlier run, reused while everything they depended on is the
@@ -9750,11 +9756,15 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   b.knip616 = p.knip616
   if p.config_file != "": add_entry(&b, p.config_file, true, true)
   let cli_inc_entry = opts.flag(a, "include-entry-exports")
+  # (the dependencies' package.json files are read after the project's files start being read ahead,
+  # below: they are first needed by the workspaces' entries, and the walk doesn't need them; timed in
+  # place with --performance)
+  let meta_late = not p.pf.timerify
   for wi in 0..p.ws.len:
     if not p.ws[wi].has_manifest: continue
     p.cur = wi
     p.ws[wi].inc_entry = cli_inc_entry
-    if p.report_deps:
+    if p.report_deps and not meta_late:
       let t_meta = pt(p)
       load_dep_meta(&p, fs)
       pe(&p, "getMetaDataFromPackageJson", t_meta)
@@ -9844,8 +9854,14 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   sjc.close()
   if spec_on:
     term.readahead(ffi, root, spec_files)
-    term.jobs_init(ffi, spec_files.len)
-    for _ in 0..jobs: spawn spec_worker(fs, os, ffi, root + "", sc(spec_tags), sc(spec_files), spec_rc)
+    term.jobs_init(ffi, spec_files)
+    for _ in 0..jobs: spawn spec_worker(fs, os, ffi, root + "", sc(spec_tags), spec_rc)
+  if p.report_deps and meta_late:
+    for wi in 0..p.ws.len:
+      if not p.ws[wi].has_manifest: continue
+      p.cur = wi
+      load_dep_meta(&p, fs)
+  ph(os, "dep_meta")
   # (with cores to spare: node loads the configs on a thread of its own while the files read so far
   # have their imports resolved, by resolver threads with a copy of the resolver as it is now; the
   # node thread ends the speculative channel with a Done of index -1 when the configs are in)
