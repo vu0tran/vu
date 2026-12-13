@@ -1,0 +1,19 @@
+# attack: in a length copy (3), reads at j - a with a from a parameter: in range for a = 0, and for a = 1 the first pass reads index -1, so its guard can't go
+# expect: panic index -1 out of bounds for a list of length 3
+type P:
+  x: Int
+
+fn start() -> [P]:
+  return [P(1), P(2), P(3)]
+
+fn behind(ps: [P], a: Int) -> Int:
+  var s = 0
+  for i in 0..ps.len:
+    for j in i..ps.len:
+      s += ps[j - a].x
+  return s
+
+fn main():
+  let ps = start()
+  print("{behind(ps, 0)}")
+  print("{behind(ps, 1)}")
