@@ -1172,12 +1172,17 @@ fn assignment_layout(var p: P, n: Int, own left: Doc, op: Str, right: Int, own r
   # a = b = c chains
   if kr == ast.N_BINARY and p.t.nd[r].f == scan.T_ASSIGN:
     return grp(cat([grp(left), tx(op), grp(ind(cat([ln(), rd])))]))
-  if is_complex_destructuring(p, n):
-    return grp(cat([left, tx(op + " "), grp(rd)]))
   if is_arrow_chain(p, r):
     return cat([grp(left), tx(op), grp(cat([tx(" "), rd]))])
+  # break-lhs: complex destructuring, a declarator's complex type annotation, an arrow function
+  # assigned to a breakable left side
+  let lb = pdoc.can_break(left)
+  if is_complex_destructuring(p, n) or complex_type_annotation(p, n) or (k(p, n) == ast.N_DECL and kr == ast.N_ARROW and lb):
+    return grp(cat([left, tx(op + " "), grp(rd)]))
   if break_after_op(p, r, short_key):
     return grp(cat([grp(left), tx(op), grp(ind(cat([ln(), rd])))]))
+  if k(p, n) == ast.N_TYPEALIAS and complex_type_params(p, p.t.nd[n].a):
+    return grp(cat([left, tx(op + " "), grp(rd)]))
   if never_break_after_op(p, r, short_key):
     return grp(cat([grp(left), tx(op + " "), rd]))
   # fluid
@@ -1387,7 +1392,7 @@ fn type_args(var p: P, l: Int) -> Doc:
   for x in xs: printed.push(pr(&p, x))
   if xs.len == 1:
     let kx = k(p, xs[0])
-    if kx == ast.N_TKW or kx == ast.N_TOBJ or kx == ast.N_TREF and cnt(p, p.t.nd[xs[0]].b) == 0 or kx == ast.N_TLIT or (kx == ast.N_TUNION and should_hug_union(p, xs[0])):
+    if kx == ast.N_TKW or kx == ast.N_TOBJ or kx == ast.N_TMAPPED or kx == ast.N_TREF and cnt(p, p.t.nd[xs[0]].b) == 0 or kx == ast.N_TLIT or (kx == ast.N_TUNION and should_hug_union(p, xs[0])):
       return cat([tx("<"), copy(printed[0]), tx(">")])
   return grp(cat([tx("<"), ind(cat([sl(), pdoc.djoin(cat([tx(","), ln()]), printed)])), sl(), tx(">")]))
 
@@ -2976,7 +2981,7 @@ fn pr_union(var p: P, n: Int) -> Doc:
   code.push(pdoc.djoin(cat([ln(), tx("| ")]), printed))
   let c = cat(code)
   # inside an array type or other wrapper: parenthesized by needs_parens
-  if kp == ast.N_TARRAY or kp == ast.N_TOP or kp == ast.N_TINDEXED:
+  if kp == ast.N_TARRAY or kp == ast.N_TOP or kp == ast.N_TINDEXED or type_needs_parens(p, n, par):
     return grp(cat([ind(c), sl()]))
   if should_indent: return grp(ind(c))
   return grp(c)
@@ -3206,7 +3211,8 @@ fn type_needs_parens(p: P, n: Int, par: Int) -> Bool:
   if kp == ast.N_TINDEXED and un(p, p.t.nd[par].a) == n: return true
   if kn == ast.N_TFUNC or kn == ast.N_TCOND:
     if kp == ast.N_TUNION or kp == ast.N_TINTER: return true
-    if kp == ast.N_TCOND and (un(p, p.t.nd[par].a) == n or un(p, p.t.nd[par].b) == n): return true
+    if kp == ast.N_TCOND and un(p, p.t.nd[par].a) == n: return true
+    if kp == ast.N_TCOND and un(p, p.t.nd[par].b) == n and kn == ast.N_TCOND: return true
   if kn == ast.N_TUNION and (kp == ast.N_TINTER or kp == ast.N_TUNION): return true
   if kn == ast.N_TINTER and kp == ast.N_TUNION: return true
   if kn == ast.N_TINFER and kp == ast.N_TREST: return false
@@ -3574,4 +3580,24 @@ fn has_type_args(p: P, t0: Int) -> Bool:
   if k(p, t) == ast.N_TFUNC:
     let sg = p.t.nd[t].b
     return sg > 0 and cnt(p, p.t.nd[sg].a) > 0
+  return false
+
+# isComplexTypeAnnotation: a declarator's annotation with several type arguments, one generic or conditional
+fn complex_type_annotation(p: P, n: Int) -> Bool:
+  if k(p, n) != ast.N_DECL or p.t.nd[n].b <= 0: return false
+  let t = un(p, p.t.nd[n].b)
+  if k(p, t) != ast.N_TREF: return false
+  let xs = items(p, p.t.nd[t].b)
+  if xs.len <= 1: return false
+  for x in xs:
+    let ux = un(p, x)
+    if (k(p, ux) == ast.N_TREF and cnt(p, p.t.nd[ux].b) > 0) or k(p, ux) == ast.N_TCOND: return true
+  return false
+
+# isComplexTypeAliasParams: several type parameters, one with a constraint or a default
+fn complex_type_params(p: P, l: Int) -> Bool:
+  let xs = items(p, l)
+  if xs.len <= 1: return false
+  for x in xs:
+    if p.t.nd[x].a > 0 or p.t.nd[x].b > 0: return true
   return false

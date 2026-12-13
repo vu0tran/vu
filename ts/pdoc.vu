@@ -326,6 +326,34 @@ fn will_break(d: Doc) -> Bool:
     DBreakParent: return true
     DNone: return false
 
+# canBreak: a line anywhere in it
+fn can_break(d: Doc) -> Bool:
+  match d:
+    DText(_): return false
+    DCat(xs), DFill(xs):
+      for x in xs:
+        if can_break(x): return true
+      return false
+    DGroup(c, _, _, states):
+      for x in c:
+        if can_break(x): return true
+      if states.len > 0: return can_break(states[0])
+      return false
+    DIndent(c), DAlign(_, c), DIndentIfBreak(c, _), DLSuffix(c):
+      for x in c:
+        if can_break(x): return true
+      return false
+    DLine(_): return true
+    DIfBreak(b, fl, _):
+      for x in b:
+        if can_break(x): return true
+      for x in fl:
+        if can_break(x): return true
+      return false
+    DLSBound: return false
+    DBreakParent: return false
+    DNone: return false
+
 fn flat1(var d: Docs, c: [Doc]) -> Int:
   if c.len == 0: return 0
   return flatten(&d, c[0])
