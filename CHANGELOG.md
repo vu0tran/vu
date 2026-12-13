@@ -18486,7 +18486,7 @@ client libraries) work against it: `vu build redis/main.vu -o vuredis && ./vured
   client always has room for its one reply, and a subscriber whose outbox (256 messages) is full is
   dropped, as Redis drops a client over its output-buffer limit.
 - **Tests**: `tests/run_redis.py` (raw sockets) checks 60 replies against Redis's documentation, and
-  when `redis-server` is installed runs about 230 commands, KEYS/SCAN patterns, inline requests and
+  when `redis-server` is installed runs 202 commands, KEYS/SCAN patterns, inline requests and
   protocol errors against both servers and requires the same bytes (scores included: Redis 7's
   `fpconv_dtoa` format). Then pipelining (5,000 commands in one write), a request sent byte by byte,
   a 3 MB value, expiry, QUIT, pub/sub, a subscriber that stops reading (dropped; the others get all
