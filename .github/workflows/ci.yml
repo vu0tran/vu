@@ -1,6 +1,6 @@
 # Every push: the tests on Linux (x86-64, ARM64) and macOS (ARM64), as parallel jobs per platform:
-#   core      the compiler from its seed and to a fixed point, the examples, the targeted tests (several
-#             at a time), libraries
+#   core      the compiler from its seed and to a fixed point, the examples, memoization, libraries
+#   targeted1-4  the targeted tests (several at a time), a quarter each
 #   services  PostgreSQL and the backend modules (Linux), std/ai against fake model APIs
 #   mcp       the MCP filesystem, time, SQLite and git servers against their references
 #   fetch     the MCP fetch server against its reference (Linux)
@@ -15,23 +15,59 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  # The test matrix. A pull request runs only the groups its changed files need (tests/ci_select.py:
+  # docs only, none; only tool folders such as golint/ and ts/, core; anything else, every group), and
+  # a draft runs at most core on Linux x86-64 (agents open many drafts, and each full matrix would fill
+  # the plan's concurrent jobs). Marking a draft ready, a push to main and a manual run get the full
+  # matrix, with the same job names. (The targeted tests run as 4 jobs and the split builds as 3, with
+  # run_split.sh dealing its checks to all 3, so a run takes as long as its longest group, not the sum.)
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      m: ${{ steps.m.outputs.m }}
+      any: ${{ steps.m.outputs.any }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: m
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+        run: |
+          g=all
+          if [ "$EVENT" = pull_request ]; then g=$(python3 tests/ci_select.py "$BASE") || g=all; fi
+          echo "groups: $g (draft: $DRAFT)"
+          G="$g" python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os
+          full = ["core", "services", "mcp", "fetch", "split", "targeted1", "targeted2", "targeted3", "targeted4", "split2", "split3"]
+          g = os.environ["G"]
+          groups = full if g == "all" else [x for x in json.loads(g) if x in full]
+          oses = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]
+          if os.environ.get("DRAFT") == "true":
+              groups = [x for x in groups if x == "core"]
+              oses = ["ubuntu-24.04"]
+          m = {"os": oses, "group": groups or ["core"]}
+          if "macos-15" in oses and "fetch" in groups:
+              m["exclude"] = [{"os": "macos-15", "group": "fetch"}]
+          print("m=" + json.dumps(m, separators=(",", ":")))
+          print("any=" + ("true" if groups else "false"))
+          PY
   test:
     name: ${{ matrix.group }} (${{ matrix.os }})
+    needs: matrix
+    if: needs.matrix.outputs.any == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-        # (the targeted tests and the split builds are the longest steps: each runs as 3 jobs, so the run
-        # takes as long as the longest of the others, not their sum)
-        group: [core, services, mcp, fetch, split, targeted2, targeted3, split2, split3]
-        exclude:
-          - os: macos-15
-            group: fetch
-    runs-on: ${{ matrix.os }}
+      matrix: ${{ fromJSON(needs.matrix.outputs.m) }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
     env:
       VU_CACHE: ${{ github.workspace }}/../vu-cache
     steps:
@@ -75,9 +111,9 @@ jobs:
           ./vu run examples/nbody.vu 1000
           ./vu run --release examples/fannkuch.vu 8
       - name: Targeted tests
-        if: matrix.group == 'core' || startsWith(matrix.group, 'targeted')
+        if: startsWith(matrix.group, 'targeted')
         run: |
-          case "${{ matrix.group }}" in core) export SHARD=1/3 ;; targeted2) export SHARD=2/3 ;; targeted3) export SHARD=3/3 ;; esac
+          g="${{ matrix.group }}"; export SHARD="${g#targeted}/4"   # targeted1 .. targeted4
           # (AddressSanitizer is slow on the ARM runners: two allocation-heavy tests take 40-50 s there
           # with it, 0.08 s without; measured in CI. They get more time there.)
           [ "${{ runner.arch }}" = ARM64 ] && export VU_TARGETED_TIMEOUT=120
