@@ -18392,3 +18392,52 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## List built-ins: `x in` a Byte or Bool list by memchr, min/max of Floats without a branch per element (branch vu-idea-lists)
+
+The goal was faster list built-ins across the board. Most of them already were: sorts are radix sorts
+(parallel from 2^18 elements, merge sort for `by:`), `x in` an Int or Float list compares blocks of 32
+without a branch, `min`/`max` of Ints and Bytes vectorize, `join` sizes its result first and copies
+straight in, and slices and `[x] * n` copy with memcpy. Vu has no `.reverse`, `.index`, `.extend` or list
+`+`. Two built-ins were still a branch per element, and they changed:
+
+- `x in xs` for `[Byte]` and `[Bool]` (one byte each) is a memchr (`vu_has_u8`), instead of a loop with
+  a test and a break per element.
+- `min(xs)` / `max(xs)` of a `[Float]` of 16 or more elements: `max` checks for a NaN in one vectorized
+  pass (the first NaN is the answer: NaN sorts after every number), then `fmax` over the list
+  (vectorized: `fmaxnm` on arm64), then the first place of that value, found in blocks of 32 compared
+  without a branch; `min` the same with `fmin` (which skips NaNs; a list of only NaNs gives its first).
+  `==` finds -0.0 and 0.0 alike, as the order has them equal, so the first of them is still the
+  answer. Shorter lists keep the plain loop.
+
+Measured (instructions retired, `/usr/bin/time -l`, median of 5 runs alternated before/after, on a loaded
+M1 Max; the before compiler is origin/main's):
+
+| program | before | after | |
+|---|---|---|---|
+| micro: 60,000 `x in` a 4,000-element `[Byte]`/`[Bool]` | 830 M | 93 M | 0.11x |
+| micro: 20,000 `max` and `min` of a 4,000-element `[Float]` | 1,627 M | 788 M | 0.48x |
+| micro: the same with 10 elements (the plain loop) | 16.9 M | 17.1 M | same (setup dominates) |
+| `vuc check compiler/vuc.vu` | 1,926 M | 1,922 M | 0.998x |
+| `examples/render.vu 96 8` | 390 M | 390 M | 1.000x |
+| vlint on `ts/probes` (9 runs) | 685 M | 677 M | 0.988x (noise: its threads vary it by 15%) |
+
+The real programs barely use these built-ins in hot loops, so they're unchanged: this helps programs
+that search byte or flag lists, or take min/max of float lists, and nothing else measured.
+
+Attack rounds (expected values from Python models):
+1. `5466_minmax_float_vec`: min and max of 480 Float lists of 1 to 257 elements (around 16 and 32)
+   drawn from 0.0, -0.0, both infinities, NaN and numbers, some all zeros, all NaNs, no NaNs, only
+   zeros and NaNs, against a Python model of Vu's order (NaN last, -0.0 equal to 0.0, the first kept),
+   compared by a SHA-256 of every result. A first version of the test was wrong (`x.copysign(1.0)`
+   for the sign of x; the model used the other order): my mistake, not a finding.
+   `5467_in_byte_bool`: `in` on Byte and Bool lists of every length 0 to 69 for all 256 Bytes, views of
+   slices (including empty ones), the hit last in 101 elements, 0 and 255. Found nothing.
+2. `5468_in_byte_places`: the lists as struct fields, read-only parameters, an element of a list of
+   lists, an empty inner list, `not (x in ...)`, a literal list of a field. Found nothing.
+
+All three pass `tests/try.sh` (ASan/UBSan/LSan the same output, the C audited with the gate's
+warnings: none), and the targeted tests that use Byte or Bool lists, `min`/`max` of lists, sorts and
+`in` pass. Not checked: the full gate (not run on a machine shared by 20 agents), gcc on Linux
+(whether it vectorizes `fmax` without -ffast-math: the results don't depend on it), arm64 Linux and
+x86-64 instruction counts.

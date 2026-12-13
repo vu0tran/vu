@@ -1888,6 +1888,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
         var f = "vu_has_i64"
         if et == "Float": f = "vu_has_f64"
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + f + "(" + lv + "->data, " + lv + "->len, " + xv + "); }})"
+      # (Bytes and Bools, one byte each: memchr, vu_has_u8)
+      if et == "Byte" or et == "Bool":
+        scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " vu_has_u8(" + lv + "->data, " + lv + "->len, (uint8_t)" + xv + "); }})"
       # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
       let lx = lix_of(g, e.kids[1])
       if lx != "":
