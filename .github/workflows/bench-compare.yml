@@ -26,7 +26,9 @@ jobs:
         run: |
           sudo apt-get install -y -q libssl-dev >/dev/null
           git clone -q --depth 1 https://github.com/hanabi1224/Programming-Language-Benchmarks "$RUNNER_TEMP/plb"
-          cargo new -q "$RUNNER_TEMP/mbrs" && cd "$RUNNER_TEMP/mbrs" && echo 'md5 = "0.7"' >> Cargo.toml && cargo build -q --release
+          # (mandelbrot's Rust links the md5 crate: a project that uses it, or cargo builds nothing of it)
+          cargo new -q "$RUNNER_TEMP/mbrs" && cd "$RUNNER_TEMP/mbrs" && echo 'md5 = "0.7"' >> Cargo.toml
+          echo 'fn main() { println!("{:x}", md5::compute(b"")); }' > src/main.rs && cargo build -q --release
       - name: Build the compiler from the seed
         run: ./vu version
       - name: Measure

@@ -46,8 +46,11 @@ for b in "${names[@]}"; do
   langs="c cpp rs go vu"
   # binary-trees also as C with Vu's allocator (a free list and big chunks): what's left is the language
   if [ "$b" = binarytrees ]; then gcc $cflags bt_pool.c -o "$d/c_pool" || exit 1; langs="c c_pool cpp rs go vu"; fi
+  # (the threaded ones pinned to that many cores where taskset exists: snt.rs and mbt.rs start a thread a
+  # core whatever OMP_NUM_THREADS says, so on a 4-core machine they'd get twice the others' cores)
+  pin=""; [ $threads != 1 ] && command -v taskset >/dev/null && pin="taskset -c 0-$((threads - 1))"
   for l in $langs; do
     if [ "$("$d/$l" $arg | md5sum)" != "$want" ]; then echo "$l: output differs from Vu's"; continue; fi
-    python3 timeit.py "$l" "$d/$l" $arg
+    python3 timeit.py "$l" $pin "$d/$l" $arg
   done
 done
