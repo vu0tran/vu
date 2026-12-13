@@ -1,0 +1,709 @@
+# wsl (bombsimon/wsl v4.7.0, golangci-lint's deprecated "wsl"): the processor of wsl.go on go/ast's
+# tree (fparse), with its comment maps (ast.NewCommentMap rooted at the statement or block it is asked
+# about, over every comment of the file). Results are kept by the position they're reported at: the
+# first reason wins, later fix ranges are added (each fix range becomes "\n").
+
+import pkg
+import cfg
+import fparse
+import gosec
+import doc
+import t2
+import scan
+from fparse import FT
+
+const R_ANON_SWITCH = "anonymous switch statements should never be cuddled"
+const R_APPEND = "append only allowed to cuddle with appended value"
+const R_ASSIGNS = "assignments should only be cuddled with other assignments"
+const R_ENDS_WS = "block should not end with a whitespace (or comment)"
+const R_STARTS_WS = "block should not start with a whitespace"
+const R_CASE_CUDDLY = "case block should end with newline at this size"
+const R_DEFER_OTHER = "defer statements should only be cuddled with expressions on same variable"
+const R_EXPR_NON_ASSIGNED = "only cuddled expressions if assigning variable or using from line above"
+const R_EXPR_BLOCK = "expressions should not be cuddled with blocks"
+const R_EXPR_DECL_RET = "expressions should not be cuddled with declarations or returns"
+const R_FOR_WITHOUT_USE = "for statements should only be cuddled with assignments used in the iteration"
+const R_FOR_NO_COND = "for statement without condition should never be cuddled"
+const R_GO_FUNC = "go statements can only invoke functions assigned on line above"
+const R_MULTILINE_BRANCH = "branch statements should not be cuddled if block has more than two lines"
+const R_MUST_CUDDLE_ERR = "if statements that check an error must be cuddled with the statement that assigned the error"
+const R_NEVER_DECL = "declarations should never be cuddled"
+const R_RETURN_2 = "return statements should not be cuddled if block has more than two lines"
+const R_IF_ASSIGN = "if statements should only be cuddled with assignments"
+const R_IF_USED = "if statements should only be cuddled with assignments used in the if statement itself"
+const R_ONE_DEFER = "only one cuddle assignment allowed before defer statement"
+const R_ONE_FOR = "only one cuddle assignment allowed before for statement"
+const R_ONE_GO = "only one cuddle assignment allowed before go statement"
+const R_ONE_IF = "only one cuddle assignment allowed before if statement"
+const R_ONE_RANGE = "only one cuddle assignment allowed before range statement"
+const R_ONE_SWITCH = "only one cuddle assignment allowed before switch statement"
+const R_ONE_TSWITCH = "only one cuddle assignment allowed before type switch statement"
+const R_RANGE_WITHOUT_USE = "ranges should only be cuddled with assignments used in the iteration"
+const R_SHORT_DECL = "short declaration should cuddle only with other short declarations"
+const R_SWITCH_WITHOUT_USE = "switch statements should only be cuddled with variables switched"
+const R_TSWITCH_WITHOUT_USE = "type switch statements should only be cuddled with variables switched"
+
+type Conf:
+  strict_append: Bool
+  assign_call: Bool
+  assign_anything: Bool
+  multiline_assign: Bool
+  case_limit: Int
+  trailing_comment: Bool
+  separated_leading: Bool
+  cuddle_decl: Bool
+  with_calls: [Str]
+  with_rhs: [Str]
+  used_in_block: Bool
+  force_err: Bool
+  err_names: [Str]
+  exclusive_short: Bool
+
+type P:
+  cf: Conf
+  at: [Int]                 # report positions, in the order first reported
+  idx: {Int: Int}           # position -> its index in at
+  reason: [Str]
+  fs: [[Int]]               # per result: fix range starts
+  fe: [[Int]]               # and ends
+  cpos: [Int] = []          # the file's comment groups: start, end, and their lines
+  cend: [Int] = []
+  cline: [Int] = []
+  celine: [Int] = []
+
+fn conf(c: cfg.Cfg) -> Conf:
+  let l = "wsl"
+  return Conf(t2.sbool(c, l, "strict-append", true), t2.sbool(c, l, "allow-assign-and-call", true), t2.sbool(c, l, "allow-assign-and-anything", false), t2.sbool(c, l, "allow-multiline-assign", true), t2.sint(c, l, "force-case-trailing-whitespace", 0), t2.sbool(c, l, "allow-trailing-comment", false), t2.sbool(c, l, "allow-separated-leading-comment", false), t2.sbool(c, l, "allow-cuddle-declarations", false), strs_or(c, "allow-cuddle-with-calls", ["Lock", "RLock"]), strs_or(c, "allow-cuddle-with-rhs", ["Unlock", "RUnlock"]), t2.sbool(c, l, "allow-cuddle-used-in-block", false), t2.sbool(c, l, "force-err-cuddling", false), strs_or(c, "error-variable-names", ["err"]), t2.sbool(c, l, "force-short-decl-cuddling", false))
+
+fn strs_or(c: cfg.Cfg, key: Str, dflt: [Str]) -> [Str]:
+  let v = doc.get(c.d, cfg.lsettings(c, "wsl"), key)
+  if doc.is_set(c.d, v): return doc.strs_of(c.d, v)
+  var out: [Str] = []
+  for x in dflt: out.push(x + "")
+  return out
+
+fn imports_c(t: FT) -> Bool:
+  for d in items(t, t.c[t.root]):
+    if t.k[d] != fparse.GENDECL: continue
+    for sp in items(t, t.b[d]):
+      if t.k[sp] == fparse.IMPORTSPEC and t.c[sp] >= 0 and t.s[t.c[sp]] == "\"C\"": return true
+  return false
+
+fn run(p: pkg.Pkg, c: cfg.Cfg, var out: [pkg.Issue]):
+  for fi in 0..p.srcs.len:
+    if fi < p.bad.len and p.bad[fi]: continue
+    var err = ""
+    let t = fparse.parse(p.srcs[fi], &err)
+    if t.root < 0: continue
+    # (a cgo file's unadjusted name is cgo's output's, not a .go file: wsl skips it)
+    if imports_c(t): continue
+    var w = P(conf(c), [], {}, [], [], [])
+    for g in t.comments:
+      w.cpos.push(pos(t, g))
+      w.cend.push(endp(t, g))
+      w.cline.push(line(t, pos(t, g)))
+      w.celine.push(line(t, endp(t, g)))
+    for d in items(t, t.c[t.root]):
+      if t.k[d] == fparse.FUNCDECL: parse_block_body(t, &w, t.c[d], t.e[d])
+    for i in 0..w.at.len:
+      var fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":["
+      for j in 0..w.fs[i].len:
+        if j > 0: fix += ","
+        fix += "{{\"Pos\":{w.fs[i][j] - 1},\"End\":{w.fe[i][j] - 1},\"NewText\":\"Cg==\"}}"
+      fix += "]}}]"
+      out.push(pkg.Issue(fi, w.at[i] - 1, "wsl", w.reason[i] + "", out.len, -1, "", false, fix))
+
+# ---- the tree
+
+fn items(t: FT, l: Int) -> [Int]:
+  var out: [Int] = []
+  if l < 0: return out
+  for x in t.ls[l]: out.push(x)
+  return out
+
+fn pos(t: FT, n: Int) -> Int:
+  return fparse.npos(t, n)
+
+fn endp(t: FT, n: Int) -> Int:
+  return fparse.nend(t, n)
+
+fn line(t: FT, p: Int) -> Int:
+  return fparse.line_of(t, p)
+
+fn node_start(t: FT, n: Int) -> Int:
+  return line(t, pos(t, n))
+
+fn node_end(t: FT, n: Int) -> Int:
+  if t.k[n] == fparse.LABELED and t.b[n] >= 0 and t.k[t.b[n]] == fparse.EMPTY: return line(t, pos(t, n))
+  return line(t, endp(t, n))
+
+# the X field (reflect's FieldByName("X")), -1 for none
+fn maybe_x(t: FT, n: Int) -> Int:
+  let k = t.k[n]
+  if k == fparse.SELECTOR or k == fparse.INDEX or k == fparse.INDEXLIST or k == fparse.SLICE or k == fparse.TYPEASSERT or k == fparse.STAR or k == fparse.UNARY or k == fparse.PAREN or k == fparse.EXPRSTMT or k == fparse.INCDEC or k == fparse.BINARY: return t.a[n]
+  if k == fparse.RANGE: return t.c[n]
+  return -1
+
+fn is_stmt(k: Int) -> Bool:
+  return k >= fparse.BADSTMT and k <= fparse.RANGE
+
+fn find_lhs(t: FT, n: Int) -> [Str]:
+  var out: [Str] = []
+  if n < 0: return out
+  let k = t.k[n]
+  if k == fparse.BASIC or k == fparse.FUNCLIT or k == fparse.SELECT or k == fparse.LABELED or k == fparse.FOR or k == fparse.SWITCH or k == fparse.RETURN or k == fparse.GO or k == fparse.CASE or k == fparse.COMM or k == fparse.CALL or k == fparse.UNARY or k == fparse.BRANCH or k == fparse.TYPESPEC or k == fparse.CHANTYPE or k == fparse.DEFER or k == fparse.TYPEASSERT or k == fparse.RANGE: return out
+  if k == fparse.INCDEC: return find_lhs(t, t.a[n])
+  if k == fparse.IDENT: return [t.s[n] + ""]
+  if k == fparse.ASSIGN:
+    for v in items(t, t.a[n]):
+      for x in find_lhs(t, v): out.push(x)
+    return out
+  if k == fparse.GENDECL:
+    for v in items(t, t.b[n]):
+      for x in find_lhs(t, v): out.push(x)
+    return out
+  if k == fparse.VALUESPEC:
+    for v in items(t, t.b[n]):
+      for x in find_lhs(t, v): out.push(x)
+    return out
+  if k == fparse.BLOCK:
+    for v in items(t, t.a[n]):
+      for x in find_lhs(t, v): out.push(x)
+    return out
+  if k == fparse.BINARY:
+    out = find_lhs(t, t.a[n])
+    for x in find_lhs(t, t.b[n]): out.push(x)
+    return out
+  if k == fparse.DECLSTMT: return find_lhs(t, t.a[n])
+  if k == fparse.IF: return find_lhs(t, t.b[n])
+  if k == fparse.TYPESWITCH: return find_lhs(t, t.b[n])
+  if k == fparse.SEND: return find_lhs(t, t.a[n])
+  let x = maybe_x(t, n)
+  if x >= 0: return find_lhs(t, x)
+  return out
+
+fn find_rhs(t: FT, n: Int) -> [Str]:
+  var out: [Str] = []
+  if n < 0: return out
+  let k = t.k[n]
+  if k == fparse.BASIC or k == fparse.SELECT or k == fparse.CHANTYPE or k == fparse.LABELED or k == fparse.DECLSTMT or k == fparse.BRANCH or k == fparse.TYPESPEC or k == fparse.ARRAYTYPE or k == fparse.CASE or k == fparse.COMM or k == fparse.MAPTYPE or k == fparse.FUNCLIT: return out
+  if k == fparse.IDENT: return [t.s[n] + ""]
+  if k == fparse.SELECTOR:
+    out = find_rhs(t, t.a[n])
+    for x in find_rhs(t, t.b[n]): out.push(x)
+    return out
+  if k == fparse.ASSIGN:
+    for v in items(t, t.b[n]):
+      for x in find_rhs(t, v): out.push(x)
+    return out
+  if k == fparse.CALL:
+    for v in items(t, t.b[n]):
+      for x in find_rhs(t, v): out.push(x)
+    for x in find_rhs(t, t.a[n]): out.push(x)
+    return out
+  if k == fparse.COMPOSITE:
+    for v in items(t, t.b[n]):
+      for x in find_rhs(t, v): out.push(x)
+    return out
+  if k == fparse.IF:
+    out = find_rhs(t, t.b[n])
+    for x in find_rhs(t, t.a[n]): out.push(x)
+    return out
+  if k == fparse.BINARY:
+    out = find_rhs(t, t.a[n])
+    for x in find_rhs(t, t.b[n]): out.push(x)
+    return out
+  if k == fparse.TYPESWITCH: return find_rhs(t, t.b[n])
+  if k == fparse.RETURN or k == fparse.BLOCK:
+    for v in items(t, t.a[n]):
+      for x in find_rhs(t, v): out.push(x)
+    return out
+  if k == fparse.SWITCH: return find_rhs(t, t.b[n])
+  if k == fparse.GO or k == fparse.DEFER: return find_rhs(t, t.a[n])
+  if k == fparse.FOR: return find_rhs(t, t.b[n])
+  if k == fparse.SEND: return find_lhs(t, t.b[n])
+  if k == fparse.INDEX:
+    out = find_rhs(t, t.b[n])
+    for x in find_rhs(t, t.a[n]): out.push(x)
+    return out
+  if k == fparse.SLICE:
+    out = find_rhs(t, t.a[n])
+    for x in find_rhs(t, t.b[n]): out.push(x)
+    for x in find_rhs(t, t.c[n]): out.push(x)
+    return out
+  if k == fparse.KEYVALUE:
+    out = find_rhs(t, t.a[n])
+    for x in find_rhs(t, t.b[n]): out.push(x)
+    return out
+  let x = maybe_x(t, n)
+  if x >= 0: return find_rhs(t, x)
+  return out
+
+fn both(t: FT, n: Int) -> [Str]:
+  var out = find_lhs(t, n)
+  for x in find_rhs(t, n): out.push(x)
+  return out
+
+fn is_short_decl(t: FT, n: Int) -> Bool:
+  return t.k[n] == fparse.ASSIGN and t.tok[n] == scan.T_DEFINE
+
+fn find_block_stmt(t: FT, n: Int) -> [Int]:
+  var out: [Int] = []
+  if n < 0: return out
+  let k = t.k[n]
+  if k == fparse.BLOCK: return [n]
+  if k == fparse.ASSIGN:
+    for x in items(t, t.b[n]):
+      for b in find_block_stmt(t, x): out.push(b)
+  elif k == fparse.CALL:
+    for b in find_block_stmt(t, t.a[n]): out.push(b)
+    for x in items(t, t.b[n]):
+      for b in find_block_stmt(t, x): out.push(b)
+  elif k == fparse.FUNCLIT: out.push(t.b[n])
+  elif k == fparse.EXPRSTMT: return find_block_stmt(t, t.a[n])
+  elif k == fparse.RETURN:
+    for x in items(t, t.a[n]):
+      for b in find_block_stmt(t, x): out.push(b)
+  elif k == fparse.DEFER or k == fparse.GO: return find_block_stmt(t, t.a[n])
+  elif k == fparse.IF:
+    out.push(t.c[n])
+    for b in find_block_stmt(t, t.d[n]): out.push(b)
+  return out
+
+fn any_match(a: [Str], b: [Str]) -> Bool:
+  if a.len == 0 or b.len == 0: return false
+  var m: {Str: Bool} = {}
+  for x in a: m[x] = true
+  for x in b:
+    if x in m: return true
+  return false
+
+# ---- results
+
+fn add_range(var w: P, at: Int, start: Int, end: Int, reason: Str):
+  var i = -1
+  if at in w.idx: i = w.idx[at]
+  else:
+    i = w.at.len
+    w.idx[at] = i
+    w.at.push(at)
+    w.reason.push(reason + "")
+    w.fs.push([])
+    w.fe.push([])
+  w.fs[i].push(start)
+  w.fe[i].push(end)
+
+fn add_before(t: FT, var w: P, n: Int, reason: Str):
+  let p = pos(t, n)
+  add_range(&w, p, p, p, reason)
+
+# ---- ast.NewCommentMap(fset, root, file.Comments): [node, group] pairs, in the order made
+
+fn comment_map(t: FT, w: P, root: Int) -> [[Int]]:
+  var out: [[Int]] = []
+  let groups = t.comments
+  if groups.len == 0: return out
+  var gi = 0
+  var rpos = w.cpos[0]
+  var rend = w.cend[0]
+  var nodes: [Int] = []
+  var st: [Int] = [root]
+  while st.len > 0:
+    let n = st.pop()
+    nodes.push(n)
+    let ks = gosec.kids(t, n)
+    var i = ks.len - 1
+    while i >= 0:
+      st.push(ks[i])
+      i -= 1
+  var p = -1
+  var pend = 0
+  var pg = -1
+  var pgend = 0
+  var stack: [Int] = []
+  let inf = 1 << 40
+  for qi in 0..nodes.len + 1:
+    var q = -1
+    var qpos = inf
+    var qline = inf
+    if qi < nodes.len:
+      q = nodes[qi]
+      qpos = pos(t, q)
+      qline = line(t, qpos)
+    while rend <= qpos:
+      var top = -1
+      var i = stack.len
+      while i > 0 and endp(t, stack[i - 1]) <= rpos:
+        top = stack[i - 1]
+        i -= 1
+      while stack.len > i: stack.pop()
+      if top >= 0:
+        pg = top
+        pgend = line(t, endp(t, pg))
+      let rl = w.cline[gi]
+      let rel = w.celine[gi]
+      var assoc = -1
+      if pg >= 0 and (pgend == rl or (pgend + 1 == rl and rel + 1 < qline)): assoc = pg
+      elif p >= 0 and (pend == rl or (pend + 1 == rl and rel + 1 < qline) or q < 0): assoc = p
+      else: assoc = q
+      if assoc >= 0: out.push([assoc, groups[gi]])
+      gi += 1
+      if gi >= groups.len: return out
+      rpos = w.cpos[gi]
+      rend = w.cend[gi]
+    if q < 0: break
+    p = q
+    pend = line(t, endp(t, p))
+    if gosec.is_group_node(t, q):
+      let qp = pos(t, q)
+      var i = stack.len
+      while i > 0 and endp(t, stack[i - 1]) <= qp: i -= 1
+      while stack.len > i: stack.pop()
+      stack.push(q)
+  return out
+
+fn groups_of(cm: [[Int]], n: Int) -> [Int]:
+  var out: [Int] = []
+  for pr in cm:
+    if pr[0] == n: out.push(pr[1])
+  return out
+
+fn sort_by_pos(t: FT, xs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(x)
+  var i = 1
+  while i < out.len:
+    var j = i
+    while j > 0 and pos(t, out[j - 1]) > pos(t, out[j]):
+      let tmp = out[j]
+      out[j] = out[j - 1]
+      out[j - 1] = tmp
+      j -= 1
+    i += 1
+  return out
+
+# ---- the processor
+
+fn parse_block_body(t: FT, var w: P, ident: Int, block: Int):
+  if block < 0: return
+  leading_trailing(t, &w, ident, block, -1)
+  parse_stmts(t, &w, items(t, t.a[block]))
+
+# firstBodyStatement: parses the statement's body (unless it's an if's: findBlockStmt has it)
+fn first_body_stmt(t: FT, var w: P, i: Int, all: [Int]) -> Int:
+  let s = all[i]
+  let k = t.k[s]
+  var body = -1
+  if k == fparse.IF or k == fparse.SWITCH or k == fparse.TYPESWITCH: body = t.c[s]
+  elif k == fparse.SELECT: body = t.a[s]
+  elif k == fparse.FOR or k == fparse.RANGE: body = t.d[s]
+  elif k == fparse.CASE or k == fparse.COMM:
+    var next = -1
+    if all.len - 1 > i: next = all[i + 1]
+    leading_trailing(t, &w, -1, s, next)
+    parse_stmts(t, &w, items(t, t.b[s]))
+    return -1
+  else: return -1
+  if body < 0: return -1
+  var first = -1
+  let list = items(t, t.a[body])
+  if list.len > 0:
+    first = list[0]
+    if t.k[first] == fparse.CASE:
+      let cb = items(t, t.b[first])
+      if cb.len > 0: first = cb[0]
+  if k != fparse.IF: parse_block_body(t, &w, -1, body)
+  return first
+
+fn used_idents(t: FT, n: Int) -> [Str]:
+  var out: [Str] = []
+  var seen: {Str: Bool} = {}
+  var st: [Int] = [n]
+  while st.len > 0:
+    let x = st.pop()
+    if t.k[x] == fparse.IDENT and not (t.s[x] in seen):
+      seen[t.s[x] + ""] = true
+      out.push(t.s[x] + "")
+    let ks = gosec.kids(t, x)
+    var i = ks.len - 1
+    while i >= 0:
+      st.push(ks[i])
+      i -= 1
+  return out
+
+fn before_n(t: FT, stmts: [Int], i: Int, n: Int) -> Bool:
+  if i < n: return false
+  for j in 1..n:
+    if node_start(t, stmts[i - j]) - 1 != node_end(t, stmts[i - j - 1]): return false
+  return true
+
+fn after_n(t: FT, stmts: [Int], i: Int, n: Int) -> Bool:
+  if stmts.len - 1 < i + n: return false
+  for j in 0..n:
+    if node_end(t, stmts[i + j]) + 1 != node_start(t, stmts[i + j + 1]): return false
+  return true
+
+# reportNewlineTwoLinesAbove
+fn two_above(t: FT, var w: P, stmts: [Int], i: Int, n1: Int, n2: Int, reason: Str, rl: [Str], above: [Str], used: [Str]):
+  if any_match(rl, above) or any_match(above, used):
+    let s2 = stmts[i - 2]
+    let a2 = find_lhs(t, s2)
+    if t.k[s2] == fparse.ASSIGN and (any_match(rl, a2) or any_match(a2, used)): add_before(t, &w, n1, reason)
+    else:
+      let p2 = pos(t, n2)
+      add_range(&w, pos(t, n1), p2, p2, reason)
+  else: add_before(t, &w, n1, reason)
+
+fn parse_stmts(t: FT, var w: P, stmts: [Int]):
+  for i in 0..stmts.len:
+    let s = stmts[i]
+    for b in find_block_stmt(t, s): parse_block_body(t, &w, -1, b)
+    let first = first_body_stmt(t, &w, i, stmts)
+    if i == 0: continue
+    let prev = stmts[i - 1]
+    let prev_multi = node_start(t, prev) != node_end(t, prev)
+    let cuddled = node_end(t, prev) == node_start(t, s) - 1
+    if not cuddled and not w.cf.force_err: continue
+    if w.cf.force_err and prev_multi and not cuddled: continue
+    var above: [Str] = []
+    var called: [Str] = []
+    let multi_assign = cuddled and node_start(t, prev) != node_start(t, s) - 1
+    if not multi_assign:
+      above = find_lhs(t, prev)
+      called = find_rhs(t, prev)
+    if multi_assign and w.cf.multiline_assign and t.k[prev] == fparse.ASSIGN: above = find_lhs(t, prev)
+    var used: [Str] = []
+    if first >= 0:
+      if w.cf.used_in_block: used = used_idents(t, s)
+      else: used = both(t, first)
+    let lhs = find_lhs(t, s)
+    let rhs = find_rhs(t, s)
+    var rl: [Str] = []
+    for x in lhs: rl.push(x + "")
+    for x in rhs: rl.push(x + "")
+    var ca: [Str] = []
+    for x in called: ca.push(x + "")
+    for x in above: ca.push(x + "")
+    if any_match(called, w.cf.with_calls): continue
+    if any_match(rhs, w.cf.with_rhs): continue
+    let k = t.k[s]
+    if w.cf.exclusive_short and cuddled:
+      if is_short_decl(t, s) and not is_short_decl(t, prev):
+        var report = prev
+        for c in groups_of(comment_map(t, w, s), s):
+          if pos(t, c) > endp(t, prev) and endp(t, c) < pos(t, s): report = c
+        let re = endp(t, report)
+        add_range(&w, pos(t, s), re, re, R_SHORT_DECL)
+      elif is_short_decl(t, prev) and not is_short_decl(t, s):
+        let sp = pos(t, s)
+        add_range(&w, pos(t, prev), sp, sp, R_SHORT_DECL)
+    if k != fparse.IF and not cuddled: continue
+    if k == fparse.IF:
+      if not cuddled:
+        if any_match(rl, w.cf.err_names):
+          if t.k[prev] != fparse.ASSIGN: continue
+          if t.a[s] >= 0 and any_match(find_lhs(t, t.a[s]), w.cf.err_names): continue
+          if any_match(above, w.cf.err_names):
+            let sp = pos(t, s)
+            add_range(&w, sp, endp(t, prev), sp, R_MUST_CUDDLE_ERR)
+        continue
+      if above.len == 0:
+        add_before(t, &w, s, R_IF_ASSIGN)
+        continue
+      if before_n(t, stmts, i, 2):
+        two_above(t, &w, stmts, i, s, prev, R_ONE_IF, rl, above, used)
+        continue
+      if any_match(rl, above): continue
+      if any_match(above, used): continue
+      add_before(t, &w, s, R_IF_USED)
+    elif k == fparse.RETURN:
+      if stmts.len == 2 and i == 1 and node_end(t, s) - node_start(t, prev) <= 2: continue
+      add_before(t, &w, s, R_RETURN_2)
+    elif k == fparse.BRANCH:
+      if stmts.len == 2 and i == 1 and node_end(t, s) - node_start(t, prev) <= 2: continue
+      add_before(t, &w, s, R_MULTILINE_BRANCH)
+    elif k == fparse.ASSIGN:
+      if rhs.len > 0 and rhs[rhs.len - 1] == "append":
+        if w.cf.strict_append and not any_match(ca, rhs): add_before(t, &w, s, R_APPEND)
+        continue
+      let pk = t.k[prev]
+      if pk == fparse.ASSIGN or pk == fparse.INCDEC: continue
+      if w.cf.assign_anything: continue
+      if pk == fparse.DECLSTMT and w.cf.cuddle_decl: continue
+      if w.cf.assign_call and any_match(ca, rl): continue
+      add_before(t, &w, s, R_ASSIGNS)
+    elif k == fparse.INCDEC:
+      let pk = t.k[prev]
+      if pk == fparse.ASSIGN or pk == fparse.INCDEC: continue
+      add_before(t, &w, s, R_ASSIGNS)
+    elif k == fparse.DECLSTMT:
+      if not w.cf.cuddle_decl: add_before(t, &w, s, R_NEVER_DECL)
+    elif k == fparse.EXPRSTMT:
+      let pk = t.k[prev]
+      if pk == fparse.DECLSTMT or pk == fparse.RETURN:
+        if w.cf.assign_call and w.cf.cuddle_decl: continue
+        add_before(t, &w, s, R_EXPR_DECL_RET)
+      elif pk == fparse.IF or pk == fparse.RANGE or pk == fparse.SWITCH or pk == fparse.TYPESWITCH or pk == fparse.FOR:
+        add_before(t, &w, s, R_EXPR_BLOCK)
+      if w.cf.assign_call and any_match(ca, rl): continue
+      if above.len > 0 and not any_match(rl, above): add_before(t, &w, s, R_EXPR_NON_ASSIGNED)
+    elif k == fparse.RANGE:
+      if before_n(t, stmts, i, 2):
+        two_above(t, &w, stmts, i, s, prev, R_ONE_RANGE, rl, above, used)
+        continue
+      if not any_match(rl, above) and not any_match(above, used): add_before(t, &w, s, R_RANGE_WITHOUT_USE)
+    elif k == fparse.DEFER:
+      if t.k[prev] == fparse.DEFER: continue
+      if before_n(t, stmts, i, 2):
+        if not before_n(t, stmts, i, 3) and not after_n(t, stmts, i, 1):
+          if any_match(rhs, both(t, stmts[i - 2])): continue
+        two_above(t, &w, stmts, i, s, prev, R_ONE_DEFER, rl, above, used)
+        continue
+      if any_match(rhs, find_rhs(t, prev)): continue
+      let fun = t.a[t.a[s]]
+      if fun >= 0 and t.k[fun] == fparse.FUNCLIT:
+        if any_match(above, both(t, t.b[fun])): continue
+      if any_match(above, used): continue
+      if not any_match(rl, above): add_before(t, &w, s, R_DEFER_OTHER)
+    elif k == fparse.FOR:
+      if rl.len == 0 and not w.cf.used_in_block:
+        add_before(t, &w, s, R_FOR_NO_COND)
+        continue
+      if before_n(t, stmts, i, 2):
+        two_above(t, &w, stmts, i, s, prev, R_ONE_FOR, rl, above, used)
+        continue
+      if not any_match(rl, above) and not any_match(above, used): add_before(t, &w, s, R_FOR_WITHOUT_USE)
+    elif k == fparse.GO:
+      if t.k[prev] == fparse.GO: continue
+      if before_n(t, stmts, i, 2):
+        two_above(t, &w, stmts, i, s, prev, R_ONE_GO, rl, above, used)
+        continue
+      let fun = t.a[t.a[s]]
+      if fun >= 0 and t.k[fun] == fparse.SELECTOR:
+        if any_match(called, both(t, t.a[fun])): continue
+      if fun >= 0 and t.k[fun] == fparse.FUNCLIT:
+        if any_match(above, both(t, t.b[fun])): continue
+      if not any_match(rl, above): add_before(t, &w, s, R_GO_FUNC)
+    elif k == fparse.SWITCH:
+      if before_n(t, stmts, i, 2):
+        two_above(t, &w, stmts, i, s, prev, R_ONE_SWITCH, rl, above, used)
+        continue
+      if not any_match(rl, above):
+        if rl.len == 0:
+          if w.cf.used_in_block: continue
+          add_before(t, &w, s, R_ANON_SWITCH)
+        else: add_before(t, &w, s, R_SWITCH_WITHOUT_USE)
+    elif k == fparse.TYPESWITCH:
+      if before_n(t, stmts, i, 2):
+        two_above(t, &w, stmts, i, s, prev, R_ONE_TSWITCH, rl, above, used)
+        continue
+      if not any_match(rhs, above) and not any_match(above, used): add_before(t, &w, s, R_TSWITCH_WITHOUT_USE)
+
+fn leading_trailing(t: FT, var w: P, ident: Int, s: Int, next: Int):
+  let cm = comment_map(t, w, s)
+  let k = t.k[s]
+  var list: [Int] = []
+  var start_pos = 0
+  var end_pos = 0
+  var is_case = false
+  if k == fparse.BLOCK:
+    list = items(t, t.a[s])
+    start_pos = t.p0[s]
+    end_pos = t.p1[s]
+  elif k == fparse.CASE or k == fparse.COMM:
+    list = items(t, t.b[s])
+    start_pos = t.p1[s]
+    is_case = true
+  else: return
+  if list.len < 1: return
+  var start_line = line(t, start_pos)
+  let end_line = line(t, end_pos)
+  if start_line == end_line: return
+  let first = list[0]
+  let last = list[list.len - 1]
+  var opening = start_pos + 1
+  var last_leading = -1
+  var firsts: [Int] = []
+  var lasts: [Int] = []
+  let fg = groups_of(cm, first)
+  if fg.len > 0 and not is_case: firsts = fg
+  else:
+    for pr in cm:
+      let c = pr[1]
+      if endp(t, c) < pos(t, first) and pos(t, c) > start_pos: firsts.push(c)
+      if next < 0: continue
+      if pos(t, c) > endp(t, last) and endp(t, c) < pos(t, next): lasts.push(c)
+    firsts = sort_by_pos(t, firsts)
+    lasts = sort_by_pos(t, lasts)
+  for cg in firsts:
+    if node_end(t, cg) == start_line:
+      opening = endp(t, cg)
+      continue
+    if pos(t, cg) > pos(t, first): break
+    if last_leading < 0 and node_start(t, cg) - 1 != start_line: add_range(&w, opening, opening, pos(t, cg), R_STARTS_WS)
+    if last_leading >= 0 and not w.cf.separated_leading:
+      if node_start(t, cg) + 1 != node_end(t, last_leading): add_range(&w, opening, endp(t, last_leading), pos(t, cg), R_STARTS_WS)
+    last_leading = cg
+  var last_node_pos = opening
+  if last_leading >= 0:
+    last_node_pos = endp(t, last_leading)
+    start_line = node_end(t, last_leading)
+  if node_start(t, first) - 1 != start_line: add_range(&w, opening, last_node_pos, pos(t, first), R_STARTS_WS)
+  if end_line != 0:
+    if ident >= 0 and t.s[ident].startswith("Example"): return
+    var last_node = last
+    let lg = groups_of(cm, last)
+    if lg.len > 0:
+      let lc = lg[lg.len - 1]
+      if pos(t, lc) > endp(t, last) and pos(t, lc) < endp(t, s): last_node = lc
+    var trailing: [Int] = []
+    for pr in cm:
+      let c = pr[1]
+      if pos(t, c) < endp(t, last_node) or endp(t, c) > endp(t, s): continue
+      trailing.push(c)
+    for c in sort_by_pos(t, trailing):
+      if node_start(t, c) - node_end(t, last_node) > 1: add_range(&w, end_pos, endp(t, last_node), pos(t, c), R_ENDS_WS)
+      last_node = c
+    if not w.cf.trailing_comment and node_end(t, s) - 1 != node_end(t, last): add_range(&w, end_pos, endp(t, last_node), endp(t, s) - 1, R_ENDS_WS)
+    return
+  if w.cf.case_limit == 0: return
+  if next < 0 or not (t.k[next] == fparse.CASE or t.k[next] == fparse.COMM): return
+  var closing = last
+  for cg in lasts: closing = cg
+  let rows = node_end(t, closing) - start_line
+  if rows < w.cf.case_limit: return
+  if node_end(t, closing) + 1 == node_start(t, next):
+    let ce = endp(t, closing)
+    add_range(&w, pos(t, closing), ce, ce, R_CASE_CUDDLY)
+
+# ---- golangci-lint's deprecation: the migration's warnings and its wsl_v5 settings (wsl.Migration)
+
+fn migration_warnings(c: cfg.Cfg) -> [Str]:
+  var out: [Str] = []
+  let cf = conf(c)
+  if cf.multiline_assign: out.push("`allow-multiline-assign` is deprecated and always allowed in wsl >= v5")
+  if cf.trailing_comment: out.push("`allow-trailing-comment` is deprecated and always allowed in wsl >= v5")
+  if cf.separated_leading: out.push("`allow-separated-leading-comment` is deprecated and always allowed in wsl >= v5")
+  return out
+
+fn suggestion(c: cfg.Cfg) -> Str:
+  let cf = conf(c)
+  var y = "linters:\n  enable:\n    - wsl_v5\n  settings:\n    wsl_v5:\n      allow-first-in-block: true\n      allow-whole-block: false\n      branch-max-lines: 2\n"
+  if cf.case_limit != 0: y += "      case-max-lines: {cf.case_limit}\n"
+  var en: [Str] = []
+  var dis: [Str] = []
+  if not cf.strict_append: dis.push("append")
+  if cf.assign_anything: dis.push("assign")
+  if cf.cuddle_decl: dis.push("decl")
+  if cf.force_err: en.push("err")
+  if cf.exclusive_short: en.push("assign-exclusive")
+  if not cf.assign_call: en.push("assign-expr")
+  en = sorted(en)
+  dis = sorted(dis)
+  if en.len > 0:
+    y += "      enable:\n"
+    for x in en: y += "        - " + x + "\n"
+  if dis.len > 0:
+    y += "      disable:\n"
+    for x in dis: y += "        - " + x + "\n"
+  return y
