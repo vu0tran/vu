@@ -58,9 +58,11 @@ if not x86:
     variants += [("gcc-mcpu", "gcc", gccb.replace("-march=native", "-mcpu=native")),
                  ("gcc-mcpu-nosp", "gcc", gccb.replace("-march=native", "-mcpu=native") + " " + nosp),
                  ("clang-mcpu", "clang", clangb.replace("-march=native", "-mcpu=native"))]
-# (EXTRA="-fno-tree-slp-vectorize": gcc-x and clang-x, the plain variants with these flags added)
-if os.environ.get("EXTRA"):
-    variants += [("gcc-x", "gcc", gccb + " " + os.environ["EXTRA"]), ("clang-x", "clang", clangb + " " + os.environ["EXTRA"])]
+# (EXTRA="-fno-tree-slp-vectorize;-O2": gcc-x1 and clang-x1 with the first flags added, gcc-x2 and
+# clang-x2 with the second, and so on; picked with the others by VARIANTS)
+for k, ex in enumerate([e for e in os.environ.get("EXTRA", "").split(";") if e.strip()]):
+    variants += [(f"gcc-x{k + 1}", "gcc", gccb + " " + ex), (f"clang-x{k + 1}", "clang", clangb + " " + ex)]
+    print(f"x{k + 1}: {ex}", flush=True)
 only = os.environ.get("VARIANTS") or "gcc,gcc-nosp,gcc-noclash,gcc-align,gcc-nosp-align,gcc-mcpu,gcc-mcpu-nosp,clang-mcpu"
 if only != "all": variants = [v for v in variants if v[0] in only.split(",")]
 progs = [b for b, _ in benches] + ([] if quick else ["vuc"])
