@@ -1,0 +1,533 @@
+# vugrep: a ripgrep-style recursive search.
+#
+#   vugrep [OPTIONS] PATTERN [PATH...]
+#
+# Walks the paths (default: the current folder) on one task, respecting .gitignore (in a git
+# repository, nested ones too), .ignore and hidden files, and hands the files to one search task per
+# core. Each file is read whole and searched whole (search.vu); its output is written in one piece.
+# Exit status: 0 if a line matched, 1 if none did, 2 on an error.
+
+import re
+import search
+import ignore
+from search import Cfg, LIT, BUF, LINES
+from ignore import IgnoreFile, Rule
+
+const HELP = r"""
+  usage: vugrep [OPTIONS] PATTERN [PATH...]
+
+    -i, --ignore-case      case-insensitive (ASCII letters)
+    -s, --case-sensitive   case-sensitive (the default)
+    -S, --smart-case       case-insensitive unless the pattern has an upper-case letter
+    -w, --word-regexp      only matches surrounded by word boundaries
+    -F, --fixed-strings    the pattern is a literal
+    -e PATTERN             the pattern (one that starts with -)
+    -l, --files-with-matches   only the names of files with a match
+    -c, --count            the number of matching lines per file
+    -n, --line-number      show line numbers (the default on a terminal); -N: don't
+    -H, --with-filename    show file names (the default for more than one file); --no-filename: don't
+    --heading / --no-heading   file names above their matches (the default on a terminal), or on each line
+    -g, --glob GLOB        include (or with !, exclude) files and folders matching GLOB
+    -t, --type TYPE        only files of TYPE (--type-list lists them)
+    -A/-B/-C NUM           lines of context after, before, or both
+    --color WHEN           never, always or auto
+    --json                 JSON lines, as rg --json (begin, match, context, end)
+    --hidden               search hidden files and folders
+    --no-ignore            don't read .gitignore or .ignore files
+    -j, --threads NUM      search tasks (default: one per core)
+  """
+
+fn type_globs(t: Str) -> [Str]:
+  match t:
+    "c": return ["*.c", "*.h", "*.H", "*.cats"]
+    "cpp": return ["*.cpp", "*.cc", "*.cxx", "*.c++", "*.hpp", "*.hh", "*.hxx", "*.h", "*.inl"]
+    "go": return ["*.go"]
+    "js": return ["*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue"]
+    "ts": return ["*.ts", "*.tsx", "*.mts", "*.cts"]
+    "py": return ["*.py", "*.pyi"]
+    "rust": return ["*.rs"]
+    "md": return ["*.md", "*.markdown", "*.mdown", "*.mdwn", "*.mkd", "*.mkdn", "*.mdx"]
+    "markdown": return ["*.md", "*.markdown", "*.mdown", "*.mdwn", "*.mkd", "*.mkdn", "*.mdx"]
+    "json": return ["*.json", "*.sarif", "composer.lock", "*.jsonl"]
+    "sh": return ["*.sh", "*.bash", "*.zsh", "*.ksh", "*.csh", "*.tcsh", ".bashrc", ".bash_profile", ".profile", ".zshrc", "*.ebuild", "*.eclass"]
+    "yaml": return ["*.yaml", "*.yml"]
+    "toml": return ["*.toml", "Cargo.lock"]
+    "html": return ["*.htm", "*.html", "*.ejs"]
+    "css": return ["*.css", "*.scss"]
+    "vu": return ["*.vu"]
+    _: return []
+
+const TYPE_NAMES = "c cpp css go html js json markdown md py rust sh toml ts vu yaml"
+
+fn is_meta(b: Byte) -> Bool:
+  return "\\.+*?()|[]{{}}^$".find(str([b])) >= 0
+
+fn escape_lit(s: Str) -> Str:
+  var out = ""
+  for i in 0..s.len:
+    let b = s[i]
+    if is_meta(b) or b == '-' or b == '#' or b == ' ' or b == '&' or b == '~':
+      out += "\\"
+    out += str([b])
+  return out
+
+fn is_letter(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+
+fn swap_case(b: Byte) -> Str:
+  if b >= 'a' and b <= 'z': return str([byte(int(b) - 32)])
+  if b >= 'A' and b <= 'Z': return str([byte(int(b) + 32)])
+  return str([b])
+
+# the pattern made case-insensitive for ASCII letters: x -> [xX], and inside a class, both cases
+fn fold_case(p: Str) -> Str:
+  var out = ""
+  var i = 0
+  var in_cls = false
+  while i < p.len:
+    let b = p[i]
+    if b == '\\' and i + 1 < p.len:
+      out += p[i..i + 2]
+      if p[i + 1] == 'x' and i + 3 < p.len:
+        out += p[i + 2..i + 4]
+        i += 2
+      i += 2
+      continue
+    if in_cls:
+      if b == ']':
+        in_cls = false
+        out += "]"
+        i += 1
+        continue
+      if is_letter(b) and i + 2 < p.len and p[i + 1] == '-' and is_letter(p[i + 2]):
+        out += p[i..i + 3] + swap_case(b) + "-" + swap_case(p[i + 2])
+        i += 3
+        continue
+      if is_letter(b):
+        out += str([b]) + swap_case(b)
+        i += 1
+        continue
+      out += str([b])
+      i += 1
+      continue
+    if b == '[':
+      in_cls = true
+      out += "["
+      i += 1
+      if i < p.len and p[i] == '^':
+        out += "^"
+        i += 1
+      if i < p.len and p[i] == ']':
+        out += "]"
+        i += 1
+      continue
+    # a {m,n} repeat: copied as is
+    if b == '{':
+      let close = p.find("}}", i)
+      if close > 0:
+        out += p[i..close + 1]
+        i = close + 1
+        continue
+    if is_letter(b): out += "[" + str([b]) + swap_case(b) + "]"
+    else: out += str([b])
+    i += 1
+  return out
+
+fn has_anchor(p: Str) -> Bool:
+  var i = 0
+  var in_cls = false
+  while i < p.len:
+    let b = p[i]
+    if b == '\\':
+      if i + 1 < p.len and (p[i + 1] == 'A' or p[i + 1] == 'Z'): return true
+      i += 2
+      continue
+    if in_cls:
+      if b == ']': in_cls = false
+    elif b == '[':
+      in_cls = true
+      if i + 1 < p.len and p[i + 1] == '^': i += 1
+      if i + 1 < p.len and p[i + 1] == ']': i += 1
+    elif b == '^' or b == '$': return true
+    i += 1
+  return false
+
+# the literal a pattern stands for, or nil when it has any regex syntax
+fn plain_literal(p: Str) -> Str?:
+  for i in 0..p.len:
+    if is_meta(p[i]): return nil
+  return p
+
+fn compile_or_exit(src: Str) -> re.Regex:
+  match re.compile(src):
+    ok(r): return r
+    err(e):
+      eprint("vugrep: regex parse error: {e}")
+      exit(2)
+
+fn has_upper(p: Str) -> Bool:
+  var i = 0
+  while i < p.len:
+    if p[i] == '\\':
+      i += 2
+      continue
+    if p[i] >= 'A' and p[i] <= 'Z': return true
+    i += 1
+  return false
+
+type Opts:
+  pattern: Str
+  have_pattern: Bool
+  paths: [Str]
+  ignore_case, smart_case, word, fixed: Bool
+  files, count, json, hidden, no_ignore: Bool
+  numbers: Int        # -1: default
+  with_name: Int      # -1: default
+  heading: Int        # -1: default
+  color: Str
+  before, after: Int
+  globs: [Str]
+  types: [Str]
+  threads: Int
+
+fn usage_error(msg: Str):
+  eprint("vugrep: " + msg)
+  eprint("Run vugrep --help for usage.")
+  exit(2)
+
+fn num_arg(a: [Str], i: Int, name: Str) -> Int:
+  if i >= a.len: usage_error("{name} needs a value")
+  return int(a[i]) else -1
+
+fn parse_args(a: [Str]) -> Opts:
+  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0)
+  var i = 1
+  var rest_only = false
+  while i < a.len:
+    let x = a[i]
+    if rest_only or x.len < 2 or x[0] != '-':
+      if not o.have_pattern:
+        o.pattern = x + ""
+        o.have_pattern = true
+      else: o.paths.push(x + "")
+      i += 1
+      continue
+    if x == "--":
+      rest_only = true
+      i += 1
+      continue
+    if x.startswith("--"):
+      var name = x + ""
+      var val = ""
+      var has_val = false
+      let eq = x.find("=")
+      if eq > 0:
+        name = x[0..eq]
+        val = x[eq + 1..x.len]
+        has_val = true
+      # options that take a value
+      let takes = name == "--glob" or name == "--type" or name == "--after-context" or name == "--before-context" or name == "--context" or name == "--color" or name == "--colour" or name == "--threads" or name == "--regexp"
+      if takes and not has_val:
+        if i + 1 >= a.len: usage_error("{name} needs a value")
+        val = a[i + 1] + ""
+        i += 1
+      match name:
+        "--help":
+          print(HELP)
+          exit(0)
+        "--version":
+          print("vugrep 0.1")
+          exit(0)
+        "--ignore-case": o.ignore_case = true
+        "--case-sensitive":
+          o.ignore_case = false
+          o.smart_case = false
+        "--smart-case": o.smart_case = true
+        "--word-regexp": o.word = true
+        "--fixed-strings": o.fixed = true
+        "--files-with-matches": o.files = true
+        "--count": o.count = true
+        "--line-number": o.numbers = 1
+        "--no-line-number": o.numbers = 0
+        "--with-filename": o.with_name = 1
+        "--no-filename": o.with_name = 0
+        "--heading": o.heading = 1
+        "--no-heading": o.heading = 0
+        "--json": o.json = true
+        "--hidden": o.hidden = true
+        "--no-ignore": o.no_ignore = true
+        "--glob": o.globs.push(val)
+        "--type":
+          if type_globs(val).len == 0: usage_error("unrecognized file type: {val}")
+          o.types.push(val)
+        "--type-list":
+          for t in TYPE_NAMES.split(" "): print(t + ": " + ", ".join(type_globs(t)))
+          exit(0)
+        "--after-context": o.after = int(val) else -1
+        "--before-context": o.before = int(val) else -1
+        "--context":
+          o.after = int(val) else -1
+          o.before = o.after
+        "--color": o.color = val
+        "--colour": o.color = val
+        "--threads": o.threads = int(val) else -1
+        "--regexp":
+          o.pattern = val
+          o.have_pattern = true
+        _: usage_error("unknown option {name}")
+      if o.after < 0 or o.before < 0 or o.threads < 0: usage_error("{name}: not a number")
+      i += 1
+      continue
+    # short options, possibly clustered (-in); a value-taking one ends the cluster
+    var k = 1
+    var used_next = false
+    while k < x.len:
+      let c = x[k]
+      let value_opt = c == 'A' or c == 'B' or c == 'C' or c == 'g' or c == 't' or c == 'e' or c == 'j'
+      if value_opt:
+        var val = x[k + 1..x.len]
+        if val.len == 0:
+          if i + 1 >= a.len: usage_error("-{str([c])} needs a value")
+          val = a[i + 1] + ""
+          used_next = true
+        if c == 'g': o.globs.push(val)
+        elif c == 't':
+          if type_globs(val).len == 0: usage_error("unrecognized file type: {val}")
+          o.types.push(val)
+        elif c == 'e':
+          o.pattern = val
+          o.have_pattern = true
+        else:
+          let n = int(val) else -1
+          if n < 0: usage_error("-{str([c])}: not a number: {val}")
+          if c == 'A': o.after = n
+          elif c == 'B': o.before = n
+          elif c == 'C':
+            o.after = n
+            o.before = n
+          else: o.threads = n
+        break
+      if c == 'i': o.ignore_case = true
+      elif c == 's':
+        o.ignore_case = false
+        o.smart_case = false
+      elif c == 'S': o.smart_case = true
+      elif c == 'w': o.word = true
+      elif c == 'F': o.fixed = true
+      elif c == 'l': o.files = true
+      elif c == 'c': o.count = true
+      elif c == 'n': o.numbers = 1
+      elif c == 'N': o.numbers = 0
+      elif c == 'H': o.with_name = 1
+      elif c == 'h':
+        print(HELP)
+        exit(0)
+      elif c == '.': o.hidden = true
+      elif c == 'u': o.no_ignore = true
+      else: usage_error("unknown option -{str([c])}")
+      k += 1
+    i += 2 if used_next else 1
+  if not o.have_pattern: usage_error("no pattern given")
+  return o
+
+# ---- the walk
+
+type Walk:
+  hidden: Bool
+  no_ignore: Bool
+  git: Bool                # the start is inside a git repository: .gitignore files count
+  globs: [Rule]            # -g, as rules (last match wins: neg excludes)
+  any_positive: Bool       # some -g includes: a file matching none is left out
+  types: [Rule]
+
+fn glob_rule(g: Str) -> Rule:
+  var rules = ignore.parse_rules(g)
+  if rules.len == 0: return Rule("", false, false, false)
+  let r = rules[0]
+  # (a -g glob's ! excludes; as gitignore's it would re-include: flip it)
+  return Rule(r.glob + "", not r.neg, r.dir_only, r.anchored)
+
+# 1: include, -1: exclude, 0: no override
+fn override(w: Walk, rel: Str, name: Str, is_dir: Bool) -> Int:
+  var i = w.globs.len - 1
+  while i >= 0:
+    let r = w.globs[i]
+    if not (r.dir_only and not is_dir):
+      let hit = ignore.glob_match(r.glob, rel, 0, 0) if r.anchored else ignore.glob_match(r.glob, name, 0, 0)
+      if hit: return -1 if r.neg else 1
+    i -= 1
+  if w.any_positive and not is_dir: return -1
+  return 0
+
+fn type_ok(w: Walk, name: Str) -> Bool:
+  if w.types.len == 0: return true
+  for r in w.types:
+    if ignore.glob_match(r.glob, name, 0, 0): return true
+  return false
+
+fn read_rules(fs: Fs, path: Str) -> [Rule]:
+  let t = fs.read(path) else ""
+  if t == "": return []
+  return ignore.parse_rules(t)
+
+# a folder's ignore files, pushed onto the stack; how many
+fn push_ignores(fs: Fs, w: Walk, dir: Str, base: Str, has_git: Bool, has_ign: Bool, var stack: [IgnoreFile]) -> Int:
+  var n = 0
+  if w.no_ignore: return 0
+  if has_git and w.git:
+    let rules = read_rules(fs, dir + "/.gitignore")
+    if rules.len > 0:
+      stack.push(IgnoreFile(base + "", rules))
+      n += 1
+  if has_ign:
+    let rules = read_rules(fs, dir + "/.ignore")
+    if rules.len > 0:
+      stack.push(IgnoreFile(base + "", rules))
+      n += 1
+  return n
+
+fn walk_dir(fs: Fs, ffi: Ffi, w: Walk, dir: Str, base: Str, var stack: [IgnoreFile], jobs: Chan[Str]):
+  let listing = search.vg_list(ffi, dir)
+  if listing.len > 0 and listing[0] == '!':
+    eprint("vugrep: {dir}: {listing[1..listing.len]}")
+    return
+  let has_git = listing.find("f.gitignore\n") >= 0 or listing.startswith("f.gitignore\n")
+  let has_ign = listing.find("f.ignore\n") >= 0
+  let pushed = push_ignores(fs, w, dir, base, has_git, has_ign, &stack)
+  var subdirs: [Str] = []
+  for ent in listing.split("\n"):
+    if ent.len < 2: continue
+    let kind = ent[0]
+    let name = ent[1..ent.len]
+    if kind != 'f' and kind != 'd': continue
+    let is_dir = kind == 'd'
+    let path = base + name
+    let ov = override(w, path, name, is_dir)
+    if ov < 0: continue
+    if ov == 0:
+      if not w.hidden and name[0] == '.': continue
+      if ignore.ignored(stack, path, name, is_dir): continue
+    if is_dir: subdirs.push(path)
+    else:
+      if not type_ok(w, name): continue
+      jobs.send(path)
+  for d in subdirs: walk_dir(fs, ffi, w, d, d + "/", &stack, jobs)
+  for k in 0..pushed: stack.pop()
+
+# whether a folder is inside a git repository (looked for up to 40 levels above it)
+fn in_git(fs: Fs, dir: Str) -> Bool:
+  var p = dir + ""
+  for k in 0..40:
+    if fs.exists(p + "/.git"): return true
+    p = p + "/.."
+  return false
+
+fn walker(fs: Fs, ffi: Ffi, own w: Walk, own roots: [Str], own jobs: Chan[Str]):
+  for r in roots:
+    let kind = search.vg_kind(ffi, r)
+    if kind == 2 or (kind == 3 and fs.exists(r + "/.")):
+      var stack: [IgnoreFile] = []
+      let base = "" if r == "." or r == "./" else (r if r.endswith("/") else r + "/")
+      let start = r if r != "" else "."
+      walk_dir(fs, ffi, w, start, base, &stack, jobs)
+    elif kind == -1: jobs.send("!" + r)
+    else: jobs.send(r)
+  jobs.close()
+
+# ---- the search tasks
+
+fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own results: Chan[Str]):
+  while true:
+    let p = jobs.recv() else break
+    if p.len > 0 and p[0] == '!':
+      results.send("E" + p[1..p.len] + ": No such file or directory (os error 2)")
+      continue
+    match fs.read(p):
+      ok(text):
+        if search.vg_has_nul(ffi, text, text.len): continue
+        let out = search.search_text(ffi, cfg.value, p, text)
+        if out.len > 0: results.send("M" + out)
+      err(e): results.send("E" + p + ": " + e)
+  results.send("D")
+
+fn main(fs: Fs, ffi: Ffi) throws:
+  var o = parse_args(args())
+  var pattern = o.pattern + ""
+  let ignore_case = o.ignore_case or (o.smart_case and not has_upper(pattern))
+  var mode = BUF
+  var lit = ""
+  var rx_src = ""
+  if o.fixed:
+    if not ignore_case and not o.word:
+      mode = LIT
+      lit = pattern + ""
+    rx_src = escape_lit(pattern)
+  else:
+    rx_src = pattern + ""
+    if not ignore_case and not o.word:
+      if l = plain_literal(pattern):
+        mode = LIT
+        lit = l + ""
+  if mode != LIT:
+    if ignore_case: rx_src = fold_case(rx_src)
+    if o.word: rx_src = "\\b(?:" + rx_src + ")\\b"
+    if has_anchor(pattern): mode = LINES
+  if lit.len == 0 and mode == LIT:
+    # the empty pattern matches every line
+    mode = BUF
+    rx_src = ""
+  let rx = compile_or_exit(rx_src)
+  var paths: [Str] = []
+  swap(&paths, &o.paths)
+  let no_paths = paths.len == 0
+  if no_paths: paths.push(".")
+  let tty = search.vg_isatty(ffi, 1)
+  let color = o.color == "always" or (o.color == "auto" and tty)
+  var with_name = o.with_name == 1
+  if o.with_name < 0:
+    with_name = paths.len > 1 or search.vg_kind(ffi, paths[0]) == 2
+  let numbers = o.numbers == 1 or (o.numbers < 0 and tty)
+  let heading = o.heading == 1 or (o.heading < 0 and tty)
+  if mode == LINES:
+    lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
+  var cfg = Cfg(mode, lit, rx, o.count, o.files, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0)
+  # the walk's options
+  var globs: [Rule] = []
+  var any_positive = false
+  for g in o.globs:
+    let r = glob_rule(g)
+    if not r.neg: any_positive = true
+    globs.push(r)
+  var types: [Rule] = []
+  for t in o.types:
+    for g in type_globs(t): types.push(Rule(g, false, false, false))
+  let w = Walk(o.hidden, o.no_ignore, (not o.no_ignore) and in_git(fs, paths[0]), globs, any_positive, types)
+  var nt = o.threads
+  if nt == 0: nt = min(search.vg_cpus(ffi), 12)
+  let shared = share(cfg)
+  let jobs: Chan[Str] = chan(4096)
+  let results: Chan[Str] = chan(1024)
+  spawn walker(fs, ffi, w, paths, jobs)
+  for k in 0..nt: spawn worker(fs, ffi, shared, jobs, results)
+  var done = 0
+  var matched = false
+  var errors = false
+  var first = true
+  let ctx = (o.before > 0 or o.after > 0) and not o.files and not o.count and not o.json
+  while done < nt:
+    let r = results.recv() else break
+    if r[0] == 'D':
+      done += 1
+      continue
+    if r[0] == 'E':
+      eprint("vugrep: " + r[1..r.len])
+      errors = true
+      continue
+    matched = true
+    if not first:
+      if heading and not o.files and not o.count and not o.json: write("\n")
+      elif ctx: write("--\n")
+    first = false
+    write(r[1..r.len])
+  if errors: exit(2)
+  exit(0 if matched else 1)

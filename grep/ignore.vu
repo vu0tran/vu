@@ -1,0 +1,151 @@
+# Ignore rules: .gitignore (in a git repository), .ignore, and -g globs, with gitignore's meaning.
+#
+# A rule's glob is matched against the path relative to the folder of the file it came from. A glob
+# with a slash before its end is anchored there (a leading / is dropped); one without matches the
+# name at any depth. A trailing / matches folders only; a leading ! re-includes. In one file the last
+# rule that matches wins, and a deeper file's answer wins over a shallower one's.
+
+type Rule:
+  glob: Str
+  neg: Bool
+  dir_only: Bool
+  anchored: Bool
+
+type IgnoreFile:
+  base: Str        # the folder's path as the walk names it, ending in "/" ("" for the start)
+  rules: [Rule]
+
+fn parse_rules(text: Str) -> [Rule]:
+  var out: [Rule] = []
+  for raw in text.split("\n"):
+    var line = raw.rstrip("\r")
+    if line.len == 0 or line[0] == '#': continue
+    # trailing spaces go unless escaped
+    while line.len > 0 and line[line.len - 1] == ' ' and not (line.len > 1 and line[line.len - 2] == '\\'):
+      line = line[0..line.len - 1]
+    if line.len == 0: continue
+    var neg = false
+    if line[0] == '!':
+      neg = true
+      line = line[1..line.len]
+    elif line[0] == '\\' and line.len > 1 and (line[1] == '!' or line[1] == '#'):
+      line = line[1..line.len]
+    var dir_only = false
+    if line.len > 0 and line[line.len - 1] == '/':
+      dir_only = true
+      line = line[0..line.len - 1]
+    if line.len == 0: continue
+    var anchored = line.find("/") >= 0
+    if line[0] == '/': line = line[1..line.len]
+    # **/x at the start matches x at any depth, as an unanchored x does
+    if line.startswith("**/") and line[3..line.len].find("/") < 0:
+      line = line[3..line.len]
+      anchored = false
+    out.push(Rule(line + "", neg, dir_only, anchored))
+  return out
+
+# 1: ignored, -1: re-included (whitelisted), 0: no rule matched
+fn file_verdict(f: IgnoreFile, rel: Str, name: Str, is_dir: Bool) -> Int:
+  var i = f.rules.len - 1
+  while i >= 0:
+    let r = f.rules[i]
+    if not (r.dir_only and not is_dir):
+      let hit = glob_match(r.glob, rel, 0, 0) if r.anchored else glob_match(r.glob, name, 0, 0)
+      if hit: return -1 if r.neg else 1
+    i -= 1
+  return 0
+
+# path: as the walk names it (relative to the start, under each file's base)
+fn ignored(files: [IgnoreFile], path: Str, name: Str, is_dir: Bool) -> Bool:
+  var i = files.len - 1
+  while i >= 0:
+    let f = files[i]
+    if path.startswith(f.base):
+      let v = file_verdict(f, path[f.base.len..path.len], name, is_dir)
+      if v != 0: return v > 0
+    i -= 1
+  return false
+
+# gitignore globs: * and ? don't match /, ** matches across folders, [...] classes
+fn glob_match(p: Str, s: Str, pi0: Int, si0: Int) -> Bool:
+  var pi = pi0
+  var si = si0
+  while pi < p.len:
+    let c = p[pi]
+    if c == '*':
+      if pi + 1 < p.len and p[pi + 1] == '*':
+        # **: at a segment's start, matches any number of whole folders
+        var rest = pi + 2
+        if rest < p.len and p[rest] == '/':
+          rest += 1
+          # zero folders, or skip through each /
+          if glob_match(p, s, rest, si): return true
+          var k = si
+          while k < s.len:
+            if s[k] == '/' and glob_match(p, s, rest, k + 1): return true
+            k += 1
+          return false
+        # a trailing ** (or a**b): anything
+        if rest >= p.len: return true
+        var k = si
+        while k <= s.len:
+          if glob_match(p, s, rest, k): return true
+          k += 1
+        return false
+      # one *: anything but /
+      var k = si
+      while true:
+        if glob_match(p, s, pi + 1, k): return true
+        if k >= s.len or s[k] == '/': return false
+        k += 1
+    if si >= s.len: return false
+    if c == '?':
+      if s[si] == '/': return false
+      pi += 1
+      si += 1
+      continue
+    if c == '[':
+      let end = class_end(p, pi)
+      if end > 0:
+        if s[si] == '/' or not class_has(p, pi + 1, end, s[si]): return false
+        pi = end + 1
+        si += 1
+        continue
+    if c == '\\' and pi + 1 < p.len:
+      if s[si] != p[pi + 1]: return false
+      pi += 2
+      si += 1
+      continue
+    if c != s[si]: return false
+    pi += 1
+    si += 1
+  return si == s.len
+
+# the index of the ] closing a class opened at p[i], or -1
+fn class_end(p: Str, i: Int) -> Int:
+  var j = i + 1
+  if j < p.len and (p[j] == '!' or p[j] == '^'): j += 1
+  if j < p.len and p[j] == ']': j += 1
+  while j < p.len:
+    if p[j] == ']': return j
+    j += 1
+  return -1
+
+fn class_has(p: Str, a: Int, end: Int, b: Byte) -> Bool:
+  var i = a
+  var neg = false
+  if i < end and (p[i] == '!' or p[i] == '^'):
+    neg = true
+    i += 1
+  var hit = false
+  var first = true
+  while i < end:
+    let lo = p[i]
+    if i + 2 < end and p[i + 1] == '-' and not (first and lo == ']' and false):
+      if b >= lo and b <= p[i + 2]: hit = true
+      i += 3
+    else:
+      if b == lo: hit = true
+      i += 1
+    first = false
+  return hit != neg
