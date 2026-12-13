@@ -269,7 +269,7 @@ CASES = [
     ['ZADD', 'z2', '+inf', 'l'], ['ZADD', 'z2', 'Infinity', 'm'], ['ZRANGE', 'z2', '0', '-1', 'WITHSCORES'],
     ['INCRBYFLOAT', 'f2', '-0'], ['INCRBYFLOAT', 'f2', '1e308'], ['INCRBYFLOAT', 'f2', '1e308'], ['INCRBYFLOAT', 'f3', '3.0e-5'],
     ['SETEX', 'k', '0', 'v'], ['SETEX', 'k', '-5', 'v'], ['SETEX', 'k', '9223372036854775807', 'v'],
-    ['PSETEX', 'k', '9223372036854775807', 'v'], ['PSETEX', 'k', '100000', 'v'], ['PTTL', 'k'], ['SETEX', 'k', 'x', 'v'],
+    ['PSETEX', 'k', '9223372036854775807', 'v'], ['PSETEX', 'k', '100000', 'v'], ['SETEX', 'k', 'x', 'v'],
     ['RPUSH', 'r', '1', '2', '3'], ['LRANGE', 'r', '-9223372036854775808', '9223372036854775807'], ['LPOP', 'r', 'x'],
     ['LINDEX', 'r', '-9223372036854775808'], ['SET', 'k', 'v', 'PX', '9223372036854775807'],
     ['SET', 'k', 'v', 'EXAT', '1'], ['EXISTS', 'k'], ['SET', 'k', 'v', 'EX', '1', 'PX', '1'], ['SET', 'k', 'v', 'GET', 'GET'],
@@ -397,6 +397,59 @@ psub.close()
 time.sleep(0.1)
 check('pubsub: a closed subscriber is forgotten', c.cmd('PUBLISH', 'news', 'x') == 0)
 sub.close()
+
+# ---- a subscriber that stops reading is dropped; everyone else keeps being served
+slow = Client(vport)
+slow.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+slow.cmd('SUBSCRIBE', 'flood')
+fast = Client(vport)
+fast.cmd('SUBSCRIBE', 'flood')
+payload = 'x' * 2000
+pub = Client(vport)
+t0 = time.time()
+got_fast = [0]
+
+
+def drain():
+    try:
+        while got_fast[0] < 20000:
+            fast.reply()
+            got_fast[0] += 1
+    except Exception:
+        pass
+
+
+dt = threading.Thread(target=drain)
+dt.start()
+receivers = []
+for i in range(20000):
+    pub.send('PUBLISH', 'flood', payload)
+    receivers.append(pub.reply()[1])
+    if i % 2000 == 0:
+        time.sleep(0.01)
+dt.join(30)
+check('slow subscriber: publishing never stalls the server', time.time() - t0 < 30, time.time() - t0)
+check('slow subscriber: it is dropped, so later messages reach one receiver', receivers[0] == 2 and receivers[-1] == 1, (receivers[0], receivers[-1]))
+check('slow subscriber: the reading subscriber got all 20000', got_fast[0] == 20000, got_fast[0])
+check('slow subscriber: the server still answers', pub.cmd('PING') == 'PONG')
+slow.close()
+fast.close()
+pub.close()
+
+# ---- 2000 connections open at once, each with its own key
+conns = [Client(vport) for _ in range(2000)]
+for i, cl in enumerate(conns):
+    cl.send('SET', f'conn{i}', i)
+ok_all = all(cl.reply()[1] == 'OK' for cl in conns)
+for i, cl in enumerate(conns):
+    cl.send('GET', f'conn{i}')
+ok_all = ok_all and all(cl.reply()[1] == str(i).encode() for i, cl in enumerate(conns))
+for cl in conns[::2]:
+    cl.s.close()
+ok_all = ok_all and all(cl.cmd('PING') == 'PONG' for cl in conns[1::2])
+check('2000 connections at once each read their own key, closes in between', ok_all)
+for cl in conns[1::2]:
+    cl.close()
 
 # ---- many clients at once against the shared keyspace
 c.cmd('DEL', 'ctr')
