@@ -30,6 +30,8 @@ type P:
   stack: [Int] = []   # the nodes being printed (parents of the current one)
   expand_last: Int = 0  # the arrow/function printed as an expanded last (1) or first (2) argument
   stmt_head: Int = -1   # (an expression statement's expression)
+  dir_ok: Bool = true   # the next statement list may start with directives (a program or a function body)
+  in_prologue: Bool = false   # the statement being printed is a directive
   bailout: Bool = false  # an expanded argument's parameters would break (ArgExpansionBailout)
 
 # ---- small helpers
@@ -454,8 +456,12 @@ fn stmt_list(var p: P, l: Int, endpos: Int) -> Doc:
   var parts: [Doc] = []
   let xs = items(p, l)
   var first = true
+  var prologue = p.dir_ok
+  p.dir_ok = false
   for i in 0..xs.len:
     let s = xs[i]
+    if prologue and not (k(p, s) == ast.N_EXPRSTMT and k(p, p.t.nd[s].a) == ast.N_STR): prologue = false
+    p.in_prologue = prologue
     if k(p, s) == ast.N_EMPTY: continue
     if not first:
       parts.push(hl())
@@ -729,6 +735,8 @@ fn pr_return(var p: P, n: Int, kw: Str) -> Doc:
   return cat(parts)
 
 fn pr_block(var p: P, n: Int) -> Doc:
+  let kp0 = k(p, parent(p))
+  p.dir_ok = kp0 == ast.N_FUNC or kp0 == ast.N_FUNCEXPR or kp0 == ast.N_ARROW or kp0 == ast.N_METHOD or kp0 == ast.N_GET or kp0 == ast.N_SET or kp0 == ast.N_CTOR
   let l = p.t.nd[n].a
   let endp = p.t.nd[n].end
   var has = false
@@ -3072,6 +3080,8 @@ fn needs_parens(p: P, n: Int) -> Bool:
   if par <= 0: return false
   let kn = k(p, n)
   let kp = k(p, par)
+  # a string statement that isn't a directive
+  if kn == ast.N_STR and kp == ast.N_EXPRSTMT: return not (p.in_prologue and p.t.nd[par].a == n)
   # statement starts: an object literal, a function or class expression, `let[`
   if p.stmt_head > 0 and starts_stmt(p, n):
     if kn == ast.N_OBJECT or kn == ast.N_FUNCEXPR or kn == ast.N_CLASSEXPR: return true

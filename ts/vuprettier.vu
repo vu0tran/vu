@@ -136,7 +136,9 @@ fn main(fs: Fs, os: Os) throws:
     jobs.push(Job(f + "", src))
   # formatting runs on every core (each file on its own)
   var res: [Res] = []
-  for j in jobs: res.push(format(j.path, j.src, o))
+  for j in jobs: res.push(Res("", ""))
+  par for ji in 0..jobs.len:
+    res[ji] = format(jobs[ji].path, jobs[ji].src, o)
   var bad = 0
   var errs = 0
   for ii in 0..jobs.len:
