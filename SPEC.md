@@ -1027,7 +1027,8 @@ one task thread per core the program may use (`VU_THREADS=n` sets the number), n
 the threads in turn, and each task stays on its thread. A task runs until it waits for the network,
 a channel or a timer; then another task that's ready on that thread runs. Tasks share nothing but
 channels: the arguments move into the new task, so every
-parameter of `f` that isn't plain data or a capability must be `own`. `f` returns nothing and
+parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file for `fs.read`
+at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
 can't fail (no caller would receive the result or the error). When `main` returns, the program
 ends, whatever its tasks are doing.
 

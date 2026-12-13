@@ -18169,3 +18169,48 @@ divisions and square roots).
 list by the same counter, a bound in a var that changes, the ordinary copy for a 5th element; against
 Python, sanitizers clean. A loop to `..=n` one past the end, and `j - a` with a = 1, still stop at the
 first index out of range. Nothing found. Tests 5462, 5463, 5464.
+
+## fs.read on macOS: at most 2 threads opening files at once (branch vu-speed10)
+
+vknip on a generated monorepo (genmono.py 100 300 0: 32,944 files) spent more CPU in the kernel than
+in its own code: 6.3 s of system time against 1.5 s of user time for 1.0 s of wall time, on the M1 Max
+with 10 task threads. The profile put it in `open`: macOS serializes it in the kernel, so each open
+gets dearer the more threads open files at once (934 samples in `open` on 1 thread, 3,819 on 10),
+and vknip with 4 threads (0.78 s) beat it with all 10 (0.89 s).
+
+`fs.read` now lets at most 2 threads open files at once on macOS (a dispatch semaphore, no system
+call when nobody waits). It's only a hint: a thread that has waited 10 ms opens anyway, so an open
+that blocks, such as a FIFO's with no writer yet, can't hold up the program's other reads (checked
+with a cap of 1 and a FIFO left waiting: the other read went ahead after 15 ms). `VU_OPEN_GATE=n`
+sets the number, 0 lifts it. Linux's open scales with threads: no cap there.
+
+vknip, 10 runs alternated, medians (the machine loaded by other sessions, load average about 10):
+
+| | no cap | cap of 2 (now the default) |
+|---|---|---|
+| wall | 1.01 s | **0.88 s** (-13%) |
+| CPU (user + system, with vknip's node processes) | 7.5 s | **4.6 s** (-39%) |
+
+Same output. A cap of 1 used the least CPU (4.2 s) but no less wall time than none; a waiting
+loop of `sched_yield` instead of the semaphore was as fast but used more CPU.
+
+Also on this branch: `http` (the standard module) asks for the client's address once a connection
+instead of once a request (a `getpeername` and a formatting: 9% of the hello server's samples on
+the M1), and a bench-http workflow runs bench/http with the servers on 1 and then 2 cores of their
+own and wrk on the other two. Its first run (Linux, 4 vCPUs), requests a second:
+
+| | hello, 1 thread | hello, 2 | json, 1 thread | json, 2 |
+|---|---|---|---|---|
+| EPYC 9V74: vu / vustd | 131,988 / 120,962 | 195,590 / 184,094 | 66,417 / 62,418 | 89,962 / 82,842 |
+| EPYC 9V74: Go raw / net/http | 113,982 / 71,485 | 189,333 / 101,855 | 15,397 / 12,280 | 20,212 / 16,003 |
+| Neoverse-N2: vu / vustd | 141,411 / 123,427 | **314,558** / 288,605 | 60,395 / 49,892 | 127,603 / 112,037 |
+| Neoverse-N2: Go raw / net/http | 129,102 / 58,576 | 280,460 / 111,128 | 13,924 / 10,620 | 27,549 / 19,015 |
+
+On Linux Vu gets faster with a second thread (1.5x to 2.2x), unlike on the M1, where local TCP in
+the kernel gets dearer per call with more threads (Go's too).
+
+**Attack rounds.** 16 tasks reading 200 files and 50 missing ones each, every read checked against
+its own file's text, under the sanitizers; a FIFO's open left blocking with a cap of 1. Nothing
+found in the cap. Found on the way, older than it and not fixed here: a task whose `fs.read` blocks
+(a FIFO with no writer) blocks every task on its thread, the main one too when it lands there. Test
+5465.
