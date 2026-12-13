@@ -813,7 +813,7 @@ fn gen_message(var o: Str, g: Gen, m: Msg):
   o += "  return m\n\n"
   o += "fn {m.vu}_merge(bs: [Byte], var pos: Int, end: Int, var m: {m.vu}) throws:\n"
   o += "  while pos < end:\n"
-  o += "    let key = wire.varint(bs, &pos, end)?\n"
+  o += "    let key = wire.key(bs, &pos, end)?\n"
   if m.fields.len == 0:
     o += "    wire.skip(bs, &pos, end, key >>> 3, key & 7)?\n\n"
     return
@@ -834,7 +834,7 @@ fn gen_message(var o: Str, g: Gen, m: Msg):
       else:
         o += "{ind}var v = {zero_scalar(f.ty)}\n"
       o += "{ind}while pos < e:\n"
-      o += "{ind}  let k2 = wire.varint(bs, &pos, e)?\n"
+      o += "{ind}  let k2 = wire.key(bs, &pos, e)?\n"
       o += "{ind}  if k2 == {key_of(1, wire_type(f.key))}: k = {get_value(g, kf, f.key, "e", m.proto3)}\n"
       o += "{ind}  elif k2 == {key_of(2, wt_of(f, f.ty))}: v = {get_value(g, f, f.ty, "e", m.proto3)}\n"
       o += "{ind}  else: wire.skip(bs, &pos, e, k2 >>> 3, k2 & 7)?\n"

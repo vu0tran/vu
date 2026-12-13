@@ -111,14 +111,29 @@ fn varint(bs: [Byte], var pos: Int, end: Int) -> Int throws:
     if p >= end: fail "truncated varint"
     b = int(bs[p])
     p += 1
-    if shift == 63:
-      if b > 1: fail "varint over 64 bits"
-    v = v | ((b & 127) << shift)
+    v = v | ((b & 127) << shift)    # a 10th byte's bits past the 64th are dropped, as protoc does
     if b < 128: break
     shift += 7
     if shift > 63: fail "varint over 10 bytes"
   pos = p
   return v
+
+# A field's key (its number and wire type), or a length: as protoc reads them, at most 5 bytes, and a
+# 5th byte's bits past the 32nd are dropped.
+fn key(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  var p = pos
+  var v = 0
+  var shift = 0
+  while true:
+    if p >= end: fail "truncated varint"
+    let b = int(bs[p])
+    p += 1
+    v = v | ((b & 127) << shift)
+    if b < 128: break
+    shift += 7
+    if shift > 28: fail "varint over 5 bytes"
+  pos = p
+  return v & 0xFFFFFFFF
 
 fn fixed32(bs: [Byte], var pos: Int, end: Int) -> Int throws:
   if pos + 4 > end: fail "truncated fixed32"
@@ -143,7 +158,7 @@ fn read_float(bs: [Byte], var pos: Int, end: Int) -> Float throws:
 
 # The end of a length-delimited value that starts at pos (after its length).
 fn len_end(bs: [Byte], var pos: Int, end: Int) -> Int throws:
-  let n = varint(bs, &pos, end)?
+  let n = key(bs, &pos, end)?
   if n < 0 or n > end - pos: fail "length {n} past the end of the message"
   return pos + n
 
@@ -166,6 +181,7 @@ fn sint32(v: Int) -> Int:
 
 # Skips a field whose key has been read (an unknown field, or a known one with the wrong wire type).
 fn skip(bs: [Byte], var pos: Int, end: Int, field: Int, wt: Int) throws:
+  if field <= 0: fail "bad field number {field}"
   if wt == VARINT:
     varint(bs, &pos, end)?
   elif wt == I64:
@@ -178,18 +194,15 @@ fn skip(bs: [Byte], var pos: Int, end: Int, field: Int, wt: Int) throws:
     pos += 4
   elif wt == SGROUP:
     while true:
-      let key = varint(bs, &pos, end)?
-      let f = key >>> 3
-      let t = key & 7
+      let k = key(bs, &pos, end)?
+      let f = k >>> 3
+      let t = k & 7
       if t == EGROUP:
         if f != field: fail "mismatched end group"
         return
       skip(bs, &pos, end, f, t)?
   else:
     fail "bad wire type {wt}"
-
-fn check_field(f: Int) throws:
-  if f <= 0 or f > 536870911: fail "bad field number {f}"
 
 # ---- Floats as bits
 
