@@ -922,30 +922,93 @@ fn sequences(data: Str, lo: Int, hi: Int, var f: Frame, lits: Int, nlits: Int, b
 fn compress(data: Str) -> Str:
   return compress_level(data, 1)
 
+# A frame holding data, with its content size and checksum. Level 0: raw and RLE blocks only; 1 and
+# up: greedy matching over a 2 MB window, literals Huffman-coded, sequences with the predefined FSE
+# tables.
 fn compress_level(data: Str, level: Int) -> Str:
-  return raw_frame(data)
-
-# A frame of raw and RLE blocks (and the checksum): what any decoder reads.
-fn raw_frame(data: Str) -> Str:
-  var out = ""
-  out.reserve(data.len + data.len / BLOCK_MAX * 3 + 32)
-  out += le(MAGIC, 4)
-  out += le(228, 1)   # 8-byte content size, single segment, checksum
-  out += le(data.len, 8)
+  var w = BW([], 0, 0)
+  w.out.reserve(data.len / 2 + 64)
+  put_le(&w, MAGIC, 4)
+  let wlog = 21
+  let single = data.len <= 1 << wlog
+  var fcs = 3
+  var fsize = 8
+  if data.len < 256 and single:
+    fcs = 0
+    fsize = 1
+  elif data.len < 65792:
+    fcs = 1
+    fsize = 2
+  elif data.len < 1 << 32:
+    fcs = 2
+    fsize = 4
+  put_le(&w, fcs << 6 | if_int(single) << 5 | 4, 1)
+  if not single: put_le(&w, (wlog - 10) << 3, 1)
+  if fcs == 1: put_le(&w, data.len - 256, 2)
+  else: put_le(&w, data.len, fsize)
+  var e = Enc([0] * (1 << HLOG), 1, 4, 8, [], [], [], [], [], [], 1 << wlog, level)
   var at = 0
   while true:
     let end = min(at + BLOCK_MAX, data.len)
     let last = if_int(end == data.len)
     if end > at and same(data, at, end):
-      out += le(last | 2 | (end - at) << 3, 3)
-      out += data[at..at + 1]
+      put_le(&w, last | 2 | (end - at) << 3, 3)
+      w.out.push(data[at])
+    elif level <= 0 or end - at < 16:
+      raw_block(data, at, end, last, &w)
     else:
-      out += le(last | (end - at) << 3, 3)
-      out += data[at..end]
+      comp_block(data, at, end, last, &e, &w)
     at = end
     if last == 1: break
-  out += le(xxh64(data, 0), 4)
-  return out
+  put_le(&w, xxh64(data, 0), 4)
+  return w.out.take_str()
+
+const HLOG = 17
+
+# The encoder's state between blocks.
+type Enc:
+  head: [Int]          # by hash of the next 5 bytes: the last position + 1 where they were
+  r1, r2, r3: Int      # repeat offsets, as the decoder will have them
+  lits: [Byte]         # this block's literals
+  ll, ml, ov: [Int]    # its sequences: literal length, match length, offset value
+  llc, mlc: [Int]      # small lengths' codes
+  window: Int
+  level: Int
+
+# Output bytes and the bits not yet in them (forward: the lowest first).
+type BW:
+  out: [Byte]
+  acc: Int
+  cnt: Int
+
+fn put_le(var w: BW, v: Int, n: Int):
+  for i in 0..n: w.out.push(byte(v >>> (8 * i) & 255))
+
+# n bits (up to 32) of v.
+fn put_bits(var w: BW, v: Int, n: Int):
+  w.acc = w.acc | (v & ((1 << n) - 1)) << w.cnt
+  w.cnt += n
+  if w.cnt >= 32:
+    w.out.push(byte(w.acc & 255))
+    w.out.push(byte(w.acc >>> 8 & 255))
+    w.out.push(byte(w.acc >>> 16 & 255))
+    w.out.push(byte(w.acc >>> 24 & 255))
+    w.acc = w.acc >>> 32
+    w.cnt -= 32
+
+# Ends a backward bit stream: the marker bit, then the last bits to a whole byte.
+fn close_bits(var w: BW):
+  put_bits(&w, 1, 1)
+  while w.cnt > 0:
+    w.out.push(byte(w.acc & 255))
+    w.acc = w.acc >>> 8
+    w.cnt -= 8
+  w.acc = 0
+  w.cnt = 0
+
+fn raw_block(data: Str, at: Int, end: Int, last: Int, var w: BW):
+  put_le(&w, last | (end - at) << 3, 3)
+  for i in at..end: w.out.push(data[i])
 
 fn if_int(b: Bool) -> Int:
   return 1 if b else 0
@@ -957,7 +1020,395 @@ fn same(data: Str, at: Int, end: Int) -> Bool:
     if data[i] != b: return false
   return true
 
-fn le(v: Int, n: Int) -> Str:
-  var bs: [Byte] = []
-  for i in 0..n: bs.push(byte(v >> (8 * i) & 255))
-  return bs.take_str()
+# How many bytes from a and b (a < b) are the same, up to end for b.
+fn match_len(data: Str, a: Int, b: Int, end: Int) -> Int:
+  var i = 0
+  while b + i + 8 <= end:
+    let x = data.read_le(a + i, 8) ^ data.read_le(b + i, 8)
+    if x != 0:
+      var y = x
+      while y & 255 == 0:
+        y = y >>> 8
+        i += 1
+      return i
+    i += 8
+  while b + i < end and data[a + i] == data[b + i]: i += 1
+  return i
+
+# A compressed block for data[at..end], or a raw one when that is smaller.
+fn comp_block(data: Str, at: Int, end: Int, last: Int, var e: Enc, var w: BW):
+  let r1 = e.r1
+  let r2 = e.r2
+  let r3 = e.r3
+  find_sequences(data, at, end, &e)
+  var body = BW([], 0, 0)
+  body.out.reserve(end - at)
+  put_literals(&body, e.lits)
+  put_sequences(&body, &e)
+  if body.out.len >= end - at or body.out.len >= BLOCK_MAX:
+    e.r1 = r1
+    e.r2 = r2
+    e.r3 = r3
+    raw_block(data, at, end, last, &w)
+    return
+  put_le(&w, last | 4 | body.out.len << 3, 3)
+  for b in body.out: w.out.push(b)
+
+# Greedy matching: at each position the last one with the same next 5 bytes (or the last offset),
+# kept when 4 or more bytes match; positions with no match are passed over faster the longer
+# there has been none.
+fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
+  e.lits.truncate(0)
+  e.ll.truncate(0)
+  e.ml.truncate(0)
+  e.ov.truncate(0)
+  var head: [Int] = []
+  swap(&head, &e.head)
+  var anchor = at
+  var i = at
+  let stop = end - 8
+  let win = e.window
+  while i < stop:
+    let v = data.read_le(i, 8)
+    let h = ((v << 24) *% P1) >>> (64 - HLOG)
+    let cand = head[h] - 1
+    head[h] = i + 1
+    var off = 0
+    var len = 0
+    # the last offset, one byte on (a literal before it)
+    if true:
+      let rp = i - e.r1
+      if rp >= 0 and data.read_le(rp, 4) == v & 4294967295:
+        off = e.r1
+        len = 4 + match_len(data, rp + 4, i + 4, end)
+    if len == 0 and cand >= 0 and i - cand <= win and data.read_le(cand, 4) == v & 4294967295:
+      off = i - cand
+      len = 4 + match_len(data, cand + 4, i + 4, end)
+    if len == 0:
+      i += 1 + ((i - anchor) >> 8)
+      continue
+    # back over equal bytes before the match
+    while i > anchor and i - off > 0 and data[i - 1] == data[i - off - 1]:
+      i -= 1
+      len += 1
+    let ll = i - anchor
+    for j in anchor..i: e.lits.push(data[j])
+    var ov = off + 3
+    if ll > 0:
+      if off == e.r1: ov = 1
+      elif off == e.r2: ov = 2
+      elif off == e.r3: ov = 3
+    elif off == e.r2: ov = 1
+    elif off == e.r3: ov = 2
+    elif off == e.r1 - 1: ov = 3
+    # the repeat offsets, as the decoder will update them
+    if ov > 3:
+      e.r3 = e.r2
+      e.r2 = e.r1
+      e.r1 = off
+    else:
+      var idx = ov - 1
+      if ll == 0: idx += 1
+      if idx > 0:
+        if idx > 1: e.r3 = e.r2
+        e.r2 = e.r1
+        e.r1 = off
+    e.ll.push(ll)
+    e.ml.push(len)
+    e.ov.push(ov)
+    # positions inside the match go into the table too (a few of them)
+    let mend = i + len
+    if mend - 2 < stop:
+      let p = mend - 2
+      head[((data.read_le(p, 8) << 24) *% P1) >>> (64 - HLOG)] = p + 1
+    i = mend
+    anchor = i
+  for j in anchor..end: e.lits.push(data[j])
+  swap(&head, &e.head)
+
+# The literals section: raw, RLE, or Huffman-coded in 1 or 4 streams, whichever is smallest.
+fn put_literals(var w: BW, lits: [Byte]):
+  let n = lits.len
+  if n == 0:
+    w.out.push(0)
+    return
+  var freq = [0] * 256
+  for b in lits: freq[int(b)] += 1
+  var maxsym = 0
+  var distinct = 0
+  for s in 0..256:
+    if freq[s] > 0:
+      maxsym = s
+      distinct += 1
+  if distinct == 1:
+    lit_header(&w, 1, n)
+    w.out.push(lits[0])
+    return
+  if n < 64 or maxsym > 128:
+    raw_literals(&w, lits)
+    return
+  let lens = huf_lengths(freq, maxsym + 1)
+  var tb = 0
+  for l in lens: tb = max(tb, l)
+  # codes: as the decoder's table assigns them (by weight, then symbol)
+  var codes = [0] * (maxsym + 1)
+  var next = [0] * 13
+  var count = [0] * 13
+  for l in lens:
+    if l > 0: count[tb + 1 - l] += 1
+  var pos = 0
+  for x in 1..tb + 1:
+    next[x] = pos
+    pos += count[x] << (x - 1)
+  for s in 0..maxsym + 1:
+    let l = lens[s]
+    if l > 0:
+      let x = tb + 1 - l
+      codes[s] = next[x] >> (x - 1)
+      next[x] += 1 << (x - 1)
+  # the table description: maxsym weights, 4 bits each (the last symbol's is implied)
+  var desc: [Byte] = []
+  desc.push(byte(127 + maxsym))
+  var k = 0
+  while k < maxsym:
+    var hi = 0
+    if lens[k] > 0: hi = tb + 1 - lens[k]
+    var lo = 0
+    if k + 1 < maxsym and lens[k + 1] > 0: lo = tb + 1 - lens[k + 1]
+    desc.push(byte(hi << 4 | lo))
+    k += 2
+  var body = BW([], 0, 0)
+  body.out.reserve(n)
+  for b in desc: body.out.push(b)
+  var four = n > 1023
+  if four:
+    let seg = (n + 3) / 4
+    let jt = body.out.len
+    for q in 0..6: body.out.push(0)
+    var sizes = [0, 0, 0]
+    for q in 0..4:
+      let from = q * seg
+      let to = min(from + seg, n)
+      let before = body.out.len
+      huf_encode(&body, lits, from, to, codes, lens)
+      if q < 3: sizes[q] = body.out.len - before
+    for q in 0..3:
+      if sizes[q] > 65535:
+        raw_literals(&w, lits)
+        return
+      body.out[jt + 2 * q] = byte(sizes[q] & 255)
+      body.out[jt + 2 * q + 1] = byte(sizes[q] >> 8)
+  else:
+    huf_encode(&body, lits, 0, n, codes, lens)
+  let comp = body.out.len
+  if comp + 8 >= n:
+    raw_literals(&w, lits)
+    return
+  var sf = 0
+  var bits = 10
+  if four: sf = 1
+  if comp > 1023 or n > 1023:
+    if n < 16384 and comp < 16384:
+      sf = 2
+      bits = 14
+    else:
+      sf = 3
+      bits = 18
+  let h = 2 | sf << 2 | n << 4 | comp << (4 + bits)
+  put_le(&w, h, 3 + if_int(sf >= 2) + if_int(sf == 3))
+  for b in body.out: w.out.push(b)
+
+fn raw_literals(var w: BW, lits: [Byte]):
+  lit_header(&w, 0, lits.len)
+  for b in lits: w.out.push(b)
+
+# A raw or RLE literals header.
+fn lit_header(var w: BW, kind: Int, n: Int):
+  if n < 32: w.out.push(byte(kind | n << 3))
+  elif n < 4096: put_le(&w, kind | 4 | n << 4, 2)
+  else: put_le(&w, kind | 12 | n << 4, 3)
+
+# Symbols from..to of lits as one Huffman-coded stream (the last first: the decoder reads it from
+# its end).
+fn huf_encode(var w: BW, lits: [Byte], from: Int, to: Int, codes: [Int], lens: [Int]):
+  var k = to - 1
+  while k >= from:
+    let s = int(lits[k])
+    put_bits(&w, codes[s], lens[s])
+    k -= 1
+  close_bits(&w)
+
+# Huffman code lengths for the counts, at most 11 bits (counts halved until they fit).
+fn huf_lengths(freq: [Int], n: Int) -> [Int]:
+  var f: [Int] = []
+  for j in 0..n: f.push(freq[j])
+  while true:
+    let lens = huf_try(f)
+    var deepest = 0
+    for x in lens: deepest = max(deepest, x)
+    if deepest <= 11: return lens
+    for j in 0..n:
+      if f[j] > 0: f[j] = max(1, f[j] / 2)
+
+fn huf_try(f: [Int]) -> [Int]:
+  let n = f.len
+  var leaves: [Int] = []   # weight << 16 | symbol, sorted
+  for j in 0..n:
+    if f[j] > 0: leaves.push((f[j] << 16) | j)
+  leaves.sort()
+  var lens = [0] * n
+  let m = leaves.len
+  var weight: [Int] = []
+  for x in leaves: weight.push(x >> 16)
+  var parent = [-1] * (2 * m)
+  var li = 0
+  var ni = m
+  var made = m
+  while made < 2 * m - 1:
+    var pick = [0, 0]
+    for q in 0..2:
+      if li < m and (ni >= made or weight[li] <= weight[ni]):
+        pick[q] = li
+        li += 1
+      else:
+        pick[q] = ni
+        ni += 1
+    weight.push(weight[pick[0]] + weight[pick[1]])
+    parent[pick[0]] = made
+    parent[pick[1]] = made
+    made += 1
+  var depth = [0] * (2 * m)
+  var k = 2 * m - 3
+  while k >= 0:
+    depth[k] = depth[parent[k]] + 1
+    k -= 1
+  for q in 0..m: lens[leaves[q] & 0xFFFF] = depth[q]
+  return lens
+
+# ---- FSE encoding
+
+# An FSE encoding table: the next states, and per symbol (delta bits << 32 | find state + 65536).
+type CTable:
+  next: [Int]
+  sym: [Int]
+  log: Int
+
+fn ctable(norm: [Int], al: Int) -> CTable:
+  let size = 1 << al
+  var cumul = [0] * (norm.len + 1)
+  var symbol = [0] * size
+  var high = size - 1
+  for s in 1..norm.len + 1:
+    if norm[s - 1] == -1:
+      cumul[s] = cumul[s - 1] + 1
+      symbol[high] = s - 1
+      high -= 1
+    else:
+      cumul[s] = cumul[s - 1] + norm[s - 1]
+  let step = (size >> 1) + (size >> 3) + 3
+  let mask = size - 1
+  var pos = 0
+  for s in 0..norm.len:
+    for i in 0..norm[s]:
+      symbol[pos] = s
+      pos = (pos + step) & mask
+      while pos > high: pos = (pos + step) & mask
+  var next = [0] * size
+  for u in 0..size:
+    let s = symbol[u]
+    next[cumul[s]] = size + u
+    cumul[s] += 1
+  var sym = [0] * norm.len
+  var total = 0
+  for s in 0..norm.len:
+    let c = norm[s]
+    if c == 0: sym[s] = (((al + 1) << 16) - size) << 32
+    elif c == -1 or c == 1:
+      sym[s] = ((al << 16) - size) << 32 | (total - 1 + 65536)
+      total += 1
+    else:
+      let mb = al - highbit(c - 1)
+      sym[s] = ((mb << 16) - (c << mb)) << 32 | (total - c + 65536)
+      total += c
+  return CTable(next, sym, al)
+
+fn delta_bits(t: CTable, s: Int) -> Int:
+  return t.sym[s] >> 32
+
+fn find_state(t: CTable, s: Int) -> Int:
+  return (t.sym[s] & 4294967295) - 65536
+
+fn fse_init(t: CTable, s: Int) -> Int:
+  let d = delta_bits(t, s)
+  let nb = (d + 32768) >> 16
+  let v = (nb << 16) - d
+  return t.next[(v >> nb) + find_state(t, s)]
+
+fn fse_put(var w: BW, t: CTable, state: Int, s: Int) -> Int:
+  let nb = (state + delta_bits(t, s)) >> 16
+  put_bits(&w, state, nb)
+  return t.next[(state >> nb) + find_state(t, s)]
+
+fn ll_code(ll: Int) -> Int:
+  if ll < 16: return ll
+  if ll >= 64: return highbit(ll) + 19
+  let base = ll_base()
+  var c = 16
+  while base[c + 1] <= ll: c += 1
+  return c
+
+fn ml_code(ml: Int) -> Int:
+  let mb = ml - 3
+  if mb < 32: return mb
+  if mb >= 128: return highbit(mb) + 36
+  let base = ml_base()
+  var c = 32
+  while base[c + 1] <= ml: c += 1
+  return c
+
+# The sequences section, with the predefined tables.
+fn put_sequences(var w: BW, var e: Enc):
+  let n = e.ll.len
+  if n < 128: w.out.push(byte(n))
+  elif n < 32512:
+    w.out.push(byte(128 + (n >> 8)))
+    w.out.push(byte(n & 255))
+  else:
+    w.out.push(255)
+    put_le(&w, n - 32512, 2)
+  if n == 0: return
+  w.out.push(0)   # all three tables predefined
+  let tl = ctable(ll_default(), 6)
+  let to = ctable(of_default(), 5)
+  let tm = ctable(ml_default(), 6)
+  let lb = ll_base()
+  let lx = ll_bits()
+  let mbase = ml_base()
+  let mx = ml_bits()
+  var llc = [0] * n
+  var mlc = [0] * n
+  var ofc = [0] * n
+  for k in 0..n:
+    llc[k] = ll_code(e.ll[k])
+    mlc[k] = ml_code(e.ml[k])
+    ofc[k] = highbit(e.ov[k])
+  var k = n - 1
+  var sm = fse_init(tm, mlc[k])
+  var so = fse_init(to, ofc[k])
+  var sl = fse_init(tl, llc[k])
+  put_bits(&w, e.ll[k] - lb[llc[k]], lx[llc[k]])
+  put_bits(&w, e.ml[k] - mbase[mlc[k]], mx[mlc[k]])
+  put_bits(&w, e.ov[k] - (1 << ofc[k]), ofc[k])
+  k -= 1
+  while k >= 0:
+    so = fse_put(&w, to, so, ofc[k])
+    sm = fse_put(&w, tm, sm, mlc[k])
+    sl = fse_put(&w, tl, sl, llc[k])
+    put_bits(&w, e.ll[k] - lb[llc[k]], lx[llc[k]])
+    put_bits(&w, e.ml[k] - mbase[mlc[k]], mx[mlc[k]])
+    put_bits(&w, e.ov[k] - (1 << ofc[k]), ofc[k])
+    k -= 1
+  put_bits(&w, sm, 6)
+  put_bits(&w, so, 5)
+  put_bits(&w, sl, 6)
+  close_bits(&w)
