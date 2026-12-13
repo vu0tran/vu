@@ -1,0 +1,25 @@
+# attack: split() on whitespace 16 bytes at a time: every ASCII whitespace byte, runs and words across block edges, UTF-8, control bytes that aren't whitespace (8, 14, 31, 127), empty and long strings, against Python's bytes.split()
+# expect: output 21683 164081 a74a8344ac5eeb8395684df510964cf91fe8e3104b473fcd25804353369d089b
+fn main():
+  let codes = [32, 9, 10, 11, 12, 13, 97, 98, 122, 233, 26085, 8, 14, 31, 127, 33, 32, 32]
+  var seed = 12345
+  var out = ""
+  var pieces = 0
+  for round in 0..300:
+    var s = ""
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let n = (seed >>> 33) % (round * 3 + 1)
+    for i in 0..n:
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      let r = (seed >>> 33) % 100
+      if r < 40: s += chr(codes[(seed >>> 40) % 18])
+      elif r < 70: s += "word"
+      elif r < 85: s += "                 "
+      else: s += "\t\n  ab"
+    for w in s.split():
+      out += "[" + w + "]"
+      pieces += 1
+    out += "|"
+    let parts = s.split()
+    out += "{parts.len};"
+  print("{pieces} {out.len} {sha256(out).hex()}")
