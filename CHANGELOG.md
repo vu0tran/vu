@@ -18462,3 +18462,68 @@ the build before and after, compared:
    waves not taking the speculative results: no reports.
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
+
+## Blocking calls don't stall a thread's other tasks; macOS servers woken half as often (branch vu-sched)
+
+**A task blocked in a system call stalled every task on its thread.** A task that has started never
+moves to another thread, and new tasks go to the threads in turn starting with main's, so a task
+reading a FIFO no one had opened yet (`fs.read` waits for a writer) could stop `main` itself. Now
+the calls that can wait on the system (`fs.read`, `fs.write`, `fs.list`, `fs.mkdir`, `fs.remove`,
+`fs.rename`, `fs.exists`, `os.run`, `os.output`, `os.read_stdin`, `os.stdin_ready`) run on a
+blocking-call thread when the calling task shares its thread, and the task waits as it does for the
+network (`vu_blk_run` in tasks.c). The threads start as needed, up to 512 calls in progress, and end
+after 10 s idle. A task alone on its thread with nothing queued there makes the call itself: nothing
+else of that thread can be held up, and a task queued there meanwhile hasn't started, so an idle
+thread is woken to take it. Before, the repro (40 tasks each reading a FIFO, main reading a file then
+writing the FIFOs) hung at 1, 4 and 10 threads; 40 tasks each running `sleep 0.5` took over 2 s on
+10 threads with a ticker task starved, and now finish together in about 0.5 s.
+
+Cost: a program with 16 reader tasks on 10 threads reading 40,000 small files ran 7.0-7.3 G
+instructions against 6.4-6.6 G before (wall time the same within this machine's noise); a lone
+task's reads are made in place, as before. `VU_BLK_ALWAYS=1` sends every such call to the threads
+(for testing).
+
+**macOS: a socket is watched for room to write only once a task waits to write.** kqueue's
+edge-triggered write filter fires each time the other side acknowledges data (epoll's only after a
+write found no room), so a server sending small replies was woken once for the request and once for
+the acknowledgment of the reply. Counted on the hello server (wrk, 50 connections): kqueue events per
+request 1.97-1.99 before, 0.98-0.99 after, at 1, 4 and 10 threads; kevent calls per request at one
+thread 0.36 -> 0.22. Throughput couldn't be measured cleanly: the machine's load average was 25 to
+110 (other sessions' gates) throughout, and runs of the same build varied 2x. Interleaved runs (3 s
+each, median of 3) gave lazy 53-59k vs 34-68k req/s at 1 thread and 97-99k vs 64-94k at 10, i.e.
+no loss and probably a gain. Linux is unchanged (epoll doesn't fire that way).
+
+Linux (bench-http workflow, servers on 1 and 2 cores, wrk on two others), with this branch's
+blocking calls (Linux's network path is otherwise unchanged): hello 191k req/s on 1 thread, 300k on 2
+(x86-64; goraw 171k, 305k); 205k, 405k (arm64; goraw 184k, 382k); json 77k, 119k (x86-64) and 78k,
+164k (arm64). Scaling from 1 to 2 threads stays 1.57x and 1.98x for hello, 1.55x and 2.1x for json.
+The same workflow on main a few hours later, on other runners: hello 214k, 386k (x86-64), 198k, 379k
+(arm64). A run of both on the same runners was cancelled to leave CI to another PR; not re-run.
+
+**Tried and dropped** (measured with env switches, now removed):
+- New tasks on the spawning thread, spreading only when it falls behind (idle threads steal tasks
+  that haven't started). On Linux the hello and json servers were the same within 2% at 1 and 2
+  threads; on the task programs it kept ping-pong pairs together (0.33 G instructions in every run
+  against 0.34-4.26 G with tasks in turn). Dropped because a started task can't move: a server's
+  connections that arrive while it is lightly loaded would all stay on the accepting thread, and when
+  load comes later they could never spread (with tasks in turn they're spread from the start). It
+  needs tasks that move first.
+- A woken idle thread that steals a new task waking the next idle thread, and each wake claiming one
+  sleeper (so a burst of spawns wakes several threads, not the same one again). 40 CPU-bound tasks
+  from main finished in 0.56-0.66 s against 0.74-1.06 s, but alone it split ping-pong pairs more
+  often (6.1-7.3 G instructions in 2 of 3 runs) and HTTP didn't change; not kept without a cleaner
+  measurement.
+- Spinning before sleeping: the scheduler doesn't spin (a thread with nothing to do goes straight to
+  epoll_wait/kevent), so there was nothing to cut.
+
+**Attack rounds.**
+1. Round 1 (5801-5804, then every task test under TSan with `VU_BLK_ALWAYS=1` and the placement
+   switches on: 124 passed): found that a task alone on its thread made a blocking call in place even
+   with an unstarted task queued behind it on the same thread, and nothing woke an idle thread to take
+   it: main spawning a FIFO's writer (the first spawn goes to main's own thread) and then reading the
+   FIFO hung at 1 and 10 threads (5805). Fixed: a call is made in place only with nothing queued.
+2. Round 2 (5805 at 1, 2, 4 and 10 threads; 5806, main ending while calls wait forever on the
+   threads, under ASan/LSan; 5807, two tasks on different threads taking turns filling one connection
+   so the write filter is added on one poller and the socket moves to another): nothing found.
+Also found on the way, in my own harness: `VU_X=` (set but empty) counted as set, so a first A/B was
+both arms the same; the switches then needed a non-empty value.
