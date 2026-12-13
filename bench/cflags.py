@@ -58,12 +58,17 @@ progs = [b for b, _ in benches] + ["vuc"]
 print("gcc:", subprocess.run("gcc --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
 print("clang:", subprocess.run("clang --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
 print("cpu:", subprocess.run("grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model", shell=True, capture_output=True, text=True).stdout.strip(), os.cpu_count(), "cpus", flush=True)
+def uses_pool(p):
+    c = open(f"{work}/{p}.c").read()
+    i = c.find("\n/* vu-parts */\n")
+    return i >= 0 and ("vu_par_" in c[i:] or "vu_rsite" in c[i:])
 ctime = {}
 for name, cc, fl in variants:
     for p in progs:
-        omp = " -fopenmp -DVU_PAR" if p in ("spectralnorm", "mandelbrot") else ""
-        if cc == "clang" and omp and not os.path.exists("/usr/lib/llvm-18/lib/libomp.so") and subprocess.run("echo 'int main(){}' | clang -fopenmp -x c - -o /dev/null", shell=True).returncode != 0:
-            omp = ""
+        # (a program whose C runs loops on Vu's thread pool (spectralnorm, mandelbrot, and binarytrees since
+        # its sum became a parallel loop) is built as vu build builds it: -pthread -DVU_PAR. Vu's par loops
+        # are OpenMP regions only with VU_PAR_OMP=1, and the C calls the pool otherwise)
+        omp = " -pthread -DVU_PAR" if uses_pool(p) else ""
         t = time.time()
         sh(f"{cc} {fl}{omp} {work}/{p}.c -o {work}/{p}.{name} -lm")
         ctime[(name, p)] = time.time() - t

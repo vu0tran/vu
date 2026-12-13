@@ -18108,3 +18108,29 @@ Also measured (M1 Max): bench/workloads/graph.vu 0.62 s wall against the same pr
 0.69 s; calc.vu 0.53 s against 0.78 s (4.0G against 8.9G instructions); n-body 50M 1.18 s against
 a Rust version written alike (fixed array of bodies, mul_add) 1.77 s; 2 million `print` lines 0.03 s
 against C's printf 0.48 s.
+
+## gcc unrolls length copies too: n-body 1.96 -> 1.44 s with gcc (branch vu-speed8)
+
+The Linux benchmarks (bench-cflags, gcc 13 on x86-64 and arm64, against the Rust twins) put n-body
+furthest behind: 0.837 s against Rust's 0.564 s on an AMD EPYC 9V45, where on the M1 with clang Vu is
+ahead (1.18 s against 1.77 s). The difference is the C compiler: a loop in a copy of a function made for
+a list's one length (n-body's `advance`, for 5 bodies) was unrolled whole by clang only, as gcc was 27%
+slower when only the inner loop was. Unrolling both loops, gcc is faster: on the M1 with gcc 14,
+50M steps take 1.96 s as before, 2.50 s with the inner loop unrolled, 1.67 s with the outer one, and
+1.44 s with both (13.6G instructions), the same output. Now a loop in a length copy with a body of up
+to 200 nodes is `VU_UNROLL_LEN` (clang and gcc) and one of up to 600 is `VU_UNROLL_LENB` (gcc only:
+clang's n-body was 8.6G instructions and 12.6G with the outer loop unrolled too). clang's code is
+unchanged (8.63G either way). Neither is used under AddressSanitizer, where gcc's whole unrolling once
+reported a stack-use-after-scope that isn't one (VU_UNROLL16). Of the examples and workloads, only
+n-body has length copies.
+
+**Attack rounds.** Built with gcc 14 at -O3 and with UBSan (trap mode) at -O1 and -O3, and with clang,
+against Python: a length-8 copy with continue, break and return in its small loops; an n-body-shaped
+length-6 copy with a break out of the outer loop; the same with an outer body padded past 200 nodes so
+it takes `VU_UNROLL_LENB` (three inner loops, continue, break, return -1); test 973 (the copy called
+with other lengths, then an index past the end). Nothing found. Tests 5460, 5461.
+
+The benchmark script (bench/cflags.py) built Vu's par programs with OpenMP, which the C hasn't used
+since par loops moved to Vu's own pool (OpenMP only with VU_PAR_OMP=1), and binarytrees, whose sum is
+now a parallel loop, without the pool: the two runs before this one stopped at those links. Now every
+program whose C uses the pool is built as vu build builds it, with -pthread -DVU_PAR.

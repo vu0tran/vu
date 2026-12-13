@@ -4763,14 +4763,16 @@ fn s_range(var g: G, n: Node) -> Bool:
       # that inlines a call taking a local's address reported a stack-use-after-scope that isn't one:
       # targeted 148 on Linux x86-64, with the map lookup's probe slot)
       if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "VU_UNROLL16 " + header
-    elif g.const_len.len > 0 and node_count(body, 0) <= 200:
+    elif g.const_len.len > 0 and node_count(body, 0) <= 600:
       # in a copy for a list's one length L (length specialization): a loop over that list has at most
       # L passes, known to the C compiler once it propagates the constant, so unrolling it L times
-      # unrolls it whole (another small loop is unrolled L times, which costs only its size). clang
-      # only (VU_UNROLL_LEN in the runtime): n-body 15.2 -> 8.6 G with clang; gcc's was 27% slower.
+      # unrolls it whole (another small loop is unrolled L times, which costs only its size). A small
+      # body: VU_UNROLL_LEN (clang and gcc); a bigger one, as n-body's outer loop: VU_UNROLL_LENB (gcc
+      # only). The numbers are in the runtime, at the macros.
       var lv = 2
       for _, v in g.const_len: lv = max(lv, v)
-      header = "VU_UNROLL_LEN({lv}) " + header
+      if node_count(body, 0) <= 200: header = "VU_UNROLL_LEN({lv}) " + header
+      else: header = "VU_UNROLL_LENB({lv}) " + header
     let fl = push_fusable(g, n)
     # (room for the body's pushes made first, when it isn't the fused loop below: presize)
     if step == "1" and not (fl != "" and not n.flag):

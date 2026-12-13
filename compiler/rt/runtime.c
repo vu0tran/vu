@@ -2713,14 +2713,25 @@ VU_G VU_TL int64_t vu_njobs, vu_capjobs;
 VU_G VU_TL int vu_draining;
 /* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */
 #define VU_MAX_DROP_DEPTH 1000
-/* A loop in a copy of a function for a list's one length L: unrolled L times by clang, which then
-   unrolls it whole (n-body: 15.2 -> 8.6 G instructions). Not by gcc: n-body was 27% slower with it. */
+/* A loop in a copy of a function for a list's one length L: unrolled L times, so whole. clang, on a
+   loop with a small body (VU_UNROLL_LEN): n-body 15.2 -> 8.6 G instructions; on the outer loop too
+   (VU_UNROLL_LENB, a bigger body) it was 12.6 G. gcc, on both loops: n-body 1.96 -> 1.41 s (M1, gcc 14),
+   where only the inner one was 2.50 s and only the outer one 1.67 s. Not under AddressSanitizer, where
+   gcc's whole unrolling reported a stack-use-after-scope that isn't one (VU_UNROLL16, below). */
 #define VU_PRAGMA_(x) _Pragma(#x)
 #if defined(VU_UNROLL_LEN)
 #elif defined(__clang__)
 #define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
-#else
+#define VU_UNROLL_LENB(n)
+#elif defined(__SANITIZE_ADDRESS__)
 #define VU_UNROLL_LEN(n)
+#define VU_UNROLL_LENB(n)
+#else
+#define VU_UNROLL_LEN(n) VU_PRAGMA_(GCC unroll n)
+#define VU_UNROLL_LENB(n) VU_PRAGMA_(GCC unroll n)
+#endif
+#ifndef VU_UNROLL_LENB
+#define VU_UNROLL_LENB(n)
 #endif
 /* (the depth of nested map drops, and of the compiler's drops where the stack can't be read: a field of
    the thread's string pool, a VU_FTL, as a __thread int of its own it cost a call of _tlv_get_addr at
