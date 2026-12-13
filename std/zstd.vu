@@ -229,7 +229,9 @@ fn frame(data: Str, at0: Int, var f: Frame) -> Int throws:
   f.rep3 = 8
   if content > 0:
     if f.max > 0 and f.n + content > f.max: fail "the result is longer than {f.max} bytes"
-    if content < (1 << 40): room(&f, f.n + content + 2 * BLOCK_MAX + 4 * SLACK)
+    # (room for all of it at once, unless the frame claims much more than its input could hold)
+    let most = max(data.len * 64, 1 << 24)
+    room(&f, f.n + min(content, most) + 2 * BLOCK_MAX + 4 * SLACK)
   var last = false
   while not last:
     if at + 3 > data.len: fail "truncated block"
@@ -960,7 +962,7 @@ fn compress_level(data: Str, level: Int) -> Str:
   if not single: put_le(&w, (wlog - 10) << 3, 1)
   if fcs == 1: put_le(&w, data.len - 256, 2)
   else: put_le(&w, data.len, fsize)
-  var e = Enc([0] * (1 << HLOG), 1, 4, 8, [], [], [], [], [], [], 1 << wlog, level)
+  var e = Enc([0] * (1 << HLOG), 1, 4, 8, [], [], [], [], [], [], [], small_codes(ll_base(), 64, 0), small_codes(ml_base(), 128, 3), 1 << wlog, level)
   var at = 0
   while true:
     let end = min(at + BLOCK_MAX, data.len)
@@ -985,6 +987,7 @@ type Enc:
   r1, r2, r3: Int      # repeat offsets, as the decoder will have them
   lits: [Byte]         # this block's literals
   ll, ml, ov: [Int]    # its sequences: literal length, match length, offset value
+  lc, mc, oc: [Int]    # and their codes
   llc, mlc: [Int]      # small lengths' codes
   window: Int
   level: Int
@@ -1055,18 +1058,22 @@ fn comp_block(data: Str, at: Int, end: Int, last: Int, var e: Enc, var w: BW):
   let r2 = e.r2
   let r3 = e.r3
   find_sequences(data, at, end, &e)
-  var body = BW([], 0, 0)
-  body.out.reserve(end - at)
-  put_literals(&body, e.lits)
-  put_sequences(&body, &e)
-  if body.out.len >= end - at or body.out.len >= BLOCK_MAX:
+  let start = w.out.len
+  put_le(&w, 0, 3)
+  put_literals(&w, e.lits)
+  put_sequences(&w, &e)
+  let size = w.out.len - start - 3
+  if size >= end - at or size >= BLOCK_MAX:
     e.r1 = r1
     e.r2 = r2
     e.r3 = r3
+    w.out.truncate(start)
     raw_block(data, at, end, last, &w)
     return
-  put_le(&w, last | 4 | body.out.len << 3, 3)
-  for b in body.out: w.out.push(b)
+  let h = last | 4 | size << 3
+  w.out[start] = byte(h & 255)
+  w.out[start + 1] = byte(h >> 8 & 255)
+  w.out[start + 2] = byte(h >> 16)
 
 # Greedy matching: at each position the last one with the same next 5 bytes (or the last offset),
 # kept when 4 or more bytes match; positions with no match are passed over faster the longer
@@ -1076,6 +1083,9 @@ fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
   e.ll.truncate(0)
   e.ml.truncate(0)
   e.ov.truncate(0)
+  e.lc.truncate(0)
+  e.mc.truncate(0)
+  e.oc.truncate(0)
   var head: [Int] = []
   swap(&head, &e.head)
   var anchor = at
@@ -1090,12 +1100,11 @@ fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
     var off = 0
     var len = 0
     # the last offset, one byte on (a literal before it)
-    if true:
-      let rp = i - e.r1
-      if rp >= 0 and data.read_le(rp, 4) == v & 4294967295:
-        off = e.r1
-        len = 4 + match_len(data, rp + 4, i + 4, end)
-    if len == 0 and cand >= 0 and i - cand <= win and data.read_le(cand, 4) == v & 4294967295:
+    let rp = i - e.r1
+    if rp >= 0 and data.read_le(rp, 4) == v & 4294967295:
+      off = e.r1
+      len = 4 + match_len(data, rp + 4, i + 4, end)
+    if len == 0 and cand >= 0 and i - cand < win and data.read_le(cand, 4) == v & 4294967295:
       off = i - cand
       len = 4 + match_len(data, cand + 4, i + 4, end)
     if len == 0:
@@ -1130,6 +1139,9 @@ fn find_sequences(data: Str, at: Int, end: Int, var e: Enc):
     e.ll.push(ll)
     e.ml.push(len)
     e.ov.push(ov)
+    e.lc.push(ll_code(e.llc, ll))
+    e.mc.push(ml_code(e.mlc, len))
+    e.oc.push(highbit(ov))
     # positions inside the match go into the table too (a few of them)
     let mend = i + len
     if mend - 2 < stop:
@@ -1373,22 +1385,23 @@ fn fse_put(var w: BW, t: CTable, state: Int, s: Int) -> Int:
   put_bits(&w, state, nb)
   return t.next[(state >> nb) + find_state(t, s)]
 
-fn ll_code(ll: Int) -> Int:
-  if ll < 16: return ll
-  if ll >= 64: return highbit(ll) + 19
-  let base = ll_base()
-  var c = 16
-  while base[c + 1] <= ll: c += 1
-  return c
+# The codes of literal lengths below 64 and match lengths below 131, looked up by ll_code and ml_code.
+fn small_codes(base: [Int], n: Int, from: Int) -> [Int]:
+  var t = [0] * n
+  var c = 0
+  for v in 0..n:
+    while c + 1 < base.len and base[c + 1] <= v + from: c += 1
+    t[v] = c
+  return t
 
-fn ml_code(ml: Int) -> Int:
+fn ll_code(t: [Int], ll: Int) -> Int:
+  if ll >= 64: return highbit(ll) + 19
+  return t[ll & 63]
+
+fn ml_code(t: [Int], ml: Int) -> Int:
   let mb = ml - 3
-  if mb < 32: return mb
   if mb >= 128: return highbit(mb) + 36
-  let base = ml_base()
-  var c = 32
-  while base[c + 1] <= ml: c += 1
-  return c
+  return t[mb & 127]
 
 # Counts normalized to sum to 1 << al, every symbol counted at least once getting at least 1.
 fn normalize(count: [Int], al: Int) -> [Int]:
@@ -1537,13 +1550,12 @@ fn put_sequences(var w: BW, var e: Enc):
   let lx = ll_bits()
   let mbase = ml_base()
   let mx = ml_bits()
-  var llc = [0] * n
-  var mlc = [0] * n
-  var ofc = [0] * n
-  for k in 0..n:
-    llc[k] = ll_code(e.ll[k])
-    mlc[k] = ml_code(e.ml[k])
-    ofc[k] = highbit(e.ov[k])
+  var llc: [Int] = []
+  var mlc: [Int] = []
+  var ofc: [Int] = []
+  swap(&llc, &e.lc)
+  swap(&mlc, &e.mc)
+  swap(&ofc, &e.oc)
   let mpos = w.out.len
   w.out.push(0)
   let (lm, tl) = seq_ctable(&w, llc, 36, 9, ll_default(), 6)
@@ -1570,3 +1582,6 @@ fn put_sequences(var w: BW, var e: Enc):
   put_bits(&w, so, to.log)
   put_bits(&w, sl, tl.log)
   close_bits(&w)
+  swap(&llc, &e.lc)
+  swap(&mlc, &e.mc)
+  swap(&ofc, &e.oc)

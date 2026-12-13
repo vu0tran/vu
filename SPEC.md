@@ -2699,6 +2699,23 @@ let rest = zlib.finish(&z)?            # after the last piece (fails if the stre
 zlib.unused(z)                         # input after the end of the stream
 ```
 
+**`zstd`**: Zstandard (RFC 8878), written in Vu: decompression of every frame the reference `zstd`
+makes (any level, `--long` windows, with or without the checksum or content size, several frames
+and skippable frames one after another), the XXH64 checksum, and compression that `zstd -d` reads
+back (greedy matching over a 2 MB window, Huffman-coded literals, FSE-coded sequences with each
+block's own tables; about zstd -1's size). `tests/run_zstd.py` checks it against the `zstd` command,
+damaged frames included. Like `zlib` it takes no capability, and `decompress_max` fails once the
+result would pass a size. Dictionaries aren't supported (a frame that names one fails).
+
+```
+import zstd
+let text = zstd.decompress(data)?             # every frame; decompress_max(data, 50 << 20) for a limit
+let z = zstd.compress(text)                   # level 1; compress_level(text, 0) for raw blocks only
+print("{zstd.xxh64(text, 0)}")
+```
+
+`zstd/vuzstd.vu` is a command-line tool around it (`vuzstd -d IN OUT`, `vuzstd -z IN OUT`).
+
 **`path`**: file paths as text, as Python's `os.path` gives them on Linux and macOS (`tests/run_path.py`
 compares them): `path.join(a, b)`, `join_all(parts)`, `dir`, `base`, `ext` (".gz" of "a.tar.gz"),
 `stem`, `without_ext`, `clean` (normpath), `is_abs`, `parts`, `rel(target, start)`, and

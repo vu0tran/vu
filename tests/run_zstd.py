@@ -108,6 +108,33 @@ def main():
                 else:
                     failed += 1
                     print(f'FAIL  {name} vuzstd -{level} | zstd -d: {p.stderr[-300:]!r} {back.stderr[-300:] if back else b""!r}')
+        if bname == 'release':
+            # matches just under, at and past the 2 MB window vuzstd declares for large inputs
+            for gap in ((2 << 20) - 100, 2 << 20, (2 << 20) + 50):
+                block = bytes(rng.getrandbits(8) for _ in range(300000))
+                filler = bytes(rng.getrandbits(8) for _ in range(gap - 300000))
+                data = block + filler + block + filler[:1000] + block
+                src = os.path.join(work, 'plain')
+                out = os.path.join(work, 'packed.zst')
+                open(src, 'wb').write(data)
+                run('-z', src, out, '1')
+                back = subprocess.run([ZSTD, '-q', '-d', '-c', out], capture_output=True)
+                if back.returncode == 0 and back.stdout == data:
+                    passed += 1
+                else:
+                    failed += 1
+                    print(f'FAIL  window gap {gap}: {back.stderr[-300:]!r}')
+            # a bomb: 1 GB of zeros, with and without the content size, stopped at a 1 MB limit
+            for args in (['-19'], ['-1', '--no-content-size']):
+                bomb = subprocess.run([ZSTD, '-q', '-c'] + args, input=b'\0' * (1 << 30), capture_output=True).stdout
+                src = os.path.join(work, 'bomb.zst')
+                open(src, 'wb').write(bomb)
+                p = run('-d', src, os.path.join(work, 'bomb.out'), str(1 << 20))
+                if p.returncode == 1 and b'longer than 1048576' in p.stderr:
+                    passed += 1
+                else:
+                    failed += 1
+                    print(f'FAIL  bomb {args}: exit {p.returncode} {p.stderr[-200:]!r}')
         # damaged frames: any answer but a crash (a wrong result needs no checksum: --no-check)
         crashes = 0
         r = random.Random(bname)

@@ -1,5 +1,5 @@
 # vuzstd: Zstandard from the command line, in pure Vu (std/zstd).
-#   vuzstd -d IN OUT      decompress IN into OUT
+#   vuzstd -d IN OUT [MAX]  decompress IN into OUT (failing past MAX bytes)
 #   vuzstd -z IN OUT [L]  compress IN into OUT (level L)
 #   vuzstd -b IN [N]      decompress IN N times (for timing); prints the size
 #   vuzstd -x IN          XXH64 of IN (seed 0), in hex
@@ -11,7 +11,9 @@ fn main(fs: Fs) throws:
   let mode = a[1]
   let data = fs.read(a[2])?
   if mode == "-d":
-    fs.write(a[3], zstd.decompress(data)?)?
+    var limit = 0
+    if a.len > 4: limit = int(a[4]) else 0
+    fs.write(a[3], zstd.decompress_max(data, limit)?)?
   elif mode == "-z":
     var level = 1
     if a.len > 4: level = int(a[4]) else 1
@@ -32,5 +34,7 @@ fn main(fs: Fs) throws:
 fn hex(v: Int) -> Str:
   let d = "0123456789abcdef"
   var s = ""
-  for i in 0..16: s += d[(v >>> (60 - 4 * i)) & 15..(v >>> (60 - 4 * i)) & 15 + 1]
+  for i in 0..16:
+    let k = (v >>> (60 - 4 * i)) & 15
+    s += d[k..k + 1]
   return s
