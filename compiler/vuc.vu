@@ -28616,7 +28616,11 @@ fn step_hoist(g: G, n: Node, var plan: VPlan, var conds: [Str]) -> Bool:
     if x.off < kmins[x.list]: kmins[x.list] = x.off
   conds.push("(" + cv + " >= -((int64_t)1 << 60) && " + b.b + " <= ((int64_t)1 << 60))")
   for l in order:
-    conds.push("(" + cv + " >= {0 - kmins[l]} && " + b.b + " <= " + list_len(g, l) + ")")
+    # (bounded by the list's own length, as in `while i < s.len: s[i]`: that half always holds, and
+    # written out, gcc warns that it compares a value with itself)
+    let ln = list_len(g, l)
+    if b.b == ln: conds.push("(" + cv + " >= {0 - kmins[l]})")
+    else: conds.push("(" + cv + " >= {0 - kmins[l]} && " + b.b + " <= " + ln + ")")
   sh_sums(n.kids[0], ctr, &plan)
   for c in n.kids[1].kids:
     sh_sums(c, ctr, &plan)
