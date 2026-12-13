@@ -37,5 +37,10 @@ for d in compiler ts golint knip std jq tests/targeted .; do
   check -g '!*.vu' -n 'match' "$d"
   check -i -w -n 'self' "$d"
   check -n '\bnil\b' "$d"
+  check -n -e fn_call -e '^import' "$d"
+  check -l -g '*.{c,h}' malloc "$d"
+  check -l -g 'compiler/*.vu' -g '!*seed*' fn_call "$d"
+  check -c -i -F 'A.B' "$d"
+  check -n '[A-Z][a-z]+Error' "$d"
 done
 echo "passed $pass, failed $fail"

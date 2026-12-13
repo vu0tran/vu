@@ -284,6 +284,8 @@ type Opts:
   types: [Str]
   threads: Int
   list_files: Bool
+  extra: [Str]        # patterns from -e after the first (any of them matches)
+  e_count: Int
 
 fn usage_error(msg: Str):
   eprint("vugrep: " + msg)
@@ -294,8 +296,20 @@ fn num_arg(a: [Str], i: Int, name: Str) -> Int:
   if i >= a.len: usage_error("{name} needs a value")
   return int(a[i]) else -1
 
+# -e: the first pattern, or one more (a pattern given before any -e is a path then, as in rg)
+fn add_pattern(var o: Opts, p: Str):
+  if o.e_count == 0:
+    if o.have_pattern:
+      var ps = [o.pattern + ""]
+      for x in o.paths: ps.push(x + "")
+      o.paths = ps
+    o.pattern = p + ""
+    o.have_pattern = true
+  else: o.extra.push(p + "")
+  o.e_count += 1
+
 fn parse_args(a: [Str]) -> Opts:
-  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false)
+  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false, [], 0)
   var i = 1
   var rest_only = false
   while i < a.len:
@@ -371,9 +385,7 @@ fn parse_args(a: [Str]) -> Opts:
         "--color": o.color = val
         "--colour": o.color = val
         "--threads": o.threads = int(val) else -1
-        "--regexp":
-          o.pattern = val
-          o.have_pattern = true
+        "--regexp": add_pattern(&o, val)
         _: usage_error("unknown option {name}")
       if o.after < 0 or o.before < 0 or o.threads < 0: usage_error("{name}: not a number")
       i += 1
@@ -394,9 +406,7 @@ fn parse_args(a: [Str]) -> Opts:
         elif c == 't':
           if type_globs(val).len == 0: usage_error("unrecognized file type: {val}")
           o.types.push(val)
-        elif c == 'e':
-          o.pattern = val
-          o.have_pattern = true
+        elif c == 'e': add_pattern(&o, val)
         else:
           let n = int(val) else -1
           if n < 0: usage_error("-{str([c])}: not a number: {val}")
@@ -439,6 +449,43 @@ type Walk:
   globs: [Rule]            # -g, as rules (last match wins: neg excludes)
   any_positive: Bool       # some -g includes: a file matching none is left out
   types: [Rule]
+
+# a glob's {a,b} alternatives, each as a glob of its own (nested ones too)
+fn expand_braces(g: Str) -> [Str]:
+  var open = -1
+  var i = 0
+  while i < g.len:
+    if g[i] == '\\':
+      i += 2
+      continue
+    if g[i] == '{':
+      open = i
+      break
+    i += 1
+  if open < 0: return [g + ""]
+  # the matching }, and the commas at this level
+  var depth = 0
+  var cuts = [open]
+  var close = -1
+  var j = open + 1
+  while j < g.len:
+    let b = g[j]
+    if b == '\\': j += 1
+    elif b == '{': depth += 1
+    elif b == '}':
+      if depth == 0:
+        close = j
+        break
+      depth -= 1
+    elif b == ',' and depth == 0: cuts.push(j)
+    j += 1
+  if close < 0: return [g + ""]
+  cuts.push(close)
+  var out: [Str] = []
+  for k in 0..cuts.len - 1:
+    let alt = g[0..open] + g[cuts[k] + 1..cuts[k + 1]] + g[close + 1..g.len]
+    for x in expand_braces(alt): out.push(x)
+  return out
 
 fn glob_rule(g: Str) -> Rule:
   var rules = ignore.parse_rules(g)
@@ -491,6 +538,7 @@ fn push_ignores(fs: Fs, w: Walk, dir: Str, base: Str, has_git: Bool, has_ign: Bo
 type DirJob:
   dir: Str
   base: Str
+  root_len: Int     # 2 when base starts with ./, which -g globs don't see
   stack: [IgnoreFile]
 
 type DirDone:
@@ -517,7 +565,7 @@ fn list_dir(fs: Fs, ffi: Ffi, w: Walk, own job: DirJob, jobs: Chan[Str]) -> DirD
     if kind != 'f' and kind != 'd': continue
     let is_dir = kind == 'd'
     let path = job.base + name
-    let ov = override(w, path, name, is_dir)
+    let ov = override(w, path[job.root_len..path.len], name, is_dir)
     if ov < 0: continue
     if ov == 0:
       if not w.hidden and name[0] == '.': continue
@@ -526,7 +574,7 @@ fn list_dir(fs: Fs, ffi: Ffi, w: Walk, own job: DirJob, jobs: Chan[Str]) -> DirD
     else:
       if not type_ok(w, name): continue
       jobs.send(path)
-  for d in subdirs: done.subs.push(DirJob(d + "", d + "/", copy(stack)))
+  for d in subdirs: done.subs.push(DirJob(d + "", d + "/", job.root_len, copy(stack)))
   return done
 
 fn lister(fs: Fs, ffi: Ffi, own w: Shared[Walk], own dirs: Chan[DirJob], own back: Chan[DirDone], own jobs: Chan[Str]):
@@ -604,7 +652,8 @@ fn walker(fs: Fs, ffi: Ffi, own w: Shared[Walk], own roots: [Str], own jobs: Cha
       if not w.value.no_ignore: parent_ignores(fs, ffi, w.value, r, &stack)
       let base = "" if r == "" else (r if r.endswith("/") else r + "/")
       let start = r if r != "" else "."
-      queue.push(DirJob(start, base, stack))
+      # (rg matches -g globs against the path as shown, less a leading ./)
+      queue.push(DirJob(start, base, 2 if base.startswith("./") else 0, stack))
     elif kind == -1: jobs.send(chr(1) + "!" + r)
     else: jobs.send(chr(2) + r)
   var out = 0
@@ -668,6 +717,12 @@ fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own resul
 fn main(fs: Fs, ffi: Ffi) throws:
   var o = parse_args(args())
   var pattern = o.pattern + ""
+  if o.extra.len > 0:
+    # several -e: one regex, any of them
+    var alts = ["(?:" + (escape_lit(pattern) if o.fixed else pattern) + ")"]
+    for x in o.extra: alts.push("(?:" + (escape_lit(x) if o.fixed else x) + ")")
+    pattern = "|".join(alts)
+    o.fixed = false
   var inline_i = false
   if not o.fixed and pattern.startswith("(?i)"):
     pattern = pattern[4..pattern.len]
@@ -748,10 +803,11 @@ fn main(fs: Fs, ffi: Ffi) throws:
   # the walk's options
   var globs: [Rule] = []
   var any_positive = false
-  for g in o.globs:
-    let r = glob_rule(g)
-    if not r.neg: any_positive = true
-    globs.push(r)
+  for g0 in o.globs:
+    for g in expand_braces(g0):
+      let r = glob_rule(g)
+      if not r.neg: any_positive = true
+      globs.push(r)
   var types: [Rule] = []
   for t in o.types:
     for g in type_globs(t): types.push(Rule(g, false, false, false))
