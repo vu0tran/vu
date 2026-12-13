@@ -18322,3 +18322,73 @@ only targeted program whose C changed, 1779, identical every time). It printed G
 that fail the same way on main here today, in the gate run on main's compiler at the same time:
 AddressSanitizer refusing `detect_leaks` on macOS (run_modules, run_ffi, run_json), `--static` (run_cli)
 and selfhost's r22_13_chain_20000. CI is the check for those.
+
+## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
+
+On this M1 Max, vknip on the generated monorepo (`knip/test/genmono.py DIR 100 300 0`: 32,944 files,
+30,341 of them TypeScript, 400 packages in node_modules) spends its time opening files. Measured with
+a C program: opening a file the process hasn't opened before costs about 27 us (opening the same file
+again 0.8 us, a stat 0.5 us), and reading the 30,341 files took 0.50-1.05 s on 1 to 10 threads, best
+on 2 to 4 (more threads made each open slower). An interposer (`DYLD_INSERT_LIBRARIES`) counted
+vknip's calls, and `sample` showed where they came from:
+
+- **11,002 of its 42,059 opens were repeats.** The root tsconfig.json was opened 1,202 times and each
+  package.json in node_modules about 25 times: each resolver thread's copy of the resolver loads them
+  again, every workspace's dependencies' manifests were read for that workspace (load_dep_meta), and
+  the tsconfig chains and the TypeScript plugin read each workspace's tsconfig and its `extends`.
+  These reads (the resolver's `read_json`, load_dep_meta, tsconfig_chain, typescript_configs) now go
+  through a cache of the run in term_glue.c (`vk_read_meta`; a thread asking for a file another is
+  reading waits for it): 31,759 opens. (vknip writes files only after the analysis, and `--watch`
+  runs each analysis in a process of its own.)
+- **The parse workers opened files themselves.** A worker that asked for a file the 3 read-ahead
+  threads hadn't read yet read it itself, so up to 13 threads opened files at once: 2,078 of 3,956
+  sampled opens were the workers'. Now the speculative parse's queue and the read-ahead are one: the
+  readers read in the queue's order (the first wave's files first), the workers take the files read
+  so far, and on macOS a worker with nothing to take waits for the readers (on Linux, where opens
+  scale, it reads the next file itself, as before). A reader wakes one worker, not all ten. On this
+  machine, workers reading for themselves (the Linux behavior) against waiting: wall 0.895x, CPU
+  0.708x, instructions 1.022x for waiting (10 ABBA pairs).
+- **The readers waited for the workers' lock** (365 ms of waits in a 2 s sample): they now pick files
+  under a lock of their own and claim an entry with a compare-and-swap, and a worker gets a file's
+  text with its index (one lock a file instead of two). Each worker also had its own copy of the
+  30,341 paths; they come from the queue now. The dependencies' manifests are read after the
+  read-ahead starts (with `--performance`, where they're timed, in place as before).
+
+Measured (interleaved runs, medians; the machine was shared with other sessions' builds and tests,
+load average 13 to 140 during this work, so the walls are from the quietest stretch):
+
+| project | before: wall, instructions, CPU | after |
+|---|---|---|
+| genmono 100 300 0 (32,944 files, 10 runs) | 1.268 s, 22.10 G, 7.16 s | 0.856 s, 21.07 G (-4.7%), 4.23 s |
+| the same, 16 ABBA pairs earlier (load 13-20) | | wall 0.766x, CPU 0.710x, instructions 0.943x |
+| genmono 20 100 (2,063 files, no node; 25 runs) | 88.0 ms, 1,405 M | 75.8 ms, 1,293 M (-8.0%) |
+| genmono 5 50 (268 files; 30 runs) | 18.6 ms, 192 M | 18.0 ms, 188 M |
+
+The open count is now close to what the project needs (the 30,341 source files, about 3,500 folders
+listed, 400 manifests), so on this machine the rest of the run is mostly the opens themselves:
+listing the folders while reading files didn't make the two faster than one after the other (C
+program, 3 threads each). On the CI runners (the bench-vknip workflow, genmono 100 300 1000, the
+first of these commits, medians of 7 runs) the walls barely moved, as most of each run there is node
+loading the slow config: x86-64 Linux 1.97 to 1.91 s, ARM64 Linux 1.83 to 1.76 s, macOS (3 cores)
+2.39 to 2.28 s, within each run's spread. The workflow doesn't record CPU time.
+
+**Attack rounds.** The outputs (stdout, stderr, exit code, and for `--fix` the files left behind) of
+the build before and after, compared:
+
+1. Every case of knip/test/cases*.py and random_cases.py (cases12.py needs packages not installed
+   here), each with no options, `--reporter json` and `--production` and its own command lines:
+   732 of 732 identical (a first run found 5 `--fix` differences: the harness ran the second build on
+   the files the first had fixed; it now writes the case again for each run).
+2. Large projects, where the read-ahead runs (1,000 files or more): the generated monorepo, and a
+   1,522-file one with an unreadable file, a 9.6 MB file (past the read-ahead's 8 MB limit), a folder
+   named `dir.ts`, a symbolic link, a BOM and an empty file, all imported. 18 command lines and
+   settings each (`--production`, `--strict`, `-W`, `--jobs 1` and `2`, `--include`, `--isolate-workspaces`,
+   one and 8 readers, `VKNIP_NO_READAHEAD`, `VKNIP_NO_JOIN`, `VKNIP_PRERESOLVE=0`, `VKNIP_OVERLAP=1`...):
+   identical. With a 50,000-byte and a 0 memory cap (`VKNIP_READAHEAD_CAP`, added for this: files past
+   it are the workers'), and with the waves not taking the speculative parse's results (a test build),
+   so the waves' workers take files the queue still gives out: identical.
+3. The Linux behavior (workers reading for themselves) built on macOS with the same tests: identical.
+   ThreadSanitizer builds of both behaviors on both projects, with and without the small cap and the
+   waves not taking the speculative results: no reports.
+
+Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
