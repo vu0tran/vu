@@ -1,0 +1,218 @@
+# wire: the Protocol Buffers wire format, the runtime that vuprotoc's generated modules import.
+#
+# Writing appends to a [Byte] buffer; reading takes the buffer, a position it advances and the end
+# of the current message, and fails (throws) on truncated or malformed input.
+#
+# Every integer type is a Vu Int: uint64 values at or above 2^63 are held as the negative Int with
+# the same 64 bits (as Java and Go's int64 casts do), and come back out as the same bits.
+# float and double fields are Floats; a float is rounded to 32 bits (to nearest, ties to even) when
+# it is written, as C does.
+
+const VARINT = 0
+const I64 = 1
+const LEN = 2
+const SGROUP = 3
+const EGROUP = 4
+const I32 = 5
+
+
+# ---- writing
+
+fn tag(var w: [Byte], field: Int, wt: Int):
+  put_varint(&w, (field << 3) | wt)
+
+fn put_varint(var w: [Byte], v: Int):
+  var x = v
+  while x < 0 or x >= 128:
+    w.push(byte((x & 127) | 128))
+    x = x >>> 7
+  w.push(byte(x))
+
+fn varint_size(v: Int) -> Int:
+  if v < 0: return 10
+  var n = 1
+  var x = v
+  while x >= 128:
+    x = x >>> 7
+    n += 1
+  return n
+
+fn zigzag(n: Int) -> Int:
+  return (n << 1) ^ (n >> 63)
+
+fn unzigzag(u: Int) -> Int:
+  return (u >>> 1) ^ (0 - (u & 1))
+
+fn put_fixed32(var w: [Byte], v: Int):
+  w.write_le(v, 4)
+
+fn put_fixed64(var w: [Byte], v: Int):
+  w.write_le(v, 8)
+
+fn put_double(var w: [Byte], x: Float):
+  put_fixed64(&w, f64_bits(x))
+
+fn put_float(var w: [Byte], x: Float):
+  put_fixed32(&w, f32_bits(x))
+
+fn put_str(var w: [Byte], s: Str):
+  put_varint(&w, s.len)
+  w.write(s)
+
+fn put_bool(var w: [Byte], b: Bool):
+  w.push(1 if b else 0)
+
+# A length-delimited value whose length isn't known yet: begin() leaves one byte for the length and
+# returns where the body starts; finish() writes the length there, moving the body along when the
+# length takes more than one byte.
+fn begin(var w: [Byte]) -> Int:
+  w.push(0)
+  return w.len
+
+fn finish(var w: [Byte], start: Int):
+  let n = w.len - start
+  if n < 128:
+    w[start - 1] = byte(n)
+    return
+  let k = varint_size(n)
+  var i = 1
+  while i < k:
+    w.push(0)
+    i += 1
+  w.copy_within(start + k - 1, start, n)
+  var x = n
+  var at = start - 1
+  while x >= 128:
+    w[at] = byte((x & 127) | 128)
+    x = x >>> 7
+    at += 1
+  w[at] = byte(x)
+
+# ---- reading
+
+fn varint(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  var p = pos
+  if p >= end: fail "truncated varint"
+  var b = int(bs[p])
+  p += 1
+  if b < 128:
+    pos = p
+    return b
+  var v = b & 127
+  var shift = 7
+  while true:
+    if p >= end: fail "truncated varint"
+    b = int(bs[p])
+    p += 1
+    v = v | ((b & 127) << shift)    # a 10th byte's bits past the 64th are dropped, as protoc does
+    if b < 128: break
+    shift += 7
+    if shift > 63: fail "varint over 10 bytes"
+  pos = p
+  return v
+
+# A field's key (its number and wire type), or a length: as protoc reads them, at most 5 bytes, and a
+# 5th byte's bits past the 32nd are dropped.
+fn key(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  var p = pos
+  var v = 0
+  var shift = 0
+  while true:
+    if p >= end: fail "truncated varint"
+    let b = int(bs[p])
+    p += 1
+    v = v | ((b & 127) << shift)
+    if b < 128: break
+    shift += 7
+    if shift > 28: fail "varint over 5 bytes"
+  pos = p
+  return v & 0xFFFFFFFF
+
+fn fixed32(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  if pos + 4 > end: fail "truncated fixed32"
+  let v = bs.read_le(pos, 4)
+  pos += 4
+  return v
+
+fn fixed64(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  if pos + 8 > end: fail "truncated fixed64"
+  let v = bs.read_le(pos, 8)
+  pos += 8
+  return v
+
+fn sfixed32(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  return to_int32(fixed32(bs, &pos, end)?)
+
+fn read_double(bs: [Byte], var pos: Int, end: Int) -> Float throws:
+  return f64_from(fixed64(bs, &pos, end)?)
+
+fn read_float(bs: [Byte], var pos: Int, end: Int) -> Float throws:
+  return f32_from(fixed32(bs, &pos, end)?)
+
+# The end of a length-delimited value that starts at pos (after its length).
+fn len_end(bs: [Byte], var pos: Int, end: Int) -> Int throws:
+  let n = key(bs, &pos, end)?
+  if n < 0 or n > end - pos: fail "length {n} past the end of the message"
+  return pos + n
+
+fn read_str(bs: [Byte], var pos: Int, end: Int) -> Str throws:
+  let e = len_end(bs, &pos, end)?
+  let part = bs[pos..e]
+  pos = e
+  return str(part)
+
+fn to_int32(v: Int) -> Int:
+  let l = v & 0xFFFFFFFF
+  if l >= 0x80000000: return l - 0x100000000
+  return l
+
+fn to_uint32(v: Int) -> Int:
+  return v & 0xFFFFFFFF
+
+fn sint32(v: Int) -> Int:
+  return to_int32(unzigzag(v & 0xFFFFFFFF))
+
+# Skips a field whose key has been read (an unknown field, or a known one with the wrong wire type).
+fn skip(bs: [Byte], var pos: Int, end: Int, field: Int, wt: Int) throws:
+  if field <= 0: fail "bad field number {field}"
+  if wt == VARINT:
+    varint(bs, &pos, end)?
+  elif wt == I64:
+    if pos + 8 > end: fail "truncated fixed64"
+    pos += 8
+  elif wt == LEN:
+    pos = len_end(bs, &pos, end)?
+  elif wt == I32:
+    if pos + 4 > end: fail "truncated fixed32"
+    pos += 4
+  elif wt == SGROUP:
+    while true:
+      let k = key(bs, &pos, end)?
+      let f = k >>> 3
+      let t = k & 7
+      if t == EGROUP:
+        if f != field: fail "mismatched end group"
+        return
+      skip(bs, &pos, end, f, t)?
+  else:
+    fail "bad wire type {wt}"
+
+# ---- Floats as bits
+
+# A Float's bits as the wire has them, and back (the built-ins: one move of the register each).
+fn f64_bits(x: Float) -> Int:
+  return x.bits()
+
+fn f64_from(b: Int) -> Float:
+  return float_from_bits(b)
+
+fn f32_bits(x: Float) -> Int:
+  return x.bits32()
+
+fn f32_from(b: Int) -> Float:
+  return float_from_bits32(b & 0xFFFFFFFF)
+# A proto3 string: fails unless it's UTF-8, as protoc's parsers do.
+fn read_utf8(bs: [Byte], var pos: Int, end: Int) -> Str throws:
+  let s = read_str(bs, &pos, end)?
+  if not s.is_utf8(): fail "string field is not UTF-8"
+  return s

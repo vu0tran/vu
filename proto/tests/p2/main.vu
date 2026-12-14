@@ -1,0 +1,27 @@
+import p2_pb
+from p2_pb import Req, HAPPY, SAD
+
+fn cases() -> [Req]:
+  var kid = Req(id: 9, mood2: HAPPY, data: "")
+  kid.plain.push(7)
+  return [
+    Req(id: 1, mood2: HAPPY, data: ""),
+    Req(id: -5, name: "x", n: 0, plain: [1, 2, 3], packed: [-1, 0, 1, -2147483647 - 1], mood: HAPPY, mood2: SAD, d: 0.0, flag: false, data: from_hex("00ff") else "", child: Req(id: 2, mood2: SAD, data: "z")),
+    Req(id: 0, mood2: HAPPY, data: "q", kids: {"a": kid}, plain: [8]),
+  ]
+
+fn main(fs: Fs) throws:
+  let dir = args()[1]
+  let want = cases()
+  for i in 0..want.len:
+    fs.write("{dir}/vu_{i}.bin", p2_pb.Req_encode(want[i]))?
+    let got = p2_pb.Req_decode(bytes(fs.read("{dir}/ref_{i}.bin")?))?
+    if got != want[i]: print("case {i}: decoded value differs")
+  # Defaults: a required field's [default] is its value in Req(); an optional one's is nil.
+  let d = Req()
+  print("defaults: {p2_pb.Mood_name(d.mood2)} {d.data.len} {d.name == nil}")
+  # Only id (field 1) present: mood2 and data are required, so decoding fails, as C++'s
+  # ParseFromString does (protoc --decode parses partially and prints it).
+  match p2_pb.Req_decode([8, 1]):
+    ok(_): print("missing required fields: decoded")
+    err(e): print("missing required fields: {e}")

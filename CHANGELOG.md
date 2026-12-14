@@ -18601,6 +18601,175 @@ client libraries) work against it: `vu build redis/main.vu -o vuredis && ./vured
   HyperLogLog and geo types, SCAN returns every key in one call (correct, since COUNT is a hint, but
   one big reply for a big keyspace), ZRANGE sorts the set on each call, and integral scores from 1e18
   to 2e19 are written whole where Redis's Grisu digits sometimes write them as `7e+18`.
+## vuzstd: Zstandard in Vu, no C library (branch vuzstd)
+
+`std/zstd.vu` reads and writes Zstandard (RFC 8878), written in Vu alone: `zstd.decompress(data)?`,
+`decompress_max(data, limit)?`, `compress(data)`, `compress_level(data, level)` and `xxh64(data,
+seed)`, shaped like `std/zlib`; `zstd/vuzstd.vu` is a command-line tool around it, and
+`tests/run_zstd.py` (`run_zstd.sh`) checks both against the reference `zstd` 1.5.7 (it skips, saying
+so, when `zstd` isn't installed).
+
+**Decoding** covers the whole format but dictionaries: frame headers (every window and content-size
+form, single-segment frames), raw, RLE and compressed blocks; literals raw, RLE, Huffman-coded in 1
+or 4 streams (weights given directly or FSE-coded) or reusing the last table; sequences with
+predefined, RLE, FSE-coded and repeated tables; repeat offsets; the XXH64 checksum (equal to
+`xxh64sum` on the empty string, "a" and the 80 MB file below); skippable frames and several frames in
+a row. A frame that names a dictionary fails. Every output zstd made in the tests decodes byte for
+byte: levels 1, 3, 9, 19, `--ultra -22`, `--long=27`, `--fast=5`, `--no-check`, `--no-content-size`,
+two frames with a skippable one between, on 20 inputs (empty, 1 byte, zeros, random, short-period
+patterns, words, the compiler's sources, `vuc_seed.c`, the `vuc` binary, prefixes of 2 to 4096 bytes).
+
+**Encoding**: greedy matching (a hash of the next 5 bytes, the last offset tried first, matches
+extended backwards), over a 2 MB window (single-segment frames up to 2 MB); literals Huffman-coded
+(lengths at most 11 bits; weights as nibbles, or FSE-coded past 128 symbols), in 4 streams past 1023
+bytes, raw when that's smaller; sequences with each block's own FSE tables (RLE for one symbol,
+predefined below 16 sequences); a raw block when compressing doesn't pay; the checksum always.
+`compress_level(data, 0)` writes raw and RLE blocks only. `zstd -d` reads back everything it wrote in
+the tests. Sizes against `zstd -1`: the compiler's sources 963,686 vs 927,796 bytes (+3.9%), words
++12%, `vuc_seed.c` +14%, the `vuc` binary 2,850,846 vs 3,112,268 (-8.4%), zeros and short patterns
+smaller than zstd's.
+
+**Speed**, decoding 80 MB of the repository's sources (`.vu .c .py .md .ts .go .js .sh .h` files
+joined, repeated to 80 MiB) in memory, 10 times in one process for vuzstd, `zstd -b -d -i3` for
+zstd (MB/s of output; Apple M1 Max shared with other work, load about 25; instructions from
+`/usr/bin/time -l`, one decode each, vuzstd's including reading the file and an 80 MB output buffer):
+
+| file | zstd | vuzstd | vuzstd / zstd | instructions vuzstd / zstd -d |
+|---|---|---|---|---|
+| zstd -1 | 1,298 MB/s | 922 MB/s | 0.71 | 1.26 G / 0.81 G |
+| zstd -3 | 1,247 MB/s | 999 MB/s | 0.80 | 1.16 G / 0.89 G |
+| zstd -3 --no-check | 1,320 MB/s | 1,011 MB/s | 0.77 | 1.06 G / 0.83 G |
+| zstd -19 | 1,483 MB/s | 1,182 MB/s | 0.80 | 0.90 G / 0.69 G |
+
+Literal-heavy data is where the gap is widest: three copies of the `vuc` binary (21 MB, zstd -3)
+decode at 733 MB/s against zstd's 975 (0.75; 0.46 G instructions against 0.27 G), and 20 MB of
+random letters (almost all Huffman-coded literals, ratio 1.8) at 588 MB/s against 1,238 (0.48; 0.60 G
+against 0.20 G): `sample` puts 56% of that in the four-stream Huffman loop, about 3.3 cycles a
+symbol. Two things tried there didn't pay and were dropped: a table giving two symbols per lookup
+(zstd's X2) took 9% more cycles (each stream's next position then waits on its lookup), and 5
+symbols per stream between loads instead of 4 took 15% more instructions for the same cycles.
+
+How the -3 file got there (instructions per decode): first version 2.93 G (0.25 s); the sequence
+loop with its bit reader in locals and 16-byte copies (`copy_within` with a constant size, which C
+makes two moves) where it used one `memmove` of the match's length, 1.83 G; the four Huffman streams
+decoded together, 4 symbols from each between loads, 1.63 G; the loop's arithmetic wrapping (`+%`,
+no overflow checks; the values can't overflow) and the tables padded to 512 entries so `t[s & 511]`
+needs no bounds check, 1.55 G; a branch-free `highbit` (it was a loop, in every table build) and
+the literal copy always 16 bytes first, 1.31 G; the short-offset distance from a table instead of a
+division and the three checks of a sequence in one branch, 1.21 G. Sampling (`sample`) puts 83% of
+what's left in the sequence loop itself, 8% in the literals and 8% building FSE tables.
+
+Compressing the same 80 MB at level 1: 0.41 s and 4.37 G instructions against `zstd -1
+--single-thread`'s 0.20 s and 2.15 G, 20,837,676 bytes against 19,712,938 (+5.7%). It started at
+6.78 G: length codes looked up in tables built once (they were built on every call) 5.36 G; the
+sequences written with the bit buffer in locals (a 32-bit word out at a time) 4.79 G; a match's last
+differing byte found with a de Bruijn multiply instead of a byte loop 4.36 G. Of what's left, finding
+the matches (with reading the input and the checksum) is 2.54 G, Huffman-coding the literals 0.16 G
+and writing the sequences 1.68 G (7.4 million of them, 227 instructions each).
+
+**Attack rounds.**
+
+1. `run_zstd.py`'s first run: zstd -19 and -22 output panicked (index out of bounds): the Huffman
+   table was swapped out of the frame's state twice on the one-stream path, so the next block that
+   reused it ("treeless" literals) found it empty. Fixed; 282 of 282 then.
+2. 550 random inputs (random bytes, pieces of the sources and of `vuc`, runs, short patterns, mixes
+   with repeats; sizes around the 128 KB block boundary and up to 600 KB) through `vuzstd -z` at levels
+   0, 1 and 3 into `zstd -d`, and the same inputs compressed by zstd, damaged (bits flipped, bytes
+   replaced, deleted, inserted, cut short) and decoded by vuzstd, in a release build and 150 of them
+   under ASan/UBSan: no wrong output from zstd -d, no crash, hang or sanitizer report.
+3. Matches just under, at and past the 2 MB window vuzstd declares, and 1 GB of zeros (30 KB of zstd,
+   with and without the content size) under a 1 MB limit: zstd -d reads the first back; the bombs stop
+   at the limit in 4.7 MB of memory.
+
+The third and second rounds found nothing; they're in `run_zstd.py` now (the damaged frames, 300 in
+the release build and 100 under the sanitizers, the windows and the bombs). Not done: dictionaries,
+levels past 1's greedy matching (`compress_level` takes 1 and up but matches the same way), streaming.
+## vuproto: Protocol Buffers (2026-12-13)
+
+`proto/vuprotoc.vu` reads `.proto` files (proto3, and proto2's required, optional, defaults and
+packed options) and writes a Vu module: a struct per message, an enum per enum (with a variant for
+numbers it doesn't list), a oneof as an optional enum, `M_encode(m) -> [Byte]` and
+`M_decode(bs) -> M throws`. `proto/wire.vu` is the runtime. Vu has no way to see a Float's bits, so
+wire.vu computes them (and rounds a double to a float32, ties to even) from exact powers of two;
+`proto/tests/floats` checks 300,000 patterns against Python's `struct`. See `proto/README.md`.
+
+**Correctness, against protoc 3.21.7** (Python's protobuf isn't installed here; protoc's text format
+is the reference): 300 random messages of a schema with every scalar type, packed and unpacked
+repeated fields, maps of every key kind, oneofs, optional fields, nested, recursive and imported
+messages: 1,000 of 1,000 encodings (500 messages) byte-identical to protoc's (the Vu value encoded, and protoc's bytes
+decoded and encoded again), and every decode `==` the value built in Vu. Decoding the same bytes
+with a schema that knows 5 of the fields kept what protoc keeps (500 of 500). proto2 cases with a
+group to skip: byte-identical; a message missing a required field fails to decode.
+
+**Attack rounds.**
+
+1. The first round trip: every negative float and double came out positive (`x.copysign(1.0)` is
+   x's magnitude; the sign test is `(1.0).copysign(x)`). The test generator's own mistake: it used
+   1e-45 as a float, which isn't one.
+2. Mutated messages, protoc and Vu asked whether each parses (`agree.py`): 4 of 500 disagreed.
+   protoc drops a 10-byte varint's bits past the 64th (Vu refused it); protoc reads a key as at most
+   5 bytes and keeps 32 bits of it (Vu read 10 bytes and refused field numbers past 2^29); Vu didn't
+   refuse field number 0. Fixed; then 3,000 and (with the final code) 5,000 mutated messages: all agree.
+3. 60,000 mutated messages under ASan and UBSan: none crashed, every one that decoded re-encoded to
+   the same bytes. (A first version compared the decoded values with `==` and reported a NaN.)
+   The round trip itself under the sanitizers: clean.
+
+Found nothing more after round 3.
+
+**Speed** (`proto/bench/run.sh`: a 1,024-byte message of nested, repeated and string fields, 200,000
+times; instructions retired per message on an Apple M1 Max; the machine was loaded, so no wall times):
+encoding 16,200 (protoc's C++ 18,700; C written by hand for this message 9,500), decoding 33,500
+(C++ 85,700; the hand-written C 52,300, most of it malloc and free for every string).
+**On the byte built-ins (#110):** `put_fixed32/64` are `write_le`, `put_str` is `write`, and the Float
+bits are `x.bits()`, `bits32()`, `float_from_bits(32)` instead of 90 lines of exponent arithmetic and
+two tables of powers of 2. bench/run.sh (200,000 Orders of 1,024 bytes, M1 Max, instructions):
+encoding 2.91 G -> 1.92 G (protobuf C++ 1.89 G), decoding 6.49 G -> 6.39 G (C++ 10.45 G). Checked:
+floats/run.sh on 300,000 patterns against Python's struct (0 bad), roundtrip 300 messages (600
+encodings byte-identical to protoc), unknown.py 300 and agree.py 300 agree with protoc, fuzz.vu under
+ASan/UBSan clean with no C warnings.
+
+## vuvips: libvips for Vu
+
+`vips/` is a package binding libvips 8.16 the way govips does for Go: init and shutdown; load from a
+file or bytes; save by suffix, or encode to JPEG, PNG, WebP (lossy or lossless) and AVIF; thumbnail
+(file, bytes, image), resize, crop, smartcrop, rotate, autorotate, flip; sRGB and grayscale, sharpen,
+Gaussian blur, composite, embed, invert, modulate, strip; width, height, bands, format,
+interpretation, alpha, EXIF orientation and average; libvips's error buffer as the call's error. An
+image is an extern handle whose drop calls `g_object_unref`, so it's freed exactly once with no
+`close()`; the glue counts live images (`vips.live_images`) and both tests end with 0.
+
+- The compiler: on macOS, an extern block's `link` lines now find libraries in /opt/homebrew/lib or
+  /usr/local/lib (`-L` added when the library is there; Apple's clang doesn't look there).
+- Tests: tests/ffi/54_vips and 55_vips_ops, expected values from the `vips` CLI (`vips thumbnail`,
+  `vips avg`, `vips embed`, `vips flip`), clean under ASan/UBSan (macOS: LeakSanitizer doesn't run
+  there, so leaks were checked by the live-image count, not LSan; not run on Linux). run_ffi.py
+  skips them where libvips isn't installed.
+- Attack round 1 found one bug: a thumbnail is read sequentially from its source, so using it twice
+  (an average, then a PNG) failed with "out of order read". Thumbnails are now made in memory once
+  (they're small). Round 2 (the remaining surface, errors, rotate by 45) found nothing.
+- Benchmark (bench/vips, Apple silicon, loaded shared machine, median of 5 alternated runs): Vu and C
+  against libvips were the same within noise in wall time, CPU time and instructions retired
+  (thumbnail of a 4000x3000 JPEG to 300 px: 0.14 s both, 1.31G instructions; resize to 0.25 and save
+  JPEG and WebP: 0.27 / 0.26 s, 4.53G / 4.52G; load, autorotate, resize, sharpen, save over 200
+  1600x1200 JPEGs: 4.62 s both, 112.5G both). The `vips` CLI took 0.15, 0.43 and 53.4 s (a process
+  per step, with .v files between). The govips side is written (bench/vips/go) and not run: fetching
+  it needs approval.
+
+**govips comparison** (govips v2.20.0, fetched with the user's approval; `GO=1 GOVIPS_THREADS=0 bench/vips/run.sh`,
+median of 5 alternated runs, a loaded machine): govips limits libvips to one thread unless told otherwise
+(`defaultConcurrencyLevel = 1`), so the Go side was run both ways. With libvips's own thread count on
+every side:
+
+| 200-image pipeline | wall s | CPU s | instructions |
+|---|---|---|---|
+| vuvips | 5.62 | 11.02 | 112.2 G |
+| C | 4.89 | 10.73 | 112.3 G |
+| govips | 7.12 | 12.81 | 133.4 G |
+| govips, its default (one thread) | 10.31 | 10.37 | 128.0 G |
+
+vuvips does the same work as C (instructions within 0.1%) and 16% fewer instructions than govips; wall
+times on this machine moved by 10-15% between runs. Thumbnail and resize: all three within 3% in
+instructions (govips 4.65 G against 4.53 G for resize).
 ## vugrep: a ripgrep-style recursive search (branch vugrep)
 
 `grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the

@@ -1,0 +1,37 @@
+# Encodes or decodes a typical message (bench.proto's Order: nested, repeated, strings) n times.
+#   vu build bench.vu && ./bench enc 200000
+import bench_pb
+from bench_pb import Order, Item, Author
+
+fn order() -> Order:
+  var o = Order(title: "order 12345", created: 1700000000000, author: Author("Ada Lovelace", "ada@example.com", 42))
+  let tags = ["red", "large", "sale", "new"]
+  for i in 0..20:
+    var it = Item(id: 1000 + i, name: "item number {i}", price: 9.99 + float(i), active: i % 2 == 0, qty: i * 3)
+    for k in 0..1 + i % 3: it.tags.push(tags[(i + k) % 4])
+    o.items.push(it)
+  for i in 0..50: o.counts.push(i * 37)
+  return o
+
+fn main() throws:
+  let a = args()
+  let mode = a[1]
+  let n = int(a[2])?
+  var o = order()
+  let bs = bench_pb.Order_encode(o)
+  var total = 0
+  # while loops, each pass changing what the next one sees, so it's one encode or decode after
+  # another on one thread (a for loop summing a pure call would be spread over every core).
+  var i = 0
+  if mode == "enc":
+    while i < n:
+      o.created = i
+      total += bench_pb.Order_encode(o).len
+      i += 1
+  else:
+    while i < n:
+      let d = bench_pb.Order_decode(bs)?
+      total += d.items.len + d.counts.len
+      if total < 0: break
+      i += 1
+  print("{bs.len} bytes, total {total}")

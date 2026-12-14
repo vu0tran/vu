@@ -34,6 +34,10 @@ D = os.path.join(HERE, 'ffi')
 for case in sorted(os.listdir(D)):
     if case == 'glue':
         continue
+    # libvips (vips/, the vuvips package) is tested only where it's installed
+    if 'vips' in case and subprocess.run(['pkg-config', '--exists', 'vips']).returncode != 0:
+        print(f'skip  {case}: no libvips (pkg-config vips)')
+        continue
     d = os.path.join(D, case)
     head = open(os.path.join(d, 'main.vu')).read().split('\n')
     attack = head[0].removeprefix('# attack: ')
