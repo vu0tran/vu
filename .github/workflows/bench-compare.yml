@@ -39,3 +39,14 @@ jobs:
           nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
           gcc --version | head -1; rustc --version; go version
           bench/compare.sh ${{ inputs.names }} 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Probe spectral-norm (threads against code)
+        run: |
+          cd bench
+          ../vu build ../examples/spectralnorm.vu -o /tmp/sn_vu
+          CC=gcc ../vu build ../examples/spectralnorm.vu -o /tmp/sn_vu_gcc
+          gcc -O3 -march=native -fopenmp sn.c -o /tmp/sn_c -lm
+          for t in 1 2; do
+            for b in sn_vu sn_vu_gcc sn_c; do
+              OMP_NUM_THREADS=$t python3 timeit.py "$b x$t" taskset -c 0-$((t - 1)) /tmp/$b 8000
+            done
+          done 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
