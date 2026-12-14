@@ -382,7 +382,10 @@ VU
   (cd "$work/aff" && $VU build p.vu -o p >/dev/null 2>&1)
   all=$(env -u OMP_NUM_THREADS -u VU_THREADS "$work/aff/p"); two=$(env -u OMP_NUM_THREADS -u VU_THREADS taskset -c 0,1 "$work/aff/p")
   n=$(nproc --all); [ "$n" -gt 256 ] && n=256
-  [ "$all" = "81 $n" ] && [ "$two" = "81 2" ]
+  # (the process has a thread or two besides the pool's, the same in both runs: on 4 cores it had 5
+  # threads, and 3 under taskset -c 0,1; so what's compared is the difference, which the cores make)
+  set -- $all; a1=$1 at=$2; set -- $two; t1=$1 tt=$2
+  [ "$a1" = 81 ] && [ "$t1" = 81 ] && [ $((at - n)) -ge 0 ] && [ $((at - n)) -le 2 ] && [ $((at - n)) = $((tt - 2)) ]
   check "par loops' pool: as many threads as the cores the program may use (taskset -c 0,1: 2)" $? "all=[$all] (cores $n) two=[$two]"
 fi
 # clang, where it's there with llvm-profdata (Linux; macOS's cc is clang, checked above)
