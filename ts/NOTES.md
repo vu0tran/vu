@@ -85,6 +85,15 @@ finds `existing` in the table its kind belongs to, then:
   this).
 - Merging interface+class, var+var, function overloads and namespaces returns the existing symbol.
 
+no-unused-vars and dropped values: an update or assignment whose value is dropped writes the
+variable only to itself. The parser marks them (`sv_unused` in parse.vu) under an expression
+statement, a throw, a switch's subject, a for-in/of's source, a for header's init, a default export
+and a comma's left side, looking through operators, `await`, `?:`, array and object literals,
+templates, indexing and `as` (oxlint 1.79 checked case by case: probes/unused-update-contexts). A
+for header's init and a for-in/of's source count as outside the loop. `in_return`'s climb stops at
+a comma's left side. In after-used, a used rest parameter (`F_RESTPARAM`) doesn't excuse the
+parameters before it.
+
 ## The oxlint parity loop
 
 1. Make a probe folder with a few small files, one case each (`a.ts`, `b.js`, `c.vue`...).
