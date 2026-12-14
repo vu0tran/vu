@@ -1,0 +1,10 @@
+# The example in ../README.md: vu run ../vuprotoc.vu shapes.proto && cp ../wire.vu . && vu run main.vu
+import shapes_pb
+from shapes_pb import Shape, Point, CIRCLE
+
+fn main(fs: Fs) throws:
+  let s = Shape(name: "c1", kind: CIRCLE, center: Point(x: 1, y: 2), tags: ["a", "b"])
+  let bs = shapes_pb.Shape_encode(s)               # [Byte]
+  fs.write("shape.bin", bs)?
+  let back = shapes_pb.Shape_decode(bs)?           # throws on malformed input
+  print("{back == s}")

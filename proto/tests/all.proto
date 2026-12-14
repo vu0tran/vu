@@ -1,0 +1,128 @@
+// Every scalar type, repeated (packed and not), maps, oneofs, nested types, optional, enums.
+syntax = "proto3";
+
+package vutest;
+
+import "other.proto";
+
+option java_package = "org.example";
+
+enum Color {
+  option allow_alias = true;
+  RED = 0;
+  GREEN = 1;
+  BLUE = 2;
+  CRIMSON = 0;
+  NEG = -3;
+}
+
+message Scalars {
+  int32 i32 = 1;
+  int64 i64 = 2;
+  uint32 u32 = 3;
+  uint64 u64 = 4;
+  sint32 s32 = 5;
+  sint64 s64 = 6;
+  fixed32 f32 = 7;
+  fixed64 f64 = 8;
+  sfixed32 sf32 = 9;
+  sfixed64 sf64 = 10;
+  float fl = 11;
+  double db = 12;
+  bool b = 13;
+  string s = 14;
+  bytes by = 15;
+  Color c = 16;
+}
+
+message Repeats {
+  repeated int32 i32 = 1;
+  repeated int64 i64 = 2;
+  repeated uint32 u32 = 3;
+  repeated uint64 u64 = 4;
+  repeated sint32 s32 = 5;
+  repeated sint64 s64 = 6;
+  repeated fixed32 f32 = 7;
+  repeated fixed64 f64 = 8;
+  repeated sfixed32 sf32 = 9;
+  repeated sfixed64 sf64 = 10;
+  repeated float fl = 11;
+  repeated double db = 12;
+  repeated bool b = 13;
+  repeated string s = 14;
+  repeated bytes by = 15;
+  repeated Color c = 16;
+  repeated int32 unpacked = 17 [packed = false];
+  repeated Scalars msgs = 18;
+}
+
+message Optionals {
+  optional int32 i32 = 1;
+  optional string s = 2;
+  optional double db = 3;
+  optional Color c = 4;
+  optional bool b = 5;
+  optional sint64 s64 = 6;
+}
+
+message Tree {
+  message Node {
+    string name = 1;
+    repeated Node kids = 2;
+    Leaf.Kind kind = 3;
+    reserved 4, 9 to 11;
+    reserved "old";
+  }
+  message Leaf {
+    enum Kind {
+      NONE = 0;
+      SMALL = 1;
+      BIG = 2;
+    }
+    Kind kind = 1;
+    bytes data = 2;
+  }
+  Node root = 1;
+  repeated Leaf leaves = 2;
+  vutest.other.Point where = 3;
+}
+
+message Maps {
+  map<string, int32> si = 1;
+  map<int64, string> is = 2;
+  map<bool, double> bd = 3;
+  map<uint32, Scalars> um = 4;
+  map<sint64, Color> sc = 5;
+  map<fixed64, bytes> fb = 6;
+  map<int32, sfixed32> isf = 7;
+}
+
+message Choice {
+  int32 before = 1;
+  oneof pick {
+    int32 num = 2;
+    string text = 3;
+    Scalars msg = 4;
+    Color color = 6;
+  }
+  string middle = 5;
+  oneof other {
+    double d = 7;
+    bytes raw = 8;
+  }
+  oneof late {
+    bool flag = 20;
+  }
+}
+
+message All {
+  Scalars sc = 1;
+  Repeats rp = 2;
+  Optionals op = 3;
+  Tree tree = 4;
+  Maps maps = 5;
+  Choice choice = 6;
+  repeated Choice choices = 7;
+  .vutest.other.Point pt = 8;
+  int64 big_field_number = 536870911;
+}

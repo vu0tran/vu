@@ -18681,6 +18681,50 @@ and writing the sequences 1.68 G (7.4 million of them, 227 instructions each).
 The third and second rounds found nothing; they're in `run_zstd.py` now (the damaged frames, 300 in
 the release build and 100 under the sanitizers, the windows and the bombs). Not done: dictionaries,
 levels past 1's greedy matching (`compress_level` takes 1 and up but matches the same way), streaming.
+## vuproto: Protocol Buffers (2026-12-13)
+
+`proto/vuprotoc.vu` reads `.proto` files (proto3, and proto2's required, optional, defaults and
+packed options) and writes a Vu module: a struct per message, an enum per enum (with a variant for
+numbers it doesn't list), a oneof as an optional enum, `M_encode(m) -> [Byte]` and
+`M_decode(bs) -> M throws`. `proto/wire.vu` is the runtime. Vu has no way to see a Float's bits, so
+wire.vu computes them (and rounds a double to a float32, ties to even) from exact powers of two;
+`proto/tests/floats` checks 300,000 patterns against Python's `struct`. See `proto/README.md`.
+
+**Correctness, against protoc 3.21.7** (Python's protobuf isn't installed here; protoc's text format
+is the reference): 300 random messages of a schema with every scalar type, packed and unpacked
+repeated fields, maps of every key kind, oneofs, optional fields, nested, recursive and imported
+messages: 1,000 of 1,000 encodings (500 messages) byte-identical to protoc's (the Vu value encoded, and protoc's bytes
+decoded and encoded again), and every decode `==` the value built in Vu. Decoding the same bytes
+with a schema that knows 5 of the fields kept what protoc keeps (500 of 500). proto2 cases with a
+group to skip: byte-identical; a message missing a required field fails to decode.
+
+**Attack rounds.**
+
+1. The first round trip: every negative float and double came out positive (`x.copysign(1.0)` is
+   x's magnitude; the sign test is `(1.0).copysign(x)`). The test generator's own mistake: it used
+   1e-45 as a float, which isn't one.
+2. Mutated messages, protoc and Vu asked whether each parses (`agree.py`): 4 of 500 disagreed.
+   protoc drops a 10-byte varint's bits past the 64th (Vu refused it); protoc reads a key as at most
+   5 bytes and keeps 32 bits of it (Vu read 10 bytes and refused field numbers past 2^29); Vu didn't
+   refuse field number 0. Fixed; then 3,000 and (with the final code) 5,000 mutated messages: all agree.
+3. 60,000 mutated messages under ASan and UBSan: none crashed, every one that decoded re-encoded to
+   the same bytes. (A first version compared the decoded values with `==` and reported a NaN.)
+   The round trip itself under the sanitizers: clean.
+
+Found nothing more after round 3.
+
+**Speed** (`proto/bench/run.sh`: a 1,024-byte message of nested, repeated and string fields, 200,000
+times; instructions retired per message on an Apple M1 Max; the machine was loaded, so no wall times):
+encoding 16,200 (protoc's C++ 18,700; C written by hand for this message 9,500), decoding 33,500
+(C++ 85,700; the hand-written C 52,300, most of it malloc and free for every string).
+**On the byte built-ins (#110):** `put_fixed32/64` are `write_le`, `put_str` is `write`, and the Float
+bits are `x.bits()`, `bits32()`, `float_from_bits(32)` instead of 90 lines of exponent arithmetic and
+two tables of powers of 2. bench/run.sh (200,000 Orders of 1,024 bytes, M1 Max, instructions):
+encoding 2.91 G -> 1.92 G (protobuf C++ 1.89 G), decoding 6.49 G -> 6.39 G (C++ 10.45 G). Checked:
+floats/run.sh on 300,000 patterns against Python's struct (0 bad), roundtrip 300 messages (600
+encodings byte-identical to protoc), unknown.py 300 and agree.py 300 agree with protoc, fuzz.vu under
+ASan/UBSan clean with no C warnings.
+
 ## vugrep: a ripgrep-style recursive search (branch vugrep)
 
 `grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the

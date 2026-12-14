@@ -1,0 +1,25 @@
+// proto2: required and optional fields, defaults, unpacked and packed repeated fields, closed enums.
+syntax = "proto2";
+package p2;
+
+enum Mood {
+  HAPPY = 1;
+  SAD = 2;
+}
+
+message Req {
+  required int32 id = 1;
+  optional string name = 2 [default = "anon"];
+  optional int64 n = 3 [default = -7];
+  repeated int32 plain = 4;
+  repeated sint32 packed = 5 [packed = true];
+  optional Mood mood = 6 [default = SAD];
+  required Mood mood2 = 7;
+  optional Req child = 8;
+  optional double d = 9 [default = 1.5];
+  optional bool flag = 10 [default = true];
+  required bytes data = 11 [default = "a\"b{c}\001"];
+  map<string, Req> kids = 12;
+  optional group G = 20 { optional int32 a = 1; repeated string s = 2; }
+  extensions 100 to 199;
+}
