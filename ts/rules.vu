@@ -3857,11 +3857,11 @@ fn unused_var(var l: L, y: Int):
     label(&l, l.sc.ypos[y] + name.len, "'{name}' is declared here")
     return
   if kind == scope.Y_PARAM and (fl & scope.F_POSITIONAL) != 0 and l.uv.args == 0:
-    # after-used: only parameters after the last one used
+    # after-used: only parameters after the last one used (a used rest parameter doesn't count, as in oxc)
     let f = l.sc.yfn[y]
     var y2 = y + 1
     while y2 < l.sc.yn.len and l.sc.yfn[y2] == f:
-      if l.sc.yk[y2] == scope.Y_PARAM and (l.sc.reads[y2] > 0 or (l.sc.yf[y2] & scope.F_KEEP) != 0): return
+      if l.sc.yk[y2] == scope.Y_PARAM and (l.sc.yf[y2] & scope.F_RESTPARAM) == 0 and (l.sc.reads[y2] > 0 or (l.sc.yf[y2] & scope.F_KEEP) != 0): return
       y2 += 1
   let at = l.sc.ypos[y]
   let rule = "eslint(no-unused-vars)"
