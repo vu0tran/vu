@@ -2840,6 +2840,80 @@ fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
       else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
+# A region's family (rgn_box in c3b_calls.vu): node type b's boxes (b?'s, its boxed variants') and its
+# list [b]'s buffers, on and off together (VU_RGN_ON in the runtime), and its drop: the Strs in the tree
+# freed by a walk (they're never carved), then the chunks given back.
+fn rgn_boxes(g: G, b: Str) -> [Str]:
+  var out: [Str] = []
+  for t in g.types:
+    if t == b + "?" and not opt_inline(g, t): out.push(box_name(g, b))
+  if tkind(g, b) == "enum":
+    for k in 0..g.enums[b].variants.len:
+      if boxed_key(b, k) in g.boxed: out.push("{k}_" + b)
+  return out
+
+fn rgn_list(g: G, b: Str) -> Str:
+  let lt = "[" + b + "]"
+  for t in g.types:
+    if t == lt: return mg(g, lt)
+  return ""
+
+fn rgn_walk(g: G, b: Str, fs: [Fld], pre: Str, var out: [Str]) -> Bool:
+  var any = false
+  for f in fs:
+    let acc = pre + cf(f.name)
+    if f.ty == "Str":
+      out.push(drop_code(g, "Str", acc))
+      any = true
+    elif f.ty == b + "?": out.push("if (" + acc + ") VU_RWALK(" + acc + ");")
+    elif f.ty == "[" + b + "]": out.push("for (int64_t i = 0; i < " + acc + ".len; i++) VU_RWALK(&" + acc + ".data[i]);")
+  return any
+
+fn rgn_fam(g: G, b: Str) -> Str:
+  let bxs = rgn_boxes(g, b)
+  let rl = rgn_list(g, b)
+  let tc = ct(g, b)
+  var flds: [Str] = []
+  var ons: [Str] = []
+  var offs: [Str] = []
+  var frees: [Str] = []
+  for i in 0..bxs.len:
+    flds.push("vu_rgn b{i};")
+    ons.push("vu_rgn_on_" + bxs[i] + "(&r->b{i});")
+    offs.push("vu_rgn_off_" + bxs[i] + "(&r->b{i});")
+    frees.push("vu_rgn_free(&r->b{i});")
+  if rl != "":
+    flds.push("vu_rgnl l;")
+    ons.push("vu_rgnl_on(&vu_tl.rl_" + rl + ", &r->l);")
+    offs.push("vu_rgnl_off(&vu_tl.rl_" + rl + ", &r->l);")
+    frees.push("vu_rgnl_drop(&r->l);")
+  # the walk: every node of the tree visited once, by recursion VU_RWALK_DEPTH deep, past that from a
+  # list of its own (a chain longer than the C stack has room for)
+  var body: [Str] = []
+  var strs = false
+  if tkind(g, b) == "struct":
+    if rgn_walk(g, b, g.structs[b].fields, "p->", &body): strs = true
+  else:
+    var cases: [Str] = []
+    for k in 0..g.enums[b].variants.len:
+      var cb: [Str] = []
+      if rgn_walk(g, b, g.enums[b].variants[k].fields, payload(g, b, k, "p"), &cb): strs = true
+      if cb.len == 0: continue
+      if boxed_key(b, k) in g.boxed: cases.push("case {k}: if (p->u.b{k}) {{ " + join(cb, " ") + " }} break;")
+      else: cases.push("case {k}: " + join(cb, " ") + " break;")
+    body.push("switch (p->tag) {{ " + join(cases, " ") + " default: break; }}")
+  var walk = ""
+  var c = "#ifdef VU_RGN\ntypedef struct {{ " + join(flds, " ") + " bool skip; }} vu_rgnf_" + b + ";\n"
+  if strs:
+    walk = "vu_rwalk w; w.p = w.small; w.n = 0; w.cap = 64; if (v) vu_rwalk1_" + b + "(v, &w, 0); while (w.n) vu_rwalk1_" + b + "((" + tc + " *)w.p[--w.n], &w, 0); if (w.p != w.small) free(w.p); "
+    c += "#define VU_RWALK(q) do {{ if (d < VU_RWALK_DEPTH) vu_rwalk1_" + b + "((q), w, d + 1); else vu_rwalk_push(w, (q)); }} while (0)\n"
+    c += "static void vu_rwalk1_" + b + "(" + tc + " *p, vu_rwalk *w, int d) {{ " + join(body, " ") + " }}\n#undef VU_RWALK\n"
+  else: walk = "(void)v; "
+  c += "static inline void vu_rgnf_on_" + b + "(vu_rgnf_" + b + " *r) {{ " + join(ons, " ") + " VU_RGN_ENTER(); }}\n"
+  c += "static inline void vu_rgnf_off_" + b + "(vu_rgnf_" + b + " *r) {{ " + join(offs, " ") + " VU_RGN_LEAVE(); }}\n"
+  c += "static void vu_rgnf_free_" + b + "(vu_rgnf_" + b + " *r, " + tc + " *v) {{ " + walk + join(frees, " ") + " }}\n#endif"
+  return c
+
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.
 fn sorted_boxed(g: G) -> [Str]:
   var keys: [Str] = []
@@ -2874,13 +2948,11 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
-# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
-# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
-# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
-fn thread_scan(var g: G, items: [Node]):
-  var calls: {Str: [Str]} = {}
-  var found: {Str: Bool} = {}
-  # (each function walked on its own, on the par pool's threads when there are many)
+# Which functions make a bounded number of things however they're called: no loop, no call through a
+# value (a function value, an interface, a generic), and nothing they call can recurse or loop (the
+# least fixed point, so a cycle of calls is never small). A region (rgn_box) isn't worth its setup for
+# one (a call that makes a leaf, `text(s)`, is most of a tree builder's calls).
+fn small_scan(var g: G, items: [Node]):
   var names: [Str] = []
   var iis: [Int] = []
   for name, f in g.fns:
@@ -2890,54 +2962,43 @@ fn thread_scan(var g: G, items: [Node]):
   var css: [[Str]] = []
   for i in 0..names.len: css.push([])
   if names.len < PAR_MIN:
-    for i in 0..names.len: owns[i] = thr_one(g, items, iis[i], &css[i])
+    for i in 0..names.len: owns[i] = sm_one(g, items, iis[i], &css[i])
   else:
     par for i in 0..names.len:
-      owns[i] = thr_one(g, items, iis[i], &css[i])
-  for i in 0..names.len:
-    found[names[i]] = owns[i]
-    var cs: [Str] = []
-    swap(&cs, &css[i])
-    calls[names[i]] = cs
-  swap(&found, &g.thr)
+      owns[i] = sm_one(g, items, iis[i], &css[i])
+  var small: {Str: Bool} = {}
   var changed = true
   while changed:
     changed = false
-    for name, cs in calls:
-      if g.thr[name]: continue
-      for c in cs:
-        if g.thr.get(c, true):
-          g.thr[name] = true
-          changed = true
+    for i in 0..names.len:
+      if not owns[i] or names[i] in small: continue
+      var ok = true
+      for c in css[i]:
+        if not (c in small):
+          ok = false
           break
+      if ok:
+        small[names[i]] = true
+        changed = true
+  swap(&small, &g.small)
 
-fn thr_one(g: G, items: [Node], ii: Int, var cs: [Str]) -> Bool:
-  if ii >= 0 and ii < items.len and items[ii].op != "extern": return thr_walk(g, items[ii], &cs)
-  return true
+# (whether the function, by itself, makes a bounded number of things: its calls in cs)
+fn sm_one(g: G, items: [Node], ii: Int, var cs: [Str]) -> Bool:
+  if ii >= 0 and ii < items.len and items[ii].op != "extern": return sm_walk(g, items[ii], &cs)
+  return false
 
-fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
-  if e.k == "if" and e.op == "parmap":
-    # (a parallel map runs on threads only if its body passes autopar's rules, judged here without
-    # the variables' types: pm_why in c4_stmt.vu)
-    let lp = e.kids[1].kids[0]
-    if e.v == "" and e.kids.len == 3:
-      var decls: {Str: Bool} = {}
-      unord_decls(lp.kids[lp.kids.len - 1], &decls)
-      decls[lp.name] = true
-      for o in e.names: decls[o] = true
-      if ap_walk(g, lp.kids[lp.kids.len - 1], decls) == "": return true
-    return thr_walk(g, lp, &cs)
-  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+fn sm_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if e.k == "while" or e.k == "range" or e.k == "each" or e.k == "compr" or e.k == "spawn": return false
   if e.k == "call" and e.kids.len > 0:
     let c = e.kids[0]
     if c.k == "name":
       if c.name in g.fns: cs.push(c.name + "")
-      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return false
     elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
-    elif c.k != "field": return true
+    elif c.k != "field": return false
   for k in e.kids:
-    if thr_walk(g, k, &cs): return true
-  return false
+    if not sm_walk(g, k, &cs): return false
+  return true
 
 # ---- Sums over a tree that can't overflow (the tree-sum rule; SPEC "Memory model").
 # A function f(t, ...) whose t is borrowed and is a node type S (or S?) recursing only into t's own links
@@ -3736,7 +3797,6 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.ap_exits = {}
   w.pw_false = {}
   w.pscan = PureScan()
-  w.thr = {}
   w.self_free = {}
   w.wp = {}
   w.wo = {}
@@ -4058,8 +4118,8 @@ fn gen_entry(var g: G, items: [Node], name: Str):
 
 fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
-  # left empty means the plain form everywhere, and a function with no entry in g.thr may start threads)
-  if not g.lean: thread_scan(&g, items)
+  # left empty means the plain form everywhere, and a function with no entry in g.small isn't small)
+  if not g.lean: small_scan(&g, items)
   var consts = gen_consts(&g, items)
   if not g.lean:
     vf_prepare(&g, items)
@@ -4256,6 +4316,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let bx = box_name(g, inner_of(t))
       out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
       tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  # (a region's list's state, vu_rgnl: rgn_fam)
+  for rb, on in g.rgn_used:
+    let rl = rgn_list(g, rb)
+    if rl != "": tl.push("vu_rgnl rl_" + rl + ";")
   out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
   out.push("VU_FTL(struct vu_tl_s, vu_tl)")
   out.push("#define vu_tl (*vu_tl_p())")
@@ -4368,7 +4432,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
-  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
+  for rb, on in g.rgn_used:
+    for bx in rgn_boxes(g, rb): out.push("#define VU_RGNT_" + bx + " 1")
+    let rl = rgn_list(g, rb)
+    if rl != "": out.push("#define VU_RGNL_" + rl + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))
@@ -4391,6 +4458,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let key = map_key(t)
       let val = map_val(t)
       out.push(map_code(mg(g, t), ct(g, key), ct(g, val), mg(g, val), key == "Str", is_copy(g, val)))
+  for rb, on in g.rgn_used: out.push(rgn_fam(g, rb))
   for n in owned:
     var parts: [Str] = []
     for f in g.structs[n].fields:
@@ -4467,18 +4535,18 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }}")
       var sp_items = ""
       if not is_copy(g, et): sp_items = "vu_dropitems_" + m + "(x->data, x->len); "
-      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree_in(x->data, b); }}"
+      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfi_" + m + "(x->data, b); }}"
       if is_copy(g, et):
-        out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
+        out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
         out.push(put)
         continue
       # (a list of Strs: vu_sdrop_n, the frees inline with the thread's pool looked up once)
       if et == "Str": out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ vu_sdrop_n(d, n); }}")
       else: out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
-      out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); free(v);"))
+      out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); vu_lff_" + m + "(v);"))
       let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
-      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
       if drop_once(g, t): out.push(once_fn(dsig, dbody))
       else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))

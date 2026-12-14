@@ -1,0 +1,44 @@
+# attack: a region's call inside loops the compiler runs on threads with each chunk ready to be run again in order (a sum, a search, a parallel map), whose builder eprints or panics on some pass: a chunk jumped out of must not leave a region on for that thread (its later nodes carved there, its earlier ones freed into it)
+# expect: output 380001 0 | 40004 | 2000
+type D:
+  Leaf(n: Int)
+  Many(xs: [D])
+
+fn sz(d: D) -> Int:
+  match d:
+    Leaf(n): return 1
+    Many(xs):
+      var s = 1
+      for x in xs: s += sz(x)
+      return s
+
+fn build(i: Int) -> D:
+  var xs: [D] = []
+  for k in 0..(i % 7 + 3): xs.push(Many([Leaf(k), Leaf(i)]))
+  if i == 777 or i == 15001: eprint("note {i}")
+  return Many(xs)
+
+fn total(n: Int) -> Int:
+  var s = 0
+  for i in 0..n:
+    s += sz(build(i)) * 1000 + i % 2
+  return s
+
+fn first_big(n: Int) -> Int:
+  for i in 0..n:
+    if sz(build(i)) > 18 and i > 39990: return i + 10
+  return -1
+
+fn sizes(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..n: out.push(sz(build(i)))
+  return out
+
+fn main():
+  var o = ""
+  let t = total(20000)
+  o += "{t / 1000} {t % 1000 / 2500} | "
+  o += "{first_big(40000)} | "
+  let s = sizes(2000)
+  o += "{s.len}"
+  print(o)

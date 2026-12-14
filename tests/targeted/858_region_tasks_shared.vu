@@ -1,0 +1,64 @@
+# attack: builders that reach a node store some other way: a borrowed Shared written through .unique (a var parameter), a channel of nodes, a Memo of nodes, a closure argument; a program with tasks and channels makes no regions at all (its nodes may move between threads)
+# expect: output 2 1 | 2 1 | 2 2 | 3 | 4 4 4 | 4
+type T:
+  Leaf(s: Str)
+  Node(xs: [T])
+
+fn sz(t: T) -> Int:
+  match t:
+    Leaf(s): return 1
+    Node(xs):
+      var n = 1
+      for x in xs: n += sz(x)
+      return n
+
+fn into_shared(var s: Shared[[T]], n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("s"))
+  s.unique.push(Leaf("kept"))
+  return Node(xs)
+
+fn into_chan(c: Chan[T], n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("c"))
+  c.send(Leaf("sent"))
+  return Node(xs)
+
+fn into_memo(m: Memo[Int, T], n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n:
+    let v = m.get(i, fn(k) => Node([Leaf("m{k}")]))
+    xs.push(Leaf("x"))
+  return Node(xs)
+
+fn with_cb(f: fn(Int) -> Int, n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("v{f(i)}"))
+  return Node(xs)
+
+fn mk(n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("k"))
+  return Node(xs)
+
+fn uses_const(n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(mk(3))
+  return Node(xs)
+
+fn main():
+  var out = ""
+  var sh = share([Leaf("first")])
+  out += "{sz(into_shared(&sh, 1))} {sh.value.len - 1} | "
+  let c: Chan[T] = chan(4)
+  out += "{sz(into_chan(c, 1))} {sz(c.recv() else Leaf("none"))} | "
+  let m: Memo[Int, T] = memo()
+  let t = into_memo(m, 1)
+  let got = m.get(0, fn(k) => Leaf("no"))
+  out += "{sz(t)} {sz(got.value)} | "
+  out += "{sz(with_cb(fn(i) => i * 2, 2))} | "
+  let a = uses_const(1)
+  let b = uses_const(2)
+  out += "{sz(mk(3))} {sz(a) - 1} {(sz(b) - 1) / 2} | "
+  out += "{sz(mk(3))}"
+  print(out)

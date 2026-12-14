@@ -1,0 +1,74 @@
+# attack: par loops, parallel maps and par for workers inside a region's call: every node and list buffer the call makes must be made on the region's thread (the loops run in order while a region is on), including when the builder itself runs on a par for's worker beside others doing the same, and an element loop writing nodes into a list made before it
+# expect: output 20001 77800 | 4001 | 1601 | 560000 | ok
+type Doc:
+  Text(s: Str)
+  Cat(xs: [Doc])
+  Pair(a: [Doc], b: [Doc], n: Int)
+
+fn count(d: Doc) -> Int:
+  match d:
+    Cat(xs):
+      var n = 1
+      for x in xs: n += count(x)
+      return n
+    Pair(a, b, k):
+      var n = 1
+      for x in a: n += count(x)
+      for x in b: n += count(x)
+      return n
+    _: return 1
+
+fn chars(d: Doc) -> Int:
+  match d:
+    Text(s): return s.len
+    Cat(xs):
+      var n = 0
+      for x in xs: n += chars(x)
+      return n
+    Pair(a, b, k):
+      var n = 0
+      for x in a: n += chars(x)
+      for x in b: n += chars(x)
+      return n
+
+fn leaf(i: Int) -> Doc:
+  return Text("n{i % 1000}")
+
+# a plain loop the compiler may run as a parallel map (its passes are independent)
+fn mapped(n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(leaf(i))
+  return Cat(xs)
+
+# a par for writing into a list made before it
+fn elems(n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(Cat([Text("")]))
+  par for i in 0..n:
+    xs[i] = Cat([leaf(i), leaf(i + 1)])
+  return Cat(xs)
+
+fn pairs(n: Int) -> Doc:
+  var a: [Doc] = []
+  var b: [Doc] = []
+  for i in 0..n:
+    a.push(leaf(i))
+    b.push(leaf(i * 7))
+  return Pair(a, b, n)
+
+fn main():
+  var out = ""
+  let m = mapped(20000)
+  out += "{count(m)} {chars(m)} | "
+  out += "{count(elems(2000)) - 2000} | "
+  let p = pairs(800)
+  out += "{count(p)} | "
+  var tot = [0] * 400
+  par for j in 0..400:
+    let d = pairs(j + 500)
+    let e = mapped(j)
+    tot[j] = count(d) + count(e) - j - 1
+  var s = 0
+  for t in tot: s += t
+  out += "{s} | ok"
+  print(out)

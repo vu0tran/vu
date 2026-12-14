@@ -2663,6 +2663,8 @@ fn s_let(var g: G, n: Node) -> Bool:
     let roots = vr_roots(&g, e)
     if roots.len > 0: return vr_let(&g, n, roots)
   var c = CT("", "")
+  var rb = ""   # (built in a region: rgn_pick)
+  var rspec = ""
   # let x = s.f + "" (the way Vu code copies a string it keeps while s changes): x is a view of s.f, as
   # with let x = s.f, and takes its own copy only if s.f is about to change while x is in scope
   # (soft_copy): the same text either way, and most such copies are never needed
@@ -2719,7 +2721,12 @@ fn s_let(var g: G, n: Node) -> Bool:
       g.str_seed = "vu_spare_take_str(&" + g.vars[spare].cname + ")"
       g.str_seed_id = e.id
       g.str_seed_used = false
+    if not n.flag and n.id in g.rgn_ok and e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.fns:
+      rb = rgn_pick(&g, e, ty if ty != "" else g.fns[e.kids[0].name].ret)
+      if rb != "": rspec = g.rgn_spec + ""
     c = stmt_value(&g, e, ty)
+    g.rgn_at = 0
+    if rspec != "" and not g.rgn_hit.get(e.id, false): rspec = ""
     if spare >= 0:
       g.str_seed = ""
       if not g.str_seed_used or c.ty != "Str": spare = -1
@@ -2734,13 +2741,10 @@ fn s_let(var g: G, n: Node) -> Bool:
     spare_note(&g, n)
   # let t = make(d): built in a region when nothing older can reach it (rgn_box); a let can't be
   # changed, so unless it's moved its drop gives the region back (local_drop)
-  var rb = ""
-  if not n.flag and n.id in g.rgn_ok: rb = rgn_box(g, e, c.ty)
-  if rb != "":
-    let rv = tmp(&g)
+  if rspec != "":
     g.rgn_used[rb] = true
-    g.vars[v].rgn = rv
-    emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+    g.vars[v].rgn = rspec + ""
+    emit(&g, "VU_RGN_DECL(" + rspec + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   hc_decl(&g, v)
   return false
@@ -11098,7 +11102,7 @@ fn presize(var g: G, n: Node, body: Node, trips: Str):
     if lt == "" or tkind(g, lt) != "list": continue
     let rp = place(&g, recv)
     if not rp.ok or rp.n32 != "" or rp.ro or rp.nlw != "" or rp.bits != "": continue
-    emit(&g, "VU_PRESIZE(" + rp.code + ", " + cnt + ");")
+    emit(&g, "VU_PRESIZE_" + mg(g, lt) + "(" + rp.code + ", " + cnt + ");")
     rep_note(&g, "room for " + pz_key(recv) + "'s pushes made before the loop")
 
 # Whether a node of e is a break, continue, return, try, fail, lambda, nested function, spawn or
