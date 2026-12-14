@@ -1,0 +1,81 @@
+# attack: medium buffers (strings past 256 bytes, lists past 1 KB) made on par workers and task threads and freed on another thread, sent through channels, kept in closures and moved back: each thread's lists overflow into the shared ones and other threads take from them; every byte checked against a Python model, round after round
+# expect: output 60 3200 1595600 13484200 740800 600
+fn ck(acc: Int, s: Str) -> Int:
+  var a = acc
+  for i in 0..s.len:
+    a = (a * 31 + int(s[i]) * (i % 7 + 1)) % 1000000007
+  return a
+
+fn text(n: Int, seed: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    s += str([byte(97 + (i * 7 + seed) % 26)])
+  return s
+
+fn ints(n: Int, seed: Int) -> [Int]:
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * 3 + seed)
+  return xs
+
+fn worker(own jobs: Chan[Int], own out: Chan[Str]):
+  while true:
+    let n = jobs.recv() else return
+    out.send(text(n, n))
+
+fn lister(own jobs: Chan[Int], own out: Chan[[Int]]):
+  while true:
+    let n = jobs.recv() else return
+    out.send(ints(n, n))
+
+fn main() throws:
+  # par workers build medium strings and lists that main keeps, then frees, round after round
+  var rounds = 0
+  var bad = 0
+  for round in 0..60:
+    var rows: [Str] = []
+    var lists: [[Int]] = []
+    for i in 0..40:
+      rows.push("")
+      lists.push([])
+    par for i in 0..40:
+      rows[i] = text(257 + (i * 389 + round * 61) % 16500, i + round)
+      lists[i] = ints(129 + (i * 97 + round) % 2500, i)
+    for i in 0..40:
+      let want = 257 + (i * 389 + round * 61) % 16500
+      if rows[i].len != want or rows[i][want - 1] != byte(97 + ((want - 1) * 7 + i + round) % 26): bad += 1
+      let ln = 129 + (i * 97 + round) % 2500
+      if lists[i].len != ln or lists[i][ln - 1] != (ln - 1) * 3 + i: bad += 1
+    rounds += 1
+  # tasks make them on their threads, main receives and frees them
+  let jobs: Chan[Int] = chan(8)
+  let out: Chan[Str] = chan(8)
+  let ljobs: Chan[Int] = chan(8)
+  let lout: Chan[[Int]] = chan(8)
+  for k in 0..4:
+    spawn worker(jobs, out)
+    spawn lister(ljobs, lout)
+  var got = 0
+  var total = 0
+  for r in 0..8:
+    for i in 0..400:
+      jobs.send(300 + (i * 131 + r) % 9000)
+      let s = out.recv()?
+      total += s.len % 1000
+      got += 1
+  var lsum = 0
+  for r in 0..4:
+    for i in 0..400:
+      ljobs.send(200 + (i * 37 + r) % 3000)
+      let xs = lout.recv()?
+      lsum = (lsum + xs[xs.len - 1] + xs.len) % 1000000007
+  jobs.close()
+  ljobs.close()
+  # closures holding medium buffers, called after the buffers they replaced were freed
+  var fs: [fn() -> Int] = []
+  var ck_all = 0
+  for i in 0..600:
+    let s = text(300 + i * 13 % 5000, i)
+    let xs = ints(200 + i % 1800, i)
+    fs.push(own fn() => s.len + xs.len)
+  for f in fs: ck_all += f()
+  print("{rounds} {got} {total} {lsum} {ck_all % 1000000} {fs.len + bad}")

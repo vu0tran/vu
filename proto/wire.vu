@@ -15,7 +15,6 @@ const SGROUP = 3
 const EGROUP = 4
 const I32 = 5
 
-const MIN_INT = -9223372036854775807 - 1
 
 # ---- writing
 
@@ -45,16 +44,10 @@ fn unzigzag(u: Int) -> Int:
   return (u >>> 1) ^ (0 - (u & 1))
 
 fn put_fixed32(var w: [Byte], v: Int):
-  w.push(byte(v & 255))
-  w.push(byte((v >> 8) & 255))
-  w.push(byte((v >> 16) & 255))
-  w.push(byte((v >> 24) & 255))
+  w.write_le(v, 4)
 
 fn put_fixed64(var w: [Byte], v: Int):
-  var i = 0
-  while i < 64:
-    w.push(byte((v >> i) & 255))
-    i += 8
+  w.write_le(v, 8)
 
 fn put_double(var w: [Byte], x: Float):
   put_fixed64(&w, f64_bits(x))
@@ -64,7 +57,7 @@ fn put_float(var w: [Byte], x: Float):
 
 fn put_str(var w: [Byte], s: Str):
   put_varint(&w, s.len)
-  for i in 0..s.len: w.push(s[i])
+  w.write(s)
 
 fn put_bool(var w: [Byte], b: Bool):
   w.push(1 if b else 0)
@@ -206,110 +199,18 @@ fn skip(bs: [Byte], var pos: Int, end: Int, field: Int, wt: Int) throws:
 
 # ---- Floats as bits
 
-# 2^e for e from -1022 to 1023 (normal numbers), exactly: HI[j] * LO[k] with e + 1022 = 64j + k.
-const P2_HI: [Float] = [
-  2.2250738585072014e-308, 4.1045368012983762e-289, 7.571533991467358e-270,
-  1.3967014978599092e-250, 2.5764595078388533e-231, 4.7527289157379e-212, 8.767237396033612e-193,
-  1.617269844780878e-173, 2.983336292480083e-154, 5.503284107318959e-135, 1.0151767349262597e-115,
-  1.8726705418768793e-96, 3.454467422037778e-77, 6.372367644529809e-58, 1.1754943508222875e-38,
-  2.168404344971009e-19, 4.0, 7.378697629483821e+19, 1.361129467683754e+39, 2.5108406941546723e+58,
-  4.631683569492648e+77, 8.54394814368364e+96, 1.5760802478557792e+116, 2.9073548971824276e+135,
-  5.363123171977039e+154, 9.893216058924181e+173, 1.824976247048878e+193, 3.366486976990959e+212,
-  6.210072369202836e+231, 1.1455561567389984e+251, 2.113178124542661e+270, 3.89812560456e+289]
-const P2_LO: [Float] = [
-  1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0,
-  16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, 4194304.0,
-  8388608.0, 16777216.0, 33554432.0, 67108864.0, 134217728.0, 268435456.0, 536870912.0,
-  1073741824.0, 2147483648.0, 4294967296.0, 8589934592.0, 17179869184.0, 34359738368.0,
-  68719476736.0, 137438953472.0, 274877906944.0, 549755813888.0, 1099511627776.0, 2199023255552.0,
-  4398046511104.0, 8796093022208.0, 17592186044416.0, 35184372088832.0, 70368744177664.0,
-  140737488355328.0, 281474976710656.0, 562949953421312.0, 1125899906842624.0, 2251799813685248.0,
-  4503599627370496.0, 9007199254740992.0, 1.8014398509481984e+16, 3.602879701896397e+16,
-  7.205759403792794e+16, 1.4411518807585587e+17, 2.8823037615171174e+17, 5.764607523034235e+17,
-  1.152921504606847e+18, 2.305843009213694e+18, 4.611686018427388e+18, 9.223372036854776e+18]
-
-fn pow2(e: Int) -> Float:
-  let i = e + 1022
-  return P2_HI[i >> 6] * P2_LO[i & 63]
-
-fn inf() -> Float:
-  return 1e308 * 10.0
-
+# A Float's bits as the wire has them, and back (the built-ins: one move of the register each).
 fn f64_bits(x: Float) -> Int:
-  if x != x: return 0x7FF8000000000000
-  let neg = (1.0).copysign(x) < 0.0
-  let a = abs(x)
-  var bits = 0
-  if a == inf():
-    bits = 0x7FF0000000000000
-  elif a == 0.0:
-    bits = 0
-  else:
-    var e = int(a.log2().floor())
-    if e < -1022: e = -1023
-    while e >= -1022 and pow2(e) > a: e -= 1
-    while e < 1023 and pow2(e + 1) <= a: e += 1
-    if e < -1022:
-      bits = int(a * pow2(1022) * pow2(52))
-    else:
-      let m = a * pow2(-e) if e <= 1022 else a / pow2(e)
-      bits = ((e + 1023) << 52) | int((m - 1.0) * pow2(52))
-  if neg: bits = bits | MIN_INT
-  return bits
+  return x.bits()
 
 fn f64_from(b: Int) -> Float:
-  let e = (b >>> 52) & 0x7FF
-  let mant = b & 0xFFFFFFFFFFFFF
-  var v = 0.0
-  if e == 2047:
-    v = inf() if mant == 0 else inf() - inf()
-  elif e == 0:
-    v = float(mant) * pow2(-52) * pow2(-1022)
-  else:
-    v = (1.0 + float(mant) * pow2(-52)) * pow2(e - 1023)
-  if b < 0: return -v
-  return v
+  return float_from_bits(b)
 
 fn f32_bits(x: Float) -> Int:
-  if x != x: return 0x7FC00000
-  let sign = 0x80000000 if (1.0).copysign(x) < 0.0 else 0
-  let a = abs(x)
-  if a == inf(): return sign | 0x7F800000
-  let b = f64_bits(a)
-  let e64 = (b >>> 52) & 0x7FF
-  if e64 == 0: return sign
-  var e = e64 - 1023
-  let m = (b & 0xFFFFFFFFFFFFF) | 0x10000000000000
-  if e >= -126:
-    var q = m >> 29
-    let r = m & 0x1FFFFFFF
-    if r > 0x10000000 or (r == 0x10000000 and (q & 1) == 1): q += 1
-    if q == 0x1000000:
-      q = 0x800000
-      e += 1
-    if e > 127: return sign | 0x7F800000
-    return sign | ((e + 127) << 23) | (q - 0x800000)
-  let shift = -97 - e
-  if shift >= 55: return sign
-  var q = m >> shift
-  let r = m & ((1 << shift) - 1)
-  let half = 1 << (shift - 1)
-  if r > half or (r == half and (q & 1) == 1): q += 1
-  return sign | q
+  return x.bits32()
 
 fn f32_from(b: Int) -> Float:
-  let e = (b >> 23) & 0xFF
-  let mant = b & 0x7FFFFF
-  var v = 0.0
-  if e == 255:
-    v = inf() if mant == 0 else inf() - inf()
-  elif e == 0:
-    v = float(mant) * pow2(-149 + 52) * pow2(-52)
-  else:
-    v = (1.0 + float(mant) * pow2(-23)) * pow2(e - 127)
-  if (b & 0x80000000) != 0: return -v
-  return v
-
+  return float_from_bits32(b & 0xFFFFFFFF)
 # A proto3 string: fails unless it's UTF-8, as protoc's parsers do.
 fn read_utf8(bs: [Byte], var pos: Int, end: Int) -> Str throws:
   let s = read_str(bs, &pos, end)?

@@ -588,6 +588,8 @@ fn lsp_complete(ents: [IndexEntry], lines: [Str], pos: LspPos) -> Str:
       if t == "Str": builtin = ["split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex", "len"]
       elif t.startswith("["): builtin = ["push", "pop", "truncate", "swap", "sort", "sift_up", "sift_down", "reserve", "copy_within", "len"]
       elif t.startswith("{{"): builtin = ["get", "remove", "len"]
+      if t == "[Byte]":
+        for b in ["write", "write_le", "write_be", "read_le", "read_be", "take_str"]: builtin.push(b)
       for b in builtin:
         if b.startswith(w.name): add_item(&items, &seen, b, 2, t + "." + b)
   else:
