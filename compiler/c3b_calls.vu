@@ -2195,6 +2195,9 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
     if off != "":
       return CT("({{ vu_fn " + fv + " = " + code + "; (void)" + fv + "; vu_sort_key_strf((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), " + off + ", " + rev + "); }})", "~void")
   var sorter = "vu_sort_key_num"
+  if f.ret != "Str" and e.id in g.sort_keep and is_copy(g, et):
+    sorter = "vu_sort_prefix"
+    return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ", {g.sort_keep[e.id]});" + drop + " }})", "~void")
   if f.ret == "Str": sorter = "vu_sort_key_str"
   return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
 
@@ -2342,6 +2345,7 @@ fn text_method(var g: G, e: Node) -> CT:
       g.uses_case = true
       var up = "1"
       if name == "lower": up = "0"
+      if b.mode == 3: return CT("vu_case_take(" + b.gcode + ", " + up + ")", "Str")
       code = "vu_case(&(" + rc + "), " + up + ")"
     elif name == "char_count":
       code = "vu_char_count(&(" + rc + "))"
@@ -2508,6 +2512,9 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 # Python's string methods: s.split(), s.split(sep), sep.join(items), s.strip(), s.strip(chars),
 # lstrip, rstrip, s.startswith(p), s.endswith(p).
 fn str_method(var g: G, e: Node) -> CT:
+  return str_method_impl(&g, e, false)
+
+fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
   let name = e.kids[0].name
   if is_text_method(name): return text_method(&g, e)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
@@ -2543,6 +2550,7 @@ fn str_method(var g: G, e: Node) -> CT:
     return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
   if na == 0:
     if name == "split":
+      if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
       return bw_end(&g, recv, b, sc.code, sc.ty)
     # (a temporary is stripped in its own buffer)
@@ -2560,7 +2568,9 @@ fn str_method(var g: G, e: Node) -> CT:
     inner = bw_end(&g, an, ab, "vu_join(&(" + rc + "), (" + ac + ").data, (" + ac + ").len)", "Str")
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
-    if name == "split":
+    if count_only:
+      inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
+    elif name == "split":
       let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)
       inner = bw_end(&g, an, ab, sc.code, sc.ty)
     elif name == "startswith" or name == "endswith": inner = bw_end(&g, an, ab, "vu_" + name + "(&(" + rc + "), &(" + ac + "))", "Bool")

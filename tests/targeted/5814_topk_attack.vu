@@ -1,0 +1,147 @@
+# attack: sort(key) then truncate(k) against the same sort with a statement between (the general path): Int and Float keys with heavy ties, negative zero, both directions, k at 1, 2, 99, 256 and 257, n just below and at 16k and large
+# expect: output ok
+type Row:
+  ik: Int
+  fk: Float
+  id: Int
+
+fn gen(n: Int, seed: Int, spread: Int) -> [Row]:
+  var rows: [Row] = []
+  var x = seed
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    let v = x % spread - spread / 2
+    var f = float(v) / 4.0
+    if v == 0 and i % 2 == 1: f = -0.0
+    rows.push(Row(v, f, i))
+  return rows
+
+fn same(a: [Row], b: [Row], k: Int) -> Bool:
+  let m = k if k < b.len else b.len
+  if a.len != m: return false
+  for i in 0..m:
+    if a[i].id != b[i].id: return false
+  return true
+
+fn top_ik_1(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.ik, reverse: rev)
+  a.truncate(1)
+  b.sort(key: fn(r) => r.ik, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 1) and gap == n else 1
+
+fn top_fk_1(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.fk, reverse: rev)
+  a.truncate(1)
+  b.sort(key: fn(r) => r.fk, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 1) and gap == n else 1
+
+fn top_ik_2(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.ik, reverse: rev)
+  a.truncate(2)
+  b.sort(key: fn(r) => r.ik, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 2) and gap == n else 1
+
+fn top_fk_2(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.fk, reverse: rev)
+  a.truncate(2)
+  b.sort(key: fn(r) => r.fk, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 2) and gap == n else 1
+
+fn top_ik_99(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.ik, reverse: rev)
+  a.truncate(99)
+  b.sort(key: fn(r) => r.ik, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 99) and gap == n else 1
+
+fn top_fk_99(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.fk, reverse: rev)
+  a.truncate(99)
+  b.sort(key: fn(r) => r.fk, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 99) and gap == n else 1
+
+fn top_ik_256(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.ik, reverse: rev)
+  a.truncate(256)
+  b.sort(key: fn(r) => r.ik, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 256) and gap == n else 1
+
+fn top_fk_256(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.fk, reverse: rev)
+  a.truncate(256)
+  b.sort(key: fn(r) => r.fk, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 256) and gap == n else 1
+
+fn top_ik_257(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.ik, reverse: rev)
+  a.truncate(257)
+  b.sort(key: fn(r) => r.ik, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 257) and gap == n else 1
+
+fn top_fk_257(n: Int, seed: Int, spread: Int, rev: Bool) -> Int:
+  var a = gen(n, seed, spread)
+  var b = gen(n, seed, spread)
+  a.sort(key: fn(r) => r.fk, reverse: rev)
+  a.truncate(257)
+  b.sort(key: fn(r) => r.fk, reverse: rev)
+  let gap = b.len
+  return 0 if same(a, b, 257) and gap == n else 1
+
+fn main():
+  var bad = 0
+  if true:
+    for n in [15, 16, 20000]:
+      for spread in [3, 1000]:
+        for rev in [false, true]:
+          bad += top_ik_1(n, 1 * 7 + spread, spread, rev) + top_fk_1(n, 1 * 3 + spread, spread, rev)
+    for n in [31, 32, 20000]:
+      for spread in [3, 1000]:
+        for rev in [false, true]:
+          bad += top_ik_2(n, 2 * 7 + spread, spread, rev) + top_fk_2(n, 2 * 3 + spread, spread, rev)
+    for n in [1583, 1584, 20000]:
+      for spread in [3, 1000]:
+        for rev in [false, true]:
+          bad += top_ik_99(n, 99 * 7 + spread, spread, rev) + top_fk_99(n, 99 * 3 + spread, spread, rev)
+    for n in [4095, 4096, 20000]:
+      for spread in [3, 1000]:
+        for rev in [false, true]:
+          bad += top_ik_256(n, 256 * 7 + spread, spread, rev) + top_fk_256(n, 256 * 3 + spread, spread, rev)
+    for n in [4111, 4112, 20000]:
+      for spread in [3, 1000]:
+        for rev in [false, true]:
+          bad += top_ik_257(n, 257 * 7 + spread, spread, rev) + top_fk_257(n, 257 * 3 + spread, spread, rev)
+  var xs: [Int] = []
+  for i in 0..5000: xs.push((i * 7919) % 101)
+  var ys = copy(xs)
+  xs.sort(key: fn(v) => -v)
+  xs.truncate(10)
+  ys.sort(key: fn(v) => -v)
+  for i in 0..10:
+    if xs[i] != ys[i]: bad += 1
+  print("ok" if bad == 0 else "bad {bad}")

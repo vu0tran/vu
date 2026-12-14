@@ -103,6 +103,35 @@ and plain; a check at exit that every region chunk was freed, since LeakSanitize
    `?` and `fail`, else return, while), the exit check on 854-865 and on vuprettier over probes and vtests:
    nothing found.
 
+## Five string and sort fast paths (batch of #120-#124)
+
+- `s.split(sep).len` and `s.split().len` on a Str variable count the pieces without making them
+  (`vu_split_count`; an empty separator still stops the program).
+- `xs.sort(key: ...)` followed at once by `xs.truncate(K)`, a literal K of 1 to 256, on rows with no
+  destructors and a number key keeps the best K in a heap (`vu_sort_prefix`): the input order breaks
+  ties in both directions, as the stable sort does; fewer than 16K rows use the sort.
+- `s.replace(a, b)` with one-byte `a` and `b` and a second match within 64 bytes of the first
+  substitutes 16 bytes at a time from there.
+- A stable sort by a Str key of 4,096 rows or more tries a dictionary of at most 64 keys and a
+  counting sort, and falls back to the usual sort (input untouched) at the 65th key or a long probe.
+- `upper()`/`lower()` of a temporary Str maps its ASCII part in its own buffer.
+
+Measured on this Mac (instructions retired, each PR's `bench/auto` program, outputs identical to
+main's): split count 79 M -> 17 M, sort then truncate 377 M -> 109 M, one-byte replace 403 M -> 62 M,
+dictionary sort 436 M -> 162 M, case of a temporary 178 M -> 130 M. The PRs measured them on Linux
+x86-64 with gcc (7.66x, 2.58x, 2.63x, 1.50x, 1.86x in wall time).
+
+Attack round (each optimized form against the same computation written so the fast path can't
+apply, on generated inputs): 5814 (sort then truncate: Int and Float keys with heavy ties and -0.0,
+both directions, K of 1, 2, 99, 256 and 257, rows just under and at 16K and 20,000; checked that
+8 of its 10 sites take the heap, the K = 257 ones the sort), 5815 (Str-key sorts of 4,095 to 50,000
+rows with 1 to 200 distinct keys, empty, Unicode and alike in their sampled bytes, against a
+comparator sort), 5816 (split counts, one-byte replace against join of split, case of owned
+temporaries against borrowed strings, on ASCII and Unicode text): all matched and ran clean under
+ASan/UBSan/LSan. Found nothing (the first 5814 passed `truncate` a variable, so it never reached the
+heap: the test's mistake, fixed). `lower()` has no final-sigma rule (`"ABΣ".lower()` is `abσ`, where
+Python gives `abς`): unchanged by these, as it was before.
+
 ## gcc 13's audit: const before a pointer type, a designated initializer (branch vu-warn)
 
 The Linux gate (#77) audits the generated C with gcc 13 and `-Wall -Wextra`, and found three kinds of
