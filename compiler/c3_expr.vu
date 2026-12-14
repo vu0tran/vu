@@ -511,7 +511,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
   if iface_inline(g, i):
-    return "({{ " + mg(g, i) + " _vd = {{&" + vt_name(g, i, t) + "}}; *(" + c + " *)(void *)&_vd.u = " + code + "; _vd; }})"
+    # (.vt designated: gcc 13 reported the union left out of a positional {{&vt}} as a missing initializer, 1709)
+    return "({{ " + mg(g, i) + " _vd = {{.vt = &" + vt_name(g, i, t) + "}}; *(" + c + " *)(void *)&_vd.u = " + code + "; _vd; }})"
   # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
   return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
@@ -3248,6 +3249,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     if ret != "~void": err(g, e.line, what + " must end with a return (it returns " + tn(ret) + ")")
     emit_drops_from(&g, 0)
     if lfails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
+  elif ret != "~void" or lfails: emit(&g, "__builtin_unreachable();")   # (as in gen_fn: every path returned)
   let rett = g.rett + ""
   var lines: [Str] = []
   swap(&lines, &g.lines)

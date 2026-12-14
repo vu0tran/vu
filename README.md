@@ -670,6 +670,7 @@ attacks until a whole round found nothing; CHANGELOG.md lists what each round fo
 | `bench/` | benchmark programs in C, C++, Rust and Go, and the scripts that time them |
 | `ts/` | vtsc, a TypeScript type checker written in Vu (3.3x faster than tsc 7 on date-fns, all of it checked; see `ts/README.md`) |
 | `golint/` | vgolint, a drop-in replacement for golangci-lint (see `golint/README.md`) |
+| `grep/` | vugrep, a ripgrep-style recursive search (respects .gitignore, rg's options and output; see CHANGELOG) |
 | `packaging/` | release scripts: Vu's archives, Homebrew, and the drop-in tools' builds and npm packages (`RELEASING.md`) |
 | `SPEC.md` | the language |
 | `CHANGELOG.md` | how it was built, round by round, with measurements |

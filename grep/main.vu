@@ -1,0 +1,1124 @@
+# vugrep: a ripgrep-style recursive search.
+#
+#   vugrep [OPTIONS] PATTERN [PATH...]
+#
+# Walks the paths (default: the current folder) on one task, respecting .gitignore (in a git
+# repository, nested ones too), .ignore and hidden files, and hands the files to one search task per
+# core. Each file is read whole and searched whole (search.vu); its output is written in one piece.
+# Exit status: 0 if a line matched, 1 if none did, 2 on an error.
+
+import re
+import search
+import ignore
+from search import Cfg, LIT, BUF, LINES, LITI
+from ignore import IgnoreFile, Rule
+
+const HELP = r"""
+  usage: vugrep [OPTIONS] PATTERN [PATH...]
+
+    -i, --ignore-case      case-insensitive (ASCII letters)
+    -s, --case-sensitive   case-sensitive (the default)
+    -S, --smart-case       case-insensitive unless the pattern has an upper-case letter
+    -w, --word-regexp      only matches surrounded by word boundaries
+    -F, --fixed-strings    the pattern is a literal
+    -e PATTERN             the pattern (one that starts with -)
+    -v, --invert-match     select the lines that don't match
+  -o, --only-matching    print each match alone (with -n, its line's number)
+  -q, --quiet            print nothing; exit 0 at the first match
+  -m, --max-count NUM    at most NUM matching lines a file
+  -a, --text             search binary files as text
+  -l, --files-with-matches   only the names of files with a match
+    -c, --count            the number of matching lines per file
+    -n, --line-number      show line numbers (the default on a terminal); -N: don't
+    -H, --with-filename    show file names (the default for more than one file); --no-filename: don't
+    --heading / --no-heading   file names above their matches (the default on a terminal), or on each line
+    -g, --glob GLOB        include (or with !, exclude) files and folders matching GLOB
+    -t, --type TYPE        only files of TYPE (--type-list lists them)
+    -A/-B/-C NUM           lines of context after, before, or both
+    --color WHEN           never, always or auto
+    --files                list the files that would be searched
+  --json                 JSON lines, as rg --json (begin, match, context, end)
+    --hidden               search hidden files and folders
+    --no-ignore            don't read .gitignore or .ignore files
+    -j, --threads NUM      search tasks (default: one per core)
+  """
+
+# the file types (rg 14.1.1's, from its --type-list), plus vu
+const TYPES = r"""
+  ada: *.adb, *.ads
+  agda: *.agda, *.lagda
+  aidl: *.aidl
+  alire: alire.toml
+  amake: *.bp, *.mk
+  asciidoc: *.adoc, *.asc, *.asciidoc
+  asm: *.S, *.asm, *.s
+  asp: *.ascx, *.ascx.cs, *.ascx.vb, *.asp, *.aspx, *.aspx.cs, *.aspx.vb
+  ats: *.ats, *.dats, *.hats, *.sats
+  avro: *.avdl, *.avpr, *.avsc
+  awk: *.awk
+  bat: *.bat
+  batch: *.bat
+  bazel: *.BUILD, *.bazel, *.bazelrc, *.bzl, BUILD, MODULE.bazel, WORKSPACE, WORKSPACE.bazel
+  bitbake: *.bb, *.bbappend, *.bbclass, *.conf, *.inc
+  brotli: *.br
+  buildstream: *.bst
+  bzip2: *.bz2, *.tbz2
+  c: *.[chH], *.[chH].in, *.cats
+  cabal: *.cabal
+  candid: *.did
+  carp: *.carp
+  cbor: *.cbor
+  ceylon: *.ceylon
+  clojure: *.clj, *.cljc, *.cljs, *.cljx
+  cmake: *.cmake, CMakeLists.txt
+  cmd: *.bat, *.cmd
+  cml: *.cml
+  coffeescript: *.coffee
+  config: *.cfg, *.conf, *.config, *.ini
+  coq: *.v
+  cpp: *.[ChH], *.[ChH].in, *.[ch]pp, *.[ch]pp.in, *.[ch]xx, *.[ch]xx.in, *.cc, *.cc.in, *.hh, *.hh.in, *.inl
+  creole: *.creole
+  crystal: *.cr, *.ecr, Projectfile, shard.yml
+  cs: *.cs
+  csharp: *.cs
+  cshtml: *.cshtml
+  csproj: *.csproj
+  css: *.css, *.scss
+  csv: *.csv
+  cuda: *.cu, *.cuh
+  cython: *.pxd, *.pxi, *.pyx
+  d: *.d
+  dart: *.dart
+  devicetree: *.dts, *.dtsi
+  dhall: *.dhall
+  diff: *.diff, *.patch
+  dita: *.dita, *.ditamap, *.ditaval
+  docker: *Dockerfile*
+  dockercompose: docker-compose.*.yml, docker-compose.yml
+  dts: *.dts, *.dtsi
+  dvc: *.dvc, Dvcfile
+  ebuild: *.ebuild, *.eclass
+  edn: *.edn
+  elisp: *.el
+  elixir: *.eex, *.ex, *.exs, *.heex, *.leex, *.livemd
+  elm: *.elm
+  erb: *.erb
+  erlang: *.erl, *.hrl
+  fennel: *.fnl
+  fidl: *.fidl
+  fish: *.fish
+  flatbuffers: *.fbs
+  fortran: *.F, *.F77, *.F90, *.F95, *.f, *.f77, *.f90, *.f95, *.pfo
+  fsharp: *.fs, *.fsi, *.fsx
+  fut: *.fut
+  gap: *.g, *.gap, *.gd, *.gi, *.tst
+  gn: *.gn, *.gni
+  go: *.go
+  gprbuild: *.gpr
+  gradle: *.gradle, *.gradle.kts, gradle-wrapper.*, gradle.properties, gradlew, gradlew.bat
+  graphql: *.graphql, *.graphqls
+  groovy: *.gradle, *.groovy
+  gzip: *.gz, *.tgz
+  h: *.h, *.hh, *.hpp
+  haml: *.haml
+  hare: *.ha
+  haskell: *.c2hs, *.cpphs, *.hs, *.hsc, *.lhs
+  hbs: *.hbs
+  hs: *.hs, *.lhs
+  html: *.ejs, *.htm, *.html
+  hy: *.hy
+  idris: *.idr, *.lidr
+  janet: *.janet
+  java: *.java, *.jsp, *.jspx, *.properties
+  jinja: *.j2, *.jinja, *.jinja2
+  jl: *.jl
+  js: *.cjs, *.js, *.jsx, *.mjs, *.vue
+  json: *.json, *.sarif, composer.lock
+  jsonl: *.jsonl
+  julia: *.jl
+  jupyter: *.ipynb, *.jpynb
+  k: *.k
+  kotlin: *.kt, *.kts
+  lean: *.lean
+  less: *.less
+  license: *[.-]LICEN[CS]E*, AGPL-*[0-9]*, APACHE-*[0-9]*, BSD-*[0-9]*, CC-BY-*, COPYING, COPYING[.-]*, COPYRIGHT, COPYRIGHT[.-]*, EULA, EULA[.-]*, GFDL-*[0-9]*, GNU-*[0-9]*, GPL-*[0-9]*, LGPL-*[0-9]*, LICEN[CS]E, LICEN[CS]E[.-]*, MIT-*[0-9]*, MPL-*[0-9]*, NOTICE, NOTICE[.-]*, OFL-*[0-9]*, PATENTS, PATENTS[.-]*, UNLICEN[CS]E, UNLICEN[CS]E[.-]*, agpl[.-]*, gpl[.-]*, lgpl[.-]*, licen[cs]e, licen[cs]e.*
+  lilypond: *.ily, *.ly
+  lisp: *.el, *.jl, *.lisp, *.lsp, *.sc, *.scm
+  lock: *.lock, package-lock.json
+  log: *.log
+  lua: *.lua
+  lz4: *.lz4
+  lzma: *.lzma
+  m4: *.ac, *.m4
+  make: *.mak, *.mk, [Gg][Nn][Uu]makefile, [Gg][Nn][Uu]makefile.am, [Gg][Nn][Uu]makefile.in, [Mm]akefile, [Mm]akefile.am, [Mm]akefile.in
+  mako: *.mako, *.mao
+  man: *.[0-9][cEFMmpSx], *.[0-9lnpx]
+  markdown: *.markdown, *.md, *.mdown, *.mdwn, *.mdx, *.mkd, *.mkdn
+  matlab: *.m
+  md: *.markdown, *.md, *.mdown, *.mdwn, *.mdx, *.mkd, *.mkdn
+  meson: meson.build, meson.options, meson_options.txt
+  minified: *.min.css, *.min.html, *.min.js
+  mint: *.mint
+  mk: mkfile
+  ml: *.ml
+  motoko: *.mo
+  msbuild: *.csproj, *.fsproj, *.proj, *.props, *.sln, *.targets, *.vcxproj
+  nim: *.nim, *.nimble, *.nimf, *.nims
+  nix: *.nix
+  objc: *.h, *.m
+  objcpp: *.h, *.mm
+  ocaml: *.ml, *.mli, *.mll, *.mly
+  org: *.org, *.org_archive
+  pants: BUILD
+  pascal: *.dpr, *.inc, *.lpr, *.pas, *.pp
+  pdf: *.pdf
+  perl: *.PL, *.perl, *.pl, *.plh, *.plx, *.pm, *.t
+  php: *.php, *.php3, *.php4, *.php5, *.php7, *.php8, *.pht, *.phtml
+  po: *.po
+  pod: *.pod
+  postscript: *.eps, *.ps
+  prolog: *.P, *.pl, *.pro, *.prolog
+  protobuf: *.proto
+  ps: *.cdxml, *.ps1, *.ps1xml, *.psd1, *.psm1
+  puppet: *.epp, *.erb, *.pp, *.rb
+  purs: *.purs
+  py: *.py, *.pyi
+  python: *.py, *.pyi
+  qmake: *.prf, *.pri, *.pro
+  qml: *.qml
+  r: *.R, *.Rmd, *.Rnw, *.r
+  racket: *.rkt
+  raku: *.p6, *.pl6, *.pm6, *.raku, *.rakudoc, *.rakumod, *.rakutest
+  rdoc: *.rdoc
+  readme: *README, README*
+  reasonml: *.re, *.rei
+  red: *.r, *.red, *.reds
+  rescript: *.res, *.resi
+  robot: *.robot
+  rst: *.rst
+  ruby: *.gemspec, *.rb, *.rbw, .irbrc, Gemfile, Rakefile, config.ru
+  rust: *.rs
+  sass: *.sass, *.scss
+  scala: *.sbt, *.scala
+  sh: *.bash, *.bashrc, *.csh, *.cshrc, *.ksh, *.kshrc, *.sh, *.tcsh, *.zsh, .bash_login, .bash_logout, .bash_profile, .bashrc, .cshrc, .kshrc, .login, .logout, .profile, .tcshrc, .zlogin, .zlogout, .zprofile, .zshenv, .zshrc, bash_login, bash_logout, bash_profile, bashrc, profile, zlogin, zlogout, zprofile, zshenv, zshrc
+  slim: *.skim, *.slim, *.slime
+  smarty: *.tpl
+  sml: *.sig, *.sml
+  solidity: *.sol
+  soy: *.soy
+  spark: *.spark
+  spec: *.spec
+  sql: *.psql, *.sql
+  stylus: *.styl
+  sv: *.h, *.sv, *.svh, *.v, *.vg
+  svelte: *.svelte
+  svg: *.svg
+  swift: *.swift
+  swig: *.def, *.i
+  systemd: *.automount, *.conf, *.device, *.link, *.mount, *.path, *.scope, *.service, *.slice, *.socket, *.swap, *.target, *.timer
+  taskpaper: *.taskpaper
+  tcl: *.tcl
+  tex: *.bib, *.cls, *.dtx, *.ins, *.ltx, *.sty, *.tex
+  texinfo: *.texi
+  textile: *.textile
+  tf: *.auto.tfvars, *.auto.tfvars.json, *.terraform.lock.hcl, *.terraformrc, *.tf, *.tf.json, *.tfrc, terraform.rc, terraform.tfvars, terraform.tfvars.json
+  thrift: *.thrift
+  toml: *.toml, Cargo.lock
+  ts: *.cts, *.mts, *.ts, *.tsx
+  twig: *.twig
+  txt: *.txt
+  typescript: *.cts, *.mts, *.ts, *.tsx
+  typoscript: *.ts, *.typoscript
+  usd: *.usd, *.usda, *.usdc
+  v: *.v, *.vsh
+  vala: *.vala
+  vb: *.vb
+  vcl: *.vcl
+  verilog: *.sv, *.svh, *.v, *.vh
+  vhdl: *.vhd, *.vhdl
+  vim: *.vim, .gvimrc, .vimrc, _gvimrc, _vimrc, gvimrc, vimrc
+  vimscript: *.vim, .gvimrc, .vimrc, _gvimrc, _vimrc, gvimrc, vimrc
+  vue: *.vue
+  webidl: *.idl, *.webidl, *.widl
+  wgsl: *.wgsl
+  wiki: *.mediawiki, *.wiki
+  xml: *.dtd, *.rng, *.sch, *.xhtml, *.xjb, *.xml, *.xml.dist, *.xsd, *.xsl, *.xslt
+  xz: *.txz, *.xz
+  yacc: *.y
+  yaml: *.yaml, *.yml
+  yang: *.yang
+  z: *.Z
+  zig: *.zig
+  zsh: *.zsh, .zlogin, .zlogout, .zprofile, .zshenv, .zshrc, zlogin, zlogout, zprofile, zshenv, zshrc
+  zstd: *.zst, *.zstd
+  vu: *.vu
+  """
+
+fn type_globs(t: Str) -> [Str]:
+  for line in TYPES.split("\n"):
+    let colon = line.find(": ")
+    if colon > 0 and line[0..colon] == t:
+      var out: [Str] = []
+      for g in line[colon + 2..line.len].split(", "): out.push(g + "")
+      return out
+  return []
+
+fn is_meta(b: Byte) -> Bool:
+  return "\\.+*?()|[]{{}}^$".find(str([b])) >= 0
+
+fn escape_lit(s: Str) -> Str:
+  var out = ""
+  for i in 0..s.len:
+    let b = s[i]
+    if is_meta(b) or b == '-' or b == '#' or b == ' ' or b == '&' or b == '~':
+      out += "\\"
+    out += str([b])
+  return out
+
+fn is_letter(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+
+fn swap_case(b: Byte) -> Str:
+  if b >= 'a' and b <= 'z': return str([byte(int(b) - 32)])
+  if b >= 'A' and b <= 'Z': return str([byte(int(b) + 32)])
+  return str([b])
+
+# the pattern made case-insensitive for ASCII letters: x -> [xX], and inside a class, both cases
+fn fold_case(p: Str) -> Str:
+  var out = ""
+  var i = 0
+  var in_cls = false
+  while i < p.len:
+    let b = p[i]
+    if b == '\\' and i + 1 < p.len:
+      out += p[i..i + 2]
+      if p[i + 1] == 'x' and i + 3 < p.len:
+        out += p[i + 2..i + 4]
+        i += 2
+      i += 2
+      continue
+    if in_cls:
+      if b == ']':
+        in_cls = false
+        out += "]"
+        i += 1
+        continue
+      if is_letter(b) and i + 2 < p.len and p[i + 1] == '-' and is_letter(p[i + 2]):
+        out += p[i..i + 3] + swap_case(b) + "-" + swap_case(p[i + 2])
+        i += 3
+        continue
+      if is_letter(b):
+        out += str([b]) + swap_case(b)
+        i += 1
+        continue
+      if b >= 0xC0:
+        let n = utf8_len(b)
+        let ch = p[i..min(i + n, p.len)]
+        out += ch + other_cases(ch)
+        i += n
+        continue
+      out += str([b])
+      i += 1
+      continue
+    if b == '[':
+      in_cls = true
+      out += "["
+      i += 1
+      if i < p.len and p[i] == '^':
+        out += "^"
+        i += 1
+      if i < p.len and p[i] == ']':
+        out += "]"
+        i += 1
+      continue
+    # a {m,n} repeat: copied as is
+    if b == '{':
+      let close = p.find("}}", i)
+      if close > 0:
+        out += p[i..close + 1]
+        i = close + 1
+        continue
+    if b >= 0xC0:
+      let n = utf8_len(b)
+      let ch = p[i..min(i + n, p.len)]
+      out += "[" + ch + other_cases(ch) + "]" if other_cases(ch) != "" else ch
+      i += n
+      continue
+    if is_letter(b): out += "[" + str([b]) + swap_case(b) + "]"
+    else: out += str([b])
+    i += 1
+  return out
+
+fn utf8_len(b: Byte) -> Int:
+  if b >= 0xF0: return 4
+  if b >= 0xE0: return 3
+  if b >= 0xC0: return 2
+  return 1
+
+# a character's other single-character cases (Unicode), "" if none
+fn other_cases(ch: Str) -> Str:
+  var out = ""
+  let l = ch.lower()
+  let u = ch.upper()
+  if l != ch and l.char_count() == 1: out += l
+  if u != ch and u.char_count() == 1 and u != l: out += u
+  return out
+
+fn has_anchor(p: Str) -> Bool:
+  var i = 0
+  var in_cls = false
+  while i < p.len:
+    let b = p[i]
+    if b == '\\':
+      if i + 1 < p.len and (p[i + 1] == 'A' or p[i + 1] == 'Z'): return true
+      i += 2
+      continue
+    if in_cls:
+      if b == ']': in_cls = false
+    elif b == '[':
+      in_cls = true
+      if i + 1 < p.len and p[i + 1] == '^': i += 1
+      if i + 1 < p.len and p[i + 1] == ']': i += 1
+    elif b == '^' or b == '$': return true
+    i += 1
+  return false
+
+# the literal a pattern stands for, or nil when it has any regex syntax
+fn plain_literal(p: Str) -> Str?:
+  for i in 0..p.len:
+    if is_meta(p[i]): return nil
+  return p
+
+fn compile_or_exit(src: Str) -> re.Regex:
+  match re.compile(src):
+    ok(r): return r
+    err(e):
+      eprint("vugrep: regex parse error: {e}")
+      exit(2)
+
+# The branches of a top-level alternation when each is a plain literal (or one wrapped in (?:...),
+# as several -e patterns are joined); [] otherwise.
+fn alt_literals(p: Str) -> [Str]:
+  var out: [Str] = []
+  var depth = 0
+  var a = 0
+  var i = 0
+  var in_cls = false
+  while i <= p.len:
+    if i == p.len or (p[i] == '|' and depth == 0 and not in_cls):
+      var br = p[a..i]
+      if br.startswith("(?:") and br.endswith(")"): br = br[3..br.len - 1]
+      if b = plain_literal(br): out.push(b + "")
+      else: return []
+      a = i + 1
+      i += 1
+      continue
+    let c = p[i]
+    if c == '\\':
+      i += 2
+      continue
+    if in_cls:
+      if c == ']': in_cls = false
+    elif c == '[': in_cls = true
+    elif c == '(': depth += 1
+    elif c == ')': depth -= 1
+    i += 1
+  return out
+
+fn is_ascii(s: Str) -> Bool:
+  for i in 0..s.len:
+    if s[i] >= 0x80: return false
+  return true
+
+# The longest run of plain characters that every match of the pattern holds, "" if none: read at the
+# top level only (not inside groups or classes), and given up on at a | there.
+fn required_literal(p: Str) -> Str:
+  var best = ""
+  var run = ""
+  var i = 0
+  var depth = 0
+  while i < p.len:
+    let b = p[i]
+    var piece = ""        # a literal character, when this item is one
+    var next = i + 1
+    if b == '\\':
+      if i + 1 >= p.len: return ""
+      let e = p[i + 1]
+      next = i + 2
+      if not ((e >= 'a' and e <= 'z') or (e >= 'A' and e <= 'Z') or (e >= '0' and e <= '9')): piece = str([e])
+    elif b == '[':
+      var j = i + 1
+      if j < p.len and p[j] == '^': j += 1
+      if j < p.len and p[j] == ']': j += 1
+      while j < p.len and p[j] != ']':
+        j += 1 if p[j] != '\\' else 2
+      next = j + 1
+    elif b == '(':
+      depth += 1
+    elif b == ')':
+      depth -= 1
+    elif b == '|':
+      if depth == 0: return ""
+    elif b == '{':
+      let close = p.find("}}", i)
+      next = close + 1 if close > 0 else p.len
+    elif b == '.' or b == '^' or b == '$' or b == '*' or b == '+' or b == '?':
+      piece = ""
+    elif depth == 0 and b < 0x80: piece = str([b])
+    # what follows: a quantifier that allows zero drops this piece; + keeps one copy and ends the run
+    let q = p[next] if next < p.len else byte(0)
+    let opt = q == '?' or q == '*' or (q == '{' and next + 1 < p.len and p[next + 1] == '0')
+    if piece != "" and depth == 0 and not opt:
+      run += piece
+      if q == '+' or q == '{':
+        if run.len > best.len: best = run + ""
+        run = ""
+    else:
+      if run.len > best.len: best = run + ""
+      run = ""
+    i = next
+  if run.len > best.len: best = run + ""
+  return best
+
+# whether a regex has \n (a newline: lines never hold one)
+fn escapes_newline(p: Str) -> Bool:
+  var i = 0
+  while i + 1 < p.len:
+    if p[i] == '\\':
+      if p[i + 1] == 'n': return true
+      i += 2
+      continue
+    i += 1
+  return false
+
+fn has_upper(p: Str) -> Bool:
+  var i = 0
+  while i < p.len:
+    if p[i] == '\\':
+      i += 2
+      continue
+    if p[i] >= 'A' and p[i] <= 'Z': return true
+    i += 1
+  return false
+
+type Opts:
+  pattern: Str
+  have_pattern: Bool
+  paths: [Str]
+  ignore_case, smart_case, word, fixed: Bool
+  files, count, json, hidden, no_ignore: Bool
+  numbers: Int        # -1: default
+  with_name: Int      # -1: default
+  heading: Int        # -1: default
+  color: Str
+  before, after: Int
+  globs: [Str]
+  types: [Str]
+  threads: Int
+  list_files: Bool
+  extra: [Str]        # patterns from -e after the first (any of them matches)
+  invert, only, quiet: Bool
+  max_count: Int
+  text: Bool
+  e_count: Int
+
+fn usage_error(msg: Str):
+  eprint("vugrep: " + msg)
+  eprint("Run vugrep --help for usage.")
+  exit(2)
+
+fn num_arg(a: [Str], i: Int, name: Str) -> Int:
+  if i >= a.len: usage_error("{name} needs a value")
+  return int(a[i]) else -1
+
+# -e: the first pattern, or one more (a pattern given before any -e is a path then, as in rg)
+fn add_pattern(var o: Opts, p: Str):
+  if o.e_count == 0:
+    if o.have_pattern:
+      var ps = [o.pattern + ""]
+      for x in o.paths: ps.push(x + "")
+      o.paths = ps
+    o.pattern = p + ""
+    o.have_pattern = true
+  else: o.extra.push(p + "")
+  o.e_count += 1
+
+fn parse_args(a: [Str]) -> Opts:
+  var o = Opts("", false, [], false, false, false, false, false, false, false, false, false, -1, -1, -1, "auto", 0, 0, [], [], 0, false, [], false, false, false, 0, false, 0)
+  var i = 1
+  var rest_only = false
+  while i < a.len:
+    let x = a[i]
+    if rest_only or x.len < 2 or x[0] != '-':
+      if not o.have_pattern and not o.list_files:
+        o.pattern = x + ""
+        o.have_pattern = true
+      else: o.paths.push(x + "")
+      i += 1
+      continue
+    if x == "--":
+      rest_only = true
+      i += 1
+      continue
+    if x.startswith("--"):
+      var name = x + ""
+      var val = ""
+      var has_val = false
+      let eq = x.find("=")
+      if eq > 0:
+        name = x[0..eq]
+        val = x[eq + 1..x.len]
+        has_val = true
+      # options that take a value
+      let takes = name == "--glob" or name == "--type" or name == "--after-context" or name == "--before-context" or name == "--context" or name == "--color" or name == "--colour" or name == "--threads" or name == "--regexp" or name == "--max-count"
+      if takes and not has_val:
+        if i + 1 >= a.len: usage_error("{name} needs a value")
+        val = a[i + 1] + ""
+        i += 1
+      match name:
+        "--help":
+          print(HELP)
+          exit(0)
+        "--version":
+          print("vugrep 0.1")
+          exit(0)
+        "--ignore-case": o.ignore_case = true
+        "--case-sensitive":
+          o.ignore_case = false
+          o.smart_case = false
+        "--smart-case": o.smart_case = true
+        "--word-regexp": o.word = true
+        "--fixed-strings": o.fixed = true
+        "--invert-match": o.invert = true
+        "--only-matching": o.only = true
+        "--quiet": o.quiet = true
+        "--text": o.text = true
+        "--max-count": o.max_count = int(val) else -1
+        "--files-with-matches": o.files = true
+        "--count": o.count = true
+        "--line-number": o.numbers = 1
+        "--no-line-number": o.numbers = 0
+        "--with-filename": o.with_name = 1
+        "--no-filename": o.with_name = 0
+        "--heading": o.heading = 1
+        "--no-heading": o.heading = 0
+        "--json": o.json = true
+        "--files":
+          o.list_files = true
+          if o.have_pattern:
+            o.paths.push(o.pattern + "")
+          o.have_pattern = true
+        "--hidden": o.hidden = true
+        "--no-ignore": o.no_ignore = true
+        "--glob": o.globs.push(val)
+        "--type":
+          if type_globs(val).len == 0: usage_error("unrecognized file type: {val}")
+          o.types.push(val)
+        "--type-list":
+          for line in TYPES.split("\n"): print(line)
+          exit(0)
+        "--after-context": o.after = int(val) else -1
+        "--before-context": o.before = int(val) else -1
+        "--context":
+          o.after = int(val) else -1
+          o.before = o.after
+        "--color": o.color = val
+        "--colour": o.color = val
+        "--threads": o.threads = int(val) else -1
+        "--regexp": add_pattern(&o, val)
+        _: usage_error("unknown option {name}")
+      if o.after < 0 or o.before < 0 or o.threads < 0 or o.max_count < 0: usage_error("{name}: not a number")
+      i += 1
+      continue
+    # short options, possibly clustered (-in); a value-taking one ends the cluster
+    var k = 1
+    var used_next = false
+    while k < x.len:
+      let c = x[k]
+      let value_opt = c == 'A' or c == 'B' or c == 'C' or c == 'g' or c == 't' or c == 'e' or c == 'j' or c == 'm'
+      if value_opt:
+        var val = x[k + 1..x.len]
+        if val.len == 0:
+          if i + 1 >= a.len: usage_error("-{str([c])} needs a value")
+          val = a[i + 1] + ""
+          used_next = true
+        if c == 'g': o.globs.push(val)
+        elif c == 't':
+          if type_globs(val).len == 0: usage_error("unrecognized file type: {val}")
+          o.types.push(val)
+        elif c == 'e': add_pattern(&o, val)
+        else:
+          let n = int(val) else -1
+          if n < 0: usage_error("-{str([c])}: not a number: {val}")
+          if c == 'A': o.after = n
+          elif c == 'B': o.before = n
+          elif c == 'C':
+            o.after = n
+            o.before = n
+          elif c == 'm': o.max_count = n
+          else: o.threads = n
+        break
+      if c == 'i': o.ignore_case = true
+      elif c == 's':
+        o.ignore_case = false
+        o.smart_case = false
+      elif c == 'S': o.smart_case = true
+      elif c == 'w': o.word = true
+      elif c == 'F': o.fixed = true
+      elif c == 'v': o.invert = true
+      elif c == 'o': o.only = true
+      elif c == 'q': o.quiet = true
+      elif c == 'a': o.text = true
+      elif c == 'l': o.files = true
+      elif c == 'c': o.count = true
+      elif c == 'n': o.numbers = 1
+      elif c == 'N': o.numbers = 0
+      elif c == 'H': o.with_name = 1
+      elif c == 'h':
+        print(HELP)
+        exit(0)
+      elif c == '.': o.hidden = true
+      elif c == 'u': o.no_ignore = true
+      else: usage_error("unknown option -{str([c])}")
+      k += 1
+    i += 2 if used_next else 1
+  if not o.have_pattern: usage_error("no pattern given")
+  return o
+
+# ---- the walk
+
+type Walk:
+  hidden: Bool
+  no_ignore: Bool
+  git: Bool                # the start is inside a git repository: .gitignore files count
+  globs: [Rule]            # -g, as rules (last match wins: neg excludes)
+  any_positive: Bool       # some -g includes: a file matching none is left out
+  types: [Rule]
+
+# a glob's {a,b} alternatives, each as a glob of its own (nested ones too)
+fn expand_braces(g: Str) -> [Str]:
+  var open = -1
+  var i = 0
+  while i < g.len:
+    if g[i] == '\\':
+      i += 2
+      continue
+    if g[i] == '{':
+      open = i
+      break
+    i += 1
+  if open < 0: return [g + ""]
+  # the matching }, and the commas at this level
+  var depth = 0
+  var cuts = [open]
+  var close = -1
+  var j = open + 1
+  while j < g.len:
+    let b = g[j]
+    if b == '\\': j += 1
+    elif b == '{': depth += 1
+    elif b == '}':
+      if depth == 0:
+        close = j
+        break
+      depth -= 1
+    elif b == ',' and depth == 0: cuts.push(j)
+    j += 1
+  if close < 0: return [g + ""]
+  cuts.push(close)
+  var out: [Str] = []
+  for k in 0..cuts.len - 1:
+    let alt = g[0..open] + g[cuts[k] + 1..cuts[k + 1]] + g[close + 1..g.len]
+    for x in expand_braces(alt): out.push(x)
+  return out
+
+fn glob_rule(g: Str) -> Rule:
+  var rules = ignore.parse_rules(g)
+  if rules.len == 0: return Rule("", false, false, false)
+  let r = rules[0]
+  # (neg: a -g glob's ! excludes)
+  return Rule(r.glob + "", r.neg, r.dir_only, r.anchored)
+
+# 1: include, -1: exclude, 0: no override
+fn override(w: Walk, rel: Str, name: Str, is_dir: Bool) -> Int:
+  var i = w.globs.len - 1
+  while i >= 0:
+    let r = w.globs[i]
+    if not (r.dir_only and not is_dir):
+      let hit = ignore.glob_match(r.glob, rel, 0, 0) if r.anchored else ignore.glob_match(r.glob, name, 0, 0)
+      if hit: return -1 if r.neg else 1
+    i -= 1
+  if w.any_positive and not is_dir: return -1
+  return 0
+
+fn type_ok(w: Walk, name: Str) -> Bool:
+  if w.types.len == 0: return true
+  for r in w.types:
+    if ignore.glob_match(r.glob, name, 0, 0): return true
+  return false
+
+fn read_rules(fs: Fs, path: Str) -> [Rule]:
+  let t = fs.read(path) else ""
+  if t == "": return []
+  return ignore.parse_rules(t)
+
+# a folder's ignore files, pushed onto the stack; how many
+fn push_ignores(fs: Fs, w: Walk, dir: Str, base: Str, has_git: Bool, has_ign: Bool, var stack: [IgnoreFile]) -> Int:
+  var n = 0
+  if w.no_ignore: return 0
+  if has_git and w.git:
+    let rules = read_rules(fs, dir + "/.gitignore")
+    if rules.len > 0:
+      stack.push(IgnoreFile(base + "", "", rules))
+      n += 1
+  if has_ign:
+    let rules = read_rules(fs, dir + "/.ignore")
+    if rules.len > 0:
+      stack.push(IgnoreFile(base + "", "", rules))
+      n += 1
+  return n
+
+# A folder to list: its path, the walk's name for it (ending in "/"), and the ignore files that apply
+# to it (its own are added when it's listed).
+type DirJob:
+  dir: Str
+  base: Str
+  root_len: Int     # 2 when base starts with ./, which -g globs don't see
+  stack: [IgnoreFile]
+
+type DirDone:
+  subs: [DirJob]
+
+fn has_entry(listing: Str, ent: Str) -> Bool:
+  return listing.startswith(ent + "\n") or listing.find("\n" + ent + "\n") >= 0
+
+# Lists one folder: its files go to the search tasks, its folders come back as new jobs.
+fn list_dir(fs: Fs, ffi: Ffi, w: Walk, own job: DirJob, jobs: Chan[Str]) -> DirDone:
+  var done = DirDone([])
+  let listing = search.vg_list(ffi, job.dir)
+  if listing.len > 0 and listing[0] == '!':
+    jobs.send(chr(1) + "?" + job.dir + ": " + listing[1..listing.len])
+    return done
+  var stack: [IgnoreFile] = []
+  swap(&stack, &job.stack)
+  let pushed = push_ignores(fs, w, job.dir, job.base, has_entry(listing, "f.gitignore"), has_entry(listing, "f.ignore"), &stack)
+  var subdirs: [Str] = []
+  for ent in listing.split("\n"):
+    if ent.len < 2: continue
+    let kind = ent[0]
+    let name = ent[1..ent.len]
+    if kind != 'f' and kind != 'd': continue
+    let is_dir = kind == 'd'
+    let path = job.base + name
+    let ov = override(w, path[job.root_len..path.len], name, is_dir)
+    if ov < 0: continue
+    if ov == 0:
+      # as rg's: an ignore rule's ! or a -t type re-includes a hidden file
+      let v = ignore.verdict(stack, path, name, is_dir)
+      if v > 0: continue
+      var white = v < 0
+      if not is_dir and w.types.len > 0:
+        if not type_ok(w, name): continue
+        white = true
+      if not white and not w.hidden and name[0] == '.': continue
+    if is_dir: subdirs.push(path)
+    else: jobs.send(path)
+  for d in subdirs: done.subs.push(DirJob(d + "", d + "/", job.root_len, copy(stack)))
+  return done
+
+fn lister(fs: Fs, ffi: Ffi, own w: Shared[Walk], own dirs: Chan[DirJob], own back: Chan[DirDone], own jobs: Chan[Str]):
+  while true:
+    let job = dirs.recv() else break
+    back.send(list_dir(fs, ffi, w.value, job, jobs))
+
+# whether a folder is inside a git repository (looked for up to 40 levels above it)
+fn in_git(fs: Fs, dir: Str) -> Bool:
+  var p = dir + ""
+  for k in 0..40:
+    if fs.exists(p + "/.git"): return true
+    p = p + "/.."
+  return false
+
+# The ignore files that apply from above the start: the global gitignore, the repository's
+# info/exclude, and the .gitignore and .ignore files of the folders from the repository's root down
+# to the start's parent (their rules see the start's path from their folder).
+fn parent_ignores(fs: Fs, ffi: Ffi, w: Walk, root: Str, var stack: [IgnoreFile]):
+  let real = search.vg_realpath(ffi, "." if root == "" else root)
+  if real == "": return
+  let base = "" if root == "" else (root if root.endswith("/") else root + "/")
+  # the folders above, nearest first, up to the one holding .git
+  var ups: [Str] = []
+  var git_root = real + "" if fs.exists(real + "/.git") else ""
+  var p = real + ""
+  while git_root == "" and p != "/":
+    let slash = p.rfind("/")
+    if slash < 0: break
+    let parent = "/" if slash == 0 else p[0..slash]
+    ups.push(parent + "")
+    if fs.exists(parent + "/.git"): git_root = parent + ""
+    p = parent + ""
+  if w.git:
+    let home = search.vg_env(ffi, "HOME")
+    let xdg = search.vg_env(ffi, "XDG_CONFIG_HOME")
+    let gpath = (xdg + "/git/ignore") if xdg != "" else (home + "/.config/git/ignore")
+    if home != "" or xdg != "":
+      let rules = read_rules(fs, gpath)
+      if rules.len > 0: stack.push(IgnoreFile(base + "", rel_from("", real), rules))
+    if git_root != "":
+      let rules = read_rules(fs, git_root + "/.git/info/exclude")
+      if rules.len > 0: stack.push(IgnoreFile(base + "", rel_from(git_root, real), rules))
+  var k = ups.len - 1
+  while k >= 0:
+    let d = ups[k]
+    let pre = rel_from(d, real)
+    if w.git:
+      let rules = read_rules(fs, d + "/.gitignore")
+      if rules.len > 0: stack.push(IgnoreFile(base + "", pre + "", rules))
+    let rules2 = read_rules(fs, d + "/.ignore")
+    if rules2.len > 0: stack.push(IgnoreFile(base + "", pre + "", rules2))
+    k -= 1
+
+# real's path from the folder d (both absolute), ending in "/"; "" when d is "" (any depth only)
+fn rel_from(d: Str, real: Str) -> Str:
+  if d == "": return ""
+  if d == "/": return real[1..real.len] + "/"
+  return real[d.len + 1..real.len] + "/"
+
+# The walk: a coordinator handing folders to `nl` listing tasks, so folders are listed in parallel.
+# It keeps every job it can't hand out yet; a listing task never waits on it (the channels have room
+# for every job out), so the walk can't deadlock. When no job is out and none is left, every file has
+# been sent: the search tasks' channel is closed.
+fn walker(fs: Fs, ffi: Ffi, own w: Shared[Walk], own roots: [Str], own jobs: Chan[Str], nl: Int):
+  let cap = 256
+  let dirs: Chan[DirJob] = chan(cap)
+  let back: Chan[DirDone] = chan(cap)
+  for k in 0..nl: spawn lister(fs, ffi, w, dirs, back, jobs)
+  var queue: [DirJob] = []
+  for r in roots:
+    let kind = 2 if r == "" else search.vg_kind(ffi, r)
+    if kind == 2 or (kind == 3 and fs.exists(r + "/.")):
+      var stack: [IgnoreFile] = []
+      if not w.value.no_ignore: parent_ignores(fs, ffi, w.value, r, &stack)
+      let base = "" if r == "" else (r if r.endswith("/") else r + "/")
+      let start = r if r != "" else "."
+      # (rg matches -g globs against the path as shown, less a leading ./)
+      queue.push(DirJob(start, base, 2 if base.startswith("./") else 0, stack))
+    elif kind == -1: jobs.send(chr(1) + "!" + r)
+    else: jobs.send(chr(2) + r)
+  var out = 0
+  while true:
+    while queue.len > 0 and out < cap:
+      dirs.send(queue.pop())
+      out += 1
+    if out == 0: break
+    var d = back.recv() else break
+    out -= 1
+    while d.subs.len > 0: queue.push(d.subs.pop())
+  dirs.close()
+  jobs.close()
+
+# ---- the search tasks
+
+# A file's output: UTF-16 (with a byte-order mark) is searched as UTF-8 and a UTF-8 mark is
+# dropped, as rg does. A file with a zero byte is binary: one found by the walk is skipped; one named
+# on the command line is searched up to the line with the zero, and a match after it is reported as
+# rg reports it.
+fn search_file(ffi: Ffi, c: Cfg, path: Str, text: Str, explicit: Bool, var stats: [Int]) -> Str:
+  let b0 = search.vg_byte(ffi, text, 0)
+  let b1 = search.vg_byte(ffi, text, 1)
+  if (b0 == 0xFF and b1 == 0xFE) or (b0 == 0xFE and b1 == 0xFF):
+    let t8 = search.vg_utf16(ffi, text)
+    return search_file(ffi, c, path, t8, explicit, &stats)
+  if b0 == 0xEF and b1 == 0xBB and search.vg_byte(ffi, text, 2) == 0xBF:
+    return search_file(ffi, c, path, text[3..text.len], explicit, &stats)
+  let k = -1 if c.text else search.vg_find(ffi, text, "\0", 0)
+  if k < 0: return search.search_text(ffi, c, path, text, &stats)
+  if not explicit: return ""
+  # (-c and -l: the whole file, each zero byte a line break)
+  if c.count or c.files: return search.search_text(ffi, c, path, search.vg_nul_to_nl(ffi, text), &stats)
+  let cut = search.vg_lstart(ffi, text, k)
+  var out = search.search_text(ffi, c, path, text[0..cut], &stats)
+  var nx: [Int] = []
+  let (ls, le) = search.next_line(ffi, c, text, cut, &nx)
+  if ls < 0: return out
+  let who = (path + ": ") if c.with_name else ""
+  return out + who + "binary file matches (found \"\\0\" byte around offset {k})\n"
+
+fn worker(fs: Fs, ffi: Ffi, own cfg: Shared[Cfg], own jobs: Chan[Str], own results: Chan[Str]):
+  var stats = [0, 0, 0, 0, 0, 0, 0]
+  while true:
+    let p = jobs.recv() else break
+    if p.startswith(chr(1)):
+      if p[1] == '!': results.send("E" + p[2..p.len] + ": No such file or directory (os error 2)")
+      else: results.send("E" + p[2..p.len])
+      continue
+    if cfg.value.list_files:
+      results.send("M" + p + "\n")
+      continue
+    let explicit = p.startswith(chr(2))
+    let path = p[1..p.len] if explicit else p + ""
+    match fs.read(path):
+      ok(text):
+        stats[0] += 1
+        let out = search_file(ffi, cfg.value, path, text, explicit, &stats)
+        if out.len > 0: results.send("M" + out)
+      err(e): results.send("E" + path + ": " + e)
+  results.send("D{stats[0]} {stats[1]} {stats[2]} {stats[3]} {stats[4]} {stats[5]} {stats[6]}")
+
+fn main(fs: Fs, ffi: Ffi) throws:
+  var o = parse_args(args())
+  var pattern = o.pattern + ""
+  if o.extra.len > 0:
+    # several -e: one regex, any of them
+    var alts = ["(?:" + (escape_lit(pattern) if o.fixed else pattern) + ")"]
+    for x in o.extra: alts.push("(?:" + (escape_lit(x) if o.fixed else x) + ")")
+    pattern = "|".join(alts)
+    o.fixed = false
+  var inline_i = false
+  if not o.fixed and pattern.startswith("(?i)"):
+    pattern = pattern[4..pattern.len]
+    inline_i = true
+  if pattern.find("\n") >= 0 or (not o.fixed and escapes_newline(pattern)):
+    eprint("vugrep: the literal \"\\n\" is not allowed in a regex")
+    exit(2)
+  let ignore_case = inline_i or o.ignore_case or (o.smart_case and not has_upper(pattern))
+  var mode = BUF
+  var lit = ""
+  var rx_src = ""
+  if o.fixed:
+    if not ignore_case and not o.word:
+      mode = LIT
+      lit = pattern + ""
+    rx_src = escape_lit(pattern)
+  else:
+    rx_src = pattern + ""
+    if not ignore_case and not o.word:
+      if l = plain_literal(pattern):
+        mode = LIT
+        lit = l + ""
+  let anchored = not o.fixed and has_anchor(pattern)
+  if mode != LIT:
+    if ignore_case: rx_src = fold_case(rx_src)
+    if anchored: mode = LINES
+  if lit.len == 0 and mode == LIT:
+    # the empty pattern matches every line
+    mode = BUF
+    rx_src = ""
+  # -w: a match with no word character just before or after it (rg's -w), checked line by line;
+  # the pattern itself finds the candidates over the whole buffer
+  var pre_src = ""
+  if o.word:
+    if not anchored: pre_src = rx_src + ""
+    rx_src = "(?:^|\\W)(" + rx_src + ")(?:\\W|$)"
+    mode = LINES
+  let rx = compile_or_exit(rx_src)
+  let pre = compile_or_exit(pre_src)
+  # an ASCII literal ignoring case: a case-blind memchr search, no regex
+  if ignore_case and not o.word and is_ascii(pattern) and pattern.len > 0:
+    if o.fixed or plain_literal(pattern) != nil:
+      mode = LITI
+      lit = pattern.lower()
+  # a regex: a literal every match holds (memchr-fast, ignoring ASCII case with -i) finds the
+  # candidate lines, which the regex then checks one by one
+  var lit_ci = false
+  var use_pre = pre_src != ""
+  var lits: [Str] = []
+  if mode == BUF or mode == LINES:
+    # an alternation of literals (foo|bar, or several -e): each found by memchr, the earliest first
+    var alts: [Str] = []
+    if not o.fixed: alts = alt_literals(pattern)
+    var ok = alts.len > 1
+    for x in alts:
+      if x.len < 2 or (ignore_case and not is_ascii(x)): ok = false
+    if ok:
+      mode = LINES
+      lit = ""
+      lit_ci = ignore_case
+      use_pre = false
+      for x in alts: lits.push(x.lower() if ignore_case else x + "")
+  if lits.len == 0 and (mode == BUF or mode == LINES):
+    let req = pattern + "" if o.fixed else required_literal(pattern)
+    if req.len >= 2 and (not ignore_case or is_ascii(req)):
+      mode = LINES
+      lit = req.lower() if ignore_case else req + ""
+      lit_ci = ignore_case
+      use_pre = false
+  var paths: [Str] = []
+  swap(&paths, &o.paths)
+  let no_paths = paths.len == 0
+  let from_stdin = no_paths and search.vg_stdin_searchable(ffi) and not o.list_files
+  if no_paths: paths.push("")
+  let tty = search.vg_isatty(ffi, 1)
+  let color = o.color == "always" or (o.color == "auto" and tty)
+  var with_name = o.with_name == 1
+  if o.with_name < 0:
+    with_name = paths.len > 1 or no_paths or search.vg_kind(ffi, paths[0]) == 2
+  let numbers = o.numbers == 1 or (o.numbers < 0 and tty)
+  let heading = o.heading == 1 or (o.heading < 0 and tty)
+  if mode == LINES and not use_pre and lit == "" and lits.len == 0:
+    lit = rx.inner + "" if rx.inner != "" else rx.lead + ""
+  var cfg = Cfg(mode, lit, lit_ci, lits, rx, pre, use_pre, o.invert, o.only and not o.invert, o.max_count, o.text, o.word, o.count, o.files or o.quiet, numbers, color, heading, with_name, o.before, o.after, o.json, o.hidden, o.no_ignore, [], [], 0, o.list_files)
+  if from_stdin:
+    # no path and input from a pipe or a file: search that, as rg does
+    var st = [0, 0, 0, 0, 0, 0, 0]
+    cfg.with_name = o.with_name == 1
+    let out = search_file(ffi, cfg, "<stdin>", search.vg_read_stdin(ffi), true, &st)
+    if not o.quiet: write(out)
+    exit(0 if out.len > 0 else 1)
+  # the walk's options
+  var globs: [Rule] = []
+  var any_positive = false
+  for g0 in o.globs:
+    for g in expand_braces(g0):
+      let r = glob_rule(g)
+      if not r.neg: any_positive = true
+      globs.push(r)
+  var types: [Rule] = []
+  for t in o.types:
+    for g in type_globs(t): types.push(Rule(g, false, false, false))
+  let w = Walk(o.hidden, o.no_ignore, (not o.no_ignore) and in_git(fs, "." if no_paths else paths[0]), globs, any_positive, types)
+  var nt = o.threads
+  if nt == 0: nt = min(search.vg_cpus(ffi), 12)
+  let shared = share(cfg)
+  let jobs: Chan[Str] = chan(4096)
+  let results: Chan[Str] = chan(1024)
+  spawn walker(fs, ffi, share(w), paths, jobs, max(1, min(nt, 4)))
+  for k in 0..nt: spawn worker(fs, ffi, shared, jobs, results)
+  var done = 0
+  var totals = [0, 0, 0, 0, 0, 0, 0]
+  let t0 = search.vg_now(ffi)
+  var matched = false
+  var errors = false
+  var first = true
+  let ctx = (o.before > 0 or o.after > 0) and not o.files and not o.count and not o.json
+  while done < nt:
+    let r = results.recv() else break
+    if r[0] == 'D':
+      done += 1
+      let parts = r[1..r.len].split(" ")
+      for k in 0..min(parts.len, 7): totals[k] += int(parts[k]) else 0
+      continue
+    if r[0] == 'E':
+      eprint("vugrep: " + r[1..r.len])
+      errors = true
+      continue
+    matched = true
+    if o.quiet: exit(0)
+    if not first:
+      if heading and not o.files and not o.count and not o.json and not o.list_files: write("\n")
+      elif ctx: write("--\n")
+    first = false
+    write(r[1..r.len])
+  if o.json:
+    let ns = search.vg_now(ffi) - t0
+    let secs = float(ns) / 1e9
+    let ens = totals[6]
+    let esecs = float(ens) / 1e9
+    let el0 = "{{\"human\":\"{esecs:.6}s\",\"nanos\":{ens % 1000000000},\"secs\":{ens / 1000000000}}}"
+    let el = "{{\"human\":\"{secs:.6}s\",\"nanos\":{ns % 1000000000},\"secs\":{ns / 1000000000}}}"
+    write("{{\"data\":{{\"elapsed_total\":{el},\"stats\":{{\"bytes_printed\":{totals[5]},\"bytes_searched\":{totals[2]},\"elapsed\":{el0},\"matched_lines\":{totals[3]},\"matches\":{totals[4]},\"searches\":{totals[0]},\"searches_with_match\":{totals[1]}}}}},\"type\":\"summary\"}}\n")
+  if no_paths and totals[0] == 0 and not o.list_files:
+    eprint("vugrep: No files were searched, which means vugrep probably applied a filter you didn't expect.")
+    exit(2)
+  if errors: exit(2)
+  exit(0 if matched else 1)
