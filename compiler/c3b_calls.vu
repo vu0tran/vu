@@ -1007,13 +1007,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           root_line.push(a.line)
           ref_v.push(base_of(g, r.p.root))
           ref_arg.push(j)
-          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + r.p.code + ";")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{.vt = &" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + r.p.code + ";")
           else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + r.p.code + ", &" + vt_name(g, pt, r.ty) + "}};")
         else:
           let tv0 = tmp(&g)
           pre.push(ct(g, r.ty) + " " + tv0 + " = " + r.code + ";")
           if not is_copy(g, r.ty): post.push(drop_code(g, r.ty, tv0))
-          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{.vt = &" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
           else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
         codes[j] = "&" + dvt
         continue
@@ -1273,6 +1273,15 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   swap(&pre, &args.pre)
   swap(&post, &args.post)
   swap(&codes, &args.codes)
+  # (the same place passed twice, to two borrowed parameters: both are restrict, which is right, since
+  # neither can be written through, but gcc's -Wrestrict sees the same expression twice and warns
+  # (2450). A statement expression around the repeat is a different expression to it, and the same code.)
+  for j in 1..codes.len:
+    if codes[j].startswith("&"):
+      for i in 0..j:
+        if codes[i] == codes[j]:
+          codes[j] = "({{ __typeof__(" + codes[j] + ") vu_al_ = (" + codes[j] + "); vu_al_; }})"
+          break
   if spawn_line > 0:
     var all = ["{lnc(spawn_line)}"]
     for c in codes: all.push(c)
@@ -2594,8 +2603,8 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   let v = tmp(&g)
   let ok = tmp(&g)
   let c = b.code
-  var views = ""
-  if e.id in g.jview: views = ", .views = true"   # (its strings may point into the text: jview_scan)
+  var views = ", false"
+  if e.id in g.jview: views = ", true"   # (its strings may point into the text: jview_scan)
   var code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; vu_jp " + j + " = {{(" + c + ").data, (" + c + ").data, (" + c + ").data + (" + c + ").len, 0, {{0}}, {{0}}" + views + "}}; " + ct(g, t) + " " + v + " = {{0}}; bool " + ok + " = vu_jdec_" + mg(g, t) + "(&" + j + ", &" + v + "); " + r + ".bad = !vu_jdone(&" + j + ", " + ok + ", &" + r + ".err); if (!" + r + ".bad) " + r + ".val = " + v + "; "
   if not is_copy(g, t): code += "else if (" + ok + ") " + drop_code(g, t, v) + " "
   code += r + "; }})"
@@ -3298,7 +3307,9 @@ fn eq_code(var g: G) -> [Str]:
     let m = mg(g, t)
     let c = ct(g, t)
     let k = tkind(g, t)
-    let head = "static bool vu_eq_" + m + "(const " + c + " *a, const " + c + " *b)"
+    # (const after the type: for an optional struct or a boxed enum, a pointer, "const T *" points to
+    # const T and its fields' addresses (T* const *) don't convert; 2980 under gcc 13)
+    let head = "static bool vu_eq_" + m + "(" + c + " const *a, " + c + " const *b)"
     protos.push(head + ";")
     var body = ""
     if k == "list":
@@ -3309,7 +3320,7 @@ fn eq_code(var g: G) -> [Str]:
     elif k == "map":
       let vt = map_val(t)
       let ve = eq_expr(&g, vt, "@V", "w")
-      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "const " + ct(g, vt) + " *w = vu_mfindv_" + m + "(b, @K); if (!w || !" + ve + ") return false;") + " return true;"
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", ct(g, vt) + " const *w = vu_mfindv_" + m + "(b, @K); if (!w || !" + ve + ") return false;") + " return true;"
     elif k == "opt" and opt_inline(g, t):
       body = "if (a->has != b->has) return false; return !a->has || " + eq_expr(&g, inner_of(t), "&a->v", "&b->v") + ";"
     elif k == "opt":
@@ -3384,7 +3395,7 @@ fn cp_code(var g: G) -> [Str]:
     let m = mg(g, t)
     let c = ct(g, t)
     let k = tkind(g, t)
-    let head = "static " + c + " vu_cp_" + m + "(const " + c + " *a)"
+    let head = "static " + c + " vu_cp_" + m + "(" + c + " const *a)"
     protos.push(head + ";")
     var body = ""
     if k == "list":

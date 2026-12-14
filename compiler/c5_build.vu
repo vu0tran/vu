@@ -690,6 +690,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
+  elif ret != "~void" or g.fails:
+    # (every path returns, as the checker found; the C compiler may not see it, when a return is behind
+    # a flag (an if-let with a condition: 2783, -Wreturn-type under gcc 13). Also lets it drop the end.)
+    emit(&g, "__builtin_unreachable();")
   g.src_line = 0
   g.known = {}
   g.nn = {}
@@ -4304,8 +4308,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
         var x = "(" + ct(g, kt) + " *)x"
         var y = "(" + ct(g, kt) + " *)y"
         if by_value(g, kt):
-          x = "*(const " + ct(g, kt) + " *)x"
-          y = "*(const " + ct(g, kt) + " *)y"
+          # (const after the type: for an optional struct, a pointer, "const T *" would make it point to
+          # const, and passing that discards the qualifier; 2799)
+          x = "*(" + ct(g, kt) + " const *)x"
+          y = "*(" + ct(g, kt) + " const *)y"
         let call = "vu_call_" + mg(g, t) + "(*(vu_fn *)ctx, "
         if f.ret == "Str":
           out.push("static inline vu_str vu_keyof_" + mg(g, t) + "(void *ctx, const void *x) {{ return " + call + x + "); }}")
