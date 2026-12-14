@@ -18551,6 +18551,53 @@ the build before and after, compared:
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
 
+## vuredis: a Redis-compatible server in Vu (branch vuredis)
+
+`redis/` is an in-memory server that speaks RESP2, so Redis clients (`redis-cli`, `redis-benchmark`,
+client libraries) work against it: `vu build redis/main.vu -o vuredis && ./vuredis [--port] 6379`.
+
+- **Protocol**: multibulk and inline requests (quotes and `\xHH` escapes as `sdssplitargs`), pipelined
+  batches, Redis's limits and its protocol-error replies (then the connection closes).
+- **Commands**: PING, ECHO, SET (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL), GET, SETNX, SETEX, PSETEX, GETSET,
+  GETDEL, STRLEN, APPEND, INCR/INCRBY/DECR/DECRBY/INCRBYFLOAT, MSET/MSETNX/MGET, DEL/UNLINK, EXISTS/TOUCH,
+  EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT (NX/XX/GT/LT), TTL/PTTL, PERSIST, TYPE, KEYS, SCAN (MATCH/COUNT/TYPE),
+  RANDOMKEY, DBSIZE, FLUSHDB/FLUSHALL, SELECT 0, INFO, CONFIG GET/SET, CLIENT SETNAME/GETNAME/SETINFO,
+  HELLO 2, COMMAND, TIME, QUIT; lists (LPUSH/RPUSH/LPUSHX/RPUSHX, LPOP/RPOP with a count, LRANGE, LLEN,
+  LINDEX), hashes (HSET/HMSET/HSETNX, HGET/HMGET, HGETALL/HKEYS/HVALS, HDEL, HLEN, HEXISTS, HINCRBY), sets
+  (SADD, SREM, SMEMBERS, SISMEMBER, SCARD), sorted sets (ZADD with NX/XX/GT/LT/CH/INCR, ZRANGE with
+  WITHSCORES/REV, ZREVRANGE, ZSCORE, ZCARD, ZREM, ZRANK, ZREVRANK) and pub/sub (SUBSCRIBE, UNSUBSCRIBE,
+  PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB CHANNELS/NUMSUB/NUMPAT). Expiry is lazy (on access) plus a
+  sweep every 100 ms.
+- **Design**: one owner task holds the keyspace and runs every command; a task per connection reads and
+  parses, sends each batch of complete commands over a channel, and waits for the replies before
+  reading more. Nothing but channels is shared, and the owner never waits on a client: an ordinary
+  client always has room for its one reply, and a subscriber whose outbox (256 messages) is full is
+  dropped, as Redis drops a client over its output-buffer limit.
+- **Tests**: `tests/run_redis.py` (raw sockets) checks 60 replies against Redis's documentation, and
+  when `redis-server` is installed runs 202 commands, KEYS/SCAN patterns, inline requests and
+  protocol errors against both servers and requires the same bytes (scores included: Redis 7's
+  `fpconv_dtoa` format). Then pipelining (5,000 commands in one write), a request sent byte by byte,
+  a 3 MB value, expiry, QUIT, pub/sub, a subscriber that stops reading (dropped; the others get all
+  20,000 messages), 2,000 connections at once, and 40 clients counting to 20,000. 320 checks pass in a
+  release build, under ASan/UBSan (`--san`) and under ThreadSanitizer (`CC=clang ... --tsan`, checked
+  to link the TSan runtime).
+- **Attack rounds**: the first differential run found 7 differences (HSETNX's and ZADD's arity,
+  INCRBYFLOAT's text, which Redis writes with 17 decimals, and a test of mine expecting PUBLISH to reach
+  nobody while a pattern matched). The second found 3 (scores over 1e308 must be refused, hex scores are
+  accepted, and Redis's score format), and a PSETEX near the largest Int that would have overflowed.
+  The third (slow subscriber, 2,000 connections) found nothing.
+- **Speed** (`redis-benchmark -t set,get -n 200000`, 50 clients, Apple M1 Max with the machine under a
+  load average of 25 to 38 from other work, so the numbers swing run to run; best of 3 to 5 runs):
+  with `-P 16`, vuredis 1.23 M SETs and 1.20 M GETs a second, Redis 7.2.4 1.53 M and 1.55 M; without
+  pipelining, vuredis 77 k and 77 k, Redis 131 k and 109 k. Every request crosses threads twice (to
+  the owner and back), which is most of the gap without pipelining. All on one thread (`VU_THREADS=1`)
+  was slower: 584 k / 602 k pipelined, 42 k / 46 k without. A sharded keyspace (several owners) wasn't
+  tried: it wouldn't remove the two crossings, and multi-key commands would need all the owners.
+- **Not done**: transactions (MULTI/EXEC/WATCH), blocking pops, Lua, persistence (RDB/AOF), replication,
+  RESP3, databases other than 0, ZRANGE BYSCORE/BYLEX and the other ZSET commands, the bit, stream,
+  HyperLogLog and geo types, SCAN returns every key in one call (correct, since COUNT is a hint, but
+  one big reply for a big keyspace), ZRANGE sorts the set on each call, and integral scores from 1e18
+  to 2e19 are written whole where Redis's Grisu digits sometimes write them as `7e+18`.
 ## vugrep: a ripgrep-style recursive search (branch vugrep)
 
 `grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the
