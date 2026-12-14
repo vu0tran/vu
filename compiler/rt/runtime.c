@@ -4447,6 +4447,49 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     }
     free(p);
 }
+/* A numeric key sort followed immediately by truncate(k), on copyable rows.
+   Keep the best k in a max heap. The input position breaks ties in both directions.
+   Run every key once, left to right, before moving anything (even if a key fails). */
+static bool vu_kix_after(vu_kix a, vu_kix b) {
+    return a.k > b.k || (a.k == b.k && a.i > b.i);
+}
+static void vu_prefix_down(vu_kix *h, int64_t n, int64_t i) {
+    while (2*i+1 < n) {
+        int64_t j = 2*i+1;
+        if (j+1 < n && vu_kix_after(h[j+1], h[j])) j++;
+        if (!vu_kix_after(h[j], h[i])) return;
+        vu_kix tmp = h[j]; h[j] = h[i]; h[i] = tmp;
+        i = j;
+    }
+}
+static void vu_sort_prefix(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev, int64_t k) {
+    if (k < 1 || k > 256 || n < 16*k) {
+        vu_sort_key_num(base, n, sz, key, ctx, rev);
+        return;
+    }
+    vu_kix *h = (vu_kix *)vu_malloc((size_t)k * sizeof(*h));
+    char *a = (char *)base;
+    for (int64_t i = 0; i < n; i++) {
+        vu_kix x = {key(ctx, a + (size_t)i * sz) ^ (rev ? UINT64_MAX : 0), i};
+        if (i < k) {
+            h[i] = x;
+            if (i+1 == k) for (int64_t j = k/2; j > 0; j--) vu_prefix_down(h, k, j-1);
+        } else if (vu_kix_after(h[0], x)) {
+            h[0] = x;
+            vu_prefix_down(h, k, 0);
+        }
+    }
+    /* Copyable rows have no destructors. Only the prefix will be observed. */
+    char *buf = (char *)vu_malloc((size_t)k * sz);
+    for (int64_t j = k; j > 0; j--) {
+        memcpy(buf + (size_t)(j-1)*sz, a + (size_t)h[0].i*sz, sz);
+        h[0] = h[j-1];
+        vu_prefix_down(h, j-1, 0);
+    }
+    memcpy(base, buf, (size_t)k * sz);
+    free(buf);
+    free(h);
+}
 static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();

@@ -1,0 +1,25 @@
+# attack: stable numeric prefix across ties, both directions and the small input fallback
+# expect: output ok
+type Row:
+  key, id: Int
+
+fn test(n: Int, rev: Bool) -> Bool:
+  var rows: [Row] = []
+  var ref: [Row] = []
+  for i in 0..n:
+    let r = Row(i * 37 % 19 - 9, i)
+    rows.push(r)
+    ref.push(r)
+  rows.sort(key: fn(r) => r.key, reverse: rev)
+  rows.truncate(100)
+  ref.sort(key: fn(r) => r.key, reverse: rev)
+  for i in 0..100:
+    if rows[i].id != ref[i].id: return false
+  return rows.len == 100
+
+fn main():
+  for n in [100, 1599, 1600, 8193]:
+    if not test(n, true) or not test(n, false):
+      print("bad")
+      return
+  print("ok")
