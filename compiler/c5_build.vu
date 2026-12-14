@@ -132,12 +132,12 @@ fn vis(sig: Str) -> Str:
   if sig.startswith("static "): return "VU_FN " + sig[7..sig.len]
   return sig
 
-# A function with a loop over a list's elements by index, unchecked (a loop copy's): built in several
+# A function with a loop over a list's elements by index, unchecked (a loop copy's: (*(&(X).data[i]))): built in several
 # versions for newer x86 CPUs, one picked at startup, when the program is built for one without AVX2
 # (VU_CLONE in rt/runtime.c; packaging/tools/build.sh builds for x86-64-v2). Not an inline function.
 fn vis_clone(sig: Str, body: Str) -> Str:
   let v = vis(sig)
-  if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find(".data[", 0) < 0: return v
+  if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find("(*(&(", 0) < 0: return v
   if v.find(" vu_main(", 0) >= 0: return v
   # (clang refuses target_clones beside noinline, and never inlines such a function anyway:
   # VU_CLONE_NI is both under gcc, the versions alone under clang; other attributes: no versions)
