@@ -1,0 +1,55 @@
+# attack: restrict data pointers: an element passed with & to a function, a swap, a sort and a push inside the loop, checked and unchecked indexes of one list in one loop, a [Bool], an Int list kept narrow, a shadowing name
+# expect: output 150 705 232 357 33 189
+type Cell:
+  items: [Int]
+  n: Int
+
+fn bump(var x: Int, d: Int):
+  x += d
+
+fn main():
+  let n = arg(1, 10)
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * 3 % 7)
+  var ys = [0] * n
+  for i in 0..n:
+    bump(&xs[i], i)
+    ys[i] = xs[i] * 2
+  var t1 = 0
+  for v in ys: t1 += v
+  for i in 0..n - 1:
+    if xs[i] > xs[i + 1]: xs.swap(i, i + 1)
+    ys[i] += xs[i]
+  var t2 = 0
+  for i in 0..n: t2 += ys[i] * 3 + xs[i]
+  var zs = [5, 1, 4]
+  for i in 0..4:
+    zs.push(xs[i] + ys[i])
+    zs.sort()
+    ys[i] = zs[0] + zs[zs.len - 1]
+  var t3 = 0
+  for v in ys: t3 += v
+  var k = 0
+  for i in 0..n:
+    ys[i] = ys[k] + xs[i]
+    k = (k + 3) % n
+  var t4 = 0
+  for v in ys: t4 += v
+  var flags = [false] * n
+  for i in 0..n:
+    flags[i] = xs[i] % 2 == 0
+  var narrow = [0] * n
+  for i in 0..n:
+    narrow[i] = xs[i] + 1
+  var t5 = 0
+  for i in 0..n:
+    if flags[i]: t5 += narrow[i]
+  var cs: [Cell] = []
+  for i in 0..3: cs.push(Cell([i, i + 1, i + 2], i))
+  for i in 0..cs.len:
+    for j in 0..cs[i].items.len:
+      cs[i].items[j] = cs[i].items[j] * 10 + cs[i].n
+  var t6 = 0
+  for c in cs:
+    for v in c.items: t6 += v
+  print("{t1} {t2} {t3} {t4} {t5} {t6}")

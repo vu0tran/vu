@@ -1,0 +1,27 @@
+# attack: bulk [Byte] writes (write_le, write_be, write) in loops, through a var struct field, and Float bits through write_le/read_le; values from Python
+# expect: output 400000 39594604050000 4000 999 5000 999 49950
+type Enc:
+  buf: [Byte]
+  n: Int
+
+fn put(var e: Enc, v: Int):
+  e.buf.write_le(v, 4)
+  e.n += 1
+
+fn main():
+  var w: [Byte] = []
+  for i in 0..100000: w.write_le(i * 7919, 4)
+  var s = 0
+  for i in 0..100000: s += w.read_le(i * 4, 4)
+  var e = Enc([], 0)
+  for i in 0..1000: put(&e, i)
+  let text = "abc"
+  var t: [Byte] = []
+  for i in 0..1000:
+    t.write(text)
+    t.write_be(i, 2)
+  var f: [Byte] = []
+  for i in 0..1000: f.write_le((float(i) * 0.1).bits(), 8)
+  var fs = 0.0
+  for i in 0..1000: fs += float_from_bits(f.read_le(i * 8, 8))
+  print("{w.len} {s} {e.buf.len} {e.buf.read_le(3996, 4)} {t.len} {t.read_be(4998, 2)} {fs}")

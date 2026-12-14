@@ -43,6 +43,9 @@ type Regex:
   # part `pre` of the pattern whose characters never include its first byte ("" if there's none)
   inner: Str
   pre: Dfa         # that part of the pattern, reversed: run backwards from the literal
+  # when the whole pattern is text, or | between texts (no assertions, no groups but ones around it
+  # all): those texts, in the pattern's order, found with memmem without any DFA (else [])
+  lits: [Str]
 
 # A DFA whose states stand for the VM's ordered thread lists, together with what's on the side of the
 # position already read (for assertions: the start of the text, a word character or not; reading
@@ -57,6 +60,10 @@ type Dfa:
   init: [Int]          # the first state, for each context the search starts in
   first_uncut: [Int]   # anchored: the first step's transitions when a match there doesn't count
                        # (it then doesn't cut off the threads after it either)
+  # the fast path: bt[state * 128 + byte], for an ASCII byte (not \n) read from a state that isn't dead
+  # (nor idle, unless skipping ahead can't help: see byte_table): the next state * 4, + 2 if that
+  # one is idle, + 1 if the DFA accepts there; -1: take the general path ([] when it would be too big)
+  bt: [Int]
 
 type Match:
   start, end: Int
@@ -137,7 +144,7 @@ fn compile(pattern: Str) -> Regex throws:
       k += 3
     most = max(most, e.len)
     enc.push(e)
-  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa())
+  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [])
   r.first = first_bytes(r)
   # groups wrapped around the whole pattern, and none inside: (x), ((x))
   let g = wrapping_groups(tree)
@@ -151,7 +158,57 @@ fn compile(pattern: Str) -> Regex throws:
     if group_offsets(tree, &at, &offs): r.fixed = offs
   build_dfas(&r, tree)?
   inner_literal(&r, tree)?
+  if p.ngroups == 0 or r.whole:
+    var lits: [Str] = []
+    if literal_set(tree, &lits): r.lits = lits
   return r
+
+# The texts n is | between (or the one text it is), into out: false if it's anything else, or one
+# of them is empty. Groups (only those around the whole pattern come here) are opened up.
+fn literal_set(n: Node, var out: [Str]) -> Bool:
+  if n.k == "group": return literal_set(n.kids[0], &out)
+  if n.k == "alt":
+    for k in n.kids:
+      var t = ""
+      if not pure_text(k, &t) or t == "": return false
+      out.push(t)
+    return true
+  var t = ""
+  if not pure_text(n, &t) or t == "": return false
+  out.push(t)
+  return true
+
+# Whether n matches exactly one text (literal characters, in groups and sequences), added to out.
+fn pure_text(n: Node, var out: Str) -> Bool:
+  if n.k == "lit":
+    out += chr(n.cp)
+    return true
+  if n.k == "group": return pure_text(n.kids[0], &out)
+  if n.k == "cat":
+    for k in n.kids:
+      if not pure_text(k, &out): return false
+    return true
+  return false
+
+# The match of the texts r.lits from `from`: the leftmost, and of those at the same place the first in
+# the pattern (as | prefers). next (one per text, -2 if not looked for yet, -1 if it's in no more of
+# s) carries where each was found last, so finditer looks for each text once per occurrence.
+fn lits_search(r: Regex, s: Str, from: Int, var next: [Int]) -> Match?:
+  var best = -1
+  var bk = 0
+  for k in 0..r.lits.len:
+    if next[k] != -1 and next[k] < from: next[k] = s.find(r.lits[k], from)
+    let q = next[k]
+    if q >= 0 and (best < 0 or q < best):
+      best = q
+      bk = k
+  if best < 0: return nil
+  let end = best + r.lits[bk].len
+  var gs: [Int] = []
+  for k in 0..r.ngroups:
+    gs.push(best)
+    gs.push(end)
+  return Match(best, end, gs)
 
 # The bytes a match can start at: the first bytes of what the first consuming instructions accept.
 # Anything that can match without consuming (an assertion, an empty match) allows every byte. Only
@@ -635,6 +692,10 @@ fn add(r: Regex, var list: [Thread], var seen: [Int], gen: Int, pc: Int, own cap
 # The first match (leftmost, then by the pattern's priorities, as Python finds it) starting at or after
 # from; when no_empty_at >= 0, an empty match there doesn't count (findall and sub need that).
 fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, full: Bool) -> Match?:
+  if r.lits.len > 0 and not anchored and not full:
+    # (a match is never empty: no_empty_at can't matter)
+    var next = [-2] * r.lits.len
+    return lits_search(r, s, from, &next)
   if r.dfa and not full:
     if r.bol_only and from > 0: return nil
     var end = -1
@@ -771,6 +832,13 @@ fn group_text(m: Match, s: Str, k: Int) -> Str:
 fn finditer(r: Regex, s: Str) -> [Match]:
   var out: [Match] = []
   var pos = 0
+  if r.lits.len > 0:
+    var next = [-2] * r.lits.len
+    while true:
+      let m = lits_search(r, s, pos, &next) else break
+      pos = m.end
+      out.push(m)
+    return out
   var no_empty = -1
   while pos <= s.len:
     let m = search_from(r, s, pos, no_empty, false, false) else break
@@ -866,7 +934,7 @@ fn split(r: Regex, s: Str) -> [Str]:
 const MAX_DFA_CELLS = 50000
 
 fn no_dfa() -> Dfa:
-  return Dfa([], [], [], [], [], [])
+  return Dfa([], [], [], [], [], [], [])
 
 fn has_assert(n: Node) -> Bool:
   if n.k == "assert": return true
@@ -915,9 +983,12 @@ fn build_dfas(var r: Regex, tree: Node) throws:
   var ascii: [Int] = []
   for c in 0..128: ascii.push(class_of(r, c))
   r.ascii = ascii
-  let fwd = build_dfa(r, r.prog, reps, true, false) else return
-  let anch = build_dfa(r, r.prog, reps, true, true) else return
-  let rev = build_dfa(r, rprog, reps, false, false) else return
+  var fwd = build_dfa(r, r.prog, reps, true, false) else return
+  var anch = build_dfa(r, r.prog, reps, true, true) else return
+  var rev = build_dfa(r, rprog, reps, false, false) else return
+  byte_table(r, &fwd, r.lead == "" and not r.bol_only)
+  byte_table(r, &anch, false)
+  byte_table(r, &rev, false)
   r.fwd = fwd
   r.anch = anch
   r.rev = rev
@@ -1144,6 +1215,32 @@ fn build_dfa(r: Regex, prog: [Inst], reps: [Int], forward: Bool, anchored: Bool)
     q += 1
   return d
 
+# d.bt (see Dfa): what the DFA does on each ASCII byte from each state, without the class lookup and
+# the checks the general path makes. \n (NL_LAST when it ends the text) always takes the general
+# path; reading backwards the general path reads \n as a plain class, so excluding it there costs
+# nothing but a little speed. Idle states are in the table (with_idle) when the general path would
+# only skip ahead byte by byte (no leading text to look for with memmem, no ^ that ends the search):
+# reading a byte the first match can't start at, from an idle state, leads to an idle state again,
+# so stepping through the DFA finds what skipping would (skipping keeps the state's context, which
+# can only matter to an assertion where a match starts, and then every byte can start one).
+fn byte_table(r: Regex, var d: Dfa, with_idle: Bool):
+  let nst = d.dead.len
+  if nst * 128 > 262144: return
+  let nsym = r.nclass + 2
+  var bt = [-1] * (nst * 128)
+  for st in 0..nst:
+    if d.dead[st] or (d.idle[st] and not with_idle): continue
+    for b in 0..128:
+      if b == 10: continue
+      let k = st * nsym + r.ascii[b]
+      let nx = d.trans[k]
+      if nx < 0: continue
+      var x = nx * 4
+      if d.idle[nx]: x += 2
+      if d.accept[k]: x += 1
+      bt[st * 128 + b] = x
+  d.bt = bt
+
 fn state_key(l: [Int], start: Bool, ctx: Int) -> Str:
   var key = "{ctx}"
   if start: key += "s:"
@@ -1174,6 +1271,7 @@ fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool, stop: Int) -> 
     if d.idle[st]:
       # nothing in progress: on to the next place a match can start
       if stop >= 0 and i > stop: return -2 - i
+      if r.bol_only and i > 0: return last   # (a match can only start at the beginning)
       if r.lead != "":
         i = s.find(r.lead, i)
         if i < 0: return last
@@ -1200,6 +1298,18 @@ fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool, stop: Int) -> 
     if skip: st = d.first_uncut[ctx_row * nsym + sym]
     else: st = d.trans[st * nsym + sym]
     i += clen
+    if d.bt.len > 0:
+      # the fast path: ASCII bytes from states that are neither idle nor dead
+      let n = s.len
+      while i < n:
+        let b = int(s[i])
+        if b >= 128: break
+        let x = d.bt[st * 128 + b]
+        if x < 0: break
+        if (x & 1) == 1: last = i
+        st = x >> 2
+        i += 1
+        if (x & 2) == 2 and stop >= 0: break   # (the general path checks stop there)
   return last
 
 # Where a character ending at j starts (j > 0): the same boundaries as reading forward, where a byte
@@ -1242,6 +1352,16 @@ fn rev_start(r: Regex, d: Dfa, s: Str, from: Int, end: Int) -> Int:
     if j <= from or d.dead[st]: break
     st = d.trans[st * nsym + sym]
     j = p
+    if d.bt.len > 0:
+      # the fast path (as in dfa_end), backwards
+      while j > from:
+        let b = int(s[j - 1])
+        if b >= 128: break
+        let x = d.bt[st * 128 + b]
+        if x < 0: break
+        if (x & 1) == 1: best = j
+        st = x >> 2
+        j -= 1
   return best
 
 # The groups of the match from start to end. Over a short match, a backtracking search in the VM's
@@ -1470,7 +1590,8 @@ fn inner_literal(var r: Regex, tree: Node) throws:
   var reps = [0]
   for x in r.points: reps.push(x)
   reps.push(-1)
-  let pre = build_dfa(r, rprog, reps, false, false) else return
+  var pre = build_dfa(r, rprog, reps, false, false) else return
+  byte_table(r, &pre, false)
   r.pre = pre
   r.inner = best_text
 

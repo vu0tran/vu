@@ -187,10 +187,13 @@ fn read_headers(buf: Str, a: Int, b: Int, var s: Scan):
     if colon <= i:
       invalid(&s, 400, "a header line has no name and ':'")
       return
-    for j in i..colon:
-      if not is_tchar(buf[j]):
-        invalid(&s, 400, "a header name contains a character that isn't allowed")
-        return
+    # a common name is the lowercase literal (no copy, no lowercasing); "" for any other
+    let known = known_name(buf, i, colon)
+    if known == "":
+      for j in i..colon:
+        if not is_tchar(buf[j]):
+          invalid(&s, 400, "a header name contains a character that isn't allowed")
+          return
     var vs = colon + 1
     var ve = e
     while vs < ve and is_space(buf[vs]):
@@ -204,13 +207,49 @@ fn read_headers(buf: Str, a: Int, b: Int, var s: Scan):
     if s.headers.len == MAX_HEADERS:
       invalid(&s, 431, "too many header lines")
       return
-    var name = buf[i..colon]
-    for j in 0..name.len:
-      if name[j] >= 'A' and name[j] <= 'Z':
-        name = lower_str(name)
-        break
-    s.headers.push(Header(name, buf[vs..ve]))
+    if known != "":
+      s.headers.push(Header(known, buf[vs..ve]))
+    else:
+      var name = buf[i..colon]
+      for j in 0..name.len:
+        if name[j] >= 'A' and name[j] <= 'Z':
+          name = lower_str(name)
+          break
+      s.headers.push(Header(name, buf[vs..ve]))
     i = e + 2
+
+# Whether buf[a..a + lower_text.len] equals lower_text (lowercase) ignoring ASCII case.
+fn at_ci(buf: Str, a: Int, lower_text: Str) -> Bool:
+  for k in 0..lower_text.len:
+    if lower(buf[a + k]) != lower_text[k]: return false
+  return true
+
+# The header name buf[a..b] as a lowercase literal when it is one of the common ones, else "".
+fn known_name(buf: Str, a: Int, b: Int) -> Str:
+  let n = b - a
+  if n == 4:
+    if at_ci(buf, a, "host"): return "host"
+  elif n == 6:
+    if at_ci(buf, a, "accept"): return "accept"
+    if at_ci(buf, a, "cookie"): return "cookie"
+    if at_ci(buf, a, "origin"): return "origin"
+    if at_ci(buf, a, "expect"): return "expect"
+  elif n == 10:
+    if at_ci(buf, a, "connection"): return "connection"
+    if at_ci(buf, a, "user-agent"): return "user-agent"
+  elif n == 12:
+    if at_ci(buf, a, "content-type"): return "content-type"
+  elif n == 13:
+    if at_ci(buf, a, "authorization"): return "authorization"
+    if at_ci(buf, a, "cache-control"): return "cache-control"
+  elif n == 14:
+    if at_ci(buf, a, "content-length"): return "content-length"
+  elif n == 15:
+    if at_ci(buf, a, "accept-encoding"): return "accept-encoding"
+    if at_ci(buf, a, "accept-language"): return "accept-language"
+  elif n == 17:
+    if at_ci(buf, a, "transfer-encoding"): return "transfer-encoding"
+  return ""
 
 fn find_header(hs: [Header], name: Str) -> Int:
   for i in 0..hs.len:
@@ -417,7 +456,7 @@ fn fill(net: Net, c: Conn, var r: Reader, timeout: Float) throws Error:
   r.quiet = false
   var d = ""
   match net.recv(c, timeout: timeout):
-    ok(got): d = got + ""   # (copied: a match binding can't be moved out)
+    ok(got): d = got
     err(e):
       r.quiet = e == "timed out"
       fail Closed
@@ -471,8 +510,27 @@ fn find_expect(hs: [Header]) -> Str?:
     if h.name == "expect" and eq_ci(h.value, "100-continue"): return h.value + ""
   return nil
 
+# Whether buf[a..b] is exactly text.
+fn range_is(buf: Str, a: Int, b: Int, text: Str) -> Bool:
+  if b - a != text.len: return false
+  for k in 0..text.len:
+    if buf[a + k] != text[k]: return false
+  return true
+
+# The method line[0..n] as a literal when it is a common one, else a copy.
+fn method_of(line: Str, n: Int) -> Str:
+  if range_is(line, 0, n, "GET"): return "GET"
+  if range_is(line, 0, n, "POST"): return "POST"
+  if range_is(line, 0, n, "HEAD"): return "HEAD"
+  if range_is(line, 0, n, "PUT"): return "PUT"
+  if range_is(line, 0, n, "DELETE"): return "DELETE"
+  if range_is(line, 0, n, "PATCH"): return "PATCH"
+  if range_is(line, 0, n, "OPTIONS"): return "OPTIONS"
+  return line[0..n]
+
 fn request_of(net: Net, c: Conn, peer: Str, var s: Scan) -> Request throws Error:
-  let line = s.start + ""
+  var line = ""
+  swap(&line, &s.start)
   var sp1 = -1
   var sp2 = -1
   for i in 0..line.len:
@@ -484,31 +542,38 @@ fn request_of(net: Net, c: Conn, peer: Str, var s: Scan) -> Request throws Error
       else:
         reject(net, c, 400, "the request line is malformed")?
   if sp1 <= 0 or sp2 < 0 or sp2 == sp1 + 1: reject(net, c, 400, "the request line is malformed")?
-  let method = line[0..sp1]
-  for i in 0..method.len:
-    if not is_tchar(method[i]): reject(net, c, 400, "the method isn't a token")?
-  let target = line[sp1 + 1..sp2]
-  let version = line[sp2 + 1..line.len]
-  if version != "HTTP/1.1" and version != "HTTP/1.0":
-    if version.startswith("HTTP/"): reject(net, c, 505, "only HTTP/1.0 and HTTP/1.1 are supported")?
+  for i in 0..sp1:
+    if not is_tchar(line[i]): reject(net, c, 400, "the method isn't a token")?
+  let method = method_of(line, sp1)
+  var version = ""
+  if range_is(line, sp2 + 1, line.len, "HTTP/1.1"):
+    version = "HTTP/1.1"
+  elif range_is(line, sp2 + 1, line.len, "HTTP/1.0"):
+    version = "HTTP/1.0"
+  else:
+    if line.len - sp2 - 1 >= 5 and range_is(line, sp2 + 1, sp2 + 6, "HTTP/"):
+      reject(net, c, 505, "only HTTP/1.0 and HTTP/1.1 are supported")?
     reject(net, c, 400, "the request line is malformed")?
-  if target[0] != '/' and not (target == "*" and method == "OPTIONS"):
+  let t0 = sp1 + 1
+  if line[t0] != '/' and not (sp2 == t0 + 1 and line[t0] == '*' and method == "OPTIONS"):
     reject(net, c, 400, "the target must start with '/'")?
-  for i in 0..target.len:
-    if target[i] <= ' ' or target[i] == 127: reject(net, c, 400, "the target contains a control character")?
+  var q = -1
+  for i in t0..sp2:
+    if line[i] <= ' ' or line[i] == 127: reject(net, c, 400, "the target contains a control character")?
+    if q < 0 and line[i] == '?': q = i
   var hosts = 0
   for h in s.headers:
     if h.name == "host": hosts += 1
   if hosts > 1: reject(net, c, 400, "more than one Host header")?
   if version == "HTTP/1.1" and hosts == 0:
     reject(net, c, 400, "an HTTP/1.1 request needs a Host header")?
-  var path = target + ""
+  var path = ""
   var query = ""
-  for i in 0..target.len:
-    if target[i] == '?':
-      path = target[0..i]
-      query = target[i + 1..target.len]
-      break
+  if q < 0:
+    path = line[t0..sp2]
+  else:
+    path = line[t0..q]
+    query = line[q + 1..sp2]
   var headers: [Header] = []
   swap(&headers, &s.headers)
   var body = ""
@@ -521,12 +586,27 @@ fn keep_alive(req: Request) -> Bool:
   var close = req.version == "HTTP/1.0"
   for h in req.headers:
     if h.name == "connection":
-      let v = lower_str(h.value)
-      for part in v.split(","):
-        let p = part.strip()
-        if p == "close": return false
-        if p == "keep-alive": close = false
+      # each comma-separated token, trimmed of whitespace, compared ignoring case (no copies)
+      let v = h.value
+      var a = 0
+      while a <= v.len:
+        var b = a
+        while b < v.len and v[b] != ',':
+          b += 1
+        var x = a
+        var y = b
+        while x < y and is_ws(v[x]):
+          x += 1
+        while y > x and is_ws(v[y - 1]):
+          y -= 1
+        if y - x == 5 and at_ci(v, x, "close"): return false
+        if y - x == 10 and at_ci(v, x, "keep-alive"): close = false
+        a = b + 1
   return not close
+
+# strip()'s whitespace: space, tab, newline, vertical tab, form feed, carriage return
+fn is_ws(b: Byte) -> Bool:
+  return b == ' ' or (b >= '\t' and b <= '\r')
 
 # Writes the response to req: the status line, its headers, Content-Length, and the body (none for a
 # HEAD request). It says "Connection: close" when keep_alive(req) is false (close the connection after
@@ -550,8 +630,9 @@ fn check_header(h: Header) throws:
 
 fn encode_response(resp: Response, head: Bool, conn: Str) -> Str throws:
   if resp.status < 100 or resp.status > 999: fail "status {resp.status} is not a 3-digit number"
-  var out = "HTTP/1.1 {resp.status} "
+  var out = ""
   out.reserve(resp.body.len + 160)
+  out += "HTTP/1.1 {resp.status} "
   out += status_text(resp.status)
   out += "\r\n"
   for h in resp.headers:
@@ -569,13 +650,13 @@ fn encode_response(resp: Response, head: Bool, conn: Str) -> Str throws:
   if not head: out += resp.body
   return out
 
-fn response(status: Int, content_type: Str, body: Str) -> Response:
-  return Response(status, [Header("Content-Type", content_type + "")], body + "")
+fn response(status: Int, own content_type: Str, own body: Str) -> Response:
+  return Response(status, [Header("Content-Type", content_type)], body)
 
-fn text(status: Int, body: Str) -> Response:
+fn text(status: Int, own body: Str) -> Response:
   return response(status, "text/plain; charset=utf-8", body)
 
-fn json(status: Int, body: Str) -> Response:
+fn json(status: Int, own body: Str) -> Response:
   return response(status, "application/json", body)
 
 # A request header's value (the name in any case), or nil.

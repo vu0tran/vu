@@ -67,9 +67,7 @@ static void vu_jenc_Bool(vu_str *o, const bool *v) { if (*v) vu_jcat(o, "true", 
 /* NaN and the infinities have no JSON form: they become null, as in JavaScript. */
 static void vu_jenc_Float(vu_str *o, const double *v) {
     if (!isfinite(*v)) { vu_jcat(o, "null", 4); return; }
-    char b[40];
-    const char *q = vu_shortest(*v, b);
-    vu_jcat(o, q, (int64_t)strlen(q));
+    vu_str_cat_float(o, *v);
 }
 #define VU_JSON_DEPTH 1000
 typedef struct {

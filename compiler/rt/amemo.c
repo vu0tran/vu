@@ -16,7 +16,7 @@ static inline uint64_t vu_am_bytes(uint64_t h, const uint8_t *p, int64_t n) {
 }
 static inline uint64_t vu_am_dbits(double d) { uint64_t w; memcpy(&w, &d, 8); return w; }
 /* (never 0: an entry whose hash is 0 is empty) */
-static inline uint64_t vu_am_fin(uint64_t h) { h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33; return h | 1; }
+static inline uint64_t vu_am_fin(uint64_t h) { h ^= h >> 33; h *= 0x9E3779B97F4A7C15ull; h ^= h >> 33; return h | 1; }
 static uint8_t *vu_am_keep(const void *p, int64_t n) {
     if (n <= 0) return NULL;
     uint8_t *q = (uint8_t *)malloc((size_t)n);
@@ -28,19 +28,19 @@ static inline bool vu_am_same(const uint8_t *a, int64_t an, const void *b, int64
     return an == bn && (an == 0 || memcmp(a, b, (size_t)an) == 0);
 }
 static vu_str vu_am_str(const uint8_t *p, int64_t n) { vu_str r = {0}; if (n > 0) vu_str_cat_bytes(&r, p, n); return r; }
-/* A cache's header: lookups and hits in the current window, and where the window ends */
+/* A cache's header: misses (look) and hits in the current window, and where the window ends */
 typedef struct vu_am_reg vu_am_reg;
 typedef struct { uint64_t look, hit, win, mask; uint32_t thr; vu_am_reg *reg; } vu_am_hdr;
 /* Whether the window just ended with too few hits (thr: the hits needed per 65536 lookups) */
 static bool vu_am_window(vu_am_hdr *h) {
-    if (h->hit * 65536u < h->look * (uint64_t)h->thr) return true;
+    if (h->hit * 65536u < (h->look + h->hit) * (uint64_t)h->thr) return true;
     h->look = h->hit = 0;
     return false;
 }
 /* VU_MEMO_DEBUG=1: say when a cache turns off */
 static void vu_am_note_off(const char *name, const vu_am_hdr *h) {
     const char *d = getenv("VU_MEMO_DEBUG");
-    if (d && *d == '1') fprintf(stderr, "vu: memo: %s turned off: %llu hits in %llu lookups\n", name, (unsigned long long)h->hit, (unsigned long long)h->look);
+    if (d && *d == '1') fprintf(stderr, "vu: memo: %s turned off: %llu hits in %llu lookups\n", name, (unsigned long long)h->hit, (unsigned long long)(h->look + h->hit));
 }
 /* Whether this call is past the first 64th of the stack it runs on (vu_t_lo..vu_t_hi: this thread's, or
    this task's): a cached function then calls its body directly (see memo_pass). On one thread the

@@ -1,0 +1,68 @@
+# attack: restrict data pointers: a closure reading the list the loop writes, a par loop, pushes between inner loops, rows of a list of lists (the same row twice, two rows that can be the same), for var over structs holding lists
+# expect: output 48.000 75.000 127.000 370.000 310.000
+type Box:
+  items: [Float]
+  w: Float
+
+fn apply(f: fn(Int) -> Float, var out: [Float]):
+  for i in 0..out.len:
+    out[i] = f(i) + out[i]
+
+fn scale(xs: [Float], var out: [Float]):
+  par for i in 0..xs.len:
+    out[i] = xs[i] * 1.5 + 0.25
+
+fn rows(var m: [[Float]], k: Int):
+  let n = m.len
+  for i in 0..n:
+    for j in 0..m[i].len:
+      m[i][j] = m[i][j] + m[k][j] * 0.5
+
+fn same_row(var m: [[Float]], i: Int, k: Int):
+  for j in 0..m[i].len:
+    m[i][j] += m[k][j]
+
+fn main():
+  let n = arg(1, 12)
+  var xs: [Float] = []
+  for i in 0..n: xs.push(float(i * 5 % 7) * 0.5)
+  var out = [1.0] * n
+  apply(fn(i) => xs[i] * 2.0, &out)
+  var t1 = 0.0
+  for v in out: t1 += v
+  var o2 = [0.0] * n
+  scale(out, &o2)
+  var t2 = 0.0
+  for v in o2: t2 += v
+  # pushes between inner loops
+  var grow: [Float] = [1.0, 2.0]
+  var acc = [0.0] * 40
+  for r in 0..6:
+    grow.push(float(r) + 0.5)
+    for i in 0..grow.len:
+      acc[i] = acc[i] + grow[i] * 2.0
+  var t3 = 0.0
+  for v in acc: t3 += v
+  var m: [[Float]] = []
+  for i in 0..5:
+    var row: [Float] = []
+    for j in 0..4: row.push(float(i * 4 + j))
+    m.push(row)
+  rows(&m, 2)
+  same_row(&m, 1, 1)
+  same_row(&m, 3, 0)
+  var t4 = 0.0
+  for row in m:
+    for v in row: t4 += v
+  var bs: [Box] = []
+  for i in 0..4:
+    var it: [Float] = []
+    for j in 0..5: it.push(float(i + j))
+    bs.push(Box(it, float(i) + 1.0))
+  for var b in bs:
+    for j in 0..b.items.len:
+      b.items[j] = b.items[j] * b.w + b.items[0]
+  var t5 = 0.0
+  for b in bs:
+    for v in b.items: t5 += v
+  print("{t1:.3} {t2:.3} {t3:.3} {t4:.3} {t5:.3}")

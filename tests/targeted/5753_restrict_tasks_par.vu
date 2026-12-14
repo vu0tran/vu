@@ -1,0 +1,65 @@
+# attack: restrict data pointers: tasks filling lists they own, a par loop writing two lists from one, a for loop over a list with an inner loop reading it and writing another, a field view (let y = s.field), lists of structs
+# expect: output 256.5000 915.0000 8930.2500 714.0000 49.9352
+type P:
+  x: Float
+  v: Float
+
+type Hold:
+  vals: [Float]
+  outs: [Float]
+
+fn fill(k: Int, n: Int) -> [Float]:
+  var out = [0.0] * n
+  var tmp = [1.0] * n
+  for i in 0..n:
+    out[i] = tmp[i] * float(k) + float(i)
+    tmp[i] = out[i] * 0.5
+  for i in 0..n:
+    out[i] += tmp[n - 1 - i]
+  return out
+
+fn worker(k: Int, n: Int, own out: Chan[[Float]]):
+  out.send(fill(k, n))
+
+fn two(xs: [Float], var a: [Float], var b: [Float]):
+  par for i in 0..xs.len:
+    a[i] = xs[i] + 1.0
+    b[i] = xs[i] * a[i]
+
+fn step(var ps: [P], dt: Float):
+  for i in 0..ps.len:
+    ps[i].x += ps[i].v * dt
+    ps[i].v -= ps[i].x * dt
+
+fn main() throws:
+  let n = arg(1, 9)
+  let c1: Chan[[Float]] = chan(1)
+  let c2: Chan[[Float]] = chan(1)
+  spawn worker(2, n, c1)
+  spawn worker(3, n, c2)
+  let f1 = c1.recv()?
+  let f2 = c2.recv()?
+  var s1 = 0.0
+  for i in 0..n: s1 += f1[i] * 2.0 + f2[i]
+  var a = [0.0] * n
+  var b = [0.0] * n
+  two(f1, &a, &b)
+  var s2 = 0.0
+  for i in 0..n: s2 += a[i] + b[i]
+  var ys = [0.0] * n
+  for x in f2:
+    for i in 0..n:
+      ys[i] = ys[i] + x * f2[i]
+  var s3 = 0.0
+  for v in ys: s3 += v
+  var h = Hold(f1, [0.0] * n)
+  let vs = h.vals
+  var s4 = 0.0
+  for i in 0..vs.len:
+    s4 += vs[i] * h.vals[n - 1 - i]
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(float(i), 1.0))
+  for _ in 0..5: step(&ps, 0.125)
+  var s5 = 0.0
+  for p in ps: s5 += p.x - p.v
+  print("{s1:.4} {s2:.4} {s3:.4} {s4:.4} {s5:.4}")
