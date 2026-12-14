@@ -1,0 +1,14 @@
+type Row:
+  dept: Str
+  id: Int
+
+fn main():
+  let n = arg(1, 800000)
+  var rows: [Row] = []
+  let names = ["design", "engineering", "sales", "marketing", "support", "finance", "operations"]
+  for i in 0..n: rows.push(Row(names[(i * 13) % names.len], i))
+  rows.sort(key: fn(r) => r.dept)
+  var h = 0
+  for r in rows: h = h *% 31 +% r.id
+  let result = h
+  print("{result}")

@@ -1,0 +1,30 @@
+# attack: split(...).len against the pieces' count, one-byte replace (dense and sparse, matches at the ends) against join of split, and upper/lower of owned temporaries against borrowed strings, on generated ASCII and Unicode text
+# expect: output ok
+fn text(n: Int, seed: Int, alpha: [Str]) -> Str:
+  var s = ""
+  var x = seed
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    s += alpha[x % alpha.len]
+  return s
+
+fn main():
+  var bad = 0
+  let alphas = [["a", ",", " ", "\t", "🌱"], [",", ",", ",", "b"], ["a", "b", "ß", "İ", "Σ", "é", "Z", "q"]]
+  for ai in 0..alphas.len:
+    for n in [0, 1, 15, 16, 63, 64, 65, 200, 5000]:
+      for seed in [1, 2, 3]:
+        let s = text(n, seed + ai * 10, alphas[ai])
+        for sep in [",", "aa", ",,", "🌱", "a,", " "]:
+          let parts = s.split(sep)
+          if s.split(sep).len != parts.len: bad += 1
+        let words = s.split()
+        if s.split().len != words.len: bad += 1
+        for pair in [[",", ";"], ["a", "b"], ["b", "b"], [" ", "_"]]:
+          let want = pair[1].join(s.split(pair[0]))
+          if s.replace(pair[0], pair[1]) != want: bad += 1
+        let u = s.upper()
+        let l = s.lower()
+        if (s + "").upper() != u or (s + "").lower() != l: bad += 1
+        if (s + "x").upper() != u + "X" or ("Q" + s).lower() != "q" + l: bad += 1
+  print("ok" if bad == 0 else "bad {bad}")

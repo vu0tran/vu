@@ -3578,6 +3578,27 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
        no longer than old fits in s's size; a one-byte old is counted first (16 bytes at a time). */
     const uint8_t *p = old->len <= s->len ? (const uint8_t *)vu_memmem(s->data, (size_t)s->len, old->data, (size_t)old->len) : NULL;
     if (!p) { vu_str_cat_bytes(&r, s->data, s->len); return r; }
+    /* Specialize after the first match. A one-byte substitution preserves
+       every offset, so a dense run is a single vector pass. Keep sparse or
+       short tails on the normal search/copy path. */
+    if (old->len == 1 && nw->len == 1 && s->len >= 64) {
+        int64_t start = p - s->data;
+        uint8_t from = old->data[0], to = nw->data[0];
+        if (s->len - start >= 64 && memchr(p+1, from, 63)) {
+            vu_str_reserve(&r, s->len);
+            if (start) memcpy(r.data, s->data, (size_t)start);
+            vu_b16 match = vu_b16_splat(from), delta = vu_b16_splat((uint8_t)(from ^ to));
+            int64_t at = start;
+            for (; s->len - at >= 16; at += 16) {
+                vu_b16 block = vu_b16_load(s->data + at);
+                block ^= (vu_b16)(block == match) & delta;
+                memcpy(r.data + at, &block, 16);
+            }
+            for (; at < s->len; at++) r.data[at] = s->data[at] == from ? to : s->data[at];
+            r.len = s->len;
+            return r;
+        }
+    }
     int64_t room = s->len;
     if (nw->len > old->len && old->len == 1) {
         int64_t k = vu_count_byte(p, s->len - (int64_t)(p - s->data), old->data[0]), more;
@@ -3714,6 +3735,18 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *out = (vu_str){s->data ? s->data + i : NULL, end - i, -1};
     *pos = hit ? end + sep->len : -1;
     return true;
+}
+/* No piece list for text.split(...).len. Count non-overlapping delimiters
+   including adjacent and trailing ones. Whitespace mode coalesces runs. */
+static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
+    if (sep) {
+        if (!sep->len) vu_fail(line, "split() separator can't be empty");
+        return 1 + vu_str_count(s, sep);
+    }
+    int64_t pos = 0, n = 0;
+    vu_str word;
+    while (vu_split_view(s, NULL, &pos, &word, line)) n++;
+    return n;
 }
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
@@ -4376,8 +4409,58 @@ static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, in
         a = b;
     }
 }
+/* Stable counting sort for large, low-cardinality string columns. One byte
+   per row instead of two arrays of vu_kix. Borrow keys, never retain them
+   across a move. A failed probe budget or a 65th key abandons the encoding
+   before the input has been touched. */
+static int64_t *vu_dict_order(const vu_str *keys, int64_t n, bool rev) {
+    uint8_t slots[128] = {0}, order[64];
+    const vu_str *dict[64];
+    int64_t count[64] = {0}, next[64];
+    uint8_t *ids = (uint8_t *)vu_malloc((size_t)n);
+    unsigned used = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const vu_str *s = keys + i;
+        uint64_t h = (uint64_t)s->len;
+        if (s->len) h = h*31 + s->data[0]*17u + s->data[s->len/2]*7u + s->data[s->len-1];
+        unsigned j = (unsigned)h & 127u;
+        for (unsigned probes = 0; slots[j] && !vu_str_eq(s, dict[slots[j]-1]); probes++) {
+            if (probes == 3) { free(ids); return NULL; }
+            j = (j+1) & 127u;
+        }
+        if (!slots[j]) {
+            if (used == 64) { free(ids); return NULL; }
+            dict[used] = s;
+            slots[j] = (uint8_t)(used+1);
+            used++;
+        }
+        ids[i] = (uint8_t)(slots[j]-1);
+        count[ids[i]]++;
+    }
+    for (unsigned i = 0; i < used; i++) {
+        unsigned j = i;
+        while (j && (vu_str_cmp(dict[i], dict[order[j-1]]) < 0) != rev) {
+            order[j] = order[j-1];
+            j--;
+        }
+        order[j] = (uint8_t)i;
+    }
+    int64_t offset = 0;
+    for (unsigned i = 0; i < used; i++) {
+        next[order[i]] = offset;
+        offset += count[order[i]];
+    }
+    int64_t *ix = (int64_t *)vu_malloc((size_t)n * sizeof(*ix));
+    for (int64_t i = 0; i < n; i++) ix[next[ids[i]]++] = i;
+    free(ids);
+    return ix;
+}
 /* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). */
 static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
+    if (n >= 4096) {
+        int64_t *ix = vu_dict_order(keys, n, rev);
+        if (ix) return ix;
+    }
     vu_kix *p = (vu_kix *)vu_malloc((size_t)n * 2 * sizeof(vu_kix));
     for (int64_t i = 0; i < n; i++) p[i].i = i;
     vu_order_str(keys, p, p + n, n, 0, 0);
@@ -4434,6 +4517,49 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
         vu_apply_order(base, n, sz, ix);
     }
     free(p);
+}
+/* A numeric key sort followed immediately by truncate(k), on copyable rows.
+   Keep the best k in a max heap. The input position breaks ties in both directions.
+   Run every key once, left to right, before moving anything (even if a key fails). */
+static bool vu_kix_after(vu_kix a, vu_kix b) {
+    return a.k > b.k || (a.k == b.k && a.i > b.i);
+}
+static void vu_prefix_down(vu_kix *h, int64_t n, int64_t i) {
+    while (2*i+1 < n) {
+        int64_t j = 2*i+1;
+        if (j+1 < n && vu_kix_after(h[j+1], h[j])) j++;
+        if (!vu_kix_after(h[j], h[i])) return;
+        vu_kix tmp = h[j]; h[j] = h[i]; h[i] = tmp;
+        i = j;
+    }
+}
+static void vu_sort_prefix(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev, int64_t k) {
+    if (k < 1 || k > 256 || n < 16*k) {
+        vu_sort_key_num(base, n, sz, key, ctx, rev);
+        return;
+    }
+    vu_kix *h = (vu_kix *)vu_malloc((size_t)k * sizeof(*h));
+    char *a = (char *)base;
+    for (int64_t i = 0; i < n; i++) {
+        vu_kix x = {key(ctx, a + (size_t)i * sz) ^ (rev ? UINT64_MAX : 0), i};
+        if (i < k) {
+            h[i] = x;
+            if (i+1 == k) for (int64_t j = k/2; j > 0; j--) vu_prefix_down(h, k, j-1);
+        } else if (vu_kix_after(h[0], x)) {
+            h[0] = x;
+            vu_prefix_down(h, k, 0);
+        }
+    }
+    /* Copyable rows have no destructors. Only the prefix will be observed. */
+    char *buf = (char *)vu_malloc((size_t)k * sz);
+    for (int64_t j = k; j > 0; j--) {
+        memcpy(buf + (size_t)(j-1)*sz, a + (size_t)h[0].i*sz, sz);
+        h[0] = h[j-1];
+        vu_prefix_down(h, j-1, 0);
+    }
+    memcpy(base, buf, (size_t)k * sz);
+    free(buf);
+    free(h);
 }
 static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
