@@ -661,7 +661,7 @@ attacks until a whole round found nothing; CHANGELOG.md lists what each round fo
 | `vu` | the command: builds the compiler on first use, then runs it |
 | `compiler/*.vu` | the compiler, in Vu (front end, checker, C code generator, build driver) |
 | `compiler/rt/` | the C runtime: memory, strings, tasks and the scheduler, JSON, TLS |
-| `compiler/vuc_seed.c` | the compiler compiled to C, to bootstrap from |
+| `compiler/vuc_seed.c` and `compiler/vuc_seed_tail.h` | the compiler compiled to C, to bootstrap from |
 | `compiler/build.sh` | rebuilds the compiler and checks the fixed point |
 | `std/` | the standard library modules written in Vu |
 | `examples/` | the benchmark programs and a JSON parser |

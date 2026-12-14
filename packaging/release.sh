@@ -38,7 +38,7 @@ if [ -n "$march" ] && [ -f compiler/vuc.vu ] && grep -q -- '--pgo' compiler/rt/h
     --pgo "check $r/ts/vlint.vu" --pgo "check $r/knip/vknip.vu" --pgo "check $r/golint/main.vu"); }
   pgo "${VU_PGO_CC:-$cc}" || { [ "${VU_PGO_CC:-$cc}" != "$cc" ] && echo "release: no profile-guided build with $VU_PGO_CC; with $cc" && pgo "$cc"; } \
     || { echo "release: the profile-guided build failed"; exit 1; }
-  cmp -s "$t/vuc.c" compiler/vuc_seed.c || { echo "release: compiler/vuc.vu doesn't make the seed's C"; exit 1; }
+  compiler/seed.sh check "$t/vuc.c" compiler || { echo "release: compiler/vuc.vu doesn't make the seed's C"; exit 1; }
   [ "$("$t/vuc" run "$t/hello.vu")" = ok ] || { echo "release: the profile-guided compiler can't run a program"; exit 1; }
   mv "$t/vuc" compiler/vuc
 fi

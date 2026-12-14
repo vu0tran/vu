@@ -22,7 +22,7 @@ if cmp -s "$work/2.c" "$work/3.c"; then echo "ok   fixed point ($(wc -l <"$work/
 # the same compiler
 ./vuc build vuc.vu -o "$work/sp" || exit 1
 if VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true timeout 600 "$work/sp" build vuc.vu -o "$work/s5" --emit-c "$work/5.c" >/dev/null 2>&1 && cmp -s "$work/3.c" "$work/5.c"; then echo "ok   the compiler with its loops on threads builds the same compiler"; else echo "FAIL the compiler with its loops on threads doesn't build the same compiler"; fail=1; fi
-if cmp -s "$work/2.c" vuc_seed.c; then echo "ok   compiler/vuc_seed.c is up to date"; else echo "FAIL compiler/vuc_seed.c is stale: run compiler/build.sh"; fail=1; fi
+if ./seed.sh check "$work/2.c" .; then echo "ok   compiler/vuc_seed.c is up to date"; else echo "FAIL compiler/vuc_seed.c is stale: run compiler/build.sh"; fail=1; fi
 ${CC:-cc} -std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O1 vuc_seed.c -o "$work/seed" -lm
 VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true "$work/seed" build vuc.vu -o "$work/s4" --emit-c "$work/4.c" >/dev/null 2>&1
 if cmp -s "$work/2.c" "$work/4.c"; then echo "ok   the seed alone builds the same compiler"; else echo "FAIL the seed doesn't rebuild the compiler"; fail=1; fi

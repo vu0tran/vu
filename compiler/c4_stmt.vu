@@ -785,6 +785,64 @@ fn prefix_receiver(s: Node, method: Str) -> Str:
   if f.k != "field" or f.name != method or f.kids.len != 1 or f.kids[0].k != "name": return ""
   return f.kids[0].name
 
+# Single consumer of an immutable split. Only a literal delimiter and a
+# direct string variable can move across the declaration. A reference to
+# either binding inside the body keeps the original snapshot semantics.
+fn stream_pair(var g: G, b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if i + 1 >= b.kids.len or st.flag or st.ty != "" or st.op != "" or st.kids.len != 1: return false
+  let e = st.kids[0]
+  if e.k != "call" or e.kids[0].k != "field" or e.kids[0].name != "split": return false
+  let r = e.kids[0].kids[0]
+  if r.k != "name" or r.name == st.name or not split_call(&g, e): return false
+  let v = lookup(g, r.name)
+  if v < 0 or g.vars[v].mutable or not place(&g, r).ok: return false
+  if e.kids.len == 2:
+    let a = e.kids[1].kids[0]
+    if a.k != "str" or not all_text(a) or text_of(a) == "": return false
+  let loop = b.kids[i + 1]
+  if loop.k != "each" or loop.flag or not lix_is(loop.kids[0], st.name): return false
+  if names_node(loop.kids[1], st.name) or names_node(loop.kids[1], r.name): return false
+  for j in i + 2..b.kids.len:
+    if names_node(b.kids[j], st.name): return false
+  return true
+
+# A local list that is only appended to between identical checked sums.
+# Cache the last successful prefix, preserving the original addition order.
+fn prefix_enter(var g: G, loop: Node, var decls: [Str]) -> Int:
+  if g.lean or g.workload_off or g.par_on or loop.is_par or loop.k != "range" or loop.kids.len != 3: return 0
+  let b = loop.kids[2]
+  for i in 1..b.kids.len:
+    let lp = b.kids[i]
+    if lp.k != "each" or lp.flag or lp.name2 != "" or lp.id <= 0 or lp.id in g.prefix_sums: continue
+    if lp.kids[0].k != "name" or lp.kids[1].kids.len != 1: continue
+    let xs = lp.kids[0].name
+    let init = b.kids[i - 1]
+    if init.k != "let" or not init.flag or init.kids.len != 1 or init.ty != "" or init.op != "": continue
+    if init.kids[0].k != "int" or init.kids[0].big or init.kids[0].ival != 0: continue
+    let add = lp.kids[1].kids[0]
+    if add.k != "assign" or add.op != "+=" or not lix_is(add.kids[0], init.name) or not lix_is(add.kids[1], lp.name): continue
+    let v = lookup(g, xs)
+    if v < 0 or xs == loop.name or g.vars[v].kind != "local" or g.vars[v].ty != "[Int]" or not g.vars[v].mutable: continue
+    var ok = true
+    var pushed = false
+    for j in 0..b.kids.len:
+      let st = b.kids[j]
+      if st.name == xs or has_str(st.names, xs): ok = false
+      if j == i or not names_node(st, xs): continue
+      if prefix_receiver(st, "push") != xs: ok = false
+      else:
+        pushed = true
+        let call = st.kids[0]
+        for k in 1..call.kids.len:
+          if names_node(call.kids[k], xs): ok = false
+    if ok and pushed:
+      let state = tmp(&g)
+      decls.push("int64_t " + state + "_sum = 0, " + state + "_seen = 0; /* append-only prefix */")
+      g.prefix_sums[lp.id] = state
+      return lp.id
+  return 0
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -864,6 +922,7 @@ fn stmts(var g: G, b: Node) -> Bool:
         any = true
       pf_cs.push(c)
     if not any: pf_cs = []
+  var streamed = -1
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -917,7 +976,19 @@ fn stmts(var g: G, b: Node) -> Bool:
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
     hoist_tries(&g, st)
-    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
+    if i == streamed:
+      var direct = copy_node(st)
+      direct.kids[0] = copy_node(b.kids[i - 1].kids[0])
+      pm_note(&g, st.line, "one consumer of split, stream pieces without a list")
+      div = each_split(&g, direct)
+    elif st.k == "let" and not g.lean and not g.workload_off and not g.par_on and stream_pair(&g, b, i):
+      streamed = i + 1
+      let lt = reg(&g, "[Str]")
+      let cn = var_cname(&g, st.name)
+      let v = new_var(&g, st.name, lt, cn, "local", false, false, st.line)
+      declare(&g, v)
+      emit(&g, ct(g, lt) + " " + cn + " = {{0}}; /* streamed split */")
+    elif g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
       div = fj_lets(&g, st, b.kids[i + 1], st, false)
     elif g.fj_first.len > 0 and st.id in g.fj_first and i + 2 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|m"):
       div = fj_lets(&g, st, b.kids[i + 2], b.kids[i + 1], true)
@@ -1763,6 +1834,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     var ph: [Int] = []
     var decls: [Str] = []
     if g.ph_pure.len > 0 and not n.is_par and not g.par_on: ph = ph_enter(&g, n, &decls)
+    let prefix = prefix_enter(&g, n, &decls)
     let wrap = decls.len > 0
     if wrap:
       open(&g, "{{")
@@ -1774,6 +1846,7 @@ fn stmt(var g: G, n: Node) -> Bool:
       rep_leave(&g, pushed)
     elif k == "range": d = s_range(&g, n)
     else: d = s_each(&g, n)
+    if prefix != 0: g.prefix_sums.remove(prefix)
     if ph.len > 0: ph_leave(&g, n, ph)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
@@ -9641,7 +9714,7 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
   if map_copy(&g, n): return false
-  if each_as_range(&g, n): return false
+  if not (n.id in g.prefix_sums) and each_as_range(&g, n): return false
   if g.lix.len > 0:
     let lr = lix_each(&g, n)
     if lr > 0: return lr == 2
@@ -9708,7 +9781,15 @@ fn s_each(var g: G, n: Node) -> Bool:
   if is_map: presize(&g, n, n.kids[1], "(uint64_t)" + lp + "->live")
   else: presize(&g, n, n.kids[1], "(uint64_t)" + ln)
   let before = snapshot(g)
-  open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
+  var start = "0"
+  var acc = ""
+  let prefix = g.prefix_sums.get(n.id, "")
+  if prefix != "":
+    acc = var_lv(g, lookup(g, n.kids[1].kids[0].kids[0].name))
+    start = prefix + "_seen"
+    emit(&g, acc + " = " + prefix + "_sum;")
+    rep_note(&g, "append-only Int list, sum only newly appended elements")
+  open(&g, "for (int64_t " + ix + " = " + start + "; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)
   # (an Int, Byte or Bool key: the entry's key copied out and its value's place, which every layout
   # serves, the values-only one included, where a key is its bucket's number: rt/map_ic.c)
@@ -9770,6 +9851,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
+  if prefix != "": emit(&g, prefix + "_sum = " + acc + "; " + prefix + "_seen = " + ln + ";")
   let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)

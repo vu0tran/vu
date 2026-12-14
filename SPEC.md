@@ -86,6 +86,16 @@ value it holds fits, and widened in place by the first value that doesn't. What 
 is the same (values, lengths, checks, their messages and their order); only time and memory change.
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
+`vu build app.vu --explain` prints the application loop report on stderr while building.
+It describes checks, optimization choices and conditions for adaptive execution. Actual
+scheduling depends on runtime measurements.
+
+When a range loop pushes onto a local Int list, resets a local sum to zero and adds each
+element in order, the compiler can reuse the previous prefix. Only new entries need checked
+addition. The first sum includes preexisting elements. Other mutations or references in the
+outer loop disable this transformation. Set `VU_WORKLOAD=off` at build time to compare
+without this optimization and the single-use split optimization.
+
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
 
@@ -2091,6 +2101,10 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 
 - Whitespace means ASCII whitespace (space, tab, newline, carriage return, vertical tab, form
   feed). `strip(chars)` removes bytes, which is the same as Python's characters for ASCII.
+- In optimized builds, an immutable `let parts = s.split(",")` followed immediately by its only
+  consumer, `for part in parts:`, can stream each piece without allocating a list. This requires
+  a simple immutable source and an omitted or nonempty literal separator. The body must not
+  reference the original string or list.
 - `s.split(sep)` with an empty `sep` stops the program, as Python raises an error.
 - **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (and `s.split()`, `s.chars()`)
   makes no list: each piece is read where it is in `s`. `let parts = s.split(sep)` keeps the pieces

@@ -5819,7 +5819,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if not versions:
     g.vdepth = 1000
     g.tile_mute = 1000
-  g.rep_on = check_report == "on"
+  let explain = check_report == "explain"
+  if explain: check_report = ""
+  g.workload_off = os.env("VU_WORKLOAD") == "off"
+  g.rep_on = check_report == "on" or explain
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
   if g.ety_on: g.ety_cands = soa_cand_lists(items)
@@ -5858,6 +5861,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
+      g2.rep_on = explain
+      g2.workload_off = g.workload_off
       g2.pm_off = g.pm_off
       g2.pm_offk = g.pm_offk + ""
       g2.oc_off = g.oc_off
@@ -5902,7 +5907,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     swap(&ln, &clines[i])
     cpre.push(ln)
   var csrc = join(cpre, "\n")
-  if g.rep_on:
+  if explain:
+    let notes = rep_text(g, stdd)
+    if notes != "": eprint(notes)
+    else: eprint("No application loops to explain.")
+  elif g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
@@ -9630,6 +9639,7 @@ fn main(fs: Fs, os: Os):
   var wasm = false
   var profile = false
   var lib = false
+  var explain = false
   var checks = false
   var index = false
   var caps = false
@@ -9677,6 +9687,9 @@ fn main(fs: Fs, os: Os):
       i += 2
     elif a == "--memo-instrument" and cmd == "build":
       memo_instr = true
+      i += 1
+    elif a == "--explain" and cmd == "build":
+      explain = true
       i += 1
     elif a == "--checks" and cmd == "check":
       checks = true
@@ -9791,6 +9804,7 @@ fn main(fs: Fs, os: Os):
         fail_early(path, json, 0, e)
         exit(1)
   var report = ""
+  if explain: report = "explain"
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
