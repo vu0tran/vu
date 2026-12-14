@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## gcc 13's audit: const before a pointer type, a designated initializer (branch vu-warn)
+
+The Linux gate (#77) audits the generated C with gcc 13 and `-Wall -Wextra`, and found three kinds of
+warnings in main that gcc 14 on macOS doesn't report:
+
+- `==` on a recursive enum (2980): `vu_eq_O_E_Expr(const T_Expr* *a, ...)` was passed a field's address,
+  `T_Expr* const *`: incompatible pointer types, which newer gcc makes an error. The const now follows
+  the type (`T_Expr* const *a`), in the equality and copy functions and a map value's lookup.
+- A sort key on an optional struct (2799): `*(const T_Q* *)x` made the pointer point to const, and the
+  call discarded that. Now `*(T_Q* const *)x`.
+- `from_json` (392, 1542, 1661, 1668): the parser state's `views` was set by a designated initializer
+  after positional ones, which gcc 13 reports as missing initializers. Now positional.
+
+Checked: the C of those tests now has the corrected types; run_quick eq/json/sort/optchain/uf_/ftl
+passed (100). gcc 14 doesn't warn on the old C either, so the warnings' absence is checked only by
+Linux CI.
+
 ## Releases
 
 **0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,
