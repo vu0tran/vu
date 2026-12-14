@@ -1,0 +1,8 @@
+# attack: split count must still reject an empty separator
+# expect: panic split() separator can't be empty
+fn fields(s: Str, sep: Str) -> Int:
+  return s.split(sep).len
+
+fn main():
+  let result = fields("abc", "")
+  print("{result}")

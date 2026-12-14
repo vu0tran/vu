@@ -775,6 +775,16 @@ fn mentions(e: Node, name: Str) -> Bool:
     if mentions(k, name): return true
   return false
 
+# Only adjacent expression statements on the same bare list. Both calls still go
+# through ordinary type/ownership checks, and truncate still drops the suffix.
+fn prefix_receiver(s: Node, method: Str) -> Str:
+  if s.k != "exprstmt" or s.kids.len != 1: return ""
+  let c = s.kids[0]
+  if c.k != "call" or c.kids.len < 2: return ""
+  let f = c.kids[0]
+  if f.k != "field" or f.name != method or f.kids.len != 1 or f.kids[0].k != "name": return ""
+  return f.kids[0].name
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -862,6 +872,14 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
+    if not g.lean and i + 1 < b.kids.len and st.k == "exprstmt":
+      let xs = prefix_receiver(st, "sort")
+      if xs != "" and prefix_receiver(b.kids[i + 1], "truncate") == xs:
+        let tr = b.kids[i + 1].kids[0]
+        if tr.kids.len == 2 and tr.kids[1].kids.len == 1:
+          let lim = tr.kids[1].kids[0]
+          if lim.k == "int" and not lim.big and lim.ival > 0 and lim.ival <= 256:
+            g.sort_keep[st.kids[0].id] = lim.ival
     g.rest[g.rest.len - 1].idx = i
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true

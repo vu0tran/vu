@@ -1,0 +1,7 @@
+fn main():
+  let n = arg(1, 1000000)
+  var s = ""
+  for i in 0..n: s += "abc,def,ghi,jkl,"
+  let out = s.replace(",", "|")
+  let result = out.count("|")
+  print("{result}")

@@ -1,0 +1,9 @@
+fn fields(s: Str) -> Int:
+  return s.split(",").len
+
+fn main():
+  let n = arg(1, 200000)
+  var s = ""
+  for i in 0..n: s += "one,two,,"
+  let result = fields(s)
+  print("{result}")
