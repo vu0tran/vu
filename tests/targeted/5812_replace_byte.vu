@@ -1,0 +1,17 @@
+# attack: dense one-byte substitutions with misaligned tails, NULs, and unchanged sparse inputs
+# expect: output ok
+fn main():
+  for n in 0..161:
+    var s = "header!"
+    var want = "header!"
+    for i in 0..n:
+      if i % 3 == 0:
+        s += "x"
+        want += "\0"
+      else:
+        s += "A"
+        want += "A"
+    if s.replace("x", "\0") != want or want.replace("\0", "x") != s or s.replace("A", "A") != s or s.replace("z", "y") != s:
+      print("bad")
+      return
+  print("ok")
