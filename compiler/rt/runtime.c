@@ -3578,6 +3578,27 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
        no longer than old fits in s's size; a one-byte old is counted first (16 bytes at a time). */
     const uint8_t *p = old->len <= s->len ? (const uint8_t *)vu_memmem(s->data, (size_t)s->len, old->data, (size_t)old->len) : NULL;
     if (!p) { vu_str_cat_bytes(&r, s->data, s->len); return r; }
+    /* Specialize after the first match. A one-byte substitution preserves
+       every offset, so a dense run is a single vector pass. Keep sparse or
+       short tails on the normal search/copy path. */
+    if (old->len == 1 && nw->len == 1 && s->len >= 64) {
+        int64_t start = p - s->data;
+        uint8_t from = old->data[0], to = nw->data[0];
+        if (s->len - start >= 64 && memchr(p+1, from, 63)) {
+            vu_str_reserve(&r, s->len);
+            if (start) memcpy(r.data, s->data, (size_t)start);
+            vu_b16 match = vu_b16_splat(from), delta = vu_b16_splat((uint8_t)(from ^ to));
+            int64_t at = start;
+            for (; s->len - at >= 16; at += 16) {
+                vu_b16 block = vu_b16_load(s->data + at);
+                block ^= (vu_b16)(block == match) & delta;
+                memcpy(r.data + at, &block, 16);
+            }
+            for (; at < s->len; at++) r.data[at] = s->data[at] == from ? to : s->data[at];
+            r.len = s->len;
+            return r;
+        }
+    }
     int64_t room = s->len;
     if (nw->len > old->len && old->len == 1) {
         int64_t k = vu_count_byte(p, s->len - (int64_t)(p - s->data), old->data[0]), more;
