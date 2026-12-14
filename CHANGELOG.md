@@ -12392,6 +12392,36 @@ build.sh reached a fixed point at every commit.
   is macOS arm64 asm, and the rest is plain C.
 
 The whole targeted suite (tests/run_targeted.sh) passed 1,792 programs with 0 failures.
+**Also: C called inside a par loop was no longer stopped** (found by #77's Linux gate: ffi tests 09, 37 and
+46 exited 0). A par loop's body is its own `noinline` function, and `c_fn_name` took the name before
+the signature's first `(`: `__attribute__` for that function. So the body was missing from
+`ffi_reach`'s call graph, and the functions it called were marked `VU_FFI_OFF`. `c_fn_name` now skips
+attributes. On this Mac (built without leak detection, which Apple's ASan lacks): the 11 par tests of
+tests/ffi (09, 37-46) give what their headers expect; run_ffi's check of which functions keep the
+check passes; run_quick autopar/parpipe/memo passed. The memo cache's base names come from the same
+function and were wrong the same way for noinline functions.
+
+**Also: test 5601 fixed (the test, not the runtime).** It failed once on ARM64 Linux (#87's CI) with
+`400210941 49804059` for `30000 449985000`: the two add up to the same total. Each consumer sent its
+total and then its count on one shared channel, so two consumers ending at once could interleave and
+main paired one's total with another's. The count now has a channel of its own. Ran 3 times at 4
+threads and in run_quick: exact.
+
+**Also: par loops' pool sized by the cores the program may use.** The pool (and vu_kthreads) took
+`sysconf(_SC_NPROCESSORS_ONLN)` when neither OMP_NUM_THREADS nor VU_THREADS was set, while task threads
+already read the affinity mask. Under `taskset`, or in a container whose cpuset holds 2 of 64 cores,
+a par loop started 64 threads that took turns on 2 cores. Now both read `sched_getaffinity` on Linux
+(`vu_cores`), the cores online elsewhere. Found while pinning bench/compare.sh's threaded benchmarks
+for the Linux runs. Checked here: builds, run_quick autopar/parpipe/parred/unordered passed, gcc 14
+audit clean. The new run_cli.sh check (a par program's Threads in /proc: all cores unpinned, 2 under
+`taskset -c 0,1`) runs only on Linux, so CI is its first run.
+
+**Also: gcc 13's `-Wtype-limits` in Int-key maps.** #77's audit, now printing the C line, showed it:
+`vu_mpf_grow` compares with `VU_IPF_BYTES`, which folds to a constant 0 on that runner, and gcc 13 warns
+that `x >= 0` always holds (on 1045, 1047, 1050 and 1058). The limit is read into a `const` variable
+first; the code is the same. gcc 14 here doesn't warn on either version, so only the Linux audit
+confirms it. run_quick dense_map/map_: passed.
+
 ## Round 14C: the IndVarSimplify bug (branch vu-r14c)
 
 Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
@@ -18849,3 +18879,24 @@ Checked: vuredis's C under gcc 14 with the gate's warning flags, 12 self-compari
 the compiler rebuilds to a fixed point; new test 5620 (a negative start still panics with the same
 message; normal starts give Python's values); `run_quick.sh` over scan, while_, loop_idx, guard and
 lt_: 86 passed. Not checked: the full gate, and Linux's differential suite.
+## Parallel loops' C builds without Vu's pool (branch vu-rsite)
+
+A program with an automatic parallel sum, search, pipeline or map emitted C that compiled only with
+`-DVU_PAR` (vu build's own flags): the helpers those loops call (`vu_red_nch_s`, `vu_par_run_try`,
+`vu_par_run_pipe`, `vu_find_hit`, `vu_pipe_n` and seven more) and the `vu_rsite` type were defined only
+in the runtime's VU_PAR block. A plain cc of `--emit-c` output failed (tests/run_macos.sh, zig's cross
+build to macOS: 8 of 16 builds, found by the Linux gate on CI, #77), and under `-fopenmp` without
+VU_PAR, as run_differential.sh audits the C, the calls had no declaration: gcc 13 (Ubuntu 24.04) warns
+about that rather than stopping, which likely accounts for much of that suite's "with C warnings" count
+on Linux (not yet checked there). Now: `vu_rsite` is defined outside the block, and outside VU_PAR (or
+under _OPENMP) single-thread versions run the loop's one chunk in order, as it is written; the
+`vu_par_run` fallback's guard matches.
+
+Checked: the C of every parallel-loop test (318 targeted tests with par, autopar, unordered, pipe,
+red or find in the name, valid/par.vu) and the examples, built with plain clang and no VU_PAR, run
+against vu build's binary: 250 same output and exit code, 6 different, all explained: four unordered
+Float sums (allowed to differ in the last bits; without the pool they come out as the loop is
+written), mandelbrot (the comparison build lacked vu's -ffp-contract=off; identical with it), and
+326_net_par (os.sleep inside a par loop is stopped through the pool's per-thread state; without the
+pool the loop runs in order and the check doesn't fire). Before the change, 78 of them didn't build.
+The compiler rebuilds to a fixed point. Not run: the full gate, Linux.

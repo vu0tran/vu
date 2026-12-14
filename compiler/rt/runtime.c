@@ -373,6 +373,44 @@ VU_G __thread char *vu_lib_msg;
 #else
 #define vu_lib_on() (vu_lib_jmp != NULL)
 #endif
+/* A par site's record of its last tries (vu_red_nch_s): outside the VU_PAR block, since every program
+   with an automatic parallel sum names it in a static of its own, also where its C is built without
+   Vu's pool (a plain cc of --emit-c output, as tests/run_macos.sh does with zig), where that block
+   isn't compiled and the type was missing. */
+typedef struct { uint32_t pp16, quits, skips, busy; bool rec; } vu_rsite;
+#if !defined(VU_PAR) || defined(_OPENMP)
+/* The automatic sums' and searches' helpers where the C is built without Vu's pool: one chunk, run in
+   order on this thread, as the loop is written (the pool's versions are in the VU_PAR block below).
+   Without these a plain cc of such a program's C stopped at calls it had no declaration of, and gcc 13
+   with -fopenmp only warned about them, which the differential suite's audit counted. */
+static inline int64_t vu_red_nch_s(vu_rsite *s, int64_t a, int64_t b) { (void)s; return b <= a ? 0 : 1; }
+static inline int64_t vu_red_lo(int64_t a, int64_t b, int64_t c, int64_t nch) {
+    uint64_t s = (uint64_t)b - (uint64_t)a;
+    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)s * (uint64_t)c / (uint64_t)nch));
+}
+static inline bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {
+    unsigned __int128 t = s < 0 ? (unsigned __int128)0 - (unsigned __int128)(__int128)s : (unsigned __int128)s;
+    for (int64_t i = 0; i < n; i++) t += (uint64_t)pa[i];
+    return t <= (unsigned __int128)INT64_MAX;
+}
+static inline int64_t vu_red_s0(int64_t s, const int64_t *ps, int64_t c) { (void)s; (void)ps; (void)c; return 0; }
+static inline int64_t vu_red_aadd(int64_t a, int64_t t) {
+    uint64_t u = t < 0 ? 0 - (uint64_t)t : (uint64_t)t, r = (uint64_t)a + u;
+    return (a < 0 || r > (uint64_t)INT64_MAX) ? -1 : (int64_t)r;
+}
+static inline bool vu_red_ok(void) { return true; }
+static inline void vu_par_run_try(void (*fn)(void *, uint64_t, uint64_t), void *ctx, uint64_t cnt, void *top) { (void)top; if (cnt) fn(ctx, 0, cnt); }
+static inline void vu_par_run_try_ck(void (*fn)(void *, uint64_t, uint64_t), void *ctx, uint64_t cnt, uint64_t ck, void *top) { (void)ck; (void)top; if (cnt) fn(ctx, 0, cnt); }
+static inline void vu_par_run_pipe(void (*fn)(void *, uint64_t, uint64_t), void *ctx, uint64_t cnt, void *top) { (void)top; if (cnt) fn(ctx, 0, cnt); }
+/* (a pipeline's pass count, a search's lowest hit, how deep in sums: the pool's per-thread state, here
+   plain statics of one thread; a map's chunks run as its loop is written, vu_in_lib's way) */
+static int64_t vu_pipe_n;
+static int vu_red_deep_fb;
+static inline int vu_red_enter(void) { return vu_red_deep_fb++; }
+static inline void vu_red_leave(int *was) { vu_red_deep_fb = *was; }
+static inline void vu_find_hit(int64_t *best, int64_t c) { if (c < *best) *best = c; }
+static inline bool vu_in_lib(void) { return true; }
+#endif
 #if defined(VU_PAR) && !defined(_OPENMP)
 /* A parallel unordered loop's chunk catches a panic on its thread (vu_ap_one): the pool then runs the
    first failing chunk again, in order, so the program stops as the loop in order would. That catcher,
@@ -381,7 +419,6 @@ VU_G __thread char *vu_lib_msg;
    fields of one VU_FTL: as __thread variables of their own each was a call of _tlv_get_addr on macOS. */
 /* (site: the vu_rsite of the search, sum or pipeline whose chunks are about to run, set by vu_red_nch_s
    when it answers more than one chunk and taken by vu_par_run_try or vu_par_run_pipe) */
-typedef struct { uint32_t pp16, quits, skips, busy; bool rec; } vu_rsite;
 /* (det, det_hit, det_jmp, rt_caught: vu_rt_det and vu_rt_one, below) */
 typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
@@ -543,13 +580,25 @@ VU_G int64_t vu_par_live;
    (vu_par_run_auto, vu_red_nch, vu_pm_go) runs as written on its own thread, as its chunks would only
    take turns with the tasks on the same cores. */
 VU_G int vu_tasks_on;
+#ifndef VU_WASI
+/* The cores this program may run on: on Linux its affinity mask (taskset, a container's cpuset), else
+   the cores online. A pool sized by the cores online in a container held to 2 of 64 started 64
+   threads that took turns on 2 cores. */
+static inline long vu_cores(void) {
+#ifdef __linux__
+    cpu_set_t cs;
+    if (sched_getaffinity(0, sizeof cs, &cs) == 0 && CPU_COUNT(&cs) > 0) return CPU_COUNT(&cs);
+#endif
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
+#endif
 #if defined(VU_PAR) && defined(_OPENMP)
 int omp_get_max_threads(void);
 static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t > 0 ? t : 1; }
 #define vu_par_threads_now vu_par_threads
 #elif defined(VU_PAR)
 /* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from
-   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */
+   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores it may run on (vu_cores) */
 VU_G int vu_par_n;
 VU_ONCE int vu_par_threads(void);
 #ifndef VU_PART
@@ -559,7 +608,7 @@ VU_ONCE int vu_par_threads(void) {
     const char *e = getenv("OMP_NUM_THREADS");
     if (!e || !*e) e = getenv("VU_THREADS");
     long v = e ? atol(e) : 0;
-    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = vu_cores();
     if (v <= 0) v = 1;
     if (v > 256) v = 256;
     __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);
@@ -3518,7 +3567,7 @@ static int vu_kthreads(void) {
     const char *e = getenv("OMP_NUM_THREADS");
     if (!e || !*e) e = getenv("VU_THREADS");
     long v = e ? atol(e) : 0;
-    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = vu_cores();
     if (v <= 0) v = 1;
     if (v > VU_KMAX) v = VU_KMAX;
     __atomic_store_n(&vu_k_n, (int)v, __ATOMIC_RELAXED);

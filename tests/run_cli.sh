@@ -362,6 +362,29 @@ start=$(date +%s); out=$(cd "$work/pgo" && VU_PGO_TIMEOUT=2 $VU build p.vu -o q 
 check "build --pgo: a training run past VU_PGO_TIMEOUT is stopped, with what it started" $? "rc=$rc took=${took}s out=[$out]"
 out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo 5 --debug 2>&1); rc=$?
 [ $rc -eq 2 ] && case "$out" in "vu: --pgo makes an optimized binary"*) true ;; *) false ;; esac; check "build --pgo --debug: refused" $? "rc=$rc out=[$out]"
+# par loops' pool sized by the cores the program may run on (taskset, a container's cpuset), not the
+# cores online: the threads it has after a par loop, from /proc (Linux, with taskset and 3 cores or more)
+if [ "$(uname -s)" = Linux ] && command -v taskset >/dev/null && [ "$(nproc --all)" -ge 3 ]; then
+  mkdir -p "$work/aff"
+  cat > "$work/aff/p.vu" <<'VU'
+fn threads(fs: Fs) -> Str:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("Threads:"): return line.split()[1]
+  return "?"
+
+fn main(fs: Fs):
+  var xs = [0] * 1000000
+  par for i in 0..1000000:
+    xs[i] = (i * 7919) % 1000
+  print("{xs[999999]} {threads(fs)}")
+VU
+  (cd "$work/aff" && $VU build p.vu -o p >/dev/null 2>&1)
+  all=$(env -u OMP_NUM_THREADS -u VU_THREADS "$work/aff/p"); two=$(env -u OMP_NUM_THREADS -u VU_THREADS taskset -c 0,1 "$work/aff/p")
+  n=$(nproc --all); [ "$n" -gt 256 ] && n=256
+  [ "$all" = "81 $n" ] && [ "$two" = "81 2" ]
+  check "par loops' pool: as many threads as the cores the program may use (taskset -c 0,1: 2)" $? "all=[$all] (cores $n) two=[$two]"
+fi
 # clang, where it's there with llvm-profdata (Linux; macOS's cc is clang, checked above)
 if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null && { command -v llvm-profdata >/dev/null || command -v "llvm-profdata-$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)" >/dev/null; }; then
   out=$(cd "$work/pgo" && CC=clang $VU build p.vu -o pc --pgo 5 2>&1); rc=$?
