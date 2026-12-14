@@ -19047,14 +19047,14 @@ below its run-to-run noise.
 
 **Attack rounds.** (1) Strings grown a byte at a time across every class edge to 20,000 bytes,
 doubling joins, interpolation, reserve, take_str, slices kept across growth, lists popped, truncated,
-regrown and sliced, structs moved through own parameters, maps of Str and of [Int] (5630); (2) par
+regrown and sliced, structs moved through own parameters, maps of Str and of [Int] (5660); (2) par
 workers, tasks and channels and own closures passing medium strings and lists between threads, freed
-on a thread other than the one that made them (5631, run_mt under TSan); (3) spare buffers, `s =
+on a thread other than the one that made them (5661, run_mt under TSan); (3) spare buffers, `s =
 s[a..b]` in place, take_str then growth, views read while other buffers churn, split, join, sort, map
-keys over 256 bytes, to_json and from_json (5632); memory/medium_par: buffers made on par workers and
+keys over 256 bytes, to_json and from_json (5662); memory/medium_par: buffers made on par workers and
 freed by main stay bounded (checked on Linux, where it reads /proc). Results against Python models;
 sanitizer runs clean. Sanitizer builds don't carve, so those runs check the code around the classes,
-not the classes: (4) the C of 5630, 5631, 5632 and medium_par built with ASan+UBSan and with TSan and
+not the classes: (4) the C of 5660, 5661, 5662 and medium_par built with ASan+UBSan and with TSan and
 carving forced on (VU_EXIT_FREES removed), so freed medium buffers are poisoned and the shared list is
 seen by TSan: same output, no reports. 5601's release build 30 times: the same output each time. The
 targeted tests on strings, lists, spares, slices, maps and JSON (343) and the memory suite pass. Round
