@@ -1,0 +1,114 @@
+# attack: copy(x) at x's last use moves x: used after, loops, branches, twice in a statement, closures, structs, maps, Str, self-assign
+# expect: output 216,170,180,126,45045,108,460,4,54,72,3,5,36,24,
+type T:
+  Leaf(v: Int)
+  Node(xs: [T])
+
+type Box:
+  name: Str
+  items: [Int]
+  t: T
+
+fn mk(d: Int, k: Int) -> T:
+  if d == 0: return Leaf(k)
+  var xs: [T] = []
+  for i in 0..3: xs.push(mk(d - 1, k + i))
+  return Node(xs)
+
+fn sum(t: T) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(xs):
+      var s = 0
+      for x in xs: s += sum(x)
+      return s
+
+fn bump(var t: T):
+  let s = sum(t)
+  t = Node([Leaf(s + 100), Leaf(7)])
+
+fn two(a: T, b: T) -> Int:
+  return sum(a) * 1000 + sum(b)
+
+fn main():
+  var out: [Int] = []
+  # 1 used after
+  let t1 = mk(3, 1)
+  var k1: [T] = []
+  k1.push(copy(t1))
+  out.push(sum(k1[0]) + sum(t1))
+  # 2 last use: moved; mutate the copy
+  var t2 = mk(2, 5)
+  var c2 = copy(t2)
+  bump(&c2)
+  out.push(sum(c2))
+  # 3 in a loop, declared outside
+  let t3 = mk(2, 2)
+  var k3: [T] = []
+  for i in 0..4: k3.push(copy(t3))
+  var s3 = 0
+  for x in k3: s3 += sum(x)
+  out.push(s3 + sum(t3))
+  # 4 declared in the loop body
+  var k4: [T] = []
+  for i in 0..4:
+    let t4 = mk(2, i)
+    k4.push(copy(t4))
+  var s4 = 0
+  for x in k4: s4 += sum(x)
+  out.push(s4)
+  # 5 twice in one statement
+  let t5 = mk(2, 3)
+  out.push(two(copy(t5), copy(t5)))
+  # 6 closure reads it later
+  let t6 = mk(2, 4)
+  let f = fn() -> Int => sum(t6)
+  var k6: [T] = []
+  k6.push(copy(t6))
+  out.push(f() + sum(k6[0]))
+  # 7 a struct and its copy changed
+  var b7 = Box("ab", [1, 2, 3], mk(1, 9))
+  var c7 = copy(b7)
+  c7.items.push(4)
+  c7.name += "c"
+  out.push(c7.items.len * 100 + c7.name.len * 10 + sum(c7.t))
+  # 8 copy of a list, then the original changed? (not mentioned again: moved)
+  var l8 = [1, 2, 3]
+  var c8 = copy(l8)
+  c8.push(9)
+  out.push(c8.len)
+  # 9 in a branch, declared outside
+  let t9 = mk(2, 1)
+  var k9: [T] = []
+  if out.len > 3: k9.push(copy(t9))
+  else: k9.push(Leaf(0))
+  out.push(sum(k9[0]) + sum(t9))
+  # 10 in a branch, declared inside
+  if out.len > 3:
+    let t10 = mk(2, 6)
+    k9.push(copy(t10))
+  out.push(sum(k9[k9.len - 1]))
+  # 11 a map
+  var m11: {Str: [Int]} = {"a": [1], "b": [2, 3]}
+  var c11 = copy(m11)
+  c11["c"] = [4]
+  out.push(c11.len)
+  # 12 Str
+  let s12 = "x{out.len}y"
+  var c12 = copy(s12)
+  c12 += "!"
+  out.push(c12.len)
+  # 13 self-assign
+  var t13 = mk(2, 2)
+  t13 = copy(t13)
+  out.push(sum(t13))
+  # 14 match arm
+  let t14 = mk(1, 3)
+  var k14: [T] = []
+  match t14:
+    Leaf(v): k14.push(Leaf(v))
+    Node(xs): k14.push(Node(copy(xs)))
+  out.push(sum(k14[0]) + sum(t14))
+  var line = ""
+  for x in out: line += "{x},"
+  print(line)
