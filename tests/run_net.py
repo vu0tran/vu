@@ -80,10 +80,16 @@ spin = stat() - t0
 for s in socks[:20]:
     s.close()
 time.sleep(0.3)
-late = served(socks[40:], b'y')
+# (all 40 others, not the last 20: the server accepted 40 - B before the closes, B being the descriptors
+# its runtime holds, more on a machine with more cores (its event loops), so which of them it reaches
+# afterwards depended on B; it failed with 8 of the last 20 on a 4-core runner. Served now: the 20 - B
+# already open and the 20 accepted after the closes, so 20 or more only if accepting resumed.)
+for s in socks[20:]:
+    s.settimeout(1)
+late = served(socks[20:], b'y')
 srv.kill()
 check('fd limit: connections are served, no busy loop, accepting resumes after closes',
-      first == 20 and spin < 20 and late >= 10, (first, spin, late))
+      first == 20 and spin < 20 and late >= 20, (first, spin, late))
 for s in socks:
     s.close()
 
