@@ -1,0 +1,128 @@
+# attack: strings past 256 bytes and lists past 1 KB (medium size classes, carved): grown by appends, joins, interpolation, reserve, take_str and pushes through every class boundary up to past 16 KB; sliced, popped, truncated, cleared and grown again; kept alive in lists, maps and structs while others are freed and their buffers reused; moved through returns and own parameters: every byte as a Python model has it
+# expect: output 481438606 121655594 132674325 399352542 323869248 608014987 225710194 301036922 645086
+fn ck(acc: Int, s: Str) -> Int:
+  var a = acc
+  for i in 0..s.len:
+    a = (a * 31 + int(s[i]) * (i % 7 + 1)) % 1000000007
+  return a
+
+fn lck(acc: Int, xs: [Int]) -> Int:
+  var a = acc
+  for i in 0..xs.len:
+    a = (a * 17 + xs[i] % 1000 + i % 5) % 1000000007
+  return a
+
+# a string of n bytes, grown one byte at a time (through every class on the way)
+fn grow(n: Int, seed: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    s += str([byte(97 + (i * 7 + seed) % 26)])
+  return s
+
+type Rec:
+  name: Str
+  vals: [Int]
+  tag: Str
+
+fn make_rec(n: Int) -> Rec:
+  var vals: [Int] = []
+  for i in 0..n: vals.push(i * 3 + n)
+  return Rec(grow(n % 900 + 250, n), vals, "t{n}")
+
+fn keep(own r: Rec, var into: [Rec]):
+  into.push(r)
+
+fn main():
+  let lens = [1, 255, 256, 257, 300, 319, 320, 321, 383, 384, 385, 447, 448, 449, 511, 512, 513, 639, 640, 641, 1023, 1024, 1025, 1279, 1280, 1281, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 12288, 12289, 14336, 14337, 16383, 16384, 16385, 20000]
+  # 1. strings grown byte by byte, by doubling joins, by interpolation and by reserve
+  var a = 0
+  for n in lens:
+    let s = grow(n, n)
+    a = ck(a, s)
+    var d = "ab"
+    while d.len < n: d = d + d
+    a = ck(a, d[0..n])
+    let half = n / 2
+    let t = "{s[0..half]}|{s[half..n]}"
+    a = ck(a, t)
+    var r = ""
+    r.reserve(n)
+    for i in 0..n: r += "z"
+    a = (a + r.len) % 1000000007
+  # 2. [Byte] lists turned into strings, and strings sliced into new ones kept together
+  var b = 0
+  var kept: [Str] = []
+  for n in lens:
+    var bs: [Byte] = []
+    for i in 0..n: bs.push(byte(48 + i % 10))
+    let s = bs.take_str()
+    b = ck(b, s)
+    kept.push(s[n / 3..n])
+    kept.push(s)
+  for k in kept: b = ck(b, k)
+  # 3. many alive at once: drop every other one, make more (reusing those buffers), check all
+  var pool: [Str] = []
+  for i in 0..300: pool.push(grow(250 + (i * 97) % 3000, i))
+  var odd: [Str] = []
+  for i in 0..pool.len:
+    if i % 2 == 1: odd.push(pool[i] + "")
+  pool = odd
+  for i in 0..300: pool.push(grow(250 + (i * 53) % 5000, i + 1000))
+  var c = 0
+  for s in pool: c = ck(c, s)
+  # 4. lists of Int grown past 16 KB, popped, truncated, regrown, cleared
+  var e = 0
+  for n in [100, 128, 129, 160, 161, 1000, 1024, 1025, 2048, 2049, 3000, 5000]:
+    var xs: [Int] = []
+    for i in 0..n: xs.push(i * i)
+    e = lck(e, xs)
+    while xs.len > n / 2: xs.pop()
+    for i in 0..n: xs.push(i + 7)
+    e = lck(e, xs)
+    xs.truncate(3)
+    for i in 0..n * 2: xs.push(i)
+    e = lck(e, xs)
+    xs = []
+    for i in 0..n: xs.push(n - i)
+    e = lck(e, xs)
+    var sl = xs[1..xs.len]
+    e = lck(e, sl)
+    var both = sl
+    for x in xs: both.push(x)
+    e = lck(e, both)
+  # 5. structs owning medium strings and lists, moved into a list through an own parameter
+  var recs: [Rec] = []
+  for n in [10, 129, 200, 2049, 300, 4000]:
+    keep(make_rec(n), &recs)
+  var f = 0
+  for r in recs:
+    f = ck(f, r.name)
+    f = lck(f, r.vals)
+    f = ck(f, r.tag)
+  # 6. maps whose tables pass 1 KB, with medium values
+  var m: {Int: Str} = {}
+  for i in 0..3000: m[i] = grow(i % 700, i) if i % 5 == 0 else "v{i}"
+  var g = 0
+  for i in 0..3000:
+    if i % 3 == 0: m.remove(i)
+  for i in 0..3000:
+    if i in m: g = ck(g, m[i])
+  var sm: {Str: [Int]} = {}
+  for i in 0..400:
+    var vs: [Int] = []
+    for j in 0..(i % 300): vs.push(j * i)
+    sm["k{i}"] = vs
+  var h = 0
+  for i in 0..400:
+    let key = "k{i}"
+    h = lck(h, sm[key])
+  # 7. a [Str] list past 16 KB, and Byte lists of every size around the classes
+  var words: [Str] = []
+  for i in 0..1500: words.push("w{i}")
+  var w = 0
+  for x in words: w = ck(w, x)
+  for n in [300, 1024, 1025, 1500, 16384, 16385]:
+    var bs: [Byte] = []
+    for i in 0..n: bs.push(byte(i % 256))
+    w = (w * 7 + bs.len + int(bs[n - 1])) % 1000000007
+  print("{a} {b} {c} {e} {f} {g} {h} {w} {recs.len * 100000 + pool.len * 100 + kept.len}")

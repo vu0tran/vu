@@ -1,0 +1,5 @@
+# attack: write() takes only a Str or [Byte] source
+# expect: reject .write(x) appends a Str or a [Byte] list, not Int
+fn main():
+  var w: [Byte] = []
+  w.write(5)

@@ -1,0 +1,48 @@
+# attack: a select's send arm hands a Str straight to a receiver waiting on an empty channel, and a select's recv arm on a full channel takes the value of a sender waiting there: values in order, none lost
+# expect: output 3000 ordered 3000 ordered
+fn receiver(own c: Chan[Str], own res: Chan[Int]):
+  var n = 0
+  var ok = 1
+  while true:
+    let s = c.recv() else break
+    if s != "s{n}":
+      ok = 0
+    n += 1
+  res.send(n)
+  res.send(ok)
+
+fn sender(own c: Chan[Str], n: Int):
+  for i in 0..n:
+    c.send("r{i}")
+  c.close()
+
+fn main() throws:
+  let a: Chan[Str] = chan(1)
+  let res: Chan[Int] = chan(2)
+  spawn receiver(a, res)
+  let idle: Chan[Str] = chan(1)
+  var sent = 0
+  for i in 0..3000:
+    let v = "s{i}"
+    select:
+      a.send(v):
+        sent += 1
+      let w = idle.recv():
+        print("never")
+  a.close()
+  let n1 = res.recv()?
+  let ok1 = res.recv()?
+  let b: Chan[Str] = chan(1)
+  spawn sender(b, 3000)
+  var n2 = 0
+  var ok2 = true
+  var open = true
+  while open:
+    select:
+      let s = b.recv():
+        if s != "r{n2}":
+          ok2 = false
+        n2 += 1
+      b.closed():
+        open = false
+  print("{n1 + sent - 3000} {"ordered" if ok1 == 1 else "out-of-order"} {n2} {"ordered" if ok2 else "out-of-order"}")

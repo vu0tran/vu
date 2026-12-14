@@ -1,7 +1,7 @@
 """The zero-overhead check of adaptive memoization: the C of a memo build (memo.c) must be the C of the
 plain build (plain.c) with only the cached functions wrapped. For each cached function f, fn_f's
 definition becomes fn_f__mb (the same text otherwise) and a wrapper named fn_f is added after the
-program's functions; the runtime part (from "/* -- Adaptive memoization" to "/* end of adaptive
+program's functions (with its lookup vu_amw_f and its miss vu_amm_f); the runtime part (from "/* -- Adaptive memoization" to "/* end of adaptive
 memoization */") and the wrappers' declarations are added. Everything else must be byte-identical.
 A cached function doesn't fork its recursion (fj_find): what the plain build has for that (fn_f's
 trampolines vu_fjf_f_N, its copy without sites fn_f__fjs, and the sites in fn_f's body) is dropped
@@ -59,7 +59,7 @@ def main():
             continue
         del lines[decl[-1]]
         lines = [l for l in lines if not (re.match(r"^VU_FNI? .*\bfn_%s__mi\(" % re.escape(f), l) and l.endswith(");"))]
-        lines = [l for l in lines if not re.match(r"^VU_FN __attribute__\(\(noinline\)\) .*\bvu_amw_%s\(.*\);$" % re.escape(f), l)]
+        lines = [l for l in lines if not re.match(r"^VU_FN __attribute__\(\(noinline\)\) .*\bvu_am[wm]_%s\(.*\);$" % re.escape(f), l)]
         lines = [l.replace(" fn_%s__mb(" % f, " fn_%s(" % f) if l.endswith(");") else l for l in lines]
     mh = "\n".join(lines)
     if mh != ph:
@@ -88,13 +88,15 @@ def main():
         else:
             first = part.split("\n", 1)[0]
             bad.append("a function's C changed: %s" % first[:160])
-    if len(rest) != 2 * len(cached) + len(scoped):
-        bad.append("%d parts left over, not %d (a wrapper and its cache for each)" % (len(rest), 2 * len(cached) + len(scoped)))
+    if len(rest) != 3 * len(cached) + len(scoped):
+        bad.append("%d parts left over, not %d (a wrapper, its lookup and its miss for each)" % (len(rest), 3 * len(cached) + len(scoped)))
     for f in cached:
         if not any(re.match(r"^VU_FNI? [^\n]*?\bfn_%s\(" % re.escape(f), r) for r in rest):
             bad.append("no wrapper for %s" % f)
         if not any(re.match(r"^VU_FN __attribute__\(\(noinline\)\) [^\n]*?\bvu_amw_%s\(" % re.escape(f), r) for r in rest):
             bad.append("no cache function for %s" % f)
+        if not any(re.match(r"^VU_FN __attribute__\(\(noinline\)\) [^\n]*?\bvu_amm_%s\(" % re.escape(f), r) for r in rest):
+            bad.append("no miss function for %s" % f)
     for x in bad:
         print(x)
     sys.exit(1 if bad else 0)
