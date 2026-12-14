@@ -1,0 +1,46 @@
+# attack: 24 tasks at once (several to a thread, so their calls go to the blocking-call threads) each make a folder, write, list, rename, read back, read a missing file (an error made on another thread, freed here), run a program and take its output, then remove it all; plus a task writing to a FIFO before anyone reads it (fs.write waits for a reader) while main reads it after a sleep
+# expect: output ok:24 fifo:ping
+fn body(fs: Fs, os: Os, d: Str, i: Int) -> Int:
+  let p = d + "/t{i}"
+  fs.mkdir(p + "/sub") else return -1
+  fs.write(p + "/a.txt", "v{i}") else return -2
+  let names = fs.list(p) else return -3
+  fs.rename(p + "/a.txt", p + "/b.txt") else return -4
+  let s = fs.read(p + "/b.txt") else return -5
+  var e = "read"
+  match fs.read(p + "/missing"):
+    ok(_): e = "read"
+    err(m): e = m[m.rfind(": ") + 2..m.len]
+  let o = os.output(["echo", "x{i}"]) else return -6
+  let ex = fs.exists(p + "/b.txt") and not fs.exists(p + "/a.txt")
+  fs.remove(p + "/b.txt") else return -7
+  fs.remove(p + "/sub") else return -8
+  fs.remove(p) else return -9
+  let good = names.len == 2 and names[0] == "a.txt" and names[1] == "sub/" and s == "v{i}" and e == "No such file or directory" and o == "x{i}\n" and ex
+  return 1 if good else 0
+
+fn work(fs: Fs, os: Os, own d: Str, i: Int, own out: Chan[Int]):
+  out.send(body(fs, os, d, i))
+
+fn writer(fs: Fs, own p: Str, own done: Chan[Int]):
+  var r = 1
+  fs.write(p, "ping") else r = 0
+  done.send(r)
+
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  let _ = os.run(["mkfifo", d + "/f"])?
+  let done: Chan[Int] = chan(1)
+  spawn writer(fs, d + "/f", done.share())
+  let out: Chan[Int] = chan(24)
+  for i in 0..24:
+    spawn work(fs, os, d + "", i, out.share())
+  var ok = 0
+  for i in 0..24:
+    if out.recv()? == 1: ok += 1
+  os.sleep(0.05)
+  let f = fs.read(d + "/f")?
+  let _ = done.recv()?
+  fs.remove(d + "/f")?
+  fs.remove(d)?
+  print("ok:{ok} fifo:{f}")

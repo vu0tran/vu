@@ -1,0 +1,9 @@
+# attack: under x < n, a second x += 1 after the first (the first assignment ends the fact): still checked, with its own line
+# expect: panic 5641_step_second.vu:8
+fn main():
+  let n = 9223372036854775807
+  var x = arg(1, n - 1)
+  if x < n:
+    x += 1
+    x += 1
+  print("{x}")

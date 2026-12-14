@@ -1,0 +1,13 @@
+# attack: main, alone on its thread, spawns the FIFO's writer (the first new task goes to main's own thread) and then reads the FIFO: a call made in place would hold the writer, queued behind it and never started, forever
+# expect: output got:from writer
+fn writer(fs: Fs, own p: Str):
+  fs.write(p, "from writer") else print("write failed")
+
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  let _ = os.run(["mkfifo", d + "/f"])?
+  spawn writer(fs, d + "/f")
+  let s = fs.read(d + "/f")?
+  fs.remove(d + "/f")?
+  fs.remove(d)?
+  print("got:{s}")
