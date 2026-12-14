@@ -1477,3 +1477,39 @@ fn answer(net: Net, own c: Conn, h: Shared[Site], stopping: Chan[Int]):
             quiet += 1
             if quiet >= 60: return
           Bad(status, why): return
+
+# Independent requests only. A worker reuses its own connections. Completion
+# order is arbitrary, but every result (including errors) keeps its input slot.
+type FetchResult:
+  index: Int
+  result: Fetched
+
+fn fetch_worker(net: Net, own requests: Shared[[ClientRequest]], own jobs: Chan[Int],
+                own results: Chan[FetchResult], public_only: Bool):
+  var cl = client()
+  cl.public_only = public_only
+  while true:
+    let i = jobs.recv() else return
+    match fetch(&cl, net, requests.value[i]):
+      ok(r): results.send(FetchResult(i, Fetched(true, r, "")))
+      err(e): results.send(FetchResult(i, Fetched(false, Response(0, [], ""), e)))
+
+fn fetch_parallel(net: Net, own requests: [ClientRequest], limit: Int, public_only: Bool) -> [Fetched] throws:
+  if limit < 1: fail "parallel request limit must be positive"
+  let n = requests.len
+  var out: [Fetched] = []
+  if n == 0: return out
+  let width = min(n, limit)
+  let jobs: Chan[Int] = chan(width)
+  let results: Chan[FetchResult] = chan(width)
+  let batch = share(requests)
+  for i in 0..width:
+    spawn fetch_worker(net, batch, jobs, results, public_only)
+    jobs.send(i)
+  for i in 0..n: out.push(Fetched(false, Response(0, [], ""), "not sent"))
+  for i in 0..n:
+    var r = results.recv()?
+    swap(&out[r.index], &r.result)
+    if i < n - width: jobs.send(i + width)
+  jobs.close()
+  return out

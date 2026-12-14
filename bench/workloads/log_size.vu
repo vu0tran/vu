@@ -1,0 +1,13 @@
+import lines
+fn visit(var n: Int, line: Str) -> Bool:
+  if line.len > 0: n += line.len
+  return true
+fn main(fs: Fs) throws:
+  var count = 0
+  if arg(1, 0) == 0:
+    let input = fs.read(arg(2, "input.log"))?
+    for line in input.split("\n"):
+      if line.len > 0: count += line.len
+  else:
+    lines.fold(fs, arg(2, "input.log"), &count, visit)?
+  print("{count}")

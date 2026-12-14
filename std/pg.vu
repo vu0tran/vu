@@ -394,10 +394,7 @@ fn xor(a: Str, b: Str) -> Str:
 
 # ---- queries
 
-# Runs sql with params ($1 is params[0]; nil is NULL) and returns every row it produces.
-fn query(net: Net, var db: Db, const sql: Str, params: [Str?]) -> Rows throws Error:
-  if db.broken: fail Protocol("this connection failed earlier; connect again")
-  if has_nul(sql): fail Protocol("the SQL text contains a zero byte")
+fn bind_params(params: [Str?]) -> Str throws Error:
   if params.len > 65535: fail Protocol("{params.len} parameters (the protocol allows 65,535)")
   var bind = be16(0) + be16(params.len)   # (after the portal and statement names, added below)
   for p in params:
@@ -407,6 +404,37 @@ fn query(net: Net, var db: Db, const sql: Str, params: [Str?]) -> Rows throws Er
     else:
       bind += be32(-1)
   bind += be16(0)
+  return bind
+
+# Independent lookups with one SQL shape. One unnamed Parse, then one
+# Bind/Describe/Execute per input, with a single Sync per window. An error
+# discards the rest of that window at the server. Never retry a partial batch.
+fn query_many(net: Net, var db: Db, const sql: Str, inputs: [[Str?]]) -> [Rows] throws Error:
+  if db.broken: fail Protocol("this connection failed earlier; connect again")
+  if has_nul(sql): fail Protocol("the SQL text contains a zero byte")
+  var results: [Rows] = []
+  var i = 0
+  while i < inputs.len:
+    let start = i
+    var wire = msg('P', "\0" + sql + "\0" + be16(0))
+    while i < inputs.len and i - start < 64:
+      let bind = bind_params(inputs[i])?
+      wire += msg('B', "\0\0" + bind) + msg('D', "P\0") + msg('E', "\0" + be32(0))
+      i += 1
+      if wire.len >= 262144: break
+    wire += msg('S', "")
+    db.given = []
+    db.parsed = false
+    send_all(net, &db, wire)?
+    let tail = collect_rows(net, &db, &results, true)?
+    if results.len != i: bad_protocol(&db, "wrong number of batched results")?
+  return results
+
+# Runs sql with params ($1 is params[0]; nil is NULL) and returns every row it produces.
+fn query(net: Net, var db: Db, const sql: Str, params: [Str?]) -> Rows throws Error:
+  if db.broken: fail Protocol("this connection failed earlier; connect again")
+  if has_nul(sql): fail Protocol("the SQL text contains a zero byte")
+  let bind = bind_params(params)?
   # Each SQL text is parsed (and planned) by the server once per connection, as a named prepared
   # statement, and its result's columns are kept; later runs send only Bind, Execute and Sync. (Go's
   # pgx does the same: the server's parse and plan were most of a one-row query's time.)
@@ -644,6 +672,10 @@ fn stale(e: Error) -> Bool:
     _: return false
 
 fn read_rows(net: Net, var db: Db) -> Rows throws Error:
+  var unused: [Rows] = []
+  return collect_rows(net, &db, &unused, false)?
+
+fn collect_rows(net: Net, var db: Db, var completed: [Rows], batch: Bool) -> Rows throws Error:
   var rows = Rows([], [], 0)
   # a kept statement's columns (no RowDescription comes when it isn't asked for)
   for c in db.given: rows.columns.push(c + "")
@@ -694,6 +726,12 @@ fn read_rows(net: Net, var db: Db) -> Rows throws Error:
       let parts = tag.split(" ")
       total += int(parts[parts.len - 1]) else 0
       rows.affected = total
+      if batch:
+        completed.push(rows)
+        rows = Rows([], [], 0)
+        total = 0
+    elif batch and m.kind == 'I':
+      completed.push(Rows([], [], 0))
 
 # The server sent something that doesn't fit the protocol: what's left of its answer can't be told
 # apart from the next one's, so the connection can't be used again.
