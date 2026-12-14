@@ -1,0 +1,57 @@
+# attack: restrict data pointers: the same list passed to two read-only parameters, a list and a view of it, a field next to another field
+# expect: output 3240 1950 1720 2214 556 -21
+type S:
+  a: [Int]
+  b: [Int]
+
+fn add2(xs: [Int], ys: [Int], var out: [Int]):
+  for i in 0..out.len:
+    out[i] = xs[i] + ys[i] * 2
+
+fn fields(var s: S):
+  for i in 0..s.b.len:
+    s.b[i] += s.a[i] * 3
+
+fn shift(var xs: [Int]):
+  for i in 1..xs.len:
+    xs[i] = xs[i] + xs[i - 1]
+
+fn viewed(xs: [Int]) -> Int:
+  let part = xs[3..13]
+  var o2 = [0] * part.len
+  for i in 0..part.len:
+    o2[i] = part[i] * 10 + xs[i] * 5
+  var t2 = 0
+  for v in o2: t2 += v * 2
+  return t2
+
+fn copy(xs: [Int]) -> [Int]:
+  var r = [0] * xs.len
+  for i in 0..xs.len: r[i] = xs[i]
+  return r
+
+fn main():
+  let n = arg(1, 20)
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * 7 % 13)
+  var out = [0] * n
+  add2(xs, xs, &out)
+  var t1 = 0
+  for v in out: t1 += v * 10
+  let t2 = viewed(xs)
+  var s = S(copy(xs), [1] * n)
+  fields(&s)
+  var t3 = 0
+  for v in s.b: t3 += v * 5
+  var ys = copy(xs)
+  shift(&ys)
+  var t4 = 0
+  for v in ys: t4 += v * 2
+  var t5 = 0
+  for i in 0..ys.len:
+    t5 += ys[i] - ys[i] / 2
+  var zs = [3] * n
+  for i in 0..n - 1:
+    zs[i + 1] = zs[i] - 1 + 0 * xs[i]
+  var t6 = zs[n - 1] - 5
+  print("{t1} {t2} {t3} {t4} {t5} {t6}")
