@@ -2637,6 +2637,9 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
 # runtime's state then plain statics: VU_ONE_THREAD), as before.
 fn pm_work(e: Node, outs: [Str]) -> Bool:
   let k = e.k
+  # Indirect gathers over a frontier can stall on scattered memory.
+  # Retain the ordinary purity checks and timed first chunk.
+  if k == "index" and e.kids.len == 2 and e.kids[1].k == "index": return true
   if k == "if" and e.op == "parmap": return true
   if k == "range" or k == "each" or k == "while": return true
   if k == "str":

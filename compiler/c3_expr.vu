@@ -154,6 +154,16 @@ fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
   let c = value(&g, e, key)
   return "&(" + ct(g, key) + "){{" + c.code + "}}"
 
+# A transient two-variable concatenation can borrow scratch space until
+# the lookup finishes. Never use this for an insertion or a stored key.
+fn lookup_key(var g: G, e: Node, key: Str) -> Bw:
+  var b = key_begin(&g, e, key)
+  if not g.lean and key == "Str" and b.mode == 3 and e.k == "bin" and e.op == "+" and e.kids[0].k == "name" and e.kids[1].k == "name" and b.gcode.find("vu_str_concat(", 0) >= 0:
+    b.mode = 4
+    b.gcode = b.gcode.replace("vu_str_concat(", "vu_lookup_concat(" + b.tv + "_bytes, ")
+    rep_note(&g, "compound key borrows lookup scratch space up to 128 bytes")
+  return b
+
 fn key_begin(var g: G, e: Node, key: Str) -> Bw:
   let b = bw_begin(&g, e, key)
   if b.ty != key: err(g, e.line, "this map has " + tn(key) + " keys, not " + tn(b.ty))
@@ -560,6 +570,9 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
     if b.p.ok and g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
     return CT(rc, rt)
+  if b.mode == 4:
+    let rv = tmp(&g)
+    return CT("({{ uint8_t " + b.tv + "_bytes[128]; vu_str " + b.tv + " = " + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; drop_Str(&" + b.tv + "); " + rv + "; }})", rt)
   let dr = drop_code(g, b.ty, b.tv)
   if rt == "~void": return CT("({{ " + ct(g, b.ty) + " " + b.tv + " = " + b.gcode + "; " + rc + "; " + dr + " }})", "~void")
   let rv = tmp(&g)
@@ -2011,7 +2024,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     let key = map_key(bm.ty)
     var kb = Bw(0, "", "", "", "", no_place())
     if is_set(bm.ty): kb = elem_begin(&g, e.kids[0], key)
-    else: kb = key_begin(&g, e.kids[0], key)
+    else: kb = lookup_key(&g, e.kids[0], key)
     var probe = mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")"
     let pe = pf_ptr(g, e.kids[1], e.kids[0])
     if pe != "" and not is_set(bm.ty): probe = "({{ (uintptr_t)" + pe + " > 1 || (" + pe + " = " + mfn(g, "mfindv", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")) != NULL; }})"
@@ -2467,7 +2480,7 @@ fn map_method(var g: G, e: Node) -> CT:
   let key = map_key(mt)
   # (a key only looked up: a slice or strip of a variable is read where it is)
   slice_view_ok(&g, e.kids[1].kids[0], e)
-  let kb = key_begin(&g, e.kids[1].kids[0], key)
+  let kb = lookup_key(&g, e.kids[1].kids[0], key)
   let d = value(&g, e.kids[2].kids[0], val)
   if val == "Str":
     # a copy of the value (the map keeps its own), or the default

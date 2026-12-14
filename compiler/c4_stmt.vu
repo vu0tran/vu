@@ -843,6 +843,28 @@ fn prefix_enter(var g: G, loop: Node, var decls: [Str]) -> Int:
       return lp.id
   return 0
 
+# A cache hit only observes key as the index of a map. Reject captures,
+# nested calls and any other use that could outlive the temporary buffer.
+fn hit_key_read(e: Node, key: Str) -> Bool:
+  if not names_node(e, key): return true
+  if e.k == "index" and lix_is(e.kids[1], key) and not names_node(e.kids[0], key): return true
+  if e.k != "return" and e.k != "bin" and e.k != "field": return false
+  for k in e.kids:
+    if not hit_key_read(k, key): return false
+  return true
+
+fn immediate_probe(var g: G, st: Node, test: Node) -> Bool:
+  if g.lean or g.par_on or st.flag or st.op != "" or st.ty != "" or st.kids.len != 1 or st.id in g.spare_lets: return false
+  if test.k != "if" or test.op != "" or test.flag or test.flag2 or test.kids.len != 2: return false
+  let cond = test.kids[0]
+  if cond.k != "bin" or cond.op != "in" or not lix_is(cond.kids[0], st.name): return false
+  if names_node(cond.kids[1], st.name) or not name_chain(cond.kids[1]): return false
+  let body = test.kids[1]
+  if body.kids.len != 1 or body.kids[0].k != "return" or not hit_key_read(body.kids[0], st.name): return false
+  let e = st.kids[0]
+  if e.k != "bin" or e.op != "+" or e.id <= 0: return false
+  return probe_type(&g, e) == "Str" and str_fold(&g, e).k == "str"
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -923,6 +945,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       pf_cs.push(c)
     if not any: pf_cs = []
   var streamed = -1
+  var promote = -1
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -976,7 +999,16 @@ fn stmts(var g: G, b: Node) -> Bool:
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
     hoist_tries(&g, st)
-    if i == streamed:
+    if st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
+      let sb = tmp(&g)
+      emit(&g, "uint8_t " + sb + "[VU_BUILD_BUF]; /* transient cache key */")
+      g.str_seed = "{{" + sb + ", 0, -VU_BUILD_BUF - 1}}"
+      g.str_seed_id = st.kids[0].id
+      g.str_seed_used = false
+      div = stmt(&g, st)
+      g.str_seed = ""
+      if g.str_seed_used: promote = i + 1
+    elif i == streamed:
       var direct = copy_node(st)
       direct.kids[0] = copy_node(b.kids[i - 1].kids[0])
       pm_note(&g, st.line, "one consumer of split, stream pieces without a list")
@@ -1004,6 +1036,9 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if i == promote:
+      let vc = var_lv(g, lookup(g, b.kids[i - 1].name))
+      emit(&g, vc + " = vu_str_unstack(&" + vc + ");")
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
       emit_prefetch(&g, spec)
@@ -10365,6 +10400,7 @@ type LixM:
   ok: Bool
   list: Str
   x: Node
+  edge: Str = ""
 
 fn lix_no() -> LixM:
   return LixM(false, "", blank_node())
@@ -10377,6 +10413,37 @@ fn lix_no_exit(e: Node) -> Bool:
   return true
 
 # for j in 0..xs.len: [let v = xs[j]] if xs[j] == x (or v == x, either way round): ...; break (or return)
+# Reuse the exact-search proof (read-only list, first match, no effects
+# in the needle) for a direct Str prefix/suffix predicate. Never expose
+# this broader match to equality-only rewrites such as first_scan.
+fn lix_search(n: Node) -> LixM:
+  let exact = lix_range_match(n)
+  if exact.ok or n.k != "range" or n.kids.len != 3: return exact
+  let b = n.kids[2]
+  if b.kids.len < 1 or b.kids.len > 2: return exact
+  let at = b.kids.len - 1
+  let st = b.kids[at]
+  if st.k != "if" or st.kids.len != 2: return exact
+  let test = st.kids[0]
+  if test.k != "call" or test.kids.len != 2 or test.kids[0].k != "field": return exact
+  let op = test.kids[0].name
+  if op != "startswith" and op != "endswith": return exact
+  let arg = test.kids[1]
+  if arg.flag or arg.kids.len != 1 or arg.kids[0].k != "name": return exact
+  let recv = test.kids[0].kids[0]
+  if recv.k != "index" and recv.k != "name": return exact
+  var eq = blank_node()
+  eq.k = "bin"
+  eq.op = "=="
+  eq.kids.push(copy_node(recv))
+  eq.kids.push(copy_node(arg.kids[0]))
+  var r = copy_node(n)
+  r.kids[2].kids[at].kids[0] = eq
+  var m = lix_range_match(r)
+  if not m.ok or m.x.id != arg.kids[0].id: return exact
+  m.edge = op + ""
+  return m
+
 fn lix_range_match(n: Node) -> LixM:
   if n.k != "range" or n.is_par or n.flag2 or n.kids.len != 3: return lix_no()
   if n.kids[0].k != "int" or n.kids[0].ival != 0: return lix_no()
@@ -10422,7 +10489,7 @@ fn lix_range_match(n: Node) -> LixM:
 fn lix_each_match(n: Node) -> LixM:
   if n.k != "each" or n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name": return lix_no()
   let r = lix_each_range(n, -1)
-  return lix_range_match(r)
+  return lix_search(r)
 
 fn lix_node(k: Str, line: Int, id: Int, name: Str) -> Node:
   var r = blank_node()
@@ -10491,7 +10558,7 @@ fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
     for i in 1..e.kids.len: lix_scan(g, e.kids[i], xs, &u)
     return
   if k == "range":
-    let m = lix_range_match(e)
+    let m = lix_search(e)
     if m.ok and m.list == xs: u.sites += 1
   if k == "call":
     let m = lix_call_match(g, e)
@@ -10509,7 +10576,7 @@ fn lix_cands(g: G, e: Node, var out: [Str]):
   var name = ""
   if e.k == "bin" and e.op == "in" and e.kids[1].k == "name": name = e.kids[1].name + ""
   elif e.k == "range":
-    let m = lix_range_match(e)
+    let m = lix_search(e)
     if m.ok: name = m.list + ""
   elif e.k == "each":
     let m = lix_each_match(e)
@@ -10603,13 +10670,14 @@ fn lix_gen(var g: G, n: Node, names: [Str]) -> Int:
 # and the loop runs as written over p..p + 1 (or no passes), or over the whole list once the index
 # is off (its table dropped): 0 if n isn't one, else 1, or 2 when it doesn't end
 fn lix_range(var g: G, n: Node) -> Int:
-  let m = lix_range_match(n)
+  let m = lix_search(n)
   if not m.ok: return 0
   let lnode = n.kids[1].kids[0]
   let ix = lix_of(g, lnode)
   if ix == "": return 0
   let lv = lookup(g, m.list)
   let et = inner_of(g.vars[lv].ty)
+  if m.edge != "" and et != "Str": return 0
   if probe_type(&g, m.x) != et: return 0
   open(&g, "{{")
   push_scope(&g, false)
@@ -10631,7 +10699,10 @@ fn lix_range(var g: G, n: Node) -> Int:
   let xv = tmp(&g)
   var xdecl = ct(g, et) + " " + xv + " = " + xb.code + ";"
   if et == "Str": xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
-  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + lix_fn(et) + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + xv + "); }})"
+  var search = lix_fn(et)
+  if m.edge != "":
+    search = "vu_lix_" + m.edge
+  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + xv + "); }})"
   let fx = bw_end(&g, m.x, xb, find, "Int")
   let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
   emit(&g, "int64_t " + pv + " = " + fl.code + "; if (" + pv + " >= 0) {{ " + clo + " = " + pv + "; " + chi + " = " + pv + " + 1; }}")
@@ -10727,7 +10798,7 @@ fn lix_each(var g: G, n: Node) -> Int:
   if not lix_each_match(n).ok or lix_of(g, n.kids[0]) == "": return 0
   g.synth -= 10
   let r = lix_each_range(n, g.synth + 1)
-  if lix_range_match(r).ok: return lix_range(&g, r)
+  if lix_search(r).ok: return lix_range(&g, r)
   return 0
 
 # ---- search functions: fn index_of(xs: [T], x: T) -> Int: for j in 0..xs.len: if xs[j] == x: return j
