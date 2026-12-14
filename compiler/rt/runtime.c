@@ -6062,16 +6062,17 @@ static inline int64_t vu_pm_nch(int64_t a, int64_t b) {
     return (int64_t)((s - 1) / 4096 + 1);
 }
 #endif
-#ifdef VU_WASI
-static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }
-#else
 /* A small loop the compiler unrolls whole (s_range); not under AddressSanitizer, where gcc then
-   reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes). */
+   reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes).
+   (Defined for WASI too: the compiler built for WebAssembly failed on it.) */
 #if defined(__SANITIZE_ADDRESS__)
 #define VU_UNROLL16
 #else
 #define VU_UNROLL16 _Pragma("GCC unroll 16")
 #endif
+#ifdef VU_WASI
+static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }
+#else
 #if defined(__SANITIZE_ADDRESS__)
 #define VU_ASAN 1
 #elif defined(__has_feature)
