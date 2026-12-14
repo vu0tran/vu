@@ -2128,6 +2128,9 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
     if off != "":
       return CT("({{ vu_fn " + fv + " = " + code + "; (void)" + fv + "; vu_sort_key_strf((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), " + off + ", " + rev + "); }})", "~void")
   var sorter = "vu_sort_key_num"
+  if f.ret != "Str" and e.id in g.sort_keep and is_copy(g, et):
+    sorter = "vu_sort_prefix"
+    return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ", {g.sort_keep[e.id]});" + drop + " }})", "~void")
   if f.ret == "Str": sorter = "vu_sort_key_str"
   return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
 
