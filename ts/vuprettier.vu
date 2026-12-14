@@ -130,33 +130,37 @@ fn main(fs: Fs, os: Os) throws:
   for pth in paths:
     if is_dir(fs, pth): walk(fs, pth, &files)
     else: files.push(pth + "")
-  var jobs: [Job] = []
-  for f in files:
-    let src = fs.read(f) else ""
-    jobs.push(Job(f + "", src))
-  # formatting runs on every core (each file on its own)
+  # each file read, formatted and compared on the core that formats it: only what differs is kept
+  # (an unchanged file's output is dropped, so memory holds one file a core, not the whole tree)
   var res: [Res] = []
-  for j in jobs: res.push(Res("", ""))
-  par for ji in 0..jobs.len:
-    res[ji] = format(jobs[ji].path, jobs[ji].src, o)
+  var same: [Bool] = []
+  for f in files:
+    res.push(Res("", ""))
+    same.push(false)
+  par for ji in 0..files.len:
+    let src = fs.read(files[ji]) else ""
+    var r = format(files[ji], src, o)
+    if r.err == "" and r.out == src:
+      same[ji] = true
+      if check or write_: r.out = ""
+    res[ji] = r
   var bad = 0
   var errs = 0
-  for ii in 0..jobs.len:
-    let r = res[ii]
-    if r.err != "":
-      eprint(r.err)
+  for ii in 0..files.len:
+    if res[ii].err != "":
+      eprint(res[ii].err)
       errs += 1
       continue
     if check:
-      if r.out != jobs[ii].src:
-        print("[warn] " + jobs[ii].path)
+      if not same[ii]:
+        print("[warn] " + files[ii])
         bad += 1
     elif write_:
-      if r.out != jobs[ii].src:
-        fs.write(jobs[ii].path, r.out)?
-        print(jobs[ii].path)
+      if not same[ii]:
+        fs.write(files[ii], res[ii].out)?
+        print(files[ii])
     else:
-      write(r.out)
+      write(res[ii].out)
   if check:
     if bad > 0: eprint("[warn] Code style issues found in {bad} file(s). Run vuprettier --write to fix.")
     else: eprint("All matched files use Prettier code style!")
