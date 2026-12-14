@@ -928,3 +928,30 @@ static vu_str vu_case(const vu_str *s, bool upper) {
     }
     return r;
 }
+
+/* The receiver is a temporary. Only positive capacity owns writable bytes.
+   ASCII mapping preserves offsets, so a Unicode suffix can still be passed
+   intact to the general case mapper (including expansions and invalid UTF-8). */
+static vu_str vu_case_take(vu_str s, bool upper) {
+    if (s.cap <= 0) return vu_case(&s, upper);
+    int64_t i = 0;
+    uint8_t from = upper ? 'a' : 'A';
+    for (; s.len-i >= 16; i += 16) {
+        vu_b16 v = vu_b16_load(s.data+i);
+        if (!vu_b16_all((vu_b16)(v < vu_b16_splat(128)))) break;
+        vu_b16 letters = (vu_b16)((vu_b16)(v - vu_b16_splat(from)) < vu_b16_splat(26));
+        v ^= letters & vu_b16_splat(32);
+        memcpy(s.data+i, &v, 16);
+    }
+    for (; i < s.len && s.data[i] < 128; i++) {
+        if ((uint8_t)(s.data[i] - from) < 26) s.data[i] ^= 32;
+    }
+    if (i < s.len) {
+        vu_str tail = {s.data+i, s.len-i, -1};
+        vu_str mapped = vu_case(&tail, upper);
+        s.len = i;
+        vu_str_cat_bytes(&s, mapped.data, mapped.len);
+        drop_Str(&mapped);
+    }
+    return s;
+}

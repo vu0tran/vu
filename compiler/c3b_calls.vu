@@ -2278,6 +2278,7 @@ fn text_method(var g: G, e: Node) -> CT:
       g.uses_case = true
       var up = "1"
       if name == "lower": up = "0"
+      if b.mode == 3: return CT("vu_case_take(" + b.gcode + ", " + up + ")", "Str")
       code = "vu_case(&(" + rc + "), " + up + ")"
     elif name == "char_count":
       code = "vu_char_count(&(" + rc + "))"

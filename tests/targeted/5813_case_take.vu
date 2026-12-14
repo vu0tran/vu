@@ -1,0 +1,17 @@
+# attack: owned ASCII prefix, expanding Unicode tail, shared slice, and chained conversions
+# expect: output ok
+fn test(s: Str) -> Bool:
+  let original = s + "!"
+  let up = original.upper()
+  let lo = original.lower()
+  let mix = up.lower()
+  return (s + "!").upper() == up and (s + "!").lower() == lo and (s + "!").upper().lower() == mix and original[0..s.len].upper() == s.upper() and original == s + "!"
+
+fn main():
+  var s = ""
+  for i in 0..80:
+    if not test(s) or not test(s + "ßİΩ🌱AbC\0") or not test("λ" + s):
+      print("bad")
+      return
+    s += "aZ"
+  print("ok")
