@@ -1,0 +1,81 @@
+# attack: x += 1 under x < e and x -= 1 under e < x (while and if, both sides, > turned around, and-chains, elif, then-blocks that leave), run at the edges of Int: every step proven safe gives the same values, with no check left
+# expect: output 9223372036854775807 -9223372036854775808 45 6 3 9223372036854775807 -9223372036854775807 12 9223372036854775807 4
+fn rev(var p: [Int], k: Int):
+  var lo = 0
+  var hi = k
+  while lo < hi:
+    let t = p[lo]
+    p[lo] = p[hi]
+    p[hi] = t
+    lo += 1
+    hi -= 1
+
+fn up(x0: Int, n: Int) -> Int:
+  var x = x0
+  if x < n: x += 1
+  return x
+
+fn down(x0: Int, n: Int) -> Int:
+  var x = x0
+  if n < x:
+    x -= 1
+  return x
+
+fn main():
+  let big = 9223372036854775807
+  let small = -big - 1
+  var out: [Str] = []
+  out.push("{up(big - 1, big)}")
+  out.push("{down(small + 1, small)}")
+  var p = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  rev(&p, 9)
+  var s = 0
+  for i in 0..p.len: s += p[i] * (i + 1) - p[i] * i
+  out.push("{s}")
+  # (> turned around, an and-chain, steps after statements that don't assign x)
+  var a = 0
+  var b = 9
+  var n = 0
+  while b > a and n < 100:
+    n += 1
+    a += 1
+    b -= 1
+  out.push("{a + 1}")
+  # (elif and a then-block that leaves)
+  var c = 0
+  var guard = 0
+  while true:
+    guard += 1
+    if guard > 50: break
+    if c > 2: break
+    elif c < 3:
+      c += 1
+      continue
+  out.push("{c}")
+  # (the largest Int reached by steps that are each proven)
+  var m = big - 3
+  while m < big: m += 1
+  out.push("{m}")
+  var q = small + 3
+  while small + 1 < q: q -= 1
+  out.push("{q}")
+  # (the other side moves: x stays below what e was when tested)
+  var lo = 0
+  var hi = 24
+  while lo < hi:
+    hi -= 1
+    lo += 1
+  out.push("{lo}")
+  var e = big
+  var x = big - 1
+  if x < e:
+    e = 0
+    x += 1
+  out.push("{x}")
+  var w = 0
+  var lim = 4
+  while w < lim:
+    if w == 100: return
+    w += 1
+  out.push("{w}")
+  print(" ".join(out))

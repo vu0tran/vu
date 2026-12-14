@@ -1,0 +1,37 @@
+# attack: x in [Byte] and x in [Bool] (memchr): empty lists, one element, the hit first or last, 0 and 255, views of slices, lists of every length to 70
+# expect: output 127601 LO
+fn main():
+  var seed = 777
+  var count = 0
+  var marks = ""
+  let e: [Byte] = []
+  if byte(0) in e: marks += "a"
+  let eb: [Bool] = []
+  if true in eb or false in eb: marks += "b"
+  for n in 0..70:
+    var bs: [Byte] = []
+    var fl: [Bool] = []
+    for i in 0..n:
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      bs.push(byte(seed % 7 * 40))
+      fl.push(seed % 13 != 0)
+    for v in 0..256:
+      if byte(v) in bs: count += v + n
+    if true in fl: count += 1
+    if false in fl: count += 1000
+    if n > 2:
+      let part = bs[1..n - 1]
+      for v in [0, 40, 240, 255]:
+        if byte(v) in part: count += 7
+      let fp = fl[n - 1..n]
+      if false in fp: count += 3
+      let none = bs[n..n]
+      if byte(0) in none: marks += "c"
+  var last: [Byte] = []
+  for i in 0..100: last.push(byte(1))
+  last.push(byte(255))
+  if byte(255) in last: marks += "L"
+  if byte(0) in last: marks += "Z"
+  let one = [byte(0)]
+  if byte(0) in one: marks += "O"
+  print("{count} {marks}")

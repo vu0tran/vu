@@ -5,7 +5,9 @@ fn producer(k: Int, n: Int, own out: Chan[Int], own done: Chan[Int]):
     out.send(k * n + i)
   done.send(1)
 
-fn consumer(own c: Chan[Int], own res: Chan[Int]):
+# (the total and the count on channels of their own: two consumers ending at once would interleave
+# their two sends on one channel)
+fn consumer(own c: Chan[Int], own res: Chan[Int], own cnt: Chan[Int]):
   var total = 0
   var count = 0
   while true:
@@ -13,16 +15,17 @@ fn consumer(own c: Chan[Int], own res: Chan[Int]):
     total += v
     count += 1
   res.send(total)
-  res.send(count)
+  cnt.send(count)
 
 fn main() throws:
   let c: Chan[Int] = chan(2)
   let done: Chan[Int] = chan(3)
-  let res: Chan[Int] = chan(6)
+  let res: Chan[Int] = chan(3)
+  let cnt: Chan[Int] = chan(3)
   for k in 0..3:
     spawn producer(k, 10000, c, done)
   for k in 0..3:
-    spawn consumer(c, res)
+    spawn consumer(c, res, cnt)
   for p in 0..3:
     let x = done.recv()?
   c.close()
@@ -30,5 +33,5 @@ fn main() throws:
   var count = 0
   for k in 0..3:
     total += res.recv()?
-    count += res.recv()?
+    count += cnt.recv()?
   print("{count} {total}")

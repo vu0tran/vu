@@ -1204,7 +1204,7 @@ fn ap_root(e: Node) -> Str:
   return "?"
 
 fn ap_mutating(m: Str) -> Bool:
-  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove"
+  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove" or m == "write_le" or m == "write_be" or m == "write"
 
 fn ap_effect_builtin(n: Str) -> Bool:
   # (eprint and exit jump out of a chunk on the pool, which runs again in order: vu_ap_effect)
@@ -2070,6 +2070,10 @@ fn match_values(var g: G, n: Node) -> Bool:
   var lines: [Int] = []
   var conds: [Str] = []
   var arms: [Int] = []
+  # (a Str arm's value: its length, text and arm number, for the dispatch on the length below)
+  var slens: [Int] = []
+  var sbodies: [Str] = []
+  var sarms: [Int] = []
   for ai in 1..n.kids.len:
     let arm = n.kids[ai]
     if arm.op != "lit":
@@ -2092,6 +2096,9 @@ fn match_values(var g: G, n: Node) -> Bool:
         strs[body] = arm.line
         if body.len == 0: cs.push(sv + "->len == 0")
         else: cs.push("(" + sv + "->len == {body.len} && memcmp(" + sv + "->data, " + cstr(body) + ", {body.len}) == 0)")
+        slens.push(body.len)
+        sbodies.push(body + "")
+        sarms.push(arms.len)
         continue
       if t == "Str": err(g, arm.line, "the match is on a Str, so its arms are text like \"a\", not numbers")
       var lo = 0
@@ -2127,6 +2134,26 @@ fn match_values(var g: G, n: Node) -> Bool:
     conds.push(join(cs, " || "))
     arms.push(ai)
   if dflt < 0: err(g, n.line, "a match on " + tn(t) + " values needs a '_' arm for the values its arms don't name")
+  if t == "Str" and slens.len >= 4:
+    # A match on a Str of 4 or more values picks its arm with a switch on the length, then compares
+    # the bytes only of the values of that length (each arm then tests the arm number, which the C
+    # compiler turns into a jump), not one length-and-bytes test after another. (With fewer values
+    # the plain tests are cheaper: 2 values measured 0.9% more instructions through the switch.)
+    let ai = tmp(&g)
+    var used: {Int: Bool} = {}
+    var cases: [Str] = []
+    for i in 0..slens.len:
+      let ln = slens[i]
+      if ln in used: continue
+      used[ln] = true
+      var tests: [Str] = []
+      for j in i..slens.len:
+        if slens[j] != ln: continue
+        if ln == 0: tests.push(ai + " = {sarms[j]};")
+        else: tests.push("if (vu_str_eq_lit(" + sv + ", " + cstr(sbodies[j]) + ", {ln})) " + ai + " = {sarms[j]};")
+      cases.push("case {ln}: " + join(tests, " else ") + " break;")
+    emit(&g, "int " + ai + " = -1; switch (" + sv + "->len) {{ " + join(cases, " ") + " default: break; }}")
+    for idx in 0..conds.len: conds[idx] = ai + " == {idx}"
   let snap = snapshot(g)
   var ends: [Snap] = []
   for idx in 0..arms.len:
@@ -2438,7 +2465,7 @@ fn plus_text(e: Node) -> Bool:
 
 # (the built-in methods of lists, strings and maps that borrow the value they're called on)
 fn spare_builtin(m: Str) -> Bool:
-  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
+  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "write_le", "write_be", "write", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
 
 # Does e use name only where it's borrowed (ok: e itself is in such a place)? A use that could keep
 # the value (move it) answers false.

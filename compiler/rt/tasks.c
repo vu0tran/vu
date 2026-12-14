@@ -146,7 +146,7 @@ const char *__asan_default_options(void) { return "detect_stack_use_after_return
 #define VU_TASK_STACK ((size_t)8 << 20)
 #define VU_TASK_GUARD ((size_t)64 << 10)
 #define VU_MAX_LOOPS 256
-enum { VU_W_NONE, VU_W_FD, VU_W_CHAN, VU_W_SLEEP, VU_W_SEL };
+enum { VU_W_NONE, VU_W_FD, VU_W_CHAN, VU_W_SLEEP, VU_W_SEL, VU_W_BLK };
 /* A channel's lock. macOS's pthread mutex costs about twice os_unfair_lock uncontended and much more
    contended; Linux's is a futex already. Held only for a few instructions, never across a switch. */
 #ifdef __APPLE__
@@ -200,6 +200,7 @@ typedef struct vu_sock {
     vu_task *reader, *writer;
     void *ssl, *tls_ctx;
     bool hs, moved;               /* moved: was watched by another thread's poller before */
+    bool wwatch;                  /* (macOS) its poller watches it for room to write too */
     int rpend, wpend;             /* readiness that arrived while no task was waiting */
     vu_loop *loop;
 } vu_sock;
@@ -216,6 +217,7 @@ struct vu_loop {
     pthread_mutex_t qlock;        /* the ready queue, which other threads may steal from */
     vu_task *qhead, *qtail;
     int64_t nready;
+    int64_t nstarted;             /* its tasks that have started and not ended (main's own included) */
 };
 VU_G int vu_nsleeping;          /* loops asleep in epoll_wait (that could take work)*/
 VU_G vu_loop vu_loops[VU_MAX_LOOPS];
@@ -224,6 +226,10 @@ VU_G bool vu_workers_started;
 VU_G uint32_t vu_next_loop;
 VU_G int64_t vu_nactive;        /* tasks that can still run: every task not waiting forever on a channel */
 VU_G int vu_last_wait_line;
+#ifdef __APPLE__
+VU_G bool vu_lazy_write VU_GI(true);   /* (VU_LAZY_WRITE=0: the write filter from the start, for measuring) */
+#endif
+VU_G bool vu_blk_always;        /* VU_BLK_ALWAYS set: every blocking call goes to a blocking-call thread (tests) */
 /* This thread's scheduler state: one VU_FTL (a few instructions to reach on macOS, not a call each) */
 typedef struct {
     vu_loop *my;
@@ -276,12 +282,18 @@ static void vu_thread_tasks(vu_loop *L) {
 #endif
     vu_cur_task = &vu_base_task;
 }
+static bool vu_env_on(const char *name) { const char *e = getenv(name); return e && *e && strcmp(e, "0") != 0; }
 static void vu_tasks_init(void) {
     if (vu_cur_task) return;
     /* the first task operation, on the main thread: main is the first task */
     vu_loop_init(&vu_loops[0]);
     __atomic_store_n(&vu_nloops, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vu_nactive, 1, __ATOMIC_SEQ_CST);
+    vu_loops[0].nstarted = 1;   /* main */
+    vu_blk_always = vu_env_on("VU_BLK_ALWAYS");
+#ifdef __APPLE__
+    { const char *e = getenv("VU_LAZY_WRITE"); if (e && !strcmp(e, "0")) vu_lazy_write = false; }
+#endif
     vu_thread_tasks(&vu_loops[0]);
 }
 /* Every task operation: tasks run on the task threads, so par loop threads can't use them. */
@@ -545,7 +557,10 @@ static void vu_reap(void) {
 static void vu_switch_to(vu_task *t) {
     vu_task *from = vu_cur_task;
     if (t == from) return;
-    if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
+    if (!vu_has_started(t)) {
+        __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
+        if (t->mem) vu_my->nstarted++;
+    }
     /* (a thread's own context only waits for a task to run: switching out of it, a task starts running) */
     if (from == &vu_base_task) __atomic_add_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
     else if (t == &vu_base_task) __atomic_sub_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
@@ -575,6 +590,10 @@ static void vu_switch_to(vu_task *t) {
 }
 static __attribute__((noreturn, cold)) void vu_deadlock(int line) {
     static const char m[] = "deadlock: every task is waiting on a channel, and none can be woken";
+    /* (every waiting task's frames are abandoned, as a panic past a par loop's frames is: what they
+       hold, or a blocking call's result handed to one, isn't a leak, so the exit skips the leak check;
+       5803 failed under LeakSanitizer on Linux) */
+    __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_SEQ_CST);
     vu_panic(line, m, sizeof m - 1);
 }
 /* -- sockets freed while another thread's poller may still hold an event for them: freed once every
@@ -730,7 +749,16 @@ static void vu_sock_watch(vu_sock *s, int line) {
         epoll_ctl(s->loop->ep, EPOLL_CTL_DEL, s->fd, NULL);
         s->moved = true;
     }
-    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data = {.ptr = s}};
+#ifdef __APPLE__
+    /* kqueue reports room to write each time the other side acknowledges data (an edge-triggered
+       epoll only after a write found no room), so a server sending small replies was woken for every
+       one: the write filter is added only once a task waits to write (vu_wait_fd) */
+    uint32_t want = vu_lazy_write ? EPOLLIN | EPOLLRDHUP | EPOLLET : EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    s->wwatch = !vu_lazy_write;
+#else
+    uint32_t want = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+#endif
+    struct epoll_event ev = {.events = want, .data = {.ptr = s}};
     if (epoll_ctl(L->ep, EPOLL_CTL_ADD, s->fd, &ev) < 0) vu_fail(line, "can't watch a socket: %s", strerror(errno));
     s->loop = L;
 }
@@ -738,6 +766,14 @@ static void vu_sock_watch(vu_sock *s, int line) {
 static bool vu_wait_fd(vu_sock *s, bool write, int64_t deadline, int line) {
     vu_task *t = vu_cur_task;
     vu_sock_watch(s, line);
+#ifdef __APPLE__
+    if (write && !s->wwatch) {
+        /* (reported at once if there is room already: no wake is lost) */
+        struct epoll_event ev = {.events = EPOLLOUT | EPOLLET, .data = {.ptr = s}};
+        if (epoll_ctl(s->loop->ep, EPOLL_CTL_ADD, s->fd, &ev) < 0) vu_fail(line, "can't watch a socket: %s", strerror(errno));
+        s->wwatch = true;
+    }
+#endif
     vu_task **slot = write ? &s->writer : &s->reader;
     int *pend = write ? &s->wpend : &s->rpend;
     t->wait_kind = VU_W_FD;
@@ -761,6 +797,7 @@ static bool vu_wait_fd(vu_sock *s, bool write, int64_t deadline, int line) {
 /* -- spawning */
 static void vu_task_exit(void) {
     vu_dead = vu_cur_task;
+    vu_my->nstarted--;
     if (__atomic_sub_fetch(&vu_nactive, 1, __ATOMIC_SEQ_CST) == 0)
         vu_deadlock(__atomic_load_n(&vu_last_wait_line, __ATOMIC_RELAXED));
     vu_block();   /* never returns: the next task to run on this thread frees this one */
@@ -893,6 +930,103 @@ static void vu_task_yield(void) {
     t->wait_kind = VU_W_SLEEP;
     t->wait_line = 0;
     vu_wait_until(vu_now_ns());
+    vu_block();
+}
+/* -- calls that can block the thread (a file read, a program run): run on a thread of their own while
+   the task waits as it does for the network, so that the other tasks of its thread keep running (fs.read
+   of a FIFO no one has opened yet waits for a writer; os.run waits for the program). A task alone on its
+   thread, with no task queued there, makes the call itself: nothing else of that thread can be held up
+   then (a task queued there meanwhile hasn't started, and an idle thread is woken to take it: vu_wake,
+   vu_steal), and the hand-off costs a few microseconds a call.
+   The blocking-call threads start as needed (one per call in progress, up to VU_BLK_MAX; more wait their
+   turn) and end after 10 s with nothing to do. */
+#define VU_BLK_MAX 512
+typedef struct vu_blk { void (*fn)(void *); void *arg; vu_task *t; struct vu_blk *next; } vu_blk;
+VU_G pthread_mutex_t vu_blk_lock VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G pthread_cond_t vu_blk_cond VU_GI(PTHREAD_COND_INITIALIZER);
+VU_G vu_blk *vu_blk_head, *vu_blk_tail;
+VU_G int vu_blk_idle, vu_blk_nthreads, vu_blk_queued;
+VU_X28_FN(static, void *, vu_blk_thread, (void *p), (p)) {
+    (void)p;
+    vu_ftl_fill();
+    pthread_mutex_lock(&vu_blk_lock);
+    for (;;) {
+        while (!vu_blk_head) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 10;
+            vu_blk_idle++;
+            int rc = pthread_cond_timedwait(&vu_blk_cond, &vu_blk_lock, &ts);
+            vu_blk_idle--;
+            if (rc == ETIMEDOUT && !vu_blk_head) {
+                vu_blk_nthreads--;
+                pthread_mutex_unlock(&vu_blk_lock);
+                return NULL;
+            }
+        }
+        vu_blk *j = vu_blk_head;
+        vu_blk_head = j->next;
+        if (!vu_blk_head) vu_blk_tail = NULL;
+        vu_blk_queued--;
+        pthread_mutex_unlock(&vu_blk_lock);
+        vu_task *t = j->t;
+        j->fn(j->arg);
+        vu_wake(t);   /* (j, on t's stack, is gone once t runs) */
+        pthread_mutex_lock(&vu_blk_lock);
+    }
+}
+/* Whether a blocking call from here should go to a blocking-call thread: from a task that shares its
+   thread with others that have started (not from a par loop's thread, or a Memo value being computed). */
+static inline bool vu_blk_wanted(void) {
+    vu_task *t = vu_cur_task;
+    if (!t || vu_in_par()) return false;
+#ifdef VU_MEMO
+    if (vu_memo_depth) return false;
+#endif
+    vu_loop *L = vu_my;
+    /* (a task queued here, even one that hasn't started, could be the one that would end the call:
+       a FIFO's writer) */
+    return L->nstarted > 1 || __atomic_load_n(&L->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&L->rhead, __ATOMIC_RELAXED) ||
+           vu_blk_always;
+}
+/* Runs fn(arg) on a blocking-call thread; the current task waits meanwhile. */
+static void vu_blk_run(void (*fn)(void *), void *arg) {
+    vu_task *t = vu_cur_task;
+    vu_blk j = {fn, arg, t, NULL};
+    t->wait_kind = VU_W_BLK;
+    t->wait_line = 0;
+    pthread_mutex_lock(&vu_blk_lock);
+    if (vu_blk_tail) vu_blk_tail->next = &j;
+    else vu_blk_head = &j;
+    vu_blk_tail = &j;
+    vu_blk_queued++;
+    bool start = vu_blk_queued > vu_blk_idle && vu_blk_nthreads < VU_BLK_MAX;
+    if (start) vu_blk_nthreads++;
+    pthread_cond_signal(&vu_blk_cond);
+    pthread_mutex_unlock(&vu_blk_lock);
+    if (start) {
+        pthread_t th;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&at, (size_t)1 << 20);
+        int rc = pthread_create(&th, &at, vu_blk_thread, NULL);
+        pthread_attr_destroy(&at);
+        if (rc != 0) {
+            pthread_mutex_lock(&vu_blk_lock);
+            vu_blk_nthreads--;
+            bool none = vu_blk_nthreads == 0;
+            /* no thread at all to run it: take the call back and make it here */
+            bool mine = false;
+            if (none) {
+                vu_blk **q = &vu_blk_head, *prev = NULL;
+                while (*q && *q != &j) { prev = *q; q = &(*q)->next; }
+                if (*q) { *q = j.next; if (vu_blk_tail == &j) vu_blk_tail = prev; vu_blk_queued--; mine = true; }
+            }
+            pthread_mutex_unlock(&vu_blk_lock);
+            if (mine) { t->wait_kind = VU_W_NONE; fn(arg); return; }
+        }
+    }
     vu_block();
 }
 /* -- channels: a queue of up to cap values, shared by the tasks holding it (counted references).

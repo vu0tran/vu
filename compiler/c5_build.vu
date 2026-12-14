@@ -829,7 +829,16 @@ fn ref_pats(ids: {Str: Int}) -> [Str]:
   return r
 
 fn c_fn_name(sig: Str) -> Str:
-  let p = sig.find("(", 0)
+  # (past any __attribute__((...)) first: a par loop's body is declared noinline, and its name read as
+  # "__attribute__" kept it out of ffi_reach's graph, so C called in it was never checked)
+  var from = 0
+  var at = sig.find("__attribute__((", 0)
+  while at >= 0:
+    let e = sig.find("))", at)
+    if e < 0: return ""
+    from = e + 2
+    at = sig.find("__attribute__((", from)
+  let p = sig.find("(", from)
   if p <= 0: return ""
   var a = p
   while a > 0 and is_name_char(sig[a - 1]): a -= 1
@@ -4104,7 +4113,9 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   out.push(rt_runtime())
   # (a par for in C built without Vu's pool, -DVU_PAR, as bootstrap.sh builds the compiler's own seed
   # with a plain cc command: its chunks run in order on the calling thread)
-  if g.uses_par and not g.par_omp: out.push("#if !defined(VU_PAR) && !defined(_OPENMP)\ntypedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\nstatic inline void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{ (void)top; if (ck == 0) ck = 1; for (uint64_t lo = 0; lo < cnt; lo += ck) fn(ctx, lo, cnt - lo > ck ? lo + ck : cnt); }}\n#endif")
+  # (also under -fopenmp without -DVU_PAR, as the differential suite's audit compiles: the runtime's VU_PAR
+  # block is off there too, and without this vu_par_run had no declaration)
+  if g.uses_par and not g.par_omp: out.push("#if !defined(VU_PAR) || defined(_OPENMP)\ntypedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\nstatic inline void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{ (void)top; if (ck == 0) ck = 1; for (uint64_t lo = 0; lo < cnt; lo += ck) fn(ctx, lo, cnt - lo > ck ? lo + ck : cnt); }}\n#endif")
   if g.uses_case: out.push(rt_case())
   if g.uses_norm: out.push(rt_norm())
   if g.uses_crypto: out.push(rt_crypto())
