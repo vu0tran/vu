@@ -4908,6 +4908,29 @@ VU_HAS_ATTR static bool NAME(const T *a, int64_t n, T x) { \
 }
 VU_HAS_FN(vu_has_i64, int64_t)
 VU_HAS_FN(vu_has_f64, double)
+/* A hand-written search loop's first match (first_scan in the compiler): the first i with a[i] == x, or
+   -1. Blocks of 32 compared without a branch each (the C compiler vectorizes them), then the block
+   with the match, element by element; Bytes and Bools by memchr. Never inlined: it runs only on lists
+   of 64 or more, and inlined it made the search function around it too big to inline itself (a
+   search of a 4-element list took 23% more instructions). */
+#define VU_FIRST_FN(NAME, T) \
+__attribute__((noinline)) static int64_t NAME(const T *a, int64_t n, T x) { \
+    int64_t i = 0; \
+    for (; i + 32 <= n; i += 32) { \
+        int hit = 0; \
+        for (int j = 0; j < 32; j++) hit |= a[i + j] == x; \
+        if (hit) break; \
+    } \
+    for (; i < n; i++) if (a[i] == x) return i; \
+    return -1; \
+}
+VU_FIRST_FN(vu_first_i64, int64_t)
+VU_FIRST_FN(vu_first_f64, double)
+__attribute__((noinline)) static int64_t vu_first_u8(const void *a, int64_t n, uint8_t x) {
+    if (n <= 0) return -1;
+    const uint8_t *p = (const uint8_t *)memchr(a, x, (size_t)n);
+    return p ? (int64_t)(p - (const uint8_t *)a) : -1;
+}
 /* x in xs for Bytes and Bools (one byte each, Bools 0 or 1): memchr, vectorized in every C library */
 static inline bool vu_has_u8(const void *a, int64_t n, uint8_t x) {
     return n > 0 && memchr(a, x, (size_t)n) != NULL;

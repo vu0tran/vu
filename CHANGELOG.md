@@ -7,6 +7,35 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Hand-written searches of long lists scanned in blocks
+
+`for i in 0..xs.len: if xs[i] == x: ...; return` (or `break`), and the `for v in xs` and
+`let v = xs[i]` forms, over a list of Ints, Floats, Bytes or Bools with no index (lix_loop's), now
+find the first match with a scan (`first_scan` in c4_stmt.vu). The scan is `vu_first_i64`/`_f64`
+(blocks of 32 compared without a branch each, which the C compiler vectorizes) or memchr for
+Bytes and Bools. The loop then runs as written over that one position, or not at all.
+
+- **Two copies by length:** a list under 64 elements runs the loop as written, because the scan cost
+  more there. The scan is never inlined: inlined, it made the search function around it too big to
+  inline, and a search of a 4-element list took 23% more instructions.
+- **Measured:** 20,000 searches of a 5,000-element list went from 515M to 171M instructions (Go:
+  518M). On a list of 1, 4, 16 and 33 elements, a search costs +12%, +7%, +3% and +2% instructions:
+  the length test. From 63 elements up it's the same or better.
+- **Real programs:** the compiler has 3 such loops, vlint 18, vtsc 8, json and vuprettier none. vlint
+  over 35,873 files is unchanged (35.5G instructions, same output): its searches are short or
+  not hot.
+- **Attack rounds:**
+  1. Every element type, NaN and -0.0, the range/each/let forms, block boundaries, duplicates, code
+     before the break, and a list kept narrow, which is left alone (5820). Nothing found.
+  2. Generic instances, var parameters changed in the body, nested and repeated searches (the
+     index path still taken), par loops, closures, and shapes that mustn't match (5821). Nothing
+     found.
+  3. Every length from 0 to 140 against every match position, for Int, Float and Byte lists (5822).
+     Nothing found.
+  All print the same as the old compiler and run clean under ASan/UBSan, with no C audit warnings.
+  The first version scanned lists from 32 elements and inlined the scan; my measurements found the
+  short-list costs above, and the two copies and noinline fixed them.
+
 ## copy(x) at x's last use moves x
 
 `copy(x)`, where x is a local the current block owns and nothing after the statement mentions it

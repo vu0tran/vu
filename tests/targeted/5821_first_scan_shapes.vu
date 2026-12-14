@@ -1,0 +1,88 @@
+# attack: first_scan beside other paths: generic instances, var params changed in the body, nested searches, repeated searches (index), par loops, closures, shapes that mustn't match (!=, elif, a call or the list in x, code after the if)
+# expect: output 2 -1 1 2;5 10 12;1 37 15 3 10 -2 33033;49950;0,17,34,14,31,11,28,8,25,5,22,2,19,36,16,33,;24 14;
+fn gidx[T](xs: [T], k: T) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+  return -1
+
+fn grow_find(var xs: [Int], k: Int) -> Int:
+  xs.push(k)
+  for i in 0..xs.len:
+    if xs[i] == k:
+      xs.push(i)
+      return i
+  return -1
+
+fn first_dup(xs: [Int]) -> Int:
+  for y in xs:
+    var c = 0
+    for i in 0..xs.len:
+      if xs[i] == y:
+        c = i
+        break
+    if c > 0: return c
+  return -1
+
+fn calls(n: Int) -> Int:
+  return n % 5
+
+fn not_simple(xs: [Int]) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == calls(i + 3): return i
+  return -1
+
+fn names_list(xs: [Int]) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == xs[xs.len - 1]: return i
+  return -1
+
+fn neq(xs: [Int], k: Int) -> Int:
+  for i in 0..xs.len:
+    if xs[i] != k: return i
+  return -1
+
+fn with_elif(xs: [Int], k: Int) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+    elif xs[i] > 100: return -2
+  return -1
+
+fn after_if(xs: [Int], k: Int) -> Int:
+  var n = 0
+  for i in 0..xs.len:
+    if xs[i] == k: return i * 1000 + n
+    n += 1
+  return -1
+
+fn main():
+  var out = ""
+  var xs: [Int] = []
+  for i in 0..90: xs.push((i * 11) % 37)
+  out += "{gidx(xs, 22)} {gidx(xs, 99)} {gidx([1.5, 2.5], 2.5)} {gidx(["a", "b", "c"], "c")};"
+  var ys = [3, 1, 4, 1, 5, 9, 2, 6]
+  out += "{grow_find(&ys, 9)} {grow_find(&ys, 77)} {ys.len};"
+  out += "{first_dup(xs)} {not_simple(xs)} {names_list(xs)} {neq([4, 4, 4, 5], 4)} {with_elif(xs, 36)} {with_elif([200, 5], 5)} {after_if(xs, 30)};"
+  # repeated searches in a loop (an index pays here)
+  var hits = 0
+  for r in 0..3000:
+    for i in 0..xs.len:
+      if xs[i] == r % 40:
+        hits += i
+        break
+  out += "{hits};"
+  # in a par loop
+  var res: [Int] = [0] * 16
+  par for j in 0..16:
+    var at = -1
+    for i in 0..xs.len:
+      if xs[i] == j * 2:
+        at = i
+        break
+    res[j] = at
+  var rs = ""
+  for v in res: rs += "{v},"
+  out += rs + ";"
+  # in a closure
+  let f = fn(k: Int) -> Int => gidx(xs, k)
+  out += "{f(5)} {f(6)};"
+  print(out)
