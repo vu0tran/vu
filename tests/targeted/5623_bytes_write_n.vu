@@ -1,0 +1,6 @@
+# attack: write_le with a byte count past 8 stops the program with a clear message
+# expect: panic write_le(v, 9): n is how many bytes to write, 1 to 8
+fn main():
+  var w: [Byte] = []
+  let n = 9
+  w.write_le(1, n)

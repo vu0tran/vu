@@ -12392,6 +12392,36 @@ build.sh reached a fixed point at every commit.
   is macOS arm64 asm, and the rest is plain C.
 
 The whole targeted suite (tests/run_targeted.sh) passed 1,792 programs with 0 failures.
+**Also: C called inside a par loop was no longer stopped** (found by #77's Linux gate: ffi tests 09, 37 and
+46 exited 0). A par loop's body is its own `noinline` function, and `c_fn_name` took the name before
+the signature's first `(`: `__attribute__` for that function. So the body was missing from
+`ffi_reach`'s call graph, and the functions it called were marked `VU_FFI_OFF`. `c_fn_name` now skips
+attributes. On this Mac (built without leak detection, which Apple's ASan lacks): the 11 par tests of
+tests/ffi (09, 37-46) give what their headers expect; run_ffi's check of which functions keep the
+check passes; run_quick autopar/parpipe/memo passed. The memo cache's base names come from the same
+function and were wrong the same way for noinline functions.
+
+**Also: test 5601 fixed (the test, not the runtime).** It failed once on ARM64 Linux (#87's CI) with
+`400210941 49804059` for `30000 449985000`: the two add up to the same total. Each consumer sent its
+total and then its count on one shared channel, so two consumers ending at once could interleave and
+main paired one's total with another's. The count now has a channel of its own. Ran 3 times at 4
+threads and in run_quick: exact.
+
+**Also: par loops' pool sized by the cores the program may use.** The pool (and vu_kthreads) took
+`sysconf(_SC_NPROCESSORS_ONLN)` when neither OMP_NUM_THREADS nor VU_THREADS was set, while task threads
+already read the affinity mask. Under `taskset`, or in a container whose cpuset holds 2 of 64 cores,
+a par loop started 64 threads that took turns on 2 cores. Now both read `sched_getaffinity` on Linux
+(`vu_cores`), the cores online elsewhere. Found while pinning bench/compare.sh's threaded benchmarks
+for the Linux runs. Checked here: builds, run_quick autopar/parpipe/parred/unordered passed, gcc 14
+audit clean. The new run_cli.sh check (a par program's Threads in /proc: all cores unpinned, 2 under
+`taskset -c 0,1`) runs only on Linux, so CI is its first run.
+
+**Also: gcc 13's `-Wtype-limits` in Int-key maps.** #77's audit, now printing the C line, showed it:
+`vu_mpf_grow` compares with `VU_IPF_BYTES`, which folds to a constant 0 on that runner, and gcc 13 warns
+that `x >= 0` always holds (on 1045, 1047, 1050 and 1058). The limit is read into a `const` variable
+first; the code is the same. gcc 14 here doesn't warn on either version, so only the Linux audit
+confirms it. run_quick dense_map/map_: passed.
+
 ## Round 14C: the IndVarSimplify bug (branch vu-r14c)
 
 Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
@@ -18393,6 +18423,36 @@ On aws-sdk-go v1.55.7 (3848 issues): one line differs, where two of wsl's issues
 uniq-by-line keeps one. wsl reports from a Go map, so which one golangci-lint keeps varies: on
 that package alone it gave vgolint's answer six runs out of six. The other corpus modules weren't
 run (stopped to leave the machine to two gates).
+## A cache hit in 35 instructions instead of 60 (branch vu-memo-hit)
+
+A hit in a cached function's cache cost about 60 instructions on arm64 (`vu_amw_f` disassembled), a
+third of them overhead:
+
+- **The miss's registers saved on every hit.** The lookup and the miss (make the cache, check the
+  window, call the body, keep its value) were one function, so clang saved and restored five pairs of
+  registers around every call, hits included (12 instructions). Now `vu_amw_f` is only the lookup, a
+  leaf that saves nothing, and a miss tail-calls `vu_amm_f` with the hash (and the outer call's number,
+  for a recursion cached within each outer call).
+- **Three 64-bit constants** (a seed, the mixing multiplier and the finalizer's), each four
+  instructions to make. The hash now starts from 0 and the finalizer uses the mixing multiplier, so
+  one constant is made once.
+- **Two counters on every lookup.** A hit now counts hits and a miss counts misses; the window
+  (`vu_am_window`) adds them, and is checked on a miss (a cache that only hits has no reason to stop).
+
+Measured (M1 Max, median of 5 alternated runs, instructions from `/usr/bin/time -l`, the same output):
+
+| | before | after |
+|---|---|---|
+| 10M calls of `part(40 + x, 30)`, every one a hit, one thread | 1.005 G | 0.723 G (-28%) |
+| the same from a task (thread-local caches) | 0.387 G (3M calls) | 0.309 G (-20%) |
+| bench/memo 3: `part(300, 300)`, a cache too small for its states | 1.308 G | 1.127 G (-14%) |
+| bench/memo 1: edit distance, 4,000 pairs (cached within each outer call) | 0.106 G | 0.099 G |
+
+A function with no parameters (its miss takes only the hash) was checked by hand: cached by default
+and forced, the same value. The memo suite 30 of 30 (each test plain, cached, under ASan/UBSan and the
+C check; TSan for the threaded ones), the targeted tests matching memo, fj, fork, recur, pure, once
+and comptime 110 of 110. `memo_ccheck.py` now expects three parts for each cached function.
+
 ## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
 
 On this M1 Max, vknip on the generated monorepo (`knip/test/genmono.py DIR 100 300 0`: 32,944 files,
@@ -18546,3 +18606,879 @@ and writing the sequences 1.68 G (7.4 million of them, 227 instructions each).
 The third and second rounds found nothing; they're in `run_zstd.py` now (the damaged frames, 300 in
 the release build and 100 under the sanitizers, the windows and the bombs). Not done: dictionaries,
 levels past 1's greedy matching (`compress_level` takes 1 and up but matches the same way), streaming.
+## vugrep: a ripgrep-style recursive search (branch vugrep)
+
+`grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the
+manner of ripgrep: `vugrep [OPTIONS] PATTERN [PATH...]`. About 1,700 lines: `main.vu` (options, the
+walk, the search tasks), `search.vu` (one file's search and its output), `ignore.vu` (gitignore
+rules and globs), and `glue.c` (readdir with d_type, the byte scans, isatty).
+
+- **The walk** respects `.gitignore` (in a git repository: nested ones, those of the folders above
+  the start up to the repository's root, `.git/info/exclude` and the global `~/.config/git/ignore`),
+  `.ignore` files and hidden files, skips symbolic links, and skips binary files (a zero byte
+  anywhere; a file named on the command line is searched up to it, and a later match is reported as
+  rg reports it). A coordinator task hands folders to up to 4 listing tasks, which send files to one
+  search task per core (at most 12); each file's output is written in one piece.
+- **The search** never splits a file into lines. A literal is found with a packed-pair search (the
+  needle's two rarest bytes tested 16 positions at a time, as rg's memchr crate does: macOS's
+  `memmem` compares at every position and was 3-4 times slower here); with `-i`, the same comparing
+  `byte | 0x20`. An alternation of literals (`foo|bar`, several `-e`) finds each literal by itself,
+  earliest first. A regex with a literal that every match holds (`[A-Z][a-z]+Error`: `Error`) finds the
+  candidate lines with that literal and checks each line with std/re; one without runs std/re's DFA
+  over the whole buffer, and only a match that spans a newline is checked again on its line. Line
+  boundaries are found around each hit, and line numbers by counting newlines between hits (16
+  bytes a step), only when they're shown.
+- **Options**: `-i -s -S -w -F -e -v -o -q -l -c -n -N -H --no-filename --heading --no-heading -g
+  (with `{a,b}`) -t (rg's 206 types, `--type-list`) -A -B -C -m -a --color --json --files --hidden
+  --no-ignore -j`. The output, its
+  colors and the exit codes (0 a match, 1 none, 2 an error) are rg's; the `--json` messages are rg's
+  (begin, match with submatches and offsets, context, end, summary). `-w` is rg's: no word character
+  just before or after the match (`\b` is not the same for `-w '= 0'`). `(?i)` at the start, Unicode
+  `-i` for single characters, and a pattern with `\n` refused, as rg does. Standard input is
+  searched when no path is given and it's a pipe or a file.
+
+**Correctness**: `grep/tests/compare.sh` runs 40 option/pattern combinations on 8 folders of this
+repository (compiler, ts, golint, knip, std, jq, tests/targeted, and the whole checkout) through rg
+14.1.1 and vugrep, and compares their sorted outputs (rg's order varies from run to run) and exit codes: 319 of 320
+identical. The one
+difference is rg's: `;$` under `ts/` finds `ts/vtests/packages/node_modules/@sc/pkg/dist/index.d.ts`
+for vugrep and not for rg, which ignores that `dist/` from the root .gitignore's `dist/` although the
+same file's `!ts/vtests/**/dist/` re-includes it (`git check-ignore` agrees with vugrep, and so does
+rg itself when started at `ts/vtests/packages`). `grep/tests/fixture.sh` builds a small repository
+with nested ignore files, negations, anchored and folder-only rules, hidden files, binary files,
+CRLF, a byte-order mark, context edge cases and the literal prefilters: 100 of 100 identical. ASan/UBSan (`tests/try.sh` on
+four argument sets, and the `--san` build over the whole checkout with five) and ThreadSanitizer
+(`--tsan`, two runs over the checkout): no reports; the C audit: no warnings.
+
+**Speed** (`grep/tests/bench.sh`: the two tools' runs interleaved, medians of 11; M1 Max, 10 cores,
+the machine shared with other sessions at a load average of 15 to 30, so the absolute times moved
+between runs; rg 14.1.1). The whole checkout (8,400 files searched, 92 MB), measured before `-v`/`-o`/`-m` and the types were
+added (they don't touch this path):
+
+| pattern | rg wall | vugrep wall | rg CPU | vugrep CPU |
+|---|---|---|---|---|
+| `fn_call` | 0.112 s | 0.100 s | 0.83 s | 0.57 s |
+| `xyzzy_nothing` | 0.112 | 0.099 | 0.85 | 0.54 |
+| `-c return` | 0.115 | 0.099 | 0.88 | 0.57 |
+| `'fn [a-z_]+\('` | 0.113 | 0.098 | 0.90 | 0.56 |
+| `-i error` | 0.113 | 0.096 | 0.93 | 0.55 |
+| `-w len` | 0.115 | 0.105 | 0.88 | 0.52 |
+| `'[0-9]{6,}'` | 0.114 | 0.104 | 0.87 | 0.53 |
+| `'^import '` | 0.112 | 0.096 | 0.82 | 0.49 |
+| `-l panic` | 0.113 | 0.103 | 0.86 | 0.50 |
+| `-n -C2 deadlock` | 0.113 | 0.098 | 0.88 | 0.55 |
+
+Two later runs, when opening files cost about twice as much on this machine, gave rg 0.23-0.30 s
+and vugrep 0.16-0.26 s, with 1.6-2.4 against 0.66-1.16 CPU-seconds. Both tools spend most of it in
+the kernel opening files: macOS serializes `open`, and fs.read lets only 2 threads open at once by
+default; vugrep sets the gate to 6 (VU_OPEN_GATE still wins): 2 took 0.127 s and 0.34 CPU-seconds,
+4 took 0.106 s and 0.51, 6 took 0.100 s and 0.53 (rg 0.111 s, 0.88).
+
+One 170 MB file (this repository's .vu, .md, .c, .go and .ts files three times over), best of 3:
+rg is faster on a single big file, mostly because it maps the file where vugrep reads it whole (a
+search that finds nothing: 0.030 s against 0.041 s); `-c fn_call` 0.030 / 0.043, `-c -i error`
+0.043 / 0.042, `-c '[A-Z][a-z]+Error'` 0.028 / 0.043, `-c '[0-9]{6,}'` 0.165 / 0.195, `-c -w len`
+0.052 / 0.114, `-c '\w+_x\b'` 0.029 / 0.077, `-c -o '[a-z]+_[a-z]+'` 0.304 / 0.455 (rg / vugrep).
+Before the packed-pair search, a literal that isn't there took 0.150 s (macOS's memmem), and
+`-c '\w+_x\b'` 0.77 s before the required-literal prefilter.
+
+Attack rounds (each a comparison against rg; my own harness mistakes aren't counted):
+
+1. The repository's folders: an explicit `.` printed paths without rg's `./`; `-g '!x'` was read
+   backwards; a UTF-8 byte-order mark stayed in the first line; the .gitignore files above the start
+   weren't read; a UTF-16 file (with its mark) wasn't transcoded as rg transcodes it.
+2. A fixture repository and single patterns: `-w` was `\b...\b` (rg's differs: `-w '= 0'` found nothing);
+   `(?i)` was refused; a pattern with `\n` was accepted; `--json` had no summary or offsets.
+3. A 170 MB file: a binary file named on the command line was skipped (rg searches it, `-c` through
+   the zero bytes); the required-literal reader took `{6,}`'s digits for text (`[0-9]{6,}` found
+   nothing); `-c -o` counted lines, not matches.
+4. Globs: `-g` globs were matched from the start folder (rg matches the path as shown, less `./`);
+   `{a,b}` wasn't expanded; a second `-e` replaced the first.
+5. `-v`, `-o`, `-q`, `-m`, alternations: `-m` with `-A` showed trailing lines that match as context
+   (rg shows them as matches).
+6. Types and hidden files: rg's `-t` and an ignore file's `!` rule re-include a hidden file
+   (`.oxlintrc.json` under `-t json`); only 16 types were known (`-t txt` failed); with no path and
+   nothing searched rg exits 2 with a message.
+7. Both suites again after the last changes: nothing found besides rg's own difference above.
+
+Not done: multiline search (`-U`), `--sort`, `--replace`, `-L` (following links), PCRE2, other
+encodings than UTF-8/UTF-16 with a mark, Unicode classes (`\w` is ASCII, `\p{..}` unsupported), the
+rest of rg's options, `.rgignore`, core.excludesFile set elsewhere than the default path, and
+`info/exclude` in a worktree (whose `.git` is a file). Files are read whole (no mmap or streaming), so a file is held in memory while it's searched.
+## std/re: a byte table, ^ that ends the search, and texts found with memmem (branch vu-idea-re)
+
+Three changes in `std/re.vu` (plain Vu; no compiler or runtime change, so no new seed):
+
+- **The DFAs' byte table.** Each DFA (forward, anchored, reversed, and the inner literal's `pre`) gets
+  `bt[state * 128 + byte]`: for an ASCII byte other than `\n`, the next state, whether the DFA
+  accepts there, and whether the next state is idle, packed in one Int. `dfa_end` and `rev_start`
+  run a tight loop over it after each general step, leaving it for a non-ASCII byte, `\n`, a dead
+  state, or (with a `stop`, which the inner literal's search uses) an idle one. The forward DFA's
+  idle states are in the table too when there's no leading text to look for with memmem and no `^`
+  that ends the search: stepping through them finds what skipping ahead byte by byte did (the
+  argument is at `byte_table`). The table is built only up to 262,144 cells (2 MB); bigger DFAs take
+  the general path as before.
+- **`^` ends the search.** A pattern whose every match starts with `^` (or `\A`) now stops as soon as
+  the forward DFA is idle past the text's start. Before, `^\d+` on text that doesn't start with a
+  digit read all of it (every byte is a possible start once the pattern starts with an assertion).
+- **Texts and `|` between texts** (`timeout`, `error|timeout|failed`, `(GET|POST)`, `(?:ti)me`;
+  no assertions, no groups but ones around the whole pattern) are found with memmem alone, no DFA:
+  the leftmost, and of those at one place the first in the pattern, as `|` prefers. finditer
+  (so findall, sub, split) remembers where each text was found last, so each text is looked for
+  once per occurrence, not once per match.
+
+Not done: caching compiled patterns (`re.compile` is explicit, and programs keep the Regex), fewer
+allocations per match (the per-match cost that is left, about 700 instructions a match for `\w+`, is
+mostly the three DFA calls and the Match), and a prefilter for `|` between texts inside a larger
+pattern (`(?:alpha|beta|gamma)\d+`).
+
+Measured with `bench/re/bench.vu` (finditer, the match count and total length) on `bench/re/gen.py`'s
+4 MB of log text, macOS arm64, a heavily loaded machine: instructions retired (`/usr/bin/time -l`),
+the median of 7 runs alternated between the old and new binaries. The process floor (a program that
+prints one line) is 12.4M. Every pattern's count and total length are the same before and after and
+agree with Python 3.13's `re` (`refp.py`).
+
+| pattern | matches | before | after | after / before |
+|---|---|---|---|---|
+| `timeout` | 46904 | 90.0M | 41.6M | 0.46 |
+| `\w+@\w+\.com` | 3620 | 30.9M | 27.6M | 0.89 |
+| `[a-z]+[0-9]+` | 3620 | 254.6M | 106.3M | 0.42 |
+| `\w+` | 673962 | 679.9M | 526.1M | 0.77 |
+| `error\|timeout\|failed` | 97360 | 239.0M | 74.1M | 0.31 |
+| `(?:alpha\|beta\|gamma)\d+` | 928 | 125.1M | 100.1M | 0.80 |
+| `[A-Z]+` | 22036 | 73.6M | 69.6M | 0.95 |
+| `[0-9]{3,}` | 38681 | 89.2M | 84.1M | 0.94 |
+| `\d+ ms$` | 0 | 43.6M | 41.5M | 0.95 |
+| `^\d+` (no match) | 0 | 339.4M | 18.3M | 0.05 |
+| `(\d+) (INFO\|ERROR)` | 22036 | 192.2M | 180.1M | 0.94 |
+
+Patterns whose time goes to skipping ahead (`[A-Z]+`, `[0-9]{3,}`: the first-byte skip, unchanged) or
+to the groups (`(\d+) (INFO|ERROR)`: the bit-state search per match) gain 5-6%. Wall times weren't
+compared (the machine was loaded by about 20 other sessions).
+
+Tests: `tests/run_re.sh` (Python 3.13: the script needs `re._parser`, so not the system's 3.9), 3102
+of 3102 agree with Python, optimized and under the sanitizers; `tests/run_re_inner.sh` 3812 of 3812.
+The random patterns there use all three paths (most take the byte table; texts with `|` such as
+`a|bc` take the memmem path), but no count of how many take the memmem path was kept. Targeted
+5470 (texts and `|` between them: overlapping texts, a shorter one first or last, ties at one place,
+a non-ASCII text, groups around it all, escapes, newlines; search, match, fullmatch, finditer, sub,
+split, against Python on bytes, and that all 13 take the path) and 5471 (the byte table and `^`:
+`^` with and without a match at 0, `$` before a final newline, `\n` both ways, `\b` `\B` `\Z`,
+non-ASCII characters among ASCII ones, groups, empty matches, a negated class; spans in bytes
+against Python), both clean under `tests/try.sh` (sanitizers, C audit). The existing re targeted
+tests (1051-1055) pass when run one by one; under `tests/run_quick.sh` on the loaded machine five
+of them hit its 60 s compile limit ("COMPILER HUNG") and were rerun outside it.
+
+The attack round: one, the tests above; it found nothing. Not checked: the full gate (not run, by
+the rules for this run), Linux, text that isn't UTF-8 beyond the existing inner-literal test (1054)
+and the random suites' non-ASCII characters, DFAs near the table's size limit, and patterns with
+many texts in `|` (each text is one memmem per occurrence; with hundreds of texts an Aho-Corasick
+search would be better).
+## Str methods: split() and strip() 16 bytes a step, replace() sized once (branch vu-idea-str)
+
+Most of the Str search methods were already vectorized (`find`, `in`, `count` and `replace` go through
+`vu_memmem`: memchr on the needle's rarest byte, then a three-byte vector filter; one-byte counts 16
+at a time; `lower`/`upper` 8 ASCII bytes a word; `==`, `<` and short appends without calls). Three
+places still worked a byte at a time or grew a buffer step by step:
+
+- `s.split()` (on whitespace) tested each byte to find where a word or a run of spaces ends. It now
+  tests 16 bytes at once (`vu_ws_skip`: `' '` or `'\t'..'\r'`, two vector compares, the SSE2/NEON
+  helpers the byte scans use), for `split()` and its view form.
+- `s.strip(chars)` called memchr on `chars` for every byte it looked at. The bytes of `chars` are now
+  put in a 256-bit set once per call (`vu_strip_ends`, shared by `strip`, `strip_take` and
+  `strip_view`), so each byte is a bit test.
+- `s.replace(old, new)` grew its result by doubling from the first piece. It now finds the first `old`
+  before allocating (no match: one exact copy), and takes one buffer of s's size, or, when `new` is
+  longer and `old` is one byte, of the exact final size (the bytes counted 16 at a time first). A
+  longer `new` for a longer `old` starts at s's size and grows from there. (A `new` shorter than `old`
+  leaves the buffer up to s's size: at most the input's size unused.)
+
+Instructions retired (Apple M1 Max, `/usr/bin/time -l`, the median of 5 runs, old and new binaries
+alternated; the machine was loaded, so wall time wasn't used), outputs identical:
+
+| program (bench/lib) | before | after | change |
+|---|---|---|---|
+| strings 300000 | 1,165.9 M | 963.7 M | -17.4% |
+| wordfreq words.txt (60 MB) | 3,233.2 M | 2,731.5 M | -15.5% |
+| textops rows.csv (72 MB) | 3,585.5 M | 3,536.4 M | -1.4% |
+
+Attack round 1 (two targeted tests, expected values from Python's `bytes` methods): `5480` splits 300
+generated strings on whitespace (every ASCII whitespace byte, words and runs crossing 16-byte block
+edges, UTF-8, control bytes that aren't whitespace: 8, 14, 31, 127) and hashes the pieces; `5481`
+runs `replace` (no match, one-byte old to a longer new, longer olds, empty and shorter news,
+overlapping olds like `"aa"` in `"aaa"`, UTF-8), `count`, and `strip`/`lstrip`/`rstrip` with byte sets
+(UTF-8 bytes, whitespace, on temporaries and views) on 400 generated strings, and replaces in a 300 KB
+string four ways. Both matched Python on the first run and ran clean under ASan/UBSan/LSan, with no C
+warnings (`tests/try.sh`). Found nothing. `tests/run_quick.sh 5480 5481 strip split replace` ran 63
+tests: 62 passed; `4852_split_names_per_fn` was killed at the runner's 60 s limit (load average 219;
+its build took 7.8 s of CPU and 30 s of wall time), and built and run by hand it printed the expected
+output.
+
+Not checked: the full gate (not run: the machine was shared); `tests/run_arm64.sh` and Linux x86-64
+(the SSE2 path of `vu_ws_skip` compiled only through the existing macros, not run); vlint, vjq and
+examples/json weren't measured. `split(sep)` with a separator of several bytes, `rfind`, and
+interpolation/concatenation chains were looked at and left as they were (`vu_str_tmpl` and the
+append forms already size once).
+## Floats to text from one product (branch vu-idea-numfmt)
+
+`"{x}"`, `to_json` and a struct's text print a Float as before (printf's `%.*g` for the first of 15,
+16, 17 digits that reads back as the same Float; subnormals from 1 digit), but the digits now come
+from one 128-bit product instead of up to three, plus three read-backs through Eisel-Lemire:
+
+- v * 10^q is worked out once, for 17 digits (its integer part and 64 bits of fraction). The 16- and
+  15-digit roundings are that integer with its last one or two digits rounded off; when the dropped
+  part is too near a half for the product's error (2^10 parts in 2^64), printf decides, as before.
+- Whether a candidate C reads back as v is whether it's nearer v than half the gap to the next double
+  on its side: |C - V| * 2m < V in 64.64 fixed point (4m below a power of two, where the gap below is
+  half the gap above). Only when the two sides are within the product's error does Eisel-Lemire
+  decide (199 of a million values in the measurement below).
+- The text is written with digit pairs in 32-bit pieces of 8 and fixed-size copies (the old writer
+  went digit by digit, with variable-length copies), straight into the string being built when it has
+  40 bytes free (`vu_str_cat_float`; otherwise through a stack buffer, so a new string's first
+  allocation stays its size, as before).
+
+Parsing was left alone: `float(s)` already had Clinger's fast case and Eisel-Lemire with strtod as the
+fallback, and `int(s)` and Int printing already had digit pairs written straight into the buffer.
+
+Measured on Apple M-series (instructions retired from `/usr/bin/time -l`, medians of 5 alternated runs,
+the old and new builds of the same source; the machine was shared with about 20 other sessions, so no
+wall times):
+
+| | before | after |
+|---|---|---|
+| 2,000,000 `"{x}"` of varied Floats (micro-benchmark) | 1,252 M | 839 M (-33%) |
+| examples/json printing back an 18.6 MB file of 900,000 numbers (600,000 Floats) | 1,536 M | 1,397 M (-9.1%) |
+| the same file, parsed and counted only (parsing unchanged) | 1,056 M | 1,046 M (noise) |
+| 4,000,000 `"{n}"` of Ints (unchanged code) | 566 M | 566 M |
+| C harness, one call on [0,1), short decimals and random bits (per call) | 544 | 365 |
+
+Same output: the json example's 18.6 MB of output is byte-identical before and after, and so are the
+micro-benchmarks'.
+
+**Attack rounds.**
+
+1. A C harness compared the new fast path (then the printf loop) with the old one on 20 million
+   values (random bit patterns, powers of two, short decimals, [0,1), integers times powers of ten,
+   subnormals): the first version printed 17-digit results unrounded (429,066 differences in 3
+   million: the 17-digit candidate needs the product's fraction rounded too); fixed, then 0 of 20
+   million. Under ASan the 17-byte digit copy read past a 24-byte buffer (fixed: 48 bytes). Then the
+   final pow10.c against the printf loop alone (the definition): 50 million values, 0 differences
+   (224,562 of them, 0.45%, the deliberate exact ties, went to printf).
+2. `tests/targeted/5466_numfmt_python.vu` (generated by a Python model of vu_shortest: `"%.*g" % (p, v)`
+   for the first p that reads back): 4,835 Floats (random bits, powers of two, subnormals, short
+   decimals, exact halves, 0, -0, 1e15, 1e16, 2^53 + 1, the smallest and largest normals and
+   subnormals, ±max) read from their 17-digit text, printed with `"{x}"` and with `+=` into a string
+   that already has room, read back; inf, -inf and NaN of either sign; `to_json` of the whole list
+   with ±inf as null; 2,092 Ints (every power of ten and its neighbours, ±2^62, both extremes,
+   random shifts) parsed and printed. 0 differences; the same test passes on the old compiler.
+   `tests/try.sh` on it: sanitizers clean with the same output, the C audit without warnings. (Its
+   values are two long strings split when run: as list literals, the sanitizer build took the C
+   compiler over 9 minutes.)
+3. `tests/run_quick.sh float json fmt interp shortest repr print numfmt`: 76 of 76 passed.
+
+The rounds found two bugs in the new code (both in round 1, before it went into the runtime) and
+none after.
+
+Not checked: the full gate (not run: about 20 sessions share the machine); Linux, x86-64 and the
+other C compilers (only Apple clang here); the rare exact ties at 15-17 digits (0.45% of the
+harness's deliberately tie-heavy values, such as 2^-25) still go to printf, as before, so they weren't
+made faster.
+## Channels: values handed over directly, a cheaper lock on macOS, selects that look before locking (branch vu-idea-chan)
+
+Only the channel and select code in `compiler/rt/tasks.c` changed (the scheduler is untouched, apart
+from the timer's channel branch taking the channel's lock through the new lock functions):
+
+- **A value goes straight to a waiting receiver.** A send on an empty channel with a receiver waiting
+  copies the value into the receiver's result and wakes it done; it doesn't take the channel's lock
+  again to fetch the value. Likewise a receive from a full channel with a sender waiting moves that
+  sender's value into the place it freed (the sender was next in line) and wakes the sender done.
+  The waiting task points `xfer` at its value and finds `xfer_done` set when it wakes (set under the
+  channel's lock, and seen through the locked ready queue that wakes it). Select arms use the same
+  `vu_chan_put`/`vu_chan_take`, so a select's send hands to a waiting `recv` and a select's recv
+  completes a waiting `send`.
+- **The lock is `os_unfair_lock` on macOS** (pthread mutexes there are slow, and much slower
+  contended); Linux keeps its pthread mutex (a futex already).
+- **No division per value**: the ring index wraps with a compare instead of `% cap`, and 8- and
+  16-byte values are copied inline.
+- **A select looks at each arm's channel without the lock first** (`len` and `closed` are now
+  written with relaxed atomic stores, under the lock as before). An arm that can't go ahead is
+  skipped without locking; a stale "no" is safe because the select registers with every channel
+  (under its lock) and looks again before it sleeps, and a "yes" is checked again under the lock.
+
+What a program can see: the order of the values on a channel, close (values sent before it are still
+received; receivers and waiting senders are woken), timeouts and deadlock detection are as before (a
+timed-out waiter is taken off the wait list under the lock, so it can't also be handed a value). One
+thing is different: a value handed to a waiting receiver no longer sits in the buffer until that
+receiver runs, so the sender can put `cap` more values in before it waits (as Go's channels do). A
+program whose output depended on that interleaving already depended on scheduling.
+
+Measured on the M1 Max (10 cores), instructions retired for the whole process (minimum of 5-7 runs)
+per message; the machine was shared with about 20 other sessions (load average 60 to 266), so the
+wall times swung widely and only the instructions are firm. Benchmarks are in the PR description:
+
+| benchmark | messages | before | after | |
+|---|---|---|---|---|
+| ping-pong between two tasks, chan(1) each way | 400,000 | 422 | 311 | -26% |
+| producer/consumer, chan(1) | 1,000,000 | 1,221 | 420 | -66% |
+| producer/consumer, chan(16) | 1,000,000 | 345 | 227 | -34% |
+| producer/consumer, chan(1024) | 1,000,000 | 288 | 189 | -34% |
+| fan-in, 8 producers into one chan(64) | 1,000,000 | 1,104-1,270 | 951-1,194 | noise (contention) |
+| select over 2 channels (+2 closed arms) | 500,000 | 1,968 | 1,536 | -22% |
+| select over 4 channels (+4 closed arms) | 500,000 | 1,694-1,802 | 1,193 | -30% |
+
+Median wall time per message, same runs (noisy, see above): chan(1) producer/consumer 1,296-1,338 ns
+to 307-408 ns (the clearest: fewer lock round trips while the two threads hand values back and
+forth); the others moved within the noise. Test programs, whole runs: `696_select_stress` 198 M to
+55 M instructions, `697_select_pingpong` 45 M to 31 M; `340_chan_workers`, `mt/steal.vu` and
+`memory/tasks_cross_thread.vu` within 3%; `2660_tasks_skew_pingpong` swings from 231 M to 736 M
+instructions run to run on both compilers (where its tasks land), so it says nothing either way.
+
+Tests: five targeted tests (5600-5604): four producers handing Str values through a chan(1) to one
+receiver, in order per producer, none lost (20,000); three producers and three receivers on a chan(2),
+exact count and sum; sends with a timeout completed by the receiver taking their value, then one that
+times out and one on a closed channel (Str values, so a double free or leak shows under the
+sanitizers); a select's send arm handing to a waiting receiver and its recv arm completing a waiting
+sender; deadlock still reported after handoffs. `tests/run_quick.sh` with chan, select, mt_,
+deadlock, timeout, tasks, spawn, pingpong, signals and the new tests: 123 passed. `tests/try.sh` on
+5466, 5468 and 5469: ASan/UBSan/LSan clean, C audit clean. ThreadSanitizer (`CC=clang vu build
+--tsan`, macOS's TSan runtime linked, 3 rounds each, the suite's suppressions file): the five new
+tests and 340, 478, 486, 691, 696, 697, 2660: no reports, same output, exit codes as expected.
+
+Not checked: the full gate (not run, by agreement: the machine was shared); `run_mt.sh` as a whole
+and anything on Linux (the Linux lock path is the pthread mutex as before, but this branch's C was
+compiled only on macOS: CI is the check); `run_net.py` and other suites whose selects wait on
+connections (the select change keeps their path, but they weren't run). Not done: a lock-free
+single-producer/single-consumer path (it needs the compiler to prove one sender and one receiver),
+batching wakeups beyond what handoff gives (a wake already happens only when someone waits), and
+registering a select with each channel in the same lock hold as its last look.
+## The parts of a check or build don't copy every source line (branch vu-idea-ctime)
+
+A profile of `vuc check ts/vlint.vu` (`sample`, 4 runs, `VU_THREADS=1`) put 14-28% of the samples
+of `build` in `copy(g)`, the copy of the checker's state each of pcheck's and pbuild's 17 parts
+starts from (Round 26A, 26B), and about half of that in copying `g.files`: every line of every
+source file as a Str of its own (vlint: 95 files, about 140,000 lines), 17 times. A part reads the
+files only to report an error (`file_of`) and for an `assert`'s source text (`file_src`).
+
+- Before the parts start, `cut_files` leaves `g.files` with their paths only and puts each file's
+  lines into `g.ftext` (the file's text, one Str) and `g.fstart` (where each line starts). A part's
+  copy is then two allocations a file instead of one a line. `file_of` splits the text again when an
+  error is reported; `file_src` takes the line from its offsets. `uncut_files` puts the files back
+  when the parts are done, before anything else reads them. pbuild's parts free the text with the
+  rest of what the merge doesn't read.
+- Nothing else changes: the C and the errors are the same.
+
+**Measured** (instructions retired, `/usr/bin/time -l`, default threads, median of 5 runs, the two
+compilers alternated; build.sh's compilers, before = origin/main at 0b1f2762; Apple M1 Max with the
+load average 9-13 from other sessions, so wall time wasn't used):
+
+| | before | after | change |
+|---|---|---|---|
+| `vuc check compiler/vuc.vu` | 1.888 G | 1.800 G | -4.7% |
+| `vuc check ts/vlint.vu` | 6.698 G | 6.341 G | -5.3% |
+| `vuc check ts/vtsc.vu` | 3.565 G | 3.423 G | -4.0% |
+| `vuc check golint/main.vu` | 5.781 G | 5.531 G | -4.3% |
+| front end of `vu build` (`CC=true --emit-c`), compiler/vuc.vu | 6.218 G | 6.156 G | -1.0% |
+| front end of `vu build`, ts/vlint.vu | 29.450 G | 28.868 G | -2.0% |
+| front end of `vu build`, golint/main.vu | 17.484 G | 17.242 G | -1.4% |
+
+The check's five runs don't overlap (vlint 6.655-6.729 G before, 6.316-6.365 G after); golint's front
+end does (17.37-17.63 before, 17.10-17.52 after). Peak resident memory of the vlint check, 3 runs:
+819-851 MB before, 806-814 MB after.
+
+**Tests.**
+1. The C of vlint, vtsc, golint and the compiler, optimized (`CC=true VU_MEMO=off`) and `--debug`:
+   the same bytes from both compilers.
+2. Every targeted test that expects a rejection (536) and every module program (61), with both
+   compilers: `vu check` and `vu check --json` in parts (`VU_PCHECK=all`) and the C or the error of a
+   build in parts (`VU_PBUILD=all`, `CC=true`). No difference in output, exit code or C.
+3. Programs of two modules with `assert`s in both files, one on a file's last line with no newline
+   after it, and errors on the last line of an imported module, in parts: the same C (the asserts'
+   source text) and the same errors, plain and `--json`.
+4. build.sh's fixed point holds. run_selfhost.sh: fixed point, the seed alone builds the same
+   compiler, 272 edge cases as expected; r22_13_chain_20000 fails as it does on this Mac without the
+   change (Apple clang 21 crashes on the 20,000-link chain; Round 26A, vu-speed1).
+
+Not checked: the full gate (not run: the machine is shared), the language server's checks
+(lsp_replay.py, run_tools.py), and random errors injected into the big programs.
+## The `http` module's request path: fewer copies per request (branch vu-idea-http)
+
+`std/http.vu` only (no compiler or runtime change). What a request cost the server, measured on
+bench/http (`VU_THREADS=1`, `wrk -t1 -c50`, 5 s runs) as instructions retired by the server process
+(`/usr/bin/time -l`) divided by the requests wrk completed; the machine was shared with about 20
+other sessions, so requests per second are not reported. Two runs each, interleaved:
+
+| per request | before | after | minimal server (server.vu) |
+|---|---|---|---|
+| JSON POST /order (post.lua) | 145.0k, 145.9k | 140.2k, 139.9k (-3.6%) | 137.1k, 136.7k |
+| GET / | 34.9k, 35.0k | 33.5k, 34.1k (-3.3%) | 30.8k, 31.5k |
+
+The gap to the minimal server on the JSON load went from about 8.4k instructions to about 3k. Most of
+a request's cost is the system calls (sendto, read, kevent) and from_json, which both servers share;
+`sample` put the module's own functions at a few percent of the server's time before the change.
+
+- Common header names (host, content-type, content-length, connection, accept, cookie, user-agent and
+  9 more) are recognized in the buffer ignoring case and stored as the lowercase literal: no copy of
+  the name, no lowercasing (and no character check, since the literal's characters are all allowed).
+  Other names are copied and lowercased as before.
+- The request line isn't copied again: the method (GET, POST and 5 others) and the version are
+  literals, and the path and query are sliced from the line once (the target was copied, then the
+  path copied from it).
+- `keep_alive` (called twice per request, by `reply` and by the serve loop) reads the Connection
+  header's tokens in place, ignoring case and trimming the same whitespace as `strip()`, instead of
+  lowercasing, splitting and stripping into new strings.
+- `fill` moves what `recv` returned into the buffer instead of copying it (a match arm's binding can
+  be moved now; the old comment said it couldn't).
+- `http.response`, `http.text` and `http.json` take the body (and content type) as `own`: a reply
+  built for the response is moved into it, not copied. Callers that use the body again still get a
+  copy, so nothing changes for them.
+- `encode_response` reserves its buffer before writing the status line (one allocation, was two).
+
+Checked: the old and the new module built into the same echo server (every Request field,
+keep_alive, the reply headers, a 100 kB body, HEAD, reply headers the module must drop or refuse, a
+status out of range) answer 66 hand-written requests (malformed request lines, versions, methods,
+targets, header names and values, folding, duplicate Host, Content-Length and Transfer-Encoding
+conflicts, chunked bodies, Expect, Connection token lists, pipelining, too many and too large
+headers) and 1,500 random mutations of them byte for byte the same; bench/http/check.py passes; the
+bench server's replies are the same for the same 53 requests. The net suites were run on macOS from a
+copy of tests/ whose nettest.py waits for the listening socket with lsof instead of /proc/net/tcp
+: run_http.sh passed 76 of 76 plain, with ASan and with TSan; run_web.sh 35 of 35 in each of its
+three runs. run_cors.sh skipped both its runs (no Playwright here) and run_sse.sh can't run here
+(Python's h2 module isn't installed), so neither checked anything. Not checked: those two, run_auth,
+run_net, run_h2 and the http/web targeted tests (not run within this round's time), the full gate, Linux, TLS and HTTP/2
+under load, and the speed on Linux.
+## Scanning loops bounded by their own length: no self-comparison in the guard (branch vu-selfcmp)
+
+A scanning loop such as `while i < s.len: ... s[i] ...` is versioned with a guard that its index
+stays in range (c4d_scan.vu). When the loop's bound was the scanned list's own length, the guard
+wrote `s.len <= s.len`, always true, and gcc 14 warns about a value compared with itself
+(`-Wtautological-compare`), which the gate counts as a failure. Found in vuredis's RESP parser (12
+warnings with gcc 14 and the gate's flags), and likely behind some of the C warnings Linux's
+differential suite reported (not yet checked there). That half of the guard is now left out when the
+bound and the length are the same; the other half (the start isn't below the smallest index read) is
+unchanged, so the loop's checks and results are the same.
+
+Checked: vuredis's C under gcc 14 with the gate's warning flags, 12 self-comparison warnings to 0;
+the compiler rebuilds to a fixed point; new test 5620 (a negative start still panics with the same
+message; normal starts give Python's values); `run_quick.sh` over scan, while_, loop_idx, guard and
+lt_: 86 passed. Not checked: the full gate, and Linux's differential suite.
+
+
+## Lists that can't overlap, told to gcc: restrict parameters for loops (branch vu-vec)
+
+Two Vu lists never share elements that either of them changes: a view (`xs[a..b]`, `let y = s.field`)
+freezes what it views, a `var` argument can't appear twice in a call, closures only read what they
+capture, rows of a list of lists are lists of their own, and there are no globals. The C didn't say so:
+a loop over `xs` and `ys` reaches both through plain `double *` loaded from the lists, so the C compiler
+must assume a store to `ys[i]` may change `xs[j]`, and either checks at run time that the two ranges
+don't overlap (and keeps a second, scalar copy of the loop) or gives up vectorizing.
+
+Now (`rst_wrap` in c4_stmt.vu) a loop copy whose C reaches a list only through `(X).data` and `.len`
+gets the list's data pointer as a restrict parameter. Under gcc the loop becomes the body of a nested
+function, called right there and inlined (always_inline), with each list's elements reached through
+its parameter. The text is checked, not only the language's rules: every use of the list's variable in
+the loop must be `(X).data` (not assigned, its address not taken) or a `.len` read; a push, a `&X`, a
+checked index, a call taking the list, or a tried read leaves that list out. So nothing in the loop
+resizes the list and every access to its elements goes through the parameter. A row of a list of lists,
+`m[i][j]`, counts when every use of `m` in the loop is that one row and nothing in the loop changes `i`
+(Floyd-Warshall's `d[i][j]` beside `d[k][j]` is left out: `k` may be `i`). Loops that return or jump
+aren't made functions, nor loops that change a variable declared outside them: gcc keeps such a
+variable in the caller's frame, in memory, even once the function is inlined, and a sum into one
+stopped vectorizing (bench/design/unordered_mv lost 2 vector loops that way before the rule).
+
+**Only gcc.** Neither gcc nor clang uses restrict on a local pointer: `{ double *restrict a = xs.data;
+...}` (what this branch first emitted) left every runtime check in place (clang: 91 -> 92 `vector.memcheck`
+blocks over the 212 programs of examples/ and bench/; gcc: the soa2 loop still "exceeds 10" alias
+checks), and on clang it slowed n-body (0.357G -> 0.615G instructions at 2M steps: the extra pointers
+changed what it unrolled). Both honor restrict on a parameter, also once inlined; clang has no nested
+functions, and outlining the loop into a real function would mean passing every variable it touches.
+So for clang (and zig's cc) `vu_rp<n>` is a macro for `((X).data)` and the C means what it did; the
+same macro switch, `VU_RPF`, is 1 for gcc (`VU_CDEFS=VU_RPF=0` turns it off). Since optimized builds on Linux now use clang
+when it's installed (above), this is for gcc: `CC=gcc`, or a Linux with no clang.
+
+**Measured** (gcc 14 on the M1, `-O3 -mcpu=native`, `-fopt-info-vec` over the C of the 212 programs in
+examples/ and bench/): loops versioned for possible aliasing 51 -> 43, loops not vectorized because they
+needed more than 10 alias checks 1 -> 0 (soa2's `integrate`, six field lists). In bench/zlib, gcc turned
+more copy loops into `memcpy` calls once it knew the lists apart (its "library call" loop messages: 8 -> 25),
+so fewer are counted as vectorized there (16 -> 11). Instructions retired (median of 5,
+alternated, outputs identical):
+
+| program (gcc 14) | before | after |
+|---|---|---|
+| bench/design/soa2 (1M particles, 100 steps) | 3.597G | 2.339G (-35.0%) |
+| n-body 5M, spectral-norm 2000, fannkuch 10, mandelbrot 2000, nsieve 10, binary-trees 17 | | within 0.1% |
+| bench/design/soa3 | 5.076G | 5.080G |
+| vjq, vlint, vgolint (whole runs) | | within the machine's noise (several % between runs) |
+
+With clang (Apple clang 21) nothing changes: n-body, spectral-norm, fannkuch and soa2 within 0.07%.
+
+On Linux (bench-cflags, Intel Xeon 6975P, gcc 13.3, -march=native, median of 7; `-DVU_RPF=0` is before):
+
+| program | before | after |
+|---|---|---|
+| bench/design/soa2 1M | 0.373 s, 2.529G | 0.340 s, 1.404G (-44% instructions) |
+| bench/design/msort 1M | 0.381 s, 2.487G | 0.374 s, 2.145G (-14%) |
+| n-body, spectral-norm, nsieve, fannkuch, mandelbrot, tmplist, topk | | the same instructions |
+
+On the ARM runner (Neoverse-V3, gcc 13.3, -mcpu=native): soa2 0.363 s, 3.555G -> 0.261 s, 2.555G (-28% time);
+msort 0.281 s, 2.518G -> 0.270 s, 2.214G; the others the same instructions. clang unchanged on both.
+
+**Attack rounds.** 1 (targeted 5750-5753): the same list to two read-only parameters, a list and a view
+of it in one loop, struct fields side by side, a prefix sum (`xs[i] += xs[i - 1]`), a closure reading the
+list the loop writes, a par loop writing two lists from one, pushes between inner loops, rows: the same
+row twice, two rows that can be one (Floyd-Warshall), a matrix plus its own transpose, a row index changed
+in the loop, a row pushed to in the loop, matrix multiply; tasks filling lists they own, `for var` over
+structs holding lists. 2 (5754): an element passed with `&`, a swap, a sort and a push in the loop,
+checked and unchecked indexes of one list in one loop, a `[Bool]`, a narrow Int list. 3 (5755, the nested
+functions themselves): `break`, `continue`, an inner loop, a function returning after the loop, stencils
+reading one list at three indexes. All against Python, with clang and with gcc 14, sanitizers clean, gcc
+`-Wall -Wextra` adding no warnings (the 212 programs' C and the tools' all compile with gcc 14). Found
+nothing in the code under test; my own mistakes were test ones (a name `by`, a keyword; `xs + []` moving a
+list a view had frozen). The gate found one: the pointers were numbered across the whole
+program, so a build whose queue is generated in parts (pbuild) named them differently from one built in
+order (12 programs' C differed); they're now numbered in each function, like the compiler's other names.
+## Parallel loops' C builds without Vu's pool (branch vu-rsite)
+
+A program with an automatic parallel sum, search, pipeline or map emitted C that compiled only with
+`-DVU_PAR` (vu build's own flags): the helpers those loops call (`vu_red_nch_s`, `vu_par_run_try`,
+`vu_par_run_pipe`, `vu_find_hit`, `vu_pipe_n` and seven more) and the `vu_rsite` type were defined only
+in the runtime's VU_PAR block. A plain cc of `--emit-c` output failed (tests/run_macos.sh, zig's cross
+build to macOS: 8 of 16 builds, found by the Linux gate on CI, #77), and under `-fopenmp` without
+VU_PAR, as run_differential.sh audits the C, the calls had no declaration: gcc 13 (Ubuntu 24.04) warns
+about that rather than stopping, which likely accounts for much of that suite's "with C warnings" count
+on Linux (not yet checked there). Now: `vu_rsite` is defined outside the block, and outside VU_PAR (or
+under _OPENMP) single-thread versions run the loop's one chunk in order, as it is written; the
+`vu_par_run` fallback's guard matches.
+
+Checked: the C of every parallel-loop test (318 targeted tests with par, autopar, unordered, pipe,
+red or find in the name, valid/par.vu) and the examples, built with plain clang and no VU_PAR, run
+against vu build's binary: 250 same output and exit code, 6 different, all explained: four unordered
+Float sums (allowed to differ in the last bits; without the pool they come out as the loop is
+written), mandelbrot (the comparison build lacked vu's -ffp-contract=off; identical with it), and
+326_net_par (os.sleep inside a par loop is stopped through the pool's per-thread state; without the
+pool the loop runs in order and the check doesn't fire). Before the change, 78 of them didn't build.
+The compiler rebuilds to a fixed point. Not run: the full gate, Linux.
+## Bulk byte writes and Float bits (branch vu-bytes)
+
+Writing binary data meant pushing one byte at a time, with a check for room on every push, and Vu had
+no way to get a Float's bits: vuproto computed a double's 64 bits with log2 and a table of powers of
+two (145 instructions a double), where C copies them in one move. New, mirroring `read_le`/`read_be`:
+
+- `bs.write_le(v, n)`, `bs.write_be(v, n)`: append the low n bytes (1 to 8) of v to a `[Byte]` list, one
+  check for room and one store (`vu_write_int`).
+- `bs.write(x)`: append a `Str` or `[Byte]` as one memcpy (a list written to itself works: memmove
+  after growing).
+- `x.bits()`, `float_from_bits(i)`, `x.bits32()`, `float_from_bits32(i)`. `bits32` rounds to the nearest
+  float32; a finite double past the largest float32 rounds to it or to infinity in the runtime, since
+  C's conversion of one is undefined.
+
+`write` copies up to 32 bytes inline (two overlapping loads and stores of the widest size that fits),
+since a call to memcpy cost more than the copy for short strings: with memcpy alone it ran 10% more
+instructions than the fused push loop it replaces on strings of 1-64 bytes; now 8% fewer (618M ->
+570M). Test 5626 copies every length 0 to 40.
+
+A list grown by these doubles as pushes do, so many small writes copy the buffer a logarithmic number
+of times.
+
+Measured (instructions retired, M1 Max, medians of 3 alternated runs):
+- 8-byte fixed64 plus a 21-byte string, 4 million times: 71 -> 38 instructions per pass (-46%).
+- vuproto's encoder (bench.proto's 1,024-byte Order, 200,000 times) with its wire.vu using these:
+  16,290 -> 9,670 instructions per message (-41%; hand-written C: 9,500). Decode: -1.3%. Its protoc
+  round trip still gives 1,000 of 1,000 encodings byte-identical. (vuproto's PR switches to them
+  once this is merged.)
+
+Tests: 5621 (loops, a var struct field, Float bits through write_le/read_le, values from Python),
+5622 (byte orders, negative values cut to n bytes, `bs.write(bs)`, bits and bits32 of zeros,
+subnormals, and doubles past float32's range, against Python's struct), 5623-5625 (n past 8 panics, a
+non-byte source and writing to a list a loop is borrowing are refused). `tests/try.sh`: same output
+under ASan/UBSan, no C warnings. `run_quick.sh` over read_le, bytes, take_str, float, push and list_: 92
+passed. Rounds: the first found nothing in the compiler (two failures were my tests' own line number
+and an Int literal Vu doesn't take). Not run: the full gate.
+## Blocking calls don't stall a thread's other tasks; macOS servers woken half as often (branch vu-sched)
+
+**A task blocked in a system call stalled every task on its thread.** A task that has started never
+moves to another thread, and new tasks go to the threads in turn starting with main's, so a task
+reading a FIFO no one had opened yet (`fs.read` waits for a writer) could stop `main` itself. Now
+the calls that can wait on the system (`fs.read`, `fs.write`, `fs.list`, `fs.mkdir`, `fs.remove`,
+`fs.rename`, `fs.exists`, `os.run`, `os.output`, `os.read_stdin`, `os.stdin_ready`) run on a
+blocking-call thread when the calling task shares its thread, and the task waits as it does for the
+network (`vu_blk_run` in tasks.c). The threads start as needed, up to 512 calls in progress, and end
+after 10 s idle. A task alone on its thread with nothing queued there makes the call itself: nothing
+else of that thread can be held up, and a task queued there meanwhile hasn't started, so an idle
+thread is woken to take it. Before, the repro (40 tasks each reading a FIFO, main reading a file then
+writing the FIFOs) hung at 1, 4 and 10 threads; 40 tasks each running `sleep 0.5` took over 2 s on
+10 threads with a ticker task starved, and now finish together in about 0.5 s.
+
+Cost: a program with 16 reader tasks on 10 threads reading 40,000 small files ran 7.0-7.3 G
+instructions against 6.4-6.6 G before (wall time the same within this machine's noise); a lone
+task's reads are made in place, as before. `VU_BLK_ALWAYS=1` sends every such call to the threads
+(for testing).
+
+**macOS: a socket is watched for room to write only once a task waits to write.** kqueue's
+edge-triggered write filter fires each time the other side acknowledges data (epoll's only after a
+write found no room), so a server sending small replies was woken once for the request and once for
+the acknowledgment of the reply. Counted on the hello server (wrk, 50 connections): kqueue events per
+request 1.97-1.99 before, 0.98-0.99 after, at 1, 4 and 10 threads; kevent calls per request at one
+thread 0.36 -> 0.22. Throughput couldn't be measured cleanly: the machine's load average was 25 to
+110 (other sessions' gates) throughout, and runs of the same build varied 2x. Interleaved runs (3 s
+each, median of 3) gave lazy 53-59k vs 34-68k req/s at 1 thread and 97-99k vs 64-94k at 10, i.e.
+no loss and probably a gain. Linux is unchanged (epoll doesn't fire that way).
+
+Linux (bench-http workflow, servers on 1 and 2 cores, wrk on two others), with this branch's
+blocking calls (Linux's network path is otherwise unchanged): hello 191k req/s on 1 thread, 300k on 2
+(x86-64; goraw 171k, 305k); 205k, 405k (arm64; goraw 184k, 382k); json 77k, 119k (x86-64) and 78k,
+164k (arm64). Scaling from 1 to 2 threads stays 1.57x and 1.98x for hello, 1.55x and 2.1x for json.
+The same workflow on main a few hours later, on other runners: hello 214k, 386k (x86-64), 198k, 379k
+(arm64). A run of both on the same runners was cancelled to leave CI to another PR; not re-run.
+
+**Tried and dropped** (measured with env switches, now removed):
+- New tasks on the spawning thread, spreading only when it falls behind (idle threads steal tasks
+  that haven't started). On Linux the hello and json servers were the same within 2% at 1 and 2
+  threads; on the task programs it kept ping-pong pairs together (0.33 G instructions in every run
+  against 0.34-4.26 G with tasks in turn). Dropped because a started task can't move: a server's
+  connections that arrive while it is lightly loaded would all stay on the accepting thread, and when
+  load comes later they could never spread (with tasks in turn they're spread from the start). It
+  needs tasks that move first.
+- A woken idle thread that steals a new task waking the next idle thread, and each wake claiming one
+  sleeper (so a burst of spawns wakes several threads, not the same one again). 40 CPU-bound tasks
+  from main finished in 0.56-0.66 s against 0.74-1.06 s, but alone it split ping-pong pairs more
+  often (6.1-7.3 G instructions in 2 of 3 runs) and HTTP didn't change; not kept without a cleaner
+  measurement.
+- Spinning before sleeping: the scheduler doesn't spin (a thread with nothing to do goes straight to
+  epoll_wait/kevent), so there was nothing to cut.
+
+**Attack rounds.**
+1. Round 1 (5801-5804, then every task test under TSan with `VU_BLK_ALWAYS=1` and the placement
+   switches on: 124 passed): found that a task alone on its thread made a blocking call in place even
+   with an unstarted task queued behind it on the same thread, and nothing woke an idle thread to take
+   it: main spawning a FIFO's writer (the first spawn goes to main's own thread) and then reading the
+   FIFO hung at 1 and 10 threads (5805). Fixed: a call is made in place only with nothing queued.
+2. Round 2 (5805 at 1, 2, 4 and 10 threads; 5806, main ending while calls wait forever on the
+   threads, under ASan/LSan; 5807, two tasks on different threads taking turns filling one connection
+   so the write filter is added on one poller and the socket moves to another): nothing found.
+Also found on the way, in my own harness: `VU_X=` (set but empty) counted as set, so a first A/B was
+both arms the same; the switches then needed a non-empty value.
+**Found by the batch's Linux CI (#114):** 5803 (a deadlock after blocking calls) failed under
+LeakSanitizer: the panic was right, but the exit then reported a string as leaked. A deadlock abandons
+every waiting task's frames, as a panic past a par loop's does, so `vu_deadlock` now sets `vu_ap_lost`
+and the exit skips the leak check the same way. Not reproduced here (Apple's ASan has no leak
+detection); run_quick deadlock/580/chan passed. Linux CI is the check.
+
+## Medium buffers carved by size class (branch vu-alloc)
+
+The goal was cheaper allocation by default. Profiling came first (M1 Max, instructions retired, medians
+of 5 alternated runs), and it found less to win than expected:
+
+- **An ideal allocator gains nothing.** A build where every allocation bumps a pointer and every free
+  does nothing (an ablation, not kept) ran binarytrees in the same instructions and json, closures,
+  calc and lru in 3-21% *more*: memory that's new costs more than memory that's reused, so the
+  per-thread free lists of small strings, lists and nodes are already close to free.
+- **malloc is rare.** Counted with an interposed malloc: vgolint calls it 130K times, vlint 141K,
+  vuc check 95K, the json example 15K, most bench programs about 200. In time profiles libmalloc is
+  1-2.4% of vgolint, vuc check and the HTTP server's JSON route.
+- **What is left is medium buffers.** The calls that remain are strings and lists past the small
+  classes (256 B for strings, 1 KB for lists), growing by realloc: calc made 95K 2 KB buffers and 190K
+  reallocs of 4-16 KB (659 MB copied); vjq 15K mallocs and 15K reallocs.
+
+So strings and list buffers from 257 bytes to 16 KB now get size classes of their own: 4 per power of
+two (5, 6, 7 and 8 x 2^n, so a list's buffer that doubles lands exactly on a class), carved from the
+same 64 KB slabs as the small ones and found again by address (`vu_md_alloc`, `vu_md_free`). Growing
+one is a new class and a copy, not a realloc. One thread keeps everything it frees; with several
+threads each keeps up to 64 KB per class and hands the whole list to a shared one, which a thread with
+an empty list takes 32 at a time from before it carves. Builds that don't carve (--malloc,
+sanitizers, profiling, WASI, glue that brings its own malloc) are unchanged.
+
+| program | instructions | peak memory |
+|---|---|---|
+| calc | 4.062G -> 3.925G (-3.4%) | 8.4 -> 9.6 MB |
+| recs 200000 10 | 1.688G -> 1.672G (-0.9%) | 441 -> 403 MB |
+| clos 200000 20 | 0.495G -> 0.490G (-1.2%) | 23.6 -> 23.5 MB |
+| vjq --run-tests | 0.750G -> 0.743G (-1.0%) | 7.5 -> 7.4 MB |
+| vgolint run -j 1 (Go's encoding packages) | 4.763G -> 4.734G (-0.6%) | 110 -> 116 MB |
+| wordfreq, binarytrees 18, json, llist, expr, vm | within -0.3 / +0.02% | same |
+| sortrecs, lru, graph, csvroll | +0.5%, +0.15%, +0.16%, +0.11% | same, +1.3 MB on graph |
+
+Wall times on the shared machine moved within their noise. vlint doesn't carve (its glue includes
+malloc's headers) and is unchanged.
+
+**Not done, with the reason.** More stack allocation through escape analysis: a small allocation
+from the free lists is 10-20 instructions, and the ideal-allocator ablation bounds what removing them
+all would give at nothing. Regions: the earlier pass-regions branch made the compiler 13% slower and
+peak memory 27% higher on recs, and nothing here measured a cost they would remove. Exact-size list
+pools up to 16 KB (VU_LMAX=16384): calc -3.4% too, but recs +1.7 to +4.6%; the size classes give
+calc's gain without it. Letting vlint carve meant changing its glue's malloc statistics, for a gain
+below its run-to-run noise.
+
+**Attack rounds.** (1) Strings grown a byte at a time across every class edge to 20,000 bytes,
+doubling joins, interpolation, reserve, take_str, slices kept across growth, lists popped, truncated,
+regrown and sliced, structs moved through own parameters, maps of Str and of [Int] (5660); (2) par
+workers, tasks and channels and own closures passing medium strings and lists between threads, freed
+on a thread other than the one that made them (5661, run_mt under TSan); (3) spare buffers, `s =
+s[a..b]` in place, take_str then growth, views read while other buffers churn, split, join, sort, map
+keys over 256 bytes, to_json and from_json (5662); memory/medium_par: buffers made on par workers and
+freed by main stay bounded (checked on Linux, where it reads /proc). Results against Python models;
+sanitizer runs clean. Sanitizer builds don't carve, so those runs check the code around the classes,
+not the classes: (4) the C of 5660, 5661, 5662 and medium_par built with ASan+UBSan and with TSan and
+carving forced on (VU_EXIT_FREES removed), so freed medium buffers are poisoned and the shared list is
+seen by TSan: same output, no reports. 5601's release build 30 times: the same output each time. The
+targeted tests on strings, lists, spares, slices, maps and JSON (343) and the memory suite pass. Round
+4 found nothing; none of the rounds found a bug.
+## Enums and match: a match on a Str dispatched by length (branch vu-idea-enum)
+
+The brief was to make enums and `match` cheaper. What the code showed first:
+
+- Enums were already laid out the cheap way: an inline `int32_t` tag and a union, a variant boxed
+  only when it holds more than 24 bytes and another is smaller, payload-free variants never boxed,
+  and `drop_E_*` a switch that skips payload-free variants (`default: break`). An optional of a
+  moving enum is already a pointer with NULL for nil. Nothing to gain there without measurements
+  showing otherwise, and none were taken.
+- A match on an enum is an if chain on `sp->tag == k` through one pointer, with no stores between
+  the tests, which clang turns into a switch with one tag load. Not changed.
+- The tools that were named lean on enums little: vjq's values are a struct (`V`), and golint and
+  vlint's trees are Int-indexed lists. `match` on a Str with literal arms appears in none of the
+  programs in the repository outside tests (golint, ts, jq, knip, mcp, std, compiler: zero), so
+  the change below helps user programs, not the shipped tools.
+
+The change: a match on a Str with 4 or more values now switches on the length first and compares
+bytes (`vu_str_eq_lit`, overlapping loads) only for the values of that length, setting an arm
+number; the arms then test that number, which clang turns into a jump. Before, it was one
+length-and-`memcmp` test after another. Every value is still compared before any arm runs, so an
+arm may change the matched variable, and arms keep their own `break`/`continue` (they aren't inside
+the C switch). With fewer than 4 values the old tests stay: through the switch, a 2-value match
+measured 0.9% more instructions.
+
+Instructions retired (`/usr/bin/time -l`, 5 alternated runs each, medians; the machine was loaded,
+so wall time wasn't used). Programs in the branch's scratch, not committed as benchmarks:
+
+| program | before | after | change |
+|---|---|---|---|
+| b1: 10-keyword match ×3M plus an enum stack machine (2M steps) | 559.50 M | 544.79 M | -2.6% |
+| b2: Go-keyword classifier, 37 values in 7 arms, ×200k over 69 words | 655.30 M | 627.27 M | -4.3% |
+| b3: 2-value match (`"yes", "y"`) ×24M, below the threshold | 321.57 M | 321.26 M | -0.1% (noise; same code) |
+
+Outputs identical before and after; b2's and b3's checked against Python.
+
+Attack round 1 (tests 5630, 5631, expected values from Python): the empty value, values of one
+length spread across arms, doubled braces, a tab, UTF-8, two 36-byte values differing in the last
+byte (the memcmp path of `vu_str_eq_lit`), an arm that changes the matched variable, slices as the
+matched value, matches of 3 and 4 values (both sides of the threshold), and `break`/`continue` in
+the arms of a switched match inside a loop. ASan/UBSan clean, C audited with no warnings, and the 41
+targeted tests matching `match`/`str_match` pass. Found nothing.
+
+Not checked: the full gate (not run, by the rules for this run: the machine is shared), the arm64
+and macOS cross builds, and Int/Byte matches (left as if chains, which clang already turns into
+switches; not measured). Nothing was done for enum layout, niche packing or drops, as above.
+## List built-ins: `x in` a Byte or Bool list by memchr, min/max of Floats without a branch per element (branch vu-idea-lists)
+
+The goal was faster list built-ins across the board. Most of them already were: sorts are radix sorts
+(parallel from 2^18 elements, merge sort for `by:`), `x in` an Int or Float list compares blocks of 32
+without a branch, `min`/`max` of Ints and Bytes vectorize, `join` sizes its result first and copies
+straight in, and slices and `[x] * n` copy with memcpy. Vu has no `.reverse`, `.index`, `.extend` or list
+`+`. Two built-ins were still a branch per element, and they changed:
+
+- `x in xs` for `[Byte]` and `[Bool]` (one byte each) is a memchr (`vu_has_u8`), instead of a loop with
+  a test and a break per element.
+- `min(xs)` / `max(xs)` of a `[Float]` of 16 or more elements: `max` checks for a NaN in one vectorized
+  pass (the first NaN is the answer: NaN sorts after every number), then `fmax` over the list
+  (vectorized: `fmaxnm` on arm64), then the first place of that value, found in blocks of 32 compared
+  without a branch; `min` the same with `fmin` (which skips NaNs; a list of only NaNs gives its first).
+  `==` finds -0.0 and 0.0 alike, as the order has them equal, so the first of them is still the
+  answer. Shorter lists keep the plain loop.
+
+Measured (instructions retired, `/usr/bin/time -l`, median of 5 runs alternated before/after, on a loaded
+M1 Max; the before compiler is origin/main's):
+
+| program | before | after | |
+|---|---|---|---|
+| micro: 60,000 `x in` a 4,000-element `[Byte]`/`[Bool]` | 830 M | 93 M | 0.11x |
+| micro: 20,000 `max` and `min` of a 4,000-element `[Float]` | 1,627 M | 788 M | 0.48x |
+| micro: the same with 10 elements (the plain loop) | 16.9 M | 17.1 M | same (setup dominates) |
+| `vuc check compiler/vuc.vu` | 1,926 M | 1,922 M | 0.998x |
+| `examples/render.vu 96 8` | 390 M | 390 M | 1.000x |
+| vlint on `ts/probes` (9 runs) | 685 M | 677 M | 0.988x (noise: its threads vary it by 15%) |
+
+The real programs barely use these built-ins in hot loops, so they're unchanged: this helps programs
+that search byte or flag lists, or take min/max of float lists, and nothing else measured.
+
+Attack rounds (expected values from Python models):
+1. `5632_minmax_float_vec`: min and max of 480 Float lists of 1 to 257 elements (around 16 and 32)
+   drawn from 0.0, -0.0, both infinities, NaN and numbers, some all zeros, all NaNs, no NaNs, only
+   zeros and NaNs, against a Python model of Vu's order (NaN last, -0.0 equal to 0.0, the first kept),
+   compared by a SHA-256 of every result. A first version of the test was wrong (`x.copysign(1.0)`
+   for the sign of x; the model used the other order): my mistake, not a finding.
+   `5633_in_byte_bool`: `in` on Byte and Bool lists of every length 0 to 69 for all 256 Bytes, views of
+   slices (including empty ones), the hit last in 101 elements, 0 and 255. Found nothing.
+2. `5634_in_byte_places`: the lists as struct fields, read-only parameters, an element of a list of
+   lists, an empty inner list, `not (x in ...)`, a literal list of a field. Found nothing.
+
+All three pass `tests/try.sh` (ASan/UBSan/LSan the same output, the C audited with the gate's
+warnings: none), and the 153 targeted tests that use Byte or Bool lists, `min`/`max` of lists, sorts and
+`in` (by name or content) pass. Not checked: the full gate (not run on a machine shared by 20 agents), gcc on Linux
+(whether it vectorizes `fmax` without -ffast-math: the results don't depend on it), arm64 Linux and
+x86-64 instruction counts.
+## Overflow checks: what a comparison proves about a step of 1 (branch vu-idea-ovf)
+
+**Measured first: how much could overflow checks cost at most?** Each example was built twice with
+clang (`VU_SPLIT=off VU_X28=0`, so all the C goes through one compile), once as is and once with
+`VU_OVF(line)` redefined as `__builtin_unreachable()` in the generated C: every Int overflow check
+assumed never to fire, the most any removal of checks could gain (more than removal itself: the C
+compiler may also use the assumption). Instructions retired, medians of 3 alternated runs on the M1
+Max, the machine shared with about 20 other sessions:
+
+| program | as is | no overflow checks |
+|---|---|---|
+| fannkuch 10 | 1,234.4 M | 1,143.7 M (-7.35%) |
+| binarytrees 16 | 757.4 M | 748.6 M (-1.16%) |
+| mandelbrot 2000 | 833.8 M | 831.4 M (-0.29%) |
+| nbody 2,000,000 | 357.8 M | 358.6 M (+0.21%, noise) |
+| nsieve 10 | 326.7 M | 326.4 M (-0.08%) |
+| spectralnorm 1500 | 708.5 M | 708.0 M (-0.07%) |
+
+So of the examples only fannkuch pays for overflow checks in a way worth working on; the others'
+checks were already out of their loops or free. (The same measurement on the compiler itself wasn't
+finished: a one-part -O3 build of its 359,000 lines of C twice was too slow on the loaded machine.)
+
+**The change** (`lr_facts` in c3_expr.vu, next to `lt_facts`, whose mark 2 it reuses): where `x < e`
+holds, x + 1 can't overflow (x < e <= the largest Int), and where `e < x` holds, x - 1 can't (`>` the
+same, turned around), whatever e is. The test holds at the start of a `while` body and an `if`'s
+then-block when it is the condition or a part of an `and` chain, and at the start of a range loop's
+body (`for i in a..e`, no `..=`, no `by`, not par), and stays true statement by statement until x is
+assigned (lt_stmt's walk: a branch that leaves doesn't reach the code after it; a loop, a `&x`, a
+closure or any statement that may assign x ends it). There, `x += 1` / `x -= 1` and the expressions
+`x + 1` / `x - 1` (also on the right of `x = ...`, computed before x changes) are made without a
+check. x must be a local or parameter bound once in the function (a range counter: not bound again
+in its body) and named in no closure. In fannkuch, `lo += 1` and `hi -= 1` in `while lo < hi:` (the
+flips loop, the hottest) and `perm1[i + 1]` in `for i in 0..r:` lose their checks: `vu check --checks`
+shows those loops with none left. In the compiler's own C, `vu_add(` appears 1,149 times (was 1,337)
+and `vu_sub(` 822 (was 863).
+
+Instructions retired, before (origin/main's compiler) and after, medians of alternated runs:
+
+| program | before | after |
+|---|---|---|
+| fannkuch 10 (7 runs) | 1,224.9 M | 1,205.7 M (-1.57%) |
+| fannkuch 11 (5 runs) | 15,005.6 M | 14,759.0 M (-1.64%) |
+| `vuc check vuc.vu` (7 runs; the compiler built by each compiler, so after includes the new pass's own cost) | 1,899.7 M | 1,881.9 M (-0.94%; runs spread 1.89-1.92 G and 1.87-1.93 G) |
+| nbody 2,000,000 (5 runs; 4 lines of its C changed, outside the hot loop) | 357.1 M | 357.0 M (-0.03%) |
+
+nsieve, binarytrees, mandelbrot and spectralnorm: their C is unchanged. So the gain is real but
+small: fannkuch's remaining cost (to the -7.35% ceiling) is in checks this doesn't reach, `flips += 1`
+under `while k != 0`, `checksum += flips`, and `count[r] -= 1`, whose bounds come from the program's
+logic (permutation counts), not from a comparison the code makes. The other ideas for this round
+(one check for several operations, other `__builtin_*_overflow` forms, loop versioning for overflow
+as vhoist does for bounds) weren't tried: the ceiling above says they have little to win on these
+programs, fannkuch aside.
+
+**Attack round 1** (tests/targeted/5640-5653): the facts at the edges of Int (x stepped up to the
+largest Int under `x < big`, down to the smallest under `small < x`, `>` turned around, and-chains,
+elif, then-blocks that leave, e changing after the test, x + 1 as an index, in a condition and on the
+right of `x = x + 1`, range loops ending at the largest Int) give the same values; and each overflow
+that must still happen still stops the program on the same line: a second `x += 1` after the first,
+`x <= n`, each side stepped the wrong way (`n -= 1` under `x > n`, `y -= 1` under `y < m`, `x += 1`
+under `x > n`), x passed with `&` between test and step, an else-block, an `or`, after an if-block
+and after a loop that assigns x, `i + 2` in a range loop, `i + 1` in a `..=` loop, x + 1 after x is
+assigned in the then-block, the range's end + 1, and a second loop reusing the counter's name. Found
+nothing beyond my own test mistakes (a print of an Int, a panic message format). The C of the panic
+tests was read: the checks are there; that of the output tests: the steps are plain.
+
+Not checked: the full gate (not run, by the rules of this round: about 20 sessions share the
+machine), the other suites, Linux and gcc, and bench/ programs other than those above.

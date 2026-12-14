@@ -435,49 +435,60 @@ hashing (SHA-256, HMAC, PBKDF2) and base64, and formatting with Python's names (
 
 ## Performance
 
-Measured with `bench/compare.sh` on a 2-vCPU Linux VM (Intel Xeon, 2.1 GHz) on 2026-10-29: median
-of 5, `-O3 -march=native`, each program's output checked against Vu's before it's timed. Seconds,
-lower is better. (Earlier rounds measured on another VM, where every time was higher.)
+Measured with `bench/compare.sh` on GitHub's Linux runners (`.github/workflows/bench-compare.yml`,
+run 49193851489, 2026-12-14): x86-64 on an AMD EPYC 7763 and ARM64 on a Neoverse N2, 4 vCPUs each.
+Median of 5, `-O3 -march=native`, each program's output checked against Vu's before it's timed. The
+single-threaded ones run with `OMP_NUM_THREADS=1` (Vu's own parallel loops honor it); the 2-thread ones
+are pinned to two cores with `taskset`. Seconds, lower is better. Runners are shared machines: compare
+within a column, not with other runs.
 
-| | binary-trees 20 | n-body 50M | fannkuch-redux 11 | nsieve 13 | mandelbrot 8000 (2 threads) | spectral-norm 8000 (2 threads) |
+| x86-64 | binary-trees 20 | n-body 50M | fannkuch-redux 11 | nsieve 13 | mandelbrot 8000 (2 threads) | spectral-norm 8000 (2 threads) |
 |---|---|---|---|---|---|---|
-| C | 7.08 s, 130 MB | 2.53 s | **2.40 s** | 1.93 s | **1.75 s** | 1.97 s |
-| C, Vu's allocator | 2.78 s, 66 MB | | | | | |
-| C++ | 7.88 s, 132 MB | 3.00 s | 2.92 s | **1.42 s** | 1.80 s | 1.78 s |
-| Rust | 7.80 s, 130 MB | **2.03 s** | 2.70 s | 1.86 s | 1.82 s | 1.78 s |
-| Go | 16.04 s, 186 MB | 3.04 s | 2.80 s | 1.82 s | 1.92 s | 2.01 s |
-| **Vu** | **2.66 s, 66 MB** | 2.62 s | 2.79 s | 1.88 s | 1.84 s | **1.63 s** |
+| C (gcc 13) | 7.20 s, 130 MB | 3.08 s | **2.15 s** | 1.05 s | 2.38 s | 3.81 s |
+| C (clang) | 7.82 s | 3.08 s | 2.53 s | 1.04 s | | |
+| C, Vu's allocator | 2.02 s, 66 MB | | | | | |
+| C++ | 6.67 s, 132 MB | 4.13 s | 2.90 s | 0.99 s | 2.38 s | 3.66 s |
+| Rust | 7.27 s, 130 MB | 2.72 s | 2.56 s | 1.03 s | 2.40 s | 3.70 s |
+| Go | 17.43 s, 187 MB | 3.57 s | 2.56 s | 1.03 s | 2.41 s | 3.87 s |
+| **Vu** | **1.33 s, 66 MB** | **2.30 s** | 2.48 s | **0.60 s** | **2.32 s** | **2.90 s** |
 
-- **binary-trees now runs on every core by itself.** Its loop `total += check(make(d))` is an Int
-  sum, which since the parallel loops of December runs on threads with the result as in order. The
-  table's Vu column is from before, on one thread like the other languages. On a 10-core M1 Max,
-  binary-trees 21 takes 0.35 s instead of 2.07 s (`VU_PARMAP=off`), with a peak of 440 MB instead of
-  137 MB, since ten threads hold a tree each.
-- **binary-trees is an allocator result.** Vu is 2.7x faster than C that calls `malloc` and `free`
-  per node, in half the memory, because the compiler knows when each node dies: freed nodes go on a
-  free list for their type and new ones are carved from big chunks, with no runtime checks. C written
-  with that same allocator (`bench/bt_pool.c`) ties it: 2.78 s against 2.66 s. So the win is that Vu
-  does it for you, safely; it isn't faster code than C can be.
-- **Every check stays on, and the rest are within 1.16x of C** (nsieve slightly ahead of it), and
-  spectral-norm is ahead of all of them. Vu checks every index and every Int operation, and in hot
-  loops it makes those checks cheap instead of dropping them: a loop's indexes that the loop bounds
-  (`xs[i]`, `xs[i + 1]`, `xs[0]`) are checked once before it starts, and a loop that only computes
-  numbers runs first with its checks recorded instead of stopping it, which lets the C compiler
-  vectorize it, and again checked only if one failed (details in CHANGELOG.md, round 11). n-body
-  asks for fused multiply-add: `fma(a, b, c)` gives the same result on every machine, which leaving
-  the choice to the C compiler doesn't.
-- **Where Rust is ahead.** n-body, by 29%: the Rust program keeps its five bodies in an array whose
-  size is part of its type, so LLVM unrolls the loops over them completely and computes two
-  distances at once in vector registers. Vu's bodies are in a list, whose length isn't known until
-  the program runs, and gcc doesn't do that even for C with a fixed-size array (2.53 s). Vu's C,
-  with the count written as a constant and an unroll hint added by hand, built with clang, runs in
-  1.76 s, but clang makes binary-trees 40% and spectral-norm twice as slow, so Vu doesn't use it for
-  optimized builds. fannkuch-redux (3%), nsieve (1%) and mandelbrot (1%) are close. fannkuch-redux's
-  flips index the list by values read from it, which no check before the loop can cover.
-- nsieve's C++ version is fast because `vector<bool>` packs the sieve into bits; the others use a
-  byte per number.
+| ARM64 | binary-trees 20 | n-body 50M | fannkuch-redux 11 | nsieve 13 | mandelbrot 8000 (2 threads) | spectral-norm 8000 (2 threads) |
+|---|---|---|---|---|---|---|
+| C (gcc 13) | 5.98 s, 129 MB | 3.15 s | **1.80 s** | 1.17 s | **1.74 s** | **1.89 s** |
+| C (clang) | 6.42 s | 2.85 s | 1.89 s | 1.17 s | | |
+| C, Vu's allocator | 1.65 s, 66 MB | | | | | |
+| C++ | 7.04 s, 131 MB | 2.83 s | 2.16 s | 1.16 s | 1.75 s | 1.90 s |
+| Rust | 6.64 s, 130 MB | 3.46 s | 1.83 s | 1.27 s | 1.75 s | 1.99 s |
+| Go | 15.96 s, 189 MB | 3.25 s | 1.84 s | 1.16 s | | 1.89 s |
+| **Vu** | **1.04 s, 66 MB** | **2.45 s** | 1.81 s | **0.80 s** | 1.76 s | 2.00 s |
+
+(Go's mandelbrot on ARM printed a different image hash, so it wasn't timed.)
+
+- **binary-trees is an allocator result.** Vu is 5x faster than C that calls `malloc` and `free` per
+  node, in half the memory, because the compiler knows when each node dies: freed nodes go on a free
+  list for their type and new ones are carved from big chunks, with no runtime checks. C written with
+  a similar allocator by hand (`bench/bt_pool.c`) closes most of the gap (2.02 s). On one core of an
+  M1 Max, Vu ran 12.6 G instructions against that C's 13.7 G. Without `OMP_NUM_THREADS=1` Vu also
+  runs it on every core by itself (`total += check(make(d))` is an Int sum).
+- **Every check stays on**, and Vu is fastest or within 1-6% of the fastest everywhere except
+  fannkuch-redux on x86, where gcc's C is 15% ahead. That one is gcc against clang, not the
+  language: Vu builds its C with clang where it's installed, and C built with clang takes 2.53 s
+  there, behind Vu. Vu checks every index and every Int operation, and in hot loops it makes those
+  checks cheap instead of dropping them: a loop's indexes that the loop bounds (`xs[i]`, `xs[i + 1]`,
+  `xs[0]`) are checked once before it starts, and a loop that only computes numbers runs first with
+  its checks recorded instead of stopping it, which lets the C compiler vectorize it, and again
+  checked only if one failed (details in CHANGELOG.md, round 11). n-body asks for fused
+  multiply-add: `fma(a, b, c)` gives the same result on every machine, which leaving the choice to
+  the C compiler doesn't.
+- **spectral-norm on ARM** (Vu 5% behind C on one thread and on two) is the program, not the compiler:
+  the C version divides `v[j]` by a 32-bit index expression, Vu's example multiplies by `1.0 / a(i, j)`
+  on 64-bit Ints. The compiler can't make that change itself: the two round differently, and 32 bits
+  would need `n`, read from the command line, to be known small.
+- **nsieve**: Vu 1.5-1.7x faster than the others, in 12 MB where C, Rust and Go take 79-139 MB.
+  (Why Vu is ahead here hasn't been measured.) mandelbrot uses 22 MB in Vu against 11-15 MB in the
+  others; not looked into either.
 - **Layout and copies the compiler chooses** (2026-11-29, on an Apple M1 Max, `bench/design/run.sh`,
-  not yet on the VM above). Nothing in Vu points into a list or a string, so a list of a plain struct
+  not on the runners above). Nothing in Vu points into a list or a string, so a list of a plain struct
   can be kept as a list per field, and a split loop can read its pieces where they are. Particles
   updated a few fields at a time (`soa2`, 1M of them): Vu 0.25 s, Rust with a `Vec` of structs 0.49 s,
   Rust with a `Vec` per field written by hand 0.25 s. A 16-field record moved 2 fields at a time and
@@ -659,6 +670,7 @@ attacks until a whole round found nothing; CHANGELOG.md lists what each round fo
 | `bench/` | benchmark programs in C, C++, Rust and Go, and the scripts that time them |
 | `ts/` | vtsc, a TypeScript type checker written in Vu (3.3x faster than tsc 7 on date-fns, all of it checked; see `ts/README.md`) |
 | `golint/` | vgolint, a drop-in replacement for golangci-lint (see `golint/README.md`) |
+| `grep/` | vugrep, a ripgrep-style recursive search (respects .gitignore, rg's options and output; see CHANGELOG) |
 | `packaging/` | release scripts: Vu's archives, Homebrew, and the drop-in tools' builds and npm packages (`RELEASING.md`) |
 | `SPEC.md` | the language |
 | `CHANGELOG.md` | how it was built, round by round, with measurements |
