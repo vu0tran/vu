@@ -590,6 +590,10 @@ static void vu_switch_to(vu_task *t) {
 }
 static __attribute__((noreturn, cold)) void vu_deadlock(int line) {
     static const char m[] = "deadlock: every task is waiting on a channel, and none can be woken";
+    /* (every waiting task's frames are abandoned, as a panic past a par loop's frames is: what they
+       hold, or a blocking call's result handed to one, isn't a leak, so the exit skips the leak check;
+       5803 failed under LeakSanitizer on Linux) */
+    __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_SEQ_CST);
     vu_panic(line, m, sizeof m - 1);
 }
 /* -- sockets freed while another thread's poller may still hold an event for them: freed once every

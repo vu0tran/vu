@@ -19219,3 +19219,9 @@ tests was read: the checks are there; that of the output tests: the steps are pl
 
 Not checked: the full gate (not run, by the rules of this round: about 20 sessions share the
 machine), the other suites, Linux and gcc, and bench/ programs other than those above.
+
+**Found by the batch's Linux CI (#114):** 5803 (a deadlock after blocking calls) failed under
+LeakSanitizer: the panic was right, but the exit then reported a string as leaked. A deadlock abandons
+every waiting task's frames, as a panic past a par loop's does, so `vu_deadlock` now sets `vu_ap_lost`
+and the exit skips the leak check the same way. Not reproduced here (Apple's ASan has no leak
+detection); run_quick deadlock/580/chan passed. Linux CI is the check.
