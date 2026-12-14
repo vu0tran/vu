@@ -420,13 +420,35 @@ static inline bool vu_in_lib(void) { return true; }
 /* (site: the vu_rsite of the search, sum or pipeline whose chunks are about to run, set by vu_red_nch_s
    when it answers more than one chunk and taken by vu_par_run_try or vu_par_run_pipe) */
 /* (det, det_hit, det_jmp, rt_caught: vu_rt_det and vu_rt_one, below) */
-typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; } vu_pst;
+/* (rgn: how many regions are on on this thread, vu_rgnf_on_X: while any is, its par loops, parallel maps
+   and forks run on this thread, in order, so that every node the region's call makes is made here) */
+typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep, rgn; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
+#define vu_rgn_solo() (vu_ps_p()->rgn != 0)
+#define VU_RGN_ENTER() (vu_ps_p()->rgn++)
+#define VU_RGN_LEAVE() (vu_ps_p()->rgn--)
 #define vu_ap_jmp (vu_ps_p()->ap_jmp)
 #define vu_par_inside (vu_ps_p()->inside)   /* this thread is running a par loop's chunk */
 #define vu_red_deep (vu_ps_p()->red_deep)
 #define vu_red_failed (vu_ps_p()->red_failed)
 #define vu_pipe_n (vu_ps_p()->pipe_n)
+#endif
+#if !(defined(VU_PAR) && !defined(_OPENMP))
+#define vu_rgn_solo() false
+#define VU_RGN_ENTER() ((void)0)
+#define VU_RGN_LEAVE() ((void)0)
+#endif
+/* Whether a panic (or an exit or eprint) on this thread would be caught and the thread go on: in a
+   chunk of an unordered loop, a search or a sum (vu_ap_jmp, run again in order), a fork's (vu_fj), a
+   determinism check's (det_jmp), or a library's exported function (vu_lib_jmp). A region isn't turned
+   on there (VU_RGN_ON): the jump would leave it on, with this thread's nodes and buffers carved in it
+   from then on, and those made before freed into it. */
+#if defined(VU_PAR) && !defined(_OPENMP) && !defined(__wasi__)
+#define vu_rgn_catching() (vu_lib_jmp != NULL || vu_ps_p()->ap_jmp != NULL || vu_ps_p()->det_jmp != NULL)
+#elif !defined(__wasi__)
+#define vu_rgn_catching() (vu_lib_jmp != NULL)
+#else
+#define vu_rgn_catching() false
 #endif
 /* Set once a chunk on the pool has been jumped out of by a panic: what it had allocated (a parallel
    map's lists of its own, say) is lost, and the panic that stops the program then exits without the
@@ -1362,12 +1384,62 @@ VU_ONCE void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); retur
 typedef struct {
     char *cur, *end;
     void *rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */
+    int64_t rsn;    /* (how many: past VU_RSPARE, a region's drop gives its chunks back to the C library) */
 } vu_bmp;
 VU_FTL(vu_bmp, vu_bm)
 #define vu_cur (vu_bm_p()->cur)
 #define vu_end (vu_bm_p()->end)
 #define vu_rspare (vu_bm_p()->rspare)
 #define VU_RCHUNK ((size_t)1 << 16)
+/* (sanitizer builds with the pool, --san-pool: every region chunk alive, on any thread, so that a buffer
+   carved in a region and then handed to the free lists or the C library, which would be a bug in the
+   compiler's choice of regions or in a list's allocator, stops the program at once instead of
+   corrupting memory later. Not split builds: sanitizer builds never are.) */
+#if defined(__SANITIZE_ADDRESS__)
+#define VU_RGN_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define VU_RGN_ASAN 1
+#endif
+#endif
+#if defined(VU_RGN_ASAN) && !defined(VU_MALLOC) && !defined(VU_PART) && !defined(VU_PART0)
+static char **vu_rgn_live;
+static int64_t vu_rgn_nlive, vu_rgn_clive;
+static pthread_mutex_t vu_rgn_live_mu = PTHREAD_MUTEX_INITIALIZER;
+static void vu_rgn_note(char *c, bool on) {
+    pthread_mutex_lock(&vu_rgn_live_mu);
+    if (on) {
+        if (vu_rgn_nlive == vu_rgn_clive) {
+            vu_rgn_clive = vu_rgn_clive ? vu_rgn_clive * 2 : 64;
+            vu_rgn_live = (char **)realloc(vu_rgn_live, (size_t)vu_rgn_clive * sizeof(char *));
+            if (!vu_rgn_live) abort();
+        }
+        vu_rgn_live[vu_rgn_nlive++] = c;
+    } else {
+        for (int64_t i = 0; i < vu_rgn_nlive; i++)
+            if (vu_rgn_live[i] == c) { vu_rgn_live[i] = vu_rgn_live[--vu_rgn_nlive]; break; }
+    }
+    pthread_mutex_unlock(&vu_rgn_live_mu);
+}
+static void vu_rgn_check(const void *p) {
+    if (!p || !__atomic_load_n(&vu_rgn_nlive, __ATOMIC_RELAXED)) return;
+    pthread_mutex_lock(&vu_rgn_live_mu);
+    for (int64_t i = 0; i < vu_rgn_nlive; i++) {
+        size_t sz;
+        memcpy(&sz, vu_rgn_live[i] + sizeof(void *), sizeof(size_t));
+        if ((const char *)p >= vu_rgn_live[i] && (const char *)p < vu_rgn_live[i] + sz) {
+            fprintf(stderr, "vu: a region's memory (%p) freed outside it (a bug in the Vu compiler)\n", p);
+            abort();
+        }
+    }
+    pthread_mutex_unlock(&vu_rgn_live_mu);
+}
+#define VU_RGN_NOTE(c, on) vu_rgn_note((c), (on))
+#define VU_RGN_CHECK(p) vu_rgn_check(p)
+#else
+#define VU_RGN_NOTE(c, on) ((void)0)
+#define VU_RGN_CHECK(p) ((void)0)
+#endif
 /* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
 static void *vu_bump(size_t n, size_t al) {
     n = (n + al - 1) & ~(al - 1);
@@ -1377,6 +1449,7 @@ static void *vu_bump(size_t n, size_t al) {
             char *s = (char *)vu_rspare;
             VU_UNPOISON(s, VU_RCHUNK);
             memcpy(&vu_rspare, s, sizeof(void *));
+            vu_bm_p()->rsn--;
             vu_cur = s + 16;
             vu_end = s + VU_RCHUNK;
         } else {
@@ -1946,6 +2019,7 @@ __attribute__((noinline)) VU_ONCE void vu_lfree(void *p, size_t b);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_lfree(void *p, size_t b) {
     if (!p) return;
+    VU_RGN_CHECK(p);
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
         vu_lpool *lp = vu_lp_p();
@@ -1979,6 +2053,7 @@ __attribute__((noinline)) VU_ONCE void vu_lfree(void *p, size_t b) {
 /* free for any buffer: a carved one goes on a free list of its slab's size (never to the C library):
    on one thread its own; with several, the shared one (a thread's own full list sent it here) */
 static void vu_free_any(void *p) {
+    VU_RGN_CHECK(p);
     if (__builtin_expect(vu_cv_in(p), 0)) {
         vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
         if (h->pool == 2) { vu_md_free(p, (int)h->k); return; }
@@ -2039,6 +2114,7 @@ static VU_AINL void *vu_lalloc_in(size_t b) {
     return vu_lalloc(b);
 }
 static VU_AINL void vu_lfree_in(void *p, size_t b) {
+    VU_RGN_CHECK(p);
 #ifndef VU_MALLOC
     if (VU_LSIZE(b) && p) {
         vu_lpool *lp = vu_lp_p();
@@ -2065,10 +2141,16 @@ static VU_AINL void vu_lfree_in(void *p, size_t b) {
    and programs with tasks don't use regions at all (a task waiting inside such a call would let another
    task on its thread allocate into the region); --malloc and --profile builds don't either. Each thread
    has its own regions and spare chunks. */
-#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC)
+#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC) && !defined(_OPENMP)
 #define VU_RGN 1
 #endif
 typedef struct { char *cur, *end; void *chunks, *free; int on; } vu_rgn;
+/* A region's lists ([T] of its node type T, see vu_rgnl_alloc below): carved from chunks of their own,
+   by size class (16 << k bytes), with a free list a class for the buffers freed or outgrown while it's
+   on (fr: their heads, carved at the region's first free). In the thread-local (vu_tl.rl_M), and saved
+   in the region's own struct while a nested one is on. */
+#define VU_RCLS 44
+typedef struct { char *cur, *end; void *chunks, **fr; int on; } vu_rgnl;
 /* A chunk with room for at least need bytes: its first word links the region's chunks, its second
    says its size, and nodes start 16 bytes in. */
 __attribute__((noinline)) VU_ONCE void vu_rgn_more(char **cur, char **end, void **chunks, size_t need);
@@ -2077,37 +2159,136 @@ __attribute__((noinline)) VU_ONCE void vu_rgn_more(char **cur, char **end, void 
     char *c;
     size_t sz = VU_RCHUNK;
     if (need + 16 > sz) { sz = need + 16; c = (char *)vu_malloc(sz); }
-    else if (vu_rspare) { c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); }
+    else if (vu_rspare) { c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); vu_bm_p()->rsn--; }
     else c = (char *)vu_malloc(sz);
     memcpy(c, chunks, sizeof(void *));
     memcpy(c + sizeof(void *), &sz, sizeof(size_t));
+    VU_RGN_NOTE(c, true);
     *chunks = c;
     *cur = c + 16;
     *end = c + sz;
 }
 #endif
-/* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */
+/* The lent value's drop: its region's chunks back to the spare list, up to VU_RSPARE of them there
+   (4 MB); the rest, and bigger ones, to the C library. A thread that made a big tree once doesn't keep
+   that memory aside for regions alone (vuprettier on 10 threads: 1.4 GB max RSS with every spare chunk
+   kept, 1.1 GB keeping as many as the last region had, 0.94 GB so, 0.9 GB without regions); binary-trees,
+   which makes trees of one size again and again, runs the same either way (12.64G instructions every
+   chunk kept, 12.66G so, 12.60G before). */
+#ifndef VU_RSPARE
+#define VU_RSPARE 64
+#endif
 static void vu_rgn_free(vu_rgn *r) {
     char *c = (char *)r->chunks;
+    vu_bmp *bm = vu_bm_p();
     while (c) {
         char *next;
         size_t sz;
         memcpy(&next, c, sizeof(void *));
         memcpy(&sz, c + sizeof(void *), sizeof(size_t));
-        if (sz == VU_RCHUNK) { memcpy(c, &vu_rspare, sizeof(void *)); vu_rspare = c; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }
+        VU_RGN_NOTE(c, false);
+#if defined(VU_RGN_ASAN)
+        /* (sanitizer builds: every chunk to the C library, whose quarantine reports a read of a region's
+           node after its drop; a spare chunk would be carved again, and such a read see other data) */
+        if (false)
+#else
+        if (sz == VU_RCHUNK && bm->rsn < VU_RSPARE)
+#endif
+        { memcpy(c, &bm->rspare, sizeof(void *)); bm->rspare = c; bm->rsn++; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }
         else free(c);
         c = next;
     }
     r->chunks = NULL;
 }
+/* A list buffer's size class: 16 << k bytes holds b. */
+static inline unsigned vu_rcls(size_t b) { return b <= 16 ? 0 : (unsigned)(64 - __builtin_clzll((unsigned long long)(b - 1))) - 4; }
+/* A buffer of at least b bytes while a region is on for its list type: a freed one of its class, else
+   carved (a class past the chunk is a chunk of its own). */
+static inline void *vu_rgnl_alloc(vu_rgnl *r, size_t b) {
+    unsigned k = vu_rcls(b);
+    if (__builtin_expect(k >= VU_RCLS, 0)) vu_oom();
+    void *q = r->fr ? r->fr[k] : NULL;
+    size_t sz = (size_t)16 << k;
+    if (q) { VU_UNPOISON(q, sz); memcpy(&r->fr[k], q, sizeof(void *)); return q; }
+    if ((size_t)(r->end - r->cur) < sz) vu_rgn_more(&r->cur, &r->end, &r->chunks, sz);
+    q = r->cur;
+    r->cur += sz;
+    return q;
+}
+/* A buffer of b bytes (its capacity's) freed or outgrown while the region is on: made in it, since
+   nothing older of its type is reachable then (see rgn_box in the compiler). */
+__attribute__((noinline)) VU_ONCE void vu_rgnl_frs(vu_rgnl *r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_rgnl_frs(vu_rgnl *r) {
+    size_t sz = VU_RCLS * sizeof(void *);
+    if ((size_t)(r->end - r->cur) < sz) vu_rgn_more(&r->cur, &r->end, &r->chunks, sz);
+    r->fr = (void **)(void *)r->cur;
+    r->cur += sz;
+    memset(r->fr, 0, sz);
+}
+#endif
+static inline void vu_rgnl_free(vu_rgnl *r, void *p, size_t b) {
+    if (!p || !b) return;
+    if (__builtin_expect(!r->fr, 0)) vu_rgnl_frs(r);
+    unsigned k = vu_rcls(b);
+    memcpy(p, &r->fr[k], sizeof(void *));
+    r->fr[k] = p;
+    VU_POISON((char *)p + sizeof(void *), ((size_t)16 << k) - sizeof(void *));
+}
+static inline void *vu_rgnl_grow(vu_rgnl *r, void *p, size_t ob, size_t nb, size_t used) {
+    void *d = vu_rgnl_alloc(r, nb);
+    if (used) memcpy(d, p, used);
+    vu_rgnl_free(r, p, ob);
+    return d;
+}
+/* (on: the one it interrupts saved in s; off: that one back, this one's chunks kept in s for the drop) */
+static inline void vu_rgnl_on(vu_rgnl *r, vu_rgnl *s) {
+    *s = *r;
+    memset(r, 0, sizeof *r);
+    r->on = 1;
+}
+static inline void vu_rgnl_off(vu_rgnl *r, vu_rgnl *s) {
+    void *mine = r->chunks;
+    *r = *s;
+    s->chunks = mine;
+}
+static inline void vu_rgnl_drop(vu_rgnl *s) {
+    vu_rgn r = {0};
+    r.chunks = s->chunks;
+    vu_rgn_free(&r);
+}
+/* A region's walk at its drop (vu_rgnf_free_X): the node values still to visit for their strings,
+   which live outside the region (a string can end up anywhere, so it's never carved). The walk recurses
+   VU_RWALK_DEPTH deep (at most ~100 KB of stack), and visits what's deeper from this list. */
+typedef struct { void **p; int64_t n, cap; void *small[64]; } vu_rwalk;
+#define VU_RWALK_DEPTH 1000
+__attribute__((noinline)) VU_ONCE void vu_rwalk_grow(vu_rwalk *w);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_rwalk_grow(vu_rwalk *w) {
+    int64_t c = w->cap * 2;
+    void **q = (void **)vu_malloc((size_t)c * sizeof(void *));
+    memcpy(q, w->p, (size_t)w->n * sizeof(void *));
+    if (w->p != w->small) free(w->p);
+    w->p = q;
+    w->cap = c;
+}
+#endif
+static inline void vu_rwalk_push(vu_rwalk *w, void *p) {
+    if (__builtin_expect(w->n == w->cap, 0)) vu_rwalk_grow(w);
+    w->p[w->n++] = p;
+}
 #ifdef VU_RGN
-#define VU_RGN_ON(X, r) vu_rgn r; vu_rgn_on_##X(&r)
-#define VU_RGN_OFF(X, r) vu_rgn_off_##X(&r)
-#define VU_RGN_DROP(r, d) vu_rgn_free(&r)
+/* X: the node type's family (the compiler's vu_rgnf_X: its boxes, its list, its walk). r is declared
+   where the value is (VU_RGN_DECL), and on and off around the call alone, its arguments made before */
+#define VU_RGN_DECL(X, r) vu_rgnf_##X r; (r).skip = true
+#define VU_RGN_ON(X, r) (((r).skip = vu_rgn_catching()) ? (void)0 : vu_rgnf_on_##X(&(r)))
+#define VU_RGN_OFF(X, r) ((r).skip ? (void)0 : vu_rgnf_off_##X(&(r)))
+#define VU_RGN_DROP(X, r, v, d) do { if ((r).skip) { d; } else vu_rgnf_free_##X(&(r), v); } while (0)
 #else
+#define VU_RGN_DECL(X, r) ((void)0)
 #define VU_RGN_ON(X, r) ((void)0)
 #define VU_RGN_OFF(X, r) ((void)0)
-#define VU_RGN_DROP(r, d) d
+#define VU_RGN_DROP(X, r, v, d) d
 #endif
 /* A [Bool] the compiler keeps as bits (bits_ok in c4_stmt.vu: one only indexed, its length read, never
    handed anywhere): with VU_BITS, which vu build sets where it measured faster (Linux), one bit an
@@ -2279,6 +2460,7 @@ __attribute__((noinline)) VU_ONCE void *vu_lgrow_md(void *p, size_t ob, size_t n
 #endif
 #endif
 static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
+    VU_RGN_CHECK(p);
 #if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (!p) return vu_lalloc_in(nb);
     if (VU_LSIZE(nb) || VU_LSIZE(ob)) {
@@ -5246,13 +5428,15 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
     uint64_t nch = cnt / ck + (cnt % ck != 0);
     int n = vu_par_threads();
     bool broken = __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED);
-    if (vu_par_inside && vu_par_nest && vu_par_root && nch > 1 && n > 1 && vu_ap_jmp == NULL && !vu_par_in_lib() && !broken) {
+    /* (a region on: in order, as on one thread; see vu_pst) */
+    bool solo = vu_rgn_solo();
+    if (vu_par_inside && vu_par_nest && vu_par_root && nch > 1 && n > 1 && vu_ap_jmp == NULL && !vu_par_in_lib() && !broken && !solo) {
         vu_nest_run(fn, ctx, cnt, ck, nch, top);
         return;
     }
     vu_par_job j;
     vu_par_job_init(&j, fn, ctx, cnt, ck, nch, top);
-    if (n == 1 || nch == 1 || vu_par_inside || broken) {
+    if (n == 1 || nch == 1 || vu_par_inside || broken || solo) {
         /* (in order: a loop nested in this one's chunks may still find threads idle by then) */
         if (vu_par_inside) { j.nest = vu_par_nest; j.root = vu_par_root; }
         int was = vu_par_inside;
@@ -5526,7 +5710,7 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
 #endif
     /* (a try's chunks in order: one at a time, so a failing one is known, for vu_par_run_try's det) */
     bool one = fn == vu_rt_one && ((vu_rt_job *)ctx)->det;
-    if (n == 1 || cnt < 2 || vu_par_inside || lib || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
+    if (n == 1 || cnt < 2 || vu_par_inside || lib || vu_rgn_solo() || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
         if (one) for (uint64_t c = 0; c < cnt && !__atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE); c++) fn(ctx, c, c + 1);
         else fn(ctx, 0, cnt);
         return 0;
@@ -5761,7 +5945,7 @@ VU_ONCE void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t c
 static int64_t vu_red_nch(int64_t a, int64_t b) {
     if (b <= a) return 0;
     int n = vu_par_threads_now();
-    if (n == 1 || vu_par_inside || vu_red_deep || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
+    if (n == 1 || vu_par_inside || vu_red_deep || vu_rgn_solo() || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }
@@ -5830,7 +6014,7 @@ static inline int64_t vu_pm_nch(int64_t a, int64_t b) {
    in an exported function or once a worker is parked; then the rest runs in order, onto the lists. */
 static bool vu_pm_go(int64_t t0, int64_t nch) {
     /* (one chunk left would run on this thread anyway: vu_par_run_auto) */
-    if (nch < 3 || vu_par_threads() == 1 || vu_par_inside || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return false;
+    if (nch < 3 || vu_par_threads() == 1 || vu_par_inside || vu_rgn_solo() || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return false;
 #ifndef __wasi__
     if (vu_lib_on()) return false;
 #endif
@@ -6128,8 +6312,9 @@ static inline vu_fj_task *vu_fj_slot(void) {
 VU_ONCE __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *));
 #ifndef VU_PART
 VU_ONCE __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *)) {
+    if (vu_rgn_solo()) return 0;   /* (a region is on: see vu_pst) */
     if (vu_fj_in) return vu_fj_depth < VU_FJ_DEPTH ? vu_fj_push(t, fn) : 0;
-    if (vu_par_inside || vu_ap_jmp != NULL || !__atomic_load_n(&s->on, __ATOMIC_RELAXED)) return 0;
+    if (vu_par_inside || vu_ap_jmp != NULL || vu_rgn_solo() || !__atomic_load_n(&s->on, __ATOMIC_RELAXED)) return 0;
 #ifndef __wasi__
     if (vu_lib_on()) return 0;
 #endif

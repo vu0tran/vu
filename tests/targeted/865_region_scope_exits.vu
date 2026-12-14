@@ -1,0 +1,92 @@
+# attack: every way out of a region let's scope must drop its region once (no leaked chunk, no double free): break, continue, return from nested loops, an if's and a match arm's block, ? and fail passing an error up from a function marked throws, else return, a while loop, and a let in a loop body made again each pass
+# expect: output 45 | -1 | 12 | 0 | err: odd 3 | 7 | 99 | 21
+type T:
+  Leaf(n: Int)
+  Node(xs: [T], tag: Str)
+
+fn sz(t: T) -> Int:
+  match t:
+    Leaf(n): return 1
+    Node(xs, tag):
+      var s = 1
+      for x in xs: s += sz(x)
+      return s
+
+fn mk(n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf(i))
+  return Node(xs, "t{n}")
+
+fn loops() -> Int:
+  var tot = 0
+  for i in 0..10:
+    let t = mk(i)
+    if i == 3: continue
+    if i == 9:
+      tot += sz(t) - 1
+      break
+    tot += sz(t) - 1
+  return tot + 3
+
+fn nested() -> Int:
+  for i in 0..10:
+    for j in 0..10:
+      let t = mk(i + j)
+      if sz(t) == 31: return sz(t) - 1
+  return -1
+
+fn arms(k: Int) -> Int:
+  var r = 0
+  match k:
+    1:
+      let t = mk(5)
+      r = sz(t)
+    _:
+      let t = mk(11)
+      if sz(t) > 3:
+        let u = mk(1)
+        r = sz(t) + sz(u) - 2
+  return r
+
+fn odd(n: Int) -> Int throws:
+  let t = mk(n)
+  if n % 2 == 1: fail "odd {n}"
+  return sz(t)
+
+fn passes(n: Int) -> Int throws:
+  let t = mk(n)
+  let k = odd(n)?
+  return k + sz(t) - 2 * sz(t)
+
+fn first(xs: [Int]) -> Int?:
+  if xs.len == 0: return nil
+  return xs[0]
+
+fn elses(xs: [Int]) -> Int:
+  let t = mk(6)
+  let f = first(xs) else return sz(t)
+  return f
+
+fn whiles() -> Int:
+  var i = 0
+  var s = 0
+  while i < 7:
+    let t = mk(i)
+    i += 1
+    if sz(t) > 5: continue
+    s += sz(t)
+  return s + 84
+
+fn main():
+  var o = ""
+  o += "{loops()} | "
+  o += "{nested()} | "
+  o += "{arms(2)} | "
+  o += "{passes(4) else -1} | "
+  match passes(3):
+    ok(v): o += "ok {v} | "
+    err(e): o += "err: {e} | "
+  o += "{elses([])} | "
+  o += "{whiles()} | "
+  o += "{elses([21])}"
+  print(o)

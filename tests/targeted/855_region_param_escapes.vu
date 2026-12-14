@@ -1,0 +1,104 @@
+# attack: builders that could keep a node of the family past their call must get no region (their nodes would be freed with it or freed into the wrong allocator): a var list of nodes pushed to, a var struct holding a node, a map of node lists, an optional node, a list of node lists, an own node handed back, a function value, a generic; and borrowed trees copied into a region's tree stay intact; every node and buffer freed once
+# expect: output 4 2 | 3 1 | 2 1 | 2 1 | 3 2 | 3 | 5 | 4 | 4 | 7 9 3 | 7 4
+type Doc:
+  Text(s: Str)
+  Cat(xs: [Doc])
+  Wide(a: Int, b: Int, c: Int, xs: [Doc], tag: Str)
+
+type Holder:
+  name: Str
+  d: Doc
+
+type Bag:
+  m: {Str: [Doc]}
+
+fn count(d: Doc) -> Int:
+  match d:
+    Cat(xs):
+      var n = 1
+      for x in xs: n += count(x)
+      return n
+    Wide(a, b, c, xs, tag):
+      var n = 1
+      for x in xs: n += count(x)
+      return n
+    _: return 1
+
+fn keep_list(var keep: [Doc], n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n:
+    keep.push(Text("k{i}"))
+    xs.push(Text("x{i}"))
+  return Cat(xs)
+
+fn keep_field(var h: Holder, n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(Text("y{i}"))
+  h.d = Cat([Text("held"), Text("too")])
+  return Cat(xs)
+
+fn keep_map(var b: Bag, n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(Text("z"))
+  b.m["a"] = [Text("in map")]
+  return Cat(xs)
+
+fn keep_opt(var o: Doc?, n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(Text("o"))
+  o = Text("kept")
+  return Cat(xs)
+
+fn keep_lists(var ls: [[Doc]], n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(Text("l"))
+  ls.push([Text("a"), Text("b")])
+  return Cat(xs)
+
+fn back(own d: Doc, n: Int) -> Doc:
+  var xs: [Doc] = [d]
+  for i in 0..n: xs.push(Text("b"))
+  return Cat(xs)
+
+fn via(f: fn(Int) -> Doc, n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(f(i))
+  return Cat(xs)
+
+fn same[T](own x: T) -> T:
+  return x
+
+fn from_borrowed(src: Doc, n: Int) -> Doc:
+  var xs: [Doc] = [copy(src)]
+  for i in 0..n: xs.push(copy(src))
+  return Wide(1, 2, 3, xs, "w")
+
+fn from_list(src: [Doc]) -> Doc:
+  var xs: [Doc] = []
+  for x in src: xs.push(copy(x))
+  return Cat(xs)
+
+fn main():
+  var out = ""
+  var keep: [Doc] = []
+  out += "{count(keep_list(&keep, 3))} {keep.len - 1} | "
+  var h = Holder("h", Text("first"))
+  out += "{count(keep_field(&h, 2))} {count(h.d) - 2} | "
+  var bag = Bag({})
+  out += "{count(keep_map(&bag, 1))} {bag.m.len} | "
+  var o: Doc? = nil
+  out += "{count(keep_opt(&o, 1))} {1 if o != nil else 0} | "
+  var ls: [[Doc]] = []
+  out += "{count(keep_lists(&ls, 2))} {ls[0].len} | "
+  out += "{count(back(Text("own"), 1))} | "
+  out += "{count(via(fn(i) => Text("f{i}"), 4))} | "
+  out += "{count(same(Cat([Text("g"), Text("h"), Text("i")])))} | "
+  let base = Cat([Text("p"), Text("q")])
+  out += "{count(from_borrowed(base, 0))} | "
+  let wide = from_borrowed(base, 1)
+  let fl = from_list([copy(base), Text("r")])
+  out += "{count(wide)} {count(fl) + count(base) + 1} {count(base)} | "
+  var tot = 0
+  for k in keep: tot += count(k)
+  out += "{tot + count(h.d) + 1} {count(o else Text(""))  + ls.len + bag.m["a"].len + 1}"
+  print(out)

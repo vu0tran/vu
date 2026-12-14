@@ -1,0 +1,42 @@
+# attack: generic node types (Tree[Int], Tree[Str]) and a generic builder beside ordinary calls of them: regions are for named non-generic types only, so these must build, run and free their trees as before (the C names of a region family would be mangled type names)
+# expect: output 15 15 | 10 a | 22 | 15
+type Tree[T]:
+  val: T
+  kids: [Tree[T]]
+  next: Tree[T]?
+
+fn size[T](t: Tree[T]) -> Int:
+  var s = 1
+  for k in t.kids: s += size(k)
+  if n = t.next: s += size(n)
+  return s
+
+fn ints(d: Int) -> Tree[Int]:
+  var t = Tree(d, [], nil)
+  if d > 0:
+    for i in 0..2: t.kids.push(ints(d - 1))
+  return t
+
+fn strs(d: Int) -> Tree[Str]:
+  var t: Tree[Str] = Tree("a", [], nil)
+  if d > 0:
+    let side = ints(d)
+    t.next = Tree("n{size(side)}", [], nil)
+    for i in 0..2: t.kids.push(strs(d - 1))
+  return t
+
+fn gen[T](v: T, d: Int) -> Tree[T]:
+  var t = Tree(v, [], nil)
+  for i in 0..d: t.kids.push(Tree(v, [], nil))
+  return t
+
+fn main():
+  var out = ""
+  let a = ints(3)
+  out += "{size(a)} {size(ints(3))} | "
+  let s = strs(2)
+  out += "{size(s)} {s.val} | "
+  let g = gen(1, 20)
+  out += "{size(g) + 1} | "
+  out += "{size(gen("x", 14))}"
+  print(out)

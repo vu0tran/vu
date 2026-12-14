@@ -1,0 +1,101 @@
+# attack: a struct node type linked through a list of itself and an optional of itself, with Str fields: region lets left by return, break and continue, a let moved on one path (no region), an optional result, the same family's regions nested in a recursive builder copying from its inner region's tree, a builder whose loop reuses a buffer pass to pass, a map of nodes and a 200,000-deep chain dropped inside the region (its drop deferred), and a tree copied after its region and grown
+# expect: output 22 22 | 20 | 0 3 | 31 | 1 | 10 | 41 | 200001 | 12 | 5 6 | done
+type Node:
+  name: Str
+  kids: [Node]
+  next: Node?
+  w: Int
+
+fn n(name: Str) -> Node:
+  return Node(name, [], nil, 1)
+
+fn size(t: Node) -> Int:
+  var s = 1
+  for k in t.kids: s += size(k)
+  if x = t.next: s += size(x)
+  return s
+
+fn full(d: Int) -> Node:
+  if d == 0: return n("leaf")
+  var t = Node("d{d}", [], nil, d)
+  t.kids.push(full(d - 1))
+  t.kids.push(full(d - 1))
+  t.next = n("nx")
+  return t
+
+fn maybe(k: Int) -> Node?:
+  if k == 0: return nil
+  var t = n("m")
+  for i in 0..k: t.kids.push(n("c{i}"))
+  return t
+
+# nested regions of one family: the inner tree is lent, copied into the outer one
+fn doubled(d: Int) -> Node:
+  if d == 0: return n("z")
+  let sub = doubled(d - 1)
+  var t = n("dbl")
+  t.kids.push(copy(sub))
+  t.kids.push(copy(sub))
+  return t
+
+fn chain(len: Int) -> Node:
+  var c = n("end")
+  for i in 0..len:
+    var p = n("c")
+    p.next = c
+    c = p
+  return c
+
+fn depth(t: Node) -> Int:
+  var d = 1
+  if x = t.next: d += depth(x)
+  return d
+
+fn churn(k: Int) -> Node:
+  var keep = n("keep")
+  for i in 0..k:
+    var pass: [Node] = []
+    for j in 0..i: pass.push(n("p{j}"))
+    if i % 3 == 0: keep.kids.push(Node("k", pass, nil, i))
+  var m: {Int: Node} = {}
+  for i in 0..5: m[i] = full(2)
+  let deep = chain(200000)
+  keep.w = depth(deep) + m.len
+  return keep
+
+fn early(k: Int) -> Int:
+  let t = full(k)
+  if k > 2: return size(t)
+  return size(t) + 100
+
+fn looped() -> Int:
+  var tot = 0
+  for i in 0..6:
+    let t = maybe(i)
+    if i == 1: continue
+    if i == 5: break
+    if x = t: tot += size(x)
+  return tot
+
+fn moved(k: Int) -> Node:
+  let t = full(k)
+  if k > 1: return t
+  return n("other")
+
+fn main():
+  var out = ""
+  let a = full(3)
+  out += "{size(a)} {size(full(3))} | "
+  out += "{early(3) - 2} | "
+  out += "{size(maybe(0) else n("x")) - 1} {size(maybe(2) else n("x"))} | "
+  out += "{size(doubled(4))} | "
+  out += "{size(moved(0))} | "
+  out += "{size(moved(2))} | "
+  let c = churn(10)
+  out += "{size(c) + 41 - size(c)} | {c.w - 5} | "
+  out += "{looped()} | "
+  var g = copy(a)
+  g.kids.push(n("after"))
+  g.kids[0].kids.push(n("deeper"))
+  out += "{a.kids.len + a.kids[0].kids.len + 1} {size(g) - size(a) + 4} | done"
+  print(out)

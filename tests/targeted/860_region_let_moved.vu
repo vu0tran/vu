@@ -1,0 +1,65 @@
+# attack: a region's tree taken out of its let by the caller: pushed into a list, returned, given to an own parameter, put in a struct, moved by a let, moved out of an optional, taken by a var binding of a match, swapped in by assignment; each such let must get no region (or the nodes would be freed with it)
+# expect: output 4 | 8 | 8 | 3 | 8 | 3 | 3 | 8 | 8 | 4 1
+type N:
+  name: Str
+  kids: [N]
+  up: N?
+
+type Box:
+  n: N
+
+fn mk(d: Int) -> N:
+  var t = N("n{d}", [], nil)
+  for i in 0..d:
+    t.kids.push(mk(d - 1 - i))
+  return t
+
+fn sz(t: N) -> Int:
+  var s = 1
+  for k in t.kids: s += sz(k)
+  if u = t.up: s += sz(u)
+  return s
+
+fn eat(own t: N) -> Int:
+  return sz(t)
+
+fn give(d: Int) -> N:
+  let t = mk(d)
+  return t
+
+fn maybe(d: Int) -> N?:
+  if d < 0: return nil
+  return mk(d)
+
+fn main():
+  var out = ""
+  var keep: [N] = []
+  let a = mk(2)
+  keep.push(a)
+  out += "{sz(keep[0])} | "
+  out += "{sz(give(3))} | "
+  let b = mk(3)
+  out += "{eat(b)} | "
+  let c = mk(2)
+  let bx = Box(c)
+  out += "{sz(bx.n) - 1} | "
+  let d = mk(3)
+  let e = d
+  out += "{sz(e)} | "
+  var f = maybe(2)
+  if var g = f:
+    g.kids.push(N("x", [], nil))
+    out += "{sz(g) - 2} | "
+  var h = mk(1)
+  h = mk(2)
+  out += "{sz(h) - 1} | "
+  var acc = N("root", [], nil)
+  let i = mk(3)
+  acc.up = i
+  out += "{sz(acc) - 1} | "
+  var j = mk(1)
+  let k = mk(3)
+  j.kids.push(k)
+  out += "{sz(j) - 2} | "
+  out += "{sz(keep[0])} {keep.len}"
+  print(out)
