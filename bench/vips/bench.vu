@@ -1,0 +1,24 @@
+# vuvips benchmark: bench.vu MODE DIR  (MODE: thumb | resize | pipeline)
+import vips
+
+fn main(ffi: Ffi) throws:
+  let av = args()
+  let mode = av[1] if av.len > 1 else "thumb"
+  let dir = av[2] if av.len > 2 else "data"
+  vips.init(ffi)?
+  if mode == "thumb":
+    let t = vips.thumbnail(ffi, dir + "/big.jpg", 300, 300)?
+    vips.save(ffi, t, dir + "/out_thumb_vu.jpg")?
+  elif mode == "resize":
+    let img = vips.load(ffi, dir + "/big.jpg")?
+    let r = vips.resize(ffi, img, 0.25)?
+    vips.save(ffi, r, dir + "/out_resize_vu.jpg[Q=80]")?
+    vips.save(ffi, r, dir + "/out_resize_vu.webp[Q=80]")?
+  else:
+    for i in 0..200:
+      let img = vips.load(ffi, "{dir}/img{i}.jpg")?
+      let a = vips.autorotate(ffi, img)?
+      let r = vips.resize(ffi, a, 0.5)?
+      let s = vips.sharpen(ffi, r, 0.5, 2.0, 3.0)?
+      vips.save(ffi, s, "{dir}/out/vu{i}.jpg[Q=80]")?
+  vips.shutdown(ffi)

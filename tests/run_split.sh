@@ -103,6 +103,8 @@ chk_ffi() {
 nf=0; badf=""
 for m in ffi/*/main.vu; do
   want=$(sed -n '2s/^# expect: output //p' "$m"); [ -n "$want" ] || continue
+  # (libvips only where it's installed, as run_ffi.py does)
+  case "$m" in *vips*) pkg-config --exists vips || continue;; esac
   d=$(dirname "$m")
   o1=$(cd "$d" && VU_SPLIT=off timeout 120 "$VU" run main.vu 2>&1); o2=$(cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=40 timeout 120 "$VU" run main.vu 2>&1)
   if [ "$o1" = "$o2" ] && [ "$o2" = "$want" ]; then nf=$((nf+1)); else badf="$badf $m: [$o1] [$o2]"; fi

@@ -1,0 +1,125 @@
+# vips: images through libvips (the C library govips binds for Go). Needs the Ffi capability and
+# libvips where the program is built (brew install vips; apt install libvips-dev).
+#
+#   import vips
+#   vips.init(ffi)?
+#   let img = vips.thumbnail(ffi, "big.jpg", 300, 300)?
+#   let jpg = vips.jpeg(ffi, img, 80, true)?          # encoded bytes, as a Str
+#   vips.save(ffi, img, "small.webp[Q=75]")?          # format from the suffix, options in []
+#
+# An Image is freed (g_object_unref) exactly once, when its owner goes out of scope: no close().
+# Operations return new images and leave their inputs alone; libvips computes lazily, on save.
+# Errors come from libvips's error buffer, as the call's error.
+
+extern "vips_glue.c":
+  link "vips"
+  link "gobject-2.0"
+  link "glib-2.0"
+  type Image drop vv_free
+  fn vv_init(ffi: Ffi) throws
+  fn vv_shutdown(ffi: Ffi)
+  fn vv_leak_check(ffi: Ffi, on: Bool)
+  fn vv_live_images(ffi: Ffi) -> Int
+  fn vv_load(ffi: Ffi, path: Str) -> Image throws
+  fn vv_load_bytes(ffi: Ffi, data: [Byte]) -> Image throws
+  fn vv_save(ffi: Ffi, im: Image, path: Str) throws
+  fn vv_encode(ffi: Ffi, im: Image, kind: Int, q: Int, strip: Bool) -> Str throws
+  fn vv_thumbnail(ffi: Ffi, path: Str, w: Int, h: Int) -> Image throws
+  fn vv_thumbnail_bytes(ffi: Ffi, data: [Byte], w: Int, h: Int) -> Image throws
+  fn vv_thumbnail_image(ffi: Ffi, im: Image, w: Int, h: Int) -> Image throws
+  fn vv_resize(ffi: Ffi, im: Image, hs: Float, vs: Float) -> Image throws
+  fn vv_extract_area(ffi: Ffi, im: Image, l: Int, t: Int, w: Int, h: Int) -> Image throws
+  fn vv_smartcrop(ffi: Ffi, im: Image, w: Int, h: Int) -> Image throws
+  fn vv_rot(ffi: Ffi, im: Image, a: Int) -> Image throws
+  fn vv_autorot(ffi: Ffi, im: Image) -> Image throws
+  fn vv_flip(ffi: Ffi, im: Image, d: Int) -> Image throws
+  fn vv_colourspace(ffi: Ffi, im: Image, s: Int) -> Image throws
+  fn vv_sharpen(ffi: Ffi, im: Image, sigma: Float, x1: Float, m2: Float) -> Image throws
+  fn vv_blur(ffi: Ffi, im: Image, sigma: Float) -> Image throws
+  fn vv_composite(ffi: Ffi, base: Image, over: Image, mode: Int, x: Int, y: Int) -> Image throws
+  fn vv_embed(ffi: Ffi, im: Image, x: Int, y: Int, w: Int, h: Int, ext: Int) -> Image throws
+  fn vv_invert(ffi: Ffi, im: Image) -> Image throws
+  fn vv_modulate(ffi: Ffi, im: Image, b: Float, s: Float, hue: Float) -> Image throws
+  fn vv_strip(ffi: Ffi, im: Image) -> Image throws
+  fn vv_width(ffi: Ffi, im: Image) -> Int
+  fn vv_height(ffi: Ffi, im: Image) -> Int
+  fn vv_bands(ffi: Ffi, im: Image) -> Int
+  fn vv_format(ffi: Ffi, im: Image) -> Int
+  fn vv_interpretation(ffi: Ffi, im: Image) -> Int
+  fn vv_has_alpha(ffi: Ffi, im: Image) -> Bool
+  fn vv_orientation(ffi: Ffi, im: Image) -> Int
+  fn vv_avg(ffi: Ffi, im: Image) -> Float throws
+
+# Start libvips (once, before anything else) and stop it at the end (optional).
+fn init(ffi: Ffi) throws: vv_init(ffi)?
+fn shutdown(ffi: Ffi): vv_shutdown(ffi)
+# libvips reports images still alive at shutdown (to stderr)
+fn leak_check(ffi: Ffi, on: Bool): vv_leak_check(ffi, on)
+# Images this library made that are not yet freed
+fn live_images(ffi: Ffi) -> Int: return vv_live_images(ffi)
+
+fn load(ffi: Ffi, path: Str) -> Image throws: return vv_load(ffi, path)?
+fn load_bytes(ffi: Ffi, data: [Byte]) -> Image throws: return vv_load_bytes(ffi, data)?
+# The format comes from the suffix; options go in brackets: "out.jpg[Q=85,strip]"
+fn save(ffi: Ffi, im: Image, path: Str) throws: vv_save(ffi, im, path)?
+# Encoded bytes (a Str); strip drops metadata
+fn jpeg(ffi: Ffi, im: Image, quality: Int, strip: Bool) -> Str throws: return vv_encode(ffi, im, 0, quality, strip)?
+fn png(ffi: Ffi, im: Image, compression: Int, strip: Bool) -> Str throws: return vv_encode(ffi, im, 1, compression, strip)?
+fn webp(ffi: Ffi, im: Image, quality: Int, strip: Bool) -> Str throws: return vv_encode(ffi, im, 2, quality, strip)?
+fn webp_lossless(ffi: Ffi, im: Image, strip: Bool) -> Str throws: return vv_encode(ffi, im, 3, 0, strip)?
+fn avif(ffi: Ffi, im: Image, quality: Int, strip: Bool) -> Str throws: return vv_encode(ffi, im, 4, quality, strip)?
+
+# Shrink-on-load thumbnail that fits in w x h, keeping the aspect ratio
+fn thumbnail(ffi: Ffi, path: Str, w: Int, h: Int) -> Image throws: return vv_thumbnail(ffi, path, w, h)?
+fn thumbnail_bytes(ffi: Ffi, data: [Byte], w: Int, h: Int) -> Image throws: return vv_thumbnail_bytes(ffi, data, w, h)?
+fn thumbnail_image(ffi: Ffi, im: Image, w: Int, h: Int) -> Image throws: return vv_thumbnail_image(ffi, im, w, h)?
+fn resize(ffi: Ffi, im: Image, scale: Float) -> Image throws: return vv_resize(ffi, im, scale, scale)?
+fn resize2(ffi: Ffi, im: Image, hscale: Float, vscale: Float) -> Image throws: return vv_resize(ffi, im, hscale, vscale)?
+fn crop(ffi: Ffi, im: Image, left: Int, top: Int, w: Int, h: Int) -> Image throws: return vv_extract_area(ffi, im, left, top, w, h)?
+fn smartcrop(ffi: Ffi, im: Image, w: Int, h: Int) -> Image throws: return vv_smartcrop(ffi, im, w, h)?
+# degrees: 0, 90, 180 or 270
+fn rotate(ffi: Ffi, im: Image, degrees: Int) -> Image throws:
+  match degrees:
+    0: return vv_rot(ffi, im, 0)?
+    90: return vv_rot(ffi, im, 1)?
+    180: return vv_rot(ffi, im, 2)?
+    270: return vv_rot(ffi, im, 3)?
+    _: fail "vips: rotate takes 0, 90, 180 or 270, not {degrees}"
+fn autorotate(ffi: Ffi, im: Image) -> Image throws: return vv_autorot(ffi, im)?
+fn flip_horizontal(ffi: Ffi, im: Image) -> Image throws: return vv_flip(ffi, im, 0)?
+fn flip_vertical(ffi: Ffi, im: Image) -> Image throws: return vv_flip(ffi, im, 1)?
+fn to_srgb(ffi: Ffi, im: Image) -> Image throws: return vv_colourspace(ffi, im, 22)?
+fn to_grayscale(ffi: Ffi, im: Image) -> Image throws: return vv_colourspace(ffi, im, 1)?
+fn sharpen(ffi: Ffi, im: Image, sigma: Float, x1: Float, m2: Float) -> Image throws: return vv_sharpen(ffi, im, sigma, x1, m2)?
+fn blur(ffi: Ffi, im: Image, sigma: Float) -> Image throws: return vv_blur(ffi, im, sigma)?
+# overlay drawn over base at (x, y) (blend mode OVER)
+fn composite(ffi: Ffi, base: Image, overlay: Image, x: Int, y: Int) -> Image throws: return vv_composite(ffi, base, overlay, 2, x, y)?
+# extend: 0 black, 1 copy, 2 repeat, 3 mirror, 4 white
+fn embed(ffi: Ffi, im: Image, x: Int, y: Int, w: Int, h: Int, extend: Int) -> Image throws: return vv_embed(ffi, im, x, y, w, h, extend)?
+fn invert(ffi: Ffi, im: Image) -> Image throws: return vv_invert(ffi, im)?
+fn modulate(ffi: Ffi, im: Image, brightness: Float, saturation: Float, hue: Float) -> Image throws: return vv_modulate(ffi, im, brightness, saturation, hue)?
+fn strip(ffi: Ffi, im: Image) -> Image throws: return vv_strip(ffi, im)?
+
+fn width(ffi: Ffi, im: Image) -> Int: return vv_width(ffi, im)
+fn height(ffi: Ffi, im: Image) -> Int: return vv_height(ffi, im)
+fn bands(ffi: Ffi, im: Image) -> Int: return vv_bands(ffi, im)
+fn has_alpha(ffi: Ffi, im: Image) -> Bool: return vv_has_alpha(ffi, im)
+# EXIF orientation, 1 when there is none
+fn orientation(ffi: Ffi, im: Image) -> Int: return vv_orientation(ffi, im)
+# mean of every band of every pixel (computes the image)
+fn average(ffi: Ffi, im: Image) -> Float throws: return vv_avg(ffi, im)?
+fn format(ffi: Ffi, im: Image) -> Str:
+  let names = ["uchar", "char", "ushort", "short", "uint", "int", "float", "complex", "double", "dpcomplex"]
+  let f = vv_format(ffi, im)
+  if f >= 0 and f < names.len: return names[f]
+  return "notset"
+fn interpretation(ffi: Ffi, im: Image) -> Str:
+  match vv_interpretation(ffi, im):
+    0: return "multiband"
+    1: return "b-w"
+    22: return "srgb"
+    26: return "rgb16"
+    27: return "grey16"
+    15: return "cmyk"
+    17: return "lab"
+    _: return "other"
