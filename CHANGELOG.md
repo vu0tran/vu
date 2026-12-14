@@ -19059,3 +19059,48 @@ carving forced on (VU_EXIT_FREES removed), so freed medium buffers are poisoned 
 seen by TSan: same output, no reports. 5601's release build 30 times: the same output each time. The
 targeted tests on strings, lists, spares, slices, maps and JSON (343) and the memory suite pass. Round
 4 found nothing; none of the rounds found a bug.
+## Enums and match: a match on a Str dispatched by length (branch vu-idea-enum)
+
+The brief was to make enums and `match` cheaper. What the code showed first:
+
+- Enums were already laid out the cheap way: an inline `int32_t` tag and a union, a variant boxed
+  only when it holds more than 24 bytes and another is smaller, payload-free variants never boxed,
+  and `drop_E_*` a switch that skips payload-free variants (`default: break`). An optional of a
+  moving enum is already a pointer with NULL for nil. Nothing to gain there without measurements
+  showing otherwise, and none were taken.
+- A match on an enum is an if chain on `sp->tag == k` through one pointer, with no stores between
+  the tests, which clang turns into a switch with one tag load. Not changed.
+- The tools that were named lean on enums little: vjq's values are a struct (`V`), and golint and
+  vlint's trees are Int-indexed lists. `match` on a Str with literal arms appears in none of the
+  programs in the repository outside tests (golint, ts, jq, knip, mcp, std, compiler: zero), so
+  the change below helps user programs, not the shipped tools.
+
+The change: a match on a Str with 4 or more values now switches on the length first and compares
+bytes (`vu_str_eq_lit`, overlapping loads) only for the values of that length, setting an arm
+number; the arms then test that number, which clang turns into a jump. Before, it was one
+length-and-`memcmp` test after another. Every value is still compared before any arm runs, so an
+arm may change the matched variable, and arms keep their own `break`/`continue` (they aren't inside
+the C switch). With fewer than 4 values the old tests stay: through the switch, a 2-value match
+measured 0.9% more instructions.
+
+Instructions retired (`/usr/bin/time -l`, 5 alternated runs each, medians; the machine was loaded,
+so wall time wasn't used). Programs in the branch's scratch, not committed as benchmarks:
+
+| program | before | after | change |
+|---|---|---|---|
+| b1: 10-keyword match ×3M plus an enum stack machine (2M steps) | 559.50 M | 544.79 M | -2.6% |
+| b2: Go-keyword classifier, 37 values in 7 arms, ×200k over 69 words | 655.30 M | 627.27 M | -4.3% |
+| b3: 2-value match (`"yes", "y"`) ×24M, below the threshold | 321.57 M | 321.26 M | -0.1% (noise; same code) |
+
+Outputs identical before and after; b2's and b3's checked against Python.
+
+Attack round 1 (tests 5630, 5631, expected values from Python): the empty value, values of one
+length spread across arms, doubled braces, a tab, UTF-8, two 36-byte values differing in the last
+byte (the memcmp path of `vu_str_eq_lit`), an arm that changes the matched variable, slices as the
+matched value, matches of 3 and 4 values (both sides of the threshold), and `break`/`continue` in
+the arms of a switched match inside a loop. ASan/UBSan clean, C audited with no warnings, and the 41
+targeted tests matching `match`/`str_match` pass. Found nothing.
+
+Not checked: the full gate (not run, by the rules for this run: the machine is shared), the arm64
+and macOS cross builds, and Int/Byte matches (left as if chains, which clang already turns into
+switches; not measured). Nothing was done for enum layout, niche packing or drops, as above.
