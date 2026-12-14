@@ -1,0 +1,19 @@
+// all.proto's All with most fields gone: decoding All's bytes with it must skip the rest.
+syntax = "proto3";
+package vutest;
+
+message Scalars {
+  int64 i64 = 2;
+  string s = 14;
+  bool b = 13;
+}
+
+message Choice {
+  string middle = 5;
+}
+
+message All {
+  Scalars sc = 1;
+  repeated Choice choices = 7;
+  int64 big_field_number = 536870911;
+}

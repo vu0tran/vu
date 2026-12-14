@@ -39130,6 +39130,7 @@ fn main(fs: Fs, os: Os):
   argl.push("-lm")
   if "ssl" in links:
     for f in openssl_flags(fs, os): argl.push(f)
+  for f in homebrew_lib_flags(fs, os, links): argl.push(f)
   for l in links: argl.push("-l" + l)
   # --static: no shared libraries needed where it runs (glibc's name lookup still wants its own at run time)
   if static: argl.push("-static")
@@ -40113,6 +40114,20 @@ fn openssl_flags(fs: Fs, os: Os) -> [Str]:
   for p in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"]:
     if fs.exists(p + "/include/openssl/ssl.h"): return ["-I" + p + "/include", "-L" + p + "/lib"]
   return []
+
+# Where Homebrew's libraries are on macOS, for extern blocks' `link` lines: Apple's clang doesn't look
+# in /opt/homebrew/lib (Apple silicon) or /usr/local/lib (Intel), so `link "vips"` couldn't find
+# libvips.dylib there. Each folder is added once, only when it has one of the libraries named, and only
+# for the Mac's own C compiler (another may build for another system).
+fn homebrew_lib_flags(fs: Fs, os: Os, links: [Str]) -> [Str]:
+  var out: [Str] = []
+  if not fs.exists("/System/Library/CoreServices/SystemVersion.plist") or not host_cc(os.env("CC")): return out
+  for p in ["/opt/homebrew/lib", "/usr/local/lib"]:
+    var found = false
+    for l in links:
+      if fs.exists(p + "/lib" + l + ".dylib"): found = true
+    if found: out.push("-L" + p)
+  return out
 
 # Whether this machine is x86-64 (the C compiler builds for it unless CC names a cross compiler)
 fn x86_host(os: Os) -> Bool:

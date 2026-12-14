@@ -1,0 +1,25 @@
+syntax = "proto3";
+package bench;
+
+message Author {
+  string name = 1;
+  string email = 2;
+  int32 id = 3;
+}
+
+message Item {
+  int64 id = 1;
+  string name = 2;
+  repeated string tags = 3;
+  double price = 4;
+  bool active = 5;
+  int32 qty = 6;
+}
+
+message Order {
+  string title = 1;
+  int64 created = 2;
+  Author author = 3;
+  repeated Item items = 4;
+  repeated int32 counts = 5;
+}

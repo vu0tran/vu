@@ -9997,6 +9997,7 @@ fn main(fs: Fs, os: Os):
   argl.push("-lm")
   if "ssl" in links:
     for f in openssl_flags(fs, os): argl.push(f)
+  for f in homebrew_lib_flags(fs, os, links): argl.push(f)
   for l in links: argl.push("-l" + l)
   # --static: no shared libraries needed where it runs (glibc's name lookup still wants its own at run time)
   if static: argl.push("-static")
