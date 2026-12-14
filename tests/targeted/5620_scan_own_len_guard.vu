@@ -1,0 +1,15 @@
+# attack: a scanning loop bounded by its own string's length (while i < s.len: s[i]) with a negative start must still panic, and normal starts still give the right values; the loop's guard no longer compares s.len with itself
+# expect: panic index -1 out of bounds for a string of length 2
+fn digits(s: Str, start: Int) -> Int:
+  var i = start
+  var v = 0
+  while i < s.len:
+    let c = s[i]
+    if c < '0' or c > '9': return -1
+    v = v * 10 + int(c) - 48
+    i += 1
+  return v
+
+fn main():
+  print("{digits("12345", 0)} {digits("12345", 2)} {digits("", 0)} {digits("9x", 0)} {digits("7", 1)}")
+  print("{digits("12", -1)}")

@@ -1,0 +1,9 @@
+# attack: the smaller side stepped down under y < m (y - 1 at the smallest Int): still checked
+# expect: panic 5646_step_wrong_way2.vu:8
+fn main():
+  let big = 9223372036854775807
+  var y = arg(1, -big - 1)
+  let m = 0
+  while y < m:
+    y -= 1
+  print("{y}")

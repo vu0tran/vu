@@ -1,0 +1,183 @@
+# Pub/sub, kept by the owner task: which connection listens to which channels and patterns, and
+# each subscriber's outbox. A subscriber whose outbox is full (it stopped reading) is dropped, as
+# Redis drops a client over its output buffer limit.
+import resp
+from db import matches, wrong_args
+
+type Hub:
+  chans: {Str: Set[Int]} = {}          # channel -> connection ids
+  pats: {Str: Set[Int]} = {}           # pattern -> connection ids
+  subs: {Int: Set[Str]} = {}           # connection -> its channels
+  psubs: {Int: Set[Str]} = {}          # connection -> its patterns
+  boxes: {Int: Chan[(Bool, Str)]} = {}
+
+fn new_hub() -> Hub:
+  return Hub()
+
+fn is_pubsub(name: Str) -> Bool:
+  return name in ["subscribe", "unsubscribe", "psubscribe", "punsubscribe", "publish", "pubsub"]
+
+fn count(h: Hub, id: Int) -> Int:
+  var n = 0
+  if id in h.subs: n += h.subs[id].len
+  if id in h.psubs: n += h.psubs[id].len
+  return n
+
+fn subscribed(h: Hub, id: Int) -> Bool:
+  return id in h.boxes
+
+fn drop(var h: Hub, id: Int):
+  if id in h.subs:
+    var cs: [Str] = []
+    for c in h.subs[id]: cs.push(c)
+    for c in cs:
+      h.chans[c].remove(id)
+      if h.chans[c].len == 0: h.chans.remove(c)
+    h.subs.remove(id)
+  if id in h.psubs:
+    var ps: [Str] = []
+    for p in h.psubs[id]: ps.push(p)
+    for p in ps:
+      h.pats[p].remove(id)
+      if h.pats[p].len == 0: h.pats.remove(p)
+    h.psubs.remove(id)
+  if id in h.boxes:
+    h.boxes[id].close()
+    h.boxes.remove(id)
+
+fn close_out(var h: Hub, id: Int, box: Chan[(Bool, Str)]):
+  drop(&h, id)
+  box.close()
+
+fn reply3(var out: Str, kind: Str, name: Str, n: Int):
+  resp.array(&out, 3)
+  resp.bulk(&out, kind)
+  resp.bulk(&out, name)
+  resp.integer(&out, n)
+
+fn exec(var h: Hub, var out: Str, name: Str, a: [Str], id: Int, box: Chan[(Bool, Str)]):
+  let sub = subscribed(h, id)
+  match name:
+    "subscribe", "psubscribe":
+      if a.len < 2:
+        wrong_args(&out, name)
+        return
+      if not sub: h.boxes[id] = box.share()
+      for i in 1..a.len:
+        let c = a[i]
+        if name == "subscribe":
+          if not (id in h.subs): h.subs[id] = {}
+          if h.subs[id].add(c):
+            if not (c in h.chans): h.chans[c] = {}
+            h.chans[c].add(id)
+        else:
+          if not (id in h.psubs): h.psubs[id] = {}
+          if h.psubs[id].add(c):
+            if not (c in h.pats): h.pats[c] = {}
+            h.pats[c].add(id)
+        reply3(&out, name, c, count(h, id))
+    "unsubscribe", "punsubscribe":
+      var names: [Str] = []
+      let pat = name == "punsubscribe"
+      if a.len == 1:
+        if pat and id in h.psubs:
+          for c in h.psubs[id]: names.push(c)
+        if not pat and id in h.subs:
+          for c in h.subs[id]: names.push(c)
+      else:
+        for i in 1..a.len: names.push(a[i])
+      if names.len == 0:
+        resp.array(&out, 3)
+        resp.bulk(&out, name)
+        resp.nil_bulk(&out)
+        resp.integer(&out, count(h, id))
+      for c in names:
+        if pat:
+          if id in h.psubs and h.psubs[id].remove(c):
+            h.pats[c].remove(id)
+            if h.pats[c].len == 0: h.pats.remove(c)
+        elif id in h.subs and h.subs[id].remove(c):
+          h.chans[c].remove(id)
+          if h.chans[c].len == 0: h.chans.remove(c)
+        reply3(&out, name, c, count(h, id))
+      if count(h, id) == 0 and id in h.boxes:
+        h.boxes.remove(id)
+        h.subs.remove(id)
+        h.psubs.remove(id)
+    "ping":
+      if a.len > 2:
+        wrong_args(&out, name)
+        return
+      resp.array(&out, 2)
+      resp.bulk(&out, "pong")
+      resp.bulk(&out, a[1] if a.len == 2 else "")
+    "quit", "reset":
+      resp.ok(&out)
+    "publish":
+      if sub:
+        not_allowed(&out, a[0])
+        return
+      if a.len != 3:
+        wrong_args(&out, name)
+        return
+      integer_publish(&h, &out, a[1], a[2])
+    "pubsub":
+      if sub:
+        not_allowed(&out, a[0])
+        return
+      pubsub_cmd(h, &out, a)
+    _:
+      not_allowed(&out, a[0])
+
+fn not_allowed(var out: Str, cmd: Str):
+  resp.error(&out, "ERR Can't execute '{cmd.lower()}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+
+fn integer_publish(var h: Hub, var out: Str, ch: Str, msg: Str):
+  var n = 0
+  var dead: [Int] = []
+  if ch in h.chans:
+    var m = ""
+    resp.array(&m, 3)
+    resp.bulk(&m, "message")
+    resp.bulk(&m, ch)
+    resp.bulk(&m, msg)
+    for id in h.chans[ch]:
+      n += 1
+      h.boxes[id].send((false, m), timeout: 0.0) else dead.push(id)
+  for p, ids in h.pats:
+    if matches(p, ch):
+      var m = ""
+      resp.array(&m, 4)
+      resp.bulk(&m, "pmessage")
+      resp.bulk(&m, p)
+      resp.bulk(&m, ch)
+      resp.bulk(&m, msg)
+      for id in ids:
+        n += 1
+        h.boxes[id].send((false, m), timeout: 0.0) else dead.push(id)
+  for id in dead: drop(&h, id)
+  resp.integer(&out, n)
+
+fn pubsub_cmd(h: Hub, var out: Str, a: [Str]):
+  if a.len < 2:
+    wrong_args(&out, "pubsub")
+    return
+  let sub = a[1].lower()
+  match sub:
+    "channels":
+      let pat = a[2] if a.len > 2 else "*"
+      var hits: [Str] = []
+      for c in h.chans:
+        if matches(pat, c): hits.push(c)
+      resp.array(&out, hits.len)
+      for c in hits: resp.bulk(&out, c)
+    "numsub":
+      resp.array(&out, (a.len - 2) * 2)
+      for i in 2..a.len:
+        resp.bulk(&out, a[i])
+        let c = a[i]
+        resp.integer(&out, h.chans[c].len if c in h.chans else 0)
+    "numpat":
+      resp.integer(&out, h.pats.len)
+    _:
+      resp.error(&out, "ERR unknown subcommand '{a[1]}'. Try PUBSUB HELP.")

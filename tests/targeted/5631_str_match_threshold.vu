@@ -1,0 +1,32 @@
+# attack: Str matches on both sides of the 4-value switch threshold, and break/continue inside arms of a switched match in a loop
+# expect: output 11200 11200 22200 02200 00200 00200 0012 000 00200 000
+fn three(s: Str) -> Int:
+  match s:
+    "ab", "cd": return 1
+    "e": return 2
+    _: return 0
+
+fn four(s: Str) -> Int:
+  match s:
+    "ab", "cd": return 1
+    "e", "": return 2
+    _: return 0
+
+fn many(s: Str) -> Int:
+  var r = 0
+  for i in 0..2:
+    match s:
+      "k1", "k2", "k3", "k4", "k5":
+        r += 1
+        if i == 0: continue
+        r += 10
+      "stop", "halt":
+        break
+      _: r += 100
+  return r
+
+fn main():
+  var out: [Str] = []
+  for s in ["ab", "cd", "e", "", "a", "abc", "k3", "halt", "k6", "stop"]:
+    out.push("{three(s)}{four(s)}{many(s)}")
+  print(" ".join(out))

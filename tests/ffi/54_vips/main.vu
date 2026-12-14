@@ -1,0 +1,26 @@
+# attack: vuvips: thumbnail, invert, crop, rotate, encode; averages match the vips CLI; every image freed once
+# expect: output 100x75 3 uchar srgb avg 119.33 inv 135.67 crop 50x40 rot 300x400 jpeg ok live 0
+import vips
+
+fn run(ffi: Ffi) -> Str throws:
+  let t = vips.thumbnail(ffi, "in.jpg", 100, 100)?
+  let img = vips.load(ffi, "in.jpg")?
+  let inv = vips.invert(ffi, img)?
+  let c = vips.crop(ffi, img, 10, 10, 50, 40)?
+  let r = vips.rotate(ffi, img, 90)?
+  let j = vips.jpeg(ffi, t, 80, true)?
+  let bs = bytes(j)
+  let ok = "ok" if (j.len > 100 and bs[0] == 255) else "bad"
+  let a = vips.average(ffi, img)?
+  let ia = vips.average(ffi, inv)?
+  return "{vips.width(ffi, t)}x{vips.height(ffi, t)} {vips.bands(ffi, t)} {vips.format(ffi, t)} {vips.interpretation(ffi, t)} avg {float_str(a)} inv {float_str(ia)} crop {vips.width(ffi, c)}x{vips.height(ffi, c)} rot {vips.width(ffi, r)}x{vips.height(ffi, r)} jpeg {ok}"
+
+fn float_str(x: Float) -> Str:
+  let k = int(x * 100.0 + 0.5)
+  let f = k % 100
+  return "{k / 100}." + ("0" if f < 10 else "") + "{f}"
+
+fn main(ffi: Ffi) throws:
+  vips.init(ffi)?
+  let s = run(ffi)?
+  print("{s} live {vips.live_images(ffi)}")

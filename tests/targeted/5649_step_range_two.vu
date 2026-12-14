@@ -1,0 +1,8 @@
+# attack: i + 2 in a range loop ending at the largest Int (only + 1 is proven): still checked
+# expect: panic 5649_step_range_two.vu:7
+fn main():
+  let big = 9223372036854775807
+  var t = 0
+  for i in big - 2..big:
+    t = i + 2
+  print("{t}")

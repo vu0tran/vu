@@ -129,7 +129,11 @@ stops the program).
 Bytes in bulk, each checked once: `s.read_le(at, n)` and `s.read_be(at, n)` read n bytes (1 to 8) of a
 `Str` or `[Byte]` as an Int, least or most significant first (8 bytes give all 64 bits, so the Int
 may be negative), and `bs.take_str()` turns a `[Byte]` list into a `Str` without copying it,
-leaving the list empty.
+leaving the list empty. Writing is the other way round, onto the end of a `[Byte]` list:
+`bs.write_le(v, n)` and `bs.write_be(v, n)` append the low n bytes (1 to 8) of the Int v, and
+`bs.write(x)` appends the bytes of a `Str` or `[Byte]` as one copy. A Float's bits: `x.bits()` gives
+the 64 bits of the double as an Int and `float_from_bits(i)` turns them back; `x.bits32()` and
+`float_from_bits32(i)` do the same through a 32-bit float (x rounded to the nearest one).
 Integer literals become a Float or Byte where one is expected. Other conversions are explicit:
 `float(i)`, `int(f)`, `int(b)`, `byte(i)` (stops the program if i isn't 0..255).
 
@@ -1025,7 +1029,8 @@ let l = net.tls_listen(8443, cert: cert_pem, key: key_pem)?
 `spawn f(args)` runs `f` as a new task: a lightweight thread. Tasks run on every core: there is
 one task thread per core the program may use (`VU_THREADS=n` sets the number), new tasks go to
 the threads in turn, and each task stays on its thread. A task runs until it waits for the network,
-a channel or a timer; then another task that's ready on that thread runs. Tasks share nothing but
+a channel, a timer or a call that can block (below); then another task that's ready on that thread
+runs. Tasks share nothing but
 channels: the arguments move into the new task, so every
 parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file for `fs.read`
 at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
@@ -1092,6 +1097,12 @@ fn main() throws:
   haven't started) from a busy thread's queue, so a task that never waits doesn't hold up the new
   tasks queued behind it. A task that has started stays on its thread, and main always stays on
   the first thread.
+- A call that can wait on the system (`fs.read`, `fs.write`, `fs.list`, `fs.mkdir`, `fs.remove`,
+  `fs.rename`, `fs.exists`, `os.run`, `os.output`, `os.read_stdin`, `os.stdin_ready`) doesn't hold up
+  the other tasks of its thread: made by a task that shares its thread, it runs on a thread kept for
+  such calls while the task waits, as for the network (so `fs.read` of a FIFO no one has opened yet
+  waits for a writer without stopping `main`). A task alone on its thread makes the call itself.
+  Up to 512 such calls are in progress at once; more wait their turn.
 - Lines printed by tasks on different threads never mix: each `print` and `eprint` writes its line
   in one piece. The order of lines from different tasks is whatever order they ran in.
 - A connection or listener can move to a task on another thread (through a channel or `spawn`);
@@ -2698,6 +2709,23 @@ let part = zlib.feed(&z, piece)?       # the output so far (fails on bad data)
 let rest = zlib.finish(&z)?            # after the last piece (fails if the stream stopped short)
 zlib.unused(z)                         # input after the end of the stream
 ```
+
+**`zstd`**: Zstandard (RFC 8878), written in Vu: decompression of every frame the reference `zstd`
+makes (any level, `--long` windows, with or without the checksum or content size, several frames
+and skippable frames one after another), the XXH64 checksum, and compression that `zstd -d` reads
+back (greedy matching over a 2 MB window, Huffman-coded literals, FSE-coded sequences with each
+block's own tables; about zstd -1's size). `tests/run_zstd.py` checks it against the `zstd` command,
+damaged frames included. Like `zlib` it takes no capability, and `decompress_max` fails once the
+result would pass a size. Dictionaries aren't supported (a frame that names one fails).
+
+```
+import zstd
+let text = zstd.decompress(data)?             # every frame; decompress_max(data, 50 << 20) for a limit
+let z = zstd.compress(text)                   # level 1; compress_level(text, 0) for raw blocks only
+print("{zstd.xxh64(text, 0)}")
+```
+
+`zstd/vuzstd.vu` is a command-line tool around it (`vuzstd -d IN OUT`, `vuzstd -z IN OUT`).
 
 **`path`**: file paths as text, as Python's `os.path` gives them on Linux and macOS (`tests/run_path.py`
 compares them): `path.join(a, b)`, `join_all(parts)`, `dir`, `base`, `ext` (".gz" of "a.tar.gz"),

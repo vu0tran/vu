@@ -1,0 +1,50 @@
+# Decodes mutated messages (bytes flipped, cut short, inserted): every one must either decode or fail
+# with an error, never stop the program. Run in roundtrip.py's work folder (it imports all_pb):
+#   tests/try.sh fuzz.vu ROUNDS ref_0.bin ref_1.bin ...
+import all_pb
+
+fn next(var s: Int) -> Int:
+  s = s ^ (s << 13)
+  s = s ^ (s >>> 7)
+  s = s ^ (s << 17)
+  return s >>> 1
+
+fn main(fs: Fs) throws:
+  let a = args()
+  let rounds = int(a[1])?
+  var seed = 88172645463325252
+  var ok = 0
+  var bad = 0
+  var first = ""
+  for i in 2..a.len:
+    let orig = bytes(fs.read(a[i])?)
+    if orig.len == 0: continue
+    for r in 0..rounds:
+      var bs = orig[0..orig.len]
+      let kind = next(&seed) % 4
+      let n = 1 + next(&seed) % 4
+      for k in 0..n:
+        let at = next(&seed) % bs.len
+        if kind == 0:
+          bs[at] = byte(next(&seed) % 256)
+        elif kind == 1:
+          bs.truncate(at)
+          if bs.len == 0: bs.push(byte(next(&seed) % 256))
+        elif kind == 2:
+          bs[at] = bs[at] ^ byte(1 << (next(&seed) % 8))
+        else:
+          bs.push(byte(next(&seed) % 256))
+          bs.copy_within(at + 1, at, bs.len - at - 1)
+          bs[at] = byte(next(&seed) % 256)
+      match all_pb.All_decode(bs):
+        ok(m):
+          # What decoded must encode, decode and encode again to the same bytes (bytes, not ==,
+          # since a flipped bit can make a float NaN).
+          let e1 = all_pb.All_encode(m)
+          let again = all_pb.All_decode(e1) else all_pb.All()
+          if all_pb.All_encode(again) != e1 and first == "": first = "{a[i]} round {r}: re-encoding changed the message"
+          ok += 1
+        err(e):
+          bad += 1
+  print("{ok} decoded, {bad} rejected")
+  if first != "": print(first)
