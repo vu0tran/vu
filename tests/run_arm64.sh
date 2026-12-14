@@ -15,6 +15,9 @@ for f in targeted/*.vu; do
   # qemu-user runs posix_spawn's child as a plain fork, so a program that can't be started shows up
   # as exit status 127 instead of an error (a qemu limitation, not ARM64's)
   [ "$f" = targeted/180_os_run_bad_args.vu ] && continue
+  # (a program that starts itself, by args()[0]: the child is an ARM64 binary, which this machine runs
+  # only through qemu-aarch64, not when it's started directly; it printed nothing)
+  [ "$f" = targeted/4002_eprint_one_write.vu ] && continue
   want=$(sed -n '2s/^# expect: output //p' "$f")
   args=$(sed -n '3s/^# args: //p' "$f")
   for mode in --debug ""; do

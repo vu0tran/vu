@@ -76,7 +76,13 @@ def tls_conn(port, host='localhost'):
 def recv_n(s, n):
     buf = b''
     while len(buf) < n:
-        d = s.recv(1 << 20)
+        # (the 3 MB check sends on another thread at the same time; Python's SSL socket then sometimes
+        # reports a read that would block (SSL_ERROR_WANT_READ) instead of waiting: read again)
+        try:
+            d = s.recv(1 << 20)
+        except (BlockingIOError, ssl.SSLWantReadError):
+            time.sleep(0.001)
+            continue
         if not d:
             break
         buf += d

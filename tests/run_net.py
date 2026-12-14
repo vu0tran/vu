@@ -24,12 +24,18 @@ check('echo: 3000 connections each get their own bytes', all(g == f'hello {i}'.e
       got[:3])
 for s in socks:
     s.close()
-time.sleep(0.3)
+# (until the server has closed its side of every one: a socket the client closed and the server hasn't
+# yet is in CLOSE_WAIT. A fixed 0.3 s was too short on a loaded runner: STOP came before every close was
+# seen, and fewer than 3000 "closed" were printed.)
+for _ in range(400):
+    if srv.sockets('08') == 0:
+        break
+    time.sleep(0.05)
 s = srv.conn()
 s.sendall(b'STOP')
 rc, out, err = srv.finish()
 check('echo: closes are seen (recv returns ""), then the server stops', rc == 0 and out.count('closed') == 3000 and 'stopping' in out,
-      (rc, out[-200:], err))
+      (rc, out.count('closed'), out[:80], out[-80:], err[-300:]))
 
 # ---- large transfers: recv/send in pieces
 srv = Server(echo)
@@ -80,10 +86,16 @@ spin = stat() - t0
 for s in socks[:20]:
     s.close()
 time.sleep(0.3)
-late = served(socks[40:], b'y')
+# (all 40 others, not the last 20: the server accepted 40 - B before the closes, B being the descriptors
+# its runtime holds, more on a machine with more cores (its event loops), so which of them it reaches
+# afterwards depended on B; it failed with 8 of the last 20 on a 4-core runner. Served now: the 20 - B
+# already open and the 20 accepted after the closes, so 20 or more only if accepting resumed.)
+for s in socks[20:]:
+    s.settimeout(1)
+late = served(socks[20:], b'y')
 srv.kill()
 check('fd limit: connections are served, no busy loop, accepting resumes after closes',
-      first == 20 and spin < 20 and late >= 10, (first, spin, late))
+      first == 20 and spin < 20 and late >= 20, (first, spin, late))
 for s in socks:
     s.close()
 
