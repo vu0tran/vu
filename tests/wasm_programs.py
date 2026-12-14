@@ -62,7 +62,7 @@ def run(d, args):
 def native(f):
     exe = os.path.join(tmp, os.path.basename(f)[:-3] + '.native')
     subprocess.run(vu + ['build', f, '-o', exe], check=True, capture_output=True)
-    r = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+    r = subprocess.run([exe], capture_output=True, text=True, errors='replace', timeout=120)   # (as the wasm side reads it: a program may print bytes that aren't UTF-8)
     return r.returncode, r.stdout
 
 

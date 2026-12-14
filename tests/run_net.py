@@ -27,11 +27,9 @@ for s in socks:
 # (until the server has closed its side of every one: a socket the client closed and the server hasn't
 # yet is in CLOSE_WAIT. A fixed 0.3 s was too short on a loaded runner: STOP came before every close was
 # seen, and fewer than 3000 "closed" were printed.)
-port_hex = f':{srv.port:04X}'
-for _ in range(200):
-    with open('/proc/net/tcp') as f:
-        if not any(l.split()[1].endswith(port_hex) and l.split()[3] == '08' for l in f.readlines()[1:]):
-            break
+for _ in range(400):
+    if srv.sockets('08') == 0:
+        break
     time.sleep(0.05)
 s = srv.conn()
 s.sendall(b'STOP')

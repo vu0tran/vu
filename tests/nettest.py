@@ -59,9 +59,20 @@ class Server:
                 break
             time.sleep(0.01)
 
+    def sockets(self, state):
+        """The server port's sockets in a TCP state (0A listening, 08 close-wait), IPv4 and IPv6 alike:
+        Vu's listen is a dual-stack IPv6 socket, so its sockets are in /proc/net/tcp6."""
+        n = 0
+        for path in ('/proc/net/tcp', '/proc/net/tcp6'):
+            try:
+                with open(path) as f:
+                    n += sum(1 for l in f.readlines()[1:] if l.split()[1].endswith(f':{self.port:04X}') and l.split()[3] == state)
+            except OSError:
+                pass
+        return n
+
     def listening(self):
-        with open('/proc/net/tcp') as f:
-            return any(l.split()[1].endswith(f':{self.port:04X}') and l.split()[3] == '0A' for l in f.readlines()[1:])
+        return self.sockets('0A') > 0
 
     def conn(self):
         s = socket.create_connection(('127.0.0.1', self.port), timeout=10)
