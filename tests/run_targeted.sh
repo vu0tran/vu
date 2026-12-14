@@ -52,7 +52,10 @@ one() {
       if [ $rc -eq 124 ]; then ok=0; why="HUNG (killed after ${VU_TARGETED_TIMEOUT:-20} s)"
       elif [ "$got" = "$want" ] && [ $rc -eq 0 ] && [ "$reports" -eq 0 ]; then ok=1; why="ran correctly, sanitizers clean"
         # again with Vu's own node allocator (freed nodes poisoned), which --san replaces with malloc
-        if $VU build "$f" --san-pool -o "$work/pprog" >/dev/null 2>&1; then
+        # (VU_TARGETED_POOL=0 skips it: CI does on ARM64 and macOS, where it repeated what Linux x86-64's
+        # run checks, the same allocator's C, for a third of their targeted minutes)
+        if [ "${VU_TARGETED_POOL:-1}" = 0 ]; then :
+        elif $VU build "$f" --san-pool -o "$work/pprog" >/dev/null 2>&1; then
           # freed nodes are poisoned but still link the free list, so LeakSanitizer must follow pointers in them
           # (60 s, or VU_TARGETED_TIMEOUT when that is longer: CI's ARM runners, where AddressSanitizer is
           # slow, set it to 120; 1208 takes 47-55 s there alone in either mode, and more beside other tests)
