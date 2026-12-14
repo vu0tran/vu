@@ -1029,7 +1029,8 @@ let l = net.tls_listen(8443, cert: cert_pem, key: key_pem)?
 `spawn f(args)` runs `f` as a new task: a lightweight thread. Tasks run on every core: there is
 one task thread per core the program may use (`VU_THREADS=n` sets the number), new tasks go to
 the threads in turn, and each task stays on its thread. A task runs until it waits for the network,
-a channel or a timer; then another task that's ready on that thread runs. Tasks share nothing but
+a channel, a timer or a call that can block (below); then another task that's ready on that thread
+runs. Tasks share nothing but
 channels: the arguments move into the new task, so every
 parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file for `fs.read`
 at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
@@ -1096,6 +1097,12 @@ fn main() throws:
   haven't started) from a busy thread's queue, so a task that never waits doesn't hold up the new
   tasks queued behind it. A task that has started stays on its thread, and main always stays on
   the first thread.
+- A call that can wait on the system (`fs.read`, `fs.write`, `fs.list`, `fs.mkdir`, `fs.remove`,
+  `fs.rename`, `fs.exists`, `os.run`, `os.output`, `os.read_stdin`, `os.stdin_ready`) doesn't hold up
+  the other tasks of its thread: made by a task that shares its thread, it runs on a thread kept for
+  such calls while the task waits, as for the network (so `fs.read` of a FIFO no one has opened yet
+  waits for a writer without stopping `main`). A task alone on its thread makes the call itself.
+  Up to 512 such calls are in progress at once; more wait their turn.
 - Lines printed by tasks on different threads never mix: each `print` and `eprint` writes its line
   in one piece. The order of lines from different tasks is whatever order they ran in.
 - A connection or listener can move to a task on another thread (through a channel or `spawn`);
