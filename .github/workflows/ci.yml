@@ -4,7 +4,7 @@
 #   services  PostgreSQL and the backend modules (Linux), std/ai against fake model APIs
 #   mcp       the MCP filesystem, time, SQLite and git servers against their references
 #   fetch     the MCP fetch server against its reference (Linux)
-#   split     split builds against whole ones
+#   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64)
 # Built binaries are kept between runs (VU_CACHE, keyed by everything a binary is made from), so a test
 # whose C didn't change isn't compiled again. The full gate (tests/gate.sh) stays a local run.
 name: ci
@@ -55,8 +55,15 @@ jobs:
               groups = [x for x in groups if x == "core"]
               oses = ["ubuntu-24.04"]
           m = {"os": oses, "group": groups or ["core"]}
+          ex = []
           if "macos-15" in oses and "fetch" in groups:
-              m["exclude"] = [{"os": "macos-15", "group": "fetch"}]
+              ex.append({"os": "macos-15", "group": "fetch"})
+          # (Linux ARM64 runs what can differ by CPU; the split builds and the backend services against
+          # PostgreSQL are the same code paths as on Linux x86-64, and were 36 of its job-minutes a run)
+          if "ubuntu-24.04-arm" in oses:
+              ex += [{"os": "ubuntu-24.04-arm", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
+          if ex:
+              m["exclude"] = ex
           print("m=" + json.dumps(m, separators=(",", ":")))
           print("any=" + ("true" if groups else "false"))
           PY
@@ -133,6 +140,8 @@ jobs:
           # (AddressSanitizer is slow on the ARM runners: two allocation-heavy tests take 40-50 s there
           # with it, 0.08 s without; measured in CI. They get more time there.)
           [ "${{ runner.arch }}" = ARM64 ] && export VU_TARGETED_TIMEOUT=120
+          # (the pool allocator's second sanitizer build only on Linux x86-64: the same C everywhere)
+          [ "${{ matrix.os }}" = ubuntu-24.04 ] || export VU_TARGETED_POOL=0
           tests/run_targeted.sh > targeted.log 2>&1 && ok=1 || ok=0
           tail -3 targeted.log
           tail -4 targeted.log | while IFS= read -r l; do echo "::warning::$l"; done
