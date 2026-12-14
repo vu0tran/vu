@@ -26,7 +26,12 @@ warnings in main that gcc 14 on macOS doesn't report:
   which is right since neither is written through, but gcc's -Wrestrict saw the same expression twice.
   The repeat is now wrapped in a statement expression, which gcc doesn't compare; the code is the same.
 
-Checked: the C of those tests now has the corrected types; run_quick iface/1709/2450/lex/dyn passed (65); run_quick eq/json/sort/optchain/uf_/ftl
+- A function whose every path returns, when a return sits behind a flag (an if-let with a condition,
+  2783): gcc saw the end reachable (-Wreturn-type). The end of a body the checker found always returns
+  is now `__builtin_unreachable();`, in functions and closures.
+
+Checked: the C of those tests now has the corrected types; run_quick if_/match/return/while/closure/
+fail/throw/loop/break/panic passed (321), and the compiler reached its fixed point with the marker; run_quick iface/1709/2450/lex/dyn passed (65); run_quick eq/json/sort/optchain/uf_/ftl
 passed (100). gcc 14 doesn't warn on the old C either, so the warnings' absence is checked only by
 Linux CI.
 

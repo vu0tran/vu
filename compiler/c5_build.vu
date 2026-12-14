@@ -673,6 +673,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
+  elif ret != "~void" or g.fails:
+    # (every path returns, as the checker found; the C compiler may not see it, when a return is behind
+    # a flag (an if-let with a condition: 2783, -Wreturn-type under gcc 13). Also lets it drop the end.)
+    emit(&g, "__builtin_unreachable();")
   g.src_line = 0
   g.known = {}
   g.nn = {}

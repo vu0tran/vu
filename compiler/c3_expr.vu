@@ -3249,6 +3249,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     if ret != "~void": err(g, e.line, what + " must end with a return (it returns " + tn(ret) + ")")
     emit_drops_from(&g, 0)
     if lfails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
+  elif ret != "~void" or lfails: emit(&g, "__builtin_unreachable();")   # (as in gen_fn: every path returned)
   let rett = g.rett + ""
   var lines: [Str] = []
   swap(&lines, &g.lines)
