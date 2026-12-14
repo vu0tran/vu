@@ -1,0 +1,35 @@
+# attack: first_scan at every length 0..140 (the 64-element switch and 32-element blocks) and every match position, Int/Float/Byte
+# expect: output 10152 153178974
+fn fi(xs: [Int], k: Int) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+  return -1
+
+fn ff(xs: [Float], k: Float) -> Int:
+  for v in xs:
+    if v == k: return 1
+  return 0
+
+fn fb(xs: [Byte], k: Byte) -> Int:
+  for i in 0..xs.len:
+    let v = xs[i]
+    if v == k: return i
+  return -1
+
+fn main():
+  var h = 0
+  var cnt = 0
+  for n in 0..141:
+    var xs: [Int] = []
+    var fs: [Float] = []
+    var bs: [Byte] = []
+    for i in 0..n:
+      xs.push(i % 50 + 1)
+      fs.push(float(i % 50) + 0.5)
+      bs.push(byte((i * 3) % 200 + 1))
+    for k in 0..n + 2:
+      h = (h * 31 + fi(xs, k) + 7) % 1000000007
+      h = (h * 31 + ff(fs, float(k) + 0.5) + 3) % 1000000007
+      h = (h * 31 + fb(bs, byte(k % 256)) + 11) % 1000000007
+      cnt += 1
+  print("{cnt} {h}")

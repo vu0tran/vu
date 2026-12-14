@@ -41,6 +41,7 @@ const F_POSITIONAL = 256  # a parameter that's a plain name (or default or rest)
 const F_NSIMPORT = 512    # import * as x
 const F_TYPED = 1024      # a value merged with a type of the same name
 const F_IMPORTEQ = 2048   # import x = require(...) (or = a.b)
+const F_RESTPARAM = 4096  # bound by a rest parameter (...xs, or a pattern after the dots)
 
 # (reference flags R_*, event kinds Q_* and scope kinds S_* are in ast.vu: the parser records them)
 
@@ -340,12 +341,15 @@ fn in_return(var b: B, var par: [Int], n: Int) -> Bool:
             if y > 0: par[y] = x
         else: par[c] = x
   var x = par[n]
+  var from = n
   var steps = 0
   while x > 0 and steps < 10000:
     steps += 1
     # (parents point outward: a child that starts before its parent means a stale field)
     if b.t.nd[x].pos > b.t.nd[n].pos or b.t.nd[x].end < b.t.nd[n].end: return false
     let kd = b.t.nd[x].k
+    # (a comma's left side is dropped: `() => (x++, 1)` doesn't return x++)
+    if kd == ast.N_BINARY and b.t.nd[x].f == T_COMMA and b.t.nd[x].a == from: return false
     if kd == ast.N_RETURN: return true
     if kd == ast.N_ARROW and b.t.nd[b.t.nd[x].d].k != ast.N_BLOCK: return true
     if kd == ast.N_BLOCK:
@@ -353,6 +357,7 @@ fn in_return(var b: B, var par: [Int], n: Int) -> Bool:
       let pk = b.t.nd[p].k
       if not (pk == ast.N_FUNC or pk == ast.N_FUNCEXPR or pk == ast.N_ARROW or pk == ast.N_METHOD or pk == ast.N_GET or pk == ast.N_SET or pk == ast.N_CTOR): return false
     elif kd == ast.N_VAR or kd == ast.N_IF or kd == ast.N_FOR or kd == ast.N_FORIN or kd == ast.N_WHILE or kd == ast.N_DO or kd == ast.N_SWITCH or kd == ast.N_TRY or kd == ast.N_THROW or kd == ast.N_LABEL or kd == ast.N_FUNC or kd == ast.N_CLASS or kd == ast.N_IMPORT or kd == ast.N_EXPORT or kd == ast.N_EXPORTDEFAULT or kd == ast.N_WITH or kd == ast.N_MODULE or kd == ast.N_STATICBLOCK: return false
+    from = x
     x = par[x]
   return false
 
@@ -472,6 +477,7 @@ fn run_decls(var b: B, dts: Bool):
       var body = b.t.nd[fnode].d
       if fk == ast.N_METHOD or fk == ast.N_GET or fk == ast.N_SET or fk == ast.N_CTOR: body = b.t.nd[fnode].c
       var f = F_POSITIONAL
+      if (nd.f & ast.M_REST) != 0: f = f | F_RESTPARAM
       if (nd.f & (ast.M_PUBLIC | ast.M_PRIVATE | ast.M_PROTECTED | ast.M_READONLY | ast.M_OVERRIDE)) != 0: f = f | F_KEEP
       if body <= 0 or (x & (ast.C_AMB | ast.C_GAUG)) != 0 or fk == ast.N_SET or (fk == ast.N_METHOD and (b.t.nd[fnode].f & ast.M_OVERRIDE) != 0 and (nd.f & ast.M_REST) == 0): f = f | F_KEEP
       # (the parameter's names, and what its defaults declared, belong to the function)

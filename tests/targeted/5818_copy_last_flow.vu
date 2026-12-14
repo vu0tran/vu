@@ -1,0 +1,107 @@
+# attack: copy(x) last-use moves across return, params (borrowed/own/var), failing calls, loop conditions, optionals, par for, match subjects
+# expect: output 27,90,15,20,48,-1,9,3,24,4,396,3,1,
+type T:
+  Leaf(v: Int)
+  Node(xs: [T])
+
+interface Sz:
+  fn size(s: Self) -> Int
+
+type W:
+  xs: [Int]
+
+impl Sz for W:
+  fn size(w: W) -> Int:
+    return w.xs.len
+
+fn mk(d: Int, k: Int) -> T:
+  if d == 0: return Leaf(k)
+  var xs: [T] = []
+  for i in 0..3: xs.push(mk(d - 1, k + i))
+  return Node(xs)
+
+fn sum(t: T) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(xs):
+      var s = 0
+      for x in xs: s += sum(x)
+      return s
+
+fn ret_copy(d: Int) -> T:
+  let t = mk(d, 1)
+  return copy(t)
+
+fn from_param(t: T) -> T:
+  return copy(t)
+
+fn from_own(own t: T) -> T:
+  return copy(t)
+
+fn from_var(var t: T) -> Int:
+  let c = copy(t)
+  t = Leaf(1)
+  return sum(c) + sum(t)
+
+fn may_fail(n: Int) -> Int throws:
+  if n > 5: fail "big"
+  return n
+
+fn tryit(n: Int) -> Int throws:
+  let t = mk(2, n)
+  let c = copy(t)
+  let k = may_fail(n)?
+  return sum(c) + k
+
+fn deferred() -> Int:
+  var log: [Int] = []
+  let t = mk(1, 2)
+  var k: [T] = []
+  k.push(copy(t))
+  return sum(k[0]) + log.len
+
+fn main():
+  var out: [Int] = []
+  out.push(sum(ret_copy(2)))
+  let p = mk(2, 3)
+  out.push(sum(from_param(p)) + sum(p))
+  out.push(sum(from_own(mk(1, 4))))
+  var q = mk(1, 5)
+  out.push(from_var(&q) + sum(q))
+  out.push(tryit(3) else -1)
+  out.push(tryit(9) else -1)
+  out.push(deferred())
+  # while condition
+  let wl = [1, 2, 3]
+  var n = 0
+  while copy(wl).len > n: n += 1
+  out.push(n)
+  # optional
+  let o: T? = mk(1, 7)
+  let oc = copy(o)
+  out.push(sum(oc else Leaf(0)))
+  # interface value
+  let iv: Sz = W([1, 2, 3, 4])
+  let ic = iv
+  out.push(size(ic))
+  # par for, a local per iteration
+  var res: [Int] = [0] * 8
+  par for i in 0..8:
+    let t = mk(2, i)
+    let c = copy(t)
+    res[i] = sum(c)
+  var rs = 0
+  for x in res: rs += x
+  out.push(rs)
+  # match on a copy
+  let mt = mk(1, 2)
+  match copy(mt):
+    Leaf(v): out.push(v)
+    Node(xs): out.push(xs.len)
+  # in an if condition
+  let ct = mk(1, 1)
+  if sum(copy(ct)) > 3: out.push(1)
+  else: out.push(0)
+  var line = ""
+  for x in out: line += "{x},"
+  print(line)

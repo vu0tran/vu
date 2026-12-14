@@ -4,7 +4,8 @@
 #   services  PostgreSQL and the backend modules (Linux), std/ai against fake model APIs
 #   mcp       the MCP filesystem, time, SQLite and git servers against their references
 #   fetch     the MCP fetch server against its reference (Linux)
-#   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64)
+#   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64;
+#             on macOS, only on pushes to main)
 # Built binaries are kept between runs (VU_CACHE, keyed by everything a binary is made from), so a test
 # whose C didn't change isn't compiled again. The full gate (tests/gate.sh) stays a local run.
 name: ci
@@ -62,6 +63,12 @@ jobs:
           # PostgreSQL are the same code paths as on Linux x86-64, and were 36 of its job-minutes a run)
           if "ubuntu-24.04-arm" in oses:
               ex += [{"os": "ubuntu-24.04-arm", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
+          # (macOS on a pull request: the same four groups are left to the push to main. GitHub runs 5 macOS
+          # jobs at once on this plan, and a pull request asked for 10: with two in flight their macOS jobs
+          # queued for half an hour, and GitHub dropped some it couldn't place ("not acquired by Runner").
+          # A push to main still runs all of them on macOS.)
+          if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
+              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
           if ex:
               m["exclude"] = ex
           print("m=" + json.dumps(m, separators=(",", ":")))
