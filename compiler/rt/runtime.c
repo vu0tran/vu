@@ -4376,8 +4376,58 @@ static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, in
         a = b;
     }
 }
+/* Stable counting sort for large, low-cardinality string columns. One byte
+   per row instead of two arrays of vu_kix. Borrow keys, never retain them
+   across a move. A failed probe budget or a 65th key abandons the encoding
+   before the input has been touched. */
+static int64_t *vu_dict_order(const vu_str *keys, int64_t n, bool rev) {
+    uint8_t slots[128] = {0}, order[64];
+    const vu_str *dict[64];
+    int64_t count[64] = {0}, next[64];
+    uint8_t *ids = (uint8_t *)vu_malloc((size_t)n);
+    unsigned used = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const vu_str *s = keys + i;
+        uint64_t h = (uint64_t)s->len;
+        if (s->len) h = h*31 + s->data[0]*17u + s->data[s->len/2]*7u + s->data[s->len-1];
+        unsigned j = (unsigned)h & 127u;
+        for (unsigned probes = 0; slots[j] && !vu_str_eq(s, dict[slots[j]-1]); probes++) {
+            if (probes == 3) { free(ids); return NULL; }
+            j = (j+1) & 127u;
+        }
+        if (!slots[j]) {
+            if (used == 64) { free(ids); return NULL; }
+            dict[used] = s;
+            slots[j] = (uint8_t)(used+1);
+            used++;
+        }
+        ids[i] = (uint8_t)(slots[j]-1);
+        count[ids[i]]++;
+    }
+    for (unsigned i = 0; i < used; i++) {
+        unsigned j = i;
+        while (j && (vu_str_cmp(dict[i], dict[order[j-1]]) < 0) != rev) {
+            order[j] = order[j-1];
+            j--;
+        }
+        order[j] = (uint8_t)i;
+    }
+    int64_t offset = 0;
+    for (unsigned i = 0; i < used; i++) {
+        next[order[i]] = offset;
+        offset += count[order[i]];
+    }
+    int64_t *ix = (int64_t *)vu_malloc((size_t)n * sizeof(*ix));
+    for (int64_t i = 0; i < n; i++) ix[next[ids[i]]++] = i;
+    free(ids);
+    return ix;
+}
 /* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). */
 static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
+    if (n >= 4096) {
+        int64_t *ix = vu_dict_order(keys, n, rev);
+        if (ix) return ix;
+    }
     vu_kix *p = (vu_kix *)vu_malloc((size_t)n * 2 * sizeof(vu_kix));
     for (int64_t i = 0; i < n; i++) p[i].i = i;
     vu_order_str(keys, p, p + n, n, 0, 0);
