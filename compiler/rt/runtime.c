@@ -3001,6 +3001,28 @@ VU_G VU_TL int vu_draining;
    it needn't check at run time that the lists don't overlap, or give up (bench/design/soa2's six lists:
    3.56 -> 2.31 G instructions). clang ignores restrict on a local and has no nested functions: there
    the names are macros for the lists' data, and its C is as before. VU_RPF=0 turns it off. */
+/* A function with a loop over a list by index, built for a CPU without AVX2 (as packaging/tools/build.sh
+   builds for x86-64-v2), is built in three versions, for that CPU, x86-64-v3 (AVX2) and x86-64-v4
+   (AVX-512), and glibc's ifunc picks one at startup (__builtin_cpu_supports). Only with glibc on
+   x86-64 Linux, and in a program built as one C file (clang refuses target_clones on a hidden
+   function, as a split build's are); VU_NO_CLONES turns it off. (CHANGELOG "Versions for newer CPUs") */
+#if !defined(VU_NO_CLONES) && !defined(VU_PART) && !defined(VU_PART0) && defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) && \
+    !defined(__AVX2__) && !defined(__SANITIZE_ADDRESS__) && \
+    ((defined(__clang__) && __clang_major__ >= 14) || (!defined(__clang__) && __GNUC__ >= 12))
+#if defined(VU_CLONE_V3)
+#define VU_CLONE __attribute__((target_clones("default", "arch=x86-64-v3")))
+#else
+#define VU_CLONE __attribute__((target_clones("default", "arch=x86-64-v3", "arch=x86-64-v4")))
+#endif
+#if defined(__clang__)
+#define VU_CLONE_NI VU_CLONE
+#else
+#define VU_CLONE_NI VU_CLONE __attribute__((noinline))
+#endif
+#else
+#define VU_CLONE
+#define VU_CLONE_NI __attribute__((noinline))
+#endif
 #if !defined(VU_RPF)
 #if defined(__GNUC__) && !defined(__clang__)
 #define VU_RPF 1

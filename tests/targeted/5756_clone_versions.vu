@@ -1,0 +1,38 @@
+# attack: functions built in versions for newer CPUs (VU_CLONE): unchecked float and int loops in a plain function, one called through a par loop, one recursive, a noinline par body; the same results whichever version runs
+# expect: output 13458.688 -40 8042832.000
+fn axpy(var ys: [Float], xs: [Float], a: Float):
+  for i in 0..ys.len:
+    ys[i] += a * xs[i]
+
+fn dot(xs: [Float], ys: [Float]) -> Float:
+  var s = 0.0
+  for i in 0..xs.len:
+    s += xs[i] * ys[i]
+  return s
+
+fn isum(xs: [Int], depth: Int) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i] * (depth + 1)
+  if depth == 0: return s
+  return s + isum(xs, depth - 1)
+
+fn main():
+  let n = arg(1, 1000)
+  var xs: [Float] = []
+  var ys: [Float] = []
+  var ks: [Int] = []
+  for i in 0..n:
+    xs.push(float(i % 17) * 0.5)
+    ys.push(float(i % 5))
+    ks.push(i % 9 - 4)
+  axpy(&ys, xs, 0.25)
+  var rows: [Float] = [0.0] * 64
+  par for r in 0..64:
+    var t = 0.0
+    for i in 0..xs.len:
+      t += xs[i] * float(r)
+    rows[r] = t
+  var rs = 0.0
+  for v in rows: rs += v
+  print("{dot(xs, ys):.3} {isum(ks, 3)} {rs:.3}")

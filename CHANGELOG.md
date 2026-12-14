@@ -19474,3 +19474,46 @@ tests was read: the checks are there; that of the output tests: the steps are pl
 
 Not checked: the full gate (not run, by the rules of this round: about 20 sessions share the
 machine), the other suites, Linux and gcc, and bench/ programs other than those above.
+
+
+## Versions for newer CPUs: a baseline x86 build picks AVX2 or AVX-512 loops at startup (branch vu-vec-mv)
+
+`vu build` compiles for the machine it runs on (`-march=native`), but a binary made for others (`VU_MARCH`,
+and packaging/tools/build.sh, which builds for x86-64-v2) gets only SSE4.2. On a Xeon 6975P with gcc 13,
+n-body built for x86-64-v2 took 2.94 s against 1.01 s native, and spectral-norm 0.495 s against 0.219 s.
+
+Now a function with a loop copy that reads list elements unchecked (`(*(&(X).data[i]))`, the loops the C
+compiler vectorizes) is declared `VU_CLONE`: when the C is built for an x86-64 CPU without AVX2, on Linux
+with glibc, in one C file, it is `target_clones("default", "arch=x86-64-v3", "arch=x86-64-v4")`. The
+compiler builds three versions, and glibc's ifunc picks one when the program starts. A native build has
+`__AVX2__`, so nothing changes there, nor on macOS or ARM. A par loop's body is `noinline`, and clang refuses
+target_clones beside noinline, so that case is `VU_CLONE_NI`: gcc gets both attributes, clang the versions
+alone (it never inlines a multiversioned function). `VU_NO_CLONES` turns it off.
+
+bench-cflags (Xeon 6975P, built with `-march=x86-64-v2`, without and with the versions; median of 7,
+outputs identical):
+
+| program | gcc 13 | clang 18 |
+|---|---|---|
+| n-body 20M | 2.937 s -> 0.890 s | 2.986 s -> 0.769 s |
+| spectral-norm 4000 | 0.495 s -> 0.251 s | 0.395 s -> 0.235 s |
+| intent/topk 10M | 0.106 s -> 0.102 s | 0.108 s -> 0.101 s |
+| soa2 1M | 0.332 s -> 0.336 s | 0.331 s -> 0.320 s |
+| mandelbrot, nsieve, fannkuch, binary-trees, msort | within 1% | within 1% |
+
+The v4 (AVX-512) version matters: with default and v3 alone, spectral-norm took 0.481 s (gcc). For the
+shipped tools there is little to win: vlint built for x86-64-v2 against native on an EPYC 9V45 was 1-4%
+slower (vjq's runs too short to tell).
+
+**Tried and rejected.** Versions of every function with a loop and an index into a list
+(`.data[`): mandelbrot's par body got versions too (its only list access is a checked one), and with clang it
+was 12% slower (0.261 -> 0.293 s); now only loop copies count. Two whole copies of the program, one per CPU,
+with `main` picking one: the runtime's constructors (pools, thread-local slots, signal handlers) would run
+twice, each copy setting up state the other then overwrites.
+
+**Attack rounds.** 1: clang rejected `target_clones` on a hidden function (a split build's `VU_FN`), so the
+versions are made only in one-file builds. 2: clang rejected it beside `noinline` (binary-trees' par body),
+hence `VU_CLONE_NI`. 3: mandelbrot's slowdown, above. Every program's output was the same in all three builds,
+in each bench-cflags run. Test 5756 (unchecked Float and Int loops, recursion, a par body): the same output as
+Python's, sanitizers clean. It runs natively in the suites, so the versions themselves are checked only by
+bench-cflags on Linux.
