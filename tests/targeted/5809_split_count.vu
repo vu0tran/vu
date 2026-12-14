@@ -1,0 +1,14 @@
+# attack: count split fields without a list, with empty fields, whitespace runs and overlapping separators
+# expect: output ok
+fn test(s: Str, sep: Str) -> Bool:
+  let words = s.split()
+  let fields = s.split(sep)
+  return s.split().len == words.len and s.split(sep).len == fields.len and s.split(sep + "").len == fields.len
+
+fn main():
+  for s in ["", " a\t\n b  ", ",,,", "aaaaa", "🌱🌱a🌱", " \r\t "]:
+    for sep in [",", "aa", "🌱", " "]:
+      if not test(s, sep):
+        print("bad")
+        return
+  print("ok")

@@ -2441,6 +2441,9 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 # Python's string methods: s.split(), s.split(sep), sep.join(items), s.strip(), s.strip(chars),
 # lstrip, rstrip, s.startswith(p), s.endswith(p).
 fn str_method(var g: G, e: Node) -> CT:
+  return str_method_impl(&g, e, false)
+
+fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
   let name = e.kids[0].name
   if is_text_method(name): return text_method(&g, e)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
@@ -2476,6 +2479,7 @@ fn str_method(var g: G, e: Node) -> CT:
     return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
   if na == 0:
     if name == "split":
+      if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
       return bw_end(&g, recv, b, sc.code, sc.ty)
     # (a temporary is stripped in its own buffer)
@@ -2493,7 +2497,9 @@ fn str_method(var g: G, e: Node) -> CT:
     inner = bw_end(&g, an, ab, "vu_join(&(" + rc + "), (" + ac + ").data, (" + ac + ").len)", "Str")
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
-    if name == "split":
+    if count_only:
+      inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
+    elif name == "split":
       let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)
       inner = bw_end(&g, an, ab, sc.code, sc.ty)
     elif name == "startswith" or name == "endswith": inner = bw_end(&g, an, ab, "vu_" + name + "(&(" + rc + "), &(" + ac + "))", "Bool")

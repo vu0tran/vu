@@ -3715,6 +3715,18 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = hit ? end + sep->len : -1;
     return true;
 }
+/* No piece list for text.split(...).len. Count non-overlapping delimiters
+   including adjacent and trailing ones. Whitespace mode coalesces runs. */
+static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
+    if (sep) {
+        if (!sep->len) vu_fail(line, "split() separator can't be empty");
+        return 1 + vu_str_count(s, sep);
+    }
+    int64_t pos = 0, n = 0;
+    vu_str word;
+    while (vu_split_view(s, NULL, &pos, &word, line)) n++;
+    return n;
+}
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
 }

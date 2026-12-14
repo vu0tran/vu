@@ -2122,6 +2122,14 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
   return CT("({{ " + ct(g, lc.ty) + " " + tv + " = " + lc.code + "; vu_rep_" + mg(g, lc.ty) + "(" + tv + ", " + n.code + ", {lnc(e.line)}); }})", lc.ty)
 
 fn g_field(var g: G, e: Node) -> CT:
+  # A split consumed only by len has no observable pieces. Restrict this to
+  # Str's built-in method (a user-defined split may have arbitrary effects).
+  if e.name == "len" and e.kids[0].k == "call":
+    let call = e.kids[0]
+    if call.kids.len > 0 and call.kids[0].k == "field" and call.kids[0].name == "split" and call.kids[0].kids.len == 1:
+      let recv = call.kids[0].kids[0]
+      if recv.k == "name" and lookup(g, recv.name) >= 0 and g.vars[lookup(g, recv.name)].ty == "Str" and not fixed_text(g, recv):
+        return str_method_impl(&g, call, true)
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
