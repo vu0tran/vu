@@ -74,6 +74,7 @@ jobs:
         if: matrix.suites != ''
         run: |
           sudo sysctl vm.mmap_rnd_bits=28
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
           sudo apt-get update -q >/dev/null
           # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
           sudo apt-get install -y -q --no-install-recommends libsqlite3-dev qemu-user gcc-aarch64-linux-gnu \
