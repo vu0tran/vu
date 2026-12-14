@@ -19000,3 +19000,62 @@ The same workflow on main a few hours later, on other runners: hello 214k, 386k 
    so the write filter is added on one poller and the socket moves to another): nothing found.
 Also found on the way, in my own harness: `VU_X=` (set but empty) counted as set, so a first A/B was
 both arms the same; the switches then needed a non-empty value.
+## Medium buffers carved by size class (branch vu-alloc)
+
+The goal was cheaper allocation by default. Profiling came first (M1 Max, instructions retired, medians
+of 5 alternated runs), and it found less to win than expected:
+
+- **An ideal allocator gains nothing.** A build where every allocation bumps a pointer and every free
+  does nothing (an ablation, not kept) ran binarytrees in the same instructions and json, closures,
+  calc and lru in 3-21% *more*: memory that's new costs more than memory that's reused, so the
+  per-thread free lists of small strings, lists and nodes are already close to free.
+- **malloc is rare.** Counted with an interposed malloc: vgolint calls it 130K times, vlint 141K,
+  vuc check 95K, the json example 15K, most bench programs about 200. In time profiles libmalloc is
+  1-2.4% of vgolint, vuc check and the HTTP server's JSON route.
+- **What is left is medium buffers.** The calls that remain are strings and lists past the small
+  classes (256 B for strings, 1 KB for lists), growing by realloc: calc made 95K 2 KB buffers and 190K
+  reallocs of 4-16 KB (659 MB copied); vjq 15K mallocs and 15K reallocs.
+
+So strings and list buffers from 257 bytes to 16 KB now get size classes of their own: 4 per power of
+two (5, 6, 7 and 8 x 2^n, so a list's buffer that doubles lands exactly on a class), carved from the
+same 64 KB slabs as the small ones and found again by address (`vu_md_alloc`, `vu_md_free`). Growing
+one is a new class and a copy, not a realloc. One thread keeps everything it frees; with several
+threads each keeps up to 64 KB per class and hands the whole list to a shared one, which a thread with
+an empty list takes 32 at a time from before it carves. Builds that don't carve (--malloc,
+sanitizers, profiling, WASI, glue that brings its own malloc) are unchanged.
+
+| program | instructions | peak memory |
+|---|---|---|
+| calc | 4.062G -> 3.925G (-3.4%) | 8.4 -> 9.6 MB |
+| recs 200000 10 | 1.688G -> 1.672G (-0.9%) | 441 -> 403 MB |
+| clos 200000 20 | 0.495G -> 0.490G (-1.2%) | 23.6 -> 23.5 MB |
+| vjq --run-tests | 0.750G -> 0.743G (-1.0%) | 7.5 -> 7.4 MB |
+| vgolint run -j 1 (Go's encoding packages) | 4.763G -> 4.734G (-0.6%) | 110 -> 116 MB |
+| wordfreq, binarytrees 18, json, llist, expr, vm | within -0.3 / +0.02% | same |
+| sortrecs, lru, graph, csvroll | +0.5%, +0.15%, +0.16%, +0.11% | same, +1.3 MB on graph |
+
+Wall times on the shared machine moved within their noise. vlint doesn't carve (its glue includes
+malloc's headers) and is unchanged.
+
+**Not done, with the reason.** More stack allocation through escape analysis: a small allocation
+from the free lists is 10-20 instructions, and the ideal-allocator ablation bounds what removing them
+all would give at nothing. Regions: the earlier pass-regions branch made the compiler 13% slower and
+peak memory 27% higher on recs, and nothing here measured a cost they would remove. Exact-size list
+pools up to 16 KB (VU_LMAX=16384): calc -3.4% too, but recs +1.7 to +4.6%; the size classes give
+calc's gain without it. Letting vlint carve meant changing its glue's malloc statistics, for a gain
+below its run-to-run noise.
+
+**Attack rounds.** (1) Strings grown a byte at a time across every class edge to 20,000 bytes,
+doubling joins, interpolation, reserve, take_str, slices kept across growth, lists popped, truncated,
+regrown and sliced, structs moved through own parameters, maps of Str and of [Int] (5630); (2) par
+workers, tasks and channels and own closures passing medium strings and lists between threads, freed
+on a thread other than the one that made them (5631, run_mt under TSan); (3) spare buffers, `s =
+s[a..b]` in place, take_str then growth, views read while other buffers churn, split, join, sort, map
+keys over 256 bytes, to_json and from_json (5632); memory/medium_par: buffers made on par workers and
+freed by main stay bounded (checked on Linux, where it reads /proc). Results against Python models;
+sanitizer runs clean. Sanitizer builds don't carve, so those runs check the code around the classes,
+not the classes: (4) the C of 5630, 5631, 5632 and medium_par built with ASan+UBSan and with TSan and
+carving forced on (VU_EXIT_FREES removed), so freed medium buffers are poisoned and the shared list is
+seen by TSan: same output, no reports. 5601's release build 30 times: the same output each time. The
+targeted tests on strings, lists, spares, slices, maps and JSON (343) and the memory suite pass. Round
+4 found nothing; none of the rounds found a bug.
