@@ -1,3 +1,26 @@
+/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the
+   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
+   allocation, free and growth of this type's buffers goes through these, so one made in a region is
+   never handed to the free lists, nor one made outside it to the region. */
+#if defined(VU_RGN) && defined(VU_RGNL_@@M@@)
+#define vu_rl_@@M@@ (vu_tl.rl_@@M@@)
+static inline void *vu_la_@@M@@(size_t b) { if (vu_rl_@@M@@.on) return vu_rgnl_alloc(&vu_rl_@@M@@, b); return vu_lalloc(b); }
+static inline void *vu_lai_@@M@@(size_t b) { if (vu_rl_@@M@@.on) return vu_rgnl_alloc(&vu_rl_@@M@@, b); return vu_lalloc_in(b); }
+static inline void vu_lf_@@M@@(void *p, size_t b) { if (vu_rl_@@M@@.on) vu_rgnl_free(&vu_rl_@@M@@, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_@@M@@(void *p, size_t b) { if (vu_rl_@@M@@.on) vu_rgnl_free(&vu_rl_@@M@@, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_@@M@@(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_@@M@@.on) return vu_rgnl_grow(&vu_rl_@@M@@, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
+static inline void vu_lff_@@M@@(void *p) { if (!vu_rl_@@M@@.on) free(p); }
+#define VU_PRESIZE_@@M@@(L, n) do { if (vu_rl_@@M@@.on) vu_reserve_@@M@@(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#else
+#define vu_la_@@M@@ vu_lalloc
+#define vu_lai_@@M@@ vu_lalloc_in
+#define vu_lf_@@M@@ vu_lfree
+#define vu_lfi_@@M@@ vu_lfree_in
+#define vu_lg_@@M@@ vu_lgrow
+#define vu_lff_@@M@@ free
+#define VU_PRESIZE_@@M@@ VU_PRESIZE
+#endif
 static inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {
     /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
@@ -33,7 +56,7 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
         vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
     @@L@@ r = {0};
     if (b > a) {
-        r.data = (@@E@@ *)vu_lalloc((size_t)(b - a) * sizeof(@@E@@));
+        r.data = (@@E@@ *)vu_la_@@M@@((size_t)(b - a) * sizeof(@@E@@));
         memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(@@E@@));
         r.len = r.cap = b - a;
     }
@@ -48,7 +71,7 @@ VU_ONCE void vu_grow_@@M@@(@@L@@ *l);
 VU_ONCE void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(@@E@@));
-    @@E@@ *d = (@@E@@ *)vu_lgrow(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
+    @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
     l->data = d;
     l->cap = c;
 }
@@ -58,7 +81,7 @@ VU_ONCE void vu_grow_@@M@@(@@L@@ *l) {
 static inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {
     int64_t c = VU_CAP0(sizeof(@@E@@));
     while (c < n) c *= 2;
-    l->data = (@@E@@ *)vu_lalloc_in((size_t)c * sizeof(@@E@@));
+    l->data = (@@E@@ *)vu_lai_@@M@@((size_t)c * sizeof(@@E@@));
     l->cap = c;
 }
 VU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line);
@@ -68,7 +91,7 @@ VU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {
     if (n <= l->cap - l->len) return;
     if (n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)) - l->len) vu_oom();
     int64_t c = l->len + n;
-    @@E@@ *d = (@@E@@ *)vu_lgrow(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
+    @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
     l->data = d;
     l->cap = c;
 }
@@ -88,15 +111,15 @@ static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
             /* (src freed first: with the push that built it inlined, nothing else may point to it
                when the program stops, and LeakSanitizer would call it a leak) */
             int64_t sl = src.len;
-            vu_lfree(src.data, (size_t)src.cap * sizeof(@@E@@));
+            vu_lf_@@M@@(src.data, (size_t)src.cap * sizeof(@@E@@));
             vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
         }
         int64_t total = src.len * n;
-        r.data = (@@E@@ *)vu_lalloc((size_t)total * sizeof(@@E@@));
+        r.data = (@@E@@ *)vu_la_@@M@@((size_t)total * sizeof(@@E@@));
         r.len = r.cap = total;
         if (src.len == 1) { @@E@@ v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
         else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(@@E@@));
     }
-    vu_lfree(src.data, (size_t)src.cap * sizeof(@@E@@));
+    vu_lf_@@M@@(src.data, (size_t)src.cap * sizeof(@@E@@));
     return r;
 }

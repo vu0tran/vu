@@ -7,6 +7,102 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Regions for real trees: lists of nodes, boxed variants, strings
+
+Regions (round "Kept, each its own commit" below) were for trees whose nodes link only through `T?`
+fields, built by calls with no `var` or `own` parameter holding anything and no par loop: binary-trees,
+and few real programs. A formatter's document (vuprettier's `pdoc.Doc`: variants holding `[Doc]`, boxed
+variants, `Str`s) or a parser's syntax tree got none. Now:
+
+- **Lists of nodes carved too.** A node type whose fields are plain values, `Str`s and links to itself
+  (`T?`, `[T]`, in any variant, boxed or not) gets regions. While one is on, its `[T]` buffers come from
+  the region by size class (16 << k bytes), and one freed or outgrown goes on the region's list for its
+  class; every allocation, free and growth of a `[T]` buffer goes through the list type's own helpers
+  (`vu_la_M`, `vu_lfi_M`, `vu_lg_M`, `VU_PRESIZE_M` in rt/list.c), so one made in a region never reaches the
+  free lists and one made outside never reaches a region. The `Str`s stay ordinary (a builder may keep a
+  copy anywhere): the drop walks the tree for them (recursing 1,000 levels deep, then an explicit stack),
+  then gives every chunk back at once.
+- **`var` and `own` parameters by type.** A builder may take them when their types can't hold a node of
+  the family (`rgn_param_ok`: a struct of strings, lists of Ints, maps of other things); a `Shared` is
+  treated as writable. Borrowed parameters of the node type are fine (the call can only copy from them).
+- **Par loops inside.** While a region is on, the thread's par loops, parallel maps and forks run in
+  order on it (a counter in the thread's state, `vu_rgn_solo`), so every node the call makes is made in
+  its region. Builders on par workers each have their own.
+- **Small calls get none.** A function with no loop and no recursion, calling only such functions
+  (`small_scan`), builds a bounded number of nodes: the region's setup cost more than it saved
+  (vuprettier's `tx(", ")` leaves: 0.74G instructions).
+- **The arguments first.** The region is turned on by the call itself (call_user), after its arguments
+  are made (all into temporaries) and off before they're dropped (attack round 2 below).
+- **Not where a panic is caught.** In a chunk of a search, a sum or a parallel map (rerun in order after
+  a panic, exit or eprint), a determinism check or a library's exported function, `VU_RGN_ON` leaves the
+  region off and the value is dropped node by node (round 3).
+- Spare chunks: a region's drop keeps at most 64 chunks (4 MB) a thread for later regions and gives the
+  rest back to the C library. Keeping all of them, vuprettier on 10 threads peaked at 1.38-1.57 GB
+  (0.87 GB without regions); keeping as many as the last region had, 1.12 GB; 64, 0.94-0.98 GB.
+  binary-trees runs the same either way (12.64G instructions keeping all, 12.66G with 64).
+- In `--san-pool` builds every chunk goes back to the C library at the drop (so a read after it is a
+  heap-use-after-free report, not a read of the next region's nodes), and every live chunk is listed: a
+  region's memory reaching the free lists or `free` stops the program ("a region's memory freed outside
+  it").
+
+Measured on this M1 (10 cores, loaded by other sessions: instructions retired, medians of 5, outputs
+compared byte for byte):
+
+| program | before | after |
+|---|---|---|
+| vuprettier --check, 6,204 files (40 MB), 1 thread | 26.40G, 9.36G cycles, 2.94 s, 748 MB | 25.71G (-2.6%), 8.39G cycles (-10%), 2.62 s, 752 MB |
+| the same, 10 threads | 26.57G, 13.05G cycles, 1.18 s, 870 MB | 25.89G (-2.6%), 9.94G cycles (-24%), 0.89 s (-25%), 975 MB |
+| vuprettier, one 1.6 MB file (10 threads) | 2.23G, 0.20 s, 305 MB | 2.15G, 0.20 s, 316 MB |
+| examples/json.vu, 176 MB document | 10.24G, 1.17 s | 10.21G, 1.15 s (no region: its parser can fail) |
+| binary-trees 20, 1 thread | 12.60G, 1.02 s, 69 MB | 12.67G (+0.6%), 1.01 s, 73 MB |
+| binary-trees 20, 10 threads | 12.77G, 0.17 s | 12.83G (+0.5%), 0.17 s |
+| the compiler building itself (--emit-c, 10 threads) | 8.55G, 0.60 s, 558 MB | 8.52G, 0.59 s, 563 MB (no call in it gets a region) |
+| targeted 854 (list-linked document trees) | 0.154G | 0.068G |
+| targeted 857 (struct nodes with [T] and T?) | 0.067G | 0.040G |
+| targeted 837-840 (the old region tests) | 0.075, 0.013, 0.014, 0.059G | the same |
+
+vuprettier's formatted output for all 6,204 files (18.5 MB) and its --check report are identical, and
+its `--san-pool` build ran over all of them with no report. Its `format` gets a region (`let doc =
+pprint.print_program(&p, root)`, inside the par for over files); the par loops inside print_program run
+in order while it's on, which costs nothing measurable even for one big file (0.20 s either way). Lifting
+that would need the other threads' chunks carved from regions of their own handed to the owner at the
+end; not done. The 10-thread max RSS is 12% higher (the regions' 64 spare chunks a thread, beside the
+pool's own). binary-trees' +0.6% is the counter the par loops read (two thread-local updates a region)
+and the cap on spare chunks.
+
+Attack rounds (each program under ASan+UBSan with malloc, with the pool allocator and poisoned chunks,
+and plain; a check at exit that every region chunk was freed, since LeakSanitizer doesn't run on macOS):
+
+1. 854 (a document tree through `[Doc]`, boxed variants and `Str`s, built with garbage lists grown,
+   copied, sliced, truncated and presized, a var parameter of strings, lists and a map changed meanwhile,
+   nested regions, a 300,000-deep chain freed by the walk), 855 (builders keeping a node through a var
+   list, a struct field, a map, an optional, a list of lists, an own parameter, a closure, a generic get
+   none; trees copied from borrowed ones), 856 (par for, a parallel map and a par loop writing into a list
+   made before it, inside builders, and builders on par workers), 857 (struct nodes with `[T]` and `T?`:
+   return, break, continue, a moved let, an optional result, nested regions of one family, a map of
+   nodes): nothing found. Checked that the checks bite: a list's drop changed by hand to the pool's free
+   stops 854 ("freed outside it"); par loops left parallel inside a region stop 856 the same way. My
+   mistakes: a recursive count over the 300,000-deep chain overflowed ASan's stack.
+2. 858 (tasks, a Memo, a channel: no regions), 859 (a pure call with constant arguments whose first
+   value is kept, a closure argument, a var `Shared` written through `.unique`), 860 (a let's tree pushed,
+   returned, given to an own parameter, put in a struct, moved, bound by `if var`), 861 (arguments that
+   keep nodes): **found**: a region's call's arguments were made with the region on, so in
+   `show(build(push_and_give(&kept)))` the nodes pushed into `kept`, and its grown buffer, were carved in
+   the region and freed with it while `kept` held them (wrong output: 10 for 9). The pool run didn't
+   report it: the freed chunk was carved again by the next region. Fixed (the arguments first, above),
+   and sanitizer builds now free every chunk, which reports the old code as a heap-use-after-free.
+3. 862 (every list operation on node lists inside a builder: sort by and key, swap, sift_up/down, pop,
+   truncate, slices, comprehensions, reserve, 70,000 nodes), 863 (generic node types: no regions, right
+   answers), 864 (regions inside a sum, a search and a parallel map whose builder eprints): **found, by
+   reading the runtime while writing 864**: such a chunk jumps out on an eprint, exit or panic and the
+   thread goes on, which would leave a region on there: later nodes and buffers carved into it, earlier
+   ones freed into it (a pool buffer on a size class bigger than it, carved again at that size). 864
+   didn't show it with the fix removed (the lists' sizes were exact classes). Fixed (not where a panic is
+   caught, above).
+4. 865 (every way out of a region let's scope: break, continue, return from nested loops, match arms,
+   `?` and `fail`, else return, while), the exit check on 854-865 and on vuprettier over probes and vtests:
+   nothing found.
+
 ## gcc 13's audit: const before a pointer type, a designated initializer (branch vu-warn)
 
 The Linux gate (#77) audits the generated C with gcc 13 and `-Wall -Wextra`, and found three kinds of

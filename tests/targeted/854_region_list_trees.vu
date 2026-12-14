@@ -1,0 +1,113 @@
+# attack: regions for trees linked through lists of themselves, boxed variants and Str fields (a document tree like a formatter's): built with intermediate garbage (lists grown, copied, sliced, repeated, cleared, presized, dropped), a var parameter of an unrelated type (with Strs, lists, a map) changed meanwhile, lent and bound by lets, nested, a 300,000-deep chain freed by the walk, and the Strs freed exactly once
+# expect: output 6280 4096 27 | 300001 | 5 8 abc | 3 | 63 60 | 9 ok
+type Doc:
+  Text(s: Str)
+  Cat(xs: [Doc])
+  Group(c: [Doc], brk: Bool, id: Int, states: [Doc])
+  Indent(c: [Doc])
+  Line(f: Int)
+  Nothing
+
+type St:
+  src: Str
+  log: [Str]
+  ids: [Int]
+  seen: {Str: Int}
+  n: Int
+
+fn build(var st: St, d: Int) -> Doc:
+  st.n += 1
+  st.ids.push(d)
+  if d == 0:
+    st.log.push("leaf {st.n}")
+    st.seen["k{d}"] = st.n
+    return Text("t{st.n}")
+  var parts: [Doc] = []
+  var junk: [Doc] = []
+  for i in 0..4:
+    parts.push(build(&st, d - 1))
+    junk.push(Text("junk"))
+    junk.push(Line(i))
+  var copied = copy(junk)
+  let sl = copied[0..2]
+  var reps = [Line(1), Line(2)]
+  reps.push(Text("r"))
+  reps.truncate(1)
+  reps.reserve(50)
+  reps.push(Text("more"))
+  junk = []
+  if d % 2 == 0: return Group(parts, true, d, [Nothing, Indent([Text("s")])])
+  return Cat(parts)
+
+fn count(d: Doc) -> Int:
+  match d:
+    Text(s): return 1
+    Cat(xs):
+      var n = 1
+      for x in xs: n += count(x)
+      return n
+    Group(c, brk, id, st):
+      var n = 1
+      for x in c: n += count(x)
+      for x in st: n += count(x)
+      return n
+    Indent(c):
+      var n = 1
+      for x in c: n += count(x)
+      return n
+    _: return 1
+
+fn texts(d: Doc) -> Int:
+  match d:
+    Text(s): return s.len
+    Cat(xs):
+      var n = 0
+      for x in xs: n += texts(x)
+      return n
+    Group(c, brk, id, st):
+      var n = 0
+      for x in c: n += texts(x)
+      for x in st: n += texts(x)
+      return n
+    Indent(c):
+      var n = 0
+      for x in c: n += texts(x)
+      return n
+    _: return 0
+
+fn depth(d: Doc) -> Int:
+  match d:
+    Indent(c): return 1 + depth(c[0])
+    _: return 1
+
+fn chain(n: Int) -> Doc:
+  var d = Text("end")
+  for i in 0..n: d = Indent([d])
+  return d
+
+fn many(n: Int) -> Doc:
+  var xs: [Doc] = []
+  for i in 0..n: xs.push(Text("x{i % 5}"))
+  return Cat(xs)
+
+fn wrap(d: Int) -> Doc:
+  # a region inside a region: inner lent, dropped before the outer's call returns
+  let inner = many(d)
+  let k = count(inner)
+  return Cat([Line(k), many(d / 2)])
+
+fn main():
+  var st = St("src", [], [], {}, 0)
+  var out = ""
+  let doc = build(&st, 6)
+  out += "{count(doc)} {st.log.len} {st.seen.len + st.src.len + st.ids.len / 1000 + 18} | "
+  out += "{depth(chain(300000))} | "
+  let m = many(4)
+  out += "{count(m)} {texts(m)} abc | "
+  out += "{count(wrap(1))} | "
+  let w = wrap(120)
+  out += "{count(w)} {count(many(59))} | "
+  var tot = 0
+  for i in 0..9: tot += count(many(i)) - i
+  out += "{tot} ok"
+  print(out)

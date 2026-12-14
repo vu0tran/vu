@@ -1,0 +1,44 @@
+# attack: a region's call whose arguments themselves keep nodes elsewhere: an argument expression pushing a node into a caller's var list (and growing its buffer), a field of a var struct set by an argument's call, and an argument made by another region's call; the kept nodes must outlive the region
+# expect: output 3 | 3 | 6 | 9 3 1
+type D:
+  Text(s: Str)
+  Cat(xs: [D])
+
+type Keeper:
+  d: D
+  all: [D]
+
+fn sz(t: D) -> Int:
+  match t:
+    Text(s): return 1
+    Cat(xs):
+      var n = 1
+      for x in xs: n += sz(x)
+      return n
+
+fn push_ret(var keep: [D], k: Int) -> D:
+  for i in 0..k: keep.push(Text("kept{i}"))
+  return Text("arg")
+
+fn set_ret(var kp: Keeper) -> D:
+  kp.d = Cat([Text("held"), Text("x")])
+  for i in 0..3: kp.all.push(Cat([Text("y")]))
+  return Text("arg2")
+
+fn around(src: D, n: Int) -> D:
+  var xs: [D] = [copy(src)]
+  for i in 0..n: xs.push(Text("a"))
+  return Cat(xs)
+
+fn main():
+  var out = ""
+  var keep: [D] = []
+  out += "{sz(around(push_ret(&keep, 5), 1))} | "
+  var kp = Keeper(Text("none"), [])
+  out += "{sz(around(set_ret(&kp), 1))} | "
+  out += "{sz(around(around(Text("in"), 2), 1))} | "
+  var tot = 0
+  for k in keep: tot += sz(k)
+  for k in kp.all: tot += sz(k)
+  out += "{tot - 2} {sz(kp.d)} 1"
+  print(out)

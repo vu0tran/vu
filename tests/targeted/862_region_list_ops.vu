@@ -1,0 +1,70 @@
+# attack: every list operation on a region's node lists inside its builder (sort with by and key, a sorted copy, swap, sift_up and sift_down, pop, truncate, slices, comprehensions and filters, reserve, a list of node lists dropped, concatenation, a list grown past many chunk sizes, a list of 70,000 nodes made and sorted): every buffer made, grown, replaced and freed in the region, none handed to the free lists
+# expect: output 31 | 1 7 13 | 5 | 7 19 | 70001 69998 | 16
+type N:
+  name: Str
+  w: Int
+  kids: [N]
+
+fn leaf(w: Int) -> N:
+  return N("l{w}", w, [])
+
+fn sz(t: N) -> Int:
+  var s = 1
+  for k in t.kids: s += sz(k)
+  return s
+
+fn ops(n: Int) -> N:
+  var xs: [N] = []
+  for i in 0..n: xs.push(leaf((i * 7) % n))
+  xs.sort(by: fn(a, b) => a.w < b.w)
+  xs.sort(key: fn(p) => p.name)
+  var ys = copy(xs)
+  ys.sort(by: fn(a, b) => a.w > b.w)
+  xs = []
+  ys.swap(0, 1)
+  ys.sift_up(3, by: fn(a, b) => a.w > b.w)
+  ys.sift_down(0, by: fn(a, b) => a.w > b.w)
+  let p = ys.pop()
+  ys.truncate(10)
+  let sl = ys[2..5]
+  var zs = [leaf(x.w + 1) for x in ys if x.w % 2 == 0]
+  zs.reserve(100)
+  var grid: [[N]] = []
+  for i in 0..5: grid.push([leaf(i), leaf(i + 1)])
+  var all: [N] = []
+  for row in grid:
+    for x in row: all.push(N(x.name, x.w, [copy(x)]))
+  var t = N("ops", p.w, zs)
+  t.kids.push(N("sl", 0, copy(sl)))
+  t.kids.push(N("all", 0, all))
+  return t
+
+fn heads(n: Int) -> N:
+  var xs: [N] = []
+  for i in 0..n: xs.push(leaf(i))
+  var firsts: [N] = []
+  for i in 0..3: firsts.push(copy(xs[i * 6 + 1]))
+  return N("h", 0, firsts)
+
+fn big(n: Int) -> N:
+  var xs: [N] = []
+  for i in 0..n: xs.push(leaf(n - i))
+  xs.sort(key: fn(p) => p.w)
+  let lo = xs[0].w
+  return N("big", lo, xs)
+
+fn main():
+  var out = ""
+  let t = ops(20)
+  out += "{sz(t)} | "
+  let h = heads(20)
+  out += "{h.kids[0].w} {h.kids[1].w} {h.kids[2].w} | "
+  var cnt = 0
+  for k in t.kids:
+    if k.name.startswith("l"): cnt += 1
+  out += "{cnt} | "
+  out += "{t.kids.len} {t.kids[0].w} | "
+  let b = big(70000)
+  out += "{sz(b)} {b.kids[69998].w - b.w} | "
+  out += "{t.kids[t.kids.len - 1].kids.len + t.kids[t.kids.len - 2].kids.len + 3}"
+  print(out)

@@ -799,44 +799,94 @@ fn no_sink(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
   if k == "list" or k == "opt" or k == "shared" or k == "res": return no_sink(g, inner_of(t), &seen)
   return true
 
-# A region for a value (see vu_rgn in the runtime): the node type's box name when a is a call that can
-# reach no node made before it, and its result, of type t, is a tree of one node type: a struct or enum
-# (or an optional of one) whose fields are plain values or optionals of itself, with no boxed
-# variants. The call can't fail, its var and own parameters take plain values, and what it borrows
-# can't be changed, moved or given a node to keep (no_sink); so every node it makes is in its result
-# or freed before it returns.
+# A region for a value (see vu_rgn in the runtime): the node type T (its family's name) when a is a call
+# that can reach no node of T's family made before it, and its result, of type t, is a tree of T: a
+# struct or enum (or an optional of one) whose fields, and its boxed variants' fields, are plain values,
+# Strs, optionals of T or lists of T, with at least one of the last two. The region carves T's boxes
+# (its optional's and its boxed variants') and [T]'s buffers; Strs stay outside it (a Str can be kept
+# anywhere), freed by a walk at the drop (rgn_fam). The call can't fail, and what it's given can't
+# take a node of the family: no parameter has a channel, Memo, SharedMap, interface value or function
+# value inside (no_sink), and no var or own parameter (nor a Shared one) has a type that holds T
+# (rgn_param_ok); what it borrows it can't change, free or grow. So every node, box and list buffer of
+# the family it makes is in its result or freed before it returns (into the region), and every one it
+# frees or grows was made in the region. Par loops, parallel maps and forks inside it run on its thread
+# while the region is on (vu_rgn_solo in the runtime), and programs with tasks have no regions.
 fn rgn_box(g: G, a: Node, t: Str) -> Str:
   if a.k != "call" or a.kids[0].k != "name": return ""
   let fname = a.kids[0].name
   if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
-  if g.fns[fname].fails or g.thr.get(fname, true): return ""
-  for pa in g.fns[fname].params:
-    let k = tkind(g, pa.ty)
-    let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))
-    if (pa.is_var or pa.is_own) and not plain: return ""
-    var seen: {Str: Bool} = {}
-    if not plain and not no_sink(g, pa.ty, &seen): return ""
+  if g.fns[fname].fails or fname in g.small: return ""
   var base = t + ""
   if tkind(g, t) == "opt":
     if opt_inline(g, t): return ""
     base = inner_of(t)
   let bk = tkind(g, base)
   if bk != "struct" and bk != "enum": return ""
-  let link = base + "?"
   var links = 0
   if bk == "struct":
     for f in g.structs[base].fields:
-      if f.ty == link: links += 1
-      elif not is_copy(g, f.ty): return ""
+      let r = rgn_fld(g, f.ty, base)
+      if r < 0: return ""
+      links += r
   else:
-    let nv = g.enums[base].variants.len
-    for i in 0..nv:
-      if boxed_key(base, i) in g.boxed: return ""
-      for f in g.enums[base].variants[i].fields:
-        if f.ty == link: links += 1
-        elif not is_copy(g, f.ty): return ""
+    for v in g.enums[base].variants:
+      for f in v.fields:
+        let r = rgn_fld(g, f.ty, base)
+        if r < 0: return ""
+        links += r
   if links == 0 or csize(g, base) > 1024: return ""
-  return box_name(g, base)
+  for pa in g.fns[fname].params:
+    if is_scalar(pa.ty): continue
+    var seen: {Str: Bool} = {}
+    if not no_sink(g, pa.ty, &seen): return ""
+    var seen2: {Str: Bool} = {}
+    if not rgn_param_ok(g, pa.ty, base, pa.is_var or pa.is_own, &seen2): return ""
+  return base
+
+# Whether call a, giving a t, is built in a region (rgn_box): its family's name, and the call marked for
+# call_user (g.rgn_at, g.rgn_spec "T, r"), which turns the region on after the call's arguments are
+# made, so that nothing they make or keep is carved (show(build(push_and_give(&kept)))), and off
+# before they're dropped. The caller declares r (VU_RGN_DECL) and drops the value with it, if call_user
+# took the mark (g.rgn_hit): a call made some other way (a value kept from an earlier call) has none.
+fn rgn_pick(var g: G, a: Node, t: Str) -> Str:
+  let rb = rgn_box(g, a, t)
+  if rb == "": return ""
+  g.rgn_at = a.id
+  g.rgn_spec = rb + ", " + tmp(&g)
+  return rb
+
+# A field of a region's node type b (rgn_box): 1 a link (b? or [b]), 0 a plain value or a Str, -1 other.
+fn rgn_fld(g: G, ft: Str, b: Str) -> Int:
+  if ft == b + "?" or ft == "[" + b + "]": return 1
+  if ft == "Str" or is_copy(g, ft): return 0
+  return -1
+
+# Whether a parameter of type t can't take a node of b's family: a var or own one (mut) holds no b at
+# all, a borrowed one none inside a Shared (which a borrowed handle could store into).
+fn rgn_param_ok(g: G, t: Str, b: Str, mut: Bool, var seen: {Str: Bool}) -> Bool:
+  if t == b: return not mut
+  let key = t + ("!" if mut else "")
+  if key in seen: return true
+  seen[key] = true
+  let k = tkind(g, t)
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if not rgn_param_ok(g, f.ty, b, mut, &seen): return false
+    return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if not rgn_param_ok(g, f.ty, b, mut, &seen): return false
+    return true
+  if k == "map": return rgn_param_ok(g, map_key(t), b, mut, &seen) and rgn_param_ok(g, map_val(t), b, mut, &seen)
+  if k == "shared": return rgn_param_ok(g, inner_of(t), b, true, &seen)
+  if k == "list" or k == "opt" or k == "res": return rgn_param_ok(g, inner_of(t), b, mut, &seen)
+  return true
+
+# The C for a region's value v (of type t) at its drop: the address of the root node, or NULL.
+fn rgn_root(g: G, t: Str, lv: Str) -> Str:
+  if tkind(g, t) == "opt": return lv + ""
+  return "&" + lv
 
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
@@ -850,6 +900,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     let pt0 = params[j].ty
     if params[j].is_own and e.kids[j + 1].kids[0].k == "name" and not is_scalar(pt0) and tkind(g, pt0) != "cap": moves_name = true
   var hoist = false
+  # (a region's call: every argument made before the region is on, rgn_pick)
+  if g.rgn_args == e.id and e.id != 0:
+    hoist = true
+    g.rgn_args = 0
   if n > 1:
     if moves_name: hoist = true
     for i in 1..e.kids.len:
@@ -988,8 +1042,11 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       var vl = not vr and g.vl_ok.len > 0 and a.k == "call" and tkind(g, pt) == "list" and vl_call_ok(&g, e, params, j, a, afn)
       if vl: g.vl_ids[a.id] = true
       if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
+      let rb = rgn_pick(&g, a, pt)
+      let rv = g.rgn_spec[rb.len + 2..g.rgn_spec.len] if rb != "" else ""
       let r = gen(&g, a, pt)
       g.lend_lit = 0
+      g.rgn_at = 0
       if vr:
         g.vr_ids.remove(a.id)
         vr = not r.p.ok and r.code.find(vr_mark(a), 0) >= 0
@@ -1048,14 +1105,12 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           let co = coerce(g, r.code, r.ty, pt, a.line)
           code = co.code + ""
         let tv = tmp(&g)
-        let rb = rgn_box(g, a, pt)
-        if rb != "" and not lent and not vl:
+        if rb != "" and g.rgn_hit.get(a.id, false) and not lent and not vl:
           # built in a region of its own, freed all at once after this call (see rgn_box)
-          let rv = tmp(&g)
           g.rgn_used[rb] = true
           let dc = drop_code(g, pt, tv)
-          pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
-          post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
+          pre.push("VU_RGN_DECL(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + ";")
+          post.push("VU_RGN_DROP(" + rb + ", " + rv + ", " + rgn_root(g, pt, tv) + ", " + dc[0..dc.len - 1] + ");")
         else:
           pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
           if vr:
@@ -1266,6 +1321,12 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       if oc != "":
         cn = oc + ""
         params = copy_params(g.fns[oc].params)
+  # (a call to build in a region, rgn_pick: on after its arguments are made, off before they're dropped)
+  var rg = ""
+  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0:
+    rg = g.rgn_spec + ""
+    g.rgn_at = 0
+    g.rgn_args = e.id
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -1273,6 +1334,12 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   swap(&pre, &args.pre)
   swap(&post, &args.post)
   swap(&codes, &args.codes)
+  if rg != "":
+    pre.push("VU_RGN_ON(" + rg + ");")
+    var p2 = ["VU_RGN_OFF(" + rg + ");"]
+    for x in post: p2.push(x)
+    post = p2
+    g.rgn_hit[e.id] = true
   # (the same place passed twice, to two borrowed parameters: both are restrict, which is right, since
   # neither can be written through, but gcc's -Wrestrict sees the same expression twice and warns
   # (2450). A statement expression around the repeat is a different expression to it, and the same code.)
@@ -1775,7 +1842,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let pv = place(&g, e.kids[1].kids[0])
     write_check(&g, pv, e.line, false)
     let d = tmp(&g)
-    return CT("({{ " + ct(g, pv.ty) + " *" + d + " = &" + pv.code + "; if (" + d + "->cap) vu_lfree(" + d + "->data, (size_t)" + d + "->cap * sizeof(" + ct(g, inner_of(pv.ty)) + ")); " + d + "->data = NULL; " + d + "->len = 0; " + d + "->cap = 0; }})", "~void")
+    return CT("({{ " + ct(g, pv.ty) + " *" + d + " = &" + pv.code + "; if (" + d + "->cap) vu_lf_" + mg(g, pv.ty) + "(" + d + "->data, (size_t)" + d + "->cap * sizeof(" + ct(g, inner_of(pv.ty)) + ")); " + d + "->data = NULL; " + d + "->len = 0; " + d + "->cap = 0; }})", "~void")
   # (a declaration, as the statement it is: to the end of the block, vu_red_deep is one more)
   if n == "parfind__deep": return CT("int " + tmp(&g) + " __attribute__((cleanup(vu_red_leave), unused)) = vu_red_enter()", "~void")
   if n == "parfind__past" or n == "parfind__hit":
@@ -1852,7 +1919,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {lnc(e.line)}); "
   c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) {{ " + lt + " *" + s + " = &" + ps + "->data[" + k + "]; "
   c += "if (" + s + "->len) {{ memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; }} "
-  c += "if (" + s + "->cap) vu_lfree(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); " + s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
+  c += "if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); " + s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
   return CT(c, "~void")
 
 fn b_print(var g: G, e: Node) -> CT:
@@ -3403,7 +3470,7 @@ fn cp_code(var g: G) -> [Str]:
       if is_copy(g, et): body = "return vu_sub_" + m + "(a, 0, a->len, 0);"
       else:
         let ec = ct(g, et)
-        body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_lalloc((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
+        body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_la_" + m + "((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
     elif k == "map":
       let vt = map_val(t)
       if map_key(t) == "Str" and is_copy(g, vt): body = c + " r = {{0}}; vu_mcopy_" + m + "(&r, a); return r;"

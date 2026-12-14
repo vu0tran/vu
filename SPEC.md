@@ -886,10 +886,16 @@ on one thread are reused by others (a thread also hands nodes back when it holds
 or took itself, as one that frees values received from other tasks does). Short strings (up to 256
 bytes) are reused the same way, and so are interface values' and owning closures' contents, by size.
 Building with `--malloc` uses plain `malloc`/`free` instead. A tree built by a call that can reach
-no older node (it borrows nothing that could keep one, takes no tree by `var` or `own`, can't fail
-or start a par loop or task), when it's only lent to another call or bound by a `let` that's only
-read, is built in a region: its nodes are carved in order and all freed at once when it's dropped
-(programs with tasks don't use regions).
+no older node (what it borrows has nowhere to keep one, its `var` and `own` parameters' types can't
+hold one, it can't fail), when it's only lent to another call or bound by a `let` that's only read,
+is built in a region: its nodes and the buffers of its lists of nodes are carved in order and all
+freed at once when it's dropped. A node type gets regions when its fields are plain values, `Str`s and
+links to its own type (`T?`, `[T]`, in any variant): a parser's syntax tree, a formatter's document.
+The strings in the tree are freed one by one at the drop, by a walk of the tree; the call's arguments
+are made before the region starts, and par loops inside the call run in order on its thread. Not in
+programs with tasks, nor where a panic would be caught and the thread go on (a chunk of a search or a
+sum, a library's exported function), nor for generic types or calls that do little (no loop, no
+recursion: the region would cost more than it saves).
 
 A `var xs = [true] * n` (or `false`) that the rest of its block only indexes (`xs[i]`, `xs[i] = b`,
 `xs.len`) and never hands anywhere, loops over or uses in a par loop or closure is kept as one bit an

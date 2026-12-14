@@ -21,7 +21,7 @@ type Var:
   moved_line: Int
   frozen: [Frz]
   base: Int
-  rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
+  rgn: Str = ""   # a let whose value was built in a region (rgn_box): "T, r", its family and C variable
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
@@ -237,8 +237,12 @@ type G:
   nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
-  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
-  rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
+  small: {Str: Bool} = {}   # functions that make a bounded number of things (small_scan): no region
+  rgn_used: {Str: Bool} = {}   # node types some region is for (rgn_box): only their families check
+  rgn_at: Int = 0   # the call being generated in a region (rgn_pick), until call_user takes it
+  rgn_spec: Str = ""   # ... its region ("T, r": the family and the C variable)
+  rgn_args: Int = 0   # the call whose arguments call_args puts in temporaries first (a region's call)
+  rgn_hit: {Int: Bool} = {}   # calls call_user put in their region (VU_RGN_ON around the call alone)
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
   variants: {Str: Str} = {}
@@ -2294,7 +2298,7 @@ fn local_drop(g: G, v: Int) -> Str:
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
   if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + g.vars[v].nlw + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
-  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
+  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + rgn_root(g, g.vars[v].ty, lv) + ", " + dc[0..dc.len - 1] + ");"
   return dc
 
 # Whether dropping a value of type t only gives memory back (Str, lists, maps, optionals, and structs
