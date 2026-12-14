@@ -7,6 +7,29 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## copy(x) at x's last use moves x
+
+`copy(x)`, where x is a local the current block owns and nothing after the statement mentions it
+(nor anything else in the statement), now moves x instead of deep-copying it (`cp_last` in
+c3b_calls.vu, the same analysis a Str's last use already had). If that were ever wrong, x is marked
+moved, so a later use is a compile error, not a memory error.
+
+- **Measured:** a program that builds a 4-ary tree of depth 8 and keeps `copy(t)` of it 30 times
+  ran in 301M instructions instead of 432M, with the same output.
+- **No gain in the repo's own programs:** the compiler, vlint and vtsc have the same number of copy
+  calls as before (322, 39, 0), and vuprettier's run over 35,873 files is unchanged (211G
+  instructions). Their copies are of values used again, such as a printed piece placed in two
+  layouts. This helps code that copies defensively.
+- **Attack rounds:**
+  1. Used after, loops, branches, twice in one statement, closures, structs, maps, Str, self-assign
+     (5817). Nothing found.
+  2. Returns, borrowed, own and var parameters, failing calls, loop conditions, optionals, par for,
+     match subjects (5818). Nothing found.
+  3. Later mentions in nested blocks, interpolation, later closures, nested functions,
+     continue/break, copies of copies (5819). Nothing found.
+  Each test prints the same under the old compiler, which always copies, and runs clean under
+  ASan/UBSan, with no C audit warnings. LeakSanitizer doesn't run on this Mac.
+
 ## Regions for real trees: lists of nodes, boxed variants, strings
 
 Regions (round "Kept, each its own commit" below) were for trees whose nodes link only through `T?`
