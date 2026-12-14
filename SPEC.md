@@ -129,7 +129,11 @@ stops the program).
 Bytes in bulk, each checked once: `s.read_le(at, n)` and `s.read_be(at, n)` read n bytes (1 to 8) of a
 `Str` or `[Byte]` as an Int, least or most significant first (8 bytes give all 64 bits, so the Int
 may be negative), and `bs.take_str()` turns a `[Byte]` list into a `Str` without copying it,
-leaving the list empty.
+leaving the list empty. Writing is the other way round, onto the end of a `[Byte]` list:
+`bs.write_le(v, n)` and `bs.write_be(v, n)` append the low n bytes (1 to 8) of the Int v, and
+`bs.write(x)` appends the bytes of a `Str` or `[Byte]` as one copy. A Float's bits: `x.bits()` gives
+the 64 bits of the double as an Int and `float_from_bits(i)` turns them back; `x.bits32()` and
+`float_from_bits32(i)` do the same through a 32-bit float (x rounded to the nearest one).
 Integer literals become a Float or Byte where one is expected. Other conversions are explicit:
 `float(i)`, `int(f)`, `int(b)`, `byte(i)` (stops the program if i isn't 0..255).
 

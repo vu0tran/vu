@@ -18900,3 +18900,39 @@ written), mandelbrot (the comparison build lacked vu's -ffp-contract=off; identi
 326_net_par (os.sleep inside a par loop is stopped through the pool's per-thread state; without the
 pool the loop runs in order and the check doesn't fire). Before the change, 78 of them didn't build.
 The compiler rebuilds to a fixed point. Not run: the full gate, Linux.
+## Bulk byte writes and Float bits (branch vu-bytes)
+
+Writing binary data meant pushing one byte at a time, with a check for room on every push, and Vu had
+no way to get a Float's bits: vuproto computed a double's 64 bits with log2 and a table of powers of
+two (145 instructions a double), where C copies them in one move. New, mirroring `read_le`/`read_be`:
+
+- `bs.write_le(v, n)`, `bs.write_be(v, n)`: append the low n bytes (1 to 8) of v to a `[Byte]` list, one
+  check for room and one store (`vu_write_int`).
+- `bs.write(x)`: append a `Str` or `[Byte]` as one memcpy (a list written to itself works: memmove
+  after growing).
+- `x.bits()`, `float_from_bits(i)`, `x.bits32()`, `float_from_bits32(i)`. `bits32` rounds to the nearest
+  float32; a finite double past the largest float32 rounds to it or to infinity in the runtime, since
+  C's conversion of one is undefined.
+
+`write` copies up to 32 bytes inline (two overlapping loads and stores of the widest size that fits),
+since a call to memcpy cost more than the copy for short strings: with memcpy alone it ran 10% more
+instructions than the fused push loop it replaces on strings of 1-64 bytes; now 8% fewer (618M ->
+570M). Test 5626 copies every length 0 to 40.
+
+A list grown by these doubles as pushes do, so many small writes copy the buffer a logarithmic number
+of times.
+
+Measured (instructions retired, M1 Max, medians of 3 alternated runs):
+- 8-byte fixed64 plus a 21-byte string, 4 million times: 71 -> 38 instructions per pass (-46%).
+- vuproto's encoder (bench.proto's 1,024-byte Order, 200,000 times) with its wire.vu using these:
+  16,290 -> 9,670 instructions per message (-41%; hand-written C: 9,500). Decode: -1.3%. Its protoc
+  round trip still gives 1,000 of 1,000 encodings byte-identical. (vuproto's PR switches to them
+  once this is merged.)
+
+Tests: 5621 (loops, a var struct field, Float bits through write_le/read_le, values from Python),
+5622 (byte orders, negative values cut to n bytes, `bs.write(bs)`, bits and bits32 of zeros,
+subnormals, and doubles past float32's range, against Python's struct), 5623-5625 (n past 8 panics, a
+non-byte source and writing to a list a loop is borrowing are refused). `tests/try.sh`: same output
+under ASan/UBSan, no C warnings. `run_quick.sh` over read_le, bytes, take_str, float, push and list_: 92
+passed. Rounds: the first found nothing in the compiler (two failures were my tests' own line number
+and an Int literal Vu doesn't take). Not run: the full gate.
