@@ -37,7 +37,7 @@ s = srv.conn()
 s.sendall(b'STOP')
 rc, out, err = srv.finish()
 check('echo: closes are seen (recv returns ""), then the server stops', rc == 0 and out.count('closed') == 3000 and 'stopping' in out,
-      (rc, out[-200:], err))
+      (rc, out.count('closed'), out[:80], out[-80:], err[-300:]))
 
 # ---- large transfers: recv/send in pieces
 srv = Server(echo)
