@@ -10,6 +10,9 @@ tools/wasm.sh "$out" >"$out/build.log" 2>&1 || { echo "FAIL: tools/wasm.sh"; tai
 python3 tests/wasm_diff.py "$out/vuc.wasm" compiler/vuc std tests/targeted/*.vu examples/*.vu || exit 1
 # programs built with vu build --wasm
 python3 tests/wasm_programs.py ./vu examples/*.vu tests/targeted/*.vu >"$out/prog.log" 2>&1; rc=$?
+# (first, every failing program's name on one line: the gate's summary keeps only its first 20 FAIL lines)
+fl=$(grep -E '^FAIL  ' "$out/prog.log" | awk '{print $2}' | sed 's#.*/##; s#\.vu$##' | tr '\n' ' ')
+[ -z "$fl" ] || echo "FAIL  wasm programs: $fl"
 cat "$out/prog.log"
 # (an exception ends it with no FAIL line or count, which the gate's summary keeps: show its end)
 [ $rc = 0 ] || { echo "FAIL: wasm_programs.py exited $rc:"; tail -12 "$out/prog.log" | cut -c1-300 | sed "s/^/FAIL    | /"; exit 1; }
