@@ -4565,7 +4565,43 @@ VU_HAS_ATTR static bool NAME(const T *a, int64_t n, T x) { \
 }
 VU_HAS_FN(vu_has_i64, int64_t)
 VU_HAS_FN(vu_has_f64, double)
-VU_PICK_FN(vu_pick_f64, double, VU_LT_F64)
+/* x in xs for Bytes and Bools (one byte each, Bools 0 or 1): memchr, vectorized in every C library */
+static inline bool vu_has_u8(const void *a, int64_t n, uint8_t x) {
+    return n > 0 && memchr(a, x, (size_t)n) != NULL;
+}
+/* Floats: the first smallest (largest) as VU_LT_F64 orders them (NaN after every number, -0.0 equal
+   to 0.0). Short lists by the plain loop; longer ones without a branch per element: whether there's a
+   NaN (max: the first NaN is the answer), then fmin/fmax over the list (they skip NaNs, and the C
+   compiler vectorizes them), then the first place of that value (== finds -0.0 and 0.0 alike, as
+   the order has them equal). A list of only NaNs: its first. */
+static int64_t vu_pick_f64(const double *a, int64_t n, bool want_max, int line) {
+    if (n == 0) vu_fail(line, want_max ? "max() of an empty list" : "min() of an empty list");
+    if (n < 16) {
+        int64_t best = 0;
+        for (int64_t i = 1; i < n; i++) if (want_max ? VU_LT_F64(a[best], a[i]) : VU_LT_F64(a[i], a[best])) best = i;
+        return best;
+    }
+    double v;
+    if (want_max) {
+        int nan = 0;
+        for (int64_t i = 0; i < n; i++) nan |= a[i] != a[i];
+        if (nan) { for (int64_t i = 0;; i++) if (a[i] != a[i]) return i; }
+        v = a[0];
+        for (int64_t i = 1; i < n; i++) v = fmax(v, a[i]);
+    } else {
+        v = a[0];
+        for (int64_t i = 1; i < n; i++) v = fmin(v, a[i]);
+    }
+    /* (blocks of 32 compared without a branch each, as in vu_has_f64, then the block with it) */
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        int hit = 0;
+        for (int j = 0; j < 32; j++) hit |= a[i + j] == v;
+        if (hit) break;
+    }
+    for (; i < n; i++) if (a[i] == v) return i;
+    return 0;   /* (only NaNs) */
+}
 VU_PICK_FN(vu_pick_str, vu_str, VU_LT_STR)
 
 /* Map hashing: SipHash-1-3 with a random key per run, so an attacker who controls the keys can't
