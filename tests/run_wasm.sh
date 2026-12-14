@@ -13,6 +13,8 @@ python3 tests/wasm_programs.py ./vu examples/*.vu tests/targeted/*.vu >"$out/pro
 # (first, every failing program's name on one line: the gate's summary keeps only its first 20 FAIL lines)
 fl=$(grep -E '^FAIL  ' "$out/prog.log" | awk '{print $2}' | sed 's#.*/##; s#\.vu$##' | tr '\n' ' ')
 [ -z "$fl" ] || echo "FAIL  wasm programs: $fl"
+# (and each one's reason on its own FAIL line: the lines under a FAIL aren't kept)
+awk '/^FAIL  /{n=$2; sub(/.*\//,"",n); getline r; gsub(/^ +/,"",r); print "FAIL  wasm " n ": " substr(r,1,200)}' "$out/prog.log" | head -15
 cat "$out/prog.log"
 # (an exception ends it with no FAIL line or count, which the gate's summary keeps: show its end)
 [ $rc = 0 ] || { echo "FAIL: wasm_programs.py exited $rc:"; tail -12 "$out/prog.log" | cut -c1-300 | sed "s/^/FAIL    | /"; exit 1; }
