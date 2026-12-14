@@ -1,0 +1,8 @@
+# attack: the range's end + 1 inside the loop (the end isn't the counter): still checked
+# expect: panic 5652_step_bound.vu:7
+fn main():
+  let big = arg(1, 9223372036854775807)
+  var t = 0
+  for i in big - 1..big:
+    t = big + 1 + i
+  print("{t}")

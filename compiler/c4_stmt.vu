@@ -1204,7 +1204,7 @@ fn ap_root(e: Node) -> Str:
   return "?"
 
 fn ap_mutating(m: Str) -> Bool:
-  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove"
+  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove" or m == "write_le" or m == "write_be" or m == "write"
 
 fn ap_effect_builtin(n: Str) -> Bool:
   # (eprint and exit jump out of a chunk on the pool, which runs again in order: vu_ap_effect)
@@ -2070,6 +2070,10 @@ fn match_values(var g: G, n: Node) -> Bool:
   var lines: [Int] = []
   var conds: [Str] = []
   var arms: [Int] = []
+  # (a Str arm's value: its length, text and arm number, for the dispatch on the length below)
+  var slens: [Int] = []
+  var sbodies: [Str] = []
+  var sarms: [Int] = []
   for ai in 1..n.kids.len:
     let arm = n.kids[ai]
     if arm.op != "lit":
@@ -2092,6 +2096,9 @@ fn match_values(var g: G, n: Node) -> Bool:
         strs[body] = arm.line
         if body.len == 0: cs.push(sv + "->len == 0")
         else: cs.push("(" + sv + "->len == {body.len} && memcmp(" + sv + "->data, " + cstr(body) + ", {body.len}) == 0)")
+        slens.push(body.len)
+        sbodies.push(body + "")
+        sarms.push(arms.len)
         continue
       if t == "Str": err(g, arm.line, "the match is on a Str, so its arms are text like \"a\", not numbers")
       var lo = 0
@@ -2127,6 +2134,26 @@ fn match_values(var g: G, n: Node) -> Bool:
     conds.push(join(cs, " || "))
     arms.push(ai)
   if dflt < 0: err(g, n.line, "a match on " + tn(t) + " values needs a '_' arm for the values its arms don't name")
+  if t == "Str" and slens.len >= 4:
+    # A match on a Str of 4 or more values picks its arm with a switch on the length, then compares
+    # the bytes only of the values of that length (each arm then tests the arm number, which the C
+    # compiler turns into a jump), not one length-and-bytes test after another. (With fewer values
+    # the plain tests are cheaper: 2 values measured 0.9% more instructions through the switch.)
+    let ai = tmp(&g)
+    var used: {Int: Bool} = {}
+    var cases: [Str] = []
+    for i in 0..slens.len:
+      let ln = slens[i]
+      if ln in used: continue
+      used[ln] = true
+      var tests: [Str] = []
+      for j in i..slens.len:
+        if slens[j] != ln: continue
+        if ln == 0: tests.push(ai + " = {sarms[j]};")
+        else: tests.push("if (vu_str_eq_lit(" + sv + ", " + cstr(sbodies[j]) + ", {ln})) " + ai + " = {sarms[j]};")
+      cases.push("case {ln}: " + join(tests, " else ") + " break;")
+    emit(&g, "int " + ai + " = -1; switch (" + sv + "->len) {{ " + join(cases, " ") + " default: break; }}")
+    for idx in 0..conds.len: conds[idx] = ai + " == {idx}"
   let snap = snapshot(g)
   var ends: [Snap] = []
   for idx in 0..arms.len:
@@ -2438,7 +2465,7 @@ fn plus_text(e: Node) -> Bool:
 
 # (the built-in methods of lists, strings and maps that borrow the value they're called on)
 fn spare_builtin(m: Str) -> Bool:
-  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
+  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "write_le", "write_be", "write", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
 
 # Does e use name only where it's borrowed (ok: e itself is in such a place)? A use that could keep
 # the value (move it) answers false.
@@ -4959,6 +4986,7 @@ fn rep_text(g: G, skip: Str) -> Str:
 
 # One copy of a range loop: the for line, the counter, the body.
 fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -> Bool:
+  let start = g.lines.len
   open(&g, header)
   g.loops.push(Loop([], [], n.is_par))
   push_scope(&g, true)
@@ -4975,7 +5003,422 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   let div = run_block(&g, n.kids[n.kids.len - 1])
   lp = g.loops.pop()
   close(&g)
+  rst_wrap(&g, start)
   return div
+
+# ============================================================================ restrict data pointers
+# A loop copy whose C reaches a list only through its elements ((X).data) and its length gets the
+# list's data pointer as a restrict-qualified parameter: under gcc the loop becomes the body of a
+# nested function, called right there (and inlined), with each list's (X).data replaced by vu_rp<n>:
+#   { inline void vu_rpf3(__typeof__((X).data) restrict vu_rp1, ...) { for (...) { ... vu_rp1[i] ... } }
+#     vu_rpf3((X).data, ...); }
+# so the C compiler knows that stores through one change no other list (and nothing else changes its
+# elements), and needn't check at run time that two lists don't overlap, or give up. gcc and clang
+# both ignore restrict on a local pointer (measured: the same runtime checks either way), and clang has
+# no nested functions: for any other compiler (VU_RPF 0, rt/runtime.c) vu_rp<n> is a macro for
+# ((X).data), and the C means what it did. A row of a list of lists, (*(&(Y).data[IDX])).data, counts
+# as a list when every use of Y in the loop is that one row (or its .len) and nothing changes IDX.
+# It holds in Vu: two variables never share a list's elements unless both only read them (a view,
+# `let y = s.field`, freezes what it views), a `var` argument can't appear twice in a call, closures
+# only read what they capture, rows are lists of their own, and there are no globals. In the C it's
+# checked again, by the text: every use of the list's variable (X's first name) in the loop is a
+# `(X).data` that isn't assigned or have its address taken, or a read of a `.len`; anything else
+# (passing it, &X, a push, a checked index, a tried read) leaves the variable out. So nothing in the
+# loop resizes the list and every access to its elements in the function is through the parameter.
+# The parameters of loops inside are themselves (X).data, replaced by the outer one (based on it).
+# Loops that return, jump, or change a variable declared outside them (gcc keeps those in memory)
+# aren't made functions.
+type RstUse:
+  li, a, b: Int
+  key, root, code: Str
+  bad: Bool
+  row: Str = ""   # for a row's (xss[r]).data: the key of the list of rows (xss), "" otherwise
+  idx: Str = ""   # and the row's index (a name or a number)
+
+fn rst_wrap(var g: G, start: Int):
+  if g.c_off or g.lines.len - start < 2: return
+  var uses: [RstUse] = []
+  var elem: {Str: Bool} = {}
+  for li in start..g.lines.len:
+    let ln = g.lines[li]
+    var p = ln.find(").data", 0)
+    while p >= 0:
+      let e = p + 6
+      if e >= ln.len or not is_name_char(ln[e]):
+        let q = rst_open(ln, p)
+        if q >= 0:
+          var u = RstUse(li, q, e, rst_key(ln, q + 1, p), "", ln[q + 1..p], false)
+          if u.key == "": rst_row(ln, q + 1, p, &u)
+          if u.key != "":
+            var k = e
+            while k < ln.len and ln[k] == ' ': k += 1
+            # (&(X).data[i] is an element's address; &(X).data alone is the field's)
+            let amp = q > 0 and ln[q - 1] == '&'
+            let ix = k < ln.len and ln[k] == '['
+            u.bad = rst_asgn(ln, k) or (amp and not ix)
+            if amp and ix and q > 1 and ln[q - 2] == '(' and not u.bad: elem[u.key] = true
+            var r0 = 0
+            if u.key[0] == '*': r0 = 1
+            var r1 = r0
+            while r1 < u.key.len and u.key[r1] != '.' and u.key[r1] != '[': r1 += 1
+            u.root = u.key[r0..r1]
+            uses.push(u)
+      p = ln.find(").data", p + 1)
+  if elem.len == 0: return
+  # the uses on each line
+  var by_line: {Int: [Int]} = {}
+  for ui in 0..uses.len:
+    if not (uses[ui].li in by_line): by_line[uses[ui].li] = []
+    by_line[uses[ui].li].push(ui)
+  # the roots every use of which is a good (X).data or a .len read
+  var okr: {Str: Bool} = {}
+  for u in uses:
+    if u.key in elem and not (u.root in okr): okr[u.root] = rst_root_ok(g, start, u.root, uses, by_line)
+  # rows: a list of rows (Y) whose every use is inside one row's (Y[IDX]).data, all with the same
+  # IDX, which nothing in the loop changes (or a read of that row's .len)
+  var row_ok: {Str: Bool} = {}
+  for u in uses:
+    if u.row != "" and okr.get(u.root, false) and not (u.row in row_ok): row_ok[u.row] = rst_rows_ok(g, start, u.row, u.idx, uses, by_line)
+  # what's replaced: the good keys' uses not inside another one replaced
+  var take: [Bool] = []
+  for u in uses:
+    var t = okr.get(u.root, false) and (u.row == "" or row_ok.get(u.row, false))
+    take.push(t)
+  for ui in 0..uses.len:
+    if take[ui]:
+      for vi in by_line[uses[ui].li]:
+        if vi != ui and take[vi] and uses[vi].a <= uses[ui].a and uses[ui].b <= uses[vi].b and (uses[vi].a < uses[ui].a or uses[ui].b < uses[vi].b):
+          take[ui] = false
+  var names: {Str: Str} = {}
+  var params = ""
+  var args = ""
+  var macros = ""
+  var undefs = ""
+  for ui in 0..uses.len:
+    let u = uses[ui]
+    if take[ui] and not (u.key in names):
+      g.rpn += 1
+      let nm = "vu_rp{g.rpn}"
+      names[u.key] = nm
+      if params != "":
+        params += ", "
+        args += ", "
+      params += "__typeof__((" + u.code + ").data) restrict " + nm
+      args += "(" + u.code + ").data"
+      macros += "#define " + nm + " ((" + u.code + ").data)\n"
+      undefs += "#undef " + nm + "\n"
+  if params == "": return
+  # the loop's first line and its last ("}")
+  var h = start
+  while h < g.lines.len and g.lines[h].lstrip().startswith("#"): h += 1
+  let last = g.lines.len - 1
+  if h >= last or g.lines[last].strip() != "}}": return
+  # (the loop becomes a function's body: nothing in it may return or jump out)
+  for li in start..g.lines.len:
+    let ln = g.lines[li]
+    for w in ["return", "goto"]:
+      var r = ln.find(w, 0)
+      while r >= 0:
+        if rst_token(ln, r, r + w.len): return
+        r = ln.find(w, r + 1)
+  # each line's uses, replaced from its end back (uses on a line are in order of where they end,
+  # and those taken don't overlap), in a copy first
+  var out: [Str] = []
+  for li in start..g.lines.len: out.push(g.lines[li] + "")
+  var i = uses.len - 1
+  while i >= 0:
+    if take[i]:
+      let u = uses[i]
+      let k = u.li - start
+      let ln = out[k] + ""
+      out[k] = ln[0..u.a] + names[u.key] + ln[u.b..ln.len]
+    i -= 1
+  # (gcc keeps the variables a nested function changes in its caller's frame, in memory, even once
+  # inlined: a sum into one isn't vectorized. Only loops that change nothing declared outside them
+  # but the lists' elements.)
+  if not rst_writes_inside(out): return
+  for k in 0..out.len: g.lines[start + k] = out[k] + ""
+  g.rpn += 1
+  let fname = "vu_rpf{g.rpn}"
+  g.lines[h] = "{{\n#if VU_RPF\n__attribute__((always_inline)) inline void " + fname + "(" + params + ") {{\n#else\n" + macros + "#endif\n" + g.lines[h]
+  g.lines[last] = g.lines[last] + "\n#if VU_RPF\n}} " + fname + "(" + args + ");\n#else\n" + undefs + "#endif\n}}"
+
+# Whether the C lines change only variables declared in them and elements through vu_rp pointers:
+# the target of every assignment (=, op=, ++, --) and every & is a name declared in the lines (two
+# names in a row, or after a comma in such a declaration) or starts with vu_rp.
+fn rst_writes_inside(lines: [Str]) -> Bool:
+  var decl: {Str: Bool} = {}
+  for ln in lines:
+    var i = 0
+    var prev = ""
+    var in_decl = false
+    var depth = 0
+    while i < ln.len:
+      let c = ln[i]
+      if is_name_start(c):
+        var j = i
+        while j < ln.len and is_name_char(ln[j]): j += 1
+        let w = ln[i..j]
+        if prev != "" and prev != "return" and prev != "else" and prev != "case" and prev != "sizeof" and prev != "do" and prev != "goto":
+          decl[w] = true
+          in_decl = true
+        elif in_decl and depth == 0 and i > 0 and rst_prev_char(ln, i) == ',': decl[w] = true
+        prev = w + ""
+        i = j
+        continue
+      if is_digit(c):
+        while i < ln.len and (is_name_char(ln[i]) or ln[i] == '.'): i += 1
+        prev = ""
+        continue
+      if c == '(' or c == '[' or c == '{': depth += 1
+      elif c == ')' or c == ']' or c == '}': depth -= 1
+      elif c == ';':
+        in_decl = false
+        depth = 0
+      if c != ' ' and c != '*' and c != '\t': prev = ""
+      i += 1
+  for ln in lines:
+    if ln.lstrip().startswith("#"): continue
+    var i = 0
+    while i < ln.len:
+      let c = ln[i]
+      var target = -1
+      if c == '&' and i + 1 < ln.len and ln[i + 1] != '&' and (i == 0 or ln[i - 1] != '&'):
+        # (& as an address, not a bitwise and: after an operator or a bracket)
+        let pc = rst_prev_char(ln, i)
+        if pc == '(' or pc == ',' or pc == '=' or pc == ' ' or pc == '{' or pc == ';' or pc == '?' or pc == ':':
+          var j = i + 1
+          while j < ln.len and (ln[j] == '(' or ln[j] == '*' or ln[j] == ' '): j += 1
+          target = j
+      elif rst_asgn(ln, i) and (c != '=' or i == 0 or not (ln[i - 1] == '=' or ln[i - 1] == '!' or ln[i - 1] == '<' or ln[i - 1] == '>' or ln[i - 1] == '+' or ln[i - 1] == '-' or ln[i - 1] == '*' or ln[i - 1] == '/' or ln[i - 1] == '%' or ln[i - 1] == '&' or ln[i - 1] == '|' or ln[i - 1] == '^')):
+        if (c == '+' or c == '-') and i + 1 < ln.len and ln[i + 1] == c:
+          # x++ or ++x
+          var b = i - 1
+          while b >= 0 and ln[b] == ' ': b -= 1
+          if b >= 0 and (is_name_char(ln[b]) or ln[b] == ')' or ln[b] == ']'): target = rst_lv_start(ln, b)
+          else:
+            var j = i + 2
+            while j < ln.len and (ln[j] == '(' or ln[j] == '*' or ln[j] == ' '): j += 1
+            target = j
+          i += 1
+        else:
+          var b = i - 1
+          while b >= 0 and ln[b] == ' ': b -= 1
+          if b >= 0: target = rst_lv_start(ln, b)
+          else: return false
+          if c != '=': i += 1
+      if target >= 0:
+        if target >= ln.len or not is_name_start(ln[target]): return false
+        var j = target
+        while j < ln.len and is_name_char(ln[j]): j += 1
+        let w = ln[target..j]
+        if not (w in decl) and not w.startswith("vu_rp"): return false
+      i += 1
+  return true
+
+# The last character before position i that isn't a space ('\0' if none).
+fn rst_prev_char(ln: Str, i: Int) -> Byte:
+  var b = i - 1
+  while b >= 0 and ln[b] == ' ': b -= 1
+  if b < 0: return '\0'
+  return ln[b]
+
+# Where the place ending at position b starts: back over names, fields (. and ->), indexes and
+# parenthesized parts, to its first name (past the opening parentheses and * before it).
+fn rst_lv_start(ln: Str, b: Int) -> Int:
+  var j = b
+  while j >= 0:
+    if ln[j] == ')' or ln[j] == ']':
+      let o = rst_open(ln, j)
+      if o < 0: return -1
+      j = o - 1
+    elif is_name_char(ln[j]):
+      while j >= 0 and is_name_char(ln[j]): j -= 1
+    elif ln[j] == '.': j -= 1
+    elif ln[j] == '>' and j > 0 and ln[j - 1] == '-': j -= 2
+    else: break
+  # (the place's first character: the outermost "(", then its own first name)
+  var k = j + 1
+  while k <= b and (ln[k] == '(' or ln[k] == '*' or ln[k] == ' ' or ln[k] == '&'): k += 1
+  return k
+
+# The index of the parenthesis that ")" at p closes, or -1.
+fn rst_open(ln: Str, p: Int) -> Int:
+  var d = 0
+  var j = p
+  while j >= 0 and p - j < 400:
+    if ln[j] == ')' or ln[j] == ']': d += 1
+    elif ln[j] == '(' or ln[j] == '[':
+      d -= 1
+      if d == 0: return j
+    j -= 1
+  return -1
+
+# The index of the bracket that "(" or "[" at p opens, or -1.
+fn rst_close(ln: Str, p: Int, end: Int) -> Int:
+  var d = 0
+  var j = p
+  while j < end:
+    if ln[j] == '(' or ln[j] == '[': d += 1
+    elif ln[j] == ')' or ln[j] == ']':
+      d -= 1
+      if d == 0: return j
+    j += 1
+  return -1
+
+# ln[a..b] without its parentheses when it's a variable (named v_...), (*v_...), and fields of either,
+# parenthesized any way: "*v_ps.f_x" for (*v_ps).f_x; else "".
+fn rst_key(ln: Str, a: Int, b: Int) -> Str:
+  var out = ""
+  var i = a
+  var start = true
+  while i < b:
+    let c = ln[i]
+    if c == '(':
+      if i > a and (is_name_char(ln[i - 1]) or ln[i - 1] == ')'): return ""
+    elif c == ')': out += ""
+    elif c == '*':
+      # ((*v_p) or *v_p alone: the variable is the pointer, not a field of it)
+      if not start or not (i == a or ln[i - 1] == '('): return ""
+      var j = i + 1
+      while j < b and is_name_char(ln[j]): j += 1
+      if not (j == b or ln[j] == ')'): return ""
+      out += "*"
+    elif c == '.':
+      if out.len == 0 or not (i + 1 < b and is_name_start(ln[i + 1])): return ""
+      out += "."
+      start = false
+    elif is_name_char(c):
+      var j = i
+      while j < b and is_name_char(ln[j]): j += 1
+      let w = ln[i..j]
+      if start:
+        if not w.startswith("v_"): return ""
+        start = false
+      elif out.len == 0 or out[out.len - 1] != '.': return ""
+      out += w
+      i = j
+      continue
+    else: return ""
+    i += 1
+  if start or out.len == 0: return ""
+  return out
+
+# ln[a..b] as a row of a list of rows, *(&(Y).data[IDX]) parenthesized any way, with Y as rst_key
+# takes it and IDX a name or a number: u's key, row and idx set; else u unchanged.
+fn rst_row(ln: Str, a: Int, b: Int, var u: RstUse):
+  var i = a
+  var j = b
+  while i < j and ln[i] == '(' and rst_close(ln, i, j) == j - 1:
+    i += 1
+    j -= 1
+  if j - i < 8 or ln[i] != '*' or ln[i + 1] != '(' or rst_close(ln, i + 1, j) != j - 1 or ln[i + 2] != '&' or ln[i + 3] != '(': return
+  let m = rst_close(ln, i + 3, j)
+  if m < 0: return
+  let yk = rst_key(ln, i + 4, m)
+  if yk == "" or m + 7 > j or ln[m + 1..m + 7] != ".data[": return
+  let e = rst_close(ln, m + 6, j)
+  if e != j - 2: return
+  let idx = ln[m + 7..e]
+  if idx.len == 0: return
+  for ci in 0..idx.len:
+    if not is_name_char(idx[ci]): return
+  u.key = yk + "[" + idx + "]"
+  u.row = yk + ""
+  u.idx = idx + ""
+
+# Whether the C at k (after a place) assigns to it: = (not ==), op=, ++ or --.
+fn rst_asgn(ln: Str, k: Int) -> Bool:
+  if k >= ln.len: return false
+  let c = ln[k]
+  let c1 = ln[k + 1] if k + 1 < ln.len else ' '
+  if c == '=': return c1 != '='
+  if (c == '+' or c == '-') and (c1 == c or c1 == '='): return true
+  if (c == '*' or c == '/' or c == '%' or c == '|' or c == '&' or c == '^') and c1 == '=': return true
+  if (c == '<' or c == '>') and c1 == c: return k + 2 < ln.len and ln[k + 2] == '='
+  return false
+
+# Whether ln[r] starts the name at [r, e) on its own (not part of a longer name).
+fn rst_token(ln: Str, r: Int, e: Int) -> Bool:
+  return (r == 0 or not is_name_char(ln[r - 1])) and (e >= ln.len or not is_name_char(ln[e]))
+
+# Whether every use of the C name root in the lines from start is inside a use that isn't bad, or
+# reads a .len through it.
+fn rst_root_ok(g: G, start: Int, root: Str, uses: [RstUse], by_line: {Int: [Int]}) -> Bool:
+  for li in start..g.lines.len:
+    let ln = g.lines[li]
+    var r = ln.find(root, 0)
+    if r < 0: continue
+    if ln.lstrip().startswith("#"): return false
+    let has = li in by_line
+    while r >= 0:
+      let e = r + root.len
+      if rst_token(ln, r, e):
+        # (inside a use: every use around it, out to the outermost, must be good)
+        var inside = false
+        if has:
+          for ui in by_line[li]:
+            if uses[ui].a <= r and r < uses[ui].b:
+              if uses[ui].bad: return false
+              inside = true
+        if not inside and not rst_len_read(ln, r, e): return false
+      r = ln.find(root, r + 1)
+  return true
+
+# Whether the uses of list of rows y are all inside a row of y with index idx (or read that row's
+# .len), and idx (a name) isn't changed in the lines from start.
+fn rst_rows_ok(g: G, start: Int, y: Str, idx: Str, uses: [RstUse], by_line: {Int: [Int]}) -> Bool:
+  for li, ids in by_line:
+    let ln = g.lines[li]
+    for ui in ids:
+      let u = uses[ui]
+      if u.row == y:
+        if u.idx != idx or u.bad: return false
+      elif u.key == y:
+        var in_row = false
+        for vi in ids:
+          if uses[vi].row == y and uses[vi].a < u.a and u.b <= uses[vi].b: in_row = true
+        if not in_row:
+          # ((*(&(Y).data[IDX])).len)
+          if u.a < 2 or ln[u.a - 1] != '&' or u.b >= ln.len or ln[u.b] != '[': return false
+          let c = rst_close(ln, u.b, ln.len)
+          if c < 0 or ln[u.b + 1..c] != idx: return false
+          if not rst_len_read(ln, c + 1, c + 1): return false
+  if is_digit(idx[0]): return true
+  for li in start..g.lines.len:
+    let ln = g.lines[li]
+    var r = ln.find(idx, 0)
+    while r >= 0:
+      let e = r + idx.len
+      if rst_token(ln, r, e):
+        var k = e
+        while k < ln.len and ln[k] == ' ': k += 1
+        if rst_asgn(ln, k): return false
+        var b = r - 1
+        while b >= 0 and ln[b] == ' ': b -= 1
+        if b >= 0 and (ln[b] == '&' or (b > 0 and (ln[b] == '+' or ln[b] == '-') and ln[b - 1] == ln[b])): return false
+      r = ln.find(idx, r + 1)
+  return true
+
+# Whether the name at [r, e) is the start of a place ending in .len that's read: not assigned, its
+# address not taken.
+fn rst_len_read(ln: Str, r: Int, e: Int) -> Bool:
+  var j = e
+  var last = ""
+  while j < ln.len:
+    if ln[j] == ')': j += 1
+    elif ln[j] == '.' and j + 1 < ln.len and is_name_start(ln[j + 1]):
+      var k = j + 1
+      while k < ln.len and is_name_char(ln[k]): k += 1
+      last = ln[j + 1..k]
+      j = k
+    else: break
+  if last != "len": return false
+  while j < ln.len and ln[j] == ' ': j += 1
+  if rst_asgn(ln, j): return false
+  var b = r - 1
+  while b >= 0 and (ln[b] == '(' or ln[b] == '*' or ln[b] == ' '): b -= 1
+  return b < 0 or ln[b] != '&'
 
 # ============================================================================ loop versioning
 # A loop may be generated more than once, the copy chosen when it runs:
@@ -6856,11 +7299,12 @@ fn spec_name_ok(tok: Str) -> Bool:
   if tok == "VU_UNROLL16": return true
   # (gather prefetches, gpf_plan: they read only lists the loop reads, checked, and change nothing)
   if tok.startswith("VU_GPF"): return true
+  if tok.startswith("vu_rp") or tok.startswith("VU_RPF"): return true
   if tok.startswith("vu_vf") or tok == "vu_len" or tok == "vu_imin" or tok == "vu_imax" or tok == "vu_fmin" or tok == "vu_fmax": return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
 fn spec_call_ok(tok: Str) -> Bool:
-  return tok == "if" or tok == "for" or tok == "while" or tok == "return" or tok == "sizeof" or tok == "sqrt" or tok == "fma" or tok == "fabs" or tok == "INT64_C" or tok == "__builtin_add_overflow"
+  return tok == "if" or tok == "for" or tok == "__typeof__" or tok == "__attribute__" or tok == "while" or tok == "return" or tok == "sizeof" or tok == "sqrt" or tok == "fma" or tok == "fabs" or tok == "INT64_C" or tok == "__builtin_add_overflow"
 
 # ---- which code can be tried: types of the scalars a body computes with ("" when it does anything else)
 

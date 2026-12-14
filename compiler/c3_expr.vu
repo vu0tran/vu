@@ -398,7 +398,7 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
         if g.variants[f.name] in g.gtype_nodes: return ""
         return g.variants[f.name] + ""
       if f.name == "str": return "Str"
-      if f.name == "sqrt" or f.name == "fma" or f.name == "float": return "Float"
+      if f.name == "sqrt" or f.name == "fma" or f.name == "float" or f.name == "float_from_bits" or f.name == "float_from_bits32": return "Float"
       if f.name == "arg" and e.kids.len == 3 and probe_type(&g, e.kids[2].kids[0]) == "Str": return "Str"
       if f.name == "int" or f.name == "arg" or f.name == "ord": return "Int"
       if f.name == "chr" or (is_crypto_builtin(f.name) and lookup(g, f.name) < 0): return "Str"
@@ -1119,6 +1119,7 @@ fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
 # a check that could fail: each mark is a consequence of the test the loop itself just made.
 fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
   var out: {Int: Int} = {}
+  lr_facts(body, params, &out)
   let loops = lt_has_loop(body)
   let slices = lt_has_slice(body)
   if not loops and not slices: return out
@@ -1137,6 +1138,114 @@ fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
     if body.k == "block": gd_block(body, binds, lam, &f, &l, &out)
     if loops: so_find(body, body, binds, lam, &out)
   return out
+
+# ---- Step facts: what a comparison proves about a step of 1
+# Where `x < e` holds (x an Int local or parameter bound once in the function and named in no
+# closure; e anything), x + 1 can't overflow: x < e <= the largest Int. Where `e < x` holds, x - 1
+# can't: x > e >= the smallest Int. (`x > e` and `e > x` the same, turned around.) Such a test holds
+# at the start of a `while` loop's body and of an `if`'s then-block, when it is the condition or one
+# part of an `and` chain the condition is, and stays true along the block, statement by statement,
+# until x is assigned (lt_stmt's walk: a branch that leaves doesn't reach what follows it; a loop or
+# any other statement that may assign x ends it). `x += 1` (`x -= 1`) there is marked 2, as lt_stmt
+# marks `i += 1` under i < X.len, and so is an expression `x + 1` (`x - 1`): made without a check. e
+# may change: x stays below (above) the value e had when tested. A range loop `for i in a..e` (no ..=,
+# no by, not par, its body binding no other i) holds i < e at the start of its body the same way.
+# Nothing else here removes a check.
+fn lr_facts(body: Node, params: [Param], var out: {Int: Int}):
+  if not lr_has_step(body): return
+  var binds: {Str: Int} = {}
+  var lets: {Str: Bool} = {}
+  var lam: {Str: Bool} = {}
+  for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
+  lt_binds(body, &binds, &lets, &lam, false)
+  lr_find(body, binds, lam, &out)
+
+# (any `x += 1`, `x -= 1`, `x + 1` or `x - 1` on a name)
+fn lr_has_step(e: Node) -> Bool:
+  if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): return true
+  if e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): return true
+  for c in e.kids:
+    if lr_has_step(c): return true
+  return false
+
+fn lr_one(e: Node) -> Bool:
+  return e.k == "int" and not e.big and e.ival == 1
+
+fn lr_find(e: Node, binds: {Str: Int}, lam: {Str: Bool}, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  var c = -1
+  var b = -1
+  if k == "while" and e.kids.len == 2: c = 0
+  if k == "if" and not e.flag2 and (e.kids.len == 2 or e.kids.len == 3) and e.kids[1].k == "block": c = 0
+  if c == 0:
+    # (names and directions: "+" x + 1 is safe, "-" x - 1 is)
+    var fs: [Str] = []
+    lr_cond(e.kids[0], &fs)
+    for f in fs:
+      let v = f[1..f.len]
+      if binds.get(v, 0) == 1 and not (v in lam) and v.find("__") < 0 and not lt_assigns(e.kids[0], v):
+        lr_block(e.kids[1], v, f[0..1], 1, &out)
+  if k == "range" and e.kids.len == 3 and not e.flag and not e.flag2 and not e.is_par:
+    # (the counter is the loop's own variable, which other loops may name too: the body must not bind
+    # the name again)
+    let v = e.name
+    var inner: {Str: Int} = {}
+    var il: {Str: Bool} = {}
+    var ic: {Str: Bool} = {}
+    lt_binds(e.kids[2], &inner, &il, &ic, false)
+    if inner.get(v, 0) == 0 and not (v in lam) and v.find("__") < 0: lr_block(e.kids[2], v, "+", 1, &out)
+  for kid in e.kids: lr_find(kid, binds, lam, &out)
+
+# Marks `v + 1` ("+") or `v - 1` ("-") in e, where the test holds all through e
+fn lr_mark(e: Node, v: Str, d: Str, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "bin" and e.op == d and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == v and lr_one(e.kids[1]): out[e.id] = 2
+  for c in e.kids: lr_mark(c, v, d, &out)
+
+fn lr_cond(c: Node, var fs: [Str]):
+  if c.k != "bin" or c.kids.len != 2: return
+  if c.op == "and":
+    lr_cond(c.kids[0], &fs)
+    lr_cond(c.kids[1], &fs)
+    return
+  var lo = -1
+  if c.op == "<": lo = 0
+  elif c.op == ">": lo = 1
+  if lo < 0: return
+  # (the smaller side may step up, the larger down)
+  if c.kids[lo].k == "name": fs.push("+" + c.kids[lo].name)
+  if c.kids[1 - lo].k == "name": fs.push("-" + c.kids[1 - lo].name)
+
+fn lr_block(b: Node, v: Str, d: Str, st0: Int, var out: {Int: Int}) -> Int:
+  if b.k != "block": return lr_stmt(b, v, d, st0, &out)
+  var st = st0
+  for s in b.kids: st = lr_stmt(s, v, d, st, &out)
+  return st
+
+# st: 1 where the test holds, 0 where it may not, 2 where the code can't be reached (as lt_stmt)
+fn lr_stmt(s: Node, v: Str, d: Str, st: Int, var out: {Int: Int}) -> Int:
+  if st == 2: return 2
+  let k = s.k
+  if k == "break" or k == "continue": return 2
+  if k == "block": return lr_block(s, v, d, st, &out)
+  if k == "if" and not s.flag2 and (s.kids.len == 2 or s.kids.len == 3) and s.kids[1].k == "block" and not lt_assigns(s.kids[0], v):
+    if st == 1: lr_mark(s.kids[0], v, d, &out)
+    let a = lr_block(s.kids[1], v, d, st, &out)
+    var b = st
+    if s.kids.len == 3: b = lr_block(s.kids[2], v, d, st, &out)
+    return lt_join(a, b)
+  if lt_assigns(s, v):
+    if st == 1 and k == "assign" and s.kids.len == 2 and s.kids[0].k == "name" and s.kids[0].name == v and not lt_assigns(s.kids[1], v):
+      # (the right side is computed before x changes)
+      lr_mark(s.kids[1], v, d, &out)
+      if s.op == d + "=" and lr_one(s.kids[1]): out[s.id] = 2
+    return 0
+  # (x doesn't change in s)
+  if st == 1: lr_mark(s, v, d, &out)
+  if k == "return" or k == "fail": return 2
+  return st
 
 fn lt_has_slice(e: Node) -> Bool:
   if e.k == "slice": return true
@@ -1888,6 +1997,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
         var f = "vu_has_i64"
         if et == "Float": f = "vu_has_f64"
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + f + "(" + lv + "->data, " + lv + "->len, " + xv + "); }})"
+      # (Bytes and Bools, one byte each: memchr, vu_has_u8)
+      if et == "Byte" or et == "Bool":
+        scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " vu_has_u8(" + lv + "->data, " + lv + "->len, (uint8_t)" + xv + "); }})"
       # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
       let lx = lix_of(g, e.kids[1])
       if lx != "":
@@ -1986,7 +2098,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if sm >= 0 and sm < 64: x = "((int64_t)((uint64_t)" + l + " >> " + r + "))"
     else: x = int_call(&g, "vu_shru", l, r, e.line)
     fname = "-"
-  if fname != "" and fname != "-" and lt == "Int" and res == "Int" and g.plain_idx.get(e.id, "") == "#":
+  if fname != "" and fname != "-" and lt == "Int" and res == "Int" and (g.plain_idx.get(e.id, "") == "#" or ((op == "+" or op == "-") and g.lt_ids.get(e.id, 0) == 2)):
     # can't overflow (rprove in c4_stmt.vu): a plain C operation
     # (an operand may be a C int literal: the operation is made in 64 bits)
     if op == "<<": x = "((int64_t)((uint64_t)" + l + " << " + r + "))"
@@ -2659,7 +2771,7 @@ fn builtin_type_msg(n: Str) -> Str:
 # Whether name is one of the built-in methods of values of kind kd (those come first).
 fn builtin_method(kd: Str, name: Str) -> Bool:
   if kd == "str": return is_str_method(name) or name == "reserve" or name == "read_le" or name == "read_be"
-  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
+  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "write_le" or name == "write_be" or name == "write" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
   if kd == "map": return name == "get" or name == "remove"
   return false
 
@@ -2760,6 +2872,9 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     if fname == "copy_within": return copy_within_call(&g, e)
     if fname == "take_str": return take_str_call(&g, e)
     if fname == "read_le" or fname == "read_be": return read_int_call(&g, e, fname)
+    if fname == "write_le" or fname == "write_be": return write_int_call(&g, e, fname)
+    if fname == "write":
+      if probe_type(&g, f.kids[0]) == "[Byte]": return write_bytes_call(&g, e)
     if is_str_method(fname): return str_method(&g, e)
     if fname == "sort": return sort_method(&g, e)
     if fname == "sift_up" or fname == "sift_down":

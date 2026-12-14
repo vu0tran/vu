@@ -1,0 +1,19 @@
+# attack: values handed straight to a waiting receiver still count it as able to run, and when both tasks end up waiting the deadlock is still reported
+# expect: panic deadlock: every task is waiting on a channel, and none can be woken
+fn worker(own c: Chan[Int], own back: Chan[Int]):
+  var total = 0
+  for i in 0..1000:
+    total += c.recv() else 0
+  back.send(total)
+  let never = c.recv() else 0
+  back.send(never)
+
+fn main() throws:
+  let c: Chan[Int] = chan(1)
+  let back: Chan[Int] = chan(1)
+  spawn worker(c, back)
+  for i in 0..1000:
+    c.send(i)
+  let t = back.recv()?
+  let u = back.recv()?
+  print("{t} {u}")

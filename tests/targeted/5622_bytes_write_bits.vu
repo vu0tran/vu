@@ -1,0 +1,27 @@
+# attack: write_le/write_be byte orders, negative values truncated to n bytes, a list written to itself (bs.write(bs)), Str and [Byte] sources; Float bits() and bits32() for zeros, subnormals, rounding past float32's largest, against Python struct
+# expect: output OK
+fn hex(bs: [Byte]) -> Str:
+  var s = ""
+  for b in bs: s += "0123456789abcdef"[int(b) >> 4..(int(b) >> 4) + 1] + "0123456789abcdef"[int(b) & 15..(int(b) & 15) + 1]
+  return s
+
+fn main():
+  var w: [Byte] = []
+  w.write_le(0x0102030405060708, 8)
+  w.write_be(0x0102030405060708, 8)
+  w.write_le(-2, 3)
+  w.write_be(-2, 3)
+  w.write_le(258, 1)
+  w.write_be(0xABCD, 2)
+  w.write("hé")
+  let more: [Byte] = [9, 8]
+  w.write(more)
+  w.write(w)
+  var ok = hex(w) == "08070605040302010102030405060708fefffffffffe02abcd68c3a9090808070605040302010102030405060708fefffffffffe02abcd68c3a90908"
+  let xs = [0.0, -0.0, 1.5, -2.25, 1e308, 5e-324, 1.0 / 3.0, 3.4028235677973366e38, 3.4028235677973362e38, 1e300, -1e39, 1.401298464324817e-45, 7e-46]
+  let b64 = [0, -9223372036854775807 - 1, 4609434218613702656, -4611123068473966592, 9214871658872686752, 1, 4599676419421066581, 5183643170835005440, 5183643170835005439, 9094988921128908188, -4033111420850910691, 3936146074321813504, 3931634128487552362]
+  let b32 = [0, 2147483648, 1069547520, 3222274048, 2139095040, 0, 1051372203, 2139095040, 2139095039, 2139095040, 4286578688, 1, 0]
+  for i in 0..xs.len:
+    if xs[i].bits() != b64[i] or xs[i].bits32() != b32[i] or float_from_bits(b64[i]) != xs[i]: ok = false
+  if float_from_bits32(1069547520) != 1.5 or float_from_bits32(1051372203) != 0.3333333432674408: ok = false
+  print("OK" if ok else "BAD")

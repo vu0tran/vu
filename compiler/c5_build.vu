@@ -299,7 +299,7 @@ fn etext(g: G, n: Str) -> Str:
       let ft = fs[i].ty
       if ft == "Str": parts.push("vu_str_cat_bytes(&s, " + fv + ".data, " + fv + ".len);")
       elif ft == "Int" or ft == "Byte": parts.push("vu_str_cat_int(&s, (long long)" + fv + ");")
-      elif ft == "Float": parts.push("{{ char b[40]; const char *q = vu_shortest(" + fv + ", b); vu_str_cat_bytes(&s, (const uint8_t *)q, (int64_t)strlen(q)); }}")
+      elif ft == "Float": parts.push("vu_str_cat_float(&s, " + fv + ");")
       elif ft == "Bool": parts.push("vu_str_cat_bytes(&s, (const uint8_t *)(" + fv + " ? \"true\" : \"false\"), " + fv + " ? 4 : 5);")
       else: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\"...\", 3);")
     if fs.len > 0: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\")\", 1);")
@@ -508,12 +508,15 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # (and the names it makes for C of its own: fname_seq)
   let s_fcur = g.fcur
   let s_fseq = g.fseq
+  let s_rpn = g.rpn
   # (a copy of a function, generated under its name, numbered after it: name__2; no name has a '__' and
   # digits)
   let ng = g.fgen.get(name, 0) + 1
   g.fgen[name] = ng
   g.fcur = name + ("" if ng == 1 else "__{ng}")
   g.fseq = 0
+  # (vu_rp<n> counted in each function: the same names whatever order build's queue makes them in)
+  g.rpn = 0
   let params = copy_params(g.fns[name].params)
   let ret = g.fns[name].ret
   g.lines = []
@@ -684,6 +687,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.ffi_ck = s_ffi
   g.fcur = s_fcur
   g.fseq = s_fseq
+  g.rpn = s_rpn
   # (vu check throws the C away, never reading a function's body: the lines aren't joined)
   if g.c_off:
     g.bodies.push("")
@@ -825,7 +829,16 @@ fn ref_pats(ids: {Str: Int}) -> [Str]:
   return r
 
 fn c_fn_name(sig: Str) -> Str:
-  let p = sig.find("(", 0)
+  # (past any __attribute__((...)) first: a par loop's body is declared noinline, and its name read as
+  # "__attribute__" kept it out of ffi_reach's graph, so C called in it was never checked)
+  var from = 0
+  var at = sig.find("__attribute__((", 0)
+  while at >= 0:
+    let e = sig.find("))", at)
+    if e < 0: return ""
+    from = e + 2
+    at = sig.find("__attribute__((", from)
+  let p = sig.find("(", from)
   if p <= 0: return ""
   var a = p
   while a > 0 and is_name_char(sig[a - 1]): a -= 1
@@ -3565,8 +3578,10 @@ fn pcheck(var g: G, items: [Node]) -> Int:
     his.push(qi)
   var res: [PRes] = []
   for i in 0..np * PCHK_GAP: res.push(PRes([], [], [], [], [], [], [], [], []))
+  let files = cut_files(&g)
   for i in 0..np * PCHK_GAP:
     if i % PCHK_GAP == 0: res[i] = pchk_part(g, items, los[i / PCHK_GAP], his[i / PCHK_GAP])
+  uncut_files(&g, files)
   for k in 0..np:
     var r = PRes([], [], [], [], [], [], [], [], [])
     swap(&r, &res[k * PCHK_GAP])
@@ -3688,6 +3703,8 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.scache = {}
   if not w.c_later: w.ety = {}
   w.files = []
+  w.ftext = []
+  w.fstart = []
   w.psigs = {}
   w.fdefs = {}
   w.fn_nodes = {}
@@ -3766,10 +3783,12 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   let s0 = g.synth
   var pre: [PreFn] = []
   swap(&pre, &g.pre)
+  let files = cut_files(&g)
   for i in 0..npt * PCHK_GAP:
     if i % PCHK_GAP == 0:
       let k = i / PCHK_GAP
       res[i] = pb_part(g, pre, items, parts[k], s0 - (k + 1) * (1 << 40), g.np_nid + k * (1 << 26), 0 if nnl == 0 else (1 if k == np else 2))
+  uncut_files(&g, files)
   var rs: [PBRes] = []
   for k in 0..npt:
     var r = PBRes([], [], [], [])
@@ -4094,7 +4113,9 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   out.push(rt_runtime())
   # (a par for in C built without Vu's pool, -DVU_PAR, as bootstrap.sh builds the compiler's own seed
   # with a plain cc command: its chunks run in order on the calling thread)
-  if g.uses_par and not g.par_omp: out.push("#if !defined(VU_PAR) && !defined(_OPENMP)\ntypedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\nstatic inline void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{ (void)top; if (ck == 0) ck = 1; for (uint64_t lo = 0; lo < cnt; lo += ck) fn(ctx, lo, cnt - lo > ck ? lo + ck : cnt); }}\n#endif")
+  # (also under -fopenmp without -DVU_PAR, as the differential suite's audit compiles: the runtime's VU_PAR
+  # block is off there too, and without this vu_par_run had no declaration)
+  if g.uses_par and not g.par_omp: out.push("#if !defined(VU_PAR) || defined(_OPENMP)\ntypedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\nstatic inline void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{ (void)top; if (ck == 0) ck = 1; for (uint64_t lo = 0; lo < cnt; lo += ck) fn(ctx, lo, cnt - lo > ck ? lo + ck : cnt); }}\n#endif")
   if g.uses_case: out.push(rt_case())
   if g.uses_norm: out.push(rt_norm())
   if g.uses_crypto: out.push(rt_crypto())
@@ -6699,9 +6720,12 @@ fn memo_pass(var g: G, items: [Node]):
     let call = "fn_" + name + "__mb(" + join(args, ", ") + ")"
     var kb = "0"
     if kbytes.len > 0: kb = join(kbytes, " + ")
-    let hcode = "vu_h = 0x243F6A8885A308D3ull; " + join(hash, " ") + " vu_h = vu_am_fin(vu_h);"
+    # (from 0, and one multiplier for every step: each other constant is 4 instructions on arm64)
+    let hcode = "vu_h = 0; " + join(hash, " ") + " vu_h = vu_am_fin(vu_h);"
     var front = ""   # the wrapper fn_f: what goes straight to the body, else vu_amw_f
-    var w = ""       # vu_amw_f: the cache (or the counting)
+    var w = ""       # vu_amw_f: the cache's lookup (or the counting)
+    var msig = ""    # vu_amm_f: a miss (none in training)
+    var mbody = ""
     if train:
       var sr = "0"
       if sret: sr = "1"
@@ -6800,23 +6824,41 @@ fn memo_pass(var g: G, items: [Node]):
       var cond = "__builtin_expect(__atomic_load_n(&vu_amo_" + name + ", __ATOMIC_RELAXED), 0) || vu_am_deep()"
       if kbytes.len > 0: cond += " || " + kb + " > {maxkey}"   # (a key this big: not worth hashing and keeping)
       front = "    if (" + cond + ") return " + call + ";\n"
+      # vu_amw_f: the lookup, a hit returned from a function that saves nothing (a leaf); a miss goes on
+      # to vu_amm_f with the hash, which makes the cache, calls the body and keeps its value. (One
+      # function had every miss's registers saved and restored on every hit too: 12 instructions of a
+      # hit's 60.) A hit counts hits, a miss counts misses (vu_am_window adds them).
       w = "    uint64_t " + hcode + "\n"
       if scoped: w = "    uint64_t vu_gn = vu_am_gcur;\n" + w
-      w += "    " + c + " *vu_c = vu_amt_" + name + ";\n    if (__builtin_expect(!vu_c, 0) && !(vu_c = vu_amn_" + name + "())) return " + call + ";\n"
-      w += "    " + e + " *vu_e = vu_c->e + ((vu_h >> 1) & vu_c->hd.mask) * 4;\n    vu_c->hd.look++;\n"
-      w += "    for (int vu_w = 0; vu_w < 4; vu_w++)\n        if (" + eq + ") {{ vu_e[vu_w].ref = 1; vu_c->hd.hit++; return " + hit + "; }}\n"
+      var mx = "vu_h"
+      if scoped: mx += ", vu_gn"
+      let mcall = "vu_amm_" + name + "(" + join(args, ", ") + (", " if args.len > 0 else "") + mx + ")"
+      w += "    " + c + " *vu_c = vu_amt_" + name + ";\n    if (__builtin_expect(vu_c != NULL, 1)) {{\n"
+      w += "        " + e + " *vu_e = vu_c->e + ((vu_h >> 1) & vu_c->hd.mask) * 4;\n"
+      w += "        for (int vu_w = 0; vu_w < 4; vu_w++)\n            if (" + eq + ") {{ vu_e[vu_w].ref = 1; vu_c->hd.hit++; return " + hit + "; }}\n    }}\n"
+      w += "    return " + mcall + ";"
+      var mm = "    " + c + " *vu_c = vu_amt_" + name + ";\n    if (__builtin_expect(!vu_c, 0) && !(vu_c = vu_amn_" + name + "())) return " + call + ";\n"
       var ra = "vu_r"
       if sret: ra = "&vu_r"
       var ka = ""
       for x in kargs: ka += ", " + x
       # (missed here: the level every thread shares, then this thread's cache from it; counted as a hit)
-      if shared: w += "#if VU_AMS_ON\n    {{ " + rc + " vu_s; if (vu_amsl_" + name + "(vu_h" + ka + ", &vu_s)) {{ vu_c->hd.hit++; vu_ami_" + name + "(vu_c, vu_h" + ka + ", vu_s); return vu_s; }} }}\n#endif\n"
-      w += "    if (__builtin_expect(vu_c->hd.look >= vu_c->hd.win, 0) && vu_am_window(&vu_c->hd)) {{ vu_amoff_" + name + "(); return " + call + "; }}\n"
-      w += "    " + rc + " vu_r = " + call + ";\n"
+      if shared: mm += "#if VU_AMS_ON\n    {{ " + rc + " vu_s; if (vu_amsl_" + name + "(vu_h" + ka + ", &vu_s)) {{ vu_c->hd.hit++; vu_ami_" + name + "(vu_c, vu_h" + ka + ", vu_s); return vu_s; }} }}\n#endif\n"
+      mm += "    vu_c->hd.look++;\n"
+      mm += "    if (__builtin_expect(vu_c->hd.look + vu_c->hd.hit >= vu_c->hd.win, 0) && vu_am_window(&vu_c->hd)) {{ vu_amoff_" + name + "(); return " + call + "; }}\n"
+      mm += "    " + rc + " vu_r = " + call + ";\n"
       # (the cache again: the call may have turned it off)
-      w += "    if ((vu_c = vu_amt_" + name + ")) {{\n        vu_ami_" + name + "(vu_c, vu_h" + ka + ", " + ra + ");\n"
-      if shared: w += "#if VU_AMS_ON\n        vu_amss_" + name + "(vu_h" + ka + ", vu_r);\n#endif\n"
-      w += "    }}\n    return vu_r;"
+      mm += "    if ((vu_c = vu_amt_" + name + ")) {{\n        vu_ami_" + name + "(vu_c, vu_h" + ka + ", " + ra + ");\n"
+      if shared: mm += "#if VU_AMS_ON\n        vu_amss_" + name + "(vu_h" + ka + ", vu_r);\n#endif\n"
+      mm += "    }}\n    return vu_r;"
+      var pl = sig[at + head.len..sig.len].strip()
+      if pl.endswith(")"): pl = pl[0..pl.len - 1]
+      var extra = "uint64_t vu_h"
+      if scoped: extra += ", uint64_t vu_gn"
+      if pl == "" or pl == "void": pl = extra
+      else: pl += ", " + extra
+      msig = "static __attribute__((noinline)) " + rc + " vu_amm_" + name + "(" + pl + ")"
+      mbody = mm
     front += "    return vu_amw_" + name + "(" + join(args, ", ") + ");"
     if scoped:
       # (fn_f, called from outside: a new number for this call, its body's own calls of f going to the
@@ -6832,6 +6874,9 @@ fn memo_pass(var g: G, items: [Node]):
       g.bodies.push(front)
     g.sigs.push("static __attribute__((noinline)) " + rc + " vu_amw_" + name + "(" + sig[at + head.len..sig.len])
     g.bodies.push(w)
+    if msig != "":
+      g.sigs.push(msig)
+      g.bodies.push(mbody)
 
 # memo: "" (nothing), "train", or "use" and a line per function to cache ("name entries threshold maxkey").
 fn memo_setup(var g: G, memo: Str):
