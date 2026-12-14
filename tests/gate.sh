@@ -118,7 +118,9 @@ for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run
   if [ "${GATE_NO_SKIPS:-0}" = 1 ] && echo "$r" | grep -a -q -E '^[0-9]+ passed.*skipped|^skipped:|smoke test only'; then
     fail=1; echo "  FAIL: skipped (GATE_NO_SKIPS): $(echo "$r" | grep -a -E 'skipped|smoke test only' | head -2 | tr '\n' ' ')"
   fi
-  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 -E '^(FAIL|BAD|WARN)' | head -20; }
+  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 -E '^(FAIL|BAD|WARN)' | head -20
+    # (a suite that failed without saying FAIL, a script's exception: its last lines, else nothing shows)
+    echo "$r" | grep -a -q -E '^(FAIL|BAD|WARN)' || echo "$r" | tail -12 | cut -c1-300 | sed 's/^/  | /'; }
 done
 if [ -n "$VU_CACHE" ]; then
   # the next gate replays what this one built; entries this one didn't use go
