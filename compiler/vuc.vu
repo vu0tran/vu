@@ -8158,7 +8158,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
   if iface_inline(g, i):
-    return "({{ " + mg(g, i) + " _vd = {{&" + vt_name(g, i, t) + "}}; *(" + c + " *)(void *)&_vd.u = " + code + "; _vd; }})"
+    # (.vt designated: gcc 13 reported the union left out of a positional {{&vt}} as a missing initializer, 1709)
+    return "({{ " + mg(g, i) + " _vd = {{.vt = &" + vt_name(g, i, t) + "}}; *(" + c + " *)(void *)&_vd.u = " + code + "; _vd; }})"
   # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
   return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
@@ -12475,13 +12476,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           root_line.push(a.line)
           ref_v.push(base_of(g, r.p.root))
           ref_arg.push(j)
-          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + r.p.code + ";")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{.vt = &" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + r.p.code + ";")
           else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + r.p.code + ", &" + vt_name(g, pt, r.ty) + "}};")
         else:
           let tv0 = tmp(&g)
           pre.push(ct(g, r.ty) + " " + tv0 + " = " + r.code + ";")
           if not is_copy(g, r.ty): post.push(drop_code(g, r.ty, tv0))
-          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{.vt = &" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
           else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
         codes[j] = "&" + dvt
         continue
@@ -12741,6 +12742,15 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   swap(&pre, &args.pre)
   swap(&post, &args.post)
   swap(&codes, &args.codes)
+  # (the same place passed twice, to two borrowed parameters: both are restrict, which is right, since
+  # neither can be written through, but gcc's -Wrestrict sees the same expression twice and warns
+  # (2450). A statement expression around the repeat is a different expression to it, and the same code.)
+  for j in 1..codes.len:
+    if codes[j].startswith("&"):
+      for i in 0..j:
+        if codes[i] == codes[j]:
+          codes[j] = "({{ __typeof__(" + codes[j] + ") vu_al_ = (" + codes[j] + "); vu_al_; }})"
+          break
   if spawn_line > 0:
     var all = ["{lnc(spawn_line)}"]
     for c in codes: all.push(c)

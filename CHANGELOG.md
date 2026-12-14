@@ -20,7 +20,13 @@ warnings in main that gcc 14 on macOS doesn't report:
 - `from_json` (392, 1542, 1661, 1668): the parser state's `views` was set by a designated initializer
   after positional ones, which gcc 13 reports as missing initializers. Now positional.
 
-Checked: the C of those tests now has the corrected types; run_quick eq/json/sort/optchain/uf_/ftl
+- An interface value kept inline (1709): `{&vt_...}` left its union out of a positional initializer.
+  Now `{.vt = &vt_...}` (the union is zeroed either way).
+- The same place passed to two borrowed parameters (2450, `names(r.a, r.a, k)`): both are `restrict`,
+  which is right since neither is written through, but gcc's -Wrestrict saw the same expression twice.
+  The repeat is now wrapped in a statement expression, which gcc doesn't compare; the code is the same.
+
+Checked: the C of those tests now has the corrected types; run_quick iface/1709/2450/lex/dyn passed (65); run_quick eq/json/sort/optchain/uf_/ftl
 passed (100). gcc 14 doesn't warn on the old C either, so the warnings' absence is checked only by
 Linux CI.
 
