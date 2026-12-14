@@ -28,7 +28,7 @@ jobs:
           git clone -q --depth 1 https://github.com/hanabi1224/Programming-Language-Benchmarks "$RUNNER_TEMP/plb"
           # (mandelbrot's Rust links the md5 crate: a project that uses it, or cargo builds nothing of it)
           cargo new -q "$RUNNER_TEMP/mbrs" && cd "$RUNNER_TEMP/mbrs" && echo 'md5 = "0.7"' >> Cargo.toml
-          echo 'fn main() { println!("{:x}", md5::compute(b"")); }' > src/main.rs && cargo build -q --release
+          echo 'fn main() { println!("{:x}", md5::compute(b"")); }' > src/main.rs && cargo build -q --release && find "$RUNNER_TEMP/mbrs" -name "libmd5-*.rlib"
       - name: Build the compiler from the seed
         run: ./vu version
       - name: Measure

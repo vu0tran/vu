@@ -34,8 +34,9 @@ for b in "${names[@]}"; do
   # mandelbrot's Rust uses the md5 crate: link the one built in $MBRS (default /root/mbrs, a cargo project)
   if [ "$b" = mandelbrot ]; then
     MBRS=${MBRS:-/root/mbrs}
-    rustc $rflags --edition 2021 "$rs" -o "$d/rs" -L "$MBRS/target/release/deps" \
-      --extern md5="$(ls "$MBRS"/target/release/deps/libmd5-*.rlib | head -1)" 2>/dev/null || exit 1
+    # (found wherever this cargo keeps it: newer ones moved build artifacts out of target/release/deps)
+    md5lib=$(find "$MBRS" -name 'libmd5-*.rlib' | head -1)
+    rustc $rflags --edition 2021 "$rs" -o "$d/rs" -L "$(dirname "$md5lib")" --extern md5="$md5lib" 2>/dev/null || exit 1
   else
     rustc $rflags "$rs" -o "$d/rs" 2>/dev/null || exit 1
   fi
