@@ -66,7 +66,7 @@ together=(run_split.sh)
 for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
 together+=(run_cli.sh run_selfhost.sh run_fmt.sh run_arm64.sh run_macos.sh run_json.sh
           run_zlib.sh run_zstd.sh run_debug.sh run_re.sh run_re_inner.sh run_modules.sh run_tests.sh run_ffi.sh run_crypto.sh run_text.sh run_path.sh
-          run_cli_std.sh run_pkg.sh run_cli.sh run_tools.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_pure.sh)
+          run_cli_std.sh run_pkg.sh run_tools.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_pure.sh)
 # alone: servers and clients over real sockets, threads, memory and timing measurements
 alone=(run_net.sh run_tls.sh run_http.sh run_web.sh run_h2.sh run_ws.sh run_pg.sh run_pg_hostile.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh run_mt.sh run_memory.sh run_speedup.sh run_memo.sh)
 # GATE_SUITES: only the units named (a sharded suite's shards as NAME@IofN, or NAME for the suite whole)
