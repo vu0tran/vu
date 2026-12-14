@@ -2386,6 +2386,8 @@ fn text_method(var g: G, e: Node) -> CT:
     return bw_end(&g, recv, b, inner.code, inner.ty)
   if want == 1:
     var call = "vu_str_" + name + "(&(" + rc + "), &(" + ab.code + "))"
+    if name == "count" and e.id in g.delta_counts:
+      call = "vu_delta_count(&" + g.delta_counts[e.id] + ", &(" + rc + "), &(" + ab.code + "))"
     if name == "find" and long_fixed(g, recv): call = find_ix_code(&g, rc, ab.code, "0")
     let inner = bw_end(&g, a1, ab, call, "Int")
     return bw_end(&g, recv, b, inner.code, inner.ty)
@@ -2769,6 +2771,19 @@ fn jfind(name: Str, fs: [Fld]) -> Str:
   for n in lens: cases.push("case {n}: " + join(bylen[n], " ") + " break;")
   return "static inline int " + name + "(const uint8_t *k, int64_t n, int nx) {{ (void)k; switch (nx) {{ " + join(guess, " ") + " default: break; }} switch (n) {{ " + join(cases, " ") + " default: break; }} return -1; }}"
 
+# Only immutable program literals can be interned. A small generated
+# dispatch table selects candidates; equality always checks every byte.
+fn json_words(g: G) -> Str:
+  if g.jwords.len == 0: return ""
+  var cases: {Int: Str} = {}
+  for s, _ in g.jwords:
+    let h = s.len * 17 + int(s[0]) * 3 + int(s[s.len - 1])
+    let val = cstr(s)
+    cases[h] = cases.get(h, "") + "if (n == {s.len} && !memcmp(p, " + val + ", {s.len})) return " + val + "; "
+  var body = "#define VU_JWORDS 1\nstatic inline const char *vu_intern_literal(const uint8_t *p, int64_t n) {{ switch (n*17 + p[0]*3 + p[n-1]) {{ "
+  for h, code in cases: body += "case {h}: " + code + "break; "
+  return body + "}} return NULL; }}"
+
 fn jlit(s: Str) -> Str:
   return cstr(s) + ", {s.len}"
 
@@ -2948,7 +2963,20 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   arms.push("default: if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
   var done = build + " return true;"
   if check: done = "return true;"
-  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; switch (" + find + "(key.data, key.len, nx)) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
+  # Thread-local transitions predict which key follows the last one. Store
+  # only ordinals. Recursion and different input orders can hurt prediction
+  # but never correctness: a hit must match the complete encoded key and
+  # its punctuation before advancing the parser. All misses reparse normally.
+  let fallback = "int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = " + find + "(key.data, key.len, nx);"
+  var dispatch = "int field; " + fallback
+  if fs.len >= 3 and fs.len <= 64:
+    var paths: [Str] = []
+    for i in 0..fs.len:
+      let token = "\"" + fs[i].name + "\":"
+      paths.push("case {i}: if (left >= {token.len} && !memcmp(p, " + cstr(token) + ", {token.len})) {{ field = {i}; j->p = p + {token.len}; }} break;")
+    decl.push("static VU_TL unsigned char pred[{fs.len + 1}];")
+    dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
+  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views
 # A string with no escapes can be a view of the text from_json reads (vu_jp.views: its bytes, not a

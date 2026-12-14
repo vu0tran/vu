@@ -1725,6 +1725,39 @@ fn pm_why(var g: G, n: Node) -> Str:
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
   return w
 
+# Carry one byte count across iterations. Admit only direct appends and an
+# unconditional count of the same single-byte literal. A write, a rebinding,
+# a capture, or even an unrecognised read of the string disables the rewrite.
+fn delta_enter(var g: G, loop: Node, var decls: [Str]) -> Int:
+  if g.lean or g.par_on or loop.is_par or loop.k != "range" or loop.kids.len != 3: return 0
+  let b = loop.kids[2]
+  for st in b.kids:
+    if st.k != "assign" and st.k != "let": continue
+    if st.kids.len == 0: continue
+    let e = st.kids[st.kids.len - 1]
+    if e.k != "call" or e.id <= 0 or e.kids.len != 2 or e.kids[0].k != "field" or e.kids[0].name != "count": continue
+    let r = e.kids[0].kids[0]
+    let a = e.kids[1].kids[0]
+    if r.k != "name" or r.name == loop.name or a.k != "str" or not all_text(a) or text_of(a).len != 1: continue
+    let v = lookup(g, r.name)
+    if v < 0 or g.vars[v].ty != "Str" or g.vars[v].kind != "local" or not g.vars[v].mutable: continue
+    var appends = false
+    var ok = true
+    for s in b.kids:
+      if s.name == r.name or has_str(s.names, r.name): ok = false
+      if not names_node(s, r.name): continue
+      if s.id == st.id:
+        if s.name == r.name or has_str(s.names, r.name) or (s.k == "assign" and names_node(s.kids[0], r.name)): ok = false
+      elif s.k == "assign" and s.op == "+=" and lix_is(s.kids[0], r.name) and not names_node(s.kids[1], r.name):
+        appends = true
+      else: ok = false
+    if ok and appends and not (e.id in g.delta_counts):
+      let state = tmp(&g)
+      decls.push("vu_delta " + state + " = {{0}};")
+      g.delta_counts[e.id] = state
+      return e.id
+  return 0
+
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if g.nl_n > 0 and n.id != g.nl_cur and (k == "range" or k == "each" or k == "while" or (k == "if" and n.op == "unordered")):
@@ -1763,6 +1796,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     var ph: [Int] = []
     var decls: [Str] = []
     if g.ph_pure.len > 0 and not n.is_par and not g.par_on: ph = ph_enter(&g, n, &decls)
+    let delta = delta_enter(&g, n, &decls)
     let wrap = decls.len > 0
     if wrap:
       open(&g, "{{")
@@ -1774,6 +1808,7 @@ fn stmt(var g: G, n: Node) -> Bool:
       rep_leave(&g, pushed)
     elif k == "range": d = s_range(&g, n)
     else: d = s_each(&g, n)
+    if delta != 0: g.delta_counts.remove(delta)
     if ph.len > 0: ph_leave(&g, n, ph)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
@@ -4519,7 +4554,68 @@ fn node_count(n: Node, have: Int) -> Int:
     c = node_count(k, c)
   return c
 
+# Only pure wrapping operators on a private accumulator and integer constants.
+# Unsigned operations have exactly Vu's Int wrapping semantics on the device.
+fn gpu_expr(e: Node, acc: Str, depth: Int) -> Str:
+  if depth > 12: return ""
+  if lix_is(e, acc): return "vu_gpu_x"
+  if e.k == "int" and not e.big and e.ival >= 0: return "UINT64_C({e.ival})"
+  if e.k != "bin" or e.kids.len != 2: return ""
+  if e.op != "*%" and e.op != "+%" and e.op != "-%" and e.op != "^" and e.op != "|" and e.op != "&" and e.op != ">>>": return ""
+  let a = gpu_expr(e.kids[0], acc, depth + 1)
+  let b = gpu_expr(e.kids[1], acc, depth + 1)
+  if a == "" or b == "": return ""
+  var op = e.op[0..1]
+  if e.op == ">>>":
+    if e.kids[1].k != "int" or e.kids[1].ival >= 64: return ""
+    op = ">>"
+  return "(" + a + " " + op + " " + b + ")"
+
+fn gpu_range(n: Node) -> Bool:
+  return n.k == "range" and not n.flag and not n.flag2 and not n.is_par and n.kids.len == 3 and n.kids[0].k == "int" and n.kids[0].ival == 0 and not n.kids[0].big
+
+fn gpu_kernel(g: G, n: Node) -> Str:
+  if g.lean or g.par_on or not gpu_range(n): return ""
+  let hi = n.kids[1]
+  if hi.k != "field" or hi.name != "len" or hi.kids[0].k != "name": return ""
+  let xs = hi.kids[0].name
+  let v = lookup(g, xs)
+  if v < 0 or g.vars[v].ty != "[Int]" or g.vars[v].nlw != "" or not g.vars[v].mutable or g.vars[v].kind != "local": return ""
+  let body = n.kids[2]
+  if body.kids.len != 3 or n.name == xs: return ""
+  let init = body.kids[0]
+  let lp = body.kids[1]
+  let store = body.kids[2]
+  if init.k != "let" or not init.flag or init.kids.len != 1 or init.names.len > 0 or init.ty != "": return ""
+  let acc = init.name
+  if acc == xs or acc == n.name or not gpu_range(lp) or lp.name == acc: return ""
+  let times = lp.kids[1]
+  if times.k != "int" or times.big or times.ival < 32 or times.ival > 4096: return ""
+  if lp.kids[2].kids.len != 1 or store.k != "assign" or store.op != "=" or not lix_is(store.kids[1], acc): return ""
+  let change = lp.kids[2].kids[0]
+  if change.k != "assign" or change.op != "=" or not lix_is(change.kids[0], acc): return ""
+  let load = init.kids[0]
+  let target = store.kids[0]
+  if load.k != "index" or not lix_is(load.kids[0], xs) or not lix_is(load.kids[1], n.name): return ""
+  if target.k != "index" or not lix_is(target.kids[0], xs) or not lix_is(target.kids[1], n.name): return ""
+  let expr = gpu_expr(change.kids[1], acc, 0)
+  if expr == "": return ""
+  let x = "(" + var_lv(g, v) + ")"
+  return "#if defined(VU_GPU) && defined(_OPENMP)\nextern int omp_get_num_devices(void);\nif (" + x + ".len >= 65536 && (omp_get_num_devices() > 0\n#ifdef VU_GPU_TEST_HOST\n || 1\n#endif\n)) {{\nint64_t *vu_gpu_a = " + x + ".data; int64_t vu_gpu_n = " + x + ".len;\n#pragma omp target teams distribute parallel for map(tofrom:vu_gpu_a[0:vu_gpu_n])\nfor (int64_t vu_gpu_i = 0; vu_gpu_i < vu_gpu_n; vu_gpu_i++) {{\nuint64_t vu_gpu_x = (uint64_t)vu_gpu_a[vu_gpu_i];\nfor (int vu_gpu_j = 0; vu_gpu_j < {times.ival}; vu_gpu_j++) vu_gpu_x = " + expr + ";\nvu_gpu_a[vu_gpu_i] = (int64_t)vu_gpu_x;\n}}\n}} else\n#endif"
+
 fn s_range(var g: G, n: Node) -> Bool:
+  let kernel = gpu_kernel(g, n)
+  if kernel == "": return cpu_range(&g, n)
+  # Emit and check the ordinary loop even when targeting an accelerator.
+  open(&g, "{{")
+  emit(&g, kernel)
+  open(&g, "{{")
+  let d = cpu_range(&g, n)
+  close(&g)
+  close(&g)
+  return d
+
+fn cpu_range(var g: G, n: Node) -> Bool:
   if g.rep_on and not n.is_par and n.id != g.cf_skip: pm_note_kept(&g, n)
   if range_down(n): return s_range_down(&g, n)
   # (a hand-written search of a list with an index: lix_range)
@@ -10296,6 +10392,9 @@ fn lix_no_exit(e: Node) -> Bool:
 
 # for j in 0..xs.len: [let v = xs[j]] if xs[j] == x (or v == x, either way round): ...; break (or return)
 fn lix_range_match(n: Node) -> LixM:
+  return lix_match_mode(n, false)
+
+fn lix_match_mode(n: Node, many: Bool) -> LixM:
   if n.k != "range" or n.is_par or n.flag2 or n.kids.len != 3: return lix_no()
   if n.kids[0].k != "int" or n.kids[0].ival != 0: return lix_no()
   let hi = n.kids[1]
@@ -10329,6 +10428,10 @@ fn lix_range_match(n: Node) -> LixM:
   if not lix_simple(x) or names_node(x, j) or names_node(x, ln) or (vn != "" and names_node(x, vn)): return lix_no()
   let th = st.kids[1]
   if th.kids.len == 0: return lix_no()
+  # A join visits all matches. A call or assignment must not change the
+  # comparison key halfway through the inner loop. Check immutability at emit.
+  if many and x.k == "name" and lix_no_exit(th) and not n.flag:
+    return LixM(true, ln + "", copy_node(x))
   let last = th.kids[th.kids.len - 1]
   if last.k != "break" and last.k != "return": return lix_no()
   for i in 0..th.kids.len - 1:
@@ -10409,7 +10512,7 @@ fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
     for i in 1..e.kids.len: lix_scan(g, e.kids[i], xs, &u)
     return
   if k == "range":
-    let m = lix_range_match(e)
+    let m = lix_match_mode(e, true)
     if m.ok and m.list == xs: u.sites += 1
   if k == "call":
     let m = lix_call_match(g, e)
@@ -10427,7 +10530,7 @@ fn lix_cands(g: G, e: Node, var out: [Str]):
   var name = ""
   if e.k == "bin" and e.op == "in" and e.kids[1].k == "name": name = e.kids[1].name + ""
   elif e.k == "range":
-    let m = lix_range_match(e)
+    let m = lix_match_mode(e, true)
     if m.ok: name = m.list + ""
   elif e.k == "each":
     let m = lix_each_match(e)
@@ -10521,13 +10624,17 @@ fn lix_gen(var g: G, n: Node, names: [Str]) -> Int:
 # and the loop runs as written over p..p + 1 (or no passes), or over the whole list once the index
 # is off (its table dropped): 0 if n isn't one, else 1, or 2 when it doesn't end
 fn lix_range(var g: G, n: Node) -> Int:
-  let m = lix_range_match(n)
+  let many = not lix_range_match(n).ok
+  let m = lix_match_mode(n, true)
   if not m.ok: return 0
   let lnode = n.kids[1].kids[0]
   let ix = lix_of(g, lnode)
   if ix == "": return 0
   let lv = lookup(g, m.list)
   let et = inner_of(g.vars[lv].ty)
+  if many:
+    let v = lookup(g, m.x.name)
+    if et != "Int" or v < 0 or g.vars[v].mutable or g.vars[v].ty != "Int": return 0
   if probe_type(&g, m.x) != et: return 0
   open(&g, "{{")
   push_scope(&g, false)
@@ -10539,7 +10646,13 @@ fn lix_range(var g: G, n: Node) -> Int:
   declare(&g, vhi)
   emit(&g, "int64_t " + clo + " = 0, " + chi + " = 0;")
   # (an index that's off, its table dropped: the loop over all of the list)
-  emit(&g, "if (!" + ix + ".on) " + chi + " = (" + var_lv(g, lv) + ").len;")
+  let ready = tmp(&g)
+  if many:
+    let ls = "(" + var_lv(g, lv) + ")"
+    emit(&g, "bool " + ready + " = vu_join_ready(&" + ix + ", " + ls + ".data, " + ls + ".len);")
+    emit(&g, "if (!" + ready + ") " + chi + " = " + ls + ".len;")
+  else:
+    emit(&g, "if (!" + ix + ".on) " + chi + " = (" + var_lv(g, lv) + ").len;")
   # (what the search looks for is computed as on the first pass, so only when there is one)
   open(&g, "else if ((" + var_lv(g, lv) + ").len > 0) {{")
   let bm = bw_begin(&g, lnode, "")
@@ -10563,7 +10676,12 @@ fn lix_range(var g: G, n: Node) -> Int:
   r.kids.push(a)
   r.kids.push(b)
   r.kids.push(copy_node(n.kids[2]))
+  if many: open(&g, "while (" + clo + " < " + chi + ") {{")
   let d = s_range(&g, r)
+  if many:
+    emit(&g, "if (!" + ready + ") break;")
+    emit(&g, chi + " = " + ix + ".next[" + clo + "]; if (!" + chi + ") break; " + clo + " = " + chi + " - 1;")
+    close(&g)
   lix_note(&g, n.line, "a search of " + m.list + ": through its index once that pays")
   let sc = take_scope(&g)
   emit_drops_scope(&g, sc)

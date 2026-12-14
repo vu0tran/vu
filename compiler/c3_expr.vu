@@ -901,6 +901,7 @@ fn str_op(var g: G, e: Node) -> CT:
       if b.ty != "Str" and o == 1:
         err(g, e.line, "can't use '" + e.op + "' on Str and " + tn(b.ty) + "; put values in a string with \"{{x}}\"")
       let text = text_of(e.kids[li])
+      if text.len > 0 and text.len <= 32 and g.jwords.len < 256: g.jwords[text] = true
       let neg = "!" if e.op == "!=" else ""
       return bw_end(&g, e.kids[o], b, "(" + neg + "vu_str_eq_lit(&" + b.code + ", " + cstr(text) + ", {text.len}))", "Bool")
   if e.op != "+":

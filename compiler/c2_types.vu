@@ -344,6 +344,7 @@ type G:
   jset: {Str: Bool} = {}
   # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
   # to_json writes): from_json only checks the others, and leaves them zero (jdec in c3b_calls.vu)
+  jwords: {Str: Bool} = {}   # short comparison literals eligible for JSON interning
   fread: {Str: Bool} = {}
   jview: {Int: Bool} = {}   # the from_json calls of the function being generated whose strings may be views (jview_scan)
   uses_tls: Bool = false
@@ -489,6 +490,7 @@ type G:
   ipf_pre: {Int: Node} = {} # statement id -> the loop whose pass it starts: before it, the key 16 passes ahead is fetched (ins_prefetch)
   ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
   ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
+  delta_counts: {Int: Str} = {}   # call id -> loop-local byte count state
   lix: {Str: Str} = {}      # list variable -> the C index of its searches in the loop being generated (lix_loop)
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
