@@ -268,7 +268,9 @@ static inline void vu_mpfn_@@M@@(const @@M@@ *m, const void *ks, unsigned w, int
 #endif
 static inline bool vu_mpf_grow_@@M@@(const @@M@@ *m, int64_t trips) {
     uint64_t t = trips > 0 ? (uint64_t)trips : 0;
-    return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_IPF_BYTES || (uint64_t)m->live + t >= (uint64_t)VU_IPF_BYTES / (2 * sizeof(ME_@@M@@));
+    /* (through a variable: where vu_tune's IPF is a constant 0, gcc -Wextra warns that x >= 0 always holds) */
+    const uint64_t lim = (uint64_t)VU_IPF_BYTES;
+    return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= lim || (uint64_t)m->live + t >= lim / (2 * sizeof(ME_@@M@@));
 }
 /* (whether to fetch for m now, tested first on every pass, so that a map that stays small pays one
    comparison a pass: a hashed table of at least lim, VU_IPF_PASS read once before the loop (vu_mpf_grow

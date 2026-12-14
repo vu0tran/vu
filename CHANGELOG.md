@@ -12416,6 +12416,12 @@ for the Linux runs. Checked here: builds, run_quick autopar/parpipe/parred/unord
 audit clean. The new run_cli.sh check (a par program's Threads in /proc: all cores unpinned, 2 under
 `taskset -c 0,1`) runs only on Linux, so CI is its first run.
 
+**Also: gcc 13's `-Wtype-limits` in Int-key maps.** #77's audit, now printing the C line, showed it:
+`vu_mpf_grow` compares with `VU_IPF_BYTES`, which folds to a constant 0 on that runner, and gcc 13 warns
+that `x >= 0` always holds (on 1045, 1047, 1050 and 1058). The limit is read into a `const` variable
+first; the code is the same. gcc 14 here doesn't warn on either version, so only the Linux audit
+confirms it. run_quick dense_map/map_: passed.
+
 ## Round 14C: the IndVarSimplify bug (branch vu-r14c)
 
 Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
