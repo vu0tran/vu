@@ -1,0 +1,1180 @@
+# The keyspace and the commands that read and change it. One task owns a Db; nothing else touches it.
+import resp
+from resp import bulk, nil_bulk, integer, simple, error, ok, array, parse_int
+
+const E_WRONGTYPE = "WRONGTYPE Operation against a key holding the wrong kind of value"
+const E_NOTINT = "ERR value is not an integer or out of range"
+const E_NOTFLOAT = "ERR value is not a valid float"
+const E_SYNTAX = "ERR syntax error"
+const E_OVERFLOW = "ERR increment or decrement would overflow"
+
+const T_NONE = 0
+const T_STR = 1
+const T_LIST = 2
+const T_HASH = 3
+const T_SET = 4
+const T_ZSET = 5
+
+# A list kept with free room at the front, so pushing and popping at either end is cheap.
+type Deq:
+  items: [Str] = []
+  head: Int = 0
+
+type Db:
+  strs: {Str: Str} = {}
+  lists: {Str: Deq} = {}
+  hashes: {Str: {Str: Str}} = {}
+  sets: {Str: Set[Str]} = {}
+  zsets: {Str: {Str: Float}} = {}
+  exp: {Str: Int} = {}             # key -> when it expires, in ms since 1970
+  expired_count: Int = 0
+
+fn new_db() -> Db:
+  return Db()
+
+fn kind(db: Db, k: Str) -> Int:
+  if k in db.strs: return T_STR
+  if k in db.hashes: return T_HASH
+  if k in db.lists: return T_LIST
+  if k in db.sets: return T_SET
+  if k in db.zsets: return T_ZSET
+  return T_NONE
+
+fn del_key(var db: Db, k: Str) -> Bool:
+  var hit = db.strs.remove(k)
+  if not hit: hit = db.hashes.remove(k)
+  if not hit: hit = db.lists.remove(k)
+  if not hit: hit = db.sets.remove(k)
+  if not hit: hit = db.zsets.remove(k)
+  if db.exp.len > 0: db.exp.remove(k)
+  return hit
+
+# Lazy expiry: removes k if its time has passed. Called before any command looks at a key.
+fn touch(var db: Db, k: Str, now: Int):
+  if db.exp.len == 0: return
+  let t = db.exp.get(k, -1)
+  if t >= 0 and t <= now:
+    del_key(&db, k)
+    db.expired_count += 1
+
+# Active expiry: removes every key whose time has passed (run a few times a second).
+fn expire_cycle(var db: Db, now: Int):
+  if db.exp.len == 0: return
+  var dead: [Str] = []
+  for k, t in db.exp:
+    if t <= now: dead.push(k)
+  for k in dead:
+    del_key(&db, k)
+    db.expired_count += 1
+
+fn dbsize(db: Db) -> Int:
+  return db.strs.len + db.lists.len + db.hashes.len + db.sets.len + db.zsets.len
+
+fn all_keys(db: Db) -> [Str]:
+  var ks: [Str] = []
+  for k in db.strs: ks.push(k)
+  for k in db.lists: ks.push(k)
+  for k in db.hashes: ks.push(k)
+  for k in db.sets: ks.push(k)
+  for k in db.zsets: ks.push(k)
+  return ks
+
+fn type_name(t: Int) -> Str:
+  match t:
+    1: return "string"
+    2: return "list"
+    3: return "hash"
+    4: return "set"
+    5: return "zset"
+    _: return "none"
+
+# Redis's stringmatchlen: *, ?, [abc], [^a], [a-z] and \ escapes.
+fn glob(p: Str, s: Str, pi0: Int, si0: Int, depth: Int) -> Bool:
+  if depth > 1000: return false
+  var pi = pi0
+  var si = si0
+  while pi < p.len:
+    let c = p[pi]
+    if c == '*':
+      while pi + 1 < p.len and p[pi + 1] == '*':
+        pi += 1
+      if pi + 1 == p.len: return true
+      var k = si
+      while k <= s.len:
+        if glob(p, s, pi + 1, k, depth + 1): return true
+        k += 1
+      return false
+    if si >= s.len: return false
+    if c == '?':
+      pi += 1
+      si += 1
+      continue
+    if c == '[':
+      pi += 1
+      var neg = false
+      if pi < p.len and p[pi] == '^':
+        neg = true
+        pi += 1
+      var hit = false
+      while pi < p.len and p[pi] != ']':
+        if p[pi] == '\\' and pi + 1 < p.len:
+          pi += 1
+          if p[pi] == s[si]: hit = true
+        elif pi + 2 < p.len and p[pi + 1] == '-':
+          var a = p[pi]
+          var b = p[pi + 2]
+          if a > b: swap(&a, &b)
+          if s[si] >= a and s[si] <= b: hit = true
+          pi += 2
+        elif p[pi] == s[si]:
+          hit = true
+        pi += 1
+      if pi < p.len: pi += 1
+      if neg: hit = not hit
+      if not hit: return false
+      si += 1
+      continue
+    var pc = c
+    if c == '\\' and pi + 1 < p.len:
+      pi += 1
+      pc = p[pi]
+    if pc != s[si]: return false
+    pi += 1
+    si += 1
+  return si == s.len
+
+fn matches(pat: Str, s: Str) -> Bool:
+  if pat == "*": return true
+  return glob(pat, s, 0, 0, 0)
+
+# A Float as Redis 7 writes a score (fpconv_dtoa): the shortest digits that read back the same,
+# plainly when the decimal point is near them, else as d.ddde+X. Integral values below 1e18 are
+# written whole (Redis's Grisu digits make the cut-off ragged from 1e18 to 2e19; this doesn't follow it).
+fn fmt_float(f: Float) -> Str:
+  if f != f: return "nan"
+  if f > 1.7976931348623157e308: return "inf"
+  if f < -1.7976931348623157e308: return "-inf"
+  if f == 0.0: return "0"
+  if f == f.floor() and f < 1e18 and f > -1e18: return "{int(f)}"
+  let s = "{f}"
+  var neg = false
+  var i = 0
+  if s[0] == '-':
+    neg = true
+    i = 1
+  var digits: [Byte] = []
+  var frac = 0
+  var seen_point = false
+  var ex = 0
+  while i < s.len:
+    let c = s[i]
+    if c == '.': seen_point = true
+    elif c == 'e' or c == 'E':
+      var j = i + 1
+      var eneg = false
+      if j < s.len and (s[j] == '+' or s[j] == '-'):
+        eneg = s[j] == '-'
+        j += 1
+      while j < s.len:
+        ex = ex * 10 + (int(s[j]) - 48)
+        j += 1
+      if eneg: ex = -ex
+      break
+    else:
+      if not (digits.len == 0 and c == '0'):
+        digits.push(c)
+        if seen_point: frac += 1
+      elif seen_point:
+        frac += 1
+    i += 1
+  var k = ex - frac
+  while digits.len > 1 and digits[digits.len - 1] == '0':
+    digits.pop()
+    k += 1
+  let d = str(digits)
+  let nd = d.len
+  let e10 = k + nd - 1
+  var out = "-" if neg else ""
+  if k < 0 and (k > -7 or abs(e10) < 4):
+    let off = nd + k
+    if off <= 0:
+      out += "0."
+      for z in 0..-off: out += "0"
+      return out + d
+    return out + d[..off] + "." + d[off..]
+  out += d[..1]
+  if nd > 1: out += "." + d[1..]
+  out += "e" + ("-" if e10 < 0 else "+") + "{abs(e10)}"
+  return out
+
+# INCRBYFLOAT's text: 17 decimals, then trailing zeros (and a bare point) removed, as Redis does.
+fn human_float(f: Float) -> Str:
+  let s = "{f:.17}"
+  if not ("." in s): return s
+  var e = s.len
+  while e > 0 and s[e - 1] == '0':
+    e -= 1
+  if e > 0 and s[e - 1] == '.': e -= 1
+  return s[..e]
+
+fn parse_float(s: Str) -> Float?:
+  let l = s.lower()
+  if l == "inf" or l == "+inf" or l == "infinity" or l == "+infinity": return 1e308 * 10.0
+  if l == "-inf" or l == "-infinity": return -1e308 * 10.0
+  if s.len == 0 or s[0] == ' ' or s[s.len - 1] == ' ': return nil
+  var t = s
+  var sign = 1.0
+  if s[0] == '+': t = s[1..]
+  elif s[0] == '-' and s.len > 1 and (s[1] == '0') and s.len > 2 and (s[2] == 'x' or s[2] == 'X'):
+    t = s[1..]
+    sign = -1.0
+  if t.len > 2 and t[0] == '0' and (t[1] == 'x' or t[1] == 'X'):
+    var v = 0.0
+    for j in 2..t.len:
+      let c = t[j]
+      if not resp.is_hex(c): return nil
+      v = v * 16.0 + float(resp.hexv(c))
+    return sign * v
+  let f = float(t) else return nil
+  if f != f or f > 1.7976931348623157e308 or f < -1.7976931348623157e308: return nil
+  return f
+
+fn wrong_args(var out: Str, name: Str):
+  error(&out, "ERR wrong number of arguments for '{name}' command")
+
+# Redis's arity: n > 0 means exactly n words (the name included), n < 0 at least -n.
+fn arity(name: Str) -> Int:
+  match name:
+    "ping": return -1
+    "echo": return 2
+    "get", "incr", "decr", "ttl", "pttl", "persist", "type", "llen", "hgetall", "hlen", "hkeys", "hvals", "smembers", "scard", "zcard", "strlen", "getdel": return 2
+    "set": return -3
+    "zadd": return -4
+    "setnx", "incrby", "decrby", "expire", "pexpire", "expireat", "pexpireat", "getset", "hget", "hexists", "sismember", "zscore", "lindex", "append", "incrbyfloat", "zrank", "zrevrank": return -3
+    "del", "exists", "mget", "unlink", "touch": return -2
+    "mset", "msetnx": return -3
+    "lpush", "rpush", "sadd", "srem", "hdel", "hmget", "zrem", "lpushx", "rpushx": return -3
+    "lpop", "rpop": return -2
+    "lrange", "zrange", "zrevrange", "setex", "psetex", "lset", "hincrby", "zincrby", "zrangebyscore", "zcount", "ltrim", "getrange", "setrange": return -4
+    "hset", "hmset", "hsetnx": return -4
+    "keys", "dbsize", "flushdb", "flushall", "info", "select", "command", "config", "client", "hello", "time", "lastsave", "randomkey", "save", "bgsave", "quit", "reset": return -1
+    "scan": return -2
+    _: return 0
+
+fn exact_arity(name: Str) -> Int:
+  match name:
+    "setnx", "incrby", "decrby", "getset", "hget", "hexists", "sismember", "zscore", "lindex", "append", "incrbyfloat": return 3
+    "setex", "psetex", "lset", "hincrby", "zincrby", "zcount", "ltrim", "getrange", "setrange", "hsetnx": return 4
+    "expire", "pexpire", "expireat", "pexpireat": return -3
+    "lrange": return 4
+    _: return 0
+
+# Keeps the list's head at items[head]; returns the element at logical index i.
+fn deq_len(d: Deq) -> Int:
+  return d.items.len - d.head
+
+fn deq_push_front(var d: Deq, own v: Str):
+  if d.head == 0:
+    let n = d.items.len
+    let room = max(n, 8)
+    var grown: [Str] = []
+    grown.reserve(room + n)
+    for i in 0..room: grown.push("")
+    for i in 0..n: grown.push(d.items[i])
+    d.items = grown
+    d.head = room
+  d.head -= 1
+  d.items[d.head] = v
+
+fn deq_pop_front(var d: Deq) -> Str:
+  var v = ""
+  swap(&v, &d.items[d.head])
+  d.head += 1
+  if d.head == d.items.len:
+    d.items.truncate(0)
+    d.head = 0
+  elif d.head > 64 and d.head * 2 > d.items.len:
+    var rest: [Str] = []
+    rest.reserve(d.items.len - d.head)
+    for i in d.head..d.items.len:
+      var x = ""
+      swap(&x, &d.items[i])
+      rest.push(x)
+    d.items = rest
+    d.head = 0
+  return v
+
+fn deq_pop_back(var d: Deq) -> Str:
+  let v = d.items.pop()
+  if d.items.len == d.head:
+    d.items.truncate(0)
+    d.head = 0
+  return v
+
+# Turns Redis's start/stop (negative from the end) into a half-open range [a, b) of 0..n.
+fn range_of(start: Int, stop: Int, n: Int) -> (Int, Int):
+  var a = start
+  var b = stop
+  if a < 0: a = n + a
+  if b < 0: b = n + b
+  if a < 0: a = 0
+  if b >= n: b = n - 1
+  if a > b or a >= n: return (0, 0)
+  return (a, b + 1)
+
+fn int_arg(var out: Str, s: Str) -> Int?:
+  if v = parse_int(s): return v
+  error(&out, E_NOTINT)
+  return nil
+
+fn add_checked(a: Int, b: Int) -> Int?:
+  if b > 0 and a > 9223372036854775807 - b: return nil
+  if b < 0 and a < -9223372036854775807 - 1 - b: return nil
+  return a + b
+
+# ---- the commands
+
+# Runs one command (a[0] already lowercased into name) and appends its reply to out.
+fn exec(var db: Db, var out: Str, name: Str, a: [Str], now: Int):
+  let ar = arity(name)
+  if ar == 0:
+    var msg = "ERR unknown command '{a[0]}', with args beginning with: "
+    for i in 1..a.len: msg += "'{a[i]}' "
+    error(&out, msg)
+    return
+  if (ar > 0 and a.len != ar) or (ar < 0 and a.len < -ar):
+    wrong_args(&out, name)
+    return
+  let ex = exact_arity(name)
+  if ex > 0 and a.len != ex:
+    wrong_args(&out, name)
+    return
+  match name:
+    "ping":
+      if a.len == 1: simple(&out, "PONG")
+      elif a.len == 2: bulk(&out, a[1])
+      else: wrong_args(&out, name)
+    "echo": bulk(&out, a[1])
+    "get":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.strs: bulk(&out, db.strs[k])
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: nil_bulk(&out)
+    "set": cmd_set(&db, &out, a, now)
+    "setnx":
+      let k = a[1]
+      touch(&db, k, now)
+      if kind(db, k) != T_NONE: integer(&out, 0)
+      else:
+        db.strs[k] = a[2]
+        integer(&out, 1)
+    "setex", "psetex":
+      let n = int_arg(&out, a[2]) else return
+      if n <= 0 or (name == "setex" and n > 9223372036854775 - now / 1000) or (name == "psetex" and n > 9223372036854775807 - now):
+        error(&out, "ERR invalid expire time in '{name}' command")
+        return
+      let k = a[1]
+      del_key(&db, k)
+      db.strs[k] = a[3]
+      db.exp[k] = now + (n * 1000 if name == "setex" else n)
+      ok(&out)
+    "getset":
+      let k = a[1]
+      touch(&db, k, now)
+      let t = kind(db, k)
+      if t != T_NONE and t != T_STR:
+        error(&out, E_WRONGTYPE)
+        return
+      if t == T_STR: bulk(&out, db.strs[k])
+      else: nil_bulk(&out)
+      db.strs[k] = a[2]
+      db.exp.remove(k)
+    "getdel":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.strs:
+        bulk(&out, db.strs[k])
+        del_key(&db, k)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: nil_bulk(&out)
+    "strlen":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.strs: integer(&out, db.strs[k].len)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "append":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.strs:
+        db.strs[k] += a[2]
+        integer(&out, db.strs[k].len)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else:
+        db.strs[k] = a[2]
+        integer(&out, a[2].len)
+    "incr", "decr", "incrby", "decrby":
+      var delta = 1
+      if name == "decr": delta = -1
+      if name == "incrby" or name == "decrby":
+        delta = int_arg(&out, a[2]) else return
+        if name == "decrby":
+          if delta == -9223372036854775807 - 1:
+            error(&out, "ERR decrement would overflow")
+            return
+          delta = -delta
+      cmd_incr(&db, &out, a[1], delta, now)
+    "incrbyfloat":
+      let k = a[1]
+      touch(&db, k, now)
+      let delta_o = parse_float(a[2])
+      if delta_o == nil:
+        error(&out, E_NOTFLOAT)
+        return
+      let delta = delta_o else 0.0
+      var cur = 0.0
+      if k in db.strs:
+        let cur_o = parse_float(db.strs[k])
+        if cur_o == nil:
+          error(&out, E_NOTFLOAT)
+          return
+        cur = cur_o else 0.0
+      elif kind(db, k) != T_NONE:
+        error(&out, E_WRONGTYPE)
+        return
+      let v = cur + delta
+      if v != v or v > 1.7976931348623157e308 or v < -1.7976931348623157e308:
+        error(&out, "ERR increment would produce NaN or Infinity")
+        return
+      let s = human_float(v)
+      db.strs[k] = s
+      bulk(&out, s)
+    "mset":
+      if a.len % 2 == 0:
+        wrong_args(&out, name)
+        return
+      var i = 1
+      while i < a.len:
+        let k = a[i]
+        del_key(&db, k)
+        db.strs[k] = a[i + 1]
+        i += 2
+      ok(&out)
+    "msetnx":
+      if a.len % 2 == 0:
+        wrong_args(&out, name)
+        return
+      var i = 1
+      while i < a.len:
+        touch(&db, a[i], now)
+        if kind(db, a[i]) != T_NONE:
+          integer(&out, 0)
+          return
+        i += 2
+      i = 1
+      while i < a.len:
+        let k = a[i]
+        db.strs[k] = a[i + 1]
+        i += 2
+      integer(&out, 1)
+    "mget":
+      array(&out, a.len - 1)
+      for i in 1..a.len:
+        let k = a[i]
+        touch(&db, k, now)
+        if k in db.strs: bulk(&out, db.strs[k])
+        else: nil_bulk(&out)
+    "del", "unlink":
+      var n = 0
+      for i in 1..a.len:
+        let k = a[i]
+        touch(&db, k, now)
+        if del_key(&db, k): n += 1
+      integer(&out, n)
+    "exists", "touch":
+      var n = 0
+      for i in 1..a.len:
+        let k = a[i]
+        touch(&db, k, now)
+        if kind(db, k) != T_NONE: n += 1
+      integer(&out, n)
+    "expire", "pexpire", "expireat", "pexpireat": cmd_expire(&db, &out, name, a, now)
+    "ttl", "pttl":
+      let k = a[1]
+      touch(&db, k, now)
+      if kind(db, k) == T_NONE: integer(&out, -2)
+      elif not (k in db.exp): integer(&out, -1)
+      else:
+        let left = db.exp[k] - now
+        if name == "ttl": integer(&out, (left + 500) / 1000)
+        else: integer(&out, left)
+    "persist":
+      let k = a[1]
+      touch(&db, k, now)
+      if kind(db, k) != T_NONE and db.exp.remove(k): integer(&out, 1)
+      else: integer(&out, 0)
+    "type":
+      let k = a[1]
+      touch(&db, k, now)
+      simple(&out, type_name(kind(db, k)))
+    "keys":
+      if a.len != 2:
+        wrong_args(&out, name)
+        return
+      expire_cycle(&db, now)
+      var hits: [Str] = []
+      for k in all_keys(db):
+        if matches(a[1], k): hits.push(k)
+      array(&out, hits.len)
+      for k in hits: bulk(&out, k)
+    "scan": cmd_scan(&db, &out, a, now)
+    "randomkey":
+      expire_cycle(&db, now)
+      let ks = all_keys(db)
+      if ks.len == 0: nil_bulk(&out)
+      else: bulk(&out, ks[0])
+    "dbsize":
+      if a.len != 1:
+        wrong_args(&out, name)
+        return
+      expire_cycle(&db, now)
+      integer(&out, dbsize(db))
+    "flushdb", "flushall":
+      if a.len > 2 or (a.len == 2 and a[1].lower() != "sync" and a[1].lower() != "async"):
+        error(&out, E_SYNTAX)
+        return
+      db = Db()
+      ok(&out)
+    "select":
+      if a.len != 2:
+        wrong_args(&out, name)
+        return
+      let n = int_arg(&out, a[1]) else return
+      if n == 0: ok(&out)
+      elif n < 0 or n >= 16: error(&out, "ERR DB index is out of range")
+      else: error(&out, "ERR SELECT is not allowed in this server: only database 0")
+    "lpush", "rpush", "lpushx", "rpushx":
+      let k = a[1]
+      touch(&db, k, now)
+      let t = kind(db, k)
+      if t != T_NONE and t != T_LIST:
+        error(&out, E_WRONGTYPE)
+        return
+      if t == T_NONE:
+        if name == "lpushx" or name == "rpushx":
+          integer(&out, 0)
+          return
+        db.lists[k] = Deq()
+      for i in 2..a.len:
+        if name == "lpush" or name == "lpushx": deq_push_front(&db.lists[k], a[i])
+        else: db.lists[k].items.push(a[i])
+      integer(&out, deq_len(db.lists[k]))
+    "lpop", "rpop":
+      let k = a[1]
+      touch(&db, k, now)
+      var count = -1
+      if a.len > 3:
+        wrong_args(&out, name)
+        return
+      if a.len == 3:
+        let c = parse_int(a[2]) else -1
+        if c < 0:
+          error(&out, "ERR value is out of range, must be positive")
+          return
+        count = c
+      if not (k in db.lists):
+        if kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+        elif count >= 0: out += "*-1\r\n"
+        else: nil_bulk(&out)
+        return
+      if count < 0:
+        if name == "lpop": bulk(&out, deq_pop_front(&db.lists[k]))
+        else: bulk(&out, deq_pop_back(&db.lists[k]))
+      else:
+        let n = min(count, deq_len(db.lists[k]))
+        array(&out, n)
+        for i in 0..n:
+          if name == "lpop": bulk(&out, deq_pop_front(&db.lists[k]))
+          else: bulk(&out, deq_pop_back(&db.lists[k]))
+      if deq_len(db.lists[k]) == 0: del_key(&db, k)
+    "llen":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.lists: integer(&out, deq_len(db.lists[k]))
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "lindex":
+      let k = a[1]
+      touch(&db, k, now)
+      let i = int_arg(&out, a[2]) else return
+      if k in db.lists:
+        let n = deq_len(db.lists[k])
+        let j = i + n if i < 0 else i
+        if j < 0 or j >= n: nil_bulk(&out)
+        else: bulk(&out, db.lists[k].items[db.lists[k].head + j])
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: nil_bulk(&out)
+    "lrange":
+      let k = a[1]
+      touch(&db, k, now)
+      let s = int_arg(&out, a[2]) else return
+      let e = int_arg(&out, a[3]) else return
+      if k in db.lists:
+        let (x, y) = range_of(s, e, deq_len(db.lists[k]))
+        array(&out, y - x)
+        let h = db.lists[k].head
+        for i in x..y: bulk(&out, db.lists[k].items[h + i])
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: out += "*0\r\n"
+    "hset", "hmset":
+      if a.len % 2 == 1:
+        wrong_args(&out, name)
+        return
+      let k = a[1]
+      touch(&db, k, now)
+      let t = kind(db, k)
+      if t != T_NONE and t != T_HASH:
+        error(&out, E_WRONGTYPE)
+        return
+      if t == T_NONE: db.hashes[k] = {}
+      var added = 0
+      var i = 2
+      while i < a.len:
+        let f = a[i]
+        if not (f in db.hashes[k]): added += 1
+        db.hashes[k][f] = a[i + 1]
+        i += 2
+      if name == "hset": integer(&out, added)
+      else: ok(&out)
+    "hsetnx":
+      let k = a[1]
+      touch(&db, k, now)
+      let t = kind(db, k)
+      if t != T_NONE and t != T_HASH:
+        error(&out, E_WRONGTYPE)
+        return
+      if t == T_NONE: db.hashes[k] = {}
+      let f = a[2]
+      if f in db.hashes[k]: integer(&out, 0)
+      else:
+        db.hashes[k][f] = a[3]
+        integer(&out, 1)
+    "hget":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.hashes:
+        let f = a[2]
+        if f in db.hashes[k]: bulk(&out, db.hashes[k][f])
+        else: nil_bulk(&out)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: nil_bulk(&out)
+    "hmget":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.hashes:
+        array(&out, a.len - 2)
+        for i in 2..a.len:
+          let f = a[i]
+          if f in db.hashes[k]: bulk(&out, db.hashes[k][f])
+          else: nil_bulk(&out)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else:
+        array(&out, a.len - 2)
+        for i in 2..a.len: nil_bulk(&out)
+    "hexists":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.hashes:
+        let f = a[2]
+        integer(&out, 1 if f in db.hashes[k] else 0)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "hgetall", "hkeys", "hvals":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.hashes:
+        let n = db.hashes[k].len
+        array(&out, n * 2 if name == "hgetall" else n)
+        for f, v in db.hashes[k]:
+          if name != "hvals": bulk(&out, f)
+          if name != "hkeys": bulk(&out, v)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: out += "*0\r\n"
+    "hdel":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.hashes:
+        var n = 0
+        for i in 2..a.len:
+          if db.hashes[k].remove(a[i]): n += 1
+        if db.hashes[k].len == 0: del_key(&db, k)
+        integer(&out, n)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "hlen":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.hashes: integer(&out, db.hashes[k].len)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "hincrby":
+      let k = a[1]
+      touch(&db, k, now)
+      let delta = int_arg(&out, a[3]) else return
+      let t = kind(db, k)
+      if t != T_NONE and t != T_HASH:
+        error(&out, E_WRONGTYPE)
+        return
+      if t == T_NONE: db.hashes[k] = {}
+      let f = a[2]
+      var cur = 0
+      if f in db.hashes[k]:
+        let cur_o = parse_int(db.hashes[k][f])
+        if cur_o == nil:
+          error(&out, "ERR hash value is not an integer")
+          return
+        cur = cur_o else 0
+      let v_o = add_checked(cur, delta)
+      if v_o == nil:
+        error(&out, E_OVERFLOW)
+        return
+      let v = v_o else 0
+      db.hashes[k][f] = "{v}"
+      integer(&out, v)
+    "sadd", "srem":
+      let k = a[1]
+      touch(&db, k, now)
+      let t = kind(db, k)
+      if t != T_NONE and t != T_SET:
+        error(&out, E_WRONGTYPE)
+        return
+      if t == T_NONE:
+        if name == "srem":
+          integer(&out, 0)
+          return
+        db.sets[k] = {}
+      var n = 0
+      for i in 2..a.len:
+        if name == "sadd":
+          if db.sets[k].add(a[i]): n += 1
+        elif db.sets[k].remove(a[i]): n += 1
+      if db.sets[k].len == 0: del_key(&db, k)
+      integer(&out, n)
+    "smembers":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.sets:
+        array(&out, db.sets[k].len)
+        for m in db.sets[k]: bulk(&out, m)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: out += "*0\r\n"
+    "sismember":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.sets:
+        let m = a[2]
+        integer(&out, 1 if m in db.sets[k] else 0)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "scard":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.sets: integer(&out, db.sets[k].len)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "zadd": cmd_zadd(&db, &out, a, now)
+    "zscore":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.zsets:
+        let m = a[2]
+        if m in db.zsets[k]: bulk(&out, fmt_float(db.zsets[k][m]))
+        else: nil_bulk(&out)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: nil_bulk(&out)
+    "zcard":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.zsets: integer(&out, db.zsets[k].len)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "zrem":
+      let k = a[1]
+      touch(&db, k, now)
+      if k in db.zsets:
+        var n = 0
+        for i in 2..a.len:
+          if db.zsets[k].remove(a[i]): n += 1
+        if db.zsets[k].len == 0: del_key(&db, k)
+        integer(&out, n)
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: integer(&out, 0)
+    "zrange", "zrevrange": cmd_zrange(&db, &out, name, a, now)
+    "zrank", "zrevrank":
+      let k = a[1]
+      touch(&db, k, now)
+      if a.len != 3:
+        wrong_args(&out, name)
+        return
+      if k in db.zsets:
+        let m = a[2]
+        if not (m in db.zsets[k]):
+          nil_bulk(&out)
+          return
+        let sorted_ms = zsorted(db.zsets[k])
+        for i in 0..sorted_ms.len:
+          if sorted_ms[i].1 == m:
+            integer(&out, i if name == "zrank" else sorted_ms.len - 1 - i)
+            return
+      elif kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+      else: nil_bulk(&out)
+    "info":
+      var s = "# Server\r\nredis_version:7.2.0\r\nredis_mode:standalone\r\nvuredis:1\r\n"
+      s += "\r\n# Keyspace\r\n"
+      let n = dbsize(db)
+      if n > 0: s += "db0:keys={n},expires={db.exp.len},avg_ttl=0\r\n"
+      bulk(&out, s)
+    "config":
+      if a.len < 2:
+        wrong_args(&out, name)
+        return
+      let sub = a[1].lower()
+      if sub == "get":
+        if a.len < 3:
+          wrong_args(&out, "config|get")
+          return
+        var pairs: [Str] = []
+        let known = ["save", "appendonly", "databases", "maxmemory", "maxclients", "timeout", "bind", "port"]
+        let vals = ["", "no", "16", "0", "10000", "0", "*", "6379"]
+        for i in 2..a.len:
+          for j in 0..known.len:
+            if matches(a[i].lower(), known[j]):
+              pairs.push(known[j])
+              pairs.push(vals[j])
+        array(&out, pairs.len)
+        for p in pairs: bulk(&out, p)
+      elif sub == "set" or sub == "resetstat" or sub == "rewrite": ok(&out)
+      else: error(&out, "ERR unknown subcommand '{a[1]}'. Try CONFIG HELP.")
+    "command":
+      out += "*0\r\n"
+    "time":
+      array(&out, 2)
+      bulk(&out, "{now / 1000}")
+      bulk(&out, "{(now % 1000) * 1000}")
+    "lastsave": integer(&out, now / 1000)
+    "save", "bgsave": ok(&out)
+    _:
+      var msg = "ERR unknown command '{a[0]}', with args beginning with: "
+      for i in 1..a.len: msg += "'{a[i]}' "
+      error(&out, msg)
+
+fn cmd_set(var db: Db, var out: Str, a: [Str], now: Int):
+  var nx = false
+  var xx = false
+  var get = false
+  var keepttl = false
+  var at = -1
+  var unit = ""
+  var i = 3
+  while i < a.len:
+    let o = a[i].lower()
+    if o == "nx" and not xx: nx = true
+    elif o == "xx" and not nx: xx = true
+    elif o == "get": get = true
+    elif o == "keepttl" and unit == "": keepttl = true
+    elif (o == "ex" or o == "px" or o == "exat" or o == "pxat") and unit == "" and not keepttl and i + 1 < a.len:
+      unit = o
+      i += 1
+      let n_o = parse_int(a[i])
+      if n_o == nil:
+        error(&out, E_NOTINT)
+        return
+      let n = n_o else 0
+      if n <= 0:
+        error(&out, "ERR invalid expire time in 'set' command")
+        return
+      var ms = 0
+      if o == "ex" or o == "exat":
+        if n > 9223372036854775 - now / 1000:
+          error(&out, "ERR invalid expire time in 'set' command")
+          return
+        ms = n * 1000
+      else:
+        if n > 9223372036854775807 - now:
+          error(&out, "ERR invalid expire time in 'set' command")
+          return
+        ms = n
+      if o == "ex" or o == "px": at = now + ms
+      else: at = ms
+    else:
+      error(&out, E_SYNTAX)
+      return
+    i += 1
+  let k = a[1]
+  touch(&db, k, now)
+  let t = kind(db, k)
+  if get and t != T_NONE and t != T_STR:
+    error(&out, E_WRONGTYPE)
+    return
+  if get:
+    if t == T_STR: bulk(&out, db.strs[k])
+    else: nil_bulk(&out)
+  if (nx and t != T_NONE) or (xx and t == T_NONE):
+    if not get: nil_bulk(&out)
+    return
+  if t != T_STR and t != T_NONE: del_key(&db, k)
+  db.strs[k] = a[2]
+  if at >= 0: db.exp[k] = at
+  elif not keepttl and db.exp.len > 0: db.exp.remove(k)
+  if not get: ok(&out)
+
+fn cmd_incr(var db: Db, var out: Str, k: Str, delta: Int, now: Int):
+  touch(&db, k, now)
+  var cur = 0
+  if k in db.strs:
+    let cur_o = parse_int(db.strs[k])
+    if cur_o == nil:
+      error(&out, E_NOTINT)
+      return
+    cur = cur_o else 0
+  elif kind(db, k) != T_NONE:
+    error(&out, E_WRONGTYPE)
+    return
+  let v_o = add_checked(cur, delta)
+  if v_o == nil:
+    error(&out, E_OVERFLOW)
+    return
+  let v = v_o else 0
+  db.strs[k] = "{v}"
+  integer(&out, v)
+
+fn cmd_expire(var db: Db, var out: Str, name: Str, a: [Str], now: Int):
+  let n = int_arg(&out, a[2]) else return
+  var nx = false
+  var xx = false
+  var gt = false
+  var lt = false
+  for i in 3..a.len:
+    let o = a[i].lower()
+    if o == "nx": nx = true
+    elif o == "xx": xx = true
+    elif o == "gt": gt = true
+    elif o == "lt": lt = true
+    else:
+      error(&out, "ERR Unsupported option {a[i]}")
+      return
+  if nx and (xx or gt or lt):
+    error(&out, "ERR NX and XX, GT or LT options at the same time are not compatible")
+    return
+  if gt and lt:
+    error(&out, "ERR GT and LT options at the same time are not compatible")
+    return
+  var at = 0
+  let secs = name == "expire" or name == "expireat"
+  let rel = name == "expire" or name == "pexpire"
+  if secs:
+    if n > 9223372036854775 or n < -9223372036854775:
+      error(&out, "ERR invalid expire time in '{name}' command")
+      return
+  var ms = n * 1000 if secs else n
+  if rel:
+    let s_o = add_checked(ms, now)
+    if s_o == nil:
+      error(&out, "ERR invalid expire time in '{name}' command")
+      return
+    let s = s_o else 0
+    at = s
+  else:
+    at = ms
+  let k = a[1]
+  touch(&db, k, now)
+  if kind(db, k) == T_NONE:
+    integer(&out, 0)
+    return
+  let cur = db.exp.get(k, -1)
+  if nx and cur >= 0:
+    integer(&out, 0)
+    return
+  if xx and cur < 0:
+    integer(&out, 0)
+    return
+  if gt and (cur < 0 or at <= cur):
+    integer(&out, 0)
+    return
+  if lt and cur >= 0 and at >= cur:
+    integer(&out, 0)
+    return
+  if at <= now:
+    del_key(&db, k)
+  else:
+    db.exp[k] = at
+  integer(&out, 1)
+
+# SCAN returns every matching key in one call with cursor 0: COUNT is only a hint in Redis, and this
+# way a key present for the whole scan is always returned, whatever else changes.
+fn cmd_scan(var db: Db, var out: Str, a: [Str], now: Int):
+  let cur_o = parse_int(a[1])
+  if cur_o == nil:
+    error(&out, "ERR invalid cursor")
+    return
+  let cur = cur_o else 0
+  var pat = "*"
+  var typ = ""
+  var i = 2
+  while i < a.len:
+    let o = a[i].lower()
+    if o == "match" and i + 1 < a.len: pat = a[i + 1]
+    elif o == "count" and i + 1 < a.len:
+      let c_o = parse_int(a[i + 1])
+      if c_o == nil:
+        error(&out, E_NOTINT)
+        return
+      let c = c_o else 0
+      if c < 1:
+        error(&out, E_SYNTAX)
+        return
+    elif o == "type" and i + 1 < a.len: typ = a[i + 1].lower()
+    else:
+      error(&out, E_SYNTAX)
+      return
+    i += 2
+  expire_cycle(&db, now)
+  var hits: [Str] = []
+  if cur == 0:
+    for k in all_keys(db):
+      if matches(pat, k) and (typ == "" or type_name(kind(db, k)) == typ): hits.push(k)
+  array(&out, 2)
+  bulk(&out, "0")
+  array(&out, hits.len)
+  for k in hits: bulk(&out, k)
+
+fn cmd_zadd(var db: Db, var out: Str, a: [Str], now: Int):
+  var nx = false
+  var xx = false
+  var gt = false
+  var lt = false
+  var ch = false
+  var incr = false
+  var i = 2
+  while i < a.len:
+    let o = a[i].lower()
+    if o == "nx": nx = true
+    elif o == "xx": xx = true
+    elif o == "gt": gt = true
+    elif o == "lt": lt = true
+    elif o == "ch": ch = true
+    elif o == "incr": incr = true
+    else: break
+    i += 1
+  let left = a.len - i
+  if left == 0 or left % 2 == 1:
+    error(&out, E_SYNTAX)
+    return
+  if nx and xx:
+    error(&out, "ERR XX and NX options at the same time are not compatible")
+    return
+  if (gt and nx) or (lt and nx) or (gt and lt):
+    error(&out, "ERR GT, LT, and/or NX options at the same time are not compatible")
+    return
+  if incr and left > 2:
+    error(&out, "ERR INCR option supports a single increment-element pair")
+    return
+  var scores: [Float] = []
+  var j = i
+  while j < a.len:
+    let f_o = parse_float(a[j])
+    if f_o == nil:
+      error(&out, E_NOTFLOAT)
+      return
+    let f = f_o else 0.0
+    scores.push(f)
+    j += 2
+  let k = a[1]
+  touch(&db, k, now)
+  let t = kind(db, k)
+  if t != T_NONE and t != T_ZSET:
+    error(&out, E_WRONGTYPE)
+    return
+  if t == T_NONE:
+    if xx:
+      if incr: nil_bulk(&out)
+      else: integer(&out, 0)
+      return
+    db.zsets[k] = {}
+  var added = 0
+  var changed = 0
+  var last = 0.0
+  var last_ok = true
+  j = i
+  var si = 0
+  while j < a.len:
+    let m = a[j + 1]
+    var s = scores[si]
+    let has = m in db.zsets[k]
+    if has:
+      let old = db.zsets[k][m]
+      if incr:
+        s = old + s
+        if s != s:
+          error(&out, "ERR resulting score is not a number (NaN)")
+          if db.zsets[k].len == 0: del_key(&db, k)
+          return
+      if nx or (gt and s <= old) or (lt and s >= old):
+        last_ok = false
+      else:
+        if s != old:
+          db.zsets[k][m] = s
+          changed += 1
+        last = s
+        last_ok = true
+    else:
+      if xx:
+        last_ok = false
+      else:
+        db.zsets[k][m] = s
+        added += 1
+        last = s
+        last_ok = true
+    j += 2
+    si += 1
+  if db.zsets[k].len == 0: del_key(&db, k)
+  if incr:
+    if last_ok: bulk(&out, fmt_float(last))
+    else: nil_bulk(&out)
+  else:
+    integer(&out, added + changed if ch else added)
+
+fn zsorted(z: {Str: Float}) -> [(Float, Str)]:
+  var xs: [(Float, Str)] = []
+  xs.reserve(z.len)
+  for m, s in z: xs.push((s, m))
+  xs.sort(by: fn(x, y) => x.0 < y.0 or (x.0 == y.0 and x.1 < y.1))
+  return xs
+
+fn cmd_zrange(var db: Db, var out: Str, name: Str, a: [Str], now: Int):
+  var withscores = false
+  var rev = name == "zrevrange"
+  for i in 4..a.len:
+    let o = a[i].lower()
+    if o == "withscores": withscores = true
+    elif o == "rev" and name == "zrange": rev = true
+    else:
+      error(&out, E_SYNTAX)
+      return
+  let s = int_arg(&out, a[2]) else return
+  let e = int_arg(&out, a[3]) else return
+  let k = a[1]
+  touch(&db, k, now)
+  if not (k in db.zsets):
+    if kind(db, k) != T_NONE: error(&out, E_WRONGTYPE)
+    else: out += "*0\r\n"
+    return
+  let xs = zsorted(db.zsets[k])
+  let n = xs.len
+  let (x, y) = range_of(s, e, n)
+  array(&out, (y - x) * 2 if withscores else y - x)
+  for i in x..y:
+    let j = n - 1 - i if rev else i
+    bulk(&out, xs[j].1)
+    if withscores: bulk(&out, fmt_float(xs[j].0))

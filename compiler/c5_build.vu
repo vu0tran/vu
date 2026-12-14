@@ -132,6 +132,23 @@ fn vis(sig: Str) -> Str:
   if sig.startswith("static "): return "VU_FN " + sig[7..sig.len]
   return sig
 
+# A function with a loop over a list's elements by index, unchecked (a loop copy's: (*(&(X).data[i]))): built in several
+# versions for newer x86 CPUs, one picked at startup, when the program is built for one without AVX2
+# (VU_CLONE in rt/runtime.c; packaging/tools/build.sh builds for x86-64-v2). Not an inline function.
+fn vis_clone(sig: Str, body: Str) -> Str:
+  let v = vis(sig)
+  if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find("(*(&(", 0) < 0: return v
+  if v.find(" vu_main(", 0) >= 0: return v
+  # (clang refuses target_clones beside noinline, and never inlines such a function anyway:
+  # VU_CLONE_NI is both under gcc, the versions alone under clang; other attributes: no versions)
+  var r = v[6..v.len]
+  var mac = "VU_CLONE "
+  if r.startswith("__attribute__((noinline)) "):
+    r = r[26..r.len]
+    mac = "VU_CLONE_NI "
+  if r.find("__attribute__", 0) >= 0: return v
+  return "VU_FN " + mac + r
+
 # export fn f: the C function f, in C's terms. A Str arrives as (const char *, int64_t length; a
 # negative length: up to the NUL), a list as (const T *, int64_t count), both borrowed for the call. A
 # Str or list result is a malloc'd copy (a Str's with a NUL after it) and its length in *vu_out_len
@@ -4314,10 +4331,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* -- Adaptive memoization: the caches of struct and enum results */")
     for d in g.memo_decls_t: out.push(d)
     out.push("/* end of the caches of struct and enum results */")
-  for sig in g.sigs:
-    if starts_with(sig, "static"): out.push(vis(sig) + ";")
+  for i in 0..g.sigs.len:
+    if starts_with(g.sigs[i], "static"): out.push(vis_clone(g.sigs[i], g.bodies[i]) + ";")
   for k in 1..nlam + 1:
-    if k in g.lam_sigs: out.push(vis(g.lam_sigs[k]) + ";")
+    if k in g.lam_sigs: out.push(vis_clone(g.lam_sigs[k], g.lam_bodies[k]) + ";")
   for tname in g.thunks:
     let tps = copy_params(g.fns[tname].params)
     var r = ct(g, g.fns[tname].ret)
@@ -4496,7 +4513,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   # (each body moved, not copied: nothing reads them after this)
   for i in 0..g.sigs.len:
     out.push("/* vu-part */")
-    out.push(vis(g.sigs[i]) + " {{")
+    out.push(vis_clone(g.sigs[i], g.bodies[i]) + " {{")
     if g.bodies[i] != "":
       var b = ""
       swap(&b, &g.bodies[i])
@@ -4505,7 +4522,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   for k in 1..nlam + 1:
     if k in g.lam_sigs:
       out.push("/* vu-part */")
-      out.push(vis(g.lam_sigs[k]) + " {{")
+      out.push(vis_clone(g.lam_sigs[k], g.lam_bodies[k]) + " {{")
       out.push(g.lam_bodies[k] + "")
       out.push("}}")
   # export fn: the C functions (vu build --lib), and their declarations for the header, in a comment
@@ -8290,7 +8307,7 @@ fn sp_renamed(t: Str, from: Int, calls: [Int], ren: [Bool]) -> Str:
 fn sp_copyable(f: Str, lines: Int) -> Bool:
   if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
   let nl = f.find("\n", 0)
-  if nl < 0 or f[0..nl].find("noinline", 0) >= 0: return false
+  if nl < 0 or f[0..nl].find("noinline", 0) >= 0 or f[0..nl].find("VU_CLONE_NI", 0) >= 0: return false
   if f.count("\n") > lines: return false
   var s = f.find("static ", 0)
   while s >= 0:

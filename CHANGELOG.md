@@ -18554,6 +18554,53 @@ the build before and after, compared:
 
 Found nothing in vknip's output; the attack rounds found only the harness's own mistake above.
 
+## vuredis: a Redis-compatible server in Vu (branch vuredis)
+
+`redis/` is an in-memory server that speaks RESP2, so Redis clients (`redis-cli`, `redis-benchmark`,
+client libraries) work against it: `vu build redis/main.vu -o vuredis && ./vuredis [--port] 6379`.
+
+- **Protocol**: multibulk and inline requests (quotes and `\xHH` escapes as `sdssplitargs`), pipelined
+  batches, Redis's limits and its protocol-error replies (then the connection closes).
+- **Commands**: PING, ECHO, SET (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL), GET, SETNX, SETEX, PSETEX, GETSET,
+  GETDEL, STRLEN, APPEND, INCR/INCRBY/DECR/DECRBY/INCRBYFLOAT, MSET/MSETNX/MGET, DEL/UNLINK, EXISTS/TOUCH,
+  EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT (NX/XX/GT/LT), TTL/PTTL, PERSIST, TYPE, KEYS, SCAN (MATCH/COUNT/TYPE),
+  RANDOMKEY, DBSIZE, FLUSHDB/FLUSHALL, SELECT 0, INFO, CONFIG GET/SET, CLIENT SETNAME/GETNAME/SETINFO,
+  HELLO 2, COMMAND, TIME, QUIT; lists (LPUSH/RPUSH/LPUSHX/RPUSHX, LPOP/RPOP with a count, LRANGE, LLEN,
+  LINDEX), hashes (HSET/HMSET/HSETNX, HGET/HMGET, HGETALL/HKEYS/HVALS, HDEL, HLEN, HEXISTS, HINCRBY), sets
+  (SADD, SREM, SMEMBERS, SISMEMBER, SCARD), sorted sets (ZADD with NX/XX/GT/LT/CH/INCR, ZRANGE with
+  WITHSCORES/REV, ZREVRANGE, ZSCORE, ZCARD, ZREM, ZRANK, ZREVRANK) and pub/sub (SUBSCRIBE, UNSUBSCRIBE,
+  PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB CHANNELS/NUMSUB/NUMPAT). Expiry is lazy (on access) plus a
+  sweep every 100 ms.
+- **Design**: one owner task holds the keyspace and runs every command; a task per connection reads and
+  parses, sends each batch of complete commands over a channel, and waits for the replies before
+  reading more. Nothing but channels is shared, and the owner never waits on a client: an ordinary
+  client always has room for its one reply, and a subscriber whose outbox (256 messages) is full is
+  dropped, as Redis drops a client over its output-buffer limit.
+- **Tests**: `tests/run_redis.py` (raw sockets) checks 60 replies against Redis's documentation, and
+  when `redis-server` is installed runs 202 commands, KEYS/SCAN patterns, inline requests and
+  protocol errors against both servers and requires the same bytes (scores included: Redis 7's
+  `fpconv_dtoa` format). Then pipelining (5,000 commands in one write), a request sent byte by byte,
+  a 3 MB value, expiry, QUIT, pub/sub, a subscriber that stops reading (dropped; the others get all
+  20,000 messages), 2,000 connections at once, and 40 clients counting to 20,000. 320 checks pass in a
+  release build, under ASan/UBSan (`--san`) and under ThreadSanitizer (`CC=clang ... --tsan`, checked
+  to link the TSan runtime).
+- **Attack rounds**: the first differential run found 7 differences (HSETNX's and ZADD's arity,
+  INCRBYFLOAT's text, which Redis writes with 17 decimals, and a test of mine expecting PUBLISH to reach
+  nobody while a pattern matched). The second found 3 (scores over 1e308 must be refused, hex scores are
+  accepted, and Redis's score format), and a PSETEX near the largest Int that would have overflowed.
+  The third (slow subscriber, 2,000 connections) found nothing.
+- **Speed** (`redis-benchmark -t set,get -n 200000`, 50 clients, Apple M1 Max with the machine under a
+  load average of 25 to 38 from other work, so the numbers swing run to run; best of 3 to 5 runs):
+  with `-P 16`, vuredis 1.23 M SETs and 1.20 M GETs a second, Redis 7.2.4 1.53 M and 1.55 M; without
+  pipelining, vuredis 77 k and 77 k, Redis 131 k and 109 k. Every request crosses threads twice (to
+  the owner and back), which is most of the gap without pipelining. All on one thread (`VU_THREADS=1`)
+  was slower: 584 k / 602 k pipelined, 42 k / 46 k without. A sharded keyspace (several owners) wasn't
+  tried: it wouldn't remove the two crossings, and multi-key commands would need all the owners.
+- **Not done**: transactions (MULTI/EXEC/WATCH), blocking pops, Lua, persistence (RDB/AOF), replication,
+  RESP3, databases other than 0, ZRANGE BYSCORE/BYLEX and the other ZSET commands, the bit, stream,
+  HyperLogLog and geo types, SCAN returns every key in one call (correct, since COUNT is a hint, but
+  one big reply for a big keyspace), ZRANGE sorts the set on each call, and integral scores from 1e18
+  to 2e19 are written whole where Redis's Grisu digits sometimes write them as `7e+18`.
 ## vugrep: a ripgrep-style recursive search (branch vugrep)
 
 `grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the
@@ -19430,3 +19477,46 @@ tests was read: the checks are there; that of the output tests: the steps are pl
 
 Not checked: the full gate (not run, by the rules of this round: about 20 sessions share the
 machine), the other suites, Linux and gcc, and bench/ programs other than those above.
+
+
+## Versions for newer CPUs: a baseline x86 build picks AVX2 or AVX-512 loops at startup (branch vu-vec-mv)
+
+`vu build` compiles for the machine it runs on (`-march=native`), but a binary made for others (`VU_MARCH`,
+and packaging/tools/build.sh, which builds for x86-64-v2) gets only SSE4.2. On a Xeon 6975P with gcc 13,
+n-body built for x86-64-v2 took 2.94 s against 1.01 s native, and spectral-norm 0.495 s against 0.219 s.
+
+Now a function with a loop copy that reads list elements unchecked (`(*(&(X).data[i]))`, the loops the C
+compiler vectorizes) is declared `VU_CLONE`: when the C is built for an x86-64 CPU without AVX2, on Linux
+with glibc, in one C file, it is `target_clones("default", "arch=x86-64-v3", "arch=x86-64-v4")`. The
+compiler builds three versions, and glibc's ifunc picks one when the program starts. A native build has
+`__AVX2__`, so nothing changes there, nor on macOS or ARM. A par loop's body is `noinline`, and clang refuses
+target_clones beside noinline, so that case is `VU_CLONE_NI`: gcc gets both attributes, clang the versions
+alone (it never inlines a multiversioned function). `VU_NO_CLONES` turns it off.
+
+bench-cflags (Xeon 6975P, built with `-march=x86-64-v2`, without and with the versions; median of 7,
+outputs identical):
+
+| program | gcc 13 | clang 18 |
+|---|---|---|
+| n-body 20M | 2.937 s -> 0.890 s | 2.986 s -> 0.769 s |
+| spectral-norm 4000 | 0.495 s -> 0.251 s | 0.395 s -> 0.235 s |
+| intent/topk 10M | 0.106 s -> 0.102 s | 0.108 s -> 0.101 s |
+| soa2 1M | 0.332 s -> 0.336 s | 0.331 s -> 0.320 s |
+| mandelbrot, nsieve, fannkuch, binary-trees, msort | within 1% | within 1% |
+
+The v4 (AVX-512) version matters: with default and v3 alone, spectral-norm took 0.481 s (gcc). For the
+shipped tools there is little to win: vlint built for x86-64-v2 against native on an EPYC 9V45 was 1-4%
+slower (vjq's runs too short to tell).
+
+**Tried and rejected.** Versions of every function with a loop and an index into a list
+(`.data[`): mandelbrot's par body got versions too (its only list access is a checked one), and with clang it
+was 12% slower (0.261 -> 0.293 s); now only loop copies count. Two whole copies of the program, one per CPU,
+with `main` picking one: the runtime's constructors (pools, thread-local slots, signal handlers) would run
+twice, each copy setting up state the other then overwrites.
+
+**Attack rounds.** 1: clang rejected `target_clones` on a hidden function (a split build's `VU_FN`), so the
+versions are made only in one-file builds. 2: clang rejected it beside `noinline` (binary-trees' par body),
+hence `VU_CLONE_NI`. 3: mandelbrot's slowdown, above. Every program's output was the same in all three builds,
+in each bench-cflags run. Test 5756 (unchecked Float and Int loops, recursion, a par body): the same output as
+Python's, sanitizers clean. It runs natively in the suites, so the versions themselves are checked only by
+bench-cflags on Linux.
