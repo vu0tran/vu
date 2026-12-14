@@ -580,13 +580,25 @@ VU_G int64_t vu_par_live;
    (vu_par_run_auto, vu_red_nch, vu_pm_go) runs as written on its own thread, as its chunks would only
    take turns with the tasks on the same cores. */
 VU_G int vu_tasks_on;
+#ifndef VU_WASI
+/* The cores this program may run on: on Linux its affinity mask (taskset, a container's cpuset), else
+   the cores online. A pool sized by the cores online in a container held to 2 of 64 started 64
+   threads that took turns on 2 cores. */
+static inline long vu_cores(void) {
+#ifdef __linux__
+    cpu_set_t cs;
+    if (sched_getaffinity(0, sizeof cs, &cs) == 0 && CPU_COUNT(&cs) > 0) return CPU_COUNT(&cs);
+#endif
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
+#endif
 #if defined(VU_PAR) && defined(_OPENMP)
 int omp_get_max_threads(void);
 static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t > 0 ? t : 1; }
 #define vu_par_threads_now vu_par_threads
 #elif defined(VU_PAR)
 /* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from
-   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */
+   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores it may run on (vu_cores) */
 VU_G int vu_par_n;
 VU_ONCE int vu_par_threads(void);
 #ifndef VU_PART
@@ -596,7 +608,7 @@ VU_ONCE int vu_par_threads(void) {
     const char *e = getenv("OMP_NUM_THREADS");
     if (!e || !*e) e = getenv("VU_THREADS");
     long v = e ? atol(e) : 0;
-    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = vu_cores();
     if (v <= 0) v = 1;
     if (v > 256) v = 256;
     __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);
@@ -3555,7 +3567,7 @@ static int vu_kthreads(void) {
     const char *e = getenv("OMP_NUM_THREADS");
     if (!e || !*e) e = getenv("VU_THREADS");
     long v = e ? atol(e) : 0;
-    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = vu_cores();
     if (v <= 0) v = 1;
     if (v > VU_KMAX) v = VU_KMAX;
     __atomic_store_n(&vu_k_n, (int)v, __ATOMIC_RELAXED);

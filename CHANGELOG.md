@@ -12407,6 +12407,15 @@ total and then its count on one shared channel, so two consumers ending at once 
 main paired one's total with another's. The count now has a channel of its own. Ran 3 times at 4
 threads and in run_quick: exact.
 
+**Also: par loops' pool sized by the cores the program may use.** The pool (and vu_kthreads) took
+`sysconf(_SC_NPROCESSORS_ONLN)` when neither OMP_NUM_THREADS nor VU_THREADS was set, while task threads
+already read the affinity mask. Under `taskset`, or in a container whose cpuset holds 2 of 64 cores,
+a par loop started 64 threads that took turns on 2 cores. Now both read `sched_getaffinity` on Linux
+(`vu_cores`), the cores online elsewhere. Found while pinning bench/compare.sh's threaded benchmarks
+for the Linux runs. Checked here: builds, run_quick autopar/parpipe/parred/unordered passed, gcc 14
+audit clean. The new run_cli.sh check (a par program's Threads in /proc: all cores unpinned, 2 under
+`taskset -c 0,1`) runs only on Linux, so CI is its first run.
+
 ## Round 14C: the IndVarSimplify bug (branch vu-r14c)
 
 Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
