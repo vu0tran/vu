@@ -15,7 +15,16 @@ eng = wasmtime.Engine()
 # "not available in WebAssembly"); the runtime stops a too-deep recursion itself (a trap); WASI
 # reports an empty path as "Bad file descriptor"; and clang turns 465's endless recursion into a
 # loop, so it ends with the integer overflow its counter reaches instead of a stack overflow.
-KNOWN = {'180_os_run_bad_args', '30_empty_path', '465_closure_recursion_overflow'}
+KNOWN = {'180_os_run_bad_args', '30_empty_path', '465_closure_recursion_overflow',
+         # recursion hundreds of thousands of calls deep: native main gets a 256 MB stack, and wasmtime's
+         # own limit on nested WebAssembly calls (512 KB by default) traps first
+         '1710_fj_sum', '2984_copy_deep_self', '5440_main_stack_linked', '5451_solo_memo_deep',
+         '713_json_bad', '837_region_lent_trees',
+         # fs.temp_dir and os.run aren't available under WASI (3202 falls back to an empty folder name)
+         '2351_exit_drops_throwing_main_end', '4000_fs_read_special', '4002_eprint_one_write',
+         '3202_fs_read_sizes',
+         # a 32-bit address space: the huge preallocation runs out of memory before the size check panics
+         '3901_presize_panic_huge'}
 counts = {'passed': 0, 'failed': 0, 'skipped': 0, 'known': 0}
 
 
