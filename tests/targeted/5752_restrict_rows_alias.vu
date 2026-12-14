@@ -1,0 +1,65 @@
+# attack: restrict data pointers on rows of a list of lists: two rows that are the same row (Floyd-Warshall), a matrix plus its own transpose, a row index changed in the loop, a row pushed to in the loop, matrix multiply
+# expect: output 406.2500 1429.7500 221.0000 697.0000 320.7500 7 48125.0000
+fn fw(var d: [[Float]]):
+  let n = d.len
+  for k in 0..n:
+    for i in 0..n:
+      for j in 0..n:
+        d[i][j] = min(d[i][j], d[i][k] + d[k][j])
+
+fn addt(var a: [[Float]]):
+  for i in 0..a.len:
+    for j in 0..a.len:
+      a[i][j] += a[j][i]
+
+fn zigzag(var m: [[Float]]) -> Float:
+  var r = 0
+  var s = 0.0
+  for j in 0..m[0].len:
+    m[r][j] = m[r][j] * 2.0 + m[1 - r][j]
+    s += m[r][j]
+    r = 1 - r
+  return s
+
+fn grow(var m: [[Float]], i: Int):
+  for j in 0..3:
+    m[i].push(m[i][j] + 1.0)
+    m[i][j] = m[i][j] * 3.0
+
+fn matmul(a: [[Float]], b: [[Float]], var c: [[Float]]):
+  let n = a.len
+  for i in 0..n:
+    for j in 0..n:
+      for k in 0..n:
+        c[i][j] += a[i][k] * b[k][j]
+
+fn mat(n: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..n:
+    var row: [Float] = []
+    for j in 0..n:
+      x = (x * 1103515245 + 12345) % 2147483648
+      row.push(float(x % 97) / 4.0)
+    m.push(row)
+  return m
+
+fn total(m: [[Float]]) -> Float:
+  var s = 0.0
+  for row in m:
+    for v in row: s += v
+  return s
+
+fn main():
+  let n = arg(1, 7)
+  var d = mat(n, 3)
+  fw(&d)
+  var a = mat(n, 5)
+  addt(&a)
+  var z = mat(n, 7)
+  let zs = zigzag(&z)
+  var g = mat(4, 9)
+  grow(&g, 2)
+  var c = mat(n, 11)
+  matmul(mat(n, 13), mat(n, 17), &c)
+  print("{total(d):.4} {total(a):.4} {zs:.4} {total(z):.4} {total(g):.4} {g[2].len} {total(c):.4}")

@@ -1,0 +1,22 @@
+# attack: main ends while two tasks' calls still wait on blocking-call threads (reads of FIFOs no one will write; one task alone on its thread, one beside main) and a third waits for a program: the program ends at once with main's output, and the sanitizers report nothing (the waiting calls hold memory)
+# expect: output done
+fn reader(fs: Fs, own p: Str):
+  let s = fs.read(p) else "?"
+  print("never {s}")
+
+fn runner(os: Os):
+  let _ = os.run(["sleep", "2"]) else 0
+  print("never ran")
+
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  let _ = os.run(["mkfifo", d + "/f1"])?
+  let _ = os.run(["mkfifo", d + "/f2"])?
+  spawn reader(fs, d + "/f1")
+  spawn reader(fs, d + "/f2")
+  spawn runner(os)
+  os.sleep(0.1)
+  fs.remove(d + "/f1")?
+  fs.remove(d + "/f2")?
+  fs.remove(d)?
+  print("done")

@@ -49,10 +49,17 @@ one() {  # a program: the same with and without splitting
   if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')"; fi
 }
 export -f one; export VU RUNOPT SPLIT_LINES
-# SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith; shard 1 also runs the checks
-# after the programs
+# SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith, and every Nth of the checks
+# after the programs (the chk_* blocks below)
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 progs=$( (grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu) | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+# (the blocks of checks after the programs: see chk_* below)
+blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt"
+mine=$(printf '%s\n' $blocks | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+# SPLIT_LIST=1: what this shard runs, and stop
+if [ -n "$SPLIT_LIST" ]; then
+  echo "shard $si/$sn: $(printf '%s\n' $progs | grep -c .) programs; checks: $(echo $mine)"; exit 0
+fi
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
 res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/runs")
 n=$(echo "$res" | grep -c '^ok')
@@ -79,8 +86,17 @@ if last=$(echo "$pb" | tail -1 | grep -E '^[0-9]+ passed, [0-9]+ failed$'); then
 else
   fail=$((fail + 1)); echo "FAIL  run_pbuild.py didn't finish: $(echo "$pb" | tail -3 | tr '\n' ' ')"
 fi
-if [ "$si" -gt 1 ]; then echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit; fi
+# The checks below don't run per program: each is a block, and the blocks are dealt to the shards
+# (the k-th in $blocks to shard (k-1) mod N + 1), so every block runs once across the N shards and no
+# shard carries them all (bodies not indented: some edits below hold lines of Vu). The order deals the
+# slowest ones to different shards: the optimized compiler, the debug one, the edited copy.
+installed_c() {  # the C the installed compiler writes for its own source ($work/b.c), made once
+  [ -s "$work/b.c" ] || "$VU" build "$src" --emit-c "$work/b.c" -o "$work/vuc3" >/dev/null 2>&1
+}
+src="$PWD/../compiler/vuc.vu"
 
+# programs calling C, split and whole
+chk_ffi() {
 # programs that call C (extern blocks), in parts of 40 lines: the glue is in part 0 only, with the
 # functions that call it, so its own state (a count of live handles, kept by two modules) is the
 # same split
@@ -92,7 +108,10 @@ for m in ffi/*/main.vu; do
   if [ "$o1" = "$o2" ] && [ "$o2" = "$want" ]; then nf=$((nf+1)); else badf="$badf $m: [$o1] [$o2]"; fi
 done
 [ -z "$badf" ] && [ $nf -ge 10 ]; check "programs calling C print the same split and whole ($nf programs)" $? "$badf"
+}
 
+# the compiler built split (debug): no duplicated state, the same C
+chk_compiler_debug() {
 # a big program: the compiler's own source
 src="$PWD/../compiler/vuc.vu"
 rm -rf "$XDG_CACHE_HOME"
@@ -106,6 +125,13 @@ nparts=$(ls "$slot" | grep -c '\.o$')
 # .data.rel.ro (d), and the vu_m_* math function pointers, set to the C library's and never written)
 dup=$(for o in "$slot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+)$' | sort | uniq -d)
 [ -z "$dup" ]; check "no part has its own copy of the runtime's state" $? "$(echo "$dup" | head -20 | tr '\n' ' ')"
+installed_c
+"$work/vuc1" build "$src" --emit-c "$work/a.c" -o "$work/vuc2" >/dev/null 2>&1
+cmp -s "$work/a.c" "$work/b.c"; check "the split-built compiler writes the same C as the installed one" $? "$(diff "$work/a.c" "$work/b.c" | head -5)"
+}
+
+# vgolint built split: no duplicated state
+chk_golint() {
 # and of the runtime the compiler doesn't use: Memo, tasks and channels (vgolint has them all). Memo's
 # lock was once static, so each part had its own: two threads grew one Memo's table at once.
 rm -rf "$XDG_CACHE_HOME"/vu/parts
@@ -113,6 +139,10 @@ VU_SPLIT=always "$VU" build --debug "$PWD/../golint/main.vu" -o "$work/vgl" 2>"$
 gslot=$(ls -d "$XDG_CACHE_HOME"/vu/parts/*/ | head -1)
 gdup=$(for o in "$gslot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+)$' | sort | uniq -d)
 [ $rc -eq 0 ] && [ -z "$gdup" ] && nm "$gslot"/*.o 2>/dev/null | grep -q 'vu_memo_lock'; check "no part of vgolint has its own copy of the runtime's state (Memo, tasks, channels)" $? "rc=$rc $(head -3 "$work/eg") $(echo "$gdup" | tr '\n' ' ')"
+}
+
+# split_state.py on the header the parts include
+chk_static_state() {
 # and in the source: a static that isn't const in the header every part includes (the runtime, the
 # templates, glue headers, tried copies), where nm can miss one (a part that only stores to its copy
 # drops the store and the copy). ts/ctab.h's ct_slack_n was such a static: 0 for every part reading it.
@@ -128,15 +158,16 @@ printf '#include <stdint.h>\nstatic int64_t st_count;\nstatic inline int64_t st_
 printf 'extern "st.h":\n  fn st_bump(ffi: Ffi) -> Int\n\nfn main(ffi: Ffi):\n  print("{st_bump(ffi)}")\n' > "$work/st/main.vu"
 r=$(python3 split_state.py "$work/st/main.vu" 2>&1); rc=$?
 [ $rc -eq 1 ] && echo "$r" | grep -q "STATIC st_count " && echo "$r" | grep -q "STATIC st_bump.calls "; check "split_state.py finds a glue header's statics" $? "rc=$rc $r"
-"$work/vuc1" build "$src" --emit-c "$work/a.c" -o "$work/vuc2" >/dev/null 2>&1
-"$VU" build "$src" --emit-c "$work/b.c" -o "$work/vuc3" >/dev/null 2>&1
-cmp -s "$work/a.c" "$work/b.c"; check "the split-built compiler writes the same C as the installed one" $? "$(diff "$work/a.c" "$work/b.c" | head -5)"
+}
+
+# the compiler built split and optimized, and rebuilt after edits
+chk_compiler_opt() {
 # optimized builds are split too: the compiler built that way writes the same C
 # (built from a copy of its source, which the edits below change)
 mkdir -p "$work/c3"; cp "$src" "$work/c3/vuc.vu"
 s=$(now); VU_SPLIT=always "$VU" build "$work/c3/vuc.vu" -o "$work/vuc5" 2>"$work/e5"; rc=$?; t5=$(since $s)
 oslot=$(ls -td "$XDG_CACHE_HOME"/vu/parts/*/ | head -1)  # (its parts, before vuc5 makes others)
-"$work/vuc5" build "$src" --emit-c "$work/c.c" -o "$work/vuc6" >/dev/null 2>&1
+installed_c; "$work/vuc5" build "$src" --emit-c "$work/c.c" -o "$work/vuc6" >/dev/null 2>&1
 [ $rc -eq 0 ] && cmp -s "$work/c.c" "$work/b.c"; check "an optimized split build of the compiler writes the same C" $? "rc=$rc $(head -3 "$work/e5") $(diff "$work/c.c" "$work/b.c" | head -5)"
 # optimized rebuilds after edits (in the copy), counting the objects made: lines added at the top of a
 # function near the start of the file, which shift the lines of every function below it, compile the
@@ -168,6 +199,10 @@ $lq"
 orebuild "a function added near the start" 4
 "$work/vuc7" build "$src" --emit-c "$work/d.c" -o "$work/vuc8" >/dev/null 2>&1
 cmp -s "$work/d.c" "$work/b.c"; check "the compiler rebuilt after the edits writes the same C" $? "$(diff "$work/d.c" "$work/b.c" | head -5)"
+}
+
+# every example, optimized, split and whole
+chk_examples_opt() {
 # and every example, optimized, prints the same split and whole
 for f in ../examples/*.vu; do
   a=$(sed -n '3s/^# args: //p' "$f")
@@ -175,12 +210,16 @@ for f in ../examples/*.vu; do
   o1=$("$work/w1" 2>&1); o2=$("$work/w2" 2>&1)
   [ "$o1" = "$o2" ]; check "optimized split and whole: $(basename "$f")" $? "[$o1] [$o2]"
 done
+}
+
+# a copy of the compiler: an edit compiles one part
+chk_edit_copy() {
 # an edit to one function: one part compiled again
 cp -r ../compiler "$work/c2"; cp "$src" "$work/c2/vuc.vu"
 edit "$work/c2/vuc.vu" "fn shq(s: Str) -> Str:" "fn shq(s: Str) -> Str:
   let unused_here = 1"
 s=$(now); VU_SPLIT=always "$VU" build --debug "$work/c2/vuc.vu" -o "$work/vuc4" 2>"$work/e2"; rc=$?; t2=$(since $s)
-echo "the compiler: split build $t1 s, after a one-line edit $t2 s"
+echo "the copy of the compiler: split build (cold, one-line edit) $t2 s"
 [ $rc -eq 0 ]; check "a rebuild after an edit works" $? "$(head -5 "$work/e2")"
 # (a copy elsewhere is another program: its own folder)
 s=$(now); VU_SPLIT=always "$VU" build --debug "$work/c2/vuc.vu" -o "$work/vuc4" 2>/dev/null; t3=$(since $s)
@@ -189,8 +228,12 @@ s=$(now); VU_SPLIT=always "$VU" build --debug "$work/c2/vuc.vu" -o "$work/vuc4" 
 echo "the copy: unchanged $t3 s, after an edit $t4 s"
 # (the C compiler's share: each time less the unchanged rebuild's, which is the front end and the link;
 # the front end is a third of a quick build of the compiler since its runtime text compiles in seconds)
-python3 -c "import sys; sys.exit(0 if $t4 - $t3 < ($t1 - $t3) / 3 else 1)"; check "an edit compiles a third of the C or less" $? "first $t1 s, unchanged $t3 s, after an edit $t4 s"
+python3 -c "import sys; sys.exit(0 if $t4 - $t3 < ($t2 - $t3) / 3 else 1)"; check "an edit compiles a third of the C or less" $? "first (cold) $t2 s, unchanged $t3 s, after an edit $t4 s"
 "$work/vuc4" check "$src"; check "the rebuilt compiler works" $? ""
+}
+
+# functions cached by default, and precompiled headers clang won't take
+chk_memo_pch() {
 # an optimized build with functions cached by default (memo_auto) splits too: their caches are VU_G,
 # one for all the parts, and the wrapper and the function may land in different parts (1777, in parts
 # of 40 lines), on threads and on one
@@ -216,5 +259,10 @@ if command -v clang >/dev/null; then
   pok=$?
   [ "$p1" = "23 3" ] && [ "$p2" = "23 3" ] && [ "$p3" = "24 3" ] && [ $pok -eq 0 ]; check "builds go without a precompiled header clang won't take, and make it again" $? "[$p1] [$p2] [$p3] pch remade: $pok"
 fi
+}
+
+for b in $mine; do
+  bs=$(now); $b; echo "$b: $(since $bs) s"
+done
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

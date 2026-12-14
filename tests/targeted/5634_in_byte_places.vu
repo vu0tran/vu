@@ -1,0 +1,26 @@
+# attack: x in [Byte]/[Bool] where the list is a struct field, a read-only parameter, an element of a list of lists, and x an expression; min/max of [Float] fields and parameters
+# expect: output T F T T F T 9.5 -1 T F
+type Pack:
+  bytes: [Byte]
+  flags: [Bool]
+  fs: [Float]
+
+fn has(xs: [Byte], b: Byte) -> Bool:
+  return b in xs
+
+fn yn(b: Bool) -> Str:
+  return "T" if b else "F"
+
+fn spread(xs: [Float]) -> Float:
+  return max(xs)
+
+fn main():
+  var p = Pack([], [], [])
+  for i in 0..40:
+    p.bytes.push(byte(i * 3))
+    p.flags.push(i * 3 > 100)
+    p.fs.push(float(i % 20) * 0.5)
+  p.fs.push(-1.0)
+  var grid: [[Byte]] = [[byte(1), byte(2)], []]
+  let k = 7
+  print("{yn(byte(k * 3) in p.bytes)} {yn(byte(k * 3 + 1) in p.bytes)} {yn(true in p.flags)} {yn(has(p.bytes, byte(117)))} {yn(byte(1) in grid[1])} {yn(byte(2) in grid[0])} {spread(p.fs)} {min(p.fs)} {yn(not (byte(0) in grid[1]))} {yn(false in [p.flags[39]])}")

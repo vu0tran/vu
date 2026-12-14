@@ -34,6 +34,13 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
    runtime change. Nothing CPU-heavy runs while it does: it already uses every core, and several
    checks measure time and fail on a starved machine.
 
+Batching branches: `tools/combine.sh [--prs 12,14] NEW BRANCH...` merges several pushed
+branches into one new branch (worktree `../vu-NEW`, off `origin/main`) with one rebuild, so the
+batch costs one CI run. CHANGELOG conflicts keep both sides, the generated files take ours and are
+rebuilt, any other conflict stops it; new targeted tests whose numbers clash are renumbered above
+the highest. It prints the `run_quick.sh` pattern and the `gh pr create` command without running
+them. `--no-build` skips the rebuild (then build and commit the seed yourself).
+
 ## Speed rules
 
 - Check, don't build: `./vu check FILE` (milliseconds; every compile error comes from the

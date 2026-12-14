@@ -1,0 +1,32 @@
+# attack: 40 tasks each read a FIFO no one has opened yet (fs.read waits for a writer), so every thread has one, beside main and a no-op task; main sleeps, reads a normal file, then writes each FIFO: nothing hangs (a task blocked in a call used to stall every task of its thread, main's included)
+# expect: output main:hello readers:40 sum:820
+fn nop():
+  return
+
+fn reader(fs: Fs, own p: Str, i: Int, own out: Chan[Int]):
+  let s = fs.read(p) else "?"
+  out.send(int(s) else -1000)
+
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  for i in 0..40:
+    let _ = os.run(["mkfifo", d + "/p{i}"])?
+  fs.write(d + "/a", "hello")?
+  let out: Chan[Int] = chan(40)
+  spawn nop()
+  for i in 0..40:
+    spawn reader(fs, d + "/p{i}", i, out.share())
+  os.sleep(0.05)
+  let a = fs.read(d + "/a")?
+  for i in 0..40:
+    fs.write(d + "/p{i}", "{i + 1}")?
+  var n = 0
+  var sum = 0
+  for i in 0..40:
+    sum += out.recv()?
+    n += 1
+  for i in 0..40:
+    fs.remove(d + "/p{i}")?
+  fs.remove(d + "/a")?
+  fs.remove(d)?
+  print("main:{a} readers:{n} sum:{sum}")

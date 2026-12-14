@@ -1,0 +1,60 @@
+# attack: (macOS: the poller watches for room to write only once a task waits for it) two tasks take turns sending 1 MB runs on one connection, passing it between them (so between threads' pollers) each time it's full and waiting, while the client reads slowly; twice, on two connections: every byte arrives, in order, and nothing hangs
+# expect: output in order: true true
+fn chunk(k: Int) -> Str:
+  var s = ""
+  for i in 0..10000: s += str([byte((i * 7 + k) % 251)])
+  return s
+
+fn run(net: Net, c: Conn, r: Int) -> Bool:
+  for k in r * 100..r * 100 + 100:
+    net.send(c, chunk(k)) else return false
+  return true
+
+fn even(net: Net, own to_me: Chan[Conn], own to_other: Chan[Conn]):
+  for r in [0, 2]:
+    let c = to_me.recv() else return
+    if not run(net, c, r): return
+    to_other.send(c)
+
+fn odd(net: Net, own to_me: Chan[Conn], own to_other: Chan[Conn]):
+  for r in [1, 3]:
+    let c = to_me.recv() else return
+    if not run(net, c, r): return
+    if r == 1: to_other.send(c)
+
+fn spin():
+  var x = 0
+  for i in 0..300000: x = x +% i
+  if x == 7: print("")
+
+fn reader(net: Net, port: Int, own out: Chan[Bool]):
+  var want = ""
+  for k in 0..400: want += chunk(k)
+  var got = ""
+  var n = 0
+  match net.connect("127.0.0.1", port):
+    ok(c):
+      while got.len < want.len:
+        let s = net.recv(c) else break
+        if s.len == 0: break
+        got += s
+        n += 1
+        if n % 20 == 0: spin()
+    err(e): got = ""
+  out.send(got == want)
+
+fn main(net: Net) throws:
+  let l = net.listen(0)?
+  let port = net.port(l)
+  let out: Chan[Bool] = chan(2)
+  var res = ""
+  for conn in 0..2:
+    spawn reader(net, port, out.share())
+    let c = net.accept(l)?
+    let a: Chan[Conn] = chan(1)
+    let b: Chan[Conn] = chan(1)
+    spawn even(net, a.share(), b.share())
+    spawn odd(net, b.share(), a.share())
+    a.send(c)
+    res += " {out.recv()?}"
+  print("in order:{res}")
