@@ -30,14 +30,16 @@ one() {
   # element copy into a 40-byte result). Hiding the pointers from gcc instead (an empty asm) doubled
   # split's and find's instructions (522M to 1149M). The sanitizer builds above check real bounds.
   # -Wno-stringop-overflow: the same for writes (vu_chan_copy's 16-byte branch inlined into a receive
-  # of an 8-byte Int, which only runs for 16-byte elements).
+  # of an 8-byte Int, which only runs for 16-byte elements). -Wno-restrict: the same for memcpy's
+  # overlap check (5410: 18446744073709551611 bytes at a negative offset). Restrict parameters given the
+  # same place twice are avoided by the compiler itself (call_user, 2450).
   # (the count depends only on the C and gcc: cached under their hash next to the binaries)
-  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit4-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
+  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit5-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
   if [ -n "$key" ] && [ -f "$key" ] && { [ "$(cat "$key")" = 0 ] || [ -f "$key.txt" ]; }; then
     w=$(cat "$key"); touch "$key"; [ -f "$key.txt" ] && cp "$key.txt" "$work/w3.txt"
   else
     gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
-        -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -Wno-array-bounds -Wno-stringop-overread -Wno-stringop-overflow -O2 -c "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1
+        -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -Wno-array-bounds -Wno-stringop-overread -Wno-stringop-overflow -Wno-restrict -O2 -c "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1
     w=$(grep -c 'warning:' "$work/w.txt")
     # (a fresh audit keeps its first warnings to show: a count alone says nothing of what to fix)
     # (a warning in the generated C itself, c.c:LINE, shows that line too: the C isn't kept)

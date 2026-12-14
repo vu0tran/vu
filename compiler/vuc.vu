@@ -20275,7 +20275,11 @@ fn s_range(var g: G, n: Node) -> Bool:
       # (VU_UNROLL16: the pragma, except under AddressSanitizer, where gcc's whole unrolling of a loop
       # that inlines a call taking a local's address reported a stack-use-after-scope that isn't one:
       # targeted 148 on Linux x86-64, with the map lookup's probe slot)
-      if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "VU_UNROLL16 " + header
+      # (not when the body's last statement leaves the loop: it runs once, and gcc 13 warned it ignored
+      # the annotation, 591)
+      let lk = body.kids[body.kids.len - 1].k if body.kids.len > 0 else ""
+      let once = lk == "return" or lk == "fail" or lk == "break"
+      if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60 and not once: header = "VU_UNROLL16 " + header
     elif g.const_len.len > 0 and node_count(body, 0) <= 600:
       # in a copy for a list's one length L (length specialization): a loop over that list has at most
       # L passes, known to the C compiler once it propagates the constant, so unrolling it L times

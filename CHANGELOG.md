@@ -30,6 +30,9 @@ warnings in main that gcc 14 on macOS doesn't report:
   2783): gcc saw the end reachable (-Wreturn-type). The end of a body the checker found always returns
   is now `__builtin_unreachable();`, in functions and closures.
 
+- A range loop whose body ends by leaving it (`for k in 0..2: ... return x`, 591) runs once: no
+  `VU_UNROLL16` on it now (gcc 13: "ignoring loop annotation").
+
 Checked: the C of those tests now has the corrected types; run_quick if_/match/return/while/closure/
 fail/throw/loop/break/panic passed (321), and the compiler reached its fixed point with the marker; run_quick iface/1709/2450/lex/dyn passed (65); run_quick eq/json/sort/optchain/uf_/ftl
 passed (100). gcc 14 doesn't warn on the old C either, so the warnings' absence is checked only by
