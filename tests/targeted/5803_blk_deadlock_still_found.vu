@@ -1,0 +1,18 @@
+# attack: tasks that read files (on the blocking-call threads, sharing a thread with main) and then all wait on a channel no one sends to: still reported as a deadlock, not a hang
+# expect: panic deadlock: every task is waiting on a channel, and none can be woken
+fn worker(fs: Fs, own p: Str, own c: Chan[Int]):
+  let s = fs.read(p) else ""
+  let v = c.recv() else return
+  print("never {s.len} {v}")
+
+fn main(fs: Fs) throws:
+  let d = fs.temp_dir()?
+  fs.write(d + "/a", "x")?
+  let c: Chan[Int] = chan(1)
+  for i in 0..8:
+    spawn worker(fs, d + "/a", c.share())
+  let s = fs.read(d + "/a")?
+  fs.remove(d + "/a")?
+  fs.remove(d)?
+  let v = c.recv()?
+  print("never {s} {v}")

@@ -1,0 +1,28 @@
+# attack: 40 tasks each run `sleep 0.5` (os.run waits for the program) while a ticker task counts 10 ms sleeps: the programs run at once (well under the 2 s that 40 of them take one thread at a time on 10 threads) and the ticker keeps ticking meanwhile
+# expect: output ran:40 fast:true ticked:true
+fn runner(os: Os, own out: Chan[Int]):
+  let rc = os.run(["sleep", "0.5"]) else -1
+  out.send(rc)
+
+fn ticker(os: Os, own stop: Chan[Int], own out: Chan[Int]):
+  var n = 0
+  while not stop.closed():
+    os.sleep(0.01)
+    n += 1
+  out.send(n)
+
+fn main(os: Os) throws:
+  let t0 = os.clock()
+  let out: Chan[Int] = chan(40)
+  let stop: Chan[Int] = chan(1)
+  let ticks: Chan[Int] = chan(1)
+  spawn ticker(os, stop.share(), ticks.share())
+  for i in 0..40:
+    spawn runner(os, out.share())
+  var ok = 0
+  for i in 0..40:
+    if out.recv()? == 0: ok += 1
+  let dt = os.clock() - t0
+  stop.close()
+  let n = ticks.recv()?
+  print("ran:{ok} fast:{dt < 1.6} ticked:{n >= 10}")

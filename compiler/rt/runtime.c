@@ -373,6 +373,44 @@ VU_G __thread char *vu_lib_msg;
 #else
 #define vu_lib_on() (vu_lib_jmp != NULL)
 #endif
+/* A par site's record of its last tries (vu_red_nch_s): outside the VU_PAR block, since every program
+   with an automatic parallel sum names it in a static of its own, also where its C is built without
+   Vu's pool (a plain cc of --emit-c output, as tests/run_macos.sh does with zig), where that block
+   isn't compiled and the type was missing. */
+typedef struct { uint32_t pp16, quits, skips, busy; bool rec; } vu_rsite;
+#if !defined(VU_PAR) || defined(_OPENMP)
+/* The automatic sums' and searches' helpers where the C is built without Vu's pool: one chunk, run in
+   order on this thread, as the loop is written (the pool's versions are in the VU_PAR block below).
+   Without these a plain cc of such a program's C stopped at calls it had no declaration of, and gcc 13
+   with -fopenmp only warned about them, which the differential suite's audit counted. */
+static inline int64_t vu_red_nch_s(vu_rsite *s, int64_t a, int64_t b) { (void)s; return b <= a ? 0 : 1; }
+static inline int64_t vu_red_lo(int64_t a, int64_t b, int64_t c, int64_t nch) {
+    uint64_t s = (uint64_t)b - (uint64_t)a;
+    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)s * (uint64_t)c / (uint64_t)nch));
+}
+static inline bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {
+    unsigned __int128 t = s < 0 ? (unsigned __int128)0 - (unsigned __int128)(__int128)s : (unsigned __int128)s;
+    for (int64_t i = 0; i < n; i++) t += (uint64_t)pa[i];
+    return t <= (unsigned __int128)INT64_MAX;
+}
+static inline int64_t vu_red_s0(int64_t s, const int64_t *ps, int64_t c) { (void)s; (void)ps; (void)c; return 0; }
+static inline int64_t vu_red_aadd(int64_t a, int64_t t) {
+    uint64_t u = t < 0 ? 0 - (uint64_t)t : (uint64_t)t, r = (uint64_t)a + u;
+    return (a < 0 || r > (uint64_t)INT64_MAX) ? -1 : (int64_t)r;
+}
+static inline bool vu_red_ok(void) { return true; }
+static inline void vu_par_run_try(void (*fn)(void *, uint64_t, uint64_t), void *ctx, uint64_t cnt, void *top) { (void)top; if (cnt) fn(ctx, 0, cnt); }
+static inline void vu_par_run_try_ck(void (*fn)(void *, uint64_t, uint64_t), void *ctx, uint64_t cnt, uint64_t ck, void *top) { (void)ck; (void)top; if (cnt) fn(ctx, 0, cnt); }
+static inline void vu_par_run_pipe(void (*fn)(void *, uint64_t, uint64_t), void *ctx, uint64_t cnt, void *top) { (void)top; if (cnt) fn(ctx, 0, cnt); }
+/* (a pipeline's pass count, a search's lowest hit, how deep in sums: the pool's per-thread state, here
+   plain statics of one thread; a map's chunks run as its loop is written, vu_in_lib's way) */
+static int64_t vu_pipe_n;
+static int vu_red_deep_fb;
+static inline int vu_red_enter(void) { return vu_red_deep_fb++; }
+static inline void vu_red_leave(int *was) { vu_red_deep_fb = *was; }
+static inline void vu_find_hit(int64_t *best, int64_t c) { if (c < *best) *best = c; }
+static inline bool vu_in_lib(void) { return true; }
+#endif
 #if defined(VU_PAR) && !defined(_OPENMP)
 /* A parallel unordered loop's chunk catches a panic on its thread (vu_ap_one): the pool then runs the
    first failing chunk again, in order, so the program stops as the loop in order would. That catcher,
@@ -381,7 +419,6 @@ VU_G __thread char *vu_lib_msg;
    fields of one VU_FTL: as __thread variables of their own each was a call of _tlv_get_addr on macOS. */
 /* (site: the vu_rsite of the search, sum or pipeline whose chunks are about to run, set by vu_red_nch_s
    when it answers more than one chunk and taken by vu_par_run_try or vu_par_run_pipe) */
-typedef struct { uint32_t pp16, quits, skips, busy; bool rec; } vu_rsite;
 /* (det, det_hit, det_jmp, rt_caught: vu_rt_det and vu_rt_one, below) */
 typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
@@ -543,13 +580,25 @@ VU_G int64_t vu_par_live;
    (vu_par_run_auto, vu_red_nch, vu_pm_go) runs as written on its own thread, as its chunks would only
    take turns with the tasks on the same cores. */
 VU_G int vu_tasks_on;
+#ifndef VU_WASI
+/* The cores this program may run on: on Linux its affinity mask (taskset, a container's cpuset), else
+   the cores online. A pool sized by the cores online in a container held to 2 of 64 started 64
+   threads that took turns on 2 cores. */
+static inline long vu_cores(void) {
+#ifdef __linux__
+    cpu_set_t cs;
+    if (sched_getaffinity(0, sizeof cs, &cs) == 0 && CPU_COUNT(&cs) > 0) return CPU_COUNT(&cs);
+#endif
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
+#endif
 #if defined(VU_PAR) && defined(_OPENMP)
 int omp_get_max_threads(void);
 static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t > 0 ? t : 1; }
 #define vu_par_threads_now vu_par_threads
 #elif defined(VU_PAR)
 /* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from
-   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */
+   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores it may run on (vu_cores) */
 VU_G int vu_par_n;
 VU_ONCE int vu_par_threads(void);
 #ifndef VU_PART
@@ -559,7 +608,7 @@ VU_ONCE int vu_par_threads(void) {
     const char *e = getenv("OMP_NUM_THREADS");
     if (!e || !*e) e = getenv("VU_THREADS");
     long v = e ? atol(e) : 0;
-    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = vu_cores();
     if (v <= 0) v = 1;
     if (v > 256) v = 256;
     __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);
@@ -1385,7 +1434,8 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 /* (one thread-local, a VU_FTL: the lists and their counts are found with one lookup per allocation or
    free, not two) */
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
-typedef struct { void *free[5]; int32_t num[5]; void *full[5]; char *cvc[5], *cve[5]; int ddepth; } vu_spool;
+typedef struct { void *free[5]; int32_t num[5]; void *full[5]; char *cvc[5], *cve[5]; int ddepth;
+                 void *mfree[24]; uint32_t mnum[24]; char *mcvc[24], *mcve[24]; } vu_spool;
 /* Buffers handed between threads. With several threads a buffer is often made on one and freed on
    another (a par loop's workers make the strings and lists the caller then frees), so one thread's list
    for a size filled up while another's stayed empty: a program with tasks called malloc and free for
@@ -1432,7 +1482,8 @@ static void *vu_xtake(int x) {
     return head;
 }
 #else
-typedef struct { void *free[5]; int32_t num[5]; char *cvc[5], *cve[5]; int ddepth; } vu_spool;
+typedef struct { void *free[5]; int32_t num[5]; char *cvc[5], *cve[5]; int ddepth;
+                 void *mfree[24]; uint32_t mnum[24]; char *mcvc[24], *mcve[24]; } vu_spool;
 #endif
 VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
@@ -1465,7 +1516,7 @@ VU_G char *vu_cv_lo;          /* the reservation, VU_CV_SLAB-aligned (NULL until
 VU_G size_t vu_cv_used;       /* the bytes of it handed out as slabs (0: none, so no address is carved) */
 VU_G int vu_cv_failed;
 VU_G pthread_mutex_t vu_cv_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
-VU_G void *vu_cv_pool[2][1024 / 8 + 1];   /* (several threads) carved buffers no thread's list took, under vu_cv_mu */
+VU_G void *vu_cv_pool[3][1024 / 8 + 1];   /* (several threads) carved buffers no thread's list took, under vu_cv_mu */
 /* (each thread's slab being carved for each size, and its end: cvc and cve in the thread's string
    pool, vu_spool, and list pool, vu_lpool, which are VU_FTLs. As __thread arrays of their own they
    cost two calls of _tlv_get_addr a carve on macOS: the compiler checking itself carves about 870,000
@@ -1515,6 +1566,100 @@ static inline void *vu_cv_new(char **cur, char **end, int pool, int k, size_t si
         return p;
     }
     return vu_cv_slab(cur, end, pool, k, size);
+}
+/* Medium buffers: strings past 256 bytes and lists past VU_LMAX, up to VU_MD_MAX (16 KB), carved too,
+   in 24 size classes, four to each doubling (320, 384, 448, 512, 640, ... 14336, 16384 bytes), on
+   per-thread free lists (mfree in the thread's string pool; slab pool 2). They came from malloc, and a
+   growing one went through realloc: the C library's allocator took about 100 to 300 instructions a
+   call. A list's buffer of a power of two times 5, 6, 7 or 8 bytes (every element size up to 64 bytes
+   doubled from its first capacity) is exactly a class's size; a string takes its class's whole size as
+   its capacity. A medium buffer is told by its address alone (its slab's header: pool 2, its class), so
+   whatever size a free is given, the buffer goes back to its own class (a list's capacity may say less
+   than its buffer holds), and one malloc'd instead (no reservation) goes to free(). On one thread the
+   lists keep what was freed, as the carved small sizes do (never more than was once alive at the same
+   time); with several, each list keeps up to VU_MD_KEEP bytes and the rest goes to a shared list of its
+   class (vu_cv_pool[2]), the whole list under one lock, which a thread with an empty list takes from,
+   32 at a time, before it carves more: buffers made on one thread and freed on another don't pile up. */
+#define VU_MD_MAX ((size_t)16384)
+#ifndef VU_MD_KEEP
+#define VU_MD_KEEP ((size_t)1 << 16)
+#endif
+static inline int vu_md_class(size_t n) {   /* (256 < n <= VU_MD_MAX) */
+    size_t s = n - 1;
+    int e = 63 - __builtin_clzll((unsigned long long)s);
+    return (e - 8) * 4 + (int)((s >> (e - 2)) & 3);
+}
+static inline size_t vu_md_size(int k) { return (size_t)(5 + (k & 3)) << ((k >> 2) + 6); }
+__attribute__((noinline)) VU_ONCE void *vu_md_alloc(size_t n, int64_t *real);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_md_alloc(size_t n, int64_t *real) {
+    int k = vu_md_class(n);
+    size_t sz = vu_md_size(k);
+    *real = (int64_t)sz;
+    vu_spool *sp = vu_sp_p();
+    void *p = sp->mfree[k];
+    if (p) {
+        VU_UNPOISON(p, sz);
+        memcpy(&sp->mfree[k], p, sizeof(void *));
+        sp->mnum[k]--;
+        return p;
+    }
+#ifdef VU_CV_MT
+    /* (the shared list first, up to 32 at once: what other threads freed is used before more is carved) */
+    if (__atomic_load_n(&vu_cv_pool[2][k], __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&vu_cv_mu);
+        p = vu_cv_pool[2][k];
+        if (p) {
+            void *q;
+            memcpy(&q, p, sizeof(void *));
+            for (int i = 0; i < 31 && q; i++) {
+                void *nx;
+                memcpy(&nx, q, sizeof(void *));
+                memcpy(q, &sp->mfree[k], sizeof(void *));
+                sp->mfree[k] = q;
+                sp->mnum[k]++;
+                q = nx;
+            }
+            __atomic_store_n(&vu_cv_pool[2][k], q, __ATOMIC_RELAXED);
+        }
+        pthread_mutex_unlock(&vu_cv_mu);
+        if (p) return p;
+    }
+#endif
+    p = vu_cv_new(&sp->mcvc[k], &sp->mcve[k], 2, k, sz);
+    if (p) return p;
+    p = malloc(sz);
+    if (!p) vu_oom();
+    return p;
+}
+#endif
+/* a medium buffer of class k back on this thread's list (several threads: past VU_MD_KEEP bytes, on
+   the shared one) */
+static void vu_md_free(void *p, int k) {
+    size_t sz = vu_md_size(k);
+    vu_spool *sp = vu_sp_p();
+#ifdef VU_CV_MT
+    if (__builtin_expect((size_t)sp->mnum[k] * sz >= VU_MD_KEEP, 0)) {
+        /* (the whole list goes, under one lock, and p starts a new one) */
+        void *head = sp->mfree[k], *tail = head, *nx;
+        for (;;) {
+            VU_UNPOISON(tail, sizeof(void *));
+            memcpy(&nx, tail, sizeof(void *));
+            if (!nx) break;
+            tail = nx;
+        }
+        pthread_mutex_lock(&vu_cv_mu);
+        memcpy(tail, &vu_cv_pool[2][k], sizeof(void *));
+        __atomic_store_n(&vu_cv_pool[2][k], head, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&vu_cv_mu);
+        sp->mfree[k] = NULL;
+        sp->mnum[k] = 0;
+    }
+#endif
+    memcpy(p, &sp->mfree[k], sizeof(void *));
+    sp->mfree[k] = p;
+    sp->mnum[k]++;
+    VU_POISON(p, sz);
 }
 static void vu_free_any(void *p);
 static void *vu_realloc_any(void *p, size_t n);
@@ -1596,6 +1741,9 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
         if (c) return (uint8_t *)c;
 #endif
     }
+#ifdef VU_CARVE
+    else if ((uint64_t)*cap <= VU_MD_MAX) return (uint8_t *)vu_md_alloc((size_t)*cap, cap);
+#endif
 #endif
     uint8_t *d = (uint8_t *)malloc((size_t)*cap);
     if (!d) vu_oom();
@@ -1783,6 +1931,9 @@ __attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
         if (c) return c;
 #endif
     }
+#ifdef VU_CARVE
+    else if (b > 256 && b <= VU_MD_MAX) { int64_t r; return vu_md_alloc(b, &r); }
+#endif
 #endif
     void *p = malloc(b ? b : 1);
     if (!p) vu_oom();
@@ -1830,6 +1981,7 @@ __attribute__((noinline)) VU_ONCE void vu_lfree(void *p, size_t b) {
 static void vu_free_any(void *p) {
     if (__builtin_expect(vu_cv_in(p), 0)) {
         vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
+        if (h->pool == 2) { vu_md_free(p, (int)h->k); return; }
 #ifdef VU_CV_MT
         pthread_mutex_lock(&vu_cv_mu);
         memcpy(p, &vu_cv_pool[h->pool][h->k], sizeof(void *));
@@ -2114,6 +2266,18 @@ VU_ONCE __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t
    Always inlined, into the grow functions and the maps' own: left to clang, the longer body stopped
    being inlined, and vjq's whole-file filter ran 1.4% more instructions for it (its grows' callers
    compiled differently), as it does with the old body made noinline. */
+#ifdef VU_CARVE
+/* (vu_lgrow's way for a buffer that grows to a medium size: from its class, the elements copied) */
+__attribute__((noinline)) VU_ONCE void *vu_lgrow_md(void *p, size_t ob, size_t nb, size_t used);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_lgrow_md(void *p, size_t ob, size_t nb, size_t used) {
+    void *d = vu_lalloc(nb);
+    if (used) memcpy(d, p, used);
+    vu_lfree(p, ob);
+    return d;
+}
+#endif
+#endif
 static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
 #if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (!p) return vu_lalloc_in(nb);
@@ -2123,6 +2287,9 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
         vu_lfree_in(p, ob);
         return d;
     }
+#endif
+#if defined(VU_CARVE) && !defined(VU_LGROW_REALLOC)
+    if (nb <= VU_MD_MAX) return vu_lgrow_md(p, ob, nb, used);
 #endif
     (void)ob; (void)used;
 #if defined(VU_LGROW_REALLOC) && !defined(VU_MALLOC)
@@ -2185,6 +2352,9 @@ VU_ONCE void vu_str_grow(vu_str *s, int64_t extra) {
     bool small = false;
 #else
     bool small = vu_sclass(s->cap) >= 0;
+#ifdef VU_CARVE
+    small = small || (uint64_t)s->cap <= VU_MD_MAX;   /* (a medium one grows into its next class, or out to malloc) */
+#endif
 #endif
     if (s->cap > 0 && !small) {   /* a large buffer grows in place when it can */
         d = (uint8_t *)realloc(s->data, (size_t)c);
@@ -2522,6 +2692,76 @@ static inline int64_t vu_read_int(const uint8_t *p, int64_t len, int64_t at, int
         for (int64_t k = 0; k < n; k++) v |= (uint64_t)p[at + k] << (8 * k);
     }
     return (int64_t)v;
+}
+/* x.bits(), x.bits32(), float_from_bits(i), float_from_bits32(i): a Float's bits and back. */
+static inline int64_t vu_f64_bits(double x) { int64_t b; memcpy(&b, &x, 8); return b; }
+static inline int64_t vu_f32_bits(double x) {
+    /* (a finite double past the largest float is undefined behavior in C's conversion: it rounds to
+       the largest float, or to infinity from the midpoint up, where ties go since FLT_MAX is odd) */
+    if (__builtin_expect(__builtin_fabs(x) > 3.4028234663852886e38 && __builtin_fabs(x) < __builtin_inf(), 0))
+        x = __builtin_copysign(__builtin_fabs(x) >= 3.4028235677973366e38 ? __builtin_inf() : 3.4028234663852886e38, x);
+    float f = (float)x; uint32_t b; memcpy(&b, &f, 4); return (int64_t)b;
+}
+static inline double vu_f64_from_bits(int64_t b) { double x; memcpy(&x, &b, 8); return x; }
+static inline double vu_f32_from_bits(int64_t b) { uint32_t u = (uint32_t)b; float f; memcpy(&f, &u, 4); return (double)f; }
+/* Writing to a [Byte] list in bulk (bs.write_le(v, n), bs.write_be(v, n), bs.write(x)): room for n
+   more bytes, growing by doubling as pushes do, so a buffer built from many small writes is copied a
+   logarithmic number of times; then one store or one memcpy, where pushing each byte checks for room
+   every byte. */
+static __attribute__((noinline)) uint8_t *vu_bytes_grow(uint8_t **data, int64_t len, int64_t *cap, int64_t n) {
+    if (n > (int64_t)(PTRDIFF_MAX / 2) - len) vu_oom();
+    int64_t c = *cap > 0 ? *cap : 16;
+    while (c - len < n) c *= 2;
+    *data = (uint8_t *)vu_lgrow(*data, (size_t)*cap, (size_t)c, (size_t)len);
+    *cap = c;
+    return *data + len;
+}
+static inline __attribute__((always_inline)) uint8_t *vu_bytes_room(uint8_t **data, int64_t len, int64_t *cap, int64_t n) {
+    if (__builtin_expect(n <= *cap - len, 1)) return *data + len;
+    return vu_bytes_grow(data, len, cap, n);
+}
+static inline __attribute__((always_inline)) void vu_write_int(uint8_t **data, int64_t *len, int64_t *cap, int64_t v, int64_t n, int big, int line) {
+    if (__builtin_expect(n < 1 || n > 8, 0))
+        vu_fail(line, "%s(v, %lld): n is how many bytes to write, 1 to 8", big ? "write_be" : "write_le", (long long)n);
+    uint64_t x = (uint64_t)v;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (!big) x = __builtin_bswap64(x); else x <<= 8 * (8 - n);
+#else
+    if (big) x = __builtin_bswap64(x) >> (8 * (8 - n));
+#endif
+    uint8_t *p = vu_bytes_room(data, *len, cap, n);
+    memcpy(p, &x, (size_t)n);
+    *len += n;
+}
+/* (n bytes from s to d, which don't overlap: up to 32 inline, as two overlapping loads and stores of
+   the largest width that fits, where a call to memcpy costs more than the copy for short strings;
+   every load comes before the stores) */
+static inline __attribute__((always_inline)) void vu_copy_short(uint8_t *d, const uint8_t *s, size_t n) {
+    if (n > 32) { memcpy(d, s, n); return; }
+    if (n >= 16) {
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, s, 8); memcpy(&a1, s + 8, 8); memcpy(&b0, s + n - 16, 8); memcpy(&b1, s + n - 8, 8);
+        memcpy(d, &a0, 8); memcpy(d + 8, &a1, 8); memcpy(d + n - 16, &b0, 8); memcpy(d + n - 8, &b1, 8);
+    } else if (n >= 8) {
+        uint64_t a, b; memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8); memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8);
+    } else if (n >= 4) {
+        uint32_t a, b; memcpy(&a, s, 4); memcpy(&b, s + n - 4, 4); memcpy(d, &a, 4); memcpy(d + n - 4, &b, 4);
+    } else if (n) {
+        uint8_t a = s[0], b = s[n >> 1], c = s[n - 1]; d[0] = a; d[n >> 1] = b; d[n - 1] = c;
+    }
+}
+static inline __attribute__((always_inline)) void vu_write_bytes(uint8_t **data, int64_t *len, int64_t *cap, const uint8_t *src, int64_t n) {
+    if (n <= 0) return;
+    uintptr_t s = (uintptr_t)src, d = (uintptr_t)*data;
+    if (__builtin_expect(s - d < (uintptr_t)*cap, 0)) {   /* (the list's own bytes: bs.write(bs)) */
+        int64_t off = (int64_t)(s - d);
+        uint8_t *p = vu_bytes_room(data, *len, cap, n);
+        memmove(p, *data + off, (size_t)n);
+    } else {
+        uint8_t *p = vu_bytes_room(data, *len, cap, n);
+        vu_copy_short(p, src, (size_t)n);
+    }
+    *len += n;
 }
 /* A [Byte] list's bytes as a Str (bs.take_str()), leaving the list empty: a buffer over 256 bytes is
    handed over as it is (the Str allocator frees those with free(), as lists do); smaller ones are
@@ -3553,7 +3793,7 @@ static int vu_kthreads(void) {
     const char *e = getenv("OMP_NUM_THREADS");
     if (!e || !*e) e = getenv("VU_THREADS");
     long v = e ? atol(e) : 0;
-    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = vu_cores();
     if (v <= 0) v = 1;
     if (v > VU_KMAX) v = VU_KMAX;
     __atomic_store_n(&vu_k_n, (int)v, __ATOMIC_RELAXED);
@@ -4360,7 +4600,43 @@ VU_HAS_ATTR static bool NAME(const T *a, int64_t n, T x) { \
 }
 VU_HAS_FN(vu_has_i64, int64_t)
 VU_HAS_FN(vu_has_f64, double)
-VU_PICK_FN(vu_pick_f64, double, VU_LT_F64)
+/* x in xs for Bytes and Bools (one byte each, Bools 0 or 1): memchr, vectorized in every C library */
+static inline bool vu_has_u8(const void *a, int64_t n, uint8_t x) {
+    return n > 0 && memchr(a, x, (size_t)n) != NULL;
+}
+/* Floats: the first smallest (largest) as VU_LT_F64 orders them (NaN after every number, -0.0 equal
+   to 0.0). Short lists by the plain loop; longer ones without a branch per element: whether there's a
+   NaN (max: the first NaN is the answer), then fmin/fmax over the list (they skip NaNs, and the C
+   compiler vectorizes them), then the first place of that value (== finds -0.0 and 0.0 alike, as
+   the order has them equal). A list of only NaNs: its first. */
+static int64_t vu_pick_f64(const double *a, int64_t n, bool want_max, int line) {
+    if (n == 0) vu_fail(line, want_max ? "max() of an empty list" : "min() of an empty list");
+    if (n < 16) {
+        int64_t best = 0;
+        for (int64_t i = 1; i < n; i++) if (want_max ? VU_LT_F64(a[best], a[i]) : VU_LT_F64(a[i], a[best])) best = i;
+        return best;
+    }
+    double v;
+    if (want_max) {
+        int nan = 0;
+        for (int64_t i = 0; i < n; i++) nan |= a[i] != a[i];
+        if (nan) { for (int64_t i = 0;; i++) if (a[i] != a[i]) return i; }
+        v = a[0];
+        for (int64_t i = 1; i < n; i++) v = fmax(v, a[i]);
+    } else {
+        v = a[0];
+        for (int64_t i = 1; i < n; i++) v = fmin(v, a[i]);
+    }
+    /* (blocks of 32 compared without a branch each, as in vu_has_f64, then the block with it) */
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        int hit = 0;
+        for (int j = 0; j < 32; j++) hit |= a[i + j] == v;
+        if (hit) break;
+    }
+    for (; i < n; i++) if (a[i] == v) return i;
+    return 0;   /* (only NaNs) */
+}
 VU_PICK_FN(vu_pick_str, vu_str, VU_LT_STR)
 
 /* Map hashing: SipHash-1-3 with a random key per run, so an attacker who controls the keys can't
@@ -6534,6 +6810,10 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
     return s;
 }
 /* File operations fail with an error value (handled with ?, else or match), never a crash. */
+#ifdef VU_MT
+static inline bool vu_blk_wanted(void);
+static void vu_blk_run(void (*fn)(void *), void *arg);
+#endif
 /* fs.read: a regular file's bytes go straight into a buffer of the size fstat gives (one allocation,
    no copy, a read call or two); past that size (a file that grew), or with no size (a pipe, a
    device), they're appended in 64 KB pieces. (vgolint read its dependencies' files through a FILE:
@@ -6570,7 +6850,7 @@ static void vu_open_leave(bool held) { if (held) dispatch_semaphore_signal(vu_op
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
 #endif
-static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6616,6 +6896,16 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
     *out = s;
     return true;
 }
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; } vu_fs_read_job;
+static void vu_fs_read_run(void *p) { vu_fs_read_job *a = (vu_fs_read_job *)p; a->r = vu_fs_read_now(a->fs, a->path, a->out, a->err); }
+#endif
+static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_read_job a = {fs, path, out, err, 0}; vu_blk_run(vu_fs_read_run, &a); return a.r; }
+#endif
+    return vu_fs_read_now(fs, path, out, err);
+}
 static bool vu_fs_temp_dir(vu_cap fs, vu_str *out, vu_str *err) {
     (void)fs;
     const char *base = getenv("TMPDIR");
@@ -6637,7 +6927,7 @@ static int vu_cmp_str(const void *a, const void *b) {
     int c = n ? memcmp(x->data, y->data, (size_t)n) : 0;
     return c ? c : (x->len < y->len ? -1 : x->len > y->len);
 }
-static bool vu_fs_list(vu_cap fs, const vu_str *path, vu_str **out, int64_t *count, vu_str *err) {
+static bool vu_fs_list_now(vu_cap fs, const vu_str *path, vu_str **out, int64_t *count, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6668,8 +6958,18 @@ static bool vu_fs_list(vu_cap fs, const vu_str *path, vu_str **out, int64_t *cou
     *count = n;
     return true;
 }
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str **out; int64_t *count; vu_str *err; bool r; } vu_fs_list_job;
+static void vu_fs_list_run(void *p) { vu_fs_list_job *a = (vu_fs_list_job *)p; a->r = vu_fs_list_now(a->fs, a->path, a->out, a->count, a->err); }
+#endif
+static bool vu_fs_list(vu_cap fs, const vu_str *path, vu_str **out, int64_t *count, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_list_job a = {fs, path, out, count, err, 0}; vu_blk_run(vu_fs_list_run, &a); return a.r; }
+#endif
+    return vu_fs_list_now(fs, path, out, count, err);
+}
 /* fs.mkdir(path): makes the directory and any missing parents; one that exists already is fine. */
-static bool vu_fs_mkdir(vu_cap fs, const vu_str *path, vu_str *err) {
+static bool vu_fs_mkdir_now(vu_cap fs, const vu_str *path, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6686,7 +6986,17 @@ static bool vu_fs_mkdir(vu_cap fs, const vu_str *path, vu_str *err) {
     free(p);
     return true;
 }
-static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str *err; bool r; } vu_fs_mkdir_job;
+static void vu_fs_mkdir_run(void *p) { vu_fs_mkdir_job *a = (vu_fs_mkdir_job *)p; a->r = vu_fs_mkdir_now(a->fs, a->path, a->err); }
+#endif
+static bool vu_fs_mkdir(vu_cap fs, const vu_str *path, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_mkdir_job a = {fs, path, err, 0}; vu_blk_run(vu_fs_mkdir_run, &a); return a.r; }
+#endif
+    return vu_fs_mkdir_now(fs, path, err);
+}
+static bool vu_fs_exists_now(vu_cap fs, const vu_str *path) {
     (void)fs;
     vu_str err = {0};
     char *p = vu_cpath(path, &err);
@@ -6696,8 +7006,18 @@ static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
     free(p);
     return ok;
 }
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; bool r; } vu_fs_exists_job;
+static void vu_fs_exists_run(void *p) { vu_fs_exists_job *a = (vu_fs_exists_job *)p; a->r = vu_fs_exists_now(a->fs, a->path); }
+#endif
+static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_exists_job a = {fs, path, 0}; vu_blk_run(vu_fs_exists_run, &a); return a.r; }
+#endif
+    return vu_fs_exists_now(fs, path);
+}
 /* fs.remove(path): a file, or an empty directory. */
-static bool vu_fs_remove(vu_cap fs, const vu_str *path, vu_str *err) {
+static bool vu_fs_remove_now(vu_cap fs, const vu_str *path, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6705,7 +7025,17 @@ static bool vu_fs_remove(vu_cap fs, const vu_str *path, vu_str *err) {
     free(p);
     return true;
 }
-static bool vu_fs_rename(vu_cap fs, const vu_str *from, const vu_str *to, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; vu_str *err; bool r; } vu_fs_remove_job;
+static void vu_fs_remove_run(void *p) { vu_fs_remove_job *a = (vu_fs_remove_job *)p; a->r = vu_fs_remove_now(a->fs, a->path, a->err); }
+#endif
+static bool vu_fs_remove(vu_cap fs, const vu_str *path, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_remove_job a = {fs, path, err, 0}; vu_blk_run(vu_fs_remove_run, &a); return a.r; }
+#endif
+    return vu_fs_remove_now(fs, path, err);
+}
+static bool vu_fs_rename_now(vu_cap fs, const vu_str *from, const vu_str *to, vu_str *err) {
     (void)fs;
     char *a = vu_cpath(from, err);
     if (!a) return false;
@@ -6715,6 +7045,16 @@ static bool vu_fs_rename(vu_cap fs, const vu_str *from, const vu_str *to, vu_str
     free(a);
     free(b);
     return true;
+}
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *from; const vu_str *to; vu_str *err; bool r; } vu_fs_rename_job;
+static void vu_fs_rename_run(void *p) { vu_fs_rename_job *a = (vu_fs_rename_job *)p; a->r = vu_fs_rename_now(a->fs, a->from, a->to, a->err); }
+#endif
+static bool vu_fs_rename(vu_cap fs, const vu_str *from, const vu_str *to, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_rename_job a = {fs, from, to, err, 0}; vu_blk_run(vu_fs_rename_run, &a); return a.r; }
+#endif
+    return vu_fs_rename_now(fs, from, to, err);
 }
 /* The operating-system capability: running programs, reading environment variables, the clock. */
 static double vu_os_clock(vu_cap os) {
@@ -6743,7 +7083,7 @@ static vu_str vu_os_env(vu_cap os, const vu_str *name) {
    code, or 128 + the signal number if a signal stopped it. */
 /* os.output(args): runs a program like os.run and returns what it wrote to standard output and
    standard error (together, in order), whatever its exit code. */
-static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out, vu_str *err) {
+static bool vu_os_output_now(vu_cap os, const vu_str *items, int64_t n, vu_str *out, vu_str *err) {
     (void)os;
     if (n <= 0) { *err = vu_errf("os.output() needs at least the program to run"); return false; }
     char **argv = (char **)vu_malloc(((size_t)n + 1) * sizeof(char *));
@@ -6798,11 +7138,21 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
     return true;
 #endif
 }
+#ifdef VU_MT
+typedef struct { vu_cap os; const vu_str *items; int64_t n; vu_str *out; vu_str *err; bool r; } vu_os_output_job;
+static void vu_os_output_run(void *p) { vu_os_output_job *a = (vu_os_output_job *)p; a->r = vu_os_output_now(a->os, a->items, a->n, a->out, a->err); }
+#endif
+static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_output_job a = {os, items, n, out, err, 0}; vu_blk_run(vu_os_output_run, &a); return a.r; }
+#endif
+    return vu_os_output_now(os, items, n, out, err);
+}
 /* os.read_stdin(n): up to n bytes from standard input, as they arrive; "" at its end. What print and
    write have buffered is written out first: a program reading its input as it arrives (a server over
    stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
-static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
+static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
@@ -6816,7 +7166,17 @@ static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
     *out = s;
     return true;
 }
-static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap os; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_all_job;
+static void vu_os_read_stdin_all_run(void *p) { vu_os_read_stdin_all_job *a = (vu_os_read_stdin_all_job *)p; a->r = vu_os_read_stdin_all_now(a->os, a->out, a->err); }
+#endif
+static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_read_stdin_all_job a = {os, out, err, 0}; vu_blk_run(vu_os_read_stdin_all_run, &a); return a.r; }
+#endif
+    return vu_os_read_stdin_all_now(os, out, err);
+}
+static bool vu_os_read_stdin_now(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     (void)os;
     if (n < 1 || n > (1 << 26)) { *err = vu_errf("os.read_stdin(%lld): it reads 1 to 67,108,864 bytes", (long long)n); return false; }
     vu_oflush();
@@ -6832,10 +7192,20 @@ static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     *out = s;
     return true;
 }
+#ifdef VU_MT
+typedef struct { vu_cap os; int64_t n; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_job;
+static void vu_os_read_stdin_run(void *p) { vu_os_read_stdin_job *a = (vu_os_read_stdin_job *)p; a->r = vu_os_read_stdin_now(a->os, a->n, a->out, a->err); }
+#endif
+static bool vu_os_read_stdin(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_read_stdin_job a = {os, n, out, err, 0}; vu_blk_run(vu_os_read_stdin_run, &a); return a.r; }
+#endif
+    return vu_os_read_stdin_now(os, n, out, err);
+}
 /* os.stdin_ready(wait): whether os.read_stdin(n) would return at once (bytes waiting, or the input's
    end), waiting at most `wait` seconds for it (vu lsp: a document's changes typed while a check ran
    are read before the next check) */
-static bool vu_os_stdin_ready(vu_cap os, double wait) {
+static bool vu_os_stdin_ready_now(vu_cap os, double wait) {
     (void)os;
 #ifdef VU_WASI
     (void)wait;
@@ -6849,7 +7219,17 @@ static bool vu_os_stdin_ready(vu_cap os, double wait) {
     return r > 0;
 #endif
 }
-static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap os; double wait; bool r; } vu_os_stdin_ready_job;
+static void vu_os_stdin_ready_run(void *p) { vu_os_stdin_ready_job *a = (vu_os_stdin_ready_job *)p; a->r = vu_os_stdin_ready_now(a->os, a->wait); }
+#endif
+static bool vu_os_stdin_ready(vu_cap os, double wait) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_stdin_ready_job a = {os, wait, 0}; vu_blk_run(vu_os_stdin_ready_run, &a); return a.r; }
+#endif
+    return vu_os_stdin_ready_now(os, wait);
+}
+static bool vu_os_run_now(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
     (void)os;
     if (n <= 0) { *err = vu_errf("os.run() needs at least the program to run"); return false; }
     char **argv = (char **)vu_malloc(((size_t)n + 1) * sizeof(char *));
@@ -6888,7 +7268,17 @@ static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, v
     return true;
 #endif
 }
-static bool vu_fs_write(vu_cap fs, const vu_str *path, const uint8_t *data, int64_t n, vu_str *err) {
+#ifdef VU_MT
+typedef struct { vu_cap os; const vu_str *items; int64_t n; int64_t *out; vu_str *err; bool r; } vu_os_run_job;
+static void vu_os_run_run(void *p) { vu_os_run_job *a = (vu_os_run_job *)p; a->r = vu_os_run_now(a->os, a->items, a->n, a->out, a->err); }
+#endif
+static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_os_run_job a = {os, items, n, out, err, 0}; vu_blk_run(vu_os_run_run, &a); return a.r; }
+#endif
+    return vu_os_run_now(os, items, n, out, err);
+}
+static bool vu_fs_write_now(vu_cap fs, const vu_str *path, const uint8_t *data, int64_t n, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -6899,4 +7289,14 @@ static bool vu_fs_write(vu_cap fs, const vu_str *path, const uint8_t *data, int6
     if (!ok) *err = vu_errf("error writing '%.1000s'", p);
     free(p);
     return ok;
+}
+#ifdef VU_MT
+typedef struct { vu_cap fs; const vu_str *path; const uint8_t *data; int64_t n; vu_str *err; bool r; } vu_fs_write_job;
+static void vu_fs_write_run(void *p) { vu_fs_write_job *a = (vu_fs_write_job *)p; a->r = vu_fs_write_now(a->fs, a->path, a->data, a->n, a->err); }
+#endif
+static bool vu_fs_write(vu_cap fs, const vu_str *path, const uint8_t *data, int64_t n, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) { vu_fs_write_job a = {fs, path, data, n, err, 0}; vu_blk_run(vu_fs_write_run, &a); return a.r; }
+#endif
+    return vu_fs_write_now(fs, path, data, n, err);
 }

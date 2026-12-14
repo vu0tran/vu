@@ -91,6 +91,15 @@ jobs:
           path: ${{ github.workspace }}/../vu-cache
           key: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-${{ github.sha }}
           restore-keys: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-
+      # the compiler built from this seed by an earlier run on the same image (it depends only on the seed
+      # and the C compiler): about 3 minutes saved per job whenever the seed hasn't changed. On a miss
+      # ./vu builds it from the seed, as before, and the cache keeps it for the next run.
+      - name: The compiler from an earlier run with the same seed
+        id: vuc
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/vuc
+          key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c') }}
       - name: Build the compiler from the seed
         run: |
           mkdir -p "$VU_CACHE"
@@ -99,6 +108,13 @@ jobs:
           [ "$RUNNER_OS" = Linux ] && find "$VU_CACHE" -type f -exec touch -a -d @0 {} +
           touch "$RUNNER_TEMP/stamp"; sleep 1
           ./vu version
+      - name: Keep the compiler built from this seed (saved before any step replaces it)
+        if: steps.vuc.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: compiler/vuc
+          key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c') }}
 
       # ---- core
       - name: The compiler rebuilds itself to a fixed point
