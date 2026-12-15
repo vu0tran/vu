@@ -1,0 +1,43 @@
+# attack: string, integer, then a third unindexed column, duplicates and misses
+# expect: output 0
+type Row:
+  name: Str
+  code: Int
+  alias: Str
+
+fn named(rows: [Row], key: Str) -> Int:
+  for j in 0..rows.len:
+    if rows[j].name == key: return j
+  return -1
+
+fn verify(rows: [Row]) -> Int:
+  var errors = 0
+  for i in 0..1200:
+    let k = i % 150
+    let key = "key{k}"
+    let want = k if k < 100 else -1
+    if named(rows, key) != want: errors += 1
+    if i < 100: continue
+    var pos = -1
+    for j in 0..rows.len:
+      if rows[j].code == k - 50:
+        pos = j
+        break
+    if pos != want: errors += 1
+    if i < 200: continue
+    var alias = -1
+    for j in 0..rows.len:
+      if rows[j].alias == key:
+        alias = j
+        break
+    let other = 99 - k if k < 100 else -1
+    if alias != other: errors += 1
+  return errors
+
+fn main():
+  var rows: [Row] = []
+  for i in 0..300:
+    let k = i % 100
+    rows.push(Row("key{k}", k - 50, "key{99 - k}"))
+  let errors = verify(rows)
+  print("{errors}")

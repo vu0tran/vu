@@ -7113,8 +7113,14 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; } vu_lix;
-static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys); }
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
+static inline void vu_lix_clear(vu_lix *ix) {
+    free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys);
+}
+static inline void vu_lix_drop(vu_lix *ix) {
+    if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
+    vu_lix_clear(ix);
+}
 /* Stable byte buckets. The first 256 slots are heads, the remaining
    n slots are links. Reverse insertion preserves first-match semantics. */
 static int64_t vu_edge_search(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x, int tail) {
@@ -7249,26 +7255,39 @@ VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_
 VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN, 0)
 VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS, 0)
 
-/* An immutable record list can pay for one compact key column. Charge
-   actual comparisons before materializing it. Other columns still scan.
-   Str headers borrow bytes from the list, never owning or dropping them. */
+/* A loop can search the same rows by two keys. Once the first table is
+   built, count comparisons on the remaining columns from zero. Only allocate
+   a second table when those scans also pay for one. Further columns scan.
+   A failed secondary allocation or build must leave the first table usable.
+   Str headers borrow bytes from the list. */
+static vu_lix *vu_lix_field_budget(vu_lix *ix, int64_t n, int64_t cost) {
+    if (ix->other || ix->work < 0) return NULL;
+    ix->work += cost;
+    if (ix->work < 4*n) return NULL;
+    if (!ix->keys) { ix->work = 0; return ix; }
+    ix->work = -1;
+    ix->other = (vu_lix *)calloc(1, sizeof(vu_lix));
+    if (ix->other) ix->other->on = true;
+    return ix->other;
+}
 #define VU_FIELD_INDEX(NAME,T,XT,EQ,BUILD) \
 static __attribute__((noinline)) int64_t NAME##_field(vu_lix *ix, const void *rows, int64_t n, size_t stride, size_t off, XT x) { \
     if (ix->keys && ix->field == off && ix->slot) return NAME(ix, (const T *)ix->keys, n, x); \
+    vu_lix *alt = ix->other; \
+    if (alt && alt->field == off && alt->slot) return NAME(alt, (const T *)alt->keys, n, x); \
     const unsigned char *p = (const unsigned char *)rows + off; \
     int64_t hit = -1; \
     for (int64_t i = 0; i < n; i++) { \
         T v; memcpy(&v, p + stride * i, sizeof v); \
         if (EQ) { hit = i; break; } \
     } \
-    if (!ix->keys && (uint64_t)n <= SIZE_MAX / sizeof(T)) { \
-        ix->work += hit < 0 ? n : hit + 1; \
-        if (ix->work >= 4*n) { \
-            T *keys = (T *)malloc(sizeof(T) * (size_t)n); \
-            if (!keys) { ix->on = false; return hit; } \
-            for (int64_t i = 0; i < n; i++) memcpy(keys+i, p+stride*i, sizeof(T)); \
-            ix->field = off; ix->keys = keys; BUILD(ix, keys, n); \
-        } \
+    if ((uint64_t)n > SIZE_MAX / sizeof(T)) return hit; \
+    vu_lix *dst = vu_lix_field_budget(ix, n, hit < 0 ? n : hit + 1); \
+    if (dst) { \
+        T *keys = (T *)malloc(sizeof(T) * (size_t)n); \
+        if (!keys) { dst->on = false; return hit; } \
+        for (int64_t i = 0; i < n; i++) memcpy(keys+i, p+stride*i, sizeof(T)); \
+        dst->field = off; dst->keys = keys; BUILD(dst, keys, n); \
     } \
     return hit; \
 }
@@ -180046,4 +180065,4 @@ VU_FN bool fn_nl_assign(T_G *restrict v_g, T_Node *restrict v_n, T_Place *restri
     #line 19360 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2927525207 */
+#include "vuc_seed_tail.h" /* 4059592464 */
