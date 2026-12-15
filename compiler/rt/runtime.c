@@ -7352,6 +7352,7 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
 /* File operations fail with an error value (handled with ?, else or match), never a crash. */
 #ifdef VU_MT
 static inline bool vu_blk_wanted(void);
+static inline bool vu_blk_others_ready(void);
 static void vu_blk_run(void (*fn)(void *), void *arg);
 #endif
 /* fs.read: a regular file's bytes go straight into a buffer of the size fstat gives (one allocation,
@@ -7478,7 +7479,7 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
         /* (stat first: opening a FIFO, even without blocking, would be its reader: a writer waiting
            in its own open would go on, and write to a pipe this closed) */
         struct stat st;
-        if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= VU_READ_HERE) {
+        if (!vu_blk_others_ready() && stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= VU_READ_HERE) {
             int fd;
             bool held = vu_open_enter();
             do fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK); while (fd < 0 && errno == EINTR);

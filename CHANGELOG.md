@@ -7,7 +7,7 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## A task's read of a regular file is made in place, not on a blocking-call thread
+## A task's read of a regular file is made in place when no other task is ready
 
 Since blocking calls moved to threads of their own (0ba4900d), every `fs.read` and `fs.exists` from a
 task that shares its thread with others was handed to a blocking-call thread and waited for, a few
@@ -15,11 +15,25 @@ microseconds each. A program reading thousands of files from tasks paid it on ev
 (knip/vknip.vu from main), built with main's compiler, ran slower than the same source built with
 the compiler of its last release (vknip-v0.1.6): on a TypeScript monorepo of 38,833 source files (not counting node_modules), 2.42 s
 against 2.25 s median wall time at the default thread count, 49.36G against 46.35G instructions on
-one thread. Neither call waits on another task when the path is a regular file: `fs.read` now
-`stat`s the path first and reads a regular file of up to VU_READ_HERE (1 MB) in place; a bigger
-file, which would hold the thread's other tasks, a FIFO, a device and a path it can't open are still
-handed off. `fs.exists` (a stat) always runs in place. vknip is back to 2.28 s median and 46.7G
-instructions, with identical output.
+one thread. Neither call waits on another task when the path is a regular file, so the hand-off
+buys nothing unless another task of the thread can run meanwhile: `fs.read` now reads a regular file
+of up to VU_READ_HERE (1 MB) in place when no task of its thread is ready to run
+(vu_blk_others_ready); a bigger file, which would hold the thread's other tasks, a FIFO, a device,
+a path it can't open, and any read while another task is ready are still handed off. `fs.exists` (a
+stat) always runs in place.
+
+Always reading in place was the first version: vknip gained, but vlint, whose tasks each read a
+file in turn, lost the overlap of its reads (opening a file costs about 25 us on this Mac) and went
+from 2.55 s to 3.35 s on one thread. With the rule, wall time (3 runs each, identical output):
+
+| | 1 thread | default threads |
+|---|---|---|
+| vlint, always handed off (main) | 2.55 s | 1.05 s |
+| vlint, always in place | 3.35 s | 1.07 s |
+| vlint, in place when none ready | 2.57 s | 1.06 s |
+| vknip, always handed off (main) | 4.70 s | 2.50 s |
+| vknip, always in place | 4.50 s | 2.26 s |
+| vknip, in place when none ready | 4.46 s | 2.24 s |
 
 Attacks: the first version opened the path (with O_NONBLOCK) to look at it, and test 5804 caught
 it, exiting with SIGPIPE: opening a FIFO, even without blocking, makes this side its reader, so a
@@ -28,7 +42,7 @@ from stat, before any open; a path replaced between the stat and the open is rea
 a blocking-call thread. Test 5841: 200 small files read by tasks beside 40 FIFO readers, a 2 MB file
 (handed off), a missing and an empty file, fs.exists on each kind, a FIFO main reads after a task
 started writing it; AddressSanitizer/UBSan clean. run_quick over blk, fs_, read_, fifo, exists, task,
-spawn and chan: 125 passed, three times.
+spawn and chan: 126 passed, twice, with the final rule.
 
 ## Parallel maps write into their output's buffer
 
