@@ -1,0 +1,68 @@
+# attack: copy(x) of a consumed list's element that isn't its last use (used after, in an if, twice, in a nested loop), Strs used after a push, a list read after its loop, an empty list: real copies
+# expect: output n0 n0!|n1 n1!|n2 n2!|n3 n3!|n4 n4!|n5 n5!|1|1|1|1|1|1|12 n0 n0|6 n2|s0 s0? s1 s1? s2 s2? s3 s3? s4 s4? s5 s5?|6 n2 n2|3|3|
+type B:
+  name: Str
+  tags: [Str]
+
+fn keep(own b: B, var out: [B]):
+  out.push(b)
+
+fn mk(n: Int) -> [B]:
+  var r: [B] = []
+  for i in 0..n: r.push(B("n{i}", ["t{i}"]))
+  return r
+
+fn main():
+  var acc = ""
+  let n = arg(1, 6)
+  # copy then use in the same pass: a real copy
+  let a = mk(n)
+  var o1: [B] = []
+  for y in a:
+    keep(copy(y), &o1)
+    o1[o1.len - 1].name += "!"
+    acc += (y.name + " " + o1[o1.len - 1].name) + "|"
+  # copy inside an if, used after the if: a real copy
+  let b = mk(n)
+  var o2: [B] = []
+  for y in b:
+    if y.name.len > 1: keep(copy(y), &o2)
+    o2[0].tags.push("x")
+    acc += ("{y.tags.len}") + "|"
+  # two copies in one statement
+  let c = mk(n)
+  var o3: [B] = []
+  for y in c:
+    o3.push(copy(y))
+    o3.push(copy(y))
+  acc += ("{o3.len} {o3[0].name} {o3[1].name}") + "|"
+  # copy in a nested loop: copied each pass
+  let d = mk(3)
+  var o4: [B] = []
+  for y in d:
+    for k in 0..2: o4.push(copy(y))
+  acc += ("{o4.len} {o4[5].name}") + "|"
+  # a Str element used after being pushed: copied
+  let e = ["s{i}" for i in 0..n]
+  var o5: [Str] = []
+  for w in e:
+    o5.push(w)
+    o5.push(w + "?")
+  acc += (" ".join(o5)) + "|"
+  # the list used after the loop: not consumed
+  let f = mk(n)
+  var o6: [B] = []
+  for y in f: o6.push(copy(y))
+  acc += ("{f.len} {f[2].name} {o6[2].name}") + "|"
+  # break, then the list dropped with the elements left
+  let h = mk(n)
+  var o7: [B] = []
+  for y in h:
+    if y.name == "n3": break
+    o7.push(copy(y))
+  acc += ("{o7.len}") + "|"
+  # an empty list
+  let z: [B] = []
+  for y in z: o7.push(copy(y))
+  acc += ("{o7.len}") + "|"
+  print(acc)
