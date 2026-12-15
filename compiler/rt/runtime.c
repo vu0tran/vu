@@ -3851,6 +3851,15 @@ static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     }
     return n;
 }
+/* Measure without building the replacement. Empty patterns use the same
+   UTF-8 character boundaries as replace, including malformed input. */
+static int64_t vu_replace_len(const vu_str *s, const vu_str *old, const vu_str *nw) {
+    if (old->len == nw->len) return s->len;
+    int64_t change, result;
+    if (__builtin_mul_overflow(vu_str_count(s, old), nw->len - old->len, &change) ||
+        __builtin_add_overflow(s->len, change, &result)) vu_oom();
+    return result;
+}
 /* s.replace(old, new): every old (not overlapping, from the left) replaced; old "" puts new between
    the characters and at both ends, as in Python. */
 static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *nw) {
@@ -4028,6 +4037,21 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
+/* A literal index needs only one field. Scan to the end on a
+   miss so the bounds diagnostic still reports the exact list length. */
+static vu_str vu_split_at_view(const vu_str *s, const vu_str *sep, int64_t index, int line, int index_line) {
+    vu_str part;
+    int64_t pos = 0, n = 0;
+    while (vu_split_view(s, sep, &pos, &part, line)) {
+        if (n == index) return part;
+        n++;
+    }
+    vu_oob(index, n, index_line);
+}
+static vu_str vu_split_at(const vu_str *s, const vu_str *sep, int64_t index, int line, int index_line) {
+    vu_str part = vu_split_at_view(s, sep, index, line, index_line);
+    return vu_str_dup(&part);
+}
 /* No piece list for text.split(...).len. Count non-overlapping delimiters
    including adjacent and trailing ones. Whitespace mode coalesces runs. */
 static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
@@ -4043,10 +4067,7 @@ static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
 }
-VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n);
-#ifndef VU_PART
-VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
-    vu_str r = {0};
+static inline int64_t vu_join_len(const vu_str *sep, const vu_str *items, int64_t n) {
     int64_t total = 0;
     for (int64_t i = 0; i < n; i++) {
         if (items[i].len > INT64_MAX - total) vu_oom();
@@ -4054,6 +4075,13 @@ VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     }
     if (n > 1 && sep->len > 0 && (n - 1) > (INT64_MAX - total) / sep->len) vu_oom();
     total += n > 1 ? (n - 1) * sep->len : 0;
+    return total;
+}
+VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n);
+#ifndef VU_PART
+VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
+    vu_str r = {0};
+    int64_t total = vu_join_len(sep, items, n);
     vu_str_reserve(&r, total);
     /* (room for all of it is there: copied straight in, short pieces without a memcpy call) */
     uint8_t *o = r.data;

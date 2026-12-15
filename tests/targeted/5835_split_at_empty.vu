@@ -1,0 +1,7 @@
+# attack: direct split indexing still rejects empty separators before checking bounds
+# expect: panic split() separator can't be empty
+fn field(s: Str, sep: Str) -> Str:
+  return s.split(sep)[0]
+
+fn main():
+  print(field("", ""))

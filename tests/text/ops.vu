@@ -51,7 +51,11 @@ fn main(fs: Fs) throws:
     if a != "":
       for piece in s.split(a): pieces.push(hex(piece))
       let owned = owned_split(s, a)
+      if s.split(a)[0] != owned[0] or s.split(a)[0].len != owned[0].len: print("FAIL first field")
+      if a.join(owned).len != s.len: print("FAIL join length")
       if owned.len != pieces.len or s.split(a).len != pieces.len: print("FAIL split length")
       for i in 0..owned.len:
         if hex(owned[i]) != pieces[i]: print("FAIL owned split")
-    print(hex(s.upper()) + " " + hex(s.lower()) + " " + ",".join(cs) + " {s.char_count()} " + b1 + " {s.find(a)} {s.count(a)} " + hex(s.replace(a, b)) + " " + ",".join(ords) + " " + hex(rt) + " " + b2 + " " + ",".join(finds) + " {s.rfind(a)} " + ",".join(pieces))
+    let replaced = s.replace(a, b)
+    if s.replace(a, b).len != replaced.len: print("FAIL replace length")
+    print(hex(s.upper()) + " " + hex(s.lower()) + " " + ",".join(cs) + " {s.char_count()} " + b1 + " {s.find(a)} {s.count(a)} " + hex(replaced) + " " + ",".join(ords) + " " + hex(rt) + " " + b2 + " " + ",".join(finds) + " {s.rfind(a)} " + ",".join(pieces))
