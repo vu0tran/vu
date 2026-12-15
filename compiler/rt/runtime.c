@@ -5500,6 +5500,23 @@ VU_ONCE void vu_par_submit(vu_par_job *j) {
     pthread_mutex_unlock(&vu_par_mu);
 }
 #endif
+/* vu_par_submit, waking at most want of the pool's waiting threads (a job too small to share among
+   all of them: each thread woken costs its wake-up and its search for a chunk, whether or not one is
+   left for it). Threads already awake still join it. */
+VU_ONCE void vu_par_submit_n(vu_par_job *j, int want);
+#ifndef VU_PART
+VU_ONCE void vu_par_submit_n(vu_par_job *j, int want) {
+    vu_par_up();
+    pthread_mutex_lock(&vu_par_mu);
+    int w = vu_par_wwait;
+    vu_par_wwait = 0;   /* (vu_par_link wakes nobody: the signals below do) */
+    vu_par_link(j);
+    vu_par_wwait = w;
+    if (want >= w) { if (w) pthread_cond_broadcast(&vu_par_go); }
+    else for (int i = 0; i < want; i++) pthread_cond_signal(&vu_par_go);
+    pthread_mutex_unlock(&vu_par_mu);
+}
+#endif
 /* (under vu_par_mu) the job off the list: no thread joins it from now on */
 VU_ONCE void vu_par_unlink(vu_par_job *j);
 #ifndef VU_PART
@@ -5691,6 +5708,9 @@ typedef struct { vu_par_fn fn; void *ctx; int failed, det; uint64_t fc; } vu_rt_
 typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; vu_rt_job *rt; } vu_ap_job;
 VU_G __thread vu_ap_job *vu_ap_cur;   /* a worker's chunk of a parallel unordered loop, for vu_ap_park */
 VU_G __thread uint64_t vu_ap_c;
+#ifndef VU_AP_SHARE
+#define VU_AP_SHARE 100000   /* ns of work, at the first chunk's rate, for each thread a loop wakes (VU_CDEFS=VU_AP_SHARE=N) */
+#endif
 #ifndef VU_AP_WAKE
 #define VU_AP_WAKE 200000   /* ns of work, at the first chunk's rate, worth waking the pool for (VU_CDEFS=VU_AP_WAKE=N) */
 #endif
@@ -5939,7 +5959,9 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0, fn == vu_rt_one ? (vu_rt_job *)ctx : NULL};
     vu_par_job pj;
     vu_par_job_init(&pj, vu_ap_one, &a, cnt - 1, 1, cnt - 1, top);
-    vu_par_submit(&pj);
+    /* (threads to wake: one for each VU_AP_SHARE ns of the work left, at the first chunk's rate) */
+    uint64_t left = dt * (cnt - 1) / VU_AP_SHARE;
+    vu_par_submit_n(&pj, left >= (uint64_t)n ? n : left < 1 ? 1 : (int)left);
     vu_par_chunks(&pj);
     pthread_mutex_lock(&vu_par_mu);
     vu_par_unlink(&pj);

@@ -7,6 +7,31 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A parallel loop wakes only the threads its work can use
+
+A loop that runs on the pool by itself (one that writes elements at its counter) times its first
+chunk, and runs in order when the whole loop would take less than 0.2 ms at that rate. A loop just
+past that line still woke every waiting thread of the pool, and each thread woken costs its wake-up
+and its search for a chunk whether or not one is left for it. Now such a loop wakes one thread for
+each 0.1 ms of work its first chunk predicts (VU_AP_SHARE, in ns; VU_CDEFS=VU_AP_SHARE=N), and
+all of them when there is enough. Threads already awake still join it, and the chunks and their
+results are the same.
+
+bench/workloads/life (a 300 x 300 grid, 400 generations: 400 loops of about 0.25 ms each), on a
+10-core Mac: 0.06 s either way, and 0.34 s of CPU before against 0.16 s now (one thread: 0.11 s and
+0.10 s of CPU). Waking one thread for each 0.05 ms kept 0.28 s; each 0.2 ms or more saved a little
+more CPU but lost time on a 600 x 600 grid (0.09 s to 0.10-0.17 s). On grids of 600 and 1,200
+nothing changed (1,200: 0.27 s, 2.1 s of CPU). The other workloads (par_nested, par_skew,
+par_tasks, tasks_skew, wordfreq, csvroll, graph, sortrecs), vlint on a large TypeScript repository
+and vgolint on Go's standard library gave the same output in the same time and CPU (within the
+noise of three runs, six alternating for vlint).
+
+Attack round: 5852_par_wake_share runs 3,000 loops of 40 rows (a few threads woken, or none), a
+loop whose first chunk is its cheapest (the estimate says few threads where many would help: the
+caller and the threads woken take the chunks all the same), and one large enough to wake every
+thread; the same answer at 1, 2, 3, 10 and 16 threads, 5 runs each, and under the sanitizers. It
+found nothing; run_quick par/auto/chunk (257) and run_mt (136, ThreadSanitizer) passed.
+
 ## vu run builds small programs with -O1 (their code about 3 times as fast)
 
 vu run compiled with -O0, so a script ran about three times slower than its -O1 build, even though
