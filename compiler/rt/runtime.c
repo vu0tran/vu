@@ -7361,7 +7361,31 @@ static bool vu_parse_int(const vu_str *s, int64_t *out, vu_str *err) {
     bool ok = n > 0;
     uint64_t v = 0;
     bool big = false;
-    for (; ok && i < n; i++) {
+    /* Even 19 nines fit in uint64_t. Check the signed limit once below.
+       Longer inputs may have leading zeroes and still need full validation. */
+    if (n - i <= 19) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        /* Validate eight ASCII digits together, then combine adjacent
+           digits into pairs, pairs into groups of four and finally eight. */
+        for (; n - i >= 8; i += 8) {
+            uint64_t x;
+            memcpy(&x, d + i, 8);
+            if (((x - 0x3030303030303030ULL) | (x + 0x4646464646464646ULL)) & 0x8080808080808080ULL) {
+                ok = false;
+                break;
+            }
+            x -= 0x3030303030303030ULL;
+            x = (x * 10 + (x >> 8)) & 0x00ff00ff00ff00ffULL;
+            x = (x * 100 + (x >> 16)) & 0x0000ffff0000ffffULL;
+            v = v * 100000000 + (uint32_t)x * 10000 + (x >> 32);
+        }
+#endif
+        for (; i < n && ok; i++) {
+            unsigned c = (unsigned)d[i] - '0';
+            if (c > 9) { ok = false; break; }
+            v = v * 10 + c;
+        }
+    } else for (; ok && i < n; i++) {
         unsigned c = (unsigned)d[i] - '0';
         if (c > 9) { ok = false; break; }
         if (v > (UINT64_MAX - c) / 10) big = true;
