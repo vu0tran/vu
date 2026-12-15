@@ -1,0 +1,35 @@
+# attack: lent string parts through wrappers, owned fallbacks, source mutation, and temporary inputs
+# expect: output ok
+fn middle(s: Str) -> Str:
+  return s[1..s.len - 1]
+
+fn cleaned(s: Str) -> Str:
+  return s.strip(" :")
+
+fn field(s: Str) -> Str:
+  return s.split(":")[1]
+
+fn wrap(s: Str) -> Str:
+  return field(s)
+
+fn mixed(s: Str, x: Bool) -> Str:
+  if x: return s.strip()
+  return "own-{s.len}"
+
+fn check(n: Int) -> Bool:
+  var s = ":long-🌱-text-for-the-heap-{n}:"
+  let expected = "long-🌱-text-for-the-heap-{n}"
+  let a = middle(s)
+  let b = cleaned(s)
+  let c = wrap(s)
+  if middle(s).len != expected.len or cleaned(s).len != expected.len or wrap(s).len != expected.len: return false
+  s = "other"
+  if a != expected or b != expected or c != expected: return false
+  if mixed(s, false).len != 5 or mixed(s, true) != "other": return false
+  if wrap(":{s}:") != "other" or middle(":{s}:").len != 5: return false
+  return true
+
+fn main():
+  for i in 0..100:
+    if not check(i): return
+  print("ok")

@@ -1272,6 +1272,7 @@ fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
   if e.k == "return" and e.kids.len == 1:
+    if vr_text_source(e.kids[0]) in ps: return true
     var x = e.kids[0].k == "bin" and e.kids[0].op == "+" and e.kids[0].kids[1].k == "str" and all_text(e.kids[0].kids[1]) and text_of(e.kids[0].kids[1]) == ""
     if x: x = vr_syn_place(e.kids[0].kids[0]) and root_name_node(e.kids[0].kids[0]) in ps
     else: x = vr_syn_place(e.kids[0]) and root_name_node(e.kids[0]) in ps
