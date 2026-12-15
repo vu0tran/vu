@@ -895,6 +895,13 @@ fn str_op(var g: G, e: Node) -> CT:
         if fp.ok and fld_moves(g, fp):
           read_check(g, fp, e.line)
           return CT(move_place(&g, fp, e.line), "Str")
+      # (a consumed loop's element or a given-up match's binding, or a Str field of one, at its last
+      # use: moved, as an own argument is, str_take; for x in xs: lo.push(x + ""))
+      if (sx.k == "name" or fld_chain(sx)) and g.jview.len == 0:
+        let tp = place(&g, sx)
+        if tp.ok and tp.ty == "Str" and str_take(g, tp):
+          read_check(g, tp, e.line)
+          return CT(move_place(&g, tp, e.line), "Str")
       # A call can return an owned buffer. Consume it once, retaining
       # the copy for borrowed results and avoiding the lending variant.
       if sx.k == "call" and not g.lean and g.jview.len == 0:

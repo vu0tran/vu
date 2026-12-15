@@ -2646,6 +2646,11 @@ fn pm_math_cost(e: Node) -> Int:
     if cost >= 6: break
   return cost
 
+fn pm_copy_idiom(e: Node) -> Bool:
+  for s in 0..2:
+    if empty_text(e.kids[s]) and (e.kids[1 - s].k == "name" or e.kids[1 - s].k == "field"): return true
+  return false
+
 fn pm_work(e: Node, outs: [Str]) -> Bool:
   let k = e.k
   # Indirect gathers over a frontier can stall on scattered memory.
@@ -2656,7 +2661,8 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
   if k == "str":
     for x in e.kids:
       if x.k != "text": return true
-  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str"): return true
+  # (x + "", the way Vu code copies a Str, is no work of its own: at x's last use it is a move)
+  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str") and not pm_copy_idiom(e): return true
   if k == "call" and e.kids.len > 0:
     let c = e.kids[0]
     # A single cheap builtin generally cannot pay for a worker. Count
@@ -5172,6 +5178,12 @@ type Rest:
                     # a name are the loop's chunked copy, which runs before the loop as written or instead
   fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
   flast: {Str: Int} = {}  # each name's last statement mentioning it whole, and each "r.f" its last mentioning r.f (count_names_f)
+  # the locals of the blocks around this one (not in want), followed the same way for dead_after alone:
+  # a loop in an if's block, or in a parallel map's form of itself, consuming a list declared outside
+  # it (each_take); nothing else reads these, so a name in them is never moved by last_use's rules
+  olast: {Str: Int} = {}
+  ocur: {Str: Int} = {}
+  otrack: Bool = false   # olast and ocur were worked out for this block
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -8661,6 +8673,13 @@ fn str_op(var g: G, e: Node) -> CT:
         if fp.ok and fld_moves(g, fp):
           read_check(g, fp, e.line)
           return CT(move_place(&g, fp, e.line), "Str")
+      # (a consumed loop's element or a given-up match's binding, or a Str field of one, at its last
+      # use: moved, as an own argument is, str_take; for x in xs: lo.push(x + ""))
+      if (sx.k == "name" or fld_chain(sx)) and g.jview.len == 0:
+        let tp = place(&g, sx)
+        if tp.ok and tp.ty == "Str" and str_take(g, tp):
+          read_check(g, tp, e.line)
+          return CT(move_place(&g, tp, e.line), "Str")
       # A call can return an owned buffer. Consume it once, retaining
       # the copy for borrowed results and avoiding the lending variant.
       if sx.k == "call" and not g.lean and g.jview.len == 0:
@@ -13541,7 +13560,10 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let po = place(&g, e.kids[1].kids[0])
     write_check(&g, po, e.line, false)
     let c = value(&g, e.kids[2].kids[0], "Int")
-    return CT("vu_reserve_" + mg(g, po.ty) + "(&" + po.code + ", " + c.code + ", {lnc(e.line)})", "~void")
+    # (bounded as every presize is, VU_PRESIZE: a loop of 2^40 passes stopped by a panic in its sixth
+    # mustn't ask for room for all of them; with no room, the chunks fill lists of their own)
+    if pm_wscalar(po.ty): return CT("((void)0)", "~void")
+    return CT("VU_PRESIZE_" + mg(g, po.ty) + "(" + po.code + ", " + c.code + ")", "~void")
   if n == "parmap__window":
     # (chunk's slice of out, reserved by parmap__presize: a list with no buffer of its own, its capacity
     # exactly the pushes its passes make, so none grows it; parmap__wjoin counts it, never frees it)
@@ -13552,7 +13574,10 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let po = place(&g, e.kids[1].kids[0])
     let off = value(&g, e.kids[2].kids[0], "Int")
     let c = value(&g, e.kids[3].kids[0], "Int")
-    return CT("((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + (" + off.code + "), .len = 0, .cap = (" + c.code + ")}})", t)
+    let ov = tmp(&g)
+    let nv = tmp(&g)
+    # (only where out has room for the chunk: parmap__presize may have left it to the pushes)
+    return CT("({{ int64_t " + ov + " = " + off.code + "; int64_t " + nv + " = " + c.code + "; ((" + po.code + ").cap - (" + po.code + ").len >= " + ov + " + " + nv + ") ? ((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + " + ov + ", .len = 0, .cap = " + nv + "}}) : ((" + ct(g, t) + "){{0}}); }})", t)
   if n == "parmap__wjoin" and not pm_wscalar(probe_type(&g, e.kids[1].kids[0])):
     let po = place(&g, e.kids[1].kids[0])
     write_check(&g, po, e.line, false)
@@ -13560,9 +13585,17 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let d = tmp(&g)
     let ps = tmp(&g)
     let k = tmp(&g)
+    let s = tmp(&g)
+    let et = ct(g, inner_of(po.ty))
+    # (in order: a window, at out's end, is counted; a chunk's own list, made where out had no room,
+    # is copied on and freed, as parpipe__join does. Windows come first: a chunk's slice starts
+    # further on than the one before it.)
     var c = "({{ " + ct(g, po.ty) + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; "
-    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ if (" + ps + "->data[" + k + "].len != " + ps + "->data[" + k + "].cap || " + ps + "->data[" + k + "].data != " + d + "->data + " + d + "->len) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); "
-    c += d + "->len += " + ps + "->data[" + k + "].len; " + ps + "->data[" + k + "].data = NULL; " + ps + "->data[" + k + "].len = 0; " + ps + "->data[" + k + "].cap = 0; }} }})"
+    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ " + ct(g, po.ty) + " *" + s + " = &" + ps + "->data[" + k + "]; "
+    c += "if (" + s + "->data && " + s + "->data == " + d + "->data + " + d + "->len) {{ if (" + s + "->len != " + s + "->cap) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); " + d + "->len += " + s + "->len; }} "
+    c += "else if (" + s + "->len) {{ vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + s + "->len, {lnc(e.line)}); memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); }} "
+    c += "else if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); "
+    c += s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
     return CT(c, "~void")
   if n == "parmap__parts":
     let t = probe_type(&g, e.kids[1].kids[0])
@@ -15176,10 +15209,21 @@ fn dead_after(g: G, name: Str, v: Int) -> Bool:
   var own = false
   var ri = g.rest.len - 1
   while ri >= 0 and g.rest[ri].si >= sv:
-    if not (name in g.rest[ri].want) or g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+    # (a frame of a block inside v's: the name is an outer local there, followed in olast and ocur)
+    var cur = 0
+    if name in g.rest[ri].want:
+      if g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].cur.get(name, 0)
+    elif g.rest[ri].si > sv and g.rest[ri].otrack and name in g.scopes[sv].vars:
+      if g.rest[ri].olast.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].ocur.get(name, 0)
+    else: return false
+    # (a frame around the innermost one whose statement is a loop runs the code inside it again: the
+    # list consumed on the first pass would be empty on the next)
+    if ri < g.rest.len - 1 and not g.rest[ri].br and not g.rest[ri].pw: return false
     # (a block's frame inside this one: its statement's other mentions are in an if's or match's
     # conditions or other branches, ifm, or an auto-parallel wrapper's chunks, pw)
-    if g.rest[ri].cur.get(name, 0) > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
+    if cur > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
     if g.rest[ri].si == sv: own = true
     ri -= 1
   return own
@@ -16698,23 +16742,46 @@ fn stmts(var g: G, b: Node) -> Bool:
   let want = rest_want(g, b)
   var last: {Str: Int} = {}
   var all_counts: [{Str: Int}] = []
+  # (the outer blocks' locals, counted in the same walk, kept apart: Rest.olast, ocur)
+  var wo: {Str: Bool} = {}
+  var cw = copy(want)
+  if not g.lean and g.scopes.len > 1:
+    for si in 0..g.scopes.len - 1:
+      for nm, _ in g.scopes[si].vars:
+        if not (nm in want) and not nm.startswith("$"):
+          wo[nm] = true
+          cw[nm] = true
+  var olast: {Str: Int} = {}
+  var all_oc: [{Str: Int}] = []
   var flast: {Str: Int} = {}
   var fw: {Str: Bool} = {}
   if not g.lean and not g.fr_off: fw = fld_want(g, b, want)
   for i in 0..b.kids.len:
     var counts: {Str: Int} = {}
-    if fw.len == 0: count_names(b.kids[i], want, &counts)
+    var oc: {Str: Int} = {}
+    if fw.len == 0: count_names(b.kids[i], cw, &counts)
     else:
       var fc: {Str: Int} = {}
-      count_names_f(b.kids[i], want, fw, &counts, &fc, false)
+      count_names_f(b.kids[i], cw, fw, &counts, &fc, false)
       for nm, c in counts:
-        if c > fc.get(nm, 0): flast[nm] = i
+        if c > fc.get(nm, 0) and not (nm in wo): flast[nm] = i
       for fk, _ in fc:
         if find_byte(fk, '.', 0) >= 0: flast[fk] = i
+    if wo.len > 0:
+      var gone: [Str] = []
+      for nm, c in counts:
+        if nm in wo:
+          oc[nm] = c
+          olast[nm] = i
+          gone.push(nm + "")
+      for nm in gone: counts.remove(nm)
     for nm, _ in counts: last[nm] = i
     all_counts.push(counts)
+    all_oc.push(oc)
   g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
   swap(&flast, &g.rest[g.rest.len - 1].flast)
+  swap(&olast, &g.rest[g.rest.len - 1].olast)
+  g.rest[g.rest.len - 1].otrack = wo.len > 0
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -16789,7 +16856,8 @@ fn stmts(var g: G, b: Node) -> Bool:
             g.sort_keep[st.kids[0].id] = lim.ival
     g.rest[g.rest.len - 1].idx = i
     g.rest[g.rest.len - 1].pw = st.k == "if" and st.op == "parmap"
-    g.rest[g.rest.len - 1].ifm = (st.k == "if" and st.op == "") or st.k == "match"
+    # (a likely if, a parallel map's choice between the loop as written and its chunks, is an if)
+    g.rest[g.rest.len - 1].ifm = (st.k == "if" and (st.op == "" or st.op == "likely")) or st.k == "match"
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
@@ -16801,6 +16869,10 @@ fn stmts(var g: G, b: Node) -> Bool:
     if multi: g.rest[g.rest.len - 1].fpok = fp_ok(g, st, counts)
     elif g.rest[g.rest.len - 1].fpok.len > 0: g.rest[g.rest.len - 1].fpok = {}
     g.rest[g.rest.len - 1].cur = counts
+    if wo.len > 0:
+      var oc: {Str: Int} = {}
+      swap(&oc, &all_oc[i])
+      g.rest[g.rest.len - 1].ocur = oc
     # VU_AT records the line for panic backtraces (quick builds only; nothing in optimized builds).
     # A par loop body runs on several threads at once, so it doesn't write the frame.
     let outer = g.src_line

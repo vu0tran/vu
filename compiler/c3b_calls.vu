@@ -1925,7 +1925,10 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let po = place(&g, e.kids[1].kids[0])
     write_check(&g, po, e.line, false)
     let c = value(&g, e.kids[2].kids[0], "Int")
-    return CT("vu_reserve_" + mg(g, po.ty) + "(&" + po.code + ", " + c.code + ", {lnc(e.line)})", "~void")
+    # (bounded as every presize is, VU_PRESIZE: a loop of 2^40 passes stopped by a panic in its sixth
+    # mustn't ask for room for all of them; with no room, the chunks fill lists of their own)
+    if pm_wscalar(po.ty): return CT("((void)0)", "~void")
+    return CT("VU_PRESIZE_" + mg(g, po.ty) + "(" + po.code + ", " + c.code + ")", "~void")
   if n == "parmap__window":
     # (chunk's slice of out, reserved by parmap__presize: a list with no buffer of its own, its capacity
     # exactly the pushes its passes make, so none grows it; parmap__wjoin counts it, never frees it)
@@ -1936,7 +1939,10 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let po = place(&g, e.kids[1].kids[0])
     let off = value(&g, e.kids[2].kids[0], "Int")
     let c = value(&g, e.kids[3].kids[0], "Int")
-    return CT("((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + (" + off.code + "), .len = 0, .cap = (" + c.code + ")}})", t)
+    let ov = tmp(&g)
+    let nv = tmp(&g)
+    # (only where out has room for the chunk: parmap__presize may have left it to the pushes)
+    return CT("({{ int64_t " + ov + " = " + off.code + "; int64_t " + nv + " = " + c.code + "; ((" + po.code + ").cap - (" + po.code + ").len >= " + ov + " + " + nv + ") ? ((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + " + ov + ", .len = 0, .cap = " + nv + "}}) : ((" + ct(g, t) + "){{0}}); }})", t)
   if n == "parmap__wjoin" and not pm_wscalar(probe_type(&g, e.kids[1].kids[0])):
     let po = place(&g, e.kids[1].kids[0])
     write_check(&g, po, e.line, false)
@@ -1944,9 +1950,17 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     let d = tmp(&g)
     let ps = tmp(&g)
     let k = tmp(&g)
+    let s = tmp(&g)
+    let et = ct(g, inner_of(po.ty))
+    # (in order: a window, at out's end, is counted; a chunk's own list, made where out had no room,
+    # is copied on and freed, as parpipe__join does. Windows come first: a chunk's slice starts
+    # further on than the one before it.)
     var c = "({{ " + ct(g, po.ty) + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; "
-    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ if (" + ps + "->data[" + k + "].len != " + ps + "->data[" + k + "].cap || " + ps + "->data[" + k + "].data != " + d + "->data + " + d + "->len) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); "
-    c += d + "->len += " + ps + "->data[" + k + "].len; " + ps + "->data[" + k + "].data = NULL; " + ps + "->data[" + k + "].len = 0; " + ps + "->data[" + k + "].cap = 0; }} }})"
+    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ " + ct(g, po.ty) + " *" + s + " = &" + ps + "->data[" + k + "]; "
+    c += "if (" + s + "->data && " + s + "->data == " + d + "->data + " + d + "->len) {{ if (" + s + "->len != " + s + "->cap) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); " + d + "->len += " + s + "->len; }} "
+    c += "else if (" + s + "->len) {{ vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + s + "->len, {lnc(e.line)}); memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); }} "
+    c += "else if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); "
+    c += s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
     return CT(c, "~void")
   if n == "parmap__parts":
     let t = probe_type(&g, e.kids[1].kids[0])
@@ -3560,10 +3574,21 @@ fn dead_after(g: G, name: Str, v: Int) -> Bool:
   var own = false
   var ri = g.rest.len - 1
   while ri >= 0 and g.rest[ri].si >= sv:
-    if not (name in g.rest[ri].want) or g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+    # (a frame of a block inside v's: the name is an outer local there, followed in olast and ocur)
+    var cur = 0
+    if name in g.rest[ri].want:
+      if g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].cur.get(name, 0)
+    elif g.rest[ri].si > sv and g.rest[ri].otrack and name in g.scopes[sv].vars:
+      if g.rest[ri].olast.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].ocur.get(name, 0)
+    else: return false
+    # (a frame around the innermost one whose statement is a loop runs the code inside it again: the
+    # list consumed on the first pass would be empty on the next)
+    if ri < g.rest.len - 1 and not g.rest[ri].br and not g.rest[ri].pw: return false
     # (a block's frame inside this one: its statement's other mentions are in an if's or match's
     # conditions or other branches, ifm, or an auto-parallel wrapper's chunks, pw)
-    if g.rest[ri].cur.get(name, 0) > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
+    if cur > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
     if g.rest[ri].si == sv: own = true
     ri -= 1
   return own

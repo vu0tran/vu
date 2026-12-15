@@ -28,6 +28,37 @@ a chunk (the same message and exit as before); AddressSanitizer/UBSan clean, Thr
 threads 3 runs clean. run_quick over 368 par, map, pipe, push, auto and chunk tests passed;
 run_mt.sh 135/135.
 
+The full targeted run then found one: test 3901 (a 2^40-pass loop stopped by a panic at its sixth
+pass) asked for room for every pass, past VU_PRESIZE_MAX. parmap__presize now goes through the same
+bounded VU_PRESIZE as every other presize, a chunk gets a window only where `out` has room for its
+slice, and the join copies on (and frees) a chunk's own list where it hadn't (test 5840: an output
+reserved short, and one past the bound).
+
+## `x + ""` at a consumed element's last use is a move
+
+`x + ""` is how Vu code copies a Str. On the element of a loop that consumes its list (the list's
+last use), it is now a move, as `copy(x)` and passing `x` to an own parameter already were. Three
+things kept it from applying:
+
+- `dead_after` read a name only in the frames of the block declaring it: a loop inside an if's block
+  (or a parallel map's form of the loop) didn't know whether the list was used after the if. Each
+  block's frame now also follows the locals of the blocks around it (Rest.olast and ocur, counted in
+  the same walk), read only by dead_after. A frame around the loop whose statement runs more than
+  once (a while or for) refuses.
+- A parallel map's choice between its chunks and the loop as written is a `likely` if, which wasn't
+  counted as an if (its condition mentions the list as well).
+- `x + ""` counted as work worth running in parallel (string building), so such loops became
+  parallel maps whose chunks copy each element anyway. The copy idiom (pm_copy_idiom) no longer
+  counts.
+
+Quicksort of 1M strings that partitions with `lo.push(x + "")` over owned lists: 4.17G to 2.70G
+instructions (-35%), 116 MB to 84 MB peak, the same as writing the moves by hand, and output
+identical to the Go version's. vlint: 109 fewer Str copies and 57 fewer moves in its C, 38.39G to
+36.97G instructions (-3.7%) on one thread, identical output; vuprettier: 2 fewer copies. Attacks
+(test 5839): loops in a plain if, an if inside an if, a match arm, the parallel map's form; a while
+and a for around the loop (copied: each pass reads the list again), the list read after the if
+(copied); AddressSanitizer/UBSan clean.
+
 ## Fix: a value moved into a place that its own fields pick (wrong element, wrong map group)
 
 `groups[r.city].push(r)`, `xs[r.i] = r`, `b.items[r.i] = r` and `ls[r.i].push(r)` moved `r` (zeroing

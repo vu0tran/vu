@@ -2646,6 +2646,11 @@ fn pm_math_cost(e: Node) -> Int:
     if cost >= 6: break
   return cost
 
+fn pm_copy_idiom(e: Node) -> Bool:
+  for s in 0..2:
+    if empty_text(e.kids[s]) and (e.kids[1 - s].k == "name" or e.kids[1 - s].k == "field"): return true
+  return false
+
 fn pm_work(e: Node, outs: [Str]) -> Bool:
   let k = e.k
   # Indirect gathers over a frontier can stall on scattered memory.
@@ -2656,7 +2661,8 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
   if k == "str":
     for x in e.kids:
       if x.k != "text": return true
-  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str"): return true
+  # (x + "", the way Vu code copies a Str, is no work of its own: at x's last use it is a move)
+  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str") and not pm_copy_idiom(e): return true
   if k == "call" and e.kids.len > 0:
     let c = e.kids[0]
     # A single cheap builtin generally cannot pay for a worker. Count
