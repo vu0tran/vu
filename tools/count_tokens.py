@@ -2,7 +2,7 @@
 """Count LLM tokens in source files, fairly: strip comments, apply each language's
 standard formatter, then count with the o200k (GPT-4o) tokenizer via gpt-tokenizer.
 
-usage: count_tokens.py FILE...
+usage: count_tokens.py [--require-formatters] FILE...
 """
 import json
 import os
@@ -36,7 +36,7 @@ def strip_comments(text, ext):
     return '\n'.join(l.rstrip() for l in text.split('\n') if l.strip()) + '\n'
 
 
-def normalize(path):
+def normalize(path, require_formatters=False):
     ext = os.path.splitext(path)[1]
     with open(path, encoding='utf-8') as f:
         text = strip_comments(f.read(), ext)
@@ -44,15 +44,21 @@ def normalize(path):
         with tempfile.NamedTemporaryFile('w', suffix=ext, delete=False) as tf:
             tf.write(text)
         cmd = FORMATTERS[ext] + [tf.name]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        os.unlink(tf.name)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            os.unlink(tf.name)
         if r.returncode == 0 and r.stdout.strip():
             text = r.stdout
+        elif require_formatters:
+            sys.exit(f"{' '.join(cmd)} failed: {r.stderr.strip() or r.stdout.strip()}")
     return text
 
 
 def main(paths):
-    texts = {p: normalize(p) for p in paths}
+    require_formatters = '--require-formatters' in paths
+    paths = [path for path in paths if path != '--require-formatters']
+    texts = {p: normalize(p, require_formatters) for p in paths}
     js = ("const {encode} = require('gpt-tokenizer');"
           "const t = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
           "const r = {}; for (const k in t) r[k] = encode(t[k]).length;"
