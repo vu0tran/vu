@@ -32,7 +32,7 @@ for m in [m for m in os.environ.get("MORE", "").split(";") if m.strip()]:
     benches.append((n, a)); srcpath[n] = pth
 for b, _ in benches:
     sh(f"{vuc} build {root}/{srcpath.get(b, 'examples/' + b + '.vu')} -o {work}/{b}.vu --emit-c {work}/{b}.c")
-sh(f"cp {root}/compiler/vuc_seed.c {work}/vuc.c")
+sh(f"cp {root}/compiler/vuc_seed_tail.h {work}/ && cp {root}/compiler/vuc_seed.c {work}/vuc.c")
 base = "-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -march=native"
 gccb = base + " --param=max-completely-peeled-insns=100"
 clangb = base + " -fbracket-depth=1000000"

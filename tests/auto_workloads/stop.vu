@@ -1,0 +1,12 @@
+fn worker(own stop: Chan[Int], own done: Chan[Int]):
+  while not stop.closed(): continue
+  done.send(1)
+
+fn main() throws:
+  let stop: Chan[Int] = chan(1)
+  let done: Chan[Int] = chan(4)
+  for i in 0..4: spawn worker(stop, done)
+  stop.close()
+  var n = 0
+  for i in 0..4: n += done.recv()?
+  print("{n}")

@@ -155,8 +155,42 @@ fn url_decode(s: Str) -> Str throws:
 #   pg.give_back(net, pool, db, cfg)
 fn pool(net: Net, cfg: Config, n: Int) -> Chan[Db] throws:
   let p: Chan[Db] = chan(n)
-  for i in 0..n: p.send(connect(net, cfg)?)
+  # Verify credentials and server identity before opening parallel sessions.
+  p.send(connect(net, cfg)?)
+  if n == 1: return p
+  if n == 2:
+    p.send(connect(net, cfg)?)
+    return p
+  let settings = share(Config(cfg.host + "", cfg.port, cfg.user + "", cfg.password + "",
+                              cfg.database + "", cfg.timeout, cfg.allow_plain, cfg.tls, cfg.ca + ""))
+  let ready: Chan[Opened] = chan(min(n - 1, 4))
+  var left = n - 1
+  while left > 0:
+    let width = min(left, 4)
+    for i in 0..width: spawn open_pool_member(net, settings, ready)
+    # Join the entire wave on failure too. Dropping p closes its sessions.
+    var failure: Str? = nil
+    for i in 0..width:
+      var r = ready.recv()?
+      var member: Db? = nil
+      swap(&member, &r.db)
+      if member == nil:
+        failure = r.error
+        continue
+      let db = member else continue
+      p.send(db)
+    if why = failure: fail why
+    left -= width
   return p
+
+type Opened:
+  db: Db?
+  error: Str
+
+fn open_pool_member(net: Net, own cfg: Shared[Config], own ready: Chan[Opened]):
+  match connect(net, cfg.value):
+    ok(db): ready.send(Opened(db, ""))
+    err(e): ready.send(Opened(nil, e))
 
 # Returns a connection to a pool; one that broke (a network error) is replaced with a new one, so a
 # database restart doesn't leave the pool with dead connections. If that fails, the broken one goes
@@ -476,18 +510,18 @@ fn copy_in(net: Net, var db: Db, const sql: Str, rows: [[Str?]]) -> Int throws E
       fail Protocol("the statement isn't COPY ... FROM STDIN")
   # rows go in batches of about 64 KB of CopyData (d)
   var batch = ""
-  for row in rows:
-    var line = ""
+  for ri, row in rows:
     for i in 0..row.len:
-      if i > 0: line += "\t"
-      if v = row[i]: line += copy_escape(v)
-      else: line += "\\N"
-    batch += line + "\n"
-    if batch.len > 65536:
+      if i > 0: batch += "\t"
+      if v = row[i]: batch += copy_escape(v)
+      else: batch += "\\N"
+    batch += "\n"
+    if batch.len > 65536 and ri + 1 < rows.len:
       send_all(net, &db, msg('d', batch))?
       batch = ""
-  if batch != "": send_all(net, &db, msg('d', batch))?
-  send_all(net, &db, msg('c', ""))?
+  # Preserve both wire frames, but avoid a separate tiny write for CopyDone.
+  if batch != "": send_all(net, &db, msg('d', batch) + msg('c', ""))?
+  else: send_all(net, &db, msg('c', ""))?
   let r = read_rows(net, &db)?
   return r.affected
 

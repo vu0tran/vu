@@ -8,6 +8,9 @@ MAIN=${MAIN:-02414397}
 mkdir -p out
 if [ ! -x out/vuc_main ]; then
   git show $MAIN:compiler/vuc_seed.c > out/vuc_main.c
+  if grep -q '^#include "vuc_seed_tail.h"' out/vuc_main.c; then
+    git show "$MAIN:compiler/vuc_seed_tail.h" > out/vuc_seed_tail.h
+  fi
   cc -O2 -w out/vuc_main.c -o out/vuc_main -lm
 fi
 # (origin/main's std too, for groups.vu's data module)

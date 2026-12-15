@@ -1,0 +1,28 @@
+fn run(s: Str, n: Int) -> Int:
+  var xs: [Int] = []
+  var result = 0
+  for i in 0..n:
+    xs.push(i)
+    var total = 0
+    for x in xs: total += x
+    result += total
+  let parts = s.split(",")
+  for part in parts:
+    result += part.len
+  return result
+
+fn main():
+  let k = run(arg(2, "a,b,c"), arg(1, 100))
+  print("{k}")
+  var changing: [Int] = []
+  var answer = 0
+  for i in 0..10:
+    changing.push(i)
+    changing[0] = i
+    var sum = 0
+    for v in changing: sum += v
+    answer += sum
+  let text = arg(2, "a,b,c")
+  let keep = text.split(",")
+  for word in keep: answer += word.len
+  print("{answer} {keep.len}")

@@ -34,5 +34,5 @@ VU_MEMO=off "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" ${pgo:+--
 VU_MEMO=off CC=true "$work/s2" build vuc.vu -o "$work/s3" --emit-c "$work/3.c" || { echo "FAIL: stage 2 can't build vuc.vu"; exit 1; }
 if ! cmp -s "$work/2.c" "$work/3.c"; then echo "FAIL: no fixed point (stage 2 and stage 3 make different C)"; exit 1; fi
 cp "$work/s2" vuc.new && mv vuc.new vuc
-cp "$work/2.c" vuc_seed.c
-echo "ok   compiler rebuilt: fixed point, $(wc -l < vuc_seed.c) lines of C"
+./seed.sh write "$work/2.c" . || exit 1
+echo "ok   compiler rebuilt: fixed point, $(wc -l < "$work/2.c") lines of C"
