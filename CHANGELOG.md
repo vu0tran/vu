@@ -7,6 +7,32 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: regions on again in a parallel sum's chunks (binary-trees -39% instructions)
+
+examples/binarytrees, built by the Dec 9 compiler and by main: 2.87G instructions against 4.77G at
+depth 18, 0.33 s against 0.63 s at depth 21, the same output. Bisected to #126, which stopped turning a
+region on wherever a panic would be caught (a chunk of a parallel loop, a determinism check, a
+library's function), since the jump would leave the region on. binary-trees' `total += check(make(d))`
+runs in such chunks, so every node went through the shared free lists, and a third of the samples
+waited on their lock (vu_take_chunk_Tree).
+
+In a chunk, a region is now turned on and held: a stack of 16 a thread (vu_pst.rh) says how to turn
+it off and give its chunks back. A panic, exit or eprint that jumps out of the chunk unwinds the
+held regions first, newest first, while their frames are still live (vu_rgn_unwind, before the
+siglongjmp). A region nested deeper than 16 stays off, as before. Determinism checks and libraries'
+functions still keep regions off.
+
+| examples/binarytrees | Dec 9 | main | now |
+|---|---|---|---|
+| depth 18, instructions | 2.87G | 4.77G | 2.90G |
+| depth 21, wall | 0.33 s | 0.63 s | 0.34 s |
+
+Attack round 1 (tests 5848-5850): an eprint inside a Tree region nested in a Bush region, in a par
+sum's chunk, with trees made after the loop; a panic there; regions nested 30 deep with an eprint at the
+bottom. Each one's stdout, its stderr's line count and its exit code match a one-thread run (an
+instrumented build showed 8 unwinds in the first). ASan, UBSan and LSan are clean, and the C audit
+has no warnings. Found nothing (my first count of the expected eprints was wrong: it left out a loop).
+
 ## Removed: interning of 17- to 32-byte identifiers at every Str copy
 
 The comparison's third regression, lru at 4.30G instructions against 4.19G, bisected to #133, and

@@ -1,0 +1,24 @@
+# attack: regions nested 30 deep in a par sum's chunk (past the 16 held, the rest stay off) with an eprint at the bottom
+# expect: output 8000
+type Tree:
+  left, right: Tree?
+
+fn check(t: Tree) -> Int:
+  var n = 1
+  if l = t.left: n += check(l)
+  if r = t.right: n += check(r)
+  return n
+
+fn deep(d: Int, k: Int) -> Tree:
+  if d == 0:
+    if k == 333: eprint("bottom {k}")
+    return Tree(nil, nil)
+  let n = check(deep(d - 1, k))
+  if n == 0: return Tree(nil, nil)
+  return Tree(Tree(nil, nil), deep(d - 1, k) if d < 3 else nil)
+
+fn main():
+  var total = 0
+  for i in 0..4000:
+    total += check(deep(30, i))
+  print("{total}")

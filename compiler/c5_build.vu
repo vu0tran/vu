@@ -2911,7 +2911,9 @@ fn rgn_fam(g: G, b: Str) -> Str:
   else: walk = "(void)v; "
   c += "static inline void vu_rgnf_on_" + b + "(vu_rgnf_" + b + " *r) {{ " + join(ons, " ") + " VU_RGN_ENTER(); }}\n"
   c += "static inline void vu_rgnf_off_" + b + "(vu_rgnf_" + b + " *r) {{ " + join(offs, " ") + " VU_RGN_LEAVE(); }}\n"
-  c += "static void vu_rgnf_free_" + b + "(vu_rgnf_" + b + " *r, " + tc + " *v) {{ " + walk + join(frees, " ") + " }}\n#endif"
+  c += "static void vu_rgnf_free_" + b + "(vu_rgnf_" + b + " *r, " + tc + " *v) {{ " + walk + join(frees, " ") + " }}\n"
+  # (a jump out of a parallel loop's chunk with the region on: vu_rgn_unwind in the runtime)
+  c += "__attribute__((unused)) static void vu_rgnf_abort_" + b + "(void *q) {{ vu_rgnf_" + b + " *r = (vu_rgnf_" + b + " *)q; vu_rgnf_off_" + b + "(r); " + join(frees, " ") + " }}\n#endif"
   return c
 
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.

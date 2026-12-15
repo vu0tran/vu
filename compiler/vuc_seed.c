@@ -423,7 +423,10 @@ static inline bool vu_in_lib(void) { return true; }
 /* (det, det_hit, det_jmp, rt_caught: vu_rt_det and vu_rt_one, below) */
 /* (rgn: how many regions are on on this thread, vu_rgnf_on_X: while any is, its par loops, parallel maps
    and forks run on this thread, in order, so that every node the region's call makes is made here) */
-typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep, rgn; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; } vu_pst;
+/* (the regions open in a chunk of a parallel loop, newest last: vu_rgn_hold) */
+#define VU_RGN_HELD 16
+typedef struct { void (*abort)(void *); void *r; sigjmp_buf *ap; } vu_rheld;
+typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep, rgn, rhn; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; vu_rheld rh[VU_RGN_HELD]; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
 #define vu_rgn_solo() (vu_ps_p()->rgn != 0)
 #define VU_RGN_ENTER() (vu_ps_p()->rgn++)
@@ -443,13 +446,48 @@ VU_FTL(vu_pst, vu_ps)
    chunk of an unordered loop, a search or a sum (vu_ap_jmp, run again in order), a fork's (vu_fj), a
    determinism check's (det_jmp), or a library's exported function (vu_lib_jmp). A region isn't turned
    on there (VU_RGN_ON): the jump would leave it on, with this thread's nodes and buffers carved in it
-   from then on, and those made before freed into it. */
+   from then on, and those made before freed into it. Except in a chunk (vu_ap_jmp): one is held there
+   (vu_rgn_hold), and the jump first turns it off (vu_rgn_unwind), so a sum of check(make(d)) over
+   the pool carves its trees as it does on one thread. */
 #if defined(VU_PAR) && !defined(_OPENMP) && !defined(__wasi__)
-#define vu_rgn_catching() (vu_lib_jmp != NULL || vu_ps_p()->ap_jmp != NULL || vu_ps_p()->det_jmp != NULL)
+#define vu_rgn_catching() (vu_lib_jmp != NULL || vu_ps_p()->det_jmp != NULL)
+#define VU_RGN_HOLDS 1
+/* r's region, turned on next, held for the chunk's jump: false (and it's turned on) outside a chunk,
+   or held; true (and it stays off) where a jump would be caught other than a chunk's, or with
+   VU_RGN_HELD held already */
+static inline bool vu_rgn_hold(void (*abort)(void *), void *r) {
+    if (vu_rgn_catching()) return true;
+    vu_pst *ps = vu_ps_p();
+    if (!ps->ap_jmp) return false;
+    if (ps->rhn == VU_RGN_HELD) return true;
+    ps->rh[ps->rhn++] = (vu_rheld){abort, r, ps->ap_jmp};
+    return false;
+}
+/* r's region turned off where it's called for: no longer held */
+static inline void vu_rgn_unhold(void *r) {
+    vu_pst *ps = vu_ps_p();
+    if (ps->rhn && ps->rh[ps->rhn - 1].r == r) ps->rhn--;
+}
+/* Before a jump to ap: the regions held for it, newest first, turned off (the thread's free lists
+   back as they were before each) and their chunks given back. Their frames are still live here. What
+   the jumped-over calls made is lost as everything else in the chunk is (vu_ap_lose): a tree's Strs,
+   which aren't carved, and a region already off whose drop hadn't come. */
+static void vu_rgn_unwind(sigjmp_buf *ap) {
+    vu_pst *ps = vu_ps_p();
+    while (ps->rhn && ps->rh[ps->rhn - 1].ap == ap) {
+        vu_rheld h = ps->rh[--ps->rhn];
+        h.abort(h.r);
+    }
+}
 #elif !defined(__wasi__)
 #define vu_rgn_catching() (vu_lib_jmp != NULL)
 #else
 #define vu_rgn_catching() false
+#endif
+#ifdef VU_RGN_HOLDS
+#define VU_RGN_UNWIND(ap) vu_rgn_unwind(ap)
+#else
+#define VU_RGN_UNWIND(ap) ((void)0)
 #endif
 /* Set once a chunk on the pool has been jumped out of by a panic: what it had allocated (a parallel
    map's lists of its own, say) is lost, and the panic that stops the program then exits without the
@@ -561,7 +599,7 @@ VU_X28_VOID(static, vu_oflush_atexit, (void), ()) { vu_oflush(); }
    would (a later pass never shows its message first, and an earlier pass's panic comes first). */
 static inline void vu_ap_effect(void) {
 #if defined(VU_PAR) && !defined(_OPENMP)
-    if (vu_ap_jmp) { vu_ap_lose(); sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
+    if (vu_ap_jmp) { vu_ap_lose(); sigjmp_buf *j = vu_ap_jmp; VU_RGN_UNWIND(j); vu_ap_jmp = NULL; siglongjmp(*j, 1); }
 #endif
 }
 /* (a chunk jumped out of lost what it had allocated: the program then ends without the leak check,
@@ -759,7 +797,7 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc);
 #ifndef VU_PART
 VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
 #if defined(VU_PAR) && !defined(_OPENMP)
-    if (vu_ap_jmp) { vu_ap_lose(); sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
+    if (vu_ap_jmp) { vu_ap_lose(); sigjmp_buf *j = vu_ap_jmp; VU_RGN_UNWIND(j); vu_ap_jmp = NULL; siglongjmp(*j, 1); }
 #endif
 #ifndef __wasi__
     if (vu_lib_on()) {
@@ -2299,8 +2337,13 @@ static inline void vu_rwalk_push(vu_rwalk *w, void *p) {
 /* X: the node type's family (the compiler's vu_rgnf_X: its boxes, its list, its walk). r is declared
    where the value is (VU_RGN_DECL), and on and off around the call alone, its arguments made before */
 #define VU_RGN_DECL(X, r) vu_rgnf_##X r; (r).skip = true
+#ifdef VU_RGN_HOLDS
+#define VU_RGN_ON(X, r) (((r).skip = vu_rgn_hold(vu_rgnf_abort_##X, &(r))) ? (void)0 : vu_rgnf_on_##X(&(r)))
+#define VU_RGN_OFF(X, r) ((r).skip ? (void)0 : (vu_rgn_unhold(&(r)), vu_rgnf_off_##X(&(r))))
+#else
 #define VU_RGN_ON(X, r) (((r).skip = vu_rgn_catching()) ? (void)0 : vu_rgnf_on_##X(&(r)))
 #define VU_RGN_OFF(X, r) ((r).skip ? (void)0 : vu_rgnf_off_##X(&(r)))
+#endif
 #define VU_RGN_DROP(X, r, v, d) do { if ((r).skip) { d; } else vu_rgnf_free_##X(&(r), v); } while (0)
 #else
 #define VU_RGN_DECL(X, r) ((void)0)
@@ -5527,6 +5570,7 @@ static void vu_par_mine(vu_par_job *job) {
         __atomic_store_n(&j->next, j->nch, __ATOMIC_RELAXED);
         vu_par_retire(j, false);
         free(j->sl);
+        VU_RGN_UNWIND(ap);
         siglongjmp(*ap, 1);
     }
     vu_ap_jmp = &jb;
@@ -179968,41 +180012,4 @@ VU_FN bool fn_nl_assign(T_G *restrict v_g, T_Node *restrict v_n, T_Place *restri
     #line 19359 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN vu_str fn_n32_wrap(T_G *restrict v_g, T_Place *restrict v_p, vu_str *restrict v_code, int64_t v_line) {
-    #line 19399 "vuc.vu"
-    VU_ENTER("n32_wrap");
-    #line 19400 "vuc.vu"
-    VU_AT(VU_L(19400));
-    #line 19400 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_p).f_n32, "", 0))) {
-        #line 19400 "vuc.vu"
-        VU_AT(VU_L(19400));
-        #line 19400 "vuc.vu"
-        {
-            #line 19400 "vuc.vu"
-            vu_str _t1 = vu_str_copy(&(*v_code));
-            #line 19400 "vuc.vu"
-            return _t1;
-        #line 19400 "vuc.vu"
-        }
-    #line 19400 "vuc.vu"
-    }
-    #line 19401 "vuc.vu"
-    VU_AT(VU_L(19401));
-    #line 19401 "vuc.vu"
-    fn_rep_check__O4(&(*v_g), v_line, ({ vu_str _t2 = vu_str_lit("store into Int32 ", 17); vu_str _t3 = vu_str_concat(&_t2, &(*v_p).f_n32); drop_Str(&_t2); _t3; }));
-    #line 19402 "vuc.vu"
-    VU_AT(VU_L(19402));
-    #line 19402 "vuc.vu"
-    {
-        #line 19402 "vuc.vu"
-        vu_str _t9 = ({ uint8_t _t5[VU_BUILD_BUF]; vu_str _t4 = {_t5, 0, -VU_BUILD_BUF - 1}; vu_str_cat_bytes(&_t4, (const uint8_t *)"vu_i32(", 7); ({ vu_str *_t6 = &(*v_code); vu_str_cat(&_t4, &(*_t6)); }); vu_str_cat_bytes(&_t4, (const uint8_t *)", ", 2); ({ vu_str _t7 = fn_lnc(v_line); vu_str_cat(&_t4, &_t7); drop_Str(&_t7); }); vu_str_cat_bytes(&_t4, (const uint8_t *)", ", 2); ({ vu_str _t8 = fn_cstr(&(*v_p).f_n32); vu_str_cat(&_t4, &_t8); drop_Str(&_t8); }); vu_str_cat_bytes(&_t4, (const uint8_t *)")", 1); vu_str_unstack(&_t4); });
-        #line 19402 "vuc.vu"
-        return _t9;
-    #line 19402 "vuc.vu"
-    }
-    #line 19399 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 3229689567 */
+#include "vuc_seed_tail.h" /* 1762209227 */
