@@ -7,6 +7,33 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Small Str-key maps no longer take 5 KB each (vknip -50% peak memory)
+
+vknip on the code-master copy peaked at 2.2 GB, nine times its 247 MB of sources, on one thread as on
+ten. Half of the heap was 176,000 blocks of 5,120 bytes, malloc's class for a Str-key map's first
+key chunk: a map copies its keys' bytes into chunks of its own, and the first chunk was 4 KB however
+few keys the map held. vknip keeps package.json `exports` objects as {Str: json.Value} maps, about
+90,000 of them, so 0.46 GB of key chunks held a few bytes each (malloc_history over a build signed
+with get-task-allow). Any program holding many small maps, parsed JSON above all, paid this. A chunk
+now holds as many bytes as the map's keys so far, from 48 (VU_AKEY0) up to 1 MB as before, or the key
+itself if it's longer. A big map makes about seven more allocations in all.
+
+The same compiler with the old first chunk (VU_CDEFS="VU_AKEY0=4096"), against this; one thread, the
+same output in each:
+
+| | before | after |
+|---|---|---|
+| vknip (code-master js), peak RSS | 2,229 MB | 1,121 MB |
+| vknip, instructions | 47.89G | 46.04G |
+| vlint (code-master copy), instructions | 39.51G | 36.74G |
+| vgolint on Go's net/http, peak RSS, instructions | 188 MB, 3.75G | 175 MB, 3.64G |
+| bench/workloads wordfreq, lru, graph | 2.49G, 4.19G, 1.83G | 2.49G, 4.18G, 1.83G |
+
+Attack round 1 (test 5851): keys of 0 to 4,097 bytes around the chunk edges (47/48/49, 255/256/257,
+4095/4096/4097), 300 small maps, a 20,000-key map with two thirds removed (past the compaction
+point) then refilled, and a copy re-keyed key by key. The output matches Python, the sanitizer runs
+are clean, and so is a build with VU_AKEY0=1, where nearly every key opens a new chunk. Found nothing.
+
 ## Fix: regions on again in a parallel sum's chunks (binary-trees -39% instructions)
 
 examples/binarytrees, built by the Dec 9 compiler and by main: 2.87G instructions against 4.77G at
