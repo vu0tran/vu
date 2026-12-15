@@ -1,0 +1,7 @@
+# attack: failed direct split indexing reports the actual number of pieces
+# expect: panic index 5 out of bounds for a list of length 3
+fn field(s: Str) -> Str:
+  return s.split(",")[5]
+
+fn main():
+  print(field("a,,"))
