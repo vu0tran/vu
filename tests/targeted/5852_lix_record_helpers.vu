@@ -1,0 +1,38 @@
+# attack: duplicate IDs, holes, distinct fields, both argument orders and a changing list
+# expect: output 1750 100 100 200
+type Item:
+  id: Int
+  label: Str
+
+fn position(rows: [Item], x: Int) -> Int:
+  for j in 0..rows.len:
+    if rows[j].id == x: return j
+  return -7
+
+fn contains_label(x: Str, rows: [Item]) -> Bool:
+  for row in rows:
+    if x == row.label: return true
+  return false
+
+fn search(rows: [Item]) -> Str:
+  var sum = 0
+  var mixed = 0
+  for i in 0..200:
+    sum += position(rows, i % 100 - 40)
+    let s = "item{i}"
+    if contains_label(s, rows): mixed += 1
+  var found = 0
+  for i in 0..200:
+    let s = "item{i}"
+    if contains_label(s, rows): found += 1
+  return "{sum} {mixed} {found}"
+
+fn main():
+  var rows: [Item] = []
+  for i in 0..200: rows.push(Item((i % 50) * 2 - 40, "item{i % 100}"))
+  let report = search(rows)
+  var hits = 0
+  for i in 0..200:
+    rows[199].id = 1000 + i
+    if position(rows, 1000 + i) == 199: hits += 1
+  print("{report} {hits}")
