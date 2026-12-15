@@ -918,6 +918,22 @@ fn str_op(var g: G, e: Node) -> CT:
     elif e.kids[0].k == "str" and all_text(e.kids[0]) and probe_type(&g, e.kids[1]) == "Str": li = 0
     if li >= 0:
       let o = 1 - li
+      # Only the comparison escapes. Restrict this to zero-argument
+      # built-ins on named strings so user methods and temporaries keep
+      # their ordinary dispatch and ownership rules.
+      let operand = e.kids[o]
+      if operand.k == "call" and operand.kids.len == 1:
+        let method = operand.kids[0]
+        if method.k == "field" and method.kids.len == 1 and (method.name == "lower" or method.name == "upper"):
+          let recv = method.kids[0]
+          if recv.k == "name" and probe_type(&g, recv) == "Str":
+            let source = bw_begin(&g, recv, "")
+            g.uses_case = true
+            let upper = "1" if method.name == "upper" else "0"
+            let literal = text_of(e.kids[li])
+            let invert = "!" if e.op == "!=" else ""
+            let code = invert + "vu_case_eq_lit(&(" + source.code + "), " + upper + ", " + cstr(literal) + ", {literal.len})"
+            return bw_end(&g, recv, source, code, "Bool")
       slice_view_ok(&g, e.kids[o], e)
       var b = vr_bw_begin(&g, e.kids[o], e.kids[li])
       if o == 0: vr_bw_check(&g, e.kids[0], &b)

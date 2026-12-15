@@ -56,6 +56,12 @@ fn main(fs: Fs) throws:
       if owned.len != pieces.len or s.split(a).len != pieces.len: print("FAIL split length")
       for i in 0..owned.len:
         if hex(owned[i]) != pieces[i]: print("FAIL owned split")
+    let up = s.upper()
+    let low = s.lower()
+    if (s.upper() == "X") != (up == "X"): print("FAIL upper equality")
+    if ("" != s.lower()) != ("" != low): print("FAIL lower inequality")
+    if ("ABCDEFGH" == s.upper()) != ("ABCDEFGH" == up): print("FAIL upper block")
+    if (s.lower() != "aß") != (low != "aß"): print("FAIL lower Unicode")
     let replaced = s.replace(a, b)
     if s.replace(a, b).len != replaced.len: print("FAIL replace length")
-    print(hex(s.upper()) + " " + hex(s.lower()) + " " + ",".join(cs) + " {s.char_count()} " + b1 + " {s.find(a)} {s.count(a)} " + hex(replaced) + " " + ",".join(ords) + " " + hex(rt) + " " + b2 + " " + ",".join(finds) + " {s.rfind(a)} " + ",".join(pieces))
+    print(hex(up) + " " + hex(low) + " " + ",".join(cs) + " {s.char_count()} " + b1 + " {s.find(a)} {s.count(a)} " + hex(replaced) + " " + ",".join(ords) + " " + hex(rt) + " " + b2 + " " + ",".join(finds) + " {s.rfind(a)} " + ",".join(pieces))

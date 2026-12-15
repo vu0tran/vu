@@ -1,0 +1,10 @@
+# Count a header in colon-delimited lines, including stdin and line splitting.
+fn main(os: Os) throws:
+  let data = os.read_stdin()?
+  var matches = 0
+  for line in data.split("\n"):
+    let colon = line.find(":")
+    if colon <= 0: continue
+    let name = line[0..colon]
+    if name.lower() == "content-type": matches += 1
+  print("{matches}")
