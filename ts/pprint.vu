@@ -2239,12 +2239,17 @@ fn pr_binary(var p: P, n: Int) -> Doc:
   # a JSX element on the right: outside the indent, indented only if the chain breaks
   let jsx_right = k(p, un(p, p.t.nd[n].b)) == ast.N_JSXELEM
   let upto = parts.len - 1 if jsx_right else parts.len
+  # (the parts are moved out, not copied: popped into rev, then back in order)
+  var jlast = none()
+  if jsx_right: jlast = parts.pop()
+  var rev: [Doc] = []
+  while parts.len > 1: rev.push(parts.pop())
   var rest: [Doc] = []
-  for i in 1..upto: rest.push(copy(parts[i]))
+  while rev.len > 0: rest.push(rev.pop())
   let gid = new_id(&p)
-  let head = pdoc.dgroup_id(cat([copy(parts[0]), ind(cat(rest))]), gid, false)
+  let head = pdoc.dgroup_id(cat([parts.pop(), ind(cat(rest))]), gid, false)
   if not jsx_right: return head
-  return grp(cat([head, pdoc.dindent_if_break(copy(parts[parts.len - 1]), gid)]))
+  return grp(cat([head, pdoc.dindent_if_break(jlast, gid)]))
 
 fn pr_prefix(var p: P, n: Int) -> Doc:
   let op = p.t.nd[n].f
@@ -3460,39 +3465,56 @@ fn pr_jsx_elem(var p: P, n: Int) -> Doc:
     ji_remove(&d, 0)
   # the fill's parts
   let q = "{{' '}}" if p.o.single else "{{\" \"}}"
+  # (whether the element breaks, worked out first, as the loop below does: when it does, the
+  # one-line form isn't built, and each child's doc moves into the fill instead of being copied,
+  # which at every level of nesting copied everything below it)
+  # (each whitespace part's case recorded here too: the loop below may have moved the docs these
+  # tests read)
+  var will_force = forced
+  var ws_case: [Int] = []
+  for gi in 0..d.len:
+    let wk = d[gi].k
+    var c = 0
+    if wk == JWS:
+      if gi == 1 and d[0].k == JC and (d[0].empty or not jsx_has_content(d[0].d)): c = 1
+      elif gi == d.len - 1: c = 2
+      elif is_e(d, gi - 1) and is_k(d, gi - 2, JHARD): c = 3
+    ws_case.push(c)
+    if c > 0: continue
+    if gi % 2 == 0:
+      if pdoc.will_break(d[gi].d): will_force = true
+    elif wk == JHARD: will_force = true
   var b: [Doc] = [none()]
   for gi in 0..d.len:
-    let s = d[gi]
-    if s.k == JWS:
-      if gi == 1 and d[0].k == JC and (d[0].empty or not jsx_has_content(d[0].d)):
+    let sk = d[gi].k
+    if ws_case[gi] > 0:
+      if ws_case[gi] == 1:
         if d.len == 2:
-          let last = copy(b[b.len - 1])
-          b[b.len - 1] = cat([last, tx(q)])
+          let last = b.pop()
+          b.push(cat([last, tx(q)]))
           continue
         b.push(cat([tx(q), hl()]))
         b.push(none())
         continue
-      elif gi == d.len - 1:
-        let last = copy(b[b.len - 1])
-        b[b.len - 1] = cat([last, tx(q)])
-        continue
-      elif is_e(d, gi - 1) and is_k(d, gi - 2, JHARD):
-        let last = copy(b[b.len - 1])
-        b[b.len - 1] = cat([last, tx(q)])
+      else:
+        let last = b.pop()
+        b.push(cat([last, tx(q)]))
         continue
     if gi % 2 == 0:
-      let last = copy(b[b.len - 1])
-      b[b.len - 1] = cat([last, copy(s.d)])
-      if pdoc.will_break(s.d): forced = true
+      let last = b.pop()
+      if will_force:
+        var x = none()
+        swap(&x, &d[gi].d)
+        b.push(cat([last, x]))
+      else: b.push(cat([last, copy(d[gi].d)]))
     else:
-      b.push(jsx_sep_doc(p, s.k))
+      b.push(jsx_sep_doc(p, sk))
       b.push(none())
-      if s.k == JHARD: forced = true
   var content = none()
   if any_text: content = pdoc.dfill(b)
   else: content = grpb(cat(b), true)
+  if will_force: return grp(cat([open, ind(cat([hl(), content])), hl(), close]))
   let h = grp(cat([copy(open), ind(cat([hl(), content])), hl(), copy(close)]))
-  if forced: return h
   var flat: [Doc] = [open]
   for x in d:
     if x.k == JC: flat.push(copy(x.d))
