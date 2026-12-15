@@ -1,0 +1,11 @@
+# Compare fresh processes with bench/cold/compare.py BEFORE AFTER , 300000
+# Use : for dense matches, / for sparse matches or ~ for none. Read the result to force materialization.
+fn main():
+  let sep = arg(1, ",")
+  let rows = arg(2, 300000)
+  var total = 0
+  for i in 0..rows:
+    let record = "GET,/users/{i},200,application,json,keep-alive,cache-control,public,etag,server,request-id,{i},ab:01:cd:02:ef:03:ab:04:cd:05:ef:06:ab:07:cd:08:ef:09:ab:10:cd:11:ef:12"
+    let cleaned = record.replace(sep, "")
+    total += cleaned.find("ef:12")
+  print("{total}")

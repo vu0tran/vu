@@ -3911,6 +3911,33 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
        no longer than old fits in s's size; a one-byte old is counted first (16 bytes at a time). */
     const uint8_t *p = old->len <= s->len ? (const uint8_t *)vu_memmem(s->data, (size_t)s->len, old->data, (size_t)old->len) : NULL;
     if (!p) { vu_str_cat_bytes(&r, s->data, s->len); return r; }
+    /* Deleting a byte: copy sparse spans in bulk. When another hit is
+       close, compact a short block without a branch or a call per hit.
+       Resume searching after each block so a dense prefix doesn't slow
+       down a long clean suffix. The write cursor never passes the read cursor. */
+    if (old->len == 1 && nw->len == 0 && s->len - (p - s->data) >= 32 &&
+        memchr(p + 1, old->data[0], 4)) {
+        uint8_t drop = old->data[0];
+        vu_str_reserve(&r, s->len);
+        int64_t src = 0, dst = 0;
+        while (p) {
+            int64_t at = p - s->data;
+            if (at > src) memcpy(r.data + dst, s->data + src, (size_t)(at - src));
+            dst += at - src;
+            src = at + 1;
+            if (s->len - at >= 32 && memchr(p + 1, drop, 4)) {
+                for (; src < at + 32; src++) {
+                    uint8_t c = s->data[src];
+                    r.data[dst] = c;
+                    dst += c != drop;
+                }
+            }
+            p = memchr(s->data + src, drop, (size_t)(s->len - src));
+        }
+        if (src < s->len) memcpy(r.data + dst, s->data + src, (size_t)(s->len - src));
+        r.len = dst + (s->len - src);
+        return r;
+    }
     /* Specialize after the first match. A one-byte substitution preserves
        every offset, so a dense run is a single vector pass. Keep sparse or
        short tails on the normal search/copy path. */
