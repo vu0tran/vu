@@ -1,7 +1,7 @@
 # Compare the helper and inline lookup on the same shuffled IDs.
 type Entry:
   id: Int
-  weight: Int
+  label: Str
 
 fn position(rows: [Entry], key: Int) -> Int:
   for j in 0..rows.len:
@@ -30,6 +30,6 @@ fn main():
   let count = arg(2, 32768)
   let mode = arg(3, 0)
   var rows: [Entry] = []
-  for i in 0..n: rows.push(Entry((i * 97) % n, i))
-  if mode == 1: print(direct(rows, count))
-  else: print(query(rows, count))
+  for i in 0..n: rows.push(Entry((i * 97) % n, "entry{i}"))
+  let result = direct(rows, count) if mode == 1 else query(rows, count)
+  print("{result}")

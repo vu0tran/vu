@@ -506,6 +506,7 @@ type G:
   ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
   ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
   lix: {Str: Str} = {}      # list variable -> the C index of its searches in the loop being generated (lix_loop)
+  lix_rows: {Str: Bool} = {} # row types whose field index needs the original list layout
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
   fs_skip: {Int: Bool} = {}

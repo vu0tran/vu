@@ -10846,6 +10846,7 @@ fn lix_range(var g: G, n: Node) -> Int:
   var search = lix_fn(et)
   var layout = ""
   if m.column != "":
+    g.lix_rows[row] = true
     search += "_field"
     layout = "sizeof(*" + lp + "->data), __builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + "), "
   if m.edge != "":
@@ -11052,6 +11053,7 @@ fn lix_call(var g: G, e: Node, expect: Str) -> CT:
   var search = lix_fn(et)
   var layout = ""
   if m.column != "":
+    g.lix_rows[row] = true
     search += "_field"
     layout = "sizeof(*" + lp + "->data), __builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + "), "
   let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " int64_t " + pv + " = " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + layout + xv + "); " + pv + " >= 0 ? " + parts[2].replace("$p", pv) + " : " + parts[4] + "; }})"
