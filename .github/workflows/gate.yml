@@ -38,9 +38,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          # The PR merge commit has the base as a direct parent. A
+          # manual comparison with origin/main still needs full history.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
       - id: plan
         run: |
+          python3 tests/test_gate_plan.py
           parts=${{ inputs.parts || '16' }}
           if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
@@ -95,9 +98,24 @@ jobs:
           restore-keys: |
             gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
             gate-${{ steps.image.outputs.v }}-
-      - name: Build the compiler from the seed
+      # Reuse CI's exact compiler cache on the same hosted Linux image.
+      # No prefix fallback for executables. Custom runners bootstrap locally.
+      - name: Restore the compiler for this seed
+        if: matrix.suites != '' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
+        id: compiler
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/vuc
+          key: vuc-ubuntu-24.04-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
+      - name: Verify the compiler or bootstrap on a miss
         if: matrix.suites != ''
-        run: ./vu version
+        run: |
+          # Restoring an older timestamp would make gate.sh rebuild
+          # the same compiler in each part. Self-host still verifies sources.
+          if [ "${{ steps.compiler.outputs.cache-hit }}" = true ] && [ -x compiler/vuc ]; then
+            touch compiler/vuc
+          fi
+          ./vu version
       - name: The gate's part
         run: |
           if [ -z "$GATE_SUITES" ]; then echo "no suite affected by this change"; exit 0; fi

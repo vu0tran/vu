@@ -349,7 +349,12 @@ done
 # discarded output), then built with the profile; the binary does what a plain build does
 mkdir -p "$work/pgo"
 printf 'fn main():\n  var t = 0\n  for i in 0..arg(1, 10) * 1000:\n    if i %% 3 == 0: t += i\n  print("{t}")\n' > "$work/pgo/p.vu"
-: > "$work/cc.log"; out=$(cd "$work/pgo" && $VU build p.vu -o p --pgo "5 > trained.txt" --pgo "7 >> trained.txt" 2>&1); rc=$?
+# Capture both descriptors. An inherited fd on the watchdog used to
+# leave this substitution blocked for the full timeout under dash.
+started=$SECONDS
+: > "$work/cc.log"; out=$(cd "$work/pgo" && VU_PGO_TIMEOUT=60 $VU build p.vu -o p --pgo "5 > trained.txt" --pgo "7 >> trained.txt" 2>&1); rc=$?
+elapsed=$((SECONDS - started))
+[ "$elapsed" -lt 60 ]; check "build --pgo: successful training closes its output pipe before the timeout" $? "took ${elapsed}s"
 [ $rc -eq 0 ] && [ "$("$work/pgo/p" 4)" = 2667333 ] \
   && [ "$(tr '\n' ' ' < "$work/pgo/trained.txt")" = "4165833 8167833 " ] \
   && grep -q -- '-fprofile-generate=' "$work/cc.log" && grep -q -- '-fprofile-use=' "$work/cc.log" && grep -q -- '-O3' "$work/cc.log" \
