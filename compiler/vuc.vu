@@ -7608,6 +7608,18 @@ fn fld_rest_last(g: G, v: Int, f1: Str) -> Bool:
   if not r.br: return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
+# Whether place p is a field chain (.f_a, .f_a.f_b) of its root, a for loop's element, and nothing
+# else: no index, no optional or boxed step, no narrowed or bit-packed read.
+fn take_fld(g: G, p: Place) -> Bool:
+  if p.n32 != "" or p.bits != "" or p.nlw != "": return false
+  let base = var_lv(g, p.root)
+  if not p.code.startswith(base + ".f_"): return false
+  let rest = p.code[base.len..p.code.len]
+  for i in 0..rest.len:
+    let c = rest[i]
+    if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
+  return true
+
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
 fn str_copies(g: G, p: Place) -> Bool:
@@ -7625,6 +7637,12 @@ fn fld_moves(g: G, p: Place) -> Bool:
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
   if fld_moves(g, p): return "VU_MV(" + p.code + ")"
+  # (a Str field (t.a, t.a.b) of an element its for loop consumes, at the element's last use: moved
+  # out, the element's drop, the list's, freeing the rest; each_take in c4_stmt.vu)
+  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take >= 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):
+    g.vars[v].state = "yes"
+    g.vars[v].moved_line = line
+    return "VU_MV(" + p.code + ")"
   # (a Str element of a list its for loop consumes, passed on at its last use in the loop's own body:
   # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu)
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):

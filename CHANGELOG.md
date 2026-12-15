@@ -13,7 +13,8 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
 elsewhere in the loop's statement, not `for var`, not a map), or a list the loop's head makes
 (`for x in f()`: a call's result, a list literal of lists), now takes elements out of the list
 instead of copying them: `copy(x)` of an element at its last use in the loop's body, or in an `if`,
-`elif` or `match` block in it, and a `Str` element given away there (`out.push(s)`), become a move
+`elif` or `match` block in it, a `Str` element given away there (`out.push(s)`), and a `Str` field of the element at the
+element's last use (`names.push(r.name)`, `r.a.b`), become a move
 of the element, its slot left all zero (which the list's drop then frees as nothing). Only the copy
 changes: what compiles is exactly what compiled before (a move of a non-Str element still needs
 `copy(x)`), and loops compiled another way (an auto-parallel map's chunks) still copy. The element
@@ -35,6 +36,7 @@ Measured (M1 Max, instructions retired, against origin/main's compiler; same out
 | `for s in xs: out.push(s)`, 2M Strs | 0.956G, 398 MB | 0.683G (-29%), 274 MB (-31%) |
 | `for b in xs: if keep(b): out.push(copy(b))`, 1M structs | 1.116G, 399 MB | 0.698G (-37%), 302 MB (-24%) |
 | `for b in mk(n): if keep(b): out.push(copy(b))`, 1M structs (against this branch without temporaries) | 1.232G, 399 MB | 0.723G (-41%), 302 MB (-24%) |
+| `for r in load(n): if r.age > 20: names.push(r.name)`, 1M records (against this branch without fields) | 0.601G, 209 MB | 0.467G (-22%), 184 MB (-12%) |
 | the compiler checking itself | 1.915G | 1.913G |
 
 Loops taken in the repository's programs: the compiler 5, vlint 2, vtsc 2, vuprettier 1, the json
@@ -51,10 +53,12 @@ use after, two copies, a nested loop, a list read after its loop, an empty list)
 optimized build taking a list read after its loop, because the auto-parallel wrapper's block knew
 nothing of the statements after it (dead_after). Round 3 (5825, 5826): if, elif and match blocks;
 found no take at all in them, because an if block's frame didn't count the element (g.takes).
-Round 4 (5827): loops over a call's result and a literal of lists: found nothing.
+Round 4 (5827): loops over a call's result and a literal of lists: found nothing. Round 5 (5828):
+Str fields of the element (a field read before, pushed twice, the element or the list read after, in
+an if, a map key): found nothing.
 Each program: the same output as origin/main's compiler in quick and optimized builds,
-AddressSanitizer/UBSan/LeakSanitizer clean, no C warnings; run_quick over 707 copy, loop, move, par,
-string, take, match and if tests passed. Not run: the full gate.
+AddressSanitizer/UBSan/LeakSanitizer clean, no C warnings; run_quick over 833 copy, loop, move, par,
+string, take, match, if, field and struct tests passed. Not run: the full gate.
 
 ## Hand-written searches of long lists scanned in blocks
 
