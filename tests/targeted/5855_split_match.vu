@@ -1,0 +1,21 @@
+# attack: direct split comparisons with a temporary separator, whitespace, empty fields and NUL
+# expect: output ok
+fn sep(var calls: Int) -> Str:
+  calls += 1
+  return "::"
+
+fn matches(line: Str, words: Str, i: Int) -> Bool:
+  var calls = 0
+  if line.split(sep(&calls))[1] != "山": return false
+  if calls != 1: return false
+  if "" != line.split("::")[0]: return false
+  if line.split("::")[2] != "a\0b": return false
+  if line.split("::")[2] == "a\0c": return false
+  if "GET" != words.split()[0]: return false
+  if words.split()[1] != "/home": return false
+  if line.split("::")[i] != "山": return false
+  if line.split("::")[3] != "longer than sixteen bytes": return false
+  return line.split("::")[4] == ""
+
+fn main():
+  if matches("::山::a\0b::longer than sixteen bytes::", " GET\t/home HTTP/1.1", 1): print("ok")

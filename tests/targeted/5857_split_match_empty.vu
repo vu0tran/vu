@@ -1,0 +1,7 @@
+# attack: even a negated literal comparison must check the separator
+# expect: panic split() separator can't be empty
+fn invalid(s: Str, sep: Str) -> Bool:
+  return "x" != s.split(sep)[0]
+
+fn main():
+  if invalid("a", ""): print("unexpected")

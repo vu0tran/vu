@@ -2586,15 +2586,20 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 # Python's string methods: s.split(), s.split(sep), sep.join(items), s.strip(), s.strip(chars),
 # lstrip, rstrip, s.startswith(p), s.endswith(p).
 fn str_method(var g: G, e: Node) -> CT:
-  return str_method_impl(&g, e, false, "", e.line)
+  return str_method_impl(&g, e, false, "", e.line, "")
 
-# Only a length may escape from a borrowed field. A string result owns its bytes.
-fn split_at_code(rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool) -> CT:
+# Only a length or comparison may escape from a borrowed field.
+# literal_args holds the C literal and its byte length, even for "".
+# A string result still owns its bytes.
+fn split_at_code(var g: G, rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool, literal_args: Str) -> CT:
   let params = "(&(" + rc + "), " + sep + ", " + index_code + ", {lnc(line)}, {lnc(index_line)})"
   if count_only: return CT("vu_split_at_view" + params + ".len", "Int")
+  if literal_args != "":
+    let field = tmp(&g)
+    return CT("({{ vu_str " + field + " = vu_split_at_view" + params + "; vu_str_eq_lit(&" + field + ", " + literal_args + "); }})", "Bool")
   return CT("vu_split_at" + params, "Str")
 
-fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int) -> CT:
+fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int, literal_args: Str) -> CT:
   let name = e.kids[0].name
   if is_text_method(name): return text_method(&g, e, count_only)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
@@ -2631,7 +2636,7 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   if na == 0:
     if name == "split":
       if index_code != "":
-        let field = split_at_code(rc, "NULL", index_code, e.line, index_line, count_only)
+        let field = split_at_code(&g, rc, "NULL", index_code, e.line, index_line, count_only, literal_args)
         return bw_end(&g, recv, b, field.code, field.ty)
       if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
@@ -2654,7 +2659,7 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
     if index_code != "":
-      let field = split_at_code(rc, "&(" + ac + ")", index_code, e.line, index_line, count_only)
+      let field = split_at_code(&g, rc, "&(" + ac + ")", index_code, e.line, index_line, count_only, literal_args)
       inner = bw_end(&g, an, ab, field.code, field.ty)
     elif count_only:
       inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")

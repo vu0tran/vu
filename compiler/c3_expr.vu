@@ -918,6 +918,16 @@ fn str_op(var g: G, e: Node) -> CT:
     elif e.kids[0].k == "str" and all_text(e.kids[0]) and probe_type(&g, e.kids[1]) == "Str": li = 0
     if li >= 0:
       let o = 1 - li
+      # A constant comparison cannot mutate the field's source. Compare
+      # before releasing the receiver and separator, with no owned field.
+      if direct_split_index(g, e.kids[o]):
+        let item = e.kids[o]
+        let index = value(&g, item.kids[1], "Int")
+        let lit = text_of(e.kids[li])
+        let args = cstr(lit) + ", {lit.len}"
+        let test = str_method_impl(&g, item.kids[0], false, index.code, item.line, args)
+        if e.op == "!=": return CT("!(" + test.code + ")", "Bool")
+        return test
       slice_view_ok(&g, e.kids[o], e)
       var b = vr_bw_begin(&g, e.kids[o], e.kids[li])
       if o == 0: vr_bw_check(&g, e.kids[0], &b)
@@ -2171,9 +2181,9 @@ fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and direct_split_index(g, e.kids[0]):
     let item = e.kids[0]
     let index = value(&g, item.kids[1], "Int")
-    return str_method_impl(&g, item.kids[0], true, index.code, item.line)
+    return str_method_impl(&g, item.kids[0], true, index.code, item.line, "")
   if e.name == "len" and consumer_method(g, e.kids[0]) != "":
-    return str_method_impl(&g, e.kids[0], true, "", e.line)
+    return str_method_impl(&g, e.kids[0], true, "", e.line, "")
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
@@ -2211,7 +2221,7 @@ fn g_field(var g: G, e: Node) -> CT:
 fn g_index(var g: G, e: Node) -> CT:
   if direct_split_index(g, e):
     let index = value(&g, e.kids[1], "Int")
-    return str_method_impl(&g, e.kids[0], false, index.code, e.line)
+    return str_method_impl(&g, e.kids[0], false, index.code, e.line, "")
   let b = bw_begin(&g, e.kids[0], "")
   pure_index(&g, e.kids[1])
   let t = b.ty
