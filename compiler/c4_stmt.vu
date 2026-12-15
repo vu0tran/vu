@@ -2061,6 +2061,10 @@ fn s_match(var g: G, n: Node) -> Bool:
     elif r.p.is_name and n.kids[0].k == "name":
       let mv = lookup(g, n.kids[0].name)
       mtake = mv >= 0 and mv == r.p.root and g.vars[mv].kind == "ref" and take_last(g, mv, n.kids[0].name)
+      # (or a local, an own parameter's too, that nothing mentions after the match: its drop then
+      # frees the taken parts as nothing)
+      if not mtake and mv >= 0 and mv == r.p.root and g.vars[mv].kind == "local" and not g.vars[mv].ptr and g.vars[mv].state == "no" and g.vars[mv].frozen.len == 0 and g.vars[mv].rgn == "":
+        mtake = dead_after(g, n.kids[0].name, mv)
   let snap = snapshot(g)
   var ends: [Snap] = []
   var arms: [Int] = []
@@ -9802,6 +9806,11 @@ fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool, rp: Place
     if e1 < 0: e1 = rest.len
     return fld_after_ok(g, rv, rest[3..e1])
   if e.k != "name": return false
+  # (a match binding that is a take itself, s_match, at its last use: its list given up the same way)
+  let bv = lookup(g, e.name)
+  if bv >= 0 and g.vars[bv].kind == "ref":
+    if g.vars[bv].take <= 0 or g.vars[bv].take != g.loops.len + 1 or g.vars[bv].state != "no" or g.vars[bv].frozen.len > 0: return false
+    return dead_after(g, e.name, bv)
   # (cp_last's test, but for a loop: the list is read once, by the loop's head, so the statement
   # running many times (rest.br) doesn't matter; the body mustn't mention it, cur)
   if g.rest.len == 0 or g.scopes.len == 0: return false

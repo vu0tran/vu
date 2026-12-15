@@ -7,6 +7,33 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Enum trees consumed: match on a dead local, loops over its bindings
+
+Two more cases for the takes of the consuming loops above. A `match` on a local or an `own`
+parameter that nothing mentions after it (dead_after) gives its bindings up as a temporary's are:
+a `Str` binding passed on, or `copy(b)`, at its last use is moved out. And a `for` loop over such a
+binding's list at its last use consumes the list. Together they let a pass that owns an enum tree
+hand every node on instead of copying it:
+
+```
+fn flat(own x: Doc, var out: [Str]):
+  match x:
+    DText(s): out.push(s)
+    DCat(xs):
+      for y in xs: flat(copy(y), &out)
+```
+
+Measured (M1 Max, instructions retired, against the compiler without these two; same output): a Doc
+tree of 0.6M leaves flattened as above, 1.336G and 90 MB before, 0.239G (-82%) and 65 MB (-28%)
+after. What compiles is unchanged.
+
+Attack round (5833): an own parameter's enum tree flattened, a borrowed parameter's (copied), a local
+matched then used after (copied), a binding's list read after its loop in one arm and not the other,
+a match in an outer loop over a local declared outside it (copied), a Str binding of a dead local:
+found nothing. Quick and optimized builds print the same as before, AddressSanitizer/UBSan/LSan
+clean, no C warnings, every refusal unchanged; run_quick over 382 copy, loop, move, match, enum,
+own and tree tests passed. Not run: the full gate.
+
 ## A for loop at its list's last use consumes the list
 
 `for x in xs` where the loop is `xs`'s last use (a local list, not mentioned again in its block nor
