@@ -2688,6 +2688,27 @@ fn take_fld(g: G, p: Place) -> Bool:
     if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
   return true
 
+# dead_after for a field: whether every block from v's scope to the loop at hand (each_take) mentions
+# struct v after this statement only by its other fields (Rest.flast, as fld_rest_last), and this
+# statement mentions it once, in the loop's head (but for an if's or match's conditions or other
+# branches, and an auto-parallel wrapper's chunks, in a block around it, as dead_after).
+fn fld_after_ok(g: G, v: Int, f1: Str) -> Bool:
+  if g.fr_off: return false
+  let name = g.vars[v].name
+  var sv = g.scopes.len - 1
+  while sv >= 0 and g.scopes[sv].vars.get(name, -1) != v: sv -= 1
+  if sv < 0: return false
+  var own = false
+  var ri = g.rest.len - 1
+  while ri >= 0 and g.rest[ri].si >= sv:
+    let r = g.rest[ri]
+    if r.flast.len == 0 or not (name in r.want): return false
+    if r.flast.get(name, -1) > r.idx or r.flast.get(name + "." + f1, -1) > r.idx: return false
+    if r.cur.get(name, 0) > 1 and not r.pw and not (ri < g.rest.len - 1 and r.ifm): return false
+    if r.si == sv: own = true
+    ri -= 1
+  return own
+
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
 fn str_copies(g: G, p: Place) -> Bool:

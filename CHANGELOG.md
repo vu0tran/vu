@@ -11,7 +11,10 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
 
 `for x in xs` where the loop is `xs`'s last use (a local list, not mentioned again in its block nor
 elsewhere in the loop's statement, not `for var`, not a map), or a list the loop's head makes
-(`for x in f()`: a call's result, a list literal of lists), now takes elements out of the list
+(`for x in f()`: a call's result, a list literal of lists), or a list field (`for k in n.kids`,
+`s.a.items`) of a local struct or an `own` parameter when the rest of the block reads only its other
+fields (Rest.flast, fld_after_ok, every block out to the struct's scope as dead_after), now takes
+elements out of the list
 instead of copying them: `copy(x)` of an element at its last use in the loop's body, or in an `if`,
 `elif` or `match` block in it, a `Str` element given away there (`out.push(s)`), and a `Str` field of the element at the
 element's last use (`names.push(r.name)`, `r.a.b`), and the bindings of a `match` on such an
@@ -42,6 +45,7 @@ Measured (M1 Max, instructions retired, against origin/main's compiler; same out
 | `for r in load(n): if r.age > 20: names.push(r.name)`, 1M records (against this branch without fields) | 0.601G, 209 MB | 0.467G (-22%), 184 MB (-12%) |
 | `for t in lex(n): match t: Word(w): words.push(w) ...`, 2M tokens (against this branch without match) | 0.620G, 242 MB | 0.422G (-32%), 211 MB (-13%) |
 | `for _, xs in grp: all.push(copy(xs))`, 1M Strs in 1,000 groups (against this branch without maps) | 0.753G, 144 MB | 0.518G (-31%), 86 MB (-40%) |
+| a tree of 1.4M nodes flattened through `own` parameters, `for k in n.kids: flat(copy(k), &out)` (against this branch without fields) | 4.08G, 231 MB | 0.66G (-84%), 149 MB (-36%) |
 | the compiler checking itself | 1.915G | 1.913G |
 
 Loops taken in the repository's programs: the compiler 5, vlint 2, vtsc 2, vuprettier 1, the json
@@ -64,7 +68,14 @@ an if, a map key): found nothing. Round 6 (5829): match bindings (Str and struct
 temporary matched, a binding or the element used after, an arm of several variants, a binding
 moved without copy() still refused): found nothing. Round 7 (5830): map values (Str, list and
 struct values, a value's field, removed entries, dense and sparse Int keys, a temporary map, the map
-or the value read after, sets and one-variable loops): found nothing. Then CI: the field's -1 default, a negation
+or the value read after, sets and one-variable loops): found nothing. Round 8 (5831, 5832): list
+fields (an own parameter's tree flattened, nested fields, another field read after, the same field
+read after, the struct passed whole or read in the body, an outer loop, a pure body an optimized
+build runs in parallel, an if reading another field, a field replaced after): the first version
+missed `n.name` read after the loop (the loop's own scope was checked, not the block's) and checked
+only the innermost block (an optimized build's wrapper block knows nothing after it): both fixed
+before any wrong result. A consuming loop inside an outer loop over a list declared outside it was
+checked too (taken nowhere: the outer loop's body doesn't count the list, want). Then CI: the field's -1 default, a negation
 whose overflow check holds its line, changed every split part inlining new_var when lines above
 it moved (run_split.sh's rebuild after an edit: 19 parts, at most 4 allowed); 0 now means none.
 Each program: the same output as origin/main's compiler in quick and optimized builds,
