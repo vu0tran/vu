@@ -314,7 +314,7 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   given away (`xs.push(s)`, `m[k] = s`, a struct field, `let t = s`) is moved only when that's its
   last use in the block that declared it; anywhere else it's copied, so using it again is always
   fine. Other owned values (lists, structs, enums) are never copied implicitly. A `for` loop over a
-  local list at the list's last use consumes it: an element given away at its last use in the
+  list it makes (`for x in f()`) or a local list at the list's last use consumes it: an element given away at its last use in the
   loop's body or an `if` or `match` in it (a `Str`, or `copy(x)` of any element) is moved out of
   the list, not copied. What compiles is the same; only the copy is saved.
 - **`let` of a part is a view.** `let items = bag.items`, where the value is a list, struct

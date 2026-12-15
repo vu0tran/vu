@@ -12198,7 +12198,7 @@ VU_FN bool fn_split_call(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN bool fn_each_split(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_lit_fusable(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN VU_CLONE vu_str fn_lit_array(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_t);
-VU_FN bool fn_each_take(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_tk, vu_str *restrict v_nlw);
+VU_FN bool fn_each_take(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_tk, vu_str *restrict v_nlw, vu_str *restrict v_t, bool v_temp);
 VU_FN bool fn_s_each(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_copy_fused(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_cf_push(T_G *restrict v_g, T_Node *restrict v_n, T_Node *restrict v_st);
@@ -180007,4 +180007,4 @@ VU_FN VU_CLONE bool fn_vl_reads(T_G *restrict v_g, T_Node *restrict v_e, vu_str 
     #line 19348 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 905847195 */
+#include "vuc_seed_tail.h" /* 3485336748 */

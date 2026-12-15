@@ -25418,8 +25418,12 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 # left all zero (dropped with the list as nothing). Only a faster copy: what compiles is unchanged, and
 # loops compiled another way (a parallel map) copy. Not for var (the body changes elements in
 # place), nor a map, nor a narrowed [Int].
-fn each_take(var g: G, n: Node, tk: Str, nlw: Str) -> Bool:
+fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool) -> Bool:
   if tk != "list" or n.flag or nlw != "" or n.kids.len == 0: return false
+  # (a list the loop's head made, a call's result or the like: the loop's own, dropped after it)
+  if temp:
+    let tt = inner_of(t)
+    return tt != "" and not is_copy(g, tt)
   let e = n.kids[0]
   if e.k != "name": return false
   # (cp_last's test, but for a loop: the list is read once, by the loop's head, so the statement
@@ -25493,7 +25497,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   # (an [Int] kept narrow, nl_let: each element read by its width, which the loop can't change)
   var nlw = ""
   if root >= 0 and r.p.is_name and g.vars[root].nlw != "": nlw = nl_wv(g, root)
-  let take = each_take(&g, n, tk, nlw)
+  let take = each_take(&g, n, tk, nlw, t, not lit and not r.p.ok)
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
