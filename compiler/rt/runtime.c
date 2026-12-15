@@ -7112,7 +7112,7 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; } vu_lix;
+typedef struct { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; } vu_lix;
 static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys); }
 /* Stable byte buckets. The first 256 slots are heads, the remaining
    n slots are links. Reverse insertion preserves first-match semantics. */
@@ -7192,11 +7192,35 @@ static __attribute__((noinline)) void NAME(vu_lix *ix, const T *a, int64_t n) { 
     ix->slot = s; ix->mask = mask; ix->sh = 64 - lg; ix->on = true; \
     VU_LIX_BUILT(n, 1); \
 }
-VU_LIX_BUILD(vu_lix_build_i64, int64_t, vu_lix_hi(a[i]), a[e - 1] == a[i], 0)
+VU_LIX_BUILD(vu_lix_hash_i64, int64_t, vu_lix_hi(a[i]), a[e - 1] == a[i], 0)
 VU_LIX_BUILD(vu_lix_build_f64, double, vu_lix_hf(a[i]), a[e - 1] == a[i], a[i] != a[i])
 VU_LIX_BUILD(vu_lix_build_str, vu_str, vu_lix_hs(&a[i]), vu_str_eq(&a[e - 1], &a[i]), 0)
+/* Dense integer keys need at most half the slots of the hash table.
+   sh == 0 marks direct addressing. Unsigned differences also work for
+   negative bases and spans across the entire signed domain. */
+static void vu_lix_build_i64(vu_lix *ix, const int64_t *a, int64_t n) {
+    if (n > 0 && VU_LIX_PROBES >= 0) {
+        int64_t lo = a[0], hi = a[0];
+        for (int64_t i = 1; i < n; i++) {
+            if (a[i] < lo) lo = a[i];
+            if (a[i] > hi) hi = a[i];
+            if ((uint64_t)hi - (uint64_t)lo >= (uint64_t)n) goto sparse;
+        }
+        uint64_t span = (uint64_t)hi - (uint64_t)lo;
+        uint32_t *s = (uint32_t *)calloc(span + 1, sizeof(uint32_t));
+        if (s) {
+            for (int64_t i = n; i > 0; i--)
+                s[(uint64_t)a[i-1] - (uint64_t)lo] = (uint32_t)i;
+            ix->slot = s; ix->base = (uint64_t)lo; ix->mask = span; ix->sh = 0;
+            VU_LIX_BUILT(n, 1);
+            return;
+        }
+    }
+sparse:
+    vu_lix_hash_i64(ix, a, n);
+}
 /* a search: the table's answer once there is one, else the scan's (counted) */
-#define VU_LIX_FN(NAME, T, XT, MISS, HASH, EQ, FIND, BUILD, K, MIN) \
+#define VU_LIX_FN(NAME, T, XT, MISS, HASH, EQ, FIND, BUILD, K, MIN, DIRECT) \
 static __attribute__((noinline)) int64_t NAME##_scan(vu_lix *ix, const T *a, int64_t n, XT x) { \
     int64_t p = FIND(a, n, x); \
     ix->work += p < 0 ? n : p + 1; \
@@ -7210,15 +7234,19 @@ static inline void NAME##_init(vu_lix *ix, int64_t n) { \
 static __attribute__((noinline)) int64_t NAME(vu_lix *ix, const T *a, int64_t n, XT x) { \
     if (__builtin_expect(ix->slot == NULL, 0)) return NAME##_scan(ix, a, n, x); \
     if (MISS) return -1; \
+    if (ix->sh == 0) { \
+        uint64_t d = (DIRECT) - ix->base; \
+        return d <= ix->mask ? (int64_t)ix->slot[d] - 1 : -1; \
+    } \
     for (uint64_t h = (HASH) >> ix->sh;; h = (h + 1) & ix->mask) { \
         uint32_t e = ix->slot[h]; \
         if (!e) return -1; \
         if (EQ) return (int64_t)e - 1; \
     } \
 }
-VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_i64, vu_lix_build_i64, VU_LIX_K, VU_LIX_MIN)
-VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN)
-VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS)
+VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_i64, vu_lix_build_i64, VU_LIX_K, VU_LIX_MIN, (uint64_t)x)
+VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN, 0)
+VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS, 0)
 
 /* An immutable record list can pay for one compact key column. Charge
    actual comparisons before materializing it. Other columns still scan.

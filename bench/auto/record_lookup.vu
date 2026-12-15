@@ -1,0 +1,35 @@
+# Compare the helper and inline lookup on the same shuffled IDs.
+type Entry:
+  id: Int
+  weight: Int
+
+fn position(rows: [Entry], key: Int) -> Int:
+  for j in 0..rows.len:
+    if rows[j].id == key: return j
+  return -1
+
+fn query(rows: [Entry], count: Int) -> Int:
+  var total = 0
+  for i in 0..count:
+    let key = (i * 7919) % (rows.len * 2)
+    total += position(rows, key) + 1
+  return total
+
+fn direct(rows: [Entry], count: Int) -> Int:
+  var total = 0
+  for i in 0..count:
+    let key = (i * 7919) % (rows.len * 2)
+    for j in 0..rows.len:
+      if rows[j].id == key:
+        total += j + 1
+        break
+  return total
+
+fn main():
+  let n = arg(1, 16384)
+  let count = arg(2, 32768)
+  let mode = arg(3, 0)
+  var rows: [Entry] = []
+  for i in 0..n: rows.push(Entry((i * 97) % n, i))
+  if mode == 1: print(direct(rows, count))
+  else: print(query(rows, count))
