@@ -3645,15 +3645,52 @@ static int64_t vu_str_find(const vu_str *s, const vu_str *sub) {
     const void *p = vu_memmem(s->data, (size_t)s->len, sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
-/* s.rfind(sub): the byte index of the last sub in s, or -1 (sub "" is at s.len), as Python's. */
+/* Index of the last true lane of a nonempty comparison mask. */
+static inline int vu_last_lane(vu_b16 m) {
+#if defined(__SSE2__)
+    return 31 - __builtin_clz((unsigned)_mm_movemask_epi8((__m128i)m));
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
+    return 15 - (__builtin_clzll(bits) >> 2);
+#else
+    for (int i = 15; i > 0; --i) if (m[i]) return i;
+    return 0;
+#endif
+}
+/* Compare blocks of candidate starts from the right. For a longer
+   needle check the interior only at matching endpoints. All vector
+   loads stop at or before the last byte of the original string. */
 static int64_t vu_str_rfind(const vu_str *s, const vu_str *sub) {
     int64_t m = sub->len;
     if (m == 0) return s->len;
     if (m > s->len) return -1;
     const uint8_t *d = s->data, *t = sub->data;
-    for (int64_t i = s->len - m; i >= 0; i--) {
-        const uint8_t *p = d + i;
-        if (p[0] == t[0] && p[m - 1] == t[m - 1] && memcmp(p, t, (size_t)m) == 0) return i;
+    int64_t end = s->len - m + 1;
+    if (end >= 16) {
+        vu_b16 first = vu_b16_splat(t[0]);
+        if (m == 1) {
+            while (end >= 16) {
+                end -= 16;
+                vu_b16 mask = (vu_b16)(vu_b16_load(d + end) == first);
+                if (!vu_b16_none(mask)) return end + vu_last_lane(mask);
+            }
+        } else {
+            vu_b16 last = vu_b16_splat(t[m-1]);
+            while (end >= 16) {
+                end -= 16;
+                vu_b16 mask = (vu_b16)(vu_b16_load(d + end) == first)
+                            & (vu_b16)(vu_b16_load(d + end + m-1) == last);
+                if (vu_b16_none(mask)) continue;
+                int k = vu_last_lane(mask);
+                if (m == 2) return end + k;
+                for (; k >= 0; --k)
+                    if (mask[k] && vu_mem_eq(d + end + k + 1, t + 1, (size_t)m-2)) return end + k;
+            }
+        }
+    }
+    while (end > 0) {
+        const uint8_t *p = d + --end;
+        if (p[0] == t[0] && (m == 1 || (p[m-1] == t[m-1] && vu_mem_eq(p,t,(size_t)m)))) return end;
     }
     return -1;
 }
@@ -3770,12 +3807,43 @@ __attribute__((unused)) static int64_t vu_count_rank(const vu_str *k, int64_t a,
     int64_t rb = r->tab[b >> 6] + vu_count_byte(k->data + (b & ~(int64_t)63), b & 63, c);
     return rb - ra;
 }
+/* Count all starts at once only if no two matches can overlap.
+   Use at most 255 blocks per byte accumulator, including dense input. */
+static inline int64_t vu_count_short(const uint8_t *p, int64_t n, const uint8_t *t, int m) {
+    vu_b16 a = vu_b16_splat(t[0]), b = vu_b16_splat(t[1]);
+    vu_b16 c = vu_b16_splat(m >= 3 ? t[2] : 0), d = vu_b16_splat(m == 4 ? t[3] : 0);
+    int64_t starts = n - m + 1, count = 0;
+    while (starts >= 16) {
+        int64_t blocks = starts / 16;
+        if (blocks > 255) blocks = 255;
+        vu_b16 acc = vu_b16_splat(0);
+        for (int64_t i = 0; i < blocks; i++, p += 16) {
+            vu_b16 hit = (vu_b16)(vu_b16_load(p) == a) & (vu_b16)(vu_b16_load(p+1) == b);
+            if (m >= 3) hit &= (vu_b16)(vu_b16_load(p+2) == c);
+            if (m == 4) hit &= (vu_b16)(vu_b16_load(p+3) == d);
+            acc -= hit;
+        }
+        starts -= 16 * blocks;
+        count += vu_b16_sum(acc);
+    }
+    for (; starts > 0; --starts, ++p) count += memcmp(p, t, (size_t)m) == 0;
+    return count;
+}
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
    as in Python. */
 static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return vu_char_count(s) + 1;
     int64_t n = 0;
     if (sub->len == 1) return vu_count_byte(s->data, s->len, sub->data[0]);
+    if (s->len >= 64 && sub->len <= 4) {
+        const uint8_t *t = sub->data;
+        /* Unequal endpoints rule out a one-byte border and a
+           one-byte shift. For length four also exclude ABAB. */
+        if (sub->len == 2 && t[0] != t[1]) return vu_count_short(s->data, s->len, t, 2);
+        if (sub->len == 3 && t[0] != t[2]) return vu_count_short(s->data, s->len, t, 3);
+        if (sub->len == 4 && t[0] != t[3] && (t[0] != t[2] || t[1] != t[3]))
+            return vu_count_short(s->data, s->len, t, 4);
+    }
     for (int64_t i = 0; i + sub->len <= s->len;) {
         const void *p = vu_memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
         if (!p) break;
@@ -3911,6 +3979,17 @@ static bool vu_startswith(const vu_str *s, const vu_str *p) {
 static bool vu_endswith(const vu_str *s, const vu_str *p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data + (s->len - p->len), p->data, (size_t)p->len) == 0);
 }
+/* Keep the one-byte split inline. For longer delimiters reuse the
+   substring search, which switches filters on repeated false matches. */
+static inline int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
+    if (sep->len > s->len - i) return s->len;
+    const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
+    if (!hit) return s->len;
+    if (sep->len == 1 || vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
+    i = hit - s->data + 1;
+    hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
+    return hit ? (int64_t)(hit - s->data) : s->len;
+}
 /* split: one piece per call. sep NULL splits on runs of whitespace and skips empty pieces (like
    Python's s.split()); otherwise every occurrence of sep separates (s.split(sep)). *pos starts at 0
    and is -1 once the last piece has been returned. */
@@ -3926,19 +4005,9 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         return true;
     }
     if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
-    int64_t j = i;
-    const uint8_t *hit = NULL;
-    while (j + sep->len <= s->len) {
-        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
-        if (!hit) break;
-        j = hit - s->data;
-        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
-        hit = NULL;
-        j++;
-    }
-    int64_t end = hit ? j : s->len;
+    int64_t end = vu_split_end(s, sep, i);
     *out = vu_str_piece(s, i, end - i);
-    *pos = hit ? end + sep->len : -1;
+    *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
 /* let parts = s.split(...): the same pieces as views of s's bytes (cap -1, never freed); the
@@ -3955,19 +4024,9 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         return true;
     }
     if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
-    int64_t j = i;
-    const uint8_t *hit = NULL;
-    while (j + sep->len <= s->len) {
-        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
-        if (!hit) break;
-        j = hit - s->data;
-        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
-        hit = NULL;
-        j++;
-    }
-    int64_t end = hit ? j : s->len;
+    int64_t end = vu_split_end(s, sep, i);
     *out = (vu_str){s->data ? s->data + i : NULL, end - i, -1};
-    *pos = hit ? end + sep->len : -1;
+    *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
 /* No piece list for text.split(...).len. Count non-overlapping delimiters
@@ -179954,135 +180013,4 @@ VU_FN VU_CLONE bool fn_vl_reads(T_G *restrict v_g, T_Node *restrict v_e, vu_str 
     #line 19316 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN vu_str fn_vl_hold(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_t, L_S_VlRoot *restrict v_roots, vu_str *restrict v_name, int64_t v_line) {
-    #line 19359 "vuc.vu"
-    VU_ENTER("vl_hold");
-    #line 19360 "vuc.vu"
-    VU_AT(VU_L(19360));
-    #line 19360 "vuc.vu"
-    { bool _t1 = true; vu_mset_M3_IntBool(&(*v_g).f_vl_ids, &(int64_t){(*v_e).f_id}, _t1, VU_L(19360)); }
-    #line 19361 "vuc.vu"
-    VU_AT(VU_L(19361));
-    #line 19361 "vuc.vu"
-    T_CT v_c = ({ T_G* _t2 = &(*v_g); T_Node* _t3 = &(*v_e); vu_str* _t4 = &(*v_t); T_CT _t5 = fn_value(_t2, _t3, _t4);  _t5; });
-    #line 19362 "vuc.vu"
-    VU_AT(VU_L(19362));
-    #line 19362 "vuc.vu"
-    (void)vu_mremove_M3_IntBool(&(*v_g).f_vl_ids, &(*v_e).f_id);
-    #line 19363 "vuc.vu"
-    VU_AT(VU_L(19363));
-    #line 19363 "vuc.vu"
-    vu_str v_hv = fn_tmp(&(*v_g));
-    #line 19364 "vuc.vu"
-    VU_AT(VU_L(19364));
-    #line 19364 "vuc.vu"
-    int64_t v_hvv = ({ T_G* _t6 = &(*v_g); vu_str _t11 = ({ vu_str _t7 = vu_str_lit("$", 1); vu_str _t10 = ({ vu_str *_t8 = &v_hv; vu_str _t9 = vu_str_concat(&_t7, &(*_t8)); _t9; }); drop_Str(&_t7); _t10; }); vu_str* _t12 = &(*v_t); vu_str* _t13 = &v_hv; vu_str _t14 = vu_str_lit("local", 5); bool _t15 = true; bool _t16 = false; int64_t _t17 = v_line; int64_t _t18 = fn_new_var__O2(_t6, _t11, _t12, _t13, &_t14, _t15, _t16, _t17); drop_Str(&_t14); _t18; });
-    #line 19365 "vuc.vu"
-    VU_AT(VU_L(19365));
-    #line 19365 "vuc.vu"
-    fn_declare(&(*v_g), v_hvv);
-    #line 19366 "vuc.vu"
-    VU_AT(VU_L(19366));
-    #line 19366 "vuc.vu"
-    { bool _t19 = true; vu_mset_M3_IntBool(&(*v_g).f_cond_drops, &(int64_t){v_hvv}, _t19, VU_L(19366)); }
-    #line 19367 "vuc.vu"
-    VU_AT(VU_L(19367));
-    #line 19367 "vuc.vu"
-    ({ T_G* _t20 = &(*v_g); vu_str _t35 = ({ vu_str _t24 = ({ T_G* _t21 = &(*v_g); vu_str* _t22 = &(*v_t); vu_str _t23 = fn_ct(_t21, _t22);  _t23; }); vu_str _t34 = ({ vu_str _t25 = vu_str_lit(" ", 1); vu_str _t33 = ({ vu_str *_t26 = &v_hv; vu_str _t32 = ({ vu_str _t27 = vu_str_lit(" = ", 3); vu_str _t31 = ({ vu_str _t28 = vu_str_lit(";", 1); vu_str _t30 = ({ vu_str _t29 = {0}; vu_str_reserve(&_t29, (_t24).len + (_t25).len + ((*_t26)).len + (_t27).len + (v_c.f_code).len + (_t28).len); vu_str_cat(&_t29, &_t24); vu_str_cat(&_t29, &_t25); vu_str_cat(&_t29, &(*_t26)); vu_str_cat(&_t29, &_t27); vu_str_cat(&_t29, &v_c.f_code); vu_str_cat(&_t29, &_t28); _t29; }); drop_Str(&_t28); _t30; }); drop_Str(&_t27); _t31; }); _t32; }); drop_Str(&_t25); _t33; }); drop_Str(&_t24); _t34; }); fn_emit(_t20, _t35);  });
-    #line 19368 "vuc.vu"
-    VU_AT(VU_L(19368));
-    #line 19368 "vuc.vu"
-    vu_str v_ot = fn_tmp(&(*v_g));
-    #line 19369 "vuc.vu"
-    VU_AT(VU_L(19369));
-    #line 19369 "vuc.vu"
-    int64_t v_ov = ({ T_G* _t36 = &(*v_g); vu_str _t41 = ({ vu_str _t37 = vu_str_lit("$", 1); vu_str _t40 = ({ vu_str *_t38 = &v_ot; vu_str _t39 = vu_str_concat(&_t37, &(*_t38)); _t39; }); drop_Str(&_t37); _t40; }); vu_str* _t42 = &(*v_t); vu_str* _t43 = &v_ot; vu_str _t44 = vu_str_lit("local", 5); bool _t45 = true; bool _t46 = false; int64_t _t47 = v_line; int64_t _t48 = fn_new_var__O2(_t36, _t41, _t42, _t43, &_t44, _t45, _t46, _t47); drop_Str(&_t44); _t48; });
-    #line 19370 "vuc.vu"
-    VU_AT(VU_L(19370));
-    #line 19370 "vuc.vu"
-    fn_declare(&(*v_g), v_ov);
-    #line 19371 "vuc.vu"
-    VU_AT(VU_L(19371));
-    #line 19371 "vuc.vu"
-    ({ T_G* _t49 = &(*v_g); vu_str _t62 = ({ vu_str _t53 = ({ T_G* _t50 = &(*v_g); vu_str* _t51 = &(*v_t); vu_str _t52 = fn_ct(_t50, _t51);  _t52; }); vu_str _t61 = ({ vu_str _t54 = vu_str_lit(" ", 1); vu_str _t60 = ({ vu_str *_t55 = &v_ot; vu_str _t59 = ({ vu_str _t56 = vu_str_lit(" = {0};", 7); vu_str _t58 = ({ vu_str _t57 = {0}; vu_str_reserve(&_t57, (_t53).len + (_t54).len + ((*_t55)).len + (_t56).len); vu_str_cat(&_t57, &_t53); vu_str_cat(&_t57, &_t54); vu_str_cat(&_t57, &(*_t55)); vu_str_cat(&_t57, &_t56); _t57; }); drop_Str(&_t56); _t58; }); _t59; }); drop_Str(&_t54); _t60; }); drop_Str(&_t53); _t61; }); fn_emit(_t49, _t62);  });
-    #line 19372 "vuc.vu"
-    VU_AT(VU_L(19372));
-    #line 19372 "vuc.vu"
-    vu_str v_vc = ({ T_G* _t63 = &(*v_g); vu_str* _t64 = &(*v_name); vu_str _t65 = fn_var_cname(_t63, _t64);  _t65; });
-    #line 19373 "vuc.vu"
-    VU_AT(VU_L(19373));
-    #line 19373 "vuc.vu"
-    int64_t v_v = ({ T_G* _t66 = &(*v_g); vu_str* _t67 = &(*v_name); vu_str* _t68 = &(*v_t); vu_str* _t69 = &v_vc; vu_str _t70 = vu_str_lit("view", 4); bool _t71 = false; bool _t72 = true; int64_t _t73 = v_line; int64_t _t74 = fn_new_var(_t66, _t67, _t68, _t69, &_t70, _t71, _t72, _t73); drop_Str(&_t70); _t74; });
-    #line 19374 "vuc.vu"
-    VU_AT(VU_L(19374));
-    #line 19374 "vuc.vu"
-    fn_declare(&(*v_g), v_v);
-    #line 19375 "vuc.vu"
-    VU_AT(VU_L(19375));
-    #line 19375 "vuc.vu"
-    ({ T_G* _t75 = &(*v_g); vu_str _t92 = ({ vu_str _t79 = ({ T_G* _t76 = &(*v_g); vu_str* _t77 = &(*v_t); vu_str _t78 = fn_ct(_t76, _t77);  _t78; }); vu_str _t91 = ({ vu_str _t80 = vu_str_lit(" *", 2); vu_str _t90 = ({ vu_str *_t81 = &v_vc; vu_str _t89 = ({ vu_str _t82 = vu_str_lit(" = &", 4); vu_str _t88 = ({ vu_str *_t83 = &v_hv; vu_str _t87 = ({ vu_str _t84 = vu_str_lit(";", 1); vu_str _t86 = ({ vu_str _t85 = {0}; vu_str_reserve(&_t85, (_t79).len + (_t80).len + ((*_t81)).len + (_t82).len + ((*_t83)).len + (_t84).len); vu_str_cat(&_t85, &_t79); vu_str_cat(&_t85, &_t80); vu_str_cat(&_t85, &(*_t81)); vu_str_cat(&_t85, &_t82); vu_str_cat(&_t85, &(*_t83)); vu_str_cat(&_t85, &_t84); _t85; }); drop_Str(&_t84); _t86; }); _t87; }); drop_Str(&_t82); _t88; }); _t89; }); drop_Str(&_t80); _t90; }); drop_Str(&_t79); _t91; }); fn_emit(_t75, _t92);  });
-    #line 19376 "vuc.vu"
-    VU_AT(VU_L(19376));
-    #line 19376 "vuc.vu"
-    int64_t v_si = vu_sub(vu_len(((*v_g).f_scopes).len), 1, VU_L(19376));
-    #line 19377 "vuc.vu"
-    VU_AT(VU_L(19377));
-    #line 19377 "vuc.vu"
-    {
-        #line 19377 "vuc.vu"
-        L_S_VlRoot *_t93 = &(*v_roots); int64_t _t94 = _t93->len;
-        #line 19377 "vuc.vu"
-        for (int64_t _t95 = 0; _t95 < _t94; _t95++) {
-            #line 19377 "vuc.vu"
-            T_VlRoot *v_r = &_t93->data[_t95];
-            #line 19378 "vuc.vu"
-            VU_AT(VU_L(19378));
-            #line 19378 "vuc.vu"
-            while ((vu_len(((*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19378))).f_soft_paths).len) < vu_len(((*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19378))).f_softs).len))) {
-                #line 19378 "vuc.vu"
-                VU_AT(VU_L(19378));
-                #line 19378 "vuc.vu"
-                ({ vu_str _t97 = vu_str_lit("?", 1); vu_push_L_Str(&(*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19378))).f_soft_paths, _t97); });
-            #line 19378 "vuc.vu"
-            }
-            #line 19379 "vuc.vu"
-            VU_AT(VU_L(19379));
-            #line 19379 "vuc.vu"
-            ({ int64_t _t98 = v_v; vu_push_L_Int(&(*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19379))).f_softs, _t98); });
-            #line 19380 "vuc.vu"
-            VU_AT(VU_L(19380));
-            #line 19380 "vuc.vu"
-            ({ int64_t _t99 = (*v_r).f_root; vu_push_L_Int(&(*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19380))).f_soft_roots, _t99); });
-            #line 19381 "vuc.vu"
-            VU_AT(VU_L(19381));
-            #line 19381 "vuc.vu"
-            ({ vu_str _t112 = ({ vu_str _t100 = vu_str_lit("#", 1); vu_str _t111 = ({ vu_str *_t101 = &v_ot; vu_str _t110 = ({ vu_str _t102 = vu_str_lit("|", 1); vu_str _t109 = ({ vu_str _t106 = ({ T_G* _t103 = &(*v_g); vu_str* _t104 = &(*v_t); vu_str _t105 = fn_mg(_t103, _t104);  _t105; }); vu_str _t108 = ({ vu_str _t107 = {0}; vu_str_reserve(&_t107, (_t100).len + ((*_t101)).len + (_t102).len + (_t106).len); vu_str_cat(&_t107, &_t100); vu_str_cat(&_t107, &(*_t101)); vu_str_cat(&_t107, &_t102); vu_str_cat(&_t107, &_t106); _t107; }); drop_Str(&_t106); _t108; }); drop_Str(&_t102); _t109; }); _t110; }); drop_Str(&_t100); _t111; }); vu_push_L_Str(&(*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19381))).f_soft_owns, _t112); });
-            #line 19382 "vuc.vu"
-            VU_AT(VU_L(19382));
-            #line 19382 "vuc.vu"
-            ({ vu_str _t115 = ({ vu_str _t113 = vu_str_lit("@", 1); vu_str _t114 = vu_str_concat(&_t113, &(*v_r).f_path); drop_Str(&_t113); _t114; }); vu_push_L_Str(&(*vu_at_L_S_Scope(&(*v_g).f_scopes, v_si, VU_L(19382))).f_soft_paths, _t115); });
-        #line 19377 "vuc.vu"
-        }
-    #line 19377 "vuc.vu"
-    }
-    #line 19383 "vuc.vu"
-    VU_AT(VU_L(19383));
-    #line 19383 "vuc.vu"
-    {
-        #line 19383 "vuc.vu"
-        vu_str _t116 = VU_MV(v_vc);
-        #line 19383 "vuc.vu"
-        drop_Str(&v_ot);
-        #line 19383 "vuc.vu"
-        drop_Str(&v_hv);
-        #line 19383 "vuc.vu"
-        drop_S_CT(&v_c);
-        #line 19383 "vuc.vu"
-        return _t116;
-    #line 19383 "vuc.vu"
-    }
-    #line 19359 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 3133751308 */
+#include "vuc_seed_tail.h" /* 2046053645 */
