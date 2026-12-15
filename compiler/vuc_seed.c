@@ -2725,23 +2725,37 @@ __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const c
     va_start(ap, fmt); vsnprintf((char *)s->data + s->len, (size_t)n + 1, fmt, ap); va_end(ap);
     s->len += n;
 }
-/* u's decimal digits written backwards ending at end, two at a time from a table; returns the first */
+static inline void vu_put8(char *o, uint32_t v);   /* (pow10.c) */
+/* Emit complete eight-digit suffixes with the same writer used for
+   floats. The leading group fits in 32 bits and needs no padding. */
 static inline char *vu_utoa(char *end, unsigned long long u) {
     static const char d2[201] =
         "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
         "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
     char *p = end;
-    while (u >= 100) { unsigned r = (unsigned)(u % 100); u /= 100; p -= 2; memcpy(p, d2 + 2 * r, 2); }
-    if (u >= 10) { p -= 2; memcpy(p, d2 + 2 * u, 2); }
-    else *--p = (char)('0' + u);
+    while (u >= 100000000) {
+        p -= 8;
+        vu_put8(p, (uint32_t)(u % 100000000));
+        u /= 100000000;
+    }
+    uint32_t top = (uint32_t)u;
+    while (top >= 100) {
+        p -= 2;
+        memcpy(p, d2 + 2 * (top % 100), 2);
+        top /= 100;
+    }
+    if (top >= 10) { p -= 2; memcpy(p, d2 + 2 * top, 2); }
+    else *--p = (char)('0' + top);
     return p;
 }
-/* How many decimal digits u has. */
+/* Count the leading group in 32 bits too. */
 static inline int vu_ndigits(unsigned long long u) {
     int n = 1;
-    while (u >= 10000) { u /= 10000; n += 4; }
-    return n + (u >= 10) + (u >= 100) + (u >= 1000);
+    while (u >= 100000000) { u /= 100000000; n += 8; }
+    uint32_t top = (uint32_t)u;
+    if (top >= 10000) { top /= 10000; n += 4; }
+    return n + (top >= 10) + (top >= 100) + (top >= 1000);
 }
 /* An integer in decimal, as "%lld" would write it: its digits written straight into s's buffer. */
 static void vu_str_cat_int(vu_str *s, long long v) {
@@ -180018,4 +180032,4 @@ VU_FN bool fn_nl_assign(T_G *restrict v_g, T_Node *restrict v_n, T_Place *restri
     #line 19359 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1304846657 */
+#include "vuc_seed_tail.h" /* 846593055 */

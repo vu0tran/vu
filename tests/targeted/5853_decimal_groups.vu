@@ -1,0 +1,12 @@
+# attack: eight-digit suffixes keep leading zeros and the sign is outside the magnitude
+# expect: output ok
+fn main():
+  for v in [0, 9, 10, 99999999, 100000000, 100000001, 9999999999999999, 10000000000000000, 10000000100000002, 9223372036854775807, -9223372036854775807 - 1]:
+    let s = "{v}"
+    let back = int(s) else 42
+    if back != v: return
+  let a = -100000001
+  let b = 10000000100000002
+  if "{a:012}" != "-00100000001": return
+  if "{b:020}" != "00010000000100000002": return
+  print("ok")
