@@ -3988,15 +3988,21 @@ static bool vu_endswith(const vu_str *s, const vu_str *p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data + (s->len - p->len), p->data, (size_t)p->len) == 0);
 }
 /* Keep the one-byte split inline. For longer delimiters reuse the
-   substring search, which switches filters on repeated false matches. */
-static inline int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
+   substring search, which switches filters on repeated false matches.
+   (That part out of line: with it inline, clang stopped inlining the whole helper, and a CSV split
+   on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) */
+__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
+    if (vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
+    int64_t i = hit - s->data + 1;
+    hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
+    return hit ? (int64_t)(hit - s->data) : s->len;
+}
+static inline __attribute__((always_inline)) int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
     if (sep->len > s->len - i) return s->len;
     const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
     if (!hit) return s->len;
-    if (sep->len == 1 || vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
-    i = hit - s->data + 1;
-    hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
-    return hit ? (int64_t)(hit - s->data) : s->len;
+    if (sep->len == 1) return hit - s->data;
+    return vu_split_end_long(s, sep, hit);
 }
 /* split: one piece per call. sep NULL splits on runs of whitespace and skips empty pieces (like
    Python's s.split()); otherwise every occurrence of sep separates (s.split(sep)). *pos starts at 0

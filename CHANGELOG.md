@@ -7,6 +7,19 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: one-byte splits ran 15% more instructions after #137
+
+A comparison of bench/workloads built with the compiler of December 9 (vknip-v0.1.6's) and with
+main found csvroll at 2.97G instructions against 2.57G. Bisecting main's merges put it on #137, which
+replaced split's inline search with a helper, vu_split_end, that also held the multi-byte path (a
+vu_mem_eq and a vu_memmem): clang stopped inlining the helper, and every `split(",")` piece paid a
+call and the longer path's setup. The multi-byte part is now a function of its own
+(vu_split_end_long, noinline), and the one-byte search stays inline (always_inline): csvroll 2.59G,
+the same output. #137's text benchmark cases (CR LF, "::", "--" and "," splits) run in the same
+instructions or fewer than with main. Test 5846 (separators of one to three bytes, false
+first-byte matches, runs, a separator longer than the text, an empty text); run_text.py 3594/3594;
+run_quick split, text, rfind and count: 91 passed.
+
 ## A task's read of a regular file is made in place when no other task is ready
 
 Since blocking calls moved to threads of their own (0ba4900d), every `fs.read` and `fs.exists` from a
