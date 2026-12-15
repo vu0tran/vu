@@ -1,0 +1,29 @@
+# attack: parallel reads of lent and owned results, temporary arguments, and a shared immutable input
+# expect: output ok
+fn between(s: Str) -> Str:
+  return s[1..s.len - 1]
+
+fn field(s: Str) -> Str:
+  return s.split(":")[1]
+
+fn clean(s: Str) -> Str:
+  if s.len == 0: return "empty-{s.len}"
+  return s.strip(":")
+
+fn run(shared_text: Str) -> Bool:
+  var sizes: [Int] = []
+  for i in 0..8192: sizes.push(0)
+  par for i in 0..8192:
+    let row = ":🌱-long-path-{i}:"
+    var extra = ""
+    if i % 2 == 0: extra = "abc"
+    sizes[i] = between(row).len + clean(row).len + field(row).len + clean(extra).len + between(shared_text).len + field(":tmp-{i}:").len
+  for i in 0..8192:
+    let middle = "🌱-long-path-{i}"
+    var n = 7
+    if i % 2 == 0: n = 3
+    if sizes[i] != 3 * middle.len + n + shared_text.len - 2 + "tmp-{i}".len: return false
+  return true
+
+fn main():
+  if run(":shared-string-with-more-than-sixteen-bytes:"): print("ok")

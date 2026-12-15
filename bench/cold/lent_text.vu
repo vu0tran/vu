@@ -1,0 +1,20 @@
+# Run bench/cold/compare.py BEFORE AFTER slice (or strip, split).
+fn payload(s: Str) -> Str:
+  return s[1..s.len - 1]
+
+fn clean(s: Str) -> Str:
+  return s.strip()
+
+fn path(s: Str) -> Str:
+  return s.split()[1]
+
+fn main():
+  let mode = arg(1, "slice")
+  let n = arg(2, 500000)
+  var total = 0
+  for i in 0..n:
+    let row = " GET /api/v1/customer/{i}/orders?limit=100 HTTP/1.1 "
+    if mode == "slice": total += payload(row).len
+    elif mode == "strip": total += clean(row).len
+    else: total += path(row).len
+  print("{total}")

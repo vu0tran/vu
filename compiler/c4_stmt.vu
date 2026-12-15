@@ -3852,9 +3852,36 @@ fn vl_ret_code(var g: G, x: Node, ret: Str) -> Str:
 # its temporary as before, which does nothing to a view. The view is good while the variables it
 # points into don't change, which vr_call_ok makes sure of for the rest of the outer call.
 
+# A contiguous part of a named string. This is just candidate discovery.
+# vr_lend verifies the parameter and the built-in operation before lending.
+fn vr_text_source(e: Node) -> Str:
+  if e.k == "slice" and e.kids[0].k == "name": return e.kids[0].name
+  if e.k == "call" and strip_viewable(e) and e.kids[0].kids[0].k == "name": return e.kids[0].kids[0].name
+  if e.k == "index" and e.kids[1].k == "int" and e.kids[0].k == "call":
+    let call = e.kids[0]
+    if call.kids.len == 0: return ""
+    let method = call.kids[0]
+    if method.k == "field" and method.name == "split" and method.kids[0].k == "name": return method.kids[0].name
+  return ""
+
 # The C of a view of the string e reads inside a parameter (not own) of the lending copy being
 # generated, or "" (e isn't such a variable, field or element).
 fn vr_lend(var g: G, e: Node) -> Str:
+  let src = vr_text_source(e)
+  if src != "" and src in g.vr_params:
+    let id = lookup(g, src)
+    if id < 0 or g.vars[id].kind != "param" or g.vars[id].ty != "Str" or g.vars[id].mutable: return ""
+    var key = e.id
+    if e.k == "index":
+      if not direct_split_index(g, e): return ""
+      key = e.kids[0].id
+    # Only the lending copy returns a view. Reuse ordinary lowering for
+    # bounds checks, argument evaluation and source location diagnostics.
+    let saved = key in g.slice_views
+    g.slice_views[key] = true
+    let view = value(&g, e, "Str")
+    if not saved: g.slice_views.remove(key)
+    return view.code
   if not vr_syn_place(e): return ""
   let rn = root_name_node(e)
   if not (rn in g.vr_params): return ""

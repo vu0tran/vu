@@ -2160,6 +2160,30 @@ fn direct_split_index(g: G, e: Node) -> Bool:
   if e.k != "index" or e.kids[1].k != "int" or e.kids[1].big or e.kids[1].ival < 0: return false
   return consumer_method(g, e.kids[0]) == "split"
 
+# Inside a parallel loop allow only the immediate length of a helper
+# called on one named Str. The helper borrows that argument, and only
+# the Int survives the expression. No view crosses a worker boundary.
+fn par_lend_len(g: G, call: Node) -> Bool:
+  let name = call.kids[0].name
+  if lookup(g, name) >= 0 or g.fns[name].params.len != 1 or call.kids.len != 2: return false
+  let p = g.fns[name].params[0]
+  if p.ty != "Str" or p.is_var or p.is_own or p.is_const: return false
+  let arg_node = call.kids[1]
+  if arg_node.k != "arg" or arg_node.name != "" or arg_node.kids.len != 1 or arg_node.kids[0].k != "name": return false
+  let v = lookup(g, arg_node.kids[0].name)
+  return v >= 0 and g.vars[v].ty == "Str"
+
+fn field_receiver(var g: G, e: Node) -> Bw:
+  let recv = e.kids[0]
+  if e.name == "len" and recv.k == "call" and recv.kids.len > 0 and recv.kids[0].k == "name" and recv.kids[0].name in g.vr_ok:
+    if g.par_on and par_lend_len(g, recv):
+      g.vr_ids[recv.id] = true
+      let result = bw_begin(&g, recv, "")
+      g.vr_ids.remove(recv.id)
+      return result
+    return vr_bw_begin(&g, recv, blank_node())
+  return bw_begin(&g, recv, "")
+
 fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and direct_split_index(g, e.kids[0]):
     let item = e.kids[0]
@@ -2172,7 +2196,9 @@ fn g_field(var g: G, e: Node) -> CT:
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
-  let b = bw_begin(&g, e.kids[0], "")
+  # A length read has no other operand that could invalidate a lent
+  # result. vr_bw_begin falls back to the normal call for temporary inputs.
+  let b = field_receiver(&g, e)
   let t = b.ty
   let k = tkind(g, t)
   var rc = ""

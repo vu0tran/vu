@@ -9888,6 +9888,30 @@ fn direct_split_index(g: G, e: Node) -> Bool:
   if e.k != "index" or e.kids[1].k != "int" or e.kids[1].big or e.kids[1].ival < 0: return false
   return consumer_method(g, e.kids[0]) == "split"
 
+# Inside a parallel loop allow only the immediate length of a helper
+# called on one named Str. The helper borrows that argument, and only
+# the Int survives the expression. No view crosses a worker boundary.
+fn par_lend_len(g: G, call: Node) -> Bool:
+  let name = call.kids[0].name
+  if lookup(g, name) >= 0 or g.fns[name].params.len != 1 or call.kids.len != 2: return false
+  let p = g.fns[name].params[0]
+  if p.ty != "Str" or p.is_var or p.is_own or p.is_const: return false
+  let arg_node = call.kids[1]
+  if arg_node.k != "arg" or arg_node.name != "" or arg_node.kids.len != 1 or arg_node.kids[0].k != "name": return false
+  let v = lookup(g, arg_node.kids[0].name)
+  return v >= 0 and g.vars[v].ty == "Str"
+
+fn field_receiver(var g: G, e: Node) -> Bw:
+  let recv = e.kids[0]
+  if e.name == "len" and recv.k == "call" and recv.kids.len > 0 and recv.kids[0].k == "name" and recv.kids[0].name in g.vr_ok:
+    if g.par_on and par_lend_len(g, recv):
+      g.vr_ids[recv.id] = true
+      let result = bw_begin(&g, recv, "")
+      g.vr_ids.remove(recv.id)
+      return result
+    return vr_bw_begin(&g, recv, blank_node())
+  return bw_begin(&g, recv, "")
+
 fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and direct_split_index(g, e.kids[0]):
     let item = e.kids[0]
@@ -9900,7 +9924,9 @@ fn g_field(var g: G, e: Node) -> CT:
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
-  let b = bw_begin(&g, e.kids[0], "")
+  # A length read has no other operand that could invalidate a lent
+  # result. vr_bw_begin falls back to the normal call for temporary inputs.
+  let b = field_receiver(&g, e)
   let t = b.ty
   let k = tkind(g, t)
   var rc = ""
@@ -14118,10 +14144,11 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 fn str_method(var g: G, e: Node) -> CT:
   return str_method_impl(&g, e, false, "", e.line)
 
-# Only a length may escape from a borrowed field. A string result owns its bytes.
-fn split_at_code(rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool) -> CT:
+# A view stays inside a length read or a checked lending call.
+fn split_at_code(rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool, lend: Bool) -> CT:
   let params = "(&(" + rc + "), " + sep + ", " + index_code + ", {lnc(line)}, {lnc(index_line)})"
   if count_only: return CT("vu_split_at_view" + params + ".len", "Int")
+  if lend: return CT("vu_split_at_view" + params, "Str")
   return CT("vu_split_at" + params, "Str")
 
 fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int) -> CT:
@@ -14161,7 +14188,7 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   if na == 0:
     if name == "split":
       if index_code != "":
-        let field = split_at_code(rc, "NULL", index_code, e.line, index_line, count_only)
+        let field = split_at_code(rc, "NULL", index_code, e.line, index_line, count_only, e.id in g.slice_views)
         return bw_end(&g, recv, b, field.code, field.ty)
       if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
@@ -14184,7 +14211,7 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
     if index_code != "":
-      let field = split_at_code(rc, "&(" + ac + ")", index_code, e.line, index_line, count_only)
+      let field = split_at_code(rc, "&(" + ac + ")", index_code, e.line, index_line, count_only, e.id in g.slice_views)
       inner = bw_end(&g, an, ab, field.code, field.ty)
     elif count_only:
       inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
@@ -19615,9 +19642,36 @@ fn vl_ret_code(var g: G, x: Node, ret: Str) -> Str:
 # its temporary as before, which does nothing to a view. The view is good while the variables it
 # points into don't change, which vr_call_ok makes sure of for the rest of the outer call.
 
+# A contiguous part of a named string. This is just candidate discovery.
+# vr_lend verifies the parameter and the built-in operation before lending.
+fn vr_text_source(e: Node) -> Str:
+  if e.k == "slice" and e.kids[0].k == "name": return e.kids[0].name
+  if e.k == "call" and strip_viewable(e) and e.kids[0].kids[0].k == "name": return e.kids[0].kids[0].name
+  if e.k == "index" and e.kids[1].k == "int" and e.kids[0].k == "call":
+    let call = e.kids[0]
+    if call.kids.len == 0: return ""
+    let method = call.kids[0]
+    if method.k == "field" and method.name == "split" and method.kids[0].k == "name": return method.kids[0].name
+  return ""
+
 # The C of a view of the string e reads inside a parameter (not own) of the lending copy being
 # generated, or "" (e isn't such a variable, field or element).
 fn vr_lend(var g: G, e: Node) -> Str:
+  let src = vr_text_source(e)
+  if src != "" and src in g.vr_params:
+    let id = lookup(g, src)
+    if id < 0 or g.vars[id].kind != "param" or g.vars[id].ty != "Str" or g.vars[id].mutable: return ""
+    var key = e.id
+    if e.k == "index":
+      if not direct_split_index(g, e): return ""
+      key = e.kids[0].id
+    # Only the lending copy returns a view. Reuse ordinary lowering for
+    # bounds checks, argument evaluation and source location diagnostics.
+    let saved = key in g.slice_views
+    g.slice_views[key] = true
+    let view = value(&g, e, "Str")
+    if not saved: g.slice_views.remove(key)
+    return view.code
   if not vr_syn_place(e): return ""
   let rn = root_name_node(e)
   if not (rn in g.vr_params): return ""
@@ -31043,6 +31097,7 @@ fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
   if e.k == "return" and e.kids.len == 1:
+    if vr_text_source(e.kids[0]) in ps: return true
     var x = e.kids[0].k == "bin" and e.kids[0].op == "+" and e.kids[0].kids[1].k == "str" and all_text(e.kids[0].kids[1]) and text_of(e.kids[0].kids[1]) == ""
     if x: x = vr_syn_place(e.kids[0].kids[0]) and root_name_node(e.kids[0].kids[0]) in ps
     else: x = vr_syn_place(e.kids[0]) and root_name_node(e.kids[0]) in ps
