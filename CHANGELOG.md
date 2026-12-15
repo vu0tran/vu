@@ -82,7 +82,7 @@ The full targeted run then found one: test 3901 (a 2^40-pass loop stopped by a p
 pass) asked for room for every pass, past VU_PRESIZE_MAX. parmap__presize now goes through the same
 bounded VU_PRESIZE as every other presize, a chunk gets a window only where `out` has room for its
 slice, and the join copies on (and frees) a chunk's own list where it hadn't (test 5840: an output
-reserved short, and one past the bound).
+reserved short, and 800,000 88-byte structs past the bound).
 
 ## `x + ""` at a consumed element's last use is a move
 

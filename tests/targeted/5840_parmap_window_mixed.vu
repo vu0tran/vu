@@ -1,20 +1,28 @@
-# attack: a parallel map into a list with room for only some chunks (reserved short, or past VU_PRESIZE_MAX's bound): windows where there is room, the chunks' own lists copied on where there isn't, in order
-# expect: output true true L2999998-1 L370371-1
-fn label(i: Int) -> Str:
-  return "L{i}-{i % 7}"
+# attack: a parallel map into a list with room for only some chunks (reserved short, or past VU_PRESIZE_MAX's bound: 800,000 88-byte structs): windows where there is room, the chunks' own lists copied on where there isn't, in order
+# expect: output true true L799999-4 L370371-1
+type Rec:
+  a, b, c, d, e, f, g, h: Int
+  s: Str
+
+fn rec(i: Int) -> Rec:
+  return Rec(i, i * 2, i * 3, i % 7, i % 11, i % 13, i - 1, i + 1, "L{i}-{i % 7}")
+
+fn ok_at(r: Rec, i: Int) -> Bool:
+  return r.a == i and r.b == i * 2 and r.h == i + 1 and r.s == "L{i}-{i % 7}"
 
 fn main():
-  var out: [Str] = ["head"]
-  out.reserve(1000000)
-  for i in 0..3000000:
-    out.push(label(i))
-  var ok = out.len == 3000001 and out[0] == "head"
-  for i in 0..3000000:
-    if out[i + 1] != label(i): ok = false
-  var big: [Str] = []
-  for i in 0..3000000:
-    big.push(label(i * 3))
-  var ok2 = big.len == 3000000
-  for i in 0..3000000:
-    if big[i] != label(i * 3): ok2 = false
-  print("{ok} {ok2} {out[2999999]} {big[123457]}")
+  let n = 800000
+  var out: [Rec] = [rec(-1)]
+  out.reserve(200000)
+  for i in 0..n:
+    out.push(rec(i))
+  var ok = out.len == n + 1 and out[0].a == -1
+  for i in 0..n:
+    if not ok_at(out[i + 1], i): ok = false
+  var big: [Rec] = []
+  for i in 0..n:
+    big.push(rec(i * 3))
+  var ok2 = big.len == n
+  for i in 0..n:
+    if not ok_at(big[i], i * 3): ok2 = false
+  print("{ok} {ok2} {out[n].s} {big[123457].s}")
