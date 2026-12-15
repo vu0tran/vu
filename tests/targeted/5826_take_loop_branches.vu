@@ -1,0 +1,69 @@
+# attack: copy(x) of a consumed list's element in if, elif and match blocks: taken where nothing after reads it (both branches, a condition reading it first, the second of two copies, nested ifs), copied where it's read after the if, a Str read after its push
+# expect: output n0n1n2n3n4n5|5|1 5 n0|n1-n4-|2 n3|12 n0n0|t2t3t4t5|2 t1|s0s1s2s3s4s5|s0,s1,s2,s4,s5|6|
+type B:
+  name: Str
+  tags: [Str]
+
+fn mk(n: Int) -> [B]:
+  var r: [B] = []
+  for i in 0..n: r.push(B("n{i}", ["t{i}", "u"]))
+  return r
+
+fn main():
+  let n = arg(1, 6)
+  var acc = ""
+  # used after the if: a copy
+  let a = mk(n)
+  var o1: [B] = []
+  for y in a:
+    if y.name != "n1": o1.push(copy(y))
+    acc += y.name
+  acc += "|{o1.len}|"
+  # both branches take; the condition reads the element first
+  let b = mk(n)
+  var o2: [B] = []
+  var o3: [B] = []
+  for y in b:
+    if y.tags[0] == "t2" or y.name.len > 5: o2.push(copy(y))
+    else: o3.push(copy(y))
+  acc += "{o2.len} {o3.len} {o3[0].name}|"
+  # match arms: one takes, another reads
+  let c = mk(n)
+  var o4: [B] = []
+  for i, y in c:
+    match i % 3:
+      0: o4.push(copy(y))
+      1: acc += y.name
+      _: acc += "-"
+  acc += "|{o4.len} {o4[1].name}|"
+  # two copies in one branch: the first copies, the second takes
+  let d = mk(n)
+  var o5: [B] = []
+  for y in d:
+    if y.name != "": 
+      o5.push(copy(y))
+      o5.push(copy(y))
+  acc += "{o5.len} {o5[0].name}{o5[1].name}|"
+  # nested ifs, elif reading the element
+  let e = mk(n)
+  var o6: [B] = []
+  for y in e:
+    if y.name == "n0": o6.push(copy(y))
+    elif y.name == "n1":
+      if y.tags.len == 2: o6.push(copy(y))
+    else: acc += y.tags[0]
+  acc += "|{o6.len} {o6[1].tags[0]}|"
+  # a Str element pushed in an if, read after it: copied
+  let f = ["s{i}" for i in 0..n]
+  var o7: [Str] = []
+  for w in f:
+    if w != "s3": o7.push(w)
+    acc += w
+  acc += "|" + ",".join(o7) + "|"
+  # a loop inside an if, over a list declared before the if
+  let g = mk(n)
+  var o8: [B] = []
+  if n > 2:
+    for y in g: o8.push(copy(y))
+  acc += "{o8.len}|"
+  print(acc)

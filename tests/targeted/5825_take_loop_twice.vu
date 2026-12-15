@@ -1,0 +1,19 @@
+# attack: an element of a list its loop consumes, moved twice without copy(): refused as before (only copy() and Strs are taken)
+# expect: reject can't move 'y': it's bound (by for, if or match)
+type B:
+  name: Str
+  tags: [Str]
+
+fn keep(own b: B, var out: [B]):
+  out.push(b)
+
+fn mk() -> [B]:
+  return [B("a{arg(1, 1)}", ["x"]), B("b", []), B("c", ["y", "z"])]
+
+fn main():
+  let xs = mk()
+  var out: [B] = []
+  for y in xs:
+    keep(y, &out)
+    keep(y, &out)
+  print("{out.len}")
