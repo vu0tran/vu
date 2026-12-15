@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Read string lengths without copying slices or trimmed text
+
+The compiler can now read `s[a..b].len`, `s.strip().len` and `s[a..b].strip().len` from
+views. This also works with `lstrip` and `rstrip`, with whitespace or literal character sets.
+The slice still checks its bounds and the length is read before any temporary is released.
+
+On Linux x86-64 with GCC 14, bench/cold/line_widths.vu summarized 150,000 log lines in
+6.21 ms versus 7.70 ms on f7e9065. Measuring trimmed values in a 150,000-line configuration
+file took 6.16 ms versus 6.85 ms. These are medians of 101 alternating fresh-process pairs
+including file reads. Tests cover byte boundaries, empty text, temporary strings and invalid ranges.
+
 ## vu run builds small programs with -O1 (their code about 3 times as fast)
 
 vu run compiled with -O0, so a script ran about three times slower than its -O1 build, even though

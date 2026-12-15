@@ -1,0 +1,6 @@
+# attack: consuming the trimmed length still checks an invalid range before trimming
+# expect: panic slice 3..1 out of bounds for a string of length 4
+fn main():
+  let s = " ab "
+  let width = s[3..1].rstrip(" ").len
+  print("{width}")

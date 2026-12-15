@@ -3972,7 +3972,7 @@ static inline void vu_strip_ends(const uint8_t *d, int64_t n, const vu_str *char
     if (!chars) {
         if (left && a < b && vu_is_ws(d[a])) a = vu_ws_skip(d, a, b, true);
         if (right && b > a && vu_is_ws(d[b-1])) {
-            while (b-a >= 16) {
+            while (b >= 16 && b-a >= 16) {  /* keep d+b-16 visibly in bounds after inlining */
                 vu_b16 v = vu_b16_load(d+b-16);
                 vu_b16 m = (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
                 if (vu_b16_run(m) != 16) break;

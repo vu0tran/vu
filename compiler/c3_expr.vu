@@ -2147,14 +2147,14 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
   let tv = tmp(&g)
   return CT("({{ " + ct(g, lc.ty) + " " + tv + " = " + lc.code + "; vu_rep_" + mg(g, lc.ty) + "(" + tv + ", " + n.code + ", {lnc(e.line)}); }})", lc.ty)
 
-# Only fuse built-in Str methods. Preserve fixed-text folding and ordinary
-# dispatch for user methods with the same names.
+# Only fuse built-in Str methods. Preserve fixed-text folding and user method dispatch.
 fn consumer_method(g: G, call: Node) -> Str:
   if call.k != "call" or call.kids.len == 0: return ""
   let method = call.kids[0]
   if method.k != "field" or method.kids.len != 1: return ""
-  if method.name != "split" and method.name != "replace" and method.name != "join": return ""
   let recv = method.kids[0]
+  if recv.k == "slice" and strip_viewable(call): return method.name
+  if method.name != "split" and method.name != "replace" and method.name != "join": return ""
   if recv.k == "str" and method.name == "join": return "join"
   if recv.k != "name": return ""
   let v = lookup(g, recv.name)
@@ -2172,13 +2172,13 @@ fn g_field(var g: G, e: Node) -> CT:
     let item = e.kids[0]
     let index = value(&g, item.kids[1], "Int")
     return str_method_impl(&g, item.kids[0], true, index.code, item.line)
-  if e.name == "len" and consumer_method(g, e.kids[0]) != "":
-    return str_method_impl(&g, e.kids[0], true, "", e.line)
+  if e.name == "len" and consumer_method(g, e.kids[0]) != "": return str_method_impl(&g, e.kids[0], true, "", e.line)
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
+  if e.name == "len": slice_view_ok(&g, e.kids[0], e)
   let b = bw_begin(&g, e.kids[0], "")
   let t = b.ty
   let k = tkind(g, t)
