@@ -1,0 +1,41 @@
+# attack: 300 medium buffers of one class at a time (4 to 14 KB, more than a thread's list keeps) made on par workers and freed on main, made on main and read by workers, then made again: past the limit half a list goes to the shared one and half stays; every byte checked against a Python model
+# expect: output 10800 314385422
+fn ck(acc: Int, s: Str) -> Int:
+  var a = acc
+  for i in 0..s.len:
+    a = (a * 31 + int(s[i]) * (i % 7 + 1)) % 1000000007
+  return a
+
+fn text(n: Int, seed: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    s += str([byte(97 + (i * 7 + seed) % 26)])
+  return s
+
+fn main():
+  var sum = 0
+  var made = 0
+  for round in 0..12:
+    # par workers make 300 buffers of one class (or two, by round), main frees them all
+    var rows: [Str] = []
+    for i in 0..300: rows.push("")
+    let n = 4000 + (round % 3) * 5000
+    par for i in 0..300:
+      rows[i] = text(n + i % 5, i + round)
+    for r in rows:
+      sum = ck(sum, r)
+      made += 1
+    rows = []
+    # main makes 300 of them, par workers read them, then main drops them; then main again
+    var mine: [Str] = []
+    for i in 0..300: mine.push(text(n, i * 3 + round))
+    var lens: [Int] = [0] * 300
+    par for i in 0..300:
+      lens[i] = mine[i].len + int(mine[i][i % mine[i].len])
+    for x in lens: sum = (sum + x) % 1000000007
+    mine = []
+    var again: [Str] = []
+    for i in 0..300: again.push(text(n + 1, i + round * 7))
+    for r in again: sum = ck(sum, r)
+    made += 600
+  print("{made} {sum}")

@@ -1713,9 +1713,27 @@ static void vu_md_free(void *p, int k) {
     size_t sz = vu_md_size(k);
     vu_spool *sp = vu_sp_p();
 #ifdef VU_CV_MT
-    if (__builtin_expect((size_t)sp->mnum[k] * sz >= VU_MD_KEEP, 0)) {
-        /* (the whole list goes, under one lock, and p starts a new one) */
-        void *head = sp->mfree[k], *tail = head, *nx;
+    /* (a list keeps VU_MD_KEEP bytes or 64 buffers, whichever is more, so always more than the 32 a
+       refill takes; past that, the older half goes, under one lock, and the newer half stays. Before,
+       the whole list went at VU_MD_KEEP bytes, four 16 KB buffers: a thread working with four or five
+       of them gave them all away and took them back on its next allocations, a lock each time, and
+       calc's parallel evaluation spent a third of its time waiting on that lock, 4.04G -> 4.46G
+       instructions, 8 -> 14 MB.) */
+    int64_t lim = (int64_t)(VU_MD_KEEP / sz);
+    if (lim < 64) lim = 64;
+    if (__builtin_expect(sp->mnum[k] >= lim, 0)) {
+        int64_t keep = lim / 2;
+        void *last = sp->mfree[k], *nx;
+        for (int64_t i = 1; i < keep; i++) {
+            VU_UNPOISON(last, sizeof(void *));
+            memcpy(&last, last, sizeof(void *));
+        }
+        VU_UNPOISON(last, sizeof(void *));
+        void *head;
+        memcpy(&head, last, sizeof(void *));
+        void *none = NULL;
+        memcpy(last, &none, sizeof(void *));
+        void *tail = head;
         for (;;) {
             VU_UNPOISON(tail, sizeof(void *));
             memcpy(&nx, tail, sizeof(void *));
@@ -1726,8 +1744,7 @@ static void vu_md_free(void *p, int k) {
         memcpy(tail, &vu_cv_pool[2][k], sizeof(void *));
         __atomic_store_n(&vu_cv_pool[2][k], head, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&vu_cv_mu);
-        sp->mfree[k] = NULL;
-        sp->mnum[k] = 0;
+        sp->mnum[k] = keep;
     }
 #endif
     memcpy(p, &sp->mfree[k], sizeof(void *));
@@ -3300,41 +3317,12 @@ static VU_AINL vu_str vu_str_dup(const vu_str *s) {
 }
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
-/* Canonicalize repeated short identifiers. Never evict published bytes:
-   cap zero means immutable process-lifetime storage. A collision always
-   falls back to copying. Only admit a candidate on a repeated fingerprint. */
-typedef struct { unsigned len; uint8_t text[32]; } vu_symbol;
-VU_G vu_symbol vu_symbols[1024];
-VU_G VU_TL uint32_t vu_recent_symbol[32];
-static inline vu_str vu_str_copy(const vu_str *s) {
-    if (s->cap == 0) return *s;
-    if ((uint64_t)s->len - 17 <= 15) {
-        unsigned n = (unsigned)s->len;
-        uint32_t h, t;
-        memcpy(&h, s->data, 4);
-        memcpy(&t, s->data+n-4, 4);
-        h = ((h * 2654435761u) ^ t ^ n) * 2246822519u;
-        vu_symbol *p = &vu_symbols[h >> 22];
-        unsigned len = __atomic_load_n(&p->len, __ATOMIC_ACQUIRE);
-        if (len == n && memcmp(p->text, s->data, n) == 0) return (vu_str){p->text,n,0};
-        if (!len) {
-            unsigned slot = h >> 27;
-            if (vu_recent_symbol[slot] != h) vu_recent_symbol[slot] = h;
-            else {
-                for (unsigned j=0; j<n; j++) {
-                    unsigned c = s->data[j];
-                    if ((c|32u)-'a' >= 26 && c-'0' >= 10 && c != '_') return vu_str_dup(s);
-                }
-                if (__atomic_compare_exchange_n(&p->len, &len, 33, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    memcpy(p->text, s->data, n);
-                    __atomic_store_n(&p->len, n, __ATOMIC_RELEASE);
-                    return (vu_str){p->text,n,0};
-                }
-            }
-        }
-    }
-    return vu_str_dup(s);
-}
+/* (A copy of a static string is the same bytes. Copies of 17- to 32-byte identifiers once shared
+   bytes from a table of 1024 (#133): measured on main against the same builds without it, vlint,
+   vknip and vuprettier ran the same or up to 0.5% more instructions with the same peak memory, and
+   bench/workloads/lru 2.6% more, whose keys hashed and were scanned on every copy and then copied
+   anyway (a ':' isn't an identifier's). Removed.) */
+static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
 static inline vu_str vu_own_result(vu_str s) {
     return s.cap < 0 ? vu_str_dup(&s) : s;
 }
@@ -180017,4 +180005,4 @@ VU_FN vu_str fn_n32_wrap(T_G *restrict v_g, T_Place *restrict v_p, vu_str *restr
     #line 19399 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 642442220 */
+#include "vuc_seed_tail.h" /* 3229689567 */
