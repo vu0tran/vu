@@ -1,5 +1,5 @@
-# attack: a par loop wakes one thread for each 0.1 ms of work its first chunk predicts: 3000 small loops of rows (few or no threads woken), a skewed loop whose first chunk is cheapest, a large one (every thread)
-# expect: output 503205519 196603168 747884535
+# attack: a par loop wakes one thread for each 0.1 ms of work its first chunk predicts, an explicit one no more than its chunks: 3000 small loops of rows (few or no threads woken), a skewed loop whose first chunk is cheapest, a large one (every thread)
+# expect: output 503205519 196603168 747884535 420892465
 fn heavy(i: Int, k: Int) -> Int:
   # pass i costs about i*k steps: the first chunk is cheap, the last ones dear
   var h = i
@@ -19,6 +19,12 @@ fn fill(var d: [[Int]]):
   for y in 0..d.len:
     for x in 0..w:
       d[y][x] = (y * 7919 + x * x) % 1000000007
+
+fn inner(k: Int) -> Int:
+  var o = [0] * 3
+  par for i in 0..3:
+    o[i] = heavy(i + 5, 2) + k
+  return (o[0] + o[1] * 3 + o[2] * 7) % 1000003
 
 fn main():
   # 3000 small loops of rows (40 x 40): a few threads woken, or none
@@ -45,4 +51,14 @@ fn main():
   var u = 0
   for row in d:
     for x in row: u = (u + x) % 1000000007
-  print("{t} {s} {u}")
+  # explicit par loops of 2-5 chunks, 2000 rounds (no more threads woken than chunks), one nested
+  var e = [0] * 5
+  var v = 0
+  for k in 0..2000:
+    let m = 2 + k % 4
+    par for i in 0..m:
+      e[i] = heavy(i + 1, 3) + k * i
+    par for i in 0..2:
+      e[i] = e[i] + inner(k + i)
+    for i in 0..m: v = (v + e[i]) % 1000000007
+  print("{t} {s} {u} {v}")

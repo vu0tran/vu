@@ -5683,7 +5683,8 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
     else memset(sl, 0, sizeof(vu_par_slot) * (size_t)nsl);
     if (sl) { j.sl = (vu_par_slot *)sl; j.u = u; j.nu = nu; j.nsl = nsl; j.nch = (nu - 1) / cku + 1; }
     j.nest = 1;
-    vu_par_submit(&j);
+    /* (chunks that can't be split need no more threads than there are chunks besides the caller's) */
+    vu_par_submit_n(&j, sl || nch - 1 >= (uint64_t)n ? n : (int)(nch - 1));
     vu_par_mine(&j);
     vu_par_retire(&j, vu_ap_jmp == NULL && !vu_par_in_lib());
     free(sl);

@@ -26,10 +26,18 @@ par_tasks, tasks_skew, wordfreq, csvroll, graph, sortrecs), vlint on a large Typ
 and vgolint on Go's standard library gave the same output in the same time and CPU (within the
 noise of three runs, six alternating for vlint).
 
+An explicit par for whose chunks can't be split (one pass or so each) wakes no more threads than it
+has chunks besides the caller's (it still wakes every thread when chunks can be split, since threads
+then share them). 20,000 par for loops over 4 calls of about 12 us each: 1.00 s and 2.9 s of CPU
+before, 0.93 s and 1.35 s now (one thread: 0.97 s). Such a loop still gains nothing from the pool,
+since a thread's wake-up takes about as long as a chunk; timing its first chunk first, as loops by
+themselves do, would hold up a par for of a few long chunks by a whole chunk, so it doesn't.
+par_nested, par_skew and par_tasks: the same.
+
 Attack round: 5852_par_wake_share runs 3,000 loops of 40 rows (a few threads woken, or none), a
 loop whose first chunk is its cheapest (the estimate says few threads where many would help: the
 caller and the threads woken take the chunks all the same), and one large enough to wake every
-thread; the same answer at 1, 2, 3, 10 and 16 threads, 5 runs each, and under the sanitizers. It
+thread, and explicit par loops of 2 to 5 chunks (one with a par loop inside); the same answer at 1, 2, 3, 10 and 16 threads, 5 runs each, and under the sanitizers. It
 found nothing; run_quick par/auto/chunk (257) and run_mt (136, ThreadSanitizer) passed.
 
 ## vu run builds small programs with -O1 (their code about 3 times as fast)
