@@ -2179,8 +2179,9 @@ fn consumer_method(g: G, call: Node, length: Bool) -> Str:
   if call.k != "call" or call.kids.len == 0: return ""
   let method = call.kids[0]
   if method.k != "field" or method.kids.len != 1: return ""
-  if method.name != "split" and method.name != "replace" and method.name != "join": return ""
   let recv = method.kids[0]
+  if recv.k == "slice" and strip_viewable(call): return method.name
+  if method.name != "split" and method.name != "replace" and method.name != "join": return ""
   if recv.k == "str" and method.name == "join": return "join"
   # A string slice can feed split().len directly. Leave indexed splits alone.
   if length and method.name == "split" and recv.k == "slice" and recv.kids[0].k == "name":
@@ -2209,6 +2210,7 @@ fn g_field(var g: G, e: Node) -> CT:
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
+  if e.name == "len": slice_view_ok(&g, e.kids[0], e)
   let b = bw_begin(&g, e.kids[0], "")
   let t = b.ty
   let k = tkind(g, t)

@@ -1,0 +1,6 @@
+# attack: length still checks the slice bounds even if the bytes are never read
+# expect: panic slice 2..5 out of bounds for a string of length 3
+fn main():
+  let s = "abc"
+  let width = s[2..5].len
+  print("{width}")

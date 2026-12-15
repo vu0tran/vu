@@ -17,6 +17,16 @@ On Linux x86-64 with GCC 14, bench/cold/slice_fields.vu took 18.29 → 10.42 ms 
 comma-delimited rows and 14.94 → 10.39 ms for 100,000 log lines (medians of 21 alternating
 process pairs against f7e9065, including file reads). Tests compare every slice of small
 inputs with materialized splits and check source mutation, invalid bounds and empty separators.
+## Read string lengths without copying slices or trimmed text
+
+The compiler can now read `s[a..b].len`, `s.strip().len` and `s[a..b].strip().len` from
+views. This also works with `lstrip` and `rstrip`, with whitespace or literal character sets.
+The slice still checks its bounds and the length is read before any temporary is released.
+
+On Linux x86-64 with GCC 14, bench/cold/line_widths.vu summarized 150,000 log lines in
+6.21 ms versus 7.70 ms on f7e9065. Measuring trimmed values in a 150,000-line configuration
+file took 6.16 ms versus 6.85 ms. These are medians of 101 alternating fresh-process pairs
+including file reads. Tests cover byte boundaries, empty text, temporary strings and invalid ranges.
 
 ## vu run builds small programs with -O1 (their code about 3 times as fast)
 

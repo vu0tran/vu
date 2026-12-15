@@ -1,0 +1,37 @@
+# attack: immediate lengths of slices and trimmed strings, including byte boundaries, fields, elements and temporaries
+# expect: output ok
+type Row:
+  text: Str
+
+fn check(s: Str):
+  for a in 0..s.len + 1:
+    for b in a..s.len + 1:
+      let piece = s[a..b]
+      if s[a..b].len != b - a: print("bad slice")
+      let both = piece.strip()
+      let left = piece.lstrip()
+      let right = piece.rstrip()
+      let dots = piece.strip(".,")
+      if piece.strip().len != both.len or piece.lstrip().len != left.len: print("bad trim")
+      if piece.rstrip().len != right.len or piece.strip(".,").len != dots.len: print("bad edge")
+      if s[a..b].strip().len != both.len: print("bad strip")
+      if s[a..b].lstrip().len != left.len: print("bad lstrip")
+      if s[a..b].rstrip().len != right.len: print("bad rstrip")
+      if s[a..b].strip(".,").len != dots.len: print("bad chars")
+
+fn main():
+  check("")
+  check("                  word                    ")
+  check("........................................")
+  check(" \t\r\né..字, \t")
+  check(str([byte(0), byte(32), byte(255), byte(0)]))
+  let row = Row("  field ")
+  let items = ["a", ".,hello,."]
+  if row.text.strip().len != 5 or items[1].strip(".,").len != 5: print("bad place")
+  if row.text[2..7].len != 5 or items[1][2..7].len != 5: print("bad bounds")
+  if (row.text + "x ").strip().len != 7: print("bad temporary")
+  if (row.text + "x ")[1..8].strip().len != 5: print("bad temporary slice")
+  let trim = items[1][0..2]
+  if items[1][1..9].strip(trim).len != 5: print("bad dynamic trim")
+  if row.text != "  field " or items[1] != ".,hello,.": print("changed")
+  print("ok")
