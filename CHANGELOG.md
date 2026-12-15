@@ -14,7 +14,9 @@ elsewhere in the loop's statement, not `for var`, not a map), or a list the loop
 (`for x in f()`: a call's result, a list literal of lists), now takes elements out of the list
 instead of copying them: `copy(x)` of an element at its last use in the loop's body, or in an `if`,
 `elif` or `match` block in it, a `Str` element given away there (`out.push(s)`), and a `Str` field of the element at the
-element's last use (`names.push(r.name)`, `r.a.b`), become a move
+element's last use (`names.push(r.name)`, `r.a.b`), and the bindings of a `match` on such an
+element at its last use or on a temporary (`match t: Word(w): out.push(w)`, `copy(p)` of a struct
+binding; not an arm of several variants), become a move
 of the element, its slot left all zero (which the list's drop then frees as nothing). Only the copy
 changes: what compiles is exactly what compiled before (a move of a non-Str element still needs
 `copy(x)`), and loops compiled another way (an auto-parallel map's chunks) still copy. The element
@@ -37,6 +39,7 @@ Measured (M1 Max, instructions retired, against origin/main's compiler; same out
 | `for b in xs: if keep(b): out.push(copy(b))`, 1M structs | 1.116G, 399 MB | 0.698G (-37%), 302 MB (-24%) |
 | `for b in mk(n): if keep(b): out.push(copy(b))`, 1M structs (against this branch without temporaries) | 1.232G, 399 MB | 0.723G (-41%), 302 MB (-24%) |
 | `for r in load(n): if r.age > 20: names.push(r.name)`, 1M records (against this branch without fields) | 0.601G, 209 MB | 0.467G (-22%), 184 MB (-12%) |
+| `for t in lex(n): match t: Word(w): words.push(w) ...`, 2M tokens (against this branch without match) | 0.620G, 242 MB | 0.422G (-32%), 211 MB (-13%) |
 | the compiler checking itself | 1.915G | 1.913G |
 
 Loops taken in the repository's programs: the compiler 5, vlint 2, vtsc 2, vuprettier 1, the json
@@ -55,7 +58,11 @@ nothing of the statements after it (dead_after). Round 3 (5825, 5826): if, elif 
 found no take at all in them, because an if block's frame didn't count the element (g.takes).
 Round 4 (5827): loops over a call's result and a literal of lists: found nothing. Round 5 (5828):
 Str fields of the element (a field read before, pushed twice, the element or the list read after, in
-an if, a map key): found nothing.
+an if, a map key): found nothing. Round 6 (5829): match bindings (Str and struct bindings, a
+temporary matched, a binding or the element used after, an arm of several variants, a binding
+moved without copy() still refused): found nothing. Then CI: the field's -1 default, a negation
+whose overflow check holds its line, changed every split part inlining new_var when lines above
+it moved (run_split.sh's rebuild after an edit: 19 parts, at most 4 allowed); 0 now means none.
 Each program: the same output as origin/main's compiler in quick and optimized builds,
 AddressSanitizer/UBSan/LeakSanitizer clean, no C warnings; run_quick over 833 copy, loop, move, par,
 string, take, match, if, field and struct tests passed. Not run: the full gate.

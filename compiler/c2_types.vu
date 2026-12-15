@@ -27,8 +27,8 @@ type Var:
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
   take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
-                  # in the loop's own body (g.loops.len, at least 1 there, equal to this), the list's slot
-                  # left empty; 0 for none (not -1: a negative default is a negation, whose overflow check
+                  # in the loop's own body (g.loops.len + 1 equal to this), the list's slot left empty; or
+                  # a binding of a match giving its value up (s_match); 0 for none (not -1: a negative default is a negation, whose overflow check
                   # holds the line, which every part inlining new_var would then change with: run_split.sh)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,

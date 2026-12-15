@@ -3480,7 +3480,7 @@ fn cp_last(var g: G, e: Node) -> Int:
 # A for loop's element whose list the loop consumes (each_take), at its last use in the loop's own
 # body (in it or in an if or match block in it, not in a loop inside it), not moved or borrowed.
 fn take_last(g: G, v: Int, name: Str) -> Bool:
-  if g.vars[v].take <= 0 or g.vars[v].take != g.loops.len or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
+  if g.vars[v].take <= 0 or g.vars[v].take != g.loops.len + 1 or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
   if g.rest.len == 0 or g.scopes.len == 0 or not g.rest[g.rest.len - 1].br: return false
   return dead_after(g, name, v)
 

@@ -2053,6 +2053,14 @@ fn s_match(var g: G, n: Node) -> Bool:
   # (an enum of plain data matched in place without var: its arms bind copies of the values, as
   # `let v = x` copies such an enum, so no arm freezes it)
   let copyb = r.p.ok and not n.flag and is_copy(g, t)
+  # (the matched value given up by the match: a temporary, or a for loop's element taken at its last
+  # use: its arms' bindings are takes too, moved out at their own last use; each_take, take_last)
+  var mtake = false
+  if not copyb and not n.flag:
+    if not r.p.ok: mtake = true
+    elif r.p.is_name and n.kids[0].k == "name":
+      let mv = lookup(g, n.kids[0].name)
+      mtake = mv >= 0 and mv == r.p.root and g.vars[mv].kind == "ref" and take_last(g, mv, n.kids[0].name)
   let snap = snapshot(g)
   var ends: [Snap] = []
   var arms: [Int] = []
@@ -2075,6 +2083,7 @@ fn s_match(var g: G, n: Node) -> Bool:
       else: open(&g, "else if (" + cond + ") {{")
     push_scope(&g, false)
     let fields = copy_flds(g.enums[t].variants[k].fields)
+    var ntk = 0
     var bi = 0
     while bi < arm.names.len and bi < fields.len:
       let b = arm.names[bi]
@@ -2084,6 +2093,10 @@ fn s_match(var g: G, n: Node) -> Bool:
         if copyb: v = new_var(&g, b, fields[bi].ty, cname, "bind", false, false, arm.line)
         else: v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
         declare(&g, v)
+        if mtake and pats.len == 1:
+          g.vars[v].take = g.loops.len + 1
+          g.takes.push(b + "")
+          ntk += 1
         var at = "&" + payload(g, t, k, sp) + cf(fields[bi].name)
         if pats.len > 1:
           # (an arm of several variants: the field of whichever variant it is, the last one by default)
@@ -2098,6 +2111,7 @@ fn s_match(var g: G, n: Node) -> Bool:
     let fz = r.p.ok and arm_binds(arm) and not copyb
     if fz: g.vars[r.p.root].frozen.push(Frz(mode, n.line))
     let adiv = run_block(&g, arm.kids[0])
+    if ntk > 0: g.takes.truncate(g.takes.len - ntk)
     if fz: g.vars[r.p.root].frozen.pop()
     if not adiv: ends.push(snapshot(g))
     restore(&g, snap)
@@ -9897,7 +9911,7 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
     if take:
-      g.vars[vv].take = g.loops.len
+      g.vars[vv].take = g.loops.len + 1
       g.takes.push(en + "")
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     elif nlw != "":
