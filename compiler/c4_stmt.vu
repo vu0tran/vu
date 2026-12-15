@@ -172,6 +172,7 @@ fn rest_want(g: G, b: Node) -> {Str: Bool}:
   for st in b.kids:
     if st.name != "": want[st.name] = true
     for nm in st.names: want[nm] = true
+  for nm in g.takes: want[nm] = true
   return want
 
 type Hoist:
@@ -963,6 +964,8 @@ fn stmts(var g: G, b: Node) -> Bool:
           if lim.k == "int" and not lim.big and lim.ival > 0 and lim.ival <= 256:
             g.sort_keep[st.kids[0].id] = lim.ival
     g.rest[g.rest.len - 1].idx = i
+    g.rest[g.rest.len - 1].pw = st.k == "if" and st.op == "parmap"
+    g.rest[g.rest.len - 1].ifm = (st.k == "if" and st.op == "") or st.k == "match"
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
@@ -9746,6 +9749,27 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
   emit(&g, ct(g, lt) + " " + hdr + " = {{0}}; " + hdr + ".data = " + arr + "; " + hdr + ".len = {codes.len}; " + hdr + ".cap = {codes.len};")
   return hdr
 
+# A for loop over a local list at the list's last use (cp_last's test: not mentioned again in its
+# block, nor elsewhere in this statement), whose elements aren't plain data: the loop consumes the
+# list, so copy(x) of an element at its last use in the loop's own body, or a Str element passed on at
+# its last use, takes the element out of the list instead of copying it (cp_last, move_place), its slot
+# left all zero (dropped with the list as nothing). Only a faster copy: what compiles is unchanged, and
+# loops compiled another way (a parallel map) copy. Not for var (the body changes elements in
+# place), nor a map, nor a narrowed [Int].
+fn each_take(var g: G, n: Node, tk: Str, nlw: Str) -> Bool:
+  if tk != "list" or n.flag or nlw != "" or n.kids.len == 0: return false
+  let e = n.kids[0]
+  if e.k != "name": return false
+  # (cp_last's test, but for a loop: the list is read once, by the loop's head, so the statement
+  # running many times (rest.br) doesn't matter; the body mustn't mention it, cur)
+  if g.rest.len == 0 or g.scopes.len == 0: return false
+  let v = lookup(g, e.name)
+  if v < 0: return false
+  if g.vars[v].kind != "local" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
+  if not dead_after(g, e.name, v): return false
+  let et = inner_of(g.vars[v].ty)
+  return et != "" and not is_copy(g, et)
+
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
   if map_copy(&g, n): return false
@@ -9807,6 +9831,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   # (an [Int] kept narrow, nl_let: each element read by its width, which the loop can't change)
   var nlw = ""
   if root >= 0 and r.p.is_name and g.vars[root].nlw != "": nlw = nl_wv(g, root)
+  let take = each_take(&g, n, tk, nlw)
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
@@ -9867,6 +9892,9 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vc = var_cname(&g, en)
     let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
+    if take:
+      g.vars[vv].take = g.loops.len
+      g.takes.push(en + "")
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     elif nlw != "":
       let ev = tmp(&g)
@@ -9883,6 +9911,7 @@ fn s_each(var g: G, n: Node) -> Bool:
           rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
     hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
+  if take: g.takes.truncate(g.takes.len - 1)
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)

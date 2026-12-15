@@ -3441,9 +3441,16 @@ fn b_copy(var g: G, e: Node) -> CT:
   if is_copy(g, t): return value(&g, a, t)
   # (copy(x) where x is a local this block owns, mentioned nowhere after this statement: x itself,
   # moved. If that were ever wrong, x is marked moved, so a later use is a compile error.)
-  if cp_last(&g, a) >= 0:
+  let cv = cp_last(&g, a)
+  if cv >= 0:
     let r = gen(&g, a, t)
-    if r.p.ok and r.p.is_name and r.ty == t: return CT(move_place(&g, r.p, a.line), t)
+    if r.p.ok and r.p.is_name and r.ty == t:
+      # (a consumed list's element: taken out, its slot left empty; marked moved like a local)
+      if g.vars[cv].kind == "ref":
+        g.vars[cv].state = "yes"
+        g.vars[cv].moved_line = a.line
+        return CT("VU_MV(" + r.p.code + ")", t)
+      return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)
   # (a value made here, as a call's result, is already a copy no one else has)
   if b.mode == 3: return CT(b.gcode, b.ty)
@@ -3459,16 +3466,44 @@ fn b_copy(var g: G, e: Node) -> CT:
 
 # Is e a local variable owned by the current block, not moved or borrowed, and not mentioned again
 # after this statement (nor twice in it)? As str_last_use, for any type: copy(e) can move it.
+# (Also an element of a list its for loop consumes, each_take: taken out of the list.)
 fn cp_last(var g: G, e: Node) -> Int:
   if e.k != "name" or g.rest.len == 0 or g.scopes.len == 0: return -1
   let v = lookup(g, e.name)
   if v < 0: return -1
+  if g.vars[v].kind == "ref": return v if take_last(g, v, e.name) else -1
   if g.vars[v].kind != "local" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return -1
-  let ri = g.rest.len - 1
-  if not (e.name in g.rest[ri].want) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
-  if g.rest[ri].cur.get(e.name, 0) > 1 or not g.rest[ri].br: return -1
+  if not g.rest[g.rest.len - 1].br: return -1
   if g.scopes[g.scopes.len - 1].vars.get(e.name, -1) != v: return -1
-  return v
+  return v if dead_after(g, e.name, v) else -1
+
+# A for loop's element whose list the loop consumes (each_take), at its last use in the loop's own
+# body (in it or in an if or match block in it, not in a loop inside it), not moved or borrowed.
+fn take_last(g: G, v: Int, name: Str) -> Bool:
+  if g.vars[v].take < 0 or g.vars[v].take != g.loops.len or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
+  if g.rest.len == 0 or g.scopes.len == 0 or not g.rest[g.rest.len - 1].br: return false
+  return dead_after(g, name, v)
+
+# Is variable v (named name) mentioned nowhere after the current statement in its scope? Every block
+# being compiled inside v's scope says so: the blocks of if, match and loop bodies, and the blocks some
+# rewrites compile on their own (a few of a block's statements, in the same scope, which know nothing of
+# the statements after them: an optimized build makes those, a quick build doesn't), each not
+# mentioning it after its current statement, nor twice in that statement (but for an auto-parallel
+# wrapper's: Rest.pw).
+fn dead_after(g: G, name: Str, v: Int) -> Bool:
+  var sv = g.scopes.len - 1
+  while sv >= 0 and g.scopes[sv].vars.get(name, -1) != v: sv -= 1
+  if sv < 0: return false
+  var own = false
+  var ri = g.rest.len - 1
+  while ri >= 0 and g.rest[ri].si >= sv:
+    if not (name in g.rest[ri].want) or g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+    # (a block's frame inside this one: its statement's other mentions are in an if's or match's
+    # conditions or other branches, ifm, or an auto-parallel wrapper's chunks, pw)
+    if g.rest[ri].cur.get(name, 0) > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
+    if g.rest[ri].si == sv: own = true
+    ri -= 1
+  return own
 
 # The C expression for a fresh copy of the value at pointer pa (of type t); registers t's vu_cp_T.
 fn cp_expr(var g: G, t: Str, pa: Str) -> Str:

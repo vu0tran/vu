@@ -7,6 +7,52 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A for loop at its list's last use consumes the list
+
+`for x in xs` where the loop is `xs`'s last use (a local list, not mentioned again in its block nor
+elsewhere in the loop's statement, not `for var`, not a map) now takes elements out of the list
+instead of copying them: `copy(x)` of an element at its last use in the loop's body, or in an `if`,
+`elif` or `match` block in it, and a `Str` element given away there (`out.push(s)`), become a move
+of the element, its slot left all zero (which the list's drop then frees as nothing). Only the copy
+changes: what compiles is exactly what compiled before (a move of a non-Str element still needs
+`copy(x)`), and loops compiled another way (an auto-parallel map's chunks) still copy. The element
+must not be read after the move (in the block, in the blocks around it up to the loop's body, or
+later in the statement, but for an `if`'s conditions and other branches) nor be in a loop inside the
+body (each_take and take_last in c4_stmt.vu / c3b_calls.vu, with dead_after).
+
+dead_after replaces cp_last's look at the innermost block only: an optimized build compiles some
+loops (an auto-parallel wrapper's loop as written) as a block of their own in the same scope, which
+knows nothing of the statements after it, so every block between the variable's scope and the
+current statement must say it isn't mentioned again. That also applies to #128's copy(x) of a local:
+its move could make an optimized build refuse a program a quick build accepted (never wrong code:
+the moved variable was marked moved).
+
+Measured (M1 Max, instructions retired, against origin/main's compiler; same output):
+
+| | before | after |
+|---|---|---|
+| `for s in xs: out.push(s)`, 2M Strs | 0.956G, 398 MB | 0.683G (-29%), 274 MB (-31%) |
+| `for b in xs: if keep(b): out.push(copy(b))`, 1M structs | 1.116G, 399 MB | 0.698G (-37%), 302 MB (-24%) |
+| the compiler checking itself | 1.915G | 1.913G |
+
+Loops taken in the repository's programs: the compiler 5, vlint 2, vtsc 2, vuprettier 1, the json
+example 0 (code written for Vu avoids copying in loops; this lets the plain form cost nothing).
+
+Attack rounds. Round 1: 11 programs that must stay refused (a move then a use, a conditional move
+then a use, a move in a nested loop, the list used after or in the body, a closure or a view of the
+element, an outer loop around a list declared outside it, `for var`, two moves, a loop in an if):
+the first version accepted moves without copy(), which made `vu run` accept what an optimized build
+(the loop made an auto-parallel map) refused, so it was cut back to copy() and Strs; now every error
+is the same as origin/main's. Round 2 (5823, 5824): structs, enums, Strs and lists taken, a break
+partway, `for i, x`, a list consumed in a loop's body each pass, and the copies that must stay (a
+use after, two copies, a nested loop, a list read after its loop, an empty list): found the
+optimized build taking a list read after its loop, because the auto-parallel wrapper's block knew
+nothing of the statements after it (dead_after). Round 3 (5825, 5826): if, elif and match blocks;
+found no take at all in them, because an if block's frame didn't count the element (g.takes).
+Each program: the same output as origin/main's compiler in quick and optimized builds,
+AddressSanitizer/UBSan/LeakSanitizer clean, no C warnings; run_quick over 707 copy, loop, move, par,
+string, take, match and if tests passed. Not run: the full gate.
+
 ## Hand-written searches of long lists scanned in blocks
 
 `for i in 0..xs.len: if xs[i] == x: ...; return` (or `break`), and the `for v in xs` and
