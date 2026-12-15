@@ -3644,15 +3644,52 @@ static int64_t vu_str_find(const vu_str *s, const vu_str *sub) {
     const void *p = vu_memmem(s->data, (size_t)s->len, sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
-/* s.rfind(sub): the byte index of the last sub in s, or -1 (sub "" is at s.len), as Python's. */
+/* Index of the last true lane of a nonempty comparison mask. */
+static inline int vu_last_lane(vu_b16 m) {
+#if defined(__SSE2__)
+    return 31 - __builtin_clz((unsigned)_mm_movemask_epi8((__m128i)m));
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
+    return 15 - (__builtin_clzll(bits) >> 2);
+#else
+    for (int i = 15; i > 0; --i) if (m[i]) return i;
+    return 0;
+#endif
+}
+/* Compare blocks of candidate starts from the right. For a longer
+   needle check the interior only at matching endpoints. All vector
+   loads stop at or before the last byte of the original string. */
 static int64_t vu_str_rfind(const vu_str *s, const vu_str *sub) {
     int64_t m = sub->len;
     if (m == 0) return s->len;
     if (m > s->len) return -1;
     const uint8_t *d = s->data, *t = sub->data;
-    for (int64_t i = s->len - m; i >= 0; i--) {
-        const uint8_t *p = d + i;
-        if (p[0] == t[0] && p[m - 1] == t[m - 1] && memcmp(p, t, (size_t)m) == 0) return i;
+    int64_t end = s->len - m + 1;
+    if (end >= 16) {
+        vu_b16 first = vu_b16_splat(t[0]);
+        if (m == 1) {
+            while (end >= 16) {
+                end -= 16;
+                vu_b16 mask = (vu_b16)(vu_b16_load(d + end) == first);
+                if (!vu_b16_none(mask)) return end + vu_last_lane(mask);
+            }
+        } else {
+            vu_b16 last = vu_b16_splat(t[m-1]);
+            while (end >= 16) {
+                end -= 16;
+                vu_b16 mask = (vu_b16)(vu_b16_load(d + end) == first)
+                            & (vu_b16)(vu_b16_load(d + end + m-1) == last);
+                if (vu_b16_none(mask)) continue;
+                int k = vu_last_lane(mask);
+                if (m == 2) return end + k;
+                for (; k >= 0; --k)
+                    if (mask[k] && vu_mem_eq(d + end + k + 1, t + 1, (size_t)m-2)) return end + k;
+            }
+        }
+    }
+    while (end > 0) {
+        const uint8_t *p = d + --end;
+        if (p[0] == t[0] && (m == 1 || (p[m-1] == t[m-1] && vu_mem_eq(p,t,(size_t)m)))) return end;
     }
     return -1;
 }
@@ -3769,12 +3806,43 @@ __attribute__((unused)) static int64_t vu_count_rank(const vu_str *k, int64_t a,
     int64_t rb = r->tab[b >> 6] + vu_count_byte(k->data + (b & ~(int64_t)63), b & 63, c);
     return rb - ra;
 }
+/* Count all starts at once only if no two matches can overlap.
+   Use at most 255 blocks per byte accumulator, including dense input. */
+static inline int64_t vu_count_short(const uint8_t *p, int64_t n, const uint8_t *t, int m) {
+    vu_b16 a = vu_b16_splat(t[0]), b = vu_b16_splat(t[1]);
+    vu_b16 c = vu_b16_splat(m >= 3 ? t[2] : 0), d = vu_b16_splat(m == 4 ? t[3] : 0);
+    int64_t starts = n - m + 1, count = 0;
+    while (starts >= 16) {
+        int64_t blocks = starts / 16;
+        if (blocks > 255) blocks = 255;
+        vu_b16 acc = vu_b16_splat(0);
+        for (int64_t i = 0; i < blocks; i++, p += 16) {
+            vu_b16 hit = (vu_b16)(vu_b16_load(p) == a) & (vu_b16)(vu_b16_load(p+1) == b);
+            if (m >= 3) hit &= (vu_b16)(vu_b16_load(p+2) == c);
+            if (m == 4) hit &= (vu_b16)(vu_b16_load(p+3) == d);
+            acc -= hit;
+        }
+        starts -= 16 * blocks;
+        count += vu_b16_sum(acc);
+    }
+    for (; starts > 0; --starts, ++p) count += memcmp(p, t, (size_t)m) == 0;
+    return count;
+}
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
    as in Python. */
 static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return vu_char_count(s) + 1;
     int64_t n = 0;
     if (sub->len == 1) return vu_count_byte(s->data, s->len, sub->data[0]);
+    if (s->len >= 64 && sub->len <= 4) {
+        const uint8_t *t = sub->data;
+        /* Unequal endpoints rule out a one-byte border and a
+           one-byte shift. For length four also exclude ABAB. */
+        if (sub->len == 2 && t[0] != t[1]) return vu_count_short(s->data, s->len, t, 2);
+        if (sub->len == 3 && t[0] != t[2]) return vu_count_short(s->data, s->len, t, 3);
+        if (sub->len == 4 && t[0] != t[3] && (t[0] != t[2] || t[1] != t[3]))
+            return vu_count_short(s->data, s->len, t, 4);
+    }
     for (int64_t i = 0; i + sub->len <= s->len;) {
         const void *p = vu_memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
         if (!p) break;
@@ -3910,6 +3978,17 @@ static bool vu_startswith(const vu_str *s, const vu_str *p) {
 static bool vu_endswith(const vu_str *s, const vu_str *p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data + (s->len - p->len), p->data, (size_t)p->len) == 0);
 }
+/* Keep the one-byte split inline. For longer delimiters reuse the
+   substring search, which switches filters on repeated false matches. */
+static inline int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
+    if (sep->len > s->len - i) return s->len;
+    const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
+    if (!hit) return s->len;
+    if (sep->len == 1 || vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
+    i = hit - s->data + 1;
+    hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
+    return hit ? (int64_t)(hit - s->data) : s->len;
+}
 /* split: one piece per call. sep NULL splits on runs of whitespace and skips empty pieces (like
    Python's s.split()); otherwise every occurrence of sep separates (s.split(sep)). *pos starts at 0
    and is -1 once the last piece has been returned. */
@@ -3925,19 +4004,9 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         return true;
     }
     if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
-    int64_t j = i;
-    const uint8_t *hit = NULL;
-    while (j + sep->len <= s->len) {
-        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
-        if (!hit) break;
-        j = hit - s->data;
-        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
-        hit = NULL;
-        j++;
-    }
-    int64_t end = hit ? j : s->len;
+    int64_t end = vu_split_end(s, sep, i);
     *out = vu_str_piece(s, i, end - i);
-    *pos = hit ? end + sep->len : -1;
+    *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
 /* let parts = s.split(...): the same pieces as views of s's bytes (cap -1, never freed); the
@@ -3954,19 +4023,9 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         return true;
     }
     if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
-    int64_t j = i;
-    const uint8_t *hit = NULL;
-    while (j + sep->len <= s->len) {
-        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
-        if (!hit) break;
-        j = hit - s->data;
-        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
-        hit = NULL;
-        j++;
-    }
-    int64_t end = hit ? j : s->len;
+    int64_t end = vu_split_end(s, sep, i);
     *out = (vu_str){s->data ? s->data + i : NULL, end - i, -1};
-    *pos = hit ? end + sep->len : -1;
+    *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
 /* No piece list for text.split(...).len. Count non-overlapping delimiters
