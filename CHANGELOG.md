@@ -50,6 +50,11 @@ found nothing. Quick and optimized builds print the same as before, AddressSanit
 clean, no C warnings, every refusal unchanged; run_quick over 382 copy, loop, move, match, enum,
 own and tree tests passed. Not run: the full gate.
 
+A Str taken this way (a consumed loop's element or a Str field of it, a match binding) passed to an
+`own` Str parameter at its last use moves too, where it was copied: 12 copies to 8 in
+tests/targeted/5834_take_own_str (twice in a row, if/else arms, used after, a loop inside another);
+same output, sanitizers clean; run_quick over 239 take, own, Str, copy and match tests passed.
+
 ## A for loop at its list's last use consumes the list
 
 `for x in xs` where the loop is `xs`'s last use (a local list, not mentioned again in its block nor
