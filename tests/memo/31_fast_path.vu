@@ -1,0 +1,54 @@
+# attack: a Str function whose nested scans sit behind a fast path most calls take (one byte scan,
+# then `if ascii: return s.len`): not cached by default, a lookup costing as much as that scan; one
+# whose loop before its early exit makes strings each pass (split, lower) still is
+# memo: 
+# cached: tag_ok
+fn cp_width(c: Int) -> Int:
+  if c >= 0x1100 and c <= 0x115F: return 2
+  if c >= 0x2E80 and c <= 0xA4CF: return 2
+  if c >= 0x1F300 and c <= 0x1F64F: return 2
+  return 1
+
+fn width(s: Str) -> Int:
+  var ascii = true
+  for i in 0..s.len:
+    if int(s[i]) >= 128:
+      ascii = false
+      break
+  if ascii: return s.len
+  var w = 0
+  let cs = s.codes()
+  var i = 0
+  var prev = false
+  while i < cs.len:
+    let c = cs[i]
+    i += 1
+    if c == 0x200D and prev:
+      if i < cs.len: i += 1
+      while i < cs.len and (cs[i] == 0xFE0F or (cs[i] >= 0x1F3FB and cs[i] <= 0x1F3FF)): i += 1
+      continue
+    if c == 0xFE0F: continue
+    let cw = cp_width(c)
+    w += cw
+    prev = cw == 2
+  return w
+
+fn tag_ok(input: Str) -> Bool:
+  let low = input.lower()
+  for g in "en-gb-oed,i-ami,i-bnn,i-default,zh-min-nan".split(","):
+    if g.lower() == low: return true
+  var n = 0
+  for c in low.codes():
+    for k in 0..low.len:
+      if c == int(low[k]): n += 1
+  return n % 2 == 0
+
+fn main():
+  var t = 0
+  var ok = 0
+  for i in 0..20000:
+    let s = "name_{i % 50}"
+    t += width(s)
+    if tag_ok("EN-{i % 7}"): ok += 1
+  t += width("héllo")
+  print("{t} {ok}")

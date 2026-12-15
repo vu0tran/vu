@@ -989,6 +989,12 @@ static inline bool vu_blk_wanted(void) {
     return L->nstarted > 1 || __atomic_load_n(&L->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&L->rhead, __ATOMIC_RELAXED) ||
            vu_blk_always;
 }
+/* Whether a task of this thread is ready to run now: one that could use the thread while a call made
+   here waits (vu_fs_read: a short call is made in place when none is) */
+static inline bool vu_blk_others_ready(void) {
+    vu_loop *L = vu_my;
+    return __atomic_load_n(&L->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&L->rhead, __ATOMIC_RELAXED);
+}
 /* Runs fn(arg) on a blocking-call thread; the current task waits meanwhile. */
 static void vu_blk_run(void (*fn)(void *), void *arg) {
     vu_task *t = vu_cur_task;

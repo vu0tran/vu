@@ -1,0 +1,45 @@
+# attack: a consumed loop's element field, or a match binding, passed to an own Str parameter at its last use moves (twice in a row, in if/else, used after; a loop inside another isn't a take)
+# expect: output name-long-enough-0,name-long-enough-0,tag-0,name-long-enough-1,name-long-enough-1,tag-1,name-long-enough-2,name-long-enough-2,tag-2,name-long-enough-0,tag-1,tag-1,x,p,q,pq,name-long-enough-0,name-long-enough-1,name-long-enough-0,name-long-enough-1
+type R:
+  name: Str
+  tag: Str
+
+type T:
+  leaf(s: Str)
+  pair(a: Str, b: Str)
+
+fn keep(own s: Str, var out: [Str]):
+  out.push(s)
+
+fn mk(n: Int) -> [R]:
+  var rs: [R] = []
+  for i in 0..n: rs.push(R("name-long-enough-{i}", "tag-{i}"))
+  return rs
+
+fn main():
+  var out: [Str] = []
+  let rs = mk(3)
+  for r in rs:
+    keep(r.name, &out)
+    keep(r.name, &out)
+    keep(r.tag, &out)
+  for r in mk(2):
+    if r.tag == "tag-0":
+      keep(r.name, &out)
+    else:
+      keep(r.tag, &out)
+      out.push(r.tag)
+  var ts: [T] = [leaf("x"), pair("p", "q")]
+  for t in ts:
+    match t:
+      leaf(s): keep(s, &out)
+      pair(a, b):
+        keep(a, &out)
+        keep(b, &out)
+        out.push(a + b)
+  var outer = 0
+  let keepme = mk(2)
+  while outer < 2:
+    for r in keepme: keep(r.name, &out)
+    outer += 1
+  print(",".join(out))

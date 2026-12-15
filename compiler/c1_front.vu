@@ -2646,6 +2646,11 @@ fn pm_math_cost(e: Node) -> Int:
     if cost >= 6: break
   return cost
 
+fn pm_copy_idiom(e: Node) -> Bool:
+  for s in 0..2:
+    if empty_text(e.kids[s]) and (e.kids[1 - s].k == "name" or e.kids[1 - s].k == "field"): return true
+  return false
+
 fn pm_work(e: Node, outs: [Str]) -> Bool:
   let k = e.k
   # Indirect gathers over a frontier can stall on scattered memory.
@@ -2656,7 +2661,8 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
   if k == "str":
     for x in e.kids:
       if x.k != "text": return true
-  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str"): return true
+  # (x + "", the way Vu code copies a Str, is no work of its own: at x's last use it is a move)
+  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str") and not pm_copy_idiom(e): return true
   if k == "call" and e.kids.len > 0:
     let c = e.kids[0]
     # A single cheap builtin generally cannot pay for a worker. Count
@@ -2668,6 +2674,34 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
     if not cheap: return true
   for x in e.kids:
     if pm_work(x, outs): return true
+  return false
+
+# Whether every pass of body pushes exactly one value onto out: one out.push(x) among the body's own
+# statements (not under an if or a loop), out not named anywhere else, and nothing that leaves a pass
+# early (continue, break, return, fail, a ? or an else that may). A panic stops the program.
+fn pm_once(body: Node, out: Str) -> Bool:
+  if body.k != "block": return false
+  var tops = 0
+  for st in body.kids:
+    if st.k == "exprstmt" and st.kids.len == 1 and pm_is_push(st.kids[0], out): tops += 1
+  return tops == 1 and pm_names(body, out) == 1 and not pm_leaves(body)
+
+fn pm_is_push(e: Node, out: Str) -> Bool:
+  if e.k != "call" or e.kids.len != 2 or e.kids[1].flag: return false
+  let f = e.kids[0]
+  return f.k == "field" and f.name == "push" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == out
+
+fn pm_names(e: Node, out: Str) -> Int:
+  var n = 0
+  if e.k == "name" and e.name == out: n = 1
+  for k in e.kids: n += pm_names(k, out)
+  return n
+
+fn pm_leaves(e: Node) -> Bool:
+  let k = e.k
+  if k == "continue" or k == "break" or k == "return" or k == "fail" or k == "try" or k == "orelse" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  for x in e.kids:
+    if pm_leaves(x): return true
   return false
 
 # The parallel form (else block of the wrapper).
@@ -2712,7 +2746,16 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   var eb = anode("block", line)
   eb.kids.push(alet(lo, false, a0, line))
   eb.kids.push(alet(hi, false, b0, line))
+  # (an output pushed exactly once a pass, pm_once: out reserved once, each chunk pushing into its own
+  # slice of it, parmap__window, and the join only counting them; not a copy of every element, nor a
+  # second buffer the size of the whole output alive at the join)
+  var once: [Bool] = []
   for j in 0..outs.len:
+    once.push(pm_once(body, outs[j]))
+    if once[j]:
+      var pz = anode("exprstmt", line)
+      pz.kids.push(pm_call("parmap__presize", [an(outs[j], line), ab("-", an(hi, line), an(lo, line), line)], line))
+      eb.kids.push(pz)
     eb.kids.push(alet(ps[j], true, pm_call("parmap__parts", [an(outs[j], line), an(nch, line)], line), line))
   var pl = anode("range", line)
   pl.name = c
@@ -2729,7 +2772,8 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   cut.kids.push(cutb)
   pb.kids.push(cut)
   for j in 0..outs.len:
-    pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
+    if once[j]: pb.kids.push(alet(qs[j], true, pm_call("parmap__window", [an(outs[j], line), ab("-", an(clo, line), an(lo, line), line), ab("-", an(chi, line), an(clo, line), line)], line), line))
+    else: pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
   let renamed = pm_copy(&p, stripped, outs, qs, true)
   pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), renamed))
   for j in 0..outs.len:
@@ -2738,7 +2782,7 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   eb.kids.push(pl)
   for j in 0..outs.len:
     var js = anode("exprstmt", line)
-    js.kids.push(pm_call("parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
+    js.kids.push(pm_call("parmap__wjoin" if once[j] else "parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
     eb.kids.push(js)
   sel.kids.push(eb)
   outer.push(sel)

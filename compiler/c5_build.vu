@@ -7081,7 +7081,10 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
     if memo_str_rec(body, name, f.params, sk): return ""
     # Expensive nested scans of short names. The existing adaptive
     # cache bypasses long keys and abandons low-hit workloads.
-    if sk.len == 1 and f.params.len == 1 and f.params[0].ty == "Str" and (f.ret == "Bool" or f.ret == "Int") and memo_work(body) >= 10000: return ""
+    # (the work up to the body's first early exit: a fast path in front, `if ascii: return s.len` after
+    # one scan, is what most calls take, and a lookup, hashing and comparing the whole key, costs as
+    # much as that scan; vuprettier's width_of, cached so, made the whole program 7% slower)
+    if sk.len == 1 and f.params.len == 1 and f.params[0].ty == "Str" and (f.ret == "Bool" or f.ret == "Int") and memo_work(body) >= 10000 and memo_work_head(body) >= 10000: return ""
     return "auto: a Str, and no recursion on a different one"
   if names_call(body, name): return ""
   # (or calls itself through others: a(n) calling b(n - 1) calling a(n - 2), which repeats as much)
@@ -7168,6 +7171,42 @@ fn memo_strs(f: FnInfo) -> Bool:
 # About how many loop passes e makes: a range with literal bounds its count, any other loop 1,000 (its
 # count isn't known), times the passes of the loops inside; 0 without loops. Mandelbrot's inside(),
 # 10 x 5 passes, isn't worth a lookup; a loop to n may be.
+# memo_work of a body's statements up to and including the first that may return early (an if, or a
+# match, with a return in one of its blocks): what a call does before it can leave.
+fn memo_work_head(body: Node) -> Int:
+  var w = 0
+  for st in body.kids:
+    w += memo_work_c(st)
+    if w >= 1000000: return 1000000
+    if st.k == "return": return w
+    if (st.k == "if" or st.k == "match") and has_return(st): return w
+  return w
+
+# memo_work with each call (a function's or a method's: s.lower(), s.split(","); not a conversion,
+# int(s[i])) counted as 20 steps:
+# a loop comparing bytes is cheap next to a lookup, one making strings isn't
+fn memo_work_c(e: Node) -> Int:
+  var inner = 0
+  for k in e.kids: inner += memo_work_c(k)
+  if e.k == "call" and not (e.kids.len > 0 and e.kids[0].k == "name" and has_str(["int", "float", "byte", "ord", "chr", "len", "min", "max", "abs", "bool"], e.kids[0].name)): inner += 20
+  if e.k == "range" or e.k == "while" or e.k == "each":
+    var n = 1000
+    if e.k == "range" and e.kids.len >= 3 and e.kids[0].k == "int" and e.kids[1].k == "int" and not e.kids[0].big and not e.kids[1].big:
+      n = e.kids[1].ival - e.kids[0].ival
+      if n < 1: n = 1
+    if inner < 1: inner = 1
+    if n * inner > 1000000: return 1000000
+    return n * inner
+  if inner > 1000000: return 1000000
+  return inner
+
+fn has_return(e: Node) -> Bool:
+  if e.k == "return" or e.k == "fail": return true
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  for k in e.kids:
+    if has_return(k): return true
+  return false
+
 fn memo_work(e: Node) -> Int:
   var inner = 0
   for k in e.kids: inner += memo_work(k)

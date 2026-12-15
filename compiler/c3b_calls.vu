@@ -705,6 +705,31 @@ fn dbl_code(var g: G, e: Node) -> Str:
     return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
   return "((double)(" + value(&g, e, "Int").code + "))"
 
+# Whether value code vc moves (VU_MV) a variable that place code pc reads: xs[r.i] = r, or
+# groups[r.city].push(r), where the move zeroes r before the place is worked out, and the value went
+# to xs[0] (or a panic: key not found). The place's address is then taken first.
+fn mv_hits(vc: Str, pc: Str) -> Bool:
+  var at = vc.find("VU_MV(", 0)
+  while at >= 0:
+    var e = at + 6
+    while e < vc.len and c_ident_byte(vc[e]): e += 1
+    if e > at + 6:
+      let id = vc[at + 6..e]
+      var k = pc.find(id, 0)
+      while k >= 0:
+        let before = k == 0 or not c_ident_byte(pc[k - 1])
+        let after = k + id.len >= pc.len or not c_ident_byte(pc[k + id.len])
+        if before and after: return true
+        k = pc.find(id, k + 1)
+    at = vc.find("VU_MV(", e)
+  return false
+
+fn c_ident_byte(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+fn pm_wscalar(t: Str) -> Bool:
+  return t == "[Int]" or t == "[Byte]" or t == "[Bool]"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -732,6 +757,9 @@ fn push(var g: G, e: Node) -> CT:
   if fused.startswith("^"):
     # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
     return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
+  if mv_hits(code, p.code):
+    let lp = tmp(&g)
+    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(" + lp + ", " + tv + "); }})", "~void")
   return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
@@ -977,7 +1005,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "shared": c = "VU_SHUP(" + r.p.code + ")"   # another handle to the same value
           elif tkind(g, pt) == "memo": c = "vu_memo_share(" + r.p.code + ")"   # another handle to the same Memo
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
-          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
+          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p) and not str_take(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
           else:
             def_idx.push(j)
             def_place.push(copy_place(r.p))
@@ -1893,6 +1921,47 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__empty":
     let t = probe_type(&g, e.kids[1].kids[0])
     return CT("((" + ct(g, t) + "){{0}})", t)
+  if n == "parmap__presize":
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let c = value(&g, e.kids[2].kids[0], "Int")
+    # (bounded as every presize is, VU_PRESIZE: a loop of 2^40 passes stopped by a panic in its sixth
+    # mustn't ask for room for all of them; with no room, the chunks fill lists of their own)
+    if pm_wscalar(po.ty): return CT("((void)0)", "~void")
+    return CT("VU_PRESIZE_" + mg(g, po.ty) + "(" + po.code + ", " + c.code + ")", "~void")
+  if n == "parmap__window":
+    # (chunk's slice of out, reserved by parmap__presize: a list with no buffer of its own, its capacity
+    # exactly the pushes its passes make, so none grows it; parmap__wjoin counts it, never frees it)
+    let t = probe_type(&g, e.kids[1].kids[0])
+    # (an [Int], [Byte] or [Bool] may be kept narrow or as bits, which a slice of out can't follow:
+    # an ordinary chunk list, which parmap__wjoin then copies as parpipe__join does)
+    if pm_wscalar(t): return CT("((" + ct(g, t) + "){{0}})", t)
+    let po = place(&g, e.kids[1].kids[0])
+    let off = value(&g, e.kids[2].kids[0], "Int")
+    let c = value(&g, e.kids[3].kids[0], "Int")
+    let ov = tmp(&g)
+    let nv = tmp(&g)
+    # (only where out has room for the chunk: parmap__presize may have left it to the pushes)
+    return CT("({{ int64_t " + ov + " = " + off.code + "; int64_t " + nv + " = " + c.code + "; ((" + po.code + ").cap - (" + po.code + ").len >= " + ov + " + " + nv + ") ? ((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + " + ov + ", .len = 0, .cap = " + nv + "}}) : ((" + ct(g, t) + "){{0}}); }})", t)
+  if n == "parmap__wjoin" and not pm_wscalar(probe_type(&g, e.kids[1].kids[0])):
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let pp = place(&g, e.kids[2].kids[0])
+    let d = tmp(&g)
+    let ps = tmp(&g)
+    let k = tmp(&g)
+    let s = tmp(&g)
+    let et = ct(g, inner_of(po.ty))
+    # (in order: a window, at out's end, is counted; a chunk's own list, made where out had no room,
+    # is copied on and freed, as parpipe__join does. Windows come first: a chunk's slice starts
+    # further on than the one before it.)
+    var c = "({{ " + ct(g, po.ty) + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; "
+    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ " + ct(g, po.ty) + " *" + s + " = &" + ps + "->data[" + k + "]; "
+    c += "if (" + s + "->data && " + s + "->data == " + d + "->data + " + d + "->len) {{ if (" + s + "->len != " + s + "->cap) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); " + d + "->len += " + s + "->len; }} "
+    c += "else if (" + s + "->len) {{ vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + s + "->len, {lnc(e.line)}); memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); }} "
+    c += "else if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); "
+    c += s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
+    return CT(c, "~void")
   if n == "parmap__parts":
     let t = probe_type(&g, e.kids[1].kids[0])
     let tt = reg(&g, "[" + t + "]")
@@ -1913,7 +1982,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   let k = tmp(&g)
   let s = tmp(&g)
   # (parpipe__join: every part, P[0] too, since a pipeline's chunk 0 fills its own part)
-  let k0 = "0" if n == "parpipe__join" else "1"
+  let k0 = "0" if n == "parpipe__join" or n == "parmap__wjoin" else "1"
   var c = "({{ " + lt + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; int64_t " + t + " = 0; "
   c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
   c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {lnc(e.line)}); "
@@ -3498,6 +3567,14 @@ fn cp_last(var g: G, e: Node) -> Int:
 
 # A for loop's element whose list the loop consumes (each_take), at its last use in the loop's own
 # body (in it or in an if or match block in it, not in a loop inside it), not moved or borrowed.
+# Whether Str place p is a take (a consumed loop's element or a given-up match's binding, or a Str
+# field of one) at its last use: move_place moves it out.
+fn str_take(g: G, p: Place) -> Bool:
+  let v = p.root
+  if v < 0 or p.ro or g.vars[v].kind != "ref" or g.vars[v].take <= 0: return false
+  if not p.is_name and not take_fld(g, p): return false
+  return take_last(g, v, g.vars[v].name)
+
 fn take_last(g: G, v: Int, name: Str) -> Bool:
   if g.vars[v].take <= 0 or g.vars[v].take != g.loops.len + 1 or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
   if g.rest.len == 0 or g.scopes.len == 0 or not g.rest[g.rest.len - 1].br: return false
@@ -3516,10 +3593,21 @@ fn dead_after(g: G, name: Str, v: Int) -> Bool:
   var own = false
   var ri = g.rest.len - 1
   while ri >= 0 and g.rest[ri].si >= sv:
-    if not (name in g.rest[ri].want) or g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+    # (a frame of a block inside v's: the name is an outer local there, followed in olast and ocur)
+    var cur = 0
+    if name in g.rest[ri].want:
+      if g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].cur.get(name, 0)
+    elif g.rest[ri].si > sv and g.rest[ri].otrack and name in g.scopes[sv].vars:
+      if g.rest[ri].olast.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].ocur.get(name, 0)
+    else: return false
+    # (a frame around the innermost one whose statement is a loop runs the code inside it again: the
+    # list consumed on the first pass would be empty on the next)
+    if ri < g.rest.len - 1 and not g.rest[ri].br and not g.rest[ri].pw: return false
     # (a block's frame inside this one: its statement's other mentions are in an if's or match's
     # conditions or other branches, ifm, or an auto-parallel wrapper's chunks, pw)
-    if g.rest[ri].cur.get(name, 0) > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
+    if cur > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
     if g.rest[ri].si == sv: own = true
     ri -= 1
   return own

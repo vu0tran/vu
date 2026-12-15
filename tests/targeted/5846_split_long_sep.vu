@@ -1,0 +1,21 @@
+# attack: split with separators of one, two and three bytes after the one-byte case was kept inline and the rest moved out of line: false first-byte matches before a real one, runs of the separator, a separator longer than the text, an empty text, CR LF with a lone CR
+# expect: output a|b:c||d: / 8 / |a-b|-c|| / ab|| / 1 1 / 1,2,1,0
+fn main():
+  var said: [Str] = []
+  let a = "a::b:c::::d:"
+  said.push("|".join(a.split("::")))
+  let b = "x,y,,z,"
+  var n = 0
+  for p in b.split(","): n += p.len + 1
+  said.push("{n}")
+  let c = "--a-b---c----"
+  said.push("|".join(c.split("--")))
+  let d = "abcabcab"
+  said.push("|".join(d.split("cab")))
+  let e = ":"
+  said.push("{e.split("::").len} {"".split(",").len}")
+  let f = "a\r\nb\r\r\nc\r\n"
+  var ls: [Str] = []
+  for p in f.split("\r\n"): ls.push("{p.len}")
+  said.push(",".join(ls))
+  print(" / ".join(said))

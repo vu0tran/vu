@@ -7,6 +7,170 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: one-byte splits ran 15% more instructions after #137
+
+A comparison of bench/workloads built with the compiler of December 9 (vknip-v0.1.6's) and with
+main found csvroll at 2.97G instructions against 2.57G. Bisecting main's merges put it on #137, which
+replaced split's inline search with a helper, vu_split_end, that also held the multi-byte path (a
+vu_mem_eq and a vu_memmem): clang stopped inlining the helper, and every `split(",")` piece paid a
+call and the longer path's setup. The multi-byte part is now a function of its own
+(vu_split_end_long, noinline), and the one-byte search stays inline (always_inline): csvroll 2.59G,
+the same output. #137's text benchmark cases (CR LF, "::", "--" and "," splits) run in the same
+instructions or fewer than with main. Test 5846 (separators of one to three bytes, false
+first-byte matches, runs, a separator longer than the text, an empty text); run_text.py 3594/3594;
+run_quick split, text, rfind and count: 91 passed.
+
+## A task's read of a regular file is made in place when no other task is ready
+
+Since blocking calls moved to threads of their own (0ba4900d), every `fs.read` and `fs.exists` from a
+task that shares its thread with others was handed to a blocking-call thread and waited for, a few
+microseconds each. A program reading thousands of files from tasks paid it on every one: vknip
+(knip/vknip.vu from main), built with main's compiler, ran slower than the same source built with
+the compiler of its last release (vknip-v0.1.6): on a TypeScript monorepo of 38,833 source files (not counting node_modules), 2.42 s
+against 2.25 s median wall time at the default thread count, 49.36G against 46.35G instructions on
+one thread. Neither call waits on another task when the path is a regular file, so the hand-off
+buys nothing unless another task of the thread can run meanwhile: `fs.read` now reads a regular file
+of up to VU_READ_HERE (1 MB) in place when no task of its thread is ready to run
+(vu_blk_others_ready); a bigger file, which would hold the thread's other tasks, a FIFO, a device,
+a path it can't open, and any read while another task is ready are still handed off. `fs.exists` (a
+stat) always runs in place.
+
+Always reading in place was the first version: vknip gained, but vlint, whose tasks each read a
+file in turn, lost the overlap of its reads (opening a file costs about 25 us on this Mac) and went
+from 2.55 s to 3.35 s on one thread. With the rule, wall time (3 runs each, identical output):
+
+| | 1 thread | default threads |
+|---|---|---|
+| vlint, always handed off (main) | 2.55 s | 1.05 s |
+| vlint, always in place | 3.35 s | 1.07 s |
+| vlint, in place when none ready | 2.57 s | 1.06 s |
+| vknip, always handed off (main) | 4.70 s | 2.50 s |
+| vknip, always in place | 4.50 s | 2.26 s |
+| vknip, in place when none ready | 4.46 s | 2.24 s |
+
+Attacks: the first version opened the path (with O_NONBLOCK) to look at it, and test 5804 caught
+it, exiting with SIGPIPE: opening a FIFO, even without blocking, makes this side its reader, so a
+writer waiting in its own open went on and wrote to the pipe once it was closed. The type now comes
+from stat, before any open; a path replaced between the stat and the open is read from that open on
+a blocking-call thread. Test 5841: 200 small files read by tasks beside 40 FIFO readers, a 2 MB file
+(handed off), a missing and an empty file, fs.exists on each kind, a FIFO main reads after a task
+started writing it; AddressSanitizer/UBSan clean. run_quick over blk, fs_, read_, fifo, exists, task,
+spawn and chan: 126 passed, twice, with the final rule.
+
+## Parallel maps write into their output's buffer
+
+A loop the compiler runs as a parallel map (`for x in xs: out.push(f(x))`, parmap_wrap) built each
+4096-pass chunk's results in a list of its own, then reserved `out` for all of them and copied them
+in: the elements were held twice at the join, and each chunk allocated and grew its own list. When a
+pass pushes onto `out` exactly once (pm_once in c1_front.vu: one `out.push` among the body's own
+statements, `out` named nowhere else, nothing that leaves a pass early), `out` is now reserved once
+(parmap__presize), each chunk's list is a window onto its own slice of `out` with exactly the
+capacity its passes fill (parmap__window: no buffer of its own, so no push grows it), and the join
+only adds the lengths, stopping the program if a chunk filled its window other than exactly
+(parmap__wjoin). [Int], [Byte] and [Bool] outputs, which may be kept narrow or as bits, are copied
+as before. 1M short strings from such a loop: 67.9 MB to 41.5 MB peak (-39%), 188.6M to 164.6M
+instructions (-13%), on 1 and 10 threads alike. vlint (287 such loops, mostly small outputs) and
+vuprettier (9): instructions and memory unchanged within noise, identical output; the
+bench/workloads programs unchanged (their big lists come from loops that aren't parallel maps).
+Attacks (test 5838): an output with items before the loop, a loop over a list, two outputs (one
+pushed under an if, copied as before), struct and nested-list elements, an [Int] output, a panic in
+a chunk (the same message and exit as before); AddressSanitizer/UBSan clean, ThreadSanitizer on 8
+threads 3 runs clean. run_quick over 368 par, map, pipe, push, auto and chunk tests passed;
+run_mt.sh 135/135.
+
+The full targeted run then found one: test 3901 (a 2^40-pass loop stopped by a panic at its sixth
+pass) asked for room for every pass, past VU_PRESIZE_MAX. parmap__presize now goes through the same
+bounded VU_PRESIZE as every other presize, a chunk gets a window only where `out` has room for its
+slice, and the join copies on (and frees) a chunk's own list where it hadn't (test 5840: an output
+reserved short, and 800,000 88-byte structs past the bound).
+
+## `x + ""` at a consumed element's last use is a move
+
+`x + ""` is how Vu code copies a Str. On the element of a loop that consumes its list (the list's
+last use), it is now a move, as `copy(x)` and passing `x` to an own parameter already were. Three
+things kept it from applying:
+
+- `dead_after` read a name only in the frames of the block declaring it: a loop inside an if's block
+  (or a parallel map's form of the loop) didn't know whether the list was used after the if. Each
+  block's frame now also follows the locals of the blocks around it (Rest.olast and ocur, counted in
+  the same walk), read only by dead_after. A frame around the loop whose statement runs more than
+  once (a while or for) refuses.
+- A parallel map's choice between its chunks and the loop as written is a `likely` if, which wasn't
+  counted as an if (its condition mentions the list as well).
+- `x + ""` counted as work worth running in parallel (string building), so such loops became
+  parallel maps whose chunks copy each element anyway. The copy idiom (pm_copy_idiom) no longer
+  counts.
+
+Quicksort of 1M strings that partitions with `lo.push(x + "")` over owned lists: 4.17G to 2.70G
+instructions (-35%), 116 MB to 84 MB peak, the same as writing the moves by hand, and output
+identical to the Go version's. vlint: 109 fewer Str copies and 57 fewer moves in its C, 38.39G to
+36.97G instructions (-3.7%) on one thread, identical output; vuprettier: 2 fewer copies. Attacks
+(test 5839): loops in a plain if, an if inside an if, a match arm, the parallel map's form; a while
+and a for around the loop (copied: each pass reads the list again), the list read after the if
+(copied); AddressSanitizer/UBSan clean.
+
+## Fix: a value moved into a place that its own fields pick (wrong element, wrong map group)
+
+`groups[r.city].push(r)`, `xs[r.i] = r`, `b.items[r.i] = r` and `ls[r.i].push(r)` moved `r` (zeroing
+it) before working out the place, so the place read the zeroed fields: the record went to `xs[0]`, or
+to the `""` group, or the program panicked with "key not found" for a key it had just inserted. Every
+compiler back to October did this (checked with the oldest kept, vuc.old-oct28); found writing a
+record-grouping program to compare with Go. Map assignment (`m[r.k] = r`) was never affected: the
+checker refuses it. Now, when the value's C moves a variable the place's C reads (mv_hits in
+c3b_calls.vu), the place's address is taken first; nothing else changes order. Tests 5844, 5845 and 5837
+(each fails before: a panic, or wrong elements silently); round 2 tried an Int-keyed map's list, a
+grid `grid[r.i][r.j] = r`, a field of an element `hs[r.i].r = r`, an `own` parameter and a nested
+field as the key: all right, sanitizers clean, no C warnings. run_quick over 264 push, assign, move,
+index and map tests passed.
+
+## Caching by default: not a function behind a fast path
+
+#133 caches by default a function of one Str returning an Int or Bool whose body does nested scans
+(memo_work 10,000 or more). vuprettier's width_of is such a function on paper, but nearly every
+call takes its fast path (one scan for a byte over 127, then `if ascii: return s.len`), and a
+lookup, hashing and comparing the whole key, costs as much as that scan: cached so, vuprettier
+ran 7% more instructions than before #133 (147.0G against 137.4G on a corpus of 9,914 files, measured
+by building it with each compiler from #132 on; 1.7G of the rest is #133's interning of copied
+strings of 17 to 32 bytes, kept). Now the rule also counts the work up to the body's first early
+exit (memo_work_head: an if or match with a return in it), each call there but a conversion counted
+as 20 steps, and caches only when that is 10,000 or more as well: a scan comparing bytes in front
+doesn't qualify, one that splits and lowercases a table each pass does (vlint's valid_tag). It only
+removes functions from what #133 caches: vlint's cached functions are the same 28; vuprettier's
+width_of is no longer cached, 147.0G to 139.1G (-5.4%), the same output. Test: tests/memo/31_fast_path
+(fails before: width cached). run_memo 31/31.
+
+## Enum trees consumed: match on a dead local, loops over its bindings
+
+Two more cases for the takes of the consuming loops above. A `match` on a local or an `own`
+parameter that nothing mentions after it (dead_after) gives its bindings up as a temporary's are:
+a `Str` binding passed on, or `copy(b)`, at its last use is moved out. And a `for` loop over such a
+binding's list at its last use consumes the list. Together they let a pass that owns an enum tree
+hand every node on instead of copying it:
+
+```
+fn flat(own x: Doc, var out: [Str]):
+  match x:
+    DText(s): out.push(s)
+    DCat(xs):
+      for y in xs: flat(copy(y), &out)
+```
+
+Measured (M1 Max, instructions retired, against the compiler without these two; same output): a Doc
+tree of 0.6M leaves flattened as above, 1.336G and 90 MB before, 0.239G (-82%) and 65 MB (-28%)
+after. What compiles is unchanged.
+
+Attack round (5842): an own parameter's enum tree flattened, a borrowed parameter's (copied), a local
+matched then used after (copied), a binding's list read after its loop in one arm and not the other,
+a match in an outer loop over a local declared outside it (copied), a Str binding of a dead local:
+found nothing. Quick and optimized builds print the same as before, AddressSanitizer/UBSan/LSan
+clean, no C warnings, every refusal unchanged; run_quick over 382 copy, loop, move, match, enum,
+own and tree tests passed. Not run: the full gate.
+
+A Str taken this way (a consumed loop's element or a Str field of it, a match binding) passed to an
+`own` Str parameter at its last use moves too, where it was copied: 12 copies to 8 in
+tests/targeted/5843_take_own_str (twice in a row, if/else arms, used after, a loop inside another);
+same output, sanitizers clean; run_quick over 239 take, own, Str, copy and match tests passed.
+
 ## A for loop at its list's last use consumes the list
 
 `for x in xs` where the loop is `xs`'s last use (a local list, not mentioned again in its block nor
