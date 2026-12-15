@@ -1,0 +1,66 @@
+fn score(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    for j in 0..s.len:
+      if s[i] == s[j]: n = (n * 3 + 1) % 100003
+  return n
+
+fn lookup(files: [Str], needles: [Str]) -> Int:
+  var total = 0
+  for q in needles:
+    for i in 0..files.len:
+      if files[i].startswith(q):
+        total += i
+        break
+    for f in files:
+      if f.endswith(q):
+        total += f.len
+        break
+  return total
+
+fn probe(m: {Str: Int}, a: Str, b: Str) -> Int:
+  if a + b in m: return m.get(a + b, -1)
+  return 0
+
+fn gather(edges: [Int], values: [Int]) -> Int:
+  var out: [Int] = []
+  for i in 0..edges.len: out.push(values[edges[i]])
+  var n = 0
+  for v in out: n += v
+  return n
+
+fn cached(var cache: {Str: Str}, a: Str, b: Str, version: Int) -> Str:
+  let key = "file{version}\0" + a + "\0" + b
+  if key in cache: return cache[key] + ""
+  cache[key] = a + b
+  return "miss"
+
+fn main():
+  var files: [Str] = [""]
+  var needles: [Str] = []
+  for i in 0..128:
+    files.push("file{i}/x{i}")
+    needles.push("notfound")
+  for i in 0..128:
+    needles.push("file{i}")
+    needles.push("x{i}")
+  needles.push("")
+  let size = arg(1, 10000)
+  var edges: [Int] = []
+  for i in 0..size: edges.push(i % 3)
+  print("{lookup(files, needles)} {gather(edges, [1, 2, 3])}")
+  let a = arg(2, "RepeatedIdentifier123")
+  let b = arg(3, "tail")
+  var cache: {Str: Str} = {}
+  print(cached(&cache, a, b, 1))
+  print(cached(&cache, a, b, 1))
+  var m: {Str: Int} = {}
+  m[a + b] = 42
+  var n = 0
+  for i in 0..500:
+    var copy = a + ""
+    copy += "!"
+    if copy.len != a.len + 1: print("bad")
+    n += score(a) + probe(m, a, b)
+  let clean = ("                               " + a).strip()
+  print("{n} {clean}")

@@ -5549,6 +5549,8 @@ fn skel_ok(sk: SkelLoad, files: [Ctx], items: [[Node]], owners: [Int], pkgs: [Pk
     if files[fi].path != sk.old[fi].path or grant_of(pkgs, owners[fi]) != sk.old[fi].caps: return false
     if norm_path(files[fi].path) == sk.focus: fo = fi
     elif sk.hashes[fi] != sk.old[fi].text: return false
+  # A check without a focus can reuse only an entirely unchanged program.
+  if sk.focus == "": return true
   if fo < 0: return false
   return face_hash(files[fo].path, grant_of(pkgs, owners[fo]), files[fo].lines, items[fo], fo) == sk.old[fo].face
 
@@ -5765,6 +5767,11 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
+fn check_cache(fs: Fs, path: Str) -> IncOpts:
+  let me = fs.read(args()[0]) else ""
+  if me == "": return IncOpts({}, "", "", "")
+  return IncOpts({}, "", path, "automatic-" + sha256(me).hex())
+
 fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float, inc: IncOpts, var keep: [Node], var keep_g: [G]) -> Str:
   # Locations pack the line into LOC_BITS bits (the file into the rest: see lnum).
   # (a final newline doesn't start another line)
@@ -5779,7 +5786,29 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   let pv = os.env("VU_PARSE")
   let pmode = 1 if pv == "par" else (2 if pv == "check" else (3 if pv == "split" else 0))
   var sk = skel_begin(fs, inc, ctx.path)
+  var auto_state = IncOpts({}, "", "", "")
+  var auto_dir = ""
+  var auto_path = ""
+  if fin and not fin_write and inc.state == "" and inc.focus == "" and inc.bufs.len == 0 and os.env("VU_AUTO_CHECK") != "off":
+    var home = os.env("XDG_CACHE_HOME")
+    if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+    if home.startswith("/"):
+      auto_dir = home + "/vu/checks"
+      auto_path = auto_dir + "/" + sha256(os.env("PWD") + "\n" + ctx.path).hex()
+      if fs.exists(auto_path):
+        auto_state = check_cache(fs, auto_path)
+        var previous: [IncFile] = []
+        if auto_state.state != "" and inc_read(fs, auto_state, ctx.path, &previous) == "":
+          sk.on = true
+          for o in previous: sk.want[o.path] = o.text + ""
+          swap(&sk.old, &previous)
   var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode, inc.bufs, &sk)
+  if sk.used and not sk.redo and auto_state.state != "":
+    if os.env("VU_INC_TRACE") == "1": eprint("vu: check: incremental (unchanged dependencies)")
+    if fin_time:
+      let elapsed = 1000.0 * (os.clock() - t0)
+      eprint("vu: front end {elapsed:.1} ms")
+    exit(0)
   if sk.redo:
     # (the check won't be incremental: the program loaded again, every body parsed)
     if os.env("VU_INC_TRACE") == "1": eprint("vu: load: again, whole (the check is not incremental)")
@@ -5841,7 +5870,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   memo_setup(&g, memo)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
+  if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
+    fs.mkdir(auto_dir) else 0
+    auto_state = check_cache(fs, auto_path)
   var inc_files: [IncFile] = []
+  if auto_state.state != "": inc_files = inc_begin(fs, os, &g, items, auto_state, sk.hashes)
   if inc.focus != "" or inc.state != "": inc_files = inc_begin(fs, os, &g, items, inc, sk.hashes)
   # (the C is put together after the rewrite below, only if there is none: Round 18C)
   g.c_later = soa and check_report == "" and g.ety_on
@@ -5926,6 +5959,12 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     if inc.state != "":
       inc_save(fs, g, items, inc, &inc_files)
       fns_save(fs, g, inc)
+    if auto_state.state != "":
+      let dest = auto_state.state + ""
+      auto_state.state += "." + random_bytes(12).hex()
+      inc_save(fs, g, items, auto_state, &inc_files)
+      fs.rename(auto_state.state, dest) else 0
+      fs.remove(auto_state.state) else 0
     if fin_write: write(check_report)
     if fin_time:
       let fe = 1000.0 * (os.clock() - t0)
@@ -7040,6 +7079,9 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
       if f.params[i].ty == "Str": sk.push(i)
     if f.ret == "Str" and sk.len == 0: sk.push(-1)
     if memo_str_rec(body, name, f.params, sk): return ""
+    # Expensive nested scans of short names. The existing adaptive
+    # cache bypasses long keys and abandons low-hit workloads.
+    if sk.len == 1 and f.params.len == 1 and f.params[0].ty == "Str" and (f.ret == "Bool" or f.ret == "Int") and memo_work(body) >= 10000: return ""
     return "auto: a Str, and no recursion on a different one"
   if names_call(body, name): return ""
   # (or calls itself through others: a(n) calling b(n - 1) calling a(n - 2), which repeats as much)
@@ -7737,6 +7779,14 @@ fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts, hashes: [Str
         e.tface = o.tface + ""
     if "\t" in e.path or "\n" in e.path or "\t" in caps or "\n" in caps: why = "a file's path or grants hold a tab or a line break"
     cur.push(e)
+  if why == "" and inc.mode.startswith("automatic-") and old.len == cur.len:
+    fo = 0
+    var changed = 0
+    for i in 0..cur.len:
+      if cur[i].text != old[i].text:
+        fo = i
+        changed += 1
+    if changed > 1: why = "multiple files changed"
   if why == "" and fo < 0: why = "no focus in the program"
   if why == "" and old.len != cur.len: why = "the program's files changed"
   if why == "":

@@ -2775,6 +2775,12 @@ __attribute__((noinline)) VU_ONCE vu_str vu_str_concat(const vu_str *a, const vu
     return r;
 }
 #endif
+static inline vu_str vu_lookup_concat(uint8_t *buf, const vu_str *a, const vu_str *b) {
+    if (a->len > 128 || b->len > 128 - a->len) return vu_str_concat(a, b);
+    if (a->len) memcpy(buf, a->data, (size_t)a->len);
+    if (b->len) memcpy(buf+a->len, b->data, (size_t)b->len);
+    return (vu_str){buf,a->len+b->len,-1};
+}
 /* The first 8 bytes of an owned string's buffer (cap > 0 is the buffer's size: when it's 8 or more, all
    8 can be read, past len too), as a big-endian number with the bytes from n on cleared. */
 static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
@@ -2789,7 +2795,7 @@ static VU_AINL bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
     if (a->len != n) return false;
     const uint8_t *p = a->data, *q = (const uint8_t *)lit;
     if (n == 0) return true;
-    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
+    if (n > 16) return p == q || memcmp(p, q, (size_t)n) == 0;
     if (n >= 8) {
         uint64_t x0, y0, x1, y1;
         memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
@@ -2811,7 +2817,7 @@ static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     if (n != b->len) return false;
     if (n == 0) return true;
     const uint8_t *p = a->data, *q = b->data;
-    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
+    if (n > 16) return p == q || memcmp(p, q, (size_t)n) == 0;
     if (n >= 8) {
         uint64_t x0, y0, x1, y1;
         memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
@@ -3293,7 +3299,41 @@ static VU_AINL vu_str vu_str_dup(const vu_str *s) {
 }
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
-static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
+/* Canonicalize repeated short identifiers. Never evict published bytes:
+   cap zero means immutable process-lifetime storage. A collision always
+   falls back to copying. Only admit a candidate on a repeated fingerprint. */
+typedef struct { unsigned len; uint8_t text[32]; } vu_symbol;
+VU_G vu_symbol vu_symbols[1024];
+VU_G VU_TL uint32_t vu_recent_symbol[32];
+static inline vu_str vu_str_copy(const vu_str *s) {
+    if (s->cap == 0) return *s;
+    if ((uint64_t)s->len - 17 <= 15) {
+        unsigned n = (unsigned)s->len;
+        uint32_t h, t;
+        memcpy(&h, s->data, 4);
+        memcpy(&t, s->data+n-4, 4);
+        h = ((h * 2654435761u) ^ t ^ n) * 2246822519u;
+        vu_symbol *p = &vu_symbols[h >> 22];
+        unsigned len = __atomic_load_n(&p->len, __ATOMIC_ACQUIRE);
+        if (len == n && memcmp(p->text, s->data, n) == 0) return (vu_str){p->text,n,0};
+        if (!len) {
+            unsigned slot = h >> 27;
+            if (vu_recent_symbol[slot] != h) vu_recent_symbol[slot] = h;
+            else {
+                for (unsigned j=0; j<n; j++) {
+                    unsigned c = s->data[j];
+                    if ((c|32u)-'a' >= 26 && c-'0' >= 10 && c != '_') return vu_str_dup(s);
+                }
+                if (__atomic_compare_exchange_n(&p->len, &len, 33, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    memcpy(p->text, s->data, n);
+                    __atomic_store_n(&p->len, n, __ATOMIC_RELEASE);
+                    return (vu_str){p->text,n,0};
+                }
+            }
+        }
+    }
+    return vu_str_dup(s);
+}
 /* s lent (a lending copy's return, gen_vr_copies): a view of its bytes, never freed; static text as it is */
 static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 0) r.cap = -1; return r; }
 /* m.get(k, d)'s value lent where the result is only read (vr_get_roots): vu_str_lend, under a name
@@ -3819,7 +3859,7 @@ static inline int64_t vu_ws_skip(const uint8_t *d, int64_t i, int64_t n, bool ws
 static inline void vu_strip_ends(const uint8_t *d, int64_t n, const vu_str *chars, bool left, bool right, int64_t *pa, int64_t *pb) {
     int64_t a = 0, b = n;
     if (!chars) {
-        if (left) while (a < b && vu_is_ws(d[a])) a++;
+        if (left && a < b && vu_is_ws(d[a])) a = vu_ws_skip(d, a, b, true);
         if (right) while (b > a && vu_is_ws(d[b - 1])) b--;
     } else {
         uint64_t set[4] = {0, 0, 0, 0};
@@ -4460,7 +4500,16 @@ VU_ONCE void vu_npresize(vu_nl *l, unsigned w, uint64_t n) {
 }
 #endif
 static inline __attribute__((always_inline)) unsigned vu_nl_settle(vu_nl *l, unsigned w) {
-    return w == 3 && l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
+    /* Dense node IDs are worth packing earlier. Sample the endpoints
+       before paying for the full, exact width check. */
+    if (w != 3) return w;
+    if (l->len >= 262144 && l->len < VU_NL_MIN) {
+        const int64_t *a = (const int64_t *)l->p;
+        if ((uint64_t)a[0] < (uint64_t)l->len &&
+            (uint64_t)a[l->len-1] < (uint64_t)l->len)
+            return VU_NL_OUT(l, vu_nl_look(&vu_lc_));
+    }
+    return l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
 }
 /* [v] * n: as narrow as v allows when n is at least VU_NL_MIN (the checks and messages are a list's). */
 static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line);
@@ -6926,8 +6975,38 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; } vu_lix;
-static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); }
+typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; } vu_lix;
+static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); }
+/* Stable byte buckets. The first 256 slots are heads, the remaining
+   n slots are links. Reverse insertion preserves first-match semantics. */
+static int64_t vu_edge_search(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x, int tail) {
+    if (!x->len) return n ? 0 : -1;
+    uint32_t *p = ix->edge[tail];
+    if (!p && ix->scans[tail] >= 4*n && (uint64_t)n < SIZE_MAX/4 - 256) {
+        p = calloc(256 + (size_t)n, sizeof(*p));
+        if (p) {
+            ix->edge[tail] = p;
+            for (int64_t j = n; j-- > 0;) if (a[j].len) {
+                unsigned k = a[j].data[tail ? a[j].len - 1 : 0];
+                p[256+j] = p[k];
+                p[k] = (uint32_t)(j+1);
+            }
+        }
+    }
+    unsigned k = x->data[tail ? x->len - 1 : 0];
+    for (int64_t j = p ? (int64_t)p[k]-1 : 0; j >= 0 && j < n;
+         j = p ? (int64_t)p[256+j]-1 : j+1) {
+        if (!p && ix->scans[tail] < 4*n) ix->scans[tail]++;
+        if (tail ? vu_endswith(&a[j], x) : vu_startswith(&a[j], x)) return j;
+    }
+    return -1;
+}
+static int64_t vu_lix_startswith(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x) {
+    return vu_edge_search(ix, a, n, x, 0);
+}
+static int64_t vu_lix_endswith(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x) {
+    return vu_edge_search(ix, a, n, x, 1);
+}
 static inline uint64_t vu_lix_hi(int64_t x) { return ((uint64_t)x ^ vu_sip_k0) * 0x9E3779B97F4A7C15ULL; }
 static inline uint64_t vu_lix_hf(double x) { int64_t b; if (x == 0) x = 0; memcpy(&b, &x, 8); return vu_lix_hi(b); }
 static inline uint64_t vu_lix_hs(const vu_str *s) { return vu_fhash(s->data, (size_t)s->len); }
@@ -7199,6 +7278,11 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     int64_t want = -1;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40)) {
         want = (int64_t)st.st_size;
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+        /* Increase the kernel read-ahead window only for large sequential
+           reads. No extra syscall for the usual small source file. */
+        if (want >= 1024*1024) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
 #if defined(__APPLE__)
         vu_str_reserve(&s, want + 1);
 #else
