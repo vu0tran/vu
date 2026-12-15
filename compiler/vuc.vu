@@ -7636,6 +7636,27 @@ fn take_fld(g: G, p: Place) -> Bool:
     if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
   return true
 
+# dead_after for a field: whether every block from v's scope to the loop at hand (each_take) mentions
+# struct v after this statement only by its other fields (Rest.flast, as fld_rest_last), and this
+# statement mentions it once, in the loop's head (but for an if's or match's conditions or other
+# branches, and an auto-parallel wrapper's chunks, in a block around it, as dead_after).
+fn fld_after_ok(g: G, v: Int, f1: Str) -> Bool:
+  if g.fr_off: return false
+  let name = g.vars[v].name
+  var sv = g.scopes.len - 1
+  while sv >= 0 and g.scopes[sv].vars.get(name, -1) != v: sv -= 1
+  if sv < 0: return false
+  var own = false
+  var ri = g.rest.len - 1
+  while ri >= 0 and g.rest[ri].si >= sv:
+    let r = g.rest[ri]
+    if r.flast.len == 0 or not (name in r.want): return false
+    if r.flast.get(name, -1) > r.idx or r.flast.get(name + "." + f1, -1) > r.idx: return false
+    if r.cur.get(name, 0) > 1 and not r.pw and not (ri < g.rest.len - 1 and r.ifm): return false
+    if r.si == sv: own = true
+    ri -= 1
+  return own
+
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
 fn str_copies(g: G, p: Place) -> Bool:
@@ -25472,7 +25493,7 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 # left all zero (dropped with the list as nothing). Only a faster copy: what compiles is unchanged, and
 # loops compiled another way (a parallel map) copy. Not for var (the body changes elements in
 # place), nor a map, nor a narrowed [Int].
-fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool) -> Bool:
+fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool, rp: Place) -> Bool:
   if n.flag or nlw != "" or n.kids.len == 0: return false
   # (a map's values, for k, v in m: its keys stay, kept in the map's own key chunks for Str keys)
   if tk == "map" and (n.name2 == "" or is_set(t)): return false
@@ -25483,6 +25504,26 @@ fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool) -> Bool:
   # (a list the loop's head made, a call's result or the like: the loop's own, dropped after it)
   if temp: return true
   let e = n.kids[0]
+  # (a list field (s.items, s.a.items) of a local struct, an own parameter's too, that nothing
+  # mentions after the loop: the struct's drop then frees the emptied slots as nothing)
+  if e.k != "name" and rp.ok and not rp.is_name and rp.root >= 0 and not rp.ro:
+    let rv = rp.root
+    if g.rest.len == 0 or g.scopes.len == 0: return false
+    if g.vars[rv].kind != "local" or g.vars[rv].ptr or g.vars[rv].state != "no" or g.vars[rv].frozen.len > 0 or g.vars[rv].rgn != "": return false
+    if rp.n32 != "" or rp.bits != "" or rp.nlw != "": return false
+    let base = g.vars[rv].cname
+    if not rp.code.startswith(base + ".f_"): return false
+    let rest = rp.code[base.len..rp.code.len]
+    for i in 0..rest.len:
+      let c = rest[i]
+      if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
+    if soft_under(g, rv, rest): return false
+    if dead_after(g, g.vars[rv].name, rv): return true
+    # (or the rest of the block reading only the struct's other fields: Rest.flast, as fld_rest_last,
+    # the loop's statement mentioning the struct once, in its head)
+    var e1 = find_byte(rest, '.', 3)
+    if e1 < 0: e1 = rest.len
+    return fld_after_ok(g, rv, rest[3..e1])
   if e.k != "name": return false
   # (cp_last's test, but for a loop: the list is read once, by the loop's head, so the statement
   # running many times (rest.br) doesn't matter; the body mustn't mention it, cur)
@@ -25553,7 +25594,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   # (an [Int] kept narrow, nl_let: each element read by its width, which the loop can't change)
   var nlw = ""
   if root >= 0 and r.p.is_name and g.vars[root].nlw != "": nlw = nl_wv(g, root)
-  let take = each_take(&g, n, tk, nlw, t, not lit and not r.p.ok)
+  let take = each_take(&g, n, tk, nlw, t, not lit and not r.p.ok, r.p)
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
