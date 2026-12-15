@@ -52,6 +52,8 @@ fn main(fs: Fs) throws:
       for piece in s.split(a): pieces.push(hex(piece))
       let owned = owned_split(s, a)
       if s.split(a)[0] != owned[0] or s.split(a)[0].len != owned[0].len: print("FAIL first field")
+      if (s.split(a)[0] == "") != (owned[0] == ""): print("FAIL empty first field")
+      if owned.len > 1 and ("x" != s.split(a)[1]) != ("x" != owned[1]): print("FAIL second field comparison")
       if a.join(owned).len != s.len: print("FAIL join length")
       if owned.len != pieces.len or s.split(a).len != pieces.len: print("FAIL split length")
       for i in 0..owned.len:

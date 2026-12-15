@@ -1,0 +1,7 @@
+# attack: comparing a missing field must report the real number of pieces
+# expect: panic index 4 out of bounds for a list of length 3
+fn missing(s: Str) -> Bool:
+  return s.split(":")[4] == ""
+
+fn main():
+  if missing("a::"): print("unexpected")
