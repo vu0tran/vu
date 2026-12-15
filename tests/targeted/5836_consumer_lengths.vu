@@ -1,0 +1,22 @@
+# attack: fused lengths evaluate temporary inputs once, even for equal-size replacements
+# expect: output ok
+fn text(var calls: Int) -> Str:
+  calls += 1
+  return "a"
+
+fn items(var calls: Int) -> [Str]:
+  calls += 1
+  return ["a", "", "山"]
+
+fn check(s: Str) -> Bool:
+  var calls = 0
+  let n = s.replace("x", text(&calls)).len
+  if calls != 1 or n != s.len: return false
+  let m = "::".join(items(&calls)).len
+  if calls != 2 or m != 8: return false
+  let empty: [Str] = []
+  if s.join(empty).len != 0: return false
+  return s.split()[1].len == 3 and s.split(" ")[1].len == 3
+
+fn main():
+  if check("x 山"): print("ok")

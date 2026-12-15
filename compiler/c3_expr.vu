@@ -2147,15 +2147,33 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
   let tv = tmp(&g)
   return CT("({{ " + ct(g, lc.ty) + " " + tv + " = " + lc.code + "; vu_rep_" + mg(g, lc.ty) + "(" + tv + ", " + n.code + ", {lnc(e.line)}); }})", lc.ty)
 
+# Only fuse built-in Str methods. Preserve fixed-text folding and ordinary
+# dispatch for user methods with the same names.
+fn consumer_method(g: G, call: Node) -> Str:
+  if call.k != "call" or call.kids.len == 0: return ""
+  let method = call.kids[0]
+  if method.k != "field" or method.kids.len != 1: return ""
+  if method.name != "split" and method.name != "replace" and method.name != "join": return ""
+  let recv = method.kids[0]
+  if recv.k == "str" and method.name == "join": return "join"
+  if recv.k != "name": return ""
+  let v = lookup(g, recv.name)
+  if v < 0 or g.vars[v].ty != "Str": return ""
+  if method.name == "split" and fixed_text(g, recv): return ""
+  return method.name
+
+# Literal indices cannot change the receiver or separator during evaluation.
+fn direct_split_index(g: G, e: Node) -> Bool:
+  if e.k != "index" or e.kids[1].k != "int" or e.kids[1].big or e.kids[1].ival < 0: return false
+  return consumer_method(g, e.kids[0]) == "split"
+
 fn g_field(var g: G, e: Node) -> CT:
-  # A split consumed only by len has no observable pieces. Restrict this to
-  # Str's built-in method (a user-defined split may have arbitrary effects).
-  if e.name == "len" and e.kids[0].k == "call":
-    let call = e.kids[0]
-    if call.kids.len > 0 and call.kids[0].k == "field" and call.kids[0].name == "split" and call.kids[0].kids.len == 1:
-      let recv = call.kids[0].kids[0]
-      if recv.k == "name" and lookup(g, recv.name) >= 0 and g.vars[lookup(g, recv.name)].ty == "Str" and not fixed_text(g, recv):
-        return str_method_impl(&g, call, true)
+  if e.name == "len" and direct_split_index(g, e.kids[0]):
+    let item = e.kids[0]
+    let index = value(&g, item.kids[1], "Int")
+    return str_method_impl(&g, item.kids[0], true, index.code, item.line)
+  if e.name == "len" and consumer_method(g, e.kids[0]) != "":
+    return str_method_impl(&g, e.kids[0], true, "", e.line)
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
@@ -2191,6 +2209,9 @@ fn g_field(var g: G, e: Node) -> CT:
   return bw_end(&g, e.kids[0], b, rc, rt)
 
 fn g_index(var g: G, e: Node) -> CT:
+  if direct_split_index(g, e):
+    let index = value(&g, e.kids[1], "Int")
+    return str_method_impl(&g, e.kids[0], false, index.code, e.line)
   let b = bw_begin(&g, e.kids[0], "")
   pure_index(&g, e.kids[1])
   let t = b.ty

@@ -2386,7 +2386,7 @@ fn float_method(var g: G, e: Node) -> CT:
 fn is_text_method(n: Str) -> Bool:
   return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "rfind" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
 
-fn text_method(var g: G, e: Node) -> CT:
+fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
   let name = e.kids[0].name
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   let na = nargs_of(e)
@@ -2461,7 +2461,12 @@ fn text_method(var g: G, e: Node) -> CT:
   let a2 = e.kids[2].kids[0]
   let ab2 = bw_begin(&g, a2, "")
   if ab2.ty != "Str": err(g, e.line, "s.replace(old, new) takes Str arguments, not " + tn(ab2.ty))
-  let inner2 = bw_end(&g, a2, ab2, "vu_str_replace(&(" + rc + "), &(" + ab.code + "), &(" + ab2.code + "))", "Str")
+  var op = "vu_str_replace"
+  var result_ty = "Str"
+  if count_only:
+    op = "vu_replace_len"
+    result_ty = "Int"
+  let inner2 = bw_end(&g, a2, ab2, op + "(&(" + rc + "), &(" + ab.code + "), &(" + ab2.code + "))", result_ty)
   let inner1 = bw_end(&g, a1, ab, inner2.code, inner2.ty)
   return bw_end(&g, recv, b, inner1.code, inner1.ty)
 
@@ -2581,11 +2586,17 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 # Python's string methods: s.split(), s.split(sep), sep.join(items), s.strip(), s.strip(chars),
 # lstrip, rstrip, s.startswith(p), s.endswith(p).
 fn str_method(var g: G, e: Node) -> CT:
-  return str_method_impl(&g, e, false)
+  return str_method_impl(&g, e, false, "", e.line)
 
-fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
+# Only a length may escape from a borrowed field. A string result owns its bytes.
+fn split_at_code(rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool) -> CT:
+  let params = "(&(" + rc + "), " + sep + ", " + index_code + ", {lnc(line)}, {lnc(index_line)})"
+  if count_only: return CT("vu_split_at_view" + params + ".len", "Int")
+  return CT("vu_split_at" + params, "Str")
+
+fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int) -> CT:
   let name = e.kids[0].name
-  if is_text_method(name): return text_method(&g, e)
+  if is_text_method(name): return text_method(&g, e, count_only)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   var usage = ""
@@ -2619,6 +2630,9 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
     return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
   if na == 0:
     if name == "split":
+      if index_code != "":
+        let field = split_at_code(rc, "NULL", index_code, e.line, index_line, count_only)
+        return bw_end(&g, recv, b, field.code, field.ty)
       if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
       return bw_end(&g, recv, b, sc.code, sc.ty)
@@ -2634,10 +2648,15 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
   var inner = CT("", "")
   if name == "join":
     if ab.ty != "[Str]": err(g, e.line, "join() takes a [Str] list, not " + tn(ab.ty))
-    inner = bw_end(&g, an, ab, "vu_join(&(" + rc + "), (" + ac + ").data, (" + ac + ").len)", "Str")
+    let args_code = "(&(" + rc + "), (" + ac + ").data, (" + ac + ").len)"
+    if count_only: inner = bw_end(&g, an, ab, "vu_join_len" + args_code, "Int")
+    else: inner = bw_end(&g, an, ab, "vu_join" + args_code, "Str")
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
-    if count_only:
+    if index_code != "":
+      let field = split_at_code(rc, "&(" + ac + ")", index_code, e.line, index_line, count_only)
+      inner = bw_end(&g, an, ab, field.code, field.ty)
+    elif count_only:
       inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
     elif name == "split":
       let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)

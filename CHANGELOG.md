@@ -90,7 +90,7 @@ to the `""` group, or the program panicked with "key not found" for a key it had
 compiler back to October did this (checked with the oldest kept, vuc.old-oct28); found writing a
 record-grouping program to compare with Go. Map assignment (`m[r.k] = r`) was never affected: the
 checker refuses it. Now, when the value's C moves a variable the place's C reads (mv_hits in
-c3b_calls.vu), the place's address is taken first; nothing else changes order. Tests 5835-5837
+c3b_calls.vu), the place's address is taken first; nothing else changes order. Tests 5844, 5845 and 5837
 (each fails before: a panic, or wrong elements silently); round 2 tried an Int-keyed map's list, a
 grid `grid[r.i][r.j] = r`, a field of an element `hs[r.i].r = r`, an `own` parameter and a nested
 field as the key: all right, sanitizers clean, no C warnings. run_quick over 264 push, assign, move,
@@ -132,7 +132,7 @@ Measured (M1 Max, instructions retired, against the compiler without these two; 
 tree of 0.6M leaves flattened as above, 1.336G and 90 MB before, 0.239G (-82%) and 65 MB (-28%)
 after. What compiles is unchanged.
 
-Attack round (5833): an own parameter's enum tree flattened, a borrowed parameter's (copied), a local
+Attack round (5842): an own parameter's enum tree flattened, a borrowed parameter's (copied), a local
 matched then used after (copied), a binding's list read after its loop in one arm and not the other,
 a match in an outer loop over a local declared outside it (copied), a Str binding of a dead local:
 found nothing. Quick and optimized builds print the same as before, AddressSanitizer/UBSan/LSan
@@ -141,7 +141,7 @@ own and tree tests passed. Not run: the full gate.
 
 A Str taken this way (a consumed loop's element or a Str field of it, a match binding) passed to an
 `own` Str parameter at its last use moves too, where it was copied: 12 copies to 8 in
-tests/targeted/5834_take_own_str (twice in a row, if/else arms, used after, a loop inside another);
+tests/targeted/5843_take_own_str (twice in a row, if/else arms, used after, a loop inside another);
 same output, sanitizers clean; run_quick over 239 take, own, Str, copy and match tests passed.
 
 ## A for loop at its list's last use consumes the list
