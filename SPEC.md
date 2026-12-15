@@ -314,7 +314,8 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   given away (`xs.push(s)`, `m[k] = s`, a struct field, `let t = s`) is moved only when that's its
   last use in the block that declared it; anywhere else it's copied, so using it again is always
   fine. Other owned values (lists, structs, enums) are never copied implicitly. A `for` loop over a
-  list it makes (`for x in f()`) or a local list at the list's last use consumes it: an element given away at its last use in the
+  list it makes (`for x in f()`), a local list at the list's last use, or a list field of a local
+  struct or `own` parameter that the rest of the block doesn't read (`for k in n.kids`) consumes it: an element given away at its last use in the
   loop's body or an `if` or `match` in it (a `Str`, `copy(x)` of any element, or a `Str` field
   like `x.name`) is moved out of the list, not copied; so is a `match` binding of such an element
   or of a temporary (`match x: Word(w): out.push(w)`), and a map's value in `for k, v in m`
