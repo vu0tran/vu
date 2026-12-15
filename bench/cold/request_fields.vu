@@ -1,0 +1,11 @@
+# Construct a map of request fields and extract a mix of required and optional values.
+fn main():
+  let rows = arg(1, 200000)
+  let names = ["method", "path", "status", "bytes", "host", "region", "time", "trace"]
+  let fields = ["status", "bytes", "method", "region", "time", "host", "cache", "trace", "path", "user"]
+  var total = 0
+  for i in 0..rows:
+    var record: {Str: Int} = {}
+    for key in names: record[key] = i + key.len
+    for key in fields: total += record.get(key, 0)
+  print("{total}")

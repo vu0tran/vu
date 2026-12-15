@@ -6699,6 +6699,26 @@ static void vu_guard_init(void *top) {
 /* (a map scans its entries up to 8; past that hashing a key, a few multiplications since vu_fhash,
    beats comparing it with each: 16 before, with SipHash) */
 #define VU_SMALL_MAP 8
+/* Until a Str map builds its index, the hash field holds an exact
+   representation for equal-length keys up to eight bytes, or the last
+   eight bytes of longer keys. vu_mbig replaces it with the real hash. */
+static inline uint64_t vu_small_key(const vu_str *k) {
+    const uint8_t *p = k->data;
+    int64_t n = k->len;
+    if (n >= 8) {
+        uint64_t x;
+        memcpy(&x, p + n - 8, 8);
+        return x;
+    }
+    if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, p, 4);
+        memcpy(&b, p + n - 4, 4);
+        return ((uint64_t)a << 32) | b;
+    }
+    if (!n) return 0;
+    return ((uint64_t)p[0] << 16) | ((uint64_t)p[n >> 1] << 8) | p[n - 1];
+}
 /* A Str variable's hash, kept once computed (ok) for its later lookups in maps (vu_mhashc, map_sc.c) */
 /* and the entry it was last found at in a map (m, e): a later lookup in the same map checks that
    entry's key first (a live entry with an equal key is the one, whatever changed in between), skipping
@@ -14988,14 +15008,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrInt(const 
     }
 }
 static inline int64_t vu_mfindh_M3_StrInt(const M3_StrInt *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrInt(m, k, h, at); }
-static int64_t vu_mfind_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrInt *en = &m->ents[i];
-            if (vu_mlive_M3_StrInt(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrInt *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrInt(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrInt(m, k, vu_mhash_M3_StrInt(m, k), &at);
 }
@@ -15083,7 +15107,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrInt(M3_StrIn
     }
     int64_t e = m->nents;
     ME_M3_StrInt *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -15257,11 +15281,7 @@ static inline uint64_t vu_spfh_M3_StrInt(const vu_spf *r, const vu_str *ks, int6
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrInt(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrInt *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrInt(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrInt(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrInt(m, k, vu_spfh_M3_StrInt(r, ks, i, m, k), &at);
 }
@@ -15322,13 +15342,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrInt(const 
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrInt(vu_hc *c, const M3_StrInt *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrInt *en = &m->ents[i];
-            if (vu_mlive_M3_StrInt(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrInt(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrInt *en = &m->ents[c->e];
         if (vu_mlive_M3_StrInt(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -15840,14 +15854,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_CV(const
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_CV(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_CV *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_CV(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_CV *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_CV(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_CV(m, k, vu_mhash_M3_StrS_CV(m, k), &at);
 }
@@ -15935,7 +15953,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_CV(M3_StrS
     }
     int64_t e = m->nents;
     ME_M3_StrS_CV *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -16109,11 +16127,7 @@ static inline uint64_t vu_spfh_M3_StrS_CV(const vu_spf *r, const vu_str *ks, int
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_CV(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_CV *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_CV(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_CV(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_CV(m, k, vu_spfh_M3_StrS_CV(r, ks, i, m, k), &at);
 }
@@ -16174,13 +16188,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_CV(const
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_CV(vu_hc *c, const M3_StrS_CV *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_CV *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_CV(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_CV(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_CV *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_CV(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -16317,14 +16325,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrStr(const 
     }
 }
 static inline int64_t vu_mfindh_M3_StrStr(const M3_StrStr *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrStr(m, k, h, at); }
-static int64_t vu_mfind_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrStr *en = &m->ents[i];
-            if (vu_mlive_M3_StrStr(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrStr *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrStr(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrStr(m, k, vu_mhash_M3_StrStr(m, k), &at);
 }
@@ -16412,7 +16424,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrStr(M3_StrSt
     }
     int64_t e = m->nents;
     ME_M3_StrStr *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -16570,11 +16582,7 @@ static inline uint64_t vu_spfh_M3_StrStr(const vu_spf *r, const vu_str *ks, int6
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrStr(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrStr *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrStr(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrStr(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrStr(m, k, vu_spfh_M3_StrStr(r, ks, i, m, k), &at);
 }
@@ -16621,13 +16629,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrStr(const 
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrStr(vu_hc *c, const M3_StrStr *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrStr *en = &m->ents[i];
-            if (vu_mlive_M3_StrStr(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrStr(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrStr *en = &m->ents[c->e];
         if (vu_mlive_M3_StrStr(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -16827,14 +16829,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrBool(const
     }
 }
 static inline int64_t vu_mfindh_M3_StrBool(const M3_StrBool *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrBool(m, k, h, at); }
-static int64_t vu_mfind_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrBool *en = &m->ents[i];
-            if (vu_mlive_M3_StrBool(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrBool *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrBool(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrBool(m, k, vu_mhash_M3_StrBool(m, k), &at);
 }
@@ -16922,7 +16928,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrBool(M3_StrB
     }
     int64_t e = m->nents;
     ME_M3_StrBool *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -17096,11 +17102,7 @@ static inline uint64_t vu_spfh_M3_StrBool(const vu_spf *r, const vu_str *ks, int
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrBool(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrBool *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrBool(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrBool(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrBool(m, k, vu_spfh_M3_StrBool(r, ks, i, m, k), &at);
 }
@@ -17161,13 +17163,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrBool(const
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrBool(vu_hc *c, const M3_StrBool *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrBool *en = &m->ents[i];
-            if (vu_mlive_M3_StrBool(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrBool(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrBool *en = &m->ents[c->e];
         if (vu_mlive_M3_StrBool(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -17304,14 +17300,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_Str(cons
     }
 }
 static inline int64_t vu_mfindh_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_Str(m, k, h, at); }
-static int64_t vu_mfind_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrL_Str *en = &m->ents[i];
-            if (vu_mlive_M3_StrL_Str(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrL_Str *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrL_Str(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrL_Str(m, k, vu_mhash_M3_StrL_Str(m, k), &at);
 }
@@ -17399,7 +17399,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Str(M3_Str
     }
     int64_t e = m->nents;
     ME_M3_StrL_Str *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -17557,11 +17557,7 @@ static inline uint64_t vu_spfh_M3_StrL_Str(const vu_spf *r, const vu_str *ks, in
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrL_Str(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_Str *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrL_Str(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrL_Str(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrL_Str(m, k, vu_spfh_M3_StrL_Str(r, ks, i, m, k), &at);
 }
@@ -17608,13 +17604,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrL_Str(cons
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrL_Str(vu_hc *c, const M3_StrL_Str *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrL_Str *en = &m->ents[i];
-            if (vu_mlive_M3_StrL_Str(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrL_Str(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrL_Str *en = &m->ents[c->e];
         if (vu_mlive_M3_StrL_Str(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -19815,14 +19805,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_Int(cons
     }
 }
 static inline int64_t vu_mfindh_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_Int(m, k, h, at); }
-static int64_t vu_mfind_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrL_Int *en = &m->ents[i];
-            if (vu_mlive_M3_StrL_Int(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrL_Int *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrL_Int(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrL_Int(m, k, vu_mhash_M3_StrL_Int(m, k), &at);
 }
@@ -19910,7 +19904,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Int(M3_Str
     }
     int64_t e = m->nents;
     ME_M3_StrL_Int *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -20068,11 +20062,7 @@ static inline uint64_t vu_spfh_M3_StrL_Int(const vu_spf *r, const vu_str *ks, in
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrL_Int(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_Int *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrL_Int(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrL_Int(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrL_Int(m, k, vu_spfh_M3_StrL_Int(r, ks, i, m, k), &at);
 }
@@ -20119,13 +20109,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrL_Int(cons
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrL_Int(vu_hc *c, const M3_StrL_Int *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrL_Int *en = &m->ents[i];
-            if (vu_mlive_M3_StrL_Int(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrL_Int(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrL_Int *en = &m->ents[c->e];
         if (vu_mlive_M3_StrL_Int(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -20200,14 +20184,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_SInfo(co
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_SInfo(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_SInfo *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_SInfo(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_SInfo *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_SInfo(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_SInfo(m, k, vu_mhash_M3_StrS_SInfo(m, k), &at);
 }
@@ -20295,7 +20283,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SInfo(M3_S
     }
     int64_t e = m->nents;
     ME_M3_StrS_SInfo *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -20453,11 +20441,7 @@ static inline uint64_t vu_spfh_M3_StrS_SInfo(const vu_spf *r, const vu_str *ks, 
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_SInfo(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_SInfo *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_SInfo(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_SInfo(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_SInfo(m, k, vu_spfh_M3_StrS_SInfo(r, ks, i, m, k), &at);
 }
@@ -20504,13 +20488,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_SInfo(co
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_SInfo(vu_hc *c, const M3_StrS_SInfo *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_SInfo *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_SInfo(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_SInfo(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_SInfo *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_SInfo(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -20585,14 +20563,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_EInfo(co
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_EInfo(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_EInfo *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_EInfo(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_EInfo *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_EInfo(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_EInfo(m, k, vu_mhash_M3_StrS_EInfo(m, k), &at);
 }
@@ -20680,7 +20662,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_EInfo(M3_S
     }
     int64_t e = m->nents;
     ME_M3_StrS_EInfo *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -20838,11 +20820,7 @@ static inline uint64_t vu_spfh_M3_StrS_EInfo(const vu_spf *r, const vu_str *ks, 
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_EInfo(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_EInfo *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_EInfo(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_EInfo(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_EInfo(m, k, vu_spfh_M3_StrS_EInfo(r, ks, i, m, k), &at);
 }
@@ -20889,13 +20867,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_EInfo(co
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_EInfo(vu_hc *c, const M3_StrS_EInfo *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_EInfo *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_EInfo(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_EInfo(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_EInfo *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_EInfo(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -20970,14 +20942,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_FnInfo(c
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_FnInfo(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_FnInfo *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_FnInfo(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_FnInfo *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_FnInfo(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_FnInfo(m, k, vu_mhash_M3_StrS_FnInfo(m, k), &at);
 }
@@ -21065,7 +21041,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnInfo(M3_
     }
     int64_t e = m->nents;
     ME_M3_StrS_FnInfo *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -21223,11 +21199,7 @@ static inline uint64_t vu_spfh_M3_StrS_FnInfo(const vu_spf *r, const vu_str *ks,
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_FnInfo(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_FnInfo *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_FnInfo(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_FnInfo(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_FnInfo(m, k, vu_spfh_M3_StrS_FnInfo(r, ks, i, m, k), &at);
 }
@@ -21274,13 +21246,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_FnInfo(c
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_FnInfo(vu_hc *c, const M3_StrS_FnInfo *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_FnInfo *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_FnInfo(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_FnInfo(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_FnInfo *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_FnInfo(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -22105,14 +22071,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_Node(con
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_Node(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_Node *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_Node(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_Node *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_Node(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_Node(m, k, vu_mhash_M3_StrS_Node(m, k), &at);
 }
@@ -22200,7 +22170,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Node(M3_St
     }
     int64_t e = m->nents;
     ME_M3_StrS_Node *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -22358,11 +22328,7 @@ static inline uint64_t vu_spfh_M3_StrS_Node(const vu_spf *r, const vu_str *ks, i
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_Node(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_Node *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_Node(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_Node(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_Node(m, k, vu_spfh_M3_StrS_Node(r, ks, i, m, k), &at);
 }
@@ -22409,13 +22375,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_Node(con
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_Node(vu_hc *c, const M3_StrS_Node *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_Node *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_Node(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_Node(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_Node *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_Node(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -22490,14 +22450,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_Inst(con
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_Inst(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_Inst *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_Inst(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_Inst *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_Inst(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_Inst(m, k, vu_mhash_M3_StrS_Inst(m, k), &at);
 }
@@ -22585,7 +22549,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Inst(M3_St
     }
     int64_t e = m->nents;
     ME_M3_StrS_Inst *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -22743,11 +22707,7 @@ static inline uint64_t vu_spfh_M3_StrS_Inst(const vu_spf *r, const vu_str *ks, i
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_Inst(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_Inst *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_Inst(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_Inst(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_Inst(m, k, vu_spfh_M3_StrS_Inst(r, ks, i, m, k), &at);
 }
@@ -22794,13 +22754,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_Inst(con
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_Inst(vu_hc *c, const M3_StrS_Inst *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_Inst *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_Inst(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_Inst(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_Inst *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_Inst(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -25794,14 +25748,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_IFn(cons
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_IFn(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_IFn *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_IFn(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_IFn *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_IFn(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_IFn(m, k, vu_mhash_M3_StrS_IFn(m, k), &at);
 }
@@ -25889,7 +25847,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IFn(M3_Str
     }
     int64_t e = m->nents;
     ME_M3_StrS_IFn *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -26047,11 +26005,7 @@ static inline uint64_t vu_spfh_M3_StrS_IFn(const vu_spf *r, const vu_str *ks, in
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_IFn(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_IFn *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_IFn(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_IFn(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_IFn(m, k, vu_spfh_M3_StrS_IFn(r, ks, i, m, k), &at);
 }
@@ -26098,13 +26052,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_IFn(cons
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_IFn(vu_hc *c, const M3_StrS_IFn *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_IFn *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_IFn(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_IFn(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_IFn *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_IFn(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -27277,14 +27225,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_IV(const
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_IV(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_IV *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_IV(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_IV *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_IV(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_IV(m, k, vu_mhash_M3_StrS_IV(m, k), &at);
 }
@@ -27372,7 +27324,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IV(M3_StrS
     }
     int64_t e = m->nents;
     ME_M3_StrS_IV *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -27530,11 +27482,7 @@ static inline uint64_t vu_spfh_M3_StrS_IV(const vu_spf *r, const vu_str *ks, int
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_IV(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_IV *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_IV(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_IV(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_IV(m, k, vu_spfh_M3_StrS_IV(r, ks, i, m, k), &at);
 }
@@ -27581,13 +27529,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_IV(const
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_IV(vu_hc *c, const M3_StrS_IV *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_IV *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_IV(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_IV(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_IV *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_IV(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -29635,14 +29577,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_RIdx(con
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_RIdx(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_RIdx *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_RIdx(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_RIdx *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_RIdx(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_RIdx(m, k, vu_mhash_M3_StrS_RIdx(m, k), &at);
 }
@@ -29730,7 +29676,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_RIdx(M3_St
     }
     int64_t e = m->nents;
     ME_M3_StrS_RIdx *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -29888,11 +29834,7 @@ static inline uint64_t vu_spfh_M3_StrS_RIdx(const vu_spf *r, const vu_str *ks, i
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_RIdx(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_RIdx *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_RIdx(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_RIdx(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_RIdx(m, k, vu_spfh_M3_StrS_RIdx(r, ks, i, m, k), &at);
 }
@@ -29939,13 +29881,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_RIdx(con
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_RIdx(vu_hc *c, const M3_StrS_RIdx *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_RIdx *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_RIdx(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_RIdx(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_RIdx *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_RIdx(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -32900,14 +32836,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_VRange(c
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_VRange(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_VRange *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_VRange(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_VRange *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_VRange(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_VRange(m, k, vu_mhash_M3_StrS_VRange(m, k), &at);
 }
@@ -32995,7 +32935,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_VRange(M3_
     }
     int64_t e = m->nents;
     ME_M3_StrS_VRange *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -33153,11 +33093,7 @@ static inline uint64_t vu_spfh_M3_StrS_VRange(const vu_spf *r, const vu_str *ks,
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_VRange(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_VRange *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_VRange(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_VRange(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_VRange(m, k, vu_spfh_M3_StrS_VRange(r, ks, i, m, k), &at);
 }
@@ -33204,13 +33140,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_VRange(c
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_VRange(vu_hc *c, const M3_StrS_VRange *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_VRange *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_VRange(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_VRange(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_VRange *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_VRange(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -34910,14 +34840,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_S_IndexE
     }
 }
 static inline int64_t vu_mfindh_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_S_IndexEntry(m, k, h, at); }
-static int64_t vu_mfind_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrL_S_IndexEntry *en = &m->ents[i];
-            if (vu_mlive_M3_StrL_S_IndexEntry(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrL_S_IndexEntry *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrL_S_IndexEntry(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrL_S_IndexEntry(m, k, vu_mhash_M3_StrL_S_IndexEntry(m, k), &at);
 }
@@ -35005,7 +34939,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_S_IndexEnt
     }
     int64_t e = m->nents;
     ME_M3_StrL_S_IndexEntry *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -35163,11 +35097,7 @@ static inline uint64_t vu_spfh_M3_StrL_S_IndexEntry(const vu_spf *r, const vu_st
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrL_S_IndexEntry(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_S_IndexEntry *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrL_S_IndexEntry(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrL_S_IndexEntry(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrL_S_IndexEntry(m, k, vu_spfh_M3_StrL_S_IndexEntry(r, ks, i, m, k), &at);
 }
@@ -35214,13 +35144,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrL_S_IndexE
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrL_S_IndexEntry(vu_hc *c, const M3_StrL_S_IndexEntry *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrL_S_IndexEntry *en = &m->ents[i];
-            if (vu_mlive_M3_StrL_S_IndexEntry(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrL_S_IndexEntry(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrL_S_IndexEntry *en = &m->ents[c->e];
         if (vu_mlive_M3_StrL_S_IndexEntry(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -36920,14 +36844,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_FnReg(co
     }
 }
 static inline int64_t vu_mfindh_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_FnReg(m, k, h, at); }
-static int64_t vu_mfind_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_FnReg *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_FnReg(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrS_FnReg *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrS_FnReg(m, k);
     uint64_t at;
     return vu_mfindh_M3_StrS_FnReg(m, k, vu_mhash_M3_StrS_FnReg(m, k), &at);
 }
@@ -37015,7 +36943,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnReg(M3_S
     }
     int64_t e = m->nents;
     ME_M3_StrS_FnReg *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -37173,11 +37101,7 @@ static inline uint64_t vu_spfh_M3_StrS_FnReg(const vu_spf *r, const vu_str *ks, 
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_M3_StrS_FnReg(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrS_FnReg *m, const vu_str *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_M3_StrS_FnReg(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_FnReg(m, k);
     uint64_t at;
     return vu_mfindh0_M3_StrS_FnReg(m, k, vu_spfh_M3_StrS_FnReg(r, ks, i, m, k), &at);
 }
@@ -37224,13 +37148,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrS_FnReg(co
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrS_FnReg(vu_hc *c, const M3_StrS_FnReg *m, const vu_str *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_M3_StrS_FnReg *en = &m->ents[i];
-            if (vu_mlive_M3_StrS_FnReg(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_M3_StrS_FnReg(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_M3_StrS_FnReg *en = &m->ents[c->e];
         if (vu_mlive_M3_StrS_FnReg(en) && vu_str_eq(&en->key, k)) return c->e;
@@ -180018,4 +179936,182 @@ VU_FN bool fn_nl_assign(T_G *restrict v_g, T_Node *restrict v_n, T_Place *restri
     #line 19359 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1304846657 */
+/* vu-part */
+VU_FN vu_str fn_n32_wrap(T_G *restrict v_g, T_Place *restrict v_p, vu_str *restrict v_code, int64_t v_line) {
+    #line 19399 "vuc.vu"
+    VU_ENTER("n32_wrap");
+    #line 19400 "vuc.vu"
+    VU_AT(VU_L(19400));
+    #line 19400 "vuc.vu"
+    if ((vu_str_eq_lit(&(*v_p).f_n32, "", 0))) {
+        #line 19400 "vuc.vu"
+        VU_AT(VU_L(19400));
+        #line 19400 "vuc.vu"
+        {
+            #line 19400 "vuc.vu"
+            vu_str _t1 = vu_str_copy(&(*v_code));
+            #line 19400 "vuc.vu"
+            return _t1;
+        #line 19400 "vuc.vu"
+        }
+    #line 19400 "vuc.vu"
+    }
+    #line 19401 "vuc.vu"
+    VU_AT(VU_L(19401));
+    #line 19401 "vuc.vu"
+    fn_rep_check__O4(&(*v_g), v_line, ({ vu_str _t2 = vu_str_lit("store into Int32 ", 17); vu_str _t3 = vu_str_concat(&_t2, &(*v_p).f_n32); drop_Str(&_t2); _t3; }));
+    #line 19402 "vuc.vu"
+    VU_AT(VU_L(19402));
+    #line 19402 "vuc.vu"
+    {
+        #line 19402 "vuc.vu"
+        vu_str _t9 = ({ uint8_t _t5[VU_BUILD_BUF]; vu_str _t4 = {_t5, 0, -VU_BUILD_BUF - 1}; vu_str_cat_bytes(&_t4, (const uint8_t *)"vu_i32(", 7); ({ vu_str *_t6 = &(*v_code); vu_str_cat(&_t4, &(*_t6)); }); vu_str_cat_bytes(&_t4, (const uint8_t *)", ", 2); ({ vu_str _t7 = fn_lnc(v_line); vu_str_cat(&_t4, &_t7); drop_Str(&_t7); }); vu_str_cat_bytes(&_t4, (const uint8_t *)", ", 2); ({ vu_str _t8 = fn_cstr(&(*v_p).f_n32); vu_str_cat(&_t4, &_t8); drop_Str(&_t8); }); vu_str_cat_bytes(&_t4, (const uint8_t *)")", 1); vu_str_unstack(&_t4); });
+        #line 19402 "vuc.vu"
+        return _t9;
+    #line 19402 "vuc.vu"
+    }
+    #line 19399 "vuc.vu"
+    __builtin_unreachable();
+}
+/* vu-part */
+VU_FN bool fn_counter_update(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_val) {
+    #line 19407 "vuc.vu"
+    VU_ENTER("counter_update");
+    #line 19408 "vuc.vu"
+    VU_AT(VU_L(19408));
+    #line 19408 "vuc.vu"
+    if ((({ vu_str *_t1 = &(*v_val); bool _t2 = (!vu_str_eq_lit(&(*_t1), "Int", 3)); _t2; }) && ({ vu_str *_t3 = &(*v_val); bool _t4 = (!vu_str_eq_lit(&(*_t3), "Float", 5)); _t4; }))) {
+        #line 19408 "vuc.vu"
+        VU_AT(VU_L(19408));
+        #line 19408 "vuc.vu"
+        {
+            #line 19408 "vuc.vu"
+            bool _t5 = false;
+            #line 19408 "vuc.vu"
+            return _t5;
+        #line 19408 "vuc.vu"
+        }
+    #line 19408 "vuc.vu"
+    }
+    #line 19409 "vuc.vu"
+    VU_AT(VU_L(19409));
+    #line 19409 "vuc.vu"
+    T_Node *v_rhs = &(*vu_atn_L_S_Node(&(*v_n).f_kids, 1, VU_L(19409)));
+    #line 19410 "vuc.vu"
+    VU_AT(VU_L(19410));
+    #line 19410 "vuc.vu"
+    if (((!vu_str_eq_lit(&(*v_rhs).f_k, "bin", 3)) || ((!vu_str_eq_lit(&(*v_rhs).f_op, "+", 1)) && (!vu_str_eq_lit(&(*v_rhs).f_op, "-", 1))))) {
+        #line 19410 "vuc.vu"
+        VU_AT(VU_L(19410));
+        #line 19410 "vuc.vu"
+        {
+            #line 19410 "vuc.vu"
+            bool _t6 = false;
+            #line 19410 "vuc.vu"
+            return _t6;
+        #line 19410 "vuc.vu"
+        }
+    #line 19410 "vuc.vu"
+    }
+    #line 19411 "vuc.vu"
+    VU_AT(VU_L(19411));
+    #line 19411 "vuc.vu"
+    T_Node *v_call = &(*vu_atn_L_S_Node(&(*v_rhs).f_kids, 0, VU_L(19411)));
+    #line 19412 "vuc.vu"
+    VU_AT(VU_L(19412));
+    #line 19412 "vuc.vu"
+    if (((((!vu_str_eq_lit(&(*v_call).f_k, "call", 4)) || (vu_len(((*v_call).f_kids).len) != 3)) || (*vu_atn_L_S_Node(&(*v_call).f_kids, 1, VU_L(19412))).f_flag) || (*vu_atn_L_S_Node(&(*v_call).f_kids, 2, VU_L(19412))).f_flag)) {
+        #line 19412 "vuc.vu"
+        VU_AT(VU_L(19412));
+        #line 19412 "vuc.vu"
+        {
+            #line 19412 "vuc.vu"
+            bool _t7 = false;
+            #line 19412 "vuc.vu"
+            return _t7;
+        #line 19412 "vuc.vu"
+        }
+    #line 19412 "vuc.vu"
+    }
+    #line 19413 "vuc.vu"
+    VU_AT(VU_L(19413));
+    #line 19413 "vuc.vu"
+    T_Node *v_f = &(*vu_atn_L_S_Node(&(*v_call).f_kids, 0, VU_L(19413)));
+    #line 19414 "vuc.vu"
+    VU_AT(VU_L(19414));
+    #line 19414 "vuc.vu"
+    if (((!vu_str_eq_lit(&(*v_f).f_k, "field", 5)) || (!vu_str_eq_lit(&(*v_f).f_name, "get", 3)))) {
+        #line 19414 "vuc.vu"
+        VU_AT(VU_L(19414));
+        #line 19414 "vuc.vu"
+        {
+            #line 19414 "vuc.vu"
+            bool _t8 = false;
+            #line 19414 "vuc.vu"
+            return _t8;
+        #line 19414 "vuc.vu"
+        }
+    #line 19414 "vuc.vu"
+    }
+    #line 19415 "vuc.vu"
+    VU_AT(VU_L(19415));
+    #line 19415 "vuc.vu"
+    T_Node *v_target = &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(19415)));
+    #line 19416 "vuc.vu"
+    VU_AT(VU_L(19416));
+    #line 19416 "vuc.vu"
+    if ((((!vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_target).f_kids, 0, VU_L(19416))).f_k, "name", 4)) || (!vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_f).f_kids, 0, VU_L(19416))).f_k, "name", 4))) || (!vu_str_eq(&(*vu_atn_L_S_Node(&(*v_f).f_kids, 0, VU_L(19416))).f_name, &(*vu_atn_L_S_Node(&(*v_target).f_kids, 0, VU_L(19416))).f_name)))) {
+        #line 19416 "vuc.vu"
+        VU_AT(VU_L(19416));
+        #line 19416 "vuc.vu"
+        {
+            #line 19416 "vuc.vu"
+            bool _t9 = false;
+            #line 19416 "vuc.vu"
+            return _t9;
+        #line 19416 "vuc.vu"
+        }
+    #line 19416 "vuc.vu"
+    }
+    #line 19417 "vuc.vu"
+    VU_AT(VU_L(19417));
+    #line 19417 "vuc.vu"
+    if ((!fn_same_key(&(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_call).f_kids, 1, VU_L(19417))).f_kids, 0, VU_L(19417))), &(*vu_atn_L_S_Node(&(*v_target).f_kids, 1, VU_L(19417)))))) {
+        #line 19417 "vuc.vu"
+        VU_AT(VU_L(19417));
+        #line 19417 "vuc.vu"
+        {
+            #line 19417 "vuc.vu"
+            bool _t10 = false;
+            #line 19417 "vuc.vu"
+            return _t10;
+        #line 19417 "vuc.vu"
+        }
+    #line 19417 "vuc.vu"
+    }
+    #line 19420 "vuc.vu"
+    VU_AT(VU_L(19420));
+    #line 19420 "vuc.vu"
+    vu_str _t11 = {0};
+    #line 19420 "vuc.vu"
+    vu_str _t12 = vu_str_lend(&(*vu_atn_L_S_Node(&(*v_target).f_kids, 0, VU_L(19420))).f_name); vu_str *v_mn = &_t12;
+    #line 19421 "vuc.vu"
+    VU_AT(VU_L(19421));
+    #line 19421 "vuc.vu"
+    T_Node *v_x = &(*vu_atn_L_S_Node(&(*v_rhs).f_kids, 1, VU_L(19421)));
+    #line 19422 "vuc.vu"
+    VU_AT(VU_L(19422));
+    #line 19422 "vuc.vu"
+    {
+        #line 19422 "vuc.vu"
+        bool _t25 = (({ T_Node* _t13 = &(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_call).f_kids, 2, VU_L(19422))).f_kids, 0, VU_L(19422))); vu_str* _t14 = &(*v_mn); bool _t15 = fn_plain_operand(_t13, _t14);  _t15; }) && (({ T_Node* _t16 = &(*v_x); vu_str* _t17 = &(*v_mn); bool _t18 = fn_plain_operand(_t16, _t17);  _t18; }) || ((((!({ T_Node* _t19 = &(*v_x); vu_str* _t20 = &(*v_mn); bool _t21 = fn_mentions_name(_t19, _t20);  _t21; })) && (!fn_has_try(&(*v_x)))) && (!fn_has_orelse(&(*v_x)))) && (!({ T_G* _t22 = &(*v_g); T_Node* _t23 = &(*v_x); bool _t24 = fn_effects(_t22, _t23);  _t24; })))));
+        #line 19422 "vuc.vu"
+        drop_Str(&_t11);
+        #line 19422 "vuc.vu"
+        return _t25;
+    #line 19422 "vuc.vu"
+    }
+    #line 19407 "vuc.vu"
+    __builtin_unreachable();
+}
+#include "vuc_seed_tail.h" /* 3831157201 */
