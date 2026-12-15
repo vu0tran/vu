@@ -1713,9 +1713,27 @@ static void vu_md_free(void *p, int k) {
     size_t sz = vu_md_size(k);
     vu_spool *sp = vu_sp_p();
 #ifdef VU_CV_MT
-    if (__builtin_expect((size_t)sp->mnum[k] * sz >= VU_MD_KEEP, 0)) {
-        /* (the whole list goes, under one lock, and p starts a new one) */
-        void *head = sp->mfree[k], *tail = head, *nx;
+    /* (a list keeps VU_MD_KEEP bytes or 64 buffers, whichever is more, so always more than the 32 a
+       refill takes; past that, the older half goes, under one lock, and the newer half stays. Before,
+       the whole list went at VU_MD_KEEP bytes, four 16 KB buffers: a thread working with four or five
+       of them gave them all away and took them back on its next allocations, a lock each time, and
+       calc's parallel evaluation spent a third of its time waiting on that lock, 4.04G -> 4.46G
+       instructions, 8 -> 14 MB.) */
+    int64_t lim = (int64_t)(VU_MD_KEEP / sz);
+    if (lim < 64) lim = 64;
+    if (__builtin_expect(sp->mnum[k] >= lim, 0)) {
+        int64_t keep = lim / 2;
+        void *last = sp->mfree[k], *nx;
+        for (int64_t i = 1; i < keep; i++) {
+            VU_UNPOISON(last, sizeof(void *));
+            memcpy(&last, last, sizeof(void *));
+        }
+        VU_UNPOISON(last, sizeof(void *));
+        void *head;
+        memcpy(&head, last, sizeof(void *));
+        void *none = NULL;
+        memcpy(last, &none, sizeof(void *));
+        void *tail = head;
         for (;;) {
             VU_UNPOISON(tail, sizeof(void *));
             memcpy(&nx, tail, sizeof(void *));
@@ -1726,8 +1744,7 @@ static void vu_md_free(void *p, int k) {
         memcpy(tail, &vu_cv_pool[2][k], sizeof(void *));
         __atomic_store_n(&vu_cv_pool[2][k], head, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&vu_cv_mu);
-        sp->mfree[k] = NULL;
-        sp->mnum[k] = 0;
+        sp->mnum[k] = keep;
     }
 #endif
     memcpy(p, &sp->mfree[k], sizeof(void *));
@@ -180017,4 +180034,4 @@ VU_FN vu_str fn_n32_wrap(T_G *restrict v_g, T_Place *restrict v_p, vu_str *restr
     #line 19399 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 642442220 */
+#include "vuc_seed_tail.h" /* 2330149094 */

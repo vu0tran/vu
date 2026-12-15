@@ -7,6 +7,31 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: medium buffers handed back and forth through the shared list's lock
+
+The same comparison found calc at 4.46G instructions and 14 MB against 4.04G and 8 MB. Bisecting
+main's merges, then the batch #114's own, put it on vu-alloc (medium buffers carved by size class,
+3422ef4d). A time profile showed calc's parallel evaluation waiting on a mutex for about a third of
+its samples (4,480 in __psynch_mutexwait, 1,087 in __psynch_mutexdrop, under vu_md_alloc and
+vu_md_free). A thread's list of a medium class kept VU_MD_KEEP (64 KB) and, past it, gave the whole
+list to the shared one: four 16 KB buffers. A thread working with four or five of them gave them all
+away on a free and, its list empty, took 32 back from the shared list on its next allocation, a lock
+each way, over and over. Now a list keeps 64 KB or 64 buffers, whichever is more (always more than
+the 32 a refill takes), and past that gives away its older half and keeps the newer half.
+
+| bench/workloads | Dec 9 | main | now |
+|---|---|---|---|
+| calc | 4.06G, 8 MB, 0.52 s | 4.31G, 14 MB, 0.56 s | 3.74G, 15 MB, 0.45 s |
+| tasks_skew | 3.66G | 4.46G | 3.37G |
+
+calc's output is identical, and the other workloads are unchanged. Its higher peak memory isn't from
+this fix: it grows with the thread count (2.1 MB against 2.1 MB on one thread, 7.3 against 6.1 on
+two, 15.3 against 8.5 on ten), each thread carving its own 64 KB slabs for the medium classes it uses,
+as vu-alloc does. Test 5847: 300 buffers of one class at a time (4 to 14 KB) made on par workers and
+freed on main and the other way round, on 1, 3 and 10 threads, every byte checked against a Python
+model. Sanitizer builds don't carve, so the test's release runs are what check this. run_quick over
+medium, 566, alloc, carve and pool: 38 passed; run_mt 136/0.
+
 ## Fix: one-byte splits ran 15% more instructions after #137
 
 A comparison of bench/workloads built with the compiler of December 9 (vknip-v0.1.6's) and with
