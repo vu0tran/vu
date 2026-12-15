@@ -2374,6 +2374,18 @@ need github.com/someone/log v1.1.0 as slog        # imported as slog instead of 
 
 Modules in `std/`, written in Vu, imported like any other module.
 
+**`scan`**: compact batch input for whitespace-separated integers.
+
+```
+import scan
+let values = scan.ints(os)?
+```
+
+`scan.ints` reads standard input to its end, splits it on runs of ASCII whitespace, and converts
+every field to an `Int`. Empty input gives an empty list; an invalid or out-of-range field fails.
+Use `os.read_stdin` and `split` directly when the input has mixed fields or must be processed as it
+arrives.
+
 **`time`**: dates from `os.time()` seconds, in UTC and in time zones.
 
 ```
