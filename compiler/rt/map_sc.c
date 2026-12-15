@@ -30,14 +30,18 @@ static inline __attribute__((always_inline)) int64_t vu_mfindh0_@@M@@(const @@M@
     }
 }
 static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) { return vu_mfindh0_@@M@@(m, k, h, at); }
-static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_@@M@@ *en = &m->ents[i];
-            if (vu_mlive_@@M@@(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
+static inline int64_t vu_msmall_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_@@M@@ *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
     }
+    return -1;
+}
+static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    if (!m->nidx) return vu_msmall_@@M@@(m, k);
     uint64_t at;
     return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k), &at);
 }
@@ -125,7 +129,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_@@M@@(@@M@@ *m, @@
     }
     int64_t e = m->nents;
     ME_@@M@@ *en = &m->ents[e];
-    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -299,11 +303,7 @@ static inline uint64_t vu_spfh_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t 
 /* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
    list's keys and the pass): the same, with the hash from vu_spfh */
 static inline int64_t vu_mfindp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, const @@M@@ *m, const @@KC@@ *k) {
-    if (!m->nidx) {
-        for (int64_t j = 0; j < m->nents; j++)
-            if (vu_mlive_@@M@@(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_@@M@@(m, k);
     uint64_t at;
     return vu_mfindh0_@@M@@(m, k, vu_spfh_@@M@@(r, ks, i, m, k), &at);
 }
@@ -364,13 +364,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_@@M@@(const @@M@
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
     __asm__("" : "+r"(k));
-    if (!m->nidx) {
-        for (int64_t i = 0; i < m->nents; i++) {
-            const ME_@@M@@ *en = &m->ents[i];
-            if (vu_mlive_@@M@@(en) && (vu_str_eq(&en->key, k))) return i;
-        }
-        return -1;
-    }
+    if (!m->nidx) return vu_msmall_@@M@@(m, k);
     if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
         const ME_@@M@@ *en = &m->ents[c->e];
         if (vu_mlive_@@M@@(en) && vu_str_eq(&en->key, k)) return c->e;

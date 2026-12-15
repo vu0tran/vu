@@ -6739,6 +6739,26 @@ static void vu_guard_init(void *top) {
 /* (a map scans its entries up to 8; past that hashing a key, a few multiplications since vu_fhash,
    beats comparing it with each: 16 before, with SipHash) */
 #define VU_SMALL_MAP 8
+/* Until a Str map builds its index, the hash field holds an exact
+   representation for equal-length keys up to eight bytes, or the last
+   eight bytes of longer keys. vu_mbig replaces it with the real hash. */
+static inline uint64_t vu_small_key(const vu_str *k) {
+    const uint8_t *p = k->data;
+    int64_t n = k->len;
+    if (n >= 8) {
+        uint64_t x;
+        memcpy(&x, p + n - 8, 8);
+        return x;
+    }
+    if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, p, 4);
+        memcpy(&b, p + n - 4, 4);
+        return ((uint64_t)a << 32) | b;
+    }
+    if (!n) return 0;
+    return ((uint64_t)p[0] << 16) | ((uint64_t)p[n >> 1] << 8) | p[n - 1];
+}
 /* A Str variable's hash, kept once computed (ok) for its later lookups in maps (vu_mhashc, map_sc.c) */
 /* and the entry it was last found at in a map (m, e): a later lookup in the same map checks that
    entry's key first (a live entry with an equal key is the one, whatever changed in between), skipping
