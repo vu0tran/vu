@@ -7,6 +7,29 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A task's read of a regular file is made in place, not on a blocking-call thread
+
+Since blocking calls moved to threads of their own (0ba4900d), every `fs.read` and `fs.exists` from a
+task that shares its thread with others was handed to a blocking-call thread and waited for, a few
+microseconds each. A program reading thousands of files from tasks paid it on every one: vknip
+(knip/vknip.vu from main), built with main's compiler, ran slower than the same source built with
+the compiler of its last release (vknip-v0.1.6): on a TypeScript monorepo of 38,833 source files (not counting node_modules), 2.42 s
+against 2.25 s median wall time at the default thread count, 49.36G against 46.35G instructions on
+one thread. Neither call waits on another task when the path is a regular file: `fs.read` now
+`stat`s the path first and reads a regular file of up to VU_READ_HERE (1 MB) in place; a bigger
+file, which would hold the thread's other tasks, a FIFO, a device and a path it can't open are still
+handed off. `fs.exists` (a stat) always runs in place. vknip is back to 2.28 s median and 46.7G
+instructions, with identical output.
+
+Attacks: the first version opened the path (with O_NONBLOCK) to look at it, and test 5804 caught
+it, exiting with SIGPIPE: opening a FIFO, even without blocking, makes this side its reader, so a
+writer waiting in its own open went on and wrote to the pipe once it was closed. The type now comes
+from stat, before any open; a path replaced between the stat and the open is read from that open on
+a blocking-call thread. Test 5841: 200 small files read by tasks beside 40 FIFO readers, a 2 MB file
+(handed off), a missing and an empty file, fs.exists on each kind, a FIFO main reads after a task
+started writing it; AddressSanitizer/UBSan clean. run_quick over blk, fs_, read_, fifo, exists, task,
+spawn and chan: 125 passed, three times.
+
 ## Parallel maps write into their output's buffer
 
 A loop the compiler runs as a parallel map (`for x in xs: out.push(f(x))`, parmap_wrap) built each

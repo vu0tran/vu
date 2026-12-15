@@ -7303,6 +7303,7 @@ static void vu_open_leave(bool held) { if (held) dispatch_semaphore_signal(vu_op
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
 #endif
+static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
 static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
@@ -7312,10 +7313,17 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     do fd = open(p, O_RDONLY | O_CLOEXEC); while (fd < 0 && errno == EINTR);
     vu_open_leave(held);
     if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
+    struct stat st;
+    bool known = fstat(fd, &st) == 0;
+    return vu_fs_read_fd(fd, p, known ? &st : NULL, out, err);
+}
+/* The read itself, of fd opened from p (both given up here); st is fd's, or NULL */
+static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
     vu_str s = {0};
     struct stat st;
+    if (pst) st = *pst;
     int64_t want = -1;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40)) {
+    if (pst && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40)) {
         want = (int64_t)st.st_size;
 #if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
         /* Increase the kernel read-ahead window only for large sequential
@@ -7360,12 +7368,47 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     return true;
 }
 #ifdef VU_MT
-typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; } vu_fs_read_job;
-static void vu_fs_read_run(void *p) { vu_fs_read_job *a = (vu_fs_read_job *)p; a->r = vu_fs_read_now(a->fs, a->path, a->out, a->err); }
+typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; int fd; char *p; } vu_fs_read_job;
+#ifndef VU_READ_HERE
+#define VU_READ_HERE ((off_t)1 << 20)
+#endif
+static void vu_fs_read_run(void *p) {
+    vu_fs_read_job *a = (vu_fs_read_job *)p;
+    if (a->fd >= 0) { a->r = vu_fs_read_fd(a->fd, a->p, NULL, a->out, a->err); return; }
+    a->r = vu_fs_read_now(a->fs, a->path, a->out, a->err);
+}
 #endif
 static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
 #ifdef VU_MT
-    if (vu_blk_wanted()) { vu_fs_read_job a = {fs, path, out, err, 0}; vu_blk_run(vu_fs_read_run, &a); return a.r; }
+    if (vu_blk_wanted()) {
+        /* A regular file's read waits on no other task: up to VU_READ_HERE bytes it's made here, with
+           no hand-off to a blocking-call thread (a few microseconds a call, +6% instructions for a
+           program reading thousands of files from tasks on one thread); a bigger one, which would keep
+           the thread's other tasks waiting, is still handed off, as is anything but a regular file
+           and a path that can't be opened. */
+        char *p = vu_cpath(path, err);
+        if (!p) return false;
+        /* (stat first: opening a FIFO, even without blocking, would be its reader: a writer waiting
+           in its own open would go on, and write to a pipe this closed) */
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= VU_READ_HERE) {
+            int fd;
+            bool held = vu_open_enter();
+            do fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK); while (fd < 0 && errno == EINTR);
+            vu_open_leave(held);
+            if (fd >= 0) {
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= VU_READ_HERE) return vu_fs_read_fd(fd, p, &st, out, err);
+                /* (replaced since the stat: read from this open, as it is, on a blocking-call thread) */
+                int fl = fcntl(fd, F_GETFL);
+                if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+                vu_fs_read_job a = {fs, path, out, err, 0, fd, p};
+                vu_blk_run(vu_fs_read_run, &a);
+                return a.r;
+            }
+        }
+        free(p);
+        vu_fs_read_job a = {fs, path, out, err, 0, -1, NULL}; vu_blk_run(vu_fs_read_run, &a); return a.r;
+    }
 #endif
     return vu_fs_read_now(fs, path, out, err);
 }
@@ -7475,7 +7518,9 @@ static void vu_fs_exists_run(void *p) { vu_fs_exists_job *a = (vu_fs_exists_job 
 #endif
 static bool vu_fs_exists(vu_cap fs, const vu_str *path) {
 #ifdef VU_MT
-    if (vu_blk_wanted()) { vu_fs_exists_job a = {fs, path, 0}; vu_blk_run(vu_fs_exists_run, &a); return a.r; }
+    /* (a stat waits on no other task, not even for a FIFO: made here, as a regular file's read is,
+       vu_fs_read; the hand-off cost more than the call) */
+    (void)vu_fs_exists_run;
 #endif
     return vu_fs_exists_now(fs, path);
 }
