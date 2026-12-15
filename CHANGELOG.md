@@ -7,6 +7,32 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vu run builds small programs with -O1 (their code about 3 times as fast)
+
+vu run compiled with -O0, so a script ran about three times slower than its -O1 build, even though
+the binary has been kept and reused since vu run gained its cache. Now a program of up to 3,000 lines
+of C functions (the part after vu-parts) is compiled with -O1. A bigger one stays -O0, as does
+--debug: a big program's quick build is split, and each edit compiles a part again. VU_QUICK_OPT=0
+or 1 picks the level. Panics still print the whole chain of calls (the shadow stack of VU_TRACE
+doesn't depend on inlining).
+
+The same C with vu run's flags, clang on macOS, compile then run, in seconds:
+
+| | -O0 | -O1 |
+|---|---|---|
+| bench/workloads/vm | 0.29 + 1.16 | 0.30 + 0.42 |
+| wordfreq | 0.23 + 1.74 | 0.69 + 0.55 |
+| calc | 0.25 + 2.37 | 0.41 + 0.81 |
+| lru | 0.19 + 2.22 | 0.34 + 0.74 |
+| hof | 0.21 + 2.31 | 0.36 + 0.75 |
+| examples/json (2,174 lines), compile only | 0.21 | 0.60 |
+| a 12-line script, compile only | 0.17 | 0.22 |
+
+So a first run is faster too wherever the program runs for more than about a quarter of a second,
+and a script run again from the cache pays nothing. -O1 with -fno-inline-functions compiled 0.1 to
+0.2 s faster, but its code was 25-30% slower, and -Og was the same as -O1. tests/run_cli.sh
+checks the levels: -O1 by default, -O0 with VU_QUICK_OPT=0, and -O0 for a split build.
+
 ## Small Str-key maps no longer take 5 KB each (vknip -50% peak memory)
 
 vknip on the code-master copy peaked at 2.2 GB, nine times its 247 MB of sources, on one thread as on

@@ -10046,7 +10046,20 @@ fn main(fs: Fs, os: Os):
     if os.env("VU_MARCH") != "" or os.env("CC").endswith("-gcc"): march = os.env("VU_MARCH")
     if march != "": argl.push(native_flag(os, march))
   elif quick:
-    argl.push("-O0")
+    # (vu run: -O1 for a program of up to 3,000 lines of functions in C, -O0 past that, and for
+    # --debug, where a debugger wants every variable. Measured with clang on bench/workloads, -O1's code
+    # ran 2.8 to 3.2 times as fast (calc 2.37 -> 0.81 s, wordfreq 1.74 -> 0.55 s) for 0.05 to 0.46 s
+    # more compiling (examples/json 0.21 -> 0.60 s); the binary is kept, so a script run again pays
+    # nothing. A big program's quick build is split, and each edit compiles a part again: -O0 there.
+    # VU_QUICK_OPT=0 or 1 picks the level.)
+    var qo = "-O0"
+    if not debug and not split:
+      let pat = csrc.find("\n/* vu-parts */\n", 0)
+      if pat >= 0 and csrc[pat..csrc.len].count("\n") <= 3000: qo = "-O1"
+    let qe = os.env("VU_QUICK_OPT")
+    if qe == "0": qo = "-O0"
+    elif qe == "1": qo = "-O1"
+    argl.push(qo)
     # (debugging information for a debugger with --debug; vu run's binary is gone after the run, and
     # its panics' backtraces come from the shadow call stack)
     if debug:

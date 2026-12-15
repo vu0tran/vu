@@ -2145,7 +2145,7 @@ vu check --json --index --focus lib.vu --buffer lib.vu text.vu --state st main.v
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module
 vu def NAME file.vu         # where NAME is defined (file:line: its first line), in every module loaded
-vu run file.vu [args]       # quick -O0 build, then run with args
+vu run file.vu [args]       # quick build (-O1; -O0 for big programs), then run with args
 vu run --release file.vu    # optimized build, then run (options go before the file;
                             #   everything after it goes to the program)
 #!/usr/bin/env -S vu run     # first line of a script: run it as ./script.vu
