@@ -54,7 +54,7 @@ since a thread's wake-up takes about as long as a chunk; timing its first chunk 
 themselves do, would hold up a par for of a few long chunks by a whole chunk, so it doesn't.
 par_nested, par_skew and par_tasks: the same.
 
-Attack round: 5852_par_wake_share runs 3,000 loops of 40 rows (a few threads woken, or none), a
+Attack round: 5869_par_wake_share runs 3,000 loops of 40 rows (a few threads woken, or none), a
 loop whose first chunk is its cheapest (the estimate says few threads where many would help: the
 caller and the threads woken take the chunks all the same), and one large enough to wake every
 thread, and explicit par loops of 2 to 5 chunks (one with a par loop inside); the same answer at 1, 2, 3, 10 and 16 threads, 5 runs each, and under the sanitizers. It
