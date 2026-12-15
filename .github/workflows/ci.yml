@@ -172,6 +172,9 @@ jobs:
           tail -5 lib.log
           msg=$(grep -A3 '^FAIL' lib.log | head -10 | cut -c1-900 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           [ $ok = 1 ] || { echo "::error::$msg"; exit 1; }
+      - name: Whitespace-separated integer input
+        if: matrix.group == 'core' && always()
+        run: tests/run_scan.sh
 
       # ---- services
       - name: "Linux: PostgreSQL; std/auth, jobs, migrate and the templates; std/stripe, s3, mail; examples/saas"
