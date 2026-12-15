@@ -12283,6 +12283,28 @@ fn dbl_code(var g: G, e: Node) -> Str:
     return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
   return "((double)(" + value(&g, e, "Int").code + "))"
 
+# Whether value code vc moves (VU_MV) a variable that place code pc reads: xs[r.i] = r, or
+# groups[r.city].push(r), where the move zeroes r before the place is worked out, and the value went
+# to xs[0] (or a panic: key not found). The place's address is then taken first.
+fn mv_hits(vc: Str, pc: Str) -> Bool:
+  var at = vc.find("VU_MV(", 0)
+  while at >= 0:
+    var e = at + 6
+    while e < vc.len and c_ident_byte(vc[e]): e += 1
+    if e > at + 6:
+      let id = vc[at + 6..e]
+      var k = pc.find(id, 0)
+      while k >= 0:
+        let before = k == 0 or not c_ident_byte(pc[k - 1])
+        let after = k + id.len >= pc.len or not c_ident_byte(pc[k + id.len])
+        if before and after: return true
+        k = pc.find(id, k + 1)
+    at = vc.find("VU_MV(", e)
+  return false
+
+fn c_ident_byte(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -12310,6 +12332,9 @@ fn push(var g: G, e: Node) -> CT:
   if fused.startswith("^"):
     # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
     return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
+  if mv_hits(code, p.code):
+    let lp = tmp(&g)
+    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(" + lp + ", " + tv + "); }})", "~void")
   return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
@@ -19071,7 +19096,10 @@ fn s_assign(var g: G, n: Node) -> Bool:
       let sv = n32_store(&g, rhs, tv, p.n32)
       emit(&g, "{{ int64_t " + tv + " = " + c.code + "; " + p.code + " = " + sv + "; }}")
       return false
-    if not is_copy(g, p.ty):
+    if not is_copy(g, p.ty) and mv_hits(c.code, p.code):
+      # (the place first: the value moves a variable the place reads, xs[r.i] = r)
+      emit(&g, "{{ " + ty + " *" + pp + " = &" + p.code + "; " + ty + " " + tv + " = " + c.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
+    elif not is_copy(g, p.ty):
       emit(&g, "{{ " + ty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
     elif p.is_name or not effects(&g, rhs):
       emit(&g, p.code + " = " + c.code + ";")

@@ -7,6 +7,20 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: a value moved into a place that its own fields pick (wrong element, wrong map group)
+
+`groups[r.city].push(r)`, `xs[r.i] = r`, `b.items[r.i] = r` and `ls[r.i].push(r)` moved `r` (zeroing
+it) before working out the place, so the place read the zeroed fields: the record went to `xs[0]`, or
+to the `""` group, or the program panicked with "key not found" for a key it had just inserted. Every
+compiler back to October did this (checked with the oldest kept, vuc.old-oct28); found writing a
+record-grouping program to compare with Go. Map assignment (`m[r.k] = r`) was never affected: the
+checker refuses it. Now, when the value's C moves a variable the place's C reads (mv_hits in
+c3b_calls.vu), the place's address is taken first; nothing else changes order. Tests 5835-5837
+(each fails before: a panic, or wrong elements silently); round 2 tried an Int-keyed map's list, a
+grid `grid[r.i][r.j] = r`, a field of an element `hs[r.i].r = r`, an `own` parameter and a nested
+field as the key: all right, sanitizers clean, no C warnings. run_quick over 264 push, assign, move,
+index and map tests passed.
+
 ## Caching by default: not a function behind a fast path
 
 #133 caches by default a function of one Str returning an Int or Bool whose body does nested scans

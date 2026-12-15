@@ -3340,7 +3340,10 @@ fn s_assign(var g: G, n: Node) -> Bool:
       let sv = n32_store(&g, rhs, tv, p.n32)
       emit(&g, "{{ int64_t " + tv + " = " + c.code + "; " + p.code + " = " + sv + "; }}")
       return false
-    if not is_copy(g, p.ty):
+    if not is_copy(g, p.ty) and mv_hits(c.code, p.code):
+      # (the place first: the value moves a variable the place reads, xs[r.i] = r)
+      emit(&g, "{{ " + ty + " *" + pp + " = &" + p.code + "; " + ty + " " + tv + " = " + c.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
+    elif not is_copy(g, p.ty):
       emit(&g, "{{ " + ty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
     elif p.is_name or not effects(&g, rhs):
       emit(&g, p.code + " = " + c.code + ";")

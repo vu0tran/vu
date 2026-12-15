@@ -1,0 +1,39 @@
+# attack: xs[r.i] = r, b.items[r.i] = r, ls[r.i].push(r), g[r.city].push(r): the place is worked out before r moves
+# expect: output m 2 1 | g 1 | xs 1 | b 1 | ls 1
+type Rec:
+  city: Str
+  i: Int
+
+type Box:
+  items: [Rec]
+
+fn main():
+  var said: [Str] = []
+  var m: {Str: Rec} = {}
+  for i in 0..2:
+    let r = Rec("a{i}", i)
+    let k = r.city + ""
+    m[k] = r
+  said.push("m {m.len} {m["a1"].i}")
+  var g: {Str: [Rec]} = {"b0": [], "b1": []}
+  for i in 0..2:
+    let r = Rec("b{i}", i)
+    let gk = r.city + ""
+    g[gk].push(r)
+  said.push("g {g["b1"].len}")
+  var xs: [Rec] = [Rec("x", 0), Rec("y", 0)]
+  for i in 0..2:
+    let r = Rec("z", i)
+    xs[r.i] = r
+  said.push("xs {xs[1].i}")
+  var b = Box([Rec("q", 0), Rec("q", 0)])
+  for i in 0..2:
+    let r = Rec("w", i)
+    b.items[r.i] = r
+  said.push("b {b.items[1].i}")
+  var ls: [[Rec]] = [[], []]
+  for i in 0..2:
+    let r = Rec("v", i)
+    ls[r.i].push(r)
+  said.push("ls {ls[1].len}")
+  print(" | ".join(said))
