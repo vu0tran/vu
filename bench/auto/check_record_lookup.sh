@@ -9,7 +9,7 @@ sed 's/label: Str/weight: Int/;s/"entry{i}"/i/' "$work/mixed.vu" > "$work/numeri
 for kind in mixed numeric; do
     ./vu build "$work/$kind.vu" -o "$work/app" --emit-c "$work/out.c"
     for fn in query direct; do
-        sed -n "/^VU_FN .* fn_${fn}(.*{\$/,/^}/p" "$work/out.c" | grep -q 'vu_lix_i64_field(&'
+        sed -n "/^VU_FN .* fn_${fn}(.*{\$/,/^}/p" "$work/out.c" | grep 'vu_lix_i64_field(&' >/dev/null
     done
     for mode in 0 1; do
         test "$("$work/app" 16384 32768 "$mode")" = 134225920
