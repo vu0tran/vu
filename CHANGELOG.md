@@ -7,6 +7,27 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Parallel maps write into their output's buffer
+
+A loop the compiler runs as a parallel map (`for x in xs: out.push(f(x))`, parmap_wrap) built each
+4096-pass chunk's results in a list of its own, then reserved `out` for all of them and copied them
+in: the elements were held twice at the join, and each chunk allocated and grew its own list. When a
+pass pushes onto `out` exactly once (pm_once in c1_front.vu: one `out.push` among the body's own
+statements, `out` named nowhere else, nothing that leaves a pass early), `out` is now reserved once
+(parmap__presize), each chunk's list is a window onto its own slice of `out` with exactly the
+capacity its passes fill (parmap__window: no buffer of its own, so no push grows it), and the join
+only adds the lengths, stopping the program if a chunk filled its window other than exactly
+(parmap__wjoin). [Int], [Byte] and [Bool] outputs, which may be kept narrow or as bits, are copied
+as before. 1M short strings from such a loop: 67.9 MB to 41.5 MB peak (-39%), 188.6M to 164.6M
+instructions (-13%), on 1 and 10 threads alike. vlint (287 such loops, mostly small outputs) and
+vuprettier (9): instructions and memory unchanged within noise, identical output; the
+bench/workloads programs unchanged (their big lists come from loops that aren't parallel maps).
+Attacks (test 5838): an output with items before the loop, a loop over a list, two outputs (one
+pushed under an if, copied as before), struct and nested-list elements, an [Int] output, a panic in
+a chunk (the same message and exit as before); AddressSanitizer/UBSan clean, ThreadSanitizer on 8
+threads 3 runs clean. run_quick over 368 par, map, pipe, push, auto and chunk tests passed;
+run_mt.sh 135/135.
+
 ## Fix: a value moved into a place that its own fields pick (wrong element, wrong map group)
 
 `groups[r.city].push(r)`, `xs[r.i] = r`, `b.items[r.i] = r` and `ls[r.i].push(r)` moved `r` (zeroing

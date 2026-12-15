@@ -2670,6 +2670,34 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
     if pm_work(x, outs): return true
   return false
 
+# Whether every pass of body pushes exactly one value onto out: one out.push(x) among the body's own
+# statements (not under an if or a loop), out not named anywhere else, and nothing that leaves a pass
+# early (continue, break, return, fail, a ? or an else that may). A panic stops the program.
+fn pm_once(body: Node, out: Str) -> Bool:
+  if body.k != "block": return false
+  var tops = 0
+  for st in body.kids:
+    if st.k == "exprstmt" and st.kids.len == 1 and pm_is_push(st.kids[0], out): tops += 1
+  return tops == 1 and pm_names(body, out) == 1 and not pm_leaves(body)
+
+fn pm_is_push(e: Node, out: Str) -> Bool:
+  if e.k != "call" or e.kids.len != 2 or e.kids[1].flag: return false
+  let f = e.kids[0]
+  return f.k == "field" and f.name == "push" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == out
+
+fn pm_names(e: Node, out: Str) -> Int:
+  var n = 0
+  if e.k == "name" and e.name == out: n = 1
+  for k in e.kids: n += pm_names(k, out)
+  return n
+
+fn pm_leaves(e: Node) -> Bool:
+  let k = e.k
+  if k == "continue" or k == "break" or k == "return" or k == "fail" or k == "try" or k == "orelse" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  for x in e.kids:
+    if pm_leaves(x): return true
+  return false
+
 # The parallel form (else block of the wrapper).
 fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   let isr = node.k == "range"
@@ -2712,7 +2740,16 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   var eb = anode("block", line)
   eb.kids.push(alet(lo, false, a0, line))
   eb.kids.push(alet(hi, false, b0, line))
+  # (an output pushed exactly once a pass, pm_once: out reserved once, each chunk pushing into its own
+  # slice of it, parmap__window, and the join only counting them; not a copy of every element, nor a
+  # second buffer the size of the whole output alive at the join)
+  var once: [Bool] = []
   for j in 0..outs.len:
+    once.push(pm_once(body, outs[j]))
+    if once[j]:
+      var pz = anode("exprstmt", line)
+      pz.kids.push(pm_call("parmap__presize", [an(outs[j], line), ab("-", an(hi, line), an(lo, line), line)], line))
+      eb.kids.push(pz)
     eb.kids.push(alet(ps[j], true, pm_call("parmap__parts", [an(outs[j], line), an(nch, line)], line), line))
   var pl = anode("range", line)
   pl.name = c
@@ -2729,7 +2766,8 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   cut.kids.push(cutb)
   pb.kids.push(cut)
   for j in 0..outs.len:
-    pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
+    if once[j]: pb.kids.push(alet(qs[j], true, pm_call("parmap__window", [an(outs[j], line), ab("-", an(clo, line), an(lo, line), line), ab("-", an(chi, line), an(clo, line), line)], line), line))
+    else: pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
   let renamed = pm_copy(&p, stripped, outs, qs, true)
   pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), renamed))
   for j in 0..outs.len:
@@ -2738,7 +2776,7 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   eb.kids.push(pl)
   for j in 0..outs.len:
     var js = anode("exprstmt", line)
-    js.kids.push(pm_call("parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
+    js.kids.push(pm_call("parmap__wjoin" if once[j] else "parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
     eb.kids.push(js)
   sel.kids.push(eb)
   outer.push(sel)
@@ -6147,7 +6185,7 @@ fn is_builtin(n: Str) -> Bool:
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
-  return n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join"
+  return n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"
@@ -12305,6 +12343,9 @@ fn mv_hits(vc: Str, pc: Str) -> Bool:
 fn c_ident_byte(b: Byte) -> Bool:
   return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
 
+fn pm_wscalar(t: Str) -> Bool:
+  return t == "[Int]" or t == "[Byte]" or t == "[Bool]"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -13496,6 +13537,33 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__empty":
     let t = probe_type(&g, e.kids[1].kids[0])
     return CT("((" + ct(g, t) + "){{0}})", t)
+  if n == "parmap__presize":
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let c = value(&g, e.kids[2].kids[0], "Int")
+    return CT("vu_reserve_" + mg(g, po.ty) + "(&" + po.code + ", " + c.code + ", {lnc(e.line)})", "~void")
+  if n == "parmap__window":
+    # (chunk's slice of out, reserved by parmap__presize: a list with no buffer of its own, its capacity
+    # exactly the pushes its passes make, so none grows it; parmap__wjoin counts it, never frees it)
+    let t = probe_type(&g, e.kids[1].kids[0])
+    # (an [Int], [Byte] or [Bool] may be kept narrow or as bits, which a slice of out can't follow:
+    # an ordinary chunk list, which parmap__wjoin then copies as parpipe__join does)
+    if pm_wscalar(t): return CT("((" + ct(g, t) + "){{0}})", t)
+    let po = place(&g, e.kids[1].kids[0])
+    let off = value(&g, e.kids[2].kids[0], "Int")
+    let c = value(&g, e.kids[3].kids[0], "Int")
+    return CT("((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + (" + off.code + "), .len = 0, .cap = (" + c.code + ")}})", t)
+  if n == "parmap__wjoin" and not pm_wscalar(probe_type(&g, e.kids[1].kids[0])):
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let pp = place(&g, e.kids[2].kids[0])
+    let d = tmp(&g)
+    let ps = tmp(&g)
+    let k = tmp(&g)
+    var c = "({{ " + ct(g, po.ty) + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; "
+    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ if (" + ps + "->data[" + k + "].len != " + ps + "->data[" + k + "].cap || " + ps + "->data[" + k + "].data != " + d + "->data + " + d + "->len) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); "
+    c += d + "->len += " + ps + "->data[" + k + "].len; " + ps + "->data[" + k + "].data = NULL; " + ps + "->data[" + k + "].len = 0; " + ps + "->data[" + k + "].cap = 0; }} }})"
+    return CT(c, "~void")
   if n == "parmap__parts":
     let t = probe_type(&g, e.kids[1].kids[0])
     let tt = reg(&g, "[" + t + "]")
@@ -13516,7 +13584,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   let k = tmp(&g)
   let s = tmp(&g)
   # (parpipe__join: every part, P[0] too, since a pipeline's chunk 0 fills its own part)
-  let k0 = "0" if n == "parpipe__join" else "1"
+  let k0 = "0" if n == "parpipe__join" or n == "parmap__wjoin" else "1"
   var c = "({{ " + lt + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; int64_t " + t + " = 0; "
   c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
   c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {lnc(e.line)}); "

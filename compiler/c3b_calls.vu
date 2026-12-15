@@ -727,6 +727,9 @@ fn mv_hits(vc: Str, pc: Str) -> Bool:
 fn c_ident_byte(b: Byte) -> Bool:
   return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
 
+fn pm_wscalar(t: Str) -> Bool:
+  return t == "[Int]" or t == "[Byte]" or t == "[Bool]"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -1918,6 +1921,33 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__empty":
     let t = probe_type(&g, e.kids[1].kids[0])
     return CT("((" + ct(g, t) + "){{0}})", t)
+  if n == "parmap__presize":
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let c = value(&g, e.kids[2].kids[0], "Int")
+    return CT("vu_reserve_" + mg(g, po.ty) + "(&" + po.code + ", " + c.code + ", {lnc(e.line)})", "~void")
+  if n == "parmap__window":
+    # (chunk's slice of out, reserved by parmap__presize: a list with no buffer of its own, its capacity
+    # exactly the pushes its passes make, so none grows it; parmap__wjoin counts it, never frees it)
+    let t = probe_type(&g, e.kids[1].kids[0])
+    # (an [Int], [Byte] or [Bool] may be kept narrow or as bits, which a slice of out can't follow:
+    # an ordinary chunk list, which parmap__wjoin then copies as parpipe__join does)
+    if pm_wscalar(t): return CT("((" + ct(g, t) + "){{0}})", t)
+    let po = place(&g, e.kids[1].kids[0])
+    let off = value(&g, e.kids[2].kids[0], "Int")
+    let c = value(&g, e.kids[3].kids[0], "Int")
+    return CT("((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + (" + off.code + "), .len = 0, .cap = (" + c.code + ")}})", t)
+  if n == "parmap__wjoin" and not pm_wscalar(probe_type(&g, e.kids[1].kids[0])):
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let pp = place(&g, e.kids[2].kids[0])
+    let d = tmp(&g)
+    let ps = tmp(&g)
+    let k = tmp(&g)
+    var c = "({{ " + ct(g, po.ty) + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; "
+    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ if (" + ps + "->data[" + k + "].len != " + ps + "->data[" + k + "].cap || " + ps + "->data[" + k + "].data != " + d + "->data + " + d + "->len) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); "
+    c += d + "->len += " + ps + "->data[" + k + "].len; " + ps + "->data[" + k + "].data = NULL; " + ps + "->data[" + k + "].len = 0; " + ps + "->data[" + k + "].cap = 0; }} }})"
+    return CT(c, "~void")
   if n == "parmap__parts":
     let t = probe_type(&g, e.kids[1].kids[0])
     let tt = reg(&g, "[" + t + "]")
@@ -1938,7 +1968,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   let k = tmp(&g)
   let s = tmp(&g)
   # (parpipe__join: every part, P[0] too, since a pipeline's chunk 0 fills its own part)
-  let k0 = "0" if n == "parpipe__join" else "1"
+  let k0 = "0" if n == "parpipe__join" or n == "parmap__wjoin" else "1"
   var c = "({{ " + lt + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; int64_t " + t + " = 0; "
   c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
   c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {lnc(e.line)}); "
