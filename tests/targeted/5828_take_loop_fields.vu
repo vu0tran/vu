@@ -1,0 +1,62 @@
+# attack: Str fields (r.f, r.a.b) of a consumed loop's element moved at the element's last use: a field read before, the same field pushed twice, the element read after, the list read after, in an if, a temporary list, a map key
+# expect: output n0,n1,n2,n3,n4,n5|c0c1c2c0c1c2|l0,l1,l2,l3,l4,l5|n0,n0,n1,n1,n2,n2,n3,n3,n4,n4,n5,n5|c0c1c2c0c1c2|c0,c1,c2,c0,c1,c2|n0,n1,n2,n3,n4,n5n1|l0,t1,l2,t3,l4,t5|3|
+type In:
+  label: Str
+  n: Int
+
+type R:
+  name: Str
+  city: Str
+  inner: In
+  tags: [Str]
+
+fn mk(n: Int) -> [R]:
+  var r: [R] = []
+  for i in 0..n: r.push(R("n{i}", "c{i % 3}", In("l{i}", i), ["t{i}"]))
+  return r
+
+fn main():
+  let n = arg(1, 6)
+  var acc = ""
+  # one field taken
+  let a = mk(n)
+  var o1: [Str] = []
+  for r in a: o1.push(r.name)
+  acc += ",".join(o1) + "|"
+  # a field read before, another taken
+  let b = mk(n)
+  var o2: [Str] = []
+  for r in b:
+    acc += r.city
+    o2.push(r.inner.label)
+  acc += "|" + ",".join(o2) + "|"
+  # two fields of one element: both must survive
+  let c = mk(n)
+  var o3: [Str] = []
+  for r in c:
+    o3.push(r.name)
+    o3.push(r.name)
+  acc += ",".join(o3) + "|"
+  # field taken then element read after: copied
+  let d = mk(n)
+  var o4: [Str] = []
+  for r in d:
+    o4.push(r.city)
+    acc += r.city
+  acc += "|" + ",".join(o4) + "|"
+  # list read after the loop: copied
+  let e = mk(n)
+  var o5: [Str] = []
+  for r in e: o5.push(r.name)
+  acc += ",".join(o5) + "{e[1].name}|"
+  # in an if, and a temporary list
+  var o6: [Str] = []
+  for r in mk(n):
+    if r.inner.n % 2 == 0: o6.push(r.inner.label)
+    else: o6.push(r.tags[0])
+  acc += ",".join(o6) + "|"
+  # a map built from a field
+  var m: {Str: Int} = {}
+  for r in mk(n): m[r.name] = r.inner.n
+  acc += "{m["n3"]}|"
+  print(acc)

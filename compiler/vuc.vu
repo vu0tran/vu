@@ -4974,6 +4974,10 @@ type Var:
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
+  take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
+                  # in the loop's own body (g.loops.len + 1 equal to this), the list's slot left empty; or
+                  # a binding of a match giving its value up (s_match); 0 for none (not -1: a negative default is a negation, whose overflow check
+                  # holds the line, which every part inlining new_var would then change with: run_split.sh)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -5124,6 +5128,10 @@ type Rest:
   si: Int = -1      # the scope of the block (g.scopes' index)
   ret: Int = -1     # its first statement that returns or fails (-1: none)
   br: Bool = false  # the current statement runs once: not a loop (outer_last)
+  ifm: Bool = false  # the current statement is an if or match: its blocks' other mentions of a name are
+                     # in its conditions (before the block runs) or other branches (not run with it)
+  pw: Bool = false  # the current statement is an auto-parallel wrapper (if op parmap): its other mentions of
+                    # a name are the loop's chunked copy, which runs before the loop as written or instead
   fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
   flast: {Str: Int} = {}  # each name's last statement mentioning it whole, and each "r.f" its last mentioning r.f (count_names_f)
 
@@ -5442,7 +5450,9 @@ type G:
   lix: {Str: Str} = {}      # list variable -> the C index of its searches in the loop being generated (lix_loop)
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
-  fs_skip: {Int: Bool} = {}  # search loops first_scan is generating as written (not looked at again)
+  fs_skip: {Int: Bool} = {}
+  takes: [Str] = []   # the elements of the for loops being compiled that consume their lists (each_take):
+                      # every block inside counts their mentions (rest_want), for take_last  # search loops first_scan is generating as written (not looked at again)
   lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|C if not"
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
@@ -7614,6 +7624,18 @@ fn fld_rest_last(g: G, v: Int, f1: Str) -> Bool:
   if not r.br: return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
+# Whether place p is a field chain (.f_a, .f_a.f_b) of its root, a for loop's element, and nothing
+# else: no index, no optional or boxed step, no narrowed or bit-packed read.
+fn take_fld(g: G, p: Place) -> Bool:
+  if p.n32 != "" or p.bits != "" or p.nlw != "": return false
+  let base = var_lv(g, p.root)
+  if not p.code.startswith(base + ".f_"): return false
+  let rest = p.code[base.len..p.code.len]
+  for i in 0..rest.len:
+    let c = rest[i]
+    if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
+  return true
+
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
 fn str_copies(g: G, p: Place) -> Bool:
@@ -7631,6 +7653,18 @@ fn fld_moves(g: G, p: Place) -> Bool:
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
   if fld_moves(g, p): return "VU_MV(" + p.code + ")"
+  # (a Str field (t.a, t.a.b) of an element its for loop consumes, at the element's last use: moved
+  # out, the element's drop, the list's, freeing the rest; each_take in c4_stmt.vu)
+  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take > 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):
+    g.vars[v].state = "yes"
+    g.vars[v].moved_line = line
+    return "VU_MV(" + p.code + ")"
+  # (a Str element of a list its for loop consumes, passed on at its last use in the loop's own body:
+  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu)
+  if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):
+    g.vars[v].state = "yes"
+    g.vars[v].moved_line = line
+    return "VU_MV(" + p.code + ")"
   # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
   # (a write to s.f made it), moved; else copied as before.
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and (str_last_use(g, v) or v == g.ret_mv):
@@ -14964,9 +14998,16 @@ fn b_copy(var g: G, e: Node) -> CT:
   if is_copy(g, t): return value(&g, a, t)
   # (copy(x) where x is a local this block owns, mentioned nowhere after this statement: x itself,
   # moved. If that were ever wrong, x is marked moved, so a later use is a compile error.)
-  if cp_last(&g, a) >= 0:
+  let cv = cp_last(&g, a)
+  if cv >= 0:
     let r = gen(&g, a, t)
-    if r.p.ok and r.p.is_name and r.ty == t: return CT(move_place(&g, r.p, a.line), t)
+    if r.p.ok and r.p.is_name and r.ty == t:
+      # (a consumed list's element: taken out, its slot left empty; marked moved like a local)
+      if g.vars[cv].kind == "ref":
+        g.vars[cv].state = "yes"
+        g.vars[cv].moved_line = a.line
+        return CT("VU_MV(" + r.p.code + ")", t)
+      return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)
   # (a value made here, as a call's result, is already a copy no one else has)
   if b.mode == 3: return CT(b.gcode, b.ty)
@@ -14982,16 +15023,44 @@ fn b_copy(var g: G, e: Node) -> CT:
 
 # Is e a local variable owned by the current block, not moved or borrowed, and not mentioned again
 # after this statement (nor twice in it)? As str_last_use, for any type: copy(e) can move it.
+# (Also an element of a list its for loop consumes, each_take: taken out of the list.)
 fn cp_last(var g: G, e: Node) -> Int:
   if e.k != "name" or g.rest.len == 0 or g.scopes.len == 0: return -1
   let v = lookup(g, e.name)
   if v < 0: return -1
+  if g.vars[v].kind == "ref": return v if take_last(g, v, e.name) else -1
   if g.vars[v].kind != "local" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return -1
-  let ri = g.rest.len - 1
-  if not (e.name in g.rest[ri].want) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
-  if g.rest[ri].cur.get(e.name, 0) > 1 or not g.rest[ri].br: return -1
+  if not g.rest[g.rest.len - 1].br: return -1
   if g.scopes[g.scopes.len - 1].vars.get(e.name, -1) != v: return -1
-  return v
+  return v if dead_after(g, e.name, v) else -1
+
+# A for loop's element whose list the loop consumes (each_take), at its last use in the loop's own
+# body (in it or in an if or match block in it, not in a loop inside it), not moved or borrowed.
+fn take_last(g: G, v: Int, name: Str) -> Bool:
+  if g.vars[v].take <= 0 or g.vars[v].take != g.loops.len + 1 or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
+  if g.rest.len == 0 or g.scopes.len == 0 or not g.rest[g.rest.len - 1].br: return false
+  return dead_after(g, name, v)
+
+# Is variable v (named name) mentioned nowhere after the current statement in its scope? Every block
+# being compiled inside v's scope says so: the blocks of if, match and loop bodies, and the blocks some
+# rewrites compile on their own (a few of a block's statements, in the same scope, which know nothing of
+# the statements after them: an optimized build makes those, a quick build doesn't), each not
+# mentioning it after its current statement, nor twice in that statement (but for an auto-parallel
+# wrapper's: Rest.pw).
+fn dead_after(g: G, name: Str, v: Int) -> Bool:
+  var sv = g.scopes.len - 1
+  while sv >= 0 and g.scopes[sv].vars.get(name, -1) != v: sv -= 1
+  if sv < 0: return false
+  var own = false
+  var ri = g.rest.len - 1
+  while ri >= 0 and g.rest[ri].si >= sv:
+    if not (name in g.rest[ri].want) or g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+    # (a block's frame inside this one: its statement's other mentions are in an if's or match's
+    # conditions or other branches, ifm, or an auto-parallel wrapper's chunks, pw)
+    if g.rest[ri].cur.get(name, 0) > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
+    if g.rest[ri].si == sv: own = true
+    ri -= 1
+  return own
 
 # The C expression for a fresh copy of the value at pointer pa (of type t); registers t's vu_cp_T.
 fn cp_expr(var g: G, t: Str, pa: Str) -> Str:
@@ -15805,6 +15874,7 @@ fn rest_want(g: G, b: Node) -> {Str: Bool}:
   for st in b.kids:
     if st.name != "": want[st.name] = true
     for nm in st.names: want[nm] = true
+  for nm in g.takes: want[nm] = true
   return want
 
 type Hoist:
@@ -16596,6 +16666,8 @@ fn stmts(var g: G, b: Node) -> Bool:
           if lim.k == "int" and not lim.big and lim.ival > 0 and lim.ival <= 256:
             g.sort_keep[st.kids[0].id] = lim.ival
     g.rest[g.rest.len - 1].idx = i
+    g.rest[g.rest.len - 1].pw = st.k == "if" and st.op == "parmap"
+    g.rest[g.rest.len - 1].ifm = (st.k == "if" and st.op == "") or st.k == "match"
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
@@ -17683,6 +17755,14 @@ fn s_match(var g: G, n: Node) -> Bool:
   # (an enum of plain data matched in place without var: its arms bind copies of the values, as
   # `let v = x` copies such an enum, so no arm freezes it)
   let copyb = r.p.ok and not n.flag and is_copy(g, t)
+  # (the matched value given up by the match: a temporary, or a for loop's element taken at its last
+  # use: its arms' bindings are takes too, moved out at their own last use; each_take, take_last)
+  var mtake = false
+  if not copyb and not n.flag:
+    if not r.p.ok: mtake = true
+    elif r.p.is_name and n.kids[0].k == "name":
+      let mv = lookup(g, n.kids[0].name)
+      mtake = mv >= 0 and mv == r.p.root and g.vars[mv].kind == "ref" and take_last(g, mv, n.kids[0].name)
   let snap = snapshot(g)
   var ends: [Snap] = []
   var arms: [Int] = []
@@ -17705,6 +17785,7 @@ fn s_match(var g: G, n: Node) -> Bool:
       else: open(&g, "else if (" + cond + ") {{")
     push_scope(&g, false)
     let fields = copy_flds(g.enums[t].variants[k].fields)
+    var ntk = 0
     var bi = 0
     while bi < arm.names.len and bi < fields.len:
       let b = arm.names[bi]
@@ -17714,6 +17795,10 @@ fn s_match(var g: G, n: Node) -> Bool:
         if copyb: v = new_var(&g, b, fields[bi].ty, cname, "bind", false, false, arm.line)
         else: v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
         declare(&g, v)
+        if mtake and pats.len == 1:
+          g.vars[v].take = g.loops.len + 1
+          g.takes.push(b + "")
+          ntk += 1
         var at = "&" + payload(g, t, k, sp) + cf(fields[bi].name)
         if pats.len > 1:
           # (an arm of several variants: the field of whichever variant it is, the last one by default)
@@ -17728,6 +17813,7 @@ fn s_match(var g: G, n: Node) -> Bool:
     let fz = r.p.ok and arm_binds(arm) and not copyb
     if fz: g.vars[r.p.root].frozen.push(Frz(mode, n.line))
     let adiv = run_block(&g, arm.kids[0])
+    if ntk > 0: g.takes.truncate(g.takes.len - ntk)
     if fz: g.vars[r.p.root].frozen.pop()
     if not adiv: ends.push(snapshot(g))
     restore(&g, snap)
@@ -25379,6 +25465,33 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
   emit(&g, ct(g, lt) + " " + hdr + " = {{0}}; " + hdr + ".data = " + arr + "; " + hdr + ".len = {codes.len}; " + hdr + ".cap = {codes.len};")
   return hdr
 
+# A for loop over a local list at the list's last use (cp_last's test: not mentioned again in its
+# block, nor elsewhere in this statement), whose elements aren't plain data: the loop consumes the
+# list, so copy(x) of an element at its last use in the loop's own body, or a Str element passed on at
+# its last use, takes the element out of the list instead of copying it (cp_last, move_place), its slot
+# left all zero (dropped with the list as nothing). Only a faster copy: what compiles is unchanged, and
+# loops compiled another way (a parallel map) copy. Not for var (the body changes elements in
+# place), nor a map, nor a narrowed [Int].
+fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool) -> Bool:
+  if n.flag or nlw != "" or n.kids.len == 0: return false
+  # (a map's values, for k, v in m: its keys stay, kept in the map's own key chunks for Str keys)
+  if tk == "map" and (n.name2 == "" or is_set(t)): return false
+  if tk != "list" and tk != "map": return false
+  var tt = inner_of(t)
+  if tk == "map": tt = map_val(t)
+  if tt == "" or is_copy(g, tt): return false
+  # (a list the loop's head made, a call's result or the like: the loop's own, dropped after it)
+  if temp: return true
+  let e = n.kids[0]
+  if e.k != "name": return false
+  # (cp_last's test, but for a loop: the list is read once, by the loop's head, so the statement
+  # running many times (rest.br) doesn't matter; the body mustn't mention it, cur)
+  if g.rest.len == 0 or g.scopes.len == 0: return false
+  let v = lookup(g, e.name)
+  if v < 0: return false
+  if g.vars[v].kind != "local" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
+  return dead_after(g, e.name, v)
+
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
   if map_copy(&g, n): return false
@@ -25440,6 +25553,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   # (an [Int] kept narrow, nl_let: each element read by its width, which the loop can't change)
   var nlw = ""
   if root >= 0 and r.p.is_name and g.vars[root].nlw != "": nlw = nl_wv(g, root)
+  let take = each_take(&g, n, tk, nlw, t, not lit and not r.p.ok)
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
@@ -25489,6 +25603,9 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
+    if take:
+      g.vars[vv].take = g.loops.len + 1
+      g.takes.push(n.name2 + "")
     emit(&g, ct(g, val) + " *" + vc + " = &" + vref + ";")
   else:
     # (for i, x in xs: i is the loop's own counter)
@@ -25500,6 +25617,9 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vc = var_cname(&g, en)
     let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
+    if take:
+      g.vars[vv].take = g.loops.len + 1
+      g.takes.push(en + "")
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     elif nlw != "":
       let ev = tmp(&g)
@@ -25516,6 +25636,7 @@ fn s_each(var g: G, n: Node) -> Bool:
           rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
     hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
+  if take: g.takes.truncate(g.takes.len - 1)
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
