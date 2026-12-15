@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Removed: interning of 17- to 32-byte identifiers at every Str copy
+
+The comparison's third regression, lru at 4.30G instructions against 4.19G, bisected to #133, and
+within it to vu_str_copy: every copy of a 17- to 32-byte string hashed it and looked in a table of
+1,024 shared identifiers, and a repeated hash scanned its bytes for one. lru's keys contain ':', so
+each copy hashed, rescanned and then copied anyway. The table was added for the repository tools; the
+same builds with and without it, one thread (instructions, peak memory at default threads):
+
+| | with the table | without |
+|---|---|---|
+| vlint (code-master copy) | 35.30G, 136-142 MB | 35.26G, 139-141 MB |
+| vknip (code-master js) | 46.67G, 2234-2274 MB | 46.48G, 2267-2284 MB |
+| vuprettier --check | 138.2G, 751 MB | 137.5G, 762 MB |
+| bench/workloads/lru | 4.30G | 4.18G |
+
+No gain anywhere it was measured, so vu_str_copy is again a copy, or the same bytes for a static
+string; docs/tool-optimizations.md no longer lists it. tests/run_tool_speed.sh, which doesn't
+depend on it, passes.
+
 ## Fix: medium buffers handed back and forth through the shared list's lock
 
 The same comparison found calc at 4.46G instructions and 14 MB against 4.04G and 8 MB. Bisecting

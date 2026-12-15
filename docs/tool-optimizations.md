@@ -6,11 +6,6 @@ paths are required. Use `vu build --explain app.vu` for loop decisions and
 
 ## String and map operations
 
-- Repeated copies of identifier-shaped strings from 17 to 32 bytes can share
-  immutable bytes. The process has 1024 slots. A repeated fingerprint admits
-  a candidate, full byte comparison determines equality, and collisions fall
-  back to a copy. Admitted bytes remain until process exit. Appending to
-  shared text obtains writable storage as for static text.
 - First-match searches over a stable list of strings can index startswith
   and endswith by the first or last byte. Separate tables preserve source
   order. Each is built after four list lengths of comparisons. Identical

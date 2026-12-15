@@ -3316,41 +3316,12 @@ static VU_AINL vu_str vu_str_dup(const vu_str *s) {
 }
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
-/* Canonicalize repeated short identifiers. Never evict published bytes:
-   cap zero means immutable process-lifetime storage. A collision always
-   falls back to copying. Only admit a candidate on a repeated fingerprint. */
-typedef struct { unsigned len; uint8_t text[32]; } vu_symbol;
-VU_G vu_symbol vu_symbols[1024];
-VU_G VU_TL uint32_t vu_recent_symbol[32];
-static inline vu_str vu_str_copy(const vu_str *s) {
-    if (s->cap == 0) return *s;
-    if ((uint64_t)s->len - 17 <= 15) {
-        unsigned n = (unsigned)s->len;
-        uint32_t h, t;
-        memcpy(&h, s->data, 4);
-        memcpy(&t, s->data+n-4, 4);
-        h = ((h * 2654435761u) ^ t ^ n) * 2246822519u;
-        vu_symbol *p = &vu_symbols[h >> 22];
-        unsigned len = __atomic_load_n(&p->len, __ATOMIC_ACQUIRE);
-        if (len == n && memcmp(p->text, s->data, n) == 0) return (vu_str){p->text,n,0};
-        if (!len) {
-            unsigned slot = h >> 27;
-            if (vu_recent_symbol[slot] != h) vu_recent_symbol[slot] = h;
-            else {
-                for (unsigned j=0; j<n; j++) {
-                    unsigned c = s->data[j];
-                    if ((c|32u)-'a' >= 26 && c-'0' >= 10 && c != '_') return vu_str_dup(s);
-                }
-                if (__atomic_compare_exchange_n(&p->len, &len, 33, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    memcpy(p->text, s->data, n);
-                    __atomic_store_n(&p->len, n, __ATOMIC_RELEASE);
-                    return (vu_str){p->text,n,0};
-                }
-            }
-        }
-    }
-    return vu_str_dup(s);
-}
+/* (A copy of a static string is the same bytes. Copies of 17- to 32-byte identifiers once shared
+   bytes from a table of 1024 (#133): measured on main against the same builds without it, vlint,
+   vknip and vuprettier ran the same or up to 0.5% more instructions with the same peak memory, and
+   bench/workloads/lru 2.6% more, whose keys hashed and were scanned on every copy and then copied
+   anyway (a ':' isn't an identifier's). Removed.) */
+static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
 static inline vu_str vu_own_result(vu_str s) {
     return s.cap < 0 ? vu_str_dup(&s) : s;
 }
