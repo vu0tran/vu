@@ -26,8 +26,10 @@ type Var:
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
-  take: Int = -1   # a for loop's element whose list the loop consumes (each_take): moved out by a move
-                   # in the loop's own body (g.loops.len equal to this), the list's slot left empty
+  take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
+                  # in the loop's own body (g.loops.len, at least 1 there, equal to this), the list's slot
+                  # left empty; 0 for none (not -1: a negative default is a negation, whose overflow check
+                  # holds the line, which every part inlining new_var would then change with: run_split.sh)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -2705,7 +2707,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   if fld_moves(g, p): return "VU_MV(" + p.code + ")"
   # (a Str field (t.a, t.a.b) of an element its for loop consumes, at the element's last use: moved
   # out, the element's drop, the list's, freeing the rest; each_take in c4_stmt.vu)
-  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take >= 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):
+  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take > 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):
     g.vars[v].state = "yes"
     g.vars[v].moved_line = line
     return "VU_MV(" + p.code + ")"

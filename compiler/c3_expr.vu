@@ -895,6 +895,12 @@ fn str_op(var g: G, e: Node) -> CT:
         if fp.ok and fld_moves(g, fp):
           read_check(g, fp, e.line)
           return CT(move_place(&g, fp, e.line), "Str")
+      # A call can return an owned buffer. Consume it once, retaining
+      # the copy for borrowed results and avoiding the lending variant.
+      if sx.k == "call" and not g.lean and g.jview.len == 0:
+        let result = gen(&g, sx, "Str")
+        if result.p.ok: return CT("vu_str_copy(&(" + result.code + "))", "Str")
+        return CT("vu_own_result(" + result.code + ")", "Str")
       let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op == "==" or e.op == "!=":
@@ -2016,7 +2022,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " vu_has_u8(" + lv + "->data, " + lv + "->len, (uint8_t)" + xv + "); }})"
       # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
       let lx = lix_of(g, e.kids[1])
-      if lx != "":
+      if lx != "" and tkind(g, et) != "struct":
         scan = "(" + lx + ".on ? ({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + lix_fn(et) + "(&" + lx + ", " + lv + "->data, " + lv + "->len, " + xv + ") >= 0; }}) : " + scan + ")"
       let li = bw_end(&g, e.kids[0], xb, scan, "Bool")
       return bw_end(&g, e.kids[1], bm, li.code, li.ty)
