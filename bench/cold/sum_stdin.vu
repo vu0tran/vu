@@ -1,0 +1,8 @@
+# Read whitespace-separated integers, including the cost of input and splitting.
+fn main(os: Os) throws:
+  let data = os.read_stdin()?
+  var total = 0
+  for field in data.split():
+    let value = int(field)?
+    total += value
+  print("{total}")
