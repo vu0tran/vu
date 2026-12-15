@@ -1,0 +1,38 @@
+import heap
+
+type Edge:
+  to: Int
+  weight: Int
+
+type Visit:
+  distance: Int
+  node: Int
+
+fn before(a: Visit, b: Visit) -> Bool:
+  return a.distance < b.distance
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  let input = [int(s)? for s in text.split()]
+  if input.len < 3: return
+  let n = input[0]
+  let m = input[1]
+  let source = input[2]
+  var graph: [[Edge]] = [[] for _ in 0..n]
+  for e in 0..m:
+    let p = 3 + 3 * e
+    graph[input[p]].push(Edge(input[p + 1], input[p + 2]))
+
+  var distance = [-1] * n
+  distance[source] = 0
+  var pending = [Visit(0, source)]
+  while pending.len > 0:
+    let visit = heap.pop(&pending, before)
+    if visit.distance != distance[visit.node]: continue
+    for edge in graph[visit.node]:
+      let next = visit.distance + edge.weight
+      if distance[edge.to] < 0 or next < distance[edge.to]:
+        distance[edge.to] = next
+        heap.push(&pending, Visit(next, edge.to), before)
+  for d in distance:
+    print("unreachable" if d < 0 else "{d}")
