@@ -9771,11 +9771,15 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 # loops compiled another way (a parallel map) copy. Not for var (the body changes elements in
 # place), nor a map, nor a narrowed [Int].
 fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool) -> Bool:
-  if tk != "list" or n.flag or nlw != "" or n.kids.len == 0: return false
+  if n.flag or nlw != "" or n.kids.len == 0: return false
+  # (a map's values, for k, v in m: its keys stay, kept in the map's own key chunks for Str keys)
+  if tk == "map" and (n.name2 == "" or is_set(t)): return false
+  if tk != "list" and tk != "map": return false
+  var tt = inner_of(t)
+  if tk == "map": tt = map_val(t)
+  if tt == "" or is_copy(g, tt): return false
   # (a list the loop's head made, a call's result or the like: the loop's own, dropped after it)
-  if temp:
-    let tt = inner_of(t)
-    return tt != "" and not is_copy(g, tt)
+  if temp: return true
   let e = n.kids[0]
   if e.k != "name": return false
   # (cp_last's test, but for a loop: the list is read once, by the loop's head, so the statement
@@ -9784,9 +9788,7 @@ fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool) -> Bool:
   let v = lookup(g, e.name)
   if v < 0: return false
   if g.vars[v].kind != "local" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
-  if not dead_after(g, e.name, v): return false
-  let et = inner_of(g.vars[v].ty)
-  return et != "" and not is_copy(g, et)
+  return dead_after(g, e.name, v)
 
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
@@ -9899,6 +9901,9 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
+    if take:
+      g.vars[vv].take = g.loops.len + 1
+      g.takes.push(n.name2 + "")
     emit(&g, ct(g, val) + " *" + vc + " = &" + vref + ";")
   else:
     # (for i, x in xs: i is the loop's own counter)

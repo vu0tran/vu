@@ -317,7 +317,8 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   list it makes (`for x in f()`) or a local list at the list's last use consumes it: an element given away at its last use in the
   loop's body or an `if` or `match` in it (a `Str`, `copy(x)` of any element, or a `Str` field
   like `x.name`) is moved out of the list, not copied; so is a `match` binding of such an element
-  or of a temporary (`match x: Word(w): out.push(w)`). What compiles is the same; only the copy is saved.
+  or of a temporary (`match x: Word(w): out.push(w)`), and a map's value in `for k, v in m`
+  (its keys are still copied). What compiles is the same; only the copy is saved.
 - **`let` of a part is a view.** `let items = bag.items`, where the value is a list, struct
   or enum that can't be moved (it's a field or element, or something borrowed), gives a
   read-only view instead of a move. Until the view's block ends, the variable it comes from
