@@ -68,6 +68,13 @@ def main():
         for n in (0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 4080, 4081, 8192):
             cases.append(((a * (n // len(a) + 1))[:n], a, b'!'))
             cases.append((a + b'axxa' * (n // 4) + b'x' * (n % 4), a, b'!'))
+    # One-byte deletion across block boundaries and sparse/dense transitions.
+    for n in (31, 32, 33, 63, 64, 65, 256):
+        for drop in (b'x', b'\0', b'\xff'):
+            for gap in (0, 1, 3, 4, 15, 31, 32, 63):
+                row = (drop + b'a' * gap) * n
+                cases.append((row[:n], drop, b''))
+                cases.append((b'z' * 17 + row[:n] + b'end' * 32 + drop, drop, b''))
     for i in range(256):
         s = bytes(rng.choices(b'abc', k=128))
         cases.append((s, bytes(rng.choices(b'abc', k=1 + i % 7)), b'!'))
