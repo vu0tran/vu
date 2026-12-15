@@ -9927,13 +9927,17 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
 
 # Only fuse built-in Str methods. Preserve fixed-text folding and ordinary
 # dispatch for user methods with the same names.
-fn consumer_method(g: G, call: Node) -> Str:
+fn consumer_method(g: G, call: Node, length: Bool) -> Str:
   if call.k != "call" or call.kids.len == 0: return ""
   let method = call.kids[0]
   if method.k != "field" or method.kids.len != 1: return ""
   if method.name != "split" and method.name != "replace" and method.name != "join": return ""
   let recv = method.kids[0]
   if recv.k == "str" and method.name == "join": return "join"
+  # A string slice can feed split().len directly. Leave indexed splits alone.
+  if length and method.name == "split" and recv.k == "slice" and recv.kids[0].k == "name":
+    let base = lookup(g, recv.kids[0].name)
+    if base >= 0 and g.vars[base].ty == "Str": return "split"
   if recv.k != "name": return ""
   let v = lookup(g, recv.name)
   if v < 0 or g.vars[v].ty != "Str": return ""
@@ -9943,14 +9947,14 @@ fn consumer_method(g: G, call: Node) -> Str:
 # Literal indices cannot change the receiver or separator during evaluation.
 fn direct_split_index(g: G, e: Node) -> Bool:
   if e.k != "index" or e.kids[1].k != "int" or e.kids[1].big or e.kids[1].ival < 0: return false
-  return consumer_method(g, e.kids[0]) == "split"
+  return consumer_method(g, e.kids[0], false) == "split"
 
 fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and direct_split_index(g, e.kids[0]):
     let item = e.kids[0]
     let index = value(&g, item.kids[1], "Int")
     return str_method_impl(&g, item.kids[0], true, index.code, item.line)
-  if e.name == "len" and consumer_method(g, e.kids[0]) != "":
+  if e.name == "len" and consumer_method(g, e.kids[0], true) != "":
     return str_method_impl(&g, e.kids[0], true, "", e.line)
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
@@ -14270,6 +14274,8 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
     let sa = e.kids[1].kids[0]
     if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
   let stripping = name == "strip" or name == "lstrip" or name == "rstrip"
+  # Keep the snapshot if evaluating the separator could change the source.
+  if name == "split" and count_only and recv.k == "slice": slice_view_ok(&g, recv, e)
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":

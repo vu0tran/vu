@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Count split fields directly on string slices
+
+For a named string, `text[start..end].split(",").len` now counts fields without building a
+list. The compiler also avoids copying the slice when the separator can't change the source.
+This works for whitespace splitting and multi-byte separators too.
+
+On Linux x86-64 with GCC 14, bench/cold/slice_fields.vu took 18.29 → 10.42 ms for 100,000
+comma-delimited rows and 14.94 → 10.39 ms for 100,000 log lines (medians of 21 alternating
+process pairs against f7e9065, including file reads). Tests compare every slice of small
+inputs with materialized splits and check source mutation, invalid bounds and empty separators.
+
 ## vu run builds small programs with -O1 (their code about 3 times as fast)
 
 vu run compiled with -O0, so a script ran about three times slower than its -O1 build, even though
