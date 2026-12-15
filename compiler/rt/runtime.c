@@ -3334,6 +3334,9 @@ static inline vu_str vu_str_copy(const vu_str *s) {
     }
     return vu_str_dup(s);
 }
+static inline vu_str vu_own_result(vu_str s) {
+    return s.cap < 0 ? vu_str_dup(&s) : s;
+}
 /* s lent (a lending copy's return, gen_vr_copies): a view of its bytes, never freed; static text as it is */
 static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 0) r.cap = -1; return r; }
 /* m.get(k, d)'s value lent where the result is only read (vr_get_roots): vu_str_lend, under a name
@@ -3860,7 +3863,15 @@ static inline void vu_strip_ends(const uint8_t *d, int64_t n, const vu_str *char
     int64_t a = 0, b = n;
     if (!chars) {
         if (left && a < b && vu_is_ws(d[a])) a = vu_ws_skip(d, a, b, true);
-        if (right) while (b > a && vu_is_ws(d[b - 1])) b--;
+        if (right && b > a && vu_is_ws(d[b-1])) {
+            while (b-a >= 16) {
+                vu_b16 v = vu_b16_load(d+b-16);
+                vu_b16 m = (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
+                if (vu_b16_run(m) != 16) break;
+                b -= 16;
+            }
+            while (b > a && vu_is_ws(d[b-1])) b--;
+        }
     } else {
         uint64_t set[4] = {0, 0, 0, 0};
         for (int64_t k = 0; k < chars->len; k++) set[chars->data[k] >> 6] |= (uint64_t)1 << (chars->data[k] & 63);
@@ -4511,7 +4522,8 @@ static inline __attribute__((always_inline)) unsigned vu_nl_settle(vu_nl *l, uns
     }
     return l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
 }
-/* [v] * n: as narrow as v allows when n is at least VU_NL_MIN (the checks and messages are a list's). */
+/* Repeated values have a known range without a sampling pass.
+   Pack at 64K elements, retaining the ordinary widening path. */
 static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line);
 static inline __attribute__((always_inline)) unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) { return VU_NL_OUT(l, vu_nrep_(&vu_lc_, v, n, line)); }
 static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line) {
@@ -4520,7 +4532,7 @@ static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line) {
     if (n <= 0) return 3;
     if (n > (int64_t)(PTRDIFF_MAX / 8)) vu_fail(line, "list of %lld x %lld elements is too large", 1LL, (long long)n);
     unsigned w = 3;
-    if (n >= VU_NL_MIN) { w = vu_nl_need(v); if (w == 3) w = 4; }
+    if (n >= 65536 || n >= VU_NL_MIN) { w = vu_nl_need(v); if (w == 3) w = 4; }
     unsigned b = VU_NLB(w);
     l->p = vu_lalloc((size_t)n << b);
     l->len = l->cap = n;
@@ -6975,8 +6987,8 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; } vu_lix;
-static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); }
+typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; } vu_lix;
+static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys); }
 /* Stable byte buckets. The first 256 slots are heads, the remaining
    n slots are links. Reverse insertion preserves first-match semantics. */
 static int64_t vu_edge_search(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x, int tail) {
@@ -7082,6 +7094,33 @@ static __attribute__((noinline)) int64_t NAME(vu_lix *ix, const T *a, int64_t n,
 VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_i64, vu_lix_build_i64, VU_LIX_K, VU_LIX_MIN)
 VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN)
 VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS)
+
+/* An immutable record list can pay for one compact key column. Charge
+   actual comparisons before materializing it. Other columns still scan.
+   Str headers borrow bytes from the list, never owning or dropping them. */
+#define VU_FIELD_INDEX(NAME,T,XT,EQ,BUILD) \
+static __attribute__((noinline)) int64_t NAME##_field(vu_lix *ix, const void *rows, int64_t n, size_t stride, size_t off, XT x) { \
+    if (ix->keys && ix->field == off && ix->slot) return NAME(ix, (const T *)ix->keys, n, x); \
+    const unsigned char *p = (const unsigned char *)rows + off; \
+    int64_t hit = -1; \
+    for (int64_t i = 0; i < n; i++) { \
+        T v; memcpy(&v, p + stride * i, sizeof v); \
+        if (EQ) { hit = i; break; } \
+    } \
+    if (!ix->keys && (uint64_t)n <= SIZE_MAX / sizeof(T)) { \
+        ix->work += hit < 0 ? n : hit + 1; \
+        if (ix->work >= 4*n) { \
+            T *keys = (T *)malloc(sizeof(T) * (size_t)n); \
+            if (!keys) { ix->on = false; return hit; } \
+            for (int64_t i = 0; i < n; i++) memcpy(keys+i, p+stride*i, sizeof(T)); \
+            ix->field = off; ix->keys = keys; BUILD(ix, keys, n); \
+        } \
+    } \
+    return hit; \
+}
+VU_FIELD_INDEX(vu_lix_i64, int64_t, int64_t, v == x, vu_lix_build_i64)
+VU_FIELD_INDEX(vu_lix_str, vu_str, const vu_str *, vu_str_eq(&v,x), vu_lix_build_str)
+#undef VU_FIELD_INDEX
 
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
@@ -7283,8 +7322,13 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
            reads. No extra syscall for the usual small source file. */
         if (want >= 1024*1024) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
+/* Batch the payload and EOF probe in one regular-file read.
+           If more data arrives or a short read precedes the known end,
+           continue the normal loop. Limit extra capacity on Linux to small files. */
 #if defined(__APPLE__)
         vu_str_reserve(&s, want + 1);
+#elif defined(__linux__)
+        vu_str_reserve(&s, want + (want < 1024*1024));
 #else
         vu_str_reserve(&s, want);
 #endif
@@ -7302,7 +7346,7 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
         if (n == 0) break;
         if (room > 0) {
             s.len += n;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
             if (s.len == want && n < room) break;
 #endif
         }

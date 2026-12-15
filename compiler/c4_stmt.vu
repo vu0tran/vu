@@ -792,7 +792,7 @@ fn stream_pair(var g: G, b: Node, i: Int) -> Bool:
   let st = b.kids[i]
   if i + 1 >= b.kids.len or st.flag or st.ty != "" or st.op != "" or st.kids.len != 1: return false
   let e = st.kids[0]
-  if e.k != "call" or e.kids[0].k != "field" or e.kids[0].name != "split": return false
+  if e.k != "call" or e.kids[0].k != "field": return false
   let r = e.kids[0].kids[0]
   if r.k != "name" or r.name == st.name or not split_call(&g, e): return false
   let v = lookup(g, r.name)
@@ -1011,11 +1011,11 @@ fn stmts(var g: G, b: Node) -> Bool:
     elif i == streamed:
       var direct = copy_node(st)
       direct.kids[0] = copy_node(b.kids[i - 1].kids[0])
-      pm_note(&g, st.line, "one consumer of split, stream pieces without a list")
+      pm_note(&g, st.line, "one consumer of " + direct.kids[0].kids[0].name + ", stream pieces without a list")
       div = each_split(&g, direct)
     elif st.k == "let" and not g.lean and not g.workload_off and not g.par_on and stream_pair(&g, b, i):
       streamed = i + 1
-      let lt = reg(&g, "[Str]")
+      let lt = reg(&g, "[Int]" if st.kids[0].kids[0].name == "codes" else "[Str]")
       let cn = var_cname(&g, st.name)
       let v = new_var(&g, st.name, lt, cn, "local", false, false, st.line)
       declare(&g, v)
@@ -10401,6 +10401,7 @@ type LixM:
   list: Str
   x: Node
   edge: Str = ""
+  column: Str = ""
 
 fn lix_no() -> LixM:
   return LixM(false, "", blank_node())
@@ -10425,6 +10426,21 @@ fn lix_search(n: Node) -> LixM:
   let st = b.kids[at]
   if st.k != "if" or st.kids.len != 2: return exact
   let test = st.kids[0]
+  # Reuse the scalar proof for row.key == query. Only the direct element
+  # can be projected, never an expression or a field of the query.
+  if test.k == "bin" and test.op == "==":
+    for side in 0..2:
+      let f = test.kids[side]
+      if f.k != "field" or f.kids.len != 1: continue
+      let base = f.kids[0]
+      if base.k != "index" and base.k != "name": continue
+      var row = copy_node(n)
+      row.kids[2].kids[at].kids[0].kids[side] = copy_node(base)
+      var hit = lix_range_match(row)
+      if hit.ok and hit.x.id == test.kids[1 - side].id:
+        hit.column = f.name + ""
+        return hit
+    return exact
   if test.k != "call" or test.kids.len != 2 or test.kids[0].k != "field": return exact
   let op = test.kids[0].name
   if op != "startswith" and op != "endswith": return exact
@@ -10524,6 +10540,7 @@ fn lix_each_range(n: Node, base: Int) -> Node:
 type LixUse:
   sites: Int
   bad: Bool
+  projected: Bool = false
 
 fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
@@ -10554,12 +10571,17 @@ fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
     u.bad = true
     return
   if k == "each" and lix_is(e.kids[0], xs) and not e.flag:
-    if lix_each_match(e).ok: u.sites += 1
+    let found = lix_each_match(e)
+    if found.ok:
+      u.sites += 1
+      if found.column != "": u.projected = true
     for i in 1..e.kids.len: lix_scan(g, e.kids[i], xs, &u)
     return
   if k == "range":
     let m = lix_search(e)
-    if m.ok and m.list == xs: u.sites += 1
+    if m.ok and m.list == xs:
+      u.sites += 1
+      if m.column != "": u.projected = true
   if k == "call":
     let m = lix_call_match(g, e)
     if m.ok and m.list == xs:
@@ -10620,10 +10642,11 @@ fn lix_names(g: G, n: Node) -> [Str]:
     # (an [Int] kept narrow, nl_let: its elements aren't an int64_t array to index)
     if g.vars[v].nlw != "": continue
     let et = inner_of(t)
-    if not (et == "Int" or et == "Float" or et == "Str"): continue
+    let record = tkind(g, et) == "struct" and et in g.structs
+    if not (et == "Int" or et == "Float" or et == "Str" or record): continue
     var u = LixUse(0, false)
     for i in 0..n.kids.len: lix_scan(g, n.kids[i], name, &u)
-    if u.bad or u.sites == 0: continue
+    if u.bad or u.sites == 0 or (record and not u.projected): continue
     names.push(name + "")
   return names
 
@@ -10635,7 +10658,9 @@ fn lix_gen(var g: G, n: Node, names: [Str]) -> Int:
     let ix = tmp(&g)
     emit(&g, "vu_lix " + ix + " __attribute__((cleanup(vu_lix_drop))) = {{0}};   /* searches of " + name + " (lix_loop) */")
     let v = lookup(g, name)
-    emit(&g, lix_fn(inner_of(g.vars[v].ty)) + "_init(&" + ix + ", (" + var_lv(g, v) + ").len);")
+    let elem = inner_of(g.vars[v].ty)
+    let init = "vu_lix_i64" if tkind(g, elem) == "struct" else lix_fn(elem)
+    emit(&g, init + "_init(&" + ix + ", (" + var_lv(g, v) + ").len);")
     ixs.push(ix)
     on.push(ix + ".on")
   # two copies, chosen by whether a list is long enough for an index: with one, the loop as before
@@ -10676,7 +10701,13 @@ fn lix_range(var g: G, n: Node) -> Int:
   let ix = lix_of(g, lnode)
   if ix == "": return 0
   let lv = lookup(g, m.list)
-  let et = inner_of(g.vars[lv].ty)
+  let row = inner_of(g.vars[lv].ty)
+  var et = row + ""
+  if m.column != "":
+    if not (row in g.structs) or is_n32(g, row, m.column): return 0
+    et = struct_field(g, row, m.column)
+    if et != "Int" and et != "Str": return 0
+  elif tkind(g, row) == "struct": return 0
   if m.edge != "" and et != "Str": return 0
   if probe_type(&g, m.x) != et: return 0
   open(&g, "{{")
@@ -10700,9 +10731,13 @@ fn lix_range(var g: G, n: Node) -> Int:
   var xdecl = ct(g, et) + " " + xv + " = " + xb.code + ";"
   if et == "Str": xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
   var search = lix_fn(et)
+  var layout = ""
+  if m.column != "":
+    search += "_field"
+    layout = "sizeof(*" + lp + "->data), __builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + "), "
   if m.edge != "":
     search = "vu_lix_" + m.edge
-  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + xv + "); }})"
+  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + layout + xv + "); }})"
   let fx = bw_end(&g, m.x, xb, find, "Int")
   let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
   emit(&g, "int64_t " + pv + " = " + fl.code + "; if (" + pv + " >= 0) {{ " + clo + " = " + pv + "; " + chi + " = " + pv + " + 1; }}")
