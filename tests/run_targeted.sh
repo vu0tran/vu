@@ -95,21 +95,31 @@ jobs=${VU_TARGETED_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null ||
 res=$(mktemp -d); mkdir -p "$res/targeted"
 # SHARD=I/N runs every Nth test from the Ith (the gate runs the suite as N shards side by side)
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
-mine() { [ "$sn" = 1 ] || [ $(( $(printf '%s' "$1" | cksum | cut -d' ' -f1) % sn + 1 )) -eq "$si" ]; }
-for f in targeted/${ONLY:-*}.vu; do   # ONLY=5[12]*_iface* runs some
-  [ -f "$f" ] && mine "$f" || continue
-  if sed -n 2p "$f" | grep -q '^# expect: compile '; then continue; fi
-  printf '%s\n' "$f"
-done | xargs -P "$jobs" -I{} sh "$self" --one {} "$res/{}.out"
+# Select once. Keep the existing POSIX checksum assignment and report order.
+# Timing-sensitive cases run alone after the worker pool drains.
+: > "$res/selected"; : > "$res/timed"; : > "$res/parallel"
 for f in targeted/${ONLY:-*}.vu; do
-  [ -f "$f" ] && mine "$f" || continue
-  if sed -n 2p "$f" | grep -q '^# expect: compile '; then one "$f" > "$res/$f.out"; fi
+  [ -f "$f" ] || continue
+  if [ "$sn" != 1 ]; then
+    sum=$(printf '%s' "$f" | cksum) || exit 1
+    [ $((${sum%% *} % sn + 1)) -eq "$si" ] || continue
+  fi
+  printf '%s\n' "$f" >> "$res/selected"
+  second=
+  { IFS= read -r first && IFS= read -r second; } < "$f"
+  case "$second" in
+    '# expect: compile '*) printf '%s\n' "$f" >> "$res/timed" ;;
+    *) printf '%s\n' "$f" >> "$res/parallel" ;;
+  esac
 done
-for f in targeted/${ONLY:-*}.vu; do
-  [ -f "$f" ] && mine "$f" || continue
+xargs -P "$jobs" -I{} sh "$self" --one {} "$res/{}.out" < "$res/parallel"
+while IFS= read -r f; do
+  one "$f" </dev/null > "$res/$f.out"
+done < "$res/timed"
+while IFS= read -r f; do
   if [ -s "$res/$f.out" ]; then cat "$res/$f.out"
   else printf 'FAIL  %s\n      attack: \n      result: NO RESULT (the runner itself failed)\n' "$f"; fi
-done > "$res/all"
+done < "$res/selected" > "$res/all"
 cat "$res/all"
 pass=$(grep -c '^ok    ' "$res/all"); fail=$(grep -c '^FAIL  ' "$res/all")
 rm -rf "$res"

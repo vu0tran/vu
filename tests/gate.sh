@@ -25,9 +25,9 @@ fi
 export VU_REAL="$PWD/../vu"
 export VU_CACHE=${VU_CACHE-$HOME/.cache/vu-gate}
 jobs=${GATE_JOBS:-$(nproc)}
-# the gate runs suites side by side already: the suites that would run their own parts side by side
-# (CI uses that) run them one at a time here
-export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-1} VU_FETCH_JOBS=${VU_FETCH_JOBS:-1} VU_DIFF_JOBS=${VU_DIFF_JOBS:-1}
+# Fetch shares the machine with other suites. The build-heavy workers
+# are sized after suite selection below.
+export VU_FETCH_JOBS=${VU_FETCH_JOBS:-1}
 # the two longest suites run as this many shards each, so they don't finish long after the rest
 shards=${GATE_SHARDS:-8}
 out=$(mktemp -d); stamp="$out/stamp"; : > "$stamp"
@@ -60,8 +60,8 @@ export -f suite; export out
 # first (it runs its programs on every core, then checks that take minutes on one), then the shards of
 # the suites that check one program after another
 sharded=(run_differential.sh run_targeted.sh run_loops.sh run_tile.sh)
-# (run_split.sh takes SHARD too: run whole here, in shards on CI)
-shardable=("${sharded[@]}" run_split.sh)
+# These additional suites run whole locally and accept shards in CI.
+shardable=("${sharded[@]}" run_split.sh run_arm64.sh)
 together=(run_split.sh)
 for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
 together+=(run_cli.sh run_selfhost.sh run_fmt.sh run_arm64.sh run_macos.sh run_json.sh
@@ -74,10 +74,24 @@ if [ -n "$GATE_SUITES" ]; then
   pick() { local u; for u in "$@"; do case " $GATE_SUITES " in *" $u "*) echo "$u" ;; esac; done; }
   # (a sharded suite's shards as named, in any number; named whole, it runs as one unit, SHARD unset)
   sh_units=$(for u in $GATE_SUITES; do for s in "${shardable[@]}"; do case "$u" in ("$s"|"$s@"*of*) echo "$u" ;; esac; done; done)
-  together=($(pick "${together[@]}" | grep -v @) $sh_units); alone=($(pick "${alone[@]}"))
+  # Whole shardable suites are already in sh_units. Never launch two
+  # copies writing the same result file when a plan requests one whole.
+  whole=()
+  for s in "${together[@]}"; do
+    case " ${shardable[*]} " in *" ${s%@*} "*) continue ;; esac
+    whole+=("$s")
+  done
+  together=($(pick "${whole[@]}") $sh_units); alone=($(pick "${alone[@]}"))
   unknown=$(for u in $GATE_SUITES; do case " ${together[*]} ${alone[*]} " in (*" $u "*) ;; (*) echo "$u" ;; esac; done)
   [ -z "$unknown" ] || { echo "GATE FAILED: GATE_SUITES names no suite of the gate: $unknown"; exit 1; }
 fi
+# Give build-heavy suites the spare cores of a lightly loaded part.
+# Honour explicit overrides and keep each at one worker in a full local gate.
+workers=1
+if (( ${#together[@]} > 0 && jobs > ${#together[@]} )); then
+  workers=$((jobs / ${#together[@]}))
+fi
+export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-$workers} VU_DIFF_JOBS=${VU_DIFF_JOBS:-$workers}
 [ ${#together[@]} -gt 0 ] && printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
 # a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
 for s in "${shardable[@]}"; do
@@ -86,6 +100,8 @@ for s in "${shardable[@]}"; do
   rc=0; t=0; a=0; b=0; c=0
   for u in "${units[@]}"; do
     f="$out/$u"
+    # Preserve skip evidence for GATE_NO_SKIPS even when counts are folded.
+    if grep -a -q -E '^[0-9]+ passed.*skipped' "$f.log"; then echo "skipped: $u"; fi
     grep -a -v -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null
     last=$(grep -a -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null | tail -1)
     set -- $(echo "$last" | grep -oE '[0-9]+' | tr '\n' ' ') 0 0 0
