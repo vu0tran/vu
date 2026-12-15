@@ -1,0 +1,21 @@
+# attack: whitespace word starts spanning 16-byte blocks and 255-block accumulator resets
+# expect: output ok
+fn materialize(s: Str) -> [Str]:
+  return s.split()
+
+fn main():
+  for pattern in ["x ", " x", " ", "x", "é\t\r\n字", str([byte(0), byte(11), byte(12), byte(255)])]:
+    var text = ""
+    while text.len < 8200: text += pattern
+    for n in [0, 1, 2, 15, 16, 17, 18, 31, 32, 33, 4080, 4081, 4096, 4097, 8161, 8193]:
+      let sample = text[0..n]
+      let words = materialize(sample)
+      if sample.split().len != words.len: print("bad {n}")
+  for pattern in ["x", " "]:
+    var prefix = ""
+    for i in 0..132:
+      let text = prefix + " one\t two  three "
+      let words = materialize(text)
+      if text.split().len != words.len: print("bad prefix {i}")
+      prefix += pattern
+  print("ok")

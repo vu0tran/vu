@@ -3951,13 +3951,15 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
 }
 /* ---- Python's string methods. Strings are bytes; whitespace is ASCII (space \t \n \r \v \f). */
 static inline bool vu_is_ws(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static inline vu_b16 vu_ws_mask(vu_b16 v) {
+    return (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
+}
 /* How many bytes from d[i] on (up to n) are whitespace (ws true) or not (ws false): 16 at a time
    while there are 16, the lanes that are ' ' or '\t'..'\r' found with two vector compares. A word or
    a run of spaces split() steps over is then one or two blocks, not a test of each byte. */
 static inline int64_t vu_ws_skip(const uint8_t *d, int64_t i, int64_t n, bool ws) {
     while (n - i >= 16) {
-        vu_b16 v = vu_b16_load(d + i);
-        vu_b16 m = (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
+        vu_b16 m = vu_ws_mask(vu_b16_load(d + i));
         int k = vu_b16_run(ws ? m : ~m);
         i += k;
         if (k < 16) return i;
@@ -4096,10 +4098,35 @@ static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
         if (!sep->len) vu_fail(line, "split() separator can't be empty");
         return 1 + vu_str_count(s, sep);
     }
-    int64_t pos = 0, n = 0;
-    vu_str word;
-    while (vu_split_view(s, NULL, &pos, &word, line)) n++;
-    return n;
+    if (!s->len) return 0;
+    const uint8_t *d = s->data;
+    bool leading_ws = vu_is_ws(d[0]);
+    int64_t total = !leading_ws, i = 1;
+    /* Long uniform prefixes have no word boundaries. Check four blocks per
+       reduction so a single long field or whitespace run stays cheap. */
+    while (s->len - i >= 64) {
+        vu_b16 a = vu_ws_mask(vu_b16_load(d + i));
+        vu_b16 b = vu_ws_mask(vu_b16_load(d + i + 16));
+        vu_b16 c = vu_ws_mask(vu_b16_load(d + i + 32));
+        vu_b16 e = vu_ws_mask(vu_b16_load(d + i + 48));
+        if (leading_ws ? !vu_b16_all(a & b & c & e) : !vu_b16_none(a | b | c | e)) break;
+        i += 64;
+    }
+    /* Remaining words start at whitespace-to-nonwhitespace transitions.
+       Overlap adjacent blocks by one byte to count starts at boundaries. */
+    while (s->len - i >= 16) {
+        int64_t blocks = (s->len - i) / 16;
+        if (blocks > 255) blocks = 255;  /* as in vu_count_byte, avoid byte overflow */
+        vu_b16 acc = vu_b16_splat(0);
+        for (int64_t b = 0; b < blocks; b++, i += 16) {
+            vu_b16 prev = vu_ws_mask(vu_b16_load(d + i - 1));
+            vu_b16 curr = vu_ws_mask(vu_b16_load(d + i));
+            acc -= prev & ~curr;
+        }
+        total += vu_b16_sum(acc);
+    }
+    for (; i < s->len; i++) total += vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]);
+    return total;
 }
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
