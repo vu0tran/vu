@@ -13,7 +13,8 @@ Usage:
       where NAME (a function, type, const or method) is defined in FILE.vu and the modules it
       imports: file, line and the definition's first line
   vu run [--release] [--json] FILE.vu [ARGS...]
-      quick unoptimized build (-O0), then run it with ARGS; --release builds optimized first.
+      quick build (-O1, or -O0 for a program past 3,000 lines of C functions; VU_QUICK_OPT=0 or 1
+      picks one), then run it with ARGS; --release builds optimized first.
       A panic prints the chain of calls that led to it (in quick builds).
       The binary is kept (in ~/.cache/vu/run), so the same program runs again without building;
       VU_RUN_CACHE=off builds every time. A script can start with: #!/usr/bin/env -S vu run
