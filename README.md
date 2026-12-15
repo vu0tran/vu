@@ -1,40 +1,43 @@
 # Vu
 
-**A backend language where the common security mistakes don't compile, whoever writes the code:
-you, or the AI you asked.** Vu is small, compiled and memory-safe, with Python-style syntax. Its
-compiler and standard library turn the usual ways web backends get hacked into compile errors:
+Vu is an experimental, statically typed language for backend services and command-line tools.
+It uses indentation-based syntax and checks ownership at compile time. The compiler is written
+in Vu and emits C, which GCC or Clang compiles to a native executable.
 
-- **SQL injection doesn't compile.** `pg.query`, `pg.exec` and SQLite's `query` and `exec` take SQL
-  written in the program; text built at run time can't be passed there, so values go in only as
-  `$1, $2`. (The one way to run SQL text, `run_sql`, is for migration files and consoles, and takes
-  no values.)
-- **XSS doesn't compile.** Templates escape every value, and text becomes HTML only through an
-  explicit `web.trust`.
-- **A package can't steal your secrets.** Each dependency gets only the capabilities its `vu.pkg`
-  line grants: files, the network, the environment (where tokens live), C. A compromised update that
-  reaches for any other stops the build, naming the package:
+[Getting started](#getting-started) · [Language examples](#what-it-looks-like) ·
+[Performance](#performance) · [Token counts](#token-counts) · [Limits](#limits)
 
-  ![The same compromised package: in Node it sends GITHUB_TOKEN to the attacker; in Vu the build stops](examples/supply-chain/demo.gif)
+For a first project, [install Vu](#getting-started) and run the following commands in a
+writable directory. The check runs without a PostgreSQL server.
 
-- **Every route says who may call it.** `web.get(&app, "/admin", web.Only(is_admin), admin)`; a route
-  without its `web.Anyone`, `web.SignedIn(...)` or `web.Only(...)` doesn't compile, so an endpoint
-  nobody decided about can't ship by accident.
-- **No forged requests to cloud credentials.** The HTTP client never connects to the metadata
-  address (169.254.169.254, in any spelling), checks addresses so DNS can't switch them, and
-  `http.get_public` keeps URLs from users off your private network.
-- And the rest done the way that's hard to get wrong: no memory bugs and no garbage collector, CSRF
-  tokens, cookies HttpOnly/Secure/SameSite by default, password hashes compatible with Django's,
-  rate limits for sign-in, path traversal and open redirects refused, TLS checks that can't be
-  turned off.
-
-```
-curl -fsSL https://vulang.org/install | sh
-vu new app notes      # a web app with accounts on PostgreSQL: every route with its Who, CSRF-checked forms
+```sh
+vu new app notes
+cd notes
+vu check main.vu
 ```
 
-What it doesn't cover: which rows a signed-in user may see (queries still say
-`where user_id = $2`), logic mistakes, secrets you print yourself, C code you grant `ffi`, and bugs in
-Vu itself. [BREAK_IT.md](BREAK_IT.md) is how to report one.
+## Security in a Vu backend
+
+Vu checks calls to the standard library at compile time. The application still decides who
+can read or change each record. For example, `web.SignedIn(...)` can require a session, but a
+query for a private note still needs to check that the note belongs to the current user.
+
+| Area | What Vu checks | What to review |
+|---|---|---|
+| SQL | PostgreSQL and SQLite `query` and `exec` require constant SQL. Values travel separately. | Both libraries also expose `run_sql` for raw SQL. Keep untrusted input out of it. |
+| HTML | `web.render` requires a constant template and escapes text values. `web.html` requires `web.Html`. | `web.trust` accepts raw markup. Check URL schemes separately and keep untrusted text out of script and style contexts. |
+| Routes | `web.get` and `web.post` require an explicit policy such as `web.Anyone`, `web.SignedIn(...)` or `web.Only(...)`. | The compiler accepts `web.Anyone` even on an administrative route. Test denied requests and access across accounts. |
+| Dependencies | Package declarations restrict access to capabilities such as files, network, environment and C interoperability. | Audit the capabilities granted and any sensitive data passed directly to dependencies. |
+
+Try checking the [route with no access policy](tests/targeted/752_web_who_missing.vu) or the
+[template built from runtime text](tests/targeted/643_web_template_const.vu). Both examples
+should fail `vu check`. For the runtime checks, review the [web tests](tests/run_web.py).
+
+Use `vu check main.vu --caps` to inspect a program's capabilities. For outbound requests to
+user-supplied URLs, see `http.get_public`. See [the backend guide](docs/backends.md) for
+examples and [BREAK_IT.md](BREAK_IT.md) for reporting security issues.
+
+![A dependency asks for access to the environment and the Vu build rejects it](examples/supply-chain/demo.gif)
 
 ## Speed up slow Python
 
@@ -65,10 +68,9 @@ measures that and leaves the function alone. How it works, and how to write a po
 
 ## The language
 
-Vu is a small, compiled systems language with Python-style syntax. It's designed to be cheap for
-an LLM to read and write, quick to compile, free of memory bugs without a garbage collector, and
-about as fast as C. The compiler checks types and ownership, translates the program to C, and
-builds a native binary with the system C compiler.
+Functions borrow non-copyable arguments by default. Values that need to outlive the call can be
+moved into an owning parameter. The compiler inserts cleanup code without a tracing garbage
+collector. This example builds a tree and counts its nodes.
 
 ```
 type Tree:
@@ -88,9 +90,6 @@ fn main():
   print("nodes: {check(make(arg(1, 10)))}")
 ```
 
-Vu is an experiment. v0 runs on Linux (x86-64 and ARM64) and macOS (ARM64); CI runs the tests on
-all three. The compiler is written in Vu.
-
 ## Getting started
 
 Install a release (Linux x86-64 or ARM64 with glibc 2.34 or later, or macOS on Apple silicon):
@@ -100,19 +99,20 @@ curl -fsSL https://vulang.org/install | sh           # into ~/.vu, with the comm
 brew tap vu0tran/vu https://github.com/vu0tran/vu && brew install vu0tran/vu/vu     # or Homebrew
 ```
 
-The installer checks the archive against the release's SHA-256 sums; `VU_VERSION=0.2.0` picks a
-version, and running it again updates. The archives are also on the
-[releases page](https://github.com/vu0tran/vu/releases).
+The installer checks the archive against the release's SHA-256 sums. Set `VU_VERSION` to
+select a [published release](https://github.com/vu0tran/vu/releases). Run `vu version` to
+check the installed version.
 
-Vu builds programs through a C compiler: gcc or clang on Linux (`CC=clang` for clang), the Command
-Line Tools on macOS (`xcode-select --install`), and git for packages. Or, from source: clone the
-repository and run `./vu`. The first run builds the compiler from `compiler/vuc_seed.c`, the C the
-compiler produces from itself, so nothing else is needed.
+You need GCC or Clang on Linux, or the Command Line Tools on macOS (`xcode-select --install`).
+Packages use Git. To build from source, clone the repository and run `./vu version` from
+its root. The first invocation builds the compiler from the checked-in C seed and its header.
+The examples below use the repository launcher. For an installed compiler, use `vu` and
+adjust the paths to your project.
 
 ```
-./vu run examples/binarytrees.vu 16      # build without optimization and run
-./vu check examples/json.vu              # type and ownership errors only, in milliseconds
-./vu build examples/nbody.vu -o nbody    # optimized binary (-O3 -march=native)
+./vu run examples/binarytrees.vu 16      # quick build and run, cached by default
+./vu check examples/json.vu              # check without generating a binary
+./vu build examples/nbody.vu -o nbody    # build an optimized binary
 ./vu build app.vu --san                  # with AddressSanitizer, UBSan and LeakSanitizer
 ./vu fmt app.vu                          # format in place
 ./vu test app_test.vu                    # run each fn test_... in its own process
@@ -121,24 +121,26 @@ compiler produces from itself, so nothing else is needed.
 ./vu help                                # every command and flag
 ```
 
-A backend to deploy:
+To create a PostgreSQL backend from the repository root, choose one generator. The first serves HTML.
+The second serves a JSON API. Follow the generated README for database setup.
 
-```
-./vu new app notes                       # pages with accounts on PostgreSQL: sign-up, sign-in, forms
-./vu new api notes                       # or a JSON API: sign-up, sessions by cookie or token, per-user data
-cd notes && DATABASE_URL=postgresql://... ../vu run main.vu
+```sh
+./vu new app notes
+# Alternatively, run ./vu new api notes in a fresh directory.
+cd notes
+# Set DATABASE_URL as described in the generated README, then run
+../vu run main.vu
 ```
 
-It comes with a Dockerfile and a `railway.json`. Passwords, sessions, SQL parameters, cookies and
-cross-site requests are handled by the standard library, so the code you (or a model) write on top
-doesn't have to get them right. `examples/saas` adds Stripe, email and S3, and
-[docs/backends.md](docs/backends.md) goes from an empty folder to an app deployed on Railway.
+Both starters include a Dockerfile and `railway.json`. Review the generated authorization
+rules before adding routes. [examples/saas](examples/saas) adds Stripe, email and S3.
+[The backend guide](docs/backends.md) covers deployment on Railway.
 
 `vu lsp` gives editors the compiler's errors as you type, formatting, hover, go to definition and
 completion.
 
-The language is described in [SPEC.md](SPEC.md), which is short and starts with examples. How the
-language was built, and every measurement along the way, is in [CHANGELOG.md](CHANGELOG.md).
+See [SPEC.md](SPEC.md) for language rules and examples. The [release notes](CHANGELOG.md#releases)
+track changes to the compiler and standard library.
 
 ## What it looks like
 
@@ -244,10 +246,10 @@ fn main(fs: Fs, net: Net) throws:
   ...
 ```
 
-A function that isn't handed `Fs` can't read a file, and its signature shows it. The other
-capabilities are `Os` (processes, environment, time, signals), `Net` (TCP, TLS, DNS) and `Ffi`
-(calling C). A capability can also be narrowed: `dir.open(fs, path)` gives a `Dir` that reaches only
-what's inside one folder, enforced by the kernel, so code handed a `Dir` can't touch any other file.
+Direct file operations use `Fs`. Other capabilities include `Os` (processes, environment, time, signals), `Net` (TCP, TLS, DNS) and `Ffi`
+(calling C). To give a helper access to one folder, pass the `Dir` returned by
+`dir.open(fs, path)`. Review other capabilities separately, especially access to processes
+and native code.
 
 ### An MCP server in Vu
 
@@ -256,10 +258,10 @@ arguments, results and messages as the reference server (`@modelcontextprotocol/
 2.0.1, in Node), for clients of the 2026-07-28 protocol and the earlier ones.
 
 It starts in 1.7 ms instead of 203, uses 2 MB instead of 72, and searches 2,000 files in 2.6 ms
-instead of 149. And `main` opens each allowed folder as a `Dir` and passes on nothing else, so the
-compiler guarantees the tools can't open a socket, start a program or read a file outside those
-folders, and the kernel enforces the folder boundary. Measured on a 2-vCPU Linux VM against the
-reference server on Node 22 (`mcp/filesystem/README.md` has the details):
+instead of 149. The server's `main` opens each allowed folder as a `Dir`. The tools receive
+these directory handles and have no general file, network or process capability.
+The [filesystem benchmark](mcp/filesystem/README.md) compared the server with the
+Node 22 reference implementation on a 2-vCPU Linux VM.
 
 | | Vu | Node reference |
 |---|---|---|
@@ -353,8 +355,7 @@ fn main(net: Net, os: Os, fs: Fs) throws:
   web.serve(net, os, app, 8080)?
 ```
 
-A template is a `const` parameter, like SQL for `pg`: text from a request can be a value, never
-markup. `vu new web NAME` writes a starter app with a Dockerfile, a `fly.toml`, a `railway.json` and
+The template is a `const` parameter. Pass request data as text values for escaping. `vu new web NAME` writes a starter app with a Dockerfile, a `fly.toml`, a `railway.json` and
 a README that says how to deploy it. `vu new api NAME` writes a JSON API on PostgreSQL with accounts:
 sign-up and sign-in (passwords hashed as Django hashes them), sessions by cookie or Bearer token, and
 data that belongs to each user, ready to deploy on Railway. `examples/saas` goes further: a paid plan
@@ -374,7 +375,7 @@ extern "sqlite_glue.c":
 
 C handles are owned like any other value and freed exactly once, by their drop function.
 
-### SQL that can't be injected
+### Parameterized SQL
 
 ```
 import pg
@@ -383,10 +384,11 @@ let rows = pg.query(net, &db, "select name from users where id = $1", [id])?
 pg.query(net, &db, "select name from users where id = " + id, [])?   # compile error
 ```
 
-The SQL parameter is `const`: its argument must be text written in the program, so values can
-only travel as parameters.
+The SQL parameter of `pg.query` is `const`. Bind values with placeholders. If you need to
+choose a table or column at runtime, select from known queries. The separate `run_sql`
+API takes SQL text directly and is intended for trusted scripts such as migrations.
 
-### Packages that can't do more than you allow
+### Package capabilities
 
 ```
 # vu.pkg
@@ -435,8 +437,13 @@ hashing (SHA-256, HMAC, PBKDF2) and base64, and formatting with Python's names (
 
 ## Performance
 
+The fastest implementation varies by workload and CPU. For example, on x86-64 Vu finished
+n-body in 2.30 seconds versus 2.72 for Rust and 3.08 for GCC. GCC finished fannkuch-redux
+in 2.15 seconds versus 2.48 for Vu. Allocator choice also matters. Using Vu's allocator
+reduced the C binary-trees time from 7.20 to 2.02 seconds.
+
 Measured with `bench/compare.sh` on GitHub's Linux runners (`.github/workflows/bench-compare.yml`,
-run 49193851489, 2026-12-14): x86-64 on an AMD EPYC 7763 and ARM64 on a Neoverse N2, 4 vCPUs each.
+[run 49193851489](https://github.com/vu0tran/vu/actions/runs/49193851489), 2026-12-14): x86-64 on an AMD EPYC 7763 and ARM64 on a Neoverse N2, 4 vCPUs each.
 Median of 5, `-O3 -march=native`, each program's output checked against Vu's before it's timed. The
 single-threaded ones run with `OMP_NUM_THREADS=1` (Vu's own parallel loops honor it); the 2-thread ones
 are pinned to two cores with `taskset`. Seconds, lower is better. Runners are shared machines: compare
@@ -602,57 +609,69 @@ curl -fsSL https://raw.githubusercontent.com/vu0tran/vu/main/packaging/tools/ins
 Each tool's README has an Install section: `shellcheck/README.md`, `jq/README.md`, `knip/README.md`,
 `golint/README.md`, `packaging/npm/vlint/README.md`.
 
-## Built for the model that writes it
+## Token counts
 
-Vu's compiler, runtime, standard library, tests and these documents were written by an AI model
-(Anthropic's Claude), working in rounds that its author directed and reviewed; the changelog
-records each round. Most of Vu's design follows from that:
+How much shorter is Vu? That depends on the task. In the [early benchmark comparison](CHANGELOG.md#llm-tokens),
+Vu used 21–42% fewer source tokens than C, C++, Rust or Go on **two programs**, binary trees
+and n-body. Those counts describe the source at the time of that experiment.
 
-- **Few tokens.** On the benchmark programs, Vu needs 21–42% fewer tokens than C, C++, Rust or Go
-  (counted with the GPT-4o tokenizer, comments stripped, each formatted with its standard tool).
+The [ten-task comparison](bench/llm/README.md) included CSV processing, a cache, graph
+algorithms and a calculator. Three models each produced a Vu and a Rust solution for each
+task. In the second round, the totals were nearly equal.
+
+| Round 22 results | Vu tokens | Rust tokens | Tasks with fewer Vu tokens |
+|---|---:|---:|---:|
+| [Opus](bench/llm/results_v2_opus.json) | 5,668 | 5,614 | 6 of 10 |
+| [Sonnet](bench/llm/results_v2_sonnet.json) | 5,261 | 5,284 | 6 of 10 |
+| [Haiku](bench/llm/results_v2_haiku.json) | 5,139 | 5,333 | 7 of 10 |
+| **Total** | **16,068** | **16,231** | **19 of 30** |
+
+That is **1.0% fewer tokens overall**. The task made a bigger difference than the average
+suggests. Across the three models, Vu used 24% fewer tokens for bracket matching and 40%
+more for topological sorting.
+
+The experiment reused the first round's Rust solutions.
+It measured source text with the GPT-4o tokenizer after stripping comments. The
+[counting script](tools/count_tokens.py) also runs rustfmt on Rust and keeps Vu's layout.
+It excludes prompts, the language spec, retries and test output. These results don't
+establish a general cost advantage for writing applications with a model.
+
+## Working with the compiler
+
 - **One way to write things.** The syntax is indentation-based, names are ASCII only, there is no
   inheritance (`x.f(y)` is just `f(x, y)`), and there is no global mutable state.
-- **Errors a model can act on.** Compile errors name the variable and both places involved, and
-  say what to write instead. A panic prints a backtrace with Vu file and line numbers. `vu check`
-  runs only the front end, so a mistake is reported in milliseconds (0.4 s for the compiler itself,
-  14,700 lines).
-- **Finding things without reading them.** `vu def NAME file.vu` prints where a function, type,
-  const or method is defined across every module a program loads (0.56 s across all of vlint's modules),
-  and `vu check --dups` lists names defined in several. A method other languages have gets the
-  Vu way in its error (`Str has no .slice(): use s[a..b]`, `lists have no .contains(): use x in xs`).
+- **Diagnostics.** Use `vu check FILE.vu` for front-end errors without a native build.
+  Quick builds print the call chain on panic.
+- **Navigation.** `vu def NAME FILE.vu` finds definitions across the modules a program loads.
+  `vu check --dups FILE.vu` lists names defined in more than one module.
 - **Checks in one command.** `tests/try.sh file.vu` checks a program, runs it, runs it again under
   the sanitizers and compares the output, and audits the generated C.
 
 ## How it's tested
 
-`tests/gate.sh` runs every suite: about 600 targeted programs that each try to break one rule,
-21 programs the compiler must refuse, every program built five ways (gcc and clang, optimized or
-not, two allocators) that must print the same, JSON tests, memory tests, and network, TLS, HTTP,
-HTTP/2 and WebSocket tests against Python's libraries and hand-made hostile input (including the
-known HTTP/2 attacks), a real PostgreSQL server and a fake hostile one, text, regular expressions,
-paths and hashing compared with Python on random input, the targeted programs again on ARM64 under
-qemu, macOS builds, and the compiler built to WebAssembly checked against the native one on all
-1,288 checks and formats of the targeted programs (12 minutes on a 2-core machine when little has changed, 26 when everything
-is rebuilt; CHANGELOG.md, round 14). Each runs under
-AddressSanitizer, UBSan and LeakSanitizer, and the threaded programs also run under
-ThreadSanitizer. The compiler compiles itself, and every rebuild must reach a fixed point (stages
-2 and 3 produce identical C) before it's installed. Each new feature went through rounds of
-attacks until a whole round found nothing; CHANGELOG.md lists what each round found.
+[The test gate](tests/gate.sh) includes [targeted programs](tests/targeted), differential
+tests against Python, sanitizer runs and integration tests for databases and network protocols.
+[CI](.github/workflows/ci.yml) selects jobs based on the change and platform. The
+[gate workflow](.github/workflows/gate.yml) splits the selected suites across runners.
+
+To check a compiler change, run `./compiler/build.sh`. The rebuilt compiler must generate
+byte-identical C in stages two and three before the script installs it and updates the seed.
 
 ## Limits
 
-- Linux on x86-64 and ARM64. The compiler also builds to WebAssembly (`tools/wasm.sh`), where it
-  checks and formats but can't build programs: that's the playground on vulang.org. Programs build
-  to WebAssembly (WASI) with `vu build --wasm` if they use no tasks, sockets, processes or C.
-- macOS (kqueue) builds for ARM64 and x86-64 but hasn't been run on a
-  Mac.
+- CI covers Linux x86-64, Linux ARM64 and Apple silicon macOS. The suite selection varies
+  by platform. Intel macOS is outside this matrix.
+- The WebAssembly compiler in the playground checks and formats programs. To build a WASI
+  program locally, use `vu build --wasm` with Zig. Tasks, sockets, processes and C interop
+  are unavailable for that target.
+
 - Strings are bytes. Text functions (`chars()`, `upper()`, `normalize()`, `is_alpha()`...) read them
   as UTF-8, with Python's Unicode tables (15.1); `\w` in `re` is ASCII.
 - Only new tasks move between threads: two tasks that have started on the same thread and never
   wait take turns only when one of them waits.
 - The safety rules are conservative, and some correct programs need rewriting to pass.
-- Tested on 10 small tasks only (CHANGELOG.md, round 20): three models wrote Vu from SPEC.md alone that
-  passed every test as often as their Rust (30 of 30 each, after two compiler fixes the test found).
+- The [model-writing experiment](bench/llm/README.md) covers ten small tasks. It does
+  not measure maintenance or debugging in large applications.
 
 ## Repository
 
@@ -664,10 +683,10 @@ attacks until a whole round found nothing; CHANGELOG.md lists what each round fo
 | `compiler/vuc_seed.c` and `compiler/vuc_seed_tail.h` | the compiler compiled to C, to bootstrap from |
 | `compiler/build.sh` | rebuilds the compiler and checks the fixed point |
 | `std/` | the standard library modules written in Vu |
-| `examples/` | the benchmark programs and a JSON parser |
+| `examples/` | sample programs, backend applications and benchmarks |
 | `mcp/filesystem/`, `mcp/time/`, `mcp/fetch/`, `mcp/sqlite/`, `mcp/git/`, `mcp/vu/` | MCP servers: filesystem, time, fetch, SQLite, git, and Vu's checker for models |
 | `tests/` | the test suites; `tests/gate.sh` runs them all |
-| `bench/` | benchmark programs in C, C++, Rust and Go, and the scripts that time them |
+| `bench/` | performance comparisons, model-written programs and measurement scripts |
 | `ts/` | vtsc, a TypeScript type checker written in Vu (3.3x faster than tsc 7 on date-fns, all of it checked; see `ts/README.md`) |
 | `golint/` | vgolint, a drop-in replacement for golangci-lint (see `golint/README.md`) |
 | `grep/` | vugrep, a ripgrep-style recursive search (respects .gitignore, rg's options and output; see CHANGELOG) |
