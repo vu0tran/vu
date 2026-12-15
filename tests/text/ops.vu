@@ -21,6 +21,9 @@ fn hex(s: Str) -> Str:
     out += digits[c / 16..c / 16 + 1] + digits[c % 16..c % 16 + 1]
   return out
 
+fn owned_words(s: Str) -> [Str]:
+  return s.split()
+
 fn owned_split(s: Str, a: Str) -> [Str]:
   return s.split(a)
 
@@ -30,6 +33,8 @@ fn main(fs: Fs) throws:
     if line == "": continue
     let parts = line.split(" ")
     let s = unhex(parts[0])
+    let words = owned_words(s)
+    if s.split().len != words.len: print("FAIL word count")
     let a = unhex(parts[1])
     let b = unhex(parts[2])
     var cs: [Str] = []
