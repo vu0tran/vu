@@ -7250,14 +7250,20 @@ VU_FIELD_INDEX(vu_lix_str, vu_str, const vu_str *, vu_str_eq(&v,x), vu_lix_build
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
    bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live
-   keys are copied into new chunks. */
+   keys are copied into new chunks. A chunk holds as many bytes as the map's keys so far (doubling),
+   from VU_AKEY0 to 1 MB: a first chunk of 4 KB made every small map 5 KB (malloc's class for it),
+   and vknip, holding 90,000 parsed JSON objects, 0.46 GB of it. */
+#ifndef VU_AKEY0
+#define VU_AKEY0 48
+#endif
 typedef struct vu_achunk { struct vu_achunk *next; } vu_achunk;
 static vu_str vu_akey(void **chunks, uint8_t **ap, int64_t *aleft, int64_t *aused, const vu_str *k) {
     int64_t n = k->len;
     if (n == 0) return vu_str_lit("", 0);
     if (n > 256) return vu_str_dup(k);
     if (*aleft < n) {
-        int64_t sz = *aused < 4096 ? 4096 : *aused > (1 << 20) ? (1 << 20) : *aused;
+        int64_t sz = *aused < VU_AKEY0 ? VU_AKEY0 : *aused > (1 << 20) ? (1 << 20) : *aused;
+        if (sz < n) sz = n;
         vu_achunk *c = (vu_achunk *)vu_malloc(sizeof(vu_achunk) + (size_t)sz);
         c->next = (vu_achunk *)*chunks;
         *chunks = c;

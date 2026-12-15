@@ -1,0 +1,38 @@
+# attack: Str-key maps' key chunks start small and double: keys of 0-4097 bytes around the chunk edges, 300 small maps, removals past the compaction point, copies
+# expect: output 292687985 16709616 10535 35
+fn rep(s: Str, n: Int) -> Str:
+  var o = ""
+  for i in 0..n: o += s
+  return o
+
+fn key(i: Int) -> Str:
+  let lens = [0, 1, 47, 48, 49, 95, 96, 97, 255, 256, 257, 300, 4095, 4096, 4097]
+  let l = lens[i % lens.len]
+  let b = "k{i}-"
+  if l <= b.len: return b[0..l]
+  return b + rep("x", l - b.len)
+
+fn main():
+  var maps: [{Str: Int}] = []
+  for j in 0..300:
+    var m: {Str: Int} = {}
+    for i in 0..j % 40: m[key(i + j)] = i
+    maps.push(m)
+  var big: {Str: Int} = {}
+  for i in 0..20000: big[key(i)] = i
+  for i in 0..20000:
+    if i % 3 != 0: big.remove(key(i))
+  for i in 20000..26000: big[key(i)] = i * 2
+  let cp = big
+  var c2: {Str: Int} = {}
+  for k, v in cp: c2[k + ""] = v
+  var s = 0
+  var kl = 0
+  for m in maps:
+    for k, v in m:
+      s += v
+      kl += k.len
+  for k, v in c2:
+    s += v
+    kl += k.len
+  print("{s} {kl} {c2.len} {maps[39].len}")
