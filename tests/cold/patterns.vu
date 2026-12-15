@@ -1,0 +1,61 @@
+type Row:
+  id: Int
+  label: Str
+
+fn select_rows(rows: [Row], n: Int) -> Int:
+  var result = 0
+  for i in 0..n:
+    let q = "tag-{i % 101}"
+    for j in 0..rows.len:
+      if q == rows[j].label:
+        result += rows[j].id
+        break
+    for row in rows:
+      if row.id == i:
+        result += row.label.len
+        break
+  return result
+
+fn changed(n: Int) -> Int:
+  var rows: [Row] = []
+  for i in 0..100: rows.push(Row(i, "name"))
+  var result = 0
+  for i in 0..n:
+    rows[0].id = 1000 + i
+    for row in rows:
+      if row.id == 1000 + i:
+        result += row.id
+        break
+  return result
+
+fn make(s: Str) -> Str:
+  return "value:{s}"
+
+fn consume(s: Str) -> Int:
+  var total = 0
+  let letters = s.chars()
+  for c in letters: total += c.len
+  let points = s.codes()
+  for v in points: total += v
+  var a = make(s) + ""
+  a += "!"
+  return total + a.len
+
+fn roots(n: Int) -> Float:
+  var xs: [Float] = []
+  for i in 0..n: xs.push(sqrt(sqrt(float(i))))
+  return xs[n - 1]
+
+fn packed(n: Int) -> Int:
+  var xs = [7] * n
+  var t = 0
+  for v in xs: t += v
+  xs[n - 1] = 9000000000
+  return t + xs[n - 1]
+
+fn main(fs: Fs):
+  let size = arg(1, 100)
+  let data = fs.read(arg(2, "missing")) else "fallback"
+  var rows: [Row] = []
+  for i in 0..size: rows.push(Row(i, "tag-{i % 53}"))
+  print("{select_rows(rows, 500)} {changed(500)} {consume(data.rstrip())} {roots(100000)} {packed(70000)} {data.len}")

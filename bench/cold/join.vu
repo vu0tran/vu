@@ -1,0 +1,25 @@
+type User:
+  id: Int
+  name: Str
+
+type Order:
+  user_id: Int
+
+fn sum_names(users: [User], orders: [Order]) -> Int:
+  var total = 0
+  for order in orders:
+    for user in users:
+      if user.id == order.user_id:
+        total += user.name.len
+        break
+  return total
+
+fn main():
+  let n = arg(1, 20000)
+  var users: [User] = []
+  var orders: [Order] = []
+  for i in 0..n:
+    users.push(User(i, "user-{i}"))
+    orders.push(Order(n - i))
+  users.push(User(1, "duplicate"))
+  print("{sum_names(users, orders)}")

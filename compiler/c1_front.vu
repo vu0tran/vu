@@ -2635,6 +2635,17 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
 # string (an interpolation, or + with a literal). A pass of a few operations (out.push(x * 3 + 1)) is bound by memory, not worth a thread's
 # wake-up; and a program whose maps are all like that keeps running its Vu code on one thread (the
 # runtime's state then plain statics: VU_ONE_THREAD), as before.
+fn pm_math_cost(e: Node) -> Int:
+  var cost = 0
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name":
+    if e.kids[0].name == "sqrt": cost = 3
+    elif e.kids[0].name == "fma": cost = 2
+  if e.k == "bin": cost = 1
+  for c in e.kids:
+    cost += pm_math_cost(c)
+    if cost >= 6: break
+  return cost
+
 fn pm_work(e: Node, outs: [Str]) -> Bool:
   let k = e.k
   # Indirect gathers over a frontier can stall on scattered memory.
@@ -2648,6 +2659,9 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
   if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str"): return true
   if k == "call" and e.kids.len > 0:
     let c = e.kids[0]
+    # A single cheap builtin generally cannot pay for a worker. Count
+    # combinations in its argument tree, including arithmetic between calls.
+    if c.k == "name" and (c.name == "sqrt" or c.name == "fma") and pm_math_cost(e) >= 6: return true
     var cheap = false
     if c.k == "name": cheap = c.name == "min" or c.name == "max" or c.name == "abs" or c.name == "float" or c.name == "int" or c.name == "byte" or c.name == "ord" or c.name == "chr" or c.name == "sqrt" or c.name == "fma"
     if c.k == "field" and c.name == "push" and c.kids.len == 1 and c.kids[0].k == "name" and has_str(outs, c.kids[0].name): cheap = true
