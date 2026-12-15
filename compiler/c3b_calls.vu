@@ -977,7 +977,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "shared": c = "VU_SHUP(" + r.p.code + ")"   # another handle to the same value
           elif tkind(g, pt) == "memo": c = "vu_memo_share(" + r.p.code + ")"   # another handle to the same Memo
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
-          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
+          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p) and not str_take(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
           else:
             def_idx.push(j)
             def_place.push(copy_place(r.p))
@@ -3479,6 +3479,14 @@ fn cp_last(var g: G, e: Node) -> Int:
 
 # A for loop's element whose list the loop consumes (each_take), at its last use in the loop's own
 # body (in it or in an if or match block in it, not in a loop inside it), not moved or borrowed.
+# Whether Str place p is a take (a consumed loop's element or a given-up match's binding, or a Str
+# field of one) at its last use: move_place moves it out.
+fn str_take(g: G, p: Place) -> Bool:
+  let v = p.root
+  if v < 0 or p.ro or g.vars[v].kind != "ref" or g.vars[v].take <= 0: return false
+  if not p.is_name and not take_fld(g, p): return false
+  return take_last(g, v, g.vars[v].name)
+
 fn take_last(g: G, v: Int, name: Str) -> Bool:
   if g.vars[v].take <= 0 or g.vars[v].take != g.loops.len + 1 or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
   if g.rest.len == 0 or g.scopes.len == 0 or not g.rest[g.rest.len - 1].br: return false

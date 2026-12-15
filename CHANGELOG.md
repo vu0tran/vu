@@ -7,6 +7,22 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Caching by default: not a function behind a fast path
+
+#133 caches by default a function of one Str returning an Int or Bool whose body does nested scans
+(memo_work 10,000 or more). vuprettier's width_of is such a function on paper, but nearly every
+call takes its fast path (one scan for a byte over 127, then `if ascii: return s.len`), and a
+lookup, hashing and comparing the whole key, costs as much as that scan: cached so, vuprettier
+ran 7% more instructions than before #133 (147.0G against 137.4G on a corpus of 9,914 files, measured
+by building it with each compiler from #132 on; 1.7G of the rest is #133's interning of copied
+strings of 17 to 32 bytes, kept). Now the rule also counts the work up to the body's first early
+exit (memo_work_head: an if or match with a return in it), each call there but a conversion counted
+as 20 steps, and caches only when that is 10,000 or more as well: a scan comparing bytes in front
+doesn't qualify, one that splits and lowercases a table each pass does (vlint's valid_tag). It only
+removes functions from what #133 caches: vlint's cached functions are the same 28; vuprettier's
+width_of is no longer cached, 147.0G to 139.1G (-5.4%), the same output. Test: tests/memo/31_fast_path
+(fails before: width cached). run_memo 31/31.
+
 ## Enum trees consumed: match on a dead local, loops over its bindings
 
 Two more cases for the takes of the consuming loops above. A `match` on a local or an `own`
