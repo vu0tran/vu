@@ -1,0 +1,22 @@
+# Compare with bench/cold/compare.py BEFORE AFTER FILE [separator].
+# Count fields per line in a delimited file (no quoting), or words in logs.
+fn main(fs: Fs) throws:
+  let text = fs.read(args()[1])?
+  let sep = arg(2, "")
+  var start = 0
+  var rows = 0
+  var fields = 0
+  var widest = 0
+  for i in 0..text.len + 1:
+    if i == text.len and start == i: break
+    if i < text.len and text[i] != '\n': continue
+    var count = 0
+    if sep == "":
+      count = text[start..i].split().len
+    else:
+      count = text[start..i].split(sep).len
+    rows += 1
+    fields += count
+    if count > widest: widest = count
+    start = i + 1
+  print("{rows} {fields} {widest}")

@@ -2619,6 +2619,8 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
     let sa = e.kids[1].kids[0]
     if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
   let stripping = name == "strip" or name == "lstrip" or name == "rstrip"
+  # Keep the snapshot if evaluating the separator could change the source.
+  if name == "split" and count_only and recv.k == "slice": slice_view_ok(&g, recv, e)
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":

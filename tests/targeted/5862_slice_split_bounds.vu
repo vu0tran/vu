@@ -1,0 +1,6 @@
+# attack: check slice bounds before validating a split separator
+# expect: panic slice 1..4 out of bounds for a string of length 3
+fn main():
+  let text = "a,b"
+  let n = text[1..4].split("").len
+  print("{n}")

@@ -1,0 +1,23 @@
+# attack: count fields of sliced strings, including separators that mutate the source
+# expect: output ok
+fn change(var text: Str) -> Str:
+  text = "changed"
+  return ","
+
+fn check(s: Str, sep: Str):
+  for lo in 0..s.len + 1:
+    for hi in lo..s.len + 1:
+      let parts = s[lo..hi].split(sep)
+      let words = s[lo..hi].split()
+      if s[lo..hi].split(sep).len != parts.len: print("bad fields")
+      if s[lo..hi].split().len != words.len: print("bad words")
+
+fn main():
+  check("a,,b,c,", ",")
+  check("é::::a::字::", "::")
+  check(" \t  a\r\nb c  ", " ")
+  check(str([byte(0), byte(255), byte(0)]), str([byte(0)]))
+  var source = "!a,b,c!"
+  let count = source[1..6].split(change(&source)).len
+  if count != 3 or source != "changed": print("bad snapshot")
+  print("ok")
