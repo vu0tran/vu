@@ -1715,11 +1715,16 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     if bailed: return all_broken(printed, tc)
     if pdoc.will_break(printed[1]):
       return all_broken(printed, tc)
+    # (when the first argument breaks, only the expanded form and all-broken are tried: exp_first
+    # moves into the expanded form instead of being copied for a form that isn't used)
+    if pdoc.will_break(exp_first):
+      var sb: [Doc] = [tx("("), grpb(exp_first, true), tx(", ")]
+      for x in printed[1..printed.len]: sb.push(copy(x))
+      sb.push(tx(")"))
+      return cat([pdoc.dbp(), pdoc.dcond([cat(sb), all_broken(printed, tc)])])
     var st1: [Doc] = [tx("("), grpb(copy(exp_first), true), tx(", ")]
     for x in printed[1..printed.len]: st1.push(copy(x))
     st1.push(tx(")"))
-    if pdoc.will_break(exp_first):
-      return cat([pdoc.dbp(), pdoc.dcond([cat(st1), all_broken(printed, tc)])])
     var st0: [Doc] = [tx("("), exp_first, tx(", ")]
     for x in printed[1..printed.len]: st0.push(copy(x))
     st0.push(tx(")"))
@@ -1744,16 +1749,22 @@ fn call_args(var p: P, call: Int, l: Int) -> Doc:
     let bailed = p.bailout
     p.bailout = bo
     if bailed: return all_broken(printed, tc)
-    var st0: [Doc] = [tx("(")]
-    for i in 0..printed.len - 1: st0.push(copy(printed[i]))
-    st0.push(copy(exp_last))
-    st0.push(tx(")"))
+    # (a last argument that breaks, as a function body of several statements does, tries only the
+    # expanded form and all-broken: the unexpanded form isn't built, and exp_last moves into the
+    # expanded one. Built for nothing and copied twice, it cost a copy of the whole callback at
+    # every level of nesting.)
+    let lb = pdoc.will_break(exp_last)
+    var st0: [Doc] = []
+    if not lb:
+      st0.push(tx("("))
+      for i in 0..printed.len - 1: st0.push(copy(printed[i]))
+      st0.push(copy(exp_last))
+      st0.push(tx(")"))
     var st1: [Doc] = [tx("(")]
     for i in 0..printed.len - 1: st1.push(copy(printed[i]))
-    st1.push(grpb(copy(exp_last), true))
+    st1.push(grpb(exp_last, true))
     st1.push(tx(")"))
-    if pdoc.will_break(exp_last):
-      return cat([pdoc.dbp(), pdoc.dcond([cat(st1), all_broken(printed, tc)])])
+    if lb: return cat([pdoc.dbp(), pdoc.dcond([cat(st1), all_broken(printed, tc)])])
     return pdoc.dcond([cat(st0), cat(st1), all_broken(printed, tc)])
   var parts: [Doc] = [tx("("), ind(cat([sl(), cat(printed)])), ifb(tc, none()), sl(), tx(")")]
   return grp(cat(parts))
@@ -1780,10 +1791,14 @@ fn leading_arg(var p: P, x: Int) -> Doc:
     else: parts.push(hl())
   return cat(parts)
 
-fn all_broken(printed: [Doc], tc: Doc) -> Doc:
+# (takes the arguments: every caller is done with them, and moving them saves a copy of each one,
+# callbacks included; popped twice, so they keep their order)
+fn all_broken(own printed: [Doc], own tc: Doc) -> Doc:
+  var rev: [Doc] = []
+  while printed.len > 0: rev.push(printed.pop())
   var inner: [Doc] = [ln()]
-  for x in printed: inner.push(copy(x))
-  inner.push(copy(tc))
+  while rev.len > 0: inner.push(rev.pop())
+  inner.push(tc)
   return grpb(cat([tx("("), ind(cat(inner)), ln(), tx(")")]), true)
 
 # isFunctionCompositionArgs
@@ -1909,7 +1924,7 @@ fn is_factory(s: Str) -> Bool:
     if s[i] != '$' and s[i] != '_': return false
   return true
 
-fn chain_layout(var p: P, n: Int, links: [Link]) -> Doc:
+fn chain_layout(var p: P, n: Int, own links: [Link]) -> Doc:
   p.stack.pop()
   # groups[0]: the head, then calls and literal element accesses right after it; then (when the head
   # isn't a call) members followed by members
@@ -1973,10 +1988,15 @@ fn chain_layout(var p: P, n: Int, links: [Link]) -> Doc:
   var gdocs: [Doc] = []
   for g in groups:
     var ds: [Doc] = []
-    for li in g: ds.push(copy(links[li].doc))
+    # (each link's doc swapped out, not copied: chain_layout owns links, and reads only their kinds
+    # and nodes after this)
+    for li in g:
+      var d = none()
+      swap(&d, &links[li].doc)
+      ds.push(d)
     gdocs.push(cat(ds))
-  # oneLine
-  let one_line = cat(copy(gdocs))
+  # (oneLine is built where it's used, from gdocs itself: the paths that return the expanded form
+  # don't need it, and those that do are gdocs' last use)
   # with few groups, no chain format
   let cutoff = 3 if merge else 2
   var has_cmt = false
@@ -1984,7 +2004,7 @@ fn chain_layout(var p: P, n: Int, links: [Link]) -> Doc:
     var any_wb = false
     for gi in cutoff..groups.len:
       if pdoc.will_break(gdocs[gi]): any_wb = true
-    if not any_wb and not has_cmt: return grp(one_line)
+    if not any_wb and not has_cmt: return grp(cat(gdocs))
   # expanded
   var rest: [Doc] = []
   let from = 2 if merge else 1
@@ -2017,6 +2037,7 @@ fn chain_layout(var p: P, n: Int, links: [Link]) -> Doc:
       for a in items(p, p.t.nd[calls[ci]].c):
         let ka = k(p, un(p, a))
         if ka == ast.N_ARROW or ka == ast.N_FUNCEXPR: return grp(expanded)
+  let one_line = cat(gdocs)
   if pdoc.will_break(one_line):
     return cat([pdoc.dbp(), pdoc.dcond([one_line, expanded])])
   return pdoc.dcond([one_line, expanded])
