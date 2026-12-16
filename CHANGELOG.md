@@ -80,6 +80,34 @@ memory, the same commit before and after, medians of 6 runs: bench/workloads/sor
 big blocks back). Tried and dropped on the way: giving back freed slots' kept pages whenever live
 buffers pass their peak (lost intmap's and 5878's reuse for no gain once the scratch buffers were slots).
 
+### A key sort's scratch in one block (bench/mem/points 19% less memory)
+
+`sort(key:)` by a number made 2n entries of keys and indices for its radix passes, then, for the
+order, a copy of the list in a second block while the first was still held. For records of 16 bytes
+and more one block now holds both in turn: the keys, then the order moved to its end and the copy
+built at its start (each index lands past every key entry still to be read). Scratch for 1M 48-byte
+records: 80 -> 56 MB. bench/mem/points 124 -> 101 MB (Rust twin 72), sortrecs' Float-key sort alone
+111 -> 98 MB; cycles the same or fewer (points 0.295 -> 0.292G). Test 5886 (8-, 16- and 48-byte
+records, reverse, ties in order, a sort of sorted input; Python model). (Test mistake on the way: the
+argument is `reverse:`, not `rev:`.)
+
+### Pure functions with parallel loops can be cached (par_tasks 4.7x on one thread, 2.2x on ten)
+
+Adaptive memoization turned down any function whose C mentioned the pool (`vu_par_`, a `fn_vu_par_`
+body), so a pure function lost its cache as soon as one of its loops became a parallel sum, map or
+pipeline, which every eligible loop does. bench/workloads/par_tasks calls `row(i % n, n)` 6,000 times
+for 1,200 distinct rows: built without parallel sums it was cached (1.7G instructions), with them
+not (8.4G). A par loop's body is now judged by its own C like the function's (no print, no channel,
+no C call...), and handing it to the pool isn't counted as using a function as a value. par_tasks:
+one thread 1.83 -> 0.39 s, ten 0.215 -> 0.099 s, same output; the compiler checking itself unchanged
+(1.97G instructions). tests/memo/14_par now expects its `sum_par`, whose body is a par loop, cached
+too (TSan clean).
+
+Found on the way, not changed yet: bench/mem/rays' 40-sphere `nearest` became a parallel pipeline
+that never runs in parallel but makes the function too big to inline into the pixel loop, which lost
+the constant ray origin: 1.08G cycles against 0.88G without parallel maps (Rust 0.88G). life, shapes,
+llist, slice_cmp and tmplist pay 6-30% on one thread the same way, but those gain 1.5-6x on ten.
+
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
 | loop over 400,000 small Ints, 100,000 times | before | after |

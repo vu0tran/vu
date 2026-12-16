@@ -5216,7 +5216,13 @@ static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
 static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
-    vu_kix *p = (vu_kix *)vu_scratch((size_t)n * 2 * sizeof(vu_kix));
+    /* (records of 16 bytes and more: one block holds the keys (2n entries, for the radix passes), then
+       the order at its end and the elements' copy at its start, where a block for each held both
+       at once: a key sort of 1M 48-byte records took 80 MB of scratch, now 56) */
+    bool one = sz >= 16 && n <= (int64_t)((PTRDIFF_MAX / 2) / (sz + sizeof(int64_t)));
+    size_t kb = (size_t)n * 2 * sizeof(vu_kix), ab = one ? (size_t)n * (sz + sizeof(int64_t)) : 0;
+    char *blk = (char *)vu_scratch(ab > kb ? ab : kb);
+    vu_kix *p = (vu_kix *)(void *)blk;
     char *a = (char *)base;
     bool sorted = true;
     for (int64_t i = 0; i < n; i++) {
@@ -5226,11 +5232,20 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     }
     if (!sorted && !vu_merge_runs(base, n, sz, p, sizeof(*p), false, false)) {
         vu_radix_kix(p, p + n, n, false);
-        int64_t *ix = (int64_t *)p;
-        for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-        vu_apply_order(base, n, sz, ix);
+        if (one) {
+            /* (ix[i], at n*sz + 8i >= 16n + 8i, is past every entry p[j] (16j..16j+16) still to be read;
+               the copy then fills the block's start, which the keys no longer need) */
+            int64_t *ix = (int64_t *)(void *)(blk + (size_t)n * sz);
+            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+            for (int64_t i = 0; i < n; i++) memcpy(blk + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
+            memcpy(a, blk, (size_t)n * sz);
+        } else {
+            int64_t *ix = (int64_t *)p;
+            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+            vu_apply_order(base, n, sz, ix);
+        }
     }
-    free(p);
+    free(blk);
 }
 /* A numeric key sort followed immediately by truncate(k), on copyable rows.
    Keep the best k in a max heap. The input position breaks ties in both directions.
@@ -13573,7 +13588,7 @@ VU_FN bool fn_memo_ret_ok(vu_str *restrict v_t);
 VU_FN vu_str fn_memo_c_base(T_G *restrict v_g, vu_str *restrict v_cname);
 VU_FN bool fn_memo_c_effect(vu_str *restrict v_body);
 VU_FN bool fn_has_at(vu_str *restrict v_s, int64_t v_i, vu_str *restrict v_p);
-VU_FN T_MwOne fn_memo_one(T_G *restrict v_g, int64_t v_i, M3_StrStr *restrict v_pw, M3_StrInt *restrict v_ids, L_Str *restrict v_pats);
+VU_FN VU_CLONE T_MwOne fn_memo_one(T_G *restrict v_g, int64_t v_i, M3_StrStr *restrict v_pw, M3_StrInt *restrict v_ids, L_Str *restrict v_pats);
 VU_FN __attribute__((noinline)) void fn_vu_par_memo_why_1(T_G *restrict v_g, M3_StrStr v_pw, M3_StrInt v_ids, L_Str v_pats, L_S_MwOne v_ones, int64_t _t28, bool _t33, uint64_t _t35, uint64_t _t36);
 VU_FN void fn_vu_par_memo_why_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN __attribute__((noinline)) void fn_vu_par_memo_why_2(T_G *restrict v_g, M3_StrStr v_pw, M3_StrInt v_ids, L_Str v_pats, L_S_MwOne v_ones, int64_t _t48, bool _t53, uint64_t _t55, uint64_t _t56);
@@ -13970,6 +13985,7 @@ VU_FN vu_str fn_wn_move__v(T_G *restrict v_g, T_Node *restrict v_s, vu_str *rest
 VU_FN vu_str fn_fj_step__v(T_Node *restrict v_e, vu_str *restrict v_n);
 VU_FN vu_str fn_res_key__v(T_Res *restrict v_r, vu_str *restrict v_name);
 VU_FN vu_str fn_pure_bfield__v(T_Node *restrict v_e, M3_StrBool *restrict v_bfields);
+VU_FN vu_str fn_memo_c_base__v(T_G *restrict v_g, vu_str *restrict v_cname);
 VU_FN vu_str fn_bare_name__v(vu_str *restrict v_n);
 VU_FN vu_str fn_sp_nolines__v(vu_str *restrict v_t);
 VU_FN vu_str fn_without_ext__v(vu_str *restrict v_path);
@@ -180053,4 +180069,4 @@ VU_FN bool fn_spare_let(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restric
     #line 18784 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 281603051 */
+#include "vuc_seed_tail.h" /* 1184262239 */

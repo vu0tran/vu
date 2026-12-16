@@ -5215,7 +5215,13 @@ static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
 static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
-    vu_kix *p = (vu_kix *)vu_scratch((size_t)n * 2 * sizeof(vu_kix));
+    /* (records of 16 bytes and more: one block holds the keys (2n entries, for the radix passes), then
+       the order at its end and the elements' copy at its start, where a block for each held both
+       at once: a key sort of 1M 48-byte records took 80 MB of scratch, now 56) */
+    bool one = sz >= 16 && n <= (int64_t)((PTRDIFF_MAX / 2) / (sz + sizeof(int64_t)));
+    size_t kb = (size_t)n * 2 * sizeof(vu_kix), ab = one ? (size_t)n * (sz + sizeof(int64_t)) : 0;
+    char *blk = (char *)vu_scratch(ab > kb ? ab : kb);
+    vu_kix *p = (vu_kix *)(void *)blk;
     char *a = (char *)base;
     bool sorted = true;
     for (int64_t i = 0; i < n; i++) {
@@ -5225,11 +5231,20 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     }
     if (!sorted && !vu_merge_runs(base, n, sz, p, sizeof(*p), false, false)) {
         vu_radix_kix(p, p + n, n, false);
-        int64_t *ix = (int64_t *)p;
-        for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-        vu_apply_order(base, n, sz, ix);
+        if (one) {
+            /* (ix[i], at n*sz + 8i >= 16n + 8i, is past every entry p[j] (16j..16j+16) still to be read;
+               the copy then fills the block's start, which the keys no longer need) */
+            int64_t *ix = (int64_t *)(void *)(blk + (size_t)n * sz);
+            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+            for (int64_t i = 0; i < n; i++) memcpy(blk + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
+            memcpy(a, blk, (size_t)n * sz);
+        } else {
+            int64_t *ix = (int64_t *)p;
+            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+            vu_apply_order(base, n, sz, ix);
+        }
     }
-    free(p);
+    free(blk);
 }
 /* A numeric key sort followed immediately by truncate(k), on copyable rows.
    Keep the best k in a max heap. The input position breaks ties in both directions.
