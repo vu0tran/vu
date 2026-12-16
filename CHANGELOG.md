@@ -26,6 +26,17 @@ calls lacked. Now allowed: `fn total(xs: [Int])` with `for x in xs: s += x`, 4,0
 times, 2.06G -> 1.04G instructions, 0.42G -> 0.22G cycles (the same loop in C, checked: 0.42G;
 unchecked: 0.11G). A loop that fails its check once is never tried again, as before.
 
+**A list declared in several places keeps its element facts.** The facts that say every element of a
+local list is in a range (elem_facts: `var w = [0] * 8`, then only writes of known range) were dropped
+for a name declared more than once, and a parallel sum's rewrite (parred_wrap) declares the body's
+locals once in each copy of the loop. Locals don't shadow locals, so each declaration is in a scope of
+its own: when every one is a literal, the facts are now the hull of all of them and of every write to
+the name. And a product of two such elements has a known range (vstatic), so a sum of them is checked
+once before its loop: bench/design/tmplist's `s += w[k] * w[7 - k]` on one thread 0.190G -> 0.170G
+cycles, 0.612G -> 0.532G instructions (Rust: 0.553G, 0.146G); bench/nlstore/three 12% fewer
+instructions. Tests 5883 (sibling declarations, a copy written from a run-time value) and 5884 (a
+sibling's literal write large enough to overflow a product: still checked, the same panic).
+
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
 | loop over 400,000 small Ints, 100,000 times | before | after |
@@ -47,7 +58,7 @@ widths, starts near both ends of Int that fail the check and run checked, empty 
 each width's copy confirmed reached) and 5880_narrow_sum_overflow.vu (a product sum over a 4-byte
 list that overflows: the same panic as before). Both outputs equal the old compiler's and a Python
 model's. Round 1 found two mistakes of mine in the test (sums that overflow in the test's own
-arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2091 passed; 135 programs of bench/ and examples/ the same output,
+arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2093 passed; 135 programs of bench/ and examples/ the same output,
 no instruction change past 4.3% (snt, a 0.03-second program) but tasks_skew's usual swing.
 
 ## Big lists and maps on macOS keep no stale pages (bench/interleave/mp 1216 -> 880 MB peak, bench/design/par_map 164 -> 124, as Rust's)

@@ -6273,7 +6273,12 @@ fn vstatic(g: G, s: VScan, e: Node, depth: Int) -> [Int]:
   if e.k == "int":
     if e.big or e.ival > VMAX_OFF or e.ival < -VMAX_OFF: return []
     return [e.ival, e.ival]
-  if e.k == "index": return nl_elem_range(g, e)
+  if e.k == "index":
+    # (a list whose every element's range is known, elem_facts: w[k] * w[7 - k] with w's in -12..12)
+    if e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in g.elem_iv and lookup(g, e.kids[0].name) >= 0:
+      let ev = g.elem_iv[e.kids[0].name]
+      if ev.lo >= -VMAX_OFF and ev.hi <= VMAX_OFF: return [ev.lo, ev.hi]
+    return nl_elem_range(g, e)
   if e.k == "field" and e.kids.len == 1:
     let t = vr_struct(g, s, e.kids[0])
     let key = t + "." + e.name
@@ -6911,12 +6916,17 @@ fn elem_facts(var g: G, b: Node):
 fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   var count: {Str: Int} = {}
   var inits: {Str: IV} = {}
-  ef_decls(b, &count, &inits, &lets)
+  var ninit: {Str: Int} = {}
+  ef_decls(b, &count, &inits, &ninit, &lets)
+  # (a name declared more than once: a let's value is dropped; a list's facts are kept when every
+  # declaration is a literal, as in the copies of a loop's body a parallel sum makes (parred_wrap):
+  # locals don't shadow locals, so each is in a scope of its own, and the facts are the hull of all
+  # their literals and every write to the name, wherever it is)
   var drop: [Str] = []
   for x, k in count:
     if k != 1: drop.push(x + "")
   for x in drop:
-    inits.remove(x)
+    if count[x] != ninit.get(x, 0): inits.remove(x)
     lets.remove(x)
   if inits.len == 0 or ef_bad(b): return
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
@@ -6952,7 +6962,7 @@ fn rp_ewrite(var c: RCtx, x: Str, r: IV):
 
 # lets in b: how often each name is declared, the element range of each list declared from literals
 # (not ok when its elements aren't Int literals), and immutable lets' values
-fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str: Node}):
+fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var ninit: {Str: Int}, var lets: {Str: Node}):
   if b.k == "lambda" or b.k == "fnstmt": return
   if b.k == "range" or b.k == "each" or (b.k == "if" and b.flag2): count[b.name] = count.get(b.name, 0) + 1
   if b.k == "each" and b.name2 != "": count[b.name2] = count.get(b.name2, 0) + 1
@@ -6961,12 +6971,12 @@ fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str
     if not b.flag: lets[b.name] = copy_node(b.kids[0])
     # (the list literal, or the one of [list] * n, read where it is)
     let e0 = b.kids[0]
-    if e0.k == "bin" and e0.op == "*" and e0.kids.len == 2 and e0.kids[0].k == "list": ef_init(e0.kids[0], b, &inits)
-    else: ef_init(e0, b, &inits)
-  for k in b.kids: ef_decls(k, &count, &inits, &lets)
+    if e0.k == "bin" and e0.op == "*" and e0.kids.len == 2 and e0.kids[0].k == "list": ef_init(e0.kids[0], b, &inits, &ninit)
+    else: ef_init(e0, b, &inits, &ninit)
+  for k in b.kids: ef_decls(k, &count, &inits, &ninit, &lets)
 
 # let b = e, e a list literal of Int literals: the range of its values (ef_decls)
-fn ef_init(e: Node, b: Node, var inits: {Str: IV}):
+fn ef_init(e: Node, b: Node, var inits: {Str: IV}, var ninit: {Str: Int}):
   if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
     var ok = e.kids.len > 0 or b.ty == "[Int]"
     var lo = RLIM
@@ -6982,7 +6992,12 @@ fn ef_init(e: Node, b: Node, var inits: {Str: IV}):
     if e.kids.len == 0:
       lo = 0
       hi = 0
-    if ok: inits[b.name] = IV(true, lo, hi, [])
+    if ok:
+      if b.name in inits:
+        lo = min(lo, inits[b.name].lo)
+        hi = max(hi, inits[b.name].hi)
+      inits[b.name] = IV(true, lo, hi, [])
+      ninit[b.name] = ninit.get(b.name, 0) + 1
 
 # whether b has what the facts can't follow (nested functions, closures, tasks)
 fn ef_bad(b: Node) -> Bool:
