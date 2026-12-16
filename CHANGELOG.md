@@ -7,6 +7,40 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Long string equality back to memcmp alone (wordfreq 4% faster)
+
+`a == b` for strings over 16 bytes answered equal pointers before calling `memcmp` (`p == q ||`). It
+came in with a table that made copies of repeated 17-32 byte identifiers share storage, so equal
+strings often had the same pointer. #143 removed that table and left the test. It now only catches a
+string compared with itself, which `memcmp` gets right anyway. It also cost strings that never
+reach it: `vu_str_eq` is inlined into every Str-key map probe, and the larger function compiled
+worse there. wordfreq has no word over 16 bytes, yet it ran 2.2% more instructions.
+
+Measured on main against the fix, with best-of-three or ten-run totals of user time (this Mac,
+under load: instructions are the steady figure):
+
+| program | main | fix |
+|---|---|---|
+| wordfreq | 2.493G, 2.42-2.44 s for 10 runs | 2.438G, 2.32-2.34 s |
+| Str-key map with 20-40 byte keys | 0.265G | 0.261G, same time |
+| comparing a 24-40 byte string with itself | 0.290G | 0.332G |
+| calc, csvroll, graph, hof, lru, sortrecs, vm | | within 0.3% |
+| vlint (a large TypeScript project) | 35.48G | 35.51G |
+
+Moving the shortcut out of line (a `noinline` function for strings over 16 bytes) kept the self-compare
+case at 0.302G and wordfreq's gain, but cost the long-key map 3% (0.272G) for the extra call. Every
+output is identical.
+
+How it was found: lru and wordfreq ran 3.5% and 2.3% more instructions than before #126. Building
+main's merge commits found two causes. For lru, it was #150's integer formatter: it runs more
+instructions for numbers under 10^8, but takes the same time (3.7 ns against 3.8 ns per number, in
+C), and it is twice as fast for long numbers. That one stays. For wordfreq, it was #137, and putting
+each changed function of the generated C back one at a time narrowed it to this line.
+
+Attack round: 5870_long_str_eq compares strings of 17, 24 and 100 bytes with themselves, with equal
+copies, with copies that differ at the first or last byte, with literals and as map keys (expected
+values from Python). It found nothing. Not run: the full gate (CI runs it).
+
 ## Faster first build from the C seed
 
 The bootstrap script distributes whole functions across up to eight C compiler jobs.
