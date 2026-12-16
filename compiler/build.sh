@@ -18,7 +18,11 @@ export VU_PARMAP_OFF=pm,pr,pf,pp
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 ./vuc run ../tools/gen_runtime.vu || exit 1
 cat c1_front.vu c2_types.vu c3_expr.vu c3b_calls.vu c4_stmt.vu c4b_soa.vu c4c_tile.vu c4d_scan.vu c5_build.vu c6_pkg.vu c7_fmt.vu runtime_gen.vu > vuc.vu
-./vuc build vuc.vu --debug -o "$work/s1" || { echo "FAIL: the current compiler can't build vuc.vu"; exit 1; }
+# Stage 1 is temporary. Use the quick compiler without debugger symbols, and
+# group more functions per object to amortize parsing the compiler's large header.
+# Disable the run cache so even a warm build writes the requested stage 1 binary.
+VU_RUN_CACHE=off VU_SPLIT_LINES="${VU_SPLIT_LINES:-12000}" \
+  ./vuc run -o "$work/s1" vuc.vu version >/dev/null || { echo "FAIL: the current compiler can't build vuc.vu"; exit 1; }
 # (VU_PGO=1: stage 2, the installed compiler, profile-guided, trained on checking vuc.vu: it checks
 # 16-19% faster, and the build takes about 40 s more (CHANGELOG.md, "vu build --pgo"). A C compiler
 # that can't do it gets the plain build. The releases' compiler is built that way.)
