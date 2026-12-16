@@ -103,6 +103,26 @@ one thread 1.83 -> 0.39 s, ten 0.215 -> 0.099 s, same output; the compiler check
 (1.97G instructions). tests/memo/14_par now expects its `sum_par`, whose body is a par loop, cached
 too (TSan clean).
 
+### A parallel sum's parallel part out of line (bench/design/slice_cmp and tmplist 11% faster)
+
+A parallel sum (parred_wrap) handed the pool the addresses of the caller's variables, its sums among
+them, in place: clang then kept the sums in memory in the loop as written too, the one that runs on
+one thread and for short loops. Its parallel part is now a function of its own (cold_else), as a
+pipeline's is, writing back OK, the sums and anything else the body changes. slice_cmp 0.431 ->
+0.384G cycles and tmplist 0.170 -> 0.150G on one thread (with parallel maps off: 0.383 and 0.150), the
+same output. Test 5891: +, min and max sums written back from the parallel part (taken on ten threads,
+checked with a counter) and a short sum in a small function; Python model.
+
+Found on the way: adaptive memoization turned down every function whose C called a copy with some
+arithmetic unchecked (`fn_d__nc17f234fcdeb1`), since memo_c_base took only digits after `__nc` and
+copy_tag now writes 12 hex digits; and the parts cold_else moves out of a function (`fn_vu_cold_F_N`)
+counted as calls of something impure. Both are now read as part of the function they came from.
+tests/memo/32: a pixel-row sum and a nearest-of-40 pipeline, both cached by default (TSan clean).
+Not changed: llist and shapes still pay 13-15% on one thread in a program with a parallel loop. It's
+the allocator's state for several threads (VU_SEVERAL: free lists shared between threads, 6%, and
+with it off the thread-local lookups, 7% more), chosen when the program is compiled; measured by
+editing llist's C.
+
 ### A par loop's own row is checked once (bench/workloads/life 19% faster on one thread)
 
 life's `step()` writes `out[y][x]` for every cell, and its row loop runs as a parallel loop. The inner

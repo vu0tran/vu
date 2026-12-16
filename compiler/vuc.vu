@@ -3186,6 +3186,24 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   fb2.kids.push(fl)
   fin.kids.push(fb2)
   gb.kids.push(fin)
+  # (the parallel part a function of its own, cold_else in c4_stmt.vu, writing back OK, the sums and
+  # anything else the body changes: in place, it took the addresses of the sums for the pool, which
+  # kept them in memory in the loop as written too, the one that runs on one thread or for a short
+  # loop: bench/design/slice_cmp 13% more cycles than with no parallel sums)
+  var wr: {Str: Bool} = {}
+  pp_written(body, &wr)
+  var dec: {Str: Bool} = {}
+  unord_decls(body, &dec)
+  var backs = [ok]
+  for a in accs: backs.push(a + "")
+  for nm, _ in wr:
+    if not (nm in dec) and nm != node.name and not has_str(backs, nm): backs.push(nm + "")
+  go.op = "likely"
+  go.names = backs
+  go.kids[0] = anode("un", line)
+  go.kids[0].op = "not"
+  go.kids[0].kids.push(an(ok, line))
+  go.kids.push(anode("block", line))
   go.kids.push(gb)
   outer.push(go)
   # (then, when OK is false, the loop as written: s_parred compiles the wrapper's own after these)
@@ -36829,10 +36847,12 @@ fn memo_c_base(g: G, cname: Str) -> Str:
     if k <= 0: return ""
     let suf = b[k + 2..b.len]
     var ok = suf == "vf" or suf == "len"
+    # (__nc and copy_tag's 12 hex digits: a copy with some arithmetic unchecked. Digits only, as
+    # once named, turned every function calling such a copy down: tests/memo/32's near(), calling d's)
     if suf.startswith("nc") and suf.len > 2:
       ok = true
       for i in 2..suf.len:
-        if suf[i] < '0' or suf[i] > '9': ok = false
+        if not ((suf[i] >= '0' and suf[i] <= '9') or (suf[i] >= 'a' and suf[i] <= 'f')): ok = false
     if not ok: return ""
     b = b[0..k]
   return b
@@ -36889,8 +36909,9 @@ type MwOne:
 fn memo_one(g: G, i: Int, pw: {Str: Str}, ids: {Str: Int}, pats: [Str]) -> MwOne:
   let cn = c_fn_name(g.sigs[i])
   let base = memo_c_base(g, cn)
-  # (a par loop's body, fn_vu_par_F_N and its _t entry: part of F, judged by its C like F's)
-  let chunk = cn.startswith("fn_vu_par_")
+  # (a par loop's body, fn_vu_par_F_N and its _t entry, or a part moved out of F, fn_vu_cold_F_N
+  # (cold_else: a parallel sum's or pipeline's): part of F, judged by its C like F's)
+  let chunk = cn.startswith("fn_vu_par_") or cn.startswith("fn_vu_cold_")
   var b = not chunk and (base == "" or not (base in pw))
   if not b and not chunk:
     let w = pw[base]

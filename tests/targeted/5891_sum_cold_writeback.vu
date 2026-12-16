@@ -1,0 +1,35 @@
+# attack: a parallel sum whose parallel part is a function of its own writes back the sums (+, min, max), and a short sum in a small function inlined where it's called
+# expect: output 99896168 5085 2147480506 200000 99896692 5085 2147480506 200001 99897009 5085 2147480506 200002 2939619
+fn cost(i: Int) -> Int:
+  var h = i
+  for k in 0..100: h = (h * 1103515245 + 12345) % 2147483648
+  return h
+
+fn stats(n: Int) -> [Int]:
+  var s = 0
+  var lo = 1 << 40
+  var hi = -1
+  var c = 0
+  for i in 0..n:
+    let v = cost(i)
+    s += v % 1000
+    lo = min(lo, v)
+    hi = max(hi, v)
+    c += 1
+  return [s, lo, hi, c]
+
+fn small(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x * x
+  return t
+
+fn main():
+  var out: [Int] = []
+  for r in 0..3:
+    for v in stats(200000 + r): out.push(v)
+  var u = 0
+  for i in 0..30000: u += small([i % 7, i % 11, i % 13])
+  out.push(u)
+  var parts: [Str] = []
+  for v in out: parts.push("{v}")
+  print(" ".join(parts))
