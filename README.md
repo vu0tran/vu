@@ -689,6 +689,7 @@ byte-identical C in stages two and three before the script installs it and updat
 | `bench/` | performance comparisons, model-written programs and measurement scripts |
 | `ts/` | vtsc, a TypeScript type checker written in Vu (3.3x faster than tsc 7 on date-fns, all of it checked; see `ts/README.md`) |
 | `golint/` | vgolint, a drop-in replacement for golangci-lint (see `golint/README.md`) |
+| [`mosaic/`](mosaic/README.md) | Mosaic, a local disk inventory and interactive treemap for macOS and Linux |
 | `grep/` | vugrep, a ripgrep-style recursive search (respects .gitignore, rg's options and output; see CHANGELOG) |
 | `packaging/` | release scripts: Vu's archives, Homebrew, and the drop-in tools' builds and npm packages (`RELEASING.md`) |
 | `SPEC.md` | the language |
