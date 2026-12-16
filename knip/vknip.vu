@@ -6938,6 +6938,12 @@ fn in_used_export(g: Graph, entries: {Int: Bool}, skip: {Int: Bool}, file: Int, 
 fn member_ignored(ms: [M], name: Str) -> Bool:
   return find_match(ms, name) >= 0
 
+# With only named imports, walk_down has no further edges to visit.
+# On a miss ns_walk cannot reach a namespace either. Keep loader markers,
+# entry files and qualified names on the general path.
+fn named_imports_only(m: IM) -> Bool:
+  return m.imp_ns.len == 0 and m.rex.len == 0 and m.rex_ns.len == 0 and m.rex_as.len == 0 and not ("__opaque" in m.imp) and not ("__loader-default" in m.imp)
+
 fn analyze_exports(var p: Proj, b: Build):
   if not (p.on["exports"] or p.on["nsExports"] or p.on["types"] or p.on["nsTypes"] or p.on["enumMembers"] or p.on["namespaceMembers"]): return
   let g = b.g
@@ -6951,11 +6957,17 @@ fn analyze_exports(var p: Proj, b: Build):
     let inc_entry = p.ws[wi].inc_entry
     let is_entry = fid in b.entries
     if not inc_entry and is_entry: continue
+    let named = node.has_by and not is_entry and named_imports_only(node.imby)
     for ex in node.raw.exps:
       if (ex.tags & (extract.TAG_PUBLIC | extract.TAG_BETA | extract.TAG_ALIAS)) != 0: continue
       let internal_prod = p.production and (ex.tags & extract.TAG_INTERNAL) != 0
       let ignored = tag_ignored(p, ex.tags) or internal_prod
-      if node.has_by:
+      let direct = named and not ignored and ex.name != "" and ex.name.find(".") < 0
+      if direct:
+        if ex.name in node.imby.imp or ex.name in node.imby.imp_as:
+          member_issues(&p, b, fid, ex, wi, true)
+          continue
+      elif node.has_by:
         let r = is_referenced(g, b.entries, b.skip, fid, ex.name, inc_entry, false)
         if ignored:
           var used = r[0] == 1
@@ -6980,7 +6992,7 @@ fn analyze_exports(var p: Proj, b: Build):
           member_issues(&p, b, fid, ex, wi, true)
           continue
       if ignored: continue
-      let ns = strictly_ns(g, fid, ex.name)
+      let ns = NsRes(false, "", false) if direct else strictly_ns(g, fid, ex.name)
       let is_type = ex.typ == "enum" or ex.typ == "type" or ex.typ == "interface"
       if ex.in_file: continue
       var vis: {Str: Bool} = {}
