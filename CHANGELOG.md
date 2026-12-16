@@ -7,6 +7,26 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A var split list keeps its pieces as views (3M lines: 183 -> 114 MB, 17% fewer cycles)
+
+`let parts = s.split(...)` held views into s (copied just before s changes, split_let); a `var`
+copied every piece, and the programs in bench/llm write `var ls = text.split("\n")` to truncate the
+empty last line. A var's pieces are now views too when the rest of its block names it only as
+`parts[i]` (read or written), `parts.len`, `for x in parts` and the methods that can't hand a piece
+out (truncate, sort, swap(i, j), push, reserve), never inside a closure, nested function or task
+(split_var_ok, c4_stmt.vu). A piece written or pushed in is fine with views: a view has cap -1, and
+dropping the list frees only the owned ones. Moved out or returned, the pieces would be copied
+anyway, later and at more cost: such a list copies as before (so a `lines_of(text)` helper that
+returns it is unchanged: lru from bench/llm still holds 184 MB, against Rust's 47).
+
+Attack rounds: the first allowed every method, and `pop()` handed out a view that outlived its text
+(a use-after-free under ASan): only the methods above now. The second found a bug already there: a
+split's text reassigned inside a loop that reads the pieces, the loop made a cold part (the
+sanitizer build), named the flag the pieces are copied under, the caller's, and the C was rejected.
+cold_else now keeps inline an else that names any temporary of the caller's (one also in the code
+before it). Tests 5905 (pop, push, element writes, sort, the text replaced), 5906 (views of a
+shorter-lived text pushed and written in, the text changed in a loop), 5907 (the cold part).
+
 ## A let list of Str literals lives on the stack (roman from bench/llm: -11% cycles)
 
 Lists on the stack (stack_list_ok, c4_stmt.vu) took plain elements only, so roman's `to_roman`

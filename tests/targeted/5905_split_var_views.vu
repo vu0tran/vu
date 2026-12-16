@@ -1,0 +1,23 @@
+# attack: var pieces = s.split() held as views: an element popped (it must not stay a view of the text), owned Strs pushed, an element written, sorted, the text replaced, and a piece of an inner split kept past its text
+# expect: output w4 5 first w3 w1 w0 w1 zz
+fn mk(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += "w{i} "
+  return s
+
+fn main():
+  var text = mk(arg(1, 5))
+  var ls = text.split()
+  let x = ls.pop()
+  ls.push("own")
+  ls[0] = "first"
+  ls.sort()
+  text = mk(2) + "zz"
+  var keep = ""
+  if arg(2, 1) == 1:
+    var t2 = mk(4)
+    var p = t2.split()
+    p.truncate(3)
+    keep = p[1]
+    t2 = ""
+  print("{x} {ls.len} {ls[0]} {ls[ls.len - 1]} {keep} {text}")
