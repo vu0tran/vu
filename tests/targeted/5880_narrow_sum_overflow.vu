@@ -1,0 +1,13 @@
+# attack: a sum of products of a 4-byte [Int] kept narrow passes the largest Int partway: the check before the loop fails, so the loop runs checked and stops at the multiply's sum, as it always did
+# expect: panic integer overflow
+fn dot(xs: [Int]) -> Int:
+  var s = 0
+  let n = xs.len
+  for i in 0..n: s += xs[i] * xs[n - 1 - i]
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1100000: xs.push(2000000000 - i % 7)
+  print("{xs.len}")
+  print("{dot(xs)}")

@@ -1,0 +1,28 @@
+# attack: a sum over a list passed to a function (its 8-byte copy, tried without checks) with terms too large for the size check: the loop reruns checked and gives the exact sum; small terms pass the check
+# expect: output 499500 -500 7 4611686018427387904 0 9223372036854775807 -9223372036854775808
+fn total(xs: [Int], s0: Int) -> Int:
+  var s = s0
+  for x in xs: s += x
+  return s
+
+fn main():
+  let h = 4611686018427387904
+  var big: [Int] = []
+  for i in 0..1001: big.push(h if i % 2 == 0 else -h)
+  var alt: [Int] = []
+  for i in 0..1000: alt.push(h if i % 2 == 0 else -h)
+  var small: [Int] = []
+  for i in 0..1000: small.push(i)
+  var neg: [Int] = []
+  for i in 0..1000: neg.push(-1 if i % 2 == 0 else 0)
+  var out: [Str] = []
+  out.push("{total(small, 0)}")
+  out.push("{total(neg, 0)}")
+  out.push("{total([3, 4], 0)}")
+  out.push("{total(big, 0)}")
+  out.push("{total(alt, 0)}")
+  out.push("{total(small, 9223372036854775807 - 499500)}")
+  out.push("{total(neg, -9223372036854775807 - 1 + 500)}")
+  var line = ""
+  for o in out: line += "{o} "
+  print(line.strip())

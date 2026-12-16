@@ -7,6 +7,68 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Sums over a list passed to a function are checked once, not per element (2x; 2.2-5.3x on big lists of small numbers)
+
+A big `[Int]` whose values fit in 1, 2 or 4 bytes is kept that narrow, and a loop that reads it is
+made in a copy for each width (nl_versions). In such a copy the elements' range is now known (the
+width's signed range, `nl_elem_range` in c4_stmt.vu), so the accumulator proof (vaccum) covers
+`for x in xs: s += x`, `s -= xs[i] * 3` and `s += xs[i] * xs[j]`: the loop checks once, before it
+starts, that the start plus the passes times the largest term fits in an Int, and then adds without
+checks (and multiplies without them: two 4-byte elements' product is under 2^62). When the check
+fails (a start near the largest Int, a sum that really overflows) the loop runs checked as before and
+stops at the same operation with the same message. Lists the loop changes are as before.
+
+**The 8-byte copy is tried too.** A loop over an [Int] passed to a function is made in copies for the
+list's widths, and the 8-byte one (every list under 2^20 elements) checked each addition: its tried
+copy (adds without checks, keeps the largest term, checks once after) was thrown away because it read
+through `vu_nat`, a load at an index already known in range that the tried copies' list of allowed
+calls lacked. Now allowed: `fn total(xs: [Int])` with `for x in xs: s += x`, 4,096 elements 100,000
+times, 2.06G -> 1.04G instructions, 0.42G -> 0.22G cycles (the same loop in C, checked: 0.42G;
+unchecked: 0.11G). A loop that fails its check once is never tried again, as before.
+
+**A list declared in several places keeps its element facts.** The facts that say every element of a
+local list is in a range (elem_facts: `var w = [0] * 8`, then only writes of known range) were dropped
+for a name declared more than once, and a parallel sum's rewrite (parred_wrap) declares the body's
+locals once in each copy of the loop. Locals don't shadow locals, so each declaration is in a scope of
+its own: when every one is a literal, the facts are now the hull of all of them and of every write to
+the name. And a product of two such elements has a known range (vstatic), so a sum of them is checked
+once before its loop: bench/design/tmplist's `s += w[k] * w[7 - k]` on one thread 0.190G -> 0.170G
+cycles, 0.612G -> 0.532G instructions (Rust: 0.553G, 0.146G); bench/nlstore/three 12% fewer
+instructions. Tests 5883 (sibling declarations, a copy written from a run-time value) and 5884 (a
+sibling's literal write large enough to overflow a product: still checked, the same panic).
+
+Measured on the way, nothing changed: bench/workloads/vm (a match-in-a-loop interpreter) against a Rust
+twin, 0.371G vs 0.383G cycles; bench/workloads/sortrecs against a Rust twin, 1.08G vs 1.65G cycles,
+but 130 MB vs 83 MB peak (a sort by a key copies the whole list to put it in order). Putting the
+elements in order in place, along the permutation's cycles, took a key sort of 600,000 72-byte
+records from 113 to 71 MB but 7-9% more cycles (random reads and writes, a prefetch one step ahead
+didn't help), and the whole program's peak stayed at 130 MB: dropped. -O2 instead of -O3 for builds:
+7% less C compiler time on bench/lib/json, not worth its slower code.
+
+Measured (instructions and cycles, macOS, the build before against this one, same output):
+
+| loop over 400,000 small Ints, 100,000 times | before | after |
+|---|---|---|
+| `for i in 0..xs.len: s += xs[i]` | 200.0G instr, 40.2G cycles | 35.0G, 7.5G (5.3x) |
+| `for x in xs: s += x` and `s -= xs[i] * 3` (2,000 times, 1, 2 and 4 bytes) | 9.62G, 2.25G | 3.8-4.4G, 1.00-1.06G (2.2x) |
+
+148 programs of bench/ and examples/: every output the same, no instruction change past 3.4% but in
+the two threaded ones that vary run to run (tasks_skew, par_map, which has no Int lists). Only lists
+of 2^20 elements or more (or ones that look like node ids) are kept narrow, so small lists are
+unchanged. Not done: a sum over an 8-byte list still checks each addition (bench/design/tmplist and
+hof's 7-11% more cycles than Rust are those checks).
+
+Attacks: tests/targeted/5881_tried_sum_list_param.vu (small sums tried and passing first, then terms
+of 2^62 that fail the size check and are rerun checked, starts at both ends of Int) and
+5882_tried_sum_list_overflow.vu (a sum that overflows on its last term: the same panic);
+tests/targeted/5879_narrow_list_sums.vu (sums, differences and products at all three
+widths, starts near both ends of Int that fail the check and run checked, empty and literal lists;
+each width's copy confirmed reached) and 5880_narrow_sum_overflow.vu (a product sum over a 4-byte
+list that overflows: the same panic as before). Both outputs equal the old compiler's and a Python
+model's. Round 1 found two mistakes of mine in the test (sums that overflow in the test's own
+arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2093 passed; 135 programs of bench/ and examples/ the same output,
+no instruction change past 4.3% (snt, a 0.03-second program) but tasks_skew's usual swing.
+
 ## Big lists and maps on macOS keep no stale pages (bench/interleave/mp 1216 -> 880 MB peak, bench/design/par_map 164 -> 124, as Rust's)
 
 Two changes, both about peak memory, measured with `/usr/bin/time -l` on an M-series Mac against the

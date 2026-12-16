@@ -1,0 +1,45 @@
+# attack: sums and products of [Int]s kept narrow (1, 2 and 4 bytes) add without checks after one check before the loop; a start near the largest Int fails that check and the loop runs checked, with the same result
+# expect: output -550000 1 1650000 -400550000 1 -3355450000 1 0 115333733700000 0 -7 9223372036854775807
+fn total(xs: [Int], s0: Int) -> Int:
+  var s = s0
+  for x in xs: s += x
+  return s
+
+fn back(xs: [Int]) -> Int:
+  var s = 0
+  for i in 0..xs.len: s -= xs[i] * 3
+  return s
+
+fn dot(xs: [Int]) -> Int:
+  var s = 0
+  let n = xs.len
+  for i in 0..n: s += xs[i] * xs[n - 1 - i]
+  return s
+
+fn main():
+  let n = 1100000
+  let big = 9223372036854775807
+  var out: [Str] = []
+  var a: [Int] = []
+  for i in 0..n: a.push(i % 200 - 100)
+  out.push("{total(a, 0)}")
+  out.push("{1 if total(a, big - 100000000) == big - 100000000 - 550000 else 0}")
+  out.push("{back(a)}")
+  var b: [Int] = []
+  for i in 0..n: b.push(i % 60000 - 30000)
+  out.push("{total(b, 0)}")
+  let st2 = -big - 1 + 3000000000000
+  out.push("{1 if total(b, st2) - st2 == total(b, 0) else 0}")
+  var c: [Int] = []
+  for i in 0..n: c.push((i * 7919) % 4000000000 - 2000000000)
+  out.push("{total(c, 0) % 10000000000}")
+  out.push("{1 if back(c) == -3 * total(c, 0) else 0}")
+  let st = -big - 1 + 1100000 * 2000000000
+  out.push("{total(c, st) - st - total(c, 0)}")
+  out.push("{dot(b)}")
+  out.push("{1 if dot(a) > 0 else 0}")
+  out.push("{total([-3, -4], 0)}")
+  out.push("{total([], big)}")
+  var line = ""
+  for o in out: line += "{o} "
+  print(line.strip())
