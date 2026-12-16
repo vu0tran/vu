@@ -1,0 +1,27 @@
+# attack: appending with reallocations, empty appends, resetting the buffer and a skipped iteration
+# expect: output ok
+fn check(n: Int) -> Bool:
+  var s = "a,b,"
+  var total = 0
+  var expected = 0
+  for i in 0..n:
+    if i % 7 == 0: continue
+    s += "abcd,,"
+    s += ""
+    let c = s.count(",")
+    total += c
+    expected += 2
+    if c != expected + 2: return false
+  for j in 0..n:
+    s = "x,"
+    s += "a,"
+    let c = s.count(",")
+    if c != 2: return false
+  return total >= 0
+
+fn main():
+  for n in [0, 1, 16, 70, 2000]:
+    if not check(n):
+      print("bad")
+      return
+  print("ok")

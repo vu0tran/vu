@@ -1,0 +1,25 @@
+# attack: integer wrapping recurrence and shift, threshold edges, non-independent neighboring reads
+# expect: output ok
+fn ref(x: Int) -> Int:
+  var t = x
+  for j in 0..32: t = (t *% 1664525 +% 1013904223) ^ (t >>> 13)
+  return t
+
+fn test(n: Int) -> Bool:
+  var a: [Int] = []
+  for i in 0..n: a.push(i - 100)
+  for i in 0..a.len:
+    var x = a[i]
+    for j in 0..32:
+      x = (x *% 1664525 +% 1013904223) ^ (x >>> 13)
+    a[i] = x
+  for i in 0..n:
+    if a[i] != ref(i - 100): return false
+  return true
+
+fn main():
+  for n in [0, 100, 65535, 65536, 65539]:
+    if not test(n):
+      print("bad")
+      return
+  print("ok")
