@@ -757,10 +757,17 @@ fn push(var g: G, e: Node) -> CT:
   if fused.startswith("^"):
     # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
     return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
+  # (a list the loop holds in a local header: the header written back where the list lives after
+  # each push, so it's never behind, even when a panic stops the loop: hdr_hold in c4_stmt.vu)
+  var back = ""
+  var fnp = "vu_push_"
+  if p.is_name and p.root in g.hh_back:
+    fnp = "vu_pushl_"
+    for t in g.hh_back[p.root].split("\n"): back = back + " " + t + " = " + p.code + ";"
   if mv_hits(code, p.code):
     let lp = tmp(&g)
-    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(" + lp + ", " + tv + "); }})", "~void")
-  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
+    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(" + lp + ", " + tv + ");" + back + " }})", "~void")
+  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(&" + p.code + ", " + tv + ");" + back + " }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
 # may not change any variable.
