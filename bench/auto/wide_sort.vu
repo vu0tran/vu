@@ -1,0 +1,18 @@
+# Stable comparator sort of wide records. Modes: shuffled, sorted, reverse.
+type Event:
+  key, id: Int
+  a, b, c, d, e, f, g, h: Str
+
+fn main():
+  let n = arg(1, 250000)
+  let mode = arg(2, 0)
+  var xs: [Event] = []
+  for i in 0..n:
+    var key = (i * 7919) % 10007
+    if mode == 1: key = i
+    if mode == 2: key = n - i
+    xs.push(Event(key, i, "event", "user", "item", "app", "name", "value", "status", "tag"))
+  xs.sort(by: fn(a, b) => a.key < b.key)
+  var sum = 0
+  for x in xs: sum = sum *% 31 +% x.id
+  print("{sum}")

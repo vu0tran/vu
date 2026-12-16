@@ -7,6 +7,21 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Memoization analysis off the critical path (vlint's front end 5% faster)
+
+Optimized builds decide which pure recursive functions to cache (memo_first_prepare, memo_pass)
+before code generation, on one thread. On vlint those two took 114 ms of a 1.53 s front end:
+- `memo_calls` walked every function body in order to build the call graph (46 ms). It now walks
+  them on the pool's threads past PAR_MIN functions, as pre_scan and wp_prepare already did.
+- `memo_pass` looked up each cached function's C signature by reading the C name of every
+  signature in the program, once per function (26 ms). It now reads them once into a map.
+
+vlint's front end (`vu build --time`, four alternating runs each): 1,529-1,542 ms before,
+1,426-1,467 ms after; instructions 37.16G to 36.94G. vlint's C is byte-identical. Measured on a
+loaded Mac.
+
+Tests: targeted 2079/0, run_memo 31/0 (the caching decisions). Not run: the full gate (CI runs it).
+
 ## Long string equality back to memcmp alone (wordfreq 4% faster)
 
 `a == b` for strings over 16 bytes answered equal pointers before calling `memcmp` (`p == q ||`). It
