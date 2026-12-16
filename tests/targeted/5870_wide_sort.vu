@@ -1,0 +1,29 @@
+# attack: stable, owning records around both size cutoffs and across partial merge blocks
+# expect: output 0
+type Row:
+  key, id: Int
+  label: Str
+  payload: [Int]
+  a, b, c, d: Str
+
+fn main():
+  var errors = 0
+  for n in [0, 1, 16, 17, 127, 128, 129, 2047, 2048, 2049, 8195]:
+    for rev in [false, true]:
+      var rows: [Row] = []
+      for i in 0..n:
+        rows.push(Row((i * 97) % 37, i, "row{i}", [i, i + 1], "a", "b", "c", "d"))
+      for pass in 0..2:
+        rows.sort(by: fn(a, b) => a.key < b.key, reverse: rev)
+        var seen: {Int: Bool} = {}
+        for j in 0..n:
+          let r = rows[j]
+          if r.id in seen or r.id < 0 or r.id >= n: errors += 1
+          seen[r.id] = true
+          if r.label != "row{r.id}" or r.payload[1] != r.id + 1 or r.key != (r.id * 97) % 37: errors += 1
+          if j > 0:
+            let prev = rows[j - 1]
+            if r.key == prev.key:
+              if r.id <= prev.id: errors += 1
+            elif (r.key > prev.key) == rev: errors += 1
+  print("{errors}")

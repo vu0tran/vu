@@ -5035,16 +5035,16 @@ static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool 
    while they (and what their elements point to, when the comparison reads strings) are in the cache;
    then the merges across blocks. Stable: an element goes before one that was ahead of it only when the
    comparison says so (with rev, when it says the other goes first). */
-#define VU_SBEFORE(CALL, F, DEREF, X, Y) (vu_rev ? CALL(F, DEREF(Y), DEREF(X)) : CALL(F, DEREF(X), DEREF(Y)))
+#define VU_SBEFORE(CALL, F, DEREF, AT, X, Y) (vu_rev ? CALL(F, DEREF(AT(Y)), DEREF(AT(X))) : CALL(F, DEREF(AT(X)), DEREF(AT(Y))))
 /* one pass merging runs of w over [LO, HI) from vu_src to vu_dst */
-#define VU_SMERGE(CALL, F, DEREF, T, LO, HI, W) \
+#define VU_SMERGE(CALL, F, DEREF, AT, T, LO, HI, W) \
     for (int64_t vu_lo = (LO); vu_lo < (HI); vu_lo += 2 * (W)) { \
         int64_t vu_mid = vu_lo + (W) < (HI) ? vu_lo + (W) : (HI), vu_hi = vu_lo + 2 * (W) < (HI) ? vu_lo + 2 * (W) : (HI); \
         int64_t vu_i = vu_lo, vu_j = vu_mid, vu_k = vu_lo; \
-        if (vu_mid < vu_hi && VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_mid], &vu_src[vu_mid - 1])) \
+        if (vu_mid < vu_hi && VU_SBEFORE(CALL, F, DEREF, AT, &vu_src[vu_mid], &vu_src[vu_mid - 1])) \
             while (vu_i < vu_mid && vu_j < vu_hi) { \
                 /* (without a branch on the comparison, which is a coin toss on random data) */ \
-                bool vu_t = VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_j], &vu_src[vu_i]); \
+                bool vu_t = VU_SBEFORE(CALL, F, DEREF, AT, &vu_src[vu_j], &vu_src[vu_i]); \
                 vu_dst[vu_k++] = *(vu_t ? &vu_src[vu_j] : &vu_src[vu_i]); \
                 vu_j += vu_t; \
                 vu_i += !vu_t; \
@@ -5082,15 +5082,38 @@ static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool 
     VU_SIFT_UPTO(CALL, F, DEREF, vu_s) \
     vu_a[vu_i] = vu_x; \
 } while (0)
-#define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
-    T *vu_a = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \
-    if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \
+/* Wide elements: run exactly the same stable merges on indices, then
+   permute the records by cycles. Each moved record is written once.
+   Fixed points, including a sorted list, require no record copies. */
+static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
+    char *a = (char *)base;
+    char *tmp = NULL;
+    for (int64_t i = 0; i < n; i++) {
+        if (ix[i] == i) continue;
+        if (!tmp) tmp = (char *)vu_malloc(sz);
+        memcpy(tmp, a + i*sz, sz);
+        int64_t j = i;
+        while (ix[j] != i) {
+            int64_t k = ix[j];
+            memcpy(a + j*sz, a + k*sz, sz);
+            ix[j] = j;
+            j = k;
+        }
+        memcpy(a + j*sz, tmp, sz);
+        ix[j] = j;
+    }
+    free(tmp);
+}
+#define VU_SORT_DIRECT(P) (P)
+#define VU_SORT_INDIRECT(P) (&vu_rows[*(P)])
+#define VU_SORT_RUNS(T, DATA, CALL, F, DEREF, AT) do { \
+    T *vu_a = (DATA); \
     for (int64_t vu_lo = 0; vu_lo < vu_n; vu_lo += 16) { \
         int64_t vu_hi = vu_lo + 16 < vu_n ? vu_lo + 16 : vu_n; \
         for (int64_t vu_i = vu_lo + 1; vu_i < vu_hi; vu_i++) { \
             T vu_x = vu_a[vu_i]; \
             int64_t vu_j = vu_i; \
-            while (vu_j > vu_lo && VU_SBEFORE(CALL, F, DEREF, &vu_x, &vu_a[vu_j - 1])) { vu_a[vu_j] = vu_a[vu_j - 1]; vu_j--; } \
+            while (vu_j > vu_lo && VU_SBEFORE(CALL, F, DEREF, AT, &vu_x, &vu_a[vu_j - 1])) { vu_a[vu_j] = vu_a[vu_j - 1]; vu_j--; } \
             vu_a[vu_j] = vu_x; \
         } \
     } \
@@ -5102,16 +5125,29 @@ static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool 
             int64_t vu_bh = vu_bl + 2048 < vu_n ? vu_bl + 2048 : vu_n; \
             vu_src = vu_a; vu_dst = vu_buf; \
             for (int64_t vu_w = 16; vu_w < 2048; vu_w *= 2) { \
-                VU_SMERGE(CALL, F, DEREF, T, vu_bl, vu_bh, vu_w) \
+                VU_SMERGE(CALL, F, DEREF, AT, T, vu_bl, vu_bh, vu_w) \
                 vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
             } \
         } \
         for (int64_t vu_w = 2048; vu_w < vu_n; vu_w *= 2) { \
-            VU_SMERGE(CALL, F, DEREF, T, 0, vu_n, vu_w) \
+            VU_SMERGE(CALL, F, DEREF, AT, T, 0, vu_n, vu_w) \
             vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
         } \
         if (vu_src != vu_a) memcpy(vu_a, vu_src, (size_t)vu_n * sizeof(T)); \
         free(vu_buf); \
+    } \
+} while (0)
+#define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
+    T *vu_rows = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \
+    if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \
+    if (sizeof(T) >= 128 && vu_n >= 128) { \
+        int64_t *vu_ix = (int64_t *)vu_malloc((size_t)vu_n * sizeof(int64_t)); \
+        for (int64_t vu_i = 0; vu_i < vu_n; vu_i++) vu_ix[vu_i] = vu_i; \
+        VU_SORT_RUNS(int64_t, vu_ix, CALL, F, DEREF, VU_SORT_INDIRECT); \
+        vu_sort_cycles(vu_rows, vu_n, sizeof(T), vu_ix); \
+        free(vu_ix); \
+    } else { \
+        VU_SORT_RUNS(T, vu_rows, CALL, F, DEREF, VU_SORT_DIRECT); \
     } \
 } while (0)
 /* min(xs) / max(xs): the first smallest (largest) element, in the same order as sorting. */
@@ -180156,4 +180192,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 4073820224 */
+#include "vuc_seed_tail.h" /* 3779883505 */
