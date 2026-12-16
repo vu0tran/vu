@@ -1,0 +1,80 @@
+# attack: copy(x) last-use moves: later mentions in nested blocks, interpolation, later closures, nested fns, continue/break, copies of copies
+# expect: output 54,10,24,6,15,38,24,22,54,18,
+type T:
+  Leaf(v: Int)
+  Node(xs: [T])
+
+fn mk(d: Int, k: Int) -> T:
+  if d == 0: return Leaf(k)
+  var xs: [T] = []
+  for i in 0..3: xs.push(mk(d - 1, k + i))
+  return Node(xs)
+
+fn sum(t: T) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(xs):
+      var s = 0
+      for x in xs: s += sum(x)
+      return s
+
+fn main():
+  var out: [Int] = []
+  # later mention inside a nested block
+  let t1 = mk(2, 1)
+  let c1 = copy(t1)
+  if out.len == 0:
+    for i in 0..2:
+      if i == 1: out.push(sum(t1) + sum(c1))
+  # later mention in interpolation
+  let s2 = "abc{out.len}"
+  var c2 = copy(s2)
+  c2 += "d"
+  let line2 = "{s2}|{c2}"
+  out.push(line2.len)
+  # later mention in a closure made after
+  let t3 = mk(1, 3)
+  let c3 = copy(t3)
+  let f3 = fn(k: Int) -> Int => sum(t3) + k
+  out.push(f3(sum(c3)))
+  # shadowed inside a block, then the outer used
+  let t4 = mk(1, 4)
+  if true:
+    let t4b = mk(1, 1)
+    let c4 = copy(t4b)
+    out.push(sum(c4))
+  out.push(sum(t4))
+  # copy in an inner block of an outer local, inner block returns? (a nested function)
+  fn inner(d: Int) -> Int:
+    let t = mk(d, 2)
+    if d > 0:
+      let c = copy(t)
+      return sum(c)
+    return sum(t)
+  out.push(inner(2) + inner(0))
+  # loop body local with continue and break
+  var acc = 0
+  for i in 0..6:
+    let t = mk(1, i)
+    if i == 1: continue
+    let c = copy(t)
+    if i == 4: break
+    acc += sum(c)
+  out.push(acc)
+  # list of lists, copied at last use, changed after
+  var ll: [[Int]] = [[1], [2, 3]]
+  var lc = copy(ll)
+  lc[0].push(5)
+  out.push(lc[0].len * 10 + lc.len)
+  # moved var then copied? copy of a field
+  let t8 = mk(1, 8)
+  var holder: [T] = [copy(t8)]
+  holder.push(copy(holder[0]))
+  out.push(sum(holder[0]) + sum(holder[1]))
+  # copy where the name is also in the same statement elsewhere
+  let t9 = mk(1, 2)
+  let pair = [copy(t9), Leaf(sum(t9))]
+  out.push(sum(pair[0]) + sum(pair[1]))
+  var line = ""
+  for x in out: line += "{x},"
+  print(line)

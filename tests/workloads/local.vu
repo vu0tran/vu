@@ -1,0 +1,56 @@
+import lines
+import data
+import metrics
+
+fn worker(own sink: Chan[metrics.Update], own done: Chan[Int]):
+  var c = metrics.Counter(sink.share())
+  for i in 0..10001: metrics.increment(&c, "GET")
+  metrics.flush(&c)
+  done.send(1)
+
+fn visit(var t: data.Totals, s: Str) -> Bool:
+  data.put_total(&t, s, s.len)
+  return true
+
+fn record(var rows: [Str], row: [Str]) -> Bool:
+  rows.push("|".join(row))
+  return true
+
+fn failed(var c: metrics.Counter) throws:
+  metrics.increment(&c, "error")
+  fail "expected"
+
+fn main(fs: Fs) throws:
+  let dir = fs.temp_dir()?
+  let path = dir + "/test"
+  fs.write(path, "abc\n\nabc\nde")?
+  var t = data.Totals()
+  lines.fold(fs, path, &t, visit)?
+  print("{t.values.len} {t.total}")
+  data.put_total(&t, "abc", -4)
+  data.remove_total(&t, "de")
+  print("{t.total}")
+  fs.write(path, "a,\"b,c\",\r\n\"x\r\ny\",\"a\"\"b\"")?
+  var rows: [Str] = []
+  lines.csv(fs, path, &rows, record)?
+  if rows.len != 2 or rows[0] != "a|b,c|" or rows[1] != "x\r\ny|a\"b": fail "bad CSV"
+  fs.write(path, "\"missing")?
+  match lines.csv(fs, path, &rows, record):
+    ok: fail "missing quote accepted"
+    err(e):
+      if e != "unterminated CSV field": fail e
+  fs.remove(path)?
+  fs.remove(dir)?
+  let sink = metrics.start()
+  let done: Chan[Int] = chan(4)
+  for i in 0..4: spawn worker(sink, done)
+  for i in 0..4: let n = done.recv()?
+  match metrics.scoped(sink, failed):
+    ok: fail "error swallowed"
+    err(e):
+      if e != "expected": fail e
+  let totals = metrics.snapshot(sink)?
+  if totals["error"] != 1: fail "missing final batch"
+  sink.close()
+  let requests = totals["GET"]
+  print("{requests}")

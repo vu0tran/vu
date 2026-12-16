@@ -1,0 +1,24 @@
+# attack: identical suffixes, embedded NUL, equal-length short keys, deletion, copying and promotion
+# expect: output ok
+fn main():
+  let keys = ["", "\0", "ab\0", "abcd", "abcde", "12345678", "a12345678", "b12345678"]
+  var nums: {Str: Int} = {}
+  var labels: {Str: Str} = {}
+  for i in 0..keys.len:
+    let k = keys[i]
+    nums[k] = i
+    labels[k] = "item-{i}"
+  if "c12345678" in nums or "c12345678" in labels: return
+  for i in 0..keys.len:
+    let k = keys[i]
+    if nums[k] != i or labels[k] != "item-{i}": return
+  var saved: {Str: Int} = {}
+  for k, v in nums: saved[k] = v
+  nums.remove("a12345678")
+  labels.remove("a12345678")
+  if "a12345678" in nums or "a12345678" in labels: return
+  nums["c12345678"] = 10
+  labels["c12345678"] = "new"
+  if nums["b12345678"] != 7 or labels["b12345678"] != "item-7": return
+  if nums["c12345678"] != 10 or labels["c12345678"] != "new": return
+  if saved["a12345678"] == 6: print("ok")

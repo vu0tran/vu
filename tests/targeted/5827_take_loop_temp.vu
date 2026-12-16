@@ -1,0 +1,42 @@
+# attack: for loops over a list the loop's head makes (a call's result, a literal of lists): elements copied at their last use taken out, a Str read after its push copied, a break partway, i,x loops, two copies
+# expect: output 5 n3|w0,w1,w2,w3,w4,w5|w0w1w2w3w4w5|w0,w1,w2,w3,w4,w5|a,bb,ccc,dddd|6 t2|w2|
+type B:
+  name: Str
+  tags: [Str]
+
+fn mk(n: Int) -> [B]:
+  var r: [B] = []
+  for i in 0..n: r.push(B("n{i}", ["t{i}", "u"]))
+  return r
+
+fn names(n: Int) -> [Str]:
+  return ["w{i}" for i in 0..n]
+
+fn main():
+  let n = arg(1, 6)
+  var acc = ""
+  var o1: [B] = []
+  for y in mk(n):
+    if y.name != "n2": o1.push(copy(y))
+  acc += "{o1.len} {o1[2].name}|"
+  var o2: [Str] = []
+  for w in names(n): o2.push(w)
+  acc += ",".join(o2) + "|"
+  var o3: [Str] = []
+  for w in names(n):
+    o3.push(w)
+    acc += w
+  acc += "|" + ",".join(o3) + "|"
+  var o4: [Str] = []
+  for w in "a bb ccc dddd".split(" "): o4.push(w)
+  acc += ",".join(o4) + "|"
+  var o5: [B] = []
+  for i, y in mk(n):
+    if i == 3: break
+    o5.push(copy(y))
+    o5.push(copy(y))
+  acc += "{o5.len} {o5[5].tags[0]}|"
+  var o6: [[Str]] = []
+  for xs in [names(2), names(3)]: o6.push(copy(xs))
+  acc += "{o6[1][2]}|"
+  print(acc)

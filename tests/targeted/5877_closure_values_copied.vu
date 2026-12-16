@@ -1,0 +1,39 @@
+# attack: closures given to a function as values (kspec's clones) call each part's copy: captured values, nested, recursion, many callers
+# expect: output 4999950000 9999900000 30 49995000 13 120 7 1003 6
+type Row:
+  a: Int
+  b: Int
+
+fn fold(xs: [Row], f: fn(Row) -> Int) -> Int:
+  var s = 0
+  for r in xs: s += f(r)
+  return s
+
+fn twice(xs: [Row], f: fn(Row) -> Int, g: fn(Row) -> Int) -> Int:
+  return fold(xs, f) + fold(xs, g)
+
+fn apply_n(n: Int, f: fn(Int) -> Int) -> Int:
+  var x = 0
+  for _ in 0..n: x = f(x)
+  return x
+
+fn fact(n: Int) -> Int:
+  return 1 if n <= 1 else n * fact(n - 1)
+
+fn main():
+  var rows: [Row] = []
+  for i in 0..100000: rows.push(Row(i, i * 2))
+  let k = 3
+  let r2 = rows[0..2]
+  let r10k = rows[0..10000]
+  let r1001 = rows[0..1001]
+  let s1 = fold(rows, fn(r: Row) => r.a)
+  let s2 = fold(rows, fn(r: Row) => r.b)
+  let s3 = fold(r2, fn(r: Row) => r.a * 0 + k * 5)
+  let s4 = twice(r10k, fn(r: Row) => r.a, fn(r: Row) => r.a * 0)
+  let s5 = apply_n(13, fn(x: Int) => x + 1)
+  let s6 = apply_n(1, fn(x: Int) => fact(5) + x)
+  let s7 = apply_n(7, fn(x: Int) => apply_n(1, fn(y: Int) => y + 1) + x)
+  let s8 = fold(r1001, fn(r: Row) => 2 if r.a % 1000 == 0 else 1 * (r.a + 1 - r.a))
+  let s9 = apply_n(6, fn(x: Int) => x + k - 2)
+  print("{s1} {s2} {s3} {s4} {s5} {s6} {s7} {s8} {s9}")

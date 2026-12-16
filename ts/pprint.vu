@@ -40,9 +40,29 @@ fn k(p: P, n: Int) -> Int:
   if n <= 0: return -1
   return p.t.nd[n].k
 
+# Parentheses end an optional chain. Keep them as a distinct node so
+# member-chain flattening cannot turn (a?.b).c into a?.b.c.
+fn keep_group(p: P, n: Int) -> Bool:
+  var x = p.t.nd[n].a
+  while x > 0:
+    let kind = k(p, x)
+    if kind == ast.N_CALL or kind == ast.N_PROPACCESS or kind == ast.N_ELEMACCESS:
+      if (p.t.nd[x].f & 1) != 0: return true
+    elif kind != ast.N_NONNULL and kind != ast.N_EXPRTARGS: break
+    x = p.t.nd[x].a
+  # A JSDoc cast requires a parenthesized operand.
+  var end = p.t.nd[n].pos
+  while end > 0 and (is_space(int(p.src[end - 1])) or p.src[end - 1] == '\n'): end -= 1
+  if end < 5 or p.src[end - 2..end] != "*/": return false
+  var start = end - 4
+  while start > 0 and (p.src[start] != '/' or p.src[start + 1] != '*'): start -= 1
+  return p.src[start..start + 3] == "/**" and p.src[start..end].find("@type") >= 0
+
 fn un(p: P, n: Int) -> Int:
   var x = n
-  while x > 0 and (p.t.nd[x].k == ast.N_PAREN or p.t.nd[x].k == ast.N_TPAREN): x = p.t.nd[x].a
+  while x > 0 and (p.t.nd[x].k == ast.N_PAREN or p.t.nd[x].k == ast.N_TPAREN):
+    if p.t.nd[x].k == ast.N_PAREN and keep_group(p, x): break
+    x = p.t.nd[x].a
   return x
 
 fn nm(p: P, n: Int) -> Str:
@@ -468,6 +488,10 @@ fn stmt_list(var p: P, l: Int, endpos: Int) -> Doc:
     first = false
     let lead = leading(&p, start_of(p, s))
     if some(lead): parts.push(lead)
+    # A leading call, index or operator can continue the previous statement.
+    if not p.o.semi and k(p, s) == ast.N_EXPRSTMT:
+      let pos = start_of(p, s)
+      if pos < p.src.len and "([+-/`<".find(p.src[pos..pos + 1]) >= 0: parts.push(tx(";"))
     parts.push(pr(&p, s))
     let tr = trailing(&p, end_of(p, s))
     if some(tr): parts.push(tr)
@@ -536,6 +560,7 @@ fn export_prefix(f: Int) -> Str:
 
 fn pr_node(var p: P, n: Int) -> Doc:
   let kk = p.t.nd[n].k
+  if kk == ast.N_PAREN: return cat([tx("("), pr(&p, p.t.nd[n].a), tx(")")])
   if kk == ast.N_EXPRSTMT: return pr_exprstmt(&p, n)
   if kk == ast.N_VAR: return pr_var(&p, n, true)
   if kk == ast.N_DECL: return pr_decl(&p, n)
@@ -3242,7 +3267,7 @@ fn starts_stmt(p: P, n: Int) -> Bool:
 fn type_needs_parens(p: P, n: Int, par: Int) -> Bool:
   let kn = k(p, n)
   let kp = k(p, par)
-  if kp == ast.N_TARRAY: return true
+  if kp == ast.N_TARRAY or kp == ast.N_TOPTIONAL: return true
   if kp == ast.N_TOP and kn != ast.N_TOP: return kn != ast.N_TINFER or false
   if kp == ast.N_TINDEXED and un(p, p.t.nd[par].a) == n: return true
   if kn == ast.N_TFUNC or kn == ast.N_TCOND:

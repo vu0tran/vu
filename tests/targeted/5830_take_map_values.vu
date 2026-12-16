@@ -1,0 +1,70 @@
+# attack: for k, v in m at the map's last use (or over a map a call made): values taken out (Str, list, struct, a field), keys copied; removed entries, dense and sparse Int keys, the map or the value read after: copied; sets and one-variable loops untouched
+# expect: output v0,k0,v1,k1,v2,k2,v3,k3,v4,k4,v5,k5,v6,k6,v7,k7|v0,v1,v3,v4,v6,v7|8 b3|4 p2|v0,v1,v2,v3,v4,v5,v6,v7|v0,v1,v2,v3,v4,v5,v6,v7v1|v0v1v2v3v4v5v6v7|v0,v1,v2,v3,v4,v5,v6,v7|n0,n1,n2,n4,n5,n6,n7|xyk0k1k2
+type P:
+  name: Str
+  xs: [Int]
+
+fn mk(n: Int) -> {Str: Str}:
+  var m: {Str: Str} = {}
+  for i in 0..n: m["k{i}"] = "v{i}"
+  return m
+
+fn main():
+  let n = arg(1, 8)
+  var acc = ""
+  # Str values taken, Str keys copied
+  let a = mk(n)
+  var o1: [Str] = []
+  for k, v in a:
+    o1.push(v)
+    o1.push(k)
+  acc += ",".join(o1) + "|"
+  # a removed entry, then the loop
+  var b = mk(n)
+  b.remove("k2")
+  b.remove("k5")
+  var o2: [Str] = []
+  for _, v in b: o2.push(v)
+  acc += ",".join(o2) + "|"
+  # Int keys, dense, list values copied out
+  var c: {Int: [Str]} = {}
+  for i in 0..n: c[i] = ["a{i}", "b{i}"]
+  var o3: [[Str]] = []
+  for _, v in c: o3.push(copy(v))
+  acc += "{o3.len} {o3[3][1]}|"
+  # sparse Int keys, struct values
+  var d: {Int: P} = {}
+  for i in 0..n: d[i * 1000003] = P("p{i}", [i, i])
+  var o4: [P] = []
+  for k, v in d:
+    if k % 2 == 0: o4.push(copy(v))
+  acc += "{o4.len} {o4[1].name}|"
+  # a temporary map
+  var o5: [Str] = []
+  for _, v in mk(n): o5.push(v)
+  acc += ",".join(o5) + "|"
+  # the map read after: copied
+  let e = mk(n)
+  var o6: [Str] = []
+  for _, v in e: o6.push(v)
+  acc += ",".join(o6) + e["k1"] + "|"
+  # the value read after its push: copied
+  let f = mk(n)
+  var o7: [Str] = []
+  for _, v in f:
+    o7.push(v)
+    acc += v
+  acc += "|" + ",".join(o7) + "|"
+  # a value's field, a value in an if
+  var g2: {Str: P} = {}
+  for i in 0..n: g2["q{i}"] = P("n{i}", [i])
+  var o8: [Str] = []
+  for k, v in g2:
+    if k != "q3": o8.push(v.name)
+  acc += ",".join(o8) + "|"
+  # a set loop and a one-variable map loop: untouched
+  let h = {"x", "y"}
+  for x in h: acc += x
+  let i2 = mk(3)
+  for k in i2: acc += k
+  print(acc)

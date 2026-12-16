@@ -1,0 +1,23 @@
+# attack: long string equality (over 16 bytes, memcmp only now): a string with itself, equal copies, a difference at the first or last byte, literals and map keys, at 17, 24 and 100 bytes
+# expect: output 9411 112 9 2 true
+fn main():
+  var xs: [Str] = []
+  for n in [17, 24, 100]:
+    var base = ""
+    for k in 0..n - 1: base += "x"
+    xs.push(base + "a")
+    xs.push(base + "a")
+    xs.push(base + "b")
+    xs.push("b" + base)
+  var eq = 0
+  for i in 0..xs.len:
+    for j in 0..xs.len:
+      if xs[i] == xs[j]: eq += 1 + i * 100 + j
+  let s = "xxxxxxxxxxxxxxxxa"
+  var lit = 0
+  for x in xs:
+    if x == "xxxxxxxxxxxxxxxxa": lit += 1
+    if x != "xxxxxxxxxxxxxxxxb": lit += 10
+  var keys: {Str: Int} = {}
+  for x in xs: keys[x] = keys.get(x, 0) + 1
+  print("{eq} {lit} {keys.len} {keys[s]} {s == xs[0]}")

@@ -21,11 +21,15 @@ type Var:
   moved_line: Int
   frozen: [Frz]
   base: Int
-  rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
+  rgn: Str = ""   # a let whose value was built in a region (rgn_box): "T, r", its family and C variable
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
+  take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
+                  # in the loop's own body (g.loops.len + 1 equal to this), the list's slot left empty; or
+                  # a binding of a match giving its value up (s_match); 0 for none (not -1: a negative default is a negation, whose overflow check
+                  # holds the line, which every part inlining new_var would then change with: run_split.sh)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -176,8 +180,18 @@ type Rest:
   si: Int = -1      # the scope of the block (g.scopes' index)
   ret: Int = -1     # its first statement that returns or fails (-1: none)
   br: Bool = false  # the current statement runs once: not a loop (outer_last)
+  ifm: Bool = false  # the current statement is an if or match: its blocks' other mentions of a name are
+                     # in its conditions (before the block runs) or other branches (not run with it)
+  pw: Bool = false  # the current statement is an auto-parallel wrapper (if op parmap): its other mentions of
+                    # a name are the loop's chunked copy, which runs before the loop as written or instead
   fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
   flast: {Str: Int} = {}  # each name's last statement mentioning it whole, and each "r.f" its last mentioning r.f (count_names_f)
+  # the locals of the blocks around this one (not in want), followed the same way for dead_after alone:
+  # a loop in an if's block, or in a parallel map's form of itself, consuming a list declared outside
+  # it (each_take); nothing else reads these, so a name in them is never moved by last_use's rules
+  olast: {Str: Int} = {}
+  ocur: {Str: Int} = {}
+  otrack: Bool = false   # olast and ocur were worked out for this block
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -188,6 +202,7 @@ type Bw:
 
 type G:
   ctx: Ctx
+  hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   ap_exits: {Str: Bool} = {}   # autopar: functions that can reach exit or eprint (not forked: fj_find)
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
@@ -212,6 +227,9 @@ type G:
   pm_prev: {Int: Bool} = {}     # ... as the first pass picked them (the struct-of-arrays pass follows it)
   pm_notes: {Int: Str} = {}     # vu check --checks: whether the map or filter on a line runs on threads, and why not (s_parmap)
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
+  prefix_sums: {Int: Str} = {}   # inner each id -> local C prefix state
+  workload_off: Bool = false
+  sort_keep: {Int: Int} = {}   # numeric key sort immediately truncated to a literal prefix
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
@@ -237,8 +255,12 @@ type G:
   nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
-  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
-  rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
+  small: {Str: Bool} = {}   # functions that make a bounded number of things (small_scan): no region
+  rgn_used: {Str: Bool} = {}   # node types some region is for (rgn_box): only their families check
+  rgn_at: Int = 0   # the call being generated in a region (rgn_pick), until call_user takes it
+  rgn_spec: Str = ""   # ... its region ("T, r": the family and the C variable)
+  rgn_args: Int = 0   # the call whose arguments call_args puts in temporaries first (a region's call)
+  rgn_hit: {Int: Bool} = {}   # calls call_user put in their region (VU_RGN_ON around the call alone)
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
   variants: {Str: Str} = {}
@@ -485,9 +507,13 @@ type G:
   ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
   ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
   lix: {Str: Str} = {}      # list variable -> the C index of its searches in the loop being generated (lix_loop)
+  lix_rows: {Str: Bool} = {} # row types whose field index needs the original list layout
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
-  lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|C if not"
+  fs_skip: {Int: Bool} = {}
+  takes: [Str] = []   # the elements of the for loops being compiled that consume their lists (each_take):
+                      # every block inside counts their mentions (rest_want), for take_last  # search loops first_scan is generating as written (not looked at again)
+  lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|column|edge|C if not"
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)
@@ -1181,7 +1207,7 @@ fn is_builtin(n: Str) -> Bool:
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
-  return n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join"
+  return n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"
@@ -2294,7 +2320,7 @@ fn local_drop(g: G, v: Int) -> Str:
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
   if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + g.vars[v].nlw + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
-  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
+  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + rgn_root(g, g.vars[v].ty, lv) + ", " + dc[0..dc.len - 1] + ");"
   return dc
 
 # Whether dropping a value of type t only gives memory back (Str, lists, maps, optionals, and structs
@@ -2658,6 +2684,39 @@ fn fld_rest_last(g: G, v: Int, f1: Str) -> Bool:
   if not r.br: return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
+# Whether place p is a field chain (.f_a, .f_a.f_b) of its root, a for loop's element, and nothing
+# else: no index, no optional or boxed step, no narrowed or bit-packed read.
+fn take_fld(g: G, p: Place) -> Bool:
+  if p.n32 != "" or p.bits != "" or p.nlw != "": return false
+  let base = var_lv(g, p.root)
+  if not p.code.startswith(base + ".f_"): return false
+  let rest = p.code[base.len..p.code.len]
+  for i in 0..rest.len:
+    let c = rest[i]
+    if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
+  return true
+
+# dead_after for a field: whether every block from v's scope to the loop at hand (each_take) mentions
+# struct v after this statement only by its other fields (Rest.flast, as fld_rest_last), and this
+# statement mentions it once, in the loop's head (but for an if's or match's conditions or other
+# branches, and an auto-parallel wrapper's chunks, in a block around it, as dead_after).
+fn fld_after_ok(g: G, v: Int, f1: Str) -> Bool:
+  if g.fr_off: return false
+  let name = g.vars[v].name
+  var sv = g.scopes.len - 1
+  while sv >= 0 and g.scopes[sv].vars.get(name, -1) != v: sv -= 1
+  if sv < 0: return false
+  var own = false
+  var ri = g.rest.len - 1
+  while ri >= 0 and g.rest[ri].si >= sv:
+    let r = g.rest[ri]
+    if r.flast.len == 0 or not (name in r.want): return false
+    if r.flast.get(name, -1) > r.idx or r.flast.get(name + "." + f1, -1) > r.idx: return false
+    if r.cur.get(name, 0) > 1 and not r.pw and not (ri < g.rest.len - 1 and r.ifm): return false
+    if r.si == sv: own = true
+    ri -= 1
+  return own
+
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
 fn str_copies(g: G, p: Place) -> Bool:
@@ -2675,6 +2734,18 @@ fn fld_moves(g: G, p: Place) -> Bool:
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
   if fld_moves(g, p): return "VU_MV(" + p.code + ")"
+  # (a Str field (t.a, t.a.b) of an element its for loop consumes, at the element's last use: moved
+  # out, the element's drop, the list's, freeing the rest; each_take in c4_stmt.vu)
+  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take > 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):
+    g.vars[v].state = "yes"
+    g.vars[v].moved_line = line
+    return "VU_MV(" + p.code + ")"
+  # (a Str element of a list its for loop consumes, passed on at its last use in the loop's own body:
+  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu)
+  if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):
+    g.vars[v].state = "yes"
+    g.vars[v].moved_line = line
+    return "VU_MV(" + p.code + ")"
   # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
   # (a write to s.f made it), moved; else copied as before.
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and (str_last_use(g, v) or v == g.ret_mv):

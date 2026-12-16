@@ -1,0 +1,93 @@
+# attack: hand-written search loops scanned (first_scan): Int, Float (NaN, -0.0), Byte, Bool lists, range/each/let forms, block boundaries, duplicates, code before the break, a list kept narrow
+# expect: output 0 0 true 0;1 10 true 8;7 70 true 56;-1 -1 false -7;-1 -1 false -7;2 20 true 16;49 490 true 92;-1,-1,-1;0,-1,-1;30,0,-1;31,0,-1;32,0,-1;62,0,-1;63,0,-1;64,0,-1;1 1 -1 44 -1;255 0 44;-1;66 0;3 45;30;999 998;
+fn idx_i(xs: [Int], k: Int) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+  return -1
+
+fn idx_i_rev(xs: [Int], k: Int) -> Int:
+  for i in 0..xs.len:
+    if k == xs[i]: return i * 10
+  return -1
+
+fn idx_f(xs: [Float], k: Float) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+  return -1
+
+fn idx_b(xs: [Byte], k: Byte) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+  return -1
+
+fn idx_bool(xs: [Bool], k: Bool) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == k: return i
+  return -1
+
+fn has_each(xs: [Int], k: Int) -> Bool:
+  for v in xs:
+    if v == k: return true
+  return false
+
+fn let_form(xs: [Int], k: Int) -> Int:
+  for i in 0..xs.len:
+    let v = xs[i]
+    if v == k: return v + i
+  return -7
+
+fn main():
+  var out = ""
+  var xs: [Int] = []
+  for i in 0..100: xs.push((i * 7) % 50)
+  for k in [0, 7, 49, 50, -1, 14, 43]:
+    out += "{idx_i(xs, k)} {idx_i_rev(xs, k)} {has_each(xs, k)} {let_form(xs, k)};"
+  # boundaries
+  for n in [0, 1, 31, 32, 33, 63, 64, 65]:
+    var ys: [Int] = [0] * n
+    if n > 0: ys[n - 1] = 5
+    out += "{idx_i(ys, 5)},{idx_i(ys, 0)},{idx_i(ys, 9)};"
+  # floats: NaN, -0.0
+  var fs: [Float] = [1.5, -0.0, 2.0, 0.0 / 0.0, 3.0]
+  for i in 0..40: fs.push(float(i))
+  let nan = 0.0 / 0.0
+  out += "{idx_f(fs, 0.0)} {idx_f(fs, -0.0)} {idx_f(fs, nan)} {idx_f(fs, 39.0)} {idx_f(fs, 40.0)};"
+  # bytes and bools
+  var bs: [Byte] = []
+  for i in 0..300: bs.push(byte(i % 256))
+  out += "{idx_b(bs, byte(255))} {idx_b(bs, byte(0))} {idx_b(bs, byte(44))};"
+  let empty: [Byte] = []
+  out += "{idx_b(empty, byte(1))};"
+  var bl: [Bool] = [false] * 70
+  bl[66] = true
+  out += "{idx_bool(bl, true)} {idx_bool(bl, false)};"
+  # code before the break uses i and the element; a var after
+  var found = -1
+  var note = 0
+  for i in 0..xs.len:
+    if xs[i] == 21:
+      note = xs[i] * 2 + i
+      found = i
+      break
+  out += "{found} {note};"
+  # x a computed local, list a local changed before
+  var zs: [Int] = []
+  for i in 0..40: zs.push(i * i)
+  zs[3] = 1000
+  let want = 30 * 30
+  var at = -1
+  for i in 0..zs.len:
+    if zs[i] == want:
+      at = i
+      break
+  out += "{at};"
+  # big list (kept narrow at 2^20)
+  var big: [Int] = []
+  for i in 0..1200000: big.push(i % 1000)
+  var bat = -1
+  for i in 0..big.len:
+    if big[i] == 999:
+      bat = i
+      break
+  out += "{bat} {idx_i(big, 998)};"
+  print(out)

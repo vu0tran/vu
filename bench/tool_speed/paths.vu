@@ -1,0 +1,23 @@
+fn lookup(files: [Str], needles: [Str]) -> Int:
+  var total = 0
+  for q in needles:
+    for i in 0..files.len:
+      if files[i].startswith(q):
+        total += i
+        break
+    for f in files:
+      if f.endswith(q):
+        total += f.len
+        break
+  return total
+
+fn main():
+  var files: [Str] = []
+  var patterns: [Str] = []
+  for i in 0..arg(1, 8192):
+    let a = str([byte(i % 26 + 97)])
+    files.push(a + "/folder/{i}/" + a)
+  for i in 0..arg(2, 2048):
+    let a = str([byte(i % 26 + 97)])
+    patterns.push(a + "/folder/{i * 3}/" + a)
+  print("{lookup(files, patterns)}")

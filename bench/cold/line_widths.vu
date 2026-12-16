@@ -1,0 +1,24 @@
+# Compare with bench/cold/compare.py BEFORE AFTER FILE [lines|raw|values].
+# Summarize nonempty line widths, or the raw/trimmed values in key=value files.
+fn main(fs: Fs) throws:
+  let text = fs.read(args()[1])?
+  let mode = arg(2, "lines")
+  var count = 0
+  var total = 0
+  var widest = 0
+  for line in text.split("\n"):
+    var width = 0
+    if mode == "lines":
+      width = line.strip().len
+    else:
+      let eq = line.find("=")
+      if eq < 0: continue
+      if mode == "raw":
+        width = line[eq + 1..line.len].len
+      else:
+        width = line[eq + 1..line.len].strip().len
+    if width == 0: continue
+    count += 1
+    total += width
+    if width > widest: widest = width
+  print("{count} {total} {widest}")

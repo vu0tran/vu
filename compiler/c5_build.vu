@@ -2840,6 +2840,82 @@ fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
       else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
+# A region's family (rgn_box in c3b_calls.vu): node type b's boxes (b?'s, its boxed variants') and its
+# list [b]'s buffers, on and off together (VU_RGN_ON in the runtime), and its drop: the Strs in the tree
+# freed by a walk (they're never carved), then the chunks given back.
+fn rgn_boxes(g: G, b: Str) -> [Str]:
+  var out: [Str] = []
+  for t in g.types:
+    if t == b + "?" and not opt_inline(g, t): out.push(box_name(g, b))
+  if tkind(g, b) == "enum":
+    for k in 0..g.enums[b].variants.len:
+      if boxed_key(b, k) in g.boxed: out.push("{k}_" + b)
+  return out
+
+fn rgn_list(g: G, b: Str) -> Str:
+  let lt = "[" + b + "]"
+  for t in g.types:
+    if t == lt: return mg(g, lt)
+  return ""
+
+fn rgn_walk(g: G, b: Str, fs: [Fld], pre: Str, var out: [Str]) -> Bool:
+  var any = false
+  for f in fs:
+    let acc = pre + cf(f.name)
+    if f.ty == "Str":
+      out.push(drop_code(g, "Str", acc))
+      any = true
+    elif f.ty == b + "?": out.push("if (" + acc + ") VU_RWALK(" + acc + ");")
+    elif f.ty == "[" + b + "]": out.push("for (int64_t i = 0; i < " + acc + ".len; i++) VU_RWALK(&" + acc + ".data[i]);")
+  return any
+
+fn rgn_fam(g: G, b: Str) -> Str:
+  let bxs = rgn_boxes(g, b)
+  let rl = rgn_list(g, b)
+  let tc = ct(g, b)
+  var flds: [Str] = []
+  var ons: [Str] = []
+  var offs: [Str] = []
+  var frees: [Str] = []
+  for i in 0..bxs.len:
+    flds.push("vu_rgn b{i};")
+    ons.push("vu_rgn_on_" + bxs[i] + "(&r->b{i});")
+    offs.push("vu_rgn_off_" + bxs[i] + "(&r->b{i});")
+    frees.push("vu_rgn_free(&r->b{i});")
+  if rl != "":
+    flds.push("vu_rgnl l;")
+    ons.push("vu_rgnl_on(&vu_tl.rl_" + rl + ", &r->l);")
+    offs.push("vu_rgnl_off(&vu_tl.rl_" + rl + ", &r->l);")
+    frees.push("vu_rgnl_drop(&r->l);")
+  # the walk: every node of the tree visited once, by recursion VU_RWALK_DEPTH deep, past that from a
+  # list of its own (a chain longer than the C stack has room for)
+  var body: [Str] = []
+  var strs = false
+  if tkind(g, b) == "struct":
+    if rgn_walk(g, b, g.structs[b].fields, "p->", &body): strs = true
+  else:
+    var cases: [Str] = []
+    for k in 0..g.enums[b].variants.len:
+      var cb: [Str] = []
+      if rgn_walk(g, b, g.enums[b].variants[k].fields, payload(g, b, k, "p"), &cb): strs = true
+      if cb.len == 0: continue
+      if boxed_key(b, k) in g.boxed: cases.push("case {k}: if (p->u.b{k}) {{ " + join(cb, " ") + " }} break;")
+      else: cases.push("case {k}: " + join(cb, " ") + " break;")
+    body.push("switch (p->tag) {{ " + join(cases, " ") + " default: break; }}")
+  var walk = ""
+  var c = "#ifdef VU_RGN\ntypedef struct {{ " + join(flds, " ") + " bool skip; }} vu_rgnf_" + b + ";\n"
+  if strs:
+    walk = "vu_rwalk w; w.p = w.small; w.n = 0; w.cap = 64; if (v) vu_rwalk1_" + b + "(v, &w, 0); while (w.n) vu_rwalk1_" + b + "((" + tc + " *)w.p[--w.n], &w, 0); if (w.p != w.small) free(w.p); "
+    c += "#define VU_RWALK(q) do {{ if (d < VU_RWALK_DEPTH) vu_rwalk1_" + b + "((q), w, d + 1); else vu_rwalk_push(w, (q)); }} while (0)\n"
+    c += "static void vu_rwalk1_" + b + "(" + tc + " *p, vu_rwalk *w, int d) {{ " + join(body, " ") + " }}\n#undef VU_RWALK\n"
+  else: walk = "(void)v; "
+  c += "static inline void vu_rgnf_on_" + b + "(vu_rgnf_" + b + " *r) {{ " + join(ons, " ") + " VU_RGN_ENTER(); }}\n"
+  c += "static inline void vu_rgnf_off_" + b + "(vu_rgnf_" + b + " *r) {{ " + join(offs, " ") + " VU_RGN_LEAVE(); }}\n"
+  c += "static void vu_rgnf_free_" + b + "(vu_rgnf_" + b + " *r, " + tc + " *v) {{ " + walk + join(frees, " ") + " }}\n"
+  # (a jump out of a parallel loop's chunk with the region on: vu_rgn_unwind in the runtime)
+  c += "__attribute__((unused)) static void vu_rgnf_abort_" + b + "(void *q) {{ vu_rgnf_" + b + " *r = (vu_rgnf_" + b + " *)q; vu_rgnf_off_" + b + "(r); " + join(frees, " ") + " }}\n#endif"
+  return c
+
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.
 fn sorted_boxed(g: G) -> [Str]:
   var keys: [Str] = []
@@ -2874,13 +2950,11 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
-# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
-# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
-# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
-fn thread_scan(var g: G, items: [Node]):
-  var calls: {Str: [Str]} = {}
-  var found: {Str: Bool} = {}
-  # (each function walked on its own, on the par pool's threads when there are many)
+# Which functions make a bounded number of things however they're called: no loop, no call through a
+# value (a function value, an interface, a generic), and nothing they call can recurse or loop (the
+# least fixed point, so a cycle of calls is never small). A region (rgn_box) isn't worth its setup for
+# one (a call that makes a leaf, `text(s)`, is most of a tree builder's calls).
+fn small_scan(var g: G, items: [Node]):
   var names: [Str] = []
   var iis: [Int] = []
   for name, f in g.fns:
@@ -2890,54 +2964,43 @@ fn thread_scan(var g: G, items: [Node]):
   var css: [[Str]] = []
   for i in 0..names.len: css.push([])
   if names.len < PAR_MIN:
-    for i in 0..names.len: owns[i] = thr_one(g, items, iis[i], &css[i])
+    for i in 0..names.len: owns[i] = sm_one(g, items, iis[i], &css[i])
   else:
     par for i in 0..names.len:
-      owns[i] = thr_one(g, items, iis[i], &css[i])
-  for i in 0..names.len:
-    found[names[i]] = owns[i]
-    var cs: [Str] = []
-    swap(&cs, &css[i])
-    calls[names[i]] = cs
-  swap(&found, &g.thr)
+      owns[i] = sm_one(g, items, iis[i], &css[i])
+  var small: {Str: Bool} = {}
   var changed = true
   while changed:
     changed = false
-    for name, cs in calls:
-      if g.thr[name]: continue
-      for c in cs:
-        if g.thr.get(c, true):
-          g.thr[name] = true
-          changed = true
+    for i in 0..names.len:
+      if not owns[i] or names[i] in small: continue
+      var ok = true
+      for c in css[i]:
+        if not (c in small):
+          ok = false
           break
+      if ok:
+        small[names[i]] = true
+        changed = true
+  swap(&small, &g.small)
 
-fn thr_one(g: G, items: [Node], ii: Int, var cs: [Str]) -> Bool:
-  if ii >= 0 and ii < items.len and items[ii].op != "extern": return thr_walk(g, items[ii], &cs)
-  return true
+# (whether the function, by itself, makes a bounded number of things: its calls in cs)
+fn sm_one(g: G, items: [Node], ii: Int, var cs: [Str]) -> Bool:
+  if ii >= 0 and ii < items.len and items[ii].op != "extern": return sm_walk(g, items[ii], &cs)
+  return false
 
-fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
-  if e.k == "if" and e.op == "parmap":
-    # (a parallel map runs on threads only if its body passes autopar's rules, judged here without
-    # the variables' types: pm_why in c4_stmt.vu)
-    let lp = e.kids[1].kids[0]
-    if e.v == "" and e.kids.len == 3:
-      var decls: {Str: Bool} = {}
-      unord_decls(lp.kids[lp.kids.len - 1], &decls)
-      decls[lp.name] = true
-      for o in e.names: decls[o] = true
-      if ap_walk(g, lp.kids[lp.kids.len - 1], decls) == "": return true
-    return thr_walk(g, lp, &cs)
-  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+fn sm_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if e.k == "while" or e.k == "range" or e.k == "each" or e.k == "compr" or e.k == "spawn": return false
   if e.k == "call" and e.kids.len > 0:
     let c = e.kids[0]
     if c.k == "name":
       if c.name in g.fns: cs.push(c.name + "")
-      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return false
     elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
-    elif c.k != "field": return true
+    elif c.k != "field": return false
   for k in e.kids:
-    if thr_walk(g, k, &cs): return true
-  return false
+    if not sm_walk(g, k, &cs): return false
+  return true
 
 # ---- Sums over a tree that can't overflow (the tree-sum rule; SPEC "Memory model").
 # A function f(t, ...) whose t is borrowed and is a node type S (or S?) recursing only into t's own links
@@ -3736,7 +3799,6 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.ap_exits = {}
   w.pw_false = {}
   w.pscan = PureScan()
-  w.thr = {}
   w.self_free = {}
   w.wp = {}
   w.wo = {}
@@ -3756,15 +3818,25 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   var nlf: [Bool] = []
   var total = 0
   var nnl = 0
+  var iis: [Int] = []
   for qi in 0..n0:
     let ii = g.fns[g.fn_queue[qi]].item
+    iis.push(ii)
     var w = 1
     if items[ii].kids.len >= 2 and items[ii].kids[1].ival > 0: w = 1 + lnum(items[ii].kids[1].ival) - lnum(items[ii].line)
     wts.push(w)
     total += w
-    let nl = g.nl_on and items[ii].kids.len >= 2 and pb_nl(g, items[ii].kids[1])
-    nlf.push(nl)
-    if nl: nnl += 1
+    nlf.push(false)
+  # (each body walked on its own, on the pool's threads past PAR_MIN: most have no such let, so each
+  # walk reads the whole body, 27 ms of vlint's build in order)
+  if g.nl_on:
+    if n0 < PAR_MIN:
+      for qi in 0..n0: nlf[qi] = items[iis[qi]].kids.len >= 2 and pb_nl(g, items[iis[qi]].kids[1])
+    else:
+      par for qi in 0..n0:
+        nlf[qi] = items[iis[qi]].kids.len >= 2 and pb_nl(g, items[iis[qi]].kids[1])
+    for qi in 0..n0:
+      if nlf[qi]: nnl += 1
   if total < PB_LINES and not g.pb_all: return 0
   # (the parts: runs of the queue, the first a twentieth (it runs alone, timed, before the others go to
   # the pool); then, last, the functions that may keep a list narrow, if any)
@@ -4058,8 +4130,8 @@ fn gen_entry(var g: G, items: [Node], name: Str):
 
 fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
-  # left empty means the plain form everywhere, and a function with no entry in g.thr may start threads)
-  if not g.lean: thread_scan(&g, items)
+  # left empty means the plain form everywhere, and a function with no entry in g.small isn't small)
+  if not g.lean: small_scan(&g, items)
   var consts = gen_consts(&g, items)
   if not g.lean:
     vf_prepare(&g, items)
@@ -4256,6 +4328,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let bx = box_name(g, inner_of(t))
       out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
       tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  # (a region's list's state, vu_rgnl: rgn_fam)
+  for rb, on in g.rgn_used:
+    let rl = rgn_list(g, rb)
+    if rl != "": tl.push("vu_rgnl rl_" + rl + ";")
   out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
   out.push("VU_FTL(struct vu_tl_s, vu_tl)")
   out.push("#define vu_tl (*vu_tl_p())")
@@ -4331,10 +4407,23 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* -- Adaptive memoization: the caches of struct and enum results */")
     for d in g.memo_decls_t: out.push(d)
     out.push("/* end of the caches of struct and enum results */")
-  for i in 0..g.sigs.len:
-    if starts_with(g.sigs[i], "static"): out.push(vis_clone(g.sigs[i], g.bodies[i]) + ";")
+  # (each function's declaration, as its definition below starts too: worked out once, on the pool's
+  # threads past PAR_MIN, since vis_clone searches the whole body (twice per function, 12 ms of vlint's
+  # build). ffi_reach, between the two, only turns a VU_FFI_ENTRY; line into VU_FFI_OFF;)
+  var vcs: [Str] = []
+  for i in 0..g.sigs.len: vcs.push("")
+  if g.sigs.len < PAR_MIN:
+    for i in 0..g.sigs.len: vcs[i] = vis_clone(g.sigs[i], g.bodies[i])
+  else:
+    par for i in 0..g.sigs.len:
+      vcs[i] = vis_clone(g.sigs[i], g.bodies[i])
+  var lvcs: {Int: Str} = {}
   for k in 1..nlam + 1:
-    if k in g.lam_sigs: out.push(vis_clone(g.lam_sigs[k], g.lam_bodies[k]) + ";")
+    if k in g.lam_sigs: lvcs[k] = vis_clone(g.lam_sigs[k], g.lam_bodies[k])
+  for i in 0..g.sigs.len:
+    if starts_with(g.sigs[i], "static"): out.push(vcs[i] + ";")
+  for k in 1..nlam + 1:
+    if k in g.lam_sigs: out.push(lvcs[k] + ";")
   for tname in g.thunks:
     let tps = copy_params(g.fns[tname].params)
     var r = ct(g, g.fns[tname].ret)
@@ -4368,7 +4457,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
-  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
+  for rb, on in g.rgn_used:
+    for bx in rgn_boxes(g, rb): out.push("#define VU_RGNT_" + bx + " 1")
+    let rl = rgn_list(g, rb)
+    if rl != "": out.push("#define VU_RGNL_" + rl + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))
@@ -4391,6 +4483,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let key = map_key(t)
       let val = map_val(t)
       out.push(map_code(mg(g, t), ct(g, key), ct(g, val), mg(g, val), key == "Str", is_copy(g, val)))
+  for rb, on in g.rgn_used: out.push(rgn_fam(g, rb))
   for n in owned:
     var parts: [Str] = []
     for f in g.structs[n].fields:
@@ -4467,18 +4560,18 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }}")
       var sp_items = ""
       if not is_copy(g, et): sp_items = "vu_dropitems_" + m + "(x->data, x->len); "
-      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree_in(x->data, b); }}"
+      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfi_" + m + "(x->data, b); }}"
       if is_copy(g, et):
-        out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
+        out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
         out.push(put)
         continue
       # (a list of Strs: vu_sdrop_n, the frees inline with the thread's pool looked up once)
       if et == "Str": out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ vu_sdrop_n(d, n); }}")
       else: out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
-      out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); free(v);"))
+      out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); vu_lff_" + m + "(v);"))
       let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
-      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
       if drop_once(g, t): out.push(once_fn(dsig, dbody))
       else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))
@@ -4513,7 +4606,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   # (each body moved, not copied: nothing reads them after this)
   for i in 0..g.sigs.len:
     out.push("/* vu-part */")
-    out.push(vis_clone(g.sigs[i], g.bodies[i]) + " {{")
+    out.push(vcs[i] + " {{")
     if g.bodies[i] != "":
       var b = ""
       swap(&b, &g.bodies[i])
@@ -4522,7 +4615,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   for k in 1..nlam + 1:
     if k in g.lam_sigs:
       out.push("/* vu-part */")
-      out.push(vis_clone(g.lam_sigs[k], g.lam_bodies[k]) + " {{")
+      out.push(lvcs[k] + " {{")
       out.push(g.lam_bodies[k] + "")
       out.push("}}")
   # export fn: the C functions (vu build --lib), and their declarations for the header, in a comment
@@ -5481,6 +5574,8 @@ fn skel_ok(sk: SkelLoad, files: [Ctx], items: [[Node]], owners: [Int], pkgs: [Pk
     if files[fi].path != sk.old[fi].path or grant_of(pkgs, owners[fi]) != sk.old[fi].caps: return false
     if norm_path(files[fi].path) == sk.focus: fo = fi
     elif sk.hashes[fi] != sk.old[fi].text: return false
+  # A check without a focus can reuse only an entirely unchanged program.
+  if sk.focus == "": return true
   if fo < 0: return false
   return face_hash(files[fo].path, grant_of(pkgs, owners[fo]), files[fo].lines, items[fo], fo) == sk.old[fo].face
 
@@ -5697,6 +5792,11 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
+fn check_cache(fs: Fs, path: Str) -> IncOpts:
+  let me = fs.read(args()[0]) else ""
+  if me == "": return IncOpts({}, "", "", "")
+  return IncOpts({}, "", path, "automatic-" + sha256(me).hex())
+
 fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float, inc: IncOpts, var keep: [Node], var keep_g: [G]) -> Str:
   # Locations pack the line into LOC_BITS bits (the file into the rest: see lnum).
   # (a final newline doesn't start another line)
@@ -5711,7 +5811,29 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   let pv = os.env("VU_PARSE")
   let pmode = 1 if pv == "par" else (2 if pv == "check" else (3 if pv == "split" else 0))
   var sk = skel_begin(fs, inc, ctx.path)
+  var auto_state = IncOpts({}, "", "", "")
+  var auto_dir = ""
+  var auto_path = ""
+  if fin and not fin_write and inc.state == "" and inc.focus == "" and inc.bufs.len == 0 and os.env("VU_AUTO_CHECK") != "off":
+    var home = os.env("XDG_CACHE_HOME")
+    if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+    if home.startswith("/"):
+      auto_dir = home + "/vu/checks"
+      auto_path = auto_dir + "/" + sha256(os.env("PWD") + "\n" + ctx.path).hex()
+      if fs.exists(auto_path):
+        auto_state = check_cache(fs, auto_path)
+        var previous: [IncFile] = []
+        if auto_state.state != "" and inc_read(fs, auto_state, ctx.path, &previous) == "":
+          sk.on = true
+          for o in previous: sk.want[o.path] = o.text + ""
+          swap(&sk.old, &previous)
   var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode, inc.bufs, &sk)
+  if sk.used and not sk.redo and auto_state.state != "":
+    if os.env("VU_INC_TRACE") == "1": eprint("vu: check: incremental (unchanged dependencies)")
+    if fin_time:
+      let elapsed = 1000.0 * (os.clock() - t0)
+      eprint("vu: front end {elapsed:.1} ms")
+    exit(0)
   if sk.redo:
     # (the check won't be incremental: the program loaded again, every body parsed)
     if os.env("VU_INC_TRACE") == "1": eprint("vu: load: again, whole (the check is not incremental)")
@@ -5751,7 +5873,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if not versions:
     g.vdepth = 1000
     g.tile_mute = 1000
-  g.rep_on = check_report == "on"
+  let explain = check_report == "explain"
+  if explain: check_report = ""
+  g.workload_off = os.env("VU_WORKLOAD") == "off"
+  g.rep_on = check_report == "on" or explain
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
   if g.ety_on: g.ety_cands = soa_cand_lists(items)
@@ -5770,7 +5895,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   memo_setup(&g, memo)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
+  if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
+    fs.mkdir(auto_dir) else 0
+    auto_state = check_cache(fs, auto_path)
   var inc_files: [IncFile] = []
+  if auto_state.state != "": inc_files = inc_begin(fs, os, &g, items, auto_state, sk.hashes)
   if inc.focus != "" or inc.state != "": inc_files = inc_begin(fs, os, &g, items, inc, sk.hashes)
   # (the C is put together after the rewrite below, only if there is none: Round 18C)
   g.c_later = soa and check_report == "" and g.ety_on
@@ -5782,6 +5911,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     swap(&ety, &g.ety)
     var targs = inst_args(g)
     var mono = soa_mono(g, items, &targs)
+    # Splitting a record into parallel arrays would turn indexed queries back
+    # into scans. Exclude only types with an emitted field lookup, after
+    # specialization, and still honor forced layouts for comparisons.
+    if soa_mode != "full" and soa_mode != "hotcold":
+      for row, _ in g.lix_rows: targs.push(row + "")
     var items2: [Node] = []
     if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
     else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
@@ -5790,6 +5924,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
+      g2.rep_on = explain
+      g2.workload_off = g.workload_off
       g2.pm_off = g.pm_off
       g2.pm_offk = g.pm_offk + ""
       g2.oc_off = g.oc_off
@@ -5834,11 +5970,16 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     swap(&ln, &clines[i])
     cpre.push(ln)
   var csrc = join(cpre, "\n")
-  if g.rep_on:
+  if explain:
+    let notes = rep_text(g, stdd)
+    if notes != "": eprint(notes)
+    else: eprint("No application loops to explain.")
+  elif g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
     let mono = soa_mono(g, items, &targs)
+    for row, _ in g.lix_rows: targs.push(row + "")
     if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
     else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
   if g.index_on: check_report = index_text(g, items)
@@ -5849,6 +5990,12 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     if inc.state != "":
       inc_save(fs, g, items, inc, &inc_files)
       fns_save(fs, g, inc)
+    if auto_state.state != "":
+      let dest = auto_state.state + ""
+      auto_state.state += "." + random_bytes(12).hex()
+      inc_save(fs, g, items, auto_state, &inc_files)
+      fs.rename(auto_state.state, dest) else 0
+      fs.remove(auto_state.state) else 0
     if fin_write: write(check_report)
     if fin_time:
       let fe = 1000.0 * (os.clock() - t0)
@@ -6693,10 +6840,13 @@ fn memo_pass(var g: G, items: [Node]):
   for name, why in mw:
     if why == "" and (train or name in g.memo_picks): names.push(name + "")
   names.sort()
+  # (each signature's C name, read once: the last signature of a name wins, as a scan of all of them per
+  # name did, at 26 ms of vlint's build)
+  var sig_at: {Str: Int} = {}
+  if names.len > 0:
+    for i in 0..g.sigs.len: sig_at[c_fn_name(g.sigs[i])] = i
   for name in names:
-    var si = -1
-    for i in 0..g.sigs.len:
-      if c_fn_name(g.sigs[i]) == "fn_" + name: si = i
+    let si = sig_at.get("fn_" + name, -1)
     if si < 0: continue
     let sig = g.sigs[si] + ""
     let head = " fn_" + name + "("
@@ -6963,6 +7113,12 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
       if f.params[i].ty == "Str": sk.push(i)
     if f.ret == "Str" and sk.len == 0: sk.push(-1)
     if memo_str_rec(body, name, f.params, sk): return ""
+    # Expensive nested scans of short names. The existing adaptive
+    # cache bypasses long keys and abandons low-hit workloads.
+    # (the work up to the body's first early exit: a fast path in front, `if ascii: return s.len` after
+    # one scan, is what most calls take, and a lookup, hashing and comparing the whole key, costs as
+    # much as that scan; vuprettier's width_of, cached so, made the whole program 7% slower)
+    if sk.len == 1 and f.params.len == 1 and f.params[0].ty == "Str" and (f.ret == "Bool" or f.ret == "Int") and memo_work(body) >= 10000 and memo_work_head(body) >= 10000: return ""
     return "auto: a Str, and no recursion on a different one"
   if names_call(body, name): return ""
   # (or calls itself through others: a(n) calling b(n - 1) calling a(n - 2), which repeats as much)
@@ -7049,6 +7205,42 @@ fn memo_strs(f: FnInfo) -> Bool:
 # About how many loop passes e makes: a range with literal bounds its count, any other loop 1,000 (its
 # count isn't known), times the passes of the loops inside; 0 without loops. Mandelbrot's inside(),
 # 10 x 5 passes, isn't worth a lookup; a loop to n may be.
+# memo_work of a body's statements up to and including the first that may return early (an if, or a
+# match, with a return in one of its blocks): what a call does before it can leave.
+fn memo_work_head(body: Node) -> Int:
+  var w = 0
+  for st in body.kids:
+    w += memo_work_c(st)
+    if w >= 1000000: return 1000000
+    if st.k == "return": return w
+    if (st.k == "if" or st.k == "match") and has_return(st): return w
+  return w
+
+# memo_work with each call (a function's or a method's: s.lower(), s.split(","); not a conversion,
+# int(s[i])) counted as 20 steps:
+# a loop comparing bytes is cheap next to a lookup, one making strings isn't
+fn memo_work_c(e: Node) -> Int:
+  var inner = 0
+  for k in e.kids: inner += memo_work_c(k)
+  if e.k == "call" and not (e.kids.len > 0 and e.kids[0].k == "name" and has_str(["int", "float", "byte", "ord", "chr", "len", "min", "max", "abs", "bool"], e.kids[0].name)): inner += 20
+  if e.k == "range" or e.k == "while" or e.k == "each":
+    var n = 1000
+    if e.k == "range" and e.kids.len >= 3 and e.kids[0].k == "int" and e.kids[1].k == "int" and not e.kids[0].big and not e.kids[1].big:
+      n = e.kids[1].ival - e.kids[0].ival
+      if n < 1: n = 1
+    if inner < 1: inner = 1
+    if n * inner > 1000000: return 1000000
+    return n * inner
+  if inner > 1000000: return 1000000
+  return inner
+
+fn has_return(e: Node) -> Bool:
+  if e.k == "return" or e.k == "fail": return true
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  for k in e.kids:
+    if has_return(k): return true
+  return false
+
 fn memo_work(e: Node) -> Int:
   var inner = 0
   for k in e.kids: inner += memo_work(k)
@@ -7079,15 +7271,33 @@ fn memo_str_rec(e: Node, name: Str, ps: [Param], sk: [Int]) -> Bool:
 
 # The program's functions (named fn items with a body) and the functions of the program each calls by
 # name, once each: the call graph memo_cycle walks.
+# (each function's walk on its own, in parallel past PAR_MIN of them: 46 ms of vlint's build in order)
 fn memo_calls(g: G, items: [Node]) -> {Str: [Str]}:
-  var out: {Str: [Str]} = {}
+  var names: [Str] = []
+  var bodies: [Int] = []
   for name, fi in g.fns:
     if fi.item < 0 or fi.item >= items.len or items[fi.item].k != "fn" or items[fi.item].kids.len < 2: continue
-    var seen: {Str: Bool} = {}
+    names.push(name + "")
+    bodies.push(fi.item)
+  var res: [[Str]] = []
+  for i in 0..names.len: res.push([])
+  if names.len < PAR_MIN:
+    for i in 0..names.len: res[i] = memo_calls_of(g, items[bodies[i]].kids[1])
+  else:
+    par for i in 0..names.len:
+      res[i] = memo_calls_of(g, items[bodies[i]].kids[1])
+  var out: {Str: [Str]} = {}
+  for i in 0..names.len:
     var cs: [Str] = []
-    memo_call_names(g, items[fi.item].kids[1], &seen, &cs)
-    out[name] = cs
+    swap(&cs, &res[i])
+    out[names[i]] = cs
   return out
+
+fn memo_calls_of(g: G, body: Node) -> [Str]:
+  var seen: {Str: Bool} = {}
+  var cs: [Str] = []
+  memo_call_names(g, body, &seen, &cs)
+  return cs
 
 fn memo_call_names(g: G, e: Node, var seen: {Str: Bool}, var cs: [Str]):
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name":
@@ -7660,6 +7870,14 @@ fn inc_begin(fs: Fs, os: Os, var g: G, items: [Node], inc: IncOpts, hashes: [Str
         e.tface = o.tface + ""
     if "\t" in e.path or "\n" in e.path or "\t" in caps or "\n" in caps: why = "a file's path or grants hold a tab or a line break"
     cur.push(e)
+  if why == "" and inc.mode.startswith("automatic-") and old.len == cur.len:
+    fo = 0
+    var changed = 0
+    for i in 0..cur.len:
+      if cur[i].text != old[i].text:
+        fo = i
+        changed += 1
+    if changed > 1: why = "multiple files changed"
   if why == "" and fo < 0: why = "no focus in the program"
   if why == "" and old.len != cur.len: why = "the program's files changed"
   if why == "":
@@ -8613,7 +8831,12 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
       if not (k in seen):
         seen[k] = true
         out.refs.push(k)
-      if j < t.len and t[j] == '(':
+      # (a call, or a closure's function made into a value, (void (*)(void))NAME: a call through it
+      # that the C compiler sees the function of, as kspec's copies make, calls the part's copy and
+      # inlines it. Function values are never compared, so which copy a value names doesn't matter:
+      # bench/intent/groupsum_intent's data.sum_by called its two closures out of line in another part,
+      # 0.65G instructions, 0.37G inlined)
+      if (j < t.len and t[j] == '(') or (i >= 16 and t[i - 16..i] == "(void (*)(void))"):
         out.calls.push(i)
         out.calls.push(k)
     i = sp_next(t, j)
@@ -9329,8 +9552,8 @@ fn pch_refused(said: Str) -> Bool:
   let s = said.lower()
   return s.find("pch", 0) >= 0 or s.find("precompiled", 0) >= 0 or s.find("ast file", 0) >= 0
 
-# The system headers the runtime includes in every program (runtime.c's first lines, then the vector
-# header and sys/time.h), as a precompiled header for one-file builds with clang: parsing them was 0.07
+# The system headers the runtime includes in every program (runtime.c's first lines, then
+# sys/time.h; the vector code uses the C compiler's builtins, not a header), as a precompiled header for one-file builds with clang: parsing them was 0.07
 # of the 0.25 s of an optimized build of nbody, and 0.06 of 0.16 s at -O0 (vu run). The program's C
 # includes them again, which their include guards skip; the binary is the same. One for each set of
 # C compiler options, in ~/.cache/vu/pch (at most 8). VU_SYS_PCH=off goes without.
@@ -9366,11 +9589,6 @@ const SYS_PCH_TEXT = """
 #include <dirent.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#if defined(__SSE2__)
-#include <emmintrin.h>
-#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#include <arm_neon.h>
-#endif
 #include <sys/time.h>
 """
 
@@ -9562,6 +9780,7 @@ fn main(fs: Fs, os: Os):
   var wasm = false
   var profile = false
   var lib = false
+  var explain = false
   var checks = false
   var index = false
   var caps = false
@@ -9609,6 +9828,9 @@ fn main(fs: Fs, os: Os):
       i += 2
     elif a == "--memo-instrument" and cmd == "build":
       memo_instr = true
+      i += 1
+    elif a == "--explain" and cmd == "build":
+      explain = true
       i += 1
     elif a == "--checks" and cmd == "check":
       checks = true
@@ -9723,6 +9945,7 @@ fn main(fs: Fs, os: Os):
         fail_early(path, json, 0, e)
         exit(1)
   var report = ""
+  if explain: report = "explain"
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
@@ -9873,7 +10096,20 @@ fn main(fs: Fs, os: Os):
     if os.env("VU_MARCH") != "" or os.env("CC").endswith("-gcc"): march = os.env("VU_MARCH")
     if march != "": argl.push(native_flag(os, march))
   elif quick:
-    argl.push("-O0")
+    # (vu run: -O1 for a program of up to 3,000 lines of functions in C, -O0 past that, and for
+    # --debug, where a debugger wants every variable. Measured with clang on bench/workloads, -O1's code
+    # ran 2.8 to 3.2 times as fast (calc 2.37 -> 0.81 s, wordfreq 1.74 -> 0.55 s) for 0.05 to 0.46 s
+    # more compiling (examples/json 0.21 -> 0.60 s); the binary is kept, so a script run again pays
+    # nothing. A big program's quick build is split, and each edit compiles a part again: -O0 there.
+    # VU_QUICK_OPT=0 or 1 picks the level.)
+    var qo = "-O0"
+    if not debug and not split:
+      let pat = csrc.find("\n/* vu-parts */\n", 0)
+      if pat >= 0 and csrc[pat..csrc.len].count("\n") <= 3000: qo = "-O1"
+    let qe = os.env("VU_QUICK_OPT")
+    if qe == "0": qo = "-O0"
+    elif qe == "1": qo = "-O1"
+    argl.push(qo)
     # (debugging information for a debugger with --debug; vu run's binary is gone after the run, and
     # its panics' backtraces come from the shadow call stack)
     if debug:
@@ -10200,13 +10436,20 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
   var why = ""
   if (os.run(gen) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with counters for --pgo)"
   # Each run has a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run and everything it
-  # started are stopped (its own process group: set -m), and the build stops.
+  # started are stopped (its own process group: set -m), and the build stops. (dash, Linux's sh, has no
+  # job control without a terminal: no group, so then the run's shell and its children are stopped by
+  # pid. Its `sleep 31` once outlived the limit there, holding stderr open: run_cli.)
   var limit = int(os.env("VU_PGO_TIMEOUT")) else 600
   if limit <= 0: limit = 600
   let late = pdir + "/timed-out"
   # (the shell's own notices about the job go nowhere; the run's errors still reach stderr, fd 3)
   let watch = "exec 3>&2 2> /dev/null\nset -m\n{{ LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null "
-  let watch_end = "\n}} 2>&3 &\np=$!\n( sleep \"$1\"; : > \"$2\"; kill -KILL -\"$p\" ) > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -KILL -\"$w\" 2> /dev/null\nexit $rc\n"
+  # Non-interactive dash can ignore set -m. Cancel the watchdog by PID
+  # and have it reap its own timer. Neither process may hold the caller's
+  # stderr pipe (fd 3) open after a successful training run.
+  let timer = "set +m\ntrap 'kill \"$timer\" 2>/dev/null; wait \"$timer\"; exit 0' TERM\nsleep \"$1\" &\ntimer=$!\nwait \"$timer\" || exit 0\n"
+  let expire = ": > \"$2\"; kill -KILL -\"$p\" || {{ pkill -KILL -P \"$p\"; kill -KILL \"$p\"; }}\n"
+  let watch_end = "\n}} 2>&3 &\np=$!\n(\n" + timer + expire + ") 3>&- > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -TERM \"$w\"\nwait \"$w\"\nexit $rc\n"
   for r in runs:
     if why != "": break
     # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)

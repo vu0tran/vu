@@ -1,0 +1,90 @@
+# attack: match on an own parameter or local at its last use: its bindings taken, a binding's list looped over at its last use consumed (an enum tree flattened); a borrowed parameter, the local used after, a binding's list read after its loop, a match in an outer loop: copied
+# expect: output <,<,/,t1,t2,/,t4,t5,<,/,t7,t8,/,t10,t11,<,/,t13,t14,/,t16,t17,<,/,t19,t20,/,t22,t23,<,/,t25,t26|/,t10,t11,/,t13,t14,/,t16,t1721|7,7,721|3 7|6|solo|
+type Doc:
+  DText(s: Str)
+  DCat(xs: [Doc])
+  DGroup(c: [Doc], brk: Bool)
+  DLine
+
+fn mk(d: Int, i: Int) -> Doc:
+  if d == 0: return DText("t{i}") if i % 3 != 0 else DLine
+  var xs: [Doc] = []
+  for j in 0..3: xs.push(mk(d - 1, i * 3 + j))
+  return DCat(xs) if d % 2 == 0 else DGroup(xs, i % 2 == 0)
+
+# consumed: an own parameter matched at its last use, its lists looped over
+fn flat(own x: Doc, var out: [Str]):
+  match x:
+    DText(s): out.push(s)
+    DCat(xs):
+      for y in xs: flat(copy(y), &out)
+    DGroup(c, brk):
+      if brk: out.push("<")
+      for y in c: flat(copy(y), &out)
+    DLine: out.push("/")
+
+# borrowed: copied
+fn flat_b(x: Doc, var out: [Str]):
+  match x:
+    DText(s): out.push(s)
+    DCat(xs):
+      for y in xs: flat_b(y, &out)
+    DGroup(c, _):
+      for y in c: flat_b(y, &out)
+    DLine: out.push("/")
+
+fn width(x: Doc) -> Int:
+  match x:
+    DText(s): return s.len
+    DCat(xs), DGroup(xs, _):
+      var t = 0
+      for y in xs: t += width(y)
+      return t
+    DLine: return 1
+
+fn main():
+  let n = arg(1, 3)
+  var acc = ""
+  var o1: [Str] = []
+  flat(mk(n, 0), &o1)
+  acc += ",".join(o1) + "|"
+  let t2 = mk(2, 1)
+  var o2: [Str] = []
+  flat_b(t2, &o2)
+  acc += ",".join(o2) + "{width(t2)}|"
+  # a local matched, then used after: copied
+  let t3 = mk(2, 2)
+  var o3: [Str] = []
+  match t3:
+    DCat(xs), DGroup(xs, _):
+      for y in xs: o3.push("{width(y)}")
+    _: acc += "?"
+  acc += ",".join(o3) + "{width(t3)}|"
+  # a local matched at its last use: bindings taken, a binding's list read after its loop: copied
+  let t4 = mk(2, 4)
+  var o4: [Doc] = []
+  match t4:
+    DCat(xs):
+      for y in xs: o4.push(copy(y))
+    DGroup(c, _):
+      for y in c: o4.push(copy(y))
+      acc += "{c.len}"
+    _: acc += "?"
+  acc += "{o4.len} {width(o4[0])}|"
+  # a local matched in a loop, declared outside: copied
+  let t5 = mk(1, 5)
+  var o5: [Doc] = []
+  for k in 0..2:
+    match t5:
+      DGroup(c, _):
+        for y in c: o5.push(copy(y))
+      _: acc += "?"
+  acc += "{o5.len}|"
+  # a Str binding of a local at its last use
+  let t6 = DText("solo")
+  var o6: [Str] = []
+  match t6:
+    DText(s): o6.push(s)
+    _: acc += "?"
+  acc += o6[0] + "|"
+  print(acc)

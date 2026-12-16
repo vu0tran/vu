@@ -63,7 +63,7 @@ assert '<<<<<<<' not in s and '>>>>>>>' not in s
 open(p, 'w').write(s)
 P
           git add CHANGELOG.md ;;
-        compiler/vuc_seed.c|compiler/vuc.vu|compiler/runtime_gen.vu)
+        compiler/vuc_seed.c|compiler/vuc_seed_tail.h|compiler/vuc.vu|compiler/runtime_gen.vu)
           git checkout --ours -- "$f" && git add "$f" ;;
         *) hand="$hand $f" ;;
       esac

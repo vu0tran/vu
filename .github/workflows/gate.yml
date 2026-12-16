@@ -1,0 +1,136 @@
+# The full gate (tests/gate.sh) on Linux, as many parts on many runners, so "gate green" can come from CI
+# instead of one shared machine (where a gate takes 25-75 minutes, can't pass on macOS, and runs one at a
+# time).
+#   plan   tests/gate_plan.py: which suites the change needs (all of them on main and when run by hand),
+#          and how to split them, sharded suites included, into parts of about the same length
+#   part   one runner per part: GATE_SUITES="..." tests/gate.sh, every tool installed, so a suite that
+#          skips itself fails (GATE_NO_SKIPS=1)
+#   gate   one check to require: passed if every part passed
+# Runner size: `runner` (workflow_dispatch) picks a larger runner if the account has one (see the PR that
+# added this: a larger runner needs a paid plan and a runner group set up under the account's settings).
+name: gate
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: how many runners to split the gate across
+        default: '16'
+      all:
+        description: run every suite, whatever changed
+        type: boolean
+        default: true
+      runner:
+        description: the runner label (ubuntu-24.04, or a larger runner's label)
+        default: ubuntu-24.04
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The PR merge commit has the base as a direct parent. A
+          # manual comparison with origin/main still needs full history.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+      - id: plan
+        run: |
+          python3 tests/test_gate_plan.py
+          parts=${{ inputs.parts || '16' }}
+          if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
+          else sel="--all"; fi
+          python3 tests/gate_plan.py --parts "$parts" $sel | tee -a "$GITHUB_STEP_SUMMARY"
+          m=$(python3 tests/gate_plan.py --parts "$parts" $sel --json)
+          # (an empty matrix is an error in Actions: one part with nothing to run)
+          [ "$m" = '{"include": []}' ] && m='{"include": [{"part": 1, "suites": "", "est": 0}]}'
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+
+  part:
+    needs: plan
+    name: part ${{ matrix.part }} (~${{ matrix.est }} s)
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    env:
+      VU_CACHE: ${{ github.workspace }}/../vu-cache
+      GATE_SUITES: ${{ matrix.suites }}
+      GATE_NO_SKIPS: '1'
+    steps:
+      - uses: actions/checkout@v5
+        if: matrix.suites != ''
+      - uses: actions/setup-python@v5
+        if: matrix.suites != ''
+        with:
+          python-version: '3.13'
+      - name: Tools (all parts the same, so a suite's place in the plan never changes what it finds)
+        if: matrix.suites != ''
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
+          sudo apt-get update -q >/dev/null
+          # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
+          sudo apt-get install -y -q --no-install-recommends libsqlite3-dev qemu-user gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross libomp-18-dev >/dev/null
+          python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd websockets h2 hpack httpx wasmtime ziglang
+          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
+      - name: The runner's image
+        if: matrix.suites != ''
+        id: image
+        run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
+      # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
+      # change with the plan, so a part falls back on any part's store
+      - uses: actions/cache@v4
+        if: matrix.suites != ''
+        with:
+          path: ${{ github.workspace }}/../vu-cache
+          key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
+          restore-keys: |
+            gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
+            gate-${{ steps.image.outputs.v }}-
+      # Reuse CI's exact compiler cache on the same hosted Linux image.
+      # No prefix fallback for executables. Custom runners bootstrap locally.
+      - name: Restore the compiler for this seed
+        if: matrix.suites != '' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
+        id: compiler
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/vuc
+          key: vuc-ubuntu-24.04-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
+      - name: Verify the compiler or bootstrap on a miss
+        if: matrix.suites != ''
+        run: |
+          # Restoring an older timestamp would make gate.sh rebuild
+          # the same compiler in each part. Self-host still verifies sources.
+          if [ "${{ steps.compiler.outputs.cache-hit }}" = true ] && [ -x compiler/vuc ]; then
+            touch compiler/vuc
+          fi
+          ./vu version
+      - name: The gate's part
+        run: |
+          if [ -z "$GATE_SUITES" ]; then echo "no suite affected by this change"; exit 0; fi
+          echo "suites: $GATE_SUITES"
+          tests/gate.sh 2>&1 | tee gate.log
+          tail -1 gate.log | grep -q 'GATE PASSED' || {
+            fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$fails"; exit 1; }
+          grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    needs: [plan, part]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "plan: ${{ needs.plan.result }}, parts: ${{ needs.part.result }}"
+          [ "${{ needs.plan.result }}" = success ] && [ "${{ needs.part.result }}" = success ] && echo "GATE PASSED" || { echo "GATE FAILED"; exit 1; }

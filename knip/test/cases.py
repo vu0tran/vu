@@ -197,3 +197,14 @@ CASES["workspace_like_dirs"] = {
  "package.json": pkg(dev=["prettier","eslint"], extra={"prettier":"some-prettier-config","eslintConfig":{"extends":["airbnb","plugin:react/recommended"],"plugins":["import"],"parser":"@typescript-eslint/parser"}}),
  "src/index.js": "export default 1;\n",
 }
+CASES["named_imports_only"] = {
+ "package.json": pkg(),
+ "src/index.ts": "import base, { used as local, Status, type Public } from './leaf';\nconst x: Public = base(local);\nconsole.log(x, Status.Ready);\n",
+ "src/leaf.ts": "export type Public = number;\nexport const used = 7;\nexport const unused = 8;\nexport enum Status { Ready, Idle }\nexport default function base(x: number): Public { return x; }\n",
+}
+CASES["named_and_namespace_reexport"] = {
+ "package.json": pkg(),
+ "src/index.ts": "import { a } from './leaf';\nimport { ns } from './barrel';\nconsole.log(a, ns.b);\n",
+ "src/barrel.ts": "export * as ns from './leaf';\n",
+ "src/leaf.ts": "export const a = 1;\nexport const b = 2;\nexport const unused = 3;\n",
+}

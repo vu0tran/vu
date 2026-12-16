@@ -25,16 +25,35 @@ one() {
   $VU build "$f" --emit-c "$work/c.c" -o "$work/p" >/dev/null 2>&1
   # -Wno-infinite-recursion: that warning describes the Vu program (a function that can only end
   # through exit() really never returns), not a mistake in the generated C.
+  # -Wno-array-bounds -Wno-stringop-overread: gcc 13 with glibc's fortified memcpy and memchr warned on
+  # paths that can't run once inlined (vu_find_byte's 16-byte path for a short literal, a channel's
+  # element copy into a 40-byte result). Hiding the pointers from gcc instead (an empty asm) doubled
+  # split's and find's instructions (522M to 1149M). The sanitizer builds above check real bounds.
+  # -Wno-stringop-overflow: the same for writes (vu_chan_copy's 16-byte branch inlined into a receive
+  # of an 8-byte Int, which only runs for 16-byte elements). -Wno-restrict: the same for memcpy's
+  # overlap check (5410: 18446744073709551611 bytes at a negative offset). Restrict parameters given the
+  # same place twice are avoided by the compiler itself (call_user, 2450).
   # (the count depends only on the C and gcc: cached under their hash next to the binaries)
-  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
-  if [ -n "$key" ] && [ -f "$key" ]; then w=$(cat "$key"); touch "$key"
+  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit5-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
+  if [ -n "$key" ] && [ -f "$key" ] && { [ "$(cat "$key")" = 0 ] || [ -f "$key.txt" ]; }; then
+    w=$(cat "$key"); touch "$key"; [ -f "$key.txt" ] && cp "$key.txt" "$work/w3.txt"
   else
-    w=$(gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
-          -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -O2 -c "$work/c.c" -o /dev/null 2>&1 | grep -c 'warning:')
+    gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
+        -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -Wno-array-bounds -Wno-stringop-overread -Wno-stringop-overflow -Wno-restrict -O2 -c "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1
+    w=$(grep -c 'warning:' "$work/w.txt")
+    # (a fresh audit keeps its first warnings to show: a count alone says nothing of what to fix)
+    # (a warning in the generated C itself, c.c:LINE, shows that line too: the C isn't kept)
+    if [ "$w" -gt 0 ]; then
+      grep -a 'warning:' "$work/w.txt" | head -3 | sed -E 's/^[^:]*c\.c:/c.c:/' | while IFS= read -r wl; do
+        echo "        $wl"
+        case "$wl" in c.c:[0-9]*) ln=${wl#c.c:}; ln=${ln%%:*}; echo "          | $(sed -n "${ln}p" "$work/c.c" | cut -c1-240)";; esac
+      done > "$work/w3.txt"
+    fi
+    [ -n "$key" ] && [ -s "$work/w3.txt" ] && cp "$work/w3.txt" "$key.txt"
     [ -n "$key" ] && echo "$w" > "$key.$$" && mv "$key.$$" "$key"
   fi
+  if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; [ -s "$work/w3.txt" ] && cat "$work/w3.txt"; fi
   rm -rf "$work"
-  if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; fi
   if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; echo "      $why"; fi
 }
 if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi

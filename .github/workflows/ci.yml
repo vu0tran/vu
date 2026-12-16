@@ -4,7 +4,8 @@
 #   services  PostgreSQL and the backend modules (Linux), std/ai against fake model APIs
 #   mcp       the MCP filesystem, time, SQLite and git servers against their references
 #   fetch     the MCP fetch server against its reference (Linux)
-#   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64)
+#   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64;
+#             on macOS, only on pushes to main)
 # Built binaries are kept between runs (VU_CACHE, keyed by everything a binary is made from), so a test
 # whose C didn't change isn't compiled again. The full gate (tests/gate.sh) stays a local run.
 name: ci
@@ -35,7 +36,7 @@ jobs:
       - uses: actions/checkout@v5
         if: github.event_name == 'pull_request'
         with:
-          fetch-depth: 0
+          fetch-depth: 2  # PR merge commit and both parents
       - id: m
         env:
           EVENT: ${{ github.event_name }}
@@ -62,6 +63,12 @@ jobs:
           # PostgreSQL are the same code paths as on Linux x86-64, and were 36 of its job-minutes a run)
           if "ubuntu-24.04-arm" in oses:
               ex += [{"os": "ubuntu-24.04-arm", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
+          # (macOS on a pull request: the same four groups are left to the push to main. GitHub runs 5 macOS
+          # jobs at once on this plan, and a pull request asked for 10: with two in flight their macOS jobs
+          # queued for half an hour, and GitHub dropped some it couldn't place ("not acquired by Runner").
+          # A push to main still runs all of them on macOS.)
+          if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
+              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
           if ex:
               m["exclude"] = ex
           print("m=" + json.dumps(m, separators=(",", ":")))
@@ -106,7 +113,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: compiler/vuc
-          key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c') }}
+          key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
       - name: Build the compiler from the seed
         run: |
           mkdir -p "$VU_CACHE"
@@ -121,7 +128,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: compiler/vuc
-          key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c') }}
+          key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
 
       # ---- core
       - name: The compiler rebuilds itself to a fixed point
@@ -165,6 +172,9 @@ jobs:
           tail -5 lib.log
           msg=$(grep -A3 '^FAIL' lib.log | head -10 | cut -c1-900 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           [ $ok = 1 ] || { echo "::error::$msg"; exit 1; }
+      - name: Whitespace-separated integer input
+        if: matrix.group == 'core' && always()
+        run: tests/run_scan.sh
 
       # ---- services
       - name: "Linux: PostgreSQL; std/auth, jobs, migrate and the templates; std/stripe, s3, mail; examples/saas"

@@ -1,0 +1,8 @@
+import pg
+fn main(net: Net) throws:
+  var cfg = pg.config("127.0.0.1", arg(1, 5432), "app", "pw", "db")
+  cfg.timeout = 4.0
+  let pool = pg.pool(net, cfg, 6)?
+  var db = pool.recv()?
+  let n = pg.copy_in(net, &db, "copy test from stdin", [["a", nil], ["c", "d"]])?
+  print("{n}")

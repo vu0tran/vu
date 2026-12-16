@@ -1,0 +1,40 @@
+# attack: stable string-key sorts of 4,095 to 50,000 rows with 1, 2, 63, 64, 65 and 200 distinct keys (empty, Unicode, long shared prefixes, keys alike in their first, middle and last bytes), both directions, against a comparator sort
+# expect: output ok
+type Row:
+  name: Str
+  id: Int
+
+fn rep(t: Str, n: Int) -> Str:
+  var r = ""
+  for i in 0..n: r += t
+  return r
+
+fn keys(card: Int) -> [Str]:
+  var ks: [Str] = []
+  for i in 0..card:
+    if i == 0: ks.push("")
+    elif i % 3 == 0: ks.push("🌱" + rep("x", i % 7) + "{i}")
+    elif i % 3 == 1: ks.push("a" + rep("m", 40) + "{i * 13 % 97}z")
+    else: ks.push("k{i}")
+  return ks
+
+fn main():
+  var bad = 0
+  for n in [4095, 4096, 50000]:
+    for card in [1, 2, 63, 64, 65, 200]:
+      let ks = keys(card)
+      for rev in [false, true]:
+        var a: [Row] = []
+        var b: [Row] = []
+        var x = n + card
+        for i in 0..n:
+          x = (x * 1103515245 + 12345) % 2147483648
+          let s = ks[x % card] + ""
+          a.push(Row(s + "", i))
+          b.push(Row(s, i))
+        a.sort(key: fn(r) => r.name, reverse: rev)
+        if rev: b.sort(by: fn(p, q) => p.name > q.name)
+        else: b.sort(by: fn(p, q) => p.name < q.name)
+        for i in 0..n:
+          if a[i].id != b[i].id: bad += 1
+  print("ok" if bad == 0 else "bad {bad}")

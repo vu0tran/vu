@@ -1,0 +1,13 @@
+# Parse a batch of decimal fields repeatedly. Construct the inputs once.
+fn main() throws:
+  let base = arg(1, 1700000000000)
+  let rounds = arg(2, 500)
+  var fields: [Str] = []
+  for i in 0..4096:
+    fields.push("{base + i}")
+  var total = 0
+  for r in 0..rounds:
+    for field in fields:
+      let value = int(field)?
+      total += value % 10000
+  print("{total}")

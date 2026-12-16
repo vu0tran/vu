@@ -1,0 +1,12 @@
+# attack: signs, invalid lanes, block boundaries and leading zeroes in decimal parsing
+# expect: output ok
+fn main():
+  for v in [1234567, 12345678, 123456789, 1234567890123456, 9223372036854775807]:
+    let a = int("+{v}") else 0
+    let b = int("-{v}") else 0
+    let c = int("00000000000000000000{v}") else 0
+    if a != v or b != -v or c != v: return
+  for s in ["9999999999999999999", "-9223372036854775809", "18446744073709551616", "1234567:", "/2345678", "12345678x1234567", "123456781234567x"]:
+    let v = int(s) else 42
+    if v != 42: return
+  print("ok")

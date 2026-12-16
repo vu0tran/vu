@@ -1,0 +1,51 @@
+# attack: a moved value whose fields pick its place: an Int-keyed map's list, a grid, a struct field of an element, an own parameter, a nested field as the key
+# expect: output m 3 m2 | mg 1 g2 | grid n3 n1 | hs h1 b | dst t1 t0 | own o1 | byname 2 z1
+type Rec:
+  name: Str
+  i: Int
+  j: Int
+
+type Hold:
+  r: Rec
+  tag: Str
+
+fn put(own r: Rec, var xs: [Rec]):
+  xs[r.i] = r
+
+fn main():
+  var said: [Str] = []
+  var m: {Int: Rec} = {}
+  for i in 0..3:
+    let r = Rec("m{i}", i, 0)
+    let mk = r.i
+    m[mk] = r
+  said.push("m {m.len} {m[2].name}")
+  var mg: {Int: [Rec]} = {0: [], 1: [], 2: []}
+  for i in 0..3:
+    let r = Rec("g{i}", i, 0)
+    mg[r.i].push(r)
+  said.push("mg {mg[2].len} {mg[2][0].name}")
+  var grid: [[Rec]] = [[Rec("", 0, 0), Rec("", 0, 0)], [Rec("", 0, 0), Rec("", 0, 0)]]
+  for i in 0..4:
+    let r = Rec("n{i}", i / 2, i % 2)
+    grid[r.i][r.j] = r
+  said.push("grid {grid[1][1].name} {grid[0][1].name}")
+  var hs: [Hold] = [Hold(Rec("", 0, 0), "a"), Hold(Rec("", 0, 0), "b")]
+  for i in 0..2:
+    let r = Rec("h{i}", i, 0)
+    hs[r.i].r = r
+  said.push("hs {hs[1].r.name} {hs[1].tag}")
+  let src = [Rec("t0", 1, 0), Rec("t1", 0, 0)]
+  var dst = [Rec("", 0, 0), Rec("", 0, 0)]
+  for r in src:
+    dst[r.i] = copy(r)
+  said.push("dst {dst[0].name} {dst[1].name}")
+  var ow = [Rec("", 0, 0), Rec("", 0, 0)]
+  put(Rec("o1", 1, 0), &ow)
+  said.push("own {ow[1].name}")
+  var byname: {Str: [Hold]} = {"k": []}
+  for i in 0..2:
+    let h = Hold(Rec("k", i, 0), "z{i}")
+    byname[h.r.name].push(h)
+  said.push("byname {byname["k"].len} {byname["k"][1].tag}")
+  print(" | ".join(said))

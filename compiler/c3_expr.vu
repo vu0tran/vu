@@ -154,6 +154,16 @@ fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
   let c = value(&g, e, key)
   return "&(" + ct(g, key) + "){{" + c.code + "}}"
 
+# A transient two-variable concatenation can borrow scratch space until
+# the lookup finishes. Never use this for an insertion or a stored key.
+fn lookup_key(var g: G, e: Node, key: Str) -> Bw:
+  var b = key_begin(&g, e, key)
+  if not g.lean and key == "Str" and b.mode == 3 and e.k == "bin" and e.op == "+" and e.kids[0].k == "name" and e.kids[1].k == "name" and b.gcode.find("vu_str_concat(", 0) >= 0:
+    b.mode = 4
+    b.gcode = b.gcode.replace("vu_str_concat(", "vu_lookup_concat(" + b.tv + "_bytes, ")
+    rep_note(&g, "compound key borrows lookup scratch space up to 128 bytes")
+  return b
+
 fn key_begin(var g: G, e: Node, key: Str) -> Bw:
   let b = bw_begin(&g, e, key)
   if b.ty != key: err(g, e.line, "this map has " + tn(key) + " keys, not " + tn(b.ty))
@@ -560,6 +570,9 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
     if b.p.ok and g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
     return CT(rc, rt)
+  if b.mode == 4:
+    let rv = tmp(&g)
+    return CT("({{ uint8_t " + b.tv + "_bytes[128]; vu_str " + b.tv + " = " + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; drop_Str(&" + b.tv + "); " + rv + "; }})", rt)
   let dr = drop_code(g, b.ty, b.tv)
   if rt == "~void": return CT("({{ " + ct(g, b.ty) + " " + b.tv + " = " + b.gcode + "; " + rc + "; " + dr + " }})", "~void")
   let rv = tmp(&g)
@@ -882,6 +895,19 @@ fn str_op(var g: G, e: Node) -> CT:
         if fp.ok and fld_moves(g, fp):
           read_check(g, fp, e.line)
           return CT(move_place(&g, fp, e.line), "Str")
+      # (a consumed loop's element or a given-up match's binding, or a Str field of one, at its last
+      # use: moved, as an own argument is, str_take; for x in xs: lo.push(x + ""))
+      if (sx.k == "name" or fld_chain(sx)) and g.jview.len == 0:
+        let tp = place(&g, sx)
+        if tp.ok and tp.ty == "Str" and str_take(g, tp):
+          read_check(g, tp, e.line)
+          return CT(move_place(&g, tp, e.line), "Str")
+      # A call can return an owned buffer. Consume it once, retaining
+      # the copy for borrowed results and avoiding the lending variant.
+      if sx.k == "call" and not g.lean and g.jview.len == 0:
+        let result = gen(&g, sx, "Str")
+        if result.p.ok: return CT("vu_str_copy(&(" + result.code + "))", "Str")
+        return CT("vu_own_result(" + result.code + ")", "Str")
       let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op == "==" or e.op == "!=":
@@ -892,6 +918,32 @@ fn str_op(var g: G, e: Node) -> CT:
     elif e.kids[0].k == "str" and all_text(e.kids[0]) and probe_type(&g, e.kids[1]) == "Str": li = 0
     if li >= 0:
       let o = 1 - li
+      # A constant comparison cannot mutate the field's source. Compare
+      # before releasing the receiver and separator, with no owned field.
+      if direct_split_index(g, e.kids[o]):
+        let item = e.kids[o]
+        let index = value(&g, item.kids[1], "Int")
+        let lit = text_of(e.kids[li])
+        let args = cstr(lit) + ", {lit.len}"
+        let test = str_method_impl(&g, item.kids[0], false, index.code, item.line, args)
+        if e.op == "!=": return CT("!(" + test.code + ")", "Bool")
+        return test
+      # Only the comparison escapes. Restrict this to zero-argument
+      # built-ins on named strings so user methods and temporaries keep
+      # their ordinary dispatch and ownership rules.
+      let operand = e.kids[o]
+      if operand.k == "call" and operand.kids.len == 1:
+        let method = operand.kids[0]
+        if method.k == "field" and method.kids.len == 1 and (method.name == "lower" or method.name == "upper"):
+          let recv = method.kids[0]
+          if recv.k == "name" and probe_type(&g, recv) == "Str":
+            let source = bw_begin(&g, recv, "")
+            g.uses_case = true
+            let upper = "1" if method.name == "upper" else "0"
+            let literal = text_of(e.kids[li])
+            let invert = "!" if e.op == "!=" else ""
+            let code = invert + "vu_case_eq_lit(&(" + source.code + "), " + upper + ", " + cstr(literal) + ", {literal.len})"
+            return bw_end(&g, recv, source, code, "Bool")
       slice_view_ok(&g, e.kids[o], e)
       var b = vr_bw_begin(&g, e.kids[o], e.kids[li])
       if o == 0: vr_bw_check(&g, e.kids[0], &b)
@@ -2003,7 +2055,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " vu_has_u8(" + lv + "->data, " + lv + "->len, (uint8_t)" + xv + "); }})"
       # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
       let lx = lix_of(g, e.kids[1])
-      if lx != "":
+      if lx != "" and tkind(g, et) != "struct":
         scan = "(" + lx + ".on ? ({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + lix_fn(et) + "(&" + lx + ", " + lv + "->data, " + lv + "->len, " + xv + ") >= 0; }}) : " + scan + ")"
       let li = bw_end(&g, e.kids[0], xb, scan, "Bool")
       return bw_end(&g, e.kids[1], bm, li.code, li.ty)
@@ -2011,7 +2063,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     let key = map_key(bm.ty)
     var kb = Bw(0, "", "", "", "", no_place())
     if is_set(bm.ty): kb = elem_begin(&g, e.kids[0], key)
-    else: kb = key_begin(&g, e.kids[0], key)
+    else: kb = lookup_key(&g, e.kids[0], key)
     var probe = mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")"
     let pe = pf_ptr(g, e.kids[1], e.kids[0])
     if pe != "" and not is_set(bm.ty): probe = "({{ (uintptr_t)" + pe + " > 1 || (" + pe + " = " + mfn(g, "mfindv", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")) != NULL; }})"
@@ -2121,12 +2173,44 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
   let tv = tmp(&g)
   return CT("({{ " + ct(g, lc.ty) + " " + tv + " = " + lc.code + "; vu_rep_" + mg(g, lc.ty) + "(" + tv + ", " + n.code + ", {lnc(e.line)}); }})", lc.ty)
 
+# Only fuse built-in Str methods. Preserve fixed-text folding and ordinary
+# dispatch for user methods with the same names.
+fn consumer_method(g: G, call: Node, length: Bool) -> Str:
+  if call.k != "call" or call.kids.len == 0: return ""
+  let method = call.kids[0]
+  if method.k != "field" or method.kids.len != 1: return ""
+  let recv = method.kids[0]
+  if recv.k == "slice" and strip_viewable(call): return method.name
+  if method.name != "split" and method.name != "replace" and method.name != "join": return ""
+  if recv.k == "str" and method.name == "join": return "join"
+  # A string slice can feed split().len directly. Leave indexed splits alone.
+  if length and method.name == "split" and recv.k == "slice" and recv.kids[0].k == "name":
+    let base = lookup(g, recv.kids[0].name)
+    if base >= 0 and g.vars[base].ty == "Str": return "split"
+  if recv.k != "name": return ""
+  let v = lookup(g, recv.name)
+  if v < 0 or g.vars[v].ty != "Str": return ""
+  if method.name == "split" and fixed_text(g, recv): return ""
+  return method.name
+
+# Literal indices cannot change the receiver or separator during evaluation.
+fn direct_split_index(g: G, e: Node) -> Bool:
+  if e.k != "index" or e.kids[1].k != "int" or e.kids[1].big or e.kids[1].ival < 0: return false
+  return consumer_method(g, e.kids[0], false) == "split"
+
 fn g_field(var g: G, e: Node) -> CT:
+  if e.name == "len" and direct_split_index(g, e.kids[0]):
+    let item = e.kids[0]
+    let index = value(&g, item.kids[1], "Int")
+    return str_method_impl(&g, item.kids[0], true, index.code, item.line, "")
+  if e.name == "len" and consumer_method(g, e.kids[0], true) != "":
+    return str_method_impl(&g, e.kids[0], true, "", e.line, "")
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
+  if e.name == "len": slice_view_ok(&g, e.kids[0], e)
   let b = bw_begin(&g, e.kids[0], "")
   let t = b.ty
   let k = tkind(g, t)
@@ -2157,6 +2241,9 @@ fn g_field(var g: G, e: Node) -> CT:
   return bw_end(&g, e.kids[0], b, rc, rt)
 
 fn g_index(var g: G, e: Node) -> CT:
+  if direct_split_index(g, e):
+    let index = value(&g, e.kids[1], "Int")
+    return str_method_impl(&g, e.kids[0], false, index.code, e.line, "")
   let b = bw_begin(&g, e.kids[0], "")
   pure_index(&g, e.kids[1])
   let t = b.ty
@@ -2459,7 +2546,7 @@ fn map_method(var g: G, e: Node) -> CT:
   let key = map_key(mt)
   # (a key only looked up: a slice or strip of a variable is read where it is)
   slice_view_ok(&g, e.kids[1].kids[0], e)
-  let kb = key_begin(&g, e.kids[1].kids[0], key)
+  let kb = lookup_key(&g, e.kids[1].kids[0], key)
   let d = value(&g, e.kids[2].kids[0], val)
   if val == "Str":
     # a copy of the value (the map keeps its own), or the default

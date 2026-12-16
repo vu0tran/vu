@@ -1,0 +1,74 @@
+# attack: for loops at their list's last use: elements given away or copied at their last use are taken out of the list (structs, enums, Strs, lists), a break partway, i,x loops, a list consumed in a loop body each pass
+# expect: output name0/t0+u0 name1/t1+u2 name2/t2+u4 name3/t3+u6 |4 name6|6|7 14 v0 v1 v2 v3 v4 v5 v6|7 7|r0x0,r0x1,r1x0,r1x1,r2x0,r2x1|
+type B:
+  name: Str
+  tags: [Str]
+
+type T:
+  Leaf(s: Str)
+  Node(kids: [T])
+  Empty
+
+fn keep(own b: B, var out: [B]):
+  out.push(b)
+
+fn count(own t: T) -> Int:
+  match t:
+    Leaf(s): return s.len
+    Node(kids):
+      var n = 0
+      for k in kids: n += count(copy(k))
+      return n
+    Empty: return 0
+
+fn mk(n: Int) -> [B]:
+  var r: [B] = []
+  for i in 0..n: r.push(B("name{i}", ["t{i}", "u{i * 2}"]))
+  return r
+
+fn main():
+  var acc = ""
+  let n = arg(1, 7)
+  # 1. structs moved, with a break partway (the rest dropped with the list)
+  let xs = mk(n)
+  var out: [B] = []
+  for y in xs:
+    if y.name == "name4": break
+    keep(copy(y), &out)
+  var s = ""
+  for b in out: s += b.name + "/" + "+".join(b.tags) + " "
+  acc += (s) + "|"
+  # 2. enumerate form, moved only on some passes
+  let ys = mk(n)
+  var picked: [B] = []
+  for i, y in ys:
+    if i % 2 == 0: keep(copy(y), &picked)
+  acc += ("{picked.len} {picked[picked.len - 1].name}") + "|"
+  # 3. enums moved into an own parameter
+  let ts = [Leaf("ab{n}"), Node([Leaf("x"), Leaf("yz"), Empty]), Empty, Node([])]
+  var tot = 0
+  for t in ts: tot += count(copy(t))
+  acc += ("{tot}") + "|"
+  # 4. Strs: some passes use the element after pushing it (copied), others move it
+  let ws = ["w{i}" for i in 0..n]
+  var wo: [Str] = []
+  var lens = 0
+  for w in ws:
+    wo.push(w)
+    if w.len > 1: lens += w.len
+  var wo2: [Str] = []
+  let ws2 = ["v{i}" for i in 0..n]
+  for w in ws2: wo2.push(w)
+  acc += ("{wo.len} {lens} {" ".join(wo2)}") + "|"
+  # 5. lists of lists
+  let ls = [[i, i + 1] for i in 0..n]
+  var lo: [[Int]] = []
+  for l in ls: lo.push(copy(l))
+  acc += ("{lo.len} {lo[n - 1][1]}") + "|"
+  # 6. a list declared in a loop's body, consumed there, each pass
+  var all: [Str] = []
+  for r in 0..3:
+    let names = ["r{r}x{i}" for i in 0..2]
+    for nm in names: all.push(nm)
+  acc += (",".join(all)) + "|"
+  print(acc)

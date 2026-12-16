@@ -7,6 +7,954 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Sums over a list passed to a function are checked once, not per element (2x; 2.2-5.3x on big lists of small numbers)
+
+A big `[Int]` whose values fit in 1, 2 or 4 bytes is kept that narrow, and a loop that reads it is
+made in a copy for each width (nl_versions). In such a copy the elements' range is now known (the
+width's signed range, `nl_elem_range` in c4_stmt.vu), so the accumulator proof (vaccum) covers
+`for x in xs: s += x`, `s -= xs[i] * 3` and `s += xs[i] * xs[j]`: the loop checks once, before it
+starts, that the start plus the passes times the largest term fits in an Int, and then adds without
+checks (and multiplies without them: two 4-byte elements' product is under 2^62). When the check
+fails (a start near the largest Int, a sum that really overflows) the loop runs checked as before and
+stops at the same operation with the same message. Lists the loop changes are as before.
+
+**The 8-byte copy is tried too.** A loop over an [Int] passed to a function is made in copies for the
+list's widths, and the 8-byte one (every list under 2^20 elements) checked each addition: its tried
+copy (adds without checks, keeps the largest term, checks once after) was thrown away because it read
+through `vu_nat`, a load at an index already known in range that the tried copies' list of allowed
+calls lacked. Now allowed: `fn total(xs: [Int])` with `for x in xs: s += x`, 4,096 elements 100,000
+times, 2.06G -> 1.04G instructions, 0.42G -> 0.22G cycles (the same loop in C, checked: 0.42G;
+unchecked: 0.11G). A loop that fails its check once is never tried again, as before.
+
+**A list declared in several places keeps its element facts.** The facts that say every element of a
+local list is in a range (elem_facts: `var w = [0] * 8`, then only writes of known range) were dropped
+for a name declared more than once, and a parallel sum's rewrite (parred_wrap) declares the body's
+locals once in each copy of the loop. Locals don't shadow locals, so each declaration is in a scope of
+its own: when every one is a literal, the facts are now the hull of all of them and of every write to
+the name. And a product of two such elements has a known range (vstatic), so a sum of them is checked
+once before its loop: bench/design/tmplist's `s += w[k] * w[7 - k]` on one thread 0.190G -> 0.170G
+cycles, 0.612G -> 0.532G instructions (Rust: 0.553G, 0.146G); bench/nlstore/three 12% fewer
+instructions. Tests 5883 (sibling declarations, a copy written from a run-time value) and 5884 (a
+sibling's literal write large enough to overflow a product: still checked, the same panic).
+
+Measured on the way, nothing changed: bench/workloads/vm (a match-in-a-loop interpreter) against a Rust
+twin, 0.371G vs 0.383G cycles; bench/workloads/sortrecs against a Rust twin, 1.08G vs 1.65G cycles,
+but 130 MB vs 83 MB peak (a sort by a key copies the whole list to put it in order). Putting the
+elements in order in place, along the permutation's cycles, took a key sort of 600,000 72-byte
+records from 113 to 71 MB but 7-9% more cycles (random reads and writes, a prefetch one step ahead
+didn't help), and the whole program's peak stayed at 130 MB: dropped. -O2 instead of -O3 for builds:
+7% less C compiler time on bench/lib/json, not worth its slower code.
+
+Measured on the way, also dropped: sort(by:) with a buffer of half the list (Rust's way: the merges
+across blocks copy the shorter run aside and merge in place) took sortrecs' comparison sorts from 93 to
+70 MB but its dept/salary/name sort from 0.43G to 0.56G cycles; sorting indexes for records of 64 bytes
+and more (the 128-byte rule) took them to 61 MB but 0.63-0.84G cycles; giving back the order array's
+unused half before a key sort's copy saved 3 MB. bench/workloads/lru against a Rust twin: 1.35G vs
+3.33G cycles (Rust's default hasher).
+
+### Lists reached by an index stay one list (graph search 14% faster, 17% less memory)
+
+A list of a plain struct inside another list, `adj: [[Edge]]` with `for e in adj[u]`, was split into
+a list per field like a flat `[P]`: a Dijkstra reading `e.to` and `e.w` then took two cache misses
+per node where one list takes one, and every node held two blocks. The cost model counted bytes
+streamed, which fits a long list read in order; a loop over a list reached through an index
+(`adj[u]`, `cells[i].items`) now costs a cache line for each part it touches, whatever their bytes,
+so such lists stay one list unless flat loops elsewhere pay for the split. bench/workloads/graph:
+1.98G -> 1.70G cycles, 83 -> 69 MB peak (Rust twin 1.60G, 86 MB); same output. No other bench or
+example program changes layout (C compared over every program with a type). Test 5885 (nested
+edge lists read whole and by one field, with a flat list that still splits; Python model).
+
+### A sort's big scratch buffers give their pages back on macOS (sortrecs 14% less memory)
+
+A key sort keeps its keys, an order and a copy of the list (sort(by:) a buffer as big as the list)
+while it runs, all from malloc, and macOS keeps a freed big block's pages in its cache: a key sort of
+600,000 72-byte records left 73 MB resident over its list. Scratch buffers of 8 MB and more are now
+big-buffer slots (#176), whose pages go back when freed (or are kept for the next big buffer within
+the live peak); one that takes a slot with pages kept for more than twice its size gives the rest
+back, as it won't grow (a list's or map's keeps them to grow into: bench/tune/fill took 18% more
+cycles when every slot gave its surplus back). Below 8 MB they stay malloc's, whose cached pages are
+cheaper than fresh ones (5878's one 4 MB radix buffer: 3% more cycles as a slot). Peak resident
+memory, the same commit before and after, medians of 6 runs: bench/workloads/sortrecs 130 -> 111 MB
+(Rust twin 83), bench/lib/sort 208 -> 185 MB; cycles within noise (sortrecs 1.086 -> 1.089G, sort
+1.112 -> 1.088G, 5878 0.725 -> 0.735G, fill 0.962 -> 0.966G). Linux is unchanged (glibc's free gives
+big blocks back). Tried and dropped on the way: giving back freed slots' kept pages whenever live
+buffers pass their peak (lost intmap's and 5878's reuse for no gain once the scratch buffers were slots).
+
+Measured (instructions and cycles, macOS, the build before against this one, same output):
+
+| loop over 400,000 small Ints, 100,000 times | before | after |
+|---|---|---|
+| `for i in 0..xs.len: s += xs[i]` | 200.0G instr, 40.2G cycles | 35.0G, 7.5G (5.3x) |
+| `for x in xs: s += x` and `s -= xs[i] * 3` (2,000 times, 1, 2 and 4 bytes) | 9.62G, 2.25G | 3.8-4.4G, 1.00-1.06G (2.2x) |
+
+148 programs of bench/ and examples/: every output the same, no instruction change past 3.4% but in
+the two threaded ones that vary run to run (tasks_skew, par_map, which has no Int lists). Only lists
+of 2^20 elements or more (or ones that look like node ids) are kept narrow, so small lists are
+unchanged. Not done: a sum over an 8-byte list still checks each addition (bench/design/tmplist and
+hof's 7-11% more cycles than Rust are those checks).
+
+Attacks: tests/targeted/5881_tried_sum_list_param.vu (small sums tried and passing first, then terms
+of 2^62 that fail the size check and are rerun checked, starts at both ends of Int) and
+5882_tried_sum_list_overflow.vu (a sum that overflows on its last term: the same panic);
+tests/targeted/5879_narrow_list_sums.vu (sums, differences and products at all three
+widths, starts near both ends of Int that fail the check and run checked, empty and literal lists;
+each width's copy confirmed reached) and 5880_narrow_sum_overflow.vu (a product sum over a 4-byte
+list that overflows: the same panic as before). Both outputs equal the old compiler's and a Python
+model's. Round 1 found two mistakes of mine in the test (sums that overflow in the test's own
+arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2093 passed; 135 programs of bench/ and examples/ the same output,
+no instruction change past 4.3% (snt, a 0.03-second program) but tasks_skew's usual swing.
+
+## Big lists and maps on macOS keep no stale pages (bench/interleave/mp 1216 -> 880 MB peak, bench/design/par_map 164 -> 124, as Rust's)
+
+Two changes, both about peak memory, measured with `/usr/bin/time -l` on an M-series Mac against the
+build before them (148 programs of bench/ and examples/, every output the same, instructions within
+noise or lower: none more than 3.6% up, and that one spectralnorm, which allocates nothing big).
+
+1. **A fused loop presizes its other lists too.** A `for i in 0..n` loop that pushes to several lists
+   presized all but the one it fills in place (push fusion), which then grew by doubling. Now it is
+   presized as well: bench/design/par_map 163.7 -> 123.9 MB (Rust 123).
+2. **Big buffers on macOS (`VU_BG`, compiler/rt/runtime.c).** macOS's `realloc` of a block of a
+   megabyte or more copies it or moves its pages, and keeps the old block's pages resident in its
+   cache: three 4M-Float lists pushed in one loop peaked at 133 MB for 96 MB of lists. Now a list's or
+   map's buffer of 1 MB or more (made that big, or grown to it) gets a slot of 2 GB of reserved
+   addresses of its own and grows there in place, page by page, with nothing copied; freed, its slot's
+   pages are kept for the next big buffer while the kept and live pages stay within the most the live
+   ones have had, and are given back past that. 64 slots; past them, and on Linux (whose realloc
+   moves pages with mremap), buffers are the C library's as before. Carved builds only, so
+   sanitizer and `--malloc` builds are unchanged.
+
+| program | peak before | after |
+|---|---|---|
+| bench/interleave/mp, bench/design/pf_map | 1216 MB | 880 |
+| bench/interleave/ins | 1094 MB | 880 |
+| bench/intent/distinct | 226 MB | 156 |
+| bench/lib/json | 129 MB | 111 |
+| bench/workloads/hof | 117 MB | 97 |
+| bench/tune/fill | 627 MB | 512 |
+| bench/lib/intmap | 32 MB | 28 |
+
+Tried and dropped on the way (each measured): (a) one big range with regions handed out by best fit,
+growing by `vm_copy` of the old pages: copy-on-write faults, slower; (b) the same moving pages with
+`vm_remap`: bench/lib/intmap went from 33 to 43 MB, because its tables were malloc'd at 1 MB or more
+and their old blocks' pages stayed in the C library's cache when they moved (fixed by making a buffer
+that big a slot from the start); (c) freed slots given back at once: 45% more cycles in a loop that
+builds and drops a big list each pass, so their pages are kept; (d) a fixed 16 MB of kept pages:
+bench/tune/fill 17% more cycles (it drops a 50 MB map each pass), so the limit became the live peak;
+(e) a 1 TB reservation: setting it up cost 8 million instructions, paid by every program with one big
+buffer (bench/cold/join +38%), so it is 128 GB.
+
+Attacks: tests/targeted/5878_big_buffers.vu (lists built and dropped in a loop, 80 and then 200
+alive at once, sort/slice/copy/pop/truncate on big lists, a big `[Byte]` into a Str, a big map, a Str
+builder, 8 tasks making big lists sent over a channel and freed on the main thread, 16 tasks growing
+and dropping big lists and maps), its expected line computed by a Python model; 20 release runs, and
+the ASan/UBSan/LSan run of try.sh (where VU_BG is off). Round 1 found a race (a freed slot was
+decided kept and listed in two steps; now one locked step, and a slot given back is listed only after
+its pages are unmapped) and a fault (a given-back slot's size was read from its unmapped first page
+on reuse; the sizes live in the free table now). Round 2, on the final design: 32 tasks each
+holding 3 to 7 big lists and a big map at once (past the 64 slots, so the C library's buffers mix in),
+15 runs, all equal to a Python model; same cycles as without VU_BG, 315 MB vs 329. It found nothing.
+
+## A closure passed to a function is inlined there in split builds too (bench/intent groupsum 32% fewer instructions, distinct 30%)
+
+A call that passes known closures gets a copy of the function made for them (kspec), and in that copy
+each call through the closure names the closure's C function directly, so the C compiler can inline
+it. In a split build (every optimized build of a program past the size where it is compiled in
+parts) that only worked when the closure landed in the same part as the copy. Small functions are
+already copied into every part that calls them (`vu_cp_...`), but only for calls `NAME(`; a closure
+appears as a value, `(void (*)(void))NAME`, so the copy kept calling the original out of line in
+another part. `sp_scan` (c5_build.vu) now counts that form as a call too, and the value names the
+part's own copy. Function values can't be compared in Vu, so which copy a value names never
+shows.
+
+Measured on an M-series Mac (instructions, the least of 5 alternating runs, 10M rows):
+
+| program | before | after |
+|---|---|---|
+| groupsum_intent, data.sum_by dense keys | 0.875G | 0.417G |
+| groupsum_intent, scattered keys | 2.75G | 2.06G |
+| distinct_intent (three modes) | 0.58G / 0.60G / 1.09G | 0.40G / 0.43G / 0.84G |
+
+`data.sum_by` alone went from 0.032 s to 0.016 s, the same as with every list kept at 8 bytes.
+The benchmark scan (167 programs, old and new compiler on the same source): every output the same;
+spectralnorm -7%, design/snt -10%, auto/case_take -3%, nothing else past 2% except
+workloads/tasks_skew, whose instruction count moves between 3.4G and 5.3G from run to run with
+either compiler (threads that spin).
+
+Tried and not kept: giving a kspec copy's narrow-list loop versions priority over its never-called
+original (mode 0 31% faster, but scattered keys 25% slower: `sum_by`'s `+=` sums outgrow the width
+their copy was chosen for); keeping such accumulating lists out of the copies, or widening them to 8
+bytes first (mixed, -16% to +25%); splitting `sum_by`'s other ways into functions of their own
+(within noise once the closures inline).
+
+Attack round: `tests/targeted/5877_closure_values_copied.vu` (closures with captured values,
+nested and recursive callers, two closures to one copy, views). It found nothing; the targeted
+suite passed (2084).
+
+## Lists a loop pushes to are held in a local header too (bench/lib/revcomp 2x, now level with Rust)
+
+The local header a loop keeps for a list it only indexes (below) now also covers a list the loop
+pushes to, and `[Byte]` lists. Each push goes to the local copy and writes the header back where
+the list lives right after, so the list in memory is never behind: a `return` or a panic in the
+middle of the loop, or a loop inside it that holds the same list, sees every push. A push the loop
+made room for in advance (it sets the length once, after the loop) is written back where the loop
+ends.
+
+What it buys is the C compiler's view of the loop. A push through a pointer, as to a `var` parameter,
+stores a byte through `data`, and as far as C knows that store could have changed the list's own
+length or capacity, so both were read back from memory on every push. With the header in a local,
+and the grow (the rare slow path) handed a copy of it rather than the local's address, the length and
+capacity stay in registers. Pushes to held lists use a second template, `vu_pushl_`, with that copy;
+every other push is as before, because the copy alone measured 3-7% more instructions in
+bench/intent/distinct and bench/strmap/dict, where the list lives in memory anyway.
+
+Measured on this Mac (instructions and cycles from `/usr/bin/time -l`):
+
+| program | before | after | Rust |
+|---|---|---|---|
+| bench/lib/revcomp, input x10: user time | 0.59 s | 0.28 s | 0.30 s |
+| same: cycles | 2.06 G | 1.03 G | 1.11 G |
+| bench/lib/revcomp (bench.py): wall vs Rust | 1.49x | 0.95x | |
+
+The flush loop pushed 60 bytes and a newline per line, through `var out: [Byte]`: the same
+instructions as Rust's but at half the instructions per cycle, from the length reloaded after each
+byte's store.
+
+Every examples/ and bench/ program (about 80) was built with the compiler before and after: all
+outputs the same. Where the C changed, the minimum cycles of 5 alternating runs: bench/gather/g2a
+-7%, bench/auto/wide_sort -3%, bench/design/snt -17% (a 20M-cycle program), bench/gather/g2w +1.5%,
+bench/strmap/dict +1%, knucleotide +1% (instructions -1%; its runs overlap). The rest within 2%
+in instructions.
+
+Tests: the targeted suite (2084, all passing), and `5876_loop_held_pushes` (returns from a loop with
+pushes to a `var` parameter, nested loops pushing to one list, fused byte pushes, a list grown from
+empty, a struct list read while pushed to: output checked against a Python model, clean under
+ASan/UBSan, the C without warnings). Attack rounds: (1) that test, nothing found; (2) a list of lists
+through `for var row`, an early `return` from nested loops pushing to a `var` parameter, a `break` out
+of a loop around a held one, pushes inside `match` arms: nothing found (two mistakes in my test,
+enum syntax and a read-only loop binding, not findings).
+
+## Lists a loop only indexes are held in a local header (bench/design/msort 21% fewer instructions, now under Rust's)
+
+A loop whose body only indexes a list (reading elements or writing them) and asks its `.len` now
+works on a local copy of the list's header (data, length, capacity), made before the loop
+(`hdr_hold` in c4_stmt.vu): the elements are where they were, and nothing in such a loop can change
+the header. The C compiler couldn't know that: after any store it can't tell apart from the header
+(a struct or Str element's copy, which it makes as a raw memory copy, or a call), it read the
+header through its pointer again. msort's merge loops read both lists' data and length on every
+pass. Only lists of structs, Strs and Floats: an `[Int]` kept narrow widens on a write and a `[Bool]`
+may be bits, either changing the header. Not in parallel loops, nor in a loop with a closure, a task
+or a struct-of-arrays rewrite; only locals, parameters and loop bindings.
+
+bench/design/msort (a generic merge sort of 1M records, three orders): 2.80 G instructions to 2.21 G,
+0.33 s to 0.27 s (Rust's version: 2.39 G, 0.27 s). Across the 80 programs of examples/ and bench/
+every output is the same; the rest moved within +-3% in instructions, with the C unchanged where
+checked (bench/tune/fill: +1.1% in one run, no held header in its C).
+
+Attack round: 5875_loop_held_lists (a var-parameter merge, Str writes through a call with break and
+continue, nested Float loops writing the same list, list fields of elements grown, a loop that
+pushes to the list it reads, which isn't held). Found nothing. Tests: targeted 2084/0, text 7860/0,
+memo 31/0. Not run: the full gate, run_mt.
+
+## Every build reads fewer system headers (a small program's C compile 28% faster without the precompiled header, 5% with it)
+
+Every program's C included `<arm_neon.h>` (or `<emmintrin.h>` on x86) for four one-line helpers
+of the 16-byte scans, and `<dispatch/dispatch.h>` on macOS for one semaphore (the gate on file
+opens). Reading those headers was most of a small program's parse: `arm_neon.h` alone took 50 ms of
+clang's 120, `dispatch.h` 18. The helpers now use the C compiler's builtins (`__builtin_ia32_pmovmskb128`
+and `psadbw128` on x86; clang's `__builtin_convertvector` and `__builtin_reduce_min/max/add` on ARM,
+which compile to the same `shrn`, `uminv`, `umaxv` and an add across lanes), and the four libdispatch
+functions are declared under names of their own, so no header is needed. gcc on ARM keeps the NEON
+header, as its builtins differ. The precompiled system header (`sys_pch`, clang only) no longer
+holds the vector headers either, so it's smaller to load.
+
+`vu build --time`, C compiler, ten alternating runs on this Mac (median): hello world 146 ms to 139
+ms, nbody 204 to 197 ms with the precompiled header; with `VU_SYS_PCH=off`, as every gcc build goes
+(Linux, usually), hello world 207 to 149 ms. The scan benchmarks (bench/scan, bench/rtscan) retire
+the same instructions to the thousandth and print the same output. Not measured: gcc on Linux, where
+the saving is the x86 header's parse instead.
+
+Tests: targeted 2083/0, text 7860/0, core 34/1 (panic/stack_overflow_main hangs on this Mac with
+main's compiler too; CI's Linux runs pass it); run_quick on count, rfind, scan, find, skip (77/0); the
+x86 C compiles (clang -target x86_64). Not run: the full gate (CI runs it).
+
+## Two more serial passes of the build made cheaper (vlint's front end 2-4% faster)
+
+Two more of the passes that run on one thread before code generation:
+- **Which functions may eprint** (`ph_eprint`, for hoisting pure calls): after the parallel walk of
+  each body, the answer was found in rounds, each one looking at every call of every function
+  again until nothing changed (16 ms on vlint). It is now one pass: a list of each function's
+  callers, and a worklist from the functions that eprint themselves, so each call is looked at once.
+  The set is the same: every function that can reach an eprint.
+- **Which functions may keep a list narrow** (`pb_nl`, in the split build's planning): each body was
+  walked in order, and most have no such let, so each walk read the whole body (27 ms). The walks
+  now run on the pool's threads past PAR_MIN functions.
+- **Each function's first line** (`vis_clone`, which picks the CPU-versions attribute by searching
+  the body) was worked out twice per function, for its declaration and its definition. It is now
+  worked out once, on the pool's threads. This one measured within noise (median 1,370 to 1,366 ms).
+
+vlint's front end, ten alternating runs each against the build before: median 1,410 ms to 1,380 ms
+(minimum 1,389 ms to 1,356 ms); the `pb_nl` change alone measured 1,401-1,463 ms to 1,376-1,400 ms
+over four. The generated C is byte-identical for vlint (1.32M lines), vgolint (1.36M), vknip
+(468K) and vuc itself (494K). Measured on a loaded Mac.
+
+Tests: targeted 2080/0, text 7860/0. Not run: the full gate (CI runs it).
+
+## Memoization analysis off the critical path (vlint's front end 5% faster)
+
+Optimized builds decide which pure recursive functions to cache (memo_first_prepare, memo_pass)
+before code generation, on one thread. On vlint those two took 114 ms of a 1.53 s front end:
+- `memo_calls` walked every function body in order to build the call graph (46 ms). It now walks
+  them on the pool's threads past PAR_MIN functions, as pre_scan and wp_prepare already did.
+- `memo_pass` looked up each cached function's C signature by reading the C name of every
+  signature in the program, once per function (26 ms). It now reads them once into a map.
+
+vlint's front end (`vu build --time`, four alternating runs each): 1,529-1,542 ms before,
+1,426-1,467 ms after; instructions 37.16G to 36.94G. vlint's C is byte-identical. Measured on a
+loaded Mac.
+
+Tests: targeted 2079/0, run_memo 31/0 (the caching decisions). Not run: the full gate (CI runs it).
+
+## Long string equality back to memcmp alone (wordfreq 4% faster)
+
+`a == b` for strings over 16 bytes answered equal pointers before calling `memcmp` (`p == q ||`). It
+came in with a table that made copies of repeated 17-32 byte identifiers share storage, so equal
+strings often had the same pointer. #143 removed that table and left the test. It now only catches a
+string compared with itself, which `memcmp` gets right anyway. It also cost strings that never
+reach it: `vu_str_eq` is inlined into every Str-key map probe, and the larger function compiled
+worse there. wordfreq has no word over 16 bytes, yet it ran 2.2% more instructions.
+
+Measured on main against the fix, with best-of-three or ten-run totals of user time (this Mac,
+under load: instructions are the steady figure):
+
+| program | main | fix |
+|---|---|---|
+| wordfreq | 2.493G, 2.42-2.44 s for 10 runs | 2.438G, 2.32-2.34 s |
+| Str-key map with 20-40 byte keys | 0.265G | 0.261G, same time |
+| comparing a 24-40 byte string with itself | 0.290G | 0.332G |
+| calc, csvroll, graph, hof, lru, sortrecs, vm | | within 0.3% |
+| vlint (a large TypeScript project) | 35.48G | 35.51G |
+
+Moving the shortcut out of line (a `noinline` function for strings over 16 bytes) kept the self-compare
+case at 0.302G and wordfreq's gain, but cost the long-key map 3% (0.272G) for the extra call. Every
+output is identical.
+
+How it was found: lru and wordfreq ran 3.5% and 2.3% more instructions than before #126. Building
+main's merge commits found two causes. For lru, it was #150's integer formatter: it runs more
+instructions for numbers under 10^8, but takes the same time (3.7 ns against 3.8 ns per number, in
+C), and it is twice as fast for long numbers. That one stays. For wordfreq, it was #137, and putting
+each changed function of the generated C back one at a time narrowed it to this line.
+
+Attack round: 5870_long_str_eq compares strings of 17, 24 and 100 bytes with themselves, with equal
+copies, with copies that differ at the first or last byte, with literals and as map keys (expected
+values from Python). It found nothing. Not run: the full gate (CI runs it).
+
+## Faster first build from the C seed
+
+The bootstrap script distributes whole functions across up to eight C compiler jobs.
+It enables the same thread pool as the self-hosted compiler for parallel checks and
+code generation. A failed parallel build retries the original single-file command.
+Set VU_BOOTSTRAP_JOBS=1 to use that command directly.
+
+On Linux x86-64 with GCC 14, generating C for golint/main.vu took 6.80 seconds
+with the original bootstrap compiler at f6a63ed and 2.77 seconds with the eight-job
+build. These are medians of seven alternating pairs on the same machine, with
+identical output. From the project root, time each compiler with
+`CC=true VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp ./vu build golint/main.vu --emit-c /tmp/golint.c -o /tmp/golint`.
+This excludes the native C compiler. Run tests/run_bootstrap.sh to verify the
+split, serial and failure paths on a small seed.
+
+## Count split fields directly on string slices
+
+For a named string, `text[start..end].split(",").len` now counts fields without building a
+list. The compiler also avoids copying the slice when the separator can't change the source.
+This works for whitespace splitting and multi-byte separators too.
+
+On Linux x86-64 with GCC 14, bench/cold/slice_fields.vu took 18.29 → 10.42 ms for 100,000
+comma-delimited rows and 14.94 → 10.39 ms for 100,000 log lines (medians of 21 alternating
+process pairs against f7e9065, including file reads). Tests compare every slice of small
+inputs with materialized splits and check source mutation, invalid bounds and empty separators.
+## Read string lengths without copying slices or trimmed text
+
+The compiler can now read `s[a..b].len`, `s.strip().len` and `s[a..b].strip().len` from
+views. This also works with `lstrip` and `rstrip`, with whitespace or literal character sets.
+The slice still checks its bounds and the length is read before any temporary is released.
+
+On Linux x86-64 with GCC 14, bench/cold/line_widths.vu summarized 150,000 log lines in
+6.21 ms versus 7.70 ms on f7e9065. Measuring trimmed values in a 150,000-line configuration
+file took 6.16 ms versus 6.85 ms. These are medians of 101 alternating fresh-process pairs
+including file reads. Tests cover byte boundaries, empty text, temporary strings and invalid ranges.
+## A parallel loop wakes only the threads its work can use
+
+A loop that runs on the pool by itself (one that writes elements at its counter) times its first
+chunk, and runs in order when the whole loop would take less than 0.2 ms at that rate. A loop just
+past that line still woke every waiting thread of the pool, and each thread woken costs its wake-up
+and its search for a chunk whether or not one is left for it. Now such a loop wakes one thread for
+each 0.1 ms of work its first chunk predicts (VU_AP_SHARE, in ns; VU_CDEFS=VU_AP_SHARE=N), and
+all of them when there is enough. Threads already awake still join it, and the chunks and their
+results are the same.
+
+bench/workloads/life (a 300 x 300 grid, 400 generations: 400 loops of about 0.25 ms each), on a
+10-core Mac: 0.06 s either way, and 0.34 s of CPU before against 0.16 s now (one thread: 0.11 s and
+0.10 s of CPU). Waking one thread for each 0.05 ms kept 0.28 s; each 0.2 ms or more saved a little
+more CPU but lost time on a 600 x 600 grid (0.09 s to 0.10-0.17 s). On grids of 600 and 1,200
+nothing changed (1,200: 0.27 s, 2.1 s of CPU). The other workloads (par_nested, par_skew,
+par_tasks, tasks_skew, wordfreq, csvroll, graph, sortrecs), vlint on a large TypeScript repository
+and vgolint on Go's standard library gave the same output in the same time and CPU (within the
+noise of three runs, six alternating for vlint).
+
+An explicit par for whose chunks can't be split (one pass or so each) wakes no more threads than it
+has chunks besides the caller's (it still wakes every thread when chunks can be split, since threads
+then share them). 20,000 par for loops over 4 calls of about 12 us each: 1.00 s and 2.9 s of CPU
+before, 0.93 s and 1.35 s now (one thread: 0.97 s). Such a loop still gains nothing from the pool,
+since a thread's wake-up takes about as long as a chunk; timing its first chunk first, as loops by
+themselves do, would hold up a par for of a few long chunks by a whole chunk, so it doesn't.
+par_nested, par_skew and par_tasks: the same.
+
+Attack round: 5869_par_wake_share runs 3,000 loops of 40 rows (a few threads woken, or none), a
+loop whose first chunk is its cheapest (the estimate says few threads where many would help: the
+caller and the threads woken take the chunks all the same), and one large enough to wake every
+thread, and explicit par loops of 2 to 5 chunks (one with a par loop inside); the same answer at 1, 2, 3, 10 and 16 threads, 5 runs each, and under the sanitizers. It
+found nothing; run_quick par/auto/chunk (257) and run_mt (136, ThreadSanitizer) passed.
+
+## vu run builds small programs with -O1 (their code about 3 times as fast)
+
+vu run compiled with -O0, so a script ran about three times slower than its -O1 build, even though
+the binary has been kept and reused since vu run gained its cache. Now a program of up to 3,000 lines
+of C functions (the part after vu-parts) is compiled with -O1. A bigger one stays -O0, as does
+--debug: a big program's quick build is split, and each edit compiles a part again. VU_QUICK_OPT=0
+or 1 picks the level. Panics still print the whole chain of calls (the shadow stack of VU_TRACE
+doesn't depend on inlining).
+
+The same C with vu run's flags, clang on macOS, compile then run, in seconds:
+
+| | -O0 | -O1 |
+|---|---|---|
+| bench/workloads/vm | 0.29 + 1.16 | 0.30 + 0.42 |
+| wordfreq | 0.23 + 1.74 | 0.69 + 0.55 |
+| calc | 0.25 + 2.37 | 0.41 + 0.81 |
+| lru | 0.19 + 2.22 | 0.34 + 0.74 |
+| hof | 0.21 + 2.31 | 0.36 + 0.75 |
+| examples/json (2,174 lines), compile only | 0.21 | 0.60 |
+| a 12-line script, compile only | 0.17 | 0.22 |
+
+So a first run is faster too wherever the program runs for more than about a quarter of a second,
+and a script run again from the cache pays nothing. -O1 with -fno-inline-functions compiled 0.1 to
+0.2 s faster, but its code was 25-30% slower, and -Og was the same as -O1. tests/run_cli.sh
+checks the levels: -O1 by default, -O0 with VU_QUICK_OPT=0, and -O0 for a split build.
+
+## Small Str-key maps no longer take 5 KB each (vknip -50% peak memory)
+
+vknip on the code-master copy peaked at 2.2 GB, nine times its 247 MB of sources, on one thread as on
+ten. Half of the heap was 176,000 blocks of 5,120 bytes, malloc's class for a Str-key map's first
+key chunk: a map copies its keys' bytes into chunks of its own, and the first chunk was 4 KB however
+few keys the map held. vknip keeps package.json `exports` objects as {Str: json.Value} maps, about
+90,000 of them, so 0.46 GB of key chunks held a few bytes each (malloc_history over a build signed
+with get-task-allow). Any program holding many small maps, parsed JSON above all, paid this. A chunk
+now holds as many bytes as the map's keys so far, from 48 (VU_AKEY0) up to 1 MB as before, or the key
+itself if it's longer. A big map makes about seven more allocations in all.
+
+The same compiler with the old first chunk (VU_CDEFS="VU_AKEY0=4096"), against this; one thread, the
+same output in each:
+
+| | before | after |
+|---|---|---|
+| vknip (code-master js), peak RSS | 2,229 MB | 1,121 MB |
+| vknip, instructions | 47.89G | 46.04G |
+| vlint (code-master copy), instructions | 39.51G | 36.74G |
+| vgolint on Go's net/http, peak RSS, instructions | 188 MB, 3.75G | 175 MB, 3.64G |
+| bench/workloads wordfreq, lru, graph | 2.49G, 4.19G, 1.83G | 2.49G, 4.18G, 1.83G |
+
+Attack round 1 (test 5851): keys of 0 to 4,097 bytes around the chunk edges (47/48/49, 255/256/257,
+4095/4096/4097), 300 small maps, a 20,000-key map with two thirds removed (past the compaction
+point) then refilled, and a copy re-keyed key by key. The output matches Python, the sanitizer runs
+are clean, and so is a build with VU_AKEY0=1, where nearly every key opens a new chunk. Found nothing.
+
+## Fix: regions on again in a parallel sum's chunks (binary-trees -39% instructions)
+
+examples/binarytrees, built by the Dec 9 compiler and by main: 2.87G instructions against 4.77G at
+depth 18, 0.33 s against 0.63 s at depth 21, the same output. Bisected to #126, which stopped turning a
+region on wherever a panic would be caught (a chunk of a parallel loop, a determinism check, a
+library's function), since the jump would leave the region on. binary-trees' `total += check(make(d))`
+runs in such chunks, so every node went through the shared free lists, and a third of the samples
+waited on their lock (vu_take_chunk_Tree).
+
+In a chunk, a region is now turned on and held: a stack of 16 a thread (vu_pst.rh) says how to turn
+it off and give its chunks back. A panic, exit or eprint that jumps out of the chunk unwinds the
+held regions first, newest first, while their frames are still live (vu_rgn_unwind, before the
+siglongjmp). A region nested deeper than 16 stays off, as before. Determinism checks and libraries'
+functions still keep regions off.
+
+| examples/binarytrees | Dec 9 | main | now |
+|---|---|---|---|
+| depth 18, instructions | 2.87G | 4.77G | 2.90G |
+| depth 21, wall | 0.33 s | 0.63 s | 0.34 s |
+
+Attack round 1 (tests 5848-5850): an eprint inside a Tree region nested in a Bush region, in a par
+sum's chunk, with trees made after the loop; a panic there; regions nested 30 deep with an eprint at the
+bottom. Each one's stdout, its stderr's line count and its exit code match a one-thread run (an
+instrumented build showed 8 unwinds in the first). ASan, UBSan and LSan are clean, and the C audit
+has no warnings. Found nothing (my first count of the expected eprints was wrong: it left out a loop).
+
+## Removed: interning of 17- to 32-byte identifiers at every Str copy
+
+The comparison's third regression, lru at 4.30G instructions against 4.19G, bisected to #133, and
+within it to vu_str_copy: every copy of a 17- to 32-byte string hashed it and looked in a table of
+1,024 shared identifiers, and a repeated hash scanned its bytes for one. lru's keys contain ':', so
+each copy hashed, rescanned and then copied anyway. The table was added for the repository tools; the
+same builds with and without it, one thread (instructions, peak memory at default threads):
+
+| | with the table | without |
+|---|---|---|
+| vlint (code-master copy) | 35.30G, 136-142 MB | 35.26G, 139-141 MB |
+| vknip (code-master js) | 46.67G, 2234-2274 MB | 46.48G, 2267-2284 MB |
+| vuprettier --check | 138.2G, 751 MB | 137.5G, 762 MB |
+| bench/workloads/lru | 4.30G | 4.18G |
+
+No gain anywhere it was measured, so vu_str_copy is again a copy, or the same bytes for a static
+string; docs/tool-optimizations.md no longer lists it. tests/run_tool_speed.sh, which doesn't
+depend on it, passes.
+
+## Fix: medium buffers handed back and forth through the shared list's lock
+
+The same comparison found calc at 4.46G instructions and 14 MB against 4.04G and 8 MB. Bisecting
+main's merges, then the batch #114's own, put it on vu-alloc (medium buffers carved by size class,
+3422ef4d). A time profile showed calc's parallel evaluation waiting on a mutex for about a third of
+its samples (4,480 in __psynch_mutexwait, 1,087 in __psynch_mutexdrop, under vu_md_alloc and
+vu_md_free). A thread's list of a medium class kept VU_MD_KEEP (64 KB) and, past it, gave the whole
+list to the shared one: four 16 KB buffers. A thread working with four or five of them gave them all
+away on a free and, its list empty, took 32 back from the shared list on its next allocation, a lock
+each way, over and over. Now a list keeps 64 KB or 64 buffers, whichever is more (always more than
+the 32 a refill takes), and past that gives away its older half and keeps the newer half.
+
+| bench/workloads | Dec 9 | main | now |
+|---|---|---|---|
+| calc | 4.06G, 8 MB, 0.52 s | 4.31G, 14 MB, 0.56 s | 3.74G, 15 MB, 0.45 s |
+| tasks_skew | 3.66G | 4.46G | 3.37G |
+
+calc's output is identical, and the other workloads are unchanged. Its higher peak memory isn't from
+this fix: it grows with the thread count (2.1 MB against 2.1 MB on one thread, 7.3 against 6.1 on
+two, 15.3 against 8.5 on ten), each thread carving its own 64 KB slabs for the medium classes it uses,
+as vu-alloc does. Test 5847: 300 buffers of one class at a time (4 to 14 KB) made on par workers and
+freed on main and the other way round, on 1, 3 and 10 threads, every byte checked against a Python
+model. Sanitizer builds don't carve, so the test's release runs are what check this. run_quick over
+medium, 566, alloc, carve and pool: 38 passed; run_mt 136/0.
+
+## Fix: one-byte splits ran 15% more instructions after #137
+
+A comparison of bench/workloads built with the compiler of December 9 (vknip-v0.1.6's) and with
+main found csvroll at 2.97G instructions against 2.57G. Bisecting main's merges put it on #137, which
+replaced split's inline search with a helper, vu_split_end, that also held the multi-byte path (a
+vu_mem_eq and a vu_memmem): clang stopped inlining the helper, and every `split(",")` piece paid a
+call and the longer path's setup. The multi-byte part is now a function of its own
+(vu_split_end_long, noinline), and the one-byte search stays inline (always_inline): csvroll 2.59G,
+the same output. #137's text benchmark cases (CR LF, "::", "--" and "," splits) run in the same
+instructions or fewer than with main. Test 5846 (separators of one to three bytes, false
+first-byte matches, runs, a separator longer than the text, an empty text); run_text.py 3594/3594;
+run_quick split, text, rfind and count: 91 passed.
+
+## A task's read of a regular file is made in place when no other task is ready
+
+Since blocking calls moved to threads of their own (0ba4900d), every `fs.read` and `fs.exists` from a
+task that shares its thread with others was handed to a blocking-call thread and waited for, a few
+microseconds each. A program reading thousands of files from tasks paid it on every one: vknip
+(knip/vknip.vu from main), built with main's compiler, ran slower than the same source built with
+the compiler of its last release (vknip-v0.1.6): on a TypeScript monorepo of 38,833 source files (not counting node_modules), 2.42 s
+against 2.25 s median wall time at the default thread count, 49.36G against 46.35G instructions on
+one thread. Neither call waits on another task when the path is a regular file, so the hand-off
+buys nothing unless another task of the thread can run meanwhile: `fs.read` now reads a regular file
+of up to VU_READ_HERE (1 MB) in place when no task of its thread is ready to run
+(vu_blk_others_ready); a bigger file, which would hold the thread's other tasks, a FIFO, a device,
+a path it can't open, and any read while another task is ready are still handed off. `fs.exists` (a
+stat) always runs in place.
+
+Always reading in place was the first version: vknip gained, but vlint, whose tasks each read a
+file in turn, lost the overlap of its reads (opening a file costs about 25 us on this Mac) and went
+from 2.55 s to 3.35 s on one thread. With the rule, wall time (3 runs each, identical output):
+
+| | 1 thread | default threads |
+|---|---|---|
+| vlint, always handed off (main) | 2.55 s | 1.05 s |
+| vlint, always in place | 3.35 s | 1.07 s |
+| vlint, in place when none ready | 2.57 s | 1.06 s |
+| vknip, always handed off (main) | 4.70 s | 2.50 s |
+| vknip, always in place | 4.50 s | 2.26 s |
+| vknip, in place when none ready | 4.46 s | 2.24 s |
+
+Attacks: the first version opened the path (with O_NONBLOCK) to look at it, and test 5804 caught
+it, exiting with SIGPIPE: opening a FIFO, even without blocking, makes this side its reader, so a
+writer waiting in its own open went on and wrote to the pipe once it was closed. The type now comes
+from stat, before any open; a path replaced between the stat and the open is read from that open on
+a blocking-call thread. Test 5841: 200 small files read by tasks beside 40 FIFO readers, a 2 MB file
+(handed off), a missing and an empty file, fs.exists on each kind, a FIFO main reads after a task
+started writing it; AddressSanitizer/UBSan clean. run_quick over blk, fs_, read_, fifo, exists, task,
+spawn and chan: 126 passed, twice, with the final rule.
+
+## Parallel maps write into their output's buffer
+
+A loop the compiler runs as a parallel map (`for x in xs: out.push(f(x))`, parmap_wrap) built each
+4096-pass chunk's results in a list of its own, then reserved `out` for all of them and copied them
+in: the elements were held twice at the join, and each chunk allocated and grew its own list. When a
+pass pushes onto `out` exactly once (pm_once in c1_front.vu: one `out.push` among the body's own
+statements, `out` named nowhere else, nothing that leaves a pass early), `out` is now reserved once
+(parmap__presize), each chunk's list is a window onto its own slice of `out` with exactly the
+capacity its passes fill (parmap__window: no buffer of its own, so no push grows it), and the join
+only adds the lengths, stopping the program if a chunk filled its window other than exactly
+(parmap__wjoin). [Int], [Byte] and [Bool] outputs, which may be kept narrow or as bits, are copied
+as before. 1M short strings from such a loop: 67.9 MB to 41.5 MB peak (-39%), 188.6M to 164.6M
+instructions (-13%), on 1 and 10 threads alike. vlint (287 such loops, mostly small outputs) and
+vuprettier (9): instructions and memory unchanged within noise, identical output; the
+bench/workloads programs unchanged (their big lists come from loops that aren't parallel maps).
+Attacks (test 5838): an output with items before the loop, a loop over a list, two outputs (one
+pushed under an if, copied as before), struct and nested-list elements, an [Int] output, a panic in
+a chunk (the same message and exit as before); AddressSanitizer/UBSan clean, ThreadSanitizer on 8
+threads 3 runs clean. run_quick over 368 par, map, pipe, push, auto and chunk tests passed;
+run_mt.sh 135/135.
+
+The full targeted run then found one: test 3901 (a 2^40-pass loop stopped by a panic at its sixth
+pass) asked for room for every pass, past VU_PRESIZE_MAX. parmap__presize now goes through the same
+bounded VU_PRESIZE as every other presize, a chunk gets a window only where `out` has room for its
+slice, and the join copies on (and frees) a chunk's own list where it hadn't (test 5840: an output
+reserved short, and 800,000 88-byte structs past the bound).
+
+## `x + ""` at a consumed element's last use is a move
+
+`x + ""` is how Vu code copies a Str. On the element of a loop that consumes its list (the list's
+last use), it is now a move, as `copy(x)` and passing `x` to an own parameter already were. Three
+things kept it from applying:
+
+- `dead_after` read a name only in the frames of the block declaring it: a loop inside an if's block
+  (or a parallel map's form of the loop) didn't know whether the list was used after the if. Each
+  block's frame now also follows the locals of the blocks around it (Rest.olast and ocur, counted in
+  the same walk), read only by dead_after. A frame around the loop whose statement runs more than
+  once (a while or for) refuses.
+- A parallel map's choice between its chunks and the loop as written is a `likely` if, which wasn't
+  counted as an if (its condition mentions the list as well).
+- `x + ""` counted as work worth running in parallel (string building), so such loops became
+  parallel maps whose chunks copy each element anyway. The copy idiom (pm_copy_idiom) no longer
+  counts.
+
+Quicksort of 1M strings that partitions with `lo.push(x + "")` over owned lists: 4.17G to 2.70G
+instructions (-35%), 116 MB to 84 MB peak, the same as writing the moves by hand, and output
+identical to the Go version's. vlint: 109 fewer Str copies and 57 fewer moves in its C, 38.39G to
+36.97G instructions (-3.7%) on one thread, identical output; vuprettier: 2 fewer copies. Attacks
+(test 5839): loops in a plain if, an if inside an if, a match arm, the parallel map's form; a while
+and a for around the loop (copied: each pass reads the list again), the list read after the if
+(copied); AddressSanitizer/UBSan clean.
+
+## Fix: a value moved into a place that its own fields pick (wrong element, wrong map group)
+
+`groups[r.city].push(r)`, `xs[r.i] = r`, `b.items[r.i] = r` and `ls[r.i].push(r)` moved `r` (zeroing
+it) before working out the place, so the place read the zeroed fields: the record went to `xs[0]`, or
+to the `""` group, or the program panicked with "key not found" for a key it had just inserted. Every
+compiler back to October did this (checked with the oldest kept, vuc.old-oct28); found writing a
+record-grouping program to compare with Go. Map assignment (`m[r.k] = r`) was never affected: the
+checker refuses it. Now, when the value's C moves a variable the place's C reads (mv_hits in
+c3b_calls.vu), the place's address is taken first; nothing else changes order. Tests 5844, 5845 and 5837
+(each fails before: a panic, or wrong elements silently); round 2 tried an Int-keyed map's list, a
+grid `grid[r.i][r.j] = r`, a field of an element `hs[r.i].r = r`, an `own` parameter and a nested
+field as the key: all right, sanitizers clean, no C warnings. run_quick over 264 push, assign, move,
+index and map tests passed.
+
+## Caching by default: not a function behind a fast path
+
+#133 caches by default a function of one Str returning an Int or Bool whose body does nested scans
+(memo_work 10,000 or more). vuprettier's width_of is such a function on paper, but nearly every
+call takes its fast path (one scan for a byte over 127, then `if ascii: return s.len`), and a
+lookup, hashing and comparing the whole key, costs as much as that scan: cached so, vuprettier
+ran 7% more instructions than before #133 (147.0G against 137.4G on a corpus of 9,914 files, measured
+by building it with each compiler from #132 on; 1.7G of the rest is #133's interning of copied
+strings of 17 to 32 bytes, kept). Now the rule also counts the work up to the body's first early
+exit (memo_work_head: an if or match with a return in it), each call there but a conversion counted
+as 20 steps, and caches only when that is 10,000 or more as well: a scan comparing bytes in front
+doesn't qualify, one that splits and lowercases a table each pass does (vlint's valid_tag). It only
+removes functions from what #133 caches: vlint's cached functions are the same 28; vuprettier's
+width_of is no longer cached, 147.0G to 139.1G (-5.4%), the same output. Test: tests/memo/31_fast_path
+(fails before: width cached). run_memo 31/31.
+
+## Enum trees consumed: match on a dead local, loops over its bindings
+
+Two more cases for the takes of the consuming loops above. A `match` on a local or an `own`
+parameter that nothing mentions after it (dead_after) gives its bindings up as a temporary's are:
+a `Str` binding passed on, or `copy(b)`, at its last use is moved out. And a `for` loop over such a
+binding's list at its last use consumes the list. Together they let a pass that owns an enum tree
+hand every node on instead of copying it:
+
+```
+fn flat(own x: Doc, var out: [Str]):
+  match x:
+    DText(s): out.push(s)
+    DCat(xs):
+      for y in xs: flat(copy(y), &out)
+```
+
+Measured (M1 Max, instructions retired, against the compiler without these two; same output): a Doc
+tree of 0.6M leaves flattened as above, 1.336G and 90 MB before, 0.239G (-82%) and 65 MB (-28%)
+after. What compiles is unchanged.
+
+Attack round (5842): an own parameter's enum tree flattened, a borrowed parameter's (copied), a local
+matched then used after (copied), a binding's list read after its loop in one arm and not the other,
+a match in an outer loop over a local declared outside it (copied), a Str binding of a dead local:
+found nothing. Quick and optimized builds print the same as before, AddressSanitizer/UBSan/LSan
+clean, no C warnings, every refusal unchanged; run_quick over 382 copy, loop, move, match, enum,
+own and tree tests passed. Not run: the full gate.
+
+A Str taken this way (a consumed loop's element or a Str field of it, a match binding) passed to an
+`own` Str parameter at its last use moves too, where it was copied: 12 copies to 8 in
+tests/targeted/5843_take_own_str (twice in a row, if/else arms, used after, a loop inside another);
+same output, sanitizers clean; run_quick over 239 take, own, Str, copy and match tests passed.
+
+## A for loop at its list's last use consumes the list
+
+`for x in xs` where the loop is `xs`'s last use (a local list, not mentioned again in its block nor
+elsewhere in the loop's statement, not `for var`, not a map), or a list the loop's head makes
+(`for x in f()`: a call's result, a list literal of lists), or a list field (`for k in n.kids`,
+`s.a.items`) of a local struct or an `own` parameter when the rest of the block reads only its other
+fields (Rest.flast, fld_after_ok, every block out to the struct's scope as dead_after), now takes
+elements out of the list
+instead of copying them: `copy(x)` of an element at its last use in the loop's body, or in an `if`,
+`elif` or `match` block in it, a `Str` element given away there (`out.push(s)`), and a `Str` field of the element at the
+element's last use (`names.push(r.name)`, `r.a.b`), and the bindings of a `match` on such an
+element at its last use or on a temporary (`match t: Word(w): out.push(w)`, `copy(p)` of a struct
+binding; not an arm of several variants), and the values of `for k, v in m` over a map at its
+last use or a call's result (not the keys: a Str-key map keeps them in its own key chunks), become a move
+of the element, its slot left all zero (which the list's drop then frees as nothing). Only the copy
+changes: what compiles is exactly what compiled before (a move of a non-Str element still needs
+`copy(x)`), and loops compiled another way (an auto-parallel map's chunks) still copy. The element
+must not be read after the move (in the block, in the blocks around it up to the loop's body, or
+later in the statement, but for an `if`'s conditions and other branches) nor be in a loop inside the
+body (each_take and take_last in c4_stmt.vu / c3b_calls.vu, with dead_after).
+
+dead_after replaces cp_last's look at the innermost block only: an optimized build compiles some
+loops (an auto-parallel wrapper's loop as written) as a block of their own in the same scope, which
+knows nothing of the statements after it, so every block between the variable's scope and the
+current statement must say it isn't mentioned again. That also applies to #128's copy(x) of a local:
+its move could make an optimized build refuse a program a quick build accepted (never wrong code:
+the moved variable was marked moved).
+
+Measured (M1 Max, instructions retired, against origin/main's compiler; same output):
+
+| | before | after |
+|---|---|---|
+| `for s in xs: out.push(s)`, 2M Strs | 0.956G, 398 MB | 0.683G (-29%), 274 MB (-31%) |
+| `for b in xs: if keep(b): out.push(copy(b))`, 1M structs | 1.116G, 399 MB | 0.698G (-37%), 302 MB (-24%) |
+| `for b in mk(n): if keep(b): out.push(copy(b))`, 1M structs (against this branch without temporaries) | 1.232G, 399 MB | 0.723G (-41%), 302 MB (-24%) |
+| `for r in load(n): if r.age > 20: names.push(r.name)`, 1M records (against this branch without fields) | 0.601G, 209 MB | 0.467G (-22%), 184 MB (-12%) |
+| `for t in lex(n): match t: Word(w): words.push(w) ...`, 2M tokens (against this branch without match) | 0.620G, 242 MB | 0.422G (-32%), 211 MB (-13%) |
+| `for _, xs in grp: all.push(copy(xs))`, 1M Strs in 1,000 groups (against this branch without maps) | 0.753G, 144 MB | 0.518G (-31%), 86 MB (-40%) |
+| a tree of 1.4M nodes flattened through `own` parameters, `for k in n.kids: flat(copy(k), &out)` (against this branch without fields) | 4.08G, 231 MB | 0.66G (-84%), 149 MB (-36%) |
+| the compiler checking itself | 1.915G | 1.913G |
+
+Loops taken in the repository's programs: the compiler 5, vlint 2, vtsc 2, vuprettier 1, the json
+example 0 (code written for Vu avoids copying in loops; this lets the plain form cost nothing).
+
+Attack rounds. Round 1: 11 programs that must stay refused (a move then a use, a conditional move
+then a use, a move in a nested loop, the list used after or in the body, a closure or a view of the
+element, an outer loop around a list declared outside it, `for var`, two moves, a loop in an if):
+the first version accepted moves without copy(), which made `vu run` accept what an optimized build
+(the loop made an auto-parallel map) refused, so it was cut back to copy() and Strs; now every error
+is the same as origin/main's. Round 2 (5823, 5824): structs, enums, Strs and lists taken, a break
+partway, `for i, x`, a list consumed in a loop's body each pass, and the copies that must stay (a
+use after, two copies, a nested loop, a list read after its loop, an empty list): found the
+optimized build taking a list read after its loop, because the auto-parallel wrapper's block knew
+nothing of the statements after it (dead_after). Round 3 (5825, 5826): if, elif and match blocks;
+found no take at all in them, because an if block's frame didn't count the element (g.takes).
+Round 4 (5827): loops over a call's result and a literal of lists: found nothing. Round 5 (5828):
+Str fields of the element (a field read before, pushed twice, the element or the list read after, in
+an if, a map key): found nothing. Round 6 (5829): match bindings (Str and struct bindings, a
+temporary matched, a binding or the element used after, an arm of several variants, a binding
+moved without copy() still refused): found nothing. Round 7 (5830): map values (Str, list and
+struct values, a value's field, removed entries, dense and sparse Int keys, a temporary map, the map
+or the value read after, sets and one-variable loops): found nothing. Round 8 (5831, 5832): list
+fields (an own parameter's tree flattened, nested fields, another field read after, the same field
+read after, the struct passed whole or read in the body, an outer loop, a pure body an optimized
+build runs in parallel, an if reading another field, a field replaced after): the first version
+missed `n.name` read after the loop (the loop's own scope was checked, not the block's) and checked
+only the innermost block (an optimized build's wrapper block knows nothing after it): both fixed
+before any wrong result. A consuming loop inside an outer loop over a list declared outside it was
+checked too (taken nowhere: the outer loop's body doesn't count the list, want). Then CI: the field's -1 default, a negation
+whose overflow check holds its line, changed every split part inlining new_var when lines above
+it moved (run_split.sh's rebuild after an edit: 19 parts, at most 4 allowed); 0 now means none.
+Each program: the same output as origin/main's compiler in quick and optimized builds,
+AddressSanitizer/UBSan/LeakSanitizer clean, no C warnings; run_quick over 833 copy, loop, move, par,
+string, take, match, if, field and struct tests passed. Not run: the full gate.
+
+## Hand-written searches of long lists scanned in blocks
+
+`for i in 0..xs.len: if xs[i] == x: ...; return` (or `break`), and the `for v in xs` and
+`let v = xs[i]` forms, over a list of Ints, Floats, Bytes or Bools with no index (lix_loop's), now
+find the first match with a scan (`first_scan` in c4_stmt.vu). The scan is `vu_first_i64`/`_f64`
+(blocks of 32 compared without a branch each, which the C compiler vectorizes) or memchr for
+Bytes and Bools. The loop then runs as written over that one position, or not at all.
+
+- **Two copies by length:** a list under 64 elements runs the loop as written, because the scan cost
+  more there. The scan is never inlined: inlined, it made the search function around it too big to
+  inline, and a search of a 4-element list took 23% more instructions.
+- **Measured:** 20,000 searches of a 5,000-element list went from 515M to 171M instructions (Go:
+  518M). On a list of 1, 4, 16 and 33 elements, a search costs +12%, +7%, +3% and +2% instructions:
+  the length test. From 63 elements up it's the same or better.
+- **Real programs:** the compiler has 3 such loops, vlint 18, vtsc 8, json and vuprettier none. vlint
+  over 35,873 files is unchanged (35.5G instructions, same output): its searches are short or
+  not hot.
+- **Attack rounds:**
+  1. Every element type, NaN and -0.0, the range/each/let forms, block boundaries, duplicates, code
+     before the break, and a list kept narrow, which is left alone (5820). Nothing found.
+  2. Generic instances, var parameters changed in the body, nested and repeated searches (the
+     index path still taken), par loops, closures, and shapes that mustn't match (5821). Nothing
+     found.
+  3. Every length from 0 to 140 against every match position, for Int, Float and Byte lists (5822).
+     Nothing found.
+  All print the same as the old compiler and run clean under ASan/UBSan, with no C audit warnings.
+  The first version scanned lists from 32 elements and inlined the scan; my measurements found the
+  short-list costs above, and the two copies and noinline fixed them.
+
+## copy(x) at x's last use moves x
+
+`copy(x)`, where x is a local the current block owns and nothing after the statement mentions it
+(nor anything else in the statement), now moves x instead of deep-copying it (`cp_last` in
+c3b_calls.vu, the same analysis a Str's last use already had). If that were ever wrong, x is marked
+moved, so a later use is a compile error, not a memory error.
+
+- **Measured:** a program that builds a 4-ary tree of depth 8 and keeps `copy(t)` of it 30 times
+  ran in 301M instructions instead of 432M, with the same output.
+- **No gain in the repo's own programs:** the compiler, vlint and vtsc have the same number of copy
+  calls as before (322, 39, 0), and vuprettier's run over 35,873 files is unchanged (211G
+  instructions). Their copies are of values used again, such as a printed piece placed in two
+  layouts. This helps code that copies defensively.
+- **Attack rounds:**
+  1. Used after, loops, branches, twice in one statement, closures, structs, maps, Str, self-assign
+     (5817). Nothing found.
+  2. Returns, borrowed, own and var parameters, failing calls, loop conditions, optionals, par for,
+     match subjects (5818). Nothing found.
+  3. Later mentions in nested blocks, interpolation, later closures, nested functions,
+     continue/break, copies of copies (5819). Nothing found.
+  Each test prints the same under the old compiler, which always copies, and runs clean under
+  ASan/UBSan, with no C audit warnings. LeakSanitizer doesn't run on this Mac.
+
+## Regions for real trees: lists of nodes, boxed variants, strings
+
+Regions (round "Kept, each its own commit" below) were for trees whose nodes link only through `T?`
+fields, built by calls with no `var` or `own` parameter holding anything and no par loop: binary-trees,
+and few real programs. A formatter's document (vuprettier's `pdoc.Doc`: variants holding `[Doc]`, boxed
+variants, `Str`s) or a parser's syntax tree got none. Now:
+
+- **Lists of nodes carved too.** A node type whose fields are plain values, `Str`s and links to itself
+  (`T?`, `[T]`, in any variant, boxed or not) gets regions. While one is on, its `[T]` buffers come from
+  the region by size class (16 << k bytes), and one freed or outgrown goes on the region's list for its
+  class; every allocation, free and growth of a `[T]` buffer goes through the list type's own helpers
+  (`vu_la_M`, `vu_lfi_M`, `vu_lg_M`, `VU_PRESIZE_M` in rt/list.c), so one made in a region never reaches the
+  free lists and one made outside never reaches a region. The `Str`s stay ordinary (a builder may keep a
+  copy anywhere): the drop walks the tree for them (recursing 1,000 levels deep, then an explicit stack),
+  then gives every chunk back at once.
+- **`var` and `own` parameters by type.** A builder may take them when their types can't hold a node of
+  the family (`rgn_param_ok`: a struct of strings, lists of Ints, maps of other things); a `Shared` is
+  treated as writable. Borrowed parameters of the node type are fine (the call can only copy from them).
+- **Par loops inside.** While a region is on, the thread's par loops, parallel maps and forks run in
+  order on it (a counter in the thread's state, `vu_rgn_solo`), so every node the call makes is made in
+  its region. Builders on par workers each have their own.
+- **Small calls get none.** A function with no loop and no recursion, calling only such functions
+  (`small_scan`), builds a bounded number of nodes: the region's setup cost more than it saved
+  (vuprettier's `tx(", ")` leaves: 0.74G instructions).
+- **The arguments first.** The region is turned on by the call itself (call_user), after its arguments
+  are made (all into temporaries) and off before they're dropped (attack round 2 below).
+- **Not where a panic is caught.** In a chunk of a search, a sum or a parallel map (rerun in order after
+  a panic, exit or eprint), a determinism check or a library's exported function, `VU_RGN_ON` leaves the
+  region off and the value is dropped node by node (round 3).
+- Spare chunks: a region's drop keeps at most 64 chunks (4 MB) a thread for later regions and gives the
+  rest back to the C library. Keeping all of them, vuprettier on 10 threads peaked at 1.38-1.57 GB
+  (0.87 GB without regions); keeping as many as the last region had, 1.12 GB; 64, 0.94-0.98 GB.
+  binary-trees runs the same either way (12.64G instructions keeping all, 12.66G with 64).
+- In `--san-pool` builds every chunk goes back to the C library at the drop (so a read after it is a
+  heap-use-after-free report, not a read of the next region's nodes), and every live chunk is listed: a
+  region's memory reaching the free lists or `free` stops the program ("a region's memory freed outside
+  it").
+
+Measured on this M1 (10 cores, loaded by other sessions: instructions retired, medians of 5, outputs
+compared byte for byte):
+
+| program | before | after |
+|---|---|---|
+| vuprettier --check, 6,204 files (40 MB), 1 thread | 26.40G, 9.36G cycles, 2.94 s, 748 MB | 25.71G (-2.6%), 8.39G cycles (-10%), 2.62 s, 752 MB |
+| the same, 10 threads | 26.57G, 13.05G cycles, 1.18 s, 870 MB | 25.89G (-2.6%), 9.94G cycles (-24%), 0.89 s (-25%), 975 MB |
+| vuprettier, one 1.6 MB file (10 threads) | 2.23G, 0.20 s, 305 MB | 2.15G, 0.20 s, 316 MB |
+| examples/json.vu, 176 MB document | 10.24G, 1.17 s | 10.21G, 1.15 s (no region: its parser can fail) |
+| binary-trees 20, 1 thread | 12.60G, 1.02 s, 69 MB | 12.67G (+0.6%), 1.01 s, 73 MB |
+| binary-trees 20, 10 threads | 12.77G, 0.17 s | 12.83G (+0.5%), 0.17 s |
+| the compiler building itself (--emit-c, 10 threads) | 8.55G, 0.60 s, 558 MB | 8.52G, 0.59 s, 563 MB (no call in it gets a region) |
+| targeted 854 (list-linked document trees) | 0.154G | 0.068G |
+| targeted 857 (struct nodes with [T] and T?) | 0.067G | 0.040G |
+| targeted 837-840 (the old region tests) | 0.075, 0.013, 0.014, 0.059G | the same |
+
+vuprettier's formatted output for all 6,204 files (18.5 MB) and its --check report are identical, and
+its `--san-pool` build ran over all of them with no report. Its `format` gets a region (`let doc =
+pprint.print_program(&p, root)`, inside the par for over files); the par loops inside print_program run
+in order while it's on, which costs nothing measurable even for one big file (0.20 s either way). Lifting
+that would need the other threads' chunks carved from regions of their own handed to the owner at the
+end; not done. The 10-thread max RSS is 12% higher (the regions' 64 spare chunks a thread, beside the
+pool's own). binary-trees' +0.6% is the counter the par loops read (two thread-local updates a region)
+and the cap on spare chunks.
+
+Attack rounds (each program under ASan+UBSan with malloc, with the pool allocator and poisoned chunks,
+and plain; a check at exit that every region chunk was freed, since LeakSanitizer doesn't run on macOS):
+
+1. 854 (a document tree through `[Doc]`, boxed variants and `Str`s, built with garbage lists grown,
+   copied, sliced, truncated and presized, a var parameter of strings, lists and a map changed meanwhile,
+   nested regions, a 300,000-deep chain freed by the walk), 855 (builders keeping a node through a var
+   list, a struct field, a map, an optional, a list of lists, an own parameter, a closure, a generic get
+   none; trees copied from borrowed ones), 856 (par for, a parallel map and a par loop writing into a list
+   made before it, inside builders, and builders on par workers), 857 (struct nodes with `[T]` and `T?`:
+   return, break, continue, a moved let, an optional result, nested regions of one family, a map of
+   nodes): nothing found. Checked that the checks bite: a list's drop changed by hand to the pool's free
+   stops 854 ("freed outside it"); par loops left parallel inside a region stop 856 the same way. My
+   mistakes: a recursive count over the 300,000-deep chain overflowed ASan's stack.
+2. 858 (tasks, a Memo, a channel: no regions), 859 (a pure call with constant arguments whose first
+   value is kept, a closure argument, a var `Shared` written through `.unique`), 860 (a let's tree pushed,
+   returned, given to an own parameter, put in a struct, moved, bound by `if var`), 861 (arguments that
+   keep nodes): **found**: a region's call's arguments were made with the region on, so in
+   `show(build(push_and_give(&kept)))` the nodes pushed into `kept`, and its grown buffer, were carved in
+   the region and freed with it while `kept` held them (wrong output: 10 for 9). The pool run didn't
+   report it: the freed chunk was carved again by the next region. Fixed (the arguments first, above),
+   and sanitizer builds now free every chunk, which reports the old code as a heap-use-after-free.
+3. 862 (every list operation on node lists inside a builder: sort by and key, swap, sift_up/down, pop,
+   truncate, slices, comprehensions, reserve, 70,000 nodes), 863 (generic node types: no regions, right
+   answers), 864 (regions inside a sum, a search and a parallel map whose builder eprints): **found, by
+   reading the runtime while writing 864**: such a chunk jumps out on an eprint, exit or panic and the
+   thread goes on, which would leave a region on there: later nodes and buffers carved into it, earlier
+   ones freed into it (a pool buffer on a size class bigger than it, carved again at that size). 864
+   didn't show it with the fix removed (the lists' sizes were exact classes). Fixed (not where a panic is
+   caught, above).
+4. 865 (every way out of a region let's scope: break, continue, return from nested loops, match arms,
+   `?` and `fail`, else return, while), the exit check on 854-865 and on vuprettier over probes and vtests:
+   nothing found.
+
+## Five string and sort fast paths (batch of #120-#124)
+
+- `s.split(sep).len` and `s.split().len` on a Str variable count the pieces without making them
+  (`vu_split_count`; an empty separator still stops the program).
+- `xs.sort(key: ...)` followed at once by `xs.truncate(K)`, a literal K of 1 to 256, on rows with no
+  destructors and a number key keeps the best K in a heap (`vu_sort_prefix`): the input order breaks
+  ties in both directions, as the stable sort does; fewer than 16K rows use the sort.
+- `s.replace(a, b)` with one-byte `a` and `b` and a second match within 64 bytes of the first
+  substitutes 16 bytes at a time from there.
+- A stable sort by a Str key of 4,096 rows or more tries a dictionary of at most 64 keys and a
+  counting sort, and falls back to the usual sort (input untouched) at the 65th key or a long probe.
+- `upper()`/`lower()` of a temporary Str maps its ASCII part in its own buffer.
+
+Measured on this Mac (instructions retired, each PR's `bench/auto` program, outputs identical to
+main's): split count 79 M -> 17 M, sort then truncate 377 M -> 109 M, one-byte replace 403 M -> 62 M,
+dictionary sort 436 M -> 162 M, case of a temporary 178 M -> 130 M. The PRs measured them on Linux
+x86-64 with gcc (7.66x, 2.58x, 2.63x, 1.50x, 1.86x in wall time).
+
+Attack round (each optimized form against the same computation written so the fast path can't
+apply, on generated inputs): 5814 (sort then truncate: Int and Float keys with heavy ties and -0.0,
+both directions, K of 1, 2, 99, 256 and 257, rows just under and at 16K and 20,000; checked that
+8 of its 10 sites take the heap, the K = 257 ones the sort), 5815 (Str-key sorts of 4,095 to 50,000
+rows with 1 to 200 distinct keys, empty, Unicode and alike in their sampled bytes, against a
+comparator sort), 5816 (split counts, one-byte replace against join of split, case of owned
+temporaries against borrowed strings, on ASCII and Unicode text): all matched and ran clean under
+ASan/UBSan/LSan. Found nothing (the first 5814 passed `truncate` a variable, so it never reached the
+heap: the test's mistake, fixed). `lower()` has no final-sigma rule (`"ABΣ".lower()` is `abσ`, where
+Python gives `abς`): unchanged by these, as it was before.
+
 ## gcc 13's audit: const before a pointer type, a designated initializer (branch vu-warn)
 
 The Linux gate (#77) audits the generated C with gcc 13 and `-Wall -Wextra`, and found three kinds of
@@ -29,6 +977,9 @@ warnings in main that gcc 14 on macOS doesn't report:
 - A function whose every path returns, when a return sits behind a flag (an if-let with a condition,
   2783): gcc saw the end reachable (-Wreturn-type). The end of a body the checker found always returns
   is now `__builtin_unreachable();`, in functions and closures.
+
+- A range loop whose body ends by leaving it (`for k in 0..2: ... return x`, 591) runs once: no
+  `VU_UNROLL16` on it now (gcc 13: "ignoring loop annotation").
 
 Checked: the C of those tests now has the corrected types; run_quick if_/match/return/while/closure/
 fail/throw/loop/break/panic passed (321), and the compiler reached its fixed point with the marker; run_quick iface/1709/2450/lex/dyn passed (65); run_quick eq/json/sort/optchain/uf_/ftl

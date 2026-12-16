@@ -1,0 +1,13 @@
+fn main(fs: Fs) throws:
+  let argv = args()
+  let data = fs.read(argv[1])?
+  let sep = argv[2]
+  if argv[3] == "count":
+    print("{data.count(sep)}")
+    return
+  if argv[3] == "rfind":
+    print("{data.rfind(sep)}")
+    return
+  var total = 0
+  for piece in data.split(sep): total += piece.len
+  print("{total}")

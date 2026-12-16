@@ -1,0 +1,69 @@
+# attack: x + "" on a consumed loop's element moves it, in loops inside an if (a parallel map's likely-if, a plain if, an if in an if), a match arm; copied where the list lives on: a while or for around the loop, the list read after
+# expect: output a-element-number-0,a-element-number-1,a-element-number-2 | b-element-number-0,b-element-number-1 | w-element-number-0,w-element-number-1,w-element-number-0,w-element-number-1,w-element-number-0,w-element-number-1 | f-element-number-0,f-element-number-1,f-element-number-0,f-element-number-1 | u-element-number-0,u-element-number-1 2 u-element-number-1 | m-element-number-0z,m-element-number-1z | 6000 p-ep-element-number-5999 | q-element-number-0,q-element-number-1
+type K:
+  ka(n: Int)
+  kb(s: Str)
+
+fn mk(p: Str, n: Int) -> [Str]:
+  var xs: [Str] = []
+  for i in 0..n: xs.push("{p}-element-number-{i}")
+  return xs
+
+fn heavy(s: Str) -> Str:
+  var t = ""
+  for i in 0..3: t += s[i..i + 1]
+  return t + s
+
+fn main():
+  var said: [Str] = []
+  let c = said.len == 0
+  let a = mk("a", 3)
+  var o1: [Str] = []
+  if c:
+    for x in a: o1.push(x + "")
+  else:
+    for x in a: o1.push(x + "!")
+  said.push(",".join(o1))
+  let b = mk("b", 2)
+  var o2: [Str] = []
+  if not c: o2.push("no")
+  else:
+    for x in b: o2.push(x + "")
+  said.push(",".join(o2))
+  let w = mk("w", 2)
+  var o3: [Str] = []
+  var r = 0
+  while r < 3:
+    for x in w: o3.push(x + "")
+    r += 1
+  said.push(",".join(o3))
+  let f = mk("f", 2)
+  var o4: [Str] = []
+  for k in 0..2:
+    if k >= 0:
+      for x in f: o4.push(x + "")
+  said.push(",".join(o4))
+  let u = mk("u", 2)
+  var o5: [Str] = []
+  if c:
+    for x in u: o5.push(x + "")
+  said.push("{",".join(o5)} {u.len} {u[1]}")
+  let m = mk("m", 2)
+  var o6: [Str] = []
+  match kb("z"):
+    ka(n): o6.push("{n}")
+    kb(s):
+      for x in m: o6.push(x + s)
+  said.push(",".join(o6))
+  let p = mk("p", 6000)
+  var o7: [Str] = []
+  if c:
+    for x in p: o7.push(heavy(x))
+  said.push("{o7.len} {o7[5999]}")
+  let q = mk("q", 2)
+  var o8: [Str] = []
+  if c:
+    if o8.len == 0:
+      for x in q: o8.push(x + "")
+  said.push(",".join(o8))
+  print(" | ".join(said))

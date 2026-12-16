@@ -1,0 +1,13 @@
+# attack: groups[r.city].push(r): r moved into the push after the key is read (it was zeroed first: the record went to the "" group, or key not found)
+# expect: output 3 0 2 3
+type Rec:
+  city: Str
+  n: Int
+
+fn main():
+  var groups: {Str: [Rec]} = {"": []}
+  for i in 0..4:
+    let r = Rec("c{i % 2}", i)
+    if not (r.city in groups): groups[r.city] = []
+    groups[r.city].push(r)
+  print("{groups.len} {groups[""].len} {groups["c1"].len} {groups["c1"][1].n}")

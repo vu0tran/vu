@@ -1,0 +1,52 @@
+# Each task owns a Counter. Aggregate repeated increments locally, sending
+# one map per batch to a collector. Snapshots include all preceding flushes.
+type Update:
+  counts: {Str: Int}
+  reply: Chan[{Str: Int}]?
+
+type Counter:
+  sink: Chan[Update]
+  local: {Str: Int} = {}
+  pending: Int = 0
+
+fn collect(own sink: Chan[Update]):
+  var counts: {Str: Int} = {}
+  while true:
+    let u = sink.recv() else return
+    for key in u.counts:
+      counts[key] = counts.get(key, 0) + u.counts[key]
+    if reply = u.reply:
+      var copy: {Str: Int} = {}
+      for key in counts: copy[key] = counts[key]
+      reply.send(copy)
+
+fn start() -> Chan[Update]:
+  let sink: Chan[Update] = chan(64)
+  spawn collect(sink)
+  return sink
+
+fn flush(var c: Counter):
+  if c.pending == 0: return
+  var batch: {Str: Int} = {}
+  swap(&batch, &c.local)
+  c.sink.send(Update(batch, nil))
+  c.pending = 0
+
+fn increment(var c: Counter, key: Str):
+  c.local[key] = c.local.get(key, 0) + 1
+  c.pending += 1
+  if c.pending >= 1024: flush(&c)
+
+fn snapshot(sink: Chan[Update]) -> {Str: Int} throws:
+  let reply: Chan[{Str: Int}] = chan(1)
+  sink.send(Update({}, reply.share()))
+  return reply.recv()?
+
+# Publish the final partial batch on both success and failure.
+fn scoped(sink: Chan[Update], work: fn(var Counter) throws) throws:
+  var c = Counter(sink.share())
+  match work(&c):
+    ok: flush(&c)
+    err(e):
+      flush(&c)
+      fail e

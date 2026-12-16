@@ -1,0 +1,29 @@
+# attack: duplicate string keys with embedded zeros, stable reverse, high cardinality fallback
+# expect: output ok
+type Row:
+  key: Str
+  id: Int
+
+fn test(n: Int, rev: Bool, many: Bool) -> Bool:
+  var rows: [Row] = []
+  let words = ["", "a", "a\0", "a\0b", "b", "日", "β"]
+  for i in 0..n:
+    var k = words[i * 3 % words.len]
+    if many and i > 4100: k = "{i}"
+    rows.push(Row(k, i))
+  rows.sort(key: fn(r) => r.key, reverse: rev)
+  for i in 1..n:
+    let a = rows[i - 1].key
+    let b = rows[i].key
+    if a == b:
+      if rows[i - 1].id >= rows[i].id: return false
+    elif (a < b) == rev: return false
+  return true
+
+fn main():
+  for n in [4095, 4096, 9000]:
+    for rev in [true, false]:
+      if not test(n, rev, false) or not test(n, rev, true):
+        print("bad")
+        return
+  print("ok")

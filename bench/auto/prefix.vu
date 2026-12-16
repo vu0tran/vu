@@ -1,0 +1,15 @@
+# Run with at least 100 rows. Print a checksum of the stable prefix.
+type Row:
+  score, id: Int
+
+fn main():
+  let n = arg(1, 2000000)
+  var rows: [Row] = []
+  for i in 0..n:
+    rows.push(Row((i * 7919) % 100003, i))
+  rows.sort(key: fn(r) => r.score, reverse: true)
+  rows.truncate(100)
+  var h = 0
+  for r in rows: h = h *% 31 +% r.id
+  let result = h
+  print("{result}")

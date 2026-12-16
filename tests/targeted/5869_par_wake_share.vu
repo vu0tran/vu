@@ -1,0 +1,64 @@
+# attack: a par loop wakes one thread for each 0.1 ms of work its first chunk predicts, an explicit one no more than its chunks: 3000 small loops of rows (few or no threads woken), a skewed loop whose first chunk is cheapest, a large one (every thread)
+# expect: output 503205519 196603168 747884535 420892465
+fn heavy(i: Int, k: Int) -> Int:
+  # pass i costs about i*k steps: the first chunk is cheap, the last ones dear
+  var h = i
+  for j in 0..i * k: h = (h * 31 + j) % 1000003
+  return h
+
+fn step(a: [[Int]], var b: [[Int]], g: Int):
+  let h = a.len
+  let w = a[0].len
+  for y in 0..h:
+    let dn = (y + 1) % h
+    for x in 0..w:
+      b[y][x] = (a[dn][x] + a[y][(x + 1) % w] * 3 + g + y) % 1000003
+
+fn fill(var d: [[Int]]):
+  let w = d[0].len
+  for y in 0..d.len:
+    for x in 0..w:
+      d[y][x] = (y * 7919 + x * x) % 1000000007
+
+fn inner(k: Int) -> Int:
+  var o = [0] * 3
+  par for i in 0..3:
+    o[i] = heavy(i + 5, 2) + k
+  return (o[0] + o[1] * 3 + o[2] * 7) % 1000003
+
+fn main():
+  # 3000 small loops of rows (40 x 40): a few threads woken, or none
+  var a: [[Int]] = []
+  var b: [[Int]] = []
+  for y in 0..40:
+    a.push([0] * 40)
+    b.push([0] * 40)
+  var t = 0
+  for g in 0..3000:
+    step(a, &b, g)
+    swap(&a, &b)
+    t = (t + a[g % 40][(g * 7) % 40]) % 1000000007
+  # skewed passes: the first chunk's rate says little of the rest
+  var c = [0] * 400
+  for i in 0..c.len:
+    c[i] = heavy(i, 40)
+  var s = 0
+  for x in c: s = (s + x) % 1000000007
+  # a large loop of rows, every thread woken
+  var d: [[Int]] = []
+  for y in 0..2000: d.push([0] * 1000)
+  fill(&d)
+  var u = 0
+  for row in d:
+    for x in row: u = (u + x) % 1000000007
+  # explicit par loops of 2-5 chunks, 2000 rounds (no more threads woken than chunks), one nested
+  var e = [0] * 5
+  var v = 0
+  for k in 0..2000:
+    let m = 2 + k % 4
+    par for i in 0..m:
+      e[i] = heavy(i + 1, 3) + k * i
+    par for i in 0..2:
+      e[i] = e[i] + inner(k + i)
+    for i in 0..m: v = (v + e[i]) % 1000000007
+  print("{t} {s} {u} {v}")

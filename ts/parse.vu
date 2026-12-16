@@ -398,7 +398,10 @@ fn sv_update(var p: Parser, id: Int, x0: Int):
   p.t.nd[x].c = -1
   p.t.nd[id].c = i
 
-# An expression whose value is unused (a statement's): its assignments and updates are marked so.
+# An expression whose value is unused (a statement's, a throw's, a switch's, a for-in or for-of's
+# source, a default export's, or a comma's left side): its assignments and updates are marked so.
+# As oxc reads it, the value of an operand of an operator, an await, a ?:, an array or object
+# literal, a template, an index or an `as` only reaches that expression's, so they're looked into.
 fn sv_unused(var p: Parser, e: Int):
   if e <= 0: return
   let kd = p.t.nd[e].k
@@ -408,16 +411,36 @@ fn sv_unused(var p: Parser, e: Int):
       let i = p.t.nd[e].c
       if i >= 0: p.t.sv.q[i].x = p.t.sv.q[i].x | 1
       return
-    if op == T_COMMA:
-      sv_unused(&p, p.t.nd[e].a)
-      sv_unused(&p, p.t.nd[e].b)
+    sv_unused(&p, p.t.nd[e].a)
+    sv_unused(&p, p.t.nd[e].b)
     return
   if kd == ast.N_PREFIX or kd == ast.N_POSTFIX:
     if p.t.nd[e].f == scan.T_INC or p.t.nd[e].f == scan.T_DEC:
       let i = p.t.nd[e].c
       if i >= 0: p.t.sv.q[i].x = p.t.sv.q[i].x | 1
+      return
+    sv_unused(&p, p.t.nd[e].a)
     return
-  if kd == ast.N_PAREN: sv_unused(&p, p.t.nd[e].a)
+  if kd == ast.N_PAREN or kd == ast.N_AWAIT or kd == ast.N_TYPEOF or kd == ast.N_VOIDEXPR or kd == ast.N_DELETE or kd == ast.N_AS or kd == ast.N_SATISFIES or kd == ast.N_TYPEASSERT or kd == ast.N_SPREAD or kd == ast.N_PROPACCESS or kd == ast.N_COMPUTED:
+    sv_unused(&p, p.t.nd[e].a)
+  elif kd == ast.N_ELEMACCESS:
+    sv_unused(&p, p.t.nd[e].a)
+    sv_unused(&p, p.t.nd[e].b)
+  elif kd == ast.N_COND:
+    sv_unused(&p, p.t.nd[e].a)
+    sv_unused(&p, p.t.nd[e].b)
+    sv_unused(&p, p.t.nd[e].c)
+  elif kd == ast.N_ARRAY or kd == ast.N_TEMPL:
+    for i in 0..ast.count(p.t, p.t.nd[e].a): sv_unused(&p, ast.item(p.t, p.t.nd[e].a, i))
+  elif kd == ast.N_TSPAN:
+    sv_unused(&p, p.t.nd[e].a)
+  elif kd == ast.N_OBJECT:
+    for i in 0..ast.count(p.t, p.t.nd[e].a):
+      let it = ast.item(p.t, p.t.nd[e].a, i)
+      if p.t.nd[it].k == ast.N_PROPASSIGN:
+        sv_unused(&p, p.t.nd[it].a)
+        sv_unused(&p, p.t.nd[it].b)
+      elif p.t.nd[it].k == ast.N_SPREAD: sv_unused(&p, p.t.nd[it].a)
 
 # A for statement's update (sv_unused's assignments, as if outside any loop; updates left alone)
 fn sv_self_assign(var p: Parser, e: Int):
@@ -812,6 +835,7 @@ fn statement(var p: Parser) -> Int:
     next(&p)
     let id = n(&p, ast.N_THROW, pos)
     p.t.nd[id].a = expression(&p)
+    if p.rec: sv_unused(&p, p.t.nd[id].a)
     semi(&p)
     return fin(&p, id)
   if k == scan.W_TRY:
@@ -842,6 +866,7 @@ fn statement(var p: Parser) -> Int:
     let id = n(&p, ast.N_SWITCH, pos)
     expect(&p, T_LPAREN)
     p.t.nd[id].a = expression(&p)
+    if p.rec: sv_unused(&p, p.t.nd[id].a)
     expect(&p, T_RPAREN)
     expect(&p, T_LBRACE)
     let sd0 = p.t.sv.d.len
@@ -932,7 +957,9 @@ fn declaration(var p: Parser, mods: Int, pos: Int) -> Int:
   if (mods & ast.M_DEFAULT) != 0:
     let id = n(&p, ast.N_EXPORTDEFAULT, pos)
     p.t.nd[id].a = assignment(&p)
-    if p.rec: sv_expdef(&p, p.t.nd[id].a)
+    if p.rec:
+      sv_expdef(&p, p.t.nd[id].a)
+      sv_unused(&p, p.t.nd[id].a)
     semi(&p)
     return fin(&p, id)
   err(&p, p.sc.ts, 1128, "Declaration or statement expected.")
@@ -1261,7 +1288,10 @@ fn for_stmt(var p: Parser) -> Int:
     init = fin(&p, v)
     decl = true
   else:
+    # (a for header's init and a for-in/of's source run once, before the loop)
+    p.loops -= 1
     init = expression(&p)
+    p.loops += 1
   p.no_in = false
   if p.sc.tok == scan.W_OF or p.sc.tok == scan.W_IN:
     let id = n(&p, ast.N_FORIN, pos)
@@ -1273,8 +1303,11 @@ fn for_stmt(var p: Parser) -> Int:
     if p.rec:
       if decl: sv_forin_decls(&p, init, dl0, ql0)
       else: sv_target(&p, init, p.wexpr)
+    p.loops -= 1
     if p.t.nd[id].f >= 1: p.t.nd[id].b = assignment(&p)
     else: p.t.nd[id].b = expression(&p)
+    p.loops += 1
+    if p.rec: sv_unused(&p, p.t.nd[id].b)
     expect(&p, T_RPAREN)
     p.t.nd[id].c = statement(&p)
     # for (x in o) return ...: x counts as used
@@ -1284,6 +1317,7 @@ fn for_stmt(var p: Parser) -> Int:
     return fin(&p, id)
   let id = n(&p, ast.N_FOR, pos)
   p.t.nd[id].a = init
+  if p.rec and not decl: sv_unused(&p, init)
   expect(&p, T_SEMI)
   if p.sc.tok != T_SEMI: p.t.nd[id].b = expression(&p)
   expect(&p, T_SEMI)
@@ -2447,6 +2481,7 @@ fn expression(var p: Parser) -> Int:
     let id = n(&p, ast.N_BINARY, pos)
     p.t.nd[id].f = T_COMMA
     p.t.nd[id].a = e
+    if p.rec: sv_unused(&p, e)
     p.t.nd[id].b = assignment(&p)
     e = fin(&p, id)
   p.deco = dc

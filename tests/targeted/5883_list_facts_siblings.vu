@@ -1,0 +1,42 @@
+# attack: a list declared in several sibling scopes (and in a parallel sum's copies of a loop body) keeps element facts only as the hull of every declaration and write: a small copy's sums run unchecked, a copy written from a run-time value or not from a literal keeps its checks
+# expect: output 30000001 3333 -882 180000000000000000 7 1
+fn sums(n: Int) -> Int:
+  var total = 0
+  for i in 0..n:
+    var w = [0] * 8
+    for k in 0..8: w[k] = (i + k) % 13
+    var s = 0
+    for k in 0..8: s += w[k] * w[7 - k]
+    total += s % 7
+  return total
+
+fn blocks(big: Int) -> [Str]:
+  var out: [Str] = []
+  for r in 0..3:
+    if r == 0:
+      var w = [1, 2, 3]
+      var s = 0
+      for i in 0..1000: s += w[i % 3] * w[2 - i % 3]
+      out.push("{s}")
+    elif r == 1:
+      var w = [-7, 6]
+      var s = 0
+      for i in 0..21: s += w[i % 2] * w[(i + 1) % 2]
+      out.push("{s}")
+    else:
+      var w = [0, 0]
+      w[0] = big
+      w[1] = big
+      var s = 0
+      for i in 0..2: s += w[i] / 10000 * (w[1 - i] / 10000)
+      out.push("{s}")
+  return out
+
+fn main():
+  let a = sums(10000000)
+  let b = blocks(3000000000000)
+  var w = [5, 2]
+  w.push(int("0") else 0)
+  var t = 0
+  for k in 0..3: t += w[k]
+  print("{a} {b[0]} {b[1]} {b[2]} {t} {1 if a > 0 else 0}")

@@ -1,0 +1,17 @@
+# Compare with bench/cold/compare.py BEFORE AFTER fields (or replace, join).
+# Build the same input inside each process. Vary each record to keep the work observable.
+fn main():
+  let mode = arg(1, "fields")
+  let rows = arg(2, 100000)
+  let sep = arg(3, ",")
+  var total = 0
+  for i in 0..rows:
+    let row = "GET,/users/{i},200,application/json,keep-alive,cache-control,public,etag,server,request-id,{i}"
+    if mode == "fields":
+      total += row.split(sep)[1].len
+    elif mode == "replace":
+      total += row.replace(sep, ", ").len
+    else:
+      let items = [row, row, row, row]
+      total += sep.join(items).len
+  print("{total}")

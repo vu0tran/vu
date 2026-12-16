@@ -138,7 +138,12 @@ fn main(fs: Fs, os: Os) throws:
     res.push(Res("", ""))
     same.push(false)
   par for ji in 0..files.len:
-    let src = fs.read(files[ji]) else ""
+    var src = ""
+    match fs.read(files[ji]):
+      ok(data): src = data
+      err(msg):
+        res[ji] = Res("", files[ji] + ": " + msg)
+        continue
     var r = format(files[ji], src, o)
     if r.err == "" and r.out == src:
       same[ji] = true

@@ -1,0 +1,9 @@
+import scan
+
+fn main(os: Os) throws:
+  let values = scan.ints(os)?
+  var out = ""
+  for value in values:
+    if out != "": out += " "
+    out += "{value}"
+  print(out)

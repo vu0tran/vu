@@ -1,0 +1,30 @@
+# Alternate integer and string lookups on one immutable list.
+type Row:
+  id: Int
+  label: Str
+
+fn by_id(rows: [Row], key: Int) -> Int:
+  for i in 0..rows.len:
+    if rows[i].id == key: return i
+  return -1
+
+fn by_label(rows: [Row], key: Str) -> Int:
+  for i in 0..rows.len:
+    if rows[i].label == key: return i
+  return -1
+
+fn query(rows: [Row], count: Int) -> Int:
+  var total = 0
+  for i in 0..count:
+    let key = (i * 7919) % (rows.len * 2)
+    let label = "entry{key}"
+    total += by_id(rows, key) + by_label(rows, label)
+  return total
+
+fn main():
+  let n = arg(1, 8192)
+  let count = arg(2, 16384)
+  var rows: [Row] = []
+  for i in 0..n: rows.push(Row((i * 97) % n, "entry{i}"))
+  let result = query(rows, count)
+  print("{result}")

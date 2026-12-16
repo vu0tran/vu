@@ -1,0 +1,114 @@
+# attack: match on a consumed loop's element or a temporary: Str bindings and copy(b) of a struct binding moved at their last use; a binding used after, the element used after the match, the list used after the loop, a binding pushed twice, an arm of several variants: copied
+# expect: output 3e8e|w0,a1,b1,w5,a6,b6|2 p2|w0----w5----|w0,w5|w0a1b1p23.w5a6b6p78.|w0,w5|w0,w5w0|t0,y1x1,t2,y3x3,t4,y5x5,t6,y7x7,t8,y9x9|w0,w0,w5,w5|w0,a1,w5,a6|p2,p7|
+type P:
+  x: Int
+  s: Str
+
+type Tok:
+  Word(text: Str)
+  Pair(a: Str, b: Str)
+  Pt(p: P)
+  Num(n: Int)
+  End
+
+fn mk(n: Int) -> [Tok]:
+  var r: [Tok] = []
+  for i in 0..n:
+    let k = i % 5
+    if k == 0: r.push(Word("w{i}"))
+    elif k == 1: r.push(Pair("a{i}", "b{i}"))
+    elif k == 2: r.push(Pt(P(i, "p{i}")))
+    elif k == 3: r.push(Num(i))
+    else: r.push(End)
+  return r
+
+fn one(i: Int) -> Tok:
+  return Word("t{i}") if i % 2 == 0 else Pair("x{i}", "y{i}")
+
+fn show(t: Tok) -> Str:
+  match t:
+    Word(w): return w
+    Pair(a, b): return a + b
+    Pt(p): return p.s
+    Num(n): return "{n}"
+    End: return "."
+
+fn main():
+  let n = arg(1, 10)
+  var acc = ""
+  # bindings taken
+  let a = mk(n)
+  var o1: [Str] = []
+  var o2: [P] = []
+  for t in a:
+    match t:
+      Word(w): o1.push(w)
+      Pair(x, y):
+        o1.push(x)
+        o1.push(y)
+      Pt(p): o2.push(copy(p))
+      Num(k): acc += "{k}"
+      End: acc += "e"
+  acc += "|" + ",".join(o1) + "|{o2.len} {o2[0].s}|"
+  # a binding used after its push: copied
+  let b = mk(n)
+  var o3: [Str] = []
+  for t in b:
+    match t:
+      Word(w):
+        o3.push(w)
+        acc += w
+      _: acc += "-"
+  acc += "|" + ",".join(o3) + "|"
+  # the element used after the match: copied
+  let c = mk(n)
+  var o4: [Str] = []
+  for t in c:
+    match t:
+      Word(w): o4.push(w)
+      _: acc += ""
+    acc += show(t)
+  acc += "|" + ",".join(o4) + "|"
+  # the list used after the loop: copied
+  let d = mk(n)
+  var o5: [Str] = []
+  for t in d:
+    match t:
+      Word(w): o5.push(w)
+      _: acc += ""
+  acc += ",".join(o5) + show(d[0]) + "|"
+  # a temporary matched
+  var o6: [Str] = []
+  for i in 0..n:
+    match one(i):
+      Word(w): o6.push(w)
+      Pair(x, y): o6.push(y + x)
+      _: acc += "?"
+  acc += ",".join(o6) + "|"
+  # the same binding pushed twice
+  let e = mk(n)
+  var o7: [Str] = []
+  for t in e:
+    match t:
+      Word(w):
+        o7.push(w)
+        o7.push(w)
+      _: acc += ""
+  acc += ",".join(o7) + "|"
+  # an arm of several variants binding the same name: copied
+  let f = mk(n)
+  var o8: [Str] = []
+  for t in f:
+    match t:
+      Word(w), Pair(w, _): o8.push(w)
+      _: acc += ""
+  acc += ",".join(o8) + "|"
+  # nested: a field of a binding taken, a struct binding's Str
+  let g2 = mk(n)
+  var o9: [Str] = []
+  for t in g2:
+    match t:
+      Pt(p): o9.push(p.s)
+      _: acc += ""
+  acc += ",".join(o9) + "|"
+  print(acc)

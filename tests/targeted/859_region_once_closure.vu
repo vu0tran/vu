@@ -1,0 +1,46 @@
+# attack: a pure builder called with constant arguments inside a region's builder (the compiler may keep its first value for later calls: never one carved in a region), a closure argument, and a borrowed Shared written through .unique by a var parameter
+# expect: output 2 1 | 3 | 4 4 4 | 4 5
+type T:
+  Leaf(s: Str)
+  Node(xs: [T])
+
+fn sz(t: T) -> Int:
+  match t:
+    Leaf(s): return 1
+    Node(xs):
+      var n = 1
+      for x in xs: n += sz(x)
+      return n
+
+fn into_shared(var s: Shared[[T]], n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("s"))
+  s.unique.push(Leaf("kept"))
+  return Node(xs)
+
+fn with_cb(f: fn(Int) -> Int, n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("v{f(i)}"))
+  return Node(xs)
+
+fn mk(n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(Leaf("k"))
+  return Node(xs)
+
+fn uses_const(n: Int) -> T:
+  var xs: [T] = []
+  for i in 0..n: xs.push(mk(3))
+  return Node(xs)
+
+fn main():
+  var out = ""
+  var sh = share([Leaf("first")])
+  out += "{sz(into_shared(&sh, 1))} {sh.value.len - 1} | "
+  out += "{sz(with_cb(fn(i) => i * 2, 2))} | "
+  let a = uses_const(1)
+  let b = uses_const(2)
+  out += "{sz(mk(3))} {sz(a) - 1} {(sz(b) - 1) / 2} | "
+  let c = uses_const(3)
+  out += "{sz(mk(3))} {sz(uses_const(1))}"
+  print(out)

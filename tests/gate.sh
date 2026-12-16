@@ -9,8 +9,12 @@
 #   2. Suites that don't time anything, run servers or start threads of their own run side by side,
 #      one per core, longest first; the others then run alone, on a quiet machine.
 # GATE_JOBS=1 runs every suite alone; VU_CACHE= (empty) turns the cache off.
+# GATE_SUITES="run_cli.sh run_differential.sh@3of16 ..." runs only those suites (or shards: NAME@IofN), and
+# reports only them: CI's gate (.github/workflows/gate.yml) runs the whole gate as such parts on many
+# machines, planned by tests/gate_plan.py. Prebuilding is then off (GATE_PREBUILD=1 turns it on).
 cd "$(dirname "$0")" || exit 1
 start=$SECONDS
+if [ -n "${GATE_SUITES+x}" ] && [ -z "$(echo $GATE_SUITES)" ]; then echo "no suite to run"; echo "GATE PASSED"; exit 0; fi
 # The installed compiler must be the one the source makes: a copy of the repository moved to a newer
 # commit keeps its old compiler/vuc (a gate once tested such a copy and failed on features it had).
 if [ ! -x ../compiler/vuc ] || [ -n "$(find ../compiler/rt -newer ../compiler/vuc 2>/dev/null | head -1)" ] \
@@ -21,9 +25,9 @@ fi
 export VU_REAL="$PWD/../vu"
 export VU_CACHE=${VU_CACHE-$HOME/.cache/vu-gate}
 jobs=${GATE_JOBS:-$(nproc)}
-# the gate runs suites side by side already: the suites that would run their own parts side by side
-# (CI uses that) run them one at a time here
-export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-1} VU_FETCH_JOBS=${VU_FETCH_JOBS:-1} VU_DIFF_JOBS=${VU_DIFF_JOBS:-1}
+# Fetch shares the machine with other suites. The build-heavy workers
+# are sized after suite selection below.
+export VU_FETCH_JOBS=${VU_FETCH_JOBS:-1}
 # the two longest suites run as this many shards each, so they don't finish long after the rest
 shards=${GATE_SHARDS:-8}
 out=$(mktemp -d); stamp="$out/stamp"; : > "$stamp"
@@ -36,7 +40,9 @@ if [ -n "$VU_CACHE" ]; then
   if [ "$(cat "$VU_CACHE/system" 2>/dev/null)" != "$sys" ]; then
     find "$VU_CACHE" -mindepth 1 -delete; echo "$sys" > "$VU_CACHE/system"
   fi
-  t=$SECONDS; r=$(VU="$VU_REAL" ./prebuild.sh 2>&1); echo "prebuild.sh: $(echo "$r" | tail -1) [$((SECONDS - t)) s]"
+  if [ -z "$GATE_SUITES" ] || [ "${GATE_PREBUILD:-0}" = 1 ]; then
+    t=$SECONDS; r=$(VU="$VU_REAL" ./prebuild.sh 2>&1); echo "prebuild.sh: $(echo "$r" | tail -1) [$((SECONDS - t)) s]"
+  fi
   export VU_RECORD="$out/builds.list" VU="$PWD/vu_record.sh"
 fi
 
@@ -50,21 +56,52 @@ suite() {
 }
 export -f suite; export out
 
-# side by side, longest first (times from a gate on 2 cores)
-sharded=(run_differential.sh run_targeted.sh)
-together=()
+# side by side, longest first (times from gates on a 10-core M1 Max, tests/gate_times.tsv): run_split.sh
+# first (it runs its programs on every core, then checks that take minutes on one), then the shards of
+# the suites that check one program after another
+sharded=(run_differential.sh run_targeted.sh run_loops.sh run_tile.sh)
+# These additional suites run whole locally and accept shards in CI.
+shardable=("${sharded[@]}" run_split.sh run_arm64.sh)
+together=(run_split.sh)
 for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
-together+=(run_arm64.sh run_fmt.sh run_loops.sh run_tile.sh run_selfhost.sh run_macos.sh run_json.sh
+together+=(run_cli.sh run_selfhost.sh run_fmt.sh run_arm64.sh run_macos.sh run_json.sh
           run_zlib.sh run_zstd.sh run_debug.sh run_re.sh run_re_inner.sh run_modules.sh run_tests.sh run_ffi.sh run_crypto.sh run_text.sh run_path.sh
-          run_cli_std.sh run_pkg.sh run_cli.sh run_tools.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_split.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_pure.sh)
+          run_cli_std.sh run_scan.sh run_pkg.sh run_tools.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_pure.sh)
 # alone: servers and clients over real sockets, threads, memory and timing measurements
-alone=(run_net.sh run_tls.sh run_http.sh run_web.sh run_h2.sh run_ws.sh run_pg.sh run_pg_hostile.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh run_mt.sh run_memory.sh run_speedup.sh run_memo.sh)
-printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
+alone=(run_net.sh run_tls.sh run_http.sh run_web.sh run_h2.sh run_ws.sh run_pg.sh run_pg_hostile.sh run_workloads.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh run_mt.sh run_memory.sh run_auto_workloads.sh run_tool_speed.sh run_cold.sh run_speedup.sh run_memo.sh)
+# GATE_SUITES: only the units named (a sharded suite's shards as NAME@IofN, or NAME for the suite whole)
+if [ -n "$GATE_SUITES" ]; then
+  pick() { local u; for u in "$@"; do case " $GATE_SUITES " in *" $u "*) echo "$u" ;; esac; done; }
+  # (a sharded suite's shards as named, in any number; named whole, it runs as one unit, SHARD unset)
+  sh_units=$(for u in $GATE_SUITES; do for s in "${shardable[@]}"; do case "$u" in ("$s"|"$s@"*of*) echo "$u" ;; esac; done; done)
+  # Whole shardable suites are already in sh_units. Never launch two
+  # copies writing the same result file when a plan requests one whole.
+  whole=()
+  for s in "${together[@]}"; do
+    case " ${shardable[*]} " in *" ${s%@*} "*) continue ;; esac
+    whole+=("$s")
+  done
+  together=($(pick "${whole[@]}") $sh_units); alone=($(pick "${alone[@]}"))
+  unknown=$(for u in $GATE_SUITES; do case " ${together[*]} ${alone[*]} " in (*" $u "*) ;; (*) echo "$u" ;; esac; done)
+  [ -z "$unknown" ] || { echo "GATE FAILED: GATE_SUITES names no suite of the gate: $unknown"; exit 1; }
+fi
+# Give build-heavy suites the spare cores of a lightly loaded part.
+# Honour explicit overrides and keep each at one worker in a full local gate.
+workers=1
+if (( ${#together[@]} > 0 && jobs > ${#together[@]} )); then
+  workers=$((jobs / ${#together[@]}))
+fi
+export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-$workers} VU_DIFF_JOBS=${VU_DIFF_JOBS:-$workers}
+[ ${#together[@]} -gt 0 ] && printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
 # a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
-for s in "${sharded[@]}"; do
+for s in "${shardable[@]}"; do
+  units=(); for u in "${together[@]}"; do [ "${u%@*}" = "$s" ] && [ "$u" != "$s" ] && units+=("$u"); done
+  [ ${#units[@]} -gt 0 ] || continue
   rc=0; t=0; a=0; b=0; c=0
-  for i in $(seq 1 "$shards"); do
-    f="$out/$s@${i}of$shards"
+  for u in "${units[@]}"; do
+    f="$out/$u"
+    # Preserve skip evidence for GATE_NO_SKIPS even when counts are folded.
+    if grep -a -q -E '^[0-9]+ passed.*skipped' "$f.log"; then echo "skipped: $u"; fi
     grep -a -v -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null
     last=$(grep -a -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null | tail -1)
     set -- $(echo "$last" | grep -oE '[0-9]+' | tr '\n' ' ') 0 0 0
@@ -77,13 +114,14 @@ for s in "${sharded[@]}"; do
   else echo "$a passed, $b failed" >> "$out/$s.log"; fi
   echo $rc > "$out/$s.rc"; echo $t > "$out/$s.t"
 done
-for s in "${alone[@]}"; do suite "$s"; done
+for s in ${alone[@]+"${alone[@]}"}; do suite "$s"; done
 
 fail=0
 for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run_differential.sh run_debug.sh run_modules.sh \
-         run_text.sh run_net.sh run_memory.sh run_ffi.sh run_tls.sh run_http.sh run_web.sh run_mt.sh \
-         run_crypto.sh run_re.sh run_re_inner.sh run_path.sh run_cli_std.sh run_fmt.sh run_tools.sh run_pkg.sh run_pg.sh run_pg_hostile.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh \
+         run_text.sh run_net.sh run_memory.sh run_auto_workloads.sh run_tool_speed.sh run_cold.sh run_ffi.sh run_tls.sh run_http.sh run_web.sh run_mt.sh \
+         run_crypto.sh run_re.sh run_re_inner.sh run_path.sh run_cli_std.sh run_scan.sh run_fmt.sh run_tools.sh run_pkg.sh run_pg.sh run_pg_hostile.sh run_workloads.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh \
          run_ws.sh run_h2.sh run_loops.sh run_tile.sh run_zlib.sh run_zstd.sh run_arm64.sh run_macos.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_split.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_speedup.sh run_memo.sh run_pure.sh; do
+  [ -n "$GATE_SUITES" ] && [ ! -f "$out/$s.rc" ] && continue   # (not in this part)
   r=$(tr -d '\0' < "$out/$s.log" 2>/dev/null); rc=$(cat "$out/$s.rc" 2>/dev/null || echo 1); t=$(cat "$out/$s.t" 2>/dev/null)
   if [ $s = run_selfhost.sh ]; then
     echo "$s: $(echo "$r" | tail -1) [$t s]"; echo "$r" | grep -a '^FAIL'
@@ -91,7 +129,14 @@ for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run
     continue
   fi
   echo "$s: $(echo "$r" | grep -a -E '^[0-9]+ (passed|identical)' | tr '\n' ' ') (exit $rc) [$t s]"
-  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 '^FAIL' | head -20; }
+  # GATE_NO_SKIPS=1 (CI's gate, where every tool is installed): a suite that skipped itself or ran only
+  # a smoke test, for want of a tool or a reference, fails
+  if [ "${GATE_NO_SKIPS:-0}" = 1 ] && echo "$r" | grep -a -q -E '^[0-9]+ passed.*skipped|^skipped:|smoke test only'; then
+    fail=1; echo "  FAIL: skipped (GATE_NO_SKIPS): $(echo "$r" | grep -a -E 'skipped|smoke test only' | head -2 | tr '\n' ' ')"
+  fi
+  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 -E '^(FAIL|BAD|WARN)' | head -20
+    # (a suite that failed without saying FAIL, a script's exception: its last lines, else nothing shows)
+    echo "$r" | grep -a -q -E '^(FAIL|BAD|WARN)' || echo "$r" | tail -12 | cut -c1-300 | sed 's/^/  | /'; }
 done
 if [ -n "$VU_CACHE" ]; then
   # the next gate replays what this one built; entries this one didn't use go
