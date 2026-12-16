@@ -37,6 +37,14 @@ cycles, 0.612G -> 0.532G instructions (Rust: 0.553G, 0.146G); bench/nlstore/thre
 instructions. Tests 5883 (sibling declarations, a copy written from a run-time value) and 5884 (a
 sibling's literal write large enough to overflow a product: still checked, the same panic).
 
+Measured on the way, nothing changed: bench/workloads/vm (a match-in-a-loop interpreter) against a Rust
+twin, 0.371G vs 0.383G cycles; bench/workloads/sortrecs against a Rust twin, 1.08G vs 1.65G cycles,
+but 130 MB vs 83 MB peak (a sort by a key copies the whole list to put it in order). Putting the
+elements in order in place, along the permutation's cycles, took a key sort of 600,000 72-byte
+records from 113 to 71 MB but 7-9% more cycles (random reads and writes, a prefetch one step ahead
+didn't help), and the whole program's peak stayed at 130 MB: dropped. -O2 instead of -O3 for builds:
+7% less C compiler time on bench/lib/json, not worth its slower code.
+
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
 | loop over 400,000 small Ints, 100,000 times | before | after |
