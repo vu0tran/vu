@@ -7,6 +7,18 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A let list of Str literals lives on the stack (roman from bench/llm: -11% cycles)
+
+Lists on the stack (stack_list_ok, c4_stmt.vu) took plain elements only, so roman's `to_roman`
+(`let syms = ["M", "CM", ...]`) made its 13 numerals on the heap at every call. A `let` list whose
+elements are all Str literals is never written, and literals are never freed: it now sits on the
+stack under the same rules for its uses (a list moved whole, or used any other way, stays on the
+heap). roman: 0.638G -> 0.566G cycles (Rust 0.461G).
+
+Attack test 5904: an element returned and appended to by the caller, pushed into a list that
+outlives the function, used as a map key, the list made in each frame of a recursion and each pass
+of a loop, one moved whole, one passed to a read-only parameter; Python model, sanitizers clean.
+
 ## Lists swapped with each other keep their element ranges (life from bench/llm: -9% cycles)
 
 `elem_facts` (c4_stmt.vu) knows the range of every element of a list made from literals and only

@@ -13148,6 +13148,7 @@ VU_FN VU_CLONE bool fn_stack_list_ok(T_G *restrict v_g, T_Node *restrict v_b, in
 VU_FN int64_t fn_stack_count(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE int64_t fn_rs_count(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN vu_str fn_stack_elem_type(T_G *restrict v_g, vu_str *restrict v_ty, L_S_Node *restrict v_elems);
+VU_FN bool fn_stack_strs(T_Node *restrict v_st);
 VU_FN VU_CLONE bool fn_stack_uses_ok(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_w);
 VU_FN VU_CLONE bool fn_stack_let(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_ty);
 VU_FN void fn_rs_call(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_buf, int64_t v_cnt);
@@ -180373,4 +180374,4 @@ VU_FN VU_CLONE bool fn_spare_uses(T_G *restrict v_g, T_Node *restrict v_e, vu_st
     #line 18791 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1159096157 */
+#include "vuc_seed_tail.h" /* 1571286636 */

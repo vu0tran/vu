@@ -26596,6 +26596,7 @@ fn stack_list_ok(var g: G, b: Node, i: Int) -> Bool:
     else:
       for x in e.kids: elems.push(copy_node(x))
     et = stack_elem_type(&g, st.ty, elems)
+    if et == "" and stack_strs(st): et = "Str"
   if et == "": return false
   # (each list at most 1 KB, and the function's together within its budget)
   let bytes = n * csize(g, et)
@@ -26645,6 +26646,16 @@ fn stack_elem_type(var g: G, ty: Str, elems: [Node]) -> Str:
   if et == "Int" or et == "Float" or et == "Byte" or et == "Bool": return et
   if tkind(g, et) == "struct" and is_copy(g, et): return et
   return ""
+
+# let w = [Str literals]: never written (a let), and literals are never freed, so the elements may sit
+# on the stack too (bench/llm roman's to_roman made its 13 numerals on the heap at every call)
+fn stack_strs(st: Node) -> Bool:
+  if st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]"): return false
+  let e = st.kids[0]
+  if e.k != "list" or e.kids.len == 0: return false
+  for x in e.kids:
+    if not (x.k == "str" and all_text(x)): return false
+  return true
 
 fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
   # (w = [n elements] or w = f(...) of n (rs_count): the elements written into w's own (stack_assign))
@@ -26703,7 +26714,8 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
   else:
     for x in e.kids: elems.push(copy_node(x))
-  let et = stack_elem_type(&g, n.ty, elems)
+  var et = stack_elem_type(&g, n.ty, elems)
+  if et == "" and stack_strs(n): et = "Str"
   if et == "": return false
   let cnt = stack_count(g, e)
   let bytes = cnt * csize(g, et)
