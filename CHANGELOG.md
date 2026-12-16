@@ -7,6 +7,22 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A Str-key map's header is 104 bytes, not 128 (1M maps of 3 entries: 471 -> 448 MB)
+
+Three fields of the map header (`ctrl`, `ord`, `grow`) belong to the Int-key layout (rt/map_io.c);
+the Str-key maps carried them unused. Without them (c5_build.vu, the map typedefs):
+
+| | before | after |
+|---|---|---|
+| examples/json.vu on the generated 289 MB document, peak | 2166 MB | 2093 MB |
+| same, cycles | 6.70G | 6.63G |
+| 1M maps of 3 entries in a `[Json]`-like enum, peak | 471 MB | 448 MB |
+| 1M maps of 6 entries in a `[{Str: Int}]`, peak | 638 MB | 589 MB |
+
+Two attempts dropped: a first room of 2 entries (JSON 2166 -> 2054 MB, but maps of 3 entries 7%
+slower and no smaller), and an unsigned `%` where the left side is never negative (bench/design
+tmpstruct 12% faster, tmplist 13% slower; clang orders the unsigned remainders into a longer chain).
+
 ## Small Str-key maps grow 4, 8, 12 entries (a 289 MB JSON tree: 2378 -> 2166 MB)
 
 A `{Str: V}` map's entries grew from room for 4 straight to 12, so a map of 5 to 8 entries (a JSON
