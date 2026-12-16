@@ -1,0 +1,13 @@
+# attack: a sum over a list passed to a function overflows on its last term: the tried copy's size check fails, the checked rerun stops at the addition
+# expect: panic integer overflow
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..999: xs.push(9000000000000000)
+  xs.push(9223372036854775807)
+  print("{xs.len}")
+  print("{total(xs)}")

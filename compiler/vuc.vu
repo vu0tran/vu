@@ -23545,6 +23545,10 @@ fn spec_name_ok(tok: Str) -> Bool:
   if tok.startswith("VU_GPF"): return true
   if tok.startswith("vu_rp") or tok.startswith("VU_RPF"): return true
   if tok.startswith("vu_vf") or tok == "vu_len" or tok == "vu_imin" or tok == "vu_imax" or tok == "vu_fmin" or tok == "vu_fmax": return true
+  # (a load from an [Int] kept narrow at an index already shown in range: a for-each's element, or a
+  # hoisted index. Without it a summing loop over a narrowed list's 8-byte copy was never tried:
+  # `for x in xs: s += x` checked each addition, 2.06G instructions to 1.04G)
+  if tok == "vu_nat": return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
 fn spec_call_ok(tok: Str) -> Bool:

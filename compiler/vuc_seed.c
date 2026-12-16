@@ -180021,4 +180021,4 @@ VU_FN bool fn_spare_let(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restric
     #line 18784 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 798689082 */
+#include "vuc_seed_tail.h" /* 3337602568 */

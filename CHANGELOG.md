@@ -7,7 +7,7 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## Sums over a narrow [Int] are checked once, not per element (2.2-5.3x on big lists of small numbers)
+## Sums over a list passed to a function are checked once, not per element (2x; 2.2-5.3x on big lists of small numbers)
 
 A big `[Int]` whose values fit in 1, 2 or 4 bytes is kept that narrow, and a loop that reads it is
 made in a copy for each width (nl_versions). In such a copy the elements' range is now known (the
@@ -16,8 +16,15 @@ width's signed range, `nl_elem_range` in c4_stmt.vu), so the accumulator proof (
 starts, that the start plus the passes times the largest term fits in an Int, and then adds without
 checks (and multiplies without them: two 4-byte elements' product is under 2^62). When the check
 fails (a start near the largest Int, a sum that really overflows) the loop runs checked as before and
-stops at the same operation with the same message. Lists of 8 bytes, and lists the loop changes,
-are as before.
+stops at the same operation with the same message. Lists the loop changes are as before.
+
+**The 8-byte copy is tried too.** A loop over an [Int] passed to a function is made in copies for the
+list's widths, and the 8-byte one (every list under 2^20 elements) checked each addition: its tried
+copy (adds without checks, keeps the largest term, checks once after) was thrown away because it read
+through `vu_nat`, a load at an index already known in range that the tried copies' list of allowed
+calls lacked. Now allowed: `fn total(xs: [Int])` with `for x in xs: s += x`, 4,096 elements 100,000
+times, 2.06G -> 1.04G instructions, 0.42G -> 0.22G cycles (the same loop in C, checked: 0.42G;
+unchecked: 0.11G). A loop that fails its check once is never tried again, as before.
 
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
@@ -32,12 +39,16 @@ of 2^20 elements or more (or ones that look like node ids) are kept narrow, so s
 unchanged. Not done: a sum over an 8-byte list still checks each addition (bench/design/tmplist and
 hof's 7-11% more cycles than Rust are those checks).
 
-Attacks: tests/targeted/5879_narrow_list_sums.vu (sums, differences and products at all three
+Attacks: tests/targeted/5881_tried_sum_list_param.vu (small sums tried and passing first, then terms
+of 2^62 that fail the size check and are rerun checked, starts at both ends of Int) and
+5882_tried_sum_list_overflow.vu (a sum that overflows on its last term: the same panic);
+tests/targeted/5879_narrow_list_sums.vu (sums, differences and products at all three
 widths, starts near both ends of Int that fail the check and run checked, empty and literal lists;
 each width's copy confirmed reached) and 5880_narrow_sum_overflow.vu (a product sum over a 4-byte
 list that overflows: the same panic as before). Both outputs equal the old compiler's and a Python
 model's. Round 1 found two mistakes of mine in the test (sums that overflow in the test's own
-arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2089 passed.
+arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2091 passed; 135 programs of bench/ and examples/ the same output,
+no instruction change past 4.3% (snt, a 0.03-second program) but tasks_skew's usual swing.
 
 ## Big lists and maps on macOS keep no stale pages (bench/interleave/mp 1216 -> 880 MB peak, bench/design/par_map 164 -> 124, as Rust's)
 
