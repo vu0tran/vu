@@ -1,0 +1,43 @@
+# attack: stable merging of adjacent runs, ties across both cuts, mixed ownership,
+# embedded NULs, reversed ordering and fallback after a late second descent
+# expect: output 0
+type Item:
+  id, key: Int
+  name: Str
+  data: [Int]
+
+fn check(n: Int, cut: Int, rev: Bool, mode: Int) -> Int:
+  var rows: [Item] = []
+  var names: [Str] = []
+  for i in 0..n:
+    var key = (i if i < cut else i - cut) / 3
+    if mode == 1: key = i / 3
+    if mode == 2 and i == n - 1: key = -1
+    if mode == 3: key = (i * 31) % 17
+    if mode == 4:
+      key = i / 3
+      if i >= cut: key -= 2
+    if rev: key = -key
+    let name = "å\0{500000 + key}"
+    names.push(name + "")
+    rows.push(Item(i, key, name, [i]))
+  var refrows = [Item(x.id, x.key, x.name + "", [x.id]) for x in rows]
+  refrows.sort(by: fn(a, b) => a.key < b.key, reverse: rev)
+  names.sort(reverse: rev)
+  var errors = 0
+  for kind in 0..3:
+    var got = [Item(x.id, x.key, x.name + "", [x.id]) for x in rows]
+    if kind == 0: got.sort(key: fn(x) => x.key, reverse: rev)
+    elif kind == 1: got.sort(key: fn(x) => x.name, reverse: rev)
+    else: got.sort(key: fn(x) => "prefix" + x.name, reverse: rev)
+    for i in 0..n:
+      if got[i].id != refrows[i].id or got[i].data[0] != refrows[i].id or names[i] != refrows[i].name: errors += 1
+  return errors
+
+fn main():
+  var errors = 0
+  for n in [2, 63, 64, 65, 129, 4097]:
+    for cut in [1, n / 2, n - 1]:
+      for rev in [false, true]:
+        for mode in 0..5: errors += check(n, cut, rev, mode)
+  print("{errors}")

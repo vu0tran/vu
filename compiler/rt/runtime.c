@@ -4923,12 +4923,60 @@ static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix) 
     memcpy(a, buf, (size_t)n * sz);
     free(buf);
 }
+/* One sorted batch followed by another needs only a stable merge. Keys
+   are either Str headers (possibly fields of the rows) or vu_kix entries
+   whose numeric keys already reflect reverse. Stop at the second descent
+   without touching any row, so random inputs quickly fall back to radix. */
+static inline bool vu_run_lt(const char *keys, size_t stride, int64_t i, int64_t j, bool str, bool rev) {
+    if (!str) return ((const vu_kix *)keys)[i].k < ((const vu_kix *)keys)[j].k;
+    const vu_str *a = (const vu_str *)(const void *)(keys + i * stride);
+    const vu_str *b = (const vu_str *)(const void *)(keys + j * stride);
+    return rev ? vu_str_cmp(b, a) < 0 : vu_str_cmp(a, b) < 0;
+}
+static bool vu_merge_runs(void *base, int64_t n, size_t sz, const void *keys, size_t stride, bool str, bool rev) {
+    const char *k = (const char *)keys;
+    int64_t mid = 1;
+    while (mid < n && !vu_run_lt(k, stride, mid, mid-1, str, rev)) mid++;
+    if (mid == n) return true;
+    if (n < 64) return false;
+    for (int64_t i = mid+1; i < n; i++)
+        if (vu_run_lt(k, stride, i, i-1, str, rev)) return false;
+
+    /* Only move the overlapping interval. Equal left keys precede right
+       keys at both boundaries and in the merge itself. */
+    int64_t lo = 0, hi = mid;
+    while (lo < hi) {
+        int64_t m = lo + (hi-lo)/2;
+        if (vu_run_lt(k, stride, mid, m, str, rev)) hi = m;
+        else lo = m+1;
+    }
+    int64_t first = lo;
+    lo = mid; hi = n;
+    while (lo < hi) {
+        int64_t m = lo + (hi-lo)/2;
+        if (vu_run_lt(k, stride, m, mid-1, str, rev)) lo = m+1;
+        else hi = m;
+    }
+    int64_t i = first, j = mid;
+    char *a = (char *)base;
+    size_t bytes = (size_t)(hi-first) * sz;
+    char *buf = (char *)vu_malloc(bytes), *out = buf;
+    while (i < mid && j < hi) {
+        int64_t src = vu_run_lt(k, stride, j, i, str, rev) ? j++ : i++;
+        memcpy(out, a + src * sz, sz);
+        out += sz;
+    }
+    if (i < mid) memcpy(out, a + i * sz, (size_t)(mid-i) * sz);
+    else if (j < hi) memcpy(out, a + j * sz, (size_t)(hi-j) * sz);
+    /* Key fields can alias the input. Finish every comparison before moving it. */
+    memcpy(a + first * sz, buf, bytes);
+    free(buf);
+    return true;
+}
 static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix)))) vu_oom();
-    int64_t s = 1;
-    while (s < n && !(rev ? VU_LT_STR(a[s - 1], a[s]) : VU_LT_STR(a[s], a[s - 1]))) s++;
-    if (s == n) return;   /* already in order */
+    if (vu_merge_runs(a, n, sizeof(*a), a, sizeof(*a), true, rev)) return;
     int64_t *ix = vu_order_strs(a, n, rev);
     vu_apply_order(a, n, sizeof(vu_str), ix);
     free(ix);
@@ -4945,7 +4993,7 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
         p[i].i = i;
         if (i && p[i].k < p[i - 1].k) sorted = false;
     }
-    if (!sorted) {
+    if (!sorted && !vu_merge_runs(base, n, sz, p, sizeof(*p), false, false)) {
         vu_radix_kix(p, p + n, n, false);
         int64_t *ix = (int64_t *)p;
         for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
@@ -5002,9 +5050,11 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
     char *a = (char *)base;
     for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
-    int64_t *ix = vu_order_strs(keys, n, rev);
-    vu_apply_order(base, n, sz, ix);
-    free(ix);
+    if (!vu_merge_runs(base, n, sz, keys, sizeof(*keys), true, rev)) {
+        int64_t *ix = vu_order_strs(keys, n, rev);
+        vu_apply_order(base, n, sz, ix);
+        free(ix);
+    }
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
     free(keys);
 }
@@ -5015,6 +5065,7 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
 static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
+    if (vu_merge_runs(base, n, sz, (char *)base + off, sz, true, rev)) return;
     vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
     char *a = (char *)base + off;
     for (int64_t i = 0; i < n; i++) {
