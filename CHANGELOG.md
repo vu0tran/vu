@@ -42,6 +42,23 @@ changed here. A scan of the benchmarks (bench/mem, lib, workloads, design; one t
 change in cycles or memory past noise. Test 5898: maps grown across each step, with removals and
 re-inserts (Python model).
 
+## A big string sort holds 24 MB less: its copy goes in the radix keys' block (sorting 1M Strs, 116 -> 93 MB)
+
+Sorting Strs by radix (xs.sort() of a [Str], sort(key:) by a Str, a Str field or a number on records
+of up to 24 bytes) builds a block of keys, 32 bytes an element, and writes the order over its front
+(8 bytes an element). The elements were then copied into that order through a block of their own
+while the keys' block was still held: 56 bytes an element at once. The copy now goes in the keys'
+block past the order, which it fits (24 bytes an element left). The first part of bench/lib/sort
+(1M Strs built and sorted): 116 -> 93 MB peak, the same cycles. The whole of bench/lib/sort stays
+at 162 MB (Rust 141): its peak is the sort of 1M 40-byte records later on, by key (one block of 48
+bytes an element) and by comparison (a merge buffer the list's size).
+
+Tried and dropped: those two. Records wider than 24 bytes moved by cycles in place (only the keys'
+block held) took the program to 154 MB but 3.5% more cycles there and in bench/workloads/sortrecs;
+a merge sort with a buffer half the list's size (as Rust's past 8 MB) didn't lower the peak and was
+8% slower. Test 5897: Str sorts forward and reversed, a computed Str key, a Str field key and an Int
+key on 8-byte records, on 3,000 to 20,000 elements, against a Python model; sanitizers clean.
+
 ## Sums over a list passed to a function are checked once, not per element (2x; 2.2-5.3x on big lists of small numbers)
 
 A big `[Int]` whose values fit in 1, 2 or 4 bytes is kept that narrow, and a loop that reads it is
