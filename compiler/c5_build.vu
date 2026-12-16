@@ -6817,10 +6817,13 @@ fn memo_pass(var g: G, items: [Node]):
   for name, why in mw:
     if why == "" and (train or name in g.memo_picks): names.push(name + "")
   names.sort()
+  # (each signature's C name, read once: the last signature of a name wins, as a scan of all of them per
+  # name did, at 26 ms of vlint's build)
+  var sig_at: {Str: Int} = {}
+  if names.len > 0:
+    for i in 0..g.sigs.len: sig_at[c_fn_name(g.sigs[i])] = i
   for name in names:
-    var si = -1
-    for i in 0..g.sigs.len:
-      if c_fn_name(g.sigs[i]) == "fn_" + name: si = i
+    let si = sig_at.get("fn_" + name, -1)
     if si < 0: continue
     let sig = g.sigs[si] + ""
     let head = " fn_" + name + "("
@@ -7245,15 +7248,33 @@ fn memo_str_rec(e: Node, name: Str, ps: [Param], sk: [Int]) -> Bool:
 
 # The program's functions (named fn items with a body) and the functions of the program each calls by
 # name, once each: the call graph memo_cycle walks.
+# (each function's walk on its own, in parallel past PAR_MIN of them: 46 ms of vlint's build in order)
 fn memo_calls(g: G, items: [Node]) -> {Str: [Str]}:
-  var out: {Str: [Str]} = {}
+  var names: [Str] = []
+  var bodies: [Int] = []
   for name, fi in g.fns:
     if fi.item < 0 or fi.item >= items.len or items[fi.item].k != "fn" or items[fi.item].kids.len < 2: continue
-    var seen: {Str: Bool} = {}
+    names.push(name + "")
+    bodies.push(fi.item)
+  var res: [[Str]] = []
+  for i in 0..names.len: res.push([])
+  if names.len < PAR_MIN:
+    for i in 0..names.len: res[i] = memo_calls_of(g, items[bodies[i]].kids[1])
+  else:
+    par for i in 0..names.len:
+      res[i] = memo_calls_of(g, items[bodies[i]].kids[1])
+  var out: {Str: [Str]} = {}
+  for i in 0..names.len:
     var cs: [Str] = []
-    memo_call_names(g, items[fi.item].kids[1], &seen, &cs)
-    out[name] = cs
+    swap(&cs, &res[i])
+    out[names[i]] = cs
   return out
+
+fn memo_calls_of(g: G, body: Node) -> [Str]:
+  var seen: {Str: Bool} = {}
+  var cs: [Str] = []
+  memo_call_names(g, body, &seen, &cs)
+  return cs
 
 fn memo_call_names(g: G, e: Node, var seen: {Str: Bool}, var cs: [Str]):
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name":
