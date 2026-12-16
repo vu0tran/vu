@@ -10983,12 +10983,12 @@ fn lix_fn_shape(g: G, f: Node, name: Str) -> Str:
   if last.k != "return" or last.kids.len != 1: return ""
   let miss = lix_lit(last.kids[0], "", rt)
   if miss == "": return ""
-  var lp = copy_node(b.kids[0])
+  var lp = pm_loop_of(b.kids[0])
   if lp.k == "each":
     if lp.kids[0].k != "name" or lp.name2 != "": return ""
     lp = lix_each_range(lp, -1)
   let m = lix_search(lp)
-  if m.edge != "": return ""
+  if m.edge != "" and row != "Str": return ""
   if m.column != "":
     if not (row in g.structs) or is_n32(g, row, m.column): return ""
     let key = struct_field(g, row, m.column)
@@ -11000,7 +11000,7 @@ fn lix_fn_shape(g: G, f: Node, name: Str) -> Str:
   if th.kids.len != 1 or th.kids[0].k != "return" or th.kids[0].kids.len != 1: return ""
   let hit = lix_lit(th.kids[0].kids[0], lp.name, rt)
   if hit == "": return ""
-  return "{li}|{xi}|" + hit + "|" + m.column + "|" + miss
+  return "{li}|{xi}|" + hit + "|" + m.column + "|" + m.edge + "|" + miss
 
 fn lix_prepare(var g: G, items: [Node]):
   var found: {Str: Str} = {}
@@ -11021,7 +11021,7 @@ fn lix_call_match(g: G, e: Node) -> LixM:
   let la = e.kids[1 + (int(parts[0]) else 0)].kids[0]
   let xa = e.kids[1 + (int(parts[1]) else 0)].kids[0]
   if la.k != "name" or not lix_simple(xa): return lix_no()
-  return LixM(true, la.name + "", copy_node(xa), "", parts[3] + "")
+  return LixM(true, la.name + "", copy_node(xa), parts[4] + "", parts[3] + "")
 
 # The call as written while the index is off, else the index's answer (CT("", "") when e isn't one)
 fn lix_call(var g: G, e: Node, expect: Str) -> CT:
@@ -11051,12 +11051,13 @@ fn lix_call(var g: G, e: Node, expect: Str) -> CT:
   if et == "Str": xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
   let rt = g.fns[e.kids[0].name].ret + ""
   var search = lix_fn(et)
+  if m.edge != "": search = "vu_lix_" + m.edge
   var layout = ""
   if m.column != "":
     g.lix_rows[row] = true
     search += "_field"
     layout = "sizeof(*" + lp + "->data), __builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + "), "
-  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " int64_t " + pv + " = " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + layout + xv + "); " + pv + " >= 0 ? " + parts[2].replace("$p", pv) + " : " + parts[4] + "; }})"
+  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " int64_t " + pv + " = " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + layout + xv + "); " + pv + " >= 0 ? " + parts[2].replace("$p", pv) + " : " + parts[5] + "; }})"
   let fx = bw_end(&g, m.x, xb, find, rt)
   let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
   rep_note(&g, "calls of " + e.kids[0].name + " on " + m.list + " look in its index once that pays")

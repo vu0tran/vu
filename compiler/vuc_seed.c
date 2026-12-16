@@ -7224,37 +7224,86 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
+typedef struct {
+    uint32_t *wide;
+    uint32_t mask;
+    int width;
+    uint32_t head[256], next[];
+} vu_edge;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
-    free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys);
+    for (int i = 0; i < 2; i++) if (ix->edge[i]) {
+        free(ix->edge[i]->wide);
+        free(ix->edge[i]);
+    }
+    free(ix->slot); free(ix->keys);
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
     vu_lix_clear(ix);
 }
-/* Stable byte buckets. The first 256 slots are heads, the remaining
-   n slots are links. Reverse insertion preserves first-match semantics. */
+/* Paths often share a leading directory or an extension. If even the byte
+   buckets have scanned eight list lengths for longer queries, hash up to
+   32 bytes of the next query's prefix or suffix. Keep the byte buckets for
+   shorter queries. Both chains preserve list order and verify the full key. */
+static inline uint32_t vu_edge_hash(const vu_str *s, int tail, int width, uint32_t mask) {
+    return (uint32_t)vu_fhash(s->data + (tail ? s->len - width : 0), (size_t)width) & mask;
+}
+static void vu_edge_widen(vu_edge *e, const vu_str *a, int64_t n, int tail, int width) {
+    e->width = -1; /* do not retry a failed allocation on every search */
+    uint32_t slots = 1;
+    while (slots < (uint64_t)n) slots <<= 1; /* lix_init limits n to < INT32_MAX */
+    if ((uint64_t)slots + (uint64_t)n > SIZE_MAX / sizeof(uint32_t)) return;
+    uint32_t *p = (uint32_t *)calloc((size_t)slots + (size_t)n, sizeof(*p));
+    if (!p) return;
+    for (int64_t j = n; j-- > 0;) if (a[j].len >= width) {
+        uint32_t h = vu_edge_hash(&a[j], tail, width, slots - 1);
+        p[slots + (size_t)j] = p[h];
+        p[h] = (uint32_t)(j+1);
+    }
+    e->wide = p;
+    e->mask = slots - 1;
+    e->width = width;
+}
 static int64_t vu_edge_search(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x, int tail) {
     if (!x->len) return n ? 0 : -1;
-    uint32_t *p = ix->edge[tail];
-    if (!p && ix->scans[tail] >= 4*n && (uint64_t)n < SIZE_MAX/4 - 256) {
-        p = calloc(256 + (size_t)n, sizeof(*p));
-        if (p) {
-            ix->edge[tail] = p;
+    vu_edge *e = ix->edge[tail];
+    int64_t *work = &ix->scans[tail];
+    if (!e && *work >= 4*n && (uint64_t)n <= (SIZE_MAX - sizeof(*e))/sizeof(uint32_t)) {
+        e = (vu_edge *)calloc(1, sizeof(*e) + (size_t)n * sizeof(uint32_t));
+        *work = e ? 0 : -1;
+        if (e) {
+            ix->edge[tail] = e;
             for (int64_t j = n; j-- > 0;) if (a[j].len) {
                 unsigned k = a[j].data[tail ? a[j].len - 1 : 0];
-                p[256+j] = p[k];
-                p[k] = (uint32_t)(j+1);
+                e->next[j] = e->head[k];
+                e->head[k] = (uint32_t)(j+1);
             }
         }
     }
-    unsigned k = x->data[tail ? x->len - 1 : 0];
-    for (int64_t j = p ? (int64_t)p[k]-1 : 0; j >= 0 && j < n;
-         j = p ? (int64_t)p[256+j]-1 : j+1) {
-        if (!p && ix->scans[tail] < 4*n) ix->scans[tail]++;
-        if (tail ? vu_endswith(&a[j], x) : vu_startswith(&a[j], x)) return j;
+    if (!e) {
+        int64_t j = 0;
+        while (j < n && !(tail ? vu_endswith(&a[j], x) : vu_startswith(&a[j], x))) j++;
+        if (*work >= 0) *work += j < n ? j+1 : n;
+        return j < n ? j : -1;
     }
-    return -1;
+    if (!e->width && *work >= 8*n && x->len > 1)
+        vu_edge_widen(e, a, n, tail, x->len < 32 ? (int)x->len : 32);
+    if (e->wide && x->len >= e->width) {
+        uint32_t h = vu_edge_hash(x, tail, e->width, e->mask);
+        const uint32_t *links = e->wide + (size_t)e->mask + 1;
+        for (uint32_t i = e->wide[h]; i; i = links[i-1])
+            if (tail ? vu_endswith(&a[i-1], x) : vu_startswith(&a[i-1], x)) return i-1;
+        return -1;
+    }
+    unsigned k = x->data[tail ? x->len - 1 : 0];
+    int64_t cost = 0, hit = -1;
+    for (uint32_t i = e->head[k]; i; i = e->next[i-1]) {
+        cost++;
+        if (tail ? vu_endswith(&a[i-1], x) : vu_startswith(&a[i-1], x)) { hit = i-1; break; }
+    }
+    if (!e->width && n >= 128 && x->len > 1 && *work < 8*n) *work += cost;
+    return hit;
 }
 static int64_t vu_lix_startswith(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x) {
     return vu_edge_search(ix, a, n, x, 0);
@@ -180156,4 +180205,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2859512081 */
+#include "vuc_seed_tail.h" /* 1620247811 */
