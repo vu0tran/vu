@@ -3818,15 +3818,25 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   var nlf: [Bool] = []
   var total = 0
   var nnl = 0
+  var iis: [Int] = []
   for qi in 0..n0:
     let ii = g.fns[g.fn_queue[qi]].item
+    iis.push(ii)
     var w = 1
     if items[ii].kids.len >= 2 and items[ii].kids[1].ival > 0: w = 1 + lnum(items[ii].kids[1].ival) - lnum(items[ii].line)
     wts.push(w)
     total += w
-    let nl = g.nl_on and items[ii].kids.len >= 2 and pb_nl(g, items[ii].kids[1])
-    nlf.push(nl)
-    if nl: nnl += 1
+    nlf.push(false)
+  # (each body walked on its own, on the pool's threads past PAR_MIN: most have no such let, so each
+  # walk reads the whole body, 27 ms of vlint's build in order)
+  if g.nl_on:
+    if n0 < PAR_MIN:
+      for qi in 0..n0: nlf[qi] = items[iis[qi]].kids.len >= 2 and pb_nl(g, items[iis[qi]].kids[1])
+    else:
+      par for qi in 0..n0:
+        nlf[qi] = items[iis[qi]].kids.len >= 2 and pb_nl(g, items[iis[qi]].kids[1])
+    for qi in 0..n0:
+      if nlf[qi]: nnl += 1
   if total < PB_LINES and not g.pb_all: return 0
   # (the parts: runs of the queue, the first a twentieth (it runs alone, timed, before the others go to
   # the pool); then, last, the functions that may keep a list narrow, if any)

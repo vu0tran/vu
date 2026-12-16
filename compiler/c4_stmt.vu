@@ -11160,23 +11160,27 @@ fn ph_eprint(items: [Node]) -> {Str: Bool}:
       direct[t] = ph_calls_of(items, tis[t], tms[t], &calls[t])
   var idx: {Str: Int} = {}
   for i in 0..names.len: idx[names[i]] = i
-  var changed = true
-  while changed:
-    changed = false
-    for i in 0..names.len:
-      if direct[i]: continue
-      for c in calls[i]:
-        var hit = false
-        if c.startswith("."):
-          let mn = c[1..c.len]
-          if mn in methods:
-            for t in methods[mn]:
-              if direct[idx[t]]: hit = true
-        elif c in idx and direct[idx[c]]: hit = true
-        if hit:
-          direct[i] = true
-          changed = true
-          break
+  # (the callers of each function, then a worklist from the ones that eprint themselves: each call
+  # looked at once, where rounds until nothing changed looked at every call again each round, 16 ms
+  # of vlint's build)
+  var callers: [[Int]] = []
+  for i in 0..names.len: callers.push([])
+  for i in 0..names.len:
+    for c in calls[i]:
+      if c.startswith("."):
+        let mn = c[1..c.len]
+        if mn in methods:
+          for t in methods[mn]: callers[idx[t]].push(i)
+      elif c in idx: callers[idx[c]].push(i)
+  var todo: [Int] = []
+  for i in 0..names.len:
+    if direct[i]: todo.push(i)
+  while todo.len > 0:
+    let t = todo.pop()
+    for i in callers[t]:
+      if not direct[i]:
+        direct[i] = true
+        todo.push(i)
   var out: {Str: Bool} = {}
   for i in 0..names.len: out[names[i]] = direct[i]
   return out

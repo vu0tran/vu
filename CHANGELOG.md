@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Two more serial passes of the build made cheaper (vlint's front end 2-4% faster)
+
+Two more of the passes that run on one thread before code generation:
+- **Which functions may eprint** (`ph_eprint`, for hoisting pure calls): after the parallel walk of
+  each body, the answer was found in rounds, each one looking at every call of every function
+  again until nothing changed (16 ms on vlint). It is now one pass: a list of each function's
+  callers, and a worklist from the functions that eprint themselves, so each call is looked at once.
+  The set is the same: every function that can reach an eprint.
+- **Which functions may keep a list narrow** (`pb_nl`, in the split build's planning): each body was
+  walked in order, and most have no such let, so each walk read the whole body (27 ms). The walks
+  now run on the pool's threads past PAR_MIN functions.
+
+vlint's front end, ten alternating runs each against the build before: median 1,410 ms to 1,380 ms
+(minimum 1,389 ms to 1,356 ms); the `pb_nl` change alone measured 1,401-1,463 ms to 1,376-1,400 ms
+over four. The generated C is byte-identical for vlint (1.32M lines), vgolint (1.36M), vknip
+(468K) and vuc itself (494K). Measured on a loaded Mac.
+
+Tests: targeted 2080/0, text 7860/0. Not run: the full gate (CI runs it).
+
 ## Memoization analysis off the critical path (vlint's front end 5% faster)
 
 Optimized builds decide which pure recursive functions to cache (memo_first_prepare, memo_pass)
