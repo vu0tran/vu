@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Lists a loop only indexes are held in a local header (bench/design/msort 21% fewer instructions, now under Rust's)
+
+A loop whose body only indexes a list (reading elements or writing them) and asks its `.len` now
+works on a local copy of the list's header (data, length, capacity), made before the loop
+(`hdr_hold` in c4_stmt.vu): the elements are where they were, and nothing in such a loop can change
+the header. The C compiler couldn't know that: after any store it can't tell apart from the header
+(a struct or Str element's copy, which it makes as a raw memory copy, or a call), it read the
+header through its pointer again. msort's merge loops read both lists' data and length on every
+pass. Only lists of structs, Strs and Floats: an `[Int]` kept narrow widens on a write and a `[Bool]`
+may be bits, either changing the header. Not in parallel loops, nor in a loop with a closure, a task
+or a struct-of-arrays rewrite; only locals, parameters and loop bindings.
+
+bench/design/msort (a generic merge sort of 1M records, three orders): 2.80 G instructions to 2.21 G,
+0.33 s to 0.27 s (Rust's version: 2.39 G, 0.27 s). Across the 80 programs of examples/ and bench/
+every output is the same; the rest moved within +-3% in instructions, with the C unchanged where
+checked (bench/tune/fill: +1.1% in one run, no held header in its C).
+
+Attack round: 5875_loop_held_lists (a var-parameter merge, Str writes through a call with break and
+continue, nested Float loops writing the same list, list fields of elements grown, a loop that
+pushes to the list it reads, which isn't held). Found nothing. Tests: targeted 2084/0, text 7860/0,
+memo 31/0. Not run: the full gate, run_mt.
+
 ## Every build reads fewer system headers (a small program's C compile 28% faster without the precompiled header, 5% with it)
 
 Every program's C included `<arm_neon.h>` (or `<emmintrin.h>` on x86) for four one-line helpers

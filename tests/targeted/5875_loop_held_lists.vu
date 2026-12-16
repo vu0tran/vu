@@ -1,0 +1,96 @@
+# attack: list headers held in a local copy for loops that only index them: struct, Str and Float lists, a var parameter, nested loops, break and continue, list fields of elements grown, a loop that pushes to the list it reads
+# expect: output 976864782 407 33 4431 40 549755813888 26
+type Rec:
+  key, idx: Int
+
+type Item:
+  key: Int
+  name: Str
+  tags: [Int]
+
+fn merge(var xs: [Rec], var tmp: [Rec], lo: Int, mid: Int, hi: Int):
+  var i = lo
+  var j = mid
+  var k = lo
+  while i < mid and j < hi:
+    if xs[j].key < xs[i].key:
+      tmp[k] = xs[j]
+      j += 1
+    else:
+      tmp[k] = xs[i]
+      i += 1
+    k += 1
+  while i < mid:
+    tmp[k] = xs[i]
+    i += 1
+    k += 1
+  while j < hi:
+    tmp[k] = xs[j]
+    j += 1
+    k += 1
+  for t in lo..hi:
+    xs[t] = tmp[t]
+
+fn msort(var xs: [Rec], var tmp: [Rec], lo: Int, hi: Int):
+  if hi - lo < 2: return
+  let mid = (lo + hi) / 2
+  msort(&xs, &tmp, lo, mid)
+  msort(&xs, &tmp, mid, hi)
+  merge(&xs, &tmp, lo, mid, hi)
+
+fn bump(s: Str) -> Str:
+  return s + "!"
+
+fn main():
+  var rs: [Rec] = []
+  var xs: [Item] = []
+  var seed = 7
+  for i in 0..300:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    rs.push(Rec(seed % 1000, i))
+  var tmp = rs[0..rs.len]
+  msort(&rs, &tmp, 0, rs.len)
+  var h = 0
+  for i in 0..rs.len:
+    h = (h * 31 + rs[i].key + rs[i].idx) % 1000000007
+    xs.push(Item(rs[i].key, "n{i}", [rs[i].idx]))
+  # element fields that are lists change; the outer list's header doesn't
+  for i in 0..xs.len:
+    if xs[i].key % 3 == 0:
+      xs[i].tags.push(xs[i].key)
+  var nt = 0
+  for i in 0..xs.len:
+    nt += xs[i].tags.len
+  # a Str list written through a call, with break and continue
+  var ss: [Str] = []
+  for i in 0..50: ss.push("s{i}")
+  var w = 0
+  while w < ss.len:
+    if w % 4 == 0:
+      w += 1
+      continue
+    if w == 45: break
+    ss[w] = bump(ss[w])
+    w += 1
+  var bangs = 0
+  for s in ss:
+    if s.endswith("!"): bangs += 1
+  # Floats: nested loops over the same list, writes in the inner
+  var fs: [Float] = []
+  for i in 0..20: fs.push(float(i))
+  for a in 0..fs.len:
+    for b in a + 1..fs.len:
+      fs[b] = fs[b] + fs[a] * 0.5
+  let ftot = int(fs[fs.len - 1])
+  # a loop that pushes to the list it reads: not held, and the length it sees grows
+  var grow: [Item] = []
+  grow.push(Item(1, "a", []))
+  var g = 0
+  while g < grow.len and grow.len < 40:
+    grow.push(Item(grow[g].key * 2, "b", []))
+    g += 1
+  # held list a, pushes to list b in the same loop
+  var bl: [Str] = []
+  for q in 0..ss.len:
+    if ss[q].len > 3: bl.push(ss[q])
+  print("{h} {nt} {bangs} {ftot} {grow.len} {grow[grow.len - 1].key} {bl.len}")
