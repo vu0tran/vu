@@ -1789,6 +1789,142 @@ static void vu_md_free(void *p, int k) {
     sp->mnum[k]++;
     VU_POISON(p, sz);
 }
+/* Big buffers on macOS (VU_BG): a list's or map's buffer that grows to VU_BG_MIN bytes or more moves
+   to a slot of its own, VU_BG_SLOT bytes of reserved addresses, where it grows in place from then on
+   (its next pages mapped, nothing copied) up to the slot's size, and whose pages go back to the system
+   when it's freed. macOS's realloc of a big block copies it or moves its pages to a new block and
+   keeps the old one's pages in its cache: three lists of 4M Floats pushed in one loop peaked at 133 MB
+   (96 MB of lists), 95 MB this way; bench/interleave/mp 1216 MB, 880; bench/intent/distinct 226 MB, 156.
+   A slot's first page holds how much of it is mapped; the buffer starts at its second page. A freed
+   slot keeps its pages, for the next big buffer, while the live slots' pages and those kept stay
+   within the most the live slots have had (so the resident peak never grows for them): a loop that
+   builds and drops a big list or map each pass would otherwise fault its pages in afresh each time
+   (45% more cycles in 5878's first loop, bench/tune/fill 17%). Past that they're mapped over (no
+   access: a use after the free faults). Told by its
+   address, as a carved buffer is, by vu_free_any and vu_realloc_any; with carving off (C glue,
+   exported functions) there are none. VU_BG_SLOTS slots at once; past that, and past a slot's size,
+   buffers are the C library's as before. Linux is left to glibc, whose realloc of a big block moves
+   its pages (mremap). */
+#if defined(__APPLE__) && !defined(VU_NO_BG)
+#define VU_BG 1
+#ifndef VU_BG_MIN
+#define VU_BG_MIN ((size_t)1 << 20)
+#endif
+/* (64 slots of 2 GB: the reservation's size costs the kernel time to set up, 8 million instructions
+   for 1 TB, about a million for 128 GB, and every program that makes a big buffer paid it) */
+#define VU_BG_SLOT ((size_t)1 << 31)
+#define VU_BG_SLOTS 64
+VU_G char *vu_bg_lo;          /* the reservation (NULL until the first big buffer) */
+VU_G size_t vu_bg_used;       /* its bytes handed out as slots (0: none, so no address is a big buffer's) */
+VU_G int vu_bg_failed;
+VU_G size_t vu_bg_pg;
+VU_G pthread_mutex_t vu_bg_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G int vu_bg_free_s[VU_BG_SLOTS];   /* freed slots, under vu_bg_mu (those with pages kept last), */
+VU_G size_t vu_bg_free_t[VU_BG_SLOTS];   /* and the bytes of each that are mapped (0: given back) */
+VU_G int vu_bg_nfree;
+VU_G size_t vu_bg_warm;               /* the bytes of freed slots' pages kept, */
+VU_G size_t vu_bg_live;               /* the bytes of live slots mapped, and the most there have been */
+VU_G size_t vu_bg_peak;
+static inline int vu_bg_in(const void *p) {
+    size_t used = __atomic_load_n(&vu_bg_used, __ATOMIC_ACQUIRE);
+    return (size_t)((uintptr_t)p - (uintptr_t)vu_bg_lo) < used;
+}
+static inline char *vu_bg_slot(const void *p) { return vu_bg_lo + ((size_t)((const char *)p - vu_bg_lo) & ~(VU_BG_SLOT - 1)); }
+/* (the bytes of a live slot that are mapped, in its first page) */
+static inline size_t vu_bg_mapped(const char *slot) { size_t t; memcpy(&t, slot, sizeof t); return t; }
+/* a big buffer with room for n bytes, NULL when there's no slot for it */
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n);
+/* room for n bytes in big buffer p, in place: 0 when n passes its slot */
+__attribute__((noinline)) VU_ONCE int vu_bg_extend(void *p, size_t n);
+/* a big buffer freed: its slot listed for the next, its pages kept (within the live peak) or given back */
+__attribute__((noinline)) VU_ONCE void vu_bg_free(void *p);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int vu_bg_extend(void *p, size_t n) {
+    char *slot = vu_bg_slot(p);
+    size_t t = vu_bg_mapped(slot), nt = (n + 2 * vu_bg_pg - 1) & ~(vu_bg_pg - 1);
+    if (nt <= t) return 1;
+    if (nt > VU_BG_SLOT) return 0;
+    if (mmap(slot + t, nt - t, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) vu_oom();
+    memcpy(slot, &nt, sizeof nt);
+    __atomic_add_fetch(&vu_bg_live, nt - t, __ATOMIC_RELAXED);
+    return 1;
+}
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n) {
+    if (n > VU_BG_SLOT - 2 * (size_t)65536) return NULL;
+    char *slot = NULL;
+    pthread_mutex_lock(&vu_bg_mu);
+    if (!vu_bg_lo && !vu_bg_failed) {
+        vu_bg_pg = (size_t)getpagesize();
+        char *m = (char *)mmap(NULL, VU_BG_SLOT * (VU_BG_SLOTS + 1), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) vu_bg_failed = 1;
+        else vu_bg_lo = (char *)(((uintptr_t)m + VU_BG_SLOT - 1) & ~(uintptr_t)(VU_BG_SLOT - 1));
+    }
+    size_t kept = 0;
+    if (vu_bg_nfree > 0) {
+        /* (of the slots with pages kept, the one with the fewest that hold n, else the one with the most;
+           else one without: a small buffer in a slot with many pages kept would leave a bigger one to
+           fault in new ones) */
+        size_t want = (n + 2 * (vu_bg_pg ? vu_bg_pg : 16384) - 1);
+        int at = vu_bg_nfree - 1;
+        for (int i = 0; i < vu_bg_nfree; i++) {
+            size_t ti = vu_bg_free_t[i], ta = vu_bg_free_t[at];
+            if (ti == 0) continue;
+            if (ta == 0 || (ti >= want && (ta < want || ti < ta)) || (ta < want && ti > ta)) at = i;
+        }
+        slot = vu_bg_lo + (size_t)vu_bg_free_s[at] * VU_BG_SLOT;
+        kept = vu_bg_free_t[at];
+        vu_bg_nfree--;
+        vu_bg_free_s[at] = vu_bg_free_s[vu_bg_nfree];
+        vu_bg_free_t[at] = vu_bg_free_t[vu_bg_nfree];
+        vu_bg_warm -= kept;
+        __atomic_add_fetch(&vu_bg_live, kept, __ATOMIC_RELAXED);
+    } else if (vu_bg_lo && vu_bg_used + VU_BG_SLOT <= VU_BG_SLOT * VU_BG_SLOTS) {
+        slot = vu_bg_lo + vu_bg_used;
+        __atomic_store_n(&vu_bg_used, vu_bg_used + VU_BG_SLOT, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&vu_bg_mu);
+    if (!slot) return NULL;
+    if (kept == 0) {
+        /* (a new slot's first page, or a freed one's whose pages went back) */
+        if (mmap(slot, vu_bg_pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) vu_oom();
+        size_t t = vu_bg_pg;
+        memcpy(slot, &t, sizeof t);
+        __atomic_add_fetch(&vu_bg_live, t, __ATOMIC_RELAXED);
+    }
+    vu_bg_extend(slot + vu_bg_pg, n);
+    return slot + vu_bg_pg;
+}
+__attribute__((noinline)) VU_ONCE void vu_bg_free(void *p) {
+    char *slot = vu_bg_slot(p);
+    size_t t = vu_bg_mapped(slot);
+    int k = (int)((size_t)(slot - vu_bg_lo) / VU_BG_SLOT);
+    pthread_mutex_lock(&vu_bg_mu);
+    size_t live = __atomic_load_n(&vu_bg_live, __ATOMIC_RELAXED);
+    if (live > vu_bg_peak) vu_bg_peak = live;
+    live = __atomic_sub_fetch(&vu_bg_live, t, __ATOMIC_RELAXED);
+    if (vu_bg_warm + t + live <= vu_bg_peak) {
+        /* (listed last, so the next big buffer takes a slot whose pages are kept first) */
+        vu_bg_warm += t;
+        vu_bg_free_s[vu_bg_nfree] = k;
+        vu_bg_free_t[vu_bg_nfree] = t;
+        vu_bg_nfree++;
+        pthread_mutex_unlock(&vu_bg_mu);
+        return;
+    }
+    pthread_mutex_unlock(&vu_bg_mu);
+    /* (its pages go before the slot is listed, where another thread could take it; listed first, so
+       slots with pages kept are taken before it) */
+    if (mmap(slot, t, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) vu_oom();
+    pthread_mutex_lock(&vu_bg_mu);
+    memmove(vu_bg_free_s + 1, vu_bg_free_s, (size_t)vu_bg_nfree * sizeof(int));
+    memmove(vu_bg_free_t + 1, vu_bg_free_t, (size_t)vu_bg_nfree * sizeof(size_t));
+    vu_bg_free_s[0] = k;
+    vu_bg_free_t[0] = 0;
+    vu_bg_nfree++;
+    pthread_mutex_unlock(&vu_bg_mu);
+}
+#endif
+#endif
 static void vu_free_any(void *p);
 static void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
@@ -2061,6 +2197,11 @@ __attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
     }
 #ifdef VU_CARVE
     else if (b > 256 && b <= VU_MD_MAX) { int64_t r; return vu_md_alloc(b, &r); }
+#ifdef VU_BG
+    /* (a big buffer from the start: one malloc'd and grown later would leave its old block's pages in
+       macOS's cache when it moves to a slot, as bench/lib/intmap's tables did, 33 -> 43 MB) */
+    else if (b >= VU_BG_MIN) { void *g = vu_bg_alloc(b); if (g) return g; }
+#endif
 #endif
 #endif
     void *p = malloc(b ? b : 1);
@@ -2132,10 +2273,23 @@ static void vu_free_any(void *p) {
 #endif
         return;
     }
+#ifdef VU_BG
+    if (__builtin_expect(vu_bg_in(p), 0)) { vu_bg_free(p); return; }
+#endif
     (free)(p);
 }
-/* realloc for any buffer: a carved one is moved to a malloc'd one */
+/* realloc for any buffer: a carved one is moved to a malloc'd one, a big one (VU_BG) to another */
 static void *vu_realloc_any(void *p, size_t n) {
+#ifdef VU_BG
+    if (__builtin_expect(p != NULL && vu_bg_in(p), 0)) {
+        if (vu_bg_extend(p, n)) return p;
+        void *d = (malloc)(n ? n : 1);
+        if (!d) return NULL;
+        memcpy(d, p, vu_bg_mapped(vu_bg_slot(p)) - vu_bg_pg);
+        vu_bg_free(p);
+        return d;
+    }
+#endif
     if (__builtin_expect(p != NULL && vu_cv_in(p), 0)) {
         vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
         void *d = (malloc)(n ? n : 1);
@@ -2507,6 +2661,21 @@ VU_ONCE __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t
    Always inlined, into the grow functions and the maps' own: left to clang, the longer body stopped
    being inlined, and vjq's whole-file filter ran 1.4% more instructions for it (its grows' callers
    compiled differently), as it does with the old body made noinline. */
+#if defined(VU_CARVE) && defined(VU_BG)
+/* (vu_lgrow's way for a buffer that grows to VU_BG_MIN bytes or more: a big one grows in its slot,
+   another moves to one; NULL when there's none or it passes its slot) */
+__attribute__((noinline)) VU_ONCE void *vu_bg_grow(void *p, size_t used, size_t nb);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_bg_grow(void *p, size_t used, size_t nb) {
+    if (p && vu_bg_in(p)) return vu_bg_extend(p, nb) ? p : NULL;
+    char *d = (char *)vu_bg_alloc(nb);
+    if (!d) return NULL;
+    if (p && used) memcpy(d, p, used);
+    if (p) free(p);
+    return d;
+}
+#endif
+#endif
 #ifdef VU_CARVE
 /* (vu_lgrow's way for a buffer that grows to a medium size: from its class, the elements copied) */
 __attribute__((noinline)) VU_ONCE void *vu_lgrow_md(void *p, size_t ob, size_t nb, size_t used);
@@ -2538,6 +2707,12 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
     /* (VU_LGROW_REALLOC: a growing buffer is realloc'd, which may extend it in place; a fresh one
        still comes from the free lists, and any freed one goes back to them) */
     if (!p) return vu_lalloc(nb);
+#endif
+#if defined(VU_CARVE) && defined(VU_BG)
+    if (nb >= VU_BG_MIN) {
+        void *b = vu_bg_grow(p, used, nb);
+        if (b) return b;
+    }
 #endif
     void *d = realloc(p, nb);
     if (!d) vu_oom();

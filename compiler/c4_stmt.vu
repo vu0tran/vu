@@ -5051,10 +5051,14 @@ fn s_range(var g: G, n: Node) -> Bool:
       if node_count(body, 0) <= 200: header = "VU_UNROLL_LEN({lv}) " + header
       else: header = "VU_UNROLL_LENB({lv}) " + header
     let fl = push_fusable(g, n)
-    # (room for the body's pushes made first, when it isn't the fused loop below: presize)
-    if step == "1" and not (fl != "" and not n.flag):
-      if n.flag: presize(&g, n, body, ta + " <= " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " + 1u : 0u")
-      else: presize(&g, n, body, ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0u")
+    # (room for the body's pushes made first: presize; in the fused loop below, for the lists other than
+    # the one it fills in place (bench/design/par_map builds a, b and c in one loop: a was fused, b and
+    # c grew by doubling, and each realloc's copy left the old buffer's pages resident, 164 MB at its
+    # peak, 124 MB with them presized, as Rust's)
+    if step == "1":
+      let skip = fl if fl != "" and not n.flag else ""
+      if n.flag: presize(&g, n, body, ta + " <= " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " + 1u : 0u", skip)
+      else: presize(&g, n, body, ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0u", skip)
     if fl != "" and not n.flag and step == "1":
       # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
       # stored in place (the C compiler can then copy or vectorize it); for more than 2^32 passes the
@@ -9979,8 +9983,8 @@ fn s_each(var g: G, n: Node) -> Bool:
   # (trees the body searches, laid out for it first when that pays: tree_layout)
   tree_layout(&g, n, "0", ln)
   # (room for the body's pushes made first: presize; a map's removed entries skip the body)
-  if is_map: presize(&g, n, n.kids[1], "(uint64_t)" + lp + "->live")
-  else: presize(&g, n, n.kids[1], "(uint64_t)" + ln)
+  if is_map: presize(&g, n, n.kids[1], "(uint64_t)" + lp + "->live", "")
+  else: presize(&g, n, n.kids[1], "(uint64_t)" + ln, "")
   let before = snapshot(g)
   var start = "0"
   var acc = ""
@@ -11515,8 +11519,9 @@ fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
 # loop); the body has no break, continue, return, ?, fail, closure, nested function or task, so every
 # pass reaches every push; nothing else in the body (nor the loop's header) names the list's variable,
 # which the body doesn't declare again. Lists kept narrow or as bits, and a Shared value's, are left
-# to their pushes. trips is C for the number of passes (uint64_t).
-fn presize(var g: G, n: Node, body: Node, trips: Str):
+# to their pushes. trips is C for the number of passes (uint64_t); skip names a list left alone (the
+# one a fused loop fills itself).
+fn presize(var g: G, n: Node, body: Node, trips: Str, skip: Str):
   if g.par_on or body.k != "block" or body.kids.len == 0 or body.kids.len > 64: return
   var keys: [Str] = []
   var cnts: [Int] = []
@@ -11538,7 +11543,7 @@ fn presize(var g: G, n: Node, body: Node, trips: Str):
   for j in 0..keys.len:
     let recv = body.kids[at[j]].kids[0].kids[0].kids[0]
     let x = root_name_node(recv)
-    if x == "" or n.name == x or n.name2 == x: continue
+    if x == "" or x == skip or n.name == x or n.name2 == x: continue
     var ok = true
     for hk in 0..n.kids.len - 1:
       if pz_names(n.kids[hk], x): ok = false

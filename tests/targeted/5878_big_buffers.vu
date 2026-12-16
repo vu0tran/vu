@@ -1,0 +1,91 @@
+# attack: buffers that grow past 1 MB (their own pages on macOS): freed, regrown, sorted, sliced, made into Strs, maps, many at once, across tasks
+# expect: output 58314 63103720 131345850 1999908 79999800000 3115384 329999 200009 4310 191328
+fn build(n: Int, seed: Int) -> [Int]:
+  var xs: [Int] = []
+  for i in 0..n:
+    if i >= 0: xs.push((i * 7919 + seed) % 1000003)
+  return xs
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn maker(t: Int, own c: Chan[[Int]]):
+  c.send(build(200000, t))
+
+fn churn(t: Int, own c: Chan[Int]):
+  var s = 0
+  for r in 0..12:
+    let xs = build(130000 + 5000 * ((t + r) % 4), t * 100 + r)
+    var m: {Int: Int} = {}
+    for i in 0..70000: m[i] = xs[i]
+    s += total(xs) % 1000 + m[69999] % 1000
+  c.send(s)
+
+fn main():
+  var out: [Int] = []
+  # one big list, then dropped and built again many times (freed regions reused)
+  var acc = 0
+  for r in 0..100:
+    let xs = build(300000 + r % 3, r)
+    acc += total(xs) % 1000
+  out.push(acc)
+  # many alive at once
+  var keep: [[Int]] = []
+  for r in 0..80: keep.push(build(140000, r))
+  var s2 = 0
+  for k in keep: s2 += k[k.len - 1] + k.len
+  out.push(s2)
+  keep = []
+  # more freed regions than the runtime lists (64), then as many again
+  for r in 0..100: keep.push(build(140000 + r, r))
+  var s4 = 0
+  for k in keep: s4 += k[k.len / 2]
+  keep = []
+  for r in 0..100: keep.push(build(150000, r))
+  for k in keep: s4 += k[k.len - 7]
+  keep = []
+  out.push(s4)
+  # sort, slice, copy, pop, clear and regrow
+  var ys = build(500000, 5)
+  ys.sort()
+  var cp: [Int] = []
+  for y in ys: cp.push(y)
+  let mid = ys[200000..300000]
+  out.push(mid[0] + mid[mid.len - 1] + cp[499999])
+  for _ in 0..1000: cp.pop()
+  cp.truncate(0)
+  for i in 0..400000: cp.push(i)
+  out.push(total(cp))
+  # bytes into a Str
+  var bs: [Byte] = []
+  for i in 0..3000000:
+    if i % 2 == 0 or i % 2 == 1: bs.push(byte(97 + i % 26))
+  let st = str(bs)
+  out.push(st.len + st.count("z"))
+  # a map that grows big
+  var m: {Int: Int} = {}
+  for i in 0..300000: m[i * 31] = i
+  out.push(m.len + m[31 * 29999])
+  # strings: a builder past 1 MB
+  var sb = ""
+  for i in 0..200000: sb += "{i % 10}"
+  out.push(sb.len + (int(sb[199999..200000]) else -1))
+  # lists made in tasks, freed on the main thread
+  let lists: Chan[[Int]] = chan(4)
+  for t in 0..8: spawn maker(t, lists)
+  var s3 = 0
+  for _ in 0..8:
+    let p = lists.recv() else []
+    s3 += total(p) % 997
+  out.push(s3)
+  # 16 tasks growing and dropping big lists and maps at once
+  let sums: Chan[Int] = chan(16)
+  for t in 0..16: spawn churn(t, sums)
+  var s5 = 0
+  for _ in 0..16: s5 += sums.recv() else 0
+  out.push(s5)
+  var line = ""
+  for o in out: line += "{o} "
+  print(line.strip())

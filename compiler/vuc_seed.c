@@ -1790,6 +1790,142 @@ static void vu_md_free(void *p, int k) {
     sp->mnum[k]++;
     VU_POISON(p, sz);
 }
+/* Big buffers on macOS (VU_BG): a list's or map's buffer that grows to VU_BG_MIN bytes or more moves
+   to a slot of its own, VU_BG_SLOT bytes of reserved addresses, where it grows in place from then on
+   (its next pages mapped, nothing copied) up to the slot's size, and whose pages go back to the system
+   when it's freed. macOS's realloc of a big block copies it or moves its pages to a new block and
+   keeps the old one's pages in its cache: three lists of 4M Floats pushed in one loop peaked at 133 MB
+   (96 MB of lists), 95 MB this way; bench/interleave/mp 1216 MB, 880; bench/intent/distinct 226 MB, 156.
+   A slot's first page holds how much of it is mapped; the buffer starts at its second page. A freed
+   slot keeps its pages, for the next big buffer, while the live slots' pages and those kept stay
+   within the most the live slots have had (so the resident peak never grows for them): a loop that
+   builds and drops a big list or map each pass would otherwise fault its pages in afresh each time
+   (45% more cycles in 5878's first loop, bench/tune/fill 17%). Past that they're mapped over (no
+   access: a use after the free faults). Told by its
+   address, as a carved buffer is, by vu_free_any and vu_realloc_any; with carving off (C glue,
+   exported functions) there are none. VU_BG_SLOTS slots at once; past that, and past a slot's size,
+   buffers are the C library's as before. Linux is left to glibc, whose realloc of a big block moves
+   its pages (mremap). */
+#if defined(__APPLE__) && !defined(VU_NO_BG)
+#define VU_BG 1
+#ifndef VU_BG_MIN
+#define VU_BG_MIN ((size_t)1 << 20)
+#endif
+/* (64 slots of 2 GB: the reservation's size costs the kernel time to set up, 8 million instructions
+   for 1 TB, about a million for 128 GB, and every program that makes a big buffer paid it) */
+#define VU_BG_SLOT ((size_t)1 << 31)
+#define VU_BG_SLOTS 64
+VU_G char *vu_bg_lo;          /* the reservation (NULL until the first big buffer) */
+VU_G size_t vu_bg_used;       /* its bytes handed out as slots (0: none, so no address is a big buffer's) */
+VU_G int vu_bg_failed;
+VU_G size_t vu_bg_pg;
+VU_G pthread_mutex_t vu_bg_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G int vu_bg_free_s[VU_BG_SLOTS];   /* freed slots, under vu_bg_mu (those with pages kept last), */
+VU_G size_t vu_bg_free_t[VU_BG_SLOTS];   /* and the bytes of each that are mapped (0: given back) */
+VU_G int vu_bg_nfree;
+VU_G size_t vu_bg_warm;               /* the bytes of freed slots' pages kept, */
+VU_G size_t vu_bg_live;               /* the bytes of live slots mapped, and the most there have been */
+VU_G size_t vu_bg_peak;
+static inline int vu_bg_in(const void *p) {
+    size_t used = __atomic_load_n(&vu_bg_used, __ATOMIC_ACQUIRE);
+    return (size_t)((uintptr_t)p - (uintptr_t)vu_bg_lo) < used;
+}
+static inline char *vu_bg_slot(const void *p) { return vu_bg_lo + ((size_t)((const char *)p - vu_bg_lo) & ~(VU_BG_SLOT - 1)); }
+/* (the bytes of a live slot that are mapped, in its first page) */
+static inline size_t vu_bg_mapped(const char *slot) { size_t t; memcpy(&t, slot, sizeof t); return t; }
+/* a big buffer with room for n bytes, NULL when there's no slot for it */
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n);
+/* room for n bytes in big buffer p, in place: 0 when n passes its slot */
+__attribute__((noinline)) VU_ONCE int vu_bg_extend(void *p, size_t n);
+/* a big buffer freed: its slot listed for the next, its pages kept (within the live peak) or given back */
+__attribute__((noinline)) VU_ONCE void vu_bg_free(void *p);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int vu_bg_extend(void *p, size_t n) {
+    char *slot = vu_bg_slot(p);
+    size_t t = vu_bg_mapped(slot), nt = (n + 2 * vu_bg_pg - 1) & ~(vu_bg_pg - 1);
+    if (nt <= t) return 1;
+    if (nt > VU_BG_SLOT) return 0;
+    if (mmap(slot + t, nt - t, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) vu_oom();
+    memcpy(slot, &nt, sizeof nt);
+    __atomic_add_fetch(&vu_bg_live, nt - t, __ATOMIC_RELAXED);
+    return 1;
+}
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n) {
+    if (n > VU_BG_SLOT - 2 * (size_t)65536) return NULL;
+    char *slot = NULL;
+    pthread_mutex_lock(&vu_bg_mu);
+    if (!vu_bg_lo && !vu_bg_failed) {
+        vu_bg_pg = (size_t)getpagesize();
+        char *m = (char *)mmap(NULL, VU_BG_SLOT * (VU_BG_SLOTS + 1), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) vu_bg_failed = 1;
+        else vu_bg_lo = (char *)(((uintptr_t)m + VU_BG_SLOT - 1) & ~(uintptr_t)(VU_BG_SLOT - 1));
+    }
+    size_t kept = 0;
+    if (vu_bg_nfree > 0) {
+        /* (of the slots with pages kept, the one with the fewest that hold n, else the one with the most;
+           else one without: a small buffer in a slot with many pages kept would leave a bigger one to
+           fault in new ones) */
+        size_t want = (n + 2 * (vu_bg_pg ? vu_bg_pg : 16384) - 1);
+        int at = vu_bg_nfree - 1;
+        for (int i = 0; i < vu_bg_nfree; i++) {
+            size_t ti = vu_bg_free_t[i], ta = vu_bg_free_t[at];
+            if (ti == 0) continue;
+            if (ta == 0 || (ti >= want && (ta < want || ti < ta)) || (ta < want && ti > ta)) at = i;
+        }
+        slot = vu_bg_lo + (size_t)vu_bg_free_s[at] * VU_BG_SLOT;
+        kept = vu_bg_free_t[at];
+        vu_bg_nfree--;
+        vu_bg_free_s[at] = vu_bg_free_s[vu_bg_nfree];
+        vu_bg_free_t[at] = vu_bg_free_t[vu_bg_nfree];
+        vu_bg_warm -= kept;
+        __atomic_add_fetch(&vu_bg_live, kept, __ATOMIC_RELAXED);
+    } else if (vu_bg_lo && vu_bg_used + VU_BG_SLOT <= VU_BG_SLOT * VU_BG_SLOTS) {
+        slot = vu_bg_lo + vu_bg_used;
+        __atomic_store_n(&vu_bg_used, vu_bg_used + VU_BG_SLOT, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&vu_bg_mu);
+    if (!slot) return NULL;
+    if (kept == 0) {
+        /* (a new slot's first page, or a freed one's whose pages went back) */
+        if (mmap(slot, vu_bg_pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) vu_oom();
+        size_t t = vu_bg_pg;
+        memcpy(slot, &t, sizeof t);
+        __atomic_add_fetch(&vu_bg_live, t, __ATOMIC_RELAXED);
+    }
+    vu_bg_extend(slot + vu_bg_pg, n);
+    return slot + vu_bg_pg;
+}
+__attribute__((noinline)) VU_ONCE void vu_bg_free(void *p) {
+    char *slot = vu_bg_slot(p);
+    size_t t = vu_bg_mapped(slot);
+    int k = (int)((size_t)(slot - vu_bg_lo) / VU_BG_SLOT);
+    pthread_mutex_lock(&vu_bg_mu);
+    size_t live = __atomic_load_n(&vu_bg_live, __ATOMIC_RELAXED);
+    if (live > vu_bg_peak) vu_bg_peak = live;
+    live = __atomic_sub_fetch(&vu_bg_live, t, __ATOMIC_RELAXED);
+    if (vu_bg_warm + t + live <= vu_bg_peak) {
+        /* (listed last, so the next big buffer takes a slot whose pages are kept first) */
+        vu_bg_warm += t;
+        vu_bg_free_s[vu_bg_nfree] = k;
+        vu_bg_free_t[vu_bg_nfree] = t;
+        vu_bg_nfree++;
+        pthread_mutex_unlock(&vu_bg_mu);
+        return;
+    }
+    pthread_mutex_unlock(&vu_bg_mu);
+    /* (its pages go before the slot is listed, where another thread could take it; listed first, so
+       slots with pages kept are taken before it) */
+    if (mmap(slot, t, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) vu_oom();
+    pthread_mutex_lock(&vu_bg_mu);
+    memmove(vu_bg_free_s + 1, vu_bg_free_s, (size_t)vu_bg_nfree * sizeof(int));
+    memmove(vu_bg_free_t + 1, vu_bg_free_t, (size_t)vu_bg_nfree * sizeof(size_t));
+    vu_bg_free_s[0] = k;
+    vu_bg_free_t[0] = 0;
+    vu_bg_nfree++;
+    pthread_mutex_unlock(&vu_bg_mu);
+}
+#endif
+#endif
 static void vu_free_any(void *p);
 static void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
@@ -2062,6 +2198,11 @@ __attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
     }
 #ifdef VU_CARVE
     else if (b > 256 && b <= VU_MD_MAX) { int64_t r; return vu_md_alloc(b, &r); }
+#ifdef VU_BG
+    /* (a big buffer from the start: one malloc'd and grown later would leave its old block's pages in
+       macOS's cache when it moves to a slot, as bench/lib/intmap's tables did, 33 -> 43 MB) */
+    else if (b >= VU_BG_MIN) { void *g = vu_bg_alloc(b); if (g) return g; }
+#endif
 #endif
 #endif
     void *p = malloc(b ? b : 1);
@@ -2133,10 +2274,23 @@ static void vu_free_any(void *p) {
 #endif
         return;
     }
+#ifdef VU_BG
+    if (__builtin_expect(vu_bg_in(p), 0)) { vu_bg_free(p); return; }
+#endif
     (free)(p);
 }
-/* realloc for any buffer: a carved one is moved to a malloc'd one */
+/* realloc for any buffer: a carved one is moved to a malloc'd one, a big one (VU_BG) to another */
 static void *vu_realloc_any(void *p, size_t n) {
+#ifdef VU_BG
+    if (__builtin_expect(p != NULL && vu_bg_in(p), 0)) {
+        if (vu_bg_extend(p, n)) return p;
+        void *d = (malloc)(n ? n : 1);
+        if (!d) return NULL;
+        memcpy(d, p, vu_bg_mapped(vu_bg_slot(p)) - vu_bg_pg);
+        vu_bg_free(p);
+        return d;
+    }
+#endif
     if (__builtin_expect(p != NULL && vu_cv_in(p), 0)) {
         vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
         void *d = (malloc)(n ? n : 1);
@@ -2508,6 +2662,21 @@ VU_ONCE __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t
    Always inlined, into the grow functions and the maps' own: left to clang, the longer body stopped
    being inlined, and vjq's whole-file filter ran 1.4% more instructions for it (its grows' callers
    compiled differently), as it does with the old body made noinline. */
+#if defined(VU_CARVE) && defined(VU_BG)
+/* (vu_lgrow's way for a buffer that grows to VU_BG_MIN bytes or more: a big one grows in its slot,
+   another moves to one; NULL when there's none or it passes its slot) */
+__attribute__((noinline)) VU_ONCE void *vu_bg_grow(void *p, size_t used, size_t nb);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_bg_grow(void *p, size_t used, size_t nb) {
+    if (p && vu_bg_in(p)) return vu_bg_extend(p, nb) ? p : NULL;
+    char *d = (char *)vu_bg_alloc(nb);
+    if (!d) return NULL;
+    if (p && used) memcpy(d, p, used);
+    if (p) free(p);
+    return d;
+}
+#endif
+#endif
 #ifdef VU_CARVE
 /* (vu_lgrow's way for a buffer that grows to a medium size: from its class, the elements copied) */
 __attribute__((noinline)) VU_ONCE void *vu_lgrow_md(void *p, size_t ob, size_t nb, size_t used);
@@ -2539,6 +2708,12 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
     /* (VU_LGROW_REALLOC: a growing buffer is realloc'd, which may extend it in place; a fresh one
        still comes from the free lists, and any freed one goes back to them) */
     if (!p) return vu_lalloc(nb);
+#endif
+#if defined(VU_CARVE) && defined(VU_BG)
+    if (nb >= VU_BG_MIN) {
+        void *b = vu_bg_grow(p, used, nb);
+        if (b) return b;
+    }
 #endif
     void *d = realloc(p, nb);
     if (!d) vu_oom();
@@ -12907,7 +13082,7 @@ VU_FN bool fn_ph_at_in(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE L_Int fn_ph_enter(T_G *restrict v_g, T_Node *restrict v_n, L_Str *restrict v_decls);
 VU_FN VU_CLONE void fn_ph_leave(T_G *restrict v_g, T_Node *restrict v_n, L_Int *restrict v_ids);
 VU_FN T_GR fn_ph_gen(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_expect);
-VU_FN VU_CLONE void fn_presize(T_G *restrict v_g, T_Node *restrict v_n, T_Node *restrict v_body, vu_str *restrict v_trips);
+VU_FN VU_CLONE void fn_presize(T_G *restrict v_g, T_Node *restrict v_n, T_Node *restrict v_body, vu_str *restrict v_trips, vu_str *restrict v_skip);
 VU_FN bool fn_pz_leaves(T_Node *restrict v_e);
 VU_FN bool fn_pz_push(T_Node *restrict v_st);
 VU_FN vu_str fn_pz_key(T_Node *restrict v_e);
@@ -179875,241 +180050,4 @@ VU_FN bool fn_slice_let(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19157 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN bool fn_s_spawn(T_G *restrict v_g, T_Node *restrict v_n) {
-    #line 19183 "vuc.vu"
-    VU_ENTER("s_spawn");
-    #line 19184 "vuc.vu"
-    VU_AT(VU_L(19184));
-    #line 19184 "vuc.vu"
-    T_Node *v_e = &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(19184)));
-    #line 19185 "vuc.vu"
-    VU_AT(VU_L(19185));
-    #line 19185 "vuc.vu"
-    if (((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19185))).f_k, "name", 4)))) {
-        #line 19185 "vuc.vu"
-        VU_AT(VU_L(19185));
-        #line 19185 "vuc.vu"
-        ({ T_G* _t1 = &(*v_g); T_Node* _t2 = &(*v_e); fn_not_shadowed(_t1, _t2);  });
-    #line 19185 "vuc.vu"
-    }
-    #line 19186 "vuc.vu"
-    VU_AT(VU_L(19186));
-    #line 19186 "vuc.vu"
-    if ((((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19186))).f_k, "name", 4))) && ({ int64_t _t6 = ({ T_G* _t3 = &(*v_g); vu_str* _t4 = &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19186))).f_name; int64_t _t5 = fn_lookup(_t3, _t4);  _t5; }); int64_t _t7 = 0; (_t6 >= _t7); }))) {
-        #line 19187 "vuc.vu"
-        VU_AT(VU_L(19187));
-        #line 19187 "vuc.vu"
-        ({ T_G* _t8 = &(*v_g); int64_t _t9 = (*v_n).f_line; vu_str _t15 = ({ vu_str _t10 = vu_str_lit("spawn runs a named function as a new task, and '", 48); vu_str _t14 = ({ vu_str _t11 = vu_str_lit("' is a variable here; to run a closure in a task, pass it to a function that calls it: spawn run(own f) with fn run(own f: fn())", 128); vu_str _t13 = ({ vu_str _t12 = {0}; vu_str_reserve(&_t12, (_t10).len + ((*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19187))).f_name).len + (_t11).len); vu_str_cat(&_t12, &_t10); vu_str_cat(&_t12, &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19187))).f_name); vu_str_cat(&_t12, &_t11); _t12; }); drop_Str(&_t11); _t13; }); drop_Str(&_t10); _t14; }); fn_err(_t8, _t9, &_t15); drop_Str(&_t15); });
-    #line 19186 "vuc.vu"
-    }
-    #line 19188 "vuc.vu"
-    VU_AT(VU_L(19188));
-    #line 19188 "vuc.vu"
-    vu_str v_gen_name = vu_str_lit("", 0);
-    #line 19189 "vuc.vu"
-    VU_AT(VU_L(19189));
-    #line 19189 "vuc.vu"
-    if (((((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19189))).f_k, "name", 4))) && vu_mhas_M3_StrS_Node(&(*v_g).f_gfn_nodes, &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19189))).f_name)) && ({ int64_t _t19 = ({ T_G* _t16 = &(*v_g); vu_str* _t17 = &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19189))).f_name; int64_t _t18 = fn_lookup(_t16, _t17);  _t18; }); int64_t _t20 = 0; (_t19 < _t20); }))) {
-        #line 19189 "vuc.vu"
-        VU_AT(VU_L(19189));
-        #line 19189 "vuc.vu"
-        { vu_str _t21 = ({ T_G* _t23 = &(*v_g); T_Node* _t24 = &(*v_e); vu_str _t25 = vu_str_lit("", 0); vu_str _t26 = fn_gcall(_t23, _t24, &_t25); drop_Str(&_t25); _t26; }); vu_str *_t22 = &v_gen_name; drop_Str(_t22); *_t22 = _t21; }
-    #line 19189 "vuc.vu"
-    }
-    #line 19190 "vuc.vu"
-    VU_AT(VU_L(19190));
-    #line 19190 "vuc.vu"
-    if ((({ vu_str *_t27 = &v_gen_name; bool _t28 = (vu_str_eq_lit(&(*_t27), "", 0)); _t28; }) && (((!vu_str_eq_lit(&(*v_e).f_k, "call", 4)) || (!vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19190))).f_k, "name", 4))) || (!vu_mhas_M3_StrS_FnInfo(&(*v_g).f_fns, &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19190))).f_name))))) {
-        #line 19191 "vuc.vu"
-        VU_AT(VU_L(19191));
-        #line 19191 "vuc.vu"
-        ({ T_G* _t29 = &(*v_g); int64_t _t30 = (*v_n).f_line; vu_str _t31 = vu_str_lit("spawn runs a function call as a new task, like: spawn handle(net, conn)", 71); fn_err(_t29, _t30, &_t31); drop_Str(&_t31); });
-    #line 19190 "vuc.vu"
-    }
-    #line 19192 "vuc.vu"
-    VU_AT(VU_L(19192));
-    #line 19192 "vuc.vu"
-    vu_str v_name = vu_str_copy(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(19192))).f_name);
-    #line 19193 "vuc.vu"
-    VU_AT(VU_L(19193));
-    #line 19193 "vuc.vu"
-    if (({ vu_str *_t32 = &v_gen_name; bool _t33 = (!vu_str_eq_lit(&(*_t32), "", 0)); _t33; })) {
-        #line 19193 "vuc.vu"
-        VU_AT(VU_L(19193));
-        #line 19193 "vuc.vu"
-        { vu_str _t34 = vu_str_copy(&v_gen_name); vu_str *_t35 = &v_name; drop_Str(_t35); *_t35 = _t34; }
-    #line 19193 "vuc.vu"
-    }
-    #line 19194 "vuc.vu"
-    VU_AT(VU_L(19194));
-    #line 19194 "vuc.vu"
-    vu_str _t36 = fn_disp__v(&v_name);
-    #line 19194 "vuc.vu"
-    vu_str _t37 = {0};
-    #line 19194 "vuc.vu"
-    vu_str *v_d = &_t36;
-    #line 19195 "vuc.vu"
-    VU_AT(VU_L(19195));
-    #line 19195 "vuc.vu"
-    if (({ vu_str *_t38 = &v_name; bool _t39 = (vu_str_eq_lit(&(*_t38), "main", 4)); _t39; })) {
-        #line 19195 "vuc.vu"
-        VU_AT(VU_L(19195));
-        #line 19195 "vuc.vu"
-        ({ T_G* _t40 = &(*v_g); int64_t _t41 = (*v_n).f_line; vu_str _t42 = vu_str_lit("main can't be spawned", 21); fn_err(_t40, _t41, &_t42); drop_Str(&_t42); });
-    #line 19195 "vuc.vu"
-    }
-    #line 19196 "vuc.vu"
-    VU_AT(VU_L(19196));
-    #line 19196 "vuc.vu"
-    if (({ vu_str *_t43 = &v_name; bool _t44 = vu_mhas_M3_StrBool(&(*v_g).f_extern_fns, &(*_t43)); _t44; })) {
-        #line 19196 "vuc.vu"
-        VU_AT(VU_L(19196));
-        #line 19196 "vuc.vu"
-        ({ T_G* _t45 = &(*v_g); int64_t _t46 = (*v_n).f_line; vu_str _t51 = ({ vu_str *_t47 = &(*v_d); vu_str _t50 = ({ vu_str _t48 = vu_str_lit("() is C code; spawn runs a Vu function", 38); vu_str _t49 = vu_str_concat(&(*_t47), &_t48); drop_Str(&_t48); _t49; }); _t50; }); fn_err(_t45, _t46, &_t51); drop_Str(&_t51); });
-    #line 19196 "vuc.vu"
-    }
-    #line 19197 "vuc.vu"
-    VU_AT(VU_L(19197));
-    #line 19197 "vuc.vu"
-    T_FnInfo *_t52 = (T_FnInfo *)1;
-    #line 19197 "vuc.vu"
-    if ((*({ if ((uintptr_t)_t52 <= 1) _t52 = vu_mget_M3_StrS_FnInfo(&(*v_g).f_fns, &v_name, VU_L(19197)); _t52; })).f_fails) {
-        #line 19198 "vuc.vu"
-        VU_AT(VU_L(19198));
-        #line 19198 "vuc.vu"
-        ({ T_G* _t53 = &(*v_g); int64_t _t54 = (*v_n).f_line; vu_str _t62 = ({ vu_str _t55 = vu_str_lit("spawn ", 6); vu_str _t61 = ({ vu_str *_t56 = &(*v_d); vu_str _t60 = ({ vu_str _t57 = vu_str_lit("(): a task's function can't fail, since no caller receives its error; handle errors inside it (or send them on a channel)", 121); vu_str _t59 = ({ vu_str _t58 = {0}; vu_str_reserve(&_t58, (_t55).len + ((*_t56)).len + (_t57).len); vu_str_cat(&_t58, &_t55); vu_str_cat(&_t58, &(*_t56)); vu_str_cat(&_t58, &_t57); _t58; }); drop_Str(&_t57); _t59; }); _t60; }); drop_Str(&_t55); _t61; }); fn_err(_t53, _t54, &_t62); drop_Str(&_t62); });
-    #line 19197 "vuc.vu"
-    }
-    #line 19199 "vuc.vu"
-    VU_AT(VU_L(19199));
-    #line 19199 "vuc.vu"
-    if (({ vu_str *_t63 = &(*({ if ((uintptr_t)_t52 <= 1) _t52 = vu_mget_M3_StrS_FnInfo(&(*v_g).f_fns, &v_name, VU_L(19199)); _t52; })).f_ret; bool _t64 = (!vu_str_eq_lit(&(*_t63), "~void", 5)); _t64; })) {
-        #line 19200 "vuc.vu"
-        VU_AT(VU_L(19200));
-        #line 19200 "vuc.vu"
-        ({ T_G* _t65 = &(*v_g); int64_t _t66 = (*v_n).f_line; vu_str _t74 = ({ vu_str _t67 = vu_str_lit("spawn ", 6); vu_str _t73 = ({ vu_str *_t68 = &(*v_d); vu_str _t72 = ({ vu_str _t69 = vu_str_lit("(): a task's function returns nothing, since no caller receives its result; send results on a channel", 101); vu_str _t71 = ({ vu_str _t70 = {0}; vu_str_reserve(&_t70, (_t67).len + ((*_t68)).len + (_t69).len); vu_str_cat(&_t70, &_t67); vu_str_cat(&_t70, &(*_t68)); vu_str_cat(&_t70, &_t69); _t70; }); drop_Str(&_t69); _t71; }); _t72; }); drop_Str(&_t67); _t73; }); fn_err(_t65, _t66, &_t74); drop_Str(&_t74); });
-    #line 19199 "vuc.vu"
-    }
-    #line 19201 "vuc.vu"
-    VU_AT(VU_L(19201));
-    #line 19201 "vuc.vu"
-    {
-        #line 19201 "vuc.vu"
-        L_S_Param *_t75 = &(*({ if ((uintptr_t)_t52 <= 1) _t52 = vu_mget_M3_StrS_FnInfo(&(*v_g).f_fns, &v_name, VU_L(19201)); _t52; })).f_params; int64_t _t76 = _t75->len;
-        #line 19201 "vuc.vu"
-        for (int64_t _t77 = 0; _t77 < _t76; _t77++) {
-            #line 19201 "vuc.vu"
-            T_Param *v_pa = &_t75->data[_t77];
-            #line 19202 "vuc.vu"
-            VU_AT(VU_L(19202));
-            #line 19202 "vuc.vu"
-            if ((*v_pa).f_is_var) {
-                #line 19202 "vuc.vu"
-                VU_AT(VU_L(19202));
-                #line 19202 "vuc.vu"
-                ({ T_G* _t79 = &(*v_g); int64_t _t80 = (*v_n).f_line; vu_str _t90 = ({ vu_str _t81 = vu_str_lit("spawn ", 6); vu_str _t89 = ({ vu_str *_t82 = &(*v_d); vu_str _t88 = ({ vu_str _t83 = vu_str_lit("(): parameter '", 15); vu_str _t87 = ({ vu_str _t84 = vu_str_lit("' is 'var', but a task can't change its spawner's variables", 59); vu_str _t86 = ({ vu_str _t85 = {0}; vu_str_reserve(&_t85, (_t81).len + ((*_t82)).len + (_t83).len + ((*v_pa).f_name).len + (_t84).len); vu_str_cat(&_t85, &_t81); vu_str_cat(&_t85, &(*_t82)); vu_str_cat(&_t85, &_t83); vu_str_cat(&_t85, &(*v_pa).f_name); vu_str_cat(&_t85, &_t84); _t85; }); drop_Str(&_t84); _t86; }); drop_Str(&_t83); _t87; }); _t88; }); drop_Str(&_t81); _t89; }); fn_err(_t79, _t80, &_t90); drop_Str(&_t90); });
-            #line 19202 "vuc.vu"
-            }
-            #line 19203 "vuc.vu"
-            VU_AT(VU_L(19203));
-            #line 19203 "vuc.vu"
-            if ((((!(*v_pa).f_is_own) && (!fn_is_scalar(&(*v_pa).f_ty))) && ({ vu_str _t94 = ({ T_G* _t91 = &(*v_g); vu_str* _t92 = &(*v_pa).f_ty; vu_str _t93 = fn_tkind(_t91, _t92);  _t93; }); bool _t95 = (!vu_str_eq_lit(&_t94, "cap", 3)); drop_Str(&_t94); _t95; }))) {
-                #line 19204 "vuc.vu"
-                VU_AT(VU_L(19204));
-                #line 19204 "vuc.vu"
-                ({ T_G* _t96 = &(*v_g); int64_t _t97 = (*v_n).f_line; vu_str _t113 = ({ vu_str _t98 = vu_str_lit("spawn ", 6); vu_str _t112 = ({ vu_str *_t99 = &(*v_d); vu_str _t111 = ({ vu_str _t100 = vu_str_lit("(): the task takes its arguments with it, so parameter '", 56); vu_str _t110 = ({ vu_str _t101 = vu_str_lit("' must be 'own' (own ", 21); vu_str _t109 = ({ vu_str _t102 = vu_str_lit(": ", 2); vu_str _t108 = ({ vu_str _t103 = fn_tn(&(*v_pa).f_ty); vu_str _t107 = ({ vu_str _t104 = vu_str_lit(")", 1); vu_str _t106 = ({ vu_str _t105 = {0}; vu_str_reserve(&_t105, (_t98).len + ((*_t99)).len + (_t100).len + ((*v_pa).f_name).len + (_t101).len + ((*v_pa).f_name).len + (_t102).len + (_t103).len + (_t104).len); vu_str_cat(&_t105, &_t98); vu_str_cat(&_t105, &(*_t99)); vu_str_cat(&_t105, &_t100); vu_str_cat(&_t105, &(*v_pa).f_name); vu_str_cat(&_t105, &_t101); vu_str_cat(&_t105, &(*v_pa).f_name); vu_str_cat(&_t105, &_t102); vu_str_cat(&_t105, &_t103); vu_str_cat(&_t105, &_t104); _t105; }); drop_Str(&_t104); _t106; }); drop_Str(&_t103); _t107; }); drop_Str(&_t102); _t108; }); drop_Str(&_t101); _t109; }); drop_Str(&_t100); _t110; }); _t111; }); drop_Str(&_t98); _t112; }); fn_err(_t96, _t97, &_t113); drop_Str(&_t113); });
-            #line 19203 "vuc.vu"
-            }
-        #line 19201 "vuc.vu"
-        }
-    #line 19201 "vuc.vu"
-    }
-    #line 19205 "vuc.vu"
-    VU_AT(VU_L(19205));
-    #line 19205 "vuc.vu"
-    if ((*v_g).f_par_on) {
-        #line 19205 "vuc.vu"
-        VU_AT(VU_L(19205));
-        #line 19205 "vuc.vu"
-        ({ T_G* _t114 = &(*v_g); int64_t _t115 = (*v_n).f_line; vu_str _t116 = vu_str_lit("spawn can't be used inside a par loop", 37); fn_err(_t114, _t115, &_t116); drop_Str(&_t116); });
-    #line 19205 "vuc.vu"
-    }
-    #line 19206 "vuc.vu"
-    VU_AT(VU_L(19206));
-    #line 19206 "vuc.vu"
-    (*v_g).f_uses_tasks = true;
-    #line 19207 "vuc.vu"
-    VU_AT(VU_L(19207));
-    #line 19207 "vuc.vu"
-    bool v_seen = false;
-    #line 19208 "vuc.vu"
-    VU_AT(VU_L(19208));
-    #line 19208 "vuc.vu"
-    {
-        #line 19208 "vuc.vu"
-        L_Str *_t119 = &(*v_g).f_spawned; int64_t _t120 = _t119->len;
-        #line 19208 "vuc.vu"
-        for (int64_t _t121 = 0; _t121 < _t120; _t121++) {
-            #line 19208 "vuc.vu"
-            vu_str *v_s = &_t119->data[_t121];
-            #line 19209 "vuc.vu"
-            VU_AT(VU_L(19209));
-            #line 19209 "vuc.vu"
-            if (({ vu_str *_t123 = &(*v_s); bool _t126 = ({ vu_str *_t124 = &v_name; bool _t125 = (vu_str_eq(&(*_t123), &(*_t124))); _t125; }); _t126; })) {
-                #line 19209 "vuc.vu"
-                VU_AT(VU_L(19209));
-                #line 19209 "vuc.vu"
-                v_seen = true;
-            #line 19209 "vuc.vu"
-            }
-        #line 19208 "vuc.vu"
-        }
-    #line 19208 "vuc.vu"
-    }
-    #line 19210 "vuc.vu"
-    VU_AT(VU_L(19210));
-    #line 19210 "vuc.vu"
-    if ((!v_seen)) {
-        #line 19210 "vuc.vu"
-        VU_AT(VU_L(19210));
-        #line 19210 "vuc.vu"
-        ({ vu_str _t131 = ({ vu_str *_t129 = &v_name; vu_str _t130 = vu_str_copy(&(*_t129)); _t130; }); vu_push_L_Str(&(*v_g).f_spawned, _t131); });
-    #line 19210 "vuc.vu"
-    }
-    #line 19211 "vuc.vu"
-    VU_AT(VU_L(19211));
-    #line 19211 "vuc.vu"
-    T_CT v_c = ({ T_G* _t132 = &(*v_g); T_Node* _t133 = &(*v_e); vu_str* _t134 = &v_name; bool _t135 = false; int64_t _t136 = (*v_n).f_line; T_CT _t137 = fn_call_user_or_spawn(_t132, _t133, _t134, _t135, _t136);  _t137; });
-    #line 19211 "vuc.vu"
-    _t52 = (T_FnInfo *)1;
-    #line 19212 "vuc.vu"
-    VU_AT(VU_L(19212));
-    #line 19212 "vuc.vu"
-    fn_emit(&(*v_g), ({ vu_str _t138 = vu_str_lit(";", 1); vu_str _t139 = vu_str_concat(&v_c.f_code, &_t138); drop_Str(&_t138); _t139; }));
-    #line 19212 "vuc.vu"
-    _t52 = (T_FnInfo *)1;
-    #line 19213 "vuc.vu"
-    VU_AT(VU_L(19213));
-    #line 19213 "vuc.vu"
-    {
-        #line 19213 "vuc.vu"
-        bool _t140 = false;
-        #line 19213 "vuc.vu"
-        drop_S_CT(&v_c);
-        #line 19213 "vuc.vu"
-        drop_Str(&_t37);
-        #line 19213 "vuc.vu"
-        drop_Str(&_t36);
-        #line 19213 "vuc.vu"
-        drop_Str(&v_name);
-        #line 19213 "vuc.vu"
-        drop_Str(&v_gen_name);
-        #line 19213 "vuc.vu"
-        return _t140;
-    #line 19213 "vuc.vu"
-    }
-    #line 19183 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 495335635 */
+#include "vuc_seed_tail.h" /* 2636256791 */
