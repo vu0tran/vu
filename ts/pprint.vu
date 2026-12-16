@@ -53,6 +53,8 @@ fn keep_group(p: P, n: Int) -> Bool:
   # A JSDoc cast requires a parenthesized operand.
   var end = p.t.nd[n].pos
   while end > 0 and (is_space(int(p.src[end - 1])) or p.src[end - 1] == '\n'): end -= 1
+  # A bare computed access after @ can instead be the next class member.
+  if end > 0 and p.src[end - 1] == '@': return true
   if end < 5 or p.src[end - 2..end] != "*/": return false
   var start = end - 4
   while start > 0 and (p.src[start] != '/' or p.src[start + 1] != '*'): start -= 1
@@ -3139,7 +3141,12 @@ fn needs_parens(p: P, n: Int) -> Bool:
   if kp == ast.N_EXPORTDEFAULT and (kn == ast.N_BINARY and p.t.nd[n].f == scan.T_COMMA): return true
   # arrow body that is an object literal / sequence
   if kp == ast.N_ARROW and un(p, p.t.nd[par].d) == n:
-    if kn == ast.N_OBJECT: return true
+    # Assertions can hide an initial object literal, which would otherwise
+    # be parsed as a block when the arrow body loses its parentheses.
+    var first = n
+    while k(p, first) == ast.N_AS or k(p, first) == ast.N_SATISFIES or k(p, first) == ast.N_NONNULL or k(p, first) == ast.N_PROPACCESS or k(p, first) == ast.N_ELEMACCESS or k(p, first) == ast.N_CALL:
+      first = un(p, p.t.nd[first].a)
+    if k(p, first) == ast.N_OBJECT: return true
   # types
   if kn == ast.N_TUNION or kn == ast.N_TINTER or kn == ast.N_TFUNC or kn == ast.N_TCOND or kn == ast.N_TINFER or kn == ast.N_TOP:
     return type_needs_parens(p, n, par)

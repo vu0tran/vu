@@ -16,6 +16,12 @@ const d = (a?.b.c).d;
 const e = a?.b.c;
 const f = /** @type {T} */ (x);
 type Infer<T> = T extends [(infer F)?] ? F : never;
+const make = () => ({ value: 1 } as Row);
+const check = () => ({ value: 1 } satisfies Row);
+class A {
+  @(d[0])
+  w = 3;
+}
 TS
 "$vp" "$tmp/chain.ts" > "$tmp/out"
 cmp "$tmp/chain.ts" "$tmp/out"
