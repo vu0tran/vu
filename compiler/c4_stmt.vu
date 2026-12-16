@@ -1916,8 +1916,14 @@ fn stmt(var g: G, n: Node) -> Bool:
     if prefix != 0: g.prefix_sums.remove(prefix)
     if ph.len > 0: ph_leave(&g, n, ph)
     for h in held:
+      # (and once more where the loop ends: a push the loop around it made room for, push_fusable,
+      # sets the length after the loop, not at each push)
+      if h.v in g.hh_back:
+        for t in g.hh_back[h.v].split("\n"): emit(&g, t + " = " + g.vars[h.v].cname + ";")
       g.vars[h.v].cname = h.cname + ""
       g.vars[h.v].ptr = h.ptr
+      if h.back != "": g.hh_back[h.v] = h.back + ""
+      else: g.hh_back.remove(h.v)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
     return d
@@ -1938,13 +1944,15 @@ type HdrHold:
   v: Int
   cname: Str
   ptr: Bool
+  back: Str = ""   # the outer loop's write-back targets for this list, put back after (g.hh_back)
 
 fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
   var held: [HdrHold] = []
   if n.is_par or g.par_on: return held
-  var uses: {Str: Bool} = {}   # name: only indexed and asked .len of so far
+  var uses: {Str: Bool} = {}   # name: only indexed, pushed to and asked .len of so far
+  var pushed: {Str: Bool} = {}
   var stop = false
-  hh_walk(n, false, &uses, &stop)
+  hh_walk(n, false, &uses, &pushed, &stop)
   if stop: return held
   for name in uses:
     if not uses[name]: continue
@@ -1955,18 +1963,21 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)
-    if not (el == "Str" or el == "Float" or tkind(g, el) == "struct"): continue
+    if not (el == "Str" or el == "Float" or el == "Byte" or tkind(g, el) == "struct"): continue
     let lv = var_lv(g, v)
     let t = tmp(&g)
     decls.push("__typeof__(" + lv + ") " + t + " = " + lv + ";")
-    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr))
+    # (in a loop inside another that holds it too, a push writes back to both headers)
+    let prev = g.hh_back.get(v, "")
+    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr, prev))
+    if name in pushed: g.hh_back[v] = lv + ("\n" + prev if prev != "" else "")
     g.vars[v].cname = t
     g.vars[v].ptr = false
   return held
 
 # (a name as the list of an index or of .len is a use that keeps its header; any other mention, or
 # a name declared in the loop, doesn't; a closure, a task or a nested function stops it all)
-fn hh_walk(e: Node, ok: Bool, var uses: {Str: Bool}, var stop: Bool):
+fn hh_walk(e: Node, ok: Bool, var uses: {Str: Bool}, var pushed: {Str: Bool}, var stop: Bool):
   let k = e.k
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "uindex":
     stop = true
@@ -1976,12 +1987,17 @@ fn hh_walk(e: Node, ok: Bool, var uses: {Str: Bool}, var stop: Bool):
     elif e.name not in uses: uses[e.name] = true
     return
   if e.name != "" and k != "field" and k != "call": uses[e.name] = false   # (declared here: a let, a loop's name)
+  # (name.push(x): its callee is a field push of the name)
+  let is_push = k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"
+  if is_push: pushed[e.kids[0].kids[0].name] = true
   for i in 0..e.kids.len:
     let c = e.kids[i]
     var cok = false
     if i == 0 and k == "index" and e.kids.len == 2 and e.kids[1].k != "range": cok = true
     if i == 0 and k == "field" and e.name == "len": cok = true
-    hh_walk(c, cok, &uses, &stop)
+    if i == 0 and k == "field" and e.name == "push" and ok: cok = true
+    if is_push and i == 0: cok = true
+    hh_walk(c, cok, &uses, &pushed, &stop)
     if stop: return
 
 # Is e a Str variable owned by this block and never mentioned again in it? Then it can be moved
