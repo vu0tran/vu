@@ -1,0 +1,40 @@
+# attack: all matching positions in order, misses, duplicate keys, threshold, first-hit lookup and mutation
+# expect: output ok
+fn test(ids: [Int], q: [Int]) -> Bool:
+  var h = 0
+  for key in q:
+    for j in 0..ids.len:
+      if ids[j] == key: h = h *% 37 +% j
+    for j in 0..ids.len:
+      if ids[j] == key:
+        h = h *% 37 +% j
+        break
+  var ref = 0
+  for k in q:
+    var first = -1
+    for j in 0..ids.len:
+      let match_key = ids[j] - k
+      if match_key == 0:
+        if first == -1: first = j
+        ref = ref *% 37 +% j
+    if first >= 0: ref = ref *% 37 +% first
+  return h == ref
+
+fn main():
+  var ids: [Int] = []
+  var q: [Int] = []
+  for i in 0..300: q.push(i % 41 - 20)
+  for i in 0..301:
+    if (i == 0 or i == 47 or i == 48 or i == 300) and not test(ids, q):
+      print("bad")
+      return
+    ids.push((i * 3) % 27 - 13)
+  # A sparse table and a dense table use different slot calculations.
+  var sparse: [Int] = []
+  for i in 0..400:
+    sparse.push((i % 19 - 9) * 100003)
+  for j in 0..300: q.push((j % 23 - 11) * 100003)
+  if not test(sparse, q):
+    print("bad sparse")
+    return
+  print("ok")

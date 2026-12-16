@@ -21,7 +21,7 @@ bytes an element) and by comparison (a merge buffer the list's size).
 Tried and dropped: those two. Records wider than 24 bytes moved by cycles in place (only the keys'
 block held) took the program to 154 MB but 3.5% more cycles there and in bench/workloads/sortrecs;
 a merge sort with a buffer half the list's size (as Rust's past 8 MB) didn't lower the peak and was
-8% slower. Test 5892: Str sorts forward and reversed, a computed Str key, a Str field key and an Int
+8% slower. Test 5897: Str sorts forward and reversed, a computed Str key, a Str field key and an Int
 key on 8-byte records, on 3,000 to 20,000 elements, against a Python model; sanitizers clean.
 
 ## Sums over a list passed to a function are checked once, not per element (2x; 2.2-5.3x on big lists of small numbers)

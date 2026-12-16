@@ -1,0 +1,12 @@
+fn main():
+  let n = arg(1, 262144)
+  var a: [Int] = []
+  for i in 0..n: a.push(i)
+  for i in 0..a.len:
+    var x = a[i]
+    for j in 0..128:
+      x = ((x *% 1664525 +% 1013904223) ^ (x >>> 13))
+    a[i] = x
+  var h = 0
+  for x in a: h = h *% 31 +% x
+  print("{h}")

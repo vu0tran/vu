@@ -1,0 +1,13 @@
+fn decode(s: Str) -> [Str]:
+  return from_json(s, [Str]) else []
+
+fn main():
+  let n = arg(1, 400000)
+  var data = "["
+  for i in 0..n: data += "\"pending\","
+  data += "\"done\"]"
+  let words = decode(data)
+  var count = 0
+  for w in words:
+    if w == "pending": count += 1
+  print("{count}")

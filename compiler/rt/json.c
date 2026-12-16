@@ -242,6 +242,18 @@ static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
     for (;;) {
         const uint8_t *run = p;
         p = vu_jplain(p, e);
+#ifdef VU_JWORDS
+        /* Only a fully scanned, unescaped ASCII value. Escapes, UTF-8 and
+           incomplete tokens still use the normal validating decoder. */
+        if (!s.len && run == j->p && p > run && p-run <= 32 && p < e && *p == '"') {
+            const char *word = vu_intern_literal(run, p-run);
+            if (word) {
+                *out = vu_str_lit(word, p-run);
+                j->p = p+1;
+                return true;
+            }
+        }
+#endif
         if (p > run) vu_str_cat_bytes(&s, run, (int64_t)(p - run));
         if (p >= e) { j->p = p; drop_Str(&s); return vu_jfail(j, "unterminated string"); }
         uint8_t c = *p;
