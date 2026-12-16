@@ -7,6 +7,56 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Big lists and maps on macOS keep no stale pages (bench/interleave/mp 1216 -> 880 MB peak, bench/design/par_map 164 -> 124, as Rust's)
+
+Two changes, both about peak memory, measured with `/usr/bin/time -l` on an M-series Mac against the
+build before them (148 programs of bench/ and examples/, every output the same, instructions within
+noise or lower: none more than 3.6% up, and that one spectralnorm, which allocates nothing big).
+
+1. **A fused loop presizes its other lists too.** A `for i in 0..n` loop that pushes to several lists
+   presized all but the one it fills in place (push fusion), which then grew by doubling. Now it is
+   presized as well: bench/design/par_map 163.7 -> 123.9 MB (Rust 123).
+2. **Big buffers on macOS (`VU_BG`, compiler/rt/runtime.c).** macOS's `realloc` of a block of a
+   megabyte or more copies it or moves its pages, and keeps the old block's pages resident in its
+   cache: three 4M-Float lists pushed in one loop peaked at 133 MB for 96 MB of lists. Now a list's or
+   map's buffer of 1 MB or more (made that big, or grown to it) gets a slot of 2 GB of reserved
+   addresses of its own and grows there in place, page by page, with nothing copied; freed, its slot's
+   pages are kept for the next big buffer while the kept and live pages stay within the most the live
+   ones have had, and are given back past that. 64 slots; past them, and on Linux (whose realloc
+   moves pages with mremap), buffers are the C library's as before. Carved builds only, so
+   sanitizer and `--malloc` builds are unchanged.
+
+| program | peak before | after |
+|---|---|---|
+| bench/interleave/mp, bench/design/pf_map | 1216 MB | 880 |
+| bench/interleave/ins | 1094 MB | 880 |
+| bench/intent/distinct | 226 MB | 156 |
+| bench/lib/json | 129 MB | 111 |
+| bench/workloads/hof | 117 MB | 97 |
+| bench/tune/fill | 627 MB | 512 |
+| bench/lib/intmap | 32 MB | 28 |
+
+Tried and dropped on the way (each measured): (a) one big range with regions handed out by best fit,
+growing by `vm_copy` of the old pages: copy-on-write faults, slower; (b) the same moving pages with
+`vm_remap`: bench/lib/intmap went from 33 to 43 MB, because its tables were malloc'd at 1 MB or more
+and their old blocks' pages stayed in the C library's cache when they moved (fixed by making a buffer
+that big a slot from the start); (c) freed slots given back at once: 45% more cycles in a loop that
+builds and drops a big list each pass, so their pages are kept; (d) a fixed 16 MB of kept pages:
+bench/tune/fill 17% more cycles (it drops a 50 MB map each pass), so the limit became the live peak;
+(e) a 1 TB reservation: setting it up cost 8 million instructions, paid by every program with one big
+buffer (bench/cold/join +38%), so it is 128 GB.
+
+Attacks: tests/targeted/5878_big_buffers.vu (lists built and dropped in a loop, 80 and then 200
+alive at once, sort/slice/copy/pop/truncate on big lists, a big `[Byte]` into a Str, a big map, a Str
+builder, 8 tasks making big lists sent over a channel and freed on the main thread, 16 tasks growing
+and dropping big lists and maps), its expected line computed by a Python model; 20 release runs, and
+the ASan/UBSan/LSan run of try.sh (where VU_BG is off). Round 1 found a race (a freed slot was
+decided kept and listed in two steps; now one locked step, and a slot given back is listed only after
+its pages are unmapped) and a fault (a given-back slot's size was read from its unmapped first page
+on reuse; the sizes live in the free table now). Round 2, on the final design: 32 tasks each
+holding 3 to 7 big lists and a big map at once (past the 64 slots, so the C library's buffers mix in),
+15 runs, all equal to a Python model; same cycles as without VU_BG, 315 MB vs 329. It found nothing.
+
 ## A closure passed to a function is inlined there in split builds too (bench/intent groupsum 32% fewer instructions, distinct 30%)
 
 A call that passes known closures gets a copy of the function made for them (kspec), and in that copy
