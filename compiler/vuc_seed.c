@@ -13241,7 +13241,12 @@ VU_FN int64_t fn_memo_work_c(T_Node *restrict v_e);
 VU_FN bool fn_has_return(T_Node *restrict v_e);
 VU_FN int64_t fn_memo_work(T_Node *restrict v_e);
 VU_FN VU_CLONE bool fn_memo_str_rec(T_Node *restrict v_e, vu_str *restrict v_name, L_S_Param *restrict v_ps, L_Int *restrict v_sk);
-VU_FN M3_StrL_Str fn_memo_calls(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN VU_CLONE_NI void fn_vu_par_memo_calls_1(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str v_names, L_Int v_bodies, L_L_Str v_res, int64_t _t24, bool _t29, uint64_t _t31, uint64_t _t32);
+VU_FN void fn_vu_par_memo_calls_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
+VU_FN __attribute__((noinline)) void fn_vu_par_memo_calls_2(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str v_names, L_Int v_bodies, L_L_Str v_res, int64_t _t48, bool _t53, uint64_t _t55, uint64_t _t56);
+VU_FN void fn_vu_par_memo_calls_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
+VU_FN VU_CLONE M3_StrL_Str fn_memo_calls(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN L_Str fn_memo_calls_of(T_G *restrict v_g, T_Node *restrict v_body);
 VU_FN void fn_memo_call_names(T_G *restrict v_g, T_Node *restrict v_e, M3_StrBool *restrict v_seen, L_Str *restrict v_cs);
 VU_FN bool fn_memo_cycle(M3_StrL_Str *restrict v_cg, vu_str *restrict v_name);
 VU_FN bool fn_memo_is_inv(T_G *restrict v_g, vu_str *restrict v_name, int64_t v_k);
@@ -180192,4 +180197,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1472075409 */
+#include "vuc_seed_tail.h" /* 2977078 */
