@@ -5245,6 +5245,105 @@ fn norm_path(p: Str) -> Str:
 
 # bufs: texts read in place of files (vu check --buffer, the language server's unsaved text), by
 # norm_path of the file's path.
+# ---- split helpers written in place
+# fn f(p: Str) -> [Str] whose body is `var l = p.split(...)`, then statements that name only p and l
+# (an `if ...: l.truncate(...)`), then `return l`: at `let x = f(a)` (a a variable) its body is
+# written in place, p read as a and l as x, so the split is the caller's own and its pieces can stay
+# views of a's bytes (split_var_ok); returned from f they were copied, every line of the text
+# (bench/llm's lines_of(text) helpers: lru 184 -> 114 MB).
+fn lsh_helpers(items: [Node]) -> {Str: Node}:
+  var out: {Str: Node} = {}
+  var count: {Str: Int} = {}
+  for it in items:
+    if it.k == "fn": count[it.name] = count.get(it.name, 0) + 1
+  for it in items:
+    if it.k != "fn" or count[it.name] != 1 or it.names.len > 0 or it.ret != "[Str]" or it.kids.len < 2: continue
+    let ps = it.kids[0]
+    if ps.kids.len != 1: continue
+    let pr = ps.kids[0]
+    if pr.flag or pr.flag2 or pr.ty != "Str" or pr.kids.len > 0: continue
+    let b = it.kids[1]
+    if b.kids.len < 2: continue
+    let first = b.kids[0]
+    if first.k != "let" or first.kids.len != 1: continue
+    let e = first.kids[0]
+    if not (e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == pr.name): continue
+    let last = b.kids[b.kids.len - 1]
+    if last.k != "return" or last.kids.len != 1 or last.kids[0].k != "name" or last.kids[0].name != first.name: continue
+    var ok = first.name != pr.name
+    for i in 0..b.kids.len - 1:
+      if not lsh_plain(b.kids[i], pr.name, first.name): ok = false
+    if ok: out[it.name] = copy_node(it)
+  return out
+
+# whether e names nothing but p and l, and has no statement that declares, returns or fails
+fn lsh_plain(e: Node, p: Str, l: Str) -> Bool:
+  if e.k == "name" and e.name != p and e.name != l: return false
+  if e.k == "return" or e.k == "fail" or e.k == "each" or e.k == "range" or e.k == "while" or e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "match" or e.k == "select" or e.k == "ref" or e.k == "try" or e.k == "assign": return false
+  if e.k == "let" and e.name != l: return false
+  for k in e.kids:
+    if not lsh_plain(k, p, l): return false
+  return true
+
+# every function body in items with such calls written in place
+fn lsh_inline(var g: G, var items: [Node]):
+  let hs = lsh_helpers(items)
+  if hs.len == 0: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2 and not lsh_declares(items[i], hs): lsh_block(&g, &items[i].kids[1], hs)
+
+# (a function that has a local or parameter named as a helper: its calls may not be the helper's)
+fn lsh_declares(e: Node, hs: {Str: Node}) -> Bool:
+  if (e.k == "let" or e.k == "param" or e.k == "each" or e.k == "range") and (e.name in hs or e.name2 in hs): return true
+  for k in e.kids:
+    if lsh_declares(k, hs): return true
+  return false
+
+fn lsh_block(var g: G, var b: Node, hs: {Str: Node}):
+  var out: [Node] = []
+  var changed = false
+  for i in 0..b.kids.len:
+    var st = copy_node(b.kids[i])
+    let ex = lsh_expand(&g, st, hs)
+    if ex.len > 0:
+      for x in ex: out.push(copy_node(x))
+      changed = true
+    else:
+      for j in 0..st.kids.len: lsh_block(&g, &st.kids[j], hs)
+      out.push(st)
+  if changed or b.kids.len > 0: b.kids = out
+
+# let x = f(a) for a helper f: its body's statements for this call, or none
+fn lsh_expand(var g: G, st: Node, hs: {Str: Node}) -> [Node]:
+  var none: [Node] = []
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]"): return none
+  let c = st.kids[0]
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "name" or not (c.kids[0].name in hs): return none
+  let a = c.kids[1]
+  if a.k != "arg" or a.name != "" or a.kids.len != 1 or a.kids[0].k != "name": return none
+  let f = hs[c.kids[0].name]
+  let p = f.kids[0].kids[0].name
+  let body = f.kids[1]
+  let l = body.kids[0].name
+  var res: [Node] = []
+  for i in 0..body.kids.len - 1:
+    var x = copy_node(body.kids[i])
+    lsh_rename(&x, p, a.kids[0].name, l, st.name, st.line)
+    renumber(&g, &x)
+    if i == 0:
+      x.name = st.name + ""
+      x.ty = st.ty + ""
+      g.lsh_ids[x.kids[0].id] = true
+    res.push(x)
+  return res
+
+fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
+  e.line = line
+  if e.k == "name":
+    if e.name == p: e.name = a + ""
+    elif e.name == l: e.name = x + ""
+  for i in 0..e.kids.len: lsh_rename(&e.kids[i], p, a, l, x, line)
+
 fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int, bufs: {Str: Str}, var sk: SkelLoad) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
@@ -5897,6 +5996,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.ce_report = os.env("VU_COMPTIME_REPORT") == "1"
   g.pf_on = pf_on and not c_off
   memo_setup(&g, memo)
+  lsh_inline(&g, &items)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
@@ -5939,6 +6039,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
         g2.vdepth = 1000
         g2.tile_mute = 1000
       memo_setup(&g2, memo)
+      lsh_inline(&g2, &items2)
       autopar_info(&g2, items2)
       collect(&g2, items2)
       clines = build(&g2, items2)

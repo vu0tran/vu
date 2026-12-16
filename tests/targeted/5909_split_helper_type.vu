@@ -1,0 +1,10 @@
+# attack: a split helper written in place, given an Int: reported as the call's argument, as before
+# expect: reject expected Str, found Int
+fn lines_of(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  return ls
+
+fn main():
+  let n = 5
+  let x = lines_of(n)
+  print("{x.len}")

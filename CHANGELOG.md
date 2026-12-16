@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## lines_of(text) helpers are written in place, so their lines stay views (lru from bench/llm: 183 -> 115 MB)
+
+The programs in bench/llm read their input with a helper: `fn lines_of(text: Str) -> [Str]` whose
+body is `var ls = text.split("\n")`, a truncate of the empty last line, and `return ls`. Returned, the
+pieces had to be copied: every line of the input. A function of that shape (one read-only Str
+parameter p, returning [Str]; `var l = p.split(...)`, then statements naming only p and l, then
+`return l`) is now written in place at `let x = f(a)`, a a variable, before the checker runs
+(lsh_inline, c5_build.vu): p read as a, l as x, ids new. The split is then the caller's own, and its
+pieces stay views of a under the var split rules (copied just before a changes).
+
+| | before | after | Rust |
+|---|---|---|---|
+| lru (bench/llm, 3M commands), peak | 183 MB | 115 MB | 46 MB |
+| same, cycles | 0.741G | 0.733G | 1.69G |
+
+The rest is the input itself (44 MB) and 24 bytes a line for the list of views; Rust's reads the
+lines one at a time. Attack rounds: the first found the error for an argument of the wrong type
+changed (".split() is a Str method; this is Int" for "expected Str, found Int"); the split written
+in place now reports as the call did. Tests 5908 (empty and unterminated texts, calls in loops and
+nested blocks, the caller's variable named as the helper's local, the result passed on, the text
+replaced, the helper inside an expression; Python model) and 5909 (the error).
+
 ## A var split list keeps its pieces as views (3M lines: 183 -> 114 MB, 17% fewer cycles)
 
 `let parts = s.split(...)` held views into s (copied just before s changes, split_let); a `var`

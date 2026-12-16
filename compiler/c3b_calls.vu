@@ -2318,6 +2318,7 @@ fn just_method(var g: G, e: Node) -> CT:
   if name == "ljust": how = "'<'"
   if name == "rjust": how = "'>'"
   let b = bw_begin(&g, recv, "")
+  if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let w = value(&g, e.kids[1].kids[0], "Int")
   if w.ty != "Int": err(g, e.line, "s." + name + "(width) takes an Int width, not " + tn(w.ty))
@@ -2412,6 +2413,7 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
   if name == "count" and recv.k == "slice" and long_fixed(g, recv.kids[0]) and fixed_text(g, e.kids[1].kids[0]) and fixed_text_of(g, e.kids[1].kids[0]).len == 1: return count_rank(&g, e, recv)
   if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
+  if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
   if want == 0:
@@ -2633,6 +2635,7 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
+    if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code

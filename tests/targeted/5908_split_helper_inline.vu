@@ -1,0 +1,39 @@
+# attack: lines_of(text)-style helpers written in place at let x = f(a): empty and unterminated texts, called in a loop and in nested blocks, the caller's own variable named as the helper's local, the result moved into a function, the text replaced after, the helper inside an expression (not written in place)
+# expect: output 0: 2:a|b 2:a|b 2:| 1:x p,q|r 2 p|q v0|v1|v2 m|n 2 zz
+fn lines_of(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  if text.len == 0 or text.endswith("\n"):
+    ls.truncate(ls.len - 1)
+  return ls
+
+fn fields(t: Str) -> [Str]:
+  var ls = t.split(",")
+  return ls
+
+fn joined(xs: [Str]) -> Str:
+  return "|".join(xs)
+
+fn main():
+  var out: [Str] = []
+  for t in ["", "a\nb\n", "a\nb", "\n\n", "x"]:
+    let ls = lines_of(t)
+    out.push("{ls.len}:{joined(ls)}")
+  var text = "p,q\nr\n"
+  let ls = text.split("\n")
+  let both = ls[0] + "\n" + ls[1]
+  let x = lines_of(both)
+  let f = fields(text)
+  let first = ls[0] + ""
+  let g = fields(first)
+  var kept: [Str] = []
+  for i in 0..3:
+    if i >= 0:
+      let src = "k{i}\nv{i}\n"
+      let y = lines_of(src)
+      kept.push(y[1])
+  let mt = "m\nn\n"
+  let moved = lines_of(mt)
+  let mj = joined(moved)
+  text = "zz"
+  out.push("{joined(x)} {f.len} {joined(g)} {joined(kept)} {mj} {lines_of("u\nv").len} {text}")
+  print(" ".join(out))
