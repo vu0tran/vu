@@ -3186,6 +3186,24 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   fb2.kids.push(fl)
   fin.kids.push(fb2)
   gb.kids.push(fin)
+  # (the parallel part a function of its own, cold_else in c4_stmt.vu, writing back OK, the sums and
+  # anything else the body changes: in place, it took the addresses of the sums for the pool, which
+  # kept them in memory in the loop as written too, the one that runs on one thread or for a short
+  # loop: bench/design/slice_cmp 13% more cycles than with no parallel sums)
+  var wr: {Str: Bool} = {}
+  pp_written(body, &wr)
+  var dec: {Str: Bool} = {}
+  unord_decls(body, &dec)
+  var backs = [ok]
+  for a in accs: backs.push(a + "")
+  for nm, _ in wr:
+    if not (nm in dec) and nm != node.name and not has_str(backs, nm): backs.push(nm + "")
+  go.op = "likely"
+  go.names = backs
+  go.kids[0] = anode("un", line)
+  go.kids[0].op = "not"
+  go.kids[0].kids.push(an(ok, line))
+  go.kids.push(anode("block", line))
   go.kids.push(gb)
   outer.push(go)
   # (then, when OK is false, the loop as written: s_parred compiles the wrapper's own after these)
@@ -3535,10 +3553,10 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
     lvr = anode("index", line)
     lvr.kids.push(copy_node(node.kids[0]))
     lvr.kids.push(ai(0, line))
-  outer.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
   var go = anode("if", line)
   go.kids.push(an(ok, line))
   var gb = anode("block", line)
+  gb.kids.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
   gb.kids.push(alet(ps, true, pm_call("parmap__parts", [an(v, line), an(nch, line)], line), line))
   # (the passes, for the pool's judge: a call too cheap a pass costs more stored and read back than it saves)
   var pn = anode("exprstmt", line)
@@ -3584,8 +3602,6 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   jb.kids.push(js)
   jn.kids.push(jb)
   gb.kids.push(jn)
-  go.kids.push(gb)
-  outer.push(go)
   # (the loop with the results: E as V[i - LO], or for a list V[K], K counted along, each moved out)
   var fin = anode("if", line)
   fin.kids.push(an(ok, line))
@@ -3613,7 +3629,26 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
   fb2.kids.push(fg)
   fin.kids.push(fb2)
-  outer.push(fin)
+  gb.kids.push(fin)
+  # (the parallel part, the results' loop too, a function of its own, cold_else in c4_stmt.vu, which
+  # writes back OK and what the loop's body changes: in place it made a small function too big to
+  # inline where it's called; bench/mem/rays' nearest(), 40 spheres a call, never split, lost its
+  # caller's constant ray origin: 1.08G cycles against 0.88G with no pipelines)
+  var wr: {Str: Bool} = {}
+  pp_written(node.kids[bi], &wr)
+  var dec: {Str: Bool} = {}
+  unord_decls(node.kids[bi], &dec)
+  var backs = [ok]
+  for nm, _ in wr:
+    if not (nm in dec) and nm != node.name: backs.push(nm + "")
+  go.op = "likely"
+  go.names = backs
+  go.kids[0] = anode("un", line)
+  go.kids[0].op = "not"
+  go.kids[0].kids.push(an(ok, line))
+  go.kids.push(anode("block", line))
+  go.kids.push(gb)
+  outer.push(go)
   var par = anode("block", line)
   move_nodes(&outer, &par.kids)
   pr_ids(&p, &par)

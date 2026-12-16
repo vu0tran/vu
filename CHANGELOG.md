@@ -80,6 +80,97 @@ memory, the same commit before and after, medians of 6 runs: bench/workloads/sor
 big blocks back). Tried and dropped on the way: giving back freed slots' kept pages whenever live
 buffers pass their peak (lost intmap's and 5878's reuse for no gain once the scratch buffers were slots).
 
+### A key sort's scratch in one block (bench/mem/points 19% less memory)
+
+`sort(key:)` by a number made 2n entries of keys and indices for its radix passes, then, for the
+order, a copy of the list in a second block while the first was still held. For records of 16 bytes
+and more one block now holds both in turn: the keys, then the order moved to its end and the copy
+built at its start (each index lands past every key entry still to be read). Scratch for 1M 48-byte
+records: 80 -> 56 MB. bench/mem/points 124 -> 101 MB (Rust twin 72), sortrecs' Float-key sort alone
+111 -> 98 MB; cycles the same or fewer (points 0.295 -> 0.292G). Test 5886 (8-, 16- and 48-byte
+records, reverse, ties in order, a sort of sorted input; Python model). (Test mistake on the way: the
+argument is `reverse:`, not `rev:`.)
+
+### Pure functions with parallel loops can be cached (par_tasks 4.7x on one thread, 2.2x on ten)
+
+Adaptive memoization turned down any function whose C mentioned the pool (`vu_par_`, a `fn_vu_par_`
+body), so a pure function lost its cache as soon as one of its loops became a parallel sum, map or
+pipeline, which every eligible loop does. bench/workloads/par_tasks calls `row(i % n, n)` 6,000 times
+for 1,200 distinct rows: built without parallel sums it was cached (1.7G instructions), with them
+not (8.4G). A par loop's body is now judged by its own C like the function's (no print, no channel,
+no C call...), and handing it to the pool isn't counted as using a function as a value. par_tasks:
+one thread 1.83 -> 0.39 s, ten 0.215 -> 0.099 s, same output; the compiler checking itself unchanged
+(1.97G instructions). tests/memo/14_par now expects its `sum_par`, whose body is a par loop, cached
+too (TSan clean).
+
+### A parallel sum's parallel part out of line (bench/design/slice_cmp and tmplist 11% faster)
+
+A parallel sum (parred_wrap) handed the pool the addresses of the caller's variables, its sums among
+them, in place: clang then kept the sums in memory in the loop as written too, the one that runs on
+one thread and for short loops. Its parallel part is now a function of its own (cold_else), as a
+pipeline's is, writing back OK, the sums and anything else the body changes. slice_cmp 0.431 ->
+0.384G cycles and tmplist 0.170 -> 0.150G on one thread (with parallel maps off: 0.383 and 0.150), the
+same output. Test 5891: +, min and max sums written back from the parallel part (taken on ten threads,
+checked with a counter) and a short sum in a small function; Python model.
+
+Found on the way: adaptive memoization turned down every function whose C called a copy with some
+arithmetic unchecked (`fn_d__nc17f234fcdeb1`), since memo_c_base took only digits after `__nc` and
+copy_tag now writes 12 hex digits; and the parts cold_else moves out of a function (`fn_vu_cold_F_N`)
+counted as calls of something impure. Both are now read as part of the function they came from.
+tests/memo/32: a pixel-row sum and a nearest-of-40 pipeline, both cached by default (TSan clean).
+Not changed: llist and shapes still pay 13-15% on one thread in a program with a parallel loop.
+Measured by editing llist's C (bench/mem/llist 12000 1000, one thread, cycles): the thread-local
+lookups cost nothing (x28 holds them); VU_SEVERAL is 0.684 against 0.640G with it off, and the rest of
+VU_PAR another 0.640 -> 0.592. Turning off the node count and the shared-chunk check until a second
+thread starts (a run-time flag) won back only 0.684 -> 0.670: no single cause, so nothing changed.
+
+Attack round (Linux CI): two ways the copies back missed a write, both found by the suites. A lent
+`m.get` value is a pointer with hidden copies (`_tN`) a loop that changes the map copies the Str into:
+out of line, the copy went to cold_else's own local, never back (LeakSanitizer: tests 4802 and 756 on
+Linux; macOS has no leak checker). And a loop that holds a pushed list in a local header (#174)
+writes it back to the outer name, which cold_else hadn't captured: the compiler itself, built with its
+parallel forms on, was C the C compiler rejected (match_values; run_selfhost and run_split). Now an
+else that names one of the caller's temporaries, points a pointer elsewhere or writes a held list
+back stays inline. Re-measured: rays 0.890, life 0.289, par_tasks 1.17, slice_cmp 0.385, tmplist
+0.151G cycles, as before.
+
+### A par loop's own row is checked once (bench/workloads/life 19% faster on one thread)
+
+life's `step()` writes `out[y][x]` for every cell, and its row loop runs as a parallel loop. The inner
+`for x` checked its reads of `g[up]`, `g[y]` and `g[down]` once before it, but not `out[y]`: a list a
+par loop splits was never read once (stable_list), and each write chose between the unchecked and the
+checked row (`par_ok ? &out.data[y] : vu_at(...)`), which kept clang from simplifying the loop. Now
+the row at the loop's own variable, which no other thread touches, is read once like the others, and
+inside the copy that checked x against its length, which counts as 0 when y is outside out, the row
+needs no check either (g.par_row). life: one thread 0.357 -> 0.289G cycles (parallel maps off: 0.275),
+same output; nothing else in the scan moved beyond 0.7%. Tests 5888 (rows of a grid, a row pushed to
+in the body, a row's previous element, an automatic and two explicit par loops; Python model), 5889 (a
+row shorter than the inner loop: the same panic at the same line), 5890 (fewer rows than the loop's
+range: likewise), on one thread and ten.
+
+### Small functions with a parallel loop are inlined again (bench/mem/rays 18% faster)
+
+bench/mem/rays' `nearest()` (40 spheres a call) became a parallel pipeline that never splits, and the
+function grew too big for clang to inline into the pixel loop, which lost the constant ray origin:
+1.08G cycles against 0.88G with parallel maps off (Rust 0.88G). Three things made it big, each needed:
+- `vu_red_nch_s`, the site's check of whether to split, was inlined whole (atomics, a 128-bit multiply,
+  the pool's state) into every function with a parallel sum, map or pipeline. Now only no pass and one
+  pass are answered in place; the rest is a call (noinline: static, clang inlined it straight back).
+- A pipeline's parallel part, and the loop that takes its results (a second copy of the body), are now
+  a function of their own (cold_else), as a parallel map's already were; it writes back OK and every
+  name the loop's body changes (pp_written, without its own declarations).
+- cold_else copied the caller's locals into its box with memcpy from their addresses, which kept them
+  in memory for the rest of the function (1.28G with the two above). Each now goes through a copy of
+  its own (`{ T vu_t = v; memcpy(box, &vu_t, ...); }`, and back the same way).
+
+rays: one thread 1.083 -> 0.891G cycles, ten 0.360 -> 0.300 s, the same picture. Unchanged (within
+0.3%): life, shapes, llist, slice_cmp, tmplist, spectral-norm (cold_else's first user), nbody,
+mandelbrot, fannkuch, binarytrees, render and bench/lib; sort 3.5% fewer cycles, nsieve 1.9%. Test
+5887: a pipeline's body writing an optional struct, a count, a list, a var Int and a var map, run with
+the parallel part taken (checked with a counter on ten threads: all three calls) and on one thread;
+Python model. Targeted 2095/2095, memo 31/31, run_mt 136/136. (Test mistake: `" | ".join(out)`, not
+`join(out, ...)`.)
+
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
 | loop over 400,000 small Ints, 100,000 times | before | after |

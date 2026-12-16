@@ -4626,6 +4626,10 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   var backs: [Str] = []
   var off = "0"
   var seen: {Str: Bool} = {}
+  var inl = false
+  for hv in g.hh_back:
+    for t in g.hh_back[hv].split("\n"):
+      if text.find(t + " = ", 0) >= 0: inl = true
   let cb = tmp(&g)
   for si in 0..g.scopes.len:
     for v in copy_ints(g.scopes[si].order):
@@ -4641,6 +4645,9 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         if g.vars[v].ptr: cty = cty + " *"
       if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
       seen[c] = true
+      # (the caller's own temporaries (a lent m.get's copies, a loop's held list header) and a pointer
+      # pointed elsewhere are written in ways the copies back can't follow: such an else stays inline)
+      if c.startswith("_t") or (g.vars[v].ptr and c != "env" and text.find(c + " = &", 0) >= 0): inl = true
       # (a pointer, a var or borrowed parameter, has its target copied: the code there reads it as
       # (*name), now a local's address)
       let isp = g.vars[v].ptr and c != "env"
@@ -4648,7 +4655,11 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       if isp: base = ct(g, g.vars[v].ty)
       var src = "&" + c
       if isp: src = c + ""
-      ins.push("memcpy(" + cb + " + " + off + ", " + src + ", sizeof(" + base + "));")
+      # (a local's value goes through a copy of its own: its address taken, even only by memcpy, kept
+      # it in memory in the rest of the function, and kept a small function from being inlined:
+      # bench/mem/rays' nearest() 1.28G cycles against 0.89G)
+      if isp: ins.push("memcpy(" + cb + " + " + off + ", " + src + ", sizeof(" + base + "));")
+      else: ins.push("{{ " + base + " vu_t = " + c + "; memcpy(" + cb + " + " + off + ", &vu_t, sizeof(" + base + ")); }}")
       pre.push("    " + base + " vu_cp_" + c + "; memcpy(&vu_cp_" + c + ", vu_cb + " + off + ", sizeof(" + base + "));")
       if isp:
         pre.push("    " + base + " *vu_pp_" + c + " = &vu_cp_" + c + ";")
@@ -4657,8 +4668,13 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       undefs.push("#undef " + c)
       if has_str(n.names, g.vars[v].name):
         post.push("    memcpy(vu_cb + " + off + ", &vu_cp_" + c + ", sizeof(" + base + "));")
-        backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
+        if isp: backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
+        else: backs.push("{{ " + base + " vu_t; memcpy(&vu_t, " + cb + " + " + off + ", sizeof(" + base + ")); " + c + " = vu_t; }}")
       off = off + " + sizeof(" + base + ")"
+  if inl:
+    for l in wl: g.lines.push(l)
+    close(&g)
+    return
   g.ncold += 1
   let fname = "fn_vu_cold" + fname_seq(&g)
   g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
@@ -5924,7 +5940,11 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
     if rk.base in s.other or rk.base in s.decl or rk.base in s.changed or rk.base in s.rowuse or rk.name in s.refd: return false
     if steady_int(g, s, rk.name) == "": return false
     let bv = lookup(g, rk.base)
-    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or has_frozen(g, bv, "part"): return false
+    # (a list a par loop splits: only its row at the loop's own variable, which no other thread
+    # touches; bench/workloads/life's out[y][x] = ..., in step()'s rows made a parallel loop, was
+    # checked at every write: 14% more instructions than the loop as written)
+    let own_row = g.par_on and rk.name == g.par_var and rk.off == 0
+    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or (has_frozen(g, bv, "part") and not own_row): return false
     let et = inner_of(g.vars[bv].ty)
     return et == "Str" or (tkind(g, et) == "list" and et != "[Bool]")
   let d = name.find(".")

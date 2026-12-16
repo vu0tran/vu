@@ -82,7 +82,12 @@ fn place_at(var g: G, e: Node) -> Place:
           ety_put(&g, e.kids[0], vt)
         return par_elem(&g, v, e)
     pure_index(&g, e.kids[1])
+    # (out[y][x] where the loop around checked x once against out[y]'s length, which it counts as 0
+    # when y is out of out's range: out[y] needs no check either, par_elem)
+    let s_prow = g.par_row
+    g.par_row = g.par_on and e.id in g.plain_idx and e.kids[0].k == "index"
     let b = place(&g, e.kids[0])
+    g.par_row = s_prow
     if not b.ok or b.ty == "Str": return no_place()
     if is_set(b.ty): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")
     if tkind(g, b.ty) == "map":
@@ -260,6 +265,7 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
   if not (v in g.par_owned): g.par_owned[v] = e.line
   let l = var_lv(g, v)
   let ix = g.vars[i].cname + ""
+  if g.par_row: return Place(true, pv, "(" + l + ").data[" + ix + "]", inner_of(vty), false, false)
   return Place(true, pv, "(*(" + g.par_ok + " ? &(" + l + ").data[" + ix + "] : vu_at_" + mg(g, vty) + "(&" + l + ", " + ix + ", {lnc(e.line)})))", inner_of(vty), false, false)
 
 # The type of e, without keeping any ownership effects of generating it.

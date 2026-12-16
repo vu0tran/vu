@@ -1,0 +1,15 @@
+# attack: a par loop's own row out[y] read once: a row shorter than the inner loop still panics at its index
+# expect: panic index 100 out of bounds for a list of length 100
+fn step(g: [[Int]], var out: [[Int]]):
+  for y in 0..g.len:
+    for x in 0..g[y].len:
+      out[y][x] = g[y][x] * 2
+
+fn main():
+  var g: [[Int]] = []
+  var o: [[Int]] = []
+  for y in 0..5000:
+    g.push([1] * 120)
+    o.push([0] * (120 if y != 3777 else 100))
+  step(g, &o)
+  print("{o[0][0]}")
