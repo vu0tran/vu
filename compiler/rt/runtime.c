@@ -1834,6 +1834,8 @@ static inline char *vu_bg_slot(const void *p) { return vu_bg_lo + ((size_t)((con
 static inline size_t vu_bg_mapped(const char *slot) { size_t t; memcpy(&t, slot, sizeof t); return t; }
 /* a big buffer with room for n bytes, NULL when there's no slot for it */
 __attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n);
+/* the same for a buffer that won't grow (a sort's scratch): a slot's kept pages past twice n go back */
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc_fixed(size_t n);
 /* room for n bytes in big buffer p, in place: 0 when n passes its slot */
 __attribute__((noinline)) VU_ONCE int vu_bg_extend(void *p, size_t n);
 /* a big buffer freed: its slot listed for the next, its pages kept (within the live peak) or given back */
@@ -1849,7 +1851,10 @@ __attribute__((noinline)) VU_ONCE int vu_bg_extend(void *p, size_t n) {
     __atomic_add_fetch(&vu_bg_live, nt - t, __ATOMIC_RELAXED);
     return 1;
 }
-__attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n) {
+static void *vu_bg_take(size_t n, int fixed);
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n) { return vu_bg_take(n, 0); }
+__attribute__((noinline)) VU_ONCE void *vu_bg_alloc_fixed(size_t n) { return vu_bg_take(n, 1); }
+static void *vu_bg_take(size_t n, int fixed) {
     if (n > VU_BG_SLOT - 2 * (size_t)65536) return NULL;
     char *slot = NULL;
     pthread_mutex_lock(&vu_bg_mu);
@@ -1890,6 +1895,18 @@ __attribute__((noinline)) VU_ONCE void *vu_bg_alloc(size_t n) {
         size_t t = vu_bg_pg;
         memcpy(slot, &t, sizeof t);
         __atomic_add_fetch(&vu_bg_live, t, __ATOMIC_RELAXED);
+    }
+    else {
+        /* (a buffer that won't grow, in a slot with pages kept for more than twice what it needs, gives
+           the rest back: they'd stay resident unused while the next big buffers fault in pages of their
+           own. A list's or map's keeps them to grow into, as a map's tables that double do:
+           bench/tune/fill took 18% more cycles when every slot gave back what it didn't need) */
+        size_t need = (n + 2 * vu_bg_pg - 1) & ~(vu_bg_pg - 1);
+        if (fixed && kept > 2 * need + ((size_t)1 << 20)) {
+            if (mmap(slot + need, kept - need, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) vu_oom();
+            memcpy(slot, &need, sizeof need);
+            __atomic_sub_fetch(&vu_bg_live, kept - need, __ATOMIC_RELAXED);
+        }
     }
     vu_bg_extend(slot + vu_bg_pg, n);
     return slot + vu_bg_pg;
@@ -4397,6 +4414,20 @@ VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     return r;
 }
 #endif
+/* A sort's scratch buffer (freed with free): one of VU_BG_MIN bytes or more is a big buffer's slot, whose
+   pages go back when it's freed (or are kept for the next within the live peak), where macOS's malloc
+   keeps a freed big block's pages in its cache: a key sort of 600,000 records kept its keys, order and
+   copy, 73 MB over the list, bench/workloads/sortrecs 130 -> 111 MB. From 8 MB: a smaller one faults its pages in afresh where
+   malloc reuses cached ones (5878, 3% more cycles from one 4 MB radix buffer). */
+#ifndef VU_SCRATCH_BG
+#define VU_SCRATCH_BG ((size_t)8 << 20)
+#endif
+static inline void *vu_scratch(size_t n) {
+#ifdef VU_BG
+    if (n >= VU_SCRATCH_BG) { void *g = vu_bg_alloc_fixed(n); if (g) return g; }
+#endif
+    return vu_malloc(n);
+}
 /* ---- sorting. Every sort is stable (equal elements keep their order, with rev too, as in Python's
    sorted(reverse=True)); Floats sort NaN after every number (before them with rev).
    Numbers (and sort(key:) by a number) sort by a radix sort: each value becomes a 64-bit key that
@@ -4655,7 +4686,7 @@ static void NAME(T *a, int64_t n, bool rev) { \
         } \
         return; \
     } \
-    T *buf = (T *)vu_malloc((size_t)n * sizeof(T)); \
+    T *buf = (T *)vu_scratch((size_t)n * sizeof(T)); \
     NAME##_radix(a, buf, n, rev); \
     free(buf); \
 }
@@ -5051,7 +5082,7 @@ static int64_t *vu_dict_order(const vu_str *keys, int64_t n, bool rev) {
     uint8_t slots[128] = {0}, order[64];
     const vu_str *dict[64];
     int64_t count[64] = {0}, next[64];
-    uint8_t *ids = (uint8_t *)vu_malloc((size_t)n);
+    uint8_t *ids = (uint8_t *)vu_scratch((size_t)n);
     unsigned used = 0;
     for (int64_t i = 0; i < n; i++) {
         const vu_str *s = keys + i;
@@ -5084,7 +5115,7 @@ static int64_t *vu_dict_order(const vu_str *keys, int64_t n, bool rev) {
         next[order[i]] = offset;
         offset += count[order[i]];
     }
-    int64_t *ix = (int64_t *)vu_malloc((size_t)n * sizeof(*ix));
+    int64_t *ix = (int64_t *)vu_scratch((size_t)n * sizeof(*ix));
     for (int64_t i = 0; i < n; i++) ix[next[ids[i]]++] = i;
     free(ids);
     return ix;
@@ -5095,7 +5126,7 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
         int64_t *ix = vu_dict_order(keys, n, rev);
         if (ix) return ix;
     }
-    vu_kix *p = (vu_kix *)vu_malloc((size_t)n * 2 * sizeof(vu_kix));
+    vu_kix *p = (vu_kix *)vu_scratch((size_t)n * 2 * sizeof(vu_kix));
     for (int64_t i = 0; i < n; i++) p[i].i = i;
     vu_order_str(keys, p, p + n, n, 0, 0);
     int64_t *ix = (int64_t *)p;   /* (written over p from the front: ix[i] is 8 bytes, p[i] 16) */
@@ -5117,7 +5148,7 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
 /* Moves the elements (sz bytes each) into the order ix gives. */
 static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix) {
     char *a = (char *)base;
-    char *buf = (char *)vu_malloc((size_t)n * sz);
+    char *buf = (char *)vu_scratch((size_t)n * sz);
     for (int64_t i = 0; i < n; i++) memcpy(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
     memcpy(a, buf, (size_t)n * sz);
     free(buf);
@@ -5159,7 +5190,7 @@ static bool vu_merge_runs(void *base, int64_t n, size_t sz, const void *keys, si
     int64_t i = first, j = mid;
     char *a = (char *)base;
     size_t bytes = (size_t)(hi-first) * sz;
-    char *buf = (char *)vu_malloc(bytes), *out = buf;
+    char *buf = (char *)vu_scratch(bytes), *out = buf;
     while (i < mid && j < hi) {
         int64_t src = vu_run_lt(k, stride, j, i, str, rev) ? j++ : i++;
         memcpy(out, a + src * sz, sz);
@@ -5184,7 +5215,7 @@ static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
 static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
-    vu_kix *p = (vu_kix *)vu_malloc((size_t)n * 2 * sizeof(vu_kix));
+    vu_kix *p = (vu_kix *)vu_scratch((size_t)n * 2 * sizeof(vu_kix));
     char *a = (char *)base;
     bool sorted = true;
     for (int64_t i = 0; i < n; i++) {
@@ -5233,7 +5264,7 @@ static void vu_sort_prefix(void *base, int64_t n, size_t sz, uint64_t (*key)(voi
         }
     }
     /* Copyable rows have no destructors. Only the prefix will be observed. */
-    char *buf = (char *)vu_malloc((size_t)k * sz);
+    char *buf = (char *)vu_scratch((size_t)k * sz);
     for (int64_t j = k; j > 0; j--) {
         memcpy(buf + (size_t)(j-1)*sz, a + (size_t)h[0].i*sz, sz);
         h[0] = h[j-1];
@@ -5246,7 +5277,7 @@ static void vu_sort_prefix(void *base, int64_t n, size_t sz, uint64_t (*key)(voi
 static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
-    vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
+    vu_str *keys = (vu_str *)vu_scratch((size_t)n * sizeof(vu_str));
     char *a = (char *)base;
     for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
     if (!vu_merge_runs(base, n, sz, keys, sizeof(*keys), true, rev)) {
@@ -5265,7 +5296,7 @@ static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool 
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
     if (vu_merge_runs(base, n, sz, (char *)base + off, sz, true, rev)) return;
-    vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
+    vu_str *keys = (vu_str *)vu_scratch((size_t)n * sizeof(vu_str));
     char *a = (char *)base + off;
     for (int64_t i = 0; i < n; i++) {
         const vu_str *s = (const vu_str *)(const void *)(a + (size_t)i * sz);
@@ -5367,7 +5398,7 @@ static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
         } \
     } \
     if (vu_n > 16) { \
-        T *vu_buf = (T *)vu_malloc((size_t)vu_n * sizeof(T)); \
+        T *vu_buf = (T *)vu_scratch((size_t)vu_n * sizeof(T)); \
         T *vu_src = vu_a, *vu_dst = vu_buf, *vu_t; \
         /* (7 passes in each block, the same for a short last one, so every block ends in vu_buf) */ \
         for (int64_t vu_bl = 0; vu_bl < vu_n; vu_bl += 2048) { \
@@ -5390,7 +5421,7 @@ static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
     T *vu_rows = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \
     if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \
     if (sizeof(T) >= 128 && vu_n >= 128) { \
-        int64_t *vu_ix = (int64_t *)vu_malloc((size_t)vu_n * sizeof(int64_t)); \
+        int64_t *vu_ix = (int64_t *)vu_scratch((size_t)vu_n * sizeof(int64_t)); \
         for (int64_t vu_i = 0; vu_i < vu_n; vu_i++) vu_ix[vu_i] = vu_i; \
         VU_SORT_RUNS(int64_t, vu_ix, CALL, F, DEREF, VU_SORT_INDIRECT); \
         vu_sort_cycles(vu_rows, vu_n, sizeof(T), vu_ix); \
