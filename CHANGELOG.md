@@ -122,6 +122,21 @@ Attack round: 5870_long_str_eq compares strings of 17, 24 and 100 bytes with the
 copies, with copies that differ at the first or last byte, with literals and as map keys (expected
 values from Python). It found nothing. Not run: the full gate (CI runs it).
 
+## Faster first build from the C seed
+
+The bootstrap script distributes whole functions across up to eight C compiler jobs.
+It enables the same thread pool as the self-hosted compiler for parallel checks and
+code generation. A failed parallel build retries the original single-file command.
+Set VU_BOOTSTRAP_JOBS=1 to use that command directly.
+
+On Linux x86-64 with GCC 14, generating C for golint/main.vu took 6.80 seconds
+with the original bootstrap compiler at f6a63ed and 2.77 seconds with the eight-job
+build. These are medians of seven alternating pairs on the same machine, with
+identical output. From the project root, time each compiler with
+`CC=true VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp ./vu build golint/main.vu --emit-c /tmp/golint.c -o /tmp/golint`.
+This excludes the native C compiler. Run tests/run_bootstrap.sh to verify the
+split, serial and failure paths on a small seed.
+
 ## Count split fields directly on string slices
 
 For a named string, `text[start..end].split(",").len` now counts fields without building a
