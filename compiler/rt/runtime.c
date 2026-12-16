@@ -5120,8 +5120,10 @@ static int64_t *vu_dict_order(const vu_str *keys, int64_t n, bool rev) {
     free(ids);
     return ix;
 }
-/* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). */
-static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
+/* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). The
+   block it's in may go on past ix[n - 1]: *room says how many bytes, free for vu_apply_order's copy. */
+static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev, size_t *room) {
+    *room = 0;
     if (n >= 4096) {
         int64_t *ix = vu_dict_order(keys, n, rev);
         if (ix) return ix;
@@ -5130,6 +5132,7 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
     for (int64_t i = 0; i < n; i++) p[i].i = i;
     vu_order_str(keys, p, p + n, n, 0, 0);
     int64_t *ix = (int64_t *)p;   /* (written over p from the front: ix[i] is 8 bytes, p[i] 16) */
+    *room = (size_t)n * (2 * sizeof(vu_kix) - sizeof(int64_t));
     if (!rev) { for (int64_t i = 0; i < n; i++) ix[i] = p[i].i; }
     else {
         /* groups of equal strings from the last to the first, each in its order */
@@ -5145,13 +5148,16 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
     }
     return ix;
 }
-/* Moves the elements (sz bytes each) into the order ix gives. */
-static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix) {
+/* Moves the elements (sz bytes each) into the order ix gives. The copy goes in the room left in ix's
+   block past its end when it fits (the radix keys' block, 32 bytes an element where ix takes 8): a
+   sort of 1M strings held 56 MB of scratch at once with a block of its own, 32 MB without. */
+static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix, size_t room) {
     char *a = (char *)base;
-    char *buf = (char *)vu_scratch((size_t)n * sz);
+    bool own = room < (size_t)n * sz;
+    char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)(void *)(ix + n);
     for (int64_t i = 0; i < n; i++) memcpy(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
     memcpy(a, buf, (size_t)n * sz);
-    free(buf);
+    if (own) free(buf);
 }
 /* One sorted batch followed by another needs only a stable merge. Keys
    are either Str headers (possibly fields of the rows) or vu_kix entries
@@ -5207,8 +5213,9 @@ static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix)))) vu_oom();
     if (vu_merge_runs(a, n, sizeof(*a), a, sizeof(*a), true, rev)) return;
-    int64_t *ix = vu_order_strs(a, n, rev);
-    vu_apply_order(a, n, sizeof(vu_str), ix);
+    size_t room;
+    int64_t *ix = vu_order_strs(a, n, rev, &room);
+    vu_apply_order(a, n, sizeof(vu_str), ix, room);
     free(ix);
 }
 /* xs.sort(key: f): f called once per element; then the elements are put in the keys' order. */
@@ -5241,7 +5248,7 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
         } else {
             int64_t *ix = (int64_t *)p;
             for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-            vu_apply_order(base, n, sz, ix);
+            vu_apply_order(base, n, sz, ix, kb - (size_t)n * sizeof(int64_t));
         }
     }
     free(blk);
@@ -5296,8 +5303,9 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     char *a = (char *)base;
     for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
     if (!vu_merge_runs(base, n, sz, keys, sizeof(*keys), true, rev)) {
-        int64_t *ix = vu_order_strs(keys, n, rev);
-        vu_apply_order(base, n, sz, ix);
+        size_t room;
+        int64_t *ix = vu_order_strs(keys, n, rev, &room);
+        vu_apply_order(base, n, sz, ix, room);
         free(ix);
     }
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
@@ -5317,9 +5325,10 @@ static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool 
         const vu_str *s = (const vu_str *)(const void *)(a + (size_t)i * sz);
         keys[i] = (vu_str){s->data, s->len, -1};
     }
-    int64_t *ix = vu_order_strs(keys, n, rev);
+    size_t room;
+    int64_t *ix = vu_order_strs(keys, n, rev, &room);
     free(keys);
-    vu_apply_order(base, n, sz, ix);
+    vu_apply_order(base, n, sz, ix, room);
     free(ix);
 }
 /* xs.sort(by: before), written out where it's called for the element type T: whether the element at

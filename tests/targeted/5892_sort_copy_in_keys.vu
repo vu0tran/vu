@@ -1,0 +1,45 @@
+# attack: sorts whose copy now goes in the radix keys' block (Str lists forward and reversed, a computed Str key, a Str field key, an Int key on 8-byte records), short and long lists, against a Python model
+# expect: output -2944937048335001909 s1-3 s999-3 | -8022354245800533176 s999-3 | 2833057826145268047 | -8266582979790748165 s1-2 s9999-5 | -2362075826221753806 s9999-5 | -3911125551043216089 | 2592273210564592619 s10004-2 s9997-1 | 6852100712404959989 s9997-1 | -630007912959086324
+type Pt:
+  k: Int
+
+type Rec:
+  id: Int
+  name: Str
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn hs(xs: [Str]) -> Int:
+  var h = 0
+  for i in 0..xs.len: h = h *% 31 +% xs[i].len *% (i + 1) +% int(xs[i][xs[i].len - 1])
+  return h
+
+fn main():
+  var out: [Str] = []
+  for n in [3000, 5000, 20000]:
+    var seed = n
+    var a: [Str] = []
+    var b: [Str] = []
+    for i in 0..n:
+      let s = "s{next(&seed) % (n * 3)}-{i % 7}"
+      b.push(s + "")
+      a.push(s)
+    a.sort()
+    out.push("{hs(a)} {a[0]} {a[n - 1]}")
+    b.sort(reverse: true)
+    out.push("{hs(b)} {b[0]}")
+    var rs: [Rec] = []
+    for i in 0..n: rs.push(Rec(i, "r{next(&seed) % 500}"))
+    rs.sort(key: fn(r) => r.name)
+    var h = 0
+    for r in rs: h = h *% 31 +% r.id
+    rs.sort(key: fn(r) => r.name + "{r.id % 3}", reverse: true)
+    for r in rs: h = h *% 37 +% r.id
+    var ps: [Pt] = []
+    for i in 0..n: ps.push(Pt(next(&seed) % 1000))
+    ps.sort(key: fn(p) => p.k)
+    for p in ps: h = h *% 41 +% p.k
+    out.push("{h}")
+  print(" | ".join(out))

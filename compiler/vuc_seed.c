@@ -5121,8 +5121,10 @@ static int64_t *vu_dict_order(const vu_str *keys, int64_t n, bool rev) {
     free(ids);
     return ix;
 }
-/* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). */
-static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
+/* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). The
+   block it's in may go on past ix[n - 1]: *room says how many bytes, free for vu_apply_order's copy. */
+static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev, size_t *room) {
+    *room = 0;
     if (n >= 4096) {
         int64_t *ix = vu_dict_order(keys, n, rev);
         if (ix) return ix;
@@ -5131,6 +5133,7 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
     for (int64_t i = 0; i < n; i++) p[i].i = i;
     vu_order_str(keys, p, p + n, n, 0, 0);
     int64_t *ix = (int64_t *)p;   /* (written over p from the front: ix[i] is 8 bytes, p[i] 16) */
+    *room = (size_t)n * (2 * sizeof(vu_kix) - sizeof(int64_t));
     if (!rev) { for (int64_t i = 0; i < n; i++) ix[i] = p[i].i; }
     else {
         /* groups of equal strings from the last to the first, each in its order */
@@ -5146,13 +5149,16 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
     }
     return ix;
 }
-/* Moves the elements (sz bytes each) into the order ix gives. */
-static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix) {
+/* Moves the elements (sz bytes each) into the order ix gives. The copy goes in the room left in ix's
+   block past its end when it fits (the radix keys' block, 32 bytes an element where ix takes 8): a
+   sort of 1M strings held 56 MB of scratch at once with a block of its own, 32 MB without. */
+static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix, size_t room) {
     char *a = (char *)base;
-    char *buf = (char *)vu_scratch((size_t)n * sz);
+    bool own = room < (size_t)n * sz;
+    char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)(void *)(ix + n);
     for (int64_t i = 0; i < n; i++) memcpy(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
     memcpy(a, buf, (size_t)n * sz);
-    free(buf);
+    if (own) free(buf);
 }
 /* One sorted batch followed by another needs only a stable merge. Keys
    are either Str headers (possibly fields of the rows) or vu_kix entries
@@ -5208,8 +5214,9 @@ static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix)))) vu_oom();
     if (vu_merge_runs(a, n, sizeof(*a), a, sizeof(*a), true, rev)) return;
-    int64_t *ix = vu_order_strs(a, n, rev);
-    vu_apply_order(a, n, sizeof(vu_str), ix);
+    size_t room;
+    int64_t *ix = vu_order_strs(a, n, rev, &room);
+    vu_apply_order(a, n, sizeof(vu_str), ix, room);
     free(ix);
 }
 /* xs.sort(key: f): f called once per element; then the elements are put in the keys' order. */
@@ -5242,7 +5249,7 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
         } else {
             int64_t *ix = (int64_t *)p;
             for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-            vu_apply_order(base, n, sz, ix);
+            vu_apply_order(base, n, sz, ix, kb - (size_t)n * sizeof(int64_t));
         }
     }
     free(blk);
@@ -5297,8 +5304,9 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     char *a = (char *)base;
     for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
     if (!vu_merge_runs(base, n, sz, keys, sizeof(*keys), true, rev)) {
-        int64_t *ix = vu_order_strs(keys, n, rev);
-        vu_apply_order(base, n, sz, ix);
+        size_t room;
+        int64_t *ix = vu_order_strs(keys, n, rev, &room);
+        vu_apply_order(base, n, sz, ix, room);
         free(ix);
     }
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
@@ -5318,9 +5326,10 @@ static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool 
         const vu_str *s = (const vu_str *)(const void *)(a + (size_t)i * sz);
         keys[i] = (vu_str){s->data, s->len, -1};
     }
-    int64_t *ix = vu_order_strs(keys, n, rev);
+    size_t room;
+    int64_t *ix = vu_order_strs(keys, n, rev, &room);
     free(keys);
-    vu_apply_order(base, n, sz, ix);
+    vu_apply_order(base, n, sz, ix, room);
     free(ix);
 }
 /* xs.sort(by: before), written out where it's called for the element type T: whether the element at
@@ -179991,199 +180000,4 @@ VU_FN L_Int fn_spare_prep(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 18790 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN VU_CLONE void fn_spare_collect(T_G *restrict v_g, T_Node *restrict v_body, L_Int *restrict v_ids) {
-    #line 18798 "vuc.vu"
-    VU_ENTER("spare_collect");
-    #line 18799 "vuc.vu"
-    VU_AT(VU_L(18799));
-    #line 18799 "vuc.vu"
-    {
-        #line 18799 "vuc.vu"
-        int64_t _t1 = 0; int64_t _t2 = vu_len(((*v_body).f_kids).len);
-        #line 18799 "vuc.vu"
-        for (int64_t v_i = _t1; v_i < _t2; v_i++) {
-            #line 18800 "vuc.vu"
-            VU_AT(VU_L(18800));
-            #line 18800 "vuc.vu"
-            if ((vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_body).f_kids, v_i, VU_L(18800))).f_k, "if", 2))) {
-                #line 18801 "vuc.vu"
-                VU_AT(VU_L(18801));
-                #line 18801 "vuc.vu"
-                {
-                    #line 18801 "vuc.vu"
-                    L_S_Node *_t3 = &(*vu_atn_L_S_Node(&(*v_body).f_kids, v_i, VU_L(18801))).f_kids; int64_t _t4 = _t3->len;
-                    #line 18801 "vuc.vu"
-                    for (int64_t _t5 = 0; _t5 < _t4; _t5++) {
-                        #line 18801 "vuc.vu"
-                        T_Node *v_b = &_t3->data[_t5];
-                        #line 18802 "vuc.vu"
-                        VU_AT(VU_L(18802));
-                        #line 18802 "vuc.vu"
-                        if ((vu_str_eq_lit(&(*v_b).f_k, "block", 5))) {
-                            #line 18802 "vuc.vu"
-                            VU_AT(VU_L(18802));
-                            #line 18802 "vuc.vu"
-                            ({ T_G* _t7 = &(*v_g); T_Node* _t8 = &(*v_b); L_Int* _t9 = &(*v_ids); fn_spare_collect(_t7, _t8, _t9);  });
-                        #line 18802 "vuc.vu"
-                        }
-                    #line 18801 "vuc.vu"
-                    }
-                #line 18801 "vuc.vu"
-                }
-            #line 18800 "vuc.vu"
-            }
-            #line 18803 "vuc.vu"
-            VU_AT(VU_L(18803));
-            #line 18803 "vuc.vu"
-            T_Node *v_st = &(*vu_atn_L_S_Node(&(*v_body).f_kids, v_i, VU_L(18803)));
-            #line 18804 "vuc.vu"
-            VU_AT(VU_L(18804));
-            #line 18804 "vuc.vu"
-            vu_str v_kind = fn_spare_kind(&(*v_st));
-            #line 18805 "vuc.vu"
-            VU_AT(VU_L(18805));
-            #line 18805 "vuc.vu"
-            if ((({ vu_str *_t10 = &v_kind; bool _t11 = (vu_str_eq_lit(&(*_t10), "", 0)); _t11; }) || vu_mhas_M3_IntInt(&(*v_g).f_spare_lets, &(*v_st).f_id))) {
-                #line 18805 "vuc.vu"
-                VU_AT(VU_L(18805));
-                #line 18805 "vuc.vu"
-                drop_Str(&v_kind);
-                #line 18805 "vuc.vu"
-                continue;
-            #line 18805 "vuc.vu"
-            }
-            #line 18806 "vuc.vu"
-            VU_AT(VU_L(18806));
-            #line 18806 "vuc.vu"
-            bool v_ok = true;
-            #line 18807 "vuc.vu"
-            VU_AT(VU_L(18807));
-            #line 18807 "vuc.vu"
-            {
-                #line 18807 "vuc.vu"
-                int64_t _t12 = ((int64_t)v_i + 1); int64_t _t13 = vu_len(((*v_body).f_kids).len);
-                #line 18807 "vuc.vu"
-                if ((_t12 >= _t13 || ((__int128)_t12 + (0) >= 0 && (__int128)_t13 - 1 + (0) < (__int128)(((*v_body)).f_kids).len))) {
-                    #line 18807 "vuc.vu"
-                    for (int64_t v_j = _t12; v_j < _t13; v_j++) {
-                        #line 18808 "vuc.vu"
-                        VU_AT(VU_L(18808));
-                        #line 18808 "vuc.vu"
-                        if ((v_ok && (!({ T_G* _t14 = &(*v_g); T_Node* _t15 = &(*(&((*v_body).f_kids).data[v_j])); vu_str* _t16 = &(*v_st).f_name; bool _t17 = false; bool _t18 = fn_spare_uses(_t14, _t15, _t16, _t17);  _t18; })))) {
-                            #line 18808 "vuc.vu"
-                            VU_AT(VU_L(18808));
-                            #line 18808 "vuc.vu"
-                            v_ok = false;
-                        #line 18808 "vuc.vu"
-                        }
-                    #line 18807 "vuc.vu"
-                    }
-                #line 18807 "vuc.vu"
-                }
-                #line 18807 "vuc.vu"
-                else {
-                    #line 18807 "vuc.vu"
-                    for (int64_t v_j = _t12; v_j < _t13; v_j++) {
-                        #line 18808 "vuc.vu"
-                        VU_AT(VU_L(18808));
-                        #line 18808 "vuc.vu"
-                        if ((v_ok && (!({ T_G* _t21 = &(*v_g); T_Node* _t22 = &(*vu_atn_L_S_Node(&(*v_body).f_kids, v_j, VU_L(18808))); vu_str* _t23 = &(*v_st).f_name; bool _t24 = false; bool _t25 = fn_spare_uses(_t21, _t22, _t23, _t24);  _t25; })))) {
-                            #line 18808 "vuc.vu"
-                            VU_AT(VU_L(18808));
-                            #line 18808 "vuc.vu"
-                            v_ok = false;
-                        #line 18808 "vuc.vu"
-                        }
-                    #line 18807 "vuc.vu"
-                    }
-                #line 18807 "vuc.vu"
-                }
-            #line 18807 "vuc.vu"
-            }
-            #line 18809 "vuc.vu"
-            VU_AT(VU_L(18809));
-            #line 18809 "vuc.vu"
-            if ((!v_ok)) {
-                #line 18809 "vuc.vu"
-                VU_AT(VU_L(18809));
-                #line 18809 "vuc.vu"
-                drop_Str(&v_kind);
-                #line 18809 "vuc.vu"
-                continue;
-            #line 18809 "vuc.vu"
-            }
-            #line 18810 "vuc.vu"
-            VU_AT(VU_L(18810));
-            #line 18810 "vuc.vu"
-            vu_str v_ty = vu_str_lit("Str", 3);
-            #line 18811 "vuc.vu"
-            VU_AT(VU_L(18811));
-            #line 18811 "vuc.vu"
-            if (({ vu_str *_t28 = &v_kind; bool _t29 = (vu_str_eq_lit(&(*_t28), "split", 5)); _t29; })) {
-                #line 18811 "vuc.vu"
-                VU_AT(VU_L(18811));
-                #line 18811 "vuc.vu"
-                { vu_str _t30 = vu_str_lit("[Str]", 5); vu_str *_t31 = &v_ty; drop_Str(_t31); *_t31 = _t30; }
-            #line 18811 "vuc.vu"
-            }
-            #line 18812 "vuc.vu"
-            VU_AT(VU_L(18812));
-            #line 18812 "vuc.vu"
-            if (({ vu_str *_t32 = &v_kind; bool _t33 = (vu_str_eq_lit(&(*_t32), "list", 4)); _t33; })) {
-                #line 18813 "vuc.vu"
-                VU_AT(VU_L(18813));
-                #line 18813 "vuc.vu"
-                { vu_str _t34 = fn_resolve(&(*v_g), &(*v_st).f_ty, (*v_st).f_line); vu_str *_t35 = &v_ty; drop_Str(_t35); *_t35 = _t34; }
-                #line 18814 "vuc.vu"
-                VU_AT(VU_L(18814));
-                #line 18814 "vuc.vu"
-                if (({ vu_str _t39 = ({ T_G* _t36 = &(*v_g); vu_str* _t37 = &v_ty; vu_str _t38 = fn_tkind(_t36, _t37);  _t38; }); bool _t40 = (!vu_str_eq_lit(&_t39, "list", 4)); drop_Str(&_t39); _t40; })) {
-                    #line 18814 "vuc.vu"
-                    VU_AT(VU_L(18814));
-                    #line 18814 "vuc.vu"
-                    drop_Str(&v_ty);
-                    #line 18814 "vuc.vu"
-                    drop_Str(&v_kind);
-                    #line 18814 "vuc.vu"
-                    continue;
-                #line 18814 "vuc.vu"
-                }
-            #line 18812 "vuc.vu"
-            }
-            #line 18815 "vuc.vu"
-            VU_AT(VU_L(18815));
-            #line 18815 "vuc.vu"
-            vu_str v_cname = fn_tmp(&(*v_g));
-            #line 18816 "vuc.vu"
-            VU_AT(VU_L(18816));
-            #line 18816 "vuc.vu"
-            int64_t v_v = ({ T_G* _t41 = &(*v_g); vu_str _t46 = ({ vu_str _t42 = vu_str_lit("$", 1); vu_str _t45 = ({ vu_str *_t43 = &v_cname; vu_str _t44 = vu_str_concat(&_t42, &(*_t43)); _t44; }); drop_Str(&_t42); _t45; }); vu_str* _t47 = &v_ty; vu_str* _t48 = &v_cname; vu_str _t49 = vu_str_lit("local", 5); bool _t50 = true; bool _t51 = false; int64_t _t52 = (*v_st).f_line; int64_t _t53 = fn_new_var__O2(_t41, _t46, _t47, _t48, &_t49, _t50, _t51, _t52); drop_Str(&_t49); _t53; });
-            #line 18817 "vuc.vu"
-            VU_AT(VU_L(18817));
-            #line 18817 "vuc.vu"
-            fn_declare(&(*v_g), v_v);
-            #line 18818 "vuc.vu"
-            VU_AT(VU_L(18818));
-            #line 18818 "vuc.vu"
-            ({ T_G* _t54 = &(*v_g); vu_str _t67 = ({ vu_str _t58 = ({ T_G* _t55 = &(*v_g); vu_str* _t56 = &v_ty; vu_str _t57 = fn_ct(_t55, _t56);  _t57; }); vu_str _t66 = ({ vu_str _t59 = vu_str_lit(" ", 1); vu_str _t65 = ({ vu_str *_t60 = &v_cname; vu_str _t64 = ({ vu_str _t61 = vu_str_lit(" = {0};", 7); vu_str _t63 = ({ vu_str _t62 = {0}; vu_str_reserve(&_t62, (_t58).len + (_t59).len + ((*_t60)).len + (_t61).len); vu_str_cat(&_t62, &_t58); vu_str_cat(&_t62, &_t59); vu_str_cat(&_t62, &(*_t60)); vu_str_cat(&_t62, &_t61); _t62; }); drop_Str(&_t61); _t63; }); _t64; }); drop_Str(&_t59); _t65; }); drop_Str(&_t58); _t66; }); fn_emit(_t54, _t67);  });
-            #line 18819 "vuc.vu"
-            VU_AT(VU_L(18819));
-            #line 18819 "vuc.vu"
-            { int64_t _t68 = v_v; vu_mset_M3_IntInt(&(*v_g).f_spare_lets, &(int64_t){(*v_st).f_id}, _t68, VU_L(18819)); }
-            #line 18820 "vuc.vu"
-            VU_AT(VU_L(18820));
-            #line 18820 "vuc.vu"
-            ({ int64_t _t69 = (*v_st).f_id; vu_push_L_Int(&(*v_ids), _t69); });
-            #line 18799 "vuc.vu"
-            drop_Str(&v_cname);
-            #line 18799 "vuc.vu"
-            drop_Str(&v_ty);
-            #line 18799 "vuc.vu"
-            drop_Str(&v_kind);
-        #line 18799 "vuc.vu"
-        }
-    #line 18799 "vuc.vu"
-    }
-}
-#include "vuc_seed_tail.h" /* 1194672165 */
+#include "vuc_seed_tail.h" /* 1792769628 */
