@@ -12866,6 +12866,7 @@ VU_FN void fn_vaccum(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v
 VU_FN VU_CLONE T_VRange fn_vrange(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_ta, vu_str *restrict v_tb, T_VScan *restrict v_s, M3_StrBool *restrict v_cands, M3_StrS_VRange *restrict v_ranges, T_Node *restrict v_e, int64_t v_depth);
 VU_FN VU_CLONE void fn_vmark(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, T_Node *restrict v_e, int64_t v_depth, T_VPlan *restrict v_plan);
 VU_FN int64_t fn_count_calls(T_Node *restrict v_n, vu_str *restrict v_name);
+VU_FN L_Int fn_nl_elem_range(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE L_Int fn_vstatic(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, int64_t v_depth);
 VU_FN vu_str fn_vr_struct(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e);
 VU_FN VU_CLONE T_Node fn_subst_args(T_Node *restrict v_e, M3_StrS_Node *restrict v_args);
@@ -180020,4 +180021,4 @@ VU_FN bool fn_spare_let(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restric
     #line 18784 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 123178724 */
+#include "vuc_seed_tail.h" /* 798689082 */

@@ -22127,6 +22127,9 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in g.elem_iv and lookup(g, e.kids[0].name) >= 0:
     let ev = g.elem_iv[e.kids[0].name]
     return VRange(true, false, "(__int128){ev.lo}", "(__int128){ev.hi}")
+  if e.k == "index":
+    let nr = nl_elem_range(g, e)
+    if nr.len == 2: return VRange(true, false, "(__int128){nr[0]}", "(__int128){nr[1]}")
   if e.k == "name" and e.name in s.decl and e.name in g.fn_lets and not (e.name in s.changed):
     return vrange(g, n, ta, tb, s, cands, ranges, g.fn_lets[e.name], depth + 1)
   if e.k == "name":
@@ -22205,6 +22208,20 @@ fn count_calls(n: Node, name: Str) -> Int:
   for c in n.kids: k += count_calls(c, name)
   return k
 
+# The range of xs[i] for an [Int] xs kept narrow, in the copy of a loop made for its width, a list the
+# loop only reads (nl_versions: it can't change width there): that width's signed range. A sum of its
+# elements (`for x in xs: s += x`) then adds without checks, checked once before the loop (vaccum), and
+# so does a product of two (xs[i] * xs[j]: at most 2^62 for 4-byte elements). [] otherwise.
+fn nl_elem_range(g: G, e: Node) -> [Int]:
+  if e.k != "index" or e.kids.len != 2 or e.kids[0].k != "name": return []
+  let nv = lookup(g, e.kids[0].name)
+  if nv < 0 or not (nv in g.nl_fix): return []
+  let w = g.nl_fix[nv]
+  if w == "0": return [-128, 127]
+  if w == "1": return [-32768, 32767]
+  if w == "2": return [-2147483648, 2147483647]
+  return []
+
 # A range of e known at compile time, from the ranges of struct fields (field_ranges in c5_build.vu):
 # it.price * it.qty with price in 0..999 and qty in 0..49. [] when unknown.
 fn vstatic(g: G, s: VScan, e: Node, depth: Int) -> [Int]:
@@ -22212,6 +22229,7 @@ fn vstatic(g: G, s: VScan, e: Node, depth: Int) -> [Int]:
   if e.k == "int":
     if e.big or e.ival > VMAX_OFF or e.ival < -VMAX_OFF: return []
     return [e.ival, e.ival]
+  if e.k == "index": return nl_elem_range(g, e)
   if e.k == "field" and e.kids.len == 1:
     let t = vr_struct(g, s, e.kids[0])
     let key = t + "." + e.name

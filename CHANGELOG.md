@@ -7,6 +7,38 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Sums over a narrow [Int] are checked once, not per element (2.2-5.3x on big lists of small numbers)
+
+A big `[Int]` whose values fit in 1, 2 or 4 bytes is kept that narrow, and a loop that reads it is
+made in a copy for each width (nl_versions). In such a copy the elements' range is now known (the
+width's signed range, `nl_elem_range` in c4_stmt.vu), so the accumulator proof (vaccum) covers
+`for x in xs: s += x`, `s -= xs[i] * 3` and `s += xs[i] * xs[j]`: the loop checks once, before it
+starts, that the start plus the passes times the largest term fits in an Int, and then adds without
+checks (and multiplies without them: two 4-byte elements' product is under 2^62). When the check
+fails (a start near the largest Int, a sum that really overflows) the loop runs checked as before and
+stops at the same operation with the same message. Lists of 8 bytes, and lists the loop changes,
+are as before.
+
+Measured (instructions and cycles, macOS, the build before against this one, same output):
+
+| loop over 400,000 small Ints, 100,000 times | before | after |
+|---|---|---|
+| `for i in 0..xs.len: s += xs[i]` | 200.0G instr, 40.2G cycles | 35.0G, 7.5G (5.3x) |
+| `for x in xs: s += x` and `s -= xs[i] * 3` (2,000 times, 1, 2 and 4 bytes) | 9.62G, 2.25G | 3.8-4.4G, 1.00-1.06G (2.2x) |
+
+148 programs of bench/ and examples/: every output the same, no instruction change past 3.4% but in
+the two threaded ones that vary run to run (tasks_skew, par_map, which has no Int lists). Only lists
+of 2^20 elements or more (or ones that look like node ids) are kept narrow, so small lists are
+unchanged. Not done: a sum over an 8-byte list still checks each addition (bench/design/tmplist and
+hof's 7-11% more cycles than Rust are those checks).
+
+Attacks: tests/targeted/5879_narrow_list_sums.vu (sums, differences and products at all three
+widths, starts near both ends of Int that fail the check and run checked, empty and literal lists;
+each width's copy confirmed reached) and 5880_narrow_sum_overflow.vu (a product sum over a 4-byte
+list that overflows: the same panic as before). Both outputs equal the old compiler's and a Python
+model's. Round 1 found two mistakes of mine in the test (sums that overflow in the test's own
+arithmetic, which the old compiler stopped at too), no compiler bug; targeted suite 2089 passed.
+
 ## Big lists and maps on macOS keep no stale pages (bench/interleave/mp 1216 -> 880 MB peak, bench/design/par_map 164 -> 124, as Rust's)
 
 Two changes, both about peak memory, measured with `/usr/bin/time -l` on an M-series Mac against the
