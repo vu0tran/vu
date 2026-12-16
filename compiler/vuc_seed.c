@@ -180112,4 +180112,4 @@ VU_FN bool fn_s_spawn(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19183 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1842088965 */
+#include "vuc_seed_tail.h" /* 495335635 */
