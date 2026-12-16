@@ -7,6 +7,42 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A closure passed to a function is inlined there in split builds too (bench/intent groupsum 32% fewer instructions, distinct 30%)
+
+A call that passes known closures gets a copy of the function made for them (kspec), and in that copy
+each call through the closure names the closure's C function directly, so the C compiler can inline
+it. In a split build (every optimized build of a program past the size where it is compiled in
+parts) that only worked when the closure landed in the same part as the copy. Small functions are
+already copied into every part that calls them (`vu_cp_...`), but only for calls `NAME(`; a closure
+appears as a value, `(void (*)(void))NAME`, so the copy kept calling the original out of line in
+another part. `sp_scan` (c5_build.vu) now counts that form as a call too, and the value names the
+part's own copy. Function values can't be compared in Vu, so which copy a value names never
+shows.
+
+Measured on an M-series Mac (instructions, the least of 5 alternating runs, 10M rows):
+
+| program | before | after |
+|---|---|---|
+| groupsum_intent, data.sum_by dense keys | 0.875G | 0.417G |
+| groupsum_intent, scattered keys | 2.75G | 2.06G |
+| distinct_intent (three modes) | 0.58G / 0.60G / 1.09G | 0.40G / 0.43G / 0.84G |
+
+`data.sum_by` alone went from 0.032 s to 0.016 s, the same as with every list kept at 8 bytes.
+The benchmark scan (167 programs, old and new compiler on the same source): every output the same;
+spectralnorm -7%, design/snt -10%, auto/case_take -3%, nothing else past 2% except
+workloads/tasks_skew, whose instruction count moves between 3.4G and 5.3G from run to run with
+either compiler (threads that spin).
+
+Tried and not kept: giving a kspec copy's narrow-list loop versions priority over its never-called
+original (mode 0 31% faster, but scattered keys 25% slower: `sum_by`'s `+=` sums outgrow the width
+their copy was chosen for); keeping such accumulating lists out of the copies, or widening them to 8
+bytes first (mixed, -16% to +25%); splitting `sum_by`'s other ways into functions of their own
+(within noise once the closures inline).
+
+Attack round: `tests/targeted/5877_closure_values_copied.vu` (closures with captured values,
+nested and recursive callers, two closures to one copy, views). It found nothing; the targeted
+suite passed (2084).
+
 ## Lists a loop pushes to are held in a local header too (bench/lib/revcomp 2x, now level with Rust)
 
 The local header a loop keeps for a list it only indexes (below) now also covers a list the loop

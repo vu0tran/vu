@@ -38936,7 +38936,12 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
       if not (k in seen):
         seen[k] = true
         out.refs.push(k)
-      if j < t.len and t[j] == '(':
+      # (a call, or a closure's function made into a value, (void (*)(void))NAME: a call through it
+      # that the C compiler sees the function of, as kspec's copies make, calls the part's copy and
+      # inlines it. Function values are never compared, so which copy a value names doesn't matter:
+      # bench/intent/groupsum_intent's data.sum_by called its two closures out of line in another part,
+      # 0.65G instructions, 0.37G inlined)
+      if (j < t.len and t[j] == '(') or (i >= 16 and t[i - 16..i] == "(void (*)(void))"):
         out.calls.push(i)
         out.calls.push(k)
     i = sp_next(t, j)
