@@ -2724,23 +2724,37 @@ __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const c
     va_start(ap, fmt); vsnprintf((char *)s->data + s->len, (size_t)n + 1, fmt, ap); va_end(ap);
     s->len += n;
 }
-/* u's decimal digits written backwards ending at end, two at a time from a table; returns the first */
+static inline void vu_put8(char *o, uint32_t v);   /* (pow10.c) */
+/* Emit complete eight-digit suffixes with the same writer used for
+   floats. The leading group fits in 32 bits and needs no padding. */
 static inline char *vu_utoa(char *end, unsigned long long u) {
     static const char d2[201] =
         "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
         "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
     char *p = end;
-    while (u >= 100) { unsigned r = (unsigned)(u % 100); u /= 100; p -= 2; memcpy(p, d2 + 2 * r, 2); }
-    if (u >= 10) { p -= 2; memcpy(p, d2 + 2 * u, 2); }
-    else *--p = (char)('0' + u);
+    while (u >= 100000000) {
+        p -= 8;
+        vu_put8(p, (uint32_t)(u % 100000000));
+        u /= 100000000;
+    }
+    uint32_t top = (uint32_t)u;
+    while (top >= 100) {
+        p -= 2;
+        memcpy(p, d2 + 2 * (top % 100), 2);
+        top /= 100;
+    }
+    if (top >= 10) { p -= 2; memcpy(p, d2 + 2 * top, 2); }
+    else *--p = (char)('0' + top);
     return p;
 }
-/* How many decimal digits u has. */
+/* Count the leading group in 32 bits too. */
 static inline int vu_ndigits(unsigned long long u) {
     int n = 1;
-    while (u >= 10000) { u /= 10000; n += 4; }
-    return n + (u >= 10) + (u >= 100) + (u >= 1000);
+    while (u >= 100000000) { u /= 100000000; n += 8; }
+    uint32_t top = (uint32_t)u;
+    if (top >= 10000) { top /= 10000; n += 4; }
+    return n + (top >= 10) + (top >= 100) + (top >= 1000);
 }
 /* An integer in decimal, as "%lld" would write it: its digits written straight into s's buffer. */
 static void vu_str_cat_int(vu_str *s, long long v) {
@@ -3911,6 +3925,33 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
        no longer than old fits in s's size; a one-byte old is counted first (16 bytes at a time). */
     const uint8_t *p = old->len <= s->len ? (const uint8_t *)vu_memmem(s->data, (size_t)s->len, old->data, (size_t)old->len) : NULL;
     if (!p) { vu_str_cat_bytes(&r, s->data, s->len); return r; }
+    /* Deleting a byte: copy sparse spans in bulk. When another hit is
+       close, compact a short block without a branch or a call per hit.
+       Resume searching after each block so a dense prefix doesn't slow
+       down a long clean suffix. The write cursor never passes the read cursor. */
+    if (old->len == 1 && nw->len == 0 && s->len - (p - s->data) >= 32 &&
+        memchr(p + 1, old->data[0], 4)) {
+        uint8_t drop = old->data[0];
+        vu_str_reserve(&r, s->len);
+        int64_t src = 0, dst = 0;
+        while (p) {
+            int64_t at = p - s->data;
+            if (at > src) memcpy(r.data + dst, s->data + src, (size_t)(at - src));
+            dst += at - src;
+            src = at + 1;
+            if (s->len - at >= 32 && memchr(p + 1, drop, 4)) {
+                for (; src < at + 32; src++) {
+                    uint8_t c = s->data[src];
+                    r.data[dst] = c;
+                    dst += c != drop;
+                }
+            }
+            p = memchr(s->data + src, drop, (size_t)(s->len - src));
+        }
+        if (src < s->len) memcpy(r.data + dst, s->data + src, (size_t)(s->len - src));
+        r.len = dst + (s->len - src);
+        return r;
+    }
     /* Specialize after the first match. A one-byte substitution preserves
        every offset, so a dense run is a single vector pass. Keep sparse or
        short tails on the normal search/copy path. */
@@ -3951,13 +3992,15 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
 }
 /* ---- Python's string methods. Strings are bytes; whitespace is ASCII (space \t \n \r \v \f). */
 static inline bool vu_is_ws(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static inline vu_b16 vu_ws_mask(vu_b16 v) {
+    return (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
+}
 /* How many bytes from d[i] on (up to n) are whitespace (ws true) or not (ws false): 16 at a time
    while there are 16, the lanes that are ' ' or '\t'..'\r' found with two vector compares. A word or
    a run of spaces split() steps over is then one or two blocks, not a test of each byte. */
 static inline int64_t vu_ws_skip(const uint8_t *d, int64_t i, int64_t n, bool ws) {
     while (n - i >= 16) {
-        vu_b16 v = vu_b16_load(d + i);
-        vu_b16 m = (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
+        vu_b16 m = vu_ws_mask(vu_b16_load(d + i));
         int k = vu_b16_run(ws ? m : ~m);
         i += k;
         if (k < 16) return i;
@@ -3972,7 +4015,7 @@ static inline void vu_strip_ends(const uint8_t *d, int64_t n, const vu_str *char
     if (!chars) {
         if (left && a < b && vu_is_ws(d[a])) a = vu_ws_skip(d, a, b, true);
         if (right && b > a && vu_is_ws(d[b-1])) {
-            while (b-a >= 16) {
+            while (b >= 16 && b-a >= 16) {  /* keep d+b-16 visibly in bounds after inlining */
                 vu_b16 v = vu_b16_load(d+b-16);
                 vu_b16 m = (vu_b16)(v == vu_b16_splat(' ')) | (vu_b16)((vu_b16)(v - vu_b16_splat('\t')) < vu_b16_splat(5));
                 if (vu_b16_run(m) != 16) break;
@@ -4096,10 +4139,35 @@ static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
         if (!sep->len) vu_fail(line, "split() separator can't be empty");
         return 1 + vu_str_count(s, sep);
     }
-    int64_t pos = 0, n = 0;
-    vu_str word;
-    while (vu_split_view(s, NULL, &pos, &word, line)) n++;
-    return n;
+    if (!s->len) return 0;
+    const uint8_t *d = s->data;
+    bool leading_ws = vu_is_ws(d[0]);
+    int64_t total = !leading_ws, i = 1;
+    /* Long uniform prefixes have no word boundaries. Check four blocks per
+       reduction so a single long field or whitespace run stays cheap. */
+    while (s->len - i >= 64) {
+        vu_b16 a = vu_ws_mask(vu_b16_load(d + i));
+        vu_b16 b = vu_ws_mask(vu_b16_load(d + i + 16));
+        vu_b16 c = vu_ws_mask(vu_b16_load(d + i + 32));
+        vu_b16 e = vu_ws_mask(vu_b16_load(d + i + 48));
+        if (leading_ws ? !vu_b16_all(a & b & c & e) : !vu_b16_none(a | b | c | e)) break;
+        i += 64;
+    }
+    /* Remaining words start at whitespace-to-nonwhitespace transitions.
+       Overlap adjacent blocks by one byte to count starts at boundaries. */
+    while (s->len - i >= 16) {
+        int64_t blocks = (s->len - i) / 16;
+        if (blocks > 255) blocks = 255;  /* as in vu_count_byte, avoid byte overflow */
+        vu_b16 acc = vu_b16_splat(0);
+        for (int64_t b = 0; b < blocks; b++, i += 16) {
+            vu_b16 prev = vu_ws_mask(vu_b16_load(d + i - 1));
+            vu_b16 curr = vu_ws_mask(vu_b16_load(d + i));
+            acc -= prev & ~curr;
+        }
+        total += vu_b16_sum(acc);
+    }
+    for (; i < s->len; i++) total += vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]);
+    return total;
 }
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
@@ -5500,6 +5568,23 @@ VU_ONCE void vu_par_submit(vu_par_job *j) {
     pthread_mutex_unlock(&vu_par_mu);
 }
 #endif
+/* vu_par_submit, waking at most want of the pool's waiting threads (a job too small to share among
+   all of them: each thread woken costs its wake-up and its search for a chunk, whether or not one is
+   left for it). Threads already awake still join it. */
+VU_ONCE void vu_par_submit_n(vu_par_job *j, int want);
+#ifndef VU_PART
+VU_ONCE void vu_par_submit_n(vu_par_job *j, int want) {
+    vu_par_up();
+    pthread_mutex_lock(&vu_par_mu);
+    int w = vu_par_wwait;
+    vu_par_wwait = 0;   /* (vu_par_link wakes nobody: the signals below do) */
+    vu_par_link(j);
+    vu_par_wwait = w;
+    if (want >= w) { if (w) pthread_cond_broadcast(&vu_par_go); }
+    else for (int i = 0; i < want; i++) pthread_cond_signal(&vu_par_go);
+    pthread_mutex_unlock(&vu_par_mu);
+}
+#endif
 /* (under vu_par_mu) the job off the list: no thread joins it from now on */
 VU_ONCE void vu_par_unlink(vu_par_job *j);
 #ifndef VU_PART
@@ -5666,7 +5751,8 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
     else memset(sl, 0, sizeof(vu_par_slot) * (size_t)nsl);
     if (sl) { j.sl = (vu_par_slot *)sl; j.u = u; j.nu = nu; j.nsl = nsl; j.nch = (nu - 1) / cku + 1; }
     j.nest = 1;
-    vu_par_submit(&j);
+    /* (chunks that can't be split need no more threads than there are chunks besides the caller's) */
+    vu_par_submit_n(&j, sl || nch - 1 >= (uint64_t)n ? n : (int)(nch - 1));
     vu_par_mine(&j);
     vu_par_retire(&j, vu_ap_jmp == NULL && !vu_par_in_lib());
     free(sl);
@@ -5691,6 +5777,9 @@ typedef struct { vu_par_fn fn; void *ctx; int failed, det; uint64_t fc; } vu_rt_
 typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; vu_rt_job *rt; } vu_ap_job;
 VU_G __thread vu_ap_job *vu_ap_cur;   /* a worker's chunk of a parallel unordered loop, for vu_ap_park */
 VU_G __thread uint64_t vu_ap_c;
+#ifndef VU_AP_SHARE
+#define VU_AP_SHARE 100000   /* ns of work, at the first chunk's rate, for each thread a loop wakes (VU_CDEFS=VU_AP_SHARE=N) */
+#endif
 #ifndef VU_AP_WAKE
 #define VU_AP_WAKE 200000   /* ns of work, at the first chunk's rate, worth waking the pool for (VU_CDEFS=VU_AP_WAKE=N) */
 #endif
@@ -5939,7 +6028,9 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0, fn == vu_rt_one ? (vu_rt_job *)ctx : NULL};
     vu_par_job pj;
     vu_par_job_init(&pj, vu_ap_one, &a, cnt - 1, 1, cnt - 1, top);
-    vu_par_submit(&pj);
+    /* (threads to wake: one for each VU_AP_SHARE ns of the work left, at the first chunk's rate) */
+    uint64_t left = dt * (cnt - 1) / VU_AP_SHARE;
+    vu_par_submit_n(&pj, left >= (uint64_t)n ? n : left < 1 ? 1 : (int)left);
     vu_par_chunks(&pj);
     pthread_mutex_lock(&vu_par_mu);
     vu_par_unlink(&pj);
@@ -6698,6 +6789,26 @@ static void vu_guard_init(void *top) {
 /* (a map scans its entries up to 8; past that hashing a key, a few multiplications since vu_fhash,
    beats comparing it with each: 16 before, with SipHash) */
 #define VU_SMALL_MAP 8
+/* Until a Str map builds its index, the hash field holds an exact
+   representation for equal-length keys up to eight bytes, or the last
+   eight bytes of longer keys. vu_mbig replaces it with the real hash. */
+static inline uint64_t vu_small_key(const vu_str *k) {
+    const uint8_t *p = k->data;
+    int64_t n = k->len;
+    if (n >= 8) {
+        uint64_t x;
+        memcpy(&x, p + n - 8, 8);
+        return x;
+    }
+    if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, p, 4);
+        memcpy(&b, p + n - 4, 4);
+        return ((uint64_t)a << 32) | b;
+    }
+    if (!n) return 0;
+    return ((uint64_t)p[0] << 16) | ((uint64_t)p[n >> 1] << 8) | p[n - 1];
+}
 /* A Str variable's hash, kept once computed (ok) for its later lookups in maps (vu_mhashc, map_sc.c) */
 /* and the entry it was last found at in a map (m, e): a later lookup in the same map checks that
    entry's key first (a live entry with an equal key is the one, whatever changed in between), skipping
@@ -7112,8 +7223,14 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; } vu_lix;
-static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys); }
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
+static inline void vu_lix_clear(vu_lix *ix) {
+    free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys);
+}
+static inline void vu_lix_drop(vu_lix *ix) {
+    if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
+    vu_lix_clear(ix);
+}
 /* Stable byte buckets. The first 256 slots are heads, the remaining
    n slots are links. Reverse insertion preserves first-match semantics. */
 static int64_t vu_edge_search(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x, int tail) {
@@ -7192,11 +7309,35 @@ static __attribute__((noinline)) void NAME(vu_lix *ix, const T *a, int64_t n) { 
     ix->slot = s; ix->mask = mask; ix->sh = 64 - lg; ix->on = true; \
     VU_LIX_BUILT(n, 1); \
 }
-VU_LIX_BUILD(vu_lix_build_i64, int64_t, vu_lix_hi(a[i]), a[e - 1] == a[i], 0)
+VU_LIX_BUILD(vu_lix_hash_i64, int64_t, vu_lix_hi(a[i]), a[e - 1] == a[i], 0)
 VU_LIX_BUILD(vu_lix_build_f64, double, vu_lix_hf(a[i]), a[e - 1] == a[i], a[i] != a[i])
 VU_LIX_BUILD(vu_lix_build_str, vu_str, vu_lix_hs(&a[i]), vu_str_eq(&a[e - 1], &a[i]), 0)
+/* Dense integer keys need at most half the slots of the hash table.
+   sh == 0 marks direct addressing. Unsigned differences also work for
+   negative bases and spans across the entire signed domain. */
+static void vu_lix_build_i64(vu_lix *ix, const int64_t *a, int64_t n) {
+    if (n > 0 && VU_LIX_PROBES >= 0) {
+        int64_t lo = a[0], hi = a[0];
+        for (int64_t i = 1; i < n; i++) {
+            if (a[i] < lo) lo = a[i];
+            if (a[i] > hi) hi = a[i];
+            if ((uint64_t)hi - (uint64_t)lo >= (uint64_t)n) goto sparse;
+        }
+        uint64_t span = (uint64_t)hi - (uint64_t)lo;
+        uint32_t *s = (uint32_t *)calloc(span + 1, sizeof(uint32_t));
+        if (s) {
+            for (int64_t i = n; i > 0; i--)
+                s[(uint64_t)a[i-1] - (uint64_t)lo] = (uint32_t)i;
+            ix->slot = s; ix->base = (uint64_t)lo; ix->mask = span; ix->sh = 0;
+            VU_LIX_BUILT(n, 1);
+            return;
+        }
+    }
+sparse:
+    vu_lix_hash_i64(ix, a, n);
+}
 /* a search: the table's answer once there is one, else the scan's (counted) */
-#define VU_LIX_FN(NAME, T, XT, MISS, HASH, EQ, FIND, BUILD, K, MIN) \
+#define VU_LIX_FN(NAME, T, XT, MISS, HASH, EQ, FIND, BUILD, K, MIN, DIRECT) \
 static __attribute__((noinline)) int64_t NAME##_scan(vu_lix *ix, const T *a, int64_t n, XT x) { \
     int64_t p = FIND(a, n, x); \
     ix->work += p < 0 ? n : p + 1; \
@@ -7210,36 +7351,53 @@ static inline void NAME##_init(vu_lix *ix, int64_t n) { \
 static __attribute__((noinline)) int64_t NAME(vu_lix *ix, const T *a, int64_t n, XT x) { \
     if (__builtin_expect(ix->slot == NULL, 0)) return NAME##_scan(ix, a, n, x); \
     if (MISS) return -1; \
+    if (ix->sh == 0) { \
+        uint64_t d = (DIRECT) - ix->base; \
+        return d <= ix->mask ? (int64_t)ix->slot[d] - 1 : -1; \
+    } \
     for (uint64_t h = (HASH) >> ix->sh;; h = (h + 1) & ix->mask) { \
         uint32_t e = ix->slot[h]; \
         if (!e) return -1; \
         if (EQ) return (int64_t)e - 1; \
     } \
 }
-VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_i64, vu_lix_build_i64, VU_LIX_K, VU_LIX_MIN)
-VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN)
-VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS)
+VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_i64, vu_lix_build_i64, VU_LIX_K, VU_LIX_MIN, (uint64_t)x)
+VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN, 0)
+VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS, 0)
 
-/* An immutable record list can pay for one compact key column. Charge
-   actual comparisons before materializing it. Other columns still scan.
-   Str headers borrow bytes from the list, never owning or dropping them. */
+/* A loop can search the same rows by two keys. Once the first table is
+   built, count comparisons on the remaining columns from zero. Only allocate
+   a second table when those scans also pay for one. Further columns scan.
+   A failed secondary allocation or build must leave the first table usable.
+   Str headers borrow bytes from the list. */
+static vu_lix *vu_lix_field_budget(vu_lix *ix, int64_t n, int64_t cost) {
+    if (ix->other || ix->work < 0) return NULL;
+    ix->work += cost;
+    if (ix->work < 4*n) return NULL;
+    if (!ix->keys) { ix->work = 0; return ix; }
+    ix->work = -1;
+    ix->other = (vu_lix *)calloc(1, sizeof(vu_lix));
+    if (ix->other) ix->other->on = true;
+    return ix->other;
+}
 #define VU_FIELD_INDEX(NAME,T,XT,EQ,BUILD) \
 static __attribute__((noinline)) int64_t NAME##_field(vu_lix *ix, const void *rows, int64_t n, size_t stride, size_t off, XT x) { \
     if (ix->keys && ix->field == off && ix->slot) return NAME(ix, (const T *)ix->keys, n, x); \
+    vu_lix *alt = ix->other; \
+    if (alt && alt->field == off && alt->slot) return NAME(alt, (const T *)alt->keys, n, x); \
     const unsigned char *p = (const unsigned char *)rows + off; \
     int64_t hit = -1; \
     for (int64_t i = 0; i < n; i++) { \
         T v; memcpy(&v, p + stride * i, sizeof v); \
         if (EQ) { hit = i; break; } \
     } \
-    if (!ix->keys && (uint64_t)n <= SIZE_MAX / sizeof(T)) { \
-        ix->work += hit < 0 ? n : hit + 1; \
-        if (ix->work >= 4*n) { \
-            T *keys = (T *)malloc(sizeof(T) * (size_t)n); \
-            if (!keys) { ix->on = false; return hit; } \
-            for (int64_t i = 0; i < n; i++) memcpy(keys+i, p+stride*i, sizeof(T)); \
-            ix->field = off; ix->keys = keys; BUILD(ix, keys, n); \
-        } \
+    if ((uint64_t)n > SIZE_MAX / sizeof(T)) return hit; \
+    vu_lix *dst = vu_lix_field_budget(ix, n, hit < 0 ? n : hit + 1); \
+    if (dst) { \
+        T *keys = (T *)malloc(sizeof(T) * (size_t)n); \
+        if (!keys) { dst->on = false; return hit; } \
+        for (int64_t i = 0; i < n; i++) memcpy(keys+i, p+stride*i, sizeof(T)); \
+        dst->field = off; dst->keys = keys; BUILD(dst, keys, n); \
     } \
     return hit; \
 }
@@ -7361,7 +7519,31 @@ static bool vu_parse_int(const vu_str *s, int64_t *out, vu_str *err) {
     bool ok = n > 0;
     uint64_t v = 0;
     bool big = false;
-    for (; ok && i < n; i++) {
+    /* Even 19 nines fit in uint64_t. Check the signed limit once below.
+       Longer inputs may have leading zeroes and still need full validation. */
+    if (n - i <= 19) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        /* Validate eight ASCII digits together, then combine adjacent
+           digits into pairs, pairs into groups of four and finally eight. */
+        for (; n - i >= 8; i += 8) {
+            uint64_t x;
+            memcpy(&x, d + i, 8);
+            if (((x - 0x3030303030303030ULL) | (x + 0x4646464646464646ULL)) & 0x8080808080808080ULL) {
+                ok = false;
+                break;
+            }
+            x -= 0x3030303030303030ULL;
+            x = (x * 10 + (x >> 8)) & 0x00ff00ff00ff00ffULL;
+            x = (x * 100 + (x >> 16)) & 0x0000ffff0000ffffULL;
+            v = v * 100000000 + (uint32_t)x * 10000 + (x >> 32);
+        }
+#endif
+        for (; i < n && ok; i++) {
+            unsigned c = (unsigned)d[i] - '0';
+            if (c > 9) { ok = false; break; }
+            v = v * 10 + c;
+        }
+    } else for (; ok && i < n; i++) {
         unsigned c = (unsigned)d[i] - '0';
         if (c > 9) { ok = false; break; }
         if (v > (UINT64_MAX - c) / 10) big = true;

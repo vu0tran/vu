@@ -489,3 +489,22 @@ fn mark_rows[T](var t: {Str: Bool}, rows: [T], i: Int, e: Int, key: fn(T) -> Str
 
 fn mark_block(var t: {Str: Bool}, ks: [Str]):
   for k in ks: t[k] = true
+
+# Running sum with keyed replacements. At most one contribution per id.
+# Checked arithmetic must also work when new - old alone would overflow.
+type Totals:
+  values: {Str: Int} = {}
+  total: Int = 0
+
+fn put_total(var t: Totals, id: Str, amount: Int):
+  let old = t.values.get(id, 0)
+  if (old < 0) == (amount < 0):
+    t.total += amount - old
+  else:
+    t.total -= old
+    t.total += amount
+  t.values[id + ""] = amount
+
+fn remove_total(var t: Totals, id: Str):
+  t.total -= t.values.get(id, 0)
+  t.values.remove(id)

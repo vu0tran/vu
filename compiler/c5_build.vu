@@ -5888,6 +5888,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     swap(&ety, &g.ety)
     var targs = inst_args(g)
     var mono = soa_mono(g, items, &targs)
+    # Splitting a record into parallel arrays would turn indexed queries back
+    # into scans. Exclude only types with an emitted field lookup, after
+    # specialization, and still honor forced layouts for comparisons.
+    if soa_mode != "full" and soa_mode != "hotcold":
+      for row, _ in g.lix_rows: targs.push(row + "")
     var items2: [Node] = []
     if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
     else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
@@ -5951,6 +5956,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     swap(&ety, &g.ety)
     var targs = inst_args(g)
     let mono = soa_mono(g, items, &targs)
+    for row, _ in g.lix_rows: targs.push(row + "")
     if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
     else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
   if g.index_on: check_report = index_text(g, items)

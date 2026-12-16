@@ -1,0 +1,25 @@
+# attack: case conversion changes only the receiver, including expansion, shrinking, NUL and invalid UTF-8
+# expect: output ok
+type Other:
+  text: Str
+
+fn lower(x: Other) -> Str:
+  return x.text + "!"
+
+fn check(a: Str, b: Str, c: Str, d: Str, empty: Str) -> Bool:
+  if a.lower() != "content-type" or "CONTENT-TYPE" != a.upper(): return false
+  if a.lower() == "Content-Type" or "Content-Type" == a.upper(): return false
+  if b.upper() != "12345678STRASSE" or "12345678straße" != b.lower(): return false
+  if c.lower() != "ki̇" or "Kİ" != c.upper(): return false
+  if d.lower() != "ab\0cd" or d.upper() == "AB\0CE": return false
+  if empty.lower() != "" or "" == a.upper(): return false
+  if empty.upper() == "x" or "x" == empty.lower(): return false
+  if a.lower() == "content" or a.upper() == "CONTENT-TYPES": return false
+  let other = Other("NAME")
+  if other.lower() != "NAME!": return false
+  let bad = str([byte(255), 'A'])
+  if bad.lower() == "a" or bad.upper() == "�A": return false
+  return a == "ConTent-TyPe"
+
+fn main():
+  if check("ConTent-TyPe", "12345678Straße", "Kİ", "AB\0cD", ""): print("ok")

@@ -1,0 +1,6 @@
+# Build with both compilers and run bench/cold/compare.py BEFORE AFTER FILE.
+# Includes process startup, file read, whitespace word count and printing.
+fn main(fs: Fs) throws:
+  let text = fs.read(args()[1])?
+  let words = text.split().len
+  print("{words}")

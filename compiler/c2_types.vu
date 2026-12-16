@@ -506,12 +506,13 @@ type G:
   ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
   ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
   lix: {Str: Str} = {}      # list variable -> the C index of its searches in the loop being generated (lix_loop)
+  lix_rows: {Str: Bool} = {} # row types whose field index needs the original list layout
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
   fs_skip: {Int: Bool} = {}
   takes: [Str] = []   # the elements of the for loops being compiled that consume their lists (each_take):
                       # every block inside counts their mentions (rest_want), for take_last  # search loops first_scan is generating as written (not looked at again)
-  lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|C if not"
+  lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|column|C if not"
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)

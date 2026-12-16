@@ -1,0 +1,15 @@
+# Equal-width routes, header names, absent keys and promotion to an index.
+fn main():
+  let prefix = arg(1, "key")
+  let count = arg(2, 8)
+  let misses = arg(3, 0)
+  let rounds = arg(4, 200000)
+  var m: {Str: Int} = {}
+  var queries: [Str] = []
+  for i in 0..count:
+    m["{prefix}{i:03}"] = i + 1
+    queries.push("{prefix}{i + misses:03}")
+  var total = 0
+  for r in 0..rounds:
+    for key in queries: total += m.get(key, 0)
+  print("{total}")

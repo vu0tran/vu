@@ -21,6 +21,9 @@ fn hex(s: Str) -> Str:
     out += digits[c / 16..c / 16 + 1] + digits[c % 16..c % 16 + 1]
   return out
 
+fn owned_words(s: Str) -> [Str]:
+  return s.split()
+
 fn owned_split(s: Str, a: Str) -> [Str]:
   return s.split(a)
 
@@ -30,6 +33,8 @@ fn main(fs: Fs) throws:
     if line == "": continue
     let parts = line.split(" ")
     let s = unhex(parts[0])
+    let words = owned_words(s)
+    if s.split().len != words.len: print("FAIL word count")
     let a = unhex(parts[1])
     let b = unhex(parts[2])
     var cs: [Str] = []
@@ -52,10 +57,18 @@ fn main(fs: Fs) throws:
       for piece in s.split(a): pieces.push(hex(piece))
       let owned = owned_split(s, a)
       if s.split(a)[0] != owned[0] or s.split(a)[0].len != owned[0].len: print("FAIL first field")
+      if (s.split(a)[0] == "") != (owned[0] == ""): print("FAIL empty first field")
+      if owned.len > 1 and ("x" != s.split(a)[1]) != ("x" != owned[1]): print("FAIL second field comparison")
       if a.join(owned).len != s.len: print("FAIL join length")
       if owned.len != pieces.len or s.split(a).len != pieces.len: print("FAIL split length")
       for i in 0..owned.len:
         if hex(owned[i]) != pieces[i]: print("FAIL owned split")
+    let up = s.upper()
+    let low = s.lower()
+    if (s.upper() == "X") != (up == "X"): print("FAIL upper equality")
+    if ("" != s.lower()) != ("" != low): print("FAIL lower inequality")
+    if ("ABCDEFGH" == s.upper()) != ("ABCDEFGH" == up): print("FAIL upper block")
+    if (s.lower() != "aß") != (low != "aß"): print("FAIL lower Unicode")
     let replaced = s.replace(a, b)
     if s.replace(a, b).len != replaced.len: print("FAIL replace length")
-    print(hex(s.upper()) + " " + hex(s.lower()) + " " + ",".join(cs) + " {s.char_count()} " + b1 + " {s.find(a)} {s.count(a)} " + hex(replaced) + " " + ",".join(ords) + " " + hex(rt) + " " + b2 + " " + ",".join(finds) + " {s.rfind(a)} " + ",".join(pieces))
+    print(hex(up) + " " + hex(low) + " " + ",".join(cs) + " {s.char_count()} " + b1 + " {s.find(a)} {s.count(a)} " + hex(replaced) + " " + ",".join(ords) + " " + hex(rt) + " " + b2 + " " + ",".join(finds) + " {s.rfind(a)} " + ",".join(pieces))

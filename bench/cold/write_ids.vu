@@ -1,0 +1,8 @@
+# Emit a newline-separated batch of IDs. Compare stdout byte for byte.
+fn main():
+  let base = arg(1, 1700000000000)
+  let n = arg(2, 100000)
+  var batch = ""
+  for i in 0..n:
+    batch += "{base + i}\n"
+  print(batch)

@@ -1,0 +1,10 @@
+# Format log records with small codes and variable-width IDs.
+fn main():
+  let base = arg(1, 1700000000000)
+  let n = arg(2, 500000)
+  var total = 0
+  for i in 0..n:
+    let id = base + i % 1000
+    let line = "id={id} status={200 + i % 5} bytes={i % 65536} parent={id - 1}"
+    total += line.find(" parent=") + line.len
+  print("{total}")

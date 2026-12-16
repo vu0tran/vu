@@ -2586,15 +2586,20 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 # Python's string methods: s.split(), s.split(sep), sep.join(items), s.strip(), s.strip(chars),
 # lstrip, rstrip, s.startswith(p), s.endswith(p).
 fn str_method(var g: G, e: Node) -> CT:
-  return str_method_impl(&g, e, false, "", e.line)
+  return str_method_impl(&g, e, false, "", e.line, "")
 
-# Only a length may escape from a borrowed field. A string result owns its bytes.
-fn split_at_code(rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool) -> CT:
+# Only a length or comparison may escape from a borrowed field.
+# literal_args holds the C literal and its byte length, even for "".
+# A string result still owns its bytes.
+fn split_at_code(var g: G, rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool, literal_args: Str) -> CT:
   let params = "(&(" + rc + "), " + sep + ", " + index_code + ", {lnc(line)}, {lnc(index_line)})"
   if count_only: return CT("vu_split_at_view" + params + ".len", "Int")
+  if literal_args != "":
+    let field = tmp(&g)
+    return CT("({{ vu_str " + field + " = vu_split_at_view" + params + "; vu_str_eq_lit(&" + field + ", " + literal_args + "); }})", "Bool")
   return CT("vu_split_at" + params, "Str")
 
-fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int) -> CT:
+fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int, literal_args: Str) -> CT:
   let name = e.kids[0].name
   if is_text_method(name): return text_method(&g, e, count_only)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
@@ -2614,24 +2619,27 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
     let sa = e.kids[1].kids[0]
     if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
   let stripping = name == "strip" or name == "lstrip" or name == "rstrip"
+  # Keep the snapshot if evaluating the separator could change the source.
+  if name == "split" and count_only and recv.k == "slice": slice_view_ok(&g, recv, e)
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
-  # (read where it is, by a method or comparison that only reads it: slice_view_ok; a receiver that
-  # is itself such a view is in the same variable's bytes)
-  if stripping and e.id in g.slice_views and (b.p.ok or is_view_code(b)) and na <= 1:
+  # A view needs stable backing unless we consume its length before bw_end releases the receiver.
+  if stripping and na <= 1 and (count_only or (e.id in g.slice_views and (b.p.ok or is_view_code(b)))):
     var chars = "NULL"
     if na == 1:
       let lt = text_of(e.kids[1].kids[0])
       chars = "&(vu_str){{(uint8_t *)" + cstr(lt) + ", {lt.len}, 0}}"
-    return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
+    let view = strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&(")
+    if count_only: return bw_end(&g, recv, b, view + ".len", "Int")
+    return bw_end(&g, recv, b, view, "Str")
   if na == 0:
     if name == "split":
       if index_code != "":
-        let field = split_at_code(rc, "NULL", index_code, e.line, index_line, count_only)
+        let field = split_at_code(&g, rc, "NULL", index_code, e.line, index_line, count_only, literal_args)
         return bw_end(&g, recv, b, field.code, field.ty)
       if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
@@ -2654,10 +2662,9 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
     if index_code != "":
-      let field = split_at_code(rc, "&(" + ac + ")", index_code, e.line, index_line, count_only)
+      let field = split_at_code(&g, rc, "&(" + ac + ")", index_code, e.line, index_line, count_only, literal_args)
       inner = bw_end(&g, an, ab, field.code, field.ty)
-    elif count_only:
-      inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
+    elif count_only: inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
     elif name == "split":
       let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)
       inner = bw_end(&g, an, ab, sc.code, sc.ty)

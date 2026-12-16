@@ -1,0 +1,6 @@
+# attack: even an empty slice rejects an empty separator
+# expect: panic split() separator can't be empty
+fn main():
+  let text = "a,b"
+  let n = text[1..1].split("").len
+  print("{n}")
