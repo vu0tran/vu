@@ -3077,23 +3077,48 @@ static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
 typedef uint8_t vu_b16 __attribute__((vector_size(16)));
 static inline vu_b16 vu_b16_load(const uint8_t *p) { vu_b16 v; memcpy(&v, p, 16); return v; }
 static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
+/* (with the C compiler's builtins, not <emmintrin.h> or <arm_neon.h>: reading those headers cost
+   every build 40-50 ms, a quarter of a small program's whole build) */
 #if defined(__SSE2__)
-#include <emmintrin.h>
+typedef char vu_q16 __attribute__((vector_size(16)));
+typedef long long vu_q2 __attribute__((vector_size(16)));
+static inline unsigned vu_b16_mask(vu_b16 m) { return (unsigned)__builtin_ia32_pmovmskb128((vu_q16)m); }   /* bit k: lane k */
 static inline int vu_b16_run(vu_b16 m) {
-    unsigned miss = (unsigned)_mm_movemask_epi8((__m128i)m) ^ 0xFFFFu;
+    unsigned miss = vu_b16_mask(m) ^ 0xFFFFu;
     return miss ? __builtin_ctz(miss) : 16;
 }
-static inline int vu_b16_all(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0xFFFF; }
-static inline int vu_b16_none(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0; }
+static inline int vu_b16_all(vu_b16 m) { return vu_b16_mask(m) == 0xFFFF; }
+static inline int vu_b16_none(vu_b16 m) { return vu_b16_mask(m) == 0; }
 static inline int64_t vu_b16_sum(vu_b16 m) {   /* the 16 lanes added up */
-    __m128i t = _mm_sad_epu8((__m128i)m, _mm_setzero_si128());
-    return (int64_t)_mm_cvtsi128_si32(t) + (int64_t)_mm_extract_epi16(t, 4);
+    vu_q2 t = (vu_q2)__builtin_ia32_psadbw128((vu_q16)m, (vu_q16){0});
+    return (int64_t)(t[0] + t[1]);
 }
-#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#include <arm_neon.h>
+#elif defined(__ARM_NEON) && defined(__clang__) && defined(__has_builtin) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
+    && __has_builtin(__builtin_reduce_min) && __has_builtin(__builtin_reduce_add) && __has_builtin(__builtin_convertvector)
+#define VU_B16_NIB 1
+typedef uint16_t vu_h8 __attribute__((vector_size(16)));
+typedef uint16_t vu_h16 __attribute__((vector_size(32)));
+typedef uint8_t vu_b8 __attribute__((vector_size(8)));
+/* 4 bits a lane: the narrowing shift keeps the middle of each 16-bit pair (shrn) */
+static inline uint64_t vu_b16_nib(vu_b16 m) {
+    vu_b8 n = __builtin_convertvector((vu_h8)m >> 4, vu_b8);
+    uint64_t r;
+    memcpy(&r, &n, 8);
+    return r;
+}
 static inline int vu_b16_run(vu_b16 m) {
-    /* 4 bits a lane: the narrowing shift keeps the middle of each 16-bit pair */
-    uint64_t miss = ~vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
+    uint64_t miss = ~vu_b16_nib(m);
+    return miss ? __builtin_ctzll(miss) >> 2 : 16;
+}
+static inline int vu_b16_all(vu_b16 m) { return __builtin_reduce_min(m) == 0xFF; }
+static inline int vu_b16_none(vu_b16 m) { return __builtin_reduce_max(m) == 0; }
+static inline int64_t vu_b16_sum(vu_b16 m) { return (int64_t)__builtin_reduce_add(__builtin_convertvector(m, vu_h16)); }   /* the 16 lanes added up */
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define VU_B16_NIB 1
+#include <arm_neon.h>
+static inline uint64_t vu_b16_nib(vu_b16 m) { return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0); }
+static inline int vu_b16_run(vu_b16 m) {
+    uint64_t miss = ~vu_b16_nib(m);
     return miss ? __builtin_ctzll(miss) >> 2 : 16;
 }
 static inline int vu_b16_all(vu_b16 m) { return vminvq_u8((uint8x16_t)m) == 0xFF; }
@@ -3693,10 +3718,9 @@ static int64_t vu_str_find(const vu_str *s, const vu_str *sub) {
 /* Index of the last true lane of a nonempty comparison mask. */
 static inline int vu_last_lane(vu_b16 m) {
 #if defined(__SSE2__)
-    return 31 - __builtin_clz((unsigned)_mm_movemask_epi8((__m128i)m));
-#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
-    return 15 - (__builtin_clzll(bits) >> 2);
+    return 31 - __builtin_clz(vu_b16_mask(m));
+#elif defined(VU_B16_NIB)
+    return 15 - (__builtin_clzll(vu_b16_nib(m)) >> 2);
 #else
     for (int i = 15; i > 0; --i) if (m[i]) return i;
     return 0;
@@ -7734,22 +7758,27 @@ static void vu_blk_run(void (*fn)(void *), void *arg);
    Only a hint: a thread that waits 10 ms opens anyway, so an open that blocks (a FIFO with no writer
    yet) can't hold up the rest. Linux's open scales with threads: no gate there. */
 #if defined(__APPLE__)
-#include <dispatch/dispatch.h>
-VU_G dispatch_semaphore_t vu_open_sem;
+/* (libdispatch's semaphore, declared here: <dispatch/dispatch.h> costs every build 18 ms to read) */
+typedef struct vu_dsem *vu_dsem_t;
+extern vu_dsem_t vu_dsem_create(long n) __asm__("_dispatch_semaphore_create");
+extern long vu_dsem_wait(vu_dsem_t s, uint64_t until) __asm__("_dispatch_semaphore_wait");
+extern long vu_dsem_signal(vu_dsem_t s) __asm__("_dispatch_semaphore_signal");
+extern uint64_t vu_dsem_time(uint64_t when, int64_t delta) __asm__("_dispatch_time");
+VU_G vu_dsem_t vu_open_sem;
 VU_G int vu_open_max VU_GI(-1);
 VU_G pthread_once_t vu_open_once VU_GI(PTHREAD_ONCE_INIT);
 static void vu_open_init(void) {
     const char *e = getenv("VU_OPEN_GATE");
     int m = e && *e ? atoi(e) : 2;
-    if (m > 0) vu_open_sem = dispatch_semaphore_create(m);
+    if (m > 0) vu_open_sem = vu_dsem_create(m);
     __atomic_store_n(&vu_open_max, m, __ATOMIC_RELEASE);
 }
 /* true when it holds a place (to give back with vu_open_leave) */
 static bool vu_open_enter(void) {
     if (__atomic_load_n(&vu_open_max, __ATOMIC_ACQUIRE) < 0) pthread_once(&vu_open_once, vu_open_init);
-    return vu_open_sem && dispatch_semaphore_wait(vu_open_sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) == 0;
+    return vu_open_sem && vu_dsem_wait(vu_open_sem, vu_dsem_time(0 /* now */, 10 * 1000000)) == 0;
 }
-static void vu_open_leave(bool held) { if (held) dispatch_semaphore_signal(vu_open_sem); }
+static void vu_open_leave(bool held) { if (held) vu_dsem_signal(vu_open_sem); }
 #else
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
@@ -180305,4 +180334,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1704408724 */
+#include "vuc_seed_tail.h" /* 622828647 */

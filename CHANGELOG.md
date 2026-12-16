@@ -7,6 +7,26 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Every build reads fewer system headers (a small program's C compile 28% faster without the precompiled header, 5% with it)
+
+Every program's C included `<arm_neon.h>` (or `<emmintrin.h>` on x86) for four one-line helpers
+of the 16-byte scans, and `<dispatch/dispatch.h>` on macOS for one semaphore (the gate on file
+opens). Reading those headers was most of a small program's parse: `arm_neon.h` alone took 50 ms of
+clang's 120, `dispatch.h` 18. The helpers now use the C compiler's builtins (`__builtin_ia32_pmovmskb128`
+and `psadbw128` on x86; clang's `__builtin_convertvector` and `__builtin_reduce_min/max/add` on ARM,
+which compile to the same `shrn`, `uminv`, `umaxv` and an add across lanes), and the four libdispatch
+functions are declared under names of their own, so no header is needed. gcc on ARM keeps the NEON
+header, as its builtins differ. The precompiled system header (`sys_pch`, clang only) no longer
+holds the vector headers either, so it's smaller to load.
+
+`vu build --time`, C compiler, ten alternating runs on this Mac (median): hello world 146 ms to 139
+ms, nbody 204 to 197 ms with the precompiled header; with `VU_SYS_PCH=off`, as every gcc build goes
+(Linux, usually), hello world 207 to 149 ms. The scan benchmarks (bench/scan, bench/rtscan) retire
+the same instructions to the thousandth and print the same output. Not measured: gcc on Linux, where
+the saving is the x86 header's parse instead.
+
+Tests: run_quick on count, rfind, scan, find, skip (77/0); the x86 C compiles (clang -target x86_64).
+
 ## Two more serial passes of the build made cheaper (vlint's front end 2-4% faster)
 
 Two more of the passes that run on one thread before code generation:
