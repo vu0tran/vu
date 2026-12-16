@@ -103,6 +103,20 @@ one thread 1.83 -> 0.39 s, ten 0.215 -> 0.099 s, same output; the compiler check
 (1.97G instructions). tests/memo/14_par now expects its `sum_par`, whose body is a par loop, cached
 too (TSan clean).
 
+### A par loop's own row is checked once (bench/workloads/life 19% faster on one thread)
+
+life's `step()` writes `out[y][x]` for every cell, and its row loop runs as a parallel loop. The inner
+`for x` checked its reads of `g[up]`, `g[y]` and `g[down]` once before it, but not `out[y]`: a list a
+par loop splits was never read once (stable_list), and each write chose between the unchecked and the
+checked row (`par_ok ? &out.data[y] : vu_at(...)`), which kept clang from simplifying the loop. Now
+the row at the loop's own variable, which no other thread touches, is read once like the others, and
+inside the copy that checked x against its length, which counts as 0 when y is outside out, the row
+needs no check either (g.par_row). life: one thread 0.357 -> 0.289G cycles (parallel maps off: 0.275),
+same output; nothing else in the scan moved beyond 0.7%. Tests 5888 (rows of a grid, a row pushed to
+in the body, a row's previous element, an automatic and two explicit par loops; Python model), 5889 (a
+row shorter than the inner loop: the same panic at the same line), 5890 (fewer rows than the loop's
+range: likewise), on one thread and ten.
+
 ### Small functions with a parallel loop are inlined again (bench/mem/rays 18% faster)
 
 bench/mem/rays' `nearest()` (40 spheres a call) became a parallel pipeline that never splits, and the

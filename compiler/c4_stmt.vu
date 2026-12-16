@@ -5929,7 +5929,11 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
     if rk.base in s.other or rk.base in s.decl or rk.base in s.changed or rk.base in s.rowuse or rk.name in s.refd: return false
     if steady_int(g, s, rk.name) == "": return false
     let bv = lookup(g, rk.base)
-    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or has_frozen(g, bv, "part"): return false
+    # (a list a par loop splits: only its row at the loop's own variable, which no other thread
+    # touches; bench/workloads/life's out[y][x] = ..., in step()'s rows made a parallel loop, was
+    # checked at every write: 14% more instructions than the loop as written)
+    let own_row = g.par_on and rk.name == g.par_var and rk.off == 0
+    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or (has_frozen(g, bv, "part") and not own_row): return false
     let et = inner_of(g.vars[bv].ty)
     return et == "Str" or (tkind(g, et) == "list" and et != "[Bool]")
   let d = name.find(".")

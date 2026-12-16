@@ -5298,6 +5298,7 @@ type G:
   lam_sfx: {Int: Str} = {}  # closure n -> the tail of its C names (fname_seq)
   fgen: {Str: Int} = {}   # (how many times each function was generated: copies (__vl, __K...) are generated under its name)
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
+  par_row: Bool = false     # par_elem's row is in range: an index into it a loop checked once (plain_idx)
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
   memo_rep: Bool = false    # VU_MEMO_REPORT=auto: why each function is or isn't cached by default
@@ -7879,7 +7880,12 @@ fn place_at(var g: G, e: Node) -> Place:
           ety_put(&g, e.kids[0], vt)
         return par_elem(&g, v, e)
     pure_index(&g, e.kids[1])
+    # (out[y][x] where the loop around checked x once against out[y]'s length, which it counts as 0
+    # when y is out of out's range: out[y] needs no check either, par_elem)
+    let s_prow = g.par_row
+    g.par_row = g.par_on and e.id in g.plain_idx and e.kids[0].k == "index"
     let b = place(&g, e.kids[0])
+    g.par_row = s_prow
     if not b.ok or b.ty == "Str": return no_place()
     if is_set(b.ty): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")
     if tkind(g, b.ty) == "map":
@@ -8057,6 +8063,7 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
   if not (v in g.par_owned): g.par_owned[v] = e.line
   let l = var_lv(g, v)
   let ix = g.vars[i].cname + ""
+  if g.par_row: return Place(true, pv, "(" + l + ").data[" + ix + "]", inner_of(vty), false, false)
   return Place(true, pv, "(*(" + g.par_ok + " ? &(" + l + ").data[" + ix + "] : vu_at_" + mg(g, vty) + "(&" + l + ", " + ix + ", {lnc(e.line)})))", inner_of(vty), false, false)
 
 # The type of e, without keeping any ownership effects of generating it.
@@ -21902,7 +21909,11 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
     if rk.base in s.other or rk.base in s.decl or rk.base in s.changed or rk.base in s.rowuse or rk.name in s.refd: return false
     if steady_int(g, s, rk.name) == "": return false
     let bv = lookup(g, rk.base)
-    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or has_frozen(g, bv, "part"): return false
+    # (a list a par loop splits: only its row at the loop's own variable, which no other thread
+    # touches; bench/workloads/life's out[y][x] = ..., in step()'s rows made a parallel loop, was
+    # checked at every write: 14% more instructions than the loop as written)
+    let own_row = g.par_on and rk.name == g.par_var and rk.off == 0
+    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or (has_frozen(g, bv, "part") and not own_row): return false
     let et = inner_of(g.vars[bv].ty)
     return et == "Str" or (tkind(g, et) == "list" and et != "[Bool]")
   let d = name.find(".")
