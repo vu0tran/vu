@@ -1,0 +1,15 @@
+fn join_total(ids: [Int], queries: [Int]) -> Int:
+  var total = 0
+  for key in queries:
+    for j in 0..ids.len:
+      if ids[j] == key:
+        total += j
+  return total
+
+fn main():
+  let n = arg(1, 50000)
+  var ids: [Int] = []
+  var queries: [Int] = []
+  for i in 0..n: ids.push(i % 4096)
+  for i in 0..4000: queries.push(i)
+  print("{join_total(ids, queries)}")

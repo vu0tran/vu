@@ -1,0 +1,14 @@
+# attack: same hash, unknown values, escaped strings, Unicode, append to one of two equal strings
+# expect: output ok
+fn decode(s: Str) -> [Str]:
+  return from_json(s, [Str]) else []
+
+fn main():
+  var items = decode("[\"ready\",\"ready\",\"rally\",\"rainy\",\"r\\u0065ady\",\"日\",\"\"]")
+  if items.len != 7:
+    print("bad length")
+    return
+  items[0] += "!"
+  if items[0] == "ready!" and items[1] == "ready" and items[2] == "rally" and items[3] == "rainy" and items[4] == "ready" and items[5] == "日" and items[6] == "":
+    print("ok")
+  else: print("bad")

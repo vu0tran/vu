@@ -4121,6 +4121,14 @@ static int64_t vu_replace_len(const vu_str *s, const vu_str *old, const vu_str *
         __builtin_add_overflow(s->len, change, &result)) vu_oom();
     return result;
 }
+/* Store offsets, never pointers into a growing buffer. */
+typedef struct { int64_t seen, count; } vu_delta;
+static inline int64_t vu_delta_count(vu_delta *state, const vu_str *s, const vu_str *sub) {
+    if (s->len > state->seen)
+        state->count += vu_count_byte(s->data + state->seen, s->len - state->seen, sub->data[0]);
+    state->seen = s->len;
+    return state->count;
+}
 /* s.replace(old, new): every old (not overlapping, from the left) replaced; old "" puts new between
    the characters and at both ends, as in Python. */
 static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *nw) {
@@ -7570,13 +7578,13 @@ typedef struct {
     int width;
     uint32_t head[256], next[];
 } vu_edge;
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; uint32_t *next; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
     for (int i = 0; i < 2; i++) if (ix->edge[i]) {
         free(ix->edge[i]->wide);
         free(ix->edge[i]);
     }
-    free(ix->slot); free(ix->keys);
+    free(ix->slot); free(ix->keys); free(ix->next);
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
@@ -7795,6 +7803,31 @@ VU_FIELD_INDEX(vu_lix_i64, int64_t, int64_t, v == x, vu_lix_build_i64)
 VU_FIELD_INDEX(vu_lix_str, vu_str, const vu_str *, vu_str_eq(&v,x), vu_lix_build_str)
 #undef VU_FIELD_INDEX
 
+/* A join needs every matching position. Charge whole scans until the
+   same threshold as membership. Reuse the first-hit table, threading
+   duplicates backwards so that links run forwards in original row order.
+   Replacing a slot by an equal key never changes its probe sequence. */
+static bool vu_join_ready(vu_lix *ix, const int64_t *a, int64_t n) {
+    if (!ix->on || !n) return false;
+    if (ix->next) return true;
+    if (!ix->slot) {
+        ix->work += n;
+        if (ix->work < ix->lim) return false;
+        vu_lix_build_i64(ix, a, n);
+        if (!ix->slot) return false;
+    }
+    ix->next = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    if (!ix->next) { ix->on = false; return false; }
+    for (int64_t i = n; i > 0; i--) {
+        /* The dense table uses key offsets, not hash buckets. */
+        uint64_t h = ix->sh ? vu_lix_hi(a[i-1]) >> ix->sh : (uint64_t)a[i-1] - ix->base;
+        while (a[ix->slot[h]-1] != a[i-1]) h = (h+1) & ix->mask;
+        uint32_t old = ix->slot[h];
+        ix->next[i-1] = old > (uint32_t)i ? old : 0;
+        ix->slot[h] = (uint32_t)i;
+    }
+    return true;
+}
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
    bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live

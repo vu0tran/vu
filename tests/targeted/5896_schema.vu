@@ -1,0 +1,18 @@
+# attack: reordered, escaped, duplicated and unknown fields, punctuation changes and missing values
+# expect: output ok
+type Row:
+  alpha, bravo, gamma: Int
+
+fn sum(s: Str) -> Int:
+  let row = from_json(s, Row) else Row(-1, 0, 0)
+  return row.alpha + 10 * row.bravo + 100 * row.gamma
+
+fn main():
+  for i in 0..40:
+    if sum("{{\"gamma\":3,\"alpha\":1,\"bravo\":2}}") != 321 or sum("{{ \"alpha\" : 5 , \"bravo\":2,\"unknown\":[4],\"gamma\":3,\"alpha\":1}}") != 321 or sum("{{\"\\u0061lpha\":1,\"bravo\":2,\"gamma\":3}}") != 321:
+      print("bad field")
+      return
+    if sum("{{\"gamma\":3,\"alpha\":1}}") != -1 or sum("{{\"alpha\":1,\"bravo\":2,\"gamma\":3,}}") != -1 or sum("{{\"gamma\":3 \"alpha\":1,\"bravo\":2}}") != -1:
+      print("bad validation")
+      return
+  print("ok")

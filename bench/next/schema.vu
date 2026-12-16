@@ -1,0 +1,15 @@
+type Row:
+  alpha, bravo, gamma, delta, theta, sigma: Int
+
+fn main():
+  let n = arg(1, 150000)
+  let row = "{{\"theta\":5,\"bravo\":2,\"sigma\":6,\"alpha\":1,\"delta\":4,\"gamma\":3}}"
+  var s = "["
+  for i in 0..n:
+    if i > 0: s += ","
+    s += row
+  s += "]"
+  let rows = from_json(s, [Row]) else []
+  var h = 0
+  for r in rows: h += r.alpha + r.bravo + r.gamma + r.delta + r.theta + r.sigma
+  print("{h}")
