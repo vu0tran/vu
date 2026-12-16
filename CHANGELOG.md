@@ -45,6 +45,41 @@ records from 113 to 71 MB but 7-9% more cycles (random reads and writes, a prefe
 didn't help), and the whole program's peak stayed at 130 MB: dropped. -O2 instead of -O3 for builds:
 7% less C compiler time on bench/lib/json, not worth its slower code.
 
+Measured on the way, also dropped: sort(by:) with a buffer of half the list (Rust's way: the merges
+across blocks copy the shorter run aside and merge in place) took sortrecs' comparison sorts from 93 to
+70 MB but its dept/salary/name sort from 0.43G to 0.56G cycles; sorting indexes for records of 64 bytes
+and more (the 128-byte rule) took them to 61 MB but 0.63-0.84G cycles; giving back the order array's
+unused half before a key sort's copy saved 3 MB. bench/workloads/lru against a Rust twin: 1.35G vs
+3.33G cycles (Rust's default hasher).
+
+### Lists reached by an index stay one list (graph search 14% faster, 17% less memory)
+
+A list of a plain struct inside another list, `adj: [[Edge]]` with `for e in adj[u]`, was split into
+a list per field like a flat `[P]`: a Dijkstra reading `e.to` and `e.w` then took two cache misses
+per node where one list takes one, and every node held two blocks. The cost model counted bytes
+streamed, which fits a long list read in order; a loop over a list reached through an index
+(`adj[u]`, `cells[i].items`) now costs a cache line for each part it touches, whatever their bytes,
+so such lists stay one list unless flat loops elsewhere pay for the split. bench/workloads/graph:
+1.98G -> 1.70G cycles, 83 -> 69 MB peak (Rust twin 1.60G, 86 MB); same output. No other bench or
+example program changes layout (C compared over every program with a type). Test 5885 (nested
+edge lists read whole and by one field, with a flat list that still splits; Python model).
+
+### A sort's big scratch buffers give their pages back on macOS (sortrecs 14% less memory)
+
+A key sort keeps its keys, an order and a copy of the list (sort(by:) a buffer as big as the list)
+while it runs, all from malloc, and macOS keeps a freed big block's pages in its cache: a key sort of
+600,000 72-byte records left 73 MB resident over its list. Scratch buffers of 8 MB and more are now
+big-buffer slots (#176), whose pages go back when freed (or are kept for the next big buffer within
+the live peak); one that takes a slot with pages kept for more than twice its size gives the rest
+back, as it won't grow (a list's or map's keeps them to grow into: bench/tune/fill took 18% more
+cycles when every slot gave its surplus back). Below 8 MB they stay malloc's, whose cached pages are
+cheaper than fresh ones (5878's one 4 MB radix buffer: 3% more cycles as a slot). Peak resident
+memory, the same commit before and after, medians of 6 runs: bench/workloads/sortrecs 130 -> 111 MB
+(Rust twin 83), bench/lib/sort 208 -> 185 MB; cycles within noise (sortrecs 1.086 -> 1.089G, sort
+1.112 -> 1.088G, 5878 0.725 -> 0.735G, fill 0.962 -> 0.966G). Linux is unchanged (glibc's free gives
+big blocks back). Tried and dropped on the way: giving back freed slots' kept pages whenever live
+buffers pass their peak (lost intmap's and 5878's reuse for no gain once the scratch buffers were slots).
+
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
 | loop over 400,000 small Ints, 100,000 times | before | after |
