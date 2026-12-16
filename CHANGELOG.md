@@ -25,7 +25,9 @@ ms, nbody 204 to 197 ms with the precompiled header; with `VU_SYS_PCH=off`, as e
 the same instructions to the thousandth and print the same output. Not measured: gcc on Linux, where
 the saving is the x86 header's parse instead.
 
-Tests: run_quick on count, rfind, scan, find, skip (77/0); the x86 C compiles (clang -target x86_64).
+Tests: targeted 2083/0, text 7860/0, core 34/1 (panic/stack_overflow_main hangs on this Mac with
+main's compiler too; CI's Linux runs pass it); run_quick on count, rfind, scan, find, skip (77/0); the
+x86 C compiles (clang -target x86_64). Not run: the full gate (CI runs it).
 
 ## Two more serial passes of the build made cheaper (vlint's front end 2-4% faster)
 
