@@ -118,10 +118,21 @@ arithmetic unchecked (`fn_d__nc17f234fcdeb1`), since memo_c_base took only digit
 copy_tag now writes 12 hex digits; and the parts cold_else moves out of a function (`fn_vu_cold_F_N`)
 counted as calls of something impure. Both are now read as part of the function they came from.
 tests/memo/32: a pixel-row sum and a nearest-of-40 pipeline, both cached by default (TSan clean).
-Not changed: llist and shapes still pay 13-15% on one thread in a program with a parallel loop. It's
-the allocator's state for several threads (VU_SEVERAL: free lists shared between threads, 6%, and
-with it off the thread-local lookups, 7% more), chosen when the program is compiled; measured by
-editing llist's C.
+Not changed: llist and shapes still pay 13-15% on one thread in a program with a parallel loop.
+Measured by editing llist's C (bench/mem/llist 12000 1000, one thread, cycles): the thread-local
+lookups cost nothing (x28 holds them); VU_SEVERAL is 0.684 against 0.640G with it off, and the rest of
+VU_PAR another 0.640 -> 0.592. Turning off the node count and the shared-chunk check until a second
+thread starts (a run-time flag) won back only 0.684 -> 0.670: no single cause, so nothing changed.
+
+Attack round (Linux CI): two ways the copies back missed a write, both found by the suites. A lent
+`m.get` value is a pointer with hidden copies (`_tN`) a loop that changes the map copies the Str into:
+out of line, the copy went to cold_else's own local, never back (LeakSanitizer: tests 4802 and 756 on
+Linux; macOS has no leak checker). And a loop that holds a pushed list in a local header (#174)
+writes it back to the outer name, which cold_else hadn't captured: the compiler itself, built with its
+parallel forms on, was C the C compiler rejected (match_values; run_selfhost and run_split). Now an
+else that names one of the caller's temporaries, points a pointer elsewhere or writes a held list
+back stays inline. Re-measured: rays 0.890, life 0.289, par_tasks 1.17, slice_cmp 0.385, tmplist
+0.151G cycles, as before.
 
 ### A par loop's own row is checked once (bench/workloads/life 19% faster on one thread)
 

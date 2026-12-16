@@ -4626,6 +4626,10 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   var backs: [Str] = []
   var off = "0"
   var seen: {Str: Bool} = {}
+  var inl = false
+  for hv in g.hh_back:
+    for t in g.hh_back[hv].split("\n"):
+      if text.find(t + " = ", 0) >= 0: inl = true
   let cb = tmp(&g)
   for si in 0..g.scopes.len:
     for v in copy_ints(g.scopes[si].order):
@@ -4641,6 +4645,9 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         if g.vars[v].ptr: cty = cty + " *"
       if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
       seen[c] = true
+      # (the caller's own temporaries (a lent m.get's copies, a loop's held list header) and a pointer
+      # pointed elsewhere are written in ways the copies back can't follow: such an else stays inline)
+      if c.startswith("_t") or (g.vars[v].ptr and c != "env" and text.find(c + " = &", 0) >= 0): inl = true
       # (a pointer, a var or borrowed parameter, has its target copied: the code there reads it as
       # (*name), now a local's address)
       let isp = g.vars[v].ptr and c != "env"
@@ -4664,6 +4671,10 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         if isp: backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
         else: backs.push("{{ " + base + " vu_t; memcpy(&vu_t, " + cb + " + " + off + ", sizeof(" + base + ")); " + c + " = vu_t; }}")
       off = off + " + sizeof(" + base + ")"
+  if inl:
+    for l in wl: g.lines.push(l)
+    close(&g)
+    return
   g.ncold += 1
   let fname = "fn_vu_cold" + fname_seq(&g)
   g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
