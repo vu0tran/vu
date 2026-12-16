@@ -9547,8 +9547,8 @@ fn pch_refused(said: Str) -> Bool:
   let s = said.lower()
   return s.find("pch", 0) >= 0 or s.find("precompiled", 0) >= 0 or s.find("ast file", 0) >= 0
 
-# The system headers the runtime includes in every program (runtime.c's first lines, then the vector
-# header and sys/time.h), as a precompiled header for one-file builds with clang: parsing them was 0.07
+# The system headers the runtime includes in every program (runtime.c's first lines, then
+# sys/time.h; the vector code uses the C compiler's builtins, not a header), as a precompiled header for one-file builds with clang: parsing them was 0.07
 # of the 0.25 s of an optimized build of nbody, and 0.06 of 0.16 s at -O0 (vu run). The program's C
 # includes them again, which their include guards skip; the binary is the same. One for each set of
 # C compiler options, in ~/.cache/vu/pch (at most 8). VU_SYS_PCH=off goes without.
@@ -9584,11 +9584,6 @@ const SYS_PCH_TEXT = """
 #include <dirent.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#if defined(__SSE2__)
-#include <emmintrin.h>
-#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#include <arm_neon.h>
-#endif
 #include <sys/time.h>
 """
 
