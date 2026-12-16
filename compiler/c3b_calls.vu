@@ -2871,7 +2871,10 @@ fn jfind(name: Str, fs: [Fld]) -> Str:
     bylen[f.len].push("if (memcmp(k, " + cstr(f) + ", {f.len}) == 0) return {i};")
   var cases: [Str] = []
   for n in lens: cases.push("case {n}: " + join(bylen[n], " ") + " break;")
-  return "static inline int " + name + "(const uint8_t *k, int64_t n, int nx) {{ (void)k; switch (nx) {{ " + join(guess, " ") + " default: break; }} switch (n) {{ " + join(cases, " ") + " default: break; }} return -1; }}"
+  # One prediction table per schema per thread, shared by every split part
+  # and by both the validating and materializing decoders.
+  let table = "VU_G VU_TL unsigned char " + name + "_pred[{fs.len + 1}]; " if fs.len >= 3 and fs.len <= 64 else ""
+  return table + "static inline int " + name + "(const uint8_t *k, int64_t n, int nx) {{ (void)k; switch (nx) {{ " + join(guess, " ") + " default: break; }} switch (n) {{ " + join(cases, " ") + " default: break; }} return -1; }}"
 
 # Only immutable program literals can be interned. A small generated
 # dispatch table selects candidates; equality always checks every byte.
@@ -3076,7 +3079,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
     for i in 0..fs.len:
       let token = "\"" + fs[i].name + "\":"
       paths.push("case {i}: if (left >= {token.len} && !memcmp(p, " + cstr(token) + ", {token.len})) {{ field = {i}; j->p = p + {token.len}; }} break;")
-    decl.push("static VU_TL unsigned char pred[{fs.len + 1}];")
+    decl.push("unsigned char *pred = " + find + "_pred;")
     dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
   return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
