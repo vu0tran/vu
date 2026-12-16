@@ -4924,12 +4924,60 @@ static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix) 
     memcpy(a, buf, (size_t)n * sz);
     free(buf);
 }
+/* One sorted batch followed by another needs only a stable merge. Keys
+   are either Str headers (possibly fields of the rows) or vu_kix entries
+   whose numeric keys already reflect reverse. Stop at the second descent
+   without touching any row, so random inputs quickly fall back to radix. */
+static inline bool vu_run_lt(const char *keys, size_t stride, int64_t i, int64_t j, bool str, bool rev) {
+    if (!str) return ((const vu_kix *)keys)[i].k < ((const vu_kix *)keys)[j].k;
+    const vu_str *a = (const vu_str *)(const void *)(keys + i * stride);
+    const vu_str *b = (const vu_str *)(const void *)(keys + j * stride);
+    return rev ? vu_str_cmp(b, a) < 0 : vu_str_cmp(a, b) < 0;
+}
+static bool vu_merge_runs(void *base, int64_t n, size_t sz, const void *keys, size_t stride, bool str, bool rev) {
+    const char *k = (const char *)keys;
+    int64_t mid = 1;
+    while (mid < n && !vu_run_lt(k, stride, mid, mid-1, str, rev)) mid++;
+    if (mid == n) return true;
+    if (n < 64) return false;
+    for (int64_t i = mid+1; i < n; i++)
+        if (vu_run_lt(k, stride, i, i-1, str, rev)) return false;
+
+    /* Only move the overlapping interval. Equal left keys precede right
+       keys at both boundaries and in the merge itself. */
+    int64_t lo = 0, hi = mid;
+    while (lo < hi) {
+        int64_t m = lo + (hi-lo)/2;
+        if (vu_run_lt(k, stride, mid, m, str, rev)) hi = m;
+        else lo = m+1;
+    }
+    int64_t first = lo;
+    lo = mid; hi = n;
+    while (lo < hi) {
+        int64_t m = lo + (hi-lo)/2;
+        if (vu_run_lt(k, stride, m, mid-1, str, rev)) lo = m+1;
+        else hi = m;
+    }
+    int64_t i = first, j = mid;
+    char *a = (char *)base;
+    size_t bytes = (size_t)(hi-first) * sz;
+    char *buf = (char *)vu_malloc(bytes), *out = buf;
+    while (i < mid && j < hi) {
+        int64_t src = vu_run_lt(k, stride, j, i, str, rev) ? j++ : i++;
+        memcpy(out, a + src * sz, sz);
+        out += sz;
+    }
+    if (i < mid) memcpy(out, a + i * sz, (size_t)(mid-i) * sz);
+    else if (j < hi) memcpy(out, a + j * sz, (size_t)(hi-j) * sz);
+    /* Key fields can alias the input. Finish every comparison before moving it. */
+    memcpy(a + first * sz, buf, bytes);
+    free(buf);
+    return true;
+}
 static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix)))) vu_oom();
-    int64_t s = 1;
-    while (s < n && !(rev ? VU_LT_STR(a[s - 1], a[s]) : VU_LT_STR(a[s], a[s - 1]))) s++;
-    if (s == n) return;   /* already in order */
+    if (vu_merge_runs(a, n, sizeof(*a), a, sizeof(*a), true, rev)) return;
     int64_t *ix = vu_order_strs(a, n, rev);
     vu_apply_order(a, n, sizeof(vu_str), ix);
     free(ix);
@@ -4946,7 +4994,7 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
         p[i].i = i;
         if (i && p[i].k < p[i - 1].k) sorted = false;
     }
-    if (!sorted) {
+    if (!sorted && !vu_merge_runs(base, n, sz, p, sizeof(*p), false, false)) {
         vu_radix_kix(p, p + n, n, false);
         int64_t *ix = (int64_t *)p;
         for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
@@ -5003,9 +5051,11 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
     char *a = (char *)base;
     for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
-    int64_t *ix = vu_order_strs(keys, n, rev);
-    vu_apply_order(base, n, sz, ix);
-    free(ix);
+    if (!vu_merge_runs(base, n, sz, keys, sizeof(*keys), true, rev)) {
+        int64_t *ix = vu_order_strs(keys, n, rev);
+        vu_apply_order(base, n, sz, ix);
+        free(ix);
+    }
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
     free(keys);
 }
@@ -5016,6 +5066,7 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
 static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
+    if (vu_merge_runs(base, n, sz, (char *)base + off, sz, true, rev)) return;
     vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
     char *a = (char *)base + off;
     for (int64_t i = 0; i < n; i++) {
@@ -7260,37 +7311,86 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
 #endif
 /* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
    whose table was dropped) */
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; uint32_t *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
+typedef struct {
+    uint32_t *wide;
+    uint32_t mask;
+    int width;
+    uint32_t head[256], next[];
+} vu_edge;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
-    free(ix->slot); free(ix->edge[0]); free(ix->edge[1]); free(ix->keys);
+    for (int i = 0; i < 2; i++) if (ix->edge[i]) {
+        free(ix->edge[i]->wide);
+        free(ix->edge[i]);
+    }
+    free(ix->slot); free(ix->keys);
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
     vu_lix_clear(ix);
 }
-/* Stable byte buckets. The first 256 slots are heads, the remaining
-   n slots are links. Reverse insertion preserves first-match semantics. */
+/* Paths often share a leading directory or an extension. If even the byte
+   buckets have scanned eight list lengths for longer queries, hash up to
+   32 bytes of the next query's prefix or suffix. Keep the byte buckets for
+   shorter queries. Both chains preserve list order and verify the full key. */
+static inline uint32_t vu_edge_hash(const vu_str *s, int tail, int width, uint32_t mask) {
+    return (uint32_t)vu_fhash(s->data + (tail ? s->len - width : 0), (size_t)width) & mask;
+}
+static void vu_edge_widen(vu_edge *e, const vu_str *a, int64_t n, int tail, int width) {
+    e->width = -1; /* do not retry a failed allocation on every search */
+    uint32_t slots = 1;
+    while (slots < (uint64_t)n) slots <<= 1; /* lix_init limits n to < INT32_MAX */
+    if ((uint64_t)slots + (uint64_t)n > SIZE_MAX / sizeof(uint32_t)) return;
+    uint32_t *p = (uint32_t *)calloc((size_t)slots + (size_t)n, sizeof(*p));
+    if (!p) return;
+    for (int64_t j = n; j-- > 0;) if (a[j].len >= width) {
+        uint32_t h = vu_edge_hash(&a[j], tail, width, slots - 1);
+        p[slots + (size_t)j] = p[h];
+        p[h] = (uint32_t)(j+1);
+    }
+    e->wide = p;
+    e->mask = slots - 1;
+    e->width = width;
+}
 static int64_t vu_edge_search(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x, int tail) {
     if (!x->len) return n ? 0 : -1;
-    uint32_t *p = ix->edge[tail];
-    if (!p && ix->scans[tail] >= 4*n && (uint64_t)n < SIZE_MAX/4 - 256) {
-        p = calloc(256 + (size_t)n, sizeof(*p));
-        if (p) {
-            ix->edge[tail] = p;
+    vu_edge *e = ix->edge[tail];
+    int64_t *work = &ix->scans[tail];
+    if (!e && *work >= 4*n && (uint64_t)n <= (SIZE_MAX - sizeof(*e))/sizeof(uint32_t)) {
+        e = (vu_edge *)calloc(1, sizeof(*e) + (size_t)n * sizeof(uint32_t));
+        *work = e ? 0 : -1;
+        if (e) {
+            ix->edge[tail] = e;
             for (int64_t j = n; j-- > 0;) if (a[j].len) {
                 unsigned k = a[j].data[tail ? a[j].len - 1 : 0];
-                p[256+j] = p[k];
-                p[k] = (uint32_t)(j+1);
+                e->next[j] = e->head[k];
+                e->head[k] = (uint32_t)(j+1);
             }
         }
     }
-    unsigned k = x->data[tail ? x->len - 1 : 0];
-    for (int64_t j = p ? (int64_t)p[k]-1 : 0; j >= 0 && j < n;
-         j = p ? (int64_t)p[256+j]-1 : j+1) {
-        if (!p && ix->scans[tail] < 4*n) ix->scans[tail]++;
-        if (tail ? vu_endswith(&a[j], x) : vu_startswith(&a[j], x)) return j;
+    if (!e) {
+        int64_t j = 0;
+        while (j < n && !(tail ? vu_endswith(&a[j], x) : vu_startswith(&a[j], x))) j++;
+        if (*work >= 0) *work += j < n ? j+1 : n;
+        return j < n ? j : -1;
     }
-    return -1;
+    if (!e->width && *work >= 8*n && x->len > 1)
+        vu_edge_widen(e, a, n, tail, x->len < 32 ? (int)x->len : 32);
+    if (e->wide && x->len >= e->width) {
+        uint32_t h = vu_edge_hash(x, tail, e->width, e->mask);
+        const uint32_t *links = e->wide + (size_t)e->mask + 1;
+        for (uint32_t i = e->wide[h]; i; i = links[i-1])
+            if (tail ? vu_endswith(&a[i-1], x) : vu_startswith(&a[i-1], x)) return i-1;
+        return -1;
+    }
+    unsigned k = x->data[tail ? x->len - 1 : 0];
+    int64_t cost = 0, hit = -1;
+    for (uint32_t i = e->head[k]; i; i = e->next[i-1]) {
+        cost++;
+        if (tail ? vu_endswith(&a[i-1], x) : vu_startswith(&a[i-1], x)) { hit = i-1; break; }
+    }
+    if (!e->width && n >= 128 && x->len > 1 && *work < 8*n) *work += cost;
+    return hit;
 }
 static int64_t vu_lix_startswith(vu_lix *ix, const vu_str *a, int64_t n, const vu_str *x) {
     return vu_edge_search(ix, a, n, x, 0);
@@ -13115,12 +13215,20 @@ VU_FN bool fn_pbuild_ok(T_G *restrict v_g);
 VU_FN L_Int fn_pb_lens(T_G *restrict v_g);
 VU_FN bool fn_pb_nl(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE T_PBRes fn_pb_part(T_G *restrict v_g, L_S_PreFn *restrict v_pre, L_S_Node *restrict v_items, L_Int *restrict v_qs, int64_t v_synth, int64_t v_nid, int64_t v_nl);
-VU_FN __attribute__((noinline)) void fn_vu_par_pbuild_1(T_G *restrict v_g, L_S_Node *restrict v_items, int64_t v_nnl, L_L_Int v_parts, int64_t v_np, L_S_PBRes v_res, int64_t v_s0, L_S_PreFn v_pre, int64_t _t133, bool _t138, uint64_t _t140, uint64_t _t141);
+VU_FN VU_CLONE_NI void fn_vu_par_pbuild_1(T_G *restrict v_g, L_S_Node *restrict v_items, L_Bool v_nlf, L_Int v_iis, int64_t _t52, bool _t57, uint64_t _t59, uint64_t _t60);
 VU_FN void fn_vu_par_pbuild_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
+VU_FN __attribute__((noinline)) void fn_vu_par_pbuild_2(T_G *restrict v_g, L_S_Node *restrict v_items, L_Bool v_nlf, L_Int v_iis, int64_t _t74, bool _t79, uint64_t _t81, uint64_t _t82);
+VU_FN void fn_vu_par_pbuild_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
+VU_FN __attribute__((noinline)) void fn_vu_par_pbuild_4(T_G *restrict v_g, L_S_Node *restrict v_items, int64_t v_nnl, L_L_Int v_parts, int64_t v_np, L_S_PBRes v_res, int64_t v_s0, L_S_PreFn v_pre, int64_t _t166, bool _t171, uint64_t _t173, uint64_t _t174);
+VU_FN void fn_vu_par_pbuild_4_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE int64_t fn_pbuild(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN VU_CLONE void fn_pb_take(T_G *restrict v_g, T_PBRes *restrict v_r, int64_t v_j, M3_IntInt *restrict v_nums, M3_StrBool *restrict v_sos);
 VU_FN VU_CLONE void fn_gen_entry(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name);
 VU_FN L_Str fn_build(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1135, bool _t1140, uint64_t _t1142, uint64_t _t1143);
+VU_FN void fn_vu_par_build_c_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1151, bool _t1156, uint64_t _t1158, uint64_t _t1159);
+VU_FN void fn_vu_par_build_c_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_build_c(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str *restrict v_consts);
 VU_FN vu_str fn_dir_of(vu_str *restrict v_path);
 VU_FN vu_str fn_join_path(vu_str *restrict v_d, vu_str *restrict v_name);
@@ -180197,4 +180305,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2977078 */
+#include "vuc_seed_tail.h" /* 1704408724 */

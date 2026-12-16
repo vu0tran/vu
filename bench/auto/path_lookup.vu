@@ -1,0 +1,54 @@
+# Repeated first matches over file paths. Modes 0 and 1 share a directory
+# and extension. Mode 2 has distinct first bytes. Mode 3 finds the first row.
+fn find(paths: [Str], count: Int, mode: Int) -> Int:
+  var sum = 0
+  for i in 0..count:
+    let k = (i * 7919) % (paths.len * 2)
+    var key = "src/lib/{10000000 + k}/"
+    if mode == 1: key = "/m{10000000 + k}.ts"
+    if mode == 2: key = chr(k % 120) + key
+    if mode == 3: key = "src/"
+    if mode == 1:
+      for j in 0..paths.len:
+        if paths[j].endswith(key):
+          sum += j + 1
+          break
+    else:
+      for j in 0..paths.len:
+        if paths[j].startswith(key):
+          sum += j + 1
+          break
+  return sum
+
+# Modes 4 and 5 repeat modes 0 and 1 through search functions.
+fn prefix(paths: [Str], key: Str) -> Int:
+  for j in 0..paths.len:
+    if paths[j].startswith(key): return j
+  return -1
+
+fn suffix(paths: [Str], key: Str) -> Int:
+  for j in 0..paths.len:
+    if paths[j].endswith(key): return j
+  return -1
+
+fn helpers(paths: [Str], count: Int, mode: Int) -> Int:
+  var sum = 0
+  for i in 0..count:
+    let k = (i * 7919) % (paths.len * 2)
+    var key = "src/lib/{10000000 + k}/"
+    if mode == 5: key = "/m{10000000 + k}.ts"
+    if mode == 5: sum += suffix(paths, key) + 1
+    else: sum += prefix(paths, key) + 1
+  return sum
+
+fn main():
+  let n = arg(1, 8192)
+  let count = arg(2, 16384)
+  let mode = arg(3, 0)
+  var paths: [Str] = []
+  for i in 0..n:
+    var path = "src/lib/{10000000 + i}/m{10000000 + i}.ts"
+    if mode == 2: path = chr(i % 120) + path
+    paths.push(path)
+  let sum = helpers(paths, count, mode) if mode >= 4 else find(paths, count, mode)
+  print("{sum}")

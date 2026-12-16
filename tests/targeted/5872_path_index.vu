@@ -1,0 +1,44 @@
+# attack: shared prefix and suffix, changing widths, embedded zero bytes, duplicate matches, empty rows, full matches, and misses after 32 equal bytes
+# expect: output 0
+fn check(rows: [Str], queries: [Str]) -> Int:
+  var bad = 0
+  for key in queries:
+    var first = -1
+    var last = -1
+    for i in 0..rows.len:
+      if rows[i].startswith(key):
+        first = i
+        break
+    for i in 0..rows.len:
+      if rows[i].endswith(key):
+        last = i
+        break
+    var p = -1
+    var s = -1
+    for j in 0..rows.len:
+      if p < 0 and rows[j].startswith(key): p = j
+      if s < 0 and rows[j].endswith(key): s = j
+    if first != p or last != s: bad += 1
+  return bad
+
+fn main():
+  var rows = ["", "a", "z", "az"]
+  var queries: [Str] = []
+  let shared = "abcdefghijklmnopqrstuvwxyz0123456789"
+  for i in 0..600:
+    let k = i % 200
+    rows.push("a\0{k}🌱{k}\0z")
+    rows.push(shared + "{k}" + shared)
+  for i in 0..48: queries.push("a\0not-found\0z")
+  for i in 0..250:
+    queries.push("a\0{i}🌱")
+    queries.push("🌱{i}\0z")
+    queries.push("a\0{i}🌱{i}\0z")
+    queries.push(shared + "{i}")
+    queries.push("{i}" + shared)
+  for q in ["", "a", "z", "az", "a\0", "\0z", shared]: queries.push(q + "")
+  var long: [Str] = []
+  for i in 0..48: long.push(shared + "missing" + shared)
+  for q in queries: long.push(q + "")
+  let bad = check(rows, queries) + check(rows, long)
+  print("{bad}")
