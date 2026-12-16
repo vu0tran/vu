@@ -202,6 +202,7 @@ type Bw:
 
 type G:
   ctx: Ctx
+  hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   ap_exits: {Str: Bool} = {}   # autopar: functions that can reach exit or eprint (not forked: fj_find)
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)

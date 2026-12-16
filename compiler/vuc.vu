@@ -5194,6 +5194,7 @@ type Bw:
 
 type G:
   ctx: Ctx
+  hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   ap_exits: {Str: Bool} = {}   # autopar: functions that can reach exit or eprint (not forked: fj_find)
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
@@ -12446,10 +12447,17 @@ fn push(var g: G, e: Node) -> CT:
   if fused.startswith("^"):
     # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
     return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
+  # (a list the loop holds in a local header: the header written back where the list lives after
+  # each push, so it's never behind, even when a panic stops the loop: hdr_hold in c4_stmt.vu)
+  var back = ""
+  var fnp = "vu_push_"
+  if p.is_name and p.root in g.hh_back:
+    fnp = "vu_pushl_"
+    for t in g.hh_back[p.root].split("\n"): back = back + " " + t + " = " + p.code + ";"
   if mv_hits(code, p.code):
     let lp = tmp(&g)
-    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(" + lp + ", " + tv + "); }})", "~void")
-  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
+    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(" + lp + ", " + tv + ");" + back + " }})", "~void")
+  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(&" + p.code + ", " + tv + ");" + back + " }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
 # may not change any variable.
@@ -17864,8 +17872,14 @@ fn stmt(var g: G, n: Node) -> Bool:
     if prefix != 0: g.prefix_sums.remove(prefix)
     if ph.len > 0: ph_leave(&g, n, ph)
     for h in held:
+      # (and once more where the loop ends: a push the loop around it made room for, push_fusable,
+      # sets the length after the loop, not at each push)
+      if h.v in g.hh_back:
+        for t in g.hh_back[h.v].split("\n"): emit(&g, t + " = " + g.vars[h.v].cname + ";")
       g.vars[h.v].cname = h.cname + ""
       g.vars[h.v].ptr = h.ptr
+      if h.back != "": g.hh_back[h.v] = h.back + ""
+      else: g.hh_back.remove(h.v)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
     return d
@@ -17886,13 +17900,15 @@ type HdrHold:
   v: Int
   cname: Str
   ptr: Bool
+  back: Str = ""   # the outer loop's write-back targets for this list, put back after (g.hh_back)
 
 fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
   var held: [HdrHold] = []
   if n.is_par or g.par_on: return held
-  var uses: {Str: Bool} = {}   # name: only indexed and asked .len of so far
+  var uses: {Str: Bool} = {}   # name: only indexed, pushed to and asked .len of so far
+  var pushed: {Str: Bool} = {}
   var stop = false
-  hh_walk(n, false, &uses, &stop)
+  hh_walk(n, false, &uses, &pushed, &stop)
   if stop: return held
   for name in uses:
     if not uses[name]: continue
@@ -17903,18 +17919,21 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)
-    if not (el == "Str" or el == "Float" or tkind(g, el) == "struct"): continue
+    if not (el == "Str" or el == "Float" or el == "Byte" or tkind(g, el) == "struct"): continue
     let lv = var_lv(g, v)
     let t = tmp(&g)
     decls.push("__typeof__(" + lv + ") " + t + " = " + lv + ";")
-    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr))
+    # (in a loop inside another that holds it too, a push writes back to both headers)
+    let prev = g.hh_back.get(v, "")
+    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr, prev))
+    if name in pushed: g.hh_back[v] = lv + ("\n" + prev if prev != "" else "")
     g.vars[v].cname = t
     g.vars[v].ptr = false
   return held
 
 # (a name as the list of an index or of .len is a use that keeps its header; any other mention, or
 # a name declared in the loop, doesn't; a closure, a task or a nested function stops it all)
-fn hh_walk(e: Node, ok: Bool, var uses: {Str: Bool}, var stop: Bool):
+fn hh_walk(e: Node, ok: Bool, var uses: {Str: Bool}, var pushed: {Str: Bool}, var stop: Bool):
   let k = e.k
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "uindex":
     stop = true
@@ -17924,12 +17943,17 @@ fn hh_walk(e: Node, ok: Bool, var uses: {Str: Bool}, var stop: Bool):
     elif e.name not in uses: uses[e.name] = true
     return
   if e.name != "" and k != "field" and k != "call": uses[e.name] = false   # (declared here: a let, a loop's name)
+  # (name.push(x): its callee is a field push of the name)
+  let is_push = k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"
+  if is_push: pushed[e.kids[0].kids[0].name] = true
   for i in 0..e.kids.len:
     let c = e.kids[i]
     var cok = false
     if i == 0 and k == "index" and e.kids.len == 2 and e.kids[1].k != "range": cok = true
     if i == 0 and k == "field" and e.name == "len": cok = true
-    hh_walk(c, cok, &uses, &stop)
+    if i == 0 and k == "field" and e.name == "push" and ok: cok = true
+    if is_push and i == 0: cok = true
+    hh_walk(c, cok, &uses, &pushed, &stop)
     if stop: return
 
 # Is e a Str variable owned by this block and never mentioned again in it? Then it can be moved
@@ -42311,7 +42335,7 @@ fn relayout_code(x: Str, t: Str) -> Str:
 
 fn list_code(m: Str, lt: Str, et: Str) -> Str:
   var s = ""
-  s += "/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the\n   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every\n   allocation, free and growth of this type's buffers goes through these, so one made in a region is\n   never handed to the free lists, nor one made outside it to the region. */\n#if defined(VU_RGN) && defined(VU_RGNL_@@M@@)\n#define vu_rl_@@M@@ (vu_tl.rl_@@M@@)\nstatic inline void *vu_la_@@M@@(size_t b) {{ if (vu_rl_@@M@@.on) return vu_rgnl_alloc(&vu_rl_@@M@@, b); return vu_lalloc(b); }}\nstatic inline void *vu_lai_@@M@@(size_t b) {{ if (vu_rl_@@M@@.on) return vu_rgnl_alloc(&vu_rl_@@M@@, b); return vu_lalloc_in(b); }}\nstatic inline void vu_lf_@@M@@(void *p, size_t b) {{ if (vu_rl_@@M@@.on) vu_rgnl_free(&vu_rl_@@M@@, p, b); else vu_lfree(p, b); }}\nstatic inline void vu_lfi_@@M@@(void *p, size_t b) {{ if (vu_rl_@@M@@.on) vu_rgnl_free(&vu_rl_@@M@@, p, b); else vu_lfree_in(p, b); }}\nstatic inline void *vu_lg_@@M@@(void *p, size_t ob, size_t nb, size_t used) {{ if (vu_rl_@@M@@.on) return vu_rgnl_grow(&vu_rl_@@M@@, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }}\n/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */\nstatic inline void vu_lff_@@M@@(void *p) {{ if (!vu_rl_@@M@@.on) free(p); }}\n#define VU_PRESIZE_@@M@@(L, n) do {{ if (vu_rl_@@M@@.on) vu_reserve_@@M@@(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); }} while (0)\n#else\n#define vu_la_@@M@@ vu_lalloc\n#define vu_lai_@@M@@ vu_lalloc_in\n#define vu_lf_@@M@@ vu_lfree\n#define vu_lfi_@@M@@ vu_lfree_in\n#define vu_lg_@@M@@ vu_lgrow\n#define vu_lff_@@M@@ free\n#define VU_PRESIZE_@@M@@ VU_PRESIZE\n#endif\nstatic inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {{\n    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */\n    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);\n    return &l->data[i];\n}}\n/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:\n   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the\n   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break\n   (vu_len in the runtime; CHANGELOG \"Round 14C\"). Measured: no program slower for it. */\nstatic inline @@E@@ *vu_atn_@@M@@(@@L@@ *l, int64_t i, int line) {{\n    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);\n    return &l->data[i];\n}}\n/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */\n/* (const after the element type: for a list of pointers, the pointers are what's const) */\nstatic inline @@E@@ const *vu_vfat_@@M@@(const @@L@@ *l, int64_t i, uint64_t *f) {{\n    static @@E@@ const zero;\n    int in = (uint64_t)i < (uint64_t)l->len;\n    *f |= (uint64_t)!in;\n    return in ? &l->data[i] : &zero;\n}}\n/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's\n   part of is frozen while the view lives. */\nstatic inline @@L@@ vu_view_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {{\n    if (a < 0 || b < a || b > l->len)\n        vu_fail(line, \"slice %lld..%lld out of bounds for a list of length %lld\", (long long)a, (long long)b, (long long)l->len);\n    @@L@@ r = {{ .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 }};   /* (NULL + 0 is undefined) */\n    return r;\n}}\n/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */\nstatic @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {{\n    if (a < 0 || b < a || b > l->len)\n        vu_fail(line, \"slice %lld..%lld out of bounds for a list of length %lld\", (long long)a, (long long)b, (long long)l->len);\n    @@L@@ r = {{0}};\n    if (b > a) {{\n        r.data = (@@E@@ *)vu_la_@@M@@((size_t)(b - a) * sizeof(@@E@@));\n        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(@@E@@));\n        r.len = r.cap = b - a;\n    }}\n    return r;\n}}\n/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's\n   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes\n   many short lists; fasta is 17% better with it out of line, but still 21% better than before the\n   push was inlined) */\nVU_ONCE void vu_grow_@@M@@(@@L@@ *l);\n#ifndef VU_PART\nVU_ONCE void vu_grow_@@M@@(@@L@@ *l) {{\n    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();\n    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(@@E@@));\n    @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));\n    l->data = d;\n    l->cap = c;\n}}\n#endif\n/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same\n   sizes come from the free lists, but in one allocation. */\nstatic inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {{\n    int64_t c = VU_CAP0(sizeof(@@E@@));\n    while (c < n) c *= 2;\n    l->data = (@@E@@ *)vu_lai_@@M@@((size_t)c * sizeof(@@E@@));\n    l->cap = c;\n}}\nVU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line);\n#ifndef VU_PART\nVU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {{\n    if (n < 0) vu_fail(line, \"reserve(%lld): the count can't be negative\", (long long)n);\n    if (n <= l->cap - l->len) return;\n    if (n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)) - l->len) vu_oom();\n    int64_t c = l->len + n;\n    @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));\n    l->data = d;\n    l->cap = c;\n}}\n#endif\nstatic inline @@E@@ vu_pop_@@M@@(@@L@@ *l, int line) {{\n    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, \"pop() from an empty list\");\n    return l->data[--l->len];\n}}\nstatic inline __attribute__((always_inline)) void vu_push_@@M@@(@@L@@ *l, @@E@@ v) {{\n    if (l->len == l->cap) vu_grow_@@M@@(l);\n    l->data[l->len++] = v;\n}}\nstatic @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {{\n    @@L@@ r = {{0}};\n    if (n > 0 && src.len > 0) {{\n        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@))) {{\n            /* (src freed first: with the push that built it inlined, nothing else may point to it\n               when the program stops, and LeakSanitizer would call it a leak) */\n            int64_t sl = src.len;\n            vu_lf_@@M@@(src.data, (size_t)src.cap * sizeof(@@E@@));\n            vu_fail(line, \"list of %lld x %lld elements is too large\", (long long)sl, (long long)n);\n        }}\n        int64_t total = src.len * n;\n        r.data = (@@E@@ *)vu_la_@@M@@((size_t)total * sizeof(@@E@@));\n        r.len = r.cap = total;\n        if (src.len == 1) {{ @@E@@ v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }}\n        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(@@E@@));\n    }}\n    vu_lf_@@M@@(src.data, (size_t)src.cap * sizeof(@@E@@));\n    return r;\n}}"
+  s += "/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the\n   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every\n   allocation, free and growth of this type's buffers goes through these, so one made in a region is\n   never handed to the free lists, nor one made outside it to the region. */\n#if defined(VU_RGN) && defined(VU_RGNL_@@M@@)\n#define vu_rl_@@M@@ (vu_tl.rl_@@M@@)\nstatic inline void *vu_la_@@M@@(size_t b) {{ if (vu_rl_@@M@@.on) return vu_rgnl_alloc(&vu_rl_@@M@@, b); return vu_lalloc(b); }}\nstatic inline void *vu_lai_@@M@@(size_t b) {{ if (vu_rl_@@M@@.on) return vu_rgnl_alloc(&vu_rl_@@M@@, b); return vu_lalloc_in(b); }}\nstatic inline void vu_lf_@@M@@(void *p, size_t b) {{ if (vu_rl_@@M@@.on) vu_rgnl_free(&vu_rl_@@M@@, p, b); else vu_lfree(p, b); }}\nstatic inline void vu_lfi_@@M@@(void *p, size_t b) {{ if (vu_rl_@@M@@.on) vu_rgnl_free(&vu_rl_@@M@@, p, b); else vu_lfree_in(p, b); }}\nstatic inline void *vu_lg_@@M@@(void *p, size_t ob, size_t nb, size_t used) {{ if (vu_rl_@@M@@.on) return vu_rgnl_grow(&vu_rl_@@M@@, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }}\n/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */\nstatic inline void vu_lff_@@M@@(void *p) {{ if (!vu_rl_@@M@@.on) free(p); }}\n#define VU_PRESIZE_@@M@@(L, n) do {{ if (vu_rl_@@M@@.on) vu_reserve_@@M@@(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); }} while (0)\n#else\n#define vu_la_@@M@@ vu_lalloc\n#define vu_lai_@@M@@ vu_lalloc_in\n#define vu_lf_@@M@@ vu_lfree\n#define vu_lfi_@@M@@ vu_lfree_in\n#define vu_lg_@@M@@ vu_lgrow\n#define vu_lff_@@M@@ free\n#define VU_PRESIZE_@@M@@ VU_PRESIZE\n#endif\nstatic inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {{\n    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */\n    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);\n    return &l->data[i];\n}}\n/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:\n   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the\n   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break\n   (vu_len in the runtime; CHANGELOG \"Round 14C\"). Measured: no program slower for it. */\nstatic inline @@E@@ *vu_atn_@@M@@(@@L@@ *l, int64_t i, int line) {{\n    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);\n    return &l->data[i];\n}}\n/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */\n/* (const after the element type: for a list of pointers, the pointers are what's const) */\nstatic inline @@E@@ const *vu_vfat_@@M@@(const @@L@@ *l, int64_t i, uint64_t *f) {{\n    static @@E@@ const zero;\n    int in = (uint64_t)i < (uint64_t)l->len;\n    *f |= (uint64_t)!in;\n    return in ? &l->data[i] : &zero;\n}}\n/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's\n   part of is frozen while the view lives. */\nstatic inline @@L@@ vu_view_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {{\n    if (a < 0 || b < a || b > l->len)\n        vu_fail(line, \"slice %lld..%lld out of bounds for a list of length %lld\", (long long)a, (long long)b, (long long)l->len);\n    @@L@@ r = {{ .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 }};   /* (NULL + 0 is undefined) */\n    return r;\n}}\n/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */\nstatic @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {{\n    if (a < 0 || b < a || b > l->len)\n        vu_fail(line, \"slice %lld..%lld out of bounds for a list of length %lld\", (long long)a, (long long)b, (long long)l->len);\n    @@L@@ r = {{0}};\n    if (b > a) {{\n        r.data = (@@E@@ *)vu_la_@@M@@((size_t)(b - a) * sizeof(@@E@@));\n        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(@@E@@));\n        r.len = r.cap = b - a;\n    }}\n    return r;\n}}\n/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's\n   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes\n   many short lists; fasta is 17% better with it out of line, but still 21% better than before the\n   push was inlined) */\nVU_ONCE void vu_grow_@@M@@(@@L@@ *l);\n#ifndef VU_PART\nVU_ONCE void vu_grow_@@M@@(@@L@@ *l) {{\n    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();\n    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(@@E@@));\n    @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));\n    l->data = d;\n    l->cap = c;\n}}\n#endif\n/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same\n   sizes come from the free lists, but in one allocation. */\nstatic inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {{\n    int64_t c = VU_CAP0(sizeof(@@E@@));\n    while (c < n) c *= 2;\n    l->data = (@@E@@ *)vu_lai_@@M@@((size_t)c * sizeof(@@E@@));\n    l->cap = c;\n}}\nVU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line);\n#ifndef VU_PART\nVU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {{\n    if (n < 0) vu_fail(line, \"reserve(%lld): the count can't be negative\", (long long)n);\n    if (n <= l->cap - l->len) return;\n    if (n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)) - l->len) vu_oom();\n    int64_t c = l->len + n;\n    @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));\n    l->data = d;\n    l->cap = c;\n}}\n#endif\nstatic inline @@E@@ vu_pop_@@M@@(@@L@@ *l, int line) {{\n    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, \"pop() from an empty list\");\n    return l->data[--l->len];\n}}\nstatic inline __attribute__((always_inline)) void vu_push_@@M@@(@@L@@ *l, @@E@@ v) {{\n    if (l->len == l->cap) vu_grow_@@M@@(l);\n    l->data[l->len++] = v;\n}}\n/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the\n   local's address goes nowhere and it stays in registers, its length not read back from memory after\n   each store of an element, which a byte's store could have changed as far as the C compiler knows\n   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory\n   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */\nstatic inline __attribute__((always_inline)) void vu_pushl_@@M@@(@@L@@ *l, @@E@@ v) {{\n    if (l->len == l->cap) {{ @@L@@ g = *l; vu_grow_@@M@@(&g); *l = g; }}\n    l->data[l->len++] = v;\n}}\nstatic @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {{\n    @@L@@ r = {{0}};\n    if (n > 0 && src.len > 0) {{\n        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@))) {{\n            /* (src freed first: with the push that built it inlined, nothing else may point to it\n               when the program stops, and LeakSanitizer would call it a leak) */\n            int64_t sl = src.len;\n            vu_lf_@@M@@(src.data, (size_t)src.cap * sizeof(@@E@@));\n            vu_fail(line, \"list of %lld x %lld elements is too large\", (long long)sl, (long long)n);\n        }}\n        int64_t total = src.len * n;\n        r.data = (@@E@@ *)vu_la_@@M@@((size_t)total * sizeof(@@E@@));\n        r.len = r.cap = total;\n        if (src.len == 1) {{ @@E@@ v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }}\n        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(@@E@@));\n    }}\n    vu_lf_@@M@@(src.data, (size_t)src.cap * sizeof(@@E@@));\n    return r;\n}}"
   return rt_fill(s, ["M", "L", "E"], [m, lt, et])
 
 fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:

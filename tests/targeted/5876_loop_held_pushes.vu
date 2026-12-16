@@ -1,0 +1,62 @@
+# attack: pushes to a list a loop holds in a local header: returns mid-loop from a var parameter, nested loops pushing to the same list, fused byte pushes, grows from empty, a struct list read while pushed
+# expect: output 11 -1 14 1410 71 w28 15 41 4999 548211230 39 b0
+type Rec:
+  a, b: Int
+
+# returns from inside the loop after pushing: the caller's list must have every push
+fn fill_until(var out: [Byte], text: Str, stop: Byte) -> Int:
+  var i = 0
+  while i < text.len:
+    if text[i] == stop: return i
+    out.push(text[i])
+    i += 1
+  return -1
+
+fn grow_recs(var xs: [Rec], n: Int):
+  var i = 0
+  while xs.len < n:
+    xs.push(Rec(xs[i].a + 1, xs[i].b * 2 % 1000))
+    i += 1
+
+fn main():
+  var out: [Byte] = []
+  let r1 = fill_until(&out, "hello world, again", ',')
+  let r2 = fill_until(&out, "abc", 'z')
+  # nested loops pushing to the same list
+  var words: [Str] = []
+  for i in 0..30:
+    words.push("w{i}")
+    for j in 0..i % 4:
+      words.push("x{j}")
+    if words.len > 70: break
+  # fused byte pushes inside another loop, the list used between
+  var seq: [Byte] = []
+  var lens = 0
+  for line in "ACGT\nTTGA\n\nGGGCCC\nA".split("\n"):
+    if line.len == 0: continue
+    for k in 0..line.len: seq.push(line[k])
+    lens += seq.len
+  # many pushes through the grow path, starting empty
+  var fs: [Float] = []
+  var t = 0
+  while fs.len < 10000:
+    fs.push(float(t) * 0.5)
+    t += 1
+  var rs: [Rec] = []
+  rs.push(Rec(1, 3))
+  grow_recs(&rs, 500)
+  # nested while loops pushing to the same list: the inner one writes back to the outer's copy too
+  var ws: [Str] = []
+  var wi = 0
+  while wi < 20:
+    ws.push("a{wi}")
+    var wj = 0
+    while wj < wi % 3:
+      ws.push("b{wj}")
+      wj += 1
+    wi += 1
+  var h = 0
+  for r in rs: h = (h * 31 + r.a + r.b) % 1000000007
+  var bsum = 0
+  for c in out: bsum += int(c)
+  print("{r1} {r2} {out.len} {bsum} {words.len} {words[words.len - 1]} {seq.len} {lens} {int(fs[fs.len - 1])} {h} {ws.len} {ws[ws.len - 1]}")

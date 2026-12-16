@@ -93,6 +93,49 @@ Attack round: `tests/targeted/5877_closure_values_copied.vu` (closures with capt
 nested and recursive callers, two closures to one copy, views). It found nothing; the targeted
 suite passed (2084).
 
+## Lists a loop pushes to are held in a local header too (bench/lib/revcomp 2x, now level with Rust)
+
+The local header a loop keeps for a list it only indexes (below) now also covers a list the loop
+pushes to, and `[Byte]` lists. Each push goes to the local copy and writes the header back where
+the list lives right after, so the list in memory is never behind: a `return` or a panic in the
+middle of the loop, or a loop inside it that holds the same list, sees every push. A push the loop
+made room for in advance (it sets the length once, after the loop) is written back where the loop
+ends.
+
+What it buys is the C compiler's view of the loop. A push through a pointer, as to a `var` parameter,
+stores a byte through `data`, and as far as C knows that store could have changed the list's own
+length or capacity, so both were read back from memory on every push. With the header in a local,
+and the grow (the rare slow path) handed a copy of it rather than the local's address, the length and
+capacity stay in registers. Pushes to held lists use a second template, `vu_pushl_`, with that copy;
+every other push is as before, because the copy alone measured 3-7% more instructions in
+bench/intent/distinct and bench/strmap/dict, where the list lives in memory anyway.
+
+Measured on this Mac (instructions and cycles from `/usr/bin/time -l`):
+
+| program | before | after | Rust |
+|---|---|---|---|
+| bench/lib/revcomp, input x10: user time | 0.59 s | 0.28 s | 0.30 s |
+| same: cycles | 2.06 G | 1.03 G | 1.11 G |
+| bench/lib/revcomp (bench.py): wall vs Rust | 1.49x | 0.95x | |
+
+The flush loop pushed 60 bytes and a newline per line, through `var out: [Byte]`: the same
+instructions as Rust's but at half the instructions per cycle, from the length reloaded after each
+byte's store.
+
+Every examples/ and bench/ program (about 80) was built with the compiler before and after: all
+outputs the same. Where the C changed, the minimum cycles of 5 alternating runs: bench/gather/g2a
+-7%, bench/auto/wide_sort -3%, bench/design/snt -17% (a 20M-cycle program), bench/gather/g2w +1.5%,
+bench/strmap/dict +1%, knucleotide +1% (instructions -1%; its runs overlap). The rest within 2%
+in instructions.
+
+Tests: the targeted suite (2084, all passing), and `5876_loop_held_pushes` (returns from a loop with
+pushes to a `var` parameter, nested loops pushing to one list, fused byte pushes, a list grown from
+empty, a struct list read while pushed to: output checked against a Python model, clean under
+ASan/UBSan, the C without warnings). Attack rounds: (1) that test, nothing found; (2) a list of lists
+through `for var row`, an early `return` from nested loops pushing to a `var` parameter, a `break` out
+of a loop around a held one, pushes inside `match` arms: nothing found (two mistakes in my test,
+enum syntax and a read-only loop binding, not findings).
+
 ## Lists a loop only indexes are held in a local header (bench/design/msort 21% fewer instructions, now under Rust's)
 
 A loop whose body only indexes a list (reading elements or writing them) and asks its `.len` now

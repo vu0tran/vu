@@ -104,6 +104,15 @@ static inline __attribute__((always_inline)) void vu_push_@@M@@(@@L@@ *l, @@E@@ 
     if (l->len == l->cap) vu_grow_@@M@@(l);
     l->data[l->len++] = v;
 }
+/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
+   local's address goes nowhere and it stays in registers, its length not read back from memory after
+   each store of an element, which a byte's store could have changed as far as the C compiler knows
+   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
+   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
+static inline __attribute__((always_inline)) void vu_pushl_@@M@@(@@L@@ *l, @@E@@ v) {
+    if (l->len == l->cap) { @@L@@ g = *l; vu_grow_@@M@@(&g); *l = g; }
+    l->data[l->len++] = v;
+}
 static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
     @@L@@ r = {0};
     if (n > 0 && src.len > 0) {
