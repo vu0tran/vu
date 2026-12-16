@@ -11483,36 +11483,36 @@ typedef struct { T_Tok *data; int64_t len, cap; } L_S_Tok;
 typedef struct { int64_t *data; int64_t len, cap; } L_Int;
 typedef struct ME_M3_IntStr ME_M3_IntStr; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntStr *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntStr;
 typedef struct { T_Frz *data; int64_t len, cap; } L_S_Frz;
-typedef struct ME_M3_StrInt ME_M3_StrInt; typedef struct { ME_M3_StrInt *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrInt;
+typedef struct ME_M3_StrInt ME_M3_StrInt; typedef struct { ME_M3_StrInt *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrInt;
 typedef struct { T_Fld *data; int64_t len, cap; } L_S_Fld;
 typedef struct { T_Variant *data; int64_t len, cap; } L_S_Variant;
 typedef struct { T_Param *data; int64_t len, cap; } L_S_Param;
-typedef struct ME_M3_StrS_CV ME_M3_StrS_CV; typedef struct { ME_M3_StrS_CV *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_CV;
-typedef struct ME_M3_StrStr ME_M3_StrStr; typedef struct { ME_M3_StrStr *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrStr;
+typedef struct ME_M3_StrS_CV ME_M3_StrS_CV; typedef struct { ME_M3_StrS_CV *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_CV;
+typedef struct ME_M3_StrStr ME_M3_StrStr; typedef struct { ME_M3_StrStr *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrStr;
 typedef struct { T_Snap *data; int64_t len, cap; } L_S_Snap;
-typedef struct ME_M3_StrBool ME_M3_StrBool; typedef struct { ME_M3_StrBool *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrBool;
-typedef struct ME_M3_StrL_Str ME_M3_StrL_Str; typedef struct { ME_M3_StrL_Str *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_Str;
+typedef struct ME_M3_StrBool ME_M3_StrBool; typedef struct { ME_M3_StrBool *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrBool;
+typedef struct ME_M3_StrL_Str ME_M3_StrL_Str; typedef struct { ME_M3_StrL_Str *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_Str;
 typedef struct ME_M3_IntBool ME_M3_IntBool; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntBool *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntBool;
 typedef struct ME_M3_IntInt ME_M3_IntInt; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntInt *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntInt;
-typedef struct ME_M3_StrL_Int ME_M3_StrL_Int; typedef struct { ME_M3_StrL_Int *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_Int;
-typedef struct ME_M3_StrS_SInfo ME_M3_StrS_SInfo; typedef struct { ME_M3_StrS_SInfo *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_SInfo;
-typedef struct ME_M3_StrS_EInfo ME_M3_StrS_EInfo; typedef struct { ME_M3_StrS_EInfo *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_EInfo;
-typedef struct ME_M3_StrS_FnInfo ME_M3_StrS_FnInfo; typedef struct { ME_M3_StrS_FnInfo *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_FnInfo;
+typedef struct ME_M3_StrL_Int ME_M3_StrL_Int; typedef struct { ME_M3_StrL_Int *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_Int;
+typedef struct ME_M3_StrS_SInfo ME_M3_StrS_SInfo; typedef struct { ME_M3_StrS_SInfo *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_SInfo;
+typedef struct ME_M3_StrS_EInfo ME_M3_StrS_EInfo; typedef struct { ME_M3_StrS_EInfo *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_EInfo;
+typedef struct ME_M3_StrS_FnInfo ME_M3_StrS_FnInfo; typedef struct { ME_M3_StrS_FnInfo *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_FnInfo;
 typedef struct { T_Scope *data; int64_t len, cap; } L_S_Scope;
 typedef struct { T_Loop *data; int64_t len, cap; } L_S_Loop;
 typedef struct { T_Rest *data; int64_t len, cap; } L_S_Rest;
 typedef struct { T_Var *data; int64_t len, cap; } L_S_Var;
 typedef struct { T_Ctx *data; int64_t len, cap; } L_S_Ctx;
 typedef struct { L_Int *data; int64_t len, cap; } L_L_Int;
-typedef struct ME_M3_StrS_Node ME_M3_StrS_Node; typedef struct { ME_M3_StrS_Node *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_Node;
-typedef struct ME_M3_StrS_Inst ME_M3_StrS_Inst; typedef struct { ME_M3_StrS_Inst *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_Inst;
+typedef struct ME_M3_StrS_Node ME_M3_StrS_Node; typedef struct { ME_M3_StrS_Node *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_Node;
+typedef struct ME_M3_StrS_Inst ME_M3_StrS_Inst; typedef struct { ME_M3_StrS_Inst *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_Inst;
 typedef struct ME_M3_IntS_Node ME_M3_IntS_Node; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntS_Node *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntS_Node;
 typedef struct ME_M3_IntL_Str ME_M3_IntL_Str; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntL_Str *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntL_Str;
 typedef struct ME_M3_IntL_Int ME_M3_IntL_Int; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntL_Int *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntL_Int;
-typedef struct ME_M3_StrS_IFn ME_M3_StrS_IFn; typedef struct { ME_M3_StrS_IFn *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_IFn;
+typedef struct ME_M3_StrS_IFn ME_M3_StrS_IFn; typedef struct { ME_M3_StrS_IFn *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_IFn;
 typedef struct ME_M3_IntS_ScanPlan ME_M3_IntS_ScanPlan; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntS_ScanPlan *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntS_ScanPlan;
 typedef struct { T_NcFn *data; int64_t len, cap; } L_S_NcFn;
-typedef struct ME_M3_StrS_IV ME_M3_StrS_IV; typedef struct { ME_M3_StrS_IV *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_IV;
+typedef struct ME_M3_StrS_IV ME_M3_StrS_IV; typedef struct { ME_M3_StrS_IV *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_IV;
 typedef struct { T_RepLoop *data; int64_t len, cap; } L_S_RepLoop;
 typedef struct { T_IndexEntry *data; int64_t len, cap; } L_S_IndexEntry;
 typedef struct ME_M3_IntL_S_IndexEntry ME_M3_IntL_S_IndexEntry; typedef struct { uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_M3_IntL_S_IndexEntry *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; } M3_IntL_S_IndexEntry;
@@ -11522,7 +11522,7 @@ typedef struct { T_VAcc *data; int64_t len, cap; } L_S_VAcc;
 typedef struct { T_RCall *data; int64_t len, cap; } L_S_RCall;
 typedef struct { T_IV *data; int64_t len, cap; } L_S_IV;
 typedef struct { T_RIdx *data; int64_t len, cap; } L_S_RIdx;
-typedef struct ME_M3_StrS_RIdx ME_M3_StrS_RIdx; typedef struct { ME_M3_StrS_RIdx *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_RIdx;
+typedef struct ME_M3_StrS_RIdx ME_M3_StrS_RIdx; typedef struct { ME_M3_StrS_RIdx *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_RIdx;
 typedef struct { bool *data; int64_t len, cap; } L_Bool;
 typedef struct { T_TAcc *data; int64_t len, cap; } L_S_TAcc;
 typedef struct { L_Str *data; int64_t len, cap; } L_L_Str;
@@ -11544,7 +11544,7 @@ typedef struct { T_CV *data; int64_t len, cap; } L_S_CV;
 typedef struct { T_HdrHold *data; int64_t len, cap; } L_S_HdrHold;
 typedef struct { T_VlRoot *data; int64_t len, cap; } L_S_VlRoot;
 typedef struct { T_RstUse *data; int64_t len, cap; } L_S_RstUse;
-typedef struct ME_M3_StrS_VRange ME_M3_StrS_VRange; typedef struct { ME_M3_StrS_VRange *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_VRange;
+typedef struct ME_M3_StrS_VRange ME_M3_StrS_VRange; typedef struct { ME_M3_StrS_VRange *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_VRange;
 typedef struct { T_PhCall *data; int64_t len, cap; } L_S_PhCall;
 typedef struct { M3_StrStr *data; int64_t len, cap; } L_M3_StrStr;
 typedef struct { T_Pkg *data; int64_t len, cap; } L_S_Pkg;
@@ -11558,7 +11558,7 @@ typedef struct { T_Locked *data; int64_t len, cap; } L_S_Locked;
 typedef struct { T_RegPkg *data; int64_t len, cap; } L_S_RegPkg;
 typedef struct { T_FTok *data; int64_t len, cap; } L_S_FTok;
 typedef struct { T_TestFn *data; int64_t len, cap; } L_S_TestFn;
-typedef struct ME_M3_StrL_S_IndexEntry ME_M3_StrL_S_IndexEntry; typedef struct { ME_M3_StrL_S_IndexEntry *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_S_IndexEntry;
+typedef struct ME_M3_StrL_S_IndexEntry ME_M3_StrL_S_IndexEntry; typedef struct { ME_M3_StrL_S_IndexEntry *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_S_IndexEntry;
 typedef struct { T_LspItem *data; int64_t len, cap; } L_S_LspItem;
 typedef struct { uint8_t *data; int64_t len, cap; } L_Byte;
 typedef struct { T_Bw *data; int64_t len, cap; } L_S_Bw;
@@ -11572,7 +11572,7 @@ typedef struct { T_PRes *data; int64_t len, cap; } L_S_PRes;
 typedef struct { T_PBRes *data; int64_t len, cap; } L_S_PBRes;
 typedef struct { M3_IntInt *data; int64_t len, cap; } L_M3_IntInt;
 typedef struct { T_MwOne *data; int64_t len, cap; } L_S_MwOne;
-typedef struct ME_M3_StrS_FnReg ME_M3_StrS_FnReg; typedef struct { ME_M3_StrS_FnReg *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_FnReg;
+typedef struct ME_M3_StrS_FnReg ME_M3_StrS_FnReg; typedef struct { ME_M3_StrS_FnReg *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_FnReg;
 typedef struct { T_SpLines *data; int64_t len, cap; } L_S_SpLines;
 typedef struct { T_SpScan *data; int64_t len, cap; } L_S_SpScan;
 typedef struct { double *data; int64_t len, cap; } L_Float;
@@ -15840,7 +15840,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrInt(M3_StrIn
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrInt) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrInt *d = (ME_M3_StrInt *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrInt), (size_t)c * sizeof(ME_M3_StrInt), (size_t)m->nents * sizeof(ME_M3_StrInt));
         m->ents = d;
         m->cap = c;
@@ -16713,7 +16713,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_CV(M3_StrS
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_CV) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_CV *d = (ME_M3_StrS_CV *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_CV), (size_t)c * sizeof(ME_M3_StrS_CV), (size_t)m->nents * sizeof(ME_M3_StrS_CV));
         m->ents = d;
         m->cap = c;
@@ -17184,7 +17184,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrStr(M3_StrSt
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrStr) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrStr *d = (ME_M3_StrStr *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrStr), (size_t)c * sizeof(ME_M3_StrStr), (size_t)m->nents * sizeof(ME_M3_StrStr));
         m->ents = d;
         m->cap = c;
@@ -17697,7 +17697,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrBool(M3_StrB
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrBool) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrBool *d = (ME_M3_StrBool *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrBool), (size_t)c * sizeof(ME_M3_StrBool), (size_t)m->nents * sizeof(ME_M3_StrBool));
         m->ents = d;
         m->cap = c;
@@ -18168,7 +18168,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Str(M3_Str
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_Str) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrL_Str *d = (ME_M3_StrL_Str *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_Str), (size_t)c * sizeof(ME_M3_StrL_Str), (size_t)m->nents * sizeof(ME_M3_StrL_Str));
         m->ents = d;
         m->cap = c;
@@ -20673,7 +20673,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Int(M3_Str
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_Int) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrL_Int *d = (ME_M3_StrL_Int *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_Int), (size_t)c * sizeof(ME_M3_StrL_Int), (size_t)m->nents * sizeof(ME_M3_StrL_Int));
         m->ents = d;
         m->cap = c;
@@ -21052,7 +21052,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SInfo(M3_S
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_SInfo) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_SInfo *d = (ME_M3_StrS_SInfo *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_SInfo), (size_t)c * sizeof(ME_M3_StrS_SInfo), (size_t)m->nents * sizeof(ME_M3_StrS_SInfo));
         m->ents = d;
         m->cap = c;
@@ -21431,7 +21431,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_EInfo(M3_S
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_EInfo) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_EInfo *d = (ME_M3_StrS_EInfo *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_EInfo), (size_t)c * sizeof(ME_M3_StrS_EInfo), (size_t)m->nents * sizeof(ME_M3_StrS_EInfo));
         m->ents = d;
         m->cap = c;
@@ -21810,7 +21810,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnInfo(M3_
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_FnInfo) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_FnInfo *d = (ME_M3_StrS_FnInfo *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_FnInfo), (size_t)c * sizeof(ME_M3_StrS_FnInfo), (size_t)m->nents * sizeof(ME_M3_StrS_FnInfo));
         m->ents = d;
         m->cap = c;
@@ -22993,7 +22993,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Node(M3_St
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_Node) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_Node *d = (ME_M3_StrS_Node *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_Node), (size_t)c * sizeof(ME_M3_StrS_Node), (size_t)m->nents * sizeof(ME_M3_StrS_Node));
         m->ents = d;
         m->cap = c;
@@ -23372,7 +23372,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Inst(M3_St
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_Inst) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_Inst *d = (ME_M3_StrS_Inst *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_Inst), (size_t)c * sizeof(ME_M3_StrS_Inst), (size_t)m->nents * sizeof(ME_M3_StrS_Inst));
         m->ents = d;
         m->cap = c;
@@ -26670,7 +26670,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IFn(M3_Str
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_IFn) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_IFn *d = (ME_M3_StrS_IFn *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_IFn), (size_t)c * sizeof(ME_M3_StrS_IFn), (size_t)m->nents * sizeof(ME_M3_StrS_IFn));
         m->ents = d;
         m->cap = c;
@@ -28156,7 +28156,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IV(M3_StrS
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_IV) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_IV *d = (ME_M3_StrS_IV *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_IV), (size_t)c * sizeof(ME_M3_StrS_IV), (size_t)m->nents * sizeof(ME_M3_StrS_IV));
         m->ents = d;
         m->cap = c;
@@ -30580,7 +30580,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_RIdx(M3_St
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_RIdx) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_RIdx *d = (ME_M3_StrS_RIdx *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_RIdx), (size_t)c * sizeof(ME_M3_StrS_RIdx), (size_t)m->nents * sizeof(ME_M3_StrS_RIdx));
         m->ents = d;
         m->cap = c;
@@ -34126,7 +34126,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_VRange(M3_
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_VRange) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_VRange *d = (ME_M3_StrS_VRange *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_VRange), (size_t)c * sizeof(ME_M3_StrS_VRange), (size_t)m->nents * sizeof(ME_M3_StrS_VRange));
         m->ents = d;
         m->cap = c;
@@ -36247,7 +36247,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_S_IndexEnt
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_S_IndexEntry) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrL_S_IndexEntry *d = (ME_M3_StrL_S_IndexEntry *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_S_IndexEntry), (size_t)c * sizeof(ME_M3_StrL_S_IndexEntry), (size_t)m->nents * sizeof(ME_M3_StrL_S_IndexEntry));
         m->ents = d;
         m->cap = c;
@@ -38368,7 +38368,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnReg(M3_S
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_FnReg) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_FnReg *d = (ME_M3_StrS_FnReg *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_FnReg), (size_t)c * sizeof(ME_M3_StrS_FnReg), (size_t)m->nents * sizeof(ME_M3_StrS_FnReg));
         m->ents = d;
         m->cap = c;
@@ -180371,4 +180371,4 @@ VU_FN VU_CLONE bool fn_spare_uses(T_G *restrict v_g, T_Node *restrict v_e, vu_st
     #line 18791 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 85258936 */
+#include "vuc_seed_tail.h" /* 352082264 */
