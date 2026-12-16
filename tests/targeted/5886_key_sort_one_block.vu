@@ -1,0 +1,38 @@
+# attack: sort(key:) by a number on records of 8, 16 and 48 bytes (one scratch block holds keys, order and copy from 16): stable, rev, ties, sorted input
+# expect: output 100431884 267573154 19154430 0 300000 7 711
+type Two:
+  k: Int
+  v: Int
+
+type Six:
+  x: Float
+  y: Float
+  a: Int
+  b: Int
+  c: Int
+  d: Int
+
+fn main():
+  let n = 300001
+  var ts: [Two] = []
+  var ss: [Six] = []
+  var is: [Int] = []
+  var s = 9
+  for i in 0..n:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    let r = (s >>> 33) % 1000
+    ts.push(Two(r, i))
+    ss.push(Six(float(r % 37) / 4.0, float(i), i, r, i % 3, -i))
+    is.push(r * 1000 + i % 1000)
+  ts.sort(key: fn(t) => t.k)
+  var h = 0
+  for i in 0..ts.len: h = (h * 31 + ts[i].k * 7 + ts[i].v) % 1000000007
+  ss.sort(key: fn(p) => p.x, reverse: true)
+  var g = 0
+  for i in 0..ss.len: g = (g * 131 + ss[i].a + ss[i].b * 3 + ss[i].c - ss[i].d) % 1000000007
+  is.sort(key: fn(x) => x % 1000)
+  var f = 0
+  for i in 0..is.len: f = (f * 17 + is[i]) % 1000000007
+  ss.sort(key: fn(p) => p.y)
+  ts.sort(key: fn(t) => t.v)
+  print("{h} {g} {f} {ss[0].a} {ss[n - 1].a} {ts[7].v} {ts[n - 1].k}")

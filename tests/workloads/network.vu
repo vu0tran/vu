@@ -1,0 +1,28 @@
+import http
+import pg
+
+fn main(net: Net) throws:
+  let port = arg(1, 8080)
+  let url = "http://127.0.0.1:{port}/"
+  let replies = http.fetch_parallel(net, [http.req("GET", url + "slow"), http.req("GET", url + "fast"), http.req("GET", "bad"), http.req("GET", url + "last")], 2, false)?
+  for r in replies:
+    if r.ok: print(r.resp.body)
+    else: print("error")
+  var cfg = pg.config("127.0.0.1", arg(2, 5432), "app", "pw", "db")
+  cfg.timeout = 4.0
+  var db = pg.connect(net, cfg)?
+  var params: [[Str?]] = []
+  for i in 0..65: params.push(["{i}"])
+  match pg.query_many(net, &db, "select $1::text as id", params):
+    ok(rs):
+      for i in 0..rs.len:
+        let id = pg.text(rs[i], 0, "id") else fail "missing id"
+        if id != "{i}": fail "out of order"
+      print("{rs.len} results")
+    err(e): fail pg.describe(e)
+  match pg.query_many(net, &db, "select $1::int", [[nil], ["bad"], ["3"]]):
+    ok(rs): fail "expected an error"
+    err(e): print(pg.describe(e))
+  match pg.query(net, &db, "select 1", []):
+    ok(r): print("recovered")
+    err(e): fail pg.describe(e)

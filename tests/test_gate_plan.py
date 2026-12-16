@@ -1,0 +1,77 @@
+"""Check CI scheduling without installing toolchains or compiling fixtures."""
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+
+
+class GateTests(unittest.TestCase):
+    def test_all_suites_and_shards_once(self):
+        source = (HERE / 'gate.sh').read_text()
+        report = re.search(r'for s in (run_selfhost\.sh.*?); do', source, re.S)[1]
+        suites = set(re.findall(r'run_\w+\.sh', report))
+        for count in (1, 2, 4, 8, 16, 24, 64):
+            with self.subTest(parts=count):
+                command = [sys.executable, HERE / 'gate_plan.py', '--all', '--json', '--parts', str(count)]
+                plan = json.loads(subprocess.check_output(command))['include']
+                self.assertLessEqual(len(plan), count)
+                groups = collections.defaultdict(list)
+                for row in plan:
+                    for unit in row['suites'].split():
+                        name, _, shard = unit.partition('@')
+                        groups[name].append(shard or '1of1')
+                self.assertEqual(set(groups), suites)
+                for name, shards in groups.items():
+                    n = len(shards)
+                    self.assertCountEqual(shards, [f'{i+1}of{n}' for i in range(n)], name)
+
+    def test_gate_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            tests = base / 'tests'
+            tests.mkdir()
+            (base / 'compiler/rt').mkdir(parents=True)
+            (base / 'compiler/vuc').touch(mode=0o755)
+            (tests / 'gate.sh').write_bytes((HERE / 'gate.sh').read_bytes())
+            log = tests / 'calls'
+            for name in ('run_arm64.sh', 'run_split.sh', 'run_targeted.sh'):
+                script = tests / name
+                script.write_text("""#!/bin/sh
+echo "$SHARD $VU_TARGETED_JOBS" >> calls
+case "$RESULT" in
+  skip) echo '0 passed, 0 failed (skipped: missing)' ;;
+  fail) echo '0 passed, 1 failed'; exit 1 ;;
+  *) echo '2 passed, 0 failed' ;;
+esac
+""")
+                script.chmod(0o755)
+
+            def run(units, result='pass', workers=''):
+                log.write_text('')
+                env = dict(os.environ, GATE_JOBS='4', VU_CACHE='', GATE_SUITES=units,
+                           VU_TARGETED_JOBS=workers, RESULT=result, GATE_NO_SKIPS='1')
+                p = subprocess.run(['bash', tests / 'gate.sh'], env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, int(result != 'pass'), p.stdout + p.stderr)
+                return log.read_text().splitlines(), p.stdout
+
+            for name in ('run_arm64.sh', 'run_split.sh'):
+                self.assertEqual(len(run(name)[0]), 1)
+                units = f'{name}@1of2 {name}@2of2'
+                calls, report = run(units)
+                self.assertCountEqual(calls, ['1/2 2', '2/2 2'])
+                self.assertIn('4 passed', report)
+                run(units, 'fail')
+                run(units, 'skip')
+            self.assertEqual(run('run_targeted.sh@1of5')[0], ['1/5 4'])
+            self.assertEqual(run('run_targeted.sh@1of5', workers='3')[0], ['1/5 3'])
+
+
+if __name__ == '__main__':
+    unittest.main()

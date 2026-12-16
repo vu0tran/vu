@@ -29,4 +29,12 @@ fn main():
       print("bad")
       return
     ids.push((i * 3) % 27 - 13)
+  # A sparse table and a dense table use different slot calculations.
+  var sparse: [Int] = []
+  for i in 0..400:
+    sparse.push((i % 19 - 9) * 100003)
+  for j in 0..300: q.push((j % 23 - 11) * 100003)
+  if not test(sparse, q):
+    print("bad sparse")
+    return
   print("ok")

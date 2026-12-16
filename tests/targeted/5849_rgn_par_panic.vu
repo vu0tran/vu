@@ -1,0 +1,45 @@
+# attack: a panic inside a Tree region nested in a Bush region in a par sum's chunk: both unwound, then the panic in order
+# expect: panic leaf 7777
+type Tree:
+  left, right: Tree?
+
+type Bush:
+  kids: [Bush]
+  n: Int
+
+fn make(d: Int, k: Int) -> Tree:
+  if d == 0:
+    if k == 7777: panic("leaf {k}")
+    return Tree(nil, nil)
+  return Tree(make(d - 1, k), make(d - 1, k))
+
+fn check(t: Tree) -> Int:
+  var n = 1
+  if l = t.left: n += check(l)
+  if r = t.right: n += check(r)
+  return n
+
+fn bush(d: Int, k: Int) -> Bush:
+  var kids: [Bush] = []
+  if d > 0:
+    for i in 0..3: kids.push(bush(d - 1, k + i))
+  let n = check(make(3, k))
+  return Bush(kids, n)
+
+fn weigh(b: Bush) -> Int:
+  var s = b.n
+  for c in b.kids: s += weigh(c)
+  return s
+
+fn main():
+  var total = 0
+  for i in 0..20000:
+    total += check(make(6, i + 10000))
+  var w = 0
+  for i in 0..3000:
+    w += weigh(bush(3, i * 3))
+  let keep = make(10, 1)
+  var after = 0
+  for i in 0..20000:
+    after += check(make(5, i))
+  print("{total} {w} {after} {check(keep)}")

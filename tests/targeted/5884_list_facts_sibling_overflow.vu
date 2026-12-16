@@ -1,0 +1,22 @@
+# attack: two sibling scopes declare list w from literals; one writes a literal large enough that a product of two elements overflows: the hull of the facts covers it, so the product stays checked and stops
+# expect: panic integer overflow
+fn f(n: Int) -> Int:
+  var t = 0
+  for r in 0..n:
+    if r % 2 == 0:
+      var w = [1, 2]
+      var s = 0
+      for k in 0..2: s += w[k] * w[1 - k]
+      t += s
+    else:
+      var w = [0, 0]
+      w[0] = 3037000500
+      w[1] = 3037000500
+      var s = 0
+      for k in 0..2: s += w[k] * w[1 - k]
+      t += s
+  return t
+
+fn main():
+  print("{f(1)}")
+  print("{f(2)}")

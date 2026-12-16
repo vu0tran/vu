@@ -2635,22 +2635,73 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
 # string (an interpolation, or + with a literal). A pass of a few operations (out.push(x * 3 + 1)) is bound by memory, not worth a thread's
 # wake-up; and a program whose maps are all like that keeps running its Vu code on one thread (the
 # runtime's state then plain statics: VU_ONE_THREAD), as before.
+fn pm_math_cost(e: Node) -> Int:
+  var cost = 0
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name":
+    if e.kids[0].name == "sqrt": cost = 3
+    elif e.kids[0].name == "fma": cost = 2
+  if e.k == "bin": cost = 1
+  for c in e.kids:
+    cost += pm_math_cost(c)
+    if cost >= 6: break
+  return cost
+
+fn pm_copy_idiom(e: Node) -> Bool:
+  for s in 0..2:
+    if empty_text(e.kids[s]) and (e.kids[1 - s].k == "name" or e.kids[1 - s].k == "field"): return true
+  return false
+
 fn pm_work(e: Node, outs: [Str]) -> Bool:
   let k = e.k
+  # Indirect gathers over a frontier can stall on scattered memory.
+  # Retain the ordinary purity checks and timed first chunk.
+  if k == "index" and e.kids.len == 2 and e.kids[1].k == "index": return true
   if k == "if" and e.op == "parmap": return true
   if k == "range" or k == "each" or k == "while": return true
   if k == "str":
     for x in e.kids:
       if x.k != "text": return true
-  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str"): return true
+  # (x + "", the way Vu code copies a Str, is no work of its own: at x's last use it is a move)
+  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str") and not pm_copy_idiom(e): return true
   if k == "call" and e.kids.len > 0:
     let c = e.kids[0]
+    # A single cheap builtin generally cannot pay for a worker. Count
+    # combinations in its argument tree, including arithmetic between calls.
+    if c.k == "name" and (c.name == "sqrt" or c.name == "fma") and pm_math_cost(e) >= 6: return true
     var cheap = false
     if c.k == "name": cheap = c.name == "min" or c.name == "max" or c.name == "abs" or c.name == "float" or c.name == "int" or c.name == "byte" or c.name == "ord" or c.name == "chr" or c.name == "sqrt" or c.name == "fma"
     if c.k == "field" and c.name == "push" and c.kids.len == 1 and c.kids[0].k == "name" and has_str(outs, c.kids[0].name): cheap = true
     if not cheap: return true
   for x in e.kids:
     if pm_work(x, outs): return true
+  return false
+
+# Whether every pass of body pushes exactly one value onto out: one out.push(x) among the body's own
+# statements (not under an if or a loop), out not named anywhere else, and nothing that leaves a pass
+# early (continue, break, return, fail, a ? or an else that may). A panic stops the program.
+fn pm_once(body: Node, out: Str) -> Bool:
+  if body.k != "block": return false
+  var tops = 0
+  for st in body.kids:
+    if st.k == "exprstmt" and st.kids.len == 1 and pm_is_push(st.kids[0], out): tops += 1
+  return tops == 1 and pm_names(body, out) == 1 and not pm_leaves(body)
+
+fn pm_is_push(e: Node, out: Str) -> Bool:
+  if e.k != "call" or e.kids.len != 2 or e.kids[1].flag: return false
+  let f = e.kids[0]
+  return f.k == "field" and f.name == "push" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == out
+
+fn pm_names(e: Node, out: Str) -> Int:
+  var n = 0
+  if e.k == "name" and e.name == out: n = 1
+  for k in e.kids: n += pm_names(k, out)
+  return n
+
+fn pm_leaves(e: Node) -> Bool:
+  let k = e.k
+  if k == "continue" or k == "break" or k == "return" or k == "fail" or k == "try" or k == "orelse" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  for x in e.kids:
+    if pm_leaves(x): return true
   return false
 
 # The parallel form (else block of the wrapper).
@@ -2695,7 +2746,16 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   var eb = anode("block", line)
   eb.kids.push(alet(lo, false, a0, line))
   eb.kids.push(alet(hi, false, b0, line))
+  # (an output pushed exactly once a pass, pm_once: out reserved once, each chunk pushing into its own
+  # slice of it, parmap__window, and the join only counting them; not a copy of every element, nor a
+  # second buffer the size of the whole output alive at the join)
+  var once: [Bool] = []
   for j in 0..outs.len:
+    once.push(pm_once(body, outs[j]))
+    if once[j]:
+      var pz = anode("exprstmt", line)
+      pz.kids.push(pm_call("parmap__presize", [an(outs[j], line), ab("-", an(hi, line), an(lo, line), line)], line))
+      eb.kids.push(pz)
     eb.kids.push(alet(ps[j], true, pm_call("parmap__parts", [an(outs[j], line), an(nch, line)], line), line))
   var pl = anode("range", line)
   pl.name = c
@@ -2712,7 +2772,8 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   cut.kids.push(cutb)
   pb.kids.push(cut)
   for j in 0..outs.len:
-    pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
+    if once[j]: pb.kids.push(alet(qs[j], true, pm_call("parmap__window", [an(outs[j], line), ab("-", an(clo, line), an(lo, line), line), ab("-", an(chi, line), an(clo, line), line)], line), line))
+    else: pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
   let renamed = pm_copy(&p, stripped, outs, qs, true)
   pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), renamed))
   for j in 0..outs.len:
@@ -2721,7 +2782,7 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   eb.kids.push(pl)
   for j in 0..outs.len:
     var js = anode("exprstmt", line)
-    js.kids.push(pm_call("parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
+    js.kids.push(pm_call("parmap__wjoin" if once[j] else "parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
     eb.kids.push(js)
   sel.kids.push(eb)
   outer.push(sel)
@@ -3125,6 +3186,24 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   fb2.kids.push(fl)
   fin.kids.push(fb2)
   gb.kids.push(fin)
+  # (the parallel part a function of its own, cold_else in c4_stmt.vu, writing back OK, the sums and
+  # anything else the body changes: in place, it took the addresses of the sums for the pool, which
+  # kept them in memory in the loop as written too, the one that runs on one thread or for a short
+  # loop: bench/design/slice_cmp 13% more cycles than with no parallel sums)
+  var wr: {Str: Bool} = {}
+  pp_written(body, &wr)
+  var dec: {Str: Bool} = {}
+  unord_decls(body, &dec)
+  var backs = [ok]
+  for a in accs: backs.push(a + "")
+  for nm, _ in wr:
+    if not (nm in dec) and nm != node.name and not has_str(backs, nm): backs.push(nm + "")
+  go.op = "likely"
+  go.names = backs
+  go.kids[0] = anode("un", line)
+  go.kids[0].op = "not"
+  go.kids[0].kids.push(an(ok, line))
+  go.kids.push(anode("block", line))
   go.kids.push(gb)
   outer.push(go)
   # (then, when OK is false, the loop as written: s_parred compiles the wrapper's own after these)
@@ -3474,10 +3553,10 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
     lvr = anode("index", line)
     lvr.kids.push(copy_node(node.kids[0]))
     lvr.kids.push(ai(0, line))
-  outer.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
   var go = anode("if", line)
   go.kids.push(an(ok, line))
   var gb = anode("block", line)
+  gb.kids.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
   gb.kids.push(alet(ps, true, pm_call("parmap__parts", [an(v, line), an(nch, line)], line), line))
   # (the passes, for the pool's judge: a call too cheap a pass costs more stored and read back than it saves)
   var pn = anode("exprstmt", line)
@@ -3523,8 +3602,6 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   jb.kids.push(js)
   jn.kids.push(jb)
   gb.kids.push(jn)
-  go.kids.push(gb)
-  outer.push(go)
   # (the loop with the results: E as V[i - LO], or for a list V[K], K counted along, each moved out)
   var fin = anode("if", line)
   fin.kids.push(an(ok, line))
@@ -3552,7 +3629,26 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
   fb2.kids.push(fg)
   fin.kids.push(fb2)
-  outer.push(fin)
+  gb.kids.push(fin)
+  # (the parallel part, the results' loop too, a function of its own, cold_else in c4_stmt.vu, which
+  # writes back OK and what the loop's body changes: in place it made a small function too big to
+  # inline where it's called; bench/mem/rays' nearest(), 40 spheres a call, never split, lost its
+  # caller's constant ray origin: 1.08G cycles against 0.88G with no pipelines)
+  var wr: {Str: Bool} = {}
+  pp_written(node.kids[bi], &wr)
+  var dec: {Str: Bool} = {}
+  unord_decls(node.kids[bi], &dec)
+  var backs = [ok]
+  for nm, _ in wr:
+    if not (nm in dec) and nm != node.name: backs.push(nm + "")
+  go.op = "likely"
+  go.names = backs
+  go.kids[0] = anode("un", line)
+  go.kids[0].op = "not"
+  go.kids[0].kids.push(an(ok, line))
+  go.kids.push(anode("block", line))
+  go.kids.push(gb)
+  outer.push(go)
   var par = anode("block", line)
   move_nodes(&outer, &par.kids)
   pr_ids(&p, &par)

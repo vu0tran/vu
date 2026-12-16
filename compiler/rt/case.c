@@ -854,13 +854,38 @@ static const unsigned char vu_lower_pool[4018] = {
 };
 #define VU_NUPPER 1499
 #define VU_NLOWER 1407
-/* s.upper() and s.lower(): ASCII directly, other characters through the tables; bytes that aren't
-   UTF-8 are copied as they are. */
-static vu_str vu_case(const vu_str *s, bool upper) {
+/* Eight ASCII bytes. The high bit is clear in each input lane, so the
+   additions cannot carry between bytes. */
+static inline uint64_t vu_case_ascii8(uint64_t w, unsigned char from) {
+    const uint64_t ones = 0x0101010101010101ULL;
+    uint64_t lo = w + ones * (0x80 - from), hi = w + ones * (0x80 - from - 26);
+    return w ^ (((lo & ~hi) & 0x8080808080808080ULL) >> 2);
+}
+/* One non-ASCII character. The mapped bytes live in the table or in
+   the input itself (unchanged characters and malformed sequences). */
+static inline const uint8_t *vu_case_char(const uint8_t *p, size_t left, bool upper,
+                                          size_t *used, size_t *len) {
     const uint32_t *cps = upper ? vu_upper_cp : vu_lower_cp;
     const uint32_t *at = upper ? vu_upper_at : vu_lower_at;
     const unsigned char *pool = upper ? vu_upper_pool : vu_lower_pool;
     int64_t n = upper ? VU_NUPPER : VU_NLOWER;
+    int32_t cp;
+    *used = vu_utf8_next(p, left, &cp);
+    int64_t lo = 0, hi = n - 1;
+    while (cp >= 0 && lo <= hi) {
+        int64_t mid = (lo + hi) / 2;
+        if (cps[mid] == (uint32_t)cp) {
+            *len = at[mid] & 255;
+            return pool + (at[mid] >> 8);
+        }
+        if (cps[mid] < (uint32_t)cp) lo = mid + 1; else hi = mid - 1;
+    }
+    *len = *used;
+    return p;
+}
+/* s.upper() and s.lower(): ASCII directly, other characters through the tables; bytes that aren't
+   UTF-8 are copied as they are. */
+static vu_str vu_case(const vu_str *s, bool upper) {
     vu_str r = {0};
     if (s->len <= 0) return r;
     /* (the buffer taken at once, not through vu_str_grow: most strings cased are short words) */
@@ -878,14 +903,13 @@ static vu_str vu_case(const vu_str *s, bool upper) {
             vu_str_reserve(&r, s->len - i);
             unsigned char *o = r.data + r.len;
             unsigned char from = upper ? 'a' : 'A';
-            const uint64_t ones = 0x0101010101010101ULL, high = 0x8080808080808080ULL;
+            const uint64_t high = 0x8080808080808080ULL;
             int64_t j = i;
             while (j + 8 <= s->len) {
                 uint64_t w;
                 memcpy(&w, d + j, 8);
                 if (w & high) break;
-                uint64_t lo = w + ones * (uint64_t)(0x80 - from), hi = w + ones * (uint64_t)(0x80 - from - 26);
-                w ^= ((lo & ~hi) & high) >> 2;
+                w = vu_case_ascii8(w, from);
                 memcpy(o + (j - i), &w, 8);
                 j += 8;
             }
@@ -914,17 +938,10 @@ static vu_str vu_case(const vu_str *s, bool upper) {
             i = j;
             continue;
         }
-        int32_t cp;
-        size_t k = vu_utf8_next(d + i, (size_t)(s->len - i), &cp);
-        int64_t lo = 0, hi = n - 1, found = -1;
-        while (cp >= 0 && lo <= hi) {
-            int64_t mid = (lo + hi) / 2;
-            if (cps[mid] == (uint32_t)cp) { found = mid; break; }
-            if (cps[mid] < (uint32_t)cp) lo = mid + 1; else hi = mid - 1;
-        }
-        if (found >= 0) vu_str_cat_bytes(&r, pool + (at[found] >> 8), (int64_t)(at[found] & 255));
-        else vu_str_cat_bytes(&r, d + i, (int64_t)k);
-        i += (int64_t)k;
+        size_t used, len;
+        const uint8_t *mapped = vu_case_char(d + i, (size_t)(s->len - i), upper, &used, &len);
+        vu_str_cat_bytes(&r, mapped, (int64_t)len);
+        i += (int64_t)used;
     }
     return r;
 }
@@ -954,4 +971,38 @@ static vu_str vu_case_take(vu_str s, bool upper) {
         drop_Str(&mapped);
     }
     return s;
+}
+
+/* Compare the mapped bytes, leaving the literal unchanged. A Unicode
+   mapping can change the byte count, so lengths alone cannot reject a
+   match until the common prefix has been checked. */
+static inline bool vu_case_eq_lit(const vu_str *s, bool upper, const char *lit, int64_t n) {
+    int64_t i = 0, end = s->len < n ? s->len : n;
+    unsigned char from = upper ? 'a' : 'A';
+    while (end - i >= 8) {
+        uint64_t word, expected;
+        memcpy(&word, s->data + i, 8);
+        if (word & 0x8080808080808080ULL) break;
+        memcpy(&expected, lit + i, 8);
+        if (vu_case_ascii8(word, from) != expected) return false;
+        i += 8;
+    }
+    /* A character can consume and produce different byte counts. */
+    int64_t j = i;
+    while (i < s->len && j < n) {
+        uint8_t c = s->data[i];
+        if (c < 128) {
+            if ((uint8_t)(c - from) < 26) c ^= 32;
+            if (c != (uint8_t)lit[j]) return false;
+            i++;
+            j++;
+        } else {
+            size_t used, len;
+            const uint8_t *mapped = vu_case_char(s->data + i, (size_t)(s->len - i), upper, &used, &len);
+            if (len > (size_t)(n - j) || memcmp(mapped, lit + j, len) != 0) return false;
+            i += (int64_t)used;
+            j += (int64_t)len;
+        }
+    }
+    return i == s->len && j == n;
 }

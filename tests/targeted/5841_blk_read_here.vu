@@ -1,0 +1,65 @@
+# attack: tasks sharing threads read regular files in place (no blocking-call thread) while others wait on FIFOs: 40 FIFO readers, 200 small-file readers, a 2 MB file (over VU_READ_HERE, handed off), a missing file, an empty file, fs.exists on each kind; the FIFO's writers are tasks too, and main reads a FIFO a task writes before it opens
+# expect: output fifo:40 sum:820 small:200 total:2881 big:2097152 missing:err empty:0 exists:true true false fifo-main:ok
+fn nop():
+  return
+
+fn fifo_reader(fs: Fs, own p: Str, own out: Chan[Int]):
+  let s = fs.read(p) else "?"
+  out.send(int(s) else -1000)
+
+fn small_reader(fs: Fs, own p: Str, own out: Chan[Int]):
+  let s = fs.read(p) else ""
+  out.send(s.len)
+
+fn fifo_writer(fs: Fs, own p: Str, own v: Str):
+  fs.write(p, v) else return
+
+fn rep(c: Str, n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  for i in 0..40:
+    let _ = os.run(["mkfifo", d + "/p{i}"])?
+  let _ = os.run(["mkfifo", d + "/m"])?
+  for i in 0..200:
+    fs.write(d + "/s{i}", rep("x", i % 31))?
+  fs.write(d + "/big", rep("b", 2097152))?
+  fs.write(d + "/empty", "")?
+  let out: Chan[Int] = chan(40)
+  let sm: Chan[Int] = chan(200)
+  spawn nop()
+  for i in 0..40:
+    spawn fifo_reader(fs, d + "/p{i}", out.share())
+  for i in 0..200:
+    spawn small_reader(fs, d + "/s{i}", sm.share())
+  spawn fifo_writer(fs, d + "/m", "ok")
+  os.sleep(0.05)
+  let big = fs.read(d + "/big")?
+  let missing = "err" if (fs.read(d + "/none") else "?") == "?" else "read"
+  let empty = fs.read(d + "/empty")?
+  let ex = "{fs.exists(d + "/s1")} {fs.exists(d + "/p1")} {fs.exists(d + "/none")}"
+  let fm = fs.read(d + "/m")?
+  for i in 0..40:
+    spawn fifo_writer(fs, d + "/p{i}", "{i + 1}")
+  var n = 0
+  var sum = 0
+  for i in 0..40:
+    sum += out.recv()?
+    n += 1
+  var k = 0
+  var tot = 0
+  for i in 0..200:
+    tot += sm.recv()?
+    k += 1
+  for i in 0..40:
+    fs.remove(d + "/p{i}")?
+  for i in 0..200:
+    fs.remove(d + "/s{i}")?
+  fs.remove(d + "/m")?
+  fs.remove(d + "/big")?
+  fs.remove(d + "/empty")?
+  fs.remove(d)?
+  print("fifo:{n} sum:{sum} small:{k} total:{tot} big:{big.len} missing:{missing} empty:{empty.len} exists:{ex} fifo-main:{fm}")

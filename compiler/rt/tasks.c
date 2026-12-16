@@ -989,6 +989,12 @@ static inline bool vu_blk_wanted(void) {
     return L->nstarted > 1 || __atomic_load_n(&L->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&L->rhead, __ATOMIC_RELAXED) ||
            vu_blk_always;
 }
+/* Whether a task of this thread is ready to run now: one that could use the thread while a call made
+   here waits (vu_fs_read: a short call is made in place when none is) */
+static inline bool vu_blk_others_ready(void) {
+    vu_loop *L = vu_my;
+    return __atomic_load_n(&L->qhead, __ATOMIC_RELAXED) || __atomic_load_n(&L->rhead, __ATOMIC_RELAXED);
+}
 /* Runs fn(arg) on a blocking-call thread; the current task waits meanwhile. */
 static void vu_blk_run(void (*fn)(void *), void *arg) {
     vu_task *t = vu_cur_task;
@@ -1208,7 +1214,7 @@ static bool vu_chan_recv(vu_chan *c, void *out, double timeout, bool has, vu_str
 static void vu_chan_close(vu_chan *c, int line) {
     vu_task_here("close() on a channel", line);
     vu_chan_lock(&c->lock);
-    __atomic_store_n(&c->closed, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->closed, true, __ATOMIC_RELEASE);
     while (c->rq) vu_chan_wake(&c->rq);
     while (c->sq) vu_chan_wake(&c->sq);
     vu_chan_notify(c);
@@ -1216,10 +1222,9 @@ static void vu_chan_close(vu_chan *c, int line) {
 }
 /* ch.closed(): whether close() was called (a closed channel is how one task tells many to stop) */
 static bool vu_chan_closed(vu_chan *c) {
-    vu_chan_lock(&c->lock);
-    bool r = c->closed;
-    vu_chan_unlock(&c->lock);
-    return r;
+    /* Only close changes this flag. Publish prior writes to pollers, while
+       the queue and waiter lists still require the channel lock. */
+    return __atomic_load_n(&c->closed, __ATOMIC_ACQUIRE);
 }
 /* Puts v on c without waiting, from a thread that isn't running a task; a value that doesn't fit is dropped. */
 static void vu_chan_offer(vu_chan *c, const void *v) {

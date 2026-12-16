@@ -1,0 +1,74 @@
+# attack: a list field looped over when the rest of the block reads only the struct's other fields: taken; the same field read after, the struct passed whole after or read in the body, an outer loop, a pure body the optimizer runs in parallel, an if reading another field, a field replaced after: copied where needed
+# expect: output i0,i1,i2,i3,i4b5|i0,i1,i2,i3,i4i1|i0,i1,i2,i3,i410|i0b5,i1b5,i2b5,i3b5,i4b5,i0,i1,i2,i3,i4|i0,i1,i2,i3,i4,i0,i1,i2,i3,i4|5 30|5 30 b5|i0,i1,i2,i3,i4b5|i0,i1,i2,i3,i4z|
+type Bag:
+  label: Str
+  items: [Str]
+  nums: [[Int]]
+
+fn bag(n: Int) -> Bag:
+  return Bag("b{n}", ["i{i}" for i in 0..n], [[i, i * 2] for i in 0..n])
+
+fn tot(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  let n = arg(1, 5)
+  var acc = ""
+  # another field read after: taken
+  let a = bag(n)
+  var o1: [Str] = []
+  for x in a.items: o1.push(x)
+  acc += ",".join(o1) + a.label + "|"
+  # the same field read after: copied
+  let b = bag(n)
+  var o2: [Str] = []
+  for x in b.items: o2.push(x)
+  acc += ",".join(o2) + b.items[1] + "|"
+  # the struct passed whole after: copied
+  let c = bag(n)
+  var o3: [Str] = []
+  for x in c.items: o3.push(x)
+  acc += ",".join(o3) + "{bag_len(c)}|"
+  # the struct read in the body: copied
+  let d = bag(n)
+  var o4: [Str] = []
+  for x in d.items: o4.push(x + d.label)
+  for x in d.items: o4.push(x)
+  acc += ",".join(o4) + "|"
+  # inside an outer loop: copied
+  let e = bag(n)
+  var o5: [Str] = []
+  for k in 0..2:
+    for x in e.items: o5.push(x)
+  acc += ",".join(o5) + "|"
+  # a pure body the optimizer may run in parallel, then the field read
+  let f = bag(n)
+  var o6: [[Int]] = []
+  for xs in f.nums: o6.push(copy(xs))
+  var s6 = 0
+  for xs in f.nums: s6 += tot(xs)
+  acc += "{o6.len} {s6}|"
+  let h = bag(n)
+  var o7: [[Int]] = []
+  for xs in h.nums: o7.push(copy(xs))
+  var s7 = 0
+  for xs in o7: s7 += tot(xs)
+  acc += "{o7.len} {s7} {h.label}|"
+  # in an if whose condition reads another field
+  let i2 = bag(n)
+  var o8: [Str] = []
+  if i2.label != "":
+    for x in i2.items: o8.push(x)
+  acc += ",".join(o8) + i2.label + "|"
+  # a var struct whose field is replaced after
+  var j = bag(n)
+  var o9: [Str] = []
+  for x in j.items: o9.push(x)
+  j.items = ["z"]
+  acc += ",".join(o9) + j.items[0] + "|"
+  print(acc)
+
+fn bag_len(b: Bag) -> Int:
+  return b.items.len + b.nums.len

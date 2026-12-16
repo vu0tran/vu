@@ -1,0 +1,21 @@
+# Mode 0: two sorted batches. 1: sorted. 2: shuffled. 3: a small appended batch.
+type Row:
+  id, key: Int
+  name: Str
+
+fn main():
+  let n = arg(1, 200000)
+  let mode = arg(2, 0)
+  let strings = arg(3, 1)
+  var rows: [Row] = []
+  for i in 0..n:
+    var key = i
+    if mode == 0: key = i % (n / 2)
+    elif mode == 2: key = (i * 7919) % n
+    elif mode == 3 and i >= n - 1000: key = i - 1000
+    rows.push(Row(i, key, "item{100000000 + key}"))
+  if strings == 1: rows.sort(key: fn(r) => r.name)
+  else: rows.sort(key: fn(r) => r.key)
+  var sum = 0
+  for r in rows: sum = sum *% 31 +% r.id
+  print("{sum}")

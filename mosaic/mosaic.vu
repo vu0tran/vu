@@ -1,0 +1,664 @@
+extern "bridge.c":
+  type Folder drop finish_dir
+  type Server drop stop_local
+  fn page(f: Ffi) -> Str
+  fn apple(f: Ffi) -> Bool
+  fn valid_name(f: Ffi, name: Str) -> Bool
+  fn canonical(f: Ffi, path: Str) -> Str
+  fn begin_dir(f: Ffi, path: Str) -> Folder throws
+  fn next_name(f: Ffi, d: Folder) -> Str
+  fn entry_type(f: Ffi, d: Folder) -> Int
+  fn entry_size(f: Ffi, d: Folder) -> Int
+  fn entry_dev(f: Ffi, d: Folder) -> Int
+  fn entry_inode(f: Ffi, d: Folder) -> Int
+  fn entry_time(f: Ffi, d: Folder) -> Int
+  fn mac_trash(f: Ffi, path: Str) -> Bool
+  fn same_file(f: Ffi, path: Str, dev: Int, ino: Int, size: Int, ct: Int) -> Bool
+  fn start_local(f: Ffi) -> Server throws
+  fn local_port(f: Ffi, server: Server) -> Int
+  fn receive_head(f: Ffi, server: Server) -> Str
+  fn send_back(f: Ffi, server: Server, data: Str)
+
+# Breadth-first storage makes each directory's direct children a contiguous range.
+# File paths are reconstructed only when needed.
+type Item:
+  name: Str
+  parent: Int
+  folder: Bool
+  size: Int = 0
+  files: Int = 0
+  first: Int = 0
+  stop: Int = 0
+  dev: Int = 0
+  inode: Int = 0
+  changed: Int = 0
+
+type Rank:
+  id: Int
+  size: Int
+
+type Bucket:
+  total: Int = 0
+  entries: [Rank] = []
+
+# Stable category IDs shared with the viewer, including for uppercase suffixes.
+fn extension(name: Str) -> Str:
+  let at = name.rfind(".")
+  if at <= 0 or at == name.len-1 or name.len-at > 12: return "-"
+  return name[at..].lower()
+
+fn category(name: Str) -> Int:
+  let suffix = extension(name)
+  if suffix == "-": return 7
+  let ext = suffix[1..]
+  if ext in ["mov","mp4","mkv","avi","webm","m4v","mpg","mpeg","wmv","flv","mts","m2ts","3gp"]: return 0
+  if ext in ["jpg","jpeg","png","gif","heic","svg","psd","tif","tiff","webp","dng","avif","raw","bmp","cr2","nef","arw","heif","exr","ai","ico"]: return 1
+  if ext in ["zip","7z","rar","tar","gz","bz2","xz","zst","tgz","iso","dmg","vmdk","img","vhd","vhdx"]: return 2
+  if ext in ["wav","mp3","m4a","flac","aac","aiff","ogg","opus","wma","alac","aif"]: return 3
+  if ext in ["pdf","pages","doc","docx","xls","xlsx","ppt","pptx","key","numbers","txt","md","csv","epub","rtf","odt"]: return 4
+  if ext in ["vu","c","cpp","h","hpp","js","ts","jsx","tsx","html","css","go","java","py","swift","rs","json","xml","sh","rb","php","sql","yml","yaml"]: return 5
+  if ext in ["app","exe","pkg","msi","dylib","so","dll","apk","deb","rpm","jar","bin","ipa"]: return 6
+  return 7
+
+type Scan:
+  root: Str
+  generation: Int
+  items: [Item] = []
+  cursor: Int = 0
+  stopped: Bool = false
+  skipped: Int = 0
+  total: Int = 0
+  files: Int = 0
+  trash_path: Str = ""
+  scope: Int = -1
+  buckets: [Bucket] = []
+  focus: Int = -1
+  suffix: Str = ""
+  narrowed: Bucket = Bucket()
+  formats: [Format] = []
+  ranked: [Rank] = []
+  children: [Rank] = []
+  root_files: [Rank] = []
+  root_items: [Rank] = []
+  names: Str = ""
+  ends: [Int] = []
+  index_items: Bool = false
+
+fn path_of(s: Scan, id: Int) -> Str:
+  var i = id
+  var suffix = ""
+  while i > 0:
+    suffix = "/" + s.items[i].name + suffix
+    i = s.items[i].parent
+  if s.root == "/" and id > 0: return suffix
+  return s.root + suffix
+
+fn start(f: Ffi, path: Str, gen: Int) -> Scan throws:
+  let root = canonical(f, path)
+  if root == "": fail "Folder not found"
+  let test = begin_dir(f, root)?
+  var s = Scan(root, gen)
+  let parts = root.split("/")
+  s.items.push(Item(parts[parts.len - 1] if root != "/" else "/", -1, true))
+  return s
+
+type Batch:
+  rows: [Item] = []
+  skipped: Int = 0
+  stopped: Bool = false
+
+fn visit(f: Ffi, os: Os, path: Str, root: Bool, trash: Str, id: Int, deadline: Float) -> Batch throws:
+  if deadline > 0.0 and os.clock() >= deadline: return Batch([],0,true)
+  if canonical(f, path) != path: fail "Folder moved"
+  let d = begin_dir(f, path)?
+  var batch = Batch()
+  batch.rows.reserve(32)
+  while true:
+    let name = next_name(f, d)
+    # Count entries whose metadata arrived within the profile window.
+    if deadline > 0.0 and os.clock() >= deadline:
+      batch.stopped = true
+      break
+    let k = entry_type(f, d)
+    if k < 0: batch.skipped += 1
+    if name == "": break
+    if k < 0: continue
+    if not valid_name(f,name):
+      batch.skipped += 1
+      continue
+    if k == 1:
+      # Exclude virtual filesystems, the duplicate macOS Data mount and Trash.
+      if path == "/" and (name == "proc" or name == "sys" or name == "dev"): continue
+      if path == "/System/Volumes" and name == "Data" and root: continue
+      if name == ".Trash" or name == ".Trashes" or name.startswith(".Trash-") or path + "/" + name == trash: continue
+      batch.rows.push(Item(name, id, true))
+    else:
+      let size = entry_size(f, d)
+      if size < 0:
+        batch.skipped += 1
+        continue
+      batch.rows.push(Item(name, id, false, size, 1, 0, 0, entry_dev(f,d), entry_inode(f,d), entry_time(f,d)))
+  return batch
+
+# Results are merged in listing order even when workers finish out of order.
+fn append_batch(var s: Scan, id: Int, var batch: Batch):
+  s.items[id].first = s.items.len
+  s.skipped += batch.skipped
+  if batch.stopped: s.stopped = true
+  for j in 0..batch.rows.len:
+    var row = Item("",0,false)
+    swap(&row,&batch.rows[j])
+    if row.size > 9223372036854775807 - s.total:
+      s.skipped += 1
+      continue
+    s.total += row.size
+    s.files += row.files
+    s.items.push(row)
+  s.items[id].stop = s.items.len
+
+type Progress:
+  root: Str
+  gen: Int
+  total: Int
+  files: Int
+  skipped: Int
+  done: Bool
+  current: Str
+
+fn progress(s: Scan) -> Str:
+  let done = s.cursor >= s.items.len
+  let current = "" if done else path_of(s, s.cursor)
+  return to_json(Progress(s.root, s.generation, s.total, s.files, s.skipped, done, current))
+
+type Result:
+  idx: Int
+  batch: Batch
+
+type Job:
+  path: Str
+  root: Bool
+  trash: Str
+  id: Int
+  idx: Int
+  deadline: Float
+
+type Pool:
+  jobs: Chan[Job]
+  results: Chan[Result]
+
+fn worker(f: Ffi, os: Os, own jobs: Chan[Job], own results: Chan[Result]):
+  while true:
+    let job = jobs.recv() else return
+    let b = visit(f,os,job.path,job.root,job.trash,job.id,job.deadline) else Batch([],1)
+    results.send(Result(job.idx,b))
+
+fn step(os: Os, var s: Scan, pool: Pool, deadline: Float):
+  let until = os.clock() + 0.12
+  while s.cursor < s.items.len:
+    var ids: [Int] = []
+    var batches: [Batch] = []
+    while s.cursor < s.items.len and ids.len < 128:
+      let id = s.cursor
+      s.cursor += 1
+      if s.items[id].folder:
+        ids.push(id)
+        batches.push(Batch())
+    for j in 0..ids.len:
+      pool.jobs.send(Job(path_of(s,ids[j]),s.root=="/",s.trash_path+"",ids[j],j,deadline))
+    var ready: [Bool] = []
+    for j in 0..ids.len: ready.push(false)
+    var next = 0
+    for j in 0..ids.len:
+      var result = pool.results.recv() else return
+      let at = result.idx
+      swap(&batches[at],&result.batch)
+      ready[at] = true
+      while next < ids.len and ready[next]:
+        append_batch(&s,ids[next],&batches[next])
+        next += 1
+    if deadline > 0.0 and (s.stopped or os.clock() >= deadline):
+      if s.cursor < s.items.len: s.stopped = true
+      return
+    if s.cursor < s.items.len and os.clock() > until: return
+  if deadline > 0.0: return
+  # Children always follow their parents. Fold once in reverse.
+  var i = s.items.len - 1
+  while i > 0:
+    let parent = s.items[i].parent
+    let size = s.items[i].size
+    let count = s.items[i].files
+    s.items[parent].size += size
+    s.items[parent].files += count
+    i -= 1
+
+fn exchange_root(var s: Scan):
+  var files: [Rank] = []
+  var children: [Rank] = []
+  swap(&files,&s.ranked)
+  swap(&files,&s.root_files)
+  swap(&files,&s.ranked)
+  swap(&children,&s.children)
+  swap(&children,&s.root_items)
+  swap(&children,&s.children)
+
+fn rank(var s: Scan, id: Int):
+  if s.scope == id: return
+  s.buckets = []
+  s.focus = -1
+  s.suffix = ""
+  s.narrowed = Bucket()
+  s.formats = []
+  s.names = ""
+  s.ends = []
+  if s.scope == 0: exchange_root(&s)
+  s.scope = id
+  s.ranked = []
+  s.children = []
+  if id == 0 and s.root_files.len > 0:
+    exchange_root(&s)
+    return
+  var queue = [id]
+  while queue.len > 0:
+    let p = queue.pop()
+    for i in s.items[p].first..s.items[p].stop:
+      let folder = s.items[i].folder
+      let size = s.items[i].size
+      if not folder and s.items[i].files == 0: continue
+      if p == id: s.children.push(Rank(i, size))
+      if folder: queue.push(i)
+      else: s.ranked.push(Rank(i, size))
+  s.ranked.sort(key: fn(r) => -r.size)
+  s.children.sort(key: fn(r) => -r.size)
+
+type Row:
+  id: Int
+  name: Str
+  path: Str
+  size: Int
+  folder: Bool
+  files: Int
+  kind: Int = -1
+  parent: Int = -1
+
+fn describe(s: Scan, id: Int) -> Row:
+  let a = s.items[id]
+  return Row(id, a.name + "", path_of(s,id), a.size, a.folder, a.files, -1 if a.folder else category(a.name), a.parent)
+
+type Tile:
+  row: Row
+  x: Float
+  y: Float
+  w: Float
+  h: Float
+
+# Weighted binary treemap. Split the longer axis near half the bytes.
+fn layout(s: Scan, data: [Rank], lo: Int, hi: Int, total: Int, x: Float, y: Float, w: Float, h: Float, var tiles: [Tile]):
+  if total <= 0 or hi <= lo: return
+  if hi == lo + 1:
+    let i = data[lo].id
+    if i >= 0: tiles.push(Tile(describe(s,i),x,y,w,h))
+    else: tiles.push(Tile(Row(i,"Other items","",total,true,0),x,y,w,h))
+    return
+  var cut = lo + 1
+  var a = data[lo].size
+  while cut < hi - 1 and a < total / 2:
+    if data[cut].size > total - a - a: break
+    a += data[cut].size
+    cut += 1
+  let ratio = float(a) / float(total)
+  if w >= h:
+    layout(s,data,lo,cut,a,x,y,w*ratio,h,&tiles)
+    layout(s,data,cut,hi,total-a,x+w*ratio,y,w*(1.0-ratio),h,&tiles)
+  else:
+    layout(s,data,lo,cut,a,x,y,w,h*ratio,&tiles)
+    layout(s,data,cut,hi,total-a,x,y+h*ratio,w,h*(1.0-ratio),&tiles)
+
+type Format:
+  suffix: Str
+  total: Int
+  files: Int
+
+fn formats(s: Scan, focus: Int) -> [Format]:
+  var lookup: {Str: Int} = {}
+  var out: [Format] = []
+  for r in s.buckets[focus].entries:
+    let ext = extension(s.items[r.id].name)
+    if not (ext in lookup):
+      lookup[ext] = out.len
+      out.push(Format(ext+"",0,0))
+    let i = lookup[ext]
+    out[i].total += r.size
+    out[i].files += 1
+  out.sort(key: fn(a) => -a.total)
+  return out
+
+fn narrow(s: Scan, focus: Int, suffix: Str) -> Bucket:
+  var b = Bucket()
+  for r in s.buckets[focus].entries:
+    if extension(s.items[r.id].name) == suffix:
+      b.entries.push(r)
+      b.total += r.size
+  return b
+
+type Region:
+  kind: Int
+  total: Int
+  files: Int
+  bounds: Tile
+  tiles: [Tile]
+
+fn group_files(var s: Scan):
+  if s.buckets.len > 0: return
+  for i in 0..8: s.buckets.push(Bucket())
+  for j in 0..s.ranked.len:
+    let id = s.ranked[j].id
+    let size = s.ranked[j].size
+    let k = category(s.items[id].name)
+    s.buckets[k].total += size
+    s.buckets[k].entries.push(Rank(id,size))
+
+fn grouped(s: Scan, var v: View):
+  var sizes: [Rank] = []
+  for i in 0..s.buckets.len:
+    if s.buckets[i].total > 0: sizes.push(Rank(-2-i,s.buckets[i].total))
+  sizes.sort(key: fn(r) => -r.size)
+  var outer: [Tile] = []
+  layout(s,sizes,0,sizes.len,v.here.size,0.0,0.0,1.45,1.0,&outer)
+  for box in outer:
+    let k = -2-box.row.id
+    let bucket = s.buckets[k]
+    var data: [Rank] = []
+    var remaining = bucket.total
+    for r in bucket.entries:
+      if r.size == 0 or data.len == 96: break
+      remaining -= r.size
+      data.push(r)
+    if remaining > 0: data.push(Rank(-1,remaining))
+    var inside: [Tile] = []
+    layout(s,data,0,data.len,bucket.total,0.0,0.0,box.w,box.h,&inside)
+    let frame = Tile(Row(-2-k,"","",bucket.total,true,0),box.x,box.y,box.w,box.h)
+    v.regions.push(Region(k,bucket.total,bucket.entries.len,frame,inside))
+
+# The tree can expand independently without changing the active ranking or search.
+type Branch:
+  rows: [Row]
+  count: Int
+
+fn branch(s: Scan, id: Int, offset: Int) -> Str:
+  var children: [Rank] = []
+  for j in s.items[id].first..s.items[id].stop:
+    if s.items[j].folder or s.items[j].files > 0: children.push(Rank(j,s.items[j].size))
+  children.sort(key: fn(r) => -r.size)
+  var b = Branch([],children.len)
+  if offset < children.len:
+    for j in offset..min(offset+100,children.len): b.rows.push(describe(s,children[j].id))
+  return to_json(b)
+
+type View:
+  here: Row
+  crumbs: [Row]
+  tiles: [Tile]
+  rows: [Row]
+  matches: Int
+  regions: [Region] = []
+  formats: [Format] = []
+
+fn make_tiles(s: Scan, data: [Rank], var v: View):
+  var boxes: [Rank] = []
+  var rest = v.here.size
+  for child in data:
+    if child.size == 0 or boxes.len >= 240: break
+    boxes.push(child)
+    rest -= child.size
+  if rest > 0: boxes.push(Rank(-1,rest))
+  layout(s,boxes,0,boxes.len,v.here.size,0.0,0.0,1.45,1.0,&v.tiles)
+
+fn view(s: Scan, folders: Bool, offset: Int, query: Str, flat: Bool, types: Bool) -> Str:
+  var v = View(describe(s,s.scope),[],[],[],0)
+  var i = s.scope
+  while i >= 0:
+    v.crumbs.push(describe(s,i))
+    i = s.items[i].parent
+  if s.focus >= 0:
+    for fmt in s.formats: v.formats.push(Format(fmt.suffix+"",fmt.total,fmt.files))
+    if s.suffix == "": return focus_view(s,s.buckets[s.focus],&v,query,offset)
+    return focus_view(s,s.narrowed,&v,query,offset)
+  if types: grouped(s,&v)
+  elif flat: make_tiles(s,s.ranked,&v)
+  else: make_tiles(s,s.children,&v)
+  if folders: list_rows(s,s.children,query,offset,&v)
+  else: list_rows(s,s.ranked,query,offset,&v)
+  return to_json(v)
+fn focus_view(s: Scan, bucket: Bucket, var v: View, query: Str, offset: Int) -> Str:
+  v.here.size = bucket.total
+  v.here.files = bucket.entries.len
+  make_tiles(s,bucket.entries,&v)
+  list_rows(s,bucket.entries,query,offset,&v)
+  return to_json(v)
+
+fn list_rows(s: Scan, data: [Rank], query: Str, offset: Int, var v: View):
+  if query == "":
+    v.matches = data.len
+    if offset < data.len:
+      for j in offset..min(offset+80,data.len): v.rows.push(describe(s,data[j].id))
+    return
+  # Packed, NUL-separated names are in display order. A match can skip
+  # straight to the next file, even when one name has many occurrences.
+  if "\0" in query: return
+  var pos = 0
+  var j = 0
+  while pos < s.names.len:
+    let hit = s.names.find(query,pos)
+    if hit < 0: break
+    while s.ends[j] <= hit: j += 1
+    if v.matches >= offset and v.rows.len < 80: v.rows.push(describe(s,data[j].id))
+    v.matches += 1
+    pos = s.ends[j]
+    j += 1
+
+fn prepare_search(var s: Scan, folders: Bool):
+  if s.index_items == folders and s.ends.len > 0: return
+  s.index_items = folders
+  var names = ""
+  var ends: [Int] = []
+  var n = s.children.len if folders else s.ranked.len
+  if s.focus >= 0: n = s.buckets[s.focus].entries.len
+  if s.suffix != "": n = s.narrowed.entries.len
+  ends.reserve(n)
+  for j in 0..n:
+    var id = s.children[j].id if folders else s.ranked[j].id
+    if s.focus >= 0: id = s.buckets[s.focus].entries[j].id
+    if s.suffix != "": id = s.narrowed.entries[j].id
+    names += s.items[id].name
+    names += "\0"
+  # Fold in one allocation. Find boundaries afterwards since UTF-8 case
+  # conversion may change a name's byte count.
+  let folded = names.lower()
+  var pos = 0
+  for j in 0..n:
+    pos = folded.find("\0",pos)+1
+    ends.push(pos)
+  s.names = folded
+  s.ends = ends
+
+# No file path accepted for file actions. Look up the scan ID, then recheck metadata.
+fn action(f: Ffi, os: Os, var s: Scan, id: Int, trash: Bool) -> Str:
+  let path = path_of(s,id)
+  if s.items[id].folder or s.items[id].files == 0: return "Select a file first."
+  if not same_file(f,path,s.items[id].dev,s.items[id].inode,s.items[id].size,s.items[id].changed):
+    return "File changed or moved. Rescan before continuing."
+  if not trash:
+    var code = -1
+    if apple(f): code = os.run(["/usr/bin/open","-R",path]) else -1
+    else: code = os.run(["/usr/bin/xdg-open",path_of(s,s.items[id].parent)]) else -1
+    return "" if code == 0 else "Could not open the folder."
+  var ok = false
+  if apple(f):
+    ok = mac_trash(f,path)
+  else:
+    let code = os.run(["/usr/bin/gio","trash","--",path]) else -1
+    ok = code == 0
+  if not ok: return "Could not move this file to Trash. Check permissions and Trash support for this volume."
+  let size = s.items[id].size
+  s.files -= 1
+  s.total -= size
+  var i = id
+  while i >= 0:
+    s.items[i].files -= 1
+    s.items[i].size -= size
+    i = s.items[i].parent
+  s.scope = -1
+  s.root_files = []
+  s.root_items = []
+  return ""
+
+fn error_json(message: Str) -> Str:
+  return "{{\"error\":" + to_json(message) + "}}"
+
+fn header(lines: [Str], name: Str) -> Str:
+  for line in lines:
+    let i = line.find(":",0)
+    if i > 0 and line[0..i].lower() == name: return line[i+1..].strip()
+  return ""
+
+fn request(f: Ffi, os: Os, pool: Pool, var s: Scan, cmd: Str, parts: [Str], data: Str) -> Str:
+  if cmd == "status": return progress(s)
+  if cmd == "pick" or cmd == "scan":
+    var path = data + ""
+    if cmd == "pick":
+      let result = os.output(["/usr/bin/osascript","-e","try\nreturn \"selected:\" & (POSIX path of (choose folder with prompt \"Choose a folder to map\"))\non error\nreturn \"\"\nend try"]) else ""
+      if not result.startswith("selected:"): return "{{\"cancelled\":true}}"
+      path = result[9..].rstrip("\n")
+    if path == "~" or path.startswith("~/"): path = os.env("HOME") + path[1..]
+    if not path.startswith("/"): return error_json("Enter an absolute folder path.")
+    let next = start(f,path,s.generation+1) else return error_json("Cannot read that folder. Check its path and permissions.")
+    s = next
+    let base = os.env("XDG_DATA_HOME")
+    s.trash_path = (base if base != "" else os.env("HOME") + "/.local/share") + "/Trash"
+    return progress(s)
+  if parts.len < 3 or (int(parts[2]) else -1) != s.generation: return error_json("Scan changed. Reload the viewer.")
+  if cmd == "step":
+    if s.cursor < s.items.len: step(os,&s,pool,0.0)
+    return progress(s)
+  if s.cursor < s.items.len or parts.len < 4: return error_json("Scan still in progress.")
+  let id = int(parts[3]) else -1
+  if id < 0 or id >= s.items.len: return error_json("Unknown item.")
+  if cmd == "trail":
+    var trail: [Row] = []
+    var i = id
+    while i >= 0:
+      trail.push(describe(s,i))
+      i = s.items[i].parent
+    return to_json(trail)
+  let types = cmd == "types" and (parts.len == 7 or parts.len == 8)
+  if (types or ((cmd == "view" or cmd == "flat" or cmd == "tree") and parts.len == 6)) and s.items[id].folder:
+    let offset = int(parts[5]) else -1
+    if offset < 0 or offset > s.items.len: return error_json("Invalid page.")
+    if cmd == "tree": return branch(s,id,offset)
+    var focus = -1
+    if types: focus = int(parts[6]) else -2
+    if focus < -1 or focus > 7: return error_json("Unknown file type.")
+    rank(&s,id)
+    if types: group_files(&s)
+    var suffix = ""
+    if types and parts.len == 8 and focus >= 0: suffix = from_hex(parts[7]) else ""
+    if s.focus != focus or s.suffix != suffix:
+      if s.focus != focus:
+        s.formats = []
+        if focus >= 0:
+          let fmt = formats(s,focus)
+          s.formats = fmt
+      s.focus = focus
+      s.suffix = suffix+""
+      s.narrowed = Bucket()
+      if suffix != "":
+        let b = narrow(s,focus,suffix)
+        s.narrowed = b
+      s.names = ""
+      s.ends = []
+    if data != "": prepare_search(&s,parts[4]=="items")
+    return view(s,parts[4]=="items",offset,data.lower(),cmd == "flat",types)
+  if cmd == "trash" or cmd == "reveal":
+    let err = action(f,os,&s,id,cmd=="trash")
+    if err != "": return error_json(err)
+    return progress(s)
+  return error_json("Unknown command.")
+
+fn reply(f: Ffi, server: Server, status: Str, kind: Str, body: Str):
+  let head = "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\nContent-Length: {body.len}\r\n\r\n"
+  send_back(f,server,head + body)
+
+type Profile:
+  elapsed_seconds: Float
+  files: Int
+  folders: Int
+  skipped: Int
+  complete: Bool
+
+# Same workers and directory traversal as the viewer. No listener, file names
+# or file actions. Exclude the user-selected root from the discovered count.
+fn profile(os: Os, var s: Scan, pool: Pool, seconds: Int):
+  let begin = os.clock()
+  let deadline = begin + float(seconds)
+  while s.cursor < s.items.len and not s.stopped and os.clock() < deadline:
+    step(os,&s,pool,deadline)
+  let elapsed = os.clock()-begin
+  let folders = s.items.len - 1 - s.files
+  let complete = not s.stopped and s.cursor == s.items.len
+  print(to_json(Profile(elapsed,s.files,folders,s.skipped,complete)))
+
+fn main(f: Ffi, os: Os) throws:
+  let home = os.env("HOME")
+  let timed = arg(1,"") == "--profile"
+  var seconds = 0
+  var first = arg(1,home)
+  if timed:
+    seconds = arg(2,0)
+    if seconds < 1 or seconds > 3600: fail "Usage: mosaic --profile SECONDS [FOLDER] (1 to 3600)"
+    first = arg(3,home)
+  var s = start(f,first,1)?
+  let base = os.env("XDG_DATA_HOME")
+  s.trash_path = (base if base != "" else home + "/.local/share") + "/Trash"
+  let jobs: Chan[Job] = chan(128)
+  let results: Chan[Result] = chan(128)
+  for i in 0..8: spawn worker(f,os,jobs,results)
+  let pool = Pool(jobs,results)
+  if timed:
+    profile(os,&s,pool,seconds)
+    pool.jobs.close()
+    return
+  let server = start_local(f)?
+  let port = local_port(f,server)
+  let host = "127.0.0.1:{port}"
+  let secret = random_bytes(32).hex()
+  let url = "http://" + host + "/#" + secret
+  let html = page(f).replace("__MAC__","true" if apple(f) else "false")
+  var opened = -1
+  if os.env("MOSAIC_HEADLESS") != "1":
+    opened = os.run(["/usr/bin/open" if apple(f) else "/usr/bin/xdg-open",url]) else -1
+  if opened != 0: print(url)
+  var last = os.clock()
+  while os.clock()-last < 900.0:
+    let head = receive_head(f,server)
+    if head == "": continue
+    let lines = head.split("\r\n")
+    let req = lines[0].split(" ")
+    if req.len == 3 and header(lines,"host") == host:
+      if req[0] == "GET" and req[1] == "/":
+        reply(f,server,"200 OK","text/html",html)
+        continue
+      if req[0] == "POST" and header(lines,"origin") == "http://" + host and header(lines,"x-mosaic") == secret:
+        let parts = req[1].split("/")
+        if parts.len >= 2:
+          let cmd = parts[1]
+          if cmd == "quit":
+            reply(f,server,"200 OK","application/json","{{}}")
+            pool.jobs.close()
+            return
+          let data = from_hex(header(lines,"x-value")) else ""
+          let result = request(f,os,pool,&s,cmd,parts,data)
+          reply(f,server,"200 OK","application/json",result)
+          last = os.clock()
+          continue
+    reply(f,server,"403 Forbidden","text/plain","Forbidden")
+  pool.jobs.close()

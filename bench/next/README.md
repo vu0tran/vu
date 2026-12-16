@@ -30,6 +30,6 @@ OMP_TARGET_OFFLOAD=MANDATORY /tmp/device
 Check the runtime's device trace or a GPU profiler to verify offload. The device-count guard can still select the CPU before entering an OpenMP region. The test below forces the outlined target loop on the host and checks the reference calculation on both sides of the cutoff. This only tests semantics.
 
 ```sh
-CC=gcc VU_GPU=1 VU_CDEFS=VU_GPU_TEST_HOST ./vu build tests/targeted/5826_gpu.vu -o /tmp/outlined
+CC=gcc VU_GPU=1 VU_CDEFS=VU_GPU_TEST_HOST ./vu build tests/targeted/5895_gpu.vu -o /tmp/outlined
 OMP_NUM_THREADS=4 OMP_TARGET_OFFLOAD=DISABLED /tmp/outlined
 ```

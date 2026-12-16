@@ -11,14 +11,18 @@ cd "$(dirname "$0")" || exit 1
 [ -x vuc ] || ./bootstrap.sh || exit 1
 export VU_STD="$(cd .. && pwd)/std"
 # (of the loops that go on threads by themselves, only element loops in the compiler (Round 26A: vu
-# check's functions, pcheck): its C must build with bootstrap.sh's plain cc command, without the pool's
+# check's functions, pcheck): its C must also build with the bootstrap script's serial fallback, without the pool's
 # -DVU_PAR -pthread, where an element loop's chunks run in order (rt/runtime.c, "no pool of Vu's own");
 # parallel maps, sums, searches and pipelines would need the pool)
 export VU_PARMAP_OFF=pm,pr,pf,pp
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 ./vuc run ../tools/gen_runtime.vu || exit 1
 cat c1_front.vu c2_types.vu c3_expr.vu c3b_calls.vu c4_stmt.vu c4b_soa.vu c4c_tile.vu c4d_scan.vu c5_build.vu c6_pkg.vu c7_fmt.vu runtime_gen.vu > vuc.vu
-./vuc build vuc.vu --debug -o "$work/s1" || { echo "FAIL: the current compiler can't build vuc.vu"; exit 1; }
+# Stage 1 is temporary. Use the quick compiler without debugger symbols, and
+# group more functions per object to amortize parsing the compiler's large header.
+# Disable the run cache so even a warm build writes the requested stage 1 binary.
+VU_RUN_CACHE=off VU_SPLIT_LINES="${VU_SPLIT_LINES:-12000}" \
+  ./vuc run -o "$work/s1" vuc.vu version >/dev/null || { echo "FAIL: the current compiler can't build vuc.vu"; exit 1; }
 # (VU_PGO=1: stage 2, the installed compiler, profile-guided, trained on checking vuc.vu: it checks
 # 16-19% faster, and the build takes about 40 s more (CHANGELOG.md, "vu build --pgo"). A C compiler
 # that can't do it gets the plain build. The releases' compiler is built that way.)
@@ -34,5 +38,5 @@ VU_MEMO=off "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" ${pgo:+--
 VU_MEMO=off CC=true "$work/s2" build vuc.vu -o "$work/s3" --emit-c "$work/3.c" || { echo "FAIL: stage 2 can't build vuc.vu"; exit 1; }
 if ! cmp -s "$work/2.c" "$work/3.c"; then echo "FAIL: no fixed point (stage 2 and stage 3 make different C)"; exit 1; fi
 cp "$work/s2" vuc.new && mv vuc.new vuc
-cp "$work/2.c" vuc_seed.c
-echo "ok   compiler rebuilt: fixed point, $(wc -l < vuc_seed.c) lines of C"
+./seed.sh write "$work/2.c" . || exit 1
+echo "ok   compiler rebuilt: fixed point, $(wc -l < "$work/2.c") lines of C"

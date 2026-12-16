@@ -1,0 +1,11 @@
+# Compare repeated header names, with all hits, misses, or Unicode inputs.
+fn main():
+  let name = arg(1, "Content-Type")
+  let n = arg(2, 1000000)
+  var names: [Str] = []
+  for i in 0..64: names.push(name + "")
+  var matches = 0
+  for i in 0..n:
+    let field = names[i % 64]
+    if field.lower() == "content-type": matches += 1
+  print("{matches}")

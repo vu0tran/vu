@@ -1,0 +1,41 @@
+# attack: a par loop's own row out[y] read once by the inner loop: rows of the grid kept, offsets, a row pushed to in the body, an auto-parallel step
+# expect: output 2415000 55039800
+fn step(g: [[Int]], var out: [[Int]]):
+  let h = g.len
+  let w = g[0].len
+  for y in 0..h:
+    for x in 0..w:
+      out[y][x] = g[y][x] + g[(y + 1) % h][x] * 2 + x
+
+fn grow(var out: [[Int]], n: Int):
+  par for y in 0..out.len:
+    for x in 0..n:
+      out[y].push(x * y)
+    for x in 0..out[y].len:
+      out[y][x] = out[y][x] + 1
+
+fn tail(var out: [[Int]]):
+  par for y in 0..out.len:
+    let n = out[y].len
+    for x in 1..n:
+      out[y][x] = out[y][x - 1] + out[y][x]
+
+fn main():
+  var g: [[Int]] = []
+  var o: [[Int]] = []
+  for y in 0..200:
+    var r: [Int] = []
+    for x in 0..150: r.push((y * 31 + x * 7) % 5)
+    g.push(r)
+    o.push([0] * 150)
+  for i in 0..3: step(g, &o)
+  var t = 0
+  for r in o:
+    for v in r: t += v
+  var q: [[Int]] = []
+  for y in 0..300: q.push([y] * (y % 4))
+  grow(&q, 50)
+  tail(&q)
+  var u = 0
+  for r in q: u += r[r.len - 1] + r.len
+  print("{t} {u}")

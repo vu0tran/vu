@@ -1,0 +1,70 @@
+# File folds for logs, NDJSON and line-oriented text. The callback sees
+# bytes without LF (CR is preserved). Returning false stops early.
+extern "lines_glue.c":
+  type Input drop vlines_close
+  fn vlines_open(ffi: Ffi, path: Str) -> Input throws
+  fn vlines_next(ffi: Ffi, input: Input) -> Str throws
+
+fn fold[T](fs: Fs, path: Str, var state: T, visit: fn(var T, Str) -> Bool) throws:
+  let ffi = Ffi()
+  let input = vlines_open(ffi, path)?
+  while true:
+    let line = vlines_next(ffi, input)?
+    if line.len == 0: return
+    var end = line.len
+    if line[end - 1] == '\n': end -= 1
+    if not visit(&state, line[0..end]): return
+
+# RFC-style comma-separated records, including quoted newlines and escaped
+# quotes. Only the current logical record and the caller's state are retained.
+fn csv[T](fs: Fs, path: Str, var state: T, visit: fn(var T, [Str]) -> Bool) throws:
+  let ffi = Ffi()
+  let input = vlines_open(ffi, path)?
+  var row: [Str] = []
+  var field = ""
+  var quoted = false
+  while true:
+    let line = vlines_next(ffi, input)?
+    if line.len == 0:
+      if quoted: fail "unterminated CSV field"
+      return
+    var end = line.len
+    if line[end - 1] == '\n':
+      end -= 1
+      if end > 0 and line[end - 1] == '\r': end -= 1
+    var i = 0
+    while true:
+      if not quoted and i < end and line[i] == '"':
+        i += 1
+        quoted = true
+      if quoted:
+        var start = i
+        while i < end:
+          if line[i] != '"':
+            i += 1
+            continue
+          field += line[start..i]
+          i += 1
+          if i == end or line[i] != '"':
+            quoted = false
+            break
+          field += "\""
+          i += 1
+          start = i
+        if quoted:
+          field += line[start..line.len]
+          break
+        if i < end and line[i] != ',': fail "unexpected text after CSV quote"
+        row.push(field)
+        field = ""
+      else:
+        let start = i
+        while i < end and line[i] != ',':
+          if line[i] == '"': fail "quote inside unquoted CSV field"
+          i += 1
+        row.push(line[start..i])
+      if i == end:
+        if not visit(&state, row): return
+        row.truncate(0)
+        break
+      i += 1

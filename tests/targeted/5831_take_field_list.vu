@@ -1,0 +1,75 @@
+# attack: for loops over a list field of an own parameter or a local struct nothing mentions after: a tree flattened through own parameters, nested fields; a borrowed parameter, the struct read after, the field looped twice, a var struct replaced after: copied
+# expect: output n3_0,n2_0,n1_0,n0_0,n0_1,n1_1,n0_2,n0_3,n2_1,n1_2,n0_4,n0_5,n1_3,n0_6,n0_7|n2_0,n1_0,n0_0,n0_1,n1_1,n0_2,n0_3n2_0|i0,i1,i2,i3|w0,w1,w2,w3|i0,i1,i2,i3i0b|i0,i1,i2,i3,i0!,i1!,i2!,i3!|i0,i1,i2,i3i0|2 n0_22|
+type Node:
+  name: Str
+  kids: [Node]
+
+type Bag:
+  label: Str
+  items: [Str]
+  inner: Inner
+
+type Inner:
+  words: [Str]
+
+fn tree(d: Int, i: Int) -> Node:
+  var n = Node("n{d}_{i}", [])
+  if d > 0:
+    for j in 0..2: n.kids.push(tree(d - 1, i * 2 + j))
+  return n
+
+# an own parameter's children handed on
+fn flat(own n: Node, var out: [Str]):
+  out.push(n.name)
+  for k in n.kids: flat(copy(k), &out)
+
+# a borrowed parameter: copied
+fn flat_b(n: Node, var out: [Str]):
+  out.push(n.name)
+  for k in n.kids: flat_b(k, &out)
+
+fn bag(n: Int) -> Bag:
+  return Bag("b", ["i{i}" for i in 0..n], Inner(["w{i}" for i in 0..n]))
+
+fn main():
+  let n = arg(1, 4)
+  var acc = ""
+  var o1: [Str] = []
+  flat(tree(3, 0), &o1)
+  acc += ",".join(o1) + "|"
+  let t2 = tree(2, 0)
+  var o2: [Str] = []
+  flat_b(t2, &o2)
+  acc += ",".join(o2) + t2.name + "|"
+  # a local struct's field, and a nested field
+  let b = bag(n)
+  var o3: [Str] = []
+  for x in b.items: o3.push(x)
+  acc += ",".join(o3) + "|"
+  let c = bag(n)
+  var o4: [Str] = []
+  for x in c.inner.words: o4.push(x)
+  acc += ",".join(o4) + "|"
+  # the struct read after: copied
+  let d = bag(n)
+  var o5: [Str] = []
+  for x in d.items: o5.push(x)
+  acc += ",".join(o5) + d.items[0] + d.label + "|"
+  # another loop over the same field after: copied
+  let e = bag(n)
+  var o6: [Str] = []
+  for x in e.items: o6.push(x)
+  for x in e.items: o6.push(x + "!")
+  acc += ",".join(o6) + "|"
+  # a var struct changed after the loop
+  var f = bag(n)
+  var o7: [Str] = []
+  for x in f.items: o7.push(x)
+  f = bag(1)
+  acc += ",".join(o7) + f.items[0] + "|"
+  # copy(x) of a struct element and a list of lists in a field
+  var o8: [Node] = []
+  let t3 = tree(2, 5)
+  for k in t3.kids: o8.push(copy(k))
+  acc += "{o8.len} {o8[1].kids[0].name}|"
+  print(acc)

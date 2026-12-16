@@ -86,6 +86,16 @@ value it holds fits, and widened in place by the first value that doesn't. What 
 is the same (values, lengths, checks, their messages and their order); only time and memory change.
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
+`vu build app.vu --explain` prints the application loop report on stderr while building.
+It describes checks, optimization choices and conditions for adaptive execution. Actual
+scheduling depends on runtime measurements.
+
+When a range loop pushes onto a local Int list, resets a local sum to zero and adds each
+element in order, the compiler can reuse the previous prefix. Only new entries need checked
+addition. The first sum includes preexisting elements. Other mutations or references in the
+outer loop disable this transformation. Set `VU_WORKLOAD=off` at build time to compare
+without this optimization and the single-use split optimization.
+
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
 
@@ -303,7 +313,14 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   into is about to change or be moved (or a closure borrows it) while it's in scope. A `Str` variable
   given away (`xs.push(s)`, `m[k] = s`, a struct field, `let t = s`) is moved only when that's its
   last use in the block that declared it; anywhere else it's copied, so using it again is always
-  fine. Other owned values (lists, structs, enums) are never copied implicitly.
+  fine. Other owned values (lists, structs, enums) are never copied implicitly. A `for` loop over a
+  list it makes (`for x in f()`), a local list at the list's last use, or a list field of a local
+  struct or `own` parameter that the rest of the block doesn't read (`for k in n.kids`), or a list
+  bound by such a `match` at its last use, consumes it: an element given away at its last use in the
+  loop's body or an `if` or `match` in it (a `Str`, `copy(x)` of any element, or a `Str` field
+  like `x.name`) is moved out of the list, not copied; so is a `match` binding of such an element,
+  of a local or `own` parameter at its last use, or of a temporary (`match x: Word(w): out.push(w)`), and a map's value in `for k, v in m`
+  (its keys are still copied). What compiles is the same; only the copy is saved.
 - **`let` of a part is a view.** `let items = bag.items`, where the value is a list, struct
   or enum that can't be moved (it's a field or element, or something borrowed), gives a
   read-only view instead of a move. Until the view's block ends, the variable it comes from
@@ -849,7 +866,8 @@ overflow and division by zero. A failed check stops the program with a message a
 code 101. It never reads or writes memory it shouldn't. In hot loops the checks are cheap: indexes
 whose range the loop shows (`xs[i + k]` with `i` the counter, `xs[0]`, `t[x & 255]`, the two
 ends of `while lo < hi`) are checked once before it starts, and so are sums that can only grow
-so much (`s += int(b)`); a loop that only computes numbers runs first with its checks recorded
+so much (`s += int(b)`, or `s += x` and `s += xs[i] * xs[j]` over a big `[Int]` kept at 1, 2 or 4 bytes an
+element); a loop that only computes numbers runs first with its checks recorded
 instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. A nest
 of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]` or flat list
 (`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `out[i * n + j] = ...`, or a sum kept in a variable
@@ -2091,6 +2109,10 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 
 - Whitespace means ASCII whitespace (space, tab, newline, carriage return, vertical tab, form
   feed). `strip(chars)` removes bytes, which is the same as Python's characters for ASCII.
+- In optimized builds, an immutable `let parts = s.split(",")` followed immediately by its only
+  consumer, `for part in parts:`, can stream each piece without allocating a list. This requires
+  a simple immutable source and an omitted or nonempty literal separator. The body must not
+  reference the original string or list.
 - `s.split(sep)` with an empty `sep` stops the program, as Python raises an error.
 - **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (and `s.split()`, `s.chars()`)
   makes no list: each piece is read where it is in `s`. `let parts = s.split(sep)` keeps the pieces
@@ -2124,7 +2146,7 @@ vu check --json --index --focus lib.vu --buffer lib.vu text.vu --state st main.v
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module
 vu def NAME file.vu         # where NAME is defined (file:line: its first line), in every module loaded
-vu run file.vu [args]       # quick -O0 build, then run with args
+vu run file.vu [args]       # quick build (-O1; -O0 for big programs), then run with args
 vu run --release file.vu    # optimized build, then run (options go before the file;
                             #   everything after it goes to the program)
 #!/usr/bin/env -S vu run     # first line of a script: run it as ./script.vu
@@ -2352,6 +2374,18 @@ need github.com/someone/log v1.1.0 as slog        # imported as slog instead of 
 ## The standard library
 
 Modules in `std/`, written in Vu, imported like any other module.
+
+**`scan`**: compact batch input for whitespace-separated integers.
+
+```
+import scan
+let values = scan.ints(os)?
+```
+
+`scan.ints` reads standard input to its end, splits it on runs of ASCII whitespace, and converts
+every field to an `Int`. Empty input gives an empty list; an invalid or out-of-range field fails.
+Use `os.read_stdin` and `split` directly when the input has mixed fields or must be processed as it
+arrives.
 
 **`time`**: dates from `os.time()` seconds, in UTC and in time zones.
 

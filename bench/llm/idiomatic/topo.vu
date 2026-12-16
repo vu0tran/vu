@@ -1,0 +1,29 @@
+import heap
+
+fn before(a: Int, b: Int) -> Bool:
+  return a < b
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  let input = [int(s)? for s in text.split()]
+  if input.len < 2: return
+  let n = input[0]
+  let m = input[1]
+  var after: [[Int]] = [[] for _ in 0..n]
+  var indegree = [0] * n
+  for e in 0..m:
+    let a = input[2 + 2 * e]
+    let b = input[3 + 2 * e]
+    after[a].push(b)
+    indegree[b] += 1
+
+  var ready = [i for i in 0..n if indegree[i] == 0]
+  heap.heapify(&ready, before)
+  var order: [Str] = []
+  while ready.len > 0:
+    let u = heap.pop(&ready, before)
+    order.push("{u}")
+    for v in after[u]:
+      indegree[v] -= 1
+      if indegree[v] == 0: heap.push(&ready, v, before)
+  print(" ".join(order) if order.len == n else "cycle")

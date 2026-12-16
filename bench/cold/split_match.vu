@@ -1,0 +1,13 @@
+# Classify the method in request lines. Include the cost of reading and
+# walking the input, with no in-process repetitions.
+fn main(os: Os) throws:
+  let data = os.read_stdin()?
+  var gets = 0
+  var other = 0
+  for line in data.split("\n"):
+    if line.len == 0: continue
+    if line.split(" ")[0] == "GET":
+      gets += 1
+    else:
+      other += 1
+  print("{gets} {other}")

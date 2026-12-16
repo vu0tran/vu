@@ -705,6 +705,31 @@ fn dbl_code(var g: G, e: Node) -> Str:
     return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
   return "((double)(" + value(&g, e, "Int").code + "))"
 
+# Whether value code vc moves (VU_MV) a variable that place code pc reads: xs[r.i] = r, or
+# groups[r.city].push(r), where the move zeroes r before the place is worked out, and the value went
+# to xs[0] (or a panic: key not found). The place's address is then taken first.
+fn mv_hits(vc: Str, pc: Str) -> Bool:
+  var at = vc.find("VU_MV(", 0)
+  while at >= 0:
+    var e = at + 6
+    while e < vc.len and c_ident_byte(vc[e]): e += 1
+    if e > at + 6:
+      let id = vc[at + 6..e]
+      var k = pc.find(id, 0)
+      while k >= 0:
+        let before = k == 0 or not c_ident_byte(pc[k - 1])
+        let after = k + id.len >= pc.len or not c_ident_byte(pc[k + id.len])
+        if before and after: return true
+        k = pc.find(id, k + 1)
+    at = vc.find("VU_MV(", e)
+  return false
+
+fn c_ident_byte(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+fn pm_wscalar(t: Str) -> Bool:
+  return t == "[Int]" or t == "[Byte]" or t == "[Bool]"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -732,7 +757,17 @@ fn push(var g: G, e: Node) -> CT:
   if fused.startswith("^"):
     # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
     return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
-  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
+  # (a list the loop holds in a local header: the header written back where the list lives after
+  # each push, so it's never behind, even when a panic stops the loop: hdr_hold in c4_stmt.vu)
+  var back = ""
+  var fnp = "vu_push_"
+  if p.is_name and p.root in g.hh_back:
+    fnp = "vu_pushl_"
+    for t in g.hh_back[p.root].split("\n"): back = back + " " + t + " = " + p.code + ";"
+  if mv_hits(code, p.code):
+    let lp = tmp(&g)
+    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(" + lp + ", " + tv + ");" + back + " }})", "~void")
+  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(&" + p.code + ", " + tv + ");" + back + " }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
 # may not change any variable.
@@ -977,7 +1012,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "shared": c = "VU_SHUP(" + r.p.code + ")"   # another handle to the same value
           elif tkind(g, pt) == "memo": c = "vu_memo_share(" + r.p.code + ")"   # another handle to the same Memo
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
-          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
+          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p) and not str_take(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
           else:
             def_idx.push(j)
             def_place.push(copy_place(r.p))
@@ -1893,6 +1928,47 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__empty":
     let t = probe_type(&g, e.kids[1].kids[0])
     return CT("((" + ct(g, t) + "){{0}})", t)
+  if n == "parmap__presize":
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let c = value(&g, e.kids[2].kids[0], "Int")
+    # (bounded as every presize is, VU_PRESIZE: a loop of 2^40 passes stopped by a panic in its sixth
+    # mustn't ask for room for all of them; with no room, the chunks fill lists of their own)
+    if pm_wscalar(po.ty): return CT("((void)0)", "~void")
+    return CT("VU_PRESIZE_" + mg(g, po.ty) + "(" + po.code + ", " + c.code + ")", "~void")
+  if n == "parmap__window":
+    # (chunk's slice of out, reserved by parmap__presize: a list with no buffer of its own, its capacity
+    # exactly the pushes its passes make, so none grows it; parmap__wjoin counts it, never frees it)
+    let t = probe_type(&g, e.kids[1].kids[0])
+    # (an [Int], [Byte] or [Bool] may be kept narrow or as bits, which a slice of out can't follow:
+    # an ordinary chunk list, which parmap__wjoin then copies as parpipe__join does)
+    if pm_wscalar(t): return CT("((" + ct(g, t) + "){{0}})", t)
+    let po = place(&g, e.kids[1].kids[0])
+    let off = value(&g, e.kids[2].kids[0], "Int")
+    let c = value(&g, e.kids[3].kids[0], "Int")
+    let ov = tmp(&g)
+    let nv = tmp(&g)
+    # (only where out has room for the chunk: parmap__presize may have left it to the pushes)
+    return CT("({{ int64_t " + ov + " = " + off.code + "; int64_t " + nv + " = " + c.code + "; ((" + po.code + ").cap - (" + po.code + ").len >= " + ov + " + " + nv + ") ? ((" + ct(g, t) + "){{.data = (" + po.code + ").data + (" + po.code + ").len + " + ov + ", .len = 0, .cap = " + nv + "}}) : ((" + ct(g, t) + "){{0}}); }})", t)
+  if n == "parmap__wjoin" and not pm_wscalar(probe_type(&g, e.kids[1].kids[0])):
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let pp = place(&g, e.kids[2].kids[0])
+    let d = tmp(&g)
+    let ps = tmp(&g)
+    let k = tmp(&g)
+    let s = tmp(&g)
+    let et = ct(g, inner_of(po.ty))
+    # (in order: a window, at out's end, is counted; a chunk's own list, made where out had no room,
+    # is copied on and freed, as parpipe__join does. Windows come first: a chunk's slice starts
+    # further on than the one before it.)
+    var c = "({{ " + ct(g, po.ty) + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; "
+    c += "for (int64_t " + k + " = 0; " + k + " < " + ps + "->len; " + k + "++) {{ " + ct(g, po.ty) + " *" + s + " = &" + ps + "->data[" + k + "]; "
+    c += "if (" + s + "->data && " + s + "->data == " + d + "->data + " + d + "->len) {{ if (" + s + "->len != " + s + "->cap) vu_fail({lnc(e.line)}, \"internal: a parallel map's chunk pushed a different count\"); " + d + "->len += " + s + "->len; }} "
+    c += "else if (" + s + "->len) {{ vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + s + "->len, {lnc(e.line)}); memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); }} "
+    c += "else if (" + s + "->cap) vu_lf_" + mg(g, inner_of(pp.ty)) + "(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); "
+    c += s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
+    return CT(c, "~void")
   if n == "parmap__parts":
     let t = probe_type(&g, e.kids[1].kids[0])
     let tt = reg(&g, "[" + t + "]")
@@ -1913,7 +1989,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   let k = tmp(&g)
   let s = tmp(&g)
   # (parpipe__join: every part, P[0] too, since a pipeline's chunk 0 fills its own part)
-  let k0 = "0" if n == "parpipe__join" else "1"
+  let k0 = "0" if n == "parpipe__join" or n == "parmap__wjoin" else "1"
   var c = "({{ " + lt + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; int64_t " + t + " = 0; "
   c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
   c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {lnc(e.line)}); "
@@ -2317,7 +2393,7 @@ fn float_method(var g: G, e: Node) -> CT:
 fn is_text_method(n: Str) -> Bool:
   return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "rfind" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
 
-fn text_method(var g: G, e: Node) -> CT:
+fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
   let name = e.kids[0].name
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   let na = nargs_of(e)
@@ -2394,7 +2470,12 @@ fn text_method(var g: G, e: Node) -> CT:
   let a2 = e.kids[2].kids[0]
   let ab2 = bw_begin(&g, a2, "")
   if ab2.ty != "Str": err(g, e.line, "s.replace(old, new) takes Str arguments, not " + tn(ab2.ty))
-  let inner2 = bw_end(&g, a2, ab2, "vu_str_replace(&(" + rc + "), &(" + ab.code + "), &(" + ab2.code + "))", "Str")
+  var op = "vu_str_replace"
+  var result_ty = "Str"
+  if count_only:
+    op = "vu_replace_len"
+    result_ty = "Int"
+  let inner2 = bw_end(&g, a2, ab2, op + "(&(" + rc + "), &(" + ab.code + "), &(" + ab2.code + "))", result_ty)
   let inner1 = bw_end(&g, a1, ab, inner2.code, inner2.ty)
   return bw_end(&g, recv, b, inner1.code, inner1.ty)
 
@@ -2514,11 +2595,22 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 # Python's string methods: s.split(), s.split(sep), sep.join(items), s.strip(), s.strip(chars),
 # lstrip, rstrip, s.startswith(p), s.endswith(p).
 fn str_method(var g: G, e: Node) -> CT:
-  return str_method_impl(&g, e, false)
+  return str_method_impl(&g, e, false, "", e.line, "")
 
-fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
+# Only a length or comparison may escape from a borrowed field.
+# literal_args holds the C literal and its byte length, even for "".
+# A string result still owns its bytes.
+fn split_at_code(var g: G, rc: Str, sep: Str, index_code: Str, line: Int, index_line: Int, count_only: Bool, literal_args: Str) -> CT:
+  let params = "(&(" + rc + "), " + sep + ", " + index_code + ", {lnc(line)}, {lnc(index_line)})"
+  if count_only: return CT("vu_split_at_view" + params + ".len", "Int")
+  if literal_args != "":
+    let field = tmp(&g)
+    return CT("({{ vu_str " + field + " = vu_split_at_view" + params + "; vu_str_eq_lit(&" + field + ", " + literal_args + "); }})", "Bool")
+  return CT("vu_split_at" + params, "Str")
+
+fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int, literal_args: Str) -> CT:
   let name = e.kids[0].name
-  if is_text_method(name): return text_method(&g, e)
+  if is_text_method(name): return text_method(&g, e, count_only)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   var usage = ""
@@ -2536,22 +2628,28 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
     let sa = e.kids[1].kids[0]
     if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
   let stripping = name == "strip" or name == "lstrip" or name == "rstrip"
+  # Keep the snapshot if evaluating the separator could change the source.
+  if name == "split" and count_only and recv.k == "slice": slice_view_ok(&g, recv, e)
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
-  # (read where it is, by a method or comparison that only reads it: slice_view_ok; a receiver that
-  # is itself such a view is in the same variable's bytes)
-  if stripping and e.id in g.slice_views and (b.p.ok or is_view_code(b)) and na <= 1:
+  # A view needs stable backing unless we consume its length before bw_end releases the receiver.
+  if stripping and na <= 1 and (count_only or (e.id in g.slice_views and (b.p.ok or is_view_code(b)))):
     var chars = "NULL"
     if na == 1:
       let lt = text_of(e.kids[1].kids[0])
       chars = "&(vu_str){{(uint8_t *)" + cstr(lt) + ", {lt.len}, 0}}"
-    return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
+    let view = strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&(")
+    if count_only: return bw_end(&g, recv, b, view + ".len", "Int")
+    return bw_end(&g, recv, b, view, "Str")
   if na == 0:
     if name == "split":
+      if index_code != "":
+        let field = split_at_code(&g, rc, "NULL", index_code, e.line, index_line, count_only, literal_args)
+        return bw_end(&g, recv, b, field.code, field.ty)
       if count_only: return bw_end(&g, recv, b, "vu_split_count(&(" + rc + "), NULL, {lnc(e.line)})", "Int")
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
       return bw_end(&g, recv, b, sc.code, sc.ty)
@@ -2567,11 +2665,15 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool) -> CT:
   var inner = CT("", "")
   if name == "join":
     if ab.ty != "[Str]": err(g, e.line, "join() takes a [Str] list, not " + tn(ab.ty))
-    inner = bw_end(&g, an, ab, "vu_join(&(" + rc + "), (" + ac + ").data, (" + ac + ").len)", "Str")
+    let args_code = "(&(" + rc + "), (" + ac + ").data, (" + ac + ").len)"
+    if count_only: inner = bw_end(&g, an, ab, "vu_join_len" + args_code, "Int")
+    else: inner = bw_end(&g, an, ab, "vu_join" + args_code, "Str")
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
-    if count_only:
-      inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
+    if index_code != "":
+      let field = split_at_code(&g, rc, "&(" + ac + ")", index_code, e.line, index_line, count_only, literal_args)
+      inner = bw_end(&g, an, ab, field.code, field.ty)
+    elif count_only: inner = bw_end(&g, an, ab, "vu_split_count(&(" + rc + "), &(" + ac + "), {lnc(e.line)})", "Int")
     elif name == "split":
       let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)
       inner = bw_end(&g, an, ab, sc.code, sc.ty)
@@ -3469,9 +3571,16 @@ fn b_copy(var g: G, e: Node) -> CT:
   if is_copy(g, t): return value(&g, a, t)
   # (copy(x) where x is a local this block owns, mentioned nowhere after this statement: x itself,
   # moved. If that were ever wrong, x is marked moved, so a later use is a compile error.)
-  if cp_last(&g, a) >= 0:
+  let cv = cp_last(&g, a)
+  if cv >= 0:
     let r = gen(&g, a, t)
-    if r.p.ok and r.p.is_name and r.ty == t: return CT(move_place(&g, r.p, a.line), t)
+    if r.p.ok and r.p.is_name and r.ty == t:
+      # (a consumed list's element: taken out, its slot left empty; marked moved like a local)
+      if g.vars[cv].kind == "ref":
+        g.vars[cv].state = "yes"
+        g.vars[cv].moved_line = a.line
+        return CT("VU_MV(" + r.p.code + ")", t)
+      return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)
   # (a value made here, as a call's result, is already a copy no one else has)
   if b.mode == 3: return CT(b.gcode, b.ty)
@@ -3487,16 +3596,63 @@ fn b_copy(var g: G, e: Node) -> CT:
 
 # Is e a local variable owned by the current block, not moved or borrowed, and not mentioned again
 # after this statement (nor twice in it)? As str_last_use, for any type: copy(e) can move it.
+# (Also an element of a list its for loop consumes, each_take: taken out of the list.)
 fn cp_last(var g: G, e: Node) -> Int:
   if e.k != "name" or g.rest.len == 0 or g.scopes.len == 0: return -1
   let v = lookup(g, e.name)
   if v < 0: return -1
+  if g.vars[v].kind == "ref": return v if take_last(g, v, e.name) else -1
   if g.vars[v].kind != "local" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return -1
-  let ri = g.rest.len - 1
-  if not (e.name in g.rest[ri].want) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
-  if g.rest[ri].cur.get(e.name, 0) > 1 or not g.rest[ri].br: return -1
+  if not g.rest[g.rest.len - 1].br: return -1
   if g.scopes[g.scopes.len - 1].vars.get(e.name, -1) != v: return -1
-  return v
+  return v if dead_after(g, e.name, v) else -1
+
+# A for loop's element whose list the loop consumes (each_take), at its last use in the loop's own
+# body (in it or in an if or match block in it, not in a loop inside it), not moved or borrowed.
+# Whether Str place p is a take (a consumed loop's element or a given-up match's binding, or a Str
+# field of one) at its last use: move_place moves it out.
+fn str_take(g: G, p: Place) -> Bool:
+  let v = p.root
+  if v < 0 or p.ro or g.vars[v].kind != "ref" or g.vars[v].take <= 0: return false
+  if not p.is_name and not take_fld(g, p): return false
+  return take_last(g, v, g.vars[v].name)
+
+fn take_last(g: G, v: Int, name: Str) -> Bool:
+  if g.vars[v].take <= 0 or g.vars[v].take != g.loops.len + 1 or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return false
+  if g.rest.len == 0 or g.scopes.len == 0 or not g.rest[g.rest.len - 1].br: return false
+  return dead_after(g, name, v)
+
+# Is variable v (named name) mentioned nowhere after the current statement in its scope? Every block
+# being compiled inside v's scope says so: the blocks of if, match and loop bodies, and the blocks some
+# rewrites compile on their own (a few of a block's statements, in the same scope, which know nothing of
+# the statements after them: an optimized build makes those, a quick build doesn't), each not
+# mentioning it after its current statement, nor twice in that statement (but for an auto-parallel
+# wrapper's: Rest.pw).
+fn dead_after(g: G, name: Str, v: Int) -> Bool:
+  var sv = g.scopes.len - 1
+  while sv >= 0 and g.scopes[sv].vars.get(name, -1) != v: sv -= 1
+  if sv < 0: return false
+  var own = false
+  var ri = g.rest.len - 1
+  while ri >= 0 and g.rest[ri].si >= sv:
+    # (a frame of a block inside v's: the name is an outer local there, followed in olast and ocur)
+    var cur = 0
+    if name in g.rest[ri].want:
+      if g.rest[ri].last.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].cur.get(name, 0)
+    elif g.rest[ri].si > sv and g.rest[ri].otrack and name in g.scopes[sv].vars:
+      if g.rest[ri].olast.get(name, -1) > g.rest[ri].idx: return false
+      cur = g.rest[ri].ocur.get(name, 0)
+    else: return false
+    # (a frame around the innermost one whose statement is a loop runs the code inside it again: the
+    # list consumed on the first pass would be empty on the next)
+    if ri < g.rest.len - 1 and not g.rest[ri].br and not g.rest[ri].pw: return false
+    # (a block's frame inside this one: its statement's other mentions are in an if's or match's
+    # conditions or other branches, ifm, or an auto-parallel wrapper's chunks, pw)
+    if cur > 1 and not g.rest[ri].pw and not (ri < g.rest.len - 1 and g.rest[ri].ifm): return false
+    if g.rest[ri].si == sv: own = true
+    ri -= 1
+  return own
 
 # The C expression for a fresh copy of the value at pointer pa (of type t); registers t's vu_cp_T.
 fn cp_expr(var g: G, t: Str, pa: Str) -> Str:

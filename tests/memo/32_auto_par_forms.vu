@@ -1,0 +1,35 @@
+# attack: by default, functions whose loops became a parallel sum or pipeline (their parallel parts
+# compiled as functions of their own) are still cached when their calls repeat: row(y) sums a pixel
+# row, near(i) keeps the nearest of 40 points through a pipeline
+# memo: 
+# cached: near,row
+# tsan: yes
+fn row(y: Int, n: Int) -> Int:
+  var t = 0
+  for x in 0..n:
+    var z = (x * 7 + y * 13) % 101
+    var k = 0
+    while k < 60 and z != 1:
+      z = (z * z + 3) % 1009
+      k += 1
+    t += k
+  return t
+
+fn d(i: Int, j: Int) -> Int:
+  var h = i * 31 + j
+  for k in 0..30: h = (h * 1103515245 + 12345) % 2147483648
+  return h % 1000
+
+fn near(i: Int) -> Int:
+  var best = 1 << 40
+  for j in 0..40:
+    let v = d(i, j)
+    if v < best: best = v
+  return best
+
+fn main():
+  var s = 0
+  for i in 0..6000: s += row(i % 300, 600)
+  var m = 0
+  for i in 0..20000: m += near(i % 500)
+  print("{s} {m}")

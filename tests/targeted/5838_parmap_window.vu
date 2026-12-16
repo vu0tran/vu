@@ -1,0 +1,45 @@
+# attack: parallel maps pushing once a pass write into the output's own buffer: an output with items before the loop, a loop over a list, two outputs (one pushed under an if: copied as before), struct and nested-list elements, an [Int] output (copied as before)
+# expect: output true 9000 S8999L5-012 15000 L14999-012 7500 L1-01 L9999-0 19998 L7999-01 8000 30000 352779
+type Pt:
+  name: Str
+  xs: [Int]
+
+fn label(i: Int) -> Str:
+  var s = ""
+  for k in 0..(i % 3) + 1: s += "{k}"
+  return "L{i}-{s}"
+
+fn main():
+  let n = 20000
+  var out: [Str] = ["pre0", "pre1"]
+  for i in 0..n:
+    out.push(label(i))
+  var ok = out.len == n + 2 and out[0] == "pre0" and out[1] == "pre1"
+  for i in 0..n:
+    if out[i + 2] != label(i): ok = false
+  var src: [Str] = []
+  for i in 0..9000: src.push("s{i}")
+  var up: [Str] = []
+  for s in src:
+    up.push(s.upper() + label(s.len))
+  var both: [Str] = []
+  var odd: [Str] = []
+  for i in 0..15000:
+    let l = label(i)
+    if i % 2 == 1: odd.push(l + "")
+    both.push(l)
+  var pts: [Pt] = []
+  for i in 0..10000:
+    var xs: [Int] = []
+    for k in 0..i % 4: xs.push(k * i)
+    pts.push(Pt(label(i), xs))
+  var nest: [[Str]] = []
+  for i in 0..8000:
+    nest.push([label(i), "x"])
+  var ints: [Int] = []
+  for i in 0..30000:
+    ints.push(label(i).len)
+  var tot = 0
+  for p in pts: tot += p.xs.len + p.name.len
+  for v in ints: tot += v
+  print("{ok} {up.len} {up[8999]} {both.len} {both[14999]} {odd.len} {odd[0]} {pts[9999].name} {pts[9999].xs[2]} {nest[7999][0]} {nest.len} {ints.len} {tot}")

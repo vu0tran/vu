@@ -1,0 +1,20 @@
+# attack: one split field owns its bytes, preserves empties and evaluates a temporary separator once
+# expect: output ok
+fn delimiter(var calls: Int) -> Str:
+  calls += 1
+  return "::"
+
+fn check(s: Str) -> Bool:
+  var source = s + ""
+  var calls = 0
+  let part = source.split(delimiter(&calls))[1]
+  source = "changed"
+  if calls != 1 or part != "山" or source != "changed": return false
+  if s.split("::")[0] != "" or s.split("::")[2] != "": return false
+  return s.split("::")[3] == ""
+
+fn word(s: Str) -> Str:
+  return s.split()[1]
+
+fn main():
+  if check("::山::::") and word(" a  \tb  c") == "b": print("ok")

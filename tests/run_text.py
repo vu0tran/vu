@@ -1,5 +1,5 @@
 """Vu's text functions against Python's on random strings: s.upper(), s.lower(), s.chars(),
-s.char_count(), s.is_utf8(), s.find(a), s.find(a, start), s.count(a), s.replace(a, b), ord, chr and `a in s`.
+s.char_count(), s.is_utf8(), s.find(a), s.find(a, start), s.count(a), s.rfind(a), s.split(a), s.replace(a, b), ord, chr and `a in s`.
 Strings mix ASCII, Latin, Greek, Cyrillic, CJK, emoji, combining marks and characters whose case
 changes length (ß, ŉ, ǰ), and some aren't UTF-8 at all (Vu reads those as Python's
 decode(errors="replace") does). Run under the sanitizers too."""
@@ -62,6 +62,22 @@ def main():
     if r.returncode:
         print('FAIL  build', r.stderr[:500]); sys.exit(1)
     cases = []
+    # Partial blocks, overlapping matches, false endpoint hits and byte lane overflow.
+    for a in (b'x', b'aa', b'aba', b'aaa', b'abab', b'abca', b'aaaa', b'\0\xff',
+              b'->', b'abc', b'abcd', '😀'.encode(), b'</entry>'):
+        for n in (0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 4080, 4081, 8192):
+            cases.append(((a * (n // len(a) + 1))[:n], a, b'!'))
+            cases.append((a + b'axxa' * (n // 4) + b'x' * (n % 4), a, b'!'))
+    # One-byte deletion across block boundaries and sparse/dense transitions.
+    for n in (31, 32, 33, 63, 64, 65, 256):
+        for drop in (b'x', b'\0', b'\xff'):
+            for gap in (0, 1, 3, 4, 15, 31, 32, 63):
+                row = (drop + b'a' * gap) * n
+                cases.append((row[:n], drop, b''))
+                cases.append((b'z' * 17 + row[:n] + b'end' * 32 + drop, drop, b''))
+    for i in range(256):
+        s = bytes(rng.choices(b'abc', k=128))
+        cases.append((s, bytes(rng.choices(b'abc', k=1 + i % 7)), b'!'))
     for i in range(N):
         bad_ok = i % 3 == 0
         s = rand_str(12, bad_ok)
@@ -80,6 +96,8 @@ def main():
     if r.returncode or 'ERROR' in r.stderr or 'runtime error' in r.stderr:
         print('FAIL  run', r.returncode, r.stderr[:800]); sys.exit(1)
     lines = r.stdout.split('\n')
+    if len(lines) != len(cases) + 1:
+        sys.exit('FAIL  unexpected number of output lines')
     bad = 0
     for (s, a, b), line in zip(cases, lines):
         f = line.split(' ')
@@ -100,6 +118,8 @@ def main():
         starts = [-3, -1, 0, 1, len(s) // 2, len(s) - 1, len(s), len(s) + 2]
         want_finds = ','.join(str(s.find(a, st)) for st in starts)   # (bytes.find: byte offsets, as Vu's)
         if f[11] != want_finds: problems.append(f'find with a start {f[11]} != {want_finds}')
+        if int(f[12]) != s.rfind(a): problems.append('rfind')
+        if a and f[13] != ','.join(x.hex() for x in s.split(a)): problems.append('split')
         if problems:
             bad += 1
             if bad <= 8: print(f'FAIL  s={s!r} a={a!r} b={b!r}: ' + '; '.join(problems))
