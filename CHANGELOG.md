@@ -18,6 +18,9 @@ Two more of the passes that run on one thread before code generation:
 - **Which functions may keep a list narrow** (`pb_nl`, in the split build's planning): each body was
   walked in order, and most have no such let, so each walk read the whole body (27 ms). The walks
   now run on the pool's threads past PAR_MIN functions.
+- **Each function's first line** (`vis_clone`, which picks the CPU-versions attribute by searching
+  the body) was worked out twice per function, for its declaration and its definition. It is now
+  worked out once, on the pool's threads. This one measured within noise (median 1,370 to 1,366 ms).
 
 vlint's front end, ten alternating runs each against the build before: median 1,410 ms to 1,380 ms
 (minimum 1,389 ms to 1,356 ms); the `pb_nl` change alone measured 1,401-1,463 ms to 1,376-1,400 ms

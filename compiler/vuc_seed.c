@@ -13125,6 +13125,10 @@ VU_FN VU_CLONE int64_t fn_pbuild(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN VU_CLONE void fn_pb_take(T_G *restrict v_g, T_PBRes *restrict v_r, int64_t v_j, M3_IntInt *restrict v_nums, M3_StrBool *restrict v_sos);
 VU_FN VU_CLONE void fn_gen_entry(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name);
 VU_FN L_Str fn_build(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1135, bool _t1140, uint64_t _t1142, uint64_t _t1143);
+VU_FN void fn_vu_par_build_c_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1151, bool _t1156, uint64_t _t1158, uint64_t _t1159);
+VU_FN void fn_vu_par_build_c_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_build_c(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str *restrict v_consts);
 VU_FN vu_str fn_dir_of(vu_str *restrict v_path);
 VU_FN vu_str fn_join_path(vu_str *restrict v_d, vu_str *restrict v_name);
@@ -180201,4 +180205,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 3337270794 */
+#include "vuc_seed_tail.h" /* 1219229729 */

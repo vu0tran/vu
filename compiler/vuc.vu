@@ -34426,10 +34426,23 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* -- Adaptive memoization: the caches of struct and enum results */")
     for d in g.memo_decls_t: out.push(d)
     out.push("/* end of the caches of struct and enum results */")
-  for i in 0..g.sigs.len:
-    if starts_with(g.sigs[i], "static"): out.push(vis_clone(g.sigs[i], g.bodies[i]) + ";")
+  # (each function's declaration, as its definition below starts too: worked out once, on the pool's
+  # threads past PAR_MIN, since vis_clone searches the whole body (twice per function, 12 ms of vlint's
+  # build). ffi_reach, between the two, only turns a VU_FFI_ENTRY; line into VU_FFI_OFF;)
+  var vcs: [Str] = []
+  for i in 0..g.sigs.len: vcs.push("")
+  if g.sigs.len < PAR_MIN:
+    for i in 0..g.sigs.len: vcs[i] = vis_clone(g.sigs[i], g.bodies[i])
+  else:
+    par for i in 0..g.sigs.len:
+      vcs[i] = vis_clone(g.sigs[i], g.bodies[i])
+  var lvcs: {Int: Str} = {}
   for k in 1..nlam + 1:
-    if k in g.lam_sigs: out.push(vis_clone(g.lam_sigs[k], g.lam_bodies[k]) + ";")
+    if k in g.lam_sigs: lvcs[k] = vis_clone(g.lam_sigs[k], g.lam_bodies[k])
+  for i in 0..g.sigs.len:
+    if starts_with(g.sigs[i], "static"): out.push(vcs[i] + ";")
+  for k in 1..nlam + 1:
+    if k in g.lam_sigs: out.push(lvcs[k] + ";")
   for tname in g.thunks:
     let tps = copy_params(g.fns[tname].params)
     var r = ct(g, g.fns[tname].ret)
@@ -34612,7 +34625,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   # (each body moved, not copied: nothing reads them after this)
   for i in 0..g.sigs.len:
     out.push("/* vu-part */")
-    out.push(vis_clone(g.sigs[i], g.bodies[i]) + " {{")
+    out.push(vcs[i] + " {{")
     if g.bodies[i] != "":
       var b = ""
       swap(&b, &g.bodies[i])
@@ -34621,7 +34634,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   for k in 1..nlam + 1:
     if k in g.lam_sigs:
       out.push("/* vu-part */")
-      out.push(vis_clone(g.lam_sigs[k], g.lam_bodies[k]) + " {{")
+      out.push(lvcs[k] + " {{")
       out.push(g.lam_bodies[k] + "")
       out.push("}}")
   # export fn: the C functions (vu build --lib), and their declarations for the header, in a comment
