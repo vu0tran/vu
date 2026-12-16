@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Lists swapped with each other keep their element ranges (life from bench/llm: -9% cycles)
+
+`elem_facts` (c4_stmt.vu) knows the range of every element of a list made from literals and only
+written with values of known range, and the sums over it then go unchecked. A `swap(&a, &b)` passed
+both lists with `&`, which dropped their facts: the double buffer of a cellular automaton (`cur` and
+`nxt`, swapped every generation) summed its 8 neighbours with 8 checked additions. Now a swap of two
+such lists keeps both, each with the hull of the two ranges (repeated until nothing changes, for
+chains of swaps); a swap with any other list drops both, as before.
+
+The ten programs in bench/llm (written by models from SPEC.md alone), on large inputs, one thread,
+against their Rust twins: wordfreq 0.36x, lru 0.43x, csvsum 0.53x, dijkstra 0.80x, brackets
+1.00x, topo 1.04x, roman 1.38x, life 1.43x (bst's Rust keeps each node's height and Vu's walks the
+tree for it: not comparable). life: 0.190G -> 0.173G cycles (Rust 0.132G; the rest is the index
+checks of `cur[up + lf]` and instruction order, measured by editing the C).
+
+Attack tests: 5899 (a big value in the swapped partner still overflows), 5900 (a chain of swaps),
+5901 (a partner without facts), 5902 (a 0/1 automaton against Python, its sums unchecked), 5903 (a
+program can't define its own `swap`: refused). Two rounds, nothing found.
+
 ## A Str-key map's header is 104 bytes, not 128 (1M maps of 3 entries: 471 -> 448 MB)
 
 Three fields of the map header (`ctrl`, `ord`, `grow`) belong to the Int-key layout (rt/map_io.c);

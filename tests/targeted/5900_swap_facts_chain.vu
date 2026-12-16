@@ -1,0 +1,19 @@
+# attack: a chain of swaps (a with b, b with c): c's big values must reach a's facts
+# expect: panic integer overflow
+fn main():
+  let n = arg(1, 6)
+  var a = [0] * n
+  var b = [0] * n
+  var c = [0] * n
+  for i in 0..n:
+    a[i] = 1
+    b[i] = 2
+    c[i] = 9223372036854775000
+  var s = 0
+  for r in 0..3:
+    s = 0
+    for i in 0..n:
+      s += a[i] + a[n - 1 - i]
+    swap(&a, &b)
+    swap(&b, &c)
+  print("{s}")

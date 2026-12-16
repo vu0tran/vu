@@ -1,0 +1,18 @@
+# attack: a one-dimensional automaton over two swapped 0/1 lists (the sums go unchecked): its result against Python
+# expect: output 1488
+fn main():
+  let n = arg(1, 400)
+  var cur = [0] * n
+  var nx = [0] * n
+  for i in 0..n: cur[i] = i * 7 % 3 % 2
+  var tot = 0
+  for g in 0..50:
+    for i in 0..n:
+      let s = cur[(i + n - 1) % n] + cur[i] + cur[(i + 1) % n]
+      if s == 2 or (s == 1 and cur[i] == 0):
+        nx[i] = 1
+      else:
+        nx[i] = 0
+    swap(&cur, &nx)
+    for v in cur: tot += v
+  print("{tot}")

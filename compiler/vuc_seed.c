@@ -13013,11 +13013,13 @@ VU_FN VU_CLONE void fn_rp_stmt(T_G *restrict v_g, T_RCtx *restrict v_c, T_VScan 
 VU_FN void fn_rp_narrow(T_G *restrict v_g, T_RCtx *restrict v_c, T_VScan *restrict v_s, T_Node *restrict v_cond, bool v_truth, M3_StrS_IV *restrict v_env, T_Node *restrict v_blk);
 VU_FN void fn_elem_facts(T_G *restrict v_g, T_Node *restrict v_b);
 VU_FN void fn_ef_compute(T_G *restrict v_g, T_Node *restrict v_b, M3_StrS_IV *restrict v_iv, M3_StrS_Node *restrict v_lets);
+VU_FN void fn_ef_swaps(T_Node *restrict v_b, M3_StrS_IV *restrict v_inits, L_Str *restrict v_pairs);
+VU_FN VU_CLONE vu_str fn_ef_swap_of(T_Node *restrict v_b);
 VU_FN void fn_rp_ewrite(T_RCtx *restrict v_c, vu_str *restrict v_x, T_IV *restrict v_r);
 VU_FN void fn_ef_decls(T_Node *restrict v_b, M3_StrInt *restrict v_count, M3_StrS_IV *restrict v_inits, M3_StrInt *restrict v_ninit, M3_StrS_Node *restrict v_lets);
 VU_FN void fn_ef_init(T_Node *restrict v_e, T_Node *restrict v_b, M3_StrS_IV *restrict v_inits, M3_StrInt *restrict v_ninit);
 VU_FN bool fn_ef_bad(T_Node *restrict v_b);
-VU_FN bool fn_ef_killed(T_Node *restrict v_b, vu_str *restrict v_x);
+VU_FN bool fn_ef_killed(T_Node *restrict v_b, vu_str *restrict v_x, M3_StrBool *restrict v_sw);
 VU_FN vu_str fn_ef_root(T_Node *restrict v_e);
 VU_FN T_RCtx fn_rp_try(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_ta, vu_str *restrict v_tb, T_VScan *restrict v_s, int64_t v_b, bool v_signed, T_VPlan *restrict v_plan, M3_StrBool *restrict v_divs, M3_StrBool *restrict v_broken, M3_StrS_IV *restrict v_boxes);
 VU_FN void fn_rp_count_assigns(T_Node *restrict v_e, M3_StrInt *restrict v_out);
@@ -180371,4 +180373,4 @@ VU_FN VU_CLONE bool fn_spare_uses(T_G *restrict v_g, T_Node *restrict v_e, vu_st
     #line 18791 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 352082264 */
+#include "vuc_seed_tail.h" /* 1159096157 */
