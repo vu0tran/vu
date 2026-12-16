@@ -1,0 +1,37 @@
+# attack: helper searches in both argument orders, boolean and position results,
+# a nonstandard miss value, and mutation that must prevent indexing
+# expect: output 0
+fn prefix(q: Str, paths: [Str]) -> Int:
+  for j in 0..paths.len:
+    if paths[j].startswith(q): return j
+  return -7
+
+fn suffix(paths: [Str], q: Str) -> Bool:
+  for path in paths:
+    if path.endswith(q): return true
+  return false
+
+fn check(paths: [Str]) -> Int:
+  var bad = 0
+  for i in 0..2000:
+    let k = i % 500
+    let pre = "root/{k}/"
+    let post = "/file{k}.ts"
+    let want = k if k < 300 else -7
+    if prefix(pre, paths) != want: bad += 1
+    if suffix(paths, post) != (k < 300): bad += 1
+  return bad
+
+fn main():
+  var paths: [Str] = []
+  for i in 0..600:
+    let k = i % 300
+    paths.push("root/{k}/file{k}.ts")
+  var bad = check(paths)
+  for i in 0..200:
+    let k = 1000 + i
+    paths[599] = "root/{k}/file{k}.ts"
+    let pre = "root/{k}/"
+    let post = "/file{k}.ts"
+    if prefix(pre, paths) != 599 or not suffix(paths, post): bad += 1
+  print("{bad}")
