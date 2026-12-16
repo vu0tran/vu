@@ -1,0 +1,15 @@
+# attack: swap with a list the facts can't see into (a parameter's copy, pushed by a function): no facts for either
+# expect: panic integer overflow
+fn fill(var xs: [Int], n: Int):
+  for i in 0..n: xs.push(9223372036854775000)
+
+fn main():
+  let n = arg(1, 5)
+  var a = [0] * n
+  var b: [Int] = []
+  fill(&b, n)
+  swap(&a, &b)
+  var s = 0
+  for i in 0..n:
+    s += a[i] + a[i]
+  print("{s}")

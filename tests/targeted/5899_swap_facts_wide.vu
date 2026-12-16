@@ -1,0 +1,16 @@
+# attack: swap(&a, &b) of two lists with element facts: a sum over a must see b's big values after the swap
+# expect: panic integer overflow
+fn main():
+  let n = arg(1, 8)
+  var a = [0] * n
+  var b = [0] * n
+  for i in 0..n:
+    a[i] = i % 2
+    b[i] = 4611686018427387904
+  var t = 0
+  for g in 0..2:
+    t = 0
+    for i in 0..n:
+      t += a[i] + a[(i + 1) % n]
+    swap(&a, &b)
+  print("{t}")

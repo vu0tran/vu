@@ -1,0 +1,16 @@
+# attack: a function of the program's own named swap (which would write big values past the element facts) is refused
+# expect: reject 'swap' is a built-in name
+fn swap(var a: [Int], var b: [Int]):
+  for i in 0..a.len:
+    a[i] = 9223372036854775000
+    b[i] = 9223372036854775000
+
+fn main():
+  let n = arg(1, 4)
+  var a = [0] * n
+  var b = [0] * n
+  swap(&a, &b)
+  var s = 0
+  for i in 0..n:
+    s += a[i] + a[i]
+  print("{s}")

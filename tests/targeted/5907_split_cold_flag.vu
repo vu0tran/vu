@@ -1,0 +1,15 @@
+# attack: a split's text reassigned inside a loop that reads the pieces, the loop outlined as a cold part (the sanitizer build): the flag the pieces are copied under is the caller's, so the part stays inline
+# expect: output a0/a1/a2/
+fn mk(n: Int, tag: Str) -> Str:
+  var s = ""
+  for i in 0..n: s += "{tag}{i} "
+  return s
+
+fn main():
+  var text = mk(arg(1, 4), "a")
+  let ls = text.split()
+  var acc = ""
+  for r in 0..3:
+    acc += ls[r % ls.len] + "/"
+    text = mk(r + 1, "c")
+  print("{acc}")

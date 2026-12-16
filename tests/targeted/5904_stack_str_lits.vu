@@ -1,0 +1,37 @@
+# attack: let lists of Str literals on the stack: an element returned and appended to by the caller, pushed into a list that outlives it, used as a map key, a list made in each frame of a recursion and each pass of a loop, one moved whole (stays on the heap), one iterated
+# expect: output 470 300 C=265 CD=255 CM=235 D=245 M=225 60 pq MCMDCDC
+fn pick(i: Int) -> Str:
+  let syms = ["M", "CM", "D", "CD", "C"]
+  return syms[i % 5]
+
+fn rec(d: Int) -> Int:
+  let ws = ["a", "bb", "ccc"]
+  if d == 0: return 0
+  return ws[d % 3].len + rec(d - 1)
+
+fn joined(xs: [Str]) -> Str:
+  var o = ""
+  for x in xs: o += x
+  return o
+
+fn main():
+  var keep: [Str] = []
+  var m: {Str: Int} = {}
+  for i in 0..50:
+    var s = pick(i)
+    s += "x"
+    keep.push(s)
+    let syms = ["M", "CM", "D", "CD", "C"]
+    for j in 0..5: keep.push(syms[j])
+    m[syms[i % 5]] = m.get(syms[i % 5], 0) + i
+  var tot = 0
+  for k in keep: tot += k.len
+  var ks: [Str] = []
+  for k, _ in m: ks.push(k)
+  ks.sort()
+  var parts: [Str] = []
+  for k in ks: parts.push("{k}={m[k]}")
+  let moved = ["p", "q"]
+  let other = moved
+  let all = ["M", "CM", "D", "CD", "C"]
+  print("{tot} {keep.len} {" ".join(parts)} {rec(30)} {joined(other)} {joined(all)}")

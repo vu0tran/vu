@@ -992,6 +992,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.rest[g.rest.len - 1].ifm = (st.k == "if" and (st.op == "" or st.op == "likely")) or st.k == "match"
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
+    if st.k == "let" and st.flag and split_var_ok(b, i): g.split_vars[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
     var multi = false
@@ -2912,7 +2913,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
     if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
-  if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
+  if (not n.flag or n.id in g.split_vars) and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
   if not n.flag and (ty == "" or ty == "Str") and strip_view_call(&g, e): return str_slice_let(&g, n)
 
   if n.id in g.nl_ok: return nl_let(&g, n)
@@ -3192,6 +3193,45 @@ fn strip_view_call(var g: G, e: Node) -> Bool:
   if e.kids.len == 2 and (e.kids[1].flag or e.kids[1].kids[0].k != "str" or not all_text(e.kids[1].kids[0])): return false
   return probe_type(&g, e.kids[0].kids[0]) == "Str" and place(&g, e.kids[0].kids[0]).ok
 
+# var parts = s.split(...): its pieces may be views as a let's are (split_let) when the rest of the
+# block names it only as parts[i], parts.len, for x in parts and the methods that can't hand a piece
+# out (truncate, sort, swap(i, j), push, reserve: pop() gave a view that outlived s), and never
+# inside a closure, nested function or task. What else a var allows is safe with views: pushing
+# owned Strs and writing elements (a view has cap -1, so dropping the list frees only the
+# owned ones), and moving it out copies the pieces as for a let. (lines_of(text) helpers in
+# bench/llm: var ls = text.split("\n") then ls.truncate(...) copied every line: lru 184 -> 114 MB)
+fn split_var_ok(b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if st.kids.len != 1: return false
+  let e = st.kids[0]
+  if not (e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split"): return false
+  for j in i + 1..b.kids.len:
+    if not sv_uses_ok(b.kids[j], st.name): return false
+  return true
+
+fn sv_uses_ok(e: Node, w: Str) -> Bool:
+  # (named only as ls[i], ls.len, ls.method(...) or for x in ls: never moved out, returned or passed,
+  # where the pieces would be copied after all, and copying views costs more than copying the text)
+  if e.k == "name" and e.name == w: return false
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == w: return sv_uses_ok(e.kids[1], w)
+  if e.k == "field" and e.kids[0].k == "name" and e.kids[0].name == w: return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == w:
+    # (none that hands a piece out: pop() or remove() would give a view nothing copies when s changes)
+    let m = e.kids[0].name
+    if m != "truncate" and m != "sort" and m != "swap" and m != "push" and m != "reserve": return false
+    for k in 1..e.kids.len:
+      if not sv_uses_ok(e.kids[k], w): return false
+    return true
+  if e.k == "each" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == w:
+    for k in 1..e.kids.len:
+      if not sv_uses_ok(e.kids[k], w): return false
+    return true
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return false
+  if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, w): return false
+  for k in e.kids:
+    if not sv_uses_ok(k, w): return false
+  return true
+
 # let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
 # nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
 # pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
@@ -3225,7 +3265,7 @@ fn split_let(var g: G, n: Node) -> Bool:
       spare = sv
       init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
   emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
-  let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
+  let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   if spare >= 0:
     g.spare_of[v] = spare
@@ -4706,6 +4746,21 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         if isp: backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
         else: backs.push("{{ " + base + " vu_t; memcpy(&vu_t, " + cb + " + " + off + ", sizeof(" + base + ")); " + c + " = vu_t; }}")
       off = off + " + sizeof(" + base + ")"
+  # (a temporary of the caller's named in the else but not one of its variables, as the flag a split's
+  # views are copied under when its text changes: temporaries' names are unique in a function, so one
+  # also in the code before the else is the caller's, and the else stays inline)
+  if not inl:
+    let before = join(g.lines, "\n")
+    var i = 0
+    while i < text.len and not inl:
+      let at = text.find("_t", i)
+      if at < 0: break
+      var j = at + 2
+      while j < text.len and text[j] >= '0' and text[j] <= '9': j += 1
+      let wordy = at > 0 and (is_name_start(text[at - 1]) or (text[at - 1] >= '0' and text[at - 1] <= '9'))
+      let tail = j < text.len and (is_name_start(text[j]) or text[j] == '_')
+      if j > at + 2 and not wordy and not tail and has_word(before, text[at..j]): inl = true
+      i = j
   if inl:
     for l in wl: g.lines.push(l)
     close(&g)
@@ -7051,8 +7106,15 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   rp_assigned(b, &assigned)
   var env: {Str: IV} = {}
   rp_block(g, &c, s, b, &env, assigned)
+  # (swap(&a, &b) of two such lists exchanges their contents: it kills neither, and each then holds
+  # the hull of both: life's cur and nxt, swapped every generation)
+  var pairs: [Str] = []
+  if not ("swap" in g.fns): ef_swaps(b, inits, &pairs)
+  var sw: {Str: Bool} = {}
+  for pr in pairs: sw[pr] = true
+  var fx: {Str: IV} = {}
   for x, xv in inits:
-    if not xv.ok or ef_killed(b, x): continue
+    if not xv.ok or ef_killed(b, x, sw): continue
     var lo = xv.lo
     var hi = xv.hi
     var ok = true
@@ -7062,7 +7124,48 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
       else:
         lo = min(lo, w.lo)
         hi = max(hi, w.hi)
-    if ok: iv[x] = IV(true, lo, hi, [])
+    if ok: fx[x] = IV(true, lo, hi, [])
+  # (the swapped pairs share one range; one without facts takes them from the other: repeat until
+  # nothing changes, for chains)
+  var again = true
+  while again:
+    again = false
+    for pr in pairs:
+      let ab = pr.split(" ")
+      let x = ab[0]
+      let y = ab[1]
+      if x in fx and y in fx:
+        let lo = min(fx[x].lo, fx[y].lo)
+        let hi = max(fx[x].hi, fx[y].hi)
+        if lo != fx[x].lo or hi != fx[x].hi or lo != fx[y].lo or hi != fx[y].hi:
+          fx[x] = IV(true, lo, hi, [])
+          fx[y] = IV(true, lo, hi, [])
+          again = true
+      elif x in fx or y in fx:
+        fx.remove(x)
+        fx.remove(y)
+        again = true
+  for x, xv in fx: iv[x] = IV(true, xv.lo, xv.hi, [])
+
+# swap(&x, &y) of two names both with initial facts: "x y", into pairs
+fn ef_swaps(b: Node, inits: {Str: IV}, var pairs: [Str]):
+  if b.k == "call" and ef_swap_of(b) != "":
+    let pr = ef_swap_of(b)
+    let ab = pr.split(" ")
+    if ab[0] in inits and ab[1] in inits: pairs.push(pr)
+  for k in b.kids: ef_swaps(k, inits, &pairs)
+
+# "x y" for a call swap(&x, &y) of two plain names (different), else ""
+fn ef_swap_of(b: Node) -> Str:
+  if b.k != "call" or b.kids.len != 3 or b.kids[0].k != "name" or b.kids[0].name != "swap": return ""
+  var ns: [Str] = []
+  for i in 1..3:
+    if b.kids[i].kids.len != 1: return ""
+    let r = b.kids[i].kids[0]
+    if r.k != "ref" or r.kids.len != 1 or r.kids[0].k != "name": return ""
+    ns.push(r.kids[0].name + "")
+  if ns[0] == ns[1]: return ""
+  return ns[0] + " " + ns[1]
 
 fn rp_ewrite(var c: RCtx, x: Str, r: IV):
   if x in c.ewrites:
@@ -7123,13 +7226,14 @@ fn ef_bad(b: Node) -> Bool:
   return false
 
 # whether list x is reassigned, passed with &, looped over with for var, or moved
-fn ef_killed(b: Node, x: Str) -> Bool:
+fn ef_killed(b: Node, x: Str, sw: {Str: Bool}) -> Bool:
+  if b.k == "call" and ef_swap_of(b) in sw: return false
   if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
   if b.k == "ref" and b.kids.len == 1 and b.kids[0].k == "name" and b.kids[0].name == x: return true
   if b.k == "each" and b.flag and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
   if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "index" and ef_root(b.kids[0]) == x and b.kids[0].kids[0].k != "name": return true
   for k in b.kids:
-    if ef_killed(k, x): return true
+    if ef_killed(k, x, sw): return true
   return false
 
 fn ef_root(e: Node) -> Str:
@@ -10515,6 +10619,7 @@ fn stack_list_ok(var g: G, b: Node, i: Int) -> Bool:
     else:
       for x in e.kids: elems.push(copy_node(x))
     et = stack_elem_type(&g, st.ty, elems)
+    if et == "" and stack_strs(st): et = "Str"
   if et == "": return false
   # (each list at most 1 KB, and the function's together within its budget)
   let bytes = n * csize(g, et)
@@ -10564,6 +10669,16 @@ fn stack_elem_type(var g: G, ty: Str, elems: [Node]) -> Str:
   if et == "Int" or et == "Float" or et == "Byte" or et == "Bool": return et
   if tkind(g, et) == "struct" and is_copy(g, et): return et
   return ""
+
+# let w = [Str literals]: never written (a let), and literals are never freed, so the elements may sit
+# on the stack too (bench/llm roman's to_roman made its 13 numerals on the heap at every call)
+fn stack_strs(st: Node) -> Bool:
+  if st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]"): return false
+  let e = st.kids[0]
+  if e.k != "list" or e.kids.len == 0: return false
+  for x in e.kids:
+    if not (x.k == "str" and all_text(x)): return false
+  return true
 
 fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
   # (w = [n elements] or w = f(...) of n (rs_count): the elements written into w's own (stack_assign))
@@ -10622,7 +10737,8 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
   else:
     for x in e.kids: elems.push(copy_node(x))
-  let et = stack_elem_type(&g, n.ty, elems)
+  var et = stack_elem_type(&g, n.ty, elems)
+  if et == "" and stack_strs(n): et = "Str"
   if et == "": return false
   let cnt = stack_count(g, e)
   let bytes = cnt * csize(g, et)

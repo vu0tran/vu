@@ -7,6 +7,57 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A var split list keeps its pieces as views (3M lines: 183 -> 114 MB, 17% fewer cycles)
+
+`let parts = s.split(...)` held views into s (copied just before s changes, split_let); a `var`
+copied every piece, and the programs in bench/llm write `var ls = text.split("\n")` to truncate the
+empty last line. A var's pieces are now views too when the rest of its block names it only as
+`parts[i]` (read or written), `parts.len`, `for x in parts` and the methods that can't hand a piece
+out (truncate, sort, swap(i, j), push, reserve), never inside a closure, nested function or task
+(split_var_ok, c4_stmt.vu). A piece written or pushed in is fine with views: a view has cap -1, and
+dropping the list frees only the owned ones. Moved out or returned, the pieces would be copied
+anyway, later and at more cost: such a list copies as before (so a `lines_of(text)` helper that
+returns it is unchanged: lru from bench/llm still holds 184 MB, against Rust's 47).
+
+Attack rounds: the first allowed every method, and `pop()` handed out a view that outlived its text
+(a use-after-free under ASan): only the methods above now. The second found a bug already there: a
+split's text reassigned inside a loop that reads the pieces, the loop made a cold part (the
+sanitizer build), named the flag the pieces are copied under, the caller's, and the C was rejected.
+cold_else now keeps inline an else that names any temporary of the caller's (one also in the code
+before it). Tests 5905 (pop, push, element writes, sort, the text replaced), 5906 (views of a
+shorter-lived text pushed and written in, the text changed in a loop), 5907 (the cold part).
+
+## A let list of Str literals lives on the stack (roman from bench/llm: -11% cycles)
+
+Lists on the stack (stack_list_ok, c4_stmt.vu) took plain elements only, so roman's `to_roman`
+(`let syms = ["M", "CM", ...]`) made its 13 numerals on the heap at every call. A `let` list whose
+elements are all Str literals is never written, and literals are never freed: it now sits on the
+stack under the same rules for its uses (a list moved whole, or used any other way, stays on the
+heap). roman: 0.638G -> 0.566G cycles (Rust 0.461G).
+
+Attack test 5904: an element returned and appended to by the caller, pushed into a list that
+outlives the function, used as a map key, the list made in each frame of a recursion and each pass
+of a loop, one moved whole, one passed to a read-only parameter; Python model, sanitizers clean.
+
+## Lists swapped with each other keep their element ranges (life from bench/llm: -9% cycles)
+
+`elem_facts` (c4_stmt.vu) knows the range of every element of a list made from literals and only
+written with values of known range, and the sums over it then go unchecked. A `swap(&a, &b)` passed
+both lists with `&`, which dropped their facts: the double buffer of a cellular automaton (`cur` and
+`nxt`, swapped every generation) summed its 8 neighbours with 8 checked additions. Now a swap of two
+such lists keeps both, each with the hull of the two ranges (repeated until nothing changes, for
+chains of swaps); a swap with any other list drops both, as before.
+
+The ten programs in bench/llm (written by models from SPEC.md alone), on large inputs, one thread,
+against their Rust twins: wordfreq 0.36x, lru 0.43x, csvsum 0.53x, dijkstra 0.80x, brackets
+1.00x, topo 1.04x, roman 1.38x, life 1.43x (bst's Rust keeps each node's height and Vu's walks the
+tree for it: not comparable). life: 0.190G -> 0.173G cycles (Rust 0.132G; the rest is the index
+checks of `cur[up + lf]` and instruction order, measured by editing the C).
+
+Attack tests: 5899 (a big value in the swapped partner still overflows), 5900 (a chain of swaps),
+5901 (a partner without facts), 5902 (a 0/1 automaton against Python, its sums unchecked), 5903 (a
+program can't define its own `swap`: refused). Two rounds, nothing found.
+
 ## A Str-key map's header is 104 bytes, not 128 (1M maps of 3 entries: 471 -> 448 MB)
 
 Three fields of the map header (`ctrl`, `ord`, `grow`) belong to the Int-key layout (rt/map_io.c);
