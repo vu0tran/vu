@@ -45,6 +45,25 @@ records from 113 to 71 MB but 7-9% more cycles (random reads and writes, a prefe
 didn't help), and the whole program's peak stayed at 130 MB: dropped. -O2 instead of -O3 for builds:
 7% less C compiler time on bench/lib/json, not worth its slower code.
 
+Measured on the way, also dropped: sort(by:) with a buffer of half the list (Rust's way: the merges
+across blocks copy the shorter run aside and merge in place) took sortrecs' comparison sorts from 93 to
+70 MB but its dept/salary/name sort from 0.43G to 0.56G cycles; sorting indexes for records of 64 bytes
+and more (the 128-byte rule) took them to 61 MB but 0.63-0.84G cycles; giving back the order array's
+unused half before a key sort's copy saved 3 MB. bench/workloads/lru against a Rust twin: 1.35G vs
+3.33G cycles (Rust's default hasher).
+
+### Lists reached by an index stay one list (graph search 14% faster, 17% less memory)
+
+A list of a plain struct inside another list, `adj: [[Edge]]` with `for e in adj[u]`, was split into
+a list per field like a flat `[P]`: a Dijkstra reading `e.to` and `e.w` then took two cache misses
+per node where one list takes one, and every node held two blocks. The cost model counted bytes
+streamed, which fits a long list read in order; a loop over a list reached through an index
+(`adj[u]`, `cells[i].items`) now costs a cache line for each part it touches, whatever their bytes,
+so such lists stay one list unless flat loops elsewhere pay for the split. bench/workloads/graph:
+1.98G -> 1.70G cycles, 83 -> 69 MB peak (Rust twin 1.60G, 86 MB); same output. No other bench or
+example program changes layout (C compared over every program with a type). Test 5885 (nested
+edge lists read whole and by one field, with a flat list that still splits; Python model).
+
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 
 | loop over 400,000 small Ints, 100,000 times | before | after |

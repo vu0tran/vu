@@ -11534,7 +11534,7 @@ struct T_LixM { vu_str f_list; T_Node f_x; vu_str f_edge; vu_str f_column; bool 
 struct T_PhCall { int64_t f_id; vu_str f_key; int64_t f_how; vu_str f_fname; int64_t f_line; L_Str f_path; };
 struct T_Soa { L_Str f_cands; M3_StrL_Str f_flds; M3_StrL_Str f_ftys; M3_StrBool f_bad; M3_IntStr f_ety; M3_StrL_Str f_hot; M3_StrL_Str f_cold; M3_StrStr f_sname; M3_StrStr f_cname; M3_StrStr f_cpart; M3_StrBool f_fns; M3_StrInt f_cost_aos; M3_StrL_Str f_loops; int64_t f_nid; int64_t f_nt; vu_str f_mode; M3_StrStr f_subp; M3_StrS_Node f_subb; M3_StrStr f_subi; M3_StrBool f_generic; M3_StrStr f_parsub; M3_IntBool f_quiet; };
 struct T_SoaW { M3_StrBool f_marks; M3_IntBool f_okid; int64_t f_par; vu_str f_pctr; L_Str f_pw; M3_StrStr f_pvars; };
-struct T_SoaL { L_Str f_ps; L_Str f_ls; M3_StrInt f_touch; M3_StrStr f_xvars; };
+struct T_SoaL { L_Str f_ps; L_Str f_ls; M3_StrInt f_touch; M3_StrStr f_xvars; bool f_nest; };
 struct T_TAcc { int64_t f_id; int64_t f_iid; vu_str f_list; int64_t f_rv; int64_t f_cv; vu_str f_rk; vu_str f_ck; vu_str f_nk; vu_str f_key; L_Int f_arith; L_Str f_steady; bool f_flat; bool f_write; };
 struct T_TNest { L_S_Node f_loops; L_Str f_names; L_S_TAcc f_accs; T_Node f_body; bool f_reorder; };
 struct T_TAcc3 { T_Node f_init; vu_str f_sname; T_Node f_sum; T_Node f_store; };
@@ -13145,6 +13145,7 @@ VU_FN VU_CLONE int64_t fn_soa_cost(L_Str *restrict v_ls, L_Str *restrict v_fs, L
 VU_FN int64_t fn_soa_branchy(T_Node *restrict v_n);
 VU_FN T_SoaL fn_soa_fn_loops(T_Soa *restrict v_s, T_Node *restrict v_it);
 VU_FN void fn_soa_loops(T_Soa *restrict v_s, T_SoaL *restrict v_w, T_Node *restrict v_n, int64_t v_depth);
+VU_FN bool fn_soa_has_index(T_Node *restrict v_n);
 VU_FN void fn_soa_all_fields(T_Soa *restrict v_s, T_SoaL *restrict v_w, vu_str *restrict v_p);
 VU_FN void fn_soa_touch(T_Soa *restrict v_s, T_SoaL *restrict v_w, T_Node *restrict v_n, bool *restrict v_pushes);
 VU_FN vu_str fn_soa_type_text(T_Soa *restrict v_s, vu_str *restrict v_t);
@@ -180021,4 +180022,4 @@ VU_FN bool fn_spare_let(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restric
     #line 18784 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1414684982 */
+#include "vuc_seed_tail.h" /* 1527310712 */

@@ -28291,12 +28291,26 @@ fn soa_cost(ls: [Str], fs: [Str], ts: [Str], hot: {Str: Bool}, aos: Bool) -> Int
     if aos:
       total += w * size
       continue
-    let branchy = parts.len > 2
+    let flags = parts[2] if parts.len > 2 else ""
+    let branchy = flags.len > 0 and (flags[0] == 'b' or flags[0] == 'p')
+    # a loop over a list reached through an index (for e in adj[u], a list of a few elements among
+    # many): what it costs is a cache line for each part it touches, whatever their bytes, so it costs
+    # one part in one list and each part it touches split (bench/workloads/graph: its Dijkstra read
+    # an edge's to and w from two lists, 1.98G cycles against 1.66G as one, Rust 1.60G)
+    if flags.len > 0 and flags[flags.len - 1] == 'n':
+      var np = 0
+      var cold_n = false
+      for u in parts[1].split(","):
+        if u in hot: np += 1
+        else: cold_n = true
+      if cold_n: np += 1
+      total += w * size * np
+      continue
     # a par loop reads each part of an element through a checked index of its own (and is held up
     # by its scheduling as much as by memory): bench/design/soa_par, 4 threads, 0.70 s as one list
     # against 0.87 s split
     var stream = SOA_STREAM
-    if parts.len > 2 and parts[2] == "p": stream = SOA_STREAM * 4
+    if flags.len > 0 and flags[0] == 'p': stream = SOA_STREAM * 4
     var bytes = 0
     var streams = 0
     var cold_used = false
@@ -28332,6 +28346,7 @@ type SoaL:
   ps: [Str] = []
   ls: [Str] = []
   touch: {Str: Int} = {}   # while measuring a loop: "P|field" -> 1
+  nest: Bool = false       # while measuring a loop: it reads a [P] reached through an index (adj[u])
   xvars: {Str: Str} = {}   # while measuring: a for loop's variable over a [P] -> P
 
 fn soa_fn_loops(s: Soa, it: Node) -> SoaL:
@@ -28347,10 +28362,13 @@ fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
   if n.k == "range" or n.k == "each" or n.k == "while":
     w.touch = {}
     w.xvars = {}
+    w.nest = false
     var pushes = false
     if n.k == "each":
       let q = soa_of(s, n.kids[0])
-      if q != "": w.xvars[(n.name2 if n.name2 != "" else n.name)] = q
+      if q != "":
+        w.xvars[(n.name2 if n.name2 != "" else n.name)] = q
+        if soa_has_index(n.kids[0]): w.nest = true
     for k in n.kids: soa_touch(s, &w, k, &pushes)
     if not pushes:
       var wt = 1
@@ -28358,6 +28376,7 @@ fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
       var br = ""
       if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|b"
       if n.k == "range" and n.is_par: br = "|p"
+      if w.nest: br = (br if br != "" else "|") + "n"
       # (the candidates the loop touched, from w.touch's keys "P|f", in s.cands' order)
       var tp: {Str: Bool} = {}
       for key, _ in w.touch: tp[key[0..find_byte(key, '|', 0)]] = true
@@ -28371,6 +28390,13 @@ fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
           w.ls.push("{wt}|" + ",".join(used) + br)
     d += 1
   for k in n.kids: soa_loops(s, &w, k, d)
+
+# Whether a list expression goes through an index (adj[u], cells[i].items): a list among many, as a
+# rule short, whose parts are each a block of their own met at random.
+fn soa_has_index(n: Node) -> Bool:
+  if n.k == "index": return true
+  if n.k == "field" and n.kids.len > 0: return soa_has_index(n.kids[0])
+  return false
 
 fn soa_all_fields(s: Soa, var w: SoaL, p: Str):
   for f in copy_strs(s.flds[p]): w.touch[p + "|" + f] = 1
@@ -28387,6 +28413,7 @@ fn soa_touch(s: Soa, var w: SoaL, n: Node, var pushes: Bool):
     let q = soa_of(s, n.kids[0].kids[0])
     if q != "" and soa_is_field(s, q, n.name):
       w.touch[q + "|" + n.name] = 1
+      if soa_has_index(n.kids[0].kids[0]): w.nest = true
       soa_touch(s, &w, n.kids[0].kids[1], &pushes)
       return
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in w.xvars:
