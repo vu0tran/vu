@@ -2870,7 +2870,7 @@ static VU_AINL bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
     if (a->len != n) return false;
     const uint8_t *p = a->data, *q = (const uint8_t *)lit;
     if (n == 0) return true;
-    if (n > 16) return p == q || memcmp(p, q, (size_t)n) == 0;
+    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
     if (n >= 8) {
         uint64_t x0, y0, x1, y1;
         memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
@@ -2892,7 +2892,7 @@ static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     if (n != b->len) return false;
     if (n == 0) return true;
     const uint8_t *p = a->data, *q = b->data;
-    if (n > 16) return p == q || memcmp(p, q, (size_t)n) == 0;
+    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
     if (n >= 8) {
         uint64_t x0, y0, x1, y1;
         memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
@@ -180156,4 +180156,4 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 19226 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 4073820224 */
+#include "vuc_seed_tail.h" /* 2859512081 */
