@@ -7,6 +7,30 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Small constant loops inside other loops stay as written (Sonnet's life from bench/llm: -21%)
+
+The parser makes a loop whose body only adds to sums a parallel sum (parred_wrap, c1_front.vu),
+nested or not. Sonnet's life counts each cell's neighbours with `for dr in 0..3: for dc in 0..3:`,
+and the wrapper around that sum of 8 ran on every pass of the loops around it. A loop inside
+another with a constant count of at most 16 (`for i in 0..3`, `for d in [a, b, c, d]`) now stays as
+written (small_nested; the parser counts the loops around a statement): the loops around it are the
+ones worth spreading over the threads.
+
+| | before | after |
+|---|---|---|
+| bench/llm/v2_vu_sonnet/life.vu, one thread | 0.243G cycles | 0.192G |
+| same, all cores | 104 ms | 65 ms |
+
+Eight programs of bench/mem, lib, workloads, design, examples, round4 and llm change their C; the
+others measured within 1.3% (mandelbrot, render, mbt, Haiku's dijkstra and topo), outputs the same.
+Test 5910: a 3x3 neighbour sum and a sum over a 4-element literal inside two loops, against Python.
+
+bench/llm again, all three models' programs on large inputs against Rust (one thread), after the
+rounds above: Vu ahead on wordfreq, csvsum, lru and brackets for all three (0.36x to 0.91x), roman
+for two (0.83x, 0.89x; Opus's 1.21x); behind on topo (1.12x to 1.22x) and life (1.31x to 1.38x,
+mostly index checks). Sonnet's dijkstra (564x) scans every node for the nearest each round, O(n^2),
+and Opus's bst walks the tree for its height: their algorithms, not Vu's code.
+
 ## lines_of(text) helpers are written in place, so their lines stay views (lru from bench/llm: 183 -> 115 MB)
 
 The programs in bench/llm read their input with a helper: `fn lines_of(text: Str) -> [Str]` whose
