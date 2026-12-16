@@ -6581,9 +6581,17 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }
+/* A site's chunks: the answer for no pass or one in place, the rest out of line. All of it inlined made
+   every function with a parallel sum, map or pipeline too big to be inlined where it's called:
+   bench/mem/rays' nearest(), 40 spheres a call, never split, 1.08G cycles against 0.88G without. */
+VU_ONCE __attribute__((noinline)) int64_t vu_red_nch_s2(vu_rsite *s, int64_t a, int64_t b);
 static inline int64_t vu_red_nch_s(vu_rsite *s, int64_t a, int64_t b) {
-    /* (no pass or one: what vu_red_nch would answer, before it looks at the threads) */
     if (b <= a) return 0;
+    if ((uint64_t)b - (uint64_t)a == 1 && !__atomic_load_n(&s->busy, __ATOMIC_RELAXED)) return 1;
+    return vu_red_nch_s2(s, a, b);
+}
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) int64_t vu_red_nch_s2(vu_rsite *s, int64_t a, int64_t b) {
     if (__builtin_expect(__atomic_load_n(&s->busy, __ATOMIC_RELAXED) != 0, 0)) __atomic_store_n(&s->rec, true, __ATOMIC_RELAXED);
     uint64_t np = (uint64_t)b - (uint64_t)a;
     if (np == 1) return 1;
@@ -6600,6 +6608,7 @@ static inline int64_t vu_red_nch_s(vu_rsite *s, int64_t a, int64_t b) {
     ps->site_np = (int64_t)np;
     return nch;
 }
+#endif
 /* chunk c's first pass of a..b in nch chunks */
 static inline int64_t vu_red_lo(int64_t a, int64_t b, int64_t c, int64_t nch) {
     uint64_t s = (uint64_t)b - (uint64_t)a;

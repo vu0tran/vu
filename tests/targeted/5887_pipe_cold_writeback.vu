@@ -1,0 +1,47 @@
+# attack: a pipeline whose parallel part (and its results' loop) is a function of its own writes back what the loop changes: an optional struct, a count, a list, a var Int and a var map; and a small one inlined
+# expect: output 4288 4288 621 180014 6001 6000 29861 346269 | 29861 | 4288 4288 621 360025 12002 12000 29861 346269 | 29861 | 4288 4288 621 540041 18003 18000 29861 346269 | 29861 | 3505625268557
+type P:
+  a: Int
+  b: Int
+
+fn cost(i: Int) -> Int:
+  var h = i
+  for k in 0..200: h = (h * 1103515245 + 12345) % 2147483648
+  return h
+
+fn scan(n: Int, var acc: Int, var seen: {Int: Int}, var out: [Str]) -> P?:
+  var best: P? = nil
+  var cnt = 0
+  var xs: [Int] = []
+  var bt = 1 << 40
+  for i in 0..n:
+    let c = cost(i)
+    if c % 7 == 0:
+      cnt += 1
+      xs.push(c % 1000)
+    acc += c % 13
+    seen[c % 5] = seen.get(c % 5, 0) + 1
+    if c < bt:
+      bt = c
+      best = P(i, c)
+  let p = best else P(0, 0)
+  out.push("{cnt} {xs.len} {xs[xs.len - 1]} {acc} {seen[0]} {seen[4]} {p.a} {p.b}")
+  return best
+
+fn tiny(ss: [Int]) -> Int:
+  var t = 0
+  for s in ss:
+    let v = cost(s)
+    if v > t: t = v
+  return t
+
+fn main():
+  var acc = 5
+  var seen: {Int: Int} = {}
+  var out: [Str] = []
+  for r in 0..3:
+    if b = scan(30000 + r, &acc, &seen, &out): out.push("{b.a}")
+  var tot = 0
+  for i in 0..2000: tot += tiny([i, i + 1, i + 2])
+  out.push("{tot}")
+  print(" | ".join(out))

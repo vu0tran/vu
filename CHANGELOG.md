@@ -103,10 +103,28 @@ one thread 1.83 -> 0.39 s, ten 0.215 -> 0.099 s, same output; the compiler check
 (1.97G instructions). tests/memo/14_par now expects its `sum_par`, whose body is a par loop, cached
 too (TSan clean).
 
-Found on the way, not changed yet: bench/mem/rays' 40-sphere `nearest` became a parallel pipeline
-that never runs in parallel but makes the function too big to inline into the pixel loop, which lost
-the constant ray origin: 1.08G cycles against 0.88G without parallel maps (Rust 0.88G). life, shapes,
-llist, slice_cmp and tmplist pay 6-30% on one thread the same way, but those gain 1.5-6x on ten.
+### Small functions with a parallel loop are inlined again (bench/mem/rays 18% faster)
+
+bench/mem/rays' `nearest()` (40 spheres a call) became a parallel pipeline that never splits, and the
+function grew too big for clang to inline into the pixel loop, which lost the constant ray origin:
+1.08G cycles against 0.88G with parallel maps off (Rust 0.88G). Three things made it big, each needed:
+- `vu_red_nch_s`, the site's check of whether to split, was inlined whole (atomics, a 128-bit multiply,
+  the pool's state) into every function with a parallel sum, map or pipeline. Now only no pass and one
+  pass are answered in place; the rest is a call (noinline: static, clang inlined it straight back).
+- A pipeline's parallel part, and the loop that takes its results (a second copy of the body), are now
+  a function of their own (cold_else), as a parallel map's already were; it writes back OK and every
+  name the loop's body changes (pp_written, without its own declarations).
+- cold_else copied the caller's locals into its box with memcpy from their addresses, which kept them
+  in memory for the rest of the function (1.28G with the two above). Each now goes through a copy of
+  its own (`{ T vu_t = v; memcpy(box, &vu_t, ...); }`, and back the same way).
+
+rays: one thread 1.083 -> 0.891G cycles, ten 0.360 -> 0.300 s, the same picture. Unchanged (within
+0.3%): life, shapes, llist, slice_cmp, tmplist, spectral-norm (cold_else's first user), nbody,
+mandelbrot, fannkuch, binarytrees, render and bench/lib; sort 3.5% fewer cycles, nsieve 1.9%. Test
+5887: a pipeline's body writing an optional struct, a count, a list, a var Int and a var map, run with
+the parallel part taken (checked with a counter on ten threads: all three calls) and on one thread;
+Python model. Targeted 2095/2095, memo 31/31, run_mt 136/136. (Test mistake: `" | ".join(out)`, not
+`join(out, ...)`.)
 
 Measured (instructions and cycles, macOS, the build before against this one, same output):
 

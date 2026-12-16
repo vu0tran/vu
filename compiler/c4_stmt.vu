@@ -4648,7 +4648,11 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       if isp: base = ct(g, g.vars[v].ty)
       var src = "&" + c
       if isp: src = c + ""
-      ins.push("memcpy(" + cb + " + " + off + ", " + src + ", sizeof(" + base + "));")
+      # (a local's value goes through a copy of its own: its address taken, even only by memcpy, kept
+      # it in memory in the rest of the function, and kept a small function from being inlined:
+      # bench/mem/rays' nearest() 1.28G cycles against 0.89G)
+      if isp: ins.push("memcpy(" + cb + " + " + off + ", " + src + ", sizeof(" + base + "));")
+      else: ins.push("{{ " + base + " vu_t = " + c + "; memcpy(" + cb + " + " + off + ", &vu_t, sizeof(" + base + ")); }}")
       pre.push("    " + base + " vu_cp_" + c + "; memcpy(&vu_cp_" + c + ", vu_cb + " + off + ", sizeof(" + base + "));")
       if isp:
         pre.push("    " + base + " *vu_pp_" + c + " = &vu_cp_" + c + ";")
@@ -4657,7 +4661,8 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       undefs.push("#undef " + c)
       if has_str(n.names, g.vars[v].name):
         post.push("    memcpy(vu_cb + " + off + ", &vu_cp_" + c + ", sizeof(" + base + "));")
-        backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
+        if isp: backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
+        else: backs.push("{{ " + base + " vu_t; memcpy(&vu_t, " + cb + " + " + off + ", sizeof(" + base + ")); " + c + " = vu_t; }}")
       off = off + " + sizeof(" + base + ")"
   g.ncold += 1
   let fname = "fn_vu_cold" + fname_seq(&g)
