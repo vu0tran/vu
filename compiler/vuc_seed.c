@@ -15776,7 +15776,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrInt(M3_StrIn
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrInt) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrInt *d = (ME_M3_StrInt *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrInt), (size_t)c * sizeof(ME_M3_StrInt), (size_t)m->nents * sizeof(ME_M3_StrInt));
         m->ents = d;
         m->cap = c;
@@ -16649,7 +16649,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_CV(M3_StrS
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_CV) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_CV *d = (ME_M3_StrS_CV *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_CV), (size_t)c * sizeof(ME_M3_StrS_CV), (size_t)m->nents * sizeof(ME_M3_StrS_CV));
         m->ents = d;
         m->cap = c;
@@ -17120,7 +17120,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrStr(M3_StrSt
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrStr) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrStr *d = (ME_M3_StrStr *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrStr), (size_t)c * sizeof(ME_M3_StrStr), (size_t)m->nents * sizeof(ME_M3_StrStr));
         m->ents = d;
         m->cap = c;
@@ -17633,7 +17633,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrBool(M3_StrB
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrBool) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrBool *d = (ME_M3_StrBool *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrBool), (size_t)c * sizeof(ME_M3_StrBool), (size_t)m->nents * sizeof(ME_M3_StrBool));
         m->ents = d;
         m->cap = c;
@@ -18104,7 +18104,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Str(M3_Str
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_Str) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrL_Str *d = (ME_M3_StrL_Str *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_Str), (size_t)c * sizeof(ME_M3_StrL_Str), (size_t)m->nents * sizeof(ME_M3_StrL_Str));
         m->ents = d;
         m->cap = c;
@@ -20609,7 +20609,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Int(M3_Str
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_Int) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrL_Int *d = (ME_M3_StrL_Int *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_Int), (size_t)c * sizeof(ME_M3_StrL_Int), (size_t)m->nents * sizeof(ME_M3_StrL_Int));
         m->ents = d;
         m->cap = c;
@@ -20988,7 +20988,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SInfo(M3_S
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_SInfo) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_SInfo *d = (ME_M3_StrS_SInfo *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_SInfo), (size_t)c * sizeof(ME_M3_StrS_SInfo), (size_t)m->nents * sizeof(ME_M3_StrS_SInfo));
         m->ents = d;
         m->cap = c;
@@ -21367,7 +21367,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_EInfo(M3_S
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_EInfo) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_EInfo *d = (ME_M3_StrS_EInfo *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_EInfo), (size_t)c * sizeof(ME_M3_StrS_EInfo), (size_t)m->nents * sizeof(ME_M3_StrS_EInfo));
         m->ents = d;
         m->cap = c;
@@ -21746,7 +21746,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnInfo(M3_
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_FnInfo) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_FnInfo *d = (ME_M3_StrS_FnInfo *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_FnInfo), (size_t)c * sizeof(ME_M3_StrS_FnInfo), (size_t)m->nents * sizeof(ME_M3_StrS_FnInfo));
         m->ents = d;
         m->cap = c;
@@ -22929,7 +22929,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Node(M3_St
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_Node) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_Node *d = (ME_M3_StrS_Node *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_Node), (size_t)c * sizeof(ME_M3_StrS_Node), (size_t)m->nents * sizeof(ME_M3_StrS_Node));
         m->ents = d;
         m->cap = c;
@@ -23308,7 +23308,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Inst(M3_St
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_Inst) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_Inst *d = (ME_M3_StrS_Inst *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_Inst), (size_t)c * sizeof(ME_M3_StrS_Inst), (size_t)m->nents * sizeof(ME_M3_StrS_Inst));
         m->ents = d;
         m->cap = c;
@@ -26606,7 +26606,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IFn(M3_Str
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_IFn) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_IFn *d = (ME_M3_StrS_IFn *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_IFn), (size_t)c * sizeof(ME_M3_StrS_IFn), (size_t)m->nents * sizeof(ME_M3_StrS_IFn));
         m->ents = d;
         m->cap = c;
@@ -28092,7 +28092,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IV(M3_StrS
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_IV) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_IV *d = (ME_M3_StrS_IV *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_IV), (size_t)c * sizeof(ME_M3_StrS_IV), (size_t)m->nents * sizeof(ME_M3_StrS_IV));
         m->ents = d;
         m->cap = c;
@@ -30516,7 +30516,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_RIdx(M3_St
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_RIdx) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_RIdx *d = (ME_M3_StrS_RIdx *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_RIdx), (size_t)c * sizeof(ME_M3_StrS_RIdx), (size_t)m->nents * sizeof(ME_M3_StrS_RIdx));
         m->ents = d;
         m->cap = c;
@@ -34062,7 +34062,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_VRange(M3_
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_VRange) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_VRange *d = (ME_M3_StrS_VRange *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_VRange), (size_t)c * sizeof(ME_M3_StrS_VRange), (size_t)m->nents * sizeof(ME_M3_StrS_VRange));
         m->ents = d;
         m->cap = c;
@@ -36183,7 +36183,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_S_IndexEnt
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_S_IndexEntry) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrL_S_IndexEntry *d = (ME_M3_StrL_S_IndexEntry *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_S_IndexEntry), (size_t)c * sizeof(ME_M3_StrL_S_IndexEntry), (size_t)m->nents * sizeof(ME_M3_StrL_S_IndexEntry));
         m->ents = d;
         m->cap = c;
@@ -38304,7 +38304,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnReg(M3_S
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrS_FnReg) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_M3_StrS_FnReg *d = (ME_M3_StrS_FnReg *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrS_FnReg), (size_t)c * sizeof(ME_M3_StrS_FnReg), (size_t)m->nents * sizeof(ME_M3_StrS_FnReg));
         m->ents = d;
         m->cap = c;
@@ -180186,4 +180186,4 @@ VU_FN VU_CLONE void fn_spare_collect(T_G *restrict v_g, T_Node *restrict v_body,
     #line 18799 "vuc.vu"
     }
 }
-#include "vuc_seed_tail.h" /* 1194672165 */
+#include "vuc_seed_tail.h" /* 2394637731 */

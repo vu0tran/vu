@@ -122,7 +122,7 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_@@M@@(@@M@@ *m, @@
     if (m->nents == m->cap) {
         if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_@@M@@) / 2)) vu_oom();
         /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
-        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
         ME_@@M@@ *d = (ME_@@M@@ *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_@@M@@), (size_t)c * sizeof(ME_@@M@@), (size_t)m->nents * sizeof(ME_@@M@@));
         m->ents = d;
         m->cap = c;

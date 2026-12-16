@@ -1,0 +1,19 @@
+# attack: Str-key maps grown across each step of their entries' room (4, 8, 12, 18), with removals and re-inserts
+# expect: output 423421647
+fn main():
+  var tot = 0
+  for n in 0..21:
+    var m: {Str: Int} = {}
+    for j in 0..n: m["key{j}"] = j * 7 + n
+    var j = 0
+    while j < n:
+      m.remove("key{j}")
+      j += 3
+    j = 0
+    while j < n:
+      m["new{j}"] = j
+      j += 2
+    var s = m.len * 1000
+    for k, v in m: s += v * k.len
+    tot = tot * 31 % 1000000007 + s
+  print("{tot}")

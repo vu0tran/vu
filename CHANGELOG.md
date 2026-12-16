@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Small Str-key maps grow 4, 8, 12 entries (a 289 MB JSON tree: 2378 -> 2166 MB)
+
+A `{Str: V}` map's entries grew from room for 4 straight to 12, so a map of 5 to 8 entries (a JSON
+object, a record read into a map) held room for 12: 768 bytes of entries for `{Str: Json}` where 8
+take 512. They now grow 4, 8, 12, then by half as before (rt/map_sc.c, map_so.c).
+
+| | before | after |
+|---|---|---|
+| examples/json.vu on a generated 289 MB document (tests/json/gen.py 400000 7), peak | 2378 MB | 2166 MB |
+| same, cycles | 6.87G | 6.71G |
+| 1M maps of 6 entries `{Str: Int}`, peak | 792 MB | 639 MB |
+| same, cycles | 0.876G | 0.721G |
+
+For comparison, Go's encoding/json (bench/json/go) on the same document: 20.0G cycles, 1853 MB. The
+rest of a small object's 416 bytes is the map's 128-byte header and its keys' 64-byte chunk: not
+changed here. A scan of the benchmarks (bench/mem, lib, workloads, design; one thread) found no
+change in cycles or memory past noise. Test 5898: maps grown across each step, with removals and
+re-inserts (Python model).
+
 ## Sums over a list passed to a function are checked once, not per element (2x; 2.2-5.3x on big lists of small numbers)
 
 A big `[Int]` whose values fit in 1, 2 or 4 bytes is kept that narrow, and a loop that reads it is
