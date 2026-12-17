@@ -1,0 +1,8 @@
+# attack: a Str var kept as a view of its text assigned a slice out of range: the panic at the assignment, as written
+# expect: panic slice 0..9 out of bounds
+fn main():
+  let text = "abc" + "d"
+  var body = text
+  if text.len > 2:
+    body = text[0..9]
+  print("{body.len}")

@@ -1,0 +1,24 @@
+# attack: a function's copy for the closure it's given (kspec) gets its loops' copies by list width; sums there widen one step at a time, several at once, and to the largest Int, read back by the next width's inline way
+# expect: output -4132116602528366587 807767064843987856 -1930044300541055488 66617060895314688 -7934387554215846160 9223372036854775807
+fn group(xs: [Int], key: fn(Int) -> Int, val: fn(Int) -> Int, m: Int) -> Int:
+  var sums = [0] * m
+  for x in xs:
+    let j = key(x)
+    sums[j] += val(x)
+  var chk = 0
+  for j in 0..m:
+    chk = chk *% 1000003 +% sums[j]
+  return chk
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..20000:
+    xs.push(i)
+  var out = ""
+  out += "{group(xs, fn(x) => x % 7, fn(x) => x % 3, 7)} "
+  out += "{group(xs, fn(x) => x % 1000, fn(x) => x, 1000)} "
+  out += "{group(xs, fn(x) => x % 5, fn(x) => x * 100000, 5)} "
+  out += "{group(xs, fn(x) => x % 3, fn(x) => 4611686018427387 if x < 3 else 1, 3)} "
+  out += "{group(xs, fn(x) => x % 4, fn(x) => 0 - x, 4)} "
+  out += "{group(xs, fn(x) => 0, fn(x) => 1 if x < 19999 else 9223372036854755808, 1)}"
+  print(out)
