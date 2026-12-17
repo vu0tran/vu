@@ -1,0 +1,34 @@
+# attack: a split kept as places after a helper written in place: its truncate, the text read by len and endswith, a piece split again and its pieces kept, and a var split changed otherwise (not rewritten)
+# expect: output 0/1/2/3/4/3/ 0 1 abc 2 8
+fn lines_of(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  if text.len == 0 or text.endswith("\n"):
+    ls.truncate(ls.len - 1)
+  return ls
+
+fn words_kept(src: Str) -> [Str]:
+  let text = src + ""
+  let ls = lines_of(text)
+  var out: [Str] = []
+  for r in 0..ls.len:
+    let p = ls[r].split()
+    if p.len > 1: out.push(p[1])
+  return out
+
+fn pushed(src: Str) -> Int:
+  let text = src + ""
+  var ls = text.split(",")
+  ls.push("extra")
+  return ls.len + ls[ls.len - 1].len
+
+fn main():
+  var t = ""
+  for i in 0..5: t += "put {i} {i * i}\n"
+  t += "\nget 3\n"
+  let w = words_kept(t)
+  var s = ""
+  for x in w: s += x + "/"
+  let e = lines_of("")
+  let one = lines_of("abc")
+  let two = lines_of("a\n\n")
+  print("{s} {e.len} {one.len} {one[0]} {two.len} {pushed("a,b")}")

@@ -1,0 +1,44 @@
+# attack: a Str var holding its text or a slice of it, then only read, kept as a view: if/else assignments, the whole text back, reads by methods, ==, +, a list var the same way, and vars passed on or changed after (not rewritten)
+# expect: output [a][bb] [x] BCXYZ|bcxyz!|false|5 AB|ab!|false|2 QQXYZ|qqxyz!|true|5 E|e!|false|1 2 5 h?
+fn trimmed(src: Str) -> Str:
+  let text = src + ""
+  var body = text
+  if text.endswith("\n"):
+    body = text[0..text.len - 1]
+  var out = ""
+  for line in body.split("\n"):
+    out += "[" + line + "]"
+  return out
+
+fn pick(src: Str, k: Int) -> Str:
+  let text = src + "xyz"
+  var b = text
+  if k == 1:
+    b = text[1..text.len]
+  elif k == 2:
+    b = text[0..2]
+    if text.startswith("q"):
+      b = text
+  else:
+    b = text[k..k + 1]
+  let same = b == text
+  return b.upper() + "|" + (b + "!") + "|{same}|{b.len}"
+
+fn lst(n: Int) -> Int:
+  let xs = [1, 2, 3, 4, 5]
+  var ys = xs
+  if n > 0:
+    ys = xs[1..n]
+  return ys.len
+
+fn passed(src: Str) -> Str:
+  let text = src + ""
+  var b = text
+  b = text[0..1]
+  return keep(b)
+
+fn keep(own s: Str) -> Str:
+  return s + "?"
+
+fn main():
+  print("{trimmed("a\nbb\n")} {trimmed("x")} {pick("abc", 1)} {pick("abc", 2)} {pick("qq", 2)} {pick("abcdef", 4)} {lst(3)} {lst(0)} {passed("hello")}")

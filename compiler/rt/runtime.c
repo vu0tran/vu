@@ -4571,6 +4571,21 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
+/* A piece of s as its place in it (spl_inline in the compiler): start << 32 | length when the start is
+   under 2^31 and the length under 2^32, else the start alone with the top bit set, the end found again
+   when it's asked for (vu_span_hi: a text of 2 GB or more) */
+static inline int64_t vu_span_pack(const vu_str *s, vu_str p) {
+    uint64_t a = p.data && s->data ? (uint64_t)(p.data - s->data) : 0;
+    if (a < ((uint64_t)1 << 31) && (uint64_t)p.len < ((uint64_t)1 << 32)) return (int64_t)(a << 32 | (uint64_t)p.len);
+    return (int64_t)(a | ((uint64_t)1 << 63));
+}
+static inline int64_t vu_span_lo(int64_t x) { return x >= 0 ? (int64_t)((uint64_t)x >> 32) : (int64_t)((uint64_t)x & INT64_MAX); }
+static inline int64_t vu_span_hi(const vu_str *s, const vu_str *sep, int64_t x) {
+    if (__builtin_expect(x >= 0, 1)) return (int64_t)((uint64_t)x >> 32) + (int64_t)((uint64_t)x & 0xffffffffu);
+    int64_t a = (int64_t)((uint64_t)x & INT64_MAX);
+    if (!sep) return vu_ws_skip(s->data, a, s->len, false);
+    return vu_split_end(s, sep, a);
+}
 /* A literal index needs only one field. Scan to the end on a
    miss so the bounds diagnostic still reports the exact list length. */
 static vu_str vu_split_at_view(const vu_str *s, const vu_str *sep, int64_t index, int line, int index_line) {
@@ -5096,7 +5111,9 @@ __attribute__((noinline)) VU_ONCE unsigned vu_nset_slow(vu_nl *l, unsigned w, in
    way while the list still has width k (one test, which a widening store or push makes fail for the
    rest of the loop), else the general one. */
 static inline __attribute__((always_inline)) int64_t vu_natk(const void *p, unsigned w, unsigned k, int64_t i) {
-    return __builtin_expect(w == k, 1) ? vu_nat(p, k, i) : vu_nat(p, w, i);
+    if (__builtin_expect(w == k, 1)) return vu_nat(p, k, i);
+    if (k < 3 && w == k + 1) return vu_nat(p, k + 1, i);
+    return vu_nat(p, w, i);
 }
 static inline __attribute__((always_inline)) int64_t vu_ngetk(const vu_nl *l, unsigned w, unsigned k, int64_t i, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
@@ -5104,6 +5121,10 @@ static inline __attribute__((always_inline)) int64_t vu_ngetk(const vu_nl *l, un
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk_u(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v) {
     if (__builtin_expect(w == k && vu_nfits(v, k), 1)) { vu_nput(l->p, k, i, v); return k; }
+    /* (and the next width inline: a widening store makes it the list's width for the rest of the loop,
+       usually one step up, as sums grow, and each store out of line then cost a call: bench/intent
+       groupsum_intent with 2M keys, vu_nset_slow a fifth of its time) */
+    if (k < 3 && __builtin_expect(w == k + 1 && vu_nfits(v, k + 1), 1)) { vu_nput(l->p, k + 1, i, v); return k + 1; }
     return VU_NL_OUT(l, vu_nset_slow(&vu_lc_, w, i, v));
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v, int line) {

@@ -93,8 +93,8 @@ fn place_at(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
-      if e.kids[0].k == "name" and e.kids[1].k == "name" and g.known_ents.len > 0:
-        let want = "{b.root}|" + e.kids[1].name + "|"
+      if e.kids[0].k == "name" and g.known_ents.len > 0 and key_chain(e.kids[1]) != "":
+        let want = "{b.root}|" + key_chain(e.kids[1]) + "|"
         for ke in g.known_ents:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
       let pe = pf_ptr(g, e.kids[0], e.kids[1])

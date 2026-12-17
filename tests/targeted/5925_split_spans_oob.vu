@@ -1,0 +1,9 @@
+# attack: a split kept as places indexed past its end: the same panic as the list of pieces
+# expect: panic index 3 out of bounds
+fn main():
+  let text = "a b " + "c"
+  let t = text.split()
+  var i = 0
+  while i < 4:
+    print(t[i])
+    i += 1

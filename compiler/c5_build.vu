@@ -3734,7 +3734,9 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.np_nid = nid
   # (nl 1: the narrow lists' part, which stops where the budget is spent; 2: a part whose functions'
   # narrow lists are taken from it only after that, as in order, with nothing left: nl_versions)
-  if nl == 2: w.nl_prog_copies = NL_PROG_COPIES
+  if nl == 2:
+    w.nl_prog_copies = NL_PROG_COPIES
+    w.nl_ks_copies = NL_KS_COPIES
   var r = PBRes([], [], [], [])
   let l0 = pb_lens(w)
   r.ln.push(copy_ints(l0))
@@ -3748,7 +3750,7 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
       w.pre_of[name] = 0
     gen_entry(&w, items, name)
     r.ln.push(pb_lens(w))
-    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES: break
+    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES and w.nl_ks_copies >= NL_KS_COPIES: break
   # (the maps' new keys: a map keeps its keys in the order they came)
   var a: [Str] = []
   var i = 0
@@ -3923,7 +3925,9 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   for k in 0..npt:
     let w = rs[k].ws[0]
     if w.synth < g.synth: g.synth = w.synth
-    if k == np: g.nl_prog_copies = w.nl_prog_copies
+    if k == np:
+      g.nl_prog_copies = w.nl_prog_copies
+      g.nl_ks_copies = w.nl_ks_copies
     # (only whether there are any is read)
     g.nl_n = max(g.nl_n, w.nl_n)
     g.ffi_marks = max(g.ffi_marks, w.ffi_marks)
@@ -5707,6 +5711,330 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 # loop, or a pipeline around it, then the parallel version): those read the list by index, and the
 # list is what this rewrite does away with. (Haiku's csvsum: a pipeline over the rows' parse took 0.11 s
 # instead of 0.12 s and 139 MB instead of 53, the results of all 1M calls kept; streamed, 30 MB.)
+# A list of a text's pieces only indexed and measured, `let t = T.split(SEP)` (or on whitespace), then
+# t[i] and t.len and nothing else: the pieces' places in T instead, one Int each (start << 32 | length,
+# spans__make), t[i] the slice of T they give. A piece as a string is 24 bytes: the tokens of
+# bench/llm's dijkstra (3M) were 72 MB of its 114; Rust reads them one at a time.
+#   let t__P{id} = spans__make(T[, SEP])
+#   t[e]   ->  T[spans__lo(t__P[e])..spans__hi(T, t__P[e][, SEP])]
+#   t.len  ->  t__P.len
+# A var's only change may be t.truncate(n) (lines_of in bench/llm's lru, written in place by
+# lsh_inline), then of the places. T must not be named after the split (moved or changed, the places would point at nothing), e only
+# names, numbers and arithmetic (it's computed twice), T read only by len, endswith, startswith, find and count, and no function named split may exist (x.split()
+# would be it for a type that has no split of its own).
+fn spl_inline(var g: G, var items: [Node]):
+  if g.workload_off: return
+  for it in items:
+    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1])
+
+fn spl_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: spl_block(&g, &b.kids[j])
+  if b.k != "block": return
+  for i in 0..b.kids.len: spl_at(&g, &b, i)
+
+fn spl_line(var e: Node, line: Int):
+  e.line = line
+  for i in 0..e.kids.len: spl_line(&e.kids[i], line)
+
+fn spl_rename(var e: Node, from: Str, to: Str):
+  if e.k == "name" and e.name == from: e.name = to + ""
+  for i in 0..e.kids.len: spl_rename(&e.kids[i], from, to)
+
+# (an index computed twice: names, numbers, + - * and .len of a name)
+fn spl_pure(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name": return true
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*") and e.kids.len == 2: return spl_pure(e.kids[0]) and spl_pure(e.kids[1])
+  return false
+
+# (every mention of t an index read t[e] or t.len; T, shadowing and closures not at all)
+fn spl_uses_ok(e: Node, t: Str, tx: Str, tr: Bool) -> Bool:
+  # (a var's only change: t.truncate(n), of the places)
+  if tr and e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "truncate" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == t and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1: return spl_uses_ok(e.kids[1].kids[0], t, tx, tr)
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == t or e.name2 == t or e.name == tx or e.name2 == tx): return false
+  if (e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt") and (lfl_names(e, t) or lfl_names(e, tx)): return false
+  # (T only read, by a method that can't change or keep it)
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == tx and tx != "" and e.name in ["len", "endswith", "startswith", "find", "count"]: return true
+  if e.k == "name": return e.name != t and e.name != tx
+  if e.k == "assign" and e.kids.len > 0 and lfl_names(e.kids[0], t): return false
+  if e.k == "ref" and lfl_names(e, t): return false
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t: return spl_pure(e.kids[1]) and spl_uses_ok(e.kids[1], t, tx, tr)
+  if hdr_is_len(e, t): return true
+  for x in e.kids:
+    if not spl_uses_ok(x, t, tx, tr): return false
+  return true
+
+fn spl_zero(var e: Node):
+  e.id = 0
+  for i in 0..e.kids.len: spl_zero(&e.kids[i])
+
+fn spl_call(f: Str, args: [Node], line: Int) -> Node:
+  var c = anode("call", line)
+  c.kids.push(an(f, line))
+  for a in args:
+    var ar = anode("arg", line)
+    ar.kids.push(copy_node(a))
+    c.kids.push(ar)
+  return c
+
+fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, base: Int):
+  # (let p = t[e].split(...): the piece named first, a view of T (str_slice_let), so p's pieces are
+  # views too (split_let), as they were of the list's element; split on the slice itself, a value,
+  # copied it and every piece: bench/llm's lru, 0.636G -> 0.792G)
+  if e.k == "block":
+    var nk: [Node] = []
+    for x in e.kids:
+      if x.k == "let" and not x.flag and x.kids.len == 1 and x.kids[0].k == "call" and x.kids[0].kids.len >= 1 and x.kids[0].kids[0].k == "field" and x.kids[0].kids[0].name == "split" and x.kids[0].kids[0].kids.len == 1:
+        let r = x.kids[0].kids[0].kids[0]
+        if r.k == "index" and r.kids.len == 2 and r.kids[0].k == "name" and r.kids[0].name == t:
+          # (named by the rewrite's number and the line's place after the split, not the let's id: ids
+          # shift with every line added above, and a name in the C that changes rebuilds its part,
+          # tests/run_split.sh's optimized rebuilds)
+          let vn = replace_all(pn, "spans__P", "spans__V") + "_{x.line - base}"
+          nk.push(alet(vn, false, r, x.line))
+          var y = copy_node(x)
+          y.kids[0].kids[0].kids[0] = an(vn, x.line)
+          nk.push(y)
+          continue
+      nk.push(copy_node(x))
+    e.kids = nk
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t:
+    let line = e.line
+    var ix = copy_node(e.kids[1])
+    spl_replace(&ix, t, tx, pn, sep, has_sep, base)
+    spl_zero(&ix)
+    var at = anode("index", line)
+    at.kids.push(an(pn, line))
+    at.kids.push(ix)
+    var sp = copy_node(sep)
+    spl_zero(&sp)
+    var ha = [an(tx, line), copy_node(at)]
+    if has_sep: ha.push(sp)
+    var sl = anode("slice", line)
+    sl.kids.push(an(tx, line))
+    sl.kids.push(spl_call("spans__lo", [at], line))
+    sl.kids.push(spl_call("spans__hi", ha, line))
+    e = sl
+    return
+  if hdr_is_len(e, t):
+    e.kids[0].name = pn + ""
+    return
+  if e.k == "field" and e.name == "truncate" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == t:
+    e.kids[0].name = pn + ""
+    return
+  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, base)
+
+fn spl_at(var g: G, var b: Node, i: Int):
+  let st = copy_node(b.kids[i])
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
+  var e = copy_node(st.kids[0])
+  if not (e.k == "call" and e.kids.len >= 1 and e.kids.len <= 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"): return
+  var has_sep = false
+  var sep = anode("str", st.line)
+  if e.kids.len == 2:
+    if not (e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1): return
+    sep = copy_node(e.kids[1].kids[0])
+    if not (sep.k == "str" and all_text(sep) and text_of(sep) != ""): return
+    has_sep = true
+  let t = st.name + ""
+  let tx = e.kids[0].kids[0].name + ""
+  if t == tx or tx.startswith("lines__") or tx.startswith("parmap__") or tx.startswith("parpipe__"): return
+  var used = false
+  for k in i + 1..b.kids.len:
+    if not spl_uses_ok(b.kids[k], t, tx, st.flag): return
+    if lfl_names(b.kids[k], t): used = true
+  if not used: return
+  let id = g.lfl_n
+  g.lfl_n += 1
+  let pn = "spans__P{id}"
+  var ma = [an(tx, st.line)]
+  var sp = copy_node(sep)
+  spl_zero(&sp)
+  if has_sep: ma.push(sp)
+  var nl = alet(pn, st.flag, spl_call("spans__make", ma, st.line), st.line)
+  hdr_ids(&g, &nl)
+  if st.kids[0].id in g.lsh_ids: g.lsh_ids[nl.kids[0].id] = true
+  b.kids[i] = nl
+  for k in i + 1..b.kids.len:
+    var x = copy_node(b.kids[k])
+    spl_replace(&x, t, tx, pn, sep, has_sep, st.line)
+    hdr_ids(&g, &x)
+    b.kids[k] = x
+
+# A Str var that only ever holds T or a slice of it, then is only read:
+#   var body = text
+#   if text.endswith("\n"): body = text[0..text.len - 1]
+#   for line in body.split("\n"): ...
+# keeps where its bytes start and end in T instead, and is a view of T from where it's first read
+# (str_slice_let), not a copy: bench/llm's brackets (Haiku's) copied its 24 MB input twice.
+#   var B = T            ->  var view__A{id} = 0; var view__B{id} = T.len
+#   B = T                ->  view__A{id} = 0; view__B{id} = T.len
+#   B = T[x..y]          ->  let view__C{n} = T[x..y]   (the bounds checked there, nothing copied)
+#                            view__A{id} = x; view__B{id} = y
+#   (first read)         ->  let B = T[view__A{id}..view__B{id}]
+# The assignments are statements of the block or of ifs in it, x and y names, numbers and arithmetic;
+# T is named otherwise only by len, endswith, startswith, find and count, anywhere after the var; B
+# after its first read only as the receiver of a method that only reads (a list's pop() would change
+# the view: the compiler's own `var todo = roots`) or a side of == != < > +.
+fn vsl_inline(var g: G, var items: [Node]):
+  if g.workload_off: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: vsl_block(&g, &items[i].kids[1])
+
+fn vsl_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: vsl_block(&g, &b.kids[j])
+  if b.k != "block": return
+  var i = 0
+  while i < b.kids.len:
+    vsl_at(&g, &b, i)
+    i += 1
+
+# (T read: as the receiver of a method that can't change or keep it)
+fn vsl_tread(e: Node, tx: Str) -> Bool:
+  return e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == tx and e.name in ["len", "endswith", "startswith", "find", "count"]
+
+fn vsl_t_ok(e: Node, tx: Str) -> Bool:
+  if vsl_tread(e, tx): return true
+  if e.k == "name": return e.name != tx
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == tx or e.name2 == tx): return false
+  for x in e.kids:
+    if not vsl_t_ok(x, tx): return false
+  return true
+
+# (an assignment to B of T or T[x..y]: 1 whole, 2 a slice, 0 not one)
+fn vsl_asg(e: Node, bn: Str, tx: Str) -> Int:
+  if not (e.k == "assign" and e.op == "=" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == bn): return 0
+  let r = e.kids[1]
+  if r.k == "name" and r.name == tx: return 1
+  if r.k == "slice" and r.kids.len == 3 and r.kids[0].k == "name" and r.kids[0].name == tx and vsl_bound(r.kids[1], tx) and vsl_bound(r.kids[2], tx): return 2
+  return 0
+
+fn vsl_bound(e: Node, tx: Str) -> Bool:
+  if vsl_tread(e, tx) and e.name == "len": return true
+  if e.k == "name": return e.name != tx
+  if e.k == "int": return true
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*") and e.kids.len == 2: return vsl_bound(e.kids[0], tx) and vsl_bound(e.kids[1], tx)
+  return false
+
+# (before B is read: statements that don't name B, its assignments, and ifs of those)
+fn vsl_pre(e: Node, bn: Str, tx: Str) -> Bool:
+  if not lfl_names(e, bn): return vsl_t_ok(e, tx)
+  if vsl_asg(e, bn, tx) > 0: return true
+  if e.k == "if" and e.op == "" and e.kids.len >= 2:
+    for k in 0..e.kids.len:
+      let c = e.kids[k]
+      if c.k == "block":
+        for x in c.kids:
+          if not vsl_pre(x, bn, tx): return false
+      elif lfl_names(c, bn) or not vsl_t_ok(c, tx): return false
+    return true
+  return false
+
+# (after: B a method's receiver or a side of a comparison or +)
+fn vsl_reads(e: Node, bn: Str) -> Bool:
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == bn or e.name2 == bn): return false
+  if (e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt") and lfl_names(e, bn): return false
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == bn: return e.name in ["len", "split", "find", "rfind", "count", "startswith", "endswith", "strip", "lstrip", "rstrip", "lower", "upper", "replace", "lines", "chars"]
+  if e.k == "bin" and (e.op == "==" or e.op == "!=" or e.op == "<" or e.op == ">" or e.op == "+") and e.kids.len == 2:
+    for x in e.kids:
+      if not (x.k == "name" and x.name == bn) and not vsl_reads(x, bn): return false
+    return true
+  if e.k == "name": return e.name != bn
+  for x in e.kids:
+    if not vsl_reads(x, bn): return false
+  return true
+
+fn vsl_rw(var g: G, e: Node, bn: Str, tx: Str, an_: Str, bn_: Str) -> [Node]:
+  let line = e.line
+  var out: [Node] = []
+  let k = vsl_asg(e, bn, tx)
+  if k == 1:
+    out.push(aasg("=", an(an_, line), ai(0, line), line))
+    var ln = anode("field", line)
+    ln.name = "len"
+    ln.kids.push(an(tx, line))
+    out.push(aasg("=", an(bn_, line), ln, line))
+    return out
+  if k == 2:
+    let r = e.kids[1]
+    g.lfl_n += 1
+    out.push(alet("view__C{g.lfl_n}", false, r, line))
+    out.push(aasg("=", an(an_, line), r.kids[1], line))
+    out.push(aasg("=", an(bn_, line), r.kids[2], line))
+    return out
+  var c = copy_node(e)
+  if c.k == "if":
+    for j in 0..c.kids.len:
+      if c.kids[j].k == "block":
+        var nb: [Node] = []
+        for x in c.kids[j].kids:
+          for y in vsl_rw(&g, x, bn, tx, an_, bn_): nb.push(copy_node(y))
+        c.kids[j].kids = nb
+  out.push(c)
+  return out
+
+fn vsl_at(var g: G, var b: Node, i: Int):
+  let st = copy_node(b.kids[i])
+  if st.k != "let" or not st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "Str") or st.name == "": return
+  if st.kids[0].k != "name": return
+  let bn = st.name + ""
+  let tx = st.kids[0].name + ""
+  if bn == tx: return
+  # (up to the first read, B's assignments; from it, reads only)
+  var f = i + 1
+  while f < b.kids.len and vsl_pre(b.kids[f], bn, tx) and (lfl_names(b.kids[f], bn) or not lfl_names(b.kids[f], bn)):
+    if lfl_names(b.kids[f], bn) and not vsl_assigns_only(b.kids[f], bn, tx): break
+    f += 1
+  if f >= b.kids.len or not lfl_names(b.kids[f], bn): return
+  # (a slice assigned somewhere, or there's nothing to save)
+  var sliced = false
+  for k in i + 1..f:
+    if vsl_has_slice(b.kids[k], bn, tx): sliced = true
+  if not sliced: return
+  for k in f..b.kids.len:
+    if not vsl_reads(b.kids[k], bn) or not vsl_t_ok(b.kids[k], tx) or lt_assigns(b.kids[k], bn): return
+  let id = g.lfl_n
+  g.lfl_n += 1
+  let an_ = "view__A{id}"
+  let bn_ = "view__B{id}"
+  var out: [Node] = []
+  for k in 0..i: out.push(copy_node(b.kids[k]))
+  var ln = anode("field", st.line)
+  ln.name = "len"
+  ln.kids.push(an(tx, st.line))
+  out.push(alet(an_, true, ai(0, st.line), st.line))
+  out.push(alet(bn_, true, ln, st.line))
+  for k in i + 1..f:
+    for y in vsl_rw(&g, b.kids[k], bn, tx, an_, bn_): out.push(copy_node(y))
+  var sl = anode("slice", b.kids[f].line)
+  sl.kids.push(an(tx, b.kids[f].line))
+  sl.kids.push(an(an_, b.kids[f].line))
+  sl.kids.push(an(bn_, b.kids[f].line))
+  out.push(alet(bn, false, sl, b.kids[f].line))
+  for k in f..b.kids.len: out.push(copy_node(b.kids[k]))
+  for k in 0..out.len:
+    if k >= i: hdr_ids(&g, &out[k])
+  b.kids = out
+
+fn vsl_has_slice(e: Node, bn: Str, tx: Str) -> Bool:
+  if vsl_asg(e, bn, tx) == 2: return true
+  for x in e.kids:
+    if vsl_has_slice(x, bn, tx): return true
+  return false
+
+# (a statement naming B only to assign it: itself one, or an if of those)
+fn vsl_assigns_only(e: Node, bn: Str, tx: Str) -> Bool:
+  if vsl_asg(e, bn, tx) > 0: return true
+  if e.k != "if" or e.op != "": return false
+  for c in e.kids:
+    if c.k == "block":
+      for x in c.kids:
+        if lfl_names(x, bn) and not vsl_assigns_only(x, bn, tx): return false
+    elif lfl_names(c, bn): return false
+  return true
+
 fn hdr_unwrap(e: Node) -> Node:
   if e.k == "if" and e.op == "parmap" and e.kids.len >= 2 and e.kids[1].k == "block" and e.kids[1].kids.len == 1: return hdr_unwrap(e.kids[1].kids[0])
   return copy_node(e)
@@ -5714,7 +6042,7 @@ fn hdr_unwrap(e: Node) -> Node:
 # Fresh ids for what the rewrite made (id 0, or a second copy of the separator's literal); what it
 # moved keeps its ids, which other passes have keyed (lsh_ids)
 fn hdr_ids(var g: G, var e: Node):
-  if e.k == "let" and e.name.startswith("lines__"):
+  if e.k == "let" and (e.name.startswith("lines__") or e.name.startswith("spans__") or e.name.startswith("view__")):
     renumber(&g, &e)
     return
   if e.id == 0:
@@ -6378,6 +6706,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   lsh_inline(&g, &items)
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
+  spl_inline(&g, &items)
+  vsl_inline(&g, &items)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
@@ -6424,6 +6754,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       lsh_inline(&g2, &items2)
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)
+      spl_inline(&g2, &items2)
+      vsl_inline(&g2, &items2)
       autopar_info(&g2, items2)
       collect(&g2, items2)
       clines = build(&g2, items2)

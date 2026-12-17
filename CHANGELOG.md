@@ -35,7 +35,7 @@ and inlined the per-field checks. The device selector initially missed
 indented markers and programs using Vu's own worker pool. It now finds
 both and keeps the native pool ABI.
 
-The next round found no mismatch in tests 5931–5941 and 5895, 120
+The next round found no mismatch in tests 5935–5945 and 5895, 120
 comparisons of key distributions, sizes and sort directions, or 30,000
 JSON inputs compared to the ordinary decoder, including sanitizer runs.
 GCC 14 audited the generated C. Forced host execution of the OpenMP
@@ -71,6 +71,132 @@ difference was within noise. Second round found no discrepancy in six
 targeted tests and 15,000 JSON comparisons against ordinary decoding,
 including malformed input. Checked promotion and edits with a recording
 C compiler. No universal speedup is implied.
+## `if r.key in m:` then m[r.key] is one lookup for a field key too (join over scattered keys -15%)
+
+The fusion of `if k in m:` with the m[k] in its block (in_fusion, c4_stmt.vu: one mfindv, the entry
+read through its pointer) took only a variable for k. Now k may be a chain of fields of one that
+isn't mutable (a let, a loop's element): `for row in rows: if row.key in ws: sum += ws[row.key] *
+row.val`. bench/intent/join (10M rows, 1M dimension rows, cycles, best of three): keys over 44 bits
+0.677G -> 0.578G, keys in 0..2M 0.301G -> 0.298G.
+
+Attack: 5934 (a field key, a nested one, a Str one, m[k] changed in the block, else branches, missing
+keys, a var root reassigned in the block, which isn't fused; against Python).
+
+## A function's copy for its closures gets loop copies by list width; the next width stored inline (groupsum_intent 2.3x)
+
+std/data.sum_by's copy for the closures main gives it (kspec) ran its loops over its narrow lists
+testing each element's width: the program's budget of loop copies by width (nl_versions,
+NL_PROG_COPIES) had gone to the function itself, first in the queue but never called once every call
+went to the copy (the C compiler drops it). Copies for closures now have a budget of their own, as
+large (NL_KS_COPIES, 64). Without one, std/data's tests made 49-63% more C (150 copies in
+1081_data_shapes), and their builds took over a minute on CI's gcc; with it, 7-8% more.
+And in a loop's copy for width k, a store or read at width k + 1, which a widening store makes the
+list's width for the rest of the loop (sums grow), is inline too, not a call (vu_nset_slow had a
+fifth of the time with 2M keys).
+
+bench/intent groupsum_intent (10M rows, cycles, best of three): 1,000 keys 0.152G -> 0.102G, 2M keys
+0.183G -> 0.189G, 2M keys over 44 bits 0.488G -> 0.438G; without the inline next width the 2M-key case
+was 0.216G. Less the rows' generation, 1,000 keys: 0.030 s -> 0.013 s (best C 0.011 s). fannkuch,
+graph and vm the same; the C compiler's time on fannkuch 1.43 -> 1.67 s, graph and vm the same; vlint's
+and vtsc's C 1% larger.
+
+Attack: 5933 (sums in copies for six closures widening one width at a time, several at once and to the
+largest Int, read back at the next width; against Python).
+
+## A Str var that only holds its text or a slice of it, then is only read, is a view (Haiku's brackets 49 -> 26 MB)
+
+`var body = text` / `if text.endswith("\n"): body = text[0..text.len - 1]` / `for line in body.split("\n")`
+copied the text twice (the var, then the slice). Now (vsl_inline, c5_build.vu) such a var keeps where
+its bytes start and end in the text, each slice assigned is checked where it's written (a `let` of it,
+a view, nothing copied), and from its first read it's a view of the text. It applies when the
+assignments are the block's statements or in its ifs, their bounds names, numbers and arithmetic, the
+text otherwise only read by len, endswith, startswith, find or count, and the var after its first read
+only the receiver of a method that only reads, or a side of == != < > +.
+
+Haiku's brackets (bench/llm, 24 MB of input): 0.274G, 49 MB -> 0.261G, 26 MB (Rust 0.333G, 27 MB).
+
+Attack: 5928 (if/elif/else assignments, the whole text assigned back, an inner if, reads by methods,
+== and +, a list var the same way, a var given to an own parameter: not rewritten; against Python),
+5929 (a slice out of range: the panic at the assignment's line, as written). Found: the first version
+took the compiler's own `var todo = roots` (a list, popped after) for one: the reads after are now
+methods that only read.
+
+
+## A loop that finds the smallest value and its index is a min, then a search (Sonnet's dijkstra 5x)
+
+`for i in a..b: if [not done[i] and] dist[i] < best: best = dist[i]; u = i` (an [Int], a [Bool] mask
+as a list or as bits, best and u local Ints, pure bounds) was a branch a pass that C compilers don't
+make vector code of, as the loop also records the index. Now (amin_loop, c4_stmt.vu), when every pass
+is in range, it is two loops that are: the minimum of the values (a masked one as INT64_MAX, chosen
+with and/or of the mask: as ?: it wasn't vector code, 2.3 ns an element against 0.4), then the first
+index holding it, tested 16 at a time, taken only if under best. Otherwise the loop as written.
+
+Sonnet's dijkstra (bench/llm, 200000 nodes, an O(n^2) scan): 211G -> 42G cycles, the same output
+(84G with the mask as bits, VU_BITS=1, as on Linux; its Rust, with a heap: 1.3G).
+
+Attack: 5930 (masks, none, ties keeping the first, negatives, a best already lower, empty and offset
+ranges, the largest Int, 100003 elements across blocks; against Python, also with VU_BITS=1), 5931 (a
+mask shorter than the range: the loop's panic at its first bad index). Found: the first version didn't
+fire on dijkstra at all, its mask being kept as bits.
+
+## Loops that skip bytes 16 at a time step a run of one themselves (Haiku's calc -6.7%)
+
+A loop's passes that only step its counter (`if c == ' ': i += 1`) were skipped in 16-byte blocks from
+the first matching byte; for a tokenizer's single spaces the block's load and test cost more than the
+pass. Now the next byte is tested first, and a run of one is stepped without a block (c4d_scan.vu).
+Haiku's calc (bench/llm): 6.78G -> 6.32G cycles on 30 copies of the input; bench/scan tokens -4.4%,
+skipws -3%, findbyte the same, header +1.5% (best of three). A gate on both bytes together, as one
+branch, cost 2% on header and tokens, and was dropped.
+
+Attack: 5932 (runs of 1, 2, 15, 16, 17 and 40 at every offset near the string's end, two byte classes,
+a run of one as the last byte; against Python).
+
+## Places for a split that is a var changed only by truncate, and for a helper's lines (Opus's lru 115 -> 69 MB)
+
+The places of the change before (spl_inline) now also cover `var t = T.split(...)` whose only change
+is `t.truncate(n)` (then of the places), with T read after it by len, endswith, startswith, find and
+count. That's a helper like `fn lines_of(text: Str) -> [Str]` (split, drop the last empty piece,
+return), once lsh_inline has written it in place: Opus's lru in bench/llm. And `let p = t[e].split()`
+names the piece first, a view of T, so p's pieces are views as they were of the list's element
+(split on the slice itself, a value, copied it and every piece: the first version took Opus's lru from
+0.636G to 0.792G).
+
+Opus's lru: 0.636G, 115 MB -> 0.627G, 69 MB (Rust 1.693G, 46 MB). Every other bench/llm program of the
+three models: the same or less.
+
+Attack: 5926 (a helper written in place and its truncate, a piece split again with its pieces kept
+after the text is freed, empty and one-line texts, a var split that's pushed to: not rewritten).
+Found: the slowdown above, and (in the full suite) that a split kept as places of something not a Str gave a new message, the change before's too: now the split's own (`.split() is a Str method; this is Int`), or for a helper written in place the call's (`expected Str, found Int`), 5909 and 5927. Targeted 2136/2136, TSan 136/136; built with and without it, vlint the same over 140 probes, vtsc 815/815, vgolint the same findings.
+
+## A split only indexed keeps its pieces' places, 8 bytes each, not the pieces (dijkstra 114 -> 68 MB, topo 94 -> 63); a slice passed to a function that only reads it is not copied
+
+`let t = text.split()` (or `.split(SEP)` with a literal) followed only by `t[e]` and `t.len`, with
+`text` not named again, now keeps each piece's place in the text as one Int (start << 32 | length,
+spans__make; a piece as a string is 24 bytes), and `t[e]` is the slice of the text it gives
+(spl_inline, c5_build.vu). `e` must be names, numbers and + - * (it's computed twice). A text of 2 GB
+or more keeps the starts only, each end found again when it's read (vu_span_hi). Every model's
+dijkstra and topo in bench/llm read their input that way; the tokens were most of their memory.
+
+And `f(s[a..b])` where f's parameter is a Str it only reads, s a local or parameter nothing else in the
+call names, reads the slice where it is (as a method's receiver already did) instead of copying it.
+Without it, num(t[i]) copied every token.
+
+| bench/llm (cycles, memory) | before | after | Rust |
+|---|---|---|---|
+| dijkstra Opus | 0.202G 114 MB | 0.185G 68 MB | 0.425G 55 MB |
+| dijkstra Haiku | 0.390G 117 MB | 0.375G 71 MB | 0.394G 55 MB |
+| topo Opus | 0.214G 94 MB | 0.206G 63 MB | 0.297G 44 MB |
+| topo Sonnet | 0.282G 84 MB | 0.278G 52 MB | 0.293G 44 MB |
+| topo Haiku | 0.269G 89 MB | 0.261G 58 MB | 0.280G 44 MB |
+
+(Sonnet's dijkstra: 115 -> 69 MB; its time is its algorithm's.)
+
+Attack: 5924 (whitespace and "," and "\n" splits, empty pieces, a piece returned and pieces kept in a
+list after the text is gone, slices of pieces passed to a function, against Python), 5925 (an index
+past the end: the same panic as the list). A parallel map over the places' slices (300,000 tokens)
+under TSan: clean, the same as Python. A text moved after the split keeps the list (not rewritten).
+Found: the first version copied every token passed to num() (Sonnet's topo 0.282G -> 0.317G), which
+the slice-argument change fixed. Not tested: the 2 GB path (a test would need a 2 GB text). Built with and without it (VU_WORKLOAD=off): vlint the same over 140 probes (-D all), vtsc's vtest 815/815, vgolint the same findings. Targeted 2134/2134, TSan run_mt 136/136.
 
 ## Fix: a split's pieces taken out of the list a loop consumes are copied (vgolint read no config file)
 

@@ -1,0 +1,36 @@
+# attack: `if r.key in m:` then m[r.key] in its block is one lookup: a field key, a nested one, a Str key, m[k] changed in the block, else branches, missing keys, a var root (not fused) changed in the block
+# expect: output 21429 150 2 50
+type In:
+  k: Int
+
+type Row:
+  key: Int
+  name: Str
+  inner: In
+
+fn main():
+  var m: {Int: Int} = {}
+  var sm: {Str: Int} = {}
+  for i in 0..50:
+    m[i * 3] = i
+    sm["n{i * 2}"] = i * 10
+  var rows: [Row] = []
+  for i in 0..200:
+    rows.push(Row(i, "n{i}", In(i * 2)))
+  var a = 0
+  var miss = 0
+  for r in rows:
+    if r.key in m:
+      a += m[r.key] * 7
+      m[r.key] += 1
+    else:
+      miss += 1
+    if r.inner.k in m:
+      a += m[r.inner.k]
+    if r.name in sm:
+      a += sm[r.name]
+  var v = Row(3, "x", In(9))
+  if v.key in m:
+    v = Row(6, "y", In(0))
+    a += m[v.key]
+  print("{a} {miss} {m[3]} {m[147]}")
