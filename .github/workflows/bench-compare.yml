@@ -34,24 +34,10 @@ jobs:
           echo 'fn main() { println!("{:x}", md5::compute(b"")); }' > src/main.rs && cargo build -q --release && find "$RUNNER_TEMP/mbrs" -name "libmd5-*.rlib"
       - name: Build the compiler from the seed
         run: ./vu version
-      - name: Ordinary Vu programs against C and Rust
+      - name: Sparse and checked group trials
         if: inputs.names == 'automatic'
-        shell: bash
-        env:
-          ROUNDS: '11'
-        run: |
-          {
-            echo '```'
-            uname -m
-            nproc
-            cc --version | head -1
-            clang --version | head -1
-            rustc --version
-            python3 bench/automatic/compare_intent.py
-            python3 bench/automatic/compare_services.py
-            VU_THREADS=1 OMP_NUM_THREADS=1 python3 bench/automatic/compare_services.py
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+        timeout-minutes: 10
+        run: python3 bench/automatic/probe.py
       - name: Measure
         if: inputs.names != 'automatic'
         env:
