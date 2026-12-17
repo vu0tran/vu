@@ -7,6 +7,22 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## `x = e` frees x's old value before making the new one, when e doesn't read x (Haiku's brackets: 72 -> 49 MB)
+
+A variable given a new list, map, Str or other owned value used to keep its old value until the new
+one was made, so both were alive at once. Now the old one is freed first when the right side
+doesn't name the variable and its C has no way out but a panic (c4_stmt.vu, s_assign). What could
+read the old value is already handled before that point: views of it (`let v = x[a..b]`, split
+pieces) are copied out by write_check, calls that can fail run first (hoist_tries), and a closure
+that reads x borrows it, so x can't be assigned while the closure lives. Haiku's brackets from
+bench/llm (`var body = text`, then `body = text[0..text.len - 1]` of a 24 MB text): 72 -> 49 MB, the
+same output. 559 stores in the compiler take the new form; it still reaches its fixed point.
+
+Attack (test 5916): a view of x, a split of x, a list element, a failing call into a `var`
+parameter (the caller's value kept), a loop over x.split() assigning x inside it, maps; ASan/UBSan
+clean, the same as Python. A closure reading the variable is rejected by the checker already. Found
+nothing.
+
 ## A split list whose empty last piece is dropped by testing the list is streamed too (Sonnet's brackets: 62 -> 26 MB, Rust 27)
 
 `var lines = text.split("\n")`, then `if lines.len > 0 and lines[lines.len - 1].len == 0:

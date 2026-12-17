@@ -1,0 +1,49 @@
+# attack: x = e frees x's old value before computing e when e doesn't name x: views, splits, closures, loops and failures reading the old value
+# expect: output abc-def|bc|ab+cd|3|xyz|hello!|[1, 2]|5 kept|q|ok
+fn grow(s: Str) -> Str:
+  return s + "!"
+
+fn parse(s: Str) -> Int throws:
+  let v = int(s)?
+  return v
+
+fn keep(var s: Str) -> Int throws:
+  s = "v" + "{parse("zz")?}"
+  return 0
+
+fn main():
+  let src = "abc-def"
+  var x = src + ""
+  let view = x[1..3]
+  x = view + ""
+  var out = src + "|" + x
+  var y = "ab cd" + ""
+  let parts = y.split()
+  y = parts[0] + "+" + parts[1]
+  out += "|" + y
+  var z = "abc" + ""
+  let n = z.len
+  z = "xyz"
+  out += "|{n}|" + z
+  var w = "hello" + ""
+  let f = fn() => grow("hello")
+  w = f()
+  out += "|" + w
+  var xs = [1, 2, 3]
+  let first = xs[0]
+  xs = [first, first + 1]
+  out += "|[{xs[0]}, {xs[1]}]"
+  var k = "kept" + ""
+  let r = keep(&k) else 5
+  out += "|{r} " + k
+  var q = "a\nq" + ""
+  for line in q.split("\n"):
+    if line == "q":
+      let t = line + ""
+      q = t
+  out += "|" + q
+  var m: {Str: Int} = {"a": 1}
+  let a1 = m["a"]
+  m = {"b": a1}
+  if m["b"] == 1: out += "|ok"
+  print(out)
