@@ -13756,8 +13756,13 @@ VU_FN VU_CLONE void fn_memo_first_prepare(T_G *restrict v_g, L_S_Node *restrict 
 VU_FN VU_CLONE bool fn_memo_overlap(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_name, M3_StrBool *restrict v_pn, int64_t *restrict v_calls);
 VU_FN bool fn_memo_lattice(T_G *restrict v_g, T_Node *restrict v_a, M3_StrBool *restrict v_pn);
 VU_FN bool fn_memo_strs(T_FnInfo *restrict v_f);
-VU_FN int64_t fn_memo_work_head(T_Node *restrict v_body);
-VU_FN int64_t fn_memo_work_c(T_Node *restrict v_e);
+VU_FN int64_t fn_memo_work_g(T_G *restrict v_g, L_S_Node *restrict v_items, T_Node *restrict v_e, vu_str *restrict v_top, int64_t v_depth, bool v_in_loop);
+VU_FN bool fn_memo_chunks(T_Node *restrict v_e);
+VU_FN bool fn_memo_par_helper(vu_str *restrict v_n);
+VU_FN bool fn_memo_leaf_fn(T_G *restrict v_g, L_S_Node *restrict v_items, T_Node *restrict v_e);
+VU_FN bool fn_memo_has_loop_or_call(T_Node *restrict v_e);
+VU_FN int64_t fn_memo_work_head(T_G *restrict v_g, L_S_Node *restrict v_items, T_Node *restrict v_body);
+VU_FN int64_t fn_memo_work_c(T_G *restrict v_g, L_S_Node *restrict v_items, T_Node *restrict v_e);
 VU_FN bool fn_has_return(T_Node *restrict v_e);
 VU_FN int64_t fn_memo_work(T_Node *restrict v_e);
 VU_FN VU_CLONE bool fn_memo_str_rec(T_Node *restrict v_e, vu_str *restrict v_name, L_S_Param *restrict v_ps, L_Int *restrict v_sk);
@@ -180024,4 +180029,4 @@ VU_FN bool fn_plus_text(T_Node *restrict v_e) {
     #line 18798 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 3451366318 */
+#include "vuc_seed_tail.h" /* 1067118525 */

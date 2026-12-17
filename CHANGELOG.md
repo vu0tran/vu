@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The default cache's work estimate reads parallel forms as the loop they are (bench/llm roman: 0.541G -> 0.452G, Rust 0.447G)
+
+Functions are cached by default when a call does enough work to beat a lookup (memo_auto_why,
+c5_build.vu). The estimate read the parser's parallel forms of a loop (a sum or a search over its
+chunks: an if of op "likely", a loop over the chunks with the loop inside) as nested loops, 1000
+times the loop's work, and counted every call as 20 steps. So `from_roman(s)`, a sum over a Str's
+bytes through `rv(b)` (a chain of ifs), and `all_roman(s)` were cached: each call hashed and copied
+a 10-byte key to save a scan of it. Now the else of a parallel form is left out, its chunk loops
+count once (memo_chunks), its helpers nothing, and a call of a function with no loop or call in it
+that returns a number counts 2 (memo_leaf_fn). Taken alone, that left near(i), 40 calls of d(i, j)
+that loops 30 times, under the bar it had cleared only through its own parallel form: a call inside a
+loop now counts as the callee's own work (memo_work_g, two levels; not calls outside loops, which made
+golint's is_letter, with its ASCII fast path, cached).
+
+Every program of bench/, examples, ts/, golint/ and tests/memo compared with the compiler before:
+roman's two, vlint's uf_blank (a blank-text scan: the same shape; vlint on ts/probes the same within
+noise) and two targeted tests' byte counts are no longer cached, and nothing else changes. Test
+tests/memo/33_par_form_work.
+
 ## s.split() on whitespace finds words a 16-byte block at a time (2M numbers: 0.124G -> 0.050G cycles; Rust 0.071G)
 
 `s.split()` into a list, and `for w in s.split()`, stepped from word to word with two vector scans

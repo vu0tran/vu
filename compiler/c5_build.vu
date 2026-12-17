@@ -7235,13 +7235,13 @@ fn memo_auto_why(g: G, items: [Node], name: Str, cg: {Str: [Str]}) -> Str:
     # (the work up to the body's first early exit: a fast path in front, `if ascii: return s.len` after
     # one scan, is what most calls take, and a lookup, hashing and comparing the whole key, costs as
     # much as that scan; vuprettier's width_of, cached so, made the whole program 7% slower)
-    if sk.len == 1 and f.params.len == 1 and f.params[0].ty == "Str" and (f.ret == "Bool" or f.ret == "Int") and memo_work(body) >= 10000 and memo_work_head(body) >= 10000: return ""
+    if sk.len == 1 and f.params.len == 1 and f.params[0].ty == "Str" and (f.ret == "Bool" or f.ret == "Int") and memo_work(body) >= 10000 and memo_work_head(g, items, body) >= 10000: return ""
     return "auto: a Str, and no recursion on a different one"
   if names_call(body, name): return ""
   # (or calls itself through others: a(n) calling b(n - 1) calling a(n - 2), which repeats as much)
   if memo_cycle(cg, name): return ""
   if fwhy != "": return fwhy
-  if memo_work(body) >= 256: return ""
+  if memo_work_g(g, items, body, name, 0, false) >= 256: return ""
   return "auto: too little work"
 
 # The recursions the default cache will take rather than fork (fj_find): those whose subproblems
@@ -7324,10 +7324,58 @@ fn memo_strs(f: FnInfo) -> Bool:
 # 10 x 5 passes, isn't worth a lookup; a loop to n may be.
 # memo_work of a body's statements up to and including the first that may return early (an if, or a
 # match, with a return in one of its blocks): what a call does before it can leave.
-fn memo_work_head(body: Node) -> Int:
+# memo_work, with a call of one of the program's functions inside a loop counted as that function's
+# own work (two levels deep; not the function itself): near(i) looping 40 times over d(i, j), which loops
+# 30 times. (Not a call outside loops: a function calling a costly one once gains little from a cache
+# of its own, the callee's can be; and its fast path, `if r < 128: return ...` before a table search,
+# would pay for a lookup on every call.)
+fn memo_work_g(g: G, items: [Node], e: Node, top: Str, depth: Int, in_loop: Bool) -> Int:
+  if e.k == "if" and e.op == "likely" and e.kids.len == 3: return memo_work_g(g, items, e.kids[0], top, depth, in_loop) + memo_work_g(g, items, e.kids[1], top, depth, in_loop)
+  let lp = e.k == "range" or e.k == "while" or e.k == "each"
+  var inner = 0
+  for k in e.kids: inner += memo_work_g(g, items, k, top, depth, in_loop or lp)
+  if in_loop and e.k == "call" and depth < 2 and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name != top and e.kids[0].name in g.fns and not (e.kids[0].name in g.fn_inst):
+    let f = g.fns[e.kids[0].name]
+    if f.item >= 0 and f.item < items.len and items[f.item].kids.len >= 2: inner += memo_work_g(g, items, items[f.item].kids[1], top, depth + 1, false)
+  if lp:
+    var n = 1000
+    if e.k == "range" and e.kids.len >= 3 and e.kids[0].k == "int" and e.kids[1].k == "int" and not e.kids[0].big and not e.kids[1].big:
+      n = e.kids[1].ival - e.kids[0].ival
+      if n < 1: n = 1
+    if memo_chunks(e): n = 1
+    if inner < 1: inner = 1
+    if n * inner > 1000000: return 1000000
+    return n * inner
+  if inner > 1000000: return 1000000
+  return inner
+
+# A parallel form's loop over its chunks (c1_front.vu: parred_wrap, parfind_wrap, parpipe_wrap,
+# parelem_wrap): the chunks share the loop as written, so its work is the loop's once, not 1000 times
+# (read as nested loops, a sum or a search over a Str's bytes looked worth a lookup: bench/llm roman,
+# all_roman and from_roman cached, 16% slower); and the helpers they call (parred__lo) cost nothing.
+fn memo_chunks(e: Node) -> Bool:
+  return e.k == "range" and e.is_par and has_str(["try", "pipe", "auto", "tryck"], e.op)
+
+fn memo_par_helper(n: Str) -> Bool:
+  return n.find("__", 0) > 0 and n.startswith("par")
+
+fn memo_leaf_fn(g: G, items: [Node], e: Node) -> Bool:
+  if e.kids.len == 0 or e.kids[0].k != "name" or not (e.kids[0].name in g.fns) or e.kids[0].name in g.fn_inst: return false
+  let f = g.fns[e.kids[0].name]
+  if f.fails or f.item < 0 or f.item >= items.len or items[f.item].kids.len < 2: return false
+  if not has_str(["Int", "Bool", "Byte", "Float"], f.ret): return false
+  return not memo_has_loop_or_call(items[f.item].kids[1])
+
+fn memo_has_loop_or_call(e: Node) -> Bool:
+  if e.k == "range" or e.k == "while" or e.k == "each" or e.k == "call" or e.k == "lambda": return true
+  for k in e.kids:
+    if memo_has_loop_or_call(k): return true
+  return false
+
+fn memo_work_head(g: G, items: [Node], body: Node) -> Int:
   var w = 0
   for st in body.kids:
-    w += memo_work_c(st)
+    w += memo_work_c(g, items, st)
     if w >= 1000000: return 1000000
     if st.k == "return": return w
     if (st.k == "if" or st.k == "match") and has_return(st): return w
@@ -7336,15 +7384,20 @@ fn memo_work_head(body: Node) -> Int:
 # memo_work with each call (a function's or a method's: s.lower(), s.split(","); not a conversion,
 # int(s[i])) counted as 20 steps:
 # a loop comparing bytes is cheap next to a lookup, one making strings isn't
-fn memo_work_c(e: Node) -> Int:
+# (a call of one of the program's functions that returns a number and has no loop or call in it, a
+# chain of ifs mapping a byte to its value (rv in bench/llm roman): 2 steps, as the compares it is)
+fn memo_work_c(g: G, items: [Node], e: Node) -> Int:
   var inner = 0
-  for k in e.kids: inner += memo_work_c(k)
-  if e.k == "call" and not (e.kids.len > 0 and e.kids[0].k == "name" and has_str(["int", "float", "byte", "ord", "chr", "len", "min", "max", "abs", "bool"], e.kids[0].name)): inner += 20
+  if e.k == "if" and e.op == "likely" and e.kids.len == 3: return memo_work_c(g, items, e.kids[0]) + memo_work_c(g, items, e.kids[1])
+  for k in e.kids: inner += memo_work_c(g, items, k)
+  if e.k == "call" and not (e.kids.len > 0 and e.kids[0].k == "name" and (has_str(["int", "float", "byte", "ord", "chr", "len", "min", "max", "abs", "bool"], e.kids[0].name) or memo_par_helper(e.kids[0].name))):
+    inner += 2 if memo_leaf_fn(g, items, e) else 20
   if e.k == "range" or e.k == "while" or e.k == "each":
     var n = 1000
     if e.k == "range" and e.kids.len >= 3 and e.kids[0].k == "int" and e.kids[1].k == "int" and not e.kids[0].big and not e.kids[1].big:
       n = e.kids[1].ival - e.kids[0].ival
       if n < 1: n = 1
+    if memo_chunks(e): n = 1
     if inner < 1: inner = 1
     if n * inner > 1000000: return 1000000
     return n * inner
@@ -7360,12 +7413,18 @@ fn has_return(e: Node) -> Bool:
 
 fn memo_work(e: Node) -> Int:
   var inner = 0
+  # (an if of op "likely" is a parallel form's choice, c1_front.vu: its else is the same loop again in
+  # chunks, a loop over chunks around it, which read as nested loops (1000 times the work) made a sum
+  # over a Str's bytes look worth a lookup: bench/llm roman, from_roman and all_roman, 16% slower)
+  if e.k == "if" and e.op == "likely" and e.kids.len == 3:
+    return memo_work(e.kids[0]) + memo_work(e.kids[1])
   for k in e.kids: inner += memo_work(k)
   if e.k == "range" or e.k == "while" or e.k == "each":
     var n = 1000
     if e.k == "range" and e.kids.len >= 3 and e.kids[0].k == "int" and e.kids[1].k == "int" and not e.kids[0].big and not e.kids[1].big:
       n = e.kids[1].ival - e.kids[0].ival
       if n < 1: n = 1
+    if memo_chunks(e): n = 1
     if inner < 1: inner = 1
     if n * inner > 1000000: return 1000000
     return n * inner
