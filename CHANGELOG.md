@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A split list whose empty last piece is dropped by testing the list is streamed too (Sonnet's brackets: 62 -> 26 MB, Rust 27)
+
+`var lines = text.split("\n")`, then `if lines.len > 0 and lines[lines.len - 1].len == 0:
+lines.truncate(lines.len - 1)`, then `for line in lines:` is now the loop over the split itself, as
+the same with a condition on the text already was (lfl_inline, c5_build.vu). The test on the list
+(`ls[ls.len - 1].len == 0` or `== ""`, after `ls.len > 0 and`, `ls.len >= 1 and` or nothing) says
+the same as `text.len == 0 or text.endswith(SEP)` for a non-empty literal separator, and that is
+what the loop's stop tests (lfl_last_empty). Sonnet's brackets from bench/llm: 62 -> 26 MB,
+0.316G -> 0.251G cycles, the same output; Opus's stays at 26 MB.
+
+Attack: test 5914 runs the four forms of the test on empty text, a lone separator, text with no
+separator, one or two trailing separators, a two-byte separator, and a separator passed in (not
+rewritten): the same as Python, with and without VU_WORKLOAD=off. It found a bug from the change
+before (#184): the rewrite took a `let` list's truncate away before the checker saw it, so a
+program the checker rejects compiled (`'ls' can't be modified` lost). The rewrite now needs a `var`;
+test 5915.
+
 ## `a or (b and xs[i] == 1)` computes the plain load without a branch (bench/llm life: 0.180G -> 0.080G cycles, Rust 0.137G)
 
 The right side of an `and` or `or` is now computed with C's `&` or `|`, whatever the left side

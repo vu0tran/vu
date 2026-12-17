@@ -35931,7 +35931,8 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
 
 # A list of a text's lines walked once, the shape lines_of(text) leaves once written in place:
 #   var ls = text.split(sep)
-#   if C: ls.truncate(ls.len - 1)          (C doesn't name ls; without it, stream_pair streams the loop)
+#   if C: ls.truncate(ls.len - 1)          (C doesn't name ls, or tests that its last piece is empty:
+#                                           lfl_last_empty; without it, stream_pair streams the loop)
 #   for line in ls: BODY                   (BODY doesn't name ls, nor does anything after)
 # becomes the loop over the split itself, which makes no list: `let D = C`, then
 # `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
@@ -35942,15 +35943,75 @@ fn lfl_inline(var g: G, var items: [Node]):
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: lfl_block(&g, &items[i].kids[1])
 
+# T.len == 0 or T.endswith(SEP)
+fn lfl_ends_cond(var g: G, t: Str, sep: Node, line: Int) -> Node:
+  var tn1 = synth_node(&g, "name", line)
+  tn1.name = t + ""
+  var ln = synth_node(&g, "field", line)
+  ln.name = "len"
+  ln.kids.push(tn1)
+  var z = synth_node(&g, "int", line)
+  var eq = synth_node(&g, "bin", line)
+  eq.op = "=="
+  eq.kids.push(ln)
+  eq.kids.push(z)
+  var tn2 = synth_node(&g, "name", line)
+  tn2.name = t + ""
+  var fe = synth_node(&g, "field", line)
+  fe.name = "endswith"
+  fe.kids.push(tn2)
+  var ar = synth_node(&g, "arg", line)
+  ar.kids.push(copy_node(sep))
+  var cl = synth_node(&g, "call", line)
+  cl.kids.push(fe)
+  cl.kids.push(ar)
+  var o = synth_node(&g, "bin", line)
+  o.op = "or"
+  o.kids.push(eq)
+  o.kids.push(cl)
+  return o
+
 fn lfl_names(e: Node, n: Str) -> Bool:
   if (e.k == "name" or e.k == "let") and e.name == n: return true
   for x in e.kids:
     if lfl_names(x, n): return true
   return false
 
+# (the truncate's condition: 1 one that doesn't name ls, 2 a test that the last piece is empty, below)
+fn lfl_trunc_kind(st: Node, ls: Str) -> Int:
+  if not lfl_trunc(st, ls): return 0
+  if not lfl_names(st.kids[0], ls): return 1
+  if lfl_last_empty(st.kids[0], ls): return 2
+  return 0
+
+# Whether c is `ls[ls.len - 1].len == 0` or `ls[ls.len - 1] == ""`, after `ls.len > 0 and` or
+# `ls.len >= 1 and` or not (a split has at least one piece, so these say the same): its last piece is
+# empty, which for `text.split(SEP)` (SEP a non-empty literal) is `text.len == 0 or text.endswith(SEP)`.
+# Sonnet's brackets (bench/llm) drops the empty line after the last newline so.
+fn lfl_last_empty(c: Node, ls: Str) -> Bool:
+  if c.k == "bin" and c.op == "and" and c.kids.len == 2:
+    let a = c.kids[0]
+    if a.k != "bin" or a.kids.len != 2 or not lfl_len_of(a.kids[0], ls) or a.kids[1].k != "int": return false
+    if not ((a.op == ">" and a.kids[1].ival == 0) or (a.op == ">=" and a.kids[1].ival == 1)): return false
+    return lfl_last_empty(c.kids[1], ls)
+  if c.k != "bin" or c.op != "==" or c.kids.len != 2: return false
+  let l = c.kids[0]
+  let r = c.kids[1]
+  if r.k == "int" and r.ival == 0 and l.k == "field" and l.name == "len" and l.kids.len == 1: return lfl_last_of(l.kids[0], ls)
+  if r.k == "str" and all_text(r) and text_of(r) == "": return lfl_last_of(l, ls)
+  return false
+
+fn lfl_len_of(e: Node, ls: Str) -> Bool:
+  return e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == ls
+
+# ls[ls.len - 1]
+fn lfl_last_of(e: Node, ls: Str) -> Bool:
+  if e.k != "index" or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[0].name != ls: return false
+  let m = e.kids[1]
+  return m.k == "bin" and m.op == "-" and m.kids.len == 2 and lfl_len_of(m.kids[0], ls) and m.kids[1].k == "int" and m.kids[1].ival == 1
+
 fn lfl_trunc(st: Node, ls: Str) -> Bool:
   if st.k != "if" or st.kids.len != 2 or st.op != "" or st.flag2 or st.kids[1].k != "block" or st.kids[1].kids.len != 1: return false
-  if lfl_names(st.kids[0], ls): return false
   var c = copy_node(st.kids[1].kids[0])
   if c.k == "exprstmt" and c.kids.len == 1: c = copy_node(c.kids[0])
   if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "truncate": return false
@@ -35975,7 +36036,13 @@ fn lfl_block(var g: G, var b: Node):
       if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1:
         var j = i + 1
         var tr = -1
-        if j < b.kids.len and lfl_trunc(b.kids[j], st.name):
+        var tk = 0
+        # (only a var's: on a let, the truncate is an error the checker must still report)
+        if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], st.name)
+        # (a last-empty test needs a literal separator, and the text a name: `T.len == 0 or T.endswith(SEP)`)
+        let sepn = e.kids[1].kids[0]
+        if tk == 2 and not (sepn.k == "str" and all_text(sepn) and text_of(sepn) != ""): tk = 0
+        if tk > 0:
           tr = j
           j += 1
         # (without the truncate, the loop next to the split is stream_pair's, c4_stmt.vu: it streams it)
@@ -35994,6 +36061,7 @@ fn lfl_block(var g: G, var b: Node):
                 let dn = "lines__D{g.lfl_n}"
                 g.lfl_n += 1
                 var cond = copy_node(b.kids[tr].kids[0])
+                if tk == 2: cond = lfl_ends_cond(&g, e.kids[0].kids[0].name, sepn, st.line)
                 renumber(&g, &cond)
                 out.push(alet(dn, false, cond, st.line))
                 nf.op = "droplast"
