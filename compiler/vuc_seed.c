@@ -568,24 +568,22 @@ VU_G size_t vu_olen, vu_ocap;
 #define VU_OLOCK() ((void)0)
 #define VU_OUNLOCK() ((void)0)
 #else
-/* (ThreadSanitizer on Linux doesn't see flockfile, glibc's own lock: the buffer's accesses under it
-   are told to it as an acquire and a release on stdout, in TSan builds only) */
-#if defined(__SANITIZE_THREAD__)
-#define VU_TSAN_OLOCK 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define VU_TSAN_OLOCK 1
-#endif
-#endif
-#ifdef VU_TSAN_OLOCK
-void __tsan_acquire(void *addr);
-void __tsan_release(void *addr);
-#define VU_OLOCK() (flockfile(stdout), __tsan_acquire(stdout))
-#define VU_OUNLOCK() (__tsan_release(stdout), funlockfile(stdout))
-#else
-#define VU_OLOCK() flockfile(stdout)
-#define VU_OUNLOCK() funlockfile(stdout)
-#endif
+/* (the buffer's own lock, not stdout's: flockfile and funlockfile, a recursive mutex that also saves
+   errno, cost each print about 400 instructions on macOS (bench/llm roman, a million lines: 1.255G
+   instructions, 0.858G with this); one exchange and one store here. A writer it
+   finds busy, rare, yields and then sleeps a little: the holder may be blocked writing to a full pipe.
+   Everything that writes vu_obuf or sends it to stdio takes this lock, so lines still never
+   interleave; and ThreadSanitizer sees its atomics, where glibc's flockfile it didn't: Round 22A.) */
+VU_G uint8_t vu_olk;
+static __attribute__((noinline)) void vu_olock_wait(void) {
+    for (int k = 0; __atomic_exchange_n(&vu_olk, 1, __ATOMIC_ACQUIRE); k++) {
+        if (k < 64) sched_yield();
+        else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
+    }
+}
+static inline void vu_olock(void) { if (__builtin_expect(__atomic_exchange_n(&vu_olk, 1, __ATOMIC_ACQUIRE), 0)) vu_olock_wait(); }
+#define VU_OLOCK() vu_olock()
+#define VU_OUNLOCK() __atomic_store_n(&vu_olk, 0, __ATOMIC_RELEASE)
 #endif
 static void vu_oflush(void) {
     VU_OLOCK();
@@ -180029,4 +180027,4 @@ VU_FN bool fn_plus_text(T_Node *restrict v_e) {
     #line 18798 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1067118525 */
+#include "vuc_seed_tail.h" /* 1844638954 */

@@ -7,6 +7,27 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## print takes its buffer's own lock, not stdout's (bench/llm roman: 0.456G -> 0.381G cycles, Rust 0.447G)
+
+Output to a file or a pipe goes into vu_obuf, 64 KB at a time. In a program that may run threads
+(tasks, a par loop, or a loop the compiler made parallel by itself, as most programs have) every
+print took stdout's lock around its copy: flockfile and funlockfile, on macOS a recursive mutex that
+also saves errno, about 400 instructions a line. The buffer now has a lock of its own (vu_olk: one
+exchange, one release store); a writer that finds it taken yields, then sleeps 50 us at a time (the
+holder may be blocked writing to a full pipe). Everything that writes vu_obuf or sends it to stdio
+takes it, so lines from different tasks still never interleave. ThreadSanitizer builds use it too:
+TSan sees the atomics, where it didn't see glibc's flockfile (Round 22A's reason for telling it of
+stdout's lock by hand, now gone).
+
+| bench/llm roman (Opus), a million lines | before | after |
+|---|---|---|
+| instructions | 1.255G | 0.858G |
+| cycles | 0.456G | 0.381G (Rust 0.447G) |
+
+Checked: the targeted suite, and tests/run_mt.sh under TSan (136 checks; mt/print_lines, 8 tasks
+printing 2,000 lines each at once, every line whole in all three runs). A terminal still gets each
+print through stdio as it comes, under stdout's lock, as before.
+
 ## The default cache's work estimate reads parallel forms as the loop they are (bench/llm roman: 0.541G -> 0.452G, Rust 0.447G)
 
 Functions are cached by default when a call does enough work to beat a lookup (memo_auto_why,
