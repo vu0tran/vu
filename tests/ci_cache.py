@@ -30,9 +30,13 @@ def budget():
         return 0
 
 
-def binary(path):
+def cache_entry(path):
     if path.is_symlink() or not path.is_file():
         return False
+    # Zero means a clean GCC audit of these exact inputs. All other
+    # results are rebuilt, including counts from the old audit format.
+    if re.fullmatch('audit6-[a-f0-9]{64}', path.name):
+        return path.stat().st_size == 2 and path.read_bytes() == b'0\n'
     if path.name == 'system':
         return True
     return bool(re.fullmatch('[a-f0-9]{64}', path.name)) and os.access(path, os.X_OK)
@@ -46,7 +50,7 @@ def start(temp):
     store.mkdir()
     if archive.is_dir() and not archive.is_symlink():
         for f in archive.iterdir():
-            if binary(f):
+            if cache_entry(f):
                 f.rename(store / f.name)
     print(f'Restored {len(list(store.iterdir()))} build cache entries')
     with open(os.environ['GITHUB_ENV'], 'a') as out:
@@ -61,10 +65,11 @@ def stage(temp, limit):
     archive.mkdir(exist_ok=True)
     if any(archive.iterdir()):
         return 0
-    # Keep the gate's system stamp first. Vu touches hits, so recent
+    # Keep the system stamp and small audit results first. Vu touches hits, so recent
     # binaries take precedence over older entries from the restored archive.
-    files = sorted((p for p in store.iterdir() if binary(p)),
-                   key=lambda p: (p.name == 'system', p.stat().st_mtime_ns), reverse=True)
+    files = sorted((p for p in store.iterdir() if cache_entry(p)),
+                   key=lambda p: (p.name == 'system', p.name.startswith('audit6-'), p.stat().st_mtime_ns),
+                   reverse=True)
     total = 0
     for f in files:
         size = f.stat().st_size + 2048  # allow room for the archive header

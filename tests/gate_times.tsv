@@ -1,22 +1,22 @@
-# Estimated seconds per suite for the default 16 parts. Run 50100541233
-# measured 1790–1883 s per serial ARM64 shard, 600–1499 s per targeted
-# shard depending on available workers, and 1364 s for wasm alongside
-# split. Discount concurrent suites and estimate ARM64 at three workers.
-# Reserve the largest single split check (vgolint) on shard 1.
+# Relative weights for 16 parts. On the cold gate in Actions run
+# 50127830171 the 2 differential shards took 893 and 1146 s, 4 targeted
+# shards 551–690 s, ARM64 619 and 681 s with 3 workers, and 4 split
+# shards 294–349 s. Reserve extra work for the explicit GCC release
+# build. Give the 4 differential and 4 targeted parts full cores.
 # suite	seconds	shards (1: can't shard; N: SHARD=I/N, at most N)	fixed (seconds only shard 1 has)
-run_differential.sh	1950	64	0
-run_targeted.sh	3950	64	0
-run_split.sh	2080	16	460
+run_differential.sh	3405	64	0
+run_targeted.sh	3380	64	0
+run_split.sh	1420	16	50
 run_loops.sh	198	32	0
 run_tile.sh	240	16	0
-run_mt.sh	598	1	0
+run_mt.sh	823	1	0
 # Run 49404971578 took 1853 s including three 600 s watchdog waits. Allow extra for cold builds.
 run_cli.sh	120	1	0
-run_selfhost.sh	930	1	0
+run_selfhost.sh	593	1	0
 run_fmt.sh	146	1	0
 run_modules.sh	66	1	0
-run_memo.sh	106	1	0
-run_debug.sh	32	1	0
+run_memo.sh	90	1	0
+run_debug.sh	64	1	0
 run_ffi.sh	50	1	0
 run_tests.sh	74	1	0
 run_lib.sh	52	1	0
@@ -24,20 +24,20 @@ run_speedup.sh	45	1	0
 run_ai.sh	52	1	0
 run_json.sh	100	1	0
 run_zlib.sh	60	1	0
-run_zstd.sh	30	1	0
-run_tools.sh	50	1	0
-run_mcp_fetch.sh	145	1	0
-run_mcp.sh	33	1	0
+run_zstd.sh	100	1	0
+run_tools.sh	90	1	0
+run_mcp_fetch.sh	260	1	0
+run_mcp.sh	96	1	0
 run_mcp_time.sh	77	1	0
 run_mcp_sqlite.sh	33	1	0
-run_mcp_git.sh	142	1	0
+run_mcp_git.sh	132	1	0
 run_mcp_vu.sh	9	1	0
 run_time_zones.sh	30	1	0
 run_pkg.sh	9	1	0
 run_profile.sh	35	1	0
-run_arm64.sh	1370	16	30
+run_arm64.sh	1530	16	30
 run_macos.sh	59	1	0
-run_wasm.sh	1050	1	0
+run_wasm.sh	756	1	0
 run_re.sh	36	1	0
 run_re_inner.sh	91	1	0
 run_crypto.sh	13	1	0
@@ -48,13 +48,13 @@ run_scan.sh	6	1	0
 run_cli_std.sh	10	1	0
 run_sqlite.sh	14	1	0
 run_stripe.sh	26	1	0
-run_s3.sh	164	1	0
+run_s3.sh	65	1	0
 run_mail.sh	25	1	0
 run_pure.sh	0	1	0
 run_net.sh	76	1	0
 run_tls.sh	69	1	0
 run_http.sh	153	1	0
-run_web.sh	505	1	0
+run_web.sh	550	1	0
 run_h2.sh	29	1	0
 run_ws.sh	16	1	0
 run_pg.sh	52	1	0
@@ -69,6 +69,6 @@ run_http_client.sh	53	1	0
 run_web_sockets.sh	29	1	0
 run_auto_workloads.sh	20	1	0
 run_tool_speed.sh	20	1	0
-run_cold.sh	20	1	0
+run_cold.sh	5	1	0
 run_memory.sh	9	1	0
 run_workloads.sh	40	1	0

@@ -109,7 +109,16 @@ for u in "${together[@]}"; do
 done
 nb=${#builds[@]}; no=${#other[@]}
 workers=1
-if [[ -n $GATE_SUITES ]] && (( nb > 0 && jobs > nb && !all_cores )); then
+# A single large build shard and at most one short script per core
+# finish sooner in two waves. All cores are available for the long
+# shard once the short scripts finish, without oversubscribing a runner.
+waves=0
+if [[ -n $GATE_SUITES ]] && (( nb == 1 && no > 0 && no <= jobs && jobs >= 3 && !all_cores )); then
+  case "${builds[0]%@*}" in run_targeted.sh|run_differential.sh) waves=1 ;; esac
+fi
+if (( waves )); then
+  workers=$jobs
+elif [[ -n $GATE_SUITES ]] && (( nb > 0 && jobs > nb && !all_cores )); then
   workers=$(( (jobs - (no > 0)) / nb ))
 elif (( nb + no > 0 && jobs > nb + no )); then
   workers=$(( jobs / (nb + no) ))
@@ -122,7 +131,10 @@ group() {
   shift
   printf '%s\n' "$@" | xargs -P "$lanes" -n1 bash -c 'suite "$1"' _
 }
-if (( nb && no && workers > 1 )); then
+if (( waves )); then
+  group "$jobs" "${other[@]}"
+  group 1 "${builds[@]}"
+elif (( nb && no && workers > 1 )); then
   group "$nb" "${builds[@]}" & pid=$!
   group "$((jobs - nb * workers))" "${other[@]}"
   wait "$pid"

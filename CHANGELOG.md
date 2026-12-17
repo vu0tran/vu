@@ -24,11 +24,32 @@ before compression and aim below 8 GB total. If usage is unavailable or
 space is low, build normally without saving test archives. The estimate
 allows for other saves but cannot reserve space against concurrent runs.
 
-The reference gate in Actions run 50100541233 took 47m41s including queue
-time, with 20,577 summed job seconds. A later run waited over 38 minutes
-for a single runner. The weights are estimates. Queue times and runner
-speeds vary. In a local restore test, four binaries took 1.46 s to build
-and 0.17 s to reuse. A changed build option correctly missed.
+[The reference gate](https://github.com/vu0tran/vu/actions/runs/50100541233)
+took 47m41s including queue time and used 20,577 summed job seconds.
+[The first successful run after regrouping](https://github.com/vu0tran/vu/actions/runs/50127830171)
+took 24m14s with 12,222 summed job seconds (41% less). Both ran all
+67 suites on 16 standard Linux parts. The longest queue wait fell from
+645 to 416 seconds. Runner speeds and queues vary. The second run had
+a cold cache. In a separate local test, four binaries took 1.46 s to
+build and 0.17 s to reuse. Changing a build option caused a miss.
+
+Those 16 parts spent 952 seconds building the same compiler. The next
+revision bootstraps it once in the plan on a cold standard Linux run,
+with an exact seed and runner image key. Each part can still build on
+a miss. Split the differential suite four ways and give each long
+comparison or targeted shard all available cores after the short jobs.
+
+The differential suite takes the generated C from the first build and
+audits it separately. Selecting both release compilers explicitly keeps
+Vu's choice of clang from duplicating the clang check. The old audit
+could record a GCC error with no warnings as a pass. Reuse only clean
+audits under a new key including the warning flags. With 29 output
+programs the four builds agreed and the GCC 14 audits were clean.
+Three programs took 13.57 s cold and 1.04 s with the local cache.
+The timing used macOS deployment target 15, after the default Apple
+assembler warned about conflicting deployment targets. The new tests
+inject compiler failures with no warnings, warnings, missing C, output
+differences, timeouts and missing worker results.
 
 Scheduling checks found two ways to lose failure information. An ARM64
 example could reuse the previous result after a failed build, and a

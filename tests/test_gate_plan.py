@@ -106,6 +106,12 @@ esac
             self.assertEqual(run('run_targeted.sh@1of5')[0], ['1/5 4'])
             self.assertEqual(run('run_targeted.sh@1of5', workers='3')[0], ['1/5 3'])
 
+            waves = 'run_targeted.sh@1of4 run_fmt.sh run_path.sh'
+            calls, _ = run(waves)
+            self.assertEqual(calls[-1], '1/4 4')
+            self.assertCountEqual(calls[:-1], [' 4', ' 4'])
+            run(waves, 'fail')
+
             mixed = 'run_arm64.sh@2of3 run_fmt.sh run_path.sh run_ffi.sh'
             self.assertCountEqual(run(mixed)[0], ['2/3 3', ' 3', ' 3', ' 3'])
             self.assertIn('2/3 3 3', (tests / 'workers').read_text().splitlines())
@@ -136,11 +142,90 @@ esac
             (store / ('c' * 64)).write_bytes(bytes(4096))
             (store / ('c' * 64)).chmod(0o755)
             (store / ('d' * 64)).write_text('not executable')
-            self.assertFalse(ci_cache.binary(store / ('d' * 64)))
+            self.assertFalse(ci_cache.cache_entry(store / ('d' * 64)))
             self.assertEqual(ci_cache.stage(temp, 0), 0)
             size = ci_cache.stage(temp, 5000)
             self.assertTrue(0 < size <= 5000)
             self.assertCountEqual([p.name for p in archive.iterdir()], ['a' * 64, 'system'])
+
+    def test_differential(self):
+        # Shard two has one output test, its arguments and four binaries.
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for directory in ('valid', 'targeted', 'json', 'cache'):
+                (base / directory).mkdir()
+            script = base / 'run_differential.sh'
+            script.write_bytes((HERE / script.name).read_bytes())
+            script.chmod(0o755)
+            (base / 'valid/empty.vu').touch()
+            (base / 'json/gen.py').touch()
+            (base / 'targeted/a.vu').write_text('# attack: stub\n# expect: output yes\n# args: one two\n')
+            (base / 'targeted/b.vu').write_text('# attack: stub\n# expect: reject no\n')
+
+            def install(name, body):
+                path = base / name
+                path.write_text('#!/bin/bash\n' + body)
+                path.chmod(0o755)
+
+            install('vu', r'''
+echo "$CC $*" >> builds
+while (($#)); do
+  case "$1" in
+    -o) shift; out=$1 ;;
+    --emit-c) shift; [ "$MODE" = no-c ] || echo "$MODE" > "$1" ;;
+  esac
+  shift
+done
+[ "$MODE:$CC" != build:clang ] || exit 1
+printf '#!/bin/bash\necho "$*"\n' > "$out"
+if [ "$MODE:$CC" = mismatch:clang ]; then echo 'echo wrong' >> "$out"; fi
+chmod +x "$out"
+''')
+            install('gcc', r'''
+if [ "$1" = --version ]; then echo stub; exit 0; fi
+echo "$MODE" >> audits
+if [ "$MODE" = error ]; then echo 'error: bad C' >&2; exit 1; fi
+if [ "$MODE" = warn ]; then echo 'warning: check' >&2; fi
+''')
+            install('timeout', r'''
+if [ "$MODE" = timeout ]; then exit 124; fi
+shift
+[ "$2 $3" = 'one two' ] || { echo 'missing args' >> "$LOG"; exit 2; }
+exec "$@"
+''')
+
+            def run(mode):
+                env = dict(os.environ, PATH=str(base) + os.pathsep + os.environ['PATH'],
+                           MODE=mode, LOG=str(base / 'errors'), SHARD='2/10', CC='',
+                           VU=str(base / 'vu'), VU_CACHE=str(base / 'cache'), VU_DIFF_JOBS='1')
+                return subprocess.run([script], env=env, capture_output=True, text=True, timeout=20)
+
+            for _ in range(2):
+                result = run('pass')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('1 identical', result.stdout)
+            builds = (base / 'builds').read_text().splitlines()
+            self.assertEqual(len(builds), 8)
+            self.assertTrue(builds[0].startswith('gcc build targeted/a.vu --emit-c'))
+            self.assertTrue(builds[2].startswith('clang build targeted/a.vu'))
+            self.assertEqual((base / 'audits').read_text().splitlines(), ['pass'])
+            self.assertFalse((base / 'errors').exists())
+            for mode in ('error', 'error', 'warn', 'warn', 'no-c', 'build', 'mismatch', 'timeout'):
+                result = run(mode)
+                self.assertEqual(result.returncode, 1, (mode, result.stdout, result.stderr))
+            audits = (base / 'audits').read_text().splitlines()
+            self.assertEqual(audits.count('error'), 2)
+            self.assertEqual(audits.count('warn'), 2)
+            install('xargs', 'cat >/dev/null')
+            self.assertEqual(run('missing').returncode, 1)
+
+    def test_clean_audits_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            for version, value, allowed in ((6, b'0\n', True), (5, b'0\n', False),
+                                            (6, b'1\n', False), (6, b'', False)):
+                p = Path(root) / (f'audit{version}-' + 'a' * 64)
+                p.write_bytes(value)
+                self.assertEqual(ci_cache.cache_entry(p), allowed)
 
     def test_split_shards(self):
         script = (HERE / 'run_split.sh').read_text()

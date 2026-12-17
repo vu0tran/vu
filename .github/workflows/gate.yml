@@ -52,9 +52,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tests/ci_cache.py budget >> "$GITHUB_OUTPUT"
       - id: plan
+        env:
+          PARTS: ${{ inputs.parts || '16' }}
         run: |
           python3 tests/test_gate_plan.py
-          parts=${{ inputs.parts || '16' }}
+          parts="$PARTS"
+          echo "image=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
@@ -63,6 +66,23 @@ jobs:
           # (an empty matrix is an error in Actions: one part with nothing to run)
           [ "$m" = '{"include": []}' ] && m='{"include": [{"part": 1, "suites": "", "est": 0}]}'
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
+      # A cold gate used to bootstrap the same compiler in all 16 parts.
+      # Share only an exact seed on the standard Linux runner. One-part
+      # plans and other images continue to build on their own runner.
+      - name: Check for the compiler before starting multiple parts
+        if: >-
+          (!inputs.runner || inputs.runner == 'ubuntu-24.04') &&
+          fromJSON(steps.plan.outputs.matrix).include[1].part == 2
+        id: compiler
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: compiler/vuc
+          lookup-only: true
+          key: vuc-ubuntu-24.04-${{ steps.plan.outputs.image }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
+      - name: Bootstrap the compiler once on a miss
+        if: steps.compiler.outcome == 'success' && steps.compiler.outputs.cache-hit != 'true'
+        run: ./vu version
 
   part:
     needs: plan
@@ -120,6 +140,7 @@ jobs:
       - name: Restore the compiler for this seed
         if: matrix.suites != '' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
         id: compiler
+        continue-on-error: true
         uses: actions/cache/restore@v4
         with:
           path: compiler/vuc
