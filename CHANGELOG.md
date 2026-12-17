@@ -7,6 +7,43 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A set used only for its size counted without making it (plain distinct at C's speed)
+
+`var seen: {Int: Bool} = {}`, a loop putting `true` at each row's key, and then nothing but
+`seen.len`: people's way of counting different keys. It built a hash table of every key only to read
+its size: bench/intent/distinct with 10M rows over 2M keys spread across 44 bits took 3x the
+instructions of the C that partitions the keys first. dc_plan (c4_stmt.vu) turns such a loop into one
+call, vu_count_distinct (rt/runtime.c), and stores the count as the map's size, so `seen.len` reads it
+and the map, left empty, is freed as before. The count follows bench/intent/distinct_best.c: a bitmap
+when the keys' range is at most 64 a row, else the keys put in parts by their top bits, each part's
+table small enough to stay in cache. Taken for `for x in xs: seen[x] = true` (an [Int]), `for r in
+rows: seen[r.key] = true` (an Int field, read at its offset in each row) and `for i in 0..xs.len:
+seen[xs[i]] = true` (also the form the struct-of-arrays rewrite leaves, a column); the map declared
+empty in the same block, not mentioned before the loop, and only as `.len` after it. The keys are
+plain reads that can't fail, so nothing else can tell.
+
+bench/intent/distinct (run.py, 10M rows, the operation's own cost, gen taken off; best C in brackets):
+
+| keys | before | after |
+|---|---|---|
+| 1,000 | 0.023 s, 0.43 G | 0.015 s, 0.18 G (0.014 s, 0.14 G) |
+| 2M in 0..2M | 0.048 s, 0.44 G | 0.014 s, 0.16 G (0.014 s, 0.14 G) |
+| 2M over 44 bits | 0.132 s, 1.20 G | 0.041 s, 0.46 G (0.040 s, 0.39 G) |
+
+Peak memory 266 MB -> 230 MB (C's) with scattered keys. The plain loop is now faster than the same
+program written with data.count_distinct (0.059 s with scattered keys), which calls its key function
+three times a row.
+
+Attack round: 5944_set_size_only (against Python, and under the sanitizers: no leak from the loop
+not generated): [Int] elements, a struct's field in a list kept whole, a range loop by index, a column
+after the struct-of-arrays rewrite; no keys, one, keys at both ends of Int (a span of all 64 bits),
+negatives, a small range (the bitmap), 300K scattered keys (the parts); and five loops that must stay
+as written (a lookup after, a map not empty before, false stored, `..=`, a body of two statements).
+The C showed the count on the four meant to get it and on none of the five. Findings, both in the
+port of the C before any test ran: a key range of all 64 bits wrapped the stored key + 1 to the empty
+slot's 0 (the smallest key, always there, is now counted once at the end instead), and one part made a
+shift of 64 bits, undefined in C.
+
 ## A list element a later call needs read before an earlier call (index-tree walks -10%)
 
 In a tree kept in lists, `let a = height(t, t.lft[n])` then `let b = height(t, t.rgt[n])` read

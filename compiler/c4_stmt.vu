@@ -1044,8 +1044,10 @@ fn stmts(var g: G, b: Node) -> Bool:
         let w = pf_stmt_w(g, st, nm[0], nm[1], nm[2], nm[3])
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
-    hoist_tries(&g, st)
-    if st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
+    let dc_done = not g.lean and not g.par_on and not g.spec and dc_plan(&g, b, i)
+    if not dc_done: hoist_tries(&g, st)
+    if dc_done: div = false
+    elif st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
       let sb = tmp(&g)
       emit(&g, "uint8_t " + sb + "[VU_BUILD_BUF]; /* transient cache key */")
       g.str_seed = "{{" + sb + ", 0, -VU_BUILD_BUF - 1}}"
@@ -12552,3 +12554,81 @@ fn ehl_plan(var g: G, b: Node, i: Int, var mine: [Int]):
       emit(&g, "int64_t " + tv + " __attribute__((unused)) = (uint64_t)(" + ic + ") < (uint64_t)(" + xc + ").len ? (int64_t)(" + xc + ").data[" + ic + "] : 0;")
       g.ehl[r.id] = tv
       mine.push(r.id)
+
+# ---- a set used only for its size: `var seen: {Int: Bool} = {}`, then `for row in rows: seen[row.key]
+# = true` (or `for x in xs: seen[x] = true`, or `for i in 0..xs.len: seen[xs[i]] = true`, the form the
+# struct-of-arrays rewrite leaves), and after the loop nothing but seen.len: the loop becomes one count
+# of the different keys, vu_count_distinct (rt/runtime.c: a bitmap for a small range, else parts that
+# fit in cache), stored as the map's size. Nothing else can see the map (no entries are made), the
+# keys are plain reads that can't fail, so nothing else changes. bench/intent/distinct, 10M rows:
+# see CHANGELOG.
+
+# The C for the list xs, its element's size and the key's offset in it, "" if e isn't a key dc_plan takes
+fn dc_list(var g: G, lp: Node) -> [Str]:
+  var none: [Str] = []
+  let body = lp.kids[lp.kids.len - 1]
+  if body.kids.len != 1: return none
+  let st = body.kids[0]
+  if st.k != "assign" or st.kids.len != 2 or (st.op != "" and st.op != "="): return none
+  let tg = st.kids[0]
+  if tg.k != "index" or tg.kids.len != 2 or tg.kids[0].k != "name": return none
+  if st.kids[1].k != "bool" or not st.kids[1].flag: return none
+  let key = tg.kids[1]
+  if lp.k == "each":
+    if lp.name2 != "" or lp.flag or lp.kids[0].k != "name": return none
+    let lv = lookup(g, lp.kids[0].name)
+    if lv < 0 or g.vars[lv].nlw != "" or g.vars[lv].bits or tkind(g, g.vars[lv].ty) != "list": return none
+    let et = inner_of(g.vars[lv].ty)
+    let xs = var_lv(g, lv)
+    if et == "Int" and key.k == "name" and key.name == lp.name: return [xs, "8", "0"]
+    if tkind(g, et) == "struct" and key.k == "field" and key.kids.len == 1 and key.kids[0].k == "name" and key.kids[0].name == lp.name and struct_field(g, et, key.name) == "Int" and not is_n32(g, et, key.name):
+      return [xs, "sizeof *(" + xs + ").data", "__builtin_offsetof(__typeof__(*(" + xs + ").data), " + cf(key.name) + ")"]
+    return none
+  if lp.k != "range" or lp.flag or lp.flag2 or lp.is_par or lp.kids.len != 3: return none
+  if lp.kids[0].k != "int" or lp.kids[0].ival != 0: return none
+  let hi = lp.kids[1]
+  if hi.k != "field" or hi.name != "len" or hi.kids.len != 1: return none
+  if (key.k != "index" and key.k != "uindex") or key.kids.len != 2 or key.kids[1].k != "name" or key.kids[1].name != lp.name: return none
+  let ln = ipf_list(key.kids[0])
+  if ln == "" or ln != ipf_list(hi.kids[0]): return none
+  if key.kids[0].k == "name":
+    let lv = lookup(g, ln)
+    if lv < 0 or g.vars[lv].nlw != "" or g.vars[lv].bits or g.vars[lv].ty != "[Int]": return none
+    return [var_lv(g, lv), "8", "0"]
+  let rv = lookup(g, key.kids[0].kids[0].name)
+  if rv < 0 or tkind(g, g.vars[rv].ty) != "struct" or probe_type(&g, key.kids[0]) != "[Int]": return none
+  return [ipf_col_c(g, ln), "8", "0"]
+
+# Whether e mentions name other than as name.len
+fn dc_only_len(e: Node, name: Str) -> Bool:
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "name" and e.name == name: return false
+  if e.k != "field" and e.k != "call" and (e.name == name or e.name2 == name): return false
+  for x in e.kids:
+    if not dc_only_len(x, name): return false
+  return true
+
+fn dc_plan(var g: G, b: Node, i: Int) -> Bool:
+  let lp = b.kids[i]
+  if lp.k != "each" and lp.k != "range": return false
+  let body = lp.kids[lp.kids.len - 1]
+  if body.kids.len != 1 or body.kids[0].k != "assign": return false
+  let tg = body.kids[0].kids[0]
+  if tg.k != "index" or tg.kids.len != 2 or tg.kids[0].k != "name": return false
+  let sn = tg.kids[0].name + ""
+  let sv = lookup(g, sn)
+  if sv < 0 or g.vars[sv].ty != "{{Int: Bool}}": return false
+  # (declared empty in this block, not mentioned between, only its size after)
+  var d = -1
+  for j in 0..i:
+    if b.kids[j].k == "let" and b.kids[j].name == sn: d = j
+  if d < 0 or b.kids[d].kids.len == 0 or b.kids[d].kids[b.kids[d].kids.len - 1].k != "map" or b.kids[d].kids[b.kids[d].kids.len - 1].kids.len != 0: return false
+  for j in d + 1..i:
+    if not dc_only_len(b.kids[j], sn) or mentions(b.kids[j], sn): return false
+  for j in i + 1..b.kids.len:
+    if not dc_only_len(b.kids[j], sn): return false
+  let l = dc_list(&g, lp)
+  if l.len == 0: return false
+  emit(&g, "(" + var_lv(g, sv) + ").live = vu_count_distinct((" + l[0] + ").data, " + l[1] + ", " + l[2] + ", vu_len((" + l[0] + ").len));")
+  rep_note(&g, "a set used only for its size: its different keys counted, no set made")
+  return true
