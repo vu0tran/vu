@@ -3438,6 +3438,7 @@ typedef struct {
     int used;
     bool overflow, packed;
     vu_key_batch *batch;
+    uint16_t *small;
     int64_t count, trips;
 } vu_row_fold;
 static inline vu_row_fold vu_fold_begin(int64_t n) {
@@ -3472,19 +3473,36 @@ static inline bool vu_fold_bin(vu_row_fold *s, int64_t key, int64_t value, bool 
     vu_q->vals[vu_q->used++] = (VAL); \
     if (vu_q->used == 256) DRAIN(&(MAP), vu_q); \
 } while (0)
-#define VU_END_BATCH(S, MAP, DRAIN, OVERFLOW) do { \
+#define VU_END_BATCH(S, MAP, DRAIN, WIDEN) do { \
+    if ((S).small) WIDEN(&(MAP), &(S)); \
     if ((S).batch) { \
         DRAIN(&(MAP), (S).batch); \
-        (OVERFLOW) |= (S).batch->overflow; \
+        (S).overflow |= (S).batch->overflow; \
         free((S).batch); \
     } \
 } while (0)
-#define VU_FOLD_ROW(S, MAP, KEY, VAL, SUM, SLOT, PLAN, DRAIN) do { \
+#define VU_FOLD_ROW(S, MAP, KEY, VAL, SUM, SLOT, PLAN, DRAIN, WIDEN) do { \
     int64_t vu_key = (KEY), vu_value = (VAL); \
     if (!vu_fold_bin(&(S), vu_key, vu_value, SUM)) { \
         VU_FOLD_FLUSH(S, MAP, SLOT, SUM); \
         if (++(S).count == 16384 && (MAP).live >= 12288 && (S).trips >= 65536) \
-            (S).packed = PLAN(&(MAP), (S).trips, &(S).batch); \
+            (S).packed = PLAN(&(MAP), &(S)); \
+        if ((S).small) { \
+            /* A biased sum in [1,65535]. Zero is an unused bucket. \
+               Unsigned addition, including a negative value, avoids \
+               signed overflow even on the attempt that must widen. */ \
+            if ((uint64_t)vu_key < (uint64_t)(MAP).nidx) { \
+                uint16_t vu_old = (S).small[vu_key]; \
+                uint64_t vu_n = (uint64_t)(vu_old ? vu_old : 32768) + (uint64_t)vu_value; \
+                if (vu_n - 1 < UINT16_MAX) { \
+                    (S).small[vu_key] = (uint16_t)vu_n; \
+                    (MAP).ord[(MAP).live] = (uint32_t)vu_key; \
+                    (MAP).live += !vu_old; \
+                    break; \
+                } \
+            } \
+            WIDEN(&(MAP), &(S)); \
+        } \
         if ((S).batch) { VU_BATCH_ROW(S, MAP, vu_key, vu_value, DRAIN); break; } \
         __typeof__(SLOT(&(MAP), &vu_key, 0, false)) vu_slot; \
         bool vu_fresh = false; \
@@ -14532,6 +14550,7 @@ VU_FN vu_str fn_plain_name(vu_str *restrict v_n);
 VU_FN VU_CLONE int64_t fn_def_cmd(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_name, vu_str *restrict v_path, bool v_dups);
 VU_FN void fn_fail_early(vu_str *restrict v_path, bool v_json, int64_t v_line, vu_str *restrict v_msg);
 VU_FN bool fn_on_path(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_name);
+VU_FN vu_str fn_cpu_info_key(vu_str *restrict v_info);
 VU_FN vu_str fn_cpu_key(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_flags);
 VU_FN bool fn_mac_host(vu_cap v_fs);
 VU_FN int64_t fn_nesting(vu_str *restrict v_c);
@@ -19507,6 +19526,13 @@ static inline bool *vu_mentkv_M3_IntBool(const M3_IntBool *m, int64_t ix, int64_
         *k = (int64_t)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
         return &vu_mvals_M3_IntBool(m)[b];
     }
+    /* The ordered walk of a large hashed map follows random addresses.
+       Only read ahead inside ord on the hashed path. */
+    if (m->nidx > 131072 && ix + 16 < m->nents) {
+        uint32_t next = m->ord[ix + 16];
+        __builtin_prefetch(&m->ents[next]);
+        __builtin_prefetch(m->ctrl + next);
+    }
     ME_M3_IntBool *en = vu_ment_M3_IntBool(m, ix);
     if (!en) return NULL;
     *k = en->key;
@@ -19652,12 +19678,13 @@ static inline bool vu_mpf_grow_M3_IntBool(const M3_IntBool *m, int64_t trips) {
    0.048 from a stepped variable, bench/interleave/ins_small.vu) */
 static inline bool vu_mpf_on_M3_IntBool(const M3_IntBool *m, uint64_t lim) { return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_M3_IntBool) >= lim; }
 /* (m hashed, vu_mpf_on) */
-static inline void vu_mpfw_M3_IntBool(const M3_IntBool *m, int64_t k) {
+static inline uint64_t vu_mpfw_M3_IntBool(const M3_IntBool *m, int64_t k) {
     int64_t nidx = m->nidx;
     uint64_t h = m->sip ? vu_hash_int(k) : vu_hash_int_fast(k, nidx);
     uint64_t pos = h & (uint64_t)(nidx - 1);
     __builtin_prefetch(m->ctrl + pos, 1);
     __builtin_prefetch(&m->ents[pos], 1);
+    return pos;
 }
 /* An empty bucket for hash h (and how many groups the probe read, in *groups) */
 static inline uint64_t vu_mfree_M3_IntBool(const M3_IntBool *m, uint64_t h, int64_t *groups) {
@@ -20097,6 +20124,16 @@ __attribute__((noinline)) VU_ONCE void vu_mdcheck_M3_IntBool(M3_IntBool *m, int6
     vu_mgrow_M3_IntBool(m);
 }
 #endif
+/* Reserve an empty bucket found by the ordinary probe. Callers have
+   checked capacity in both the hash table and the insertion order. */
+static inline void vu_mplace_M3_IntBool(M3_IntBool *m, const int64_t *k, uint64_t h, uint64_t i) {
+    vu_mset_ctrl_M3_IntBool(m, i, (uint8_t)(h >> 57));
+    m->grow--;
+    ME_M3_IntBool *en = &m->ents[i];
+    en->key = *k;
+    m->ord[m->nents++] = (uint32_t)i;
+    m->live++;
+}
 /* A new entry for k in a hashed map (k not in it, hash h when the map has a table), its key copied or
    (take) taken; returns its bucket (its index in the small array). The map may become dense first
    (dnext is INT64_MAX in the other layouts). */
@@ -20122,12 +20159,7 @@ static int64_t vu_madd_M3_IntBool(M3_IntBool *m, int64_t *k, uint64_t h, uint64_
     }
     int64_t gs = 0;
     uint64_t i = at != UINT64_MAX ? at : vu_mfree_M3_IntBool(m, h, &gs);
-    vu_mset_ctrl_M3_IntBool(m, i, (uint8_t)(h >> 57));
-    m->grow--;
-    ME_M3_IntBool *en = &m->ents[i];
-    en->key = *k;
-    m->ord[m->nents++] = (uint32_t)i;
-    m->live++;
+    vu_mplace_M3_IntBool(m, k, h, i);
     if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
         m->sip = true;
         vu_mrehash_M3_IntBool(m, m->nidx, false);
@@ -20262,14 +20294,45 @@ static inline bool *vu_mslot_M3_IntBool(M3_IntBool *m, int64_t *k, bool d, bool 
     return vu_mslotx_M3_IntBool(m, k, d, take);
 }
 #ifdef VU_FOLD_M3_IntBool
+/* While a private group sum fits, use two bytes per bucket. Convert to
+   ordinary values and presence bits before the map can escape, or before
+   an update needs a wider sum or a different key range. ord is already
+   in first-seen order. nidx is a power of two above 12288 here. */
+static __attribute__((noinline)) void vu_mwiden_M3_IntBool(M3_IntBool *m, vu_row_fold *s) {
+    bool *vals = (bool *)vu_lalloc((size_t)m->nidx * sizeof(*vals));
+    uint64_t *bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntBool(m->nidx));
+    for (int64_t j = 0; j < m->nidx; j += 64) {
+        uint64_t mask = 0;
+        for (int i = 0; i < 64; ++i) {
+            int64_t v = s->small[j + i];
+            vals[j + i] = (bool)(v - 32768);
+            mask |= (uint64_t)(v != 0) << i;
+        }
+        bits[j >> 5] = bits[(j >> 5) + 1] = mask;
+    }
+    free(s->small);
+    s->small = NULL;
+    m->ents = (ME_M3_IntBool *)(void *)vals;
+    m->bits = bits;
+    m->idx = NULL;
+    m->dmode = 1;
+    m->dpeak = m->nents = m->live;
+    m->dnext = INT64_MAX;
+    m->dbase = m->grow = 0;
+    vu_mdset_M3_IntBool(m);
+}
 /* Once a fresh Int grouping map has seen thousands of mostly distinct
    keys, avoid repeated full-table rebuilds. The row count is only a hint.
    Cap the speculation, and keep all ordinary growth and collision checks. */
-static __attribute__((noinline)) bool vu_mplan_M3_IntBool(M3_IntBool *m, int64_t trips, vu_key_batch **batch) {
+static __attribute__((noinline)) bool vu_mplan_M3_IntBool(M3_IntBool *m, vu_row_fold *s) {
+    int64_t trips = s->trips;
     if (m->dmode || m->sip || !m->nidx || m->nents != m->live) return false;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
+    bool small = sizeof(bool) == sizeof(int64_t);
     for (int64_t i = 0; i < m->nents; ++i) {
-        int64_t k = (int64_t)m->ents[m->ord[i]].key;
+        ME_M3_IntBool *e = &m->ents[m->ord[i]];
+        int64_t k = (int64_t)e->key, v = (int64_t)e->val;
+        if (v < -32767 || v > 32767) small = false;
         if (k < lo) lo = k;
         if (k > hi) hi = k;
     }
@@ -20281,7 +20344,17 @@ static __attribute__((noinline)) bool vu_mplan_M3_IntBool(M3_IntBool *m, int64_t
         m->dlo = 0;
         m->dhi = end - 1;
         m->dpeak = m->live;
-        vu_mtodense_M3_IntBool(m, INT64_MIN);
+        if (small && end >= 131072 && (s->small = calloc((size_t)end, sizeof(*s->small)))) {
+            for (int64_t i = 0; i < m->nents; ++i) {
+                ME_M3_IntBool *e = &m->ents[m->ord[i]];
+                m->ord[i] = (uint32_t)e->key;
+                s->small[e->key] = (uint16_t)((int64_t)e->val + 32768);
+            }
+            vu_lfree(m->ctrl, vu_mtbytes_M3_IntBool(m->nidx));
+            m->ctrl = NULL;
+            m->ents = NULL;
+            m->nidx = end;
+        } else vu_mtodense_M3_IntBool(m, INT64_MIN);
         if (m->cap <= end) {
             m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t),
                 (size_t)(end + 1) * sizeof(uint32_t), (size_t)m->live * sizeof(uint32_t));
@@ -20293,15 +20366,39 @@ static __attribute__((noinline)) bool vu_mplan_M3_IntBool(M3_IntBool *m, int64_t
         int64_t want = trips > 2097152 ? 2097152 : trips;
         while (n < want) n *= 2;
         if (n > m->nidx) vu_mrehash_M3_IntBool(m, n, false);
-        *batch = calloc(1, sizeof(vu_key_batch));
+        s->batch = calloc(1, sizeof(vu_key_batch));
     }
     return false;
 }
 
 static __attribute__((noinline)) void vu_mdrain_M3_IntBool(M3_IntBool *m, vu_key_batch *b) {
     for (int i = 0; i < b->used; ++i) {
-        if (i + 16 < b->used && !(m->dmode & 1)) vu_mpfw_M3_IntBool(m, b->keys[i + 16]);
-        bool *p = vu_mslot_M3_IntBool(m, &b->keys[i], 0, false);
+        if (i + 16 < b->used && !(m->dmode & 1)) {
+            /* The first probe covers eight buckets and can wrap. */
+            uint64_t pos = vu_mpfw_M3_IntBool(m, b->keys[i + 16]);
+            __builtin_prefetch(&m->ents[(pos + 4) & (uint64_t)(m->nidx - 1)], 1);
+        }
+        /* Most batches have room. Use the probe's insertion point while
+           it is valid. Long probes, growth and layout changes still go
+           through the ordinary insertion path. A fresh sum is just v. */
+        int64_t *k = &b->keys[i];
+        bool *p;
+        if (!(m->dmode & 1) && m->nidx) {
+            uint64_t h = vu_mhash_M3_IntBool(m, k), at = UINT64_MAX;
+            int64_t slot = vu_mfindh_at_M3_IntBool(m, k, h, &at);
+            if (slot < 0) {
+                if (at != UINT64_MAX && m->grow > 0 && m->nents < m->cap) {
+                    vu_mplace_M3_IntBool(m, k, h, at);
+                    p = &m->ents[at].val;
+                } else {
+                    slot = vu_madd_M3_IntBool(m, k, h, at, false);
+                    p = vu_mvp_M3_IntBool(m, slot);
+                }
+                *p = sizeof(*p) == sizeof(int64_t) ? b->vals[i] : 1;
+                continue;
+            }
+            p = &m->ents[slot].val;
+        } else p = vu_mslot_M3_IntBool(m, k, 0, false);
         if (sizeof(*p) == sizeof(int64_t)) {
             int64_t v;
             if (__builtin_add_overflow((int64_t)*p, b->vals[i], &v)) b->overflow = true;
@@ -20402,12 +20499,7 @@ static int64_t vu_maddp_M3_IntBool(M3_IntBool *m, int64_t *k, uint64_t h, uint64
     }
     int64_t gs = 0;
     uint64_t i = at != UINT64_MAX ? at : vu_mfree_M3_IntBool(m, h, &gs);
-    vu_mset_ctrl_M3_IntBool(m, i, (uint8_t)(h >> 57));
-    m->grow--;
-    ME_M3_IntBool *en = &m->ents[i];
-    en->key = *k;
-    m->ord[m->nents++] = (uint32_t)i;
-    m->live++;
+    vu_mplace_M3_IntBool(m, k, h, i);
     if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
         m->sip = true;
         vu_mrehash_M3_IntBool(m, m->nidx, false);
@@ -22137,6 +22229,13 @@ static inline int64_t *vu_mentkv_M3_IntInt(const M3_IntInt *m, int64_t ix, int64
         *k = (int64_t)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
         return &vu_mvals_M3_IntInt(m)[b];
     }
+    /* The ordered walk of a large hashed map follows random addresses.
+       Only read ahead inside ord on the hashed path. */
+    if (m->nidx > 131072 && ix + 16 < m->nents) {
+        uint32_t next = m->ord[ix + 16];
+        __builtin_prefetch(&m->ents[next]);
+        __builtin_prefetch(m->ctrl + next);
+    }
     ME_M3_IntInt *en = vu_ment_M3_IntInt(m, ix);
     if (!en) return NULL;
     *k = en->key;
@@ -22282,12 +22381,13 @@ static inline bool vu_mpf_grow_M3_IntInt(const M3_IntInt *m, int64_t trips) {
    0.048 from a stepped variable, bench/interleave/ins_small.vu) */
 static inline bool vu_mpf_on_M3_IntInt(const M3_IntInt *m, uint64_t lim) { return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_M3_IntInt) >= lim; }
 /* (m hashed, vu_mpf_on) */
-static inline void vu_mpfw_M3_IntInt(const M3_IntInt *m, int64_t k) {
+static inline uint64_t vu_mpfw_M3_IntInt(const M3_IntInt *m, int64_t k) {
     int64_t nidx = m->nidx;
     uint64_t h = m->sip ? vu_hash_int(k) : vu_hash_int_fast(k, nidx);
     uint64_t pos = h & (uint64_t)(nidx - 1);
     __builtin_prefetch(m->ctrl + pos, 1);
     __builtin_prefetch(&m->ents[pos], 1);
+    return pos;
 }
 /* An empty bucket for hash h (and how many groups the probe read, in *groups) */
 static inline uint64_t vu_mfree_M3_IntInt(const M3_IntInt *m, uint64_t h, int64_t *groups) {
@@ -22727,6 +22827,16 @@ __attribute__((noinline)) VU_ONCE void vu_mdcheck_M3_IntInt(M3_IntInt *m, int64_
     vu_mgrow_M3_IntInt(m);
 }
 #endif
+/* Reserve an empty bucket found by the ordinary probe. Callers have
+   checked capacity in both the hash table and the insertion order. */
+static inline void vu_mplace_M3_IntInt(M3_IntInt *m, const int64_t *k, uint64_t h, uint64_t i) {
+    vu_mset_ctrl_M3_IntInt(m, i, (uint8_t)(h >> 57));
+    m->grow--;
+    ME_M3_IntInt *en = &m->ents[i];
+    en->key = *k;
+    m->ord[m->nents++] = (uint32_t)i;
+    m->live++;
+}
 /* A new entry for k in a hashed map (k not in it, hash h when the map has a table), its key copied or
    (take) taken; returns its bucket (its index in the small array). The map may become dense first
    (dnext is INT64_MAX in the other layouts). */
@@ -22752,12 +22862,7 @@ static int64_t vu_madd_M3_IntInt(M3_IntInt *m, int64_t *k, uint64_t h, uint64_t 
     }
     int64_t gs = 0;
     uint64_t i = at != UINT64_MAX ? at : vu_mfree_M3_IntInt(m, h, &gs);
-    vu_mset_ctrl_M3_IntInt(m, i, (uint8_t)(h >> 57));
-    m->grow--;
-    ME_M3_IntInt *en = &m->ents[i];
-    en->key = *k;
-    m->ord[m->nents++] = (uint32_t)i;
-    m->live++;
+    vu_mplace_M3_IntInt(m, k, h, i);
     if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
         m->sip = true;
         vu_mrehash_M3_IntInt(m, m->nidx, false);
@@ -22892,14 +22997,45 @@ static inline int64_t *vu_mslot_M3_IntInt(M3_IntInt *m, int64_t *k, int64_t d, b
     return vu_mslotx_M3_IntInt(m, k, d, take);
 }
 #ifdef VU_FOLD_M3_IntInt
+/* While a private group sum fits, use two bytes per bucket. Convert to
+   ordinary values and presence bits before the map can escape, or before
+   an update needs a wider sum or a different key range. ord is already
+   in first-seen order. nidx is a power of two above 12288 here. */
+static __attribute__((noinline)) void vu_mwiden_M3_IntInt(M3_IntInt *m, vu_row_fold *s) {
+    int64_t *vals = (int64_t *)vu_lalloc((size_t)m->nidx * sizeof(*vals));
+    uint64_t *bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntInt(m->nidx));
+    for (int64_t j = 0; j < m->nidx; j += 64) {
+        uint64_t mask = 0;
+        for (int i = 0; i < 64; ++i) {
+            int64_t v = s->small[j + i];
+            vals[j + i] = (int64_t)(v - 32768);
+            mask |= (uint64_t)(v != 0) << i;
+        }
+        bits[j >> 5] = bits[(j >> 5) + 1] = mask;
+    }
+    free(s->small);
+    s->small = NULL;
+    m->ents = (ME_M3_IntInt *)(void *)vals;
+    m->bits = bits;
+    m->idx = NULL;
+    m->dmode = 1;
+    m->dpeak = m->nents = m->live;
+    m->dnext = INT64_MAX;
+    m->dbase = m->grow = 0;
+    vu_mdset_M3_IntInt(m);
+}
 /* Once a fresh Int grouping map has seen thousands of mostly distinct
    keys, avoid repeated full-table rebuilds. The row count is only a hint.
    Cap the speculation, and keep all ordinary growth and collision checks. */
-static __attribute__((noinline)) bool vu_mplan_M3_IntInt(M3_IntInt *m, int64_t trips, vu_key_batch **batch) {
+static __attribute__((noinline)) bool vu_mplan_M3_IntInt(M3_IntInt *m, vu_row_fold *s) {
+    int64_t trips = s->trips;
     if (m->dmode || m->sip || !m->nidx || m->nents != m->live) return false;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
+    bool small = sizeof(int64_t) == sizeof(int64_t);
     for (int64_t i = 0; i < m->nents; ++i) {
-        int64_t k = (int64_t)m->ents[m->ord[i]].key;
+        ME_M3_IntInt *e = &m->ents[m->ord[i]];
+        int64_t k = (int64_t)e->key, v = (int64_t)e->val;
+        if (v < -32767 || v > 32767) small = false;
         if (k < lo) lo = k;
         if (k > hi) hi = k;
     }
@@ -22911,7 +23047,17 @@ static __attribute__((noinline)) bool vu_mplan_M3_IntInt(M3_IntInt *m, int64_t t
         m->dlo = 0;
         m->dhi = end - 1;
         m->dpeak = m->live;
-        vu_mtodense_M3_IntInt(m, INT64_MIN);
+        if (small && end >= 131072 && (s->small = calloc((size_t)end, sizeof(*s->small)))) {
+            for (int64_t i = 0; i < m->nents; ++i) {
+                ME_M3_IntInt *e = &m->ents[m->ord[i]];
+                m->ord[i] = (uint32_t)e->key;
+                s->small[e->key] = (uint16_t)((int64_t)e->val + 32768);
+            }
+            vu_lfree(m->ctrl, vu_mtbytes_M3_IntInt(m->nidx));
+            m->ctrl = NULL;
+            m->ents = NULL;
+            m->nidx = end;
+        } else vu_mtodense_M3_IntInt(m, INT64_MIN);
         if (m->cap <= end) {
             m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t),
                 (size_t)(end + 1) * sizeof(uint32_t), (size_t)m->live * sizeof(uint32_t));
@@ -22923,15 +23069,39 @@ static __attribute__((noinline)) bool vu_mplan_M3_IntInt(M3_IntInt *m, int64_t t
         int64_t want = trips > 2097152 ? 2097152 : trips;
         while (n < want) n *= 2;
         if (n > m->nidx) vu_mrehash_M3_IntInt(m, n, false);
-        *batch = calloc(1, sizeof(vu_key_batch));
+        s->batch = calloc(1, sizeof(vu_key_batch));
     }
     return false;
 }
 
 static __attribute__((noinline)) void vu_mdrain_M3_IntInt(M3_IntInt *m, vu_key_batch *b) {
     for (int i = 0; i < b->used; ++i) {
-        if (i + 16 < b->used && !(m->dmode & 1)) vu_mpfw_M3_IntInt(m, b->keys[i + 16]);
-        int64_t *p = vu_mslot_M3_IntInt(m, &b->keys[i], 0, false);
+        if (i + 16 < b->used && !(m->dmode & 1)) {
+            /* The first probe covers eight buckets and can wrap. */
+            uint64_t pos = vu_mpfw_M3_IntInt(m, b->keys[i + 16]);
+            __builtin_prefetch(&m->ents[(pos + 4) & (uint64_t)(m->nidx - 1)], 1);
+        }
+        /* Most batches have room. Use the probe's insertion point while
+           it is valid. Long probes, growth and layout changes still go
+           through the ordinary insertion path. A fresh sum is just v. */
+        int64_t *k = &b->keys[i];
+        int64_t *p;
+        if (!(m->dmode & 1) && m->nidx) {
+            uint64_t h = vu_mhash_M3_IntInt(m, k), at = UINT64_MAX;
+            int64_t slot = vu_mfindh_at_M3_IntInt(m, k, h, &at);
+            if (slot < 0) {
+                if (at != UINT64_MAX && m->grow > 0 && m->nents < m->cap) {
+                    vu_mplace_M3_IntInt(m, k, h, at);
+                    p = &m->ents[at].val;
+                } else {
+                    slot = vu_madd_M3_IntInt(m, k, h, at, false);
+                    p = vu_mvp_M3_IntInt(m, slot);
+                }
+                *p = sizeof(*p) == sizeof(int64_t) ? b->vals[i] : 1;
+                continue;
+            }
+            p = &m->ents[slot].val;
+        } else p = vu_mslot_M3_IntInt(m, k, 0, false);
         if (sizeof(*p) == sizeof(int64_t)) {
             int64_t v;
             if (__builtin_add_overflow((int64_t)*p, b->vals[i], &v)) b->overflow = true;
@@ -23032,12 +23202,7 @@ static int64_t vu_maddp_M3_IntInt(M3_IntInt *m, int64_t *k, uint64_t h, uint64_t
     }
     int64_t gs = 0;
     uint64_t i = at != UINT64_MAX ? at : vu_mfree_M3_IntInt(m, h, &gs);
-    vu_mset_ctrl_M3_IntInt(m, i, (uint8_t)(h >> 57));
-    m->grow--;
-    ME_M3_IntInt *en = &m->ents[i];
-    en->key = *k;
-    m->ord[m->nents++] = (uint32_t)i;
-    m->live++;
+    vu_mplace_M3_IntInt(m, k, h, i);
     if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
         m->sip = true;
         vu_mrehash_M3_IntInt(m, m->nidx, false);
@@ -179901,209 +180066,4 @@ VU_FN T_CT fn_stmt_value(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restri
     #line 18496 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN bool fn_s_fail(T_G *restrict v_g, T_Node *restrict v_n) {
-    #line 18529 "vuc.vu"
-    VU_ENTER("s_fail");
-    #line 18530 "vuc.vu"
-    VU_AT(VU_L(18530));
-    #line 18530 "vuc.vu"
-    if ((!(*v_g).f_fails)) {
-        #line 18530 "vuc.vu"
-        VU_AT(VU_L(18530));
-        #line 18530 "vuc.vu"
-        ({ T_G* _t1 = &(*v_g); int64_t _t2 = (*v_n).f_line; vu_str _t3 = vu_str_lit("only a function marked throws can fail; mark it (fn f() -> T throws:) or use panic(...)", 87); fn_err(_t1, _t2, &_t3); drop_Str(&_t3); });
-    #line 18530 "vuc.vu"
-    }
-    #line 18531 "vuc.vu"
-    VU_AT(VU_L(18531));
-    #line 18531 "vuc.vu"
-    if ((*v_g).f_par_on) {
-        #line 18531 "vuc.vu"
-        VU_AT(VU_L(18531));
-        #line 18531 "vuc.vu"
-        ({ T_G* _t4 = &(*v_g); int64_t _t5 = (*v_n).f_line; vu_str _t8 = ({ uint8_t _t7[VU_BUILD_BUF]; vu_str _t6 = {_t7, 0, -VU_BUILD_BUF - 1}; vu_str_cat_bytes(&_t6, (const uint8_t *)"'fail' can't leave the par loop on line ", 40); vu_str_cat_int(&_t6, (long long)(fn_lnum((*v_g).f_par_line))); vu_str_cat_bytes(&_t6, (const uint8_t *)" early", 6); vu_str_unstack(&_t6); }); fn_err(_t4, _t5, &_t8); drop_Str(&_t8); });
-    #line 18531 "vuc.vu"
-    }
-    #line 18532 "vuc.vu"
-    VU_AT(VU_L(18532));
-    #line 18532 "vuc.vu"
-    vu_str v_et = fn_err_of(&(*v_g).f_rett);
-    #line 18532 "vuc.vu"
-    vu_hc _t9 = {0};
-    #line 18533 "vuc.vu"
-    VU_AT(VU_L(18533));
-    #line 18533 "vuc.vu"
-    T_EInfo *_t10 = (T_EInfo *)1;
-    #line 18533 "vuc.vu"
-    if (({ vu_str *_t11 = &v_et; bool _t12 = (!vu_str_eq_lit(&(*_t11), "", 0)); _t12; })) {
-        #line 18534 "vuc.vu"
-        VU_AT(VU_L(18534));
-        #line 18534 "vuc.vu"
-        if (({ vu_str _t13 = fn_probe_type(&(*v_g), &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(18534)))); bool _t14 = (vu_str_eq_lit(&_t13, "Str", 3)); drop_Str(&_t13); _t14; })) {
-            #line 18535 "vuc.vu"
-            VU_AT(VU_L(18535));
-            #line 18535 "vuc.vu"
-            T_EInfo *_t15 = (T_EInfo *)1;
-            #line 18535 "vuc.vu"
-            vu_str v_hint = ({ vu_str *_t16 = &(*vu_atn_L_S_Variant(&(*({ if ((uintptr_t)_t15 <= 1) _t15 = vu_mgetc_M3_StrS_EInfo(&_t9, &(*v_g).f_enums, &v_et, VU_L(18535)); _t15; })).f_variants, 0, VU_L(18535))).f_name; vu_str _t17 = vu_str_copy(&(*_t16)); _t17; });
-            #line 18536 "vuc.vu"
-            VU_AT(VU_L(18536));
-            #line 18536 "vuc.vu"
-            if (({ int64_t _t20 = ({ L_S_Fld *_t18 = &(*vu_atn_L_S_Variant(&(*({ if ((uintptr_t)_t15 <= 1) _t15 = vu_mgetc_M3_StrS_EInfo(&_t9, &(*v_g).f_enums, &v_et, VU_L(18536)); _t15; })).f_variants, 0, VU_L(18536))).f_fields; int64_t _t19 = vu_len(((*_t18)).len); _t19; }); int64_t _t21 = 0; (_t20 > _t21); })) {
-                #line 18536 "vuc.vu"
-                VU_AT(VU_L(18536));
-                #line 18536 "vuc.vu"
-                { vu_str_room(&v_hint, 5); vu_str_put(&v_hint, (const uint8_t *)"(...)", 5); }
-            #line 18536 "vuc.vu"
-            }
-            #line 18537 "vuc.vu"
-            VU_AT(VU_L(18537));
-            #line 18537 "vuc.vu"
-            ({ T_G* _t24 = &(*v_g); int64_t _t25 = (*v_n).f_line; vu_str _t39 = ({ vu_str _t26 = vu_str_lit("this function fails with ", 25); vu_str _t38 = ({ vu_str _t27 = fn_tn(&v_et); vu_str _t37 = ({ vu_str _t28 = vu_str_lit(" values (throws ", 16); vu_str _t36 = ({ vu_str _t29 = fn_tn(&v_et); vu_str _t35 = ({ vu_str _t30 = vu_str_lit("), so fail with one, like: fail ", 32); vu_str _t34 = ({ vu_str *_t31 = &v_hint; vu_str _t33 = ({ vu_str _t32 = {0}; vu_str_reserve(&_t32, (_t26).len + (_t27).len + (_t28).len + (_t29).len + (_t30).len + ((*_t31)).len); vu_str_cat(&_t32, &_t26); vu_str_cat(&_t32, &_t27); vu_str_cat(&_t32, &_t28); vu_str_cat(&_t32, &_t29); vu_str_cat(&_t32, &_t30); vu_str_cat(&_t32, &(*_t31)); _t32; }); _t33; }); drop_Str(&_t30); _t34; }); drop_Str(&_t29); _t35; }); drop_Str(&_t28); _t36; }); drop_Str(&_t27); _t37; }); drop_Str(&_t26); _t38; }); fn_err(_t24, _t25, &_t39); drop_Str(&_t39); });
-            #line 18534 "vuc.vu"
-            drop_Str(&v_hint);
-        #line 18534 "vuc.vu"
-        }
-        #line 18534 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18538 "vuc.vu"
-        VU_AT(VU_L(18538));
-        #line 18538 "vuc.vu"
-        T_CT v_ec = ({ T_G* _t40 = &(*v_g); T_Node* _t41 = &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(18538))); vu_str* _t42 = &v_et; T_CT _t43 = fn_value(_t40, _t41, _t42);  _t43; });
-        #line 18538 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18539 "vuc.vu"
-        VU_AT(VU_L(18539));
-        #line 18539 "vuc.vu"
-        vu_str v_eev = fn_tmp(&(*v_g));
-        #line 18539 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18540 "vuc.vu"
-        VU_AT(VU_L(18540));
-        #line 18540 "vuc.vu"
-        ({ vu_str _t44 = vu_str_lit("{", 1); fn_open(&(*v_g), &_t44); drop_Str(&_t44); });
-        #line 18540 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18541 "vuc.vu"
-        VU_AT(VU_L(18541));
-        #line 18541 "vuc.vu"
-        ({ T_G* _t45 = &(*v_g); vu_str _t60 = ({ vu_str _t49 = ({ T_G* _t46 = &(*v_g); vu_str* _t47 = &v_et; vu_str _t48 = fn_ct(_t46, _t47);  _t48; }); vu_str _t59 = ({ vu_str _t50 = vu_str_lit(" ", 1); vu_str _t58 = ({ vu_str *_t51 = &v_eev; vu_str _t57 = ({ vu_str _t52 = vu_str_lit(" = ", 3); vu_str _t56 = ({ vu_str _t53 = vu_str_lit(";", 1); vu_str _t55 = ({ vu_str _t54 = {0}; vu_str_reserve(&_t54, (_t49).len + (_t50).len + ((*_t51)).len + (_t52).len + (v_ec.f_code).len + (_t53).len); vu_str_cat(&_t54, &_t49); vu_str_cat(&_t54, &_t50); vu_str_cat(&_t54, &(*_t51)); vu_str_cat(&_t54, &_t52); vu_str_cat(&_t54, &v_ec.f_code); vu_str_cat(&_t54, &_t53); _t54; }); drop_Str(&_t53); _t55; }); drop_Str(&_t52); _t56; }); _t57; }); drop_Str(&_t50); _t58; }); drop_Str(&_t49); _t59; }); fn_emit(_t45, _t60);  });
-        #line 18541 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18542 "vuc.vu"
-        VU_AT(VU_L(18542));
-        #line 18542 "vuc.vu"
-        fn_emit_drops_from(&(*v_g), 0);
-        #line 18542 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18543 "vuc.vu"
-        VU_AT(VU_L(18543));
-        #line 18543 "vuc.vu"
-        ({ T_G* _t61 = &(*v_g); vu_str _t84 = ({ vu_str _t62 = vu_str_lit("return (", 8); vu_str _t83 = ({ vu_str _t66 = ({ T_G* _t63 = &(*v_g); vu_str* _t64 = &(*v_g).f_rett; vu_str _t65 = fn_ct(_t63, _t64);  _t65; }); vu_str _t82 = ({ vu_str _t67 = vu_str_lit("){.bad = 1, .err = vu_etext_", 28); vu_str _t81 = ({ vu_str *_t68 = &v_et; vu_str _t80 = ({ vu_str _t69 = vu_str_lit("(&", 2); vu_str _t79 = ({ vu_str *_t70 = &v_eev; vu_str _t78 = ({ vu_str _t71 = vu_str_lit("), .eval = ", 11); vu_str _t77 = ({ vu_str *_t72 = &v_eev; vu_str _t76 = ({ vu_str _t73 = vu_str_lit("};", 2); vu_str _t75 = ({ vu_str _t74 = {0}; vu_str_reserve(&_t74, (_t62).len + (_t66).len + (_t67).len + ((*_t68)).len + (_t69).len + ((*_t70)).len + (_t71).len + ((*_t72)).len + (_t73).len); vu_str_cat(&_t74, &_t62); vu_str_cat(&_t74, &_t66); vu_str_cat(&_t74, &_t67); vu_str_cat(&_t74, &(*_t68)); vu_str_cat(&_t74, &_t69); vu_str_cat(&_t74, &(*_t70)); vu_str_cat(&_t74, &_t71); vu_str_cat(&_t74, &(*_t72)); vu_str_cat(&_t74, &_t73); _t74; }); drop_Str(&_t73); _t75; }); _t76; }); drop_Str(&_t71); _t77; }); _t78; }); drop_Str(&_t69); _t79; }); _t80; }); drop_Str(&_t67); _t81; }); drop_Str(&_t66); _t82; }); drop_Str(&_t62); _t83; }); fn_emit(_t61, _t84);  });
-        #line 18543 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18544 "vuc.vu"
-        VU_AT(VU_L(18544));
-        #line 18544 "vuc.vu"
-        fn_close(&(*v_g));
-        #line 18544 "vuc.vu"
-        _t10 = (T_EInfo *)1;
-        #line 18545 "vuc.vu"
-        VU_AT(VU_L(18545));
-        #line 18545 "vuc.vu"
-        {
-            #line 18545 "vuc.vu"
-            bool _t85 = true;
-            #line 18545 "vuc.vu"
-            drop_Str(&v_eev);
-            #line 18545 "vuc.vu"
-            drop_S_CT(&v_ec);
-            #line 18545 "vuc.vu"
-            drop_Str(&v_et);
-            #line 18545 "vuc.vu"
-            return _t85;
-        #line 18545 "vuc.vu"
-        }
-    #line 18533 "vuc.vu"
-    }
-    #line 18546 "vuc.vu"
-    VU_AT(VU_L(18546));
-    #line 18546 "vuc.vu"
-    vu_str v_pt = fn_probe_type(&(*v_g), &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(18546))));
-    #line 18546 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18547 "vuc.vu"
-    VU_AT(VU_L(18547));
-    #line 18547 "vuc.vu"
-    if (({ vu_str _t89 = ({ T_G* _t86 = &(*v_g); vu_str* _t87 = &v_pt; vu_str _t88 = fn_tkind(_t86, _t87);  _t88; }); bool _t90 = (vu_str_eq_lit(&_t89, "enum", 4)); drop_Str(&_t89); _t90; })) {
-        #line 18548 "vuc.vu"
-        VU_AT(VU_L(18548));
-        #line 18548 "vuc.vu"
-        ({ T_G* _t91 = &(*v_g); int64_t _t92 = (*v_n).f_line; vu_str _t104 = ({ vu_str _t93 = vu_str_lit("to fail with ", 13); vu_str _t103 = ({ vu_str _t94 = fn_tn(&v_pt); vu_str _t102 = ({ vu_str _t95 = vu_str_lit(" values, declare the function 'throws ", 38); vu_str _t101 = ({ vu_str _t96 = fn_tn(&v_pt); vu_str _t100 = ({ vu_str _t97 = vu_str_lit("'; a plain 'throws' fails with a message (Str)", 46); vu_str _t99 = ({ vu_str _t98 = {0}; vu_str_reserve(&_t98, (_t93).len + (_t94).len + (_t95).len + (_t96).len + (_t97).len); vu_str_cat(&_t98, &_t93); vu_str_cat(&_t98, &_t94); vu_str_cat(&_t98, &_t95); vu_str_cat(&_t98, &_t96); vu_str_cat(&_t98, &_t97); _t98; }); drop_Str(&_t97); _t99; }); drop_Str(&_t96); _t100; }); drop_Str(&_t95); _t101; }); drop_Str(&_t94); _t102; }); drop_Str(&_t93); _t103; }); fn_err(_t91, _t92, &_t104); drop_Str(&_t104); });
-    #line 18547 "vuc.vu"
-    }
-    #line 18549 "vuc.vu"
-    VU_AT(VU_L(18549));
-    #line 18549 "vuc.vu"
-    T_CT v_c = ({ vu_str _t105 = vu_str_lit("Str", 3); T_CT _t106 = fn_value(&(*v_g), &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(18549))), &_t105); drop_Str(&_t105); _t106; });
-    #line 18549 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18550 "vuc.vu"
-    VU_AT(VU_L(18550));
-    #line 18550 "vuc.vu"
-    vu_str v_ev = fn_tmp(&(*v_g));
-    #line 18550 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18551 "vuc.vu"
-    VU_AT(VU_L(18551));
-    #line 18551 "vuc.vu"
-    ({ vu_str _t107 = vu_str_lit("{", 1); fn_open(&(*v_g), &_t107); drop_Str(&_t107); });
-    #line 18551 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18552 "vuc.vu"
-    VU_AT(VU_L(18552));
-    #line 18552 "vuc.vu"
-    ({ T_G* _t108 = &(*v_g); vu_str _t118 = ({ vu_str _t109 = vu_str_lit("vu_str ", 7); vu_str _t117 = ({ vu_str *_t110 = &v_ev; vu_str _t116 = ({ vu_str _t111 = vu_str_lit(" = ", 3); vu_str _t115 = ({ vu_str _t112 = vu_str_lit(";", 1); vu_str _t114 = ({ vu_str _t113 = {0}; vu_str_reserve(&_t113, (_t109).len + ((*_t110)).len + (_t111).len + (v_c.f_code).len + (_t112).len); vu_str_cat(&_t113, &_t109); vu_str_cat(&_t113, &(*_t110)); vu_str_cat(&_t113, &_t111); vu_str_cat(&_t113, &v_c.f_code); vu_str_cat(&_t113, &_t112); _t113; }); drop_Str(&_t112); _t114; }); drop_Str(&_t111); _t115; }); _t116; }); drop_Str(&_t109); _t117; }); fn_emit(_t108, _t118);  });
-    #line 18552 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18553 "vuc.vu"
-    VU_AT(VU_L(18553));
-    #line 18553 "vuc.vu"
-    fn_emit_drops_from(&(*v_g), 0);
-    #line 18553 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18554 "vuc.vu"
-    VU_AT(VU_L(18554));
-    #line 18554 "vuc.vu"
-    ({ T_G* _t119 = &(*v_g); vu_str _t134 = ({ vu_str _t120 = vu_str_lit("return (", 8); vu_str _t133 = ({ vu_str _t124 = ({ T_G* _t121 = &(*v_g); vu_str* _t122 = &(*v_g).f_rett; vu_str _t123 = fn_ct(_t121, _t122);  _t123; }); vu_str _t132 = ({ vu_str _t125 = vu_str_lit("){.bad = 1, .err = ", 19); vu_str _t131 = ({ vu_str *_t126 = &v_ev; vu_str _t130 = ({ vu_str _t127 = vu_str_lit("};", 2); vu_str _t129 = ({ vu_str _t128 = {0}; vu_str_reserve(&_t128, (_t120).len + (_t124).len + (_t125).len + ((*_t126)).len + (_t127).len); vu_str_cat(&_t128, &_t120); vu_str_cat(&_t128, &_t124); vu_str_cat(&_t128, &_t125); vu_str_cat(&_t128, &(*_t126)); vu_str_cat(&_t128, &_t127); _t128; }); drop_Str(&_t127); _t129; }); _t130; }); drop_Str(&_t125); _t131; }); drop_Str(&_t124); _t132; }); drop_Str(&_t120); _t133; }); fn_emit(_t119, _t134);  });
-    #line 18554 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18555 "vuc.vu"
-    VU_AT(VU_L(18555));
-    #line 18555 "vuc.vu"
-    fn_close(&(*v_g));
-    #line 18555 "vuc.vu"
-    _t10 = (T_EInfo *)1;
-    #line 18556 "vuc.vu"
-    VU_AT(VU_L(18556));
-    #line 18556 "vuc.vu"
-    {
-        #line 18556 "vuc.vu"
-        bool _t135 = true;
-        #line 18556 "vuc.vu"
-        drop_Str(&v_ev);
-        #line 18556 "vuc.vu"
-        drop_S_CT(&v_c);
-        #line 18556 "vuc.vu"
-        drop_Str(&v_pt);
-        #line 18556 "vuc.vu"
-        drop_Str(&v_et);
-        #line 18556 "vuc.vu"
-        return _t135;
-    #line 18556 "vuc.vu"
-    }
-    #line 18529 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 180007046 */
+#include "vuc_seed_tail.h" /* 3949109581 */

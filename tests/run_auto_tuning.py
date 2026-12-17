@@ -156,3 +156,34 @@ exec ''' + shlex.quote(real) + ' "$@"\n')
     assert ledger.read_bytes() == old
     request(VU_RUN_CACHE='off')
     assert not list(root.glob('*.profile'))
+
+    # A bare -o name is local even if PATH has a command by that name.
+    # A warm cache hit still has to produce a separate executable.
+    env.update(XDG_CACHE_HOME=str(root / 'outputs'))
+    source.write_text(body)
+    shadow = wrappers / 'shadow'
+    shadow.write_text('#!/bin/sh\nexit 26\n')
+    shadow.chmod(0o755)
+    before = ledger.read_bytes()
+    expected = f'{argument}/one\n'
+    assert invoke('run', '-o', 'shadow', 'app.vu', argument, stdin='one') == expected
+    first = digest(Path('shadow'))
+    Path('shadow').write_text('changed by user')
+    log.write_text('')
+    assert invoke('run', '-o', 'copy', 'app.vu', argument, stdin='two') == f'{argument}/two\n'
+    assert os.access('copy', os.X_OK) and digest(Path('copy')) == first
+    assert '-o ' not in log.read_text()
+    assert ledger.read_bytes() == before + b'XX'
+    key, = (root / 'outputs/vu/run').glob('*.key')
+    key.with_suffix('').write_text('#!/bin/sh\nexit 26\n')
+    assert invoke('run', '-o', 'fresh', 'app.vu', argument, stdin='one') == expected
+    assert '-o ' in log.read_text() and ledger.read_bytes() == before + b'XXX'
+    # Without an output name a damaged executable must also miss.
+    env.update(XDG_CACHE_HOME=str(root / 'direct'))
+    request()
+    key, = (root / 'direct/vu/run').glob('*.key')
+    key.with_suffix('').write_text('#!/bin/sh\nexit 26\n')
+    request()
+    assert invoke('run', '-o', 'uncached', 'app.vu', argument, stdin='one',
+                  VU_RUN_CACHE='off') == expected
+    assert os.access('uncached', os.X_OK)

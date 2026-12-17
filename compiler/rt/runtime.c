@@ -3437,6 +3437,7 @@ typedef struct {
     int used;
     bool overflow, packed;
     vu_key_batch *batch;
+    uint16_t *small;
     int64_t count, trips;
 } vu_row_fold;
 static inline vu_row_fold vu_fold_begin(int64_t n) {
@@ -3471,19 +3472,36 @@ static inline bool vu_fold_bin(vu_row_fold *s, int64_t key, int64_t value, bool 
     vu_q->vals[vu_q->used++] = (VAL); \
     if (vu_q->used == 256) DRAIN(&(MAP), vu_q); \
 } while (0)
-#define VU_END_BATCH(S, MAP, DRAIN, OVERFLOW) do { \
+#define VU_END_BATCH(S, MAP, DRAIN, WIDEN) do { \
+    if ((S).small) WIDEN(&(MAP), &(S)); \
     if ((S).batch) { \
         DRAIN(&(MAP), (S).batch); \
-        (OVERFLOW) |= (S).batch->overflow; \
+        (S).overflow |= (S).batch->overflow; \
         free((S).batch); \
     } \
 } while (0)
-#define VU_FOLD_ROW(S, MAP, KEY, VAL, SUM, SLOT, PLAN, DRAIN) do { \
+#define VU_FOLD_ROW(S, MAP, KEY, VAL, SUM, SLOT, PLAN, DRAIN, WIDEN) do { \
     int64_t vu_key = (KEY), vu_value = (VAL); \
     if (!vu_fold_bin(&(S), vu_key, vu_value, SUM)) { \
         VU_FOLD_FLUSH(S, MAP, SLOT, SUM); \
         if (++(S).count == 16384 && (MAP).live >= 12288 && (S).trips >= 65536) \
-            (S).packed = PLAN(&(MAP), (S).trips, &(S).batch); \
+            (S).packed = PLAN(&(MAP), &(S)); \
+        if ((S).small) { \
+            /* A biased sum in [1,65535]. Zero is an unused bucket. \
+               Unsigned addition, including a negative value, avoids \
+               signed overflow even on the attempt that must widen. */ \
+            if ((uint64_t)vu_key < (uint64_t)(MAP).nidx) { \
+                uint16_t vu_old = (S).small[vu_key]; \
+                uint64_t vu_n = (uint64_t)(vu_old ? vu_old : 32768) + (uint64_t)vu_value; \
+                if (vu_n - 1 < UINT16_MAX) { \
+                    (S).small[vu_key] = (uint16_t)vu_n; \
+                    (MAP).ord[(MAP).live] = (uint32_t)vu_key; \
+                    (MAP).live += !vu_old; \
+                    break; \
+                } \
+            } \
+            WIDEN(&(MAP), &(S)); \
+        } \
         if ((S).batch) { VU_BATCH_ROW(S, MAP, vu_key, vu_value, DRAIN); break; } \
         __typeof__(SLOT(&(MAP), &vu_key, 0, false)) vu_slot; \
         bool vu_fresh = false; \

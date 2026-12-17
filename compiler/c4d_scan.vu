@@ -1224,7 +1224,7 @@ fn sink_group(var g: G, b: Node, i: Int, xs: Str, call: Node, trips: Str) -> Row
   let tag = mg(g, plan.ty)
   let slot = "vu_mslot_" + tag
   let sum = plan.sum
-  let end_batch = "VU_END_BATCH(" + state + ", " + acc + ", vu_mdrain_" + tag + ", " + state + ".overflow); "
+  let end_batch = "VU_END_BATCH(" + state + ", " + acc + ", vu_mdrain_" + tag + ", vu_mwiden_" + tag + "); "
   let row = inner_of(g.vars[lookup(g, xs)].ty)
   g.lix_rows[row] = true
   var count = sum == "false"
@@ -1237,7 +1237,7 @@ fn sink_group(var g: G, b: Node, i: Int, xs: Str, call: Node, trips: Str) -> Row
     let finish = "(@MAP@).live = vu_count_finish(&" + state + ") + " + acc + ".live; drop_" + tag + "(&" + acc + ");"
     return RowSink(call.id, "", b.kids[i].name + "", finish)
   emit(&g, "vu_row_fold " + state + " = vu_fold_begin(" + trips + "); " + tag + " " + acc + " = {{0}};")
-  g.row_push[call.id] = "VU_FOLD_ROW(" + state + ", " + acc + ", " + plan.key + ", " + plan.val + ", " + sum + ", " + slot + ", vu_mplan_" + tag + ", vu_mdrain_" + tag + ");"
+  g.row_push[call.id] = "VU_FOLD_ROW(" + state + ", " + acc + ", " + plan.key + ", " + plan.val + ", " + sum + ", " + slot + ", vu_mplan_" + tag + ", vu_mdrain_" + tag + ", vu_mwiden_" + tag + ");"
   pm_note(&g, b.kids[i - 1].line, "group records during production in first-seen order")
   var put = end_batch + "VU_FOLD_FLUSH(" + state + ", " + acc + ", " + slot + ", " + sum + "); "
   if sum == "true": put += "if (" + state + ".overflow) {{ VU_AT(" + plan.line + "); VU_OVF(" + plan.line + "); }} "

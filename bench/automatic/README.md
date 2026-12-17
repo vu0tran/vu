@@ -68,26 +68,43 @@ The plain Vu programs used 1–2 MB of resident memory, compared with
 is produced. These are end-to-end times. Subtracting the time to build
 a list would give misleading results when the list never exists.
 
-### Wider key ranges
+### Direct comparisons across key ranges
 
-The following medians come from 21 rounds of direct process timing on
-the same Mac, alternating order, with each result checked against C.
-Build the unchanged `bench/intent/NAME.vu` with and without `VU_BULK=off`,
-and `NAME_best.c` with `cc -O3 -mcpu=native`. Pass the row count and
-mode to each executable. Mode 1 has two million possible nearby keys.
-Mode 2 spreads the same number across 44 bits. The one-million-row
-grouped sum previously regressed about 4% with the first binning pass.
-The two larger grouped sums here still lose to C.
+Run `python3 bench/automatic/compare_intent.py` from the repository
+root. This is a separate measurement using direct process timing on
+the same Mac. One warm-up precedes 21 rounds in rotating order. The
+script compares stdout on every invocation and prints each median
+and median absolute deviation in milliseconds.
 
-| Program | Rows | Mode | Vu disabled | Vu default | C |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| groupsum | 1000000 | 1 | 33.75 | 14.16 | 16.11 |
-| groupsum | 3000000 | 1 | 56.15 | 36.06 | 25.87 |
-| groupsum | 3000000 | 2 | 75.53 | 59.38 | 54.29 |
-| distinct | 3000000 | 1 | 31.60 | 7.09 | 13.24 |
-| distinct | 3000000 | 2 | 66.15 | 17.43 | 20.85 |
-| topk | 3000000 | 1 | 46.33 | 6.63 | 12.41 |
-| topk | 3000000 | 2 | 46.11 | 7.08 | 12.47 |
+`off` sets `VU_BULK=off`. The Vu column uses an ordinary build of
+the same program. The C column uses `cc -O3 -mcpu=native`. Rust uses
+`rustc -O`, native CPU and one codegen unit. The last column uses FxHash
+for maps and the faster of a heap and selection for top-k. Mode 0 uses
+1,000 possible keys, mode 1 uses two million possible nearby keys, and
+mode 2 spreads that many keys across 44 bits.
+
+| Program | Rows | Mode | off | Vu | C | Rust | Faster Rust variant |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| groupsum | 3,000,000 | 0 | 14.36 | 8.60 | 12.80 | 37.91 | 17.37 |
+| groupsum | 3,000,000 | 1 | 53.79 | 18.72 | 24.41 | 111.42 | 61.55 |
+| groupsum | 3,000,000 | 2 | 72.43 | 47.59 | 51.43 | 112.26 | 57.97 |
+| groupsum | 1,000,000 | 1 | 32.61 | 11.05 | 15.42 | 38.45 | 25.84 |
+| groupsum | 4,000,000 | 2 | 93.56 | 61.21 | 63.73 | 150.54 | 72.83 |
+| groupsum | 10,000,000 | 1 | 109.43 | 38.55 | 61.33 | 440.64 | 167.33 |
+| groupsum | 10,000,000 | 2 | 216.90 | 147.96 | 112.13 | 405.54 | 166.18 |
+| distinct | 3,000,000 | 0 | 15.61 | 6.46 | 12.25 | 34.86 | 15.49 |
+| distinct | 3,000,000 | 1 | 31.32 | 6.99 | 12.92 | 100.67 | 51.48 |
+| distinct | 3,000,000 | 2 | 65.56 | 17.27 | 20.55 | 100.88 | 50.58 |
+| topk | 3,000,000 | 0 | 45.57 | 6.13 | 12.35 | 36.35 | 14.50 |
+| topk | 3,000,000 | 1 | 43.82 | 6.40 | 11.94 | 64.88 | 14.43 |
+| topk | 3,000,000 | 2 | 45.02 | 7.05 | 12.11 | 64.60 | 14.39 |
+
+The million-row mode 1 sum previously regressed about 4% with the
+first binning pass. All 13 Vu medians here beat the measured Rust
+implementations. C won the ten-million-row mode 2 sum. Repeated small
+sums shrink the temporary table for nearby keys. Sparse keys call for
+more memory and can force the hash table to grow. These comparisons
+measure the supplied implementations and include startup and generation.
 
 ## Request handling and tool operations
 
@@ -129,12 +146,23 @@ performance against hand-tuned implementations require separate tests.
 
 A separate headless Mosaic comparison used 120,000 generated file entries,
 25 alternating rounds and a version of `mosaic/bench.py` that compared
-every response byte. The application source was unchanged. With the
-string and bounded search optimizations, seven distinct queries went
-from 10.42 to 7.35 ms and nine incremental queries from 21.38 to 20.16 ms.
-Four navigation round trips went from 3.25 to 3.27 ms. The combined median
-went from 227.71 to 220.78 ms. Scanning the filesystem accounted for most
-of this time and varied widely. Treat the combined difference as noisy.
+every response byte. The application source was unchanged. In a repeat
+with the compiler at ef8cb639, seven distinct queries went from 8.92 to
+6.14 ms and nine incremental queries from 16.88 to 15.64 ms. Four
+navigation round trips went from 2.82 to 2.85 ms, scan through first view
+from 131.82 to 133.83 ms, and the combined workload from 163.87 to
+159.50 ms. Filesystem timings varied widely.
+
+Two other application checks compared 020c16852 and ef8cb639. On
+`bench/http/server_std.vu`, with the generated listener restricted to
+IPv4 loopback for both builds, the response checks passed. In nine
+rounds with one server worker and `wrk -t1 -c20 -d2s`, GET throughput
+was essentially unchanged at 218,272 and 218,041 requests/s. JSON POST
+went from 84,317 to 86,455 requests/s. The ranges overlapped.
+With 292 Go source files (119,247 lines) from the local Go distribution,
+vgolint returned identical diagnostics. In 11 alternating runs using
+`run --no-config --no-cache --color never ./...`, the medians were
+97.68 and 97.63 ms. No clear change was measured on that workload.
 
 ## What runs automatically
 

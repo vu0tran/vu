@@ -1,0 +1,31 @@
+# attack: zero sums, both signed packing boundaries, late keys, ordered removal and reinsertion after widening
+# expect: output -6322573157095493358 -1949158725027006018 -3434618495670463128 -4837113386452036248 -7023820602486279918 -4135865941061249688 3412378236212999719 90493244409828245
+type Record:
+  k, v: Int
+
+fn produce(var pos: Int, amount: Int, late: Int) -> Record:
+  let i = pos
+  pos += 1
+  if i == 0: return Record(0, 0)
+  if i == 27001: return Record(0, amount)
+  if i == 80000: return Record(late, 0)
+  return Record(i * 17239 % 131072, i % 11 - 5)
+
+fn grouped(amount: Int, late: Int) -> Int:
+  var pos = 0
+  var rows: [Record] = []
+  for i in 0..100003: rows.push(produce(&pos, amount, late))
+  var totals: {Int: Int} = {}
+  for row in rows: totals[row.k] = totals.get(row.k, 0) + row.v
+  var chk = totals.len +% totals[0]
+  for k, v in totals: chk = (chk *% 31 +% k) *% 43 +% v
+  totals.remove(0)
+  totals[0] = 52
+  totals[9223372036854775807] = 18
+  for k, v in totals: chk = (chk *% 23 +% v) *% 17 +% k
+  return chk
+
+fn main():
+  let low = -9223372036854775807 - 1
+  let high = 9223372036854775807
+  print("{grouped(32767, 0)} {grouped(-32767, 0)} {grouped(32768, 0)} {grouped(-32768, 0)} {grouped(high, 0)} {grouped(low, 0)} {grouped(0, low)} {grouped(7, 131072)}")

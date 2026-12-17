@@ -1,0 +1,20 @@
+# attack: the intermediate sum for a repeated key must overflow even when the map widens
+# expect: panic integer overflow
+type Record:
+  k, v: Int
+
+fn produce(var pos: Int) -> Record:
+  let i = pos
+  pos += 1
+  if i == 0: return Record(0, -1)
+  if i == 70000: return Record(0, -9223372036854775807 - 1)
+  if i == 70001: return Record(0, 1)
+  return Record(i * 17239 % 131072, 1)
+
+fn main():
+  var pos = 0
+  var rows: [Record] = []
+  for i in 0..70002: rows.push(produce(&pos))
+  var totals: {Int: Int} = {}
+  for row in rows: totals[row.k] = totals.get(row.k, 0) + row.v
+  print("{totals.len}")

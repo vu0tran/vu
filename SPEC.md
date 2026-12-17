@@ -1888,7 +1888,10 @@ Map iteration still follows first insertion order.
 When a loop fills a fresh list of numeric records and only a small
 sorted prefix is needed, the compiler can keep just the best rows as
 they arrive. A loop that only groups the rows can update the groups
-directly. If a set of Int keys is only counted, Vu can use a bitmap
+directly. When many Int keys lie in a small range, Vu can pack running
+sums into two bytes each. An update outside the range of keys or totals
+switches to full-width values before adding that row. All reads observe
+ordinary Int values. If a set of Int keys is only counted, Vu can use a bitmap
 and count sparse keys in separate partitions. The producer still runs
 once, in order. Checked sums still report overflow after the producer
 has finished. Reading other rows, asking for the original list length,
@@ -2283,7 +2286,10 @@ all requested by the caller. A steady median more than 5% faster wins.
 This is a heuristic. The same arguments can read different data.
 
 The run cache keeps up to 64 programs in `$XDG_CACHE_HOME/vu/run` or
-`~/.cache/vu/run`. Tuning stores an argument digest, timings and native
+`~/.cache/vu/run`. Vu checks a cached executable against its digest.
+`vu run -o NAME FILE.vu` creates a separate executable at NAME even on
+a cache hit. A bare output name runs from the current directory.
+Tuning stores an argument digest, timings and native
 executables. Counter and memo profiles use a temporary directory. A plain
 `vu build` can copy a verified winner or reuse a previous build from
 the adjacent `build` cache. It does not run your program to optimize it.

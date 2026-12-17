@@ -9122,6 +9122,20 @@ fn on_path(fs: Fs, os: Os, name: Str) -> Bool:
         err(e): return true
   return false
 
+# Linux ARM reports Features and a CPU part per core, including
+# heterogeneous systems. Keep each distinct hardware line, without
+# depending on how many times a virtual CPU appears.
+fn cpu_info_key(info: Str) -> Str:
+  var cpu = ""
+  var seen: {Str: Bool} = {}
+  for ln in info.split("\n"):
+    if ln.startswith("model name") or ln.startswith("flags") or ln.startswith("Features") or ln.startswith("CPU implementer") or ln.startswith("CPU architecture") or ln.startswith("CPU variant") or ln.startswith("CPU part") or ln.startswith("CPU revision") or ln.startswith("isa\t"):
+      if ln not in seen:
+        seen[ln] = true
+        cpu += ln + "\n"
+      if ln.startswith("flags"): break
+  return cpu
+
 # The CPU a -march=native build is made for, for the keys of kept binaries and objects: a binary
 # made on one machine can stop with "illegal instruction" on another (a cloud VM moved to a newer
 # CPU did, with vu run's kept binaries). "" when the build isn't for this CPU.
@@ -9130,13 +9144,9 @@ fn cpu_key(fs: Fs, os: Os, flags: [Str]) -> Str:
   for f in flags:
     if f.endswith("=native"): native = true
   if not native: return ""
-  var cpu = ""
-  let info = fs.read("/proc/cpuinfo") else ""
-  for ln in info.split("\n"):
-    if ln.startswith("model name") or ln.startswith("flags"):
-      cpu += ln + "\n"
-      if ln.startswith("flags"): break
+  var cpu = cpu_info_key(fs.read("/proc/cpuinfo") else "")
   if cpu == "": cpu = (os.output(["sysctl", "-n", "machdep.cpu.brand_string", "hw.optional.arm64"]) else "") + ""
+  if cpu.strip() == "": return random_bytes(16).hex()
   return cpu
 
 fn mac_host(fs: Fs) -> Bool:
@@ -11254,6 +11264,9 @@ fn main(fs: Fs, os: Os):
     if cmd == "build": out = without_ext(path)
     else: out = work + "/prog"
     if wasm: out += ".wasm"
+  # A bare output filename belongs to the current folder. Running it
+  # by name would search PATH and could start an unrelated executable.
+  if cmd == "run" and out.find("/", 0) < 0: out = "./" + out
   # what's left in the temporary folder (the C, a binary for run) goes on every way out
   var temps: [Str] = []
   if emit_c == "": temps.push(cfile + "")
@@ -11536,7 +11549,7 @@ fn main(fs: Fs, os: Os):
   # #!/usr/bin/env -S vu run) skips the C compiler. VU_CACHE (a store of every build) takes its
   # place when set, and VU_RUN_CACHE=off turns it off.
   let automatic = plain_native and not auto_gpu and not quick and links.len == 0 and emit_c == "" and not malloc and not json and not profile and not san and not san_pool and not tsan and not memo_any and pgo_runs.len == 0 and speed_default(os)
-  if run_dir != "" and not has_ext:
+  if run_dir != "" and not has_ext and run_abs.find("\n", 0) < 0:
     let rdir = run_dir
     let abs = run_abs
     var parts: [Str] = []
@@ -11545,10 +11558,15 @@ fn main(fs: Fs, os: Os):
     var slot = rdir + "/" + sha256(abs + "\n" + join(parts, "\n")).hex()[0..32]
     if quick and hot_slot != "": slot = hot_slot + ""
     let want = sha256(join(parts, "\n") + "\n" + os.env("CC") + "\n" + cpu_key(fs, os, parts) + csrc).hex()
-    let have = fs.read(slot + ".key") else ""
+    let have = (fs.read(slot + ".key") else "").split("\n")
     var code = -1
-    if have.split("\n")[0] == want and fs.exists(slot):
-      fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0   # (when it was last used)
+    var reusable = have.len == 4 and have[0] == want and have[3].len == 64 and fs.exists(slot)
+    if reusable:
+      # Even on a hit, -o must produce its own editable executable.
+      if o == "": reusable = speed_hash(fs, slot) == have[3]
+      else: reusable = speed_output(fs, os, out) and speed_copy(fs, os, slot, out, have[3])
+    if reusable:
+      speed_write(fs, slot + ".key", want + "\n" + abs + "\n{os.time()}\n" + have[3])
       if automatic and hot_slot != "" and mf == "":
         let identity = speed_key(os, argl[0], want)
         if identity != "":
@@ -11557,7 +11575,7 @@ fn main(fs: Fs, os: Os):
           code = speed_run(fs, os, slot, identity, argl, cfile, out, work, prog_args, path, src, csrc, one_thr)
           clean_up(fs, work, temps)
           exit(code)
-      var ra = [slot + ""]
+      var ra = [slot + "" if o == "" else out + ""]
       for pa in prog_args: ra.push(pa)
       clean_up(fs, work, temps)
       let started = os.clock()
@@ -11581,15 +11599,17 @@ fn main(fs: Fs, os: Os):
           ok: moved = true
           err(e): moved = false
       if moved or (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
+        let digest = speed_hash(fs, tmpf)
         match fs.rename(tmpf, slot):
           ok:
             if moved: runp = slot + ""
+            speed_write(fs, slot + ".key", want + "\n" + abs + "\n{os.time()}\n" + digest)
+            prune_run_cache(fs, rdir)
           err(e):
             if moved:
               runp = tmpf + ""
               junk = tmpf + ""
-        fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
-        prune_run_cache(fs, rdir)
+            else: fs.remove(tmpf) else 0
       var ra = [runp]
       for pa in prog_args: ra.push(pa)
       let started = os.clock()

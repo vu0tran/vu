@@ -135,6 +135,13 @@ static inline @@VC@@ *vu_mentkv_@@M@@(const @@M@@ *m, int64_t ix, @@KC@@ *k) {
         *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
         return &vu_mvals_@@M@@(m)[b];
     }
+    /* The ordered walk of a large hashed map follows random addresses.
+       Only read ahead inside ord on the hashed path. */
+    if (m->nidx > 131072 && ix + 16 < m->nents) {
+        uint32_t next = m->ord[ix + 16];
+        __builtin_prefetch(&m->ents[next]);
+        __builtin_prefetch(m->ctrl + next);
+    }
     ME_@@M@@ *en = vu_ment_@@M@@(m, ix);
     if (!en) return NULL;
     *k = en->key;
@@ -280,12 +287,13 @@ static inline bool vu_mpf_grow_@@M@@(const @@M@@ *m, int64_t trips) {
    0.048 from a stepped variable, bench/interleave/ins_small.vu) */
 static inline bool vu_mpf_on_@@M@@(const @@M@@ *m, uint64_t lim) { return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_@@M@@) >= lim; }
 /* (m hashed, vu_mpf_on) */
-static inline void vu_mpfw_@@M@@(const @@M@@ *m, int64_t k) {
+static inline uint64_t vu_mpfw_@@M@@(const @@M@@ *m, int64_t k) {
     int64_t nidx = m->nidx;
     uint64_t h = m->sip ? vu_hash_int(k) : vu_hash_int_fast(k, nidx);
     uint64_t pos = h & (uint64_t)(nidx - 1);
     __builtin_prefetch(m->ctrl + pos, 1);
     __builtin_prefetch(&m->ents[pos], 1);
+    return pos;
 }
 /* An empty bucket for hash h (and how many groups the probe read, in *groups) */
 static inline uint64_t vu_mfree_@@M@@(const @@M@@ *m, uint64_t h, int64_t *groups) {
@@ -725,6 +733,16 @@ __attribute__((noinline)) VU_ONCE void vu_mdcheck_@@M@@(@@M@@ *m, int64_t kv) {
     vu_mgrow_@@M@@(m);
 }
 #endif
+/* Reserve an empty bucket found by the ordinary probe. Callers have
+   checked capacity in both the hash table and the insertion order. */
+static inline void vu_mplace_@@M@@(@@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t i) {
+    vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
+    m->grow--;
+    ME_@@M@@ *en = &m->ents[i];
+    en->key = *k;
+    m->ord[m->nents++] = (uint32_t)i;
+    m->live++;
+}
 /* A new entry for k in a hashed map (k not in it, hash h when the map has a table), its key copied or
    (take) taken; returns its bucket (its index in the small array). The map may become dense first
    (dnext is INT64_MAX in the other layouts). */
@@ -750,12 +768,7 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
     }
     int64_t gs = 0;
     uint64_t i = at != UINT64_MAX ? at : vu_mfree_@@M@@(m, h, &gs);
-    vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
-    m->grow--;
-    ME_@@M@@ *en = &m->ents[i];
-    en->key = *k;
-    m->ord[m->nents++] = (uint32_t)i;
-    m->live++;
+    vu_mplace_@@M@@(m, k, h, i);
     if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
         m->sip = true;
         vu_mrehash_@@M@@(m, m->nidx, false);
@@ -890,14 +903,45 @@ static inline @@VC@@ *vu_mslot_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ d, bool take) {
     return vu_mslotx_@@M@@(m, k, d, take);
 }
 #ifdef VU_FOLD_@@M@@
+/* While a private group sum fits, use two bytes per bucket. Convert to
+   ordinary values and presence bits before the map can escape, or before
+   an update needs a wider sum or a different key range. ord is already
+   in first-seen order. nidx is a power of two above 12288 here. */
+static __attribute__((noinline)) void vu_mwiden_@@M@@(@@M@@ *m, vu_row_fold *s) {
+    @@VC@@ *vals = (@@VC@@ *)vu_lalloc((size_t)m->nidx * sizeof(*vals));
+    uint64_t *bits = (uint64_t *)vu_lalloc(vu_mdbits_@@M@@(m->nidx));
+    for (int64_t j = 0; j < m->nidx; j += 64) {
+        uint64_t mask = 0;
+        for (int i = 0; i < 64; ++i) {
+            int64_t v = s->small[j + i];
+            vals[j + i] = (@@VC@@)(v - 32768);
+            mask |= (uint64_t)(v != 0) << i;
+        }
+        bits[j >> 5] = bits[(j >> 5) + 1] = mask;
+    }
+    free(s->small);
+    s->small = NULL;
+    m->ents = (ME_@@M@@ *)(void *)vals;
+    m->bits = bits;
+    m->idx = NULL;
+    m->dmode = 1;
+    m->dpeak = m->nents = m->live;
+    m->dnext = INT64_MAX;
+    m->dbase = m->grow = 0;
+    vu_mdset_@@M@@(m);
+}
 /* Once a fresh Int grouping map has seen thousands of mostly distinct
    keys, avoid repeated full-table rebuilds. The row count is only a hint.
    Cap the speculation, and keep all ordinary growth and collision checks. */
-static __attribute__((noinline)) bool vu_mplan_@@M@@(@@M@@ *m, int64_t trips, vu_key_batch **batch) {
+static __attribute__((noinline)) bool vu_mplan_@@M@@(@@M@@ *m, vu_row_fold *s) {
+    int64_t trips = s->trips;
     if (m->dmode || m->sip || !m->nidx || m->nents != m->live) return false;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
+    bool small = sizeof(@@VC@@) == sizeof(int64_t);
     for (int64_t i = 0; i < m->nents; ++i) {
-        int64_t k = (int64_t)m->ents[m->ord[i]].key;
+        ME_@@M@@ *e = &m->ents[m->ord[i]];
+        int64_t k = (int64_t)e->key, v = (int64_t)e->val;
+        if (v < -32767 || v > 32767) small = false;
         if (k < lo) lo = k;
         if (k > hi) hi = k;
     }
@@ -909,7 +953,17 @@ static __attribute__((noinline)) bool vu_mplan_@@M@@(@@M@@ *m, int64_t trips, vu
         m->dlo = 0;
         m->dhi = end - 1;
         m->dpeak = m->live;
-        vu_mtodense_@@M@@(m, INT64_MIN);
+        if (small && end >= 131072 && (s->small = calloc((size_t)end, sizeof(*s->small)))) {
+            for (int64_t i = 0; i < m->nents; ++i) {
+                ME_@@M@@ *e = &m->ents[m->ord[i]];
+                m->ord[i] = (uint32_t)e->key;
+                s->small[e->key] = (uint16_t)((int64_t)e->val + 32768);
+            }
+            vu_lfree(m->ctrl, vu_mtbytes_@@M@@(m->nidx));
+            m->ctrl = NULL;
+            m->ents = NULL;
+            m->nidx = end;
+        } else vu_mtodense_@@M@@(m, INT64_MIN);
         if (m->cap <= end) {
             m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t),
                 (size_t)(end + 1) * sizeof(uint32_t), (size_t)m->live * sizeof(uint32_t));
@@ -921,15 +975,39 @@ static __attribute__((noinline)) bool vu_mplan_@@M@@(@@M@@ *m, int64_t trips, vu
         int64_t want = trips > 2097152 ? 2097152 : trips;
         while (n < want) n *= 2;
         if (n > m->nidx) vu_mrehash_@@M@@(m, n, false);
-        *batch = calloc(1, sizeof(vu_key_batch));
+        s->batch = calloc(1, sizeof(vu_key_batch));
     }
     return false;
 }
 
 static __attribute__((noinline)) void vu_mdrain_@@M@@(@@M@@ *m, vu_key_batch *b) {
     for (int i = 0; i < b->used; ++i) {
-        if (i + 16 < b->used && !(m->dmode & 1)) vu_mpfw_@@M@@(m, b->keys[i + 16]);
-        @@VC@@ *p = vu_mslot_@@M@@(m, &b->keys[i], 0, false);
+        if (i + 16 < b->used && !(m->dmode & 1)) {
+            /* The first probe covers eight buckets and can wrap. */
+            uint64_t pos = vu_mpfw_@@M@@(m, b->keys[i + 16]);
+            __builtin_prefetch(&m->ents[(pos + 4) & (uint64_t)(m->nidx - 1)], 1);
+        }
+        /* Most batches have room. Use the probe's insertion point while
+           it is valid. Long probes, growth and layout changes still go
+           through the ordinary insertion path. A fresh sum is just v. */
+        @@KC@@ *k = &b->keys[i];
+        @@VC@@ *p;
+        if (!(m->dmode & 1) && m->nidx) {
+            uint64_t h = vu_mhash_@@M@@(m, k), at = UINT64_MAX;
+            int64_t slot = vu_mfindh_at_@@M@@(m, k, h, &at);
+            if (slot < 0) {
+                if (at != UINT64_MAX && m->grow > 0 && m->nents < m->cap) {
+                    vu_mplace_@@M@@(m, k, h, at);
+                    p = &m->ents[at].val;
+                } else {
+                    slot = vu_madd_@@M@@(m, k, h, at, false);
+                    p = vu_mvp_@@M@@(m, slot);
+                }
+                *p = sizeof(*p) == sizeof(int64_t) ? b->vals[i] : 1;
+                continue;
+            }
+            p = &m->ents[slot].val;
+        } else p = vu_mslot_@@M@@(m, k, 0, false);
         if (sizeof(*p) == sizeof(int64_t)) {
             int64_t v;
             if (__builtin_add_overflow((int64_t)*p, b->vals[i], &v)) b->overflow = true;
@@ -1030,12 +1108,7 @@ static int64_t vu_maddp_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool
     }
     int64_t gs = 0;
     uint64_t i = at != UINT64_MAX ? at : vu_mfree_@@M@@(m, h, &gs);
-    vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
-    m->grow--;
-    ME_@@M@@ *en = &m->ents[i];
-    en->key = *k;
-    m->ord[m->nents++] = (uint32_t)i;
-    m->live++;
+    vu_mplace_@@M@@(m, k, h, i);
     if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
         m->sip = true;
         vu_mrehash_@@M@@(m, m->nidx, false);

@@ -7,6 +7,38 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Small running sums and sparse map batches
+
+Store group sums between −32,767 and 32,767 in two bytes while the map
+is private. A biased encoding distinguishes a real zero from an unused
+bucket. Widen before an outlier or an update outside that range. At the
+end, materialize ordinary Int values and presence bits in blocks of 64.
+Keep first insertion order even after a key is removed and put back.
+For widely spaced keys, fetch both halves of the first probe ahead of
+time and reuse the ordinary probe's empty slot when the map has room.
+
+In 21 rotating rounds on the M1 Max, the million-row case that had
+regressed 4% took 11.05 ms, against 32.61 ms with the rewrite disabled.
+At three million rows the two wide-range sums took 18.72 and 47.59 ms.
+The C versions took 24.41 and 51.43 ms. At ten million rows with sparse
+keys C led, 112.13 ms to Vu's 147.96. See the [complete comparisons and
+commands](bench/automatic/README.md).
+
+The initial layout experiments found that zeroing the full table and
+skipping order tracking still lost to C. Reserving twice the capacity
+hurt the three-million-row case. The smaller table keeps the original
+order. Boundary tests cover signed limits, late keys, map edits and
+overflow on the last partial batch. Both sanitizer configurations
+agreed with the reference on 464 generated combinations. The compiler
+reached a fixed point and 81 targeted tests passed.
+
+A separate cache check found that `vu run -o name` could search PATH on
+a cold run and omit the output on a warm run. Always use the local path,
+copy out an independent file on hits, and verify the executable digest
+before reuse. Linux native cache keys now include ARM features and CPU
+part numbers. A repeated check found no discrepancy with a conflicting
+executable on PATH, altered output copies or damaged cache entries.
+
 ## Faster CI on the same hosted runners
 
 Keep the default 16 gate parts. Run independent ARM64 tests concurrently
