@@ -9272,6 +9272,47 @@ fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, 
   for c in e.kids: lt_find(g, c, binds, lam, nn, &out)
 
 # (of the condition's first part: i < X.len)
+# Whether the right side of an and/or may be computed whatever the left side gives (C's & and |, not
+# && and ||): its C calls nothing (no checked index, no overflow check, no len, no Str compare: every
+# vu_ or fn_ call), divides by nothing, is short, has no && or || of its own, and indexes with nothing
+# the left side names, so no fact the left side establishes (i < xs.len, lt_cond) can be what makes a
+# load in it safe. The C compiler can then turn
+# an if on it into a select: bench/llm life by Opus, `if s == 3 or (s == 2 and cur[mid + c] == 1)`
+# on a random grid, 0.173G -> 0.063G cycles (branch mispredictions), Rust 0.139G.
+fn eager_side(l: Node, r: Node, rc: Str) -> Bool:
+  if rc.len > 240 or rc.find("vu_", 0) >= 0 or rc.find("fn_", 0) >= 0 or rc.find("({{", 0) >= 0: return false
+  if rc.find("/", 0) >= 0 or rc.find("%", 0) >= 0 or rc.find("?", 0) >= 0 or rc.find("<<", 0) >= 0 or rc.find(">>", 0) >= 0: return false
+  # (nor a short-circuit of its own: computing one eagerly adds its branches, it doesn't remove one;
+  # Sonnet's life, `alive and (cnt == 2 or cnt == 3)`, 0.196G -> 0.250G)
+  if rc.find("&&", 0) >= 0 or rc.find("||", 0) >= 0: return false
+  # (no call of any kind: a name followed by an opening parenthesis)
+  for i in 1..rc.len:
+    if rc[i] == '(':
+      let c = rc[i - 1]
+      if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_': return false
+  # (what a fact from the left side could make safe is a load: the names in the right side's indexes,
+  # the list's and the index's, must not appear on the left; a compare of locals needs nothing)
+  var ln: {Str: Bool} = {}
+  eager_names(l, &ln)
+  var rn: {Str: Bool} = {}
+  eager_idx_names(r, false, &rn)
+  # (and only with a load in it: the C compiler won't compute a load that && may skip, not knowing it
+  # safe, but it weighs compares of locals itself, better than forcing them: Sonnet's life, `alive and
+  # (cnt == 2 or cnt == 3)` computed eagerly, 0.196G -> 0.252G)
+  if rn.len == 0: return false
+  for n, _ in rn:
+    if n in ln: return false
+  return true
+
+fn eager_names(e: Node, var out: {Str: Bool}):
+  if e.k == "name": out[e.name] = true
+  for x in e.kids: eager_names(x, &out)
+
+fn eager_idx_names(e: Node, inside: Bool, var out: {Str: Bool}):
+  let ix = inside or e.k == "index" or e.k == "slice" or e.k == "field"
+  if ix and e.k == "name": out[e.name] = true
+  for x in e.kids: eager_idx_names(x, ix, &out)
+
 fn lt_test_var(t: Node) -> Str:
   if t.k == "bin" and t.op == "and" and t.kids.len == 2: return lt_test_var(t.kids[0])
   if t.k == "bin" and t.op == "<" and t.kids.len == 2 and t.kids[0].k == "name": return t.kids[0].name + ""
@@ -9812,6 +9853,11 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     merge2(&g, snap, now)
     var cop = "&&"
     if op == "or": cop = "||"
+    # (both sides computed, & or |, when the right one can't fail or change anything: the C compiler
+    # then makes `if a or (b and c): x = 1 else: x = 0` a select, not a branch: eager_side)
+    if eager_side(e.kids[0], e.kids[1], r.code):
+      cop = "&"
+      if op == "or": cop = "|"
     return CT("(" + l.code + " " + cop + " " + r.code + ")", "Bool")
   if (op == "==" or op == "!=") and (e.kids[0].k == "nil" or e.kids[1].k == "nil"):
     var oi = 0

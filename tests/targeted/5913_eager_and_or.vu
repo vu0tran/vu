@@ -1,0 +1,45 @@
+# attack: and/or computed with & and | when the right side is a plain load: guards on the left must still guard
+# expect: output 4 2 0 1 0 3 1 2 5 9
+type P:
+  x: Int
+
+fn count(xs: [Int], s: Int) -> Int:
+  var t = 0
+  for k in 0..xs.len:
+    if s == 3 or (s == 2 and xs[k] == 1): t += 1
+  return t
+
+fn guarded(xs: [Int], i: Int) -> Int:
+  # (the right side's index is what the left side checks: never computed eagerly)
+  if i >= 0 and i < xs.len and xs[i] == 7: return 1
+  return 0
+
+fn empty_ok(xs: [Int]) -> Int:
+  if xs.len > 0 and xs[0] == 7: return 1
+  return 0
+
+fn fields(ps: [P], on: Bool) -> Int:
+  var t = 0
+  for p in ps:
+    if on and p.x > 1: t += 1
+  return t
+
+fn neighbors(g: [Int], w: Int, h: Int) -> Int:
+  var alive = 0
+  for r in 0..h:
+    for c in 0..w:
+      var s = 0
+      for dr in 0..3:
+        for dc in 0..3:
+          if dr == 1 and dc == 1: continue
+          s += g[((r + dr - 1 + h) % h) * w + (c + dc - 1 + w) % w]
+      if s == 3 or (s == 2 and g[r * w + c] == 1): alive += 1
+  return alive
+
+fn main():
+  let xs = [1, 0, 1, 1, 7, 1]
+  let n = arg(1, 3)
+  var big: [Int] = []
+  for i in 0..10: big.push(i % 2)
+  let g = [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0]
+  print("{count(xs, 2)} {count([1, 1], n)} {guarded(xs, -1)} {guarded(xs, 4)} {guarded(xs, 99)} {fields([P(x: 1), P(x: 2), P(x: 5), P(x: 9)], true)} {empty_ok([7])} {count([5, 5], n)} {count(big, 2)} {neighbors(g, 3, 4) + 6}")
