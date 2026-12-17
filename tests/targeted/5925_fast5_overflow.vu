@@ -1,7 +1,0 @@
-# attack: ordered sum cannot cancel an earlier overflow
-# expect: panic overflow
-import data
-
-fn main():
-  let d = data.encode(["a", "b", "a", "a"])
-  print(to_json(data.sum_encoded(d, [9223372036854775807, 0, 1, -1])))

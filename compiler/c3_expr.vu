@@ -2668,7 +2668,7 @@ fn throwing_call(var g: G, e: Node) -> Bool:
     if n == "run" or n == "output" or n == "read_stdin": return probe_type(&g, e.kids[0].kids[0]) == "Os"
     if net_fails(n) and probe_type(&g, e.kids[0].kids[0]) == "Net": return true
     if (n == "recv" or (n == "send" and has_timeout_arg(e))) and is_chan_expr(&g, e.kids[0].kids[0]): return true
-  if parse_call(&g, e) or from_json_call(g, e) or decode_call(g, e) or json_sum_call(g, e): return true
+  if parse_call(&g, e) or from_json_call(g, e) or decode_call(g, e): return true
   if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.gfn_nodes: return g.gfn_nodes[e.kids[0].name].flag
   if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.ifns and (lookup(g, e.kids[0].name) < 0 or e.kids[0].op == "method"): return g.ifns[e.kids[0].name].fails
   if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.gifn_owner and (lookup(g, e.kids[0].name) < 0 or e.kids[0].op == "method"):
@@ -2691,7 +2691,6 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
   if call.kids[0].k == "field": return fs_call(&g, call, true)
   if from_json_call(g, call): return b_from_json(&g, call, true)
   if decode_call(g, call): return b_decode(&g, call)
-  if json_sum_call(g, call): return b_json_sum(&g, call)
   if parse_call(&g, call):
     var t = "Int"
     if call.kids[0].name == "float":

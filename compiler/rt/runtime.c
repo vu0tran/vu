@@ -244,7 +244,7 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
     __attribute__((constructor)) static void name##_ctor(void) { \
         pthread_key_t k; \
         if (vu_ftl_n >= 16 || pthread_key_create(&k, vu_tsd_noop) != 0) return; \
-        int probe = 0; \
+        int probe; \
         bool ok = pthread_setspecific(k, &probe) == 0 && vu_tsd_read((uintptr_t)k) == (void *)&probe; \
         pthread_setspecific(k, NULL); \
         if (!ok || vu_tsd_read((uintptr_t)k) != NULL) return; \
@@ -3265,28 +3265,6 @@ static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
    the first hold. */
 typedef uint8_t vu_b16 __attribute__((vector_size(16)));
 static inline vu_b16 vu_b16_load(const uint8_t *p) { vu_b16 v; memcpy(&v, p, 16); return v; }
-/* A table lookup per byte. Out-of-range lanes give zero, including 16..127
-   (pshufb only tests the high bit). memcpy avoids alignment and aliasing assumptions. */
-static inline vu_b16 vu_permute16(vu_b16 x, vu_b16 m) {
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && !defined(VU_SCALAR_SHUFFLE)
-    typedef int8_t vi16 __attribute__((vector_size(16)));
-    return (vu_b16)__builtin_neon_vqtbl1q_v((vi16)x, (vi16)m, 48);
-#elif defined(__SSSE3__) && !defined(VU_SCALAR_SHUFFLE)
-    typedef char vc16 __attribute__((vector_size(16)));
-    return (vu_b16)__builtin_ia32_pshufb128((vc16)x, (vc16)(m | (vu_b16)(m > 15)));
-#elif defined(__aarch64__) && defined(__ARM_NEON) && defined(__GNUC__) && !defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && !defined(VU_SCALAR_SHUFFLE)
-    return __builtin_shuffle(x, m) & (vu_b16)(m < 16);
-#else
-    vu_b16 r = {0};
-    for (int i = 0; i < 16; ++i) if (m[i] < 16) r[i] = x[m[i]];
-    return r;
-#endif
-}
-#define vu_shuffle16(x, m) do { \
-    _Static_assert(sizeof *(x) == 16 && sizeof *(m) == 16, "unexpected Byte block padding"); \
-    vu_b16 vu_result_ = vu_permute16(vu_b16_load((const uint8_t *)(x)), vu_b16_load((const uint8_t *)(m))); \
-    memcpy((x), &vu_result_, 16); \
-} while (0)
 static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
 /* (with the C compiler's builtins, not <emmintrin.h> or <arm_neon.h>: reading those headers cost
    every build 40-50 ms, a quarter of a small program's whole build) */

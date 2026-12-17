@@ -7,57 +7,6 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## Byte shuffles, graph storage, repeated string keys, JSON sums and matrix products
-
-Five opt-in operations. Existing loops use the same algorithms as before. `shuffle16` and
-`json_sum` are now built-in names. See SPEC.md for the argument and error rules.
-
-- `shuffle16(block, indices)` selects sixteen bytes from a block, with zero for out-of-range
-  indices. The compiler checks both struct types, marks all their fields read for JSON, and
-  emits a table lookup on NEON or SSSE3 with a scalar fallback. `vec.lanes` builds a block.
-  A first experiment modifying generated C for short lists never reached its narrow-list
-  path. A hand-written register version did. The benchmark here uses only Vu source.
-- `graph.directed` counts outgoing edges and fills rows backwards, reusing the ends as
-  starting offsets. `graph.compact` copies existing rows. On the sequential walk below,
-  keeping the original lists was faster. For the direct build, a separate run with
-  `/usr/bin/time -l` measured 62,816,256 bytes peak RSS for lists and 54,853,632 for CSR.
-- `data.encode` assigns string IDs once. `data.sum_encoded` reuses those IDs and does one
-  checked addition per row with no string lookups.
-- `json_sum` reads an array without allocating the decoded list. The initial general scanner
-  was about level with decoding the list. A short decimal path and a check for compact
-  single-field objects now handle common inputs. Other forms use the existing JSON scanner.
-  The object key reader also avoids forming a pointer past one-past-end on truncated input.
-- `vec.pack_matrix` interleaves four rows. `vec.matvec` accumulates four independent sums
-  in column order. A partial block repeats the last row and returns only the requested rows.
-
-`python3 bench/fast/run.py` on an ARM64 Mac, Apple Clang 21, rustc 1.85, one thread,
-median wall time of five interleaved runs. Includes input generation and packing. Each
-pair's output was compared byte for byte, including the Float checksum's bits. The machine
-was shared. Only fannkuch also ran the repository's C and Rust programs.
-
-| Work | Original Vu | With the operation |
-|---|---:|---:|
-| fannkuch 11 (C 2177.54 ms, Rust 2292.32 ms) | 2081.83 ms | 1843.30 ms |
-| Build from 2M edges, 500K vertices, then walk | 27.90 ms | 27.23 ms |
-| Walk 250K four-edge rows 100 times including compaction | 58.04 ms | 68.28 ms |
-| Sum by 701 store names, 200K rows, 50 passes | 88.80 ms | 15.15 ms |
-| Sum a field of 250K JSON objects, 24 passes | 129.57 ms | 72.31 ms |
-| 512 by 512 matrix, 800 products | 161.13 ms | 56.43 ms |
-
-Attack rounds, tests 5920–5935.
-
-1. Found a use-after-free under ASan. Computing a field name could replace the list holding
-   the borrowed JSON text. Switched to the compiler's regular call argument checks, which
-   reject the conflicting borrow (5920). The other cases covered mixed-field layouts,
-   shuffle indices, decoder errors, overflow, graph order and matrix tails. The C audit
-   also flagged the macOS thread-local probe whose address is used for comparison. Its
-   local integer now starts at zero.
-2. All 256 index bytes, wrong lengths, empty graphs, 60 graphs compared to nested lists,
-   escaped keys, nested JSON and mismatched matrix dimensions found no new faults.
-   A separate Python model agreed on 15,000 valid, truncated or mutated documents in
-   optimized, ASan/UBSan and sanitized pool builds. Linux GCC compiled each runnable new
-   test and both benchmark programs with the warning audit and `-Werror`.
-
 ## `a or (b and xs[i] == 1)` computes the plain load without a branch (bench/llm life: 0.180G -> 0.080G cycles, Rust 0.137G)
 
 The right side of an `and` or `or` is now computed with C's `&` or `|`, whatever the left side

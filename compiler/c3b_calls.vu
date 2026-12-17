@@ -1694,41 +1694,6 @@ fn b_decode(var g: G, e: Node) -> CT:
   let r = tmp(&g)
   return bw_end(&g, a, b, "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_" + n + "(&(" + b.code + "), &" + r + ".val, &" + r + ".err); " + r + "; }})", rt)
 
-# A homogeneous Byte struct has declaration order in field_decls. Check the size in
-# C too. As with to_json, a whole-value read needs even fields never named in Vu.
-fn b_shuffle16(var g: G, e: Node) -> CT:
-  nargs(g, e, 2, "shuffle16")
-  let x = value(&g, e.kids[1].kids[0], "")
-  let msg = "shuffle16 takes two values of the same struct with 16 Byte fields"
-  if tkind(g, x.ty) != "struct" or g.structs[x.ty].fields.len != 16: err(g, e.line, msg)
-  for f in g.structs[x.ty].fields:
-    if f.ty != "Byte": err(g, e.line, msg)
-  let mask = value(&g, e.kids[2].kids[0], x.ty)
-  var seen: {Str: Bool} = {}
-  json_full(&g, x.ty, &seen)
-  let a = tmp(&g)
-  let b = tmp(&g)
-  let t = ct(g, x.ty)
-  return CT("({{ " + t + " " + a + " = " + x.code + "; " + t + " " + b + " = " + mask.code + "; vu_shuffle16(&" + a + ", &" + b + "); " + a + "; }})", x.ty)
-
-fn json_sum_call(g: G, e: Node) -> Bool:
-  return e.k == "call" and e.kids[0].k == "name" and e.kids[0].name == "json_sum" and lookup(g, "json_sum") < 0
-
-fn b_json_sum(var g: G, e: Node) -> CT:
-  if any_named(e) or (e.kids.len != 2 and e.kids.len != 3): err(g, e.line, "json_sum takes JSON text and an optional field name")
-  g.jset["~any"] = true
-  g.uses_float_parse = true
-  # A field-name expression may mutate the container of the text. Use the
-  # normal call's borrow checks, argument order and temporary lifetimes.
-  var ps = [Param("text", "Str", false, e.line, false, false)]
-  if e.kids.len == 3: ps.push(Param("field", "Str", false, e.line, false, false))
-  let args = call_args(&g, e, ps, -1, 0)
-  let rt = reg(&g, "!Int")
-  let r = tmp(&g)
-  let field = args.codes[1] if ps.len == 2 else "NULL"
-  let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_jsum(" + args.codes[0] + ", " + field + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
-  return wrap(&g, args.pre, code, args.post, rt)
-
 fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "share": return b_share(&g, e, expect)
   if n == "print": return b_print(&g, e)
@@ -1737,8 +1702,6 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "shared_map": return b_smap(&g, e, expect)
   if n == "to_json": return b_to_json(&g, e)
   if n == "from_json": return b_from_json(&g, e, false)
-  if n == "json_sum": err(g, e.line, "json_sum() can fail, so handle its error with ?, else or match")
-  if n == "shuffle16": return b_shuffle16(&g, e)
   if n == "write":
     nargs(g, e, 1, "write")
     let a = e.kids[1].kids[0]

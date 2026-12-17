@@ -1209,7 +1209,7 @@ fn define(var g: G, name: Str, line: Int):
   g.top[name] = line
 
 fn is_builtin(n: Str) -> Bool:
-  return is_crypto_builtin(n) or n == "shuffle16" or n == "json_sum" or n == "assert" or n == "ord" or n == "chr" or n == "share" or n == "print" or n == "panic" or n == "sqrt" or n == "fma" or n == "float" or n == "float_from_bits" or n == "float_from_bits32" or n == "int" or n == "min" or n == "max" or n == "abs" or n == "arg" or n == "byte" or n == "write" or n == "str" or n == "bytes" or n == "exit" or n == "eprint" or n == "args" or n == "swap" or n == "sorted" or n == "chan" or n == "memo" or n == "shared_map" or n == "to_json" or n == "from_json" or n == "unordered__tree" or is_pm_builtin(n)
+  return is_crypto_builtin(n) or n == "assert" or n == "ord" or n == "chr" or n == "share" or n == "print" or n == "panic" or n == "sqrt" or n == "fma" or n == "float" or n == "float_from_bits" or n == "float_from_bits32" or n == "int" or n == "min" or n == "max" or n == "abs" or n == "arg" or n == "byte" or n == "write" or n == "str" or n == "bytes" or n == "exit" or n == "eprint" or n == "args" or n == "swap" or n == "sorted" or n == "chan" or n == "memo" or n == "shared_map" or n == "to_json" or n == "from_json" or n == "unordered__tree" or is_pm_builtin(n)
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
