@@ -923,6 +923,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     all_oc.push(oc)
   g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
   swap(&flast, &g.rest[g.rest.len - 1].flast)
+  var ehl_mine: [Int] = []
   swap(&olast, &g.rest[g.rest.len - 1].olast)
   g.rest[g.rest.len - 1].otrack = wo.len > 0
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
@@ -1023,6 +1024,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.src_line = st.line
     if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
     if g.lpf_pre.len > 0 and st.id in g.lpf_pre: lpf_emit(&g, st.id)
+    if not g.lean and not g.par_on and not g.spec: ehl_plan(&g, b, i, &ehl_mine)
     if not g.par_on and not g.no_at: emit(&g, "VU_AT({lnc(st.line)});")
     elif g.par_on and g.par_auto: emit(&g, "VU_AT_PAR({lnc(st.line)});")
     elif not g.par_on: emit(&g, "VU_AT_TOP({lnc(st.line)});")
@@ -1096,6 +1098,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.pf_ev.pop()
     g.pf_vt.pop()
     g.pf_off.pop()
+  for id in ehl_mine: g.ehl.remove(id)
   g.rest.pop()
   return div
 
@@ -1770,8 +1773,9 @@ fn alone_why(var g: G, lp: Node) -> Str:
       var found: [Str] = []
       var other: {Str: Bool} = {}
       pf_scan(lp.kids[1], lp.name, &found, &other, false)
-      for m in found:
-        if m in other: continue
+      for e in found:
+        let m = pf_map(e)
+        if m in other or e != m + " ": continue
         let v = lookup(g, m)
         if v >= 0 and tkind(g, g.vars[v].ty) == "map" and map_key(g.vars[v].ty) == "Int": return "its lookups in " + m + " are fetched ahead on one thread"
   return ""
@@ -9136,7 +9140,7 @@ fn each_prefetch(var g: G, body: Node, k: Str, et: Str, xs: Str) -> Str:
   var found: [Str] = []
   for e in found0:
     let dot = find_byte(e, '.', 0)
-    let m = e[0..dot] if dot >= 0 else e + ""
+    let m = pf_map(e)
     let f = e[dot + 1..e.len] if dot >= 0 else ""
     if st != (dot >= 0) or (st and struct_field(g, et, f) != "Int"):
       other[m] = true
@@ -9183,6 +9187,12 @@ fn pf_scan(e: Node, k: Str, var found: [Str], var other: {Str: Bool}, all: Bool)
       return
   if e.k == "name": other[e.name] = true
   for x in e.kids: pf_scan(x, k, &found, &other, all)
+
+# The map's name in an entry pf_scan found: "m " (by the element) or "m.f" (by its field f)
+fn pf_map(e: Str) -> Str:
+  let dot = find_byte(e, '.', 0)
+  if dot >= 0: return e[0..dot]
+  return e[0..e.len - 1]
 
 # Whether e is the element k (" ", written after the map's name as nothing) or a field of it (".f")
 fn pf_key(e: Node, k: Str) -> Str:
@@ -12434,3 +12444,111 @@ fn cse_call(g: G, e: Node, own r: CT) -> CT:
   if key == "" or not (key in g.cse): return r
   let v = g.cse[key]
   return CT("(" + v + "s ? " + v + " : (" + v + "s = 1, " + v + " = " + r.code + "))", r.ty + "")
+
+# ---- reads moved before a call: in `let a = f(t, t.lft[n])` then `let b = f(t, t.rgt[n])`, a tree's
+# walk, t.rgt[n] was read only after f's whole walk of the left side, a cache miss of its own each node.
+# A call changes only what it is given with & (Vu has no globals that change), so when the statements
+# from the first call to the read neither change the list nor the index (pp_written), nor declare
+# those names, nor hold a closure, its value can't differ: it's read before the first call (guarded,
+# 0 when out of range) and the read keeps only its check, so a bad index stops at the same place.
+# bench/llm bst (index trees): 86.0 G -> 75.9 G cycles. A prefetch there instead gained nothing:
+# the line is gone again by the time the left side is done.
+const EHL_WINDOW = 4
+
+# xs[i] (xs an [Int] variable or a struct's [Int] field, i an Int variable or a literal) read after a
+# call to a function of the program's in e's evaluation order (seen: one was made), not under a
+# condition, into out
+fn ehl_scan(var g: G, e: Node, var seen: Bool, var out: [Node]):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "ifx" or k == "orelse" or k == "spawn" or k == "select" or k == "try" or k == "if" or k == "while" or k == "each" or k == "range" or k == "match" or k == "compr": return
+  if k == "bin" and (e.op == "and" or e.op == "or"):
+    ehl_scan(&g, e.kids[0], &seen, &out)
+    return
+  if k == "index" and e.kids.len == 2 and seen and not (e.id in g.ehl) and ehl_shape(&g, e):
+    out.push(copy_node(e))
+    return
+  for x in e.kids: ehl_scan(&g, x, &seen, &out)
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.fns and lookup(g, e.kids[0].name) < 0: seen = true
+
+fn ehl_shape(var g: G, e: Node) -> Bool:
+  let x = e.kids[0]
+  let ix = e.kids[1]
+  if ix.k == "name":
+    let iv = lookup(g, ix.name)
+    if iv < 0 or g.vars[iv].ty != "Int": return false
+  elif ix.k != "int": return false
+  var root = ""
+  if x.k == "name": root = x.name + ""
+  elif ipf_col(x) != "": root = x.kids[0].name + ""
+  else: return false
+  let rv = lookup(g, root)
+  if rv < 0 or g.vars[rv].nlw != "" or g.vars[rv].bits: return false
+  let rk = tkind(g, g.vars[rv].ty)
+  if x.k == "name" and rk != "list": return false
+  if x.k == "field" and rk != "struct": return false
+  return probe_type(&g, x) == "[Int]"
+
+# Anything in e that may change or redeclare one of names, or run code later (a closure)
+fn ehl_touches(e: Node, names: [Str]) -> Bool:
+  var w: {Str: Bool} = {}
+  pp_written(e, &w)
+  for nm in names:
+    if nm in w: return true
+  return ehl_decl(e, names)
+
+fn ehl_decl(e: Node, names: [Str]) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "select": return true
+  if e.k != "name" and e.k != "field" and e.k != "call":
+    for nm in names:
+      if e.name == nm or e.name2 == nm: return true
+  for x in e.kids:
+    if ehl_decl(x, names): return true
+  return false
+
+fn ehl_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  return e.kids[0].name + ""
+
+fn ehl_plan(var g: G, b: Node, i: Int, var mine: [Int]):
+  let st = b.kids[i]
+  if st.k != "let" and st.k != "exprstmt" and st.k != "assign" and st.k != "return": return
+  var seen = false
+  var found: [Node] = []
+  var stop = i + EHL_WINDOW
+  if stop > b.kids.len: stop = b.kids.len
+  var reads: [Node] = []
+  var at: [Int] = []
+  for j in i..stop:
+    let s = b.kids[j]
+    if j > i and s.k != "let" and s.k != "exprstmt" and s.k != "assign" and s.k != "return" and s.k != "if": break
+    if s.k == "if":
+      continue
+    var got: [Node] = []
+    if s.k == "assign":
+      for q in 1..s.kids.len: ehl_scan(&g, s.kids[q], &seen, &got)
+    else:
+      for q in s.kids: ehl_scan(&g, q, &seen, &got)
+    for r in got:
+      reads.push(copy_node(r))
+      at.push(j)
+    if not seen: return
+    if s.k == "return": break
+  for q in 0..reads.len:
+    let r = reads[q]
+    var names = [ehl_root(r.kids[0])]
+    if r.kids[1].k == "name": names.push(r.kids[1].name + "")
+    var ok = true
+    for j in i..at[q] + 1:
+      if ok and ehl_touches(b.kids[j], names): ok = false
+    if ok:
+      let x = r.kids[0]
+      var xc = ""
+      if x.k == "name": xc = var_lv(g, lookup(g, x.name))
+      else: xc = ipf_col_c(g, ipf_col(x))
+      var ic = ""
+      if r.kids[1].k == "name": ic = var_lv(g, lookup(g, r.kids[1].name))
+      else: ic = "INT64_C({r.kids[1].ival})"
+      let tv = tmp(&g)
+      emit(&g, "int64_t " + tv + " __attribute__((unused)) = (uint64_t)(" + ic + ") < (uint64_t)(" + xc + ").len ? (int64_t)(" + xc + ").data[" + ic + "] : 0;")
+      g.ehl[r.id] = tv
+      mine.push(r.id)

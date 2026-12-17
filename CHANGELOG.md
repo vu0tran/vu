@@ -7,6 +7,42 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A list element a later call needs read before an earlier call (index-tree walks -10%)
+
+In a tree kept in lists, `let a = height(t, t.lft[n])` then `let b = height(t, t.rgt[n])` read
+`t.rgt[n]` only after the whole left side was walked, so it was a cache miss of its own at every node;
+the two loads never overlapped. A call can change only what it is given with `&` (Vu has no global
+variables that change), so when nothing between the first call and the read changes the list or the
+index (assignments, `&` arguments, method calls: pp_written), declares either name again or holds a
+closure, the value can't differ. ehl_plan (c4_stmt.vu) reads it before the first call, guarded (0 when
+out of range), into a C variable; the read keeps only its bounds check, in its place, so a bad index
+still stops at its own line after the first call's effects. For `xs[i]` with xs an `[Int]` variable or
+a struct's `[Int]` field and i an Int variable or a literal, up to 4 statements ahead, or later in the
+same expression; not in tried copies or for lists stored narrowed.
+
+Cycles, best of 3, same outputs: bench/llm bst (the index-tree version) 86.0 G -> 77.3 G, now ahead
+of Rust's 80.5 G. A prefetch there instead of the read gained nothing (87.3 G): the line is gone again
+by the time the left side is done; the value has to be held. The other bench/llm programs unchanged;
+the compiler checking its own source 3.28 G instructions both (it uses the rewrite in about 1,000
+places).
+
+Attack round: 5942_early_reads (an index tree's height, size and in-order walk; both calls in one
+expression; a literal index; and every write that must stop it: the list given with & to the first
+call, a push through &, an assignment to an element, to the index, a declaration of the index between,
+swap, a closure reading the list, a write under an if) against Python; 5943_early_read_bounds (the
+read moved before a call that prints, out of range: it prints first, then stops at the read's line).
+The generated C showed the reads moved in height, size, walk and the one safe place in the write
+cases, and in none of the others. Findings: none in the rewrite. My own mistakes: the first version
+replaced the read only in g_index, but reads of copyable values go through place_at, so nothing was
+used; and two moves of borrowed nodes in the compiler's source (copy_node).
+
+Also fixed here (found by CI's `check --checks` test): the struct-field lookup prefetch above made
+pf_scan write the map's name with the key after it ("m " for the element itself), and two readers of
+it took that as the name. So a plain `for k in keys: ... m[k]` over an [Int] lost its lookups fetched
+ahead (each_prefetch), and a loop of such lookups that is also a sum was split into parallel chunks
+instead of being kept on one thread for the prefetch (alone_why). pf_map now strips it; the
+`--checks` report of 1082_prefetch_order is the same as main's again.
+
 ## A map a loop fills made dense before the loop when a sample of its keys says it will be (groupsum over dense keys -18%)
 
 An Int-key map turns dense (its values in an array by key) once its keys fill a quarter of their
