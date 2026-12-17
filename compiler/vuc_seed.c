@@ -13679,7 +13679,12 @@ VU_FN VU_CLONE void fn_lsh_block(T_G *restrict v_g, T_Node *restrict v_b, M3_Str
 VU_FN VU_CLONE L_S_Node fn_lsh_expand(T_G *restrict v_g, T_Node *restrict v_st, M3_StrS_Node *restrict v_hs);
 VU_FN VU_CLONE void fn_lsh_rename(T_Node *restrict v_e, vu_str *restrict v_p, vu_str *restrict v_a, vu_str *restrict v_l, vu_str *restrict v_x, int64_t v_line);
 VU_FN VU_CLONE void fn_lfl_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN T_Node fn_lfl_ends_cond(T_G *restrict v_g, vu_str *restrict v_t, T_Node *restrict v_sep, int64_t v_line);
 VU_FN bool fn_lfl_names(T_Node *restrict v_e, vu_str *restrict v_n);
+VU_FN int64_t fn_lfl_trunc_kind(T_Node *restrict v_st, vu_str *restrict v_ls);
+VU_FN bool fn_lfl_last_empty(T_Node *restrict v_c, vu_str *restrict v_ls);
+VU_FN bool fn_lfl_len_of(T_Node *restrict v_e, vu_str *restrict v_ls);
+VU_FN bool fn_lfl_last_of(T_Node *restrict v_e, vu_str *restrict v_ls);
 VU_FN bool fn_lfl_trunc(T_Node *restrict v_st, vu_str *restrict v_ls);
 VU_FN VU_CLONE void fn_lfl_block(T_G *restrict v_g, T_Node *restrict v_b);
 VU_FN VU_CLONE L_S_Node fn_load_program(vu_cap v_fs, T_Ctx *restrict v_ctx, vu_str *restrict v_src, L_S_Ctx *restrict v_files, vu_str *restrict v_stdd, L_S_Pkg *restrict v_pkgs, M3_StrInt *restrict v_main_deps, L_Str *restrict v_file_caps, bool v_plain, M3_IntBool *restrict v_self_free, int64_t v_pmode, M3_StrStr *restrict v_bufs, T_SkelLoad *restrict v_sk);
@@ -180081,4 +180086,4 @@ VU_FN bool fn_s_fnstmt(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 18783 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 39800011 */
+#include "vuc_seed_tail.h" /* 1771774221 */

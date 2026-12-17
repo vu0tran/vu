@@ -1,0 +1,52 @@
+# attack: a split's empty last piece dropped by a test on the list itself, streamed: every text shape and condition form
+# expect: output A[] B[] C[] D[a] E[a] F[a|] G[|] H[a|b] I[x,y] J[x|y|] K[] L[a] M[a|b] N[]
+fn a(t: Str) -> Str:
+  var out = ""
+  var n = 0
+  var lines = t.split("\n")
+  if lines.len > 0 and lines[lines.len - 1].len == 0:
+    lines.truncate(lines.len - 1)
+  for line in lines:
+    if n > 0: out += "|"
+    n += 1
+    out += line
+  return "[{out}]"
+
+fn b(t: Str) -> Str:
+  var out = ""
+  var n = 0
+  var ps = t.split(", ")
+  if ps.len >= 1 and ps[ps.len - 1] == "":
+    ps.truncate(ps.len - 1)
+  for p in ps:
+    if n > 0: out += ","
+    n += 1
+    out += p
+  return "[{out}]"
+
+fn c(t: Str) -> Str:
+  var out = ""
+  var n = 0
+  var ps = t.split(";")
+  if ps[ps.len - 1].len == 0: ps.truncate(ps.len - 1)
+  for p in ps:
+    if n > 0: out += "|"
+    n += 1
+    out += p
+  return "[{out}]"
+
+fn d(t: Str, sep: Str) -> Str:
+  var out = ""
+  var n = 0
+  var ps = t.split(sep)
+  if ps.len > 0 and ps[ps.len - 1].len == 0:
+    ps.truncate(ps.len - 1)
+  for p in ps:
+    if n > 0: out += "|"
+    n += 1
+    out += p
+  return "[{out}]"
+
+fn main():
+  let nl = "\n"
+  print("A{a("")} B{a(nl)} C{a(nl + "")} D{a("a")} E{a("a\n")} F{a("a\n\n")} G{a("\n\n")} H{a("a\nb")} I{b("x, y, ")} J{c("x;y;;")} K{c("")} L{d("a,", ",")} M{d("a\nb\n", nl)} N{b(", ")}")
