@@ -17,47 +17,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - { os: ubuntu-24.04, trial: seed }
+          - { os: ubuntu-24.04-arm, trial: seed }
+          - { os: ubuntu-24.04, trial: wasm }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        if: inputs.names != 'automatic'
-        with: { go-version: "1.22" }
-      - name: Tools and sources
-        if: inputs.names != 'automatic'
-        run: |
-          sudo apt-get install -y -q libssl-dev >/dev/null
-          git clone -q --depth 1 https://github.com/hanabi1224/Programming-Language-Benchmarks "$RUNNER_TEMP/plb"
-          # (mandelbrot's Rust links the md5 crate: a project that uses it, or cargo builds nothing of it)
-          cargo new -q "$RUNNER_TEMP/mbrs" && cd "$RUNNER_TEMP/mbrs" && echo 'md5 = "0.7"' >> Cargo.toml
-          echo 'fn main() { println!("{:x}", md5::compute(b"")); }' > src/main.rs && cargo build -q --release && find "$RUNNER_TEMP/mbrs" -name "libmd5-*.rlib"
-      - name: Build the compiler from the seed
-        run: ./vu version
-      - name: Sparse and checked group trials
-        if: inputs.names == 'automatic'
-        timeout-minutes: 10
-        run: python3 bench/automatic/probe.py
-      - name: Measure
-        if: inputs.names != 'automatic'
-        env:
-          NAMES: ${{ inputs.names }}
-          PLB: ${{ runner.temp }}/plb/bench/algorithm
-          MBRS: ${{ runner.temp }}/mbrs
-        run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
-          gcc --version | head -1; rustc --version; go version
-          read -ra selected <<< "$NAMES"
-          bench/compare.sh "${selected[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Probe spectral-norm (threads against code)
-        if: inputs.names != 'automatic'
-        run: |
-          cd bench
-          ../vu build ../examples/spectralnorm.vu -o /tmp/sn_vu
-          CC=gcc ../vu build ../examples/spectralnorm.vu -o /tmp/sn_vu_gcc
-          gcc -O3 -march=native -fopenmp sn.c -o /tmp/sn_c -lm
-          for t in 1 2; do
-            for b in sn_vu sn_vu_gcc sn_c; do
-              OMP_NUM_THREADS=$t python3 timeit.py "$b x$t" taskset -c 0-$((t - 1)) /tmp/$b 8000
-            done
-          done 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        with: { fetch-depth: 2 }
+
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - name: Zig and Wasmtime
+        if: matrix.trial == 'wasm'
+        run: python3 -m pip install -q wasmtime ziglang
+      - name: Compare bootstrap time and identical outputs
+        timeout-minutes: 22
+        run: python3 bench/automatic/ci_probe.py ${{ matrix.trial }}
