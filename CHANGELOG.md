@@ -32,6 +32,25 @@ map of 3,000 keys or a loop where every key hits. Findings: none in the rewrite.
 the batched copy also fetched ahead 16 rows on (made after the prefetching copy's setting), and only
 for hashed maps: dense ones gained nothing until the filter no longer waited for the big-map flag.
 
+## A pipeline that is one batch learns at its own site again (bench/mem/rays 24.8G -> 5.9G instructions)
+
+#188 runs a parallel pipeline in batches of 65,536 passes, and asked each batch whether to split at
+a site of the batch's own. A pipeline's try that gives up (the calls too cheap for the pool) is noted
+at the site last asked, so it went to the batch's site, and the loop's own site, the one that decides
+whether to try at all, never learnt that its calls don't pay: it tried on every call, where it had
+run as written on 31 calls in 32. bench/mem/rays' nearest() (40 spheres a call, 4.3M calls) set up the
+chunks' lists, ran one, threw them away and ran the loop again every time. Found by bisecting the
+merges since #179 on rays' instructions: 4.68G until #187, 24.77G from #188. A loop that is one batch
+(any loop of up to 65,536 passes) now takes the loop's answer for its batch; a longer one asks for each
+batch as before.
+
+bench/mem/rays 2400x1800 (same output): 2.09 s, 24.77G instructions -> 0.67 s, 5.93G (before #188:
+0.30 s, 4.68G). Not yet back: nearest() is no longer inlined into the pixel loop. Clang's remarks give
+its cost as 525 against a threshold of 525 (520 before #188, where it fitted), because the cold path's
+vu_cold_box is now inlined into it (its last caller). Forced inline, the same C runs 1.01G cycles
+against 1.39G (0.94G before #188); making vu_cold_box a call costs more (595). Left for a change of its
+own: the cold path's cost at the call site.
+
 ## A set used only for its size counted without making it (plain distinct at C's speed)
 
 `var seen: {Int: Bool} = {}`, a loop putting `true` at each row's key, and then nothing but

@@ -3563,7 +3563,15 @@ fn pp_batched(var p: Parser, node: Node, e: Node, eid: Int, id: Int, lvr: Node, 
   var wb = anode("block", line)
   let span = ab("-", an(hi, line), an(blo, line), line)
   wb.kids.push(alet(bhi, false, ab("+", an(blo, line), pm_call("min", [span, ai(PIPE_B, line)], line), line), line))
-  wb.kids.push(alet(bn, false, pm_call("parred__nch", [an(blo, line), an(bhi, line)], line), line))
+  # (a loop that is one batch, as every short one: the whole loop's chunks, NCH, judged at its site.
+  # Asked again here, at a site of the batch's own, that site was the one the try's result was noted
+  # at, so the loop's site never learnt that its calls don't pay and tried on every call: bench/mem/rays'
+  # nearest(), 40 spheres a call, 4.68G -> 24.8G instructions)
+  var one = anode("ifx", line)
+  one.kids.push(ab("and", ab("==", an(blo, line), an(lo, line), line), ab("==", an(bhi, line), an(hi, line), line), line))
+  one.kids.push(an(nch, line))
+  one.kids.push(pm_call("parred__nch", [an(blo, line), an(bhi, line)], line))
+  wb.kids.push(alet(bn, false, one, line))
   wb.kids.push(aasg("=", an(ps, line), pm_call("parmap__parts", [an(v, line), an(bn, line)], line), line))
   var pn = anode("exprstmt", line)
   pn.kids.push(pm_call("parpipe__passes", [ab("-", an(bhi, line), an(blo, line), line)], line))
