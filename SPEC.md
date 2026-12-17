@@ -126,6 +126,18 @@ prevents reuse. In an automatically parallelized loop, each chunk can
 compute a string operation or a short predicate privately on first use.
 A worker that skips the call does no work for it.
 
+For a small dictionary, a loop such as
+`for i in 0..ids.len: total += score(names[ids[i]])` can reuse a
+pure helper's result by index. This also works with `names[i % names.len]`.
+The list and any other arguments must stay fixed. The first access still
+checks the index and evaluates the call where it appears. A chunk keeps
+a bounded table of scalar results. Larger dictionaries and short loops
+use ordinary calls.
+
+When an owned local string is last used in `let folded = names.lower()`
+or `let caps = names.upper()`, Vu can reuse the buffer. A change in byte
+width switches to the general case converter for the remaining text.
+
 Temporary lists initialized with a repeated scalar can reuse their buffer
 if they stay local. Every element is initialized again.
 
@@ -1904,6 +1916,8 @@ Vu can keep a signed 48-bit key and a small sum in one word. Reads still
 return ordinary Int values in first insertion order. An outlier, a long
 probe or a full table switches to the ordinary map before processing that
 row. Changing the map or passing it on requires ordinary entries.
+Vu can fetch upcoming sparse buckets in advance. On Linux it can also
+ask for large pages for the biggest temporary tables.
 If a set of Int keys is only counted, Vu can use a bitmap
 and count sparse keys in separate partitions. The producer still runs
 once, in order. Checked sums still report overflow after the producer
@@ -2337,6 +2351,8 @@ sanitizer builds reuse just the system headers. The cache normally
 keeps up to eight headers under `$XDG_CACHE_HOME/vu/pch` or
 `~/.cache/vu/pch`. On GitHub Actions with `VU_CACHE`, Clang and GCC
 can keep headers in the runner's temporary directory for that job.
+The Linux ARM64 cross-compiler uses a separate header keyed by its own
+driver and options.
 The generated C still builds independently.
 
 On a large GCC debug build the compiler can group small modules into

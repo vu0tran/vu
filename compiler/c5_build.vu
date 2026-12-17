@@ -10570,7 +10570,10 @@ fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str, csrc: Str) -> Str:
   let clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and mac)
   var job = ""
   if os.env("GITHUB_ACTIONS") == "true" and os.env("VU_CACHE") != "": job = os.env("RUNNER_TEMP")
-  if not clang and (job == "" or (cc0 != "cc" and cc0 != "gcc" and not cc0.startswith("gcc-"))): return ""
+  # Include CI's Linux cross compiler. Its driver and target flags are in
+  # the header key, and a GCC header never leaves the job that built it.
+  let gcc = cc0 == "cc" or cc0 == "gcc" or cc0.startswith("gcc-") or cc0 == "aarch64-linux-gnu-gcc"
+  if not clang and (job == "" or not gcc): return ""
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
   if job != "": home = job + ""

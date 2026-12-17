@@ -114,7 +114,7 @@ workers=1
 # shard once the short scripts finish, without oversubscribing a runner.
 waves=0
 if [[ -n $GATE_SUITES ]] && (( nb == 1 && no > 0 && no <= jobs && jobs >= 3 && !all_cores )); then
-  case "${builds[0]%@*}" in run_targeted.sh|run_differential.sh) waves=1 ;; esac
+  case "${builds[0]%@*}" in run_targeted.sh|run_differential.sh|run_arm64.sh) waves=1 ;; esac
 fi
 if (( waves )); then
   workers=$jobs

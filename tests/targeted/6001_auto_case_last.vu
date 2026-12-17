@@ -1,0 +1,13 @@
+# attack: reuse a moved local buffer including Unicode expansion, empty input, embedded NUL and the second conversion of the result
+# expect: output 7373616169cc87c3a4||616200717a|6162636465666768696a6b6c6d6e6f707172737475767778797a|6162737376767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676
+fn convert(s: Str) -> Str:
+  var input = ""
+  input += s
+  let up = input.upper()
+  let down = up.lower()
+  return down.hex()
+fn main():
+  var out: [Str] = []
+  for text in ["ßaAİÄ","","Ab\0qz","abcdefghijklmnopqrstuvwxyz","abßvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"]:
+    out.push(convert(text))
+  print("|".join(out))

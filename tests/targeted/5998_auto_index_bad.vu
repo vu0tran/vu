@@ -1,0 +1,11 @@
+# attack: an out-of-range indirect index still fails after the table is warm
+# expect: panic index 4 out of bounds for a list of length 4
+fn score(word: Str) -> Int:
+  return word.lower().find("t")
+fn main():
+  let data = ["a","b","c","d"]
+  var ids = [2] * 501
+  ids[492] = 4
+  var total = 0
+  for i in 0..ids.len: total += score(data[ids[i]])
+  print("{total}")

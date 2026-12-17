@@ -1,0 +1,11 @@
+# attack: keep the original local, a list element and a borrowed parameter alive across conversion
+# expect: output straße|Straße|STRASSE|Straße|STRASSE|Straße
+fn convert(s: Str, words: [Str]) -> Str:
+  var keeper = ""
+  keeper += s
+  let a = keeper.lower()
+  let b = words[0].upper()
+  let c = s.upper()
+  return "{a}|{keeper}|{b}|{words[0]}|{c}|{s}"
+fn main():
+  print(convert("Straße",["Straße"]))

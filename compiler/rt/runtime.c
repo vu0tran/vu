@@ -20,6 +20,9 @@
 #include <setjmp.h>
 #endif
 #include <sys/random.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #if defined(__APPLE__) || defined(__wasi__)
 #ifdef __APPLE__
 #define fwrite_unlocked fwrite
@@ -254,7 +257,7 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
     __attribute__((constructor)) static void name##_ctor(void) { \
         pthread_key_t k; \
         if (vu_ftl_n >= 16 || pthread_key_create(&k, vu_tsd_noop) != 0) return; \
-        int probe; \
+        int probe = 0; \
         bool ok = pthread_setspecific(k, &probe) == 0 && vu_tsd_read((uintptr_t)k) == (void *)&probe; \
         pthread_setspecific(k, NULL); \
         if (!ok || vu_tsd_read((uintptr_t)k) != NULL) return; \
@@ -3459,10 +3462,28 @@ static inline void vu_sum_read(const vu_sum_view *v, int64_t ix, int64_t *key, i
         *key = i;
         *value = (int64_t)v->small[i] - 32768;
     } else {
+        if (ix + 48 < v->live) __builtin_prefetch(v->cells + v->order[ix + 48]);
         uint64_t x = v->cells[i];
         *key = (int64_t)(x & VU_SUM_MASK) - VU_SUM_BIAS;
         *value = (int64_t)(x >> 48) - 32768;
     }
+}
+static uint64_t *vu_sum_cells(int64_t n) {
+    uint64_t *cells = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    /* Large sparse tables touch many pages in quick succession. Advise
+       only whole pages inside this allocation. The hint may be ignored. */
+    if (cells && n >= 1048576) {
+        long page = sysconf(_SC_PAGESIZE);
+        if (page > 0) {
+            uintptr_t a = (uintptr_t)cells, mask = (uintptr_t)page - 1;
+            uintptr_t start = (a + mask) & ~mask;
+            uintptr_t end = (a + (size_t)n * sizeof(*cells)) & ~mask;
+            if (end > start) (void)madvise((void *)start, end - start, MADV_HUGEPAGE);
+        }
+    }
+#endif
+    return cells;
 }
 static inline void vu_sum_release(vu_sum_view *v) {
     free(v->small);
@@ -8136,31 +8157,34 @@ static int vu_sum_add(vu_sum_view *v, const vu_key_batch *b, int count) {
     uint64_t n = (uint64_t)v->cap, mask = n - 1, live = (uint64_t)v->live;
     uint64_t *cells = v->cells;
     uint32_t *order = v->order;
+    /* Unlike a regular map we need only the bucket, not the tag.
+       n is a power of two in [2^17, 2^22]. Prefetch a rolling window
+       of homes while advancing through this batch of up to 256 rows. */
+    int shift = 64 - __builtin_ctzll(n);
+    uint32_t slots[sizeof(b->keys) / sizeof(b->keys[0])];
+    for (int j = 0; j < count; ++j) {
+        uint64_t p = ((uint64_t)b->keys[j] ^ vu_sip_k0) * 0x9E3779B97F4A7C15ULL;
+        uint64_t pos = p >> shift;
+        if (j < 64) __builtin_prefetch(cells + pos);
+        slots[j] = (uint32_t)pos;
+    }
     int i = 0;
-    while (i < count) {
-        int stop = i + 64 < count ? i + 64 : count;
-        uint32_t slots[64];
-        for (int j = i; j < stop; ++j) {
-            uint64_t pos = vu_hash_int_fast(b->keys[j], (int64_t)n) & mask;
-            __builtin_prefetch(cells + pos, 1);
-            slots[j - i] = (uint32_t)pos;
+    for (; i < count; ++i) {
+        if (i + 64 < count) __builtin_prefetch(cells + slots[i + 64]);
+        uint64_t key = (uint64_t)b->keys[i] + VU_SUM_BIAS;
+        if (__builtin_expect((key > VU_SUM_MASK) | (live >= n - n / 8), 0)) break;
+        uint64_t pos = slots[i], x = cells[pos];
+        int probes = 0;
+        while ((x != 0) & ((x & VU_SUM_MASK) != key)) {
+            if (++probes >= 128) goto done;
+            pos = (pos + 1) & mask;
+            x = cells[pos];
         }
-        int start = i;
-        for (; i < stop; ++i) {
-            uint64_t key = (uint64_t)b->keys[i] + VU_SUM_BIAS;
-            if (key > VU_SUM_MASK || live >= n - n / 8) goto done;
-            uint64_t pos = slots[i - start], x;
-            int probes = 0;
-            while ((x = cells[pos]) && (x & VU_SUM_MASK) != key) {
-                if (++probes >= 128) goto done;
-                pos = (pos + 1) & mask;
-            }
-            uint64_t sum = (x ? x >> 48 : 32768) + (uint64_t)b->vals[i];
-            if (sum - 1 >= UINT16_MAX) goto done;
-            cells[pos] = (sum << 48) | key;
-            order[live] = (uint32_t)pos;
-            live += !x;
-        }
+        uint64_t sum = (x ? x >> 48 : 32768) + (uint64_t)b->vals[i];
+        if (__builtin_expect(sum - 1 >= UINT16_MAX, 0)) break;
+        cells[pos] = (sum << 48) | key;
+        order[live] = (uint32_t)pos;
+        live += !x;
     }
 done:
     v->live = (int64_t)live;
@@ -8861,8 +8885,11 @@ static bool vu_fs_list_now(vu_cap fs, const vu_str *path, vu_str **out, int64_t 
         bool dir = ent->d_type == DT_DIR;
         if (ent->d_type == DT_UNKNOWN || ent->d_type == DT_LNK) {
             struct stat st;
-            char *full = (char *)vu_malloc(strlen(p) + strlen(ent->d_name) + 2);
-            sprintf(full, "%s/%s", p, ent->d_name);
+            size_t plen = strlen(p), nlen = strlen(ent->d_name);
+            char *full = (char *)vu_malloc(plen + nlen + 2);
+            memcpy(full, p, plen);
+            full[plen] = '/';
+            memcpy(full + plen + 1, ent->d_name, nlen + 1);
             dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
             free(full);
         }

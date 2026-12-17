@@ -2490,6 +2490,9 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
       var up = "1"
       if name == "lower": up = "0"
       if b.mode == 3: return CT("vu_case_take(" + b.gcode + ", " + up + ")", "Str")
+      if g.case_last != 0 and g.case_last == e.id and g.probing == 0 and b.mode == 1 and b.p.ok and b.p.is_name:
+        opt_note(&g, e.line, "reuse an owned string at its last case conversion")
+        return CT("vu_case_take(" + move_place(&g, b.p, e.line) + ", " + up + ")", "Str")
       code = "vu_case(&(" + rc + "), " + up + ")"
     elif name == "char_count":
       code = "vu_char_count(&(" + rc + "))"

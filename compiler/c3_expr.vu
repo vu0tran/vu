@@ -102,7 +102,9 @@ fn place_at(var g: G, e: Node) -> Place:
       return Place(true, b.root, "(*" + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {lnc(e.line)}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
-    let i = value(&g, e.kids[1], "Int")
+    # A pure call keyed by an index evaluates the index once, before
+    # checking its slot. A miss uses that same value for the usual load.
+    let i = CT(g.ph_at[e.id] + "", "Int") if g.ph_at.len > 0 and e.id in g.ph_at else value(&g, e.kids[1], "Int")
     if b.is_name and g.vars[b.root].bits: return bits_place(&g, e, b, i.code)
     if b.is_name and g.vars[b.root].nlw != "": return nl_place(&g, e, b, i.code)
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
@@ -436,9 +438,8 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     let rt = g.fns[e.kids[0].name].ret + ""
     g.tcache[e.id] = rt + ""
     return GR(g.call_subst[e.id] + "", rt, no_place())
-  # (a pure call whose value a loop keeps: ph_enter; not in a par loop's function, such as a
-  # parallel map's chunks, whose copy of the call has the same node: the slot isn't in scope there,
-  # and the chunks run at once, so the call is made as written)
+  # A pure call whose value a loop keeps. An automatic worker chunk has
+  # its own slots, separate from the ordinary loop in the caller.
   if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at and (not g.par_on or g.par_auto): return ph_gen(&g, e, expect)
   # (x?.name and x?.m(...) of an optional: optional chaining, oc_gen)
   if e.k == "field" and e.op == "?." and oc_chain(&g, e): return oc_gen(&g, e, e.kids[0].kids[0], false)
