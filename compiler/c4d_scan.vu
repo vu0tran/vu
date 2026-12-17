@@ -479,6 +479,15 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim" + low + ") {{")
   for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
   out.push("        if (" + one + ") {{")
+  # (a run of one, the next position failing the test, stepped here: blocks only for runs of two or
+  # more, as a block's load and test cost more than the pass they'd skip: a tokenizer's single spaces,
+  # bench/llm v2_vu_haiku/calc.vu. vu_si <= vu_lim leaves 16 bytes readable from vu_si.)
+  var two = one + ""
+  for j in 0..p.lseq.len:
+    out.push("            uint8_t vu_sd{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + " + 1];")
+    two = replace_all(two, "vu_sc{j}", "vu_sd{j}")
+  out.push("            if (!(" + two + ")) vu_si += 1;")
+  out.push("            else")
   out.push("            do {{")
   for j in 0..p.lseq.len: out.push("                vu_b16 vu_sl{j} = vu_b16_load((" + p.seqs[p.lseq[j]] + ").data + (vu_si + " + scan_roff(p, j) + "));")
   # (the next block's address doesn't wait for this block's test: the test only branches, and the

@@ -7,6 +7,54 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A Str var that only holds its text or a slice of it, then is only read, is a view (Haiku's brackets 49 -> 26 MB)
+
+`var body = text` / `if text.endswith("\n"): body = text[0..text.len - 1]` / `for line in body.split("\n")`
+copied the text twice (the var, then the slice). Now (vsl_inline, c5_build.vu) such a var keeps where
+its bytes start and end in the text, each slice assigned is checked where it's written (a `let` of it,
+a view, nothing copied), and from its first read it's a view of the text. It applies when the
+assignments are the block's statements or in its ifs, their bounds names, numbers and arithmetic, the
+text otherwise only read by len, endswith, startswith, find or count, and the var after its first read
+only the receiver of a method that only reads, or a side of == != < > +.
+
+Haiku's brackets (bench/llm, 24 MB of input): 0.274G, 49 MB -> 0.261G, 26 MB (Rust 0.333G, 27 MB).
+
+Attack: 5928 (if/elif/else assignments, the whole text assigned back, an inner if, reads by methods,
+== and +, a list var the same way, a var given to an own parameter: not rewritten; against Python),
+5929 (a slice out of range: the panic at the assignment's line, as written). Found: the first version
+took the compiler's own `var todo = roots` (a list, popped after) for one: the reads after are now
+methods that only read.
+
+
+## A loop that finds the smallest value and its index is a min, then a search (Sonnet's dijkstra 5x)
+
+`for i in a..b: if [not done[i] and] dist[i] < best: best = dist[i]; u = i` (an [Int], a [Bool] mask
+as a list or as bits, best and u local Ints, pure bounds) was a branch a pass that C compilers don't
+make vector code of, as the loop also records the index. Now (amin_loop, c4_stmt.vu), when every pass
+is in range, it is two loops that are: the minimum of the values (a masked one as INT64_MAX, chosen
+with and/or of the mask: as ?: it wasn't vector code, 2.3 ns an element against 0.4), then the first
+index holding it, tested 16 at a time, taken only if under best. Otherwise the loop as written.
+
+Sonnet's dijkstra (bench/llm, 200000 nodes, an O(n^2) scan): 211G -> 42G cycles, the same output
+(84G with the mask as bits, VU_BITS=1, as on Linux; its Rust, with a heap: 1.3G).
+
+Attack: 5930 (masks, none, ties keeping the first, negatives, a best already lower, empty and offset
+ranges, the largest Int, 100003 elements across blocks; against Python, also with VU_BITS=1), 5931 (a
+mask shorter than the range: the loop's panic at its first bad index). Found: the first version didn't
+fire on dijkstra at all, its mask being kept as bits.
+
+## Loops that skip bytes 16 at a time step a run of one themselves (Haiku's calc -6.7%)
+
+A loop's passes that only step its counter (`if c == ' ': i += 1`) were skipped in 16-byte blocks from
+the first matching byte; for a tokenizer's single spaces the block's load and test cost more than the
+pass. Now the next byte is tested first, and a run of one is stepped without a block (c4d_scan.vu).
+Haiku's calc (bench/llm): 6.78G -> 6.32G cycles on 30 copies of the input; bench/scan tokens -4.4%,
+skipws -3%, findbyte the same, header +1.5% (best of three). A gate on both bytes together, as one
+branch, cost 2% on header and tokens, and was dropped.
+
+Attack: 5932 (runs of 1, 2, 15, 16, 17 and 40 at every offset near the string's end, two byte classes,
+a run of one as the last byte; against Python).
+
 ## Places for a split that is a var changed only by truncate, and for a helper's lines (Opus's lru 115 -> 69 MB)
 
 The places of the change before (spl_inline) now also cover `var t = T.split(...)` whose only change

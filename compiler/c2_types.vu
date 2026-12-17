@@ -517,6 +517,7 @@ type G:
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
   fs_skip: {Int: Bool} = {}
+  am_skip: {Int: Bool} = {}   # argmin loops compiled as written (amin_loop's other copy)
   takes: [Str] = []   # the elements of the for loops being compiled that consume their lists (each_take):
                       # every block inside counts their mentions (rest_want), for take_last  # search loops first_scan is generating as written (not looked at again)
   lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|column|edge|C if not"

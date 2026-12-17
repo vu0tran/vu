@@ -1,0 +1,12 @@
+# attack: an argmin loop whose range runs past its mask list: the panic of the loop as written, at its first bad index
+# expect: panic index 3 out of bounds
+fn main():
+  let d = [4, 2, 8, 1, 0]
+  let done = [false, true, false]
+  var best = 100
+  var u = -1
+  for i in 0..d.len:
+    if not done[i] and d[i] < best:
+      best = d[i]
+      u = i
+  print("{u} {best}")

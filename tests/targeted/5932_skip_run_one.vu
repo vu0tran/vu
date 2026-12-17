@@ -1,0 +1,47 @@
+# attack: loops that skip a byte class 16 at a time, with runs of one stepped without a block: runs of 1, 2, 15, 16, 17 and 40 at every offset near a string's end, two classes, a run of one as the last byte
+# expect: output 567656384 0 2 0
+fn words(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    let c = s[i]
+    if c == ' ' or c == '\t':
+      i += 1
+    else:
+      n += 1
+      while i < s.len and s[i] != ' ' and s[i] != '\t':
+        i += 1
+  return n
+
+fn digits(s: Str) -> Int:
+  var i = 0
+  var total = 0
+  while i < s.len:
+    if s[i] >= '0' and s[i] <= '9':
+      i += 1
+    else:
+      total += i
+      i += 1
+  return total
+
+fn rep(c: Str, n: Int) -> Str:
+  var r = ""
+  for k in 0..n:
+    r += c
+  return r
+
+fn main():
+  var out = 0
+  for run in [1, 2, 15, 16, 17, 40]:
+    for tail in 0..20:
+      var s = ""
+      for k in 0..5:
+        s += "ab" + rep(" ", run) + "c\t"
+      s += "x" + rep(" ", tail)
+      out = out * 31 % 1000000007 + words(s)
+      var d = ""
+      for k in 0..4:
+        d += rep("7", run) + "z"
+      d += rep("1", tail)
+      out = out * 31 % 1000000007 + digits(d)
+  print("{out} {words(" ")} {words("a b")} {digits("5")}")

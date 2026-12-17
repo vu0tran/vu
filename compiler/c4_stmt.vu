@@ -1550,7 +1550,7 @@ fn s_parred(var g: G, n: Node) -> Bool:
   return div
 
 # ---- searches (parfind_wrap in c1_front.vu): the loop as written, or its chunks finding their first
-# pass that would take the if (n.ival: its place in the body) and then the loop as written from the
+# pass that would take the if (n.prec: its id; n.ival its place in the body as parsed) and then the loop as written from the
 # first one found, when the passes but for that if's block follow autopar's rules (ap_walk).
 fn s_parfind(var g: G, n: Node) -> Bool:
   var why = pf_why(&g, n)
@@ -1689,8 +1689,11 @@ fn pf_why(var g: G, n: Node) -> Str:
     if tkind(g, t) != "list": return "it doesn't go through a list"
   # (the passes as the chunks run them: the if's block left out, as it runs only in the loop as written)
   var body = copy_node(lp.kids[lp.kids.len - 1])
-  if n.ival < 0 or n.ival >= body.kids.len: return "?"
-  body.kids[n.ival].kids[1].kids = []
+  var at = -1
+  for k in 0..body.kids.len:
+    if body.kids[k].id == n.prec: at = k
+  if at < 0 or body.kids[at].kids.len < 2: return "?"
+  body.kids[at].kids[1].kids = []
   # (a search that calls the function it's in: its first hit would run twice at every level)
   if g.fn_now != "" and fn_calls(body, g.fn_now): return "it calls " + g.fn_now + ", the function it's in"
   var decls: {Str: Bool} = {}
@@ -4947,6 +4950,8 @@ fn cpu_range(var g: G, n: Node) -> Bool:
   if not g.ipf_on and ins_prefetch(&g, n): return false
   # (a nest over lists of lists walked in the order of their rows, or in tiles: tile_loop, c4c_tile.vu)
   if tile_loop(&g, n): return false
+  # (for i in a..b: if not done[i] and d[i] < best: best = d[i]; u = i: amin_loop)
+  if amin_loop(&g, n): return false
   # (for i in a..b: out.push(src[i]) of numbers: one copy, copy_fused)
   if copy_fused(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
@@ -11267,6 +11272,110 @@ fn lix_range(var g: G, n: Node) -> Int:
   close(&g)
   if d: return 2
   return 1
+
+# An argmin by hand, of Ints, perhaps skipping the elements a [Bool] marks:
+#   for i in a..b:
+#     if not done[i] and d[i] < best:
+#       best = d[i]
+#       u = i
+# A C compiler doesn't make that loop's index-keeping comparisons vector code. Here, when every pass
+# is in range: the least unmarked element first (a min, which is), then the first index holding it, if
+# it's under best. The same best and u (the first of the least: < keeps the earliest), two passes of a
+# cycle or less an element each against about five. Out of range, the loop as written (its panic).
+# A naive Dijkstra or Prim (bench/llm's dijkstra, Sonnet's: 200,000 of those scans).
+fn amin_loop(var g: G, n: Node) -> Bool:
+  if n.id in g.am_skip or n.is_par or n.flag or n.flag2 or n.kids.len != 3: return false
+  let iv = n.name + ""
+  if iv == "" or iv.startswith("$"): return false
+  let body = n.kids[2]
+  if body.kids.len != 1: return false
+  let st = body.kids[0]
+  if st.k != "if" or st.op != "" or st.kids.len != 2 or st.kids[1].k != "block" or st.kids[1].kids.len != 2: return false
+  let c0 = copy_node(st.kids[0])
+  var mk = ""
+  var cmp_at = -1
+  if c0.k == "bin" and c0.op == "and" and c0.kids.len == 2:
+    let nm = copy_node(c0.kids[0])
+    if not (nm.k == "un" and nm.op == "not" and nm.kids.len == 1 and amin_idx(nm.kids[0], iv) != ""): return false
+    mk = amin_idx(nm.kids[0], iv)
+    cmp_at = 1
+  let c = copy_node(c0.kids[cmp_at]) if cmp_at >= 0 else copy_node(c0)
+  if not (c.k == "bin" and c.op == "<" and c.kids.len == 2 and c.kids[1].k == "name"): return false
+  let an_ = amin_idx(c.kids[0], iv)
+  if an_ == "": return false
+  let bn = c.kids[1].name + ""
+  var un = ""
+  var got_b = false
+  for x in st.kids[1].kids:
+    if x.k != "assign" or x.op != "=" or x.kids.len != 2 or x.kids[0].k != "name": return false
+    if x.kids[0].name == bn and amin_idx(x.kids[1], iv) == an_: got_b = true
+    elif x.kids[1].k == "name" and x.kids[1].name == iv and x.kids[0].name != bn: un = x.kids[0].name + ""
+    else: return false
+  if not got_b or un == "": return false
+  let names = [iv, an_, mk, bn, un]
+  for p in 0..names.len:
+    for q in p + 1..names.len:
+      if names[p] != "" and names[p] == names[q]: return false
+  # (the bounds read twice: names, numbers, .len and + -)
+  if not amin_pure(n.kids[0]) or not amin_pure(n.kids[1]): return false
+  let av = lookup(g, an_)
+  if av < 0 or g.vars[av].ty != "[Int]" or g.vars[av].nlw != "" or g.vars[av].bits: return false
+  var mv = -1
+  if mk != "":
+    mv = lookup(g, mk)
+    if mv < 0 or g.vars[mv].ty != "[Bool]" or g.vars[mv].nlw != "": return false
+  let bv = lookup(g, bn)
+  let uv = lookup(g, un)
+  if bv < 0 or uv < 0 or g.vars[bv].ty != "Int" or g.vars[uv].ty != "Int" or not g.vars[bv].mutable or not g.vars[uv].mutable: return false
+  if g.vars[bv].kind != "local" or g.vars[uv].kind != "local": return false
+  let lo = value(&g, n.kids[0], "Int")
+  let hi = value(&g, n.kids[1], "Int")
+  let tl = tmp(&g)
+  let th = tmp(&g)
+  let ta = tmp(&g)
+  let tm = tmp(&g)
+  let mn = tmp(&g)
+  let ti = tmp(&g)
+  open(&g, "{{")
+  emit(&g, "int64_t " + tl + " = " + lo.code + ", " + th + " = " + hi.code + "; const L_Int *" + ta + " = &" + var_lv(g, av) + ";")
+  var inr = tl + " >= " + th + " || (" + tl + " >= 0 && " + th + " <= " + ta + "->len"
+  var mval = ta + "->data[" + ti + "]"
+  var hit = ta + "->data[" + ti + "] != " + mn
+  if mv >= 0:
+    # (a [Bool] kept as bits, vu_bits, or as a list: VU_BITS_GET reads either)
+    let mt = "vu_bits" if g.vars[mv].bits else "L_Bool"
+    emit(&g, "const " + mt + " *" + tm + " = &" + var_lv(g, mv) + ";")
+    inr += " && " + th + " <= " + tm + "->len"
+    let mg_ = "VU_BITS_GET(*" + tm + ", " + ti + ")" if g.vars[mv].bits else tm + "->data[" + ti + "]"
+    # (the select as and/or of a mask: as ?: it wasn't vector code, 2.3 ns an element against 0.4)
+    mval = "({{ int64_t vu_mk = -(int64_t)" + mg_ + "; (" + ta + "->data[" + ti + "] & ~vu_mk) | (INT64_MAX & vu_mk); }})"
+    hit = mg_ + " || " + hit
+  inr += ")"
+  open(&g, "if (" + inr + ") {{")
+  emit(&g, "int64_t " + mn + " = INT64_MAX;")
+  emit(&g, "for (int64_t " + ti + " = " + tl + "; " + ti + " < " + th + "; " + ti + "++) {{ int64_t vu_v = " + mval + "; " + mn + " = vu_v < " + mn + " ? vu_v : " + mn + "; }}")
+  # (the first index holding it: 16 at a time, a block's test vector code, then in the block)
+  let tj = tmp(&g)
+  emit(&g, "if (" + mn + " < " + var_lv(g, bv) + ") {{ int64_t " + tj + " = " + tl + "; while (" + tj + " + 16 <= " + th + ") {{ bool vu_any = false; for (int64_t " + ti + " = " + tj + "; " + ti + " < " + tj + " + 16; " + ti + "++) {{ int64_t vu_v = " + mval + "; vu_any |= vu_v == " + mn + "; }} if (vu_any) break; " + tj + " += 16; }} int64_t " + ti + " = " + tj + "; while (" + hit + ") " + ti + "++; " + var_lv(g, uv) + " = " + ti + "; " + var_lv(g, bv) + " = " + mn + "; }}")
+  close(&g)
+  open(&g, "else {{")
+  g.am_skip[n.id] = true
+  stmt(&g, n)
+  g.am_skip.remove(n.id)
+  close(&g)
+  close(&g)
+  return true
+
+# (xs[iv] for a list named xs: its name, else "")
+fn amin_idx(e: Node, iv: Str) -> Str:
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == iv: return e.kids[0].name + ""
+  return ""
+
+fn amin_pure(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name": return true
+  if e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2: return amin_pure(e.kids[0]) and amin_pure(e.kids[1])
+  return false
 
 # A hand-written search loop n (lix_range_match's shape; orig is the loop as written, n itself or the
 # for-each it was made from) of a list of Ints, Floats, Bytes or Bools that has no index. Two copies,
