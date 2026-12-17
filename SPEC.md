@@ -1824,6 +1824,49 @@ parallel recursion: its C compiles faster. Not in this version: a loop whose
 outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, and loops in a
 program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
 
+### Automatic operations on lists
+
+```
+var sum = 0
+let rows = from_json(text, [Reading])?
+for row in rows: sum += row.value
+```
+
+When nothing else reads the list, Vu can sum an Int field while decoding
+compact records of up to eight Int and Str fields in declaration order.
+It also recognizes a list of Int. Other spellings, escaped strings and
+overflow go through the ordinary decoder and loop, preserving errors.
+
+```
+rows.sort(key: fn(r) => -r.score)
+var k = 100
+if rows.len < k: k = rows.len
+for i in 0..k: print("{rows[i].score}")
+```
+
+If a local list is only read through a small prefix after a numeric sort,
+Vu can keep just the leading entries in sorted order. Equal keys retain
+their original order. Reading the suffix or passing the list on can
+require the full sort. A loop that groups or counts distinct Int keys
+in a fresh map can use a temporary array when the keys are clustered.
+Map iteration still follows first insertion order.
+
+Ordinary loops can also use a SIMD shuffle for a 16-byte lookup table,
+share string map entry indices across repeated grouping passes, build a
+temporary adjacency list in a single edge buffer for a final read-only walk,
+or compute four independent Float row products together. Each row keeps
+its original addition order. Vu checks sizes, keys and bounds as needed
+before using these paths. See `bench/automatic/rows.vu` for examples.
+Both `vu build` and `vu run` consider them. Use `vu build --explain` to
+see what the compiler recognized. A runtime guard may still choose the
+original loop.
+
+On a native Linux build with a supported accelerator, Vu may try an
+independent wrapping integer loop on the GPU. The compiler times its own
+fixed test, including transfers, before enabling this path. Small lists
+and machines without a usable device keep the CPU loop. See
+`bench/next/README.md` for the conditions.
+
 ### Parallel loops by themselves
 
 Four more kinds of plain loop run on the pool by themselves, with the result, and any panic, `exit`
@@ -2146,7 +2189,7 @@ vu check --json --index --focus lib.vu --buffer lib.vu text.vu --state st main.v
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module
 vu def NAME file.vu         # where NAME is defined (file:line: its first line), in every module loaded
-vu run file.vu [args]       # quick build (-O1; -O0 for big programs), then run with args
+vu run file.vu [args]       # starts with a quick build, then runs with args
 vu run --release file.vu    # optimized build, then run (options go before the file;
                             #   everything after it goes to the program)
 #!/usr/bin/env -S vu run     # first line of a script: run it as ./script.vu
@@ -2180,6 +2223,13 @@ vu new app NAME             # a web app with accounts on PostgreSQL, pages rende
 vu new api NAME             # a JSON API on PostgreSQL with accounts and sessions: main.vu, Dockerfile, railway.json
 vu lsp                      # a language server for editors (diagnostics, formatting, hover, definition, completion)
 ```
+
+Plain `vu run` starts with a quick build. For a script containing a loop,
+a successful cached run taking at least one second of wall time promotes
+later invocations to the optimized build. The hint is local to the run cache
+and the main source text. Dependencies still go through normal compilation
+and cache validation. Each invocation runs the program once. Use `--debug`
+to keep quick-build panic traces, or `--release` to optimize immediately.
 
 `vu run` keeps each program's binary (in `$XDG_CACHE_HOME/vu/run`, or `~/.cache/vu/run`), so running
 it again, unchanged and with the same options, starts it without the C compiler: a script that

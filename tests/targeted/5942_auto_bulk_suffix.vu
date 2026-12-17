@@ -1,0 +1,35 @@
+# attack: a changed limit, var argument, whole-list escape and dynamic suffix all require full sorting
+# expect: output 994 4987 2396 4987
+type Item:
+  score, id: Int
+
+fn rows() -> [Item]:
+  var out: [Item] = []
+  for i in 0..5000: out.push(Item((i * 31) % 17, i))
+  return out
+
+fn more(var limit: Int):
+  limit = 5000
+
+fn escaped() -> [Item]:
+  var data = rows()
+  data.sort(key: fn(r) => r.score)
+  if data[0].score > 0: return []
+  return data
+
+fn main():
+  var a = rows()
+  a.sort(key: fn(r) => r.score)
+  var k = 10
+  k += 2990
+  let one = a[k - 1].id
+  var b = rows()
+  b.sort(key: fn(r) => r.score)
+  var m = 12
+  more(&m)
+  let two = b[m - 1].id
+  var c = rows()
+  c.sort(key: fn(r) => r.score)
+  let three = c[arg(1, 1023)].id
+  let d = escaped()
+  print("{one} {two} {three} {d[d.len - 1].id}")

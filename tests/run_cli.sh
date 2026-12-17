@@ -1,5 +1,5 @@
 #!/bin/bash
-# Command-line behavior: `check` never calls the C compiler, `run` builds unoptimized unless --release,
+# Command-line behavior: `check` never calls the C compiler, `run` starts with a quick build unless --release,
 # `build` builds optimized unless --debug, and arguments after the file go to the program.
 # A stand-in C compiler records the flags it was given, then hands off to the real one.
 cd "$(dirname "$0")"
@@ -277,6 +277,24 @@ check "build --wasm: a program using the network is refused (exit 2)" $? "rc=$rc
 out=$($VU run --wasm "$work/ok.vu" 2>&1); rc=$?
 [ $rc -eq 2 ] && echo "$out" | grep -q "builds a .wasm file"
 check "run --wasm: refused, with how to run a .wasm file" $? "rc=$rc out=[$out]"
+
+# Simulate one long cache hit, with an isolated cache so this does not
+# change the eviction test. Each request must run the program exactly once.
+cat > "$work/hot.vu" <<'EOFVU'
+fn main(os: Os):
+  for i in 0..1:
+    if arg(1, 0) == 1: os.sleep(1.05)
+    print("{i}")
+EOFVU
+out1=$(XDG_CACHE_HOME="$work/hot" $VU run "$work/hot.vu" 2>&1)
+out2=$(XDG_CACHE_HOME="$work/hot" $VU run "$work/hot.vu" 1 2>&1)
+: > "$work/cc.log"
+out3=$(XDG_CACHE_HOME="$work/hot" $VU run "$work/hot.vu" 2>&1)
+[ "$out1/$out2/$out3" = "0/0/0" ] && grep -q -- '-O3' "$work/cc.log"; check "run: promote a slow cached loop without a flag" $? "out=[$out1/$out2/$out3] cc=$(cat "$work/cc.log")"
+echo '  print("edited")' >> "$work/hot.vu"
+: > "$work/cc.log"
+out=$(XDG_CACHE_HOME="$work/hot" $VU run "$work/hot.vu" 2>&1)
+[ "$out" = $'0\nedited' ] && grep -q -- '-O1' "$work/cc.log"; check "run: a source edit clears the speed hint" $? "out=[$out] cc=$(cat "$work/cc.log")"
 
 # vu run keeps each program's binary (in $XDG_CACHE_HOME/vu/run): a second run calls no C compiler,
 # an edit rebuilds, and VU_RUN_CACHE=off always builds

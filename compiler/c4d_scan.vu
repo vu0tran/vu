@@ -662,3 +662,373 @@ fn step_hoist(g: G, n: Node, var plan: VPlan, var conds: [Str]) -> Bool:
     sh_sums(c, ctr, &plan)
     sh_steps(c, ctr, &plan)
   return true
+
+# Guarded whole-loop operations. Keep the original statement in the other
+# branch so it goes through the same checks and provides the exact fallback.
+fn bulk_var(g: G, e: Node, t: Str, write: Bool) -> Str:
+  if e.k != "name": return ""
+  let v = lookup(g, e.name)
+  if v < 0: return ""
+  let x = g.vars[v]
+  if x.ty != t or x.state != "no" or (x.kind != "local" and x.kind != "param"): return ""
+  if write and (not x.mutable or x.kind != "local" or x.ptr or x.frozen.len > 0): return ""
+  return var_lv(g, v)
+
+fn bulk_num(n: Node, k: Int) -> Bool:
+  return n.k == "int" and not n.big and n.ival == k
+
+fn bulk_init(n: Node) -> Bool:
+  return n.k == "let" and n.kids.len == 1 and n.name != "_" and n.op == "" and n.ty == ""
+
+fn bulk_op(n: Node, op: Str) -> Bool:
+  return n.k == "assign" and n.op == op and n.kids.len == 2
+
+fn bulk_each(n: Node) -> Bool:
+  return n.k == "each" and not n.is_par and not n.flag and n.name2 == "" and n.name != "_" and n.kids.len == 2
+
+fn bulk_range(n: Node) -> Bool:
+  return n.k == "range" and not n.flag and not n.flag2 and not n.is_par and n.kids.len == 3 and bulk_num(n.kids[0], 0) and n.name != "_"
+
+fn bulk_at(n: Node, i: Str) -> Bool:
+  return n.k == "index" and n.kids.len == 2 and n.kids[0].k == "name" and nl_is(n.kids[1], i)
+
+# On success the decoder returns an empty list. Only the immediately
+# following addition could have observed its elements.
+fn bulk_decode(var g: G, b: Node, i: Int) -> Int:
+  let s = b.kids[i]
+  if i + 1 >= b.kids.len or not bulk_init(s) or s.flag or s.kids[0].k != "try": return 0
+  let c = s.kids[0].kids[0]
+  if c.k != "call" or c.id <= 0 or c.kids.len != 3 or not nl_is(c.kids[0], "from_json") or c.kids[1].kids[0].k != "name": return 0
+  let loop = b.kids[i + 1]
+  if not bulk_each(loop) or not nl_is(loop.kids[0], s.name) or loop.kids[1].kids.len != 1: return 0
+  let add = loop.kids[1].kids[0]
+  if not bulk_op(add, "+="): return 0
+  let dst = bulk_var(g, add.kids[0], "Int", true)
+  if dst == "": return 0
+  let val = add.kids[1]
+  var field = ""
+  if val.k == "field" and nl_is(val.kids[0], loop.name): field = val.name + ""
+  elif not nl_is(val, loop.name): return 0
+  for j in i + 2..b.kids.len:
+    if mentions(b.kids[j], s.name): return 0
+  g.bulk_json[c.id] = dst + "|" + field
+  return c.id
+
+# Independent dot products can share the vector load. Each lane adds its
+# columns in source order, and the row results are consumed in source order.
+fn bulk_rows(g: G, n: Node) -> Str:
+  if not bulk_each(n) or n.kids[1].kids.len != 3: return ""
+  let b = n.kids[1]
+  let init = b.kids[0]
+  let lp = b.kids[1]
+  let out = b.kids[2]
+  if not bulk_init(init) or not init.flag or init.kids[0].k != "float" or init.kids[0].v != "0.0": return ""
+  if not bulk_range(lp) or lp.kids[2].kids.len != 1 or not bulk_op(out, "+=") or not nl_is(out.kids[1], init.name): return ""
+  let add = lp.kids[2].kids[0]
+  if not bulk_op(add, "+=") or not nl_is(add.kids[0], init.name): return ""
+  let mul = add.kids[1]
+  if mul.k != "bin" or mul.op != "*" or not bulk_at(mul.kids[0], lp.name) or not bulk_at(mul.kids[1], lp.name): return ""
+  if not nl_is(mul.kids[0].kids[0], n.name): return ""
+  let rows = bulk_var(g, n.kids[0], "[[Float]]", false)
+  let vec = bulk_var(g, mul.kids[1].kids[0], "[Float]", false)
+  var cols = bulk_var(g, lp.kids[1], "Int", false)
+  let hi = lp.kids[1]
+  if hi.k == "field" and hi.name == "len" and nl_is(hi.kids[0], mul.kids[1].kids[0].name): cols = vec + ".len"
+  let dst = bulk_var(g, out.kids[0], "Float", true)
+  if rows == "" or vec == "" or cols == "" or dst == "": return ""
+  return "VU_BULK_ROWS(" + rows + ", " + vec + ", " + cols + ", " + dst + ")"
+
+fn bulk_lookup(g: G, n: Node) -> Str:
+  if not bulk_range(n) or n.kids[2].kids.len != 1: return ""
+  let size = n.kids[1]
+  if size.k != "field" or size.name != "len" or size.kids[0].k != "name": return ""
+  let put = n.kids[2].kids[0]
+  if not bulk_op(put, "=") or not bulk_at(put.kids[0], n.name): return ""
+  let rhs = put.kids[1]
+  if rhs.k != "index" or rhs.kids[0].k != "name": return ""
+  let cast = rhs.kids[1]
+  if cast.k != "call" or cast.kids.len != 2 or not nl_is(cast.kids[0], "int") or cast.kids[1].flag: return ""
+  if lookup(g, "int") >= 0: return ""
+  let read = cast.kids[1].kids[0]
+  if not bulk_at(read, n.name) or not nl_is(read.kids[0], size.kids[0].name): return ""
+  let dst = bulk_var(g, put.kids[0].kids[0], "[Byte]", true)
+  let src = bulk_var(g, size.kids[0], "[Byte]", false)
+  let table = bulk_var(g, rhs.kids[0], "[Byte]", false)
+  if dst == "" or src == "" or table == "" or dst == table: return ""
+  return "vu_bulk_lookup(" + dst + ".data, " + dst + ".len, " + src + ".data, " + src + ".len, " + table + ".data, " + table + ".len)"
+
+fn bulk_guard(var g: G, n: Node) -> Str:
+  if n.k == "range" and n.id in g.bulk_keys:
+    let group = bulk_group(g, n)
+    if group != "": pm_note(&g, n.line, "reuse verified string map indices across passes")
+    return group
+  if n.k == "each":
+    let rows = bulk_rows(g, n)
+    if rows != "": pm_note(&g, n.line, "batch independent row products")
+    return rows
+  if n.k == "range":
+    let lookup_code = bulk_lookup(g, n)
+    if lookup_code != "": pm_note(&g, n.line, "shuffle byte table lookups in a vector register")
+    return lookup_code
+  return ""
+
+# Record indices, never pointers into a map. The key and insertion order
+# may both change from one pass to the next, so validate every hit.
+fn bulk_group_map(n: Node) -> Str:
+  if not bulk_range(n) or n.kids[2].kids.len != 1: return ""
+  let put = n.kids[2].kids[0]
+  if not bulk_op(put, "="): return ""
+  let lhs = put.kids[0]
+  let rhs = put.kids[1]
+  if lhs.k != "index" or lhs.kids[0].k != "name" or not bulk_at(lhs.kids[1], n.name): return ""
+  if rhs.k != "bin" or rhs.op != "+" or not bulk_at(rhs.kids[1], n.name): return ""
+  let get = rhs.kids[0]
+  if get.k != "call" or get.kids.len != 3 or get.kids[1].flag or get.kids[2].flag: return ""
+  let f = get.kids[0]
+  if f.k != "field" or f.name != "get" or not nl_is(f.kids[0], lhs.kids[0].name): return ""
+  let key = get.kids[1].kids[0]
+  if not bulk_at(key, n.name) or not nl_is(key.kids[0], lhs.kids[1].kids[0].name) or not bulk_num(get.kids[2].kids[0], 0): return ""
+  return lhs.kids[0].name
+
+fn bulk_enter(var g: G, n: Node, var decls: [Str]) -> Int:
+  if g.bulk_off or g.par_on or not bulk_range(n): return 0
+  let b = n.kids[2]
+  for i in 1..b.kids.len:
+    let lp = b.kids[i]
+    let init = b.kids[i - 1]
+    if lp.k != "range" or lp.id <= 0 or lp.id in g.bulk_keys: continue
+    if init.k != "let" or not init.flag or init.kids.len != 1 or init.kids[0].k != "map" or init.kids[0].kids.len != 0: continue
+    if bulk_group_map(lp) != init.name: continue
+    let passes = bulk_var(g, n.kids[1], "Int", false)
+    if passes == "": continue
+    let state = tmp(&g)
+    decls.push("vu_bulk_ids " + state + " __attribute__((cleanup(vu_bulk_release))) = {{NULL, 0, " + passes + " >= 4}};")
+    g.bulk_keys[lp.id] = state
+    return lp.id
+  return 0
+
+fn bulk_data(g: G, e: Node, a: Str) -> Str:
+  let w = nl_wv(g, lookup(g, e.name))
+  if w == "": return a + ".data, 3"
+  return a + ".p, " + w
+
+fn bulk_group(g: G, n: Node) -> Str:
+  if not (n.id in g.bulk_keys) or bulk_group_map(n) == "": return ""
+  let put = n.kids[2].kids[0]
+  let key = put.kids[0].kids[1].kids[0]
+  let val = put.kids[1].kids[1].kids[0]
+  let keys = bulk_var(g, key, "[Str]", false)
+  let vals = bulk_var(g, val, "[Int]", false)
+  let m = bulk_var(g, put.kids[0].kids[0], "{{Str: Int}}", true)
+  var size = bulk_var(g, n.kids[1], "Int", false)
+  let hi = n.kids[1]
+  if hi.k == "field" and hi.name == "len" and nl_is(hi.kids[0], key.name): size = keys + ".len"
+  if m == "" or size == "" or keys == "" or vals == "": return ""
+  return "VU_BULK_GROUP(" + g.bulk_keys[n.id] + ", " + m + ", " + keys + ", " + bulk_data(g, val, vals) + ", " + vals + ".len, " + size + ", " + lnc(put.kids[1].line) + ")"
+
+# Only borrow compact edge storage for a final, read-only traversal of
+# locally built rows. Nothing can move a row, escape or leave the block.
+fn bulk_read(e: Node, row: Str, adj: Str) -> Bool:
+  if e.k == "if" and e.op == "parmap": return bulk_read(e.kids[1], row, adj)
+  if e.k == "assign":
+    if not bulk_op(e, "+=") or e.kids[0].k != "name" or e.kids[0].name == row or e.kids[0].name == adj: return false
+  elif e.k == "name": return e.name != row and e.name != adj
+  elif e.k == "index":
+    return nl_is(e.kids[0], row) and bulk_read(e.kids[1], row, adj)
+  elif e.k == "field": return e.name == "len" and nl_is(e.kids[0], row)
+  elif e.k == "each":
+    return bulk_each(e) and nl_is(e.kids[0], row) and bulk_read(e.kids[1], row, adj)
+  elif e.k != "block" and e.k != "range" and e.k != "int" and e.k != "bin": return false
+  for c in e.kids:
+    if not bulk_read(c, row, adj): return false
+  return true
+
+fn bulk_walk(n: Node, adj: Str) -> Bool:
+  if n.k == "if" and n.op == "parmap" and n.kids[1].kids.len == 1:
+    return bulk_walk(n.kids[1].kids[0], adj)
+  return bulk_each(n) and nl_is(n.kids[0], adj) and bulk_read(n.kids[1], n.name, adj)
+
+fn bulk_edges(var g: G, b: Node, i: Int, var after: Str) -> Str:
+  let n = b.kids[i]
+  if i < 2 or i + 1 >= b.kids.len or not bulk_range(n) or n.kids[2].kids.len != 1: return ""
+  let lim = n.kids[1]
+  if lim.k != "field" or lim.name != "len" or lim.kids[0].k != "name": return ""
+  let s = n.kids[2].kids[0]
+  if s.k != "exprstmt" or s.kids[0].k != "call" or s.kids[0].kids.len != 2: return ""
+  let f = s.kids[0].kids[0]
+  if f.k != "field" or f.name != "push" or f.kids[0].k != "index": return ""
+  let base = f.kids[0].kids[0]
+  let ix = f.kids[0].kids[1]
+  let val = s.kids[0].kids[1].kids[0]
+  if not bulk_at(ix, n.name) or not nl_is(ix.kids[0], lim.kids[0].name) or not bulk_at(val, n.name): return ""
+  let init = b.kids[i - 2]
+  if init.k != "let" or init.name != base.name or init.kids.len != 1 or init.kids[0].k != "list" or init.kids[0].kids.len != 0: return ""
+  let make = b.kids[i - 1]
+  if not bulk_range(make) or make.kids[2].kids.len != 1: return ""
+  let push = make.kids[2].kids[0]
+  if prefix_receiver(push, "push") != init.name or push.kids[0].kids.len != 2: return ""
+  let empty = push.kids[0].kids[1].kids[0]
+  if empty.k != "list" or empty.kids.len != 0 or not bulk_walk(b.kids[i + 1], init.name): return ""
+  for j in i + 2..b.kids.len:
+    if mentions(b.kids[j], init.name): return ""
+  let adj = bulk_var(g, base, "[[Int]]", true)
+  let src = bulk_var(g, ix.kids[0], "[Int]", false)
+  let dst = bulk_var(g, val.kids[0], "[Int]", false)
+  if adj == "" or src == "" or dst == "": return ""
+  let mem = tmp(&g)
+  emit(&g, "int64_t *" + mem + " = NULL;")
+  after = "if (" + mem + ") {{ " + adj + ".len = 0; free(" + mem + "); }}"
+  pm_note(&g, n.line, "build final read-only adjacency rows in one compact edge buffer")
+  return "VU_BULK_EDGES(" + mem + ", " + adj + ", " + bulk_data(g, ix.kids[0], src) + ", " + src + ".len, " + bulk_data(g, val.kids[0], dst) + ", " + dst + ".len)"
+
+# A numeric key sort whose only later observations are its length and a
+# bounded prefix. Vu still runs every key function, in order, and the
+# stable prefix heap keeps equal keys in their original order. The backing
+# list must die in this block, since its unobserved suffix is unspecified.
+fn rank_length(e: Node, xs: Str) -> Bool:
+  return e.k == "field" and e.name == "len" and nl_is(e.kids[0], xs)
+
+fn rank_clamp(n: Node, xs: Str, bound: Str) -> Bool:
+  if n.k != "if" or n.op != "" or n.kids.len != 2 or n.kids[1].kids.len != 1: return false
+  let cond = n.kids[0]
+  if cond.k != "bin" or cond.op != "<" or not rank_length(cond.kids[0], xs) or not nl_is(cond.kids[1], bound): return false
+  let put = n.kids[1].kids[0]
+  return bulk_op(put, "=") and nl_is(put.kids[0], bound) and rank_length(put.kids[1], xs)
+
+# Return -1 for a possible unbounded access or change to the limit,
+# otherwise the prefix length required by this subtree.
+fn rank_need(n: Node, xs: Str, bound: Str, cap: Int, ctr: Str, limit: Int) -> Int:
+  if n.k == "name": return -1 if n.name == xs else 0
+  if n.k == "lambda" or n.k == "fnstmt" or n.k == "ref" or n.k == "spawn":
+    if mentions(n, xs) or (bound != "" and mentions(n, bound)): return -1
+    return 0
+  if n.k == "assign" and (mentions(n.kids[0], xs) or (bound != "" and mentions(n.kids[0], bound))): return -1
+  if n.k == "call" and bound != "" and n.kids[0].k == "field" and mentions(n.kids[0], bound): return -1
+  if rank_length(n, xs): return 0
+  if n.k == "index" and nl_is(n.kids[0], xs):
+    let at = n.kids[1]
+    if at.k == "int" and not at.big and at.ival >= 0 and at.ival < 256: return at.ival + 1
+    if ctr != "" and nl_is(at, ctr): return limit
+    if bound != "" and at.k == "bin" and at.op == "-" and nl_is(at.kids[0], bound) and bulk_num(at.kids[1], 1): return cap
+    return -1
+  if bulk_range(n):
+    let end = n.kids[1]
+    var size = 0
+    if bound != "" and nl_is(end, bound): size = cap
+    if end.k == "int" and not end.big and end.ival > 0 and end.ival <= 256: size = end.ival
+    if size > 0: return rank_need(n.kids[2], xs, bound, cap, n.name, size)
+  var need = 0
+  for kid in n.kids:
+    let amount = rank_need(kid, xs, bound, cap, ctr, limit)
+    if amount < 0: return -1
+    need = max(need, amount)
+  return need
+
+fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
+  let v = lookup(g, xs)
+  if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return 0
+  var local = false
+  for j in 0..i:
+    let s = b.kids[j]
+    if s.k == "let" and s.flag and s.name == xs and s.line == g.vars[v].line: local = true
+  if not local: return 0
+  var bound = ""
+  var cap = 0
+  var need = 0
+  for j in i + 1..b.kids.len:
+    let s = b.kids[j]
+    if bulk_init(s) and s.kids[0].k == "int" and not s.kids[0].big and s.kids[0].ival > 0 and s.kids[0].ival <= 256:
+      bound = s.name + ""
+      cap = s.kids[0].ival
+      continue
+    if cap > 0 and rank_clamp(s, xs, bound): continue
+    let amount = rank_need(s, xs, bound, cap, "", 0)
+    if amount < 0: return 0
+    need = max(need, amount)
+  return need
+
+# An Int column of a row loop. The layout pass may already have replaced
+# the loop with an index into a set of independent columns. In that case
+# require the bound and every access to refer to the very same column.
+fn dense_column(g: G, n: Node, item: Node, var size: Str) -> Str:
+  let src = n.kids[0]
+  if n.k == "each" and src.k == "name":
+    let v = lookup(g, src.name)
+    if v < 0: return ""
+    let ty = g.vars[v].ty
+    if tkind(g, ty) != "list": return ""
+    let a = bulk_var(g, src, ty, false)
+    if a == "": return ""
+    size = a + ".len"
+    let el = inner_of(ty)
+    if el == "Int" and nl_is(item, n.name): return "vu_nat(" + bulk_data(g, src, a) + ", vu_i)"
+    if item.k != "field" or not nl_is(item.kids[0], n.name) or not (el in g.structs): return ""
+    if struct_field(g, el, item.name) != "Int": return ""
+    return a + ".data[vu_i]." + cf(item.name)
+  if n.k != "range" or item.k != "uindex" or item.kids.len != 2 or not nl_is(item.kids[1], n.name): return ""
+  let hi = n.kids[1]
+  let field = item.kids[0]
+  if hi.k != "field" or hi.name != "len" or field.k != "field" or field.kids[0].k != "name": return ""
+  if hi.kids[0].k != "field" or hi.kids[0].name != field.name or not nl_is(hi.kids[0].kids[0], field.kids[0].name): return ""
+  let v = lookup(g, field.kids[0].name)
+  if v < 0: return ""
+  let ty = g.vars[v].ty
+  if not (ty in g.structs) or struct_field(g, ty, field.name) != "[Int]": return ""
+  let a = bulk_var(g, field.kids[0], ty, false)
+  if a == "": return ""
+  let col = a + "." + cf(field.name)
+  size = col + ".len"
+  return col + ".data[vu_i]"
+
+fn dense_group(g: G, b: Node, i: Int) -> Str:
+  if i == 0: return ""
+  let init = b.kids[i - 1]
+  if init.k != "let" or not init.flag or init.kids.len != 1 or init.kids[0].k != "map" or init.kids[0].kids.len != 0: return ""
+  let n = b.kids[i]
+  if not bulk_each(n) and not bulk_range(n): return ""
+  let body = n.kids[n.kids.len - 1]
+  if body.kids.len != 1 or not bulk_op(body.kids[0], "="): return ""
+  let put = body.kids[0]
+  let lhs = put.kids[0]
+  let rhs = put.kids[1]
+  if lhs.k != "index" or not nl_is(lhs.kids[0], init.name): return ""
+  var size = ""
+  let key = dense_column(g, n, lhs.kids[1], &size)
+  if key == "" or size == "": return ""
+  var ty = "{{Int: Bool}}"
+  var val = "0"
+  var sum = "false"
+  if rhs.k == "bin" and rhs.op == "+":
+    let get = rhs.kids[0]
+    if get.k != "call" or get.kids.len != 3 or get.kids[1].flag or get.kids[2].flag: return ""
+    if get.kids[0].k != "field" or get.kids[0].name != "get" or not nl_is(get.kids[0].kids[0], init.name): return ""
+    if not bulk_num(get.kids[2].kids[0], 0) or dense_column(g, n, get.kids[1].kids[0], &size) != key: return ""
+    val = dense_column(g, n, rhs.kids[1], &size)
+    if val == "": return ""
+    sum = "true"
+    ty = "{{Int: Int}}"
+  elif rhs.k != "bool" or not rhs.flag: return ""
+  let m = bulk_var(g, lhs.kids[0], ty, true)
+  if m == "": return ""
+  let insert = "VU_DENSE_MARK" if sum == "false" else "vu_mset_" + mg(g, ty)
+  return "VU_BULK_DENSE(" + m + ", " + size + ", " + key + ", " + val + ", " + sum + ", " + insert + ", " + lnc(put.line) + ")"
+
+# Only exact schemas of compact records. Include the punctuation in
+# each literal so a field comparison validates the separator as well.
+fn bulk_schema(g: G, el: Str, selected: Str) -> Str:
+  let read = "vu_bulk_int(&vu_p, vu_json_end, &vu_v)"
+  if el == "Int" and selected == "": return read
+  if not (el in g.structs) or is_tuple_name(el) or struct_field(g, el, selected) != "Int": return ""
+  let fields = g.structs[el].fields
+  if fields.len > 8: return ""
+  var parts: [Str] = []
+  for i in 0..fields.len:
+    let f = fields[i]
+    let token = ("{{" if i == 0 else ",") + "\"" + f.name + "\":"
+    parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit(token) + ")")
+    if f.ty == "Int" and not is_n32(g, el, f.name):
+      parts.push(read + "" if f.name == selected else "vu_bulk_int(&vu_p, vu_json_end, &(int64_t){{0}})")
+    elif f.ty == "Str": parts.push("vu_bulk_ascii(&vu_p, vu_json_end)")
+    else: return ""
+  parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit("}}") + ")")
+  return join(parts, " && ")

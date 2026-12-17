@@ -1,0 +1,15 @@
+# attack: uneven rows, empty rows and stable scatter order in a compact adjacency list
+# expect: output 338182792
+fn main():
+  var src: [Int] = []
+  var dst: [Int] = []
+  for i in 0..8197:
+    src.push(i % 510)
+    dst.push(i - 77)
+  var sum = 0
+  var adj: [[Int]] = []
+  for i in 0..513: adj.push([])
+  for i in 0..src.len: adj[src[i]].push(dst[i])
+  for row in adj:
+    for j in 0..row.len: sum += row[j] * j
+  print("{sum}")

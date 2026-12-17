@@ -7,6 +7,70 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Inferring a sorted prefix, clustered groups and record sums
+
+A local numeric sort followed only by bounded reads can use the stable
+prefix heap without an explicit truncate. Grouping loops over clustered
+Int keys can accumulate in local bins before inserting into the map in
+first-seen order. The JSON sum also recognizes compact records with up
+to eight Int or Str fields. A native accelerator build can try a timed
+device probe before choosing the backend. The probe runs only compiler
+code. [Measurements and commands](bench/automatic/README.md) include
+the Rust and C comparisons and the remaining explicit controls.
+
+On arm64 macOS, five alternating runs with and without the rewrites
+gave 46.95 to 13.03 ms for the ordinary top 100 of 3M rows. With 10M
+rows and 1,000 possible keys, distinct went from 49.32 to 43.90 ms
+and grouped sums from 40.45 to 35.16 ms. Sparse keys remain a risk.
+With 1M rows and 2M possible keys, distinct went from 14.26 to 14.25 ms
+and groupsum from 35.86 to 37.30 ms. Explicit profile training also
+had mixed results in the preceding batch. It sped up the parser by
+about 7.5% and slowed byte substitution from 16.94 to 19.38 ms.
+
+The first attack round found a lost map insertion inline opportunity
+on sparse keys. The fast path now samples the midpoint before allocation
+and commits boolean entries through the slot helper. A generated JSON
+reader collided with the runtime name vu_end. Renamed the cursor limit
+and inlined the per-field checks. The device selector initially missed
+indented markers and programs using Vu's own worker pool. It now finds
+both and keeps the native pool ABI.
+
+The next round found no mismatch in tests 5935–5945 and 5895, 120
+comparisons of key distributions, sizes and sort directions, or 30,000
+JSON inputs compared to the ordinary decoder, including sanitizer runs.
+GCC 14 audited the generated C. Forced host execution of the OpenMP
+region agreed at 1, 65536, 262143, 262144 and 350147 entries. A mock
+toolchain exercised acceptance, decline and target compile failure.
+No physical GPU was available to measure offload.
+
+## Automatic list operations and slow cached scripts
+
+Ordinary loops now have five more guarded implementations. The same source
+runs with and without them. No new built-ins or imports. A successful slow
+cache hit can promote plain `vu run` to the full optimizer on its next run.
+The one-second wall-time threshold includes waiting for I/O. It is a heuristic.
+
+Five alternating runs on arm64 macOS, median process time in milliseconds
+including input construction, using `bench/automatic/rows.vu` with the three
+arguments shown. The baseline disables just this batch with `VU_BULK=off`.
+All outputs matched, including the Float result bits.
+
+| Work | Arguments | Baseline | Default |
+| --- | --- | ---: | ---: |
+| Repeated string grouping | 1 100000 80 | 68.29 | 22.35 |
+| JSON record sums | 2 100000 40 | 79.38 | 23.20 |
+| Matrix-vector products | 3 512 600 | 118.05 | 40.78 |
+| Build and walk adjacency lists | 4 400000 1 | 19.05 | 16.70 |
+| Byte substitutions | 5 100003 2001 | 66.52 | 15.72 |
+
+First round found that packing Int lists into byte vectors slowed Fannkuch
+at n=10 from 171 to 228 ms. Removed that rewrite. The shuffle applies to
+byte tables. Compacting an already built graph also lost time, so only the
+construction loop builds compact storage directly. At 10,000 vertices the
+difference was within noise. Second round found no discrepancy in six
+targeted tests and 15,000 JSON comparisons against ordinary decoding,
+including malformed input. Checked promotion and edits with a recording
+C compiler. No universal speedup is implied.
 ## `if r.key in m:` then m[r.key] is one lookup for a field key too (join over scattered keys -15%)
 
 The fusion of `if k in m:` with the m[k] in its block (in_fusion, c4_stmt.vu: one mfindv, the entry

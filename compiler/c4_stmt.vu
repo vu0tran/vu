@@ -979,6 +979,8 @@ fn stmts(var g: G, b: Node) -> Bool:
         any = true
       pf_cs.push(c)
     if not any: pf_cs = []
+  var edge_drop = ""
+  var edge_end = -1
   var streamed = -1
   var promote = -1
   for i in 0..b.kids.len:
@@ -989,7 +991,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
-    if not g.lean and i + 1 < b.kids.len and st.k == "exprstmt":
+    if (not g.lean or not g.bulk_off) and i + 1 < b.kids.len and st.k == "exprstmt":
       let xs = prefix_receiver(st, "sort")
       if xs != "" and prefix_receiver(b.kids[i + 1], "truncate") == xs:
         let tr = b.kids[i + 1].kids[0]
@@ -997,6 +999,9 @@ fn stmts(var g: G, b: Node) -> Bool:
           let lim = tr.kids[1].kids[0]
           if lim.k == "int" and not lim.big and lim.ival > 0 and lim.ival <= 256:
             g.sort_keep[st.kids[0].id] = lim.ival
+      elif xs != "" and not g.bulk_off and not g.par_on:
+        let cap = rank_prefix(g, b, i, xs)
+        if cap > 0: g.sort_keep[st.kids[0].id] = cap
     g.rest[g.rest.len - 1].idx = i
     g.rest[g.rest.len - 1].pw = st.k == "if" and st.op == "parmap"
     # (a likely if, a parallel map's choice between the loop as written and its chunks, is an if)
@@ -1041,7 +1046,19 @@ fn stmts(var g: G, b: Node) -> Bool:
         let w = pf_stmt_w(g, st, nm[0], nm[1], nm[2], nm[3])
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
+    let bulk = not g.bulk_off and not g.par_on and not st.is_par
+    var decode = 0
+    if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
     hoist_tries(&g, st)
+    var guard = ""
+    if bulk and (st.k == "range" or st.k == "each"):
+      guard = dense_group(g, b, i)
+      if guard != "": pm_note(&g, st.line, "aggregate clustered Int keys in first-seen order")
+      else: guard = bulk_guard(&g, st)
+      if guard == "" and st.k == "range":
+        guard = bulk_edges(&g, b, i, &edge_drop)
+        if guard != "": edge_end = i + 1
+      if guard != "": open(&g, "if (!(" + guard + ")) {{")
     if st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
       let sb = tmp(&g)
       emit(&g, "uint8_t " + sb + "[VU_BUILD_BUF]; /* transient cache key */")
@@ -1079,6 +1096,9 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if guard != "": close(&g)
+    if decode != 0: g.bulk_json.remove(decode)
+    if i == edge_end: emit(&g, edge_drop)
     if i == promote:
       let vc = var_lv(g, lookup(g, b.kids[i - 1].name))
       emit(&g, vc + " = vu_str_unstack(&" + vc + ");")
@@ -1948,6 +1968,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     var ph: [Int] = []
     var decls: [Str] = []
     if g.ph_pure.len > 0 and not n.is_par and not g.par_on: ph = ph_enter(&g, n, &decls)
+    let groups = bulk_enter(&g, n, &decls)
     let prefix = prefix_enter(&g, n, &decls)
     var held = hdr_hold(&g, n, &decls)
     let delta = delta_enter(&g, n, &decls)
@@ -1962,6 +1983,7 @@ fn stmt(var g: G, n: Node) -> Bool:
       rep_leave(&g, pushed)
     elif k == "range": d = s_range(&g, n)
     else: d = s_each(&g, n)
+    if groups != 0: g.bulk_keys.remove(groups)
     if prefix != 0: g.prefix_sums.remove(prefix)
     if delta != 0: g.delta_counts.remove(delta)
     if ph.len > 0: ph_leave(&g, n, ph)
@@ -4947,7 +4969,8 @@ fn gpu_kernel(g: G, n: Node) -> Str:
   let expr = gpu_expr(change.kids[1], acc, 0)
   if expr == "": return ""
   let x = "(" + var_lv(g, v) + ")"
-  return "#if defined(VU_GPU) && defined(_OPENMP)\nextern int omp_get_num_devices(void);\nif (" + x + ".len >= 65536 && (omp_get_num_devices() > 0\n#ifdef VU_GPU_TEST_HOST\n || 1\n#endif\n)) {{\nint64_t *vu_gpu_a = " + x + ".data; int64_t vu_gpu_n = " + x + ".len;\n#pragma omp target teams distribute parallel for map(tofrom:vu_gpu_a[0:vu_gpu_n])\nfor (int64_t vu_gpu_i = 0; vu_gpu_i < vu_gpu_n; vu_gpu_i++) {{\nuint64_t vu_gpu_x = (uint64_t)vu_gpu_a[vu_gpu_i];\nfor (int vu_gpu_j = 0; vu_gpu_j < {times.ival}; vu_gpu_j++) vu_gpu_x = " + expr + ";\nvu_gpu_a[vu_gpu_i] = (int64_t)vu_gpu_x;\n}}\n}} else\n#endif"
+  let hint = "/* vu-auto-device */\n" if times.ival >= 128 else ""
+  return hint + "#if defined(VU_GPU) && (defined(_OPENMP) || defined(VU_GPU_AUTO))\nextern int omp_get_num_devices(void);\nif (" + x + ".len >= 65536 &&\n#ifdef VU_GPU_AUTO\n" + x + ".len >= 262144 && {times.ival} >= 128 &&\n#endif\n(omp_get_num_devices() > 0\n#ifdef VU_GPU_TEST_HOST\n || 1\n#endif\n)) {{\nint64_t *vu_gpu_a = " + x + ".data; int64_t vu_gpu_n = " + x + ".len;\n#pragma omp target teams distribute parallel for map(tofrom:vu_gpu_a[0:vu_gpu_n])\nfor (int64_t vu_gpu_i = 0; vu_gpu_i < vu_gpu_n; vu_gpu_i++) {{\nuint64_t vu_gpu_x = (uint64_t)vu_gpu_a[vu_gpu_i];\nfor (int vu_gpu_j = 0; vu_gpu_j < {times.ival}; vu_gpu_j++) vu_gpu_x = " + expr + ";\nvu_gpu_a[vu_gpu_i] = (int64_t)vu_gpu_x;\n}}\n}} else\n#endif"
 
 fn s_range(var g: G, n: Node) -> Bool:
   let kernel = gpu_kernel(g, n)

@@ -1,0 +1,14 @@
+# attack: stable ties, bounded range, clamped length and fixed index without truncating
+# expect: output 7395 493 748 5000
+type Item:
+  score, id: Int
+
+fn main():
+  var rows: [Item] = []
+  for i in 0..5000: rows.push(Item((i * 31) % 17, i))
+  rows.sort(key: fn(r) => r.score)
+  var limit = 30
+  if rows.len < limit: limit = rows.len
+  var answer = 0
+  for j in 0..limit: answer += rows[j].id
+  print("{answer} {rows[limit - 1].id} {rows[44].id} {rows.len}")
