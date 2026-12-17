@@ -7,6 +7,27 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## `a or (b and xs[i] == 1)` computes the plain load without a branch (bench/llm life: 0.180G -> 0.080G cycles, Rust 0.137G)
+
+The right side of an `and` or `or` is now computed with C's `&` or `|`, whatever the left side
+gives, when that can't change what the program does: its C calls nothing (no checked index, no
+overflow check, no Str compare), divides or shifts nothing, has no `and`/`or` of its own, holds at
+least one load, and indexes with no name the left side names, so a guard like `i < xs.len and
+xs[i] == 1` keeps its `&&` (eager_side, c3_expr.vu). The C compiler then makes
+`if s == 3 or (s == 2 and cur[i] == 1): x = 1 else: x = 0` a select, where before it branched on
+`cur[i]` and, on a random grid, mispredicted. Measured (cycles, best of 5, one thread, the 400×400
+grid for 60 steps): Opus's life 0.180G -> 0.080G, Haiku's 0.186G -> 0.084G, Rust 0.137G; Sonnet's
+unchanged (0.196G; its condition has no load). Only those two programs' C changed among bench/*,
+examples and bench/llm.
+
+Two rules came from measuring: compares of locals alone (`dr == 1 and dc == 1`) are left to the C
+compiler, which weighs them better (forcing them made Sonnet's life 0.196G -> 0.252G), and so are
+right sides with an `or` of their own.
+
+Attack (test 5913): guards whose index is the right side's (`i >= 0 and i < xs.len and xs[i] == 7`
+with -1, 4 and 99), `xs.len > 0 and xs[0]`, struct fields, a wrapped neighbour count; ASan/UBSan
+clean, the same output as Python. Found nothing.
+
 ## A split list walked once by a for loop is the loop over the split (bench/llm brackets: 60 -> 26 MB, Rust 26)
 
 `lines_of(text)`, now written in place, leaves `var ls = text.split("\n")`, `if C: ls.truncate(ls.len
