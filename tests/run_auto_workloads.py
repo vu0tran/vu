@@ -27,9 +27,18 @@ for mode in ['off', 'default']:
                  'stream JSON into', 'batch independent row']:
         assert (note in result.stderr) == (mode == 'default'), result.stderr
     bulk.append(exe)
+    # Existing programs exercise both struct layouts and the heap without
+    # any use of the data module. Check actual call sites, not definitions.
+    for name, call in [('topk', '; vu_sort_prefix(('), ('distinct', 'if (!(VU_BULK_DENSE('),
+                       ('groupsum', 'if (!(VU_BULK_DENSE(')]:
+        path = src.parents[1] / 'bench' / 'intent' / (name + '.vu')
+        emitted = Path(work) / (name + '.c')
+        subprocess.run(VU + ['build', str(path), '--emit-c', str(emitted), '-o', str(emitted) + '.bin'],
+                       env=dict(env, CC='true'), check=True)
+        assert (call in emitted.read_text()) == (mode == 'default'), (name, mode)
 
 for test, sizes in [(1, [77, 5001]), (2, [1, 4001]), (3, [3, 16, 67]),
-                    (4, [64, 1201]), (5, [16, 127, 128, 145, 10277])]:
+                    (4, [64, 1201]), (5, [16, 127, 128, 145, 10277]), (6, [1, 257])]:
     for size in sizes:
         outputs = [subprocess.check_output([exe, str(test), str(size), '7'], timeout=30)
                    for exe in bulk]

@@ -7,6 +7,42 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Inferring a sorted prefix, clustered groups and record sums
+
+A local numeric sort followed only by bounded reads can use the stable
+prefix heap without an explicit truncate. Grouping loops over clustered
+Int keys can accumulate in local bins before inserting into the map in
+first-seen order. The JSON sum also recognizes compact records with up
+to eight Int or Str fields. A native accelerator build can try a timed
+device probe before choosing the backend. The probe runs only compiler
+code. [Measurements and commands](bench/automatic/README.md) include
+the Rust and C comparisons and the remaining explicit controls.
+
+On arm64 macOS, five alternating runs with and without the rewrites
+gave 46.95 to 13.03 ms for the ordinary top 100 of 3M rows. With 10M
+rows and 1,000 possible keys, distinct went from 49.32 to 43.90 ms
+and grouped sums from 40.45 to 35.16 ms. Sparse keys remain a risk.
+With 1M rows and 2M possible keys, distinct went from 14.26 to 14.25 ms
+and groupsum from 35.86 to 37.30 ms. Explicit profile training also
+had mixed results in the preceding batch. It sped up the parser by
+about 7.5% and slowed byte substitution from 16.94 to 19.38 ms.
+
+The first attack round found a lost map insertion inline opportunity
+on sparse keys. The fast path now samples the midpoint before allocation
+and commits boolean entries through the slot helper. A generated JSON
+reader collided with the runtime name vu_end. Renamed the cursor limit
+and inlined the per-field checks. The device selector initially missed
+indented markers and programs using Vu's own worker pool. It now finds
+both and keeps the native pool ABI.
+
+The next round found no mismatch in tests 5931–5941 and 5895, 120
+comparisons of key distributions, sizes and sort directions, or 30,000
+JSON inputs compared to the ordinary decoder, including sanitizer runs.
+GCC 14 audited the generated C. Forced host execution of the OpenMP
+region agreed at 1, 65536, 262143, 262144 and 350147 entries. A mock
+toolchain exercised acceptance, decline and target compile failure.
+No physical GPU was available to measure offload.
+
 ## Automatic list operations and slow cached scripts
 
 Ordinary loops now have five more guarded implementations. The same source

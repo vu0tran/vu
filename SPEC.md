@@ -1832,10 +1832,24 @@ let rows = from_json(text, [Reading])?
 for row in rows: sum += row.value
 ```
 
-When `Reading` has just one Int field and nothing else reads the list, Vu can
-add the values as it parses. The same applies to a list of Int. An input it
-cannot finish this way goes through the usual decoder and loop, preserving
-parse errors and checked overflow.
+When nothing else reads the list, Vu can sum an Int field while decoding
+compact records of up to eight Int and Str fields in declaration order.
+It also recognizes a list of Int. Other spellings, escaped strings and
+overflow go through the ordinary decoder and loop, preserving errors.
+
+```
+rows.sort(key: fn(r) => -r.score)
+var k = 100
+if rows.len < k: k = rows.len
+for i in 0..k: print("{rows[i].score}")
+```
+
+If a local list is only read through a small prefix after a numeric sort,
+Vu can keep just the leading entries in sorted order. Equal keys retain
+their original order. Reading the suffix or passing the list on can
+require the full sort. A loop that groups or counts distinct Int keys
+in a fresh map can use a temporary array when the keys are clustered.
+Map iteration still follows first insertion order.
 
 Ordinary loops can also use a SIMD shuffle for a 16-byte lookup table,
 share string map entry indices across repeated grouping passes, build a
@@ -1846,6 +1860,12 @@ before using these paths. See `bench/automatic/rows.vu` for examples.
 Both `vu build` and `vu run` consider them. Use `vu build --explain` to
 see what the compiler recognized. A runtime guard may still choose the
 original loop.
+
+On a native Linux build with a supported accelerator, Vu may try an
+independent wrapping integer loop on the GPU. The compiler times its own
+fixed test, including transfers, before enabling this path. Small lists
+and machines without a usable device keep the CPU loop. See
+`bench/next/README.md` for the conditions.
 
 ### Parallel loops by themselves
 

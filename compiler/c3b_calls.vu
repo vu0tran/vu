@@ -2795,14 +2795,10 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   if e.id in g.bulk_json and tkind(g, t) == "list":
     let plan = g.bulk_json[e.id].split("|")
     let el = inner_of(t)
-    var key = ""
-    if el == "Int" and plan[1] == "": key = "NULL, 0"
-    if el in g.structs and g.structs[el].fields.len == 1:
-      let f = g.structs[el].fields[0]
-      if f.ty == "Int" and f.name == plan[1] and not is_n32(g, el, f.name): key = jlit(f.name)
-    if key != "":
+    let schema = bulk_schema(g, el, plan[1])
+    if schema != "":
       rep_note(&g, "stream JSON into a checked integer sum")
-      code = "(vu_bulk_json(" + c + ", " + key + ", &" + plan[0] + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
+      code = "(VU_BULK_JSON(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
   return bw_end(&g, a, b, code, rt)
 
 # vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of

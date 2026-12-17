@@ -10080,8 +10080,18 @@ fn remove_dir(fs: Fs, d: Str):
   fs.remove(d) else 0
 
 # The C compiler's run: one file, or the parts of a split build.
-fn run_cc(fs: Fs, os: Os, split: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
+fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # Only a cache miss pays for calibration. The normal CPU command stays
+  # intact if the target compiler rejects anything in this program.
+  if auto_gpu and gpu_wins(fs, os, work):
+    # GCC still outlines the target pragma with -U_OPENMP. Only Vu's
+    # native worker pool supplies the host loop ABI for this translation.
+    var device = ["sh", "-c", "exec \"$@\" 2>/dev/null", "offload", "gcc", "-fopenmp", "-U_OPENMP", "-DVU_GPU"]
+    for i in 1..argl.len:
+      if argl[i] == "-mllvm" or argl[i - 1] == "-mllvm" or argl[i].startswith("-fbracket-depth="): continue
+      device.push(argl[i] + "")
+    if (os.run(device) else 1) == 0: return 0
   # (clang: the system headers every program includes, from a precompiled header kept in the cache)
   let pch = sys_pch(fs, os, argl, cfile)
   if pch != "":
@@ -10191,6 +10201,20 @@ fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
     for n in names:
       if (n.endswith(".pch") or n.endswith(".h")) and not pch.endswith("/" + n) and not (base + ".h").endswith("/" + n): fs.remove(dir + "/" + n) else 0
   return pch
+
+# A normal build can use the OpenMP target backend on a native Linux
+# device. Test a fixed integer workload before switching compilers. No
+# shell interpolation of the temporary path, no execution of user code.
+fn gpu_wins(fs: Fs, os: Os, work: Str) -> Bool:
+  if not on_path(fs, os, "gcc") or not on_path(fs, os, "timeout"): return false
+  let c = work + "/offload.c"
+  let prog = work + "/offload"
+  fs.write(c, rt_gpu_probe()) else return false
+  let cmd = "exec >/dev/null 2>&1; timeout 10 gcc -O3 -march=native -fopenmp -std=gnu11 \"$1\" -o \"$2\" && timeout 5 \"$2\""
+  let rc = os.run(["sh", "-c", cmd, "probe", c, prog]) else 1
+  fs.remove(c) else 0
+  fs.remove(prog) else 0
+  return rc == 0
 
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
@@ -10618,6 +10642,12 @@ fn main(fs: Fs, os: Os):
   # unless asked for --release; `build` makes the optimized binary unless asked for --debug.
   let quick = (debug or (cmd == "run" and not release)) and not profile
   var cc = os.env("CC")
+  # Explicit toolchains and other targets stay put.
+  var auto_gpu = false
+  let plain_native = not lean and not use_omp and not has_ext and not split and not wasm and not lib and not static
+  if plain_native and cc == "" and os.env("VU_GPU") == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and not memo_instr:
+    if (fs.exists("/dev/nvidiactl") or fs.exists("/dev/kfd")) and csrc.find("/* vu-auto-device */\n#if defined(VU_GPU)", 0) >= 0:
+      auto_gpu = true
   if cc == "":
     cc = "cc"
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
@@ -10755,6 +10785,7 @@ fn main(fs: Fs, os: Os):
   if bits: argl.push("-DVU_BITS")
   # Target support requires an OpenMP-enabled compiler. Do not mix the
   # OpenMP and native pool ABIs, or affect ordinary CPU-only builds.
+  if auto_gpu: argl.push("-DVU_GPU_AUTO")
   if gpu and csrc.find("#pragma omp target teams", 0) >= 0:
     if not uses_par: argl.push("-fopenmp")
     argl.push("-DVU_GPU")
@@ -10884,7 +10915,7 @@ fn main(fs: Fs, os: Os):
       if quick and hot_slot != "" and code == 0 and os.clock() - started >= 1.0:
         fs.write(hot_slot + ".hot", hot_key) else 0
       exit(code)
-    let rc0 = run_cc(fs, os, split, csrc, path, argl, cfile, out, work)
+    let rc0 = run_cc(fs, os, split, auto_gpu, csrc, path, argl, cfile, out, work)
     if rc0 == 0:
       fs.mkdir(rdir) else 0
       let tmpf = slot + "." + random_bytes(8).hex()
@@ -10953,7 +10984,7 @@ fn main(fs: Fs, os: Os):
       else: rc = -1
   if rc == -1:
     if key != "" and not dev: fs.remove(out) else 0
-    rc = run_cc(fs, os, split, csrc, path, argl, cfile, out, work)
+    rc = run_cc(fs, os, split, auto_gpu, csrc, path, argl, cfile, out, work)
     if rc == 0 and key != "" and not dev:   # (-o /dev/null: nothing to keep)
       fs.mkdir(cache) else 0
       let tmpf = cache + "/." + key + "." + random_bytes(8).hex()

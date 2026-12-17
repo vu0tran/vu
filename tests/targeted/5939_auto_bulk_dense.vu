@@ -1,0 +1,23 @@
+# attack: integer keys across zero, first-seen order, and a last-row outlier with a cold fallback
+# expect: output 6118751 101 6119535 102
+type Sale:
+  code, value: Int
+
+fn run(late: Bool) -> Str:
+  var rows: [Sale] = []
+  for i in 0..40000:
+    let k = 9223372036854775807 if late and i == 39999 else (i * 79) % 101 - 50
+    rows.push(Sale(k, i % 13 - 3))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.code] = sums.get(r.code, 0) + r.value
+  var seen: {Int: Bool} = {}
+  for r in rows: seen[r.code] = true
+  var pos = 0
+  var result = 0
+  for _, x in sums:
+    pos += 1
+    result += x * pos
+  return "{result} {seen.len}"
+
+fn main():
+  print("{run(false)} {run(true)}")

@@ -3360,6 +3360,47 @@ static inline bool vu_bulk_ready(vu_bulk_ids *ids, int64_t n) {
     vu_ok; \
 })
 
+/* Speculative local bins for repeated Int keys. Preserve first-seen
+   order in a separate array. An outlier or overflow before commit leaves
+   the map untouched, so the checked loop can run from its first row. */
+typedef struct {
+    int64_t totals[4096];
+    uint16_t order[4096];
+    uint8_t seen[4096];
+} vu_bulk_bins;
+/* The fallback calls mset. Keep its single hot call site so clang can inline it. */
+#define VU_DENSE_MARK(M, K, X, LINE) (*(vu_mslot_M3_IntBool((M), (K), false, false)) = true)
+#define VU_BULK_DENSE(M, N, KEY, VAL, SUM, SET, LINE) ({ \
+    bool vu_ok = (N) >= 32768 && !(M).nents; \
+    if (vu_ok) { \
+        int64_t vu_i = 0; \
+        uint64_t vu_base = (uint64_t)(KEY) - 2048; \
+        vu_i = (N)/2; \
+        vu_bulk_bins *vu_bins = (uint64_t)(KEY) - vu_base < 4096 ? calloc(1, sizeof *vu_bins) : NULL; \
+        vu_i = 0; \
+        int vu_used = 0; \
+        vu_ok = vu_bins != NULL; \
+        if (vu_ok) for (; vu_i < (N); ++vu_i) { \
+            uint64_t vu_ix = (uint64_t)(KEY) - vu_base; \
+            if (vu_ix >= 4096) { vu_ok = false; break; } \
+            if (!vu_bins->seen[vu_ix]) { \
+                vu_bins->seen[vu_ix] = 1; \
+                vu_bins->order[vu_used++] = (uint16_t)vu_ix; \
+            } \
+            if ((SUM) && __builtin_add_overflow(vu_bins->totals[vu_ix], (VAL), &vu_bins->totals[vu_ix])) { \
+                vu_ok = false; break; \
+            } \
+        } \
+        if (vu_ok) for (int vu_j = 0; vu_j < vu_used; ++vu_j) { \
+            uint64_t vu_ix = vu_bins->order[vu_j]; \
+            int64_t vu_key = (int64_t)(vu_base + vu_ix); \
+            SET(&(M), &vu_key, vu_bins->totals[vu_ix], (LINE)); \
+        } \
+        free(vu_bins); \
+    } \
+    vu_ok; \
+})
+
 /* Independent rows keep the original rounding of each dot product. */
 static inline void vu_bulk_four(const double *a, const double *b, const double *c,
                                 const double *d, const double *x, int64_t n, double *out) {

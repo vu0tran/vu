@@ -232,7 +232,7 @@ type G:
   bulk_off: Bool = false
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
-  sort_keep: {Int: Int} = {}   # numeric key sort immediately truncated to a literal prefix
+  sort_keep: {Int: Int} = {}   # numeric key sort with only a bounded prefix observed
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth

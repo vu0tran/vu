@@ -78,6 +78,7 @@ fn main() throws:
   if test == 3: print("{products(n, passes).bits()}")
   if test == 4: print("{build(n)}")
   if test == 5: print("{translate(n, passes)}")
+  if test == 6: print("{orders(n, passes)?}")
 
 fn translate(n: Int, passes: Int) -> Int:
   var digits: [Byte] = []
@@ -88,4 +89,19 @@ fn translate(n: Int, passes: Int) -> Int:
     for i in 0..data.len: data[i] = digits[int(data[i])]
   var total = 0
   for c in data: total += int(c)
+  return total
+
+type Order:
+  account: Int
+  description: Str
+  amount: Int
+
+fn orders(n: Int, passes: Int) -> Int throws:
+  var rows: [Order] = []
+  for i in 0..n: rows.push(Order(i % 17, "payment {i}", i % 127))
+  let text = to_json(rows)
+  var total = 0
+  for k in 0..passes:
+    let orders = from_json(text, [Order])?
+    for order in orders: total += order.amount
   return total
