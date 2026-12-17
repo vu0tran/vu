@@ -7,6 +7,26 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A pipeline over a range runs in batches: its results for 65,536 passes at a time, not all (2M Str results: 161 -> 13 MB, 0.05 -> 0.04 s)
+
+A pipeline (a loop whose pure call per pass is made first, in chunks on the pool, then the loop in
+order with the results) kept the results of every pass until the loop ended: Haiku's csvsum from
+bench/llm, its row parse in a pipeline, took 139 MB where the loop as written took 53. A range loop's
+pipeline now goes in batches of PIPE_B = 65,536 passes (pp_batched, c1_front.vu): a batch's calls on
+the pool, judged as the whole loop's were (its first chunk's time), then its passes with the
+results, which are then freed. The first batch refused (calls too cheap, a chunk that panicked) runs
+nothing, so the loop as written runs after as before; a later one refused runs the rest of the loop
+as written in place. A loop over a list's elements keeps one batch, as before.
+
+A loop of 2M passes whose call builds a 20-byte Str (all threads, best of 3): the loop as written
+0.15 s and 1 MB, the pipeline 0.05 s and 161 MB, in batches 0.04 s and 13 MB, the same output.
+
+Attack: 5919 (200,003 passes, four batches: counters, a skip after the call, a value written back
+from one pass, against Python) and 5920 (a call that panics in the third batch, with prints from the
+first two: the same order and message as the loop as written; the pipeline taken, by --explain). The
+existing pipeline tests (1759-1761, 4100, 4101, 5887) pass. TSan: run_mt.sh 136/136. My mistakes: a test call
+too cheap for the judge (so the panic was the loop as written's), and expected values typed by hand.
+
 ## A text's lines read as a header and rows are streamed, with no list (csvsum from bench/llm: 54 -> 30 MB for all three models, Rust 31)
 
 `let ls = text.split(sep)` (or a `var` with the truncate lfl_inline knows), then statements naming

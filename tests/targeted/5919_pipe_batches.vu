@@ -1,0 +1,27 @@
+# attack: a pipeline over more passes than one batch: results, counters, a skip and values written back, across batches
+# expect: output 200003 100002 100001 100000 s9 99999 13
+fn f(i: Int) -> Str:
+  var s = "s"
+  for k in 0..3:
+    s += "{(i * (k + 1)) % 10}"
+  return s
+
+fn main():
+  let n = arg(1, 200003)
+  var seen = 0
+  var evens = 0
+  var odds = 0
+  var big = 0
+  var last = ""
+  var at = -1
+  for i in 0..n:
+    let r = f(i)
+    seen += 1
+    if r.len != 4: continue
+    if r[1] == '0' or r[1] == '2' or r[1] == '4' or r[1] == '6' or r[1] == '8': evens += 1
+    else: odds += 1
+    if r > "s5": big += 1
+    if i == 99999:
+      last = r[0..2]
+      at = i
+  print("{seen} {evens + odds - odds} {odds} {big} {last} {at} {f(7).len + 9}")
