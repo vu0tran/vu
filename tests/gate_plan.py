@@ -110,6 +110,32 @@ def plan(selected, parts, t):
     return [b for b in bins if b[1]]
 
 
+# Install the independent references alongside the suites that exercise
+# them. In particular keep Django and Stripe even where a local run can
+# use a fallback implementation. MCP reference servers use their own venv.
+WHEELS = {
+    "run_auth.sh": ("django",),
+    "run_stripe.sh": ("stripe",),
+    "run_s3.sh": ("boto3", "moto[server]"),
+    "run_saas.sh": ("boto3", "moto[server]"),
+    "run_mail.sh": ("aiosmtpd",),
+    "run_ws.sh": ("websockets",),
+    "run_web_sockets.sh": ("websockets",),
+    "run_h2.sh": ("httpx", "h2", "hpack"),
+    "run_http_client.sh": ("h2", "hpack"),
+    "run_sse.sh": ("h2",),
+    "run_wasm.sh": ("wasmtime", "ziglang"),
+    "run_macos.sh": ("ziglang",),
+}
+
+
+def part(number, weight, units):
+    names = {unit.split("@")[0] for unit in units}
+    wheels = sorted({dep for name in names for dep in WHEELS.get(name, ())})
+    return dict(part=number, suites=" ".join(units), est=int(weight),
+                wheels=" ".join(wheels), cross="run_arm64.sh" in names)
+
+
 def changed(base):
     out = subprocess.run(["git", "-C", root, "diff", "--name-only", f"{base}...HEAD"],
                          capture_output=True, text=True)
@@ -135,7 +161,7 @@ def main():
             selected, why = affected(paths, suites)
     bins = plan(sorted(selected), parts, t)
     if "--json" in a:
-        inc = [{"part": i + 1, "suites": " ".join(b[1]), "est": int(b[0])} for i, b in enumerate(bins)]
+        inc = [part(i + 1, *b) for i, b in enumerate(bins)]
         print(json.dumps({"include": inc}))
         return
     print(f"{len(selected)} of {len(suites)} suites")

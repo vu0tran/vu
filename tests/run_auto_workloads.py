@@ -55,7 +55,15 @@ for number, call, note in [
         (5970, '= vu_refill_L_Int', None),
         (5974, '.len < 1 && vu_split_view', 'read at most 1 split field'),
         (5976, '.len < 3 && vu_ws_next', 'read at most 3 split fields'),
-        (5980, 'VU_FN VU_WORD_INLINE int64_t fn_classify', 'dispatch 12 literal strings')]:
+        (5980, 'VU_FN VU_WORD_INLINE int64_t fn_classify', 'dispatch 12 literal strings'),
+        (5984, 'vu_sum_read(&_t', 'keep private group sums compact'),
+        (5986, 'vu_sum_read(&_t', 'keep private group sums compact'),
+        (5989, 'vu_sum_read(&_t', 'keep private group sums compact'),
+        (5990, 'VU_FOLD_ROW(_', None),
+        (5991, ' = vu_own_result(', '.lower(...) is pure: computed on first use inside each worker chunk'),
+        (5992, ' = vu_own_result(', None),
+        (5993, ' = vu_own_result(', '.upper(...) is pure: computed once'),
+        (5994, ' = vu_own_result(', None)]:
     path, = (src.parent / 'targeted').glob(f'{number}_*.vu')
     for mode in ['off', 'on']:
         out = Path(work) / f'{number}-{mode}.c'
@@ -63,7 +71,15 @@ for number, call, note in [
                                      '-o', str(out) + '.bin'],
                                 env=dict(os.environ, VU_WORKLOAD=mode, CC='true', VU_CACHE=''),
                                 capture_output=True, text=True, check=True)
-        assert (call in out.read_text()) == (mode == 'on' and note is not None), (path, mode, call)
+        code = out.read_text()
+        assert (call in code) == (mode == 'on' and note is not None), (path, mode, call)
+        if number == 5991 and mode == 'on':
+            assert 'check_path(...) is pure: computed on first use inside each worker chunk' in result.stderr
+            assert 'fn_vu_par_paths_' in code and '.find(...) is pure:' in result.stderr
+        if number == 5986 and mode == 'on':
+            # All four producers fold. Only the two read-only traversals of
+            # the same map qualify for direct reads of the compact entries.
+            assert code.count('VU_FOLD_ROW(_') == 4 and code.count(call) == 2
         if note is not None:
             assert (note in result.stderr) == (mode == 'on'), (path, mode, result.stderr)
 

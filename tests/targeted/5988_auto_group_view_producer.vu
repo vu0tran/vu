@@ -1,0 +1,20 @@
+# attack: an earlier sum overflow stays deferred if producing a later row panics first
+# expect: panic late producer
+type Row:
+  k, v: Int
+
+fn row(var pos: Int) -> Row:
+  let i = pos
+  pos += 1
+  if i == 0: return Row(-10, -1)
+  if i == 50000: return Row(-10, -9223372036854775807 - 1)
+  if i == 70001: panic("late producer")
+  return Row(i * 11172133, 2)
+
+fn main():
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70002: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  for k, v in sums: print("{v}")

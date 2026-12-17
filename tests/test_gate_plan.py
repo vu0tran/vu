@@ -36,6 +36,24 @@ class GateTests(unittest.TestCase):
                     n = len(shards)
                     self.assertCountEqual(shards, [f'{i+1}of{n}' for i in range(n)], name)
 
+    def test_planned_tools(self):
+        required = {
+            'ziglang': {'wasm', 'macos'}, 'wasmtime': {'wasm'},
+            'django': {'auth'}, 'stripe': {'stripe'}, 'aiosmtpd': {'mail'},
+            'boto3': {'s3', 'saas'}, 'moto[server]': {'s3', 'saas'},
+            'websockets': {'ws', 'web_sockets'}, 'httpx': {'h2'},
+            'h2': {'sse', 'http_client', 'h2'}, 'hpack': {'http_client', 'h2'},
+        }
+        for count in (1, 16, 64):
+            planned = json.loads(subprocess.check_output([
+                sys.executable, HERE / 'gate_plan.py', '--all', '--json',
+                '--parts', str(count)]))['include']
+            for job in planned:
+                units = {s[4:].split('.sh')[0] for s in job['suites'].split()}
+                self.assertEqual(job['cross'], 'arm64' in units)
+                self.assertCountEqual(job['wheels'].split(),
+                                      [k for k, need in required.items() if need & units])
+
     def test_regular_ci(self):
         full = set(ci_matrix.FULL)
         portable = full - {'split', 'split2', 'split3', 'services'}
@@ -226,6 +244,68 @@ exec "$@"
                 p = Path(root) / (f'audit{version}-' + 'a' * 64)
                 p.write_bytes(value)
                 self.assertEqual(ci_cache.cache_entry(p), allowed)
+
+    def test_targeted_shards(self):
+        from targeted_shard import cksum
+        for data in [b'', b'a', b'targeted/10_args.vu', bytes(range(256)), b'x' * 1025]:
+            ref = subprocess.check_output(['cksum'], input=data)
+            self.assertEqual(cksum(data), int(ref.split()[0]))
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            (base / 'targeted').mkdir()
+            runner = base / 'run_targeted.sh'
+            runner.write_bytes((HERE / runner.name).read_bytes())
+            fast = base / 'targeted_shard.py'
+            fast.write_bytes((HERE / fast.name).read_bytes())
+            fake = base / 'vu'
+            fake.write_text(r"""#!/bin/sh
+case "$2" in
+  *reject*) echo 'bad code' >&2; exit 1 ;;
+  *timed*) echo 'vu: front end 1 ms' >&2; exit 0 ;;
+esac
+for exe do :; done
+cat > "$exe" <<'END'
+#!/bin/sh
+printf '  %s\\t %s  \n' "$1" "$2"
+END
+chmod +x "$exe"
+""")
+            fake.chmod(0o755)
+            for i, name in enumerate(('reject', 'args', 'timed', 'more')):
+                spec = {'reject': 'reject bad code', 'timed': 'compile 9999'}.get(
+                    name, r'output   a\t b  ')
+                (base / f'targeted/{i}_{name}.vu').write_text(
+                    f'# attack: {name}\n# expect: {spec}\n# args: a b\n')
+
+            def run(shard, **extra):
+                env = dict(os.environ, VU=str(fake), ONLY='*', SHARD=shard,
+                           VU_TARGETED_JOBS='2', VU_TARGETED_POOL='0')
+                return subprocess.run(['sh', runner], env=dict(env, **extra),
+                                      capture_output=True, text=True, timeout=20)
+            expected = sorted(f'targeted/{p.name}' for p in (base / 'targeted').iterdir())
+            chunks = []
+            for shard in ('1/3', '2/3', '3/3'):
+                result = run(shard)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                chunks.append(result.stdout)
+            self.assertCountEqual(re.findall(r'^ok    (.*)$', ''.join(chunks), re.M), expected)
+            for shard in ('1/0', '3/2', '0/4', '2', 'foo'):
+                self.assertEqual(run(shard).returncode, 2)
+            self.assertEqual(run('1/1', VU_TARGETED_JOBS='0').returncode, 2)
+            # A runner failure cannot turn a missing result into a pass.
+            bad = base / 'xargs'
+            bad.write_text('#!/bin/sh\nexit 0\n')
+            bad.chmod(0o755)
+            result = run('1/1', PATH=str(base) + os.pathsep + os.environ['PATH'])
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('NO RESULT', result.stdout)
+            bad.write_text('#!/bin/sh\nexit 1\n')
+            self.assertIn('worker exited early', run(
+                '1/1', PATH=str(base) + os.pathsep + os.environ['PATH']).stdout)
+            # The fallback used by a copied test script gives the same report.
+            fast.unlink()
+            for shard, chunk in enumerate(chunks, 1):
+                self.assertEqual(run(f'{shard}/3').stdout, chunk)
 
     def test_split_shards(self):
         script = (HERE / 'run_split.sh').read_text()

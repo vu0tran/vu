@@ -989,6 +989,35 @@ static __attribute__((noinline)) void vu_mwiden_@@M@@(@@M@@ *m, vu_row_fold *s) 
     m->dbase = m->grow = 0;
     vu_mdset_@@M@@(m);
 }
+/* Migrate the sample only after every entry fits. A long probe or
+   an unavailable scratch table leaves the sampled map untouched. */
+static bool vu_mcompact_@@M@@(@@M@@ *m, vu_row_fold *s) {
+    vu_sum_view *v = s->view;
+    vu_key_batch *b = s->batch;
+    int64_t n = 131072;
+    while (n < 4194304 && n - n / 8 < s->trips) n *= 2;
+    /* A very large, nearly unique stream will need a larger map anyway. */
+    if (s->trips > n - n / 8 && m->live > 16384 - 32) return false;
+    v->cells = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
+    if (!v->cells) return false;
+    v->cap = n;
+    v->order = (uint32_t *)vu_lalloc((size_t)n * sizeof(uint32_t));
+    int count = 0;
+    for (int64_t i = 0; i < m->nents; ++i) {
+        ME_@@M@@ *e = &m->ents[m->ord[i]];
+        b->keys[count] = (int64_t)e->key;
+        b->vals[count++] = (int64_t)e->val;
+        if (count == 256 || i + 1 == m->nents) {
+            if (vu_sum_add(v, b, count) != count) { vu_sum_release(v); return false; }
+            count = 0;
+        }
+    }
+    vu_lfree(m->ctrl, vu_mtbytes_@@M@@(m->nidx));
+    vu_lfree(m->ord, (size_t)m->cap * sizeof(uint32_t));
+    *m = (@@M@@){0};
+    b->view = v;
+    return true;
+}
 /* Once a fresh Int grouping map has seen thousands of mostly distinct
    keys, avoid repeated full-table rebuilds. The row count is only a hint.
    Cap the speculation, and keep all ordinary growth and collision checks. */
@@ -1030,17 +1059,35 @@ static __attribute__((noinline)) bool vu_mplan_@@M@@(@@M@@ *m, vu_row_fold *s) {
         }
         return true;
     } else {
+        s->batch = calloc(1, sizeof(vu_key_batch));
+        if (s->view && s->batch && small && lo >= -VU_SUM_BIAS && hi < VU_SUM_BIAS &&
+            vu_mcompact_@@M@@(m, s)) return false;
         int64_t n = m->nidx;
         int64_t want = trips > 2097152 ? 2097152 : trips;
         while (n < want) n *= 2;
         if (n > m->nidx) vu_mrehash_@@M@@(m, n, false);
-        s->batch = calloc(1, sizeof(vu_key_batch));
     }
     return false;
 }
 
 static __attribute__((noinline)) void vu_mdrain_@@M@@(@@M@@ *m, vu_key_batch *b) {
-    for (int i = 0; i < b->used; ++i) {
+    int i = 0;
+    if (b->view) {
+        vu_sum_view *v = b->view;
+        i = vu_sum_add(v, b, b->used);
+        if (i == b->used) { b->used = 0; return; }
+        /* An outlier, a long probe or a full table. Reinsert existing
+           sums once, in order, and resume at the unconsumed row. */
+        vu_mrehash_@@M@@(m, v->cap, false);
+        for (int64_t j = 0; j < v->live; ++j) {
+            int64_t key, val;
+            vu_sum_read(v, j, &key, &val);
+            *vu_mslot_@@M@@(m, &key, 0, false) = (@@VC@@)val;
+        }
+        vu_sum_release(v);
+        b->view = NULL;
+    }
+    for (; i < b->used; ++i) {
         if (i + 16 < b->used && !(m->dmode & 1)) {
             /* The first probe covers eight buckets and can wrap. */
             uint64_t pos = vu_mpfw_@@M@@(m, b->keys[i + 16]);

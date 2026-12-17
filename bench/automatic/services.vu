@@ -63,6 +63,21 @@ fn page(offset: Int, seed: Int) -> Int:
   for j in offset..min(offset + 50, hits.len): sum += (j + 1) * hits[j].number
   return sum
 
+# Search paths already normalized at indexing time. A query that starts
+# with a dot can include hidden entries.
+fn show_hidden(query: Str) -> Bool:
+  return query.find(".") == 0
+
+fn search_paths(query: Str, n: Int) -> Int:
+  let paths = ["src/mosaic-view/window.vu", "test/index.vu", ".cache/mosaic-view", "server/routes.vu",
+               "mosaic-view/preview.png", "mosaic/model.vu", "mosaic-view.vu", "docs/setup.md"]
+  var total = 0
+  for i in 0..n:
+    let path = paths[i % paths.len]
+    if not show_hidden(query) and path.startswith("."): continue
+    if path.find(query.lower()) >= 0: total += i % 31
+  return total
+
 fn main():
   let test = arg(1, 1)
   let n = arg(2, 10)
@@ -71,4 +86,5 @@ fn main():
   if test == 5: total = scratch(n)
   if test == 6:
     for j in 0..n: total += page(j % 10 * 50, j * 7)
+  if test == 7: total = search_paths(args()[3], n)
   print("{total}")

@@ -1085,6 +1085,11 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       g.str_seed = ""
       if g.str_seed_used: promote = i + 1
+    elif sink.push_id != 0 and st.k == "if":
+      # The producer was wrapped for automatic parallelism. Emit one
+      # ordered loop with the fold in place of the list push.
+      g.pm_pick[st.id] = false
+      div = stmt(&g, pm_loop_of(st.kids[1].kids[0]))
     elif i == folded:
       # Keep checking the consumer, but don't tune or duplicate an empty loop.
       let was = g.ipf_on
@@ -1133,6 +1138,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if sink.finish != "": emit(&g, sink.finish)
       if sink.dest != "": pending_sink = sink
     if decode != 0: g.bulk_json.remove(decode)
+    if g.row_read.len > 0 and st.k == "each": g.row_read.remove(st.id)
     if i == edge_end: emit(&g, edge_drop)
     if i == promote:
       let vc = var_lv(g, lookup(g, b.kids[i - 1].name))
@@ -2004,7 +2010,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     # (pure calls computed once: ph_enter)
     var ph: [Int] = []
     var decls: [Str] = []
-    if g.ph_pure.len > 0 and not n.is_par and not g.par_on: ph = ph_enter(&g, n, &decls)
+    if not n.is_par and (not g.par_on or g.par_auto) and not g.lean: ph = ph_enter(&g, n, &decls)
     let groups = bulk_enter(&g, n, &decls)
     let prefix = prefix_enter(&g, n, &decls)
     var held = hdr_hold(&g, n, &decls)
@@ -5268,6 +5274,7 @@ fn cpu_range(var g: G, n: Node) -> Bool:
     if body.kids[0].id in g.gpf_pre: gpf_at = body.kids[0].id
   let before = snapshot(g)
   var frozen: [Int] = []
+  var outside_calls: {Int: Str} = {}
   if n.is_par:
     if g.par_on: err(g, n.line, "par loops can't be nested (the outer one is on line {lnum(g.par_line)})")
     var split: {Str: Bool} = {}
@@ -5282,6 +5289,9 @@ fn cpu_range(var g: G, n: Node) -> Bool:
         if g.vars[v].name in split: mode = "part"
         g.vars[v].frozen.push(Frz(mode, n.line))
         frozen.push(v)
+    # The outlined function must never read a cache in its caller's
+    # frame. A nested ordinary loop can declare its own private slots.
+    swap(&outside_calls, &g.ph_at)
     g.par_on = true
     g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c") or n.op != ""
     g.par_var = n.name + ""
@@ -5480,6 +5490,7 @@ fn cpu_range(var g: G, n: Node) -> Bool:
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
     g.par_auto = false
+    swap(&outside_calls, &g.ph_at)
     if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:
@@ -10862,7 +10873,14 @@ fn s_each(var g: G, n: Node) -> Bool:
   var vref = ep + "->val"
   if ikey:
     let kb = tmp(&g)
-    emit(&g, ct(g, map_key(t)) + " " + kb + "; " + ct(g, map_val(t)) + " *" + ep + " = vu_mentkv_" + mg(g, t) + "(" + lp + ", " + ix + ", &" + kb + "); if (!" + ep + ") continue;   /* removed entry */")
+    let next = "vu_mentkv_" + mg(g, t) + "(" + lp + ", " + ix + ", &" + kb + ")"
+    if g.row_read.len > 0 and n.id in g.row_read:
+      let view = g.row_read[n.id]
+      emit(&g, "int64_t " + kb + ", " + kb + "_sum, *" + ep + ";")
+      emit(&g, "if (" + view + ".order) {{ vu_sum_read(&" + view + ", " + ix + ", &" + kb + ", &" + kb + "_sum); " + ep + " = &" + kb + "_sum; }}")
+      emit(&g, "else {{ " + ep + " = " + next + "; if (!" + ep + ") continue; }}")
+    else:
+      emit(&g, ct(g, map_key(t)) + " " + kb + "; " + ct(g, map_val(t)) + " *" + ep + " = " + next + "; if (!" + ep + ") continue;   /* removed entry */")
     kref = kb
     vref = "*" + ep
   elif is_map: emit(&g, "ME_" + mg(g, t) + " *" + ep + " = vu_ment_" + mg(g, t) + "(" + lp + ", " + ix + "); if (!" + ep + ") continue;   /* removed entry */")
@@ -12164,6 +12182,8 @@ fn ph_prepare(var g: G, items: [Node]):
   else: pw = pure_why(items, false)
   let ep = ph_eprint(items)
   var picks: [Str] = []
+  var leaves: [Str] = []
+  var scans: [Str] = []
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst or name in g.gfn_nodes: continue
     if items[f.item].k != "fn" or items[f.item].op == "extern": continue
@@ -12182,14 +12202,26 @@ fn ph_prepare(var g: G, items: [Node]):
       if pa.is_var or pa.is_own: ok = false
       let pk = tkind(g, pa.ty)
       if pk == "fn" or pk == "lfn" or pk == "cap": ok = false
-    if ok and (ph_heavy(g, items[f.item].kids[1]) or (f.ret == "Str" and ph_text_work(items[f.item].kids[1]))): picks.push(name + "")
+    # A short predicate or index helper can still scan the whole input.
+    if ok:
+      if ph_heavy(g, items[f.item].kids[1]): picks.push(name + "")
+      elif not g.workload_off and ph_text_work(items[f.item].kids[1]):
+        if f.ret == "Str": picks.push(name + "")
+        else: scans.push(name + "")
+    if ok and w == "" and not g.bulk_off and f.ret in g.structs and name in g.small:
+      for pa in f.params:
+        if pa.ty != "Int" and pa.ty != "Byte" and pa.ty != "Bool" and pa.ty != "Float": ok = false
+      if ok and node_count(items[f.item].kids[1], 0) <= 96 and sink_scalar(g, items[f.item].kids[1], false):
+        leaves.push(name + "")
+  for name in leaves: g.row_leaf[name] = true
   for name in picks: g.ph_pure[name] = true
+  for name in scans: g.ph_pure[name] = false
 
 # A short string helper can still transform every byte of its input.
 fn ph_text_work(e: Node) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field":
     let m = e.kids[0].name
-    if m == "lower" or m == "upper" or m == "replace" or m == "join" or m == "hex": return true
+    if m == "join" or m == "split" or ph_text_type(m) != "": return true
   for x in e.kids:
     if ph_text_work(x): return true
   return false
@@ -12371,6 +12403,34 @@ type PhCall:
   line: Int
   path: [Str]  # the branches it's in: "<if or match id>:<kid>"
 
+# Large text operations can be worth sharing even without a wrapper
+# function. Only named Str receivers already bound before the loop and
+# fixed, simple arguments qualify. ph_written excludes mutation and
+# ph_bound excludes shadowing. Never speculate on a user-defined method.
+fn ph_text_type(m: Str) -> Str:
+  if m == "find" or m == "rfind" or m == "count" or m == "char_count": return "Int"
+  if m == "is_utf8": return "Bool"
+  if m == "lower" or m == "upper" or m == "hex" or m == "replace" or m == "normalize": return "Str"
+  return ""
+
+fn ph_text_receiver(g: G, method: Node) -> Bool:
+  if g.workload_off or method.k != "field" or method.name2 != "" or method.kids.len != 1: return false
+  let recv = method.kids[0]
+  if recv.k != "name" or ph_text_type(method.name) == "" or method.name in g.fns: return false
+  let v = lookup(g, recv.name)
+  return v >= 0 and g.vars[v].ty == "Str"
+
+fn ph_fixed_text(g: G, call: Node, bad: {Str: Bool}, passv: {Str: Bool}) -> Bool:
+  if not ph_text_receiver(g, call.kids[0]): return false
+  if ph_arg(g, call.kids[0].kids[0], bad, passv, 0) != 1: return false
+  for i in 1..call.kids.len:
+    let arg = call.kids[i]
+    if arg.k != "arg" or arg.flag or arg.name != "" or arg.kids.len != 1: return false
+    let x = arg.kids[0]
+    if x.k != "name" and x.k != "int" and x.k != "str": return false
+    if ph_arg(g, x, bad, passv, 0) != 1: return false
+  return true
+
 fn ph_collect(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, var path: [Str], var out: [PhCall]):
   let k = e.k
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return
@@ -12380,8 +12440,12 @@ fn ph_collect(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, var path: [St
     if lookup(g, fname) < 0 and not (fname in bad) and e.kids.len - 1 == g.fns[fname].params.len:
       let h = ph_arg(g, e, bad, passv, 0)
       if h > 0: out.push(PhCall(e.id, ph_key(e), h, fname, e.line, copy_strs(path)))
+  elif k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and not (e.id in g.ph_at) and not (e.id in g.call_subst) and ph_fixed_text(g, e, bad, passv):
+    out.push(PhCall(e.id, ph_key(e), 1, "." + e.kids[0].name, e.line, copy_strs(path)))
   let branchy = k == "if" or k == "match"
   for i in 0..e.kids.len:
+    # Keep the fused case comparison when it can avoid building a string.
+    if k == "bin" and (e.op == "==" or e.op == "!=") and case_shape(e.kids[i]) and e.kids[i].kids[0].kids[0].k == "name": continue
     if branchy and i > 0: path.push("{e.id}:{i}")
     ph_collect(g, e.kids[i], bad, passv, &path, &out)
     if branchy and i > 0: path.pop()
@@ -12399,7 +12463,9 @@ fn ph_any(g: G, e: Node) -> Bool:
   let k = e.k
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return false
   if (k == "range" or k == "each") and e.is_par: return false
-  if k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.ph_pure and not (e.id in g.ph_at): return true
+  if k == "call" and e.kids.len > 0 and not (e.id in g.ph_at):
+    let target = e.kids[0]
+    if (target.k == "name" and target.name in g.ph_pure) or ph_text_receiver(g, target): return true
   for x in e.kids:
     if ph_any(g, x): return true
   return false
@@ -12409,7 +12475,7 @@ fn ph_any(g: G, e: Node) -> Bool:
 # The calls ph_enter could give slots in loop n (how 1: for the whole loop; 2: shared in a pass)
 fn ph_cands(g: G, n: Node) -> [PhCall]:
   var calls: [PhCall] = []
-  if g.ph_pure.len == 0 or g.par_on or n.is_par or n.kids.len == 0: return calls
+  if (g.ph_pure.len == 0 and g.workload_off) or g.lean or (g.par_on and not g.par_auto) or n.is_par or n.kids.len == 0: return calls
   let body = n.kids[n.kids.len - 1]
   if body.kids.len == 0: return calls
   if not ph_any(g, body) and not (n.k == "while" and ph_any(g, n.kids[0])): return calls
@@ -12440,6 +12506,11 @@ fn ph_cands(g: G, n: Node) -> [PhCall]:
   ph_collect(g, body, bad, passv, &path, &calls)
   return calls
 
+# Direct text methods and lightweight text predicates can afford one
+# result per chunk. A heavier call still gets one result for the loop.
+fn ph_private(g: G, name: Str) -> Bool:
+  return name.startswith(".") or not g.ph_pure.get(name, true)
+
 # Whether loop n (a parallel map's loop as written) has a pure call whose slot saves many calls: one
 # computed once for the whole loop, by it (ph_cands) or by a loop around it (g.ph_at), or once a pass
 # but called in a loop inside the pass. The chunks on other threads can't reach the slot (it's in
@@ -12448,6 +12519,7 @@ fn ph_hoists(g: G, n: Node) -> Bool:
   if g.ph_at.len > 0 and ph_at_in(g, n): return true
   let body = n.kids[n.kids.len - 1]
   for c in ph_cands(g, n):
+    if ph_private(g, c.fname): continue
     if c.how == 1: return true
     if ph_nested(body, c.id, false): return true
   return false
@@ -12484,11 +12556,12 @@ fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
   var slot: {Str: Str} = {}
   var resets: [Str] = []
   for c in calls:
+    if g.par_on and (c.how != 1 or not ph_private(g, c.fname)): continue
     if c.how == 2 and not (c.key in both): continue
     if not (c.key in slot):
       let ok = tmp(&g)
       let v = tmp(&g)
-      let rt = g.fns[c.fname].ret + ""
+      let rt = ph_text_type(c.fname[1..c.fname.len]) if c.fname.startswith(".") else g.fns[c.fname].ret + ""
       var init = " = 0"
       if rt == "Str": init = " __attribute__((cleanup(drop_Str))) = {{0}}"
       elif not is_scalar(rt): init = "; memset(&" + v + ", 0, sizeof " + v + ")"
@@ -12498,7 +12571,8 @@ fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
         if rt == "Str": resets.push("drop_Str(&" + v + "); " + v + " = (vu_str){{0}};")
         resets.push(ok + " = 0;")
       var what = "computed once when first reached in the loop"
-      if c.how == 2: what = "computed once in each pass"
+      if g.par_on: what = "computed on first use inside each worker chunk"
+      elif c.how == 2: what = "computed once in each pass"
       if count[c.key] > 1: what += " ({count[c.key]} calls)"
       if g.rep_on and g.rep_mute == 0:
         let nt = "line {lnum(c.line)}: " + disp(c.fname) + "(...) is pure: " + what
@@ -12520,11 +12594,12 @@ fn ph_leave(var g: G, n: Node, ids: [Int]):
 # The call's C, through its slot (gen)
 fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
   let sl = g.ph_at[e.id].split(" ")
-  let rt = g.fns[e.kids[0].name].ret + ""
+  let target = e.kids[0]
+  let rt = ph_text_type(target.name) if target.k == "field" else g.fns[target.name].ret + ""
   g.ph_at.remove(e.id)
   # A skipped call cannot take ownership of a last-use argument.
   let was_own = g.oc_live
-  if rt == "Str": g.oc_live = false
+  g.oc_live = false
   let r = gen_kind(&g, e, expect)
   g.oc_live = was_own
   g.ph_at[e.id] = sl[0] + " " + sl[1]

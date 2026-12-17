@@ -439,7 +439,7 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
   # (a pure call whose value a loop keeps: ph_enter; not in a par loop's function, such as a
   # parallel map's chunks, whose copy of the call has the same node: the slot isn't in scope there,
   # and the chunks run at once, so the call is made as written)
-  if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at and not g.par_on: return ph_gen(&g, e, expect)
+  if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at and (not g.par_on or g.par_auto): return ph_gen(&g, e, expect)
   # (x?.name and x?.m(...) of an optional: optional chaining, oc_gen)
   if e.k == "field" and e.op == "?." and oc_chain(&g, e): return oc_gen(&g, e, e.kids[0].kids[0], false)
   if e.k == "call" and e.kids[0].k == "field" and e.kids[0].op == "?." and oc_chain(&g, e.kids[0]): return oc_gen(&g, e, e.kids[0].kids[0].kids[0], true)

@@ -117,8 +117,17 @@ can share a switch. Even when two guards contain the same word, the first match 
 for unchanged arguments. The first evaluation stays where the source calls it.
 A skipped branch or a loop with no iterations does no work. Repeated calls on a
 loop variable can share a result within one iteration. A string kept beyond that
-iteration has its own storage. Temporary lists initialized with a repeated scalar
-can reuse their buffer if they stay local. Every element is initialized again.
+iteration has its own storage.
+
+This also works for direct string operations such as `query.lower()`,
+`text.find(needle)` and `text.replace(old, new)` when the receiver and
+arguments stay fixed. Changing the text or passing it by mutable reference
+prevents reuse. In an automatically parallelized loop, each chunk can
+compute a string operation or a short predicate privately on first use.
+A worker that skips the call does no work for it.
+
+Temporary lists initialized with a repeated scalar can reuse their buffer
+if they stay local. Every element is initialized again.
 
 **A page of sorted results.** Sorting by a numeric key and reading only
 `for i in offset..min(offset + 50, rows.len)` can select the first
@@ -1889,9 +1898,13 @@ When a loop fills a fresh list of numeric records and only a small
 sorted prefix is needed, the compiler can keep just the best rows as
 they arrive. A loop that only groups the rows can update the groups
 directly. When many Int keys lie in a small range, Vu can pack running
-sums into two bytes each. An update outside the range of keys or totals
-switches to full-width values before adding that row. All reads observe
-ordinary Int values. If a set of Int keys is only counted, Vu can use a bitmap
+sums into two bytes each. If later code only reads the number of groups
+and iterates over them, the sums can stay packed. For widely spaced keys,
+Vu can keep a signed 48-bit key and a small sum in one word. Reads still
+return ordinary Int values in first insertion order. An outlier, a long
+probe or a full table switches to the ordinary map before processing that
+row. Changing the map or passing it on requires ordinary entries.
+If a set of Int keys is only counted, Vu can use a bitmap
 and count sparse keys in separate partitions. The producer still runs
 once, in order. Checked sums still report overflow after the producer
 has finished. Reading other rows, asking for the original list length,
@@ -2317,12 +2330,19 @@ table of their own when a panic reports one), except in a `--debug` build, whose
 needs every function's real lines. The functions edited lately (up to 8) go in a small part of their
 own, so editing the same function again compiles only that part. `VU_SPLIT=off` builds one C file;
 `VU_SPLIT=always` splits any program.
-A program built as one file with clang reads the system headers from a precompiled header made once
-per set of C compiler options (in `~/.cache/vu/pch`, at most 8): the same binary, about 0.06 s less per
-build. On a large GCC debug build the compiler can group small modules into
+For single-file builds, Clang can reuse a precompiled copy of the
+system headers and the matching part of the Vu runtime. Changing a
+runtime define or compiler option selects a different header. Clang
+sanitizer builds reuse just the system headers. The cache normally
+keeps up to eight headers under `$XDG_CACHE_HOME/vu/pch` or
+`~/.cache/vu/pch`. On GitHub Actions with `VU_CACHE`, Clang and GCC
+can keep headers in the runner's temporary directory for that job.
+The generated C still builds independently.
+
+On a large GCC debug build the compiler can group small modules into
 fewer parts. When at least eight parts need rebuilding, GCC can also precompile
 their common header privately for that build. If that fails, the parts use the
-ordinary header. `VU_SYS_PCH=off` disables these precompiled system headers.
+ordinary header. `VU_SYS_PCH=off` disables precompiled headers for single-file builds.
 
 - **`vu fmt`**: blocks indented 2 spaces per level, one space around binary operators and after
   commas and colons, none inside brackets or before a call's `(`, and runs of blank lines down to

@@ -26,6 +26,17 @@ def invoke(*args, stdin='', status=0, **extra):
     return p.stdout
 
 
+def damage(exe, code):
+    # Linux can still have the old executable open. Replace the entry
+    # atomically and keep it executable so an unchecked hit would run.
+    assert exe.is_file() and os.access(exe, os.X_OK)
+    bad = exe.with_name(exe.name + '.replacement')
+    bad.write_text(f'#!/bin/sh\nexit {code}\n')
+    bad.chmod(0o755)
+    bad.replace(exe)
+    assert os.access(exe, os.X_OK)
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -74,7 +85,7 @@ with tempfile.TemporaryDirectory(prefix='vu tune ') as work:
     ledger = root / 'ledger'
     wrappers = root / 'drivers'
     wrappers.mkdir()
-    for cc in ['clang', 'cc']:
+    for cc in ['clang', 'cc', 'gcc']:
         real = shutil.which(cc)
         if real:
             exe = wrappers / cc
@@ -106,7 +117,7 @@ exec ''' + shlex.quote(real) + ' "$@"\n')
         trial = tune.with_suffix('.trial')
         assert trial.exists()
         # Damage a cached trial. Its hash must fail before it can run.
-        trial.write_text('#!/bin/sh\nexit 23\n')
+        damage(trial, 23)
         request(FAIL_TRAIN='yes')
     # Exercise the allocator candidate independently of llvm-profdata.
     env.update(XDG_CACHE_HOME=str(root / 'alloc'))
@@ -150,7 +161,7 @@ exec ''' + shlex.quote(real) + ' "$@"\n')
     invoke('build', 'app.vu', '-o', 'two')
     assert '-O3' not in log.read_text() and digest(Path('two')) == original
     key, = (root / 'memo/vu/build').glob('*.key')
-    key.with_suffix('').write_text('bad cache')
+    damage(key.with_suffix(''), 24)
     invoke('build', 'app.vu', '-o', 'three')
     assert '-O3' in log.read_text()
     assert ledger.read_bytes() == old
@@ -175,15 +186,70 @@ exec ''' + shlex.quote(real) + ' "$@"\n')
     assert '-o ' not in log.read_text()
     assert ledger.read_bytes() == before + b'XX'
     key, = (root / 'outputs/vu/run').glob('*.key')
-    key.with_suffix('').write_text('#!/bin/sh\nexit 26\n')
+    damage(key.with_suffix(''), 26)
     assert invoke('run', '-o', 'fresh', 'app.vu', argument, stdin='one') == expected
     assert '-o ' in log.read_text() and ledger.read_bytes() == before + b'XXX'
     # Without an output name a damaged executable must also miss.
     env.update(XDG_CACHE_HOME=str(root / 'direct'))
     request()
     key, = (root / 'direct/vu/run').glob('*.key')
-    key.with_suffix('').write_text('#!/bin/sh\nexit 26\n')
+    damage(key.with_suffix(''), 26)
     request()
     assert invoke('run', '-o', 'uncached', 'app.vu', argument, stdin='one',
                   VU_RUN_CACHE='off') == expected
     assert os.access('uncached', os.X_OK)
+
+    # Share the runtime header only when the options and defines match.
+    # A damaged snapshot must not prevent a standalone compile.
+    for driver in ['clang', 'gcc']:
+        if not shutil.which(driver) or (driver == 'gcc' and sys.platform != 'linux'):
+            continue
+        home = root / ('headers-' + driver)
+        home.mkdir()
+        flags = dict(CC=driver, XDG_CACHE_HOME=str(home), VU_RUN_CACHE='off')
+        ext = '*.pch'
+        if driver == 'gcc':
+            # GCC snapshots are local to a single CI job.
+            flags.update(GITHUB_ACTIONS='true', RUNNER_TEMP=str(home))
+            ext = '*.gch'
+        for i in range(6):
+            # Vary the generated C so even the explicit build cache must miss.
+            text = f"shared-{i}"
+            source.write_text('fn main():\n  print("' + text + '")\n')
+            if driver == 'gcc':
+                flags.update(VU_CACHE=str(home / 'binaries'))
+            opts = dict(flags)
+            if i == 3:
+                opts['VU_SYS_PCH'] = 'off'
+            if i == 5:
+                source.write_text('fn main():\n  let m = {1: "' + text + '"}\n  print(m[1])\n')
+            log.write_text('')
+            invoke('build', 'app.vu', '--emit-c', 'app.c', '-o', 'p' + str(i), **opts)
+            assert subprocess.check_output(['./p' + str(i)], timeout=15) == (text + '\n').encode()
+            pch = home / 'vu/pch'
+            if i == 0:
+                h, = pch.glob('*.h')
+                snap, = pch.glob(ext)
+                assert 'VU_RUNTIME_INCLUDED' in h.read_text()
+                assert Path('app.c').read_bytes().startswith(h.read_bytes())
+                stamp = snap.stat().st_mtime_ns
+            elif i == 1:
+                assert snap.stat().st_mtime_ns == stamp
+                assert '-include' in log.read_text(), log.read_text()
+                snap.write_bytes(b'bad precompiled file')
+            elif i == 2:
+                before = {f: f.stat().st_mtime_ns for f in pch.glob(ext)}
+            elif i == 3:
+                assert {f: f.stat().st_mtime_ns for f in pch.glob(ext)} == before
+                assert '-include' not in log.read_text()
+                # A rejected GCC snapshot may silently use its source.
+                # A damaged header must be replaced before that happens.
+                snap.write_bytes(b'bad precompiled file')
+                h.write_text('#error stale cache entry\n')
+            elif i == 4:
+                assert Path('app.c').read_bytes().startswith(h.read_bytes())
+                assert b'VU_RUNTIME_INCLUDED' in h.read_bytes()
+            else:
+                # A runtime with hashing enabled must get a new header.
+                assert any(f != snap for f in pch.glob(ext)), list(pch.iterdir())
+                assert not Path('app.c').read_bytes().startswith(h.read_bytes())

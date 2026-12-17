@@ -85,34 +85,42 @@ mode 2 spreads that many keys across 44 bits.
 
 | Program | Rows | Mode | off | Vu | C | Rust | Faster Rust variant |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| groupsum | 3,000,000 | 0 | 14.36 | 8.60 | 12.80 | 37.91 | 17.37 |
-| groupsum | 3,000,000 | 1 | 53.79 | 18.72 | 24.41 | 111.42 | 61.55 |
-| groupsum | 3,000,000 | 2 | 72.43 | 47.59 | 51.43 | 112.26 | 57.97 |
-| groupsum | 1,000,000 | 1 | 32.61 | 11.05 | 15.42 | 38.45 | 25.84 |
-| groupsum | 4,000,000 | 2 | 93.56 | 61.21 | 63.73 | 150.54 | 72.83 |
-| groupsum | 10,000,000 | 1 | 109.43 | 38.55 | 61.33 | 440.64 | 167.33 |
-| groupsum | 10,000,000 | 2 | 216.90 | 147.96 | 112.13 | 405.54 | 166.18 |
-| distinct | 3,000,000 | 0 | 15.61 | 6.46 | 12.25 | 34.86 | 15.49 |
-| distinct | 3,000,000 | 1 | 31.32 | 6.99 | 12.92 | 100.67 | 51.48 |
-| distinct | 3,000,000 | 2 | 65.56 | 17.27 | 20.55 | 100.88 | 50.58 |
-| topk | 3,000,000 | 0 | 45.57 | 6.13 | 12.35 | 36.35 | 14.50 |
-| topk | 3,000,000 | 1 | 43.82 | 6.40 | 11.94 | 64.88 | 14.43 |
-| topk | 3,000,000 | 2 | 45.02 | 7.05 | 12.11 | 64.60 | 14.39 |
+| groupsum | 3,000,000 | 0 | 14.55 | 8.44 | 13.09 | 37.82 | 17.54 |
+| groupsum | 3,000,000 | 1 | 37.34 | 13.83 | 26.06 | 116.74 | 63.52 |
+| groupsum | 3,000,000 | 2 | 72.81 | 36.91 | 56.58 | 130.31 | 65.82 |
+| groupsum | 1,000,000 | 1 | 16.38 | 8.15 | 16.54 | 41.30 | 27.73 |
+| groupsum | 4,000,000 | 2 | 103.57 | 52.54 | 73.65 | 202.75 | 86.73 |
+| groupsum | 10,000,000 | 1 | 119.36 | 49.76 | 76.97 | 564.89 | 216.21 |
+| groupsum | 10,000,000 | 2 | 222.87 | 113.27 | 135.71 | 514.16 | 196.80 |
+| distinct | 3,000,000 | 0 | 18.26 | 7.24 | 15.02 | 39.29 | 18.61 |
+| distinct | 3,000,000 | 1 | 33.36 | 7.63 | 15.23 | 124.78 | 61.20 |
+| distinct | 3,000,000 | 2 | 70.34 | 21.07 | 26.10 | 139.77 | 63.72 |
+| topk | 3,000,000 | 0 | 57.17 | 6.74 | 12.89 | 38.87 | 15.33 |
+| topk | 3,000,000 | 1 | 48.23 | 6.56 | 11.98 | 68.01 | 14.97 |
+| topk | 3,000,000 | 2 | 45.78 | 7.16 | 12.35 | 66.43 | 14.74 |
 
 The million-row mode 1 sum previously regressed about 4% with the
-first binning pass. All 13 Vu medians here beat the measured Rust
-implementations. C won the ten-million-row mode 2 sum. Repeated small
-sums shrink the temporary table for nearby keys. Sparse keys call for
-more memory and can force the hash table to grow. These comparisons
-measure the supplied implementations and include startup and generation.
+first binning pass. Here it took 8.15 ms against 16.38 ms with the
+rewrites off. All 13 ordinary Vu medians beat the supplied C and Rust
+programs on this Mac. These timings include startup and generation.
+The implementations can use different algorithms. For instance, Vu
+can consume a row as soon as it is produced. The C programs build a
+list. Each program prints a checksum, and the correctness tests also
+exercise ordered traversal and later mutations.
+
+For a comparison on Linux x86-64 and ARM64, run the `bench-compare`
+workflow with `names` set to `automatic`. It checks each output and
+uses 11 measured rounds on each of the two standard runners.
 
 ## Request handling and tool operations
 
 `compare_services.py` checks identical results before accepting each timing.
-The six kernels in `services.vu` and `services.rs` use the same inputs.
+The seven kernels in `services.vu` and `services.rs` use the same inputs.
 Rust uses a lazy split iterator, a pattern match for keywords, and a stable
 key sort. Each language calls the project name helper inside the loop.
 The project name and iteration counts come from the command line.
+The path test searches eight already normalized paths with a mixed-case
+query inside the loop and conditionally includes hidden entries.
 
 To compare compiler revisions, set `BEFORE` to the previous compiler's
 absolute path. Without it, the comparison uses the current compiler with
@@ -133,13 +141,17 @@ The single-worker columns give a separate comparison at equal thread counts.
 
 | Operation | Iterations | Previous Vu | Vu | Rust | Previous Vu, 1 worker | Vu, 1 worker | Rust, 1 worker |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Match a lowercased header name | 3,000,000 | 6.99 | 6.38 | 99.71 | 35.34 | 25.35 | 101.12 |
-| Read the first and third log fields | 1,500,000 | 18.61 | 5.58 | 32.99 | 107.11 | 13.76 | 31.95 |
-| Classify keywords | 24,000,000 | 15.66 | 12.64 | 64.72 | 85.17 | 59.52 | 65.15 |
-| Compare a normalized project name | 1,500,000 | 12.88 | 4.36 | 96.90 | 41.62 | 4.13 | 93.44 |
-| Reinitialize a scratch list | 150,000 | 53.59 | 52.33 | 114.77 | 53.57 | 52.23 | 114.75 |
-| Get a page of 50 out of 50,000 hits | 50 | 7.41 | 5.34 | 36.43 | 20.80 | 10.66 | 36.25 |
+| Match a lowercased header name | 3,000,000 | 18.38 | 19.24 | 116.13 | 36.77 | 26.58 | 105.10 |
+| Read the first and third log fields | 1,500,000 | 21.15 | 6.16 | 34.99 | 112.16 | 14.52 | 34.37 |
+| Classify keywords | 24,000,000 | 18.33 | 14.75 | 68.34 | 89.10 | 63.87 | 69.73 |
+| Compare a normalized project name | 1,500,000 | 14.63 | 4.84 | 99.05 | 43.54 | 4.52 | 97.10 |
+| Reinitialize a scratch list | 150,000 | 55.21 | 53.73 | 118.02 | 54.77 | 53.20 | 118.21 |
+| Get a page of 50 out of 50,000 hits | 50 | 7.72 | 5.56 | 37.26 | 22.20 | 11.21 | 37.64 |
+| Match a query against indexed paths | 1,500,000 | 12.61 | 6.04 | 133.62 | 46.64 | 21.95 | 140.04 |
 
+Other builds were active during part of this run. The header result in
+particular varied. An earlier comparison took 6.88 and 6.27 ms for the
+two default Vu builds. The single-worker result improved in both runs.
 The small repeated sets of strings fit in cache. These timings measure
 specific operations. Server throughput, linter runtime on a project and
 performance against hand-tuned implementations require separate tests.

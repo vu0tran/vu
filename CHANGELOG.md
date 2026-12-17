@@ -7,6 +7,98 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Pure text operations inside workers
+
+Reuse a search, normalization or other eligible string operation on
+its first execution when the input and arguments stay unchanged.
+Keep an owned result until the loop exits, lend it to immediate readers
+and copy it for longer-lived uses. Leave fused case comparisons intact.
+
+The first implementation stopped a file-search loop from running in
+parallel. In 11 alternating rounds, searching 1.5 million paths from
+an eight-entry sample went from 12.43 to 21.06 ms with default settings,
+even though it improved with one worker. Let each chunk of an automatic
+parallel loop reuse the result of a direct operation or a short text
+predicate independently. With that change, a repeat took 13.30 and
+6.66 ms at the default thread count, 44.60 and 21.55 ms with one worker.
+These are times for the loop including startup on one M1 Max.
+
+Tests kept results past a break and a return, skipped calls and changed
+receivers and arguments. A second round exercised 1,552 cases including
+empty strings, embedded zeroes, malformed UTF-8, four normalization forms,
+nested loops and parallel reductions. Results matched the previous compiler
+and the disabled rewrites with one and four workers, also in both sanitizer
+modes. The generated C passed the GCC 14 warning audit. No further
+difference was found.
+
+## Read-only group results and single-pass producers
+
+A fresh sum map whose only remaining uses are its length and read-only
+traversals can keep the two-byte sums. For sparse keys, use a single
+word per bucket for a signed 48-bit key and a sum from −32,767 through
+32,767. Remember first insertion order separately. Prefetch up to 64
+homes together and bound every probe. When a key or sum no longer fits,
+a probe gets too long or the table fills, copy the entries in order
+and resume on the same row. Preserve the original overflow check and
+the producer's errors. A short pure function that constructs a numeric
+row can feed the consumer directly. Costlier functions keep their
+opportunity to run on the worker pool.
+
+The first wider layout lost time on sparse inputs. Materializing a
+second table at the end also cost time. Keeping the small results
+through their last use helped both nearby and sparse keys. On an M1 Max
+in 21 rotating rounds, the ten-million-row sparse sum took 113.27 ms
+compared with 222.87 ms with the rewrites off, 135.71 ms for C and
+196.80 ms for the faster Rust implementation. All 13 medians beat
+the supplied C and Rust programs on this machine. See the
+[commands and results](bench/automatic/README.md).
+
+Attack rounds checked zero sums, signed boundaries, late outliers,
+partial batches, overflow, producer errors, repeated traversal, early
+exits, mutations and returned maps. Generated C checks also distinguish
+a simple producer from a heavy one. All 139 targeted tests and 22
+workload checks passed. The default build and both sanitizer modes
+agreed with the original loops on 1,050 generated cases and another
+464 cases for the earlier rewrites. The GCC 14 audits were clean after
+selecting macOS deployment target 15 to avoid the assembler warning.
+
+## Less repeated work in builds and tests
+
+Precompile an exact prefix of the generated C, including the runtime
+where profitable. Leave the C self-contained. GCC snapshots stay in a
+single CI job because GCC can accept one after a system header changes.
+On the M1 Max, 15 paired warm builds of different test programs took
+2.33 s with system headers alone and 2.16 s with the runtime in Clang
+debug builds. Quick and release builds changed by less than 2%.
+Clang sanitizer builds stayed with system headers after a trial found
+no improvement. In the job-local configuration, GCC 14 took 20.77 s
+without a precompiled header and 18.37 s with it. These figures include
+Vu and compiler startup. A cold header costs extra. Tests change runtime
+defines, damage a snapshot and turn the cache off. A later test found
+that GCC can silently include the source header after rejecting its
+snapshot. Check that the header matches the requested bytes and
+regenerate both if needed. The damaged-header test then passed with
+Clang and GCC 14.
+
+One Linux gate run failed in the test while overwriting a just-run
+cached executable. The log cut off before the OS error. Replace the
+file atomically with an executable that would exit with the wrong code
+if Vu trusted it. The local cache and single-invocation tests passed.
+
+Compute the existing POSIX filename checksums in one Python process
+per CI shard. Read test headers and reports in the shell without
+starting separate tools per line. In three local runs, selecting shard
+3 of 4 went from a median 6.16 s to 0.14 s. All 2,199 paths matched
+the system checksum. Across four shards 68 selected tests ran exactly
+once each. The scheduler tests inject worker failures and missing
+results and compare the standalone fallback with the fast selector.
+
+The gate plan assigns Python dependencies and cross-compilation tools
+to the parts that run the corresponding reference tests. Skip package
+installation when the system packages are already installed. The check
+for skipped tests stays enabled. The planner tests cover 1 to 64 parts,
+including the package selection for each reference.
+
 ## Small running sums and sparse map batches
 
 Store group sums between −32,767 and 32,767 in two bytes while the map

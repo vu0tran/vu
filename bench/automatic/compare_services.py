@@ -11,7 +11,8 @@ vu = os.environ.get('VU', str(here.parents[1] / 'vu'))
 before = os.environ.get('BEFORE')
 rounds = int(os.environ.get('ROUNDS', '15'))
 cases = [('headers', 3_000_000), ('log fields', 1_500_000), ('keywords', 24_000_000),
-         ('pure key', 1_500_000), ('scratch', 150_000), ('page', 50)]
+         ('pure key', 1_500_000), ('scratch', 150_000), ('page', 50),
+         ('paths', 1_500_000)]
 
 
 def measure(programs):

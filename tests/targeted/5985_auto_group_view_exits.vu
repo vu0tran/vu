@@ -1,0 +1,29 @@
+# attack: early return, break, continue, key-only traversal and a count after iteration
+# expect: output 100549197 402227791 31003
+type Row:
+  k, v: Int
+
+fn row(var pos: Int) -> Row:
+  let i = pos
+  pos += 1
+  return Row(i % 31003 * 11172133, i % 77 - 38)
+
+fn walk(stop: Int) -> Int:
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70001: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  if stop == 0: return sums.len
+  var j = 0
+  var acc = 0
+  for k in sums:
+    j += 1
+    if j == stop: return k
+    if j > 12: break
+    if j % 2 == 1: continue
+    acc += k
+  return acc + sums.len
+
+fn main():
+  print("{walk(10)} {walk(20)} {walk(0)}")

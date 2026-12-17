@@ -1,0 +1,29 @@
+# attack: use invariant searches and text transformations directly, including a scalar helper and skipped passes
+# expect: output 130284 19890 6500018 329
+fn find_words(s: Str, target: Str, n: Int) -> Int:
+  var total = 0
+  var i = 0
+  while i < n:
+    if i % 13 != 0:
+      total += s.find(target) + s.rfind(target) + s.count(target)
+      total += s.char_count()
+      if s.is_utf8(): total += 1
+      total += s.upper().len + s.hex().len
+      total += s.replace(target, "-").upper().len
+    i += 1
+  return total
+
+fn check_path(s: Str) -> Bool:
+  return s.lower().find("mosaic") >= 0
+
+fn paths(target: Str, n: Int) -> Int:
+  let names = ["c++", "js-vm", "a mosaic parser", "mosaic", "vu", "mosaic/vu"]
+  var score = 0
+  for i in 0..n:
+    if check_path(target): score += i % 19
+    if names[i % names.len].find(target.lower()) >= 0: score += i % 17
+  return score
+
+fn main():
+  let s = "Héader: MOsaic.MOsaic-ß"
+  print("{find_words(s,"MOsaic",1001)} {find_words(s,"ß",127)} {paths("MOsaic",500003)} {paths("Vu",129)}")

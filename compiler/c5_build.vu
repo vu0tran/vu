@@ -10484,22 +10484,27 @@ fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, arg
       if argl[i] == "-mllvm" or argl[i - 1] == "-mllvm" or argl[i].startswith("-fbracket-depth="): continue
       device.push(argl[i] + "")
     if (os.run(device) else 1) == 0: return 0
-  # (clang: the system headers every program includes, from a precompiled header kept in the cache)
-  let pch = sys_pch(fs, os, argl, cfile)
+  # An exact runtime prefix, or just the common system headers. The C
+  # file stays self-contained, including for --emit-c and a failed cache.
+  let pch = sys_pch(fs, os, argl, cfile, csrc)
   if pch != "":
     var a2 = ["sh", "-c", "exec \"$@\" 2>\"$0\"", work + "/pch.err"]
     for a in argl:
       if a == cfile:
-        a2.push("-include-pch")
-        a2.push(pch + "")
+        if pch.endswith(".gch"):
+          a2.push("-include")
+          a2.push(pch[0..pch.len - 4])
+        else:
+          a2.push("-include-pch")
+          a2.push(pch + "")
       a2.push(a + "")
     let rc = os.run(a2) else 127
     let said = fs.read(work + "/pch.err") else ""
     fs.remove(work + "/pch.err") else 0
-    if rc == 0 or not pch_refused(said):
+    if rc == 0 or (not pch.endswith(".gch") and not pch_refused(said)):
       if said != "": eprint(said.rstrip())
       return rc
-    # (a precompiled header clang won't take, as after the system's headers or clang itself changed:
+    # (a snapshot the compiler could not use, as after a version change:
     # made again next time; this build goes without)
     fs.remove(pch) else 0
   return os.run(argl) else 127
@@ -10554,14 +10559,31 @@ const SYS_PCH_TEXT = """
 #include <sys/time.h>
 """
 
-fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
+# The generated prefix includes every program-specific define before
+# runtime.c. Its include guard leaves the original C independently usable.
+# GCC may reuse a header after a system dependency changes, so its larger
+# snapshots live only in a single CI job, outside the binary archives.
+fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str, csrc: Str) -> Str:
   if os.env("VU_SYS_PCH") == "off" or argl.len == 0: return ""
   let cc0 = argl[0][find_last(argl[0], "/") + 1..argl[0].len]
   let mac = fs.exists("/System/Library/CoreServices/SystemVersion.plist")
-  if cc0.find("clang", 0) < 0 and not (cc0 == "cc" and mac): return ""
+  let clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and mac)
+  var job = ""
+  if os.env("GITHUB_ACTIONS") == "true" and os.env("VU_CACHE") != "": job = os.env("RUNNER_TEMP")
+  if not clang and (job == "" or (cc0 != "cc" and cc0 != "gcc" and not cc0.startswith("gcc-"))): return ""
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if job != "": home = job + ""
   if home == "": return ""
+  var header = SYS_PCH_TEXT
+  let instrumented = has_str(argl, "-fsanitize=address,undefined") or has_str(argl, "-fsanitize=thread")
+  # Clang's sanitizer builds saw no end-to-end saving beyond the
+  # system headers. Leave external glue and nonstandard defines alone.
+  if not (clang and instrumented) and os.env("VU_CDEFS") == "" and not has_str(argl, "-iquote") and not has_str(argl, "-shared") and not has_str(argl, "-dynamiclib"):
+    let marker = "\n#endif /* VU_RUNTIME_INCLUDED */\n"
+    let end = csrc.find(marker, 0)
+    if end >= 0: header = csrc[0..end + marker.len]
+  if not clang and header == SYS_PCH_TEXT: return ""
   # (its options: the compile's, without the input, the output and the libraries)
   var pc: [Str] = []
   var k = 0
@@ -10571,20 +10593,24 @@ fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
     elif a != cfile and not a.startswith("-l") and not a.startswith("-L") and not a.startswith("-Wl,") and a != "-static" and a != "-shared" and a != "-dynamiclib": pc.push(a + "")
     k += 1
   let dir = home + "/vu/pch"
-  let base = dir + "/" + sha256(join(pc, "\n") + "\n" + SYS_PCH_TEXT).hex()[0..32]
-  let pch = base + ".pch"
-  if fs.exists(pch): return pch
+  let base = dir + "/" + sha256(join(pc, "\n") + "\n" + header).hex()[0..32]
+  let pch = base + (".pch" if clang else ".h.gch")
+  # GCC can reject a snapshot silently and include its .h instead.
+  # In that case the include guard will skip the copy in the C file.
+  if fs.exists(pch) and (fs.read(base + ".h") else "") == header: return pch
   fs.mkdir(home + "/vu") else 0
   fs.mkdir(dir) else 0
   # (the header stays next to it: clang checks the file a precompiled header was made from)
-  fs.write(base + ".h", SYS_PCH_TEXT) else return ""
+  speed_write(fs, base + ".h", header)
+  if (fs.read(base + ".h") else "") != header: return ""
   let tag = random_bytes(6).hex()
-  for a in ["-x", "c-header", base + ".h", "-o", pch + "." + tag]: pc.push(a)
+  for a in ["-c", "-x", "c-header", base + ".h", "-o", pch + "." + tag]: pc.push(a)
   if (os.run(pc) else 1) != 0:
     fs.remove(pch + "." + tag) else 0
     return ""
   fs.rename(pch + "." + tag, pch) else return ""
-  # (past 8, the others go: a new set of options is rare, and each is 5 MB)
+  if job != "": return pch
+  # (past 8, keep just the current one)
   let names = fs.list(dir) else []
   var n_pch = 0
   for n in names:

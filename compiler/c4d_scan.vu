@@ -1213,6 +1213,18 @@ fn sink_cardinality(n: Node, name: Str) -> Bool:
     if not sink_cardinality(k, name): return false
   return true
 
+# Read-only traversals in this block. All other observations must
+# be the count, including inside a traversal.
+fn sink_walks(b: Node, i: Int, name: Str, var walks: [Int]) -> Bool:
+  for j in i + 2..b.kids.len:
+    let n = b.kids[j]
+    if n.k == "each" and n.kids.len == 2 and nl_is(n.kids[0], name):
+      if n.id <= 0 or n.is_par or n.flag or n.flag2: return false
+      if not sink_cardinality(n.kids[1], name): return false
+      walks.push(n.id)
+    elif not sink_cardinality(n, name): return false
+  return true
+
 fn sink_group(var g: G, b: Node, i: Int, xs: Str, call: Node, trips: Str) -> RowSink:
   if i + 1 >= b.kids.len or not bulk_each(b.kids[i + 1]) or not nl_is(b.kids[i + 1].kids[0], xs): return RowSink()
   for j in i + 2..b.kids.len:
@@ -1237,6 +1249,13 @@ fn sink_group(var g: G, b: Node, i: Int, xs: Str, call: Node, trips: Str) -> Row
     let finish = "(@MAP@).live = vu_count_finish(&" + state + ") + " + acc + ".live; drop_" + tag + "(&" + acc + ");"
     return RowSink(call.id, "", b.kids[i].name + "", finish)
   emit(&g, "vu_row_fold " + state + " = vu_fold_begin(" + trips + "); " + tag + " " + acc + " = {{0}};")
+  if sum == "true":
+    var walks: [Int] = []
+    if sink_walks(b, i, b.kids[i].name, &walks):
+      let view = state + "_view"
+      for walk in walks: g.row_read[walk] = view + ""
+      emit(&g, "vu_sum_view " + view + " __attribute__((cleanup(vu_sum_release))) = {{0}}; " + state + ".view = &" + view + ";")
+      pm_note(&g, b.kids[i - 1].line, "keep private group sums compact until their last use")
   g.row_push[call.id] = "VU_FOLD_ROW(" + state + ", " + acc + ", " + plan.key + ", " + plan.val + ", " + sum + ", " + slot + ", vu_mplan_" + tag + ", vu_mdrain_" + tag + ", vu_mwiden_" + tag + ");"
   pm_note(&g, b.kids[i - 1].line, "group records during production in first-seen order")
   var put = end_batch + "VU_FOLD_FLUSH(" + state + ", " + acc + ", " + slot + ", " + sum + "); "
@@ -1272,11 +1291,43 @@ fn sink_range(var g: G, b: Node, i: Int, n: Node) -> RowSink:
   if trips == "": return RowSink()
   return sink_group(&g, b, i + 1, xs, call, trips)
 
+# Cost check for automatic parallel maps. With straight-line numeric
+# record construction the list traffic can cost more than the work.
+# Leave heavier producers on the normal timed parallel path.
+fn sink_scalar(g: G, e: Node, helpers: Bool) -> Bool:
+  let k = e.k
+  if k == "call":
+    if e.kids.len == 0 or e.kids[0].k != "name": return false
+    let name = e.kids[0].name
+    if not (name in g.structs or (helpers and name in g.row_leaf)): return false
+  elif k == "arg":
+    if e.flag: return false
+  elif k == "if":
+    if e.op != "": return false
+  elif k != "name" and k != "int" and k != "float" and k != "bool" and k != "char" and k != "ifx" and k != "bin" and k != "un" and k != "return" and k != "block" and k != "let" and k != "index" and k != "field": return false
+  for x in e.kids:
+    if not sink_scalar(g, x, helpers): return false
+  return true
+
+fn sink_light(g: G, lp: Node) -> Bool:
+  let body = lp.kids[2]
+  let n = body.kids.len
+  if n == 0 or node_count(body, 0) > 64: return false
+  for j in 0..n - 1:
+    if body.kids[j].k != "let" or not sink_scalar(g, body.kids[j], true): return false
+  let last = body.kids[n - 1]
+  return prefix_receiver(last, "push") != "" and last.kids[0].kids.len == 2 and sink_scalar(g, last.kids[0].kids[1], true)
+
 fn row_sink(var g: G, b: Node, i: Int) -> RowSink:
   let n = b.kids[i]
   if n.k == "range": return sink_range(&g, b, i, n)
-  # A generated parallel map that the ordinary analysis kept serial.
+  # Prefer a single pass for cheap construction. Also accept a plain
+  # map that the parallel analysis already chose to keep serial.
   if n.k != "if" or n.op != "parmap" or n.name2 != "" or n.kids.len < 2 or n.kids[1].kids.len != 1: return RowSink()
-  let lp = n.kids[1].kids[0]
-  if not bulk_range(lp) or pm_why(&g, n) == "": return RowSink()
+  let next = b.kids[i + 1]
+  if next.k != "let" and prefix_receiver(next, "sort") == "": return RowSink()
+  let inner = n.kids[1].kids[0]
+  let lp = pm_loop_of(inner)
+  if not bulk_range(lp): return RowSink()
+  if not sink_light(g, lp) and (inner.k != "range" or pm_why(&g, n) == ""): return RowSink()
   return sink_range(&g, b, i, lp)

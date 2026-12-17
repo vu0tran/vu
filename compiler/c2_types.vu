@@ -233,6 +233,8 @@ type G:
   bulk_off: Bool = false
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
+  row_leaf: {Str: Bool} = {}  # short pure functions that make records from scalars
+  row_read: {Int: Str} = {}   # read-only loop id -> private group results
   row_push: {Int: Str} = {}   # call id -> destination for a single-consumer record stream
   word_cases: {Int: Str} = {}   # one literal dispatch across adjacent guards
   sort_keep: {Int: Str} = {}   # numeric key sort with only a bounded prefix observed
@@ -512,7 +514,7 @@ type G:
   rl_used: {Str: Str} = {}     # node type (box name) -> its link fields, for the relayout code made for it
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
   ph_read: Int = 0   # a cached string used only during a borrow
-  ph_pure: {Str: Bool} = {}    # functions whose calls in a loop can be computed once (ph_prepare, c4_stmt.vu)
+  ph_pure: {Str: Bool} = {}    # reusable calls (true: prefer one result, false: one per worker chunk is cheap)
   ph_at: {Int: Str} = {}       # call node id -> "flag value": its slot (ph_enter)
   ph_pre: {Int: Str} = {}      # statement id -> the slots it empties before it (the start of a pass)
   ph_notes: {Int: [Str]} = {}  # loop line -> what vu check --checks says ph_enter did

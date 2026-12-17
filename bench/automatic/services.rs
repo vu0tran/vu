@@ -111,6 +111,34 @@ fn page(offset: usize, seed: usize) -> usize {
     sum
 }
 
+fn show_hidden(query: &str) -> bool {
+    query.starts_with('.')
+}
+
+fn search_paths(query: &str, n: usize) -> usize {
+    let paths = [
+        "src/mosaic-view/window.vu",
+        "test/index.vu",
+        ".cache/mosaic-view",
+        "server/routes.vu",
+        "mosaic-view/preview.png",
+        "mosaic/model.vu",
+        "mosaic-view.vu",
+        "docs/setup.md",
+    ];
+    let mut total = 0;
+    for i in 0..n {
+        let path = paths[i % paths.len()];
+        if !show_hidden(query) && path.starts_with('.') {
+            continue;
+        }
+        if path.contains(&query.to_lowercase()) {
+            total += i % 31;
+        }
+    }
+    total
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let test: usize = args[1].parse().unwrap();
@@ -118,6 +146,7 @@ fn main() {
     let total = match test {
         5 => scratch(n),
         6 => (0..n).map(|j| page(j % 10 * 50, j * 7)).sum(),
+        7 => search_paths(&args[3], n),
         _ => requests(test, n, &args[3]),
     };
     println!("{total}");

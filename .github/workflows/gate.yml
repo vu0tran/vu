@@ -3,7 +3,7 @@
 # time).
 #   plan   tests/gate_plan.py: which suites the change needs (all of them on main and when run by hand),
 #          and how to split them, sharded suites included, into parts of about the same length
-#   part   one runner per part: GATE_SUITES="..." tests/gate.sh, every tool installed, so a suite that
+#   part   one runner per part: GATE_SUITES="..." tests/gate.sh, each suite's tools installed, so a suite that
 #          skips itself fails (GATE_NO_SKIPS=1)
 #   gate   one check to require: passed if every part passed
 # Runner size: `runner` (workflow_dispatch) picks a larger runner if the account has one (see the PR that
@@ -102,21 +102,37 @@ jobs:
         if: matrix.suites != ''
         with:
           python-version: '3.13'
-      - name: Tools (all parts the same, so a suite's place in the plan never changes what it finds)
+      - name: Common libraries and the selected suites' tools
         if: matrix.suites != ''
+        env:
+          WHEELS: ${{ matrix.wheels }}
+          CROSS: ${{ matrix.cross }}
+        shell: bash
         run: |
           sudo sysctl vm.mmap_rnd_bits=28
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
-          # The Python wheels and apt packages have independent installers.
-          # Start both, and require both to finish before running any tests.
-          python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd websockets h2 hpack httpx wasmtime ziglang &
-          python_tools=$!
-          sudo apt-get update -q >/dev/null
-          # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
-          sudo apt-get install -y -q --no-install-recommends libsqlite3-dev qemu-user gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross libomp-18-dev >/dev/null
-          wait "$python_tools"
-          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
+          # Install only the references this part uses. Quoting the array
+          # keeps extras such as moto[server] intact. Fail on either installer.
+          if [[ -n $WHEELS ]]; then
+            read -ra packages <<< "$WHEELS"
+            python3 -m pip install -q "${packages[@]}" &
+            python_tools=$!
+          fi
+          apt=(libsqlite3-dev libomp-18-dev)
+          if [[ $CROSS == true ]]; then
+            apt+=(qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
+          fi
+          if ! dpkg -s "${apt[@]}" >/dev/null 2>&1; then
+            # This mirror has returned 403. No package here comes from it.
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+            sudo apt-get update -q >/dev/null
+            sudo apt-get install -y -q --no-install-recommends "${apt[@]}" >/dev/null
+          fi
+          if [[ -n $WHEELS ]]; then wait "$python_tools"; fi
+          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb /usr/include/sqlite3.h
+          if [[ $CROSS == true ]]; then
+            command -v qemu-aarch64
+            command -v aarch64-linux-gnu-gcc
+          fi
       - name: The runner's image
         if: matrix.suites != ''
         id: image
