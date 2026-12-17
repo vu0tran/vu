@@ -8053,8 +8053,8 @@ fn place_at(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
-      if e.kids[0].k == "name" and e.kids[1].k == "name" and g.known_ents.len > 0:
-        let want = "{b.root}|" + e.kids[1].name + "|"
+      if e.kids[0].k == "name" and g.known_ents.len > 0 and key_chain(e.kids[1]) != "":
+        let want = "{b.root}|" + key_chain(e.kids[1]) + "|"
         for ke in g.known_ents:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
       let pe = pf_ptr(g, e.kids[0], e.kids[1])
@@ -20527,19 +20527,35 @@ fn hc_decl(var g: G, v: Int):
   emit(&g, "vu_hc " + c + " = {{0}};")
   g.vars[v].hc = c
 
-# `if k in m:` whose block names m only as m[k] (and k can't change): the entry, found once
+# `if k in m:` whose block names m only as m[k] (and k can't change): the entry, found once. k a
+# variable or a field of one (`if row.key in ws: ... ws[row.key]`, bench/intent/join.vu), which can't
+# change: a variable that isn't mutable (a let, a loop's element) holds a value no one else can change.
 fn in_fusion(var g: G, n: Node) -> Bool:
   let c = n.kids[0]
-  if c.k != "bin" or c.op != "in" or c.kids[0].k != "name" or c.kids[1].k != "name": return false
+  if c.k != "bin" or c.op != "in" or c.kids[1].k != "name": return false
+  let kc = key_chain(c.kids[0])
+  if kc == "": return false
   let mt = probe_type(&g, c.kids[1])
   if mt == "" or tkind(g, mt) != "map": return false
   let mv = lookup(g, c.kids[1].name)
-  let kv = lookup(g, c.kids[0].name)
-  if mv < 0 or kv < 0 or g.vars[kv].mutable or g.vars[kv].ty != map_key(mt): return false
-  return only_indexed(n.kids[1], c.kids[1].name, c.kids[0].name)
+  let kv = lookup(g, chain_root(c.kids[0]))
+  if mv < 0 or kv < 0 or g.vars[kv].mutable or g.vars[kv].kind == "ref" or probe_type(&g, c.kids[0]) != map_key(mt): return false
+  return only_indexed(n.kids[1], c.kids[1].name, kc)
+
+# "x" or "x.f.g" for a variable or a chain of fields of one, else ""
+fn key_chain(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1:
+    let b = key_chain(e.kids[0])
+    if b != "": return b + "." + e.name
+  return ""
+
+fn chain_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  return chain_root(e.kids[0])
 
 fn only_indexed(e: Node, m: Str, k: Str) -> Bool:
-  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == m: return e.kids[1].k == "name" and e.kids[1].name == k
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == m: return key_chain(e.kids[1]) == k
   if e.k == "name" and e.name == m: return false
   for x in e.kids:
     if not only_indexed(x, m, k): return false
@@ -20791,7 +20807,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = " + mfn(g, "mfindv", mp.ty, c.kids[0]) + "&" + mp.code + ", &" + kp.code + ");")
     let snap = snapshot(g)
     open(&g, "if (" + ev + ") {{")
-    g.known_ents.push("{mp.root}|" + c.kids[0].name + "|" + ev)
+    g.known_ents.push("{mp.root}|" + key_chain(c.kids[0]) + "|" + ev)
     let div = block(&g, n.kids[1], false)
     g.known_ents.pop()
     if not div: ends.push(snapshot(g))

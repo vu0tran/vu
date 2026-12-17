@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## `if r.key in m:` then m[r.key] is one lookup for a field key too (join over scattered keys -15%)
+
+The fusion of `if k in m:` with the m[k] in its block (in_fusion, c4_stmt.vu: one mfindv, the entry
+read through its pointer) took only a variable for k. Now k may be a chain of fields of one that
+isn't mutable (a let, a loop's element): `for row in rows: if row.key in ws: sum += ws[row.key] *
+row.val`. bench/intent/join (10M rows, 1M dimension rows, cycles, best of three): keys over 44 bits
+0.677G -> 0.578G, keys in 0..2M 0.301G -> 0.298G.
+
+Attack: 5934 (a field key, a nested one, a Str one, m[k] changed in the block, else branches, missing
+keys, a var root reassigned in the block, which isn't fused; against Python).
+
 ## A function's copy for its closures gets loop copies by list width; the next width stored inline (groupsum_intent 2.3x)
 
 std/data.sum_by's copy for the closures main gives it (kspec) ran its loops over its narrow lists
