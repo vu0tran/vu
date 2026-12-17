@@ -1,0 +1,13 @@
+# attack: a pipeline whose call panics in a later batch: the earlier batches' prints come first, then the panic, once
+# expect: panic index 10 out of bounds
+fn g(i: Int) -> Int:
+  let xs = [0] * 10
+  var h = i
+  for k in 0..300:
+    h = (h * 31 + k) % 1000003
+  return xs[i / 15000] + h - h + i
+
+fn main():
+  for i in 0..200000:
+    let v = g(i)
+    if i % 50000 == 0: print("{v}")

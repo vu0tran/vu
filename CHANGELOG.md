@@ -7,6 +7,79 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A pipeline over a range runs in batches: its results for 65,536 passes at a time, not all (2M Str results: 161 -> 13 MB, 0.05 -> 0.04 s)
+
+A pipeline (a loop whose pure call per pass is made first, in chunks on the pool, then the loop in
+order with the results) kept the results of every pass until the loop ended: Haiku's csvsum from
+bench/llm, its row parse in a pipeline, took 139 MB where the loop as written took 53. A range loop's
+pipeline now goes in batches of PIPE_B = 65,536 passes (pp_batched, c1_front.vu): a batch's calls on
+the pool, judged as the whole loop's were (its first chunk's time), then its passes with the
+results, which are then freed. The first batch refused (calls too cheap, a chunk that panicked) runs
+nothing, so the loop as written runs after as before; a later one refused runs the rest of the loop
+as written in place. A loop over a list's elements keeps one batch, as before.
+
+A loop of 2M passes whose call builds a 20-byte Str (all threads, best of 3): the loop as written
+0.15 s and 1 MB, the pipeline 0.05 s and 161 MB, in batches 0.04 s and 13 MB, the same output.
+
+Attack: 5919 (200,003 passes, four batches: counters, a skip after the call, a value written back
+from one pass, against Python) and 5920 (a call that panics in the third batch, with prints from the
+first two: the same order and message as the loop as written; the pipeline taken, by --explain). The
+existing pipeline tests (1759-1761, 4100, 4101, 5887) pass. TSan: run_mt.sh 136/136. My mistakes: a test call
+too cheap for the judge (so the panic was the loop as written's), and expected values typed by hand.
+
+## A text's lines read as a header and rows are streamed, with no list (csvsum from bench/llm: 54 -> 30 MB for all three models, Rust 31)
+
+`let ls = text.split(sep)` (or a `var` with the truncate lfl_inline knows), then statements naming
+`ls` only as `ls[0]` and `ls.len`, then `for i in 1..ls.len:` whose body names it only as `ls[i]`,
+is now: `ls[0]` a view of text up to the first separator, `ls.len` `text.count(sep) + 1` (less the
+truncated piece), and the loop the one over the split itself, skipping the first piece and counting
+the pieces in `i` (hdr_inline, c5_build.vu). It needs a non-empty literal separator, nothing naming
+the list after the loop, text not named from the split to the loop's end, and, when the truncate may
+leave the list empty, an `if ls.len == 0: ... return` (or `< 1`) before any `ls[0]`. A loop the
+parser made a parallel form (a pipeline or a reduction) is streamed as written: those read the list
+by index, and their results for every pass were kept at once (Haiku's csvsum with all threads:
+0.11 s and 139 MB with the pipeline, 0.11 s and 30 MB streamed; one thread 0.12 s).
+
+Measured (bench/llm, input of 1M rows, wall time with all threads; Rust 0.25 s, 31 MB):
+
+| | before | after |
+|---|---|---|
+| Opus's csvsum | 54 MB | 30 MB, 0.11 s |
+| Sonnet's csvsum | 53 MB | 30 MB, 0.09 s |
+| Haiku's csvsum | 139 MB | 30 MB, 0.11 s |
+| Sonnet's lru | 148 MB | 78 MB |
+| Haiku's lru | 116 MB | 47 MB (Rust 47) |
+
+It also applies in vlint (rxa11y's schema_match), vtsc (chk's readonly_path) and vgolint
+(gosmopolitan's script table). Built with and without the rewrites (VU_WORKLOAD=off): vlint the same
+on the 140 probes (6,473 lines with every rule), vtsc 815/815 vtests both ways, vgolint the same
+gosmopolitan findings.
+
+Attack: test 5917 (each form, empty text, a lone separator, trailing separators, a two-byte
+separator that overlaps itself ("aaaab" on "aa"), `continue`, the counter's values, a reduction and a
+Str fold the parser had wrapped; the same as Python with and without VU_WORKLOAD=off) and 5918 (text
+moved or changed between the split and the loop's end: left a list, still compiling). Found: the
+first version rewrote a loop whose text is moved in between (`let keep = t`), where the loop over
+t's split would have borrowed t and the program, valid as written, been refused; now text must not
+be named there. My mistakes: hand-written expected values (fixed from Python) and test functions
+that read the list after the loop, so the rewrite (rightly) didn't apply.
+
+## `x = e` frees x's old value before making the new one, when e doesn't read x (Haiku's brackets: 72 -> 49 MB)
+
+A variable given a new list, map, Str or other owned value used to keep its old value until the new
+one was made, so both were alive at once. Now the old one is freed first when the right side
+doesn't name the variable and its C has no way out but a panic (c4_stmt.vu, s_assign). What could
+read the old value is already handled before that point: views of it (`let v = x[a..b]`, split
+pieces) are copied out by write_check, calls that can fail run first (hoist_tries), and a closure
+that reads x borrows it, so x can't be assigned while the closure lives. Haiku's brackets from
+bench/llm (`var body = text`, then `body = text[0..text.len - 1]` of a 24 MB text): 72 -> 49 MB, the
+same output. 559 stores in the compiler take the new form; it still reaches its fixed point.
+
+Attack (test 5916): a view of x, a split of x, a list element, a failing call into a `var`
+parameter (the caller's value kept), a loop over x.split() assigning x inside it, maps; ASan/UBSan
+clean, the same as Python. A closure reading the variable is rejected by the checker already. Found
+nothing.
+
 ## A split list whose empty last piece is dropped by testing the list is streamed too (Sonnet's brackets: 62 -> 26 MB, Rust 27)
 
 `var lines = text.split("\n")`, then `if lines.len > 0 and lines[lines.len - 1].len == 0:
