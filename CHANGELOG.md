@@ -7,6 +7,26 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## s.split() on whitespace finds words a 16-byte block at a time (2M numbers: 0.124G -> 0.050G cycles; Rust 0.071G)
+
+`s.split()` into a list, and `for w in s.split()`, stepped from word to word with two vector scans
+(the whitespace, then the word), a new 16-byte load at each, which for short words is more work than
+the bytes. vu_ws_next (rt/runtime.c) takes one mask of a block's whitespace (NEON: 4 bits a lane;
+SSE2 and plain C: 1) and its changes from the lane before, which are the words' starts and ends, a
+set lane at a time; the last 15 bytes one at a time. The state holds no pointer: each call is given
+the text, as vu_split_view is, which stays for separators.
+
+| bench/llm, one thread | before | after | Rust |
+|---|---|---|---|
+| s.split() of 2M numbers (12.9 MB) | 0.124G cycles | 0.050G | 0.071G |
+| topo (Opus / Sonnet / Haiku) | 0.274 / 0.290 / 0.302G | 0.201 / 0.221 / 0.233G | 0.259G |
+| dijkstra (Opus) | 0.316G | 0.191G | 0.350G |
+
+Test 5911: texts of 0 to 69 bytes of the six whitespace bytes, letters, UTF-8, 0x1f and U+0085 (not
+whitespace in Vu), words across block edges, into a list and in a for loop, against Python's
+bytes.split; also run built without NEON (the 1-bit path), same output. The SSE2 path is checked by
+Linux CI only.
+
 ## Small constant loops inside other loops stay as written (Sonnet's life from bench/llm: -21%)
 
 The parser makes a loop whose body only adds to sums a parallel sum (parred_wrap, c1_front.vu),

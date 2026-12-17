@@ -3264,7 +3264,9 @@ fn split_let(var g: G, n: Node) -> Bool:
     if lookup(g, g.vars[sv].name) == sv and g.vars[sv].ty == lt:
       spare = sv
       init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
-  emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  # (on whitespace: vu_ws_next, the words a 16-byte block's mask at a time)
+  if sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  else: emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   if spare >= 0:
@@ -10046,7 +10048,9 @@ fn each_split(var g: G, n: Node) -> Bool:
     order_push(&g, sv)
     sep = "&" + sname
   let pos = tmp(&g)
-  emit(&g, "int64_t " + pos + " = 0;")
+  let wsit = sep == "NULL" and call.kids[0].name == "split"
+  if wsit: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
+  else: emit(&g, "int64_t " + pos + " = 0;")
   let before = snapshot(g)
   # (for i, w in s.split(): i counts the pieces)
   var pix = ""
@@ -10066,6 +10070,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   else:
     # (a piece is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
     if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
+    elif wsit: emit(&g, "vu_str " + pc + "; if (!vu_ws_next(&" + pos + ", &(" + rc + "), &" + pc + ")) break;")
     else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {lnc(n.line)})) break;")
     let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
     order_push(&g, pv)

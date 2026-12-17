@@ -1,0 +1,33 @@
+# attack: s.split() on whitespace a 16-byte block at a time (vu_ws_next): texts of 0 to 69 bytes of the six whitespace bytes, letters, UTF-8 and bytes that aren't whitespace in Vu (0x1f, U+0085), words across block edges, into a list and in a for loop; Python's bytes.split as the model
+# expect: output 3478 611613674 9842
+fn rnd(var x: Int) -> Int:
+  x = (x * 1103515245 + 12345) % 2147483648
+  return x >> 16
+
+fn main():
+  let alpha = [" ", "\t", "\n", "\r", chr(11), chr(12), "a", "b", "é", chr(31), chr(133)]
+  var x = 12345
+  var cnt = 0
+  var tot = 0
+  var fl = 0
+  for n in 0..70:
+    for rep in 0..6:
+      var s = ""
+      for i in 0..n:
+        if rep % 3 != 0:
+          let r = rnd(&x)
+          s += alpha[r % alpha.len]
+        elif rnd(&x) % 4 == 0:
+          let r = rnd(&x)
+          s += alpha[r % 2]
+        else:
+          s += "w"
+      let parts = s.split()
+      cnt += parts.len
+      var h = 0
+      for p in parts:
+        for i in 0..p.len: h = (h * 31 + int(p[i])) % 1000000007
+        h = (h * 31 + 124) % 1000000007
+      tot = (tot + h) % 1000000007
+      for p in s.split(): fl += p.len
+  print("{cnt} {tot} {fl}")
