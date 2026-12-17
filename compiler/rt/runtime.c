@@ -4406,6 +4406,21 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
+/* A piece of s as its place in it (spl_inline in the compiler): start << 32 | length when the start is
+   under 2^31 and the length under 2^32, else the start alone with the top bit set, the end found again
+   when it's asked for (vu_span_hi: a text of 2 GB or more) */
+static inline int64_t vu_span_pack(const vu_str *s, vu_str p) {
+    uint64_t a = p.data && s->data ? (uint64_t)(p.data - s->data) : 0;
+    if (a < ((uint64_t)1 << 31) && (uint64_t)p.len < ((uint64_t)1 << 32)) return (int64_t)(a << 32 | (uint64_t)p.len);
+    return (int64_t)(a | ((uint64_t)1 << 63));
+}
+static inline int64_t vu_span_lo(int64_t x) { return x >= 0 ? (int64_t)((uint64_t)x >> 32) : (int64_t)((uint64_t)x & INT64_MAX); }
+static inline int64_t vu_span_hi(const vu_str *s, const vu_str *sep, int64_t x) {
+    if (__builtin_expect(x >= 0, 1)) return (int64_t)((uint64_t)x >> 32) + (int64_t)((uint64_t)x & 0xffffffffu);
+    int64_t a = (int64_t)((uint64_t)x & INT64_MAX);
+    if (!sep) return vu_ws_skip(s->data, a, s->len, false);
+    return vu_split_end(s, sep, a);
+}
 /* A literal index needs only one field. Scan to the end on a
    miss so the bounds diagnostic still reports the exact list length. */
 static vu_str vu_split_at_view(const vu_str *s, const vu_str *sep, int64_t index, int line, int index_line) {

@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A split only indexed keeps its pieces' places, 8 bytes each, not the pieces (dijkstra 114 -> 68 MB, topo 94 -> 63); a slice passed to a function that only reads it is not copied
+
+`let t = text.split()` (or `.split(SEP)` with a literal) followed only by `t[e]` and `t.len`, with
+`text` not named again, now keeps each piece's place in the text as one Int (start << 32 | length,
+spans__make; a piece as a string is 24 bytes), and `t[e]` is the slice of the text it gives
+(spl_inline, c5_build.vu). `e` must be names, numbers and + - * (it's computed twice). A text of 2 GB
+or more keeps the starts only, each end found again when it's read (vu_span_hi). Every model's
+dijkstra and topo in bench/llm read their input that way; the tokens were most of their memory.
+
+And `f(s[a..b])` where f's parameter is a Str it only reads, s a local or parameter nothing else in the
+call names, reads the slice where it is (as a method's receiver already did) instead of copying it.
+Without it, num(t[i]) copied every token.
+
+| bench/llm (cycles, memory) | before | after | Rust |
+|---|---|---|---|
+| dijkstra Opus | 0.202G 114 MB | 0.185G 68 MB | 0.425G 55 MB |
+| dijkstra Haiku | 0.390G 117 MB | 0.375G 71 MB | 0.394G 55 MB |
+| topo Opus | 0.214G 94 MB | 0.206G 63 MB | 0.297G 44 MB |
+| topo Sonnet | 0.282G 84 MB | 0.278G 52 MB | 0.293G 44 MB |
+| topo Haiku | 0.269G 89 MB | 0.261G 58 MB | 0.280G 44 MB |
+
+(Sonnet's dijkstra: 115 -> 69 MB; its time is its algorithm's.)
+
+Attack: 5924 (whitespace and "," and "\n" splits, empty pieces, a piece returned and pieces kept in a
+list after the text is gone, slices of pieces passed to a function, against Python), 5925 (an index
+past the end: the same panic as the list). A parallel map over the places' slices (300,000 tokens)
+under TSan: clean, the same as Python. A text moved after the split keeps the list (not rewritten).
+Found: the first version copied every token passed to num() (Sonnet's topo 0.282G -> 0.317G), which
+the slice-argument change fixed. Not tested: the 2 GB path (a test would need a 2 GB text). Built with and without it (VU_WORKLOAD=off): vlint the same over 140 probes (-D all), vtsc's vtest 815/815, vgolint the same findings. Targeted 2134/2134, TSan run_mt 136/136.
+
 ## Fix: a split's pieces taken out of the list a loop consumes are copied (vgolint read no config file)
 
 `for l0 in src.split("\n"): var l = l0 + ""; ...; lines.push(l)` as a parallel map (which makes the
