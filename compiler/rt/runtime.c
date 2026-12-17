@@ -1246,6 +1246,22 @@ static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
     if ((uint64_t)s->hi - (uint64_t)s->lo < 4 * (uint64_t)trips) return false;
     return s->dup == 0 || (uint64_t)s->n * (uint64_t)s->n / (2 * (uint64_t)s->dup) >= (uint64_t)VU_PF_KEYS;
 }
+/* Whether a loop's lookups by the keys in a list (n elements at base, each key at off within its stride)
+   reach enough different keys to be worth fetching ahead: VU_PF_SAMPLE keys spread over the list,
+   counted as above. A big map whose lookups go to a few keys keeps those in cache, where the fetches
+   only cost (bench/intent/join with 1,000 keys of a 1M-key map: 12% more time). A short list isn't
+   sampled. */
+static inline bool vu_pf_lsmp(const void *base, size_t stride, size_t off, int64_t n) {
+    if (n < 4 * VU_PF_SAMPLE) return true;
+    vu_pf_smp s;
+    memset(&s, 0, sizeof s);
+    for (int64_t i = 0; i < VU_PF_SAMPLE; i++) {
+        uint64_t k;
+        memcpy(&k, (const char *)base + (size_t)(i * (n / VU_PF_SAMPLE)) * stride + off, sizeof k);
+        vu_pf_smp_add(&s, k);
+    }
+    return s.dup == 0 || (uint64_t)s.n * (uint64_t)s.n / (2 * (uint64_t)s.dup) >= (uint64_t)VU_PF_KEYS;
+}
 static inline uint8_t vu_byte(int64_t v, int line) {
     if (__builtin_expect((uint64_t)v > 255, 0)) vu_fail(line, "%lld does not fit in a Byte (0..255)", (long long)v);
     return (uint8_t)v;

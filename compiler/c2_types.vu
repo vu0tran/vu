@@ -510,6 +510,7 @@ type G:
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
   gpf_pre: {Int: Str} = {}  # statement id -> the C before it that fetches a loop's gathers ahead (gpf_plan)
   ipf_pre: {Int: Node} = {} # statement id -> the loop whose pass it starts: before it, the key 16 passes ahead is fetched (ins_prefetch)
+  lpf_pre: {Int: Str} = {}  # statement id -> before it, lookups' keys fetched ahead: "i m1 L1 m2 L2" (lpf_range)
   ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
   ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
   delta_counts: {Int: Str} = {}   # call id -> loop-local byte count state

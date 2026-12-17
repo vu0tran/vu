@@ -7,7 +7,7 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## Inserts keyed by a struct's field fetched ahead (distinct over scattered keys -26%)
+## Inserts and lookups keyed by a struct's field fetched ahead (distinct -26%, join -17% over scattered keys)
 
 ins_prefetch (c4_stmt.vu) fetches the bucket of the insert 16 passes ahead when a loop's map will
 be big. It took only keys computed from [Int] lists, so the commonest shape, a loop over a list of
@@ -26,8 +26,27 @@ output; 1,000 keys 0.135 G -> 0.137 G and 2M dense keys 0.214 G -> 0.215 G (the 
 plain copy). The test scaled 10 times (five insert loops over 6M rows, a list of structs and a
 column): 2.09 G -> 1.85 G for the whole program.
 
-Not done: lookups by a struct's field (`if row.key in m:`) are still fetched ahead only for [Int]
-lists (each_prefetch).
+Lookups too: each_prefetch fetched ahead only for an element loop over an [Int]. Now:
+
+- `for row in rows: if row.key in m:` over a list of structs (vu_mpff, rt/map_io.c: the key at its
+  offset in each element);
+- range loops, `for i in 0..xs.len: if xs[i] in m:` and the struct-of-arrays rewrite's `rows.key[i]`
+  (lpf_range: two copies chosen before the loop, as each_as_range does).
+
+Both new paths fetch only for a hashed table of 8 MB or more whose keys reach enough different
+entries: 1,024 keys sampled over the list (vu_pf_lsmp), as ins_prefetch samples inserts. Without the
+sample bench/intent/join with 1,000 keys of a 1M-key map took 12% more time (the keys stay in cache),
+and its 1M dense ids 28% more (a dense table, now never fetched for).
+
+Cycles, best of 3, same outputs: join (10M rows) scattered keys 0.647 G -> 0.536 G, dense 0.306 G ->
+0.293 G, 1,000 keys 0.27 G both; a list-of-structs lookup loop over 10M rows, 2M-key map, 0.69 G ->
+0.59 G, 1,000-key map 0.318 G both. bench/workloads: unchanged (within 1.2%).
+
+Attack round 2: 5940_lookup_prefetch_field (k in m, m[k] and m.get by fields of a list of structs and of
+columns, two maps by two fields, one map by two fields and a map changed in the loop, neither fetched,
+an empty list, a range loop over an [Int]), against Python and under the sanitizers. Findings: none.
+My own mistakes: the struct-of-arrays rewrite applies to every list of a struct type, so the test's
+list-of-structs case needed a type of its own to stay one.
 
 Attack round: 5939_ins_prefetch_column (a big map of scattered keys, counts, an insert under an if, a
 column pushed to in its own loop, a key past the end of a shorter column), checked against Python and
