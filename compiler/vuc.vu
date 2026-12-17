@@ -7907,11 +7907,13 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     g.vars[v].moved_line = line
     return "VU_MV(" + p.code + ")"
   # (a Str element of a list its for loop consumes, passed on at its last use in the loop's own body:
-  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu)
+  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu. A
+  # piece of a split made as views (split_let) is lent, cap -1: copied, as `+ ""` would, or it
+  # outlives the text it points into: vgolint's YAML lines, from y_init's split, did)
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):
     g.vars[v].state = "yes"
     g.vars[v].moved_line = line
-    return "VU_MV(" + p.code + ")"
+    return "vu_own_result(VU_MV(" + p.code + "))"
   # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
   # (a write to s.f made it), moved; else copied as before.
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and (str_last_use(g, v) or v == g.ret_mv):
@@ -15502,6 +15504,8 @@ fn b_copy(var g: G, e: Node) -> CT:
       if g.vars[cv].kind == "ref":
         g.vars[cv].state = "yes"
         g.vars[cv].moved_line = a.line
+        # (a lent piece of a split made as views: copied, move_place)
+        if t == "Str": return CT("vu_own_result(VU_MV(" + r.p.code + "))", t)
         return CT("VU_MV(" + r.p.code + ")", t)
       return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)

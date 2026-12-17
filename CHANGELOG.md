@@ -7,6 +7,21 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: a split's pieces taken out of the list a loop consumes are copied (vgolint read no config file)
+
+`for l0 in src.split("\n"): var l = l0 + ""; ...; lines.push(l)` as a parallel map (which makes the
+pieces first, as views into src: split_let) took each piece out of that list at its last use instead
+of copying it (move_place, b_copy: a consumed list's element). A view moved there is still a view: the
+list kept pieces pointing into src, freed when the function returned. vgolint's YAML reader (y_init)
+is that loop, so every `.golangci.yml` read from disk came out as garbage ("yaml: line 2: did not
+find expected key"); a literal, never freed, hid it in small tests. An element taken out is now
+`vu_own_result(VU_MV(x))`: a lent piece (cap -1) copied, anything else moved as before.
+
+vgolint with `version: "2"` and `linters: {default: none, enable: [gosmopolitan]}`: before, the YAML
+error; now the 2 findings the same linters give from flags. Test 5923 (four shapes: a parallel map's
+pieces, a named split consumed, copy() of a piece, whitespace pieces; ASan reports a use after free
+with the compiler before).
+
 ## Pipelines over a list's elements run in batches too (1.5M Str elements: 194 -> 82 MB, the lists themselves 72)
 
 The batches of the change before now cover a loop over a list's elements: each batch's calls over
