@@ -2835,6 +2835,13 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   var code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; vu_jp " + j + " = {{(" + c + ").data, (" + c + ").data, (" + c + ").data + (" + c + ").len, 0, {{0}}, {{0}}" + views + "}}; " + ct(g, t) + " " + v + " = {{0}}; bool " + ok + " = vu_jdec_" + mg(g, t) + "(&" + j + ", &" + v + "); " + r + ".bad = !vu_jdone(&" + j + ", " + ok + ", &" + r + ".err); if (!" + r + ".bad) " + r + ".val = " + v + "; "
   if not is_copy(g, t): code += "else if (" + ok + ") " + drop_code(g, t, v) + " "
   code += r + "; }})"
+  if e.id in g.bulk_json and tkind(g, t) == "list":
+    let plan = g.bulk_json[e.id].split("|")
+    let el = inner_of(t)
+    let schema = bulk_schema(g, el, plan[1])
+    if schema != "":
+      rep_note(&g, "stream JSON into a checked integer sum")
+      code = "(VU_BULK_JSON(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
   return bw_end(&g, a, b, code, rt)
 
 # vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of

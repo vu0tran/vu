@@ -1,0 +1,19 @@
+# attack: key identities change and insertion order remains observable across fresh maps
+# expect: output 193178488
+fn main():
+  var labels: [Str] = []
+  var weights: [Int] = []
+  for i in 0..2050:
+    labels.push("{i % 13}")
+    weights.push(i)
+  var answer = 0
+  let passes = arg(1, 8)
+  for k in 0..passes:
+    labels[k] = "new{k}"
+    var sums: {Str: Int} = {}
+    for i in 0..labels.len: sums[labels[i]] = sums.get(labels[i], 0) + weights[i]
+    var pos = 1
+    for _, v in sums:
+      answer += pos * v
+      pos += 1
+  print("{answer}")

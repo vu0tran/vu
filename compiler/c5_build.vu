@@ -6606,7 +6606,7 @@ fn check_cache(fs: Fs, path: Str) -> IncOpts:
   if me == "": return IncOpts({}, "", "", "")
   return IncOpts({}, "", path, "automatic-" + sha256(me).hex())
 
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float, inc: IncOpts, var keep: [Node], var keep_g: [G]) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, bulk: Bool, pf_on: Bool, os: Os, fin: Bool, fin_write: Bool, fin_time: Bool, t0: Float, inc: IncOpts, var keep: [Node], var keep_g: [G]) -> Str:
   # Locations pack the line into LOC_BITS bits (the file into the rest: see lnum).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -6685,6 +6685,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   let explain = check_report == "explain"
   if explain: check_report = ""
   g.workload_off = os.env("VU_WORKLOAD") == "off"
+  g.bulk_off = not bulk or g.workload_off or os.env("VU_BULK") == "off"
   g.rep_on = check_report == "on" or explain
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
@@ -6740,6 +6741,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       g2.file_caps = copy_strs(g.file_caps)
       g2.rep_on = explain
       g2.workload_off = g.workload_off
+      g2.bulk_off = g.bulk_off
       g2.pm_off = g.pm_off
       g2.pm_offk = g.pm_offk + ""
       g2.oc_off = g.oc_off
@@ -10410,8 +10412,18 @@ fn remove_dir(fs: Fs, d: Str):
   fs.remove(d) else 0
 
 # The C compiler's run: one file, or the parts of a split build.
-fn run_cc(fs: Fs, os: Os, split: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
+fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # Only a cache miss pays for calibration. The normal CPU command stays
+  # intact if the target compiler rejects anything in this program.
+  if auto_gpu and gpu_wins(fs, os, work):
+    # GCC still outlines the target pragma with -U_OPENMP. Only Vu's
+    # native worker pool supplies the host loop ABI for this translation.
+    var device = ["sh", "-c", "exec \"$@\" 2>/dev/null", "offload", "gcc", "-fopenmp", "-U_OPENMP", "-DVU_GPU"]
+    for i in 1..argl.len:
+      if argl[i] == "-mllvm" or argl[i - 1] == "-mllvm" or argl[i].startswith("-fbracket-depth="): continue
+      device.push(argl[i] + "")
+    if (os.run(device) else 1) == 0: return 0
   # (clang: the system headers every program includes, from a precompiled header kept in the cache)
   let pch = sys_pch(fs, os, argl, cfile)
   if pch != "":
@@ -10522,6 +10534,20 @@ fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
       if (n.endswith(".pch") or n.endswith(".h")) and not pch.endswith("/" + n) and not (base + ".h").endswith("/" + n): fs.remove(dir + "/" + n) else 0
   return pch
 
+# A normal build can use the OpenMP target backend on a native Linux
+# device. Test a fixed integer workload before switching compilers. No
+# shell interpolation of the temporary path, no execution of user code.
+fn gpu_wins(fs: Fs, os: Os, work: Str) -> Bool:
+  if not on_path(fs, os, "gcc") or not on_path(fs, os, "timeout"): return false
+  let c = work + "/offload.c"
+  let prog = work + "/offload"
+  fs.write(c, rt_gpu_probe()) else return false
+  let cmd = "exec >/dev/null 2>&1; timeout 10 gcc -O3 -march=native -fopenmp -std=gnu11 \"$1\" -o \"$2\" && timeout 5 \"$2\""
+  let rc = os.run(["sh", "-c", cmd, "probe", c, prog]) else 1
+  fs.remove(c) else 0
+  fs.remove(prog) else 0
+  return rc == 0
+
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
 fn prune_run_cache(fs: Fs, rdir: Str):
@@ -10534,6 +10560,7 @@ fn prune_run_cache(fs: Fs, rdir: Str):
     let lines = (fs.read(slot + ".key") else "").split("\n")
     if lines.len < 3 or not fs.exists(lines[1]):
       fs.remove(slot) else 0
+      fs.remove(slot + ".hot") else 0
       fs.remove(slot + ".key") else 0
       continue
     slots.push(slot)
@@ -10544,6 +10571,7 @@ fn prune_run_cache(fs: Fs, rdir: Str):
     for i in 0..slots.len:
       if slots[i] != "" and (k < 0 or times[i] < times[k]): k = i
     fs.remove(slots[k]) else 0
+    fs.remove(slots[k] + ".hot") else 0
     fs.remove(slots[k] + ".key") else 0
     slots[k] = ""
     left -= 1
@@ -10840,6 +10868,23 @@ fn main(fs: Fs, os: Os):
   if index: report = "index"
   if caps: report = "caps"
   inc.mode = report + ""
+  # Give a repeatedly slow script the full optimizer on its next run.
+  # Only successful cache hits count. Compilation, including a cold cache,
+  # is outside the timing. The hint never authorizes reuse of a binary.
+  var run_dir = ""
+  var run_abs = path + ""
+  var hot_slot = ""
+  var hot_key = ""
+  if cmd == "run" and os.env("VU_CACHE") == "" and os.env("VU_RUN_CACHE") != "off" and not wasm:
+    var home = os.env("XDG_CACHE_HOME")
+    if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+    if home != "":
+      run_dir = home + "/vu/run"
+      if not run_abs.startswith("/"): run_abs = (os.output(["pwd"]) else "").strip() + "/" + path
+      if argv[2] == path and os.env("VU_QUICK_OPT") == "" and (src.find("for ", 0) >= 0 or src.find("while ", 0) >= 0):
+        hot_slot = run_dir + "/" + sha256(run_abs + "\nquick\n" + os.env("CC")).hex()[0..32]
+        hot_key = sha256(src).hex()
+        if (fs.read(hot_slot + ".hot") else "") == hot_key: release = true
   # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
   # (nor the parallel forms of loops: checking takes each loop as written, which the forms only copy;
   # a debug build has none either, as it has no parallel recursion: its C compiled quickly matters more)
@@ -10865,7 +10910,7 @@ fn main(fs: Fs, os: Os):
   # host parallel loops. The native thread pool has a different ABI.
   let gpu = os.env("VU_GPU") == "1" and not wasm and not lib and not lean and cmd != "check"
   let use_omp = gpu or os.env("VU_PAR_OMP") == "1"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), use_omp, memo_c, os.env("VU_PARMAP") == "off" or plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and not use_omp and os.env("VU_FJ") != "0", plain_check, lean, os.env("VU_PF") != "0", os, cmd == "check", checks or index or caps, timing, t0, inc, &keep, &keep_g)
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), use_omp, memo_c, os.env("VU_PARMAP") == "off" or plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and not use_omp and os.env("VU_FJ") != "0", plain_check, lean, not lean or (cmd == "run" and not debug), os.env("VU_PF") != "0", os, cmd == "check", checks or index or caps, timing, t0, inc, &keep, &keep_g)
   let t1 = os.clock()
   # (vu check has ended in compile_source, fin: every error comes from the front end, so stopping
   # there gives the full answer without gcc)
@@ -10929,6 +10974,12 @@ fn main(fs: Fs, os: Os):
   # unless asked for --release; `build` makes the optimized binary unless asked for --debug.
   let quick = (debug or (cmd == "run" and not release)) and not profile
   var cc = os.env("CC")
+  # Explicit toolchains and other targets stay put.
+  var auto_gpu = false
+  let plain_native = not lean and not use_omp and not has_ext and not split and not wasm and not lib and not static
+  if plain_native and cc == "" and os.env("VU_GPU") == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and not memo_instr:
+    if (fs.exists("/dev/nvidiactl") or fs.exists("/dev/kfd")) and csrc.find("/* vu-auto-device */\n#if defined(VU_GPU)", 0) >= 0:
+      auto_gpu = true
   if cc == "":
     cc = "cc"
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
@@ -11066,6 +11117,7 @@ fn main(fs: Fs, os: Os):
   if bits: argl.push("-DVU_BITS")
   # Target support requires an OpenMP-enabled compiler. Do not mix the
   # OpenMP and native pool ABIs, or affect ordinary CPU-only builds.
+  if auto_gpu: argl.push("-DVU_GPU_AUTO")
   if gpu and csrc.find("#pragma omp target teams", 0) >= 0:
     if not uses_par: argl.push("-fopenmp")
     argl.push("-DVU_GPU")
@@ -11174,58 +11226,58 @@ fn main(fs: Fs, os: Os):
   # ~/.cache/vu/run (or $XDG_CACHE_HOME/vu/run): running it again unchanged (a script with
   # #!/usr/bin/env -S vu run) skips the C compiler. VU_CACHE (a store of every build) takes its
   # place when set, and VU_RUN_CACHE=off turns it off.
-  if cmd == "run" and os.env("VU_CACHE") == "" and os.env("VU_RUN_CACHE") != "off" and not has_ext and not wasm:
-    var home = os.env("XDG_CACHE_HOME")
-    if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
-    if home != "":
-      let rdir = home + "/vu/run"
-      var abs = path + ""
-      if not abs.startswith("/"): abs = (os.output(["pwd"]) else "").strip() + "/" + path
-      var parts: [Str] = []
-      for a in argl:
-        if a != cfile and a != out: parts.push(a + "")
-      let slot = rdir + "/" + sha256(abs + "\n" + join(parts, "\n")).hex()[0..32]
-      let want = sha256(join(parts, "\n") + "\n" + os.env("CC") + "\n" + cpu_key(fs, os, parts) + csrc).hex()
-      let have = fs.read(slot + ".key") else ""
-      var code = -1
-      if have.split("\n")[0] == want and fs.exists(slot):
-        fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0   # (when it was last used)
-        var ra = [slot + ""]
-        for pa in prog_args: ra.push(pa)
-        clean_up(fs, work, temps)
-        code = os.run(ra) else 127
-        exit(code)
-      let rc0 = run_cc(fs, os, split, csrc, path, argl, cfile, out, work)
-      if rc0 == 0:
-        fs.mkdir(rdir) else 0
-        let tmpf = slot + "." + random_bytes(8).hex()
-        # (moved into the cache and run from there when it can be, not copied: macOS checks a new file
-        # the first time it runs, 0.15-0.25 s here, and a copy is a new file, checked again on the next
-        # run; the copy is for a cache on another volume)
-        # (-o names a binary to keep: that one stays where it is)
-        var runp = out + ""
-        var moved = false
-        var junk = ""
-        if out.startswith(work + "/"):
-          match fs.rename(out, tmpf):
-            ok: moved = true
-            err(e): moved = false
-        if moved or (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
-          match fs.rename(tmpf, slot):
-            ok:
-              if moved: runp = slot + ""
-            err(e):
-              if moved:
-                runp = tmpf + ""
-                junk = tmpf + ""
-          fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
-          prune_run_cache(fs, rdir)
-        var ra = [runp]
-        for pa in prog_args: ra.push(pa)
-        code = os.run(ra) else 127
-        if junk != "": fs.remove(junk) else 0
-        clean_up(fs, work, temps)
-        exit(code)
+  if run_dir != "" and not has_ext:
+    let rdir = run_dir
+    let abs = run_abs
+    var parts: [Str] = []
+    for a in argl:
+      if a != cfile and a != out: parts.push(a + "")
+    var slot = rdir + "/" + sha256(abs + "\n" + join(parts, "\n")).hex()[0..32]
+    if quick and hot_slot != "": slot = hot_slot + ""
+    let want = sha256(join(parts, "\n") + "\n" + os.env("CC") + "\n" + cpu_key(fs, os, parts) + csrc).hex()
+    let have = fs.read(slot + ".key") else ""
+    var code = -1
+    if have.split("\n")[0] == want and fs.exists(slot):
+      fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0   # (when it was last used)
+      var ra = [slot + ""]
+      for pa in prog_args: ra.push(pa)
+      clean_up(fs, work, temps)
+      let started = os.clock()
+      code = os.run(ra) else 127
+      if quick and hot_slot != "" and code == 0 and os.clock() - started >= 1.0:
+        fs.write(hot_slot + ".hot", hot_key) else 0
+      exit(code)
+    let rc0 = run_cc(fs, os, split, auto_gpu, csrc, path, argl, cfile, out, work)
+    if rc0 == 0:
+      fs.mkdir(rdir) else 0
+      let tmpf = slot + "." + random_bytes(8).hex()
+      # (moved into the cache and run from there when it can be, not copied: macOS checks a new file
+      # the first time it runs, 0.15-0.25 s here, and a copy is a new file, checked again on the next
+      # run; the copy is for a cache on another volume)
+      # (-o names a binary to keep: that one stays where it is)
+      var runp = out + ""
+      var moved = false
+      var junk = ""
+      if out.startswith(work + "/"):
+        match fs.rename(out, tmpf):
+          ok: moved = true
+          err(e): moved = false
+      if moved or (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
+        match fs.rename(tmpf, slot):
+          ok:
+            if moved: runp = slot + ""
+          err(e):
+            if moved:
+              runp = tmpf + ""
+              junk = tmpf + ""
+        fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
+        prune_run_cache(fs, rdir)
+      var ra = [runp]
+      for pa in prog_args: ra.push(pa)
+      code = os.run(ra) else 127
+      if junk != "": fs.remove(junk) else 0
+      clean_up(fs, work, temps)
+      exit(code)
   if pgo_runs.len > 0:
     # (not kept in VU_CACHE: the binary depends on what the training runs did)
     let why = pgo_build(fs, os, argl, cfile, out, work, pgo_runs)
@@ -11264,7 +11316,7 @@ fn main(fs: Fs, os: Os):
       else: rc = -1
   if rc == -1:
     if key != "" and not dev: fs.remove(out) else 0
-    rc = run_cc(fs, os, split, csrc, path, argl, cfile, out, work)
+    rc = run_cc(fs, os, split, auto_gpu, csrc, path, argl, cfile, out, work)
     if rc == 0 and key != "" and not dev:   # (-o /dev/null: nothing to keep)
       fs.mkdir(cache) else 0
       let tmpf = cache + "/." + key + "." + random_bytes(8).hex()

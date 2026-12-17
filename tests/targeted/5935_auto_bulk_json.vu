@@ -1,0 +1,28 @@
+# attack: a starting sum, a second reader, noncanonical fields and trailing errors
+# expect: output -49 -19 5 -1
+type Reading:
+  value: Int
+
+fn total(text: Str) -> Int throws:
+  var s = 8
+  let items = from_json(text, [Int])?
+  for i in items: s += i
+  return s
+
+fn keep(text: Str) -> Int throws:
+  var s = 0
+  let items = from_json(text, [Int])?
+  for i in items: s += i
+  return s + items.len
+
+fn fields(text: Str) -> Int throws:
+  var s = 8
+  let rows = from_json(text, [Reading])?
+  for item in rows: s += item.value
+  return s
+
+fn main() throws:
+  let a = "[-20,-19,-18,-17,-16,-15,-14,-13,-12,-11,-10,-9,-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]"
+  let b = "[{{\"value\":2}}, {{\"value\":-9}},{{\"other\":1,\"value\":4}}]"
+  let bad = total(a + "x") else -1
+  print("{total(a)?} {keep(a)?} {fields(b)?} {bad}")
