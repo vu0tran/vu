@@ -7,6 +7,52 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Small constant loops inside other loops stay as written (Sonnet's life from bench/llm: -21%)
+
+The parser makes a loop whose body only adds to sums a parallel sum (parred_wrap, c1_front.vu),
+nested or not. Sonnet's life counts each cell's neighbours with `for dr in 0..3: for dc in 0..3:`,
+and the wrapper around that sum of 8 ran on every pass of the loops around it. A loop inside
+another with a constant count of at most 16 (`for i in 0..3`, `for d in [a, b, c, d]`) now stays as
+written (small_nested; the parser counts the loops around a statement): the loops around it are the
+ones worth spreading over the threads.
+
+| | before | after |
+|---|---|---|
+| bench/llm/v2_vu_sonnet/life.vu, one thread | 0.243G cycles | 0.192G |
+| same, all cores | 104 ms | 65 ms |
+
+Eight programs of bench/mem, lib, workloads, design, examples, round4 and llm change their C; the
+others measured within 1.3% (mandelbrot, render, mbt, Haiku's dijkstra and topo), outputs the same.
+Test 5910: a 3x3 neighbour sum and a sum over a 4-element literal inside two loops, against Python.
+
+bench/llm again, all three models' programs on large inputs against Rust (one thread), after the
+rounds above: Vu ahead on wordfreq, csvsum, lru and brackets for all three (0.36x to 0.91x), roman
+for two (0.83x, 0.89x; Opus's 1.21x); behind on topo (1.12x to 1.22x) and life (1.31x to 1.38x,
+mostly index checks). Sonnet's dijkstra (564x) scans every node for the nearest each round, O(n^2),
+and Opus's bst walks the tree for its height: their algorithms, not Vu's code.
+
+## lines_of(text) helpers are written in place, so their lines stay views (lru from bench/llm: 183 -> 115 MB)
+
+The programs in bench/llm read their input with a helper: `fn lines_of(text: Str) -> [Str]` whose
+body is `var ls = text.split("\n")`, a truncate of the empty last line, and `return ls`. Returned, the
+pieces had to be copied: every line of the input. A function of that shape (one read-only Str
+parameter p, returning [Str]; `var l = p.split(...)`, then statements naming only p and l, then
+`return l`) is now written in place at `let x = f(a)`, a a variable, before the checker runs
+(lsh_inline, c5_build.vu): p read as a, l as x, ids new. The split is then the caller's own, and its
+pieces stay views of a under the var split rules (copied just before a changes).
+
+| | before | after | Rust |
+|---|---|---|---|
+| lru (bench/llm, 3M commands), peak | 183 MB | 115 MB | 46 MB |
+| same, cycles | 0.741G | 0.733G | 1.69G |
+
+The rest is the input itself (44 MB) and 24 bytes a line for the list of views; Rust's reads the
+lines one at a time. Attack rounds: the first found the error for an argument of the wrong type
+changed (".split() is a Str method; this is Int" for "expected Str, found Int"); the split written
+in place now reports as the call did. Tests 5908 (empty and unterminated texts, calls in loops and
+nested blocks, the caller's variable named as the helper's local, the result passed on, the text
+replaced, the helper inside an expression; Python model) and 5909 (the error).
+
 ## A var split list keeps its pieces as views (3M lines: 183 -> 114 MB, 17% fewer cycles)
 
 `let parts = s.split(...)` held views into s (copied just before s changes, split_let); a `var`

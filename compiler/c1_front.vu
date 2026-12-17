@@ -39,6 +39,7 @@ type Parser:
   # top-level functions' bodies an incremental check never reads: the bodies of its ordinary
   # (non-generic) top-level functions are skipped, not parsed: parse_fn)
   skel: Bool = false
+  loops: Int = 0   # for loops being parsed around the current statement (small_nested)
   # (the bodies skipped: the lines of their INDENT and DEDENT, two numbers each (file line numbers))
   skipped: [Int] = []
   named_fns: [Int] = []
@@ -1936,6 +1937,15 @@ fn parse_block(var p: Parser) -> Node:
   p.depth -= 1
   return b
 
+# A loop inside another with a small constant count (for dr in 0..3, for d in [a, b, c, d]): never
+# made a parallel form, since the loops around it are the ones worth spreading over the threads, and
+# its wrapper made every pass of them dearer (bench/llm life by Sonnet, a 3x3 neighbour sum: 0.240G
+# cycles on one thread against 0.196G, and slower on all ten).
+fn small_nested(n: Node) -> Bool:
+  if n.k == "range" and n.kids.len == 3 and n.kids[0].k == "int" and n.kids[1].k == "int" and not n.kids[0].big and not n.kids[1].big: return n.kids[1].ival - n.kids[0].ival <= 16
+  if n.k == "each" and n.kids.len == 2 and n.kids[0].k == "list": return n.kids[0].kids.len <= 16
+  return false
+
 fn parse_stmt(var p: Parser) -> Node:
   if p.dead: return blank_node()
   let t = peek(p, 0)
@@ -1951,8 +1961,10 @@ fn parse_stmt(var p: Parser) -> Node:
     w.kids.push(body)
     return w
   if t.k == "kw" and t.v == "for":
+    p.loops += 1
     let fl = parse_for(&p)
-    if p.plain or p.dead: return fl
+    p.loops -= 1
+    if p.plain or p.dead or (p.loops > 0 and small_nested(fl)): return fl
     let pw = parmap_wrap(&p, fl)
     return par_wrap(&p, pw)
   if t.k == "kw" and t.v == "match": return parse_match(&p)

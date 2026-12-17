@@ -1,0 +1,24 @@
+# attack: small constant loops inside others (a 3x3 neighbour sum, for d in [1, 2, 4, 8]) left as written, not made parallel sums: the sums and the max as before
+# expect: output 28800 2
+fn main():
+  let h = arg(1, 30)
+  let w = arg(2, 40)
+  var g = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w:
+      if (r * 7 + c * 3) % 5 == 0: g[r * w + c] = 1
+  var tot = 0
+  var mx = 0
+  for r in 0..h:
+    for c in 0..w:
+      var cnt = 0
+      for dr in 0..3:
+        for dc in 0..3:
+          if dr == 1 and dc == 1:
+            continue
+          cnt += g[((r + dr - 1 + h) % h) * w + (c + dc - 1 + w) % w]
+      var s = 0
+      for d in [1, 2, 4, 8]: s += d * cnt
+      tot += s
+      mx = max(mx, cnt)
+  print("{tot} {mx}")
