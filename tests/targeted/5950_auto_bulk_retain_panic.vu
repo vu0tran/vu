@@ -1,0 +1,15 @@
+# attack: the most negative score must still fail when a negated sort key keeps one row
+# expect: panic integer overflow
+type Entry:
+  k: Int
+
+fn next(var i: Int) -> Entry:
+  i += 1
+  return Entry(-9223372036854775807 - 1 if i == 999 else i)
+
+fn main():
+  var input: [Entry] = []
+  var step = 0
+  for i in 0..5000: input.push(next(&step))
+  input.sort(key: fn(r) => -r.k)
+  print("{input[0].k}")

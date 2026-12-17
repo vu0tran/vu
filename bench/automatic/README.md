@@ -6,7 +6,7 @@ Build the compiler once with `compiler/build.sh`. From the repository root run
 python3 bench/automatic/compare.py
 python3 bench/lib/bench.py -n 5 lines wordfreq textops sort strings numfmt json intmap idmap
 for job in topk distinct groupsum; do
-  python3 bench/intent/run.py "$job" 3000000 0
+  ROUNDS=11 python3 bench/intent/run.py "$job" 3000000 0
 done
 ```
 
@@ -28,16 +28,16 @@ decoding. It measures those implementations, without manual specialization.
 
 | Work | Size | Passes | Vu disabled | Vu default | Rust | Vu speedup over disabled |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Group by store | 100000 | 80 | 73.95 | 24.25 | 106.86 | 3.05× |
-| Sum single-field records | 100000 | 40 | 85.85 | 23.48 | 94.83 | 3.66× |
-| Matrix-vector products | 512 | 600 | 126.24 | 43.93 | 126.08 | 2.87× |
-| Build and traverse adjacency lists | 400000 | 1 | 19.08 | 17.52 | 25.64 | 1.09× |
-| Byte substitution | 100003 | 2001 | 70.83 | 17.02 | 70.76 | 4.16× |
-| Sum mixed order records | 100000 | 20 | 78.16 | 41.91 | 207.68 | 1.86× |
+| Group by store | 100000 | 80 | 68.86 | 22.18 | 101.32 | 3.10× |
+| Sum single-field records | 100000 | 40 | 86.36 | 22.42 | 91.53 | 3.85× |
+| Matrix-vector products | 512 | 600 | 117.59 | 40.23 | 117.95 | 2.92× |
+| Build and traverse adjacency lists | 400000 | 1 | 18.33 | 16.59 | 24.47 | 1.11× |
+| Byte substitution | 100003 | 2001 | 67.61 | 15.93 | 67.34 | 4.25× |
+| Sum mixed order records | 100000 | 20 | 74.05 | 39.10 | 192.61 | 1.89× |
 
 ## Existing programs
 
-Five alternating runs with plain Vu and Rust 1.85 at opt-level 3, native
+An earlier measurement used five alternating runs with plain Vu and Rust 1.85 at opt-level 3, native
 CPU, one codegen unit. These results measure the complete compiler and
 libraries. They cannot isolate what the new rewrites contributed.
 
@@ -54,14 +54,40 @@ libraries. They cannot isolate what the new rewrites contributed.
 | idmap | 41 | 238 | 94 |
 
 The intent tests use the plain Vu sources, 3 million rows, 1,000 possible
-keys and five rounds. The faster Rust variant uses a heap for top-k or
+keys and eleven rounds. The faster Rust variant uses a heap for top-k or
 FxHash for maps. The hand-tuned C references use `cc -O3 -mcpu=native`.
 
 | bench/intent | Vu | Rust | Faster Rust variant | Hand-tuned C |
 | --- | ---: | ---: | ---: | ---: |
-| topk | 16 | 40 | 17 | 14 |
-| distinct | 17 | 34 | 18 | 15 |
-| groupsum | 15 | 36 | 19 | 14 |
+| topk | 7 | 38 | 16 | 14 |
+| distinct | 8 | 34 | 18 | 15 |
+| groupsum | 11 | 37 | 19 | 15 |
+
+The plain Vu programs used 1–2 MB of resident memory, compared with
+47 MB for these C programs. Vu can discard each input record as it
+is produced. These are end-to-end times. Subtracting the time to build
+a list would give misleading results when the list never exists.
+
+### Wider key ranges
+
+The following medians come from 21 rounds of direct process timing on
+the same Mac, alternating order, with each result checked against C.
+Build the unchanged `bench/intent/NAME.vu` with and without `VU_BULK=off`,
+and `NAME_best.c` with `cc -O3 -mcpu=native`. Pass the row count and
+mode to each executable. Mode 1 has two million possible nearby keys.
+Mode 2 spreads the same number across 44 bits. The one-million-row
+grouped sum previously regressed about 4% with the first binning pass.
+The two larger grouped sums here still lose to C.
+
+| Program | Rows | Mode | Vu disabled | Vu default | C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| groupsum | 1000000 | 1 | 33.75 | 14.16 | 16.11 |
+| groupsum | 3000000 | 1 | 56.15 | 36.06 | 25.87 |
+| groupsum | 3000000 | 2 | 75.53 | 59.38 | 54.29 |
+| distinct | 3000000 | 1 | 31.60 | 7.09 | 13.24 |
+| distinct | 3000000 | 2 | 66.15 | 17.43 | 20.85 |
+| topk | 3000000 | 1 | 46.33 | 6.63 | 12.41 |
+| topk | 3000000 | 2 | 46.11 | 7.08 | 12.47 |
 
 ## What runs automatically
 
@@ -73,9 +99,29 @@ loops where eligible. The compiler also recognizes the loops above.
 distribution and runtime guards can still select the original path.
 See [the device probe](../next/README.md) for the GPU policy.
 
-A successful slow cached plain `vu run` can promote a loop-containing script
-on its next invocation. No user program is replayed to collect a profile.
-Explicit `--pgo` and `--memo-train` training runs can repeat side effects.
-Debugging, sanitizers and target overrides remain explicit.
-`VU_SYSLIBS=1` binds to implementation details of macOS and can make
-a binary fail on another OS release, so portable builds keep libSystem.
+### Compiler controls
+
+| Control | Ordinary behavior |
+| --- | --- |
+| `--release` | Native builds are optimized. A successful plain script execution of at least a second can promote the next invocation. |
+| `--pgo` | Repeated slow single-threaded scripts can collect compiler counters on one real invocation when the tools are available. |
+| `--memo-train`, `--memo-use` | Optimized builds infer caches. Eligible single-file scripts with expensive pure functions and no existing automatic cache can also learn from measured repeats. |
+| `--malloc` | Scripts that generate allocation-heavy operations can try the system allocator. |
+| `VU_CACHE` | Plain native builds can reuse a measured winner or a previous build. Copies are verified before use. Explicit cache directories retain their own behavior. |
+| CPU, layouts, parallelism | Native CPU selection, bit packing, loop thresholds, split compilation and eligible device probes already run automatically. |
+
+The tuning decision uses three steady cached optimized invocations with
+the same argument digest and a median of at least 250 ms. Each candidate
+gets one warm-up and three measurements. The slowest timed sample must be
+within 1.5× of the fastest, and the median must improve by more than 5%.
+The inputs on stdin, files, CPU load and wait times can change. Choices
+are heuristics. Compilation and profiling cost extra and a trial can lose.
+No extra invocation is made. User arguments are passed as an argument vector.
+`VU_RUN_CACHE=off` skips this feedback and both automatic binary caches.
+
+Explicit `--pgo` and `--memo-train` training commands can repeat side
+effects. Diagnostic profiling writes reports. Debugging, sanitizers,
+training commands, profile exports, foreign targets and ABI choices
+stay explicit. `VU_SYSLIBS=1` binds to implementation details of macOS
+and can make a binary fail on another OS release, so ordinary builds
+keep libSystem.

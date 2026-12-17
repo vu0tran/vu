@@ -7,6 +7,48 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Streaming record producers and using feedback from real runs
+
+A fresh list of numeric records consumed only by a small sorted prefix,
+a distinct count or grouped sums can now disappear during production.
+A bounded heap preserves ties, and grouped updates keep first insertion
+order. A set used only for its length can count a bitmap and partition
+wide keys. The checked sum still fails after the producer completes.
+See [the measurements](bench/automatic/README.md) for commands,
+compiler choices, and cases where C is faster.
+
+On arm64 macOS, 11 rounds of the three original 3M-row, 1,000-key
+programs gave 7, 8 and 11 ms for top 100, distinct and grouped sums.
+The fastest Rust variants measured 16, 18 and 19 ms, and hand-tuned C
+14, 15 and 15 ms. The 1M-row grouped sum with 2M possible keys previously
+lost about 4%. In 21 alternating runs it took 14.16 ms here, 33.75 ms
+with the rewrites disabled and 16.11 ms in C. At 3M rows with 2M keys
+C still led for grouped sums in both distributions.
+
+A slow plain script can promote even on its first successful execution.
+Repeated slow optimized invocations with matching arguments can measure
+an allocator change, memoization or profile guidance. Each invocation
+runs user code once. An ordinary native build can copy a verified
+winner or reuse a verified previous build. An explicit training command
+retains its previous behavior.
+
+The first round missed a named sort key. Grouping sparse inputs into an
+ordinary map was slower on large tables. Added bounded presizing, batched
+prefetch and a count-only partition path. The next round found a cold
+executable launch dominating the timing of a fast candidate. On a
+parallel arithmetic loop shared profile counters took almost 48 seconds
+for a trial including compilation. Exclude the first launch from timing
+and restrict live compiler counters to single-threaded builds. A repeat
+of that synthetic Float loop picked a memoized version after observing
+387 ms and 6.8 ms medians of user execution. Training itself took 3.7 s.
+
+The final round found no discrepancy in tests 5946–5952 or 464 generated
+size, ordering and key combinations compared with the rewrite disabled,
+including both address-sanitized builds. GCC 14 audited the generated C.
+Checked literal argument passing, stdin, one write per request, nonzero
+exit, failed training, cache damage and isolation of memo profiles.
+A trial can still cost more than it saves on a changing workload.
+
 ## Inferring a sorted prefix, clustered groups and record sums
 
 A local numeric sort followed only by bounded reads can use the stable

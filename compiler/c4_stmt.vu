@@ -979,6 +979,8 @@ fn stmts(var g: G, b: Node) -> Bool:
         any = true
       pf_cs.push(c)
     if not any: pf_cs = []
+  var pending_sink = RowSink()
+  var folded = -1
   var edge_drop = ""
   var edge_end = -1
   var streamed = -1
@@ -1047,11 +1049,14 @@ fn stmts(var g: G, b: Node) -> Bool:
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
     let bulk = not g.bulk_off and not g.par_on and not st.is_par
+    var sink = RowSink()
+    if bulk and i + 1 < b.kids.len and (st.k == "range" or (st.k == "if" and st.op == "parmap")):
+      sink = row_sink(&g, b, i)
     var decode = 0
     if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
     hoist_tries(&g, st)
     var guard = ""
-    if bulk and (st.k == "range" or st.k == "each"):
+    if bulk and i != folded and (st.k == "range" or st.k == "each"):
       guard = dense_group(g, b, i)
       if guard != "": pm_note(&g, st.line, "aggregate clustered Int keys in first-seen order")
       else: guard = bulk_guard(&g, st)
@@ -1097,6 +1102,15 @@ fn stmts(var g: G, b: Node) -> Bool:
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
     if guard != "": close(&g)
+    if pending_sink.dest != "":
+      let dst = var_lv(g, lookup(g, pending_sink.dest))
+      emit(&g, replace_all(pending_sink.put, "@MAP@", dst))
+      pending_sink = RowSink()
+      folded = i + 1   # still check the original loop on the now-empty list
+    if sink.push_id != 0:
+      g.row_push.remove(sink.push_id)
+      if sink.finish != "": emit(&g, sink.finish)
+      if sink.dest != "": pending_sink = sink
     if decode != 0: g.bulk_json.remove(decode)
     if i == edge_end: emit(&g, edge_drop)
     if i == promote:
@@ -7614,6 +7628,7 @@ fn push_fusable(g: G, n: Node) -> Str:
   let at = push_at(b)
   if at < 0: return ""
   let c = b.kids[at].kids[0]
+  if g.row_push.len > 0 and c.id in g.row_push: return ""
   let recv = c.kids[0].kids[0]
   let x = root_name_node(recv)
   let v = lookup(g, x)
@@ -12019,6 +12034,7 @@ fn presize(var g: G, n: Node, body: Node, trips: Str, skip: Str):
     let st = body.kids[i]
     if pz_leaves(st): return
     if not pz_push(st): continue
+    if g.row_push.len > 0 and st.kids[0].id in g.row_push: continue
     let k = pz_key(st.kids[0].kids[0].kids[0])
     var found = false
     for j in 0..keys.len:

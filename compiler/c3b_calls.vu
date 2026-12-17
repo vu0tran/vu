@@ -742,6 +742,9 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  if g.row_push.len > 0 and e.id in g.row_push:
+    let sink = replace_all(g.row_push[e.id], "@LIST@", p.code)
+    return CT("({{ " + ct(g, inner_of(p.ty)) + " vu_row = " + code + "; " + sink + " }})", "~void")
   if p.is_name and g.vars[p.root].nlw != "":
     # (an [Int] kept narrow: the push returns its width, which a value that doesn't fit changes)
     let w = nl_wv(g, p.root)

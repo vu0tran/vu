@@ -29,8 +29,8 @@ for mode in ['off', 'default']:
     bulk.append(exe)
     # Existing programs exercise both struct layouts and the heap without
     # any use of the data module. Check actual call sites, not definitions.
-    for name, call in [('topk', '; vu_sort_prefix(('), ('distinct', 'if (!(VU_BULK_DENSE('),
-                       ('groupsum', 'if (!(VU_BULK_DENSE(')]:
+    for name, call in [('topk', 'vu_pick_slot(&'), ('distinct', 'VU_COUNT_ROW(_'),
+                       ('groupsum', 'VU_FOLD_ROW(_')]:
         path = src.parents[1] / 'bench' / 'intent' / (name + '.vu')
         emitted = Path(work) / (name + '.c')
         subprocess.run(VU + ['build', str(path), '--emit-c', str(emitted), '-o', str(emitted) + '.bin'],

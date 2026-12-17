@@ -296,6 +296,9 @@ echo '  print("edited")' >> "$work/hot.vu"
 out=$(XDG_CACHE_HOME="$work/hot" $VU run "$work/hot.vu" 2>&1)
 [ "$out" = $'0\nedited' ] && grep -q -- '-O1' "$work/cc.log"; check "run: a source edit clears the speed hint" $? "out=[$out] cc=$(cat "$work/cc.log")"
 
+out=$(python3 "$PWD/run_auto_tuning.py" "$VU" 2>&1)
+check "run and build: automatic feedback, one invocation, verified cache" $? "$out"
+
 # vu run keeps each program's binary (in $XDG_CACHE_HOME/vu/run): a second run calls no C compiler,
 # an edit rebuilds, and VU_RUN_CACHE=off always builds
 printf 'fn main():\n  print("one")\n' > "$work/sc.vu"

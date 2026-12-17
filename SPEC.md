@@ -1851,6 +1851,15 @@ require the full sort. A loop that groups or counts distinct Int keys
 in a fresh map can use a temporary array when the keys are clustered.
 Map iteration still follows first insertion order.
 
+When a loop fills a fresh list of numeric records and only a small
+sorted prefix is needed, the compiler can keep just the best rows as
+they arrive. A loop that only groups the rows can update the groups
+directly. If a set of Int keys is only counted, Vu can use a bitmap
+and count sparse keys in separate partitions. The producer still runs
+once, in order. Checked sums still report overflow after the producer
+has finished. Reading other rows, asking for the original list length,
+or observing the map's entries can require more storage.
+
 Ordinary loops can also use a SIMD shuffle for a 16-byte lookup table,
 share string map entry indices across repeated grouping passes, build a
 temporary adjacency list in a single edge buffer for a final read-only walk,
@@ -2224,18 +2233,32 @@ vu new api NAME             # a JSON API on PostgreSQL with accounts and session
 vu lsp                      # a language server for editors (diagnostics, formatting, hover, definition, completion)
 ```
 
-Plain `vu run` starts with a quick build. For a script containing a loop,
-a successful cached run taking at least one second of wall time promotes
-later invocations to the optimized build. The hint is local to the run cache
-and the main source text. Dependencies still go through normal compilation
-and cache validation. Each invocation runs the program once. Use `--debug`
-to keep quick-build panic traces, or `--release` to optimize immediately.
+Plain `vu run` starts with a quick build. A successful execution taking
+at least a second of wall time can promote the next run to an optimized
+build. Waiting for I/O counts. Editing the main source clears the hint.
+Use `--debug` for quick-build panic traces or `--release` to optimize
+immediately.
 
-`vu run` keeps each program's binary (in `$XDG_CACHE_HOME/vu/run`, or `~/.cache/vu/run`), so running
-it again, unchanged and with the same options, starts it without the C compiler: a script that
-takes 234 ms the first time takes 9 ms after (measured on Linux x86-64). A change to the program or
-a module it imports builds it again. It keeps the 64 programs used last and forgets one whose file
-is gone; `VU_RUN_CACHE=off` builds every time.
+For an ordinary native script, three steady cached optimized runs with
+the same arguments and median time at least 250 ms can trigger a trial.
+Vu can measure repeated pure calls, use compiler counters for a
+single-threaded program, or try the system allocator. Each `vu run` runs
+the program once. A trial may cost extra compilation and execution time.
+A new executable gets one warm-up invocation and three timed invocations,
+all requested by the caller. A steady median more than 5% faster wins.
+This is a heuristic. The same arguments can read different data.
+
+The run cache keeps up to 64 programs in `$XDG_CACHE_HOME/vu/run` or
+`~/.cache/vu/run`. Tuning stores an argument digest, timings and native
+executables. Counter and memo profiles use a temporary directory. A plain
+`vu build` can copy a verified winner or reuse a previous build from
+the adjacent `build` cache. It does not run your program to optimize it.
+The generated C, options, host CPU and compiler version must match.
+Custom compilers, external C, package manifests, split builds and
+instrumented builds bypass this tuning. `VU_RUN_CACHE=off` disables
+both automatic caches. An explicit `VU_CACHE` selects a separate cache.
+Explicit `--pgo` and `--memo-train` still run the training commands you
+supply.
 
 Quick builds (`vu run`, `vu build --debug`) use clang when it's installed and `CC` isn't set: it
 compiles Vu's C about 3 times as fast as gcc. A build of a big program (more than about 6,000 lines

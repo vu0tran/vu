@@ -889,6 +889,57 @@ static inline @@VC@@ *vu_mslot_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ d, bool take) {
     }
     return vu_mslotx_@@M@@(m, k, d, take);
 }
+#ifdef VU_FOLD_@@M@@
+/* Once a fresh Int grouping map has seen thousands of mostly distinct
+   keys, avoid repeated full-table rebuilds. The row count is only a hint.
+   Cap the speculation, and keep all ordinary growth and collision checks. */
+static __attribute__((noinline)) bool vu_mplan_@@M@@(@@M@@ *m, int64_t trips, vu_key_batch **batch) {
+    if (m->dmode || m->sip || !m->nidx || m->nents != m->live) return false;
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    for (int64_t i = 0; i < m->nents; ++i) {
+        int64_t k = (int64_t)m->ents[m->ord[i]].key;
+        if (k < lo) lo = k;
+        if (k > hi) hi = k;
+    }
+    /* A tight, roughly zero-based interval. Reserve through the next
+       power of two. Late outliers follow the ordinary dense map policy. */
+    if (lo >= 0 && hi < 2097152 && lo <= hi / 16 && hi / 2 < trips) {
+        int64_t end = 1;
+        while (end <= hi) end *= 2;
+        m->dlo = 0;
+        m->dhi = end - 1;
+        m->dpeak = m->live;
+        vu_mtodense_@@M@@(m, INT64_MIN);
+        if (m->cap <= end) {
+            m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t),
+                (size_t)(end + 1) * sizeof(uint32_t), (size_t)m->live * sizeof(uint32_t));
+            m->cap = end + 1;
+        }
+        return true;
+    } else {
+        int64_t n = m->nidx;
+        int64_t want = trips > 2097152 ? 2097152 : trips;
+        while (n < want) n *= 2;
+        if (n > m->nidx) vu_mrehash_@@M@@(m, n, false);
+        *batch = calloc(1, sizeof(vu_key_batch));
+    }
+    return false;
+}
+
+static __attribute__((noinline)) void vu_mdrain_@@M@@(@@M@@ *m, vu_key_batch *b) {
+    for (int i = 0; i < b->used; ++i) {
+        if (i + 16 < b->used && !(m->dmode & 1)) vu_mpfw_@@M@@(m, b->keys[i + 16]);
+        @@VC@@ *p = vu_mslot_@@M@@(m, &b->keys[i], 0, false);
+        if (sizeof(*p) == sizeof(int64_t)) {
+            int64_t v;
+            if (__builtin_add_overflow((int64_t)*p, b->vals[i], &v)) b->overflow = true;
+            *p = v;
+        } else *p = true;
+    }
+    b->used = 0;
+}
+#endif
+
 VU_ONCE void vu_dropall_@@M@@(@@M@@ *p);
 #ifndef VU_PART
 VU_ONCE void vu_dropall_@@M@@(@@M@@ *p) {

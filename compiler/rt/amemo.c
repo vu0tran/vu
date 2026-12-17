@@ -198,8 +198,12 @@ static uint64_t vu_at_tick;   /* what reading the clock costs */
 static VU_TL uint64_t vu_at_over;   /* this thread's time spent instrumenting, so far */
 static VU_TL uint64_t vu_at_ncall;  /* this thread's instrumented calls, so far */
 VU_X28_VOID(static, vu_at_dump, (void), ()) {
+#ifdef VU_LIVE_MEMO
+    const char *path = VU_LIVE_MEMO;
+#else
     const char *path = getenv("VU_MEMO_PROFILE");
     if (!path || !*path) path = "vu-memo.profile";
+#endif
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
     pthread_mutex_lock(&vu_at_lock);

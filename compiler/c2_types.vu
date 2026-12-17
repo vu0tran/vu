@@ -232,6 +232,7 @@ type G:
   bulk_off: Bool = false
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
+  row_push: {Int: Str} = {}   # call id -> destination for a single-consumer record stream
   sort_keep: {Int: Int} = {}   # numeric key sort with only a bounded prefix observed
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
@@ -302,6 +303,7 @@ type G:
   cse: {Str: Str} = {}   # the current statement's repeated pure calls: "f(a,b)" -> its slot (cse_scan, c4_stmt.vu)
   memo_first: {Str: Bool} = {}
   memo_cg: {Str: [Str]} = {}     # the call graph memo_first_prepare made, for memo_pass   # recursions the default cache will take, not forked (memo_first_prepare)
+  live_memo: Bool = false   # expensive pure candidate outside the static picks
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_inv: {Str: [Int]} = {}   # a recursion cached by default within each outer call: the parameters its own calls pass on as they are, left out of the key (memo_inv_find)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime

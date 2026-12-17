@@ -1,0 +1,28 @@
+# attack: dense and sparse grouped keys with late extrema, reinsertion and noncommutative iteration
+# expect: output 7042868795891963447 2544738064152937539
+type Row:
+  k, val: Int
+
+fn row(var count: Int, mode: Int) -> Row:
+  let i = count
+  count += 1
+  var k = (i * 15731) % 262144 if mode == 0 else i *% -7046029254386353131
+  if i == 219750: k = 9223372036854775807
+  if i == 219795: k = (-9223372036854775807 - 1)
+  if i % 211 == 0: k = 13
+  return Row(k, i % 121)
+
+fn grouped(mode: Int) -> Int:
+  var count = 0
+  var rows: [Row] = []
+  for i in 0..220000: rows.push(row(&count, mode))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.val
+  sums.remove(13)
+  sums[13] = 3
+  var chk = 0
+  for k, v in sums: chk = (chk +% k) *% 31 +% v
+  return chk
+
+fn main():
+  print("{grouped(0)} {grouped(1)}")

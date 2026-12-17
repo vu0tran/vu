@@ -3401,6 +3401,224 @@ typedef struct {
     vu_ok; \
 })
 
+/* A local list with one grouping consumer need never hold its rows.
+   Fold the rows as they arrive, but defer a checked sum's overflow until
+   the original traversal. The producer may still fail or print first.
+   For small clusters reuse the ordered bins. A miss flushes them once
+   and continues directly in the map, without replaying the producer. */
+/* Wide random keys go to the regular map in order, a small batch
+   at a time so the next table probes can overlap earlier misses. */
+typedef struct {
+    int64_t keys[256], vals[256];
+    int used;
+    bool overflow;
+} vu_key_batch;
+#define VU_FOLD_M3_IntInt 1
+#define VU_FOLD_M3_IntBool 1
+typedef struct {
+    vu_bulk_bins *bins;
+    uint64_t base;
+    int used;
+    bool overflow, packed;
+    vu_key_batch *batch;
+    int64_t count, trips;
+} vu_row_fold;
+static inline vu_row_fold vu_fold_begin(int64_t n) {
+    return (vu_row_fold){.bins = n >= 8192 ? calloc(1, sizeof(vu_bulk_bins)) : NULL, .trips = n};
+}
+static inline bool vu_fold_bin(vu_row_fold *s, int64_t key, int64_t value, bool sum) {
+    if (!s->bins) return false;
+    if (!s->used) s->base = (uint64_t)key - 2048;
+    uint64_t ix = (uint64_t)key - s->base;
+    if (ix >= 4096) return false;
+    vu_bulk_bins *b = s->bins;
+    if (!b->seen[ix]) {
+        b->seen[ix] = 1;
+        b->order[s->used++] = (uint16_t)ix;
+    }
+    if (sum && __builtin_add_overflow(b->totals[ix], value, &b->totals[ix])) s->overflow = true;
+    return true;
+}
+#define VU_FOLD_FLUSH(S, MAP, SLOT, SUM) do { \
+    if ((S).bins) { \
+        for (int vu_j = 0; vu_j < (S).used; ++vu_j) { \
+            unsigned vu_ix = (S).bins->order[vu_j]; \
+            int64_t vu_k = (int64_t)((S).base + vu_ix); \
+            *SLOT(&(MAP), &vu_k, 0, false) = (SUM) ? (S).bins->totals[vu_ix] : 1; \
+        } \
+        free((S).bins); (S).bins = NULL; \
+    } \
+} while (0)
+#define VU_BATCH_ROW(S, MAP, KEY, VAL, DRAIN) do { \
+    vu_key_batch *vu_q = (S).batch; \
+    vu_q->keys[vu_q->used] = (KEY); \
+    vu_q->vals[vu_q->used++] = (VAL); \
+    if (vu_q->used == 256) DRAIN(&(MAP), vu_q); \
+} while (0)
+#define VU_END_BATCH(S, MAP, DRAIN, OVERFLOW) do { \
+    if ((S).batch) { \
+        DRAIN(&(MAP), (S).batch); \
+        (OVERFLOW) |= (S).batch->overflow; \
+        free((S).batch); \
+    } \
+} while (0)
+#define VU_FOLD_ROW(S, MAP, KEY, VAL, SUM, SLOT, PLAN, DRAIN) do { \
+    int64_t vu_key = (KEY), vu_value = (VAL); \
+    if (!vu_fold_bin(&(S), vu_key, vu_value, SUM)) { \
+        VU_FOLD_FLUSH(S, MAP, SLOT, SUM); \
+        if (++(S).count == 16384 && (MAP).live >= 12288 && (S).trips >= 65536) \
+            (S).packed = PLAN(&(MAP), (S).trips, &(S).batch); \
+        if ((S).batch) { VU_BATCH_ROW(S, MAP, vu_key, vu_value, DRAIN); break; } \
+        __typeof__(SLOT(&(MAP), &vu_key, 0, false)) vu_slot; \
+        bool vu_fresh = false; \
+        if ((S).packed && (uint64_t)vu_key < (uint64_t)(MAP).nidx) { \
+            uint64_t *vu_bits = (MAP).bits + 2 * ((uint64_t)vu_key >> 6); \
+            uint64_t vu_bit = UINT64_C(1) << (vu_key & 63); \
+            vu_fresh = !(vu_bits[0] & vu_bit); \
+            vu_bits[0] |= vu_bit; vu_bits[1] |= vu_bit; \
+            (MAP).ord[(MAP).live] = (uint32_t)vu_key; \
+            (MAP).live += vu_fresh; \
+            (MAP).dpeak = (MAP).nents = (MAP).live; \
+            vu_slot = (__typeof__(vu_slot))(void *)(MAP).dval + vu_key; \
+        } else { \
+            (S).packed = false; \
+            vu_slot = SLOT(&(MAP), &vu_key, 0, false); \
+        } \
+        if (SUM) { \
+            int64_t vu_next; \
+            if (__builtin_add_overflow(vu_fresh ? INT64_C(0) : (int64_t)*vu_slot, vu_value, &vu_next)) (S).overflow = true; \
+            *vu_slot = vu_next; \
+        } else *vu_slot = 1; \
+    } \
+} while (0)
+
+/* Distinct keys only. A bijective mix splits the keys across independent
+   tables. Collect cache-sized blocks and count each partition locally.
+   No key storage for the common case that fits the fixed bitmap. */
+enum { VU_KBLOCK = 1024, VU_KPARTS = 256 };
+typedef struct vu_kblock {
+    struct vu_kblock *next;
+    uint64_t keys[VU_KBLOCK];
+} vu_kblock;
+typedef struct {
+    struct { vu_kblock *head; size_t size; } b[VU_KPARTS];
+    bool zero;
+} vu_kparts;
+static inline void vu_kpart_add(vu_kparts **parts, uint64_t k) {
+    if (__builtin_expect(!*parts, 0)) {
+        *parts = calloc(1, sizeof(vu_kparts));
+        if (!*parts) vu_oom();
+    }
+    vu_kparts *p = *parts;
+    if (!k) { p->zero = true; return; }
+    k = (k ^ (k >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
+    int i = k >> 56;
+    size_t count = p->b[i].size++;
+    vu_kblock *h = p->b[i].head;
+    if (__builtin_expect(!(count & (VU_KBLOCK - 1)), 0)) {
+        vu_kblock *b = vu_malloc(sizeof(*b));
+        b->next = h;
+        h = p->b[i].head = b;
+    }
+    h->keys[count & (VU_KBLOCK - 1)] = k;
+}
+static int vu_kpart_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+static int64_t vu_kpart_total(vu_kparts *p) {
+    if (!p) return 0;
+    size_t cap = 0;
+    uint64_t *table = NULL;
+    int64_t total = p->zero;
+    for (int i = 0; i < VU_KPARTS; ++i) {
+        if (!p->b[i].head) continue;
+        size_t n = p->b[i].size, sz = 16;
+        /* Cap the scratch table even when one key repeats millions of
+           times. For excessive collisions use an exact sort instead. */
+        while (sz < 4 * n && sz < 131072) sz *= 2;
+        if (sz > cap) {
+            free(table); cap = sz;
+            table = vu_malloc(sz * sizeof(*table));
+        }
+        memset(table, 0, sz * sizeof(*table));
+        int64_t count = 0;
+        size_t probes = 0;
+        size_t used = ((n - 1) & (VU_KBLOCK - 1)) + 1;
+        for (vu_kblock *b = p->b[i].head; b; used = VU_KBLOCK, b = b->next) {
+            for (size_t j = 0; j < used; ++j) {
+                uint64_t k = b->keys[j];
+                size_t pos = (k >> 24) & (sz - 1);
+                while (table[pos] && table[pos] != k) {
+                    pos = (pos + 1) & (sz - 1);
+                    if (++probes > n * 2) goto fallback;
+                }
+                count += !table[pos];
+                table[pos] = k;
+                if ((size_t)count >= sz / 2) goto fallback;
+            }
+        }
+        goto done;
+fallback:
+        {
+            used = ((n - 1) & (VU_KBLOCK - 1)) + 1;
+            if (n > cap) {
+                free(table); cap = n;
+                table = vu_malloc(cap * sizeof(*table));
+            }
+            size_t start = 0;
+            for (vu_kblock *b = p->b[i].head; b; used = VU_KBLOCK, b = b->next) {
+                memcpy(table + start, b->keys, used * sizeof(*table));
+                start += used;
+            }
+            qsort(table, n, sizeof(*table), vu_kpart_cmp);
+            count = 1;
+            for (size_t j = 1; j < n; ++j) count += table[j] != table[j-1];
+        }
+done:
+        total += count;
+        while (p->b[i].head) {
+            vu_kblock *b = p->b[i].head;
+            p->b[i].head = b->next;
+            free(b);
+        }
+    }
+    free(table); free(p);
+    return total;
+}
+
+/* For a set used only through .len, count a window of nearby keys
+   with one bit each. Count sparse misses in partitions on a large
+   input or with the usual map on short or unbounded inputs. These
+   domains are disjoint, even if the first outlier arrives late. */
+typedef struct {
+    uint64_t *bits;
+    uint64_t span;
+    int64_t trips;
+    vu_kparts *parts;
+} vu_key_count;
+static inline vu_key_count vu_count_begin(int64_t n) {
+    uint64_t cap = 256;
+    while (cap < 4194304 && n > (int64_t)(cap / 8)) cap *= 2;
+    uint64_t *bits = n >= 64 ? calloc((size_t)(cap >> 6), sizeof(uint64_t)) : NULL;
+    return (vu_key_count){.bits = bits, .span = bits ? cap : 0, .trips = n};
+}
+static inline int64_t vu_count_finish(vu_key_count *s) {
+    int64_t n = 0;
+    for (uint64_t i = 0; i < s->span / 64; ++i) n += __builtin_popcountll(s->bits[i]);
+    free(s->bits);
+    return n + vu_kpart_total(s->parts);
+}
+#define VU_COUNT_ROW(S, MAP, KEY, SLOT) do { \
+    int64_t vu_key = (KEY); \
+    uint64_t vu_idx = (uint64_t)vu_key; \
+    if (vu_idx < (S).span) { \
+        (S).bits[vu_idx >> 6] |= UINT64_C(1) << (vu_idx & 63); \
+    } else if ((S).trips >= 65536 && (S).trips <= (INT64_C(1) << 26)) { \
+        vu_kpart_add(&(S).parts, vu_idx); \
+    } else *SLOT(&(MAP), &vu_key, 0, false) = true; \
+} while (0)
+
 /* Independent rows keep the original rounding of each dot product. */
 static inline void vu_bulk_four(const double *a, const double *b, const double *c,
                                 const double *d, const double *x, int64_t n, double *out) {
@@ -5527,6 +5745,52 @@ static void vu_prefix_down(vu_kix *h, int64_t n, int64_t i) {
         i = j;
     }
 }
+/* The top k of a stream of plain records. Each heap entry points to a
+   retained row. Later equal keys lose. Keep the heap off the call stack,
+   and restore input order before the normal stable sort on <= k rows. */
+typedef struct { vu_kix rank; int slot; } vu_pick_entry;
+typedef struct { vu_pick_entry *heap; int64_t seen; } vu_pick;
+static void vu_pick_down(vu_pick_entry *h, int n, int i) {
+    vu_pick_entry x = h[i];
+    while (2*i+1 < n) {
+        int j = 2*i+1;
+        if (j+1 < n && vu_kix_after(h[j+1].rank, h[j].rank)) ++j;
+        if (!vu_kix_after(h[j].rank, x.rank)) break;
+        h[i] = h[j];
+        i = j;
+    }
+    h[i] = x;
+}
+static inline int vu_pick_slot(vu_pick *s, int k, uint64_t bits) {
+    int64_t i = s->seen++;
+    if (i < k) {
+        if (!i) s->heap = vu_malloc((size_t)k * sizeof(*s->heap));
+        s->heap[i] = (vu_pick_entry){{bits, i}, (int)i};
+        if (i+1 == k) for (int j = k/2; j; --j) vu_pick_down(s->heap, k, j-1);
+        return (int)i;
+    }
+    if (bits >= s->heap[0].rank.k) return -1;
+    int r = s->heap[0].slot;
+    s->heap[0].rank = (vu_kix){bits, i};
+    vu_pick_down(s->heap, k, 0);
+    return r;
+}
+static int vu_pick_cmp(const void *x, const void *y) {
+    int64_t a = ((const vu_pick_entry *)x)->rank.i, b = ((const vu_pick_entry *)y)->rank.i;
+    return (a > b) - (a < b);
+}
+static void vu_pick_finish(vu_pick *s, void *base, int64_t n, size_t sz) {
+    if (s->seen > n && n > 0) {
+        char *tmp = vu_scratch((size_t)n * sz);
+        qsort(s->heap, (size_t)n, sizeof(*s->heap), vu_pick_cmp);
+        for (int64_t i = 0; i < n; ++i)
+            memcpy(tmp + (size_t)i * sz, (char *)base + (size_t)s->heap[i].slot * sz, sz);
+        memcpy(base, tmp, (size_t)n * sz);
+        free(tmp);
+    }
+    free(s->heap);
+}
+
 static void vu_sort_prefix(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev, int64_t k) {
     if (k < 1 || k > 256 || n < 16*k) {
         vu_sort_key_num(base, n, sz, key, ctx, rev);
