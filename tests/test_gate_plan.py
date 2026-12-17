@@ -8,6 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import ci_cache
+import ci_matrix
 
 HERE = Path(__file__).resolve().parent
 
@@ -32,6 +36,34 @@ class GateTests(unittest.TestCase):
                     n = len(shards)
                     self.assertCountEqual(shards, [f'{i+1}of{n}' for i in range(n)], name)
 
+    def test_regular_ci(self):
+        full = set(ci_matrix.FULL)
+        portable = full - {'split', 'split2', 'split3', 'services'}
+        for event in ('push', 'pull_request', 'workflow_dispatch'):
+            jobs = ci_matrix.matrix(event, 'all', False)
+            mac = portable if event == 'pull_request' else full
+            expected = {ci_matrix.LINUX: full, ci_matrix.ARM: portable, ci_matrix.MAC: mac - {'fetch'}}
+            for image, wanted in expected.items():
+                groups = []
+                for row in jobs:
+                    if row['os'] != image:
+                        continue
+                    if row['group'].startswith('targeted') or row['group'] in ('core', 'fetch'):
+                        groups.append(row['group'])
+                    if row['split']:
+                        groups.append(row['split'])
+                    groups.extend(g for g in ('mcp', 'services') if row[g])
+                    if event != 'push':
+                        self.assertEqual(row['name'], row['group'])
+                self.assertCountEqual(groups, wanted)
+        self.assertEqual(len(ci_matrix.matrix('push', 'all', False)), 23)
+        self.assertEqual(len(ci_matrix.matrix('pull_request', 'all', False)), 24)
+        self.assertEqual(len(ci_matrix.matrix('workflow_dispatch', 'all', False)), 28)
+        self.assertEqual(ci_matrix.matrix('pull_request', '[]', True), [])
+        self.assertEqual(ci_matrix.matrix('pull_request', 'all', True),
+                         [ci_matrix.job(ci_matrix.LINUX, 'core')])
+        self.assertEqual(len(ci_matrix.matrix('pull_request', '["core"]', False)), 3)
+
     def test_gate_reports(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
@@ -41,10 +73,11 @@ class GateTests(unittest.TestCase):
             (base / 'compiler/vuc').touch(mode=0o755)
             (tests / 'gate.sh').write_bytes((HERE / 'gate.sh').read_bytes())
             log = tests / 'calls'
-            for name in ('run_arm64.sh', 'run_split.sh', 'run_targeted.sh'):
+            for name in ('run_arm64.sh', 'run_split.sh', 'run_targeted.sh', 'run_fmt.sh', 'run_path.sh', 'run_ffi.sh'):
                 script = tests / name
                 script.write_text("""#!/bin/sh
 echo "$SHARD $VU_TARGETED_JOBS" >> calls
+echo "$SHARD $VU_ARM64_JOBS $VU_DIFF_JOBS" >> workers
 case "$RESULT" in
   skip) echo '0 passed, 0 failed (skipped: missing)' ;;
   fail) echo '0 passed, 1 failed'; exit 1 ;;
@@ -55,8 +88,9 @@ esac
 
             def run(units, result='pass', workers=''):
                 log.write_text('')
+                (tests / 'workers').write_text('')
                 env = dict(os.environ, GATE_JOBS='4', VU_CACHE='', GATE_SUITES=units,
-                           VU_TARGETED_JOBS=workers, RESULT=result, GATE_NO_SKIPS='1')
+                           VU_TARGETED_JOBS=workers, VU_ARM64_JOBS='', VU_DIFF_JOBS='', RESULT=result, GATE_NO_SKIPS='1')
                 p = subprocess.run(['bash', tests / 'gate.sh'], env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, int(result != 'pass'), p.stdout + p.stderr)
                 return log.read_text().splitlines(), p.stdout
@@ -71,6 +105,162 @@ esac
                 run(units, 'skip')
             self.assertEqual(run('run_targeted.sh@1of5')[0], ['1/5 4'])
             self.assertEqual(run('run_targeted.sh@1of5', workers='3')[0], ['1/5 3'])
+
+            mixed = 'run_arm64.sh@2of3 run_fmt.sh run_path.sh run_ffi.sh'
+            self.assertCountEqual(run(mixed)[0], ['2/3 3', ' 3', ' 3', ' 3'])
+            self.assertIn('2/3 3 3', (tests / 'workers').read_text().splitlines())
+            run(mixed, 'fail')
+
+    def test_binary_cache(self):
+        self.assertEqual(ci_cache.allowance(0), 128 * 1024 ** 2)
+        self.assertEqual(ci_cache.allowance(8_000_000_000), 0)
+        self.assertEqual(ci_cache.allowance(-1), 0)
+        self.assertLessEqual(ci_cache.allowance(6_000_000_000) * 44, 2_000_000_000)
+        with patch.dict(os.environ, GITHUB_REPOSITORY='owner/repo'), \
+             patch('ci_cache.subprocess.check_output', return_value='unavailable'):
+            self.assertEqual(ci_cache.budget(), 0)
+        with tempfile.TemporaryDirectory(prefix='store with spaces ') as parent:
+            temp = Path(parent)
+            archive = temp / 'vu-binaries'
+            archive.mkdir()
+            (archive / ('a' * 64)).write_text('binary')
+            (archive / ('a' * 64)).chmod(0o755)
+            store = temp / 'vu-builds'
+            with patch.dict(os.environ, GITHUB_ENV=str(temp / 'env')):
+                ci_cache.start(temp)
+            self.assertEqual((temp / 'env').read_text(), f'VU_CACHE={store}\n')
+            self.assertEqual((store / ('a' * 64)).read_text(), 'binary')
+            (store / 'system').write_text('test')
+            (store / 'builds.list').write_text('private')
+            (store / ('b' * 64)).symlink_to(temp / 'env')
+            (store / ('c' * 64)).write_bytes(bytes(4096))
+            (store / ('c' * 64)).chmod(0o755)
+            (store / ('d' * 64)).write_text('not executable')
+            self.assertFalse(ci_cache.binary(store / ('d' * 64)))
+            self.assertEqual(ci_cache.stage(temp, 0), 0)
+            size = ci_cache.stage(temp, 5000)
+            self.assertTrue(0 < size <= 5000)
+            self.assertCountEqual([p.name for p in archive.iterdir()], ['a' * 64, 'system'])
+
+    def test_split_shards(self):
+        script = (HERE / 'run_split.sh').read_text()
+        blocks = re.findall(r'^(chk_\w+)\(\)', script, re.M)
+        self.assertIn('chk_golint', blocks)
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            tests = base / 'tests'
+            (tests / 'targeted').mkdir(parents=True)
+            (base / 'examples').mkdir()
+            (tests / 'run_split.sh').write_text(script)
+            paths = []
+            for i in range(13):
+                path = f'targeted/{i}.vu'
+                (tests / path).write_text('# expect: output 5\n' if i % 2 else '# expect: panic boom\n')
+                paths.append(path)
+            (tests / 'targeted/error.vu').write_text('# expect: reject error\n')
+            (base / 'examples/demo.vu').touch()
+            paths.append('../examples/demo.vu')
+
+            def run(shard):
+                return subprocess.run(['bash', tests / 'run_split.sh'], capture_output=True,
+                                      text=True, timeout=10, env=dict(os.environ, ONLY='',
+                                      SHARD=shard, SPLIT_LIST='files'))
+
+            for count in (1, 2, 3, 4, 16):
+                files, checks = [], []
+                for i in range(1, count + 1):
+                    proc = run(f'{i}/{count}')
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    lines = proc.stdout.splitlines()
+                    files.extend(filter(None, lines[:-1]))
+                    mine = lines[-1].split('checks:')[1].split()
+                    checks.extend(mine)
+                    if count >= 3 and 'chk_golint' in mine:
+                        self.assertFalse({'chk_compiler_opt', 'chk_compiler_debug'} & set(mine))
+                self.assertCountEqual(files, paths)
+                self.assertCountEqual(checks, blocks)
+            for shard in ('1/0', '8/7', 'foo'):
+                self.assertEqual(run(shard).returncode, 2)
+
+    def test_cross_shards(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            tests = base / 'tests'
+            (tests / 'targeted').mkdir(parents=True)
+            (base / 'examples').mkdir()
+            (tests / 'run_arm64.sh').write_bytes((HERE / 'run_arm64.sh').read_bytes())
+
+            def install(name, body):
+                exe = base / name
+                exe.write_text('#!/bin/sh\n' + body)
+                exe.chmod(0o755)
+
+            install('aarch64-linux-gnu-gcc', """
+test "$RESULT" != bad-warn || exit 1
+for file in "$@"; do
+  case "$file" in *.c) test -s "$file" && exit 0 ;; esac
+done
+exit 1
+""")
+            install('timeout', 'shift; exec "$@"')
+            install('md5sum', 'cat')
+            install('qemu-aarch64', '''
+cat "$1"
+if [ "$RESULT" = bad-run ]; then exit 9; fi
+''')
+            install('vu', '''
+if [ "$1" = run ]; then
+  echo example
+  if [ "$RESULT" = bad-ref ]; then exit 1; fi
+  exit 0
+fi
+name=$2
+echo "$name $3" >> "$LOG"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --emit-c) echo code > "$2"; shift ;;
+    -o) out=$2; shift ;;
+  esac
+  shift
+done
+case "$name" in
+  ../examples/*)
+    if [ "$RESULT" = bad-build ]; then exit 1; fi
+    echo example > "$out" ;;
+  *) if [ "$RESULT" = bad-target ]; then exit 1; fi
+     basename "$name" > "$out" ;;
+esac
+''')
+            for i in range(6):
+                p = tests / 'targeted' / f'{i}.vu'
+                p.write_text(f'# test\n# expect: output {i}.vu\n')
+            log = base / 'calls'
+            env = dict(os.environ, VU=str(base / 'vu'), PATH=f'{base}:{os.environ["PATH"]}',
+                       LOG=str(log), VU_ARM64_JOBS='2')
+
+            def run(shard, result='ok', jobs='2'):
+                p = subprocess.run(['bash', tests / 'run_arm64.sh'], capture_output=True,
+                                   env=dict(env, SHARD=shard, RESULT=result, VU_ARM64_JOBS=jobs),
+                                   text=True, timeout=30)
+                return p.returncode, p.stdout + p.stderr
+
+            for i in range(1, 4):
+                status, report = run(f'{i}/3')
+                self.assertEqual(status, 0, report)
+                self.assertIn(f'{11 if i == 1 else 4} passed, 0 failed', report)
+            lines = log.read_text().splitlines()
+            targets = [s for s in lines if s.startswith('targeted/') and 'emit-c' not in s]
+            self.assertCountEqual(targets, [f'targeted/{i}.vu {mode}' for i in range(6)
+                                            for mode in ('--debug', '-o')])
+            self.assertEqual(len(lines), 19)
+            for result in ('bad-run', 'bad-ref', 'bad-build', 'bad-warn', 'bad-target'):
+                self.assertEqual(run('1/3', result)[0], 1)
+            install('xargs', 'exit 0')
+            self.assertEqual(run('2/3')[0], 1)  # no worker reported a result
+            install('xargs', 'exit 1')
+            self.assertEqual(run('2/3')[0], 1)
+            for shard, jobs in [('0/1', '1'), ('2/1', '1'), ('1/1', '0')]:
+                self.assertEqual(run(shard, jobs=jobs)[0], 2)
 
 
 if __name__ == '__main__':

@@ -32,8 +32,12 @@ permissions:
   contents: read
 jobs:
   plan:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
+      bytes: ${{ steps.budget.outputs.bytes }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
@@ -41,6 +45,12 @@ jobs:
           # The PR merge commit has the base as a direct parent. A
           # manual comparison with origin/main still needs full history.
           fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+      - name: Check space for new test binaries
+        if: github.event_name == 'push'
+        id: budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/ci_cache.py budget >> "$GITHUB_OUTPUT"
       - id: plan
         run: |
           python3 tests/test_gate_plan.py
@@ -63,7 +73,6 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
-      VU_CACHE: ${{ github.workspace }}/../vu-cache
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
     steps:
@@ -78,26 +87,34 @@ jobs:
         run: |
           sudo sysctl vm.mmap_rnd_bits=28
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
+          # The Python wheels and apt packages have independent installers.
+          # Start both, and require both to finish before running any tests.
+          python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd websockets h2 hpack httpx wasmtime ziglang &
+          python_tools=$!
           sudo apt-get update -q >/dev/null
           # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
           sudo apt-get install -y -q --no-install-recommends libsqlite3-dev qemu-user gcc-aarch64-linux-gnu \
             libc6-dev-arm64-cross libomp-18-dev >/dev/null
-          python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd websockets h2 hpack httpx wasmtime ziglang
+          wait "$python_tools"
           ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
       - name: The runner's image
         if: matrix.suites != ''
         id: image
         run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
-      # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
-      # change with the plan, so a part falls back on any part's store
-      - uses: actions/cache@v4
-        if: matrix.suites != ''
+      # A test executable is keyed by its C, compiler, flags and CPU.
+      # Only reuse archives from the same hosted image and group.
+      - name: Restore test binaries
+        id: binaries
+        continue-on-error: true
+        if: runner.environment == 'github-hosted' && matrix.suites != ''
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/../vu-cache
-          key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
-          restore-keys: |
-            gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
-            gate-${{ steps.image.outputs.v }}-
+          path: ${{ runner.temp }}/vu-binaries
+          key: vu-bin-v1-gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h') }}
+          restore-keys: vu-bin-v1-gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
+      - name: Prepare the build store
+        if: matrix.suites != ''
+        run: python3 tests/ci_cache.py start
       # Reuse CI's exact compiler cache on the same hosted Linux image.
       # No prefix fallback for executables. Custom runners bootstrap locally.
       - name: Restore the compiler for this seed
@@ -125,6 +142,26 @@ jobs:
             fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::$fails"; exit 1; }
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
+
+      # Only successful pushes to main populate new archives. A miss or
+      # unavailable budget never prevents a build, or a test, from running.
+      - name: Limit the test binaries to this job's budget
+        id: stage
+        if: >-
+          success() && github.event_name == 'push' &&
+          steps.binaries.outcome == 'success' && steps.binaries.outputs.cache-hit != 'true' &&
+          needs.plan.outputs.bytes > 0
+        continue-on-error: true
+        env:
+          JOB_BYTES: ${{ needs.plan.outputs.bytes }}
+        run: python3 tests/ci_cache.py stage
+      - name: Save test binaries
+        if: success() && steps.stage.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vu-binaries
+          key: ${{ steps.binaries.outputs.cache-primary-key }}
 
   gate:
     needs: [plan, part]

@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Faster CI on the same hosted runners
+
+Keep the default 16 gate parts. Run independent ARM64 tests concurrently
+and share workers between the longer suites and small jobs. Schedule the
+WebAssembly and slow split builds separately. For comparisons of generated
+C, run the real compilers and omit linking the unused outputs. Install
+Python wheels alongside system packages. Pair the ten macOS groups into
+five jobs on pushes to main. Pull request checks keep their names.
+
+GitHub rejected the old binary cache path because it included a parent
+directory component. Restore binaries under the runner's temporary folder.
+Only successful main pushes can publish new test archives. Use the
+repository's reported cache usage to limit each archive to at most 128 MiB
+before compression and aim below 8 GB total. If usage is unavailable or
+space is low, build normally without saving test archives. The estimate
+allows for other saves but cannot reserve space against concurrent runs.
+
+The reference gate in Actions run 50100541233 took 47m41s including queue
+time, with 20,577 summed job seconds. A later run waited over 38 minutes
+for a single runner. The weights are estimates. Queue times and runner
+speeds vary. In a local restore test, four binaries took 1.46 s to build
+and 0.17 s to reuse. A changed build option correctly missed.
+
+Scheduling checks found two ways to lose failure information. An ARM64
+example could reuse the previous result after a failed build, and a
+worker that returned no count needed an explicit failure. Tests now inject
+build, reference, warning and execution failures and missing results.
+The final round checked coverage of every platform group, split check and
+gate shard, and the archive bounds and fallback on missing usage data.
+
 ## Reusing pure string results and reading fewer fields
 
 A loop can keep the result of a pure string helper until its arguments
