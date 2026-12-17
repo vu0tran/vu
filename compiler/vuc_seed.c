@@ -4345,7 +4345,7 @@ static inline uint64_t vu_ws_bits(const uint8_t *p) {
 typedef struct { int64_t bi, blk, st; uint64_t t, prev; } vu_wsit;
 #define VU_WSIT_INIT ((vu_wsit){0, 0, -1, 0, VU_WS_LANE << VU_WS_TOP})
 static inline bool vu_ws_next(vu_wsit *it, const vu_str *s, vu_str *out) {
-    const uint8_t *d = s->data;
+    uint8_t *d = s->data;   /* (not const: the pieces are vu_strs, views of s, as vu_split_view's) */
     int64_t n = s->len;
     for (;;) {
         while (it->t) {
@@ -180031,4 +180031,4 @@ VU_FN bool fn_plus_text(T_Node *restrict v_e) {
     #line 18799 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 577574465 */
+#include "vuc_seed_tail.h" /* 3595972513 */
