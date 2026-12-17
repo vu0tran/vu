@@ -13722,7 +13722,7 @@ VU_FN bool fn_spl_pure(T_Node *restrict v_e);
 VU_FN bool fn_spl_uses_ok(T_Node *restrict v_e, vu_str *restrict v_t, vu_str *restrict v_tx, bool v_tr);
 VU_FN VU_CLONE void fn_spl_zero(T_Node *restrict v_e);
 VU_FN T_Node fn_spl_call(vu_str *restrict v_f, L_S_Node *restrict v_args, int64_t v_line);
-VU_FN VU_CLONE void fn_spl_replace(T_Node *restrict v_e, vu_str *restrict v_t, vu_str *restrict v_tx, vu_str *restrict v_pn, T_Node *restrict v_sep, bool v_has_sep);
+VU_FN VU_CLONE void fn_spl_replace(T_Node *restrict v_e, vu_str *restrict v_t, vu_str *restrict v_tx, vu_str *restrict v_pn, T_Node *restrict v_sep, bool v_has_sep, int64_t v_base);
 VU_FN VU_CLONE void fn_spl_at(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
 VU_FN T_Node fn_hdr_unwrap(T_Node *restrict v_e);
 VU_FN VU_CLONE void fn_hdr_ids(T_G *restrict v_g, T_Node *restrict v_e);
@@ -180879,4 +180879,4 @@ VU_FN VU_CLONE bool fn_s_select(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 18800 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 197127195 */
+#include "vuc_seed_tail.h" /* 729211068 */

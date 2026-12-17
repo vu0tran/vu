@@ -36540,7 +36540,7 @@ fn spl_call(f: Str, args: [Node], line: Int) -> Node:
     c.kids.push(ar)
   return c
 
-fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
+fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, base: Int):
   # (let p = t[e].split(...): the piece named first, a view of T (str_slice_let), so p's pieces are
   # views too (split_let), as they were of the list's element; split on the slice itself, a value,
   # copied it and every piece: bench/llm's lru, 0.636G -> 0.792G)
@@ -36550,7 +36550,10 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
       if x.k == "let" and not x.flag and x.kids.len == 1 and x.kids[0].k == "call" and x.kids[0].kids.len >= 1 and x.kids[0].kids[0].k == "field" and x.kids[0].kids[0].name == "split" and x.kids[0].kids[0].kids.len == 1:
         let r = x.kids[0].kids[0].kids[0]
         if r.k == "index" and r.kids.len == 2 and r.kids[0].k == "name" and r.kids[0].name == t:
-          let vn = "spans__V{x.id}" if x.id >= 0 else "spans__Vn{0 - x.id}"
+          # (named by the rewrite's number and the line's place after the split, not the let's id: ids
+          # shift with every line added above, and a name in the C that changes rebuilds its part,
+          # tests/run_split.sh's optimized rebuilds)
+          let vn = replace_all(pn, "spans__P", "spans__V") + "_{x.line - base}"
           nk.push(alet(vn, false, r, x.line))
           var y = copy_node(x)
           y.kids[0].kids[0].kids[0] = an(vn, x.line)
@@ -36561,7 +36564,7 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t:
     let line = e.line
     var ix = copy_node(e.kids[1])
-    spl_replace(&ix, t, tx, pn, sep, has_sep)
+    spl_replace(&ix, t, tx, pn, sep, has_sep, base)
     spl_zero(&ix)
     var at = anode("index", line)
     at.kids.push(an(pn, line))
@@ -36582,7 +36585,7 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
   if e.k == "field" and e.name == "truncate" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == t:
     e.kids[0].name = pn + ""
     return
-  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep)
+  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, base)
 
 fn spl_at(var g: G, var b: Node, i: Int):
   let st = copy_node(b.kids[i])
@@ -36617,7 +36620,7 @@ fn spl_at(var g: G, var b: Node, i: Int):
   b.kids[i] = nl
   for k in i + 1..b.kids.len:
     var x = copy_node(b.kids[k])
-    spl_replace(&x, t, tx, pn, sep, has_sep)
+    spl_replace(&x, t, tx, pn, sep, has_sep, st.line)
     hdr_ids(&g, &x)
     b.kids[k] = x
 
