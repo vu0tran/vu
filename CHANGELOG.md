@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A split list walked once by a for loop is the loop over the split (bench/llm brackets: 60 -> 26 MB, Rust 26)
+
+`lines_of(text)`, now written in place, leaves `var ls = text.split("\n")`, `if C: ls.truncate(ls.len
+- 1)`, and the program then walks ls once: `for line in ls:`. The list held a view of every line (24
+bytes each) beside the text. When the for loop is the next statement (after that truncate, if it's
+there), and neither its body nor anything after it names the list, the loop is now the one over the
+split itself (lfl_inline, c5_build.vu), which makes no list; the truncate becomes `let D = C` and the
+loop stops before the piece the split ends at when D holds (each_split, op "droplast"). A body that
+names the text walks a copy, as the fused loop always did, so replacing the text in the body changes
+nothing it walks, as with the list.
+
+| bench/llm, one thread | before | after | Rust |
+|---|---|---|---|
+| brackets (1.5M lines), peak | 60 MB | 26 MB | 26 MB |
+| brackets, cycles | 0.305G | 0.236G | 0.344G |
+| roman (1M lines), peak | 44 MB | 10 MB | 10 MB |
+| roman, cycles | 0.384G | 0.345G | 0.447G |
+
+lru, csvsum and wordfreq index their lines or keep them: unchanged. Test 5912 (empty and unterminated
+texts, the truncate's condition false, break and continue, the text replaced in the body, the list
+used after (left a list), in a loop, two in one function; Python model).
+
 ## print takes its buffer's own lock, not stdout's (bench/llm roman: 0.456G -> 0.381G cycles, Rust 0.447G)
 
 Output to a file or a pipe goes into vu_obuf, 64 KB at a time. In a program that may run threads

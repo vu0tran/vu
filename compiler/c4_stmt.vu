@@ -10072,6 +10072,10 @@ fn each_split(var g: G, n: Node) -> Bool:
     if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
     elif wsit: emit(&g, "vu_str " + pc + "; if (!vu_ws_next(&" + pos + ", &(" + rc + "), &" + pc + ")) break;")
     else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {lnc(n.line)})) break;")
+    # (a list's last line truncated before, lfl_inline in c5_build.vu: the piece the split ended at isn't one)
+    if n.op == "droplast" and not wsit:
+      let dv = lookup(g, n.v)
+      if dv >= 0: emit(&g, "if (" + g.vars[dv].cname + " && " + pos + " < 0) break;")
     let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
     order_push(&g, pv)
   var en = n.name

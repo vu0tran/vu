@@ -5344,6 +5344,80 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
     elif e.name == l: e.name = x + ""
   for i in 0..e.kids.len: lsh_rename(&e.kids[i], p, a, l, x, line)
 
+# A list of a text's lines walked once, the shape lines_of(text) leaves once written in place:
+#   var ls = text.split(sep)
+#   if C: ls.truncate(ls.len - 1)          (optional; C doesn't name ls)
+#   for line in ls: BODY                   (BODY doesn't name ls, nor does anything after)
+# becomes the loop over the split itself, which makes no list: `let D = C`, then
+# `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
+# bench/llm brackets: 1.5M lines of 16 bytes, a list of their views took 36 MB beside the text.
+fn lfl_inline(var g: G, var items: [Node]):
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: lfl_block(&g, &items[i].kids[1])
+
+fn lfl_names(e: Node, n: Str) -> Bool:
+  if (e.k == "name" or e.k == "let") and e.name == n: return true
+  for x in e.kids:
+    if lfl_names(x, n): return true
+  return false
+
+fn lfl_trunc(st: Node, ls: Str) -> Bool:
+  if st.k != "if" or st.kids.len != 2 or st.op != "" or st.flag2 or st.kids[1].k != "block" or st.kids[1].kids.len != 1: return false
+  if lfl_names(st.kids[0], ls): return false
+  var c = copy_node(st.kids[1].kids[0])
+  if c.k == "exprstmt" and c.kids.len == 1: c = copy_node(c.kids[0])
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "truncate": return false
+  if c.kids[0].kids.len != 1 or c.kids[0].kids[0].k != "name" or c.kids[0].kids[0].name != ls: return false
+  let a = c.kids[1]
+  if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+  let m = a.kids[0]
+  if m.k != "bin" or m.op != "-" or m.kids.len != 2 or m.kids[1].k != "int" or m.kids[1].ival != 1: return false
+  let f = m.kids[0]
+  return f.k == "field" and f.name == "len" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == ls
+
+fn lfl_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: lfl_block(&g, &b.kids[j])
+  if b.k != "block": return
+  var out: [Node] = []
+  var i = 0
+  while i < b.kids.len:
+    let st = b.kids[i]
+    var used = 0
+    if st.k == "let" and st.kids.len == 1 and (st.ty == "" or st.ty == "[Str]") and st.name != "":
+      let e = st.kids[0]
+      if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1:
+        var j = i + 1
+        var tr = -1
+        if j < b.kids.len and lfl_trunc(b.kids[j], st.name):
+          tr = j
+          j += 1
+        if j < b.kids.len:
+          let f = b.kids[j]
+          if f.k == "each" and f.kids.len == 2 and not f.flag and f.name2 == "" and f.op == "" and not f.is_par and f.kids[0].k == "name" and f.kids[0].name == st.name and not lfl_names(f.kids[1], st.name) and f.name != st.name:
+            var later = false
+            for k in j + 1..b.kids.len:
+              if lfl_names(b.kids[k], st.name): later = true
+            if not later:
+              var nf = copy_node(f)
+              var src = copy_node(e)
+              renumber(&g, &src)
+              nf.kids[0] = src
+              if tr >= 0:
+                let dn = "lines__D{g.lfl_n}"
+                g.lfl_n += 1
+                var cond = copy_node(b.kids[tr].kids[0])
+                renumber(&g, &cond)
+                out.push(alet(dn, false, cond, st.line))
+                nf.op = "droplast"
+                nf.v = dn
+              out.push(nf)
+              used = j + 1 - i
+    if used > 0: i += used
+    else:
+      out.push(copy_node(st))
+      i += 1
+  b.kids = out
+
 fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int, bufs: {Str: Str}, var sk: SkelLoad) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
@@ -5997,6 +6071,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.pf_on = pf_on and not c_off
   memo_setup(&g, memo)
   lsh_inline(&g, &items)
+  lfl_inline(&g, &items)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
@@ -6040,6 +6115,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
         g2.tile_mute = 1000
       memo_setup(&g2, memo)
       lsh_inline(&g2, &items2)
+      lfl_inline(&g2, &items2)
       autopar_info(&g2, items2)
       collect(&g2, items2)
       clines = build(&g2, items2)

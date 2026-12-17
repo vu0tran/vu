@@ -1,0 +1,71 @@
+# attack: a split list walked once by a for loop (after lines_of written in place, or written out) becomes the loop over the split, stopping at the last piece when the truncate's condition held: empty and unterminated texts, a condition false, break and continue, the text replaced in the body, the list used after (left a list), in a loop, two in one function
+# expect: output 0 2[a][b] 2[a][b] 1[] 2[][] 3[x][][y] p;q;;r;; 123 abczz uv2 42
+fn lines_of(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  if text.len == 0 or text.endswith("\n"):
+    ls.truncate(ls.len - 1)
+  return ls
+
+fn main():
+  var out: [Str] = []
+  for t in ["", "a\nb\n", "a\nb", "\n", "\n\n", "x\n\ny"]:
+    var n = 0
+    var acc = ""
+    let ls = lines_of(t)
+    for line in ls:
+      n += 1
+      acc += "[" + line + "]"
+    out.push("{n}{acc}")
+  var text = "p,q,,r,"
+  var ls = text.split(",")
+  if text.startswith("z"):
+    ls.truncate(ls.len - 1)
+  var s = ""
+  for w in ls:
+    s += w + ";"
+  out.push(s)
+  let t2 = "1\n2\nskip\n3\nstop\n4\n"
+  var l2 = t2.split("\n")
+  if t2.endswith("\n"):
+    l2.truncate(l2.len - 1)
+  var s2 = ""
+  for w in l2:
+    if w == "skip":
+      continue
+    if w == "stop":
+      break
+    s2 += w
+  out.push(s2)
+  var t3 = "a\nb\nc\n"
+  var l3 = t3.split("\n")
+  if t3.endswith("\n"):
+    l3.truncate(l3.len - 1)
+  var s3 = ""
+  for w in l3:
+    t3 = "zz\n"
+    s3 += w
+  out.push(s3 + t3.strip())
+  let t4 = "u\nv\n"
+  var l4 = t4.split("\n")
+  if t4.endswith("\n"):
+    l4.truncate(l4.len - 1)
+  var s4 = ""
+  for w in l4:
+    s4 += w
+  out.push(s4 + "{l4.len}")
+  var tot = 0
+  for k in 0..3:
+    let t5 = "{k}\n{k + 1}\n"
+    var l5 = t5.split("\n")
+    if t5.endswith("\n"):
+      l5.truncate(l5.len - 1)
+    for w in l5:
+      tot += int(w) else 0
+    let t6 = "5,6"
+    var l6 = t6.split(",")
+    if t6.endswith(","):
+      l6.truncate(l6.len - 1)
+    for w in l6:
+      tot += int(w) else 0
+  out.push("{tot}")
+  print(" ".join(out))
