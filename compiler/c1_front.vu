@@ -3410,6 +3410,9 @@ fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
   w.op = "parmap"
   w.name2 = "find"
   w.ival = fi
+  # (and that statement's id: a rewrite after the parse (spl_inline, c5_build.vu) may put statements
+  # before it in the body, and pf_why finds it by its id)
+  w.prec = node.kids[node.kids.len - 1].kids[fi].id
   w.v = ""
   var tc = new_node(&p, "bool", line)
   tc.flag = true

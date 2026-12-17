@@ -3410,6 +3410,9 @@ fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
   w.op = "parmap"
   w.name2 = "find"
   w.ival = fi
+  # (and that statement's id: a rewrite after the parse (spl_inline, c5_build.vu) may put statements
+  # before it in the body, and pf_why finds it by its id)
+  w.prec = node.kids[node.kids.len - 1].kids[fi].id
   w.v = ""
   var tc = new_node(&p, "bool", line)
   tc.flag = true
@@ -13791,7 +13794,9 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   # (a split's pieces as their places in the text: spl_inline in c5_build.vu, vu_span_* in the runtime)
   if n == "spans__make" or n == "spans__hi":
     let tp = place(&g, e.kids[1].kids[0])
-    if tp.ty != "Str": return die_ct(g, e.line, "split() is a Str's, not " + tn(tp.ty) + "'s")
+    # (the messages the split as written gave: a helper's, written in place, as at its call)
+    if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
+    if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
     read_check(g, tp, e.line)
     let last = e.kids.len - 1
     var sep = "NULL"
@@ -17812,7 +17817,7 @@ fn s_parred(var g: G, n: Node) -> Bool:
   return div
 
 # ---- searches (parfind_wrap in c1_front.vu): the loop as written, or its chunks finding their first
-# pass that would take the if (n.ival: its place in the body) and then the loop as written from the
+# pass that would take the if (n.prec: its id; n.ival its place in the body as parsed) and then the loop as written from the
 # first one found, when the passes but for that if's block follow autopar's rules (ap_walk).
 fn s_parfind(var g: G, n: Node) -> Bool:
   var why = pf_why(&g, n)
@@ -17951,8 +17956,11 @@ fn pf_why(var g: G, n: Node) -> Str:
     if tkind(g, t) != "list": return "it doesn't go through a list"
   # (the passes as the chunks run them: the if's block left out, as it runs only in the loop as written)
   var body = copy_node(lp.kids[lp.kids.len - 1])
-  if n.ival < 0 or n.ival >= body.kids.len: return "?"
-  body.kids[n.ival].kids[1].kids = []
+  var at = -1
+  for k in 0..body.kids.len:
+    if body.kids[k].id == n.prec: at = k
+  if at < 0 or body.kids[at].kids.len < 2: return "?"
+  body.kids[at].kids[1].kids = []
   # (a search that calls the function it's in: its first hit would run twice at every level)
   if g.fn_now != "" and fn_calls(body, g.fn_now): return "it calls " + g.fn_now + ", the function it's in"
   var decls: {Str: Bool} = {}
@@ -36471,8 +36479,9 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 #   let t__P{id} = spans__make(T[, SEP])
 #   t[e]   ->  T[spans__lo(t__P[e])..spans__hi(T, t__P[e][, SEP])]
 #   t.len  ->  t__P.len
-# T must not be named after the split (moved or changed, the places would point at nothing), e only
-# names, numbers and arithmetic (it's computed twice), and no function named split may exist (x.split()
+# A var's only change may be t.truncate(n) (lines_of in bench/llm's lru, written in place by
+# lsh_inline), then of the places. T must not be named after the split (moved or changed, the places would point at nothing), e only
+# names, numbers and arithmetic (it's computed twice), T read only by len, endswith, startswith, find and count, and no function named split may exist (x.split()
 # would be it for a type that has no split of its own).
 fn spl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
@@ -36486,6 +36495,14 @@ fn spl_block(var g: G, var b: Node):
   if b.k != "block": return
   for i in 0..b.kids.len: spl_at(&g, &b, i)
 
+fn spl_line(var e: Node, line: Int):
+  e.line = line
+  for i in 0..e.kids.len: spl_line(&e.kids[i], line)
+
+fn spl_rename(var e: Node, from: Str, to: Str):
+  if e.k == "name" and e.name == from: e.name = to + ""
+  for i in 0..e.kids.len: spl_rename(&e.kids[i], from, to)
+
 # (an index computed twice: names, numbers, + - * and .len of a name)
 fn spl_pure(e: Node) -> Bool:
   if e.k == "name" or e.k == "int": return true
@@ -36494,16 +36511,20 @@ fn spl_pure(e: Node) -> Bool:
   return false
 
 # (every mention of t an index read t[e] or t.len; T, shadowing and closures not at all)
-fn spl_uses_ok(e: Node, t: Str, tx: Str) -> Bool:
+fn spl_uses_ok(e: Node, t: Str, tx: Str, tr: Bool) -> Bool:
+  # (a var's only change: t.truncate(n), of the places)
+  if tr and e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "truncate" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == t and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1: return spl_uses_ok(e.kids[1].kids[0], t, tx, tr)
   if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == t or e.name2 == t or e.name == tx or e.name2 == tx): return false
   if (e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt") and (lfl_names(e, t) or lfl_names(e, tx)): return false
+  # (T only read, by a method that can't change or keep it)
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == tx and tx != "" and e.name in ["len", "endswith", "startswith", "find", "count"]: return true
   if e.k == "name": return e.name != t and e.name != tx
   if e.k == "assign" and e.kids.len > 0 and lfl_names(e.kids[0], t): return false
   if e.k == "ref" and lfl_names(e, t): return false
-  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t: return spl_pure(e.kids[1]) and spl_uses_ok(e.kids[1], t, tx)
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t: return spl_pure(e.kids[1]) and spl_uses_ok(e.kids[1], t, tx, tr)
   if hdr_is_len(e, t): return true
   for x in e.kids:
-    if not spl_uses_ok(x, t, tx): return false
+    if not spl_uses_ok(x, t, tx, tr): return false
   return true
 
 fn spl_zero(var e: Node):
@@ -36519,11 +36540,31 @@ fn spl_call(f: Str, args: [Node], line: Int) -> Node:
     c.kids.push(ar)
   return c
 
-fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
+fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, base: Int):
+  # (let p = t[e].split(...): the piece named first, a view of T (str_slice_let), so p's pieces are
+  # views too (split_let), as they were of the list's element; split on the slice itself, a value,
+  # copied it and every piece: bench/llm's lru, 0.636G -> 0.792G)
+  if e.k == "block":
+    var nk: [Node] = []
+    for x in e.kids:
+      if x.k == "let" and not x.flag and x.kids.len == 1 and x.kids[0].k == "call" and x.kids[0].kids.len >= 1 and x.kids[0].kids[0].k == "field" and x.kids[0].kids[0].name == "split" and x.kids[0].kids[0].kids.len == 1:
+        let r = x.kids[0].kids[0].kids[0]
+        if r.k == "index" and r.kids.len == 2 and r.kids[0].k == "name" and r.kids[0].name == t:
+          # (named by the rewrite's number and the line's place after the split, not the let's id: ids
+          # shift with every line added above, and a name in the C that changes rebuilds its part,
+          # tests/run_split.sh's optimized rebuilds)
+          let vn = replace_all(pn, "spans__P", "spans__V") + "_{x.line - base}"
+          nk.push(alet(vn, false, r, x.line))
+          var y = copy_node(x)
+          y.kids[0].kids[0].kids[0] = an(vn, x.line)
+          nk.push(y)
+          continue
+      nk.push(copy_node(x))
+    e.kids = nk
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t:
     let line = e.line
     var ix = copy_node(e.kids[1])
-    spl_replace(&ix, t, tx, pn, sep, has_sep)
+    spl_replace(&ix, t, tx, pn, sep, has_sep, base)
     spl_zero(&ix)
     var at = anode("index", line)
     at.kids.push(an(pn, line))
@@ -36541,12 +36582,15 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
   if hdr_is_len(e, t):
     e.kids[0].name = pn + ""
     return
-  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep)
+  if e.k == "field" and e.name == "truncate" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == t:
+    e.kids[0].name = pn + ""
+    return
+  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, base)
 
 fn spl_at(var g: G, var b: Node, i: Int):
   let st = copy_node(b.kids[i])
-  if st.k != "let" or st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
-  let e = st.kids[0]
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
+  var e = copy_node(st.kids[0])
   if not (e.k == "call" and e.kids.len >= 1 and e.kids.len <= 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"): return
   var has_sep = false
   var sep = anode("str", st.line)
@@ -36560,7 +36604,7 @@ fn spl_at(var g: G, var b: Node, i: Int):
   if t == tx or tx.startswith("lines__") or tx.startswith("parmap__") or tx.startswith("parpipe__"): return
   var used = false
   for k in i + 1..b.kids.len:
-    if not spl_uses_ok(b.kids[k], t, tx): return
+    if not spl_uses_ok(b.kids[k], t, tx, st.flag): return
     if lfl_names(b.kids[k], t): used = true
   if not used: return
   let id = g.lfl_n
@@ -36570,12 +36614,13 @@ fn spl_at(var g: G, var b: Node, i: Int):
   var sp = copy_node(sep)
   spl_zero(&sp)
   if has_sep: ma.push(sp)
-  var nl = alet(pn, false, spl_call("spans__make", ma, st.line), st.line)
+  var nl = alet(pn, st.flag, spl_call("spans__make", ma, st.line), st.line)
   hdr_ids(&g, &nl)
+  if st.kids[0].id in g.lsh_ids: g.lsh_ids[nl.kids[0].id] = true
   b.kids[i] = nl
   for k in i + 1..b.kids.len:
     var x = copy_node(b.kids[k])
-    spl_replace(&x, t, tx, pn, sep, has_sep)
+    spl_replace(&x, t, tx, pn, sep, has_sep, st.line)
     hdr_ids(&g, &x)
     b.kids[k] = x
 
