@@ -1,0 +1,16 @@
+# attack: do not reuse an element changed through a var helper or a call with a changing second argument
+# expect: output 138996
+fn cost(s: Str, pat: Str) -> Int:
+  return s.char_count()*2 + s.lower().find(pat)
+fn change(var xs: [Str], i: Int):
+  xs[i%4] += "a" if i%3 != 0 else "b"
+fn main():
+  var xs = ["seed","TAG","pkg","ß"]
+  var pat = "g"
+  var total = 0
+  for i in 0..513:
+    if i == 264: pat = "a"
+    total += cost(xs[i%4],pat)
+    change(&xs,i)
+    total += cost(xs[i%4],pat)
+  print("{total}")

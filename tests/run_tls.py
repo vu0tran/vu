@@ -1,6 +1,7 @@
 """TLS (net.tls_listen, net.tls_connect): tests/net/tls_echo.vu and tls_client.vu against Python's ssl
 module, with certificates made by the openssl command for each run. Runs against the compiler named
 by VU (default: ../vu, the compiler); extra arguments (--san) go to the build."""
+import asyncio
 import os
 import socket
 import ssl
@@ -76,17 +77,24 @@ def tls_conn(port, host='localhost'):
 def recv_n(s, n):
     buf = b''
     while len(buf) < n:
-        # (the 3 MB check sends on another thread at the same time; Python's SSL socket then sometimes
-        # reports a read that would block (SSL_ERROR_WANT_READ) instead of waiting: read again)
-        try:
-            d = s.recv(1 << 20)
-        except (BlockingIOError, ssl.SSLWantReadError):
-            time.sleep(0.001)
-            continue
+        d = s.recv(1 << 20)
         if not d:
             break
         buf += d
     return buf
+
+
+async def duplex(port, data):
+    # Keep reads and writes in flight together without entering one SSL
+    # object from two threads. A failed write must fail this test too.
+    ctx = ssl.create_default_context(cafile=ca)
+    reader, writer = await asyncio.open_connection('127.0.0.1', port, ssl=ctx, server_hostname='localhost')
+    try:
+        writer.write(data)
+        _, reply = await asyncio.gather(writer.drain(), reader.readexactly(len(data)))
+        return reply
+    finally:
+        writer.close()
 
 
 def quit_server(srv):
@@ -110,13 +118,8 @@ try:
 
     # 3 MB echoed while the client sends and reads at the same time
     data = os.urandom(3 << 20)
-    s = tls_conn(srv.port)
-    t = threading.Thread(target=s.sendall, args=(data,))
-    t.start()
-    back = recv_n(s, len(data))
-    t.join()
+    back = asyncio.run(asyncio.wait_for(duplex(srv.port, data), 10))
     check('3 MB echoed', back == data, f'{len(back)} bytes back')
-    s.close()
 
     # a slow reader: the server must wait (WANT_WRITE) without spinning or failing
     s = tls_conn(srv.port)

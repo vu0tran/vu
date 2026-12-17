@@ -3104,7 +3104,15 @@ fn s_let(var g: G, n: Node) -> Bool:
     if not n.flag and n.id in g.rgn_ok and e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.fns:
       rb = rgn_pick(&g, e, ty if ty != "" else g.fns[e.kids[0].name].ret)
       if rb != "": rspec = g.rgn_spec + ""
+    # A last-use local can supply an owned buffer to a case conversion.
+    # Keep borrowed views, pending copies and shared loop slots separate.
+    if not g.workload_off and not g.lean and not g.par_on and not g.spec and g.jview.len == 0 and e.id > 0 and case_shape(e) and not (e.id in g.ph_at):
+      let x = e.kids[0].kids[0]
+      let v = last_use(&g, x)
+      if v >= 0 and str_last_use(g, v) and not soft_under(g, v, "") and not (v in g.spare_of):
+        g.case_last = e.id
     c = stmt_value(&g, e, ty)
+    g.case_last = 0
     g.rgn_at = 0
     if rspec != "" and not g.rgn_hit.get(e.id, false): rspec = ""
     if spare >= 0:
@@ -7951,9 +7959,41 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
     plan.pre = ""
     plan.ids = {}
   for id, c in plan.always: g.plain_idx[id] = c + ""
+  let cached = g.ph_tables.len > 0 and n.id in g.ph_tables and not g.spec and s.count <= 120 and step == "1" and not range_down(n)
+  if cached: ph_table_copy(&g, n, header, cn, before, plan, ta, tb, &lp)
   let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
+  if cached: close(&g)
   for id, _ in plan.always: g.plain_idx.remove(id)
   return d
+
+# Check the dictionary sizes once. Short runs and large dictionaries get
+# the usual loop, with no cache lookup, and keep all its existing proofs.
+# A cache miss still calls the function and checks both indexes in place.
+fn ph_table_copy(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, ta: Str, tb: Str, var lp: Loop):
+  var guard = "((__int128)" + tb + " - " + ta + " >= 128)"
+  var tables: [PhTable] = []
+  for t in g.ph_tables[n.id]: tables.push(PhTable(t.id, t.name + "", t.dict, t.line))
+  for t in tables: guard += " && (" + var_lv(g, t.dict) + ").len <= 128"
+  if plan.pre != "" and plan.pre != "1": guard += " && (" + plan.pre + ")"
+  open(&g, "if (" + guard + ") {{")
+  for t in tables:
+    let seen = tmp(&g)
+    let entries = tmp(&g)
+    let rt = g.fns[t.name].ret
+    emit(&g, "uint64_t " + seen + " = 0; " + ct(g, rt) + " " + entries + "[64] = {{0}}; (void)" + seen + "; (void)" + entries + ";")
+    g.ph_at[t.id] = seen + " " + entries + " index"
+    rep_note(&g, "line {lnum(t.line)}: " + disp(t.name) + "(...) is pure: reuse results by unchanged list index for small dictionaries")
+  g.rep_mute += 1
+  g.vdepth += 1
+  if plan.pre != "": plain_on(&g, plan)
+  loop_copy(&g, n, header, cn, "", &lp)
+  if plan.pre != "": plain_off(&g, plan)
+  g.vdepth -= 1
+  g.rep_mute -= 1
+  for t in tables: g.ph_at.remove(t.id)
+  close(&g)
+  restore(&g, before)
+  open(&g, "else {{")
 
 # versioned's copies of loop n, for plan
 fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
@@ -12395,10 +12435,16 @@ fn ph_key(e: Node) -> Str:
   for k in e.kids: s += ph_key(k) + ","
   return s + ")"
 
+type PhTable:
+  id: Int
+  name: Str
+  dict: Int
+  line: Int
+
 type PhCall:
   id: Int
   key: Str
-  how: Int     # 1: the same through the loop, 2: through a pass
+  how: Int     # 1: invariant, 2: once per pass, 3: by list index
   fname: Str
   line: Int
   path: [Str]  # the branches it's in: "<if or match id>:<kid>"
@@ -12431,6 +12477,37 @@ fn ph_fixed_text(g: G, call: Node, bad: {Str: Bool}, passv: {Str: Bool}) -> Bool
     if ph_arg(g, x, bad, passv, 0) != 1: return false
   return true
 
+# A small read-only dictionary used through cyclic or indirect indexes.
+# A simple walk over the source list will not repeat, so skip it. Only
+# one argument may vary. Bound the number of results, not the input size.
+fn ph_indexed(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}) -> Bool:
+  if g.workload_off or e.kids.len < 2: return false
+  let f = e.kids[0].name
+  if not is_scalar(g.fns[f].ret) or g.fns[f].params[0].ty != "Str": return false
+  let a = e.kids[1]
+  if a.k != "arg" or a.flag or a.name != "" or a.kids.len != 1: return false
+  let sub = a.kids[0]
+  if sub.k != "index" or sub.kids.len != 2 or sub.id == 0: return false
+  let xs = sub.kids[0]
+  if xs.k != "name" or ph_arg(g, xs, bad, passv, 0) != 1: return false
+  let v = lookup(g, xs.name)
+  if v < 0 or g.vars[v].ty != "[Str]": return false
+  let idx = sub.kids[1]
+  if idx.k == "bin" and idx.op == "%" and idx.kids.len == 2 and idx.kids[0].k == "name":
+    let size = idx.kids[1]
+    if not rank_length(size, xs.name) and not (size.k == "int" and not size.big and size.ival >= 1 and size.ival <= 64): return false
+  elif idx.k == "index" and idx.kids.len == 2 and idx.kids[0].k == "name" and idx.kids[1].k == "name":
+    let ids = lookup(g, idx.kids[0].name)
+    if ids < 0 or g.vars[ids].ty != "[Int]": return false
+  else: return false
+  for i in 2..e.kids.len:
+    let p = e.kids[i]
+    if p.k != "arg" or p.name != "" or p.flag or p.kids.len != 1: return false
+    let x = p.kids[0]
+    if x.k != "name" and x.k != "str" and x.k != "int" and x.k != "bool": return false
+    if ph_arg(g, x, bad, passv, 0) != 1: return false
+  return true
+
 fn ph_collect(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, var path: [Str], var out: [PhCall]):
   let k = e.k
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return
@@ -12439,7 +12516,9 @@ fn ph_collect(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, var path: [St
     let fname = e.kids[0].name + ""
     if lookup(g, fname) < 0 and not (fname in bad) and e.kids.len - 1 == g.fns[fname].params.len:
       let h = ph_arg(g, e, bad, passv, 0)
-      if h > 0: out.push(PhCall(e.id, ph_key(e), h, fname, e.line, copy_strs(path)))
+      if h != 1 and ph_indexed(g, e, bad, passv):
+        out.push(PhCall(e.id, e.kids[1].kids[0].kids[0].name + "", 3, fname, e.line, []))
+      elif h > 0: out.push(PhCall(e.id, ph_key(e), h, fname, e.line, copy_strs(path)))
   elif k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and not (e.id in g.ph_at) and not (e.id in g.call_subst) and ph_fixed_text(g, e, bad, passv):
     out.push(PhCall(e.id, ph_key(e), 1, "." + e.kids[0].name, e.line, copy_strs(path)))
   let branchy = k == "if" or k == "match"
@@ -12519,7 +12598,7 @@ fn ph_hoists(g: G, n: Node) -> Bool:
   if g.ph_at.len > 0 and ph_at_in(g, n): return true
   let body = n.kids[n.kids.len - 1]
   for c in ph_cands(g, n):
-    if ph_private(g, c.fname): continue
+    if c.how == 3 or ph_private(g, c.fname): continue
     if c.how == 1: return true
     if ph_nested(body, c.id, false): return true
   return false
@@ -12544,18 +12623,29 @@ fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
   if calls.len == 0: return ids
   let body = n.kids[n.kids.len - 1]
   var count: {Str: Int} = {}
-  for c in calls: count[c.key] = count.get(c.key, 0) + 1
+  for c in calls:
+    if c.how != 3: count[c.key] = count.get(c.key, 0) + 1
   # (a call shared in a pass needs two that one pass can both run: else its flag only costs)
   var both: {Str: Bool} = {}
   for i in 0..calls.len:
     if calls[i].how != 2 or count[calls[i].key] < 2 or calls[i].key in both: continue
     for j in i + 1..calls.len:
-      if calls[j].key == calls[i].key and not ph_apart(calls[i].path, calls[j].path):
+      if calls[j].how == 2 and calls[j].key == calls[i].key and not ph_apart(calls[i].path, calls[j].path):
         both[calls[i].key] = true
         break
   var slot: {Str: Str} = {}
   var resets: [Str] = []
+  var tables: [PhTable] = []
   for c in calls:
+    if c.how == 3:
+      # Only innermost range loops have a cheap guard on the number of
+      # passes. Each parallel chunk builds its own tables.
+      if n.k == "range" and tables.len < 2 and not has_loop(body):
+        let v = lookup(g, c.key)
+        if v >= 0 and g.vars[v].state == "no":
+          tables.push(PhTable(c.id, c.fname + "", v, c.line))
+          ids.push(c.id)
+      continue
     if g.par_on and (c.how != 1 or not ph_private(g, c.fname)): continue
     if c.how == 2 and not (c.key in both): continue
     if not (c.key in slot):
@@ -12580,12 +12670,14 @@ fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
         if not has_str(g.ph_notes[n.line], nt): g.ph_notes[n.line].push(nt)
     g.ph_at[c.id] = slot[c.key] + ""
     ids.push(c.id)
+  if tables.len > 0: g.ph_tables[n.id] = tables
   if resets.len > 0:
     let first = body.kids[0].id
     g.ph_pre[first] = g.ph_pre.get(first, "") + join(resets, " ")
   return ids
 
 fn ph_leave(var g: G, n: Node, ids: [Int]):
+  g.ph_tables.remove(n.id)
   for id in ids: g.ph_at.remove(id)
   if n.kids.len > 0:
     let body = n.kids[n.kids.len - 1]
@@ -12600,9 +12692,27 @@ fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
   # A skipped call cannot take ownership of a last-use argument.
   let was_own = g.oc_live
   g.oc_live = false
+  var at = ""
+  var sub = ""
+  if sl.len == 3 and not g.spec:
+    let ix = e.kids[1].kids[0]
+    sub = value(&g, ix.kids[1], "Int").code + ""
+    at = tmp(&g)
+    g.ph_at[ix.id] = at + ""
   let r = gen_kind(&g, e, expect)
+  if at != "": g.ph_at.remove(e.kids[1].kids[0].id)
   g.oc_live = was_own
-  g.ph_at[e.id] = sl[0] + " " + sl[1]
+  g.ph_at[e.id] = " ".join(sl)
+  if sl.len == 3:
+    if at == "": return GR(r.code, r.ty, no_place())
+    let started = "({{ int64_t " + at + " = " + sub + "; "
+    if r.ty != rt: return GR(started + r.code + "; }})", r.ty, no_place())
+    let tmpv = tmp(&g)
+    let bit = "(UINT64_C(1) << ((uint64_t)" + at + " & 63))"
+    let inside = "(uint64_t)" + at + " < 64"
+    let hit = sl[1] + "[" + at + "]"
+    let code = started + ct(g, rt) + " " + tmpv + "; if (" + inside + " && (" + sl[0] + " & " + bit + ")) " + tmpv + " = " + hit + "; else {{ " + tmpv + " = " + r.code + "; if (" + inside + ") {{ " + hit + " = " + tmpv + "; " + sl[0] + " |= " + bit + "; }} }} " + tmpv + "; }})"
+    return GR(code, rt, no_place())
   g.tcache[e.id] = r.ty + ""
   if r.ty != rt: return GR(r.code, r.ty, no_place())
   if rt == "Str":

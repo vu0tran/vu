@@ -1,0 +1,17 @@
+# attack: cyclic and indirect pure string calls at the row and dictionary cutoffs, high indexes and parallel worker boundaries
+# expect: output 1524 1536 6843790 3518 10094 10930 181736
+fn cost(s: Str, pat: Str) -> Int:
+  return s.len * 2 + s.lower().find(pat)
+fn sum_tags(data: [Str], ids: [Int], pat: Str) -> Int:
+  var total = 0
+  for i in 0..ids.len: total += cost(data[ids[i]],pat)
+  return total
+fn run(m: Int, n: Int) -> Int:
+  var data: [Str] = []
+  for j in 0..m:
+    data.push("Tag_{j}" if j%3 != 0 else "Pkg.{j}")
+  var ids: [Int] = []
+  for i in 0..n: ids.push((27*i+7)%m)
+  return sum_tags(data,ids,"g")
+fn main():
+  print("{run(3,127)} {run(2,128)} {run(64,500003)} {run(65,257)} {run(128,707)} {run(129,763)} {run(257,12001)}")

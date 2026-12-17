@@ -1,18 +1,18 @@
-# Relative weights for 16 parts. On the cold gate in Actions run
-# 50127830171 the 2 differential shards took 893 and 1146 s, 4 targeted
-# shards 551–690 s, ARM64 619 and 681 s with 3 workers, and 4 split
-# shards 294–349 s. Reserve extra work for the explicit GCC release
-# build. Give the 4 differential and 4 targeted parts full cores.
+# Relative weights for 16 parts. Based on cold Actions runs 50137252273
+# and 50151405531. Four targeted shards took 564-899 s, four differential
+# shards 403-813 s and the two ARM64 shards 636-909 s with three workers.
+# Keep these build shards separate and leave room for serial tests.
+# One-core helpers can overlap. Weights include slack for host variation.
 # suite	seconds	shards (1: can't shard; N: SHARD=I/N, at most N)	fixed (seconds only shard 1 has)
-run_differential.sh	3405	64	0
-run_targeted.sh	3380	64	0
-run_split.sh	1420	16	50
+run_differential.sh	3050	64	0
+run_targeted.sh	3825	64	0
+run_split.sh	1475	16	50
 run_loops.sh	198	32	0
 run_tile.sh	240	16	0
-run_mt.sh	823	1	0
+run_mt.sh	825	1	0
 # Run 49404971578 took 1853 s including three 600 s watchdog waits. Allow extra for cold builds.
 run_cli.sh	120	1	0
-run_selfhost.sh	593	1	0
+run_selfhost.sh	500	1	0
 run_fmt.sh	146	1	0
 run_modules.sh	66	1	0
 run_memo.sh	90	1	0
@@ -35,9 +35,9 @@ run_mcp_vu.sh	9	1	0
 run_time_zones.sh	30	1	0
 run_pkg.sh	9	1	0
 run_profile.sh	35	1	0
-run_arm64.sh	1530	16	30
+run_arm64.sh	1675	16	30
 run_macos.sh	59	1	0
-run_wasm.sh	756	1	0
+run_wasm.sh	625	1	0
 run_re.sh	36	1	0
 run_re_inner.sh	91	1	0
 run_crypto.sh	13	1	0
@@ -54,7 +54,7 @@ run_pure.sh	0	1	0
 run_net.sh	76	1	0
 run_tls.sh	69	1	0
 run_http.sh	153	1	0
-run_web.sh	550	1	0
+run_web.sh	725	1	0
 run_h2.sh	29	1	0
 run_ws.sh	16	1	0
 run_pg.sh	52	1	0

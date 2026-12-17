@@ -998,7 +998,7 @@ static bool vu_mcompact_@@M@@(@@M@@ *m, vu_row_fold *s) {
     while (n < 4194304 && n - n / 8 < s->trips) n *= 2;
     /* A very large, nearly unique stream will need a larger map anyway. */
     if (s->trips > n - n / 8 && m->live > 16384 - 32) return false;
-    v->cells = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
+    v->cells = vu_sum_cells(n);
     if (!v->cells) return false;
     v->cap = n;
     v->order = (uint32_t *)vu_lalloc((size_t)n * sizeof(uint32_t));

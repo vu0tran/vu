@@ -63,7 +63,16 @@ for number, call, note in [
         (5991, ' = vu_own_result(', '.lower(...) is pure: computed on first use inside each worker chunk'),
         (5992, ' = vu_own_result(', None),
         (5993, ' = vu_own_result(', '.upper(...) is pure: computed once'),
-        (5994, ' = vu_own_result(', None)]:
+        (5994, ' = vu_own_result(', None),
+        (5995, '[64] = {0}; (void)', 'cost(...) is pure: reuse results by unchanged list index'),
+        (5996, '[64] = {0}; (void)', None),
+        (5997, '[64] = {0}; (void)', 'has_a(...) is pure: reuse results by unchanged list index'),
+        (5999, '[64] = {0}; (void)', 'score(...) is pure: reuse results by unchanged list index'),
+        (6000, '[64] = {0}; (void)', 'find(...) is pure: reuse results by unchanged list index'),
+        (6001, 'vu_case_take(VU_MV(v_input), 1)', 'reuse an owned string at its last case conversion'),
+        (6002, 'vu_case_take(VU_MV(', None),
+        (6003, '[64] = {0}; (void)', 'lead(...) is pure: reuse results by unchanged list index'),
+        (6004, '[64] = {0}; (void)', None)]:
     path, = (src.parent / 'targeted').glob(f'{number}_*.vu')
     for mode in ['off', 'on']:
         out = Path(work) / f'{number}-{mode}.c'
@@ -73,6 +82,11 @@ for number, call, note in [
                                 capture_output=True, text=True, check=True)
         code = out.read_text()
         assert (call in code) == (mode == 'on' and note is not None), (path, mode, call)
+        if number == 5995 and mode == 'on':
+            assert '.len <= 128' in code and 'fn_vu_par_sum_tags_' in code
+        if number == 6000 and mode == 'on':
+            assert 'line 14: find(...) is pure:' in result.stderr
+            assert 'line 13: find(...) is pure:' not in result.stderr
         if number == 5991 and mode == 'on':
             assert 'check_path(...) is pure: computed on first use inside each worker chunk' in result.stderr
             assert 'fn_vu_par_paths_' in code and '.find(...) is pure:' in result.stderr

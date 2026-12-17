@@ -131,8 +131,10 @@ esac
             run(waves, 'fail')
 
             mixed = 'run_arm64.sh@2of3 run_fmt.sh run_path.sh run_ffi.sh'
-            self.assertCountEqual(run(mixed)[0], ['2/3 3', ' 3', ' 3', ' 3'])
-            self.assertIn('2/3 3 3', (tests / 'workers').read_text().splitlines())
+            calls, _ = run(mixed)
+            self.assertEqual(calls[-1], '2/3 4')
+            self.assertEqual(calls[:-1], [' 4', ' 4', ' 4'])
+            self.assertIn('2/3 4 4', (tests / 'workers').read_text().splitlines())
             run(mixed, 'fail')
 
     def test_binary_cache(self):

@@ -7,6 +7,98 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Pure calls over indexed strings
+
+In an innermost range loop, `classify(names[ids[i]])` or
+`score(names[i % names.len], key)` can use a small table of results
+private to the loop or worker chunk. Only inferred pure calls returning
+a scalar qualify. The list and the other arguments must stay unchanged.
+Evaluate the index once, then call and check on the first use. Limit
+storage to two tables of 64 entries each. Index 64 and above takes the
+normal path. Calls with effects and writes through aliases stay in order.
+
+The first trial added a check on every pass. Classifying file names by
+suffix over 1.6 million indirect indices with one worker and 64 names
+went from 19.86 to 1.63 ms. With 65,536 names it went from 22.70 to
+23.92 ms. Choose the loop before it starts, requiring at least 128
+iterations and at most 128 names. In 17 rotating rounds against the
+compiler at `5e84c79ef`, the corresponding medians were 19.15 and
+1.56 ms, then 22.55 and 22.59 ms. At the default worker count a
+longer run with 6.4 million indices and 65,536 names took 11.63 and
+11.68 ms in 29 rounds. These are local loop timings on an M1 Max.
+The compiler also tried a faster copy for lists of plain values.
+Both C compilers already emitted equivalent instructions, so that
+experiment was dropped.
+
+Use a local string's last call to `lower` or `upper` in a new binding
+to transfer the owned buffer. The first attempt missed a named string
+because the compiler had taken its address to borrow it. Emitted C
+now shows the transfer in Mosaic's index preparation. Continue in place
+for equal-width Unicode mappings, handing off the original suffix at
+the first change of width.
+
+On a synthetic index of 120,000 Mosaic items, 21 alternating rounds
+of search preparation took 5.46 ms before the buffer transfer, 5.52 ms
+with just the transfer and 5.20 ms with equal-width Unicode handling.
+The category loop varied from 0.46 to 0.50 ms and listing rows stayed
+near 3.24 ms. These times exclude the filesystem scan.
+
+Round one exercised dictionary and iteration cutoffs, indirect bounds
+failures, mutable arguments, output, a skipped failing call, multiple
+result types, Unicode and retained strings. Ten new tests passed.
+Round two compared the in-place and ordinary case functions in 2,355,202
+calls covering every Unicode scalar, every two-byte string and empty
+input in both directions. The strict Apple Clang audit also flagged
+two old warnings. Initialize the thread-local storage probe and copy
+the directory name and file name using their known lengths. The
+comparison then passed under Clang ASan/UBSan and GCC 14 with no
+further differences or warnings.
+
+## Sparse group sums
+
+Compute home positions in batches of up to 256, fetching up to 64
+ahead. Overlap sparse reads with the next 48 entries in insertion
+order. Keep collision checks and updates in source order. On Linux,
+request transparent huge pages only for complete pages inside
+allocations of at least 8 MiB.
+The table works without the hint. [Runner trials](https://github.com/vu0tran/vu/actions/runs/50154586945)
+compared 12 variants of emitted C with the original and the C baseline.
+The combined variant took 58.14, 72.92 and 145.21 ms on ARM64 for
+3, 4 and 10 million rows. The supplied C took 108.21, 133.91 and
+295.43 ms. Those were prototype medians over nine measured rounds.
+
+With the rebuilt compiler the ten-million-row sparse case on an M1 Max
+took 92.38 ms against 188.54 ms with the rewrites off, 112.58 ms in C
+and 167.28 ms for the faster Rust implementation. The million-row
+mode 1 regression now took 7.88 ms against 15.75 ms with rewrites off.
+See [all 21-round comparisons](bench/automatic/README.md).
+
+Checked all six table sizes, batches of zero through 256, 129 keys
+colliding across the end of the table and the seven-eighths load
+cutoff. The traversal tests compared 1,050 results against the ordinary
+map. No differences were found. A second round of 464 generated
+data cases and 1,552 text cases matched with the rewrites disabled
+and under both sanitizer configurations.
+
+## Scheduling the Linux gate
+
+[Run 50151405531](https://github.com/vu0tran/vu/actions/runs/50151405531)
+used 11,955 summed job seconds and took 38m47s including queue time.
+The longest part spent 909 seconds testing ARM64 and 219 seconds
+on HTTP and jobs. Move these serial tests to other parts. Short tests
+finish before ARM64 gets the full runner. The cross-compiler can now
+reuse its own runtime header inside that job. Keep all 67 suites
+and 16 standard Linux parts. The ten scheduler tests passed on a
+repeat after a local mock compiler timed out during concurrent tests.
+
+That run's only failing suite was TLS under ThreadSanitizer. The Python
+test client read and wrote one SSL socket from separate threads.
+The same Vu server completed 35 of 48 transfers with the old client
+and 48 of 48 with one event loop and concurrent reads and writes.
+A send failure now propagates to the test. The full TLS suite passed
+30 checks plain and 30 with ASan/UBSan on macOS. The latter used a
+local listening-socket check in place of the Linux /proc check.
+
 ## Pure text operations inside workers
 
 Reuse a search, normalization or other eligible string operation on
