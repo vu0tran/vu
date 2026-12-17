@@ -1229,8 +1229,11 @@ static inline __attribute__((unused)) uint64_t vu_tune(int k) {
 #ifndef VU_PF_KEYS
 #define VU_PF_KEYS vu_tune(VU_T_KEYS)
 #endif
-typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; } vu_pf_smp;
+typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi, last; bool down; } vu_pf_smp;
+/* (down: a key smaller than the one sampled before it, the samples taken in the passes' order) */
 static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
+    if (s->n && (int64_t)k < s->last) s->down = true;
+    s->last = (int64_t)k;
     if (!s->n || (int64_t)k < s->lo) s->lo = (int64_t)k;
     if (!s->n || (int64_t)k > s->hi) s->hi = (int64_t)k;
     uint64_t i = (k * 0x9E3779B97F4A7C15ULL) >> 53;   /* (11 bits: 2 * VU_PF_SAMPLE slots) */
@@ -1245,6 +1248,22 @@ static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
 static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
     if ((uint64_t)s->hi - (uint64_t)s->lo < 4 * (uint64_t)trips) return false;
     return s->dup == 0 || (uint64_t)s->n * (uint64_t)s->n / (2 * (uint64_t)s->dup) >= (uint64_t)VU_PF_KEYS;
+}
+/* Whether a loop's lookups by the keys in a list (n elements at base, each key at off within its stride)
+   reach enough different keys to be worth fetching ahead: VU_PF_SAMPLE keys spread over the list,
+   counted as above. A big map whose lookups go to a few keys keeps those in cache, where the fetches
+   only cost (bench/intent/join with 1,000 keys of a 1M-key map: 12% more time). A short list isn't
+   sampled. */
+static inline bool vu_pf_lsmp(const void *base, size_t stride, size_t off, int64_t n) {
+    if (n < 4 * VU_PF_SAMPLE) return true;
+    vu_pf_smp s;
+    memset(&s, 0, sizeof s);
+    for (int64_t i = 0; i < VU_PF_SAMPLE; i++) {
+        uint64_t k;
+        memcpy(&k, (const char *)base + (size_t)(i * (n / VU_PF_SAMPLE)) * stride + off, sizeof k);
+        vu_pf_smp_add(&s, k);
+    }
+    return s.dup == 0 || (uint64_t)s.n * (uint64_t)s.n / (2 * (uint64_t)s.dup) >= (uint64_t)VU_PF_KEYS;
 }
 static inline uint8_t vu_byte(int64_t v, int line) {
     if (__builtin_expect((uint64_t)v > 255, 0)) vu_fail(line, "%lld does not fit in a Byte (0..255)", (long long)v);

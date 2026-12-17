@@ -1,0 +1,36 @@
+# attack: inserts keyed by a column (rows.key[i] after the struct-of-arrays rewrite, or a struct's [Int] field) fetched ahead: a big map of scattered keys, counts with get and +, an insert under an if, a column pushed to in the loop itself, and a key past the end of a shorter column
+# expect: output 300000 2 150000 600000 1000 300000 450000
+type Row:
+  key, val: Int
+
+type Bag:
+  ks: [Int]
+
+fn mix(x: Int) -> Int:
+  return (x *% -7046029254386353131) >>> 20
+
+fn main():
+  var rows: [Row] = []
+  for i in 0..600000: rows.push(Row(mix(i % 300000), i % 1000))
+  var seen: {Int: Bool} = {}
+  for row in rows: seen[row.key] = true
+  var cnt: {Int: Int} = {}
+  for row in rows: cnt[row.key] = cnt.get(row.key, 0) + 1
+  var some: {Int: Bool} = {}
+  for row in rows:
+    if row.val < 500: some[row.key] = true
+  var b = Bag([])
+  var grow: {Int: Int} = {}
+  for i in 0..600000:
+    b.ks.push(mix(i))
+    grow[b.ks[i]] = i
+  var c = Bag([])
+  for i in 0..1000: c.ks.push(mix(i))
+  var short: {Int: Int} = {}
+  for i in 0..c.ks.len: short[c.ks[i]] = i
+  var tot = 0
+  for k in cnt: tot += cnt[k]
+  var hit = 0
+  for row in rows:
+    if row.key in grow: hit += 1
+  print("{seen.len} {cnt[mix(7)]} {some.len} {grow.len} {short.len} {cnt.len} {hit - 150000}")

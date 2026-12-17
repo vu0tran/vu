@@ -7,6 +7,116 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A list element a later call needs read before an earlier call (index-tree walks -10%)
+
+In a tree kept in lists, `let a = height(t, t.lft[n])` then `let b = height(t, t.rgt[n])` read
+`t.rgt[n]` only after the whole left side was walked, so it was a cache miss of its own at every node;
+the two loads never overlapped. A call can change only what it is given with `&` (Vu has no global
+variables that change), so when nothing between the first call and the read changes the list or the
+index (assignments, `&` arguments, method calls: pp_written), declares either name again or holds a
+closure, the value can't differ. ehl_plan (c4_stmt.vu) reads it before the first call, guarded (0 when
+out of range), into a C variable; the read keeps only its bounds check, in its place, so a bad index
+still stops at its own line after the first call's effects. For `xs[i]` with xs an `[Int]` variable or
+a struct's `[Int]` field and i an Int variable or a literal, up to 4 statements ahead, or later in the
+same expression; not in tried copies or for lists stored narrowed.
+
+Cycles, best of 3, same outputs: bench/llm bst (the index-tree version) 86.0 G -> 77.3 G, now ahead
+of Rust's 80.5 G. A prefetch there instead of the read gained nothing (87.3 G): the line is gone again
+by the time the left side is done; the value has to be held. The other bench/llm programs unchanged;
+the compiler checking its own source 3.28 G instructions both (it uses the rewrite in about 1,000
+places).
+
+Attack round: 5949_early_reads (an index tree's height, size and in-order walk; both calls in one
+expression; a literal index; and every write that must stop it: the list given with & to the first
+call, a push through &, an assignment to an element, to the index, a declaration of the index between,
+swap, a closure reading the list, a write under an if) against Python; 5950_early_read_bounds (the
+read moved before a call that prints, out of range: it prints first, then stops at the read's line).
+The generated C showed the reads moved in height, size, walk and the one safe place in the write
+cases, and in none of the others. Findings: none in the rewrite. My own mistakes: the first version
+replaced the read only in g_index, but reads of copyable values go through place_at, so nothing was
+used; and two moves of borrowed nodes in the compiler's source (copy_node).
+
+Also fixed here (found by CI's `check --checks` test): the struct-field lookup prefetch above made
+pf_scan write the map's name with the key after it ("m " for the element itself), and two readers of
+it took that as the name. So a plain `for k in keys: ... m[k]` over an [Int] lost its lookups fetched
+ahead (each_prefetch), and a loop of such lookups that is also a sum was split into parallel chunks
+instead of being kept on one thread for the prefetch (alone_why). pf_map now strips it; the
+`--checks` report of 1082_prefetch_order is the same as main's again.
+
+## A map a loop fills made dense before the loop when a sample of its keys says it will be (groupsum over dense keys -18%)
+
+An Int-key map turns dense (its values in an array by key) once its keys fill a quarter of their
+range (rt/map_ic.c). A loop that adds 2M keys spread over 0..2M in random order reaches that only
+at about 500K keys, so it first builds a hashed table of 500K entries, growing it four times, and
+then converts it: bench/intent/groupsum (10M rows, 2M dense keys) spent 30 of its insert loop's 75
+ms on the first 7% of its rows.
+
+ins_prefetch already samples 1,024 of such a loop's keys before it starts (their range, and how
+often they repeat, which estimates how many different keys there are). With the sample, an empty
+map is now made dense right away when its range is under the rule's limit (vu_dsp times the
+estimated keys, no more than the passes): vu_mdpre, with the order list for keys in any order. The
+estimate is its peak, so that a key past the sampled range grows the buckets rather than turning
+the map hashed. Keys that never go down in the sample are left alone: they make the map values-only
+(no order list) on their own, and made dense here bench/lib/idmap took 25% more time and 12 MB more.
+
+Cycles, best of 3, same outputs: groupsum dense keys 0.320 G -> 0.262 G and 204 -> 186 MB peak; 1,000
+keys and scattered keys unchanged (0.112 G, 0.58-0.60 G both); bench/lib idmap 0.093 G and intmap
+0.157 G both.
+
+Attack round: 5948_dense_presize (an order-sensitive checksum of each map: keys past the sampled
+range up and down, keys far enough to turn the map hashed, negative keys, a map not empty before
+its loop, keys removed and put back after, a loop that stops early, keys that only go up), against
+Python and under the sanitizers; a build printing each presize showed it on the six maps meant to
+get it and not on the rest. Findings: idmap's regression above (fixed). My own test mistake: the
+first version's loops were too short for ins_prefetch's sample (a loop whose map can't reach 8 MB
+isn't sampled), so nothing was presized.
+
+## Inserts and lookups keyed by a struct's field fetched ahead (distinct -26%, join -17% over scattered keys)
+
+ins_prefetch (c4_stmt.vu) fetches the bucket of the insert 16 passes ahead when a loop's map will
+be big. It took only keys computed from [Int] lists, so the commonest shape, a loop over a list of
+structs inserting by a field, never got it:
+
+- `for row in rows: seen[row.key] = true`, rows a list of structs: the body's `let row = rows[i]`
+  is read by the copy only as `rows.data[i].key`, checked against the length (ipf_elt). The loop's
+  bound `0..rows.len` reads only a length (the kind lenof).
+- the same loop after the struct-of-arrays rewrite, `seen[rows.key[i]] = true` (an unchecked
+  index), and any `[Int]` field of a struct variable, `m[b.ks[i]] = ...` (the kind col).
+
+The copy reads a list's data and length again on every pass, so a body that pushes to it is safe.
+
+bench/intent/distinct (10M rows, cycles, best of 3): 2M scattered keys 0.65 G -> 0.48 G, the same
+output; 1,000 keys 0.135 G -> 0.137 G and 2M dense keys 0.214 G -> 0.215 G (the sample still picks the
+plain copy). The test scaled 10 times (five insert loops over 6M rows, a list of structs and a
+column): 2.09 G -> 1.85 G for the whole program.
+
+Lookups too: each_prefetch fetched ahead only for an element loop over an [Int]. Now:
+
+- `for row in rows: if row.key in m:` over a list of structs (vu_mpff, rt/map_io.c: the key at its
+  offset in each element);
+- range loops, `for i in 0..xs.len: if xs[i] in m:` and the struct-of-arrays rewrite's `rows.key[i]`
+  (lpf_range: two copies chosen before the loop, as each_as_range does).
+
+Both new paths fetch only for a hashed table of 8 MB or more whose keys reach enough different
+entries: 1,024 keys sampled over the list (vu_pf_lsmp), as ins_prefetch samples inserts. Without the
+sample bench/intent/join with 1,000 keys of a 1M-key map took 12% more time (the keys stay in cache),
+and its 1M dense ids 28% more (a dense table, now never fetched for).
+
+Cycles, best of 3, same outputs: join (10M rows) scattered keys 0.647 G -> 0.536 G, dense 0.306 G ->
+0.293 G, 1,000 keys 0.27 G both; a list-of-structs lookup loop over 10M rows, 2M-key map, 0.69 G ->
+0.59 G, 1,000-key map 0.318 G both. bench/workloads: unchanged (within 1.2%).
+
+Attack round 2: 5947_lookup_prefetch_field (k in m, m[k] and m.get by fields of a list of structs and of
+columns, two maps by two fields, one map by two fields and a map changed in the loop, neither fetched,
+an empty list, a range loop over an [Int]), against Python and under the sanitizers. Findings: none.
+My own mistakes: the struct-of-arrays rewrite applies to every list of a struct type, so the test's
+list-of-structs case needed a type of its own to stay one.
+
+Attack round: 5946_ins_prefetch_column (a big map of scattered keys, counts, an insert under an if, a
+column pushed to in its own loop, a key past the end of a shorter column), checked against Python and
+under the sanitizers; it fired on all five loops. Findings: none. My own test mistake: `m[k] += 1` of
+a missing key panics in Vu (written with m.get).
+
 ## Inferring a sorted prefix, clustered groups and record sums
 
 A local numeric sort followed only by bounded reads can use the stable

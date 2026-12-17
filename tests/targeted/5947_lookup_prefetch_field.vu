@@ -1,0 +1,60 @@
+# attack: lookups fetched ahead by a struct's field, in a list of structs (a parameter: vu_mpff) and in the columns of the struct-of-arrays rewrite (lpf_range), and by xs[i] of an [Int] in a range loop: k in m, m[k], m.get(k, d) by one field, two maps by two fields, one map by two fields (not fetched), a map changed in the loop (not fetched), an empty list, and a key read past the last element
+# expect: output 0 428572 384928148 467033 85714 214286 288 637222696 0 86764517
+type Row:
+  a, b, val: Int
+
+type Obj:
+  a, val: Int
+
+fn mix(x: Int) -> Int:
+  return (x *% -7046029254386353131) >>> 20
+
+fn pick(r: Obj) -> Int:
+  return r.a % 1000 + r.val
+
+# (pick takes a whole Obj: an [Obj] stays a list of structs, fetched by vu_mpff)
+fn aos(rows: [Obj], ma: {Int: Int}) -> Int:
+  var c = 0
+  for row in rows:
+    if row.a in ma: c += ma[row.a] + pick(row)
+  return c
+
+fn idx(ks: [Int], m: {Int: Int}) -> Int:
+  var c = 0
+  for i in 0..ks.len: c += m.get(ks[i], 1)
+  return c
+
+fn main():
+  var none: [Row] = []
+  var rows: [Row] = []
+  for i in 0..600000: rows.push(Row(mix(i * 7 % 900000), mix(i * 13 % 700000), i % 1000))
+  var ma: {Int: Int} = {}
+  for i in 0..600000: ma[mix(i)] = i % 977
+  var mb: {Int: Int} = {}
+  for i in 0..400000: mb[mix(i)] = i % 501
+  var e = 0
+  for row in none:
+    if row.a in ma: e += 1
+  var hit = 0
+  for row in rows:
+    if row.a in ma: hit += 1
+  var s = 0
+  for row in rows: s += ma.get(row.a, 3) * row.val % 1000 + mb.get(row.b, 1)
+  var both = 0
+  for row in rows:
+    if row.a in mb or row.b in mb: both += 1
+  var ch: {Int: Int} = {}
+  for i in 0..300000: ch[mix(i)] = i
+  var gone = 0
+  for row in rows:
+    if row.a in ch:
+      ch.remove(row.a)
+      gone += 1
+  var last = 0
+  for row in rows:
+    if row.b in mb: last = mb[row.b]
+  var objs: [Obj] = []
+  for i in 0..rows.len: objs.push(Obj(rows[i].a, rows[i].val))
+  var ks: [Int] = []
+  for row in rows: ks.push(row.b)
+  print("{e} {hit} {s} {both} {ch.len} {gone} {last} {aos(objs, ma)} {aos([], ma)} {idx(ks, mb)}")

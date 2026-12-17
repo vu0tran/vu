@@ -1,0 +1,102 @@
+# attack: xs[i] read before an earlier call (ehl_plan): an index tree's walks (two calls by lft[n], rgt[n]), both calls in one expression, a literal index, and what must stop it: the list given with & to the first call, a method call on it, an assignment to it, to the index, a declaration shadowing either, swap, a closure, a write under an if between them
+# expect: output 181195 42 181195 7559013932158063376 32782
+type Tree:
+  key: [Int]
+  lft: [Int]
+  rgt: [Int]
+
+fn height(t: Tree, n: Int) -> Int:
+  if n < 0:
+    return 0
+  let a = height(t, t.lft[n])
+  let b = height(t, t.rgt[n])
+  return 1 + max(a, b)
+
+fn size(t: Tree, n: Int) -> Int:
+  if n < 0:
+    return 0
+  return 1 + size(t, t.lft[n]) + size(t, t.rgt[n])
+
+fn walk(t: Tree, n: Int, var s: Int):
+  if n < 0:
+    return
+  walk(t, t.lft[n], &s)
+  s = s *% 31 +% t.key[n]
+  walk(t, t.rgt[n], &s)
+
+fn ins(var t: Tree, x: Int):
+  if t.key.len == 0:
+    t.key.push(x)
+    t.lft.push(-1)
+    t.rgt.push(-1)
+    return
+  var cur = 0
+  while true:
+    if x == t.key[cur]:
+      return
+    if x < t.key[cur]:
+      if t.lft[cur] < 0:
+        t.lft[cur] = t.key.len
+        t.key.push(x)
+        t.lft.push(-1)
+        t.rgt.push(-1)
+        return
+      cur = t.lft[cur]
+    else:
+      if t.rgt[cur] < 0:
+        t.rgt[cur] = t.key.len
+        t.key.push(x)
+        t.lft.push(-1)
+        t.rgt.push(-1)
+        return
+      cur = t.rgt[cur]
+
+fn f(x: Int) -> Int:
+  return x * 3 + 1
+
+fn bump(var xs: [Int]) -> Int:
+  xs[1] = xs[1] + 100
+  return 7
+
+fn grow(var xs: [Int]) -> Int:
+  xs.push(5)
+  return 1
+
+fn edges(xs: [Int]) -> Int:
+  var ys = copy(xs)
+  var i = 1
+  let a = f(ys[0])
+  let b = bump(&ys) + f(ys[1])
+  let c = f(i)
+  i = 2
+  let d = f(ys[i])
+  let e = grow(&ys)
+  let g = f(ys[ys.len - 1]) + f(ys[3])
+  let h = f(a)
+  ys[2] = 50
+  let k = f(ys[2])
+  let m = f(b)
+  if a > 0:
+    ys[3] = 77
+  let p = f(ys[3])
+  let q = f(c)
+  var zs = [9, 9, 9, 9]
+  swap(&ys, &zs)
+  let r = f(ys[0])
+  let u = f(d)
+  let add = fn(x: Int) => x + ys[0]
+  let v = f(ys[1]) + add(1)
+  let w = f(e)
+  let ix = 0
+  let z = f(ys[ix])
+  return a + b * 3 + c * 5 + d * 7 + g * 11 + h * 13 + k * 17 + m * 19 + p * 23 + q * 29 + r * 31 + u * 37 + v * 41 + w * 43 + z * 47
+
+fn main():
+  var t = Tree([], [], [])
+  var s = 12345
+  for i in 0..200000:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    ins(&t, (s >>> 20) % 1000000)
+  var acc = 0
+  walk(t, 0, &acc)
+  print("{t.key.len} {height(t, 0)} {size(t, 0)} {acc} {edges([1, 2, 3, 4])}")

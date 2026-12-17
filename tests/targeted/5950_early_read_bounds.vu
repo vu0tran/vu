@@ -1,0 +1,14 @@
+# attack: a read moved before an earlier call (ehl_plan) whose index is out of range: it must still stop at its own line, after the first call has printed
+# expect: panic 5950_early_read_bounds.vu:13
+fn show(x: Int) -> Int:
+  print("first {x}")
+  return x
+
+fn main():
+  let xs = [10, 20, 30]
+  var n = 1
+  if xs.len > 2:
+    n = 5
+  let a = show(xs[0])
+  let b = show(xs[n])
+  print("{a + b}")
