@@ -3217,11 +3217,52 @@ fn vr_let(var g: G, n: Node, roots: [Int]) -> Bool:
   emit(&g, "vu_str *" + vc + " = &" + hv + ";")
   hc_decl(&g, v)
   let si = g.scopes.len - 1
-  for r in roots:
+  let sps = vr_soft_paths(&g, e, roots)
+  for j in 0..roots.len:
+    let r = roots[j]
+    while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
     g.scopes[si].softs.push(v)
     g.scopes[si].soft_roots.push(soft_root(g, r))
     g.scopes[si].soft_owns.push(ot)
+    g.scopes[si].soft_paths.push(sps[j] + "")
   return false
+
+# For each of vr_roots(e)'s roots in order, the path under it the lent string may point into: where
+# the argument is a plain variable and its parameter's lent strings come from known fields
+# (vr_path), the place of those fields of it (soft_path), else "?".
+fn vr_soft_paths(var g: G, e: Node, roots: [Int]) -> [Str]:
+  let n = roots.len
+  var out: [Str] = []
+  var ok = e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.vr_path
+  var j = 0
+  if ok:
+    let f = e.kids[0].name
+    for k in 1..e.kids.len:
+      if is_scalar(g.fns[f].params[k - 1].ty): continue
+      var a = copy_node(e.kids[k].kids[0])
+      if a.k == "ref" and a.kids.len > 0: a = copy_node(a.kids[0])
+      var sp = "?"
+      let fp = g.vr_path[f][k - 1]
+      if a.k == "name" and fp != "?":
+        let v = lookup(g, a.name)
+        if v >= 0 and soft_root(g, v) == v:
+          let ln = a.line
+          var x = a
+          if fp != "":
+            for fname in fp.split("."):
+              var fx = synth_node(&g, "field", ln)
+              fx.name = fname + ""
+              fx.kids.push(x)
+              x = fx
+          let p = place(&g, x)
+          if p.ok and j < n and soft_root(g, p.root) == p.root and p.root == soft_root(g, roots[j]): sp = soft_path(g, p.root, p.code)
+      out.push(sp)
+      j += 1
+  if out.len != n:
+    var un: [Str] = []
+    for i in 0..n: un.push("?")
+    return un
+  return out
 
 fn bool_c(b: Bool) -> Str:
   if b: return "1"

@@ -1,0 +1,122 @@
+# attack: a lent string's view (let t = peek(c), peek returning c.toks[c.pos]) keeps no copy while other fields change, and still copies itself when its field, an element, the list's buffer, the whole struct, a nested field or a moved owner changes
+# expect: output alpha1 alpha1 alpha1 alpha1 alpha1 alpha1 inner inner inner t1 o0 alpha1 alpha1 alpha1 alpha1,beta2,gamma3,
+type Inner:
+  name: Str
+  tags: [Str]
+
+type P:
+  toks: [Str]
+  pos: Int
+  inner: Inner
+  other: [Str]
+
+fn peek(c: P) -> Str:
+  if c.pos < c.toks.len: return c.toks[c.pos]
+  return ""
+
+fn nm(c: P) -> Str:
+  return c.inner.name
+
+fn tag(c: P, i: Int) -> Str:
+  return c.inner.tags[i]
+
+fn either(c: P, k: Bool) -> Str:
+  if k: return c.toks[0]
+  return c.other[0]
+
+fn bump(var c: P):
+  c.pos += 1
+
+fn clobber(var c: P):
+  c.toks[0] = "clob" + "bered"
+
+fn grow(var c: P):
+  for i in 0..100: c.toks.push("g{i}")
+
+fn mk() -> P:
+  return P(["alpha" + "1", "beta" + "2", "gamma" + "3"], 0, Inner("in" + "ner", ["t" + "0", "t" + "1"]), ["o" + "0"])
+
+fn main():
+  var out: [Str] = []
+  # 1. pos changes, view stays (no copy needed; value must stay right)
+  var c = mk()
+  let t = peek(c)
+  c.pos += 1
+  bump(&c)
+  out.push(t)
+  # 2. the element itself is replaced
+  var c2 = mk()
+  let t2 = peek(c2)
+  c2.toks[0] = "zz" + "z"
+  out.push(t2)
+  # 3. the list grows (moves its buffer)
+  var c3 = mk()
+  let t3 = peek(c3)
+  for i in 0..1000: c3.toks.push("x{i}")
+  out.push(t3)
+  # 4. a callee replaces the element
+  var c4 = mk()
+  let t4 = peek(c4)
+  clobber(&c4)
+  out.push(t4)
+  # 5. a callee grows the list
+  var c5 = mk()
+  let t5 = peek(c5)
+  grow(&c5)
+  out.push(t5)
+  # 6. the whole struct is replaced
+  var c6 = mk()
+  let t6 = peek(c6)
+  c6 = P(["new" + "!"], 0, Inner("i" + "2", []), [])
+  out.push(t6)
+  # 7. nested field: other fields change, then the field itself
+  var c7 = mk()
+  let t7 = nm(c7)
+  c7.pos = 5
+  c7.toks.push("q" + "q")
+  c7.inner.tags.push("u" + "u")
+  out.push(t7)
+  c7.inner.name = "renamed" + "!"
+  out.push(t7)
+  # 8. nested replaced whole
+  var c8 = mk()
+  let t8 = nm(c8)
+  c8.inner = Inner("w" + "w", [])
+  out.push(t8)
+  # 9. an element of a nested list
+  var c9 = mk()
+  let t9 = tag(c9, 1)
+  c9.inner.name = "n" + "n"
+  c9.inner.tags[1] = "rep" + "laced"
+  out.push(t9)
+  # 10. two fields: either may be the source
+  var c10 = mk()
+  let t10 = either(c10, false)
+  c10.other[0] = "oth" + "er!"
+  out.push(t10)
+  var c11 = mk()
+  let t11 = either(c11, true)
+  c11.toks[0] = "tok" + "!"
+  out.push(t11)
+  # 12. moved away, then the new owner changes it
+  var c12 = mk()
+  let t12 = peek(c12)
+  var d = c12
+  d.toks[0] = "moved" + "!"
+  out.push(t12)
+  # 13. truncated
+  var c13 = mk()
+  let t13 = peek(c13)
+  c13.toks.truncate(0)
+  c13.toks.push("after" + "trunc")
+  out.push(t13)
+  # 14. in a loop: the view taken each pass, pos moves, the element changes on later passes
+  var c14 = mk()
+  var seen = ""
+  while c14.pos < 3:
+    let tt = peek(c14)
+    c14.pos += 1
+    if c14.pos < 3: c14.toks[c14.pos - 1] = "w{c14.pos}"
+    seen += tt + ","
+  out.push(seen)
+  print(" ".join(out))
