@@ -7,6 +7,35 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Automatic list operations and slow cached scripts
+
+Ordinary loops now have five more guarded implementations. The same source
+runs with and without them. No new built-ins or imports. A successful slow
+cache hit can promote plain `vu run` to the full optimizer on its next run.
+The one-second wall-time threshold includes waiting for I/O. It is a heuristic.
+
+Five alternating runs on arm64 macOS, median process time in milliseconds
+including input construction, using `bench/automatic/rows.vu` with the three
+arguments shown. The baseline disables just this batch with `VU_BULK=off`.
+All outputs matched, including the Float result bits.
+
+| Work | Arguments | Baseline | Default |
+| --- | --- | ---: | ---: |
+| Repeated string grouping | 1 100000 80 | 68.29 | 22.35 |
+| JSON record sums | 2 100000 40 | 79.38 | 23.20 |
+| Matrix-vector products | 3 512 600 | 118.05 | 40.78 |
+| Build and walk adjacency lists | 4 400000 1 | 19.05 | 16.70 |
+| Byte substitutions | 5 100003 2001 | 66.52 | 15.72 |
+
+First round found that packing Int lists into byte vectors slowed Fannkuch
+at n=10 from 171 to 228 ms. Removed that rewrite. The shuffle applies to
+byte tables. Compacting an already built graph also lost time, so only the
+construction loop builds compact storage directly. At 10,000 vertices the
+difference was within noise. Second round found no discrepancy in six
+targeted tests and 15,000 JSON comparisons against ordinary decoding,
+including malformed input. Checked promotion and edits with a recording
+C compiler. No universal speedup is implied.
+
 ## Fix: a split's pieces taken out of the list a loop consumes are copied (vgolint read no config file)
 
 `for l0 in src.split("\n"): var l = l0 + ""; ...; lines.push(l)` as a parallel map (which makes the

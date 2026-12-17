@@ -968,6 +968,8 @@ fn stmts(var g: G, b: Node) -> Bool:
         any = true
       pf_cs.push(c)
     if not any: pf_cs = []
+  var edge_drop = ""
+  var edge_end = -1
   var streamed = -1
   var promote = -1
   for i in 0..b.kids.len:
@@ -1030,7 +1032,17 @@ fn stmts(var g: G, b: Node) -> Bool:
         let w = pf_stmt_w(g, st, nm[0], nm[1], nm[2], nm[3])
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
+    let bulk = not g.bulk_off and not g.par_on and not st.is_par
+    var decode = 0
+    if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
     hoist_tries(&g, st)
+    var guard = ""
+    if bulk and (st.k == "range" or st.k == "each"):
+      guard = bulk_guard(&g, st)
+      if guard == "" and st.k == "range":
+        guard = bulk_edges(&g, b, i, &edge_drop)
+        if guard != "": edge_end = i + 1
+      if guard != "": open(&g, "if (!(" + guard + ")) {{")
     if st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
       let sb = tmp(&g)
       emit(&g, "uint8_t " + sb + "[VU_BUILD_BUF]; /* transient cache key */")
@@ -1068,6 +1080,9 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if guard != "": close(&g)
+    if decode != 0: g.bulk_json.remove(decode)
+    if i == edge_end: emit(&g, edge_drop)
     if i == promote:
       let vc = var_lv(g, lookup(g, b.kids[i - 1].name))
       emit(&g, vc + " = vu_str_unstack(&" + vc + ");")
@@ -1934,6 +1949,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     var ph: [Int] = []
     var decls: [Str] = []
     if g.ph_pure.len > 0 and not n.is_par and not g.par_on: ph = ph_enter(&g, n, &decls)
+    let groups = bulk_enter(&g, n, &decls)
     let prefix = prefix_enter(&g, n, &decls)
     var held = hdr_hold(&g, n, &decls)
     let delta = delta_enter(&g, n, &decls)
@@ -1948,6 +1964,7 @@ fn stmt(var g: G, n: Node) -> Bool:
       rep_leave(&g, pushed)
     elif k == "range": d = s_range(&g, n)
     else: d = s_each(&g, n)
+    if groups != 0: g.bulk_keys.remove(groups)
     if prefix != 0: g.prefix_sums.remove(prefix)
     if delta != 0: g.delta_counts.remove(delta)
     if ph.len > 0: ph_leave(&g, n, ph)

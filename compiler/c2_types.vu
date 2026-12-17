@@ -229,6 +229,9 @@ type G:
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   prefix_sums: {Int: Str} = {}   # inner each id -> local C prefix state
   workload_off: Bool = false
+  bulk_off: Bool = false
+  bulk_json: {Int: Str} = {}
+  bulk_keys: {Int: Str} = {}
   sort_keep: {Int: Int} = {}   # numeric key sort immediately truncated to a literal prefix
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true

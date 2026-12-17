@@ -1,0 +1,12 @@
+# attack: a short final row after a complete batch retains its bounds error
+# expect: panic index 31 out of bounds
+fn main():
+  var matrix: [[Float]] = []
+  let x = [0.5] * 32
+  for i in 0..5: matrix.push([1.0] * (31 if i == 4 else 32))
+  var s = 0.0
+  for row in matrix:
+    var d = 0.0
+    for j in 0..x.len: d += row[j] * x[j]
+    s += d
+  print("{s}")

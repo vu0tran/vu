@@ -1,0 +1,91 @@
+# Use the same source and inputs for both compiler builds.
+
+fn walk(n: Int, passes: Int) -> Int:
+  var adj: [[Int]] = []
+  for i in 0..n:
+    adj.push([(i + 1) % n, (i + 3) % n, i, (i + 5) % n])
+  var total = 0
+  for k in 0..passes:
+    for i in 0..n:
+      let u = (i + k) % n
+      for v in adj[u]: total += v
+  return total
+
+fn group(n: Int, passes: Int) -> Int:
+  var labels: [Str] = []
+  var weights: [Int] = []
+  for i in 0..n:
+    labels.push("store-{i % 701}")
+    weights.push(i % 101)
+  var answer = 0
+  for k in 0..passes:
+    weights[k % n] += 1
+    var sums: {Str: Int} = {}
+    for i in 0..n: sums[labels[i]] = sums.get(labels[i], 0) + weights[i]
+    for _, s in sums: answer += s * s
+  return answer
+
+type Row:
+  amount: Int
+
+fn parse(n: Int, passes: Int) -> Int throws:
+  var rows: [Row] = []
+  for i in 0..n: rows.push(Row(i % 127))
+  let text = to_json(rows)
+  var total = 0
+  for k in 0..passes:
+    let decoded = from_json(text, [Row])?
+    for r in decoded: total += r.amount
+  return total
+
+fn products(n: Int, passes: Int) -> Float:
+  var rows: [[Float]] = []
+  var x = [1.0] * n
+  for i in 0..n:
+    var row: [Float] = []
+    for j in 0..n: row.push(float((i + j) % 127) / 7.0)
+    rows.push(row)
+  var total = 0.0
+  for k in 0..passes:
+    x[k % n] += 1.0
+    for row in rows:
+      var v = 0.0
+      for j in 0..n: v += row[j] * x[j]
+      total += v
+  return total
+
+fn build(n: Int) -> Int:
+  var src: [Int] = []
+  var dst: [Int] = []
+  for i in 0..4 * n:
+    src.push(i % n)
+    dst.push((i * 31 + i / n) % n)
+  var total = 0
+  var adj: [[Int]] = []
+  for i in 0..n: adj.push([])
+  for i in 0..src.len: adj[src[i]].push(dst[i])
+  for row in adj:
+    for i in 0..row.len: total += row[i] * i
+  return total
+
+fn main() throws:
+  let test = arg(1, 0)
+  let n = arg(2, 512)
+  let passes = arg(3, 20)
+  if test == 0: print("{walk(n, passes)}")
+  if test == 1: print("{group(n, passes)}")
+  if test == 2: print("{parse(n, passes)?}")
+  if test == 3: print("{products(n, passes).bits()}")
+  if test == 4: print("{build(n)}")
+  if test == 5: print("{translate(n, passes)}")
+
+fn translate(n: Int, passes: Int) -> Int:
+  var digits: [Byte] = []
+  for i in 0..16: digits.push(byte(15 - i))
+  var data: [Byte] = []
+  for i in 0..n: data.push(byte(i % 16))
+  for k in 0..passes:
+    for i in 0..data.len: data[i] = digits[int(data[i])]
+  var total = 0
+  for c in data: total += int(c)
+  return total

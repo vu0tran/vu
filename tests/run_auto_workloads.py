@@ -9,6 +9,32 @@ from pathlib import Path
 from nettest import VU, build, work
 
 src = Path(__file__).parent / 'auto_workloads'
+# Exercise all five guards with plain source, on both sides of their size
+# cutoffs. Compare exact bits for floating point and preserve compiler notes
+# so a silently disabled optimization cannot make the tests pass.
+bulk = []
+for mode in ['off', 'default']:
+    env = os.environ.copy()
+    env.pop('VU_BULK', None)
+    env.pop('VU_WORKLOAD', None)
+    if mode == 'off':
+        env['VU_BULK'] = 'off'
+    exe = os.path.join(work, 'bulk-' + mode)
+    rows = src.parents[1] / 'bench' / 'automatic' / 'rows.vu'
+    result = subprocess.run(VU + ['build', str(rows), '--explain', '-o', exe], env=env,
+                            stderr=subprocess.PIPE, text=True, check=True)
+    for note in ['shuffle byte table', 'compact edge buffer', 'reuse verified string',
+                 'stream JSON into', 'batch independent row']:
+        assert (note in result.stderr) == (mode == 'default'), result.stderr
+    bulk.append(exe)
+
+for test, sizes in [(1, [77, 5001]), (2, [1, 4001]), (3, [3, 16, 67]),
+                    (4, [64, 1201]), (5, [16, 127, 128, 145, 10277])]:
+    for size in sizes:
+        outputs = [subprocess.check_output([exe, str(test), str(size), '7'], timeout=30)
+                   for exe in bulk]
+        assert outputs[0] == outputs[1], (test, size, outputs)
+
 folds = []
 for mode in ['off', 'on']:
     exe = os.path.join(work, mode)
@@ -90,4 +116,4 @@ def check_pool(fail):
 
 check_pool(False)
 check_pool(True)
-print('5 passed, 0 failed')
+print('10 passed, 0 failed')

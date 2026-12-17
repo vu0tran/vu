@@ -451,3 +451,38 @@ static bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {
     drop_Str(&j->path);
     return ok;
 }
+/* Speculate only on compact integer arrays and exact single-field records.
+   Commit once, after the closing bracket. Any other spelling or overflow
+   goes through the ordinary decoder and loop, including their diagnostics. */
+static inline bool vu_bulk_json(vu_str text, const char *key, size_t len, int64_t *out) {
+    if (text.len < 32 || text.data[0] != '[') return false;
+    const uint8_t *p = text.data + 1, *end = text.data + text.len;
+    int64_t total = *out;
+    for (;;) {
+        if (key) {
+            if ((size_t)(end - p) < len + 4 || p[0] != '{' || p[1] != '"' ||
+                memcmp(p + 2, key, len) || p[len + 2] != '"' || p[len + 3] != ':') return false;
+            p += len + 4;
+        }
+        bool neg = p < end && *p == '-';
+        p += neg;
+        if (p == end || (unsigned)(*p - '0') > 9) return false;
+        int64_t v = *p++ - '0';
+        if (v) {
+            const uint8_t *first = p;
+            while (p < end && (unsigned)(*p - '0') <= 9) {
+                if (p - first >= 17) return false;
+                v = v * 10 + (*p++ - '0');
+            }
+        }
+        if (__builtin_add_overflow(total, neg ? -v : v, &total)) return false;
+        if (key && (p == end || *p++ != '}')) return false;
+        if (p == end) return false;
+        if (*p == ']') {
+            if (p + 1 != end) return false;
+            *out = total;
+            return true;
+        }
+        if (*p++ != ',') return false;
+    }
+}

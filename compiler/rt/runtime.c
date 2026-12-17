@@ -3265,6 +3265,130 @@ static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
    the first hold. */
 typedef uint8_t vu_b16 __attribute__((vector_size(16)));
 static inline vu_b16 vu_b16_load(const uint8_t *p) { vu_b16 v; memcpy(&v, p, 16); return v; }
+/* A byte-indexed table that fits in one register. Bail out before
+   the first store if an index is invalid, preserving the panic site. */
+static inline bool vu_bulk_lookup(uint8_t *dst, int64_t cap, const uint8_t *src, int64_t n,
+                                  const uint8_t *table, int64_t size) {
+#if defined(__SSSE3__) || (defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (size != 16 || n < 128 || n > cap) return false;
+    vu_b16 high = {0};
+    int64_t i = 0;
+    for (; i <= n - 16; i += 16) high |= vu_b16_load(src + i);
+    for (int j = 0; j < 16; ++j) if (high[j] > 15) return false;
+    for (; i < n; ++i) if (src[i] > 15) return false;
+    vu_b16 x = vu_b16_load(table);
+    for (i = 0; i <= n - 16; i += 16) {
+        vu_b16 m = vu_b16_load(src + i), r;
+#if defined(__SSSE3__)
+        typedef char vc16 __attribute__((vector_size(16)));
+        r = (vu_b16)__builtin_ia32_pshufb128((vc16)x, (vc16)m);
+#elif defined(__clang__)
+        typedef int8_t vi16 __attribute__((vector_size(16)));
+        r = (vu_b16)__builtin_neon_vqtbl1q_v((vi16)x, (vi16)m, 48);
+#else
+        r = __builtin_shuffle(x, m);
+#endif
+        memcpy(dst + i, &r, 16);
+    }
+    for (; i < n; ++i) dst[i] = table[src[i]];
+    return true;
+#else
+    return false;
+#endif
+}
+
+typedef struct { uint32_t *data; int64_t n; bool enabled; } vu_bulk_ids;
+static inline void vu_bulk_release(vu_bulk_ids *ids) { free(ids->data); }
+static inline bool vu_bulk_ready(vu_bulk_ids *ids, int64_t n) {
+    if (!ids->enabled || n < 1024 || n > 4194304) return false;
+    if (!ids->data) {
+        ids->data = calloc((size_t)n, sizeof(uint32_t));
+        ids->n = n;
+        if (!ids->data) ids->enabled = false;
+    }
+    return ids->data && n == ids->n;
+}
+/* Index zero means unknown. Keys never leave the ordinary ordered map.
+   Stop trying when the map contains mostly different keys. */
+#define VU_BULK_GROUP(C, M, K, P, W, L, N, LINE) ({ \
+    bool vu_ok = (M).nents == 0 && (N) <= (K).len && (N) <= (L) && vu_bulk_ready(&(C), (N)); \
+    if (vu_ok) { \
+        for (int64_t vu_i = 0; vu_i < (N); ++vu_i) { \
+            vu_str *vu_key = &(K).data[vu_i]; \
+            uint32_t vu_ix = (C).data[vu_i] - 1u; \
+            int64_t *vu_slot; \
+            if (vu_ix < (uint64_t)(M).nents && vu_str_eq(&(M).ents[vu_ix].key, vu_key)) { \
+                vu_slot = &(M).ents[vu_ix].val; \
+            } else { \
+                vu_slot = vu_mslot_M3_StrInt(&(M), vu_key, 0, false); \
+                (C).data[vu_i] = 1u + (uint32_t)(((uintptr_t)vu_slot - (uintptr_t)&(M).ents[0].val) / sizeof *(M).ents); \
+            } \
+            *vu_slot = vu_add(*vu_slot, vu_nat((P), (W), vu_i), (LINE)); \
+        } \
+        if ((M).nents > (N) / 2) (C).enabled = false; \
+    } \
+    vu_ok; \
+})
+/* Count into the empty headers, then scatter in input order. The next
+   read-only loop borrows slices. Discard the borrowed rows before normal drops. */
+#define VU_BULK_EDGES(BUF, A, P, W, N, Q, V, L) ({ \
+    bool vu_ok = (N) >= 4096 && (N) <= (L) && (A).len > 0 && (A).len <= (N) && (N) <= PTRDIFF_MAX / 8; \
+    for (int64_t vu_i = 0; vu_ok && vu_i < (A).len; ++vu_i) \
+        vu_ok = (A).data[vu_i].data == NULL && (A).data[vu_i].len == 0; \
+    if (vu_ok) { \
+        for (int64_t vu_i = 0; vu_i < (N); ++vu_i) { \
+            int64_t vu_u = vu_nat((P), (W), vu_i); \
+            if ((uint64_t)vu_u >= (uint64_t)(A).len) { vu_ok = false; break; } \
+            ++(A).data[vu_u].len; \
+        } \
+        if (vu_ok) (BUF) = malloc((size_t)(N) * sizeof(int64_t)); \
+        if (!(BUF)) { \
+            vu_ok = false; \
+            for (int64_t vu_i = 0; vu_i < (A).len; ++vu_i) (A).data[vu_i].len = 0; \
+        } else { \
+            int64_t *vu_p = (BUF); \
+            for (int64_t vu_i = 0; vu_i < (A).len; ++vu_i) { \
+                L_Int *vu_r = &(A).data[vu_i]; \
+                vu_r->data = vu_p; vu_p += vu_r->len; vu_r->cap = vu_r->len; vu_r->len = 0; \
+            } \
+            for (int64_t vu_i = 0; vu_i < (N); ++vu_i) { \
+                L_Int *vu_r = &(A).data[vu_nat((P), (W), vu_i)]; \
+                vu_r->data[vu_r->len++] = vu_nat((Q), (V), vu_i); \
+            } \
+        } \
+    } \
+    vu_ok; \
+})
+
+/* Independent rows keep the original rounding of each dot product. */
+static inline void vu_bulk_four(const double *a, const double *b, const double *c,
+                                const double *d, const double *x, int64_t n, double *out) {
+    typedef double pair __attribute__((vector_size(16)));
+    pair ab = {0}, cd = {0};
+    for (int64_t j = 0; j < n; ++j) {
+        ab += (pair){a[j], b[j]} * x[j];
+        cd += (pair){c[j], d[j]} * x[j];
+    }
+    *out += ab[0]; *out += ab[1]; *out += cd[0]; *out += cd[1];
+}
+#define VU_BULK_ROWS(A, X, N, OUT) ({ \
+    bool vu_ok = (A).len >= 4 && (N) >= 16 && (N) <= (X).len; \
+    for (int64_t vu_i = 0; vu_ok && vu_i < (A).len; ++vu_i) \
+        vu_ok = (A).data[vu_i].len >= (N); \
+    if (vu_ok) { \
+        int64_t vu_i = 0; \
+        for (; vu_i <= (A).len - 4; vu_i += 4) { \
+            const L_Float *vu_r = (A).data + vu_i; \
+            vu_bulk_four(vu_r[0].data, vu_r[1].data, vu_r[2].data, vu_r[3].data, (X).data, (N), &(OUT)); \
+        } \
+        for (; vu_i < (A).len; ++vu_i) { \
+            double vu_s = 0; \
+            for (int64_t vu_j = 0; vu_j < (N); ++vu_j) vu_s += (A).data[vu_i].data[vu_j] * (X).data[vu_j]; \
+            (OUT) += vu_s; \
+        } \
+    } \
+    vu_ok; \
+})
 static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
 /* (with the C compiler's builtins, not <emmintrin.h> or <arm_neon.h>: reading those headers cost
    every build 40-50 ms, a quarter of a small program's whole build) */
