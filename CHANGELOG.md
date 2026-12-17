@@ -23,7 +23,9 @@ keys, a var root reassigned in the block, which isn't fused; against Python).
 std/data.sum_by's copy for the closures main gives it (kspec) ran its loops over its narrow lists
 testing each element's width: the program's budget of loop copies by width (nl_versions,
 NL_PROG_COPIES) had gone to the function itself, first in the queue but never called once every call
-went to the copy (the C compiler drops it). A copy for closures now has only its function's budget.
+went to the copy (the C compiler drops it). Copies for closures now have a budget of their own, as
+large (NL_KS_COPIES, 64). Without one, std/data's tests made 49-63% more C (150 copies in
+1081_data_shapes), and their builds took over a minute on CI's gcc; with it, 7-8% more.
 And in a loop's copy for width k, a store or read at width k + 1, which a widening store makes the
 list's width for the rest of the loop (sums grow), is inline too, not a call (vu_nset_slow had a
 fifth of the time with 2M keys).

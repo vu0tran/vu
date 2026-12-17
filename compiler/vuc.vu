@@ -5410,6 +5410,7 @@ type G:
   nl_mult: Int = 1   # the copies of loops around the loop being made (nl_versions)
   nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)
   nl_prog_copies: Int = 0   # ... and in the whole program (at most NL_PROG_COPIES)
+  nl_ks_copies: Int = 0   # ... and in the program's copies of functions for their closures (kspec: at most NL_KS_COPIES)
   nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
   nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
@@ -16906,6 +16907,7 @@ fn nl_streams(e: Node, name: Str, var ctrs: [Str], var stores: Int) -> Bool:
 
 const NL_FN_COPIES = 32
 const NL_PROG_COPIES = 64
+const NL_KS_COPIES = 64
 
 fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   # (the most used lists first, while the copies stay within the budget)
@@ -16913,12 +16915,16 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   if node_count(n, 0) > 400 and budget > 4: budget = 4
   # (and at most NL_FN_COPIES in a function: std/data.vu's count_distinct, ten loops over five narrow
   # lists, made 9 times the C with 16 a loop, and its test took clang over a minute on CI)
-  # (but not the program's for a function's copy made for the closures it's given (kspec): it runs
-  # where calls of the function would, which is often all of them, so the function itself is never
-  # called (and the C compiler drops it), yet as it came first in the queue it had spent the budget:
-  # bench/intent groupsum_intent's data.sum_by, each read and store of its sums testing the width)
+  # (a function's copy made for the closures it's given (kspec) has a budget of its own, as large: it
+  # runs where calls of the function would, which is often all of them, so the function itself is
+  # never called (and the C compiler drops it), yet as it came first in the queue it had spent the
+  # program's budget: bench/intent groupsum_intent's data.sum_by, each read and store of its sums
+  # testing the width. Not unbounded: 150 copies of std/data's functions in 1081_data_shapes made 49%
+  # more C, and gcc took over a minute)
   let ks = g.fn_now in g.kbase
-  if g.nl_fn_copies >= NL_FN_COPIES or (g.nl_prog_copies >= NL_PROG_COPIES and not ks): budget = 0
+  if g.nl_fn_copies >= NL_FN_COPIES: budget = 0
+  if ks and g.nl_ks_copies >= NL_KS_COPIES: budget = 0
+  if not ks and g.nl_prog_copies >= NL_PROG_COPIES: budget = 0
   var ws: [Int] = []
   for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
   var chosen: [Int] = []
@@ -16960,7 +16966,8 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   let before = snapshot(g)
   let mult = g.nl_mult
   g.nl_fn_copies += total * mult
-  g.nl_prog_copies += total * mult
+  if ks: g.nl_ks_copies += total * mult
+  else: g.nl_prog_copies += total * mult
   g.nl_mult = mult * total
   var d = false
   var opened = false
@@ -34636,7 +34643,9 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.np_nid = nid
   # (nl 1: the narrow lists' part, which stops where the budget is spent; 2: a part whose functions'
   # narrow lists are taken from it only after that, as in order, with nothing left: nl_versions)
-  if nl == 2: w.nl_prog_copies = NL_PROG_COPIES
+  if nl == 2:
+    w.nl_prog_copies = NL_PROG_COPIES
+    w.nl_ks_copies = NL_KS_COPIES
   var r = PBRes([], [], [], [])
   let l0 = pb_lens(w)
   r.ln.push(copy_ints(l0))
@@ -34650,7 +34659,7 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
       w.pre_of[name] = 0
     gen_entry(&w, items, name)
     r.ln.push(pb_lens(w))
-    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES: break
+    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES and w.nl_ks_copies >= NL_KS_COPIES: break
   # (the maps' new keys: a map keeps its keys in the order they came)
   var a: [Str] = []
   var i = 0
@@ -34825,7 +34834,9 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   for k in 0..npt:
     let w = rs[k].ws[0]
     if w.synth < g.synth: g.synth = w.synth
-    if k == np: g.nl_prog_copies = w.nl_prog_copies
+    if k == np:
+      g.nl_prog_copies = w.nl_prog_copies
+      g.nl_ks_copies = w.nl_ks_copies
     # (only whether there are any is read)
     g.nl_n = max(g.nl_n, w.nl_n)
     g.ffi_marks = max(g.ffi_marks, w.ffi_marks)

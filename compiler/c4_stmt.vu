@@ -638,6 +638,7 @@ fn nl_streams(e: Node, name: Str, var ctrs: [Str], var stores: Int) -> Bool:
 
 const NL_FN_COPIES = 32
 const NL_PROG_COPIES = 64
+const NL_KS_COPIES = 64
 
 fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   # (the most used lists first, while the copies stay within the budget)
@@ -645,12 +646,16 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   if node_count(n, 0) > 400 and budget > 4: budget = 4
   # (and at most NL_FN_COPIES in a function: std/data.vu's count_distinct, ten loops over five narrow
   # lists, made 9 times the C with 16 a loop, and its test took clang over a minute on CI)
-  # (but not the program's for a function's copy made for the closures it's given (kspec): it runs
-  # where calls of the function would, which is often all of them, so the function itself is never
-  # called (and the C compiler drops it), yet as it came first in the queue it had spent the budget:
-  # bench/intent groupsum_intent's data.sum_by, each read and store of its sums testing the width)
+  # (a function's copy made for the closures it's given (kspec) has a budget of its own, as large: it
+  # runs where calls of the function would, which is often all of them, so the function itself is
+  # never called (and the C compiler drops it), yet as it came first in the queue it had spent the
+  # program's budget: bench/intent groupsum_intent's data.sum_by, each read and store of its sums
+  # testing the width. Not unbounded: 150 copies of std/data's functions in 1081_data_shapes made 49%
+  # more C, and gcc took over a minute)
   let ks = g.fn_now in g.kbase
-  if g.nl_fn_copies >= NL_FN_COPIES or (g.nl_prog_copies >= NL_PROG_COPIES and not ks): budget = 0
+  if g.nl_fn_copies >= NL_FN_COPIES: budget = 0
+  if ks and g.nl_ks_copies >= NL_KS_COPIES: budget = 0
+  if not ks and g.nl_prog_copies >= NL_PROG_COPIES: budget = 0
   var ws: [Int] = []
   for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
   var chosen: [Int] = []
@@ -692,7 +697,8 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   let before = snapshot(g)
   let mult = g.nl_mult
   g.nl_fn_copies += total * mult
-  g.nl_prog_copies += total * mult
+  if ks: g.nl_ks_copies += total * mult
+  else: g.nl_prog_copies += total * mult
   g.nl_mult = mult * total
   var d = false
   var opened = false

@@ -3734,7 +3734,9 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.np_nid = nid
   # (nl 1: the narrow lists' part, which stops where the budget is spent; 2: a part whose functions'
   # narrow lists are taken from it only after that, as in order, with nothing left: nl_versions)
-  if nl == 2: w.nl_prog_copies = NL_PROG_COPIES
+  if nl == 2:
+    w.nl_prog_copies = NL_PROG_COPIES
+    w.nl_ks_copies = NL_KS_COPIES
   var r = PBRes([], [], [], [])
   let l0 = pb_lens(w)
   r.ln.push(copy_ints(l0))
@@ -3748,7 +3750,7 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
       w.pre_of[name] = 0
     gen_entry(&w, items, name)
     r.ln.push(pb_lens(w))
-    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES: break
+    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES and w.nl_ks_copies >= NL_KS_COPIES: break
   # (the maps' new keys: a map keeps its keys in the order they came)
   var a: [Str] = []
   var i = 0
@@ -3923,7 +3925,9 @@ fn pbuild(var g: G, items: [Node]) -> Int:
   for k in 0..npt:
     let w = rs[k].ws[0]
     if w.synth < g.synth: g.synth = w.synth
-    if k == np: g.nl_prog_copies = w.nl_prog_copies
+    if k == np:
+      g.nl_prog_copies = w.nl_prog_copies
+      g.nl_ks_copies = w.nl_ks_copies
     # (only whether there are any is read)
     g.nl_n = max(g.nl_n, w.nl_n)
     g.ffi_marks = max(g.ffi_marks, w.ffi_marks)
