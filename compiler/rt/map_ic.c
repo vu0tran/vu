@@ -534,6 +534,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
     vu_mdset_@@M@@(m);
 }
 #endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_@@M@@(@@M@@ *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_@@M@@(@@M@@ *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_@@M@@() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_@@M@@ *)(void *)vu_lalloc((size_t)nb * sizeof(@@VC@@));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_@@M@@(nb));
+    memset(m->bits, 0, vu_mdbits_@@M@@(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_@@M@@(m);
+}
+#endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
    buffer). */
 __attribute__((noinline)) VU_ONCE void vu_mundense_@@M@@(@@M@@ *m);

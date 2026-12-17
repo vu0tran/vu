@@ -1229,8 +1229,11 @@ static inline __attribute__((unused)) uint64_t vu_tune(int k) {
 #ifndef VU_PF_KEYS
 #define VU_PF_KEYS vu_tune(VU_T_KEYS)
 #endif
-typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; } vu_pf_smp;
+typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi, last; bool down; } vu_pf_smp;
+/* (down: a key smaller than the one sampled before it, the samples taken in the passes' order) */
 static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
+    if (s->n && (int64_t)k < s->last) s->down = true;
+    s->last = (int64_t)k;
     if (!s->n || (int64_t)k < s->lo) s->lo = (int64_t)k;
     if (!s->n || (int64_t)k > s->hi) s->hi = (int64_t)k;
     uint64_t i = (k * 0x9E3779B97F4A7C15ULL) >> 53;   /* (11 bits: 2 * VU_PF_SAMPLE slots) */

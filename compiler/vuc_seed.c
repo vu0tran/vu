@@ -1230,8 +1230,11 @@ static inline __attribute__((unused)) uint64_t vu_tune(int k) {
 #ifndef VU_PF_KEYS
 #define VU_PF_KEYS vu_tune(VU_T_KEYS)
 #endif
-typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; } vu_pf_smp;
+typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi, last; bool down; } vu_pf_smp;
+/* (down: a key smaller than the one sampled before it, the samples taken in the passes' order) */
 static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
+    if (s->n && (int64_t)k < s->last) s->down = true;
+    s->last = (int64_t)k;
     if (!s->n || (int64_t)k < s->lo) s->lo = (int64_t)k;
     if (!s->n || (int64_t)k > s->hi) s->hi = (int64_t)k;
     uint64_t i = (k * 0x9E3779B97F4A7C15ULL) >> 53;   /* (11 bits: 2 * VU_PF_SAMPLE slots) */
@@ -15333,6 +15336,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntStr(M3_IntStr *m, int64
     vu_mdset_M3_IntStr(m);
 }
 #endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntStr(M3_IntStr *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntStr(M3_IntStr *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntStr() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntStr *)(void *)vu_lalloc((size_t)nb * sizeof(vu_str));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntStr(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntStr(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntStr(m);
+}
+#endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
    buffer). */
 __attribute__((noinline)) VU_ONCE void vu_mundense_M3_IntStr(M3_IntStr *m);
@@ -19170,6 +19209,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntBool(M3_IntBool *m, int
     vu_mdset_M3_IntBool(m);
 }
 #endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntBool(M3_IntBool *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntBool(M3_IntBool *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntBool() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntBool *)(void *)vu_lalloc((size_t)nb * sizeof(bool));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntBool(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntBool(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntBool(m);
+}
+#endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
    buffer). */
 __attribute__((noinline)) VU_ONCE void vu_mundense_M3_IntBool(M3_IntBool *m);
@@ -20251,6 +20326,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntInt(M3_IntInt *m, int64
     m->ents = (ME_M3_IntInt *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
     m->nidx = n; m->nents = j; m->grow = 0;
     m->dbase = base;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntInt(m);
+}
+#endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntInt(M3_IntInt *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntInt(M3_IntInt *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntInt() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntInt *)(void *)vu_lalloc((size_t)nb * sizeof(int64_t));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntInt(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntInt(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
     m->dmode = 1;
     m->dnext = INT64_MAX;
     vu_mdset_M3_IntInt(m);
@@ -24420,6 +24531,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntS_Node(M3_IntS_Node *m,
     vu_mdset_M3_IntS_Node(m);
 }
 #endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_Node(M3_IntS_Node *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_Node(M3_IntS_Node *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntS_Node() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntS_Node *)(void *)vu_lalloc((size_t)nb * sizeof(T_Node));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntS_Node(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntS_Node(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntS_Node(m);
+}
+#endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
    buffer). */
 __attribute__((noinline)) VU_ONCE void vu_mundense_M3_IntS_Node(M3_IntS_Node *m);
@@ -25416,6 +25563,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntL_Str(M3_IntL_Str *m, i
     vu_mdset_M3_IntL_Str(m);
 }
 #endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Str(M3_IntL_Str *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Str(M3_IntL_Str *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntL_Str() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntL_Str *)(void *)vu_lalloc((size_t)nb * sizeof(L_Str));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntL_Str(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntL_Str(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntL_Str(m);
+}
+#endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
    buffer). */
 __attribute__((noinline)) VU_ONCE void vu_mundense_M3_IntL_Str(M3_IntL_Str *m);
@@ -26407,6 +26590,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntL_Int(M3_IntL_Int *m, i
     m->ents = (ME_M3_IntL_Int *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
     m->nidx = n; m->nents = j; m->grow = 0;
     m->dbase = base;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntL_Int(m);
+}
+#endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Int(M3_IntL_Int *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Int(M3_IntL_Int *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntL_Int() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntL_Int *)(void *)vu_lalloc((size_t)nb * sizeof(L_Int));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntL_Int(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntL_Int(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
     m->dmode = 1;
     m->dnext = INT64_MAX;
     vu_mdset_M3_IntL_Int(m);
@@ -27782,6 +28001,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntS_ScanPlan(M3_IntS_Scan
     m->ents = (ME_M3_IntS_ScanPlan *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
     m->nidx = n; m->nents = j; m->grow = 0;
     m->dbase = base;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntS_ScanPlan(m);
+}
+#endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_ScanPlan(M3_IntS_ScanPlan *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_ScanPlan(M3_IntS_ScanPlan *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntS_ScanPlan() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntS_ScanPlan *)(void *)vu_lalloc((size_t)nb * sizeof(T_ScanPlan));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntS_ScanPlan(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntS_ScanPlan(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
     m->dmode = 1;
     m->dnext = INT64_MAX;
     vu_mdset_M3_IntS_ScanPlan(m);
@@ -29559,6 +29814,42 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntL_S_IndexEntry(M3_IntL_
     m->ents = (ME_M3_IntL_S_IndexEntry *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
     m->nidx = n; m->nents = j; m->grow = 0;
     m->dbase = base;
+    m->dmode = 1;
+    m->dnext = INT64_MAX;
+    vu_mdset_M3_IntL_S_IndexEntry(m);
+}
+#endif
+/* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
+   (vu_pf_smp: their range lo..hi, n samples with dup repeats, over trips passes) says the map would turn
+   dense anyway: its range under vu_dsp times the different keys the sample counts (no more than the
+   passes). Without it the map is hashed until its keys fill a quarter of their range, then turned
+   dense: bench/intent/groupsum over 2M dense keys spent 30 of its insert loop's 75 ms building the
+   hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
+   sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
+   don't all increase (down). */
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_S_IndexEntry(M3_IntL_S_IndexEntry *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_S_IndexEntry(M3_IntL_S_IndexEntry *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
+    /* (keys that only go up, as m[i] = ... does, make the map values-only once dense, which needs no
+       order list: left to that, bench/lib/idmap took 25% more time and 12 MB more made dense here) */
+    if (!down) return;
+    if (m->dmode != 0 || m->nidx != 0 || m->live != 0 || m->nents != 0 || m->cap != 0 || lo > hi || trips <= 0) return;
+    uint64_t est = dup ? (uint64_t)n * (uint64_t)n / (2 * (uint64_t)dup) : (uint64_t)trips;
+    if (est > (uint64_t)trips) est = (uint64_t)trips;
+    uint64_t d = (uint64_t)hi - (uint64_t)lo;
+    if (d >= vu_dsp_M3_IntL_S_IndexEntry() * est || d >= ((uint64_t)1 << 30)) return;
+    int64_t nb = (int64_t)d + 1, base = lo;
+    if (base >= 0 && base <= nb / 4) { nb += base; base = 0; }   /* (keys from near 0: from 0) */
+    int64_t c = (int64_t)(est < (uint64_t)nb ? est : (uint64_t)nb);
+    if (c < 8) c = 8;
+    m->ents = (ME_M3_IntL_S_IndexEntry *)(void *)vu_lalloc((size_t)nb * sizeof(L_S_IndexEntry));
+    m->bits = (uint64_t *)vu_lalloc(vu_mdbits_M3_IntL_S_IndexEntry(nb));
+    memset(m->bits, 0, vu_mdbits_M3_IntL_S_IndexEntry(nb));
+    m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
+    m->cap = c;
+    m->ctrl = NULL; m->idx = NULL;
+    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
     m->dmode = 1;
     m->dnext = INT64_MAX;
     vu_mdset_M3_IntL_S_IndexEntry(m);
@@ -135390,7 +135681,7 @@ VU_FN VU_CLONE T_CT fn_call_user_or_spawn(T_G *restrict v_g, T_Node *restrict v_
                 #line 13282 "vuc.vu"
                 uint64_t _t94 = (uint64_t)INT64_C(0); int64_t _t96 = (int64_t)((uint64_t)(_t93).len - _t94); bool _t95 = vu_mpf_grow_M3_IntBool(&v_nlm, _t96); const uint64_t _t97 = VU_IPF_PASS;
                 #line 13282 "vuc.vu"
-                if (_t95 && !vu_mpf_on_M3_IntBool(&v_nlm, _t97) && _t96 >= 4 * VU_PF_SAMPLE) { vu_pf_smp _t98; memset(&_t98, 0, sizeof _t98); for (uint64_t _t99 = 0; _t99 < VU_PF_SAMPLE; _t99++) { uint64_t _t100 = _t94 + _t99 * ((uint64_t)_t96 / VU_PF_SAMPLE); (void)_t100; uint64_t _t101 = 0; _t101 = _t100; vu_pf_smp_add(&_t98, _t101); } _t95 = vu_pf_smp_many(&_t98, _t96); }
+                if (_t95 && !vu_mpf_on_M3_IntBool(&v_nlm, _t97) && _t96 >= 4 * VU_PF_SAMPLE) { vu_pf_smp _t98; memset(&_t98, 0, sizeof _t98); for (uint64_t _t99 = 0; _t99 < VU_PF_SAMPLE; _t99++) { uint64_t _t100 = _t94 + _t99 * ((uint64_t)_t96 / VU_PF_SAMPLE); (void)_t100; uint64_t _t101 = 0; _t101 = _t100; vu_pf_smp_add(&_t98, _t101); } _t95 = vu_pf_smp_many(&_t98, _t96); vu_mdpre_M3_IntBool(&v_nlm, _t98.lo, _t98.hi, _t98.n, _t98.dup, _t96, _t98.down); }
                 #line 13282 "vuc.vu"
                 if (_t95) {
                     #line 13282 "vuc.vu"
@@ -180206,4 +180497,4 @@ bool _t434 = 1 && (_t431 == 0 || (_t431 <= (uint64_t)(v_conds).len && _t429 >= 0
     #line 18620 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 3879613032 */
+#include "vuc_seed_tail.h" /* 254478539 */

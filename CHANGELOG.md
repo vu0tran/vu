@@ -7,6 +7,34 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A map a loop fills made dense before the loop when a sample of its keys says it will be (groupsum over dense keys -18%)
+
+An Int-key map turns dense (its values in an array by key) once its keys fill a quarter of their
+range (rt/map_ic.c). A loop that adds 2M keys spread over 0..2M in random order reaches that only
+at about 500K keys, so it first builds a hashed table of 500K entries, growing it four times, and
+then converts it: bench/intent/groupsum (10M rows, 2M dense keys) spent 30 of its insert loop's 75
+ms on the first 7% of its rows.
+
+ins_prefetch already samples 1,024 of such a loop's keys before it starts (their range, and how
+often they repeat, which estimates how many different keys there are). With the sample, an empty
+map is now made dense right away when its range is under the rule's limit (vu_dsp times the
+estimated keys, no more than the passes): vu_mdpre, with the order list for keys in any order. The
+estimate is its peak, so that a key past the sampled range grows the buckets rather than turning
+the map hashed. Keys that never go down in the sample are left alone: they make the map values-only
+(no order list) on their own, and made dense here bench/lib/idmap took 25% more time and 12 MB more.
+
+Cycles, best of 3, same outputs: groupsum dense keys 0.320 G -> 0.262 G and 204 -> 186 MB peak; 1,000
+keys and scattered keys unchanged (0.112 G, 0.58-0.60 G both); bench/lib idmap 0.093 G and intmap
+0.157 G both.
+
+Attack round: 5941_dense_presize (an order-sensitive checksum of each map: keys past the sampled
+range up and down, keys far enough to turn the map hashed, negative keys, a map not empty before
+its loop, keys removed and put back after, a loop that stops early, keys that only go up), against
+Python and under the sanitizers; a build printing each presize showed it on the six maps meant to
+get it and not on the rest. Findings: idmap's regression above (fixed). My own test mistake: the
+first version's loops were too short for ins_prefetch's sample (a loop whose map can't reach 8 MB
+isn't sampled), so nothing was presized.
+
 ## Inserts and lookups keyed by a struct's field fetched ahead (distinct -26%, join -17% over scattered keys)
 
 ins_prefetch (c4_stmt.vu) fetches the bucket of the insert 16 passes ahead when a loop's map will

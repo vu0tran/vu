@@ -9155,7 +9155,7 @@ fn each_prefetch(var g: G, body: Node, k: Str, et: Str, xs: Str) -> Str:
     if st:
       # (by a struct's field: a hashed table, and enough different keys, lpf_flag)
       let x = "(" + xs + ")"
-      emit(&g, "bool " + f + " = " + lpf_flag(g, v, x + ".data", "sizeof *" + x + ".data", "offsetof(__typeof__(*" + x + ".data), " + cf(fld[m]) + ")", x + ".len") + ";")
+      emit(&g, "bool " + f + " = " + lpf_flag(g, v, x + ".data", "sizeof *" + x + ".data", "__builtin_offsetof(__typeof__(*" + x + ".data), " + cf(fld[m]) + ")", x + ".len") + ";")
     else: emit(&g, "bool " + f + " = vu_mpf_big_" + mg(g, g.vars[v].ty) + "(&" + var_lv(g, v) + ");")
     out += " " + m + " " + f
     if st: out += "." + fld[m]
@@ -9364,7 +9364,7 @@ fn emit_prefetch(var g: G, spec: Str):
     if mv >= 0 and fd >= 0:
       var n = "(" + xs + ").len"
       if ws.len > 4: n = "(" + fl[0..fd] + " ? (" + xs + ").len : 0)"
-      emit(&g, "vu_mpff_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, sizeof *(" + xs + ").data, offsetof(__typeof__(*(" + xs + ").data), " + cf(fl[fd + 1..fl.len]) + "), " + i + " + VU_PF_AHEAD, " + n + ");")
+      emit(&g, "vu_mpff_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, sizeof *(" + xs + ").data, __builtin_offsetof(__typeof__(*(" + xs + ").data), " + cf(fl[fd + 1..fl.len]) + "), " + i + " + VU_PF_AHEAD, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     elif mv >= 0:
       # (one map's copy: its flag is known true; with two, the other one's key is past the end)
@@ -10201,11 +10201,12 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
     # (a map small now that the loop's passes could make big: when 1,024 of its keys spread over the
     # passes repeat enough that it probably stays small, counting into a few groups, the plain copy,
     # which then doesn't pay even the test of the table's size: vu_pf_smp. Computed by the copy of the
-    # key's computation, which can't fail.)
+    # key's computation, which can't fail. An empty map the sample says will be dense is made dense
+    # now, vu_mdpre, rather than hashed until its keys fill enough of their range.)
     let sm = tmp(&g)
     let si = tmp(&g)
     let ss = ipf_step(&g, n, p, a + " + " + si + " * ((uint64_t)" + trips + " / VU_PF_SAMPLE)", false, "vu_pf_smp_add(&" + sm + ", ")
-    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + lim + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
+    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + lim + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); vu_mdpre_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + sm + ".lo, " + sm + ".hi, " + sm + ".n, " + sm + ".dup, " + trips + ", " + sm + ".down); }}")
   let before = snapshot(g)
   open(&g, "if (" + f + ") {{")
   # (the copies of the variables the key's computation steps, set when the table is first found big:
