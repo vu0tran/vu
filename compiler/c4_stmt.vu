@@ -645,7 +645,12 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   if node_count(n, 0) > 400 and budget > 4: budget = 4
   # (and at most NL_FN_COPIES in a function: std/data.vu's count_distinct, ten loops over five narrow
   # lists, made 9 times the C with 16 a loop, and its test took clang over a minute on CI)
-  if g.nl_fn_copies >= NL_FN_COPIES or g.nl_prog_copies >= NL_PROG_COPIES: budget = 0
+  # (but not the program's for a function's copy made for the closures it's given (kspec): it runs
+  # where calls of the function would, which is often all of them, so the function itself is never
+  # called (and the C compiler drops it), yet as it came first in the queue it had spent the budget:
+  # bench/intent groupsum_intent's data.sum_by, each read and store of its sums testing the width)
+  let ks = g.fn_now in g.kbase
+  if g.nl_fn_copies >= NL_FN_COPIES or (g.nl_prog_copies >= NL_PROG_COPIES and not ks): budget = 0
   var ws: [Int] = []
   for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
   var chosen: [Int] = []

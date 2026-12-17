@@ -4946,7 +4946,9 @@ __attribute__((noinline)) VU_ONCE unsigned vu_nset_slow(vu_nl *l, unsigned w, in
    way while the list still has width k (one test, which a widening store or push makes fail for the
    rest of the loop), else the general one. */
 static inline __attribute__((always_inline)) int64_t vu_natk(const void *p, unsigned w, unsigned k, int64_t i) {
-    return __builtin_expect(w == k, 1) ? vu_nat(p, k, i) : vu_nat(p, w, i);
+    if (__builtin_expect(w == k, 1)) return vu_nat(p, k, i);
+    if (k < 3 && w == k + 1) return vu_nat(p, k + 1, i);
+    return vu_nat(p, w, i);
 }
 static inline __attribute__((always_inline)) int64_t vu_ngetk(const vu_nl *l, unsigned w, unsigned k, int64_t i, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
@@ -4954,6 +4956,10 @@ static inline __attribute__((always_inline)) int64_t vu_ngetk(const vu_nl *l, un
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk_u(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v) {
     if (__builtin_expect(w == k && vu_nfits(v, k), 1)) { vu_nput(l->p, k, i, v); return k; }
+    /* (and the next width inline: a widening store makes it the list's width for the rest of the loop,
+       usually one step up, as sums grow, and each store out of line then cost a call: bench/intent
+       groupsum_intent with 2M keys, vu_nset_slow a fifth of its time) */
+    if (k < 3 && __builtin_expect(w == k + 1 && vu_nfits(v, k + 1), 1)) { vu_nput(l->p, k + 1, i, v); return k + 1; }
     return VU_NL_OUT(l, vu_nset_slow(&vu_lc_, w, i, v));
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v, int line) {
