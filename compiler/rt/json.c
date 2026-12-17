@@ -451,3 +451,59 @@ static bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {
     drop_Str(&j->path);
     return ok;
 }
+
+/* A conservative subset of the typed decoder. Leave every other spelling
+   and every diagnostic to the full decoder. No partial sum escapes. */
+static inline __attribute__((always_inline)) bool vu_bulk_int(const uint8_t **cursor, const uint8_t *end, int64_t *out) {
+    const uint8_t *p = *cursor;
+    bool neg = p < end && *p == '-';
+    p += neg;
+    if (p == end || (unsigned)(*p - '0') > 9) return false;
+    int64_t v = *p++ - '0';
+    if (v) {
+        const uint8_t *first = p;
+        while (p < end && (unsigned)(*p - '0') <= 9) {
+            if (p - first >= 17) return false;
+            v = v * 10 + (*p++ - '0');
+        }
+    }
+    *out = neg ? -v : v;
+    *cursor = p;
+    return true;
+}
+
+static inline __attribute__((always_inline)) bool vu_bulk_token(const uint8_t **cursor, const uint8_t *end, const char *key, size_t len) {
+    if ((size_t)(end - *cursor) < len || memcmp(*cursor, key, len)) return false;
+    *cursor += len;
+    return true;
+}
+
+static inline __attribute__((always_inline)) bool vu_bulk_ascii(const uint8_t **cursor, const uint8_t *end) {
+    const uint8_t *p = *cursor;
+    if (p == end || *p++ != '"') return false;
+    while (p < end && *p != '"') {
+        if (*p < 32 || *p >= 128 || *p == '\\') return false;
+        ++p;
+    }
+    if (p == end) return false;
+    *cursor = p + 1;
+    return true;
+}
+
+/* ROW contains one checked read per field, in declaration order. */
+#define VU_BULK_JSON(TEXT, OUT, ROW) ({ \
+    vu_str vu_src = (TEXT); \
+    bool vu_ok = false; \
+    if (vu_src.len >= 32 && vu_src.data[0] == '[') { \
+        const uint8_t *vu_p = vu_src.data + 1, *vu_json_end = vu_src.data + vu_src.len; \
+        int64_t vu_sum = (OUT), vu_v = 0; \
+        while ((ROW) && vu_p < vu_json_end && !__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) { \
+            if (*vu_p == ']') { \
+                if (vu_p + 1 == vu_json_end) { (OUT) = vu_sum; vu_ok = true; } \
+                break; \
+            } \
+            if (*vu_p++ != ',') break; \
+        } \
+    } \
+    vu_ok; \
+})

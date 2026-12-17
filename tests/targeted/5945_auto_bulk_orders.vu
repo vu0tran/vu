@@ -1,0 +1,21 @@
+# attack: validate every field, escapes and late errors before committing a record sum
+# expect: output -93 -1 -1 -1
+type Order:
+  id: Int
+  note: Str
+  amt: Int
+
+fn total(text: Str) -> Int throws:
+  var amount = 17
+  let orders = from_json(text, [Order])?
+  for o in orders: amount += o.amt
+  return amount
+
+fn main() throws:
+  let docs = ["[{{\"id\":7,\"note\":\"a\",\"amt\":-5}},{{\"id\":99,\"note\":\"z\",\"amt\":87}}]", "[{{\"amt\":-1092,\"id\":21,\"note\":\"a\"}},{{\"id\":32,\"amt\":809,\"note\":\"é\"}}]", "[{{\"id\":2,\"note\":\"escaped\\\\\",\"amt\":1}},{{\"id\":-8,\"note\":\"a\\\"b\",\"amt\":24}}]", "[{{\"id\":-1,\"note\":\"next\",\"amt\":1}},{{\"id\":9223372036854775807,\"note\":\"\",\"amt\":14}}]"]
+  var s = 0
+  for text in docs: s += total(text)?
+  let bad1 = total(docs[0] + "x") else -1
+  let bad2 = total(docs[0].replace("99", "099")) else -1
+  let bad3 = total(docs[0].replace("99", "9223372036854775808")) else -1
+  print("{s} {bad1} {bad2} {bad3}")

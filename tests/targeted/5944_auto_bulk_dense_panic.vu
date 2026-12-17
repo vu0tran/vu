@@ -1,0 +1,12 @@
+# attack: a speculative sum aborts before inserting anything when an intermediate total overflows
+# expect: panic integer overflow
+type Row:
+  k, amount: Int
+
+fn main():
+  var rows: [Row] = []
+  rows.push(Row(0, 9223372036854775807))
+  for i in 0..40000: rows.push(Row(i % 300, 1))
+  var sums: {Int: Int} = {}
+  for row in rows: sums[row.k] = sums.get(row.k, 0) + row.amount
+  print("{sums.len}")

@@ -1,0 +1,9 @@
+# attack: a bad index in the last partial vector takes the checked loop
+# expect: panic index 16 out of bounds
+fn main():
+  var table: [Byte] = []
+  for i in 0..16: table.push(byte(15 - i))
+  var data = [byte(1)] * 133
+  data[132] = byte(16)
+  for i in 0..data.len: data[i] = table[int(data[i])]
+  print("{data[132]}")

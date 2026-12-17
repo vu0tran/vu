@@ -1,0 +1,8 @@
+# attack: an overflowing intermediate sum still panics even if the final sum would fit
+# expect: panic integer overflow
+fn main() throws:
+  let text = "[1,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0]"
+  var result = 9223372036854775807
+  let values = from_json(text, [Int])?
+  for v in values: result += v
+  print("{result}")
