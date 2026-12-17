@@ -1,0 +1,43 @@
+# attack: a split kept as places in its text: reads, copies kept after the text is gone, a returned piece, separators, empty pieces, slices passed to a function
+# expect: output 4000 84000155 10! z 3 yy 16 1
+fn num(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    n = n * 10 + int(s[i]) - 48
+  return n
+
+fn third(src: Str) -> Str:
+  let text = src + " z"
+  let t = text.split()
+  return t[2]
+
+fn keep(src: Str) -> [Str]:
+  let text = src + ""
+  let t = text.split(",")
+  var out: [Str] = []
+  for i in 0..t.len:
+    if t[i].len > 0: out.push(t[i])
+  return out
+
+fn sum_rows(src: Str) -> Int:
+  let text = src + ""
+  let rows = text.split("\n")
+  var s = 0
+  for r in 0..rows.len:
+    let line = rows[r] + ""
+    if line == "": continue
+    s += num(rows[r][0..1]) + line.len
+  return s
+
+fn main():
+  var text = ""
+  for i in 0..2000: text += "  {i * 7}\t{i % 13} "
+  let t = text.split()
+  var a = 0
+  var p = 0
+  while p + 1 < t.len:
+    a += num(t[p]) * num(t[p + 1])
+    if t[p] == t[p + 1]: a += 1
+    p += 2
+  let last = t[t.len - 1] + "!"
+  print("{t.len} {a} {last} {third("q r")} {keep(",a,,bc,d,").len} {keep("x,,yy")[1]} {sum_rows("12\n\n345\n6\n")} {t[0].len}")

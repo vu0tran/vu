@@ -1337,6 +1337,20 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         hint = ". Every route says who may call it, before the handler: web.Anyone, web.SignedIn(\"/login\") (or \"\" for 401) or web.Only(check)"
     err(g, e.line, disp(name) + "() takes {params.len} argument(s) (" + join(pl, ", ") + ") but got {n}" + hint)
   if spawn_line == 0: split_args(&g, e, params)
+  # (a slice of a local Str passed where the function only reads it: read where it is, as for a
+  # method's receiver (slice_view_ok), when nothing else in the call names the variable; num(t[i]) of
+  # a split kept as places, spl_inline in c5_build.vu, made a copy of each token)
+  if spawn_line == 0:
+    for i in 0..params.len:
+      let pa = params[i]
+      if pa.is_var or pa.is_own or pa.is_const or pa.ty != "Str": continue
+      if i + 1 >= e.kids.len or e.kids[i + 1].name != "" or e.kids[i + 1].kids.len != 1: continue
+      let x = e.kids[i + 1].kids[0]
+      if x.k != "slice": continue
+      let r = root_name_node(x.kids[0])
+      let rv = lookup(g, r)
+      if rv < 0 or not (g.vars[rv].kind == "local" or g.vars[rv].kind == "param" or g.vars[rv].kind == "ref" or g.vars[rv].kind == "view"): continue
+      slice_view_ok(&g, x, e)
   # (an [Int] kept narrow passed to a parameter that takes one: the function's copy for it, nl_spec)
   var nlm: {Int: Bool} = {}
   if g.nl_n > 0 and spawn_line == 0 and not (name in g.extern_fns):
@@ -1855,6 +1869,33 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 # A parallel map's pieces (parmap_wrap in c1_front.vu; vu_pm_* in the runtime).
 fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
+  # (a split's pieces as their places in the text: spl_inline in c5_build.vu, vu_span_* in the runtime)
+  if n == "spans__make" or n == "spans__hi":
+    let tp = place(&g, e.kids[1].kids[0])
+    if tp.ty != "Str": return die_ct(g, e.line, "split() is a Str's, not " + tn(tp.ty) + "'s")
+    read_check(g, tp, e.line)
+    let last = e.kids.len - 1
+    var sep = "NULL"
+    let ns = 2 if n == "spans__make" else 3
+    if e.kids.len > ns:
+      let sv = value(&g, e.kids[last].kids[0], "Str")
+      let sn = tmp(&g)
+      sep = sn
+      if n == "spans__hi":
+        let x = value(&g, e.kids[2].kids[0], "Int")
+        return CT("({{ vu_str " + sn + " = " + sv.code + "; int64_t " + sn + "h = vu_span_hi(&(" + tp.code + "), &" + sn + ", " + x.code + "); drop_Str(&" + sn + "); " + sn + "h; }})", "Int")
+      let lt = reg(&g, "[Int]")
+      let r = tmp(&g)
+      return CT("({{ vu_str " + sn + " = " + sv.code + "; " + ct(g, lt) + " " + r + " = {{0}}; vu_str *" + r + "s = &(" + tp.code + "); int64_t " + r + "p = 0; vu_str " + r + "c; while (vu_split_view(" + r + "s, &" + sn + ", &" + r + "p, &" + r + "c, {lnc(e.line)})) vu_push_" + mg(g, lt) + "(&" + r + ", vu_span_pack(" + r + "s, " + r + "c)); drop_Str(&" + sn + "); " + r + "; }})", lt)
+    if n == "spans__hi":
+      let x = value(&g, e.kids[2].kids[0], "Int")
+      return CT("vu_span_hi(&(" + tp.code + "), NULL, " + x.code + ")", "Int")
+    let lt = reg(&g, "[Int]")
+    let r = tmp(&g)
+    return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; vu_str *" + r + "s = &(" + tp.code + "); vu_wsit " + r + "p = VU_WSIT_INIT; vu_str " + r + "c; while (vu_ws_next(&" + r + "p, " + r + "s, &" + r + "c)) vu_push_" + mg(g, lt) + "(&" + r + ", vu_span_pack(" + r + "s, " + r + "c)); " + r + "; }})", lt)
+  if n == "spans__lo":
+    let x = value(&g, e.kids[1].kids[0], "Int")
+    return CT("vu_span_lo(" + x.code + ")", "Int")
   # (an Int reduction's pieces: parred_wrap in c1_front.vu; vu_red_* in the runtime)
   if n == "parred__ok": return CT("vu_red_ok()", "Bool")
   # (a search's pieces: parfind_wrap; PB[0] holds the lowest chunk that has found)

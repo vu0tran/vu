@@ -5707,6 +5707,121 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 # loop, or a pipeline around it, then the parallel version): those read the list by index, and the
 # list is what this rewrite does away with. (Haiku's csvsum: a pipeline over the rows' parse took 0.11 s
 # instead of 0.12 s and 139 MB instead of 53, the results of all 1M calls kept; streamed, 30 MB.)
+# A list of a text's pieces only indexed and measured, `let t = T.split(SEP)` (or on whitespace), then
+# t[i] and t.len and nothing else: the pieces' places in T instead, one Int each (start << 32 | length,
+# spans__make), t[i] the slice of T they give. A piece as a string is 24 bytes: the tokens of
+# bench/llm's dijkstra (3M) were 72 MB of its 114; Rust reads them one at a time.
+#   let t__P{id} = spans__make(T[, SEP])
+#   t[e]   ->  T[spans__lo(t__P[e])..spans__hi(T, t__P[e][, SEP])]
+#   t.len  ->  t__P.len
+# T must not be named after the split (moved or changed, the places would point at nothing), e only
+# names, numbers and arithmetic (it's computed twice), and no function named split may exist (x.split()
+# would be it for a type that has no split of its own).
+fn spl_inline(var g: G, var items: [Node]):
+  if g.workload_off: return
+  for it in items:
+    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1])
+
+fn spl_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: spl_block(&g, &b.kids[j])
+  if b.k != "block": return
+  for i in 0..b.kids.len: spl_at(&g, &b, i)
+
+# (an index computed twice: names, numbers, + - * and .len of a name)
+fn spl_pure(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name": return true
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*") and e.kids.len == 2: return spl_pure(e.kids[0]) and spl_pure(e.kids[1])
+  return false
+
+# (every mention of t an index read t[e] or t.len; T, shadowing and closures not at all)
+fn spl_uses_ok(e: Node, t: Str, tx: Str) -> Bool:
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == t or e.name2 == t or e.name == tx or e.name2 == tx): return false
+  if (e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt") and (lfl_names(e, t) or lfl_names(e, tx)): return false
+  if e.k == "name": return e.name != t and e.name != tx
+  if e.k == "assign" and e.kids.len > 0 and lfl_names(e.kids[0], t): return false
+  if e.k == "ref" and lfl_names(e, t): return false
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t: return spl_pure(e.kids[1]) and spl_uses_ok(e.kids[1], t, tx)
+  if hdr_is_len(e, t): return true
+  for x in e.kids:
+    if not spl_uses_ok(x, t, tx): return false
+  return true
+
+fn spl_zero(var e: Node):
+  e.id = 0
+  for i in 0..e.kids.len: spl_zero(&e.kids[i])
+
+fn spl_call(f: Str, args: [Node], line: Int) -> Node:
+  var c = anode("call", line)
+  c.kids.push(an(f, line))
+  for a in args:
+    var ar = anode("arg", line)
+    ar.kids.push(copy_node(a))
+    c.kids.push(ar)
+  return c
+
+fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool):
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t:
+    let line = e.line
+    var ix = copy_node(e.kids[1])
+    spl_replace(&ix, t, tx, pn, sep, has_sep)
+    spl_zero(&ix)
+    var at = anode("index", line)
+    at.kids.push(an(pn, line))
+    at.kids.push(ix)
+    var sp = copy_node(sep)
+    spl_zero(&sp)
+    var ha = [an(tx, line), copy_node(at)]
+    if has_sep: ha.push(sp)
+    var sl = anode("slice", line)
+    sl.kids.push(an(tx, line))
+    sl.kids.push(spl_call("spans__lo", [at], line))
+    sl.kids.push(spl_call("spans__hi", ha, line))
+    e = sl
+    return
+  if hdr_is_len(e, t):
+    e.kids[0].name = pn + ""
+    return
+  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep)
+
+fn spl_at(var g: G, var b: Node, i: Int):
+  let st = copy_node(b.kids[i])
+  if st.k != "let" or st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
+  let e = st.kids[0]
+  if not (e.k == "call" and e.kids.len >= 1 and e.kids.len <= 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"): return
+  var has_sep = false
+  var sep = anode("str", st.line)
+  if e.kids.len == 2:
+    if not (e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1): return
+    sep = copy_node(e.kids[1].kids[0])
+    if not (sep.k == "str" and all_text(sep) and text_of(sep) != ""): return
+    has_sep = true
+  let t = st.name + ""
+  let tx = e.kids[0].kids[0].name + ""
+  if t == tx or tx.startswith("lines__") or tx.startswith("parmap__") or tx.startswith("parpipe__"): return
+  var used = false
+  for k in i + 1..b.kids.len:
+    if not spl_uses_ok(b.kids[k], t, tx): return
+    if lfl_names(b.kids[k], t): used = true
+  if not used: return
+  let id = g.lfl_n
+  g.lfl_n += 1
+  let pn = "spans__P{id}"
+  var ma = [an(tx, st.line)]
+  var sp = copy_node(sep)
+  spl_zero(&sp)
+  if has_sep: ma.push(sp)
+  var nl = alet(pn, false, spl_call("spans__make", ma, st.line), st.line)
+  hdr_ids(&g, &nl)
+  b.kids[i] = nl
+  for k in i + 1..b.kids.len:
+    var x = copy_node(b.kids[k])
+    spl_replace(&x, t, tx, pn, sep, has_sep)
+    hdr_ids(&g, &x)
+    b.kids[k] = x
+
 fn hdr_unwrap(e: Node) -> Node:
   if e.k == "if" and e.op == "parmap" and e.kids.len >= 2 and e.kids[1].k == "block" and e.kids[1].kids.len == 1: return hdr_unwrap(e.kids[1].kids[0])
   return copy_node(e)
@@ -5714,7 +5829,7 @@ fn hdr_unwrap(e: Node) -> Node:
 # Fresh ids for what the rewrite made (id 0, or a second copy of the separator's literal); what it
 # moved keeps its ids, which other passes have keyed (lsh_ids)
 fn hdr_ids(var g: G, var e: Node):
-  if e.k == "let" and e.name.startswith("lines__"):
+  if e.k == "let" and (e.name.startswith("lines__") or e.name.startswith("spans__")):
     renumber(&g, &e)
     return
   if e.id == 0:
@@ -6377,6 +6492,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   lsh_inline(&g, &items)
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
+  spl_inline(&g, &items)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
@@ -6422,6 +6538,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       lsh_inline(&g2, &items2)
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)
+      spl_inline(&g2, &items2)
       autopar_info(&g2, items2)
       collect(&g2, items2)
       clines = build(&g2, items2)
