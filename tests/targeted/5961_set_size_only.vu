@@ -1,0 +1,69 @@
+# attack: a set used only for its size (dc_plan: the loop becomes vu_count_distinct): [Int] elements, a struct's field (a list kept whole), a range loop by index, a column of the struct-of-arrays rewrite; empty, one key, keys at both ends of Int (a span of all 64 bits), negatives, a small range (bitmap), many scattered keys (parts); and loops it must leave alone: a lookup after, a map not empty before, false stored, ..=, two statements in the body
+# expect: output 95081 95081 3000 3000 4 4 0 1 65975 3000216000 36695 4999950000
+type Row:
+  key, val: Int
+
+type Rec:
+  id, w: Int
+
+fn keep(r: Row) -> Int:
+  return r.val
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn count_ints(xs: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  for x in xs: seen[x] = true
+  return seen.len
+
+fn count_idx(xs: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  for i in 0..xs.len: seen[xs[i]] = true
+  return seen.len
+
+fn count_rows(rows: [Row]) -> Int:
+  var seen: {Int: Bool} = {}
+  for r in rows: seen[r.key] = true
+  let n = seen.len
+  return n + keep(rows[0]) * 0
+
+fn left_alone(xs: [Int]) -> Int:
+  var a: {Int: Bool} = {}
+  for x in xs: a[x] = true
+  var hit = 0
+  if 5 in a: hit = 1
+  var b: {Int: Bool} = {}
+  b[-1] = true
+  for x in xs: b[x] = true
+  var c: {Int: Bool} = {}
+  for x in xs: c[x] = false
+  var d: {Int: Bool} = {}
+  for i in 0..=xs.len - 1: d[xs[i]] = true
+  var e: {Int: Bool} = {}
+  var tot = 0
+  for x in xs:
+    e[x] = true
+    tot += 1
+  return a.len * 1000000 + hit * 100000 + b.len + c.len * 3 + d.len * 7 + e.len * 11 + tot
+
+fn main():
+  var s = 77
+  var big: [Int] = []
+  for i in 0..300000: big.push(next(&s) % 100000 * 2654435761 - 9000000000000)
+  var small: [Int] = []
+  for i in 0..50000: small.push(next(&s) % 3000 - 1500)
+  let ends = [-9223372036854775807 - 1, 9223372036854775807, 0, -9223372036854775807 - 1, 1, 9223372036854775807]
+  var rows: [Row] = []
+  for i in 0..200000:
+    let r = next(&s)
+    rows.push(Row(r % 70000 * 1000003, i))
+  var recs: [Rec] = []
+  for i in 0..100000: recs.push(Rec(next(&s) % 40000 - 20000, i))
+  var rs: {Int: Bool} = {}
+  for r in recs: rs[r.id] = true
+  var wsum = 0
+  for r in recs: wsum += r.w
+  let empty: [Int] = []
+  print("{count_ints(big)} {count_idx(big)} {count_ints(small)} {count_idx(small)} {count_ints(ends)} {count_idx(ends)} {count_ints(empty)} {count_ints([42])} {count_rows(rows)} {left_alone(small)} {rs.len} {wsum}")

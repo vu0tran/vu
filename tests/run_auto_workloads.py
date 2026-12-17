@@ -29,13 +29,16 @@ for mode in ['off', 'default']:
     bulk.append(exe)
     # Existing programs exercise both struct layouts and the heap without
     # any use of the data module. Check actual call sites, not definitions.
-    for name, call in [('topk', '; vu_sort_prefix(('), ('distinct', 'if (!(VU_BULK_DENSE('),
+    # (distinct's set, used only for its size, is counted without being made, which VU_BULK
+    # doesn't switch: faster than the dense bins on every key layout of bench/intent/distinct)
+    for name, call in [('topk', '; vu_sort_prefix(('), ('distinct', 'vu_count_distinct(('),
                        ('groupsum', 'if (!(VU_BULK_DENSE(')]:
         path = src.parents[1] / 'bench' / 'intent' / (name + '.vu')
         emitted = Path(work) / (name + '.c')
         subprocess.run(VU + ['build', str(path), '--emit-c', str(emitted), '-o', str(emitted) + '.bin'],
                        env=dict(env, CC='true'), check=True)
-        assert (call in emitted.read_text()) == (mode == 'default'), (name, mode)
+        want = True if name == 'distinct' else mode == 'default'
+        assert (call in emitted.read_text()) == want, (name, mode)
 
 for test, sizes in [(1, [77, 5001]), (2, [1, 4001]), (3, [3, 16, 67]),
                     (4, [64, 1201]), (5, [16, 127, 128, 145, 10277]), (6, [1, 257])]:

@@ -542,6 +542,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_@@M@@(const @@M@@ *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_@@M@@(const @@M@@ *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        @@KC@@ kk = (@@KC@@)k;
+        miss += vu_mfindv_@@M@@(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        @@KC@@ k;
+        if (!vu_mentkv_@@M@@(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_@@M@@(@@M@@ *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_@@M@@(@@M@@ *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {

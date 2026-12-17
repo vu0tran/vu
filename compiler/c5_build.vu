@@ -5727,11 +5727,15 @@ fn spl_inline(var g: G, var items: [Node]):
   for it in items:
     if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1], false)
 
-fn spl_block(var g: G, var b: Node):
-  for j in 0..b.kids.len: spl_block(&g, &b.kids[j])
-  if b.k != "block": return
+# (not in a loop's body: a split made on each pass is one line's pieces, a few views in a buffer the next
+# pass reuses (vu_spare_take), against places in a list made new each pass, a piece's end found again at
+# each read, and a strip of one copied: bench/lib/textops 3.40G -> 3.98G instructions with them)
+fn spl_block(var g: G, var b: Node, inloop: Bool):
+  let lp = inloop or b.k == "each" or b.k == "range" or b.k == "while"
+  for j in 0..b.kids.len: spl_block(&g, &b.kids[j], lp)
+  if b.k != "block" or inloop: return
   for i in 0..b.kids.len: spl_at(&g, &b, i)
 
 fn spl_line(var e: Node, line: Int):
