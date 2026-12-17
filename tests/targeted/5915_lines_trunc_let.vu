@@ -1,0 +1,9 @@
+# attack: a let split list truncated before a loop: the error stays though the loop could be streamed
+# expect: reject 'ls' can't be modified
+fn main():
+  let t = "a\nb\n"
+  let ls = t.split("\n")
+  if t.endswith("\n"):
+    ls.truncate(ls.len - 1)
+  for line in ls:
+    print(line)

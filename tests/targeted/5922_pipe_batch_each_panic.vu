@@ -1,0 +1,15 @@
+# attack: a pipeline over a list's elements whose call panics in a later batch: earlier prints first, then the panic, once
+# expect: panic index 10 out of bounds
+fn g(i: Int) -> Int:
+  let xs = [0] * 10
+  var h = i
+  for k in 0..300:
+    h = (h * 31 + k) % 1000003
+  return xs[i / 15000] + h - h + i
+
+fn main():
+  var ns: [Int] = []
+  for i in 0..200000: ns.push(i)
+  for n in ns:
+    let v = g(n)
+    if n % 50000 == 0: print("{v}")

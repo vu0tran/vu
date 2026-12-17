@@ -3518,6 +3518,124 @@ fn pp_subst(var p: Parser, e: Node, nm: Str, rep: Node) -> Node:
   p.nid += 1
   return Node(e.k + "", e.line, p.nid, e.name + "", e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
 
+# A pipeline's batch: its calls made first, then its passes. Haiku's csvsum (bench/llm) kept the
+# results of all 1M calls of its row parse at once: 139 MB, against 53 for the loop as written.
+const PIPE_B = 65536
+
+# A pipeline in batches (a range's passes, or a list's elements by slices of it): for each batch of PIPE_B passes (the last one shorter), its
+# calls in chunks on the pool (judged, as the whole loop's were, by vu_par_run_pipe: the first chunk's
+# time), then its passes with the results, which are then freed. The first batch refused (calls too
+# cheap, or a chunk panicked) leaves OK false and nothing run: the loop as written runs after
+# (s_parpipe). A later one refused runs the rest as written here and sets OK again.
+#   var BLO = LO
+#   while OK and BLO < HI:
+#     let BHI = BLO + min(HI - BLO, PIPE_B)
+#     let BN = parred__nch(BLO, BHI)
+#     P = parmap__parts(V, BN); parpipe__passes(BHI - BLO)
+#     par for c in 0..BN: (Q: the calls for chunk c's passes); P[c] = Q
+#     OK = parred__ok()
+#     if OK: parpipe__join(V, P); for i in BLO..BHI: BODY (E: parpipe__take(V, i - BLO)); parpipe__forget(V); BLO = BHI
+#     elif BLO > LO: for i in BLO..HI: BODY as written; OK = true; BLO = HI
+fn pp_batched(var p: Parser, node: Node, e: Node, eid: Int, id: Int, lvr: Node, line: Int) -> Node:
+  let bi = node.kids.len - 1
+  let lo = "parpipe__LO{id}"
+  let hi = "parpipe__HI{id}"
+  let nch = "parpipe__NCH{id}"
+  let ok = "parpipe__OK{id}"
+  let v = "parpipe__V{id}"
+  let ps = "parpipe__P{id}"
+  let c = "parpipe__C{id}"
+  let clo = "parpipe__CLO{id}"
+  let chi = "parpipe__CHI{id}"
+  let q = "parpipe__Q{id}"
+  let blo = "parpipe__BLO{id}"
+  let bhi = "parpipe__BHI{id}"
+  let bn = "parpipe__BN{id}"
+  var gb = anode("block", line)
+  gb.kids.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
+  gb.kids.push(alet(ps, true, pm_call("parmap__parts", [an(v, line), an(nch, line)], line), line))
+  gb.kids.push(alet(blo, true, an(lo, line), line))
+  var wl = anode("while", line)
+  wl.kids.push(ab("and", an(ok, line), ab("<", an(blo, line), an(hi, line), line), line))
+  var wb = anode("block", line)
+  let span = ab("-", an(hi, line), an(blo, line), line)
+  wb.kids.push(alet(bhi, false, ab("+", an(blo, line), pm_call("min", [span, ai(PIPE_B, line)], line), line), line))
+  wb.kids.push(alet(bn, false, pm_call("parred__nch", [an(blo, line), an(bhi, line)], line), line))
+  wb.kids.push(aasg("=", an(ps, line), pm_call("parmap__parts", [an(v, line), an(bn, line)], line), line))
+  var pn = anode("exprstmt", line)
+  pn.kids.push(pm_call("parpipe__passes", [ab("-", an(bhi, line), an(blo, line), line)], line))
+  wb.kids.push(pn)
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.op = "pipe"
+  pl.kids.push(ai(0, line))
+  pl.kids.push(an(bn, line))
+  var pb = anode("block", line)
+  pb.kids.push(alet(clo, false, pm_call("parred__lo", [an(blo, line), an(bhi, line), an(c, line), an(bn, line)], line), line))
+  pb.kids.push(alet(chi, false, pm_call("parred__lo", [an(blo, line), an(bhi, line), ab("+", an(c, line), ai(1, line), line), an(bn, line)], line), line))
+  pb.kids.push(alet(q, true, pm_call("parmap__empty", [an(v, line)], line), line))
+  var cb = anode("block", line)
+  var pu = anode("exprstmt", line)
+  var pc = anode("call", line)
+  var pf = anode("field", line)
+  pf.name = "push"
+  pf.kids.push(an(q, line))
+  pc.kids.push(pf)
+  var pa = anode("arg", line)
+  pa.kids.push(pm_copy(&p, e, [], [], true))
+  pc.kids.push(pa)
+  pu.kids.push(pc)
+  cb.kids.push(pu)
+  pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), cb))
+  pb.kids.push(aasg("=", aidx(ps, an(c, line), line), an(q, line), line))
+  pl.kids.push(pb)
+  wb.kids.push(pl)
+  wb.kids.push(aasg("=", an(ok, line), pm_call("parred__ok", [], line), line))
+  # (the batch's passes, with its results)
+  var yes = anode("if", line)
+  yes.kids.push(an(ok, line))
+  var yb = anode("block", line)
+  var js = anode("exprstmt", line)
+  js.kids.push(pm_call("parpipe__join", [an(v, line), an(ps, line)], line))
+  yb.kids.push(js)
+  # (the result's index in the batch: i - BLO, or for a list's elements K, counted along)
+  let kk = "parpipe__K{id}"
+  var ix = ab("-", an(node.name, line), an(blo, line), line)
+  if node.k != "range":
+    yb.kids.push(alet(kk, true, ai(-1, line), line))
+    ix = an(kk, line)
+  pr_ids(&p, &ix)
+  let rep = pm_call("parpipe__take", [an(v, line), ix], line)
+  var nb = pp_copy(&p, node.kids[bi], eid, rep)
+  if node.k != "range":
+    var ks = [aasg("+=", an(kk, line), ai(1, line), line)]
+    pr_ids(&p, &ks[0])
+    for x in nb.kids: ks.push(copy_node(x))
+    nb.kids = ks
+  yb.kids.push(pm_loop(node, an(blo, line), an(bhi, line), nb))
+  var fg = anode("exprstmt", line)
+  fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
+  yb.kids.push(fg)
+  yb.kids.push(aasg("=", an(blo, line), an(bhi, line), line))
+  yes.kids.push(yb)
+  # (a later batch refused: the rest as written)
+  var rest = anode("block", line)
+  var later = anode("if", line)
+  later.kids.push(ab(">", an(blo, line), an(lo, line), line))
+  var lb = anode("block", line)
+  lb.kids.push(pm_loop(node, an(blo, line), an(hi, line), pm_copy(&p, node.kids[bi], [], [], false)))
+  lb.kids.push(aasg("=", an(ok, line), anode("bool", line), line))
+  lb.kids[lb.kids.len - 1].kids[1].flag = true
+  lb.kids.push(aasg("=", an(blo, line), an(hi, line), line))
+  later.kids.push(lb)
+  rest.kids.push(later)
+  yes.kids.push(rest)
+  wb.kids.push(yes)
+  wl.kids.push(wb)
+  gb.kids.push(wl)
+  return gb
+
 fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   let isr = node.k == "range"
   if isr and (node.flag or node.flag2 or not (pm_simple(node.kids[0]) and pm_simple(node.kids[1]))): return node
@@ -3642,6 +3760,9 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   fb2.kids.push(fg)
   fin.kids.push(fb2)
   gb.kids.push(fin)
+  # (in batches of PIPE_B passes, so the results kept at once are a batch's, not the loop's:
+  # pp_batched; a list's elements a slice of it at a time)
+  gb = pp_batched(&p, node, e, eid, id, lvr, line)
   # (the parallel part, the results' loop too, a function of its own, cold_else in c4_stmt.vu, which
   # writes back OK and what the loop's body changes: in place it made a small function too big to
   # inline where it's called; bench/mem/rays' nearest(), 40 spheres a call, never split, lost its
@@ -7786,11 +7907,13 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     g.vars[v].moved_line = line
     return "VU_MV(" + p.code + ")"
   # (a Str element of a list its for loop consumes, passed on at its last use in the loop's own body:
-  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu)
+  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu. A
+  # piece of a split made as views (split_let) is lent, cap -1: copied, as `+ ""` would, or it
+  # outlives the text it points into: vgolint's YAML lines, from y_init's split, did)
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):
     g.vars[v].state = "yes"
     g.vars[v].moved_line = line
-    return "VU_MV(" + p.code + ")"
+    return "vu_own_result(VU_MV(" + p.code + "))"
   # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
   # (a write to s.f made it), moved; else copied as before.
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and (str_last_use(g, v) or v == g.ret_mv):
@@ -15381,6 +15504,8 @@ fn b_copy(var g: G, e: Node) -> CT:
       if g.vars[cv].kind == "ref":
         g.vars[cv].state = "yes"
         g.vars[cv].moved_line = a.line
+        # (a lent piece of a split made as views: copied, move_place)
+        if t == "Str": return CT("vu_own_result(VU_MV(" + r.p.code + "))", t)
         return CT("VU_MV(" + r.p.code + ")", t)
       return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)
@@ -19621,6 +19746,12 @@ fn s_assign(var g: G, n: Node) -> Bool:
     if not is_copy(g, p.ty) and mv_hits(c.code, p.code):
       # (the place first: the value moves a variable the place reads, xs[r.i] = r)
       emit(&g, "{{ " + ty + " *" + pp + " = &" + p.code + "; " + ty + " " + tv + " = " + c.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
+    elif not is_copy(g, p.ty) and p.is_name and target.k == "name" and not mentions_name(rhs, target.name) and c.code.find("return", 0) < 0 and c.code.find("goto", 0) < 0 and c.code.find("longjmp", 0) < 0:
+      # (the old value freed before the new one is made, when the new one can't read it: its views
+      # were copied out above (write_check), what can fail ran before this statement (hoist_tries),
+      # and the value has no way out but a panic. `body = text[0..n]` of a 24 MB text had three
+      # copies alive at once, now two: Haiku's brackets from bench/llm, 72 -> 48 MB)
+      emit(&g, "{{ " + ty + " *" + pp + " = &" + p.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); memset(" + pp + ", 0, sizeof *" + pp + "); *" + pp + " = " + c.code + "; }}")
     elif not is_copy(g, p.ty):
       emit(&g, "{{ " + ty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
     elif p.is_name or not effects(&g, rhs):
@@ -35931,7 +36062,8 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
 
 # A list of a text's lines walked once, the shape lines_of(text) leaves once written in place:
 #   var ls = text.split(sep)
-#   if C: ls.truncate(ls.len - 1)          (C doesn't name ls; without it, stream_pair streams the loop)
+#   if C: ls.truncate(ls.len - 1)          (C doesn't name ls, or tests that its last piece is empty:
+#                                           lfl_last_empty; without it, stream_pair streams the loop)
 #   for line in ls: BODY                   (BODY doesn't name ls, nor does anything after)
 # becomes the loop over the split itself, which makes no list: `let D = C`, then
 # `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
@@ -35942,15 +36074,75 @@ fn lfl_inline(var g: G, var items: [Node]):
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: lfl_block(&g, &items[i].kids[1])
 
+# T.len == 0 or T.endswith(SEP)
+fn lfl_ends_cond(var g: G, t: Str, sep: Node, line: Int) -> Node:
+  var tn1 = synth_node(&g, "name", line)
+  tn1.name = t + ""
+  var ln = synth_node(&g, "field", line)
+  ln.name = "len"
+  ln.kids.push(tn1)
+  var z = synth_node(&g, "int", line)
+  var eq = synth_node(&g, "bin", line)
+  eq.op = "=="
+  eq.kids.push(ln)
+  eq.kids.push(z)
+  var tn2 = synth_node(&g, "name", line)
+  tn2.name = t + ""
+  var fe = synth_node(&g, "field", line)
+  fe.name = "endswith"
+  fe.kids.push(tn2)
+  var ar = synth_node(&g, "arg", line)
+  ar.kids.push(copy_node(sep))
+  var cl = synth_node(&g, "call", line)
+  cl.kids.push(fe)
+  cl.kids.push(ar)
+  var o = synth_node(&g, "bin", line)
+  o.op = "or"
+  o.kids.push(eq)
+  o.kids.push(cl)
+  return o
+
 fn lfl_names(e: Node, n: Str) -> Bool:
   if (e.k == "name" or e.k == "let") and e.name == n: return true
   for x in e.kids:
     if lfl_names(x, n): return true
   return false
 
+# (the truncate's condition: 1 one that doesn't name ls, 2 a test that the last piece is empty, below)
+fn lfl_trunc_kind(st: Node, ls: Str) -> Int:
+  if not lfl_trunc(st, ls): return 0
+  if not lfl_names(st.kids[0], ls): return 1
+  if lfl_last_empty(st.kids[0], ls): return 2
+  return 0
+
+# Whether c is `ls[ls.len - 1].len == 0` or `ls[ls.len - 1] == ""`, after `ls.len > 0 and` or
+# `ls.len >= 1 and` or not (a split has at least one piece, so these say the same): its last piece is
+# empty, which for `text.split(SEP)` (SEP a non-empty literal) is `text.len == 0 or text.endswith(SEP)`.
+# Sonnet's brackets (bench/llm) drops the empty line after the last newline so.
+fn lfl_last_empty(c: Node, ls: Str) -> Bool:
+  if c.k == "bin" and c.op == "and" and c.kids.len == 2:
+    let a = c.kids[0]
+    if a.k != "bin" or a.kids.len != 2 or not lfl_len_of(a.kids[0], ls) or a.kids[1].k != "int": return false
+    if not ((a.op == ">" and a.kids[1].ival == 0) or (a.op == ">=" and a.kids[1].ival == 1)): return false
+    return lfl_last_empty(c.kids[1], ls)
+  if c.k != "bin" or c.op != "==" or c.kids.len != 2: return false
+  let l = c.kids[0]
+  let r = c.kids[1]
+  if r.k == "int" and r.ival == 0 and l.k == "field" and l.name == "len" and l.kids.len == 1: return lfl_last_of(l.kids[0], ls)
+  if r.k == "str" and all_text(r) and text_of(r) == "": return lfl_last_of(l, ls)
+  return false
+
+fn lfl_len_of(e: Node, ls: Str) -> Bool:
+  return e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == ls
+
+# ls[ls.len - 1]
+fn lfl_last_of(e: Node, ls: Str) -> Bool:
+  if e.k != "index" or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[0].name != ls: return false
+  let m = e.kids[1]
+  return m.k == "bin" and m.op == "-" and m.kids.len == 2 and lfl_len_of(m.kids[0], ls) and m.kids[1].k == "int" and m.kids[1].ival == 1
+
 fn lfl_trunc(st: Node, ls: Str) -> Bool:
   if st.k != "if" or st.kids.len != 2 or st.op != "" or st.flag2 or st.kids[1].k != "block" or st.kids[1].kids.len != 1: return false
-  if lfl_names(st.kids[0], ls): return false
   var c = copy_node(st.kids[1].kids[0])
   if c.k == "exprstmt" and c.kids.len == 1: c = copy_node(c.kids[0])
   if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "truncate": return false
@@ -35975,7 +36167,13 @@ fn lfl_block(var g: G, var b: Node):
       if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1:
         var j = i + 1
         var tr = -1
-        if j < b.kids.len and lfl_trunc(b.kids[j], st.name):
+        var tk = 0
+        # (only a var's: on a let, the truncate is an error the checker must still report)
+        if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], st.name)
+        # (a last-empty test needs a literal separator, and the text a name: `T.len == 0 or T.endswith(SEP)`)
+        let sepn = e.kids[1].kids[0]
+        if tk == 2 and not (sepn.k == "str" and all_text(sepn) and text_of(sepn) != ""): tk = 0
+        if tk > 0:
           tr = j
           j += 1
         # (without the truncate, the loop next to the split is stream_pair's, c4_stmt.vu: it streams it)
@@ -35994,6 +36192,7 @@ fn lfl_block(var g: G, var b: Node):
                 let dn = "lines__D{g.lfl_n}"
                 g.lfl_n += 1
                 var cond = copy_node(b.kids[tr].kids[0])
+                if tk == 2: cond = lfl_ends_cond(&g, e.kids[0].kids[0].name, sepn, st.line)
                 renumber(&g, &cond)
                 out.push(alet(dn, false, cond, st.line))
                 nf.op = "droplast"
@@ -36005,6 +36204,239 @@ fn lfl_block(var g: G, var b: Node):
       out.push(copy_node(st))
       i += 1
   b.kids = out
+
+# A list of a text's lines read as a header and rows, the shape bench/llm's csvsum takes in all three
+# models' hands:
+#   let ls = text.split(sep)                 (or var, with lfl_inline's truncate after it)
+#   ... ls[0] ... ls.len ...                 (only these, before the loop)
+#   for i in 1..ls.len: BODY                 (BODY names ls only as ls[i], and doesn't change i)
+# becomes, with no list: `let H = text[0..E]` (the first piece, a view: E the first sep or the end),
+# `let N = text.count(sep) + 1` (less one when the truncate's condition D holds), and the loop over
+# the split itself, skipping the first piece and counting the pieces in i:
+#   var C = -1
+#   for x in text.split(sep):  C += 1; if C == 0: continue; let i = C; BODY (ls[i] -> x)
+# With the truncate, ls may be empty: then the statements before the loop must start with
+# `if ls.len == 0: ... return` (or < 1), so no ls[0] can panic in the rewritten program where the
+# list's would. text must not be named from the split to the loop's end. Opus's csvsum:
+# 1M lines, a list of 16 MB beside the 28 MB text.
+fn hdr_inline(var g: G, var items: [Node]):
+  if g.workload_off: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: hdr_block(&g, &items[i].kids[1])
+
+fn hdr_is_len(e: Node, ls: Str) -> Bool:
+  return e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == ls
+
+# (before the loop: ls only as ls[0] or ls.len; flags: 1 ls[0] seen, 2 ls.len seen)
+fn hdr_pre_ok(e: Node, ls: Str, var seen: Int) -> Bool:
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ls and e.kids[1].k == "int" and e.kids[1].ival == 0:
+    seen = seen | 1
+    return true
+  if hdr_is_len(e, ls):
+    seen = seen | 2
+    return true
+  if e.k == "name" and e.name == ls: return false
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == ls or e.name2 == ls): return false
+  for x in e.kids:
+    if not hdr_pre_ok(x, ls, &seen): return false
+  return true
+
+# (in the loop's body: ls only as ls[i])
+fn hdr_body_ok(e: Node, ls: Str, iv: Str) -> Bool:
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ls and e.kids[1].k == "name" and e.kids[1].name == iv: return true
+  if e.k == "name" and e.name == ls: return false
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == ls or e.name2 == ls or e.name == iv or e.name2 == iv): return false
+  for x in e.kids:
+    if not hdr_body_ok(x, ls, iv): return false
+  return true
+
+# (text: never a target, &text, a method's receiver, or declared again; nor named in a closure)
+fn hdr_text_still(e: Node, t: Str) -> Bool:
+  if lt_resizes(e, t): return false
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == t or e.name2 == t): return false
+  for x in e.kids:
+    if not hdr_text_still(x, t): return false
+  return true
+
+fn hdr_replace(var e: Node, ls: Str, iv: Str, h: Str, n: Str, x: Str):
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ls:
+    let zero = e.kids[1].k == "int" and e.kids[1].ival == 0
+    let at_i = e.kids[1].k == "name" and e.kids[1].name == iv
+    let ln = e.line
+    if zero and h != "":
+      e = an(h, ln)
+      return
+    if at_i and x != "":
+      e = an(x, ln)
+      return
+  if n != "" and hdr_is_len(e, ls):
+    e = an(n, e.line)
+    return
+  for i in 0..e.kids.len: hdr_replace(&e.kids[i], ls, iv, h, n, x)
+
+# if ls.len == 0 (or < 1): a block that ends in return, and nothing else
+fn hdr_guard(st: Node, ls: Str) -> Bool:
+  if st.k != "if" or st.kids.len != 2 or st.op != "" or st.flag2 or st.kids[1].k != "block" or st.kids[1].kids.len == 0: return false
+  let c = st.kids[0]
+  if c.k != "bin" or c.kids.len != 2 or not hdr_is_len(c.kids[0], ls) or c.kids[1].k != "int": return false
+  if not ((c.op == "==" and c.kids[1].ival == 0) or (c.op == "<" and c.kids[1].ival == 1)): return false
+  let last = st.kids[1].kids[st.kids[1].kids.len - 1]
+  return last.k == "return"
+
+fn hdr_call1(recv: Str, m: Str, a: Node, line: Int) -> Node:
+  var f = anode("field", line)
+  f.name = m
+  f.kids.push(an(recv, line))
+  var c = anode("call", line)
+  c.kids.push(f)
+  var ar = anode("arg", line)
+  ar.kids.push(copy_node(a))
+  c.kids.push(ar)
+  return c
+
+fn hdr_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: hdr_block(&g, &b.kids[j])
+  if b.k != "block": return
+  var i = 0
+  while i < b.kids.len:
+    hdr_at(&g, &b, i)
+    i += 1
+
+# The rewrite at b.kids[i], if it applies there (b.kids changed in place)
+fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
+  let st = copy_node(b.kids[i])
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
+  let e = st.kids[0]
+  if not (e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1): return false
+  let sepn = e.kids[1].kids[0]
+  if not (sepn.k == "str" and all_text(sepn) and text_of(sepn) != ""): return false
+  let ls = st.name + ""
+  let t = e.kids[0].kids[0].name + ""
+  if t == ls: return false
+  var j = i + 1
+  var tk = 0
+  if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], ls)
+  let tr = j
+  if tk > 0: j += 1
+  # (the loop: the first statement after that names ls)
+  var f = j
+  while f < b.kids.len and not lfl_names(b.kids[f], ls): f += 1
+  if f >= b.kids.len: return false
+  # (from there, the statements name ls only as ls[0] and ls.len up to the loop: the first range
+  # over 1..ls.len; with a list that may be empty, a guard first)
+  var seen = 0
+  var lp = f
+  while lp < b.kids.len:
+    let c = hdr_unwrap(b.kids[lp])
+    if c.k == "range" and c.kids.len == 3 and not c.flag and not c.is_par and c.op == "" and c.kids[0].k == "int" and c.kids[0].ival == 1 and hdr_is_len(c.kids[1], ls): break
+    let c0 = copy_node(b.kids[lp])
+    if not hdr_pre_ok(c0, ls, &seen): return false
+    lp += 1
+  if lp >= b.kids.len: return false
+  let loop = hdr_unwrap(b.kids[lp])
+  let iv = loop.name + ""
+  if iv == "" or iv == ls or iv == t: return false
+  if not hdr_body_ok(loop.kids[2], ls, iv) or lt_assigns(loop.kids[2], iv): return false
+  for k in lp + 1..b.kids.len:
+    if lfl_names(b.kids[k], ls): return false
+  # (text not named at all from the split to the loop's end: moved, it would be borrowed by the
+  # loop over its split, an error the list (whose views a move copies first) didn't have)
+  for k in j..lp + 1:
+    if lfl_names(b.kids[k], t) or not hdr_text_still(b.kids[k], t): return false
+  # (a list that may be empty: the guard first)
+  if tk > 0 and (seen & 1) != 0 and not hdr_guard(b.kids[f], ls): return false
+  let line = st.line
+  let id = g.lfl_n
+  g.lfl_n += 1
+  var out: [Node] = []
+  for k in 0..i: out.push(copy_node(b.kids[k]))
+  var dn = ""
+  if tk > 0:
+    dn = "lines__D{id}"
+    var cond = copy_node(b.kids[tr].kids[0])
+    if tk == 2: cond = lfl_ends_cond(&g, t, sepn, line)
+    out.push(alet(dn, false, cond, line))
+  var hn = ""
+  if (seen & 1) != 0:
+    hn = "lines__H{id}"
+    let pn = "lines__P{id}"
+    let en = "lines__E{id}"
+    out.push(alet(pn, false, hdr_call1(t, "find", sepn, line), line))
+    var ifx = anode("ifx", line)
+    ifx.kids.push(ab(">=", an(pn, line), ai(0, line), line))
+    ifx.kids.push(an(pn, line))
+    var tl = anode("field", line)
+    tl.name = "len"
+    tl.kids.push(an(t, line))
+    ifx.kids.push(tl)
+    out.push(alet(en, false, ifx, line))
+    var sl = anode("slice", line)
+    sl.kids.push(an(t, line))
+    sl.kids.push(ai(0, line))
+    sl.kids.push(an(en, line))
+    out.push(alet(hn, false, sl, line))
+  var nn = ""
+  if (seen & 2) != 0:
+    nn = "lines__N{id}"
+    var cnt = ab("+", hdr_call1(t, "count", sepn, line), ai(1, line), line)
+    if dn != "":
+      var one = anode("ifx", line)
+      one.kids.push(an(dn, line))
+      one.kids.push(ai(1, line))
+      one.kids.push(ai(0, line))
+      cnt = ab("-", cnt, one, line)
+    out.push(alet(nn, false, cnt, line))
+  for k in j..lp:
+    var x = copy_node(b.kids[k])
+    hdr_replace(&x, ls, "", hn, nn, "")
+    out.push(x)
+  let cn = "lines__C{id}"
+  let xn = "lines__X{id}"
+  out.push(alet(cn, true, ai(-1, line), line))
+  var nf = anode("each", loop.line)
+  nf.name = xn
+  var src = copy_node(e)
+  nf.kids.push(src)
+  var body = anode("block", loop.line)
+  body.kids.push(aasg("+=", an(cn, loop.line), ai(1, loop.line), loop.line))
+  var skip = anode("if", loop.line)
+  skip.kids.push(ab("==", an(cn, loop.line), ai(0, loop.line), loop.line))
+  var sb = anode("block", loop.line)
+  sb.kids.push(anode("continue", loop.line))
+  skip.kids.push(sb)
+  body.kids.push(skip)
+  body.kids.push(alet(iv, false, an(cn, loop.line), loop.line))
+  var lb = copy_node(loop.kids[2])
+  hdr_replace(&lb, ls, iv, "", "", xn)
+  for x in lb.kids: body.kids.push(copy_node(x))
+  nf.kids.push(body)
+  if dn != "":
+    nf.op = "droplast"
+    nf.v = dn
+  out.push(nf)
+  for k in lp + 1..b.kids.len: out.push(copy_node(b.kids[k]))
+  for k in i..out.len: hdr_ids(&g, &out[k])
+  b.kids = out
+  return true
+
+# The loop as written inside the parser's parallel forms (an `if` with op "parmap", c1_front.vu: the
+# loop, or a pipeline around it, then the parallel version): those read the list by index, and the
+# list is what this rewrite does away with. (Haiku's csvsum: a pipeline over the rows' parse took 0.11 s
+# instead of 0.12 s and 139 MB instead of 53, the results of all 1M calls kept; streamed, 30 MB.)
+fn hdr_unwrap(e: Node) -> Node:
+  if e.k == "if" and e.op == "parmap" and e.kids.len >= 2 and e.kids[1].k == "block" and e.kids[1].kids.len == 1: return hdr_unwrap(e.kids[1].kids[0])
+  return copy_node(e)
+
+# Fresh ids for what the rewrite made (id 0, or a second copy of the separator's literal); what it
+# moved keeps its ids, which other passes have keyed (lsh_ids)
+fn hdr_ids(var g: G, var e: Node):
+  if e.k == "let" and e.name.startswith("lines__"):
+    renumber(&g, &e)
+    return
+  if e.id == 0:
+    g.synth -= 1
+    e.id = g.synth
+  for i in 0..e.kids.len: hdr_ids(&g, &e.kids[i])
 
 fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int, bufs: {Str: Str}, var sk: SkelLoad) -> [Node]:
   var items: [[Node]] = []
@@ -36660,6 +37092,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   memo_setup(&g, memo)
   lsh_inline(&g, &items)
   lfl_inline(&g, &items)
+  hdr_inline(&g, &items)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
@@ -36704,6 +37137,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       memo_setup(&g2, memo)
       lsh_inline(&g2, &items2)
       lfl_inline(&g2, &items2)
+      hdr_inline(&g2, &items2)
       autopar_info(&g2, items2)
       collect(&g2, items2)
       clines = build(&g2, items2)

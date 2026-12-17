@@ -3585,6 +3585,8 @@ fn b_copy(var g: G, e: Node) -> CT:
       if g.vars[cv].kind == "ref":
         g.vars[cv].state = "yes"
         g.vars[cv].moved_line = a.line
+        # (a lent piece of a split made as views: copied, move_place)
+        if t == "Str": return CT("vu_own_result(VU_MV(" + r.p.code + "))", t)
         return CT("VU_MV(" + r.p.code + ")", t)
       return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)

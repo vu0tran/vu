@@ -3518,6 +3518,124 @@ fn pp_subst(var p: Parser, e: Node, nm: Str, rep: Node) -> Node:
   p.nid += 1
   return Node(e.k + "", e.line, p.nid, e.name + "", e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
 
+# A pipeline's batch: its calls made first, then its passes. Haiku's csvsum (bench/llm) kept the
+# results of all 1M calls of its row parse at once: 139 MB, against 53 for the loop as written.
+const PIPE_B = 65536
+
+# A pipeline in batches (a range's passes, or a list's elements by slices of it): for each batch of PIPE_B passes (the last one shorter), its
+# calls in chunks on the pool (judged, as the whole loop's were, by vu_par_run_pipe: the first chunk's
+# time), then its passes with the results, which are then freed. The first batch refused (calls too
+# cheap, or a chunk panicked) leaves OK false and nothing run: the loop as written runs after
+# (s_parpipe). A later one refused runs the rest as written here and sets OK again.
+#   var BLO = LO
+#   while OK and BLO < HI:
+#     let BHI = BLO + min(HI - BLO, PIPE_B)
+#     let BN = parred__nch(BLO, BHI)
+#     P = parmap__parts(V, BN); parpipe__passes(BHI - BLO)
+#     par for c in 0..BN: (Q: the calls for chunk c's passes); P[c] = Q
+#     OK = parred__ok()
+#     if OK: parpipe__join(V, P); for i in BLO..BHI: BODY (E: parpipe__take(V, i - BLO)); parpipe__forget(V); BLO = BHI
+#     elif BLO > LO: for i in BLO..HI: BODY as written; OK = true; BLO = HI
+fn pp_batched(var p: Parser, node: Node, e: Node, eid: Int, id: Int, lvr: Node, line: Int) -> Node:
+  let bi = node.kids.len - 1
+  let lo = "parpipe__LO{id}"
+  let hi = "parpipe__HI{id}"
+  let nch = "parpipe__NCH{id}"
+  let ok = "parpipe__OK{id}"
+  let v = "parpipe__V{id}"
+  let ps = "parpipe__P{id}"
+  let c = "parpipe__C{id}"
+  let clo = "parpipe__CLO{id}"
+  let chi = "parpipe__CHI{id}"
+  let q = "parpipe__Q{id}"
+  let blo = "parpipe__BLO{id}"
+  let bhi = "parpipe__BHI{id}"
+  let bn = "parpipe__BN{id}"
+  var gb = anode("block", line)
+  gb.kids.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
+  gb.kids.push(alet(ps, true, pm_call("parmap__parts", [an(v, line), an(nch, line)], line), line))
+  gb.kids.push(alet(blo, true, an(lo, line), line))
+  var wl = anode("while", line)
+  wl.kids.push(ab("and", an(ok, line), ab("<", an(blo, line), an(hi, line), line), line))
+  var wb = anode("block", line)
+  let span = ab("-", an(hi, line), an(blo, line), line)
+  wb.kids.push(alet(bhi, false, ab("+", an(blo, line), pm_call("min", [span, ai(PIPE_B, line)], line), line), line))
+  wb.kids.push(alet(bn, false, pm_call("parred__nch", [an(blo, line), an(bhi, line)], line), line))
+  wb.kids.push(aasg("=", an(ps, line), pm_call("parmap__parts", [an(v, line), an(bn, line)], line), line))
+  var pn = anode("exprstmt", line)
+  pn.kids.push(pm_call("parpipe__passes", [ab("-", an(bhi, line), an(blo, line), line)], line))
+  wb.kids.push(pn)
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.op = "pipe"
+  pl.kids.push(ai(0, line))
+  pl.kids.push(an(bn, line))
+  var pb = anode("block", line)
+  pb.kids.push(alet(clo, false, pm_call("parred__lo", [an(blo, line), an(bhi, line), an(c, line), an(bn, line)], line), line))
+  pb.kids.push(alet(chi, false, pm_call("parred__lo", [an(blo, line), an(bhi, line), ab("+", an(c, line), ai(1, line), line), an(bn, line)], line), line))
+  pb.kids.push(alet(q, true, pm_call("parmap__empty", [an(v, line)], line), line))
+  var cb = anode("block", line)
+  var pu = anode("exprstmt", line)
+  var pc = anode("call", line)
+  var pf = anode("field", line)
+  pf.name = "push"
+  pf.kids.push(an(q, line))
+  pc.kids.push(pf)
+  var pa = anode("arg", line)
+  pa.kids.push(pm_copy(&p, e, [], [], true))
+  pc.kids.push(pa)
+  pu.kids.push(pc)
+  cb.kids.push(pu)
+  pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), cb))
+  pb.kids.push(aasg("=", aidx(ps, an(c, line), line), an(q, line), line))
+  pl.kids.push(pb)
+  wb.kids.push(pl)
+  wb.kids.push(aasg("=", an(ok, line), pm_call("parred__ok", [], line), line))
+  # (the batch's passes, with its results)
+  var yes = anode("if", line)
+  yes.kids.push(an(ok, line))
+  var yb = anode("block", line)
+  var js = anode("exprstmt", line)
+  js.kids.push(pm_call("parpipe__join", [an(v, line), an(ps, line)], line))
+  yb.kids.push(js)
+  # (the result's index in the batch: i - BLO, or for a list's elements K, counted along)
+  let kk = "parpipe__K{id}"
+  var ix = ab("-", an(node.name, line), an(blo, line), line)
+  if node.k != "range":
+    yb.kids.push(alet(kk, true, ai(-1, line), line))
+    ix = an(kk, line)
+  pr_ids(&p, &ix)
+  let rep = pm_call("parpipe__take", [an(v, line), ix], line)
+  var nb = pp_copy(&p, node.kids[bi], eid, rep)
+  if node.k != "range":
+    var ks = [aasg("+=", an(kk, line), ai(1, line), line)]
+    pr_ids(&p, &ks[0])
+    for x in nb.kids: ks.push(copy_node(x))
+    nb.kids = ks
+  yb.kids.push(pm_loop(node, an(blo, line), an(bhi, line), nb))
+  var fg = anode("exprstmt", line)
+  fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
+  yb.kids.push(fg)
+  yb.kids.push(aasg("=", an(blo, line), an(bhi, line), line))
+  yes.kids.push(yb)
+  # (a later batch refused: the rest as written)
+  var rest = anode("block", line)
+  var later = anode("if", line)
+  later.kids.push(ab(">", an(blo, line), an(lo, line), line))
+  var lb = anode("block", line)
+  lb.kids.push(pm_loop(node, an(blo, line), an(hi, line), pm_copy(&p, node.kids[bi], [], [], false)))
+  lb.kids.push(aasg("=", an(ok, line), anode("bool", line), line))
+  lb.kids[lb.kids.len - 1].kids[1].flag = true
+  lb.kids.push(aasg("=", an(blo, line), an(hi, line), line))
+  later.kids.push(lb)
+  rest.kids.push(later)
+  yes.kids.push(rest)
+  wb.kids.push(yes)
+  wl.kids.push(wb)
+  gb.kids.push(wl)
+  return gb
+
 fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   let isr = node.k == "range"
   if isr and (node.flag or node.flag2 or not (pm_simple(node.kids[0]) and pm_simple(node.kids[1]))): return node
@@ -3642,6 +3760,9 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   fb2.kids.push(fg)
   fin.kids.push(fb2)
   gb.kids.push(fin)
+  # (in batches of PIPE_B passes, so the results kept at once are a batch's, not the loop's:
+  # pp_batched; a list's elements a slice of it at a time)
+  gb = pp_batched(&p, node, e, eid, id, lvr, line)
   # (the parallel part, the results' loop too, a function of its own, cold_else in c4_stmt.vu, which
   # writes back OK and what the loop's body changes: in place it made a small function too big to
   # inline where it's called; bench/mem/rays' nearest(), 40 spheres a call, never split, lost its

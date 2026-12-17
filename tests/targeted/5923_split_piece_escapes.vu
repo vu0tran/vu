@@ -1,0 +1,51 @@
+# attack: split pieces (views of the text) taken out of the list the loop consumes, kept after the text is freed
+# expect: output a0|a1|a2|| b0|b1|b2| c0|c1| d0|d1|d2| 7
+fn lines_of(src0: Str) -> [Str]:
+  var out: [Str] = []
+  let src = src0[1..src0.len] if src0.startswith("#") else src0
+  for l0 in src.split("\n"):
+    var l = l0 + ""
+    if l.endswith("\r"): l = l[0..l.len - 1]
+    out.push(l)
+  return out
+
+fn named(src0: Str) -> [Str]:
+  let src = src0 + ""
+  var out: [Str] = []
+  let parts = src.split(",")
+  for p in parts: out.push(p + "")
+  return out
+
+fn copied(src0: Str) -> [Str]:
+  let src = src0 + ""
+  var out: [Str] = []
+  for p in src.split(";"): out.push(copy(p))
+  return out
+
+fn words(src0: Str) -> [Str]:
+  let src = src0 + ""
+  var out: [Str] = []
+  for w in src.split(): out.push(w + "")
+  return out
+
+fn join(xs: [Str]) -> Str:
+  var s = ""
+  for x in xs: s += x + "|"
+  return s
+
+fn main():
+  var t = ""
+  for i in 0..3: t += "a{i}\r\n"
+  let a = lines_of(t)
+  var u = ""
+  for i in 0..3: u += "b{i},"
+  let b = named(u[0..u.len - 1])
+  var v = "c0;"
+  v += "c1"
+  let c = copied(v)
+  var w = ""
+  for i in 0..3: w += " d{i} "
+  let d = words(w)
+  var junk: [Str] = []
+  for i in 0..50: junk.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{i}")
+  print("{join(a)} {join(b)} {join(c)} {join(d)} {a.len + b.len}")
