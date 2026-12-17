@@ -7,6 +7,32 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fix: a split's pieces taken out of the list a loop consumes are copied (vgolint read no config file)
+
+`for l0 in src.split("\n"): var l = l0 + ""; ...; lines.push(l)` as a parallel map (which makes the
+pieces first, as views into src: split_let) took each piece out of that list at its last use instead
+of copying it (move_place, b_copy: a consumed list's element). A view moved there is still a view: the
+list kept pieces pointing into src, freed when the function returned. vgolint's YAML reader (y_init)
+is that loop, so every `.golangci.yml` read from disk came out as garbage ("yaml: line 2: did not
+find expected key"); a literal, never freed, hid it in small tests. An element taken out is now
+`vu_own_result(VU_MV(x))`: a lent piece (cap -1) copied, anything else moved as before.
+
+vgolint with `version: "2"` and `linters: {default: none, enable: [gosmopolitan]}`: before, the YAML
+error; now the 2 findings the same linters give from flags. Test 5923 (four shapes: a parallel map's
+pieces, a named split consumed, copy() of a piece, whitespace pieces; ASan reports a use after free
+with the compiler before).
+
+## Pipelines over a list's elements run in batches too (1.5M Str elements: 194 -> 82 MB, the lists themselves 72)
+
+The batches of the change before now cover a loop over a list's elements: each batch's calls over
+the slice `xs[BLO..BHI]`, as the chunks already were, then its passes over the same slice, the
+results counted along (pp_batched, c1_front.vu). A loop over 1.5M Strs calling a 50 ns function: the
+loop as written 0.18 s and 72 MB, the pipeline 0.08 s and 194 MB, in batches 0.09 s and 82 MB, the
+same output.
+
+Attack: 5921 (150,001 Strs and 140,000 structs, three batches: a skip, a value written back, against
+Python) and 5922 (a panic in the third batch after prints, as the loop as written). Found nothing.
+
 ## A pipeline over a range runs in batches: its results for 65,536 passes at a time, not all (2M Str results: 161 -> 13 MB, 0.05 -> 0.04 s)
 
 A pipeline (a loop whose pure call per pass is made first, in chunks on the pool, then the loop in

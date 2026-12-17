@@ -3522,7 +3522,7 @@ fn pp_subst(var p: Parser, e: Node, nm: Str, rep: Node) -> Node:
 # results of all 1M calls of its row parse at once: 139 MB, against 53 for the loop as written.
 const PIPE_B = 65536
 
-# A range loop's pipeline in batches: for each batch of PIPE_B passes (the last one shorter), its
+# A pipeline in batches (a range's passes, or a list's elements by slices of it): for each batch of PIPE_B passes (the last one shorter), its
 # calls in chunks on the pool (judged, as the whole loop's were, by vu_par_run_pipe: the first chunk's
 # time), then its passes with the results, which are then freed. The first batch refused (calls too
 # cheap, or a chunk panicked) leaves OK false and nothing run: the loop as written runs after
@@ -3599,10 +3599,20 @@ fn pp_batched(var p: Parser, node: Node, e: Node, eid: Int, id: Int, lvr: Node, 
   var js = anode("exprstmt", line)
   js.kids.push(pm_call("parpipe__join", [an(v, line), an(ps, line)], line))
   yb.kids.push(js)
+  # (the result's index in the batch: i - BLO, or for a list's elements K, counted along)
+  let kk = "parpipe__K{id}"
   var ix = ab("-", an(node.name, line), an(blo, line), line)
+  if node.k != "range":
+    yb.kids.push(alet(kk, true, ai(-1, line), line))
+    ix = an(kk, line)
   pr_ids(&p, &ix)
   let rep = pm_call("parpipe__take", [an(v, line), ix], line)
-  let nb = pp_copy(&p, node.kids[bi], eid, rep)
+  var nb = pp_copy(&p, node.kids[bi], eid, rep)
+  if node.k != "range":
+    var ks = [aasg("+=", an(kk, line), ai(1, line), line)]
+    pr_ids(&p, &ks[0])
+    for x in nb.kids: ks.push(copy_node(x))
+    nb.kids = ks
   yb.kids.push(pm_loop(node, an(blo, line), an(bhi, line), nb))
   var fg = anode("exprstmt", line)
   fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
@@ -3750,9 +3760,9 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   fb2.kids.push(fg)
   fin.kids.push(fb2)
   gb.kids.push(fin)
-  # (a range loop: in batches of PIPE_B passes, so the results kept at once are a batch's, not the
-  # loop's: pp_batched)
-  if isr: gb = pp_batched(&p, node, e, eid, id, lvr, line)
+  # (in batches of PIPE_B passes, so the results kept at once are a batch's, not the loop's:
+  # pp_batched; a list's elements a slice of it at a time)
+  gb = pp_batched(&p, node, e, eid, id, lvr, line)
   # (the parallel part, the results' loop too, a function of its own, cold_else in c4_stmt.vu, which
   # writes back OK and what the loop's body changes: in place it made a small function too big to
   # inline where it's called; bench/mem/rays' nearest(), 40 spheres a call, never split, lost its
@@ -7897,11 +7907,13 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     g.vars[v].moved_line = line
     return "VU_MV(" + p.code + ")"
   # (a Str element of a list its for loop consumes, passed on at its last use in the loop's own body:
-  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu)
+  # taken out of the list, its slot left all zero, which drops nothing; each_take in c4_stmt.vu. A
+  # piece of a split made as views (split_let) is lent, cap -1: copied, as `+ ""` would, or it
+  # outlives the text it points into: vgolint's YAML lines, from y_init's split, did)
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):
     g.vars[v].state = "yes"
     g.vars[v].moved_line = line
-    return "VU_MV(" + p.code + ")"
+    return "vu_own_result(VU_MV(" + p.code + "))"
   # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
   # (a write to s.f made it), moved; else copied as before.
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and (str_last_use(g, v) or v == g.ret_mv):
@@ -15492,6 +15504,8 @@ fn b_copy(var g: G, e: Node) -> CT:
       if g.vars[cv].kind == "ref":
         g.vars[cv].state = "yes"
         g.vars[cv].moved_line = a.line
+        # (a lent piece of a split made as views: copied, move_place)
+        if t == "Str": return CT("vu_own_result(VU_MV(" + r.p.code + "))", t)
         return CT("VU_MV(" + r.p.code + ")", t)
       return CT(move_place(&g, r.p, a.line), t)
   let b = bw_begin(&g, a, t)
