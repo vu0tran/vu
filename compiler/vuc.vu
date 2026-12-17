@@ -25993,7 +25993,21 @@ fn ipf_find(st: Node, var out: [Node]):
 
 fn ipf_names(e: Node, var out: {Str: Bool}):
   if e.k == "name": out[e.name] = true
+  if ipf_col(e) != "":
+    out[ipf_col(e)] = true
+    return
   for k in e.kids: ipf_names(k, &out)
+
+# "x.f" for a column x.f: a field of a variable (as the struct-of-arrays rewrite reads rows.key[i],
+# c4b_soa.vu), else ""
+fn ipf_col(e: Node) -> Str:
+  if e.k == "field" and e.name != "len" and e.kids.len == 1 and e.kids[0].k == "name": return e.kids[0].name + "." + e.name
+  return ""
+
+# The name of the list e is: a variable or a column (ipf_col)
+fn ipf_list(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  return ipf_col(e)
 
 fn ipf_root(e: Node) -> Str:
   if e.k == "name": return e.name + ""
@@ -26034,24 +26048,71 @@ fn ipf_pure(e: Node, kinds: {Str: Str}) -> Bool:
     return kd == "loop" or kd == "let" or kd == "set" or kd == "inv" or kd == "const"
   if e.k == "bin": return e.kids.len == 2 and ipf_op(e.op, "a", "b") != "" and ipf_pure(e.kids[0], kinds) and ipf_pure(e.kids[1], kinds)
   if e.k == "un": return e.op == "-" and e.kids.len == 1 and ipf_pure(e.kids[0], kinds)
-  if e.k == "index": return e.kids.len == 2 and e.kids[0].k == "name" and kinds.get(e.kids[0].name, "") == "list" and ipf_pure(e.kids[1], kinds)
-  if e.k == "field": return e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and kinds.get(e.kids[0].name, "") == "list"
+  # (uindex: the struct-of-arrays rewrite's rows.key[i]; the copy's read is checked anyway, vu_pf_at)
+  if e.k == "index" or e.k == "uindex":
+    if e.kids.len != 2: return false
+    let ln = ipf_list(e.kids[0])
+    return ln != "" and (kinds.get(ln, "") == "list" or kinds.get(ln, "") == "col") and ipf_pure(e.kids[1], kinds)
+  if e.k == "field":
+    if kinds.get(ipf_col(e), "") == "elt": return true
+    if e.name != "len" or e.kids.len != 1: return false
+    let ln = ipf_list(e.kids[0])
+    return ln != "" and (kinds.get(ln, "") == "list" or kinds.get(ln, "") == "col" or kinds.get(ln, "") == "lenof")
   return false
+
+# For x.f where the body's `let x = xs[i]` takes an element of a list of structs (each_as_range's
+# `for x in xs`) and f is an Int field: the C of the copy's read of it, the pass's counter written
+# @@I@@ and checked against the length (xs unchanged by the body, i the loop's counter); else ""
+fn ipf_elt(g: G, n: Node, name: Str, deep: {Str: Bool}, top: {Str: Int}) -> Str:
+  let dot = find_byte(name, '.', 0)
+  if dot <= 0: return ""
+  let xn = name[0..dot]
+  let body = n.kids[n.kids.len - 1]
+  for st in body.kids:
+    if st.k != "let" or st.name != xn or st.kids.len != 1: continue
+    let e = st.kids[0]
+    if (e.k != "index" and e.k != "uindex") or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[1].k != "name" or e.kids[1].name != n.name: return ""
+    let ln = e.kids[0].name + ""
+    let lv = lookup(g, ln)
+    if lv < 0 or ln in deep or top.get(ln, 0) > 0 or tkind(g, g.vars[lv].ty) != "list": return ""
+    let et = inner_of(g.vars[lv].ty)
+    if tkind(g, et) != "struct" or struct_field(g, et, name[dot + 1..name.len]) != "Int": return ""
+    let xs = "(" + var_lv(g, lv) + ")"
+    return "(@@I@@ < (uint64_t)" + xs + ".len ? (uint64_t)" + xs + ".data[@@I@@]." + cf(name[dot + 1..name.len]) + " : 0)"
+  return ""
+
+# The C of column x.f (ipf_col)
+fn ipf_col_c(g: G, name: Str) -> Str:
+  let dot = find_byte(name, '.', 0)
+  return "(" + var_lv(g, lookup(g, name[0..dot])) + ")." + cf(name[dot + 1..name.len])
 
 fn ipf_c(e: Node, env: {Str: Str}) -> Str:
   if e.k == "int": return "(uint64_t)INT64_C({e.ival})"
   if e.k == "name": return env[e.name] + ""
   if e.k == "un": return "((uint64_t)0 - " + ipf_c(e.kids[0], env) + ")"
-  if e.k == "index":
-    let xs = env[e.kids[0].name] + ""
-    let wk = "$w " + e.kids[0].name
+  if e.k == "index" or e.k == "uindex":
+    let ln = ipf_list(e.kids[0])
+    let xs = env[ln] + ""
+    let wk = "$w " + ln
     if wk in env: return "vu_pf_atn((" + xs + ").p, " + env[wk] + ", (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
     return "vu_pf_at((" + xs + ").data, (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
-  if e.k == "field": return "(uint64_t)(" + env[e.kids[0].name] + ").len"
+  if e.k == "field":
+    let cn = ipf_col(e)
+    if cn != "" and cn in env and env.get("$elt " + cn, "") != "": return env[cn] + ""
+    let ln = ipf_list(e.kids[0])
+    return "(uint64_t)(" + env[ln] + ").len"
   return ipf_op(e.op, ipf_c(e.kids[0], env), ipf_c(e.kids[1], env))
 
 # The kind of a name outside the loop that the loop's bounds or the key read ("" if it can't be read)
 fn ipf_outer(g: G, name: Str, deep: {Str: Bool}, top: {Str: Int}) -> Str:
+  let dot = find_byte(name, '.', 0)
+  if dot > 0:
+    # (a column: an [Int] field of a struct variable the body doesn't change)
+    let xn = name[0..dot]
+    let xv = lookup(g, xn)
+    if xv < 0 or xn in deep or top.get(xn, 0) > 0 or tkind(g, g.vars[xv].ty) != "struct": return ""
+    if struct_field(g, g.vars[xv].ty, name[dot + 1..name.len]) != "[Int]": return ""
+    return "col"
   let v = lookup(g, name)
   if v < 0:
     if name in g.const_ival: return "const"
@@ -26061,6 +26122,8 @@ fn ipf_outer(g: G, name: Str, deep: {Str: Bool}, top: {Str: Int}) -> Str:
     if top.get(name, 0) > 0: return "set"
     return "inv"
   if tkind(g, g.vars[v].ty) == "list" and inner_of(g.vars[v].ty) == "Int": return "list"
+  # (a list of anything else: only its length is read, as a loop's bound 0..rows.len)
+  if tkind(g, g.vars[v].ty) == "list" and name not in deep and top.get(name, 0) == 0: return "lenof"
   return ""
 
 # What the copy of loop n's key computation does, or ok false when n isn't such a loop
@@ -26083,7 +26146,10 @@ fn ipf_plan(g: G, n: Node) -> IpfPlan:
   var lets: {Str: Bool} = {}
   for st in body.kids:
     if st.k == "let":
-      if st.ty != "" and st.ty != "Int": return p
+      # (a struct element, xs[i]: read only as x.f, ipf_elt; the copy never computes x itself)
+      if st.ty != "" and st.ty != "Int":
+        if not (st.kids.len == 1 and (st.kids[0].k == "index" or st.kids[0].k == "uindex") and st.kids[0].kids.len == 2 and st.kids[0].kids[1].k == "name" and st.kids[0].kids[1].name == n.name): return p
+        continue
       lets[st.name] = true
   var need: {Str: Bool} = {}
   ipf_names(found[0].kids[1], &need)
@@ -26096,6 +26162,9 @@ fn ipf_plan(g: G, n: Node) -> IpfPlan:
     grew = need.len > had
   var kinds: {Str: Str} = {}
   for name in need:
+    if ipf_elt(g, n, name, deep, top) != "":
+      kinds[name] = "elt"
+      continue
     if name == n.name:
       if name in top or name in deep: return p
       kinds[name] = "loop"
@@ -26135,6 +26204,11 @@ fn ipf_step(var g: G, n: Node, p: IpfPlan, t: Str, fetch: Bool, sink: Str) -> St
       if g.vars[lv].nlw != "": env["$w " + name] = nl_wv(g, lv)
     elif kd == "const": env[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
     elif kd == "set": env[name] = g.ipf_sv[name] + ""
+    elif kd == "col": env[name] = ipf_col_c(g, name)
+    elif kd == "lenof": env[name] = var_lv(g, lookup(g, name))
+    elif kd == "elt":
+      env[name] = ipf_elt(g, n, name, {}, {}).replace("@@I@@", tv)
+      env["$elt " + name] = "1"
   let body = n.kids[n.kids.len - 1]
   let kv = tmp(&g)
   let mv = lookup(g, p.map)
@@ -26183,7 +26257,8 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
   for name in bk:
     let kd = bk[name]
     if kd == "const": benv[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
-    elif kd == "list": benv[name] = var_lv(g, lookup(g, name))
+    elif kd == "list" or kd == "lenof": benv[name] = var_lv(g, lookup(g, name))
+    elif kd == "col": benv[name] = ipf_col_c(g, name)
     else: benv[name] = "(uint64_t)" + var_lv(g, lookup(g, name))
   let mv = lookup(g, p.map)
   let mt = g.vars[mv].ty + ""

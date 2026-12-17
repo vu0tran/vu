@@ -7,6 +7,33 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Inserts keyed by a struct's field fetched ahead (distinct over scattered keys -26%)
+
+ins_prefetch (c4_stmt.vu) fetches the bucket of the insert 16 passes ahead when a loop's map will
+be big. It took only keys computed from [Int] lists, so the commonest shape, a loop over a list of
+structs inserting by a field, never got it:
+
+- `for row in rows: seen[row.key] = true`, rows a list of structs: the body's `let row = rows[i]`
+  is read by the copy only as `rows.data[i].key`, checked against the length (ipf_elt). The loop's
+  bound `0..rows.len` reads only a length (the kind lenof).
+- the same loop after the struct-of-arrays rewrite, `seen[rows.key[i]] = true` (an unchecked
+  index), and any `[Int]` field of a struct variable, `m[b.ks[i]] = ...` (the kind col).
+
+The copy reads a list's data and length again on every pass, so a body that pushes to it is safe.
+
+bench/intent/distinct (10M rows, cycles, best of 3): 2M scattered keys 0.65 G -> 0.48 G, the same
+output; 1,000 keys 0.135 G -> 0.137 G and 2M dense keys 0.214 G -> 0.215 G (the sample still picks the
+plain copy). The test scaled 10 times (five insert loops over 6M rows, a list of structs and a
+column): 2.09 G -> 1.85 G for the whole program.
+
+Not done: lookups by a struct's field (`if row.key in m:`) are still fetched ahead only for [Int]
+lists (each_prefetch).
+
+Attack round: 5939_ins_prefetch_column (a big map of scattered keys, counts, an insert under an if, a
+column pushed to in its own loop, a key past the end of a shorter column), checked against Python and
+under the sanitizers; it fired on all five loops. Findings: none. My own test mistake: `m[k] += 1` of
+a missing key panics in Vu (written with m.get).
+
 ## `if r.key in m:` then m[r.key] is one lookup for a field key too (join over scattered keys -15%)
 
 The fusion of `if k in m:` with the m[k] in its block (in_fusion, c4_stmt.vu: one mfindv, the entry
