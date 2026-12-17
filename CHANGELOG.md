@@ -7,6 +7,31 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Semi-joins skip the keys a filter rules out (join with half the keys missing -23%)
+
+`for row in rows: if row.key in m: ...` (the whole body), with m a map of 4,096 keys or more that
+the loop doesn't change: when a sample of 1,024 of the loop's keys shows a quarter or more aren't in
+m (vu_msjf, rt/map_ic.c), a filter of m's keys is made (8 bits a key, one multiplicative hash) and the
+rows are taken 32 at a time: the filter marks without a branch the ones that may be in m, their
+lookups are fetched ahead together, and the body runs for those only, in order (sj_copy, c4_stmt.vu,
+the first of each_as_range's copies). A key the filter rules out isn't in m, so its `if` would have
+been false and nothing else in the body would have run. As bench/intent/join_best.c does. Tried
+first by hand on the generated C: the filter tested row by row (a branch each, taken half the time)
+was 45% slower than none, and batches without the filter 0-35% slower; the filter is the gain.
+
+bench/intent/join, 10M rows probing a map of 1M ids, half of them missing (cycles, best of 3, same
+output): scattered ids 0.545 G -> 0.420 G; ids 0..1M (a dense map, where the gain is the branch on
+each key that is gone) 0.300 G -> 0.225 G; 1,000 keys unchanged (no filter for a small map). With
+every key in the map, and with 80% in it, the sample leaves the loop as it was: 0.24 G and 0.27 G
+both.
+
+Attack round: 5962_semi_join (against Python, and under the sanitizers): [Int] keys and a struct's
+field, a hashed and a dense map, a body with continue, order-sensitive sums, rows not a multiple of
+32, every key missing; a build printing each filter made showed it on those four loops and not on a
+map of 3,000 keys or a loop where every key hits. Findings: none in the rewrite. In my first version
+the batched copy also fetched ahead 16 rows on (made after the prefetching copy's setting), and only
+for hashed maps: dense ones gained nothing until the filter no longer waited for the big-map flag.
+
 ## A set used only for its size counted without making it (plain distinct at C's speed)
 
 `var seen: {Int: Bool} = {}`, a loop putting `true` at each row's key, and then nothing but
@@ -34,7 +59,7 @@ Peak memory 266 MB -> 230 MB (C's) with scattered keys. The plain loop is now fa
 program written with data.count_distinct (0.059 s with scattered keys), which calls its key function
 three times a row.
 
-Attack round: 5944_set_size_only (against Python, and under the sanitizers: no leak from the loop
+Attack round: 5961_set_size_only (against Python, and under the sanitizers: no leak from the loop
 not generated): [Int] elements, a struct's field in a list kept whole, a range loop by index, a column
 after the struct-of-arrays rewrite; no keys, one, keys at both ends of Int (a span of all 64 bits),
 negatives, a small range (the bitmap), 300K scattered keys (the parts); and five loops that must stay

@@ -1255,6 +1255,9 @@ static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
    counted as above. A big map whose lookups go to a few keys keeps those in cache, where the fetches
    only cost (bench/intent/join with 1,000 keys of a 1M-key map: 12% more time). A short list isn't
    sampled. */
+/* (a semi-join's filter: the bit for key k in a filter of 2^l bits, vu_msjf) */
+#define VU_SJ_HASH(k, l) (((uint64_t)(k) * 0x9E3779B97F4A7C15ULL) >> (64 - (l)))
+#define VU_SJ_HAS(f, k, l) ((f)[VU_SJ_HASH(k, l) >> 6] >> (VU_SJ_HASH(k, l) & 63) & 1)
 /* How many different Int keys n rows have, each read at base + i*stride + off: the count a set filled
    by a loop gives when only its length is used afterwards (dc_plan). A range no bigger than 64 keys a
    row: a bitmap. Else the keys are put in 2^b parts by their top bits, each part's table small enough
@@ -11527,6 +11530,7 @@ static bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {
 #define C_APPEND_PIECES (8)
 #define C_APPEND_PIECES_MAX (64)
 #define C_EHL_WINDOW (4)
+#define C_SJ_BATCH (32)
 #define C_SOA_STREAM (4)
 #define C_TILE_B (32)
 #define C_TILE_LIM (INT64_C(288230376151711744))
@@ -13436,6 +13440,8 @@ VU_FN VU_CLONE void fn_ehl_plan(T_G *restrict v_g, T_Node *restrict v_b, int64_t
 VU_FN L_Str fn_dc_list(T_G *restrict v_g, T_Node *restrict v_lp);
 VU_FN bool fn_dc_only_len(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN VU_CLONE bool fn_dc_plan(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
+VU_FN int64_t fn_sj_shape(T_G *restrict v_g, T_Node *restrict v_body, vu_str *restrict v_en, L_Str *restrict v_ws);
+VU_FN void fn_sj_copy(T_G *restrict v_g, T_Node *restrict v_r, int64_t v_lv, vu_str *restrict v_m, vu_str *restrict v_flag);
 VU_FN void fn_soa_wmark(T_SoaW *restrict v_w, vu_str *restrict v_p);
 VU_FN bool fn_soa_main_item(T_Node *restrict v_it);
 VU_FN T_Node fn_soa_node(T_Soa *restrict v_s, vu_str *restrict v_k, int64_t v_line);
@@ -14242,6 +14248,7 @@ VU_FN void fn_n_stack_decl__O4(T_G *restrict v_g, T_Node *restrict v_n, vu_str v
 VU_FN void fn_ety_put__O4(T_G *restrict v_g, T_Node *restrict v_e, vu_str v_t);
 VU_FN T_Node fn_lix_node__O8(vu_str *restrict v_k, int64_t v_line, int64_t v_id, vu_str v_name);
 VU_FN void fn_lix_note__O4(T_G *restrict v_g, int64_t v_line, vu_str v_note);
+VU_FN bool fn_loop_copy__O20(T_G *restrict v_g, T_Node *restrict v_n, vu_str v_header, vu_str *restrict v_cn, vu_str v_decl, T_Loop *restrict v_lp);
 VU_FN vu_str fn_soa_fresh_name__O2(M3_StrBool *restrict v_taken, vu_str v_base);
 VU_FN T_Node fn_soa_list_field__O4(T_Soa *restrict v_s, vu_str *restrict v_name, vu_str v_ty);
 VU_FN T_Node fn_soa_field__O4(T_Soa *restrict v_s, T_Node *restrict v_base, vu_str v_name, int64_t v_line);
@@ -15433,6 +15440,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntStr(M3_IntStr *m, int64
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntStr(const M3_IntStr *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntStr(const M3_IntStr *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntStr(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntStr(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntStr(M3_IntStr *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntStr(M3_IntStr *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -19306,6 +19344,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntBool(M3_IntBool *m, int
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntBool(const M3_IntBool *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntBool(const M3_IntBool *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntBool(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntBool(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntBool(M3_IntBool *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntBool(M3_IntBool *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -20428,6 +20497,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntInt(M3_IntInt *m, int64
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntInt(const M3_IntInt *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntInt(const M3_IntInt *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntInt(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntInt(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntInt(M3_IntInt *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntInt(M3_IntInt *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -24628,6 +24728,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntS_Node(M3_IntS_Node *m,
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntS_Node(const M3_IntS_Node *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntS_Node(const M3_IntS_Node *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntS_Node(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntS_Node(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_Node(M3_IntS_Node *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_Node(M3_IntS_Node *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -25660,6 +25791,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntL_Str(M3_IntL_Str *m, i
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntL_Str(const M3_IntL_Str *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntL_Str(const M3_IntL_Str *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntL_Str(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntL_Str(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Str(M3_IntL_Str *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Str(M3_IntL_Str *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -26692,6 +26854,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntL_Int(M3_IntL_Int *m, i
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntL_Int(const M3_IntL_Int *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntL_Int(const M3_IntL_Int *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntL_Int(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntL_Int(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Int(M3_IntL_Int *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_Int(M3_IntL_Int *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -28103,6 +28296,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntS_ScanPlan(M3_IntS_Scan
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntS_ScanPlan(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntS_ScanPlan(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_ScanPlan(M3_IntS_ScanPlan *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntS_ScanPlan(M3_IntS_ScanPlan *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -29916,6 +30140,37 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_M3_IntL_S_IndexEntry(M3_IntL_
    hashed table for its first 7% of rows. The keys counted are its peak, so that a key past the
    sample's range grows the buckets rather than turning the map hashed (vu_mdgrow). Only keys that
    don't all increase (down). */
+/* A loop whose body is only `if row.key in m: ...` (sj_copy, c4_stmt.vu): when a sample of 1,024 of its
+   keys says a quarter or more aren't in m, a filter of m's keys (8 bits a key, one hash), which the
+   loop tests in batches without a branch, so a key it rules out (not in m: the if would be false)
+   costs no lookup; else NULL. Keys read at base + i*stride + off. bench/intent/join with half the rows
+   missing: see CHANGELOG. *fl is the filter's size in bits, as a power of 2. */
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, const void *base, size_t stride, size_t off, int64_t n, int *fl);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint64_t *vu_msjf_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, const void *base, size_t stride, size_t off, int64_t n, int *fl) {
+    if (m->live < 4096 || n < 4 * VU_PF_SAMPLE) return NULL;
+    int64_t miss = 0;
+    for (int64_t s = 0; s < VU_PF_SAMPLE; s++) {
+        int64_t i = (int64_t)((uint64_t)s * (uint64_t)n / VU_PF_SAMPLE);
+        int64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, sizeof k);
+        int64_t kk = (int64_t)k;
+        miss += vu_mfindv_M3_IntL_S_IndexEntry(m, &kk) == NULL;
+    }
+    if (miss * 4 < VU_PF_SAMPLE) return NULL;
+    int l = 6;
+    while (((int64_t)1 << l) < 8 * m->live) l++;
+    uint64_t *f = (uint64_t *)calloc(((size_t)1 << l) / 64 + 1, 8);
+    if (!f) vu_oom();
+    for (int64_t ix = 0; ix < m->nents; ix++) {
+        int64_t k;
+        if (!vu_mentkv_M3_IntL_S_IndexEntry(m, ix, &k)) continue;
+        uint64_t h = VU_SJ_HASH((int64_t)k, l);
+        f[h >> 6] |= (uint64_t)1 << (h & 63);
+    }
+    *fl = l;
+    return f;
+}
+#endif
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_S_IndexEntry(M3_IntL_S_IndexEntry *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_mdpre_M3_IntL_S_IndexEntry(M3_IntL_S_IndexEntry *m, int64_t lo, int64_t hi, int64_t n, int64_t dup, int64_t trips, bool down) {
@@ -180696,4 +180951,4 @@ bool _t436 = 1 && (_t433 == 0 || (_t433 <= (uint64_t)(v_conds).len && _t431 >= 0
     #line 18631 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 91207975 */
+#include "vuc_seed_tail.h" /* 436572053 */

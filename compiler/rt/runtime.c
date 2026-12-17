@@ -1254,6 +1254,9 @@ static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
    counted as above. A big map whose lookups go to a few keys keeps those in cache, where the fetches
    only cost (bench/intent/join with 1,000 keys of a 1M-key map: 12% more time). A short list isn't
    sampled. */
+/* (a semi-join's filter: the bit for key k in a filter of 2^l bits, vu_msjf) */
+#define VU_SJ_HASH(k, l) (((uint64_t)(k) * 0x9E3779B97F4A7C15ULL) >> (64 - (l)))
+#define VU_SJ_HAS(f, k, l) ((f)[VU_SJ_HASH(k, l) >> 6] >> (VU_SJ_HASH(k, l) & 63) & 1)
 /* How many different Int keys n rows have, each read at base + i*stride + off: the count a set filled
    by a loop gives when only its length is used afterwards (dc_plan). A range no bigger than 64 keys a
    row: a bitmap. Else the keys are put in 2^b parts by their top bits, each part's table small enough
