@@ -567,24 +567,22 @@ VU_G size_t vu_olen, vu_ocap;
 #define VU_OLOCK() ((void)0)
 #define VU_OUNLOCK() ((void)0)
 #else
-/* (ThreadSanitizer on Linux doesn't see flockfile, glibc's own lock: the buffer's accesses under it
-   are told to it as an acquire and a release on stdout, in TSan builds only) */
-#if defined(__SANITIZE_THREAD__)
-#define VU_TSAN_OLOCK 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define VU_TSAN_OLOCK 1
-#endif
-#endif
-#ifdef VU_TSAN_OLOCK
-void __tsan_acquire(void *addr);
-void __tsan_release(void *addr);
-#define VU_OLOCK() (flockfile(stdout), __tsan_acquire(stdout))
-#define VU_OUNLOCK() (__tsan_release(stdout), funlockfile(stdout))
-#else
-#define VU_OLOCK() flockfile(stdout)
-#define VU_OUNLOCK() funlockfile(stdout)
-#endif
+/* (the buffer's own lock, not stdout's: flockfile and funlockfile, a recursive mutex that also saves
+   errno, cost each print about 400 instructions on macOS (bench/llm roman, a million lines: 1.255G
+   instructions, 0.858G with this); one exchange and one store here. A writer it
+   finds busy, rare, yields and then sleeps a little: the holder may be blocked writing to a full pipe.
+   Everything that writes vu_obuf or sends it to stdio takes this lock, so lines still never
+   interleave; and ThreadSanitizer sees its atomics, where glibc's flockfile it didn't: Round 22A.) */
+VU_G uint8_t vu_olk;
+static __attribute__((noinline)) void vu_olock_wait(void) {
+    for (int k = 0; __atomic_exchange_n(&vu_olk, 1, __ATOMIC_ACQUIRE); k++) {
+        if (k < 64) sched_yield();
+        else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
+    }
+}
+static inline void vu_olock(void) { if (__builtin_expect(__atomic_exchange_n(&vu_olk, 1, __ATOMIC_ACQUIRE), 0)) vu_olock_wait(); }
+#define VU_OLOCK() vu_olock()
+#define VU_OUNLOCK() __atomic_store_n(&vu_olk, 0, __ATOMIC_RELEASE)
 #endif
 static void vu_oflush(void) {
     VU_OLOCK();
@@ -4321,6 +4319,73 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *out = vu_str_piece(s, i, end - i);
     *pos = end < s->len ? end + sep->len : -1;
     return true;
+}
+/* s.split() into a list or a for loop: the words found 16 bytes at a time. One pass of two vector
+   compares gives a mask of the block's whitespace (vu_ws_bits: VU_WS_LW bits a lane); its changes
+   from the lane before (t) are the words' starts and ends, taken in order a set lane at a time. The
+   same pieces as vu_split_view(s, NULL, ...), a third of the time for short words (2M numbers: 33 ms
+   against 11). The state holds no pointer into s: each call is given s, as vu_split_view is. */
+#if defined(VU_B16_NIB)
+#define VU_WS_LW 4
+static inline uint64_t vu_ws_bits(const uint8_t *p) { return vu_b16_nib(vu_ws_mask(vu_b16_load(p))); }
+#elif defined(__SSE2__)
+#define VU_WS_LW 1
+static inline uint64_t vu_ws_bits(const uint8_t *p) { return vu_b16_mask(vu_ws_mask(vu_b16_load(p))); }
+#else
+#define VU_WS_LW 1
+static inline uint64_t vu_ws_bits(const uint8_t *p) {
+    uint64_t w = 0;
+    for (int k = 0; k < 16; k++) w |= (uint64_t)vu_is_ws(p[k]) << k;
+    return w;
+}
+#endif
+#define VU_WS_TOP (15 * VU_WS_LW)
+#define VU_WS_LANE ((VU_WS_LW == 4) ? (uint64_t)0xF : (uint64_t)1)
+typedef struct { int64_t bi, blk, st; uint64_t t, prev; } vu_wsit;
+#define VU_WSIT_INIT ((vu_wsit){0, 0, -1, 0, VU_WS_LANE << VU_WS_TOP})
+static inline bool vu_ws_next(vu_wsit *it, const vu_str *s, vu_str *out) {
+    uint8_t *d = s->data;   /* (not const: the pieces are vu_strs, views of s, as vu_split_view's) */
+    int64_t n = s->len;
+    for (;;) {
+        while (it->t) {
+            int k = __builtin_ctzll(it->t) / VU_WS_LW;
+            it->t &= ~(VU_WS_LANE << (k * VU_WS_LW));
+            int64_t at = it->blk + k;
+            if (it->st < 0) it->st = at;
+            else {
+                *out = (vu_str){d + it->st, at - it->st, -1};
+                it->st = -1;
+                return true;
+            }
+        }
+        if (n - it->bi < 16) break;
+        uint64_t w = vu_ws_bits(d + it->bi);
+        it->t = w ^ ((w << VU_WS_LW) | (it->prev >> VU_WS_TOP));
+        if (VU_WS_LW == 1) it->t &= 0xFFFF;
+        it->prev = w;
+        it->blk = it->bi;
+        it->bi += 16;
+    }
+    /* the last 15 bytes or fewer, a byte at a time (prev's top lane: the byte before was whitespace) */
+    while (it->bi < n) {
+        bool w = vu_is_ws(d[it->bi]);
+        bool pw = (it->prev >> VU_WS_TOP) != 0;
+        int64_t at = it->bi++;
+        if (w == pw) continue;
+        it->prev = w ? VU_WS_LANE << VU_WS_TOP : 0;
+        if (it->st < 0) it->st = at;
+        else {
+            *out = (vu_str){d + it->st, at - it->st, -1};
+            it->st = -1;
+            return true;
+        }
+    }
+    if (it->st >= 0) {
+        *out = (vu_str){d + it->st, n - it->st, -1};
+        it->st = -1;
+        return true;
+    }
+    return false;
 }
 /* let parts = s.split(...): the same pieces as views of s's bytes (cap -1, never freed); the
    compiler has the list take copies of them (vu_own_strs) before s changes or the list is moved. */

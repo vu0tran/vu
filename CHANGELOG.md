@@ -7,6 +7,89 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A split list walked once by a for loop is the loop over the split (bench/llm brackets: 60 -> 26 MB, Rust 26)
+
+`lines_of(text)`, now written in place, leaves `var ls = text.split("\n")`, `if C: ls.truncate(ls.len
+- 1)`, and the program then walks ls once: `for line in ls:`. The list held a view of every line (24
+bytes each) beside the text. When the for loop comes right after that truncate (with no truncate, the loop
+right after the split was already streamed: stream_pair), and neither its body nor anything after
+it names the list, the loop is now the one over the split itself (lfl_inline, c5_build.vu; not with
+VU_WORKLOAD=off), which makes no list; the truncate becomes `let D = C` and the
+loop stops before the piece the split ends at when D holds (each_split, op "droplast"). A body that
+names the text walks a copy, as the fused loop always did, so replacing the text in the body changes
+nothing it walks, as with the list.
+
+| bench/llm, one thread | before | after | Rust |
+|---|---|---|---|
+| brackets (1.5M lines), peak | 60 MB | 26 MB | 26 MB |
+| brackets, cycles | 0.305G | 0.236G | 0.344G |
+| roman (1M lines), peak | 44 MB | 10 MB | 10 MB |
+| roman, cycles | 0.384G | 0.345G | 0.447G |
+
+lru, csvsum and wordfreq index their lines or keep them: unchanged. Test 5912 (empty and unterminated
+texts, the truncate's condition false, break and continue, the text replaced in the body, the list
+used after (left a list), in a loop, two in one function; Python model).
+
+## print takes its buffer's own lock, not stdout's (bench/llm roman: 0.456G -> 0.381G cycles, Rust 0.447G)
+
+Output to a file or a pipe goes into vu_obuf, 64 KB at a time. In a program that may run threads
+(tasks, a par loop, or a loop the compiler made parallel by itself, as most programs have) every
+print took stdout's lock around its copy: flockfile and funlockfile, on macOS a recursive mutex that
+also saves errno, about 400 instructions a line. The buffer now has a lock of its own (vu_olk: one
+exchange, one release store); a writer that finds it taken yields, then sleeps 50 us at a time (the
+holder may be blocked writing to a full pipe). Everything that writes vu_obuf or sends it to stdio
+takes it, so lines from different tasks still never interleave. ThreadSanitizer builds use it too:
+TSan sees the atomics, where it didn't see glibc's flockfile (Round 22A's reason for telling it of
+stdout's lock by hand, now gone).
+
+| bench/llm roman (Opus), a million lines | before | after |
+|---|---|---|
+| instructions | 1.255G | 0.858G |
+| cycles | 0.456G | 0.381G (Rust 0.447G) |
+
+Checked: the targeted suite, and tests/run_mt.sh under TSan (136 checks; mt/print_lines, 8 tasks
+printing 2,000 lines each at once, every line whole in all three runs). A terminal still gets each
+print through stdio as it comes, under stdout's lock, as before.
+
+## The default cache's work estimate reads parallel forms as the loop they are (bench/llm roman: 0.541G -> 0.452G, Rust 0.447G)
+
+Functions are cached by default when a call does enough work to beat a lookup (memo_auto_why,
+c5_build.vu). The estimate read the parser's parallel forms of a loop (a sum or a search over its
+chunks: an if of op "likely", a loop over the chunks with the loop inside) as nested loops, 1000
+times the loop's work, and counted every call as 20 steps. So `from_roman(s)`, a sum over a Str's
+bytes through `rv(b)` (a chain of ifs), and `all_roman(s)` were cached: each call hashed and copied
+a 10-byte key to save a scan of it. Now the else of a parallel form is left out, its chunk loops
+count once (memo_chunks), its helpers nothing, and a call of a function with no loop or call in it
+that returns a number counts 2 (memo_leaf_fn). Taken alone, that left near(i), 40 calls of d(i, j)
+that loops 30 times, under the bar it had cleared only through its own parallel form: a call inside a
+loop now counts as the callee's own work (memo_work_g, two levels; not calls outside loops, which made
+golint's is_letter, with its ASCII fast path, cached).
+
+Every program of bench/, examples, ts/, golint/ and tests/memo compared with the compiler before:
+roman's two, vlint's uf_blank (a blank-text scan: the same shape; vlint on ts/probes the same within
+noise) and two targeted tests' byte counts are no longer cached, and nothing else changes. Test
+tests/memo/33_par_form_work.
+
+## s.split() on whitespace finds words a 16-byte block at a time (2M numbers: 0.124G -> 0.050G cycles; Rust 0.071G)
+
+`s.split()` into a list, and `for w in s.split()`, stepped from word to word with two vector scans
+(the whitespace, then the word), a new 16-byte load at each, which for short words is more work than
+the bytes. vu_ws_next (rt/runtime.c) takes one mask of a block's whitespace (NEON: 4 bits a lane;
+SSE2 and plain C: 1) and its changes from the lane before, which are the words' starts and ends, a
+set lane at a time; the last 15 bytes one at a time. The state holds no pointer: each call is given
+the text, as vu_split_view is, which stays for separators.
+
+| bench/llm, one thread | before | after | Rust |
+|---|---|---|---|
+| s.split() of 2M numbers (12.9 MB) | 0.124G cycles | 0.050G | 0.071G |
+| topo (Opus / Sonnet / Haiku) | 0.274 / 0.290 / 0.302G | 0.201 / 0.221 / 0.233G | 0.259G |
+| dijkstra (Opus) | 0.316G | 0.191G | 0.350G |
+
+Test 5911: texts of 0 to 69 bytes of the six whitespace bytes, letters, UTF-8, 0x1f and U+0085 (not
+whitespace in Vu), words across block edges, into a list and in a for loop, against Python's
+bytes.split; also run built without NEON (the 1-bit path), same output. The SSE2 path is checked by
+Linux CI only.
+
 ## Small constant loops inside other loops stay as written (Sonnet's life from bench/llm: -21%)
 
 The parser makes a loop whose body only adds to sums a parallel sum (parred_wrap, c1_front.vu),

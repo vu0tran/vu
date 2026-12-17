@@ -1,0 +1,48 @@
+# attack: by default, a sum or a search over a Str's bytes through a one-line predicate (a parallel
+# sum or find by the parser, whose loop over chunks once read as a nested loop) is not cached: its
+# lookup would hash and copy the key to save a scan of it (bench/llm roman, 16%); a loop calling a
+# function that loops itself still is
+# memo: 
+# cached: near
+fn rv(b: Byte) -> Int:
+  if b == 'I': return 1
+  if b == 'V': return 5
+  if b == 'X': return 10
+  if b == 'L': return 50
+  if b == 'C': return 100
+  return 0
+
+fn all_roman(s: Str) -> Bool:
+  for i in 0..s.len:
+    if rv(s[i]) == 0: return false
+  return true
+
+fn from_roman(s: Str) -> Int:
+  var total = 0
+  for i in 0..s.len:
+    let v = rv(s[i])
+    if i + 1 < s.len and v < rv(s[i + 1]): total -= v
+    else: total += v
+  return total
+
+fn d(i: Int, j: Int) -> Int:
+  var h = i * 31 + j
+  for k in 0..30: h = (h * 1103515245 + 12345) % 2147483648
+  return h % 1000
+
+fn near(i: Int) -> Int:
+  var best = 1 << 40
+  for j in 0..40:
+    let v = d(i, j)
+    if v < best: best = v
+  return best
+
+fn main():
+  let words = ["XIV", "CLX", "LXXVII", "IX", "XCIX", "CCCLXV"]
+  var t = 0
+  for k in 0..30000:
+    let w = words[k % words.len]
+    if all_roman(w): t += from_roman(w)
+  var m = 0
+  for i in 0..20000: m += near(i % 500)
+  print("{t} {m}")
