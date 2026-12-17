@@ -1,0 +1,33 @@
+# attack: a pipeline over a list's elements longer than one batch: results in order across batches, structs, a skip, values written back
+# expect: output 150001 79 w499999 71 1250
+type Rec:
+  name: Str
+  n: Int
+
+fn f(s: Str) -> Int:
+  var h = 7
+  for b in 0..s.len:
+    h = (h * 31 + int(s[b])) % 1000003
+  return h % 100
+
+fn main():
+  var words: [Str] = []
+  for i in 0..arg(1, 150001): words.push("w{i}")
+  var seen = 0
+  var hi = 0
+  var at = ""
+  for w in words:
+    let r = f(w)
+    seen += 1
+    if w == "w49999": at = w + "{r}"
+    if r < 50: continue
+    if r > hi: hi = r
+  var recs: [Rec] = []
+  for i in 0..140000: recs.push(Rec("r{i}", i))
+  var odd = 0
+  var cnt = 0
+  for rc in recs:
+    let r = f(rc.name)
+    if rc.n % 1000 == 7 and r % 2 == 1: odd += 1
+    if rc.n % 112 == 0: cnt += 1
+  print("{seen} {hi - 20} {at} {odd + 0} {cnt}")

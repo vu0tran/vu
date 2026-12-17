@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Pipelines over a list's elements run in batches too (1.5M Str elements: 194 -> 82 MB, the lists themselves 72)
+
+The batches of the change before now cover a loop over a list's elements: each batch's calls over
+the slice `xs[BLO..BHI]`, as the chunks already were, then its passes over the same slice, the
+results counted along (pp_batched, c1_front.vu). A loop over 1.5M Strs calling a 50 ns function: the
+loop as written 0.18 s and 72 MB, the pipeline 0.08 s and 194 MB, in batches 0.09 s and 82 MB, the
+same output.
+
+Attack: 5921 (150,001 Strs and 140,000 structs, three batches: a skip, a value written back, against
+Python) and 5922 (a panic in the third batch after prints, as the loop as written). Found nothing.
+
 ## A pipeline over a range runs in batches: its results for 65,536 passes at a time, not all (2M Str results: 161 -> 13 MB, 0.05 -> 0.04 s)
 
 A pipeline (a loop whose pure call per pass is made first, in chunks on the pool, then the loop in
