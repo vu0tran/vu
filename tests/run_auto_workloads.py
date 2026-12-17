@@ -35,23 +35,27 @@ for mode in ['off', 'default']:
         emitted = Path(work) / (name + '.c')
         subprocess.run(VU + ['build', str(path), '--emit-c', str(emitted), '-o', str(emitted) + '.bin'],
                        env=dict(env, CC='true'), check=True)
-        assert (call in emitted.read_text()) == (mode == 'default'), (name, mode)
+        code = emitted.read_text()
+        assert (call in code) == (mode == 'default'), (name, mode)
+        if mode == 'default' and name in ('distinct', 'groupsum'):
+            # A folded list has no remaining rows to fetch ahead.
+            assert '(ins_prefetch) */' not in code, name
 
 # Also check that ordinary service and tool code actually takes the
 # intended path. A retained list or changed input must keep the full work.
 for number, call, note in [
-        (5953, 'vu_case_pair(&', 'compare mapped case'),
-        (5954, 'switch (vu_word_bucket(', 'dispatch 20 literal strings'),
-        (5955, 'v_fields.len < 4 && vu_split_view', 'read at most 4 split fields'),
-        (5958, 'vu_page_end(v_offset, 25)', 'sort a bounded page'),
-        (5959, 'vu_page_end(v_offset,', None),
-        (5961, '__attribute__((cleanup(drop_Str)))', 'normalize(...) is pure'),
-        (5962, '__attribute__((cleanup(drop_Str)))', None),
-        (5964, '= vu_refill_L_Float', 'refill a scratch list'),
-        (5965, '= vu_refill_L_Int', None),
-        (5969, '.len < 1 && vu_split_view', 'read at most 1 split field'),
-        (5971, '.len < 3 && vu_ws_next', 'read at most 3 split fields'),
-        (5975, 'VU_FN VU_WORD_INLINE int64_t fn_classify', 'dispatch 12 literal strings')]:
+        (5958, 'vu_case_pair(&', 'compare mapped case'),
+        (5959, 'switch (vu_word_bucket(', 'dispatch 20 literal strings'),
+        (5960, 'v_fields.len < 4 && vu_split_view', 'read at most 4 split fields'),
+        (5963, 'vu_page_end(v_offset, 25)', 'sort a bounded page'),
+        (5964, 'vu_page_end(v_offset,', None),
+        (5966, '__attribute__((cleanup(drop_Str)))', 'normalize(...) is pure'),
+        (5967, '__attribute__((cleanup(drop_Str)))', None),
+        (5969, '= vu_refill_L_Float', 'refill a scratch list'),
+        (5970, '= vu_refill_L_Int', None),
+        (5974, '.len < 1 && vu_split_view', 'read at most 1 split field'),
+        (5976, '.len < 3 && vu_ws_next', 'read at most 3 split fields'),
+        (5980, 'VU_FN VU_WORD_INLINE int64_t fn_classify', 'dispatch 12 literal strings')]:
     path, = (src.parent / 'targeted').glob(f'{number}_*.vu')
     for mode in ['off', 'on']:
         out = Path(work) / f'{number}-{mode}.c'

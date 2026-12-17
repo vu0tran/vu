@@ -1,0 +1,50 @@
+# attack: a map a loop fills, made dense before the loop from a sample of its keys (vu_mdpre): order of insertion kept (an order-sensitive checksum), keys past the sample's range up and down, far keys that turn it hashed, negative keys, a map not empty before the loop, keys removed and put back after it, a loop that stops early, keys that only go up (left to the values-only layout)
+# expect: output 200000 -6847663919900005944 190146 -8857984146276454674 190095 1202603866940957140 190101 8332483405302889783 147133 4289309746507651327 190147 -3835121916184715725 161734 6272476128088976819 4951 2071137959082191214
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn ochk(m: {Int: Int}) -> Int:
+  var h = 7
+  for k, v in m: h = (h *% 1000003) +% (k *% 31 +% v)
+  return h
+
+fn fill(ks: [Int]) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..ks.len: m[ks[i]] = m.get(ks[i], 0) + i % 7
+  return m
+
+fn main():
+  var seed = 9
+  var a: [Int] = []
+  for i in 0..600000: a.push(next(&seed) % 200000)
+  let ma = fill(a)
+  var b: [Int] = []
+  for i in 0..600000: b.push(next(&seed) % 200000)
+  b.push(-5000)
+  b.push(500000)
+  b.push(201000)
+  let mb = fill(b)
+  var c: [Int] = []
+  for i in 0..600000: c.push(next(&seed) % 200000)
+  c.push(4611686018427387904)
+  c.push(-4611686018427387904)
+  let mc = fill(c)
+  var d: [Int] = []
+  for i in 0..600000: d.push(0 - 1000000 - next(&seed) % 150000)
+  let md = fill(d)
+  var e: {Int: Int} = {}
+  e[123456789] = 1
+  for i in 0..a.len: e[a[i]] = e.get(a[i], 0) + 1
+  var f = fill(a)
+  for i in 0..30000:
+    if i in f: f.remove(i)
+  for i in 0..100: f[i * 3] = i
+  var g: {Int: Int} = {}
+  for i in 0..a.len:
+    if i == 5000: break
+    g[a[i]] = g.get(a[i], 0) + 1
+  var up: [Int] = []
+  for i in 0..600000: up.push(i / 3)
+  let mu = fill(up)
+  print("{mu.len} {ochk(mu)} {ma.len} {ochk(ma)} {mb.len} {ochk(mb)} {mc.len} {ochk(mc)} {md.len} {ochk(md)} {e.len} {ochk(e)} {f.len} {ochk(f)} {g.len} {ochk(g)}")
