@@ -35885,12 +35885,14 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
 
 # A list of a text's lines walked once, the shape lines_of(text) leaves once written in place:
 #   var ls = text.split(sep)
-#   if C: ls.truncate(ls.len - 1)          (optional; C doesn't name ls)
+#   if C: ls.truncate(ls.len - 1)          (C doesn't name ls; without it, stream_pair streams the loop)
 #   for line in ls: BODY                   (BODY doesn't name ls, nor does anything after)
 # becomes the loop over the split itself, which makes no list: `let D = C`, then
 # `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
 # bench/llm brackets: 1.5M lines of 16 bytes, a list of their views took 36 MB beside the text.
 fn lfl_inline(var g: G, var items: [Node]):
+  # (VU_WORKLOAD=off: the lists as written, as for stream_pair in c4_stmt.vu)
+  if g.workload_off: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: lfl_block(&g, &items[i].kids[1])
 
@@ -35930,7 +35932,8 @@ fn lfl_block(var g: G, var b: Node):
         if j < b.kids.len and lfl_trunc(b.kids[j], st.name):
           tr = j
           j += 1
-        if j < b.kids.len:
+        # (without the truncate, the loop next to the split is stream_pair's, c4_stmt.vu: it streams it)
+        if tr >= 0 and j < b.kids.len:
           let f = b.kids[j]
           if f.k == "each" and f.kids.len == 2 and not f.flag and f.name2 == "" and f.op == "" and not f.is_par and f.kids[0].k == "name" and f.kids[0].name == st.name and not lfl_names(f.kids[1], st.name) and f.name != st.name:
             var later = false

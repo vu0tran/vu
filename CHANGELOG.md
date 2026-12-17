@@ -11,9 +11,10 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
 
 `lines_of(text)`, now written in place, leaves `var ls = text.split("\n")`, `if C: ls.truncate(ls.len
 - 1)`, and the program then walks ls once: `for line in ls:`. The list held a view of every line (24
-bytes each) beside the text. When the for loop is the next statement (after that truncate, if it's
-there), and neither its body nor anything after it names the list, the loop is now the one over the
-split itself (lfl_inline, c5_build.vu), which makes no list; the truncate becomes `let D = C` and the
+bytes each) beside the text. When the for loop comes right after that truncate (with no truncate, the loop
+right after the split was already streamed: stream_pair), and neither its body nor anything after
+it names the list, the loop is now the one over the split itself (lfl_inline, c5_build.vu; not with
+VU_WORKLOAD=off), which makes no list; the truncate becomes `let D = C` and the
 loop stops before the piece the split ends at when D holds (each_split, op "droplast"). A body that
 names the text walks a copy, as the fused loop always did, so replacing the text in the body changes
 nothing it walks, as with the list.
