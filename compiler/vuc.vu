@@ -21080,6 +21080,16 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         if g.vars[v].ptr: cty = cty + " *"
       if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
       seen[c] = true
+      # (a let of an Int literal, as a pipeline's start, 0: the literal there, not a copy through the
+      # block. Each value copied in costs clang 15 of a function's inlining budget: bench/mem/rays'
+      # nearest() 525 against 525 with its pipeline's start copied, 510 without)
+      let lit = cold_lit(g, v, c)
+      if lit != "":
+        # (a local of its own there: the chunks' context array takes its address)
+        pre.push("    int64_t vu_cp_" + c + " = " + lit + ";")
+        defs.push("#define " + c + " vu_cp_" + c)
+        undefs.push("#undef " + c)
+        continue
       # (the caller's own temporaries (a lent m.get's copies, a loop's held list header) and a pointer
       # pointed elsewhere are written in ways the copies back can't follow: such an else stays inline)
       if c.startswith("_t") or (g.vars[v].ptr and c != "env" and text.find(c + " = &", 0) >= 0): inl = true
@@ -21135,6 +21145,26 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   for x in backs: emit(&g, x)
   emit(&g, "vu_cold_unbox(" + cb + ");")
   close(&g)
+
+# The literal a let of an Int was declared with in the function so far (`int64_t c = 12;`, the only
+# declaration of c there), or ""
+fn cold_lit(g: G, v: Int, c: Str) -> Str:
+  if g.vars[v].mutable or g.vars[v].ptr or g.vars[v].ty != "Int": return ""
+  let d = "int64_t " + c + " = "
+  var found = ""
+  for l in g.lines:
+    let at = l.find(d, 0)
+    if at < 0: continue
+    if at > 0 and l[0..at].strip() != "": return ""
+    if found != "": return ""
+    var e = at + d.len
+    var j = e
+    if j < l.len and l[j] == '-': j += 1
+    let ds = j
+    while j < l.len and l[j] >= '0' and l[j] <= '9': j += 1
+    if j == ds or j - e > 18 or l[j..l.len].strip() != ";": return ""
+    found = l[e..j]
+  return found
 
 fn has_try(e: Node) -> Bool:
   if e.k == "try": return true

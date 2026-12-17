@@ -13352,6 +13352,7 @@ VU_FN void fn_if_chain(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restri
 VU_FN void fn_else_part(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restrict v_ends);
 VU_FN void fn_else_open(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restrict v_ends, vu_str *restrict v_head);
 VU_FN VU_CLONE void fn_cold_else(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restrict v_ends);
+VU_FN vu_str fn_cold_lit(T_G *restrict v_g, int64_t v_v, vu_str *restrict v_c);
 VU_FN bool fn_has_try(T_Node *restrict v_e);
 VU_FN void fn_loop_check(T_G *restrict v_g, T_Snap *restrict v_before, L_S_Snap *restrict v_ends);
 VU_FN L_S_Snap fn_ends_of(T_G *restrict v_g, bool v_div, L_S_Snap *restrict v_cont);
@@ -180323,4 +180324,4 @@ VU_FN VU_CLONE void fn_or_names(T_G *restrict v_g, vu_str *restrict v_t, vu_str 
     #line 18636 "vuc.vu"
     drop_M3_StrStr(&v_first);
 }
-#include "vuc_seed_tail.h" /* 2959187112 */
+#include "vuc_seed_tail.h" /* 1090845848 */

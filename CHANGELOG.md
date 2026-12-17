@@ -45,11 +45,22 @@ merges since #179 on rays' instructions: 4.68G until #187, 24.77G from #188. A l
 batch as before.
 
 bench/mem/rays 2400x1800 (same output): 2.09 s, 24.77G instructions -> 0.67 s, 5.93G (before #188:
-0.30 s, 4.68G). Not yet back: nearest() is no longer inlined into the pixel loop. Clang's remarks give
-its cost as 525 against a threshold of 525 (520 before #188, where it fitted), because the cold path's
-vu_cold_box is now inlined into it (its last caller). Forced inline, the same C runs 1.01G cycles
-against 1.39G (0.94G before #188); making vu_cold_box a call costs more (595). Left for a change of its
-own: the cold path's cost at the call site.
+0.30 s, 4.68G). What was left: nearest() was no longer inlined into the pixel loop. Clang's remarks gave
+its cost as 525 against a threshold of 525 (520 before #188, where it fitted), as the cold path's
+vu_cold_box is now inlined into it (its last caller); making vu_cold_box a call cost more (595).
+
+### A cold path's literal lets aren't copied through its block (rays 1.387G -> 0.989G cycles)
+
+cold_else copies every variable the moved code names into a block and back, at the caller: each copy
+costs clang 15 of the caller's inlining budget (removing them one at a time from rays' C: 525, 510,
+480). A let of an Int declared with a literal (a pipeline's or a parallel sum's start, 0, in every loop
+over a list) is now a local of the cold function's own, set to the literal (a local, not the literal:
+the chunks' context array takes its address). rays' nearest() is inlined into the pixel loop again:
+1.387G -> 0.989G cycles, 5.93G -> 4.81G instructions, the same output (0.94G and 4.68G before #188).
+spectral-norm and life unchanged (0.542/0.544G, 0.387/0.379G); par_tasks within its own spread
+(2.0-3.4G instructions from run to run, either way). A first version #defined the name to the
+literal, and life and par_tasks' C didn't compile (`&` of it): found by building the parallel
+workloads, before any suite.
 
 ## A set used only for its size counted without making it (plain distinct at C's speed)
 
