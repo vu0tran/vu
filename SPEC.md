@@ -743,6 +743,13 @@ print(to_json(o.items[0]))                  # {"sku":"A-1","qty":2,"gift":null}
 let counts = from_json(text, {Str: [Int]}) else {}
 ```
 
+`json_sum("[4,-2,1]")?` returns 3. `json_sum(body, "qty")?` sums the `qty` field of
+each object in a JSON array. Both read the array once without building a list. An empty
+array gives 0. Values must be JSON integers in the `Int` range. Each object must contain
+the named field exactly once. Other fields are checked for valid JSON and skipped.
+Invalid JSON, a missing or duplicate sum field, and overflow at any step in input order
+are errors handled with `?`, `else` or `match`.
+
 - Types: `Int`, `Float`, `Byte`, `Bool`, `Str`, lists, maps with `Str` keys, structs, tuples, enums
   and optionals of those. Anything else (a capability, a channel, a connection, a map with other
   keys) is a compile error that names the field.
@@ -2435,6 +2442,33 @@ p.lerp(q, 0.5)                            # p.mul(q) (each component), p.vmin(q)
 V2's functions end in `2d` (`dot2d`, `length2d`, `dist2d`, `lerp2d`, `unit2d`, `cross2d`), and
 `a.perp()` turns one a quarter turn. `unit()` of a zero vector is the zero vector.
 
+`vec.lanes(xs)` takes exactly 16 bytes and returns a `vec.U8x16` with fields `b0` through
+`b15`. `shuffle16(x, indices)` returns a new block. Each byte in `indices` chooses a byte
+of `x`, starting at 0. Indices 16 through 255 produce zero. Both arguments must have
+the same struct type with exactly 16 `Byte` fields in declaration order.
+
+```
+let m = vec.pack_matrix([[1.0, 2.0], [3.0, 4.0]])
+let y = vec.matvec(m, [2.0, 1.0])                 # [4.0, 10.0]
+```
+
+Pack once for repeated products. The rows must have equal length and the vector must
+have one element per column. An empty matrix has zero columns. Each row's products
+are added in column order starting from 0.0. A dimension mismatch stops the program.
+
+**`graph`** stores adjacency lists as compressed sparse rows.
+
+```
+import graph
+let g = graph.directed(3, [0, 1, 0], [2, 2, 1])
+for j in g.offsets[0]..g.offsets[1]: print("{g.edges[j]}")   # 2 then 1
+```
+
+`graph.directed(n, src, dst)` requires a nonnegative vertex count, equal column lengths
+and endpoints in `0..n`. Invalid input stops the program. `graph.compact(rows)` copies
+a list of lists of any copyable element into the same layout. Both keep empty rows,
+duplicates and the original order within each row. The last offset is the edge count.
+
 **`data`** (a prototype): operations that say the result wanted, each choosing its algorithm from
 the rows it's given (a dense array for keys in a small range, one hash table for few keys, a
 radix-partitioned hash for many scattered ones; a heap or a sampled threshold for top-k).
@@ -2452,6 +2486,16 @@ let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)   # Str keys in byt
 Keys are Int (or Str with the `_str` forms); a sum that overflows stops the program; the key and
 value functions are called once per pass, so they should be cheap. `docs/intent-ops.md` has the
 design and the measurements against Rust.
+
+```
+let d = data.encode(["west", "east", "west"])    # keys ["west", "east"], ids [0, 1, 0]
+let counts = data.sum_encoded(d, [1, 1, 1])       # [2, 1]
+let sales = data.sum_encoded(d, [3, 7, 2])        # [5, 7]
+```
+
+`encode` numbers distinct strings in first-seen order. Reuse the dictionary for
+multiple measures. `sum_encoded` needs one Int per input row and returns one checked
+sum per key in dictionary order. A length mismatch or overflow stops the program.
 
 **`log`**: lines on standard error with the time and a level; `log.json` writes one JSON
 object per line for machines.

@@ -1,0 +1,7 @@
+# attack: wrong width provided dynamically to vec.lanes
+# expect: panic lanes needs 16 bytes
+import vec
+
+fn main():
+  let v = vec.lanes([0] * arg(1, 15))
+  print("{v.b0}")

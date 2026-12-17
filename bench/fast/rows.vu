@@ -1,0 +1,112 @@
+# Run both versions with the same n and passes. Include all packing in the timed work.
+import graph
+import data
+import vec
+
+fn walk(n: Int, passes: Int, fast: Bool) -> Int:
+  var adj: [[Int]] = []
+  for i in 0..n:
+    adj.push([(i + 1) % n, (i + 3) % n, i, (i + 5) % n])
+  var total = 0
+  if fast:
+    let g = graph.compact(adj)
+    for k in 0..passes:
+      for i in 0..n:
+        let u = (i + k) % n
+        for j in g.offsets[u]..g.offsets[u + 1]: total += g.edges[j]
+  else:
+    for k in 0..passes:
+      for i in 0..n:
+        let u = (i + k) % n
+        for v in adj[u]: total += v
+  return total
+
+fn group(n: Int, passes: Int, fast: Bool) -> Int:
+  var labels: [Str] = []
+  var weights: [Int] = []
+  for i in 0..n:
+    labels.push("store-{i % 701}")
+    weights.push(i % 101)
+  var answer = 0
+  if fast:
+    let d = data.encode(labels)
+    for k in 0..passes:
+      weights[k % n] += 1
+      let sums = data.sum_encoded(d, weights)
+      for s in sums: answer += s * s
+  else:
+    for k in 0..passes:
+      weights[k % n] += 1
+      var sums: {Str: Int} = {}
+      for i in 0..n: sums[labels[i]] = sums.get(labels[i], 0) + weights[i]
+      for _, s in sums: answer += s * s
+  return answer
+
+type Row:
+  amount: Int
+
+fn parse(n: Int, passes: Int, fast: Bool) -> Int throws:
+  var rows: [Row] = []
+  for i in 0..n: rows.push(Row(i % 127))
+  let text = to_json(rows)
+  var total = 0
+  for k in 0..passes:
+    if fast:
+      total += json_sum(text, "amount")?
+    else:
+      let decoded = from_json(text, [Row])?
+      for r in decoded: total += r.amount
+  return total
+
+fn products(n: Int, passes: Int, fast: Bool) -> Float:
+  var rows: [[Float]] = []
+  var x = [1.0] * n
+  for i in 0..n:
+    var row: [Float] = []
+    for j in 0..n: row.push(float((i + j) % 127) / 7.0)
+    rows.push(row)
+  var total = 0.0
+  if fast:
+    let m = vec.pack_matrix(rows)
+    for k in 0..passes:
+      x[k % n] += 1.0
+      let y = vec.matvec(m, x)
+      for v in y: total += v
+  else:
+    for k in 0..passes:
+      x[k % n] += 1.0
+      for row in rows:
+        var v = 0.0
+        for j in 0..n: v += row[j] * x[j]
+        total += v
+  return total
+
+fn build(n: Int, fast: Bool) -> Int:
+  var src: [Int] = []
+  var dst: [Int] = []
+  for i in 0..4 * n:
+    src.push(i % n)
+    dst.push((i * 31 + i / n) % n)
+  var total = 0
+  if fast:
+    let g = graph.directed(n, src, dst)
+    for u in 0..n:
+      for j in g.offsets[u]..g.offsets[u + 1]: total += g.edges[j] * (j - g.offsets[u])
+  else:
+    var adj: [[Int]] = []
+    for i in 0..n: adj.push([])
+    for i in 0..src.len: adj[src[i]].push(dst[i])
+    for row in adj:
+      for i in 0..row.len: total += row[i] * i
+  return total
+
+fn main() throws:
+  let test = arg(1, 0)
+  let fast = arg(2, 1) == 1
+  let n = arg(3, 512)
+  let passes = arg(4, 20)
+  if test == 0: print("{walk(n, passes, fast)}")
+  if test == 1: print("{group(n, passes, fast)}")
+  if test == 2: print("{parse(n, passes, fast)?}")
+  if test == 3: print("{products(n, passes, fast).bits()}")
+  if test == 4: print("{build(n, fast)}")

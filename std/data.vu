@@ -508,3 +508,31 @@ fn put_total(var t: Totals, id: Str, amount: Int):
 fn remove_total(var t: Totals, id: Str):
   t.total -= t.values.get(id, 0)
   t.values.remove(id)
+
+# Assign each distinct string an integer in order of first appearance.
+# Reuse the ids across passes or across several measures of the same rows.
+type Dictionary:
+  keys: [Str]
+  ids: [Int]
+
+fn encode(labels: [Str]) -> Dictionary:
+  var keys: [Str] = []
+  var ids: [Int] = []
+  var index: {Str: Int} = {}
+  ids.reserve(labels.len)
+  for s in labels:
+    var id = index.get(s, -1)
+    if id < 0:
+      id = keys.len
+      index[s] = id
+      keys.push(s)
+    ids.push(id)
+  return Dictionary(keys, ids)
+
+# One sum per key, in dictionary order. No string operations in the row loop.
+fn sum_encoded(d: Dictionary, values: [Int]) -> [Int]:
+  if d.ids.len != values.len: panic("sum_encoded needs one value per row")
+  var sums = [0] * d.keys.len
+  for i in 0..values.len:
+    sums[d.ids[i]] += values[i]
+  return sums

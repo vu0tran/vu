@@ -374,8 +374,8 @@ static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
         j->p++;
         vu_jws(j);
     }
-    const uint8_t *q = j->p + 1;
-    if (j->p < j->end && *j->p == '"') q = vu_jplain(q, j->end);
+    const uint8_t *q = j->end;
+    if (j->p < j->end && *j->p == '"') q = vu_jplain(j->p + 1, j->end);
     if (q < j->end && *q == '"' && *j->p == '"') {
         *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1};
         j->p = q + 1;
@@ -450,4 +450,74 @@ static bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {
     }
     drop_Str(&j->path);
     return ok;
+}
+
+/* A short decimal integer, with no whitespace or exponent. Leave all
+   other spellings and range diagnostics to the regular decoder. */
+static inline bool vu_jsum_int(vu_jp *j, int64_t *value) {
+    const uint8_t *p = j->p;
+    bool neg = p < j->end && *p == '-';
+    p += neg;
+    if (p == j->end || *p < '1' || *p > '9') return vu_jdec_Int(j, value);
+    int64_t v = 0;
+    const uint8_t *start = p;
+    do {
+        v = v * 10 + (*p++ - '0');
+    } while (p < j->end && *p >= '0' && *p <= '9' && p - start < 18);
+    if (p < j->end && (*p == ',' || *p == '}' || *p == ']')) {
+        *value = neg ? -v : v;
+        j->p = p;
+        return true;
+    }
+    return vu_jdec_Int(j, value);
+}
+/* Reduce the top-level array as we decode it. Keys can be views or allocated
+   (escapes). A second occurrence is ambiguous, so reject it even if equal. */
+static bool vu_jsum_field(vu_jp *j, const vu_str *field, int64_t *value) {
+    if (!vu_jobj_begin(j)) return false;
+    bool seen = false;
+    for (bool first = true;; first = false) {
+        vu_str key = {0};
+        int k = vu_jobj_key(j, first, &key);
+        if (k < 0) return false;
+        if (!k) return seen || vu_jfail(j, "missing sum field");
+        bool hit = vu_str_eq(&key, field);
+        drop_Str(&key);
+        if (!hit) {
+            if (!vu_jskip(j)) return false;
+        } else {
+            if (seen) return vu_jfail(j, "duplicate sum field");
+            if (!vu_jdec_Int(j, value)) return false;
+            seen = true;
+        }
+    }
+}
+static bool vu_jsum(const vu_str *text, const vu_str *field, int64_t *out, vu_str *err) {
+    const uint8_t *p = text->len ? text->data : (const uint8_t *)"";
+    vu_jp j = {p, p, p + text->len, 0, {0}, {0}, false};
+    bool ok = vu_jarr_begin(&j);
+    /* Exact single-field records. Only compare raw bytes for printable ASCII
+       keys without escapes. Otherwise the scanner must decode the key. */
+    const int64_t n = field ? field->len : 0;
+    const bool simple = n && vu_jplain(field->data, field->data + n) == field->data + n;
+    int64_t sum = 0;
+    for (int64_t i = 0; ok; ++i) {
+        int k = vu_jarr_next(&j, i == 0);
+        if (k <= 0) { ok = k == 0; break; }
+        int64_t v = 0;
+        const uint8_t *row = j.p;
+        if (!field) ok = vu_jsum_int(&j, &v);
+        else if (simple && j.end - row - 5 >= n && row[0] == '{' && row[1] == '"' &&
+                 row[2+n] == '"' && row[3+n] == ':' && !memcmp(row + 2, field->data, (size_t)n)) {
+            j.p = row + 4 + n;
+            ok = vu_jsum_int(&j, &v);
+            if (ok && j.p < j.end && *j.p == '}') ++j.p;
+            else if (ok) { j.p = row; ok = vu_jsum_field(&j, field, &v); }
+        } else ok = vu_jsum_field(&j, field, &v);
+        if (ok && __builtin_add_overflow(sum, v, &sum)) ok = vu_jfail(&j, "integer overflow in json_sum");
+        if (!ok) vu_jpath(&j, NULL, 0, i);
+    }
+    if (!vu_jdone(&j, ok, err)) return false;
+    *out = sum;
+    return true;
 }

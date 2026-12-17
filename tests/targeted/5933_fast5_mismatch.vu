@@ -1,0 +1,7 @@
+# attack: wrong number of columns
+# expect: panic dimension mismatch
+import vec
+
+fn main():
+  let m = vec.pack_matrix([[1.0, 2.0]])
+  print(to_json(vec.matvec(m, [1.0])))

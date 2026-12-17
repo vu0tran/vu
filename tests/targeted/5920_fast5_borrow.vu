@@ -1,0 +1,9 @@
+# attack: the field name changes the list holding the JSON text
+# expect: reject borrowed by one argument
+fn key(var xs: [Str]) -> Str:
+  xs = []
+  return "qty"
+
+fn main():
+  var xs = ["[{{\"qty\":13}}]"]
+  print("{json_sum(xs[arg(1,0)], key(&xs)) else -1}")

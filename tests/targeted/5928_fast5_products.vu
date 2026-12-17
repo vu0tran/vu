@@ -1,0 +1,25 @@
+# attack: 0 to 11 rows, empty columns and all tails, float bits against strictly ordered scalar accumulation
+# expect: output 924
+import vec
+
+fn main():
+  var checked = 0
+  for n in 0..12:
+    for k in 0..14:
+      var rows: [[Float]] = []
+      var x: [Float] = []
+      for j in 0..k:
+        if n > 0: x.push(float(j - 3) / 7.0)
+      for i in 0..n:
+        var row: [Float] = []
+        for j in 0..k: row.push(float(i + j) / 3.0)
+        rows.push(row)
+      let m = vec.pack_matrix(rows)
+      let y = vec.matvec(m, x)
+      if y.len != n: panic("size")
+      for i in 0..n:
+        var v = 0.0
+        for j in 0..k: v += rows[i][j] * x[j]
+        if v.bits() != y[i].bits(): panic("rounding")
+        checked += 1
+  print("{checked}")

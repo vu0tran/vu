@@ -1,0 +1,9 @@
+# attack: one non-byte lane would let a shuffle make an invalid value
+# expect: reject 16 Byte fields
+type Bad:
+  a, b, c, d, e, f, g, h, i, j, k, l, m, n, o: Byte
+  p: Bool
+
+fn main():
+  let x = Bad(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+  print("{shuffle16(x,x).a}")

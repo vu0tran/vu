@@ -1,0 +1,41 @@
+# Compressed sparse rows for repeated walks over a fixed graph.
+# Neighbors of u are edges[offsets[u]..offsets[u + 1]]. Iterate the index
+# range directly to avoid making a list on each visit.
+type CSR[T]:
+  offsets: [Int]
+  edges: [T]
+
+# Keep row order, edge order, empty rows, parallel edges and self loops.
+fn compact[T](rows: [[T]]) -> CSR[T]:
+  var offsets: [Int] = [0]
+  offsets.reserve(rows.len + 1)
+  var n = 0
+  for row in rows:
+    n += row.len
+    offsets.push(n)
+  var edges: [T] = []
+  edges.reserve(n)
+  for row in rows:
+    for edge in row:
+      edges.push(copy(edge))
+  return CSR(offsets, edges)
+
+# Build directly from parallel source and destination columns. Count into
+# offsets[u], prefix to the end of each row, then fill backwards. The same
+# cursors become the starting offsets and no second cursor array is needed.
+fn directed(n: Int, src: [Int], dst: [Int]) -> CSR[Int]:
+  if n < 0 or src.len != dst.len: panic("invalid graph dimensions")
+  var offsets = [0] * (n + 1)
+  for i in 0..src.len:
+    let u = src[i]
+    if u < 0 or u >= n or dst[i] < 0 or dst[i] >= n: panic("vertex outside graph")
+    offsets[u] += 1
+  for i in 0..n: offsets[i + 1] += offsets[i]
+  var edges = [0] * src.len
+  var i = src.len
+  while i > 0:
+    i -= 1
+    let u = src[i]
+    offsets[u] -= 1
+    edges[offsets[u]] = dst[i]
+  return CSR(offsets, edges)

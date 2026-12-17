@@ -1,0 +1,9 @@
+# attack: all 16 lanes from JSON including unnamed fields, repeated and out of range indices, a temporary mask
+# expect: output 16 1 2 2 3 7 4 0 0 0 0 0 15 13 6 10
+import vec
+from vec import U8x16
+
+fn main() throws:
+  let v = from_json("{{\"b0\": 1, \"b1\": 2, \"b2\": 3, \"b3\": 4, \"b4\": 5, \"b5\": 6, \"b6\": 7, \"b7\": 8, \"b8\": 9, \"b9\": 10, \"b10\": 11, \"b11\": 12, \"b12\": 13, \"b13\": 14, \"b14\": 15, \"b15\": 16}}", U8x16)?
+  let w = shuffle16(v, vec.lanes([15, 0, 1, 1, 2, 6, 3, 16, 32, 128, 255, 127, 14, 12, 5, 9]))
+  print("{w.b0} {w.b1} {w.b2} {w.b3} {w.b4} {w.b5} {w.b6} {w.b7} {w.b8} {w.b9} {w.b10} {w.b11} {w.b12} {w.b13} {w.b14} {w.b15}")

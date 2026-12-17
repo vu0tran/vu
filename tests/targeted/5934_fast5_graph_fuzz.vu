@@ -1,0 +1,26 @@
+# attack: compare 60 sparse graphs to ordinary lists, including order and parallel edges
+# expect: output 23390
+import graph
+
+fn main():
+  var total = 0
+  for n in 0..60:
+    var rows: [[Int]] = []
+    var src: [Int] = []
+    var dst: [Int] = []
+    for _ in 0..n: rows.push([])
+    for i in 0..n * n / 3:
+      let u = (i * 17 + i * i) % n
+      let v = (i * 11 + i / n) % n
+      rows[u].push(v)
+      src.push(u)
+      dst.push(v)
+    let g = graph.directed(n, src, dst)
+    if g != graph.compact(rows): panic("different rows")
+    for u in 0..n:
+      let a = g.offsets[u]
+      if g.offsets[u + 1] - a != rows[u].len: panic("degree")
+      for j in 0..rows[u].len:
+        if g.edges[a + j] != rows[u][j]: panic("neighbor")
+        total += 1
+  print("{total}")
