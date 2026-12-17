@@ -7,6 +7,43 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A text's lines read as a header and rows are streamed, with no list (csvsum from bench/llm: 54 -> 30 MB for all three models, Rust 31)
+
+`let ls = text.split(sep)` (or a `var` with the truncate lfl_inline knows), then statements naming
+`ls` only as `ls[0]` and `ls.len`, then `for i in 1..ls.len:` whose body names it only as `ls[i]`,
+is now: `ls[0]` a view of text up to the first separator, `ls.len` `text.count(sep) + 1` (less the
+truncated piece), and the loop the one over the split itself, skipping the first piece and counting
+the pieces in `i` (hdr_inline, c5_build.vu). It needs a non-empty literal separator, nothing naming
+the list after the loop, text not named from the split to the loop's end, and, when the truncate may
+leave the list empty, an `if ls.len == 0: ... return` (or `< 1`) before any `ls[0]`. A loop the
+parser made a parallel form (a pipeline or a reduction) is streamed as written: those read the list
+by index, and their results for every pass were kept at once (Haiku's csvsum with all threads:
+0.11 s and 139 MB with the pipeline, 0.11 s and 30 MB streamed; one thread 0.12 s).
+
+Measured (bench/llm, input of 1M rows, wall time with all threads; Rust 0.25 s, 31 MB):
+
+| | before | after |
+|---|---|---|
+| Opus's csvsum | 54 MB | 30 MB, 0.11 s |
+| Sonnet's csvsum | 53 MB | 30 MB, 0.09 s |
+| Haiku's csvsum | 139 MB | 30 MB, 0.11 s |
+| Sonnet's lru | 148 MB | 78 MB |
+| Haiku's lru | 116 MB | 47 MB (Rust 47) |
+
+It also applies in vlint (rxa11y's schema_match), vtsc (chk's readonly_path) and vgolint
+(gosmopolitan's script table). Built with and without the rewrites (VU_WORKLOAD=off): vlint the same
+on the 140 probes (6,473 lines with every rule), vtsc 815/815 vtests both ways, vgolint the same
+gosmopolitan findings.
+
+Attack: test 5917 (each form, empty text, a lone separator, trailing separators, a two-byte
+separator that overlaps itself ("aaaab" on "aa"), `continue`, the counter's values, a reduction and a
+Str fold the parser had wrapped; the same as Python with and without VU_WORKLOAD=off) and 5918 (text
+moved or changed between the split and the loop's end: left a list, still compiling). Found: the
+first version rewrote a loop whose text is moved in between (`let keep = t`), where the loop over
+t's split would have borrowed t and the program, valid as written, been refused; now text must not
+be named there. My mistakes: hand-written expected values (fixed from Python) and test functions
+that read the list after the loop, so the rewrite (rightly) didn't apply.
+
 ## `x = e` frees x's old value before making the new one, when e doesn't read x (Haiku's brackets: 72 -> 49 MB)
 
 A variable given a new list, map, Str or other owned value used to keep its old value until the new

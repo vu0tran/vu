@@ -13687,6 +13687,18 @@ VU_FN bool fn_lfl_len_of(T_Node *restrict v_e, vu_str *restrict v_ls);
 VU_FN bool fn_lfl_last_of(T_Node *restrict v_e, vu_str *restrict v_ls);
 VU_FN bool fn_lfl_trunc(T_Node *restrict v_st, vu_str *restrict v_ls);
 VU_FN VU_CLONE void fn_lfl_block(T_G *restrict v_g, T_Node *restrict v_b);
+VU_FN VU_CLONE void fn_hdr_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN bool fn_hdr_is_len(T_Node *restrict v_e, vu_str *restrict v_ls);
+VU_FN bool fn_hdr_pre_ok(T_Node *restrict v_e, vu_str *restrict v_ls, int64_t *restrict v_seen);
+VU_FN bool fn_hdr_body_ok(T_Node *restrict v_e, vu_str *restrict v_ls, vu_str *restrict v_iv);
+VU_FN bool fn_hdr_text_still(T_Node *restrict v_e, vu_str *restrict v_t);
+VU_FN VU_CLONE void fn_hdr_replace(T_Node *restrict v_e, vu_str *restrict v_ls, vu_str *restrict v_iv, vu_str *restrict v_h, vu_str *restrict v_n, vu_str *restrict v_x);
+VU_FN bool fn_hdr_guard(T_Node *restrict v_st, vu_str *restrict v_ls);
+VU_FN T_Node fn_hdr_call1(vu_str *restrict v_recv, vu_str *restrict v_m, T_Node *restrict v_a, int64_t v_line);
+VU_FN VU_CLONE void fn_hdr_block(T_G *restrict v_g, T_Node *restrict v_b);
+VU_FN VU_CLONE bool fn_hdr_at(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
+VU_FN T_Node fn_hdr_unwrap(T_Node *restrict v_e);
+VU_FN VU_CLONE void fn_hdr_ids(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE L_S_Node fn_load_program(vu_cap v_fs, T_Ctx *restrict v_ctx, vu_str *restrict v_src, L_S_Ctx *restrict v_files, vu_str *restrict v_stdd, L_S_Pkg *restrict v_pkgs, M3_StrInt *restrict v_main_deps, L_Str *restrict v_file_caps, bool v_plain, M3_IntBool *restrict v_self_free, int64_t v_pmode, M3_StrStr *restrict v_bufs, T_SkelLoad *restrict v_sk);
 VU_FN vu_str fn_grant_of(L_S_Pkg *restrict v_pkgs, int64_t v_o);
 VU_FN vu_str fn_text_hash(vu_str *restrict v_path, vu_str *restrict v_caps, L_Str *restrict v_lines);
@@ -13759,7 +13771,7 @@ VU_FN void fn_vu_par_memo_why_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE M3_StrStr fn_memo_why(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN L_Str fn_memo_arg_c(T_G *restrict v_g, T_Param *restrict v_pa, int64_t v_k);
 VU_FN VU_CLONE void fn_memo_pass(T_G *restrict v_g, L_S_Node *restrict v_items);
-VU_FN VU_CLONE void fn_memo_setup(T_G *restrict v_g, vu_str *restrict v_memo);
+VU_FN void fn_memo_setup(T_G *restrict v_g, vu_str *restrict v_memo);
 VU_FN bool fn_memo_auto(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name, M3_StrL_Str *restrict v_cg);
 VU_FN VU_CLONE vu_str fn_memo_auto_why(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name, M3_StrL_Str *restrict v_cg);
 VU_FN VU_CLONE void fn_memo_first_prepare(T_G *restrict v_g, L_S_Node *restrict v_items);
@@ -13833,7 +13845,7 @@ VU_FN __attribute__((noinline)) void fn_vu_par_sp_sums_1(L_Str v_fs, L_S_SpSum v
 VU_FN void fn_vu_par_sp_sums_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN L_S_SpSum fn_sp_sums(vu_str *restrict v_csrc);
 VU_FN T_SpSum fn_sp_sum(vu_str *restrict v_f);
-VU_FN VU_CLONE M3_StrInt fn_sp_hot(vu_cap v_fs, vu_str *restrict v_slot, vu_str *restrict v_id, L_S_SpSum *restrict v_sums, int64_t v_size);
+VU_FN M3_StrInt fn_sp_hot(vu_cap v_fs, vu_str *restrict v_slot, vu_str *restrict v_id, L_S_SpSum *restrict v_sums, int64_t v_size);
 VU_FN vu_str fn_sp_hot_record(vu_str *restrict v_id, L_S_SpSum *restrict v_sums, M3_StrInt *restrict v_hot);
 VU_FN vu_str fn_sp_name(vu_str *restrict v_f);
 VU_FN int64_t fn_sp_next(vu_str *restrict v_t, int64_t v_from);
@@ -14079,6 +14091,7 @@ VU_FN vu_str fn_box_code__O2(vu_str *restrict v_x, vu_str v_t);
 VU_FN vu_str fn_relayout_code__O2(vu_str *restrict v_x, vu_str v_t);
 VU_FN vu_str fn_list_code__O7(vu_str v_m, vu_str v_lt, vu_str v_et);
 VU_FN vu_str fn_map_code__O15(vu_str v_m, vu_str v_kc, vu_str v_vc, vu_str v_vm, bool v_str_key, bool v_copy_val);
+VU_FN VU_CLONE void fn_hdr_replace__O32(T_Node *restrict v_e, vu_str *restrict v_ls, vu_str *restrict v_iv, vu_str *restrict v_h, vu_str *restrict v_n, vu_str v_x);
 VU_FN bool fn_x28_glue_text_ok__O1(vu_str v_text);
 VU_FN bool fn_host_cc__O1(vu_str v_cc);
 VU_FN vu_str fn_join_path_or__O2(vu_str *restrict v_d, vu_str v_name);
@@ -179993,97 +180006,4 @@ VU_FN VU_CLONE void fn_freeze_caps(T_G *restrict v_g, T_Node *restrict v_lam, in
     #line 18774 "vuc.vu"
     drop_L_Int(&v_caps);
 }
-/* vu-part */
-VU_FN bool fn_s_fnstmt(T_G *restrict v_g, T_Node *restrict v_n) {
-    #line 18783 "vuc.vu"
-    VU_ENTER("s_fnstmt");
-    #line 18784 "vuc.vu"
-    VU_AT(VU_L(18784));
-    #line 18784 "vuc.vu"
-    T_Node *v_lam = &(*vu_atn_L_S_Node(&(*v_n).f_kids, 0, VU_L(18784)));
-    #line 18785 "vuc.vu"
-    VU_AT(VU_L(18785));
-    #line 18785 "vuc.vu"
-    {
-        #line 18785 "vuc.vu"
-        L_S_Node *_t1 = &(*vu_atn_L_S_Node(&(*v_lam).f_kids, 0, VU_L(18785))).f_kids; int64_t _t2 = _t1->len;
-        #line 18785 "vuc.vu"
-        for (int64_t _t3 = 0; _t3 < _t2; _t3++) {
-            #line 18785 "vuc.vu"
-            T_Node *v_pn = &_t1->data[_t3];
-            #line 18786 "vuc.vu"
-            VU_AT(VU_L(18786));
-            #line 18786 "vuc.vu"
-            if ((vu_len(((*v_pn).f_kids).len) > 0)) {
-                #line 18787 "vuc.vu"
-                VU_AT(VU_L(18787));
-                #line 18787 "vuc.vu"
-                vu_str v_pt = fn_resolve(&(*v_g), &(*v_pn).f_ty, (*v_pn).f_line);
-                #line 18788 "vuc.vu"
-                VU_AT(VU_L(18788));
-                #line 18788 "vuc.vu"
-                ({ T_G* _t5 = &(*v_g); T_Node* _t6 = &(*v_pn); vu_str _t9 = ({ vu_str _t7 = vu_str_lit("()", 2); vu_str _t8 = vu_str_concat(&(*v_lam).f_name, &_t7); drop_Str(&_t7); _t8; }); vu_str _t10 = VU_MV(v_pt); fn_default_check__O12(_t5, _t6, _t9, _t10);  });
-            #line 18786 "vuc.vu"
-            }
-        #line 18785 "vuc.vu"
-        }
-    #line 18785 "vuc.vu"
-    }
-    #line 18789 "vuc.vu"
-    VU_AT(VU_L(18789));
-    #line 18789 "vuc.vu"
-    T_CT v_c = ({ T_G* _t11 = &(*v_g); T_Node* _t12 = &(*v_lam); vu_str _t13 = vu_str_lit("", 0); T_CT _t14 = fn_g_lambda(_t11, _t12, &_t13); drop_Str(&_t13); _t14; });
-    #line 18790 "vuc.vu"
-    VU_AT(VU_L(18790));
-    #line 18790 "vuc.vu"
-    vu_str v_cname = fn_var_cname(&(*v_g), &(*v_lam).f_name);
-    #line 18791 "vuc.vu"
-    VU_AT(VU_L(18791));
-    #line 18791 "vuc.vu"
-    int64_t v_v = ({ T_G* _t15 = &(*v_g); vu_str* _t16 = &(*v_lam).f_name; vu_str* _t17 = &v_cname; vu_str _t18 = vu_str_lit("local", 5); bool _t19 = false; bool _t20 = false; int64_t _t21 = (*v_n).f_line; vu_str _t22 = VU_MV(v_c.f_ty); int64_t _t23 = fn_new_var__O4(_t15, _t16, _t22, _t17, &_t18, _t19, _t20, _t21); drop_Str(&_t18); _t23; });
-    #line 18792 "vuc.vu"
-    VU_AT(VU_L(18792));
-    #line 18792 "vuc.vu"
-    fn_declare(&(*v_g), v_v);
-    #line 18793 "vuc.vu"
-    VU_AT(VU_L(18793));
-    #line 18793 "vuc.vu"
-    ({ T_G* _t24 = &(*v_g); vu_str _t34 = ({ vu_str _t25 = vu_str_lit("vu_fn ", 6); vu_str _t33 = ({ vu_str *_t26 = &v_cname; vu_str _t32 = ({ vu_str _t27 = vu_str_lit(" = ", 3); vu_str _t31 = ({ vu_str _t28 = vu_str_lit(";", 1); vu_str _t30 = ({ vu_str _t29 = {0}; vu_str_reserve(&_t29, (_t25).len + ((*_t26)).len + (_t27).len + (v_c.f_code).len + (_t28).len); vu_str_cat(&_t29, &_t25); vu_str_cat(&_t29, &(*_t26)); vu_str_cat(&_t29, &_t27); vu_str_cat(&_t29, &v_c.f_code); vu_str_cat(&_t29, &_t28); _t29; }); drop_Str(&_t28); _t30; }); drop_Str(&_t27); _t31; }); _t32; }); drop_Str(&_t25); _t33; }); fn_emit(_t24, _t34);  });
-    #line 18794 "vuc.vu"
-    VU_AT(VU_L(18794));
-    #line 18794 "vuc.vu"
-    vu_str v_sym = fn_fn_sym(&v_c.f_code);
-    #line 18795 "vuc.vu"
-    VU_AT(VU_L(18795));
-    #line 18795 "vuc.vu"
-    if (({ vu_str *_t35 = &v_sym; bool _t36 = (!vu_str_eq_lit(&(*_t35), "", 0)); _t36; })) {
-        #line 18795 "vuc.vu"
-        VU_AT(VU_L(18795));
-        #line 18795 "vuc.vu"
-        { vu_str _t37 = vu_str_copy(&v_sym); vu_mset_M3_IntStr(&(*v_g).f_known, &(int64_t){v_v}, _t37, VU_L(18795)); }
-    #line 18795 "vuc.vu"
-    }
-    #line 18796 "vuc.vu"
-    VU_AT(VU_L(18796));
-    #line 18796 "vuc.vu"
-    ({ T_G* _t38 = &(*v_g); T_Node* _t39 = &(*v_lam); int64_t _t40 = (*v_n).f_line; fn_freeze_caps(_t38, _t39, _t40);  });
-    #line 18797 "vuc.vu"
-    VU_AT(VU_L(18797));
-    #line 18797 "vuc.vu"
-    {
-        #line 18797 "vuc.vu"
-        bool _t41 = false;
-        #line 18797 "vuc.vu"
-        drop_Str(&v_sym);
-        #line 18797 "vuc.vu"
-        drop_Str(&v_cname);
-        #line 18797 "vuc.vu"
-        drop_S_CT(&v_c);
-        #line 18797 "vuc.vu"
-        return _t41;
-    #line 18797 "vuc.vu"
-    }
-    #line 18783 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 344539928 */
+#include "vuc_seed_tail.h" /* 771534169 */

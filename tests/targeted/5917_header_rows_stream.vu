@@ -1,0 +1,61 @@
+# attack: a split list read as ls[0] and ls.len, then rows 1..ls.len, streamed: empty texts, guards, trailing separators, counters, continue, the list's length
+# expect: output A[h|3|x,y] B[|1|] C[h|1|] D[a|3|b,,] E[none] F[a|3|b] G[a|1|] H[x|3|1:y 2:z] I[|3|] J[|3|--b]
+fn a(t: Str) -> Str:
+  let ls = t.split("\n")
+  let h = ls[0]
+  let n = ls.len
+  var out = ""
+  for i in 1..ls.len:
+    if out.len > 0: out += ","
+    out += ls[i]
+  return "[{h}|{n}|{out}]"
+
+fn d(t: Str) -> Str:
+  var ls = t.split("\n")
+  if t.len == 0 or t.endswith("\n"):
+    ls.truncate(ls.len - 1)
+  if ls.len == 0:
+    return "[none]"
+  let h = ls[0]
+  let n = ls.len
+  var out = ""
+  for i in 1..ls.len:
+    out += ls[i] + ","
+  return "[{h}|{n}|{out}]"
+
+fn e(t: Str) -> Str:
+  var ls = t.split(";")
+  if ls.len > 0 and ls[ls.len - 1].len == 0:
+    ls.truncate(ls.len - 1)
+  if ls.len < 1:
+    return "[none]"
+  let n = ls.len
+  let h = ls[0]
+  var out = ""
+  for i in 1..ls.len:
+    if ls[i] == "skip": continue
+    out += ls[i]
+  return "[{h}|{n}|{out}]"
+
+fn h(t: Str) -> Str:
+  let ls = t.split(", ")
+  let h0 = ls[0] + ""
+  let n = ls.len
+  var out = ""
+  for i in 1..ls.len:
+    if out.len > 0: out += " "
+    out += "{i}:" + ls[i]
+  return "[{h0}|{n}|{out}]"
+
+fn j(t: Str) -> Str:
+  let ls = t.split("aa")
+  let h0 = ls[0]
+  let n = ls.len
+  var out = ""
+  for i in 1..ls.len:
+    out += "-" + ls[i]
+  return "[{h0}|{n}|{out}]"
+
+fn main():
+  let nl = "\n"
+  print("A{a("h\nx\ny")} B{a("")} C{a("h")} D{d("a\nb\n\n")} E{d("")} F{e("a;skip;b;")} G{e("a;")} H{h("x, y, z")} I{a(nl + nl)} J{j("aaaab")}")

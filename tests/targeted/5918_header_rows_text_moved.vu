@@ -1,0 +1,24 @@
+# attack: header-and-rows split loops whose text is moved, changed or read in between stay lists, and still compile and run
+# expect: output h:3:ab x:2:b|q
+fn moved(t: Str) -> Str:
+  let ls = t.split(",")
+  let h = ls[0]
+  let n = ls.len
+  let keep = t
+  var out = ""
+  for i in 1..ls.len:
+    out += ls[i]
+  return "{h}:{n}:{out}" + keep[0..0]
+
+fn changed(t0: Str) -> Str:
+  var t = t0 + ""
+  let ls = t.split(",")
+  let h = ls[0]
+  var out = ""
+  for i in 1..ls.len:
+    t = "q"
+    out += ls[i]
+  return "{h}:{ls.len}:{out}|{t}"
+
+fn main():
+  print(moved("h,a,b") + " " + changed("x,b"))
