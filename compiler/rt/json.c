@@ -364,6 +364,17 @@ static int vu_jobj_next(vu_jp *j, bool first, vu_str *key) {
     j->p++;
     return 1;
 }
+/* Skip only JSON whitespace while predicting a field. Keep the cursor
+   local until the complete key and colon match. On a miss the ordinary
+   parser must see the original delimiter, including any invalid byte. */
+static inline const uint8_t *vu_jindent(const uint8_t *p, const uint8_t *end) {
+    if (__builtin_expect(p < end && *p <= ' ', 0)) {
+        if (vu_jisws(*p)) ++p;
+        for (uint32_t w; end - p >= 4 && (memcpy(&w, p, 4), w == 0x20202020U);) p += 4;
+        while (p < end && vu_jisws(*p)) ++p;
+    }
+    return p;
+}
 /* vu_jobj_next for a struct's or an enum's fields, whose names are only compared: a name without
    escapes (almost every one) is a view into the text, not a copy (dropping it frees nothing). */
 static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
@@ -374,8 +385,8 @@ static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
         j->p++;
         vu_jws(j);
     }
-    const uint8_t *q = j->p + 1;
-    if (j->p < j->end && *j->p == '"') q = vu_jplain(q, j->end);
+    const uint8_t *q = j->p;
+    if (j->p < j->end && *j->p == '"') q = vu_jplain(q + 1, j->end);
     if (q < j->end && *q == '"' && *j->p == '"') {
         *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1};
         j->p = q + 1;

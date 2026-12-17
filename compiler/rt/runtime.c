@@ -3760,6 +3760,16 @@ static inline void vu_bulk_four(const double *a, const double *b, const double *
     vu_ok; \
 })
 static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
+/* A byte interval with a constant offset, proven in range by bp_offset.
+   The scalar test and the vector lanes use the same inclusive bounds. */
+static inline uint8_t vu_byte_offset(uint8_t x, int lo, int hi, int delta) {
+    return (uint8_t)(x >= lo && x <= hi ? x + delta : x);
+}
+static inline vu_b16 vu_b16_offset(vu_b16 x, int lo, int hi, int delta) {
+    vu_b16 from = x - vu_b16_splat((uint8_t)lo);
+    vu_b16 in = (vu_b16)(from <= vu_b16_splat((uint8_t)(hi - lo)));
+    return x + (in & vu_b16_splat((uint8_t)delta));
+}
 /* (with the C compiler's builtins, not <emmintrin.h> or <arm_neon.h>: reading those headers cost
    every build 40-50 ms, a quarter of a small program's whole build) */
 #if defined(__SSE2__)

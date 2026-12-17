@@ -72,7 +72,12 @@ for number, call, note in [
         (6001, 'vu_case_take(VU_MV(v_input), 1)', 'reuse an owned string at its last case conversion'),
         (6002, 'vu_case_take(VU_MV(', None),
         (6003, '[64] = {0}; (void)', 'lead(...) is pure: reuse results by unchanged list index'),
-        (6004, '[64] = {0}; (void)', None)]:
+        (6004, '[64] = {0}; (void)', None),
+        (6007, 'vu_b16_offset(vu_sl', 'passes that do nothing skipped 16 at a time'),
+        (6008, 'vu_sl0 >= vu_b16_splat(65)', 'passes that do nothing skipped 16 at a time'),
+        (6009, 'vu_b16_offset(vu_sl', None),
+        (6010, 'vu_b16_offset(vu_sl', None),
+        (6012, 'vu_b16_offset(vu_sl', None)]:
     path, = (src.parent / 'targeted').glob(f'{number}_*.vu')
     for mode in ['off', 'on']:
         out = Path(work) / f'{number}-{mode}.c'
@@ -82,6 +87,13 @@ for number, call, note in [
                                 capture_output=True, text=True, check=True)
         code = out.read_text()
         assert (call in code) == (mode == 'on' and note is not None), (path, mode, call)
+        if number == 6007:
+            assert ('VU_WORD_INLINE bool fn_agrees' in code) == (mode == 'on')
+            if mode == 'on':
+                assert 'vu_b16_offset(vu_sl0, 128, 255, -96)' in code
+        if number == 6008:
+            assert ('fn_vu_par_part_' in code) == (mode == 'off')
+            assert ('passes that only add 1 to i skipped 16 at a time' in result.stderr) == (mode == 'on')
         if number == 5995 and mode == 'on':
             assert '.len <= 128' in code and 'fn_vu_par_sum_tags_' in code
         if number == 6000 and mode == 'on':
@@ -96,6 +108,13 @@ for number, call, note in [
             assert code.count('VU_FOLD_ROW(_') == 4 and code.count(call) == 2
         if note is not None:
             assert (note in result.stderr) == (mode == 'on'), (path, mode, result.stderr)
+
+# The typed decoder always checks indentation before predicting a key.
+out = Path(work) / 'indent.c'
+path, = (src.parent / 'targeted').glob('6005_*.vu')
+subprocess.run(VU + ['build', str(path), '--emit-c', str(out), '-o', str(out) + '.bin'],
+               env=dict(os.environ, CC='true', VU_CACHE=''), check=True)
+assert 'p = vu_jindent(p, j->end)' in out.read_text()
 
 for test, sizes in [(1, [77, 5001]), (2, [1, 4001]), (3, [3, 16, 67]),
                     (4, [64, 1201]), (5, [16, 127, 128, 145, 10277]), (6, [1, 257])]:

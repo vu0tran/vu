@@ -138,7 +138,7 @@ fn vis(sig: Str) -> Str:
 fn vis_clone(sig: Str, body: Str) -> Str:
   let v = vis(sig)
   if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find("(*(&(", 0) < 0: return v
-  if v.find(" vu_main(", 0) >= 0: return v
+  if v.find(" vu_main(", 0) >= 0 or v.startswith("VU_FN VU_WORD_INLINE "): return v
   # (clang refuses target_clones beside noinline, and never inlines such a function anyway:
   # VU_CLONE_NI is both under gcc, the versions alone under clang; other attributes: no versions)
   var r = v[6..v.len]
@@ -670,7 +670,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
-    elif not g.lean and not g.workload_off and not g.c_off and not g.fails and word_classifier(node.kids[1], params, ret):
+    elif not g.lean and not g.workload_off and not g.c_off and not g.fails and (word_classifier(node.kids[1], params, ret) or bp_compare(g, node.kids[1], params, ret)):
       sig = "static VU_WORD_INLINE " + sig[7..sig.len]
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
@@ -1693,9 +1693,10 @@ fn wp_id(var t: WpIn, p: Str) -> Int:
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
 # expression each returns, for the 16-byte scans (scan_test), which test it in place of the call.
 fn bp_prepare(var g: G, items: [Node]):
+  var shifts: {Str: Str} = {}
   var found: {Str: Node} = {}
   for name, f in g.fns:
-    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or f.ret != "Bool" or f.fails: continue
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or (f.ret != "Bool" and f.ret != "Byte") or f.fails: continue
     if f.params.len == 0 or f.params.len > 4: continue
     let it = items[f.item]
     if it.k != "fn" or it.op != "" or it.kids.len < 2: continue
@@ -1706,9 +1707,98 @@ fn bp_prepare(var g: G, items: [Node]):
       ps.push(pa.name + "")
     if not ok: continue
     let body = it.kids[1]
+    if f.ret == "Byte":
+      if not g.workload_off and ps.len == 1:
+        let off = bp_offset(body, ps[0])
+        if off != "": shifts[name] = off
+      continue
+    if body.kids.len == 2 and not g.workload_off:
+      let test = bp_guard(g, body, ps)
+      if test.k == "bin": found[name] = test
+      continue
     if body.kids.len != 1 or body.kids[0].k != "return" or body.kids[0].kids.len != 1: continue
     if bp_ok(g, body.kids[0].kids[0], ps): found[name] = copy_node(body.kids[0].kids[0])
   swap(&g.bpred, &found)
+  swap(&g.boffset, &shifts)
+
+# Leaving the bound visible at the call lets the C compiler discard
+# the vector path for short literal strings. Restrict this to a flat
+# comparison, an optional length guard and literal Bool returns.
+fn bp_limit(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field": return e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name"
+  return e.k == "bin" and (e.op == "-" or e.op == "+" or e.op == "!=") and e.kids.len == 2 and bp_limit(e.kids[0]) and bp_limit(e.kids[1])
+
+fn bp_ret(e: Node) -> Bool:
+  return e.k == "return" and e.kids.len == 1 and e.kids[0].k == "bool"
+
+fn bp_reject(e: Node) -> Bool:
+  return e.k == "if" and e.op == "" and not e.flag2 and e.kids.len == 2 and e.kids[1].kids.len == 1 and bp_ret(e.kids[1].kids[0])
+
+fn bp_compare(g: G, b: Node, params: [Param], ret: Str) -> Bool:
+  let n = b.kids.len
+  if ret != "Bool" or n < 2 or n > 3 or params.len < 2 or params.len > 4 or not g.scan_on: return false
+  if not bp_ret(b.kids[n - 1]): return false
+  if n == 3 and (not bp_reject(b.kids[0]) or not bp_limit(b.kids[0].kids[0])): return false
+  for pa in params:
+    if pa.is_var or pa.is_own or (pa.ty != "Int" and pa.ty != "Str"): return false
+  let step = b.kids[n - 2]
+  if step.k != "range" and not (step.k == "if" and step.op == "parmap" and step.name2 == "find"): return false
+  let lp = pm_loop_of(step)
+  if lp.k != "range" or lp.kids.len != 3 or lp.kids[2].kids.len != 1: return false
+  if lp.kids[0].k != "int" or lp.kids[0].ival != 0 or lp.kids[1].k != "field" or not bp_limit(lp.kids[1]): return false
+  let st = lp.kids[2].kids[0]
+  if not bp_reject(st) or st.kids[0].k != "bin" or st.kids[0].op != "!=": return false
+  let plan = scan_range(g, lp, "limit")
+  return plan.ok and plan.lseq.len == 2
+
+# A byte translated by a constant only inside an inclusive interval.
+# Both endpoints must stay in range. No vector pass may hide an overflow.
+fn bp_byte(e: Node) -> Int:
+  if (e.k == "int" or e.k == "char") and not e.big and e.ival >= 0 and e.ival <= 255: return e.ival
+  return -1
+
+fn bp_param(e: Node, name: Str) -> Bool:
+  return e.k == "name" and e.name == name
+
+fn bp_offset(body: Node, name: Str) -> Str:
+  if body.kids.len != 2: return ""
+  let yes = body.kids[0]
+  let no = body.kids[1]
+  if yes.k != "if" or yes.op != "" or yes.flag2 or yes.kids.len != 2 or yes.kids[1].kids.len != 1: return ""
+  if no.k != "return" or no.kids.len != 1 or not bp_param(no.kids[0], name): return ""
+  let test = yes.kids[0]
+  if test.k != "bin" or test.op != "and" or test.kids.len != 2: return ""
+  let a = test.kids[0]
+  let b = test.kids[1]
+  if a.k != "bin" or a.op != ">=" or a.kids.len != 2 or not bp_param(a.kids[0], name): return ""
+  if b.k != "bin" or b.op != "<=" or b.kids.len != 2 or not bp_param(b.kids[0], name): return ""
+  let lo = bp_byte(a.kids[1])
+  let hi = bp_byte(b.kids[1])
+  let ret = yes.kids[1].kids[0]
+  if lo < 0 or hi < lo or ret.k != "return" or ret.kids.len != 1: return ""
+  let change = ret.kids[0]
+  if change.k != "bin" or change.kids.len != 2 or not bp_param(change.kids[0], name): return ""
+  var delta = bp_byte(change.kids[1])
+  if delta <= 0 or (change.op != "+" and change.op != "-"): return ""
+  if change.op == "-": delta = -delta
+  if lo + delta < 0 or hi + delta > 255: return ""
+  return "{lo}, {hi}, {delta}"
+
+# A leading guard that returns a Bool and a final test, both on Bytes.
+fn bp_guard(g: G, body: Node, ps: [Str]) -> Node:
+  let guard = body.kids[0]
+  let last = body.kids[1]
+  if guard.k != "if" or guard.op != "" or guard.flag2 or guard.kids.len != 2 or guard.kids[1].kids.len != 1: return blank_node()
+  let ret = guard.kids[1].kids[0]
+  if ret.k != "return" or ret.kids.len != 1 or ret.kids[0].k != "bool": return blank_node()
+  if last.k != "return" or last.kids.len != 1: return blank_node()
+  if not bp_ok(g, guard.kids[0], ps) or not bp_ok(g, last.kids[0], ps): return blank_node()
+  if ret.kids[0].flag: return ab("or", guard.kids[0], last.kids[0], guard.line)
+  var nt = anode("un", guard.line)
+  nt.op = "not"
+  nt.kids.push(copy_node(guard.kids[0]))
+  return ab("and", nt, last.kids[0], guard.line)
 
 fn bp_ok(g: G, e: Node, ps: [Str]) -> Bool:
   if e.k == "bool" or e.k == "char": return true

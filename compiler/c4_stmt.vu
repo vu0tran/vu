@@ -1773,6 +1773,10 @@ fn pf_why(var g: G, n: Node) -> Str:
   unord_decls(body, &decls)
   decls[lp.name] = true
   let w = ap_walk(g, body, decls)
+  # A complete byte search tested by a vector mask needs no chunk setup.
+  # Run the ordinary checked loop and its 16-byte skip over safe blocks.
+  if w == "" and not g.workload_off and lp.k == "range" and body.kids.len == 1 and scan_range(g, lp, "limit").ok:
+    return "a byte search scans 16 positions per step"
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
   if w == "": return alone_why(&g, lp)
   return w

@@ -87,6 +87,14 @@ fn scan_off(e: Node, ctr: Str, var ok: Bool) -> Int:
 # One side of a comparison: a read s[i + k] (registered in p) or a Byte the same on every pass, as a
 # vu_b16 in C; "!" if neither.
 fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name":
+    let nm = e.kids[0].name
+    let a = e.kids[1]
+    if not (nm in g.boffset) or nm == p.ctr or nm in p.alias or lookup(g, nm) >= 0: return "!"
+    if a.k != "arg" or a.name != "" or a.flag or a.kids.len != 1 or a.kids[0].k != "index": return "!"
+    let v = scan_operand(g, &p, a.kids[0])
+    if not v.startswith("vu_sl"): return "!"
+    return "vu_b16_offset(" + v + ", " + g.boffset[nm] + ")"
   if e.k == "char" or (e.k == "int" and not e.big):
     if e.ival < 0 or e.ival > 255: return "!"
     return "vu_b16_splat({e.ival})"
@@ -174,6 +182,12 @@ fn scan_fchain(g: G, e: Node, var ty: Str) -> Str:
   ty = ft
   return "(" + base + ")." + cf(e.name)
 
+# A literal can also have arrived through a predicate parameter.
+fn scan_edge(x: Str) -> Int:
+  if x == "vu_b16_splat(0)": return 0
+  if x == "vu_b16_splat(255)": return 255
+  return -1
+
 # A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
 fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   let k = e.k
@@ -200,7 +214,11 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   let b = scan_operand(g, &p, e.kids[1])
   if b == "!": return "!"
   # (at least one side read at the counter: a test of loop-invariant Bytes alone isn't worth one)
-  if not a.startswith("vu_sl") and not b.startswith("vu_sl"): return "!"
+  if not a.startswith("vu_sl") and not b.startswith("vu_sl") and not a.startswith("vu_b16_offset(") and not b.startswith("vu_b16_offset("): return "!"
+  # Both reads are registered first. Their bounds still limit the skip.
+  let edge = byte_edge(op, scan_edge(a), scan_edge(b))
+  if edge == "true": return "*"
+  if edge == "false": return ""
   return "((vu_b16)(" + a + " " + op + " " + b + "))"
 
 # is_letter(s[i]): a call of a function that only tests its Bytes (bp_prepare), tested in place, its
@@ -470,6 +488,7 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
     elif j == 0 or p.smin[j] < kmin: kmin = p.smin[j]
   # the test on one position: the same expression on bytes
   var one = replace_all(p.mask, "vu_sl", "vu_sc")
+  one = replace_all(one, "vu_b16_offset(", "vu_byte_offset(")
   one = replace_all(one, "vu_b16_splat(", "(")
   one = replace_all(one, "(vu_b16)", "")
   one = replace_all(one, "(~", "(!")
