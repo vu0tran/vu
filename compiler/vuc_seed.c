@@ -14099,7 +14099,7 @@ VU_FN T_Node fn_hdr_call1(vu_str *restrict v_recv, vu_str *restrict v_m, T_Node 
 VU_FN VU_CLONE void fn_hdr_block(T_G *restrict v_g, T_Node *restrict v_b);
 VU_FN VU_CLONE bool fn_hdr_at(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
 VU_FN VU_CLONE void fn_spl_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
-VU_FN VU_CLONE void fn_spl_block(T_G *restrict v_g, T_Node *restrict v_b);
+VU_FN VU_CLONE void fn_spl_block(T_G *restrict v_g, T_Node *restrict v_b, bool v_inloop);
 VU_FN VU_CLONE void fn_spl_line(T_Node *restrict v_e, int64_t v_line);
 VU_FN VU_CLONE void fn_spl_rename(T_Node *restrict v_e, vu_str *restrict v_from, vu_str *restrict v_to);
 VU_FN bool fn_spl_pure(T_Node *restrict v_e);
@@ -14264,7 +14264,7 @@ VU_FN int64_t fn_nesting(vu_str *restrict v_c);
 VU_FN vu_str fn_shq(vu_str *restrict v_s);
 VU_FN VU_CLONE L_L_Str fn_split_parts(vu_str *restrict v_csrc, int64_t v_size, M3_StrInt *restrict v_hot);
 VU_FN bool fn_sp_movable(vu_str *restrict v_f);
-VU_FN __attribute__((noinline)) void fn_vu_par_sp_sums_1(vu_str *restrict v_csrc, L_Int v_spans__P13, L_S_SpSum v_out, int64_t _t12, bool _t17, uint64_t _t19, uint64_t _t20);
+VU_FN __attribute__((noinline)) void fn_vu_par_sp_sums_1(vu_str *restrict v_csrc, L_Int v_spans__P6, L_S_SpSum v_out, int64_t _t12, bool _t17, uint64_t _t19, uint64_t _t20);
 VU_FN void fn_vu_par_sp_sums_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN L_S_SpSum fn_sp_sums(vu_str *restrict v_csrc);
 VU_FN T_SpSum fn_sp_sum(vu_str *restrict v_f);
@@ -14329,7 +14329,7 @@ VU_FN bool fn_is_local_source(vu_str *restrict v_s);
 VU_FN vu_str fn_last_segment(vu_str *restrict v_s);
 VU_FN bool fn_is_version(vu_str *restrict v_w);
 VU_FN R_S_Manifest fn_read_manifest(vu_cap v_fs, vu_str *restrict v_path);
-VU_FN R_S_Manifest fn_read_manifest_text(vu_str *restrict v_text, vu_str *restrict v_path);
+VU_FN VU_CLONE R_S_Manifest fn_read_manifest_text(vu_str *restrict v_text, vu_str *restrict v_path);
 VU_FN L_S_Locked fn_read_lock(vu_cap v_fs, vu_str *restrict v_path);
 VU_FN vu_str fn_cache_dir(vu_cap v_os);
 VU_FN vu_str fn_pkg_path(vu_str *restrict v_cache, vu_str *restrict v_source, vu_str *restrict v_version);
@@ -91777,11 +91777,11 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
     #line 7659 "vuc.vu"
     VU_AT(VU_L(7659));
     #line 7659 "vuc.vu"
-    int64_t v_view__A19 = 0;
+    int64_t v_view__A8 = 0;
     #line 7659 "vuc.vu"
     VU_AT(VU_L(7659));
     #line 7659 "vuc.vu"
-    int64_t v_view__B19 = ({ vu_str *_t1 = &(*v_v); int64_t _t2 = vu_len(((*_t1)).len); _t2; });
+    int64_t v_view__B8 = ({ vu_str *_t1 = &(*v_v); int64_t _t2 = vu_len(((*_t1)).len); _t2; });
     #line 7660 "vuc.vu"
     VU_AT(VU_L(7660));
     #line 7660 "vuc.vu"
@@ -91797,15 +91797,15 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
         #line 7662 "vuc.vu"
         vu_str _t10 = {0};
         #line 7662 "vuc.vu"
-        vu_str *v_view__C21 = &_t7;
+        vu_str *v_view__C10 = &_t7;
         #line 7662 "vuc.vu"
         VU_AT(VU_L(7662));
         #line 7662 "vuc.vu"
-        v_view__A19 = 1;
+        v_view__A8 = 1;
         #line 7662 "vuc.vu"
         VU_AT(VU_L(7662));
         #line 7662 "vuc.vu"
-        v_view__B19 = ({ vu_str *_t15 = &(*v_v); int64_t _t16 = vu_len(((*_t15)).len); _t16; });
+        v_view__B8 = ({ vu_str *_t15 = &(*v_v); int64_t _t16 = vu_len(((*_t15)).len); _t16; });
         #line 7663 "vuc.vu"
         VU_AT(VU_L(7663));
         #line 7663 "vuc.vu"
@@ -91817,7 +91817,7 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
     #line 7664 "vuc.vu"
     VU_AT(VU_L(7664));
     #line 7664 "vuc.vu"
-    vu_str _t19 = vu_str_view(&(*v_v), v_view__A19, v_view__B19, VU_L(7664));
+    vu_str _t19 = vu_str_view(&(*v_v), v_view__A8, v_view__B8, VU_L(7664));
     #line 7664 "vuc.vu"
     vu_str _t20 = {0};
     #line 7664 "vuc.vu"
@@ -180324,4 +180324,4 @@ VU_FN VU_CLONE void fn_or_names(T_G *restrict v_g, vu_str *restrict v_t, vu_str 
     #line 18636 "vuc.vu"
     drop_M3_StrStr(&v_first);
 }
-#include "vuc_seed_tail.h" /* 1090845848 */
+#include "vuc_seed_tail.h" /* 1521399224 */

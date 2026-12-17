@@ -32,6 +32,21 @@ map of 3,000 keys or a loop where every key hits. Findings: none in the rewrite.
 the batched copy also fetched ahead 16 rows on (made after the prefetching copy's setting), and only
 for hashed maps: dense ones gained nothing until the filter no longer waited for the big-map flag.
 
+## A split in a loop's body keeps its pieces as views again (bench/lib/textops 3.98G -> 3.40G instructions)
+
+#189 keeps the pieces of a split that is only indexed as places in the text (one Int each), which
+saves memory when the list is big and kept: bench/llm's dijkstra (3M tokens) 114 -> 68 MB. It did so in
+a loop's body too, where a split is one line's few pieces and the views were in a buffer every pass
+reuses: there the places' list was made new on every pass, each piece's end was found again at every
+read, and `f[2].strip()` copied the piece instead of viewing it. Found by comparing bench/lib with the
+compiler before #188 after rays' regression: textops alone had moved (3.410G -> 3.974G instructions,
+the same output), and bisecting put it at #189. Now not in a loop's body (each, range, while).
+
+bench/lib/textops: 3.974G -> 3.399G instructions (3.410G before #189), the same output. bench/llm's
+split-heavy programs (dijkstra, lru, csvsum, topo, all three models) keep their memory (68-71, 46-78,
+31, 52-61 MB) and time; Haiku's dijkstra 0.371G -> 0.336G cycles. The rest of bench/lib was within 1.2%
+of the compiler before #188.
+
 ## A pipeline that is one batch learns at its own site again (bench/mem/rays 24.8G -> 5.9G instructions)
 
 #188 runs a parallel pipeline in batches of 65,536 passes, and asked each batch whether to split at
