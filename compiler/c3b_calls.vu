@@ -1872,7 +1872,9 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   # (a split's pieces as their places in the text: spl_inline in c5_build.vu, vu_span_* in the runtime)
   if n == "spans__make" or n == "spans__hi":
     let tp = place(&g, e.kids[1].kids[0])
-    if tp.ty != "Str": return die_ct(g, e.line, "split() is a Str's, not " + tn(tp.ty) + "'s")
+    # (the messages the split as written gave: a helper's, written in place, as at its call)
+    if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
+    if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
     read_check(g, tp, e.line)
     let last = e.kids.len - 1
     var sep = "NULL"

@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Places for a split that is a var changed only by truncate, and for a helper's lines (Opus's lru 115 -> 69 MB)
+
+The places of the change before (spl_inline) now also cover `var t = T.split(...)` whose only change
+is `t.truncate(n)` (then of the places), with T read after it by len, endswith, startswith, find and
+count. That's a helper like `fn lines_of(text: Str) -> [Str]` (split, drop the last empty piece,
+return), once lsh_inline has written it in place: Opus's lru in bench/llm. And `let p = t[e].split()`
+names the piece first, a view of T, so p's pieces are views as they were of the list's element
+(split on the slice itself, a value, copied it and every piece: the first version took Opus's lru from
+0.636G to 0.792G).
+
+Opus's lru: 0.636G, 115 MB -> 0.627G, 69 MB (Rust 1.693G, 46 MB). Every other bench/llm program of the
+three models: the same or less.
+
+Attack: 5926 (a helper written in place and its truncate, a piece split again with its pieces kept
+after the text is freed, empty and one-line texts, a var split that's pushed to: not rewritten).
+Found: the slowdown above, and (in the full suite) that a split kept as places of something not a Str gave a new message, the change before's too: now the split's own (`.split() is a Str method; this is Int`), or for a helper written in place the call's (`expected Str, found Int`), 5909 and 5927. Targeted 2136/2136, TSan 136/136; built with and without it, vlint the same over 140 probes, vtsc 815/815, vgolint the same findings.
+
 ## A split only indexed keeps its pieces' places, 8 bytes each, not the pieces (dijkstra 114 -> 68 MB, topo 94 -> 63); a slice passed to a function that only reads it is not copied
 
 `let t = text.split()` (or `.split(SEP)` with a literal) followed only by `t[e]` and `t.len`, with
