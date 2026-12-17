@@ -10,7 +10,10 @@ from pathlib import Path
 
 vu = str(Path(sys.argv[1]).resolve())
 argument = "two words * ' ; $(touch unexpected)"
-env = {k: v for k, v in os.environ.items() if not k.startswith('VU_') or k == 'VU_STD'}
+# The gate may run Vu via vu_record.sh. Keep its compiler path even
+# while isolating tuning from the gate's caches and recording settings.
+env = {k: v for k, v in os.environ.items()
+       if not k.startswith('VU_') or k in ('VU_STD', 'VU_REAL')}
 for name in ['CC', 'CPATH', 'C_INCLUDE_PATH', 'LIBRARY_PATH', 'GCOV_PREFIX',
              'LLVM_PROFILE_FILE', 'SOURCE_DATE_EPOCH']:
     env.pop(name, None)

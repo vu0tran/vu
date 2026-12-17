@@ -1,0 +1,14 @@
+# attack: overlapping guards and hash collisions must preserve exact byte equality and first match
+# expect: output 11111221233332344443000000
+fn classify(w: Str) -> Int:
+  if w in ["alpha","do","if","a\0b",""]: return 1
+  if w == "aXcYe" or w in ["x","if","a\0B"]: return 2
+  if w in ["ß","K","abcde","z","x","two"]: return 3
+  if w in ["elif","else","end","while","abcde"]: return 4
+  return 0
+
+fn main():
+  let words = ["alpha", "do", "if", "a\0b", "", "aXcYe", "x", "if", "a\0B", "ß", "K", "abcde", "z", "x", "two", "elif", "else", "end", "while", "abcde", "unknown", "aAcBe", "a\0", str([byte(255)]), "aXcYe1", "аlpha"]
+  var result = ""
+  for w in words: result += "{classify(w)}"
+  print(result)

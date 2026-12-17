@@ -1006,3 +1006,63 @@ static inline bool vu_case_eq_lit(const vu_str *s, bool upper, const char *lit, 
     }
     return i == s->len && j == n;
 }
+
+/* A variable comparison target can contain embedded NULs. Only map
+   the operand for which the source actually requested case conversion. */
+static inline bool vu_case_equal(const vu_str *s, bool upper, const vu_str *other) {
+    return vu_case_eq_lit(s, upper, (const char *)other->data, other->len);
+}
+
+/* A mapping may expand a code point or pass an invalid byte through.
+   Read each mapped span once. Its storage is the input, a case table
+   or the cursor's own ASCII byte. */
+typedef struct {
+    int64_t pos;
+    size_t len;
+    const uint8_t *bytes;
+    uint8_t ascii;
+} vu_case_it;
+static inline void vu_case_next(vu_case_it *it, const vu_str *s, bool upper) {
+    if (it->len || it->pos >= s->len) return;
+    uint8_t ch = s->data[it->pos];
+    if (ch < 128) {
+        if ((uint8_t)(ch - (upper ? 'a' : 'A')) < 26) ch ^= 32;
+        it->ascii = ch;
+        it->bytes = &it->ascii;
+        it->len = 1;
+        it->pos++;
+    } else {
+        size_t used;
+        it->bytes = vu_case_char(s->data + it->pos, (size_t)(s->len - it->pos), upper, &used, &it->len);
+        it->pos += (int64_t)used;
+    }
+}
+static inline bool vu_case_pair(const vu_str *a, bool up, const vu_str *b, bool up2) {
+    int64_t i = 0, n = a->len < b->len ? a->len : b->len;
+    uint8_t from = up ? 'a' : 'A', other = up2 ? 'a' : 'A';
+    for (; n - i >= 8; i += 8) {
+        uint64_t x, y;
+        memcpy(&x, a->data + i, 8);
+        memcpy(&y, b->data + i, 8);
+        if ((x | y) & UINT64_C(0x8080808080808080)) break;
+        if (vu_case_ascii8(x, from) != vu_case_ascii8(y, other)) return false;
+    }
+    for (; i < n; i++) {
+        uint8_t x = a->data[i], y = b->data[i];
+        if ((x | y) >= 128) break;
+        if ((uint8_t)(x - from) < 26) x ^= 32;
+        if ((uint8_t)(y - other) < 26) y ^= 32;
+        if (x != y) return false;
+    }
+    if (i == n) return a->len == b->len;
+    vu_case_it x = {.pos=i}, y = {.pos=i};
+    for (;;) {
+        vu_case_next(&x, a, up);
+        vu_case_next(&y, b, up2);
+        if (!x.len || !y.len) return x.len == y.len;
+        size_t count = x.len < y.len ? x.len : y.len;
+        if (memcmp(x.bytes, y.bytes, count)) return false;
+        x.len -= count; x.bytes += count;
+        y.len -= count; y.bytes += count;
+    }
+}

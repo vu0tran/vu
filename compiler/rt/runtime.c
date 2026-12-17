@@ -90,6 +90,12 @@ extern char **environ;
 #else
 #define VU_AINL inline
 #endif
+/* Keep ordinary linkage when a caller may live in a different part. */
+#if defined(__OPTIMIZE__) && !defined(VU_PART) && !defined(VU_PART0)
+#define VU_WORD_INLINE VU_AINL
+#else
+#define VU_WORD_INLINE
+#endif
 VU_G int vu_argc;
 VU_G char **vu_argv;
 /* VU_TL: the per-thread state that every allocation, free and nested drop touches (the free lists,
@@ -194,7 +200,9 @@ static inline void vu_x28_put(uintptr_t v) { __asm__ volatile("mov x28, %0" : : 
         __asm__("ldr %0, [x28, #%c1]" : "=r"(p) : "i"(VU_FTLX_##name * 8)); \
         return (T *)p; \
     }
-#elif defined(__APPLE__) && defined(__aarch64__) && !defined(VU_NO_FTL) && \
+/* A Mach-O thread-local descriptor is required below. GCC on macOS
+   can lower __thread to emutls, which has no such descriptor. */
+#elif defined(__APPLE__) && defined(__aarch64__) && defined(__clang__) && !defined(VU_NO_FTL) && \
     !(defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF))
 #define VU_FTL_ON 1
 /* (the constructor's check: read every time) */
@@ -3053,6 +3061,14 @@ static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
     v = __builtin_bswap64(v);
     return n >= 8 ? v : v & ~(UINT64_MAX >> (8 * n));
 }
+/* Candidate bucket only. The exact length and bytes decide a match. */
+static VU_AINL unsigned vu_word_bucket(const vu_str *s, unsigned mask) {
+    uint64_t n = (uint64_t)s->len;
+    const uint8_t *p = s->data;
+    if (!n) return 0;
+    return (unsigned)(n * 619 + p[0] * 41 + p[n / 2] * 17 + p[n - 1] * 97) & mask;
+}
+
 /* s == "text": n and the bytes at q are constants, so once inlined this is the length test and one or
    two loads of s compared with numbers the C compiler works out (memcmp for literals over 16 bytes). */
 static VU_AINL bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
@@ -4341,6 +4357,22 @@ static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t star
     if (start > s->len) return -1;
     if (sub->len == 0) return start;
     if (sub->len > s->len - start) return -1;
+    /* Repeated find(sub, pos) often stops near pos. For short needles test
+       the first, middle and last bytes together without ranking the needle
+       on every call. Limit this to 1024 starts: rare bytes win on sparse
+       matches. Keep the overlap so a match can straddle the boundary. */
+    if (sub->len >= 3 && sub->len <= 16 && s->len - start >= 80) {
+        size_t m = (size_t)sub->len, n = (size_t)(s->len - start);
+        const uint8_t *h = s->data + start, *q = sub->data;
+        if (h[0] == q[0] && vu_mem_eq(h, q, m)) return start;
+        if (m == 3 || q[0] != q[m - 1] || q[0] != q[m / 2]) {
+            size_t k = n < 1024 + m - 1 ? n : 1024 + m - 1;
+            const uint8_t *hit = vu_memmem3(h, k, q, m, m / 2, h);
+            if (hit) return (int64_t)(hit - s->data);
+            if (n == k) return -1;
+            start += 1024;
+        }
+    }
     const void *p = vu_memmem(s->data + start, (size_t)(s->len - start), sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
@@ -5791,8 +5823,11 @@ static void vu_pick_finish(vu_pick *s, void *base, int64_t n, size_t sz) {
     free(s->heap);
 }
 
+static inline int64_t vu_page_end(int64_t offset, int64_t width) {
+    return (uint64_t)offset <= (uint64_t)(4096 - width) ? offset + width : 0;
+}
 static void vu_sort_prefix(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev, int64_t k) {
-    if (k < 1 || k > 256 || n < 16*k) {
+    if (k < 1 || k > 4096 || n < 16*k) {
         vu_sort_key_num(base, n, sz, key, ctx, rev);
         return;
     }

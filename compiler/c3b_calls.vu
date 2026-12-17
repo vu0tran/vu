@@ -1869,35 +1869,53 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "swap": return b_swap(&g, e)
   return die_ct(g, e.line, "internal error: unknown built-in " + n)
 
+# Compact split pieces. With a proven bound, read exactly the prefix
+# needed by the caller and use a small local array when the frame permits.
+fn span_split(var g: G, e: Node, n: Str, buf: Str, limit: Int) -> CT:
+  let tp = place(&g, e.kids[1].kids[0])
+  if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
+  if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
+  read_check(g, tp, e.line)
+  let ns = 2 if n == "spans__make" else 3
+  var before = ""
+  var after = ""
+  var sep = "NULL"
+  if e.kids.len > ns:
+    let sv = value(&g, e.kids[e.kids.len - 1].kids[0], "Str")
+    let sn = tmp(&g)
+    before = "vu_str " + sn + " = " + sv.code + "; "
+    after = "drop_Str(&" + sn + "); "
+    sep = "&" + sn
+  if n == "spans__hi":
+    let x = value(&g, e.kids[2].kids[0], "Int")
+    let call = "vu_span_hi(&(" + tp.code + "), " + sep + ", " + x.code + ")"
+    if sep == "NULL": return CT(call, "Int")
+    let end = tmp(&g)
+    return CT("({{ " + before + "int64_t " + end + " = " + call + "; " + after + end + "; }})", "Int")
+  let lt = reg(&g, "[Int]")
+  let r = tmp(&g)
+  var test = ""
+  if limit > 0:
+    test = r + ".len < {limit} && "
+    split_note(&g, e.line, limit)
+  var init = "{{0}}"
+  let item = "vu_span_pack(" + r + "s, " + r + "c)"
+  var append = "vu_push_" + mg(g, lt) + "(&" + r + ", " + item + "); "
+  if buf != "":
+    init = "{{ " + buf + ", 0, {limit} }}"
+    append = buf + "[" + r + ".len++] = " + item + "; "
+  var pos = "vu_wsit " + r + "p = VU_WSIT_INIT; "
+  var step = "vu_ws_next(&" + r + "p, " + r + "s, &" + r + "c)"
+  if sep != "NULL":
+    pos = "int64_t " + r + "p = 0; "
+    step = "vu_split_view(" + r + "s, " + sep + ", &" + r + "p, &" + r + "c, {lnc(e.line)})"
+  return CT("({{ " + before + ct(g, lt) + " " + r + " = " + init + "; vu_str *" + r + "s = &(" + tp.code + "); " + pos + "vu_str " + r + "c; while (" + test + step + ") " + append + after + r + "; }})", lt)
+
 # A parallel map's pieces (parmap_wrap in c1_front.vu; vu_pm_* in the runtime).
 fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
   # (a split's pieces as their places in the text: spl_inline in c5_build.vu, vu_span_* in the runtime)
-  if n == "spans__make" or n == "spans__hi":
-    let tp = place(&g, e.kids[1].kids[0])
-    # (the messages the split as written gave: a helper's, written in place, as at its call)
-    if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
-    if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
-    read_check(g, tp, e.line)
-    let last = e.kids.len - 1
-    var sep = "NULL"
-    let ns = 2 if n == "spans__make" else 3
-    if e.kids.len > ns:
-      let sv = value(&g, e.kids[last].kids[0], "Str")
-      let sn = tmp(&g)
-      sep = sn
-      if n == "spans__hi":
-        let x = value(&g, e.kids[2].kids[0], "Int")
-        return CT("({{ vu_str " + sn + " = " + sv.code + "; int64_t " + sn + "h = vu_span_hi(&(" + tp.code + "), &" + sn + ", " + x.code + "); drop_Str(&" + sn + "); " + sn + "h; }})", "Int")
-      let lt = reg(&g, "[Int]")
-      let r = tmp(&g)
-      return CT("({{ vu_str " + sn + " = " + sv.code + "; " + ct(g, lt) + " " + r + " = {{0}}; vu_str *" + r + "s = &(" + tp.code + "); int64_t " + r + "p = 0; vu_str " + r + "c; while (vu_split_view(" + r + "s, &" + sn + ", &" + r + "p, &" + r + "c, {lnc(e.line)})) vu_push_" + mg(g, lt) + "(&" + r + ", vu_span_pack(" + r + "s, " + r + "c)); drop_Str(&" + sn + "); " + r + "; }})", lt)
-    if n == "spans__hi":
-      let x = value(&g, e.kids[2].kids[0], "Int")
-      return CT("vu_span_hi(&(" + tp.code + "), NULL, " + x.code + ")", "Int")
-    let lt = reg(&g, "[Int]")
-    let r = tmp(&g)
-    return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; vu_str *" + r + "s = &(" + tp.code + "); vu_wsit " + r + "p = VU_WSIT_INIT; vu_str " + r + "c; while (vu_ws_next(&" + r + "p, " + r + "s, &" + r + "c)) vu_push_" + mg(g, lt) + "(&" + r + ", vu_span_pack(" + r + "s, " + r + "c)); " + r + "; }})", lt)
+  if n == "spans__make" or n == "spans__hi": return span_split(&g, e, n, "", 0)
   if n == "spans__lo":
     let x = value(&g, e.kids[1].kids[0], "Int")
     return CT("vu_span_lo(" + x.code + ")", "Int")
@@ -2318,6 +2336,8 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
       return CT("({{ vu_fn " + fv + " = " + code + "; (void)" + fv + "; vu_sort_key_strf((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), " + off + ", " + rev + "); }})", "~void")
   var sorter = "vu_sort_key_num"
   if f.ret != "Str" and e.id in g.sort_keep and is_copy(g, et):
+    if g.sort_keep[e.id].startswith("vu_page_end("):
+      opt_note(&g, e.line, "sort a bounded page while preserving the list length")
     sorter = "vu_sort_prefix"
     return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ", {g.sort_keep[e.id]});" + drop + " }})", "~void")
   if f.ret == "Str": sorter = "vu_sort_key_str"

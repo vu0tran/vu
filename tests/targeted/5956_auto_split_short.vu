@@ -1,0 +1,8 @@
+# attack: an unguarded field of a short line reports the real count
+# expect: panic index 4 out of bounds for a list of length 3
+fn field(s: Str) -> Str:
+  let pieces = s.split("::")
+  return pieces[4]
+
+fn main():
+  print(field("a::::b"))

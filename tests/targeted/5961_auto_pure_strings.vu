@@ -1,0 +1,38 @@
+# attack: repeated pure string transforms, per-pass resets after continue, escaping results, skipped branches and early return
+# expect: output 102 HELLO_WORLD|ONE|Y__Z|A0B 97 0 STRASSE 0
+fn normalize(s: Str) -> Str:
+  return s.lower().replace("-", "_").upper()
+
+fn guarded(s: Str) -> Str:
+  if s == "": panic("unexpected call")
+  return s.upper()
+
+fn seen(s: Str, n: Int) -> Int:
+  var score = 0
+  for j in 0..n:
+    if j > 0: score += normalize(s).len + j % 3
+  return score
+
+fn early(s: Str) -> Str:
+  for i in 0..3:
+    if i == 2: return normalize(s)
+  return ""
+
+fn lazy(s: Str, flag: Bool) -> Int:
+  var result = 0
+  for i in 0..3:
+    if flag: result += guarded(s).len
+  return result
+
+fn main():
+  let words = ["Hello-World", "straße", "ONE", "x", "y--Z", "İ", "a\0B"]
+  var saved: [Str] = []
+  var score = 0
+  for i in 0..words.len:
+    let word = words[i]
+    if i == 1: continue
+    score += normalize(word).len
+    if i % 2 == 0: saved.push(normalize(word))
+    if normalize(word) == "ONE": score += 77
+  let result = "|".join(saved).replace("\0","0")
+  print("{score} {result} {seen(words[0], 9)} {seen(words[0], 0)} {early(words[1])} {lazy("",false)}")

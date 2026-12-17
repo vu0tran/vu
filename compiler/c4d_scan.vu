@@ -924,6 +924,65 @@ fn rank_need(n: Node, xs: Str, bound: Str, cap: Int, ctr: Str, limit: Int) -> In
     need = max(need, amount)
   return need
 
+# A page of a locally sorted list. The full length is still visible.
+# The only permitted element reads use the page loop's own counter.
+fn page_limit(g: G, n: Node, xs: Str) -> Str:
+  if n.k != "range" or n.flag or n.flag2 or n.kids.len != 3 or n.name == "_": return ""
+  let lo = n.kids[0]
+  let hi = n.kids[1]
+  if hi.k != "call" or hi.kids.len != 3 or not nl_is(hi.kids[0], "min"): return ""
+  if "min" in g.fns or "min" in g.gfn_nodes or lookup(g, "min") >= 0: return ""
+  for j in 1..3:
+    if hi.kids[j].k != "arg" or hi.kids[j].flag or hi.kids[j].kids.len != 1: return ""
+  var j = 1
+  if rank_length(hi.kids[1].kids[0], xs): j = 2
+  elif not rank_length(hi.kids[2].kids[0], xs): return ""
+  let limit = hi.kids[j].kids[0]
+  if bulk_num(lo, 0) and limit.k == "int" and not limit.big and limit.ival > 0 and limit.ival <= 1024: return "{limit.ival}"
+  if lo.k != "name" or limit.k != "bin" or limit.op != "+" or not nl_is(limit.kids[0], lo.name): return ""
+  let width = limit.kids[1]
+  if width.k != "int" or width.big or width.ival < 1 or width.ival > 1024: return ""
+  let lv = bulk_var(g, lo, "Int", false)
+  if lv == "" or g.vars[lookup(g, lo.name)].mutable: return ""
+  # The original checked addition stays in the loop header. In particular,
+  # a guarded page with an offset of INT64_MAX may never reach it.
+  return "vu_page_end(" + lv + ", {width.ival})"
+
+fn page_reads(g: G, n: Node, xs: Str, ctr: Str, var limit: Str) -> Bool:
+  if rank_length(n, xs): return true
+  if n.k == "name": return n.name != xs
+  if n.k == "ref" or n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return not mentions(n, xs)
+  if n.k == "assign" and mentions(n.kids[0], xs): return false
+  if n.k == "index" and nl_is(n.kids[0], xs): return ctr != "" and nl_is(n.kids[1], ctr)
+  if not mentions(n, xs): return true
+  # The serial arm is the original source. Other arms are the compiler's
+  # chunked copies of exactly this range.
+  if n.k == "if" and n.op == "parmap" and n.kids.len == 3:
+    return page_reads(g, n.kids[1], xs, ctr, &limit)
+  if n.k == "range":
+    if limit != "": return false
+    limit = page_limit(g, n, xs)
+    if limit == "": return false
+    return page_reads(g, n.kids[2], xs, n.name, &limit)
+  if n.k == "each" or n.k == "while": return false
+  if ctr != "" and n.k == "let" and n.name == ctr: return false
+  for kid in n.kids:
+    if not page_reads(g, kid, xs, ctr, &limit): return false
+  return true
+
+fn rank_page(g: G, b: Node, i: Int, xs: Str) -> Str:
+  let v = lookup(g, xs)
+  if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return ""
+  var local = false
+  for j in 0..i:
+    let s = b.kids[j]
+    if s.k == "let" and s.flag and s.name == xs and s.line == g.vars[v].line: local = true
+  if not local: return ""
+  var limit = ""
+  for j in i + 1..b.kids.len:
+    if not page_reads(g, b.kids[j], xs, "", &limit): return ""
+  return limit
+
 fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
   let v = lookup(g, xs)
   if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return 0

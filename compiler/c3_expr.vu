@@ -534,7 +534,10 @@ fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
 
 # Read e without taking ownership (the first half of with_borrow).
 fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:
+  let prev = g.ph_read
+  if e.k == "call" and g.ph_at.len > 0: g.ph_read = e.id
   let r = gen(&g, e, expect)
+  g.ph_read = prev
   if r.p.ok and effects(&g, e):
     let pv = tmp(&g)
     return Bw(1, "(*" + pv + ")", r.ty, r.code, pv, copy_place(r.p))
@@ -852,6 +855,62 @@ fn str_fold(var g: G, e: Node) -> Node:
   return s
 
 # Str + Str (a new string) and string comparisons, without taking ownership of either side.
+# Adjacent comparisons can read the bytes that lower/upper would make.
+# Only borrow simple receivers and bounds, with neither operand able to
+# move or modify the other. User methods with the same spelling stay calls.
+fn case_place(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k != "field" or e.kids.len != 1: return false
+  return case_place(e.kids[0])
+
+fn case_shape(n: Node) -> Bool:
+  if n.k != "call" or n.kids.len != 1: return false
+  let m = n.kids[0]
+  if m.k != "field" or m.kids.len != 1 or (m.name != "lower" and m.name != "upper"): return false
+  let recv = m.kids[0]
+  if recv.k != "slice": return case_place(recv)
+  if recv.kids.len == 0 or not case_place(recv.kids[0]): return false
+  for i in 1..recv.kids.len:
+    if recv.kids[i].k != "int" and not case_place(recv.kids[i]): return false
+  return true
+
+fn case_compare(var g: G, e: Node) -> CT:
+  if g.lex_tmp != "" and e.id == g.lex_eq_id: return CT("", "")
+  let left = case_shape(e.kids[0])
+  let right = case_shape(e.kids[1])
+  if not left and not right: return CT("", "")
+  let i = 0 if left else 1
+  let m = e.kids[i].kids[0]
+  let recv = m.kids[0]
+  if probe_type(&g, recv) != "Str": return CT("", "")
+  let other = e.kids[1-i]
+  let both = left and right
+  let literal = other.k == "str" and all_text(other)
+  if literal and recv.k == "name": return CT("", "")
+  if both:
+    if probe_type(&g, other.kids[0].kids[0]) != "Str": return CT("", "")
+  elif not literal and (not case_place(other) or probe_type(&g, other) != "Str"): return CT("", "")
+  g.uses_case = true
+  slice_view_ok(&g, recv, e)
+  let a = bw_begin(&g, recv, "")
+  let neg = "!" if e.op == "!=" else ""
+  let up = "1" if m.name == "upper" else "0"
+  let args1 = "(&(" + a.code + "), " + up + ", "
+  opt_note(&g, e.line, "compare mapped case without building a string")
+  if literal:
+    let lit = text_of(other)
+    return bw_end(&g, recv, a, neg + "vu_case_eq_lit" + args1 + cstr(lit) + ", {lit.len})", "Bool")
+  if both:
+    let recv2 = other.kids[0].kids[0]
+    slice_view_ok(&g, recv2, e)
+    let b = bw_begin(&g, recv2, "")
+    let up2 = "1" if other.kids[0].name == "upper" else "0"
+    let inner = bw_end(&g, recv2, b, neg + "vu_case_pair" + args1 + "&(" + b.code + "), " + up2 + ")", "Bool")
+    return bw_end(&g, recv, a, inner.code, inner.ty)
+  let b = bw_begin(&g, other, "")
+  let inner = bw_end(&g, other, b, neg + "vu_case_equal" + args1 + "&(" + b.code + "))", "Bool")
+  return bw_end(&g, recv, a, inner.code, inner.ty)
+
 fn str_op(var g: G, e: Node) -> CT:
   let seeded = g.str_seed != "" and e.id == g.str_seed_id
   if e.op == "+" and not seeded and fixed_text(g, e):
@@ -917,6 +976,9 @@ fn str_op(var g: G, e: Node) -> CT:
       let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op == "==" or e.op == "!=":
+    if not g.workload_off and not g.lean and (e.kids[0].k == "call" or e.kids[1].k == "call"):
+      let ce = case_compare(&g, e)
+      if ce.ty != "": return ce
     # s == "text": compared with the literal's bytes as constants (vu_str_eq_lit, inlined: the length,
     # then one or two loads), without a Str for the literal
     var li = -1
@@ -997,6 +1059,9 @@ fn g_un(var g: G, e: Node, expect: Str) -> CT:
     let c = value(&g, e.kids[0], ex)
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "can't negate a " + tn(c.ty))
     if c.ty == "Int":
+      # A nonnegative Int literal is never INT64_MIN. Leave its source
+      # line out of the generated code, including in copied defaults.
+      if e.kids[0].k == "int" and e.kids[0].ival >= 0: return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.plain_idx.get(e.id, "") == "#": return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.spec: return CT("vu_vf_neg(" + c.code + ", " + g.spec_flag + ")", c.ty)
       rep_check(&g, e.line, "'-' overflow")
@@ -2186,10 +2251,14 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   var fname = ""
   if lt == "Int" and res == "Int": fname = int_op(op)
   elif lt == "Byte" and res == "Byte": fname = byte_op(op)
-  # a shift by x & c (c < 64) can't be out of range: no check
-  let sm = mask_of(e.kids[1])
+  # A constant shift count or a small mask needs no dynamic check.
+  # Promote even a small C literal to 64 bits before shifting it.
+  let shift = e.kids[1]
+  let sm = shift.ival if shift.k == "int" and not shift.big else mask_of(shift)
   if lt == "Int" and sm >= 0 and sm < 64:
-    if op == ">>": fname = ""
+    if op == ">>":
+      fname = ""
+      l = "((int64_t)" + l + ")"
     elif op == "<<":
       fname = ""
       l = "(int64_t)((uint64_t)" + l

@@ -89,6 +89,53 @@ The two larger grouped sums here still lose to C.
 | topk | 3000000 | 1 | 46.33 | 6.63 | 12.41 |
 | topk | 3000000 | 2 | 46.11 | 7.08 | 12.47 |
 
+## Request handling and tool operations
+
+`compare_services.py` checks identical results before accepting each timing.
+The six kernels in `services.vu` and `services.rs` use the same inputs.
+Rust uses a lazy split iterator, a pattern match for keywords, and a stable
+key sort. Each language calls the project name helper inside the loop.
+The project name and iteration counts come from the command line.
+
+To compare compiler revisions, set `BEFORE` to the previous compiler's
+absolute path. Without it, the comparison uses the current compiler with
+`VU_WORKLOAD=off`, which also disables older optimizations. From the repo root
+
+```sh
+export BEFORE=/path/to/previous/compiler/vuc
+ROUNDS=21 python3 bench/automatic/compare_services.py
+VU_THREADS=1 OMP_NUM_THREADS=1 ROUNDS=21 python3 bench/automatic/compare_services.py
+```
+
+Medians in milliseconds on a 10-core Apple M1 Max, macOS arm64, Apple
+Clang 21, Rust 1.85 with `-O -C target-cpu=native -C codegen-units=1`.
+The baseline here is Vu at `020c16852`. Each binary ran once to warm up
+and then 21 times, rotating which ran first. Timing includes process startup.
+The two default Vu builds can use all cores. The Rust program uses one.
+The single-worker columns give a separate comparison at equal thread counts.
+
+| Operation | Iterations | Previous Vu | Vu | Rust | Previous Vu, 1 worker | Vu, 1 worker | Rust, 1 worker |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Match a lowercased header name | 3,000,000 | 6.99 | 6.38 | 99.71 | 35.34 | 25.35 | 101.12 |
+| Read the first and third log fields | 1,500,000 | 18.61 | 5.58 | 32.99 | 107.11 | 13.76 | 31.95 |
+| Classify keywords | 24,000,000 | 15.66 | 12.64 | 64.72 | 85.17 | 59.52 | 65.15 |
+| Compare a normalized project name | 1,500,000 | 12.88 | 4.36 | 96.90 | 41.62 | 4.13 | 93.44 |
+| Reinitialize a scratch list | 150,000 | 53.59 | 52.33 | 114.77 | 53.57 | 52.23 | 114.75 |
+| Get a page of 50 out of 50,000 hits | 50 | 7.41 | 5.34 | 36.43 | 20.80 | 10.66 | 36.25 |
+
+The small repeated sets of strings fit in cache. These timings measure
+specific operations. Server throughput, linter runtime on a project and
+performance against hand-tuned implementations require separate tests.
+
+A separate headless Mosaic comparison used 120,000 generated file entries,
+25 alternating rounds and a version of `mosaic/bench.py` that compared
+every response byte. The application source was unchanged. With the
+string and bounded search optimizations, seven distinct queries went
+from 10.42 to 7.35 ms and nine incremental queries from 21.38 to 20.16 ms.
+Four navigation round trips went from 3.25 to 3.27 ms. The combined median
+went from 227.71 to 220.78 ms. Scanning the filesystem accounted for most
+of this time and varied widely. Treat the combined difference as noisy.
+
 ## What runs automatically
 
 Ordinary builds already choose native CPU settings, bit packing by

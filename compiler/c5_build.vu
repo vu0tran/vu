@@ -670,6 +670,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
+    elif not g.lean and not g.workload_off and not g.c_off and not g.fails and word_classifier(node.kids[1], params, ret):
+      sig = "static VU_WORD_INLINE " + sig[7..sig.len]
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
@@ -9137,18 +9139,36 @@ fn cpu_key(fs: Fs, os: Os, flags: [Str]) -> Str:
   if cpu == "": cpu = (os.output(["sysctl", "-n", "machdep.cpu.brand_string", "hw.optional.arm64"]) else "") + ""
   return cpu
 
-# How deep the C's brackets nest (strings and characters included: an upper bound).
 fn mac_host(fs: Fs) -> Bool:
   return fs.exists("/System/Library/CoreServices/SystemVersion.plist")
 
+# Count C tokens. A large embedded string or comment can contain hundreds
+# of opening or closing brackets that the C parser will never see.
 fn nesting(c: Str) -> Int:
   var d = 0
   var most = 0
-  for b in bytes(c):
-    if b == '(' or b == '[' or b == '{':
+  var i = 0
+  while i < c.len:
+    let b = c[i]
+    i += 1
+    if b == '"' or b == '\'':
+      while i < c.len:
+        let x = c[i]
+        i += 1
+        if x == b: break
+        if x == '\\': i += 1
+    elif b == '/' and i < c.len and c[i] == '*':
+      let end = c.find("*/", i + 1)
+      if end < 0: break
+      i = end + 2
+    elif b == '/' and i < c.len and c[i] == '/':
+      let end = c.find("\n", i + 1)
+      if end < 0: break
+      i = end + 1
+    elif b == '(' or b == '[' or b == '{':
       d += 1
       if d > most: most = d
-    elif b == ')' or b == ']' or b == '}': d -= 1
+    elif (b == ')' or b == ']' or b == '}') and d > 0: d -= 1
   return most
 
 # ---- split builds
@@ -9161,7 +9181,7 @@ fn shq(s: Str) -> Str:
 # first #line names, in order, and cut into parts of about 6,000 lines of C (on bench/rebuild,
 # 3,000 made the first build 18% slower and a rebuild 13% faster). A change to one function then
 # changes only its part's C.
-fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
+fn split_parts(csrc: Str, size: Int, hot: {Str: Int}, pack: Bool) -> [[Str]]:
   # (each function's text, as the part's C has it: followed by a newline)
   # (the whole C split, its pieces read in place, and the first, the C before the functions, skipped)
   # (the functions in hot, edited lately (sp_hot), in a part of their own, the last)
@@ -9198,9 +9218,9 @@ fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
   # ran 1.2% more instructions: kept as they were, a build with nothing edited lately is the same as
   # before.)
   var parts: [[Str]] = []
+  var cur: [Str] = []
+  var n = 0
   for k in 0..groups.len:
-    var cur: [Str] = []
-    var n = 0
     for j in 0..groups[k].len:
       var f = ""
       swap(&f, &groups[k][j])
@@ -9220,7 +9240,15 @@ fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
           swap(&done, &cur)
           parts.push(done)
         n = 0
-    if cur.len > 0: parts.push(cur)
+    # GCC writes debug information for the shared types in every object.
+    # On large debug builds fill a part across small modules, with a cut
+    # every 16 modules so an edit cannot move all the later boundaries.
+    if not pack or (k + 1) % 16 == 0 or k + 1 == groups.len:
+      if cur.len > 0:
+        var tail: [Str] = []
+        swap(&tail, &cur)
+        parts.push(tail)
+      n = 0
   if hotp.len > 0: parts.push(hotp)
   return parts
 
@@ -10086,6 +10114,15 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # (VU_SPLIT_LINES: the parts' size, for tests that want several parts of a small program)
   let sl = int(os.env("VU_SPLIT_LINES")) else 0
   if sl > 0: size = sl
+  let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
+  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
+  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+  var gcc = false
+  if not is_clang and (cc0 == "cc" or cc0.startswith("gcc") or cc0.endswith("-gcc")) and csrc.len > 1000000:
+    let version = os.output([cflags[0] + "", "--version"]) else ""
+    gcc = version.find("Free Software Foundation", 0) >= 0
+  let pack = gcc and not opt and head.len >= 1000000 and csrc.len >= 4000000
+  if pack and sl <= 0: size = 48000 if head.len >= 4000000 else 24000
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
   var abs = path + ""
@@ -10106,7 +10143,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     hot = sp_hot(fs, slot, hot_id, sums, size)
   # (an extern function's body calls the glue, which part 0 alone includes: it goes in part 0)
   var lists: [[Str]] = [[]]
-  var cut = split_parts(csrc, size, hot)
+  var cut = split_parts(csrc, size, hot, pack)
   # (the tried copies, VU_FNI, static inline: in each part that calls them (split_link), or in the header
   # for every part when the parts aren't linked)
   let linking = os.env("VU_SPLIT_LINK") != "off"
@@ -10172,11 +10209,8 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # part 0, instead of parsed by each. Made, when it isn't kept yet, by the jobs' driver below while
   # part 0 (which includes the header itself) already compiles; a part's job takes the header as it
   # is (-include) if it couldn't be made. Either way the part's C and its object are the same.
-  let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
   var pch_job = false
-  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
-  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
   if is_clang and parts.len > 0:
     pch = slot + "/head-" + hkey[0..24] + ".pch"
     if not fs.exists(pch):
@@ -10236,6 +10270,17 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     # over the compiler's and vgolint's parts, whose long string literals made bytes overstate some)
     job_size.push(made[i].lines * 1000000 + i)
     jobs += 1
+  # GCC looks for head.h.gch next to the #include. Make it in this
+  # build's private directory only when many parts actually need compiling.
+  # Failed or unsupported precompilation falls back to the original header.
+  if gcc and jobs >= 8 and os.env("VU_SYS_PCH") != "off":
+    let ph = pdir + "/head.h"
+    var pc = ""
+    for a in cflags:
+      if not a.startswith("-l") and not a.startswith("-L"): pc += shq(a) + " "
+    pc += "-DVU_PART -c -x c-header " + shq(ph) + " -o " + shq(ph + ".tmp") + " && mv " + shq(ph + ".tmp") + " " + shq(ph + ".gch") + " || rm -f " + shq(ph + ".tmp")
+    fs.write(pdir + "/pch.sh", pc + "\n") else 0
+    pch_job = true
   var rc = 0
   if jobs > 0 or job0:
     # (the biggest parts first: a big part started last, after the pool had drained the small ones, was
@@ -11246,8 +11291,8 @@ fn main(fs: Fs, os: Os):
   if cc == "":
     cc = "cc"
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
-    # gcc (bench/rebuild). (Not for par loops, whose OpenMP clang may lack, or the sanitizers.)
-    if quick and not uses_par and not san and not san_pool and not tsan and not wasm and not lib:
+    # gcc (bench/rebuild). The built-in thread pool needs no OpenMP.
+    if quick and not (uses_par and use_omp) and not san and not san_pool and not tsan and not wasm and not lib:
       if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
     # An optimized build on Linux uses clang too when it's there: its code ran faster on most
     # programs (x86-64 and arm64: the compiler 6-12%, vlint 6-9%, n-body 12-42%; binarytrees 2-4%

@@ -553,6 +553,20 @@ if command -v clang >/dev/null 2>&1; then
   [ "$out" = "42" ] && grep -q -- '-O1' "$work/clang.log"; check "run: a quick build without CC uses clang from PATH" $? "out=[$out] log=$(cat "$work/clang.log")"
   out=$(env -u CC PATH="$work/p1:/usr/bin:/bin" VU_RUN_CACHE=off $VU run "$work/ok.vu" 2>&1)
   [ "$out" = "42" ]; check "run: a folder named clang on PATH isn't taken for clang" $? "out=[$out]"
+  # Brackets in a string do not consume the C parser's stack. A
+  # thread-pool loop needs pthreads, not a system OpenMP installation.
+  python3 - "$work/clang-par.vu" <<'PY'
+import sys
+with open(sys.argv[1], 'w') as f:
+    print('fn main():', file=f)
+    print('  var a = [0] * 10', file=f)
+    print('  par for i in 0..10: a[i] = i', file=f)
+    print('  let left = "' + '(' * 260 + '"', file=f)
+    print('  print("{a[9]} {left.len}")', file=f)
+PY
+  : > "$work/clang.log"
+  out=$(env -u CC PATH="$work/p2:$PATH" VU_RUN_CACHE=off VU_PAR_OMP=0 "$VU" run "$work/clang-par.vu" 2>&1)
+  [ "$out" = "9 260" ] && grep -q -- '-DVU_PAR' "$work/clang.log"; check "run: clang compiles pool loops despite brackets in a string" $? "out=[$out] log=$(cat "$work/clang.log")"
 fi
 # macOS: a program's C library functions are bound to the libraries that define them (libsystem_c...),
 # not looked up through libSystem at every launch, with VU_SYSLIBS=1 (Round 23C); by default, and with CC, libSystem

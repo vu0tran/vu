@@ -93,8 +93,42 @@ scheduling depends on runtime measurements.
 When a range loop pushes onto a local Int list, resets a local sum to zero and adds each
 element in order, the compiler can reuse the previous prefix. Only new entries need checked
 addition. The first sum includes preexisting elements. Other mutations or references in the
-outer loop disable this transformation. Set `VU_WORKLOAD=off` at build time to compare
-without this optimization and the single-use split optimization.
+outer loop disable this transformation.
+
+**Only the fields you read.** In an optimized build, a function like
+
+```vu
+fn status(line: Str) -> Str:
+  let fields = line.split("|")
+  if fields.len < 3: return "missing"
+  return fields[2]
+```
+
+can stop at the third field. Testing `fields.len == 3` needs a fourth field to tell
+whether the record continues. An exact length, a dynamic index or a use of the whole
+list keeps the complete split. The same rules apply to whitespace. Empty separators
+and out-of-range indices retain their errors. Comparing `s.lower()` with another
+string can compare the mapped bytes directly, including case mappings that expand
+one character into several. A series of literal string guards that leave the block
+can share a switch. Even when two guards contain the same word, the first match wins.
+
+**Pure calls inside loops.** If a function such as `fn key(s: Str) -> Str` returns
+`s.lower().replace("-", "_")` with no visible effects, a loop can reuse its result
+for unchanged arguments. The first evaluation stays where the source calls it.
+A skipped branch or a loop with no iterations does no work. Repeated calls on a
+loop variable can share a result within one iteration. A string kept beyond that
+iteration has its own storage. Temporary lists initialized with a repeated scalar
+can reuse their buffer if they stay local. Every element is initialized again.
+
+**A page of sorted results.** Sorting by a numeric key and reading only
+`for i in offset..min(offset + 50, rows.len)` can select the first
+`offset + 50` rows in stable order. The offset must be fixed, the rows copyable,
+and the page the only reader of elements. The list length stays the same.
+A large or late page uses the ordinary full sort. Checked arithmetic in the
+loop header still runs only when the loop is reached.
+
+Set `VU_WORKLOAD=off` at build time to compare without these compiler rewrites.
+Runtime string search and the C compiler's own optimizations remain active.
 
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
@@ -2260,8 +2294,9 @@ both automatic caches. An explicit `VU_CACHE` selects a separate cache.
 Explicit `--pgo` and `--memo-train` still run the training commands you
 supply.
 
-Quick builds (`vu run`, `vu build --debug`) use clang when it's installed and `CC` isn't set: it
-compiles Vu's C about 3 times as fast as gcc. A build of a big program (more than about 6,000 lines
+Quick builds (`vu run`, `vu build --debug`) prefer clang when available unless
+`CC` is set or the build needs another toolchain. Parallel loops using Vu's
+thread pool can use clang without OpenMP. A build of a big program (more than about 6,000 lines
 of C in its functions) is split: its functions are compiled as several C files, as many at once as
 there are cores, and each one's object file is kept (in `~/.cache/vu/parts`), so a rebuild after an
 edit compiles only the part that changed. On a 20,000-line program, an edit and `vu run` takes
@@ -2278,7 +2313,10 @@ own, so editing the same function again compiles only that part. `VU_SPLIT=off` 
 `VU_SPLIT=always` splits any program.
 A program built as one file with clang reads the system headers from a precompiled header made once
 per set of C compiler options (in `~/.cache/vu/pch`, at most 8): the same binary, about 0.06 s less per
-build. `VU_SYS_PCH=off` goes without.
+build. On a large GCC debug build the compiler can group small modules into
+fewer parts. When at least eight parts need rebuilding, GCC can also precompile
+their common header privately for that build. If that fails, the parts use the
+ordinary header. `VU_SYS_PCH=off` disables these precompiled system headers.
 
 - **`vu fmt`**: blocks indented 2 spaces per level, one space around binary operators and after
   commas and colons, none inside brackets or before a call's `(`, and runs of blank lines down to

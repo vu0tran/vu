@@ -225,6 +225,7 @@ type G:
   pm_off: Bool = false          # VU_PARMAP=off: every parallel map runs as written (for measuring)
   pm_pick: {Int: Bool} = {}     # s_parmap: each parallel map's wrapper id -> whether its chunks were compiled
   pm_prev: {Int: Bool} = {}     # ... as the first pass picked them (the struct-of-arrays pass follows it)
+  line_notes: {Int: Str} = {}   # work avoided outside a loop
   pm_notes: {Int: Str} = {}     # vu check --checks: whether the map or filter on a line runs on threads, and why not (s_parmap)
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   prefix_sums: {Int: Str} = {}   # inner each id -> local C prefix state
@@ -233,7 +234,8 @@ type G:
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
   row_push: {Int: Str} = {}   # call id -> destination for a single-consumer record stream
-  sort_keep: {Int: Int} = {}   # numeric key sort with only a bounded prefix observed
+  word_cases: {Int: Str} = {}   # one literal dispatch across adjacent guards
+  sort_keep: {Int: Str} = {}   # numeric key sort with only a bounded prefix observed
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
@@ -414,6 +416,7 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
+  split_limit: {Int: Int} = {}   # only a bounded prefix of this split can be observed
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
   lsh_ids: {Int: Bool} = {}     # the s.split() calls of split helpers written in place (lsh_inline): an argument not a Str is reported as at the call
@@ -508,6 +511,7 @@ type G:
   rl_fns: {Str: Bool} = {}     # recursive functions whose searches a laid-out tree speeds up (tree_layout, c4_stmt.vu)
   rl_used: {Str: Str} = {}     # node type (box name) -> its link fields, for the relayout code made for it
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
+  ph_read: Int = 0   # a cached string used only during a borrow
   ph_pure: {Str: Bool} = {}    # functions whose calls in a loop can be computed once (ph_prepare, c4_stmt.vu)
   ph_at: {Int: Str} = {}       # call node id -> "flag value": its slot (ph_enter)
   ph_pre: {Int: Str} = {}      # statement id -> the slots it empties before it (the start of a pass)

@@ -37,6 +37,32 @@ for mode in ['off', 'default']:
                        env=dict(env, CC='true'), check=True)
         assert (call in emitted.read_text()) == (mode == 'default'), (name, mode)
 
+# Also check that ordinary service and tool code actually takes the
+# intended path. A retained list or changed input must keep the full work.
+for number, call, note in [
+        (5953, 'vu_case_pair(&', 'compare mapped case'),
+        (5954, 'switch (vu_word_bucket(', 'dispatch 20 literal strings'),
+        (5955, 'v_fields.len < 4 && vu_split_view', 'read at most 4 split fields'),
+        (5958, 'vu_page_end(v_offset, 25)', 'sort a bounded page'),
+        (5959, 'vu_page_end(v_offset,', None),
+        (5961, '__attribute__((cleanup(drop_Str)))', 'normalize(...) is pure'),
+        (5962, '__attribute__((cleanup(drop_Str)))', None),
+        (5964, '= vu_refill_L_Float', 'refill a scratch list'),
+        (5965, '= vu_refill_L_Int', None),
+        (5969, '.len < 1 && vu_split_view', 'read at most 1 split field'),
+        (5971, '.len < 3 && vu_ws_next', 'read at most 3 split fields'),
+        (5975, 'VU_FN VU_WORD_INLINE int64_t fn_classify', 'dispatch 12 literal strings')]:
+    path, = (src.parent / 'targeted').glob(f'{number}_*.vu')
+    for mode in ['off', 'on']:
+        out = Path(work) / f'{number}-{mode}.c'
+        result = subprocess.run(VU + ['build', str(path), '--explain', '--emit-c', str(out),
+                                     '-o', str(out) + '.bin'],
+                                env=dict(os.environ, VU_WORKLOAD=mode, CC='true', VU_CACHE=''),
+                                capture_output=True, text=True, check=True)
+        assert (call in out.read_text()) == (mode == 'on' and note is not None), (path, mode, call)
+        if note is not None:
+            assert (note in result.stderr) == (mode == 'on'), (path, mode, result.stderr)
+
 for test, sizes in [(1, [77, 5001]), (2, [1, 4001]), (3, [3, 16, 67]),
                     (4, [64, 1201]), (5, [16, 127, 128, 145, 10277]), (6, [1, 257])]:
     for size in sizes:
@@ -125,4 +151,4 @@ def check_pool(fail):
 
 check_pool(False)
 check_pool(True)
-print('10 passed, 0 failed')
+print('22 passed, 0 failed')

@@ -993,6 +993,8 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
+    if st.k == "if" and not g.lean and not g.workload_off and not g.par_on and not (st.id in g.word_cases):
+      word_dispatch(&g, b, i)
     if (not g.lean or not g.bulk_off) and i + 1 < b.kids.len and st.k == "exprstmt":
       let xs = prefix_receiver(st, "sort")
       if xs != "" and prefix_receiver(b.kids[i + 1], "truncate") == xs:
@@ -1000,10 +1002,14 @@ fn stmts(var g: G, b: Node) -> Bool:
         if tr.kids.len == 2 and tr.kids[1].kids.len == 1:
           let lim = tr.kids[1].kids[0]
           if lim.k == "int" and not lim.big and lim.ival > 0 and lim.ival <= 256:
-            g.sort_keep[st.kids[0].id] = lim.ival
+            g.sort_keep[st.kids[0].id] = "{lim.ival}"
       elif xs != "" and not g.bulk_off and not g.par_on:
         let cap = rank_prefix(g, b, i, xs)
-        if cap > 0: g.sort_keep[st.kids[0].id] = cap
+        if cap > 0: g.sort_keep[st.kids[0].id] = "{cap}"
+        else:
+          let limit = rank_page(g, b, i, xs)
+          if limit != "":
+            g.sort_keep[st.kids[0].id] = limit
     g.rest[g.rest.len - 1].idx = i
     g.rest[g.rest.len - 1].pw = st.k == "if" and st.op == "parmap"
     # (a likely if, a parallel map's choice between the loop as written and its chunks, is an if)
@@ -1011,6 +1017,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     if st.k == "let" and st.flag and split_var_ok(b, i): g.split_vars[st.id] = true
+    if st.k == "let" and not g.workload_off and not g.lean and not g.par_on:
+      let bound = split_prefix(b, i)
+      if bound > 0: g.split_limit[st.id] = bound
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
     var multi = false
@@ -1102,6 +1111,9 @@ fn stmts(var g: G, b: Node) -> Bool:
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
     if guard != "": close(&g)
+    if g.sort_keep.len > 0 and st.k == "exprstmt": g.sort_keep.remove(st.kids[0].id)
+    if g.split_limit.len > 0 and st.k == "let": g.split_limit.remove(st.id)
+    if g.word_cases.len > 0 and st.k == "if": g.word_cases.remove(st.id)
     if pending_sink.dest != "":
       let dst = var_lv(g, lookup(g, pending_sink.dest))
       emit(&g, replace_all(pending_sink.put, "@MAP@", dst))
@@ -2769,7 +2781,12 @@ fn spare_kind(n: Node) -> Str:
   if n.k != "let" or n.kids.len != 1: return ""
   let e = n.kids[0]
   if e.k == "list" and e.kids.len == 0 and n.flag and n.ty.startswith("["): return "list"
-  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids.len == 2 and not n.flag and (n.ty == "" or n.ty == "[Str]"): return "split"
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids.len <= 2 and not n.flag and (n.ty == "" or n.ty == "[Str]"): return "split"
+  if e.k == "bin" and e.op == "*" and e.kids[0].k == "list" and e.kids[0].kids.len == 1 and n.op == "":
+    let x = e.kids[0].kids[0]
+    if x.k == "int" and not x.big and (n.ty == "" or n.ty == "[Int]"): return "[Int]"
+    if x.k == "float" and (n.ty == "" or n.ty == "[Float]"): return "[Float]"
+    if x.k == "bool" and (n.ty == "" or n.ty == "[Bool]"): return "[Bool]"
   if n.ty != "" and n.ty != "Str": return ""
   if e.k == "str":
     if not all_text(e): return "strb"
@@ -2897,6 +2914,9 @@ fn spare_collect(var g: G, body: Node, var ids: [Int]):
     if not ok: continue
     var ty = "Str"
     if kind == "split": ty = "[Str]"
+    if kind.startswith("["):
+      if g.workload_off or g.lean or g.par_on or st.name == "_": continue
+      ty = reg(&g, kind)
     if kind == "list":
       ty = resolve(&g, st.ty, st.line)
       if tkind(g, ty) != "list": continue
@@ -2926,6 +2946,26 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
   spare_note(&g, n)
   return true
 
+# Repeat a scalar into storage owned by this loop. Stack lists and
+# compact numeric representations are selected first. No element with
+# ownership may be held in the buffer between passes.
+fn spare_fill(var g: G, n: Node, ty: Str) -> Bool:
+  let sv = g.spare_lets[n.id]
+  if lookup(g, g.vars[sv].name) != sv: return false
+  let lt = g.vars[sv].ty + ""
+  if ty != "" and ty != lt: return false
+  let e = n.kids[0]
+  let seed = value(&g, e.kids[0].kids[0], inner_of(lt))
+  let count = value(&g, e.kids[1], "Int")
+  let cname = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
+  declare(&g, v)
+  emit(&g, ct(g, lt) + " " + cname + " = vu_refill_" + mg(g, lt) + "(&" + g.vars[sv].cname + ", " + seed.code + ", " + count.code + ", {lnc(e.line)});")
+  g.spare_of[v] = sv
+  spare_note(&g, n)
+  opt_note(&g, n.line, "refill a scratch list between loop passes")
+  return true
+
 fn s_let(var g: G, n: Node) -> Bool:
   if n.op == "take": return take_let(&g, n)
   var ty = ""
@@ -2937,11 +2977,14 @@ fn s_let(var g: G, n: Node) -> Bool:
     let sk = spare_kind(n)
     # (an [Int] kept narrow made fresh on each pass takes the spare too: nl_let)
     if sk == "list" and n.id in g.nl_ok: return nl_let(&g, n)
-    if sk == "list" or sk == "str0":
+    if sk.startswith("["):
+      if not (n.id in g.nl_ok) and not (n.id in g.bits_ok) and spare_fill(&g, n, ty): return false
+    elif sk == "list" or sk == "str0":
       if spare_let(&g, n, ty): return false
     elif sk != "split" and lookup(g, g.vars[g.spare_lets[n.id]].name) == g.spare_lets[n.id]:
       spare = g.spare_lets[n.id]
   if n.id in g.stack_lets and stack_let(&g, n, ty): return false
+  if n.id in g.split_limit and compact_split(n): return bounded_spans(&g, n)
   if e.k == "lambda":
     var lc = g_lambda(&g, e, ty)
     if tkind(g, lc.ty) == "lfn":
@@ -3282,6 +3325,71 @@ fn sv_uses_ok(e: Node, w: Str) -> Bool:
     if not sv_uses_ok(k, w): return false
   return true
 
+# Bound the prefix of a split whose only uses are fixed fields and
+# comparisons of the length against small constants. Keep one field past
+# each constant: every comparison, including == and !=, then stays exact.
+fn split_need(e: Node, w: Str) -> Int:
+  if e.k == "name" and e.name == w: return -1
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], w):
+    let idx = e.kids[1]
+    if idx.k == "int" and not idx.big and idx.ival >= 0 and idx.ival < 16: return idx.ival + 1
+    return -1
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "==" or e.op == "!=" or e.op == "<" or e.op == "<=" or e.op == ">" or e.op == ">="):
+    for i in 0..2:
+      let n = e.kids[1 - i]
+      if rank_length(e.kids[i], w) and n.k == "int" and not n.big and n.ival >= 0 and n.ival < 16:
+        # Distinguish length n from n+1 only when the comparison needs
+        # it. Always read at least once to validate the separator.
+        if i == 0 and (e.op == ">=" or e.op == "<"): return max(1, n.ival)
+        if i == 1 and (e.op == "<=" or e.op == ">"): return max(1, n.ival)
+        return n.ival + 1
+  if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "select" or e.is_par) and mentions_name(e, w): return -1
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return -1
+  var bound = 0
+  for k in e.kids:
+    let n = split_need(k, w)
+    if n < 0: return -1
+    if n > bound: bound = n
+  return bound
+
+fn compact_split(st: Node) -> Bool:
+  let e = st.kids[0]
+  return st.name.startswith("spans__P") and e.k == "call" and e.kids.len >= 2 and nl_is(e.kids[0], "spans__make")
+
+fn split_note(var g: G, line: Int, limit: Int):
+  let unit = "field" if limit == 1 else "fields"
+  opt_note(&g, line, "read at most {limit} split " + unit)
+
+# Compact spans can only be indexed or measured. Their backing array
+# cannot escape, and every index retains the normal bounds check.
+fn bounded_spans(var g: G, n: Node) -> Bool:
+  let limit = g.split_limit[n.id]
+  var buf = ""
+  if g.stack_bytes + 8 * limit <= g.stack_budget:
+    buf = tmp(&g)
+    g.stack_bytes += 8 * limit
+    emit(&g, "int64_t " + buf + "[{limit}];")
+  let value0 = span_split(&g, n.kids[0], "spans__make", buf, limit)
+  let cname = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, value0.ty, cname, "local", false, false, n.line)
+  declare(&g, v)
+  if buf != "": g.stack_vars[v] = true
+  emit(&g, ct(g, value0.ty) + " " + cname + " = " + value0.code + ";")
+  return false
+
+fn split_prefix(b: Node, i: Int) -> Int:
+  let st = b.kids[i]
+  if st.flag or st.kids.len != 1 or st.name == "_": return 0
+  let s = st.kids[0]
+  if s.k != "call" or s.kids.len == 0: return 0
+  if not compact_split(st) and (s.kids[0].k != "field" or s.kids[0].name != "split"): return 0
+  var bound = 0
+  for j in i + 1..b.kids.len:
+    let n = split_need(b.kids[j], st.name)
+    if n < 0: return 0
+    if n > bound: bound = n
+  return bound
+
 # let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
 # nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
 # pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
@@ -3314,9 +3422,14 @@ fn split_let(var g: G, n: Node) -> Bool:
     if lookup(g, g.vars[sv].name) == sv and g.vars[sv].ty == lt:
       spare = sv
       init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
+  var test = ""
+  if n.id in g.split_limit:
+    let limit = g.split_limit[n.id]
+    test = cname + ".len < {limit} && "
+    split_note(&g, n.line, limit)
   # (on whitespace: vu_ws_next, the words a 16-byte block's mask at a time)
-  if sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
-  else: emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  if sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (" + test + "vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  else: emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (" + test + "vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   if spare >= 0:
@@ -4570,6 +4683,94 @@ fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
   return ""
 
+# Consecutive guards over the same string, each leaving the block on a
+# match. A failed guard has no effects. A hit still runs the original body.
+fn word_arm(test: Node, var name: Str, var words: [Str]) -> Bool:
+  if test.k != "bin" or test.kids.len != 2: return false
+  if test.op == "or":
+    if not word_arm(test.kids[0], &name, &words): return false
+    return word_arm(test.kids[1], &name, &words)
+  let lhs = test.kids[0]
+  let rhs = test.kids[1]
+  if lhs.k != "name" or (name != "" and name != lhs.name): return false
+  name = lhs.name + ""
+  if test.op == "==" and rhs.k == "str" and all_text(rhs):
+    words.push(text_of(rhs))
+    return true
+  if test.op != "in" or (rhs.k != "list" and rhs.k != "setlit") or rhs.kids.len == 0: return false
+  for w in rhs.kids:
+    if w.k != "str" or not all_text(w): return false
+    words.push(text_of(w))
+  return true
+
+# A leaf classifier that consists entirely of small literal guards and
+# returns constants. Keep the cap low to limit code growth at call sites.
+fn word_classifier(b: Node, params: [Param], ret: Str) -> Bool:
+  if params.len != 1 or params[0].ty != "Str" or params[0].is_var or params[0].is_own: return false
+  if (ret != "Int" and ret != "Bool") or b.kids.len < 4 or b.kids.len > 9: return false
+  var name = params[0].name + ""
+  var words: [Str] = []
+  for i in 0..b.kids.len:
+    let st = b.kids[i]
+    if i + 1 == b.kids.len:
+      if not word_result(st): return false
+    else:
+      if st.k != "if" or st.flag2 or st.op != "" or st.kids.len != 2 or st.kids[1].kids.len != 1: return false
+      if not word_result(st.kids[1].kids[0]): return false
+      if not word_arm(st.kids[0], &name, &words) or words.len > 48: return false
+  for word in words:
+    if word.len > 16: return false
+  return words.len >= 12
+
+fn word_result(n: Node) -> Bool:
+  return n.k == "return" and n.kids.len == 1 and (n.kids[0].k == "int" or n.kids[0].k == "bool")
+
+fn word_dispatch(var g: G, b: Node, at: Int):
+  if at + 2 >= b.kids.len or b.kids[at + 1].k != "if" or b.kids[at + 2].k != "if": return
+  var name = ""
+  var words: [Str] = []
+  var arms: [Int] = []
+  var count = 0
+  for i in at..b.kids.len:
+    let n = b.kids[i]
+    if n.k != "if" or n.flag2 or n.op != "" or n.kids.len != 2 or n.kids[1].kids.len != 1: break
+    let k = n.kids[1].kids[0].k
+    if k != "return" and k != "continue" and k != "fail" and k != "break": break
+    var group: [Str] = []
+    if not word_arm(n.kids[0], &name, &group) or words.len + group.len > 256: break
+    count += 1
+    for w in group:
+      words.push(w + "")
+      arms.push(count)
+  if count < 3 or words.len < 12: return
+  let v = lookup(g, name)
+  if v < 0: return
+  if g.vars[v].ty != "Str" or g.vars[v].state != "no": return
+  if g.vars[v].kind != "param" and g.vars[v].kind != "local" and g.vars[v].kind != "view": return
+  # Same byte sample as vu_word_bucket. The full comparison in source
+  # order handles collisions, duplicate cases, Unicode and embedded zeros.
+  var slots = 32
+  while slots < words.len * 2: slots *= 2
+  var buckets: {Int: Str} = {}
+  let key = tmp(&g)
+  let tag = tmp(&g)
+  for j in 0..words.len:
+    let w = words[j]
+    var h = 0
+    if w.len > 0:
+      h = (w.len * 619 + int(w[0]) * 41 + int(w[w.len / 2]) * 17 + int(w[w.len - 1]) * 97) % slots
+    let hit = "if (vu_str_eq_lit(" + key + ", " + cstr(w) + ", {w.len})) {{ " + tag + " = {arms[j]}; break; }} "
+    buckets[h] = buckets.get(h, "") + hit
+  emit(&g, "int " + tag + " = 0;")
+  open(&g, "{{")
+  emit(&g, "const vu_str *" + key + " = &(" + var_lv(g, v) + ");")
+  open(&g, "switch (vu_word_bucket(" + key + ", {slots - 1})) {{")
+  for h, code in buckets: emit(&g, "case {h}: " + code + "break;")
+  close(&g)
+  close(&g)
+  for i in 0..count: g.word_cases[b.kids[at + i].id] = tag + " == {i + 1}"
+  opt_note(&g, b.kids[at].line, "dispatch {words.len} literal strings in one switch")
+
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if not n.flag2 and in_fusion(&g, n):
     let c = n.kids[0]
@@ -4594,7 +4795,8 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     let snap = snapshot(g)
     # (an unordered loop of one chunk, unordered_loop in c1_front.vu: the branch to lay out first; with
     # the chunks' code beside it as an equal, clang scheduled spectral-norm's 8 lanes 12% worse)
-    if n.op == "likely": open(&g, "if (__builtin_expect(" + c.code + ", 1)) {{")
+    if n.id in g.word_cases: open(&g, "if (" + g.word_cases[n.id] + ") {{")
+    elif n.op == "likely": open(&g, "if (__builtin_expect(" + c.code + ", 1)) {{")
     else: open(&g, "if (" + c.code + ") {{")
     let div = block(&g, n.kids[1], false)
     if not div: ends.push(snapshot(g))
@@ -5464,6 +5666,11 @@ fn rep_check(var g: G, line: Int, what: Str):
   g.rep_stack[k].checks.push(what + "")
   g.rep_stack[k].lines.push(line)
 
+fn opt_note(var g: G, line: Int, note: Str):
+  if not g.rep_on or g.rep_mute > 0 or g.probing > 0: return
+  if g.rep_stack.len > 0: rep_note(&g, note)
+  else: g.line_notes[line] = note + ""
+
 fn rep_note(var g: G, note: Str):
   if not g.rep_on or g.rep_mute > 0 or g.rep_stack.len == 0: return
   let k = g.rep_stack.len - 1
@@ -5494,6 +5701,14 @@ fn rep_text(g: G, skip: Str) -> Str:
     if key in texts: continue
     keys.push(key + "")
     texts[key] = t
+  for line, note in g.line_notes:
+    let path = file_path(g, line)
+    if skip != "" and path.startswith(skip): continue
+    var key = "{line}"
+    while key.len < 20: key = "0" + key
+    key += "n"
+    keys.push(key + "")
+    texts[key] = path + ":{lnum(line)}: " + note
   var out = ""
   for k in sorted(keys): out += texts[k] + "\n"
   return out
@@ -11651,7 +11866,7 @@ fn lix_call(var g: G, e: Node, expect: Str) -> CT:
 # - Shared in a pass (range and for-in loops): the same call written twice or more, whose arguments
 #   also read the loop's own variable or a let of the body's top level: the slot is emptied at the
 #   start of each pass.
-# Only calls returning a plain value (Int, Float, Bool, Byte, or a struct or enum of them), of
+# Only calls returning a Str or a plain value (Int, Float, Bool, Byte, or a struct or enum of them), of
 # functions that can't fail and take no var or own parameter. Not in par loops (passes run at once on
 # several threads), closures, nested functions or tasks (their code runs elsewhere). In a tried copy
 # (g.spec) the slot is filled only when the tried code has recorded no failure.
@@ -11672,15 +11887,26 @@ fn ph_prepare(var g: G, items: [Node]):
     # (a function that may abort counts as pure when it can't also print a warning and go on: a
     # skipped call would skip that output)
     if w != "" and ep.get(name, true): continue
-    if f.ret == "" or f.ret == "~void" or f.ret.startswith("!") or not is_copy(g, f.ret): continue
+    if f.ret == "Str":
+      if g.workload_off or ep.get(name, true): continue
+    elif f.ret == "" or f.ret == "~void" or f.ret.startswith("!") or not is_copy(g, f.ret): continue
     if tkind(g, f.ret) == "cap" or tkind(g, f.ret) == "lfn": continue
     var ok = true
     for pa in f.params:
       if pa.is_var or pa.is_own: ok = false
       let pk = tkind(g, pa.ty)
       if pk == "fn" or pk == "lfn" or pk == "cap": ok = false
-    if ok and ph_heavy(g, items[f.item].kids[1]): picks.push(name + "")
+    if ok and (ph_heavy(g, items[f.item].kids[1]) or (f.ret == "Str" and ph_text_work(items[f.item].kids[1]))): picks.push(name + "")
   for name in picks: g.ph_pure[name] = true
+
+# A short string helper can still transform every byte of its input.
+fn ph_text_work(e: Node) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field":
+    let m = e.kids[0].name
+    if m == "lower" or m == "upper" or m == "replace" or m == "join" or m == "hex": return true
+  for x in e.kids:
+    if ph_text_work(x): return true
+  return false
 
 # Whether a function costs more than a slot's flag: it has a loop, calls a function of the program, or
 # is long. (Short ones the C compiler inlines, and then it keeps their values itself where it can.)
@@ -11845,7 +12071,7 @@ fn ph_arg(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, depth: Int) -> In
 
 # A node's text, to tell calls with the same arguments apart
 fn ph_key(e: Node) -> Str:
-  var s = e.k + ":" + e.name + ":" + e.op + ":" + e.v + ":{e.ival}"
+  var s = e.k + ":" + e.name + ":" + e.op + ":{e.v.len}:" + e.v + ":{e.ival}"
   if e.k == "bool" and e.flag: s += "T"
   s += "("
   for k in e.kids: s += ph_key(k) + ","
@@ -11978,11 +12204,14 @@ fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
       let v = tmp(&g)
       let rt = g.fns[c.fname].ret + ""
       var init = " = 0"
-      if not is_scalar(rt): init = "; memset(&" + v + ", 0, sizeof " + v + ")"
+      if rt == "Str": init = " __attribute__((cleanup(drop_Str))) = {{0}}"
+      elif not is_scalar(rt): init = "; memset(&" + v + ", 0, sizeof " + v + ")"
       decls.push("bool " + ok + " = 0; " + ct(g, rt) + " " + v + init + "; (void)" + ok + "; (void)" + v + ";")
       slot[c.key] = ok + " " + v
-      if c.how == 2: resets.push(ok + " = 0;")
-      var what = "computed once before the loop"
+      if c.how == 2:
+        if rt == "Str": resets.push("drop_Str(&" + v + "); " + v + " = (vu_str){{0}};")
+        resets.push(ok + " = 0;")
+      var what = "computed once when first reached in the loop"
       if c.how == 2: what = "computed once in each pass"
       if count[c.key] > 1: what += " ({count[c.key]} calls)"
       if g.rep_on and g.rep_mute == 0:
@@ -12007,10 +12236,20 @@ fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
   let sl = g.ph_at[e.id].split(" ")
   let rt = g.fns[e.kids[0].name].ret + ""
   g.ph_at.remove(e.id)
+  # A skipped call cannot take ownership of a last-use argument.
+  let was_own = g.oc_live
+  if rt == "Str": g.oc_live = false
   let r = gen_kind(&g, e, expect)
+  g.oc_live = was_own
   g.ph_at[e.id] = sl[0] + " " + sl[1]
   g.tcache[e.id] = r.ty + ""
   if r.ty != rt: return GR(r.code, r.ty, no_place())
+  if rt == "Str":
+    # The cache owns the result even if a lending function supplied a view.
+    # Borrow it only for an immediate read. A retained result gets a copy.
+    if g.spec: return GR(r.code, r.ty, no_place())
+    let read = "vu_str_lend" if g.ph_read == e.id else "vu_str_copy"
+    return GR("({{ if (!" + sl[0] + ") {{ " + sl[1] + " = vu_own_result(" + r.code + "); " + sl[0] + " = 1; }} " + read + "(&" + sl[1] + "); }})", rt, no_place())
   var fill = sl[0] + " = 1;"
   if g.spec and g.spec_flag != "": fill = sl[0] + " = !*(" + g.spec_flag + ");"
   return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ " + sl[1] + " = " + r.code + "; " + fill + " }} " + sl[1] + "; }})", rt, no_place())

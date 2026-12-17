@@ -1,0 +1,18 @@
+# attack: a fourth field invalidates length three, the source changes, an escaping list still contains every field
+# expect: output -/-/0/1;-/a/0/1;-/a:/0/2;/a::b/0/3;b/a:b:c/0/3;-/1:2:3:4/1/4;-/a:b::::a/1/6;-/z/0/1;-/h/0/1;-/first:second:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x/1/22;
+fn parse(line: Str) -> Str:
+  var s = line + ""
+  let fields = s.split(":")
+  let words = s.split()
+  let all = s.split(":")
+  s = "replaced"
+  let a = fields[1] if fields.len == 3 else "-"
+  let b = words[0] if 0 < words.len else "-"
+  let more = 1 if fields.len > 3 else 0
+  return "{a}/{b}/{more}/{all.len}"
+
+fn main():
+  let lines = ["", "a", "a:", "a::b", "a:b:c", "1:2:3:4", "a:b::::a", "z  z    q  u v w", "h\tö p", "first:second:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x:x"]
+  var result = ""
+  for line in lines: result += parse(line) + ";"
+  print(result)

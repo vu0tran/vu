@@ -7,6 +7,52 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Reusing pure string results and reading fewer fields
+
+A loop can keep the result of a pure string helper until its arguments
+change. Results are computed on first use. Immediate readers can borrow
+the result and retained strings get a copy. A variable changed through
+a reference prevents reuse. The compiler also recognizes comparisons of
+case-mapped strings, short literal classifiers, bounded split fields,
+scratch buffers and an early page of a stable sort. A search starting
+at a byte offset can test up to 1,024 starts with a vector filter before
+returning to the ordinary substring search.
+
+In 21 alternating runs on an M1 Max, reading two log fields took 5.58 ms
+after the change and 18.61 ms before. Repeated project name normalization
+went from 12.88 to 4.36 ms. Reusing a scratch list changed 53.59 to 52.33 ms.
+See [the workloads and single-worker comparisons](bench/automatic/README.md).
+A separate Mosaic test compared all responses byte for byte. Its seven
+searches went from 10.42 to 7.35 ms. Filesystem scan times varied widely.
+
+Quick builds can use clang for the built-in thread pool. Large GCC debug
+builds group small modules together. GCC can prepare a shared header for
+a cold split build. The fallback still compiles each part with the header
+as text. The vgolint debug build on this Mac took 26.04 s with GCC 14 and
+11.11 s with the default clang. Their help output matched. Constant Int
+negations and in-range literal shifts no longer carry an unnecessary panic
+location. This also keeps object files reusable after an unrelated edit.
+
+The first checks found that a compact split still scanned every field.
+A short-search prototype regressed on repeated bytes. Bound the search
+and keep the older algorithm for uninformative samples. A first Mosaic
+run showed slower filtering and noisy scan times, so the search work was
+measured separately. A trial GCC header build on macOS needed compile-only
+mode. GCC also needed the C thread-local path on Apple silicon.
+
+The first CI run found that the tuning test discarded the gate wrapper's
+compiler path and that a line edit rebuilt five compiler parts. Preserve
+the path and omit redundant arithmetic checks. Three successive edits
+rebuilt 3, 1 and 2 parts, with identical generated C. Changing hash weights
+did not improve keyword lookup. Inlining small leaf classifiers did.
+
+The final focused round found no mismatches in 5953–5975 against the
+previous compiler and the disabled rewrites, including sanitizer runs
+with both allocators. GCC 14 audited their C. Checked callback linkage
+across split builds with clang and GCC. The local command-line run passed
+94 checks. Its Linux static ELF test requires a Linux linker and failed on
+this Mac with both compiler revisions.
+
 ## Streaming record producers and using feedback from real runs
 
 A fresh list of numeric records consumed only by a small sorted prefix,

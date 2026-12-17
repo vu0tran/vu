@@ -1,0 +1,18 @@
+# attack: a changing scratch length, negative and zero counts, writes on the last pass, full reinitialization and continue
+# expect: output 137918
+fn scan(sizes: [Int]) -> Int:
+  var value = 0
+  for i in 0..sizes.len:
+    let n = sizes[i]
+    var tags = [19] * n
+    var weights = [1.75] * n
+    if n <= 0: continue
+    value += tags[n - 1] + int(weights[0]) + tags.len
+    tags[0] = i
+    weights[0] = 100.0
+    if i % 3 == 0: continue
+    value += tags[n - 1] + int(weights[n - 1])
+  return value
+
+fn main():
+  print("{scan([-1, 0, 2, 64, 513, 1, 16, 5000, 800, 1, 0, 65536, 3, 65537])}")
