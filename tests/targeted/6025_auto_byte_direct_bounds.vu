@@ -1,0 +1,12 @@
+# attack: a mismatch exits with a short input, a full match still checks index 47
+# expect: panic index 47 out of bounds for a string of length 47
+fn end(s: Str, n: Int) -> Int:
+  var i = 0
+  while i < n and (s[i] == 'a' or s[i] == 'b' or s[i] == 'c' or s[i] == 'd' or s[i] == 'e' or s[i] == 'x'):
+    i += 1
+  return i
+
+fn main():
+  let s = str(['x'] * 47)
+  if end(s + "!", 99) != 47: return
+  print("{end(s, 99)}")

@@ -7,6 +7,17 @@ if ! python3 -c 'import wasmtime' 2>/dev/null; then echo "skipped: no wasmtime (
 ./vu check examples/json.vu >/dev/null || exit 1   # builds compiler/vuc if needed
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 tools/wasm.sh "$out" >"$out/build.log" 2>&1 || { echo "FAIL: tools/wasm.sh"; tail -15 "$out/build.log" | cut -c1-300 | sed "s/^/FAIL    | /"; exit 1; }
+# The compiler build above exercised Zig. Avoid probing its version and
+# starting the Python package launcher for every subsequent program.
+if [ -z "${VU_WASM_CC:-}" ]; then
+  if command -v zig >/dev/null; then
+    export VU_WASM_CC="zig cc"
+  else
+    zig=$(python3 -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).with_name("zig"))')
+    if [[ -x "$zig" && "$zig" != *[[:space:]]* ]]; then export VU_WASM_CC="$zig cc"
+    else export VU_WASM_CC="python3 -m ziglang cc"; fi
+  fi
+fi
 python3 tests/wasm_diff.py "$out/vuc.wasm" compiler/vuc std tests/targeted/*.vu examples/*.vu || exit 1
 # programs built with vu build --wasm
 python3 tests/wasm_programs.py ./vu examples/*.vu tests/targeted/*.vu >"$out/prog.log" 2>&1; rc=$?

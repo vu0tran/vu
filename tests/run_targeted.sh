@@ -42,14 +42,14 @@ one() {
     if [ $code -ne 0 ]; then ok=0; why="failed to compile: $out"
     else
       got=$(cd "$work" && timeout ${VU_TARGETED_TIMEOUT:-20} ./prog $args 2>&1); rc=$?
-      if [ $rc -eq 101 ] && printf '%s' "$got" | grep -qF "$want"; then ok=1; why="stopped safely: $(printf '%s' "$got" | grep -m1 panic)"
+      if [ $rc -eq 101 ] && printf '%s' "$got" | grep -qF -- "$want"; then ok=1; why="stopped safely: $(printf '%s' "$got" | grep -m1 panic)"
       elif [ $rc -eq 0 ]; then ok=0; why="RAN TO COMPLETION (should have stopped): $(printf '%s' "$got" | head -1)"
       # (a sanitizer's line first: one at the exit comes after the panic's, which hid it in CI)
       else ok=0; printf '%s\n' "$got" > "$work/err"
         why="exit $rc: $( { grep -m1 'Sanitizer\|runtime error' "$work/err" || grep -m1 panic "$work/err"; } | cut -c1-150)$(where "$work/err")"; fi
     fi
   elif [ "$kind" = reject ]; then
-    if [ $code -eq 1 ] && printf '%s' "$out" | grep -qF "$want"; then ok=1; why="rejected: $(printf '%s' "$out" | head -1 | sed 's/^[^:]*:[0-9]*: error: //')"
+    if [ $code -eq 1 ] && printf '%s' "$out" | grep -qF -- "$want"; then ok=1; why="rejected: $(printf '%s' "$out" | head -1 | sed 's/^[^:]*:[0-9]*: error: //')"
     elif [ $code -eq 0 ]; then ok=0; run=$(cd "$work" && timeout 10 ./prog 2>&1 | grep -m1 'ERROR: AddressSanitizer[^ ]* [a-z-]*\|runtime error'); why="ACCEPTED (should be rejected)${run:+; at runtime: $run}"
     else ok=0; why="wrong error: $out"; fi
   else

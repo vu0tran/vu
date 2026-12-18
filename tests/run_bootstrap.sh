@@ -39,6 +39,22 @@ test "$(./vuc)" = parallel
 VU_BOOTSTRAP_JOBS=1 ./bootstrap.sh
 ./vuc
 test "$(./vuc)" = serial
+# A local build keeps the usual flags. The Linux Actions bootstrap
+# can use a faster compiler unless the caller chose one explicitly.
+cat > clang <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" > selected
+exec cc "$@"
+SH
+chmod +x clang
+PATH="$PWD:$PATH" CC= GITHUB_ACTIONS=true RUNNER_OS=Linux VU_BOOTSTRAP_JOBS=1 ./bootstrap.sh
+grep -qx -- -O1 selected
+test "$(./vuc)" = serial
+GITHUB_ACTIONS=true RUNNER_OS=Linux CC=./clang VU_BOOTSTRAP_JOBS=1 ./bootstrap.sh
+grep -qx -- -O2 selected
+echo local > selected
+PATH="$PWD:$PATH" CC= GITHUB_ACTIONS=false RUNNER_OS=Linux VU_BOOTSTRAP_JOBS=1 ./bootstrap.sh
+test "$(cat selected)" = local
 cat > reject-part <<'SH'
 #!/bin/sh
 for arg do

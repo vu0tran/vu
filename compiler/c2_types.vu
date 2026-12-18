@@ -461,6 +461,8 @@ type G:
   # Functions that put an own parameter, unchanged, at one path of what they return on every return
   # (wo_prepare: fn parser(own t: Ast, ...) -> P: var p = P(t, ...) ... return p): name#j -> the path
   wo: {Str: Str} = {}
+  boffset: {Str: Str} = {}  # Byte -> Byte helpers with a checked interval and offset (bp_offset)
+  bclass: {Str: ByteClass} = {}  # pure, single-Byte predicates that fit in one vector register
   bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false

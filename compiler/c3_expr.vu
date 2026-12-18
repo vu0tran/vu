@@ -2075,6 +2075,16 @@ fn lex_path(e: Node) -> Bool:
   if e.k == "name": return true
   return e.k == "field" and lex_path(e.kids[0])
 
+# Only for operands already known to be Bytes. -1 stands for an unknown value.
+fn byte_edge(op: Str, a: Int, b: Int) -> Str:
+  if a == 0 or b == 255:
+    if op == "<=": return "true"
+    if op == ">": return "false"
+  if a == 255 or b == 0:
+    if op == ">=": return "true"
+    if op == "<": return "false"
+  return ""
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
   if op == "or":
@@ -2086,6 +2096,15 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     let r = value(&g, e.kids[1], "Bool")
     let now = snapshot(g)
     merge2(&g, snap, now)
+    if op == "or" and e.kids[0].op == "or" and not g.workload_off and not g.lean and not g.c_off and not (g.fn_now in g.bclass):
+      let first = bp_first(e)
+      if first.k == "name":
+        let v = lookup(g, first.name)
+        if v >= 0 and g.vars[v].ty == "Byte":
+          let table = bp_class(e, first.name)
+          if table.cols != "":
+            opt_note(&g, e.line, "test the Byte with a 16-byte table")
+            return CT(bp_member(table, var_lv(g, v), false), "Bool")
     var cop = "&&"
     if op == "or": cop = "||"
     # (both sides computed, & or |, when the right one can't fail or change anything: the C compiler
@@ -2285,6 +2304,11 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if fname == "-": fname = ""
   elif fname != "": x = int_call(&g, fname, l, r, e.line)
   elif res == "Byte": x = "((uint8_t)(" + l + " " + op + " " + r + "))"
+  elif lt == "Byte" and res == "Bool" and op != "==" and op != "!=":
+    let edge = byte_edge(op, bp_byte(e.kids[0]), bp_byte(e.kids[1]))
+    # Even a comparison with a known result must evaluate both operands.
+    if edge != "": x = "((void)(" + l + "), (void)(" + r + "), " + edge + ")"
+    else: x = "(" + l + " " + op + " " + r + ")"
   else: x = "(" + l + " " + op + " " + r + ")"
   if pre.len > 0: x = "({{ " + join(pre, " ") + " " + x + "; }})"
   return CT(x, res)

@@ -3305,6 +3305,20 @@ static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
    the first hold. */
 typedef uint8_t vu_b16 __attribute__((vector_size(16)));
 static inline vu_b16 vu_b16_load(const uint8_t *p) { vu_b16 v; memcpy(&v, p, 16); return v; }
+#if defined(__SSSE3__) || (defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+/* All indices must be in 0..15. */
+static inline vu_b16 vu_b16_lookup(vu_b16 table, vu_b16 index) {
+#if defined(__SSSE3__)
+    typedef char vc16 __attribute__((vector_size(16)));
+    return (vu_b16)__builtin_ia32_pshufb128((vc16)table, (vc16)index);
+#elif defined(__clang__)
+    typedef int8_t vi16 __attribute__((vector_size(16)));
+    return (vu_b16)__builtin_neon_vqtbl1q_v((vi16)table, (vi16)index, 48);
+#else
+    return __builtin_shuffle(table, index);
+#endif
+}
+#endif
 /* A byte-indexed table that fits in one register. Bail out before
    the first store if an index is invalid, preserving the panic site. */
 static inline bool vu_bulk_lookup(uint8_t *dst, int64_t cap, const uint8_t *src, int64_t n,
@@ -3318,16 +3332,7 @@ static inline bool vu_bulk_lookup(uint8_t *dst, int64_t cap, const uint8_t *src,
     for (; i < n; ++i) if (src[i] > 15) return false;
     vu_b16 x = vu_b16_load(table);
     for (i = 0; i <= n - 16; i += 16) {
-        vu_b16 m = vu_b16_load(src + i), r;
-#if defined(__SSSE3__)
-        typedef char vc16 __attribute__((vector_size(16)));
-        r = (vu_b16)__builtin_ia32_pshufb128((vc16)x, (vc16)m);
-#elif defined(__clang__)
-        typedef int8_t vi16 __attribute__((vector_size(16)));
-        r = (vu_b16)__builtin_neon_vqtbl1q_v((vi16)x, (vi16)m, 48);
-#else
-        r = __builtin_shuffle(x, m);
-#endif
+        vu_b16 r = vu_b16_lookup(x, vu_b16_load(src + i));
         memcpy(dst + i, &r, 16);
     }
     for (; i < n; ++i) dst[i] = table[src[i]];
@@ -3760,6 +3765,33 @@ static inline void vu_bulk_four(const double *a, const double *b, const double *
     vu_ok; \
 })
 static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
+/* The compiler has proved that 128..255 all give the same answer.
+   The table records differences from that answer for bytes 0..127. */
+static inline bool vu_byte_member(uint8_t x, const uint8_t *cols) {
+    return ((unsigned)cols[x & 15] >> (x >> 4)) & 1;
+}
+static inline vu_b16 vu_b16_member(vu_b16 x, const uint8_t *cols) {
+#if defined(__SSSE3__) || (defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    const vu_b16 bits = {1, 2, 4, 8, 16, 32, 64, 128};
+    vu_b16 lo = vu_b16_lookup(vu_b16_load(cols), x & vu_b16_splat(15));
+    vu_b16 hi = vu_b16_lookup(bits, x >> 4);
+    return (vu_b16)((lo & hi) != vu_b16_splat(0));
+#else
+    vu_b16 r;
+    for (int i = 0; i < 16; ++i) r[i] = vu_byte_member(x[i], cols) ? 255 : 0;
+    return r;
+#endif
+}
+/* A byte interval with a constant offset, proven in range by bp_offset.
+   The scalar test and the vector lanes use the same inclusive bounds. */
+static inline uint8_t vu_byte_offset(uint8_t x, int lo, int hi, int delta) {
+    return (uint8_t)(x >= lo && x <= hi ? x + delta : x);
+}
+static inline vu_b16 vu_b16_offset(vu_b16 x, int lo, int hi, int delta) {
+    vu_b16 from = x - vu_b16_splat((uint8_t)lo);
+    vu_b16 in = (vu_b16)(from <= vu_b16_splat((uint8_t)(hi - lo)));
+    return x + (in & vu_b16_splat((uint8_t)delta));
+}
 /* (with the C compiler's builtins, not <emmintrin.h> or <arm_neon.h>: reading those headers cost
    every build 40-50 ms, a quarter of a small program's whole build) */
 #if defined(__SSE2__)

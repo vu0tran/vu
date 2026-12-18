@@ -134,6 +134,26 @@ checks the index and evaluates the call where it appears. A chunk keeps
 a bounded table of scalar results. Larger dictionaries and short loops
 use ordinary calls.
 
+For example, a lexer can write
+
+```vu
+fn in_name(c: Byte) -> Bool:
+  return ('a' <= c and c <= 'z') or ('A' <= c and c <= 'Z') or ('0' <= c and c <= '9') or c == '_'
+
+fn name_end(s: Str, start: Int) -> Int:
+  var i = start
+  while i < s.len and in_name(s[i]): i += 1
+  return i
+```
+
+Vu can turn a group of literal comparisons on one byte into a small
+lookup table, even when written directly in the loop or split among
+pure helpers. For a short identifier the loop tests individual bytes.
+For a long one it can test 16 at once. It stops at the first mismatch.
+The compiler also recognizes a byte offset within a guarded interval,
+such as adding 32 from `'A'` through `'Z'`, when the result always fits
+in a Byte. Bounds errors and effects still occur in source order.
+
 When an owned local string is last used in `let folded = names.lower()`
 or `let caps = names.upper()`, Vu can reuse the buffer. A change in byte
 width switches to the general case converter for the remaining text.
@@ -806,6 +826,8 @@ let counts = from_json(text, {Str: [Int]}) else {}
 - A struct is an object with its fields in order. A field that is missing is an error unless
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
   twice must be valid both times, and the last one is kept.
+  The decoder can predict a repeated field order even across indentation.
+  It checks the complete key and colon before using a prediction.
 - An enum variant without fields is a string (`"Dot"`); one with fields is an object with one
   key: `{"Rect": {"w": 2, "h": 3}}`. Variants are named without their module.
 - `nil` is `null`. A Float that is infinite or NaN is written as `null`; reading a number too

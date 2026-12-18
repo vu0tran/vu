@@ -9,7 +9,6 @@ import wasmtime
 
 vu = sys.argv[1].split()
 files = sys.argv[2:]
-tmp = tempfile.mkdtemp(prefix='vu-wasmp-')
 eng = wasmtime.Engine()
 # Differences WebAssembly is expected to have: os.run can't start programs there (it fails, with
 # "not available in WebAssembly"); the runtime stops a too-deep recursion itself (a trap); WASI
@@ -90,26 +89,29 @@ for f in files:
     if '/targeted/' in f and kind not in ('output', 'panic'):
         continue
     jobs.append((f, kind, want, args))
-with cf.ThreadPoolExecutor(os.cpu_count() or 2) as pool:
-    built = list(pool.map(lambda j: build(j[0]), jobs))
-for (f, kind, want, args), (d, r) in zip(jobs, built):
-    if r.returncode == 2 and r.stderr.startswith('vu: ') and 'WebAssembly' in r.stderr:
-        counts['skipped'] += 1
-        continue
-    if r.returncode:
-        check(f, False, f'build failed (exit {r.returncode}): {r.stderr}')
-        continue
-    rc, out, err = run(d, args)
-    base = os.path.basename(f)[:-3]
-    if base in KNOWN:
-        counts['known'] += 1
-        continue
-    if kind == 'output':
-        check(f, rc == 0 and out.replace('\0', '').rstrip('\n') == want, f'exit {rc}, output [{out[:300]}] {err[:300]}')
-    elif kind == 'panic':
-        check(f, (rc == 101 and want in out + err) or ('stack overflow' in want and rc == 'trap: call stack exhausted'), f'exit {rc}, output [{out[:200]}] {err[:300]}')
-    else:
-        nrc, nout = native(f)
-        check(f, rc == nrc and out == nout, f'exit {rc} (native {nrc}), output [{out[:200]}] native [{nout[:200]}] {err[:200]}')
+# Start running the first program as soon as it builds. Only the main
+# thread uses Wasmtime and updates counts. map keeps the original order
+# and propagates every compiler error, even for the last program.
+with tempfile.TemporaryDirectory(prefix='vu-wasmp-') as tmp, cf.ThreadPoolExecutor(os.cpu_count() or 2) as pool:
+    built = pool.map(lambda j: build(j[0]), jobs)
+    for (f, kind, want, args), (d, r) in zip(jobs, built):
+        if r.returncode == 2 and r.stderr.startswith('vu: ') and 'WebAssembly' in r.stderr:
+            counts['skipped'] += 1
+            continue
+        if r.returncode:
+            check(f, False, f'build failed (exit {r.returncode}): {r.stderr}')
+            continue
+        rc, out, err = run(d, args)
+        base = os.path.basename(f)[:-3]
+        if base in KNOWN:
+            counts['known'] += 1
+            continue
+        if kind == 'output':
+            check(f, rc == 0 and out.replace('\0', '').rstrip('\n') == want, f'exit {rc}, output [{out[:300]}] {err[:300]}')
+        elif kind == 'panic':
+            check(f, (rc == 101 and want in out + err) or ('stack overflow' in want and rc == 'trap: call stack exhausted'), f'exit {rc}, output [{out[:200]}] {err[:300]}')
+        else:
+            nrc, nout = native(f)
+            check(f, rc == nrc and out == nout, f'exit {rc} (native {nrc}), output [{out[:200]}] native [{nout[:200]}] {err[:200]}')
 print(f'{counts["passed"]} passed, {counts["failed"]} failed, {counts["skipped"]} refused as they should be, {counts["known"]} known differences')
 sys.exit(1 if counts['failed'] else 0)

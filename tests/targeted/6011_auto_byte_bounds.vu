@@ -1,0 +1,15 @@
+# attack: stop before an out-of-range read on mismatch, then panic on the matching prefix at the first missing byte
+# expect: panic index 65 out of bounds for a string of length 65
+fn fold(c: Byte) -> Byte:
+  if c >= 'A' and c <= 'Z': return c + 32
+  return c
+
+fn same(s: Str, wanted: Str) -> Bool:
+  for i in 0..wanted.len:
+    if fold(s[i]) != wanted[i]: return false
+  return true
+
+fn main():
+  let s = str(['A'] * 65)
+  if same(s, "X" + str(['a'] * 99)): return
+  if same(s, str(['a'] * 99)): return

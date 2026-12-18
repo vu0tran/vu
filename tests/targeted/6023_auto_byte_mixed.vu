@@ -1,0 +1,20 @@
+# attack: different locals, lists and indexes must retain the read of the second byte
+# expect: output 458 458 458
+fn main():
+  var a = 0
+  var b = 0
+  var c = 0
+  var s = [byte(0)] * 512
+  var t = [byte(0)] * 256
+  for k in 0..256:
+    s[k] = byte(k)
+    t[k] = byte(255 - k)
+    s[256 + k] = t[k]
+  for i in 0..256:
+    let x = s[i]
+    let y = t[i]
+    if x == 0 or x == 65 or x == 66 or x == 67 or x == 68 or y == 69: a += i + 1
+    if s[i] == 0 or s[i] == 65 or s[i] == 66 or s[i] == 67 or s[i] == 68 or t[i] == 69: b += i + 1
+    let j = i + 256
+    if s[i] == 0 or s[i] == 65 or s[i] == 66 or s[i] == 67 or s[i] == 68 or s[j] == 69: c += i + 1
+  print("{a} {b} {c}")

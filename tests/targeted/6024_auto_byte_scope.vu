@@ -1,0 +1,18 @@
+# attack: a local load that shadows a constant ends at the closing edge of its branch
+# expect: output 0 0
+const SEP: Byte = ','
+fn ident(x: Byte) -> Bool:
+  return ('a' <= x and x <= 'z') or ('A' <= x and x <= 'Z') or ('0' <= x and x <= '9') or x == '_'
+
+fn probe(s: Str) -> Int:
+  var i = 0
+  while i < s.len:
+    if s[i] == 'X':
+      let SEP = s[i]
+      if SEP == 0: break
+    if not ident(SEP): break
+    i += 1
+  return i
+
+fn main():
+  print("{probe("abcdeX_abcdefghijklmnopqrstuvwxyzabc")} {probe("X_________________________")}")

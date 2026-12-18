@@ -9,7 +9,7 @@ on:
     branches: ["bench-http-*"]
   workflow_dispatch:
     inputs:
-      servers: { description: "servers (bench/http/run.sh names)", default: "vu vustd go goraw" }
+      servers: { description: "servers (e.g. vumain vustd rust)", default: "vu vustd go goraw" }
       dur: { description: "seconds per run", default: "10s" }
 permissions:
   contents: read
@@ -20,22 +20,38 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    env:
+      SERVERS: ${{ inputs.servers || 'vu vustd go goraw' }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        if: contains(env.SERVERS, 'vumain')
+        with: { ref: main, path: .bench-main }
       - uses: actions/setup-go@v5
+        if: contains(env.SERVERS, 'go')
         with: { go-version: "1.22" }
       - name: wrk
         run: sudo apt-get install -y -q wrk >/dev/null
-      - name: Build the compiler from the seed
-        run: ./vu version
+      - name: Build the requested compilers
+        run: |
+          if [[ "$SERVERS" == *vu* ]]; then ./vu version; fi
+          if [[ "$SERVERS" == *vumain* ]]; then
+            git -C .bench-main rev-parse HEAD
+            .bench-main/vu version
+          fi
+          if [[ "$SERVERS" == *rust* ]]; then rustc -V; fi
       - name: Measure
+        shell: bash
         env:
+          BEFORE: ${{ github.workspace }}/.bench-main/vu
+          CARGO_TARGET_DIR: ${{ runner.temp }}/vu-http-rust
           DUR: ${{ inputs.dur || '10s' }}
         run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
+          read -ra servers <<< "$SERVERS"
+          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu
           for test in hello json; do
             for t in 1 2; do
               cpus=0; [ $t = 2 ] && cpus=0,1
-              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vu vustd go goraw' }} | tee -a "$GITHUB_STEP_SUMMARY"
+              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh "${servers[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done

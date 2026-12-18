@@ -1773,6 +1773,10 @@ fn pf_why(var g: G, n: Node) -> Str:
   unord_decls(body, &decls)
   decls[lp.name] = true
   let w = ap_walk(g, body, decls)
+  # A complete byte search tested by a vector mask needs no chunk setup.
+  # Run the ordinary checked loop and its 16-byte skip over safe blocks.
+  if w == "" and not g.workload_off and lp.k == "range" and body.kids.len == 1 and scan_range(g, lp, "limit").ok:
+    return "a byte search scans 16 positions per step"
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
   if w == "": return alone_why(&g, lp)
   return w
@@ -5124,6 +5128,7 @@ fn s_while(var g: G, n: Node) -> Bool:
   if sp_ok:
     scan_hoist(&g, n, &sp)
     rep_note(&g, "passes that only add 1 to " + sp.ctr + " skipped 16 at a time, testing " + sp.what + " in blocks")
+    if sp.prefix: rep_note(&g, "use a 16-byte table for the prefix, then test blocks")
     g.scan_plans[n.id] = sp
   if plan.pre == "": div = while_copy(&g, n, c.code, &lp)
   else:

@@ -7,6 +7,68 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Pure byte tests and indented JSON
+
+Recognize a guarded constant shift of a Byte when neither endpoint can
+overflow. Follow short, single-return Boolean helpers applied to the
+same byte, up to four calls deep and 256 nodes. A group of at least
+six literal comparisons with a uniform answer for bytes 128 through
+255 can use a 16-byte table. The low nibble selects a column and the
+high nibble selects a bit. This works on a single byte, with SSSE3 or
+NEON shuffles in a scan, and with a portable fallback. Repeated tests
+of the same local or indexed byte can qualify directly. Inline short
+byte comparison loops at their call sites so literal lengths stay
+visible to the C optimizer.
+
+For typed JSON, look past indentation while trying the predicted field.
+Keep the original cursor until the key and colon match. Check for an
+opening quote before forming the pointer to the first key byte.
+
+On an M1 Max against `6d1811821`, the ordinary tokenizer went from
+95.46 to 84.85 ms in 17 rounds. Decoding 20,000 indented orders went
+from 111.88 to 99.78 ms in 15 rounds. Compact JSON and the full Go
+linter showed no clear change. See [the measurements](bench/automatic/README.md)
+for inputs, variants and the separate HTTP component test. The HTTP
+harness can also compare two compiler revisions and a locked Rust
+implementation. It rejects bad replies, socket errors and failed runs.
+
+* Round one tried malformed, truncated and rearranged JSON, aliases,
+  guards, mutation, overflow and underrun. The key reader could form
+  a pointer past one-past-end on a truncated object. The test driver
+  also treated a leading minus sign in a panic message as a grep option.
+* Round two found GCC warnings on comparisons with the ends of the
+  Byte range and a macOS redefinition of MSG_NOSIGNAL. Preserve both
+  operands' evaluation even for a comparison with a known result.
+* Round three tested nested predicates, different arguments, recursion,
+  non-ASCII bytes and short runs. Starting vector work after two
+  matches hurt short identifiers. Check the first 16 positions
+  individually in bounded loops whose first mismatch exits. Also
+  discard local read aliases when leaving a block. A local hiding a
+  constant had made an existing scan return 32 and 16 instead of
+  zero on both inputs.
+* Round four repeated the attacks with the fixes. All 93 selected
+  tests and 22 workload checks passed. GCC 14 accepted 25 emitted C
+  files with warnings as errors. Native, debug and sanitizer comparisons
+  agreed on 31,163 JSON documents and 82,400 scanner inputs, including
+  all 65,536 byte pairs. No further discrepancies appeared.
+
+## Cold starts and WebAssembly checks on Actions
+
+On standard Linux Actions runners with no explicit CC, bootstrap the
+seed with Clang at -O1 when available. Leave the user's program flags
+alone. In a [runner comparison](https://github.com/vu0tran/vu/actions/runs/50176066448)
+the seed build took 33.06 instead of 47.66 seconds on x86-64 and
+40.15 instead of 69.16 on ARM64. Checking the compiler and emitting C
+for vgolint also took less time. All five configurations emitted the
+same C. The bootstrap fixture checks the default and explicit choices.
+
+Resolve Zig once, overlap WebAssembly builds with running completed
+programs, and use up to four independent stores to compare native and
+WebAssembly diagnostics. Report in input order. In that trial, 4,462
+comparisons took 16.76 instead of 27.87 seconds. A sample of 148
+programs took 31.12 instead of 51.13 seconds with identical results.
+Both intentional failures were caught.
+
 ## Pure calls over indexed strings
 
 In an innermost range loop, `classify(names[ids[i]])` or

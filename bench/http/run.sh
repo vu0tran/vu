@@ -8,6 +8,8 @@
 # wrk itself can be the limit for the fastest servers, so the report also gives the server's CPU
 # use and requests per CPU-second: the work each server needs per request.
 #   bench/http/run.sh [vu vustd vutree go goraw node bun noderaw bunraw]   (default: all that are installed)
+# Optional comparisons: rust (Hyper/Tokio and serde_json), vumain (the same server_std.vu built
+# with BEFORE=/absolute/path/to/another/checkout/vu and that checkout's standard library).
 # go/node/bun use each language's standard HTTP server; goraw/noderaw/bunraw do the same minimal
 # HTTP handling as server.vu over plain TCP. The JSON work is each language's standard JSON.
 # THREADS=2 SRV_CPUS=0,1 WRK_CPUS=2,3 WRK_THREADS=2: the servers with 2 threads each (VU_THREADS,
@@ -19,7 +21,16 @@ VU=${VU:-../../vu}
 DUR=${DUR:-10s}
 CONNS=${CONNS:-50}
 TEST=${TEST:-hello}
-work=$(mktemp -d); trap 'rm -rf "$work"; kill $pid 2>/dev/null' EXIT
+work=$(mktemp -d) || exit 1
+pid=
+stop_server() {
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || :
+    wait "$pid" 2>/dev/null || :
+    pid=
+  fi
+}
+trap 'stop_server; rm -rf "$work"' EXIT
 names=("$@"); [ ${#names[@]} -eq 0 ] && names=(vu vustd vutree go goraw node bun noderaw bunraw)
 case $TEST in
   hello) load=() ;;
@@ -34,7 +45,13 @@ for n in "${names[@]}"; do
   case $n in
     vu)      $VU build --release server.vu -o "$work/vu" || exit 1; cmd=("$work/vu" $port) ;;
     vutree)  $VU build --release server_tree.vu -o "$work/vutree" || exit 1; cmd=("$work/vutree" $port) ;;
-    vustd)   $VU build --release server_std.vu -o "$work/vustd" || exit 1; cmd=("$work/vustd" $port) ;;
+    vustd)   "$VU" build server_std.vu -o "$work/vustd" || exit 1; cmd=("$work/vustd" $port) ;;
+    vumain)  VU_STD= "${BEFORE:?set BEFORE to the baseline vu executable}" build server_std.vu -o "$work/vumain" || exit 1
+             cmd=("$work/vumain" $port) ;;
+    rust)    target=${CARGO_TARGET_DIR:-"$work/rust"}
+             RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo build --manifest-path rust/Cargo.toml \
+               --release --quiet --locked --target-dir "$target" || exit 1
+             cmd=("$target/release/http-reference" $port "$THREADS") ;;
     go|goraw) command -v go >/dev/null || continue
              [ -x "$work/go" ] || (cd go && go build -o "$work/go" .) || exit 1
              mode=http; [ $n = goraw ] && mode=raw
@@ -47,26 +64,33 @@ for n in "${names[@]}"; do
   esac
   rates=()
   for run in 1 2 3; do
-    VU_THREADS=$THREADS taskset -c $SRV_CPUS "${cmd[@]}" >/dev/null 2>&1 & pid=$!
-    for _ in $(seq 100); do curl -s -o /dev/null localhost:$port/ && break; sleep 0.05; done
-    if [ $run = 1 ]; then
-      c=$(python3 check.py $port) || { echo "$n: wrong answers: $c"; kill $pid; continue 2; }
-    fi
-    taskset -c $WRK_CPUS wrk -t$WRK_THREADS -c$CONNS -d1s "${load[@]}" http://127.0.0.1:$port/ >/dev/null   # warm-up
-    t0=$(ticks $pid); s0=$(date +%s.%N)
-    out=$(taskset -c $WRK_CPUS wrk -t$WRK_THREADS -c$CONNS -d$DUR --latency "${load[@]}" http://127.0.0.1:$port/)
-    t1=$(ticks $pid); s1=$(date +%s.%N)
-    kill $pid; wait $pid 2>/dev/null
+    VU_THREADS=$THREADS taskset -c "$SRV_CPUS" "${cmd[@]}" >/dev/null & pid=$!
+    for _ in $(seq 100); do
+      kill -0 "$pid" 2>/dev/null || { echo "$n exited early" >&2; exit 1; }
+      curl --max-time 1 -fs -o /dev/null "http://127.0.0.1:$port/" && break
+      sleep 0.05
+    done
+    c=$(python3 check.py "$port") || { echo "$n: wrong answers: $c" >&2; exit 1; }
+    load_test=(taskset -c "$WRK_CPUS" wrk "-t$WRK_THREADS" "-c$CONNS" "${load[@]}")
+    url=http://127.0.0.1:$port/
+    warm=$("${load_test[@]}" -d1s "$url") || exit 1
+    t0=$(ticks "$pid") || exit 1; s0=$(date +%s.%N)
+    out=$("${load_test[@]}" "-d$DUR" --latency "$url") || exit 1
+    t1=$(ticks "$pid") || exit 1; s1=$(date +%s.%N)
+    stop_server
     rate=$(echo "$out" | awk '/Requests\/sec/ {print int($2)}')
     p50=$(echo "$out" | awk '$1=="50%" {print $2}'); p99=$(echo "$out" | awk '$1=="99%" {print $2}')
-    errs=$(echo "$out" | grep -E 'Socket errors|Non-2xx' | tr -s ' ' | tr '\n' ' ')
+    if printf '%s\n' "$warm" "$out" | grep -E 'Socket errors|Non-2xx' >&2; then exit 1; fi
     # the server's CPU use (all its threads), as a share of the one core it has
     cpu=$(echo "$t0 $t1 $s0 $s1" | awk -v hz=$(getconf CLK_TCK) '{printf "%d", ($2-$1)/hz/($4-$3)*100}')
-    eff=$(( rate * 100 / (cpu > 0 ? cpu : 1) ))
-    rates+=("$rate $p50 $p99 $cpu $eff $errs")
+    if [ "${rate:-0}" -le 0 ] || [ "${cpu:-0}" -le 0 ] || [ -z "$p50" ] || [ -z "$p99" ]; then
+      echo "$n: incomplete result: $out" >&2; exit 1
+    fi
+    eff=$(( rate * 100 / cpu ))
+    rates+=("$rate $p50 $p99 $cpu $eff")
   done
-  read -r rate p50 p99 cpu eff errs <<< "$(printf '%s\n' "${rates[@]}" | sort -n | sed -n 2p)"
+  read -r rate p50 p99 cpu eff <<< "$(printf '%s\n' "${rates[@]}" | sort -n | sed -n 2p)"
   all=$(printf '%s\n' "${rates[@]}" | awk '{printf "%s ", $1}')
-  printf '%-8s %7s req/s  p50 %-9s p99 %-9s server CPU %3s%%  %7s req per CPU-second   runs: %s %s\n' \
-    "$n" "$rate" "$p50" "$p99" "$cpu" "$eff" "$all" "$errs"
+  printf '%-8s %7s req/s  p50 %-9s p99 %-9s server CPU %3s%%  %7s req per CPU-second   runs: %s\n' \
+    "$n" "$rate" "$p50" "$p99" "$cpu" "$eff" "$all"
 done

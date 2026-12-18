@@ -180,6 +180,45 @@ vgolint returned identical diagnostics. In 11 alternating runs using
 `run --no-config --no-cache --color never ./...`, the medians were
 97.68 and 97.63 ms. No clear change was measured on that workload.
 
+## Byte scans, typed JSON and HTTP
+
+Compare a build from `6d1811821` with the same source built by the
+updated compiler. On an M1 Max, alternate the two binaries, check
+stdout on every run and discard the warmup. These are process times
+in milliseconds with one Vu worker for the token and HTTP loops.
+
+| Input | Runs | Before | After |
+|---|---:|---:|---:|
+| `bench/scan/tokens.vu`, R=420 | 17 | 95.46 | 84.85 |
+| Same comparisons in two nested name helpers | 17 | 92.27 | 85.74 |
+| Same loop with a local byte and a break | 17 | 86.15 | 81.77 |
+| `bench/rtscan/jdec.vu`, N=20000, indented | 15 | 111.88 | 99.78 |
+| Same order with whitespace removed | 15 | 70.97 | 71.07 |
+| `bench/rtscan/jdocs.vu`, R=75, 256 orders | 15 | 86.76 | 77.02 |
+| HTTP parsing and response construction, 81 requests repeated 2300 times | 13 | 94.21 | 77.41 |
+
+The HTTP row uses the standard library in memory. It parses the
+request, validates the method and version, checks keep-alive and
+encodes the reply. One third of requests have just Host, one third
+add Accept, User-Agent and Connection, and the rest add seven more
+headers. Socket throughput needs a separate measurement.
+
+On Linux with wrk and four available cores, compare ordinary builds
+with a second checkout and the locked Hyper/Tokio server. Each
+server handles the same request and the harness checks the response
+before timing. The GitHub Actions `bench-http` workflow runs both
+endpoints at one and two workers on x86-64 and ARM64.
+
+```sh
+BEFORE=/path/to/baseline/vu TEST=hello bench/http/run.sh vumain vustd rust
+BEFORE=/path/to/baseline/vu TEST=json bench/http/run.sh vumain vustd rust
+```
+
+For the 292-file Go input above, 21 alternating rounds gave 97.65
+and 97.95 ms with the standard rules, 79.60 and 79.67 ms with
+`--enable-only misspell,revive,gocyclo`. All diagnostics matched.
+Neither change was distinguishable from run-to-run variation.
+
 ## What runs automatically
 
 Ordinary builds already choose native CPU settings, bit packing by

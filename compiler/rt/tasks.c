@@ -25,7 +25,9 @@
 #define EPOLL_CLOEXEC 0
 #define SOCK_NONBLOCK 0
 #define SOCK_CLOEXEC 0
+#ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
+#endif
 #define EFD_NONBLOCK 0
 #define EFD_CLOEXEC 0
 typedef union { void *ptr; int fd; uint64_t u64; } epoll_data_t;

@@ -48,8 +48,10 @@ type ScanPlan:
   what: Str              # for vu check --checks
   bnames: [Str]          # the variables the bounds read
   limv: Str              # the last block start, computed once before the loop when nothing in it can change it ("" if not)
-  alias: {Str: Str}      # `let c = s[i + k]` in the body: c -> that read (a local can't shadow another, so no scopes)
+  alias: {Str: Str}      # `let c = s[i + k]` in the current block or a parent: c -> that read
   sbase: [Str] = []      # each seq's base in C: "" or an Int variable or const v, read as s[i + v + k] (a span at v)
+  prefix: Bool = false   # a membership test whose first mismatch exits the while loop
+  cols: Str = ""         # a candidate table testing the first load directly
 
 fn no_scan() -> ScanPlan:
   return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "", {})
@@ -70,6 +72,7 @@ fn sm_or(a: Str, b: Str) -> Str:
 fn sm_not(a: Str) -> Str:
   if a == "*": return ""
   if a == "": return "*"
+  if a.startswith("(~"): return a[2..a.len - 1]
   return "(~" + a + ")"
 
 fn sm_c(a: Str) -> Str:
@@ -87,6 +90,14 @@ fn scan_off(e: Node, ctr: Str, var ok: Bool) -> Int:
 # One side of a comparison: a read s[i + k] (registered in p) or a Byte the same on every pass, as a
 # vu_b16 in C; "!" if neither.
 fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name":
+    let nm = e.kids[0].name
+    let a = e.kids[1]
+    if not (nm in g.boffset) or nm == p.ctr or nm in p.alias or lookup(g, nm) >= 0: return "!"
+    if a.k != "arg" or a.name != "" or a.flag or a.kids.len != 1 or a.kids[0].k != "index": return "!"
+    let v = scan_operand(g, &p, a.kids[0])
+    if not v.startswith("vu_sl"): return "!"
+    return "vu_b16_offset(" + v + ", " + g.boffset[nm] + ")"
   if e.k == "char" or (e.k == "int" and not e.big):
     if e.ival < 0 or e.ival > 255: return "!"
     return "vu_b16_splat({e.ival})"
@@ -174,6 +185,16 @@ fn scan_fchain(g: G, e: Node, var ty: Str) -> Str:
   ty = ft
   return "(" + base + ")." + cf(e.name)
 
+# A literal can also have arrived through a predicate parameter.
+fn scan_edge(x: Str) -> Int:
+  if x == "vu_b16_splat(0)": return 0
+  if x == "vu_b16_splat(255)": return 255
+  return -1
+
+fn scan_member(var p: ScanPlan, tab: ByteClass, operand: Str) -> Str:
+  if operand == "vu_sl0": p.cols = tab.cols + ""
+  return bp_member(tab, operand, true)
+
 # A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
 fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   let k = e.k
@@ -186,6 +207,12 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
     return sm_not(a)
   if k == "call": return scan_pred(g, &p, e)
   if k != "bin" or e.kids.len != 2: return "!"
+  if e.op == "or" and e.kids[0].op == "or" and not g.workload_off and not g.lean:
+    let first = bp_first(e)
+    let tab = bp_class(e, bp_key(first))
+    if tab.cols != "":
+      let src = scan_operand(g, &p, first)
+      if src.startswith("vu_sl"): return scan_member(&p, tab, src)
   if e.op == "and" or e.op == "or":
     let a = scan_test(g, &p, e.kids[0])
     if a == "!": return "!"
@@ -200,7 +227,11 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   let b = scan_operand(g, &p, e.kids[1])
   if b == "!": return "!"
   # (at least one side read at the counter: a test of loop-invariant Bytes alone isn't worth one)
-  if not a.startswith("vu_sl") and not b.startswith("vu_sl"): return "!"
+  if not a.startswith("vu_sl") and not b.startswith("vu_sl") and not a.startswith("vu_b16_offset(") and not b.startswith("vu_b16_offset("): return "!"
+  # Both reads are registered first. Their bounds still limit the skip.
+  let edge = byte_edge(op, scan_edge(a), scan_edge(b))
+  if edge == "true": return "*"
+  if edge == "false": return ""
   return "((vu_b16)(" + a + " " + op + " " + b + "))"
 
 # is_letter(s[i]): a call of a function that only tests its Bytes (bp_prepare), tested in place, its
@@ -208,7 +239,7 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
 fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
   if e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.bpred): return "!"
   let fname = e.kids[0].name
-  if lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
+  if fname == p.ctr or fname in p.alias or lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
   let ps = g.fns[fname].params
   if e.kids.len - 1 != ps.len: return "!"
   var ops: [Str] = []
@@ -218,6 +249,8 @@ fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
     let o = scan_operand(g, &p, a.kids[0])
     if o == "!": return "!"
     ops.push(o)
+  if fname in g.bclass and (ops[0].startswith("vu_sl") or ops[0].startswith("vu_b16_offset(")):
+    return scan_member(&p, g.bclass[fname], ops[0])
   # (its names are its parameters and Byte consts: none may be a local here, or an alias)
   var names: [Str] = []
   bp_names(g.bpred[fname], &names)
@@ -227,6 +260,8 @@ fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
     for pa in ps:
       if pa.name == nm: isp = true
     if not isp and lookup(g, nm) >= 0: return "!"
+  for pa in ps:
+    if pa.name in p.alias: return "!"
   for j in 0..ps.len: p.alias[ps[j].name] = ops[j]
   let r = scan_test(g, &p, g.bpred[fname])
   for pa in ps: p.alias.remove(pa.name)
@@ -242,11 +277,16 @@ type ScanFlow:
   bad: Bool
 
 fn scan_block(g: G, var p: ScanPlan, b: Node, var f: ScanFlow):
+  let outer = p.alias.len
   for st in b.kids:
-    if f.bad: return
-    if f.u == "" and f.s == "": return
+    if f.bad or (f.u == "" and f.s == ""): break
     scan_stmt(g, &p, st, &f)
     if f.u.len + f.s.len + f.d.len > SCAN_MASK_MAX: f.bad = true
+  # A local can't shadow another local, but it can hide a constant
+  # until the block ends. Don't let its load escape into another arm.
+  if p.alias.len != outer:
+    for st in b.kids:
+      if st.k == "let": p.alias.remove(st.name)
 
 fn scan_stmt(g: G, var p: ScanPlan, st: Node, var f: ScanFlow):
   let k = st.k
@@ -362,6 +402,17 @@ fn scan_add_bound(var p: ScanPlan, b: ScanBound):
   if b.le: p.subs.push(b.c + 15)
   else: p.subs.push(b.c + 16)
 
+# Once scan_block has proved a step possible, a failed mask exits
+# exactly these loops. A local read on the path to break was checked
+# by scan_operand and is within the same block bounds as the test.
+fn scan_breaks(b: Node) -> Bool:
+  let n = b.kids.len
+  if n < 1 or n > 3 or b.kids[n - 1].k != "assign": return false
+  if n == 1: return true
+  if n == 3 and b.kids[0].k != "let": return false
+  let guard = b.kids[n - 2]
+  return guard.k == "if" and guard.kids.len == 2 and guard.kids[1].kids.len == 1 and guard.kids[1].kids[0].k == "break"
+
 # The plan for while loop n: its counter is the first conjunct's `i` in `i + c < B`.
 fn scan_while(g: G, n: Node) -> ScanPlan:
   var p = no_scan()
@@ -393,6 +444,11 @@ fn scan_while(g: G, n: Node) -> ScanPlan:
   if f.bad: return no_scan()
   p.mask = sm_and(rest, sm_or(f.d, f.s))
   scan_finish(&p)
+  # A loop with effects must resume the scalar body at a mismatch,
+  # as must a range loop.
+  if p.ok and p.cols != "" and p.lseq.len == 1 and scan_breaks(n.kids[1]):
+    let test = bp_member(ByteClass(p.cols + "", false), "vu_sl0", true)
+    p.prefix = p.mask == test or p.mask == sm_not(test)
   return p
 
 # The plan for range loop n (a..b, step 1) with b in C: the body's end and continue step.
@@ -470,6 +526,8 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
     elif j == 0 or p.smin[j] < kmin: kmin = p.smin[j]
   # the test on one position: the same expression on bytes
   var one = replace_all(p.mask, "vu_sl", "vu_sc")
+  one = replace_all(one, "vu_b16_offset(", "vu_byte_offset(")
+  one = replace_all(one, "vu_b16_member(", "vu_byte_member(")
   one = replace_all(one, "vu_b16_splat(", "(")
   one = replace_all(one, "(vu_b16)", "")
   one = replace_all(one, "(~", "(!")
@@ -477,28 +535,45 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   out.push("{{ /* the passes that only step " + p.ctr + ", skipped 16 at a time */")
   out.push("    int64_t vu_si = " + ctr + ", vu_lim = " + lim + ";")
   out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim" + low + ") {{")
-  for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
-  out.push("        if (" + one + ") {{")
-  # (a run of one, the next position failing the test, stepped here: blocks only for runs of two or
-  # more, as a block's load and test cost more than the pass they'd skip: a tokenizer's single spaces,
-  # bench/llm v2_vu_haiku/calc.vu. vu_si <= vu_lim leaves 16 bytes readable from vu_si.)
-  var two = one + ""
-  for j in 0..p.lseq.len:
-    out.push("            uint8_t vu_sd{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + " + 1];")
-    two = replace_all(two, "vu_sc{j}", "vu_sd{j}")
-  out.push("            if (!(" + two + ")) vu_si += 1;")
-  out.push("            else")
+  var mask = p.mask + ""
+  if p.prefix:
+    # A table lookup on one byte is cheap. Unroll the first block to
+    # avoid two shuffles and a mask reduction for short identifiers.
+    let src = "(" + p.seqs[p.lseq[0]] + ").data[vu_si + " + scan_roff(p, 0)
+    out.push("        static const uint8_t vu_bt[16] = {{" + p.cols + "}};")
+    one = "vu_byte_member(vu_sc0, vu_bt)"
+    mask = "vu_b16_member(vu_sl0, vu_bt)"
+    if p.mask.startswith("(~"):
+      one = "(!" + one + ")"
+      mask = sm_not(mask)
+    for k in 0..16:
+      out.push("        {{ uint8_t vu_sc0 = " + src + " + {k}]; if (!(" + one + ")) {{ " + ctr + " = vu_si + {k}; break; }} }}")
+    out.push("        vu_si += 16;")
+    out.push("        if (vu_si <= vu_lim)")
+  else:
+    for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
+    out.push("        if (" + one + ") {{")
+    # (a run of one, the next position failing the test, stepped here: blocks only for runs of two or
+    # more, as a block's load and test cost more than the pass they'd skip: a tokenizer's single spaces,
+    # bench/llm v2_vu_haiku/calc.vu. vu_si <= vu_lim leaves 16 bytes readable from vu_si.)
+    var two = one + ""
+    for j in 0..p.lseq.len:
+      out.push("            uint8_t vu_sd{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + " + 1];")
+      two = replace_all(two, "vu_sc{j}", "vu_sd{j}")
+    out.push("            if (!(" + two + ")) vu_si += 1;")
+    out.push("            else")
   out.push("            do {{")
   for j in 0..p.lseq.len: out.push("                vu_b16 vu_sl{j} = vu_b16_load((" + p.seqs[p.lseq[j]] + ").data + (vu_si + " + scan_roff(p, j) + "));")
   # (the next block's address doesn't wait for this block's test: the test only branches, and the
   # branch is predicted, so blocks overlap; computing the stop from the test each block made a chain
   # of about 15 cycles a block: bench/scan/findbyte.vu 0.84 -> 1.12 s, against 0.06 s now)
-  out.push("                vu_b16 vu_m = " + p.mask + ";")
+  out.push("                vu_b16 vu_m = " + mask + ";")
   out.push("                if (__builtin_expect(!vu_b16_all(vu_m), 0)) {{ vu_si += vu_b16_run(vu_m); break; }}")
   out.push("                vu_si += 16;")
   out.push("            }} while (vu_si <= vu_lim);")
   out.push("            " + ctr + " = vu_si;")
-  out.push("        }}")
+  if p.prefix: out.push("            if (vu_si <= vu_lim) break;")
+  else: out.push("        }}")
   out.push("    }}")
   out.push("}}")
   return out
