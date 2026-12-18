@@ -1,0 +1,64 @@
+# attack: values never negative kept unsigned at their edges (255, 65535, 2^32-1; 256 stays signed at two bytes), a clamp helper's result, pushes; a sorted, a popped and a passed list fall back to signed widths
+# expect: output 534070522 382416 316 255 65535 4294967295 256 255 249 209 298500 659152
+fn clamp8(x: Int) -> Int:
+  if x < 0: return 0
+  if x > 255: return 255
+  return x
+
+fn sumof(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn main():
+  let n = 3000
+  # 0..255 in a byte
+  var a: [Int] = [0] * n
+  for i in 0..n: a[i] = (i * 37) % 256
+  a[7] = 255
+  # 0..65535 in two
+  var b: [Int] = [0] * n
+  for i in 0..n: b[i] = (i * 7919) % 65536
+  b[3] = 65535
+  # 0..2^32-1 in four
+  var c: [Int] = [0] * n
+  for i in 0..n: c[i] = (i * 2654435761) % 4294967296
+  c[2] = 4294967295
+  # 256: two bytes (signed is fine there)
+  var d: [Int] = [0] * n
+  for i in 0..n: d[i] = i % 257
+  # a clamp through a helper: a byte
+  var e: [Int] = [0] * n
+  for i in 0..n: e[i] = clamp8(i * 3 - 1000)
+  # pushes
+  var f: [Int] = []
+  for i in 0..n: f.push((i * i) % 200 + 50)
+  # sorted: signed, two bytes
+  var s1: [Int] = [0] * n
+  for i in 0..n: s1[i] = (n - i) % 250
+  s1.sort()
+  # popped: signed
+  var p1: [Int] = []
+  for i in 0..10: p1.push(200 + i)
+  let last = p1.pop()
+  # passed to a function: signed
+  var q: [Int] = [0] * n
+  for i in 0..n: q[i] = i % 200
+  let qs = sumof(q)
+  # swapped pair
+  var x1: [Int] = [0] * 100
+  var x2: [Int] = [0] * 100
+  for r in 0..5:
+    for i in 0..100: x2[i] = (x1[i] + i * 7 + r * 13) % 256
+    swap(&x1, &x2)
+  # for-in and a condition with a read
+  var t = 0
+  for v in a: t += v
+  var cnt = 0
+  for i in 0..n - 1:
+    if (i % 2 == 0) and a[i] > 200: cnt += 1
+  var h = 0
+  for i in 0..n: h = (h * 31 + a[i] + b[i] * 3 + c[i] % 1000 + d[i] + e[i] + f[i] + s1[i] + q[i]) % 1000000007
+  var xs = 0
+  for i in 0..100: xs += x1[i] * (i + 1)
+  print("{h} {t} {cnt} {a[7]} {b[3]} {c[2]} {d[256]} {e[n - 1]} {s1[n - 1]} {last} {qs} {xs}")

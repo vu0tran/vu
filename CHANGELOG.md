@@ -7,6 +7,80 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fixed-width grids read by parallel loops, unsigned widths, helpers' early returns (v2 lives: -14% cycles, 2.3x less memory)
+
+The fixed-width lists of the round below stopped at a loop the compiler may run on threads: a list
+such a loop reads wasn't narrow at all (the scan refused any mention inside an auto-parallel
+wrapper), so v2_vu/life and v2_vu_haiku/life, whose generation loop is wrapped as a parallel map,
+kept both grids at 8 bytes.
+
+**Changed** (c4_stmt.vu, c3_expr.vu, c3b_calls.vu, c4d_scan.vu, c2_types.vu, rt/runtime.c):
+
+- A list whose facts fit a fixed width (`nl_fc`, set before the block's narrow scan) may be read by a
+  `par for` and by the parallel forms of a map, reduction, find or pipeline (`nl_par_reads`: only
+  `x[i]` and `x.len`; no binding of the name, no closure, `&`, spawn or store that mentions it). A
+  wrapper whose as-written loop reads it so but whose parallel form does more keeps the as-written
+  loop (`nl_par_why`, consulted by every wrapper's why-function, maps' included). The parallel chunk
+  functions and the outlined else-blocks (`cold_else`) capture it as a `vu_nl`; a par loop's element
+  reads go through `par_elem` at the fixed width.
+- `eager_side` (an `and`/`or` whose right side is one cheap load becomes `&`/`|`) refused narrow
+  reads, since they are calls: with life's grid at a byte its `alive and (n == 2 or n == 3)` turned
+  into branches, and v2_vu/life took 2.6x the cycles (0.1445G against 0.0556G). A fixed-width read
+  (`vu_nat(x.p, W, i)` with a constant W) is now judged as the plain load it is (`nl_fixed_loads`).
+- Unsigned widths: a list whose range starts at 0 or more is kept at 1 byte up to 255, 2 up to 65535,
+  4 up to 2^32-1 (width codes 8, 9, 10; `nl_sz` gives the bytes). Only lists the block doesn't sort,
+  pop or pass to a function (vu_nsort, vu_npop and the copies made for a callee, `nl_spec`, know the
+  signed widths only); those keep the signed width. The unsigned reads are in their own
+  `vu_natf`/`vu_ngetf`/`vu_nfitsf`, not in `vu_nat`'s switch: there they cost every list whose width
+  changes at run time (bench/llm vu/topo +1.9% instructions, +9% cycles, all for nothing it used).
+  The prefetchers (`vu_mpfn`, `VU_GPF_IXN`) and the bulk loops (`bulk_var`) don't take an unsigned list.
+- Helpers' results: the range walk narrows a value after `if c: return/break/continue` (the
+  condition is false below it, when none of its names is assigned in the function) and through `or`
+  when it's false, in element-facts walks as well as loop bodies. `fn clamp(x): if x < 0: return 0;
+  if x > 200: return 200; return x` gives 0..200, not -300..4695.
+
+**Measured** (instructions retired / cycles from `/usr/bin/time -l`, best of 3; 400x400 grid, 60
+generations; Rust is bench/llm/rs and rs_haiku):
+
+| program | threads | instructions | cycles | memory | Rust |
+|---|---|---|---|---|---|
+| v2_vu/life | 1 | 0.2990G -> 0.3063G (+2.4%) | 0.0554 -> 0.0471 (-15%) | 3.9 -> 1.7 MB | 0.6332G / 0.1300 / 1.5 MB |
+| v2_vu/life | default | 0.2990G -> 0.3064G (+2.5%) | 0.0559 -> 0.0471 (-16%) | 3.9 -> 1.7 MB | |
+| v2_vu_haiku/life | 1 | 0.3017G -> 0.3062G (+1.5%) | 0.0552 -> 0.0475 (-14%) | 4.6 -> 1.8 MB | 0.6880G / 0.0969 / 1.6 MB |
+| v2_vu_haiku/life | default | 0.3016G -> 0.3062G (+1.5%) | 0.0552 -> 0.0472 (-14%) | 4.6 -> 1.8 MB | |
+
+The outputs are identical, and the C after the runtime is byte for byte the same for every other
+program in bench/llm, bench/lib and bench/workloads (their binaries' code, checked for topo,
+dijkstra, life, calc and knucleotide, too: the runtime's new functions are unused there). The
+grids hold 0 and 1, so the unsigned widths change no bench program; nor do the helpers' early returns.
+
+**Attack rounds** (tests/targeted/6370-6381; each new C path through tests/try.sh, and the par ones
+under `CC=clang --tsan` with `VU_THREADS=8`):
+
+1. Par reads of fixed lists at their edges (127/-128, 32767/-32768), a map wrapper reading a fixed
+   grid, the eager `&` on a fixed read, a swapped pair read by a par loop, a user's `par for` reading a
+   fixed list. **Found** (all build failures of the new path, no wrong output): the outlined
+   else-block copied a `vu_nl` into an `L_Int`; a map wrapper chose its parallel form since `pm_why`
+   didn't ask about narrow lists; a `par for` read `.data` of a `vu_nl` (`par_elem`). Fixed.
+2. Unsigned edges (255/256, 65535/65536, 2^32-1), a clamp helper, pushes, sort/pop/pass falling back
+   to signed, a swapped unsigned pair read by a par loop, a move from an 8-byte list (copy down), a
+   loop's spare buffer. **Found**: the unsigned cases in `vu_nat`'s shared switch cost the topos and two
+   dijkstras 1.5-3.5% more instructions, vu/topo 9% more cycles (moved into `vu_natf`); the prefetch and bulk
+   paths read with `vu_nat` and would have read an unsigned byte as signed (excluded); a `.pop()` inside
+   a nested block wasn't seen by the top-level test (`nl_calls_method`). No wrong output reached a test.
+3. Sources that must not be bounded: a list written through a var parameter, a value changed through
+   `&` after its bound, a `break` out of a loop, a `while true`, a par loop's `+ 1` of 255, negative
+   `%`, a big `>>`, lists sent on a channel, moved to a task, through a generic `own` parameter, pushed
+   into a `[[Int]]`. Nothing found.
+
+**Not done**:
+
+- The dijkstras' lists: their values come from the input (node ids, and `head`/`nxt` indexes up to the
+  edge count), so no range proves a width; they need a width that changes at run time, which they
+  have when the lists are narrow at all.
+- `[[Int]]` rows: the one bench user, workloads/life, passes its `[[Int]]` grid to `step` and
+  `regions`, so the rows' facts would have to cross functions; not worth it for one program.
+
 ## [Int] grids proven small are kept at 1, 2 or 4 bytes from the start (Game of Life: -3 to -11% cycles, half the memory)
 
 A narrow `[Int]` (one the rest of its block only indexes, pushes to, sorts and loops over) started at 8

@@ -570,7 +570,7 @@ fn reserve(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let n = value(&g, e.kids[1].kids[0], "Int")
   if p.ty == "Str": return CT("vu_str_reserve_n(&" + p.code + ", " + n.code + ", {lnc(e.line)})", "~void")
-  if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nreserve(&" + p.code + ", " + nl_wv(g, p.root) + ", " + n.code + ", {lnc(e.line)})", "~void")
+  if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nreserve(&" + p.code + ", " + nl_sz(nl_wv(g, p.root)) + ", " + n.code + ", {lnc(e.line)})", "~void")
   return CT("vu_reserve_" + mg(g, p.ty) + "(&" + p.code + ", " + n.code + ", {lnc(e.line)})", "~void")
 
 fn pop_call(var g: G, e: Node) -> CT:
@@ -1162,7 +1162,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let tv = tmp(&g)
       pre.push(cty + " " + tv + " = " + c + ";")
       c = tv
-    if j in nla: c = c + ", " + nl_wv(g, lookup(g, a.name))
+    if j in nla:
+      let aw = nl_wv(g, lookup(g, a.name))
+      if nl_sz(aw) != aw: err(g, e.line, "internal error: a list kept at an unsigned width passed to a function")
+      c = c + ", " + aw
     codes[j] = c
   g.note = note0
   for di in 0..def_idx.len:
@@ -2227,6 +2230,7 @@ fn sort_method(var g: G, e: Node) -> CT:
   if nargs_of(e) > 1 or (nargs_of(e) == 1 and e.kids[1].name != "reverse"): err(g, e.line, "sort() takes no arguments, or reverse: true")
   write_check(&g, p, e.line, false)
   let rev = reverse_arg(&g, e, false)
+  if p.is_name and g.vars[p.root].nlw != "" and nl_sz(nl_wv(g, p.root)) != nl_wv(g, p.root): err(g, e.line, "internal error: sort() of a list kept at an unsigned width")
   if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nsort(&" + p.code + ", " + nl_wv(g, p.root) + ", " + rev + ")", "~void")
   return CT("vu_sort_" + sf + "((" + p.code + ").data, (" + p.code + ").len, " + rev + ")", "~void")
 

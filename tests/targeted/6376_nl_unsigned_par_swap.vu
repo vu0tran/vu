@@ -1,0 +1,42 @@
+# attack: two grids of 0..255 kept at an unsigned byte, swapped, then read by a par loop and by loops the compiler may run on threads
+# expect: output 506157575 4464365 17350 7100517 255
+fn main():
+  let n = 20000
+  var x1: [Int] = [0] * n
+  var x2: [Int] = [0] * n
+  for r in 0..6:
+    for i in 0..n:
+      if x1[i] > 100: x2[i] = 255
+      else: x2[i] = (i * 7 + r * 13) % 256
+    swap(&x1, &x2)
+  # read by a par loop and by a loop the compiler may run on threads
+  var o: [Int] = [0] * n
+  par for i in 0..n:
+    o[i] = x1[i] * 1000 + 7
+  var rows: [Int] = [0] * 100
+  for r in 0..100:
+    var k = 0
+    for c in 0..200: k += x1[r * 200 + c]
+    rows[r] = k
+  # a list made fresh on each pass (the loop's spare), unsigned
+  var tot = 0
+  for r in 0..50:
+    var fr: [Int] = []
+    for i in 0..300: fr.push(i % 200 + r)
+    var m = 0
+    for v in fr: m = max(m, v)
+    tot += m + fr[299]
+  # moved into from an 8-byte list declared inside, and out to one
+  var y: [Int] = [0] * 10
+  for i in 0..10: y[i] = 250 + i % 6
+  if n > 5:
+    var big: [Int] = []
+    for i in 0..10: big.push(240 + i)
+    y = big
+  var s = 0
+  for i in 0..n: s = (s * 131 + x1[i] + o[i]) % 1000000007
+  var rs = 0
+  for v in rows: rs += v
+  var ys = 0
+  for v in y: ys = ys * 3 + v
+  print("{s} {rs} {tot} {ys} {x1[n - 1]}")

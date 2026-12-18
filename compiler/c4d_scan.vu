@@ -713,6 +713,8 @@ fn bulk_var(g: G, e: Node, t: Str, write: Bool) -> Str:
   if v < 0: return ""
   let x = g.vars[v]
   if x.ty != t or x.state != "no" or (x.kind != "local" and x.kind != "param"): return ""
+  # (not an [Int] kept at an unsigned width, which the bulk loops' reads (vu_nat) don't know: nl_sz)
+  if x.nlw != "" and nl_sz(x.nlw) != x.nlw: return ""
   if write and (not x.mutable or x.kind != "local" or x.ptr or x.frozen.len > 0): return ""
   return var_lv(g, v)
 

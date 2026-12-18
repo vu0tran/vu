@@ -451,7 +451,15 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   if nl_swap_other(g, e, name) != "": return true
   if e.k == "assign" and nl_move_other(e, name) != "": return true
   if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "spawn": return not mentions(e, name)
-  if e.k == "range" and e.is_par: return not mentions(e, name)
+  # (a list that will be kept at a fixed width, nl_fixed, may be read by a par loop's passes: its
+  # width never changes, so its buffer and elements stay where they are, as a list's do)
+  if e.k == "range" and e.is_par: return not mentions(e, name) or (name in g.nl_fc and nl_par_reads(e, name))
+  # (a loop with a parallel form beside it, parelem_wrap, parred_wrap, parmap_wrap: one kept at a fixed
+  # width that the loop only reads is read by the chunks of the parallel form too; one the loop changes
+  # (an output) keeps the loop as written: alone_why)
+  if e.k == "if" and e.op == "parmap" and name in g.nl_fc and e.kids.len == 3 and mentions(e.kids[1], name):
+    if not nl_uses(g, e.kids[1], name): return false
+    return not nl_par_reads(e.kids[1], name) or nl_par_reads(e.kids[2], name)
   # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written. The parallel
   # form is picked only when no list it reads is kept narrow, alone_why; a list it writes at its
   # counter isn't kept narrow, so that it can be)
@@ -494,6 +502,23 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
     return true
   for k in e.kids:
     if not nl_uses(g, k, name): return false
+  return true
+
+# Whether e only reads name's elements (name[i], not stored to, nor passed with &) and its length:
+# what a par loop's passes may do with a list kept at a fixed width (nl_uses, alone_why)
+fn nl_par_reads(e: Node, name: Str) -> Bool:
+  if e.k == "name": return e.name != name
+  if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
+  if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): return false
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "spawn": return not mentions(e, name)
+  if e.k == "assign" and e.kids.len > 0 and mentions(e.kids[0], name):
+    # (a store to it, or to something a read of it picks: xs[ys[i]] = v reads ys)
+    let t = e.kids[0]
+    if not (t.k == "index" and t.kids.len == 2 and not nl_is(t.kids[0], name) and not mentions(t.kids[0], name)): return false
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name): return nl_par_reads(e.kids[1], name)
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and nl_is(e.kids[0], name): return true
+  for k in e.kids:
+    if not nl_par_reads(k, name): return false
   return true
 
 # The other list of swap(&name, &other) or swap(&other, &name), two plain names ("" for anything else)
@@ -542,7 +567,44 @@ fn nl_fact_width(g: G, x: Str) -> Int:
     elif v >= -32768 and v <= 32767: k = 1
     elif v >= -2147483648 and v <= 2147483647: k = 2
     w = max(w, k)
+  # (values that are never negative and need fewer bytes unsigned: 8, 9 or 10, a byte for 0..255, two
+  # for 0..65535, four for 0..2^32-1, read without the sign: nl_sz)
+  if iv.lo >= 0:
+    var u = 3
+    if iv.hi <= 255: u = 0
+    elif iv.hi <= 65535: u = 1
+    elif iv.hi <= 4294967295: u = 2
+    if u < w: return 8 + u
   return w if w < 3 else -1
+
+# nl_fact_width for a list x of block b: an unsigned width only when b neither sorts x, pops from it
+# nor passes it to a function (vu_nsort, vu_npop and a function's copy for lists kept narrow, nl_spec,
+# know only signed widths): the signed width then, or none
+fn nl_block_width(g: G, b: Node, x: Str) -> Int:
+  let w = nl_fact_width(g, x)
+  if w < 8: return w
+  var plain = true
+  for st in b.kids:
+    if plain and (nl_calls_method(st, x, "sort") or nl_calls_method(st, x, "pop") or nl_passes(st, x)): plain = false
+  if plain: return w
+  let iv = g.elem_iv[x]
+  if iv.hi <= 32767: return 1
+  if iv.hi <= 2147483647: return 2
+  return -1
+
+# Whether e, anywhere inside, calls name.m()
+fn nl_calls_method(e: Node, name: Str, m: Str) -> Bool:
+  if nl_method(e, name, m): return true
+  for k in e.kids:
+    if nl_calls_method(k, name, m): return true
+  return false
+
+# Whether e passes name to a function (a call's argument)
+fn nl_passes(e: Node, name: Str) -> Bool:
+  if e.k == "call" and nl_passed(e, name): return true
+  for k in e.kids:
+    if nl_passes(k, name): return true
+  return false
 
 # The lists of block b kept narrow (nl_ok) whose values are all proven to fit in fewer bytes than 8
 # (nl_fact_width): kept at that width for good (nl_fixw), whatever their size, with no loop copies
@@ -557,7 +619,7 @@ fn nl_fixed(var g: G, b: Node):
     if st.k == "let": blk[st.name] = true
     if st.k == "let" and st.id in g.nl_ok:
       ids[st.name] = st.id
-      let w = nl_fact_width(g, st.name)
+      let w = nl_block_width(g, b, st.name)
       if w >= 0: cand[st.name] = w
   if ids.len == 0: return
   var pairs: [Str] = []
@@ -1046,17 +1108,23 @@ fn stmts(var g: G, b: Node) -> Bool:
   # (an [Int] the rest of the block only indexes, pushes to, sorts and loops over is kept narrow:
   # see nl_uses and nl_let; VU_NL=0 in the environment turns it off, to measure)
   if g.nl_on:
+    # (the lists whose values fit a fixed width, which par loops may read: nl_uses)
+    g.nl_fc = {}
+    for st in b.kids:
+      if st.k == "let" and nl_init(g, st) and nl_block_width(g, b, st.name) >= 0: g.nl_fc[st.name] = true
     for i in 0..b.kids.len:
       if b.kids[i].k == "let" and nl_init(g, b.kids[i]):
         var ok = true
         var fs: [Str] = []
         for j in i + 1..b.kids.len:
-          if ok and not nl_uses(g, b.kids[j], b.kids[i].name): ok = false
+          if ok and not nl_uses(g, b.kids[j], b.kids[i].name):
+            ok = false
           if ok: nl_callees(b.kids[j], b.kids[i].name, &fs)
         for f in fs:
           for j in 0..b.kids.len:
             if nl_binds(b.kids[j], f): ok = false
         if ok: g.nl_ok[b.kids[i].id] = true
+    g.nl_fc = {}
     nl_fixed(&g, b)
   # (a let of a lending function's call the rest of the block only reads may be a lent view: vl_let)
   if g.vl_ok.len > 0:
@@ -1881,6 +1949,19 @@ fn pr_why(var g: G, n: Node) -> Str:
   if w == "": return alone_why(&g, lp)
   return w
 
+# Why loop lp's passes can't run on threads for a list kept narrow it names ("" if none): one kept at a
+# width that can change (a par loop can't read it), or one kept at a fixed width that it doesn't only
+# read (nl_par_reads: a push, a store, anything but reading its elements and length)
+fn nl_par_why(g: G, lp: Node) -> Str:
+  var names: [Str] = []
+  nl_names(lp, &names)
+  for nm in names:
+    let v = lookup(g, nm)
+    if v < 0 or g.vars[v].nlw == "": continue
+    if not nl_const(g.vars[v].nlw): return "it reads " + nm + ", kept narrow"
+    if not nl_par_reads(lp, nm): return "it changes " + nm + ", kept narrow"
+  return ""
+
 # Why loop lp keeps what it gets on one thread rather than go to threads by itself: a list it reads
 # kept narrow or as bits (nl_let, bits_ok: a par loop can read neither), a nest tiled or reordered
 # (tile_loop), searches through an index (lix_loop), calls of tree or list searches interleaved
@@ -1892,7 +1973,7 @@ fn alone_why(var g: G, lp: Node) -> Str:
   for nm in names:
     if g.lix.get(nm, "") != "": return "it reads " + nm + ", searched through an index around it"
     let v = lookup(g, nm)
-    if v >= 0 and g.vars[v].nlw != "": return "it reads " + nm + ", kept narrow"
+    if v >= 0 and g.vars[v].nlw != "": return nl_par_why(g, lp)
     if v >= 0 and g.vars[v].bits: return "it reads " + nm + ", kept as bits"
   if tile_would(g, lp): return "its nest is tiled or reordered on one thread"
   if not (lp.id in g.lix_skip) and lix_names(g, lp).len > 0: return "its searches look in an index on one thread"
@@ -2012,6 +2093,7 @@ fn pm_why(var g: G, n: Node) -> Str:
     decls[o] = true
   let w = ap_walk(g, body, decls)
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return nl_par_why(g, lp)
   return w
 
 # Carry one byte count across iterations. Admit only direct appends and an
@@ -3266,7 +3348,7 @@ fn nl_let_fixed(var g: G, n: Node, fw: Int) -> Bool:
     if lookup(g, g.vars[s0].name) == s0 and g.vars[s0].ty == "[Int]": sv = s0
   if sv >= 0:
     let sc = g.vars[sv].cname
-    emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap << {3 - fw} }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0;")
+    emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap << {3 - (fw & 3)} }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0;")
   elif e.k == "list":
     emit(&g, "vu_nl " + cname + " = {{0}};")
   else:
@@ -3284,7 +3366,16 @@ fn nl_let_fixed(var g: G, n: Node, fw: Int) -> Bool:
 
 # Whether width w of an [Int] kept narrow (its C) is a constant fixed for good (nl_let_fixed)
 fn nl_const(w: Str) -> Bool:
-  return w == "0" or w == "1" or w == "2"
+  return w == "0" or w == "1" or w == "2" or w == "8" or w == "9" or w == "10"
+
+# The size of the elements of an [Int] kept narrow at width w (its C), as log2 of their bytes: w itself,
+# or for the unsigned widths of a list kept at a fixed width, 8, 9 and 10 (0..255, 0..65535,
+# 0..2^32-1: nl_fact_width), 0, 1 and 2. Every read takes w (vu_nat); what counts bytes takes this.
+fn nl_sz(w: Str) -> Str:
+  if w == "8": return "0"
+  if w == "9": return "1"
+  if w == "10": return "2"
+  return w + ""
 
 # s.f + "" or "" + s.f, where s.f is a string in a variable, a field or an element: the side that's
 # the place (-1: e is something else)
@@ -3874,9 +3965,9 @@ fn nl_move(var g: G, n: Node, xv: Int, yv: Int) -> Bool:
   let t = tmp(&g)
   let xc = p.code
   if nl_const(xw) and xw == yw:
-    emit(&g, "{{ vu_nl " + t + " = " + mv + "; vu_nl_free(&" + xc + ", " + xw + "); " + xc + " = " + t + "; }}")
+    emit(&g, "{{ vu_nl " + t + " = " + mv + "; vu_nl_free(&" + xc + ", " + nl_sz(xw) + "); " + xc + " = " + t + "; }}")
   elif nl_const(xw) and yw == "":
-    emit(&g, "{{ " + ct(g, "[Int]") + " " + t + " = " + mv + "; vu_nl " + t + "s = {{ " + t + ".data, " + t + ".len, " + t + ".cap }}; vu_nl_free(&" + xc + ", " + xw + "); vu_nl_from8(&" + xc + ", " + xw + ", &" + t + "s); }}")
+    emit(&g, "{{ " + ct(g, "[Int]") + " " + t + " = " + mv + "; vu_nl " + t + "s = {{ " + t + ".data, " + t + ".len, " + t + ".cap }}; vu_nl_free(&" + xc + ", " + nl_sz(xw) + "); vu_nl_from8(&" + xc + ", " + xw + ", &" + t + "s); }}")
   elif xw == "" and nl_const(yw):
     emit(&g, "{{ vu_nl " + t + " = " + mv + "; vu_nl " + t + "d; vu_nl_to8(&" + t + "d, &" + t + ", " + yw + "); drop_" + mg(g, "[Int]") + "(&" + xc + "); " + xc + " = (" + ct(g, "[Int]") + "){{ (int64_t *)" + t + "d.p, " + t + "d.len, " + t + "d.cap }}; }}")
   else: err(g, n.line, "internal error: an assignment between lists kept narrow at different widths")
@@ -3913,7 +4004,9 @@ fn nl_assign(var g: G, n: Node, p: Place) -> Bool:
     emit(&g, "{{ int64_t " + tv + " = " + c.code + "; int64_t " + ti + " = " + p.nli + "; " + set + " }}")
     return false
   let op = n.op[0..n.op.len - 1]
-  let rsfx = sfx if sfx == "k" else ""
+  var rsfx = sfx if sfx == "k" else ""
+  # (an unsigned width, read by vu_natf: nl_sz)
+  if nl_sz(w) != w: rsfx = "f"
   var old = "vu_nat" + rsfx + "(" + p.nll + ".p, " + wk + ", " + ti + ")"
   if not p.nlu: old = "vu_nget" + rsfx + "(&" + p.nll + ", " + wk + ", " + ti + ", {lnc(n.line)})"
   let ov = tmp(&g)
@@ -5029,6 +5122,8 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         cty = g.lam_envs_ty[g.lam_envs_ty.len - 1] + " *"
       else:
         cty = ct(g, g.vars[v].ty)
+        # (an [Int] kept narrow: its header)
+        if g.vars[v].nlw != "" and not g.vars[v].ptr: cty = "vu_nl"
         if g.vars[v].ptr: cty = cty + " *"
       if c == "" or c in seen or not is_name_start(c[0]) or not (c in words if all_name_chars(c) else has_word(text, c)): continue
       seen[c] = true
@@ -5058,6 +5153,7 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       let isp = g.vars[v].ptr and c != "env"
       var base = cty
       if isp: base = ct(g, g.vars[v].ty)
+      if isp and g.vars[v].nlw != "": inl = true
       var src = "&" + c
       if isp: src = c + ""
       # (a local's value goes through a copy of its own: its address taken, even only by memcpy, kept
@@ -5499,6 +5595,10 @@ fn cpu_range(var g: G, n: Node) -> Bool:
         if c == "" or c in seen or c == cn or not has_word(text, c): continue
         seen[c] = true
         var cty = ct(g, g.vars[v].ty)
+        # (an [Int] kept at a fixed width, which the passes only read: its header, nl_par_reads)
+        if g.vars[v].nlw != "":
+          if not nl_const(g.vars[v].nlw) or g.vars[v].ptr: err(g, n.line, "internal error: a par loop reads a list kept narrow")
+          cty = "vu_nl"
         if g.vars[v].ptr: cty = cty + " *"
         # (restrict as in the function around it: distinct Vu variables never share what they point
         # at while one of them changes it)
@@ -6854,6 +6954,9 @@ fn nl_elem_range(g: G, e: Node) -> [Int]:
   if w == "0": return [-128, 127]
   if w == "1": return [-32768, 32767]
   if w == "2": return [-2147483648, 2147483647]
+  if w == "8": return [0, 255]
+  if w == "9": return [0, 65535]
+  if w == "10": return [0, 4294967295]
   return []
 
 # A range of e known at compile time, from the ranges of struct fields (field_ranges in c5_build.vu):
@@ -7361,7 +7464,28 @@ fn rp_divisors(e: Node, var out: {Str: Bool}):
 fn rp_block(g: G, var c: RCtx, s: VScan, b: Node, var env: {Str: IV}, assigned: {Str: Bool}):
   var inner: {Str: IV} = {}
   for x, v in env: inner[x] = iv_copy(v)
-  for st in b.kids: rp_stmt(g, &c, s, st, &inner, assigned)
+  for st in b.kids:
+    rp_stmt(g, &c, s, st, &inner, assigned)
+    # (elem_facts: after `if x < 0: return 0` the rest of the block has x >= 0, for a name nothing
+    # assigns: clamp-like helpers' results, rp_call)
+    if c.facts and st.k == "if" and not st.flag2 and st.kids.len == 2 and rp_exits(st.kids[1]) and rp_cond_fixed(st.kids[0], assigned, s):
+      rp_narrow(g, &c, s, st.kids[0], false, &inner, b)
+
+# Whether block b always leaves the block around it: its last statement a return, break, continue or
+# fail (never falls through to the statement after it)
+fn rp_exits(b: Node) -> Bool:
+  if b.kids.len == 0: return false
+  let k = b.kids[b.kids.len - 1].k
+  return k == "return" or k == "break" or k == "continue" or k == "fail"
+
+# Whether every name cond reads keeps its value for good: none is assigned, passed with & or changed
+# by the loop (a let, a parameter, a loop's counter inside its body)
+fn rp_cond_fixed(cond: Node, assigned: {Str: Bool}, s: VScan) -> Bool:
+  var ns: {Str: Bool} = {}
+  eager_names(cond, &ns)
+  for x, _ in ns:
+    if x in assigned or x in s.changed or x in s.inc or x in s.dec: return false
+  return true
 
 # x, supposed to stay in its box, is given a value in range r
 fn rp_hyp_set(var c: RCtx, x: Str, r: IV):
@@ -7440,7 +7564,7 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
       var benv: {Str: IV} = {}
       for x, v in env: benv[x] = iv_copy(v)
       if st.flag2: benv[st.name] = iv_top()
-      elif c.depth == 0: rp_narrow(g, &c, s, st.kids[0], bi == 1, &benv, st.kids[bi])
+      elif c.depth == 0 or c.facts: rp_narrow(g, &c, s, st.kids[0], bi == 1, &benv, st.kids[bi])
       var inner: {Str: IV} = {}
       for x, v in benv: inner[x] = iv_copy(v)
       for bst in st.kids[bi].kids: rp_stmt(g, &c, s, bst, &inner, assigned)
@@ -7510,6 +7634,11 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
   if cond.k == "bin" and cond.op == "and" and truth and cond.kids.len == 2:
     rp_narrow(g, &c, s, cond.kids[0], true, &env, blk)
     rp_narrow(g, &c, s, cond.kids[1], true, &env, blk)
+    return
+  # (elem_facts: where a or b is false, both are: `if x < 0 or x > 255: return 0`)
+  if c.facts and cond.k == "bin" and cond.op == "or" and not truth and cond.kids.len == 2:
+    rp_narrow(g, &c, s, cond.kids[0], false, &env, blk)
+    rp_narrow(g, &c, s, cond.kids[1], false, &env, blk)
     return
   if cond.k == "un" and cond.op == "not" and cond.kids.len == 1:
     rp_narrow(g, &c, s, cond.kids[0], not truth, &env, blk)
@@ -9982,7 +10111,9 @@ fn lpf_emit(var g: G, id: Int):
       else:
         let lv = lookup(g, ln)
         let xs = var_lv(g, lv)
-        if g.vars[lv].nlw != "": emit(&g, "vu_mpfn_" + mm + "(&" + var_lv(g, mv) + ", (" + xs + ").p, " + nl_wv(g, lv) + ", " + i + " + VU_PF_AHEAD, (" + xs + ").len);")
+        if g.vars[lv].nlw != "":
+          # (not one kept at an unsigned width, which vu_mpfn's reads don't know: nl_sz)
+          if nl_sz(g.vars[lv].nlw) == g.vars[lv].nlw: emit(&g, "vu_mpfn_" + mm + "(&" + var_lv(g, mv) + ", (" + xs + ").p, " + nl_wv(g, lv) + ", " + i + " + VU_PF_AHEAD, (" + xs + ").len);")
         else: emit(&g, "vu_mpf_" + mm + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + VU_PF_AHEAD, (" + xs + ").len);")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
@@ -10011,7 +10142,8 @@ fn emit_prefetch(var g: G, spec: Str):
       var n = "(" + xs + ").len"
       if ws.len > 4: n = "(" + ws[j + 1] + " ? (" + xs + ").len : 0)"
       # (keys in an [Int] kept narrow: read at its width, vu_mpfn)
-      if g.vars[lv].nlw != "": emit(&g, "vu_mpfn_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").p, " + nl_wv(g, lv) + ", " + i + " + VU_PF_AHEAD, " + n + ");")
+      if g.vars[lv].nlw != "":
+        if nl_sz(g.vars[lv].nlw) == g.vars[lv].nlw: emit(&g, "vu_mpfn_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").p, " + nl_wv(g, lv) + ", " + i + " + VU_PF_AHEAD, " + n + ");")
       else: emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + VU_PF_AHEAD, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
@@ -10120,6 +10252,8 @@ fn gpf_ix(g: G, e: Node, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}) -> Str:
     if yc == "" or tkind(g, yt) != "list" or inner_of(yt) != "Int": return ""
     # (an index list kept narrow: read by its width now)
     let nw = gpf_nlw(g, y)
+    # (not by one kept at an unsigned width, which VU_GPF_IXN's read doesn't know: nl_sz)
+    if nw != "" and nl_sz(nw) != nw: return ""
     if nw != "": return "VU_GPF_IXN(" + yc + ", " + nw + ", #AT#)"
     return "VU_GPF_IX(" + yc + ", #AT#)"
   if e.k == "field" and e.kids.len == 1:
@@ -10173,7 +10307,7 @@ fn gpf_site(g: G, ix: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bo
   p.what.push(node_desc(x))
   p.zs.push("")
   p.zbits.push(false)
-  p.nlw.push(gpf_nlw(g, x))
+  p.nlw.push(nl_sz(gpf_nlw(g, x)))
   return p.xs.len - 1
 
 # The sites in e (fld: the field read of the element, when e is the base of one)
@@ -10659,7 +10793,7 @@ fn ipf_c(e: Node, env: {Str: Str}) -> Str:
     let ln = ipf_list(e.kids[0])
     let xs = env[ln] + ""
     let wk = "$w " + ln
-    if wk in env: return "vu_pf_atn((" + xs + ").p, " + env[wk] + ", (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
+    if wk in env: return "vu_pf_atn" + ("f" if nl_sz(env[wk]) != env[wk] else "") + "((" + xs + ").p, " + env[wk] + ", (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
     return "vu_pf_at((" + xs + ").data, (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
   if e.k == "field":
     let cn = ipf_col(e)
@@ -11276,7 +11410,8 @@ fn s_each(var g: G, n: Node) -> Bool:
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     elif nlw != "":
       let ev = tmp(&g)
-      emit(&g, "int64_t " + ev + " = vu_nat(" + lp + "->p, " + nlw + ", " + ix + "); int64_t *" + vc + " = &" + ev + ";")
+      let rf = "f" if nl_sz(nlw) != nlw else ""
+      emit(&g, "int64_t " + ev + " = vu_nat" + rf + "(" + lp + "->p, " + nlw + ", " + ix + "); int64_t *" + vc + " = &" + ev + ";")
       rep_note(&g, n.kids[0].name + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
     else:
       emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
@@ -12986,7 +13121,7 @@ fn presize(var g: G, n: Node, body: Node, trips: Str, skip: Str):
     if g.vars[v].nlw != "":
       # (an [Int] kept narrow: at its width, VU_NPRESIZE)
       if recv.k != "name": continue
-      emit(&g, "VU_NPRESIZE(" + var_lv(g, v) + ", " + nl_wv(g, v) + ", " + cnt + ");")
+      emit(&g, "VU_NPRESIZE(" + var_lv(g, v) + ", " + nl_sz(nl_wv(g, v)) + ", " + cnt + ");")
       rep_note(&g, "room for " + x + "'s pushes made before the loop")
       continue
     let lt = chain_ty(g, recv)

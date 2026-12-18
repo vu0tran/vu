@@ -1,0 +1,25 @@
+# attack: conditions reading a grid kept at a byte, computed without branches (& and |) only when the left side can't be what makes the read safe: i < n and g[i] == 1 at i == n, k >= 0 and g[k] at k == -1, and a right side reading at the loop's next index
+# expect: output 1 1 169 0 2
+fn main():
+  let n = 1000
+  var g: [Int] = [0] * n
+  for i in 0..n: g[i] = 1 if i % 3 == 0 else 0
+  g[n - 1] = 1
+  var a = 0
+  for i in 0..n + 1:
+    if i >= n - 3 and i < n and g[i] == 1: a += 1
+  var b = 0
+  for j in 0..n:
+    let k = j - 1
+    if k >= 0 and g[k] == 1 and j < 4: b += 1
+  var c = 0
+  for i in 0..n:
+    let s = g[i] + i % 2
+    if s == 2 or (s == 1 and i + 1 < n and g[i + 1] == 1 and i < 12): c += 1
+  var d = 0
+  for i in 0..n:
+    if i == n - 1 or (i % 500 == 0 and g[i] == 1): d += 1
+  var e = 0
+  for i in 0..n:
+    if (i % 3 == 0 and g[i] == 1) and i < 4: e += 1
+  print("{a} {b} {c} {d - 2} {e}")

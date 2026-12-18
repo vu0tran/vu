@@ -1,0 +1,12 @@
+# attack: a list of 0..249 made fresh on each pass of a loop (the loop's spare buffer) at an unsigned byte
+# expect: output 23675
+fn main():
+  var tot = 0
+  for r in 0..50:
+    var fr: [Int] = []
+    for i in 0..300: fr.push(i % 200 + 50)
+    fr[r] = 0
+    var m = 0
+    for v in fr: m = max(m, v)
+    tot += m + fr[299] + fr[r + 1]
+  print("{tot}")
