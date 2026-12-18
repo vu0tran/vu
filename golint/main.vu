@@ -148,7 +148,6 @@ fn sc_dotw(c: cfg.Cfg) -> [Str]:
 # other than their default
 fn unused_missing(c: cfg.Cfg) -> [Str]:
   var out: [Str] = []
-  if cfg.is_enabled(c, "ineffassign") and doc.bool_of(c.d, doc.get(c.d, cfg.lsettings(c, "ineffassign"), "check-escaping-errors"), false): out.push("ineffassign check-escaping-errors")
   if not cfg.is_enabled(c, "unused"): return out
   let s = cfg.lsettings(c, "unused")
   let keys = ["field-writes-are-uses", "post-statements-are-reads", "exported-fields-are-used", "parameters-are-used", "local-variables-are-used", "generated-is-used"]
@@ -242,7 +241,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   var gerr = ""
   if cfg.is_enabled(c, "gci"): gerr = gci_issues(c, metafmt.gci_opts(c), p, &issues)
   if cfg.is_enabled(c, "golines"): golines_issues(c, p, &issues)
-  if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
+  if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues, doc.bool_of(c.d, doc.get(c.d, cfg.lsettings(c, "ineffassign"), "check-escaping-errors"), false))
   # (revive's rules, govet's sigchanyzer and testinggoroutine, and some tail2 linters read go/parser's
   # object resolution, which ineffassign computes when it runs)
   if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet") or tail2.needs_resolve(c)) and p.pobj.len == 0:
