@@ -30,6 +30,24 @@ one() {
   fi
   out=$(timeout 60 $VU build "$f" --san -o "$work/prog" 2>&1); code=$?
   if [ $code -eq 124 ]; then fail=$((fail+1)); echo "FAIL  $f"; echo "      attack: $attack"; echo "      result: COMPILER HUNG (killed after 60 s)"; rm -rf "$work"; return; fi
+  # The result cache (VU_CACHE set, VU_TARGETED_RESULTS not 0): an output or panic test whose file and
+  # binaries (the sanitizer build, and the pool build where that runs) are byte for byte the ones of a
+  # run that passed before, on the same machine image (VU_CACHE is per image in CI), can't do anything
+  # else now: it isn't run again. Tests that also run under ThreadSanitizer (races are timing) always
+  # run. The binaries are made from the C, so a change to the compiler or the runtime that changes a
+  # test's C runs it again; one that doesn't is what a CI run mostly sees.
+  rkey=""
+  if [ $code -eq 0 ] && { [ "$kind" = output ] || [ "$kind" = panic ]; } && [ -n "${VU_CACHE:-}" ] && [ "${VU_TARGETED_RESULTS:-1}" != 0 ] \
+     && ! { grep -q "par for\|spawn \|unordered for" "$f" || [ "${f#*parmap}" != "$f" ] || [ "${f#*_fj_}" != "$f" ]; }; then
+    pb=""
+    if [ "$kind" = output ] && [ "${VU_TARGETED_POOL:-1}" != 0 ] && $VU build "$f" --san-pool -o "$work/pprog" >/dev/null 2>&1; then pb="$work/pprog"; fi
+    rkey=$( { printf 'targeted-v1 %s %s %s %s\n' "$kind" "$leaks" "${VU_TARGETED_POOL:-1}" "$args"; cat "$f" "$work/prog" $pb; } | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-40)
+    if [ -f "$VU_CACHE/results/$rkey" ]; then
+      touch "$VU_CACHE/results/$rkey"
+      pass=$((pass+1)); echo "ok    $f"; echo "      attack: $attack"
+      echo "      result: passed before with these same binaries (result cache)"; rm -rf "$work"; return
+    fi
+  fi
   if [ "$kind" = panic ]; then
     if [ $code -ne 0 ]; then ok=0; why="failed to compile: $out"
     else
@@ -80,27 +98,39 @@ one() {
       else ok=0; why="exit $rc, output [$got], sanitizer reports $reports$(where "$work/err")"; fi
     fi
   fi
-  if [ $ok -eq 1 ]; then pass=$((pass+1)); echo "ok    $f"; else fail=$((fail+1)); echo "FAIL  $f"; fi
+  if [ $ok -eq 1 ]; then pass=$((pass+1)); echo "ok    $f"
+    [ -n "$rkey" ] && mkdir -p "$VU_CACHE/results" && : > "$VU_CACHE/results/$rkey"
+  else fail=$((fail+1)); echo "FAIL  $f"; fi
   echo "      attack: $attack"
   echo "      result: $why"
   rm -rf "$work"
 }
 
-if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
+# (VU_SHARD_LOG=DIR: each test's seconds into DIR/run_targeted.sh.tsv, for tests/shard_times; GNU date)
+if [ "${1:-}" = --one ]; then
+  if [ -n "${VU_SHARD_LOG:-}" ]; then t0=$(date +%s.%N); one "$2" > "$3"
+    printf '%s\t%s\n' "$2" "$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.2f", b - a}')" >> "$VU_SHARD_LOG/run_targeted.sh.tsv"
+  else one "$2" > "$3"; fi
+  exit 0
+fi
 
 # The tests run several at a time (VU_TARGETED_JOBS, default one per core): each is a C build and a run
 # under the sanitizers, and the C compiler is most of the time. The compile-time tests run alone
 # afterwards, so the others' load doesn't count in their timings. The report keeps the files' order.
 jobs=${VU_TARGETED_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 res=$(mktemp -d); mkdir -p "$res/targeted"
-# SHARD=I/N runs every Nth test from the Ith (the gate runs the suite as N shards side by side)
+# SHARD=I/N runs the Ith of N shards (the gate runs the suite as N shards side by side): by measured
+# time (shard.py, tests/shard_times/) when there are times, else by a checksum of the name
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
+bytime=0
+if [ "$sn" != 1 ] && ls targeted/${ONLY:-*}.vu 2>/dev/null | python3 shard.py run_targeted.sh "$si" "$sn" > "$res/mine" 2>/dev/null; then bytime=1; fi
 # Select once. Keep the existing POSIX checksum assignment and report order.
 # Timing-sensitive cases run alone after the worker pool drains.
 : > "$res/selected"; : > "$res/timed"; : > "$res/parallel"
 for f in targeted/${ONLY:-*}.vu; do
   [ -f "$f" ] || continue
-  if [ "$sn" != 1 ]; then
+  if [ $bytime = 1 ]; then grep -qxF "$f" "$res/mine" || continue
+  elif [ "$sn" != 1 ]; then
     sum=$(printf '%s' "$f" | cksum) || exit 1
     [ $((${sum%% *} % sn + 1)) -eq "$si" ] || continue
   fi

@@ -1,7 +1,7 @@
 """Plans CI's gate (.github/workflows/gate.yml): which suites a change needs, and how to split them into
 PARTS jobs of about the same length.
 
-  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--json]
+  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--json]
 
 Which suites (test-impact selection, conservative: anything it can't place runs everything):
   - documentation (*.md, LICENSE, NOTICE, docs/, attic/): no suite;
@@ -133,6 +133,9 @@ def main():
             why = {"(git diff failed)": "everything"}
         else:
             selected, why = affected(paths, suites)
+    if "--skip" in a:
+        # (suites run elsewhere: CI's gate leaves out run_arm64.sh, which ci.yml's ARM64 jobs cover)
+        selected = set(selected) - set(a[a.index("--skip") + 1].split(","))
     bins = plan(sorted(selected), parts, t)
     if "--json" in a:
         inc = [{"part": i + 1, "suites": " ".join(b[1]), "est": int(b[0])} for i, b in enumerate(bins)]

@@ -7,6 +7,29 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: no repeated suites, shards by measured time, passed tests not run again
+
+A full CI run (ci.yml and gate.yml on a push) took 486 job-minutes and about 36 minutes, and the plan
+runs 20 jobs at once, so its length was mostly jobs waiting for a runner (CI's jobs started up to 22
+minutes late behind the gate's 16 parts) and the longest gate part (31 minutes).
+- ci.yml no longer runs its groups on Linux x86-64: the gate runs every one of those suites there
+  (112 job-minutes a run). CI keeps Linux ARM64 and macOS; a draft runs core on ARM64. The gate now
+  saves the compiler built from the seed, which those jobs used to.
+- CI's gate leaves out run_arm64.sh (the targeted tests for ARM64 under qemu, 44 job-minutes): ci.yml's
+  ARM64 jobs run them natively, with the sanitizers. `gate_plan.py --skip SUITE,...`.
+- Shards by measured time: run_targeted, run_differential and run_split deal their tests to SHARD=I/N
+  with tests/shard.py, longest first into the least loaded shard, from tests/shard_times/SUITE.tsv.
+  Dealing every Nth test left run_differential's three shards at 1716, 926 and 600 s. The suites record
+  each test's seconds under VU_SHARD_LOG; the gate uploads them, and `tools/shard_times.py RUN` writes
+  the files. Without one, a suite deals as before.
+- run_targeted's result cache: an output or panic test whose file and binaries (the sanitizer build
+  and the pool build) are byte for byte those of a run that passed before, on the same image, isn't
+  run again (VU_TARGETED_RESULTS=0 turns it off); tests that also run under ThreadSanitizer always run.
+  Locally, 64 tests: 64 s, then 4 s (57 from the cache, the 7 others ThreadSanitizer's); a test whose
+  expectation changed ran again and failed.
+
+Not measured yet: the next runs' times (this PR's own runs are the first; the times files come from
+its gate run).
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
 Game of Life on a torus reads `g[up * w + (c + w - 1) % w]`: the column wraps through a `let lf =
