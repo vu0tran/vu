@@ -2759,8 +2759,12 @@ fn main(net: Net, os: Os, fs: Fs) throws:
 `re.split`, `re.group`), run as RE2 does: time linear in the text whatever the pattern, so no
 pattern can be made to take exponential time. A DFA built when the pattern is compiled finds where
 each match ends, another run backwards finds where it starts, and only groups need more work; patterns
-the DFAs can't express (loops whose body can match nothing), or would make too big, run on a Pike VM. Backreferences and lookaround aren't
+the DFAs can't express (loops whose body can match nothing), or would make too big (a DFA over 4,096
+states or 50,000 cells), run on a Pike VM. A pattern that is text, or `|` between texts, builds no DFA:
+memmem finds it. Backreferences and lookaround aren't
 supported (they can't run in linear time); `\d \w \s` are ASCII. Offsets are byte offsets.
+`re.check(pattern)` is `""` when the pattern compiles and compile's error message when it doesn't,
+without building the DFAs (most of a compile's work), for patterns that are only checked.
 `tests/run_re.sh` compares it with Python's `re` on thousands of random patterns.
 
 ```
