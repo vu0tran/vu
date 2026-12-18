@@ -5576,7 +5576,9 @@ VU_ONCE void vu_nrepf_(vu_nl *l, int64_t v, int64_t n, unsigned w, int line) {
     else for (int64_t i = 0; i < n; i++) vu_nput(l->p, w & 3, i, v);
 }
 #endif
-#define vu_nrepf(L, v, n, w, line) ((void)VU_NL_OUT((L), (vu_nrepf_(&vu_lc_, (v), (n), (w), (line)), 0u)))
+/* (vu_nrepf_ sets the whole header: built in a fresh one, nothing read from the list being made, which
+   gcc -Wuninitialized flagged through VU_NL_OUT's copy) */
+#define vu_nrepf(L, v, n, w, line) ((void)({ vu_nl vu_lc_; vu_nrepf_(&vu_lc_, (v), (n), (w), (line)); *(L) = vu_lc_; 0; }))
 /* A push that finds the buffer full (fixed width w): twice the room, as a list's push makes. */
 __attribute__((noinline)) VU_ONCE void vu_nl_growf(vu_nl *l, unsigned w);
 #ifndef VU_PART
