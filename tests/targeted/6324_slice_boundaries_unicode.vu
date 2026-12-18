@@ -1,0 +1,41 @@
+# attack: pieces of 1, 2, 16 and 17 bytes cut through multi-byte UTF-8, empty pieces, every chr(0..255), the bytes of an emoji
+# expect: output 11:40094:true 6:166734:true 1:11:true 1:11:true 22:800593:true 11:80188:true 2:502:true 2:532:true 33:224046:true 17:837969:true 3:15873:true 2:543:true 44:465402:true 22:601183:true 3:15884:true 3:16874:true 165:334500:true 83:765448:true 11:641493:true 10:925210:true 176:457568:true 88:170136:true 11:641504:true 11:681587:true 187:788312:true 94:449731:true 12:886578:true 11:681598:true 341:897025:true 171:541191:true 22:809441:true 21:374502:true 352:310748:true 176:915136:true 22:809452:true 21:374513:true 363:138883:true 182:229954:true 23:92948:true 22:610031:true 50 384 A1136 4 true 240
+fn cut(s: Str, n: Int) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    let j = i + n if i + n <= s.len else s.len
+    out.push(s[i..j])
+    i = j
+  return out
+
+fn main():
+  var res: [Str] = []
+  let base = "aé€😀b"
+  for n in [1, 2, 3, 4, 15, 16, 17, 31, 32, 33]:
+    var s = ""
+    for k in 0..n: s += base
+    for w in [1, 2, 16, 17]:
+      let ps = cut(s, w)
+      var back = ""
+      for p in ps: back += p
+      var h = 0
+      for p in ps: h = (h * 31 + p.len) % 1000003
+      res.push("{ps.len}:{h}:{back == s}")
+  var e: [Str] = []
+  for k in 0..5: e.push(""[0..0])
+  var ee = ""
+  for x in e: ee += x
+  res.push("{e.len}{ee.len}")
+  var one: [Str] = []
+  for c in 0..256: one.push(chr(c))
+  var tl = 0
+  for x in one: tl += x.len
+  res.push("{tl} {one[65]}{one[0].len}{int(one[200][1])}")
+  let u = "😀"
+  var bs: [Str] = []
+  for k in 0..u.len: bs.push(u[k..k + 1])
+  var r = ""
+  for b in bs: r += b
+  res.push("{bs.len} {r == u} {int(bs[0][0])}")
+  print(" ".join(res))

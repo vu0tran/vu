@@ -2939,6 +2939,8 @@ fn s_let(var g: G, n: Node) -> Bool:
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]
+  # (var x = s[a..b]: x may be appended to, so it starts in a buffer of its own: vu_str_slice_own)
+  if n.flag and e.k == "slice": g.slice_owned[e.id] = true
   # (a buffer kept from the loop's pass before: spare_prep)
   var spare = -1
   if n.id in g.spare_lets and not (n.id in g.stack_lets):
@@ -3075,7 +3077,21 @@ fn s_let(var g: G, n: Node) -> Bool:
     emit(&g, "VU_RGN_DECL(" + rspec + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   hc_decl(&g, v)
+  if n.flag and e.k == "list" and e.kids.len == 0 and spare < 0 and rspec == "": lh_site(&g, v)
   return false
+
+# var xs: [T] = [] (an empty list a function fills): a static of the site holding the capacity its
+# lists grew to; its first push takes a buffer of that capacity when the thread has one free
+# (vu_growh_* in rt/list.c). Not in vu check's lean pass (no C is kept). Not for [Byte] and [Bool]:
+# their first buffer already holds 16, and growing a few bytes costs less than the hint (a bracket
+# checker's per-line [Byte] stack in bench/llm: +1.7% with one).
+fn lh_site(var g: G, v: Int):
+  if g.lean or tkind(g, g.vars[v].ty) != "list" or g.vars[v].nlw != "" or g.vars[v].bits: return
+  let et = g.vars[v].ty[1..g.vars[v].ty.len - 1]
+  if et == "Byte" or et == "Bool": return
+  let h = tmp(&g)
+  emit(&g, "static int64_t " + h + ";")
+  g.vars[v].lh = h
 
 # One name of let (a, b) = e (parse_destructure): `let a = tup__N.0`, n.ival names in all. When the
 # hidden let owns the tuple, a takes the element (moved out, no copy) and _ drops it; after the last
@@ -3536,6 +3552,7 @@ fn steal_ok(g: G, e: Node, root: Int) -> Bool:
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
+  if n.op == "=" and rhs.k == "slice": g.slice_owned[rhs.id] = true
   if g.opfns.len > 0 and n.op.len == 2 and op_word(n.op[0..1]) != "":
     # v += w on a struct or enum with fn +: v = v + w (the place is read, then written)
     let tt = probe_type(&g, target)
@@ -4781,12 +4798,19 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   # (the keys' hash caches are the caller's locals, not handed over: lookups there go without them)
   var hcs: [Int] = []
   var hcn: [Str] = []
+  # (and so are the list sites' hints, lh_site: pushes there go without them)
+  var lhs: [Int] = []
+  var lhn: [Str] = []
   for si in 0..g.scopes.len:
     for v in copy_ints(g.scopes[si].order):
       if g.vars[v].hc != "":
         hcs.push(v)
         hcn.push(g.vars[v].hc + "")
         g.vars[v].hc = ""
+      if g.vars[v].lh != "":
+        lhs.push(v)
+        lhn.push(g.vars[v].lh + "")
+        g.vars[v].lh = ""
   # (and so are the probe-fusion entries: an if of op "likely" that changes their maps sets them back
   # after it, pf_stmt_w)
   var s_pfk: [Str] = []
@@ -4810,6 +4834,7 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   swap(&s_pfo, &g.pf_off)
   if not div: ends.push(snapshot(g))
   for i in 0..hcs.len: g.vars[hcs[i]].hc = hcn[i] + ""
+  for i in 0..lhs.len: g.vars[lhs[i]].lh = lhn[i] + ""
   g.no_at = sat
   g.chunk_keys = sck
   var wl: [Str] = []

@@ -1,0 +1,39 @@
+# attack: hinted lists filled by while loops inside recursive struct builders (not turned into par maps)
+# expect: output 132146
+type Bush:
+  kids: [Bush]
+  names: [Str]
+  n: Int
+
+fn bush(d: Int, k: Int) -> Bush:
+  var kids: [Bush] = []
+  var names: [Str] = []
+  var i = 0
+  while d > 0 and i < 2 + k % 3:
+    kids.push(bush(d - 1, k + i))
+    names.push("k{k + i}")
+    i += 1
+  return Bush(kids, names, k)
+
+fn weigh(b: Bush) -> Int:
+  var s = b.n + b.names.len
+  for x in b.names: s += x.len
+  for c in b.kids: s += weigh(c)
+  return s
+
+fn flat(d: Int) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < d * 9:
+    out.push("{i % 10}")
+    i += 1
+  return out
+
+fn main():
+  var tot = 0
+  for r in 0..40:
+    let b = bush(4, r)
+    tot += weigh(b)
+    let f = flat(r % 7)
+    tot += f.len
+  print("{tot}")

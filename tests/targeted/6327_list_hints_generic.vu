@@ -1,0 +1,59 @@
+# attack: hinted lists in a generic function, a for with break, a list filled through a var parameter, pushes of a closure's results
+# expect: output 5zzz 0zzz 0zzz 3zzz 3303002 9 173 3 532
+type P:
+  a: Int
+  s: Str
+
+fn rev[T](xs: [T]) -> [T]:
+  var out: [T] = []
+  var i = xs.len - 1
+  while i >= 0:
+    out.push(xs[i])
+    i -= 1
+  return out
+
+fn upto(n: Int, stop: Int) -> [P]:
+  var ps: [P] = []
+  for i in 0..n:
+    if i == stop: break
+    ps.push(P(i, "p{i}"))
+  return ps
+
+fn grow(var xs: [Str], n: Int):
+  for i in 0..n: xs.push("g{i}")
+
+fn fill(n: Int) -> Int:
+  var xs: [Str] = []
+  grow(&xs, n)
+  xs.push("end")
+  var t = 0
+  for x in xs: t += x.len
+  return t
+
+fn apply(f: fn(Int) -> Int, k: Int) -> Int:
+  return f(k)
+
+fn main():
+  var r: [Str] = []
+  for n in [5, 40, 0, 3]:
+    let src: [Int] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    var part: [Int] = []
+    for i in 0..(n % 10 if n % 10 < 9 else 9): part.push(src[i])
+    let a: [Int] = rev(part)
+    let b = rev(["x", "yy", "zzz"])
+    r.push("{a.len}{b[0]}")
+  var u = 0
+  for k in [3, 50, 50, 2]:
+    let ps = upto(k, 30)
+    u = u * 100 + ps.len
+  r.push("{u}")
+  r.push("{fill(3)} {fill(60)} {fill(0)}")
+  let f = fn(k: Int) => k * 2
+  var c = 0
+  for k in 0..20:
+    var ys: [Int] = []
+    for j in 0..k: ys.push(apply(f, j))
+    c += ys.len
+    if ys.len > 0: c += ys[ys.len - 1]
+  r.push("{c}")
+  print(" ".join(r))
