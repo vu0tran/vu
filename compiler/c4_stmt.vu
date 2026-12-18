@@ -13073,7 +13073,8 @@ type IxhScan:
   d: Str = ""
   marks: [Str] = []
   sel: Node? = nil      # form B's u == -1 (else nil)
-  at: Int = -1          # the test's term that compares d[iv] (the selector)
+  at: Int = 0           # the test's term that compares d[iv] (the selector; a default of -1 is computed
+                        # with the type's line, so a split build recompiled ixh_no after edits above it)
   consts: [Str] = []    # the constants the test names
 
 fn ixh_no() -> IxhScan:
