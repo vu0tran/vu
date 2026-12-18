@@ -5987,6 +5987,44 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 # lsh_inline), then of the places. T must not be named after the split (moved or changed, the places would point at nothing), e only
 # names, numbers and arithmetic (it's computed twice), T read only by len, endswith, startswith, find and count, and no function named split may exist (x.split()
 # would be it for a type that has no split of its own).
+# let x = CALL.split(...), the text a call's (let lines = read_all(os).split("\n")): the text named
+# first, let split__tN = CALL, then let x = split__tN.split(...), so x's pieces can be views of it (and a
+# loop over x streamed: vu_split_view) as for a variable's text, not each copied into a buffer of its own
+# while the text is freed. The text lives to the end of the block instead. bench/llm's Haiku calc on 174
+# MB of input: 653 -> 169 MB. (Not when a function named split exists: x.split() could be it.)
+fn stx_inline(var g: G, var items: [Node]):
+  for it in items:
+    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: stx_block(&g, &items[i].kids[1])
+
+fn stx_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: stx_block(&g, &b.kids[j])
+  if b.k != "block": return
+  var any = false
+  for k in b.kids:
+    if stx_ok(k): any = true
+  if not any: return
+  var out: [Node] = []
+  for i in 0..b.kids.len:
+    if stx_ok(b.kids[i]):
+      let ln = b.kids[i].line
+      var t = synth_node(&g, "let", ln)
+      t.name = "split__t{0 - t.id}"
+      t.kids.push(copy_node(b.kids[i].kids[0].kids[0].kids[0]))
+      b.kids[i].kids[0].kids[0].kids[0] = an(t.name + "", ln)
+      out.push(t)
+    out.push(copy_node(b.kids[i]))
+  b.kids = out
+
+# let x = R.split(...) (or var), R a call
+fn stx_ok(n: Node) -> Bool:
+  if n.k != "let" or n.kids.len != 1: return false
+  let e = n.kids[0]
+  if e.k != "call" or e.kids.len < 1 or e.kids.len > 2 or e.kids[0].k != "field" or e.kids[0].name != "split": return false
+  if e.kids[0].kids.len != 1: return false
+  return e.kids[0].kids[0].k == "call"
+
 fn spl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
   for it in items:
@@ -6975,6 +7013,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   lsh_inline(&g, &items)
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
+  stx_inline(&g, &items)
   spl_inline(&g, &items)
   vsl_inline(&g, &items)
   if not lean: autopar_info(&g, items)
@@ -7023,6 +7062,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       lsh_inline(&g2, &items2)
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)
+      stx_inline(&g2, &items2)
       spl_inline(&g2, &items2)
       vsl_inline(&g2, &items2)
       autopar_info(&g2, items2)

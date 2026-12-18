@@ -3396,6 +3396,11 @@ fn sv_uses_ok(e: Node, w: Str) -> Bool:
     for k in 1..e.kids.len:
       if not sv_uses_ok(e.kids[k], w): return false
     return true
+  # (for x in ls[a..b]: a parallel pipeline's chunks of for x in ls, pp_batched)
+  if e.k == "each" and e.kids.len > 0 and e.kids[0].k == "slice" and e.kids[0].kids.len == 3 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == w:
+    for k in 1..e.kids.len:
+      if not sv_uses_ok(e.kids[k], w): return false
+    return sv_uses_ok(e.kids[0].kids[1], w) and sv_uses_ok(e.kids[0].kids[2], w)
   if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return false
   if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, w): return false
   for k in e.kids:
