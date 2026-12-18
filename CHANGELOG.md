@@ -80,6 +80,15 @@ the gate's warnings):
    a built-in, in elem_facts, in a callee's walk and in the loop proofs (`rp_try`). While-let, match-arm,
    closure-parameter and callee if-let bindings named like a const weren't reachable (those walks
    don't follow them) and are tests now too (6356-6362). The C of every bench program is unchanged.
+5. (A later review.) **Found**: `rp_call` walked a callee's body with the caller's literal-only vars
+   (`c.lits`, ef_lit_vars over the caller): a callee's `var nv = v % 2; nv = 1000 + v` named like a
+   caller's `var nv` that only takes 0 and 1 took the caller's hull (the `let` case reads `c.lits`
+   before it looks at `assigned`), the reassignment wasn't followed, and `xs[i] = h(i)` in a while
+   loop kept xs at a byte (`2820` for `7498500`). Fixed at the root: the walk of a callee swaps in
+   the callee's own literal-only vars, computed over the callee; the other tables the walk reads are
+   the callee's already or read only at depth 0. Tests 6382-6389 (same-named vars and parameters,
+   reassignment, nested callees, recursion, `+=`, `&`, a branch; 6383 and 6389 failed here). The C
+   of every bench program is unchanged.
 
 **Tried, not kept**:
 

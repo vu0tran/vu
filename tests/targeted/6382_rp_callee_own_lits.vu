@@ -1,0 +1,15 @@
+# attack: a callee's var nv (v % 2, then 1000 + v) named like the caller's var nv that only takes literals, called from an auto-parallel loop xs[i] = h(i): the callee's nv must not get the caller's literals (it was -1..1, and 1000 came back as -24)
+# expect: output 1000 1005 1
+fn h(v: Int) -> Int:
+  var nv = v % 2
+  nv = 1000 + v
+  return nv
+
+fn main():
+  let n = 3000
+  var xs: [Int] = [0] * n
+  var nv = 0
+  for i in 0..n:
+    if i % 3 == 0: nv = 1
+    xs[i] = h(i)
+  print("{xs[0]} {xs[5]} {nv}")
