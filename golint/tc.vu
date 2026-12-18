@@ -775,26 +775,60 @@ fn imports_xtest(var g: Prog, fs: Fs, path: Str) -> Bool:
   g.xdeps[path + ""] = 0
   let dir = pkg_dir(g, path, false)
   if dir.len == 0 or dir.startswith(g.goroot + "/"): return false
-  var imps: [Str] = []
-  if path in g.pimps:
-    for x in g.pimps[path]: imps.push(x + "")
-  else:
-    let dp = dep_files(&g, fs, dir, dir)
-    var seen: {Str: Bool} = {}
-    for src in dp.value.srcs:
-      for ip in file_imports(src, &g.kw):
-        if not (ip in seen):
-          seen[ip + ""] = true
-          imps.push(ip + "")
-    var cp: [Str] = []
-    for x in imps: cp.push(x + "")
-    g.pimps[path + ""] = cp
+  let imps = mod_imports(&g, fs, path, dir)
   for ip in imps:
     if path_is_std(g, ip, false): continue
     if imports_xtest(&g, fs, ip):
       g.xdeps[path + ""] = 1
       return true
   return false
+
+# The packages a module package (in dir) imports, by its non-test files (kept in g.pimps)
+fn mod_imports(var g: Prog, fs: Fs, path: Str, dir: Str) -> [Str]:
+  var imps: [Str] = []
+  if path in g.pimps:
+    for x in g.pimps[path]: imps.push(x + "")
+    return imps
+  let dp = dep_files(&g, fs, dir, dir)
+  var seen: {Str: Bool} = {}
+  for src in dp.value.srcs:
+    for ip in file_imports(src, &g.kw):
+      if not (ip in seen):
+        seen[ip + ""] = true
+        imps.push(ip + "")
+  var cp: [Str] = []
+  for x in imps: cp.push(x + "")
+  g.pimps[path + ""] = cp
+  return imps
+
+# Whether the main module's package at path imports itself, through others (an import cycle: the go
+# command rejects it, and golangci-lint reports only that). The facts worked out from a package's
+# bodies for its importers (ssa's pk_facts, staticcheck's pairs, contextcheck's) skip such a package:
+# working out one's would ask for its own, which a Memo refuses. Answered once for the run (pfacts, "Y").
+fn in_cycle(var g: Prog, fs: Fs, path: Str) -> Bool:
+  if g.mod_path.len == 0 or not (path == g.mod_path or path.startswith(g.mod_path + "/")): return false
+  let sh = g.pfacts.get("Y\n" + path) else cycle_answer(&g, fs, path)
+  return sh.value.get("c", 0) == 1
+
+fn cycle_answer(var g: Prog, fs: Fs, path: Str) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  var seen: {Str: Bool} = {}
+  var todo: [Str] = [path + ""]
+  var first = true
+  while todo.len > 0:
+    let u = todo.pop()
+    if not first and u == path:
+      out["c"] = 1
+      return out
+    first = false
+    if u in seen: continue
+    seen[u + ""] = true
+    if not (u == g.mod_path or u.startswith(g.mod_path + "/")): continue
+    let dir = pkg_dir(g, u, false)
+    if dir.len == 0: continue
+    for ip in mod_imports(&g, fs, u, dir): todo.push(ip + "")
+  out["c"] = 0
+  return out
 
 # The import paths a file imports, read with the scanner.
 fn file_imports(src: Str, var kw: {Str: Int}) -> [Str]:
