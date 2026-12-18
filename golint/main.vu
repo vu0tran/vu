@@ -2200,9 +2200,14 @@ fn sh_output(os: Os, args: [Str]) -> Str:
 # - the packages with cgo files are built (`go list -e -export`, from Go's build cache once built:
 #   pkg-config and the C compiler's answers aren't kept);
 # - only when one fails (or an import doesn't load, or there's a cycle) are the patterns compiled as
-#   in a strict run (compile_tmpl), and require_compiled maps the errors.
+#   in a strict run (compile_tmpl), and compiled_issues maps the errors.
+# With linters that only parse (syntax), golangci-lint's loader runs `go list -compiled` (cgo runs:
+# its errors are the package's) without the imports: only the linted packages' cgo and cycles count.
 # Sends that output, or "vgolint-none" when nothing can fail.
-fn go_probe(fs: Fs, os: Os, own files: [Str], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, tm: Bool, own result: Chan[Str]):
+fn empty_src() -> {Str: Str}:
+  return {}
+
+fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own result: Chan[Str]):
   let t0 = os.clock()
   var gflags: [Str] = []
   for a in pkargs:
@@ -2229,7 +2234,10 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own modpath: Str, own goroot: Str,
       dfiles[d + ""] = []
       dirs.push(d + "")
     dfiles[d].push(f + "")
-  for d in dirs: known[mod_ip(modpath, d)] = true
+  var lint_ips: {Str: Bool} = {}
+  for d in dirs:
+    known[mod_ip(modpath, d)] = true
+    lint_ips[mod_ip(modpath, d)] = true
   var di = 0
   while di < dirs.len + queue.len:
     var d = ""
@@ -2250,7 +2258,9 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own modpath: Str, own goroot: Str,
     var any = false
     var has_c = false
     for path in paths:
-      let src = fs.read(path) else continue
+      var src = ""
+      if path in msrc.value: src = msrc.value[path] + ""
+      else: src = fs.read(path) else continue
       if not load.good_constraints(src, tags): continue
       let imps = tc.file_imports(src, &kw)
       if "C" in imps and not cgo_on: continue
@@ -2295,6 +2305,15 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own modpath: Str, own goroot: Str,
     for _, es in tedges:
       for x in es:
         if x in empty: bad = true
+  if syntax:
+    # (only the packages linted are listed, with their own errors (go list -compiled runs cgo): a
+    # dependency's or an import's don't count)
+    bad = false
+    var own_cgo: [Str] = []
+    for x in cgo:
+      if x in lint_ips: own_cgo.push(x + "")
+    cgo = own_cgo
+    ext = {}
   if not bad and (has_cycle(edges, tm) or test_cycle(edges, tedges)):
     if tm: eprint("T go_probe: an import cycle")
     bad = true
@@ -2334,6 +2353,7 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own modpath: Str, own goroot: Str,
     if tm: eprint("T go_probe deps ({ext.len} imports, cached {cfile.len > 0 and fs.exists(cfile)}): {os.clock() - t0}")
   if not bad and cgo.len > 0:
     var cmd = ["go", "list", "-e", "-export", "-f", "{{{{if or .Error .DepsErrors}}}}E{{{{end}}}}"]
+    if syntax: cmd = ["go", "list", "-e", "-compiled", "-f", "{{{{if .Error}}}}E{{{{end}}}}"]
     for a in gflags: cmd.push(a + "")
     cmd.push("--")
     for x in cgo: cmd.push(x + "")
@@ -2346,11 +2366,15 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own modpath: Str, own goroot: Str,
     result.send("vgolint-none")
     return
   var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
+  # (linters that only parse: golangci-lint's loader asks for the compiled files alone)
+  if syntax: cmd = ["go", "list", "-e", "-compiled", "-f", compile_tmpl()]
   for a in pkargs: cmd.push(a + "")
   result.send(sh_output(os, cmd))
 
 # The import path of the module's folder d (relative to the module's root, the working directory)
 fn mod_ip(modpath: Str, d: Str) -> Str:
+  # (no go.mod here: the folder, as a pattern the go command reads)
+  if modpath == "": return ("." if d == "." else "./" + d)
   if d == ".": return modpath + ""
   return modpath + "/" + d
 
@@ -2425,7 +2449,7 @@ fn test_cycle(edges: {Str: [Str]}, tedges: {Str: [Str]}) -> Bool:
   return false
 
 # Whether the import graph (package -> the module's packages it imports) has a cycle
-fn has_cycle(edges: {Str: [Str]}, os_dbg: Bool) -> Bool:
+fn has_cycle(edges: {Str: [Str]}, tm: Bool) -> Bool:
   var state: {Str: Int} = {}   # 1 on the path, 2 done
   for start in edges:
     if state.get(start, 0) != 0: continue
@@ -2445,7 +2469,7 @@ fn has_cycle(edges: {Str: [Str]}, os_dbg: Bool) -> Bool:
       let nx = edges[top][i] + ""
       let st = state.get(nx, 0)
       if st == 1:
-        if os_dbg: eprint("T cycle: " + " ".join(stack) + " -> " + nx)
+        if tm: eprint("T go_probe: a cycle: " + " ".join(stack) + " -> " + nx)
         return true
       if st == 0:
         state[nx + ""] = 1
@@ -2463,9 +2487,9 @@ fn has_cycle(edges: {Str: [Str]}, os_dbg: Bool) -> Bool:
 # status when there's nothing else.
 fn require_compiled(fs: Fs, c: cfg.Cfg, result: Chan[Str], var logs: [Str]) -> [proc.Iss] throws:
   let text = result.recv()?
-  return compiled_issues(fs, c, text, &logs)?
+  return compiled_issues(fs, c, text, false, &logs)?
 
-fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, var logs: [Str]) -> [proc.Iss] throws:
+fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, syntax: Bool, var logs: [Str]) -> [proc.Iss] throws:
   var lines = text.rstrip("\n").split("\n")
   var status = 3
   if lines.len > 0 and lines[lines.len - 1].startswith("vgolint-status="):
@@ -2538,7 +2562,7 @@ fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, var logs: [Str]) -> [proc.Iss]
       let file = cfg.rel_path(c.cwd, go_dir(c, gopwd, q[1]) + "/" + files[0])
       out.push(typecheck_at(fs, c, file, 1, 0, shorten(c, ": " + msg)))
       opk.push(q[0] + "")
-    elif l.startswith("D ") and q.len >= 5:
+    elif l.startswith("D ") and q.len >= 5 and not syntax:
       var k = 2
       for _ in 0..2:
         while k < q.len and q[k] != "]": k += 1
@@ -2578,7 +2602,7 @@ fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, var logs: [Str]) -> [proc.Iss]
       for ip in tc.file_imports(src, &kw):
         if ip in seen or not g.failed.get(ip, false): continue
         seen[ip + ""] = true
-        let at = import_at(src, ip)
+        let at = import_offset(src, ip)
         if at < 0: continue
         var line = 1
         var ls = 0
@@ -2593,6 +2617,8 @@ fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, var logs: [Str]) -> [proc.Iss]
     for l in rest: eprint(l)
     exit(status)
   for l in rest: eprint(l)
+  # (golangci-lint's loader asks for the imports only for the linters that load types)
+  if syntax: g.imps = {}
   if out.len > 1: out = first_failing(fs, out, opk, &g)
   return uniq_tc(out)
 
@@ -2656,7 +2682,7 @@ fn read_graph_line(fs: Fs, c: cfg.Cfg, gopwd: Str, l: Str, var g: Graph):
     g.err[base_path(id)] = ("-: " + msg if pos == "" else pos + ": " + msg)
 
 # Where src imports path (the offset of its quoted path), or -1
-fn import_at(src: Str, path: Str) -> Int:
+fn import_offset(src: Str, path: Str) -> Int:
   let want = "\"" + path + "\""
   var at = src.find(want, 0)
   while at >= 0:
@@ -2684,7 +2710,7 @@ fn first_error(fs: Fs, var g: Graph, path: Str, var kw: {Str: Int}, var memo: {S
     let src = fs.read(full) else continue
     for ip in tc.file_imports(src, &kw):
       if ip == path or not g.failed.get(ip, false): continue
-      let at = import_at(src, ip)
+      let at = import_offset(src, ip)
       if at < 0: continue
       var line = 1
       var ls = 0
@@ -3009,24 +3035,23 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   let modpath = probe.mod_path + ""
   # (outside strict runs, the go command asked only when a package could fail to build: go_probe)
   let probed: Chan[Str] = chan(1)
-  let probing = cfg.needs_types(c) and not compile and os.env("VGOLINT_GO_PROBE") != "0"
+  let probing = not compile and os.env("VGOLINT_GO_PROBE") != "0"
+  var pfiles: [Str] = []
+  var pdir = ""
   if probing:
-    var pfiles: [Str] = []
     for d in dirs:
       for nm in d.files:
         if not load.good_name(nm, c.build_tags): continue
         if not c.tests and nm.endswith("_test.go"): continue
         pfiles.push((nm + "" if d.path == "." else d.path + "/" + nm))
-    var pdir = ""
     if not o.no_cache:
       pdir = os.env("XDG_CACHE_HOME")
       if pdir.len == 0 and os.env("HOME").len > 0: pdir = os.env("HOME") + "/.cache"
       if pdir.len > 0: pdir += "/vgolint"
-    var ptags: [Str] = []
-    for t in c.build_tags: ptags.push(t + "")
-    var pargs: [Str] = []
-    for a in pkargs: pargs.push(a + "")
-    spawn go_probe(fs, os, pfiles, modpath + "", goroot + "", ptags, pargs, pdir, tm, probed)
+  # (started now when the workers read the files themselves; else once main has read them: go_probe
+  # reads them from there)
+  if probing and not use_cache:
+    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, probed)
   # Scoped runs can import local packages outside the selected specs.
   if use_cache and modpath != "":
     rmods.push(modpath + "")
@@ -3138,6 +3163,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     specs = golist_order(fs, specs, &kw, rsrc)
     let msrc = share(rsrc)
     if tm: eprint("T files read, packages ordered: {os.clock() - t0}")
+    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, probed)
     let n = specs.len
     for k in 0..n: results.push([])
     var keys: [Str] = []
@@ -3334,7 +3360,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     if tm: eprint("T go_probe answered: {os.clock() - t0}")
     if ptext != "vgolint-none":
       var logs: [Str] = []
-      var tci = compiled_issues(fs, c, ptext, &logs)?
+      var tci = compiled_issues(fs, c, ptext, not cfg.needs_types(c), &logs)?
       if tci.len > 0 or logs.len > 0:
         add_parse_issues(fs, c, &tci)
         tci = uniq_tc(tci)

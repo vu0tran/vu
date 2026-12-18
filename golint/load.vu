@@ -152,11 +152,11 @@ fn eval_plus_build(line: Str, tags: [Str]) -> Bool:
 fn good_constraints(src: Str, tags: [Str]) -> Bool:
   if not line_constraints(src, tags): return false
   # (a file that imports "C" builds only with cgo on, as go/build has it)
-  if "@cgo=0" in tags and imports_c(src): return false
+  if "@cgo=0" in tags and cgo_file(src): return false
   return true
 
 # Whether the file has an import of "C" (on a line of its own, or after `import`)
-fn imports_c(src: Str) -> Bool:
+fn cgo_file(src: Str) -> Bool:
   var at = src.find("\"C\"", 0)
   while at >= 0:
     var ls = at

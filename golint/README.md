@@ -11,11 +11,20 @@ selected packages, build tags and test setting. Cache reads overlap compilation.
 compiler or the go command rejects (an undefined name, a wrong return type, a parse error, files of
 two packages, an import cycle, a missing module) is reported as golangci-lint reports it: `typecheck`
 issues (the compiler's errors as one issue at line 1 of the package's first file, positioned load
-errors at their position, go/types' `could not import` for a dependency outside the patterns), and
-no other linter's issues; no fixes are applied. In every run, strict or not, a file that doesn't
-parse gives go/parser's errors as `typecheck` issues and two package names in one folder go list's
-error, alone, and when a linter loads types the go command's compile errors of those packages too.
-Runs that aren't strict don't compile otherwise. Scoped cache keys
+errors at their position, go/types' `could not import` for a dependency outside the patterns, nested
+as go/types nests them when the failing package is further down), and no other linter's issues; no
+fixes are applied. In every run, strict or not, a file that doesn't parse gives go/parser's errors as
+`typecheck` issues and two package names in one folder go list's error, alone, and when a linter
+loads types the go command's compile errors of those packages too. Runs that aren't strict ask the go
+command only when a package could fail to build: cgo's errors (a pkg-config library or a C header
+missing, a C name cgo can't resolve), in the packages linted or anything they import (tests' imports
+too), an import cycle, an import no module or folder provides, a package build constraints empty
+(with `CGO_ENABLED=0`, one of cgo files only). They read the linted files' imports (and those of
+the module's packages they import), list the other modules' packages' dependencies with `go list
+-deps` (kept on disk while the imports, go.mod and go.sum stay the same), build the packages with cgo
+files (`go list -export`, from Go's build cache), and compile the patterns as strict runs do only when
+one fails. Linters that only parse (and formatters alone) get what golangci-lint's loader gets
+there: `go list -compiled`'s errors of the linted packages themselves (cgo's, import cycles). Scoped cache keys
 include local dependency sources. The default worker count honors
 `GOMAXPROCS` or the Linux cgroup v2 CPU quota.
 
@@ -722,6 +731,26 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
   errors a run doesn't ask the go command for (below) and a `//line` directive in a broken file. With several broken
   packages golangci-lint reports a different subset on each run (its runner cancels the other
   packages when the first fails); vgolint reports them all.
+- The go command's errors (2026-12-17): `tools/gocases.sh` runs 18 hand-written modules (a
+  `#cgo pkg-config` library missing, a C name cgo can't resolve, each in the patterns and through a
+  dependency chain outside them, nested two deep, in another module (a replace), imported by a test
+  and by an external test, `--tests=false`, `CGO_ENABLED=0`, an import cycle and one in tests, an
+  import no module or folder provides, a cgo package that builds, a syntax-only linter and a
+  formatter alone) plain and with `CI=true`: 36 of 36 identical to golangci-lint 2.14.0 (stdout,
+  stderr, status; 9 of 36 before), each case answered the same by golangci-lint on 3 runs. A
+  private module where two cgo libraries are missing: stdout and status identical (golangci-lint
+  the same on 3 runs). Which packages golangci-lint reports when several fail follows its runner
+  (pkg/goanalysis/runner.go: a package is analyzed once its imports are done; the first failure
+  cancels the rest, so an importer of a failing package of the patterns is never reported) and
+  then timing; vgolint keeps the packages it estimates fail first: those with no package of the
+  patterns under them, a dependency loaded from export data costing about 8 KB of source, a failing
+  one (type-checked from source) its size; within 8 KB of the first. On small cases with two
+  packages failing together golangci-lint itself varies from run to run (and more on a loaded
+  machine). Not reported outside strict runs: compile errors (synth's).
+  Cost when nothing fails (x/tools v0.50.0 copy, warm caches): the probe answers in 3 ms after main
+  has read the files, off the critical path (instructions within the run-to-run noise); a module
+  with a cgo package that builds pays its `go list -export`, about 0.1 s a run (0.04 -> 0.14 s);
+  `go list -deps` over the other modules' imports runs only when they, go.mod or go.sum change.
 
 ## Speed
 
@@ -815,9 +844,12 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
   as a list of declarations or statements; vgolint warns that it doesn't parse.
 - cgo files' formatter issues: the JSON offset (in cgo's output) counts cgo's header and its
   `import "C"` rewrite, not its rewrites of `C.x` references before the issue.
-- Outside strict runs (and in runs whose linters only parse), what only the go command finds isn't
-  reported: compile errors, import cycles, imports no module provides, cgo's errors. A `//line`
-  directive in a file that doesn't parse: golangci-lint warns that it can't read the named file.
+- Outside strict runs, compile errors (go/types' errors in a package that parses) aren't reported:
+  finding them means compiling every package. A `//line` directive in a file that doesn't parse:
+  golangci-lint warns that it can't read the named file.
+- With several packages failing at once, golangci-lint reports a subset that depends on its
+  goroutines' timing (the first failure cancels the packages not yet analyzed); vgolint picks the
+  packages it estimates fail first (below), which can differ.
 - gocritic's ruleguard with a rules file (the ruleguard engine); enabling it gives the
   skipped-linter warning. badRegexp on patterns of 64 KiB or more (golangci-lint crashes there).
 - `custom` doesn't build (it checks `.custom-gcl.yml`, then stops before the clone and `go build`);
