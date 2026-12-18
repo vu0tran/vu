@@ -7,6 +7,111 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
+
+A profile of bench/workloads/lru (a 5,000-key `{Str: Int}` cache that removes one key and adds one on
+every miss) had 47% of its samples in the probe of Str-key lookups. Two causes, both in rt/map_sc.c and
+map_so.c (`{Str: V}` with plain and with owned values):
+
+- **A removed key's index slot stayed.** `m.remove(k)` marked the entry removed but left its slot in
+  the index, so probes kept passing over it until the next rebuild; in lru, 37% of the slots probes
+  visited named removed entries (12.0 M of 32.0 M, 3.4 slots a probe). A remove now takes its slot out
+  with backward-shift deletion (`vu_munslot`: the slots after it on its run move back where their
+  probes allow), so the index holds only live keys and a probe never meets a removed entry: the
+  probe's liveness test is gone (a slot whose tag matches has the same 64-bit hash and length check
+  as before; a removed entry's length, -1, fails it anyway).
+- **A lookup saved and restored seven registers.** The probe called memcmp for keys over 16 bytes, so
+  `vu_mfind` and the probe it called each built a stack frame; for a short key in a map of 1,000 keys,
+  a lookup was 131 instructions, 35 of them prologues, epilogues and moves. The probe (`vu_mprobe`)
+  now compares keys of any length a word at a time (`vu_str_eqn`: two overlapping loads to 16 bytes,
+  then 16 bytes a step), returns the empty slot it stopped at in the same number (-slot - 1), and
+  reaches the small-map scan and the SipHash case by tail calls: `vu_mfind` is a leaf. `m[k] = v` and
+  `m[k] = m.get(k, d) + x` (`vu_mput`, `vu_mslot`) probe the same way first and call the insert only
+  for a new key (`vu_mput2`, `vu_mslot2`, with `vu_madd`'s body inlined). vu_fhash's two keys are
+  xored with its constants once, at start (`vu_fk`), not on every hash (8 instructions of constants).
+- A map's index rebuild (`vu_mindex`, at every doubling) no longer copies every entry over itself
+  when none was removed.
+
+What was already right, checked in the emitted C: a hash is stored with each entry and never
+recomputed on growth; a 32-bit index slot holds the hash's top bits as a tag, so other keys are
+skipped without reading their entries; `m[k] += 1` and `if k in m: m[k]` probe once; a key that
+can't change is hashed once for all its lookups (the hash cache); keys are compared length first.
+
+Measured on M1 Max, macOS, instructions retired (best of 3, VU_THREADS=1; the machine was loaded, so
+no wall times are claimed), origin/main (2a962a45a) against this branch, every output identical.
+
+Micro (a Vu program, instructions per operation, 2M operations, minus a run that only builds the
+keys; keys "{i}" padded with random letters, or /usr/share/dict/words):
+
+| op | 1-8 B, 1K keys | 1-8 B, 200K | 9-24 B, 1K | 9-24 B, 200K | 25-200 B, 200K | words, 200K |
+|---|---:|---:|---:|---:|---:|---:|
+| `m.get(k, d)`, hit | 92 -> 83 | 123 -> 109 | 103 -> 82 | 136 -> 109 | 264 -> 235 | 122 -> 107 |
+| `m.get(k, d)`, miss | 60 -> 57 | 89 -> 83 | 61 -> 59 | 90 -> 82 | 159 -> 151 | 88 -> 82 |
+| get in a called function | 138 -> 100 | 168 -> 124 | 146 -> 102 | 178 -> 128 | 301 -> 256 | 167 -> 123 |
+| `if k in m: m[k]` | 108 -> 99 | 138 -> 125 | 117 -> 99 | 148 -> 125 | 273 -> 252 | 136 -> 121 |
+| `c[k] = c.get(k, 0) + 1` | 118 -> 99 | 170 -> 143 | 129 -> 100 | 182 -> 146 | 314 -> 277 | 169 -> 142 |
+| `m[k] += 1` | 113 -> 97 | 143 -> 123 | 125 -> 98 | 157 -> 125 | 284 -> 251 | 144 -> 122 |
+| insert, map from empty | 301 -> 277 | 299 -> 265 | 299 -> 273 | 297 -> 263 | 399 -> 365 | 298 -> 264 |
+| remove + add churn | 298 -> 283 | 330 -> 302 | 317 -> 294 | 342 -> 307 | 506 -> 469 | 328 -> 299 |
+
+The same operations called from C directly (a harness on the emitted runtime), where the loop
+around them costs 2 instructions: `vu_mfind` hit, 1-8 B keys, 1,000 keys: 131 -> 89; LRU-style churn
+(`in`, get, remove or add) 440 -> 255 a step.
+
+Programs (whole runs):
+
+| program | before | after | change |
+|---|---:|---:|---:|
+| bench/workloads/lru | 4,335 M | 3,947 M | -8.9% |
+| bench/workloads/wordfreq | 2,345 M | 2,194 M | -6.4% |
+| bench/strmap dict / wc / join / groups | 3,627 / 968 / 2,316 / 2,205 M | 3,485 / 940 / 2,217 / 2,088 M | -3.9 / -2.9 / -4.3 / -5.3% |
+| bench/llm wordfreq (6 versions; 7 MB of dictionary words) | 512-604 M | 481-568 M | -2.7 to -6.8% |
+| bench/llm csvsum (6 versions; 400,000 rows, 2,000 regions) | 634-793 M | 622-785 M | -0.7 to -1.9% |
+| vuc check compiler/vuc.vu | 2,125 M | 2,107 M | -0.8% |
+| vlint (-D all, ts/vtests + ts/probes, 1 thread) | 3,118 M | 3,108 M | -0.3% |
+| vtsc (the 1,425 files of ts/vtests, 1 job) | 5,712 M | 5,720 M | +0.1% (noise) |
+| vknip (ts/vtests + probes as a project) | 1,705 M | 1,720 M | +0.9% (its runs vary 5%) |
+| vgolint (run --default=all, golint/tools/synth) | 2,450 M | 2,411 M | -1.6% |
+
+The four tools change little: on these inputs a sample of vtsc shows no map function among its top
+entries (not profiled further: likely small maps, scanned without hashing, and the hash cache). lru's wall time fell more than its instructions (0.43 -> 0.40 s, loaded machine): the probes
+that passed over removed slots mispredicted. Peak memory unchanged (within 0.5 MB everywhere); binaries
+0.2-0.9% bigger.
+
+Tests: 6480-6490 (each against a Python model): LRU-style churn and a Set[Str] toggled at sizes 9 to
+5,000; maps filled to the index's top load (runs of slots that wrap past its end) emptied in three
+orders with every key and a missing one looked up between removes; keys of every length 0-80 differing
+in one byte at every position, all-a and all-NUL; keys of 200-5,000 bytes; slices and split pieces as
+keys; maps built with removes on six task threads, a Memo's frozen map read by all of them, maps moved
+by channel; growth while a loop borrows the map stays refused; a key's cached hash and entry across
+removes and compactions; the fetch-ahead loops over a map past 8 MB after removes; copies, copy() and
+to_json after removes; maps with owned values (maps of maps, Str, lists). tests/memory/str_map_churn:
+4 M removes and adds on a 5,000-key map stay within 4 MB.
+
+Attack rounds:
+1. The new tests under try.sh (ASan/UBSan/LSan, same output, C audit: clang only, no gcc on this Mac),
+   then all 198 targeted tests that use a Str-key map and expect output, built three more ways:
+   `VU_CDEFS="VU_MPROBE=1 VU_MPROBE_FULL=1"` (a map switches to SipHash at its first collision, so
+   removes and probes run on SipHash hashes mid-run), the same under --san, and
+   `VU_SPF_BYTES=0 VU_PFS_BYTES=0` (the fetch-ahead twins at every size). Found nothing.
+2. Maps with owned values (6490) the same ways, and 6485 under TSan (`CC=clang vu build --tsan`,
+   VU_THREADS=8, 5 runs): found nothing. My own test mistake: 6485 first wrote
+   `for w in 0..6: spawn ...` on one line, which run_mt.sh's search for spawning tests doesn't see.
+
+run_targeted.sh 2297 passed; `CC=clang run_mt.sh` 141 passed; run_split.sh 2412 passed;
+run_memory.sh 12 passed (its /proc readings are Linux-only, so on this Mac the bound isn't measured).
+
+Ideas that didn't pay:
+- A lower top load for the index (half full, not three quarters): inserts into a growing map -8 to
+  -15%, lookups -1 to -3%, but removes and adds 35-70% worse (the rebuild, which also compacts
+  removed entries, came twice as often) and the index takes half again the memory. Not kept.
+- The first leaf version left keys over 16 bytes to an out-of-line probe that went on with memcmp:
+  `c[k] = c.get(k, 0) + 1` with 25-200 byte keys took 10% more instructions than before (two calls
+  per long key). The word-at-a-time compare replaced it.
+- Not tried: SIMD/SWAR groups of tags (SwissTable). With removed slots gone a hit reads about 1.5 slots
+  (1.47 measured in a 1,000-key map), so a group compare has little to skip; the cost left is the hash, the compare and
+  (in big maps) the cache misses the fetch-ahead loops already address.
+
 ## Fixed-width grids read by parallel loops, unsigned widths, helpers' early returns (v2 lives: -14% cycles, 2.3x less memory)
 
 The fixed-width lists of the round below stopped at a loop the compiler may run on threads: a list

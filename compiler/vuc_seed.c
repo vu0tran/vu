@@ -3235,6 +3235,32 @@ static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     }
     return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
 }
+/* p and q hold n bytes each: are they equal? (vu_str_eq's overlapping loads, and past 16 bytes a
+   loop of two words at a time, for a caller that has compared the lengths: the map probes, which
+   then call nothing) */
+static inline bool vu_str_eqn(const uint8_t *p, const uint8_t *q, int64_t n) {
+    if (n > 16) {
+        uint64_t x0, y0, x1, y1;
+        for (int64_t i = 0; i < n - 16; i += 16) {
+            memcpy(&x0, p + i, 8); memcpy(&y0, q + i, 8); memcpy(&x1, p + i + 8, 8); memcpy(&y1, q + i + 8, 8);
+            if ((x0 ^ y0) | (x1 ^ y1)) return false;
+        }
+        memcpy(&x0, p + n - 16, 8); memcpy(&y0, q + n - 16, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 8) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n == 0) return true;
+    return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
+}
 /* The first n bytes (1 to 16) of p as a pair of big-endian numbers that compare as the bytes do
    (two overlapping loads, as vu_str_eq reads them: the bytes they share are equal by the time the
    second number is looked at). Only bytes below n are read. */
@@ -6228,6 +6254,8 @@ VU_G uint64_t vu_sip_k0, vu_sip_k1;
 /* vu_hash_int's four words, each the per-run key xored with its constant, made once by vu_seed_init:
    computing them in every hash cost 16 instructions of constants on arm64 (vtsc's SharedMap reads). */
 VU_G uint64_t vu_hk[4];
+/* vu_fhash's keys: vu_sip_k0 and vu_sip_k1 xored with its constants once, not at every hash */
+VU_G uint64_t vu_fk[2];
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;
@@ -8104,6 +8132,8 @@ static void vu_seed_init(void) {
     vu_hk[1] = k[1] ^ 0xe7037ed1a0b428dbULL;
     vu_hk[2] = 0x8ebc6af09c88c6e3ULL;
     vu_hk[3] = k[0] ^ 0x589965cc75374cc3ULL;
+    vu_fk[0] = k[0] ^ 0x2d358dccaa6c78a5ULL;
+    vu_fk[1] = k[1] ^ 0x8bb84b93962eacc9ULL;
 }
 #define VU_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
@@ -8178,7 +8208,7 @@ static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
 static inline uint64_t vu_r64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline uint64_t vu_r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
-    uint64_t a, b, s = vu_sip_k0 ^ 0x2d358dccaa6c78a5ULL;
+    uint64_t a, b, s = vu_fk[0];
     if (n <= 16) {
         if (n >= 4) {
             size_t q = (n >> 3) << 2;
@@ -8198,7 +8228,7 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
         a = vu_r64(p + i - 16);
         b = vu_r64(p + i - 8);
     }
-    return vu_mum(vu_sip_k1 ^ (uint64_t)n ^ 0x8bb84b93962eacc9ULL, vu_mum(a ^ vu_sip_k1, b ^ s));
+    return vu_mum(vu_fk[1] ^ (uint64_t)n, vu_mum(a ^ vu_sip_k1, b ^ s));
 }
 #else
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
@@ -17077,20 +17107,34 @@ static inline uint32_t vu_mslot_bits_M3_StrInt(const M3_StrInt *m, uint64_t h, i
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrInt(const M3_StrInt *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrInt(const M3_StrInt *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrInt(const M3_StrInt *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrInt *en = &m->ents[e];
-        if (vu_mlive_M3_StrInt(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrInt(const M3_StrInt *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrInt(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrInt(const M3_StrInt *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrInt(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
@@ -17103,11 +17147,39 @@ static inline int64_t vu_msmall_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrInt(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrInt(m, k, vu_mhash_M3_StrInt(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k) { return vu_msmall_M3_StrInt(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrInt(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrInt(m, k);
+    if (m->sip) return vu_mfinds_M3_StrInt(m, k);
+    int64_t r = vu_mprobe_M3_StrInt(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrInt(M3_StrInt *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrInt(M3_StrInt *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline int64_t *vu_mfindv_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrInt(m, k);
@@ -17130,9 +17202,11 @@ static inline void vu_mpfs_M3_StrInt(const M3_StrInt *m, const vu_str *ks, int64
 VU_ONCE void vu_mindex_M3_StrInt(M3_StrInt *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrInt(M3_StrInt *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrInt(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrInt(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -17205,7 +17279,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrInt(M3_StrIn
     return e;
 }
 static int64_t vu_madd_M3_StrInt(M3_StrInt *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrInt(m, k, h, at, take); }
-static void vu_mput_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrInt *en = &m->ents[r]; en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrInt(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrInt(m, k); e = vu_mfindh_M3_StrInt(m, k, h, &at); }
@@ -17213,6 +17293,16 @@ static void vu_mput_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
     if (e >= 0) { ME_M3_StrInt *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrInt(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrInt(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrInt *en = &m->ents[r]; en->val = v; return; }
+        return vu_mput2_M3_StrInt(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrInt(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrInt(M3_StrInt *m, const vu_str *k, int64_t v, int line);
 #ifndef VU_PART
@@ -17229,6 +17319,7 @@ static bool vu_mhas_M3_StrInt(const M3_StrInt *m, const vu_str *k) { return vu_m
 static bool vu_mremove_M3_StrInt(M3_StrInt *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrInt(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrInt(m, e);
     ME_M3_StrInt *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
@@ -17242,7 +17333,13 @@ static int64_t vu_mgetor_M3_StrInt(const M3_StrInt *m, const vu_str *k, int64_t 
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
    it's missing (its key copied, or taken: then freed if the key was already there). */
-static int64_t *vu_mslot_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take) {
+__attribute__((noinline)) static int64_t *vu_mslot2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[r].val; }
+    int64_t e = vu_madd0_M3_StrInt(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = d;
+    return &m->ents[e].val;
+}
+__attribute__((noinline)) static int64_t *vu_mslot1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrInt(m, k); e = vu_mfindh_M3_StrInt(m, k, h, &at); }
@@ -17251,6 +17348,15 @@ static int64_t *vu_mslot_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take
     e = vu_madd_M3_StrInt(m, k, h, at, take);
     m->ents[e].val = d;
     return &m->ents[e].val;
+}
+static int64_t *vu_mslot_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrInt(m, k, h);
+        if (r >= 0 && !take) return &m->ents[r].val;
+        return vu_mslot2_M3_StrInt(m, k, d, take, h, r);
+    }
+    return vu_mslot1_M3_StrInt(m, k, d, take);
 }
 static void vu_dropents_M3_StrInt(ME_M3_StrInt *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_M3_StrInt *en = &ents[i]; if (!vu_mlive_M3_StrInt(en)) continue; drop_Str(&en->key);}
@@ -17450,6 +17556,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrInt(vu_hc *c, const M3_StrInt *m, const
 static bool vu_mremovec_M3_StrInt(vu_hc *c, M3_StrInt *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrInt(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrInt(m, e);
     ME_M3_StrInt *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
@@ -18055,20 +18162,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_CV(const M3_StrS_CV *m, uint64_t h,
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_CV *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_CV(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_CV(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_CV(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
@@ -18081,11 +18202,39 @@ static inline int64_t vu_msmall_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k)
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_CV(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_CV(m, k, vu_mhash_M3_StrS_CV(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) { return vu_msmall_M3_StrS_CV(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_CV(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_CV(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_CV(m, k);
+    int64_t r = vu_mprobe_M3_StrS_CV(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_CV(M3_StrS_CV *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_CV(M3_StrS_CV *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_CV *vu_mfindv_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_CV(m, k);
@@ -18108,9 +18257,11 @@ static inline void vu_mpfs_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *ks, int
 VU_ONCE void vu_mindex_M3_StrS_CV(M3_StrS_CV *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_CV(M3_StrS_CV *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_CV(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_CV(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -18183,7 +18334,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_CV(M3_StrS
     return e;
 }
 static int64_t vu_madd_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_CV(m, k, h, at, take); }
-static void vu_mput_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_CV *en = &m->ents[r]; en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_CV(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_CV(m, k); e = vu_mfindh_M3_StrS_CV(m, k, h, &at); }
@@ -18191,6 +18348,16 @@ static void vu_mput_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
     if (e >= 0) { ME_M3_StrS_CV *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_CV(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_CV(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_CV *en = &m->ents[r]; en->val = v; return; }
+        return vu_mput2_M3_StrS_CV(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_CV(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_CV(M3_StrS_CV *m, const vu_str *k, T_CV v, int line);
 #ifndef VU_PART
@@ -18207,6 +18374,7 @@ static bool vu_mhas_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) { return vu
 static bool vu_mremove_M3_StrS_CV(M3_StrS_CV *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_CV(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_CV(m, e);
     ME_M3_StrS_CV *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
@@ -18220,7 +18388,13 @@ static T_CV vu_mgetor_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, T_CV d) {
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
    it's missing (its key copied, or taken: then freed if the key was already there). */
-static T_CV *vu_mslot_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
+__attribute__((noinline)) static T_CV *vu_mslot2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[r].val; }
+    int64_t e = vu_madd0_M3_StrS_CV(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = d;
+    return &m->ents[e].val;
+}
+__attribute__((noinline)) static T_CV *vu_mslot1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_CV(m, k); e = vu_mfindh_M3_StrS_CV(m, k, h, &at); }
@@ -18229,6 +18403,15 @@ static T_CV *vu_mslot_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
     e = vu_madd_M3_StrS_CV(m, k, h, at, take);
     m->ents[e].val = d;
     return &m->ents[e].val;
+}
+static T_CV *vu_mslot_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_CV(m, k, h);
+        if (r >= 0 && !take) return &m->ents[r].val;
+        return vu_mslot2_M3_StrS_CV(m, k, d, take, h, r);
+    }
+    return vu_mslot1_M3_StrS_CV(m, k, d, take);
 }
 static void vu_dropents_M3_StrS_CV(ME_M3_StrS_CV *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_M3_StrS_CV *en = &ents[i]; if (!vu_mlive_M3_StrS_CV(en)) continue; drop_Str(&en->key);}
@@ -18428,6 +18611,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_CV(vu_hc *c, const M3_StrS_CV *m, con
 static bool vu_mremovec_M3_StrS_CV(vu_hc *c, M3_StrS_CV *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_CV(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_CV(m, e);
     ME_M3_StrS_CV *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
@@ -18526,20 +18710,34 @@ static inline uint32_t vu_mslot_bits_M3_StrStr(const M3_StrStr *m, uint64_t h, i
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrStr(const M3_StrStr *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrStr(const M3_StrStr *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrStr(const M3_StrStr *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrStr *en = &m->ents[e];
-        if (vu_mlive_M3_StrStr(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrStr(const M3_StrStr *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrStr(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrStr(const M3_StrStr *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrStr(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
@@ -18552,11 +18750,39 @@ static inline int64_t vu_msmall_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrStr(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrStr(m, k, vu_mhash_M3_StrStr(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k) { return vu_msmall_M3_StrStr(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrStr(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrStr(m, k);
+    if (m->sip) return vu_mfinds_M3_StrStr(m, k);
+    int64_t r = vu_mprobe_M3_StrStr(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrStr(M3_StrStr *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrStr(M3_StrStr *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline vu_str *vu_mfindv_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrStr(m, k);
@@ -18579,9 +18805,11 @@ static inline void vu_mpfs_M3_StrStr(const M3_StrStr *m, const vu_str *ks, int64
 VU_ONCE void vu_mindex_M3_StrStr(M3_StrStr *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrStr(M3_StrStr *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrStr(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrStr(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -18654,7 +18882,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrStr(M3_StrSt
     return e;
 }
 static int64_t vu_madd_M3_StrStr(M3_StrStr *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrStr(m, k, h, at, take); }
-static void vu_mput_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrStr *en = &m->ents[r]; drop_Str(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrStr(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrStr(m, k); e = vu_mfindh_M3_StrStr(m, k, h, &at); }
@@ -18662,6 +18896,16 @@ static void vu_mput_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
     if (e >= 0) { ME_M3_StrStr *en = &m->ents[e]; drop_Str(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrStr(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrStr(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrStr *en = &m->ents[r]; drop_Str(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrStr(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrStr(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrStr(M3_StrStr *m, const vu_str *k, vu_str v, int line);
 #ifndef VU_PART
@@ -18678,6 +18922,7 @@ static bool vu_mhas_M3_StrStr(const M3_StrStr *m, const vu_str *k) { return vu_m
 static bool vu_mremove_M3_StrStr(M3_StrStr *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrStr(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrStr(m, e);
     ME_M3_StrStr *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_Str(&en->val);
@@ -18869,6 +19114,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrStr(vu_hc *c, const M3_StrStr *m, const
 static bool vu_mremovec_M3_StrStr(vu_hc *c, M3_StrStr *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrStr(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrStr(m, e);
     ME_M3_StrStr *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_Str(&en->val);
@@ -19074,20 +19320,34 @@ static inline uint32_t vu_mslot_bits_M3_StrBool(const M3_StrBool *m, uint64_t h,
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrBool(const M3_StrBool *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrBool(const M3_StrBool *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrBool(const M3_StrBool *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrBool *en = &m->ents[e];
-        if (vu_mlive_M3_StrBool(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrBool(const M3_StrBool *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrBool(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrBool(const M3_StrBool *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrBool(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
@@ -19100,11 +19360,39 @@ static inline int64_t vu_msmall_M3_StrBool(const M3_StrBool *m, const vu_str *k)
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrBool(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrBool(m, k, vu_mhash_M3_StrBool(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k) { return vu_msmall_M3_StrBool(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrBool(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrBool(m, k);
+    if (m->sip) return vu_mfinds_M3_StrBool(m, k);
+    int64_t r = vu_mprobe_M3_StrBool(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrBool(M3_StrBool *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrBool(M3_StrBool *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline bool *vu_mfindv_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrBool(m, k);
@@ -19127,9 +19415,11 @@ static inline void vu_mpfs_M3_StrBool(const M3_StrBool *m, const vu_str *ks, int
 VU_ONCE void vu_mindex_M3_StrBool(M3_StrBool *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrBool(M3_StrBool *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrBool(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrBool(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -19202,7 +19492,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrBool(M3_StrB
     return e;
 }
 static int64_t vu_madd_M3_StrBool(M3_StrBool *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrBool(m, k, h, at, take); }
-static void vu_mput_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrBool *en = &m->ents[r]; en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrBool(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrBool(m, k); e = vu_mfindh_M3_StrBool(m, k, h, &at); }
@@ -19210,6 +19506,16 @@ static void vu_mput_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
     if (e >= 0) { ME_M3_StrBool *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrBool(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrBool(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrBool *en = &m->ents[r]; en->val = v; return; }
+        return vu_mput2_M3_StrBool(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrBool(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrBool(M3_StrBool *m, const vu_str *k, bool v, int line);
 #ifndef VU_PART
@@ -19226,6 +19532,7 @@ static bool vu_mhas_M3_StrBool(const M3_StrBool *m, const vu_str *k) { return vu
 static bool vu_mremove_M3_StrBool(M3_StrBool *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrBool(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrBool(m, e);
     ME_M3_StrBool *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
@@ -19239,7 +19546,13 @@ static bool vu_mgetor_M3_StrBool(const M3_StrBool *m, const vu_str *k, bool d) {
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
    it's missing (its key copied, or taken: then freed if the key was already there). */
-static bool *vu_mslot_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
+__attribute__((noinline)) static bool *vu_mslot2_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[r].val; }
+    int64_t e = vu_madd0_M3_StrBool(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = d;
+    return &m->ents[e].val;
+}
+__attribute__((noinline)) static bool *vu_mslot1_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrBool(m, k); e = vu_mfindh_M3_StrBool(m, k, h, &at); }
@@ -19248,6 +19561,15 @@ static bool *vu_mslot_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
     e = vu_madd_M3_StrBool(m, k, h, at, take);
     m->ents[e].val = d;
     return &m->ents[e].val;
+}
+static bool *vu_mslot_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrBool(m, k, h);
+        if (r >= 0 && !take) return &m->ents[r].val;
+        return vu_mslot2_M3_StrBool(m, k, d, take, h, r);
+    }
+    return vu_mslot1_M3_StrBool(m, k, d, take);
 }
 static void vu_dropents_M3_StrBool(ME_M3_StrBool *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_M3_StrBool *en = &ents[i]; if (!vu_mlive_M3_StrBool(en)) continue; drop_Str(&en->key);}
@@ -19447,6 +19769,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrBool(vu_hc *c, const M3_StrBool *m, con
 static bool vu_mremovec_M3_StrBool(vu_hc *c, M3_StrBool *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrBool(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrBool(m, e);
     ME_M3_StrBool *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
@@ -19545,20 +19868,34 @@ static inline uint32_t vu_mslot_bits_M3_StrL_Str(const M3_StrL_Str *m, uint64_t 
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrL_Str *en = &m->ents[e];
-        if (vu_mlive_M3_StrL_Str(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrL_Str(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_Str(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
@@ -19571,11 +19908,39 @@ static inline int64_t vu_msmall_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrL_Str(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrL_Str(m, k, vu_mhash_M3_StrL_Str(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) { return vu_msmall_M3_StrL_Str(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrL_Str(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrL_Str(m, k);
+    if (m->sip) return vu_mfinds_M3_StrL_Str(m, k);
+    int64_t r = vu_mprobe_M3_StrL_Str(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrL_Str(M3_StrL_Str *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrL_Str(M3_StrL_Str *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline L_Str *vu_mfindv_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrL_Str(m, k);
@@ -19598,9 +19963,11 @@ static inline void vu_mpfs_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *ks, i
 VU_ONCE void vu_mindex_M3_StrL_Str(M3_StrL_Str *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrL_Str(M3_StrL_Str *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_Str(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_Str(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -19673,7 +20040,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Str(M3_Str
     return e;
 }
 static int64_t vu_madd_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_Str(m, k, h, at, take); }
-static void vu_mput_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrL_Str *en = &m->ents[r]; drop_L_Str(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrL_Str(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrL_Str(m, k); e = vu_mfindh_M3_StrL_Str(m, k, h, &at); }
@@ -19681,6 +20054,16 @@ static void vu_mput_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
     if (e >= 0) { ME_M3_StrL_Str *en = &m->ents[e]; drop_L_Str(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrL_Str(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrL_Str(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrL_Str *en = &m->ents[r]; drop_L_Str(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrL_Str(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrL_Str(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrL_Str(M3_StrL_Str *m, const vu_str *k, L_Str v, int line);
 #ifndef VU_PART
@@ -19697,6 +20080,7 @@ static bool vu_mhas_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) { return 
 static bool vu_mremove_M3_StrL_Str(M3_StrL_Str *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrL_Str(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_Str(m, e);
     ME_M3_StrL_Str *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_L_Str(&en->val);
@@ -19888,6 +20272,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrL_Str(vu_hc *c, const M3_StrL_Str *m, c
 static bool vu_mremovec_M3_StrL_Str(vu_hc *c, M3_StrL_Str *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrL_Str(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_Str(m, e);
     ME_M3_StrL_Str *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_L_Str(&en->val);
@@ -20093,20 +20478,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_Node(const M3_StrS_Node *m, uint64_
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_Node *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_Node(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_Node(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_Node(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
@@ -20119,11 +20518,39 @@ static inline int64_t vu_msmall_M3_StrS_Node(const M3_StrS_Node *m, const vu_str
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_Node(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_Node(m, k, vu_mhash_M3_StrS_Node(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) { return vu_msmall_M3_StrS_Node(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_Node(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_Node(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_Node(m, k);
+    int64_t r = vu_mprobe_M3_StrS_Node(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_Node(M3_StrS_Node *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_Node(M3_StrS_Node *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_Node *vu_mfindv_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_Node(m, k);
@@ -20146,9 +20573,11 @@ static inline void vu_mpfs_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *ks,
 VU_ONCE void vu_mindex_M3_StrS_Node(M3_StrS_Node *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_Node(M3_StrS_Node *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_Node(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_Node(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -20221,7 +20650,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Node(M3_St
     return e;
 }
 static int64_t vu_madd_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_Node(m, k, h, at, take); }
-static void vu_mput_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_Node *en = &m->ents[r]; drop_S_Node(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_Node(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_Node(m, k); e = vu_mfindh_M3_StrS_Node(m, k, h, &at); }
@@ -20229,6 +20664,16 @@ static void vu_mput_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take
     if (e >= 0) { ME_M3_StrS_Node *en = &m->ents[e]; drop_S_Node(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_Node(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_Node(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_Node *en = &m->ents[r]; drop_S_Node(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_Node(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_Node(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_Node(M3_StrS_Node *m, const vu_str *k, T_Node v, int line);
 #ifndef VU_PART
@@ -20245,6 +20690,7 @@ static bool vu_mhas_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) { retur
 static bool vu_mremove_M3_StrS_Node(M3_StrS_Node *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_Node(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_Node(m, e);
     ME_M3_StrS_Node *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_Node(&en->val);
@@ -20436,6 +20882,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_Node(vu_hc *c, const M3_StrS_Node *m,
 static bool vu_mremovec_M3_StrS_Node(vu_hc *c, M3_StrS_Node *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_Node(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_Node(m, e);
     ME_M3_StrS_Node *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_Node(&en->val);
@@ -22947,20 +23394,34 @@ static inline uint32_t vu_mslot_bits_M3_StrL_Int(const M3_StrL_Int *m, uint64_t 
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrL_Int *en = &m->ents[e];
-        if (vu_mlive_M3_StrL_Int(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrL_Int(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_Int(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
@@ -22973,11 +23434,39 @@ static inline int64_t vu_msmall_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrL_Int(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrL_Int(m, k, vu_mhash_M3_StrL_Int(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) { return vu_msmall_M3_StrL_Int(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrL_Int(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrL_Int(m, k);
+    if (m->sip) return vu_mfinds_M3_StrL_Int(m, k);
+    int64_t r = vu_mprobe_M3_StrL_Int(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrL_Int(M3_StrL_Int *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrL_Int(M3_StrL_Int *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline L_Int *vu_mfindv_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrL_Int(m, k);
@@ -23000,9 +23489,11 @@ static inline void vu_mpfs_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *ks, i
 VU_ONCE void vu_mindex_M3_StrL_Int(M3_StrL_Int *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrL_Int(M3_StrL_Int *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_Int(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_Int(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -23075,7 +23566,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Int(M3_Str
     return e;
 }
 static int64_t vu_madd_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_Int(m, k, h, at, take); }
-static void vu_mput_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrL_Int *en = &m->ents[r]; drop_L_Int(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrL_Int(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrL_Int(m, k); e = vu_mfindh_M3_StrL_Int(m, k, h, &at); }
@@ -23083,6 +23580,16 @@ static void vu_mput_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
     if (e >= 0) { ME_M3_StrL_Int *en = &m->ents[e]; drop_L_Int(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrL_Int(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrL_Int(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrL_Int *en = &m->ents[r]; drop_L_Int(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrL_Int(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrL_Int(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrL_Int(M3_StrL_Int *m, const vu_str *k, L_Int v, int line);
 #ifndef VU_PART
@@ -23099,6 +23606,7 @@ static bool vu_mhas_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) { return 
 static bool vu_mremove_M3_StrL_Int(M3_StrL_Int *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrL_Int(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_Int(m, e);
     ME_M3_StrL_Int *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_L_Int(&en->val);
@@ -23290,6 +23798,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrL_Int(vu_hc *c, const M3_StrL_Int *m, c
 static bool vu_mremovec_M3_StrL_Int(vu_hc *c, M3_StrL_Int *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrL_Int(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_Int(m, e);
     ME_M3_StrL_Int *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_L_Int(&en->val);
@@ -23326,20 +23835,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_SInfo(const M3_StrS_SInfo *m, uint6
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_SInfo *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_SInfo(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_SInfo(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_SInfo(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
@@ -23352,11 +23875,39 @@ static inline int64_t vu_msmall_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_s
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_SInfo(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_SInfo(m, k, vu_mhash_M3_StrS_SInfo(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_SInfo(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_SInfo(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_SInfo(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_SInfo(m, k);
+    int64_t r = vu_mprobe_M3_StrS_SInfo(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_SInfo(M3_StrS_SInfo *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_SInfo(M3_StrS_SInfo *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_SInfo *vu_mfindv_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_SInfo(m, k);
@@ -23379,9 +23930,11 @@ static inline void vu_mpfs_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k
 VU_ONCE void vu_mindex_M3_StrS_SInfo(M3_StrS_SInfo *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_SInfo(M3_StrS_SInfo *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_SInfo(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_SInfo(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -23454,7 +24007,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SInfo(M3_S
     return e;
 }
 static int64_t vu_madd_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_SInfo(m, k, h, at, take); }
-static void vu_mput_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_SInfo *en = &m->ents[r]; drop_S_SInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_SInfo(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_SInfo(m, k); e = vu_mfindh_M3_StrS_SInfo(m, k, h, &at); }
@@ -23462,6 +24021,16 @@ static void vu_mput_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool t
     if (e >= 0) { ME_M3_StrS_SInfo *en = &m->ents[e]; drop_S_SInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_SInfo(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_SInfo(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_SInfo *en = &m->ents[r]; drop_S_SInfo(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_SInfo(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_SInfo(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_SInfo(M3_StrS_SInfo *m, const vu_str *k, T_SInfo v, int line);
 #ifndef VU_PART
@@ -23478,6 +24047,7 @@ static bool vu_mhas_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) { ret
 static bool vu_mremove_M3_StrS_SInfo(M3_StrS_SInfo *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_SInfo(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_SInfo(m, e);
     ME_M3_StrS_SInfo *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_SInfo(&en->val);
@@ -23669,6 +24239,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_SInfo(vu_hc *c, const M3_StrS_SInfo *
 static bool vu_mremovec_M3_StrS_SInfo(vu_hc *c, M3_StrS_SInfo *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_SInfo(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_SInfo(m, e);
     ME_M3_StrS_SInfo *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_SInfo(&en->val);
@@ -23705,20 +24276,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_EInfo(const M3_StrS_EInfo *m, uint6
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_EInfo *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_EInfo(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_EInfo(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_EInfo(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
@@ -23731,11 +24316,39 @@ static inline int64_t vu_msmall_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_s
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_EInfo(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_EInfo(m, k, vu_mhash_M3_StrS_EInfo(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_EInfo(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_EInfo(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_EInfo(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_EInfo(m, k);
+    int64_t r = vu_mprobe_M3_StrS_EInfo(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_EInfo(M3_StrS_EInfo *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_EInfo(M3_StrS_EInfo *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_EInfo *vu_mfindv_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_EInfo(m, k);
@@ -23758,9 +24371,11 @@ static inline void vu_mpfs_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k
 VU_ONCE void vu_mindex_M3_StrS_EInfo(M3_StrS_EInfo *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_EInfo(M3_StrS_EInfo *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_EInfo(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_EInfo(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -23833,7 +24448,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_EInfo(M3_S
     return e;
 }
 static int64_t vu_madd_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_EInfo(m, k, h, at, take); }
-static void vu_mput_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_EInfo *en = &m->ents[r]; drop_S_EInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_EInfo(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_EInfo(m, k); e = vu_mfindh_M3_StrS_EInfo(m, k, h, &at); }
@@ -23841,6 +24462,16 @@ static void vu_mput_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool t
     if (e >= 0) { ME_M3_StrS_EInfo *en = &m->ents[e]; drop_S_EInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_EInfo(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_EInfo(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_EInfo *en = &m->ents[r]; drop_S_EInfo(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_EInfo(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_EInfo(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_EInfo(M3_StrS_EInfo *m, const vu_str *k, T_EInfo v, int line);
 #ifndef VU_PART
@@ -23857,6 +24488,7 @@ static bool vu_mhas_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) { ret
 static bool vu_mremove_M3_StrS_EInfo(M3_StrS_EInfo *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_EInfo(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_EInfo(m, e);
     ME_M3_StrS_EInfo *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_EInfo(&en->val);
@@ -24048,6 +24680,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_EInfo(vu_hc *c, const M3_StrS_EInfo *
 static bool vu_mremovec_M3_StrS_EInfo(vu_hc *c, M3_StrS_EInfo *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_EInfo(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_EInfo(m, e);
     ME_M3_StrS_EInfo *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_EInfo(&en->val);
@@ -24084,20 +24717,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, uin
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_FnInfo *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_FnInfo(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_FnInfo(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_FnInfo(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
@@ -24110,11 +24757,39 @@ static inline int64_t vu_msmall_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_FnInfo(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_FnInfo(m, k, vu_mhash_M3_StrS_FnInfo(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_FnInfo(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_FnInfo(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_FnInfo(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_FnInfo(m, k);
+    int64_t r = vu_mprobe_M3_StrS_FnInfo(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_FnInfo(M3_StrS_FnInfo *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_FnInfo(M3_StrS_FnInfo *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_FnInfo *vu_mfindv_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_FnInfo(m, k);
@@ -24137,9 +24812,11 @@ static inline void vu_mpfs_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str 
 VU_ONCE void vu_mindex_M3_StrS_FnInfo(M3_StrS_FnInfo *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_FnInfo(M3_StrS_FnInfo *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_FnInfo(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_FnInfo(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -24212,7 +24889,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnInfo(M3_
     return e;
 }
 static int64_t vu_madd_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_FnInfo(m, k, h, at, take); }
-static void vu_mput_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_FnInfo *en = &m->ents[r]; drop_S_FnInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_FnInfo(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_FnInfo(m, k); e = vu_mfindh_M3_StrS_FnInfo(m, k, h, &at); }
@@ -24220,6 +24903,16 @@ static void vu_mput_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, boo
     if (e >= 0) { ME_M3_StrS_FnInfo *en = &m->ents[e]; drop_S_FnInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_FnInfo(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_FnInfo(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_FnInfo *en = &m->ents[r]; drop_S_FnInfo(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_FnInfo(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_FnInfo(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_FnInfo(M3_StrS_FnInfo *m, const vu_str *k, T_FnInfo v, int line);
 #ifndef VU_PART
@@ -24236,6 +24929,7 @@ static bool vu_mhas_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) { r
 static bool vu_mremove_M3_StrS_FnInfo(M3_StrS_FnInfo *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_FnInfo(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_FnInfo(m, e);
     ME_M3_StrS_FnInfo *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_FnInfo(&en->val);
@@ -24427,6 +25121,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_FnInfo(vu_hc *c, const M3_StrS_FnInfo
 static bool vu_mremovec_M3_StrS_FnInfo(vu_hc *c, M3_StrS_FnInfo *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_FnInfo(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_FnInfo(m, e);
     ME_M3_StrS_FnInfo *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_FnInfo(&en->val);
@@ -25308,20 +26003,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_Inst(const M3_StrS_Inst *m, uint64_
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_Inst *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_Inst(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_Inst(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_Inst(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
@@ -25334,11 +26043,39 @@ static inline int64_t vu_msmall_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_Inst(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_Inst(m, k, vu_mhash_M3_StrS_Inst(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) { return vu_msmall_M3_StrS_Inst(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_Inst(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_Inst(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_Inst(m, k);
+    int64_t r = vu_mprobe_M3_StrS_Inst(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_Inst(M3_StrS_Inst *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_Inst(M3_StrS_Inst *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_Inst *vu_mfindv_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_Inst(m, k);
@@ -25361,9 +26098,11 @@ static inline void vu_mpfs_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *ks,
 VU_ONCE void vu_mindex_M3_StrS_Inst(M3_StrS_Inst *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_Inst(M3_StrS_Inst *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_Inst(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_Inst(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -25436,7 +26175,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Inst(M3_St
     return e;
 }
 static int64_t vu_madd_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_Inst(m, k, h, at, take); }
-static void vu_mput_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_Inst *en = &m->ents[r]; drop_S_Inst(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_Inst(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_Inst(m, k); e = vu_mfindh_M3_StrS_Inst(m, k, h, &at); }
@@ -25444,6 +26189,16 @@ static void vu_mput_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take
     if (e >= 0) { ME_M3_StrS_Inst *en = &m->ents[e]; drop_S_Inst(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_Inst(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_Inst(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_Inst *en = &m->ents[r]; drop_S_Inst(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_Inst(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_Inst(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_Inst(M3_StrS_Inst *m, const vu_str *k, T_Inst v, int line);
 #ifndef VU_PART
@@ -25460,6 +26215,7 @@ static bool vu_mhas_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) { retur
 static bool vu_mremove_M3_StrS_Inst(M3_StrS_Inst *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_Inst(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_Inst(m, e);
     ME_M3_StrS_Inst *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_Inst(&en->val);
@@ -25651,6 +26407,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_Inst(vu_hc *c, const M3_StrS_Inst *m,
 static bool vu_mremovec_M3_StrS_Inst(vu_hc *c, M3_StrS_Inst *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_Inst(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_Inst(m, e);
     ME_M3_StrS_Inst *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_Inst(&en->val);
@@ -28876,20 +29633,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_IFn(const M3_StrS_IFn *m, uint64_t 
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_IFn *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_IFn(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_IFn(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_IFn(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
@@ -28902,11 +29673,39 @@ static inline int64_t vu_msmall_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_IFn(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_IFn(m, k, vu_mhash_M3_StrS_IFn(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) { return vu_msmall_M3_StrS_IFn(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_IFn(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_IFn(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_IFn(m, k);
+    int64_t r = vu_mprobe_M3_StrS_IFn(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_IFn(M3_StrS_IFn *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_IFn(M3_StrS_IFn *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_IFn *vu_mfindv_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_IFn(m, k);
@@ -28929,9 +29728,11 @@ static inline void vu_mpfs_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *ks, i
 VU_ONCE void vu_mindex_M3_StrS_IFn(M3_StrS_IFn *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_IFn(M3_StrS_IFn *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_IFn(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_IFn(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -29004,7 +29805,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IFn(M3_Str
     return e;
 }
 static int64_t vu_madd_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_IFn(m, k, h, at, take); }
-static void vu_mput_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_IFn *en = &m->ents[r]; drop_S_IFn(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_IFn(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_IFn(m, k); e = vu_mfindh_M3_StrS_IFn(m, k, h, &at); }
@@ -29012,6 +29819,16 @@ static void vu_mput_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
     if (e >= 0) { ME_M3_StrS_IFn *en = &m->ents[e]; drop_S_IFn(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_IFn(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_IFn(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_IFn *en = &m->ents[r]; drop_S_IFn(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_IFn(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_IFn(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_IFn(M3_StrS_IFn *m, const vu_str *k, T_IFn v, int line);
 #ifndef VU_PART
@@ -29028,6 +29845,7 @@ static bool vu_mhas_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) { return 
 static bool vu_mremove_M3_StrS_IFn(M3_StrS_IFn *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_IFn(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_IFn(m, e);
     ME_M3_StrS_IFn *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_IFn(&en->val);
@@ -29219,6 +30037,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_IFn(vu_hc *c, const M3_StrS_IFn *m, c
 static bool vu_mremovec_M3_StrS_IFn(vu_hc *c, M3_StrS_IFn *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_IFn(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_IFn(m, e);
     ME_M3_StrS_IFn *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_IFn(&en->val);
@@ -30487,20 +31306,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_IV(const M3_StrS_IV *m, uint64_t h,
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_IV *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_IV(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_IV(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_IV(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
@@ -30513,11 +31346,39 @@ static inline int64_t vu_msmall_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k)
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_IV(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_IV(m, k, vu_mhash_M3_StrS_IV(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) { return vu_msmall_M3_StrS_IV(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_IV(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_IV(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_IV(m, k);
+    int64_t r = vu_mprobe_M3_StrS_IV(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_IV(M3_StrS_IV *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_IV(M3_StrS_IV *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_IV *vu_mfindv_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_IV(m, k);
@@ -30540,9 +31401,11 @@ static inline void vu_mpfs_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *ks, int
 VU_ONCE void vu_mindex_M3_StrS_IV(M3_StrS_IV *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_IV(M3_StrS_IV *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_IV(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_IV(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -30615,7 +31478,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IV(M3_StrS
     return e;
 }
 static int64_t vu_madd_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_IV(m, k, h, at, take); }
-static void vu_mput_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_IV *en = &m->ents[r]; drop_S_IV(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_IV(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_IV(m, k); e = vu_mfindh_M3_StrS_IV(m, k, h, &at); }
@@ -30623,6 +31492,16 @@ static void vu_mput_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
     if (e >= 0) { ME_M3_StrS_IV *en = &m->ents[e]; drop_S_IV(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_IV(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_IV(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_IV *en = &m->ents[r]; drop_S_IV(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_IV(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_IV(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_IV(M3_StrS_IV *m, const vu_str *k, T_IV v, int line);
 #ifndef VU_PART
@@ -30639,6 +31518,7 @@ static bool vu_mhas_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) { return vu
 static bool vu_mremove_M3_StrS_IV(M3_StrS_IV *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_IV(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_IV(m, e);
     ME_M3_StrS_IV *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_IV(&en->val);
@@ -30830,6 +31710,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_IV(vu_hc *c, const M3_StrS_IV *m, con
 static bool vu_mremovec_M3_StrS_IV(vu_hc *c, M3_StrS_IV *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_IV(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_IV(m, e);
     ME_M3_StrS_IV *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_IV(&en->val);
@@ -33281,20 +34162,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_RIdx(const M3_StrS_RIdx *m, uint64_
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_RIdx *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_RIdx(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_RIdx(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_RIdx(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
@@ -33307,11 +34202,39 @@ static inline int64_t vu_msmall_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_RIdx(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_RIdx(m, k, vu_mhash_M3_StrS_RIdx(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) { return vu_msmall_M3_StrS_RIdx(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_RIdx(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_RIdx(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_RIdx(m, k);
+    int64_t r = vu_mprobe_M3_StrS_RIdx(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_RIdx(M3_StrS_RIdx *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_RIdx(M3_StrS_RIdx *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_RIdx *vu_mfindv_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_RIdx(m, k);
@@ -33334,9 +34257,11 @@ static inline void vu_mpfs_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *ks,
 VU_ONCE void vu_mindex_M3_StrS_RIdx(M3_StrS_RIdx *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_RIdx(M3_StrS_RIdx *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_RIdx(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_RIdx(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -33409,7 +34334,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_RIdx(M3_St
     return e;
 }
 static int64_t vu_madd_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_RIdx(m, k, h, at, take); }
-static void vu_mput_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_RIdx *en = &m->ents[r]; drop_S_RIdx(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_RIdx(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_RIdx(m, k); e = vu_mfindh_M3_StrS_RIdx(m, k, h, &at); }
@@ -33417,6 +34348,16 @@ static void vu_mput_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take
     if (e >= 0) { ME_M3_StrS_RIdx *en = &m->ents[e]; drop_S_RIdx(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_RIdx(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_RIdx(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_RIdx *en = &m->ents[r]; drop_S_RIdx(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_RIdx(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_RIdx(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_RIdx(M3_StrS_RIdx *m, const vu_str *k, T_RIdx v, int line);
 #ifndef VU_PART
@@ -33433,6 +34374,7 @@ static bool vu_mhas_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) { retur
 static bool vu_mremove_M3_StrS_RIdx(M3_StrS_RIdx *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_RIdx(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_RIdx(m, e);
     ME_M3_StrS_RIdx *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_RIdx(&en->val);
@@ -33624,6 +34566,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_RIdx(vu_hc *c, const M3_StrS_RIdx *m,
 static bool vu_mremovec_M3_StrS_RIdx(vu_hc *c, M3_StrS_RIdx *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_RIdx(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_RIdx(m, e);
     ME_M3_StrS_RIdx *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_RIdx(&en->val);
@@ -37457,20 +38400,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_VRange(const M3_StrS_VRange *m, uin
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_VRange *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_VRange(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_VRange(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_VRange(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
@@ -37483,11 +38440,39 @@ static inline int64_t vu_msmall_M3_StrS_VRange(const M3_StrS_VRange *m, const vu
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_VRange(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_VRange(m, k, vu_mhash_M3_StrS_VRange(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) { return vu_msmall_M3_StrS_VRange(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_VRange(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_VRange(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_VRange(m, k);
+    int64_t r = vu_mprobe_M3_StrS_VRange(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_VRange(M3_StrS_VRange *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_VRange(M3_StrS_VRange *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_VRange *vu_mfindv_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_VRange(m, k);
@@ -37510,9 +38495,11 @@ static inline void vu_mpfs_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str 
 VU_ONCE void vu_mindex_M3_StrS_VRange(M3_StrS_VRange *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_VRange(M3_StrS_VRange *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_VRange(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_VRange(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -37585,7 +38572,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_VRange(M3_
     return e;
 }
 static int64_t vu_madd_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_VRange(m, k, h, at, take); }
-static void vu_mput_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_VRange *en = &m->ents[r]; drop_S_VRange(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_VRange(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_VRange(m, k); e = vu_mfindh_M3_StrS_VRange(m, k, h, &at); }
@@ -37593,6 +38586,16 @@ static void vu_mput_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, boo
     if (e >= 0) { ME_M3_StrS_VRange *en = &m->ents[e]; drop_S_VRange(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_VRange(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_VRange(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_VRange *en = &m->ents[r]; drop_S_VRange(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_VRange(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_VRange(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_VRange(M3_StrS_VRange *m, const vu_str *k, T_VRange v, int line);
 #ifndef VU_PART
@@ -37609,6 +38612,7 @@ static bool vu_mhas_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) { r
 static bool vu_mremove_M3_StrS_VRange(M3_StrS_VRange *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_VRange(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_VRange(m, e);
     ME_M3_StrS_VRange *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_VRange(&en->val);
@@ -37800,6 +38804,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_VRange(vu_hc *c, const M3_StrS_VRange
 static bool vu_mremovec_M3_StrS_VRange(vu_hc *c, M3_StrS_VRange *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_VRange(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_VRange(m, e);
     ME_M3_StrS_VRange *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_VRange(&en->val);
@@ -38174,20 +39179,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, u
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_SplNeed *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_SplNeed(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_SplNeed(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_SplNeed(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
@@ -38200,11 +39219,39 @@ static inline int64_t vu_msmall_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const 
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_SplNeed(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_SplNeed(m, k, vu_mhash_M3_StrS_SplNeed(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) { return vu_msmall_M3_StrS_SplNeed(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_SplNeed(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_SplNeed(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_SplNeed(m, k);
+    int64_t r = vu_mprobe_M3_StrS_SplNeed(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_SplNeed(M3_StrS_SplNeed *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_SplNeed(M3_StrS_SplNeed *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_SplNeed *vu_mfindv_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_SplNeed(m, k);
@@ -38227,9 +39274,11 @@ static inline void vu_mpfs_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_st
 VU_ONCE void vu_mindex_M3_StrS_SplNeed(M3_StrS_SplNeed *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_SplNeed(M3_StrS_SplNeed *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_SplNeed(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_SplNeed(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -38302,7 +39351,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SplNeed(M3
     return e;
 }
 static int64_t vu_madd_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_SplNeed(m, k, h, at, take); }
-static void vu_mput_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_SplNeed *en = &m->ents[r]; drop_S_SplNeed(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_SplNeed(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_SplNeed(m, k); e = vu_mfindh_M3_StrS_SplNeed(m, k, h, &at); }
@@ -38310,6 +39365,16 @@ static void vu_mput_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, 
     if (e >= 0) { ME_M3_StrS_SplNeed *en = &m->ents[e]; drop_S_SplNeed(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_SplNeed(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_SplNeed(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_SplNeed *en = &m->ents[r]; drop_S_SplNeed(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_SplNeed(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_SplNeed(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_SplNeed(M3_StrS_SplNeed *m, const vu_str *k, T_SplNeed v, int line);
 #ifndef VU_PART
@@ -38326,6 +39391,7 @@ static bool vu_mhas_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
 static bool vu_mremove_M3_StrS_SplNeed(M3_StrS_SplNeed *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_SplNeed(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_SplNeed(m, e);
     ME_M3_StrS_SplNeed *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_SplNeed(&en->val);
@@ -38517,6 +39583,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_SplNeed(vu_hc *c, const M3_StrS_SplNe
 static bool vu_mremovec_M3_StrS_SplNeed(vu_hc *c, M3_StrS_SplNeed *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_SplNeed(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_SplNeed(m, e);
     ME_M3_StrS_SplNeed *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_SplNeed(&en->val);
@@ -40412,20 +41479,34 @@ static inline uint32_t vu_mslot_bits_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexE
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrL_S_IndexEntry *en = &m->ents[e];
-        if (vu_mlive_M3_StrL_S_IndexEntry(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrL_S_IndexEntry(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_S_IndexEntry(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
@@ -40438,11 +41519,39 @@ static inline int64_t vu_msmall_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry 
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrL_S_IndexEntry(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrL_S_IndexEntry(m, k, vu_mhash_M3_StrL_S_IndexEntry(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) { return vu_msmall_M3_StrL_S_IndexEntry(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrL_S_IndexEntry(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrL_S_IndexEntry(m, k);
+    if (m->sip) return vu_mfinds_M3_StrL_S_IndexEntry(m, k);
+    int64_t r = vu_mprobe_M3_StrL_S_IndexEntry(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline L_S_IndexEntry *vu_mfindv_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrL_S_IndexEntry(m, k);
@@ -40465,9 +41574,11 @@ static inline void vu_mpfs_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, c
 VU_ONCE void vu_mindex_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_S_IndexEntry(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_S_IndexEntry(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -40540,7 +41651,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_S_IndexEnt
     return e;
 }
 static int64_t vu_madd_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_S_IndexEntry(m, k, h, at, take); }
-static void vu_mput_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrL_S_IndexEntry *en = &m->ents[r]; drop_L_S_IndexEntry(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrL_S_IndexEntry(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrL_S_IndexEntry(m, k); e = vu_mfindh_M3_StrL_S_IndexEntry(m, k, h, &at); }
@@ -40548,6 +41665,16 @@ static void vu_mput_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S
     if (e >= 0) { ME_M3_StrL_S_IndexEntry *en = &m->ents[e]; drop_L_S_IndexEntry(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrL_S_IndexEntry(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrL_S_IndexEntry(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrL_S_IndexEntry *en = &m->ents[r]; drop_L_S_IndexEntry(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrL_S_IndexEntry(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrL_S_IndexEntry(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, const vu_str *k, L_S_IndexEntry v, int line);
 #ifndef VU_PART
@@ -40564,6 +41691,7 @@ static bool vu_mhas_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu
 static bool vu_mremove_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrL_S_IndexEntry(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_S_IndexEntry(m, e);
     ME_M3_StrL_S_IndexEntry *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_L_S_IndexEntry(&en->val);
@@ -40755,6 +41883,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrL_S_IndexEntry(vu_hc *c, const M3_StrL_
 static bool vu_mremovec_M3_StrL_S_IndexEntry(vu_hc *c, M3_StrL_S_IndexEntry *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrL_S_IndexEntry(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_S_IndexEntry(m, e);
     ME_M3_StrL_S_IndexEntry *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_L_S_IndexEntry(&en->val);
@@ -43157,20 +44286,34 @@ static inline uint32_t vu_mslot_bits_M3_StrS_FnReg(const M3_StrS_FnReg *m, uint6
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_M3_StrS_FnReg *en = &m->ents[e];
-        if (vu_mlive_M3_StrS_FnReg(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrS_FnReg(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrS_FnReg(m, k, h, at); }
 static inline int64_t vu_msmall_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
@@ -43183,11 +44326,39 @@ static inline int64_t vu_msmall_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_s
     }
     return -1;
 }
-static int64_t vu_mfind_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
-    if (!m->nidx) return vu_msmall_M3_StrS_FnReg(m, k);
-    uint64_t at;
-    return vu_mfindh_M3_StrS_FnReg(m, k, vu_mhash_M3_StrS_FnReg(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) { return vu_msmall_M3_StrS_FnReg(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrS_FnReg(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrS_FnReg(m, k);
+    if (m->sip) return vu_mfinds_M3_StrS_FnReg(m, k);
+    int64_t r = vu_mprobe_M3_StrS_FnReg(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrS_FnReg(M3_StrS_FnReg *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrS_FnReg(M3_StrS_FnReg *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask;
+    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline T_FnReg *vu_mfindv_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_FnReg(m, k);
@@ -43210,9 +44381,11 @@ static inline void vu_mpfs_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k
 VU_ONCE void vu_mindex_M3_StrS_FnReg(M3_StrS_FnReg *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_M3_StrS_FnReg(M3_StrS_FnReg *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_FnReg(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrS_FnReg(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -43285,7 +44458,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnReg(M3_S
     return e;
 }
 static int64_t vu_madd_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_FnReg(m, k, h, at, take); }
-static void vu_mput_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrS_FnReg *en = &m->ents[r]; drop_S_FnReg(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrS_FnReg(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_FnReg(m, k); e = vu_mfindh_M3_StrS_FnReg(m, k, h, &at); }
@@ -43293,6 +44472,16 @@ static void vu_mput_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool t
     if (e >= 0) { ME_M3_StrS_FnReg *en = &m->ents[e]; drop_S_FnReg(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_M3_StrS_FnReg(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrS_FnReg(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrS_FnReg *en = &m->ents[r]; drop_S_FnReg(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrS_FnReg(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrS_FnReg(m, k, v, take);
 }
 VU_ONCE void vu_mset_M3_StrS_FnReg(M3_StrS_FnReg *m, const vu_str *k, T_FnReg v, int line);
 #ifndef VU_PART
@@ -43309,6 +44498,7 @@ static bool vu_mhas_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) { ret
 static bool vu_mremove_M3_StrS_FnReg(M3_StrS_FnReg *m, const vu_str *k) {
     int64_t e = vu_mfind_M3_StrS_FnReg(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_FnReg(m, e);
     ME_M3_StrS_FnReg *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_FnReg(&en->val);
@@ -43500,6 +44690,7 @@ static inline VU_MAI bool vu_mhasc_M3_StrS_FnReg(vu_hc *c, const M3_StrS_FnReg *
 static bool vu_mremovec_M3_StrS_FnReg(vu_hc *c, M3_StrS_FnReg *m, const vu_str *k) {
     int64_t e = vu_mfindc0_M3_StrS_FnReg(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrS_FnReg(m, e);
     ME_M3_StrS_FnReg *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_S_FnReg(&en->val);
@@ -178833,1321 +180024,4 @@ VU_FN bool fn_lanes_divide(T_Node *restrict v_e) {
     #line 17996 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN vu_str fn_ap_root(T_Node *restrict v_e) {
-    #line 18004 "vuc.vu"
-    VU_ENTER("ap_root");
-    #line 18005 "vuc.vu"
-    VU_AT(VU_L(18005));
-    #line 18005 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_e).f_k, "name", 4))) {
-        #line 18005 "vuc.vu"
-        VU_AT(VU_L(18005));
-        #line 18005 "vuc.vu"
-        {
-            #line 18005 "vuc.vu"
-            vu_str _t1 = vu_str_copy(&(*v_e).f_name);
-            #line 18005 "vuc.vu"
-            return _t1;
-        #line 18005 "vuc.vu"
-        }
-    #line 18005 "vuc.vu"
-    }
-    #line 18006 "vuc.vu"
-    VU_AT(VU_L(18006));
-    #line 18006 "vuc.vu"
-    if (((((vu_str_eq_lit(&(*v_e).f_k, "index", 5)) || (vu_str_eq_lit(&(*v_e).f_k, "field", 5))) || (vu_str_eq_lit(&(*v_e).f_k, "slice", 5))) && (vu_len(((*v_e).f_kids).len) > 0))) {
-        #line 18006 "vuc.vu"
-        VU_AT(VU_L(18006));
-        #line 18006 "vuc.vu"
-        {
-            #line 18006 "vuc.vu"
-            vu_str _t2 = fn_ap_root(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18006))));
-            #line 18006 "vuc.vu"
-            return _t2;
-        #line 18006 "vuc.vu"
-        }
-    #line 18006 "vuc.vu"
-    }
-    #line 18007 "vuc.vu"
-    VU_AT(VU_L(18007));
-    #line 18007 "vuc.vu"
-    {
-        #line 18007 "vuc.vu"
-        vu_str _t3 = vu_str_lit("?", 1);
-        #line 18007 "vuc.vu"
-        return _t3;
-    #line 18007 "vuc.vu"
-    }
-    #line 18004 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN bool fn_ap_mutating(vu_str *restrict v_m) {
-    #line 18009 "vuc.vu"
-    VU_ENTER_LEAF("ap_mutating");
-    #line 18010 "vuc.vu"
-    VU_AT(VU_L(18010));
-    #line 18010 "vuc.vu"
-    {
-        #line 18010 "vuc.vu"
-        bool _t29 = (((((((((((((({ vu_str *_t1 = &(*v_m); bool _t2 = (vu_str_eq_lit(&(*_t1), "push", 4)); _t2; }) || ({ vu_str *_t3 = &(*v_m); bool _t4 = (vu_str_eq_lit(&(*_t3), "reserve", 7)); _t4; })) || ({ vu_str *_t5 = &(*v_m); bool _t6 = (vu_str_eq_lit(&(*_t5), "pop", 3)); _t6; })) || ({ vu_str *_t7 = &(*v_m); bool _t8 = (vu_str_eq_lit(&(*_t7), "truncate", 8)); _t8; })) || ({ vu_str *_t9 = &(*v_m); bool _t10 = (vu_str_eq_lit(&(*_t9), "copy_within", 11)); _t10; })) || ({ vu_str *_t11 = &(*v_m); bool _t12 = (vu_str_eq_lit(&(*_t11), "take_str", 8)); _t12; })) || ({ vu_str *_t13 = &(*v_m); bool _t14 = (vu_str_eq_lit(&(*_t13), "sort", 4)); _t14; })) || ({ vu_str *_t15 = &(*v_m); bool _t16 = (vu_str_eq_lit(&(*_t15), "swap", 4)); _t16; })) || ({ vu_str *_t17 = &(*v_m); bool _t18 = (vu_str_eq_lit(&(*_t17), "sift_up", 7)); _t18; })) || ({ vu_str *_t19 = &(*v_m); bool _t20 = (vu_str_eq_lit(&(*_t19), "sift_down", 9)); _t20; })) || ({ vu_str *_t21 = &(*v_m); bool _t22 = (vu_str_eq_lit(&(*_t21), "remove", 6)); _t22; })) || ({ vu_str *_t23 = &(*v_m); bool _t24 = (vu_str_eq_lit(&(*_t23), "write_le", 8)); _t24; })) || ({ vu_str *_t25 = &(*v_m); bool _t26 = (vu_str_eq_lit(&(*_t25), "write_be", 8)); _t26; })) || ({ vu_str *_t27 = &(*v_m); bool _t28 = (vu_str_eq_lit(&(*_t27), "write", 5)); _t28; }));
-        #line 18010 "vuc.vu"
-        return _t29;
-    #line 18010 "vuc.vu"
-    }
-    #line 18009 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN bool fn_ap_effect_builtin(vu_str *restrict v_n) {
-    #line 18012 "vuc.vu"
-    VU_ENTER_LEAF("ap_effect_builtin");
-    #line 18014 "vuc.vu"
-    VU_AT(VU_L(18014));
-    #line 18014 "vuc.vu"
-    {
-        #line 18014 "vuc.vu"
-        bool _t19 = ((((((((({ vu_str *_t1 = &(*v_n); bool _t2 = (vu_str_eq_lit(&(*_t1), "print", 5)); _t2; }) || ({ vu_str *_t3 = &(*v_n); bool _t4 = (vu_str_eq_lit(&(*_t3), "write", 5)); _t4; })) || ({ vu_str *_t5 = &(*v_n); bool _t6 = (vu_str_eq_lit(&(*_t5), "args", 4)); _t6; })) || ({ vu_str *_t7 = &(*v_n); bool _t8 = (vu_str_eq_lit(&(*_t7), "arg", 3)); _t8; })) || ({ vu_str *_t9 = &(*v_n); bool _t10 = (vu_str_eq_lit(&(*_t9), "random_bytes", 12)); _t10; })) || ({ vu_str *_t11 = &(*v_n); bool _t12 = (vu_str_eq_lit(&(*_t11), "share", 5)); _t12; })) || ({ vu_str *_t13 = &(*v_n); bool _t14 = (vu_str_eq_lit(&(*_t13), "chan", 4)); _t14; })) || ({ vu_str *_t15 = &(*v_n); bool _t16 = (vu_str_eq_lit(&(*_t15), "memo", 4)); _t16; })) || ({ vu_str *_t17 = &(*v_n); bool _t18 = (vu_str_eq_lit(&(*_t17), "shared_map", 10)); _t18; }));
-        #line 18014 "vuc.vu"
-        return _t19;
-    #line 18014 "vuc.vu"
-    }
-    #line 18012 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN VU_CLONE vu_str fn_ap_walk(T_G *restrict v_g, T_Node *restrict v_e, M3_StrBool *restrict v_decls) {
-    #line 18017 "vuc.vu"
-    VU_ENTER("ap_walk");
-    #line 18018 "vuc.vu"
-    VU_AT(VU_L(18018));
-    #line 18018 "vuc.vu"
-    vu_str _t1 = {0};
-    #line 18018 "vuc.vu"
-    vu_str _t2 = vu_str_lend(&(*v_e).f_k); vu_str *v_k = &_t2;
-    #line 18019 "vuc.vu"
-    VU_AT(VU_L(18019));
-    #line 18019 "vuc.vu"
-    if ((({ vu_str *_t3 = &(*v_k); bool _t4 = (vu_str_eq_lit(&(*_t3), "if", 2)); _t4; }) && (vu_str_eq_lit(&(*v_e).f_op, "parmap", 6)))) {
-        #line 18019 "vuc.vu"
-        VU_AT(VU_L(18019));
-        #line 18019 "vuc.vu"
-        {
-            #line 18019 "vuc.vu"
-            vu_str _t9 = ({ T_G* _t5 = &(*v_g); T_Node* _t6 = &(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 1, VU_L(18019))).f_kids, 0, VU_L(18019))); M3_StrBool* _t7 = &(*v_decls); vu_str _t8 = fn_ap_walk(_t5, _t6, _t7);  _t8; });
-            #line 18019 "vuc.vu"
-            drop_Str(&_t1);
-            #line 18019 "vuc.vu"
-            return _t9;
-        #line 18019 "vuc.vu"
-        }
-    #line 18019 "vuc.vu"
-    }
-    #line 18020 "vuc.vu"
-    VU_AT(VU_L(18020));
-    #line 18020 "vuc.vu"
-    if ((((({ vu_str *_t10 = &(*v_k); bool _t11 = (vu_str_eq_lit(&(*_t10), "spawn", 5)); _t11; }) || ({ vu_str *_t12 = &(*v_k); bool _t13 = (vu_str_eq_lit(&(*_t12), "select", 6)); _t13; })) || ({ vu_str *_t14 = &(*v_k); bool _t15 = (vu_str_eq_lit(&(*_t14), "lambda", 6)); _t15; })) || ({ vu_str *_t16 = &(*v_k); bool _t17 = (vu_str_eq_lit(&(*_t16), "fnstmt", 6)); _t17; }))) {
-        #line 18020 "vuc.vu"
-        VU_AT(VU_L(18020));
-        #line 18020 "vuc.vu"
-        {
-            #line 18020 "vuc.vu"
-            vu_str _t22 = ({ vu_str _t18 = vu_str_lit("it has a ", 9); vu_str _t21 = ({ vu_str *_t19 = &(*v_k); vu_str _t20 = vu_str_concat(&_t18, &(*_t19)); _t20; }); drop_Str(&_t18); _t21; });
-            #line 18020 "vuc.vu"
-            drop_Str(&_t1);
-            #line 18020 "vuc.vu"
-            return _t22;
-        #line 18020 "vuc.vu"
-        }
-    #line 18020 "vuc.vu"
-    }
-    #line 18021 "vuc.vu"
-    VU_AT(VU_L(18021));
-    #line 18021 "vuc.vu"
-    if (((({ vu_str *_t23 = &(*v_k); bool _t24 = (vu_str_eq_lit(&(*_t23), "range", 5)); _t24; }) & (*v_e).f_is_par) && (!({ vu_str _t25 = vu_str_lit("unordered__c", 12); bool _t26 = vu_startswith(&((*v_e).f_name), &(_t25)); drop_Str(&_t25); _t26; })))) {
-        #line 18021 "vuc.vu"
-        VU_AT(VU_L(18021));
-        #line 18021 "vuc.vu"
-        {
-            #line 18021 "vuc.vu"
-            vu_str _t27 = vu_str_lit("it has a par loop", 17);
-            #line 18021 "vuc.vu"
-            drop_Str(&_t1);
-            #line 18021 "vuc.vu"
-            return _t27;
-        #line 18021 "vuc.vu"
-        }
-    #line 18021 "vuc.vu"
-    }
-    #line 18022 "vuc.vu"
-    VU_AT(VU_L(18022));
-    #line 18022 "vuc.vu"
-    if ((({ vu_str *_t28 = &(*v_k); bool _t29 = (vu_str_eq_lit(&(*_t28), "field", 5)); _t29; }) && (vu_str_eq_lit(&(*v_e).f_name, "unique", 6)))) {
-        #line 18022 "vuc.vu"
-        VU_AT(VU_L(18022));
-        #line 18022 "vuc.vu"
-        {
-            #line 18022 "vuc.vu"
-            vu_str _t30 = vu_str_lit("it writes a Shared value", 24);
-            #line 18022 "vuc.vu"
-            drop_Str(&_t1);
-            #line 18022 "vuc.vu"
-            return _t30;
-        #line 18022 "vuc.vu"
-        }
-    #line 18022 "vuc.vu"
-    }
-    #line 18025 "vuc.vu"
-    VU_AT(VU_L(18025));
-    #line 18025 "vuc.vu"
-    if (((({ vu_str *_t31 = &(*v_k); bool _t32 = (vu_str_eq_lit(&(*_t31), "field", 5)); _t32; }) && vu_mhas_M3_StrBool(&(*v_g).f_ap_bfields, &(*v_e).f_name)) && (vu_len(((*v_e).f_kids).len) > 0))) {
-        #line 18026 "vuc.vu"
-        VU_AT(VU_L(18026));
-        #line 18026 "vuc.vu"
-        vu_str _t33 = fn_ap_root__v(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18026))));
-        #line 18026 "vuc.vu"
-        vu_str _t34 = {0};
-        #line 18026 "vuc.vu"
-        vu_str *v_r = &_t33;
-        #line 18026 "vuc.vu"
-        vu_hc _t35 = {0};
-        #line 18027 "vuc.vu"
-        VU_AT(VU_L(18027));
-        #line 18027 "vuc.vu"
-        bool v_risky = ((({ vu_str *_t36 = &(*v_r); bool _t37 = (vu_str_eq_lit(&(*_t36), "?", 1)); _t37; }) || ({ M3_StrBool *_t38 = &(*v_decls); bool _t41 = ({ vu_str *_t39 = &(*v_r); bool _t40 = vu_mhasc_M3_StrBool(&_t35, &(*_t38), &(*_t39)); _t40; }); _t41; })) || ({ vu_str *_t42 = &(*v_r); bool _t45 = ({ vu_str _t43 = vu_str_lit("unordered__", 11); bool _t44 = vu_startswith(&((*_t42)), &(_t43)); drop_Str(&_t43); _t44; }); _t45; }));
-        #line 18028 "vuc.vu"
-        VU_AT(VU_L(18028));
-        #line 18028 "vuc.vu"
-        if ((!v_risky)) {
-            #line 18029 "vuc.vu"
-            VU_AT(VU_L(18029));
-            #line 18029 "vuc.vu"
-            int64_t v_v = ({ T_G* _t46 = &(*v_g); vu_str* _t47 = &(*v_r); int64_t _t48 = fn_lookup(_t46, _t47);  _t48; });
-            #line 18030 "vuc.vu"
-            VU_AT(VU_L(18030));
-            #line 18030 "vuc.vu"
-            v_risky = ((v_v < 0) || ({ vu_str _t51 = fn_pure_bad_type(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_v, VU_L(18030))).f_ty, &(*v_g).f_ap_held); bool _t52 = (!vu_str_eq_lit(&_t51, "", 0)); drop_Str(&_t51); _t52; }));
-        #line 18028 "vuc.vu"
-        }
-        #line 18031 "vuc.vu"
-        VU_AT(VU_L(18031));
-        #line 18031 "vuc.vu"
-        if (v_risky) {
-            #line 18031 "vuc.vu"
-            VU_AT(VU_L(18031));
-            #line 18031 "vuc.vu"
-            {
-                #line 18031 "vuc.vu"
-                vu_str _t58 = ({ vu_str _t53 = vu_str_lit("it reads the field ", 19); vu_str _t57 = ({ vu_str _t54 = vu_str_lit(" (it holds a handle)", 20); vu_str _t56 = ({ vu_str _t55 = {0}; vu_str_reserve(&_t55, (_t53).len + ((*v_e).f_name).len + (_t54).len); vu_str_cat(&_t55, &_t53); vu_str_cat(&_t55, &(*v_e).f_name); vu_str_cat(&_t55, &_t54); _t55; }); drop_Str(&_t54); _t56; }); drop_Str(&_t53); _t57; });
-                #line 18031 "vuc.vu"
-                drop_Str(&_t34);
-                #line 18031 "vuc.vu"
-                drop_Str(&_t33);
-                #line 18031 "vuc.vu"
-                drop_Str(&_t1);
-                #line 18031 "vuc.vu"
-                return _t58;
-            #line 18031 "vuc.vu"
-            }
-        #line 18031 "vuc.vu"
-        }
-        #line 18025 "vuc.vu"
-        drop_Str(&_t34);
-        #line 18025 "vuc.vu"
-        drop_Str(&_t33);
-    #line 18025 "vuc.vu"
-    }
-    #line 18032 "vuc.vu"
-    VU_AT(VU_L(18032));
-    #line 18032 "vuc.vu"
-    if (({ vu_str *_t59 = &(*v_k); bool _t60 = (vu_str_eq_lit(&(*_t59), "assign", 6)); _t60; })) {
-        #line 18033 "vuc.vu"
-        VU_AT(VU_L(18033));
-        #line 18033 "vuc.vu"
-        vu_str _t61 = fn_ap_root__v(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18033))));
-        #line 18033 "vuc.vu"
-        vu_str _t62 = {0};
-        #line 18033 "vuc.vu"
-        vu_str *v_r = &_t61;
-        #line 18033 "vuc.vu"
-        vu_hc _t63 = {0};
-        #line 18034 "vuc.vu"
-        VU_AT(VU_L(18034));
-        #line 18034 "vuc.vu"
-        if (((!({ M3_StrBool *_t64 = &(*v_decls); bool _t67 = ({ vu_str *_t65 = &(*v_r); bool _t66 = vu_mhasc_M3_StrBool(&_t63, &(*_t64), &(*_t65)); _t66; }); _t67; })) && (!({ vu_str *_t68 = &(*v_r); bool _t71 = ({ vu_str _t69 = vu_str_lit("unordered__", 11); bool _t70 = vu_startswith(&((*_t68)), &(_t69)); drop_Str(&_t69); _t70; }); _t71; })))) {
-            #line 18034 "vuc.vu"
-            VU_AT(VU_L(18034));
-            #line 18034 "vuc.vu"
-            {
-                #line 18034 "vuc.vu"
-                vu_str _t76 = ({ vu_str _t72 = vu_str_lit("it writes ", 10); vu_str _t75 = ({ vu_str *_t73 = &(*v_r); vu_str _t74 = vu_str_concat(&_t72, &(*_t73)); _t74; }); drop_Str(&_t72); _t75; });
-                #line 18034 "vuc.vu"
-                drop_Str(&_t62);
-                #line 18034 "vuc.vu"
-                drop_Str(&_t61);
-                #line 18034 "vuc.vu"
-                drop_Str(&_t1);
-                #line 18034 "vuc.vu"
-                return _t76;
-            #line 18034 "vuc.vu"
-            }
-        #line 18034 "vuc.vu"
-        }
-        #line 18032 "vuc.vu"
-        drop_Str(&_t62);
-        #line 18032 "vuc.vu"
-        drop_Str(&_t61);
-    #line 18032 "vuc.vu"
-    }
-    #line 18035 "vuc.vu"
-    VU_AT(VU_L(18035));
-    #line 18035 "vuc.vu"
-    if (({ vu_str *_t77 = &(*v_k); bool _t78 = (vu_str_eq_lit(&(*_t77), "ref", 3)); _t78; })) {
-        #line 18036 "vuc.vu"
-        VU_AT(VU_L(18036));
-        #line 18036 "vuc.vu"
-        vu_str _t79 = fn_ap_root__v(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18036))));
-        #line 18036 "vuc.vu"
-        vu_str _t80 = {0};
-        #line 18036 "vuc.vu"
-        vu_str *v_r = &_t79;
-        #line 18036 "vuc.vu"
-        vu_hc _t81 = {0};
-        #line 18037 "vuc.vu"
-        VU_AT(VU_L(18037));
-        #line 18037 "vuc.vu"
-        if ((!({ M3_StrBool *_t82 = &(*v_decls); bool _t85 = ({ vu_str *_t83 = &(*v_r); bool _t84 = vu_mhasc_M3_StrBool(&_t81, &(*_t82), &(*_t83)); _t84; }); _t85; }))) {
-            #line 18037 "vuc.vu"
-            VU_AT(VU_L(18037));
-            #line 18037 "vuc.vu"
-            {
-                #line 18037 "vuc.vu"
-                vu_str _t90 = ({ vu_str _t86 = vu_str_lit("it passes &", 11); vu_str _t89 = ({ vu_str *_t87 = &(*v_r); vu_str _t88 = vu_str_concat(&_t86, &(*_t87)); _t88; }); drop_Str(&_t86); _t89; });
-                #line 18037 "vuc.vu"
-                drop_Str(&_t80);
-                #line 18037 "vuc.vu"
-                drop_Str(&_t79);
-                #line 18037 "vuc.vu"
-                drop_Str(&_t1);
-                #line 18037 "vuc.vu"
-                return _t90;
-            #line 18037 "vuc.vu"
-            }
-        #line 18037 "vuc.vu"
-        }
-        #line 18035 "vuc.vu"
-        drop_Str(&_t80);
-        #line 18035 "vuc.vu"
-        drop_Str(&_t79);
-    #line 18035 "vuc.vu"
-    }
-    #line 18038 "vuc.vu"
-    VU_AT(VU_L(18038));
-    #line 18038 "vuc.vu"
-    if (((((({ vu_str *_t91 = &(*v_k); bool _t92 = (vu_str_eq_lit(&(*_t91), "each", 4)); _t92; }) || ({ vu_str *_t93 = &(*v_k); bool _t94 = (vu_str_eq_lit(&(*_t93), "match", 5)); _t94; })) || (({ vu_str *_t95 = &(*v_k); bool _t96 = (vu_str_eq_lit(&(*_t95), "if", 2)); _t96; }) & (*v_e).f_flag2)) && (*v_e).f_flag) && (vu_len(((*v_e).f_kids).len) > 0))) {
-        #line 18039 "vuc.vu"
-        VU_AT(VU_L(18039));
-        #line 18039 "vuc.vu"
-        vu_str _t97 = fn_ap_root__v(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18039))));
-        #line 18039 "vuc.vu"
-        vu_str _t98 = {0};
-        #line 18039 "vuc.vu"
-        vu_str *v_r = &_t97;
-        #line 18039 "vuc.vu"
-        vu_hc _t99 = {0};
-        #line 18040 "vuc.vu"
-        VU_AT(VU_L(18040));
-        #line 18040 "vuc.vu"
-        if ((!({ M3_StrBool *_t100 = &(*v_decls); bool _t103 = ({ vu_str *_t101 = &(*v_r); bool _t102 = vu_mhasc_M3_StrBool(&_t99, &(*_t100), &(*_t101)); _t102; }); _t103; }))) {
-            #line 18040 "vuc.vu"
-            VU_AT(VU_L(18040));
-            #line 18040 "vuc.vu"
-            {
-                #line 18040 "vuc.vu"
-                vu_str _t111 = ({ vu_str _t104 = vu_str_lit("it changes ", 11); vu_str _t110 = ({ vu_str *_t105 = &(*v_r); vu_str _t109 = ({ vu_str _t106 = vu_str_lit(" in place", 9); vu_str _t108 = ({ vu_str _t107 = {0}; vu_str_reserve(&_t107, (_t104).len + ((*_t105)).len + (_t106).len); vu_str_cat(&_t107, &_t104); vu_str_cat(&_t107, &(*_t105)); vu_str_cat(&_t107, &_t106); _t107; }); drop_Str(&_t106); _t108; }); _t109; }); drop_Str(&_t104); _t110; });
-                #line 18040 "vuc.vu"
-                drop_Str(&_t98);
-                #line 18040 "vuc.vu"
-                drop_Str(&_t97);
-                #line 18040 "vuc.vu"
-                drop_Str(&_t1);
-                #line 18040 "vuc.vu"
-                return _t111;
-            #line 18040 "vuc.vu"
-            }
-        #line 18040 "vuc.vu"
-        }
-        #line 18038 "vuc.vu"
-        drop_Str(&_t98);
-        #line 18038 "vuc.vu"
-        drop_Str(&_t97);
-    #line 18038 "vuc.vu"
-    }
-    #line 18041 "vuc.vu"
-    VU_AT(VU_L(18041));
-    #line 18041 "vuc.vu"
-    if (({ vu_str *_t112 = &(*v_k); bool _t113 = (vu_str_eq_lit(&(*_t112), "name", 4)); _t113; })) {
-        #line 18042 "vuc.vu"
-        VU_AT(VU_L(18042));
-        #line 18042 "vuc.vu"
-        if (((!({ M3_StrBool *_t114 = &(*v_decls); bool _t115 = vu_mhas_M3_StrBool(&(*_t114), &(*v_e).f_name); _t115; })) && (!({ vu_str _t116 = vu_str_lit("unordered__", 11); bool _t117 = vu_startswith(&((*v_e).f_name), &(_t116)); drop_Str(&_t116); _t117; })))) {
-            #line 18043 "vuc.vu"
-            VU_AT(VU_L(18043));
-            #line 18043 "vuc.vu"
-            int64_t v_v = ({ T_G* _t118 = &(*v_g); vu_str* _t119 = &(*v_e).f_name; int64_t _t120 = fn_lookup(_t118, _t119);  _t120; });
-            #line 18044 "vuc.vu"
-            VU_AT(VU_L(18044));
-            #line 18044 "vuc.vu"
-            if ((v_v >= 0)) {
-                #line 18045 "vuc.vu"
-                VU_AT(VU_L(18045));
-                #line 18045 "vuc.vu"
-                vu_str v_b = fn_pure_bad_type(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_v, VU_L(18045))).f_ty, &(*v_g).f_ap_held);
-                #line 18046 "vuc.vu"
-                VU_AT(VU_L(18046));
-                #line 18046 "vuc.vu"
-                if ((({ vu_str *_t121 = &v_b; bool _t122 = (!vu_str_eq_lit(&(*_t121), "", 0)); _t122; }) && (!fn_pure_guarded(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_v, VU_L(18046))).f_ty, &(*v_g).f_ap_held, &(*v_g).f_ap_structs)))) {
-                    #line 18046 "vuc.vu"
-                    VU_AT(VU_L(18046));
-                    #line 18046 "vuc.vu"
-                    {
-                        #line 18046 "vuc.vu"
-                        vu_str _t132 = ({ vu_str _t123 = vu_str_lit("it uses ", 8); vu_str _t131 = ({ vu_str _t124 = vu_str_lit(" (", 2); vu_str _t130 = ({ vu_str *_t125 = &v_b; vu_str _t129 = ({ vu_str _t126 = vu_str_lit(")", 1); vu_str _t128 = ({ vu_str _t127 = {0}; vu_str_reserve(&_t127, (_t123).len + ((*v_e).f_name).len + (_t124).len + ((*_t125)).len + (_t126).len); vu_str_cat(&_t127, &_t123); vu_str_cat(&_t127, &(*v_e).f_name); vu_str_cat(&_t127, &_t124); vu_str_cat(&_t127, &(*_t125)); vu_str_cat(&_t127, &_t126); _t127; }); drop_Str(&_t126); _t128; }); _t129; }); drop_Str(&_t124); _t130; }); drop_Str(&_t123); _t131; });
-                        #line 18046 "vuc.vu"
-                        drop_Str(&v_b);
-                        #line 18046 "vuc.vu"
-                        drop_Str(&_t1);
-                        #line 18046 "vuc.vu"
-                        return _t132;
-                    #line 18046 "vuc.vu"
-                    }
-                #line 18046 "vuc.vu"
-                }
-                #line 18044 "vuc.vu"
-                drop_Str(&v_b);
-            #line 18044 "vuc.vu"
-            }
-            #line 18044 "vuc.vu"
-            else {
-                #line 18044 "vuc.vu"
-                if ((vu_mhas_M3_StrS_FnInfo(&(*v_g).f_fns, &(*v_e).f_name) || vu_mhas_M3_StrStr(&((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18047))))->v.f_ap_fns, &(*v_e).f_name))) {
-                    #line 18047 "vuc.vu"
-                    VU_AT(VU_L(18047));
-                    #line 18047 "vuc.vu"
-                    {
-                        #line 18047 "vuc.vu"
-                        vu_str _t138 = ({ vu_str _t133 = vu_str_lit("it uses the function ", 21); vu_str _t137 = ({ vu_str _t134 = vu_str_lit(" as a value", 11); vu_str _t136 = ({ vu_str _t135 = {0}; vu_str_reserve(&_t135, (_t133).len + ((*v_e).f_name).len + (_t134).len); vu_str_cat(&_t135, &_t133); vu_str_cat(&_t135, &(*v_e).f_name); vu_str_cat(&_t135, &_t134); _t135; }); drop_Str(&_t134); _t136; }); drop_Str(&_t133); _t137; });
-                        #line 18047 "vuc.vu"
-                        drop_Str(&_t1);
-                        #line 18047 "vuc.vu"
-                        return _t138;
-                    #line 18047 "vuc.vu"
-                    }
-                #line 18044 "vuc.vu"
-                }
-            #line 18044 "vuc.vu"
-            }
-        #line 18042 "vuc.vu"
-        }
-        #line 18048 "vuc.vu"
-        VU_AT(VU_L(18048));
-        #line 18048 "vuc.vu"
-        {
-            #line 18048 "vuc.vu"
-            vu_str _t139 = vu_str_lit("", 0);
-            #line 18048 "vuc.vu"
-            drop_Str(&_t1);
-            #line 18048 "vuc.vu"
-            return _t139;
-        #line 18048 "vuc.vu"
-        }
-    #line 18041 "vuc.vu"
-    }
-    #line 18049 "vuc.vu"
-    VU_AT(VU_L(18049));
-    #line 18049 "vuc.vu"
-    if ((({ vu_str *_t140 = &(*v_k); bool _t141 = (vu_str_eq_lit(&(*_t140), "call", 4)); _t141; }) && (vu_len(((*v_e).f_kids).len) > 0))) {
-        #line 18050 "vuc.vu"
-        VU_AT(VU_L(18050));
-        #line 18050 "vuc.vu"
-        T_Node *v_c = &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18050)));
-        #line 18051 "vuc.vu"
-        VU_AT(VU_L(18051));
-        #line 18051 "vuc.vu"
-        if ((vu_str_eq_lit(&(*v_c).f_k, "name", 4))) {
-            #line 18052 "vuc.vu"
-            VU_AT(VU_L(18052));
-            #line 18052 "vuc.vu"
-            vu_str _t142 = {0};
-            #line 18052 "vuc.vu"
-            vu_str _t143 = vu_str_lend(&(*v_c).f_name); vu_str *v_nm = &_t143;
-            #line 18052 "vuc.vu"
-            vu_hc _t144 = {0};
-            #line 18053 "vuc.vu"
-            VU_AT(VU_L(18053));
-            #line 18053 "vuc.vu"
-            if ((({ M3_StrBool *_t145 = &(*v_decls); bool _t148 = ({ vu_str *_t146 = &(*v_nm); bool _t147 = vu_mhasc_M3_StrBool(&_t144, &(*_t145), &(*_t146)); _t147; }); _t148; }) || ({ int64_t _t152 = ({ T_G* _t149 = &(*v_g); vu_str* _t150 = &(*v_nm); int64_t _t151 = fn_lookup(_t149, _t150);  _t151; }); int64_t _t153 = 0; (_t152 >= _t153); }))) {
-                #line 18053 "vuc.vu"
-                VU_AT(VU_L(18053));
-                #line 18053 "vuc.vu"
-                {
-                    #line 18053 "vuc.vu"
-                    vu_str _t161 = ({ vu_str _t154 = vu_str_lit("it calls a function value (", 27); vu_str _t160 = ({ vu_str *_t155 = &(*v_nm); vu_str _t159 = ({ vu_str _t156 = vu_str_lit(")", 1); vu_str _t158 = ({ vu_str _t157 = {0}; vu_str_reserve(&_t157, (_t154).len + ((*_t155)).len + (_t156).len); vu_str_cat(&_t157, &_t154); vu_str_cat(&_t157, &(*_t155)); vu_str_cat(&_t157, &_t156); _t157; }); drop_Str(&_t156); _t158; }); _t159; }); drop_Str(&_t154); _t160; });
-                    #line 18053 "vuc.vu"
-                    drop_Str(&_t142);
-                    #line 18053 "vuc.vu"
-                    drop_Str(&_t1);
-                    #line 18053 "vuc.vu"
-                    return _t161;
-                #line 18053 "vuc.vu"
-                }
-            #line 18053 "vuc.vu"
-            }
-            #line 18054 "vuc.vu"
-            VU_AT(VU_L(18054));
-            #line 18054 "vuc.vu"
-            T_Node *_t162 = (T_Node *)1;
-            #line 18054 "vuc.vu"
-            if (fn_is_builtin(&(*v_nm))) {
-                #line 18055 "vuc.vu"
-                VU_AT(VU_L(18055));
-                #line 18055 "vuc.vu"
-                if (fn_ap_effect_builtin(&(*v_nm))) {
-                    #line 18055 "vuc.vu"
-                    VU_AT(VU_L(18055));
-                    #line 18055 "vuc.vu"
-                    {
-                        #line 18055 "vuc.vu"
-                        vu_str _t170 = ({ vu_str _t163 = vu_str_lit("it calls ", 9); vu_str _t169 = ({ vu_str *_t164 = &(*v_nm); vu_str _t168 = ({ vu_str _t165 = vu_str_lit("()", 2); vu_str _t167 = ({ vu_str _t166 = {0}; vu_str_reserve(&_t166, (_t163).len + ((*_t164)).len + (_t165).len); vu_str_cat(&_t166, &_t163); vu_str_cat(&_t166, &(*_t164)); vu_str_cat(&_t166, &_t165); _t166; }); drop_Str(&_t165); _t167; }); _t168; }); drop_Str(&_t163); _t169; });
-                        #line 18055 "vuc.vu"
-                        drop_Str(&_t142);
-                        #line 18055 "vuc.vu"
-                        drop_Str(&_t1);
-                        #line 18055 "vuc.vu"
-                        return _t170;
-                    #line 18055 "vuc.vu"
-                    }
-                #line 18055 "vuc.vu"
-                }
-            #line 18054 "vuc.vu"
-            }
-            #line 18054 "vuc.vu"
-            else {
-                #line 18054 "vuc.vu"
-                if ((!((({ vu_str *_t171 = &(*v_nm); bool _t172 = vu_mhasc_M3_StrS_SInfo(&_t144, &(*v_g).f_structs, &(*_t171)); _t172; }) || ({ vu_str *_t173 = &(*v_nm); bool _t174 = vu_mhasc_M3_StrStr(&_t144, &(*v_g).f_variants, &(*_t173)); _t174; })) || (({ vu_str *_t175 = &(*v_nm); bool _t176 = ({ (uintptr_t)_t162 > 1 || (_t162 = vu_mfindvc_M3_StrS_Node(&_t144, &(*v_g).f_gtype_nodes, &(*_t175))) != NULL; }); _t176; }) && ({ vu_str *_t177 = &(*({ if ((uintptr_t)_t162 <= 1) _t162 = vu_mgetc_M3_StrS_Node(&_t144, &(*v_g).f_gtype_nodes, &(*v_nm), VU_L(18056)); _t162; })).f_k; bool _t178 = (vu_str_eq_lit(&(*_t177), "type", 4)); _t178; }))))) {
-                    #line 18057 "vuc.vu"
-                    VU_AT(VU_L(18057));
-                    #line 18057 "vuc.vu"
-                    vu_str _t183 = ({ vu_str *_t179 = &(*v_nm); vu_str _t182 = ({ vu_str _t180 = vu_str_lit("not a function it knows", 23); vu_str *_t181 = vu_mfindvc_M3_StrStr(&_t144, &((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18057))))->v.f_ap_fns, &(*_t179)); if (_t181) { drop_Str(&_t180); _t180 = vu_str_lend_get(_t181); } _t180; }); _t182; });
-                    #line 18057 "vuc.vu"
-                    vu_str _t184 = {0};
-                    #line 18057 "vuc.vu"
-                    vu_str *v_w = &_t183;
-                    #line 18058 "vuc.vu"
-                    VU_AT(VU_L(18058));
-                    #line 18058 "vuc.vu"
-                    if (({ vu_str *_t185 = &(*v_w); bool _t186 = (!vu_str_eq_lit(&(*_t185), "", 0)); _t186; })) {
-                        #line 18058 "vuc.vu"
-                        VU_AT(VU_L(18058));
-                        #line 18058 "vuc.vu"
-                        {
-                            #line 18058 "vuc.vu"
-                            vu_str _t198 = ({ vu_str _t187 = vu_str_lit("it calls ", 9); vu_str _t197 = ({ vu_str *_t188 = &(*v_nm); vu_str _t196 = ({ vu_str _t189 = vu_str_lit(" (", 2); vu_str _t195 = ({ vu_str *_t190 = &(*v_w); vu_str _t194 = ({ vu_str _t191 = vu_str_lit(")", 1); vu_str _t193 = ({ vu_str _t192 = {0}; vu_str_reserve(&_t192, (_t187).len + ((*_t188)).len + (_t189).len + ((*_t190)).len + (_t191).len); vu_str_cat(&_t192, &_t187); vu_str_cat(&_t192, &(*_t188)); vu_str_cat(&_t192, &_t189); vu_str_cat(&_t192, &(*_t190)); vu_str_cat(&_t192, &_t191); _t192; }); drop_Str(&_t191); _t193; }); _t194; }); drop_Str(&_t189); _t195; }); _t196; }); drop_Str(&_t187); _t197; });
-                            #line 18058 "vuc.vu"
-                            drop_Str(&_t184);
-                            #line 18058 "vuc.vu"
-                            drop_Str(&_t183);
-                            #line 18058 "vuc.vu"
-                            drop_Str(&_t142);
-                            #line 18058 "vuc.vu"
-                            drop_Str(&_t1);
-                            #line 18058 "vuc.vu"
-                            return _t198;
-                        #line 18058 "vuc.vu"
-                        }
-                    #line 18058 "vuc.vu"
-                    }
-                    #line 18054 "vuc.vu"
-                    drop_Str(&_t184);
-                    #line 18054 "vuc.vu"
-                    drop_Str(&_t183);
-                #line 18054 "vuc.vu"
-                }
-            #line 18054 "vuc.vu"
-            }
-            #line 18059 "vuc.vu"
-            VU_AT(VU_L(18059));
-            #line 18059 "vuc.vu"
-            VU_AT(VU_L(18059));
-            #line 18059 "vuc.vu"
-            {
-                #line 18059 "vuc.vu"
-                int64_t _t199 = 1; int64_t _t200 = vu_len(((*v_e).f_kids).len);
-                #line 18059 "vuc.vu"
-                if ((_t199 >= _t200 || ((__int128)_t199 + (0) >= 0 && (__int128)_t200 - 1 + (0) < (__int128)(((*v_e)).f_kids).len))) {
-                    #line 18059 "vuc.vu"
-                    for (int64_t v_i = _t199; v_i < _t200; v_i++) {
-                        #line 18060 "vuc.vu"
-                        VU_AT(VU_L(18060));
-                        #line 18060 "vuc.vu"
-                        vu_str v_w = ({ T_G* _t201 = &(*v_g); T_Node* _t202 = &(*(&((*v_e).f_kids).data[v_i])); M3_StrBool* _t203 = &(*v_decls); vu_str _t204 = fn_ap_walk(_t201, _t202, _t203);  _t204; });
-                        #line 18061 "vuc.vu"
-                        VU_AT(VU_L(18061));
-                        #line 18061 "vuc.vu"
-                        if (({ vu_str *_t205 = &v_w; bool _t206 = (!vu_str_eq_lit(&(*_t205), "", 0)); _t206; })) {
-                            #line 18061 "vuc.vu"
-                            VU_AT(VU_L(18061));
-                            #line 18061 "vuc.vu"
-                            {
-                                #line 18061 "vuc.vu"
-                                vu_str _t207 = VU_MV(v_w);
-                                #line 18061 "vuc.vu"
-                                drop_Str(&_t142);
-                                #line 18061 "vuc.vu"
-                                drop_Str(&_t1);
-                                #line 18061 "vuc.vu"
-                                return _t207;
-                            #line 18061 "vuc.vu"
-                            }
-                        #line 18061 "vuc.vu"
-                        }
-                        #line 18059 "vuc.vu"
-                        drop_Str(&v_w);
-                    #line 18059 "vuc.vu"
-                    }
-                #line 18059 "vuc.vu"
-                }
-                #line 18059 "vuc.vu"
-                else {
-                    #line 18059 "vuc.vu"
-                    for (int64_t v_i = _t199; v_i < _t200; v_i++) {
-                        #line 18060 "vuc.vu"
-                        VU_AT(VU_L(18060));
-                        #line 18060 "vuc.vu"
-                        vu_str v_w = ({ T_G* _t208 = &(*v_g); T_Node* _t209 = &(*vu_atn_L_S_Node(&(*v_e).f_kids, v_i, VU_L(18060))); M3_StrBool* _t210 = &(*v_decls); vu_str _t211 = fn_ap_walk(_t208, _t209, _t210);  _t211; });
-                        #line 18061 "vuc.vu"
-                        VU_AT(VU_L(18061));
-                        #line 18061 "vuc.vu"
-                        if (({ vu_str *_t212 = &v_w; bool _t213 = (!vu_str_eq_lit(&(*_t212), "", 0)); _t213; })) {
-                            #line 18061 "vuc.vu"
-                            VU_AT(VU_L(18061));
-                            #line 18061 "vuc.vu"
-                            {
-                                #line 18061 "vuc.vu"
-                                vu_str _t214 = VU_MV(v_w);
-                                #line 18061 "vuc.vu"
-                                drop_Str(&_t142);
-                                #line 18061 "vuc.vu"
-                                drop_Str(&_t1);
-                                #line 18061 "vuc.vu"
-                                return _t214;
-                            #line 18061 "vuc.vu"
-                            }
-                        #line 18061 "vuc.vu"
-                        }
-                        #line 18059 "vuc.vu"
-                        drop_Str(&v_w);
-                    #line 18059 "vuc.vu"
-                    }
-                #line 18059 "vuc.vu"
-                }
-            #line 18059 "vuc.vu"
-            }
-            #line 18062 "vuc.vu"
-            VU_AT(VU_L(18062));
-            #line 18062 "vuc.vu"
-            {
-                #line 18062 "vuc.vu"
-                vu_str _t215 = vu_str_lit("", 0);
-                #line 18062 "vuc.vu"
-                drop_Str(&_t142);
-                #line 18062 "vuc.vu"
-                drop_Str(&_t1);
-                #line 18062 "vuc.vu"
-                return _t215;
-            #line 18062 "vuc.vu"
-            }
-        #line 18051 "vuc.vu"
-        }
-        #line 18063 "vuc.vu"
-        VU_AT(VU_L(18063));
-        #line 18063 "vuc.vu"
-        if (((vu_str_eq_lit(&(*v_c).f_k, "field", 5)) && (vu_len(((*v_c).f_kids).len) > 0))) {
-            #line 18064 "vuc.vu"
-            VU_AT(VU_L(18064));
-            #line 18064 "vuc.vu"
-            vu_str _t216 = {0};
-            #line 18064 "vuc.vu"
-            vu_str _t217 = vu_str_lend(&(*v_c).f_name); vu_str *v_mn = &_t217;
-            #line 18064 "vuc.vu"
-            vu_hc _t218 = {0};
-            #line 18065 "vuc.vu"
-            VU_AT(VU_L(18065));
-            #line 18065 "vuc.vu"
-            L_Str v_cands = ({ L_Str _t219 = {0}; _t219; });
-            #line 18065 "vuc.vu"
-            static int64_t vu_lh_t220;
-            #line 18066 "vuc.vu"
-            VU_AT(VU_L(18066));
-            #line 18066 "vuc.vu"
-            if (((!vu_str_eq_lit(&(*v_c).f_name2, "", 0)) && vu_mhas_M3_StrStr(&((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18066))))->v.f_ap_fns, &(*v_c).f_name2))) {
-                #line 18066 "vuc.vu"
-                VU_AT(VU_L(18066));
-                #line 18066 "vuc.vu"
-                ({ vu_str _t221 = vu_str_copy(&(*v_c).f_name2); vu_pushh_L_Str(&v_cands, _t221, &vu_lh_t220); });
-            #line 18066 "vuc.vu"
-            }
-            #line 18067 "vuc.vu"
-            VU_AT(VU_L(18067));
-            #line 18067 "vuc.vu"
-            if (({ vu_str *_t222 = &(*v_mn); bool _t223 = vu_mhasc_M3_StrL_Str(&_t218, &((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18067))))->v.f_ap_methods, &(*_t222)); _t223; })) {
-                #line 18068 "vuc.vu"
-                VU_AT(VU_L(18068));
-                #line 18068 "vuc.vu"
-                {
-                    #line 18068 "vuc.vu"
-                    __typeof__(v_cands) _t224 = v_cands;
-                    #line 18068 "vuc.vu"
-                    {
-                        #line 18068 "vuc.vu"
-                        L_Str *_t225 = &(*vu_mgetc_M3_StrL_Str(&_t218, &((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18068))))->v.f_ap_methods, &(*v_mn), VU_L(18068))); int64_t _t226 = _t225->len;
-                        #line 18068 "vuc.vu"
-                        VU_PRESIZE_L_Str(_t224, (uint64_t)_t226);
-                        #line 18068 "vuc.vu"
-                        for (int64_t _t227 = 0; _t227 < _t226; _t227++) {
-                            #line 18068 "vuc.vu"
-                            vu_str *v_x = &_t225->data[_t227];
-                            #line 18068 "vuc.vu"
-                            vu_hc _t229 = {0};
-                            #line 18068 "vuc.vu"
-                            VU_AT(VU_L(18068));
-                            #line 18068 "vuc.vu"
-                            ({ vu_str _t232 = ({ vu_str *_t230 = &(*v_x); vu_str _t231 = vu_str_copy(&(*_t230)); _t231; }); vu_pushlh_L_Str(&_t224, _t232, &vu_lh_t220); v_cands = _t224; });
-                        #line 18068 "vuc.vu"
-                        }
-                    #line 18068 "vuc.vu"
-                    }
-                    #line 18068 "vuc.vu"
-                    v_cands = _t224;
-                #line 18068 "vuc.vu"
-                }
-            #line 18067 "vuc.vu"
-            }
-            #line 18071 "vuc.vu"
-            VU_AT(VU_L(18071));
-            #line 18071 "vuc.vu"
-            if ((vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_c).f_kids, 0, VU_L(18071))).f_k, "name", 4))) {
-                #line 18072 "vuc.vu"
-                VU_AT(VU_L(18072));
-                #line 18072 "vuc.vu"
-                int64_t v_rv = ({ T_G* _t233 = &(*v_g); vu_str* _t234 = &(*vu_atn_L_S_Node(&(*v_c).f_kids, 0, VU_L(18072))).f_name; int64_t _t235 = fn_lookup(_t233, _t234);  _t235; });
-                #line 18073 "vuc.vu"
-                VU_AT(VU_L(18073));
-                #line 18073 "vuc.vu"
-                if ((v_rv >= 0)) {
-                    #line 18074 "vuc.vu"
-                    VU_AT(VU_L(18074));
-                    #line 18074 "vuc.vu"
-                    vu_str _t236 = {0};
-                    #line 18074 "vuc.vu"
-                    vu_str _t237 = vu_str_lend(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_rv, VU_L(18074))).f_ty); vu_str *v_rt = &_t237;
-                    #line 18075 "vuc.vu"
-                    VU_AT(VU_L(18075));
-                    #line 18075 "vuc.vu"
-                    vu_str v_rk = ({ T_G* _t238 = &(*v_g); vu_str* _t239 = &(*v_rt); vu_str _t240 = fn_tkind(_t238, _t239);  _t240; });
-                    #line 18076 "vuc.vu"
-                    VU_AT(VU_L(18076));
-                    #line 18076 "vuc.vu"
-                    if ((((({ vu_str *_t241 = &v_rk; bool _t242 = (vu_str_eq_lit(&(*_t241), "list", 4)); _t242; }) && ({ vu_str _t243 = vu_str_lit("list", 4); vu_str* _t244 = &(*v_mn); bool _t245 = fn_builtin_method(&_t243, _t244); drop_Str(&_t243); _t245; })) || (({ vu_str *_t246 = &(*v_rt); bool _t247 = (vu_str_eq_lit(&(*_t246), "Str", 3)); _t247; }) && fn_is_str_method(&(*v_mn)))) || (({ vu_str *_t248 = &v_rk; bool _t249 = (vu_str_eq_lit(&(*_t248), "map", 3)); _t249; }) && ({ vu_str _t250 = vu_str_lit("map", 3); vu_str* _t251 = &(*v_mn); bool _t252 = fn_builtin_method(&_t250, _t251); drop_Str(&_t250); _t252; })))) {
-                        #line 18076 "vuc.vu"
-                        VU_AT(VU_L(18076));
-                        #line 18076 "vuc.vu"
-                        { L_Str *_t254 = &v_cands; drop_L_Str(_t254); memset(_t254, 0, sizeof *_t254); *_t254 = ({ L_Str _t255 = {0}; _t255; }); }
-                    #line 18076 "vuc.vu"
-                    }
-                    #line 18073 "vuc.vu"
-                    drop_Str(&v_rk);
-                    #line 18073 "vuc.vu"
-                    drop_Str(&_t236);
-                #line 18073 "vuc.vu"
-                }
-            #line 18071 "vuc.vu"
-            }
-            #line 18077 "vuc.vu"
-            VU_AT(VU_L(18077));
-            #line 18077 "vuc.vu"
-            vu_str _t256 = fn_ap_root__v(&(*vu_atn_L_S_Node(&(*v_c).f_kids, 0, VU_L(18077))));
-            #line 18077 "vuc.vu"
-            vu_str _t257 = {0};
-            #line 18077 "vuc.vu"
-            vu_str *v_r = &_t256;
-            #line 18077 "vuc.vu"
-            vu_hc _t258 = {0};
-            #line 18078 "vuc.vu"
-            VU_AT(VU_L(18078));
-            #line 18078 "vuc.vu"
-            bool v_outside = ((!({ M3_StrBool *_t259 = &(*v_decls); bool _t262 = ({ vu_str *_t260 = &(*v_r); bool _t261 = vu_mhasc_M3_StrBool(&_t258, &(*_t259), &(*_t260)); _t261; }); _t262; })) && (!({ vu_str *_t263 = &(*v_r); bool _t266 = ({ vu_str _t264 = vu_str_lit("unordered__", 11); bool _t265 = vu_startswith(&((*_t263)), &(_t264)); drop_Str(&_t264); _t265; }); _t266; })));
-            #line 18079 "vuc.vu"
-            VU_AT(VU_L(18079));
-            #line 18079 "vuc.vu"
-            {
-                #line 18079 "vuc.vu"
-                L_Str *_t267 = &v_cands; int64_t _t268 = _t267->len;
-                #line 18079 "vuc.vu"
-                for (int64_t _t269 = 0; _t269 < _t268; _t269++) {
-                    #line 18079 "vuc.vu"
-                    vu_str *v_x = &_t267->data[_t269];
-                    #line 18079 "vuc.vu"
-                    vu_hc _t271 = {0};
-                    #line 18080 "vuc.vu"
-                    VU_AT(VU_L(18080));
-                    #line 18080 "vuc.vu"
-                    vu_str _t276 = ({ vu_str *_t272 = &(*v_x); vu_str _t275 = ({ vu_str _t273 = vu_str_lit("?", 1); vu_str *_t274 = vu_mfindvc_M3_StrStr(&_t271, &((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18080))))->v.f_ap_fns, &(*_t272)); if (_t274) { drop_Str(&_t273); _t273 = vu_str_lend_get(_t274); } _t273; }); _t275; });
-                    #line 18080 "vuc.vu"
-                    vu_str _t277 = {0};
-                    #line 18080 "vuc.vu"
-                    vu_str *v_w = &_t276;
-                    #line 18081 "vuc.vu"
-                    VU_AT(VU_L(18081));
-                    #line 18081 "vuc.vu"
-                    if (({ vu_str *_t278 = &(*v_w); bool _t279 = (!vu_str_eq_lit(&(*_t278), "", 0)); _t279; })) {
-                        #line 18081 "vuc.vu"
-                        VU_AT(VU_L(18081));
-                        #line 18081 "vuc.vu"
-                        {
-                            #line 18081 "vuc.vu"
-                            vu_str _t291 = ({ vu_str _t280 = vu_str_lit("it calls ", 9); vu_str _t290 = ({ vu_str *_t281 = &(*v_x); vu_str _t289 = ({ vu_str _t282 = vu_str_lit(" (", 2); vu_str _t288 = ({ vu_str *_t283 = &(*v_w); vu_str _t287 = ({ vu_str _t284 = vu_str_lit(")", 1); vu_str _t286 = ({ vu_str _t285 = {0}; vu_str_reserve(&_t285, (_t280).len + ((*_t281)).len + (_t282).len + ((*_t283)).len + (_t284).len); vu_str_cat(&_t285, &_t280); vu_str_cat(&_t285, &(*_t281)); vu_str_cat(&_t285, &_t282); vu_str_cat(&_t285, &(*_t283)); vu_str_cat(&_t285, &_t284); _t285; }); drop_Str(&_t284); _t286; }); _t287; }); drop_Str(&_t282); _t288; }); _t289; }); drop_Str(&_t280); _t290; });
-                            #line 18081 "vuc.vu"
-                            drop_Str(&_t277);
-                            #line 18081 "vuc.vu"
-                            drop_Str(&_t276);
-                            #line 18081 "vuc.vu"
-                            drop_Str(&_t257);
-                            #line 18081 "vuc.vu"
-                            drop_Str(&_t256);
-                            #line 18081 "vuc.vu"
-                            drop_L_Str(&v_cands);
-                            #line 18081 "vuc.vu"
-                            drop_Str(&_t216);
-                            #line 18081 "vuc.vu"
-                            drop_Str(&_t1);
-                            #line 18081 "vuc.vu"
-                            return _t291;
-                        #line 18081 "vuc.vu"
-                        }
-                    #line 18081 "vuc.vu"
-                    }
-                    #line 18082 "vuc.vu"
-                    VU_AT(VU_L(18082));
-                    #line 18082 "vuc.vu"
-                    if ((v_outside && ({ vu_str *_t292 = &(*v_x); bool _t293 = vu_mgetorc_M3_StrBool(&_t271, &((*vu_atn_L_H_S_GRo(&(*v_g).f_ro, 0, VU_L(18082))))->v.f_ap_varself, &(*_t292), false); _t293; }))) {
-                        #line 18082 "vuc.vu"
-                        VU_AT(VU_L(18082));
-                        #line 18082 "vuc.vu"
-                        {
-                            #line 18082 "vuc.vu"
-                            vu_str _t305 = ({ vu_str _t294 = vu_str_lit("it changes ", 11); vu_str _t304 = ({ vu_str *_t295 = &(*v_r); vu_str _t303 = ({ vu_str _t296 = vu_str_lit(" (", 2); vu_str _t302 = ({ vu_str *_t297 = &(*v_x); vu_str _t301 = ({ vu_str _t298 = vu_str_lit(")", 1); vu_str _t300 = ({ vu_str _t299 = {0}; vu_str_reserve(&_t299, (_t294).len + ((*_t295)).len + (_t296).len + ((*_t297)).len + (_t298).len); vu_str_cat(&_t299, &_t294); vu_str_cat(&_t299, &(*_t295)); vu_str_cat(&_t299, &_t296); vu_str_cat(&_t299, &(*_t297)); vu_str_cat(&_t299, &_t298); _t299; }); drop_Str(&_t298); _t300; }); _t301; }); drop_Str(&_t296); _t302; }); _t303; }); drop_Str(&_t294); _t304; });
-                            #line 18082 "vuc.vu"
-                            drop_Str(&_t277);
-                            #line 18082 "vuc.vu"
-                            drop_Str(&_t276);
-                            #line 18082 "vuc.vu"
-                            drop_Str(&_t257);
-                            #line 18082 "vuc.vu"
-                            drop_Str(&_t256);
-                            #line 18082 "vuc.vu"
-                            drop_L_Str(&v_cands);
-                            #line 18082 "vuc.vu"
-                            drop_Str(&_t216);
-                            #line 18082 "vuc.vu"
-                            drop_Str(&_t1);
-                            #line 18082 "vuc.vu"
-                            return _t305;
-                        #line 18082 "vuc.vu"
-                        }
-                    #line 18082 "vuc.vu"
-                    }
-                    #line 18079 "vuc.vu"
-                    drop_Str(&_t277);
-                    #line 18079 "vuc.vu"
-                    drop_Str(&_t276);
-                #line 18079 "vuc.vu"
-                }
-            #line 18079 "vuc.vu"
-            }
-            #line 18083 "vuc.vu"
-            VU_AT(VU_L(18083));
-            #line 18083 "vuc.vu"
-            if ((({ L_Str *_t306 = &v_cands; int64_t _t307 = vu_len(((*_t306)).len); _t307; }) == 0)) {
-                #line 18084 "vuc.vu"
-                VU_AT(VU_L(18084));
-                #line 18084 "vuc.vu"
-                if ((!(((fn_is_str_method(&(*v_mn)) || fn_is_float_method(&(*v_mn))) || ({ vu_str _t308 = vu_str_lit("list", 4); vu_str* _t309 = &(*v_mn); bool _t310 = fn_builtin_method(&_t308, _t309); drop_Str(&_t308); _t310; })) || ({ vu_str _t311 = vu_str_lit("map", 3); vu_str* _t312 = &(*v_mn); bool _t313 = fn_builtin_method(&_t311, _t312); drop_Str(&_t311); _t313; })))) {
-                    #line 18084 "vuc.vu"
-                    VU_AT(VU_L(18084));
-                    #line 18084 "vuc.vu"
-                    {
-                        #line 18084 "vuc.vu"
-                        vu_str _t318 = ({ vu_str _t314 = vu_str_lit("it calls the method ", 20); vu_str _t317 = ({ vu_str *_t315 = &(*v_mn); vu_str _t316 = vu_str_concat(&_t314, &(*_t315)); _t316; }); drop_Str(&_t314); _t317; });
-                        #line 18084 "vuc.vu"
-                        drop_Str(&_t257);
-                        #line 18084 "vuc.vu"
-                        drop_Str(&_t256);
-                        #line 18084 "vuc.vu"
-                        drop_L_Str(&v_cands);
-                        #line 18084 "vuc.vu"
-                        drop_Str(&_t216);
-                        #line 18084 "vuc.vu"
-                        drop_Str(&_t1);
-                        #line 18084 "vuc.vu"
-                        return _t318;
-                    #line 18084 "vuc.vu"
-                    }
-                #line 18084 "vuc.vu"
-                }
-                #line 18085 "vuc.vu"
-                VU_AT(VU_L(18085));
-                #line 18085 "vuc.vu"
-                if ((v_outside && fn_ap_mutating(&(*v_mn)))) {
-                    #line 18085 "vuc.vu"
-                    VU_AT(VU_L(18085));
-                    #line 18085 "vuc.vu"
-                    {
-                        #line 18085 "vuc.vu"
-                        vu_str _t330 = ({ vu_str _t319 = vu_str_lit("it changes ", 11); vu_str _t329 = ({ vu_str *_t320 = &(*v_r); vu_str _t328 = ({ vu_str _t321 = vu_str_lit(" (.", 3); vu_str _t327 = ({ vu_str *_t322 = &(*v_mn); vu_str _t326 = ({ vu_str _t323 = vu_str_lit(")", 1); vu_str _t325 = ({ vu_str _t324 = {0}; vu_str_reserve(&_t324, (_t319).len + ((*_t320)).len + (_t321).len + ((*_t322)).len + (_t323).len); vu_str_cat(&_t324, &_t319); vu_str_cat(&_t324, &(*_t320)); vu_str_cat(&_t324, &_t321); vu_str_cat(&_t324, &(*_t322)); vu_str_cat(&_t324, &_t323); _t324; }); drop_Str(&_t323); _t325; }); _t326; }); drop_Str(&_t321); _t327; }); _t328; }); drop_Str(&_t319); _t329; });
-                        #line 18085 "vuc.vu"
-                        drop_Str(&_t257);
-                        #line 18085 "vuc.vu"
-                        drop_Str(&_t256);
-                        #line 18085 "vuc.vu"
-                        drop_L_Str(&v_cands);
-                        #line 18085 "vuc.vu"
-                        drop_Str(&_t216);
-                        #line 18085 "vuc.vu"
-                        drop_Str(&_t1);
-                        #line 18085 "vuc.vu"
-                        return _t330;
-                    #line 18085 "vuc.vu"
-                    }
-                #line 18085 "vuc.vu"
-                }
-            #line 18083 "vuc.vu"
-            }
-            #line 18086 "vuc.vu"
-            VU_AT(VU_L(18086));
-            #line 18086 "vuc.vu"
-            VU_AT(VU_L(18086));
-            #line 18086 "vuc.vu"
-            {
-                #line 18086 "vuc.vu"
-                int64_t _t331 = 0; int64_t _t332 = vu_len(((*v_e).f_kids).len);
-                #line 18086 "vuc.vu"
-                if ((_t331 >= _t332 || ((__int128)_t331 + (0) >= 0 && (__int128)_t332 - 1 + (0) < (__int128)(((*v_e)).f_kids).len))) {
-                    #line 18086 "vuc.vu"
-                    for (int64_t v_i = _t331; v_i < _t332; v_i++) {
-                        #line 18087 "vuc.vu"
-                        VU_AT(VU_L(18087));
-                        #line 18087 "vuc.vu"
-                        vu_str v_w = ({ T_G* _t333 = &(*v_g); T_Node* _t334 = &(*(&((*v_e).f_kids).data[v_i])); M3_StrBool* _t335 = &(*v_decls); vu_str _t336 = fn_ap_walk(_t333, _t334, _t335);  _t336; });
-                        #line 18088 "vuc.vu"
-                        VU_AT(VU_L(18088));
-                        #line 18088 "vuc.vu"
-                        if (({ vu_str *_t337 = &v_w; bool _t338 = (!vu_str_eq_lit(&(*_t337), "", 0)); _t338; })) {
-                            #line 18088 "vuc.vu"
-                            VU_AT(VU_L(18088));
-                            #line 18088 "vuc.vu"
-                            {
-                                #line 18088 "vuc.vu"
-                                vu_str _t339 = VU_MV(v_w);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t257);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t256);
-                                #line 18088 "vuc.vu"
-                                drop_L_Str(&v_cands);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t216);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t1);
-                                #line 18088 "vuc.vu"
-                                return _t339;
-                            #line 18088 "vuc.vu"
-                            }
-                        #line 18088 "vuc.vu"
-                        }
-                        #line 18086 "vuc.vu"
-                        drop_Str(&v_w);
-                    #line 18086 "vuc.vu"
-                    }
-                #line 18086 "vuc.vu"
-                }
-                #line 18086 "vuc.vu"
-                else {
-                    #line 18086 "vuc.vu"
-                    for (int64_t v_i = _t331; v_i < _t332; v_i++) {
-                        #line 18087 "vuc.vu"
-                        VU_AT(VU_L(18087));
-                        #line 18087 "vuc.vu"
-                        vu_str v_w = ({ T_G* _t340 = &(*v_g); T_Node* _t341 = &(*vu_atn_L_S_Node(&(*v_e).f_kids, v_i, VU_L(18087))); M3_StrBool* _t342 = &(*v_decls); vu_str _t343 = fn_ap_walk(_t340, _t341, _t342);  _t343; });
-                        #line 18088 "vuc.vu"
-                        VU_AT(VU_L(18088));
-                        #line 18088 "vuc.vu"
-                        if (({ vu_str *_t344 = &v_w; bool _t345 = (!vu_str_eq_lit(&(*_t344), "", 0)); _t345; })) {
-                            #line 18088 "vuc.vu"
-                            VU_AT(VU_L(18088));
-                            #line 18088 "vuc.vu"
-                            {
-                                #line 18088 "vuc.vu"
-                                vu_str _t346 = VU_MV(v_w);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t257);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t256);
-                                #line 18088 "vuc.vu"
-                                drop_L_Str(&v_cands);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t216);
-                                #line 18088 "vuc.vu"
-                                drop_Str(&_t1);
-                                #line 18088 "vuc.vu"
-                                return _t346;
-                            #line 18088 "vuc.vu"
-                            }
-                        #line 18088 "vuc.vu"
-                        }
-                        #line 18086 "vuc.vu"
-                        drop_Str(&v_w);
-                    #line 18086 "vuc.vu"
-                    }
-                #line 18086 "vuc.vu"
-                }
-            #line 18086 "vuc.vu"
-            }
-            #line 18090 "vuc.vu"
-            VU_AT(VU_L(18090));
-            #line 18090 "vuc.vu"
-            {
-                #line 18090 "vuc.vu"
-                vu_str _t347 = vu_str_lit("", 0);
-                #line 18090 "vuc.vu"
-                drop_Str(&_t257);
-                #line 18090 "vuc.vu"
-                drop_Str(&_t256);
-                #line 18090 "vuc.vu"
-                drop_L_Str(&v_cands);
-                #line 18090 "vuc.vu"
-                drop_Str(&_t216);
-                #line 18090 "vuc.vu"
-                drop_Str(&_t1);
-                #line 18090 "vuc.vu"
-                return _t347;
-            #line 18090 "vuc.vu"
-            }
-        #line 18063 "vuc.vu"
-        }
-        #line 18091 "vuc.vu"
-        VU_AT(VU_L(18091));
-        #line 18091 "vuc.vu"
-        {
-            #line 18091 "vuc.vu"
-            vu_str _t348 = vu_str_lit("it calls a function it computes", 31);
-            #line 18091 "vuc.vu"
-            drop_Str(&_t1);
-            #line 18091 "vuc.vu"
-            return _t348;
-        #line 18091 "vuc.vu"
-        }
-    #line 18049 "vuc.vu"
-    }
-    #line 18092 "vuc.vu"
-    VU_AT(VU_L(18092));
-    #line 18092 "vuc.vu"
-    VU_AT(VU_L(18092));
-    #line 18092 "vuc.vu"
-    {
-        #line 18092 "vuc.vu"
-        L_S_Node *_t349 = &(*v_e).f_kids; int64_t _t350 = _t349->len;
-        #line 18092 "vuc.vu"
-        for (int64_t _t351 = 0; _t351 < _t350; _t351++) {
-            #line 18092 "vuc.vu"
-            T_Node *v_x = &_t349->data[_t351];
-            #line 18093 "vuc.vu"
-            VU_AT(VU_L(18093));
-            #line 18093 "vuc.vu"
-            vu_str v_w = ({ T_G* _t353 = &(*v_g); T_Node* _t354 = &(*v_x); M3_StrBool* _t355 = &(*v_decls); vu_str _t356 = fn_ap_walk(_t353, _t354, _t355);  _t356; });
-            #line 18094 "vuc.vu"
-            VU_AT(VU_L(18094));
-            #line 18094 "vuc.vu"
-            if (({ vu_str *_t357 = &v_w; bool _t358 = (!vu_str_eq_lit(&(*_t357), "", 0)); _t358; })) {
-                #line 18094 "vuc.vu"
-                VU_AT(VU_L(18094));
-                #line 18094 "vuc.vu"
-                {
-                    #line 18094 "vuc.vu"
-                    vu_str _t359 = VU_MV(v_w);
-                    #line 18094 "vuc.vu"
-                    drop_Str(&_t1);
-                    #line 18094 "vuc.vu"
-                    return _t359;
-                #line 18094 "vuc.vu"
-                }
-            #line 18094 "vuc.vu"
-            }
-            #line 18092 "vuc.vu"
-            drop_Str(&v_w);
-        #line 18092 "vuc.vu"
-        }
-    #line 18092 "vuc.vu"
-    }
-    #line 18095 "vuc.vu"
-    VU_AT(VU_L(18095));
-    #line 18095 "vuc.vu"
-    {
-        #line 18095 "vuc.vu"
-        vu_str _t360 = vu_str_lit("", 0);
-        #line 18095 "vuc.vu"
-        drop_Str(&_t1);
-        #line 18095 "vuc.vu"
-        return _t360;
-    #line 18095 "vuc.vu"
-    }
-    #line 18017 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN bool fn_s_parmap(T_G *restrict v_g, T_Node *restrict v_n) {
-    #line 18100 "vuc.vu"
-    VU_ENTER("s_parmap");
-    #line 18101 "vuc.vu"
-    VU_AT(VU_L(18101));
-    #line 18101 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_n).f_name2, "elem", 4))) {
-        #line 18101 "vuc.vu"
-        VU_AT(VU_L(18101));
-        #line 18101 "vuc.vu"
-        {
-            #line 18101 "vuc.vu"
-            bool _t4 = ({ T_G* _t1 = &(*v_g); T_Node* _t2 = &(*v_n); bool _t3 = fn_s_parelem(_t1, _t2);  _t3; });
-            #line 18101 "vuc.vu"
-            return _t4;
-        #line 18101 "vuc.vu"
-        }
-    #line 18101 "vuc.vu"
-    }
-    #line 18102 "vuc.vu"
-    VU_AT(VU_L(18102));
-    #line 18102 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_n).f_name2, "red", 3))) {
-        #line 18102 "vuc.vu"
-        VU_AT(VU_L(18102));
-        #line 18102 "vuc.vu"
-        {
-            #line 18102 "vuc.vu"
-            bool _t8 = ({ T_G* _t5 = &(*v_g); T_Node* _t6 = &(*v_n); bool _t7 = fn_s_parred(_t5, _t6);  _t7; });
-            #line 18102 "vuc.vu"
-            return _t8;
-        #line 18102 "vuc.vu"
-        }
-    #line 18102 "vuc.vu"
-    }
-    #line 18103 "vuc.vu"
-    VU_AT(VU_L(18103));
-    #line 18103 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_n).f_name2, "find", 4))) {
-        #line 18103 "vuc.vu"
-        VU_AT(VU_L(18103));
-        #line 18103 "vuc.vu"
-        {
-            #line 18103 "vuc.vu"
-            bool _t12 = ({ T_G* _t9 = &(*v_g); T_Node* _t10 = &(*v_n); bool _t11 = fn_s_parfind(_t9, _t10);  _t11; });
-            #line 18103 "vuc.vu"
-            return _t12;
-        #line 18103 "vuc.vu"
-        }
-    #line 18103 "vuc.vu"
-    }
-    #line 18104 "vuc.vu"
-    VU_AT(VU_L(18104));
-    #line 18104 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_n).f_name2, "pipe", 4))) {
-        #line 18104 "vuc.vu"
-        VU_AT(VU_L(18104));
-        #line 18104 "vuc.vu"
-        {
-            #line 18104 "vuc.vu"
-            bool _t16 = ({ T_G* _t13 = &(*v_g); T_Node* _t14 = &(*v_n); bool _t15 = fn_s_parpipe(_t13, _t14);  _t15; });
-            #line 18104 "vuc.vu"
-            return _t16;
-        #line 18104 "vuc.vu"
-        }
-    #line 18104 "vuc.vu"
-    }
-    #line 18105 "vuc.vu"
-    VU_AT(VU_L(18105));
-    #line 18105 "vuc.vu"
-    vu_str v_why = ({ T_G* _t17 = &(*v_g); T_Node* _t18 = &(*v_n); vu_str _t19 = fn_pm_why(_t17, _t18);  _t19; });
-    #line 18106 "vuc.vu"
-    VU_AT(VU_L(18106));
-    #line 18106 "vuc.vu"
-    if (((vu_mhas_M3_IntBool(&(*v_g).f_pm_prev, &(*v_n).f_id) && ({ vu_str *_t20 = &v_why; bool _t21 = (vu_str_eq_lit(&(*_t20), "", 0)); _t21; })) && (!(*vu_mget_M3_IntBool(&(*v_g).f_pm_prev, &(int64_t){(*v_n).f_id}, VU_L(18106)))))) {
-        #line 18106 "vuc.vu"
-        VU_AT(VU_L(18106));
-        #line 18106 "vuc.vu"
-        { vu_str *_t23 = &v_why; drop_Str(_t23); memset(_t23, 0, sizeof *_t23); *_t23 = vu_str_lit("?", 1); }
-    #line 18106 "vuc.vu"
-    }
-    #line 18107 "vuc.vu"
-    VU_AT(VU_L(18107));
-    #line 18107 "vuc.vu"
-    { bool _t26 = ({ vu_str *_t24 = &v_why; bool _t25 = (vu_str_eq_lit(&(*_t24), "", 0)); _t25; }); vu_mset_M3_IntBool(&(*v_g).f_pm_pick, &(int64_t){(*v_n).f_id}, _t26, VU_L(18107)); }
-    #line 18108 "vuc.vu"
-    VU_AT(VU_L(18108));
-    #line 18108 "vuc.vu"
-    if (({ vu_str *_t27 = &v_why; bool _t28 = (!vu_str_eq_lit(&(*_t27), "", 0)); _t28; })) {
-        #line 18109 "vuc.vu"
-        VU_AT(VU_L(18109));
-        #line 18109 "vuc.vu"
-        ({ T_G* _t29 = &(*v_g); int64_t _t30 = (*v_n).f_line; vu_str _t35 = ({ vu_str _t31 = vu_str_lit("a map or filter, kept in order on one thread: ", 46); vu_str _t34 = ({ vu_str *_t32 = &v_why; vu_str _t33 = vu_str_concat(&_t31, &(*_t32)); _t33; }); drop_Str(&_t31); _t34; }); fn_pm_note__O4(_t29, _t30, _t35);  });
-        #line 18112 "vuc.vu"
-        VU_AT(VU_L(18112));
-        #line 18112 "vuc.vu"
-        {
-            #line 18112 "vuc.vu"
-            bool _t36 = fn_stmts(&(*v_g), &(*vu_atn_L_S_Node(&(*v_n).f_kids, 1, VU_L(18112))));
-            #line 18112 "vuc.vu"
-            drop_Str(&v_why);
-            #line 18112 "vuc.vu"
-            return _t36;
-        #line 18112 "vuc.vu"
-        }
-    #line 18108 "vuc.vu"
-    }
-    #line 18113 "vuc.vu"
-    VU_AT(VU_L(18113));
-    #line 18113 "vuc.vu"
-    ({ vu_str _t37 = vu_str_lit("a map or filter: its chunks go to the pool when chunk 0 shows the rest would take over 0.2 ms; the lists joined in order", 120); fn_pm_note(&(*v_g), (*v_n).f_line, &_t37); drop_Str(&_t37); });
-    #line 18115 "vuc.vu"
-    VU_AT(VU_L(18115));
-    #line 18115 "vuc.vu"
-    T_Node v_f = fn_copy_node(&(*vu_atn_L_S_Node(&(*v_n).f_kids, 2, VU_L(18115))));
-    #line 18117 "vuc.vu"
-    VU_AT(VU_L(18117));
-    #line 18117 "vuc.vu"
-    int64_t v_si = vu_sub(vu_len((v_f.f_kids).len), 1, VU_L(18117));
-    #line 18118 "vuc.vu"
-    VU_AT(VU_L(18118));
-    #line 18118 "vuc.vu"
-    if ((vu_len(((*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&v_f.f_kids, v_si, VU_L(18118))).f_kids, 1, VU_L(18118))).f_kids).len) == 0)) {
-        #line 18118 "vuc.vu"
-        VU_AT(VU_L(18118));
-        #line 18118 "vuc.vu"
-        ({ T_Node _t38 = fn_pm_loop_of(&(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_n).f_kids, 1, VU_L(18118))).f_kids, 0, VU_L(18118)))); vu_push_L_S_Node(&(*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&v_f.f_kids, v_si, VU_L(18118))).f_kids, 1, VU_L(18118))).f_kids, _t38); });
-    #line 18118 "vuc.vu"
-    }
-    #line 18119 "vuc.vu"
-    VU_AT(VU_L(18119));
-    #line 18119 "vuc.vu"
-    T_Node *v_lw = &(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_n).f_kids, 1, VU_L(18119))).f_kids, 0, VU_L(18119)));
-    #line 18120 "vuc.vu"
-    VU_AT(VU_L(18120));
-    #line 18120 "vuc.vu"
-    if (((vu_str_eq_lit(&(*v_lw).f_k, "if", 2)) && (vu_str_eq_lit(&(*v_lw).f_op, "parmap", 6)))) {
-        #line 18123 "vuc.vu"
-        VU_AT(VU_L(18123));
-        #line 18123 "vuc.vu"
-        T_Node v_sel = ({ vu_str _t39 = vu_str_lit("if", 2); T_Node _t40 = fn_synth_node(&(*v_g), &_t39, (*v_n).f_line); drop_Str(&_t39); _t40; });
-        #line 18124 "vuc.vu"
-        VU_AT(VU_L(18124));
-        #line 18124 "vuc.vu"
-        T_Node v_lc = ({ vu_str _t41 = vu_str_lit("call", 4); T_Node _t42 = fn_synth_node(&(*v_g), &_t41, (*v_n).f_line); drop_Str(&_t41); _t42; });
-        #line 18125 "vuc.vu"
-        VU_AT(VU_L(18125));
-        #line 18125 "vuc.vu"
-        T_Node v_lf = ({ vu_str _t43 = vu_str_lit("name", 4); T_Node _t44 = fn_synth_node(&(*v_g), &_t43, (*v_n).f_line); drop_Str(&_t43); _t44; });
-        #line 18126 "vuc.vu"
-        VU_AT(VU_L(18126));
-        #line 18126 "vuc.vu"
-        { vu_str _t45 = vu_str_lit("parmap__lib", 11); vu_str *_t46 = &v_lf.f_name; drop_Str(_t46); *_t46 = _t45; }
-        #line 18127 "vuc.vu"
-        VU_AT(VU_L(18127));
-        #line 18127 "vuc.vu"
-        ({ T_Node _t47 = VU_MV(v_lf); vu_push_L_S_Node(&v_lc.f_kids, _t47); });
-        #line 18128 "vuc.vu"
-        VU_AT(VU_L(18128));
-        #line 18128 "vuc.vu"
-        ({ T_Node _t48 = VU_MV(v_lc); vu_push_L_S_Node(&v_sel.f_kids, _t48); });
-        #line 18129 "vuc.vu"
-        VU_AT(VU_L(18129));
-        #line 18129 "vuc.vu"
-        ({ T_Node _t49 = fn_copy_node(&(*vu_atn_L_S_Node(&(*v_n).f_kids, 1, VU_L(18129)))); vu_push_L_S_Node(&v_sel.f_kids, _t49); });
-        #line 18130 "vuc.vu"
-        VU_AT(VU_L(18130));
-        #line 18130 "vuc.vu"
-        ({ T_Node _t50 = VU_MV(v_f); vu_push_L_S_Node(&v_sel.f_kids, _t50); });
-        #line 18131 "vuc.vu"
-        VU_AT(VU_L(18131));
-        #line 18131 "vuc.vu"
-        T_Node v_ob = ({ vu_str _t51 = vu_str_lit("block", 5); T_Node _t52 = fn_synth_node(&(*v_g), &_t51, (*v_n).f_line); drop_Str(&_t51); _t52; });
-        #line 18132 "vuc.vu"
-        VU_AT(VU_L(18132));
-        #line 18132 "vuc.vu"
-        ({ T_Node _t53 = VU_MV(v_sel); vu_push_L_S_Node(&v_ob.f_kids, _t53); });
-        #line 18133 "vuc.vu"
-        VU_AT(VU_L(18133));
-        #line 18133 "vuc.vu"
-        ({ vu_str _t54 = vu_str_lit("{", 1); fn_open(&(*v_g), &_t54); drop_Str(&_t54); });
-        #line 18134 "vuc.vu"
-        VU_AT(VU_L(18134));
-        #line 18134 "vuc.vu"
-        bool v_dv = ({ T_G* _t55 = &(*v_g); T_Node* _t56 = &v_ob; bool _t57 = false; bool _t58 = fn_block(_t55, _t56, _t57);  _t58; });
-        #line 18135 "vuc.vu"
-        VU_AT(VU_L(18135));
-        #line 18135 "vuc.vu"
-        fn_close(&(*v_g));
-        #line 18136 "vuc.vu"
-        VU_AT(VU_L(18136));
-        #line 18136 "vuc.vu"
-        {
-            #line 18136 "vuc.vu"
-            bool _t59 = v_dv;
-            #line 18136 "vuc.vu"
-            drop_S_Node(&v_ob);
-            #line 18136 "vuc.vu"
-            drop_Str(&v_why);
-            #line 18136 "vuc.vu"
-            return _t59;
-        #line 18136 "vuc.vu"
-        }
-    #line 18120 "vuc.vu"
-    }
-    #line 18137 "vuc.vu"
-    VU_AT(VU_L(18137));
-    #line 18137 "vuc.vu"
-    ({ vu_str _t60 = vu_str_lit("{", 1); fn_open(&(*v_g), &_t60); drop_Str(&_t60); });
-    #line 18138 "vuc.vu"
-    VU_AT(VU_L(18138));
-    #line 18138 "vuc.vu"
-    bool v_div = ({ T_G* _t61 = &(*v_g); T_Node* _t62 = &v_f; bool _t63 = false; bool _t64 = fn_block(_t61, _t62, _t63);  _t64; });
-    #line 18139 "vuc.vu"
-    VU_AT(VU_L(18139));
-    #line 18139 "vuc.vu"
-    fn_close(&(*v_g));
-    #line 18140 "vuc.vu"
-    VU_AT(VU_L(18140));
-    #line 18140 "vuc.vu"
-    {
-        #line 18140 "vuc.vu"
-        bool _t65 = v_div;
-        #line 18140 "vuc.vu"
-        drop_S_Node(&v_f);
-        #line 18140 "vuc.vu"
-        drop_Str(&v_why);
-        #line 18140 "vuc.vu"
-        return _t65;
-    #line 18140 "vuc.vu"
-    }
-    #line 18100 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 3456861902 */
+#include "vuc_seed_tail.h" /* 3011647586 */

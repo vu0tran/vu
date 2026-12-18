@@ -3234,6 +3234,32 @@ static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     }
     return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
 }
+/* p and q hold n bytes each: are they equal? (vu_str_eq's overlapping loads, and past 16 bytes a
+   loop of two words at a time, for a caller that has compared the lengths: the map probes, which
+   then call nothing) */
+static inline bool vu_str_eqn(const uint8_t *p, const uint8_t *q, int64_t n) {
+    if (n > 16) {
+        uint64_t x0, y0, x1, y1;
+        for (int64_t i = 0; i < n - 16; i += 16) {
+            memcpy(&x0, p + i, 8); memcpy(&y0, q + i, 8); memcpy(&x1, p + i + 8, 8); memcpy(&y1, q + i + 8, 8);
+            if ((x0 ^ y0) | (x1 ^ y1)) return false;
+        }
+        memcpy(&x0, p + n - 16, 8); memcpy(&y0, q + n - 16, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 8) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n == 0) return true;
+    return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
+}
 /* The first n bytes (1 to 16) of p as a pair of big-endian numbers that compare as the bytes do
    (two overlapping loads, as vu_str_eq reads them: the bytes they share are equal by the time the
    second number is looked at). Only bytes below n are read. */
@@ -6227,6 +6253,8 @@ VU_G uint64_t vu_sip_k0, vu_sip_k1;
 /* vu_hash_int's four words, each the per-run key xored with its constant, made once by vu_seed_init:
    computing them in every hash cost 16 instructions of constants on arm64 (vtsc's SharedMap reads). */
 VU_G uint64_t vu_hk[4];
+/* vu_fhash's keys: vu_sip_k0 and vu_sip_k1 xored with its constants once, not at every hash */
+VU_G uint64_t vu_fk[2];
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;
@@ -8103,6 +8131,8 @@ static void vu_seed_init(void) {
     vu_hk[1] = k[1] ^ 0xe7037ed1a0b428dbULL;
     vu_hk[2] = 0x8ebc6af09c88c6e3ULL;
     vu_hk[3] = k[0] ^ 0x589965cc75374cc3ULL;
+    vu_fk[0] = k[0] ^ 0x2d358dccaa6c78a5ULL;
+    vu_fk[1] = k[1] ^ 0x8bb84b93962eacc9ULL;
 }
 #define VU_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
@@ -8177,7 +8207,7 @@ static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
 static inline uint64_t vu_r64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline uint64_t vu_r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
-    uint64_t a, b, s = vu_sip_k0 ^ 0x2d358dccaa6c78a5ULL;
+    uint64_t a, b, s = vu_fk[0];
     if (n <= 16) {
         if (n >= 4) {
             size_t q = (n >> 3) << 2;
@@ -8197,7 +8227,7 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
         a = vu_r64(p + i - 16);
         b = vu_r64(p + i - 8);
     }
-    return vu_mum(vu_sip_k1 ^ (uint64_t)n ^ 0x8bb84b93962eacc9ULL, vu_mum(a ^ vu_sip_k1, b ^ s));
+    return vu_mum(vu_fk[1] ^ (uint64_t)n, vu_mum(a ^ vu_sip_k1, b ^ s));
 }
 #else
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
