@@ -1094,7 +1094,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = fj_first(&g, st, b.kids[i + 1])
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] == "|done": div = false
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
-    elif g.cse_on and not g.lean and g.pw_false.len > 0 and cse_may(st):
+    elif g.cse_on and not g.lean and g.ro[0].value.pw_false.len > 0 and cse_may(st):
       # (a pure call made twice in the statement with the same arguments: made once, cse_scan)
       var cse = cse_scan(&g, st)
       swap(&cse, &g.cse)
@@ -1434,7 +1434,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       if v >= 0:
         let b = pure_bad_type(g.vars[v].ty, g.ap_held)
         if b != "" and not pure_guarded(g.vars[v].ty, g.ap_held, g.ap_structs): return "it uses " + e.name + " (" + b + ")"
-      elif e.name in g.fns or e.name in g.ap_fns: return "it uses the function " + e.name + " as a value"
+      elif e.name in g.fns or e.name in g.ro[0].value.ap_fns: return "it uses the function " + e.name + " as a value"
     return ""
   if k == "call" and e.kids.len > 0:
     let c = e.kids[0]
@@ -1444,7 +1444,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       if is_builtin(nm):
         if ap_effect_builtin(nm): return "it calls " + nm + "()"
       elif not (nm in g.structs or nm in g.variants or (nm in g.gtype_nodes and g.gtype_nodes[nm].k == "type")):
-        let w = g.ap_fns.get(nm, "not a function it knows")
+        let w = g.ro[0].value.ap_fns.get(nm, "not a function it knows")
         if w != "": return "it calls " + nm + " (" + w + ")"
       for i in 1..e.kids.len:
         let w = ap_walk(g, e.kids[i], decls)
@@ -1453,9 +1453,9 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
     if c.k == "field" and c.kids.len > 0:
       let mn = c.name + ""
       var cands: [Str] = []
-      if c.name2 != "" and c.name2 in g.ap_fns: cands.push(c.name2 + "")
-      if mn in g.ap_methods:
-        for x in g.ap_methods[mn]: cands.push(x + "")
+      if c.name2 != "" and c.name2 in g.ro[0].value.ap_fns: cands.push(c.name2 + "")
+      if mn in g.ro[0].value.ap_methods:
+        for x in g.ro[0].value.ap_methods[mn]: cands.push(x + "")
       # (built-in methods come first: xs.push(v) on a list variable is the list's push, whatever
       # functions named push the program has)
       if c.kids[0].k == "name":
@@ -1467,9 +1467,9 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       let r = ap_root(c.kids[0])
       let outside = not (r in decls) and not r.startswith("unordered__")
       for x in cands:
-        let w = g.ap_fns.get(x, "?")
+        let w = g.ro[0].value.ap_fns.get(x, "?")
         if w != "": return "it calls " + x + " (" + w + ")"
-        if outside and g.ap_varself.get(x, false): return "it changes " + r + " (" + x + ")"
+        if outside and g.ro[0].value.ap_varself.get(x, false): return "it changes " + r + " (" + x + ")"
       if cands.len == 0:
         if not (is_str_method(mn) or is_float_method(mn) or builtin_method("list", mn) or builtin_method("map", mn)): return "it calls the method " + mn
         if outside and ap_mutating(mn): return "it changes " + r + " (." + mn + ")"
@@ -7045,7 +7045,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   if (f == "min" or f == "max") and na == 2 and args[0].ok and args[1].ok:
     if f == "min": return iv_mk(min(args[0].lo, args[1].lo), min(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
     return iv_mk(max(args[0].lo, args[1].lo), max(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
-  if is_builtin(f) or not (f in g.fn_nodes) or c.depth > 0: return iv_top()
+  if is_builtin(f) or not (f in g.ro[0].value.fn_nodes) or c.depth > 0: return iv_top()
   let ps = g.fns[f].params
   if ps.len != na: return iv_top()
   # the callee's body, with its parameters' ranges
@@ -7065,7 +7065,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   var orets: [IV] = []
   swap(&orets, &c.rets)
   c.depth += 1
-  let fnode = g.fn_nodes[f]
+  let fnode = g.ro[0].value.fn_nodes[f]
   var assigned: {Str: Bool} = {}
   rp_assigned(fnode.kids[1], &assigned)
   for pn, _ in assigned: cenv[pn] = iv_top()
@@ -7633,7 +7633,7 @@ fn rp_heavy(g: G, e: Node) -> Bool:
   if e.k == "call" and e.kids.len > 0:
     let f = e.kids[0]
     if f.k != "name": return true
-    if not is_builtin(f.name) and not (f.name in g.fn_nodes): return true
+    if not is_builtin(f.name) and not (f.name in g.ro[0].value.fn_nodes): return true
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and tkind(g, g.vars[v].ty) != "list": return true
@@ -8452,7 +8452,7 @@ fn vf_prepare(var g: G, items: [Node]):
       var sets: {Str: Bool} = {}
       if vf_body(g, f.kids[1], &env, &sets, g.fns[name].ret, false):
         g.vf_state[name] = 1
-        g.fn_nodes[name] = copy_node(f)
+        g.ro[0].unique.fn_nodes[name] = copy_node(f)
         changed = true
 
 # for x in xs[a..b]: over a view of the elements (read-only; xs is frozen during the loop).
@@ -8728,7 +8728,7 @@ fn chase_prepare(var g: G, items: [Node]):
     if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
     if items[f.item].op == "extern" or items[f.item].k != "fn": continue
     if chase_shape(g, items[f.item], name).ok: found.push(name + "")
-  for name in found: g.chase_fns[name] = copy_node(items[g.fns[name].item])
+  for name in found: g.ro[0].unique.chase_fns[name] = copy_node(items[g.fns[name].item])
 
 fn chase_shape(g: G, f: Node, name: Str) -> Chase:
   let fret = g.fns[name].ret + ""
@@ -8928,7 +8928,7 @@ fn no_site() -> CSite:
 # A call of a chase in loop n's body that chase_loop can run early (see above)
 fn chase_site(var g: G, n: Node) -> CSite:
   let body = n.kids[n.kids.len - 1]
-  if g.par_on or g.spec or g.chase_fns.len == 0: return no_site()
+  if g.par_on or g.spec or g.ro[0].value.chase_fns.len == 0: return no_site()
   var calls: [Node] = []
   chase_calls(g, body, &calls)
   if calls.len != 1: return no_site()
@@ -8963,7 +8963,7 @@ fn chase_site(var g: G, n: Node) -> CSite:
   return CSite(true, copy_node(call), fname, args)
 
 fn chase_calls(g: G, e: Node, var out: [Node]):
-  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.chase_fns: out.push(copy_node(e))
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.ro[0].value.chase_fns: out.push(copy_node(e))
   for k in e.kids: chase_calls(g, k, &out)
 
 # break, continue (not inside a loop of their own), return, fail, ?, or a nested function
@@ -9134,7 +9134,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   let site = chase_site(&g, n)
   if not site.ok: return false
   let fname = site.fname + ""
-  let ch = chase_shape(g, g.chase_fns[fname], fname)
+  let ch = chase_shape(g, g.ro[0].value.chase_fns[fname], fname)
   if not ch.ok: return false
   let fret = g.fns[fname].ret + ""
   let np = ch.pnames.len
@@ -12291,7 +12291,7 @@ fn lix_call(var g: G, e: Node, expect: Str) -> CT:
 # Which functions qualify (g.ph_pure), from the program's items
 fn ph_prepare(var g: G, items: [Node]):
   var pw: {Str: Str} = {}
-  if g.pscan_on: pw = copy_strmap(g.pw_false)
+  if g.pscan_on: pw = copy_strmap(g.ro[0].value.pw_false)
   else: pw = pure_why(items, false)
   let ep = ph_eprint(items)
   var picks: [Str] = []
@@ -12806,7 +12806,7 @@ fn cse_key(g: G, e: Node) -> Str:
   if not (name in g.fns) or lookup(g, name) >= 0 or name in g.fn_inst or name in g.extern_fns: return ""
   let f = g.fns[name]
   if f.fails or not cse_ty(f.ret) or f.params.len != e.kids.len - 1: return ""
-  let w = g.pw_false.get(name, "?")
+  let w = g.ro[0].value.pw_false.get(name, "?")
   if w != "" and not w.startswith("aborts"): return ""
   var key = name + "("
   var local = false

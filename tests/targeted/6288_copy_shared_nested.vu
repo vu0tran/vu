@@ -1,0 +1,12 @@
+# attack: a Shared inside a Shared, the inner one holding a struct whose map values hold a SharedMap: refused, with the path through both values
+# expect: reject can't copy Outer values: Outer.s.value.value.m holds a SharedMap[Int, Int], which can't be copied; copy the parts you mean
+type In:
+  m: {Str: SharedMap[Int, Int]} = {}
+
+type Outer:
+  s: Shared[Shared[In]]
+
+fn main():
+  let o = Outer(share(share(In())))
+  let p = copy(o)
+  print("{p.s.value.value.m.len}")

@@ -1,0 +1,41 @@
+# attack: the split rewrites run only on functions whose tree has a split (or a slice assigned, for the Str view rewrite): a split that reaches a function only through a helper written in place (lsh_inline), then a dropped last line and a loop over the lines (lfl), a header and rows (hdr), a split walked after other statements (sps), a sliced Str var with no split in its function (vsl), and a function named like none of them; values from a Python model
+# expect: output 11 2 a,b|2 7 5 4
+fn lines_of(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  if ls.len > 0 and ls[ls.len - 1] == "": ls.truncate(ls.len - 1)
+  return ls
+
+fn total(text: Str) -> Int:
+  var ls = lines_of(text)
+  var n = 0
+  for line in ls: n += line.len
+  return n
+
+fn rows(text: Str) -> Int:
+  let ls = text.split("\n")
+  let head = ls[0]
+  var n = 0
+  for i in 1..ls.len: n += ls[i].len
+  return n + head.len - 2
+
+fn csv(text: Str) -> Str:
+  let ps = text.split(",")
+  var out: [Str] = []
+  var k = 0
+  for p in ps:
+    out.push(p.strip())
+    k += 1
+  return ",".join(out) + "|{k}"
+
+fn view(t: Str) -> Int:
+  var b = t
+  if t.endswith("!"): b = t[0..t.len - 1]
+  return b.len + b.count("a")
+
+fn plain(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn main():
+  print("{total("abc\nde\nfghijk\n")} {rows("hd\nx\ny")} " + csv("a, b") + " {view("aaab!")} {plain([2, 3])} {view("x")+3}")
