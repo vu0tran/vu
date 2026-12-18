@@ -4830,6 +4830,9 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   var off = "0"
   var seen: {Str: Bool} = {}
   var inl = false
+  # (the else's words, found once: has_word on its text for each variable in scope read the text once
+  # per variable, 10% of building vlint)
+  let words = word_set(text)
   for hv in g.hh_back:
     for t in g.hh_back[hv].split("\n"):
       if text.find(t + " = ", 0) >= 0: inl = true
@@ -4846,7 +4849,7 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       else:
         cty = ct(g, g.vars[v].ty)
         if g.vars[v].ptr: cty = cty + " *"
-      if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
+      if c == "" or c in seen or not is_name_start(c[0]) or not (c in words if all_name_chars(c) else has_word(text, c)): continue
       seen[c] = true
       # (a let of an Int literal, as a pipeline's start, 0: the literal there, not a copy through the
       # block. Each value copied in costs clang 15 of a function's inlining budget: bench/mem/rays'
@@ -4887,18 +4890,15 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   # (a temporary of the caller's named in the else but not one of its variables, as the flag a split's
   # views are copied under when its text changes: temporaries' names are unique in a function, so one
   # also in the code before the else is the caller's, and the else stays inline)
+  # (the else's temporaries first, then one pass over the code before it for any of them: a has_word
+  # over the whole function so far for each temporary was quadratic in a long function)
   if not inl:
-    let before = join(g.lines, "\n")
-    var i = 0
-    while i < text.len and not inl:
-      let at = text.find("_t", i)
-      if at < 0: break
-      var j = at + 2
-      while j < text.len and text[j] >= '0' and text[j] <= '9': j += 1
-      let wordy = at > 0 and (is_name_start(text[at - 1]) or (text[at - 1] >= '0' and text[at - 1] <= '9'))
-      let tail = j < text.len and (is_name_start(text[j]) or text[j] == '_')
-      if j > at + 2 and not wordy and not tail and has_word(before, text[at..j]): inl = true
-      i = j
+    let temps = temp_words(text)
+    if temps.len > 0:
+      let before = join(g.lines, "\n")
+      let bt = temp_words(before)
+      for t in temps:
+        if t in bt: inl = true
   if inl:
     for l in wl: g.lines.push(l)
     close(&g)
@@ -11266,6 +11266,42 @@ fn par_check_owned(g: G, ta: Str, cnt: Str, step: Str) -> Str:
   return join(out, " && ")
 
 # Whether identifier w appears in C text t as a whole word.
+# The temporaries' names (_t and digits, a whole word) t names
+fn temp_words(t: Str) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  var i = 0
+  while i < t.len:
+    let at = t.find("_t", i)
+    if at < 0: break
+    var j = at + 2
+    while j < t.len and t[j] >= '0' and t[j] <= '9': j += 1
+    let wordy = at > 0 and (is_name_start(t[at - 1]) or (t[at - 1] >= '0' and t[at - 1] <= '9'))
+    let tail = j < t.len and (is_name_start(t[j]) or t[j] == '_')
+    if j > at + 2 and not wordy and not tail: out[t[at..j]] = true
+    i = j
+  return out
+
+# The words of t (its longest runs of name characters): w in word_set(t) is has_word(t, w) for a w
+# made of name characters only, for any number of w after one pass over t.
+fn word_set(t: Str) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  var i = 0
+  while i < t.len:
+    if not is_name_char(t[i]):
+      i += 1
+      continue
+    var j = i + 1
+    while j < t.len and is_name_char(t[j]): j += 1
+    out[t[i..j]] = true
+    i = j
+  return out
+
+fn all_name_chars(w: Str) -> Bool:
+  if w.len == 0: return false
+  for i in 0..w.len:
+    if not is_name_char(w[i]): return false
+  return true
+
 fn has_word(t: Str, w: Str) -> Bool:
   var i = t.find(w)
   while i >= 0:

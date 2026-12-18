@@ -39,27 +39,27 @@ classes; its Nodes and their kids' lists are most of it).
   reports). Panic traces and profiles show the helper's name (disp in c1_front.vu).
 
 Measured, old -> new (bench/llm and bench/lib and bench/workloads, 86 programs, origin/main's compiler
-against this one: peak RSS, instructions retired; every output identical):
+(a36665d00) against this one: peak RSS, instructions retired; every output identical):
 
 | program | memory | instructions |
 |---|---|---|
-| vu/topo | 52 -> 44 MB | 0.646G -> 0.639G (-1.1%) |
-| vu/dijkstra | 64 -> 50 MB | 0.658G -> 0.646G (-1.7%) |
-| vu_sonnet/topo | 82 -> 44 MB | 0.622G -> 0.636G (+2.3%) |
-| vu_sonnet/dijkstra | 108 -> 51 MB | 0.571G -> 0.607G (+6.2%) |
-| v2_vu/topo, dijkstra | 61 -> 53, 68 -> 56 MB | -0.7%, -0.6% |
-| v2_vu_haiku/topo, dijkstra | 57 -> 49, 70 -> 59 MB | -2.3%, -2.1% |
-| v2_vu_sonnet/topo, dijkstra | 52 -> 44, 74 -> 62 MB | -0.3%, -1.4% |
+| vu/topo | 53 -> 45 MB | 0.647G -> 0.639G (-1.3%) |
+| vu/dijkstra | 62 -> 50 MB | 0.655G -> 0.646G (-1.4%) |
+| vu_sonnet/topo | 82 -> 44 MB | 0.621G -> 0.639G (+2.9%) |
+| vu_sonnet/dijkstra | 108 -> 51 MB | 0.568G -> 0.603G (+6.2%) |
+| v2_vu/topo, dijkstra | 61 -> 53, 68 -> 56 MB | -0.9%, -0.5% |
+| v2_vu_haiku/topo, dijkstra | 59 -> 49, 70 -> 59 MB | -2.5%, -2.4% |
+| v2_vu_sonnet/topo, dijkstra | 52 -> 44, 74 -> 62 MB | -0.4%, -1.4% |
 
 Sonnet's two now sit at Rust's memory (44 and 55 MB). Their extra instructions are the helper's: each
 read goes through `num(T, P, i)`, decodes the place and slices T. The other 72 programs: memory the
-same, instructions within 0.7%, except v2_vu_sonnet/life +2.1% (its split went packed, 403 pieces; the
+same, instructions within 0.7%, except v2_vu_sonnet/life +2.0% (its split went packed, 403 pieces; the
 generation loop's C is the same but for temporaries' numbers: clang's choices, cycles 0.143 -> 0.140)
 and three 13M-instruction programs at +-2% (lib/fasta, workloads/log_size). Cycles on the loaded shared
 machine: vu/dijkstra 2-7% more in repeated runs, the rest within noise; not settled. `vu check
 compiler/vuc.vu` with the compiler built by each: 219-223 MB and 3.31-3.33G both, the same.
 
-Attack rounds (tests 6260-6271; tests/memory/split_places.vu checks 2M places stay under 14 MB, 60 -> 20 MB
+Attack rounds (tests 6260-6277; tests/memory/split_places.vu checks 2M places stay under 14 MB, 60 -> 20 MB
 peak here, but reads /proc, so it runs on Linux CI only and wasn't run as a check on this Mac):
 
 - Round 1 (6260-6265): helpers over whitespace, "," and "\n" splits, an affine loop inside the helper, two
@@ -78,6 +78,22 @@ peak here, but reads /proc, so it runs on Linux CI only and wasn't run as a chec
 - Round 3 (6271): defaults filled in, a named argument, the list inside another argument of the same
   call, a helper through a function value, a helper in another module called as `util.num` (the last
   four keep the list). Found nothing.
+- Round 4 (an independent review; 6267 rewritten, 6272-6277): two findings, both fixed.
+  - **Wrong output:** a helper's name bound by a match arm (`Fn(get): return get(ps, 1)`) or by
+    `if get = opt` called the helper's version for the places, not the closure (`helper:b` where main
+    printed `closure:b3`). spl_declares listed binding forms (let, parameters, loops, closures); now any
+    node of a function carrying a helper's name, other than the name a call is made through (and a
+    parallel map's record of the function its passes call), keeps that function's lists as they were.
+    Also checked: a for-each over closures, a destructuring let, a closure's parameter.
+  - **Acceptance changed:** with the places packed, a par loop reading the list at another index than
+    its own, or passing it to a helper, was accepted where main rejects it ("split between the threads
+    of the par loop"); test 6267 had relied on that. A list named inside a par or unordered loop the
+    program wrote now keeps main's form (places as an [Int], no helper versions), so the same programs
+    are accepted and rejected with the same messages; the loops the front end makes parallel itself
+    (auto, try, pipe, a parallel map's chunks) still read packed places.
+  - Checked after: the review's 43 programs give main's output or verdict; the C of the 2059 programs
+    in bench and tests/targeted without a split in their source is main's but for the runtime's new
+    functions (13 differ beyond that: std's path in the C, and dir_basics, whose std module splits).
 
 Measured and not taken: a header byte giving the place width per split (pieces up to any length
 packed in 4 bytes when the text allowed): +7-11% instructions from the width's load and shift at each
@@ -131,6 +147,77 @@ vgolint picks one. Cost when nothing fails (x/tools copy, warm): the probe answe
 read the files, instructions within run-to-run noise; a module with a cgo package that builds pays
 about 0.1 s a run (0.04 -> 0.14 s). Measured on a machine at load 25-78, so wall times are rough.
 Not done: compile errors outside strict runs (they need every package compiled).
+## The front end's quadratic passes made linear (vu check -33 to -43%, emitting C -23 to -56%); std/re compiles 28% faster
+
+Profiles of large Vu programs (the compiler checking itself, vgolint, vlint, vtsc, vknip) and of
+their runs on public inputs (vgolint with every linter on golang.org/x/tools v0.30.0, vlint on
+@babel, react-native and @expo from npm, vtsc on rxjs and mathjax's sources) showed that the
+runtime's share of those runs is small (vlint 17%, vgolint 30%, the compiler 30-40%: allocation,
+string building, maps and copies, spread thin), and that three of the costs were the compiler's and
+the standard library's own:
+- Five rewrite passes over every function body (lfl_block, hdr_at, spl_at and vsl_at in
+  c5_build.vu, which turn split lets into streamed loops, places and views, and lsh_block, which
+  writes lines_of-style helpers in place) copied each statement's whole tree before testing whether
+  it starts their shape, and lfl_block and lsh_block rebuilt every block from copies. Each node was
+  copied once per block around it: 28% of `vu check` on vlint, in copy_node and the drops of the
+  copies. Now each tests the statement in place (split_let_cand, vsl_cand, lsh_cand: the first
+  conditions of the shapes, a superset of each pass's own test) and copies only a candidate, and a
+  block is rebuilt only when a rewrite happens.
+- cold_else (c4_stmt.vu: a chunked loop's else as a function of its own) tested each variable in
+  scope with has_word over the else's text, one pass over the text per variable, and each
+  temporary the else names with has_word over the whole function so far: 10% of emitting vlint's
+  C. Now the else's words are found once (word_set), and its temporaries and the function's are
+  each collected in one pass (temp_words).
+- std/re's DFA construction built each state's key as a list of strings joined (int_strs), 40% of a
+  compile, and looked the key up three times; vgolint compiles its linters' patterns per package
+  (33% of an all-linters run on x/tools in re.compile). The key is now built in place, looked up
+  once, and the per-symbol thread lists are reused.
+
+The C the compiler writes is unchanged: byte for byte the same for vuc.vu, vgolint, vlint, vtsc and
+vknip, the new tests, and all 86 programs of bench/llm, bench/lib and bench/workloads (so their
+binaries, outputs and instructions are too).
+
+| front end, instructions (best of 2-3) | before | after |
+|---|---|---|
+| `vu check` compiler/vuc.vu | 3.275G | 2.201G (-33%) |
+| `vu check` golint/main.vu | 8.774G | 5.898G (-33%) |
+| `vu check` ts/vlint.vu | 10.550G | 6.750G (-36%) |
+| `vu check` ts/vtsc.vu | 5.755G | 3.668G (-36%) |
+| `vu check` knip/vknip.vu | 2.664G | 1.508G (-43%) |
+| emitting C (CC=true) compiler/vuc.vu | 23.200G | 10.348G (-55%) |
+| emitting C golint/main.vu | 34.119G | 26.277G (-23%) |
+| emitting C ts/vlint.vu | 64.433G | 45.397G (-30%) |
+| emitting C ts/vtsc.vu | 34.386G | 24.687G (-28%) |
+| emitting C knip/vknip.vu | 30.296G | 13.477G (-56%) |
+
+(`vu check` with VU_AUTO_CHECK=off, so nothing comes from the incremental cache. Peak memory is the
+same, within 1%.) A body of 160 nested ifs with a 40-term statement in each: front end 0.41 s ->
+0.03 s.
+
+| std/re | before | after |
+|---|---|---|
+| 2,400 compiles of 8 patterns (case-folded words, alternations, counted repeats) | 5.530G | 4.006G (-28%) |
+| vgolint, every linter, x/tools v0.30.0, one thread (6,290 issues, the same) | 83.73G | 74.43G (-11%) |
+| vgolint, default linters (no regexes) | 8.357G | 8.353G |
+| bench/re (finditer over 4 MB, 20 patterns) | the same, every count the same | |
+
+Tried and not kept: nothing else measured paid in the runtime itself. A temporary concatenation
+passed to a string method (`s.replace(p + ".", "")`, `s.startswith(p + ".")`) is built on the heap
+and freed; building it on the stack would save about 1% of vgolint's all-linters run (vu_str_concat
+was 3.4% before the regex change, mostly state_key's), not worth a new borrowed-temporary path in the
+code generator. vu_cp_S_G (each of the 17 parallel check parts copying the checker's state) is 9% of
+a one-thread `vu check`; it buys the parallel check and stays.
+
+Attacks: tests/targeted/6200_split_rewrites_nested.vu (the four split rewrites inside nested blocks,
+after and between other statements, two in one block, one matching none; their C checked to be the
+old compiler's), 6201_split_helper_blocks.vu (helpers written in place before, after and inside
+other statements of blocks not rebuilt, a literal argument left as a call, in a while and a match
+arm), 6202_cold_else_names.vu (an outlined chunked loop naming variables whose C names are
+prefixes, suffixes and parts of each other), 6203_re_dfa_states.vu (DFAs with many states, thread
+lists that join alike, assertions, the same pattern twice; against Python's re), 6204_compile_deep_blocks.vu
+(the nested shape above, compile within 200 ms: 0.46 s before). Found nothing; tests/run_re.sh
+3102/3102 and run_re_inner.sh 3812/3812 against Python 3.12. Suites: targeted 2173/2173, TSan (CC=clang run_mt.sh) 136/136.
+
 ## CI: no repeated suites, shards by measured time, passed tests not run again
 
 A full CI run (ci.yml and gate.yml on a push) took 486 job-minutes and about 36 minutes, and the plan

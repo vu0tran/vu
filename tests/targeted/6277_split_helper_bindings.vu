@@ -1,0 +1,31 @@
+# attack: a helper's name bound by a for-each over closures, a destructuring let and a closure's parameter (each call the binding's, not a version of the helper), and a split's list passed to the helper inside an unordered loop (kept as pieces, accepted as before)
+# expect: output cxhy dy ewhx 12
+fn get(p: [Str], i: Int) -> Str:
+  return "h" + p[i]
+
+fn a1(t: Str) -> Str:
+  let ps = t.split(",")
+  var r = ""
+  for get in [fn(p: [Str], i: Int) -> Str => "c" + p[i]]:
+    r += get(ps, 0)
+  return r + get(ps, 1)
+
+fn a2(t: Str) -> Str:
+  let ps = t.split(",")
+  let (get, n) = (fn(p: [Str], i: Int) -> Str => "d" + p[i], 1)
+  return get(ps, n)
+
+fn a3(t: Str) -> Str:
+  let ps = t.split(",")
+  let f = fn(get: fn([Str], Int) -> Str) -> Str => get(["q", "w"], 1)
+  return f(fn(p: [Str], i: Int) -> Str => "e" + p[i]) + get(ps, 0)
+
+fn a4(t: Str) -> Int:
+  let ps = t.split(",")
+  var s = 0
+  unordered for i in 0..ps.len:
+    s += get(ps, i).len + ps[ps.len - 1 - i].len
+  return s
+
+fn main():
+  print("{a1("x,y" + "")} {a2("x,y" + "")} {a3("x,y" + "")} {a4("ab,c,,d" + "")}")
