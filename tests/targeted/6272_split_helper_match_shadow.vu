@@ -1,0 +1,18 @@
+# attack: a helper's name bound by a match arm (a closure in an enum's payload): the arm's call is the closure's, not a version of the helper made for the split's places
+# expect: output closure:b3 helper:x
+type H:
+  Fn(f: fn([Str], Int) -> Str)
+  No
+
+fn get(p: [Str], i: Int) -> Str:
+  return "helper:" + p[i]
+
+fn run(h: H, t: Str) -> Str:
+  let ps = t.split(",")
+  match h:
+    Fn(get): return get(ps, 1)
+    No: return get(ps, 0)
+
+fn main():
+  let h = Fn(fn(p: [Str], i: Int) -> Str => "closure:" + p[i] + "{p.len}")
+  print(run(h, "a,b,c" + "") + " " + run(No, "x,y" + ""))

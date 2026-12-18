@@ -1,0 +1,13 @@
+# attack: helpers given a split's list with defaults filled in (a version made), and calls a version can't take: a named argument, the list also inside another argument, the helper through a function value
+# expect: output 215 112 107 19
+fn get(tk: [Str], i: Int, add: Int = 100) -> Int:
+  return (int(tk[i]) else 0) + add
+
+fn main():
+  let text = "5 6 7 8"
+  let t5 = text.split()
+  let t2 = text.split()
+  let t3 = text.split()
+  let t4 = text.split()
+  let f = get
+  print("{get(t5, 2) + get(t5, 3)} {get(t2, 1, add: 1) + get(t2, 0)} {get(t3, get(t3, 0) - 103)} {f(t4, 3, 7) + t4.len}")

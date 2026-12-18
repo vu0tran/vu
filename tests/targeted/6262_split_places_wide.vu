@@ -1,0 +1,24 @@
+# attack: packed places that stop fitting (a piece of 63, 64 and 200 bytes after thousands of short ones; first piece long; a line split), read directly and by a helper, against the pieces as a list
+# expect: output 3003 63 64 200 5 3004 890 5 70 2 70 0 3 75 1
+fn rep(c: Str, n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+fn plen(tk: [Str], i: Int) -> Int:
+  return tk[i].len
+
+fn main():
+  var text = ""
+  for i in 0..3000: text += "{i} "
+  text += rep("x", 63) + " " + rep("y", 64) + " "
+  text += rep("z", 200)
+  let t = text.split()
+  var s = 0
+  for i in 0..t.len: s += t[i].len
+  let long = rep("q", 70) + " a b"
+  let u = long.split()
+  let rows = (rep("r", 70) + "\n\nabc\n" + rep("s", 75) + "\nend").split("\n")
+  let src = rep("w", 70) + ",,abc," + rep("v", 75) + ",e"
+  let parts = src.split(",")
+  print("{t.len} {t[3000].len} {plen(t, 3001)} {plen(t, 3002)} {t[2999].len + t[0].len} {plen(t, 0) + plen(t, 2999) + 2999} {(s - 63 - 64 - 200) % 1000 + 0} {parts.len + 0} {plen(parts, 0)} {u.len - 1} {u[0].len} {plen(parts, 1)} {parts[2].len} {plen(parts, 3)} {plen(parts, 4)}")

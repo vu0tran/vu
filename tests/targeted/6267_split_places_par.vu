@@ -1,0 +1,23 @@
+# attack: places read on many threads: a par loop reading a split's list at its own index (places kept as an [Int], as before), and loops the compiler may run in parallel reading another split's packed places through a helper, the results summed in order
+# expect: output 200000 39999800000 6666500001 99999500000
+fn num(tk: [Str], i: Int) -> Int:
+  return int(tk[i]) else 0
+
+fn main():
+  var text = ""
+  for i in 0..200000: text += "{i} "
+  let t = text.split()
+  let u = text.split()
+  var out = [0] * t.len
+  par for i in 0..t.len:
+    out[i] = (int(t[i]) else 0) * 2
+  var s = 0
+  for x in out: s += x
+  var q = 0
+  for k in 0..u.len / 3:
+    q += num(u, 3 * k + 1)
+  var r: [Int] = []
+  for i in 0..u.len: r.push(num(u, i) * 5 % 1000003)
+  var rs = 0
+  for x in r: rs += x
+  print("{t.len} {s} {q} {rs}")

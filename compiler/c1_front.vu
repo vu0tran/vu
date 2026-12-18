@@ -99,6 +99,9 @@ fn lnc(line: Int) -> Str:
 # Only names from modules start with a letter and contain '__', and the first '__' ends the module's
 # name (geo.__helper).
 fn disp(name: Str) -> Str:
+  # (a helper's version for a split's places, spl_inline in c5_build.vu: shown as the helper)
+  let sm = find_sub(name, "__spl_", 0)
+  if sm > 0: return disp(name[0..sm])
   let om = op_mark(name)
   if om >= 0:
     let rest = name[om + 6..name.len]

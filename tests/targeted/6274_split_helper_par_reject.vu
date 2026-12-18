@@ -1,0 +1,24 @@
+# attack: a split's list passed to a helper inside a par loop: rejected as on a list kept as pieces (the places neither packed nor passed to a version of the helper)
+# expect: reject 'ps' is split between the threads of the par loop on line 15
+fn num(p: [Str], i: Int) -> Int:
+  return int(p[i]) else -1
+
+fn wsum(p: [Str], a: Int, b: Int) -> Int:
+  var s = 0
+  for i in a..b: s += p[i].len
+  return s
+
+fn run(t: Str) -> Int:
+  let ps = t.split()
+  var out: [Int] = []
+  for i in 0..ps.len: out.push(0)
+  par for i in 0..ps.len:
+    out[i] = ps[i].len + num(ps, i)
+  var s = 0
+  for x in out: s += x
+  return s
+
+fn main():
+  var t = ""
+  for i in 0..3000: t += "{i * 37 % 1000}  " + ("\n" if i % 7 == 0 else "\t")
+  print("{run(t)}")
