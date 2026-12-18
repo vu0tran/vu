@@ -93,8 +93,83 @@ scheduling depends on runtime measurements.
 When a range loop pushes onto a local Int list, resets a local sum to zero and adds each
 element in order, the compiler can reuse the previous prefix. Only new entries need checked
 addition. The first sum includes preexisting elements. Other mutations or references in the
-outer loop disable this transformation. Set `VU_WORKLOAD=off` at build time to compare
-without this optimization and the single-use split optimization.
+outer loop disable this transformation.
+
+**Only the fields you read.** In an optimized build, a function like
+
+```vu
+fn status(line: Str) -> Str:
+  let fields = line.split("|")
+  if fields.len < 3: return "missing"
+  return fields[2]
+```
+
+can stop at the third field. Testing `fields.len == 3` needs a fourth field to tell
+whether the record continues. An exact length, a dynamic index or a use of the whole
+list keeps the complete split. The same rules apply to whitespace. Empty separators
+and out-of-range indices retain their errors. Comparing `s.lower()` with another
+string can compare the mapped bytes directly, including case mappings that expand
+one character into several. A series of literal string guards that leave the block
+can share a switch. Even when two guards contain the same word, the first match wins.
+
+**Pure calls inside loops.** If a function such as `fn key(s: Str) -> Str` returns
+`s.lower().replace("-", "_")` with no visible effects, a loop can reuse its result
+for unchanged arguments. The first evaluation stays where the source calls it.
+A skipped branch or a loop with no iterations does no work. Repeated calls on a
+loop variable can share a result within one iteration. A string kept beyond that
+iteration has its own storage.
+
+This also works for direct string operations such as `query.lower()`,
+`text.find(needle)` and `text.replace(old, new)` when the receiver and
+arguments stay fixed. Changing the text or passing it by mutable reference
+prevents reuse. In an automatically parallelized loop, each chunk can
+compute a string operation or a short predicate privately on first use.
+A worker that skips the call does no work for it.
+
+For a small dictionary, a loop such as
+`for i in 0..ids.len: total += score(names[ids[i]])` can reuse a
+pure helper's result by index. This also works with `names[i % names.len]`.
+The list and any other arguments must stay fixed. The first access still
+checks the index and evaluates the call where it appears. A chunk keeps
+a bounded table of scalar results. Larger dictionaries and short loops
+use ordinary calls.
+
+For example, a lexer can write
+
+```vu
+fn in_name(c: Byte) -> Bool:
+  return ('a' <= c and c <= 'z') or ('A' <= c and c <= 'Z') or ('0' <= c and c <= '9') or c == '_'
+
+fn name_end(s: Str, start: Int) -> Int:
+  var i = start
+  while i < s.len and in_name(s[i]): i += 1
+  return i
+```
+
+Vu can turn a group of literal comparisons on one byte into a small
+lookup table, even when written directly in the loop or split among
+pure helpers. For a short identifier the loop tests individual bytes.
+For a long one it can test 16 at once. It stops at the first mismatch.
+The compiler also recognizes a byte offset within a guarded interval,
+such as adding 32 from `'A'` through `'Z'`, when the result always fits
+in a Byte. Bounds errors and effects still occur in source order.
+
+When an owned local string is last used in `let folded = names.lower()`
+or `let caps = names.upper()`, Vu can reuse the buffer. A change in byte
+width switches to the general case converter for the remaining text.
+
+Temporary lists initialized with a repeated scalar can reuse their buffer
+if they stay local. Every element is initialized again.
+
+**A page of sorted results.** Sorting by a numeric key and reading only
+`for i in offset..min(offset + 50, rows.len)` can select the first
+`offset + 50` rows in stable order. The offset must be fixed, the rows copyable,
+and the page the only reader of elements. The list length stays the same.
+A large or late page uses the ordinary full sort. Checked arithmetic in the
+loop header still runs only when the loop is reached.
+
+Set `VU_WORKLOAD=off` at build time to compare without these compiler rewrites.
+Runtime string search and the C compiler's own optimizations remain active.
 
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
@@ -751,6 +826,8 @@ let counts = from_json(text, {Str: [Int]}) else {}
 - A struct is an object with its fields in order. A field that is missing is an error unless
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
   twice must be valid both times, and the last one is kept.
+  The decoder can predict a repeated field order even across indentation.
+  It checks the complete key and colon before using a prediction.
 - An enum variant without fields is a string (`"Dot"`); one with fields is an object with one
   key: `{"Rect": {"w": 2, "h": 3}}`. Variants are named without their module.
 - `nil` is `null`. A Float that is infinite or NaN is written as `null`; reading a number too
@@ -1851,6 +1928,24 @@ require the full sort. A loop that groups or counts distinct Int keys
 in a fresh map can use a temporary array when the keys are clustered.
 Map iteration still follows first insertion order.
 
+When a loop fills a fresh list of numeric records and only a small
+sorted prefix is needed, the compiler can keep just the best rows as
+they arrive. A loop that only groups the rows can update the groups
+directly. When many Int keys lie in a small range, Vu can pack running
+sums into two bytes each. If later code only reads the number of groups
+and iterates over them, the sums can stay packed. For widely spaced keys,
+Vu can keep a signed 48-bit key and a small sum in one word. Reads still
+return ordinary Int values in first insertion order. An outlier, a long
+probe or a full table switches to the ordinary map before processing that
+row. Changing the map or passing it on requires ordinary entries.
+Vu can fetch upcoming sparse buckets in advance. On Linux it can also
+ask for large pages for the biggest temporary tables.
+If a set of Int keys is only counted, Vu can use a bitmap
+and count sparse keys in separate partitions. The producer still runs
+once, in order. Checked sums still report overflow after the producer
+has finished. Reading other rows, asking for the original list length,
+or observing the map's entries can require more storage.
+
 Ordinary loops can also use a SIMD shuffle for a 16-byte lookup table,
 share string map entry indices across repeated grouping passes, build a
 temporary adjacency list in a single edge buffer for a final read-only walk,
@@ -2125,6 +2220,11 @@ if "ab" in s: ...          # whether s contains "ab"
 s.is_utf8()                # whether s is valid UTF-8
 ```
 
+- When only the length is needed, Vu can count characters for
+  `s.chars().len` and `s.codes().len` without making a list.
+  `s.hex().len` takes twice the byte length. A test like
+  `s.count(part) > 0` can stop after the first match. An empty
+  pattern always matches, even in an empty string.
 - Bytes that aren't UTF-8 are read as Python's `decode(errors="replace")` reads them: each bad
   stretch is one character, U+FFFD in `chars()`, counted once by `char_count()`; `upper()` and
   `lower()` leave them as they are. `ord` of such a string, of `""` or of more than one character
@@ -2224,21 +2324,39 @@ vu new api NAME             # a JSON API on PostgreSQL with accounts and session
 vu lsp                      # a language server for editors (diagnostics, formatting, hover, definition, completion)
 ```
 
-Plain `vu run` starts with a quick build. For a script containing a loop,
-a successful cached run taking at least one second of wall time promotes
-later invocations to the optimized build. The hint is local to the run cache
-and the main source text. Dependencies still go through normal compilation
-and cache validation. Each invocation runs the program once. Use `--debug`
-to keep quick-build panic traces, or `--release` to optimize immediately.
+Plain `vu run` starts with a quick build. A successful execution taking
+at least a second of wall time can promote the next run to an optimized
+build. Waiting for I/O counts. Editing the main source clears the hint.
+Use `--debug` for quick-build panic traces or `--release` to optimize
+immediately.
 
-`vu run` keeps each program's binary (in `$XDG_CACHE_HOME/vu/run`, or `~/.cache/vu/run`), so running
-it again, unchanged and with the same options, starts it without the C compiler: a script that
-takes 234 ms the first time takes 9 ms after (measured on Linux x86-64). A change to the program or
-a module it imports builds it again. It keeps the 64 programs used last and forgets one whose file
-is gone; `VU_RUN_CACHE=off` builds every time.
+For an ordinary native script, three steady cached optimized runs with
+the same arguments and median time at least 250 ms can trigger a trial.
+Vu can measure repeated pure calls, use compiler counters for a
+single-threaded program, or try the system allocator. Each `vu run` runs
+the program once. A trial may cost extra compilation and execution time.
+A new executable gets one warm-up invocation and three timed invocations,
+all requested by the caller. A steady median more than 5% faster wins.
+This is a heuristic. The same arguments can read different data.
 
-Quick builds (`vu run`, `vu build --debug`) use clang when it's installed and `CC` isn't set: it
-compiles Vu's C about 3 times as fast as gcc. A build of a big program (more than about 6,000 lines
+The run cache keeps up to 64 programs in `$XDG_CACHE_HOME/vu/run` or
+`~/.cache/vu/run`. Vu checks a cached executable against its digest.
+`vu run -o NAME FILE.vu` creates a separate executable at NAME even on
+a cache hit. A bare output name runs from the current directory.
+Tuning stores an argument digest, timings and native
+executables. Counter and memo profiles use a temporary directory. A plain
+`vu build` can copy a verified winner or reuse a previous build from
+the adjacent `build` cache. It does not run your program to optimize it.
+The generated C, options, host CPU and compiler version must match.
+Custom compilers, external C, package manifests, split builds and
+instrumented builds bypass this tuning. `VU_RUN_CACHE=off` disables
+both automatic caches. An explicit `VU_CACHE` selects a separate cache.
+Explicit `--pgo` and `--memo-train` still run the training commands you
+supply.
+
+Quick builds (`vu run`, `vu build --debug`) prefer clang when available unless
+`CC` is set or the build needs another toolchain. Parallel loops using Vu's
+thread pool can use clang without OpenMP. A build of a big program (more than about 6,000 lines
 of C in its functions) is split: its functions are compiled as several C files, as many at once as
 there are cores, and each one's object file is kept (in `~/.cache/vu/parts`), so a rebuild after an
 edit compiles only the part that changed. On a 20,000-line program, an edit and `vu run` takes
@@ -2253,9 +2371,21 @@ table of their own when a panic reports one), except in a `--debug` build, whose
 needs every function's real lines. The functions edited lately (up to 8) go in a small part of their
 own, so editing the same function again compiles only that part. `VU_SPLIT=off` builds one C file;
 `VU_SPLIT=always` splits any program.
-A program built as one file with clang reads the system headers from a precompiled header made once
-per set of C compiler options (in `~/.cache/vu/pch`, at most 8): the same binary, about 0.06 s less per
-build. `VU_SYS_PCH=off` goes without.
+For single-file builds, Clang can reuse a precompiled copy of the
+system headers and the matching part of the Vu runtime. Changing a
+runtime define or compiler option selects a different header. Clang
+sanitizer builds reuse just the system headers. The cache normally
+keeps up to eight headers under `$XDG_CACHE_HOME/vu/pch` or
+`~/.cache/vu/pch`. On GitHub Actions with `VU_CACHE`, Clang and GCC
+can keep headers in the runner's temporary directory for that job.
+The Linux ARM64 cross-compiler uses a separate header keyed by its own
+driver and options.
+The generated C still builds independently.
+
+On a large GCC debug build the compiler can group small modules into
+fewer parts. When at least eight parts need rebuilding, GCC can also precompile
+their common header privately for that build. If that fails, the parts use the
+ordinary header. `VU_SYS_PCH=off` disables precompiled headers for single-file builds.
 
 - **`vu fmt`**: blocks indented 2 spaces per level, one space around binary operators and after
   commas and colons, none inside brackets or before a call's `(`, and runs of blank lines down to

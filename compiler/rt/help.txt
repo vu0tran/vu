@@ -15,7 +15,9 @@ Usage:
   vu run [--release] [--json] FILE.vu [ARGS...]
       quick build (-O1, or -O0 for a program past 3,000 lines of C functions; VU_QUICK_OPT=0 or 1
       picks one), then run it with ARGS; --release builds optimized first.
-      A slow cached run of a loop-based script can promote later runs to an optimized build.
+      A slow plain run can promote the next run to an optimized build. Repeated slow runs with
+      the same arguments may try guided optimization, memoization or the system allocator.
+      Each invocation runs your program once. Trials can add compilation and profiling time.
       A panic prints the chain of calls that led to it (in quick builds).
       The binary is kept (in ~/.cache/vu/run), so the same program runs again without building;
       VU_RUN_CACHE=off builds every time. A script can start with: #!/usr/bin/env -S vu run
@@ -23,7 +25,9 @@ Usage:
       compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed
       (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).
   vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS]
-      optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
+      optimized binary (-O3). Plain native builds can reuse verified cached builds and measured
+      winners from vu run without executing your program. VU_RUN_CACHE=off disables automatic caches.
+      --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
       kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same
       build again is a hard link to it (a copy on another volume; -o's file is replaced, not
       written into). --static links every library in

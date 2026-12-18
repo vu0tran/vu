@@ -1,0 +1,20 @@
+# attack: a function-valued field with a built-in name must keep its own length
+# expect: output 8
+type Fields:
+  codes: fn() -> [Int]
+  chars: fn() -> [Str]
+  hex: fn() -> Str
+
+fn codes1() -> [Int]:
+  return [99]
+
+fn chars1() -> [Str]:
+  return ["abc", "q"]
+
+fn hex1() -> Str:
+  return "hello"
+
+fn main():
+  let f = Fields(codes1, chars1, hex1)
+  let n = f.codes().len + f.chars().len + f.hex().len
+  print("{n}")

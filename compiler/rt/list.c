@@ -113,6 +113,19 @@ static inline __attribute__((always_inline)) void vu_pushl_@@M@@(@@L@@ *l, @@E@@
     if (l->len == l->cap) { @@L@@ g = *l; vu_grow_@@M@@(&g); *l = g; }
     l->data[l->len++] = v;
 }
+/* A scalar repeated into private scratch space. The caller has proved
+   this list does not escape. Even a reused buffer is filled from scratch. */
+static inline @@L@@ vu_refill_@@M@@(@@L@@ *spare, @@E@@ value, int64_t n, int line) {
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)))
+        vu_fail(line, "list of 1 x %lld elements is too large", (long long)n);
+    if (n < 0) n = 0;
+    @@L@@ r = *spare;
+    *spare = (@@L@@){0};
+    if (n > r.cap) vu_reserve_@@M@@(&r, n, line);
+    for (int64_t i = 0; i < n; ++i) r.data[i] = value;
+    r.len = n;
+    return r;
+}
 static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
     @@L@@ r = {0};
     if (n > 0 && src.len > 0) {

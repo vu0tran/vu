@@ -742,6 +742,9 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  if g.row_push.len > 0 and e.id in g.row_push:
+    let sink = replace_all(g.row_push[e.id], "@LIST@", p.code)
+    return CT("({{ " + ct(g, inner_of(p.ty)) + " vu_row = " + code + "; " + sink + " }})", "~void")
   if p.is_name and g.vars[p.root].nlw != "":
     # (an [Int] kept narrow: the push returns its width, which a value that doesn't fit changes)
     let w = nl_wv(g, p.root)
@@ -1866,35 +1869,53 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "swap": return b_swap(&g, e)
   return die_ct(g, e.line, "internal error: unknown built-in " + n)
 
+# Compact split pieces. With a proven bound, read exactly the prefix
+# needed by the caller and use a small local array when the frame permits.
+fn span_split(var g: G, e: Node, n: Str, buf: Str, limit: Int) -> CT:
+  let tp = place(&g, e.kids[1].kids[0])
+  if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
+  if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
+  read_check(g, tp, e.line)
+  let ns = 2 if n == "spans__make" else 3
+  var before = ""
+  var after = ""
+  var sep = "NULL"
+  if e.kids.len > ns:
+    let sv = value(&g, e.kids[e.kids.len - 1].kids[0], "Str")
+    let sn = tmp(&g)
+    before = "vu_str " + sn + " = " + sv.code + "; "
+    after = "drop_Str(&" + sn + "); "
+    sep = "&" + sn
+  if n == "spans__hi":
+    let x = value(&g, e.kids[2].kids[0], "Int")
+    let call = "vu_span_hi(&(" + tp.code + "), " + sep + ", " + x.code + ")"
+    if sep == "NULL": return CT(call, "Int")
+    let end = tmp(&g)
+    return CT("({{ " + before + "int64_t " + end + " = " + call + "; " + after + end + "; }})", "Int")
+  let lt = reg(&g, "[Int]")
+  let r = tmp(&g)
+  var test = ""
+  if limit > 0:
+    test = r + ".len < {limit} && "
+    split_note(&g, e.line, limit)
+  var init = "{{0}}"
+  let item = "vu_span_pack(" + r + "s, " + r + "c)"
+  var append = "vu_push_" + mg(g, lt) + "(&" + r + ", " + item + "); "
+  if buf != "":
+    init = "{{ " + buf + ", 0, {limit} }}"
+    append = buf + "[" + r + ".len++] = " + item + "; "
+  var pos = "vu_wsit " + r + "p = VU_WSIT_INIT; "
+  var step = "vu_ws_next(&" + r + "p, " + r + "s, &" + r + "c)"
+  if sep != "NULL":
+    pos = "int64_t " + r + "p = 0; "
+    step = "vu_split_view(" + r + "s, " + sep + ", &" + r + "p, &" + r + "c, {lnc(e.line)})"
+  return CT("({{ " + before + ct(g, lt) + " " + r + " = " + init + "; vu_str *" + r + "s = &(" + tp.code + "); " + pos + "vu_str " + r + "c; while (" + test + step + ") " + append + after + r + "; }})", lt)
+
 # A parallel map's pieces (parmap_wrap in c1_front.vu; vu_pm_* in the runtime).
 fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
   # (a split's pieces as their places in the text: spl_inline in c5_build.vu, vu_span_* in the runtime)
-  if n == "spans__make" or n == "spans__hi":
-    let tp = place(&g, e.kids[1].kids[0])
-    # (the messages the split as written gave: a helper's, written in place, as at its call)
-    if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
-    if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
-    read_check(g, tp, e.line)
-    let last = e.kids.len - 1
-    var sep = "NULL"
-    let ns = 2 if n == "spans__make" else 3
-    if e.kids.len > ns:
-      let sv = value(&g, e.kids[last].kids[0], "Str")
-      let sn = tmp(&g)
-      sep = sn
-      if n == "spans__hi":
-        let x = value(&g, e.kids[2].kids[0], "Int")
-        return CT("({{ vu_str " + sn + " = " + sv.code + "; int64_t " + sn + "h = vu_span_hi(&(" + tp.code + "), &" + sn + ", " + x.code + "); drop_Str(&" + sn + "); " + sn + "h; }})", "Int")
-      let lt = reg(&g, "[Int]")
-      let r = tmp(&g)
-      return CT("({{ vu_str " + sn + " = " + sv.code + "; " + ct(g, lt) + " " + r + " = {{0}}; vu_str *" + r + "s = &(" + tp.code + "); int64_t " + r + "p = 0; vu_str " + r + "c; while (vu_split_view(" + r + "s, &" + sn + ", &" + r + "p, &" + r + "c, {lnc(e.line)})) vu_push_" + mg(g, lt) + "(&" + r + ", vu_span_pack(" + r + "s, " + r + "c)); drop_Str(&" + sn + "); " + r + "; }})", lt)
-    if n == "spans__hi":
-      let x = value(&g, e.kids[2].kids[0], "Int")
-      return CT("vu_span_hi(&(" + tp.code + "), NULL, " + x.code + ")", "Int")
-    let lt = reg(&g, "[Int]")
-    let r = tmp(&g)
-    return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; vu_str *" + r + "s = &(" + tp.code + "); vu_wsit " + r + "p = VU_WSIT_INIT; vu_str " + r + "c; while (vu_ws_next(&" + r + "p, " + r + "s, &" + r + "c)) vu_push_" + mg(g, lt) + "(&" + r + ", vu_span_pack(" + r + "s, " + r + "c)); " + r + "; }})", lt)
+  if n == "spans__make" or n == "spans__hi": return span_split(&g, e, n, "", 0)
   if n == "spans__lo":
     let x = value(&g, e.kids[1].kids[0], "Int")
     return CT("vu_span_lo(" + x.code + ")", "Int")
@@ -2315,6 +2336,8 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
       return CT("({{ vu_fn " + fv + " = " + code + "; (void)" + fv + "; vu_sort_key_strf((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), " + off + ", " + rev + "); }})", "~void")
   var sorter = "vu_sort_key_num"
   if f.ret != "Str" and e.id in g.sort_keep and is_copy(g, et):
+    if g.sort_keep[e.id].startswith("vu_page_end("):
+      opt_note(&g, e.line, "sort a bounded page while preserving the list length")
     sorter = "vu_sort_prefix"
     return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ", {g.sort_keep[e.id]});" + drop + " }})", "~void")
   if f.ret == "Str": sorter = "vu_sort_key_str"
@@ -2437,7 +2460,7 @@ fn float_method(var g: G, e: Node) -> CT:
 fn is_text_method(n: Str) -> Bool:
   return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "rfind" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
 
-fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
+fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   let name = e.kids[0].name
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   let na = nargs_of(e)
@@ -2453,6 +2476,7 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
   let tm = e.kids[0].name
+  if count_only and tm == "chars": slice_view_ok(&g, recv, e)
   if name == "count" and recv.k == "slice" and long_fixed(g, recv.kids[0]) and fixed_text(g, e.kids[1].kids[0]) and fixed_text_of(g, e.kids[1].kids[0]).len == 1: return count_rank(&g, e, recv)
   if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
@@ -2467,8 +2491,12 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
       var up = "1"
       if name == "lower": up = "0"
       if b.mode == 3: return CT("vu_case_take(" + b.gcode + ", " + up + ")", "Str")
+      if g.case_last != 0 and g.case_last == e.id and g.probing == 0 and b.mode == 1 and b.p.ok and b.p.is_name:
+        opt_note(&g, e.line, "reuse an owned string at its last case conversion")
+        return CT("vu_case_take(" + move_place(&g, b.p, e.line) + ", " + up + ")", "Str")
       code = "vu_case(&(" + rc + "), " + up + ")"
-    elif name == "char_count":
+    elif name == "char_count" or (count_only and (name == "chars" or name == "codes")):
+      if count_only: opt_note(&g, e.line, "count characters without building the " + name + " list")
       code = "vu_char_count(&(" + rc + "))"
       ty = "Int"
     elif is_class_method(name):
@@ -2478,6 +2506,10 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
     elif name == "is_utf8":
       code = "vu_is_utf8(&(" + rc + "))"
       ty = "Bool"
+    elif name == "hex" and count_only:
+      opt_note(&g, e.line, "measure hex output without encoding it")
+      code = "vu_mul(vu_len((" + rc + ").len), 2, {lnc(e.line)})"
+      ty = "Int"
     elif name == "hex":
       g.uses_crypto = true
       code = "vu_hex(&(" + rc + "))"
@@ -2507,6 +2539,7 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
     return bw_end(&g, recv, b, inner.code, inner.ty)
   if want == 1:
     var call = "vu_str_" + name + "(&(" + rc + "), &(" + ab.code + "))"
+    if find_only: call = "vu_str_find(&(" + rc + "), &(" + ab.code + "))"
     if name == "count" and e.id in g.delta_counts:
       call = "vu_delta_count(&" + g.delta_counts[e.id] + ", &(" + rc + "), &(" + ab.code + "))"
     if name == "find" and long_fixed(g, recv): call = find_ix_code(&g, rc, ab.code, "0")
@@ -2655,7 +2688,7 @@ fn split_at_code(var g: G, rc: Str, sep: Str, index_code: Str, line: Int, index_
 
 fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int, literal_args: Str) -> CT:
   let name = e.kids[0].name
-  if is_text_method(name): return text_method(&g, e, count_only)
+  if is_text_method(name): return text_method(&g, e, count_only, false)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   var usage = ""
@@ -3133,7 +3166,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       let token = "\"" + fs[i].name + "\":"
       paths.push("case {i}: if (left >= {token.len} && !memcmp(p, " + cstr(token) + ", {token.len})) {{ field = {i}; j->p = p + {token.len}; }} break;")
     decl.push("unsigned char *pred = " + find + "_pred;")
-    dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
+    dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; p = vu_jindent(p, j->end); int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
   return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views

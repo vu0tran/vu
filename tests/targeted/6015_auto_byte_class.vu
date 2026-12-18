@@ -1,0 +1,35 @@
+# attack: compare a scalar table with its vector form in all 16 lanes, including 0, 127 and the upper half
+# expect: output 1678 26318 10874 14522
+fn part(x: Byte) -> Bool:
+  if x == 0 or x == 127: return true
+  return ('0' <= x and x <= '9') or ('A' <= x and x <= 'F') or ('a' <= x and x <= 'f')
+
+fn wide(y: Byte) -> Bool:
+  if y >= 128: return true
+  return (47 < y and 57 >= y) or (65 <= y and y < 71) or (not (y < 97 or y > 102)) or y == 0 or y == 127
+
+fn first(data: [Byte]) -> Int:
+  for i in 0..data.len:
+    if not part(data[i]): return i
+  return data.len
+
+fn end(s: Str) -> Int:
+  var i = 0
+  while i < s.len and wide(s[i]): i += 1
+  return i
+
+fn main():
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  var data = ['4'] * 68
+  for x in 0..256:
+    if part(byte(x)): a += x + 1
+    if wide(byte(x)): b += x + 1
+    let k = 32 + x % 16
+    data[k] = byte(x)
+    c += first(data)
+    d += end(str(data))
+    data[k] = '4'
+  print("{a} {b} {c} {d}")

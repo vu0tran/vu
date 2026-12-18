@@ -1,0 +1,25 @@
+# attack: all sparse keys collide in one partition, duplicates cross blocks, and bitmap keys mix with outliers
+# expect: output 70001 1 1027 140000
+type Entry:
+  k: Int
+
+fn next(var count: Int, mode: Int) -> Entry:
+  let i = count
+  count += 1
+  if mode == 0:
+    let mix = (i % 70001 + 1) *% -1018231460777725123
+    return Entry(mix ^ (mix >>> 32))
+  if mode == 1: return Entry((-9223372036854775807 - 1))
+  if mode == 2: return Entry(i % 911 if i % 7 != 0 else 9223372036854775807 - i % 812)
+  return Entry(i *% -7046029254386353131)
+
+fn cardinality(mode: Int) -> Int:
+  var count = 0
+  var rows: [Entry] = []
+  for i in 0..140000: rows.push(next(&count, mode))
+  var found: {Int: Bool} = {}
+  for r in rows: found[r.k] = true
+  return found.len
+
+fn main():
+  print("{cardinality(0)} {cardinality(1)} {cardinality(2)} {cardinality(3)}")

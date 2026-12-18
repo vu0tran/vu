@@ -7,6 +7,475 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Skip unused text results
+
+For `s.chars().len` and `s.codes().len`, count directly using the
+same UTF-8 decoder. For `s.hex().len`, double the byte length with
+checked arithmetic. Keep receiver evaluation and borrowing in place.
+When an integer literal comparison only asks if a string contains
+another, `s.count(part) > 0` and equivalent spellings use the first
+match. Exact counts still scan for every occurrence.
+
+In 11 alternating rounds against `d3a2d06de` on an M1 Max, varying
+the starting byte on a 1,920-byte UTF-8 path, 4,500 calls to
+`chars().len` went from 65.98 to 5.15 ms. For 24,000 calls,
+`codes().len` took 45.54 vs 16.98 ms and `hex().len` took 41.93 vs
+2.81 ms. In 180,000 presence checks on 8 KiB strings with one worker,
+a match usually at the start took 47.96 vs 4.70 ms, one usually at
+the end 46.74 vs 35.77 ms, and no match 46.63 vs 35.84 ms. Times
+include process startup. All checksums agreed.
+
+Round one tested temporary inputs with effects, slices inside UTF-8,
+out-of-bounds reads, function-valued fields, empty needles, overlapping
+matches and comparisons in both orders. The four tests passed in
+eight configurations, including GCC 14 and both sanitizer builds.
+Round two compared 81,536 strings against Python and the previous
+compiler, including all two-byte strings. No differences appeared.
+The CLI check for loop explanations still expected a pure Byte
+offset to run one byte at a time. Require that it alone qualifies
+among the calls in test 1621 and keep the checks on both mutations.
+
+## Combining the distinct-count passes
+
+Count keys while producing rows when possible. When a list already
+exists, keep the size-only pass from main. Never count a second time
+on the empty list left by a folded producer. In the first round,
+optimized builds of six invalid programs accepted a moved input, an
+immutable output or a duplicate binding that a plain check rejected.
+Check the original loop before discarding its generated C. A second
+round matched the diagnostics on all six cases and preserved the two
+valid controls. In 13 rotating rounds on an M1 Max, counting dense
+keys over three million generated rows took 7.25 ms against 15.17 ms
+on `cb5abf2f6`. With scattered keys it took 18.39 vs 22.96 ms.
+
+The last full main CI run for that revision compiled the same seed
+seven times on ARM64. On main pushes the regular matrix job can
+prepare it once, in parallel with the gate's x86-64 bootstrap.
+Each job still builds locally on a cache miss. Pull request plans
+and custom ARM runner configurations keep their usual runner.
+
+## Pure byte tests and indented JSON
+
+Recognize a guarded constant shift of a Byte when neither endpoint can
+overflow. Follow short, single-return Boolean helpers applied to the
+same byte, up to four calls deep and 256 nodes. A group of at least
+six literal comparisons with a uniform answer for bytes 128 through
+255 can use a 16-byte table. The low nibble selects a column and the
+high nibble selects a bit. This works on a single byte, with SSSE3 or
+NEON shuffles in a scan, and with a portable fallback. Repeated tests
+of the same local or indexed byte can qualify directly. Inline short
+byte comparison loops at their call sites so literal lengths stay
+visible to the C optimizer.
+
+For typed JSON, look past indentation while trying the predicted field.
+Keep the original cursor until the key and colon match. Check for an
+opening quote before forming the pointer to the first key byte.
+
+On an M1 Max against `6d1811821`, the ordinary tokenizer went from
+95.46 to 84.85 ms in 17 rounds. Decoding 20,000 indented orders went
+from 111.88 to 99.78 ms in 15 rounds. Compact JSON and the full Go
+linter showed no clear change. See [the measurements](bench/automatic/README.md)
+for inputs, variants and the separate HTTP component test. The HTTP
+harness can also compare two compiler revisions and a locked Rust
+implementation. It rejects bad replies, socket errors and failed runs.
+
+* Round one tried malformed, truncated and rearranged JSON, aliases,
+  guards, mutation, overflow and underrun. The key reader could form
+  a pointer past one-past-end on a truncated object. The test driver
+  also treated a leading minus sign in a panic message as a grep option.
+* Round two found GCC warnings on comparisons with the ends of the
+  Byte range and a macOS redefinition of MSG_NOSIGNAL. Preserve both
+  operands' evaluation even for a comparison with a known result.
+* Round three tested nested predicates, different arguments, recursion,
+  non-ASCII bytes and short runs. Starting vector work after two
+  matches hurt short identifiers. Check the first 16 positions
+  individually in bounded loops whose first mismatch exits. Also
+  discard local read aliases when leaving a block. A local hiding a
+  constant had made an existing scan return 32 and 16 instead of
+  zero on both inputs.
+* Round four repeated the attacks with the fixes. All 93 selected
+  tests and 22 workload checks passed. GCC 14 accepted 25 emitted C
+  files with warnings as errors. Native, debug and sanitizer comparisons
+  agreed on 31,163 JSON documents and 82,400 scanner inputs, including
+  all 65,536 byte pairs. No further discrepancies appeared.
+
+## Cold starts and WebAssembly checks on Actions
+
+On standard Linux Actions runners with no explicit CC, bootstrap the
+seed with Clang at -O1 when available. Leave the user's program flags
+alone. In a [runner comparison](https://github.com/vu0tran/vu/actions/runs/50176066448)
+the seed build took 33.06 instead of 47.66 seconds on x86-64 and
+40.15 instead of 69.16 on ARM64. Checking the compiler and emitting C
+for vgolint also took less time. All five configurations emitted the
+same C. The bootstrap fixture checks the default and explicit choices.
+
+Resolve Zig once, overlap WebAssembly builds with running completed
+programs, and use up to four independent stores to compare native and
+WebAssembly diagnostics. Report in input order. In that trial, 4,462
+comparisons took 16.76 instead of 27.87 seconds. A sample of 148
+programs took 31.12 instead of 51.13 seconds with identical results.
+Both intentional failures were caught.
+
+## Pure calls over indexed strings
+
+In an innermost range loop, `classify(names[ids[i]])` or
+`score(names[i % names.len], key)` can use a small table of results
+private to the loop or worker chunk. Only inferred pure calls returning
+a scalar qualify. The list and the other arguments must stay unchanged.
+Evaluate the index once, then call and check on the first use. Limit
+storage to two tables of 64 entries each. Index 64 and above takes the
+normal path. Calls with effects and writes through aliases stay in order.
+
+The first trial added a check on every pass. Classifying file names by
+suffix over 1.6 million indirect indices with one worker and 64 names
+went from 19.86 to 1.63 ms. With 65,536 names it went from 22.70 to
+23.92 ms. Choose the loop before it starts, requiring at least 128
+iterations and at most 128 names. In 17 rotating rounds against the
+compiler at `5e84c79ef`, the corresponding medians were 19.15 and
+1.56 ms, then 22.55 and 22.59 ms. At the default worker count a
+longer run with 6.4 million indices and 65,536 names took 11.63 and
+11.68 ms in 29 rounds. These are local loop timings on an M1 Max.
+The compiler also tried a faster copy for lists of plain values.
+Both C compilers already emitted equivalent instructions, so that
+experiment was dropped.
+
+Use a local string's last call to `lower` or `upper` in a new binding
+to transfer the owned buffer. The first attempt missed a named string
+because the compiler had taken its address to borrow it. Emitted C
+now shows the transfer in Mosaic's index preparation. Continue in place
+for equal-width Unicode mappings, handing off the original suffix at
+the first change of width.
+
+On a synthetic index of 120,000 Mosaic items, 21 alternating rounds
+of search preparation took 5.46 ms before the buffer transfer, 5.52 ms
+with just the transfer and 5.20 ms with equal-width Unicode handling.
+The category loop varied from 0.46 to 0.50 ms and listing rows stayed
+near 3.24 ms. These times exclude the filesystem scan.
+
+Round one exercised dictionary and iteration cutoffs, indirect bounds
+failures, mutable arguments, output, a skipped failing call, multiple
+result types, Unicode and retained strings. Ten new tests passed.
+Round two compared the in-place and ordinary case functions in 2,355,202
+calls covering every Unicode scalar, every two-byte string and empty
+input in both directions. The strict Apple Clang audit also flagged
+two old warnings. Initialize the thread-local storage probe and copy
+the directory name and file name using their known lengths. The
+comparison then passed under Clang ASan/UBSan and GCC 14 with no
+further differences or warnings.
+
+## Sparse group sums
+
+Compute home positions in batches of up to 256, fetching up to 64
+ahead. Overlap sparse reads with the next 48 entries in insertion
+order. Keep collision checks and updates in source order. On Linux,
+request transparent huge pages only for complete pages inside
+allocations of at least 8 MiB.
+The table works without the hint. [Runner trials](https://github.com/vu0tran/vu/actions/runs/50154586945)
+compared 12 variants of emitted C with the original and the C baseline.
+The combined variant took 58.14, 72.92 and 145.21 ms on ARM64 for
+3, 4 and 10 million rows. The supplied C took 108.21, 133.91 and
+295.43 ms. Those were prototype medians over nine measured rounds.
+
+With the rebuilt compiler the ten-million-row sparse case on an M1 Max
+took 92.38 ms against 188.54 ms with the rewrites off, 112.58 ms in C
+and 167.28 ms for the faster Rust implementation. The million-row
+mode 1 regression now took 7.88 ms against 15.75 ms with rewrites off.
+See [all 21-round comparisons](bench/automatic/README.md).
+
+Checked all six table sizes, batches of zero through 256, 129 keys
+colliding across the end of the table and the seven-eighths load
+cutoff. The traversal tests compared 1,050 results against the ordinary
+map. No differences were found. A second round of 464 generated
+data cases and 1,552 text cases matched with the rewrites disabled
+and under both sanitizer configurations.
+
+## Scheduling the Linux gate
+
+[Run 50151405531](https://github.com/vu0tran/vu/actions/runs/50151405531)
+used 11,955 summed job seconds and took 38m47s including queue time.
+The longest part spent 909 seconds testing ARM64 and 219 seconds
+on HTTP and jobs. Move these serial tests to other parts. Short tests
+finish before ARM64 gets the full runner. The cross-compiler can now
+reuse its own runtime header inside that job. Keep all 67 suites
+and 16 standard Linux parts. The ten scheduler tests passed on a
+repeat after a local mock compiler timed out during concurrent tests.
+
+That run's only failing suite was TLS under ThreadSanitizer. The Python
+test client read and wrote one SSL socket from separate threads.
+The same Vu server completed 35 of 48 transfers with the old client
+and 48 of 48 with one event loop and concurrent reads and writes.
+A send failure now propagates to the test. The full TLS suite passed
+30 checks plain and 30 with ASan/UBSan on macOS. The latter used a
+local listening-socket check in place of the Linux /proc check.
+
+## Pure text operations inside workers
+
+Reuse a search, normalization or other eligible string operation on
+its first execution when the input and arguments stay unchanged.
+Keep an owned result until the loop exits, lend it to immediate readers
+and copy it for longer-lived uses. Leave fused case comparisons intact.
+
+The first implementation stopped a file-search loop from running in
+parallel. In 11 alternating rounds, searching 1.5 million paths from
+an eight-entry sample went from 12.43 to 21.06 ms with default settings,
+even though it improved with one worker. Let each chunk of an automatic
+parallel loop reuse the result of a direct operation or a short text
+predicate independently. With that change, a repeat took 13.30 and
+6.66 ms at the default thread count, 44.60 and 21.55 ms with one worker.
+These are times for the loop including startup on one M1 Max.
+
+Tests kept results past a break and a return, skipped calls and changed
+receivers and arguments. A second round exercised 1,552 cases including
+empty strings, embedded zeroes, malformed UTF-8, four normalization forms,
+nested loops and parallel reductions. Results matched the previous compiler
+and the disabled rewrites with one and four workers, also in both sanitizer
+modes. The generated C passed the GCC 14 warning audit. No further
+difference was found.
+
+## Read-only group results and single-pass producers
+
+A fresh sum map whose only remaining uses are its length and read-only
+traversals can keep the two-byte sums. For sparse keys, use a single
+word per bucket for a signed 48-bit key and a sum from −32,767 through
+32,767. Remember first insertion order separately. Prefetch up to 64
+homes together and bound every probe. When a key or sum no longer fits,
+a probe gets too long or the table fills, copy the entries in order
+and resume on the same row. Preserve the original overflow check and
+the producer's errors. A short pure function that constructs a numeric
+row can feed the consumer directly. Costlier functions keep their
+opportunity to run on the worker pool.
+
+The first wider layout lost time on sparse inputs. Materializing a
+second table at the end also cost time. Keeping the small results
+through their last use helped both nearby and sparse keys. On an M1 Max
+in 21 rotating rounds, the ten-million-row sparse sum took 113.27 ms
+compared with 222.87 ms with the rewrites off, 135.71 ms for C and
+196.80 ms for the faster Rust implementation. All 13 medians beat
+the supplied C and Rust programs on this machine. See the
+[commands and results](bench/automatic/README.md).
+
+Attack rounds checked zero sums, signed boundaries, late outliers,
+partial batches, overflow, producer errors, repeated traversal, early
+exits, mutations and returned maps. Generated C checks also distinguish
+a simple producer from a heavy one. All 139 targeted tests and 22
+workload checks passed. The default build and both sanitizer modes
+agreed with the original loops on 1,050 generated cases and another
+464 cases for the earlier rewrites. The GCC 14 audits were clean after
+selecting macOS deployment target 15 to avoid the assembler warning.
+
+## Less repeated work in builds and tests
+
+Precompile an exact prefix of the generated C, including the runtime
+where profitable. Leave the C self-contained. GCC snapshots stay in a
+single CI job because GCC can accept one after a system header changes.
+On the M1 Max, 15 paired warm builds of different test programs took
+2.33 s with system headers alone and 2.16 s with the runtime in Clang
+debug builds. Quick and release builds changed by less than 2%.
+Clang sanitizer builds stayed with system headers after a trial found
+no improvement. In the job-local configuration, GCC 14 took 20.77 s
+without a precompiled header and 18.37 s with it. These figures include
+Vu and compiler startup. A cold header costs extra. Tests change runtime
+defines, damage a snapshot and turn the cache off. A later test found
+that GCC can silently include the source header after rejecting its
+snapshot. Check that the header matches the requested bytes and
+regenerate both if needed. The damaged-header test then passed with
+Clang and GCC 14.
+
+One Linux gate run failed in the test while overwriting a just-run
+cached executable. The log cut off before the OS error. Replace the
+file atomically with an executable that would exit with the wrong code
+if Vu trusted it. The local cache and single-invocation tests passed.
+
+Compute the existing POSIX filename checksums in one Python process
+per CI shard. Read test headers and reports in the shell without
+starting separate tools per line. In three local runs, selecting shard
+3 of 4 went from a median 6.16 s to 0.14 s. All 2,199 paths matched
+the system checksum. Across four shards 68 selected tests ran exactly
+once each. The scheduler tests inject worker failures and missing
+results and compare the standalone fallback with the fast selector.
+
+The gate plan assigns Python dependencies and cross-compilation tools
+to the parts that run the corresponding reference tests. Skip package
+installation when the system packages are already installed. The check
+for skipped tests stays enabled. The planner tests cover 1 to 64 parts,
+including the package selection for each reference.
+
+## Small running sums and sparse map batches
+
+Store group sums between −32,767 and 32,767 in two bytes while the map
+is private. A biased encoding distinguishes a real zero from an unused
+bucket. Widen before an outlier or an update outside that range. At the
+end, materialize ordinary Int values and presence bits in blocks of 64.
+Keep first insertion order even after a key is removed and put back.
+For widely spaced keys, fetch both halves of the first probe ahead of
+time and reuse the ordinary probe's empty slot when the map has room.
+
+In 21 rotating rounds on the M1 Max, the million-row case that had
+regressed 4% took 11.05 ms, against 32.61 ms with the rewrite disabled.
+At three million rows the two wide-range sums took 18.72 and 47.59 ms.
+The C versions took 24.41 and 51.43 ms. At ten million rows with sparse
+keys C led, 112.13 ms to Vu's 147.96. See the [complete comparisons and
+commands](bench/automatic/README.md).
+
+The initial layout experiments found that zeroing the full table and
+skipping order tracking still lost to C. Reserving twice the capacity
+hurt the three-million-row case. The smaller table keeps the original
+order. Boundary tests cover signed limits, late keys, map edits and
+overflow on the last partial batch. Both sanitizer configurations
+agreed with the reference on 464 generated combinations. The compiler
+reached a fixed point and 81 targeted tests passed.
+
+Integration with the new map prefetcher revealed that a consumer of
+already grouped records still planned fetches for its empty list. Keep
+type checking the consumer and skip its prefetch setup. Two generated
+code checks cover the interaction.
+
+A separate cache check found that `vu run -o name` could search PATH on
+a cold run and omit the output on a warm run. Always use the local path,
+copy out an independent file on hits, and verify the executable digest
+before reuse. Linux native cache keys now include ARM features and CPU
+part numbers. A repeated check found no discrepancy with a conflicting
+executable on PATH, altered output copies or damaged cache entries.
+
+## Faster CI on the same hosted runners
+
+Keep the default 16 gate parts. Run independent ARM64 tests concurrently
+and share workers between the longer suites and small jobs. Schedule the
+WebAssembly and slow split builds separately. For comparisons of generated
+C, run the real compilers and omit linking the unused outputs. Install
+Python wheels alongside system packages. Pair the ten macOS groups into
+five jobs on pushes to main. Pull request checks keep their names.
+
+GitHub rejected the old binary cache path because it included a parent
+directory component. Restore binaries under the runner's temporary folder.
+Only successful main pushes can publish new test archives. Use the
+repository's reported cache usage to limit each archive to at most 128 MiB
+before compression and aim below 8 GB total. If usage is unavailable or
+space is low, build normally without saving test archives. The estimate
+allows for other saves but cannot reserve space against concurrent runs.
+
+[The reference gate](https://github.com/vu0tran/vu/actions/runs/50100541233)
+took 47m41s including queue time and used 20,577 summed job seconds.
+[The first successful run after regrouping](https://github.com/vu0tran/vu/actions/runs/50127830171)
+took 24m14s with 12,222 summed job seconds (41% less). Both ran all
+67 suites on 16 standard Linux parts. The longest queue wait fell from
+645 to 416 seconds. Runner speeds and queues vary. The second run had
+a cold cache. In a separate local test, four binaries took 1.46 s to
+build and 0.17 s to reuse. Changing a build option caused a miss.
+
+Those 16 parts spent 952 seconds building the same compiler. The next
+revision bootstraps it once in the plan on a cold standard Linux run,
+with an exact seed and runner image key. Each part can still build on
+a miss. Split the differential suite four ways and give each long
+comparison or targeted shard all available cores after the short jobs.
+
+The differential suite takes the generated C from the first build and
+audits it separately. Selecting both release compilers explicitly keeps
+Vu's choice of clang from duplicating the clang check. The old audit
+could record a GCC error with no warnings as a pass. Reuse only clean
+audits under a new key including the warning flags. With 29 output
+programs the four builds agreed and the GCC 14 audits were clean.
+Three programs took 13.57 s cold and 1.04 s with the local cache.
+The timing used macOS deployment target 15, after the default Apple
+assembler warned about conflicting deployment targets. The new tests
+inject compiler failures with no warnings, warnings, missing C, output
+differences, timeouts and missing worker results.
+
+Scheduling checks found two ways to lose failure information. An ARM64
+example could reuse the previous result after a failed build, and a
+worker that returned no count needed an explicit failure. Tests now inject
+build, reference, warning and execution failures and missing results.
+The final round checked coverage of every platform group, split check and
+gate shard, and the archive bounds and fallback on missing usage data.
+
+## Reusing pure string results and reading fewer fields
+
+A loop can keep the result of a pure string helper until its arguments
+change. Results are computed on first use. Immediate readers can borrow
+the result and retained strings get a copy. A variable changed through
+a reference prevents reuse. The compiler also recognizes comparisons of
+case-mapped strings, short literal classifiers, bounded split fields,
+scratch buffers and an early page of a stable sort. A search starting
+at a byte offset can test up to 1,024 starts with a vector filter before
+returning to the ordinary substring search.
+
+In 21 alternating runs on an M1 Max, reading two log fields took 5.58 ms
+after the change and 18.61 ms before. Repeated project name normalization
+went from 12.88 to 4.36 ms. Reusing a scratch list changed 53.59 to 52.33 ms.
+See [the workloads and single-worker comparisons](bench/automatic/README.md).
+A separate Mosaic test compared all responses byte for byte. Its seven
+searches went from 10.42 to 7.35 ms. Filesystem scan times varied widely.
+
+Quick builds can use clang for the built-in thread pool. Large GCC debug
+builds group small modules together. GCC can prepare a shared header for
+a cold split build. The fallback still compiles each part with the header
+as text. The vgolint debug build on this Mac took 26.04 s with GCC 14 and
+11.11 s with the default clang. Their help output matched. Constant Int
+negations and in-range literal shifts no longer carry an unnecessary panic
+location. This also keeps object files reusable after an unrelated edit.
+
+The first checks found that a compact split still scanned every field.
+A short-search prototype regressed on repeated bytes. Bound the search
+and keep the older algorithm for uninformative samples. A first Mosaic
+run showed slower filtering and noisy scan times, so the search work was
+measured separately. A trial GCC header build on macOS needed compile-only
+mode. GCC also needed the C thread-local path on Apple silicon.
+
+The first CI run found that the tuning test discarded the gate wrapper's
+compiler path and that a line edit rebuilt five compiler parts. Preserve
+the path and omit redundant arithmetic checks. Three successive edits
+rebuilt 3, 1 and 2 parts, with identical generated C. Changing hash weights
+did not improve keyword lookup. Inlining small leaf classifiers did.
+
+The final focused round found no mismatches in 5958–5980 against the
+previous compiler and the disabled rewrites, including sanitizer runs
+with both allocators. GCC 14 audited their C. Checked callback linkage
+across split builds with clang and GCC. The local command-line run passed
+94 checks. Its Linux static ELF test requires a Linux linker and failed on
+this Mac with both compiler revisions.
+
+## Streaming record producers and using feedback from real runs
+
+A fresh list of numeric records consumed only by a small sorted prefix,
+a distinct count or grouped sums can now disappear during production.
+A bounded heap preserves ties, and grouped updates keep first insertion
+order. A set used only for its length can count a bitmap and partition
+wide keys. The checked sum still fails after the producer completes.
+See [the measurements](bench/automatic/README.md) for commands,
+compiler choices, and cases where C is faster.
+
+On arm64 macOS, 11 rounds of the three original 3M-row, 1,000-key
+programs gave 7, 8 and 11 ms for top 100, distinct and grouped sums.
+The fastest Rust variants measured 16, 18 and 19 ms, and hand-tuned C
+14, 15 and 15 ms. The 1M-row grouped sum with 2M possible keys previously
+lost about 4%. In 21 alternating runs it took 14.16 ms here, 33.75 ms
+with the rewrites disabled and 16.11 ms in C. At 3M rows with 2M keys
+C still led for grouped sums in both distributions.
+
+A slow plain script can promote even on its first successful execution.
+Repeated slow optimized invocations with matching arguments can measure
+an allocator change, memoization or profile guidance. Each invocation
+runs user code once. An ordinary native build can copy a verified
+winner or reuse a verified previous build. An explicit training command
+retains its previous behavior.
+
+The first round missed a named sort key. Grouping sparse inputs into an
+ordinary map was slower on large tables. Added bounded presizing, batched
+prefetch and a count-only partition path. The next round found a cold
+executable launch dominating the timing of a fast candidate. On a
+parallel arithmetic loop shared profile counters took almost 48 seconds
+for a trial including compilation. Exclude the first launch from timing
+and restrict live compiler counters to single-threaded builds. A repeat
+of that synthetic Float loop picked a memoized version after observing
+387 ms and 6.8 ms medians of user execution. Training itself took 3.7 s.
+
+The final round found no discrepancy in tests 5951–5957 or 464 generated
+size, ordering and key combinations compared with the rewrite disabled,
+including both address-sanitized builds. GCC 14 audited the generated C.
+Checked literal argument passing, stdin, one write per request, nonzero
+exit, failed training, cache damage and isolation of memo profiles.
+A trial can still cost more than it saves on a changing workload.
+
 ## A split of a call's text keeps views of it; short slices in one 16-byte load; pipelines over a var split's views (calc -13% cycles, lru -28%, brackets -13%)
 
 `let lines = read_all(os).split("\n")` copied each piece into a buffer of its own, then freed the text:

@@ -1,0 +1,17 @@
+# attack: do not share text searches if either the source or the needle can change through a var parameter or assignment
+# expect: output ABB|2|ABBB|1|ABBB|2|ABBBB|1|ABBBB|2|ABBBBB|1|ABBBBB|2|ABBBBBB|1|ABBBBBB|2|ABBBBBBB|1|ABBBBBBB|2|ABBBBBBBB|1|ABBBBBBBB|2|ABBBBBBBBB|1
+fn extend(var s: Str):
+  s += "b"
+
+fn main():
+  var text = "aBb"
+  var needle = "b"
+  var out: [Str] = []
+  for j in 0..7:
+    out.push(text.upper())
+    out.push("{text.find(needle)}")
+    extend(&text)
+    needle += "b"
+    out.push(text.upper())
+    out.push("{text.count(needle)}")
+  print("|".join(out))

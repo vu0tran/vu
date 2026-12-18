@@ -29,7 +29,10 @@ def read_response(s, buf):
         if k.strip().lower() == b'content-length':
             n = int(v)
     while len(rest) < n:
-        rest += s.recv(65536)
+        data = s.recv(65536)
+        if not data:
+            raise SystemExit('response body truncated')
+        rest += data
     return int(head.split()[1]), rest[:n], rest[n:]
 
 

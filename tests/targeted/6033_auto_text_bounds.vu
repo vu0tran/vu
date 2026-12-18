@@ -1,0 +1,6 @@
+# attack: a failing receiver still fails when only the hex length is used
+# expect: panic index 2 out of bounds for a list of length 2
+fn main():
+  let names = ["a", "é"]
+  let i = arg(1, 2)
+  print("{names[i].hex().len}")

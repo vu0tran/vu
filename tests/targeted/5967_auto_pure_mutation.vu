@@ -1,0 +1,23 @@
+# attack: an argument changed through a var parameter and a function with observable writes cannot share results
+# expect: output 8 AABABABABABBABBABBABBABBBABBBABBBABBBABBBBABBBBABBBB
+fn key(s: Str) -> Str:
+  return s.upper()
+
+fn bump(var s: Str):
+  s += "b"
+
+fn noisy(var calls: Int, s: Str) -> Str:
+  calls += 1
+  return s.upper()
+
+fn main():
+  var word = "a"
+  var calls = 0
+  var all = ""
+  for i in 0..4:
+    all += key(word)
+    bump(&word)
+    all += key(word)
+    all += noisy(&calls,word)
+    all += noisy(&calls,word)
+  print("{calls} {all}")

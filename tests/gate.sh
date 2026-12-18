@@ -25,9 +25,7 @@ fi
 export VU_REAL="$PWD/../vu"
 export VU_CACHE=${VU_CACHE-$HOME/.cache/vu-gate}
 jobs=${GATE_JOBS:-$(nproc)}
-# Fetch shares the machine with other suites. The build-heavy workers
-# are sized after suite selection below.
-export VU_FETCH_JOBS=${VU_FETCH_JOBS:-1}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo "invalid GATE_JOBS"; exit 2; }
 # the two longest suites run as this many shards each, so they don't finish long after the rest
 shards=${GATE_SHARDS:-8}
 out=$(mktemp -d); stamp="$out/stamp"; : > "$stamp"
@@ -36,14 +34,26 @@ if [ -n "$VU_CACHE" ]; then
   mkdir -p "$VU_CACHE"
   # a binary also depends on the system's headers and libraries, which the cache key doesn't see: a
   # change to the installed packages empties the cache
-  sys=$( (cat /var/lib/dpkg/status 2>/dev/null; ls -l /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
+  if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$GATE_SUITES" ]; then
+    # The archive key names the image. Compare installed package versions
+    # too, ignoring timestamps from installing the same tools on a fresh VM.
+    sys=$(dpkg-query -W | sha256sum | cut -c1-16)
+  else
+    sys=$( (cat /var/lib/dpkg/status 2>/dev/null; ls -l /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
+  fi
   if [ "$(cat "$VU_CACHE/system" 2>/dev/null)" != "$sys" ]; then
     find "$VU_CACHE" -mindepth 1 -delete; echo "$sys" > "$VU_CACHE/system"
   fi
   if [ -z "$GATE_SUITES" ] || [ "${GATE_PREBUILD:-0}" = 1 ]; then
     t=$SECONDS; r=$(VU="$VU_REAL" ./prebuild.sh 2>&1); echo "prebuild.sh: $(echo "$r" | tail -1) [$((SECONDS - t)) s]"
   fi
-  export VU_RECORD="$out/builds.list" VU="$PWD/vu_record.sh"
+  if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$GATE_SUITES" ] && [ "${GATE_PREBUILD:-0}" != 1 ]; then
+    # A CI part never replays a build list. Avoid a recording shell for
+    # every Vu invocation and keep commands out of the shared archive.
+    export VU="$VU_REAL" VU_RECORD=
+  else
+    export VU_RECORD="$out/builds.list" VU="$PWD/vu_record.sh"
+  fi
 fi
 
 # suite NAME: runs it, keeping its output, exit status and time
@@ -85,14 +95,59 @@ if [ -n "$GATE_SUITES" ]; then
   unknown=$(for u in $GATE_SUITES; do case " ${together[*]} ${alone[*]} " in (*" $u "*) ;; (*) echo "$u" ;; esac; done)
   [ -z "$unknown" ] || { echo "GATE FAILED: GATE_SUITES names no suite of the gate: $unknown"; exit 1; }
 fi
-# Give build-heavy suites the spare cores of a lightly loaded part.
-# Honour explicit overrides and keep each at one worker in a full local gate.
+# Give the slow builds the spare cores. On a four-core part, three short
+# scripts used to pin a 20-minute targeted shard to one worker until it
+# finished. Reserve one lane for those scripts and share the rest across
+# the parallel suites. A full local gate keeps its original one per suite.
+builds=(); other=(); all_cores=0
+for u in "${together[@]}"; do
+  case "${u%@*}" in
+    run_targeted.sh|run_differential.sh|run_arm64.sh|run_mcp_fetch.sh) builds+=("$u") ;;
+    run_split.sh|run_wasm.sh|run_selfhost.sh) other+=("$u"); all_cores=1 ;;
+    *) other+=("$u") ;;
+  esac
+done
+nb=${#builds[@]}; no=${#other[@]}
 workers=1
-if (( ${#together[@]} > 0 && jobs > ${#together[@]} )); then
-  workers=$((jobs / ${#together[@]}))
+# A single large build shard and at most one short script per core
+# finish sooner in two waves. All cores are available for the long
+# shard once the short scripts finish, without oversubscribing a runner.
+waves=0
+if [[ -n $GATE_SUITES ]] && (( nb == 1 && no > 0 && no <= jobs && jobs >= 3 && !all_cores )); then
+  case "${builds[0]%@*}" in run_targeted.sh|run_differential.sh|run_arm64.sh) waves=1 ;; esac
+fi
+if (( waves )); then
+  workers=$jobs
+elif [[ -n $GATE_SUITES ]] && (( nb > 0 && jobs > nb && !all_cores )); then
+  workers=$(( (jobs - (no > 0)) / nb ))
+elif (( nb + no > 0 && jobs > nb + no )); then
+  workers=$(( jobs / (nb + no) ))
 fi
 export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-$workers} VU_DIFF_JOBS=${VU_DIFF_JOBS:-$workers}
-[ ${#together[@]} -gt 0 ] && printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
+export VU_ARM64_JOBS=${VU_ARM64_JOBS:-$workers} VU_FETCH_JOBS=${VU_FETCH_JOBS:-$workers}
+
+group() {
+  local lanes=$1
+  shift
+  printf '%s\n' "$@" | xargs -P "$lanes" -n1 bash -c 'suite "$1"' _
+}
+if (( waves )); then
+  group "$jobs" "${other[@]}"
+  group 1 "${builds[@]}"
+elif (( nb && no && workers > 1 )); then
+  group "$nb" "${builds[@]}" & pid=$!
+  group "$((jobs - nb * workers))" "${other[@]}"
+  wait "$pid"
+elif (( nb + no )); then
+  group "$jobs" "${together[@]}"
+fi
+# Missing results (e.g. a worker killed by the OS) must never pass as an
+# unselected suite. A normal test failure still has its log and exit code.
+for u in "${together[@]}"; do
+  if [ ! -s "$out/$u.rc" ]; then
+    echo "FAIL  $u: no result" >> "$out/$u.log"; echo 1 > "$out/$u.rc"
+  fi
+done
 # a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
 for s in "${shardable[@]}"; do
   units=(); for u in "${together[@]}"; do [ "${u%@*}" = "$s" ] && [ "$u" != "$s" ] && units+=("$u"); done
@@ -125,7 +180,7 @@ for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run
   r=$(tr -d '\0' < "$out/$s.log" 2>/dev/null); rc=$(cat "$out/$s.rc" 2>/dev/null || echo 1); t=$(cat "$out/$s.t" 2>/dev/null)
   if [ $s = run_selfhost.sh ]; then
     echo "$s: $(echo "$r" | tail -1) [$t s]"; echo "$r" | grep -a '^FAIL'
-    echo "$r" | tail -1 | grep -q PASS || fail=1
+    [ "$rc" -eq 0 ] && echo "$r" | tail -1 | grep -q PASS || fail=1
     continue
   fi
   echo "$s: $(echo "$r" | grep -a -E '^[0-9]+ (passed|identical)' | tr '\n' ' ') (exit $rc) [$t s]"
@@ -134,13 +189,13 @@ for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run
   if [ "${GATE_NO_SKIPS:-0}" = 1 ] && echo "$r" | grep -a -q -E '^[0-9]+ passed.*skipped|^skipped:|smoke test only'; then
     fail=1; echo "  FAIL: skipped (GATE_NO_SKIPS): $(echo "$r" | grep -a -E 'skipped|smoke test only' | head -2 | tr '\n' ' ')"
   fi
-  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A3 -E '^(FAIL|BAD|WARN)' | head -20
+  [ "$rc" -eq 0 ] || { fail=1; echo "$r" | grep -a -A12 -E '^(FAIL|BAD|WARN)' | head -45
     # (a suite that failed without saying FAIL, a script's exception: its last lines, else nothing shows)
     echo "$r" | grep -a -q -E '^(FAIL|BAD|WARN)' || echo "$r" | tail -12 | cut -c1-300 | sed 's/^/  | /'; }
 done
 if [ -n "$VU_CACHE" ]; then
   # the next gate replays what this one built; entries this one didn't use go
-  sort -u "$VU_RECORD" > "$VU_CACHE/builds.list"
+  [ -n "$VU_RECORD" ] && sort -u "$VU_RECORD" > "$VU_CACHE/builds.list"
   find "$VU_CACHE" -maxdepth 1 -type f ! -name builds.list ! -name system ! -newer "$stamp" -delete
   echo "cache: $(find "$VU_CACHE" -maxdepth 1 -type f | wc -l) binaries, $(du -sh "$VU_CACHE" | cut -f1)"
 fi

@@ -1,0 +1,42 @@
+# attack: apply an offset to every byte, including lanes at the inclusive boundaries and comparisons from a variable base
+# expect: output 44928 20352 12352 256
+fn raise_code(b: Byte) -> Byte:
+  if b >= 32 and b <= 159: return b + 96
+  return b
+
+fn lower_code(c: Byte) -> Byte:
+  if c >= 128 and c <= 255: return c - 96
+  return c
+
+fn agrees(s: Str, start: Int, wanted: Str) -> Bool:
+  for i in 0..wanted.len:
+    if raise_code(s[start + i]) != wanted[i]: return false
+  return true
+
+fn mismatch(a: [Byte], b: [Byte]) -> Int:
+  for i in 0..a.len:
+    if lower_code(a[i]) != b[i]: return i
+  return a.len
+
+fn main():
+  var raw: [Byte] = []
+  var inc: [Byte] = []
+  var dec: [Byte] = []
+  var up = 0
+  var down = 0
+  for i in 0..256:
+    raw.push(byte(i))
+    let a = raise_code(byte(i))
+    let b = lower_code(byte(i))
+    up += int(a)
+    down += int(b)
+    inc.push(a)
+    dec.push(b)
+  let s = "..." + str(raw)
+  var changed = 0
+  for i in 0..raw.len:
+    let keep = inc[i]
+    inc[i] = raw[i]
+    if not agrees(s, 3, str(inc)): changed += i + 1
+    inc[i] = keep
+  print("{up} {down} {changed} {mismatch(raw, dec)}")

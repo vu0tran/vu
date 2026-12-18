@@ -1,0 +1,11 @@
+# attack: a retained array needs its own storage and a nested view outlives a loop pass only through a copy
+# expect: output 112
+fn main():
+  var rows: [[Int]] = []
+  for i in 0..7:
+    var data = [7] * (i + 1)
+    data[0] = i
+    rows.push(data)
+  var sum = 0
+  for i in 0..rows.len: sum += rows[i][0] * rows[i].len
+  print("{sum}")

@@ -1,0 +1,22 @@
+# attack: an exceptional high byte prevents using a single table for the upper half
+# expect: output 1681 10850
+fn accepts(z: Byte) -> Bool:
+  if z == 131: return true
+  return (z >= 'a' and z <= 'f') or (z >= 'A' and z <= 'F') or (z >= '0' and z <= '9')
+
+fn length(s: Str) -> Int:
+  for i in 0..s.len:
+    if not accepts(s[i]): return i
+  return s.len
+
+fn main():
+  var hits = 0
+  var size = 0
+  var data = ['F'] * 68
+  for x in 0..256:
+    if accepts(byte(x)): hits += x + 1
+    let k = 32 + x % 16
+    data[k] = byte(x)
+    size += length(str(data))
+    data[k] = 'F'
+  print("{hits} {size}")

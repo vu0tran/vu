@@ -1,0 +1,22 @@
+# attack: matches spanning the vector search boundary, full tails, malformed bytes, embedded zeros and negative starts
+# expect: output 609413042
+fn main():
+  var needles: [Str] = []
+  var prefix = ""
+  for j in 0..18:
+    needles.push(prefix + "X")
+    prefix += "B"
+  for q in ["BBB","BBBBBXBBBBBB","\0Q\0",str([byte(255),byte(0),byte(81)]),"Kx"]: needles.push(q)
+  var total = 0
+  for n in [0,1,14,15,16,31,32,77,78,79,80,81,1010,1022,1023,1024,1025,1056,2123]:
+    let left = str([byte(66)] * n)
+    let right = str([byte(67)] * n)
+    let starts = [-3000,-80,-4,0,1,15,31,n-1,n,n+1,n+2,1023,1024,1025,9999]
+    for j in 0..needles.len:
+      let q = needles[j]
+      let b = left + q
+      let a = b + right
+      for i in 0..starts.len:
+        let start = starts[i]
+        total += (j+1)*(i+1)*(a.find(q,start)+3*b.find(q,start)+5*b.find("no!",start))
+  print("{total}")

@@ -6,9 +6,9 @@
 # the runtime's state (writable data that isn't in part 0), a rebuild after an edit compiles only
 # the part that changed, and the parts folder stays bounded. And build's queue in parts gives the C
 # it gives in order (run_pbuild.py).
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 VU=${VU:-"$PWD/../vu"}
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+work=$(mktemp -d) || exit 1; trap 'rm -rf "$work"' EXIT
 export XDG_CACHE_HOME="$work/cache" VU_RUN_CACHE=off
 unset VU_CACHE
 pass=0; fail=0
@@ -52,28 +52,34 @@ export -f one; export VU RUNOPT SPLIT_LINES
 # SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith, and every Nth of the checks
 # after the programs (the chk_* blocks below)
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
+[[ $shard =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] && (( si <= sn )) || exit 2
 progs=$( (grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu) | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
 # (the blocks of checks after the programs: see chk_* below)
-blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt"
+# vgolint was the longest check in CI. Keep both compiler builds off its
+# shard when running three ways and pair it with the short PCH and FFI checks.
+blocks="chk_golint chk_compiler_opt chk_compiler_debug chk_memo_pch chk_static_state chk_edit_copy chk_ffi chk_examples_opt"
 mine=$(printf '%s\n' $blocks | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
 # SPLIT_LIST=1: what this shard runs, and stop
 if [ -n "$SPLIT_LIST" ]; then
+  if [ "$SPLIT_LIST" = files ]; then printf '%s\n' $progs; fi
   echo "shard $si/$sn: $(printf '%s\n' $progs | grep -c .) programs; checks: $(echo $mine)"; exit 0
 fi
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
-res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/runs")
+res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$1" "$2"' _ {} "$work/runs") || {
+  echo "FAIL  split worker exited early"; exit 1; }
 n=$(echo "$res" | grep -c '^ok')
 bad=$(echo "$res" | grep '^FAIL')
-[ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
+[ -z "$bad" ] && [ "$n" -eq "$(printf '%s\n' $progs | grep -c .)" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 echo "split and whole the same: $n programs"
 # optimized, in parts of 40 lines, where a part gets copies of the small functions of other parts it
 # calls (split_link): the tests written for that (3000-3049) and every 25th of the others
 if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
   oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
-  res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/oruns")
+  res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$1" "$2"' _ {} "$work/oruns") || {
+    echo "FAIL  optimized split worker exited early"; exit 1; }
   n=$(echo "$res" | grep -c '^ok')
   bad=$(echo "$res" | grep '^FAIL')
-  [ -z "$bad" ] && [ "$n" -ge $((40 / sn)) ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
+  [ -z "$bad" ] && [ "$n" -ge $((40 / sn)) ] && [ "$n" -eq "$(printf '%s\n' $oprogs | grep -c .)" ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 fi
 
 # build's queue in parts (pbuild): the C the same as in order, for every program (run_pbuild.py)
@@ -89,9 +95,15 @@ fi
 # The checks below don't run per program: each is a block, and the blocks are dealt to the shards
 # (the k-th in $blocks to shard (k-1) mod N + 1), so every block runs once across the N shards and no
 # shard carries them all (bodies not indented: some edits below hold lines of Vu). The order deals the
-# slowest ones to different shards: the optimized compiler, the debug one, the edited copy.
-installed_c() {  # the C the installed compiler writes for its own source ($work/b.c), made once
-  [ -s "$work/b.c" ] || "$VU" build "$src" --emit-c "$work/b.c" -o "$work/vuc3" >/dev/null 2>&1
+# slowest ones to different shards: vgolint, the optimized compiler, the debug one.
+# As in compiler/build.sh stage 3, compare the optimized C. The executables
+# under test have already been compiled for real. Nothing runs their output.
+emit_c() {
+  CC=true "$1" build "$src" --emit-c "$work/$2.c" -o "$work/unused" >/dev/null &&
+    [ -s "$work/$2.c" ]
+}
+installed_c() {
+  [ -s "$work/b.c" ] || { emit_c "$VU" reference && mv "$work/reference.c" "$work/b.c"; }
 }
 src="$PWD/../compiler/vuc.vu"
 
@@ -127,9 +139,7 @@ nparts=$(ls "$slot" | grep -c '\.o$')
 # .data.rel.ro (d), and the vu_m_* math function pointers, set to the C library's and never written)
 dup=$(for o in "$slot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+)$' | sort | uniq -d)
 [ -z "$dup" ]; check "no part has its own copy of the runtime's state" $? "$(echo "$dup" | head -20 | tr '\n' ' ')"
-installed_c
-"$work/vuc1" build "$src" --emit-c "$work/a.c" -o "$work/vuc2" >/dev/null 2>&1
-cmp -s "$work/a.c" "$work/b.c"; check "the split-built compiler writes the same C as the installed one" $? "$(diff "$work/a.c" "$work/b.c" | head -5)"
+installed_c && emit_c "$work/vuc1" a && cmp -s "$work/a.c" "$work/b.c"; check "the split-built compiler writes the same C as the installed one" $? "$(diff "$work/a.c" "$work/b.c" | head -5)"
 }
 
 # vgolint built split: no duplicated state
@@ -140,7 +150,7 @@ rm -rf "$XDG_CACHE_HOME"/vu/parts
 VU_SPLIT=always "$VU" build --debug "$PWD/../golint/main.vu" -o "$work/vgl" 2>"$work/eg"; rc=$?
 gslot=$(ls -d "$XDG_CACHE_HOME"/vu/parts/*/ | head -1)
 gdup=$(for o in "$gslot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+)$' | sort | uniq -d)
-[ $rc -eq 0 ] && [ -z "$gdup" ] && nm "$gslot"/*.o 2>/dev/null | grep -q 'vu_memo_lock'; check "no part of vgolint has its own copy of the runtime's state (Memo, tasks, channels)" $? "rc=$rc $(head -3 "$work/eg") $(echo "$gdup" | tr '\n' ' ')"
+[ $rc -eq 0 ] && [ "$(ls "$gslot" | grep -c '\.o$')" -ge 10 ] && [ -z "$gdup" ] && nm "$gslot"/*.o 2>/dev/null | grep -q 'vu_memo_lock'; check "no part of vgolint has its own copy of the runtime's state (Memo, tasks, channels)" $? "rc=$rc $(head -3 "$work/eg") $(echo "$gdup" | tr '\n' ' ')"
 }
 
 # split_state.py on the header the parts include
@@ -169,8 +179,7 @@ chk_compiler_opt() {
 mkdir -p "$work/c3"; cp "$src" "$work/c3/vuc.vu"
 s=$(now); VU_SPLIT=always "$VU" build "$work/c3/vuc.vu" -o "$work/vuc5" 2>"$work/e5"; rc=$?; t5=$(since $s)
 oslot=$(ls -td "$XDG_CACHE_HOME"/vu/parts/*/ | head -1)  # (its parts, before vuc5 makes others)
-installed_c; "$work/vuc5" build "$src" --emit-c "$work/c.c" -o "$work/vuc6" >/dev/null 2>&1
-[ $rc -eq 0 ] && cmp -s "$work/c.c" "$work/b.c"; check "an optimized split build of the compiler writes the same C" $? "rc=$rc $(head -3 "$work/e5") $(diff "$work/c.c" "$work/b.c" | head -5)"
+[ $rc -eq 0 ] && installed_c && emit_c "$work/vuc5" c && cmp -s "$work/c.c" "$work/b.c"; check "an optimized split build of the compiler writes the same C" $? "rc=$rc $(head -3 "$work/e5") $(diff "$work/c.c" "$work/b.c" | head -5)"
 # optimized rebuilds after edits (in the copy), counting the objects made: lines added at the top of a
 # function near the start of the file, which shift the lines of every function below it, compile the
 # part the function was in, the part of the functions edited lately (it goes there, still counted where
@@ -199,8 +208,7 @@ edit "$work/c3/vuc.vu" "$lq" "fn unused_fn(a: Int) -> Int:
 
 $lq"
 orebuild "a function added near the start" 4
-"$work/vuc7" build "$src" --emit-c "$work/d.c" -o "$work/vuc8" >/dev/null 2>&1
-cmp -s "$work/d.c" "$work/b.c"; check "the compiler rebuilt after the edits writes the same C" $? "$(diff "$work/d.c" "$work/b.c" | head -5)"
+emit_c "$work/vuc7" d && cmp -s "$work/d.c" "$work/b.c"; check "the compiler rebuilt after the edits writes the same C" $? "$(diff "$work/d.c" "$work/b.c" | head -5)"
 }
 
 # every example, optimized, split and whole

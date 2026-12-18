@@ -1,0 +1,11 @@
+# attack: the lower endpoint is unsafe even when a long prefix is in range
+# expect: panic -3 does not fit in a Byte (0..255)
+fn sub(c: Byte) -> Byte:
+  if c >= 1 and c <= 35: return c - 5
+  return c
+
+fn main():
+  var data = [byte(33)] * 128
+  data[48] = 2
+  for i in 0..data.len:
+    if sub(data[i]) != 28: return

@@ -1,0 +1,16 @@
+# attack: skipped invalid index and potentially failing call after break must stay unevaluated
+# expect: output 186
+fn score(word: Str) -> Int:
+  if word.len == 0: return int(word[0])
+  return word.find("t")
+fn main():
+  let data = ["t","ot","eat",""]
+  var ids: [Int] = []
+  for i in 0..500: ids.push(i%3)
+  ids[188] = 3
+  ids[189] = -1
+  var total = 0
+  for i in 0..500:
+    if i == 187: break
+    total += score(data[ids[i]])
+  print("{total}")

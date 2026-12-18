@@ -225,6 +225,7 @@ type G:
   pm_off: Bool = false          # VU_PARMAP=off: every parallel map runs as written (for measuring)
   pm_pick: {Int: Bool} = {}     # s_parmap: each parallel map's wrapper id -> whether its chunks were compiled
   pm_prev: {Int: Bool} = {}     # ... as the first pass picked them (the struct-of-arrays pass follows it)
+  line_notes: {Int: Str} = {}   # work avoided outside a loop
   pm_notes: {Int: Str} = {}     # vu check --checks: whether the map or filter on a line runs on threads, and why not (s_parmap)
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   prefix_sums: {Int: Str} = {}   # inner each id -> local C prefix state
@@ -232,7 +233,11 @@ type G:
   bulk_off: Bool = false
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
-  sort_keep: {Int: Int} = {}   # numeric key sort with only a bounded prefix observed
+  row_leaf: {Str: Bool} = {}  # short pure functions that make records from scalars
+  row_read: {Int: Str} = {}   # read-only loop id -> private group results
+  row_push: {Int: Str} = {}   # call id -> destination for a single-consumer record stream
+  word_cases: {Int: Str} = {}   # one literal dispatch across adjacent guards
+  sort_keep: {Int: Str} = {}   # numeric key sort with only a bounded prefix observed
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
@@ -302,6 +307,7 @@ type G:
   cse: {Str: Str} = {}   # the current statement's repeated pure calls: "f(a,b)" -> its slot (cse_scan, c4_stmt.vu)
   memo_first: {Str: Bool} = {}
   memo_cg: {Str: [Str]} = {}     # the call graph memo_first_prepare made, for memo_pass   # recursions the default cache will take, not forked (memo_first_prepare)
+  live_memo: Bool = false   # expensive pure candidate outside the static picks
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_inv: {Str: [Int]} = {}   # a recursion cached by default within each outer call: the parameters its own calls pass on as they are, left out of the key (memo_inv_find)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
@@ -412,6 +418,7 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
+  split_limit: {Int: Int} = {}   # only a bounded prefix of this split can be observed
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
   lsh_ids: {Int: Bool} = {}     # the s.split() calls of split helpers written in place (lsh_inline): an argument not a Str is reported as at the call
@@ -455,6 +462,8 @@ type G:
   # Functions that put an own parameter, unchanged, at one path of what they return on every return
   # (wo_prepare: fn parser(own t: Ast, ...) -> P: var p = P(t, ...) ... return p): name#j -> the path
   wo: {Str: Str} = {}
+  boffset: {Str: Str} = {}  # Byte -> Byte helpers with a checked interval and offset (bp_offset)
+  bclass: {Str: ByteClass} = {}  # pure, single-Byte predicates that fit in one vector register
   bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false
@@ -507,8 +516,11 @@ type G:
   rl_fns: {Str: Bool} = {}     # recursive functions whose searches a laid-out tree speeds up (tree_layout, c4_stmt.vu)
   rl_used: {Str: Str} = {}     # node type (box name) -> its link fields, for the relayout code made for it
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
-  ph_pure: {Str: Bool} = {}    # functions whose calls in a loop can be computed once (ph_prepare, c4_stmt.vu)
-  ph_at: {Int: Str} = {}       # call node id -> "flag value": its slot (ph_enter)
+  case_last: Int = 0   # standalone case transformation on a local at its last use
+  ph_read: Int = 0   # a cached string used only during a borrow
+  ph_pure: {Str: Bool} = {}    # reusable calls (true: prefer one result, false: one per worker chunk is cheap)
+  ph_tables: {Int: [PhTable]} = {}  # range loop -> candidates for a small-dictionary copy
+  ph_at: {Int: Str} = {}       # call node id -> slot, and the current lookup index (ph_enter)
   ph_pre: {Int: Str} = {}      # statement id -> the slots it empties before it (the start of a pass)
   ph_notes: {Int: [Str]} = {}  # loop line -> what vu check --checks says ph_enter did
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)

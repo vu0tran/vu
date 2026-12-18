@@ -2,7 +2,15 @@
 # Bootstrap from the generated seed. VU_BOOTSTRAP_JOBS=1 keeps the single-file build.
 cd "$(dirname "$0")" || exit 1
 echo "vu: building the compiler from vuc_seed.c (once)" >&2
-flags="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O2"
+# Linux Actions spends much of a cold run compiling the seed. Clang
+# at -O1 builds it sooner and also runs the resulting compiler faster
+# on both standard Linux images. Respect an explicit C compiler.
+opt=-O2
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_OS:-}" = Linux ] && [ -z "${CC:-}" ] && command -v clang >/dev/null; then
+  CC=clang
+  opt=-O1
+fi
+flags="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w $opt"
 work=$(mktemp -d ./bootstrap.XXXXXXXX) || exit 1
 trap 'rm -rf "$work"' EXIT
 jobs=${VU_BOOTSTRAP_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}

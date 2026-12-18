@@ -1,0 +1,16 @@
+# attack: a checked intermediate sum overflows even if the final total would fit
+# expect: panic integer overflow
+type Entry:
+  k, v: Int
+
+fn next(var i: Int) -> Entry:
+  i += 1
+  return Entry(3, 9223372036854775807 if i == 1 else 1 if i == 2 else -1)
+
+fn main():
+  var input: [Entry] = []
+  var step = 0
+  for i in 0..9000: input.push(next(&step))
+  var totals: {Int: Int} = {}
+  for r in input: totals[r.k] = totals.get(r.k, 0) + r.v
+  print("{totals.len}")

@@ -1,0 +1,11 @@
+# attack: a shift with an unsafe upper endpoint must still panic on the first overflowing byte
+# expect: panic 258 does not fit in a Byte (0..255)
+fn inc(c: Byte) -> Byte:
+  if c >= 240 and c <= 250: return c + 9
+  return c
+
+fn main():
+  var data = [byte(246)] * 128
+  data[65] = 249
+  for i in 0..data.len:
+    if inc(data[i]) != 255: return

@@ -1,0 +1,29 @@
+# attack: predicates with a true or false guard, a high byte, two short final blocks and a run with no stop
+# expect: output 92 93 31 31 33 33 130 130
+fn word(c: Byte) -> Bool:
+  if c >= 'A' and c <= 'Z': return true
+  return (c >= '0' and c <= '9') or c == '_'
+
+fn plain(c: Byte) -> Bool:
+  if c >= 127: return false
+  return c >= 32
+
+fn part(s: Str) -> Int:
+  for i in 0..s.len:
+    if not word(s[i]): return i
+  return s.len
+
+fn run(s: Str) -> Int:
+  var i = 0
+  while i < s.len and plain(s[i]): i += 1
+  return i
+
+fn main():
+  var a = ""
+  for i in 0..23: a += "A9_Z"
+  var z = ""
+  for i in 0..65: z += "_7"
+  let b = str(['9'] * 31) + str([byte(128)]) + str(['0'] * 48)
+  let c = str(['A'] * 33) + "\r"
+  let x = a + "?"
+  print("{part(x)} {run(x)} {part(b)} {run(b)} {part(c)} {run(c)} {part(z)} {run(z)}")

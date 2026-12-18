@@ -6,8 +6,8 @@
 #   fetch     the MCP fetch server against its reference (Linux)
 #   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64;
 #             on macOS, only on pushes to main)
-# Built binaries are kept between runs (VU_CACHE, keyed by everything a binary is made from), so a test
-# whose C didn't change isn't compiled again. The full gate (tests/gate.sh) stays a local run.
+# Successful main pushes keep bounded archives of test binaries. gate.yml
+# runs the full Linux gate separately. See tests/ci_matrix.py for grouping.
 name: ci
 concurrency:
   group: ci-${{ github.ref }}
@@ -25,18 +25,29 @@ jobs:
   # docs only, none; only tool folders such as golint/ and ts/, core; anything else, every group), and
   # a draft runs at most core on Linux x86-64 (agents open many drafts, and each full matrix would fill
   # the plan's concurrent jobs). Marking a draft ready, a push to main and a manual run get the full
-  # matrix, with the same job names. (The targeted tests run as 4 jobs and the split builds as 3, with
+  # matrix. macOS pairs groups on pushes to main. (The targeted tests run as 4 jobs and the split builds as 3, with
   # run_split.sh dealing its checks to all 3, so a run takes as long as its longest group, not the sum.)
   matrix:
-    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    # On main, gate.yml prepares x86-64 in parallel. Use the existing
+    # planning job to prepare ARM64 once for its seven standard jobs.
+    runs-on: ${{ github.event_name == 'push' && !vars.CI_RUNNER_LINUX_ARM && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     outputs:
+      bytes: ${{ steps.budget.outputs.bytes }}
       m: ${{ steps.m.outputs.m }}
       any: ${{ steps.m.outputs.any }}
     steps:
       - uses: actions/checkout@v5
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2  # PR merge commit and both parents
+      - name: Check space for new test binaries
+        if: github.event_name == 'push'
+        id: budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/ci_cache.py budget >> "$GITHUB_OUTPUT"
       - id: m
         env:
           EVENT: ${{ github.event_name }}
@@ -46,44 +57,28 @@ jobs:
           g=all
           if [ "$EVENT" = pull_request ]; then g=$(python3 tests/ci_select.py "$BASE") || g=all; fi
           echo "groups: $g (draft: $DRAFT)"
-          G="$g" python3 - >> "$GITHUB_OUTPUT" <<'PY'
-          import json, os
-          full = ["core", "services", "mcp", "fetch", "split", "targeted1", "targeted2", "targeted3", "targeted4", "split2", "split3"]
-          g = os.environ["G"]
-          groups = full if g == "all" else [x for x in json.loads(g) if x in full]
-          oses = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]
-          if os.environ.get("DRAFT") == "true":
-              groups = [x for x in groups if x == "core"]
-              oses = ["ubuntu-24.04"]
-          m = {"os": oses, "group": groups or ["core"]}
-          ex = []
-          if "macos-15" in oses and "fetch" in groups:
-              ex.append({"os": "macos-15", "group": "fetch"})
-          # (Linux ARM64 runs what can differ by CPU; the split builds and the backend services against
-          # PostgreSQL are the same code paths as on Linux x86-64, and were 36 of its job-minutes a run)
-          if "ubuntu-24.04-arm" in oses:
-              ex += [{"os": "ubuntu-24.04-arm", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
-          # (macOS on a pull request: the same four groups are left to the push to main. GitHub runs 5 macOS
-          # jobs at once on this plan, and a pull request asked for 10: with two in flight their macOS jobs
-          # queued for half an hour, and GitHub dropped some it couldn't place ("not acquired by Runner").
-          # A push to main still runs all of them on macOS.)
-          if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
-              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
-          if ex:
-              m["exclude"] = ex
-          print("m=" + json.dumps(m, separators=(",", ":")))
-          print("any=" + ("true" if groups else "false"))
-          PY
+          G="$g" python3 tests/ci_matrix.py >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
+      - name: Check for the shared ARM64 compiler
+        if: github.event_name == 'push' && runner.arch == 'ARM64' && runner.environment == 'github-hosted'
+        id: compiler
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: compiler/vuc
+          lookup-only: true
+          key: vuc-ubuntu-24.04-arm-${{ steps.m.outputs.image }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
+      - name: Bootstrap on a miss
+        if: steps.compiler.outcome == 'success' && steps.compiler.outputs.cache-hit != 'true'
+        run: ./vu version
   test:
-    name: ${{ matrix.group }} (${{ matrix.os }})
+    name: ${{ matrix.name }} (${{ matrix.os }})
     needs: matrix
     if: needs.matrix.outputs.any == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.m) }}
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
-    env:
-      VU_CACHE: ${{ github.workspace }}/../vu-cache
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -95,16 +90,22 @@ jobs:
       - name: "Linux: AddressSanitizer's address space (newer kernels randomize mmap past what it expects), libsqlite3"
         if: runner.os == 'Linux'
         run: sudo sysctl vm.mmap_rnd_bits=28 && sudo apt-get install -y -q libsqlite3-dev >/dev/null
-      # binaries from earlier runs: the key names the runner's image too (a binary depends on the system's
-      # headers and libraries, which the store's own keys don't see); a new image starts empty
       - name: The runner's image
         id: image
         run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      # A test executable is keyed by its C, compiler, flags and CPU.
+      # Only reuse archives from the same hosted image and group.
+      - name: Restore test binaries
+        id: binaries
+        continue-on-error: true
+        if: runner.environment == 'github-hosted' && !startsWith(matrix.group, 'split')
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/../vu-cache
-          key: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-${{ github.sha }}
-          restore-keys: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-
+          path: ${{ runner.temp }}/vu-binaries
+          key: vu-bin-v1-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h') }}
+          restore-keys: vu-bin-v1-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-
+      - name: Prepare the build store
+        run: python3 tests/ci_cache.py start
       # the compiler built from this seed by an earlier run on the same image (it depends only on the seed
       # and the C compiler): about 3 minutes saved per job whenever the seed hasn't changed. On a miss
       # ./vu builds it from the seed, as before, and the cache keeps it for the next run.
@@ -116,11 +117,6 @@ jobs:
           key: vuc-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
       - name: Build the compiler from the seed
         run: |
-          mkdir -p "$VU_CACHE"
-          # (access times back to 1970, so the first read of each binary this run updates its own: the
-          # last step keeps only the ones read or made after the stamp)
-          [ "$RUNNER_OS" = Linux ] && find "$VU_CACHE" -type f -exec touch -a -d @0 {} +
-          touch "$RUNNER_TEMP/stamp"; sleep 1
           ./vu version
       - name: Keep the compiler built from this seed (saved before any step replaces it)
         if: steps.vuc.outputs.cache-hit != 'true'
@@ -178,7 +174,7 @@ jobs:
 
       # ---- services
       - name: "Linux: PostgreSQL; std/auth, jobs, migrate and the templates; std/stripe, s3, mail; examples/saas"
-        if: matrix.group == 'services' && runner.os == 'Linux'
+        if: matrix.services && runner.os == 'Linux'
         run: |
           python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd
           ok=1
@@ -191,7 +187,7 @@ jobs:
           done
           [ $ok = 1 ]
       - name: vu speedup (Python functions ported to Vu, checked and swapped in)
-        if: matrix.group == 'services' && always()
+        if: matrix.services && always()
         run: |
           tests/run_speedup.sh > speedup.log 2>&1 && ok=1 || ok=0
           tail -3 speedup.log
@@ -199,7 +195,7 @@ jobs:
           [ -n "$fails" ] && echo "::error::run_speedup: $fails"
           [ $ok = 1 ]
       - name: std/ai against a fake Anthropic and OpenAI
-        if: matrix.group == 'services' && always()
+        if: matrix.services && always()
         run: |
           tests/run_ai.sh > ai.log 2>&1 && ok=1 || ok=0
           tail -6 ai.log
@@ -209,14 +205,14 @@ jobs:
 
       # ---- mcp
       - name: MCP filesystem server against the reference
-        if: matrix.group == 'mcp'
+        if: matrix.mcp && !cancelled()
         run: |
           tests/run_mcp.sh > mcp.log 2>&1 && ok=1 || ok=0
           tail -5 mcp.log
           grep -a -m5 -A3 'FAIL' mcp.log | cut -c1-900 | while IFS= read -r l; do echo "::error::$l"; done
           [ $ok = 1 ]
       - name: MCP time server against the reference
-        if: matrix.group == 'mcp' && runner.os == 'Linux' && always()
+        if: matrix.mcp && runner.os == 'Linux' && always()
         run: |
           tests/run_mcp_time.sh > time.log 2>&1 && ok=1 || ok=0
           tail -5 time.log
@@ -225,14 +221,14 @@ jobs:
           msg=$(echo "$rep" | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           [ $ok = 1 ] || { echo "::error::$msg"; exit 1; }
       - name: MCP SQLite server against the reference
-        if: matrix.group == 'mcp' && runner.os == 'Linux' && always()
+        if: matrix.mcp && runner.os == 'Linux' && always()
         run: |
           tests/run_mcp_sqlite.sh > sqlite.log 2>&1 && ok=1 || ok=0
           tail -5 sqlite.log
           msg=$(tail -10 sqlite.log | cut -c1-900 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           [ $ok = 1 ] || { echo "::error::$msg"; exit 1; }
       - name: MCP git server against the reference
-        if: matrix.group == 'mcp' && runner.os == 'Linux' && always()
+        if: matrix.mcp && runner.os == 'Linux' && always()
         run: |
           tests/run_mcp_git.sh > git.log 2>&1 && ok=1 || ok=0
           tail -5 git.log
@@ -250,21 +246,30 @@ jobs:
 
       # ---- split
       - name: Split builds against whole ones
-        if: startsWith(matrix.group, 'split')
+        if: matrix.split != '' && !cancelled()
         run: |
-          case "${{ matrix.group }}" in split) export SHARD=1/3 ;; split2) export SHARD=2/3 ;; split3) export SHARD=3/3 ;; esac
+          case "${{ matrix.split }}" in split) export SHARD=1/3 ;; split2) export SHARD=2/3 ;; split3) export SHARD=3/3 ;; esac
           tests/run_split.sh > split.log 2>&1 && ok=1 || ok=0
           tail -6 split.log
           msg=$(grep '^FAIL' split.log | head -5 | cut -c1-900 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           [ $ok = 1 ] || { echo "::error::$msg"; exit 1; }
 
-      # the store keeps only what this run used (Linux: a read updates a file's access time), so it
-      # doesn't grow without end
-      # (macOS doesn't keep access times reliably: there the store starts over past 3 GB)
-      - name: Keep only the binaries this run used
-        if: always()
-        run: |
-          before=$(du -sh "$VU_CACHE" | cut -f1)
-          if [ "$RUNNER_OS" = Linux ]; then find "$VU_CACHE" -type f ! -anewer "$RUNNER_TEMP/stamp" -delete
-          elif [ "$(du -sk "$VU_CACHE" | cut -f1)" -gt 3000000 ]; then find "$VU_CACHE" -mindepth 1 -delete; fi
-          echo "build store: $before before, $(du -sh "$VU_CACHE" | cut -f1) kept"
+      # Only successful pushes to main populate new archives. A miss or
+      # unavailable budget never prevents a build, or a test, from running.
+      - name: Limit the test binaries to this job's budget
+        id: stage
+        if: >-
+          success() && github.event_name == 'push' &&
+          steps.binaries.outcome == 'success' && steps.binaries.outputs.cache-hit != 'true' &&
+          needs.matrix.outputs.bytes > 0
+        continue-on-error: true
+        env:
+          JOB_BYTES: ${{ needs.matrix.outputs.bytes }}
+        run: python3 tests/ci_cache.py stage
+      - name: Save test binaries
+        if: success() && steps.stage.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vu-binaries
+          key: ${{ steps.binaries.outputs.cache-primary-key }}

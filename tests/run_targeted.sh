@@ -6,7 +6,7 @@
 #   compile MS   Vu's front end (not the C compiler) finishes within MS milliseconds
 # leak checking (LeakSanitizer) where the platform has it: not on macOS
 leaks=detect_leaks=1; [ "$(uname)" = Darwin ] && leaks=detect_leaks=0
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 # The compiler under test: ../vu (compiler/vuc) by default, or another build of it (VU=/path/to/vuc).
 VU=${VU:-"$PWD/../vu"}
 pass=0; fail=0
@@ -17,11 +17,19 @@ self="$PWD/run_targeted.sh"
 where() { grep -A12 'ERROR' "$1" 2>/dev/null | grep -m6 '^ *#[0-9]' | sed 's/^ *//; s/ 0x[0-9a-f]* / /' | tr '\n' ' ' | cut -c1-600 | sed 's/^./; at: &/'; }
 # One test: its three lines (ok/FAIL, attack, result) on stdout, built and run in a folder of its own.
 one() {
-  f=$1; work=$(mktemp -d)
-  attack=$(sed -n '1s/^# attack: //p' "$f")
-  kind=$(sed -n '2s/^# expect: \([a-z]*\) .*/\1/p' "$f")
-  want=$(sed -n '2s/^# expect: [a-z]* //p' "$f")
-  args=$(sed -n '3s/^# args: //p' "$f")
+  f=$1; work=$(mktemp -d) || return 1
+  # Read the header once. Keep leading and trailing spaces and leave
+  # backslashes untouched in the expected output.
+  attack= kind= want= args=
+  { IFS= read -r h1; IFS= read -r h2; IFS= read -r h3; } < "$f"
+  case "$h1" in '# attack: '*) attack=${h1#\# attack: } ;; esac
+  case "$h2" in
+    '# expect: '*" "*)
+      spec=${h2#\# expect: }
+      kind=${spec%% *}
+      case "$kind" in ''|*[!a-z]*) kind= ;; *) want=${spec#* } ;; esac ;;
+  esac
+  case "$h3" in '# args: '*) args=${h3#\# args: } ;; esac
   if [ "$kind" = compile ]; then
     ms=$(timeout 120 $VU build "$f" --debug --time -o "$work/prog" 2>&1 | sed -n 's/^vu: front end \([0-9]*\).*/\1/p')
     if [ -n "$ms" ] && [ "$ms" -le "$want" ]; then pass=$((pass+1)); echo "ok    $f"; why="front end took $ms ms"
@@ -34,14 +42,14 @@ one() {
     if [ $code -ne 0 ]; then ok=0; why="failed to compile: $out"
     else
       got=$(cd "$work" && timeout ${VU_TARGETED_TIMEOUT:-20} ./prog $args 2>&1); rc=$?
-      if [ $rc -eq 101 ] && printf '%s' "$got" | grep -qF "$want"; then ok=1; why="stopped safely: $(printf '%s' "$got" | grep -m1 panic)"
+      if [ $rc -eq 101 ] && printf '%s' "$got" | grep -qF -- "$want"; then ok=1; why="stopped safely: $(printf '%s' "$got" | grep -m1 panic)"
       elif [ $rc -eq 0 ]; then ok=0; why="RAN TO COMPLETION (should have stopped): $(printf '%s' "$got" | head -1)"
       # (a sanitizer's line first: one at the exit comes after the panic's, which hid it in CI)
       else ok=0; printf '%s\n' "$got" > "$work/err"
         why="exit $rc: $( { grep -m1 'Sanitizer\|runtime error' "$work/err" || grep -m1 panic "$work/err"; } | cut -c1-150)$(where "$work/err")"; fi
     fi
   elif [ "$kind" = reject ]; then
-    if [ $code -eq 1 ] && printf '%s' "$out" | grep -qF "$want"; then ok=1; why="rejected: $(printf '%s' "$out" | head -1 | sed 's/^[^:]*:[0-9]*: error: //')"
+    if [ $code -eq 1 ] && printf '%s' "$out" | grep -qF -- "$want"; then ok=1; why="rejected: $(printf '%s' "$out" | head -1 | sed 's/^[^:]*:[0-9]*: error: //')"
     elif [ $code -eq 0 ]; then ok=0; run=$(cd "$work" && timeout 10 ./prog 2>&1 | grep -m1 'ERROR: AddressSanitizer[^ ]* [a-z-]*\|runtime error'); why="ACCEPTED (should be rejected)${run:+; at runtime: $run}"
     else ok=0; why="wrong error: $out"; fi
   else
@@ -86,24 +94,36 @@ one() {
   rm -rf "$work"
 }
 
-if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
+if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit $?; fi
 
 # The tests run several at a time (VU_TARGETED_JOBS, default one per core): each is a C build and a run
 # under the sanitizers, and the C compiler is most of the time. The compile-time tests run alone
 # afterwards, so the others' load doesn't count in their timings. The report keeps the files' order.
 jobs=${VU_TARGETED_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
-res=$(mktemp -d); mkdir -p "$res/targeted"
-# SHARD=I/N runs every Nth test from the Ith (the gate runs the suite as N shards side by side)
+case "$jobs" in 0*|*[!0-9]*|'') echo "invalid worker count: $jobs" >&2; exit 2 ;; esac
+res=$(mktemp -d) || exit 1
+trap 'rm -rf "$res"' EXIT
+mkdir -p "$res/targeted" || exit 1
+# Preserve the shell glob order and cksum assignment. Avoid starting a
+# process for each file on every runner, including the files it skips.
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
-# Select once. Keep the existing POSIX checksum assignment and report order.
+case "$si:$sn" in *[!0-9:]*|0*|*:0*|:*|*:) echo "invalid SHARD: $shard" >&2; exit 2 ;; esac
+[ "$shard" = "$si/$sn" ] && [ "$si" -le "$sn" ] || exit 2
+if [ "$sn" = 1 ]; then
+  printf '%s\n' targeted/${ONLY:-*}.vu > "$res/paths" || exit 1
+elif command -v python3 >/dev/null && [ -f targeted_shard.py ]; then
+  printf '%s\n' targeted/${ONLY:-*}.vu | python3 targeted_shard.py "$shard" > "$res/paths" || exit 1
+else
+  # Standalone copies can still run with just the shell and POSIX tools.
+  for f in targeted/${ONLY:-*}.vu; do
+    sum=$(printf '%s' "$f" | cksum) || exit 1
+    [ $((${sum%% *} % sn + 1)) -eq "$si" ] && printf '%s\n' "$f"
+  done > "$res/paths"
+fi
 # Timing-sensitive cases run alone after the worker pool drains.
 : > "$res/selected"; : > "$res/timed"; : > "$res/parallel"
-for f in targeted/${ONLY:-*}.vu; do
+while IFS= read -r f; do
   [ -f "$f" ] || continue
-  if [ "$sn" != 1 ]; then
-    sum=$(printf '%s' "$f" | cksum) || exit 1
-    [ $((${sum%% *} % sn + 1)) -eq "$si" ] || continue
-  fi
   printf '%s\n' "$f" >> "$res/selected"
   second=
   { IFS= read -r first && IFS= read -r second; } < "$f"
@@ -111,17 +131,24 @@ for f in targeted/${ONLY:-*}.vu; do
     '# expect: compile '*) printf '%s\n' "$f" >> "$res/timed" ;;
     *) printf '%s\n' "$f" >> "$res/parallel" ;;
   esac
-done
-xargs -P "$jobs" -I{} sh "$self" --one {} "$res/{}.out" < "$res/parallel"
+done < "$res/paths"
+workers=0
+if [ -s "$res/parallel" ]; then
+  xargs -P "$jobs" -I{} sh "$self" --one {} "$res/{}.out" < "$res/parallel" || workers=1
+fi
 while IFS= read -r f; do
-  one "$f" </dev/null > "$res/$f.out"
+  one "$f" </dev/null > "$res/$f.out" || workers=1
 done < "$res/timed"
 while IFS= read -r f; do
-  if [ -s "$res/$f.out" ]; then cat "$res/$f.out"
+  if [ -s "$res/$f.out" ]; then
+    while IFS= read -r line; do printf '%s\n' "$line"; done < "$res/$f.out"
   else printf 'FAIL  %s\n      attack: \n      result: NO RESULT (the runner itself failed)\n' "$f"; fi
 done < "$res/selected" > "$res/all"
 cat "$res/all"
 pass=$(grep -c '^ok    ' "$res/all"); fail=$(grep -c '^FAIL  ' "$res/all")
-rm -rf "$res"
+if [ "$workers" -ne 0 ] || [ $((pass + fail)) -ne "$(wc -l < "$res/selected")" ]; then
+  echo 'FAIL  targeted worker exited early or returned an incomplete result'
+  fail=$((fail+1))
+fi
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

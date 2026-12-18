@@ -1,0 +1,19 @@
+# attack: a nested loop, two separately retained uses, a continue before the first use, and a value outliving both loops
+# expect: output HELLO_É|HELLO_É|HELLO_É|HELLO_É|HELLO_É|STRASSE|STRASSE|STRASSE|STRASSE|STRASSE|İ|İ|İ|İ|İ|NO_WORD|NO_WORD|NO_WORD|NO_WORD|NO_WORD||||||X_X|X_X|X_X|X_X|X_X/X_X
+fn normalize(s: Str) -> Str:
+  return s.upper().replace("-", "_")
+
+fn render(words: [Str]) -> Str:
+  var kept: [Str] = []
+  var prev = ""
+  for word in words:
+    for j in 0..6:
+      if j == 0: continue
+      if j == 2: kept.push(prev)
+      prev = normalize(word)
+      if j % 2 == 1: kept.push(normalize(word))
+    kept.push(normalize(word))
+  return "|".join(kept) + "/" + prev
+
+fn main():
+  print(render(["hello-É","Straße","İ","NO-WORD","","X-X"]))

@@ -1,0 +1,23 @@
+# attack: one evaluation per push, stable ties, an empty range and a short final prefix
+# expect: output 0 31 286926363465424326 -7464382443827120597 -1493574298918529149 -8395774384026960088
+type Record:
+  score, pos: Int
+
+fn produce(var seen: Int) -> Record:
+  let i = seen
+  seen += 1
+  return Record((i * 19) % 43 - 21, i)
+
+fn calc(n: Int) -> Int:
+  var data: [Record] = []
+  var count = 0
+  for i in 0..n: data.push(produce(&count))
+  data.sort(key: fn(r) => -r.score)
+  var keep = 13
+  if data.len < keep: keep = data.len
+  var chk = count
+  for i in 0..keep: chk = chk *% 31 +% data[i].pos
+  return chk
+
+fn main():
+  print("{calc(0)} {calc(1)} {calc(11)} {calc(13)} {calc(14)} {calc(40003)}")

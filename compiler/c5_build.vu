@@ -138,7 +138,7 @@ fn vis(sig: Str) -> Str:
 fn vis_clone(sig: Str, body: Str) -> Str:
   let v = vis(sig)
   if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find("(*(&(", 0) < 0: return v
-  if v.find(" vu_main(", 0) >= 0: return v
+  if v.find(" vu_main(", 0) >= 0 or v.startswith("VU_FN VU_WORD_INLINE "): return v
   # (clang refuses target_clones beside noinline, and never inlines such a function anyway:
   # VU_CLONE_NI is both under gcc, the versions alone under clang; other attributes: no versions)
   var r = v[6..v.len]
@@ -670,6 +670,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
+    elif not g.lean and not g.workload_off and not g.c_off and not g.fails and (word_classifier(node.kids[1], params, ret) or bp_compare(g, node.kids[1], params, ret)):
+      sig = "static VU_WORD_INLINE " + sig[7..sig.len]
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
@@ -682,7 +684,14 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
   # LeakSanitizer to report)
   if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = VU_SLOT_EARLY(" + g.boxret + ");")
+  let body_start = g.lines.len
   let div = stmts(&g, node.kids[1])
+  if name in g.bclass:
+    # Check the complete function before changing its emitted body.
+    opt_note(&g, node.line, "evaluate the pure Byte predicate with a 16-byte table")
+    if not g.c_off:
+      g.lines.truncate(body_start)
+      emit(&g, "return " + bp_member(g.bclass[name], "v_" + params[0].name, false) + ";")
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
     g.main_exit = g.main_fn or g.run_once
@@ -1736,9 +1745,11 @@ fn wp_id(var t: WpIn, p: Str) -> Int:
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
 # expression each returns, for the 16-byte scans (scan_test), which test it in place of the call.
 fn bp_prepare(var g: G, items: [Node]):
+  var shifts: {Str: Str} = {}
   var found: {Str: Node} = {}
+  var unary: {Str: Int} = {}
   for name, f in g.fns:
-    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or f.ret != "Bool" or f.fails: continue
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or (f.ret != "Bool" and f.ret != "Byte") or f.fails: continue
     if f.params.len == 0 or f.params.len > 4: continue
     let it = items[f.item]
     if it.k != "fn" or it.op != "" or it.kids.len < 2: continue
@@ -1749,9 +1760,217 @@ fn bp_prepare(var g: G, items: [Node]):
       ps.push(pa.name + "")
     if not ok: continue
     let body = it.kids[1]
+    if f.ret == "Byte":
+      if not g.workload_off and ps.len == 1:
+        let off = bp_offset(body, ps[0])
+        if off != "": shifts[name] = off
+      continue
+    if body.kids.len == 2 and not g.workload_off:
+      let test = bp_guard(g, body, ps)
+      if test.k == "bin": found[name] = test
+      continue
     if body.kids.len != 1 or body.kids[0].k != "return" or body.kids[0].kids.len != 1: continue
+    if ps.len == 1 and not g.workload_off: unary[name] = f.item
     if bp_ok(g, body.kids[0].kids[0], ps): found[name] = copy_node(body.kids[0].kids[0])
+  var classes: {Str: ByteClass} = {}
+  if not g.workload_off and (not g.c_off or g.rep_on):
+    # Work from the original definitions. Declaration order can't
+    # change the depth limit or the result of the analysis.
+    for nm, item in unary:
+      if nm in found: continue
+      let param = g.fns[nm].params[0].name
+      var room = 256
+      let tree = bp_expand(g, items, unary, items[item].kids[1].kids[0].kids[0], param, param, 0, &room)
+      if room >= 0 and bp_tests(tree, param) > 0: found[nm] = tree
+    for nm, predicate in found:
+      let ps = g.fns[nm].params
+      if ps.len != 1: continue
+      let tab = bp_class(predicate, ps[0].name)
+      if tab.cols != "": classes[nm] = tab
+  swap(&g.bclass, &classes)
   swap(&g.bpred, &found)
+  swap(&g.boffset, &shifts)
+
+# Leaving the bound visible at the call lets the C compiler discard
+# the vector path for short literal strings. Restrict this to a flat
+# comparison, an optional length guard and literal Bool returns.
+fn bp_limit(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field": return e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name"
+  return e.k == "bin" and (e.op == "-" or e.op == "+" or e.op == "!=") and e.kids.len == 2 and bp_limit(e.kids[0]) and bp_limit(e.kids[1])
+
+fn bp_ret(e: Node) -> Bool:
+  return e.k == "return" and e.kids.len == 1 and e.kids[0].k == "bool"
+
+fn bp_reject(e: Node) -> Bool:
+  return e.k == "if" and e.op == "" and not e.flag2 and e.kids.len == 2 and e.kids[1].kids.len == 1 and bp_ret(e.kids[1].kids[0])
+
+fn bp_compare(g: G, b: Node, params: [Param], ret: Str) -> Bool:
+  let n = b.kids.len
+  if ret != "Bool" or n < 2 or n > 3 or params.len < 2 or params.len > 4 or not g.scan_on: return false
+  if not bp_ret(b.kids[n - 1]): return false
+  if n == 3 and (not bp_reject(b.kids[0]) or not bp_limit(b.kids[0].kids[0])): return false
+  for pa in params:
+    if pa.is_var or pa.is_own or (pa.ty != "Int" and pa.ty != "Str"): return false
+  let step = b.kids[n - 2]
+  if step.k != "range" and not (step.k == "if" and step.op == "parmap" and step.name2 == "find"): return false
+  let lp = pm_loop_of(step)
+  if lp.k != "range" or lp.kids.len != 3 or lp.kids[2].kids.len != 1: return false
+  if lp.kids[0].k != "int" or lp.kids[0].ival != 0 or lp.kids[1].k != "field" or not bp_limit(lp.kids[1]): return false
+  let st = lp.kids[2].kids[0]
+  if not bp_reject(st) or st.kids[0].k != "bin" or st.kids[0].op != "!=": return false
+  let plan = scan_range(g, lp, "limit")
+  return plan.ok and plan.lseq.len == 2
+
+# A byte translated by a constant only inside an inclusive interval.
+# Both endpoints must stay in range. No vector pass may hide an overflow.
+fn bp_byte(e: Node) -> Int:
+  if (e.k == "int" or e.k == "char") and not e.big and e.ival >= 0 and e.ival <= 255: return e.ival
+  return -1
+
+fn bp_param(e: Node, name: Str) -> Bool:
+  return e.k == "name" and e.name == name
+
+fn bp_offset(body: Node, name: Str) -> Str:
+  if body.kids.len != 2: return ""
+  let yes = body.kids[0]
+  let no = body.kids[1]
+  if yes.k != "if" or yes.op != "" or yes.flag2 or yes.kids.len != 2 or yes.kids[1].kids.len != 1: return ""
+  if no.k != "return" or no.kids.len != 1 or not bp_param(no.kids[0], name): return ""
+  let test = yes.kids[0]
+  if test.k != "bin" or test.op != "and" or test.kids.len != 2: return ""
+  let a = test.kids[0]
+  let b = test.kids[1]
+  if a.k != "bin" or a.op != ">=" or a.kids.len != 2 or not bp_param(a.kids[0], name): return ""
+  if b.k != "bin" or b.op != "<=" or b.kids.len != 2 or not bp_param(b.kids[0], name): return ""
+  let lo = bp_byte(a.kids[1])
+  let hi = bp_byte(b.kids[1])
+  let ret = yes.kids[1].kids[0]
+  if lo < 0 or hi < lo or ret.k != "return" or ret.kids.len != 1: return ""
+  let change = ret.kids[0]
+  if change.k != "bin" or change.kids.len != 2 or not bp_param(change.kids[0], name): return ""
+  var delta = bp_byte(change.kids[1])
+  if delta <= 0 or (change.op != "+" and change.op != "-"): return ""
+  if change.op == "-": delta = -delta
+  if lo + delta < 0 or hi + delta > 255: return ""
+  return "{lo}, {hi}, {delta}"
+
+# Inline a call only for another single-return Byte predicate applied
+# directly to this parameter. Recursion, free names and excessive
+# expansion fall back to the original calls. bp_tests checks the result.
+fn bp_expand(g: G, items: [Node], unary: {Str: Int}, e: Node, from: Str, to: Str, depth: Int, var room: Int) -> Node:
+  room -= 1
+  if room < 0 or depth > 4: return blank_node()
+  if bp_param(e, from): return an(to, e.line)
+  if e.k == "bool" or bp_byte(e) >= 0: return copy_node(e)
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name":
+    let callee = e.kids[0].name
+    let arg1 = e.kids[1]
+    if callee == from or not (callee in unary) or arg1.k != "arg" or arg1.flag or arg1.name != "": return blank_node()
+    if arg1.kids.len != 1 or not bp_param(arg1.kids[0], from): return blank_node()
+    let next = items[unary[callee]].kids[1].kids[0].kids[0]
+    return bp_expand(g, items, unary, next, g.fns[callee].params[0].name, to, depth + 1, &room)
+  if e.k != "bin" and e.k != "un": return blank_node()
+  var node = anode(e.k, e.line)
+  node.op = e.op + ""
+  for k in e.kids:
+    let inner = bp_expand(g, items, unary, k, from, to, depth, &room)
+    if inner.k == "": return blank_node()
+    node.kids.push(inner)
+  return node
+
+# A repeated read may also appear directly in a loop. The first
+# comparison must evaluate it, and every read must use the same
+# variable or the same pair of names s[i]. No calls or arithmetic.
+fn bp_key(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name":
+    return "#" + e.kids[0].name + "[" + e.kids[1].name + "]"
+  return ""
+
+fn bp_first(e: Node) -> Node:
+  if e.k != "bin" or e.kids.len != 2: return blank_node()
+  if e.op == "and" or e.op == "or": return bp_first(e.kids[0])
+  let pick = 1 if bp_byte(e.kids[0]) >= 0 else 0
+  if bp_key(e.kids[pick]) == "": return blank_node()
+  return copy_node(e.kids[pick])
+
+# A pure Boolean combination of comparisons between one Byte and
+# literals. Count the comparisons and reject any other operation.
+fn bp_tests(e: Node, param: Str) -> Int:
+  if e.k == "bool": return 0
+  if e.k == "un" and e.op == "not" and e.kids.len == 1: return bp_tests(e.kids[0], param)
+  if e.k != "bin" or e.kids.len != 2: return -1
+  let a = e.kids[0]
+  let b = e.kids[1]
+  if e.op == "and" or e.op == "or":
+    let x = bp_tests(a, param)
+    let y = bp_tests(b, param)
+    if x < 0 or y < 0: return -1
+    return x + y
+  if not is_cmp_op(e.op): return -1
+  if (bp_key(a) == param and bp_byte(b) >= 0) or (bp_byte(a) >= 0 and bp_key(b) == param): return 1
+  return -1
+
+# Only on trees accepted by bp_tests. No calls or user code executed.
+fn bp_matches(e: Node, x: Int) -> Bool:
+  if e.k == "bool": return e.flag
+  if e.k == "un": return not bp_matches(e.kids[0], x)
+  if e.op == "and": return bp_matches(e.kids[0], x) and bp_matches(e.kids[1], x)
+  if e.op == "or": return bp_matches(e.kids[0], x) or bp_matches(e.kids[1], x)
+  var a = bp_byte(e.kids[0])
+  var b = bp_byte(e.kids[1])
+  if a < 0: a = x
+  if b < 0: b = x
+  if e.op == "==": return a == b
+  if e.op == "!=": return a != b
+  if e.op == "<": return a < b
+  if e.op == "<=": return a <= b
+  if e.op == ">": return a > b
+  return a >= b
+
+# The low nibble selects a column, the high nibble a bit in that
+# column. Bits 8..15 read as zero. Complement when the entire upper
+# half matches. A mixed upper half keeps its ordinary comparisons.
+type ByteClass:
+  cols: Str
+  inverse: Bool
+
+fn bp_class(e: Node, param: Str) -> ByteClass:
+  if param == "" or node_count(e, 0) > 256 or bp_tests(e, param) < 6: return ByteClass("", false)
+  let inv = bp_matches(e, 128)
+  for x in 129..256:
+    if bp_matches(e, x) != inv: return ByteClass("", false)
+  var cols: [Str] = []
+  for lo in 0..16:
+    var bits = 0
+    for hi in 0..8:
+      if bp_matches(e, hi * 16 + lo) != inv: bits = bits | (1 << hi)
+    cols.push("{bits}")
+  return ByteClass(join(cols, ", "), inv)
+
+fn bp_member(t: ByteClass, v: Str, vector: Bool) -> Str:
+  let f = "vu_b16_member" if vector else "vu_byte_member"
+  let code = "({{ static const uint8_t vu_bt[16] = {{" + t.cols + "}}; " + f + "(" + v + ", vu_bt); }})"
+  if t.inverse:
+    if vector: return sm_not(code)
+    return "(!" + code + ")"
+  return code + ""
+
+# A leading guard that returns a Bool and a final test, both on Bytes.
+fn bp_guard(g: G, body: Node, ps: [Str]) -> Node:
+  let guard = body.kids[0]
+  let last = body.kids[1]
+  if guard.k != "if" or guard.op != "" or guard.flag2 or guard.kids.len != 2 or guard.kids[1].kids.len != 1: return blank_node()
+  let ret = guard.kids[1].kids[0]
+  if ret.k != "return" or ret.kids.len != 1 or ret.kids[0].k != "bool": return blank_node()
+  if last.k != "return" or last.kids.len != 1: return blank_node()
+  if not bp_ok(g, guard.kids[0], ps) or not bp_ok(g, last.kids[0], ps): return blank_node()
+  if ret.kids[0].flag: return ab("or", guard.kids[0], last.kids[0], guard.line)
+  var nt = anode("un", guard.line)
+  nt.op = "not"
+  nt.kids.push(copy_node(guard.kids[0]))
+  return ab("and", nt, last.kids[0], guard.line)
 
 fn bp_ok(g: G, e: Node, ps: [Str]) -> Bool:
   if e.k == "bool" or e.k == "char": return true
@@ -4283,6 +4502,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push(rt_amemo())
     for d in g.memo_decls: out.push(d)
     out.push("/* end of adaptive memoization */")
+  elif g.live_memo: out.push("/* vu-memo-candidate */")
   if g.jtypes.len > 0 or "~any" in g.jset:
     out.push(json_words(g))
     out.push(rt_json())
@@ -7749,6 +7969,10 @@ fn memo_pass(var g: G, items: [Node]):
         # (a recursion keyed within each outer call, memo_inv: its subproblems, a table's worth of them)
         if name in g.memo_inv: g.memo_picks[name] = "16384 6554 64"
         else: g.memo_picks[name] = "512 6554 64" if memo_strs(g.fns[name]) else "4096 6554 64"
+      elif why == "" and not g.live_memo and name in g.fns:
+        let i = g.fns[name].item
+        if i >= 0 and i < items.len and items[i].kids.len > 1 and memo_work(items[i].kids[1]) >= 256:
+          g.live_memo = true
       if g.memo_rep:
         var w = why + ""
         if w == "": w = memo_auto_why(g, items, name, cg)
@@ -9204,6 +9428,20 @@ fn on_path(fs: Fs, os: Os, name: Str) -> Bool:
         err(e): return true
   return false
 
+# Linux ARM reports Features and a CPU part per core, including
+# heterogeneous systems. Keep each distinct hardware line, without
+# depending on how many times a virtual CPU appears.
+fn cpu_info_key(info: Str) -> Str:
+  var cpu = ""
+  var seen: {Str: Bool} = {}
+  for ln in info.split("\n"):
+    if ln.startswith("model name") or ln.startswith("flags") or ln.startswith("Features") or ln.startswith("CPU implementer") or ln.startswith("CPU architecture") or ln.startswith("CPU variant") or ln.startswith("CPU part") or ln.startswith("CPU revision") or ln.startswith("isa\t"):
+      if ln not in seen:
+        seen[ln] = true
+        cpu += ln + "\n"
+      if ln.startswith("flags"): break
+  return cpu
+
 # The CPU a -march=native build is made for, for the keys of kept binaries and objects: a binary
 # made on one machine can stop with "illegal instruction" on another (a cloud VM moved to a newer
 # CPU did, with vu run's kept binaries). "" when the build isn't for this CPU.
@@ -9212,27 +9450,41 @@ fn cpu_key(fs: Fs, os: Os, flags: [Str]) -> Str:
   for f in flags:
     if f.endswith("=native"): native = true
   if not native: return ""
-  var cpu = ""
-  let info = fs.read("/proc/cpuinfo") else ""
-  for ln in info.split("\n"):
-    if ln.startswith("model name") or ln.startswith("flags"):
-      cpu += ln + "\n"
-      if ln.startswith("flags"): break
+  var cpu = cpu_info_key(fs.read("/proc/cpuinfo") else "")
   if cpu == "": cpu = (os.output(["sysctl", "-n", "machdep.cpu.brand_string", "hw.optional.arm64"]) else "") + ""
+  if cpu.strip() == "": return random_bytes(16).hex()
   return cpu
 
-# How deep the C's brackets nest (strings and characters included: an upper bound).
 fn mac_host(fs: Fs) -> Bool:
   return fs.exists("/System/Library/CoreServices/SystemVersion.plist")
 
+# Count C tokens. A large embedded string or comment can contain hundreds
+# of opening or closing brackets that the C parser will never see.
 fn nesting(c: Str) -> Int:
   var d = 0
   var most = 0
-  for b in bytes(c):
-    if b == '(' or b == '[' or b == '{':
+  var i = 0
+  while i < c.len:
+    let b = c[i]
+    i += 1
+    if b == '"' or b == '\'':
+      while i < c.len:
+        let x = c[i]
+        i += 1
+        if x == b: break
+        if x == '\\': i += 1
+    elif b == '/' and i < c.len and c[i] == '*':
+      let end = c.find("*/", i + 1)
+      if end < 0: break
+      i = end + 2
+    elif b == '/' and i < c.len and c[i] == '/':
+      let end = c.find("\n", i + 1)
+      if end < 0: break
+      i = end + 1
+    elif b == '(' or b == '[' or b == '{':
       d += 1
       if d > most: most = d
-    elif b == ')' or b == ']' or b == '}': d -= 1
+    elif (b == ')' or b == ']' or b == '}') and d > 0: d -= 1
   return most
 
 # ---- split builds
@@ -9245,7 +9497,7 @@ fn shq(s: Str) -> Str:
 # first #line names, in order, and cut into parts of about 6,000 lines of C (on bench/rebuild,
 # 3,000 made the first build 18% slower and a rebuild 13% faster). A change to one function then
 # changes only its part's C.
-fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
+fn split_parts(csrc: Str, size: Int, hot: {Str: Int}, pack: Bool) -> [[Str]]:
   # (each function's text, as the part's C has it: followed by a newline)
   # (the whole C split, its pieces read in place, and the first, the C before the functions, skipped)
   # (the functions in hot, edited lately (sp_hot), in a part of their own, the last)
@@ -9282,9 +9534,9 @@ fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
   # ran 1.2% more instructions: kept as they were, a build with nothing edited lately is the same as
   # before.)
   var parts: [[Str]] = []
+  var cur: [Str] = []
+  var n = 0
   for k in 0..groups.len:
-    var cur: [Str] = []
-    var n = 0
     for j in 0..groups[k].len:
       var f = ""
       swap(&f, &groups[k][j])
@@ -9304,7 +9556,15 @@ fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
           swap(&done, &cur)
           parts.push(done)
         n = 0
-    if cur.len > 0: parts.push(cur)
+    # GCC writes debug information for the shared types in every object.
+    # On large debug builds fill a part across small modules, with a cut
+    # every 16 modules so an edit cannot move all the later boundaries.
+    if not pack or (k + 1) % 16 == 0 or k + 1 == groups.len:
+      if cur.len > 0:
+        var tail: [Str] = []
+        swap(&tail, &cur)
+        parts.push(tail)
+      n = 0
   if hotp.len > 0: parts.push(hotp)
   return parts
 
@@ -10170,6 +10430,15 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # (VU_SPLIT_LINES: the parts' size, for tests that want several parts of a small program)
   let sl = int(os.env("VU_SPLIT_LINES")) else 0
   if sl > 0: size = sl
+  let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
+  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
+  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+  var gcc = false
+  if not is_clang and (cc0 == "cc" or cc0.startswith("gcc") or cc0.endswith("-gcc")) and csrc.len > 1000000:
+    let version = os.output([cflags[0] + "", "--version"]) else ""
+    gcc = version.find("Free Software Foundation", 0) >= 0
+  let pack = gcc and not opt and head.len >= 1000000 and csrc.len >= 4000000
+  if pack and sl <= 0: size = 48000 if head.len >= 4000000 else 24000
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
   var abs = path + ""
@@ -10190,7 +10459,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     hot = sp_hot(fs, slot, hot_id, sums, size)
   # (an extern function's body calls the glue, which part 0 alone includes: it goes in part 0)
   var lists: [[Str]] = [[]]
-  var cut = split_parts(csrc, size, hot)
+  var cut = split_parts(csrc, size, hot, pack)
   # (the tried copies, VU_FNI, static inline: in each part that calls them (split_link), or in the header
   # for every part when the parts aren't linked)
   let linking = os.env("VU_SPLIT_LINK") != "off"
@@ -10256,11 +10525,8 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # part 0, instead of parsed by each. Made, when it isn't kept yet, by the jobs' driver below while
   # part 0 (which includes the header itself) already compiles; a part's job takes the header as it
   # is (-include) if it couldn't be made. Either way the part's C and its object are the same.
-  let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
   var pch_job = false
-  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
-  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
   if is_clang and parts.len > 0:
     pch = slot + "/head-" + hkey[0..24] + ".pch"
     if not fs.exists(pch):
@@ -10320,6 +10586,17 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     # over the compiler's and vgolint's parts, whose long string literals made bytes overstate some)
     job_size.push(made[i].lines * 1000000 + i)
     jobs += 1
+  # GCC looks for head.h.gch next to the #include. Make it in this
+  # build's private directory only when many parts actually need compiling.
+  # Failed or unsupported precompilation falls back to the original header.
+  if gcc and jobs >= 8 and os.env("VU_SYS_PCH") != "off":
+    let ph = pdir + "/head.h"
+    var pc = ""
+    for a in cflags:
+      if not a.startswith("-l") and not a.startswith("-L"): pc += shq(a) + " "
+    pc += "-DVU_PART -c -x c-header " + shq(ph) + " -o " + shq(ph + ".tmp") + " && mv " + shq(ph + ".tmp") + " " + shq(ph + ".gch") + " || rm -f " + shq(ph + ".tmp")
+    fs.write(pdir + "/pch.sh", pc + "\n") else 0
+    pch_job = true
   var rc = 0
   if jobs > 0 or job0:
     # (the biggest parts first: a big part started last, after the pool had drained the small ones, was
@@ -10513,22 +10790,27 @@ fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, arg
       if argl[i] == "-mllvm" or argl[i - 1] == "-mllvm" or argl[i].startswith("-fbracket-depth="): continue
       device.push(argl[i] + "")
     if (os.run(device) else 1) == 0: return 0
-  # (clang: the system headers every program includes, from a precompiled header kept in the cache)
-  let pch = sys_pch(fs, os, argl, cfile)
+  # An exact runtime prefix, or just the common system headers. The C
+  # file stays self-contained, including for --emit-c and a failed cache.
+  let pch = sys_pch(fs, os, argl, cfile, csrc)
   if pch != "":
     var a2 = ["sh", "-c", "exec \"$@\" 2>\"$0\"", work + "/pch.err"]
     for a in argl:
       if a == cfile:
-        a2.push("-include-pch")
-        a2.push(pch + "")
+        if pch.endswith(".gch"):
+          a2.push("-include")
+          a2.push(pch[0..pch.len - 4])
+        else:
+          a2.push("-include-pch")
+          a2.push(pch + "")
       a2.push(a + "")
     let rc = os.run(a2) else 127
     let said = fs.read(work + "/pch.err") else ""
     fs.remove(work + "/pch.err") else 0
-    if rc == 0 or not pch_refused(said):
+    if rc == 0 or (not pch.endswith(".gch") and not pch_refused(said)):
       if said != "": eprint(said.rstrip())
       return rc
-    # (a precompiled header clang won't take, as after the system's headers or clang itself changed:
+    # (a snapshot the compiler could not use, as after a version change:
     # made again next time; this build goes without)
     fs.remove(pch) else 0
   return os.run(argl) else 127
@@ -10583,14 +10865,34 @@ const SYS_PCH_TEXT = """
 #include <sys/time.h>
 """
 
-fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
+# The generated prefix includes every program-specific define before
+# runtime.c. Its include guard leaves the original C independently usable.
+# GCC may reuse a header after a system dependency changes, so its larger
+# snapshots live only in a single CI job, outside the binary archives.
+fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str, csrc: Str) -> Str:
   if os.env("VU_SYS_PCH") == "off" or argl.len == 0: return ""
   let cc0 = argl[0][find_last(argl[0], "/") + 1..argl[0].len]
   let mac = fs.exists("/System/Library/CoreServices/SystemVersion.plist")
-  if cc0.find("clang", 0) < 0 and not (cc0 == "cc" and mac): return ""
+  let clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and mac)
+  var job = ""
+  if os.env("GITHUB_ACTIONS") == "true" and os.env("VU_CACHE") != "": job = os.env("RUNNER_TEMP")
+  # Include CI's Linux cross compiler. Its driver and target flags are in
+  # the header key, and a GCC header never leaves the job that built it.
+  let gcc = cc0 == "cc" or cc0 == "gcc" or cc0.startswith("gcc-") or cc0 == "aarch64-linux-gnu-gcc"
+  if not clang and (job == "" or not gcc): return ""
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if job != "": home = job + ""
   if home == "": return ""
+  var header = SYS_PCH_TEXT
+  let instrumented = has_str(argl, "-fsanitize=address,undefined") or has_str(argl, "-fsanitize=thread")
+  # Clang's sanitizer builds saw no end-to-end saving beyond the
+  # system headers. Leave external glue and nonstandard defines alone.
+  if not (clang and instrumented) and os.env("VU_CDEFS") == "" and not has_str(argl, "-iquote") and not has_str(argl, "-shared") and not has_str(argl, "-dynamiclib"):
+    let marker = "\n#endif /* VU_RUNTIME_INCLUDED */\n"
+    let end = csrc.find(marker, 0)
+    if end >= 0: header = csrc[0..end + marker.len]
+  if not clang and header == SYS_PCH_TEXT: return ""
   # (its options: the compile's, without the input, the output and the libraries)
   var pc: [Str] = []
   var k = 0
@@ -10600,20 +10902,24 @@ fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
     elif a != cfile and not a.startswith("-l") and not a.startswith("-L") and not a.startswith("-Wl,") and a != "-static" and a != "-shared" and a != "-dynamiclib": pc.push(a + "")
     k += 1
   let dir = home + "/vu/pch"
-  let base = dir + "/" + sha256(join(pc, "\n") + "\n" + SYS_PCH_TEXT).hex()[0..32]
-  let pch = base + ".pch"
-  if fs.exists(pch): return pch
+  let base = dir + "/" + sha256(join(pc, "\n") + "\n" + header).hex()[0..32]
+  let pch = base + (".pch" if clang else ".h.gch")
+  # GCC can reject a snapshot silently and include its .h instead.
+  # In that case the include guard will skip the copy in the C file.
+  if fs.exists(pch) and (fs.read(base + ".h") else "") == header: return pch
   fs.mkdir(home + "/vu") else 0
   fs.mkdir(dir) else 0
   # (the header stays next to it: clang checks the file a precompiled header was made from)
-  fs.write(base + ".h", SYS_PCH_TEXT) else return ""
+  speed_write(fs, base + ".h", header)
+  if (fs.read(base + ".h") else "") != header: return ""
   let tag = random_bytes(6).hex()
-  for a in ["-x", "c-header", base + ".h", "-o", pch + "." + tag]: pc.push(a)
+  for a in ["-c", "-x", "c-header", base + ".h", "-o", pch + "." + tag]: pc.push(a)
   if (os.run(pc) else 1) != 0:
     fs.remove(pch + "." + tag) else 0
     return ""
   fs.rename(pch + "." + tag, pch) else return ""
-  # (past 8, the others go: a new set of options is rare, and each is 5 MB)
+  if job != "": return pch
+  # (past 8, keep just the current one)
   let names = fs.list(dir) else []
   var n_pch = 0
   for n in names:
@@ -10637,6 +10943,269 @@ fn gpu_wins(fs: Fs, os: Os, work: Str) -> Bool:
   fs.remove(prog) else 0
   return rc == 0
 
+# Automatic tuning only runs a program when the user asked to run it.
+# Compare separate invocations of the same binary and arguments. Nothing
+# in this file feeds command-line arguments to a shell or saves their text.
+fn speed_quiet(os: Os, argv: [Str]) -> Bool:
+  var cmd = ["sh", "-c", "exec \"$@\" </dev/null >/dev/null 2>&1", "vu"]
+  for a in argv: cmd.push(a + "")
+  return (os.run(cmd) else 127) == 0
+
+fn speed_write(fs: Fs, path: Str, text: Str):
+  let temp = path + "." + random_bytes(8).hex()
+  fs.write(temp, text) else return
+  match fs.rename(temp, path):
+    ok: return
+    err(e): fs.remove(temp) else 0
+
+fn speed_hash(fs: Fs, path: Str) -> Str:
+  let binary = fs.read(path) else return ""
+  if binary.len == 0: return ""
+  return sha256(binary).hex()
+
+# Copies, never hard links. Validate the copy before publishing it so an
+# executable edited after a build cannot silently change another build.
+fn speed_copy(fs: Fs, os: Os, src: Str, dst: Str, expected: Str) -> Bool:
+  if expected.len != 64 or not fs.exists(src) or src.startswith("-") or dst.startswith("-"): return false
+  let tmpf = dst + ".vu-" + random_bytes(8).hex()
+  if speed_quiet(os, ["cp", src + "", tmpf + ""]) and speed_hash(fs, tmpf) == expected:
+    match fs.rename(tmpf, dst):
+      ok: return true
+      err(e): fs.remove(tmpf) else 0
+  else: fs.remove(tmpf) else 0
+  return false
+
+fn speed_dir(os: Os) -> Str:
+  var home = os.env("XDG_CACHE_HOME")
+  if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if not home.startswith("/"): return ""
+  return home + "/vu"
+
+fn speed_abs(os: Os, path: Str) -> Str:
+  if path.startswith("/"): return path + ""
+  return (os.output(["pwd"]) else "").strip() + "/" + path
+
+fn speed_args(args_in: [Str]) -> Str:
+  var text = ""
+  for a in args_in: text += "{a.len}:" + a
+  return sha256(text).hex()
+
+fn speed_key(os: Os, driver: Str, want: Str) -> Str:
+  let ver = os.output([driver + "", "--version"]) else return ""
+  if ver == "": return ""
+  return sha256(want + "\n" + ver + "\n" + os.env("PATH") + "\n" + os.env("SDKROOT") + "\n" + os.env("MACOSX_DEPLOYMENT_TARGET")).hex()
+
+# The cache has a bounded number of entries per user. Each entry has
+# one compiler/source identity, one argument digest and at most two
+# additional executables (best and challenger). Never trust a path from
+# the metadata. A damaged state file is just a cache miss.
+type SpeedState:
+  key: Str
+  input: Str
+  todo: Str
+  best: Str = ""
+  trial: Str = ""
+  reference: Float = 0.0
+  samples: [Float] = []
+
+fn speed_read(fs: Fs, slot: Str, key: Str, input: Str, todo: Str) -> SpeedState:
+  var s = SpeedState(key + "", input + "", todo + "")
+  let lines = (fs.read(slot + ".tune") else "").split("\n")
+  if lines.len != 7 or lines[0] != key or lines[1] != input: return s
+  if not todo.endswith(lines[2]) or lines[3].len > 64 or lines[4].len > 64: return s
+  if lines[2] == "" and lines[4] != "": return s
+  s.todo = lines[2] + ""
+  s.best = lines[3] + ""
+  s.trial = lines[4] + ""
+  s.reference = float(lines[5]) else 0.0
+  for token in lines[6].split(" "):
+    let t = float(token) else 0.0
+    if t > 0.0 and t < 86400.0 and s.samples.len < (3 if s.trial != "" else 2): s.samples.push(t)
+  return s
+
+fn speed_save(fs: Fs, slot: Str, s: SpeedState):
+  var times: [Str] = []
+  for t in s.samples: times.push("{t}")
+  speed_write(fs, slot + ".tune", join([s.key, s.input, s.todo, s.best, s.trial, "{s.reference}", join(times, " ")], "\n"))
+
+fn speed_observe(fs: Fs, slot: Str, var s: SpeedState, elapsed: Float):
+  # A noisy or short baseline does not justify further compilation.
+  if elapsed <= 0.0 or elapsed >= 86400.0: return
+  s.samples.push(elapsed)
+  # The release binary is already warm. The first launch of a new
+  # executable may pay for code signing and demand paging. Drop that
+  # timing (the actual call still runs once, with all of its output).
+  if s.trial != "":
+    if s.samples.len < 4: return
+    s.samples = [s.samples[1], s.samples[2], s.samples[3]]
+  elif s.samples.len < 3: return
+  s.samples.sort()
+  let median = s.samples[1]
+  let stable = s.samples[2] <= 1.5 * s.samples[0]
+  s.samples = []
+  if s.trial == "":
+    if stable and median >= 0.25: s.reference = median
+    else: s.todo = ""
+    return
+  if stable and median < 0.95 * s.reference:
+    match fs.rename(slot + ".trial", slot + ".best"):
+      ok:
+        s.best = s.trial + ""
+        s.reference = median
+      err(e): fs.remove(slot + ".trial") else 0
+  else: fs.remove(slot + ".trial") else 0
+  s.trial = ""
+  if s.reference < 0.25 or (s.best != "" and s.todo.startswith("m")): s.todo = ""
+  else: s.todo = s.todo[1..s.todo.len]
+
+# The counter build and the guided build must use the same C and binary
+# names for gcc. This also serves explicit --pgo training.
+fn profile_command(argl: [Str], cfile: Str, out: Str, work: Str, clang: Bool, train: Bool, atomic: Bool) -> [Str]:
+  var cmd: [Str] = []
+  let pdir = work + "/pgo"
+  for a in argl:
+    if a == cfile:
+      if train:
+        cmd.push("-fprofile-generate=" + pdir)
+        if atomic: cmd.push("-fprofile-update=atomic")
+      elif clang: cmd.push("-fprofile-use=" + pdir + "/all.profdata")
+      else:
+        cmd.push("-fprofile-use=" + pdir)
+        cmd.push("-fprofile-partial-training")
+    if a == out: cmd.push(work + "/pgo-prog")
+    else: cmd.push(a + "")
+  return cmd
+
+type SpeedResult:
+  status: Int = -1    # a negative value means no child was started
+  digest: Str = ""    # only a successful, uninstrumented build can be tried
+
+# Run just the instrumentation build, on this request's actual stdin,
+# stdout and arguments. Always propagate its exit status, even on error.
+fn speed_profile(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, prog: [Str]) -> SpeedResult:
+  let ver = os.output([argl[0] + "", "--version"]) else return SpeedResult()
+  let clang = ver.find("clang", 0) >= 0
+  var tool = ""
+  if clang:
+    tool = profdata_tool(fs, os, argl[0], ver)
+    if tool == "": return SpeedResult()
+  let pdir = work + "/pgo"
+  if pdir.find("%", 0) >= 0: return SpeedResult()
+  fs.mkdir(pdir) else return SpeedResult()
+  let bin = work + "/pgo-prog"
+  var rc = -1
+  var kept = false
+  if speed_quiet(os, profile_command(argl, cfile, out, work, clang, true, false)) and fs.exists(bin):
+    var cmd = [bin + ""]
+    for a in prog: cmd.push(a + "")
+    rc = os.run(cmd) else 127
+    if rc == 0:
+      var good = false
+      if clang:
+        var merge = [tool + "", "merge", "-o", pdir + "/all.profdata"]
+        for f in (fs.list(pdir) else []):
+          if f.endswith(".profraw"): merge.push(pdir + "/" + f)
+        if merge.len > 4: good = speed_quiet(os, merge)
+      else: good = (os.output(["find", pdir + "", "-name", "*.gcda"]) else "").strip() != ""
+      if good: kept = speed_quiet(os, profile_command(argl, cfile, out, work, clang, false, false))
+  if not kept: fs.remove(bin) else 0
+  os.run(["rm", "-rf", pdir]) else 0
+  return SpeedResult(rc, speed_hash(fs, bin) if kept else "")
+
+# A private memo profile, for a single source file with expensive pure
+# candidates but no automatic cache yet. Never replace an existing cache
+# with instrumentation (a recursive call could take exponential time).
+fn speed_memo(fs: Fs, os: Os, path: Str, src: Str, work: Str, prog: [Str]) -> SpeedResult:
+  if (fs.read(path) else "") != src: return SpeedResult()
+  let bin = work + "/pgo-prog"
+  let prof = work + "/memo.profile"
+  let driver = args()[0]
+  let instrumented = work + "/memo-train"
+  let train = [driver + "", "build", path + "", "--memo-instrument", "--memo-save", prof + "", "-o", instrumented + ""]
+  if not speed_quiet(os, train) or not fs.exists(instrumented) or (fs.read(path) else "") != src:
+    fs.remove(instrumented) else 0
+    return SpeedResult()
+  var cmd = [instrumented + ""]
+  for a in prog: cmd.push(a + "")
+  let code = os.run(cmd) else 127
+  fs.remove(instrumented) else 0
+  var digest = ""
+  let profile = fs.read(prof) else ""
+  if code == 0 and profile != "" and (fs.read(path) else "") == src and memo_decide(profile, false) != "":
+    if speed_quiet(os, [driver + "", "build", path + "", "--memo-use", prof + "", "-o", bin + ""]) and (fs.read(path) else "") == src:
+      digest = speed_hash(fs, bin)
+  fs.remove(prof) else 0
+  return SpeedResult(code, digest)
+
+# Only the plain run-cache path calls this, after promotion to -O3.
+# A training failure before launch falls back to the existing executable.
+# Once any executable starts, even a nonzero status is returned as-is.
+fn speed_run(fs: Fs, os: Os, slot: Str, key: Str, argl: [Str], cfile: Str, out: Str, work: Str, prog: [Str], path: Str, src: Str, csrc: Str, one_thr: Bool) -> Int:
+  let input = speed_args(prog)
+  # An atomic counter inside a parallel loop can serialize the
+  # program. Reserve live PGO for a single-threaded executable.
+  var todo = "p" if one_thr else ""
+  if csrc.find("\n/* vu-memo-candidate */\n", 0) >= 0 and src.find("import", 0) < 0: todo = "m" + todo
+  let start = csrc.find("\n/* vu-parts */\n", 0)
+  if start >= 0 and (csrc.find("vu_push_", start) >= 0 or csrc.find("vu_str_cat_str(", start) >= 0 or csrc.find("vu_set_M_", start) >= 0): todo += "a"
+  var state = speed_read(fs, slot, key, input, todo)
+  let trial = slot + ".trial"
+  let best = slot + ".best"
+  let bin = work + "/pgo-prog"
+  if state.best != "" and speed_hash(fs, best) != state.best: state = SpeedState(key + "", input + "", todo + "")
+  if state.trial != "" and speed_hash(fs, trial) != state.trial:
+    state.trial = ""
+    state.samples = []
+  if state.reference > 0.0 and state.todo != "" and state.trial == "":
+    let kind = state.todo[0]
+    var result = SpeedResult()
+    if kind == 'm': result = speed_memo(fs, os, path, src, work, prog)
+    elif kind == 'p': result = speed_profile(fs, os, argl, cfile, out, work, prog)
+    else:
+      var flags = [argl[0] + "", "-DVU_MALLOC"]
+      for i in 1..argl.len: flags.push(bin + "" if argl[i] == out else argl[i] + "")
+      if speed_quiet(os, flags): result.digest = speed_hash(fs, bin)
+    if speed_copy(fs, os, bin, trial, result.digest): state.trial = result.digest + ""
+    else: state.todo = state.todo[1..state.todo.len]
+    fs.remove(bin) else 0
+    if result.status > 0: state.todo = ""
+    speed_save(fs, slot, state)
+    if result.status >= 0: return result.status
+  var exe = slot + ""
+  if state.best != "": exe = best + ""
+  if state.trial != "" and state.todo != "": exe = trial + ""
+  var command = [exe]
+  for a in prog: command.push(a + "")
+  let started = os.clock()
+  let status = os.run(command) else 127
+  let elapsed = os.clock() - started
+  if state.todo != "":
+    if status == 0 and (state.trial != "" or state.reference == 0.0):
+      speed_observe(fs, slot, &state, elapsed)
+    elif status != 0:
+      if state.trial != "": fs.remove(trial) else 0
+      state.trial = ""
+      state.todo = ""
+    speed_save(fs, slot, state)
+  return status
+
+# A custom compiler, build environment, linked C or explicit instrumentation
+# can have inputs outside the cache key. Leave those builds alone.
+fn speed_default(os: Os) -> Bool:
+  for name in ["CC", "VU_CACHE", "VU_CDEFS", "VU_MEMO_REPORT", "VU_MEMO_PROFILE", "GCOV_PREFIX", "LLVM_PROFILE_FILE", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SOURCE_DATE_EPOCH"]:
+    if os.env(name) != "": return false
+  return os.env("VU_RUN_CACHE") != "off" and speed_dir(os) != ""
+
+fn speed_output(fs: Fs, os: Os, out: Str) -> Bool:
+  if out == "" or out.startswith("-") or out.startswith("/dev/"): return false
+  if speed_quiet(os, ["test", "-L", out + ""]): return false
+  if not fs.exists(out): return true
+  return speed_quiet(os, ["test", "-f", out + ""]) and speed_quiet(os, ["test", "-w", out + ""])
+
+fn discard_slot(fs: Fs, slot: Str):
+  for suffix in ["", ".hot", ".best", ".trial", ".tune", ".key"]:
+    fs.remove(slot + suffix) else 0
+
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
 fn prune_run_cache(fs: Fs, rdir: Str):
@@ -10648,9 +11217,7 @@ fn prune_run_cache(fs: Fs, rdir: Str):
     let slot = rdir + "/" + n[0..n.len - 4]
     let lines = (fs.read(slot + ".key") else "").split("\n")
     if lines.len < 3 or not fs.exists(lines[1]):
-      fs.remove(slot) else 0
-      fs.remove(slot + ".hot") else 0
-      fs.remove(slot + ".key") else 0
+      discard_slot(fs, slot)
       continue
     slots.push(slot)
     times.push(float(lines[2]) else 0.0)
@@ -10659,9 +11226,7 @@ fn prune_run_cache(fs: Fs, rdir: Str):
     var k = -1
     for i in 0..slots.len:
       if slots[i] != "" and (k < 0 or times[i] < times[k]): k = i
-    fs.remove(slots[k]) else 0
-    fs.remove(slots[k] + ".hot") else 0
-    fs.remove(slots[k] + ".key") else 0
+    discard_slot(fs, slots[k])
     slots[k] = ""
     left -= 1
 
@@ -10957,9 +11522,8 @@ fn main(fs: Fs, os: Os):
   if index: report = "index"
   if caps: report = "caps"
   inc.mode = report + ""
-  # Give a repeatedly slow script the full optimizer on its next run.
-  # Only successful cache hits count. Compilation, including a cold cache,
-  # is outside the timing. The hint never authorizes reuse of a binary.
+  # A slow successful execution, including the first, promotes a plain
+  # script on its next run. The hint never authorizes reuse of a binary.
   var run_dir = ""
   var run_abs = path + ""
   var hot_slot = ""
@@ -10970,7 +11534,7 @@ fn main(fs: Fs, os: Os):
     if home != "":
       run_dir = home + "/vu/run"
       if not run_abs.startswith("/"): run_abs = (os.output(["pwd"]) else "").strip() + "/" + path
-      if argv[2] == path and os.env("VU_QUICK_OPT") == "" and (src.find("for ", 0) >= 0 or src.find("while ", 0) >= 0):
+      if argv[2] == path and os.env("VU_QUICK_OPT") == "":
         hot_slot = run_dir + "/" + sha256(run_abs + "\nquick\n" + os.env("CC")).hex()[0..32]
         hot_key = sha256(src).hex()
         if (fs.read(hot_slot + ".hot") else "") == hot_key: release = true
@@ -11035,6 +11599,9 @@ fn main(fs: Fs, os: Os):
     if cmd == "build": out = without_ext(path)
     else: out = work + "/prog"
     if wasm: out += ".wasm"
+  # A bare output filename belongs to the current folder. Running it
+  # by name would search PATH and could start an unrelated executable.
+  if cmd == "run" and out.find("/", 0) < 0: out = "./" + out
   # what's left in the temporary folder (the C, a binary for run) goes on every way out
   var temps: [Str] = []
   if emit_c == "": temps.push(cfile + "")
@@ -11072,8 +11639,8 @@ fn main(fs: Fs, os: Os):
   if cc == "":
     cc = "cc"
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
-    # gcc (bench/rebuild). (Not for par loops, whose OpenMP clang may lack, or the sanitizers.)
-    if quick and not uses_par and not san and not san_pool and not tsan and not wasm and not lib:
+    # gcc (bench/rebuild). The built-in thread pool needs no OpenMP.
+    if quick and not (uses_par and use_omp) and not san and not san_pool and not tsan and not wasm and not lib:
       if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
     # An optimized build on Linux uses clang too when it's there: its code ran faster on most
     # programs (x86-64 and arm64: the compiler 6-12%, vlint 6-9%, n-body 12-42%; binarytrees 2-4%
@@ -11235,6 +11802,7 @@ fn main(fs: Fs, os: Os):
     # extern C files are named relative to the current directory
     argl.push("-iquote")
     argl.push(".")
+  if memo_instr and memo_save != "": argl.push("-DVU_LIVE_MEMO=" + cstr(memo_save))
   if malloc or san: argl.push("-DVU_MALLOC")
   if san or san_pool:
     argl.push("-fsanitize=address,undefined")
@@ -11315,7 +11883,8 @@ fn main(fs: Fs, os: Os):
   # ~/.cache/vu/run (or $XDG_CACHE_HOME/vu/run): running it again unchanged (a script with
   # #!/usr/bin/env -S vu run) skips the C compiler. VU_CACHE (a store of every build) takes its
   # place when set, and VU_RUN_CACHE=off turns it off.
-  if run_dir != "" and not has_ext:
+  let automatic = plain_native and not auto_gpu and not quick and links.len == 0 and emit_c == "" and not malloc and not json and not profile and not san and not san_pool and not tsan and not memo_any and pgo_runs.len == 0 and speed_default(os)
+  if run_dir != "" and not has_ext and run_abs.find("\n", 0) < 0:
     let rdir = run_dir
     let abs = run_abs
     var parts: [Str] = []
@@ -11324,17 +11893,30 @@ fn main(fs: Fs, os: Os):
     var slot = rdir + "/" + sha256(abs + "\n" + join(parts, "\n")).hex()[0..32]
     if quick and hot_slot != "": slot = hot_slot + ""
     let want = sha256(join(parts, "\n") + "\n" + os.env("CC") + "\n" + cpu_key(fs, os, parts) + csrc).hex()
-    let have = fs.read(slot + ".key") else ""
+    let have = (fs.read(slot + ".key") else "").split("\n")
     var code = -1
-    if have.split("\n")[0] == want and fs.exists(slot):
-      fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0   # (when it was last used)
-      var ra = [slot + ""]
+    var reusable = have.len == 4 and have[0] == want and have[3].len == 64 and fs.exists(slot)
+    if reusable:
+      # Even on a hit, -o must produce its own editable executable.
+      if o == "": reusable = speed_hash(fs, slot) == have[3]
+      else: reusable = speed_output(fs, os, out) and speed_copy(fs, os, slot, out, have[3])
+    if reusable:
+      speed_write(fs, slot + ".key", want + "\n" + abs + "\n{os.time()}\n" + have[3])
+      if automatic and hot_slot != "" and mf == "":
+        let identity = speed_key(os, argl[0], want)
+        if identity != "":
+          keep = []
+          keep_g = []
+          code = speed_run(fs, os, slot, identity, argl, cfile, out, work, prog_args, path, src, csrc, one_thr)
+          clean_up(fs, work, temps)
+          exit(code)
+      var ra = [slot + "" if o == "" else out + ""]
       for pa in prog_args: ra.push(pa)
       clean_up(fs, work, temps)
       let started = os.clock()
       code = os.run(ra) else 127
       if quick and hot_slot != "" and code == 0 and os.clock() - started >= 1.0:
-        fs.write(hot_slot + ".hot", hot_key) else 0
+        speed_write(fs, hot_slot + ".hot", hot_key)
       exit(code)
     let rc0 = run_cc(fs, os, split, auto_gpu, csrc, path, argl, cfile, out, work)
     if rc0 == 0:
@@ -11352,18 +11934,23 @@ fn main(fs: Fs, os: Os):
           ok: moved = true
           err(e): moved = false
       if moved or (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
+        let digest = speed_hash(fs, tmpf)
         match fs.rename(tmpf, slot):
           ok:
             if moved: runp = slot + ""
+            speed_write(fs, slot + ".key", want + "\n" + abs + "\n{os.time()}\n" + digest)
+            prune_run_cache(fs, rdir)
           err(e):
             if moved:
               runp = tmpf + ""
               junk = tmpf + ""
-        fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
-        prune_run_cache(fs, rdir)
+            else: fs.remove(tmpf) else 0
       var ra = [runp]
       for pa in prog_args: ra.push(pa)
+      let started = os.clock()
       code = os.run(ra) else 127
+      if quick and hot_slot != "" and code == 0 and os.clock() - started >= 1.0 and fs.exists(slot + ".key"):
+        speed_write(fs, hot_slot + ".hot", hot_key)
       if junk != "": fs.remove(junk) else 0
       clean_up(fs, work, temps)
       exit(code)
@@ -11379,6 +11966,30 @@ fn main(fs: Fs, os: Os):
   var key = ""
   var rc = -1
   let dev = out.startswith("/dev/")
+  # An ordinary native build can reuse a measured winner from vu run.
+  # Otherwise remember its last successful build. Never run the program.
+  var native_slot = ""
+  var native_key = ""
+  var native_abs = ""
+  if automatic and cmd == "build" and mf == "" and speed_output(fs, os, out):
+    var parts: [Str] = []
+    for a in argl:
+      if a != cfile and a != out: parts.push(a + "")
+    native_abs = speed_abs(os, path)
+    let slot_id = sha256(native_abs + "\n" + join(parts, "\n")).hex()[0..32]
+    let want = sha256(join(parts, "\n") + "\n\n" + cpu_key(fs, os, parts) + csrc).hex()
+    native_key = speed_key(os, argl[0], want)
+    if native_key != "" and native_abs.find("\n", 0) < 0:
+      let slot = speed_dir(os) + "/run/" + slot_id
+      let state = (fs.read(slot + ".tune") else "").split("\n")
+      if state.len == 7 and state[0] == native_key and speed_copy(fs, os, slot + ".best", out, state[3]):
+        rc = 0
+      else:
+        native_slot = speed_dir(os) + "/build/" + slot_id
+        let have = (fs.read(native_slot + ".key") else "").split("\n")
+        if have.len == 4 and have[0] == native_key and speed_copy(fs, os, native_slot, out, have[3]):
+          rc = 0
+          speed_write(fs, native_slot + ".key", native_key + "\n" + native_abs + "\n{os.time()}\n" + have[3])
   if cache != "":
     var parts: [Str] = []
     for a in argl:
@@ -11406,6 +12017,14 @@ fn main(fs: Fs, os: Os):
   if rc == -1:
     if key != "" and not dev: fs.remove(out) else 0
     rc = run_cc(fs, os, split, auto_gpu, csrc, path, argl, cfile, out, work)
+    if rc == 0 and native_slot != "":
+      let root = speed_dir(os)
+      fs.mkdir(root) else 0
+      fs.mkdir(root + "/build") else 0
+      let digest = speed_hash(fs, out)
+      if speed_copy(fs, os, out, native_slot, digest):
+        speed_write(fs, native_slot + ".key", native_key + "\n" + native_abs + "\n{os.time()}\n" + digest)
+        prune_run_cache(fs, root + "/build")
     if rc == 0 and key != "" and not dev:   # (-o /dev/null: nothing to keep)
       fs.mkdir(cache) else 0
       let tmpf = cache + "/." + key + "." + random_bytes(8).hex()
@@ -11457,22 +12076,8 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
       return "--pgo with clang needs llvm-profdata, which comes with LLVM (Debian and Ubuntu: apt install llvm)"
   # (both builds make the same file from the same C file: gcc names a profile after them)
   let bin = work + "/pgo-prog"
-  var gen: [Str] = []
-  var use: [Str] = []
-  for a in argl:
-    if a == cfile:
-      gen.push("-fprofile-generate=" + pdir)
-      gen.push("-fprofile-update=atomic")   # (counters shared by threads)
-      if clang: use.push("-fprofile-use=" + pdir + "/all.profdata")
-      else:
-        use.push("-fprofile-use=" + pdir)
-        use.push("-fprofile-partial-training")
-    if a == out:
-      gen.push(bin + "")
-      use.push(bin + "")
-    else:
-      gen.push(a + "")
-      use.push(a + "")
+  let gen = profile_command(argl, cfile, out, work, clang, true, true)
+  let use = profile_command(argl, cfile, out, work, clang, false, true)
   var why = ""
   if (os.run(gen) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with counters for --pgo)"
   # Each run has a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run and everything it

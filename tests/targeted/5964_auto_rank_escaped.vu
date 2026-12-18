@@ -1,0 +1,17 @@
+# attack: a later read outside the requested page and returning the whole list each require full ordering
+# expect: output 9761 69935
+type Entry:
+  v, row: Int
+
+fn arranged(offset: Int) -> [Entry]:
+  var a: [Entry] = []
+  for j in 0..70000: a.push(Entry((j * 31) % 201, j))
+  a.sort(key: fn(x) => x.v)
+  for k in offset..min(a.len, offset + 40):
+    if a[k].v < 0: return []
+  if a[a.len-1].v < 0: return []
+  return a
+
+fn main():
+  let list = arranged(0)
+  print("{list[30000].row} {list[69999].row}")

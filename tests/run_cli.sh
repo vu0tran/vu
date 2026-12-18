@@ -183,16 +183,16 @@ out2=$($VU check --checks targeted/1392_nl_kept_as_list.vu 2>&1)
 check "check --checks: notes the loops that read [Int]s kept narrow (none for lists used as lists)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # --checks says which loops skip the passes that only step their counter 16 at a time (c4d_scan.vu):
-# the four scans in 1610 (a while, a for, one of three bytes, a skip in a set), not their references
-# (whose tests call a function), and none of 1621's loops, which all call one
+# Four direct scans and the pure is_z predicate in 1610.
 out=$($VU check --checks targeted/1610_scan_find_positions.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1621_scan_call_in_test.vu 2>&1)
-# (1610's line 8 tests a one-return Byte predicate, is_z, which the scan substitutes: bp_prepare;
-# 1621's calls have effects, so none of its loops skip)
+# Only 1621's guarded Byte offset qualifies. In particular neither
+# call that changes the counter can skip even a single invocation.
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'skipped 16 at a time, testing s in blocks')" -eq 5 ] \
   && echo "$out" | grep -A1 '1610_scan_find_positions.vu:19: for i' | grep -q 'passes that do nothing skipped 16 at a time' \
   && echo "$out" | grep -A1 '1610_scan_find_positions.vu:8: while' | grep -q 'skipped' \
-  && ! echo "$out2" | grep -q 'skipped 16'
+  && [ "$(echo "$out2" | grep -c 'skipped 16')" -eq 1 ] \
+  && echo "$out2" | grep -A1 '1621_scan_call_in_test.vu:28: while' | grep -q 'skipped 16 at a time, testing t in blocks'
 check "check --checks: names the loops that skip passes 16 at a time (a Byte predicate's too; none whose test calls a function with effects)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)
@@ -295,6 +295,9 @@ echo '  print("edited")' >> "$work/hot.vu"
 : > "$work/cc.log"
 out=$(XDG_CACHE_HOME="$work/hot" $VU run "$work/hot.vu" 2>&1)
 [ "$out" = $'0\nedited' ] && grep -q -- '-O1' "$work/cc.log"; check "run: a source edit clears the speed hint" $? "out=[$out] cc=$(cat "$work/cc.log")"
+
+out=$(python3 "$PWD/run_auto_tuning.py" "$VU" 2>&1)
+check "run and build: automatic feedback, one invocation, verified cache" $? "$out"
 
 # vu run keeps each program's binary (in $XDG_CACHE_HOME/vu/run): a second run calls no C compiler,
 # an edit rebuilds, and VU_RUN_CACHE=off always builds
@@ -550,6 +553,20 @@ if command -v clang >/dev/null 2>&1; then
   [ "$out" = "42" ] && grep -q -- '-O1' "$work/clang.log"; check "run: a quick build without CC uses clang from PATH" $? "out=[$out] log=$(cat "$work/clang.log")"
   out=$(env -u CC PATH="$work/p1:/usr/bin:/bin" VU_RUN_CACHE=off $VU run "$work/ok.vu" 2>&1)
   [ "$out" = "42" ]; check "run: a folder named clang on PATH isn't taken for clang" $? "out=[$out]"
+  # Brackets in a string do not consume the C parser's stack. A
+  # thread-pool loop needs pthreads, not a system OpenMP installation.
+  python3 - "$work/clang-par.vu" <<'PY'
+import sys
+with open(sys.argv[1], 'w') as f:
+    print('fn main():', file=f)
+    print('  var a = [0] * 10', file=f)
+    print('  par for i in 0..10: a[i] = i', file=f)
+    print('  let left = "' + '(' * 260 + '"', file=f)
+    print('  print("{a[9]} {left.len}")', file=f)
+PY
+  : > "$work/clang.log"
+  out=$(env -u CC PATH="$work/p2:$PATH" VU_RUN_CACHE=off VU_PAR_OMP=0 "$VU" run "$work/clang-par.vu" 2>&1)
+  [ "$out" = "9 260" ] && grep -q -- '-DVU_PAR' "$work/clang.log"; check "run: clang compiles pool loops despite brackets in a string" $? "out=[$out] log=$(cat "$work/clang.log")"
 fi
 # macOS: a program's C library functions are bound to the libraries that define them (libsystem_c...),
 # not looked up through libSystem at every launch, with VU_SYSLIBS=1 (Round 23C); by default, and with CC, libSystem

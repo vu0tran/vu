@@ -1,0 +1,20 @@
+# attack: case expansions crossing an eight-byte boundary, NULs, malformed UTF-8, empty spans and both operand orders
+# expect: output 19241026
+fn compare(a: Str, b: Str) -> Int:
+  var bits = 0
+  if a.lower() == b: bits += 1
+  if b == a.upper(): bits += 2
+  if a.lower() == b.lower(): bits += 4
+  if a.upper() == b.upper(): bits += 8
+  if a.lower() != b.upper(): bits += 16
+  if a.upper() != b.lower(): bits += 32
+  let header = a + ":"
+  if header[0..a.len].lower() == b: bits += 64
+  return bits
+
+fn main():
+  let words = ["", "12345678Straße", "12345678STRASSE", "Straße", "STRASSE", "straße", "ß", "ẞ", "ss", "SS", "İ", "i̇", "K", "k", "K", "Μ", "μ", "Έ", "é", "É", "\0", "a\0B", "A\0b", str([byte(255), byte(65)]), str([byte(255), byte(97)]), str([byte(226), byte(130)]), str([byte(240)]), "xxxxxxxxxxxxxxxßß", "XXXXXXXXXXXXXXXSSSS", "aaaaaaaaé", "AAAAAAAAÉ"]
+  var sum = 0
+  for i in 0..words.len:
+    for j in 0..words.len: sum += (i + 7) * (j + 3) * compare(words[i],words[j])
+  print("{sum}")

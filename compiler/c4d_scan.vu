@@ -48,8 +48,10 @@ type ScanPlan:
   what: Str              # for vu check --checks
   bnames: [Str]          # the variables the bounds read
   limv: Str              # the last block start, computed once before the loop when nothing in it can change it ("" if not)
-  alias: {Str: Str}      # `let c = s[i + k]` in the body: c -> that read (a local can't shadow another, so no scopes)
+  alias: {Str: Str}      # `let c = s[i + k]` in the current block or a parent: c -> that read
   sbase: [Str] = []      # each seq's base in C: "" or an Int variable or const v, read as s[i + v + k] (a span at v)
+  prefix: Bool = false   # a membership test whose first mismatch exits the while loop
+  cols: Str = ""         # a candidate table testing the first load directly
 
 fn no_scan() -> ScanPlan:
   return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "", {})
@@ -70,6 +72,7 @@ fn sm_or(a: Str, b: Str) -> Str:
 fn sm_not(a: Str) -> Str:
   if a == "*": return ""
   if a == "": return "*"
+  if a.startswith("(~"): return a[2..a.len - 1]
   return "(~" + a + ")"
 
 fn sm_c(a: Str) -> Str:
@@ -87,6 +90,14 @@ fn scan_off(e: Node, ctr: Str, var ok: Bool) -> Int:
 # One side of a comparison: a read s[i + k] (registered in p) or a Byte the same on every pass, as a
 # vu_b16 in C; "!" if neither.
 fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name":
+    let nm = e.kids[0].name
+    let a = e.kids[1]
+    if not (nm in g.boffset) or nm == p.ctr or nm in p.alias or lookup(g, nm) >= 0: return "!"
+    if a.k != "arg" or a.name != "" or a.flag or a.kids.len != 1 or a.kids[0].k != "index": return "!"
+    let v = scan_operand(g, &p, a.kids[0])
+    if not v.startswith("vu_sl"): return "!"
+    return "vu_b16_offset(" + v + ", " + g.boffset[nm] + ")"
   if e.k == "char" or (e.k == "int" and not e.big):
     if e.ival < 0 or e.ival > 255: return "!"
     return "vu_b16_splat({e.ival})"
@@ -174,6 +185,16 @@ fn scan_fchain(g: G, e: Node, var ty: Str) -> Str:
   ty = ft
   return "(" + base + ")." + cf(e.name)
 
+# A literal can also have arrived through a predicate parameter.
+fn scan_edge(x: Str) -> Int:
+  if x == "vu_b16_splat(0)": return 0
+  if x == "vu_b16_splat(255)": return 255
+  return -1
+
+fn scan_member(var p: ScanPlan, tab: ByteClass, operand: Str) -> Str:
+  if operand == "vu_sl0": p.cols = tab.cols + ""
+  return bp_member(tab, operand, true)
+
 # A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
 fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   let k = e.k
@@ -186,6 +207,12 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
     return sm_not(a)
   if k == "call": return scan_pred(g, &p, e)
   if k != "bin" or e.kids.len != 2: return "!"
+  if e.op == "or" and e.kids[0].op == "or" and not g.workload_off and not g.lean:
+    let first = bp_first(e)
+    let tab = bp_class(e, bp_key(first))
+    if tab.cols != "":
+      let src = scan_operand(g, &p, first)
+      if src.startswith("vu_sl"): return scan_member(&p, tab, src)
   if e.op == "and" or e.op == "or":
     let a = scan_test(g, &p, e.kids[0])
     if a == "!": return "!"
@@ -200,7 +227,11 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   let b = scan_operand(g, &p, e.kids[1])
   if b == "!": return "!"
   # (at least one side read at the counter: a test of loop-invariant Bytes alone isn't worth one)
-  if not a.startswith("vu_sl") and not b.startswith("vu_sl"): return "!"
+  if not a.startswith("vu_sl") and not b.startswith("vu_sl") and not a.startswith("vu_b16_offset(") and not b.startswith("vu_b16_offset("): return "!"
+  # Both reads are registered first. Their bounds still limit the skip.
+  let edge = byte_edge(op, scan_edge(a), scan_edge(b))
+  if edge == "true": return "*"
+  if edge == "false": return ""
   return "((vu_b16)(" + a + " " + op + " " + b + "))"
 
 # is_letter(s[i]): a call of a function that only tests its Bytes (bp_prepare), tested in place, its
@@ -208,7 +239,7 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
 fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
   if e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.bpred): return "!"
   let fname = e.kids[0].name
-  if lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
+  if fname == p.ctr or fname in p.alias or lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
   let ps = g.fns[fname].params
   if e.kids.len - 1 != ps.len: return "!"
   var ops: [Str] = []
@@ -218,6 +249,8 @@ fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
     let o = scan_operand(g, &p, a.kids[0])
     if o == "!": return "!"
     ops.push(o)
+  if fname in g.bclass and (ops[0].startswith("vu_sl") or ops[0].startswith("vu_b16_offset(")):
+    return scan_member(&p, g.bclass[fname], ops[0])
   # (its names are its parameters and Byte consts: none may be a local here, or an alias)
   var names: [Str] = []
   bp_names(g.bpred[fname], &names)
@@ -227,6 +260,8 @@ fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
     for pa in ps:
       if pa.name == nm: isp = true
     if not isp and lookup(g, nm) >= 0: return "!"
+  for pa in ps:
+    if pa.name in p.alias: return "!"
   for j in 0..ps.len: p.alias[ps[j].name] = ops[j]
   let r = scan_test(g, &p, g.bpred[fname])
   for pa in ps: p.alias.remove(pa.name)
@@ -242,11 +277,16 @@ type ScanFlow:
   bad: Bool
 
 fn scan_block(g: G, var p: ScanPlan, b: Node, var f: ScanFlow):
+  let outer = p.alias.len
   for st in b.kids:
-    if f.bad: return
-    if f.u == "" and f.s == "": return
+    if f.bad or (f.u == "" and f.s == ""): break
     scan_stmt(g, &p, st, &f)
     if f.u.len + f.s.len + f.d.len > SCAN_MASK_MAX: f.bad = true
+  # A local can't shadow another local, but it can hide a constant
+  # until the block ends. Don't let its load escape into another arm.
+  if p.alias.len != outer:
+    for st in b.kids:
+      if st.k == "let": p.alias.remove(st.name)
 
 fn scan_stmt(g: G, var p: ScanPlan, st: Node, var f: ScanFlow):
   let k = st.k
@@ -362,6 +402,17 @@ fn scan_add_bound(var p: ScanPlan, b: ScanBound):
   if b.le: p.subs.push(b.c + 15)
   else: p.subs.push(b.c + 16)
 
+# Once scan_block has proved a step possible, a failed mask exits
+# exactly these loops. A local read on the path to break was checked
+# by scan_operand and is within the same block bounds as the test.
+fn scan_breaks(b: Node) -> Bool:
+  let n = b.kids.len
+  if n < 1 or n > 3 or b.kids[n - 1].k != "assign": return false
+  if n == 1: return true
+  if n == 3 and b.kids[0].k != "let": return false
+  let guard = b.kids[n - 2]
+  return guard.k == "if" and guard.kids.len == 2 and guard.kids[1].kids.len == 1 and guard.kids[1].kids[0].k == "break"
+
 # The plan for while loop n: its counter is the first conjunct's `i` in `i + c < B`.
 fn scan_while(g: G, n: Node) -> ScanPlan:
   var p = no_scan()
@@ -393,6 +444,11 @@ fn scan_while(g: G, n: Node) -> ScanPlan:
   if f.bad: return no_scan()
   p.mask = sm_and(rest, sm_or(f.d, f.s))
   scan_finish(&p)
+  # A loop with effects must resume the scalar body at a mismatch,
+  # as must a range loop.
+  if p.ok and p.cols != "" and p.lseq.len == 1 and scan_breaks(n.kids[1]):
+    let test = bp_member(ByteClass(p.cols + "", false), "vu_sl0", true)
+    p.prefix = p.mask == test or p.mask == sm_not(test)
   return p
 
 # The plan for range loop n (a..b, step 1) with b in C: the body's end and continue step.
@@ -470,6 +526,8 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
     elif j == 0 or p.smin[j] < kmin: kmin = p.smin[j]
   # the test on one position: the same expression on bytes
   var one = replace_all(p.mask, "vu_sl", "vu_sc")
+  one = replace_all(one, "vu_b16_offset(", "vu_byte_offset(")
+  one = replace_all(one, "vu_b16_member(", "vu_byte_member(")
   one = replace_all(one, "vu_b16_splat(", "(")
   one = replace_all(one, "(vu_b16)", "")
   one = replace_all(one, "(~", "(!")
@@ -477,28 +535,45 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   out.push("{{ /* the passes that only step " + p.ctr + ", skipped 16 at a time */")
   out.push("    int64_t vu_si = " + ctr + ", vu_lim = " + lim + ";")
   out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim" + low + ") {{")
-  for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
-  out.push("        if (" + one + ") {{")
-  # (a run of one, the next position failing the test, stepped here: blocks only for runs of two or
-  # more, as a block's load and test cost more than the pass they'd skip: a tokenizer's single spaces,
-  # bench/llm v2_vu_haiku/calc.vu. vu_si <= vu_lim leaves 16 bytes readable from vu_si.)
-  var two = one + ""
-  for j in 0..p.lseq.len:
-    out.push("            uint8_t vu_sd{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + " + 1];")
-    two = replace_all(two, "vu_sc{j}", "vu_sd{j}")
-  out.push("            if (!(" + two + ")) vu_si += 1;")
-  out.push("            else")
+  var mask = p.mask + ""
+  if p.prefix:
+    # A table lookup on one byte is cheap. Unroll the first block to
+    # avoid two shuffles and a mask reduction for short identifiers.
+    let src = "(" + p.seqs[p.lseq[0]] + ").data[vu_si + " + scan_roff(p, 0)
+    out.push("        static const uint8_t vu_bt[16] = {{" + p.cols + "}};")
+    one = "vu_byte_member(vu_sc0, vu_bt)"
+    mask = "vu_b16_member(vu_sl0, vu_bt)"
+    if p.mask.startswith("(~"):
+      one = "(!" + one + ")"
+      mask = sm_not(mask)
+    for k in 0..16:
+      out.push("        {{ uint8_t vu_sc0 = " + src + " + {k}]; if (!(" + one + ")) {{ " + ctr + " = vu_si + {k}; break; }} }}")
+    out.push("        vu_si += 16;")
+    out.push("        if (vu_si <= vu_lim)")
+  else:
+    for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
+    out.push("        if (" + one + ") {{")
+    # (a run of one, the next position failing the test, stepped here: blocks only for runs of two or
+    # more, as a block's load and test cost more than the pass they'd skip: a tokenizer's single spaces,
+    # bench/llm v2_vu_haiku/calc.vu. vu_si <= vu_lim leaves 16 bytes readable from vu_si.)
+    var two = one + ""
+    for j in 0..p.lseq.len:
+      out.push("            uint8_t vu_sd{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + " + 1];")
+      two = replace_all(two, "vu_sc{j}", "vu_sd{j}")
+    out.push("            if (!(" + two + ")) vu_si += 1;")
+    out.push("            else")
   out.push("            do {{")
   for j in 0..p.lseq.len: out.push("                vu_b16 vu_sl{j} = vu_b16_load((" + p.seqs[p.lseq[j]] + ").data + (vu_si + " + scan_roff(p, j) + "));")
   # (the next block's address doesn't wait for this block's test: the test only branches, and the
   # branch is predicted, so blocks overlap; computing the stop from the test each block made a chain
   # of about 15 cycles a block: bench/scan/findbyte.vu 0.84 -> 1.12 s, against 0.06 s now)
-  out.push("                vu_b16 vu_m = " + p.mask + ";")
+  out.push("                vu_b16 vu_m = " + mask + ";")
   out.push("                if (__builtin_expect(!vu_b16_all(vu_m), 0)) {{ vu_si += vu_b16_run(vu_m); break; }}")
   out.push("                vu_si += 16;")
   out.push("            }} while (vu_si <= vu_lim);")
   out.push("            " + ctr + " = vu_si;")
-  out.push("        }}")
+  if p.prefix: out.push("            if (vu_si <= vu_lim) break;")
+  else: out.push("        }}")
   out.push("    }}")
   out.push("}}")
   return out
@@ -924,6 +999,65 @@ fn rank_need(n: Node, xs: Str, bound: Str, cap: Int, ctr: Str, limit: Int) -> In
     need = max(need, amount)
   return need
 
+# A page of a locally sorted list. The full length is still visible.
+# The only permitted element reads use the page loop's own counter.
+fn page_limit(g: G, n: Node, xs: Str) -> Str:
+  if n.k != "range" or n.flag or n.flag2 or n.kids.len != 3 or n.name == "_": return ""
+  let lo = n.kids[0]
+  let hi = n.kids[1]
+  if hi.k != "call" or hi.kids.len != 3 or not nl_is(hi.kids[0], "min"): return ""
+  if "min" in g.fns or "min" in g.gfn_nodes or lookup(g, "min") >= 0: return ""
+  for j in 1..3:
+    if hi.kids[j].k != "arg" or hi.kids[j].flag or hi.kids[j].kids.len != 1: return ""
+  var j = 1
+  if rank_length(hi.kids[1].kids[0], xs): j = 2
+  elif not rank_length(hi.kids[2].kids[0], xs): return ""
+  let limit = hi.kids[j].kids[0]
+  if bulk_num(lo, 0) and limit.k == "int" and not limit.big and limit.ival > 0 and limit.ival <= 1024: return "{limit.ival}"
+  if lo.k != "name" or limit.k != "bin" or limit.op != "+" or not nl_is(limit.kids[0], lo.name): return ""
+  let width = limit.kids[1]
+  if width.k != "int" or width.big or width.ival < 1 or width.ival > 1024: return ""
+  let lv = bulk_var(g, lo, "Int", false)
+  if lv == "" or g.vars[lookup(g, lo.name)].mutable: return ""
+  # The original checked addition stays in the loop header. In particular,
+  # a guarded page with an offset of INT64_MAX may never reach it.
+  return "vu_page_end(" + lv + ", {width.ival})"
+
+fn page_reads(g: G, n: Node, xs: Str, ctr: Str, var limit: Str) -> Bool:
+  if rank_length(n, xs): return true
+  if n.k == "name": return n.name != xs
+  if n.k == "ref" or n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return not mentions(n, xs)
+  if n.k == "assign" and mentions(n.kids[0], xs): return false
+  if n.k == "index" and nl_is(n.kids[0], xs): return ctr != "" and nl_is(n.kids[1], ctr)
+  if not mentions(n, xs): return true
+  # The serial arm is the original source. Other arms are the compiler's
+  # chunked copies of exactly this range.
+  if n.k == "if" and n.op == "parmap" and n.kids.len == 3:
+    return page_reads(g, n.kids[1], xs, ctr, &limit)
+  if n.k == "range":
+    if limit != "": return false
+    limit = page_limit(g, n, xs)
+    if limit == "": return false
+    return page_reads(g, n.kids[2], xs, n.name, &limit)
+  if n.k == "each" or n.k == "while": return false
+  if ctr != "" and n.k == "let" and n.name == ctr: return false
+  for kid in n.kids:
+    if not page_reads(g, kid, xs, ctr, &limit): return false
+  return true
+
+fn rank_page(g: G, b: Node, i: Int, xs: Str) -> Str:
+  let v = lookup(g, xs)
+  if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return ""
+  var local = false
+  for j in 0..i:
+    let s = b.kids[j]
+    if s.k == "let" and s.flag and s.name == xs and s.line == g.vars[v].line: local = true
+  if not local: return ""
+  var limit = ""
+  for j in i + 1..b.kids.len:
+    if not page_reads(g, b.kids[j], xs, "", &limit): return ""
+  return limit
+
 fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
   let v = lookup(g, xs)
   if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return 0
@@ -950,7 +1084,7 @@ fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
 # An Int column of a row loop. The layout pass may already have replaced
 # the loop with an index into a set of independent columns. In that case
 # require the bound and every access to refer to the very same column.
-fn dense_column(g: G, n: Node, item: Node, var size: Str) -> Str:
+fn dense_column(g: G, n: Node, item: Node, var size: Str, row: Str) -> Str:
   let src = n.kids[0]
   if n.k == "each" and src.k == "name":
     let v = lookup(g, src.name)
@@ -964,6 +1098,7 @@ fn dense_column(g: G, n: Node, item: Node, var size: Str) -> Str:
     if el == "Int" and nl_is(item, n.name): return "vu_nat(" + bulk_data(g, src, a) + ", vu_i)"
     if item.k != "field" or not nl_is(item.kids[0], n.name) or not (el in g.structs): return ""
     if struct_field(g, el, item.name) != "Int": return ""
+    if row != "": return row + "." + cf(item.name)
     return a + ".data[vu_i]." + cf(item.name)
   if n.k != "range" or item.k != "uindex" or item.kids.len != 2 or not nl_is(item.kids[1], n.name): return ""
   let hi = n.kids[1]
@@ -980,38 +1115,54 @@ fn dense_column(g: G, n: Node, item: Node, var size: Str) -> Str:
   size = col + ".len"
   return col + ".data[vu_i]"
 
-fn dense_group(g: G, b: Node, i: Int) -> Str:
-  if i == 0: return ""
+type DensePlan:
+  ty: Str = ""
+  size: Str = ""
+  key: Str = ""
+  val: Str = ""
+  sum: Str = ""
+  line: Str = ""
+
+fn dense_plan(g: G, b: Node, i: Int, row: Str) -> DensePlan:
+  if i == 0: return DensePlan()
   let init = b.kids[i - 1]
-  if init.k != "let" or not init.flag or init.kids.len != 1 or init.kids[0].k != "map" or init.kids[0].kids.len != 0: return ""
+  if init.k != "let" or not init.flag or init.kids.len != 1 or init.kids[0].k != "map" or init.kids[0].kids.len != 0: return DensePlan()
   let n = b.kids[i]
-  if not bulk_each(n) and not bulk_range(n): return ""
+  if not bulk_each(n) and not bulk_range(n): return DensePlan()
   let body = n.kids[n.kids.len - 1]
-  if body.kids.len != 1 or not bulk_op(body.kids[0], "="): return ""
+  if body.kids.len != 1 or not bulk_op(body.kids[0], "="): return DensePlan()
   let put = body.kids[0]
   let lhs = put.kids[0]
   let rhs = put.kids[1]
-  if lhs.k != "index" or not nl_is(lhs.kids[0], init.name): return ""
+  if lhs.k != "index" or not nl_is(lhs.kids[0], init.name): return DensePlan()
   var size = ""
-  let key = dense_column(g, n, lhs.kids[1], &size)
-  if key == "" or size == "": return ""
+  let key = dense_column(g, n, lhs.kids[1], &size, row)
+  if key == "" or size == "": return DensePlan()
   var ty = "{{Int: Bool}}"
   var val = "0"
   var sum = "false"
   if rhs.k == "bin" and rhs.op == "+":
     let get = rhs.kids[0]
-    if get.k != "call" or get.kids.len != 3 or get.kids[1].flag or get.kids[2].flag: return ""
-    if get.kids[0].k != "field" or get.kids[0].name != "get" or not nl_is(get.kids[0].kids[0], init.name): return ""
-    if not bulk_num(get.kids[2].kids[0], 0) or dense_column(g, n, get.kids[1].kids[0], &size) != key: return ""
-    val = dense_column(g, n, rhs.kids[1], &size)
-    if val == "": return ""
+    if get.k != "call" or get.kids.len != 3 or get.kids[1].flag or get.kids[2].flag: return DensePlan()
+    if get.kids[0].k != "field" or get.kids[0].name != "get" or not nl_is(get.kids[0].kids[0], init.name): return DensePlan()
+    if not bulk_num(get.kids[2].kids[0], 0) or dense_column(g, n, get.kids[1].kids[0], &size, row) != key: return DensePlan()
+    val = dense_column(g, n, rhs.kids[1], &size, row)
+    if val == "": return DensePlan()
     sum = "true"
     ty = "{{Int: Int}}"
-  elif rhs.k != "bool" or not rhs.flag: return ""
-  let m = bulk_var(g, lhs.kids[0], ty, true)
+  elif rhs.k != "bool" or not rhs.flag: return DensePlan()
+  return DensePlan(ty, size, key, val, sum, lnc(rhs.line))
+
+fn dense_group(g: G, b: Node, i: Int) -> Str:
+  if i == 0 or b.kids[i - 1].k != "let": return ""
+  let p = dense_plan(g, b, i, "")
+  if p.ty == "": return ""
+  let loop = b.kids[i]
+  let lhs = loop.kids[loop.kids.len - 1].kids[0].kids[0]
+  let m = bulk_var(g, lhs.kids[0], p.ty, true)
   if m == "": return ""
-  let insert = "VU_DENSE_MARK" if sum == "false" else "vu_mset_" + mg(g, ty)
-  return "VU_BULK_DENSE(" + m + ", " + size + ", " + key + ", " + val + ", " + sum + ", " + insert + ", " + lnc(put.line) + ")"
+  let insert = "VU_DENSE_MARK" if p.sum == "false" else "vu_mset_" + mg(g, p.ty)
+  return "VU_BULK_DENSE(" + m + ", " + p.size + ", " + p.key + ", " + p.val + ", " + p.sum + ", " + insert + ", " + p.line + ")"
 
 # Only exact schemas of compact records. Include the punctuation in
 # each literal so a field comparison validates the separator as well.
@@ -1032,3 +1183,226 @@ fn bulk_schema(g: G, el: Str, selected: Str) -> Str:
     else: return ""
   parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit("}}") + ")")
   return join(parts, " && ")
+
+# A range that pushes once into a fresh, otherwise unused local record
+# list. Only the destination of push changes. The original argument,
+# bounds and lets are still checked and executed in their original order.
+# The next statement either sorts those rows for a bounded read, or
+# declares the fresh map consumed by the following grouping loop.
+type RowSink:
+  push_id: Int = 0
+  finish: Str = ""
+  dest: Str = ""
+  put: Str = ""
+
+fn sink_fresh(g: G, b: Node, i: Int, xs: Str) -> Bool:
+  let v = lookup(g, xs)
+  if v < 0: return false
+  let x = g.vars[v]
+  if x.kind != "local" or x.ptr or not x.mutable or x.state != "no" or x.frozen.len > 0 or tkind(g, x.ty) != "list": return false
+  let el = inner_of(x.ty)
+  if not (el in g.structs) or not is_copy(g, el) or g.structs[el].fields.len > 16: return false
+  for f in g.structs[el].fields:
+    if f.ty != "Int" and f.ty != "Byte" and f.ty != "Bool" and f.ty != "Float": return false
+  for j in 0..i:
+    let s = b.kids[i - 1 - j]
+    if s.k == "let" and s.name == xs and s.line == x.line:
+      return s.flag and s.kids.len == 1 and s.kids[0].k == "list" and s.kids[0].kids.len == 0
+    if mentions(s, xs): return false
+  return false
+
+# A clamp to a constant k only observes min(len,k). Any other observation
+# of the full length needs the original list. Keep at least two elements
+# so a sort key which negates INT64_MIN fails exactly when it used to.
+fn sink_len(n: Node, xs: Str) -> Bool:
+  if rank_length(n, xs): return true
+  for c in n.kids:
+    if sink_len(c, xs): return true
+  return false
+
+fn sink_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
+  var k = rank_prefix(g, b, i, xs)
+  if k <= 0: return 0
+  var bound = ""
+  var cap = 0
+  for j in i + 1..b.kids.len:
+    let s = b.kids[j]
+    if bulk_init(s) and s.kids[0].k == "int" and not s.kids[0].big and s.kids[0].ival > 0 and s.kids[0].ival <= 256:
+      bound = s.name + ""
+      cap = s.kids[0].ival
+    elif cap > 0 and rank_clamp(s, xs, bound): k = max(k, cap)
+    elif sink_len(s, xs): return 0
+  return max(k, 2)
+
+fn sink_sort(var g: G, b: Node, i: Int, xs: Str, call: Node) -> RowSink:
+  let sort = b.kids[i].kids[0]
+  if sort.kids.len < 2 or sort.kids.len > 3: return RowSink()
+  var rev = false
+  var key = -1
+  for j in 1..sort.kids.len:
+    let argn = sort.kids[j]
+    if argn.kids.len != 1 or not argn.flag: return RowSink()
+    if argn.name == "key" and argn.kids[0].k == "lambda": key = j
+    elif argn.name == "reverse" and argn.kids[0].k == "bool": rev = argn.kids[0].flag
+    else: return RowSink()
+  if key < 0: return RowSink()
+  let lam = sort.kids[key].kids[0]
+  if lam.is_par or lam.kids.len != 2 or lam.kids[0].kids.len != 1: return RowSink()
+  let param = lam.kids[0].kids[0].name
+  let expr = lam.kids[1]
+  let neg = expr.k == "un" and expr.op == "-"
+  if neg and rev: return RowSink()
+  var fld = ""
+  if neg:
+    let op = expr.kids[0]
+    if op.k == "field" and nl_is(op.kids[0], param): fld = op.name + ""
+  elif expr.k == "field" and nl_is(expr.kids[0], param): fld = expr.name + ""
+  let lt = g.vars[lookup(g, xs)].ty
+  let el = inner_of(lt)
+  if fld == "" or struct_field(g, el, fld) != "Int": return RowSink()
+  let k = sink_prefix(g, b, i, xs)
+  if k == 0: return RowSink()
+  # With unary minus, unsigned subtraction ranks INT64_MIN first. Thus
+  # the original sort will evaluate the failing key after the last push.
+  var bits = "(uint64_t)vu_row." + cf(fld)
+  if neg: bits = "(UINT64_C(0) - " + bits + ")"
+  bits = "(" + bits + " ^ (UINT64_C(1) << 63))"
+  if rev: bits = "(" + bits + " ^ UINT64_MAX)"
+  let state = tmp(&g)
+  emit(&g, "vu_pick " + state + " = {{0}};")
+  let lv = var_lv(g, lookup(g, xs))
+  # @LIST@ uses push's lvalue, including a locally held header.
+  g.row_push[call.id] = "int vu_pos = vu_pick_slot(&" + state + ", {k}, " + bits + "); if (vu_pos >= 0) {{ if (vu_pos == (@LIST@).len) vu_push_" + mg(g, lt) + "(&(@LIST@), vu_row); else (@LIST@).data[vu_pos] = vu_row; }}"
+  g.lix_rows[el] = true
+  pm_note(&g, b.kids[i - 1].line, "keep only the sorted prefix while producing records")
+  return RowSink(call.id, "vu_pick_finish(&" + state + ", (" + lv + ").data, (" + lv + ").len, sizeof(" + ct(g, el) + "));", "", "")
+
+# The count can live in the local header alone when no later code
+# can inspect an entry, change the map or capture the binding.
+fn sink_cardinality(n: Node, name: Str) -> Bool:
+  if rank_length(n, name): return true
+  if n.k == "name": return n.name != name
+  if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn" or n.k == "ref":
+    return not mentions(n, name)
+  for k in n.kids:
+    if not sink_cardinality(k, name): return false
+  return true
+
+# Read-only traversals in this block. All other observations must
+# be the count, including inside a traversal.
+fn sink_walks(b: Node, i: Int, name: Str, var walks: [Int]) -> Bool:
+  for j in i + 2..b.kids.len:
+    let n = b.kids[j]
+    if n.k == "each" and n.kids.len == 2 and nl_is(n.kids[0], name):
+      if n.id <= 0 or n.is_par or n.flag or n.flag2: return false
+      if not sink_cardinality(n.kids[1], name): return false
+      walks.push(n.id)
+    elif not sink_cardinality(n, name): return false
+  return true
+
+fn sink_group(var g: G, b: Node, i: Int, xs: Str, call: Node, trips: Str) -> RowSink:
+  if i + 1 >= b.kids.len or not bulk_each(b.kids[i + 1]) or not nl_is(b.kids[i + 1].kids[0], xs): return RowSink()
+  for j in i + 2..b.kids.len:
+    if mentions(b.kids[j], xs): return RowSink()
+  var plan = dense_plan(g, b, i + 1, "vu_row")
+  if plan.ty == "" or plan.ty != b.kids[i].ty or b.kids[i].name == "_": return RowSink()
+  let state = tmp(&g)
+  let acc = tmp(&g)
+  let tag = mg(g, plan.ty)
+  let slot = "vu_mslot_" + tag
+  let sum = plan.sum
+  let end_batch = "VU_END_BATCH(" + state + ", " + acc + ", vu_mdrain_" + tag + ", vu_mwiden_" + tag + "); "
+  let row = inner_of(g.vars[lookup(g, xs)].ty)
+  g.lix_rows[row] = true
+  var count = sum == "false"
+  for j in i + 2..b.kids.len:
+    if count and not sink_cardinality(b.kids[j], b.kids[i].name): count = false
+  if count:
+    pm_note(&g, b.kids[i - 1].line, "count distinct keys while producing records")
+    emit(&g, "vu_key_count " + state + " = vu_count_begin(" + trips + "); " + tag + " " + acc + " = {{0}};")
+    g.row_push[call.id] = "VU_COUNT_ROW(" + state + ", " + acc + ", " + plan.key + ", " + slot + ");"
+    let finish = "(@MAP@).live = vu_count_finish(&" + state + ") + " + acc + ".live; drop_" + tag + "(&" + acc + ");"
+    return RowSink(call.id, "", b.kids[i].name + "", finish)
+  emit(&g, "vu_row_fold " + state + " = vu_fold_begin(" + trips + "); " + tag + " " + acc + " = {{0}};")
+  if sum == "true":
+    var walks: [Int] = []
+    if sink_walks(b, i, b.kids[i].name, &walks):
+      let view = state + "_view"
+      for walk in walks: g.row_read[walk] = view + ""
+      emit(&g, "vu_sum_view " + view + " __attribute__((cleanup(vu_sum_release))) = {{0}}; " + state + ".view = &" + view + ";")
+      pm_note(&g, b.kids[i - 1].line, "keep private group sums compact until their last use")
+  g.row_push[call.id] = "VU_FOLD_ROW(" + state + ", " + acc + ", " + plan.key + ", " + plan.val + ", " + sum + ", " + slot + ", vu_mplan_" + tag + ", vu_mdrain_" + tag + ", vu_mwiden_" + tag + ");"
+  pm_note(&g, b.kids[i - 1].line, "group records during production in first-seen order")
+  var put = end_batch + "VU_FOLD_FLUSH(" + state + ", " + acc + ", " + slot + ", " + sum + "); "
+  if sum == "true": put += "if (" + state + ".overflow) {{ VU_AT(" + plan.line + "); VU_OVF(" + plan.line + "); }} "
+  put += "drop_" + tag + "(&(@MAP@)); @MAP@ = " + acc + ";"
+  return RowSink(call.id, "", b.kids[i].name + "", put)
+
+fn sink_range(var g: G, b: Node, i: Int, n: Node) -> RowSink:
+  if not bulk_range(n) or i + 1 >= b.kids.len: return RowSink()
+  let body = n.kids[2]
+  if body.kids.len == 0: return RowSink()
+  let last = body.kids.len - 1
+  let xs = prefix_receiver(body.kids[last], "push")
+  if xs == "" or not sink_fresh(g, b, i, xs): return RowSink()
+  let call = body.kids[last].kids[0]
+  if call.id <= 0 or call.id in g.row_push or call.kids.len != 2 or call.kids[1].flag: return RowSink()
+  # With no exit edges, the finish step always runs. A producer that
+  # reads the growing list cannot use this representation.
+  if mentions(n.kids[1], xs) or mentions(call.kids[1], xs) or ef_bad(body) or has_kind(body, "try") or has_kind(body, "return") or has_kind(body, "fail") or has_kind(body, "break") or has_kind(body, "continue"): return RowSink()
+  for j in 0..last:
+    if body.kids[j].k != "let" or mentions(body.kids[j], xs): return RowSink()
+  let next = b.kids[i + 1]
+  if prefix_receiver(next, "sort") == xs: return sink_sort(&g, b, i + 1, xs, call)
+  if next.k != "let" or next.kids.len != 1 or next.kids[0].k != "map": return RowSink()
+  let hi = n.kids[1]
+  var trips = bulk_var(g, hi, "Int", false)
+  if hi.k == "int" and not hi.big and hi.ival >= 0: trips = "INT64_C({hi.ival})"
+  if hi.k == "field" and hi.name == "len" and hi.kids[0].k == "name":
+    let v = lookup(g, hi.kids[0].name)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "list" and not g.vars[v].bits:
+      let a = bulk_var(g, hi.kids[0], g.vars[v].ty, false)
+      if a != "": trips = "(" + a + ").len"
+  if trips == "": return RowSink()
+  return sink_group(&g, b, i + 1, xs, call, trips)
+
+# Cost check for automatic parallel maps. With straight-line numeric
+# record construction the list traffic can cost more than the work.
+# Leave heavier producers on the normal timed parallel path.
+fn sink_scalar(g: G, e: Node, helpers: Bool) -> Bool:
+  let k = e.k
+  if k == "call":
+    if e.kids.len == 0 or e.kids[0].k != "name": return false
+    let name = e.kids[0].name
+    if not (name in g.structs or (helpers and name in g.row_leaf)): return false
+  elif k == "arg":
+    if e.flag: return false
+  elif k == "if":
+    if e.op != "": return false
+  elif k != "name" and k != "int" and k != "float" and k != "bool" and k != "char" and k != "ifx" and k != "bin" and k != "un" and k != "return" and k != "block" and k != "let" and k != "index" and k != "field": return false
+  for x in e.kids:
+    if not sink_scalar(g, x, helpers): return false
+  return true
+
+fn sink_light(g: G, lp: Node) -> Bool:
+  let body = lp.kids[2]
+  let n = body.kids.len
+  if n == 0 or node_count(body, 0) > 64: return false
+  for j in 0..n - 1:
+    if body.kids[j].k != "let" or not sink_scalar(g, body.kids[j], true): return false
+  let last = body.kids[n - 1]
+  return prefix_receiver(last, "push") != "" and last.kids[0].kids.len == 2 and sink_scalar(g, last.kids[0].kids[1], true)
+
+fn row_sink(var g: G, b: Node, i: Int) -> RowSink:
+  let n = b.kids[i]
+  if n.k == "range": return sink_range(&g, b, i, n)
+  # Prefer a single pass for cheap construction. Also accept a plain
+  # map that the parallel analysis already chose to keep serial.
+  if n.k != "if" or n.op != "parmap" or n.name2 != "" or n.kids.len < 2 or n.kids[1].kids.len != 1: return RowSink()
+  let next = b.kids[i + 1]
+  if next.k != "let" and prefix_receiver(next, "sort") == "": return RowSink()
+  let inner = n.kids[1].kids[0]
+  let lp = pm_loop_of(inner)
+  if not bulk_range(lp): return RowSink()
+  if not sink_light(g, lp) and (inner.k != "range" or pm_why(&g, n) == ""): return RowSink()
+  return sink_range(&g, b, i, lp)

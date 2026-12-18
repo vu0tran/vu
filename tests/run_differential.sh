@@ -1,6 +1,7 @@
 #!/bin/bash
-# Every runnable program, built five ways (gcc -O3, gcc -O0, clang -O3, malloc instead of the node pool,
-# and gcc -O3 again with the generated C audited under -Wall -Wextra), must print identical output.
+# Compare four builds (GCC, debug, clang and malloc) and audit the
+# optimized C with GCC -O2 -Wall -Wextra. Keep both release compilers
+# explicit because automatic selection can choose clang for both.
 # A difference means the generated C depends on undefined or unspecified behavior somewhere.
 cd "$(dirname "$0")"
 # The compiler under test: ../vu (compiler/vuc) by default, or another build of it (VU=/path/to/vuc).
@@ -8,21 +9,30 @@ export VU=${VU:-"$PWD/../vu"}
 self="$PWD/run_differential.sh"
 # One program ("FILE|ARGS"): prints DIFF/WARN lines, then OK or BAD, built and run in a folder of its own.
 one() {
-  local entry=$1 f args ref="" same=1 out w work key
-  f=${entry%%|*}; args=${entry#*|}; work=$(mktemp -d)
+  local entry=$1 f args same=1 w=0 work key
+  f=${entry%%|*}; args=${entry#*|}; work=$(mktemp -d) || return 1
   local why="" n=0
   # (each build its own file: macOS kills a signed program whose file was overwritten in place since
   # it last ran, exit 137 with no output, which a load-dependent fraction of reruns hit)
-  for mode in "" "--debug" "CLANG" "--malloc"; do
+  local mode driver opts rc
+  for mode in GCC --debug CLANG --malloc; do
     n=$((n+1))
-    if [ "$mode" = CLANG ]; then CC=clang $VU build "$f" -o "$work/p$n" >"$work/e" 2>&1 || { same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break; }
-    else $VU build "$f" $mode -o "$work/p$n" >"$work/e" 2>&1 || { same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break; }; fi
-    (cd "$work" && OMP_NUM_THREADS=3 timeout 60 ./p$n $args > "$work/o" 2>&1; echo "exit $?" >> "$work/o")
-    out=$(md5sum < "$work/o")
-    if [ -z "$ref" ]; then ref=$out; cp "$work/o" "$work/o0"
-    elif [ "$out" != "$ref" ]; then same=0; why="[$mode] output: $(diff "$work/o0" "$work/o" | head -c 300 | tr '\n' ' ')"; fi
+    driver=${CC:-}
+    case "$mode" in
+      GCC) driver=gcc; opts=(--emit-c "$work/c.c") ;;
+      CLANG) driver=clang; opts=() ;;
+      *) opts=("$mode") ;;
+    esac
+    if ! CC="$driver" "$VU" build "$f" "${opts[@]}" -o "$work/p$n" >"$work/e" 2>&1; then
+      same=0; why="[$mode] build: $(head -c 300 "$work/e" | tr '\n' ' ')"; break
+    fi
+    (cd "$work" && OMP_NUM_THREADS=3 timeout 60 ./p$n $args > "$work/o" 2>&1
+     rc=$?; printf 'exit %s\n' "$rc" >> "$work/o"; [ "$rc" != 124 ]) || {
+      same=0; why="[$mode] timed out"; break
+    }
+    if [ "$n" -eq 1 ]; then mv "$work/o" "$work/o0" || { same=0; why="missing reference"; break; }
+    elif ! cmp -s "$work/o0" "$work/o"; then same=0; why="[$mode] output: $(diff "$work/o0" "$work/o" | head -c 300 | tr '\n' ' ')"; fi
   done
-  $VU build "$f" --emit-c "$work/c.c" -o "$work/p" >/dev/null 2>&1
   # -Wno-infinite-recursion: that warning describes the Vu program (a function that can only end
   # through exit() really never returns), not a mistake in the generated C.
   # -Wno-array-bounds -Wno-stringop-overread: gcc 13 with glibc's fortified memcpy and memchr warned on
@@ -33,14 +43,25 @@ one() {
   # of an 8-byte Int, which only runs for 16-byte elements). -Wno-restrict: the same for memcpy's
   # overlap check (5410: 18446744073709551611 bytes at a negative offset). Restrict parameters given the
   # same place twice are avoided by the compiler itself (call_user, 2450).
-  # (the count depends only on the C and gcc: cached under their hash next to the binaries)
-  key=""; [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ] && key="$VU_CACHE/audit5-$( (cat "$work/c.c"; gcc --version) | sha256sum | cut -c1-32)"
-  if [ -n "$key" ] && [ -f "$key" ] && { [ "$(cat "$key")" = 0 ] || [ -f "$key.txt" ]; }; then
-    w=$(cat "$key"); touch "$key"; [ -f "$key.txt" ] && cp "$key.txt" "$work/w3.txt"
+  # Only successful, warning-free audits are reusable. The old cache
+  # counted warnings without checking the compiler's exit status.
+  local flags=(-std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable
+               -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -Wno-array-bounds
+               -Wno-stringop-overread -Wno-stringop-overflow -Wno-restrict -O2 -c)
+  key=""
+  if [ -n "$VU_CACHE" ] && [ -s "$work/c.c" ]; then
+    local hash
+    hash=$( (cat "$work/c.c"; gcc --version; printf '%s\n' "${flags[@]}") | sha256sum )
+    [[ $hash =~ ^[a-f0-9]{64} ]] && key="$VU_CACHE/audit6-${hash:0:64}"
+  fi
+  if [ -n "$key" ] && [ -f "$key" ] && [ "$(< "$key")" = 0 ]; then
+    touch "$key"
+  elif [ ! -s "$work/c.c" ]; then
+    [ "$same" -eq 0 ] || { same=0; why="no generated C to audit"; }
+  elif ! gcc "${flags[@]}" "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1; then
+    same=0; why="[audit] $(head -c 300 "$work/w.txt" | tr '\n' ' ')"
   else
-    gcc -std=gnu11 -fwrapv -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
-        -Wno-unused-but-set-variable -Wno-unknown-pragmas -Wno-infinite-recursion -Wno-array-bounds -Wno-stringop-overread -Wno-stringop-overflow -Wno-restrict -O2 -c "$work/c.c" -o /dev/null > "$work/w.txt" 2>&1
-    w=$(grep -c 'warning:' "$work/w.txt")
+    w=$(grep -ac 'warning:' "$work/w.txt")
     # (a fresh audit keeps its first warnings to show: a count alone says nothing of what to fix)
     # (a warning in the generated C itself, c.c:LINE, shows that line too: the C isn't kept)
     if [ "$w" -gt 0 ]; then
@@ -49,8 +70,9 @@ one() {
         case "$wl" in c.c:[0-9]*) ln=${wl#c.c:}; ln=${ln%%:*}; echo "          | $(sed -n "${ln}p" "$work/c.c" | cut -c1-240)";; esac
       done > "$work/w3.txt"
     fi
-    [ -n "$key" ] && [ -s "$work/w3.txt" ] && cp "$work/w3.txt" "$key.txt"
-    [ -n "$key" ] && echo "$w" > "$key.$$" && mv "$key.$$" "$key"
+    if [ -n "$key" ] && [ "$w" = 0 ]; then
+      echo 0 > "$key.$$" && mv "$key.$$" "$key"
+    fi
   fi
   if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; [ -s "$work/w3.txt" ] && cat "$work/w3.txt"; fi
   rm -rf "$work"
@@ -58,21 +80,29 @@ one() {
 }
 if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
 
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 1
+trap 'rm -rf "$work"' EXIT
 progs=()
 for f in valid/*.vu; do progs+=("$f|"); done
-for f in targeted/*.vu; do
-  grep -q "^# expect: output" "$f" && progs+=("$f|$(sed -n '3s/^# args: //p' "$f")")
-done
+# One search for all output tests. Read optional line-three arguments
+# with shell builtins instead of a process per file in every shard.
+grep -l '^# expect: output' targeted/*.vu > "$work/outputs" || exit 1
+while IFS= read -r f; do
+  { IFS= read -r _; IFS= read -r _; IFS= read -r line; } < "$f"
+  args=""
+  if [[ $line == '# args: '* ]]; then args=${line#\# args: }; fi
+  progs+=("$f|$args")
+done < "$work/outputs"
 progs+=("../examples/binarytrees.vu|12" "../examples/nbody.vu|10000" "../examples/spectralnorm.vu|200"
         "../examples/nsieve.vu|6" "../examples/fannkuch.vu|8" "../examples/mandelbrot.vu|200"
         "../examples/render.vu|48 4")
-python3 json/gen.py 100 99 "$work/doc.json"
+python3 json/gen.py 100 99 "$work/doc.json" || exit 1
 progs+=("../examples/json.vu|$work/doc.json 1")
 # SHARD=I/N checks every Nth program from the Ith (the gate runs the suite as N shards side by side);
 # VU_DIFF_JOBS programs at a time (default one per core)
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 jobs=${VU_DIFF_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
+[[ $shard =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] && (( si <= sn )) || exit 2
 mkdir -p "$work/res"
 i=0
 for entry in "${progs[@]}"; do
@@ -83,12 +113,13 @@ pass=0; fail=0; warn=0
 i=0
 for entry in "${progs[@]}"; do
   i=$((i+1)); [ $(( (i - 1) % sn + 1 )) -eq "$si" ] || continue
-  r=$(cat "$work/res/$i" 2>/dev/null)
+  r=""
+  [ -s "$work/res/$i" ] && r=$(< "$work/res/$i")
+  if [ "$r" = "OK    ${entry%%|*}" ]; then pass=$((pass+1)); continue; fi
   [ -n "$r" ] || r="DIFF  ${entry%%|*} (the runner itself failed)"
   echo "$r" | grep -v '^OK'
-  echo "$r" | grep -q '^WARN' && warn=$((warn+1))
-  if echo "$r" | grep -q '^OK'; then pass=$((pass+1)); else fail=$((fail+1)); fi
+  [[ $r == WARN* ]] && warn=$((warn+1))
+  if [[ $r == *$'\n'"OK    ${entry%%|*}" ]]; then pass=$((pass+1)); else fail=$((fail+1)); fi
 done
-rm -rf "$work"
 echo "$pass identical across builds, $fail different, $warn with C warnings"
 [ $fail -eq 0 ] && [ $warn -eq 0 ]

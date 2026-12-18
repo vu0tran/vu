@@ -1,0 +1,40 @@
+# attack: direct repeated indexing, a local alias, a failed test with an effect, and a prefix at every lane
+# expect: output 42654 42654 579
+fn direct(s: Str, off: Int) -> Int:
+  var i = off
+  while i < s.len and (('a' <= s[i] and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z') or (s[i] >= '0' and s[i] <= '9') or s[i] == '_'):
+    i += 1
+  return i
+
+fn local(s: [Byte], off: Int) -> Int:
+  var i = off
+  while i < s.len:
+    let b = s[i]
+    if not ((b >= 'a' and b <= 'z') or ('A' <= b and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'): break
+    i += 1
+  return i
+
+fn count(s: [Byte]) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    let b = s[i]
+    if not ((b >= 'a' and b <= 'z') or ('A' <= b and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'):
+      n += 1
+    i += 1
+  return n
+
+fn main():
+  var a = 0
+  var b = 0
+  var c = 0
+  var data = ['z'] * 109
+  for x in 0..256:
+    for off in 0..3:
+      let pos = off + x % 80
+      data[pos] = byte(x)
+      a += direct(str(data), off)
+      b += local(data, off)
+      c += count(data)
+      data[pos] = 'z'
+  print("{a} {b} {c}")

@@ -1,0 +1,13 @@
+# attack: preserve a checked overflow when the page is actually requested
+# expect: panic integer overflow
+type Item:
+  v: Int
+
+fn run(offset: Int):
+  var items: [Item] = []
+  for i in 0..512: items.push(Item(i))
+  items.sort(key: fn(item) => item.v)
+  for j in offset..min(offset + 20, items.len): print("{items[j].v}")
+
+fn main():
+  run(9223372036854775807)

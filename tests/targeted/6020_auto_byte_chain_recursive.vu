@@ -1,0 +1,13 @@
+# attack: only follow direct, bounded calls. A recursive predicate behind a guard must still terminate for the given values
+# expect: output 621
+fn is_x(c: Byte) -> Bool:
+  return c == 'x' or (c == 0 and c != 0 and is_x(c))
+
+fn selected(t: Byte) -> Bool:
+  return is_x(t) or t == 'a' or t == 'b' or t == 'c' or t == 'd' or t == 'e'
+
+fn main():
+  var hits = 0
+  for k in 0..256:
+    if selected(byte(k)): hits += k + 1
+  print("{hits}")

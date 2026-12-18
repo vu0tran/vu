@@ -3,7 +3,7 @@
 # time).
 #   plan   tests/gate_plan.py: which suites the change needs (all of them on main and when run by hand),
 #          and how to split them, sharded suites included, into parts of about the same length
-#   part   one runner per part: GATE_SUITES="..." tests/gate.sh, every tool installed, so a suite that
+#   part   one runner per part: GATE_SUITES="..." tests/gate.sh, each suite's tools installed, so a suite that
 #          skips itself fails (GATE_NO_SKIPS=1)
 #   gate   one check to require: passed if every part passed
 # Runner size: `runner` (workflow_dispatch) picks a larger runner if the account has one (see the PR that
@@ -32,8 +32,12 @@ permissions:
   contents: read
 jobs:
   plan:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     outputs:
+      bytes: ${{ steps.budget.outputs.bytes }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
@@ -41,10 +45,19 @@ jobs:
           # The PR merge commit has the base as a direct parent. A
           # manual comparison with origin/main still needs full history.
           fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+      - name: Check space for new test binaries
+        if: github.event_name == 'push'
+        id: budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/ci_cache.py budget >> "$GITHUB_OUTPUT"
       - id: plan
+        env:
+          PARTS: ${{ inputs.parts || '16' }}
         run: |
           python3 tests/test_gate_plan.py
-          parts=${{ inputs.parts || '16' }}
+          parts="$PARTS"
+          echo "image=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
@@ -53,6 +66,23 @@ jobs:
           # (an empty matrix is an error in Actions: one part with nothing to run)
           [ "$m" = '{"include": []}' ] && m='{"include": [{"part": 1, "suites": "", "est": 0}]}'
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
+      # A cold gate used to bootstrap the same compiler in all 16 parts.
+      # Share only an exact seed on the standard Linux runner. One-part
+      # plans and other images continue to build on their own runner.
+      - name: Check for the compiler before starting multiple parts
+        if: >-
+          (!inputs.runner || inputs.runner == 'ubuntu-24.04') &&
+          fromJSON(steps.plan.outputs.matrix).include[1].part == 2
+        id: compiler
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: compiler/vuc
+          lookup-only: true
+          key: vuc-ubuntu-24.04-${{ steps.plan.outputs.image }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
+      - name: Bootstrap the compiler once on a miss
+        if: steps.compiler.outcome == 'success' && steps.compiler.outputs.cache-hit != 'true'
+        run: ./vu version
 
   part:
     needs: plan
@@ -63,7 +93,6 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
-      VU_CACHE: ${{ github.workspace }}/../vu-cache
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
     steps:
@@ -73,36 +102,61 @@ jobs:
         if: matrix.suites != ''
         with:
           python-version: '3.13'
-      - name: Tools (all parts the same, so a suite's place in the plan never changes what it finds)
+      - name: Common libraries and the selected suites' tools
         if: matrix.suites != ''
+        env:
+          WHEELS: ${{ matrix.wheels }}
+          CROSS: ${{ matrix.cross }}
+        shell: bash
         run: |
           sudo sysctl vm.mmap_rnd_bits=28
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
-          sudo apt-get update -q >/dev/null
-          # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
-          sudo apt-get install -y -q --no-install-recommends libsqlite3-dev qemu-user gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross libomp-18-dev >/dev/null
-          python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd websockets h2 hpack httpx wasmtime ziglang
-          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
+          # Install only the references this part uses. Quoting the array
+          # keeps extras such as moto[server] intact. Fail on either installer.
+          if [[ -n $WHEELS ]]; then
+            read -ra packages <<< "$WHEELS"
+            python3 -m pip install -q "${packages[@]}" &
+            python_tools=$!
+          fi
+          apt=(libsqlite3-dev libomp-18-dev)
+          if [[ $CROSS == true ]]; then
+            apt+=(qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
+          fi
+          if ! dpkg -s "${apt[@]}" >/dev/null 2>&1; then
+            # This mirror has returned 403. No package here comes from it.
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+            sudo apt-get update -q >/dev/null
+            sudo apt-get install -y -q --no-install-recommends "${apt[@]}" >/dev/null
+          fi
+          if [[ -n $WHEELS ]]; then wait "$python_tools"; fi
+          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb /usr/include/sqlite3.h
+          if [[ $CROSS == true ]]; then
+            command -v qemu-aarch64
+            command -v aarch64-linux-gnu-gcc
+          fi
       - name: The runner's image
         if: matrix.suites != ''
         id: image
         run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
-      # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
-      # change with the plan, so a part falls back on any part's store
-      - uses: actions/cache@v4
-        if: matrix.suites != ''
+      # A test executable is keyed by its C, compiler, flags and CPU.
+      # Only reuse archives from the same hosted image and group.
+      - name: Restore test binaries
+        id: binaries
+        continue-on-error: true
+        if: runner.environment == 'github-hosted' && matrix.suites != ''
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/../vu-cache
-          key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
-          restore-keys: |
-            gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
-            gate-${{ steps.image.outputs.v }}-
+          path: ${{ runner.temp }}/vu-binaries
+          key: vu-bin-v1-gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h') }}
+          restore-keys: vu-bin-v1-gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
+      - name: Prepare the build store
+        if: matrix.suites != ''
+        run: python3 tests/ci_cache.py start
       # Reuse CI's exact compiler cache on the same hosted Linux image.
       # No prefix fallback for executables. Custom runners bootstrap locally.
       - name: Restore the compiler for this seed
         if: matrix.suites != '' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
         id: compiler
+        continue-on-error: true
         uses: actions/cache/restore@v4
         with:
           path: compiler/vuc
@@ -125,6 +179,26 @@ jobs:
             fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::$fails"; exit 1; }
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
+
+      # Only successful pushes to main populate new archives. A miss or
+      # unavailable budget never prevents a build, or a test, from running.
+      - name: Limit the test binaries to this job's budget
+        id: stage
+        if: >-
+          success() && github.event_name == 'push' &&
+          steps.binaries.outcome == 'success' && steps.binaries.outputs.cache-hit != 'true' &&
+          needs.plan.outputs.bytes > 0
+        continue-on-error: true
+        env:
+          JOB_BYTES: ${{ needs.plan.outputs.bytes }}
+        run: python3 tests/ci_cache.py stage
+      - name: Save test binaries
+        if: success() && steps.stage.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vu-binaries
+          key: ${{ steps.binaries.outputs.cache-primary-key }}
 
   gate:
     needs: [plan, part]

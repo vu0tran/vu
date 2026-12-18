@@ -1,0 +1,40 @@
+# attack: signed 48-bit keys, late widening, zeros, dense keys, partial batches and first-seen order
+# expect: output 4124021498059832425 4907678448619639259 -7838675845837337746 -7828261271699043437 -7751124779100723043 2186359763265023581 -999773715489182448 1389903478086584863
+type Row:
+  k, v: Int
+
+fn row(var pos: Int, mode: Int) -> Row:
+  let i = pos
+  pos += 1
+  var k = (i % 49007) * 3030170131 - 140737488355328
+  var v = i % 99 - 49
+  if i == 1: k = 140737488355327
+  if mode == 1: k = i * 48397 % 131072
+  if mode == 2 and i == 70080: k = -140737488355329
+  if mode == 3 and i == 70080: k = 140737488355328
+  if mode == 4 and i >= 70012:
+    k = -140737488355328
+    v = 30000
+  if mode == 5 and i >= 70012:
+    k = 140737488355327
+    v = -30000
+  if mode == 6:
+    k = i % 47003 * 1212121
+    v = 0
+  if mode == 7 and i == 70080:
+    k = -9
+    v = 9223372036854775807
+  return Row(k, v)
+
+fn test(mode: Int) -> Int:
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70081: rows.push(row(&pos, mode))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  var chk = pos + sums.len
+  for k, v in sums: chk = (chk *% 31 +% k) *% 37 +% v +% sums.len
+  return chk
+
+fn main():
+  print("{test(0)} {test(1)} {test(2)} {test(3)} {test(4)} {test(5)} {test(6)} {test(7)}")

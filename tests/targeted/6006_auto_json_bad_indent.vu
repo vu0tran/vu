@@ -1,0 +1,26 @@
+# attack: speculation cannot erase a missing comma, colon, key, escape error or truncated object
+# expect: output ?,?,?,?,?,?,?,1.2.ok
+type Row:
+  id: Int
+  id2: Int
+  label: Str
+
+fn read_row(text: Str) -> Str:
+  let r = from_json(text, Row) else return "?"
+  return "{r.id}.{r.id2}.{r.label}"
+
+fn main():
+  let docs = [
+    "{{\"id\":1",
+    "{{\"id\":1,",
+    "{{\"id\":1,     ",
+    "{{\"id\":1, \n \"id2\"",
+    "{{\n        \"id\":1 \n \"id2\":2,\"label\":\"a\"}}",
+    "{{\n    \"id\":1,\t \"id2\":2,\t \"label\":\"b\",  }}",
+    "{{\"id\":1,  \"id2\":2,\t \"label\":\"\\x\"}}",
+    "{{\"id\":1,    \"id2\":2,    \"label\":\"ok\"}}"]
+  var out = ""
+  for text in docs:
+    if out != "": out += ","
+    out += read_row(text)
+  print(out)

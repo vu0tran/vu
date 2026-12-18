@@ -1,28 +1,22 @@
-# What each suite of the gate costs, in seconds of a 4-vCPU GitHub runner given the whole machine, for
-# tests/gate_plan.py to balance CI's gate parts. Estimated (not measured on such a runner yet) from:
-#   - CI's ci.yml jobs on ubuntu-24.04 (run 49130443140): the targeted tests ~2600 s in 3 jobs, the split
-#     builds ~2000 s (shard 1 carries ~800 s of checks on the compiler and vgolint that don't shard);
-#   - gates on the 10-core M1 Max (Dec 11-13: gate.log, gate10.log, gate_gc2.log), scaled by the targeted
-#     tests' ratio: run side by side, 0.4 runner-s per local second per shard; run alone, 1.5.
-# Replace a line with the measured time once CI's gate has run (each part prints its suites' times).
-# Measured (Dec 14): every suite CI's gate ran in run 49268610438 now has its time there, summed over its
-# shards: wall seconds in a part beside the part's other suites. The estimates had been up to 25 times
-# low, so long suites that don't shard (run_arm64 2190 s, run_cli 1930 s against 200 and 150) were put
-# in parts with others and ran past the hour.
+# Relative weights for 16 parts. Based on cold Actions runs 50137252273
+# and 50151405531. Four targeted shards took 564-899 s, four differential
+# shards 403-813 s and the two ARM64 shards 636-909 s with three workers.
+# Keep these build shards separate and leave room for serial tests.
+# One-core helpers can overlap. Weights include slack for host variation.
 # suite	seconds	shards (1: can't shard; N: SHARD=I/N, at most N)	fixed (seconds only shard 1 has)
-run_differential.sh	3374	64	0
-run_targeted.sh	6372	64	0
-run_split.sh	1743	16	800
+run_differential.sh	3050	64	0
+run_targeted.sh	3825	64	0
+run_split.sh	1475	16	50
 run_loops.sh	198	32	0
-run_tile.sh	418	16	0
-run_mt.sh	559	1	0
+run_tile.sh	240	16	0
+run_mt.sh	825	1	0
 # Run 49404971578 took 1853 s including three 600 s watchdog waits. Allow extra for cold builds.
 run_cli.sh	120	1	0
-run_selfhost.sh	619	1	0
+run_selfhost.sh	500	1	0
 run_fmt.sh	146	1	0
 run_modules.sh	66	1	0
-run_memo.sh	106	1	0
-run_debug.sh	32	1	0
+run_memo.sh	90	1	0
+run_debug.sh	64	1	0
 run_ffi.sh	50	1	0
 run_tests.sh	74	1	0
 run_lib.sh	52	1	0
@@ -30,20 +24,20 @@ run_speedup.sh	45	1	0
 run_ai.sh	52	1	0
 run_json.sh	100	1	0
 run_zlib.sh	60	1	0
-run_zstd.sh	30	1	0
-run_tools.sh	50	1	0
-run_mcp_fetch.sh	338	1	0
-run_mcp.sh	33	1	0
+run_zstd.sh	100	1	0
+run_tools.sh	90	1	0
+run_mcp_fetch.sh	260	1	0
+run_mcp.sh	96	1	0
 run_mcp_time.sh	77	1	0
 run_mcp_sqlite.sh	33	1	0
-run_mcp_git.sh	142	1	0
+run_mcp_git.sh	132	1	0
 run_mcp_vu.sh	9	1	0
 run_time_zones.sh	30	1	0
 run_pkg.sh	9	1	0
 run_profile.sh	35	1	0
-run_arm64.sh	2315	16	30
+run_arm64.sh	1675	16	30
 run_macos.sh	59	1	0
-run_wasm.sh	654	1	0
+run_wasm.sh	625	1	0
 run_re.sh	36	1	0
 run_re_inner.sh	91	1	0
 run_crypto.sh	13	1	0
@@ -54,13 +48,13 @@ run_scan.sh	6	1	0
 run_cli_std.sh	10	1	0
 run_sqlite.sh	14	1	0
 run_stripe.sh	26	1	0
-run_s3.sh	164	1	0
+run_s3.sh	65	1	0
 run_mail.sh	25	1	0
 run_pure.sh	0	1	0
 run_net.sh	76	1	0
 run_tls.sh	69	1	0
 run_http.sh	153	1	0
-run_web.sh	505	1	0
+run_web.sh	725	1	0
 run_h2.sh	29	1	0
 run_ws.sh	16	1	0
 run_pg.sh	52	1	0
@@ -75,6 +69,6 @@ run_http_client.sh	53	1	0
 run_web_sockets.sh	29	1	0
 run_auto_workloads.sh	20	1	0
 run_tool_speed.sh	20	1	0
-run_cold.sh	20	1	0
+run_cold.sh	5	1	0
 run_memory.sh	9	1	0
 run_workloads.sh	40	1	0

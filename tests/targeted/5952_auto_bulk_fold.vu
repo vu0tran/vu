@@ -1,0 +1,30 @@
+# attack: insertion order, late spill after dense conversion, partial final batch and later map mutations
+# expect: output 4855554519934200526 -6835653861075378794 -7810819521476361566 3886378826273973165
+type Charge:
+  code, value: Int
+
+fn charge(var count: Int, n: Int, mode: Int) -> Charge:
+  let i = count
+  count += 1
+  var k = (i * 171421) % 2000000
+  if mode == 1: k = k *% -7046029254386353131
+  if mode == 2 and i == n - 22: k = 9223372036854775807
+  if mode == 3: k = i % 41 - 10 if i != n - 50 else 2048000
+  return Charge(k, i % 87 - 43)
+
+fn sum_rows(n: Int, mode: Int) -> Int:
+  var count = 0
+  var rows: [Charge] = []
+  for i in 0..n: rows.push(charge(&count, n, mode))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.code] = sums.get(r.code, 0) + r.value
+  var chk = count
+  for k, v in sums: chk = (chk *% 43 +% k) *% 23 +% v
+  sums.remove(0)
+  sums[0] = 9
+  sums[-9223372036854775807 - 1] = 71
+  for k, v in sums: chk = (chk *% 31 +% v) *% 17 +% k
+  return chk
+
+fn main():
+  print("{sum_rows(70023,0)} {sum_rows(70023,1)} {sum_rows(70023,2)} {sum_rows(70023,3)}")
