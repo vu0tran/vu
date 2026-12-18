@@ -24,12 +24,13 @@ fn block(var g: G, b: Node, loop: Bool) -> Bool:
   push_scope(&g, loop)
   return run_block(&g, b)
 
-fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
-  if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
+# The mentions in e of the names in want or in also, and of the compiler's ($), into counts
+fn count_names(e: Node, want: {Str: Bool}, also: {Str: Int}, var counts: {Str: Int}):
+  if e.k == "name" and (e.name in want or e.name.startswith("$") or e.name in also): counts[e.name] = counts.get(e.name, 0) + 1
   # (a leaf counted here, without a call of its own: in the same order)
   for k in e.kids:
-    if k.kids.len > 0: count_names(k, want, &counts)
-    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
+    if k.kids.len > 0: count_names(k, want, also, &counts)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$") or k.name in also): counts[k.name] = counts.get(k.name, 0) + 1
 
 # count_names, and in fc the mentions of a counted name that are the root of a field chain (r.f, r.f.g,
 # r.f.m(...)), outside a closure or task: fc[r] how many, fc["r.f"] how many under its first field r.f
@@ -37,8 +38,8 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
 # that mentions it whole, and for each r.f the last that mentions it (Rest.flast): a Str field no later
 # statement mentions moves out at its last use even when the struct is used again (fld_rest_last).
 # fw: the names followed so (struct locals, and the names the block declares: fld_want)
-fn count_names_f(e: Node, want: {Str: Bool}, fw: {Str: Bool}, var counts: {Str: Int}, var fc: {Str: Int}, lam: Bool):
-  if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
+fn count_names_f(e: Node, want: {Str: Bool}, also: {Str: Int}, fw: {Str: Bool}, var counts: {Str: Int}, var fc: {Str: Int}, lam: Bool):
+  if e.k == "name" and (e.name in want or e.name.startswith("$") or e.name in also): counts[e.name] = counts.get(e.name, 0) + 1
   let lam2 = lam or e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn"
   for i in 0..e.kids.len:
     let k = e.kids[i]
@@ -48,8 +49,8 @@ fn count_names_f(e: Node, want: {Str: Bool}, fw: {Str: Bool}, var counts: {Str: 
         fc[rn] = fc.get(rn, 0) + 1
         let fk = rn + "." + k.name
         fc[fk] = fc.get(fk, 0) + 1
-      count_names_f(k, want, fw, &counts, &fc, lam2)
-    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
+      count_names_f(k, want, also, fw, &counts, &fc, lam2)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$") or k.name in also): counts[k.name] = counts.get(k.name, 0) + 1
 
 # The names statement st mentions more than once (counts), each time as a different part of the value
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
@@ -654,6 +655,9 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   # more C, and gcc took over a minute)
   let ks = g.fn_now in g.kbase
   if g.nl_fn_copies >= NL_FN_COPIES: budget = 0
+  # (a loop that would have made copies but for the program's budget: its function's C depends on what
+  # the functions before it spent, pbuild)
+  if budget >= 4 and ((ks and g.nl_ks_copies >= NL_KS_COPIES) or (not ks and g.nl_prog_copies >= NL_PROG_COPIES)): g.nl_wanted = true
   if ks and g.nl_ks_copies >= NL_KS_COPIES: budget = 0
   if not ks and g.nl_prog_copies >= NL_PROG_COPIES: budget = 0
   var ws: [Int] = []
@@ -885,15 +889,18 @@ fn stmts(var g: G, b: Node) -> Bool:
   let want = rest_want(g, b)
   var last: {Str: Int} = {}
   var all_counts: [{Str: Int}] = []
-  # (the outer blocks' locals, counted in the same walk, kept apart: Rest.olast, ocur)
-  var wo: {Str: Bool} = {}
-  var cw = copy(want)
+  # (the outer blocks' locals, counted in the same walk, kept apart: Rest.olast, ocur. They are the
+  # names in scope (g.live: every scope's) that aren't want's (which has the innermost scope's) nor the
+  # compiler's, looked up there as the walk meets them: no set of them made for each block)
+  var wo = false
   if not g.lean and g.scopes.len > 1:
     for si in 0..g.scopes.len - 1:
+      if wo: break
       for nm, _ in g.scopes[si].vars:
         if not (nm in want) and not nm.startswith("$"):
-          wo[nm] = true
-          cw[nm] = true
+          wo = true
+          break
+  let none: {Str: Int} = {}
   var olast: {Str: Int} = {}
   var all_oc: [{Str: Int}] = []
   var flast: {Str: Int} = {}
@@ -902,18 +909,21 @@ fn stmts(var g: G, b: Node) -> Bool:
   for i in 0..b.kids.len:
     var counts: {Str: Int} = {}
     var oc: {Str: Int} = {}
-    if fw.len == 0: count_names(b.kids[i], cw, &counts)
+    if fw.len == 0:
+      if wo: count_names(b.kids[i], want, g.live, &counts)
+      else: count_names(b.kids[i], want, none, &counts)
     else:
       var fc: {Str: Int} = {}
-      count_names_f(b.kids[i], cw, fw, &counts, &fc, false)
+      if wo: count_names_f(b.kids[i], want, g.live, fw, &counts, &fc, false)
+      else: count_names_f(b.kids[i], want, none, fw, &counts, &fc, false)
       for nm, c in counts:
-        if c > fc.get(nm, 0) and not (nm in wo): flast[nm] = i
+        if c > fc.get(nm, 0) and not (wo and not (nm in want) and not nm.startswith("$")): flast[nm] = i
       for fk, _ in fc:
         if find_byte(fk, '.', 0) >= 0: flast[fk] = i
-    if wo.len > 0:
+    if wo:
       var gone: [Str] = []
       for nm, c in counts:
-        if nm in wo:
+        if not (nm in want) and not nm.startswith("$"):
           oc[nm] = c
           olast[nm] = i
           gone.push(nm + "")
@@ -925,7 +935,7 @@ fn stmts(var g: G, b: Node) -> Bool:
   swap(&flast, &g.rest[g.rest.len - 1].flast)
   var ehl_mine: [Int] = []
   swap(&olast, &g.rest[g.rest.len - 1].olast)
-  g.rest[g.rest.len - 1].otrack = wo.len > 0
+  g.rest[g.rest.len - 1].otrack = wo
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -1019,7 +1029,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     if multi: g.rest[g.rest.len - 1].fpok = fp_ok(g, st, counts)
     elif g.rest[g.rest.len - 1].fpok.len > 0: g.rest[g.rest.len - 1].fpok = {}
     g.rest[g.rest.len - 1].cur = counts
-    if wo.len > 0:
+    if wo:
       var oc: {Str: Int} = {}
       swap(&oc, &all_oc[i])
       g.rest[g.rest.len - 1].ocur = oc
@@ -4837,6 +4847,8 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
     for t in g.hh_back[hv].split("\n"):
       if text.find(t + " = ", 0) >= 0: inl = true
   let cb = tmp(&g)
+  var lits: {Str: Str} = {}
+  var lits_done = false
   for si in 0..g.scopes.len:
     for v in copy_ints(g.scopes[si].order):
       var c = g.vars[v].cname + ""
@@ -4854,7 +4866,15 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       # (a let of an Int literal, as a pipeline's start, 0: the literal there, not a copy through the
       # block. Each value copied in costs clang 15 of a function's inlining budget: bench/mem/rays'
       # nearest() 525 against 525 with its pipeline's start copied, 510 without)
-      let lit = cold_lit(g, v, c)
+      var lit = ""
+      if not g.vars[v].mutable and not g.vars[v].ptr and g.vars[v].ty == "Int":
+        if all_name_chars(c):
+          # (every Int's literal from one pass over the function so far, not one pass for each)
+          if not lits_done:
+            lits = cold_lits(g.lines)
+            lits_done = true
+          lit = lits.get(c, "")
+        else: lit = cold_lit(g, v, c)
       if lit != "":
         # (a local of its own there: the chunks' context array takes its address)
         pre.push("    int64_t vu_cp_" + c + " = " + lit + ";")
@@ -4895,10 +4915,10 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   if not inl:
     let temps = temp_words(text)
     if temps.len > 0:
-      let before = join(g.lines, "\n")
-      let bt = temp_words(before)
-      for t in temps:
-        if t in bt: inl = true
+      # (line by line, as no temporary spans two: the first found decides)
+      for l in g.lines:
+        if inl: break
+        if temp_in(l, temps): inl = true
   if inl:
     for l in wl: g.lines.push(l)
     close(&g)
@@ -4933,6 +4953,45 @@ fn cold_lit(g: G, v: Int, c: Str) -> Str:
     if j == ds or j - e > 18 or l[j..l.len].strip() != ";": return ""
     found = l[e..j]
   return found
+
+# cold_lit for every name of name characters at once: name -> the literal (no entry: "")
+fn cold_lits(lines: [Str]) -> {Str: Str}:
+  var lit: {Str: Str} = {}
+  var bad: {Str: Bool} = {}
+  var seen: {Str: Bool} = {}
+  for l in lines:
+    var here: {Str: Bool} = {}
+    var i = 0
+    while i < l.len:
+      let at = l.find("int64_t ", i)
+      if at < 0: break
+      i = at + 1
+      var j = at + 8
+      while j < l.len and is_name_char(l[j]): j += 1
+      if j == at + 8 or j + 3 > l.len or l[j] != ' ' or l[j + 1] != '=' or l[j + 2] != ' ': continue
+      let c = l[at + 8..j]
+      # (as l.find(d) in cold_lit: the line's first declaration of c only)
+      if c in here: continue
+      here[c] = true
+      if c in bad: continue
+      if c in seen:
+        bad[c] = true
+        continue
+      seen[c] = true
+      if at > 0 and l[0..at].strip() != "":
+        bad[c] = true
+        continue
+      let e = j + 3
+      var k = e
+      if k < l.len and l[k] == '-': k += 1
+      let ds = k
+      while k < l.len and l[k] >= '0' and l[k] <= '9': k += 1
+      if k == ds or k - e > 18 or l[k..l.len].strip() != ";":
+        bad[c] = true
+        continue
+      lit[c] = l[e..k]
+  for c, _ in bad: lit.remove(c)
+  return lit
 
 fn has_try(e: Node) -> Bool:
   if e.k == "try": return true
@@ -5648,6 +5707,9 @@ type RstUse:
 
 fn rst_wrap(var g: G, start: Int):
   if g.c_off or g.lines.len - start < 2: return
+  # (nothing is made without an element's address, (&(X).data[i] (elem below): lines with none aren't
+  # parsed for their uses)
+  if not rst_addr(g.lines, start): return
   var uses: [RstUse] = []
   var elem: {Str: Bool} = {}
   for li in start..g.lines.len:
@@ -5854,6 +5916,16 @@ fn rst_lv_start(ln: Str, b: Int) -> Int:
   return k
 
 # The index of the parenthesis that ")" at p closes, or -1.
+# Whether lines from start have "(&(" or "(&["
+fn rst_addr(lines: [Str], start: Int) -> Bool:
+  for li in start..lines.len:
+    let ln = lines[li]
+    var p = ln.find("(&", 0)
+    while p >= 0:
+      if p + 2 < ln.len and (ln[p + 2] == '(' or ln[p + 2] == '['): return true
+      p = ln.find("(&", p + 1)
+  return false
+
 fn rst_open(ln: Str, p: Int) -> Int:
   var d = 0
   var j = p
@@ -7319,6 +7391,17 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
     if count[x] != ninit.get(x, 0): inits.remove(x)
     lets.remove(x)
   if inits.len == 0 or ef_bad(b): return
+  # (swap(&a, &b) of two such lists exchanges their contents: it kills neither, and each then holds
+  # the hull of both: life's cur and nxt, swapped every generation)
+  var pairs: [Str] = []
+  if not ("swap" in g.fns): ef_swaps(b, inits, &pairs)
+  var sw: {Str: Bool} = {}
+  for pr in pairs: sw[pr] = true
+  # (the lists that may have facts, before the proofs' walk of the whole body: with none it's not made)
+  var live: {Str: Bool} = {}
+  for x, xv in inits:
+    if xv.ok and not ef_killed(b, x, sw): live[x] = true
+  if live.len == 0: return
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
   var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {}, {})
   var assigned: {Str: Bool} = {}
@@ -7328,15 +7411,9 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   for x, _ in bad: c.lits.remove(x)
   var env: {Str: IV} = {}
   rp_block(g, &c, s, b, &env, assigned)
-  # (swap(&a, &b) of two such lists exchanges their contents: it kills neither, and each then holds
-  # the hull of both: life's cur and nxt, swapped every generation)
-  var pairs: [Str] = []
-  if not ("swap" in g.fns): ef_swaps(b, inits, &pairs)
-  var sw: {Str: Bool} = {}
-  for pr in pairs: sw[pr] = true
   var fx: {Str: IV} = {}
   for x, xv in inits:
-    if not xv.ok or ef_killed(b, x, sw): continue
+    if not (x in live): continue
     var lo = xv.lo
     var hi = xv.hi
     var ok = true
@@ -11280,6 +11357,20 @@ fn temp_words(t: Str) -> {Str: Bool}:
     if j > at + 2 and not wordy and not tail: out[t[at..j]] = true
     i = j
   return out
+
+# Whether t has a word of temp_words(t) in ts
+fn temp_in(t: Str, ts: {Str: Bool}) -> Bool:
+  var i = 0
+  while i < t.len:
+    let at = t.find("_t", i)
+    if at < 0: break
+    var j = at + 2
+    while j < t.len and t[j] >= '0' and t[j] <= '9': j += 1
+    let wordy = at > 0 and (is_name_start(t[at - 1]) or (t[at - 1] >= '0' and t[at - 1] <= '9'))
+    let tail = j < t.len and (is_name_start(t[j]) or t[j] == '_')
+    if j > at + 2 and not wordy and not tail and t[at..j] in ts: return true
+    i = j
+  return false
 
 # The words of t (its longest runs of name characters): w in word_set(t) is has_word(t, w) for a w
 # made of name characters only, for any number of w after one pass over t.

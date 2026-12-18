@@ -7,6 +7,87 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## An optimized build generates each function once (vu build -17 to -29% instructions, C unchanged)
+
+Profiled with macOS `sample` and measured in instructions retired, an optimized `vu build` (the C
+generation) spent its time in five places this round changed; the C it emits is byte for byte the same.
+
+- **Functions generated twice.** Build's queue is generated in parts (pbuild), and the program's budget
+  of loop copies for narrow lists (`nl_versions`, 64 copies) is spent first come, so every function that
+  might keep an `[Int]` narrow (a `var xs: [Int] = []` anywhere in it: 800 of vlint's, 790 of golint's,
+  468 of vtsc's, 91 of vknip's, 118 of the compiler's) was generated a second time by one part of its own
+  in queue order. Almost all of that work was wasted: the budget is spent by vlint's 48th such function
+  and golint's 8th, and that part stopped only when the budget for closure copies (`nl_ks_copies`), which
+  no function in the queue uses, was spent too, so it never stopped. Most of those functions also spend
+  nothing. Now every part generates as if the budget were spent, and `nl_versions` notes a function
+  with a loop that would have made copies but for the budget (`g.nl_wanted`). Only those functions' C can
+  depend on it. After the parts, they alone are generated again in queue order until the budget is spent
+  (or, when a closure copy is in the queue, until its budget is spent too). That is the in-order budget
+  exactly: a function that wanted nothing makes the same C with or without budget. The parallel walk of
+  every body that picked the candidates (`pb_nl`) is gone. Alone this was -24% on vlint, -19% on golint,
+  -25% on vtsc, -11% on vknip and -20% on the compiler.
+- **`cold_else`** (the else of an unordered loop, moved into a function of its own) checked whether a
+  temporary of the caller's appears in it by joining the whole function so far into one string and
+  collecting every `_tN` in it, once per such else. Now it scans line by line and stops at the first
+  match, which was 8% of vknip's build. It also looked up each Int's literal declaration
+  (`cold_lit`) with one pass over the function's lines per variable. One pass (`cold_lits`) now finds
+  them all, with the same rules: the line's first declaration, only blanks before it, exactly one
+  declaring line.
+- **`stmts`' name counting**: for every block it built the set of the outer scopes' names (`wo`) and a
+  copy of `want` with them added. Those names are now looked up in `g.live` (whose keys are every scope's
+  names) as the walk meets them. The counting itself is one walk per statement per block, already linear
+  in a block's length, not quadratic as guessed last round. What remains is the walk again at each
+  nesting level (see below).
+- **`lt_facts`** walked each body three times to see whether it has a step, a loop and a slice, and counted
+  the names' bindings twice. Now one walk (`lt_has`) and one count.
+- **`ef_compute`** (pre_scan's element facts) ran its range-proof walk of the whole body before looking
+  at whether any list could keep facts. It now first drops the lists that are reassigned, passed with
+  `&` or moved, and skips the walk when none is left. **`rst_wrap`** (per loop copy) parsed every
+  `(X).data` use before learning that none takes an element's address. It now looks for `(&(` / `(&[`
+  first.
+
+Instructions retired (`/usr/bin/time -l`, best of 2) and peak memory, before (origin/main 85ba4e940) and
+after. `build` is an optimized `vu build --emit-c` with `CC=true` and `VU_MEMO=off`; `check` is
+`VU_AUTO_CHECK=off vu check`; "def" is the default thread count. Wall time of the default build (best
+of 3, loaded machine): vlint 2.63 -> 1.52 s, golint 1.48 -> 0.95 s, vtsc 1.47 -> 0.86 s.
+
+| program | build, 1 thread | build, def | check, 1 thread | check, def |
+|---|---|---|---|---|
+| compiler | 10.03G -> 7.52G (-25.0%), 460 -> 442 MB | 10.14G -> 7.67G (-24.4%), 516 -> 501 MB | 2.04G -> 2.03G (-0.4%), 210 -> 208 MB | 2.10G -> 2.10G (0.0%), 246 -> 250 MB |
+| golint | 25.38G -> 19.70G (-22.4%), 1059 -> 1019 MB | 25.64G -> 19.92G (-22.3%), 1167 -> 1116 MB | 5.38G -> 5.36G (-0.5%), 390 -> 383 MB | 5.50G -> 5.52G (+0.4%), 481 -> 481 MB |
+| vlint | 43.07G -> 31.37G (-27.2%), 1230 -> 1161 MB | 43.16G -> 31.55G (-26.9%), 1298 -> 1240 MB | 6.07G -> 6.05G (-0.4%), 476 -> 467 MB | 6.19G -> 6.23G (+0.8%), 576 -> 572 MB |
+| vtsc | 23.80G -> 16.99G (-28.6%), 662 -> 607 MB | 23.86G -> 17.11G (-28.3%), 690 -> 660 MB | 3.32G -> 3.31G (-0.4%), 281 -> 281 MB | 3.42G -> 3.41G (-0.3%), 360 -> 360 MB |
+| vknip | 12.92G -> 10.67G (-17.4%), 376 -> 376 MB | 13.01G -> 10.75G (-17.4%), 436 -> 423 MB | 1.38G -> 1.37G (-0.8%), 121 -> 121 MB | 1.44G -> 1.43G (-0.7%), 156 -> 156 MB |
+
+(`vu check` doesn't generate C, so it changes within noise.)
+
+The C is unchanged. `--emit-c` of the compiler's source, golint, vlint, vtsc, vknip, bench/llm/*/*.vu,
+bench/lib/*.vu, bench/workloads/*.vu and every tests/targeted/*.vu (2,310 files) was compared with the
+old compiler: 1,758 build, every C file the same, and the 552 that don't build give the same errors and
+exit code. This was run three ways: by default; with `VU_PBUILD=all`, every program's queue in parts,
+old against new; and new in parts against old in order (`VU_PBUILD=0`), all identical. `vu check` of
+the same 2,310 files prints the same. run_split (with run_pbuild), run_targeted (2217) and
+`CC=clang run_mt` (138) pass. run_selfhost passes except `r22_13_chain_20000.vu`, where clang crashes
+on its C. The old compiler fails it the same way on this machine.
+
+Rounds. 1: the double generation's cause, the budget, instrumented (each part-1 function's spent
+budget printed): it was spent at the 48th / 8th / 48th / 26th function, never on the compiler, and no
+queued function was a closure copy. 2: the whole corpus under VU_PBUILD=all against in order, to drive
+the new pbuild with small programs too; found nothing. 3: the first one-pass temporaries check made
+vknip's build 7% *slower*. It called `l.contains("_t")` on every line, which here is the compiler's own
+byte-by-byte `contains` (it shadows the method), not `find`. Fixed; the scan now finds `_t` with
+`find`. An early `rst_wrap` prefilter with `contains` cost +0.6% the same way.
+
+Not done (measured, didn't pay or didn't fit): `stmts` still walks a statement again at each nesting
+level for the counts (`count_names_f`, `pf_count`: ~5% of vlint's build). Counting once per function
+and caching by node id would need the counts of all names (the wanted set differs per block), and
+nodes are rewritten during generation keeping their ids (`direct = copy_node(st)` with a new kid), so
+a cache keyed by id could be wrong. `pre_scan`'s `ef_decls` copies every `let`'s value (`copy_node`,
+~1%) for `g.fn_lets`, whose readers descend into arbitrary expressions. `rprove`'s range proofs are
+redone for every copy of an outer loop (~5% of vlint). `cold_else`'s check for the caller's temporaries
+could skip temporaries numbered after the else began, but `tmpn` is reset by any nested `gen_fn_node`,
+so the numbering isn't safely monotonic.
+
 ## A split's places packed 4 bytes a piece, and passed to helpers that only index it
 
 Where the memory goes, against Rust, on bench/llm (peak RSS, VU_THREADS=1, origin/main): Sonnet's topo
