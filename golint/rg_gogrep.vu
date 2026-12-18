@@ -1,0 +1,1797 @@
+# gogrep v0.5.0 (the version go-ruleguard v0.4.5 pins), as ruleguard uses it: a pattern's source
+# with $x / $*x wildcards (parse.go: the wildcards encoded as identifiers, the source tried as a
+# block, expressions, statements, declarations, a file, a type, a value spec), compiled into
+# gogrep's instructions (compile.go, op for op), and matched against a linted file's flat tree
+# (match.go: matchNodeWithInst, matchNodeList with its restart stack, the multi-statement and
+# multi-expression walks, range clauses and headers). Literals match by value (non-strict), a
+# package-qualified call by the package's object, a repeated $x by astequal.
+
+import ast
+import parse
+import scan
+import perr
+import tc
+import gc_core
+from scan import T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_DEFINE, T_ASSIGN, T_SUB
+from scan import K_CONST, K_VAR, K_TYPE, K_IMPORT
+
+# ---- instructions (gogrep's operations)
+
+const OP_NODE = 1
+const OP_NAMED_NODE = 2
+const OP_NODE_SEQ = 3
+const OP_NAMED_NODE_SEQ = 4
+const OP_OPT_NODE = 5
+const OP_NAMED_OPT_NODE = 6
+const OP_FIELD_NODE = 7
+const OP_NAMED_FIELD_NODE = 8
+const OP_MULTI_STMT = 9
+const OP_MULTI_EXPR = 10
+const OP_MULTI_DECL = 11
+const OP_END = 12
+const OP_BASIC_LIT = 13
+const OP_IDENT = 14
+const OP_PKG = 15
+const OP_INDEX_EXPR = 16
+const OP_INDEX_LIST_EXPR = 17
+const OP_SLICE_EXPR = 18
+const OP_SLICE_FROM_EXPR = 19
+const OP_SLICE_TO_EXPR = 20
+const OP_SLICE_FROM_TO_EXPR = 21
+const OP_SLICE_TO_CAP_EXPR = 22
+const OP_SLICE_FROM_TO_CAP_EXPR = 23
+const OP_FUNC_LIT = 24
+const OP_COMPOSITE_LIT = 25
+const OP_TYPED_COMPOSITE_LIT = 26
+const OP_SIMPLE_SELECTOR_EXPR = 27
+const OP_SELECTOR_EXPR = 28
+const OP_TYPE_ASSERT_EXPR = 29
+const OP_TYPE_SWITCH_ASSERT_EXPR = 30
+const OP_STRUCT_TYPE = 31
+const OP_INTERFACE_TYPE = 32
+const OP_EFACE_TYPE = 33
+const OP_VOID_FUNC_TYPE = 34
+const OP_GENERIC_VOID_FUNC_TYPE = 35
+const OP_FUNC_TYPE = 36
+const OP_GENERIC_FUNC_TYPE = 37
+const OP_ARRAY_TYPE = 38
+const OP_SLICE_TYPE = 39
+const OP_MAP_TYPE = 40
+const OP_CHAN_TYPE = 41
+const OP_KEY_VALUE_EXPR = 42
+const OP_ELLIPSIS = 43
+const OP_TYPED_ELLIPSIS = 44
+const OP_STAR_EXPR = 45
+const OP_UNARY_EXPR = 46
+const OP_BINARY_EXPR = 47
+const OP_PAREN_EXPR = 48
+const OP_ARG_LIST = 49
+const OP_SIMPLE_ARG_LIST = 50
+const OP_VARIADIC_CALL_EXPR = 51
+const OP_NON_VARIADIC_CALL_EXPR = 52
+const OP_MAYBE_VARIADIC_CALL_EXPR = 53
+const OP_CALL_EXPR = 54
+const OP_ASSIGN_STMT = 55
+const OP_MULTI_ASSIGN_STMT = 56
+const OP_BRANCH_STMT = 57
+const OP_SIMPLE_LABELED_BRANCH_STMT = 58
+const OP_LABELED_BRANCH_STMT = 59
+const OP_SIMPLE_LABELED_STMT = 60
+const OP_LABELED_STMT = 61
+const OP_BLOCK_STMT = 62
+const OP_EXPR_STMT = 63
+const OP_GO_STMT = 64
+const OP_DEFER_STMT = 65
+const OP_SEND_STMT = 66
+const OP_EMPTY_STMT = 67
+const OP_INC_DEC_STMT = 68
+const OP_RETURN_STMT = 69
+const OP_IF_STMT = 70
+const OP_IF_INIT_STMT = 71
+const OP_IF_ELSE_STMT = 72
+const OP_IF_INIT_ELSE_STMT = 73
+const OP_IF_NAMED_OPT_STMT = 74
+const OP_IF_NAMED_OPT_ELSE_STMT = 75
+const OP_SWITCH_STMT = 76
+const OP_SWITCH_TAG_STMT = 77
+const OP_SWITCH_INIT_STMT = 78
+const OP_SWITCH_INIT_TAG_STMT = 79
+const OP_SELECT_STMT = 80
+const OP_TYPE_SWITCH_STMT = 81
+const OP_TYPE_SWITCH_INIT_STMT = 82
+const OP_CASE_CLAUSE = 83
+const OP_DEFAULT_CASE_CLAUSE = 84
+const OP_COMM_CLAUSE = 85
+const OP_DEFAULT_COMM_CLAUSE = 86
+const OP_FOR_STMT = 87
+const OP_FOR_POST_STMT = 88
+const OP_FOR_COND_STMT = 89
+const OP_FOR_COND_POST_STMT = 90
+const OP_FOR_INIT_STMT = 91
+const OP_FOR_INIT_POST_STMT = 92
+const OP_FOR_INIT_COND_STMT = 93
+const OP_FOR_INIT_COND_POST_STMT = 94
+const OP_RANGE_STMT = 95
+const OP_RANGE_KEY_STMT = 96
+const OP_RANGE_KEY_VALUE_STMT = 97
+const OP_RANGE_CLAUSE = 98
+const OP_RANGE_HEADER = 99
+const OP_RANGE_KEY_HEADER = 100
+const OP_RANGE_KEY_VALUE_HEADER = 101
+const OP_FIELD_LIST = 102
+const OP_UNNAMED_FIELD = 103
+const OP_SIMPLE_FIELD = 104
+const OP_FIELD = 105
+const OP_MULTI_FIELD = 106
+const OP_VALUE_SPEC = 107
+const OP_VALUE_INIT_SPEC = 108
+const OP_TYPED_VALUE_INIT_SPEC = 109
+const OP_TYPED_VALUE_SPEC = 110
+const OP_SIMPLE_TYPE_SPEC = 111
+const OP_TYPE_SPEC = 112
+const OP_GENERIC_TYPE_SPEC = 113
+const OP_TYPE_ALIAS_SPEC = 114
+const OP_SIMPLE_FUNC_DECL = 115
+const OP_FUNC_DECL = 116
+const OP_METHOD_DECL = 117
+const OP_FUNC_PROTO_DECL = 118
+const OP_METHOD_PROTO_DECL = 119
+const OP_DECL_STMT = 120
+const OP_CONST_DECL = 121
+const OP_VAR_DECL = 122
+const OP_TYPE_DECL = 123
+const OP_ANY_IMPORT_DECL = 124
+const OP_IMPORT_DECL = 125
+const OP_EMPTY_PACKAGE = 126
+
+# ---- node tags (gogrep/nodetag)
+
+const TG_UNKNOWN = 0
+const TG_ARRAY_TYPE = 1
+const TG_ASSIGN_STMT = 2
+const TG_BASIC_LIT = 3
+const TG_BINARY_EXPR = 4
+const TG_BLOCK_STMT = 5
+const TG_BRANCH_STMT = 6
+const TG_CALL_EXPR = 7
+const TG_CASE_CLAUSE = 8
+const TG_CHAN_TYPE = 9
+const TG_COMM_CLAUSE = 10
+const TG_COMPOSITE_LIT = 11
+const TG_DECL_STMT = 12
+const TG_DEFER_STMT = 13
+const TG_ELLIPSIS = 14
+const TG_EMPTY_STMT = 15
+const TG_EXPR_STMT = 16
+const TG_FILE = 17
+const TG_FOR_STMT = 18
+const TG_FUNC_DECL = 19
+const TG_FUNC_LIT = 20
+const TG_FUNC_TYPE = 21
+const TG_GEN_DECL = 22
+const TG_GO_STMT = 23
+const TG_IDENT = 24
+const TG_IF_STMT = 25
+const TG_IMPORT_SPEC = 26
+const TG_INC_DEC_STMT = 27
+const TG_INDEX_EXPR = 28
+const TG_INDEX_LIST_EXPR = 29
+const TG_INTERFACE_TYPE = 30
+const TG_KEY_VALUE_EXPR = 31
+const TG_LABELED_STMT = 32
+const TG_MAP_TYPE = 33
+const TG_PAREN_EXPR = 34
+const TG_RANGE_STMT = 35
+const TG_RETURN_STMT = 36
+const TG_SELECT_STMT = 37
+const TG_SELECTOR_EXPR = 38
+const TG_SEND_STMT = 39
+const TG_SLICE_EXPR = 40
+const TG_STAR_EXPR = 41
+const TG_STRUCT_TYPE = 42
+const TG_SWITCH_STMT = 43
+const TG_TYPE_ASSERT_EXPR = 44
+const TG_TYPE_SPEC = 45
+const TG_TYPE_SWITCH_STMT = 46
+const TG_UNARY_EXPR = 47
+const TG_VALUE_SPEC = 48
+const TG_NUM_BUCKETS = 49
+const TG_STMT_LIST = 50
+const TG_EXPR_LIST = 51
+const TG_DECL_LIST = 52
+const TG_NODE = 53
+const TG_EXPR = 54
+const TG_STMT = 55
+
+# nodetag.FromString
+fn tag_from_string(s: Str) -> Int:
+  let names = ["", "ArrayType", "AssignStmt", "BasicLit", "BinaryExpr", "BlockStmt", "BranchStmt", "CallExpr", "CaseClause", "ChanType", "CommClause", "CompositeLit", "DeclStmt", "DeferStmt", "Ellipsis", "EmptyStmt", "ExprStmt", "File", "ForStmt", "FuncDecl", "FuncLit", "FuncType", "GenDecl", "GoStmt", "Ident", "IfStmt", "ImportSpec", "IncDecStmt", "IndexExpr", "IndexListExpr", "InterfaceType", "KeyValueExpr", "LabeledStmt", "MapType", "ParenExpr", "RangeStmt", "ReturnStmt", "SelectStmt", "SelectorExpr", "SendStmt", "SliceExpr", "StarExpr", "StructType", "SwitchStmt", "TypeAssertExpr", "TypeSpec", "TypeSwitchStmt", "UnaryExpr", "ValueSpec"]
+  for i in 1..names.len:
+    if names[i] == s: return i
+  if s == "Expr": return TG_EXPR
+  if s == "Stmt": return TG_STMT
+  if s == "Node": return TG_NODE
+  return TG_UNKNOWN
+
+# operationInfoTable[op].Tag
+fn op_tag(op: Int) -> Int:
+  if op == OP_NODE or op == OP_NAMED_NODE or op == OP_FIELD_NODE or op == OP_NAMED_FIELD_NODE: return TG_NODE
+  if op == OP_MULTI_STMT: return TG_STMT_LIST
+  if op == OP_MULTI_EXPR: return TG_EXPR_LIST
+  if op == OP_MULTI_DECL: return TG_DECL_LIST
+  if op == OP_BASIC_LIT: return TG_BASIC_LIT
+  if op == OP_IDENT or op == OP_PKG: return TG_IDENT
+  if op == OP_INDEX_EXPR: return TG_INDEX_EXPR
+  if op == OP_INDEX_LIST_EXPR: return TG_INDEX_LIST_EXPR
+  if op >= OP_SLICE_EXPR and op <= OP_SLICE_FROM_TO_CAP_EXPR: return TG_SLICE_EXPR
+  if op == OP_FUNC_LIT: return TG_FUNC_LIT
+  if op == OP_COMPOSITE_LIT or op == OP_TYPED_COMPOSITE_LIT: return TG_COMPOSITE_LIT
+  if op == OP_SIMPLE_SELECTOR_EXPR or op == OP_SELECTOR_EXPR: return TG_SELECTOR_EXPR
+  if op == OP_TYPE_ASSERT_EXPR or op == OP_TYPE_SWITCH_ASSERT_EXPR: return TG_TYPE_ASSERT_EXPR
+  if op == OP_STRUCT_TYPE: return TG_STRUCT_TYPE
+  if op == OP_INTERFACE_TYPE or op == OP_EFACE_TYPE: return TG_INTERFACE_TYPE
+  if op >= OP_VOID_FUNC_TYPE and op <= OP_GENERIC_FUNC_TYPE: return TG_FUNC_TYPE
+  if op == OP_ARRAY_TYPE or op == OP_SLICE_TYPE: return TG_ARRAY_TYPE
+  if op == OP_MAP_TYPE: return TG_MAP_TYPE
+  if op == OP_CHAN_TYPE: return TG_CHAN_TYPE
+  if op == OP_KEY_VALUE_EXPR: return TG_KEY_VALUE_EXPR
+  if op == OP_ELLIPSIS or op == OP_TYPED_ELLIPSIS: return TG_ELLIPSIS
+  if op == OP_STAR_EXPR: return TG_STAR_EXPR
+  if op == OP_UNARY_EXPR: return TG_UNARY_EXPR
+  if op == OP_BINARY_EXPR: return TG_BINARY_EXPR
+  if op == OP_PAREN_EXPR: return TG_PAREN_EXPR
+  if op >= OP_VARIADIC_CALL_EXPR and op <= OP_CALL_EXPR: return TG_CALL_EXPR
+  if op == OP_ASSIGN_STMT or op == OP_MULTI_ASSIGN_STMT: return TG_ASSIGN_STMT
+  if op >= OP_BRANCH_STMT and op <= OP_LABELED_BRANCH_STMT: return TG_BRANCH_STMT
+  if op == OP_SIMPLE_LABELED_STMT or op == OP_LABELED_STMT: return TG_LABELED_STMT
+  if op == OP_BLOCK_STMT: return TG_BLOCK_STMT
+  if op == OP_EXPR_STMT: return TG_EXPR_STMT
+  if op == OP_GO_STMT: return TG_GO_STMT
+  if op == OP_DEFER_STMT: return TG_DEFER_STMT
+  if op == OP_SEND_STMT: return TG_SEND_STMT
+  if op == OP_EMPTY_STMT: return TG_EMPTY_STMT
+  if op == OP_INC_DEC_STMT: return TG_INC_DEC_STMT
+  if op == OP_RETURN_STMT: return TG_RETURN_STMT
+  if op >= OP_IF_STMT and op <= OP_IF_NAMED_OPT_ELSE_STMT: return TG_IF_STMT
+  if op >= OP_SWITCH_STMT and op <= OP_SWITCH_INIT_TAG_STMT: return TG_SWITCH_STMT
+  if op == OP_SELECT_STMT: return TG_SELECT_STMT
+  if op == OP_TYPE_SWITCH_STMT or op == OP_TYPE_SWITCH_INIT_STMT: return TG_TYPE_SWITCH_STMT
+  if op == OP_CASE_CLAUSE or op == OP_DEFAULT_CASE_CLAUSE: return TG_CASE_CLAUSE
+  if op == OP_COMM_CLAUSE or op == OP_DEFAULT_COMM_CLAUSE: return TG_COMM_CLAUSE
+  if op >= OP_FOR_STMT and op <= OP_FOR_INIT_COND_POST_STMT: return TG_FOR_STMT
+  if op >= OP_RANGE_STMT and op <= OP_RANGE_KEY_VALUE_HEADER: return TG_RANGE_STMT
+  if op >= OP_VALUE_SPEC and op <= OP_TYPED_VALUE_SPEC: return TG_VALUE_SPEC
+  if op >= OP_SIMPLE_TYPE_SPEC and op <= OP_TYPE_ALIAS_SPEC: return TG_TYPE_SPEC
+  if op >= OP_SIMPLE_FUNC_DECL and op <= OP_METHOD_PROTO_DECL: return TG_FUNC_DECL
+  if op == OP_DECL_STMT: return TG_DECL_STMT
+  if op >= OP_CONST_DECL and op <= OP_IMPORT_DECL: return TG_GEN_DECL
+  if op == OP_EMPTY_PACKAGE: return TG_FILE
+  return TG_UNKNOWN
+
+# ---- patterns
+
+type Pat:
+  op: [Int]
+  v: [Int]          # the instruction's value (a token, a count)
+  s: [Str]          # its string value (a name, a package path, a literal's value)
+  vars: [Str]       # PatternInfo.Vars
+
+fn tag_of(p: Pat) -> Int:
+  if p.op.len == 0: return TG_UNKNOWN
+  return op_tag(p.op[0])
+
+fn has_var(p: Pat, name: Str) -> Bool:
+  for v in p.vars:
+    if v == name: return true
+  return false
+
+# ---- parse.go: the wildcards
+
+const WILD = "ᐸᐳ"
+
+fn is_wild(s: Str) -> Bool:
+  return s.startswith(WILD)
+
+fn encode_wild(name: Str, any: Bool) -> Str:
+  return WILD + name + WILD + ("a" if any else "v")
+
+fn wild_name(s: Str) -> Str:
+  let rest = s[WILD.len..s.len]
+  let e = rest.find(WILD)
+  if e < 0: return ""
+  return rest[0..e]
+
+fn wild_seq(s: Str) -> Bool:
+  return s.endswith(WILD + "a")
+
+fn is_ident_start(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c >= 128
+
+fn is_ident_byte(c: Byte) -> Bool:
+  return is_ident_start(c) or (c >= '0' and c <= '9')
+
+# transformSource: the pattern's tokens (go/scanner's, comments and automatic semicolons included)
+# written back at their offsets, $x and $*x turned into identifiers, and a wildcard among a switch's
+# or a select's clauses into a clause of its own ("case $x: gogrep_body"); err set when a $ isn't
+# followed by a name. A token is padded with spaces up to its offset in the source; two literal
+# tokens (names, literals, comments, semicolons) that would touch get one space.
+type Tk:
+  off: Int
+  text: Str
+  lit: Bool
+
+const GO_OPS = ["<<=", ">>=", "&^=", "...", "&&", "||", "<-", "++", "--", "==", "!=", "<=", ">=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "&^", "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=", "!", "(", ")", "[", "]", "{{", "}}", ",", ".", ":", "~"]
+
+fn go_keyword(w: Str) -> Bool:
+  return w in ["break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var"]
+
+fn line_col(src: Str, off: Int) -> Str:
+  var line = 1
+  var col = 1
+  for i in 0..min(off, src.len):
+    if src[i] == '\n':
+      line += 1
+      col = 1
+    else: col += 1
+  return "{line}:{col}"
+
+# one token at i (after blanks): its end, text, kind (0 a name, 1 a keyword, 2 a literal, 3 an
+# operator, 4 a comment, 5 an explicit semicolon, 6 the end, 7 a $)
+fn scan_tok(src: Str, i: Int, var kind: Int, var tok: Str) -> Int:
+  let n = src.len
+  if i >= n:
+    kind = 6
+    tok = "EOF"
+    return i
+  let c = src[i]
+  if is_ident_start(c):
+    var j = i
+    while j < n and is_ident_byte(src[j]): j += 1
+    tok = src[i..j]
+    kind = 1 if go_keyword(tok) else 0
+    return j
+  if (c >= '0' and c <= '9') or (c == '.' and i + 1 < n and src[i + 1] >= '0' and src[i + 1] <= '9'):
+    var j = i
+    var fl = false
+    while j < n:
+      let d = src[j]
+      if (d == '+' or d == '-') and j > i and (src[j - 1] == 'e' or src[j - 1] == 'E' or src[j - 1] == 'p' or src[j - 1] == 'P') and not (src[i..min(i + 2, n)] == "0x" or src[i..min(i + 2, n)] == "0X") or ((d == '+' or d == '-') and j > i and (src[j - 1] == 'p' or src[j - 1] == 'P')):
+        fl = true
+        j += 1
+      elif is_ident_byte(d) or d == '.':
+        if d == '.': fl = true
+        j += 1
+      else: break
+    kind = 2
+    tok = "INT"
+    if fl: tok = "FLOAT"
+    if src[j - 1] == 'i': tok = "IMAG"
+    return j
+  if c == '"' or c == '\'' or c == '`':
+    var j = i + 1
+    while j < n and src[j] != c:
+      if c != '`' and src[j] == '\n': break
+      if c != '`' and src[j] == '\\': j += 1
+      j += 1
+    if j < n and src[j] == c: j += 1
+    kind = 2
+    tok = "CHAR" if c == '\'' else "STRING"
+    return j
+  if c == '/' and i + 1 < n and src[i + 1] == '/':
+    var j = i
+    while j < n and src[j] != '\n': j += 1
+    kind = 4
+    tok = "COMMENT"
+    return j
+  if c == '/' and i + 1 < n and src[i + 1] == '*':
+    var j = i + 2
+    while j + 1 < n and not (src[j] == '*' and src[j + 1] == '/'): j += 1
+    j = j + 2 if j + 1 < n else n
+    kind = 4
+    tok = "COMMENT"
+    return j
+  if c == ';':
+    kind = 5
+    tok = ";"
+    return i + 1
+  if c == '$':
+    kind = 7
+    tok = "ILLEGAL"
+    return i + 1
+  for op in GO_OPS:
+    if src[i..min(i + op.len, n)] == op:
+      kind = 3
+      tok = op + ""
+      return i + op.len
+  kind = 3
+  tok = "ILLEGAL"
+  return i + 1
+
+fn skip_blanks(src: Str, i0: Int, newlines: Bool) -> Int:
+  var i = i0
+  while i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\r' or (newlines and src[i] == '\n')): i += 1
+  return i
+
+# (scanner.findLineEnd: whether only comments and blanks are left on the line from a comment)
+fn comment_ends_line(src: Str, i0: Int) -> Bool:
+  var i = i0
+  while true:
+    if i + 1 < src.len and src[i] == '/' and src[i + 1] == '/': return true
+    if i + 1 < src.len and src[i] == '/' and src[i + 1] == '*':
+      var j = i + 2
+      while j + 1 < src.len and not (src[j] == '*' and src[j + 1] == '/'):
+        if src[j] == '\n': return true
+        j += 1
+      if j + 1 >= src.len: return true
+      i = skip_blanks(src, j + 2, false)
+      if i >= src.len or src[i] == '\n': return true
+      continue
+    return false
+  return false
+
+fn transform(src: Str, var err: Str) -> Str:
+  var toks: [Tk] = []
+  let n = src.len
+  var i = 0
+  var semi = false
+  var case_stat = 0     # 0 none, 1 a block is wanted, 2 here
+  while true:
+    i = skip_blanks(src, i, not semi)
+    if i >= n: break
+    if src[i] == '\n':
+      toks.push(Tk(i, "\n", true))
+      semi = false
+      i += 1
+      continue
+    if semi and src[i] == '/' and i + 1 < n and (src[i + 1] == '/' or src[i + 1] == '*') and comment_ends_line(src, i):
+      toks.push(Tk(i, "\n", true))
+      semi = false
+    var kind = 0
+    var tok = ""
+    let j = scan_tok(src, i, &kind, &tok)
+    if kind == 7:
+      # (tokenizeWildcard: the next token, a * first for $*x)
+      var k = skip_blanks(src, j, false)
+      var k2 = 0
+      var t2 = ""
+      var e = scan_tok(src, k, &k2, &t2)
+      var any = false
+      if k2 == 3 and t2 == "*":
+        any = true
+        k = skip_blanks(src, e, false)
+        e = scan_tok(src, k, &k2, &t2)
+      var name = ""
+      if k2 == 0 or k2 == 1 or k2 == 2 or k2 == 4: name = src[k..e]
+      if k2 != 0:
+        if err.len == 0: err = "cannot tokenize expr: " + line_col(src, k) + ": $ must be followed by ident, got " + (name if k2 == 1 else t2)
+        return ""
+      let wn = encode_wild(name, any)
+      if case_stat == 2:
+        toks.push(Tk(i, "case", true))
+        toks.push(Tk(i, wn, true))
+        toks.push(Tk(i, ":", false))
+        toks.push(Tk(i, "gogrep_body", true))
+      else: toks.push(Tk(i, wn, true))
+      semi = true
+      i = e
+      continue
+    let text = src[i..j]
+    if kind == 0 or kind == 1:
+      if text == "switch" or text == "select": case_stat = 1
+      elif text == "case": case_stat = 0
+      semi = kind == 0 or text in ["break", "continue", "fallthrough", "return"]
+      toks.push(Tk(i, text, true))
+    elif kind == 2:
+      semi = true
+      toks.push(Tk(i, text, true))
+    elif kind == 4:
+      toks.push(Tk(i, text, true))
+    elif kind == 5:
+      semi = false
+      toks.push(Tk(i, ";", true))
+    else:
+      if text == "{{" and case_stat == 1: case_stat = 2
+      semi = text in [")", "]", "}}", "++", "--"]
+      toks.push(Tk(i, text, false))
+    i = j
+  var out = ""
+  var last_lit = false
+  for t in toks:
+    if out.len >= t.off and last_lit and t.lit: out += " "
+    while out.len < t.off: out += " "
+    out += t.text
+    last_lit = t.lit and t.text.strip() != ""
+  return out.strip()
+
+# ---- parse.go: parseDetectingNode
+
+const RK_NONE = 0
+const RK_NODE = 1          # one node
+const RK_EXPRS = 2         # several expressions
+const RK_STMTS = 3
+const RK_DECLS = 4
+const RK_RANGE_CLAUSE = 5  # `range $x` (the expression)
+const RK_RANGE_HEADER = 6  # `for ... range $x` (the range statement)
+
+type PTree:
+  t: ast.Ast
+  rk: Int
+  nodes: [Int]
+  err: Str
+
+fn parse_tree(src: Str) -> PTree:
+  var ps = parse.parser(scan.scanner(src + "", scan.keywords()), ast.new_ast(), 0)
+  let root = parse.parse_file(&ps)
+  var t = ast.new_ast()
+  swap(&t, &ps.t)
+  return PTree(t, RK_NODE, [root], "")
+
+# whether go/parser takes src without an error (and so without bad nodes)
+fn parses(src: Str) -> Bool:
+  return perr.errors(src, "", false).len == 0
+
+fn decls_of(pt: PTree) -> [Int]:
+  return ast.items(pt.t, pt.t.c[pt.nodes[0]])
+
+fn detect(src: Str) -> PTree:
+  var empty = true
+  for i in 0..src.len:
+    let c = src[i]
+    if not (c == ' ' or c == '\t' or c == '\n' or c == '\r'):
+      empty = false
+      break
+  if empty: return PTree(ast.new_ast(), RK_NONE, [], "empty source code")
+  if src.startswith("range "):
+    let x = src[6..src.len]
+    let s = "package p; var _ = " + x
+    if parses(s) and expr_only(x):
+      var pt = parse_tree(s)
+      let vs = first_spec(pt)
+      pt.rk = RK_RANGE_CLAUSE
+      pt.nodes = [ast.item(pt.t, pt.t.c[vs], 0)]
+      return pt
+  if src.startswith("for ") and not src.endswith("}}"):
+    let s = "package p; func _() {{ " + src + "{{}} }}"
+    if parses(s):
+      var pt = parse_tree(s)
+      let body = pt.t.d[decls_of(pt)[0]]
+      let ss = ast.items(pt.t, pt.t.a[body])
+      if ss.len == 1 and pt.t.k[ss[0]] == ast.N_RANGE:
+        pt.rk = RK_RANGE_HEADER
+        pt.nodes = [ss[0]]
+        return pt
+  let sb = "package p; func _() {{ if true " + src + " else {{}} }}"
+  if parses(sb):
+    var pt = parse_tree(sb)
+    let body = pt.t.d[decls_of(pt)[0]]
+    let ss = ast.items(pt.t, pt.t.a[body])
+    if ss.len == 1:
+      pt.nodes = [pt.t.c[ss[0]]]
+      return pt
+  let se = "package p; var _ = []interface{{}}{{ " + src + ", }}"
+  if parses(se):
+    var pt = parse_tree(se)
+    let vs = first_spec(pt)
+    let cl = ast.item(pt.t, pt.t.c[vs], 0)
+    let elts = ast.items(pt.t, pt.t.b[cl])
+    if elts.len == 1: pt.nodes = [elts[0]]
+    else:
+      pt.rk = RK_EXPRS
+      pt.nodes = elts
+    return pt
+  let ss = "package p; func _() {{ " + src + " }}"
+  let es = perr.errors(ss, "", false)
+  if es.len == 0:
+    var pt = parse_tree(ss)
+    let body = pt.t.d[decls_of(pt)[0]]
+    let xs = ast.items(pt.t, pt.t.a[body])
+    if xs.len == 1: pt.nodes = [xs[0]]
+    else:
+      pt.rk = RK_STMTS
+      pt.nodes = xs
+    return pt
+  let main_err = sub_pos(es)
+  let sd = "package p; " + src
+  if parses(sd):
+    var pt = parse_tree(sd)
+    let ds = decls_of(pt)
+    if ds.len == 1: pt.nodes = [ds[0]]
+    else:
+      pt.rk = RK_DECLS
+      pt.nodes = ds
+    return pt
+  if parses(src):
+    return parse_tree(src)
+  let st = "package p; var _ " + src
+  if parses(st):
+    var pt = parse_tree(st)
+    pt.nodes = [pt.t.b[first_spec(pt)]]
+    return pt
+  let sv = "package p; var " + src
+  if parses(sv):
+    var pt = parse_tree(sv)
+    let d = decls_of(pt)[0]
+    if ast.count(pt.t, pt.t.a[d]) != 0:
+      pt.nodes = [ast.item(pt.t, pt.t.a[d], 0)]
+      return pt
+  return PTree(ast.new_ast(), RK_NONE, [], "cannot parse expr: " + main_err)
+
+# (parser.ParseExpr's check that x is one expression: as a var's value it must be the only thing
+# in the declaration)
+fn expr_only(x: Str) -> Bool:
+  let s = "package p; var _ = (" + x + ")"
+  return parses(s)
+
+fn first_spec(pt: PTree) -> Int:
+  let d = decls_of(pt)[0]
+  return ast.item(pt.t, pt.t.a[d], 0)
+
+# subPosOffsets(err, {1, 1, 22}): the statement template's errors, columns on line 1 moved back
+fn sub_pos(es: [perr.PErr]) -> Str:
+  var fixed: [perr.PErr] = []
+  for e in es:
+    var col = e.col
+    if e.line == 1 and col >= 1: col -= 22
+    fixed.push(perr.PErr(e.off, e.file + "", e.line, col, e.msg + ""))
+  return perr.list_text(fixed)
+
+# ---- compile.go
+
+type Cmp:
+  t: ast.Ast
+  p: Pat
+  inside: Bool
+  imports: {Str: Str}
+  std: {Str: Str}
+  err: Str
+
+fn emit(var c: Cmp, op: Int, v: Int, s: Str):
+  c.p.op.push(op)
+  c.p.v.push(v)
+  c.p.s.push(s + "")
+
+fn cfail(var c: Cmp, msg: Str):
+  if c.err.len == 0: c.err = ":1: " + msg
+
+fn add_var(var c: Cmp, name: Str):
+  for v in c.p.vars:
+    if v == name: return
+  c.p.vars.push(name + "")
+
+fn ck(c: Cmp, n: Int) -> Int:
+  if n <= 0: return 0
+  return c.t.k[n]
+
+fn cname(c: Cmp, n: Int) -> Str:
+  return c.t.names[c.t.s[n]] + ""
+
+fn wild_ident(c: Cmp, n: Int) -> Bool:
+  return ck(c, n) == ast.N_IDENT and is_wild(cname(c, n))
+
+# decodeWildNode: the wildcard an identifier (or an expression statement of one) is, "" for none
+fn wild_of(c: Cmp, n: Int) -> Str:
+  if ck(c, n) == ast.N_EXPRSTMT: return wild_of(c, c.t.a[n])
+  if wild_ident(c, n): return cname(c, n)
+  return ""
+
+fn is_seq_node(c: Cmp, n: Int) -> Bool:
+  let w = wild_of(c, n)
+  return w.len > 0 and wild_seq(w)
+
+# Compiles a pattern's source (Compile, without the import form).
+fn compile(src: Str, imports: {Str: Str}, std: {Str: Str}, var err: Str) -> Pat:
+  var p = Pat([], [], [], [])
+  if src.startswith("import $"): return compile_import(src, &err)
+  var terr = ""
+  let tsrc = transform(src, &terr)
+  if terr.len > 0:
+    err = terr
+    return p
+  var pt = detect(tsrc)
+  if pt.rk == RK_NONE:
+    err = pt.err + ""
+    return p
+  var c = Cmp(ast.new_ast(), p, false, {}, {}, "")
+  swap(&c.t, &pt.t)
+  for k, v in imports: c.imports[k + ""] = v + ""
+  for k, v in std: c.std[k + ""] = v + ""
+  if pt.rk == RK_NODE: compile_root(&c, pt.nodes[0])
+  elif pt.rk == RK_EXPRS:
+    emit(&c, OP_MULTI_EXPR, 0, "")
+    for x in pt.nodes: compile_expr(&c, x)
+    emit(&c, OP_END, 0, "")
+  elif pt.rk == RK_STMTS:
+    emit(&c, OP_MULTI_STMT, 0, "")
+    let prev = c.inside
+    c.inside = true
+    for x in pt.nodes: compile_stmt(&c, x)
+    c.inside = prev
+    emit(&c, OP_END, 0, "")
+  elif pt.rk == RK_DECLS:
+    emit(&c, OP_MULTI_DECL, 0, "")
+    for x in pt.nodes: compile_decl(&c, x)
+    emit(&c, OP_END, 0, "")
+  elif pt.rk == RK_RANGE_CLAUSE:
+    emit(&c, OP_RANGE_CLAUSE, 0, "")
+    compile_expr(&c, pt.nodes[0])
+  elif pt.rk == RK_RANGE_HEADER: compile_range_header(&c, pt.nodes[0])
+  if c.err.len == 0 and c.p.op.len == 0: cfail(&c, "0 instructions generated")
+  if c.err.len > 0:
+    err = c.err + ""
+    return Pat([], [], [], [])
+  var out = Pat([], [], [], [])
+  swap(&out, &c.p)
+  return out
+
+fn compile_import(src: Str, var err: Str) -> Pat:
+  let rest = src[8..src.len]
+  if rest.len == 0:
+    err = "expected ident after $, found EOF"
+    return Pat([], [], [], [])
+  var i = 0
+  while i < rest.len and (is_ident_start(rest[i]) or (i > 0 and rest[i] >= '0' and rest[i] <= '9')): i += 1
+  let name = rest[0..i]
+  if rest[i..rest.len].strip().len > 0:
+    err = "unexpected " + rest[i..rest.len]
+    return Pat([], [], [], [])
+  if name != "_": return Pat([OP_IMPORT_DECL, OP_NAMED_NODE_SEQ, OP_END], [0, 0, 0], ["", name + "", ""], [rest + ""])
+  return Pat([OP_ANY_IMPORT_DECL], [0], [""], [])
+
+fn compile_root(var c: Cmp, n: Int):
+  let k = ck(c, n)
+  if k == ast.N_FILE:
+    if ast.count(c.t, c.t.b[n]) == 0 and ast.count(c.t, c.t.c[n]) == 0:
+      emit(&c, OP_EMPTY_PACKAGE, 0, "")
+      compile_ident(&c, c.t.a[n])
+      return
+    cfail(&c, "compileFile: unsupported file pattern")
+    return
+  if k == ast.N_FUNCDECL or k == ast.N_GENDECL:
+    compile_decl(&c, n)
+    return
+  if k == ast.N_VALUESPEC:
+    compile_value_spec(&c, n)
+    return
+  if gc_core.is_stmt(k):
+    compile_stmt(&c, n)
+    return
+  compile_expr(&c, n)
+
+fn compile_opt_stmt(var c: Cmp, n: Int):
+  if ck(c, n) == ast.N_EXPRSTMT and wild_ident(c, c.t.a[n]):
+    compile_wild(&c, c.t.a[n], true)
+    return
+  compile_stmt(&c, n)
+
+fn compile_opt_expr(var c: Cmp, n: Int):
+  if wild_ident(c, n):
+    compile_wild(&c, n, true)
+    return
+  compile_expr(&c, n)
+
+# compileOptFieldList; l: a list of N_FIELD (or -1)
+fn compile_opt_field_list(var c: Cmp, l: Int):
+  let fs = ast.items(c.t, l)
+  if fs.len == 1:
+    let f = fs[0]
+    let ty = c.t.b[f]
+    if wild_ident(c, ty) and ast.count(c.t, c.t.a[f]) == 0:
+      let w = cname(c, ty)
+      let name = wild_name(w)
+      if wild_seq(w): compile_wild(&c, ty, true)
+      elif name == "_": emit(&c, OP_FIELD_NODE, 0, "")
+      else:
+        add_var(&c, name)
+        emit(&c, OP_NAMED_FIELD_NODE, 0, name)
+      return
+  compile_field_list(&c, l)
+
+fn compile_field_list(var c: Cmp, l: Int):
+  emit(&c, OP_FIELD_LIST, 0, "")
+  for f in ast.items(c.t, l): compile_field(&c, f)
+  emit(&c, OP_END, 0, "")
+
+fn compile_field(var c: Cmp, f: Int):
+  let names = ast.items(c.t, c.t.a[f])
+  let ty = c.t.b[f]
+  if names.len == 0:
+    if wild_ident(c, ty):
+      compile_wild(&c, ty, false)
+      return
+    emit(&c, OP_UNNAMED_FIELD, 0, "")
+  elif names.len == 1:
+    if wild_ident(c, names[0]):
+      emit(&c, OP_FIELD, 0, "")
+      compile_wild(&c, names[0], false)
+    else: emit(&c, OP_SIMPLE_FIELD, 0, cname(c, names[0]))
+  else:
+    emit(&c, OP_MULTI_FIELD, 0, "")
+    for x in names: compile_ident(&c, x)
+    emit(&c, OP_END, 0, "")
+  compile_type_expr(&c, ty)
+
+fn compile_value_spec(var c: Cmp, s: Int):
+  let names = ast.items(c.t, c.t.a[s])
+  let ty = c.t.b[s]
+  let vals = ast.items(c.t, c.t.c[s])
+  if ty <= 0 and vals.len == 0:
+    if names.len > 0 and wild_ident(c, names[0]):
+      compile_ident(&c, names[0])
+      return
+    emit(&c, OP_VALUE_SPEC, 0, "")
+  elif ty <= 0: emit(&c, OP_VALUE_INIT_SPEC, 0, "")
+  elif vals.len == 0: emit(&c, OP_TYPED_VALUE_SPEC, 0, "")
+  else: emit(&c, OP_TYPED_VALUE_INIT_SPEC, 0, "")
+  for x in names: compile_ident(&c, x)
+  emit(&c, OP_END, 0, "")
+  if ty > 0:
+    if wild_ident(c, ty): compile_wild(&c, ty, true)
+    else: compile_type_expr(&c, ty)
+  if vals.len > 0:
+    for x in vals: compile_expr(&c, x)
+    emit(&c, OP_END, 0, "")
+
+fn compile_type_spec(var c: Cmp, s: Int):
+  let name = c.t.a[s]
+  let tps = c.t.b[s]
+  let alias = c.t.f[s] == 1
+  if not alias and not wild_ident(c, name) and tps <= 0:
+    emit(&c, OP_SIMPLE_TYPE_SPEC, 0, cname(c, name))
+    compile_type_expr(&c, c.t.c[s])
+    return
+  if tps > 0:
+    emit(&c, OP_GENERIC_TYPE_SPEC, 0, "")
+    compile_ident(&c, name)
+    compile_field_list(&c, tps)
+    compile_type_expr(&c, c.t.c[s])
+    return
+  emit(&c, OP_TYPE_ALIAS_SPEC if alias else OP_TYPE_SPEC, 0, "")
+  compile_ident(&c, name)
+  compile_type_expr(&c, c.t.c[s])
+
+fn compile_decl(var c: Cmp, n: Int):
+  let k = ck(c, n)
+  if k == ast.N_FUNCDECL: compile_func_decl(&c, n)
+  elif k == ast.N_GENDECL: compile_gen_decl(&c, n)
+  else: cfail(&c, "compileDecl: unexpected node")
+
+fn compile_func_decl(var c: Cmp, n: Int):
+  let recv = c.t.a[n]
+  let name = c.t.b[n]
+  let ft = c.t.c[n]
+  let body = c.t.d[n]
+  if recv <= 0:
+    if not wild_ident(c, name) and c.t.a[ft] <= 0 and body > 0:
+      emit(&c, OP_SIMPLE_FUNC_DECL, 0, cname(c, name))
+      compile_func_type(&c, ft)
+      compile_block(&c, body)
+      return
+    emit(&c, OP_FUNC_PROTO_DECL if body <= 0 else OP_FUNC_DECL, 0, "")
+  else: emit(&c, OP_METHOD_PROTO_DECL if body <= 0 else OP_METHOD_DECL, 0, "")
+  if recv > 0: compile_field_list(&c, recv)
+  compile_ident(&c, name)
+  compile_func_type(&c, ft)
+  if body > 0: compile_block(&c, body)
+
+fn compile_gen_decl(var c: Cmp, n: Int):
+  if c.inside: emit(&c, OP_DECL_STMT, 0, "")
+  let tok = c.t.f[n]
+  if tok == K_CONST or tok == K_VAR:
+    emit(&c, OP_CONST_DECL if tok == K_CONST else OP_VAR_DECL, 0, "")
+    for s in ast.items(c.t, c.t.a[n]): compile_value_spec(&c, s)
+    emit(&c, OP_END, 0, "")
+  elif tok == K_TYPE:
+    emit(&c, OP_TYPE_DECL, 0, "")
+    for s in ast.items(c.t, c.t.a[n]): compile_type_spec(&c, s)
+    emit(&c, OP_END, 0, "")
+  else: cfail(&c, "unexpected gen decl")
+
+fn compile_type_expr(var c: Cmp, n: Int):
+  if ck(c, n) == ast.N_IDENT and cname(c, n) == "any":
+    emit(&c, OP_EFACE_TYPE, 0, "")
+    return
+  compile_expr(&c, n)
+
+# literalValue's value as a key ("" when it doesn't convert)
+fn lit_value(c: Cmp, n: Int) -> Str:
+  let f = c.t.f[n]
+  let s = cname(c, n)
+  if f == T_INT:
+    let cv = tc.parse_int_lit(s)
+    if cv.k != 1: return ""
+    return "i{cv.i}"
+  if f == T_STRING: return "s" + tc.unquote(s)
+  if f == T_CHAR: return "c{tc.rune_value(s)}"
+  return "?" + s
+
+fn compile_expr(var c: Cmp, n: Int):
+  let k = ck(c, n)
+  if k == ast.N_BASICLIT:
+    let v = lit_value(c, n)
+    if v.len == 0:
+      cfail(&c, "can't convert " + cname(c, n) + " value")
+      return
+    emit(&c, OP_BASIC_LIT, 0, v)
+  elif k == ast.N_BINARY:
+    emit(&c, OP_BINARY_EXPR, c.t.f[n], "")
+    compile_expr(&c, c.t.a[n])
+    compile_expr(&c, c.t.b[n])
+  elif k == ast.N_INDEX:
+    let xs = ast.items(c.t, c.t.b[n])
+    if xs.len == 1:
+      emit(&c, OP_INDEX_EXPR, 0, "")
+      compile_expr(&c, c.t.a[n])
+      compile_expr(&c, xs[0])
+    else:
+      emit(&c, OP_INDEX_LIST_EXPR, 0, "")
+      compile_expr(&c, c.t.a[n])
+      for x in xs: compile_expr(&c, x)
+      emit(&c, OP_END, 0, "")
+  elif k == ast.N_IDENT: compile_ident(&c, n)
+  elif k == ast.N_CALL: compile_call(&c, n)
+  elif k == ast.N_UNARY:
+    emit(&c, OP_UNARY_EXPR, c.t.f[n], "")
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_STAR:
+    emit(&c, OP_STAR_EXPR, 0, "")
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_PAREN:
+    emit(&c, OP_PAREN_EXPR, 0, "")
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_SLICE: compile_slice(&c, n)
+  elif k == ast.N_STRUCTTYPE:
+    emit(&c, OP_STRUCT_TYPE, 0, "")
+    compile_opt_field_list(&c, c.t.a[n])
+  elif k == ast.N_IFACETYPE:
+    if ast.count(c.t, c.t.a[n]) == 0:
+      emit(&c, OP_EFACE_TYPE, 0, "")
+      return
+    emit(&c, OP_INTERFACE_TYPE, 0, "")
+    compile_opt_field_list(&c, c.t.a[n])
+  elif k == ast.N_FUNCTYPE: compile_func_type(&c, n)
+  elif k == ast.N_ARRAYTYPE:
+    if c.t.a[n] <= 0:
+      emit(&c, OP_SLICE_TYPE, 0, "")
+      compile_type_expr(&c, c.t.b[n])
+    else:
+      emit(&c, OP_ARRAY_TYPE, 0, "")
+      compile_expr(&c, c.t.a[n])
+      compile_type_expr(&c, c.t.b[n])
+  elif k == ast.N_MAPTYPE:
+    emit(&c, OP_MAP_TYPE, 0, "")
+    compile_type_expr(&c, c.t.a[n])
+    compile_type_expr(&c, c.t.b[n])
+  elif k == ast.N_CHANTYPE:
+    emit(&c, OP_CHAN_TYPE, c.t.f[n], "")
+    compile_type_expr(&c, c.t.a[n])
+  elif k == ast.N_COMPOSITE:
+    if c.t.a[n] <= 0: emit(&c, OP_COMPOSITE_LIT, 0, "")
+    else:
+      emit(&c, OP_TYPED_COMPOSITE_LIT, 0, "")
+      compile_type_expr(&c, c.t.a[n])
+    for e in ast.items(c.t, c.t.b[n]): compile_expr(&c, e)
+    emit(&c, OP_END, 0, "")
+  elif k == ast.N_FUNCLIT:
+    emit(&c, OP_FUNC_LIT, 0, "")
+    compile_func_type(&c, c.t.a[n])
+    compile_block(&c, c.t.b[n])
+  elif k == ast.N_ELLIPSIS:
+    if c.t.a[n] <= 0: emit(&c, OP_ELLIPSIS, 0, "")
+    else:
+      emit(&c, OP_TYPED_ELLIPSIS, 0, "")
+      compile_expr(&c, c.t.a[n])
+  elif k == ast.N_KEYVALUE:
+    emit(&c, OP_KEY_VALUE_EXPR, 0, "")
+    compile_expr(&c, c.t.a[n])
+    compile_expr(&c, c.t.b[n])
+  elif k == ast.N_SELECTOR:
+    let sel = c.t.b[n]
+    if wild_ident(c, sel):
+      emit(&c, OP_SELECTOR_EXPR, 0, "")
+      compile_wild(&c, sel, false)
+      compile_expr(&c, c.t.a[n])
+      return
+    emit(&c, OP_SIMPLE_SELECTOR_EXPR, 0, cname(c, sel))
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_TYPEASSERT:
+    if c.t.b[n] > 0:
+      emit(&c, OP_TYPE_ASSERT_EXPR, 0, "")
+      compile_expr(&c, c.t.a[n])
+      compile_type_expr(&c, c.t.b[n])
+    else:
+      emit(&c, OP_TYPE_SWITCH_ASSERT_EXPR, 0, "")
+      compile_expr(&c, c.t.a[n])
+  else: cfail(&c, "compileExpr: unexpected node")
+
+fn compile_wild(var c: Cmp, n: Int, optional: Bool):
+  let w = cname(c, n)
+  let name = wild_name(w)
+  let seq = wild_seq(w)
+  if name == "_" and not seq: emit(&c, OP_NODE, 0, "")
+  elif name == "_": emit(&c, OP_OPT_NODE if optional else OP_NODE_SEQ, 0, "")
+  else:
+    add_var(&c, name)
+    if not seq: emit(&c, OP_NAMED_NODE, 0, name)
+    else: emit(&c, OP_NAMED_OPT_NODE if optional else OP_NAMED_NODE_SEQ, 0, name)
+
+fn compile_ident(var c: Cmp, n: Int):
+  if wild_ident(c, n):
+    compile_wild(&c, n, false)
+    return
+  emit(&c, OP_IDENT, 0, cname(c, n))
+
+fn compile_expr_members(var c: Cmp, xs: [Int]):
+  var simple = xs.len <= 255
+  if simple:
+    for x in xs:
+      if is_seq_node(c, x):
+        simple = false
+        break
+  if simple:
+    emit(&c, OP_SIMPLE_ARG_LIST, xs.len, "")
+    for x in xs: compile_expr(&c, x)
+  else:
+    emit(&c, OP_ARG_LIST, 0, "")
+    for x in xs: compile_expr(&c, x)
+    emit(&c, OP_END, 0, "")
+
+fn compile_call(var c: Cmp, n: Int):
+  let args = ast.items(c.t, c.t.b[n])
+  var op = OP_NON_VARIADIC_CALL_EXPR
+  var v = 0
+  if c.t.f[n] == 1: op = OP_VARIADIC_CALL_EXPR
+  elif args.len > 0:
+    let last = args[args.len - 1]
+    if wild_ident(c, last) and wild_seq(cname(c, last)):
+      if args.len == 1: op = OP_CALL_EXPR
+      else:
+        var seq_before = false
+        for i in 0..args.len - 1:
+          if is_seq_node(c, args[i]): seq_before = true
+        if seq_before: op = OP_CALL_EXPR
+        else:
+          op = OP_MAYBE_VARIADIC_CALL_EXPR
+          v = args.len - 1
+  emit(&c, op, v, "")
+  compile_symbol(&c, c.t.a[n])
+  compile_expr_members(&c, args)
+
+# compileSymbol: pkg.Name with pkg a known package (the group's imports, or the standard library's
+# names) matches only that package's symbol
+fn compile_symbol(var c: Cmp, n: Int):
+  if ck(c, n) == ast.N_SELECTOR:
+    let x = c.t.a[n]
+    let sel = c.t.b[n]
+    if ck(c, x) == ast.N_IDENT and not wild_ident(c, sel):
+      let pname = cname(c, x)
+      var path = c.imports.get(pname, "")
+      if path.len == 0: path = c.std.get(pname, "")
+      if path.len > 0:
+        emit(&c, OP_SIMPLE_SELECTOR_EXPR, 0, cname(c, sel))
+        emit(&c, OP_PKG, 0, path)
+        return
+  compile_expr(&c, n)
+
+fn compile_slice(var c: Cmp, n: Int):
+  let lo = c.t.b[n]
+  let hi = c.t.c[n]
+  let mx = c.t.d[n]
+  let s3 = c.t.f[n] == 1
+  if lo <= 0 and hi <= 0 and not s3:
+    emit(&c, OP_SLICE_EXPR, 0, "")
+    compile_opt_expr(&c, c.t.a[n])
+  elif lo > 0 and hi <= 0 and not s3:
+    emit(&c, OP_SLICE_FROM_EXPR, 0, "")
+    compile_opt_expr(&c, c.t.a[n])
+    compile_opt_expr(&c, lo)
+  elif lo <= 0 and hi > 0 and not s3:
+    emit(&c, OP_SLICE_TO_EXPR, 0, "")
+    compile_opt_expr(&c, c.t.a[n])
+    compile_opt_expr(&c, hi)
+  elif lo > 0 and hi > 0 and not s3:
+    emit(&c, OP_SLICE_FROM_TO_EXPR, 0, "")
+    compile_opt_expr(&c, c.t.a[n])
+    compile_opt_expr(&c, lo)
+    compile_opt_expr(&c, hi)
+  elif lo <= 0:
+    emit(&c, OP_SLICE_TO_CAP_EXPR, 0, "")
+    compile_opt_expr(&c, c.t.a[n])
+    compile_opt_expr(&c, hi)
+    compile_opt_expr(&c, mx)
+  else:
+    emit(&c, OP_SLICE_FROM_TO_CAP_EXPR, 0, "")
+    compile_opt_expr(&c, c.t.a[n])
+    compile_opt_expr(&c, lo)
+    compile_opt_expr(&c, hi)
+    compile_opt_expr(&c, mx)
+
+fn compile_func_type(var c: Cmp, n: Int):
+  let tps = c.t.a[n]
+  let res = c.t.c[n]
+  let void = res <= 0 or ast.count(c.t, res) == 0
+  if void: emit(&c, OP_VOID_FUNC_TYPE if tps <= 0 else OP_GENERIC_VOID_FUNC_TYPE, 0, "")
+  else: emit(&c, OP_FUNC_TYPE if tps <= 0 else OP_GENERIC_FUNC_TYPE, 0, "")
+  if tps > 0: compile_opt_field_list(&c, tps)
+  compile_opt_field_list(&c, c.t.b[n])
+  if not void: compile_opt_field_list(&c, res)
+
+fn compile_stmt(var c: Cmp, n: Int):
+  let k = ck(c, n)
+  if k == ast.N_ASSIGN: compile_assign(&c, n)
+  elif k == ast.N_BLOCK: compile_block(&c, n)
+  elif k == ast.N_EXPRSTMT:
+    if wild_ident(c, c.t.a[n]): compile_ident(&c, c.t.a[n])
+    else:
+      emit(&c, OP_EXPR_STMT, 0, "")
+      compile_expr(&c, c.t.a[n])
+  elif k == ast.N_IF: compile_if(&c, n)
+  elif k == ast.N_CASE: compile_case(&c, n)
+  elif k == ast.N_SWITCH:
+    let init = c.t.a[n]
+    let tag = c.t.b[n]
+    var op = OP_SWITCH_INIT_TAG_STMT
+    if init <= 0 and tag <= 0: op = OP_SWITCH_STMT
+    elif init <= 0: op = OP_SWITCH_TAG_STMT
+    elif tag <= 0: op = OP_SWITCH_INIT_STMT
+    emit(&c, op, 0, "")
+    if init > 0: compile_opt_stmt(&c, init)
+    if tag > 0: compile_opt_expr(&c, tag)
+    compile_switch_body(&c, c.t.c[n])
+  elif k == ast.N_TYPESWITCH:
+    emit(&c, OP_TYPE_SWITCH_STMT if c.t.a[n] <= 0 else OP_TYPE_SWITCH_INIT_STMT, 0, "")
+    if c.t.a[n] > 0: compile_opt_stmt(&c, c.t.a[n])
+    compile_stmt(&c, c.t.b[n])
+    compile_switch_body(&c, c.t.c[n])
+  elif k == ast.N_SELECT: compile_select(&c, n)
+  elif k == ast.N_FOR:
+    let init = c.t.a[n]
+    let cond = c.t.b[n]
+    let post = c.t.c[n]
+    var op = OP_FOR_INIT_COND_POST_STMT
+    if init <= 0 and cond <= 0 and post <= 0: op = OP_FOR_STMT
+    elif init <= 0 and cond <= 0: op = OP_FOR_POST_STMT
+    elif init <= 0 and post <= 0: op = OP_FOR_COND_STMT
+    elif init <= 0: op = OP_FOR_COND_POST_STMT
+    elif cond <= 0 and post <= 0: op = OP_FOR_INIT_STMT
+    elif cond <= 0: op = OP_FOR_INIT_POST_STMT
+    elif post <= 0: op = OP_FOR_INIT_COND_STMT
+    emit(&c, op, 0, "")
+    if init > 0: compile_opt_stmt(&c, init)
+    if cond > 0: compile_opt_expr(&c, cond)
+    if post > 0: compile_opt_stmt(&c, post)
+    compile_block(&c, c.t.d[n])
+  elif k == ast.N_RANGE:
+    let key = c.t.a[n]
+    let val = c.t.b[n]
+    if key <= 0 and val <= 0:
+      emit(&c, OP_RANGE_STMT, 0, "")
+      compile_expr(&c, c.t.c[n])
+      compile_stmt(&c, c.t.d[n])
+    elif val <= 0:
+      emit(&c, OP_RANGE_KEY_STMT, c.t.f[n], "")
+      compile_expr(&c, key)
+      compile_expr(&c, c.t.c[n])
+      compile_stmt(&c, c.t.d[n])
+    else:
+      emit(&c, OP_RANGE_KEY_VALUE_STMT, c.t.f[n], "")
+      compile_expr(&c, key)
+      compile_expr(&c, val)
+      compile_expr(&c, c.t.c[n])
+      compile_stmt(&c, c.t.d[n])
+  elif k == ast.N_INCDEC:
+    emit(&c, OP_INC_DEC_STMT, c.t.f[n], "")
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_EMPTY: emit(&c, OP_EMPTY_STMT, 0, "")
+  elif k == ast.N_RETURN:
+    emit(&c, OP_RETURN_STMT, 0, "")
+    for x in ast.items(c.t, c.t.a[n]): compile_expr(&c, x)
+    emit(&c, OP_END, 0, "")
+  elif k == ast.N_BRANCH:
+    let lbl = c.t.a[n]
+    if lbl > 0:
+      if wild_ident(c, lbl):
+        emit(&c, OP_LABELED_BRANCH_STMT, c.t.f[n], "")
+        compile_wild(&c, lbl, false)
+      else: emit(&c, OP_SIMPLE_LABELED_BRANCH_STMT, c.t.f[n], cname(c, lbl))
+      return
+    emit(&c, OP_BRANCH_STMT, c.t.f[n], "")
+  elif k == ast.N_LABELED:
+    let lbl = c.t.a[n]
+    if wild_ident(c, lbl):
+      emit(&c, OP_LABELED_STMT, 0, "")
+      compile_wild(&c, lbl, false)
+      compile_stmt(&c, c.t.b[n])
+      return
+    emit(&c, OP_SIMPLE_LABELED_STMT, 0, cname(c, lbl))
+    compile_stmt(&c, c.t.b[n])
+  elif k == ast.N_GO:
+    emit(&c, OP_GO_STMT, 0, "")
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_DEFER:
+    emit(&c, OP_DEFER_STMT, 0, "")
+    compile_expr(&c, c.t.a[n])
+  elif k == ast.N_SEND:
+    emit(&c, OP_SEND_STMT, 0, "")
+    compile_expr(&c, c.t.a[n])
+    compile_expr(&c, c.t.b[n])
+  elif k == ast.N_DECLSTMT: compile_decl(&c, c.t.a[n])
+  else: cfail(&c, "compileStmt: unexpected node")
+
+fn compile_assign(var c: Cmp, n: Int):
+  let lhs = ast.items(c.t, c.t.a[n])
+  let rhs = ast.items(c.t, c.t.b[n])
+  if lhs.len == 1 and rhs.len == 1 and not is_seq_node(c, lhs[0]) and not is_seq_node(c, rhs[0]):
+    emit(&c, OP_ASSIGN_STMT, c.t.f[n], "")
+    compile_expr(&c, lhs[0])
+    compile_expr(&c, rhs[0])
+    return
+  emit(&c, OP_MULTI_ASSIGN_STMT, c.t.f[n], "")
+  for x in lhs: compile_expr(&c, x)
+  emit(&c, OP_END, 0, "")
+  for x in rhs: compile_expr(&c, x)
+  emit(&c, OP_END, 0, "")
+
+fn compile_block(var c: Cmp, n: Int):
+  emit(&c, OP_BLOCK_STMT, 0, "")
+  let prev = c.inside
+  c.inside = true
+  for s in ast.items(c.t, c.t.a[n]): compile_stmt(&c, s)
+  c.inside = prev
+  emit(&c, OP_END, 0, "")
+
+fn compile_if(var c: Cmp, n: Int):
+  let init = c.t.a[n]
+  let cond = c.t.b[n]
+  let body = c.t.c[n]
+  let els = c.t.d[n]
+  if wild_ident(c, cond) and init <= 0:
+    let w = cname(c, cond)
+    if wild_seq(w) and wild_name(w) == "_":
+      # (`if $*_ ...`: the init becomes $*_ and the condition $_)
+      emit(&c, OP_IF_INIT_STMT if els <= 0 else OP_IF_INIT_ELSE_STMT, 0, "")
+      emit(&c, OP_OPT_NODE, 0, "")
+      emit(&c, OP_NODE, 0, "")
+      compile_stmt(&c, body)
+      if els > 0: compile_stmt(&c, els)
+      return
+    if wild_seq(w):
+      let name = wild_name(w)
+      add_var(&c, name)
+      emit(&c, OP_IF_NAMED_OPT_STMT if els <= 0 else OP_IF_NAMED_OPT_ELSE_STMT, 0, name)
+      compile_stmt(&c, body)
+      if els > 0: compile_stmt(&c, els)
+      return
+  if init <= 0 and els <= 0:
+    emit(&c, OP_IF_STMT, 0, "")
+    compile_expr(&c, cond)
+    compile_stmt(&c, body)
+  elif els <= 0:
+    emit(&c, OP_IF_INIT_STMT, 0, "")
+    compile_opt_stmt(&c, init)
+    compile_expr(&c, cond)
+    compile_stmt(&c, body)
+  elif init <= 0:
+    emit(&c, OP_IF_ELSE_STMT, 0, "")
+    compile_expr(&c, cond)
+    compile_stmt(&c, body)
+    compile_stmt(&c, els)
+  else:
+    emit(&c, OP_IF_INIT_ELSE_STMT, 0, "")
+    compile_opt_stmt(&c, init)
+    compile_expr(&c, cond)
+    compile_stmt(&c, body)
+    compile_stmt(&c, els)
+
+fn compile_case(var c: Cmp, n: Int):
+  let l = c.t.a[n]
+  emit(&c, OP_DEFAULT_CASE_CLAUSE if l <= 0 else OP_CASE_CLAUSE, 0, "")
+  if l > 0:
+    for x in ast.items(c.t, l): compile_expr(&c, x)
+    emit(&c, OP_END, 0, "")
+  for s in ast.items(c.t, c.t.b[n]): compile_stmt(&c, s)
+  emit(&c, OP_END, 0, "")
+
+fn is_body_marker(c: Cmp, s: Int) -> Bool:
+  return ck(c, s) == ast.N_EXPRSTMT and ck(c, c.t.a[s]) == ast.N_IDENT and cname(c, c.t.a[s]) == "gogrep_body"
+
+fn compile_switch_body(var c: Cmp, l: Int):
+  for cc in ast.items(c.t, l):
+    let xs = ast.items(c.t, c.t.a[cc])
+    let body = ast.items(c.t, c.t.b[cc])
+    if c.t.a[cc] > 0 and xs.len == 1 and body.len == 1 and wild_ident(c, xs[0]) and is_body_marker(c, body[0]):
+      compile_wild(&c, xs[0], false)
+      continue
+    compile_case(&c, cc)
+  emit(&c, OP_END, 0, "")
+
+fn compile_select(var c: Cmp, n: Int):
+  emit(&c, OP_SELECT_STMT, 0, "")
+  for cc in ast.items(c.t, c.t.a[n]):
+    let comm = c.t.a[cc]
+    let body = ast.items(c.t, c.t.b[cc])
+    if comm > 0 and ck(c, comm) == ast.N_EXPRSTMT and wild_ident(c, c.t.a[comm]) and body.len > 0 and is_body_marker(c, body[0]):
+      compile_wild(&c, c.t.a[comm], false)
+      continue
+    emit(&c, OP_DEFAULT_COMM_CLAUSE if comm <= 0 else OP_COMM_CLAUSE, 0, "")
+    if comm > 0: compile_stmt(&c, comm)
+    for s in body: compile_stmt(&c, s)
+    emit(&c, OP_END, 0, "")
+  emit(&c, OP_END, 0, "")
+
+fn compile_range_header(var c: Cmp, n: Int):
+  let key = c.t.a[n]
+  let val = c.t.b[n]
+  if key <= 0 and val <= 0:
+    emit(&c, OP_RANGE_HEADER, 0, "")
+    compile_expr(&c, c.t.c[n])
+  elif val <= 0:
+    emit(&c, OP_RANGE_KEY_HEADER, c.t.f[n], "")
+    compile_expr(&c, key)
+    compile_expr(&c, c.t.c[n])
+  else:
+    emit(&c, OP_RANGE_KEY_VALUE_HEADER, c.t.f[n], "")
+    compile_expr(&c, key)
+    compile_expr(&c, val)
+    compile_expr(&c, c.t.c[n])
+
+# ---- match.go
+
+# slice kinds of a captured node list (NodeSlice.Kind + 1; SK_NODE: one node)
+const SK_NODE = 0
+const SK_EXPR = 1
+const SK_STMT = 2
+const SK_FIELD = 3
+const SK_IDENT = 4
+const SK_SPEC = 5
+const SK_DECL = 6
+const SK_PARTIAL = 7     # a range clause or header (ns: [the range statement, from, to])
+
+type Cap:
+  name: Str
+  k: Int
+  ns: [Int]
+
+# MatcherState (its capture persists between matches, as gogrep's does)
+type MS:
+  pc: Int
+  caps: [Cap]
+  preset: [Cap]
+
+fn new_ms() -> MS:
+  return MS(0, [], [])
+
+# a match: the node (or slice, or range part) and the captures
+type Mt:
+  k: Int
+  ns: [Int]
+  caps: [Cap]
+
+fn copy_caps(cs: [Cap]) -> [Cap]:
+  var out: [Cap] = []
+  for c in cs:
+    var ns: [Int] = []
+    for x in c.ns: ns.push(x)
+    out.push(Cap(c.name + "", c.k, ns))
+  return out
+
+# the tree a pattern runs on: a package's file
+type Env:
+  pi: Int
+  src: Str
+
+fn tk(g: tc.Prog, pi: Int, x: Int) -> Int:
+  if x <= 0: return 0
+  return g.pk[pi].t.k[x]
+
+fn its(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+fn tname(g: tc.Prog, pi: Int, x: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[x]] + ""
+
+fn reset_caps(var s: MS):
+  s.caps = copy_caps(s.preset)
+
+fn find_cap(s: MS, name: Str) -> Int:
+  for i in 0..s.caps.len:
+    if s.caps[i].name == name: return i
+  return -1
+
+# equalNodes
+fn equal_nodes(g: tc.Prog, pi: Int, ak: Int, a: [Int], bk: Int, b: [Int]) -> Bool:
+  if ak == SK_NODE and bk == SK_NODE:
+    let x = a[0]
+    let y = b[0]
+    if x <= 0 or y <= 0: return x <= 0 and y <= 0
+    return gc_core.aeq(g, pi, x, y)
+  if ak == SK_NODE or bk == SK_NODE: return false
+  if ak != bk or a.len != b.len: return false
+  for i in 0..a.len:
+    if ak == SK_IDENT:
+      if tname(g, pi, a[i]) != tname(g, pi, b[i]): return false
+    elif not gc_core.aeq(g, pi, a[i], b[i]): return false
+  return true
+
+fn match_named(var s: MS, g: tc.Prog, pi: Int, name: Str, k: Int, ns: [Int]) -> Bool:
+  let i = find_cap(s, name)
+  if i < 0:
+    var c: [Int] = []
+    for x in ns: c.push(x)
+    s.caps.push(Cap(name + "", k, c))
+    return true
+  return equal_nodes(g, pi, s.caps[i].k, s.caps[i].ns, k, ns)
+
+# unwrapNode: a field without names is its type, a field list of one such field its type
+fn unwrap(g: tc.Prog, pi: Int, x: Int) -> Int:
+  let k = tk(g, pi, x)
+  let t = g.pk[pi].t
+  if k == ast.N_FIELD and ast.count(t, t.a[x]) == 0: return t.b[x]
+  if k == ast.N_LIST and t.b[x] == 1:
+    let f = ast.item(t, x, 0)
+    if tk(g, pi, f) == ast.N_FIELD and ast.count(t, t.a[f]) == 0: return t.b[f]
+  return x
+
+fn mnode(p: Pat, var s: MS, g: tc.Prog, e: Env, x: Int) -> Bool:
+  let i = s.pc
+  s.pc += 1
+  return mwi(p, &s, g, e, i, x)
+
+fn is_block_like(g: tc.Prog, pi: Int, x: Int) -> Bool:
+  let k = tk(g, pi, x)
+  return k == ast.N_BLOCK or k == ast.N_LIST
+
+# a BlockStmt's statements (a switch's or select's body is the list itself)
+fn block_items(g: tc.Prog, pi: Int, x: Int) -> [Int]:
+  if tk(g, pi, x) == ast.N_LIST: return its(g, pi, x)
+  return its(g, pi, g.pk[pi].t.a[x])
+
+fn lit_key(g: tc.Prog, pi: Int, x: Int) -> Str:
+  if tk(g, pi, x) != ast.N_BASICLIT: return "\n"
+  let f = g.pk[pi].t.f[x]
+  let s = tname(g, pi, x)
+  if f == T_INT:
+    let cv = tc.parse_int_lit(s)
+    if cv.k != 1: return "\n"
+    return "i{cv.i}"
+  if f == T_STRING: return "s" + tc.unquote(s)
+  if f == T_CHAR: return "c{tc.rune_value(s)}"
+  return "?" + s
+
+# matchNodeWithInst
+fn mwi(p: Pat, var s: MS, g: tc.Prog, e: Env, i: Int, x: Int) -> Bool:
+  let op = p.op[i]
+  let pi = e.pi
+  let t = g.pk[pi].t
+  let k = tk(g, pi, x)
+  if op == OP_NODE: return x > 0
+  if op == OP_OPT_NODE: return true
+  if op == OP_NAMED_NODE: return x > 0 and match_named(&s, g, pi, p.s[i], SK_NODE, [x])
+  if op == OP_NAMED_OPT_NODE: return match_named(&s, g, pi, p.s[i], SK_NODE, [x])
+  if op == OP_FIELD_NODE:
+    if k != ast.N_LIST or t.b[x] != 1: return false
+    let f = ast.item(t, x, 0)
+    return ast.count(t, t.a[f]) == 0
+  if op == OP_NAMED_FIELD_NODE: return x > 0 and match_named(&s, g, pi, p.s[i], SK_NODE, [unwrap(g, pi, x)])
+  if op == OP_BASIC_LIT: return k == ast.N_BASICLIT and lit_key(g, pi, x) == p.s[i]
+  if op == OP_IDENT: return k == ast.N_IDENT and tname(g, pi, x) == p.s[i]
+  if op == OP_PKG: return k == ast.N_IDENT and gc_core.pkg_path_of(g, pi, x) == p.s[i]
+  if op == OP_BINARY_EXPR: return k == ast.N_BINARY and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_UNARY_EXPR: return k == ast.N_UNARY and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x])
+  if op == OP_STAR_EXPR: return k == ast.N_STAR and mnode(p, &s, g, e, t.a[x])
+  if op == OP_VARIADIC_CALL_EXPR: return k == ast.N_CALL and t.f[x] == 1 and mnode(p, &s, g, e, t.a[x]) and marg_list(p, &s, g, e, its(g, pi, t.b[x]))
+  if op == OP_NON_VARIADIC_CALL_EXPR: return k == ast.N_CALL and t.f[x] != 1 and mnode(p, &s, g, e, t.a[x]) and marg_list(p, &s, g, e, its(g, pi, t.b[x]))
+  if op == OP_MAYBE_VARIADIC_CALL_EXPR:
+    if k != ast.N_CALL: return false
+    let args = its(g, pi, t.b[x])
+    if t.f[x] == 1 and args.len <= p.v[i]: return false
+    return mnode(p, &s, g, e, t.a[x]) and marg_list(p, &s, g, e, args)
+  if op == OP_CALL_EXPR: return k == ast.N_CALL and mnode(p, &s, g, e, t.a[x]) and marg_list(p, &s, g, e, its(g, pi, t.b[x]))
+  if op == OP_SIMPLE_SELECTOR_EXPR: return k == ast.N_SELECTOR and tname(g, pi, t.b[x]) == p.s[i] and mnode(p, &s, g, e, t.a[x])
+  if op == OP_SELECTOR_EXPR: return k == ast.N_SELECTOR and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.a[x])
+  if op == OP_TYPE_ASSERT_EXPR: return k == ast.N_TYPEASSERT and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_TYPE_SWITCH_ASSERT_EXPR: return k == ast.N_TYPEASSERT and t.b[x] <= 0 and mnode(p, &s, g, e, t.a[x])
+  if op >= OP_SLICE_EXPR and op <= OP_SLICE_FROM_TO_CAP_EXPR:
+    if k != ast.N_SLICE: return false
+    let lo = t.b[x]
+    let hi = t.c[x]
+    let s3 = t.f[x] == 1
+    if op == OP_SLICE_EXPR: return lo <= 0 and hi <= 0 and mnode(p, &s, g, e, t.a[x])
+    if op == OP_SLICE_FROM_EXPR: return hi <= 0 and not s3 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, lo)
+    if op == OP_SLICE_TO_EXPR: return lo <= 0 and not s3 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, hi)
+    if op == OP_SLICE_FROM_TO_EXPR: return not s3 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, lo) and mnode(p, &s, g, e, hi)
+    if op == OP_SLICE_TO_CAP_EXPR: return lo <= 0 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, hi) and mnode(p, &s, g, e, t.d[x])
+    return mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, lo) and mnode(p, &s, g, e, hi) and mnode(p, &s, g, e, t.d[x])
+  if op == OP_INDEX_EXPR: return k == ast.N_INDEX and ast.count(t, t.b[x]) == 1 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, ast.item(t, t.b[x], 0))
+  if op == OP_INDEX_LIST_EXPR: return k == ast.N_INDEX and ast.count(t, t.b[x]) > 1 and mnode(p, &s, g, e, t.a[x]) and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.b[x]))
+  if op == OP_KEY_VALUE_EXPR: return k == ast.N_KEYVALUE and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_PAREN_EXPR: return k == ast.N_PAREN and mnode(p, &s, g, e, t.a[x])
+  if op == OP_ELLIPSIS: return k == ast.N_ELLIPSIS and t.a[x] <= 0
+  if op == OP_TYPED_ELLIPSIS: return k == ast.N_ELLIPSIS and t.a[x] > 0 and mnode(p, &s, g, e, t.a[x])
+  if op == OP_SLICE_TYPE: return k == ast.N_ARRAYTYPE and t.a[x] <= 0 and mnode(p, &s, g, e, t.b[x])
+  if op == OP_ARRAY_TYPE: return k == ast.N_ARRAYTYPE and t.a[x] > 0 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_MAP_TYPE: return k == ast.N_MAPTYPE and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_CHAN_TYPE: return k == ast.N_CHANTYPE and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x])
+  if op == OP_VOID_FUNC_TYPE: return k == ast.N_FUNCTYPE and t.c[x] <= 0 and mnode(p, &s, g, e, t.b[x])
+  if op == OP_GENERIC_VOID_FUNC_TYPE: return k == ast.N_FUNCTYPE and t.c[x] <= 0 and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_FUNC_TYPE: return k == ast.N_FUNCTYPE and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x])
+  if op == OP_GENERIC_FUNC_TYPE: return k == ast.N_FUNCTYPE and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x])
+  if op == OP_STRUCT_TYPE: return k == ast.N_STRUCTTYPE and mnode(p, &s, g, e, t.a[x])
+  if op == OP_INTERFACE_TYPE: return k == ast.N_IFACETYPE and mnode(p, &s, g, e, t.a[x])
+  if op == OP_EFACE_TYPE:
+    if k == ast.N_IFACETYPE: return ast.count(t, t.a[x]) == 0
+    if k == ast.N_IDENT: return tname(g, pi, x) == "any"
+    return false
+  if op == OP_COMPOSITE_LIT: return k == ast.N_COMPOSITE and t.a[x] <= 0 and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.b[x]))
+  if op == OP_TYPED_COMPOSITE_LIT: return k == ast.N_COMPOSITE and t.a[x] > 0 and mnode(p, &s, g, e, t.a[x]) and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.b[x]))
+  if op == OP_UNNAMED_FIELD: return k == ast.N_FIELD and ast.count(t, t.a[x]) == 0 and mnode(p, &s, g, e, t.b[x])
+  if op == OP_SIMPLE_FIELD: return k == ast.N_FIELD and ast.count(t, t.a[x]) == 1 and tname(g, pi, ast.item(t, t.a[x], 0)) == p.s[i] and mnode(p, &s, g, e, t.b[x])
+  if op == OP_FIELD: return k == ast.N_FIELD and ast.count(t, t.a[x]) == 1 and mnode(p, &s, g, e, ast.item(t, t.a[x], 0)) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_MULTI_FIELD: return k == ast.N_FIELD and ast.count(t, t.a[x]) >= 2 and mslice(p, &s, g, e, SK_IDENT, its(g, pi, t.a[x])) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_FIELD_LIST: return k == ast.N_LIST and mslice(p, &s, g, e, SK_FIELD, its(g, pi, x))
+  if op == OP_FUNC_LIT: return k == ast.N_FUNCLIT and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_ASSIGN_STMT:
+    if k != ast.N_ASSIGN or t.f[x] != p.v[i]: return false
+    if ast.count(t, t.a[x]) != 1 or not mnode(p, &s, g, e, ast.item(t, t.a[x], 0)): return false
+    return ast.count(t, t.b[x]) == 1 and mnode(p, &s, g, e, ast.item(t, t.b[x], 0))
+  if op == OP_MULTI_ASSIGN_STMT: return k == ast.N_ASSIGN and t.f[x] == p.v[i] and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.a[x])) and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.b[x]))
+  if op == OP_EXPR_STMT: return k == ast.N_EXPRSTMT and mnode(p, &s, g, e, t.a[x])
+  if op == OP_GO_STMT: return k == ast.N_GO and mnode(p, &s, g, e, t.a[x])
+  if op == OP_DEFER_STMT: return k == ast.N_DEFER and mnode(p, &s, g, e, t.a[x])
+  if op == OP_SEND_STMT: return k == ast.N_SEND and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_BLOCK_STMT: return is_block_like(g, pi, x) and mslice(p, &s, g, e, SK_STMT, block_items(g, pi, x))
+  if op >= OP_IF_STMT and op <= OP_IF_NAMED_OPT_ELSE_STMT:
+    if k != ast.N_IF: return false
+    let init = t.a[x]
+    let els = t.d[x]
+    if op == OP_IF_STMT: return init <= 0 and els <= 0 and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x])
+    if op == OP_IF_ELSE_STMT: return init <= 0 and els > 0 and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x]) and mnode(p, &s, g, e, els)
+    if op == OP_IF_INIT_STMT: return els <= 0 and mnode(p, &s, g, e, init) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x])
+    if op == OP_IF_INIT_ELSE_STMT: return els > 0 and mnode(p, &s, g, e, init) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x]) and mnode(p, &s, g, e, els)
+    # (named $*x in the condition: the condition and the init as a statement list)
+    var ss: [Int] = [t.b[x]]
+    if init > 0: ss.push(init)
+    if op == OP_IF_NAMED_OPT_STMT: return els <= 0 and mnode(p, &s, g, e, t.c[x]) and match_named(&s, g, pi, p.s[i], SK_STMT, ss)
+    return els > 0 and mnode(p, &s, g, e, t.c[x]) and mnode(p, &s, g, e, els) and match_named(&s, g, pi, p.s[i], SK_STMT, ss)
+  if op == OP_CASE_CLAUSE: return k == ast.N_CASE and t.a[x] > 0 and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.a[x])) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.b[x]))
+  if op == OP_DEFAULT_CASE_CLAUSE: return k == ast.N_CASE and t.a[x] <= 0 and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.b[x]))
+  if op >= OP_SWITCH_STMT and op <= OP_SWITCH_INIT_TAG_STMT:
+    if k != ast.N_SWITCH: return false
+    let init = t.a[x]
+    let tag = t.b[x]
+    if op == OP_SWITCH_STMT: return init <= 0 and tag <= 0 and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.c[x]))
+    if op == OP_SWITCH_TAG_STMT: return init <= 0 and mnode(p, &s, g, e, tag) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.c[x]))
+    if op == OP_SWITCH_INIT_STMT: return tag <= 0 and mnode(p, &s, g, e, init) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.c[x]))
+    return mnode(p, &s, g, e, init) and mnode(p, &s, g, e, tag) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.c[x]))
+  if op == OP_TYPE_SWITCH_STMT: return k == ast.N_TYPESWITCH and t.a[x] <= 0 and mnode(p, &s, g, e, t.b[x]) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.c[x]))
+  if op == OP_TYPE_SWITCH_INIT_STMT: return k == ast.N_TYPESWITCH and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x]) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.c[x]))
+  if op == OP_COMM_CLAUSE: return k == ast.N_COMM and t.a[x] > 0 and mnode(p, &s, g, e, t.a[x]) and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.b[x]))
+  if op == OP_DEFAULT_COMM_CLAUSE: return k == ast.N_COMM and t.a[x] <= 0 and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.b[x]))
+  if op == OP_SELECT_STMT: return k == ast.N_SELECT and mslice(p, &s, g, e, SK_STMT, its(g, pi, t.a[x]))
+  if op == OP_RANGE_STMT: return k == ast.N_RANGE and t.a[x] <= 0 and t.b[x] <= 0 and mnode(p, &s, g, e, t.c[x]) and mnode(p, &s, g, e, t.d[x])
+  if op == OP_RANGE_KEY_STMT: return k == ast.N_RANGE and t.a[x] > 0 and t.b[x] <= 0 and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.c[x]) and mnode(p, &s, g, e, t.d[x])
+  if op == OP_RANGE_KEY_VALUE_STMT: return k == ast.N_RANGE and t.a[x] > 0 and t.b[x] > 0 and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x]) and mnode(p, &s, g, e, t.d[x])
+  if op >= OP_FOR_STMT and op <= OP_FOR_INIT_COND_POST_STMT:
+    if k != ast.N_FOR: return false
+    let init = t.a[x]
+    let cond = t.b[x]
+    let post = t.c[x]
+    let body = t.d[x]
+    if op == OP_FOR_STMT: return init <= 0 and cond <= 0 and post <= 0 and mnode(p, &s, g, e, body)
+    if op == OP_FOR_POST_STMT: return init <= 0 and cond <= 0 and post > 0 and mnode(p, &s, g, e, post) and mnode(p, &s, g, e, body)
+    if op == OP_FOR_COND_STMT: return init <= 0 and cond > 0 and post <= 0 and mnode(p, &s, g, e, cond) and mnode(p, &s, g, e, body)
+    if op == OP_FOR_COND_POST_STMT: return init <= 0 and cond > 0 and post > 0 and mnode(p, &s, g, e, cond) and mnode(p, &s, g, e, post) and mnode(p, &s, g, e, body)
+    if op == OP_FOR_INIT_STMT: return init > 0 and cond <= 0 and post <= 0 and mnode(p, &s, g, e, init) and mnode(p, &s, g, e, body)
+    if op == OP_FOR_INIT_POST_STMT: return init > 0 and cond <= 0 and post > 0 and mnode(p, &s, g, e, init) and mnode(p, &s, g, e, post) and mnode(p, &s, g, e, body)
+    if op == OP_FOR_INIT_COND_STMT: return init > 0 and cond > 0 and post <= 0 and mnode(p, &s, g, e, init) and mnode(p, &s, g, e, cond) and mnode(p, &s, g, e, body)
+    return mnode(p, &s, g, e, init) and mnode(p, &s, g, e, cond) and mnode(p, &s, g, e, post) and mnode(p, &s, g, e, body)
+  if op == OP_INC_DEC_STMT: return k == ast.N_INCDEC and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x])
+  if op == OP_RETURN_STMT: return k == ast.N_RETURN and mslice(p, &s, g, e, SK_EXPR, its(g, pi, t.a[x]))
+  if op == OP_LABELED_STMT: return k == ast.N_LABELED and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x])
+  if op == OP_SIMPLE_LABELED_STMT: return k == ast.N_LABELED and tname(g, pi, t.a[x]) == p.s[i] and mnode(p, &s, g, e, t.b[x])
+  if op == OP_LABELED_BRANCH_STMT: return k == ast.N_BRANCH and t.a[x] > 0 and t.f[x] == p.v[i] and mnode(p, &s, g, e, t.a[x])
+  if op == OP_SIMPLE_LABELED_BRANCH_STMT: return k == ast.N_BRANCH and t.a[x] > 0 and tname(g, pi, t.a[x]) == p.s[i] and t.f[x] == p.v[i]
+  if op == OP_BRANCH_STMT: return k == ast.N_BRANCH and t.a[x] <= 0 and t.f[x] == p.v[i]
+  if op == OP_EMPTY_STMT: return k == ast.N_EMPTY
+  if op >= OP_SIMPLE_FUNC_DECL and op <= OP_METHOD_PROTO_DECL:
+    if k != ast.N_FUNCDECL: return false
+    let recv = t.a[x]
+    let body = t.d[x]
+    let ft = t.c[x]
+    if op == OP_SIMPLE_FUNC_DECL: return recv <= 0 and body > 0 and t.a[ft] <= 0 and tname(g, pi, t.b[x]) == p.s[i] and mnode(p, &s, g, e, ft) and mnode(p, &s, g, e, body)
+    if op == OP_FUNC_DECL: return recv <= 0 and body > 0 and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, ft) and mnode(p, &s, g, e, body)
+    if op == OP_FUNC_PROTO_DECL: return recv <= 0 and body <= 0 and t.a[ft] <= 0 and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, ft)
+    if op == OP_METHOD_DECL: return recv > 0 and body > 0 and mnode(p, &s, g, e, recv) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, ft) and mnode(p, &s, g, e, body)
+    return recv > 0 and body <= 0 and mnode(p, &s, g, e, recv) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, ft)
+  if op >= OP_VALUE_SPEC and op <= OP_TYPED_VALUE_SPEC:
+    if k != ast.N_VALUESPEC: return false
+    let names = its(g, pi, t.a[x])
+    let vals = its(g, pi, t.c[x])
+    let ty = t.b[x]
+    if op == OP_VALUE_SPEC: return vals.len == 0 and ty <= 0 and names.len == 1 and mnode(p, &s, g, e, names[0])
+    if op == OP_VALUE_INIT_SPEC: return vals.len != 0 and ty <= 0 and mslice(p, &s, g, e, SK_IDENT, names) and mslice(p, &s, g, e, SK_EXPR, vals)
+    if op == OP_TYPED_VALUE_SPEC: return vals.len == 0 and ty > 0 and mslice(p, &s, g, e, SK_IDENT, names) and mnode(p, &s, g, e, ty)
+    return vals.len != 0 and mslice(p, &s, g, e, SK_IDENT, names) and mnode(p, &s, g, e, ty) and mslice(p, &s, g, e, SK_EXPR, vals)
+  if op >= OP_SIMPLE_TYPE_SPEC and op <= OP_TYPE_ALIAS_SPEC:
+    if k != ast.N_TYPESPEC: return false
+    let alias = t.f[x] == 1
+    if op == OP_SIMPLE_TYPE_SPEC: return not alias and t.b[x] <= 0 and tname(g, pi, t.a[x]) == p.s[i] and mnode(p, &s, g, e, t.c[x])
+    if op == OP_TYPE_SPEC: return not alias and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.c[x])
+    if op == OP_GENERIC_TYPE_SPEC: return not alias and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x])
+    return alias and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.c[x])
+  if op == OP_DECL_STMT: return k == ast.N_DECLSTMT and mnode(p, &s, g, e, t.a[x])
+  if op >= OP_CONST_DECL and op <= OP_IMPORT_DECL:
+    if k != ast.N_GENDECL: return false
+    let tok = t.f[x]
+    if op == OP_CONST_DECL: return tok == K_CONST and mslice(p, &s, g, e, SK_SPEC, its(g, pi, t.a[x]))
+    if op == OP_VAR_DECL: return tok == K_VAR and mslice(p, &s, g, e, SK_SPEC, its(g, pi, t.a[x]))
+    if op == OP_TYPE_DECL: return tok == K_TYPE and mslice(p, &s, g, e, SK_SPEC, its(g, pi, t.a[x]))
+    if op == OP_ANY_IMPORT_DECL: return tok == K_IMPORT
+    return tok == K_IMPORT and mslice(p, &s, g, e, SK_SPEC, its(g, pi, t.a[x]))
+  if op == OP_EMPTY_PACKAGE: return k == ast.N_FILE and ast.count(t, t.b[x]) == 0 and ast.count(t, t.c[x]) == 0 and mnode(p, &s, g, e, t.a[x])
+  return false
+
+fn marg_list(p: Pat, var s: MS, g: tc.Prog, e: Env, args: [Int]) -> Bool:
+  let i = s.pc
+  s.pc += 1
+  if p.op[i] != OP_SIMPLE_ARG_LIST: return mslice(p, &s, g, e, SK_EXPR, args)
+  if args.len != p.v[i]: return false
+  for a in args:
+    if not mnode(p, &s, g, e, a): return false
+  return true
+
+fn mslice(p: Pat, var s: MS, g: tc.Prog, e: Env, sk: Int, ns: [Int]) -> Bool:
+  let r = mlist(p, &s, g, e, sk, ns, false)
+  return r[0] == 1
+
+# matchNodeList: [1, start, end, offset] or [0]
+fn mlist(p: Pat, var s: MS, g: tc.Prog, e: Env, sk: Int, ns: [Int], partial: Bool) -> [Int]:
+  let pi = e.pi
+  let slen = ns.len
+  var ii = s.pc
+  s.pc += 1
+  if p.op[ii] == OP_END:
+    if slen == 0: return [1, 0, 0, 0]
+    return [0]
+  let pc_base = s.pc
+  var pc_next = 0
+  var j = 0
+  var j_next = 0
+  var pstart = 0
+  var pend = slen
+  var st_caps: [[Cap]] = []
+  var st_pc: [Int] = []
+  var st_j: [Int] = []
+  var st_ws: [Int] = []
+  var st_wn: [Str] = []
+  var wname = ""
+  var wstart = 0
+  while p.op[ii] != OP_END or j < slen:
+    var next = false
+    if p.op[ii] != OP_END:
+      let op = p.op[ii]
+      if op == OP_NODE_SEQ or op == OP_NAMED_NODE_SEQ:
+        var name = "_"
+        if op == OP_NAMED_NODE_SEQ: name = p.s[ii] + ""
+        if name != wname:
+          wstart = j
+          wname = name
+        # push(j + 1)
+        if j + 1 <= slen:
+          pc_next = s.pc - 1
+          j_next = j + 1
+          st_caps.push(copy_caps(s.caps))
+          st_pc.push(pc_next)
+          st_j.push(j + 1)
+          st_ws.push(wstart)
+          st_wn.push(wname + "")
+        next = true
+      if not next:
+        if partial and s.pc == pc_base:
+          pstart = j
+          if j + 1 <= slen:
+            pc_next = s.pc - 1
+            j_next = j + 1
+            st_caps.push(copy_caps(s.caps))
+            st_pc.push(pc_next)
+            st_j.push(j + 1)
+            st_ws.push(wstart)
+            st_wn.push(wname + "")
+        if j < slen and would_match(&s, g, pi, wname, sk, ns, wstart, j) and mwi(p, &s, g, e, ii, ns[j]):
+          wname = ""
+          j += 1
+          next = true
+    if not next:
+      if partial and p.op[ii] == OP_END and wname == "":
+        pend = j
+        break
+      if 0 < j_next and j_next <= slen and (s.pc != pc_next or j != j_next):
+        # pop()
+        j = j_next
+        s.pc = pc_next
+        let top = st_caps.len - 1
+        s.caps = copy_caps(st_caps[top])
+        wname = st_wn[top] + ""
+        wstart = st_ws[top]
+        st_caps.pop()
+        st_pc.pop()
+        st_j.pop()
+        st_ws.pop()
+        st_wn.pop()
+        pc_next = 0
+        j_next = 0
+        if st_pc.len > 0:
+          pc_next = st_pc[st_pc.len - 1]
+          j_next = st_j[st_j.len - 1]
+      else: return [0]
+    ii = s.pc
+    s.pc += 1
+  if not would_match(&s, g, pi, wname, sk, ns, wstart, j): return [0]
+  return [1, pstart, pend, pend + 1]
+
+fn would_match(var s: MS, g: tc.Prog, pi: Int, wname: Str, sk: Int, ns: [Int], from: Int, to: Int) -> Bool:
+  if wname == "" or wname == "_": return true
+  var part = ns[from..to]
+  return match_named(&s, g, pi, wname, sk, part)
+
+# MatchNode: every match of the pattern at node x (a statement list's several, in order)
+fn match_node(p: Pat, var s: MS, g: tc.Prog, e: Env, x: Int) -> [Mt]:
+  var out: [Mt] = []
+  s.pc = 0
+  let i0 = s.pc
+  s.pc += 1
+  let op = p.op[i0]
+  let pi = e.pi
+  let t = g.pk[pi].t
+  let k = tk(g, pi, x)
+  if op == OP_MULTI_STMT:
+    if k == ast.N_BLOCK or k == ast.N_LIST: walk_slice(p, &s, g, e, SK_STMT, block_items(g, pi, x), &out)
+    elif k == ast.N_CASE or k == ast.N_COMM: walk_slice(p, &s, g, e, SK_STMT, its(g, pi, t.b[x]), &out)
+    return out
+  if op == OP_MULTI_EXPR:
+    if k == ast.N_CALL or k == ast.N_COMPOSITE: walk_slice(p, &s, g, e, SK_EXPR, its(g, pi, t.b[x]), &out)
+    elif k == ast.N_RETURN: walk_slice(p, &s, g, e, SK_EXPR, its(g, pi, t.a[x]), &out)
+    return out
+  if op == OP_MULTI_DECL:
+    if k == ast.N_FILE: walk_slice(p, &s, g, e, SK_DECL, its(g, pi, t.c[x]), &out)
+    return out
+  if op == OP_RANGE_CLAUSE:
+    if k != ast.N_RANGE: return out
+    reset_caps(&s)
+    if not mnode(p, &s, g, e, t.c[x]): return out
+    var from = t.pos[x] + 4
+    if t.a[x] > 0:
+      # (the end of the := or = token after the key and value, and the space before range)
+      var last = t.a[x]
+      if t.b[x] > 0: last = t.b[x]
+      var q = t.end[last]
+      while q < e.src.len and e.src[q] != '=': q += 1
+      from = q + 1
+      let xs = t.pos[t.c[x]]
+      if xs - 7 == from: from += 1
+    out.push(Mt(SK_PARTIAL, [x, from, t.end[t.c[x]]], copy_caps(s.caps)))
+    return out
+  if op >= OP_RANGE_HEADER and op <= OP_RANGE_KEY_VALUE_HEADER:
+    if k != ast.N_RANGE: return out
+    var ok = false
+    if op == OP_RANGE_HEADER: ok = t.a[x] <= 0 and t.b[x] <= 0 and mnode(p, &s, g, e, t.c[x])
+    elif op == OP_RANGE_KEY_HEADER: ok = t.a[x] > 0 and t.b[x] <= 0 and t.f[x] == p.v[i0] and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.c[x])
+    else: ok = t.a[x] > 0 and t.b[x] > 0 and t.f[x] == p.v[i0] and mnode(p, &s, g, e, t.a[x]) and mnode(p, &s, g, e, t.b[x]) and mnode(p, &s, g, e, t.c[x])
+    if ok: out.push(Mt(SK_PARTIAL, [x, t.pos[x], t.pos[t.d[x]] - 1], copy_caps(s.caps)))
+    return out
+  reset_caps(&s)
+  if mwi(p, &s, g, e, i0, x): out.push(Mt(SK_NODE, [x], copy_caps(s.caps)))
+  return out
+
+fn walk_slice(p: Pat, var s: MS, g: tc.Prog, e: Env, sk: Int, ns: [Int], var out: [Mt]):
+  let slen = ns.len
+  var from = 0
+  while true:
+    s.pc = 1
+    reset_caps(&s)
+    var rest = ns[from..slen]
+    let r = mlist(p, &s, g, e, sk, rest, true)
+    if r[0] == 0: break
+    var got = ns[from + r[1]..from + r[2]]
+    out.push(Mt(sk, got, copy_caps(s.caps)))
+    from += r[3] - 1
+    if from >= slen: break

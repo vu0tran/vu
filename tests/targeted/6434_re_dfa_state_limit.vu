@@ -1,0 +1,54 @@
+# attack: patterns whose DFAs blow up exponentially ((a|b)*a(a|b){n}): up to the limit (4,096 states, 50,000 cells) the DFAs, past it the VM; every search and finditer agrees with Python's re either way, and the DFA flags say which ran
+# expect: output 0:3009,2999:3000,3008:3009 1 3009 0:3009 0:3009 / 0:3012,2999:3000,3011:3012 1 3012 0:3012 0:3012 / 0:3005,2991:2992,3004:3005 1 3005 0:3005 0:3005 / - 0 0 - / 0:2993,2980:2981,2991:2992 1 2993 0:2993 0:2993 / 0:12,11:12 189 2268 0:12 3000:3012 / 0:12 189 3012 0:12 2997:3012 / 0:3012,2991:2992,3003:3004,3004:3012 1 3012 0:3012 0:3012 / dfa true false false true false
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  return " ".join(out)
+
+fn text() -> Str:
+  var s = ""
+  for i in 0..3000:
+    s += "ab"[((i * 7919) >> 3) % 2..((i * 7919) >> 3) % 2 + 1]
+  return s + "abbbbbbbbbbb"
+
+fn main():
+  var out: [Str] = []
+  let tn = text()
+  out.push(one("(a|b)*a(a|b){{8}}", tn, "si"))
+  out.push(one("(a|b)*a(a|b){{11}}", tn, "si"))
+  out.push(one("(a|b)*a(a|b){{12}}", tn, "si"))
+  out.push(one("[ab]*a[ab]{{15}}$", tn, "si"))
+  out.push(one("(a|b)*b(a|b){{10}}a", tn, "si"))
+  out.push(one("a(a|b){{11}}", tn, "si"))
+  out.push(one("(?:a|b)*?a(?:a|b){{11}}", tn, "si"))
+  out.push(one("(a|b)*a(a|b){{11}}(b+)", tn, "si"))
+  var flags = ""
+  for p in ["(a|b)*a(a|b){{8}}", "(a|b)*a(a|b){{11}}", "(a|b)*a(a|b){{20}}", "x{{1,1000}}y{{1,1000}}x{{1,1000}}", "x{{1,1000}}y{{1,1000}}x{{1,1000}}y{{1,1000}}z{{1,100}}"]:
+    let r = re.compile(p) else continue
+    flags += " {r.dfa}"
+    if r.dfa and (r.fwd.dead.len > 4096 or r.fwd.dead.len * (r.nclass + 2) > 50000): flags += "!"
+  out.push("dfa" + flags)
+  print(" / ".join(out))

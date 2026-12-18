@@ -29,6 +29,7 @@ type B:
   continues: [Int]
   gotos: [Int]
   label_stmt: Int
+  cee: Bool = false        # check-escaping-errors
 
 fn new_block(var b: B, parents: [Int]) -> Int:
   let id = b.children.len
@@ -127,6 +128,11 @@ fn assign(var b: B, id: Int):
 
 fn escape(var b: B, id: Int):
   let o = b.r.obj[id]
+  if b.cee and o >= 0:
+    let d = b.r.decl[o]
+    if d > 0 and b.t.k[d] == ast.N_VALUESPEC:
+      let ty = b.t.b[d]
+      if ty > 0 and b.t.k[ty] == ast.N_IDENT and b.t.names[b.t.s[ty]] == "error": return
   if o >= 0 and o in b.vesc: b.vesc[o] = true
 
 fn ident(t: ast.Ast, x: Int) -> Int:
@@ -420,7 +426,7 @@ fn check(b: B, blk: Int, var seen: {Int: Bool}, var out: [Int]):
       if not u and not b.vesc[obj]: out.push(ops[i] / 2)
   for c in b.children[blk]: check(b, c, &seen, &out)
 
-fn run(var p: pkg.Pkg, var issues: [pkg.Issue]):
+fn run(var p: pkg.Pkg, var issues: [pkg.Issue], cee: Bool):
   var r = resolve.new_res(p.t.k.len)
   for fi in 0..p.roots.len:
     resolve.resolve_file(p.t, &r, p.roots[fi])
@@ -432,7 +438,7 @@ fn run(var p: pkg.Pkg, var issues: [pkg.Issue]):
   swap(&pd, &p.pdecl)
   var t = ast.new_ast()
   swap(&t, &p.t)
-  var b = B(t, r, [], [], -1, [], 0, {}, {}, [], [], [], [], [], [], -1)
+  var b = B(t, r, [], [], -1, [], 0, {}, {}, [], [], [], [], [], [], -1, cee)
   for fi in 0..p.roots.len:
     if p.strict_gen[fi] or p.gen[fi]: continue
     b.children = []

@@ -7,6 +7,7 @@
 #     print(re.group_text(m, text, 2))             # or "" when it didn't
 #   let words = re.findall(re.compile("[a-z]+")?, text)
 #   let clean = re.sub(re.compile("\\s+")?, text, " ")
+#   if re.check(p) != "": ...                      # compile's error, or "": without building the DFAs
 #
 # Matching runs a Pike VM (as RE2 does): every possible match advances together, one character at a
 # time, so a pattern can't take exponential time on any input (no "ReDoS"). The price: backreferences
@@ -30,8 +31,9 @@ type Regex:
   # anchored for prefix), and where it starts (run backwards from the end)
   dfa: Bool
   points: [Int]    # the alphabet: code points where the instructions' answers can change
+  cmap: [Int]      # the class of each interval between points, then of a byte that isn't UTF-8
   ascii: [Int]     # the class of each ASCII code point
-  nclass: Int      # classes: between points, plus one for a byte that isn't UTF-8 (the last)
+  nclass: Int      # classes: intervals that every instruction treats alike (see alphabet)
   whole: Bool      # every group is the whole pattern, as in (\d+): its span is the match's
   fixed: [Int]     # when the pattern has a fixed length in characters and its groups aren't inside
                    # | or a repeat: each group's start and end, in characters from the match's start
@@ -44,7 +46,8 @@ type Regex:
   inner: Str
   pre: Dfa         # that part of the pattern, reversed: run backwards from the literal
   # when the whole pattern is text, or | between texts (no assertions, no groups but ones around it
-  # all): those texts, in the pattern's order, found with memmem without any DFA (else [])
+  # all): those texts, in the pattern's order, found with memmem (else []). No DFA is built then:
+  # search, prefix and fullmatch compare the texts themselves
   lits: [Str]
 
 # A DFA whose states stand for the VM's ordered thread lists, together with what's on the side of the
@@ -122,10 +125,7 @@ fn node(k: Str) -> Node:
 
 fn compile(pattern: Str) -> Regex throws:
   var p = P(pattern + "", 0, 0, [], 0)
-  let tree = parse_alt(&p)?
-  if p.i < p.src.len:
-    if p.src[p.i] == ')': fail "unbalanced parenthesis at position {p.i}"
-    fail "unexpected '" + p.src[p.i..p.i + 1] + "' at position {p.i}"
+  let tree = parse(&p)?
   var prog: [Inst] = [Inst(SAVE, 0, 0)]
   var em = Emit(2 * p.ngroups + 2, [])
   emit(&prog, tree, &em)?
@@ -144,7 +144,7 @@ fn compile(pattern: Str) -> Regex throws:
       k += 3
     most = max(most, e.len)
     enc.push(e)
-  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [])
+  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [])
   r.first = first_bytes(r)
   # groups wrapped around the whole pattern, and none inside: (x), ((x))
   let g = wrapping_groups(tree)
@@ -156,12 +156,46 @@ fn compile(pattern: Str) -> Regex throws:
     var offs = [-1] * (2 * p.ngroups)
     var at = 0
     if group_offsets(tree, &at, &offs): r.fixed = offs
-  build_dfas(&r, tree)?
-  inner_literal(&r, tree)?
   if p.ngroups == 0 or r.whole:
     var lits: [Str] = []
     if literal_set(tree, &lits): r.lits = lits
+  # (texts are found without the DFAs, and the reversed pattern is never bigger than the pattern:
+  # emit_rev can't fail where emit didn't)
+  if r.lits.len == 0: build_dfas(&r, tree)?
   return r
+
+# The whole pattern's tree.
+fn parse(var p: P) -> Node throws:
+  let tree = parse_alt(&p)?
+  if p.i < p.src.len:
+    if p.src[p.i] == ')': fail "unbalanced parenthesis at position {p.i}"
+    fail "unexpected '" + p.src[p.i..p.i + 1] + "' at position {p.i}"
+  return tree
+
+# "" when compile(pattern) succeeds, else its error message; without building what matching needs
+# (the DFAs: most of a compile), for a pattern that's only checked.
+fn check(pattern: Str) -> Str:
+  match checked(pattern):
+    ok(x): return ""
+    err(e): return e
+  return ""
+
+# What compile does that can fail: parsing, then emitting the program and (when compile builds the
+# DFAs) the reversed one.
+fn checked(pattern: Str) -> Bool throws:
+  var p = P(pattern + "", 0, 0, [], 0)
+  let tree = parse(&p)?
+  var prog: [Inst] = [Inst(SAVE, 0, 0)]
+  var em = Emit(2 * p.ngroups + 2, [])
+  emit(&prog, tree, &em)?
+  if p.ngroups == 0 or wrapping_groups(tree) == p.ngroups:
+    var lits: [Str] = []
+    if literal_set(tree, &lits): return true
+  for ins in prog:
+    if ins.op == MARK: return true
+  var rprog: [Inst] = []
+  emit_rev(&rprog, tree)?
+  return true
 
 # The texts n is | between (or the one text it is), into out: false if it's anything else, or one
 # of them is empty. Groups (only those around the whole pattern come here) are opened up.
@@ -209,6 +243,13 @@ fn lits_search(r: Regex, s: Str, from: Int, var next: [Int]) -> Match?:
     gs.push(best)
     gs.push(end)
   return Match(best, end, gs)
+
+# Whether s has the text t at i.
+fn text_at(s: Str, i: Int, t: Str) -> Bool:
+  if i < 0 or i + t.len > s.len: return false
+  for k in 0..t.len:
+    if s[i + k] != t[k]: return false
+  return true
 
 # The bytes a match can start at: the first bytes of what the first consuming instructions accept.
 # Anything that can match without consuming (an assertion, an empty match) allows every byte. Only
@@ -696,6 +737,18 @@ fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, fu
     # (a match is never empty: no_empty_at can't matter)
     var next = [-2] * r.lits.len
     return lits_search(r, s, from, &next)
+  if r.lits.len > 0:
+    # anchored: the first text (in the pattern's order, as | prefers) that s has at from; full: the
+    # first that is the rest of s
+    for t in r.lits:
+      if (not full or from + t.len == s.len) and text_at(s, from, t):
+        let end = from + t.len
+        var gs: [Int] = []
+        for k in 0..r.ngroups:
+          gs.push(from)
+          gs.push(end)
+        return Match(from, end, gs)
+    return nil
   if r.dfa and not full:
     if r.bol_only and from > 0: return nil
     var end = -1
@@ -929,9 +982,11 @@ fn split(r: Regex, s: Str) -> [Str]:
 # the VM's would); a DFA of the reversed pattern, run backwards from there, finds the leftmost
 # position the match can start at (which is where it starts: a match starting further left would be
 # the leftmost one); and only for groups does the VM run, over the match alone. As RE2 does. Other
-# patterns, and patterns whose DFAs would be too big, use the VM throughout.
+# patterns, and patterns whose DFAs would be too big (one with more than MAX_DFA_CELLS cells or
+# MAX_DFA_STATES states: the DFAs are built whole, when compiled), use the VM throughout.
 
 const MAX_DFA_CELLS = 50000
+const MAX_DFA_STATES = 4096   # (a DFA's cells are states * (classes + 2), and so is its build's work)
 
 fn no_dfa() -> Dfa:
   return Dfa([], [], [], [], [], [], [])
@@ -957,35 +1012,10 @@ fn build_dfas(var r: Regex, tree: Node) throws:
   var rprog: [Inst] = []
   emit_rev(&rprog, tree)?
   rprog.push(Inst(MATCH, 0, 0))
-  # the alphabet: every code point where some instruction's answer can change, and where word
-  # characters (for \b) begin and end
-  var pts: [Int] = [10, 11, 48, 58, 65, 91, 95, 96, 97, 123]
-  for ins in r.prog:
-    if ins.op == CHAR:
-      pts.push(ins.a)
-      pts.push(ins.a + 1)
-    elif ins.op == CLASS:
-      let rs = r.classes[ins.a].ranges
-      var k = 0
-      while k < rs.len:
-        pts.push(rs[k])
-        pts.push(rs[k + 1] + 1)
-        k += 2
-  pts.sort()
-  var points: [Int] = []
-  for x in pts:
-    if x > 0 and (points.len == 0 or points[points.len - 1] != x): points.push(x)
-  var reps = [0]
-  for x in points: reps.push(x)
-  reps.push(-1)   # a byte that isn't UTF-8
-  r.nclass = points.len + 2
-  r.points = points
-  var ascii: [Int] = []
-  for c in 0..128: ascii.push(class_of(r, c))
-  r.ascii = ascii
-  var fwd = build_dfa(r, r.prog, reps, true, false) else return
-  var anch = build_dfa(r, r.prog, reps, true, true) else return
-  var rev = build_dfa(r, rprog, reps, false, false) else return
+  let al = alphabet(&r)
+  var fwd = build_dfa(r, r.prog, al, true, false) else return
+  var anch = build_dfa(r, r.prog, al, true, true) else return
+  var rev = build_dfa(r, rprog, al, false, false) else return
   byte_table(r, &fwd, r.lead == "" and not r.bol_only)
   byte_table(r, &anch, false)
   byte_table(r, &rev, false)
@@ -993,17 +1023,123 @@ fn build_dfas(var r: Regex, tree: Node) throws:
   r.anch = anch
   r.rev = rev
   r.dfa = true
+  inner_literal(&r, tree, al)?
+
+# The alphabet the DFAs read: the code points in classes that every instruction treats alike.
+type Alpha:
+  nc: Int                  # how many classes
+  reps: [Int]              # a code point of each class (-1: a byte that isn't UTF-8)
+  char_atom: {Int: Int}    # the atoms: what the consuming instructions accept, each once. CHAR's
+  cls_atom: [Int]          # code point's atom; each of r.classes' (-1: none); ANY's (-1: none)
+  any_atom: Int
+  acc: [Bool]              # acc[atom * nc + class]: the atom accepts the class's code points
+  acls: [[Int]]            # the classes each atom accepts
+
+# First the intervals between the code points where some instruction's answer can change (and \n,
+# and with assertions where word characters begin and end), then those intervals in classes: two
+# intervals are one class when every instruction accepts both or neither, and (with assertions) both
+# or neither are word characters; \n is always a class of its own (for $ and the contexts). A
+# case-folded word, [Ee][Rr].., has two intervals per letter but one class per letter, and each class
+# is a column of each DFA's table. Sets r.points, r.cmap, r.nclass and r.ascii.
+fn alphabet(var r: Regex) -> Alpha:
+  var pts: [Int] = [10, 11]
+  if r.asserts:
+    for x in [48, 58, 65, 91, 95, 96, 97, 123]: pts.push(x)
+  var char_atom: {Int: Int} = {}
+  var cls_atom = [-1] * r.classes.len
+  var any_atom = -1
+  var atom_op: [Int] = []   # CHAR, CLASS or ANY
+  var atom_a: [Int] = []
+  for ins in r.prog:
+    if ins.op == CHAR:
+      pts.push(ins.a)
+      pts.push(ins.a + 1)
+      if char_atom.get(ins.a, -1) < 0:
+        char_atom[ins.a] = atom_op.len
+        atom_op.push(CHAR)
+        atom_a.push(ins.a)
+    elif ins.op == CLASS:
+      if cls_atom[ins.a] < 0:
+        cls_atom[ins.a] = atom_op.len
+        atom_op.push(CLASS)
+        atom_a.push(ins.a)
+        let rs = r.classes[ins.a].ranges
+        var k = 0
+        while k < rs.len:
+          pts.push(rs[k])
+          pts.push(rs[k + 1] + 1)
+          k += 2
+    elif ins.op == ANY and any_atom < 0:
+      any_atom = atom_op.len
+      atom_op.push(ANY)
+      atom_a.push(0)
+  pts.sort()
+  var points: [Int] = []
+  for x in pts:
+    if x > 0 and (points.len == 0 or points[points.len - 1] != x): points.push(x)
+  # the intervals: [0, points[0]), [points[0], points[1]), ..., [points[last], ...), then the bytes that
+  # aren't UTF-8; each named by its first code point
+  var ivs = [0]
+  for x in points: ivs.push(x)
+  ivs.push(-1)
+  r.points = points
+  var ids: {Str: Int} = {}
+  var cmap: [Int] = []
+  var reps: [Int] = []
+  for cp in ivs:
+    # (an interval holding a CHAR's code point holds nothing else, and no other interval is accepted
+    # by that CHAR: a class of its own)
+    var key = ""
+    if cp >= 0 and char_atom.get(cp, -1) >= 0: key = "c{cp}"
+    else:
+      if cp == 10: key = "n"
+      elif r.asserts and is_word_cp(cp): key = "w"
+      else: key = "o"
+      for a in 0..atom_op.len:
+        if atom_op[a] == CLASS:
+          if in_class(r.classes[atom_a[a]], cp): key += "1"
+          else: key += "0"
+        elif atom_op[a] == ANY:
+          if cp != 10: key += "1"
+          else: key += "0"
+    var id = ids.get(key, -1)
+    if id < 0:
+      id = reps.len
+      ids[key] = id
+      reps.push(cp)
+    cmap.push(id)
+  let nc = reps.len
+  r.cmap = cmap
+  r.nclass = nc
+  var ascii: [Int] = []
+  for c in 0..128: ascii.push(class_of(r, c))
+  r.ascii = ascii
+  var acc = [false] * (atom_op.len * nc)
+  for a in 0..atom_op.len:
+    if atom_op[a] == CHAR: acc[a * nc + class_of(r, atom_a[a])] = true
+    elif atom_op[a] == CLASS:
+      let cl = r.classes[atom_a[a]]
+      for c in 0..nc: acc[a * nc + c] = in_class(cl, reps[c])
+    else:
+      for c in 0..nc: acc[a * nc + c] = reps[c] != 10
+  var acls: [[Int]] = []
+  for a in 0..atom_op.len:
+    var l: [Int] = []
+    for c in 0..nc:
+      if acc[a * nc + c]: l.push(c)
+    acls.push(l)
+  return Alpha(nc, reps, char_atom, cls_atom, any_atom, acc, acls)
 
 # The class of a code point (-1: a byte that isn't UTF-8).
 fn class_of(r: Regex, cp: Int) -> Int:
-  if cp < 0: return r.nclass - 1
+  if cp < 0: return r.cmap[r.cmap.len - 1]
   var lo = 0
   var hi = r.points.len
   while lo < hi:
     let mid = (lo + hi) / 2
     if r.points[mid] <= cp: lo = mid + 1
     else: hi = mid
-  return lo
+  return r.cmap[lo]
 
 # The pattern backwards (no groups: it's only used to find where a match starts).
 fn emit_rev(var prog: [Inst], n: Node) throws:
@@ -1127,24 +1263,87 @@ fn resolve(prog: [Inst], list: [Int], forward: Bool, ctx: Int, sym: Int, word_sy
         resolve(prog, more, forward, ctx, sym, word_sym, nl, end, &out, &seen, &cl)
     else: out.push(pc)
 
+# The states of a DFA being built: state q's thread list is flat[off[q]..off[q + 1]]; they're found
+# by their hash in slots (open addressing: a state's number + 1, 0 for none).
+type Sts:
+  flat: [Int]
+  off: [Int]
+  starting: [Bool]
+  ctxs: [Int]
+  hashes: [Int]
+  slots: [Int]
+
+fn st_hash(l: [Int], start: Bool, ctx: Int) -> Int:
+  var h = ctx * 2 + 1
+  if start: h += 1
+  for x in l: h = (h *% 0x100000001B3) ^ x
+  return h ^ (h >>> 29)
+
+# The state with this thread list, start and context, or -1.
+fn st_find(st: Sts, l: [Int], start: Bool, ctx: Int, h: Int) -> Int:
+  let mask = st.slots.len - 1
+  var i = h & mask
+  while st.slots[i] != 0:
+    let q = st.slots[i] - 1
+    if st.hashes[q] == h and st.starting[q] == start and st.ctxs[q] == ctx and st.off[q + 1] - st.off[q] == l.len:
+      var same = true
+      let o = st.off[q]
+      for k in 0..l.len:
+        if st.flat[o + k] != l[k]:
+          same = false
+          break
+      if same: return q
+    i = (i + 1) & mask
+  return -1
+
+fn st_add(var st: Sts, l: [Int], start: Bool, ctx: Int, h: Int) -> Int:
+  let q = st.starting.len
+  for x in l: st.flat.push(x)
+  st.off.push(st.flat.len)
+  st.starting.push(start)
+  st.ctxs.push(ctx)
+  st.hashes.push(h)
+  if (q + 1) * 2 > st.slots.len:
+    # (half full: twice the slots, every state placed again)
+    var slots = [0] * (st.slots.len * 2)
+    let mask = slots.len - 1
+    for p in 0..q + 1:
+      var i = st.hashes[p] & mask
+      while slots[i] != 0: i = (i + 1) & mask
+      slots[i] = p + 1
+    st.slots = slots
+  else:
+    let mask = st.slots.len - 1
+    var i = h & mask
+    while st.slots[i] != 0: i = (i + 1) & mask
+    st.slots[i] = q + 1
+  return q
+
 # Builds a DFA by following every state reachable from the start states (one per context). forward:
 # a state is an ordered thread list, the context, and whether a new thread still starts at each
 # position (until a match is found, or after the first position when anchored); a match cuts the
 # threads after it, as in the VM. Not forward (the reversed pattern, run from a match's end): nothing
 # is cut, and the search keeps the last position where it accepts. Fails if it would be too big.
-fn build_dfa(r: Regex, prog: [Inst], reps: [Int], forward: Bool, anchored: Bool) -> Dfa throws:
-  let nc = reps.len
+# What a state does before reading a symbol (its threads, assertions decided, and whether it accepts)
+# depends only on the kind of symbol (see kind below), so it's worked out once per kind.
+fn build_dfa(r: Regex, prog: [Inst], al: Alpha, forward: Bool, anchored: Bool) -> Dfa throws:
+  let nc = al.nc
   let nl = nc         # the symbols: the classes, then NL_LAST, then END
   let end = nc + 1
   let nsym = nc + 2
+  let nlc = class_of(r, 10)
   var nctx = 1
   if r.asserts:
     nctx = 3
     if not forward: nctx = 4
-  var lists: [[Int]] = []
-  var starting: [Bool] = []
-  var ctxs: [Int] = []
-  var ids: {Str: Int} = {}
+  # each instruction's atom (-1: it doesn't consume)
+  var pa = [-1] * prog.len
+  for pc in 0..prog.len:
+    let ins = prog[pc]
+    if ins.op == CHAR: pa[pc] = al.char_atom.get(ins.a, -1)
+    elif ins.op == CLASS: pa[pc] = al.cls_atom[ins.a]
+    elif ins.op == ANY: pa[pc] = al.any_atom
+  var st = Sts([], [0], [], [], [], [0] * 64)
   var d = no_dfa()
   var first: [Int] = []
   var seen = [false] * prog.len
@@ -1152,67 +1351,118 @@ fn build_dfa(r: Regex, prog: [Inst], reps: [Int], forward: Bool, anchored: Bool)
   for c in 0..nctx:
     var l: [Int] = []
     if not forward: l = copy_ints(first)
-    let key = state_key(l, forward, c)
-    ids[key] = lists.len
-    d.init.push(lists.len)
-    lists.push(l)
-    starting.push(forward)
-    ctxs.push(c)
+    d.init.push(st_add(&st, l, forward, c, st_hash(l, forward, c)))
   var rmarks = new_marks(prog.len)
   var cmarks = new_marks(prog.len)
-  # (a position's threads and the live ones, kept from one symbol to the next: made new for each, they
-  # were two lists per state and symbol)
+  # (made once and reused: the state's threads, the next state's, and per kind the live threads)
+  var cur: [Int] = []
   var here: [Int] = []
-  var live: [Int] = []
+  var next: [Int] = []
+  var kl: [[Int]] = [[], [], [], []]
+  var kacc = [false, false, false, false]
+  var kdone = [false, false, false, false]
+  # per kind, when it has at most 62 live threads: kmask[kind * nc + class], which of them accept the
+  # class (bit i: the i-th live thread). Classes with the same mask go to the same state, so each mask
+  # is followed once per state: memo_* (the kind, mask and next context of each, and the state).
+  var kmask = [0] * (4 * nc)
+  var memo_k: [Int] = []
+  var memo_m: [Int] = []
+  var memo_c: [Int] = []
+  var memo_id: [Int] = []
   var q = 0
-  while q < lists.len:
-    if (q + 1) * nsym > MAX_DFA_CELLS: fail "too big"
-    d.dead.push(lists[q].len == 0 and not starting[q])
-    d.idle.push(forward and not anchored and lists[q].len == 0 and starting[q])
+  while q < st.starting.len:
+    if (q + 1) * nsym > MAX_DFA_CELLS or q >= MAX_DFA_STATES: fail "too big"
+    let stq = st.starting[q]
+    let ctx = st.ctxs[q]
+    cur.truncate(0)
+    for i in st.off[q]..st.off[q + 1]: cur.push(st.flat[i])
+    d.dead.push(cur.len == 0 and not stq)
+    d.idle.push(forward and not anchored and cur.len == 0 and stq)
     var rounds = 1
     if forward and anchored and q < nctx: rounds = 2   # (the first position, with nothing cut off)
     var uncut_row: [Int] = []
     for round in 0..rounds:
+      for k in 0..4: kdone[k] = false
+      memo_k.truncate(0)
+      memo_m.truncate(0)
+      memo_c.truncate(0)
+      memo_id.truncate(0)
       for sym in 0..nsym:
         var rep_cp = 10
-        if sym < nc: rep_cp = reps[sym]
+        if sym < nc: rep_cp = al.reps[sym]
         let word_sym = sym < nc and is_word_cp(rep_cp)
-        # this position's threads: those carried, then (while starting) a new one at the lowest priority
-        here.truncate(0)
-        rmarks.gen += 1
-        resolve(prog, lists[q], forward, ctxs[q], sym, word_sym, nl, end, &here, &rmarks, &cmarks)
-        if starting[q]: resolve(prog, first, forward, ctxs[q], sym, word_sym, nl, end, &here, &rmarks, &cmarks)
-        var acc = false
-        live.truncate(0)
-        for pc in here:
-          if prog[pc].op == MATCH:
-            acc = true
-            if forward and round == 0: break   # lower-priority threads are cut off
-          else: live.push(pc)
+        # the kind: what assertions can tell apart (all one kind without assertions)
+        var kind = 0
+        if r.asserts:
+          if sym == nl: kind = 1
+          elif word_sym: kind = 2
+          elif sym != end: kind = 3
+        if not kdone[kind]:
+          # this position's threads: those carried, then (while starting) a new one at the lowest
+          # priority; the live ones are those before a match (all but matches, round 1 or backwards)
+          here.truncate(0)
+          rmarks.gen += 1
+          resolve(prog, cur, forward, ctx, sym, word_sym, nl, end, &here, &rmarks, &cmarks)
+          if stq: resolve(prog, first, forward, ctx, sym, word_sym, nl, end, &here, &rmarks, &cmarks)
+          var acc = false
+          kl[kind].truncate(0)
+          for pc in here:
+            if prog[pc].op == MATCH:
+              acc = true
+              if forward and round == 0: break   # lower-priority threads are cut off
+            else: kl[kind].push(pc)
+          kacc[kind] = acc
+          kdone[kind] = true
+          if kl[kind].len <= 62:
+            let base = kind * nc
+            for c in 0..nc: kmask[base + c] = 0
+            for i in 0..kl[kind].len:
+              let a = pa[kl[kind][i]]
+              if a >= 0:
+                for c in al.acls[a]: kmask[base + c] |= 1 << i
+        let acc = kacc[kind]
         if round == 0: d.accept.push(acc)
         if sym == end:
           if round == 0: d.trans.push(-1)
           else: uncut_row.push(-1)
           continue
-        var next: [Int] = []
-        cmarks.gen += 1
-        for pc in live:
-          if accepts(r, prog[pc], rep_cp): closure2(prog, pc + 1, &next, &cmarks)
-        if not forward: next.sort()   # a set: the order doesn't matter
+        var c = sym
+        if sym == nl: c = nlc   # (NL_LAST reads as \n)
         var nctx2 = 0
         if r.asserts:
-          if not forward and ctxs[q] == C_END and rep_cp == 10: nctx2 = C_NLEND
+          if not forward and ctx == C_END and rep_cp == 10: nctx2 = C_NLEND
           elif word_sym: nctx2 = C_WORD
           else: nctx2 = C_OTHER
-        let next_start = forward and not anchored and starting[q] and not acc
-        let key = state_key(next, next_start, nctx2)
-        var id = ids.get(key, -1)
+        let small = kl[kind].len <= 62
+        var m = 0
+        var id = -1
+        if small:
+          m = kmask[kind * nc + c]
+          for j in 0..memo_id.len:
+            if memo_m[j] == m and memo_k[j] == kind and memo_c[j] == nctx2:
+              id = memo_id[j]
+              break
         if id < 0:
-          id = lists.len
-          ids[key] = id
-          lists.push(next)
-          starting.push(next_start)
-          ctxs.push(nctx2)
+          next.truncate(0)
+          cmarks.gen += 1
+          for i in 0..kl[kind].len:
+            let pc = kl[kind][i]
+            var takes = false
+            if small: takes = ((m >> i) & 1) == 1
+            else:
+              let a = pa[pc]
+              takes = a >= 0 and al.acc[a * nc + c]
+            if takes: closure2(prog, pc + 1, &next, &cmarks)
+          if not forward: next.sort()   # a set: the order doesn't matter
+          let next_start = forward and not anchored and stq and not acc
+          let h = st_hash(next, next_start, nctx2)
+          id = st_find(st, next, next_start, nctx2, h)
+          if id < 0: id = st_add(&st, next, next_start, nctx2, h)
+          if small:
+            memo_k.push(kind)
+            memo_m.push(m)
+            memo_c.push(nctx2)
+            memo_id.push(id)
         if round == 0: d.trans.push(id)
         else: uncut_row.push(id)
     if q == 0: d.first_uncut = uncut_row
@@ -1233,29 +1483,25 @@ fn byte_table(r: Regex, var d: Dfa, with_idle: Bool):
   let nst = d.dead.len
   if nst * 128 > 262144: return
   let nsym = r.nclass + 2
+  # (each class's bytes, so that a state's entry for a class is worked out once)
+  var cb: [[Int]] = []
+  for c in 0..r.nclass: cb.push([])
+  for b in 0..128:
+    if b != 10: cb[r.ascii[b]].push(b)
   var bt = [-1] * (nst * 128)
   for st in 0..nst:
     if d.dead[st] or (d.idle[st] and not with_idle): continue
-    for b in 0..128:
-      if b == 10: continue
-      let k = st * nsym + r.ascii[b]
+    let base = st * 128
+    for c in 0..r.nclass:
+      if cb[c].len == 0: continue
+      let k = st * nsym + c
       let nx = d.trans[k]
       if nx < 0: continue
       var x = nx * 4
       if d.idle[nx]: x += 2
       if d.accept[k]: x += 1
-      bt[st * 128 + b] = x
+      for b in cb[c]: bt[base + b] = x
   d.bt = bt
-
-# (built in place: a string per thread and a list of them joined made the key 40% of a compile)
-fn state_key(l: [Int], start: Bool, ctx: Int) -> Str:
-  var key = "{ctx}"
-  if start: key += "s:"
-  else: key += ":"
-  for i in 0..l.len:
-    if i > 0: key += ","
-    key += "{l[i]}"
-  return key
 
 # Where the match the VM would find ends (forward DFA from `from`), or -1 if there's none.
 # skip_first: a match that would end at from (an empty one) doesn't count. stop >= 0: when nothing is
@@ -1551,7 +1797,7 @@ fn byte_rank() -> [Int]:
     54, 103, 159, 143, 131, 125, 139, 92, 132, 55, 81, 56, 82, 83, 57, 151, 146, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72
   ]
 
-fn inner_literal(var r: Regex, tree: Node) throws:
+fn inner_literal(var r: Regex, tree: Node, al: Alpha) throws:
   if r.lead != "" or not r.dfa: return
   var items: [Node] = []
   flat_items(tree, &items)
@@ -1592,10 +1838,7 @@ fn inner_literal(var r: Regex, tree: Node) throws:
     emit_rev(&rprog, items[k])?
     k -= 1
   rprog.push(Inst(MATCH, 0, 0))
-  var reps = [0]
-  for x in r.points: reps.push(x)
-  reps.push(-1)
-  var pre = build_dfa(r, rprog, reps, false, false) else return
+  var pre = build_dfa(r, rprog, al, false, false) else return
   byte_table(r, &pre, false)
   r.pre = pre
   r.inner = best_text

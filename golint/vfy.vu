@@ -1,0 +1,2758 @@
+# The fast path's verifier: whether function bodies (changed, or new functions, since the package
+# last built) certainly compile, given that the rest of the package did. It checks a part of Go
+# that it knows completely, with the go command's rules, on top of tc's types and objects, and
+# answers "" (certainly compiles) or why it isn't sure: anything outside that part, anything tc
+# couldn't type, and every error it finds. An answer other than "" makes the run wait for the go
+# command's build, as without the fast path: being unsure costs time, never output.
+#
+# The part it knows: statements (blocks, :=, =, op=, ++/--, var declarations, if, for, range over
+# slices, arrays, strings, maps and channels, expression switches, return, break and continue
+# without labels, fallthrough, go, defer, sends, expression statements), function literals, and
+# expressions of known, non-generic types: identifiers, literals, selectors (fields, methods,
+# package members), calls, conversions between basic types, the builtins len, cap, append, make,
+# new, delete, copy, panic, print and println, index and slice expressions, type assertions,
+# composite literals, unary and binary operators. Not in it (unsure): labels and goto, select, type
+# switches, generics, constant expressions (an operator on constants only: overflow is the
+# compiler's to find), iota, local types and constants, unsafe, method expressions, range over
+# integers and functions.
+
+import scan
+import ast
+import tc
+from scan import T_INT, T_FLOAT, T_IMAG, T_CHAR, T_STRING, T_DEFINE, T_ASSIGN, T_AND, T_ARROW, T_NOT, T_SUB, T_ADD, T_XOR, T_MUL, T_LAND, T_LOR
+from scan import T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_SHL, T_SHR, T_QUO, T_REM, T_OR, T_ANDNOT, T_INC
+from scan import K_VAR, K_CONST, K_TYPE, K_BREAK, K_CONTINUE, K_FALLTHROUGH, K_IMPORT
+
+type V:
+  pi: Int
+  fi: Int
+  why: Str = ""
+  scopes: [{Str: Int}] = []    # local names -> objects, innermost last
+  decl: [Int] = []             # local variables declared (objects), for "declared and not used"
+  used: {Int: Bool} = {}
+  results: [[Int]] = []        # the result types of the functions being checked, innermost last
+  brk: Int = 0                 # enclosing for/switch statements (in this function)
+  cont: Int = 0                # enclosing for statements
+  known_memo: {Int: Bool} = {}
+
+fn nope(var v: V, why: Str) -> Int:
+  if v.why.len == 0: v.why = why
+  return 0
+
+fn tk(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.k[n]
+
+fn na(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.a[n]
+
+fn nb(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.b[n]
+
+fn nc(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.c[n]
+
+fn nd(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.d[n]
+
+fn nf(g: tc.Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.f[n]
+
+fn name(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]]
+
+fn items(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+fn unparen(g: tc.Prog, pi: Int, n: Int) -> Int:
+  var x = n
+  while x > 0 and g.pk[pi].t.k[x] == ast.N_PAREN: x = g.pk[pi].t.a[x]
+  return x
+
+fn tstr(var g: tc.Prog, fs: Fs, t: Int) -> Str:
+  if t <= 0: return "?"
+  return tc.type_str(&g, fs, t, "")
+
+fn exported(s: Str) -> Bool:
+  return s.len > 0 and s[0] >= 'A' and s[0] <= 'Z'
+
+# ---- types
+
+fn under(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  return tc.under(&g, fs, t)
+
+fn ta_u(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = under(&g, fs, t)
+  if u <= 0: return 0
+  return g.ta[u]
+
+fn tb_u(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = under(&g, fs, t)
+  if u <= 0: return 0
+  return g.tb[u]
+
+fn under_ta(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  if t <= 0: return 0
+  let e = g.ta[t]
+  return under(&g, fs, e)
+
+fn under_ta_u(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let e = ta_u(&g, fs, t)
+  return under(&g, fs, e)
+
+fn kind_ta_u(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = under_ta_u(&g, fs, t)
+  return kind_of(g, u)
+
+fn kind_ta(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = under_ta(&g, fs, t)
+  return kind_of(g, u)
+
+fn kind_of(g: tc.Prog, u: Int) -> Int:
+  if u <= 0: return 0
+  return g.tk[u]
+
+fn ukind(var g: tc.Prog, fs: Fs, t: Int) -> Int:
+  let u = under(&g, fs, t)
+  if u <= 0: return 0
+  return g.tk[u]
+
+# A type the verifier knows all about: no type parameters, no instantiated generic types, no
+# constraint interfaces, no unsafe.Pointer, no untyped kinds (those are checked as constants).
+fn known(var g: tc.Prog, fs: Fs, var v: V, t: Int) -> Bool:
+  if t <= 0: return false
+  if t in v.known_memo: return v.known_memo[t]
+  v.known_memo[t] = false
+  # (and small: cmd/compile's limits (a channel's element over 64 KB, a map's, a stack frame over
+  # 1 GB) aren't go/types'; every type a checked body mentions stays under 64 KB)
+  let r = known1(&g, fs, &v, t) and size_bound(&g, fs, t, 0) <= 65536
+  v.known_memo[t] = r
+  return r
+
+# An upper bound of type t's size in bytes (alignment included), 1 << 40 when unknown
+fn size_bound(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  let big = 1 << 40
+  if t <= 0 or depth > 50: return big
+  let k = g.tk[t]
+  if k == tc.TY_BASIC: return 16
+  if k == tc.TY_NAMED:
+    let u = under(&g, fs, t)
+    if u <= 0 or u == t: return big
+    return size_bound(&g, fs, u, depth + 1)
+  if k == tc.TY_PTR or k == tc.TY_MAP or k == tc.TY_CHAN or k == tc.TY_FUNC: return 8
+  if k == tc.TY_SLICE: return 24
+  if k == tc.TY_IFACE: return 16
+  if k == tc.TY_ARRAY:
+    let n = g.tb[t]
+    if n < 0 or n > big: return big
+    if n == 0: return 0
+    let e = size_bound(&g, fs, g.ta[t], depth + 1)
+    if e >= big or e > big / n: return big
+    return n * e
+  if k == tc.TY_STRUCT or k == tc.TY_TUPLE:
+    var sum = 0
+    for f in tc.tlist(g, t):
+      let ft = (tc.obj_type(&g, fs, f) if k == tc.TY_STRUCT else f)
+      let e = size_bound(&g, fs, ft, depth + 1)
+      if e >= big: return big
+      sum += e + 8
+      if sum >= big: return big
+    return sum + 8
+  return big
+
+fn known1(var g: tc.Prog, fs: Fs, var v: V, t: Int) -> Bool:
+  let k = g.tk[t]
+  if k == tc.TY_BASIC: return t >= tc.B_BOOL and t <= tc.B_STRING and t != tc.B_UNSAFEPTR
+  if k == tc.TY_NAMED:
+    if tc.tlist(g, t).len > 0: return false
+    let o = g.ta[t]
+    if o < 0 or o in g.otp: return false
+    let u = under(&g, fs, t)
+    if u <= 0: return false
+    if g.tk[u] == tc.TY_IFACE: return iface_plain(&g, fs, u, 0)
+    return g.tk[u] != tc.TY_TPARAM and g.tk[u] != tc.TY_UNION and not (u == tc.B_UNSAFEPTR)
+  if k == tc.TY_PTR or k == tc.TY_SLICE: return known(&g, fs, &v, g.ta[t])
+  if k == tc.TY_ARRAY: return g.tb[t] >= 0 and known(&g, fs, &v, g.ta[t])
+  if k == tc.TY_MAP: return known(&g, fs, &v, g.ta[t]) and known(&g, fs, &v, g.tb[t]) and comparable(&g, fs, g.ta[t])
+  if k == tc.TY_CHAN: return known(&g, fs, &v, g.ta[t])
+  if k == tc.TY_FUNC:
+    for p in tc.tlist(g, g.ta[t]):
+      if not known(&g, fs, &v, p): return false
+    for r in tc.tlist(g, g.tb[t]):
+      if not known(&g, fs, &v, r): return false
+    return true
+  if k == tc.TY_TUPLE:
+    for p in tc.tlist(g, t):
+      if not known(&g, fs, &v, p): return false
+    return true
+  if k == tc.TY_STRUCT:
+    for f in tc.tlist(g, t):
+      let ft = tc.obj_type(&g, fs, f)
+      if not known(&g, fs, &v, ft): return false
+    return true
+  if k == tc.TY_IFACE: return iface_plain(&g, fs, t, 0)
+  return false
+
+# An interface of methods only (embedded interfaces too), not a constraint
+fn iface_plain(var g: tc.Prog, fs: Fs, u: Int, depth: Int) -> Bool:
+  if depth > 10: return false
+  let emb = g.tb[u]
+  if emb > 0:
+    for e in tc.tlist(g, emb):
+      let eu = under(&g, fs, e)
+      if eu <= 0 or g.tk[eu] != tc.TY_IFACE: return false
+      if not iface_plain(&g, fs, eu, depth + 1): return false
+  return true
+
+fn is_int(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  return u >= tc.B_INT and u <= tc.B_UINTPTR
+
+fn is_unsigned(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  return u >= tc.B_UINT and u <= tc.B_UINTPTR
+
+fn is_float(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  return u == tc.B_FLOAT32 or u == tc.B_FLOAT64
+
+fn is_complex(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  return u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128
+
+fn is_numeric(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return is_int(&g, fs, t) or is_float(&g, fs, t) or is_complex(&g, fs, t)
+
+fn is_string(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return under(&g, fs, t) == tc.B_STRING
+
+fn is_bool(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return under(&g, fs, t) == tc.B_BOOL
+
+fn is_iface(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return ukind(&g, fs, t) == tc.TY_IFACE
+
+fn is_named(g: tc.Prog, t: Int) -> Bool:
+  return t > 0 and (g.tk[t] == tc.TY_NAMED or g.tk[t] == tc.TY_BASIC)
+
+# An interface with no methods (any, interface{})
+fn empty_iface(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE: return false
+  if tc.tlist(g, u).len > 0: return false
+  let emb = g.tb[u]
+  if emb > 0:
+    for e in tc.tlist(g, emb):
+      if not empty_iface(&g, fs, e): return false
+  return true
+
+# Comparable with == (only the kinds whose rule is simple: others are "no", which makes the caller
+# unsure)
+fn comparable(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let u = under(&g, fs, t)
+  if u <= 0: return false
+  let k = g.tk[u]
+  if k == tc.TY_BASIC: return u >= tc.B_BOOL and u <= tc.B_STRING and u != tc.B_UNSAFEPTR
+  return k == tc.TY_PTR or k == tc.TY_CHAN or k == tc.TY_IFACE
+
+fn ordered(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  return is_int(&g, fs, t) or is_float(&g, fs, t) or is_string(&g, fs, t)
+
+fn nilable(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
+  let k = ukind(&g, fs, t)
+  return k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_MAP or k == tc.TY_CHAN or k == tc.TY_FUNC or k == tc.TY_IFACE
+
+# ---- constants
+
+# Whether n is a constant expression (the spec's): literals, constants, operators on constants,
+# conversions of constants, len and cap of constant strings and of arrays without calls or receives
+fn is_const(var g: tc.Prog, fs: Fs, var v: V, n0: Int) -> Bool:
+  let pi = v.pi
+  let n = unparen(g, pi, n0)
+  let k = tk(g, pi, n)
+  if k == ast.N_BASICLIT: return true
+  if k == ast.N_IDENT:
+    let o = g.pk[pi].use[n]
+    return o >= 0 and g.ok[o] == tc.O_CONST
+  if k == ast.N_SELECTOR:
+    let o = g.pk[pi].sobj.get(n, -1)
+    return o >= 0 and g.pk[pi].skind.get(n, 0) == tc.S_PKG and g.ok[o] == tc.O_CONST
+  if k == ast.N_UNARY: return nf(g, pi, n) != T_ARROW and nf(g, pi, n) != T_AND and is_const(&g, fs, &v, na(g, pi, n))
+  if k == ast.N_BINARY: return is_const(&g, fs, &v, na(g, pi, n)) and is_const(&g, fs, &v, nb(g, pi, n))
+  if k == ast.N_CALL:
+    let f = unparen(g, pi, na(g, pi, n))
+    let args = items(g, pi, nb(g, pi, n))
+    if g.pk[pi].emd[f] == tc.M_TYPE:
+      # (into a basic type only: []byte("x") or any(1) isn't constant)
+      let ct = g.pk[pi].ety[f]
+      let cu = under(&g, fs, ct)
+      return args.len == 1 and cu > 0 and g.tk[cu] == tc.TY_BASIC and is_const(&g, fs, &v, args[0])
+    if g.pk[pi].emd[f] == tc.M_BUILTIN and tk(g, pi, f) == ast.N_IDENT:
+      let bn = name(g, pi, f)
+      if (bn == "len" or bn == "cap") and args.len == 1:
+        let at = g.pk[pi].ety[args[0]]
+        if at > 0 and is_string(&g, fs, at): return is_const(&g, fs, &v, args[0])
+        let ak = ukind(&g, fs, at)
+        var arr = ak == tc.TY_ARRAY
+        if ak == tc.TY_PTR: arr = kind_ta_u(&g, fs, at) == tc.TY_ARRAY
+        # (a function literal inside: the verifier doesn't tell; said constant, it isn't evaluated)
+        if arr: return not dynamic(g, pi, args[0])
+      # (other builtins on constants: complex, real, imag: constant, never evaluated)
+      if bn == "complex" or bn == "real" or bn == "imag": return true
+  return false
+
+# Whether expression n has a call that isn't a conversion or a builtin len or cap, or a receive
+# (len(a) isn't constant then); a function literal doesn't count (is_const then says constant,
+# and cval refuses to evaluate it)
+fn dynamic(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  if n <= 0: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_FUNCLIT: return false
+  if k == ast.N_UNARY and g.pk[pi].t.f[n] == T_ARROW: return true
+  if k == ast.N_CALL:
+    let f = unparen(g, pi, g.pk[pi].t.a[n])
+    if g.pk[pi].emd[f] != tc.M_TYPE and g.pk[pi].emd[f] != tc.M_BUILTIN: return true
+    if g.pk[pi].emd[f] == tc.M_BUILTIN:
+      let bn = name(g, pi, f)
+      if bn != "len" and bn != "cap": return true
+  if k == ast.N_LIST:
+    for x in ast.items(g.pk[pi].t, n):
+      if dynamic(g, pi, x): return true
+    return false
+  if k == ast.N_IDENT or k == ast.N_BASICLIT: return false
+  for c in [g.pk[pi].t.a[n], g.pk[pi].t.b[n], g.pk[pi].t.c[n], g.pk[pi].t.d[n]]:
+    if c > 0 and dynamic(g, pi, c): return true
+  return false
+
+# A constant's value: k 1 integer (i), 2 string (s), 4 bool (i), 3 a float (no value); 0 when the
+# verifier can't work it out (the caller is then unsure)
+type CV:
+  k: Int
+  i: Int = 0
+  s: Str = ""
+
+fn cv0() -> CV:
+  return CV(0)
+
+fn lit_ok(lit: Str) -> Bool:
+  return not (lit.find("_") >= 0 or lit.startswith("0b") or lit.startswith("0B") or lit.startswith("0o") or lit.startswith("0O"))
+
+# The value of constant expression n of the target package, checked: a typed integer result must
+# fit its type (the compiler's "constant overflows")
+fn cval(var g: tc.Prog, fs: Fs, var v: V, n0: Int) -> CV:
+  let pi = v.pi
+  let n = unparen(g, pi, n0)
+  let k = tk(g, pi, n)
+  let t = g.pk[pi].ety[n]
+  if t <= 0: return cv0()
+  var r = cv0()
+  if k == ast.N_BASICLIT:
+    let lit = name(g, pi, n)
+    let f = nf(g, pi, n)
+    if f == T_INT:
+      if not lit_ok(lit): return cv0()
+      let c = tc.parse_int_lit(lit)
+      if c.k != 1: return cv0()
+      r = CV(1, c.i)
+    elif f == T_CHAR:
+      if lit.len < 3: return cv0()
+      r = CV(1, tc.rune_value(lit))
+    elif f == T_STRING: r = CV(2, 0, tc.unquote(lit))
+    elif f == T_FLOAT: r = CV(3)
+    else: return cv0()
+  elif k == ast.N_IDENT or k == ast.N_SELECTOR:
+    var o = -1
+    if k == ast.N_IDENT: o = g.pk[pi].use[n]
+    elif g.pk[pi].skind.get(n, 0) == tc.S_PKG: o = g.pk[pi].sobj.get(n, -1)
+    if o < 0 or g.ok[o] != tc.O_CONST: return cv0()
+    if g.opkg[o] < 0:
+      if g.oname[o] == "true": return CV(4, 1)
+      if g.oname[o] == "false": return CV(4, 0)
+      return cv0()
+    if not trusted_const(g, o, 0): return cv0()
+    let c = tc.obj_const(&g, fs, o)
+    if c.k == 1 or c.k == 4: r = CV(c.k, c.i)
+    elif c.k == 2: r = CV(2, 0, c.s + "")
+    elif c.k == 3: r = CV(3)
+    else: return cv0()
+  elif k == ast.N_UNARY:
+    let x = cval(&g, fs, &v, na(g, pi, n))
+    let op = nf(g, pi, n)
+    if x.k == 1:
+      if op == T_SUB:
+        if x.i < -4611686018427387904: return cv0()
+        r = CV(1, 0 - x.i)
+      elif op == T_ADD: r = CV(1, x.i)
+      elif op == T_XOR:
+        # (^x of a typed unsigned constant is masked to its size: not worked out here)
+        if not tc.is_untyped(t) and is_unsigned(&g, fs, t): return cv0()
+        r = CV(1, -1 - x.i)
+      else: return cv0()
+    elif x.k == 4 and op == T_NOT: r = CV(4, 1 - x.i)
+    elif x.k == 3 and (op == T_SUB or op == T_ADD): r = CV(3)
+    else: return cv0()
+  elif k == ast.N_BINARY:
+    let a = cval(&g, fs, &v, na(g, pi, n))
+    if a.k == 0: return a
+    let b = cval(&g, fs, &v, nb(g, pi, n))
+    if b.k == 0: return b
+    let op = nf(g, pi, n)
+    if a.k == 2 and b.k == 2:
+      if op == T_ADD: r = CV(2, 0, a.s + b.s)
+      elif op == T_EQL: r = CV(4, (1 if a.s == b.s else 0))
+      elif op == T_NEQ: r = CV(4, (1 if a.s != b.s else 0))
+      elif op == T_LSS: r = CV(4, (1 if a.s < b.s else 0))
+      elif op == T_GTR: r = CV(4, (1 if a.s > b.s else 0))
+      elif op == T_LEQ: r = CV(4, (1 if a.s <= b.s else 0))
+      elif op == T_GEQ: r = CV(4, (1 if a.s >= b.s else 0))
+      else: return cv0()
+    elif a.k == 4 and b.k == 4:
+      if op == T_LAND: r = CV(4, a.i * b.i)
+      elif op == T_LOR: r = CV(4, (1 if a.i + b.i > 0 else 0))
+      elif op == T_EQL: r = CV(4, (1 if a.i == b.i else 0))
+      elif op == T_NEQ: r = CV(4, (1 if a.i != b.i else 0))
+      else: return cv0()
+    elif a.k == 1 and b.k == 1:
+      if (op == T_SHR or op == T_SHL) and b.i < 0: return cv0()
+      let c = tc.int_op(op, a.i, b.i)
+      if c.k == 1: r = CV(1, c.i)
+      elif c.k == 4: r = CV(4, c.i)
+      else: return cv0()
+    else: return cv0()
+  elif k == ast.N_CALL:
+    let f = unparen(g, pi, na(g, pi, n))
+    let args = items(g, pi, nb(g, pi, n))
+    if args.len != 1: return cv0()
+    if g.pk[pi].emd[f] == tc.M_TYPE:
+      let x = cval(&g, fs, &v, args[0])
+      if x.k == 0: return x
+      if is_int(&g, fs, t):
+        if x.k != 1: return cv0()
+        r = CV(1, x.i)
+      elif is_float(&g, fs, t):
+        if x.k != 1 and x.k != 3: return cv0()
+        r = CV(3)
+      elif is_string(&g, fs, t):
+        if x.k == 2: r = CV(2, 0, x.s + "")
+        elif x.k == 1:
+          if x.i < 0 or x.i > 1114111 or (x.i >= 55296 and x.i <= 57343): r = CV(2, 0, chr(65533))
+          else: r = CV(2, 0, chr(x.i))
+        else: return cv0()
+      elif is_bool(&g, fs, t):
+        if x.k != 4: return cv0()
+        r = CV(4, x.i)
+      else: return cv0()
+    elif g.pk[pi].emd[f] == tc.M_BUILTIN and tk(g, pi, f) == ast.N_IDENT:
+      let bn = name(g, pi, f)
+      if bn != "len" and bn != "cap": return cv0()
+      let at = g.pk[pi].ety[args[0]]
+      if at > 0 and is_string(&g, fs, at):
+        if bn != "len": return cv0()
+        let x = cval(&g, fs, &v, args[0])
+        if x.k != 2: return cv0()
+        r = CV(1, x.s.len)
+      else:
+        var u = under(&g, fs, at)
+        if u > 0 and g.tk[u] == tc.TY_PTR: u = under_ta(&g, fs, u)
+        if u <= 0 or g.tk[u] != tc.TY_ARRAY or dynamic(g, pi, args[0]): return cv0()
+        if contains_funclit(g, pi, args[0]): return cv0()
+        r = CV(1, g.tb[u])
+    else: return cv0()
+  else: return cv0()
+  # a typed result fits its type
+  if r.k == 1 and not tc.is_untyped(t):
+    let u = under(&g, fs, t)
+    if u >= tc.B_INT and u <= tc.B_UINTPTR:
+      if not fits(u, r.i): return cv0()
+    elif u == tc.B_FLOAT32 or u == tc.B_FLOAT64: r = CV(3)
+    elif u != tc.B_STRING: return cv0()
+  return r
+
+fn contains_funclit(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  if n <= 0: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_FUNCLIT: return true
+  if k == ast.N_LIST:
+    for x in ast.items(g.pk[pi].t, n):
+      if contains_funclit(g, pi, x): return true
+    return false
+  if k == ast.N_IDENT or k == ast.N_BASICLIT: return false
+  for c in [g.pk[pi].t.a[n], g.pk[pi].t.b[n], g.pk[pi].t.c[n], g.pk[pi].t.d[n]]:
+    if c > 0 and contains_funclit(g, pi, c): return true
+  return false
+
+# A named constant whose value tc works out the way Go does: its declaration's expression (or the
+# one it repeats) made of literals, other such constants, iota, parentheses, and the operators
+# tc.int_op computes exactly (no ^, no conversions)
+fn trusted_const(g: tc.Prog, o: Int, depth: Int) -> Bool:
+  if depth > 20: return false
+  let p = g.opkg[o]
+  let d = g.odecl[o]
+  if p < 0 or d < 0 or g.pk[p].t.k[d] != ast.N_VALUESPEC: return false
+  var vals = g.pk[p].t.c[d]
+  if vals < 0:
+    let prev = tc.prev_const_spec(g, p, d)
+    if prev < 0: return false
+    vals = g.pk[p].t.c[prev]
+  if vals < 0: return false
+  let vs = ast.items(g.pk[p].t, vals)
+  let idx = g.oaux[o]
+  if idx < 0 or idx >= vs.len: return false
+  return trusted_expr(g, p, vs[idx], depth)
+
+fn trusted_expr(g: tc.Prog, p: Int, e: Int, depth: Int) -> Bool:
+  if e <= 0 or depth > 20: return false
+  let k = g.pk[p].t.k[e]
+  if k == ast.N_BASICLIT:
+    let f = g.pk[p].t.f[e]
+    if f == T_INT: return lit_ok(g.pk[p].t.names[g.pk[p].t.s[e]])
+    return f == T_STRING or f == T_CHAR
+  if k == ast.N_PAREN: return trusted_expr(g, p, g.pk[p].t.a[e], depth)
+  if k == ast.N_UNARY: return g.pk[p].t.f[e] == T_SUB and trusted_expr(g, p, g.pk[p].t.a[e], depth)
+  if k == ast.N_BINARY:
+    let op = g.pk[p].t.f[e]
+    if not (op == T_ADD or op == T_SUB or op == T_MUL or op == T_QUO or op == T_REM or op == T_SHL or op == T_SHR or op == T_AND or op == T_OR): return false
+    return trusted_expr(g, p, g.pk[p].t.a[e], depth) and trusted_expr(g, p, g.pk[p].t.b[e], depth)
+  if k == ast.N_IDENT:
+    if g.pk[p].t.names[g.pk[p].t.s[e]] == "iota": return true
+    if e >= g.pk[p].use.len: return false
+    let o = g.pk[p].use[e]
+    if o < 0 or g.ok[o] != tc.O_CONST: return false
+    return trusted_const(g, o, depth + 1)
+  if k == ast.N_SELECTOR:
+    let o = g.pk[p].sobj.get(e, -1)
+    if o < 0 or g.ok[o] != tc.O_CONST: return false
+    return trusted_const(g, o, depth + 1)
+  return false
+
+# The value of an integer constant node n: [1, value] or [0] (not an integer constant the
+# verifier works out)
+fn int_value(var g: tc.Prog, fs: Fs, var v: V, n: Int) -> [Int]:
+  let c = cval(&g, fs, &v, n)
+  if c.k == 1: return [1, c.i]
+  return [0]
+
+fn fits(u: Int, x: Int) -> Bool:
+  if u == tc.B_INT8: return x >= -128 and x <= 127
+  if u == tc.B_INT16: return x >= -32768 and x <= 32767
+  if u == tc.B_INT32: return x >= -2147483648 and x <= 2147483647
+  if u == tc.B_INT or u == tc.B_INT64: return true
+  if u == tc.B_UINT8: return x >= 0 and x <= 255
+  if u == tc.B_UINT16: return x >= 0 and x <= 65535
+  if u == tc.B_UINT32: return x >= 0 and x <= 4294967295
+  if u == tc.B_UINT or u == tc.B_UINT64 or u == tc.B_UINTPTR: return x >= 0
+  return false
+
+# A float literal the verifier reads as representable in any float type: decimal, no exponent,
+# short (its value is below float32's largest)
+fn plain_float(lit: Str) -> Bool:
+  if lit.len > 30: return false
+  for i in 0..lit.len:
+    let c = lit[i]
+    if not ((c >= '0' and c <= '9') or c == '.'): return false
+  return true
+
+fn float_lit(var g: tc.Prog, var v: V, n0: Int) -> Bool:
+  let pi = v.pi
+  var n = unparen(g, pi, n0)
+  if tk(g, pi, n) == ast.N_UNARY and nf(g, pi, n) == T_SUB: n = unparen(g, pi, na(g, pi, n))
+  if tk(g, pi, n) == ast.N_BASICLIT and nf(g, pi, n) == T_FLOAT: return plain_float(name(g, pi, n))
+  return false
+
+# Whether untyped constant n (of untyped type ut) converts implicitly to type t
+fn const_to(var g: tc.Prog, fs: Fs, var v: V, n: Int, ut: Int, t: Int) -> Bool:
+  if ut == tc.B_UNIL: return nilable(&g, fs, t) and not (under(&g, fs, t) == tc.B_UNSAFEPTR)
+  let u = under(&g, fs, t)
+  if u <= 0: return false
+  if g.tk[u] == tc.TY_IFACE:
+    # (its default type: interfaces without methods only)
+    return empty_iface(&g, fs, t) and is_const(&g, fs, &v, n) and simple_const(&g, fs, &v, n, ut)
+  if ut == tc.B_UBOOL: return u == tc.B_BOOL
+  if ut == tc.B_USTRING: return u == tc.B_STRING and is_const(&g, fs, &v, n)
+  if ut == tc.B_UINT_ or ut == tc.B_URUNE:
+    let x = int_value(&g, fs, &v, n)
+    if x[0] != 1: return false
+    if u >= tc.B_INT and u <= tc.B_UINTPTR: return fits(u, x[1])
+    if u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128: return x[1] > -4294967296 and x[1] < 4294967296
+    return false
+  if ut == tc.B_UFLOAT:
+    if u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128: return float_lit(&g, &v, n)
+    return false
+  return false
+
+# An untyped constant whose default type the verifier knows it takes (for an interface)
+fn simple_const(var g: tc.Prog, fs: Fs, var v: V, n: Int, ut: Int) -> Bool:
+  if ut == tc.B_UBOOL or ut == tc.B_USTRING: return true
+  if ut == tc.B_UINT_ or ut == tc.B_URUNE:
+    let x = int_value(&g, fs, &v, n)
+    return x[0] == 1 and x[1] > -2147483648 and x[1] < 2147483647
+  if ut == tc.B_UFLOAT: return float_lit(&g, &v, n)
+  return false
+
+# ---- assignability
+
+# Whether a value of type vt (expression n, -1 when it's not one: a call's several results)
+# can be assigned to type t
+fn assignable(var g: tc.Prog, fs: Fs, var v: V, n: Int, vt: Int, t: Int) -> Bool:
+  if not known(&g, fs, &v, t): return false
+  if tc.is_untyped(vt):
+    if n < 0: return false
+    return const_to(&g, fs, &v, n, vt, t)
+  if not known(&g, fs, &v, vt): return false
+  if vt == t: return true
+  let vu = under(&g, fs, vt)
+  let tu = under(&g, fs, t)
+  if vu <= 0 or tu <= 0: return false
+  # (identical underlying types, one of them not a defined type)
+  if vu == tu and (not is_named(g, vt) or not is_named(g, t)) and g.tk[tu] != tc.TY_IFACE: return true
+  if g.tk[tu] == tc.TY_IFACE:
+    if empty_iface(&g, fs, t): return true
+    return implements(&g, fs, &v, vt, t)
+  return false
+
+# The methods of interface type t (its own and its embedded interfaces'), or [-1] when unsure
+fn iface_methods(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> [Int]:
+  let u = under(&g, fs, t)
+  if u <= 0 or g.tk[u] != tc.TY_IFACE or depth > 10: return [-1]
+  var out: [Int] = []
+  for m in tc.tlist(g, u): out.push(m)
+  let emb = g.tb[u]
+  if emb > 0:
+    for e in tc.tlist(g, emb):
+      let ms = iface_methods(&g, fs, e, depth + 1)
+      if ms.len == 1 and ms[0] == -1: return [-1]
+      for m in ms: out.push(m)
+  return out
+
+# Whether vt implements interface t: each method of t in vt's method set, with an identical
+# signature (the same type in tc's table)
+fn implements(var g: tc.Prog, fs: Fs, var v: V, vt: Int, t: Int) -> Bool:
+  let ms = iface_methods(&g, fs, t, 0)
+  if ms.len == 1 and ms[0] == -1: return false
+  let viface = is_iface(&g, fs, vt)
+  var vms: [Int] = []
+  if viface:
+    vms = iface_methods(&g, fs, vt, 0)
+    if vms.len == 1 and vms[0] == -1: return false
+  for m in ms:
+    let nm = g.oname[m] + ""
+    let want = tc.obj_type(&g, fs, m)
+    if want <= 0: return false
+    if viface:
+      var hit = -1
+      for x in vms:
+        if g.oname[x] == nm: hit = x
+      if hit < 0 or tc.obj_type(&g, fs, hit) != want: return false
+      # (an unexported method is its package's)
+      if not exported(nm) and g.opkg[hit] != g.opkg[m]: return false
+      continue
+    let r = tc.lookup_fm(&g, fs, vt, nm)
+    if r.len < 3 or r[2] != tc.S_METHOD: return false
+    if not exported(nm) and g.opkg[r[0]] != g.opkg[m]: return false
+    if r[1] != want: return false
+    # (an interface's method on a value that isn't an interface: only promoted through an embedded
+    # interface field, never through a pointer to an interface)
+    if r[0] in g.mowner and r.len == 3: return false
+    var pr = ptr_recv(&g, r[0])
+    if pr < 0 and r[0] in g.mowner: pr = 0
+    if pr < 0: return false
+    var via_ptr = false
+    for i in 3..r.len:
+      let et = tc.obj_type(&g, fs, r[i])
+      if et > 0 and g.tk[et] == tc.TY_PTR: via_ptr = true
+      elif et <= 0 or g.tk[et] != tc.TY_NAMED: return false
+    if pr == 1 and g.tk[vt] != tc.TY_PTR and not via_ptr: return false
+    if g.tk[vt] == tc.TY_NAMED and ukind(&g, fs, vt) == tc.TY_PTR: return false
+  return true
+
+# Whether method m has a pointer receiver: 1 yes, 0 no, -1 unknown
+fn ptr_recv(var g: tc.Prog, m: Int) -> Int:
+  let p = g.opkg[m]
+  let d = g.odecl[m]
+  if p < 0 or d < 0 or g.pk[p].t.k[d] != ast.N_FUNCDECL: return -1
+  let recv = g.pk[p].t.a[d]
+  if recv < 0: return -1
+  let fl = ast.items(g.pk[p].t, recv)
+  if fl.len != 1: return -1
+  var rt = g.pk[p].t.b[fl[0]]
+  while rt > 0 and g.pk[p].t.k[rt] == ast.N_PAREN: rt = g.pk[p].t.a[rt]
+  if rt <= 0: return -1
+  if g.pk[p].t.k[rt] == ast.N_STAR: return 1
+  if g.pk[p].t.k[rt] == ast.N_IDENT: return 0
+  return -1
+
+# ---- scopes and uses
+
+fn push(var v: V):
+  v.scopes.push({})
+
+fn pop(var v: V):
+  let _ = v.scopes.pop()
+
+fn local(v: V, nm: Str) -> Int:
+  var i = v.scopes.len - 1
+  while i >= 0:
+    let o = v.scopes[i].get(nm, -1)
+    if o >= 0: return o
+    i -= 1
+  return -1
+
+# Declares local variable identifier id (tc's object for it must be new, and declared there)
+fn declare(var g: tc.Prog, var v: V, id: Int, track: Bool) -> Int:
+  let pi = v.pi
+  let nm = name(g, pi, id) + ""
+  let o = g.pk[pi].use[id]
+  if nm == "_": return 1
+  if o < 0 or g.onode[o] != id or g.ok[o] != tc.O_VAR: return nope(&v, "declaration {nm} not tc's")
+  let top = v.scopes.len - 1
+  if nm in v.scopes[top]: return nope(&v, "{nm} redeclared")
+  v.scopes[top][nm] = o
+  if track: v.decl.push(o)
+  return 1
+
+# The object identifier n refers to, checked against the verifier's own scopes
+fn ref(var g: tc.Prog, fs: Fs, var v: V, n: Int) -> Int:
+  let pi = v.pi
+  let nm = name(g, pi, n) + ""
+  if nm == "_": return nope(&v, "_ used as a value") - 1
+  let o = g.pk[pi].use[n]
+  let lo = local(v, nm)
+  if lo >= 0:
+    if o != lo: return nope(&v, "{nm}: tc's object differs") - 1
+    return o
+  if o < 0: return nope(&v, "{nm} undefined") - 1
+  # (not a local: one of the package's, an import's or the universe's)
+  if g.opkg[o] == pi and tc.scope_get(&g, fs, pi, nm) != o: return nope(&v, "{nm}: a local outside the scopes") - 1
+  return o
+
+# ---- expressions
+
+# The type of expression n used as a value (a single value; untyped kinds for constants), 0 when
+# unsure. Marks the local variables it reads as used.
+fn value(var g: tc.Prog, fs: Fs, var v: V, n: Int) -> Int:
+  let t = expr(&g, fs, &v, n)
+  if t <= 0: return 0
+  if g.tk[t] == tc.TY_TUPLE: return nope(&v, "several values where one is wanted")
+  return t
+
+fn expr(var g: tc.Prog, fs: Fs, var v: V, n: Int) -> Int:
+  if v.why.len > 0: return 0
+  let pi = v.pi
+  if n <= 0: return nope(&v, "no expression")
+  let t = g.pk[pi].ety[n]
+  if t <= 0: return nope(&v, "untyped by tc: node {n}")
+  let md = g.pk[pi].emd[n]
+  let k = tk(g, pi, n)
+  if md == tc.M_TYPE or md == tc.M_PKG or md == tc.M_BUILTIN: return nope(&v, "not a value")
+  if k == ast.N_PAREN:
+    let x = expr(&g, fs, &v, na(g, pi, n))
+    if x != t: return nope(&v, "paren type")
+    return t
+  if k == ast.N_IDENT:
+    let o = ref(&g, fs, &v, n)
+    if o < 0: return 0
+    let ok = g.ok[o]
+    if ok == tc.O_VAR:
+      v.used[o] = true
+      if not known(&g, fs, &v, t): return nope(&v, "type of {name(g, pi, n)}")
+      if tc.obj_type(&g, fs, o) != t: return nope(&v, "var type")
+      return t
+    if ok == tc.O_NIL: return (t if t == tc.B_UNIL else nope(&v, "nil type"))
+    if ok == tc.O_CONST:
+      if g.oname[o] == "iota": return nope(&v, "iota")
+      if tc.is_untyped(t): return t
+      if not known(&g, fs, &v, t): return nope(&v, "const type")
+      return t
+    if ok == tc.O_FUNC:
+      if o in g.otp: return nope(&v, "generic function")
+      if g.pk[pi].t.names[g.pk[pi].t.s[n]] == "init" and g.opkg[o] == pi: return nope(&v, "init referenced")
+      if not known(&g, fs, &v, t): return nope(&v, "func type")
+      return t
+    return nope(&v, "identifier kind")
+  if k == ast.N_BASICLIT:
+    let f = nf(g, pi, n)
+    let lit = name(g, pi, n)
+    if f == T_INT:
+      if int_value(&g, fs, &v, n)[0] != 1: return nope(&v, "integer literal")
+      return t
+    if f == T_FLOAT: return (t if plain_float(lit) else nope(&v, "float literal"))
+    if f == T_STRING: return t
+    if f == T_CHAR: return (t if int_value(&g, fs, &v, n)[0] == 1 else nope(&v, "rune literal"))
+    return nope(&v, "literal")
+  if k == ast.N_FUNCLIT: return func_lit(&g, fs, &v, n, t)
+  if k == ast.N_SELECTOR: return selector(&g, fs, &v, n, t)
+  if k == ast.N_CALL: return call(&g, fs, &v, n, t)
+  if k == ast.N_INDEX: return index(&g, fs, &v, n, t)
+  if k == ast.N_SLICE: return slice_expr(&g, fs, &v, n, t)
+  if k == ast.N_STAR:
+    let x = value(&g, fs, &v, na(g, pi, n))
+    if x <= 0: return 0
+    if tc.is_untyped(x) or ukind(&g, fs, x) != tc.TY_PTR: return nope(&v, "* of a non-pointer")
+    let e = ta_u(&g, fs, x)
+    if e != t or not known(&g, fs, &v, t): return nope(&v, "* type")
+    return t
+  if k == ast.N_UNARY: return unary(&g, fs, &v, n, t)
+  if k == ast.N_BINARY: return binary(&g, fs, &v, n, t)
+  if k == ast.N_TYPEASSERT:
+    let tn = nb(g, pi, n)
+    if tn <= 0: return nope(&v, ".(type)")
+    let x = value(&g, fs, &v, na(g, pi, n))
+    if x <= 0: return 0
+    if tc.is_untyped(x) or not is_iface(&g, fs, x) or not known(&g, fs, &v, x): return nope(&v, "assertion on a non-interface")
+    if not type_ok(&g, fs, &v, tn) or g.pk[pi].ety[tn] != t: return nope(&v, "assertion type")
+    if not is_iface(&g, fs, t) and not empty_iface(&g, fs, x) and not implements(&g, fs, &v, t, x): return nope(&v, "impossible assertion")
+    return t
+  if k == ast.N_COMPOSITE: return composite(&g, fs, &v, n, t)
+  return nope(&v, "expression kind {k}")
+
+# A type expression the verifier accepts (tc's type for it, known)
+fn type_ok(var g: tc.Prog, fs: Fs, var v: V, n: Int) -> Bool:
+  let pi = v.pi
+  if n <= 0 or g.pk[pi].emd[n] != tc.M_TYPE: return false
+  let t = g.pk[pi].ety[n]
+  if not known(&g, fs, &v, t): return false
+  return type_refs_ok(&g, fs, &v, n)
+
+# The names in a type expression: exported when another package's, not local types
+fn type_refs_ok(var g: tc.Prog, fs: Fs, var v: V, n: Int) -> Bool:
+  let pi = v.pi
+  if n <= 0: return true
+  let k = tk(g, pi, n)
+  if k == ast.N_IDENT:
+    let o = g.pk[pi].use[n]
+    if o < 0 or g.ok[o] != tc.O_TYPE: return false
+    if local(v, name(g, pi, n)) >= 0: return false
+    if g.opkg[o] == pi and tc.scope_get(&g, fs, pi, name(g, pi, n)) != o: return false
+    return true
+  if k == ast.N_SELECTOR:
+    let o = g.pk[pi].sobj.get(n, -1)
+    if o < 0 or g.ok[o] != tc.O_TYPE or not exported(g.oname[o]): return false
+    let x = na(g, pi, n)
+    if tk(g, pi, x) != ast.N_IDENT or local(v, name(g, pi, x)) >= 0: return false
+    return true
+  if k == ast.N_STAR: return type_refs_ok(&g, fs, &v, na(g, pi, n))
+  if k == ast.N_PAREN: return type_refs_ok(&g, fs, &v, na(g, pi, n))
+  if k == ast.N_ARRAYTYPE:
+    let l = na(g, pi, n)
+    if l > 0:
+      if tk(g, pi, l) != ast.N_BASICLIT: return false
+      let x = int_value(&g, fs, &v, l)
+      if x[0] != 1 or x[1] < 0: return false
+    return type_refs_ok(&g, fs, &v, nb(g, pi, n))
+  if k == ast.N_MAPTYPE: return type_refs_ok(&g, fs, &v, na(g, pi, n)) and type_refs_ok(&g, fs, &v, nb(g, pi, n))
+  if k == ast.N_CHANTYPE: return type_refs_ok(&g, fs, &v, na(g, pi, n))
+  if k == ast.N_FUNCTYPE:
+    if na(g, pi, n) >= 0: return false
+    for l in [nb(g, pi, n), nc(g, pi, n)]:
+      if l < 0: continue
+      for f in items(g, pi, l):
+        if not field_names_ok(g, &v, f): return false
+        var te = nb(g, pi, f)
+        if tk(g, pi, te) == ast.N_ELLIPSIS: te = na(g, pi, te)
+        if not type_refs_ok(&g, fs, &v, te): return false
+    return true
+  if k == ast.N_IFACETYPE:
+    let l = na(g, pi, n)
+    return l < 0 or items(g, pi, l).len == 0
+  if k == ast.N_STRUCTTYPE:
+    var seen: {Str: Bool} = {}
+    for f in items(g, pi, na(g, pi, n)):
+      let ids = na(g, pi, f)
+      if ids < 0: return false
+      for id in items(g, pi, ids):
+        let nm = name(g, pi, id) + ""
+        if nm != "_" and nm in seen: return false
+        seen[nm] = true
+      if nc(g, pi, f) > 0: return false
+      if not type_refs_ok(&g, fs, &v, nb(g, pi, f)): return false
+    return true
+  return false
+
+fn field_names_ok(g: tc.Prog, var v: V, f: Int) -> Bool:
+  return true
+
+fn func_lit(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let ft = na(g, pi, n)
+  if not known(&g, fs, &v, t) or ukind(&g, fs, t) != tc.TY_FUNC: return nope(&v, "func literal type")
+  if not sig_ok(&g, fs, &v, ft): return 0
+  let saved_brk = v.brk
+  let saved_cont = v.cont
+  v.brk = 0
+  v.cont = 0
+  push(&v)
+  declare_params(&g, fs, &v, ft)
+  v.results.push(tc.tlist(g, g.tb[t]))
+  body(&g, fs, &v, nb(g, pi, n), ft)
+  let _ = v.results.pop()
+  pop(&v)
+  v.brk = saved_brk
+  v.cont = saved_cont
+  return t
+
+# A function type node's parameters and results: known types, names not repeated
+fn sig_ok(var g: tc.Prog, fs: Fs, var v: V, ft: Int) -> Bool:
+  let pi = v.pi
+  if na(g, pi, ft) >= 0:
+    nope(&v, "type parameters")
+    return false
+  var seen: {Str: Bool} = {}
+  var named = -1
+  let pl = nb(g, pi, ft)
+  let rl = nc(g, pi, ft)
+  var last_variadic = false
+  var nparams = 0
+  for which in 0..2:
+    let l = (pl if which == 0 else rl)
+    if l < 0: continue
+    let fl = items(g, pi, l)
+    for fx in 0..fl.len:
+      let f = fl[fx]
+      var te = nb(g, pi, f)
+      if tk(g, pi, te) == ast.N_ELLIPSIS:
+        if which == 1 or fx != fl.len - 1:
+          nope(&v, "misplaced ...")
+          return false
+        last_variadic = true
+        te = na(g, pi, te)
+      if not type_ok(&g, fs, &v, te):
+        nope(&v, "parameter type")
+        return false
+      let ids = na(g, pi, f)
+      let has = ids >= 0 and items(g, pi, ids).len > 0
+      if which == 0:
+        if has: nparams += items(g, pi, ids).len
+        else: nparams += 1
+      if which == 0 and last_variadic and has and items(g, pi, ids).len > 1:
+        nope(&v, "several variadic names")
+        return false
+      let hv = (1 if has else 0)
+      if named < 0: named = hv
+      elif named != hv:
+        nope(&v, "mixed named and unnamed parameters")
+        return false
+      if has:
+        for id in items(g, pi, ids):
+          let nm = name(g, pi, id) + ""
+          if nm == "_": continue
+          if nm in seen:
+            nope(&v, "duplicate parameter {nm}")
+            return false
+          seen[nm] = true
+    # (each list is named or not on its own)
+    named = -1
+  return true
+
+fn declare_params(var g: tc.Prog, fs: Fs, var v: V, ft: Int):
+  let pi = v.pi
+  for l in [nb(g, pi, ft), nc(g, pi, ft)]:
+    if l < 0: continue
+    for f in items(g, pi, l):
+      let ids = na(g, pi, f)
+      if ids < 0: continue
+      for id in items(g, pi, ids): declare(&g, &v, id, false)
+
+fn selector(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let x = na(g, pi, n)
+  let sel = nb(g, pi, n)
+  let nm = name(g, pi, sel) + ""
+  let sk = g.pk[pi].skind.get(n, 0)
+  let so = g.pk[pi].sobj.get(n, -1)
+  if so < 0: return nope(&v, "selector unresolved")
+  if sk == tc.S_PKG:
+    let xu = unparen(g, pi, x)
+    if tk(g, pi, xu) != ast.N_IDENT or xu != x: return nope(&v, "package selector")
+    if local(v, name(g, pi, x)) >= 0: return nope(&v, "package name shadowed")
+    let po = g.pk[pi].use[x]
+    if po < 0 or g.ok[po] != tc.O_PKGNAME: return nope(&v, "not a package")
+    let q = g.oaux[po]
+    if q < 0 or g.pk[q].path == "unsafe" or g.pk[q].path == "C": return nope(&v, "unsafe")
+    if not exported(nm): return nope(&v, "unexported {nm}")
+    if g.opkg[so] != q: return nope(&v, "selected object's package")
+    let ok = g.ok[so]
+    if ok == tc.O_VAR or ok == tc.O_FUNC:
+      if so in g.otp: return nope(&v, "generic function")
+      if not known(&g, fs, &v, t) or tc.obj_type(&g, fs, so) != t: return nope(&v, "package member type")
+      return t
+    if ok == tc.O_CONST:
+      if tc.is_untyped(t): return t
+      return (t if known(&g, fs, &v, t) else nope(&v, "const type"))
+    return nope(&v, "package member kind")
+  if sk == tc.S_FIELD or sk == tc.S_METHOD:
+    let xt = value(&g, fs, &v, x)
+    if xt <= 0: return 0
+    if tc.is_untyped(xt) or not known(&g, fs, &v, xt): return nope(&v, "selector base")
+    if not exported(nm) and g.opkg[so] != pi: return nope(&v, "unexported {nm}")
+    let r = tc.lookup_fm(&g, fs, xt, nm)
+    if r.len < 3 or r[0] != so or r[2] != sk: return nope(&v, "selection differs")
+    if not known(&g, fs, &v, t): return nope(&v, "selection type")
+    if sk == tc.S_FIELD:
+      if r[1] != t: return nope(&v, "field type")
+      # (a field of a pointer's pointer, or of an interface: not one)
+      let xk = ukind(&g, fs, xt)
+      if xk == tc.TY_PTR:
+        let e = under_ta_u(&g, fs, xt)
+        if e <= 0 or g.tk[e] != tc.TY_STRUCT: return nope(&v, "field through a pointer")
+        if g.tk[xt] == tc.TY_NAMED: return nope(&v, "field of a defined pointer type")
+      elif xk != tc.TY_STRUCT: return nope(&v, "field of a non-struct")
+      return t
+    # a method value: a pointer receiver needs a pointer or an addressable value (or an embedded
+    # pointer on the way to it)
+    if is_iface(&g, fs, xt):
+      if r.len > 3: return nope(&v, "promoted interface method")
+      return (t if r[1] == t else nope(&v, "method type"))
+    if g.tk[xt] == tc.TY_NAMED and ukind(&g, fs, xt) == tc.TY_PTR: return nope(&v, "method of a defined pointer type")
+    if so in g.mowner and r.len == 3: return nope(&v, "interface method of a non-interface")
+    var pr = ptr_recv(&g, so)
+    if pr < 0 and so in g.mowner: pr = 0
+    if pr < 0: return nope(&v, "receiver unknown")
+    var via_ptr = false
+    for i in 3..r.len:
+      let et = tc.obj_type(&g, fs, r[i])
+      if et > 0 and g.tk[et] == tc.TY_PTR: via_ptr = true
+      elif et <= 0 or g.tk[et] != tc.TY_NAMED: return nope(&v, "embedded field type")
+    if pr == 1 and g.tk[xt] != tc.TY_PTR and not via_ptr and not addressable(&g, fs, &v, x): return nope(&v, "pointer method on a value")
+    if r.len == 3 and pr == 0 and g.tk[xt] == tc.TY_PTR:
+      let e = g.ta[xt]
+      if e <= 0 or g.tk[e] != tc.TY_NAMED: return nope(&v, "method through a pointer")
+    if r[1] != t: return nope(&v, "method type")
+    return t
+  return nope(&v, "selector kind")
+
+# Whether x is addressable: a variable, *p, a field of an addressable struct or through a pointer,
+# an index of a slice or of an addressable array
+fn addressable(var g: tc.Prog, fs: Fs, var v: V, x0: Int) -> Bool:
+  let pi = v.pi
+  let x = unparen(g, pi, x0)
+  let k = tk(g, pi, x)
+  if k == ast.N_IDENT:
+    let o = g.pk[pi].use[x]
+    return o >= 0 and g.ok[o] == tc.O_VAR
+  if k == ast.N_STAR: return true
+  if k == ast.N_SELECTOR:
+    let sk = g.pk[pi].skind.get(x, 0)
+    if sk == tc.S_PKG:
+      let o = g.pk[pi].sobj.get(x, -1)
+      return o >= 0 and g.ok[o] == tc.O_VAR
+    if sk != tc.S_FIELD: return false
+    if x in g.pk[pi].spath and g.pk[pi].spath[x].len > 0: return false
+    let b = na(g, pi, x)
+    let bt = g.pk[pi].ety[b]
+    if bt > 0 and ukind(&g, fs, bt) == tc.TY_PTR: return true
+    return addressable(&g, fs, &v, b)
+  if k == ast.N_INDEX:
+    let b = na(g, pi, x)
+    let bk = ukind(&g, fs, g.pk[pi].ety[b])
+    if bk == tc.TY_SLICE: return true
+    if bk == tc.TY_PTR: return true
+    if bk == tc.TY_ARRAY: return addressable(&g, fs, &v, b)
+    return false
+  return false
+
+# An integer index (or slice bound): a typed integer, or an untyped integer constant >= 0 (and < max
+# when max >= 0)
+fn index_ok(var g: tc.Prog, fs: Fs, var v: V, n: Int, max: Int) -> Bool:
+  let t = value(&g, fs, &v, n)
+  if t <= 0: return false
+  if tc.is_untyped(t):
+    if t != tc.B_UINT_ and t != tc.B_URUNE:
+      nope(&v, "index kind")
+      return false
+    let x = int_value(&g, fs, &v, n)
+    if x[0] != 1 or x[1] < 0 or (max >= 0 and x[1] >= max):
+      nope(&v, "constant index")
+      return false
+    return true
+  if not is_int(&g, fs, t):
+    nope(&v, "index type")
+    return false
+  if is_const(&g, fs, &v, n):
+    let x = int_value(&g, fs, &v, n)
+    if x[0] != 1 or x[1] < 0 or (max >= 0 and x[1] >= max):
+      nope(&v, "constant index")
+      return false
+  return true
+
+fn index(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let xs = items(g, pi, nb(g, pi, n))
+  if xs.len != 1: return nope(&v, "instantiation")
+  let x = value(&g, fs, &v, na(g, pi, n))
+  if x <= 0: return 0
+  if tc.is_untyped(x) or not known(&g, fs, &v, x): return nope(&v, "indexed value")
+  if not known(&g, fs, &v, t): return nope(&v, "element type")
+  let u = under(&g, fs, x)
+  let k = g.tk[u]
+  if k == tc.TY_MAP:
+    let kt = value(&g, fs, &v, xs[0])
+    if kt <= 0: return 0
+    if not assignable(&g, fs, &v, xs[0], kt, g.ta[u]): return nope(&v, "map key")
+    return (t if g.tb[u] == t else nope(&v, "map element type"))
+  var max = -1
+  var et = 0
+  if k == tc.TY_SLICE: et = g.ta[u]
+  elif k == tc.TY_ARRAY:
+    et = g.ta[u]
+    max = g.tb[u]
+  elif k == tc.TY_PTR:
+    let au = under_ta(&g, fs, u)
+    if au <= 0 or g.tk[au] != tc.TY_ARRAY: return nope(&v, "index of a pointer")
+    et = g.ta[au]
+    max = g.tb[au]
+  elif u == tc.B_STRING:
+    if is_const(&g, fs, &v, na(g, pi, n)): return nope(&v, "index of a constant string")
+    et = tc.B_UINT8
+  else: return nope(&v, "index of a {k}")
+  if not index_ok(&g, fs, &v, xs[0], max): return 0
+  if et != t: return nope(&v, "element type")
+  return t
+
+fn slice_expr(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let xn = na(g, pi, n)
+  let x = value(&g, fs, &v, xn)
+  if x <= 0: return 0
+  if tc.is_untyped(x) or not known(&g, fs, &v, x) or not known(&g, fs, &v, t): return nope(&v, "sliced value")
+  let u = under(&g, fs, x)
+  var max = -1
+  if g.tk[u] == tc.TY_SLICE:
+    if t != x: return nope(&v, "slice type")
+  elif u == tc.B_STRING:
+    if nf(g, pi, n) == 1: return nope(&v, "3-index slice of a string")
+    if is_const(&g, fs, &v, xn): return nope(&v, "slice of a constant string")
+    if t != x: return nope(&v, "slice type")
+  elif g.tk[u] == tc.TY_ARRAY:
+    if not addressable(&g, fs, &v, xn): return nope(&v, "slice of an unaddressable array")
+    max = g.tb[u] + 1
+    let st = under(&g, fs, t)
+    if st <= 0 or g.tk[st] != tc.TY_SLICE or g.ta[st] != g.ta[u]: return nope(&v, "slice type")
+  elif g.tk[u] == tc.TY_PTR:
+    let au = under_ta(&g, fs, u)
+    if au <= 0 or g.tk[au] != tc.TY_ARRAY: return nope(&v, "slice of a pointer")
+    max = g.tb[au] + 1
+    let st = under(&g, fs, t)
+    if st <= 0 or g.tk[st] != tc.TY_SLICE or g.ta[st] != g.ta[au]: return nope(&v, "slice type")
+  else: return nope(&v, "slice of a {g.tk[u]}")
+  if nf(g, pi, n) == 1 and (nc(g, pi, n) <= 0 or nd(g, pi, n) <= 0): return nope(&v, "3-index slice bounds")
+  var consts: [Int] = []
+  for b in [nb(g, pi, n), nc(g, pi, n), nd(g, pi, n)]:
+    if b <= 0: continue
+    if not index_ok(&g, fs, &v, b, max): return 0
+    let cv = int_value(&g, fs, &v, b)
+    if cv[0] == 1: consts.push(cv[1])
+  # (constant bounds in order)
+  for i in 1..consts.len:
+    if consts[i] < consts[i - 1]: return nope(&v, "slice bounds out of order")
+  return t
+
+fn unary(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let op = nf(g, pi, n)
+  let xn = na(g, pi, n)
+  if op == T_AND:
+    let xu = unparen(g, pi, xn)
+    if tk(g, pi, xu) == ast.N_COMPOSITE:
+      let ct = composite(&g, fs, &v, xu, g.pk[pi].ety[xu])
+      if ct <= 0: return 0
+      if xu != xn and expr(&g, fs, &v, xn) <= 0: return 0
+      if ukind(&g, fs, t) != tc.TY_PTR or ta_u(&g, fs, t) != ct: return nope(&v, "& type")
+      return t
+    let x = value(&g, fs, &v, xn)
+    if x <= 0: return 0
+    if not addressable(&g, fs, &v, xn): return nope(&v, "& of an unaddressable value")
+    if tc.is_untyped(x) or not known(&g, fs, &v, t) or g.tk[t] != tc.TY_PTR or g.ta[t] != x: return nope(&v, "& type")
+    return t
+  if op == T_ARROW:
+    let x = value(&g, fs, &v, xn)
+    if x <= 0: return 0
+    if tc.is_untyped(x) or ukind(&g, fs, x) != tc.TY_CHAN: return nope(&v, "receive from a non-channel")
+    let cu = under(&g, fs, x)
+    if g.tb[cu] == 1: return nope(&v, "receive from a send-only channel")
+    if g.ta[cu] != t: return nope(&v, "receive type")
+    return t
+  let x = value(&g, fs, &v, xn)
+  if x <= 0: return 0
+  if is_const(&g, fs, &v, xn):
+    # (a constant: worked out, and fitting its type)
+    if cval(&g, fs, &v, n).k == 0: return nope(&v, "constant expression")
+    if tc.is_untyped(x):
+      if x != t: return nope(&v, "unary type")
+      if op == T_SUB or op == T_ADD: return (t if x == tc.B_UINT_ or x == tc.B_URUNE or x == tc.B_UFLOAT else nope(&v, "- of a non-number"))
+      if op == T_XOR: return (t if x == tc.B_UINT_ or x == tc.B_URUNE else nope(&v, "^ of a non-integer"))
+      if op == T_NOT: return (t if x == tc.B_UBOOL else nope(&v, "! of a non-bool"))
+      return nope(&v, "unary operator")
+  elif tc.is_untyped(x) and x != tc.B_UBOOL: return nope(&v, "operator on an untyped value")
+  if x != t or not (tc.is_untyped(x) or known(&g, fs, &v, x)): return nope(&v, "unary type")
+  if op == T_SUB or op == T_ADD:
+    return (t if is_numeric(&g, fs, x) else nope(&v, "- of a non-number"))
+  if op == T_XOR: return (t if is_int(&g, fs, x) else nope(&v, "^ of a non-integer"))
+  if op == T_NOT: return (t if is_bool(&g, fs, x) or x == tc.B_UBOOL else nope(&v, "! of a non-bool"))
+  return nope(&v, "unary operator")
+
+# The type operands a and b (types at, bt) take together: one typed and the other converted to it,
+# or both of one type; 0 when that isn't so
+fn operand_type(var g: tc.Prog, fs: Fs, var v: V, a: Int, at: Int, b: Int, bt: Int) -> Int:
+  let ua = tc.is_untyped(at)
+  let ub = tc.is_untyped(bt)
+  if not ua and not ub:
+    if at != bt or not known(&g, fs, &v, at): return 0
+    return at
+  if ua and ub:
+    # (comparisons of untyped bools from comparisons; nil only against a typed value)
+    if at == tc.B_UBOOL and bt == tc.B_UBOOL and not is_const(&g, fs, &v, a) and not is_const(&g, fs, &v, b): return tc.B_UBOOL
+    return 0
+  if ua:
+    if not known(&g, fs, &v, bt): return 0
+    if at == tc.B_UBOOL and not is_const(&g, fs, &v, a): return (bt if is_bool(&g, fs, bt) else 0)
+    if not const_to(&g, fs, &v, a, at, bt): return 0
+    if at == tc.B_UNIL: return bt
+    if is_iface(&g, fs, bt): return 0
+    return bt
+  if not known(&g, fs, &v, at): return 0
+  if bt == tc.B_UBOOL and not is_const(&g, fs, &v, b): return (at if is_bool(&g, fs, at) else 0)
+  if not const_to(&g, fs, &v, b, bt, at): return 0
+  if bt == tc.B_UNIL: return at
+  if is_iface(&g, fs, at): return 0
+  return at
+
+fn binary(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let op = nf(g, pi, n)
+  let a = na(g, pi, n)
+  let b = nb(g, pi, n)
+  let at = value(&g, fs, &v, a)
+  let bt = value(&g, fs, &v, b)
+  if at <= 0 or bt <= 0: return 0
+  if is_const(&g, fs, &v, a) and is_const(&g, fs, &v, b): return const_binary(&g, fs, &v, n, op, a, at, b, bt, t)
+  if op == T_SHL or op == T_SHR:
+    if tc.is_untyped(at) or not is_int(&g, fs, at) or not known(&g, fs, &v, at): return nope(&v, "shifted value")
+    if tc.is_untyped(bt):
+      let x = int_value(&g, fs, &v, b)
+      if x[0] != 1 or x[1] < 0 or x[1] > 10000: return nope(&v, "shift count")
+    elif not is_int(&g, fs, bt): return nope(&v, "shift count type")
+    elif is_const(&g, fs, &v, b):
+      let x = int_value(&g, fs, &v, b)
+      if x[0] != 1 or x[1] < 0 or x[1] > 10000: return nope(&v, "shift count")
+    return (t if t == at else nope(&v, "shift type"))
+  let ot = operand_type(&g, fs, &v, a, at, b, bt)
+  if ot <= 0: return nope(&v, "mismatched operands")
+  if op == T_EQL or op == T_NEQ:
+    if at == tc.B_UNIL or bt == tc.B_UNIL:
+      if not nilable(&g, fs, ot): return nope(&v, "comparison with nil")
+    elif not comparable(&g, fs, ot) and ot != tc.B_UBOOL: return nope(&v, "comparison of incomparable values")
+    return (t if t == tc.B_UBOOL else nope(&v, "comparison type"))
+  if op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ:
+    if not ordered(&g, fs, ot): return nope(&v, "ordering of unordered values")
+    return (t if t == tc.B_UBOOL else nope(&v, "comparison type"))
+  if op == T_LAND or op == T_LOR:
+    if not is_bool(&g, fs, ot) and ot != tc.B_UBOOL: return nope(&v, "&& of non-bools")
+    return (t if t == ot else nope(&v, "&& type"))
+  if t != ot: return nope(&v, "operator result type")
+  if op == T_ADD:
+    if is_numeric(&g, fs, ot) or is_string(&g, fs, ot): return t
+    return nope(&v, "+ of {ot}")
+  if op == T_SUB or op == T_MUL or op == T_QUO:
+    if not is_numeric(&g, fs, ot): return nope(&v, "arithmetic on non-numbers")
+    if op == T_QUO and not divisor_ok(&g, fs, &v, b): return 0
+    return t
+  if op == T_REM or op == T_AND or op == T_OR or op == T_XOR or op == T_ANDNOT:
+    if not is_int(&g, fs, ot): return nope(&v, "integer operator on non-integers")
+    if op == T_REM and not divisor_ok(&g, fs, &v, b): return 0
+    return t
+  return nope(&v, "binary operator {op}")
+
+# The untyped kind of a result of untyped constants of kinds x and y (int < rune < float), 0 if
+# they don't go together
+fn ukind_max(x: Int, y: Int) -> Int:
+  let nums = [tc.B_UINT_, tc.B_URUNE, tc.B_UFLOAT]
+  if x in nums and y in nums:
+    if x == tc.B_UFLOAT or y == tc.B_UFLOAT: return tc.B_UFLOAT
+    if x == tc.B_URUNE or y == tc.B_URUNE: return tc.B_URUNE
+    return tc.B_UINT_
+  if x == y and (x == tc.B_USTRING or x == tc.B_UBOOL): return x
+  return 0
+
+# An operator on two constants: its value worked out (exact, and fitting a typed result's type),
+# and its operands' types as for other operators
+fn const_binary(var g: tc.Prog, fs: Fs, var v: V, n: Int, op: Int, a: Int, at: Int, b: Int, bt: Int, t: Int) -> Int:
+  if cval(&g, fs, &v, n).k == 0: return nope(&v, "constant expression")
+  let cmp = op == T_EQL or op == T_NEQ or op == T_LSS or op == T_GTR or op == T_LEQ or op == T_GEQ
+  if op == T_SHL or op == T_SHR:
+    if tc.is_untyped(at):
+      if at != tc.B_UINT_ and at != tc.B_URUNE: return nope(&v, "shift of a non-integer constant")
+    elif not is_int(&g, fs, at): return nope(&v, "shift of a non-integer")
+    if tc.is_untyped(bt):
+      if bt != tc.B_UINT_ and bt != tc.B_URUNE: return nope(&v, "shift count")
+    elif not is_int(&g, fs, bt): return nope(&v, "shift count type")
+    return (t if t == at else nope(&v, "shift type"))
+  var ot = 0
+  if tc.is_untyped(at) and tc.is_untyped(bt):
+    ot = ukind_max(at, bt)
+    if ot == 0: return nope(&v, "mismatched constants")
+  else:
+    ot = operand_type(&g, fs, &v, a, at, b, bt)
+    if ot <= 0: return nope(&v, "mismatched operands")
+  if cmp:
+    if t != tc.B_UBOOL: return nope(&v, "comparison type")
+    if op == T_EQL or op == T_NEQ: return t
+    if ot == tc.B_UBOOL or is_bool(&g, fs, ot): return nope(&v, "ordering of bools")
+    return t
+  if t != ot: return nope(&v, "constant result type")
+  if op == T_LAND or op == T_LOR: return (t if ot == tc.B_UBOOL or is_bool(&g, fs, ot) else nope(&v, "&& of non-bools"))
+  if ot == tc.B_UBOOL or is_bool(&g, fs, ot): return nope(&v, "arithmetic on bools")
+  if ot == tc.B_USTRING or is_string(&g, fs, ot): return (t if op == T_ADD else nope(&v, "operator on strings"))
+  if op == T_REM or op == T_AND or op == T_OR or op == T_XOR or op == T_ANDNOT:
+    if ot == tc.B_UFLOAT or (not tc.is_untyped(ot) and not is_int(&g, fs, ot)): return nope(&v, "integer operator on non-integers")
+  return t
+
+# A divisor that isn't a constant zero (a constant the verifier can't read: unsure)
+fn divisor_ok(var g: tc.Prog, fs: Fs, var v: V, b: Int) -> Bool:
+  if not is_const(&g, fs, &v, b): return true
+  let x = int_value(&g, fs, &v, b)
+  if x[0] == 1 and x[1] != 0: return true
+  if float_lit(&g, &v, b):
+    let pi = v.pi
+    var lit = ""
+    var bn = unparen(g, pi, b)
+    if tk(g, pi, bn) == ast.N_UNARY: bn = unparen(g, pi, na(g, pi, bn))
+    lit = name(g, pi, bn) + ""
+    for i in 0..lit.len:
+      if lit[i] >= '1' and lit[i] <= '9': return true
+  nope(&v, "constant divisor")
+  return false
+
+fn composite(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  if t <= 0 or not known(&g, fs, &v, t): return nope(&v, "composite type")
+  let te = na(g, pi, n)
+  if te > 0:
+    if tk(g, pi, te) == ast.N_ARRAYTYPE and na(g, pi, te) > 0 and tk(g, pi, na(g, pi, te)) == ast.N_ELLIPSIS: return nope(&v, "[...] literal")
+    if not type_ok(&g, fs, &v, te) or g.pk[pi].ety[te] != t: return nope(&v, "composite type expression")
+  elif nf(g, pi, n) != 1: return nope(&v, "composite without a type")
+  let u = under(&g, fs, t)
+  let els = items(g, pi, nb(g, pi, n))
+  let k = g.tk[u]
+  if k == tc.TY_STRUCT:
+    let fields = tc.tlist(g, u)
+    if els.len == 0: return t
+    let keyed = tk(g, pi, els[0]) == ast.N_KEYVALUE
+    if keyed:
+      var seen: {Int: Bool} = {}
+      for e in els:
+        if tk(g, pi, e) != ast.N_KEYVALUE: return nope(&v, "mixed struct literal")
+        let key = na(g, pi, e)
+        if tk(g, pi, key) != ast.N_IDENT: return nope(&v, "struct key")
+        let fo = g.pk[pi].use[key]
+        if fo < 0 or not (fo in fields): return nope(&v, "unknown field")
+        if fo in seen: return nope(&v, "duplicate field")
+        seen[fo] = true
+        if g.opkg[fo] != pi and not exported(g.oname[fo]): return nope(&v, "unexported field")
+        let fot = tc.obj_type(&g, fs, fo)
+        if not elem(&g, fs, &v, nb(g, pi, e), fot): return 0
+      return t
+    if els.len != fields.len: return nope(&v, "struct literal count")
+    for i in 0..els.len:
+      if tk(g, pi, els[i]) == ast.N_KEYVALUE: return nope(&v, "mixed struct literal")
+      if g.opkg[fields[i]] != pi and not exported(g.oname[fields[i]]): return nope(&v, "unexported field")
+      let fot = tc.obj_type(&g, fs, fields[i])
+      if not elem(&g, fs, &v, els[i], fot): return 0
+    return t
+  if k == tc.TY_SLICE or k == tc.TY_ARRAY:
+    if k == tc.TY_ARRAY and els.len > g.tb[u]: return nope(&v, "array literal too long")
+    for e in els:
+      if tk(g, pi, e) == ast.N_KEYVALUE: return nope(&v, "indexed literal")
+      if not elem(&g, fs, &v, e, g.ta[u]): return 0
+    return t
+  if k == tc.TY_MAP:
+    var mkeys: {Str: Bool} = {}
+    for e in els:
+      if tk(g, pi, e) != ast.N_KEYVALUE: return nope(&v, "map literal without key")
+      let key = na(g, pi, e)
+      if not elem(&g, fs, &v, key, g.ta[u]): return 0
+      if is_const(&g, fs, &v, key):
+        # (duplicate constant keys)
+        let cv = cval(&g, fs, &v, key)
+        var kk = ""
+        if cv.k == 1: kk = "i{cv.i}"
+        elif cv.k == 2: kk = "s" + cv.s
+        elif cv.k == 4: kk = "b{cv.i}"
+        else: return nope(&v, "constant map key")
+        if kk in mkeys: return nope(&v, "duplicate map key")
+        mkeys[kk] = true
+      if not elem(&g, fs, &v, nb(g, pi, e), g.tb[u]): return 0
+    return t
+  return nope(&v, "composite kind")
+
+# An element of a composite literal of type et (an elided composite type takes et)
+fn elem(var g: tc.Prog, fs: Fs, var v: V, e: Int, et: Int) -> Bool:
+  let pi = v.pi
+  if tk(g, pi, e) == ast.N_COMPOSITE and nf(g, pi, e) == 1:
+    if g.pk[pi].ety[e] != et or ukind(&g, fs, et) == tc.TY_PTR:
+      nope(&v, "elided element type")
+      return false
+    return composite(&g, fs, &v, e, et) > 0
+  let t = value(&g, fs, &v, e)
+  if t <= 0: return false
+  if not assignable(&g, fs, &v, e, t, et):
+    nope(&v, "element not assignable")
+    return false
+  return true
+
+# ---- calls
+
+fn call(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
+  let pi = v.pi
+  let fun = na(g, pi, n)
+  let args = items(g, pi, nb(g, pi, n))
+  let dots = nf(g, pi, n) == 1
+  let fm = g.pk[pi].emd[fun]
+  if fm == tc.M_TYPE: return conversion(&g, fs, &v, n, fun, args, dots, t)
+  if fm == tc.M_BUILTIN: return builtin(&g, fs, &v, n, fun, args, dots, t)
+  let ft = value(&g, fs, &v, fun)
+  if ft <= 0: return 0
+  if tc.is_untyped(ft) or ukind(&g, fs, ft) != tc.TY_FUNC or not known(&g, fs, &v, ft): return nope(&v, "call of a non-function")
+  let u = under(&g, fs, ft)
+  let params = tc.tlist(g, g.ta[u])
+  let res = tc.tlist(g, g.tb[u])
+  let variadic = tc.is_variadic(g, u)
+  # the arguments
+  if args.len == 1 and not dots:
+    let at0 = g.pk[pi].ety[args[0]]
+    if at0 > 0 and g.tk[at0] == tc.TY_TUPLE:
+      # (f(g()): g's results)
+      if expr(&g, fs, &v, args[0]) <= 0: return 0
+      let ats = tc.tlist(g, at0)
+      if not args_fit(&g, fs, &v, -1, ats, params, variadic): return 0
+      return call_result(&g, fs, &v, n, res, t)
+  if dots:
+    if not variadic: return nope(&v, "... with a non-variadic function")
+    if args.len != params.len: return nope(&v, "argument count")
+  var ats: [Int] = []
+  for a in args:
+    let at = value(&g, fs, &v, a)
+    if at <= 0: return 0
+    ats.push(at)
+  if dots:
+    for i in 0..args.len:
+      if not assignable(&g, fs, &v, args[i], ats[i], params[i]): return nope(&v, "argument {i} not assignable")
+    return call_result(&g, fs, &v, n, res, t)
+  for i in 0..args.len:
+    if args[i] < 0: return 0
+  var nodes: [Int] = []
+  for a in args: nodes.push(a)
+  if not args_fit_nodes(&g, fs, &v, nodes, ats, params, variadic): return 0
+  return call_result(&g, fs, &v, n, res, t)
+
+fn args_fit(var g: tc.Prog, fs: Fs, var v: V, nd0: Int, ats: [Int], params: [Int], variadic: Bool) -> Bool:
+  var nodes: [Int] = []
+  for _ in ats: nodes.push(-1)
+  return args_fit_nodes(&g, fs, &v, nodes, ats, params, variadic)
+
+fn args_fit_nodes(var g: tc.Prog, fs: Fs, var v: V, nodes: [Int], ats: [Int], params: [Int], variadic: Bool) -> Bool:
+  let np = params.len
+  if variadic:
+    if ats.len < np - 1:
+      nope(&v, "too few arguments")
+      return false
+  elif ats.len != np:
+    nope(&v, "argument count")
+    return false
+  for i in 0..ats.len:
+    var pt = 0
+    if variadic and i >= np - 1:
+      let last = params[np - 1]
+      if g.tk[last] != tc.TY_SLICE:
+        nope(&v, "variadic parameter")
+        return false
+      pt = g.ta[last]
+    else: pt = params[i]
+    if not assignable(&g, fs, &v, nodes[i], ats[i], pt):
+      let a = tstr(&g, fs, ats[i])
+      let b = tstr(&g, fs, pt)
+      nope(&v, "argument {i} not assignable: {a} to {b}")
+      return false
+  return true
+
+# The call's type as tc has it: its one result, a tuple of several, or the empty tuple (no value)
+fn call_result(var g: tc.Prog, fs: Fs, var v: V, n: Int, res: [Int], t: Int) -> Int:
+  if res.len == 1: return (t if t == res[0] else nope(&v, "result type"))
+  if t <= 0 or g.tk[t] != tc.TY_TUPLE: return nope(&v, "results type")
+  let ts = tc.tlist(g, t)
+  if ts.len != res.len: return nope(&v, "results count")
+  for i in 0..ts.len:
+    if ts[i] != res[i]: return nope(&v, "results type")
+  return t
+
+fn conversion(var g: tc.Prog, fs: Fs, var v: V, n: Int, fun: Int, args: [Int], dots: Bool, t: Int) -> Int:
+  let pi = v.pi
+  if dots or args.len != 1: return nope(&v, "conversion arguments")
+  if not type_ok(&g, fs, &v, fun) or g.pk[pi].ety[fun] != t: return nope(&v, "conversion type")
+  let x = value(&g, fs, &v, args[0])
+  if x <= 0: return 0
+  if is_const(&g, fs, &v, n):
+    # (a constant: worked out, fitting T)
+    if cval(&g, fs, &v, n).k == 0: return nope(&v, "constant conversion")
+    if not tc.is_untyped(x) and not known(&g, fs, &v, x): return nope(&v, "converted type")
+    return t
+  if tc.is_untyped(x):
+    if x == tc.B_UBOOL and is_bool(&g, fs, t) and not is_const(&g, fs, &v, args[0]): return t
+    if x == tc.B_UNIL and nilable(&g, fs, t): return t
+    let tu0 = under(&g, fs, t)
+    if x == tc.B_USTRING and tu0 > 0 and g.tk[tu0] == tc.TY_SLICE:
+      let e = g.ta[tu0]
+      if e == tc.B_UINT8 or e == tc.B_INT32: return t
+    if is_iface(&g, fs, t) and const_to(&g, fs, &v, args[0], x, t): return t
+    return nope(&v, "conversion of an untyped value")
+  if not known(&g, fs, &v, x): return nope(&v, "converted type")
+  if assignable(&g, fs, &v, args[0], x, t): return t
+  let xu = under(&g, fs, x)
+  let tu = under(&g, fs, t)
+  if xu == tu and g.tk[tu] != tc.TY_IFACE: return t
+  if (is_int(&g, fs, x) or is_float(&g, fs, x)) and (is_int(&g, fs, t) or is_float(&g, fs, t)): return t
+  if is_complex(&g, fs, x) and is_complex(&g, fs, t): return t
+  if is_string(&g, fs, t):
+    if is_int(&g, fs, x): return t
+    if g.tk[xu] == tc.TY_SLICE and (under_ta(&g, fs, xu) == tc.B_UINT8 or under_ta(&g, fs, xu) == tc.B_INT32) and g.tk[g.ta[xu]] == tc.TY_BASIC: return t
+  if is_string(&g, fs, x) and g.tk[tu] == tc.TY_SLICE and g.tk[g.ta[tu]] == tc.TY_BASIC and (g.ta[tu] == tc.B_UINT8 or g.ta[tu] == tc.B_INT32): return t
+  # (pointers to identical underlying types)
+  if g.tk[xu] == tc.TY_PTR and g.tk[tu] == tc.TY_PTR and g.tk[x] != tc.TY_NAMED and g.tk[t] != tc.TY_NAMED:
+    let ex = under_ta(&g, fs, xu)
+    let et = under_ta(&g, fs, tu)
+    if ex == et and ex > 0 and g.tk[ex] != tc.TY_IFACE: return t
+  return nope(&v, "conversion")
+
+fn builtin(var g: tc.Prog, fs: Fs, var v: V, n: Int, fun: Int, args: [Int], dots: Bool, t: Int) -> Int:
+  let pi = v.pi
+  let f = unparen(g, pi, fun)
+  if tk(g, pi, f) != ast.N_IDENT: return nope(&v, "builtin")
+  let bn = name(g, pi, f) + ""
+  if local(v, bn) >= 0: return nope(&v, "builtin shadowed")
+  let o = g.pk[pi].use[f]
+  if o < 0 or g.ok[o] != tc.O_BUILTIN: return nope(&v, "builtin object")
+  if dots and bn != "append": return nope(&v, "... with a builtin")
+  if bn == "len" or bn == "cap":
+    if args.len != 1: return nope(&v, "len arguments")
+    let x = value(&g, fs, &v, args[0])
+    if x <= 0: return 0
+    if tc.is_untyped(x) or not known(&g, fs, &v, x): return nope(&v, "len of an untyped value")
+    let k = ukind(&g, fs, x)
+    var ok = k == tc.TY_SLICE or k == tc.TY_ARRAY or k == tc.TY_CHAN
+    if k == tc.TY_PTR: ok = kind_ta_u(&g, fs, x) == tc.TY_ARRAY
+    if bn == "len" and (k == tc.TY_MAP or is_string(&g, fs, x)): ok = true
+    if not ok: return nope(&v, "{bn} of a {k}")
+    return (t if t == tc.B_INT else nope(&v, "len type"))
+  if bn == "append":
+    if args.len < 1: return nope(&v, "append arguments")
+    let s = value(&g, fs, &v, args[0])
+    if s <= 0: return 0
+    if tc.is_untyped(s) or ukind(&g, fs, s) != tc.TY_SLICE or not known(&g, fs, &v, s): return nope(&v, "append to a non-slice")
+    if t != s: return nope(&v, "append type")
+    let et = ta_u(&g, fs, s)
+    if dots:
+      if args.len != 2: return nope(&v, "append ... arguments")
+      let x = value(&g, fs, &v, args[1])
+      if x <= 0: return 0
+      if tc.is_untyped(x) or not known(&g, fs, &v, x): return nope(&v, "append ... value")
+      if is_string(&g, fs, x) and under(&g, fs, et) == tc.B_UINT8 and g.tk[et] == tc.TY_BASIC: return t
+      let st = slice_of(&g, et)
+      if not assignable(&g, fs, &v, args[1], x, st): return nope(&v, "append ... type")
+      return t
+    for i in 1..args.len:
+      let x = value(&g, fs, &v, args[i])
+      if x <= 0: return 0
+      if not assignable(&g, fs, &v, args[i], x, et): return nope(&v, "append element")
+    return t
+  if bn == "make":
+    if args.len < 1 or args.len > 3: return nope(&v, "make arguments")
+    if not type_ok(&g, fs, &v, args[0]) or g.pk[pi].ety[args[0]] != t: return nope(&v, "make type")
+    let k = ukind(&g, fs, t)
+    var most = 1
+    if k == tc.TY_SLICE: most = 3
+    elif k == tc.TY_MAP or k == tc.TY_CHAN: most = 2
+    else: return nope(&v, "make of a {k}")
+    if args.len > most or (k == tc.TY_SLICE and args.len < 2): return nope(&v, "make argument count")
+    var cs: [Int] = []
+    for i in 1..args.len:
+      if not index_ok(&g, fs, &v, args[i], -1): return 0
+      let cv = int_value(&g, fs, &v, args[i])
+      if cv[0] == 1: cs.push(cv[1])
+    if cs.len == 2 and cs[0] > cs[1]: return nope(&v, "make: len > cap")
+    return t
+  if bn == "new":
+    if args.len != 1: return nope(&v, "new arguments")
+    if not type_ok(&g, fs, &v, args[0]): return nope(&v, "new type")
+    let x = g.pk[pi].ety[args[0]]
+    if t <= 0 or g.tk[t] != tc.TY_PTR or g.ta[t] != x: return nope(&v, "new result")
+    return t
+  if bn == "delete":
+    if args.len != 2: return nope(&v, "delete arguments")
+    let m = value(&g, fs, &v, args[0])
+    if m <= 0: return 0
+    if tc.is_untyped(m) or ukind(&g, fs, m) != tc.TY_MAP or not known(&g, fs, &v, m): return nope(&v, "delete from a non-map")
+    let kt = value(&g, fs, &v, args[1])
+    if kt <= 0: return 0
+    let mk = ta_u(&g, fs, m)
+    if not assignable(&g, fs, &v, args[1], kt, mk): return nope(&v, "delete key")
+    return novalue(&g, &v, n, t)
+  if bn == "copy":
+    if args.len != 2: return nope(&v, "copy arguments")
+    let d = value(&g, fs, &v, args[0])
+    let s = value(&g, fs, &v, args[1])
+    if d <= 0 or s <= 0: return 0
+    if tc.is_untyped(d) or tc.is_untyped(s) or not known(&g, fs, &v, d) or not known(&g, fs, &v, s): return nope(&v, "copy values")
+    if ukind(&g, fs, d) != tc.TY_SLICE: return nope(&v, "copy to a non-slice")
+    let de = ta_u(&g, fs, d)
+    if is_string(&g, fs, s):
+      if under(&g, fs, de) != tc.B_UINT8 or g.tk[de] != tc.TY_BASIC: return nope(&v, "copy from a string")
+    else:
+      if ukind(&g, fs, s) != tc.TY_SLICE or ta_u(&g, fs, s) != de: return nope(&v, "copy element types")
+    return (t if t == tc.B_INT else nope(&v, "copy type"))
+  if bn == "panic":
+    if args.len != 1: return nope(&v, "panic arguments")
+    let x = value(&g, fs, &v, args[0])
+    if x <= 0: return 0
+    if tc.is_untyped(x):
+      if x == tc.B_UNIL: return nope(&v, "panic(nil)")
+      if not simple_const(&g, fs, &v, args[0], x) and x != tc.B_UBOOL: return nope(&v, "panic value")
+    elif not known(&g, fs, &v, x): return nope(&v, "panic value")
+    return novalue(&g, &v, n, t)
+  if bn == "print" or bn == "println":
+    for a in args:
+      let x = value(&g, fs, &v, a)
+      if x <= 0: return 0
+      if tc.is_untyped(x):
+        if x == tc.B_UNIL or not simple_const(&g, fs, &v, a, x): return nope(&v, "print value")
+      elif not known(&g, fs, &v, x): return nope(&v, "print value")
+      else:
+        # (cmd/compile's walk: "illegal types for operand: print" for a struct or an array)
+        let pu = under(&g, fs, x)
+        let pk = g.tk[pu] if pu > 0 else 0
+        if not (pk == tc.TY_BASIC or pk == tc.TY_PTR or pk == tc.TY_CHAN or pk == tc.TY_MAP or pk == tc.TY_FUNC or pk == tc.TY_SLICE or pk == tc.TY_IFACE): return nope(&v, "print of a {pk}")
+    return novalue(&g, &v, n, t)
+  return nope(&v, "builtin {bn}")
+
+fn slice_of(var g: tc.Prog, et: Int) -> Int:
+  return tc.slice_of(&g, et)
+
+fn novalue(var g: tc.Prog, var v: V, n: Int, t: Int) -> Int:
+  if g.pk[v.pi].emd[n] != tc.M_NOVALUE: return nope(&v, "builtin with a value")
+  return (t if t > 0 else nope(&v, "no type"))
+
+# ---- statements
+
+# Whether expression statement x is allowed: a call (not of a conversion or a builtin with a
+# value) or a receive
+fn stmt_call_ok(var g: tc.Prog, var v: V, x0: Int) -> Bool:
+  let pi = v.pi
+  let x = unparen(g, pi, x0)
+  let k = tk(g, pi, x)
+  if k == ast.N_UNARY and nf(g, pi, x) == T_ARROW: return true
+  if k != ast.N_CALL: return false
+  let fun = na(g, pi, x)
+  let fm = g.pk[pi].emd[fun]
+  if fm == tc.M_TYPE: return false
+  if fm == tc.M_BUILTIN:
+    let bn = name(g, pi, unparen(g, pi, fun))
+    return bn == "copy" or bn == "delete" or bn == "panic" or bn == "print" or bn == "println"
+  return true
+
+fn stmts(var g: tc.Prog, fs: Fs, var v: V, l: Int):
+  if l < 0: return
+  for s in items(g, v.pi, l):
+    if v.why.len > 0: return
+    stmt(&g, fs, &v, s)
+
+fn block(var g: tc.Prog, fs: Fs, var v: V, b: Int):
+  push(&v)
+  stmts(&g, fs, &v, na(g, v.pi, b))
+  pop(&v)
+
+fn stmt(var g: tc.Prog, fs: Fs, var v: V, n: Int):
+  let pi = v.pi
+  if n <= 0 or v.why.len > 0: return
+  let k = tk(g, pi, n)
+  if k == ast.N_EMPTY: return
+  if k == ast.N_BLOCK:
+    block(&g, fs, &v, n)
+    return
+  if k == ast.N_EXPRSTMT:
+    let x = na(g, pi, n)
+    if not stmt_call_ok(&g, &v, x):
+      nope(&v, "expression statement")
+      return
+    expr(&g, fs, &v, x)
+    return
+  if k == ast.N_DECLSTMT:
+    let d = na(g, pi, n)
+    if nf(g, pi, d) != K_VAR:
+      nope(&v, "local const or type")
+      return
+    for sp in items(g, pi, na(g, pi, d)): var_spec(&g, fs, &v, sp)
+    return
+  if k == ast.N_ASSIGN:
+    assign(&g, fs, &v, n)
+    return
+  if k == ast.N_INCDEC:
+    let x = na(g, pi, n)
+    let t = target(&g, fs, &v, x)
+    if t <= 0: return
+    if not is_numeric(&g, fs, t): nope(&v, "++ of a non-number")
+    return
+  if k == ast.N_SEND:
+    let ct = value(&g, fs, &v, na(g, pi, n))
+    if ct <= 0: return
+    if tc.is_untyped(ct) or ukind(&g, fs, ct) != tc.TY_CHAN or not known(&g, fs, &v, ct):
+      nope(&v, "send on a non-channel")
+      return
+    let cu = under(&g, fs, ct)
+    if g.tb[cu] == 2:
+      nope(&v, "send on a receive-only channel")
+      return
+    let x = value(&g, fs, &v, nb(g, pi, n))
+    if x <= 0: return
+    if not assignable(&g, fs, &v, nb(g, pi, n), x, g.ta[cu]): nope(&v, "sent value")
+    return
+  if k == ast.N_GO or k == ast.N_DEFER:
+    let x = na(g, pi, n)
+    if tk(g, pi, x) != ast.N_CALL or not stmt_call_ok(&g, &v, x):
+      nope(&v, "go/defer of a non-call")
+      return
+    expr(&g, fs, &v, x)
+    return
+  if k == ast.N_RETURN:
+    ret(&g, fs, &v, n)
+    return
+  if k == ast.N_BRANCH:
+    let f = nf(g, pi, n)
+    if na(g, pi, n) > 0:
+      nope(&v, "label")
+      return
+    if f == K_BREAK:
+      if v.brk == 0: nope(&v, "break outside a loop or switch")
+      return
+    if f == K_CONTINUE:
+      if v.cont == 0: nope(&v, "continue outside a loop")
+      return
+    # (fallthrough: switch_stmt checks the ones it allows, as each case's last statement)
+    nope(&v, "branch")
+    return
+  if k == ast.N_IF:
+    push(&v)
+    stmt(&g, fs, &v, na(g, pi, n))
+    cond(&g, fs, &v, nb(g, pi, n))
+    block(&g, fs, &v, nc(g, pi, n))
+    let e = nd(g, pi, n)
+    if e > 0:
+      if tk(g, pi, e) == ast.N_IF: stmt(&g, fs, &v, e)
+      elif tk(g, pi, e) == ast.N_BLOCK: block(&g, fs, &v, e)
+      else: nope(&v, "else")
+    pop(&v)
+    return
+  if k == ast.N_FOR:
+    push(&v)
+    stmt(&g, fs, &v, na(g, pi, n))
+    if nb(g, pi, n) > 0: cond(&g, fs, &v, nb(g, pi, n))
+    let post = nc(g, pi, n)
+    if post > 0 and tk(g, pi, post) == ast.N_ASSIGN and nf(g, pi, post) == T_DEFINE:
+      nope(&v, ":= in a for post statement")
+      return
+    v.brk += 1
+    v.cont += 1
+    block(&g, fs, &v, nd(g, pi, n))
+    v.brk -= 1
+    v.cont -= 1
+    stmt(&g, fs, &v, post)
+    pop(&v)
+    return
+  if k == ast.N_RANGE:
+    range_stmt(&g, fs, &v, n)
+    return
+  if k == ast.N_SWITCH:
+    switch_stmt(&g, fs, &v, n)
+    return
+  nope(&v, "statement kind {k}")
+
+fn cond(var g: tc.Prog, fs: Fs, var v: V, c: Int):
+  let t = value(&g, fs, &v, c)
+  if t <= 0: return
+  if t != tc.B_UBOOL and not (is_bool(&g, fs, t) and known(&g, fs, &v, t)): nope(&v, "non-boolean condition")
+
+fn var_spec(var g: tc.Prog, fs: Fs, var v: V, sp: Int):
+  let pi = v.pi
+  let ids = items(g, pi, na(g, pi, sp))
+  let te = nb(g, pi, sp)
+  let vals = nc(g, pi, sp)
+  var t = 0
+  if te > 0:
+    if not type_ok(&g, fs, &v, te):
+      nope(&v, "var type")
+      return
+    t = g.pk[pi].ety[te]
+  if vals >= 0:
+    let vs = items(g, pi, vals)
+    let ts = rhs(&g, fs, &v, vs, ids.len)
+    if v.why.len > 0: return
+    for i in 0..ids.len:
+      let vn = (vs[i] if vs.len == ids.len else -1)
+      if t > 0:
+        if not assignable(&g, fs, &v, vn, ts[i], t):
+          nope(&v, "var value not assignable")
+          return
+      else:
+        if not define_type_ok(&g, fs, &v, vn, ts[i], ids[i]): return
+  elif t <= 0:
+    nope(&v, "var without type or value")
+    return
+  # (the names come into scope after the specification)
+  for id in ids:
+    if t > 0 and name(g, pi, id) != "_" and (g.pk[pi].use[id] < 0 or tc.obj_type(&g, fs, g.pk[pi].use[id]) != t):
+      nope(&v, "var type differs")
+      return
+    declare(&g, &v, id, true)
+
+# The types of n values from vs: each one's, or one call's several results, or a comma-ok form
+fn rhs(var g: tc.Prog, fs: Fs, var v: V, vs: [Int], n: Int) -> [Int]:
+  let pi = v.pi
+  var out: [Int] = []
+  if vs.len == n:
+    for x in vs:
+      let t = value(&g, fs, &v, x)
+      if t <= 0: return []
+      out.push(t)
+    return out
+  if vs.len != 1:
+    nope(&v, "assignment count")
+    return []
+  let x = vs[0]
+  let xu = unparen(g, pi, x)
+  let k = tk(g, pi, xu)
+  if n == 2 and (k == ast.N_INDEX or k == ast.N_TYPEASSERT or (k == ast.N_UNARY and nf(g, pi, xu) == T_ARROW)):
+    if k == ast.N_INDEX:
+      let bt = g.pk[pi].ety[na(g, pi, xu)]
+      if bt <= 0 or ukind(&g, fs, bt) != tc.TY_MAP:
+        nope(&v, "comma-ok index of a non-map")
+        return []
+    let t = value(&g, fs, &v, x)
+    if t <= 0: return []
+    return [t, tc.B_UBOOL]
+  let t = expr(&g, fs, &v, x)
+  if t <= 0: return []
+  if g.tk[t] != tc.TY_TUPLE or tk(g, pi, xu) != ast.N_CALL:
+    nope(&v, "assignment count")
+    return []
+  let ts = tc.tlist(g, t)
+  if ts.len != n:
+    nope(&v, "assignment count")
+    return []
+  for y in ts: out.push(y)
+  return out
+
+# A variable declared from a value of type vt (expression vn, -1 for one of several results): the
+# value's default type, which tc must have given identifier id
+fn define_type_ok(var g: tc.Prog, fs: Fs, var v: V, vn: Int, vt: Int, id: Int) -> Bool:
+  let pi = v.pi
+  var dt = vt
+  if tc.is_untyped(vt):
+    if vt == tc.B_UNIL:
+      nope(&v, "untyped nil")
+      return false
+    if vt == tc.B_UBOOL: dt = tc.B_BOOL
+    else:
+      if vn < 0 or not simple_const(&g, fs, &v, vn, vt):
+        nope(&v, "untyped constant")
+        return false
+      dt = tc.default_type(vt)
+  if not known(&g, fs, &v, dt):
+    nope(&v, "declared type")
+    return false
+  if g.tk[dt] == tc.TY_TUPLE:
+    nope(&v, "tuple")
+    return false
+  if name(g, pi, id) == "_": return true
+  let o = g.pk[pi].use[id]
+  if o < 0 or tc.obj_type(&g, fs, o) != dt:
+    nope(&v, "declared type differs")
+    return false
+  return true
+
+# An assignment's left side x: a variable (marked set, not used), *p, a field, an index (a map's
+# too), or _ ; its type (or -2 for _), 0 when unsure
+fn target(var g: tc.Prog, fs: Fs, var v: V, x0: Int) -> Int:
+  let pi = v.pi
+  let x = unparen(g, pi, x0)
+  let k = tk(g, pi, x)
+  if k == ast.N_IDENT:
+    if name(g, pi, x) == "_": return -2
+    let o = ref(&g, fs, &v, x)
+    if o < 0: return 0
+    if g.ok[o] != tc.O_VAR: return nope(&v, "assignment to a non-variable")
+    let t = g.pk[pi].ety[x]
+    if t <= 0 or not known(&g, fs, &v, t) or tc.obj_type(&g, fs, o) != t: return nope(&v, "target type")
+    return t
+  if k == ast.N_INDEX:
+    let b = na(g, pi, x)
+    let bt = g.pk[pi].ety[b]
+    let t = expr(&g, fs, &v, x)
+    if t <= 0: return 0
+    if bt > 0 and ukind(&g, fs, bt) == tc.TY_MAP: return t
+    if bt > 0 and is_string(&g, fs, bt): return nope(&v, "assignment to a string byte")
+    if not addressable(&g, fs, &v, x): return nope(&v, "assignment to an unaddressable element")
+    return t
+  if k == ast.N_SELECTOR or k == ast.N_STAR:
+    let t = expr(&g, fs, &v, x)
+    if t <= 0: return 0
+    if not addressable(&g, fs, &v, x): return nope(&v, "assignment to an unaddressable value")
+    return t
+  return nope(&v, "assignment target")
+
+fn assign(var g: tc.Prog, fs: Fs, var v: V, n: Int):
+  let pi = v.pi
+  let tok = nf(g, pi, n)
+  let lhs = items(g, pi, na(g, pi, n))
+  let rl = items(g, pi, nb(g, pi, n))
+  if tok == T_DEFINE:
+    let ts = rhs(&g, fs, &v, rl, lhs.len)
+    if v.why.len > 0: return
+    var fresh = 0
+    var newids: [Int] = []
+    var seen: {Str: Bool} = {}
+    let top = v.scopes.len - 1
+    for i in 0..lhs.len:
+      let id = lhs[i]
+      if tk(g, pi, id) != ast.N_IDENT:
+        nope(&v, ":= of a non-name")
+        return
+      let nm = name(g, pi, id) + ""
+      let vn = (rl[i] if rl.len == lhs.len else -1)
+      if nm == "_":
+        if not define_type_ok(&g, fs, &v, vn, ts[i], id): return
+        continue
+      if nm in seen:
+        nope(&v, "repeated name in :=")
+        return
+      seen[nm] = true
+      let old = v.scopes[top].get(nm, -1)
+      if old >= 0:
+        # (redeclared: assigned)
+        if g.pk[pi].use[id] != old:
+          nope(&v, "redeclaration not tc's")
+          return
+        let oldt = tc.obj_type(&g, fs, old)
+        if not assignable(&g, fs, &v, vn, ts[i], oldt):
+          nope(&v, "redeclared value not assignable")
+          return
+        continue
+      fresh += 1
+      if not define_type_ok(&g, fs, &v, vn, ts[i], id): return
+      newids.push(id)
+    if fresh == 0:
+      nope(&v, "no new variables")
+      return
+    for id in newids: declare(&g, &v, id, true)
+    return
+  if tok == T_ASSIGN:
+    var tts: [Int] = []
+    for x in lhs:
+      let t = target(&g, fs, &v, x)
+      if t == 0: return
+      tts.push(t)
+    let ts = rhs(&g, fs, &v, rl, lhs.len)
+    if v.why.len > 0: return
+    for i in 0..lhs.len:
+      let vn = (rl[i] if rl.len == lhs.len else -1)
+      if tts[i] == -2:
+        # (_ = x: x must have a type: no untyped nil, a value)
+        if ts[i] == tc.B_UNIL:
+          nope(&v, "_ = nil")
+          return
+        if tc.is_untyped(ts[i]) and ts[i] != tc.B_UBOOL and (vn < 0 or not simple_const(&g, fs, &v, vn, ts[i])):
+          nope(&v, "_ = constant")
+          return
+        if not tc.is_untyped(ts[i]) and not known(&g, fs, &v, ts[i]):
+          nope(&v, "_ = value")
+          return
+        continue
+      if not assignable(&g, fs, &v, vn, ts[i], tts[i]):
+        nope(&v, "assigned value not assignable")
+        return
+    return
+  # x op= y
+  if lhs.len != 1 or rl.len != 1:
+    nope(&v, "op= count")
+    return
+  let x = lhs[0]
+  let t = target(&g, fs, &v, x)
+  if t <= 0:
+    if t == -2: nope(&v, "_ op=")
+    return
+  # (x is read too)
+  mark_used(&g, &v, x)
+  let y = rl[0]
+  let yt = value(&g, fs, &v, y)
+  if yt <= 0: return
+  let op = tok - 11
+  if op == T_SHL or op == T_SHR:
+    if not is_int(&g, fs, t):
+      nope(&v, "shifted value")
+      return
+    if tc.is_untyped(yt):
+      let c = int_value(&g, fs, &v, y)
+      if c[0] != 1 or c[1] < 0 or c[1] > 10000: nope(&v, "shift count")
+    elif not is_int(&g, fs, yt) or is_const(&g, fs, &v, y): nope(&v, "shift count")
+    return
+  if tc.is_untyped(yt):
+    if yt == tc.B_UNIL or yt == tc.B_UBOOL or not const_to(&g, fs, &v, y, yt, t):
+      nope(&v, "op= value")
+      return
+  elif yt != t:
+    nope(&v, "op= operand types")
+    return
+  if op == T_ADD:
+    if not is_numeric(&g, fs, t) and not is_string(&g, fs, t): nope(&v, "+= type")
+    return
+  if op == T_SUB or op == T_MUL or op == T_QUO:
+    if not is_numeric(&g, fs, t):
+      nope(&v, "op= on non-numbers")
+      return
+    if op == T_QUO: divisor_ok(&g, fs, &v, y)
+    return
+  if op == T_REM or op == T_AND or op == T_OR or op == T_XOR or op == T_ANDNOT:
+    if not is_int(&g, fs, t):
+      nope(&v, "op= on non-integers")
+      return
+    if op == T_REM: divisor_ok(&g, fs, &v, y)
+    return
+  nope(&v, "op=")
+
+fn mark_used(var g: tc.Prog, var v: V, x0: Int):
+  let pi = v.pi
+  let x = unparen(g, pi, x0)
+  if tk(g, pi, x) == ast.N_IDENT:
+    let o = g.pk[pi].use[x]
+    if o >= 0: v.used[o] = true
+
+fn ret(var g: tc.Prog, fs: Fs, var v: V, n: Int):
+  let pi = v.pi
+  var want: [Int] = []
+  for x in v.results[v.results.len - 1]: want.push(x)
+  let l = na(g, pi, n)
+  var xs: [Int] = []
+  if l >= 0: xs = items(g, pi, l)
+  if xs.len == 0:
+    if want.len > 0: nope(&v, "bare return")
+    return
+  if want.len == 0:
+    nope(&v, "return of values from a function without results")
+    return
+  let ts = rhs(&g, fs, &v, xs, want.len)
+  if v.why.len > 0: return
+  if ts.len != want.len:
+    nope(&v, "return count")
+    return
+  for i in 0..want.len:
+    let xn = (xs[i] if xs.len == want.len else -1)
+    if not assignable(&g, fs, &v, xn, ts[i], want[i]):
+      nope(&v, "returned value not assignable")
+      return
+
+fn range_stmt(var g: tc.Prog, fs: Fs, var v: V, n: Int):
+  let pi = v.pi
+  let key = na(g, pi, n)
+  let val = nb(g, pi, n)
+  let x = nc(g, pi, n)
+  let tok = nf(g, pi, n)
+  let xt = value(&g, fs, &v, x)
+  if xt <= 0: return
+  if tc.is_untyped(xt) or not known(&g, fs, &v, xt):
+    nope(&v, "range over an untyped value")
+    return
+  let u = under(&g, fs, xt)
+  var kt = 0
+  var vt = 0
+  let uk = g.tk[u]
+  if uk == tc.TY_SLICE or uk == tc.TY_ARRAY:
+    kt = tc.B_INT
+    vt = g.ta[u]
+  elif uk == tc.TY_PTR:
+    let au = under_ta(&g, fs, u)
+    if au <= 0 or g.tk[au] != tc.TY_ARRAY:
+      nope(&v, "range over a pointer")
+      return
+    kt = tc.B_INT
+    vt = g.ta[au]
+  elif u == tc.B_STRING:
+    kt = tc.B_INT
+    vt = tc.B_INT32
+  elif uk == tc.TY_MAP:
+    kt = g.ta[u]
+    vt = g.tb[u]
+  elif uk == tc.TY_CHAN:
+    if g.tb[u] == 1:
+      nope(&v, "range over a send-only channel")
+      return
+    kt = g.ta[u]
+    if val > 0:
+      nope(&v, "two variables over a channel")
+      return
+  else:
+    nope(&v, "range over a {uk}")
+    return
+  push(&v)
+  if tok == T_DEFINE:
+    var ids: [Int] = []
+    for id in [key, val]:
+      if id <= 0: continue
+      if tk(g, pi, id) != ast.N_IDENT:
+        nope(&v, "range := of a non-name")
+        return
+      ids.push(id)
+    var kinds = [kt, vt]
+    var seen: {Str: Bool} = {}
+    for i in 0..ids.len:
+      let id = ids[i]
+      let want = (kt if id == key else vt)
+      let nm = name(g, pi, id) + ""
+      if nm != "_":
+        if nm in seen:
+          nope(&v, "repeated range variable")
+          return
+        seen[nm] = true
+        let o = g.pk[pi].use[id]
+        if o < 0 or tc.obj_type(&g, fs, o) != want:
+          nope(&v, "range variable type")
+          return
+    for id in ids: declare(&g, &v, id, true)
+  elif tok == T_ASSIGN:
+    for id in [key, val]:
+      if id <= 0: continue
+      let want = (kt if id == key else vt)
+      let t = target(&g, fs, &v, id)
+      if t == 0: return
+      if t != -2 and not assignable(&g, fs, &v, -1, want, t):
+        nope(&v, "range assignment")
+        return
+  elif key > 0 or val > 0:
+    nope(&v, "range form")
+    return
+  v.brk += 1
+  v.cont += 1
+  block(&g, fs, &v, nd(g, pi, n))
+  v.brk -= 1
+  v.cont -= 1
+  pop(&v)
+
+fn switch_stmt(var g: tc.Prog, fs: Fs, var v: V, n: Int):
+  let pi = v.pi
+  push(&v)
+  stmt(&g, fs, &v, na(g, pi, n))
+  let tag = nb(g, pi, n)
+  var tt = 0
+  if tag > 0:
+    let t0 = value(&g, fs, &v, tag)
+    if t0 <= 0: return
+    if tc.is_untyped(t0):
+      nope(&v, "untyped switch tag")
+      return
+    if not known(&g, fs, &v, t0) or not comparable(&g, fs, t0):
+      nope(&v, "switch tag type")
+      return
+    tt = t0
+  let cases = items(g, pi, nc(g, pi, n))
+  var defaults = 0
+  var ints: {Int: Bool} = {}
+  var strs: {Str: Bool} = {}
+  var bools: {Int: Bool} = {}
+  for ci in 0..cases.len:
+    let c = cases[ci]
+    if tk(g, pi, c) != ast.N_CASE:
+      nope(&v, "case")
+      return
+    let l = na(g, pi, c)
+    if l < 0: defaults += 1
+    else:
+      for x in items(g, pi, l):
+        let xt = value(&g, fs, &v, x)
+        if xt <= 0: return
+        if tag > 0:
+          if is_const(&g, fs, &v, x):
+            # (duplicate constant cases: integers and strings the verifier reads)
+            if not tc.is_untyped(xt) and xt != tt:
+              nope(&v, "case type")
+              return
+            if tc.is_untyped(xt) and not const_to(&g, fs, &v, x, xt, tt):
+              nope(&v, "case value")
+              return
+            let cv = cval(&g, fs, &v, x)
+            if cv.k == 1:
+              if cv.i in ints:
+                nope(&v, "duplicate case")
+                return
+              ints[cv.i] = true
+            elif cv.k == 2:
+              if cv.s in strs:
+                nope(&v, "duplicate case")
+                return
+              strs[cv.s + ""] = true
+            elif cv.k == 4:
+              if cv.i in bools:
+                nope(&v, "duplicate case")
+                return
+              bools[cv.i] = true
+            else:
+              nope(&v, "constant case")
+              return
+          else:
+            if operand_type(&g, fs, &v, x, xt, tag, tt) <= 0:
+              nope(&v, "case not comparable")
+              return
+        else:
+          if is_const(&g, fs, &v, x):
+            nope(&v, "constant case without a tag")
+            return
+          if xt != tc.B_UBOOL and not is_bool(&g, fs, xt):
+            nope(&v, "non-boolean case")
+            return
+    # the body: a fallthrough only as its last statement, not in the last case
+    let body = items(g, pi, nb(g, pi, c))
+    push(&v)
+    v.brk += 1
+    for si in 0..body.len:
+      let s = body[si]
+      if tk(g, pi, s) == ast.N_BRANCH and nf(g, pi, s) == K_FALLTHROUGH:
+        if si != body.len - 1 or ci == cases.len - 1 or na(g, pi, s) > 0:
+          nope(&v, "misplaced fallthrough")
+          return
+        continue
+      stmt(&g, fs, &v, s)
+      if v.why.len > 0: return
+    v.brk -= 1
+    pop(&v)
+  if defaults > 1:
+    nope(&v, "multiple defaults")
+    return
+  pop(&v)
+
+# ---- terminating statements (the spec's), for "missing return"
+
+fn terminating(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  if n <= 0: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_RETURN: return true
+  if k == ast.N_EXPRSTMT:
+    let x = unparen(g, pi, g.pk[pi].t.a[n])
+    if g.pk[pi].t.k[x] != ast.N_CALL: return false
+    let f = unparen(g, pi, g.pk[pi].t.a[x])
+    return g.pk[pi].t.k[f] == ast.N_IDENT and g.pk[pi].emd[f] == tc.M_BUILTIN and name(g, pi, f) == "panic"
+  if k == ast.N_BLOCK: return list_terminating(g, pi, g.pk[pi].t.a[n])
+  if k == ast.N_IF:
+    let e = g.pk[pi].t.d[n]
+    return e > 0 and terminating(g, pi, g.pk[pi].t.c[n]) and terminating(g, pi, e)
+  if k == ast.N_FOR:
+    return g.pk[pi].t.b[n] <= 0 and not has_break(g, pi, g.pk[pi].t.d[n], 0)
+  if k == ast.N_SWITCH:
+    var dflt = false
+    let cases = ast.items(g.pk[pi].t, g.pk[pi].t.c[n])
+    for c in cases:
+      if g.pk[pi].t.a[c] < 0: dflt = true
+      let body = ast.items(g.pk[pi].t, g.pk[pi].t.b[c])
+      for s in body:
+        if has_break(g, pi, s, 0): return false
+      if body.len == 0: return false
+      let last = body[body.len - 1]
+      let ft = g.pk[pi].t.k[last] == ast.N_BRANCH and g.pk[pi].t.f[last] == K_FALLTHROUGH
+      if not ft and not list_terminating(g, pi, g.pk[pi].t.b[c]): return false
+    return dflt
+  return false
+
+fn list_terminating(g: tc.Prog, pi: Int, l: Int) -> Bool:
+  if l < 0: return false
+  let xs = ast.items(g.pk[pi].t, l)
+  # (empty statements at the end don't count)
+  var i = xs.len - 1
+  while i >= 0 and g.pk[pi].t.k[xs[i]] == ast.N_EMPTY: i -= 1
+  if i < 0: return false
+  return terminating(g, pi, xs[i])
+
+# Whether statement n has an unlabeled break that refers to the enclosing statement (depth 0: not
+# inside a nested for, switch or select); function literals aren't entered
+fn has_break(g: tc.Prog, pi: Int, n: Int, depth: Int) -> Bool:
+  if n <= 0: return false
+  let k = g.pk[pi].t.k[n]
+  if k == ast.N_BRANCH: return g.pk[pi].t.f[n] == K_BREAK and depth == 0
+  if k == ast.N_BLOCK:
+    for s in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+      if has_break(g, pi, s, depth): return true
+    return false
+  if k == ast.N_IF: return has_break(g, pi, g.pk[pi].t.c[n], depth) or has_break(g, pi, g.pk[pi].t.d[n], depth)
+  if k == ast.N_FOR or k == ast.N_RANGE: return has_break(g, pi, g.pk[pi].t.d[n], depth + 1)
+  if k == ast.N_SWITCH:
+    for c in ast.items(g.pk[pi].t, g.pk[pi].t.c[n]):
+      for s in ast.items(g.pk[pi].t, g.pk[pi].t.b[c]):
+        if has_break(g, pi, s, depth + 1): return true
+    return false
+  if k == ast.N_LABELED: return has_break(g, pi, g.pk[pi].t.b[n], depth)
+  return false
+
+# ---- functions
+
+# A function body (block b of function type ft): its statements, its locals all used, a
+# terminating statement at its end when it has results
+fn body(var g: tc.Prog, fs: Fs, var v: V, b: Int, ft: Int):
+  let pi = v.pi
+  if b <= 0:
+    nope(&v, "no body")
+    return
+  let first = v.decl.len
+  stmts(&g, fs, &v, na(g, pi, b))
+  if v.why.len > 0: return
+  if v.results[v.results.len - 1].len > 0 and not list_terminating(g, pi, na(g, pi, b)):
+    nope(&v, "missing return")
+    return
+  # (locals of nested function literals were checked with theirs; the ones left are this body's)
+  var i = first
+  while i < v.decl.len:
+    let o = v.decl[i]
+    if not (o in v.used):
+      nope(&v, "declared and not used: {g.oname[o]}")
+      return
+    i += 1
+  while v.decl.len > first: let _ = v.decl.pop()
+
+# Function declaration d of target package pi (file fi): its signature and body. "" when it
+# certainly compiles (given that the rest of the package does), else why not sure.
+fn verify_func(var g: tc.Prog, fs: Fs, pi: Int, d: Int) -> Str:
+  var v = V(pi, g.pk[pi].t.file[d])
+  let recv = g.pk[pi].t.a[d]
+  let ft = g.pk[pi].t.c[d]
+  let id = g.pk[pi].t.b[d]
+  let o = g.pk[pi].use[id]
+  if o < 0 or o in g.otp: return "generic or unknown function"
+  if not sig_ok(&g, fs, &v, ft): return v.why
+  let t = tc.obj_type(&g, fs, o)
+  if t <= 0 or g.tk[t] != tc.TY_FUNC or not known(&g, fs, &v, t): return "function type"
+  push(&v)
+  if recv >= 0:
+    # (a method: its receiver, a known type, declared with the parameters)
+    let rl = items(g, pi, recv)
+    if rl.len != 1: return "receiver"
+    let rids = na(g, pi, rl[0])
+    var rte = nb(g, pi, rl[0])
+    if not type_ok_recv(&g, fs, &v, rte): return "receiver type"
+    if rids >= 0:
+      for rid in items(g, pi, rids): declare(&g, &v, rid, false)
+  declare_params(&g, fs, &v, ft)
+  if v.why.len > 0: return v.why
+  v.results.push(tc.tlist(g, g.tb[t]))
+  body(&g, fs, &v, g.pk[pi].t.d[d], ft)
+  return v.why
+
+# A method's receiver type: T or *T, T a type of the package that isn't generic
+fn type_ok_recv(var g: tc.Prog, fs: Fs, var v: V, n0: Int) -> Bool:
+  let pi = v.pi
+  var n = unparen(g, pi, n0)
+  if tk(g, pi, n) == ast.N_STAR: n = unparen(g, pi, na(g, pi, n))
+  if tk(g, pi, n) != ast.N_IDENT: return false
+  let o = g.pk[pi].use[n]
+  if o < 0 or g.ok[o] != tc.O_TYPE or o in g.otp: return false
+  let t = tc.obj_type(&g, fs, o)
+  return known(&g, fs, &v, t)
+
+# ---- shapes: what of a file the compiler reads, by declaration
+
+# A file's tokens (comments aside, but for directives) cut by top-level declaration: the header
+# (package clause, imports), each declaration with its function body taken out, each body, and what
+# follows the last declaration. Two files with equal shapes compile the same; with equal headers and
+# declarations but different bodies, the package compiles when each changed body does (vfy's check).
+type Shape:
+  ok: Bool = false
+  feat: Bool = false    # cgo, //go:embed, //go:linkname, a function without a body: unsure
+  head: Str = ""
+  tail: Str = ""
+  kinds: [Str] = []     # f a function, m a method, g var/const/type, b a function without a body
+  decls: [Str] = []
+  bodies: [Str] = []    # "" none; "!" first when a directive comment is in it
+  starts: [Int] = []    # (shape_of's, not encoded: each declaration's first byte)
+
+fn dg(s: Str) -> Str:
+  var a = 2166136261
+  var b = 84696351
+  let n = s.len
+  var i = 0
+  while i + 4 <= n:
+    let w = s.read_le(i, 4)
+    a = ((a ^ w) * 16777619) & 0xFFFFFFFF
+    b = ((b ^ w) * 1540483477) & 0xFFFFFFFF
+    i += 4
+  while i < n:
+    let w = int(s[i])
+    a = ((a ^ w) * 16777619) & 0xFFFFFFFF
+    b = ((b ^ w) * 1540483477) & 0xFFFFFFFF
+    i += 1
+  let w = n & 0xFFFFFFFF
+  a = ((a ^ w) * 16777619) & 0xFFFFFFFF
+  b = ((b ^ w) * 1540483477) & 0xFFFFFFFF
+  return hx8(a) + hx8(b)
+
+fn hx8(x: Int) -> Str:
+  let digits = "0123456789abcdef"
+  var s = ""
+  var i = 7
+  while i >= 0:
+    let d = (x >> (i * 4)) & 15
+    s += digits[d..d + 1]
+    i -= 1
+  return s
+
+# A comment the compiler reads: //go: and //line directives, //export, build constraints
+fn directive(c: Str) -> Bool:
+  return c.startswith("//go:") or c.startswith("//line ") or c.startswith("/*line ") or c.startswith("//export ") or c.startswith("//extern ") or c.startswith("// +build") or c.startswith("//+build") or c.startswith("#cgo")
+
+fn shape_of(src: Str, var kw: {Str: Int}) -> Shape:
+  var sh = Shape()
+  var sc = scan.scanner(src + "", copy(kw))
+  var toks: [Int] = []
+  var ts: [Int] = []
+  var te: [Int] = []
+  while true:
+    scan.next(&sc)
+    if sc.tok == scan.T_EOF: break
+    toks.push(sc.tok)
+    ts.push(sc.ts)
+    te.push(sc.te)
+    if toks.len > 50000000: return sh
+  if sc.bad.len > 0: return sh
+  # directive comments: (start, text)
+  var cst: [Int] = []
+  var ctx: [Str] = []
+  var ci = 0
+  while ci + 1 < sc.comments.len:
+    let a = sc.comments[ci]
+    let b = sc.comments[ci + 1]
+    let c = src[a..b]
+    if directive(c):
+      cst.push(a)
+      ctx.push(c + "")
+      if c.startswith("//go:embed") or c.startswith("//go:linkname") or c.startswith("#cgo") or c.startswith("//export ") or c.startswith("//extern "): sh.feat = true
+    ci += 3
+  let n = toks.len
+  # matching brackets
+  var mate: [Int] = [-1] * n
+  var stack: [Int] = []
+  for i in 0..n:
+    let t = toks[i]
+    if t == scan.T_LPAREN or t == scan.T_LBRACK or t == scan.T_LBRACE: stack.push(i)
+    elif t == scan.T_RPAREN or t == scan.T_RBRACK or t == scan.T_RBRACE:
+      if stack.len == 0: return sh
+      let o = stack.pop()
+      mate[o] = i
+      mate[i] = o
+  if stack.len > 0: return sh
+  # (the text of tokens lo..hi, with the directives between byte offsets a and b)
+  var i = 0
+  # the header: package clause, imports
+  if n < 3 or toks[0] != scan.K_PACKAGE: return sh
+  i = 0
+  while i < n and toks[i] != scan.T_SEMI: i += 1
+  i += 1
+  while i < n and toks[i] == scan.K_IMPORT:
+    while i < n and toks[i] != scan.T_SEMI:
+      if mate[i] > i: i = mate[i]
+      i += 1
+    i += 1
+  let hend = (te[i - 1] if i > 0 and i <= n else 0)
+  sh.head = dg(tok_text(src, toks, ts, te, 0, i) + dirs_in(cst, ctx, 0, hend))
+  # each "C" import
+  for j in 0..i:
+    if toks[j] == scan.T_STRING and src[ts[j]..te[j]] == "\"C\"": sh.feat = true
+  var prev_end = hend
+  while i < n:
+    let st = i
+    let k = toks[i]
+    if not (k == scan.K_FUNC or k == scan.K_VAR or k == scan.K_CONST or k == scan.K_TYPE): return sh
+    while i < n and toks[i] != scan.T_SEMI:
+      if mate[i] > i: i = mate[i]
+      i += 1
+    # (i: the ; ending it)
+    let last = i - 1
+    let dend = (te[i] if i < n else src.len)
+    var kind = "g"
+    var bo = -1
+    var bc = -1
+    if k == scan.K_FUNC:
+      kind = "m" if st + 1 < n and toks[st + 1] == scan.T_LPAREN else "f"
+      if last > st and toks[last] == scan.T_RBRACE:
+        let o = mate[last]
+        if o > st and not (toks[o - 1] == scan.K_STRUCT or toks[o - 1] == scan.K_INTERFACE):
+          bo = o
+          bc = last
+      if bo < 0:
+        kind = "b"
+        sh.feat = true
+    # (a function with a directive before it isn't a plain new function: "e")
+    if kind == "f" and dirs_in(cst, ctx, prev_end, ts[st]).len > 0: kind = "e"
+    sh.kinds.push(kind)
+    sh.starts.push(ts[st])
+    if bo >= 0:
+      let outer = tok_text(src, toks, ts, te, st, bo + 1) + "\n}}\n" + tok_text(src, toks, ts, te, bc + 1, i + 1)
+      sh.decls.push(dg(outer + dirs_in(cst, ctx, prev_end, ts[bo]) + dirs_in(cst, ctx, te[bc], dend)))
+      let bd = dirs_in(cst, ctx, ts[bo], te[bc])
+      sh.bodies.push(("!" if bd.len > 0 else "") + dg(tok_text(src, toks, ts, te, bo + 1, bc) + bd))
+    else:
+      sh.decls.push(dg(tok_text(src, toks, ts, te, st, i + 1) + dirs_in(cst, ctx, prev_end, dend)))
+      sh.bodies.push("")
+    prev_end = dend
+    i += 1
+  sh.tail = dg(dirs_in(cst, ctx, prev_end, src.len + 1))
+  sh.ok = true
+  return sh
+
+fn tok_text(src: Str, toks: [Int], ts: [Int], te: [Int], lo: Int, hi: Int) -> Str:
+  var parts: [Str] = []
+  for j in lo..hi:
+    if j >= toks.len: break
+    if toks[j] == scan.T_SEMI: parts.push(";")
+    else: parts.push(src[ts[j]..te[j]])
+  return "\n".join(parts)
+
+fn dirs_in(cst: [Int], ctx: [Str], a: Int, b: Int) -> Str:
+  var out = ""
+  for j in 0..cst.len:
+    if cst[j] >= a and cst[j] < b: out += "\n#" + ctx[j]
+  return out
+
+fn enc_shape(sh: Shape) -> Str:
+  if not sh.ok: return "x"
+  var parts = [("F" if sh.feat else "o"), sh.head + "", sh.tail + ""]
+  for j in 0..sh.kinds.len: parts.push(sh.kinds[j] + sh.decls[j] + sh.bodies[j])
+  return " ".join(parts)
+
+fn dec_shape(s: Str) -> Shape:
+  var sh = Shape()
+  let ws = s.split(" ")
+  if ws.len < 3 or (ws[0] != "F" and ws[0] != "o"): return sh
+  sh.feat = ws[0] == "F"
+  sh.head = ws[1] + ""
+  sh.tail = ws[2] + ""
+  for j in 3..ws.len:
+    let w = ws[j]
+    if w.len < 17: return sh
+    sh.kinds.push(w[0..1])
+    sh.decls.push(w[1..17])
+    sh.bodies.push(w[17..w.len])
+  sh.ok = true
+  return sh
+
+# Compares a file's shape before (a) and now (b): [] when equal, or the declarations of b to check
+# (each one's index, then 0 for a changed body, 1 for a new function), or [-1] when the change isn't
+# one the fast path checks (a header, a declaration changed or removed, a new declaration that isn't
+# a function)
+fn shape_diff(a: Shape, b: Shape) -> [Int]:
+  if not a.ok or not b.ok or a.feat or b.feat or a.head != b.head or a.tail != b.tail: return [-1]
+  var out: [Int] = []
+  var i = 0
+  var j = 0
+  while j < b.decls.len:
+    if i < a.decls.len and a.decls[i] == b.decls[j] and a.kinds[i] == b.kinds[j]:
+      if a.bodies[i] != b.bodies[j]:
+        if b.bodies[j].len == 0 or b.bodies[j].startswith("!"): return [-1]
+        out.push(j)
+        out.push(0)
+      i += 1
+      j += 1
+      continue
+    # (a new function, without a receiver)
+    if b.kinds[j] != "f" or b.bodies[j].startswith("!"): return [-1]
+    out.push(j)
+    out.push(1)
+    j += 1
+  if i != a.decls.len: return [-1]
+  return out
+
+# ---- the checks for a changed file
+
+# File fi of target package pi changed from what last built as diff (shape_diff's pairs) says, its
+# declarations starting at starts: "" when the package certainly still compiles for it
+fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [Int], tests: [Bool]) -> Str:
+  if not tc.plain_file(&g, fs, pi, fi): return "a dot import, cgo, or an import vgolint can't load"
+  if g.pk[pi].t.k.len > 4000000: return "too large"
+  let root = g.pk[pi].roots[fi]
+  var decls: [Int] = []
+  for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+    if g.pk[pi].t.k[d] == ast.N_GENDECL and g.pk[pi].t.f[d] == K_IMPORT: continue
+    decls.push(d)
+  if decls.len != starts.len: return "declarations differ from the tokens'"
+  for j in 0..decls.len:
+    if g.pk[pi].t.pos[decls[j]] != starts[j]: return "declaration positions differ"
+  # (a non-test file is checked here with the package's _test.go files, which the plain package
+  # (go build) doesn't have: no name a test file declares may appear in a changed body, and no test
+  # file may declare a method (an interface could be satisfied only with it))
+  var tnames: {Str: Bool} = {}
+  let plain = fi < tests.len and not tests[fi]
+  if plain:
+    for tf in 0..tests.len:
+      if not tests[tf] or tf >= g.pk[pi].roots.len: continue
+      let es = ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].roots[tf]])
+      for e in es:
+        let k = g.pk[pi].t.k[e]
+        if k == ast.N_FUNCDECL:
+          if g.pk[pi].t.a[e] >= 0: return "a method in a _test.go file"
+          tnames[g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[e]]] + ""] = true
+        elif k == ast.N_GENDECL:
+          for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[e]):
+            let sk = g.pk[pi].t.k[sp]
+            if sk == ast.N_TYPESPEC: tnames[g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[sp]]] + ""] = true
+            elif sk == ast.N_VALUESPEC:
+              for vid in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]): tnames[g.pk[pi].t.names[g.pk[pi].t.s[vid]] + ""] = true
+  var x = 0
+  while x + 1 < diff.len:
+    let d = decls[diff[x]]
+    let is_new = diff[x + 1] == 1
+    x += 2
+    if g.pk[pi].t.k[d] != ast.N_FUNCDECL or g.pk[pi].t.d[d] <= 0: return "not a function"
+    let id = g.pk[pi].t.b[d]
+    let nm = g.pk[pi].t.names[g.pk[pi].t.s[id]] + ""
+    if is_new:
+      let why = new_name_ok(&g, fs, pi, d, nm)
+      if why.len > 0: return why
+    # (a body of under 20000 nodes, each type in it under 64 KB: a stack frame under 1 GB)
+    let bd = g.pk[pi].t.d[d]
+    if count_nodes(g, pi, bd) > 20000: return "{nm}: a large body"
+    if tnames.len > 0:
+      let lo = g.pk[pi].t.pos[d]
+      let hi = g.pk[pi].t.end[d]
+      for n in 1..g.pk[pi].t.k.len:
+        if g.pk[pi].t.file[n] == fi and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.pos[n] >= lo and g.pk[pi].t.pos[n] < hi and g.pk[pi].t.s[n] >= 0 and g.pk[pi].t.names[g.pk[pi].t.s[n]] in tnames: return "{nm}: a name a _test.go file declares"
+    let why = verify_func(&g, fs, pi, d)
+    if why.len > 0: return "{nm}: {why}"
+    if refs_package(&g, fs, pi, g.pk[pi].t.d[d]) and named_elsewhere(g, pi, id) and init_refs(&g, pi): return "{nm}: may join an initialization cycle"
+  return imports_used(&g, fs, pi, fi)
+
+fn count_nodes(g: tc.Prog, pi: Int, b: Int) -> Int:
+  let lo = g.pk[pi].t.pos[b]
+  let hi = g.pk[pi].t.end[b]
+  let f = g.pk[pi].t.file[b]
+  var c = 0
+  for n in 1..g.pk[pi].t.k.len:
+    if g.pk[pi].t.file[n] == f and g.pk[pi].t.pos[n] >= lo and g.pk[pi].t.pos[n] < hi: c += 1
+  return c
+
+# A file's own language version: a //go:build line naming a go1.N version
+fn has_go_version(src: Str) -> Bool:
+  for l in src.split("\n"):
+    let t = l.strip()
+    if t.startswith("package "): return false
+    if (t.startswith("//go:build") or t.startswith("// +build") or t.startswith("//+build")) and t.find("go1") >= 0: return true
+  return false
+
+# A new function's name: unexported, not special, declared once in the package, not an import's
+# name in any of its files, not a predeclared name
+fn new_name_ok(var g: tc.Prog, fs: Fs, pi: Int, d: Int, nm: Str) -> Str:
+  if g.pk[pi].t.a[d] >= 0: return "a new method"
+  if nm == "_" or nm == "init" or nm == "main" or exported(nm): return "a new function {nm}"
+  # (ASCII, not upper case: unexported as go/token.IsExported says, so no importer's dot import sees it)
+  for i in 0..nm.len:
+    let c = nm[i]
+    if c >= 128: return "a new function with a non-ASCII name"
+  if not ((nm[0] >= 'a' and nm[0] <= 'z') or nm[0] == '_'): return "a new function {nm}"
+  if nm in g.universe: return "{nm} shadows a predeclared name"
+  var count = 0
+  for fi in 0..g.pk[pi].roots.len:
+    let root = g.pk[pi].roots[fi]
+    let es = ast.items(g.pk[pi].t, g.pk[pi].t.c[root])
+    for e in es:
+      let k = g.pk[pi].t.k[e]
+      if k == ast.N_FUNCDECL:
+        if g.pk[pi].t.a[e] < 0 and g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[e]]] == nm: count += 1
+      elif k == ast.N_GENDECL:
+        for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[e]):
+          let sk = g.pk[pi].t.k[sp]
+          if sk == ast.N_TYPESPEC:
+            if g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[sp]]] == nm: count += 1
+          elif sk == ast.N_VALUESPEC:
+            for vid in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]):
+              if g.pk[pi].t.names[g.pk[pi].t.s[vid]] == nm: count += 1
+          elif sk == ast.N_IMPORT:
+            let inn = g.pk[pi].t.a[sp]
+            var iname = ""
+            if inn > 0: iname = g.pk[pi].t.names[g.pk[pi].t.s[inn]] + ""
+            else:
+              let pn = g.pk[pi].t.b[sp]
+              let lit = g.pk[pi].t.names[g.pk[pi].t.s[pn]]
+              if lit.len < 2: return "import"
+              let q = tc.load_pkg(&g, fs, lit[1..lit.len - 1], g.pk[pi].std)
+              if q < 0 or g.pk[q].name.len == 0: return "an import vgolint can't load"
+              iname = g.pk[q].name + ""
+            if iname == nm or iname == ".": return "{nm}: an import's name"
+  if count != 1: return "{nm} declared {count} times"
+  return ""
+
+# Whether body b refers to a package-level variable or function (or a method) of package pi
+fn refs_package(var g: tc.Prog, fs: Fs, pi: Int, b: Int) -> Bool:
+  let lo = g.pk[pi].t.pos[b]
+  let hi = g.pk[pi].t.end[b]
+  let f = g.pk[pi].t.file[b]
+  for n in 1..g.pk[pi].t.k.len:
+    if g.pk[pi].t.file[n] != f or g.pk[pi].t.pos[n] < lo or g.pk[pi].t.pos[n] >= hi: continue
+    if g.pk[pi].t.k[n] != ast.N_IDENT or n >= g.pk[pi].use.len: continue
+    let o = g.pk[pi].use[n]
+    if o < 0 or g.opkg[o] != pi: continue
+    if g.ok[o] == tc.O_FUNC: return true
+    if g.ok[o] == tc.O_VAR:
+      let onm = g.oname[o] + ""
+      if tc.scope_get(&g, fs, pi, onm) == o: return true
+  return false
+
+# Whether an identifier other than id, anywhere in package pi, has id's name (a function or method
+# no one names can't be in an initialization cycle)
+fn named_elsewhere(g: tc.Prog, pi: Int, id: Int) -> Bool:
+  # (by text: a name's number differs between files, ast.append doesn't intern them again)
+  let nm = g.pk[pi].t.names[g.pk[pi].t.s[id]]
+  for n in 1..g.pk[pi].t.k.len:
+    if n != id and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.s[n] >= 0 and g.pk[pi].t.names[g.pk[pi].t.s[n]] == nm: return true
+  return false
+
+# Whether a package-level variable's initializer of package pi refers to a variable or function (or
+# method) of the package: then a changed body referring to one could close an initialization cycle
+fn init_refs(var g: tc.Prog, pi: Int) -> Bool:
+  for fi in 0..g.pk[pi].roots.len:
+    let root = g.pk[pi].roots[fi]
+    for e in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if g.pk[pi].t.k[e] != ast.N_GENDECL or g.pk[pi].t.f[e] != K_VAR: continue
+      for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[e]):
+        let vals = g.pk[pi].t.c[sp]
+        if vals < 0: continue
+        let lo = g.pk[pi].t.pos[sp]
+        let hi = g.pk[pi].t.end[sp]
+        for n in 1..g.pk[pi].t.k.len:
+          if g.pk[pi].t.file[n] != fi or g.pk[pi].t.pos[n] < lo or g.pk[pi].t.pos[n] >= hi: continue
+          if n >= g.pk[pi].use.len: continue
+          let o = g.pk[pi].use[n]
+          if o >= 0 and g.opkg[o] == pi and (g.ok[o] == tc.O_FUNC or g.ok[o] == tc.O_VAR): return true
+  return false
+
+# Each import of file fi used (by an identifier tc resolved to it), as the compiler requires
+fn imports_used(var g: tc.Prog, fs: Fs, pi: Int, fi: Int) -> Str:
+  var want: {Int: Str} = {}
+  var ims: [Int] = []
+  for im in g.pk[pi].imps[fi]: ims.push(im)
+  for im in ims:
+    let nn = g.pk[pi].t.a[im]
+    if nn > 0:
+      let nm = g.pk[pi].t.names[g.pk[pi].t.s[nn]]
+      if nm == "_": continue
+      if nm == ".": return "a dot import"
+    let pn = g.pk[pi].t.b[im]
+    let lit = g.pk[pi].t.names[g.pk[pi].t.s[pn]]
+    if lit.len < 2: return "import"
+    let q = tc.load_pkg(&g, fs, lit[1..lit.len - 1], g.pk[pi].std)
+    if q < 0: return "an import vgolint can't load"
+    want[q] = lit + ""
+  var seen: {Int: Bool} = {}
+  for n in 1..g.pk[pi].t.k.len:
+    if g.pk[pi].t.file[n] != fi or g.pk[pi].t.k[n] != ast.N_IDENT or n >= g.pk[pi].use.len: continue
+    let o = g.pk[pi].use[n]
+    if o >= 0 and g.ok[o] == tc.O_PKGNAME: seen[g.oaux[o]] = true
+  for q, lit in want:
+    if not (q in seen): return "{lit} not used"
+  return ""

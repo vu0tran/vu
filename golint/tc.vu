@@ -114,6 +114,9 @@ type Pk:
   wnodes: [Int] = []
   wpos: [Int] = []
   wsize: [Int] = []
+  # (a target package's identifiers no scope declares, in a file without dot imports or cgo: names the
+  # go command rejects as undefined; main.lint_one runs no type-dependent linter on such a package)
+  undef: [Int] = []
 
 type Prog:
   pk: [Pk]
@@ -217,7 +220,28 @@ type Prog:
   zx_words: [{Str: Int}] = []
   zx_graphs: [{Str: [Str]}] = []
   zx_ent: {Str: Float} = {}
+  quiet: Int = 0      # (> 0: a failed lookup isn't recorded in Pk.undef: composite_elems' keys of an unknown type)
   gs_rx: {Str: rx.Rx} = {}   # (gosec's regular expressions, compiled once per worker: gs_core.rx_match)
+
+# A Prog for a helper thread that lints part of g's target package (main.lint_one's split): the
+# run's shared tables, memos and settings, nothing loaded (it loads what its part asks for, as
+# another worker would).
+fn sibling(fs: Fs, g: Prog) -> Prog:
+  var h = new_prog(g.goroot, g.modcache)
+  h.facts = g.facts.share()
+  h.pfacts = g.pfacts.share()
+  for k, v in g.env: h.env[k] = v + ""
+  h.msrc = g.msrc.share()
+  h.mfile = g.mfile.share()
+  h.dsrc = g.dsrc.share()
+  h.dast = g.dast.share()
+  h.trace = g.trace
+  h.stream = g.stream
+  for t in g.tags: h.tags.push(t + "")
+  h.dcache = g.dcache + ""
+  h.dkey = g.dkey + ""
+  read_gomod(fs, &h, g.mod_dir)
+  return h
 
 fn empty_srcs() -> {Str: Str}:
   return {}
@@ -1062,14 +1086,16 @@ fn ensure_file(var g: Prog, fs: Fs, pi: Int, lf: Int):
   g.pk[pi].lparsed[lf] = true
   let di = g.pk[pi].dpi
   if di >= 0 and g.dps[di].value.cfile.len > 0:
-    # (from the cache: this file's own entry, read only now that it's needed)
-    let s = fs.read(g.dps[di].value.cfile + ".{lf}") else ""
+    # (from the cache: this file's own entry, read only now that it's needed, once for the run's
+    # workers (mfile, by its absolute path): each read on its own was 6.5% of an uncached run's time
+    # on x/net, opening the same entries in ten workers)
+    let sv = g.mfile.get(g.dps[di].value.cfile + ".{lf}", fn(p) => read_src(fs, p))
     var r = Rd(0, true)
     var src = ""
-    var ok = s.len > 0 and get_str(s, &r) == g.dps[di].value.ckey + "\n{lf}"
+    var ok = sv.value.ok and sv.value.text.len > 0 and get_str(sv.value.text, &r) == g.dps[di].value.ckey + "\n{lf}"
     if ok:
-      src = get_str(s, &r)
-      ok = r.ok and add_enc(&g, pi, lf, s, r.at, src)
+      src = get_str(sv.value.text, &r)
+      ok = r.ok and add_enc(&g, pi, lf, sv.value.text, r.at, src)
     if not ok:
       # (no entry, or one that doesn't read back: the file itself)
       src = fs.read(g.dps[di].value.paths[lf]) else ""
@@ -2033,13 +2059,34 @@ fn expr(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
   g.pk[pi].ety[n] = t
   return t
 
+# Whether file fi of package pi has no dot import, no import "C", and imports only packages vgolint
+# loads (its names all come from the package, its imports and the universe: Pk.undef)
+fn plain_file(var g: Prog, fs: Fs, pi: Int, fi: Int) -> Bool:
+  if fi < 0 or fi >= g.pk[pi].imps.len: return false
+  var paths: [Str] = []
+  for im in g.pk[pi].imps[fi]:
+    let nmn = g.pk[pi].t.a[im]
+    if nmn > 0 and g.pk[pi].t.names[g.pk[pi].t.s[nmn]] == ".": return false
+    let pn = g.pk[pi].t.b[im]
+    if pn <= 0: return false
+    let lit = g.pk[pi].t.names[g.pk[pi].t.s[pn]]
+    if lit == "\"C\"" or lit.len < 2: return false
+    paths.push(lit[1..lit.len - 1])
+  # (and every import loaded: a package vgolint can't find may be the one declaring the name)
+  for path in paths:
+    let q = load_pkg(&g, fs, path, g.pk[pi].std)
+    if q < 0 or g.pk[q].name.len == 0: return false
+  return true
+
 fn expr1(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
   let k = g.pk[pi].t.k[n]
   if k == ast.N_IDENT:
     let nm = g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
     if nm == "_": return 0
     let o = lookup(&g, fs, pi, fi, nm)
-    if o < 0: return 0
+    if o < 0:
+      if g.pk[pi].target and g.quiet == 0 and plain_file(&g, fs, pi, fi): g.pk[pi].undef.push(n)
+      return 0
     if g.pk[pi].use[n] < 0: g.pk[pi].use[n] = o
     let ok = g.ok[o]
     if ok == O_TYPE:
@@ -2264,7 +2311,11 @@ fn composite_elems(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, t: Int):
         set(&g, pi, key, ft, M_VALUE)
         expr(&g, fs, pi, fi, g.pk[pi].t.b[e], ft)
       else:
+        # (a key of a literal whose type isn't known may be a field name)
+        let q = u <= 0 and g.pk[pi].t.k[key] == ast.N_IDENT
+        if q: g.quiet += 1
         expr(&g, fs, pi, fi, key, kt)
+        if q: g.quiet -= 1
         expr(&g, fs, pi, fi, g.pk[pi].t.b[e], et)
     elif is_struct:
       expr(&g, fs, pi, fi, e, 0)
@@ -2655,6 +2706,11 @@ fn stmt(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int):
     var ta = -1
     if g.pk[pi].t.k[guard] == ast.N_ASSIGN:
       sym = ast.item(g.pk[pi].t, g.pk[pi].t.a[guard], 0)
+      # (`switch &a := x.(type)`: go/parser takes it, the compiler doesn't: the go command answers, as
+      # for an undefined name)
+      if g.pk[pi].t.k[sym] != ast.N_IDENT:
+        if g.pk[pi].target and plain_file(&g, fs, pi, fi): g.pk[pi].undef.push(sym)
+        sym = -1
       ta = resolve_unparen(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[guard], 0))
     else: ta = resolve_unparen(g, pi, g.pk[pi].t.a[guard])
     var yt = 0

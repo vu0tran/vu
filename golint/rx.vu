@@ -41,10 +41,12 @@ fn lit_escape(c: Byte) -> Str:
 fn translate(p: Str, var err: Str) -> Str:
   var out = ""
   var ci: [Bool] = [false]       # the (?i) flag, per open group
+  var sa: [Bool] = [false]       # the (?s) flag (. matches \n), per open group
   var i = 0
   while i < p.len:
     let c = p[i]
     let fold = ci[ci.len - 1]
+    let dotall = sa[sa.len - 1]
     if c == '\\' and i + 1 < p.len:
       let e = p[i + 1]
       if e == 'Q':
@@ -79,14 +81,17 @@ fn translate(p: Str, var err: Str) -> Str:
             return ""
           out += "("
           ci.push(fold)
+          sa.push(dotall)
           i = gt + 1
           continue
         var set_i = fold
+        var set_s = dotall
         var neg = false
         while j < p.len and p[j] != ')' and p[j] != ':':
           if p[j] == '-': neg = true
           elif p[j] == 'i': set_i = not neg
-          elif not (p[j] == 's' or p[j] == 'm' or p[j] == 'U'):
+          elif p[j] == 's': set_s = not neg
+          elif not (p[j] == 'm' or p[j] == 'U'):
             err = "error parsing regexp: invalid or unsupported Perl syntax: `" + p[i..min(j + 1, p.len)] + "`"
             return ""
           j += 1
@@ -95,18 +100,22 @@ fn translate(p: Str, var err: Str) -> Str:
           return ""
         if p[j] == ')':
           ci[ci.len - 1] = set_i
+          sa[sa.len - 1] = set_s
           i = j + 1
           continue
         out += "(?:"
         ci.push(set_i)
+        sa.push(set_s)
         i = j + 1
         continue
       out += "("
       ci.push(fold)
+      sa.push(dotall)
       i += 1
       continue
     if c == ')':
       if ci.len > 1: ci.pop()
+      if sa.len > 1: sa.pop()
       out += ")"
       i += 1
       continue
@@ -163,6 +172,10 @@ fn translate(p: Str, var err: Str) -> Str:
       out += "[" + str([c, other_case(c)]) + "]"
       i += 1
       continue
+    if c == '.' and dotall:
+      out += "[\\s\\S]"
+      i += 1
+      continue
     out += p[i..i + 1]
     i += 1
   return out
@@ -179,10 +192,9 @@ fn check(p: Str) -> Str:
   var err = ""
   let t = translate(p, &err)
   if err.len > 0: return err
-  match re.compile(t):
-    ok(r): return ""
-    err(msg): return "error parsing regexp: " + msg
-  return ""
+  let msg = re.check(t)   # (compile's error, without building the DFAs)
+  if msg == "": return ""
+  return "error parsing regexp: " + msg
 
 fn matches(x: Rx, s: Str) -> Bool:
   if not x.ok: return false
