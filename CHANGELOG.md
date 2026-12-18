@@ -30,6 +30,73 @@ minutes late behind the gate's 16 parts) and the longest gate part (31 minutes).
 
 Not measured yet: the next runs' times (this PR's own runs are the first; the times files come from
 its gate run).
+## Small fixed loops written out; a body's var followed in order (bench/llm Sonnet life -48% instructions, -42% cycles)
+
+Loop copies (versioned, c4_stmt.vu) are made for three levels of nesting at most. Sonnet's Game of Life
+counts neighbours with `for dr in 0..3: for dc in 0..3:` inside its generation, row and column loops,
+so the neighbour loops got no copies and every `cur[rr * w + cc]` (rr and cc wrapped lets of r + dr and
+c + dc) and every `cnt += ...` stayed checked.
+
+- A range loop inside another loop whose bounds are Int literals, with at most 8 passes and at most 400
+  nodes written out, is now written out before checking (unr_inline, c5_build.vu): one `if true:` block a
+  pass (its own scope, so locals drop and views end where the pass did), the counter replaced by a const
+  per value (`dr__urk1`: an Int exactly as the counter was, so `let b: Byte = dr` is still refused, where
+  a literal would be taken as a Byte), the body's lets renamed apart (`rr__ur3`, each declared once, so
+  the enclosing loop's proofs read it: vaff_mod_index), every node a fresh id. A first-level `if C:
+  continue` is folded when the counters decide C (`dr == 1 and dc == 1`: the centre pass is gone) and
+  otherwise puts the rest of the pass under `if not C:`. Not with a break, another continue, a closure,
+  a spawn, a select, a comprehension, a par or special loop or if, or a counter assigned or passed with
+  &. Release builds only; a compile error names the renamed things as written (unr_demangle). The
+  wrapped reads are then proven at the column loop, as for Haiku's hand-written neighbours.
+- A var the loop body declares (`var cnt = 0`, an Int) whose every assignment is in its own block or an
+  if's branches there (not in a nested loop, match, closure or other block), declared once and never
+  passed with &, is followed statement by statement (rp_flow, rp_stmt): `cnt += e` adds without a check
+  when cnt's range there plus e's fits, and a branch's value is joined after its if (with the value
+  before when there's no else). The eight `cnt += cur[..]` (elements 0 or 1: element facts) add
+  unchecked. Before, such a var only had the box every assigned var gets, which a sum leaves.
+
+| bench/llm life (400 x 400, 60 generations), VU_THREADS=1, best of 3 | instructions | cycles |
+|---|---|---|
+| Sonnet | 0.730G -> 0.377G | 0.127G -> 0.073G |
+| Rust's twin (rustc -O) | 2.01G | 0.293G |
+
+Haiku's (written out by hand) takes 0.088G cycles from the round before; the Sonnet program is now
+4.0x faster than its Rust twin in cycles.
+
+Attacks: tests/targeted/5980_unroll_continue.vu (continues folded true, false and unknown, negative and
+inclusive bounds, one pass, empty and reversed ranges; against Python), 5981_unroll_counter_types.vu
+(the counter as a Byte is refused as before), 5982_unroll_names_in_errors.vu (an error names `x`, not
+`x__urN`), 5983_unroll_scope.vu (a view of a field ends with the pass, a return from a pass, an inner
+while with break; against Python), 5984_flow_join_overflow.vu (a value set in an elif's nested if
+reaches the add after the if, which stops), 5985_flow_nested_loop_checked.vu (adds in a nested loop or
+of unknown range keep their checks), 5986_unroll_wrapped_negative.vu (`(c + dc - 1) % w` is -1: the
+proof's check fails and the read stops with the same message), 5987_unroll_life.vu (7x9 torus, 5
+generations, against Python), 5988_unroll_match_try.vu (a match, an optional binding and a `?` in a
+written-out pass), 5989_flow_ref_checked.vu (a var passed with & keeps its check). Round 1 found that
+release builds named renamed lets in errors (`'x__u4' can't be modified`) and that an assigned counter
+gave a const's message instead of the counter's: fixed (unr_demangle; such a loop isn't written out).
+Round 2 (shift and division of the counter, max/abs, 2x2x2 nests, 8 and 9 passes, Float sums, a var set
+in a match arm, a while or through &) found nothing.
+Round 3 (an independent review, against the parent compiler and --debug) found four, fixed:
+- a body's let was renamed at every mention of its name, so a match arm's binding `A(t)` before `let t`,
+  a call of a function `t` before it, or a global const `t` read before it became `t__urN` (unknown
+  name). A let is now renamed only when nothing before it in the body mentions its name and nothing
+  after it binds or calls it (unr_rename_ok), and only from its statement on; otherwise the passes keep
+  the name, each in its own scope. tests/targeted/6140_unroll_arm_binding.vu, 6141, 6142.
+- `d.bump()` of a method with a var self on the counter gave a const's error instead of the counter's:
+  a counter used as a receiver isn't written out (6143_unroll_counter_receiver.vu). The demangling also
+  handles an error's display form `t.urN`.
+- An older bug made visible: a function that eprints and goes on was "pure, aborting" for computing a
+  call once (once_call), at compile time (ce_fns) and sharing calls (cse_key), so `f(3)` in a loop, or
+  `f(d)` once written out, eprinted once instead of every time. g.pw_false is now the strict purity
+  (pure_from with eprint not an abort); only autopar's chunks take eprint as an abort, as before.
+  tests/run_cli.sh checks the count of eprints.
+
+Broad comparison against vu-fast-ten (86 programs: bench/llm, bench/lib, bench/workloads): only the two
+Sonnet lifes changed (v2's 0.729G -> 0.364G instructions, 0.193G -> 0.141G cycles); four others moved
+1-2% with identical C (noise); every output the same (rerun after round 3).
+Suites: targeted 2182/2182, TSan 136/136, run_cli 93/94 (the failure is --static, which macOS can't do).
+
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
 Game of Life on a torus reads `g[up * w + (c + w - 1) % w]`: the column wraps through a `let lf =

@@ -1,0 +1,35 @@
+# attack: written-out passes holding a match, an optional binding, a ? that returns early from a throwing function
+# expect: output 9 -2
+type Op:
+  Add(n: Int)
+  Neg
+  Skip
+
+fn step(x: Int, k: Int) -> Int throws:
+  if x > 1000: fail "too big {x}"
+  return x + k
+
+fn look(m: {Int: Int}, k: Int) -> Int?:
+  if k in m: return m[k]
+  return nil
+
+fn run(ops: [Op], m: {Int: Int}) -> Int throws:
+  var acc = 1
+  for i in 0..ops.len:
+    for k in 0..3:
+      match ops[i]:
+        Add(n): acc += n * k
+        Neg: acc = 0 - acc
+        Skip: acc += 0
+      if v = look(m, k + i):
+        acc += v
+      acc = step(acc, k)?
+  return acc
+
+fn main():
+  var m: {Int: Int} = {}
+  m[2] = 5
+  m[4] = 7
+  let a = run([Add(2), Neg, Skip, Add(1)], m) else -1
+  let b = run([Add(200), Add(300)], m) else -2
+  print("{a} {b}")

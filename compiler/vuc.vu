@@ -228,8 +228,35 @@ fn inst_disp(name: Str, i: Int) -> Str:
   if is_digit(name[0]): return "(" + join(targs, ", ") + ")"
   return disp(name[0..i]) + "[" + join(targs, ", ") + "]"
 
-fn report(ctx: Ctx, where: Int, msg: Str):
+# A name as the program wrote it: a loop written out (unr_inline in c5_build.vu) renames its body's lets
+# x__urN and its counter's values x__urkN or x__urkmN.
+fn unr_demangle(m: Str) -> Str:
+  # (a name written with __ is refused as it was written)
+  if not (m.contains("__ur") or m.contains(".ur")) or m.contains("can't contain '__'"): return m
+  var out = ""
+  var i = 0
+  while i < m.len:
+    # (as the C names it, x__ur3, or as an error shows a name with __, x.ur3)
+    var at = -1
+    if i + 4 < m.len and m[i] == '_' and m[i + 1] == '_' and m[i + 2] == 'u' and m[i + 3] == 'r': at = i + 4
+    elif i > 0 and i + 3 < m.len and m[i] == '.' and m[i + 1] == 'u' and m[i + 2] == 'r': at = i + 3
+    if at > 0:
+      var j = at
+      if j < m.len and m[j] == 'k': j += 1
+      if j < m.len and m[j] == 'm' and j > at: j += 1
+      let d0 = j
+      while j < m.len and m[j] >= '0' and m[j] <= '9': j += 1
+      let endok = j >= m.len or not (m[j] == '_' or (m[j] >= '0' and m[j] <= '9') or (m[j] >= 'a' and m[j] <= 'z') or (m[j] >= 'A' and m[j] <= 'Z'))
+      if j > d0 and endok:
+        i = j
+        continue
+    out += m[i..i + 1]
+    i += 1
+  return out
+
+fn report(ctx: Ctx, where: Int, m0: Str):
   let line = lnum(where)
+  let msg = unr_demangle(m0)
   if line == 0 and not ctx.json:
     eprint(ctx.path + ": error: " + msg)
     exit(1)
@@ -23061,6 +23088,7 @@ type RCtx:
   ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
   lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
   lits: {Str: IV} = {}   # elem_facts: vars only ever assigned Int literals -> the hull of those (ef_lit_vars)
+  flow: {Str: Bool} = {} # vars followed statement by statement (rp_flow)
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -23398,6 +23426,7 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     elif c.facts and st.flag and st.name in c.lits and r.ok and (st.ty == "" or st.ty == "Int") and not (st.name in s.changed or st.name in s.inc or st.name in s.dec):
       let lv = c.lits[st.name]
       env[st.name] = iv_mk(min(r.lo, lv.lo), max(r.hi, lv.hi), r.deps, [])
+    elif c.depth == 0 and st.flag and st.name in c.flow: env[st.name] = r
     elif (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
     else: env[st.name] = r
     return
@@ -23421,14 +23450,46 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     let r = rp_bin(&c, st.id, m, op, iv_copy(c.hyp[x]), r0)
     rp_hyp_set(&c, x, r)
     return
+  if k == "assign" and c.depth == 0 and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name in c.flow and st.kids[0].name in env:
+    # (a var followed in order: its range here is its value's)
+    let x = st.kids[0].name
+    let r0 = rp_expr(g, &c, s, st.kids[1], &env)
+    if st.op == "=":
+      env[x] = r0
+      return
+    let op = st.op[0..st.op.len - 1]
+    var m = ""
+    if op == "+" or op == "-": m = "+"   # (s_assign adds or subtracts without a check)
+    env[x] = rp_bin(&c, st.id, m, op, iv_copy(env[x]), r0)
+    return
   if k == "if":
     rp_expr(g, &c, s, st.kids[0], &env)
+    var ends: [{Str: IV}] = []
     for bi in 1..st.kids.len:
       var benv: {Str: IV} = {}
       for x, v in env: benv[x] = iv_copy(v)
       if st.flag2: benv[st.name] = iv_top()
       elif c.depth == 0: rp_narrow(g, &c, s, st.kids[0], bi == 1, &benv, st.kids[bi])
-      rp_block(g, &c, s, st.kids[bi], &benv, assigned)
+      var inner: {Str: IV} = {}
+      for x, v in benv: inner[x] = iv_copy(v)
+      for bst in st.kids[bi].kids: rp_stmt(g, &c, s, bst, &inner, assigned)
+      ends.push(inner)
+    # (a followed var after the if: any branch's value, or its value before when there's no else)
+    if c.depth == 0 and c.flow.len > 0:
+      var joined: {Str: IV} = {}
+      for x, v in env:
+        if not (x in c.flow): continue
+        var h = iv_copy(v)
+        if st.kids.len > 2:
+          if x in ends[0]: h = iv_copy(ends[0][x])
+          else: h = iv_top()
+        for be in ends:
+          var bv = iv_top()
+          if x in be: bv = iv_copy(be[x])
+          if not h.ok or not bv.ok: h = iv_top()
+          else: h = iv_mk(min(h.lo, bv.lo), max(h.hi, bv.hi), h.deps, bv.deps)
+        joined[x] = h
+      for x, v in joined: env[x] = iv_copy(v)
     return
   if k == "range":
     let a = rp_expr(g, &c, s, st.kids[0], &env)
@@ -23773,6 +23834,7 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
   let assigned: {Str: Bool} = {}
   var env: {Str: IV} = {}
   if c.clo > c.chi: return c
+  rp_flow(n.kids[n.kids.len - 1], s, n.name, &c.flow)
   rp_block(g, &c, s, n.kids[n.kids.len - 1], &env, assigned)
   var total: {Str: Int} = {}
   rp_count_assigns(n.kids[n.kids.len - 1], &total)
@@ -23781,6 +23843,51 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
     if c.hseen.get(x, 0) != total.get(x, 0): missed.push(x + "")
   for x in missed: c.viol[x] = true
   return c
+
+# The vars a loop's body declares (var x = e, no type or Int) whose every assignment is in the block
+# that declares them or in an if's branches within it (never in a nested loop, match, closure or other
+# block, so each runs at most once between the declaration and the end of its block), declared once
+# and never passed with &: rp_stmt follows their ranges in order (x += e from x's range then, not a box)
+# and joins them after an if. A body's `var cnt = 0` then `cnt += xs[..]` eight times (a neighbour count
+# written out, unr_inline in c5_build.vu) adds without checks when the elements' ranges bound the sum.
+fn rp_flow(b: Node, s: VScan, lv: Str, var out: {Str: Bool}):
+  var decl: {Str: Int} = {}
+  var asg: {Str: [Int]} = {}
+  var next = 0
+  for st in b.kids: rp_flow_walk(st, 0, &next, &decl, &asg)
+  for x, r in decl:
+    if r < 0 or x == lv or x in s.refd: continue
+    var ok = true
+    if x in asg:
+      for ar in asg[x]:
+        if ar != r: ok = false
+    if ok: out[x] = true
+
+# (reg: the region e is in; an if's branches stay in its region, any other node's parts are a new one)
+fn rp_flow_walk(e: Node, reg: Int, var next: Int, var decl: {Str: Int}, var asg: {Str: [Int]}):
+  if e.k == "let":
+    if e.flag and (e.ty == "" or e.ty == "Int") and e.name2 == "" and e.names.len == 0 and e.name != "":
+      if e.name in decl: decl[e.name] = -1
+      else: decl[e.name] = reg
+    elif e.name in decl: decl[e.name] = -1
+    for k in e.kids: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name":
+    var l: [Int] = []
+    if e.kids[0].name in asg: l = copy(asg[e.kids[0].name])
+    l.push(reg)
+    asg[e.kids[0].name] = l
+    for k in e.kids: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  if e.k == "if" and e.op == "" and not e.is_par:
+    for k in e.kids:
+      if k.k == "block":
+        for st in k.kids: rp_flow_walk(st, reg, &next, &decl, &asg)
+      else: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  next += 1
+  let r = next
+  for k in e.kids: rp_flow_walk(k, r, &next, &decl, &asg)
 
 fn rp_count_assigns(e: Node, var out: {Str: Int}):
   if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = out.get(e.kids[0].name, 0) + 1
@@ -37883,6 +37990,322 @@ fn stx_ok(n: Node) -> Bool:
   if e.kids[0].kids.len != 1: return false
   return e.kids[0].kids[0].k == "call"
 
+# ---- small loops of a known count written out (unr_inline). Loop copies (versioned in c4_stmt.vu)
+# are made for three levels of nesting at most, so a stencil's `for dr in 0..3: for dc in 0..3:` inside
+# its gen, row and column loops got none, and every read and sum in it stayed checked (bench/llm's
+# Sonnet life: rr and cc wrapped lets of dr and dc). A range loop inside another loop whose bounds are
+# Int literals, with at most UNR_TRIPS passes, is written out instead: one `if true:` block a pass (its
+# own scope: a local is dropped, and a view frees what it froze, where the pass ended), its counter
+# replaced by a const holding that pass's value (x__urkN: typed Int exactly as the counter was, not
+# a literal some contexts would take as a Byte or Float; known to range proofs, g.const_ival), the
+# body's own lets renamed apart (name__urN, so each is declared once and the enclosing loop's proofs read
+# it: vaff_mod_index), every node a fresh id. The enclosing loop then proves its reads, as for loops
+# written out by hand. Not when the body has a break, a continue other than a first-level `if C:
+# continue` (no elif or else; C folded when the counters decide it, else the rest of the pass becomes
+# `if not C:`), a closure, a spawn, a select, a comprehension, a par or other special loop or if, or
+# names the parser made ($); nor when the copies would pass UNR_NODES nodes. Release builds only
+# (versions): vu check and debug builds generate the loop as written. A compile error names them as
+# written (unr_demangle in c1_front.vu); the counter is never assigned or passed with &.
+const UNR_TRIPS = 8
+const UNR_NODES = 400
+
+type Unr:
+  nid: Int                 # the next fresh node id (above every id in the program)
+  seq: Int                 # renamed passes so far
+  vals: {Str: Int}         # each const made -> its value
+
+fn unr_inline(var g: G, var items: [Node]):
+  var top = 0
+  for it in items: top = max(top, unr_maxid(it))
+  var u = Unr(top + 1, 0, {})
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: unr_walk(&u, &items[i].kids[1], false)
+  let made = copy(u.vals)
+  for name, v in made:
+    var c = blank_node()
+    c.k = "const"
+    c.name = name + ""
+    c.id = u.nid
+    u.nid += 1
+    var lit = ai(v, 0)
+    lit.id = u.nid
+    u.nid += 1
+    if v < 0:
+      lit.ival = 0 - v
+      var neg = blank_node()
+      neg.k = "un"
+      neg.op = "-"
+      neg.id = u.nid
+      u.nid += 1
+      neg.kids.push(lit)
+      c.kids.push(neg)
+    else: c.kids.push(lit)
+    items.push(c)
+
+fn unr_maxid(n: Node) -> Int:
+  var m = n.id
+  for k in n.kids: m = max(m, unr_maxid(k))
+  return m
+
+fn unr_walk(var u: Unr, var n: Node, inloop: Bool):
+  if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return
+  let lp = inloop or n.k == "range" or n.k == "each" or n.k == "while"
+  if n.k != "block":
+    for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
+    return
+  var any = false
+  for st in n.kids:
+    if inloop and unr_ok(st): any = true
+  if not any:
+    for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
+    return
+  var out: [Node] = []
+  for j in 0..n.kids.len:
+    var st = copy_node(n.kids[j])
+    if inloop and unr_ok(st):
+      var cs: [Node] = []
+      if unr_copies(&u, st, &cs):
+        for ci in 0..cs.len: out.push(copy_node(cs[ci]))
+        continue
+    unr_walk(&u, &st, lp)
+    out.push(st)
+  n.kids = out
+
+# an Int literal's value (-1 - UNR_LIM when it isn't one)
+const UNR_LIM = 1099511627776
+fn unr_lit(e: Node) -> Int:
+  if e.k == "int" and not e.big and e.ival <= UNR_LIM: return e.ival
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int" and not e.kids[0].big and e.kids[0].ival <= UNR_LIM: return 0 - e.kids[0].ival
+  return -1 - UNR_LIM
+
+fn unr_trips(n: Node) -> Int:
+  let a = unr_lit(n.kids[0])
+  let b = unr_lit(n.kids[1])
+  if a < 0 - UNR_LIM or b < 0 - UNR_LIM: return 0
+  if n.flag: return b - a + 1
+  return b - a
+
+# for x in A..B (or A..=B), A and B Int literals, a few passes, a plain body
+fn unr_ok(n: Node) -> Bool:
+  if n.k != "range" or n.flag2 or n.kids.len != 3 or n.is_par or n.op != "" or n.kids[2].k != "block": return false
+  if n.name.startswith("$") or n.name.contains("__"): return false
+  let t = unr_trips(n)
+  if t < 1 or t > UNR_TRIPS: return false
+  if unr_count(n.kids[2]) * t > UNR_NODES: return false
+  for st in n.kids[2].kids:
+    if unr_cont_if(st): continue
+    if not unr_plain(st, false): return false
+  return true
+
+fn unr_count(n: Node) -> Int:
+  var c = 1
+  for k in n.kids: c += unr_count(k)
+  return c
+
+# if C: continue (no binding, elif or else)
+fn unr_cont_if(st: Node) -> Bool:
+  return st.k == "if" and st.name == "" and st.op == "" and not st.is_par and st.kids.len == 2 and st.kids[1].k == "block" and st.kids[1].kids.len == 1 and st.kids[1].kids[0].k == "continue" and unr_plain(st.kids[0], false)
+
+# nothing in e stops a written-out copy: nested says e is inside a loop of the body (whose break and
+# continue are its own)
+fn unr_plain(e: Node, nested: Bool) -> Bool:
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "compr" or e.is_par: return false
+  if (k == "break" or k == "continue") and not nested: return false
+  if (k == "if" or k == "range" or k == "each" or k == "while") and e.op != "": return false
+  if e.name.startswith("$") or e.name2.startswith("$"): return false
+  let inner = nested or k == "range" or k == "each" or k == "while"
+  for c in e.kids:
+    if not unr_plain(c, inner): return false
+  return true
+
+fn unr_kname(x: Str, v: Int) -> Str:
+  if v < 0: return x + "__urkm{0 - v}"
+  return x + "__urk{v}"
+
+# loop n's passes, each an `if true:` block (none for a pass a folded continue skips), into out; false
+# when they'd be too big
+fn unr_copies(var u: Unr, n: Node, var out: [Node]) -> Bool:
+  let a = unr_lit(n.kids[0])
+  let t = unr_trips(n)
+  let body0 = n.kids[2]
+  if not unr_names_only(body0, n.name) or not unr_read_only(body0, n.name): return false
+  var lets: [Str] = []
+  for si in 0..body0.kids.len:
+    let st = body0.kids[si]
+    if st.k == "let" and unr_rename_ok(body0, si, st.name): lets.push(st.name + "")
+  var made: [Node] = []
+  var size = 0
+  for p in 0..t:
+    let v = a + p
+    let kname = unr_kname(n.name, v)
+    u.vals[kname] = v
+    u.seq += 1
+    var ren: {Str: Str} = {}
+    for l in lets: ren[l] = l + "__ur{u.seq}"
+    ren[n.name] = kname
+    var body = copy_node(body0)
+    unr_subst(&u, &body, ren, lets)
+    let vs = copy(u.vals)
+    let sts = unr_cont(&u, body.kids, vs, n.line)
+    if sts.len == 0: continue
+    var blk = unr_node(&u, "block", n.line)
+    blk.kids = sts
+    unr_walk(&u, &blk, true)
+    var w = unr_node(&u, "if", n.line)
+    var tr = unr_node(&u, "bool", n.line)
+    tr.flag = true
+    w.kids.push(tr)
+    w.kids.push(blk)
+    size += unr_count(w)
+    made.push(w)
+  if size > UNR_NODES: return false
+  for wi in 0..made.len: out.push(copy_node(made[wi]))
+  return true
+
+# nm is never assigned, passed with & or a method's receiver (the counter's errors stay its own)
+fn unr_read_only(e: Node, nm: Str) -> Bool:
+  if (e.k == "assign" or e.k == "ref") and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == nm: return false
+  # (nor a method's receiver, which a var self would change: d.bump())
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == nm: return false
+  for c in e.kids:
+    if not unr_read_only(c, nm): return false
+  return true
+
+# every node naming nm (name or name2) is a name, a let, a field or an argument's label
+fn unr_names_only(e: Node, nm: Str) -> Bool:
+  if ((e.name == nm or e.name2 == nm) and not (e.k in ["name", "let", "field", "arg"])) or has_str(e.names, nm): return false
+  if e.k == "let" and e.name == nm and (e.name2 != "" or e.names.len > 0): return false
+  for c in e.kids:
+    if not unr_names_only(c, nm): return false
+  return true
+
+fn unr_node(var u: Unr, k: Str, line: Int) -> Node:
+  var n = blank_node()
+  n.k = k + ""
+  n.line = line
+  n.id = u.nid
+  u.nid += 1
+  return n
+
+# names renamed (the counter to its const everywhere; each renamed let from its statement on, where
+# every mention is it: unr_rename_ok), every node a fresh id. b is the pass's body.
+fn unr_subst(var u: Unr, var b: Node, ren: {Str: Str}, lets: [Str]):
+  var seen: {Str: Bool} = {}
+  b.id = u.nid
+  u.nid += 1
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and has_str(lets, b.kids[i].name): seen[b.kids[i].name] = true
+    var on: {Str: Str} = {}
+    for x, y in ren:
+      if not has_str(lets, x) or x in seen: on[x] = y + ""
+    unr_ren(&u, &b.kids[i], on)
+
+fn unr_ren(var u: Unr, var e: Node, ren: {Str: Str}):
+  e.id = u.nid
+  u.nid += 1
+  if (e.k == "name" or e.k == "let") and e.name in ren: e.name = ren[e.name] + ""
+  for i in 0..e.kids.len: unr_ren(&u, &e.kids[i], ren)
+
+# A first-level let of the body (statement si) may be renamed: no statement before it mentions its name
+# in any way (a function, a const, a binding of the same name), and from it on every mention is a name,
+# a field or an argument's label, nothing binds it again (a match arm's or an if's binding, a let) and
+# no call names it as its function.
+fn unr_rename_ok(b: Node, si: Int, nm: Str) -> Bool:
+  for i in 0..si:
+    if unr_mentions(b.kids[i], nm): return false
+  let lt = b.kids[si]
+  if lt.name2 != "" or lt.names.len > 0: return false
+  for k in lt.kids:
+    if unr_mentions(k, nm): return false
+  for i in si + 1..b.kids.len:
+    if not unr_names_only(b.kids[i], nm) or unr_binds(b.kids[i], nm): return false
+  return true
+
+fn unr_mentions(e: Node, nm: Str) -> Bool:
+  if e.name == nm or e.name2 == nm or has_str(e.names, nm): return true
+  for c in e.kids:
+    if unr_mentions(c, nm): return true
+  return false
+
+fn unr_binds(e: Node, nm: Str) -> Bool:
+  if e.k == "let" and e.name == nm: return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == nm: return true
+  if e.k != "name" and e.k != "field" and e.k != "arg" and (e.name == nm or e.name2 == nm): return true
+  if has_str(e.names, nm): return true
+  for c in e.kids:
+    if unr_binds(c, nm): return true
+  return false
+
+# a pass's statements with its first-level `if C: continue`s gone: C folded true ends the pass there,
+# false drops the if, unknown puts the rest in `if not C:`
+fn unr_cont(var u: Unr, sts: [Node], vals: {Str: Int}, line: Int) -> [Node]:
+  var out: [Node] = []
+  for i in 0..sts.len:
+    let st = sts[i]
+    if unr_cont_if(st):
+      let f = unr_bool(st.kids[0], vals)
+      if f == 1: return out
+      if f == 0: continue
+      var rest: [Node] = []
+      for j in i + 1..sts.len: rest.push(copy_node(sts[j]))
+      var nf = unr_node(&u, "if", st.line)
+      var nt = unr_node(&u, "un", st.line)
+      nt.op = "not"
+      nt.kids.push(copy_node(st.kids[0]))
+      nf.kids.push(nt)
+      var nb = unr_node(&u, "block", st.line)
+      nb.kids = unr_cont(&u, rest, vals, line)
+      nf.kids.push(nb)
+      out.push(nf)
+      return out
+    out.push(copy_node(st))
+  return out
+
+# e's value when the counters decide it: 1 true, 0 false, -1 unknown (only parts that are never computed
+# are skipped: `false and f()` is false, `f() and false` unknown)
+fn unr_bool(e: Node, vals: {Str: Int}) -> Int:
+  if e.k == "bool": return 1 if e.flag else 0
+  if e.k == "un" and e.op == "not" and e.kids.len == 1:
+    let x = unr_bool(e.kids[0], vals)
+    if x < 0: return -1
+    return 1 - x
+  if e.k != "bin" or e.kids.len != 2: return -1
+  if e.op == "and" or e.op == "or":
+    let l = unr_bool(e.kids[0], vals)
+    if l < 0: return -1
+    if e.op == "and" and l == 0: return 0
+    if e.op == "or" and l == 1: return 1
+    return unr_bool(e.kids[1], vals)
+  if not (e.op in ["==", "!=", "<", "<=", ">", ">="]): return -1
+  let a = unr_int(e.kids[0], vals)
+  let b = unr_int(e.kids[1], vals)
+  if a < 0 - UNR_LIM or b < 0 - UNR_LIM or a > UNR_LIM or b > UNR_LIM: return -1
+  var r = false
+  if e.op == "==": r = a == b
+  elif e.op == "!=": r = a != b
+  elif e.op == "<": r = a < b
+  elif e.op == "<=": r = a <= b
+  elif e.op == ">": r = a > b
+  else: r = a >= b
+  return 1 if r else 0
+
+# e's Int value from literals and the counters' consts (-1 - UNR_LIM when unknown or too large)
+fn unr_int(e: Node, vals: {Str: Int}) -> Int:
+  let bad = -1 - UNR_LIM
+  if e.k == "name": return vals.get(e.name, bad)
+  if e.k == "int" or (e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int"):
+    let l = unr_lit(e)
+    return l
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-"):
+    let a = unr_int(e.kids[0], vals)
+    let b = unr_int(e.kids[1], vals)
+    if a < 0 - UNR_LIM or b < 0 - UNR_LIM or a > UNR_LIM or b > UNR_LIM: return bad
+    let r = a + b if e.op == "+" else a - b
+    if r < 0 - UNR_LIM or r > UNR_LIM: return bad
+    return r
+  return bad
+
 fn spl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
   for it in items:
@@ -38872,6 +39295,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
   stx_inline(&g, &items)
+  if versions and not lean: unr_inline(&g, &items)
   spl_inline(&g, &items)
   vsl_inline(&g, &items)
   if not lean: autopar_info(&g, items)
@@ -38921,6 +39345,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)
       stx_inline(&g2, &items2)
+      if versions: unr_inline(&g2, &items2)
       spl_inline(&g2, &items2)
       vsl_inline(&g2, &items2)
       autopar_info(&g2, items2)
@@ -39484,7 +39909,10 @@ fn autopar_info(var g: G, items: [Node]):
   var tbf: {Str: Bool} = {}
   swap(&tbf, &g.pscan.bfields)
   swap(&g.ap_bfields, &tbf)
-  g.pw_false = pw
+  # (the others' purity, strict: an eprint without exit is output there, not an abort. A call computed
+  # once (once_call), at compile time (ce_fns) or shared by cse_key would print once where the program
+  # printed at each call)
+  g.pw_false = pure_from(g.pscan, false, false)
 
 fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   let pw = pure_why(items, false)
