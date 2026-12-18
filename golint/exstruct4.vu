@@ -1,0 +1,255 @@
+# exhaustruct (dev.gaijin.team/go/exhaustruct/v4 v4.0.0, the deprecated linter): composite literals of
+# structs that leave fields out. Settings include, exclude (full-string matches of "pkgpath.Name"),
+# allow-empty, allow-empty-rx, allow-empty-returns, allow-empty-declarations; the `exhaustruct:"optional"`
+# field tag; the //exhaustruct:ignore and //exhaustruct:enforce comments, read from ast.NewCommentMap's
+# groups of the literal and the nodes around it (gofmt.comment_map on fparse's tree).
+
+import ast
+import pkg
+import tc
+import cfg
+import rx
+import re
+import scan
+import fparse
+import gofmt
+import resyntax
+import sc_g3
+import tail_c
+import exstruct
+import tail_core
+from tail_core import L
+
+const LN = "exhaustruct"
+
+type X4:
+  inc: [rx.Rx]
+  exc: [rx.Rx]
+  aempty: [rx.Rx]
+  cmap: {Str: [Str]}   # "file:kind:pos:end" -> the comment lines of the groups associated with that node
+
+fn pats(c: cfg.Cfg, key: Str) -> [rx.Rx]:
+  var out: [rx.Rx] = []
+  for p in tail_core.sstrs(c, LN, key): out.push(rx.compile(p))
+  return out
+
+# pattern.List.MatchFullString: the leftmost-first match is the whole string
+fn full_match(ps: [rx.Rx], s: Str) -> Bool:
+  for x in ps:
+    if not x.ok: continue
+    if r = x.r:
+      if m = re.search(r, s):
+        if m.start == 0 and m.end == s.len: return true
+  return false
+
+# Config.Prepare's error, as golangci-lint logs it before exiting ("" for none); golangci-lint builds
+# the linter whether or not it's enabled
+fn config_error(c: cfg.Cfg) -> Str:
+  for kv in [["include", "include"], ["exclude", "exclude"], ["allow-empty-rx", "allow empty"]]:
+    for p in tail_core.sstrs(c, LN, kv[0]):
+      if p == "": return "exhaustruct configuration: compile " + kv[1] + " patterns: empty regular expression is not allowed"
+      let e = resyntax.check(p)
+      if e != "": return "exhaustruct configuration: compile " + kv[1] + " patterns: failed to compile regular expression (pattern=" + p + "): " + e
+  return ""
+
+# ---- comments
+
+fn file_cmap(var x: X4, fi: Int, src: Str):
+  var err = ""
+  let ft = fparse.parse(src, &err)
+  if err != "": return
+  let assoc = gofmt.comment_map(ft)
+  for i in 0..ft.comments.len:
+    let a = assoc[i]
+    if a < 0: continue
+    let gr = ft.comments[i]
+    let key = "{fi}:{ft.k[a]}:{fparse.npos(ft, a) - 1}:{fparse.nend(ft, a) - 1}"
+    if not (key in x.cmap): x.cmap[key] = []
+    if ft.a[gr] >= 0:
+      for cm in ft.ls[ft.a[gr]]: x.cmap[key].push(ft.s[cm] + "")
+
+# fparse's kind for node n (-1: none go/ast has)
+fn ft_kind(t: ast.Ast, n: Int) -> Int:
+  let k = t.k[n]
+  if k == ast.N_IDENT: return fparse.IDENT
+  if k == ast.N_BASICLIT: return fparse.BASIC
+  if k == ast.N_COMPOSITE: return fparse.COMPOSITE
+  if k == ast.N_KEYVALUE: return fparse.KEYVALUE
+  if k == ast.N_FUNCLIT: return fparse.FUNCLIT
+  if k == ast.N_PAREN: return fparse.PAREN
+  if k == ast.N_SELECTOR: return fparse.SELECTOR
+  if k == ast.N_INDEX: return fparse.INDEX if ast.count(t, t.b[n]) == 1 else fparse.INDEXLIST
+  if k == ast.N_SLICE: return fparse.SLICE
+  if k == ast.N_TYPEASSERT: return fparse.TYPEASSERT
+  if k == ast.N_CALL: return fparse.CALL
+  if k == ast.N_STAR: return fparse.STAR
+  if k == ast.N_UNARY: return fparse.UNARY
+  if k == ast.N_BINARY: return fparse.BINARY
+  if k == ast.N_ARRAYTYPE: return fparse.ARRAYTYPE
+  if k == ast.N_STRUCTTYPE: return fparse.STRUCTTYPE
+  if k == ast.N_FUNCTYPE: return fparse.FUNCTYPE
+  if k == ast.N_IFACETYPE: return fparse.IFACETYPE
+  if k == ast.N_MAPTYPE: return fparse.MAPTYPE
+  if k == ast.N_CHANTYPE: return fparse.CHANTYPE
+  if k == ast.N_ELLIPSIS: return fparse.ELLIPSIS
+  if k == ast.N_RETURN: return fparse.RETURN
+  if k == ast.N_ASSIGN: return fparse.ASSIGN
+  if k == ast.N_DECLSTMT: return fparse.DECLSTMT
+  if k == ast.N_GENDECL: return fparse.GENDECL
+  if k == ast.N_VALUESPEC: return fparse.VALUESPEC
+  return -1
+
+fn node_comments(x: X4, t: ast.Ast, fi: Int, n: Int, var out: [Str]):
+  if n <= 0 or x.cmap.len == 0: return
+  let fk = ft_kind(t, n)
+  if fk < 0: return
+  let key = "{fi}:{fk}:{t.pos[n]}:{t.end[n]}"
+  if key in x.cmap:
+    for s in x.cmap[key]: out.push(s + "")
+
+# getCompositeLitRelatedComments
+fn related(x: X4, t: ast.Ast, fi: Int, stack: [Int]) -> [Str]:
+  var out: [Str] = []
+  var i = stack.len - 1
+  while i >= 0:
+    let n = stack[i]
+    i -= 1
+    let k = t.k[n]
+    if k == ast.N_LIST: continue
+    if k == ast.N_COMPOSITE:
+      node_comments(x, t, fi, n, &out)
+      if t.f[n] != 1: node_comments(x, t, fi, t.a[n], &out)
+      continue
+    if k == ast.N_INDEX and ast.count(t, t.b[n]) != 1: return out
+    if k == ast.N_RETURN or k == ast.N_INDEX or k == ast.N_CALL or k == ast.N_UNARY or k == ast.N_ASSIGN or k == ast.N_DECLSTMT or k == ast.N_GENDECL or k == ast.N_VALUESPEC or k == ast.N_KEYVALUE:
+      node_comments(x, t, fi, n, &out)
+      continue
+    return out
+  return out
+
+fn has_directive(lines: [Str], d: Str) -> Bool:
+  for l in lines:
+    if l.startswith(d): return true
+  return false
+
+# ---- the check
+
+# the parent past & operators (-1: none); ret: stop at a return statement, else at a declaration
+fn parent_of(t: ast.Ast, stack: [Int]) -> Int:
+  var i = stack.len - 1
+  while i > 0:
+    let pn = stack[i - 1]
+    i -= 1
+    if t.k[pn] == ast.N_LIST: continue
+    if t.k[pn] == ast.N_UNARY and t.f[pn] == scan.T_AND: continue
+    return pn
+  return -1
+
+fn error_return(var g: tc.Prog, fs: Fs, pi: Int, ret: Int, lit: Int) -> Bool:
+  if g.pk[pi].t.a[ret] <= 0: return false
+  let rs = ast.items(g.pk[pi].t, g.pk[pi].t.a[ret])
+  if rs.len == 0: return false
+  let eu = tc.under(&g, fs, g.error_t)
+  var k = rs.len - 1
+  while k >= 0:
+    let ri = rs[k]
+    k -= 1
+    if ri == lit: continue
+    if g.pk[pi].t.k[ri] == ast.N_IDENT and tail_core.nm(g.pk[pi].t, ri) == "nil": continue
+    if g.pk[pi].t.k[ri] == ast.N_UNARY and g.pk[pi].t.a[ri] == lit: continue
+    let rt = tc.expr(&g, fs, pi, g.pk[pi].t.file[ri], ri, -1)
+    if rt > 0 and sc_g3.implements(&g, fs, rt, eu): return true
+  return false
+
+fn run(var g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
+  let pi = l.pi
+  var x = X4(pats(c, "include"), pats(c, "exclude"), pats(c, "allow-empty-rx"), {})
+  let allow_empty = tail_core.sbool(c, LN, "allow-empty", false)
+  let allow_ret = tail_core.sbool(c, LN, "allow-empty-returns", false)
+  let allow_decl = tail_core.sbool(c, LN, "allow-empty-declarations", false)
+  let own = exstruct.ex_pkgpath(g, pi)
+  for fi in 0..g.pk[pi].roots.len:
+    if p.paths[fi].endswith(".go") and p.srcs[fi].find("//exhaustruct:") >= 0: file_cmap(&x, fi, p.srcs[fi])
+  var procd: {Str: Bool} = {}
+  for stack in exstruct.ex_collect(g, pi, p):
+    let lit = stack[stack.len - 1]
+    let fi = g.pk[pi].t.file[lit]
+    let ty = tc.expr(&g, fs, pi, fi, lit, -1)
+    if ty <= 0: continue
+    var su = -1
+    var name = ""
+    var pname = ""
+    var ppath = ""
+    if g.tk[ty] == tc.TY_NAMED:
+      let tn = g.ta[ty]
+      let ot = tc.obj_type(&g, fs, tn)
+      let u = tc.under(&g, fs, ot if ot > 0 else ty)
+      if u <= 0 or g.tk[u] != tc.TY_STRUCT: continue
+      su = u
+      let q = g.opkg[tn]
+      if q < 0: continue
+      name = g.oname[tn] + ""
+      pname = g.pk[q].name + ""
+      ppath = exstruct.ex_pkgpath(g, q)
+    elif g.tk[ty] == tc.TY_STRUCT:
+      su = ty
+      name = "<anonymous>"
+      pname = g.pk[pi].name + ""
+      ppath = own + ""
+    else: continue
+    let full = ppath + "." + name
+    let nel = ast.count(g.pk[pi].t, g.pk[pi].t.b[lit])
+    if nel == 0:
+      if allow_empty or full_match(x.aempty, full): continue
+      let par = parent_of(g.pk[pi].t, stack)
+      if par > 0 and g.pk[pi].t.k[par] == ast.N_RETURN:
+        if allow_ret: continue
+        if error_return(&g, fs, pi, par, lit): continue
+      if allow_decl and par > 0 and ((g.pk[pi].t.k[par] == ast.N_ASSIGN and g.pk[pi].t.f[par] == scan.T_DEFINE) or g.pk[pi].t.k[par] == ast.N_VALUESPEC): continue
+    let rc = related(x, g.pk[pi].t, fi, stack)
+    var should = true
+    if x.inc.len > 0 or x.exc.len > 0:
+      if full in procd: should = procd[full]
+      else:
+        if x.inc.len > 0 and not full_match(x.inc, full): should = false
+        if should and x.exc.len > 0 and full_match(x.exc, full): should = false
+        procd[full] = should
+    if should and has_directive(rc, "//exhaustruct:ignore"): continue
+    if not should and not has_directive(rc, "//exhaustruct:enforce"): continue
+    let only_exp = ppath != own
+    let missing = skipped(&g, fs, pi, lit, su, only_exp)
+    if missing.len == 0: continue
+    let what = "field" if missing.len == 1 else "fields"
+    tail_core.report(g, &l, lit, g.pk[pi].t.pos[lit], LN, pname + "." + name + " is missing {what} " + ", ".join(missing))
+
+# Fields.Skipped
+fn skipped(var g: tc.Prog, fs: Fs, pi: Int, lit: Int, su: Int, only_exp: Bool) -> [Str]:
+  let fos = tc.tlist(g, su)
+  var names: [Str] = []
+  var opt: [Bool] = []
+  for o in fos:
+    var oo = o
+    if oo in g.oorig: oo = g.oorig[oo]
+    names.push(g.oname[oo] + "")
+    var tag = ""
+    let q = g.opkg[oo]
+    let d = g.odecl[oo]
+    if q >= 0 and d > 0 and g.pk[q].t.k[d] == ast.N_FIELD and g.pk[q].t.c[d] > 0: tag = tc.unquote(tail_core.nm(g.pk[q].t, g.pk[q].t.c[d]))
+    let tv = tail_c.struct_tag_lookup(tag, "exhaustruct")
+    opt.push(tv.len == 1 and tv[0] == "optional")
+  let t = g.pk[pi].t
+  let elts = ast.items(t, t.b[lit])
+  var out: [Str] = []
+  if elts.len != 0 and t.k[elts[0]] != ast.N_KEYVALUE:
+    if elts.len == names.len: return out
+    for i in elts.len..names.len: out.push(names[i] + "")
+    return out
+  var set: {Str: Bool} = {}
+  for e in elts:
+    if t.k[e] != ast.N_KEYVALUE: continue
+    let k = t.a[e]
+    if k > 0 and t.k[k] == ast.N_IDENT: set[tail_core.nm(t, k)] = true
+  for i in 0..names.len:
+    if names[i] in set or (only_exp and not exstruct.ex_exported(names[i])) or opt[i]: continue
+    out.push(names[i] + "")
+  return out

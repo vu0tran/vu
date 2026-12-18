@@ -1,0 +1,471 @@
+# go-ruleguard v0.4.5's runner for one file (runner.go, ast_walker.go) as go-critic's ruleguard
+# checker runs it: the file walked in ruleguard's order (each node visited with its tag; rules of
+# that tag tried in load order, stopping at the first one that reports unless the tag is a block,
+# case or comm clause, or the file), each match filtered, its message rendered ($$ and the captures,
+# longest names first, texts truncated to 100 bytes), reported at the match (or its At() capture)
+# with the Suggest() text as a fix of that node; then comment rules on each comment.
+
+import ast
+import tc
+import pkg
+import scan
+import re
+import gc_core
+import gc_r
+import rg_gogrep
+import rg_load
+import rg_filter
+from rg_filter import Nd, St
+from rg_gogrep import SK_NODE, SK_PARTIAL
+from scan import T_AND
+
+type Ctx:
+  sets: [rg_load.RS]
+
+fn push(var st: St, x: Int):
+  st.path.push(x)
+
+fn pop(var st: St):
+  st.path.pop()
+
+fn its(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return ast.items(g.pk[pi].t, l)
+
+# Runs the rule sets on the file of c (its warnings into c.ws).
+fn run(var g: tc.Prog, fs: Fs, var c: gc_core.C, p: pkg.Pkg, sets: [rg_load.RS]):
+  let pi = c.pi
+  let root = g.pk[pi].roots[c.fi]
+  var path = g.pk[pi].path + ""
+  let sp = path.find(" [")
+  if sp > 0: path = path[0..sp]
+  var st = rg_filter.new_st(pi, p.srcs[c.fi], p.paths[c.fi], path)
+  for imp in its(g, pi, g.pk[pi].t.b[root]):
+    let lit = g.pk[pi].t.b[imp]
+    st.imports[tc.unquote(g.pk[pi].t.names[g.pk[pi].t.s[lit]])] = true
+  var any = false
+  for s in sets:
+    if s.rules.len > 0: any = true
+  if any:
+    st.conv = rg_filter.conv_args(g, pi, root)
+    walk(&g, fs, &c, sets, &st, root)
+  var nc = 0
+  for s in sets: nc += s.crules.len
+  if nc == 0: return
+  var cm: [Int] = []
+  for x in p.comments[c.fi]: cm.push(x)
+  var i = 0
+  while i + 1 < cm.len:
+    comment_rules(&g, fs, &c, sets, &st, cm[i], cm[i + 1])
+    i += 3
+
+fn visit(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St, n: Int, tag: Int):
+  let multi = tag == rg_gogrep.TG_BLOCK_STMT or tag == rg_gogrep.TG_CASE_CLAUSE or tag == rg_gogrep.TG_COMM_CLAUSE or tag == rg_gogrep.TG_FILE
+  let env = rg_gogrep.Env(st.pi, st.src)
+  for si in 0..sets.len:
+    if not (tag in sets[si].by_tag): continue
+    for ri in sets[si].by_tag[tag]:
+      let ms = rg_gogrep.match_node(sets[si].rules[ri].pat, &st.ms, g, env, n)
+      var matched = false
+      for m in ms: matched = handle_match(&g, fs, &c, sets[si], ri, &st, m)
+      if matched and not multi: return
+
+fn handle_match(var g: tc.Prog, fs: Fs, var c: gc_core.C, rs: rg_load.RS, ri: Int, var st: St, m: rg_gogrep.Mt) -> Bool:
+  st.mk = m.k
+  st.mns = []
+  for x in m.ns: st.mns.push(x)
+  st.caps = rg_gogrep.copy_caps(m.caps)
+  let r = rs.rules[ri]
+  if r.filter >= 0:
+    if not rg_filter.ev(&g, fs, c, rs, &st, r.filter): return false
+  var node = rg_filter.match_nd(st)
+  if r.loc.len > 0: node = rg_filter.sub_node(st, r.loc)
+  let msg = render(g, st, r.msg, true)
+  report(g, &c, st, node, msg, r.sugg)
+  return true
+
+fn report(g: tc.Prog, var c: gc_core.C, st: St, node: Nd, msg: Str, sugg: Str):
+  let pos = rg_filter.nd_pos(g, st, node)
+  if sugg.len > 0:
+    let text = render(g, st, sugg, false)
+    c.ws.push(gc_core.W(pos, msg + "", pos, rg_filter.nd_end(g, st, node), text))
+    return
+  c.ws.push(gc_core.W(pos, msg + ""))
+
+# renderMessage
+fn render(g: tc.Prog, st: St, msg: Str, truncate: Bool) -> Str:
+  if msg.find("$") < 0: return msg + ""
+  var caps: [rg_gogrep.Cap] = []
+  for cp in st.caps:
+    if cp.k == SK_NODE and (cp.ns.len == 0 or cp.ns[0] <= 0): continue
+    var ns: [Int] = []
+    for x in cp.ns: ns.push(x)
+    caps.push(rg_gogrep.Cap(cp.name + "", cp.k, ns))
+  caps.sort(by: fn(a, b) => a.name.len > b.name.len)
+  var out = ""
+  var i = 0
+  while true:
+    let j = msg[i..msg.len].find("$")
+    if j < 0:
+      out += msg[i..msg.len]
+      break
+    let d = i + j
+    out += msg[i..d]
+    var found = false
+    var nd = Nd(SK_NODE, [0])
+    var name_len = 0
+    let rest = msg[d + 1..msg.len]
+    if rest.startswith("$"):
+      nd = rg_filter.match_nd(st)
+      name_len = 1
+      found = true
+    else:
+      for cp in caps:
+        if rest.startswith(cp.name):
+          var ns: [Int] = []
+          for x in cp.ns: ns.push(x)
+          nd = Nd(cp.k, ns)
+          name_len = cp.name.len
+          found = true
+          break
+    if found:
+      var text = rg_filter.node_text(g, st, nd)
+      text = fixed_text(g, st, text, nd, msg[d + 1 + name_len..msg.len])
+      if truncate: text = gc_r.trunc(text)
+      out += text
+    else: out += "$"
+    i = d + 1 + name_len
+  return out
+
+fn fixed_text(g: tc.Prog, st: St, text: Str, n: Nd, following: Str) -> Str:
+  if n.k != SK_NODE: return text
+  let x = n.ns[0]
+  if x <= 0: return text
+  let t = g.pk[st.pi].t
+  if t.k[x] != ast.N_UNARY or t.f[x] != T_AND: return text
+  let xk = t.k[t.a[x]]
+  if (xk == ast.N_IDENT or (xk == ast.N_INDEX and ast.count(t, t.b[t.a[x]]) == 1) or xk == ast.N_SELECTOR) and following.startswith("."):
+    if text.startswith("&"): return text[1..text.len]
+  return text
+
+# ---- comments (runCommentRules)
+
+fn comment_rules(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St, from: Int, to: Int):
+  let text = st.src[from..to]
+  for si in 0..sets.len:
+    for cr in sets[si].crules:
+      if not cr.re.ok: continue
+      var mm: re.Match? = nil
+      if r = cr.re.r: mm = re.search(r, text)
+      if m = mm:
+        var caps: [rg_gogrep.Cap] = []
+        if cr.groups:
+          for gi in 0..cr.names.len:
+            let name = cr.names[gi]
+            if name == "": continue
+            var a = -1
+            var b = -1
+            if 2 * gi + 1 < m.groups.len:
+              a = m.groups[2 * gi]
+              b = m.groups[2 * gi + 1]
+            if a < 0 or b < 0: caps.push(rg_gogrep.Cap(name + "", rg_filter.SK_COMMENT, [from, from]))
+            else: caps.push(rg_gogrep.Cap(name + "", rg_filter.SK_COMMENT, [from + a, from + b]))
+        st.mk = rg_filter.SK_COMMENT
+        st.mns = [from + m.start, from + m.end]
+        st.caps = caps
+        if cr.filter >= 0:
+          if not rg_filter.ev(&g, fs, c, sets[si], &st, cr.filter): continue
+        let msg = render(g, st, cr.msg, true)
+        var node = rg_filter.match_nd(st)
+        if cr.loc.len > 0: node = rg_filter.sub_node(st, cr.loc)
+        report(g, &c, st, node, msg, cr.sugg)
+        return
+
+# ---- the walk (astWalker)
+
+fn walk_list(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St, l: Int):
+  for x in its(g, st.pi, l): walk(&g, fs, &c, sets, &st, x)
+
+# a go/ast FieldList (no node of vgolint's: a marker in the path)
+fn walk_fields(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St, l: Int):
+  push(&st, -1)
+  for f in its(g, st.pi, l): walk(&g, fs, &c, sets, &st, f)
+  pop(&st)
+
+fn walk(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St, n: Int):
+  if n <= 0: return
+  let pi = st.pi
+  let k = g.pk[pi].t.k[n]
+  let a = g.pk[pi].t.a[n]
+  let b = g.pk[pi].t.b[n]
+  let cc = g.pk[pi].t.c[n]
+  let d = g.pk[pi].t.d[n]
+  push(&st, n)
+  if k == ast.N_FIELD:
+    walk_list(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_ELLIPSIS:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_ELLIPSIS)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_FUNCLIT:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_FUNC_LIT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_COMPOSITE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_COMPOSITE_LIT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk_list(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_PAREN:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_PAREN_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_SELECTOR:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_SELECTOR_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_INDEX:
+    # (an IndexListExpr isn't walked)
+    if ast.count(g.pk[pi].t, b) == 1:
+      visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_INDEX_EXPR)
+      walk(&g, fs, &c, sets, &st, a)
+      walk(&g, fs, &c, sets, &st, ast.item(g.pk[pi].t, b, 0))
+  elif k == ast.N_SLICE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_SLICE_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk(&g, fs, &c, sets, &st, cc)
+    walk(&g, fs, &c, sets, &st, d)
+  elif k == ast.N_TYPEASSERT:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_TYPE_ASSERT_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_CALL:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_CALL_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+    walk_list(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_STAR:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_STAR_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_UNARY:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_UNARY_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_BINARY:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_BINARY_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_KEYVALUE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_KEY_VALUE_EXPR)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_ARRAYTYPE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_ARRAY_TYPE)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_STRUCTTYPE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_STRUCT_TYPE)
+    walk_fields(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_FUNCTYPE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_FUNC_TYPE)
+    walk_fields(&g, fs, &c, sets, &st, b)
+    if cc > 0: walk_fields(&g, fs, &c, sets, &st, cc)
+  elif k == ast.N_IFACETYPE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_INTERFACE_TYPE)
+    walk_fields(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_MAPTYPE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_MAP_TYPE)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_CHANTYPE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_CHAN_TYPE)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_DECLSTMT:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_DECL_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_LABELED:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_LABELED_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_EXPRSTMT:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_EXPR_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_SEND:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_SEND_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_INCDEC:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_INC_DEC_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_ASSIGN:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_ASSIGN_STMT)
+    walk_list(&g, fs, &c, sets, &st, a)
+    walk_list(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_GO:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_GO_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_DEFER:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_DEFER_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_RETURN:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_RETURN_STMT)
+    walk_list(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_BRANCH:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_BRANCH_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_BLOCK:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_BLOCK_STMT)
+    walk_list(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_LIST:
+    # (a switch's or select's body: a BlockStmt)
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_BLOCK_STMT)
+    for x in its(g, pi, n): walk(&g, fs, &c, sets, &st, x)
+  elif k == ast.N_IF:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_IF_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    let dead = st.deadcode
+    var done = false
+    if not dead and b > 0:
+      var cv = gc_core.cval(&g, fs, c, b)
+      if cv.k != 4: cv = cbool(&g, fs, c, st, b, 0)
+      if cv.k == 4:
+        st.deadcode = cv.i == 0
+        walk(&g, fs, &c, sets, &st, cc)
+        st.deadcode = not st.deadcode
+        walk(&g, fs, &c, sets, &st, d)
+        st.deadcode = dead
+        done = true
+    if not done:
+      walk(&g, fs, &c, sets, &st, cc)
+      walk(&g, fs, &c, sets, &st, d)
+  elif k == ast.N_CASE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_CASE_CLAUSE)
+    walk_list(&g, fs, &c, sets, &st, a)
+    walk_list(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_SWITCH:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_SWITCH_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk(&g, fs, &c, sets, &st, cc)
+  elif k == ast.N_TYPESWITCH:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_TYPE_SWITCH_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk(&g, fs, &c, sets, &st, cc)
+  elif k == ast.N_COMM:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_COMM_CLAUSE)
+    walk(&g, fs, &c, sets, &st, a)
+    walk_list(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_SELECT:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_SELECT_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_FOR:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_FOR_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk(&g, fs, &c, sets, &st, cc)
+    walk(&g, fs, &c, sets, &st, d)
+  elif k == ast.N_RANGE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_RANGE_STMT)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk(&g, fs, &c, sets, &st, cc)
+    walk(&g, fs, &c, sets, &st, d)
+  elif k == ast.N_IMPORT:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_IMPORT_SPEC)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+  elif k == ast.N_VALUESPEC:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_VALUE_SPEC)
+    walk_list(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk_list(&g, fs, &c, sets, &st, cc)
+  elif k == ast.N_TYPESPEC:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_TYPE_SPEC)
+    walk(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, cc)
+  elif k == ast.N_GENDECL:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_GEN_DECL)
+    walk_list(&g, fs, &c, sets, &st, a)
+  elif k == ast.N_FUNCDECL:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_FUNC_DECL)
+    let prev = st.cur_func
+    st.cur_func = n
+    if a > 0: walk_fields(&g, fs, &c, sets, &st, a)
+    walk(&g, fs, &c, sets, &st, b)
+    walk(&g, fs, &c, sets, &st, cc)
+    walk(&g, fs, &c, sets, &st, d)
+    st.cur_func = prev
+  elif k == ast.N_FILE:
+    visit(&g, fs, &c, sets, &st, n, rg_gogrep.TG_FILE)
+    walk(&g, fs, &c, sets, &st, a)
+    walk_list(&g, fs, &c, sets, &st, cc)
+  pop(&st)
+
+# ---- constants vgolint's constant folding leaves unknown: comparisons of integer constants built
+# with unsafe.Sizeof (go/types folds them, so ruleguard's deadcode sees them)
+
+fn cbool(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, x: Int, depth: Int) -> tc.Cv:
+  if x <= 0 or depth > 20: return tc.cv_none()
+  let k = g.pk[st.pi].t.k[x]
+  if k == ast.N_PAREN: return cbool(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1)
+  if k != ast.N_BINARY: return tc.cv_none()
+  let op = g.pk[st.pi].t.f[x]
+  if not (op in [scan.T_EQL, scan.T_NEQ, scan.T_LSS, scan.T_LEQ, scan.T_GTR, scan.T_GEQ]): return tc.cv_none()
+  var ok = false
+  let a = cint(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1, &ok)
+  if not ok: return tc.cv_none()
+  let b = cint(&g, fs, c, st, g.pk[st.pi].t.b[x], depth + 1, &ok)
+  if not ok: return tc.cv_none()
+  var r = false
+  if op == scan.T_EQL: r = a == b
+  elif op == scan.T_NEQ: r = a != b
+  elif op == scan.T_LSS: r = a < b
+  elif op == scan.T_LEQ: r = a <= b
+  elif op == scan.T_GTR: r = a > b
+  else: r = a >= b
+  return tc.Cv(4, 1 if r else 0, "")
+
+fn cint(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, x: Int, depth: Int, var ok: Bool) -> Int:
+  ok = false
+  if x <= 0 or depth > 20: return 0
+  let cv = gc_core.cval(&g, fs, c, x)
+  if cv.k == 1:
+    ok = true
+    return cv.i
+  let pi = st.pi
+  let k = g.pk[st.pi].t.k[x]
+  if k == ast.N_PAREN: return cint(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1, &ok)
+  if k == ast.N_BINARY:
+    var ok1 = false
+    let a = cint(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1, &ok1)
+    if not ok1: return 0
+    let b = cint(&g, fs, c, st, g.pk[st.pi].t.b[x], depth + 1, &ok1)
+    if not ok1: return 0
+    let op = g.pk[st.pi].t.f[x]
+    ok = true
+    if op == scan.T_ADD: return a + b
+    if op == scan.T_SUB: return a - b
+    if op == scan.T_MUL: return a * b
+    if op == scan.T_QUO and b != 0: return a / b
+    ok = false
+    return 0
+  if k == ast.N_CALL:
+    let args = its(g, pi, g.pk[st.pi].t.b[x])
+    let fun = g.pk[st.pi].t.a[x]
+    if args.len != 1 or g.pk[st.pi].t.k[fun] != ast.N_SELECTOR or g.pk[st.pi].t.names[g.pk[st.pi].t.s[g.pk[st.pi].t.b[fun]]] != "Sizeof": return 0
+    let o = gc_core.obj_of(g, pi, fun)
+    if o < 0 or g.ok[o] != tc.O_BUILTIN: return 0
+    let at = gc_core.ty(&g, fs, c, args[0])
+    let sz = gc_core.sizeof_ok(&g, fs, tc.default_type(at))
+    if sz < 0: return 0
+    ok = true
+    return sz
+  if k == ast.N_IDENT:
+    let o = gc_core.obj_of(g, pi, x)
+    if o < 0 or g.ok[o] != tc.O_CONST or g.opkg[o] != pi: return 0
+    let d = g.odecl[o]
+    if d <= 0 or g.pk[st.pi].t.k[d] != ast.N_VALUESPEC: return 0
+    let names = its(g, pi, g.pk[st.pi].t.a[d])
+    let vals = its(g, pi, g.pk[st.pi].t.c[d])
+    for i in 0..names.len:
+      if names[i] == g.onode[o] and i < vals.len: return cint(&g, fs, c, st, vals[i], depth + 1, &ok)
+    return 0
+  return 0

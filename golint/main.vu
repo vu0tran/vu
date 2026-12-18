@@ -49,6 +49,7 @@ import doc
 import lintersdb
 import lints
 import tail_b
+import exstruct4
 import tail_core
 import rx
 import upstream
@@ -148,15 +149,16 @@ fn sc_dotw(c: cfg.Cfg) -> [Str]:
 # unused's settings (and ineffassign's check-escaping-errors) that aren't ported, when set to something
 # other than their default
 fn unused_missing(c: cfg.Cfg) -> [Str]:
-  var out: [Str] = []
-  if cfg.is_enabled(c, "ineffassign") and doc.bool_of(c.d, doc.get(c.d, cfg.lsettings(c, "ineffassign"), "check-escaping-errors"), false): out.push("ineffassign check-escaping-errors")
-  if not cfg.is_enabled(c, "unused"): return out
+  return []
+
+# unused's options from its settings: field-writes-are-uses, post-statements-are-reads,
+# exported-fields-are-used, parameters-are-used, local-variables-are-used, generated-is-used
+fn unused_opts(c: cfg.Cfg) -> [Bool]:
   let s = cfg.lsettings(c, "unused")
   let keys = ["field-writes-are-uses", "post-statements-are-reads", "exported-fields-are-used", "parameters-are-used", "local-variables-are-used", "generated-is-used"]
   let dflt = [true, false, true, true, true, true]
-  for i in 0..keys.len:
-    let v = doc.get(c.d, s, keys[i])
-    if doc.is_set(c.d, v) and doc.bool_of(c.d, v, dflt[i]) != dflt[i]: out.push("unused " + keys[i])
+  var out: [Bool] = []
+  for i in 0..keys.len: out.push(doc.bool_of(c.d, doc.get(c.d, s, keys[i]), dflt[i]))
   return out
 
 # http-status-code-whitelist (ST1013), staticcheck's default unless set
@@ -277,7 +279,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   var gerr = ""
   if cfg.is_enabled(c, "gci"): gerr = gci_issues(c, metafmt.gci_opts(c), p, &issues)
   if cfg.is_enabled(c, "golines"): golines_issues(c, p, &issues)
-  if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues)
+  if cfg.is_enabled(c, "ineffassign"): ineff.run(&p, &issues, doc.bool_of(c.d, doc.get(c.d, cfg.lsettings(c, "ineffassign"), "check-escaping-errors"), false))
   # (revive's rules, govet's sigchanyzer and testinggoroutine, and some tail2 linters read go/parser's
   # object resolution, which ineffassign computes when it runs)
   if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet") or tail2.needs_resolve(c)) and p.pobj.len == 0:
@@ -297,7 +299,7 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   if cfg.is_enabled(c, "errcheck"):
     let es = cfg.lsettings(c, "errcheck")
     errcheck.run(&g, fs, pi, p, &issues, doc.strs_of(c.d, doc.get(c.d, es, "exclude-functions")), doc.bool_of(c.d, doc.get(c.d, es, "disable-default-exclusions"), false), doc.bool_of(c.d, doc.get(c.d, es, "check-blank"), false), doc.bool_of(c.d, doc.get(c.d, es, "check-type-assertions"), false), doc.bool_of(c.d, doc.get(c.d, es, "verbose"), false))
-  if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues)
+  if cfg.is_enabled(c, "unused"): unused.run(&g, fs, pi, p, &issues, unused_opts(c))
   if cfg.is_enabled(c, "revive"): revive.run(&g, fs, pi, p, c, &issues)
   var gw: [Str] = []
   if cfg.is_enabled(c, "gosec"): gosec.run(&g, fs, pi, p, c, gover, &issues, &gw)
@@ -750,8 +752,13 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
     var warns: [Str] = []
     text = metafmt.format(fc, path, text, &env, fs, os, &warns)
-    # (MetaFormatter.Format: a formatter that fails is skipped with a warning, its input kept)
-    for w in warns: fix_warning(w)
+    # (MetaFormatter.Format: a formatter that fails is skipped with a warning, its input kept; the
+    # fixer names the file by its absolute path)
+    let fpre = " formatting file " + path + ": "
+    for w in warns:
+      let at = w.find(fpre)
+      if at >= 0: fix_warning(w[0..at] + " formatting file " + cfg.abs_path(c.cwd, path) + ": " + w[at + fpre.len..w.len])
+      else: fix_warning(w)
     if text != src: replacements[path] = text
   # every file's new text made before any file is replaced
   for path, text in replacements:
@@ -2068,6 +2075,9 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if cmd == "run" and cfg.is_enabled(c, "gci") and metafmt.gci_opts(c).err.len > 0:
     eprint("level=error msg=\"[linter] gci: create analyzer: " + metafmt.gci_opts(c).err.replace("\"", "\\\"") + "\"")
     exit(3)
+  if cmd == "run" and exstruct4.config_error(c) != "":
+    eprint("level=error msg=" + sc_g1.go_quote("[linter] " + exstruct4.config_error(c)))
+    exit(3)
   if cmd == "run" and cfg.is_enabled(c, "gofumpt") and metafmt.fumpt_warning(c).len > 0:
     # (once for the linter, once for the fixer's MetaFormatter)
     eprint(metafmt.fumpt_warning(c))
@@ -2106,6 +2116,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   deprecated_warnings(c)
   tail_b.prepare(os, &c)
+  gocritic.rg_prepare(os, fs, &c)
   for e in tail_b.config_errors(c): eprint("level=error msg=\"[linters_context] " + e.replace("\"", "\\\"") + "\"")
   var skipped: [Str] = []
   for n in c.enabled:
