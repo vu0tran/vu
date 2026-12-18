@@ -1,0 +1,30 @@
+# attack: for-in and enumerate over a small grid, ragged lists of lists filled with small values, a grid moved into another name then written 1000000, a while loop with a break writing k % 128
+# expect: output 82879300 2660720 1000000 -49 320 635608
+fn main():
+  let n = 70000
+  var g: [Int] = [0] * n
+  for i in 0..n / 100:
+    for j in 0..100: g[i * 100 + j] = j - 50
+  var t = 0
+  for x in g: t += x * x
+  for i, x in g:
+    if x == 49: t += i
+  var rows: [[Int]] = []
+  for r in 0..300:
+    var row: [Int] = []
+    for k in 0..(r % 17) * 20: row.push((k * r) % 120)
+    rows.push(row)
+  var u = 0
+  for row in rows:
+    for x in row: u += x
+  var y = g
+  y[0] = 1000000
+  var k = 0
+  var big: [Int] = [0] * n
+  while k < n:
+    big[(k * 7) % n] = k % 128
+    if k == n - 3: break
+    k += 1
+  var v = 0
+  for x in big: v += x
+  print("{t} {u} {y[0]} {y[1]} {rows[16].len} {v}")

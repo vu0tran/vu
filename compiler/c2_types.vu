@@ -277,7 +277,9 @@ type G:
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
   nlbind: {Str: [Int]} = {}    # a function's copy (name__N<tag>: copy_tag) -> the parameters it takes kept narrow
   nl_fix: {Int: Str} = {}      # ... the width the loop copy being made is for ("3": 8 bytes; "g1": guessed)
+  nl_fc: {Str: Bool} = {}   # (while a block's lists are scanned, nl_uses) the names of those whose element facts fit 1, 2 or 4 bytes: a par loop may read them (nl_par_reads)
   nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
+  nl_fixw: {Int: Int} = {}   # ... of those, the ones every value of which is proven to fit in 1, 2 or 4 bytes: the width (0, 1, 2), fixed (nl_fixed)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   small: {Str: Bool} = {}   # functions that make a bounded number of things (small_scan): no region
@@ -2342,11 +2344,11 @@ fn local_drop(g: G, v: Int) -> Str:
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)
     let sp = g.vars[g.spare_of[v]].cname
-    if g.vars[v].nlw != "": return "{{ int64_t *vu_sp_d; int64_t vu_sp_c; if (vu_nl_spare_put(&" + lv + ", " + g.vars[v].nlw + ", " + sp + ".data != NULL, &vu_sp_d, &vu_sp_c)) {{ " + sp + ".data = vu_sp_d; " + sp + ".len = 0; " + sp + ".cap = vu_sp_c; }} }}"
+    if g.vars[v].nlw != "": return "{{ int64_t *vu_sp_d; int64_t vu_sp_c; if (vu_nl_spare_put(&" + lv + ", " + nl_sz(g.vars[v].nlw) + ", " + sp + ".data != NULL, &vu_sp_d, &vu_sp_c)) {{ " + sp + ".data = vu_sp_d; " + sp + ".len = 0; " + sp + ".cap = vu_sp_c; }} }}"
     if g.vars[v].ty == "Str": return "vu_spare_put_str(&" + sp + ", &" + lv + ");"
     return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
-  if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + g.vars[v].nlw + ");"
+  if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + nl_sz(g.vars[v].nlw) + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + rgn_root(g, g.vars[v].ty, lv) + ", " + dc[0..dc.len - 1] + ");"
   return dc

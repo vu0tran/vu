@@ -1,0 +1,34 @@
+# attack: small grids changed by +=, .swap, .copy_within, .sort, *=, .truncate/.pop/.push and a push of 1000: only those the proof covers are fixed, and the sorted one and the one pushed 1000 keep their values
+# expect: output 53353000 1005 0 0 99 300 127 -128 12 1000 72001
+fn main():
+  let h = 300
+  let w = 240
+  var a: [Int] = [0] * (h * w)
+  var b: [Int] = [0] * (h * w)
+  var c: [Int] = [0] * (h * w)
+  var d: [Int] = [1] * (h * w)
+  for r in 0..h:
+    for k in 0..w:
+      a[r * w + k] = k % 100
+      b[r * w + k] = r % 100
+      c[r * w + k] = (r + k) % 100
+  a[5] += 1000
+  b.swap(0, 7)
+  b.copy_within(0, 100, 50)
+  c.sort()
+  for r in 0..h:
+    for k in 0..w:
+      d[r * w + k] *= 300
+  var e: [Int] = [2] * (h * w)
+  e.truncate(10)
+  e.push(126)
+  var x = e.pop()
+  e.push(x + 1)
+  e.push(-128)
+  var f: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for k in 0..w: f[r * w + k] = r % 2
+  f.push(1000)
+  var s = 0
+  for i in 0..h * w: s += a[i] + b[i] * 3 + c[i] * 5 + d[i] + f[i]
+  print("{s} {a[5]} {b[0]} {b[7]} {c[h * w - 1]} {d[3]} {e[10]} {e[11]} {e.len} {f[h * w]} {f.len}")

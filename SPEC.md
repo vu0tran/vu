@@ -84,6 +84,9 @@ truncates, reserves, sorts, loops over, measures and passes to functions that do
 may be kept at 1, 2 or 4 bytes an element: once it has 2^20 elements (8 MB as 8-byte Ints) and every
 value it holds fits, and widened in place by the first value that doesn't. What every operation gives
 is the same (values, lengths, checks, their messages and their order); only time and memory change.
+When every value the list can be given is known to fit (`[0] * n` written only with constants, `x % k`,
+`min`/`max` with a constant and the like, and moved or `swap`ped only with lists that fit too: a Game of
+Life's two grids), it is kept at that width from the start, whatever its size.
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
 `vu build app.vu --explain` prints the application loop report on stderr while building.

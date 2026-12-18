@@ -1,0 +1,33 @@
+# attack: [Int] grids proven to hold small values are kept at 1, 2 or 4 bytes (nl_fixed): each grid's values reach one edge of a width (127/-128, 128/255, 256/-32768, 32767/32768, 65535/2^31-1, -2^31/2^31), so one byte too few would wrap
+# expect: output 285233124079792 127 -128 255 -32768 32768 65535 2147483647 -2147483648 2147483648
+# widths at the edges: each grid's values reach one boundary
+fn fill(var g: [Int], h: Int, w: Int, lo: Int, hi: Int):
+  return
+
+fn main():
+  let h = 260
+  let w = 260
+  var a: [Int] = [0] * (h * w)
+  var b: [Int] = [0] * (h * w)
+  var c: [Int] = [0] * (h * w)
+  var d: [Int] = [0] * (h * w)
+  var e: [Int] = [0] * (h * w)
+  var f: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for k in 0..w:
+      let v = (r * w + k) % 256
+      if v < 128: a[r * w + k] = 127
+      else: a[r * w + k] = -128
+      if v < 128: b[r * w + k] = 128
+      else: b[r * w + k] = 255
+      if v < 100: c[r * w + k] = 256
+      else: c[r * w + k] = -32768
+      if v < 100: d[r * w + k] = 32767
+      else: d[r * w + k] = 32768
+      if v < 3: e[r * w + k] = 65535
+      else: e[r * w + k] = 2147483647
+      if v < 3: f[r * w + k] = -2147483648
+      else: f[r * w + k] = 2147483648
+  var s = 0
+  for i in 0..h * w: s += a[i] * 3 + b[i] * 5 + c[i] * 7 + d[i] * 11 + e[i] + f[i]
+  print("{s} {a[127]} {a[128]} {b[200]} {c[150]} {d[150]} {e[2]} {e[5]} {f[2]} {f[5]}")

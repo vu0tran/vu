@@ -3809,16 +3809,15 @@ VU_G VU_TL int vu_draining;
    loop with a small body (VU_UNROLL_LEN): n-body 15.2 -> 8.6 G instructions. On the outer loop too
    (VU_UNROLL_LENB, a bigger body), whole: then clang pairs the divisions and square roots of two
    bodies in one instruction, as Rust's n-body does: 0.739 -> 0.549 s on an AMD EPYC 9V45 (Rust 0.537)
-   and 1.133 -> 1.018 s on a Neoverse-N2 (clang 18), but 1.19 -> 1.50 s on an M1 (8.6 -> 13.3 G, with
-   Apple's clang and with clang 19 alike): not on Apple's arm64. gcc, on both loops: n-body 1.96 ->
-   1.41 s (M1, gcc 14), where only the inner one was 2.50 s and only the outer one 1.67 s. Not under
+   and 1.133 -> 1.018 s on a Neoverse-N2 (clang 18), and on an M1 Max 1.57G -> 0.95G cycles (n-body
+   10M steps; Apple's clang 21 and clang 19 alike; Rust 1.13G). (Apple's arm64 once had only the inner
+   one, from a measurement of 1.19 -> 1.50 s on an M1 with both: there the inner one alone now made the
+   loop 1.39 times as slow as with no pragma at all.) gcc, on both loops: n-body 1.96 -> 1.41 s (M1,
+   gcc 14), where only the inner one was 2.50 s and only the outer one 1.67 s. Not under
    AddressSanitizer, where gcc's whole unrolling reported a stack-use-after-scope that isn't one
    (VU_UNROLL16, below). */
 #define VU_PRAGMA_(x) _Pragma(#x)
 #if defined(VU_UNROLL_LEN)
-#elif defined(__clang__) && defined(__APPLE__) && defined(__aarch64__)
-#define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
-#define VU_UNROLL_LENB(n)
 #elif defined(__clang__)
 #define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
 #define VU_UNROLL_LENB(n) VU_PRAGMA_(clang loop unroll(full))
@@ -5527,6 +5526,124 @@ static void vu_nreserve(vu_nl *l, unsigned w, int64_t n, int line) {
     l->cap = c;
 }
 static inline __attribute__((always_inline)) void vu_nl_free(vu_nl *l, unsigned w) { vu_lfree(l->p, (size_t)l->cap << VU_NLB(w)); }
+/* ---- An [Int] kept narrow at a width fixed when it's compiled (nl_fixed in c4_stmt.vu): every value
+   it can ever hold is proven to fit in 1, 2 or 4 bytes (the element facts of its function, elem_facts),
+   so the width is a constant in the C, never tested, never changed, and the list is that narrow
+   whatever its size: no VU_NL_MIN, no loop copies. Stores and pushes put the value without a test; in
+   builds with VU_TRACE or VU_MALLOC (vu run, --debug, --san, --malloc) each one checks the proof
+   (VU_NL_FCHK), which a value that doesn't fit stops with an internal error instead of truncating.
+   The width w here may also be 8, 9 or 10: 1, 2 or 4 bytes unsigned (values never negative: vu_nat);
+   its bytes are 1 << (w & 3). */
+/* A read, and the test a value fits, at a fixed width w (a constant): vu_nat and vu_nfits, and the
+   unsigned widths. (The unsigned ones only here: in vu_nat's switch, which widths that change read at
+   run time, they cost every such read: bench/llm topo 2-3% more instructions.) */
+static inline __attribute__((always_inline)) int64_t vu_natf(const void *p, unsigned w, int64_t i) {
+    switch (w) {
+    case 8: return ((const uint8_t *)p)[i];
+    case 9: return ((const uint16_t *)p)[i];
+    case 10: return ((const uint32_t *)p)[i];
+    default: return vu_nat(p, w, i);
+    }
+}
+static inline __attribute__((always_inline)) bool vu_nfitsf(int64_t v, unsigned w) {
+    switch (w) {
+    case 8: return v == (uint8_t)v;
+    case 9: return v == (uint16_t)v;
+    case 10: return v == (uint32_t)v;
+    default: return vu_nfits(v, w);
+    }
+}
+static inline __attribute__((always_inline)) int64_t vu_ngetf(const vu_nl *l, unsigned w, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return vu_natf(l->p, w, i);
+}
+static inline __attribute__((always_inline)) int64_t vu_vf_ngetf(const vu_nl *l, unsigned w, int64_t i, uint64_t *f) {
+    int in = (uint64_t)i < (uint64_t)l->len;
+    *f |= (uint64_t)!in;
+    return in ? vu_natf(l->p, w, i) : 0;
+}
+static inline uint64_t vu_pf_atnf(const void *p, unsigned w, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)vu_natf(p, w, (int64_t)i) : 0; }
+#if defined(VU_TRACE) || defined(VU_MALLOC)
+__attribute__((noinline, cold)) static void vu_nl_fbad(int64_t v, unsigned w) {
+    vu_fail(0, "internal error: %lld stored into a list kept at %d bytes an element", (long long)v, 1 << (w & 3));
+}
+#define VU_NL_FCHK(v, w) do { if (__builtin_expect(!vu_nfitsf((v), (w)), 0)) vu_nl_fbad((v), (w)); } while (0)
+#else
+#define VU_NL_FCHK(v, w) ((void)0)
+#endif
+/* [v] * n at width w (fixed), into l (a copy of the header: VU_NL_OUT) */
+VU_ONCE void vu_nrepf_(vu_nl *l, int64_t v, int64_t n, unsigned w, int line);
+#ifndef VU_PART
+VU_ONCE void vu_nrepf_(vu_nl *l, int64_t v, int64_t n, unsigned w, int line) {
+    l->p = NULL;
+    l->len = l->cap = 0;
+    VU_NL_FCHK(v, w);
+    if (n <= 0) return;
+    if (n > (int64_t)(PTRDIFF_MAX / 8)) vu_fail(line, "list of %lld x %lld elements is too large", 1LL, (long long)n);
+    l->p = vu_lalloc((size_t)n << (w & 3));
+    l->len = l->cap = n;
+    if ((w & 3) == 0 || v == 0) memset(l->p, (int)(uint8_t)v, (size_t)n << (w & 3));
+    else for (int64_t i = 0; i < n; i++) vu_nput(l->p, w & 3, i, v);
+}
+#endif
+/* (vu_nrepf_ sets the whole header: built in a fresh one, nothing read from the list being made, which
+   gcc -Wuninitialized flagged through VU_NL_OUT's copy) */
+#define vu_nrepf(L, v, n, w, line) ((void)({ vu_nl vu_lc_; vu_nrepf_(&vu_lc_, (v), (n), (w), (line)); *(L) = vu_lc_; 0; }))
+/* A push that finds the buffer full (fixed width w): twice the room, as a list's push makes. */
+__attribute__((noinline)) VU_ONCE void vu_nl_growf(vu_nl *l, unsigned w);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_nl_growf(vu_nl *l, unsigned w) {
+    unsigned b = w & 3;
+    if (l->cap > (int64_t)(PTRDIFF_MAX >> b) / 2) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : (b >= 2 ? 4 : (int64_t)16 >> b);
+    l->p = vu_lgrow(l->p, (size_t)l->cap << b, (size_t)c << b, (size_t)l->len << b);
+    l->cap = c;
+}
+#endif
+static inline __attribute__((always_inline)) void vu_npushf(vu_nl *l, unsigned w, int64_t v) {
+    VU_NL_FCHK(v, w);
+    if (__builtin_expect(l->len == l->cap, 0)) (void)VU_NL_OUT(l, (vu_nl_growf(&vu_lc_, w), 0u));
+    vu_nput(l->p, w & 3, l->len++, v);
+}
+static inline __attribute__((always_inline)) void vu_nsetf_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
+    VU_NL_FCHK(v, w);
+    vu_nput(l->p, w & 3, i, v);
+}
+/* x = y between a list kept at fixed width and an [Int] that isn't (nl_move in c4_stmt.vu, where one
+   of the two couldn't be kept narrow): s (its elements 8 bytes, or w bytes for vu_nl_to8) copied into
+   d at the other width, s's buffer freed. */
+VU_ONCE void vu_nl_from8(vu_nl *d, unsigned w, vu_nl *s);
+VU_ONCE void vu_nl_to8(vu_nl *d, vu_nl *s, unsigned w);
+#ifndef VU_PART
+VU_ONCE void vu_nl_from8(vu_nl *d, unsigned w, vu_nl *s) {
+    d->p = NULL;
+    d->len = d->cap = 0;
+    if (s->len > 0) {
+        d->p = vu_lalloc((size_t)s->len << (w & 3));
+        for (int64_t i = 0; i < s->len; i++) { int64_t v = ((const int64_t *)s->p)[i]; VU_NL_FCHK(v, w); vu_nput(d->p, w & 3, i, v); }
+        d->len = d->cap = s->len;
+    }
+    if (s->p) vu_lfree(s->p, (size_t)s->cap << 3);
+    s->p = NULL;
+    s->len = s->cap = 0;
+}
+VU_ONCE void vu_nl_to8(vu_nl *d, vu_nl *s, unsigned w) {
+    d->p = NULL;
+    d->len = d->cap = 0;
+    if (s->len > 0) {
+        d->p = vu_lalloc((size_t)s->len << 3);
+        for (int64_t i = 0; i < s->len; i++) ((int64_t *)d->p)[i] = vu_natf(s->p, w, i);
+        d->len = d->cap = s->len;
+    }
+    if (s->p) vu_lfree(s->p, (size_t)s->cap << (w & 3));
+    s->p = NULL;
+    s->len = s->cap = 0;
+}
+#endif
+static inline __attribute__((always_inline)) void vu_nsetf(vu_nl *l, unsigned w, int64_t i, int64_t v, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    vu_nsetf_u(l, w, i, v);
+}
 /* The drop of a narrow list made fresh on each pass of a loop (spare_prep and nl_let in c4_stmt.vu):
    its buffer goes back to the loop's spare, an [Int]'s (data, cap in 8-byte elements), when its bytes
    are a whole number of those and it is kept as a list's would be (vu_spare_put_*: at most

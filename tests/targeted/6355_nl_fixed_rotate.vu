@@ -1,0 +1,26 @@
+# attack: a grid moved onto itself (g = g), swapped on even passes and rotated through a loop-local list with two moves on odd ones, and a fixed-looking list then given [7000000] * n: values all survive
+# expect: output 490000560000 0 3 7000000
+fn main():
+  let n = 70000
+  var g: [Int] = [0] * n
+  var h: [Int] = [0] * n
+  for i in 0..n / 100:
+    for j in 0..100: g[i * 100 + j] = j % 5
+  for k in 0..3:
+    if k == 1:
+      g = g
+    for i in 0..n / 100:
+      for j in 0..100: h[i * 100 + j] = (g[i * 100 + j] + k) % 5
+    if k % 2 == 0: swap(&g, &h)
+    else:
+      var t: [Int] = [0] * n
+      swap(&t, &h)
+      h = g
+      g = t
+  var r: [Int] = [1] * n
+  for i in 0..n / 100:
+    for j in 0..100: r[i * 100 + j] = j % 3
+  r = [7000000] * n
+  var s = 0
+  for i in 0..n: s += g[i] * 3 + h[i] + r[i]
+  print("{s} {g[7]} {h[7]} {r[0]}")

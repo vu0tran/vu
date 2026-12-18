@@ -1,0 +1,21 @@
+# attack: values whose range analysis could overflow (k % 3 * 2^61, (k % 3 - 1) * (2^63 - 1), 1 << (k % 40)) must not be taken as small; min(r - 150, 100) * 300 and bit operations are
+# expect: output -110202234 4611686018427387904 549755813888 -9223372036854775807 9223372036854775807 -45000 298
+fn main():
+  let h = 300
+  let w = 240
+  var a: [Int] = [0] * (h * w)
+  var b: [Int] = [0] * (h * w)
+  var c: [Int] = [0] * (h * w)
+  var d: [Int] = [0] * (h * w)
+  var e: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for k in 0..w:
+      let i = r * w + k
+      a[i] = (k % 3) * 2305843009213693952
+      b[i] = 1 << (k % 40)
+      c[i] = (k % 3 - 1) * 9223372036854775807
+      d[i] = min(r - 150, 100) * 300
+      e[i] = (k & 255) - (r | 1) * 0 + (k >> 2)
+  var s = 0
+  for i in 0..h * w: s = (s * 31 + a[i] % 1000003 + b[i] % 1000003 + c[i] % 1000003 + d[i] + e[i]) % 1000000007
+  print("{s} {a[2]} {b[39]} {c[0]} {c[2]} {d[0]} {e[239]}")

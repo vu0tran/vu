@@ -1,0 +1,20 @@
+# attack: a callee's var reassigned v * 1000 in a branch, from a while loop, named like the caller's literal-only var
+# expect: output 148050000 99000 1
+fn h(v: Int) -> Int:
+  var nv = 0
+  if v > 5:
+    nv = v * 1000
+  return nv
+
+fn main():
+  let n = 3000
+  var xs: [Int] = [0] * n
+  var nv = 0
+  var i = 0
+  while i < n:
+    if i % 3 == 0: nv = 1
+    xs[i] = h(i % 100)
+    i += 1
+  var s = 0
+  for j in 0..n: s += xs[j]
+  print("{s} {xs[99]} {nv}")

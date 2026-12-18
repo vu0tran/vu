@@ -1,0 +1,37 @@
+# attack: a user's par loops read grids kept at a byte by their own element and length, an unordered sum reads one, and a par loop's inner range and its own elements of others
+# expect: output 514638745 -75000
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn main():
+  let n = 50000
+  var g: [Int] = [0] * n
+  for i in 0..n: g[i] = i % 200 - 100
+  var o1: [Int] = [0] * n
+  par for i in 0..n:
+    o1[i] = g[i] * 2 + g.len
+  var s2 = 0
+  unordered for i in 0..n:
+    s2 += g[i] * 3
+  var h: [Int] = [0] * n
+  for i in 0..n: h[i] = i % 50
+  var o3: [Int] = [0] * n
+  par for i in 0..n:
+    var t = 0
+    t = h.len
+    o3[i] = t + i
+  var k: [Int] = [0] * n
+  for i in 0..n: k[i] = i % 7
+  var o4: [Int] = [0] * n
+  par for i in 0..n:
+    o4[i] = k[i] * 2
+  var m: [Int] = [0] * n
+  for i in 0..n: m[i] = i % 9
+  var o5: [Int] = [0] * n
+  par for i in 0..n:
+    o5[i] = m[i] + 1
+  var s = 0
+  for i in 0..n: s = (s * 7 + o1[i] + o3[i] % 1000 + o4[i] + o5[i]) % 1000000007
+  print("{s} {s2}")

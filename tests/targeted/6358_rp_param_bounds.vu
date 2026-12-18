@@ -1,0 +1,18 @@
+# attack: a parameter named like a const (K = 1) stored in a list later used as an index: the elements' range 1..1 removed the bounds check of ys[xs[i]], so index 12 read past a 10-element list (on main before this fix)
+# expect: panic index 12 out of bounds for a list of length 10
+const K = 1
+
+fn run(K: Int):
+  let n = 2000
+  var xs: [Int] = [0] * n
+  for i in 0..n:
+    xs[i] = K
+  var ys: [Int] = [0] * 10
+  ys[1] = 5
+  var s = 0
+  for i in 0..n:
+    s += ys[xs[i]]
+  print("{s}")
+
+fn main():
+  run(12)

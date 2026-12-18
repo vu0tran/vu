@@ -1,0 +1,23 @@
+# attack: a fixed-width grid given (g = ng) a list that is kept 8 bytes an element (it is also passed on): the move copies it down to the proven width (vu_nl_from8)
+# expect: output 2869971 103 100
+fn keep(var ls: [[Int]], xs: [Int]):
+  ls.push(copy(xs))
+
+fn main():
+  let h = 280
+  let w = 250
+  var g: [Int] = [0] * (h * w)
+  var saved: [[Int]] = []
+  for step in 0..3:
+    var ng: [Int] = [0] * (h * w)
+    for r in 0..h:
+      for c in 0..w:
+        if (r + c + step) % 3 == 0: ng[r * w + c] = 100
+        else: ng[r * w + c] = (g[r * w + c] + 1) % 90
+    keep(&saved, ng)
+    g = ng
+  var s = 0
+  for i in 0..h * w: s += g[i]
+  var t = 0
+  for l in saved: t += l[7]
+  print("{s} {t} {g[1]}")
