@@ -23060,6 +23060,7 @@ type RCtx:
   facts: Bool            # elem_facts: no boxes, and the values written into lists are recorded
   ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
   lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
+  lits: {Str: IV} = {}   # elem_facts: vars only ever assigned Int literals -> the hull of those (ef_lit_vars)
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -23158,6 +23159,13 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     rp_exprs(g, &c, s, e, &env)
     return iv_mk(0, RLEN, [], [])
   if k == "call": return rp_call(g, &c, s, e, &env)
+  if k == "ifx" and e.kids.len == 3 and c.facts:
+    # (a if c else b, in elem_facts: either value; nx[i] = 1 if cnt == 3 else 0)
+    rp_expr(g, &c, s, e.kids[0], &env)
+    let a = rp_expr(g, &c, s, e.kids[1], &env)
+    let b = rp_expr(g, &c, s, e.kids[2], &env)
+    if not a.ok or not b.ok: return iv_top()
+    return iv_mk(min(a.lo, b.lo), max(a.hi, b.hi), a.deps, b.deps)
   if k == "index" and e.id in c.skip and e.kids.len == 2:
     rp_expr(g, &c, s, e.kids[0], &env)
     if c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env) and e.kids[0].name in g.elem_iv: return iv_copy(g.elem_iv[e.kids[0].name])
@@ -23387,6 +23395,9 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
       if st.ty != "" and st.ty != "Int": c.viol[st.name] = true
       rp_hyp_set(&c, st.name, r)
       env[st.name] = iv_copy(c.hyp[st.name])
+    elif c.facts and st.flag and st.name in c.lits and r.ok and (st.ty == "" or st.ty == "Int") and not (st.name in s.changed or st.name in s.inc or st.name in s.dec):
+      let lv = c.lits[st.name]
+      env[st.name] = iv_mk(min(r.lo, lv.lo), max(r.hi, lv.hi), r.deps, [])
     elif (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
     else: env[st.name] = r
     return
@@ -23546,6 +23557,9 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {}, {})
   var assigned: {Str: Bool} = {}
   rp_assigned(b, &assigned)
+  var bad: {Str: Bool} = {}
+  ef_lit_vars(b, &c.lits, &bad)
+  for x, _ in bad: c.lits.remove(x)
   var env: {Str: IV} = {}
   rp_block(g, &c, s, b, &env, assigned)
   # (swap(&a, &b) of two such lists exchanges their contents: it kills neither, and each then holds
@@ -23589,13 +23603,35 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
         again = true
   for x, xv in fx: iv[x] = IV(true, xv.lo, xv.hi, [])
 
-# swap(&x, &y) of two names both with initial facts: "x y", into pairs
+# The vars of b assigned only Int literals (x = 0, x = 1; no compound assignment, never passed with &),
+# into lits as the hull of those literals; any other into bad. A var's every value is then its
+# initial value or one of them, wherever it's read (life's `var nv = 0; if ...: nv = 1; nx[i] = nv`).
+fn ef_lit_vars(b: Node, var lits: {Str: IV}, var bad: {Str: Bool}):
+  if b.k == "assign" and b.kids.len == 2 and b.kids[0].k == "name":
+    let x = b.kids[0].name
+    let r = b.kids[1]
+    if b.op != "=" or r.k != "int" or r.big: bad[x] = true
+    elif x in lits: lits[x] = IV(true, min(lits[x].lo, r.ival), max(lits[x].hi, r.ival), [])
+    else: lits[x] = IV(true, r.ival, r.ival, [])
+  if b.k == "ref" and b.kids.len == 1 and b.kids[0].k == "name": bad[b.kids[0].name] = true
+  for k in b.kids: ef_lit_vars(k, &lits, &bad)
+
+# swap(&x, &y) of two names both with initial facts, or x = y (y's contents moved into x: Opus's life,
+# `g = ng` every generation): "x y", into pairs
 fn ef_swaps(b: Node, inits: {Str: IV}, var pairs: [Str]):
-  if b.k == "call" and ef_swap_of(b) != "":
-    let pr = ef_swap_of(b)
+  var pr = ""
+  if b.k == "call": pr = ef_swap_of(b)
+  if b.k == "assign": pr = ef_move_of(b)
+  if pr != "":
     let ab = pr.split(" ")
     if ab[0] in inits and ab[1] in inits: pairs.push(pr)
   for k in b.kids: ef_swaps(k, inits, &pairs)
+
+# "x y" for x = y of two plain names (different), else ""
+fn ef_move_of(b: Node) -> Str:
+  if b.k != "assign" or b.op != "=" or b.kids.len != 2 or b.kids[0].k != "name" or b.kids[1].k != "name": return ""
+  if b.kids[0].name == b.kids[1].name: return ""
+  return b.kids[0].name + " " + b.kids[1].name
 
 # "x y" for a call swap(&x, &y) of two plain names (different), else ""
 fn ef_swap_of(b: Node) -> Str:
@@ -23670,6 +23706,7 @@ fn ef_bad(b: Node) -> Bool:
 # whether list x is reassigned, passed with &, looped over with for var, or moved
 fn ef_killed(b: Node, x: Str, sw: {Str: Bool}) -> Bool:
   if b.k == "call" and ef_swap_of(b) in sw: return false
+  if b.k == "assign" and ef_move_of(b) in sw: return false
   if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
   if b.k == "ref" and b.kids.len == 1 and b.kids[0].k == "name" and b.kids[0].name == x: return true
   if b.k == "each" and b.flag and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
@@ -23872,7 +23909,91 @@ fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds:
           let c = vaff_c(g, s, e.kids[1], n.name, t)
           conds.push(c + " >= 0 && " + c + " < " + len)
         plan.ids[e.id] = "*"
+      elif e.kids[1].k == "bin" and e.kids[1].op == "+" and e.kids[1].kids.len == 2:
+        vaff_mod_index(g, n, s, e, v, ta, last, &conds, &plan)
   for k in e.kids: vaffine_walk(g, n, s, k, ta, last, &conds, &plan)
+
+# A wrapped index: xs[A + l], xs[l * k + l2] (any sum of such terms, in any order) where the loop's
+# body has let l = X % m, X affine in the counter and m the same on every pass (life's
+# g[up * w + (c + w - 1) % w], as lf). X moves one way as the counter does, so X >= 0 at its first and
+# last values means l is in [0, m - 1] on every pass; l * k (k the same on every pass, k >= 0) in
+# [0, (m - 1) * k]. The other terms, affine, together move one way: each >= 0 at both ends (so every
+# partial sum is between 0 and the whole) and their sum plus the wrapped terms' largest values below
+# the list's length at both ends put every index in range, and the sum's additions can't overflow.
+fn vaff_mod_name(g: G, s: VScan, e: Node) -> Str:
+  if e.k != "name" or not (e.name in s.decl) or not (e.name in g.fn_lets) or e.name in s.changed or e.name in s.inc or e.name in s.dec: return ""
+  let x0 = g.fn_lets[e.name]
+  if x0.k != "bin" or x0.op != "%" or x0.kids.len != 2 or x0.kids[1].k != "name": return ""
+  return steady_int(g, s, x0.kids[1].name)
+
+fn vaff_terms(e: Node, var out: [Node], var adds: [Int]):
+  if out.len > 8: return
+  if e.k == "bin" and e.op == "+" and e.kids.len == 2:
+    adds.push(e.id)
+    vaff_terms(e.kids[0], &out, &adds)
+    vaff_terms(e.kids[1], &out, &adds)
+    return
+  out.push(copy_node(e))
+
+fn vaff_mod_index(g: G, n: Node, s: VScan, e: Node, v: Int, ta: Str, last: Str, var conds: [Str], var plan: VPlan):
+  var terms: [Node] = []
+  var adds: [Int] = []
+  vaff_terms(e.kids[1], &terms, &adds)
+  if terms.len > 8: return
+  let ts = [ta, last]
+  var mine: [Str] = []
+  var wrap = "(__int128)0"
+  var aff: [Int] = []
+  var marks: {Int: Str} = {}
+  for ti in 0..terms.len:
+    let t = terms[ti]
+    var ln = copy_node(t)
+    var k = ""
+    if t.k == "bin" and t.op == "*" and t.kids.len == 2:
+      for side in 0..2:
+        if k == "" and vaff_mod_name(g, s, t.kids[side]) != "" and t.kids[1 - side].k == "name":
+          let kc = steady_int(g, s, t.kids[1 - side].name)
+          if kc != "":
+            ln = copy_node(t.kids[side])
+            k = kc
+    let mv = vaff_mod_name(g, s, ln)
+    if mv != "":
+      let x0 = g.fn_lets[ln.name]
+      var xa = VAff(true, false, 0)
+      vaff(g, s, x0.kids[0], n.name, &xa)
+      if not xa.ok: return
+      mine.push("(__int128)" + mv + " >= 1")
+      # (X's parts within +-2^62, inner ones first, so X computes in 128 bits; its marks are thrown
+      # away: the let is computed as before)
+      var scratch = VPlan("", {})
+      vaff_ops(g, s, x0.kids[0], n.name, ts, false, &mine, &scratch)
+      for tt in ts:
+        let xc = vaff_c(g, s, x0.kids[0], n.name, tt)
+        mine.push(xc + " >= 0 && " + xc + " <= 4611686018427387904")
+      if k == "": wrap = "(" + wrap + " + ((__int128)" + mv + " - 1))"
+      else:
+        mine.push("(__int128)" + k + " >= 0")
+        wrap = "(" + wrap + " + ((__int128)" + mv + " - 1) * (__int128)" + k + ")"
+        marks[t.id] = "#"
+      continue
+    var a = VAff(true, false, 0)
+    vaff(g, s, t, n.name, &a)
+    if not a.ok: return
+    aff.push(ti)
+  if mine.len == 0: return
+  let len = "(__int128)(" + var_lv(g, v) + ").len"
+  for tt in ts:
+    var sum = "(__int128)0"
+    for ti in aff:
+      let ac = vaff_c(g, s, terms[ti], n.name, tt)
+      mine.push(ac + " >= 0 && " + ac + " <= 4611686018427387904")
+      sum = "(" + sum + " + " + ac + ")"
+    mine.push("(" + sum + " + " + wrap + ") < " + len)
+  for ti in aff: vaff_ops(g, s, terms[ti], n.name, ts, false, &mine, &plan)
+  for c in mine: conds.push(c)
+  for id, m in marks: plan.ids[id] = m + ""
+  for id in adds: plan.ids[id] = "#"
+  plan.ids[e.id] = "*"
 
 # The last value a stepped counter reaches (a..b by step, a..=b by step), as a 128-bit C value, for
 # checks made only when the loop runs at least once (a < b, a <= b for a..=b) and step > 0 (checked

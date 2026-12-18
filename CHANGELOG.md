@@ -7,6 +7,47 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
+
+Game of Life on a torus reads `g[up * w + (c + w - 1) % w]`: the column wraps through a `let lf =
+(c + w - 1) % w` in the loop. The loop's copies proved affine indexes (`up * w + c`) in range before the
+loop, but not one through such a let, so six of the eight neighbour reads were checked. Now an index
+that is a sum of terms, each affine in the counter, a wrapped let `l` (`let l = X % m`, X affine, m the
+same on every pass), or `l * k` (k the same on every pass), is proven in range before the loop
+(vaff_mod_index, c4_stmt.vu): X >= 0 at the counter's first and last values (X moves one way, so it is
+on every pass) puts l in [0, m - 1], k >= 0 puts l * k in [0, (m - 1) * k], every affine term >= 0 at
+both ends, and their sum plus the wrapped terms' largest values below the list's length.
+
+The neighbour count `g[..] + g[..] + ...` was then still 8 checked additions: the grid's values are
+0 or 1, but element facts (elem_facts) lost them in all three of the ways the models wrote the next
+generation. Now they keep them:
+- `var nv = 0; if ...: nv = 1; nx[i] = nv`: a var only ever assigned Int literals (no compound
+  assignment, never passed with &) holds its initial value or one of them (ef_lit_vars).
+- `nx[i] = 1 if cnt == 3 else 0`: an if expression's range is the hull of its two values.
+- `g = ng` (Opus): a list assigned from another list with facts shares them, as `swap(&g, &nx)`
+  already did (ef_move_of).
+
+| bench/llm life (400 x 400, 60 generations), VU_THREADS=1 | instructions | cycles |
+|---|---|---|
+| Haiku | 0.563G -> 0.312G | 0.146G -> 0.115G |
+| Opus | 0.558G -> 0.319G | 0.149G -> 0.122G |
+| Sonnet (5 nested loops: past the 3 levels loops are copied for) | 0.730G, the same | 0.124G, the same |
+
+Rust's (rustc -O, target-cpu=native) take 0.088G (Haiku's) and 0.131G (Opus's) cycles.
+Tried and not kept: writing the wraps as `c == 0 ? w - 1 : c - 1` instead of `%` in the C (+10%
+cycles: the division wasn't the cost).
+
+Attacks: tests/targeted/5967_wrapped_index.vu (life on 1x1, 2x2, 7x5, 9x11 and 6x6 tori, `l * k +
+2` and `k * l + q` with both lets in the loop, mixed sums with a term that isn't a plain sum left
+checked; against Python), 5968_wrapped_index_negative.vu (`(c - 1) % w` is -1 at c = 0: the check
+before the loop fails and the read stops with the same message), 5969_elem_facts_lit_vars.vu (2^62
+written through a literal-only var, an if expression and a moved list: the sum's overflow check stays).
+Found nothing.
+
+Broad comparison against main (86 programs: bench/llm, bench/lib, bench/workloads): only life
+changed, every output the same; v2's Opus and Haiku life -25% cycles (0.075G -> 0.056G, 0.078G ->
+0.056G). Suites: targeted 2168/2168, TSan 136/136.
+
 ## A split of a call's text keeps views of it; short slices in one 16-byte load; pipelines over a var split's views (calc -13% cycles, lru -28%, brackets -13%)
 
 `let lines = read_all(os).split("\n")` copied each piece into a buffer of its own, then freed the text:
