@@ -7,6 +7,44 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vgolint: a result cache that hits, hooks from the cache, the go command's answers kept (branch vgolint-speed)
+
+Measured against golangci-lint 2.14.0 on an M1 Max shared with other sessions (best wall of 3, fewest
+instructions retired; golint/README.md "Speed", 2026-12-18, has the table and method).
+
+- The result cache never hit: its keys held the config tree, which held the run's time in seconds
+  (goheader's year; vgolint-drop-in now keeps the year). Warm runs re-linted everything: x/net 7.4 G,
+  now 0.20 G (10 ms against golangci-lint's 630 ms).
+- Diff runs (`--new`, `--new-from-rev`, `--new-from-merge-base`, `--new-from-patch`, `--whole-files`)
+  and `--fix` read and write the same entries as plain runs: an entry holds a package's issues before
+  the diff filter, which is applied as the results are gathered, and those options are out of the
+  keys. A pre-commit hook's run only lints the edited packages (and, with vgolint-drop-in's markers,
+  only they are built).
+- The build context (`go list ... runtime`) and `go env` answers are kept in the cache folder, keyed by
+  the go binary's identity (path, inode, size, times: `gl_file_id`), the environment the go command
+  reads, its env file and the go.mod/go.work it finds; only answers with status 0 are kept. 30 ms and
+  0.25 G per run. vgolint's own binary's digest (13 ms of hashing) is kept by its identity too.
+- A package of 256 KB or more is linted on two threads when the run has twice as many cores as
+  packages (a hook's run): staticcheck and the linters after it on a helper thread with its own
+  type checker (`tc.sibling`), their issues appended in the same order. The hook's lint phase 58 to
+  50 ms, +0.18 G. `VGOLINT_SPLIT=1` splits every package (used to check it), `=0` none.
+- Imported packages' cache entries are read once per run for all workers (each worker opened them
+  before): x/net `--no-cache` 7.48 to 7.30 G, x/crypto 6.01 to 5.69 G.
+
+Where it stands: warm runs 43x-63x faster (x/text 7.9x: its cgo package is built every run); cold
+5.5x-7.9x in wall, 7.7x-13.7x in instructions; `--no-cache` against golangci-lint's warm cache
+1.7x-3.2x (the linting itself costs about what golangci-lint's warm run does: not 10x without a
+cache); the edit loop 3.5x-4.4x and the hook run 1.9x, both bound by the go command compiling the
+edited packages (vgolint-drop-in; the hook's `go list -export -test`: 0.45 s, mostly one compile of
+http2's test variant). Before that merge the hook took 70 ms against 760-870 ms and the edit loop
+50-70 ms against 930-1080 ms. Tried: `-gcflags=-N -l` for that build (no faster), `go vet` for the
+check (no faster).
+
+Checks: stdout, stderr, exit code (and the files after `--fix`) the same as before on 8 modules with
+the default linters and with every linter, opt_a and opt_c, uncached, cold and warm cache, text and
+JSON, every package split; the hook's commands (patch, `--new`, `--new-from-rev`, with and without
+`--fix`) on x/net; `tools/gocases.sh` 204/204.
+
 ## vgolint: compile errors in every run, the go command's setup failures, no module (branch vgolint-drop-in)
 
 golangci-lint 2.14.0's loader always has the go command build the packages and lists them through
