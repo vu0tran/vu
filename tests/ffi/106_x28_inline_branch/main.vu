@@ -1,0 +1,22 @@
+# attack: glue whose always_inline helper clears x28 (an encoded instruction) only on a branch on __builtin_constant_p (gone at -O0, kept when optimized): no VU_FTL_X28 (mode 0), the strings right
+# expect: output mode 0 len 390 8720
+extern "../glue/inlineasm.c":
+  fn ia_mode(ffi: Ffi) -> Int
+  fn ia_poke(ffi: Ffi, v: Int) -> Int
+
+fn ia_job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn ia_job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  let r = ia_poke(ffi, 0)
+  var s = ""
+  for i in 0..100: s += "{i}-{r}"
+  for k in 0..4: spawn ia_job(c, k)
+  for k in 0..4: t += c.recv() else 0
+  print("mode {ia_mode(ffi)} len {s.len} {t}")

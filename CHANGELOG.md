@@ -283,10 +283,56 @@ The rules were tightened so the classes close, not the cases:
   noise; 74.6 -> 75.0 MB), vgolint -0.0% (cycles -0.6%, 72.0 MB both). This session's absolute counts
   are higher than the round above's (the machine's load): compare within a round only.
 
+**The fifth review: the optimized object, setjmp, the save-and-reload path.** A fifth review of
+6460b4c45 crashed it three ways, all on macOS arm64:
+- the fallback for "a function that refers to nothing and saves and reloads x28" accepted `.inst`
+  encodings of `str x28, [sp, #-16]!; ldr x28, [sp]; add sp; mov x28, x0` (another write was seen and
+  never checked);
+- the -O0 object isn't the code that runs: in an always_inline helper, `if (__builtin_constant_p(k) &&
+  k == 1)` is folded to 0 at -O0, so `sl_free(sl, 1)` on a Vu buffer (carving kept, then an abort) and
+  `.inst mov x28, xzr` (x28 kept, then a segfault) weren't in it;
+- setjmp/longjmp were on x28's list, and longjmp loads x28 from the jmp_buf, which the glue can write.
+Fixed by class:
+- **The fallback is gone.** A function of the glue may name x28 only in the C compiler's own frame
+  (the save at entry, the matching load before each return or tail call), with no asm of its own. ffi
+  52's stand-in for code compiled apart now copies its instructions into a MAP_JIT page at run time
+  (sys_icache_invalidate and pthread_jit_write_protect_np joined the lists), so the object holds no
+  such function.
+- **Two objects.** Each glue set is also compiled at the build's own level with the build's own options
+  (minus -flto/-ffat-lto-objects: an LTO object is IR), and both objects must allow a mode
+  (gs_obj_both). In the optimized object the runtime's code inlined into the glue's functions (the
+  carving realloc wrapper, for one) is told apart by the DWARF line table (`-g1`, read with dwarfdump,
+  or GNU objdump's --dwarf=decodedline on ELF): a relocation is the runtime's only if every row that
+  covers its address is a nonzero line of the scan's own C file; line 0 (code merged from several
+  places) counts as the glue's. The x28 rule doesn't use this exemption. At -O2 clang also tail-calls
+  out of a frame that saved x28 (`ldp x28, x27, [sp], #96; b _f`), which now counts as a return; gcc's
+  .text.unlikely/.hot/.startup count as text on ELF.
+- **setjmp, _setjmp, sigsetjmp, __sigsetjmp, longjmp, _longjmp, siglongjmp** left x28's list (they
+  turn the mode off) and joined carving's (they free nothing). None of the four tools uses them.
+- New ffi cases 103 (save, reload, then set x28), 104 (sl_free only on the optimizing branch), 105
+  (x28 through a jmp_buf) and 106 (x28 cleared only on the optimizing branch). 103, 105 and 106
+  segfault and 104 aborts with 6460b4c45's compiler; all pass now, in plain, --release and --san
+  builds. Their glue writes x28 only where it's reserved, and otherwise declares it clobbered, so
+  the mode-0 builds are well defined.
+- Attack round 11 (the two objects against the four tools and a hidden `(free)(s.data)` on the
+  optimizing branch): found the tail call out of the x28 frame (vlint and vtsc's vl_srealpath lost
+  x28), the runtime's realloc wrapper inlined into vknip's, vlint's and vtsc's glue (carving lost),
+  and that `objdump -d -l` prints no row for line 0, so code after a runtime line would have passed as
+  the runtime's (hence the line table, which lists every row). The hidden free turns carving off. All
+  four tools keep both modes.
+- Cost: the second object is a full optimized compile of the scan's C with line tables. Build CPU
+  (user+sys, 3 runs each, against 6460b4c45's compiler): ffi 52 1.02-1.09 s -> 1.06-1.13 s; vknip
+  (two glue sets, its C parts cached) 3.28-3.51 s -> 4.74-4.85 s, about 0.7 s per glue set. Still
+  nothing cached.
+- Measured again against origin/main ca2599e6c's compiler (2a962a45a's can't build the merged
+  vgolint), same tool source, 3 interleaved runs (median), outputs identical: vknip 4.083G -> 3.756G
+  instructions (-8.0%, cycles -2.1%, 162.8 -> 150.8 MB), vtsc -2.6% (cycles -8.3%, 278.9 -> 258.5
+  MB), vlint -1.3% (cycles -3.8%, 74.9 -> 75.3 MB), vgolint +0.2% (cycles -2.3%, 71.9 -> 72.4 MB).
+
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 174 passed (after the fourth review; 153 after the third, 139 before it) with
+tests/run_targeted.sh: 2308 passed, 0 failed. `CC=clang tests/run_mt.sh`: 142 passed, 0 failed (after the fifth review and the merges of main). tests/run_ffi.py: 182 passed (after the fifth review; 174 after the fourth, 153 after the third, 139 before it) with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 

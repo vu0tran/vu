@@ -55,21 +55,33 @@ static int64_t thread_sum(int64_t n) {
 }
 /* Code that wasn't built with the program's flags: it puts its own value in the register the
    program keeps its table in, as any C library may, while it calls fn back (macOS arm64; elsewhere a
-   plain call). The instructions that name that register are written as their encodings: asm that
-   names it turns the mode off (the glue scan in c5_build.vu), and this stands for code compiled
-   apart. */
+   plain call). It stands for code compiled apart, so it is made at run time, its instructions copied
+   into a page of their own (the glue scan judges the glue's compiled object, where no instruction may
+   name that register but the C compiler's own save and restore). */
 #if defined(__APPLE__) && defined(__aarch64__)
-__attribute__((naked, noinline)) static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) {
-    __asm__ volatile(
-        "stp x29, x30, [sp, #-32]!\n"
-        ".inst 0xf9000bfc\n" /* (that register stored at [sp, #16]) */
-        "mov x16, x0\n"
-        "mov x0, x1\n"
-        ".inst 0xd280081c\n" /* (64 put in it) */
-        "blr x16\n"
-        ".inst 0xf9400bfc\n" /* (and loaded back) */
-        "ldp x29, x30, [sp], #32\n"
-        "ret\n");
+#include <sys/mman.h>
+#include <libkern/OSCacheControl.h>
+static const uint32_t vx_code[] = {
+    0xa9be7bfd, /* stp x29, x30, [sp, #-32]! */
+    0xf9000bfc, /* (that register stored at [sp, #16]) */
+    0xaa0003f0, /* mov x16, x0 */
+    0xaa0103e0, /* mov x0, x1 */
+    0xd280081c, /* (64 put in it) */
+    0xd63f0200, /* blr x16 */
+    0xf9400bfc, /* (and loaded back) */
+    0xa8c27bfd, /* ldp x29, x30, [sp], #32 */
+    0xd65f03c0, /* ret */
+};
+static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) {
+    void *p = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    pthread_jit_write_protect_np(0);
+    memcpy(p, vx_code, sizeof vx_code);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(p, sizeof vx_code);
+    int64_t r = ((int64_t (*)(int64_t (*)(int64_t), int64_t))p)(fn, arg);
+    munmap(p, 16384);
+    return r;
 }
 #else
 __attribute__((noinline)) static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) { return fn(arg); }
