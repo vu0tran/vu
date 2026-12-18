@@ -1,0 +1,13 @@
+# attack: a parameter named like a const (fn run(K: Int) with const K = 3): elem_facts ran before parameters are declared and read K as the const, so the list was kept at a byte and 100000 came back as -96 (rp_binders)
+# expect: output 100000 100000
+const K = 3
+
+fn run(K: Int):
+  let n = 1000
+  var xs: [Int] = [0] * n
+  for i in 0..n:
+    xs[i] = K
+  print("{xs[0]} {xs[99]}")
+
+fn main():
+  run(100000)

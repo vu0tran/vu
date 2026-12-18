@@ -7039,6 +7039,10 @@ type RCtx:
   lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
   lits: {Str: IV} = {}   # elem_facts: vars only ever assigned Int literals -> the hull of those (ef_lit_vars)
   flow: {Str: Bool} = {} # vars followed statement by statement (rp_flow)
+  # every name the code walked binds anywhere (parameters, lets, loop variables, match arms, if and while
+  # bindings, closures' parameters: rp_binders): one of these is never a const's or a built-in's,
+  # whatever env holds (a binding the walk doesn't follow isn't in env)
+  bound: {Str: Bool} = {}
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -7102,7 +7106,7 @@ fn rp_name(g: G, var c: RCtx, s: VScan, e: Node, env: {Str: IV}) -> IV:
   if x in env: return iv_copy(env[x])
   if c.depth == 0 and x == c.lv and not (x in s.decl) and not (x in s.changed): return IV(true, c.clo, c.chi, copy_strs(c.cdeps))
   if c.depth == 0 and x in c.hyp: return iv_copy(c.hyp[x])
-  if x in g.const_ival and (c.depth > 0 or lookup(g, x) < 0):
+  if x in g.const_ival and not (x in c.bound) and (c.depth > 0 or lookup(g, x) < 0):
     let v = g.const_ival[x]
     return iv_mk(v, v, [], [])
   if c.depth > 0: return iv_top()
@@ -7277,7 +7281,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     rp_expr(g, &c, s, e.kids[0], &env)
     return iv_top()
   let f = e.kids[0].name
-  if f in env or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
+  if f in env or f in c.bound or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
   let na = args.len
   if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false and not g.unord_lanes:
     # float() of an Int expression exact in double, in double arithmetic: the C compiler vectorizes it
@@ -7314,7 +7318,11 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   var assigned: {Str: Bool} = {}
   rp_assigned(fnode.kids[1], &assigned)
   for pn, _ in assigned: cenv[pn] = iv_top()
+  var cb: {Str: Bool} = {}
+  rp_binders(fnode, &cb)
+  swap(&cb, &c.bound)
   rp_block(g, &c, s, fnode.kids[1], &cenv, assigned)
+  swap(&cb, &c.bound)
   c.depth -= 1
   swap(&outer, &c.marks)
   swap(&orets, &c.rets)
@@ -7326,6 +7334,17 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     if not r.ok or not o.ok: return iv_top()
     r = iv_mk(min(r.lo, o.lo), max(r.hi, o.hi), r.deps, o.deps)
   return r
+
+# Every name e binds, or may: the names of every node but a name's (a use), a field's (a field) and a
+# const's (the const itself), and their second names and name lists. More than the bindings (a call's
+# function, a lambda's own name) only costs a proof; fewer would read a parameter or a match arm's
+# binding as the const or the built-in of its name.
+fn rp_binders(e: Node, var out: {Str: Bool}):
+  if e.k != "name" and e.k != "field" and e.k != "const":
+    if e.name != "": out[e.name] = true
+    if e.name2 != "": out[e.name2] = true
+    for x in e.names: out[x] = true
+  for k in e.kids: rp_binders(k, &out)
 
 # names assigned anywhere in b (their ranges aren't followed)
 fn rp_assigned(b: Node, var out: {Str: Bool}):
@@ -7537,12 +7556,12 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
 # [c, ...] * n or a literal of Int literals, whose every later write (xs[i] = e, xs.push(e)) has a
 # range known without boxes, holds only values in the hull of those ranges. A list passed with &,
 # assigned, changed through another method, or written with a compound operator has none.
-fn elem_facts(var g: G, b: Node):
+fn elem_facts(var g: G, fnode: Node):
   g.elem_iv = {}
   g.fn_lets = {}
   var iv: {Str: IV} = {}
   var lets: {Str: Node} = {}
-  ef_compute(g, b, &iv, &lets)
+  ef_compute(g, fnode, &iv, &lets)
   swap(&g.elem_iv, &iv)
   swap(&g.fn_lets, &lets)
 
@@ -7550,7 +7569,8 @@ fn elem_facts(var g: G, b: Node):
 # no names in scope but the aggregate consts the body names: for a body that names none, the range
 # proofs read only g's consts, functions and field ranges, so it may run on any thread before the
 # function is generated: pre_scan in c5_build.vu)
-fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
+fn ef_compute(g: G, fnode: Node, var iv: {Str: IV}, var lets: {Str: Node}):
+  let b = fnode.kids[1]
   var count: {Str: Int} = {}
   var inits: {Str: IV} = {}
   var ninit: {Str: Int} = {}
@@ -7579,6 +7599,7 @@ fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   if live.len == 0: return
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
   var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {}, {})
+  rp_binders(fnode, &c.bound)
   var assigned: {Str: Bool} = {}
   rp_assigned(b, &assigned)
   var bad: {Str: Bool} = {}
@@ -7742,6 +7763,9 @@ fn ef_root(e: Node) -> Str:
 # stay in their box (a value outside it was found).
 fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan, divs: {Str: Bool}, broken: {Str: Bool}, boxes: {Str: IV}) -> RCtx:
   var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], false, {}, {})
+  # (names the loop binds, its variable too; those bound outside it are in scope, so lookup finds them:
+  # rp_name)
+  rp_binders(n, &c.bound)
   for x, _ in divs: c.divs[x] = true
   for id, x in plan.ids:
     if x != "*" and x != "+": c.skip[id] = true

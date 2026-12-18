@@ -51,7 +51,7 @@ byte load, so eight neighbour reads become eight `ldrsb` plus their address adds
 drop (the two grids, 2.56 MB at 8 bytes, are 320 KB at 1 byte). Haiku's life went from 1.16x
 Rust's cycles to 1.04x.
 
-**Attack rounds** (tests/targeted/6340-6355; each new C path through tests/try.sh: ASan, UBSan, LSan,
+**Attack rounds** (tests/targeted/6340-6362; each new C path through tests/try.sh: ASan, UBSan, LSan,
 the gate's warnings):
 
 1. Widths at their edges (127/-128, 128/255, 256/-32768, 32767/32768, 65535/2^31-1, -2^31/2^31),
@@ -67,6 +67,19 @@ the gate's warnings):
    down). Nothing found.
 3. Self-move (`g = g`), a three-way rotation through a loop-local list, a fixed-looking list then given
    `[7000000] * n`. Nothing found.
+4. (An independent review.) **Found**: the range walk (`rp_name`, `rp_call`) read a name it doesn't
+   bind as the const or the built-in of that name. elem_facts runs before a function's parameters
+   are declared (pre_scan), and parameters were never in its `env`, so `const K = 3; fn run(K: Int)`
+   gave `xs[i] = K` the range 3..3 and `run(100000)` stored 100000 in a byte (-96); a parameter named
+   `min` holding a function was taken for the built-in (`0 -56` for `0 45000`). The same hole was on
+   main, where these element ranges remove bounds checks: a parameter `K` named like `const K = 1`,
+   stored in `xs` and then used as `ys[xs[i]]`, read past a 10-element list instead of stopping with
+   index 12 out of bounds. Fixed at the root: every name the code walked binds anywhere (the
+   function's parameters, lets, loop variables, match arms, if and while bindings, closures' and nested
+   functions' parameters; `rp_binders`, over every node but uses, fields and consts) is never a const or
+   a built-in, in elem_facts, in a callee's walk and in the loop proofs (`rp_try`). While-let, match-arm,
+   closure-parameter and callee if-let bindings named like a const weren't reachable (those walks
+   don't follow them) and are tests now too (6356-6362). The C of every bench program is unchanged.
 
 **Tried, not kept**:
 

@@ -395,7 +395,7 @@ fn pre_one(g: G, node: Node, name: Str, ef_on: Bool, nn_on: Bool, lenf: Bool) ->
     if not named:
       var iv: {Str: IV} = {}
       var lets: {Str: Node} = {}
-      ef_compute(g, body, &iv, &lets)
+      ef_compute(g, node, &iv, &lets)
       swap(&r.elem_iv, &iv)
       swap(&r.lets, &lets)
       r.ef_ok = true
@@ -418,7 +418,7 @@ fn pre_take(var g: G, pi: Int, node: Node, params: [Param]):
     swap(&hc, &g.pre[pi].hc)
     g.hc_names = hc
     return
-  elem_facts(&g, node.kids[1])
+  elem_facts(&g, node)
   g.hc_names = hc_names_of(node.kids[1])
   if g.pre_check:
     let nm = node.name
@@ -558,7 +558,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if not g.lean:
     if pi >= 0: pre_take(&g, pi, node, params)
     else:
-      elem_facts(&g, node.kids[1])
+      elem_facts(&g, node)
       g.hc_names = hc_names_of(node.kids[1])
   g.nl_fn_copies = 0
   g.loops = []
