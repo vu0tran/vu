@@ -7,6 +7,33 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vgolint: every golangci-lint linter, ruleguard with rules files (branch vgolint-linters)
+
+vgolint now has all of golangci-lint 2.14.0's linters. The last ones added are exhaustruct (v4),
+gomodguard (v1), ineffassign's `check-escaping-errors`, unused's six settings and its default fixes,
+and unqueryvet's four settings.
+
+gocritic's ruleguard now runs with a rules file. It is go-ruleguard v0.4.5 on gogrep v0.5.0, wired
+as golangci-lint wires it: the rules globs, `${base-path}` and `${config-path}`,
+`failOn`/`failOnError`, and enable/disable with tags. The engine is in golint/rg_gogrep.vu,
+rg_load.vu, rg_filter.vu and rg_run.vu. When only gocritic reports, issues are sorted with
+golangci-lint's pdqsort, which also fixed ties between gocritic checkers at one position (chi:
+4 differing lines → identical).
+
+Parity against golangci-lint 2.14.0, as measured by the agent:
+- go-ruleguard's own analyzer testdata (20 folders, 883 gocritic issues): identical in text,
+  JSON and `--fix`.
+- 18 hand-written configs, rules and load errors: identical, except the `failOn` error's list of
+  allowed values, which golangci-lint prints in Go map order.
+- 353 testdata rules on chi (65 issues), pflag (110), testify (200) and x/net without quic (652):
+  identical, and `--fix` gives the same files.
+
+Not done:
+- Rules files that use `Do` (quasigo), bundles, helper functions, or imports of fmt, strings or
+  strconv. These are skipped with the "not implemented" warning.
+- Assignability and convertibility follow the spec without generic type sets.
+- golangci-lint's own panic on x/net/quic (a go/types Sizeof assertion) isn't reproduced.
+
 ## Fixed-width grids read by parallel loops, unsigned widths, helpers' early returns (v2 lives: -14% cycles, 2.3x less memory)
 
 The fixed-width lists of the round below stopped at a loop the compiler may run on threads: a list
