@@ -64,6 +64,11 @@ each read 600 files and list 20 times, then 300 reads in a row must not wait (a 
 count would make each wait 10 ms): fast under gates 1, 2 and 3. Nothing found.
 bench (reg5: llm programs, lib, workloads, VU_THREADS=1, instructions): no program moved more than
 1.2%, every output the same.
+Review (no correctness bug found) asked for three hardening items, now in: a child forked while other
+threads held places starts with an empty count (pthread_atfork; before, every open in it waited 10 ms:
+not tested, since Vu has no fork, os.run spawns); fs.read keeps open's errno across giving the place
+back, as fs.list does; VU_OPEN_GATE is read with strtol and clamped to 0..4096 (4294967298 was 2
+through atoi). 5951 and 5952 pass, also under VU_OPEN_GATE=4294967298, -5 and 99999999999999999999.
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 

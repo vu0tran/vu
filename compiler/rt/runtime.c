@@ -8425,10 +8425,16 @@ VU_G vu_dsem_t vu_open_bell;
 VU_G int vu_open_max VU_GI(-1);
 VU_G int vu_open_used, vu_open_waiting;
 VU_G pthread_once_t vu_open_once VU_GI(PTHREAD_ONCE_INIT);
+/* (a child forked while other threads held places has none of those threads: its count starts over) */
+static void vu_open_forked(void) {
+    __atomic_store_n(&vu_open_used, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vu_open_waiting, 0, __ATOMIC_RELAXED);
+}
 static void vu_open_init(void) {
     const char *e = getenv("VU_OPEN_GATE");
-    int m = e && *e ? atoi(e) : 2;
-    if (m < 0) m = 0;
+    long v = e && *e ? strtol(e, NULL, 10) : 2;   /* (a number past the range is clamped, not wrapped) */
+    int m = v < 0 ? 0 : v > 4096 ? 4096 : (int)v;
+    pthread_atfork(NULL, NULL, vu_open_forked);
     if (m > 0) vu_open_bell = vu_dsem_create(0);
     __atomic_store_n(&vu_open_max, m, __ATOMIC_RELEASE);
 }
@@ -8475,8 +8481,9 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     int fd;
     bool held = vu_open_enter();
     do fd = open(p, O_RDONLY | O_CLOEXEC); while (fd < 0 && errno == EINTR);
+    int e = errno;
     vu_open_leave(held);
-    if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
+    if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e)); free(p); return false; }
     struct stat st;
     bool known = fstat(fd, &st) == 0;
     return vu_fs_read_fd(fd, p, known ? &st : NULL, out, err);
@@ -8559,7 +8566,7 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
             int fd;
             bool held = vu_open_enter();
             do fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK); while (fd < 0 && errno == EINTR);
-            vu_open_leave(held);
+            vu_open_leave(held);   /* (errno isn't read after a failed open here: the read is made again on a blocking-call thread, which reports it) */
             if (fd >= 0) {
                 if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= VU_READ_HERE) return vu_fs_read_fd(fd, p, &st, out, err);
                 /* (replaced since the stat: read from this open, as it is, on a blocking-call thread) */
