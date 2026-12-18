@@ -1160,7 +1160,9 @@ let h = share(own fn(req: Request) => answer(req, base))   # closures too: h.val
   `s.share()`, a task's) stops the program. A value read by tasks and filled by one owner first
   can then be one `Shared` field from the start.
 - Passing a `Shared` value to an `own` parameter (or `spawn`) gives the callee another handle, as
-  for channels; `s.share()` makes one to store. `let t = s` moves the handle.
+  for channels; `s.share()` makes one to store. `let t = s` moves the handle. `copy()` of a `Shared`
+  value, or of a struct, list or map holding one, gives another handle to the same value (the rest is
+  copied): a task's copy of a big state can share its read-only tables instead of copying them.
 - A `Shared` value can't hold a connection, a listener or a C handle (using one from several tasks
   at once isn't safe), nor a closure that borrows local variables. Channels inside are fine,
   whatever they carry: a task takes a value out of a channel to own, so a `Chan[Conn]` is too.

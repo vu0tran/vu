@@ -1208,7 +1208,7 @@ fn const_text(g: G, e: Node) -> Bool:
   if e.k == "name":
     let v = lookup(g, e.name)
     if v >= 0: return v in g.const_vars
-    return e.name in g.str_consts
+    return e.name in g.ro[0].value.str_consts
   return false
 
 # Whether struct literal a, an argument of call e, can lend its Str fields' bytes from the variables
@@ -1250,13 +1250,13 @@ fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
 # (a list's elements, a Str's bytes) or a list of over 4,096 Strs is never kept. Threads: the first to
 # finish keeps it (a compare-and-swap), the others compute their own until it's there.
 fn once_prepare(var g: G, items: [Node]):
-  if g.pw_false.len == 0 or g.index_on or g.spec: return
+  if g.ro[0].value.pw_false.len == 0 or g.index_on or g.spec: return
   var found: [Str] = []
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
     let it = items[f.item]
     if it.op == "extern" or it.k != "fn" or it.kids.len < 2: continue
-    let w = g.pw_false.get(name, "?")
+    let w = g.ro[0].value.pw_false.get(name, "?")
     if w != "" and not w.startswith("aborts"): continue
     if not once_ret_ok(g, f.ret): continue
     if once_worth(g, it.kids[1]): found.push(name + "")
@@ -1294,7 +1294,7 @@ fn once_call(var g: G, e: Node, name: Str, own r: CT) -> CT:
     let a = e.kids[j + 1].kids[0]
     if not lit_const(g, a) and not fixed_text(g, a): return r
   # (run at compile time when it can be: the value itself in the C)
-  if g.ce_on and name in g.ce_fns:
+  if g.ce_on and name in g.ro[0].value.ce_fns:
     let lit = ce_at_call(&g, e, name)
     if lit != "": return CT(lit, r.ty + "")
   let t = r.ty + ""
@@ -2557,7 +2557,7 @@ fn byte_list_lit(var g: G, a: Node) -> [Str]:
 fn fixed_text(g: G, e: Node) -> Bool:
   if e.k == "str": return all_text(e)
   if e.k == "bin" and e.op == "+": return fixed_text(g, e.kids[0]) and fixed_text(g, e.kids[1])
-  if e.k == "name" and lookup(g, e.name) < 0 and e.name in g.str_consts: return fixed_text(g, g.str_consts[e.name])
+  if e.k == "name" and lookup(g, e.name) < 0 and e.name in g.ro[0].value.str_consts: return fixed_text(g, g.ro[0].value.str_consts[e.name])
   return false
 
 # Whether e is fixed text (literals and text consts joined with +) of 1024 bytes or more: s.find(sub) on
@@ -2594,7 +2594,7 @@ fn count_rank(var g: G, e: Node, recv: Node) -> CT:
 fn fixed_text_of(g: G, e: Node) -> Str:
   if e.k == "str": return text_of(e)
   if e.k == "bin": return fixed_text_of(g, e.kids[0]) + fixed_text_of(g, e.kids[1])
-  return fixed_text_of(g, g.str_consts[e.name])
+  return fixed_text_of(g, g.ro[0].value.str_consts[e.name])
 
 # s.split(sep) and s.split() of fixed text, split here as vu_split_next would at run time (sep "":
 # split on whitespace runs)
@@ -3478,7 +3478,8 @@ fn eq_bad(g: G, t: Str, cp: Bool, var seen: {Str: Bool}) -> Str:
     return ""
   if k == "fn" or k == "lfn": return "\tis a function value (" + tn(t) + ")"
   if k == "chan": return "\tis a channel (" + tn(t) + ")"
-  if k == "shared": return "\tis a Shared value (" + tn(t) + ")"
+  # (copy() of a Shared value is another handle to the same read-only value: cp_expr)
+  if k == "shared": return "" if cp else "\tis a Shared value (" + tn(t) + ")"
   if k == "iface": return "\tis an interface value (" + tn(t) + ")"
   if k == "cap": return "\tis a capability (" + tn(t) + ")"
   if k == "ext": return "\tis a " + tn(t) + " (a connection or handle)"
@@ -3717,6 +3718,7 @@ fn dead_after(g: G, name: Str, v: Int) -> Bool:
 fn cp_expr(var g: G, t: Str, pa: Str) -> Str:
   if is_copy(g, t): return "(*(" + pa + "))"
   if t == "Str": return "vu_str_copy(" + pa + ")"
+  if tkind(g, t) == "shared": return "VU_SHUP(*(" + pa + "))"
   if not (t in g.cp_set):
     g.cp_set[t] = true
     g.cp_types.push(t + "")
@@ -4004,14 +4006,14 @@ fn ce_prepare(var g: G, items: [Node]):
     if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
     let it = items[f.item]
     if it.op == "extern" or it.k != "fn" or it.kids.len < 2: continue
-    let w = g.pw_false.get(name, "?")
+    let w = g.ro[0].value.pw_false.get(name, "?")
     if w != "" and not w.startswith("aborts"): continue
     if not ce_ty(f.ret): continue
     var ok = true
     for pa in f.params:
       if not ce_ty(pa.ty) or pa.is_var or pa.is_own: ok = false
     if ok and it.kids[0].kids.len == f.params.len and ce_kinds(it.kids[1]): found.push(name + "")
-  for name in found: g.ce_fns[name] = copy_node(items[g.fns[name].item])
+  for name in found: g.ro[0].unique.ce_fns[name] = copy_node(items[g.fns[name].item])
 
 # Whether every node in e is of a kind the evaluator runs (a body with a field, an index or a Str in
 # it isn't kept: most of a program's functions, whose copies would cost for nothing).
@@ -4095,7 +4097,7 @@ fn ce_show(v: CV) -> Str:
 
 fn ce_call(g: G, var s: CEs, name: Str, args: [CV]) -> CV:
   if s.bad != "": return CV()
-  if not (name in g.ce_fns):
+  if not (name in g.ro[0].value.ce_fns):
     s.bad = "calls " + disp(name) + "(), which it can't run"
     return CV()
   var key = name
@@ -4107,7 +4109,7 @@ fn ce_call(g: G, var s: CEs, name: Str, args: [CV]) -> CV:
   if s.depth >= CE_DEPTH:
     s.bad = "recursion over {CE_DEPTH} deep"
     return CV()
-  let f = g.ce_fns[name]
+  let f = g.ro[0].value.ce_fns[name]
   var env: {Str: CV} = {}
   let ps = f.kids[0].kids
   for i in 0..ps.len: env[ps[i].name] = args[i]

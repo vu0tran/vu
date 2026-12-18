@@ -682,8 +682,8 @@ fn g_name(var g: G, e: Node, expect: Str) -> CT:
       err(g, e.line, disp(e.name) + " holds values; create it with " + disp(e.name) + "(...)")
     return CT("((T_" + en + "){{.tag = {k}}})", en)
   if e.name in g.enums or (e.name in g.gtype_nodes and g.gtype_nodes[e.name].k == "enum"): err(g, e.line, "'" + disp(e.name) + "' is an enum type; use one of its variants")
-  if e.name in g.str_consts:
-    let lit = copy_node(g.str_consts[e.name])
+  if e.name in g.ro[0].value.str_consts:
+    let lit = copy_node(g.ro[0].value.str_consts[e.name])
     return value(&g, lit, "Str")
   if e.name in g.consts: return CT("C_" + e.name, g.consts[e.name])
   if e.name in g.fns or e.name in g.gfn_nodes: return fn_value(&g, e, expect)
@@ -2389,7 +2389,7 @@ fn lit_const(g: G, e: Node) -> Bool:
   let k = e.k
   if k == "int" or k == "float" or k == "char" or k == "bool": return true
   if k == "str": return all_text(e)
-  if k == "name": return lookup(g, e.name) < 0 and (e.name in g.consts or e.name in g.str_consts)
+  if k == "name": return lookup(g, e.name) < 0 and (e.name in g.consts or e.name in g.ro[0].value.str_consts)
   if k == "un" and e.op == "-" and e.kids.len == 1: return e.kids[0].k == "int" or e.kids[0].k == "float"
   return false
 
@@ -2990,14 +2990,14 @@ fn method_call(var g: G, e: Node) -> Node?:
   c.kids.push(a0)
   for i in 1..e.kids.len: c.kids.push(copy_node(e.kids[i]))
   # (named arguments and defaults, as np_items fills calls by name)
-  if target in g.psigs:
-    if g.psigs[target].kids.len > 0:
-      let p0 = g.psigs[target].kids[0].name
+  if target in g.ro[0].value.psigs:
+    if g.ro[0].value.psigs[target].kids.len > 0:
+      let p0 = g.ro[0].value.psigs[target].kids[0].name
       for i in 1..e.kids.len:
         if e.kids[i].flag and e.kids[i].name == p0: err(g, e.kids[i].line, "'" + p0 + "' is the value x." + disp(f.name) + "() is called on (x), so it can't be named too")
     var nid = g.np_nid
     var line = 0
-    let msg = np_fill(&c, g.psigs[target], disp(target) + "()", &nid, &line)
+    let msg = np_fill(&c, g.ro[0].value.psigs[target], disp(target) + "()", &nid, &line)
     g.np_nid = nid
     if msg != "": err(g, line, msg)
     for a in c.kids:
@@ -3722,7 +3722,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
       given[a.name] = true
     var missing: [Str] = []
     for f in names:
-      if not (f in given) and not ((name + "." + f) in g.fdefs): missing.push(f)
+      if not (f in given) and not ((name + "." + f) in g.ro[0].value.fdefs): missing.push(f)
     if missing.len > 0: err(g, e.line, "missing field(s) for " + name + ": " + join(missing, ", "))
     for i in 1..e.kids.len:
       onames.push(e.kids[i].name)
@@ -3737,16 +3737,16 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
     var short = na > names.len
     if not short:
       for i in na..names.len:
-        if not ((name + "." + names[i]) in g.fdefs): short = true
+        if not ((name + "." + names[i]) in g.ro[0].value.fdefs): short = true
     if short:
       var nd = 0
       for f in names:
-        if (name + "." + f) in g.fdefs: nd += 1
+        if (name + "." + f) in g.ro[0].value.fdefs: nd += 1
       var also = ""
       if nd > 0 and na < names.len:
         var nodef: [Str] = []
         for i in na..names.len:
-          if not ((name + "." + names[i]) in g.fdefs): nodef.push(names[i] + "")
+          if not ((name + "." + names[i]) in g.ro[0].value.fdefs): nodef.push(names[i] + "")
         also = "; only fields with defaults at the end can be left off (no default: " + join(nodef, ", ") + ")"
       err(g, e.line, name + " has {names.len} field(s) (" + join(names, ", ") + ") but got {na} value(s)" + also)
     for i in 0..names.len:
@@ -3776,7 +3776,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
     elif oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
     else:
       let dk = name + "." + fname
-      let d = copy_node(g.fdefs[dk])
+      let d = copy_node(g.ro[0].value.fdefs[dk])
       default_unhidden(g, d, "field '" + fname + "'", disp(name), e.line)
       c = value(&g, d, ftypes[fname])
     var code = c.code + ""
@@ -3789,7 +3789,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
       if oidx[j] >= 0: code = n32_store(&g, e.kids[oidx[j]].kids[0], code, w)
       else:
         let dk = name + "." + fname
-        let dn = copy_node(g.fdefs[dk])
+        let dn = copy_node(g.ro[0].value.fdefs[dk])
         code = n32_store(&g, dn, code, w)
     res.inits.push("." + cf(fname) + " = " + code)
   return res

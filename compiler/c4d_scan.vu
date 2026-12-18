@@ -206,7 +206,7 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
 # is_letter(s[i]): a call of a function that only tests its Bytes (bp_prepare), tested in place, its
 # parameters standing for the arguments (each a read at the counter or a Byte the same on every pass)
 fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
-  if e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.bpred): return "!"
+  if e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.ro[0].value.bpred): return "!"
   let fname = e.kids[0].name
   if lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
   let ps = g.fns[fname].params
@@ -220,7 +220,7 @@ fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
     ops.push(o)
   # (its names are its parameters and Byte consts: none may be a local here, or an alias)
   var names: [Str] = []
-  bp_names(g.bpred[fname], &names)
+  bp_names(g.ro[0].value.bpred[fname], &names)
   for nm in names:
     if nm in p.alias or nm == p.ctr: return "!"
     var isp = false
@@ -228,7 +228,7 @@ fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
       if pa.name == nm: isp = true
     if not isp and lookup(g, nm) >= 0: return "!"
   for j in 0..ps.len: p.alias[ps[j].name] = ops[j]
-  let r = scan_test(g, &p, g.bpred[fname])
+  let r = scan_test(g, &p, g.ro[0].value.bpred[fname])
   for pa in ps: p.alias.remove(pa.name)
   return r
 
