@@ -52,16 +52,25 @@ export -f one; export VU RUNOPT SPLIT_LINES
 # SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith, and every Nth of the checks
 # after the programs (the chk_* blocks below)
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
-progs=$( (grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu) | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+allprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
 # (the blocks of checks after the programs: see chk_* below)
 blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt"
-mine=$(printf '%s\n' $blocks | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+# by measured time when tests/shard_times has the suite's (shard.py: the programs and the blocks dealt
+# together, the blocks being most of shard 1's time before), else every Nth of each
+if [ "$sn" != 1 ] && picked=$(printf '%s\n' $allprogs $blocks | python3 shard.py run_split.sh "$si" "$sn" 2>/dev/null); then
+  progs=$(printf '%s\n' $picked | grep -v '^chk_')
+  mine=$(printf '%s\n' $picked | grep '^chk_')
+else
+  progs=$(printf '%s\n' $allprogs | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+  mine=$(printf '%s\n' $blocks | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+fi
 # SPLIT_LIST=1: what this shard runs, and stop
 if [ -n "$SPLIT_LIST" ]; then
   echo "shard $si/$sn: $(printf '%s\n' $progs | grep -c .) programs; checks: $(echo $mine)"; exit 0
 fi
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
-res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/runs")
+# (VU_SHARD_LOG=DIR: each program's and block's seconds into DIR/run_split.sh.tsv, for tests/shard_times)
+res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 's0=$(date +%s.%N); one {} '"$work/runs"'; [ -z "$VU_SHARD_LOG" ] || printf "%s\t%s\n" {} "$(awk -v a="$s0" -v b="$(date +%s.%N)" "BEGIN{printf \"%.2f\", b - a}")" >> "$VU_SHARD_LOG/run_split.sh.tsv"')
 n=$(echo "$res" | grep -c '^ok')
 bad=$(echo "$res" | grep '^FAIL')
 [ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
@@ -265,6 +274,7 @@ fi
 
 for b in $mine; do
   bs=$(now); $b; echo "$b: $(since $bs) s"
+  [ -z "${VU_SHARD_LOG:-}" ] || printf '%s\t%s\n' "$b" "$(since $bs)" >> "$VU_SHARD_LOG/run_split.sh.tsv"
 done
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

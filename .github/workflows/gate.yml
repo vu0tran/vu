@@ -48,6 +48,9 @@ jobs:
           if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
+          # (run_arm64.sh runs the targeted tests for ARM64 under qemu: CI's ci.yml runs them on ARM64
+          # runners natively, with the sanitizers, so here it only repeated them: 44 job-minutes a run)
+          sel="$sel --skip run_arm64.sh"
           python3 tests/gate_plan.py --parts "$parts" $sel | tee -a "$GITHUB_STEP_SUMMARY"
           m=$(python3 tests/gate_plan.py --parts "$parts" $sel --json)
           # (an empty matrix is an error in Actions: one part with nothing to run)
@@ -66,6 +69,8 @@ jobs:
       VU_CACHE: ${{ github.workspace }}/../vu-cache
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
+      # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
+      VU_SHARD_LOG: ${{ github.workspace }}/../shard-log
     steps:
       - uses: actions/checkout@v5
         if: matrix.suites != ''
@@ -116,15 +121,34 @@ jobs:
             touch compiler/vuc
           fi
           ./vu version
+      # (CI's Linux x86-64 jobs used to save it; they're the gate's now. The first part to finish
+      # bootstrapping saves it, the others' saves fail harmlessly.)
+      - name: Keep the compiler built from this seed
+        if: matrix.suites != '' && steps.compiler.outputs.cache-hit != 'true' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: compiler/vuc
+          key: vuc-ubuntu-24.04-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
       - name: The gate's part
         run: |
           if [ -z "$GATE_SUITES" ]; then echo "no suite affected by this change"; exit 0; fi
           echo "suites: $GATE_SUITES"
+          mkdir -p "$VU_SHARD_LOG"
           tests/gate.sh 2>&1 | tee gate.log
           tail -1 gate.log | grep -q 'GATE PASSED' || {
             fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::$fails"; exit 1; }
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
+      - name: The tests' times
+        if: always() && matrix.suites != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-times-${{ matrix.part }}
+          path: ${{ github.workspace }}/../shard-log
+          retention-days: 14
+          if-no-files-found: ignore
 
   gate:
     needs: [plan, part]
