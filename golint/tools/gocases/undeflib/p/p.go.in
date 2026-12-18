@@ -1,0 +1,13 @@
+package p
+
+import "fmt"
+
+// Run prints what it makes.
+func Run(n int) error {
+	v := missing(n)
+	if v == nil {
+		return fmt.Errorf("none for %d", n)
+	}
+	total = total + n
+	return nil
+}

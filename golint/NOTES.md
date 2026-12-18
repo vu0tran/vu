@@ -231,6 +231,33 @@ settings.
   vendor/modules.txt), the walk's names of the folder's other files (`load.Dir.other`), its assembly's
   text (`dir_listing`) and what its `//go:embed` patterns can match (`embed_listing`). A failure there
   runs the strict compile as below.
+- Undefined names (tc.vu `Pk.undef`: a target's identifier no scope declares, in a file with no dot
+  import, no cgo and every import loaded): `lint_one` returns `TC_UNDEF` before any type-dependent
+  linter runs (gossa and the SSA linters index objects by those identifiers), and run_lint has the
+  go command build those packages (`go list -e -export -deps`): its errors end the run as typecheck
+  issues; a package it builds (tc was wrong) is linted again with `Spec.force`. gossa's `emit_load`,
+  `emit_store`, `ad` and `lv_type` still take an unresolved identifier (a dummy local) rather than
+  index with -1 (`VGOLINT_UNDEF_SKIP=0` runs them on such packages, for testing).
+- The fast path (`fast_on` in run_lint, not in strict runs, `VGOLINT_FAST=0` turns it off): a folder
+  whose marker is missing isn't built when vfy.vu finds every change since the last successful build
+  certain to compile. go_probe writes a snapshot (`s<digest>` in the cache folder, per working folder,
+  patterns and tags) after each build that succeeds: the build setup's digest (`frame`: env key,
+  go.mod, go.sum, VERSION, tags, each folder's specs, files, out-of-pattern module imports
+  (`spec_keys`' xl/xt), ignored files' hashes and other files' names) and each linted file's hash and
+  `vfy.shape_of` (header, declarations with bodies cut out, bodies, trailing directives: tokens,
+  comments only when directives). run_lint compares the snapshot with this run (any folder with
+  assembly, C, objects or a vendor folder: no fast path), lint_one's `fast_check` diffs each changed
+  file's shape (`shape_diff`: only changed bodies and new plain functions pass) and checks them with the
+  worker's type checker (`vfy.check_file`: `verify_func` on the body, a new function's name unique and
+  unexported and no import's name, the file's imports still used, no initialization cycle possible), and
+  go_probe waits for that answer (`fastv`) before building. A fast run writes no markers and no
+  snapshot: the next one diffs against the same build. A package with undefined names is never
+  certain. `VGOLINT_T=1` prints `T fast check` and `T fast path` with the reason.
+  vfy.vu is a strict checker of one function body against tc's answers: it says "" only for what it
+  checks fully as the compiler would (no generics, no local types or constants, labels, select,
+  goto...), else why not. `VGOLINT_VFY=all` prints its answer for every function (`V` lines).
+  `tools/fast_harness.py` is its mutation harness (seeded mutations of module copies; a miss is a
+  certain verdict on code the go command rejects).
 - Setup failures (main): the build-context probe (`go list ... runtime`, now through `go_stdout` for
   its status) failing means the go command can't load anything: `go_setup_fail` re-runs go/packages'
   first queries (types: `go list -f "{{context.GOARCH}} {{context.Compiler}}" -- unsafe`, whose error

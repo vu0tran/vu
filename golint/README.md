@@ -19,7 +19,12 @@ its answer at the end. With the result cache, a run builds only the packages who
 in-module dependencies or build setup changed since they last built (a marker per folder in the cache
 folder, keyed by the result cache's keys, the go command's environment and go env file, the folder's
 other files' names, its assembly and what its `//go:embed` patterns match; one marker for the whole
-run first): when nothing changed it asks the go command nothing more than before, and it also reads
+run first): when nothing changed it asks the go command nothing more than before. Nor when what
+changed since the last successful build is only function bodies (or new unexported functions, or
+comments) that vgolint's own type checker finds certain to compile (`golint/vfy.vu`: a strict
+checker that answers "certain" only for what it checks as the compiler does, and declines generics,
+cgo, assembly, `//go:embed`, `//go:linkname`, directives and anything else it doesn't model): then
+nothing is built (strict runs always build; `VGOLINT_FAST=0` turns this off). It also reads
 the linted files' imports and builds the packages with cgo files (`go list -export`, every run: the C
 toolchain's answers aren't kept), checks for import cycles and imports no module provides, and lists
 other modules' packages' dependencies (`go list -deps`, kept on disk while the imports, go.mod and
@@ -871,18 +876,25 @@ vgolint-drop-in, merged), which golangci-lint's loader does too.
 | both caches warm (nothing changed) | under 10 to 100 ms, 0.04-0.38 G | 300-870 ms, 3.5-16.2 G | 43x-63x and more; x/text 7.9x (the go command builds its cgo package every run) |
 | cold (vgolint `--no-cache` with an empty cache folder; golangci-lint after `cache clean`)* | 220-1120 ms, 2.7-10.5 G | 1630-8119 ms, 26-98 G | 5.5x-7.9x (instructions 7.7x-13.7x) |
 | vgolint `--no-cache` against golangci-lint warm | 110-510 ms, 0.9-12.2 G | 300-870 ms, 3.5-16.2 G | 1.7x-3.2x |
-| edit loop: x/net http2/frame.go, html/parse.go; x/text language/language.go | 290, 260, 500 ms | 1010, 930, 2190 ms | 3.5x, 3.6x, 4.4x |
-| pre-commit hook: `run --fix --new-from-patch=P --whole-files ./http2 ./html` on x/net, 2 files edited (`tools/bench_hook.sh`) | 390 ms, 1.66 G | 760 ms, 11.4 G | 1.9x |
+| edit loop: x/net http2/frame.go, html/parse.go; x/text language/language.go | 60, 40, 210 ms | 960, 880, 2460 ms | 16x, 22x, 11.7x |
+| pre-commit hook: `run --fix --new-from-patch=P --whole-files ./http2 ./html` on x/net, 2 files edited (`tools/bench_hook.sh`) | 50-60 ms, 1.63 G | 810-880 ms, 10.8-11.2 G | 14.7x-16x |
 
 \* cold: x/mod, cobra, x/crypto, x/net, measured before the merge of vgolint-drop-in. The 2026-11-09 table's 18x-88x was measured on a 2-core VM (not measured again there).
 
+The edit loop and hook rows are with the fast path (vfy.vu, below): the edits are a comment and a
+new unexported function, which it finds certain, so the go command builds nothing; x/text's 210 ms
+is its cgo package, built every run. Without the fast path they were 290-500 ms (3.5x-4.4x) and
+390 ms (1.9x), waiting for `go list -export` to compile the edited packages (the hook's: 0.45 s,
+2.0 G, most of it one compile of http2's test variant). An edit it isn't sure of still waits for
+that compile. Its soundness was checked with `tools/fast_harness.py`: 7860 seeded mutations of function
+bodies and new functions in copies of eight modules, the go command asked about every "certain"
+answer: one miss in the first round (a pointer to an interface taken as having its methods), fixed;
+none in the 5739 after. Over the module cache's 1079 modules, no package whose bodies it calls
+certain fails to build for a reason in a body.
+
 Where the time goes now: a warm run is reading the sources, hashing them and reading one entry per
 package (x/net: 10 ms, 0.20 G). An edit or hook run lints the edited packages again (x/net's
-http2: about 60 ms) but waits for `go list -export` to compile them (the hook's: 0.45 s, 2.0 G, most of
-it one compile of http2's test variant): that compile is now the critical path of every run that
-lints a changed package, and the reason edits and hooks are 2x-4x rather than 10x. Without it (before
-the merge) the hook run took 70 ms against 760-870 ms (11x-12x) and the edit loop 50-70 ms
-(14x-19x). An uncached run is bound by the linting itself (x/net: 7.3 G, of which imported packages'
+http2: about 50 ms). An uncached run is bound by the linting itself (x/net: 7.3 G, of which imported packages'
 loading is about 12%, the target's type check 18%, parsing 8%, staticcheck 36%, govet 12%): its
 instructions are about golangci-lint's warm run's, so `--no-cache` can't be 10x faster than
 golangci-lint's cache.

@@ -572,12 +572,15 @@ fn obj_pos(g: tc.Prog, s: S, o: Int) -> Int:
   return g.pk[s.pi].t.pos[g.onode[o]]
 
 fn emit_load(var g: tc.Prog, fs: Fs, var s: S, addr: Int) -> Int:
+  # (no address: an object no scope declared, in a package the go command rejects)
+  if addr < 0: return zero_const(&s, 0)
   let _h2 = elem_of_ptr(&g, fs, s.vt[addr])
   let v = instr(&s, I_UNOP, _h2, [addr])
   s.vi[v] = T_MUL
   return emit(&s, v)
 
 fn emit_store(var g: tc.Prog, fs: Fs, var s: S, addr: Int, val: Int, pos: Int) -> Int:
+  if addr < 0: return val
   let t = elem_of_ptr(&g, fs, s.vt[addr])
   let cv = emit_conv(&g, fs, &s, val, t)
   let v = instr(&s, I_STORE, 0, [addr, cv])
@@ -991,6 +994,7 @@ fn lv_address(var g: tc.Prog, fs: Fs, var s: S, l: Lv) -> Int:
   return -1
 
 fn lv_type(var g: tc.Prog, fs: Fs, s: S, l: Lv) -> Int:
+  if l.kind == 1 and l.addr < 0: return l.t
   if l.kind == 1: return elem_of_ptr(&g, fs, s.vt[l.addr])
   return l.t
 
@@ -1909,6 +1913,9 @@ fn ad(var g: tc.Prog, fs: Fs, var s: S, n0: Int, escaping: Bool) -> Lv:
     var v = -1
     if is_pkg_var(g, s, o): v = global(&g, fs, &s, o)
     else: v = lookup(&g, &s, s.cur_fn, o, escaping)
+    # (no object, or none this function has: a name no scope declares, in a package the go command
+    # rejects; a place of its own keeps the rest of the function's build going)
+    if v < 0: v = emit_local(&g, &s, ty(g, pi, n), npos(g, s, n), "undefined")
     return Lv(1, v, -1, 0, npos(g, s, n))
   if kd == ast.N_COMPOSITE:
     let _h10 = ty(g, pi, n)
