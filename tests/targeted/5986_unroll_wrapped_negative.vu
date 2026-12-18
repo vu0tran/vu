@@ -1,0 +1,13 @@
+# attack: a written-out neighbour loop whose wrapped index goes below 0 ((c + dc - 1) % w at c = 0, dc = 0): the proof's check fails and the read stops as before
+# expect: panic index -1 out of bounds for a list of length 12
+fn main():
+  var xs: [Int] = []
+  for i in 0..12: xs.push(i)
+  let w = 4
+  var s = 0
+  for r in 0..3:
+    for c in 0..w:
+      for dc in 0..3:
+        let cc = (c + dc - 1) % w
+        s += xs[r * w + cc]
+  print("{s}")

@@ -410,6 +410,8 @@ static inline int vu_red_enter(void) { return vu_red_deep_fb++; }
 static inline void vu_red_leave(int *was) { vu_red_deep_fb = *was; }
 static inline void vu_find_hit(int64_t *best, int64_t c) { if (c < *best) *best = c; }
 static inline bool vu_in_lib(void) { return true; }
+/* (whether a loop starting now would run on this thread alone, vu_par_solo below: always, here) */
+static inline bool vu_par_solo(void) { return true; }
 #endif
 #if defined(VU_PAR) && !defined(_OPENMP)
 /* A parallel unordered loop's chunk catches a panic on its thread (vu_ap_one): the pool then runs the
@@ -6977,6 +6979,11 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }
+/* Whether a pipeline starting now would run its chunks on this thread alone (one thread, VU_THREADS=1,
+   or inside another parallel loop): a loop over a split that a pipeline would walk as a list then
+   walks the split itself, with no list (spl_solo in c5_build.vu). Either answer is sound: it only
+   picks which of two equivalent loops runs. */
+static inline bool vu_par_solo(void) { return vu_red_nch(0, 2) <= 1; }
 /* A site's chunks: the answer for no pass or one in place, the rest out of line. All of it inlined made
    every function with a parallel sum, map or pipeline too big to be inlined where it's called:
    bench/mem/rays' nearest(), 40 spheres a call, never split, 1.08G cycles against 0.88G without. */
@@ -7978,6 +7985,56 @@ static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
     vu_lix_clear(ix);
 }
+/* A loop's heap of (key, position) pairs for a hand-written minimum search over a list it changes
+   (ixh_loop in c4_stmt.vu): every store into the lists the search reads adds the position's current
+   key, so each position that passes the search's test has an entry holding its key; an entry whose
+   key or test no longer holds is dropped when it reaches the top. The least (key, position) on top is
+   the first position holding the least key, as the scan finds it. Past lim entries the heap is off,
+   and the next search fills it again from the lists. w (a local of the loop's, kept out of the heap
+   so the stores' loops keep it in a register) counts the stores since the last search: a
+   search after more than one store for every 16 positions scans as written, the heap off (a push
+   costs about what 16 positions of a scan do: a dense Prim, a key lowered at every position each
+   pass, was 6x slower through the heap). */
+typedef struct vu_ixh { int64_t *a; int64_t n, cap, lim; bool on; } vu_ixh;
+static inline void vu_ixh_drop(vu_ixh *h) { free(h->a); }
+static inline void vu_ixh_start(vu_ixh *h, int64_t len) { h->n = 0; h->on = true; h->lim = 2 * len + 64; }
+static inline bool vu_ixh_use(vu_ixh *h, int64_t *w, int64_t len) {
+    bool u = *w <= len / 16;
+    *w = 0;
+    if (!u) { h->on = false; h->n = 0; }
+    return u;
+}
+static __attribute__((noinline)) void vu_ixh_push(vu_ixh *h, int64_t k, int64_t i) {
+    if (h->n >= h->lim) { h->on = false; h->n = 0; return; }
+    if (h->n == h->cap) {
+        int64_t c = h->cap ? 2 * h->cap : 64;
+        int64_t *a = realloc(h->a, (size_t)c * 2 * sizeof(int64_t));
+        if (!a) vu_oom();
+        h->a = a; h->cap = c;
+    }
+    int64_t *a = h->a, j = h->n++;
+    while (j > 0) {
+        int64_t p = (j - 1) >> 1;
+        if (a[2 * p] < k || (a[2 * p] == k && a[2 * p + 1] <= i)) break;
+        a[2 * j] = a[2 * p]; a[2 * j + 1] = a[2 * p + 1];
+        j = p;
+    }
+    a[2 * j] = k; a[2 * j + 1] = i;
+}
+static __attribute__((noinline)) void vu_ixh_pop(vu_ixh *h) {
+    int64_t *a = h->a, n = --h->n;
+    if (n == 0) return;
+    int64_t k = a[2 * n], i = a[2 * n + 1], j = 0;
+    for (;;) {
+        int64_t c = 2 * j + 1;
+        if (c >= n) break;
+        if (c + 1 < n && (a[2 * c + 2] < a[2 * c] || (a[2 * c + 2] == a[2 * c] && a[2 * c + 3] < a[2 * c + 1]))) c++;
+        if (k < a[2 * c] || (k == a[2 * c] && i <= a[2 * c + 1])) break;
+        a[2 * j] = a[2 * c]; a[2 * j + 1] = a[2 * c + 1];
+        j = c;
+    }
+    a[2 * j] = k; a[2 * j + 1] = i;
+}
 /* Paths often share a leading directory or an extension. If even the byte
    buckets have scanned eight list lengths for longer queries, hash up to
    32 bytes of the next query's prefix or suffix. Keep the byte buckets for
@@ -8402,11 +8459,18 @@ static void vu_blk_run(void (*fn)(void *), void *arg);
    fills the spare byte and is read on to its end as before; one that shrank reads short of the
    size and goes on to the read that returns 0. Linux keeps that last read (its pseudo-files'
    sizes say little; and a call there costs a tenth of what it does on macOS). */
-/* fs.read lets at most 2 threads open files at once on macOS, whose kernel serializes open: with
-   10 threads opening at once each open costs several times what it does alone (vknip on a 33,000-file
-   project: 0.99 -> 0.86 s, 7.5 -> 4.6 CPU-seconds). VU_OPEN_GATE=n sets the number, 0 turns it off.
-   Only a hint: a thread that waits 10 ms opens anyway, so an open that blocks (a FIFO with no writer
-   yet) can't hold up the rest. Linux's open scales with threads: no gate there. */
+/* fs.read and fs.list let at most 2 threads open a file or folder at once on macOS, whose kernel
+   serializes open: with 10 threads opening at once each open costs several times what it does alone
+   (vknip on a 33,000-file project: 0.99 -> 0.86 s, 7.5 -> 4.6 CPU-seconds). VU_OPEN_GATE=n sets the
+   number, 0 turns it off. Only a hint: a thread that waits about 10 ms opens anyway, so an open that
+   blocks (a FIFO with no writer yet) can't hold up the rest. Linux's open scales with threads: no
+   gate there.
+   The places are a count taken by compare-and-swap, not a semaphore's: a semaphore hands a freed place
+   to the thread it wakes, which holds it, unused, until the scheduler runs it, and on a busy machine
+   that is often milliseconds, while an open takes about 30 us (10 C threads opening 30,000 files on a
+   busy Mac: 3.4 s with the semaphore, 0.86 s with this, 0.80 s with no gate but twice the kernel
+   time; 10 Vu tasks reading them: 3.9 -> 2.0 s, 2.3 -> 1.6 CPU-seconds). A waiter spins a little, then sleeps on a doorbell (a semaphore rung when a place is given back
+   while someone waits), and takes whatever place is free when it runs. */
 #if defined(__APPLE__)
 /* (libdispatch's semaphore, declared here: <dispatch/dispatch.h> costs every build 18 ms to read) */
 typedef struct vu_dsem *vu_dsem_t;
@@ -8414,21 +8478,54 @@ extern vu_dsem_t vu_dsem_create(long n) __asm__("_dispatch_semaphore_create");
 extern long vu_dsem_wait(vu_dsem_t s, uint64_t until) __asm__("_dispatch_semaphore_wait");
 extern long vu_dsem_signal(vu_dsem_t s) __asm__("_dispatch_semaphore_signal");
 extern uint64_t vu_dsem_time(uint64_t when, int64_t delta) __asm__("_dispatch_time");
-VU_G vu_dsem_t vu_open_sem;
+VU_G vu_dsem_t vu_open_bell;
 VU_G int vu_open_max VU_GI(-1);
+VU_G int vu_open_used, vu_open_waiting;
 VU_G pthread_once_t vu_open_once VU_GI(PTHREAD_ONCE_INIT);
+/* (a child forked while other threads held places has none of those threads: its count starts over) */
+static void vu_open_forked(void) {
+    __atomic_store_n(&vu_open_used, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vu_open_waiting, 0, __ATOMIC_RELAXED);
+}
 static void vu_open_init(void) {
     const char *e = getenv("VU_OPEN_GATE");
-    int m = e && *e ? atoi(e) : 2;
-    if (m > 0) vu_open_sem = vu_dsem_create(m);
+    long v = e && *e ? strtol(e, NULL, 10) : 2;   /* (a number past the range is clamped, not wrapped) */
+    int m = v < 0 ? 0 : v > 4096 ? 4096 : (int)v;
+    pthread_atfork(NULL, NULL, vu_open_forked);
+    if (m > 0) vu_open_bell = vu_dsem_create(0);
     __atomic_store_n(&vu_open_max, m, __ATOMIC_RELEASE);
 }
 /* true when it holds a place (to give back with vu_open_leave) */
 static bool vu_open_enter(void) {
-    if (__atomic_load_n(&vu_open_max, __ATOMIC_ACQUIRE) < 0) pthread_once(&vu_open_once, vu_open_init);
-    return vu_open_sem && vu_dsem_wait(vu_open_sem, vu_dsem_time(0 /* now */, 10 * 1000000)) == 0;
+    int m = __atomic_load_n(&vu_open_max, __ATOMIC_ACQUIRE);
+    if (m < 0) { pthread_once(&vu_open_once, vu_open_init); m = __atomic_load_n(&vu_open_max, __ATOMIC_ACQUIRE); }
+    if (m == 0) return false;
+    uint64_t until = 0;
+    for (int k = 0;; k++) {
+        int c = __atomic_load_n(&vu_open_used, __ATOMIC_RELAXED);
+        if (c < m && __atomic_compare_exchange_n(&vu_open_used, &c, c + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+        if (k < 64) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+            __asm__ __volatile__("pause");
+#endif
+            continue;
+        }
+        if (!until) until = vu_dsem_time(0 /* now */, 10 * 1000000);
+        /* (the count is seen after waiting is raised, as vu_open_leave sees waiting after lowering it:
+           a place given back is either seen here or rung) */
+        __atomic_fetch_add(&vu_open_waiting, 1, __ATOMIC_SEQ_CST);
+        long r = __atomic_load_n(&vu_open_used, __ATOMIC_SEQ_CST) >= m ? vu_dsem_wait(vu_open_bell, until) : 0;
+        __atomic_fetch_sub(&vu_open_waiting, 1, __ATOMIC_RELAXED);
+        if (r) return false;   /* (10 ms: open anyway) */
+    }
 }
-static void vu_open_leave(bool held) { if (held) vu_dsem_signal(vu_open_sem); }
+static void vu_open_leave(bool held) {
+    if (!held) return;
+    __atomic_fetch_sub(&vu_open_used, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vu_open_waiting, __ATOMIC_SEQ_CST)) vu_dsem_signal(vu_open_bell);
+}
 #else
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
@@ -8441,8 +8538,9 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     int fd;
     bool held = vu_open_enter();
     do fd = open(p, O_RDONLY | O_CLOEXEC); while (fd < 0 && errno == EINTR);
+    int e = errno;
     vu_open_leave(held);
-    if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
+    if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e)); free(p); return false; }
     struct stat st;
     bool known = fstat(fd, &st) == 0;
     return vu_fs_read_fd(fd, p, known ? &st : NULL, out, err);
@@ -8525,7 +8623,7 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
             int fd;
             bool held = vu_open_enter();
             do fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK); while (fd < 0 && errno == EINTR);
-            vu_open_leave(held);
+            vu_open_leave(held);   /* (errno isn't read after a failed open here: the read is made again on a blocking-call thread, which reports it) */
             if (fd >= 0) {
                 if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= VU_READ_HERE) return vu_fs_read_fd(fd, p, &st, out, err);
                 /* (replaced since the stat: read from this open, as it is, on a blocking-call thread) */
@@ -8567,8 +8665,11 @@ static bool vu_fs_list_now(vu_cap fs, const vu_str *path, vu_str **out, int64_t 
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
+    bool held = vu_open_enter();
     DIR *d = opendir(p);
-    if (!d) { *err = vu_errf("can't list '%.1000s': %s", p, strerror(errno)); free(p); return false; }
+    int e = errno;
+    vu_open_leave(held);
+    if (!d) { *err = vu_errf("can't list '%.1000s': %s", p, strerror(e)); free(p); return false; }
     int64_t n = 0, cap = 16;
     vu_str *items = (vu_str *)vu_malloc((size_t)cap * sizeof(vu_str));
     struct dirent *ent;

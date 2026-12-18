@@ -1,0 +1,16 @@
+# attack: a written-out pass whose match arm binds t before a let t of the body's top level: the arm's t isn't renamed with the let (it stays the arm's value); against the loop as written
+# expect: output 230
+type E:
+  A(v: Int)
+  B
+fn main():
+  let es = [A(5), B, A(7)]
+  var s = 0
+  for r in 0..3:
+    for d in 0..2:
+      match es[r]:
+        A(t): s += t
+        B: s += 100
+      let t = d * 2
+      s += t
+  print("{s}")

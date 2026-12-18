@@ -1,0 +1,21 @@
+# attack: x.split(...) where x is a struct whose field split holds a function (not Str's split), then a statement that stops the program, then a loop over the list: the split must run first, where written (sps_inline, which moves a split down to its loop, runs before types are known)
+# expect: panic split ran first
+type H:
+  split: fn(Str) -> [Str]
+
+fn mk(s: Str) -> [Str]:
+  panic("split ran first")
+  return [s, s]
+
+fn boom(k: Int) -> Int:
+  if k > 0: panic("the statement after it ran first")
+  return k
+
+fn main():
+  let h = H(mk)
+  let ls = h.split(" ")
+  let z = boom(1)
+  var n = z
+  for x in ls:
+    n += x.len
+  print("{n}")

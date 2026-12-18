@@ -1,0 +1,9 @@
+# attack: a written-out loop's counter becomes a const per pass; it must stay an Int as the counter was (a literal would be taken as a Byte here)
+# expect: reject expected Byte, found Int
+fn main():
+  var s = 0
+  for i in 0..4:
+    for d in 0..3:
+      let b: Byte = d
+      s += int(b) + i
+  print("{s}")

@@ -187,6 +187,8 @@ fn load_imp(var g: tc.Prog, fs: Fs, s: S, var r: R, f: Int):
   if path in r.imp: return
   var m: {Str: [Str]} = {}
   if pkg_root(path) in r.roots and not g.pk[opi].std:
+    let opath = g.pk[opi].path + ""
+    if tc.in_cycle(&g, fs, opath): return
     let sh = g.pfacts.get("C\n" + g.pk[opi].path) else dep_facts(&g, fs, opi, r.roots, r.gover)
     for k in sh.value:
       let tab = k.find("\t")

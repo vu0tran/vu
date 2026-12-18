@@ -7,6 +7,52 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A negated literal is a constant (no overflow check, no line number in its function's C)
+
+`-1` (and any negated Int literal 0..2^63-1) was emitted as `vu_neg(1, VU_L(line))`: a checked negation at
+run time, carrying the line it was written on. For a struct field's default that line is the type's, so the
+C of every function that builds the struct changed when lines were added above the type, and a split
+build recompiled its part (the gate's run_split.sh rebuild check: 5 parts instead of 4 after the heap
+rewrite added `at: Int = -1`). Now `(-(int64_t)1)`. A negated variable keeps its check (`-x` of Int's
+minimum still stops). Tests 6240 (folded values, from Python), 6241 (the variable's overflow).
+
+## vgolint: the go command's errors outside strict runs (cgo, cycles, missing imports; branch vgolint-cgo)
+
+golangci-lint 2.14.0's loader always has the go command build the packages, so a package it can't
+build (cgo: a `#cgo pkg-config` library missing, a C name cgo can't resolve; an import cycle; an import
+nothing provides) gives `typecheck` issues, and then only those are printed
+(pkg/result/processors/invalid_issue.go keeps the typecheck issues alone when there is any). Which
+packages get one: pkg/goanalysis/runner.go analyzes a package after its imports, and the first
+failure cancels the packages not yet started, so an importer of a failing package of the patterns is
+never reported; a dependency outside the patterns has no analysis of its own, its importers fail in
+go/types with `could not import P (-: # P ...)`, nested (`could not import Q (FILE:L:C: could not
+import P (...))`) when the failing package is further down. vgolint ran the go command for this only
+in strict runs, and printed the other linters' issues otherwise.
+
+- Outside strict runs a task (`go_probe`) reads the linted files' imports (and the module's packages
+  they import), lists the other modules' imports' dependencies (`go list -deps`, kept on disk while
+  the imports, go.mod and go.sum don't change), builds the packages with cgo files (`go list
+  -export`), and only when one fails (or an import doesn't load, or there's a cycle) compiles the
+  patterns as a strict run does. Syntax-only linters and formatters alone get `go list -compiled`'s
+  errors of the linted packages, as golangci-lint's loader does.
+- The strict compile now lists dependencies too (`-deps`): cgo packages' files (CgoFiles; they have
+  no GoFiles, so their errors went to the log), nested `could not import` texts, `build constraints
+  exclude all Go files` through an import, Go 1.27's ImportStack entries (with positions),
+  GOPROXY=off's "cannot find module providing package", and golangci-lint's cancellation: packages
+  importing a failing package of the patterns dropped, of the rest those estimated to fail first.
+- Files importing "C" are left out when cgo is off (`CGO_ENABLED=0`), as go/build does.
+- An import cycle outside strict runs stopped vgolint (a Memo computing a cycle member's facts asked
+  for its own): the module's packages in a cycle get no body facts (`tc.in_cycle`).
+
+Checked: `golint/tools/gocases.sh` (new; 18 hand-written modules, plain and `CI=true`): 36 of 36
+identical to golangci-lint (stdout, stderr, status), 9 of 36 before; golangci-lint answered each case
+the same way on 3 runs. A private module with two cgo libraries missing: stdout and status identical
+(golangci-lint the same on 3 runs). fixtest 14/14, variants -j 1-4 clean. Where several packages fail
+at once golangci-lint's answer depends on timing and varies between runs (more on a loaded machine);
+vgolint picks one. Cost when nothing fails (x/tools copy, warm): the probe answers 3 ms after main has
+read the files, instructions within run-to-run noise; a module with a cgo package that builds pays
+about 0.1 s a run (0.04 -> 0.14 s). Measured on a machine at load 25-78, so wall times are rough.
+Not done: compile errors outside strict runs (they need every package compiled).
 ## The front end's quadratic passes made linear (vu check -33 to -43%, emitting C -23 to -56%); std/re compiles 28% faster
 
 Profiles of large Vu programs (the compiler checking itself, vgolint, vlint, vtsc, vknip) and of
@@ -101,6 +147,287 @@ minutes late behind the gate's 16 parts) and the longest gate part (31 minutes).
 
 Not measured yet: the next runs' times (this PR's own runs are the first; the times files come from
 its gate run).
+## Small fixed loops written out; a body's var followed in order (bench/llm Sonnet life -48% instructions, -42% cycles)
+
+Loop copies (versioned, c4_stmt.vu) are made for three levels of nesting at most. Sonnet's Game of Life
+counts neighbours with `for dr in 0..3: for dc in 0..3:` inside its generation, row and column loops,
+so the neighbour loops got no copies and every `cur[rr * w + cc]` (rr and cc wrapped lets of r + dr and
+c + dc) and every `cnt += ...` stayed checked.
+
+- A range loop inside another loop whose bounds are Int literals, with at most 8 passes and at most 400
+  nodes written out, is now written out before checking (unr_inline, c5_build.vu): one `if true:` block a
+  pass (its own scope, so locals drop and views end where the pass did), the counter replaced by a const
+  per value (`dr__urk1`: an Int exactly as the counter was, so `let b: Byte = dr` is still refused, where
+  a literal would be taken as a Byte), the body's lets renamed apart (`rr__ur3`, each declared once, so
+  the enclosing loop's proofs read it: vaff_mod_index), every node a fresh id. A first-level `if C:
+  continue` is folded when the counters decide C (`dr == 1 and dc == 1`: the centre pass is gone) and
+  otherwise puts the rest of the pass under `if not C:`. Not with a break, another continue, a closure,
+  a spawn, a select, a comprehension, a par or special loop or if, or a counter assigned or passed with
+  &. Release builds only; a compile error names the renamed things as written (unr_demangle). The
+  wrapped reads are then proven at the column loop, as for Haiku's hand-written neighbours.
+- A var the loop body declares (`var cnt = 0`, an Int) whose every assignment is in its own block or an
+  if's branches there (not in a nested loop, match, closure or other block), declared once and never
+  passed with &, is followed statement by statement (rp_flow, rp_stmt): `cnt += e` adds without a check
+  when cnt's range there plus e's fits, and a branch's value is joined after its if (with the value
+  before when there's no else). The eight `cnt += cur[..]` (elements 0 or 1: element facts) add
+  unchecked. Before, such a var only had the box every assigned var gets, which a sum leaves.
+
+| bench/llm life (400 x 400, 60 generations), VU_THREADS=1, best of 3 | instructions | cycles |
+|---|---|---|
+| Sonnet | 0.730G -> 0.377G | 0.127G -> 0.073G |
+| Rust's twin (rustc -O) | 2.01G | 0.293G |
+
+Haiku's (written out by hand) takes 0.088G cycles from the round before; the Sonnet program is now
+4.0x faster than its Rust twin in cycles.
+
+Attacks: tests/targeted/5980_unroll_continue.vu (continues folded true, false and unknown, negative and
+inclusive bounds, one pass, empty and reversed ranges; against Python), 5981_unroll_counter_types.vu
+(the counter as a Byte is refused as before), 5982_unroll_names_in_errors.vu (an error names `x`, not
+`x__urN`), 5983_unroll_scope.vu (a view of a field ends with the pass, a return from a pass, an inner
+while with break; against Python), 5984_flow_join_overflow.vu (a value set in an elif's nested if
+reaches the add after the if, which stops), 5985_flow_nested_loop_checked.vu (adds in a nested loop or
+of unknown range keep their checks), 5986_unroll_wrapped_negative.vu (`(c + dc - 1) % w` is -1: the
+proof's check fails and the read stops with the same message), 5987_unroll_life.vu (7x9 torus, 5
+generations, against Python), 5988_unroll_match_try.vu (a match, an optional binding and a `?` in a
+written-out pass), 5989_flow_ref_checked.vu (a var passed with & keeps its check). Round 1 found that
+release builds named renamed lets in errors (`'x__u4' can't be modified`) and that an assigned counter
+gave a const's message instead of the counter's: fixed (unr_demangle; such a loop isn't written out).
+Round 2 (shift and division of the counter, max/abs, 2x2x2 nests, 8 and 9 passes, Float sums, a var set
+in a match arm, a while or through &) found nothing.
+Round 3 (an independent review, against the parent compiler and --debug) found four, fixed:
+- a body's let was renamed at every mention of its name, so a match arm's binding `A(t)` before `let t`,
+  a call of a function `t` before it, or a global const `t` read before it became `t__urN` (unknown
+  name). A let is now renamed only when nothing before it in the body mentions its name and nothing
+  after it binds or calls it (unr_rename_ok), and only from its statement on; otherwise the passes keep
+  the name, each in its own scope. tests/targeted/6140_unroll_arm_binding.vu, 6141, 6142.
+- `d.bump()` of a method with a var self on the counter gave a const's error instead of the counter's:
+  a counter used as a receiver isn't written out (6143_unroll_counter_receiver.vu). The demangling also
+  handles an error's display form `t.urN`.
+- An older bug made visible: a function that eprints and goes on was "pure, aborting" for computing a
+  call once (once_call), at compile time (ce_fns) and sharing calls (cse_key), so `f(3)` in a loop, or
+  `f(d)` once written out, eprinted once instead of every time. g.pw_false is now the strict purity
+  (pure_from with eprint not an abort); only autopar's chunks take eprint as an abort, as before.
+  tests/run_cli.sh checks the count of eprints.
+
+Broad comparison against vu-fast-ten (86 programs: bench/llm, bench/lib, bench/workloads): only the two
+Sonnet lifes changed (v2's 0.729G -> 0.364G instructions, 0.193G -> 0.141G cycles); four others moved
+1-2% with identical C (noise); every output the same (rerun after round 3).
+Suites: targeted 2182/2182, TSan 136/136, run_cli 93/94 (the failure is --static, which macOS can't do).
+## A minimum search repeated over lists the loop changes, through a heap (bench/llm dijkstra: Haiku's 680x Rust's time -> 1.1x its instructions)
+
+The two largest single-thread gaps to Rust in bench/llm were algorithms, not code. Haiku's dijkstra
+(and Sonnet's second one) find the next node by scanning all n of them (`for v in 0..n: if not
+done[v] and dist[v] < best: best = dist[v]; u = v`), O(n^2) on 200,000 nodes, where the Rust
+programs pop a binary heap. Opus's bst answers each `height` by walking the whole tree, where its
+Rust keeps a height in every node (Haiku's and Sonnet's Rust walk the tree too and are on par with
+their Vu); no transformation turns a recursive walk into a field kept up to date, so bst is left as
+it is.
+
+The search is a pattern with a sound rewrite (ixh_loop, c4_stmt.vu). A loop L whose body holds one
+such search (`d[v] < best` or `best > d[v]` with `best = d[v]` and optionally `u = v`; or
+`u == -1 or d[v] < d[u]` with `u = v`), over 0..hi, whose other test terms read only lists at v,
+literals and constants (no arithmetic), and which changes d and those lists only by stores of an
+element (`d[x] = e`, `d[x] += e`: no call, method, &, closure or new name sees them; the stored value
+changes nothing the index reads), gets a lazy heap of (key, position) pairs (vu_ixh, rt/runtime.c).
+Every such store in L is followed by a push of the position's current key, so each position that
+passes the test has an entry with its key; the search drops top entries whose key or test no longer
+holds, then runs its if once at the top's position: the least key at its first position, which leaves
+best and u as the scan's last hit does. The search runs as written when hi isn't d.len, the lists'
+lengths differ, form B's u isn't -1, or the stores since the last search are more than one in 16
+positions (a push costs about what 16 positions of the vectorized scan, amin_loop, do: a dense Prim
+whose every pass lowers every key went 45M -> 268M cycles before that test, 45M -> 48M after). Past
+2 * d.len + 64 entries the heap is dropped and filled again by the next search.
+
+| bench/llm, VU_THREADS=1 (machine loaded) | instructions before | after | Rust | cycles before | after | Rust |
+|---|---|---|---|---|---|---|
+| Haiku dijkstra (200,000 nodes, 1M edges) | 226.9G | 0.935G | 0.834G | 218.7G | 0.81G | 0.34-0.49G |
+| Sonnet v2 dijkstra | 217.9G | 0.896G | | 41.9G | 0.60G | |
+
+The 86 programs of the regression set (bench/llm, bench/lib, bench/workloads) otherwise moved
+within noise (-2.1% to +1.5% instructions, the same output); only these two have the pattern.
+
+Attack rounds (tests/targeted/5990-5999, each computed by a Python model):
+1. Dijkstra over several sources with weights 0..4 (ties: the visiting order hashed), Prim in form B
+   over a dense matrix, raised keys and [Int] marks set back to 0, a threshold best, ranges shorter
+   than d on some passes, 400 stores between searches, marks one longer than d: no wrong result.
+   Found: a store whose value calls `next(&seed)` (any & in it) turned the heap off for the loop;
+   now only a & or method on a name the index reads does.
+2. A store past the end (same panic and line), d a var parameter over 0..d.len, keys at both ends
+   of Int, a return inside the loop (LSan clean), form B with u starting at 0, a list pushed in the
+   loop, a for-each loop around the search: nothing found.
+3. An element changed through `bump(&d[i])`: the walk took `&d[i]` for a read, so the heap missed the
+   change and the search returned the wrong node (15927370 instead of 4157004550). Fixed: an & of
+   the lists makes the loop keep its search as written. Constants in the test are now checked to be
+   constants no name in the loop shadows; lists bound by for/if/match (kind ref) and views are left
+   alone.
+4. A test of several terms in any order (an or of two lists, `d[v] != 7`, a constant), the search
+   in an inner loop of a while, marks flipped with `not`: nothing found.
+5. (An independent review.) Form B accepted any literal in its guard, `u == 3 or d[v] < d[u]` and
+   `u < 5 or ...`: once the scan sets u to a position the guard passes (3, or 0..4), the guard holds
+   again and the scan goes on from there, so running the if once at the least key is wrong
+   (`7,5,9,8,6,4,` printed as `3,7,5,1,9,0,`). Now only a guard no position can pass is taken:
+   `u == L` with L < 0, `u < L` with L <= 0 (ixh_none_at); the others keep the scan (5998, 5999).
+   Variants checked against a Python model: u == 0, u < 1, u < -1, u == -2, u == -1, u < 0, starting
+   from u = 0, -1 and -2 (the only differences were Python reading d[-1] where Vu stops). Haiku's
+   dijkstra after the fix: 0.93G instructions, as before.
+## More split loops streamed, and a range loop's byte skip in its last if's else (bench/llm: lru -17%, topo -9%, brackets 61 -> 26 MB)
+
+The streamed loop over a split (the pieces read one at a time, the list never built) applied only to
+the shapes it was written for. bench/llm's text programs missed it in four ways, and each kept the
+whole list of lines (or words) in memory:
+- **A nested truncate.** `if lines.len > 0: if lines[lines.len - 1] == "": lines.truncate(...)` (Opus)
+  wasn't read as the empty last line's truncate. Now lfl_flat reads `if A: if B: S` (no else on
+  either) as `if A and B: S`, for both lfl_inline and hdr_inline.
+- **A call's text.** `var lines = read_all(os).split("\n")` has no name for the text until stx_inline
+  gives it one, and stx_inline ran after lfl and hdr. Now lfl_inline and hdr_inline run again over the
+  functions where stx_inline named a call's text (stx_again).
+- **Statements between.** `let ws = t.split(" ")`, then statements that name neither `ws` nor `t`,
+  then `for w in ws`, wasn't streamed, because stream_pair needs the two adjacent. sps_inline
+  (c5_build.vu) moves the split down to the loop when the gap and the body name neither, and nothing
+  after the loop names the list.
+- **A loop the parser made parallel.** For these the streamed loop is the one-thread path:
+  `if parmap__solo(): <streamed> else: <the split and the parallel loop as written>`. vu_par_solo
+  (rt/runtime.c) is true when a loop starting now would get one thread (vu_red_nch), and always true
+  in builds without threads. Several threads still get the list, so the output with VU_THREADS=8 is
+  the same (checked on brackets and topo).
+
+The range loop's 16-byte skip (c4d_scan.vu) ran at the top of every pass. When the body does work
+and ends in an if (with elifs) that has no else, the skip now goes in an else added to that if
+(scan_else_ok, scan_else_mark). The end of a pass that falls through the if is the top of the next one
+(the counter stepped, then the bound, which the skip's own bounds include), so the passes that do work
+skip nothing and pay no test. Haiku's and Opus's bracket checkers: -10% cycles from this alone. A loop
+whose passes only skip or leave (bench/scan/header) keeps the test at the top.
+
+bench/llm against the branch point (86 programs: bench/llm, v2, bench/lib, bench/workloads;
+VU_THREADS=1, instructions best of 2; every output the same; listed are those that moved more than 1%
+or 5% of memory):
+
+| program | instructions | cycles | memory |
+|---|---|---|---|
+| Opus brackets | 0.723G -> 0.660G (-8.8%) | 0.357G -> 0.299G | 61 -> 26 MB |
+| Haiku brackets | 0.691G -> 0.723G (+4.6%) | 0.323G -> 0.319G | 61 -> 26 MB |
+| Sonnet brackets | 0.576G -> 0.596G (+3.4%) | 0.296G -> 0.258G | 61 -> 26 MB |
+| Opus roman | 0.788G -> 0.747G (-5.2%) | 0.376G -> 0.332G | 44 -> 10 MB |
+| Opus lru | 2.154G -> 2.037G (-5.5%) | 0.621G -> 0.539G | 69 -> 46 MB |
+| Haiku lru | 2.759G -> 2.296G (-16.8%) | 0.845G -> 0.703G | 101 -> 78 MB |
+| Haiku topo | 0.632G -> 0.574G (-9.2%) | 0.313G -> 0.288G | 113 -> 52 MB |
+| Opus csvsum | 2.070G -> 1.837G (-11.3%) | 0.421G -> 0.362G | 38 -> 30 MB |
+| Haiku csvsum | 1.581G -> 1.516G (-4.1%) | 0.378G -> 0.349G | 38 -> 30 MB |
+| Opus calc | 0.430G -> 0.418G (-2.6%) | 0.152G -> 0.143G | 16 -> 9 MB |
+| Haiku dijkstra | 226.0G -> 226.5G (+0.2%) | 214G -> 215G | 160 -> 69 MB |
+
+The bst programs: within 0.5%, and 37 -> 28 MB. Haiku's and Sonnet's brackets retire more
+instructions (the streamed split's per-line work) but take fewer cycles. Rust, for reference: roman
+0.467G cycles and 10 MB, topo 0.263G cycles and 43 MB, lru 48 MB, brackets 26 MB. Haiku's calc stays
+about 1.8x Rust's cycles (0.27G against 0.15G): its tokenizer allocates a piece and grows a list per
+token.
+
+Tried and not kept:
+- **The skip after a while loop's `i += 1` that ends a pass.** Haiku's calc tokenizer: -4.3%
+  instructions, -6% cycles. Opus's wordfreq: +4.4% instructions, +17% cycles. Taken out.
+- **Calc's tokens as views of the line, and a reserve(32) in its tokenizer** (by hand in the C):
+  0.782G -> 0.529G instructions together. The views need escape analysis through a struct move and
+  `&var` callees. A capacity learned from earlier calls gave half of the reserve's gain, or -3% when it
+  shrinks at return so memory is never worse.
+- **vu_scan_lim off for short texts (< 48 bytes):** calc +2% cycles.
+- **A branchless two-byte prelude for the skip:** more instructions (0.555G against 0.529G).
+
+Attacks:
+- **Round 1.** tests/targeted/5970_lines_nested_trunc_solo.vu: the nested truncate, with 0, 1 and
+  9,000 lines, with and without the trailing newline, an else that stops the rewrite, and the
+  solo and parallel forms with 1 and 8 threads. 5971_split_gap_stream.vu: statements between that print and declare, a break, the
+  text changed after the loop, a body or gap that names the text, the list used after (these not
+  streamed), whitespace splits of a call's text. 5972_scan_skip_else.vu:
+  runs of 0 to 40 skippable bytes at every alignment, elif chains, a return from a branch, a
+  `continue` before the if, a loop that only counts. 5973_call_text_lines_stream.vu: header and rows,
+  and truncate-then-walk, over a call's text (empty, header only, trailing newlines, 5,000 rows).
+  All against Python, try.sh clean (ASan/UBSan, C audit). Found my own mistakes only: a wrapped loop
+  nests (pipe around elem), so the first matcher missed it, and Opus's nested truncate wasn't matched.
+  Both are fixed above.
+- **Round 2.** 3,000 random strings (brackets, the skipped byte, two-byte UTF-8) through two
+  else-placed skips, against Python, with 1 and 8 threads and under try.sh. Found nothing.
+- **Round 3 (an independent review).** Found one bug. sps_inline runs before types are known, and its only
+  guard against a split that isn't Str's was "no top-level fn split". So `h.split(" ")`, with `split` a
+  struct field holding a function or an interface's method in an impl block, was moved below the
+  statements after it, and its effects ran after theirs (the build this branch started from printed
+  `split called / gap / 2`, this one `gap / split called / 2`). lfl_inline and hdr_inline had the same
+  gap before this branch, but they don't move a split past other statements. Now the program is checked
+  once (split_user_any, c5_build.vu): a function, method, interface function, struct field or enum
+  variant named split anywhere in it, modules included, turns off lfl, hdr, stx, sps and spl
+  (g.split_user). Tests: 5974_split_field_fn_order.vu and 5975_split_method_order.vu (the split
+  stops the program, and so does the statement after it: the split's message must come first). Both
+  fail on the previous commit. bench/llm, bench/lib and bench/workloads declare no split, so the table
+  is unchanged (re-measured).
+
+Suites: run_quick (597, scan, split, lines, stream) 123/123, targeted 2174/2174 (after round 3), TSan (run_mt.sh, clang) 136/136. The full gate was not run here (the machine was shared).
+## The open gate without hand-offs (10 tasks reading 30,000 files on a busy Mac: wall -18% to -49%); where vknip's kernel time goes
+
+On macOS fs.read let at most 2 threads open files at once (the kernel serializes open), through a
+dispatch semaphore. A semaphore hands a freed place to the thread it wakes, and that thread holds it,
+unused, until the scheduler runs it: on a busy machine that is often milliseconds, while an open takes
+about 30 us, so the gate made opens slower than no gate at all. Now the places are a count taken by
+compare-and-swap: a waiter spins briefly, then sleeps on a doorbell (a semaphore rung when a place is
+given back while someone waits) and takes whatever place is free when it runs; it still opens anyway
+after 10 ms. fs.list's opendir goes through the same gate (opening a folder costs what opening a file
+does). Linux has no gate, so nothing changes there.
+
+Measured on a loaded 10-core M1 Max (load average 30-75: medians of alternated runs, user+sys from
+/usr/bin/time -l):
+
+| 10 tasks list a 30,341-file tree and read every file (wr.vu) | wall | user+sys |
+|---|---|---|
+| set 1 (load 70, 12 runs each) | 3.93 -> 1.99 s | 2.27 -> 1.58 s |
+| set 2 (load 50, 7 runs, first version of the change) | 1.53 -> 1.04 s | 2.40 -> 1.65 s |
+| set 3 (load 30-38, 10 runs) | 1.25 -> 1.03 s | 2.09 -> 1.96 s |
+| with no gate at all (VU_OPEN_GATE=0, sets 1-2) | 1.0-2.6 s | 2.2-2.9 s |
+
+The same in C (10 threads, open+fstat+read+close, 5 runs each): semaphore 1.58-3.43 s wall and
+1.75-1.85 CPU-s, the new gate 0.86 s and 1.25, no gate 0.80-1.04 s and 2.6-5.0. Gate 1 and 3 were
+tried: 1 halves the kernel time again but is slower (1.0-1.9 s); 3 is a little faster and costs more
+(2.0 CPU-s). A gate that sleeps on __ulock_wait instead of the doorbell measured the same, and is a
+private call: not kept. Not measured on an idle machine (other agents shared this one throughout).
+
+vknip doesn't change (PATH without node, 10 runs each: 1.19 -> 1.49 s wall median (min 0.83 -> 0.93), 3.48 -> 3.35 CPU-s, 20.5G instructions both): its reads, listings and stats don't go through fs.read or fs.list
+at all. knip/term_glue.c has its own read-ahead threads (3), folder pre-listing (3 threads) and caches,
+and its output is byte-identical. Where its kernel time goes (instructions counted with
+proc_pid_rusage in C probes on the same 30,341-file tree):
+- open is the cost: 115,000 instructions for a file opened again, 245,000 for one not opened yet
+  (stat of the same path: 12,000; fstat 3,800; a read of a small file about 5,000; close 3,600).
+  The rest of the path doesn't matter: openat from a held folder costs the same, so do O_NOFOLLOW,
+  O_EVTONLY and O_SYMLINK, and a deeper path adds little; /dev/null costs 98,000, a file on the
+  sealed system volume 9,000. vknip opens 31,450 files (30,341 + 500 opened twice + configs) and 4,470
+  folders: about 9.4G of its 19G instructions.
+- Folders: opendir+readdir+closedir 359,000 instructions a folder, open+__getdirentries64 with a
+  64 KB buffer 325,000, getattrlistbulk 332,000: not worth a private call. 7,200 opendirs of
+  missing folders (node_modules lookups) cost 7,000 each.
+- Threads: the instructions stay the same with more threads opening at once, but the kernel time
+  grows (C, 30,341 files: 1 thread 0.7-1.0 s sys, 2: 0.8-1.1, 4: 1.0-3.8, 10: 2.1-5.3), since the
+  kernel spins on the lock open takes. With vknip's readers gated through the new gate, or 2
+  readers instead of 3, its time didn't move beyond the noise.
+- vknip's read-ahead reads each file to a read that returns 0 (30,900 extra reads, about 0.1G
+  instructions: 0.6%); left alone (it's vknip's glue).
+
+Attacks: tests/targeted/5951_open_gate_many_tasks.vu (40 tasks list and read 30 files each while two
+tasks sit in a FIFO's open holding both places, 40 more read a missing file and list a plain file:
+the errors keep their errno across the gate) and 5952_open_gate_par_walk.vu (the gate from a par
+loop's threads and from 8 walking tasks at once, and listing missing folders). Round 1 found nothing
+(two mistakes of my own in the tests' expected values). Round 2: both under VU_OPEN_GATE=1, 0, -1,
+abc and 64, and under ThreadSanitizer with gates 2 and 1: same output, no reports. Round 3: 64 tasks
+each read 600 files and list 20 times, then 300 reads in a row must not wait (a place lost from the
+count would make each wait 10 ms): fast under gates 1, 2 and 3. Nothing found.
+bench (reg5: llm programs, lib, workloads, VU_THREADS=1, instructions): no program moved more than
+1.2%, every output the same.
+Review (no correctness bug found) asked for three hardening items, now in: a child forked while other
+threads held places starts with an empty count (pthread_atfork; before, every open in it waited 10 ms:
+not tested, since Vu has no fork, os.run spawns); fs.read keeps open's errno across giving the place
+back, as fs.list does; VU_OPEN_GATE is read with strtol and clamped to 0..4096 (4294967298 was 2
+through atoi). 5951 and 5952 pass, also under VU_OPEN_GATE=4294967298, -5 and 99999999999999999999.
+6. (The gate's split check.) An optimized split rebuild of the compiler after 3 lines added at the
+   start of lex_lines compiled 5 parts, not 4: IxhScan's field default `at: Int = -1` is computed
+   in ixh_no with the type's line (`vu_neg(1, VU_L(29272))`), absolute, not relative to ixh_no, so
+   ixh_no's part changed with any edit above the type. The default is 0 now (ixh_no's at is never
+   read); 4 parts again.
+
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
 Game of Life on a torus reads `g[up * w + (c + w - 1) % w]`: the column wraps through a `let lf =

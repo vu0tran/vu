@@ -1,0 +1,76 @@
+# attack: lines_of(text) with its last-line test nested (if ls.len > 0: if ls[ls.len - 1] == "": truncate) streams the loop; a loop the parser made parallel keeps its list for several threads and walks the split on one (parmap__solo): empty texts, lone and doubled newlines, no trailing newline, 9,000 lines, the .len form, an else that stops the rewrite, the pieces pushed out
+# expect: output 0:0 1:0 1:97 1:97 2:97 3:120 9000:833689078 9001:833689078 3:0 3:4 5|5|1|ab,,c|9000
+fn gen(n: Int, tail: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    if i > 0: s += "\n"
+    s += "l{i * 37 % 101}x{i % 7}"
+  for k in 0..tail: s += "\n"
+  return s
+
+fn lines_of(text: Str) -> [Str]:
+  var lines = text.split("\n")
+  if lines.len > 0:
+    if lines[lines.len - 1] == "": lines.truncate(lines.len - 1)
+  return lines
+
+fn lines_len(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  if ls.len > 0:
+    if ls[ls.len - 1].len == 0: ls.truncate(ls.len - 1)
+  return ls
+
+fn weigh(line: Str) -> Int:
+  var w = 0
+  for i in 0..line.len: w = (w * 31 + int(line[i]) * (i + 1)) % 1000003
+  return w
+
+fn total(text: Str) -> Str:
+  var out: [Int] = []
+  let lines = lines_of(text)
+  for line in lines: out.push(weigh(line))
+  var s = 0
+  for x in out: s = (s + x) % 1000000007
+  return "{out.len}:{s}"
+
+fn total_len(text: Str) -> Str:
+  var out: [Int] = []
+  let ls = lines_len(text)
+  for line in ls: out.push(weigh(line))
+  var s = 0
+  for x in out: s = (s + x) % 1000000007
+  return "{out.len}:{s}"
+
+fn with_else(text: Str) -> Str:
+  var out: [Int] = []
+  var ls = text.split("\n")
+  if ls.len > 0:
+    if ls[ls.len - 1] == "": ls.truncate(ls.len - 1)
+    else: ls.push("tail")
+  for line in ls: out.push(line.len)
+  return "{out.len}:{out[out.len - 1]}"
+
+fn kept(text: Str) -> Str:
+  var keep: [Str] = []
+  let ls = lines_of(text)
+  for line in ls: keep.push(line)
+  return ",".join(keep)
+
+fn main():
+  var r: [Str] = []
+  r.push(total(""))
+  r.push(total("\n"))
+  r.push(total("a"))
+  r.push(total("a\n"))
+  r.push(total("a\n\n"))
+  r.push(total("\n\nx"))
+  r.push(total(gen(9000, 1)))
+  r.push(total(gen(9000, 2)))
+  r.push(total_len("\n\n\n"))
+  r.push(with_else("a\nb"))
+  var n = 0
+  for k in 0..5:
+    let t = gen(k + 1, k % 2)
+    let ls = lines_of(t)
+    for line in ls: n += line.len - line.len + 1
+  print(" ".join(r) + " {n - 10}|{lines_of(gen(5, 1)).len}|{lines_len("x").len}|" + kept("ab\n\nc\n") + "|{lines_of(gen(9000, 0)).len}")

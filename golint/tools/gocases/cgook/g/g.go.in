@@ -1,0 +1,12 @@
+package g
+
+// #include <stdlib.h>
+// int twice(int x) { return 2 * x; }
+import "C"
+
+import "os"
+
+func G() int {
+	os.Remove("x")
+	return int(C.twice(2))
+}
