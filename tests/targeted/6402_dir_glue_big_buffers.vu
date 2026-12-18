@@ -1,0 +1,31 @@
+# attack: with std/dir's glue in the program (carved buffers kept), strings, lists and maps grown through every size class to past a MB, saved to and read back from files, replaced and dropped
+# expect: output 6 sizes, 310270 bytes back, 1048576 last, list 400000 sum 79999800000, map 20000 32183333
+import dir
+
+fn main(fs: Fs) throws:
+  let tmp = fs.temp_dir()?
+  let d = dir.open(fs, tmp)?
+  var back = 0
+  var last = 0
+  var sizes = 0
+  for k in 0..6:
+    var s = ""
+    let n = 1024 << (k * 2)
+    while s.len < n: s += "abcdefghijklmnop"
+    s = s[0..n]
+    d.save("big{k}", s)?
+    let t = d.read("big{k}")?
+    back += t.len * (6 - k) / 6
+    last = t.len
+    sizes += 1
+  var l: [Int] = []
+  for i in 0..400000: l.push(i)
+  var sum = 0
+  for x in l: sum += x * 2 / 2
+  sum = sum * 1
+  var m: {Int: Int} = {}
+  for i in 0..20000: m[i] = i * i % 10000
+  var ms = 0
+  for k, v in m: ms += v
+  ms = ms / 3
+  print("{sizes} sizes, {back} bytes back, {last} last, list {l.len} sum {sum}, map {m.len} {ms}")

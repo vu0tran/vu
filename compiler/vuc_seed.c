@@ -2057,6 +2057,17 @@ static void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
+/* (C glue that includes the allocator's header, which declares free and realloc: included here,
+   before the macros, so the glue's own include of it is skipped by its guard. carve_ok and
+   glue_malloc_h in the compiler.) */
+#ifdef VU_MALLOC_H
+#if __has_include(<malloc/malloc.h>)
+#include <malloc/malloc.h>
+#endif
+#if __has_include(<malloc.h>)
+#include <malloc.h>
+#endif
+#endif
 #define free(p) vu_free_any(p)
 #define realloc(p, n) vu_realloc_any((p), (n))
 #endif
@@ -14384,9 +14395,9 @@ VU_FN VU_CLONE int64_t fn_pbuild(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN VU_CLONE void fn_pb_take(T_G *restrict v_g, T_PBRes *restrict v_r, int64_t v_j, M3_IntInt *restrict v_nums, M3_StrBool *restrict v_sos);
 VU_FN VU_CLONE void fn_gen_entry(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name);
 VU_FN L_Str fn_build(T_G *restrict v_g, L_S_Node *restrict v_items);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1196, bool _t1201, uint64_t _t1203, uint64_t _t1204);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1198, bool _t1203, uint64_t _t1205, uint64_t _t1206);
 VU_FN void fn_vu_par_build_c_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1212, bool _t1217, uint64_t _t1219, uint64_t _t1220);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1214, bool _t1219, uint64_t _t1221, uint64_t _t1222);
 VU_FN void fn_vu_par_build_c_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_build_c(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str *restrict v_consts);
 VU_FN vu_str fn_dir_of(vu_str *restrict v_path);
@@ -14692,11 +14703,16 @@ VU_FN T_SpScan fn_sp_scan(vu_str *restrict v_t, M3_StrInt *restrict v_idx, bool 
 VU_FN VU_CLONE vu_str fn_sp_part(int64_t v_c0, int64_t v_c1, L_Str *restrict v_texts, L_Str *restrict v_nms, L_L_Int *restrict v_refs, L_L_Int *restrict v_calls, L_Str *restrict v_proto, L_Bool *restrict v_href, L_Bool *restrict v_shared, L_Bool *restrict v_small, L_Bool *restrict v_tiny, L_Bool *restrict v_fni);
 VU_FN bool fn_carve_ok(vu_cap v_fs, T_G *restrict v_g, vu_str *restrict v_csrc);
 VU_FN bool fn_glue_all(vu_cap v_fs, vu_str *restrict v_p, int64_t v_depth, vu_str *restrict v_out);
+VU_FN bool fn_has_include_guard(vu_str *restrict v_txt, int64_t v_j, vu_str *restrict v_inc);
+VU_FN bool fn_glue_malloc_h(vu_cap v_fs, vu_str *restrict v_csrc);
 VU_FN bool fn_x28_glue_ok(vu_cap v_fs, vu_str *restrict v_csrc);
-VU_FN bool fn_x28_glue_text_ok(vu_str *restrict v_text);
+VU_FN bool fn_x28_glue_text_ok(vu_str *restrict v_text, vu_str *restrict v_csrc);
+VU_FN int64_t fn_find_name(vu_str *restrict v_text, vu_str *restrict v_w);
+VU_FN L_Str fn_glue_wrapped_fns(vu_str *restrict v_glue);
 VU_FN vu_str fn_strip_calls(vu_str *restrict v_text, vu_str *restrict v_name);
 VU_FN vu_str fn_c_code_only(vu_str *restrict v_t);
-VU_FN bool fn_glue_fns_wrapped(vu_str *restrict v_glue);
+VU_FN bool fn_glue_fns_wrapped(vu_str *restrict v_glue, L_Str *restrict v_wrapped, vu_str *restrict v_csrc);
+VU_FN bool fn_glue_fn_pure(vu_str *restrict v_code, vu_str *restrict v_nm);
 VU_FN vu_str fn_glue_text(vu_cap v_fs, vu_str *restrict v_csrc);
 VU_FN VU_CLONE_NI void fn_vu_par_split_build_1(vu_cap v_fs, L_Str v_parts, vu_str v_slot, vu_str v_glue, vu_str v_part0, vu_str v_pdir, vu_str v_hkey, vu_str v_tag, vu_str v_pch, vu_str v_cmd0, L_S_SpJob v_made, bool v_dbg, bool v_bat, int64_t v_itab, int64_t _t682, bool _t687, uint64_t _t689, uint64_t _t690);
 VU_FN void fn_vu_par_split_build_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
@@ -14917,7 +14933,7 @@ VU_FN vu_str fn_list_code__O7(vu_str v_m, vu_str v_lt, vu_str v_et);
 VU_FN vu_str fn_map_code__O15(vu_str v_m, vu_str v_kc, vu_str v_vc, vu_str v_vm, bool v_str_key, bool v_copy_val);
 VU_FN void fn_np_report__O4(L_S_Ctx *restrict v_files, int64_t v_line, vu_str v_msg);
 VU_FN VU_CLONE void fn_hdr_replace__O32(T_Node *restrict v_e, vu_str *restrict v_ls, vu_str *restrict v_iv, vu_str *restrict v_h, vu_str *restrict v_n, vu_str v_x);
-VU_FN bool fn_x28_glue_text_ok__O1(vu_str v_text);
+VU_FN bool fn_x28_glue_text_ok__O1(vu_str v_text, vu_str *restrict v_csrc);
 VU_FN bool fn_host_cc__O1(vu_str v_cc);
 VU_FN vu_str fn_join_path_or__O2(vu_str *restrict v_d, vu_str v_name);
 VU_FN void fn_add_item__O16(L_S_LspItem *restrict v_items, M3_StrBool *restrict v_seen, vu_str *restrict v_label, int64_t v_kind, vu_str v_detail);
@@ -180044,4 +180060,4 @@ VU_FN vu_str fn_pr_why(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 18126 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 589433955 */
+#include "vuc_seed_tail.h" /* 2512584447 */

@@ -2056,6 +2056,17 @@ static void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
+/* (C glue that includes the allocator's header, which declares free and realloc: included here,
+   before the macros, so the glue's own include of it is skipped by its guard. carve_ok and
+   glue_malloc_h in the compiler.) */
+#ifdef VU_MALLOC_H
+#if __has_include(<malloc/malloc.h>)
+#include <malloc/malloc.h>
+#endif
+#if __has_include(<malloc.h>)
+#include <malloc.h>
+#endif
+#endif
 #define free(p) vu_free_any(p)
 #define realloc(p, n) vu_realloc_any((p), (n))
 #endif

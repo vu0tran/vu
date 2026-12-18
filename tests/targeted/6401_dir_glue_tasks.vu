@@ -1,0 +1,36 @@
+# attack: a program with C glue (std/dir, whose qsort comparator sorts listings) run on several threads: tasks each open the folder, save, list and read files while making strings and lists, a par for builds strings, and buffers made on one thread are dropped on another
+# expect: output 8 tasks 12200 listed 2320 read, par 85184, total 1718200
+import dir
+
+fn job(fs: Fs, own tmp: Str, k: Int, own out: Chan[[Str]]):
+  var got: [Str] = []
+  let d = dir.open(fs, tmp + "/t{k}") else return
+  for r in 0..20:
+    d.save("n{r}.txt", "task {k} round {r}") else return
+    var names = ""
+    let es = d.list("") else return
+    for e in es: names += e.name + ";"
+    got.push(names)
+    got.push(d.read("n{r}.txt") else "")
+  out.send(got)
+
+fn main(fs: Fs) throws:
+  let tmp = fs.temp_dir()?
+  let root = dir.open(fs, tmp)?
+  for k in 0..8: root.mkdir("t{k}")?
+  let c: Chan[[Str]] = chan(8)
+  for k in 0..8: spawn job(fs, tmp, k, c)
+  var listed = 0
+  var read = 0
+  for k in 0..8:
+    let got = c.recv() else []
+    for i in 0..got.len:
+      if i % 2 == 0: listed += got[i].len
+      else: read += got[i].len
+  var lens = [0] * 6000
+  par for i in 0..lens.len:
+    let s = "item-{i}-{i * 3}"
+    lens[i] = s.len
+  var par_len = 0
+  for x in lens: par_len += x
+  print("8 tasks {listed} listed {read} read, par {par_len}, total {listed + read + par_len * 20}")

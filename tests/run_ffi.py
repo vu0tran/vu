@@ -103,6 +103,13 @@ ok49, carved49, d49 = release_c('49_glue_free_member', '500 rounds, 300 words')
 ok01, carved01, d01 = release_c('01_sqlite', '1 ada|2 grace|error: no such table: nope|true')
 check('glue that only calls free and realloc keeps carved buffers; a member or pointer named free, or a linked library, turns them off',
       ok48 and carved48 and ok49 and not carved49 and ok01 and not carved01, f'{ok48} {carved48} {ok49} {carved49} {carved01} {d48[:200]} {d49[:200]}')
+# (glue that includes the allocator's header, frees right after an #endif, and includes an optional
+# header that isn't there keeps them too: the runtime includes the header before its macros, VU_MALLOC_H)
+ok56, carved56, d56 = release_c('56_glue_carve_kept', '2000 words 17780 bytes 999000 sum')
+mh56 = '#define VU_MALLOC_H 1' in open(os.path.join(work, '56_glue_carve_kept_rel.c')).read()
+ok61, carved61, d61 = release_c('61_glue_zone_free', '1000 copies 6890 bytes')
+check('glue with the allocator\'s header, a free after #endif and an optional include keeps carved buffers; a zone function handed a buffer turns them off',
+      ok56 and carved56 and mh56 and ok61 and not carved61, f'{ok56} {carved56} {mh56} {ok61} {carved61} {d56[:200]} {d61[:200]}')
 # The build cache (VU_CACHE) keeps programs that call C too, keyed by their C files as well: the
 # same build again is a copy, and an edit to the glue is built again.
 import shutil

@@ -1,0 +1,13 @@
+# attack: glue that hands a buffer back through the allocator's zone (malloc_zone_free): the program builds and runs right, and a release build doesn't carve its buffers (run_ffi.py)
+# expect: output 1000 copies 6890 bytes
+extern "../glue/zonefree.c":
+  fn zf_copy(ffi: Ffi, s: Str) -> Str
+
+fn main(ffi: Ffi):
+  var n = 0
+  var bytes = 0
+  for i in 0..1000:
+    let c = zf_copy(ffi, "copy{i}")
+    n += 1
+    bytes += c.len
+  print("{n} copies {bytes} bytes")

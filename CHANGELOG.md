@@ -7,6 +7,92 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Carved buffers and the x28 register kept for programs whose glue is plain C
+
+Where the time went in the four large Vu programs (macOS `sample` on bigger copies of their workloads,
+top-of-stack shares; workloads all from the repo: vlint on copies of ts/vtests and ts/probes plus a
+generated monorepo, vtsc and vknip on a knip/test/genmono.py monorepo, vgolint `--default=all` on
+bench/*.go and golint/tools synth and variants files, one per package):
+
+| tool | kernel (file reads, opens) | the tool's own code | runtime: strings, maps, lists, drops | malloc and free |
+|---|---|---|---|---|
+| vlint | 78% | 15% | 5% | 1.0% |
+| vtsc | 65% | 20% | 9% (maps 2.9%: bind.scope_names, a map of maps) | 3.2% |
+| vknip | 55% | 26% | 9% | 7.3% |
+| vgolint | 7% | 61% (std/re's DFA build, about 42% of each lint run) | 22% | 0.3% |
+
+The malloc shares were the compiler's: vlint, vtsc and vknip were all built with `VU_NO_CARVE`, so
+every string and list buffer went to malloc instead of the runtime's carved slabs, and vknip also
+lost the x28 register (each thread's table read through `_tlv_get_addr`, 20,850 call sites):
+
+- **carve_ok refused every program that imports std/dir**: dir_glue.c has `#endif` on the line
+  before a `free(pp);`, and the check read `endif free(` as a declaration (a type before the name).
+  A name ending a directive line is now no type.
+- **carve_ok refused glue that includes `<malloc.h>` or `<malloc/malloc.h>`** (ts/lcache_glue.c and
+  ts/ctab.h, for pressure relief and statistics), since that header declares free and realloc again
+  after the runtime's macros. The runtime now includes it before its macros when the glue names it
+  (`VU_MALLOC_H`, `glue_malloc_h`), so the glue's own include is skipped by the header's guard. A word
+  `malloc_zone_*` that takes a buffer (free, realloc, from_ptr) still turns carving off.
+- **glue_all refused an optional include that isn't there** (ljs_glue.c's `jsplug/host_blob.h`,
+  under `#if __has_include("...")`); it is skipped now when that guard is on the line before.
+- **x28 for glue written for plain C** (knip/term_glue.c): in an x28 build (`-DVU_X28_GLUE`) macros
+  around the glue's includes make its `pthread_create` and `atexit` the runtime's `vu_thread_create`
+  and `vu_atexit` (now up to 32), so those calls no longer turn the mode off; the blocked words are
+  matched as names (`pthread_cond_signal(` is no `signal(`, `vk_node_atexit` no `atexit`) and in code,
+  not comments; a function handed to qsort and the like is fine when its body only compares bytes
+  (`glue_fn_pure`: no `vu_`/`drop_` names, no call through a pointer, no macro of the glue's own, only
+  memcmp/strcmp/strlen/ctype-like calls); and a name the runtime defines as an object-like macro
+  (`vu_my`) is a value, not a function handed on.
+
+Results against origin/main's compiler (both builds of each tool from the same source; 9 runs each,
+interleaved, `VU_THREADS=1`, caches off; median instructions and cycles, peak RSS; output bytes
+identical for all four):
+
+| tool | instructions | cycles | memory |
+|---|---|---|---|
+| vknip | 4.093G -> 3.766G (-8.0%) | 1.175G -> 1.141G (-2.9%) | 165.4 -> 151.8 MB |
+| vtsc | 4.673G -> 4.553G (-2.6%) | 1.644G -> 1.592G (-3.2%) | 277.9 -> 259.0 MB |
+| vlint | 2.883G -> 2.838G (-1.6%) | 0.891G -> 0.892G (+0.1%) | 76.7 -> 75.9 MB |
+| vgolint | 7.984G -> 7.982G (0.0%) | 2.075G -> 2.063G (-0.6%) | 73.8 -> 71.8 MB |
+
+vlint's runs are bimodal (2.34G-2.86G for the same binary, the kernel's share of file reads), so its
+median is the number to read; its malloc share fell from 1.0% to 0.2% in `sample`, vknip's from 7.3%
+to about 0, vtsc's from 3.2% to 0.2%. vgolint carved already and has no such glue.
+
+bench/llm, bench/lib and bench/workloads: all 89 programs built by both compilers. 83 have the same C
+apart from an 11-line block the preprocessor drops (`#ifdef VU_MALLOC_H`); 4 more (idiomatic and
+haiku dijkstra and topo) differ only in the path of std/heap.vu in `#line`; the two that use glue
+(bench/lib/lines, bench/workloads/log_size) also get the 32-entry exit table: lines 1.801G -> 1.800G
+instructions, log_size 2.139G -> 2.139G, outputs the same, RSS +16 KB for log_size.
+
+Attack rounds:
+
+1. ffi 56 (glue with the allocator's header, a free after `#endif`, an optional include: release
+   build carves, `VU_MALLOC_H` set), 57 (plain pthread_create, atexit, pthread_cond_signal, a memcmp
+   qsort comparator, threads and the exit function making strings), 58 (a comparator calling a
+   string-making helper: x28 off), targeted 6400-6402 (std/dir with string, list and map churn, tasks
+   on several threads, buffers past a MB). Found: glue whose **comments** named pthread_create or
+   atexit still turned x28 off (57's own header did). Fixed: the words are matched in the code; `x28`
+   itself is still matched anywhere (an asm string).
+2. ffi 59 (twenty plain atexit functions, run last first), 60 (a comparator whose helper call hides
+   behind the glue's own macro), 61 (malloc_zone_free). Found: carve_ok, now that the allocator's
+   header is accepted, would have let `malloc_zone_free(zone, p)` through with a carved p; and
+   glue_fn_pure didn't look through macros. Fixed both (61 and 60 pass). (59's first version named
+   `60_x28_...` in a comment, which turned x28 off: the test's mistake, `x28` anywhere is meant.)
+3. Threads started through a function pointer chosen at run time and through a macro of the glue's
+   own around pthread_create (ffi 62), under ASan and TSan: found nothing.
+
+tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed.
+tests/run_ffi.py: 69 passed with leak checks off (LeakSanitizer doesn't run on this macOS; with it on,
+every sanitizer case fails to start there, as on origin/main). The full gate wasn't run.
+
+Ideas that didn't pay or weren't taken: string site hints for `+=`-built keys (the strings are kept
+as map keys, so a bigger first buffer is memory kept); smaller inline map headers for vtsc's map of
+maps (152 bytes each; a layout change too large for 2.9%); the auto-parallel pipeline's overhead in
+std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%). Found on the way, a
+tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
+whose only file is a `_test.go`.
+
 ## One-byte strings without a buffer, and a list's first buffer sized by its site
 
 Where the time went (instructions retired, `/usr/bin/time -l`, VU_THREADS=1, best of 3, inputs as in

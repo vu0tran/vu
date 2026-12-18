@@ -62,9 +62,11 @@ __attribute__((noreturn)) static void vu_ffi_null(const char *fn, int line) {
    functions only through them, and hands a library only functions written with VU_CALLBACK
    (x28_glue_ok in c5_build.vu).
    - vu_thread_create(&t, attr, fn, arg): pthread_create, with fn run with x28 set.
-   - vu_atexit(fn): atexit, with fn run with x28 set (at most 8 such functions; -1 past that).
+   - vu_atexit(fn): atexit, with fn run with x28 set (at most 32 such functions; -1 past that).
    - VU_CALLBACK(static, int, name, (int a, void *p), (a, p)) { ...body... }, and VU_CALLBACK_VOID(static,
-     name, (params), (args)) for none: a function that sets x28 around its body. */
+     name, (params), (args)) for none: a function that sets x28 around its body.
+   When the program keeps x28 (-DVU_X28_GLUE), the glue's own calls of pthread_create and atexit are
+   made the first two by macros around its #includes (c5_build.vu), so glue written for plain C keeps it. */
 #define VU_CALLBACK(L, R, name, params, args) VU_X28_FN(L, R, name, params, args)
 #define VU_CALLBACK_VOID(L, name, params, args) VU_X28_VOID(L, name, params, args)
 #ifndef __wasi__
@@ -87,18 +89,24 @@ __attribute__((unused)) static int vu_thread_create(pthread_t *t, const pthread_
 /* (one table for the whole program: a glue header is in every part of a split build, so its parts share
    the table part 0 defines) */
 #ifdef VU_PART
-extern void (*vu_atx_fn[8])(void);
+extern void (*vu_atx_fn[32])(void);
 extern int vu_atx_n;
 #else
-__attribute__((visibility("hidden"))) void (*vu_atx_fn[8])(void);
+__attribute__((visibility("hidden"))) void (*vu_atx_fn[32])(void);
 __attribute__((visibility("hidden"))) int vu_atx_n;
 #endif
 #define VU_ATX(k) VU_X28_VOID(static, vu_atx##k, (void), ()) { vu_atx_fn[k](); }
 VU_ATX(0) VU_ATX(1) VU_ATX(2) VU_ATX(3) VU_ATX(4) VU_ATX(5) VU_ATX(6) VU_ATX(7)
+VU_ATX(8) VU_ATX(9) VU_ATX(10) VU_ATX(11) VU_ATX(12) VU_ATX(13) VU_ATX(14) VU_ATX(15)
+VU_ATX(16) VU_ATX(17) VU_ATX(18) VU_ATX(19) VU_ATX(20) VU_ATX(21) VU_ATX(22) VU_ATX(23)
+VU_ATX(24) VU_ATX(25) VU_ATX(26) VU_ATX(27) VU_ATX(28) VU_ATX(29) VU_ATX(30) VU_ATX(31)
 __attribute__((unused)) static int vu_atexit(void (*fn)(void)) {
-    void (*const tr[8])(void) = {vu_atx0, vu_atx1, vu_atx2, vu_atx3, vu_atx4, vu_atx5, vu_atx6, vu_atx7};
+    void (*const tr[32])(void) = {vu_atx0, vu_atx1, vu_atx2, vu_atx3, vu_atx4, vu_atx5, vu_atx6, vu_atx7,
+        vu_atx8, vu_atx9, vu_atx10, vu_atx11, vu_atx12, vu_atx13, vu_atx14, vu_atx15,
+        vu_atx16, vu_atx17, vu_atx18, vu_atx19, vu_atx20, vu_atx21, vu_atx22, vu_atx23,
+        vu_atx24, vu_atx25, vu_atx26, vu_atx27, vu_atx28, vu_atx29, vu_atx30, vu_atx31};
     int k = __atomic_fetch_add(&vu_atx_n, 1, __ATOMIC_RELAXED);
-    if (k >= 8) return -1;
+    if (k >= 32) return -1;
     vu_atx_fn[k] = fn;
     return atexit(tr[k]);
 }
