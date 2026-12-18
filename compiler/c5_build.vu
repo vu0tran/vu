@@ -5402,6 +5402,7 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
 # `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
 # bench/llm brackets: 1.5M lines of 16 bytes, a list of their views took 36 MB beside the text.
 fn lfl_inline(var g: G, var items: [Node]):
+  if g.split_user: return
   # (VU_WORKLOAD=off: the lists as written, as for stream_pair in c4_stmt.vu)
   if g.workload_off: return
   for i in 0..items.len:
@@ -5440,6 +5441,21 @@ fn lfl_names(e: Node, n: Str) -> Bool:
   for x in e.kids:
     if lfl_names(x, n): return true
   return false
+
+# `if A: if B: S` (neither with an else) as `if A and B: S`: lines_of's `if lines.len > 0:` around
+# its test of the last line (Opus's in bench/llm)
+fn lfl_flat(st: Node) -> Node:
+  if st.k != "if" or st.kids.len != 2 or st.op != "" or st.flag2 or st.kids[1].k != "block" or st.kids[1].kids.len != 1: return copy_node(st)
+  let inner = lfl_flat(st.kids[1].kids[0])
+  if inner.k != "if" or inner.kids.len != 2 or inner.op != "" or inner.flag2: return copy_node(st)
+  var c = anode("bin", st.line)
+  c.op = "and"
+  c.kids.push(copy_node(st.kids[0]))
+  c.kids.push(copy_node(inner.kids[0]))
+  var r = copy_node(st)
+  r.kids[0] = c
+  r.kids[1] = copy_node(inner.kids[1])
+  return r
 
 # (the truncate's condition: 1 one that doesn't name ls, 2 a test that the last piece is empty, below)
 fn lfl_trunc_kind(st: Node, ls: Str) -> Int:
@@ -5502,7 +5518,9 @@ fn lfl_block(var g: G, var b: Node):
         var tr = -1
         var tk = 0
         # (only a var's: on a let, the truncate is an error the checker must still report)
-        if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], st.name)
+        var tst = blank_node()
+        if j < b.kids.len: tst = lfl_flat(b.kids[j])
+        if j < b.kids.len and st.flag: tk = lfl_trunc_kind(tst, st.name)
         # (a last-empty test needs a literal separator, and the text a name: `T.len == 0 or T.endswith(SEP)`)
         let sepn = e.kids[1].kids[0]
         if tk == 2 and not (sepn.k == "str" and all_text(sepn) and text_of(sepn) != ""): tk = 0
@@ -5511,26 +5529,38 @@ fn lfl_block(var g: G, var b: Node):
           j += 1
         # (without the truncate, the loop next to the split is stream_pair's, c4_stmt.vu: it streams it)
         if tr >= 0 and j < b.kids.len:
-          let f = b.kids[j]
+          # (the loop as written, or inside a parallel form: then that form stays for when the loop
+          # can run on several threads, and the loop over the split runs when it can't: spl_solo)
+          let wrapped = spl_wrapped(b.kids[j])
+          var f = copy_node(b.kids[j])
+          if wrapped: f = hdr_unwrap(b.kids[j])
           if f.k == "each" and f.kids.len == 2 and not f.flag and f.name2 == "" and f.op == "" and not f.is_par and f.kids[0].k == "name" and f.kids[0].name == st.name and not lfl_names(f.kids[1], st.name) and f.name != st.name:
             var later = false
             for k in j + 1..b.kids.len:
               if lfl_names(b.kids[k], st.name): later = true
             if not later:
               var nf = copy_node(f)
+              if wrapped: renumber(&g, &nf)
               var src = copy_node(e)
               renumber(&g, &src)
               nf.kids[0] = src
+              var sts: [Node] = []
               if tr >= 0:
                 let dn = "lines__D{g.lfl_n}"
                 g.lfl_n += 1
-                var cond = copy_node(b.kids[tr].kids[0])
+                var cond = copy_node(tst.kids[0])
                 if tk == 2: cond = lfl_ends_cond(&g, e.kids[0].kids[0].name, sepn, st.line)
                 renumber(&g, &cond)
-                out.push(alet(dn, false, cond, st.line))
+                sts.push(alet(dn, false, cond, st.line))
                 nf.op = "droplast"
                 nf.v = dn
-              out.push(nf)
+              sts.push(nf)
+              if wrapped:
+                var orig: [Node] = []
+                for k in i..j + 1: orig.push(copy_node(b.kids[k]))
+                out.push(spl_solo(&g, sts, orig, st.line))
+              else:
+                for x in sts: out.push(copy_node(x))
               used = j + 1 - i
     if used > 0: i += used
     else:
@@ -5553,6 +5583,7 @@ fn lfl_block(var g: G, var b: Node):
 # list's would. text must not be named from the split to the loop's end. Opus's csvsum:
 # 1M lines, a list of 16 MB beside the 28 MB text.
 fn hdr_inline(var g: G, var items: [Node]):
+  if g.split_user: return
   if g.workload_off: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: hdr_block(&g, &items[i].kids[1])
@@ -5648,7 +5679,10 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
   if t == ls: return false
   var j = i + 1
   var tk = 0
-  if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], ls)
+  # (`if A: if B: truncate` read as `if A and B:`, lfl_flat)
+  var tst = blank_node()
+  if j < b.kids.len: tst = lfl_flat(b.kids[j])
+  if j < b.kids.len and st.flag: tk = lfl_trunc_kind(tst, ls)
   let tr = j
   if tk > 0: j += 1
   # (the loop: the first statement after that names ls)
@@ -5686,7 +5720,7 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
   var dn = ""
   if tk > 0:
     dn = "lines__D{id}"
-    var cond = copy_node(b.kids[tr].kids[0])
+    var cond = copy_node(tst.kids[0])
     if tk == 2: cond = lfl_ends_cond(&g, t, sepn, line)
     out.push(alet(dn, false, cond, line))
   var hn = ""
@@ -5767,14 +5801,143 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 # lsh_inline), then of the places. T must not be named after the split (moved or changed, the places would point at nothing), e only
 # names, numbers and arithmetic (it's computed twice), T read only by len, endswith, startswith, find and count, and no function named split may exist (x.split()
 # would be it for a type that has no split of its own).
+# Whether the program (every module) declares a function, method, interface function, struct field or
+# enum variant named split: the passes below rewrite x.split(...) before types are known, as Str's split
+# (lfl, hdr, stx, sps, spl), and with one of these x.split may be the program's own, whose effects (a
+# print) must stay where they are written. (A method or a module's function is checked by its last
+# part: D__split, D.split.)
+fn split_user_any(items: [Node]) -> Bool:
+  for it in items:
+    if su_node(it): return true
+  return false
+
+fn su_name(n: Str) -> Bool:
+  return n == "split" or n.endswith("__split") or n.endswith(".split")
+
+fn su_node(n: Node) -> Bool:
+  if (n.k == "fn" or n.k == "variant") and su_name(n.name): return true
+  if n.k == "type":
+    for f in n.kids:
+      if su_name(f.name): return true
+  for x in n.kids:
+    if su_node(x): return true
+  return false
+
+# lfl_inline and hdr_inline again, for the functions where stx_inline named a call's text (`var lines
+# = read_all(os).split("\n")`, then the truncate and the loop: Haiku's brackets in bench/llm, 61 ->
+# 26 MB; its lru, `let lines = read_all(os).split("\n")` read as a header and rows, 103 -> 80 MB),
+# which they need named
+fn stx_again(var g: G, var items: [Node]):
+  if g.workload_off or g.split_user: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2 and stx_named(items[i].kids[1]):
+      lfl_block(&g, &items[i].kids[1])
+      hdr_block(&g, &items[i].kids[1])
+
+fn stx_named(e: Node) -> Bool:
+  if e.k == "let" and e.name.startswith("split__t"): return true
+  for x in e.kids:
+    if stx_named(x): return true
+  return false
+
+# Whether st is the parser's parallel form of a loop (an `if` with op "parmap", c1_front.vu, maybe
+# around another) around the loop as written, a for loop (hdr_unwrap finds it)
+fn spl_wrapped(st: Node) -> Bool:
+  return st.k == "if" and st.op == "parmap" and hdr_unwrap(st).k == "each"
+
+# if parmap__solo(): SOLO else: ORIG. A loop over a split's list that the parser made a pipeline (or
+# a parallel map) needs the list, which a pipeline reads by index; when it can't run on several
+# threads anyway (one thread, VU_THREADS=1, or inside another parallel loop: vu_par_solo in the
+# runtime), the loop over the split itself runs instead, with no list: the same passes in the same
+# order over the same pieces. (bench/llm's brackets and roman, lines_of(text) then a loop printing a
+# pure function of each line: the list of 1.5M views was 36 MB of brackets' 61; the loop over the
+# split had made it 26 before the pipelines came.)
+fn spl_solo(var g: G, solo: [Node], orig: [Node], line: Int) -> Node:
+  var n = synth_node(&g, "if", line)
+  var c = pm_call("parmap__solo", [], line)
+  renumber(&g, &c)
+  n.kids.push(c)
+  var a = synth_node(&g, "block", line)
+  for x in solo: a.kids.push(copy_node(x))
+  n.kids.push(a)
+  var b = synth_node(&g, "block", line)
+  for x in orig: b.kids.push(copy_node(x))
+  n.kids.push(b)
+  return n
+
+# A split walked once by a for loop, with statements between that name neither the list nor the text
+# (stream_pair in c4_stmt.vu streams the loop right after the split; this one runs after stx_inline,
+# so the text of `read_all(os).split()` has a name):
+#   let ls = T.split(SEP)       (SEP a non-empty literal, or none: on whitespace; a let, no type)
+#   S1 ... Sk                   (name neither ls nor T)
+#   for x in ls: BODY           (BODY names neither; nothing after names ls)
+# becomes S1 ... Sk, then the loop over the split itself: no list. The split can't fail and changes
+# nothing, so making its pieces after S1 ... Sk, one at a time as the loop takes them, is the same
+# program. When the loop is a parallel form, spl_solo: that form stays for several threads.
+# (bench/llm's topo: `let toks = read_all(os).split()`, `var a: [Int] = []`, `for t in toks:
+# a.push(num(t))`, a parallel map; 2M views in a list of 48 MB.)
+fn sps_inline(var g: G, var items: [Node]):
+  if g.workload_off: return
+  if g.split_user: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: sps_block(&g, &items[i].kids[1])
+
+fn sps_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: sps_block(&g, &b.kids[j])
+  if b.k != "block": return
+  var i = 0
+  while i < b.kids.len:
+    let _ = sps_at(&g, &b, i)
+    i += 1
+
+fn sps_at(var g: G, var b: Node, i: Int) -> Bool:
+  # (the cheap tests first, on the statement in place: most statements aren't a split's let)
+  if b.kids[i].k != "let" or b.kids[i].kids.len != 1 or b.kids[i].kids[0].k != "call" or b.kids[i].kids[0].kids.len == 0 or b.kids[i].kids[0].kids[0].k != "field" or b.kids[i].kids[0].kids[0].name != "split": return false
+  let st = copy_node(b.kids[i])
+  if st.k != "let" or st.flag or st.ty != "" or st.op != "" or st.name == "" or st.kids.len != 1: return false
+  let e = st.kids[0]
+  if e.k != "call" or e.kids.len > 2 or e.kids[0].k != "field" or e.kids[0].name != "split" or e.kids[0].kids.len != 1 or e.kids[0].kids[0].k != "name": return false
+  let t = e.kids[0].kids[0].name
+  if t == st.name: return false
+  if e.kids.len == 2:
+    let a = e.kids[1]
+    if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+    let sep = a.kids[0]
+    if sep.k != "str" or not all_text(sep) or text_of(sep) == "": return false
+  var j = i + 1
+  while j < b.kids.len and not lfl_names(b.kids[j], st.name) and not lfl_names(b.kids[j], t):
+    if b.kids[j].k == "each" or spl_wrapped(b.kids[j]): break
+    j += 1
+  # (right after the split and not a parallel form: stream_pair's)
+  if j >= b.kids.len or (j == i + 1 and not spl_wrapped(b.kids[j])): return false
+  let wrapped = spl_wrapped(b.kids[j])
+  var f = copy_node(b.kids[j])
+  if wrapped: f = hdr_unwrap(b.kids[j])
+  if f.k != "each" or f.kids.len != 2 or f.flag or f.name2 != "" or f.op != "" or f.is_par or f.kids[0].k != "name" or f.kids[0].name != st.name: return false
+  if f.name == st.name or f.name == t or lfl_names(f.kids[1], st.name) or lfl_names(f.kids[1], t): return false
+  for k in j + 1..b.kids.len:
+    if lfl_names(b.kids[k], st.name): return false
+  var nf = copy_node(f)
+  renumber(&g, &nf)
+  var src = copy_node(e)
+  renumber(&g, &src)
+  nf.kids[0] = src
+  var out: [Node] = []
+  for k in 0..i: out.push(copy_node(b.kids[k]))
+  for k in i + 1..j: out.push(copy_node(b.kids[k]))
+  if wrapped: out.push(spl_solo(&g, [nf], [copy_node(st), copy_node(b.kids[j])], st.line))
+  else: out.push(nf)
+  for k in j + 1..b.kids.len: out.push(copy_node(b.kids[k]))
+  b.kids = out
+  return true
+
 # let x = CALL.split(...), the text a call's (let lines = read_all(os).split("\n")): the text named
 # first, let split__tN = CALL, then let x = split__tN.split(...), so x's pieces can be views of it (and a
 # loop over x streamed: vu_split_view) as for a variable's text, not each copied into a buffer of its own
 # while the text is freed. The text lives to the end of the block instead. bench/llm's Haiku calc on 174
 # MB of input: 653 -> 169 MB. (Not when a function named split exists: x.split() could be it.)
 fn stx_inline(var g: G, var items: [Node]):
-  for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  if g.split_user: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: stx_block(&g, &items[i].kids[1])
 
@@ -6123,8 +6286,7 @@ fn unr_int(e: Node, vals: {Str: Int}) -> Int:
 
 fn spl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
-  for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  if g.split_user: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1], false)
 
@@ -7106,10 +7268,13 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.ce_report = os.env("VU_COMPTIME_REPORT") == "1"
   g.pf_on = pf_on and not c_off
   memo_setup(&g, memo)
+  g.split_user = split_user_any(items)
   lsh_inline(&g, &items)
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
   stx_inline(&g, &items)
+  stx_again(&g, &items)
+  sps_inline(&g, &items)
   if versions and not lean: unr_inline(&g, &items)
   spl_inline(&g, &items)
   vsl_inline(&g, &items)
@@ -7156,10 +7321,13 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
         g2.vdepth = 1000
         g2.tile_mute = 1000
       memo_setup(&g2, memo)
+      g2.split_user = split_user_any(items2)
       lsh_inline(&g2, &items2)
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)
       stx_inline(&g2, &items2)
+      stx_again(&g2, &items2)
+      sps_inline(&g2, &items2)
       if versions: unr_inline(&g2, &items2)
       spl_inline(&g2, &items2)
       vsl_inline(&g2, &items2)

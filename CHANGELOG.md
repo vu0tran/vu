@@ -153,6 +153,96 @@ Attack rounds (tests/targeted/5990-5999, each computed by a Python model):
    Variants checked against a Python model: u == 0, u < 1, u < -1, u == -2, u == -1, u < 0, starting
    from u = 0, -1 and -2 (the only differences were Python reading d[-1] where Vu stops). Haiku's
    dijkstra after the fix: 0.93G instructions, as before.
+## More split loops streamed, and a range loop's byte skip in its last if's else (bench/llm: lru -17%, topo -9%, brackets 61 -> 26 MB)
+
+The streamed loop over a split (the pieces read one at a time, the list never built) applied only to
+the shapes it was written for. bench/llm's text programs missed it in four ways, and each kept the
+whole list of lines (or words) in memory:
+- **A nested truncate.** `if lines.len > 0: if lines[lines.len - 1] == "": lines.truncate(...)` (Opus)
+  wasn't read as the empty last line's truncate. Now lfl_flat reads `if A: if B: S` (no else on
+  either) as `if A and B: S`, for both lfl_inline and hdr_inline.
+- **A call's text.** `var lines = read_all(os).split("\n")` has no name for the text until stx_inline
+  gives it one, and stx_inline ran after lfl and hdr. Now lfl_inline and hdr_inline run again over the
+  functions where stx_inline named a call's text (stx_again).
+- **Statements between.** `let ws = t.split(" ")`, then statements that name neither `ws` nor `t`,
+  then `for w in ws`, wasn't streamed, because stream_pair needs the two adjacent. sps_inline
+  (c5_build.vu) moves the split down to the loop when the gap and the body name neither, and nothing
+  after the loop names the list.
+- **A loop the parser made parallel.** For these the streamed loop is the one-thread path:
+  `if parmap__solo(): <streamed> else: <the split and the parallel loop as written>`. vu_par_solo
+  (rt/runtime.c) is true when a loop starting now would get one thread (vu_red_nch), and always true
+  in builds without threads. Several threads still get the list, so the output with VU_THREADS=8 is
+  the same (checked on brackets and topo).
+
+The range loop's 16-byte skip (c4d_scan.vu) ran at the top of every pass. When the body does work
+and ends in an if (with elifs) that has no else, the skip now goes in an else added to that if
+(scan_else_ok, scan_else_mark). The end of a pass that falls through the if is the top of the next one
+(the counter stepped, then the bound, which the skip's own bounds include), so the passes that do work
+skip nothing and pay no test. Haiku's and Opus's bracket checkers: -10% cycles from this alone. A loop
+whose passes only skip or leave (bench/scan/header) keeps the test at the top.
+
+bench/llm against the branch point (86 programs: bench/llm, v2, bench/lib, bench/workloads;
+VU_THREADS=1, instructions best of 2; every output the same; listed are those that moved more than 1%
+or 5% of memory):
+
+| program | instructions | cycles | memory |
+|---|---|---|---|
+| Opus brackets | 0.723G -> 0.660G (-8.8%) | 0.357G -> 0.299G | 61 -> 26 MB |
+| Haiku brackets | 0.691G -> 0.723G (+4.6%) | 0.323G -> 0.319G | 61 -> 26 MB |
+| Sonnet brackets | 0.576G -> 0.596G (+3.4%) | 0.296G -> 0.258G | 61 -> 26 MB |
+| Opus roman | 0.788G -> 0.747G (-5.2%) | 0.376G -> 0.332G | 44 -> 10 MB |
+| Opus lru | 2.154G -> 2.037G (-5.5%) | 0.621G -> 0.539G | 69 -> 46 MB |
+| Haiku lru | 2.759G -> 2.296G (-16.8%) | 0.845G -> 0.703G | 101 -> 78 MB |
+| Haiku topo | 0.632G -> 0.574G (-9.2%) | 0.313G -> 0.288G | 113 -> 52 MB |
+| Opus csvsum | 2.070G -> 1.837G (-11.3%) | 0.421G -> 0.362G | 38 -> 30 MB |
+| Haiku csvsum | 1.581G -> 1.516G (-4.1%) | 0.378G -> 0.349G | 38 -> 30 MB |
+| Opus calc | 0.430G -> 0.418G (-2.6%) | 0.152G -> 0.143G | 16 -> 9 MB |
+| Haiku dijkstra | 226.0G -> 226.5G (+0.2%) | 214G -> 215G | 160 -> 69 MB |
+
+The bst programs: within 0.5%, and 37 -> 28 MB. Haiku's and Sonnet's brackets retire more
+instructions (the streamed split's per-line work) but take fewer cycles. Rust, for reference: roman
+0.467G cycles and 10 MB, topo 0.263G cycles and 43 MB, lru 48 MB, brackets 26 MB. Haiku's calc stays
+about 1.8x Rust's cycles (0.27G against 0.15G): its tokenizer allocates a piece and grows a list per
+token.
+
+Tried and not kept:
+- **The skip after a while loop's `i += 1` that ends a pass.** Haiku's calc tokenizer: -4.3%
+  instructions, -6% cycles. Opus's wordfreq: +4.4% instructions, +17% cycles. Taken out.
+- **Calc's tokens as views of the line, and a reserve(32) in its tokenizer** (by hand in the C):
+  0.782G -> 0.529G instructions together. The views need escape analysis through a struct move and
+  `&var` callees. A capacity learned from earlier calls gave half of the reserve's gain, or -3% when it
+  shrinks at return so memory is never worse.
+- **vu_scan_lim off for short texts (< 48 bytes):** calc +2% cycles.
+- **A branchless two-byte prelude for the skip:** more instructions (0.555G against 0.529G).
+
+Attacks:
+- **Round 1.** tests/targeted/5970_lines_nested_trunc_solo.vu: the nested truncate, with 0, 1 and
+  9,000 lines, with and without the trailing newline, an else that stops the rewrite, and the
+  solo and parallel forms with 1 and 8 threads. 5971_split_gap_stream.vu: statements between that print and declare, a break, the
+  text changed after the loop, a body or gap that names the text, the list used after (these not
+  streamed), whitespace splits of a call's text. 5972_scan_skip_else.vu:
+  runs of 0 to 40 skippable bytes at every alignment, elif chains, a return from a branch, a
+  `continue` before the if, a loop that only counts. 5973_call_text_lines_stream.vu: header and rows,
+  and truncate-then-walk, over a call's text (empty, header only, trailing newlines, 5,000 rows).
+  All against Python, try.sh clean (ASan/UBSan, C audit). Found my own mistakes only: a wrapped loop
+  nests (pipe around elem), so the first matcher missed it, and Opus's nested truncate wasn't matched.
+  Both are fixed above.
+- **Round 2.** 3,000 random strings (brackets, the skipped byte, two-byte UTF-8) through two
+  else-placed skips, against Python, with 1 and 8 threads and under try.sh. Found nothing.
+- **Round 3 (an independent review).** Found one bug. sps_inline runs before types are known, and its only
+  guard against a split that isn't Str's was "no top-level fn split". So `h.split(" ")`, with `split` a
+  struct field holding a function or an interface's method in an impl block, was moved below the
+  statements after it, and its effects ran after theirs (the build this branch started from printed
+  `split called / gap / 2`, this one `gap / split called / 2`). lfl_inline and hdr_inline had the same
+  gap before this branch, but they don't move a split past other statements. Now the program is checked
+  once (split_user_any, c5_build.vu): a function, method, interface function, struct field or enum
+  variant named split anywhere in it, modules included, turns off lfl, hdr, stx, sps and spl
+  (g.split_user). Tests: 5974_split_field_fn_order.vu and 5975_split_method_order.vu (the split
+  stops the program, and so does the statement after it: the split's message must come first). Both
+  fail on the previous commit. bench/llm, bench/lib and bench/workloads declare no split, so the table
+  is unchanged (re-measured).
+
+Suites: run_quick (597, scan, split, lines, stream) 123/123, targeted 2174/2174 (after round 3), TSan (run_mt.sh, clang) 136/136. The full gate was not run here (the machine was shared).
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 

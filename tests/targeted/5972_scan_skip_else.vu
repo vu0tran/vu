@@ -1,0 +1,60 @@
+# attack: a range loop's 16-byte skip placed in an else added to the body's last if (the passes that fall through) instead of at the top of every pass: runs of 0 to 40 skippable bytes at every alignment, at the text's start and end, an elif chain, a return from a branch, a continue before the if, a statement before the if, a loop that only counts (left at the top), a bracket checker
+# expect: output -485912 350287549 23001 3196
+fn check(line: Str) -> Int:
+  var stack: [Byte] = []
+  for i in 0..line.len:
+    let c = line[i]
+    if c == '(' or c == '[':
+      stack.push(c)
+    elif c == ')' or c == ']':
+      if stack.len == 0: return 0 - i - 1
+      let o = stack.pop()
+      if (c == ')' and o != '(') or (c == ']' and o != '['): return 0 - i - 1
+  return stack.len
+
+fn mixed(s: Str) -> Int:
+  var w = 0
+  for i in 0..s.len:
+    if s[i] == '.': continue
+    w = (w * 7 + i) % 1000003
+    if s[i] == 'x':
+      w += 11
+    elif s[i] == 'y':
+      w += 13
+  return w
+
+fn count(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == 'x': n += i
+  return n
+
+fn digits(s: Str) -> Int:
+  var v = 0
+  for i in 0..s.len:
+    if s[i] >= '0' and s[i] <= '9':
+      v = (v * 10 + int(s[i]) - 48) % 1000000007
+    elif s[i] == '#':
+      return v + 1
+  return v
+
+fn main():
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  for k in 0..41:
+    for p in 0..17:
+      var s = ""
+      for q in 0..p: s += "([" if q % 3 == 0 else "a"
+      for q in 0..k: s += " "
+      s += "])x"
+      for q in 0..k: s += "b"
+      s += ")(" if k % 2 == 0 else "y9"
+      for q in 0..(k * 7) % 19: s += "."
+      if k % 5 == 4: s += "#7"
+      a += check(s) * (k + 1)
+      b = (b + mixed(s)) % 1000000007
+      c += count(s)
+      d = (d + digits(s)) % 1000000007
+  print("{a} {b} {c} {d}")

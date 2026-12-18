@@ -410,6 +410,8 @@ static inline int vu_red_enter(void) { return vu_red_deep_fb++; }
 static inline void vu_red_leave(int *was) { vu_red_deep_fb = *was; }
 static inline void vu_find_hit(int64_t *best, int64_t c) { if (c < *best) *best = c; }
 static inline bool vu_in_lib(void) { return true; }
+/* (whether a loop starting now would run on this thread alone, vu_par_solo below: always, here) */
+static inline bool vu_par_solo(void) { return true; }
 #endif
 #if defined(VU_PAR) && !defined(_OPENMP)
 /* A parallel unordered loop's chunk catches a panic on its thread (vu_ap_one): the pool then runs the
@@ -6977,6 +6979,11 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }
+/* Whether a pipeline starting now would run its chunks on this thread alone (one thread, VU_THREADS=1,
+   or inside another parallel loop): a loop over a split that a pipeline would walk as a list then
+   walks the split itself, with no list (spl_solo in c5_build.vu). Either answer is sound: it only
+   picks which of two equivalent loops runs. */
+static inline bool vu_par_solo(void) { return vu_red_nch(0, 2) <= 1; }
 /* A site's chunks: the answer for no pass or one in place, the rest out of line. All of it inlined made
    every function with a parallel sum, map or pipeline too big to be inlined where it's called:
    bench/mem/rays' nearest(), 40 spheres a call, never split, 1.08G cycles against 0.88G without. */
