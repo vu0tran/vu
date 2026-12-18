@@ -1335,7 +1335,6 @@ fn composite(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
   let k = g.tk[u]
   if k == tc.TY_STRUCT:
     let fields = tc.tlist(g, u)
-    let other = g.tk[t] == tc.TY_NAMED and g.opkg[g.ta[t]] != pi
     if els.len == 0: return t
     let keyed = tk(g, pi, els[0]) == ast.N_KEYVALUE
     if keyed:
@@ -1348,14 +1347,14 @@ fn composite(var g: tc.Prog, fs: Fs, var v: V, n: Int, t: Int) -> Int:
         if fo < 0 or not (fo in fields): return nope(&v, "unknown field")
         if fo in seen: return nope(&v, "duplicate field")
         seen[fo] = true
-        if other and not exported(g.oname[fo]): return nope(&v, "unexported field")
+        if g.opkg[fo] != pi and not exported(g.oname[fo]): return nope(&v, "unexported field")
         let fot = tc.obj_type(&g, fs, fo)
         if not elem(&g, fs, &v, nb(g, pi, e), fot): return 0
       return t
     if els.len != fields.len: return nope(&v, "struct literal count")
     for i in 0..els.len:
       if tk(g, pi, els[i]) == ast.N_KEYVALUE: return nope(&v, "mixed struct literal")
-      if other and not exported(g.oname[fields[i]]): return nope(&v, "unexported field")
+      if g.opkg[fields[i]] != pi and not exported(g.oname[fields[i]]): return nope(&v, "unexported field")
       let fot = tc.obj_type(&g, fs, fields[i])
       if not elem(&g, fs, &v, els[i], fot): return 0
     return t
@@ -2574,7 +2573,7 @@ fn shape_diff(a: Shape, b: Shape) -> [Int]:
 
 # File fi of target package pi changed from what last built as diff (shape_diff's pairs) says, its
 # declarations starting at starts: "" when the package certainly still compiles for it
-fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [Int]) -> Str:
+fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [Int], tests: [Bool]) -> Str:
   if not tc.plain_file(&g, fs, pi, fi): return "a dot import, cgo, or an import vgolint can't load"
   if g.pk[pi].t.k.len > 4000000: return "too large"
   let root = g.pk[pi].roots[fi]
@@ -2585,6 +2584,26 @@ fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [In
   if decls.len != starts.len: return "declarations differ from the tokens'"
   for j in 0..decls.len:
     if g.pk[pi].t.pos[decls[j]] != starts[j]: return "declaration positions differ"
+  # (a non-test file is checked here with the package's _test.go files, which the plain package
+  # (go build) doesn't have: no name a test file declares may appear in a changed body, and no test
+  # file may declare a method (an interface could be satisfied only with it))
+  var tnames: {Str: Bool} = {}
+  let plain = fi < tests.len and not tests[fi]
+  if plain:
+    for tf in 0..tests.len:
+      if not tests[tf] or tf >= g.pk[pi].roots.len: continue
+      let es = ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].roots[tf]])
+      for e in es:
+        let k = g.pk[pi].t.k[e]
+        if k == ast.N_FUNCDECL:
+          if g.pk[pi].t.a[e] >= 0: return "a method in a _test.go file"
+          tnames[g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[e]]] + ""] = true
+        elif k == ast.N_GENDECL:
+          for sp in ast.items(g.pk[pi].t, g.pk[pi].t.a[e]):
+            let sk = g.pk[pi].t.k[sp]
+            if sk == ast.N_TYPESPEC: tnames[g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.a[sp]]] + ""] = true
+            elif sk == ast.N_VALUESPEC:
+              for vid in ast.items(g.pk[pi].t, g.pk[pi].t.a[sp]): tnames[g.pk[pi].t.names[g.pk[pi].t.s[vid]] + ""] = true
   var x = 0
   while x + 1 < diff.len:
     let d = decls[diff[x]]
@@ -2599,6 +2618,11 @@ fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [In
     # (a body of under 20000 nodes, each type in it under 64 KB: a stack frame under 1 GB)
     let bd = g.pk[pi].t.d[d]
     if count_nodes(g, pi, bd) > 20000: return "{nm}: a large body"
+    if tnames.len > 0:
+      let lo = g.pk[pi].t.pos[d]
+      let hi = g.pk[pi].t.end[d]
+      for n in 1..g.pk[pi].t.k.len:
+        if g.pk[pi].t.file[n] == fi and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.pos[n] >= lo and g.pk[pi].t.pos[n] < hi and g.pk[pi].t.s[n] >= 0 and g.pk[pi].t.names[g.pk[pi].t.s[n]] in tnames: return "{nm}: a name a _test.go file declares"
     let why = verify_func(&g, fs, pi, d)
     if why.len > 0: return "{nm}: {why}"
     if refs_package(&g, fs, pi, g.pk[pi].t.d[d]) and named_elsewhere(g, pi, id) and init_refs(&g, pi): return "{nm}: may join an initialization cycle"
@@ -2682,9 +2706,10 @@ fn refs_package(var g: tc.Prog, fs: Fs, pi: Int, b: Int) -> Bool:
 # Whether an identifier other than id, anywhere in package pi, has id's name (a function or method
 # no one names can't be in an initialization cycle)
 fn named_elsewhere(g: tc.Prog, pi: Int, id: Int) -> Bool:
-  let s = g.pk[pi].t.s[id]
+  # (by text: a name's number differs between files, ast.append doesn't intern them again)
+  let nm = g.pk[pi].t.names[g.pk[pi].t.s[id]]
   for n in 1..g.pk[pi].t.k.len:
-    if n != id and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.s[n] == s: return true
+    if n != id and g.pk[pi].t.k[n] == ast.N_IDENT and g.pk[pi].t.s[n] >= 0 and g.pk[pi].t.names[g.pk[pi].t.s[n]] == nm: return true
   return false
 
 # Whether a package-level variable's initializer of package pi refers to a variable or function (or

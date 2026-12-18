@@ -1,0 +1,12 @@
+package p
+
+import "example.com/fastforeignelided/sub"
+
+// MS is exported.
+type MS sub.S
+
+// Target is exported.
+func Target() MS {
+	m := map[int]MS{1: {1, 2}}
+	return m[1]
+}

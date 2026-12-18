@@ -2706,6 +2706,11 @@ fn stmt(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int):
     var ta = -1
     if g.pk[pi].t.k[guard] == ast.N_ASSIGN:
       sym = ast.item(g.pk[pi].t, g.pk[pi].t.a[guard], 0)
+      # (`switch &a := x.(type)`: go/parser takes it, the compiler doesn't: the go command answers, as
+      # for an undefined name)
+      if g.pk[pi].t.k[sym] != ast.N_IDENT:
+        if g.pk[pi].target and plain_file(&g, fs, pi, fi): g.pk[pi].undef.push(sym)
+        sym = -1
       ta = resolve_unparen(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[guard], 0))
     else: ta = resolve_unparen(g, pi, g.pk[pi].t.a[guard])
     var yt = 0

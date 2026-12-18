@@ -9,6 +9,7 @@
 # go.work that don't parse, a bad GOFLAGS, no module, GOPATH mode, no go command). Each case also runs
 # with the result cache (a fresh one: cold, then warm); a case with a _prime/ folder is first linted
 # (cached) as _prime/ has it, then as the case has it, in the same folder: an edit after a clean run.
+# A file NAME.symlink becomes a symbolic link NAME to the path it holds.
 # Needs go on PATH, pkg-config and a C compiler.
 cd "$(dirname "$0")"
 V=${1:?usage: gocases.sh VGOLINT [CASE...]}; shift
@@ -19,7 +20,9 @@ pass=0; fail=0
 # copy CASE TO [SUB]: the case's files (or its SUB folder's) into TO, NAME.go.in as NAME.go
 copy() {
   (cd "$1/$3" && find . -type f ! -name out.want ! -name args ! -name env ! -path './_prime/*') | while read -r f; do
-    t="$2/${f%.in}"; mkdir -p "$(dirname "$t")"; cp "$1/$3/$f" "$t"
+    t="$2/${f%.in}"; mkdir -p "$(dirname "$t")"
+    # (NAME.symlink: a symbolic link NAME to the path the file holds)
+    case "$f" in *.symlink) ln -s "$(cat "$1/$3/$f")" "${t%.symlink}";; *) cp "$1/$3/$f" "$t";; esac
   done
 }
 for d in "${cases[@]}"; do

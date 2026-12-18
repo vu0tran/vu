@@ -936,6 +936,9 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 
 ## Not done
 
+- A package with a file nested over 3000 levels deep (brackets, or about 60000 operators in one
+  statement) isn't linted: a warning says so, and the go command still builds it (golangci-lint
+  lints it). Packages nested over 120 levels are linted on the main thread, whose stack is 256 MB.
 - The optional linters before nestif in the alphabet that aren't listed under Coverage.
 - The long tail (nestif .. zerologlint), where it differs from golangci-lint 2.14.0:
   - unqueryvet's `check-n1`, `check-sql-injection` and `check-tx-leaks` (off by default):
