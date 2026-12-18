@@ -1,4 +1,4 @@
-# unused (honnef.co/go/tools/unused v0.6.1 with golangci-lint's default options): a graph of what
+# unused (honnef.co/go/tools/unused v0.8.1, with golangci-lint's six settings): a graph of what
 # uses what in one package, rooted at exported names, init, main and the like; what isn't reached
 # is reported, except what belongs to something already reported (fields of an unused type...).
 
@@ -6,6 +6,10 @@ import ast
 import tc
 import pkg
 import scan
+import fparse
+import gofmt
+import sc_g3
+import sc_g4
 from scan import T_DEFINE, K_CONST, K_TYPE, K_VAR, K_IMPORT
 
 type U:
@@ -19,6 +23,19 @@ type U:
   pkgmain: Bool
   lines: [[Int]]
   test: [Bool]
+  # the options golangci-lint passes (unused.Options; ExportedIsUsed is always true)
+  fwau: Bool = true      # field-writes-are-uses
+  psar: Bool = false     # post-statements-are-reads
+  efau: Bool = true      # exported-fields-are-used
+  pau: Bool = true       # parameters-are-used
+  lvau: Bool = true      # local-variables-are-used
+  giu: Bool = true       # generated-is-used
+  # parameters of function types that declare no function (a type, a field, an interface method):
+  # vgolint's checker makes no objects for them; [identifier, owner] (parameters-are-used off)
+  ph: [[Int]] = []
+  ph_seen: {Int: Bool} = {}
+  ign_lines: {Str: Bool} = {}
+  ign_files: {Int: Bool} = {}
 
 fn ident_obj(g: tc.Prog, pi: Int, n: Int) -> Int:
   if n <= 0 or n >= g.pk[pi].use.len: return -1
@@ -92,15 +109,33 @@ fn read(var g: tc.Prog, fs: Fs, var u: U, n: Int, byo: Int):
     let ct = tc.core(&g, fs, t)
     let elts = ast.items(g.pk[pi].t, g.pk[pi].t.b[n])
     if ct > 0 and g.tk[ct] == tc.TY_STRUCT:
-      if elts.len > 0 and g.pk[pi].t.k[elts[0]] != ast.N_KEYVALUE:
+      let unkeyed = elts.len > 0 and g.pk[pi].t.k[elts[0]] != ast.N_KEYVALUE
+      if u.fwau and unkeyed:
         for f in tc.tlist(g, ct): use(g, &u, f, byo)
-    for e in elts: read(&g, fs, &u, e, byo)
+      if u.fwau or unkeyed:
+        for e in elts: read(&g, fs, &u, e, byo)
+      else:
+        for e in elts:
+          write_(&g, fs, &u, g.pk[pi].t.a[e], byo)
+          read(&g, fs, &u, g.pk[pi].t.b[e], byo)
+    else:
+      for e in elts: read(&g, fs, &u, e, byo)
   elif k == ast.N_FUNCLIT:
     read(&g, fs, &u, g.pk[pi].t.a[n], byo)
     block(&g, fs, &u, g.pk[pi].t.b[n], byo)
   elif k == ast.N_FUNCTYPE:
     read_fields(&g, fs, &u, g.pk[pi].t.a[n], byo)
-    read_fields(&g, fs, &u, g.pk[pi].t.b[n], byo)
+    if u.pau: read_fields(&g, fs, &u, g.pk[pi].t.b[n], byo)
+    elif g.pk[pi].t.b[n] >= 0:
+      for f in ast.items(g.pk[pi].t, g.pk[pi].t.b[n]):
+        if g.pk[pi].t.a[f] < 0: continue
+        for id in ast.items(g.pk[pi].t, g.pk[pi].t.a[f]):
+          if ident_obj(g, pi, id) >= 0 or id in u.ph_seen: continue
+          if g.pk[pi].t.names[g.pk[pi].t.s[id]] == "_": continue
+          u.ph_seen[id] = true
+          var ow = -1
+          if byo >= 0 and mine(g, u, byo): ow = g.oorig[byo]
+          u.ph.push([id, ow])
     read_fields(&g, fs, &u, g.pk[pi].t.c[n], byo)
   elif k == ast.N_STRUCTTYPE:
     for f in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
@@ -230,7 +265,11 @@ fn write_(var g: tc.Prog, fs: Fs, var u: U, n: Int, byo: Int):
   elif k == ast.N_INDEX:
     read(&g, fs, &u, g.pk[pi].t.a[n], byo)
     read(&g, fs, &u, g.pk[pi].t.b[n], byo)
-  elif k == ast.N_SELECTOR: read_selector(&g, fs, &u, n, byo)
+  elif k == ast.N_SELECTOR:
+    if u.fwau: read_selector(&g, fs, &u, n, byo)
+    else:
+      read(&g, fs, &u, g.pk[pi].t.a[n], byo)
+      write_(&g, fs, &u, g.pk[pi].t.b[n], byo)
   elif k == ast.N_STAR: read(&g, fs, &u, g.pk[pi].t.a[n], byo)
   elif k == ast.N_PAREN: write_(&g, fs, &u, g.pk[pi].t.a[n], byo)
 
@@ -266,7 +305,9 @@ fn stmt(var g: tc.Prog, fs: Fs, var u: U, n0: Int, byo: Int):
     read(&g, fs, &u, g.pk[pi].t.b[n], byo)
     block(&g, fs, &u, g.pk[pi].t.c[n], byo)
     stmt(&g, fs, &u, g.pk[pi].t.d[n], byo)
-  elif k == ast.N_INCDEC: write_(&g, fs, &u, g.pk[pi].t.a[n], byo)
+  elif k == ast.N_INCDEC:
+    if u.psar: read(&g, fs, &u, g.pk[pi].t.a[n], byo)
+    write_(&g, fs, &u, g.pk[pi].t.a[n], byo)
   elif k == ast.N_RANGE:
     write_(&g, fs, &u, g.pk[pi].t.a[n], byo)
     write_(&g, fs, &u, g.pk[pi].t.b[n], byo)
@@ -390,8 +431,14 @@ fn named_type(var g: tc.Prog, fs: Fs, var u: U, typ: Int, spec: Int):
     read(&g, fs, &u, spec, typ)
     return
   let st = g.pk[pi].ety[spec]
+  var host = false
   for f in ast.items(g.pk[pi].t, g.pk[pi].t.a[spec]):
     let names = g.pk[pi].t.a[f]
+    # (6.6) a field of type structs.HostLayout (or an alias of it) uses all the fields, recursively
+    let ft0 = g.pk[pi].ety[g.pk[pi].t.b[f]]
+    if ft0 > 0 and g.tk[ft0] == tc.TY_NAMED:
+      let fo0 = g.ta[ft0]
+      if g.oname[fo0] == "HostLayout" and g.opkg[fo0] >= 0 and g.pk[g.opkg[fo0]].path == "structs": host = true
     if names < 0:
       let fo = embedded_field(&g, fs, &u, g.pk[pi].t.b[f], typ)
       if fo < 0: continue
@@ -399,7 +446,7 @@ fn named_type(var g: tc.Prog, fs: Fs, var u: U, typ: Int, spec: Int):
       var seen: {Int: Bool} = {}
       seen[st] = true
       let fot = tc.obj_type(&g, fs, fo)
-      if has_exported_field(&g, fs, fot, &seen): use(g, &u, fo, typ)
+      if u.efau and has_exported_field(&g, fs, fot, &seen): use(g, &u, fo, typ)
     else:
       for id in ast.items(g.pk[pi].t, names):
         let o = ident_obj(g, pi, id)
@@ -411,6 +458,9 @@ fn named_type(var g: tc.Prog, fs: Fs, var u: U, typ: Int, spec: Int):
         if o >= 0:
           let ot = tc.obj_type(&g, fs, o)
           if is_nocopy(&g, fs, ot): use(g, &u, o, typ)
+  if host:
+    let tt = tc.obj_type(&g, fs, typ)
+    use_all_fields(&g, fs, &u, tt, typ, 0)
 
 fn has_exported_field(var g: tc.Prog, fs: Fs, t0: Int, var seen: {Int: Bool}) -> Bool:
   let t1 = tc.deref(&g, fs, t0)
@@ -547,6 +597,7 @@ fn process_named(var g: tc.Prog, fs: Fs, var u: U, o: Int):
     if ims.len == 0: continue
     var sels: [[Int]] = []
     var ok = true
+    var un = Un({}, [])
     for m in ims:
       let mnm = g.oname[m]
       var hit = -1
@@ -556,12 +607,20 @@ fn process_named(var g: tc.Prog, fs: Fs, var u: U, o: Int):
       if hit < 0:
         ok = false
         break
-      if ms[hit][1] != tc.obj_type(&g, fs, m):
+      let mty = tc.obj_type(&g, fs, m)
+      if ms[hit][1] != mty and not unify(&g, fs, &un, ms[hit][1], mty, 0):
         ok = false
         break
       var e: [Int] = []
       for x in ms[hit]: e.push(x)
       sels.push(e)
+    if ok:
+      # satisfiesConstraint for each binding (best effort, as staticcheck's)
+      var tps: [Int] = []
+      for tp in un.slot: tps.push(tp)
+      for tp in tps:
+        let b = un.slots[un.slot[tp]]
+        if b > 0 and not satisfies(&g, fs, b, tp): ok = false
     if ok:
       for e in sels: read_selection(g, &u, e, o)
 
@@ -625,8 +684,8 @@ fn kind_name(g: tc.Prog, o: Int) -> Str:
     return "var"
   return "identifier"
 
-fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue]):
-  var u = U(pi, {}, {}, {}, {}, [], [], g.pk[pi].name == "main", [], [])
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], opts: [Bool]):
+  var u = U(pi, {}, {}, {}, {}, [], [], g.pk[pi].name == "main", [], [], opts[0], opts[1], opts[2], opts[3], opts[4], opts[5])
   for l in p.lines:
     var c: [Int] = []
     for x in l: c.push(x)
@@ -656,6 +715,14 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue]):
       decl_obj.push(o)
   var locals: [Int] = []
   for x in g.locals: locals.push(x)
+  # the parameters seeScope leaves unused when parameters-are-used is off (their identifiers)
+  var params: {Int: Bool} = {}
+  if not u.pau:
+    for nd in 0..g.pk[pi].t.k.len:
+      if g.pk[pi].t.k[nd] != ast.N_FUNCTYPE or g.pk[pi].t.b[nd] < 0: continue
+      for f in ast.items(g.pk[pi].t, g.pk[pi].t.b[nd]):
+        if g.pk[pi].t.a[f] < 0: continue
+        for id in ast.items(g.pk[pi].t, g.pk[pi].t.a[f]): params[id] = true
   for lo in locals:
     if g.opkg[lo] != pi: continue
     let id = g.onode[lo]
@@ -671,15 +738,18 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue]):
         hit = mid
         a = mid + 1
       else: b = mid - 1
-    if hit >= 0 and decl_file[hit] == fi and pos < decl_hi[hit]:
+    # (go/types never declares a blank local in a scope, so seeScope never sees it; a blank parameter
+    # is seen from the signature)
+    if hit >= 0 and decl_file[hit] == fi and pos < decl_hi[hit] and (g.oname[lo] != "_" or id in params):
       see(g, &u, lo, decl_obj[hit])
-      if g.ok[lo] == tc.O_VAR: use(g, &u, lo, decl_obj[hit])
+      if g.ok[lo] == tc.O_VAR and u.lvau and not (id in params): use(g, &u, lo, decl_obj[hit])
   # objects in generated files are used
   var gen_objs: [Int] = []
   for o in u.nodes:
     let fi = g.ofile[o]
     if fi >= 0 and fi < p.hgen.len and p.hgen[fi]: gen_objs.push(o)
-  for o in gen_objs: use(g, &u, o, -1)
+  if u.giu:
+    for o in gen_objs: use(g, &u, o, -1)
   # (1.8) symbols linked with //go:linkname (any comment of the file), (1.6) functions exported to
   # cgo (a //go:cgo_export_ line in the declaration's doc comment)
   for fi in 0..p.comments.len:
@@ -700,6 +770,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue]):
           if g.pk[pi].t.k[d] == ast.N_FUNCDECL: use(g, &u, ident_obj(g, pi, g.pk[pi].t.b[d]), -1)
           break
       j += 3
+  ignored(&g, fs, &u, p)
   # methods used through exported names and interfaces
   var named: [Int] = []
   for o in u.named: named.push(o)
@@ -713,12 +784,258 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue]):
     if o in seen: continue
     if o in u.owns:
       for y in u.owns[o]: quieten(u, y, &q)
+  var is_local: {Int: Bool} = {}
+  for x in g.locals:
+    if g.opkg[x] == pi: is_local[g.oorig[x]] = true
+  var late_fi: [Int] = []
+  var late_pos: [Int] = []
+  var late_msg: [Str] = []
+  var late_key: [Str] = []
+  var sc = scopes_of(g, pi)
+  # golangci-lint drops an unused object when a used one has the same file, line and name
+  var used_key: {Str: Bool} = {}
+  for o in all:
+    if not (o in seen) or g.onode[o] < 0: continue
+    let uid = g.onode[o]
+    let ufi = g.pk[pi].t.file[uid]
+    used_key["{ufi}:{pkg.line_of(u.lines[ufi], g.pk[pi].t.pos[uid])}:{g.oname[o]}"] = true
   for o in all:
     if o in seen or o in q: continue
+    if g.onode[o] >= 0:
+      let kid = g.onode[o]
+      let kfi = g.pk[pi].t.file[kid]
+      if "{kfi}:{pkg.line_of(u.lines[kfi], g.pk[pi].t.pos[kid])}:{g.oname[o]}" in used_key: continue
     let kn = kind_name(g, o)
     if kn == "type param" or kn == "identifier": continue
     let id = g.onode[o]
     if id < 0: continue
     let fi = g.pk[pi].t.file[id]
     let msg = kn + " " + obj_name(&g, fs, o) + " is unused"
+    if o in is_local:
+      late_fi.push(fi)
+      late_pos.push(g.pk[pi].t.pos[id])
+      late_msg.push(msg)
+      late_key.push(scope_key(g, pi, &sc, o, id, fi))
+      continue
     issues.push(pkg.Issue(fi, g.pk[pi].t.pos[id], "unused", msg, 1))
+  for e in u.ph:
+    let id = e[0]
+    # quiet when its owner is unused or quiet itself
+    if e[1] >= 0 and (not (e[1] in seen) or e[1] in q): continue
+    let fi = g.pk[pi].t.file[id]
+    if u.giu and fi < p.hgen.len and p.hgen[fi]: continue
+    let line = pkg.line_of(u.lines[fi], g.pk[pi].t.pos[id])
+    let nm = g.pk[pi].t.names[g.pk[pi].t.s[id]] + ""
+    if fi in u.ign_files or "{fi}:{line}" in u.ign_lines or "{fi}:{line}:{nm}" in used_key: continue
+    late_fi.push(fi)
+    late_pos.push(g.pk[pi].t.pos[id])
+    late_msg.push("var " + nm + " is unused")
+    late_key.push(scope_key(g, pi, &sc, -1, id, fi))
+  # staticcheck makes a local's node when it sees the local's scope (the names in order), and
+  # golangci-lint's uniq-by-line and max-same-issues keep the first issues in that order
+  var ord: [Int] = []
+  for i in 0..late_fi.len: ord.push(i)
+  ord.sort(by: fn(a, b) => late_key[a] < late_key[b])
+  for i in ord: issues.push(pkg.Issue(late_fi[i], late_pos[i], "unused", late_msg[i] + "", 1))
+
+# ---- //lint:ignore U1000 and //lint:file-ignore U1000
+
+# lint.ParseDirectives: the directives of each comment group associated (ast.NewCommentMap) with a
+# node; the objects on that node's first line, or in that file, are used
+fn ignored(var g: tc.Prog, fs: Fs, var u: U, p: pkg.Pkg):
+  let pi = u.pi
+  var lines: {Str: Bool} = {}
+  var files: {Int: Bool} = {}
+  for fi in 0..p.srcs.len:
+    if fi >= g.pk[pi].roots.len or p.srcs[fi].find("//lint:") < 0: continue
+    var err = ""
+    let ft = fparse.parse(p.srcs[fi], &err)
+    if err != "": continue
+    let assoc = gofmt.comment_map(ft)
+    for i in 0..ft.comments.len:
+      let a = assoc[i]
+      if a < 0: continue
+      let gr = ft.comments[i]
+      if ft.a[gr] < 0: continue
+      for cm in ft.ls[ft.a[gr]]:
+        let text = ft.s[cm] + ""
+        if not text.startswith("//lint:"): continue
+        let fields = text[7..text.len].split(" ")
+        if fields.len < 2 or not ("U1000" in fields[1].split(",")): continue
+        if fields[0] == "ignore": lines["{fi}:{pkg.line_of(u.lines[fi], fparse.npos(ft, a) - 1)}"] = true
+        elif fields[0] == "file-ignore": files[fi] = true
+  for k in lines: u.ign_lines[k] = true
+  for k in files: u.ign_files[k] = true
+  if lines.len == 0 and files.len == 0: return
+  var objs: [Int] = []
+  for o in u.nodes: objs.push(o)
+  for o in objs:
+    let id = g.onode[o]
+    if id < 0: continue
+    let fi = g.pk[pi].t.file[id]
+    if not (fi in files) and not ("{fi}:{pkg.line_of(u.lines[fi], g.pk[pi].t.pos[id])}" in lines): continue
+    use(g, &u, o, -1)
+    if g.ok[o] != tc.O_TYPE: continue
+    let ot = tc.obj_type(&g, fs, o)
+    if ot <= 0: continue
+    let d = g.odecl[o]
+    let alias = d >= 0 and g.pk[pi].t.k[d] == ast.N_TYPESPEC and g.pk[pi].t.f[d] == 1
+    if alias and g.tk[ot] == tc.TY_NAMED and (g.opkg[g.ta[ot]] != pi): continue
+    if g.tk[ot] == tc.TY_NAMED:
+      for m in tc.methods_of(&g, fs, g.ta[ot]): use(g, &u, m, -1)
+    let ut = tc.under(&g, fs, ot)
+    if ut > 0 and g.tk[ut] == tc.TY_STRUCT:
+      for f in tc.tlist(g, ut): use(g, &u, f, -1)
+
+# ---- typeutil.Unify (staticcheck's), for interfaces with type parameters
+
+type Un:
+  slot: {Int: Int}   # type parameter -> its binding's slot
+  slots: [Int]       # slot -> the bound type (0: unbound)
+
+fn un_slot(var un: Un, tp: Int) -> Int:
+  if tp in un.slot: return un.slot[tp]
+  un.slots.push(0)
+  un.slot[tp] = un.slots.len - 1
+  return un.slots.len - 1
+
+fn has_tparam_slot(g: tc.Prog, un: Un, t: Int, s: Int, depth: Int) -> Bool:
+  if t <= 0 or depth > 20: return false
+  let k = g.tk[t]
+  if k == tc.TY_TPARAM: return un.slot.get(t, -1) == s
+  if k == tc.TY_BASIC: return false
+  if k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_ARRAY or k == tc.TY_CHAN: return has_tparam_slot(g, un, g.ta[t], s, depth + 1)
+  if k == tc.TY_MAP or k == tc.TY_FUNC: return has_tparam_slot(g, un, g.ta[t], s, depth + 1) or has_tparam_slot(g, un, g.tb[t], s, depth + 1)
+  if k == tc.TY_TUPLE or k == tc.TY_NAMED:
+    for x in tc.tlist(g, t):
+      if has_tparam_slot(g, un, x, s, depth + 1): return true
+  return false
+
+fn unify(var g: tc.Prog, fs: Fs, var un: Un, x0: Int, y0: Int, depth: Int) -> Bool:
+  var x = x0
+  var y = y0
+  if x <= 0 or y <= 0 or depth > 100: return false
+  let tpx = g.tk[x] == tc.TY_TPARAM
+  let tpy = g.tk[y] == tc.TY_TPARAM
+  if tpx or tpy:
+    if x == y: return true
+    var bx = -1
+    var yb = -1
+    if tpx: bx = un_slot(&un, x)
+    if tpy: yb = un_slot(&un, y)
+    if bx >= 0 and yb >= 0 and un.slots[bx] == 0 and un.slots[yb] == 0:
+      un.slot[x] = yb
+      return true
+    if bx >= 0 and un.slots[bx] != 0: x = un.slots[bx]
+    if yb >= 0 and un.slots[yb] != 0: y = un.slots[yb]
+    if bx >= 0 and un.slots[bx] == 0:
+      if has_tparam_slot(g, un, y, bx, 0): return false
+      un.slots[bx] = y
+      return true
+    if yb >= 0 and un.slots[yb] == 0:
+      if has_tparam_slot(g, un, x, yb, 0): return false
+      un.slots[yb] = x
+      return true
+    return unify(&g, fs, &un, x, y, depth + 1)
+  if x == y: return true
+  let k = g.tk[x]
+  if k != g.tk[y]: return false
+  if k == tc.TY_BASIC: return false
+  if k == tc.TY_ARRAY: return g.tb[x] == g.tb[y] and unify(&g, fs, &un, g.ta[x], g.ta[y], depth + 1)
+  if k == tc.TY_CHAN: return g.tb[x] == g.tb[y] and unify(&g, fs, &un, g.ta[x], g.ta[y], depth + 1)
+  if k == tc.TY_PTR or k == tc.TY_SLICE: return unify(&g, fs, &un, g.ta[x], g.ta[y], depth + 1)
+  if k == tc.TY_MAP: return unify(&g, fs, &un, g.ta[x], g.ta[y], depth + 1) and unify(&g, fs, &un, g.tb[x], g.tb[y], depth + 1)
+  if k == tc.TY_IFACE: return sc_g4.iface_all(&g, fs, x).len == sc_g4.iface_all(&g, fs, y).len
+  if k == tc.TY_NAMED:
+    if g.ta[x] != g.ta[y]: return false
+    let xa = tc.tlist(g, x)
+    let ya = tc.tlist(g, y)
+    if xa.len != ya.len: return false
+    for i in 0..xa.len:
+      if not unify(&g, fs, &un, xa[i], ya[i], depth + 1): return false
+    return true
+  if k == tc.TY_FUNC:
+    if tc.is_variadic(g, x) != tc.is_variadic(g, y): return false
+    return unify(&g, fs, &un, g.ta[x], g.ta[y], depth + 1) and unify(&g, fs, &un, g.tb[x], g.tb[y], depth + 1)
+  if k == tc.TY_TUPLE:
+    let xa = tc.tlist(g, x)
+    let ya = tc.tlist(g, y)
+    if xa.len != ya.len: return false
+    for i in 0..xa.len:
+      if not unify(&g, fs, &un, xa[i], ya[i], depth + 1): return false
+    return true
+  if k == tc.TY_STRUCT: return sc_g4.identical(&g, fs, x, y, 0)
+  return false
+
+# types.Satisfies(t, tp's constraint), approximately: the constraint's methods and its type terms
+# (vgolint's types don't keep ~, so a term matches the type or its underlying type)
+fn satisfies(var g: tc.Prog, fs: Fs, t: Int, tp: Int) -> Bool:
+  let c = g.tb[tp]
+  if c <= 0: return true
+  let cu = tc.under(&g, fs, c)
+  if cu > 0 and g.tk[cu] == tc.TY_UNION:
+    let tu0 = tc.under(&g, fs, t)
+    for term in tc.tlist(g, cu):
+      if term == t or term == tu0: return true
+    return false
+  if cu <= 0 or g.tk[cu] != tc.TY_IFACE: return true
+  if not sc_g3.implements(&g, fs, t, cu): return false
+  let emb = g.tb[cu]
+  if emb <= 0: return true
+  for e in tc.tlist(g, emb):
+    var terms: [Int] = [e]
+    if g.tk[e] == tc.TY_UNION: terms = tc.tlist(g, e)
+    else:
+      let eu = tc.under(&g, fs, e)
+      if eu > 0 and g.tk[eu] == tc.TY_IFACE:
+        if e > 0 and g.tk[e] == tc.TY_NAMED and g.oname[g.ta[e]] == "comparable" and g.opkg[g.ta[e]] < 0: continue
+        if not sc_g3.implements(&g, fs, t, eu): return false
+        continue
+    var hit = false
+    let tu = tc.under(&g, fs, t)
+    for term in terms:
+      if term == t or term == tu: hit = true
+    if not hit: return false
+  return true
+
+# ---- the order staticcheck makes locals' nodes in
+
+type Scopes:
+  file: [Int]
+  lo: [Int]
+  hi: [Int]
+
+# The nodes go/types gives a scope: a function (its signature and its body), a block that isn't a
+# function's body, if, for, range, switch, type switch, select and their clauses
+fn scopes_of(g: tc.Prog, pi: Int) -> Scopes:
+  var sc = Scopes([], [], [])
+  var body: {Int: Bool} = {}
+  let t = g.pk[pi].t
+  for n in 0..t.k.len:
+    let k = t.k[n]
+    if k == ast.N_FUNCDECL and t.d[n] >= 0: body[t.d[n]] = true
+    elif k == ast.N_FUNCLIT and t.b[n] >= 0: body[t.b[n]] = true
+  for n in 0..t.k.len:
+    let k = t.k[n]
+    if k == ast.N_FUNCDECL or k == ast.N_FUNCLIT or k == ast.N_IF or k == ast.N_FOR or k == ast.N_RANGE or k == ast.N_SWITCH or k == ast.N_TYPESWITCH or k == ast.N_SELECT or k == ast.N_CASE or k == ast.N_COMM or (k == ast.N_BLOCK and not (n in body)):
+      sc.file.push(t.file[n])
+      sc.lo.push(t.pos[n])
+      sc.hi.push(t.end[n])
+  return sc
+
+fn pad(x: Int) -> Str:
+  var s = "{x}"
+  while s.len < 12: s = "0" + s
+  return s
+
+# file, the start of the innermost scope holding the object (a type switch's implicit object: its
+# clause), its name
+fn scope_key(g: tc.Prog, pi: Int, var sc: Scopes, o: Int, id: Int, fi: Int) -> Str:
+  var pos = g.pk[pi].t.pos[id]
+  if o >= 0:
+    let d = g.odecl[o]
+    if d >= 0 and g.pk[pi].t.k[d] == ast.N_CASE: pos = g.pk[pi].t.pos[d]
+  var best = -1
+  for i in 0..sc.lo.len:
+    if sc.file[i] == fi and sc.lo[i] <= pos and pos < sc.hi[i] and sc.lo[i] > best: best = sc.lo[i]
+  return pad(fi) + pad(best) + g.pk[pi].t.names[g.pk[pi].t.s[id]]

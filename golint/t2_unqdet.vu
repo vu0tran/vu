@@ -1,0 +1,867 @@
+# unqueryvet's three file-level detectors (MirrexOne/unqueryvet v1.5.4, internal/analyzer):
+# check-n1 (n1detector.go), check-sql-injection (sqli_scanner.go), check-tx-leaks
+# (tx_leak_detector.go). They run on each ast.File before the file's other nodes, in that order.
+# All three walk the syntax as ast.Inspect does (resolve.kids); the SQL injection scanner reads
+# types.Info when golangci-lint loaded types, else go/parser's ast.Ident.Obj (p.pobj).
+
+import ast
+import pkg
+import tc
+import vet
+import t2
+import resolve
+import gossa
+import sc_g1
+from scan import T_ADD, T_STRING, K_CONST
+
+# ast.Inspect's order from root, not descending below nodes of the kinds in stop
+fn pre(t: ast.Ast, root: Int, stop: [Int]) -> [Int]:
+  var out: [Int] = []
+  if root <= 0: return out
+  var stack = [root]
+  while stack.len > 0:
+    let n = stack.pop()
+    let k = t.k[n]
+    if k != ast.N_LIST:
+      out.push(n)
+      if k in stop: continue
+    let ks = resolve.kids(t, n)
+    var i = ks.len - 1
+    while i >= 0:
+      stack.push(ks[i])
+      i -= 1
+  return out
+
+fn kk(g: tc.Prog, pi: Int, n: Int) -> Int:
+  if n <= 0: return 0
+  return g.pk[pi].t.k[n]
+
+fn nm(g: tc.Prog, pi: Int, n: Int) -> Str:
+  return g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
+
+fn its(g: tc.Prog, pi: Int, l: Int) -> [Int]:
+  return t2.items(g, pi, l)
+
+fn method_name(g: tc.Prog, pi: Int, call: Int) -> Str:
+  let fun = g.pk[pi].t.a[call]
+  let k = kk(g, pi, fun)
+  if k == ast.N_SELECTOR: return nm(g, pi, g.pk[pi].t.b[fun])
+  if k == ast.N_IDENT: return nm(g, pi, fun)
+  return ""
+
+# fun.Sel.Name of a call through a selector, else ""
+fn sel_of(g: tc.Prog, pi: Int, call: Int) -> Str:
+  let fun = g.pk[pi].t.a[call]
+  if kk(g, pi, fun) != ast.N_SELECTOR: return ""
+  return nm(g, pi, g.pk[pi].t.b[fun])
+
+# the identifier name of sel.X of a call through a selector, else ""
+fn recv_ident(g: tc.Prog, pi: Int, call: Int) -> Str:
+  let fun = g.pk[pi].t.a[call]
+  if kk(g, pi, fun) != ast.N_SELECTOR: return ""
+  let x = g.pk[pi].t.a[fun]
+  if kk(g, pi, x) != ast.N_IDENT: return ""
+  return nm(g, pi, x)
+
+fn is_str_lit(g: tc.Prog, pi: Int, e: Int) -> Bool:
+  return kk(g, pi, e) == ast.N_BASICLIT and g.pk[pi].t.f[e] == T_STRING
+
+fn has(xs: [Str], s: Str) -> Bool:
+  return s in xs
+
+fn contains_any(s: Str, pats: [Str]) -> Bool:
+  for p in pats:
+    if s.find(p) >= 0: return true
+  return false
+
+fn report(g: tc.Prog, pi: Int, var out: [pkg.Issue], n: Int, msg: Str):
+  t2.issue(g, pi, &out, n, g.pk[pi].t.pos[n], "unqueryvet", msg)
+
+# ---- check-n1
+
+fn n1_query() -> [Str]:
+  return ["Query", "QueryRow", "Exec", "ExecContext", "QueryContext", "QueryRowContext", "QueryRowx", "Queryx", "SelectContext", "GetContext", "NamedQuery", "NamedQueryContext", "NamedExec", "NamedExecContext", "Select", "Get", "Find", "First", "Where", "Raw"]
+
+fn n1_orm() -> [Str]:
+  return ["Preload", "Association", "Related", "Model", "Table", "Joins", "InnerJoins", "Pluck", "Count", "Take", "Last", "Scan", "Row", "Rows", "NewSelect", "NewInsert", "NewUpdate", "NewDelete", "Column", "ColumnExpr", "Relation", "Only", "OnlyX", "AllX", "FirstX", "One", "OneP", "AllP", "Exists", "ExistsP", "SendBatch"]
+
+fn n1_tx() -> [Str]:
+  return ["Begin", "BeginTx", "BeginTxx", "Transaction", "WithContext", "RunInTransaction", "Tx", "NewTx"]
+
+fn might_be_query(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  let x = recv_ident(g, pi, call)
+  if x == "": return false
+  let name = x.lower()
+  return name == "db" or name == "conn" or name == "tx" or name.find("database") >= 0 or name.find("repo") >= 0 or name.find("store") >= 0
+
+fn is_repo_call(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  let x = recv_ident(g, pi, call)
+  if x == "": return false
+  return contains_any(x.lower(), ["repo", "repository", "store", "dao", "service", "handler", "manager", "provider", "client"])
+
+fn n1_report(g: tc.Prog, pi: Int, var out: [pkg.Issue], call: Int, sev: Str, msg: Str, sug: Str):
+  var m = msg
+  if sug != "": m += "\n  Suggestion: " + sug
+  report(g, pi, &out, call, "[" + sev + "] " + m)
+
+fn n1_check(g: tc.Prog, pi: Int, var out: [pkg.Issue], body: Int, lt: Str):
+  let t = g.pk[pi].t
+  for n in pre(t, body, [ast.N_FOR, ast.N_RANGE]):
+    if t.k[n] != ast.N_CALL: continue
+    let m = method_name(g, pi, n)
+    if m == "": continue
+    if has(n1_query(), m):
+      var hit = false
+      for a in its(g, pi, t.b[n]):
+        if is_str_lit(g, pi, a):
+          let v = nm(g, pi, a).upper()
+          if v.find("SELECT") >= 0 or v.find("INSERT") >= 0 or v.find("UPDATE") >= 0 or v.find("DELETE") >= 0:
+            hit = true
+            break
+      if not hit: hit = might_be_query(g, pi, n)
+      if hit:
+        var s = ""
+        if lt == "range": s = "Consider using a batch query with IN clause or JOIN"
+        elif lt == "for": s = "Consider collecting IDs first, then executing a single query with IN clause"
+        var sug = ""
+        if lt == "range": sug = "Collect all IDs before the loop, then use a single query with IN clause:\n  ids := make([]int, 0, len(items))\n  for _, item := range items {{ ids = append(ids, item.ID) }}\n  db.Query(\"SELECT * FROM table WHERE id IN (?)\", ids)"
+        else: sug = "Consider using batch query with IN clause or JOIN instead of querying in each iteration"
+        n1_report(g, pi, &out, n, "critical", "potential N+1 query: " + m + "() called inside loop - " + s, sug)
+      continue
+    if has(n1_orm(), m):
+      if m == "Preload" or m == "Association" or m == "Related" or m == "Relation":
+        n1_report(g, pi, &out, n, "high", "ORM relation loading inside loop: " + m + "() - this causes N+1 queries", "Use eager loading (Preload) before the loop, or fetch all related data in a single query with JOIN")
+      elif has(["Find", "First", "Take", "Last", "One", "All", "Only", "Scan"], m) and might_be_query(g, pi, n):
+        n1_report(g, pi, &out, n, "high", "ORM query execution inside loop: " + m + "() - potential N+1 problem", "Collect IDs first, then use WHERE IN clause or batch loading")
+      continue
+    if has(n1_tx(), m):
+      n1_report(g, pi, &out, n, "medium", "transaction started inside loop - consider batching operations", "Move transaction outside the loop and batch operations, or use a single transaction for all iterations")
+      continue
+    if contains_any(m.lower(), ["get", "fetch", "find", "load", "query", "select", "retrieve", "lookup", "read", "search"]) and is_repo_call(g, pi, n):
+      n1_report(g, pi, &out, n, "medium", "potential N+1: function " + m + "() called inside loop may execute database query", "Review this function - if it executes a query, consider batch loading or caching")
+
+fn n1(g: tc.Prog, pi: Int, root: Int, var out: [pkg.Issue]):
+  let t = g.pk[pi].t
+  for n in pre(t, root, []):
+    let k = t.k[n]
+    if k == ast.N_FOR and t.d[n] > 0: n1_check(g, pi, &out, t.d[n], "for")
+    elif k == ast.N_RANGE and t.d[n] > 0: n1_check(g, pi, &out, t.d[n], "range")
+
+# ---- check-sql-injection
+
+type Sq:
+  pi: Int
+  types: Bool
+  selpar: {Int: Int}    # a selector's Sel identifier -> the selector
+
+fn sq_query() -> [Str]:
+  return ["Query", "QueryRow", "Exec", "ExecContext", "QueryContext", "QueryRowContext", "Prepare", "PrepareContext", "QueryRowx", "Queryx", "MustExec", "NamedExec", "NamedQuery", "NamedExecContext", "NamedQueryContext", "Get", "Select", "GetContext", "SelectContext", "Raw", "Where", "Having", "Order", "Group", "Joins", "NewRaw", "ColumnExpr", "WhereOr", "SendBatch"]
+
+fn sq_orm() -> [Str]:
+  return ["Raw", "Exec", "Where", "Or", "Not", "Having", "Order", "Group", "Joins", "NewRaw", "WhereOr", "ColumnExpr", "TableExpr"]
+
+fn tainted_name(name: Str) -> Bool:
+  return contains_any(name.lower(), ["user", "input", "param", "query", "search", "filter", "id", "name", "email", "password", "username", "request", "body", "form", "data", "value", "arg", "args", "term", "keyword", "text", "content"])
+
+# getIdent: an identifier, or a selector's Sel
+fn get_ident(g: tc.Prog, pi: Int, e: Int) -> Int:
+  let k = kk(g, pi, e)
+  if k == ast.N_IDENT: return e
+  if k == ast.N_SELECTOR: return g.pk[pi].t.b[e]
+  return -1
+
+# types.Info.ObjectOf(id)
+fn object_of(g: tc.Prog, s: Sq, id: Int) -> Int:
+  let pi = s.pi
+  if id in s.selpar:
+    let o = g.pk[pi].sobj.get(s.selpar[id], -1)
+    if o >= 0: return o
+  if id >= g.pk[pi].use.len: return -1
+  return g.pk[pi].use[id]
+
+# ast.Ident.Obj of kind ast.Con: its ValueSpec, else -1
+fn con_spec(g: tc.Prog, pi: Int, p: pkg.Pkg, w: vet.Walk, id: Int) -> Int:
+  if kk(g, pi, id) != ast.N_IDENT or id >= p.pobj.len: return -1
+  let o = p.pobj[id]
+  if o < 0: return -1
+  let d = p.pdecl[o]
+  if d <= 0 or g.pk[pi].t.k[d] != ast.N_VALUESPEC: return -1
+  let gd = w.parent[d] if d < w.parent.len else -1
+  if gd <= 0 or g.pk[pi].t.k[gd] != ast.N_GENDECL or g.pk[pi].t.f[gd] != K_CONST: return -1
+  return d
+
+fn has_obj(p: pkg.Pkg, id: Int) -> Bool:
+  return id < p.pobj.len and p.pobj[id] >= 0
+
+fn is_constant(g: tc.Prog, s: Sq, p: pkg.Pkg, w: vet.Walk, e: Int) -> Bool:
+  let pi = s.pi
+  if e <= 0: return false
+  if s.types:
+    let id = get_ident(g, pi, e)
+    if id > 0:
+      let o = object_of(g, s, id)
+      if o >= 0: return g.ok[o] == tc.O_CONST
+  return con_spec(g, pi, p, w, e) > 0
+
+fn exact_string(var g: tc.Prog, fs: Fs, o: Int) -> Str:
+  let c = tc.obj_const(&g, fs, o)
+  if c.k == 2: return sc_g1.go_quote(c.s)
+  if c.k == 1: return "{c.i}"
+  if c.k == 4: return "true" if c.i != 0 else "false"
+  if c.k == 3: return c.s + ""
+  return ""
+
+# getConstantValue; ok false when there is none
+fn const_value(var g: tc.Prog, fs: Fs, s: Sq, p: pkg.Pkg, w: vet.Walk, e: Int, var ok: Bool) -> Str:
+  let pi = s.pi
+  ok = false
+  if e <= 0: return ""
+  if s.types:
+    let id = get_ident(g, pi, e)
+    if id > 0:
+      let o = object_of(g, s, id)
+      if o >= 0 and g.ok[o] == tc.O_CONST:
+        let v = exact_string(&g, fs, o)
+        ok = true
+        if v.len >= 2 and v.startswith("\"") and v.endswith("\""): return v[1..v.len - 1]
+        if v == "\"": return ""
+        return v
+  let d = con_spec(g, pi, p, w, e)
+  if d <= 0: return ""
+  let name = nm(g, pi, e)
+  let names = its(g, pi, g.pk[pi].t.a[d])
+  let vals = its(g, pi, g.pk[pi].t.c[d])
+  for i in 0..names.len:
+    if nm(g, pi, names[i]) == name and i < vals.len:
+      if is_str_lit(g, pi, vals[i]):
+        let v = nm(g, pi, vals[i])
+        ok = true
+        if v.startswith("\"") and v.endswith("\"") and v.len >= 2: return v[1..v.len - 1]
+        if v == "\"": return ""
+        return v
+  return ""
+
+fn is_word(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+# `(\?|\$\d+|:\w+|@\w+)`
+fn has_placeholder(v: Str) -> Bool:
+  for i in 0..v.len:
+    let c = v[i]
+    if c == '?': return true
+    if i + 1 < v.len:
+      let d = v[i + 1]
+      if c == '$' and d >= '0' and d <= '9': return true
+      if (c == ':' or c == '@') and is_word(d): return true
+  return false
+
+fn is_go_ws(b: Byte) -> Bool:
+  return b == ' ' or b == '\t' or b == '\n' or b == 12 or b == '\r'
+
+# `(?i)(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE)\s+` on the upper-cased value
+fn sql_like(v0: Str) -> Bool:
+  let v = v0.upper()
+  for kw in ["SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNCATE"]:
+    var from = 0
+    while true:
+      let i = v.find(kw, from)
+      if i < 0: break
+      let j = i + kw.len
+      if j < v.len and is_go_ws(v[j]): return true
+      from = i + 1
+  return false
+
+fn is_stmt_method(var g: tc.Prog, fs: Fs, s: Sq, call: Int) -> Bool:
+  let pi = s.pi
+  let fun = g.pk[pi].t.a[call]
+  if kk(g, pi, fun) != ast.N_SELECTOR: return false
+  if s.types:
+    let o = object_of(g, s, g.pk[pi].t.b[fun])
+    if o < 0 or g.ok[o] != tc.O_FUNC: return false
+    let rt = gossa.method_recv_type(&g, fs, o)
+    if rt <= 0: return false
+    let r = tc.type_str(&g, fs, rt, "")
+    return r.find("sql.Stmt") >= 0 or r.find("sqlx.Stmt") >= 0 or r.find("NamedStmt") >= 0
+  let x = g.pk[pi].t.a[fun]
+  if kk(g, pi, x) == ast.N_IDENT: return nm(g, pi, x).lower().find("stmt") >= 0
+  return false
+
+fn query_idx(m: Str) -> Int:
+  return 1 if m.endswith("Context") else 0
+
+fn is_parameterized(var g: tc.Prog, fs: Fs, s: Sq, p: pkg.Pkg, w: vet.Walk, call: Int) -> Bool:
+  let pi = s.pi
+  let qi = query_idx(method_name(g, pi, call))
+  let args = its(g, pi, g.pk[pi].t.b[call])
+  if args.len <= qi + 1: return false
+  let a = args[qi]
+  var q = ""
+  if is_str_lit(g, pi, a): q = nm(g, pi, a)
+  else:
+    var ok = false
+    let v = const_value(&g, fs, s, p, w, a, &ok)
+    if ok: q = v
+  if q == "": return false
+  return has_placeholder(q)
+
+fn is_query_string(var g: tc.Prog, fs: Fs, s: Sq, p: pkg.Pkg, w: vet.Walk, e: Int) -> Bool:
+  let pi = s.pi
+  var v = ""
+  if is_str_lit(g, pi, e): v = nm(g, pi, e)
+  else:
+    var ok = false
+    let cv = const_value(&g, fs, s, p, w, e, &ok)
+    if ok: v = cv
+  if v == "": return false
+  return sql_like(v)
+
+fn contains_string_var(g: tc.Prog, s: Sq, p: pkg.Pkg, w: vet.Walk, e: Int) -> Bool:
+  let t = g.pk[s.pi].t
+  for n in pre(t, e, [ast.N_CALL]):
+    let k = t.k[n]
+    if k == ast.N_IDENT:
+      if is_constant(g, s, p, w, n): continue
+      if has_obj(p, n): return true
+    elif k == ast.N_CALL: return true
+  return false
+
+fn contains_tainted(g: tc.Prog, s: Sq, p: pkg.Pkg, w: vet.Walk, e: Int) -> Bool:
+  let t = g.pk[s.pi].t
+  for n in pre(t, e, []):
+    if t.k[n] == ast.N_IDENT and tainted_name(nm(g, s.pi, n)) and not is_constant(g, s, p, w, n): return true
+  return false
+
+fn dangerous_format(g: tc.Prog, pi: Int, call: Int) -> Bool:
+  let x = recv_ident(g, pi, call)
+  let f = sel_of(g, pi, call)
+  if x == "fmt": return has(["Sprintf", "Fprintf", "Printf", "Errorf", "Sscanf"], f)
+  if x == "strings": return has(["Join", "Replace", "ReplaceAll", "Builder"], f)
+  if x == "strconv": return has(["Itoa", "FormatInt"], f)
+  return false
+
+fn sq_report(g: tc.Prog, pi: Int, var out: [pkg.Issue], n: Int, sev: Str, msg: Str, sug: Str, fix: Str):
+  var m = msg
+  if sug != "": m += "\n  Suggestion: " + sug
+  if fix != "": m += "\n  Fix: " + fix
+  report(g, pi, &out, n, "[" + sev + "] " + m)
+
+fn sprintf_fix(m: Str) -> Str:
+  return "Replace fmt.Sprintf with parameterized query:\n  Before: db." + m + "(fmt.Sprintf(\"SELECT * FROM users WHERE id = %d\", id))\n  After:  db." + m + "(\"SELECT * FROM users WHERE id = ?\", id)"
+
+fn sq_call(var g: tc.Prog, fs: Fs, s: Sq, p: pkg.Pkg, w: vet.Walk, call: Int, var out: [pkg.Issue]):
+  let pi = s.pi
+  let m = method_name(g, pi, call)
+  let orm = has(sq_orm(), m)
+  if not has(sq_query(), m) and not orm: return
+  if is_stmt_method(&g, fs, s, call): return
+  if is_parameterized(&g, fs, s, p, w, call): return
+  let qi = query_idx(m)
+  let args = its(g, pi, g.pk[pi].t.b[call])
+  if args.len <= qi: return
+  let a = args[qi]
+  let ak = kk(g, pi, a)
+  if ak == ast.N_CALL:
+    if dangerous_format(g, pi, a):
+      let fargs = its(g, pi, g.pk[pi].t.b[a])
+      var user = false
+      if fargs.len >= 2:
+        for i in 1..fargs.len:
+          if kk(g, pi, fargs[i]) != ast.N_BASICLIT:
+            if is_constant(g, s, p, w, fargs[i]): continue
+            user = true
+            break
+      if user:
+        sq_report(g, pi, &out, call, "critical", "SQL INJECTION: fmt.Sprintf with user input passed to " + m + "()", "Use parameterized queries with placeholders (?, $1, :name)", sprintf_fix(m))
+      else:
+        sq_report(g, pi, &out, call, "high", "potential SQL injection: fmt.Sprintf result passed to " + m + "() - use parameterized queries", "Replace fmt.Sprintf with parameterized query using placeholders", sprintf_fix(m))
+      return
+    if has(["Param", "Query", "PostForm", "FormValue", "QueryParam", "Params", "GetQuery", "DefaultQuery", "BodyParser", "Bind", "BindJSON", "ShouldBind", "URLParam", "Vars"], sel_of(g, pi, a)):
+      sq_report(g, pi, &out, call, "critical", "SQL INJECTION: HTTP input directly used in " + m + "()", "Never use HTTP input directly in SQL - always use parameterized queries", "")
+      return
+  if ak == ast.N_BINARY and g.pk[pi].t.f[a] == T_ADD:
+    if contains_tainted(g, s, p, w, a):
+      sq_report(g, pi, &out, call, "critical", "SQL INJECTION: string concatenation with user input in " + m + "()", "Use parameterized queries instead of string concatenation", "Replace: db." + m + "(\"SELECT * FROM users WHERE id = \" + id)\nWith: db." + m + "(\"SELECT * FROM users WHERE id = ?\", id)")
+      return
+    if contains_string_var(g, s, p, w, a):
+      sq_report(g, pi, &out, call, "high", "potential SQL injection: string concatenation in " + m + "()", "Use parameterized queries instead of string concatenation", "")
+      return
+  let id = get_ident(g, pi, a)
+  if id > 0:
+    let name = nm(g, pi, id)
+    if tainted_name(name) and not is_constant(g, s, p, w, a):
+      sq_report(g, pi, &out, call, "high", "SQL INJECTION: potentially tainted variable '" + name + "' used in " + m + " ()", "Validate and sanitize '" + name + "' or use parameterized queries", "")
+      return
+    let ln = name.lower()
+    if (ln.find("query") >= 0 or ln.find("sql") >= 0 or ln.find("stmt") >= 0) and not is_constant(g, s, p, w, a):
+      sq_report(g, pi, &out, call, "medium", "review SQL query in " + m + "(): ensure '" + name + "' is not built with user input", "Audit the construction of '" + name + "' to ensure it doesn't contain user input", "")
+      return
+  if orm and args.len > 0:
+    let f = args[0]
+    if kk(g, pi, f) != ast.N_BASICLIT:
+      let fid = get_ident(g, pi, f)
+      if fid > 0 and tainted_name(nm(g, pi, fid)) and not is_constant(g, s, p, w, f):
+        sq_report(g, pi, &out, call, "high", "SQL INJECTION risk: " + m + "() with potentially tainted variable", "Use parameterized syntax: db." + m + "(\"field = ?\", value)", "")
+
+fn sqli(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, w: vet.Walk, types: Bool, root: Int, var out: [pkg.Issue]):
+  let nodes = pre(g.pk[pi].t, root, [])
+  var sp: {Int: Int} = {}
+  for n in nodes:
+    if g.pk[pi].t.k[n] == ast.N_SELECTOR: sp[g.pk[pi].t.b[n]] = n
+  let s = Sq(pi, types, sp)
+  for n in nodes:
+    let k = g.pk[pi].t.k[n]
+    if k == ast.N_CALL: sq_call(&g, fs, s, p, w, n, &out)
+    elif k == ast.N_BINARY and g.pk[pi].t.f[n] == T_ADD:
+      if (is_query_string(&g, fs, s, p, w, g.pk[pi].t.a[n]) or is_query_string(&g, fs, s, p, w, g.pk[pi].t.b[n])) and contains_string_var(g, s, p, w, n):
+        report(g, pi, &out, n, "[medium] potential SQL injection: string concatenation with SQL keywords - use parameterized queries")
+
+# ---- check-tx-leaks
+
+type St:
+  name: Str
+  pos: Int
+  node: Int
+  scope: Int
+  commit: Bool = false
+  rollback: Bool = false
+  dfr: Bool = false
+  dcommit: Bool = false
+  returned: Bool = false
+  rclosure: Bool = false
+  callback: Bool = false
+  passed: Bool = false
+  sent: Bool = false
+  instruct: Bool = false
+  incoll: Bool = false
+  goroutine: Bool = false
+  shadowed: Bool = false
+  panicp: Bool = false
+  fatalp: Bool = false
+  early: Bool = false
+  cond: Bool = false
+  inswitch: Bool = false
+  inselect: Bool = false
+  inloop: Bool = false
+  reassigned: Bool = false
+  cignored: Bool = false
+  rignored: Bool = false
+  deferloop: Bool = false
+
+type Tx:
+  pi: Int
+  sts: [St]
+  scopes: {Str: [Int]}
+
+fn tx_begin() -> [Str]:
+  return ["Begin", "BeginTx", "BeginTxx", "Beginx", "MustBegin", "MustBeginTx", "BeginFunc", "RunInTx", "Tx", "NewTx"]
+
+fn tx_callback() -> [Str]:
+  return ["Transaction", "RunInTransaction", "BeginFunc", "BeginTxFunc", "RunInTx", "WithTx", "InTransaction", "Transactional", "ExecTx", "DoInTx"]
+
+fn is_begin_call(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  return kk(g, pi, n) == ast.N_CALL and has(tx_begin(), sel_of(g, pi, n))
+
+# marks of markAllStatesWithName
+const M_CALLBACK = 1
+const M_COMMIT = 2
+const M_DCOMMIT = 3
+const M_ROLLBACK = 4
+const M_DROLLBACK = 5
+const M_DEFER = 6
+const M_RETURNED = 7
+const M_RCLOSURE = 8
+const M_PASSED = 9
+const M_INSTRUCT = 10
+const M_INCOLL = 11
+const M_SENT = 12
+const M_GOROUTINE = 13
+const M_REASSIGNED = 14
+const M_CIGNORED = 15
+const M_RIGNORED = 16
+const M_DEFERLOOP = 17
+
+fn mark(var x: Tx, name: Str, m: Int):
+  for i in 0..x.sts.len:
+    if x.sts[i].name != name: continue
+    if m == M_CALLBACK: x.sts[i].callback = true
+    elif m == M_COMMIT: x.sts[i].commit = true
+    elif m == M_DCOMMIT:
+      x.sts[i].commit = true
+      x.sts[i].dcommit = true
+    elif m == M_ROLLBACK: x.sts[i].rollback = true
+    elif m == M_DROLLBACK:
+      x.sts[i].rollback = true
+      x.sts[i].dfr = true
+    elif m == M_DEFER: x.sts[i].dfr = true
+    elif m == M_RETURNED: x.sts[i].returned = true
+    elif m == M_RCLOSURE: x.sts[i].rclosure = true
+    elif m == M_PASSED: x.sts[i].passed = true
+    elif m == M_INSTRUCT: x.sts[i].instruct = true
+    elif m == M_INCOLL: x.sts[i].incoll = true
+    elif m == M_SENT: x.sts[i].sent = true
+    elif m == M_GOROUTINE: x.sts[i].goroutine = true
+    elif m == M_REASSIGNED: x.sts[i].reassigned = true
+    elif m == M_CIGNORED: x.sts[i].cignored = true
+    elif m == M_RIGNORED: x.sts[i].rignored = true
+    elif m == M_DEFERLOOP: x.sts[i].deferloop = true
+
+# the identifier name of x or of &x (any unary operator), else ""
+fn ident_or_unary(g: tc.Prog, pi: Int, e: Int) -> Str:
+  let k = kk(g, pi, e)
+  if k == ast.N_IDENT: return nm(g, pi, e)
+  if k == ast.N_UNARY and kk(g, pi, g.pk[pi].t.a[e]) == ast.N_IDENT: return nm(g, pi, g.pk[pi].t.a[e])
+  return ""
+
+fn process_assign(g: tc.Prog, var x: Tx, n: Int, depth: Int):
+  let pi = x.pi
+  let lhs = its(g, pi, g.pk[pi].t.a[n])
+  let rhs = its(g, pi, g.pk[pi].t.b[n])
+  for i in 0..rhs.len:
+    let c = rhs[i]
+    if not is_begin_call(g, pi, c): continue
+    if has(tx_callback(), sel_of(g, pi, c)): continue
+    if i >= lhs.len or kk(g, pi, lhs[i]) != ast.N_IDENT: continue
+    let name = nm(g, pi, lhs[i])
+    if name == "err" or name == "_": continue
+    if name in x.scopes:
+      var ess: [Int] = []
+      for e0 in x.scopes[name]: ess.push(e0)
+      for es in ess:
+        if es < depth:
+          for j in 0..x.sts.len:
+            if x.sts[j].name == name and x.sts[j].scope == es:
+              x.sts[j].shadowed = true
+              break
+      x.scopes[name].push(depth)
+    else: x.scopes[name] = [depth]
+    # (a state per name, scope and position: a second Begin into the same at one position replaces it)
+    var dup = -1
+    for j in 0..x.sts.len:
+      if x.sts[j].name == name and x.sts[j].scope == depth and x.sts[j].pos == g.pk[pi].t.pos[n]: dup = j
+    if dup >= 0: x.sts[dup] = St(name, g.pk[pi].t.pos[n], n, depth)
+    else: x.sts.push(St(name, g.pk[pi].t.pos[n], n, depth))
+
+# findBeginsRecursive
+fn find_begins(g: tc.Prog, var x: Tx, n: Int, depth: Int):
+  if n <= 0: return
+  let t = g.pk[x.pi].t
+  let k = t.k[n]
+  if k == ast.N_LIST:
+    for c in ast.items(t, n): find_begins(g, &x, c, depth)
+    return
+  if k == ast.N_BLOCK:
+    for s in ast.items(t, t.a[n]): find_begins(g, &x, s, depth + 1)
+    return
+  if k == ast.N_IF:
+    if t.a[n] > 0: find_begins(g, &x, t.a[n], depth)
+    find_begins(g, &x, t.c[n], depth + 1)
+    if t.d[n] > 0: find_begins(g, &x, t.d[n], depth + 1)
+    return
+  if k == ast.N_FOR:
+    if t.a[n] > 0: find_begins(g, &x, t.a[n], depth)
+    find_begins(g, &x, t.d[n], depth + 1)
+    return
+  if k == ast.N_RANGE:
+    find_begins(g, &x, t.d[n], depth + 1)
+    return
+  if k == ast.N_ASSIGN: process_assign(g, &x, n, depth)
+  # a switch's, type switch's or select's clauses are in a BlockStmt
+  var body = -1
+  if k == ast.N_SWITCH or k == ast.N_TYPESWITCH: body = t.c[n]
+  elif k == ast.N_SELECT: body = t.a[n]
+  for c in resolve.kids(t, n):
+    if body > 0 and t.k[body] == ast.N_LIST and c in ast.items(t, body): find_begins(g, &x, c, depth + 1)
+    else: find_begins(g, &x, c, depth)
+
+fn is_test_fn(g: tc.Prog, pi: Int, fd: Int) -> Bool:
+  let name = nm(g, pi, g.pk[pi].t.b[fd])
+  if name.startswith("Example"): return true
+  if not (name.startswith("Test") or name.startswith("Benchmark") or name.startswith("Fuzz")): return false
+  let s = first_param_testing(g, pi, fd)
+  if s == "": return false
+  if name.startswith("Test"): return s == "T"
+  if name.startswith("Benchmark"): return s == "B"
+  return s == "F"
+
+# the Sel of a first parameter typed *testing.X, else ""
+fn first_param_testing(g: tc.Prog, pi: Int, fd: Int) -> Str:
+  let t = g.pk[pi].t
+  let ft = t.c[fd]
+  if ft <= 0 or t.b[ft] <= 0: return ""
+  let ps = its(g, pi, t.b[ft])
+  if ps.len == 0: return ""
+  let ty = t.b[ps[0]]
+  if kk(g, pi, ty) != ast.N_STAR: return ""
+  let se = t.a[ty]
+  if kk(g, pi, se) != ast.N_SELECTOR: return ""
+  if kk(g, pi, t.a[se]) != ast.N_IDENT or nm(g, pi, t.a[se]) != "testing": return ""
+  return nm(g, pi, t.b[se])
+
+fn has_commit_in(g: tc.Prog, pi: Int, n: Int) -> Bool:
+  let t = g.pk[pi].t
+  for c in pre(t, n, []):
+    if t.k[c] == ast.N_CALL and sel_of(g, pi, c) == "Commit": return true
+  return false
+
+fn cr_call(g: tc.Prog, var x: Tx, call: Int, in_defer: Bool):
+  let pi = x.pi
+  let v = recv_ident(g, pi, call)
+  if v == "": return
+  let m = sel_of(g, pi, call)
+  if m == "Commit": mark(&x, v, M_DCOMMIT if in_defer else M_COMMIT)
+  if m == "Rollback": mark(&x, v, M_DROLLBACK if in_defer else M_ROLLBACK)
+
+fn defer_in_loop(g: tc.Prog, var x: Tx, n: Int, depth: Int):
+  if n <= 0: return
+  let pi = x.pi
+  let t = g.pk[pi].t
+  let k = t.k[n]
+  if k == ast.N_FOR or k == ast.N_RANGE:
+    if t.d[n] > 0:
+      for s in ast.items(t, t.a[t.d[n]]): defer_in_loop(g, &x, s, depth + 1)
+  elif k == ast.N_DEFER:
+    if depth > 0:
+      let call = t.a[n]
+      let m = sel_of(g, pi, call)
+      if m == "Rollback" or m == "Commit":
+        let v = recv_ident(g, pi, call)
+        if v != "": mark(&x, v, M_DEFERLOOP)
+      let fun = t.a[call]
+      if kk(g, pi, fun) == ast.N_FUNCLIT:
+        for c in pre(t, t.b[fun], []):
+          if t.k[c] != ast.N_CALL: continue
+          let m2 = sel_of(g, pi, c)
+          if m2 == "Rollback" or m2 == "Commit":
+            let v = recv_ident(g, pi, c)
+            if v != "": mark(&x, v, M_DEFERLOOP)
+  elif k == ast.N_BLOCK:
+    for s in ast.items(t, t.a[n]): defer_in_loop(g, &x, s, depth)
+  elif k == ast.N_IF:
+    if t.a[n] > 0: defer_in_loop(g, &x, t.a[n], depth)
+    defer_in_loop(g, &x, t.c[n], depth)
+    if t.d[n] > 0: defer_in_loop(g, &x, t.d[n], depth)
+  elif k == ast.N_SWITCH or k == ast.N_TYPESWITCH:
+    for c in ast.items(t, t.c[n]): defer_in_loop(g, &x, c, depth)
+  elif k == ast.N_SELECT:
+    for c in ast.items(t, t.a[n]): defer_in_loop(g, &x, c, depth)
+  elif k == ast.N_CASE or k == ast.N_COMM:
+    for s in ast.items(t, t.b[n]): defer_in_loop(g, &x, s, depth)
+
+fn tx_func(g: tc.Prog, pi: Int, fd: Int, var out: [pkg.Issue]):
+  let t = g.pk[pi].t
+  let body = t.d[fd]
+  var x = Tx(pi, [], {})
+  find_begins(g, &x, body, 0)
+  if x.sts.len == 0: return
+  let nodes = pre(t, body, [])
+  # callback patterns
+  for n in nodes:
+    if t.k[n] != ast.N_CALL or not has(tx_callback(), sel_of(g, pi, n)): continue
+    for a in its(g, pi, t.b[n]):
+      if kk(g, pi, a) != ast.N_FUNCLIT: continue
+      let ft = t.a[a]
+      for f in its(g, pi, t.b[ft]):
+        for id in its(g, pi, t.a[f]): mark(&x, nm(g, pi, id), M_CALLBACK)
+  # Commit and Rollback (not inside go statements)
+  for n in pre(t, body, [ast.N_GO]):
+    let k = t.k[n]
+    if k == ast.N_DEFER:
+      let call = t.a[n]
+      cr_call(g, &x, call, true)
+      let fun = t.a[call]
+      if kk(g, pi, fun) == ast.N_FUNCLIT:
+        for c in pre(t, t.b[fun], []):
+          if t.k[c] == ast.N_CALL: cr_call(g, &x, c, true)
+      for a in its(g, pi, t.b[call]):
+        let v = ident_or_unary(g, pi, a)
+        if v != "": mark(&x, v, M_DEFER)
+    elif k == ast.N_CALL: cr_call(g, &x, n, false)
+  # returned
+  for n in nodes:
+    if t.k[n] != ast.N_RETURN: continue
+    for r in its(g, pi, t.a[n]):
+      let v = ident_or_unary(g, pi, r)
+      if v != "": mark(&x, v, M_RETURNED)
+      elif kk(g, pi, r) == ast.N_FUNCLIT:
+        for c in pre(t, t.b[r], []):
+          if t.k[c] == ast.N_IDENT: mark(&x, nm(g, pi, c), M_RCLOSURE)
+  # passed to functions
+  for n in nodes:
+    if t.k[n] != ast.N_CALL: continue
+    let m = sel_of(g, pi, n)
+    if m == "Commit" or m == "Rollback": continue
+    for a in its(g, pi, t.b[n]):
+      let v = ident_or_unary(g, pi, a)
+      if v != "": mark(&x, v, M_PASSED)
+  # stored in struct fields and collections
+  for n in nodes:
+    if t.k[n] != ast.N_ASSIGN: continue
+    let lhs = its(g, pi, t.a[n])
+    let rhs = its(g, pi, t.b[n])
+    for i in 0..lhs.len:
+      let lk = kk(g, pi, lhs[i])
+      if (lk == ast.N_SELECTOR or lk == ast.N_INDEX) and i < rhs.len and kk(g, pi, rhs[i]) == ast.N_IDENT:
+        mark(&x, nm(g, pi, rhs[i]), M_INSTRUCT if lk == ast.N_SELECTOR else M_INCOLL)
+    for r in rhs:
+      if kk(g, pi, r) == ast.N_CALL and kk(g, pi, t.a[r]) == ast.N_IDENT and nm(g, pi, t.a[r]) == "append":
+        let args = its(g, pi, t.b[r])
+        for j in 1..args.len:
+          if kk(g, pi, args[j]) == ast.N_IDENT: mark(&x, nm(g, pi, args[j]), M_INCOLL)
+  # sent on channels
+  for n in nodes:
+    if t.k[n] != ast.N_SEND: continue
+    let v = ident_or_unary(g, pi, t.b[n])
+    if v != "": mark(&x, v, M_SENT)
+  # captured by goroutines
+  for n in nodes:
+    if t.k[n] != ast.N_GO: continue
+    for c in pre(t, t.a[n], []):
+      if t.k[c] == ast.N_IDENT: mark(&x, nm(g, pi, c), M_GOROUTINE)
+  # panic paths
+  var panics = false
+  for n in nodes:
+    if t.k[n] == ast.N_CALL and kk(g, pi, t.a[n]) == ast.N_IDENT and nm(g, pi, t.a[n]) == "panic": panics = true
+  if panics:
+    for i in 0..x.sts.len:
+      if not x.sts[i].dfr: x.sts[i].panicp = true
+  # early returns
+  var rets: [Int] = []
+  var commits: [Int] = []
+  for n in nodes:
+    if t.k[n] == ast.N_RETURN: rets.push(t.pos[n])
+    elif t.k[n] == ast.N_CALL and sel_of(g, pi, n) == "Commit": commits.push(t.pos[n])
+  for i in 0..x.sts.len:
+    if x.sts[i].dfr: continue
+    for rp in rets:
+      var before = false
+      for cp in commits:
+        if cp < rp:
+          before = true
+          break
+      if rp > x.sts[i].pos and not before:
+        x.sts[i].early = true
+        break
+  # conditional commits
+  for n in nodes:
+    if t.k[n] != ast.N_IF: continue
+    let in_if = has_commit_in(g, pi, t.c[n])
+    let in_else = t.d[n] > 0 and has_commit_in(g, pi, t.d[n])
+    if in_if != in_else:
+      for i in 0..x.sts.len:
+        if x.sts[i].commit and not x.sts[i].dfr: x.sts[i].cond = true
+  # switch and select cases
+  for n in nodes:
+    let k = t.k[n]
+    if k != ast.N_SWITCH and k != ast.N_SELECT: continue
+    var with = 0
+    var total = 0
+    var dflt = false
+    let cl = t.c[n] if k == ast.N_SWITCH else t.a[n]
+    for c in its(g, pi, cl):
+      total += 1
+      if t.a[c] < 0 or t.a[c] == 0: dflt = true
+      var hit = false
+      if k == ast.N_SWITCH: hit = has_commit_in(g, pi, c)
+      else:
+        for s in its(g, pi, t.b[c]):
+          if has_commit_in(g, pi, s): hit = true
+      if hit: with += 1
+    if with > 0 and (with < total or not dflt):
+      for i in 0..x.sts.len:
+        if x.sts[i].commit and not x.sts[i].dfr:
+          if k == ast.N_SWITCH: x.sts[i].inswitch = true
+          else: x.sts[i].inselect = true
+  # os.Exit and log.Fatal*
+  var fatal = false
+  for n in nodes:
+    if t.k[n] != ast.N_CALL: continue
+    let xi = recv_ident(g, pi, n)
+    let m = sel_of(g, pi, n)
+    if (xi == "os" and m == "Exit") or (xi == "log" and m.startswith("Fatal")): fatal = true
+  if fatal:
+    for i in 0..x.sts.len:
+      if not x.sts[i].dfr: x.sts[i].fatalp = true
+  # commits in loops
+  for n in nodes:
+    let k = t.k[n]
+    if (k == ast.N_FOR or k == ast.N_RANGE) and t.d[n] > 0 and has_commit_in(g, pi, t.d[n]):
+      for i in 0..x.sts.len:
+        if x.sts[i].commit and not x.sts[i].dfr: x.sts[i].inloop = true
+  # several Begins into one variable
+  var counts: {Str: Int} = {}
+  var order: [Str] = []
+  for n in nodes:
+    if t.k[n] != ast.N_ASSIGN: continue
+    let lhs = its(g, pi, t.a[n])
+    let rhs = its(g, pi, t.b[n])
+    for i in 0..rhs.len:
+      if is_begin_call(g, pi, rhs[i]) and i < lhs.len and kk(g, pi, lhs[i]) == ast.N_IDENT:
+        let name = nm(g, pi, lhs[i])
+        if name != "err" and name != "_":
+          if not (name in counts):
+            counts[name] = 0
+            order.push(name)
+          counts[name] = counts[name] + 1
+  for name in order:
+    if counts[name] > 1: mark(&x, name, M_REASSIGNED)
+  # Commit and Rollback errors assigned to _
+  for n in nodes:
+    if t.k[n] != ast.N_ASSIGN: continue
+    let lhs = its(g, pi, t.a[n])
+    let rhs = its(g, pi, t.b[n])
+    for i in 0..rhs.len:
+      if kk(g, pi, rhs[i]) != ast.N_CALL: continue
+      let m = sel_of(g, pi, rhs[i])
+      if m != "Commit" and m != "Rollback": continue
+      let v = recv_ident(g, pi, rhs[i])
+      let mk = M_CIGNORED if m == "Commit" else M_RIGNORED
+      if lhs.len == 1 and kk(g, pi, lhs[0]) == ast.N_IDENT and nm(g, pi, lhs[0]) == "_" and v != "": mark(&x, v, mk)
+      if lhs.len > i + 1 and kk(g, pi, lhs[i + 1]) == ast.N_IDENT and nm(g, pi, lhs[i + 1]) == "_" and v != "": mark(&x, v, mk)
+  # defers inside loops
+  for s in ast.items(t, t.a[body]): defer_in_loop(g, &x, s, 0)
+  for st in x.sts: tx_violations(g, pi, st, &out)
+
+fn tx_report(g: tc.Prog, pi: Int, var out: [pkg.Issue], st: St, sev: Str, msg: Str, sug: Str):
+  var m = "[" + sev + "] " + msg
+  if sug != "": m += "\n  Suggestion: " + sug
+  report(g, pi, &out, st.node, m)
+
+fn tx_violations(g: tc.Prog, pi: Int, st: St, var out: [pkg.Issue]):
+  let v = st.name
+  if st.returned or st.rclosure or st.sent or st.callback: return
+  if (st.passed or st.instruct or st.incoll) and st.dfr: return
+  if st.shadowed:
+    tx_report(g, pi, &out, st, "high", "transaction " + v + " is shadowed by another transaction in inner scope", "Use different variable names for nested transactions to avoid shadowing")
+    return
+  if st.goroutine and not st.dfr:
+    tx_report(g, pi, &out, st, "high", "transaction " + v + " is captured by goroutine without defer", "Ensure transaction is properly handled in goroutine with defer Rollback()")
+    return
+  if st.panicp and not st.dfr: tx_report(g, pi, &out, st, "medium", "transaction " + v + " may leak if panic() is called", "Add defer " + v + ".Rollback() to handle panic scenarios")
+  if st.cond and not st.dfr: tx_report(g, pi, &out, st, "medium", "transaction " + v + " Commit() is inside conditional - may not execute", "Ensure Commit() is called on all success paths or use defer pattern")
+  if st.inswitch and not st.dfr: tx_report(g, pi, &out, st, "medium", "transaction " + v + " Commit() is inside switch/case - may not execute in all cases", "Ensure Commit() is called in all switch cases or use defer pattern")
+  if st.inselect and not st.dfr: tx_report(g, pi, &out, st, "medium", "transaction " + v + " Commit() is inside select/case - may not execute in all cases", "Ensure Commit() is called in all select cases or use defer pattern")
+  if st.fatalp and not st.dfr: tx_report(g, pi, &out, st, "high", "transaction " + v + " may leak if os.Exit() or log.Fatal() is called", "Add defer " + v + ".Rollback() to handle fatal exit scenarios (note: defers don't run on os.Exit)")
+  if st.inloop and not st.dfr: tx_report(g, pi, &out, st, "medium", "transaction " + v + " Commit() is inside loop - may not execute if loop doesn't iterate", "Move Commit() outside loop or ensure loop always iterates at least once")
+  if st.reassigned: tx_report(g, pi, &out, st, "high", "transaction variable " + v + " is reassigned - previous transaction may leak", "Commit or Rollback the first transaction before starting a new one, or use different variable names")
+  if st.cignored: tx_report(g, pi, &out, st, "low", "transaction " + v + " Commit() error is ignored with blank identifier", "Handle the Commit() error - if it fails, the transaction is rolled back automatically")
+  if st.dcommit: tx_report(g, pi, &out, st, "medium", "transaction " + v + " uses defer Commit() - this is an antipattern", "Use defer " + v + ".Rollback() and explicit Commit() at the end of the function")
+  if st.rignored: tx_report(g, pi, &out, st, "low", "transaction " + v + " Rollback() error is ignored with blank identifier", "Consider logging Rollback() errors for debugging - silent failures can hide issues")
+  if st.deferloop: tx_report(g, pi, &out, st, "high", "transaction " + v + " has defer inside loop - defers pile up until function returns", "Move transaction handling outside loop or use explicit Rollback()/Commit() in each iteration")
+  if not st.commit and not st.rollback:
+    var msg = "unclosed transaction: " + v + " - missing both Commit() and Rollback()"
+    if st.passed: msg += " (passed to function - ensure it handles the transaction)"
+    if st.instruct: msg += " (stored in struct - ensure lifecycle is managed)"
+    tx_report(g, pi, &out, st, "critical", msg, "Add defer " + v + ".Rollback() immediately after Begin(), then call Commit() on success")
+    return
+  if st.commit and not st.rollback:
+    tx_report(g, pi, &out, st, "high", "transaction " + v + " has Commit() but no Rollback() for error paths", "Add defer " + v + ".Rollback() to handle errors - it's safe to call after Commit()")
+    return
+  if st.rollback and not st.commit: tx_report(g, pi, &out, st, "medium", "transaction " + v + " has Rollback() but missing Commit()", "Ensure Commit() is called on success path")
+  if st.early and not st.dfr and st.commit: tx_report(g, pi, &out, st, "high", "transaction " + v + " has early return paths that bypass Commit()", "Add defer " + v + ".Rollback() to handle early returns safely")
+
+fn txleaks(g: tc.Prog, pi: Int, root: Int, var out: [pkg.Issue]):
+  let t = g.pk[pi].t
+  for d in ast.items(t, t.c[root]):
+    if t.k[d] != ast.N_FUNCDECL or t.d[d] <= 0: continue
+    if is_test_fn(g, pi, d) or has(["T", "B", "F", "M"], first_param_testing(g, pi, d)): continue
+    tx_func(g, pi, d, &out)

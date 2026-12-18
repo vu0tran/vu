@@ -134,7 +134,7 @@ fn tail_a() -> [Str]:
 
 
 fn tail_b() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword", "decorder", "embeddedstructfieldcheck", "errchkjson", "containedctx"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gomodguard", "gosmopolitan", "exhaustruct_v5", "exhaustruct", "dupl", "dupword", "decorder", "embeddedstructfieldcheck", "errchkjson", "containedctx"]
 
 
 fn tail_c() -> [Str]:
@@ -343,6 +343,67 @@ fn rule_conditions(r: Rule) -> Int:
   if r.source.len > 0: n += 1
   return n
 
+# goutil.CheckGoVersion: the Go version the run targets (run.go, else go.mod's toolchain or go line,
+# else the go command's) can't be above the language version golangci-lint 2.14.0 was built with
+# (go1.27); hashicorp/go-version reads it after TrimGoVersion. "" when it isn't.
+fn check_go_version(v: Str) -> Str:
+  let t = trim_go_version(v)
+  # (go-version's NewVersion: an optional v, dot-separated numbers, then -pre or a letter run, +meta)
+  var i = 0
+  if t.startswith("v"): i = 1
+  var segs: [Int] = []
+  var ok = i < t.len and t[i] >= '0' and t[i] <= '9'
+  while ok and i < t.len and t[i] >= '0' and t[i] <= '9':
+    var j = i
+    while j < t.len and t[j] >= '0' and t[j] <= '9': j += 1
+    segs.push(int(t[i..j]) else 0)
+    i = j
+    if i < t.len and t[i] == '.' and i + 1 < t.len and t[i + 1] >= '0' and t[i + 1] <= '9': i += 1
+    else: break
+  var pre = false
+  if ok and i < t.len:
+    # (the rest: -PRE, PRE starting with a letter, or +META, each of [0-9A-Za-z-~.])
+    var k = i
+    if t[k] == '-':
+      pre = true
+      k += 1
+    elif (t[k] >= 'a' and t[k] <= 'z') or (t[k] >= 'A' and t[k] <= 'Z') or t[k] == '~': pre = true
+    elif t[k] != '+': ok = false
+    let plus = t.find("+", k)
+    let pend = plus if plus >= 0 else t.len
+    if pre and pend <= k: ok = false
+    for x in k..t.len:
+      let ch = t[x]
+      if x == plus: continue
+      if not ((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '-' or ch == '~' or ch == '.'): ok = false
+    if plus >= 0 and plus + 1 >= t.len: ok = false
+  if not ok: return "malformed version: " + t
+  while segs.len < 3: segs.push(0)
+  let rt = [1, 27, 0]
+  for q in 0..3:
+    if segs[q] != rt[q]:
+      if segs[q] > rt[q]: return "the Go language version (go1.27) used to build golangci-lint is lower than the targeted Go version (" + v + ")"
+      return ""
+  # (the same numbers: a release isn't lower; a prerelease is)
+  for q in 3..segs.len:
+    if segs[q] > 0 and not pre: return "the Go language version (go1.27) used to build golangci-lint is lower than the targeted Go version (" + v + ")"
+  return ""
+
+# goutil.TrimGoVersion: M.m of "1.21.0" or "1.21rc1" (the first match of (\d\.\d+)(?:\.\d+|[a-z]+\d))
+fn trim_go_version(v: Str) -> Str:
+  for i in 0..v.len:
+    if not (v[i] >= '0' and v[i] <= '9') or i + 2 >= v.len or v[i + 1] != '.': continue
+    var j = i + 2
+    while j < v.len and v[j] >= '0' and v[j] <= '9': j += 1
+    if j == i + 2: continue
+    # (\.\d+ or [a-z]+\d after it; the digit run can give back digits to the \.\d+ alternative
+    # only by ending earlier, which [a-z]+ or \. can't follow: one end to try)
+    if j + 1 < v.len and v[j] == '.' and v[j + 1] >= '0' and v[j + 1] <= '9': return v[i..j]
+    var k = j
+    while k < v.len and v[k] >= 'a' and v[k] <= 'z': k += 1
+    if k > j and k < v.len and v[k] >= '0' and v[k] <= '9': return v[i..j]
+  return v + ""
+
 # Reads the config file (if any) and the flags into c; returns an error message golangci-lint would
 # print after "can't load config: " (or with its own prefix when it starts with "!").
 fn load(fs: Fs, var c: Cfg, f: Flags, home: Str, gomod_go: Str) -> Str:
@@ -401,6 +462,8 @@ fn load(fs: Fs, var c: Cfg, f: Flags, home: Str, gomod_go: Str) -> Str:
   c.go_ver = doc.str_of(d, doc.at(d, r, "run.go"), "")
   if c.go_ver.len == 0: c.go_ver = gomod_go + ""
   if c.go_ver.len == 0: c.go_ver = "1.22"
+  let gverr = check_go_version(c.go_ver)
+  if gverr.len > 0: return gverr
   c.issues_exit = doc.int_of(d, doc.at(d, r, "run.issues-exit-code"), 1)
   c.tests = doc.bool_of(d, doc.at(d, r, "run.tests"), true)
   let rel_mode = doc.str_of(d, doc.at(d, r, "run.relative-path-mode"), "")

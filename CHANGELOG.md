@@ -7,6 +7,32 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vgolint: every golangci-lint linter, ruleguard with rules files (branch vgolint-linters)
+
+vgolint now has all of golangci-lint 2.14.0's linters. The last ones added are exhaustruct (v4),
+gomodguard (v1), ineffassign's `check-escaping-errors`, unused's six settings and its default fixes,
+and unqueryvet's four settings.
+
+gocritic's ruleguard now runs with a rules file. It is go-ruleguard v0.4.5 on gogrep v0.5.0, wired
+as golangci-lint wires it: the rules globs, `${base-path}` and `${config-path}`,
+`failOn`/`failOnError`, and enable/disable with tags. The engine is in golint/rg_gogrep.vu,
+rg_load.vu, rg_filter.vu and rg_run.vu. When only gocritic reports, issues are sorted with
+golangci-lint's pdqsort, which also fixed ties between gocritic checkers at one position (chi:
+4 differing lines → identical).
+
+Parity against golangci-lint 2.14.0, as measured by the agent:
+- go-ruleguard's own analyzer testdata (20 folders, 883 gocritic issues): identical in text,
+  JSON and `--fix`.
+- 18 hand-written configs, rules and load errors: identical, except the `failOn` error's list of
+  allowed values, which golangci-lint prints in Go map order.
+- 353 testdata rules on chi (65 issues), pflag (110), testify (200) and x/net without quic (652):
+  identical, and `--fix` gives the same files.
+
+Not done:
+- Rules files that use `Do` (quasigo), bundles, helper functions, or imports of fmt, strings or
+  strconv. These are skipped with the "not implemented" warning.
+- Assignability and convertibility follow the spec without generic type sets.
+- golangci-lint's own panic on x/net/quic (a go/types Sizeof assertion) isn't reproduced.
 ## Length copies unrolled whole on Apple's arm64 too, within a size budget (n-body: 1.39x Rust's cycles -> 0.84x)
 
 A survey of the benchmarks with a reference in the repository (bench/llm's 60 programs against the
@@ -268,6 +294,250 @@ the gate's warnings):
 in parallel chunks (parmap), which narrow lists don't support; `[[Int]]` rows; unsigned widths (0..255
 in a byte); bounds through helpers' return values. In bench/, 16 `[Int]`s are now fixed; 77 narrow
 lists have no range proof (values pushed from input or computed without a bound).
+## vgolint: edits and hooks without the go command's compile; undefined names stop the type linters (branch vgolint-speed)
+
+- The fast path: a run whose changes since the last successful build are only function bodies, new
+  unexported plain functions or comments, each found certain to compile by `golint/vfy.vu` (a strict
+  checker of one body against vgolint's type checker: it answers "certain" only for what it checks as
+  the compiler does: assignability, method sets, constants with exact arithmetic and overflow, unused
+  variables and imports, missing returns, duplicate cases; it declines generics, local types and
+  constants, labels, select, cgo, assembly, `//go:embed`, `//go:linkname`, directives), skips the
+  `go list -export` build. go_probe keeps a snapshot of the last build (each file's shape: header,
+  declarations without their bodies, bodies; the build setup's digest; each folder's assembly and
+  embedded files). Strict runs (`CI`, `VGOLINT_REQUIRE_ALL`) always build; `VGOLINT_FAST=0` turns it off.
+  x/net hook run 390 to 50-60 ms (golangci-lint 810-880 ms: 14.7x-16x); edit loop x/net 290/260 to
+  60/40 ms (16x, 22x), x/text 500 to 210 ms (11.7x; its cgo package is still built every run).
+- Soundness, measured with `golint/tools/fast_harness.py` (seeded mutations of function bodies and
+  new functions in copies of x/net, logrus, testify, x/crypto, cobra, x/mod, x/text, x/tools: 377
+  buildable package folders; deleted, duplicated and moved lines, identifier, operator, literal and
+  argument swaps, 90 statement templates, new functions with colliding names; the go command's
+  `go list -e -export -test` asked for every "certain"). Round 1 (2121 mutations, cut short by a full
+  disk): 1 miss: `t: &t` for an interface field, a pointer to an interface taken as having the
+  interface's methods (`implements` and method values now refuse an interface's method found through
+  a pointer). Rounds 2 and 3 after the fix: 5739 mutations, 548 certain, 0 misses. Corpus check over
+  all 1079 modules of the module cache (`VGOLINT_VFY=all`: a package is certain when it has no
+  undefined name and every function's body is certain; the go command's `go list -e -export -test`,
+  offline): 4106 packages certain where the go command answered, 3131 of them built, 970 failing
+  through a dependency (modules missing offline), 5 with their own error: 3 modules missing offline,
+  2 package-level errors no body check covers (`main` declared in two files, a .c file without cgo;
+  the fast path never skips those: it needs a build that succeeded with the same declarations and
+  files). The undefined-name check flagged 14 packages, none of which the go command built (3 failed,
+  5 through dependencies, 6 not listed).
+- An independent attack (branch vgolint-080) found 7 kinds of edit the fast path called certain and
+  the go command rejects; CI=true vgolint answered all of them as golangci-lint does. Each is now
+  refused (the run builds): the language version (`x << n` and `any` under `go 1.12`: go.mod below
+  1.21 or a file's go1.N constraint), print/println of a struct or array, types over 64 KB (a
+  channel of `[70000]byte`, a map of `[1<<40]int64`, a 2.4 GB parameter) and bodies over 20000
+  nodes, a directive before a new function (`//go:noescape` and the rest), a new name that isn't
+  ASCII lower case (`Ãx` against another package's dot import), and go/parser's syntax errors (a
+  changed file must parse with fparse.vu). parse.vu accepted `a, b++`, `m[1], m[2]++`, `c, c <- 1`
+  and `go 1` (the last one panicked vet.callee on every run): it reports them now. cmd/compile's own
+  errors beyond go/types (noder, walk, ssagen in Go 1.27.3) were listed: the rest concern the runtime,
+  cgo, assembly, wasm and internal types, refused before vfy runs. Eight gocases (fastlang, fastany,
+  fastprint, fastchan, fastnoescape, fastunicode, fastincdec, fastgo), each failing before the fix;
+  their out.want is CI=true vgolint's (golangci-lint wasn't available: regenerate with gowant.sh).
+  The harness gained these classes (go.mod at go 1.21, version-gated statements, big array types,
+  directives anywhere and before new functions, Unicode names, the parse errors, file go versions).
+- A second independent attack (about 960 attempts) found 2 more fast-path misses and 2 side bugs.
+  (1) vfy checked a non-test file's changed body against the package's test variant, so a body
+  using a helper, type, var, const or method declared only in a _test.go file was certain while `go
+  build` failed: such names are refused now, and so is every non-test change in a package whose
+  in-package tests declare a method (an interface could be satisfied only with it; 71 of the
+  harness's ~1440 plain trials hit that). (2) Unexported fields in composite literals were checked
+  only for another package's named type: `type MS sub.S` with `MS{x: 1}`, `MS{1, 2}` and the elided
+  `map[int]MS{1: {1, 2}}` were certain; the check is by each field's package now (the other
+  same-package decisions in vfy were already by object). (3) A `//go:embed` file replaced by a
+  symbolic link (`cannot embed irregular file`) kept the folder's marker: the embed listing records
+  each entry's kind (lstat) now. (4) About 400 nested func literals overflowed a task's 8 MB stack
+  (`panic: stack overflow`, every mode): a package nested over 120 levels is linted on the main
+  thread (256 MB; checked to 10000 levels with the default linters, every linter overflowed between
+  4000 and 6000), and over 3000 it isn't linted, with a warning (the go command still builds it).
+  The harness's runs also found `switch &a := x.(type)` panicking tc (index -1; before this branch
+  too): the go command answers it now, as for an undefined name. Seven gocases (fasttesthelper,
+  fasttestmethod, fastforeign, fastforeignelided, embedlink, deepnest, switchguard), each failing
+  before the fix, their out.want from CI=true vgolint; gocases.sh and gowant.sh make `NAME.symlink`
+  a symbolic link. The harness primes declarations before mutating (test-only names and methods,
+  local types over another package's structs): the old binary missed 2 of 45 primed trials; the new
+  one, 0 misses in 2533 trials (467 primed, 151 certain in all; the one panic was the switch guard
+  above). `tools/gocases.sh` 300/300 (75 cases).
+- Undefined names (golangci-lint's `undefined: X (typecheck)`): a package vgolint's type checker
+  finds an undeclared identifier in (no dot import, no cgo, every import loaded) runs no type-dependent
+  linter: the go command builds it and its errors are reported as golangci-lint reports them (a
+  package with only a test file calling an undefined function panicked in gossa with
+  `--default=all`: index -1). gossa also takes such an identifier without indexing with -1. Six new
+  gocases (undefined names in a library, a test-only package, an in-package test, an external test, a
+  selector, a dependency) and three for the fast path (a redeclared new function, an import left
+  unused, a body edit that compiles): `tools/gocases.sh` 272/272 (68 cases, 4 ways each). Output
+  the same as before (and as golangci-lint's) on edits that compile, don't compile, and add functions
+  (hook command and plain run on x/net), and on the speed branch's parity runs (5 modules default
+  linters, 3 with every linter; uncached, split, cached cold and warm).
+
+## vgolint: a result cache that hits, hooks from the cache, the go command's answers kept (branch vgolint-speed)
+
+Measured against golangci-lint 2.14.0 on an M1 Max shared with other sessions (best wall of 3, fewest
+instructions retired; golint/README.md "Speed", 2026-12-18, has the table and method).
+
+- The result cache never hit: its keys held the config tree, which held the run's time in seconds
+  (goheader's year; vgolint-drop-in now keeps the year). Warm runs re-linted everything: x/net 7.4 G,
+  now 0.20 G (10 ms against golangci-lint's 630 ms).
+- Diff runs (`--new`, `--new-from-rev`, `--new-from-merge-base`, `--new-from-patch`, `--whole-files`)
+  and `--fix` read and write the same entries as plain runs: an entry holds a package's issues before
+  the diff filter, which is applied as the results are gathered, and those options are out of the
+  keys. A pre-commit hook's run only lints the edited packages (and, with vgolint-drop-in's markers,
+  only they are built).
+- The build context (`go list ... runtime`) and `go env` answers are kept in the cache folder, keyed by
+  the go binary's identity (path, inode, size, times: `gl_file_id`), the environment the go command
+  reads, its env file and the go.mod/go.work it finds; only answers with status 0 are kept. 30 ms and
+  0.25 G per run. vgolint's own binary's digest (13 ms of hashing) is kept by its identity too.
+- A package of 256 KB or more is linted on two threads when the run has twice as many cores as
+  packages (a hook's run): staticcheck and the linters after it on a helper thread with its own
+  type checker (`tc.sibling`), their issues appended in the same order. The hook's lint phase 58 to
+  50 ms, +0.18 G. `VGOLINT_SPLIT=1` splits every package (used to check it), `=0` none.
+- Imported packages' cache entries are read once per run for all workers (each worker opened them
+  before): x/net `--no-cache` 7.48 to 7.30 G, x/crypto 6.01 to 5.69 G.
+
+Where it stands: warm runs 43x-63x faster (x/text 7.9x: its cgo package is built every run); cold
+5.5x-7.9x in wall, 7.7x-13.7x in instructions; `--no-cache` against golangci-lint's warm cache
+1.7x-3.2x (the linting itself costs about what golangci-lint's warm run does: not 10x without a
+cache); the edit loop 3.5x-4.4x and the hook run 1.9x, both bound by the go command compiling the
+edited packages (vgolint-drop-in; the hook's `go list -export -test`: 0.45 s, mostly one compile of
+http2's test variant). Before that merge the hook took 70 ms against 760-870 ms and the edit loop
+50-70 ms against 930-1080 ms. Tried: `-gcflags=-N -l` for that build (no faster), `go vet` for the
+check (no faster).
+
+Checks: stdout, stderr, exit code (and the files after `--fix`) the same as before on 8 modules with
+the default linters and with every linter, opt_a and opt_c, uncached, cold and warm cache, text and
+JSON, every package split; the hook's commands (patch, `--new`, `--new-from-rev`, with and without
+`--fix`) on x/net; `tools/gocases.sh` 204/204.
+
+## vgolint: compile errors in every run, the go command's setup failures, no module (branch vgolint-drop-in)
+
+golangci-lint 2.14.0's loader always has the go command build the packages and lists them through
+go/packages, so three things showed in every golangci-lint run that vgolint only showed in strict runs
+(`CI=true`, `VGOLINT_REQUIRE_ALL`) or not at all:
+
+- Compile errors (go/types' errors in a package that parses): a plain run printed the other linters'
+  issues. Now every run with a linter that loads types has the go command build the patterns; strict
+  runs wait for it before linting as before, the others act on its answer at the end. With the result
+  cache only the folders whose sources, in-module dependencies or build setup changed since they last
+  built are built (a marker per folder and one per run in the cache folder: the result cache's keys,
+  the go command's environment and go env file, the folder's other files' names, its assembly, what
+  its `//go:embed` patterns match); without it (`--no-cache`, `--new*`, a subfolder) and in a
+  workspace, all of them.
+- The go command failing before it lists anything (go.mod or go.work that doesn't parse, a bad
+  `GOFLAGS`, `GOTOOLCHAIN`, `GOEXPERIMENT` or `GO111MODULE`, a go.mod asking for a Go the toolchain
+  doesn't reach, no go command): vgolint printed `0 issues.` and exited 0 (or the go command's lines
+  and its status in strict runs); golangci-lint prints go/packages' error (its sizes query's first
+  when a linter loads types) as `Running error: context loading failed: ...` and exits 3, after `go
+  env`'s three failure lines when that fails too. An architecture go/types has no sizes for, and a
+  Go version above 1.27 (`run.go`, go.mod's toolchain or go line: goutil.CheckGoVersion, a config
+  error, exit 3), too. When the linters load types, a list that fails with nothing listed is no
+  package at all (exit 5), as go/packages takes it with export data.
+- Outside a module: vgolint linted and printed `0 issues.`; golangci-lint logs go list's `typechecking
+  error` for the pattern (`directory prefix . does not contain main module ...`, or `... modules listed
+  in go.work ...`) and exits 7 (a single folder: no go files, exit 5). GOPATH mode (`GO111MODULE=off`,
+  or `auto` without go.mod) lints, with golangci-lint's two go.mod warnings (gci's, the cache salt's).
+- Found on the way: the result cache's keys included the run's time in seconds (goheader's year was
+  kept in the config tree as `x-vgolint.now`), so a run hit the cache only within the same second;
+  now the year.
+
+Checked: `tools/gocases.sh` (51 modules, 33 new; each plain, `CI=true`, and cached cold and warm, with
+`_prime/` folders for an edit after a clean cached run): 204 of 204 identical to golangci-lint
+(stdout, stderr, status), 24 of the 132 new runs before. By hand: no go command, go 1.27.99 and
+toolchain go1.28.1 above the local 1.27.3, four `run.go` values; `tc_cmp.sh` on six new cases 48/48;
+fixtest 14/14, variants -j 1-4 clean; output unchanged against the previous build on 20 modules under
+seven settings (137 runs). Not checked: the 21-repo corpus (`gd.py`: its saved findings aren't on this
+machine). Cost (vgolint's instructions; CPU of the process tree; load average 30-55): nothing changed,
+warm: the same within noise (x/tools 0.484 -> 0.472 G best of 7; uuid 0.125 -> 0.127 G); `--no-cache`:
+the go command's build of every package overlapped with linting (x/tools CPU 1.66 -> 2.97 s, wall 0.36
+-> 0.62 s; uuid wall 0.06 -> 0.27 s); one file edited: the edited package built (x/tools
+`go/ssa/func.go` wall 0.18 -> 0.79 s, x/net `http2/frame.go` 0.11 -> 0.63 s).
+## std/re: compiling a pattern 7.5x cheaper; vgolint's result cache hits again
+
+Where the time went (instructions retired, `/usr/bin/time -l`): nearly all of `re.compile` was
+building its DFAs eagerly. Each pattern builds three (forward, anchored, reverse; a fourth for an
+inner literal) over one symbol per code-point interval the pattern mentions: case-folded patterns had
+50+ symbols, every state was found by a string key built for it, and each state's closure was
+recomputed for every symbol. In vgolint, compiling regexes was about 44% of a cached run with an
+exclusions config: exclusion and preset patterns were compiled twice (`rx.check` at config load,
+then `compile`), and several linters compile their settings' patterns per package. A lazy DFA or a
+process-wide pattern cache would need an API change (a Regex is read-only in `Shared` and `Memo`
+values, and Vu has no global mutable state), so the build itself got cheaper:
+
+- **A smaller alphabet.** Intervals every instruction treats alike share one class (`alphabet`,
+  `Regex.cmap`); word-character boundaries are split out only when the pattern has `\b` or `\B`; a
+  byte that isn't UTF-8 has a class of its own.
+- **States in a hash table.** Open addressing over the thread lists (`Sts`, compared in full), in place
+  of a string key per state.
+- **Less closure work.** A state's live threads and its accept test are computed once per context
+  kind; when a state has at most 62 live threads, each class gets a bitmask of the threads that take
+  it, and classes with the same mask share one successor (a memo per state).
+- **The byte table** keeps its 128-byte rows, filled class by class.
+- **Text patterns build no DFA.** A pattern that is text, or `|` between texts, is found with memmem;
+  anchored and full matches use `text_at`.
+- **A state cap.** `MAX_DFA_STATES = 4096` on top of the 50,000-cell cap: a pathological pattern gives
+  up building sooner and runs on the Pike VM.
+- **`re.check(pattern) -> Str`**: compile's error message, or `""`, without building the DFAs.
+  golint's `rx.check` uses it; godoclint's start-with-name pattern is compiled once per package
+  instead of once per doc comment (`gdl_match_name`).
+
+vgolint's result cache never hit, from two bugs, both fixed here:
+- **The time in the key.** Since goheader's `{{year}}` (aa9c8be6a), `prepare` put the current second in
+  the config tree, which is part of every package's key: each run wrote 49 new entries for
+  golang.org/x/net and read none. Only the year goes in the tree now.
+- **Fields with line breaks.** A record is one line of the cache file, and only the source and fix
+  fields had their line breaks escaped: an issue whose message (or another field) has several lines
+  split its record, and that package missed every time (35 of 49 packages with all linters on).
+  Every text field is escaped now (`proc.esc`, `proc.unesc`).
+
+Results (instructions retired; the base is main's std/re with the same vgolint cache fixes, so the
+cached rows measure std/re alone):
+
+| what | before | after |
+|---|---|---|
+| 63 vgolint-translated patterns compiled 30 times (micro-benchmark; same 19,290 matches) | 11.22G | 1.50G |
+| vgolint on golang.org/x/net, all linters, `--no-cache` | 51.70G | 48.30G |
+| same, all linters, exclusions config, `--no-cache` | 52.69G | 48.70G |
+| same, standard linters, exclusions config, cached (best of 2 warm runs) | 468M | 266M |
+| same, all linters, exclusions config, cached | 813M | 570M |
+| `(a\|b)*a(a\|b){8}` (compile and match) | 66.7M | 30.2M |
+| `\b(\w+\s*){20}` | 153M | 43M |
+| `x{1,1000}` | 62M | 28M |
+
+Before the cache fixes, a "cached" run with standard linters re-linted every package: 7.9-8.5G. The
+default config (no regexes) is about 7.27G either way. bench/re (finditer over 4 MB): all 20 patterns
+agree with Python, instructions from -3.6% (`\w+@\w+\.com`, 28.18M to 27.18M) to +1.7% (`[0-9]+ ms`,
+50.26M to 51.13M), most within 1%; one run each. vgolint's stdout, stderr and exit code were identical
+to the old binary's in four configs (default, all linters, and both exclusions configs) with the new
+std/re before the cache fixes; with the final build, stdout and exit code are identical to the base's in
+both exclusions configs on the first, second and third run, so a cached run prints what an uncached one
+does. vugrep (`grep/tests/compare.sh`, old against new): 320 of 320 identical. vknip on every
+knip/test case project: 146 of 146 identical (cases12.py didn't load). vlint and vtsc don't use
+std/re. A goheader `{{year}}` check gives the same issue as before, cached or not.
+
+Tests: `tests/run_re.sh` (Python 3.12) 3,102 passed; `run_re_inner.sh` 3,812 passed; targeted
+6430-6440; `tests/memory/re_compile.vu` (memory stays bounded over many compiles; the check reads /proc,
+so it was run on macOS only as a program). `tests/run_targeted.sh`: 2,255 passed, 0 failed; `CC=clang tests/run_mt.sh`: 140 passed, 0 failed.
+
+Attack rounds:
+- **Round 1** (6430 alphabet classes, 6431 `\b`/`\B`, 6432 text patterns anchored and full, 6433
+  `re.check` against compile's messages and against the old compile, 6434 the state cap and the
+  fallback): nothing in std/re. One mistake of my own (a repeat count over 1000 in an expectation).
+- **Round 2** (6435 a Shared list of patterns used by 8 tasks and a `par for`, clean under TSan with
+  VU_THREADS=8 three times; 6436 states with more than 62 live threads, 15,532 of them; 6437 bytes that
+  aren't UTF-8; 6438 states that differ only in thread order; 6439 1,500 compiles serially and in
+  parallel, every DFA within its caps; the memory test): nothing.
+- **Round 3** (6440 empty matches, NUL, U+10FFFF, a 150-class alphabet, `sub` and `split`): nothing.
+- **Round 4** (random patterns against Python's `re` with case pairs, `\n`-`\r` ranges, `\b`, `\B`, `^`,
+  `$` and non-ASCII ranges as atoms, 3 seeds of 3,000, and the old std/re run on the same inputs):
+  nothing in std/re. The old and new std/re gave identical output on all 9,000 cases. The 9 differences
+  from Python were all `\B` on the empty text, which Python before 3.14 never matches (RE2, Go and
+  std/re, old and new, do); the harness skips those, and cases where Python's backtracking takes over
+  2 s (it hung the first attempt of this round).
+
+Tried and dropped: a lazy DFA or a global pattern cache (as above); a byte table indexed by state and
+class (+12% instructions on bench/re's scans); dropping the byte table for the anchored and reverse
+DFAs (up to +12% on `\w+`).
 
 ## One-byte strings without a buffer, and a list's first buffer sized by its site
 
