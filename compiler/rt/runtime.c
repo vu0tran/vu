@@ -1511,6 +1511,15 @@ VU_ONCE void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); retur
 #define VU_EXIT_FREES 1
 #endif
 #endif
+/* VU_PAGE_READ16(p): 16 bytes from p may be read when p's own byte is readable, because they're on its
+   page (memory is mapped by whole pages), even past the end of the object p is in: a short piece of a
+   string copied as one 16-byte load (vu_str_piece). Off in sanitizer and --malloc builds, where such a
+   read is reported (or is a race under TSan), and in WebAssembly. */
+#if defined(VU_MALLOC) || defined(VU_WASI) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(VU_EXIT_FREES)
+#define VU_PAGE_READ16(p) 0
+#else
+#define VU_PAGE_READ16(p) ((((uintptr_t)(p)) & 4095) <= 4096 - 16)
+#endif
 #ifdef VU_EXIT_FREES
 #define VU_EXIT_DROP(...) __VA_ARGS__
 #else
@@ -3628,15 +3637,23 @@ static inline vu_str vu_str_view(const vu_str *s, int64_t a, int64_t b, int line
     return r;
 }
 /* n bytes of s from a (in bounds) as a string of their own: a new buffer of exactly those bytes, or,
-   when s is static text (cap 0: never freed), those bytes where they are, static text too. */
-static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
+   when s is static text (cap 0: never freed), those bytes where they are, static text too. Inline only
+   the usual piece, 1 to 16 bytes with 16 readable from a (s's own buffer, its length, or the rest
+   of a's page: VU_PAGE_READ16): a buffer from the 16-byte list and the 16 bytes copied whole; the rest
+   out of line (vu_str_piece_g), which keeps the inline part small enough for the C compiler to inline
+   into a tokenizer's loop. (Tokens of lines kept as views of the input, bench/llm's Haiku calc: each
+   one near its line's end went through vu_salloc and vu_copy_small, whose branches on the length
+   mispredict: 27.4 G instructions; 23.6 G and 12% fewer cycles this way than with copied lines.) */
+__attribute__((noinline)) VU_ONCE vu_str vu_str_piece_g(const vu_str *s, int64_t a, int64_t n);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE vu_str vu_str_piece_g(const vu_str *s, int64_t a, int64_t n) {
     vu_str r = {0};
     if (n == 0) return r;
     if (s->cap == 0) { r.data = s->data + a; r.len = n; return r; }
-    if (n <= 16 && s->cap >= a + 16) {   /* (16 bytes from a are s's own: copied whole) */
+    if (n <= 16) {
         uint8_t *p = vu_spop16();
         if (__builtin_expect(p != NULL, 1)) {
-            memcpy(p, s->data + a, 16);
+            vu_copy_small(p, s->data + a, n);
             r.data = p; r.len = n; r.cap = 16;
             return r;
         }
@@ -3647,6 +3664,17 @@ static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
     r.cap = c;
     vu_copy_small(r.data, s->data + a, n);
     return r;
+}
+#endif
+static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
+    if ((uint64_t)n - 1 < 16 && (s->cap >= a + 16 || (s->cap != 0 && (s->len >= a + 16 || VU_PAGE_READ16(s->data + a))))) {
+        uint8_t *p = vu_spop16();
+        if (__builtin_expect(p != NULL, 1)) {
+            memcpy(p, s->data + a, 16);
+            return (vu_str){p, n, 16};
+        }
+    }
+    return vu_str_piece_g(s, a, n);
 }
 /* s[a..b]: a new string of exactly those bytes */
 static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
