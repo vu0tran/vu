@@ -12174,6 +12174,8 @@ typedef struct T_SpScan T_SpScan;
 typedef struct T_GlueTok T_GlueTok;
 typedef struct T_GlueScan T_GlueScan;
 typedef struct T_GlueSet T_GlueSet;
+typedef struct T_GObjSym T_GObjSym;
+typedef struct T_GObjRel T_GObjRel;
 typedef struct T_SpJob T_SpJob;
 typedef struct T_Need T_Need;
 typedef struct T_Manifest T_Manifest;
@@ -12281,6 +12283,8 @@ typedef struct { T_ModParse *data; int64_t len, cap; } L_S_ModParse;
 typedef struct { T_Res *data; int64_t len, cap; } L_S_Res;
 typedef struct { T_SpSum *data; int64_t len, cap; } L_S_SpSum;
 typedef struct { T_GlueTok *data; int64_t len, cap; } L_S_GlueTok;
+typedef struct { T_GObjSym *data; int64_t len, cap; } L_S_GObjSym;
+typedef struct { T_GObjRel *data; int64_t len, cap; } L_S_GObjRel;
 typedef struct { T_GlueSet *data; int64_t len, cap; } L_S_GlueSet;
 typedef struct { T_SpJob *data; int64_t len, cap; } L_S_SpJob;
 typedef struct { T_Locked *data; int64_t len, cap; } L_S_Locked;
@@ -12406,8 +12410,10 @@ struct T_SpSum { vu_str f_name; vu_str f_sum; int64_t f_lines; };
 struct T_SpLines { vu_str f_text; int64_t f_base; };
 struct T_SpScan { L_Int f_refs; L_Int f_calls; bool f_small; bool f_fit; };
 struct T_GlueTok { int64_t f_k; vu_str f_t; };
-struct T_GlueScan { L_Str f_deps; bool f_ran; bool f_x28; bool f_carve; bool f_malloc_h; };
+struct T_GlueScan { L_Str f_deps; L_Str f_unknown; L_Str f_gdefs; bool f_ran; bool f_x28; bool f_carve; bool f_malloc_h; };
 struct T_GlueSet { L_Str f_flags; vu_str f_wrap; };
+struct T_GObjSym { int64_t f_addr; vu_str f_name; vu_str f_sec; bool f_isfn; bool f_glob; bool f_und; };
+struct T_GObjRel { vu_str f_sec; int64_t f_off; vu_str f_kind; vu_str f_target; bool f_ext; };
 struct T_SpJob { vu_str f_obj; int64_t f_lines; vu_str f_err; vu_str f_c; };
 struct T_Need { vu_str f_source; vu_str f_version; vu_str f_name; L_Str f_caps; int64_t f_line; };
 struct T_Manifest { vu_str f_path; L_S_Need f_needs; };
@@ -12548,6 +12554,8 @@ static void drop_S_SpScan(T_SpScan *p);
 static void drop_S_GlueTok(T_GlueTok *p);
 static void drop_S_GlueScan(T_GlueScan *p);
 static void drop_S_GlueSet(T_GlueSet *p);
+static void drop_S_GObjSym(T_GObjSym *p);
+static void drop_S_GObjRel(T_GObjRel *p);
 static void drop_S_SpJob(T_SpJob *p);
 static void drop_S_Need(T_Need *p);
 static void drop_S_Manifest(T_Manifest *p);
@@ -12657,6 +12665,8 @@ VU_ONCE void drop_L_S_ModParse(L_S_ModParse *p);
 VU_ONCE void drop_L_S_Res(L_S_Res *p);
 VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p);
 VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p);
+VU_ONCE void drop_L_S_GObjSym(L_S_GObjSym *p);
+VU_ONCE void drop_L_S_GObjRel(L_S_GObjRel *p);
 VU_ONCE void drop_L_S_GlueSet(L_S_GlueSet *p);
 VU_ONCE void drop_L_S_SpJob(L_S_SpJob *p);
 static void drop_R_S_Manifest(R_S_Manifest *p);
@@ -14408,9 +14418,9 @@ VU_FN VU_CLONE int64_t fn_pbuild(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN VU_CLONE void fn_pb_take(T_G *restrict v_g, T_PBRes *restrict v_r, int64_t v_j, M3_IntInt *restrict v_nums, M3_StrBool *restrict v_sos);
 VU_FN VU_CLONE void fn_gen_entry(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name);
 VU_FN L_Str fn_build(T_G *restrict v_g, L_S_Node *restrict v_items);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1198, bool _t1203, uint64_t _t1205, uint64_t _t1206);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1200, bool _t1205, uint64_t _t1207, uint64_t _t1208);
 VU_FN void fn_vu_par_build_c_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1214, bool _t1219, uint64_t _t1221, uint64_t _t1222);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1216, bool _t1221, uint64_t _t1223, uint64_t _t1224);
 VU_FN void fn_vu_par_build_c_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_build_c(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str *restrict v_consts);
 VU_FN vu_str fn_dir_of(vu_str *restrict v_path);
@@ -14714,14 +14724,33 @@ VU_FN int64_t fn_sp_lkey(vu_str *restrict v_nm, int64_t v_seed);
 VU_FN vu_str fn_sp_nolines(vu_str *restrict v_t);
 VU_FN T_SpScan fn_sp_scan(vu_str *restrict v_t, M3_StrInt *restrict v_idx, bool v_decl, int64_t v_copy_lines, int64_t v_ai_lines);
 VU_FN VU_CLONE vu_str fn_sp_part(int64_t v_c0, int64_t v_c1, L_Str *restrict v_texts, L_Str *restrict v_nms, L_L_Int *restrict v_refs, L_L_Int *restrict v_calls, L_Str *restrict v_proto, L_Bool *restrict v_href, L_Bool *restrict v_shared, L_Bool *restrict v_small, L_Bool *restrict v_tiny, L_Bool *restrict v_fni);
-VU_FN T_GlueScan fn_glue_scan(vu_cap v_fs, vu_cap v_os, T_GlueSet *restrict v_set, L_Str *restrict v_xf, vu_str *restrict v_tu, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_want_x28, L_Str *restrict v_sysd, vu_str *restrict v_cwd);
+VU_FN T_GlueScan fn_glue_scan(vu_cap v_fs, vu_cap v_os, T_GlueSet *restrict v_set, L_Str *restrict v_xf, vu_str *restrict v_tu, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_want_x28, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_Str *restrict v_keep, vu_str *restrict v_tag);
+VU_FN L_Str fn_gs_opt_fix(vu_cap v_os, L_Str *restrict v_flags, L_Str *restrict v_to);
 VU_FN vu_str fn_gs_norm(vu_str *restrict v_p, vu_str *restrict v_cwd);
 VU_FN VU_CLONE L_Str fn_gs_sysdirs(vu_cap v_os, L_Str *restrict v_flags, vu_str *restrict v_cwd);
 VU_FN bool fn_gs_under(vu_str *restrict v_n, L_Str *restrict v_dirs);
 VU_FN int64_t fn_gs_hash_at(vu_str *restrict v_t, int64_t v_i);
 VU_FN bool fn_gs_dir_word(vu_str *restrict v_t, int64_t v_i0);
 VU_FN bool fn_gs_linedir(vu_str *restrict v_raw);
-VU_FN L_S_GlueTok fn_gs_tokens(vu_str *restrict v_pp, L_Str *restrict v_skip, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_Str *restrict v_deps, bool *restrict v_malloc_h, bool *restrict v_omp);
+VU_FN L_S_GlueTok fn_gs_tokens(vu_str *restrict v_pp, L_Str *restrict v_skip, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_S_GlueTok *restrict v_pre, L_Str *restrict v_deps, bool *restrict v_malloc_h, bool *restrict v_omp, vu_str *restrict v_odd);
+VU_FN void fn_gs_tok_line(vu_str *restrict v_pp, int64_t v_j0, int64_t v_e, L_S_GlueTok *restrict v_out, vu_str *restrict v_odd);
+VU_FN int64_t fn_gs_hex(vu_str *restrict v_s);
+VU_FN L_Str fn_gs_fields(vu_str *restrict v_s);
+VU_FN vu_str fn_gs_cname(vu_str *restrict v_n, bool v_macho);
+VU_FN bool fn_gs_carve_sym(vu_str *restrict v_n);
+VU_FN bool fn_gs_alloc_def(vu_str *restrict v_n);
+VU_FN bool fn_gs_x28_sym(vu_str *restrict v_n);
+VU_FN bool fn_gs_branch(vu_str *restrict v_kind);
+VU_FN bool fn_gs_init_sec(vu_str *restrict v_sec);
+VU_FN bool fn_gs_meta_sec(vu_str *restrict v_sec);
+VU_FN VU_CLONE M3_StrInt fn_gs_rtdefs(L_S_GlueTok *restrict v_toks);
+VU_FN int64_t fn_gs_sym_at(L_S_GObjSym *restrict v_syms, M3_StrL_Int *restrict v_idx, vu_str *restrict v_sec, int64_t v_addr);
+VU_FN VU_CLONE M3_StrL_Int fn_gs_sym_index(L_S_GObjSym *restrict v_syms);
+VU_FN bool fn_gs_anon(vu_str *restrict v_n);
+VU_FN VU_CLONE bool fn_gs_object(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_argv0, vu_str *restrict v_src, vu_str *restrict v_work, bool v_want_x28, M3_StrInt *restrict v_rtdefs, vu_str *restrict v_rt, L_Str *restrict v_keep, vu_str *restrict v_tag, vu_str *restrict v_cwhy, vu_str *restrict v_xwhy, L_Str *restrict v_unknown, L_Str *restrict v_gdefs);
+VU_FN VU_CLONE bool fn_gs_obj_pure(L_S_GObjSym *restrict v_syms, L_S_GObjRel *restrict v_rl, M3_IntL_Int *restrict v_rels_of, M3_IntInt *restrict v_badfn, L_Int *restrict v_own, M3_StrInt *restrict v_byname, bool v_macho, int64_t v_fi, M3_StrInt *restrict v_memo);
+VU_FN bool fn_gs_sets_x28(vu_str *restrict v_ins);
+VU_FN int64_t fn_gs_x28_op(vu_str *restrict v_ins);
 VU_FN bool fn_gs_alloc_name(vu_str *restrict v_w);
 VU_FN vu_str fn_gs_carve(L_S_GlueTok *restrict v_toks);
 VU_FN bool fn_gs_x28_name(vu_str *restrict v_w);
@@ -14736,7 +14765,8 @@ VU_FN VU_CLONE bool fn_gs_fn_wrapped(L_S_GlueTok *restrict v_toks, int64_t v_b);
 VU_FN VU_CLONE bool fn_gs_pure(L_S_GlueTok *restrict v_toks, M3_StrInt *restrict v_defs, vu_str *restrict v_nm, M3_StrInt *restrict v_memo);
 VU_FN VU_CLONE bool fn_gs_plain_cast(L_S_GlueTok *restrict v_toks, int64_t v_c);
 VU_FN void fn_glue_choose(vu_cap v_fs, vu_cap v_os, L_S_GlueSet *restrict v_sets, vu_str *restrict v_csrc, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_x28_cand, bool v_links, bool v_other_cc, bool *restrict v_x28_on, vu_str *restrict v_pre, L_Str *restrict v_deps);
-VU_FN T_GlueScan fn_gs_all(vu_cap v_fs, vu_cap v_os, L_S_GlueSet *restrict v_sets, L_Str *restrict v_xf, vu_str *restrict v_tu, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_want_x28, L_Str *restrict v_sysd, vu_str *restrict v_cwd);
+VU_FN vu_str fn_gs_scan_defs(vu_str *restrict v_tag);
+VU_FN T_GlueScan fn_gs_all(vu_cap v_fs, vu_cap v_os, L_S_GlueSet *restrict v_sets, L_Str *restrict v_xf, vu_str *restrict v_tu, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_want_x28, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_Str *restrict v_keep, vu_str *restrict v_tag);
 VU_FN VU_CLONE L_S_GlueSet fn_glue_sets(L_Str *restrict v_argl, vu_str *restrict v_cfile, bool v_split, bool v_pgo);
 VU_FN vu_str fn_glue_text(vu_cap v_fs, vu_str *restrict v_csrc);
 VU_FN VU_CLONE_NI void fn_vu_par_split_build_1(vu_cap v_fs, L_Str v_parts, vu_str v_slot, vu_str v_glue, vu_str v_part0, vu_str v_pdir, vu_str v_hkey, vu_str v_tag, vu_str v_pch, vu_str v_cmd0, L_S_SpJob v_made, bool v_dbg, bool v_bat, int64_t v_itab, int64_t _t682, bool _t687, uint64_t _t689, uint64_t _t690);
@@ -39624,6 +39654,344 @@ static L_S_GlueTok vu_rep_L_S_GlueTok(L_S_GlueTok src, int64_t n, int line) {
    runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
    allocation, free and growth of this type's buffers goes through these, so one made in a region is
    never handed to the free lists, nor one made outside it to the region. */
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_GObjSym)
+#define vu_rl_L_S_GObjSym (vu_tl.rl_L_S_GObjSym)
+static inline void *vu_la_L_S_GObjSym(size_t b) { if (vu_rl_L_S_GObjSym.on) return vu_rgnl_alloc(&vu_rl_L_S_GObjSym, b); return vu_lalloc(b); }
+static inline void *vu_lai_L_S_GObjSym(size_t b) { if (vu_rl_L_S_GObjSym.on) return vu_rgnl_alloc(&vu_rl_L_S_GObjSym, b); return vu_lalloc_in(b); }
+static inline void vu_lf_L_S_GObjSym(void *p, size_t b) { if (vu_rl_L_S_GObjSym.on) vu_rgnl_free(&vu_rl_L_S_GObjSym, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_L_S_GObjSym(void *p, size_t b) { if (vu_rl_L_S_GObjSym.on) vu_rgnl_free(&vu_rl_L_S_GObjSym, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_L_S_GObjSym(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_GObjSym.on) return vu_rgnl_grow(&vu_rl_L_S_GObjSym, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
+static inline void vu_lff_L_S_GObjSym(void *p) { if (!vu_rl_L_S_GObjSym.on) free(p); }
+#define VU_PRESIZE_L_S_GObjSym(L, n) do { if (vu_rl_L_S_GObjSym.on) vu_reserve_L_S_GObjSym(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#else
+#define vu_la_L_S_GObjSym vu_lalloc
+#define vu_lai_L_S_GObjSym vu_lalloc_in
+#define vu_lf_L_S_GObjSym vu_lfree
+#define vu_lfi_L_S_GObjSym vu_lfree_in
+#define vu_lg_L_S_GObjSym vu_lgrow
+#define vu_lff_L_S_GObjSym free
+#define VU_PRESIZE_L_S_GObjSym VU_PRESIZE
+#endif
+static inline T_GObjSym *vu_at_L_S_GObjSym(L_S_GObjSym *l, int64_t i, int line) {
+    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:
+   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
+   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
+   (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
+static inline T_GObjSym *vu_atn_L_S_GObjSym(L_S_GObjSym *l, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
+/* (const after the element type: for a list of pointers, the pointers are what's const) */
+static inline T_GObjSym const *vu_vfat_L_S_GObjSym(const L_S_GObjSym *l, int64_t i, uint64_t *f) {
+    static T_GObjSym const zero;
+    int in = (uint64_t)i < (uint64_t)l->len;
+    *f |= (uint64_t)!in;
+    return in ? &l->data[i] : &zero;
+}
+/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's
+   part of is frozen while the view lives. */
+static inline L_S_GObjSym vu_view_L_S_GObjSym(const L_S_GObjSym *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_GObjSym r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
+    return r;
+}
+/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */
+static L_S_GObjSym vu_sub_L_S_GObjSym(const L_S_GObjSym *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_GObjSym r = {0};
+    if (b > a) {
+        r.data = (T_GObjSym *)vu_la_L_S_GObjSym((size_t)(b - a) * sizeof(T_GObjSym));
+        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_GObjSym));
+        r.len = r.cap = b - a;
+    }
+    return r;
+}
+/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
+   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
+   many short lists; fasta is 17% better with it out of line, but still 21% better than before the
+   push was inlined) */
+VU_ONCE void vu_grow_L_S_GObjSym(L_S_GObjSym *l);
+#ifndef VU_PART
+VU_ONCE void vu_grow_L_S_GObjSym(L_S_GObjSym *l) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_GObjSym) / 2)) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_GObjSym));
+    T_GObjSym *d = (T_GObjSym *)vu_lg_L_S_GObjSym(l->data, (size_t)l->cap * sizeof(T_GObjSym), (size_t)c * sizeof(T_GObjSym), (size_t)l->len * sizeof(T_GObjSym));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
+   sizes come from the free lists, but in one allocation. */
+static inline void vu_litres_L_S_GObjSym(L_S_GObjSym *l, int64_t n) {
+    int64_t c = VU_CAP0(sizeof(T_GObjSym));
+    while (c < n) c *= 2;
+    l->data = (T_GObjSym *)vu_lai_L_S_GObjSym((size_t)c * sizeof(T_GObjSym));
+    l->cap = c;
+}
+VU_ONCE void vu_reserve_L_S_GObjSym(L_S_GObjSym *l, int64_t n, int line);
+#ifndef VU_PART
+VU_ONCE void vu_reserve_L_S_GObjSym(L_S_GObjSym *l, int64_t n, int line) {
+    if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
+    if (n <= l->cap - l->len) return;
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_GObjSym)) - l->len) vu_oom();
+    int64_t c = l->len + n;
+    T_GObjSym *d = (T_GObjSym *)vu_lg_L_S_GObjSym(l->data, (size_t)l->cap * sizeof(T_GObjSym), (size_t)c * sizeof(T_GObjSym), (size_t)l->len * sizeof(T_GObjSym));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+static inline T_GObjSym vu_pop_L_S_GObjSym(L_S_GObjSym *l, int line) {
+    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
+    return l->data[--l->len];
+}
+static inline __attribute__((always_inline)) void vu_push_L_S_GObjSym(L_S_GObjSym *l, T_GObjSym v) {
+    if (l->len == l->cap) vu_grow_L_S_GObjSym(l);
+    l->data[l->len++] = v;
+}
+/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
+   local's address goes nowhere and it stays in registers, its length not read back from memory after
+   each store of an element, which a byte's store could have changed as far as the C compiler knows
+   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
+   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
+static inline __attribute__((always_inline)) void vu_pushl_L_S_GObjSym(L_S_GObjSym *l, T_GObjSym v) {
+    if (l->len == l->cap) { L_S_GObjSym g = *l; vu_grow_L_S_GObjSym(&g); *l = g; }
+    l->data[l->len++] = v;
+}
+/* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
+   fields): its first buffer has the capacity the site's lists grew to before (*h, noted here), when
+   the thread's free list holds a buffer of that size, so most lists grow no more. The buffer is one
+   already freed, never new memory: while a site's lists are kept (pushed into a list of lists) the
+   free list of that size stays empty and each grows as before, so memory isn't worse. Taken at the
+   first push, so a list left empty takes nothing; out of line, so the function filling the list is
+   compiled as before (inlined, clang compiled bench/llm wordfreq's word loop differently). (Taken where the list is declared instead, Haiku's
+   calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
+   +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
+   tokens each, -11% instructions on top of the one-byte strings.) */
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_GObjSym(L_S_GObjSym *l, int64_t *h);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_GObjSym(L_S_GObjSym *l, int64_t *h) {
+    int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
+    if (c > l->cap && !l->data) {
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_GObjSym)
+        if (!vu_rl_L_S_GObjSym.on)
+#endif
+        {
+            void *p = vu_ltake((size_t)c * sizeof(T_GObjSym));
+            if (p) { l->data = (T_GObjSym *)p; l->cap = c; return; }
+        }
+    }
+    vu_grow_L_S_GObjSym(l);
+    vu_lh_note(h, l->cap, sizeof(T_GObjSym));
+}
+#endif
+static inline __attribute__((always_inline)) void vu_pushh_L_S_GObjSym(L_S_GObjSym *l, T_GObjSym v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_L_S_GObjSym(l, h);
+    l->data[l->len++] = v;
+}
+static inline __attribute__((always_inline)) void vu_pushlh_L_S_GObjSym(L_S_GObjSym *l, T_GObjSym v, int64_t *h) {
+    if (l->len == l->cap) { L_S_GObjSym g = *l; vu_growh_L_S_GObjSym(&g, h); *l = g; }
+    l->data[l->len++] = v;
+}
+static L_S_GObjSym vu_rep_L_S_GObjSym(L_S_GObjSym src, int64_t n, int line) {
+    L_S_GObjSym r = {0};
+    if (n > 0 && src.len > 0) {
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_GObjSym))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lf_L_S_GObjSym(src.data, (size_t)src.cap * sizeof(T_GObjSym));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
+        int64_t total = src.len * n;
+        r.data = (T_GObjSym *)vu_la_L_S_GObjSym((size_t)total * sizeof(T_GObjSym));
+        r.len = r.cap = total;
+        if (src.len == 1) { T_GObjSym v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
+        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_GObjSym));
+    }
+    vu_lf_L_S_GObjSym(src.data, (size_t)src.cap * sizeof(T_GObjSym));
+    return r;
+}
+/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the
+   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
+   allocation, free and growth of this type's buffers goes through these, so one made in a region is
+   never handed to the free lists, nor one made outside it to the region. */
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_GObjRel)
+#define vu_rl_L_S_GObjRel (vu_tl.rl_L_S_GObjRel)
+static inline void *vu_la_L_S_GObjRel(size_t b) { if (vu_rl_L_S_GObjRel.on) return vu_rgnl_alloc(&vu_rl_L_S_GObjRel, b); return vu_lalloc(b); }
+static inline void *vu_lai_L_S_GObjRel(size_t b) { if (vu_rl_L_S_GObjRel.on) return vu_rgnl_alloc(&vu_rl_L_S_GObjRel, b); return vu_lalloc_in(b); }
+static inline void vu_lf_L_S_GObjRel(void *p, size_t b) { if (vu_rl_L_S_GObjRel.on) vu_rgnl_free(&vu_rl_L_S_GObjRel, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_L_S_GObjRel(void *p, size_t b) { if (vu_rl_L_S_GObjRel.on) vu_rgnl_free(&vu_rl_L_S_GObjRel, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_L_S_GObjRel(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_GObjRel.on) return vu_rgnl_grow(&vu_rl_L_S_GObjRel, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
+static inline void vu_lff_L_S_GObjRel(void *p) { if (!vu_rl_L_S_GObjRel.on) free(p); }
+#define VU_PRESIZE_L_S_GObjRel(L, n) do { if (vu_rl_L_S_GObjRel.on) vu_reserve_L_S_GObjRel(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#else
+#define vu_la_L_S_GObjRel vu_lalloc
+#define vu_lai_L_S_GObjRel vu_lalloc_in
+#define vu_lf_L_S_GObjRel vu_lfree
+#define vu_lfi_L_S_GObjRel vu_lfree_in
+#define vu_lg_L_S_GObjRel vu_lgrow
+#define vu_lff_L_S_GObjRel free
+#define VU_PRESIZE_L_S_GObjRel VU_PRESIZE
+#endif
+static inline T_GObjRel *vu_at_L_S_GObjRel(L_S_GObjRel *l, int64_t i, int line) {
+    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:
+   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
+   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
+   (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
+static inline T_GObjRel *vu_atn_L_S_GObjRel(L_S_GObjRel *l, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
+/* (const after the element type: for a list of pointers, the pointers are what's const) */
+static inline T_GObjRel const *vu_vfat_L_S_GObjRel(const L_S_GObjRel *l, int64_t i, uint64_t *f) {
+    static T_GObjRel const zero;
+    int in = (uint64_t)i < (uint64_t)l->len;
+    *f |= (uint64_t)!in;
+    return in ? &l->data[i] : &zero;
+}
+/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's
+   part of is frozen while the view lives. */
+static inline L_S_GObjRel vu_view_L_S_GObjRel(const L_S_GObjRel *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_GObjRel r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
+    return r;
+}
+/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */
+static L_S_GObjRel vu_sub_L_S_GObjRel(const L_S_GObjRel *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_GObjRel r = {0};
+    if (b > a) {
+        r.data = (T_GObjRel *)vu_la_L_S_GObjRel((size_t)(b - a) * sizeof(T_GObjRel));
+        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_GObjRel));
+        r.len = r.cap = b - a;
+    }
+    return r;
+}
+/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
+   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
+   many short lists; fasta is 17% better with it out of line, but still 21% better than before the
+   push was inlined) */
+VU_ONCE void vu_grow_L_S_GObjRel(L_S_GObjRel *l);
+#ifndef VU_PART
+VU_ONCE void vu_grow_L_S_GObjRel(L_S_GObjRel *l) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_GObjRel) / 2)) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_GObjRel));
+    T_GObjRel *d = (T_GObjRel *)vu_lg_L_S_GObjRel(l->data, (size_t)l->cap * sizeof(T_GObjRel), (size_t)c * sizeof(T_GObjRel), (size_t)l->len * sizeof(T_GObjRel));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
+   sizes come from the free lists, but in one allocation. */
+static inline void vu_litres_L_S_GObjRel(L_S_GObjRel *l, int64_t n) {
+    int64_t c = VU_CAP0(sizeof(T_GObjRel));
+    while (c < n) c *= 2;
+    l->data = (T_GObjRel *)vu_lai_L_S_GObjRel((size_t)c * sizeof(T_GObjRel));
+    l->cap = c;
+}
+VU_ONCE void vu_reserve_L_S_GObjRel(L_S_GObjRel *l, int64_t n, int line);
+#ifndef VU_PART
+VU_ONCE void vu_reserve_L_S_GObjRel(L_S_GObjRel *l, int64_t n, int line) {
+    if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
+    if (n <= l->cap - l->len) return;
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_GObjRel)) - l->len) vu_oom();
+    int64_t c = l->len + n;
+    T_GObjRel *d = (T_GObjRel *)vu_lg_L_S_GObjRel(l->data, (size_t)l->cap * sizeof(T_GObjRel), (size_t)c * sizeof(T_GObjRel), (size_t)l->len * sizeof(T_GObjRel));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+static inline T_GObjRel vu_pop_L_S_GObjRel(L_S_GObjRel *l, int line) {
+    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
+    return l->data[--l->len];
+}
+static inline __attribute__((always_inline)) void vu_push_L_S_GObjRel(L_S_GObjRel *l, T_GObjRel v) {
+    if (l->len == l->cap) vu_grow_L_S_GObjRel(l);
+    l->data[l->len++] = v;
+}
+/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
+   local's address goes nowhere and it stays in registers, its length not read back from memory after
+   each store of an element, which a byte's store could have changed as far as the C compiler knows
+   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
+   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
+static inline __attribute__((always_inline)) void vu_pushl_L_S_GObjRel(L_S_GObjRel *l, T_GObjRel v) {
+    if (l->len == l->cap) { L_S_GObjRel g = *l; vu_grow_L_S_GObjRel(&g); *l = g; }
+    l->data[l->len++] = v;
+}
+/* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
+   fields): its first buffer has the capacity the site's lists grew to before (*h, noted here), when
+   the thread's free list holds a buffer of that size, so most lists grow no more. The buffer is one
+   already freed, never new memory: while a site's lists are kept (pushed into a list of lists) the
+   free list of that size stays empty and each grows as before, so memory isn't worse. Taken at the
+   first push, so a list left empty takes nothing; out of line, so the function filling the list is
+   compiled as before (inlined, clang compiled bench/llm wordfreq's word loop differently). (Taken where the list is declared instead, Haiku's
+   calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
+   +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
+   tokens each, -11% instructions on top of the one-byte strings.) */
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_GObjRel(L_S_GObjRel *l, int64_t *h);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_GObjRel(L_S_GObjRel *l, int64_t *h) {
+    int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
+    if (c > l->cap && !l->data) {
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_GObjRel)
+        if (!vu_rl_L_S_GObjRel.on)
+#endif
+        {
+            void *p = vu_ltake((size_t)c * sizeof(T_GObjRel));
+            if (p) { l->data = (T_GObjRel *)p; l->cap = c; return; }
+        }
+    }
+    vu_grow_L_S_GObjRel(l);
+    vu_lh_note(h, l->cap, sizeof(T_GObjRel));
+}
+#endif
+static inline __attribute__((always_inline)) void vu_pushh_L_S_GObjRel(L_S_GObjRel *l, T_GObjRel v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_L_S_GObjRel(l, h);
+    l->data[l->len++] = v;
+}
+static inline __attribute__((always_inline)) void vu_pushlh_L_S_GObjRel(L_S_GObjRel *l, T_GObjRel v, int64_t *h) {
+    if (l->len == l->cap) { L_S_GObjRel g = *l; vu_growh_L_S_GObjRel(&g, h); *l = g; }
+    l->data[l->len++] = v;
+}
+static L_S_GObjRel vu_rep_L_S_GObjRel(L_S_GObjRel src, int64_t n, int line) {
+    L_S_GObjRel r = {0};
+    if (n > 0 && src.len > 0) {
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_GObjRel))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lf_L_S_GObjRel(src.data, (size_t)src.cap * sizeof(T_GObjRel));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
+        int64_t total = src.len * n;
+        r.data = (T_GObjRel *)vu_la_L_S_GObjRel((size_t)total * sizeof(T_GObjRel));
+        r.len = r.cap = total;
+        if (src.len == 1) { T_GObjRel v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
+        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_GObjRel));
+    }
+    vu_lf_L_S_GObjRel(src.data, (size_t)src.cap * sizeof(T_GObjRel));
+    return r;
+}
+/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the
+   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
+   allocation, free and growth of this type's buffers goes through these, so one made in a region is
+   never handed to the free lists, nor one made outside it to the region. */
 #if defined(VU_RGN) && defined(VU_RGNL_L_S_GlueSet)
 #define vu_rl_L_S_GlueSet (vu_tl.rl_L_S_GlueSet)
 static inline void *vu_la_L_S_GlueSet(size_t b) { if (vu_rl_L_S_GlueSet.on) return vu_rgnl_alloc(&vu_rl_L_S_GlueSet, b); return vu_lalloc(b); }
@@ -44524,8 +44892,10 @@ static void drop_S_SpSum(T_SpSum *p) { drop_Str(&p->f_name); drop_Str(&p->f_sum)
 static void drop_S_SpLines(T_SpLines *p) { drop_Str(&p->f_text); }
 static void drop_S_SpScan(T_SpScan *p) { drop_L_Int(&p->f_refs); drop_L_Int(&p->f_calls); }
 static void drop_S_GlueTok(T_GlueTok *p) { drop_Str(&p->f_t); }
-static void drop_S_GlueScan(T_GlueScan *p) { drop_L_Str(&p->f_deps); }
+static void drop_S_GlueScan(T_GlueScan *p) { drop_L_Str(&p->f_deps); drop_L_Str(&p->f_unknown); drop_L_Str(&p->f_gdefs); }
 static void drop_S_GlueSet(T_GlueSet *p) { drop_L_Str(&p->f_flags); drop_Str(&p->f_wrap); }
+static void drop_S_GObjSym(T_GObjSym *p) { drop_Str(&p->f_name); drop_Str(&p->f_sec); }
+static void drop_S_GObjRel(T_GObjRel *p) { drop_Str(&p->f_sec); drop_Str(&p->f_kind); drop_Str(&p->f_target); }
 static void drop_S_SpJob(T_SpJob *p) { drop_Str(&p->f_obj); drop_Str(&p->f_err); drop_Str(&p->f_c); }
 static void drop_S_Need(T_Need *p) { drop_Str(&p->f_source); drop_Str(&p->f_version); drop_Str(&p->f_name); drop_L_Str(&p->f_caps); }
 static void drop_S_Manifest(T_Manifest *p) { drop_Str(&p->f_path); drop_L_S_Need(&p->f_needs); }
@@ -45126,6 +45496,28 @@ VU_ONCE void vu_freeitems_L_S_GlueTok(void *v, int64_t n) { vu_dropitems_L_S_Glu
 VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p);
 #ifndef VU_PART
 VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GlueTok(p->data, p->len); vu_lfi_L_S_GlueTok(p->data, (size_t)p->cap * sizeof(T_GlueTok)); }, vu_freeitems_L_S_GlueTok, p->data, p->len); }
+#endif
+static inline L_S_GObjSym vu_spare_take_L_S_GObjSym(L_S_GObjSym *s) { L_S_GObjSym r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static void vu_dropitems_L_S_GObjSym(T_GObjSym *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GObjSym(&d[i]); }
+static inline void vu_spare_put_L_S_GObjSym(L_S_GObjSym *s, L_S_GObjSym *x) { if (!x->data) return; vu_dropitems_L_S_GObjSym(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_GObjSym); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_GObjSym) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_GObjSym(x->data, b); }
+VU_ONCE void vu_freeitems_L_S_GObjSym(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeitems_L_S_GObjSym(void *v, int64_t n) { vu_dropitems_L_S_GObjSym((T_GObjSym *)v, n); vu_lff_L_S_GObjSym(v); }
+#endif
+VU_ONCE void drop_L_S_GObjSym(L_S_GObjSym *p);
+#ifndef VU_PART
+VU_ONCE void drop_L_S_GObjSym(L_S_GObjSym *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GObjSym(p->data, p->len); vu_lfi_L_S_GObjSym(p->data, (size_t)p->cap * sizeof(T_GObjSym)); }, vu_freeitems_L_S_GObjSym, p->data, p->len); }
+#endif
+static inline L_S_GObjRel vu_spare_take_L_S_GObjRel(L_S_GObjRel *s) { L_S_GObjRel r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static void vu_dropitems_L_S_GObjRel(T_GObjRel *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GObjRel(&d[i]); }
+static inline void vu_spare_put_L_S_GObjRel(L_S_GObjRel *s, L_S_GObjRel *x) { if (!x->data) return; vu_dropitems_L_S_GObjRel(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_GObjRel); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_GObjRel) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_GObjRel(x->data, b); }
+VU_ONCE void vu_freeitems_L_S_GObjRel(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeitems_L_S_GObjRel(void *v, int64_t n) { vu_dropitems_L_S_GObjRel((T_GObjRel *)v, n); vu_lff_L_S_GObjRel(v); }
+#endif
+VU_ONCE void drop_L_S_GObjRel(L_S_GObjRel *p);
+#ifndef VU_PART
+VU_ONCE void drop_L_S_GObjRel(L_S_GObjRel *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GObjRel(p->data, p->len); vu_lfi_L_S_GObjRel(p->data, (size_t)p->cap * sizeof(T_GObjRel)); }, vu_freeitems_L_S_GObjRel, p->data, p->len); }
 #endif
 static inline L_S_GlueSet vu_spare_take_L_S_GlueSet(L_S_GlueSet *s) { L_S_GlueSet r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_GlueSet(T_GlueSet *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GlueSet(&d[i]); }
@@ -179729,409 +180121,4 @@ VU_FN bool fn_ty_word(vu_str *restrict v_t, vu_str *restrict v_w) {
     #line 18070 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN void fn_pp_pushed(T_Node *restrict v_e, L_S_Node *restrict v_out) {
-    #line 18081 "vuc.vu"
-    VU_ENTER("pp_pushed");
-    #line 18082 "vuc.vu"
-    VU_AT(VU_L(18082));
-    #line 18082 "vuc.vu"
-    if ((((((((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (vu_len(((*v_e).f_kids).len) == 2)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18082))).f_k, "field", 5))) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18082))).f_name, "push", 4))) && (vu_len(((*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18082))).f_kids).len) == 1)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18082))).f_kids, 0, VU_L(18082))).f_k, "name", 4))) && ({ vu_str _t1 = vu_str_lit("parpipe__Q", 10); bool _t2 = vu_startswith(&((*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18082))).f_kids, 0, VU_L(18082))).f_name), &(_t1)); drop_Str(&_t1); _t2; }))) {
-        #line 18083 "vuc.vu"
-        VU_AT(VU_L(18083));
-        #line 18083 "vuc.vu"
-        ({ T_Node _t3 = fn_copy_node(&(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 1, VU_L(18083))).f_kids, 0, VU_L(18083)))); vu_push_L_S_Node(&(*v_out), _t3); });
-        #line 18084 "vuc.vu"
-        VU_AT(VU_L(18084));
-        #line 18084 "vuc.vu"
-        return;
-    #line 18082 "vuc.vu"
-    }
-    #line 18085 "vuc.vu"
-    VU_AT(VU_L(18085));
-    #line 18085 "vuc.vu"
-    {
-        #line 18085 "vuc.vu"
-        L_S_Node *_t4 = &(*v_e).f_kids; int64_t _t5 = _t4->len;
-        #line 18085 "vuc.vu"
-        for (int64_t _t6 = 0; _t6 < _t5; _t6++) {
-            #line 18085 "vuc.vu"
-            T_Node *v_k = &_t4->data[_t6];
-            #line 18085 "vuc.vu"
-            VU_AT(VU_L(18085));
-            #line 18085 "vuc.vu"
-            ({ T_Node* _t8 = &(*v_k); L_S_Node* _t9 = &(*v_out); fn_pp_pushed(_t8, _t9);  });
-        #line 18085 "vuc.vu"
-        }
-    #line 18085 "vuc.vu"
-    }
-}
-/* vu-part */
-VU_FN bool fn_fn_calls(T_Node *restrict v_e, vu_str *restrict v_f) {
-    #line 18087 "vuc.vu"
-    VU_ENTER("fn_calls");
-    #line 18088 "vuc.vu"
-    VU_AT(VU_L(18088));
-    #line 18088 "vuc.vu"
-    if (((((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (vu_len(((*v_e).f_kids).len) > 0)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18088))).f_k, "name", 4))) && ({ vu_str *_t1 = &(*v_f); bool _t2 = (vu_str_eq(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(18088))).f_name, &(*_t1))); _t2; }))) {
-        #line 18088 "vuc.vu"
-        VU_AT(VU_L(18088));
-        #line 18088 "vuc.vu"
-        {
-            #line 18088 "vuc.vu"
-            bool _t3 = true;
-            #line 18088 "vuc.vu"
-            return _t3;
-        #line 18088 "vuc.vu"
-        }
-    #line 18088 "vuc.vu"
-    }
-    #line 18089 "vuc.vu"
-    VU_AT(VU_L(18089));
-    #line 18089 "vuc.vu"
-    VU_AT(VU_L(18089));
-    #line 18089 "vuc.vu"
-    {
-        #line 18089 "vuc.vu"
-        L_S_Node *_t4 = &(*v_e).f_kids; int64_t _t5 = _t4->len;
-        #line 18089 "vuc.vu"
-        for (int64_t _t6 = 0; _t6 < _t5; _t6++) {
-            #line 18089 "vuc.vu"
-            T_Node *v_k = &_t4->data[_t6];
-            #line 18090 "vuc.vu"
-            VU_AT(VU_L(18090));
-            #line 18090 "vuc.vu"
-            if (({ T_Node* _t8 = &(*v_k); vu_str* _t9 = &(*v_f); bool _t10 = fn_fn_calls(_t8, _t9);  _t10; })) {
-                #line 18090 "vuc.vu"
-                VU_AT(VU_L(18090));
-                #line 18090 "vuc.vu"
-                {
-                    #line 18090 "vuc.vu"
-                    bool _t11 = true;
-                    #line 18090 "vuc.vu"
-                    return _t11;
-                #line 18090 "vuc.vu"
-                }
-            #line 18090 "vuc.vu"
-            }
-        #line 18089 "vuc.vu"
-        }
-    #line 18089 "vuc.vu"
-    }
-    #line 18091 "vuc.vu"
-    VU_AT(VU_L(18091));
-    #line 18091 "vuc.vu"
-    {
-        #line 18091 "vuc.vu"
-        bool _t12 = false;
-        #line 18091 "vuc.vu"
-        return _t12;
-    #line 18091 "vuc.vu"
-    }
-    #line 18087 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN VU_CLONE vu_str fn_pf_why(T_G *restrict v_g, T_Node *restrict v_n) {
-    #line 18093 "vuc.vu"
-    VU_ENTER("pf_why");
-    #line 18094 "vuc.vu"
-    VU_AT(VU_L(18094));
-    #line 18094 "vuc.vu"
-    if (({ int64_t _t5 = ({ vu_str _t3 = vu_str_lit("pf", 2); int64_t _t4 = vu_str_find_from(&((*v_g).f_pm_offk), &(_t3), 0); drop_Str(&_t3); _t4; }); int64_t _t6 = 0; (_t5 >= _t6); })) {
-        #line 18094 "vuc.vu"
-        VU_AT(VU_L(18094));
-        #line 18094 "vuc.vu"
-        {
-            #line 18094 "vuc.vu"
-            vu_str _t7 = vu_str_lit("VU_PARMAP_OFF", 13);
-            #line 18094 "vuc.vu"
-            return _t7;
-        #line 18094 "vuc.vu"
-        }
-    #line 18094 "vuc.vu"
-    }
-    #line 18095 "vuc.vu"
-    VU_AT(VU_L(18095));
-    #line 18095 "vuc.vu"
-    if ((!vu_str_eq_lit(&(*v_n).f_v, "", 0))) {
-        #line 18095 "vuc.vu"
-        VU_AT(VU_L(18095));
-        #line 18095 "vuc.vu"
-        {
-            #line 18095 "vuc.vu"
-            vu_str _t8 = vu_str_copy(&(*v_n).f_v);
-            #line 18095 "vuc.vu"
-            return _t8;
-        #line 18095 "vuc.vu"
-        }
-    #line 18095 "vuc.vu"
-    }
-    #line 18096 "vuc.vu"
-    VU_AT(VU_L(18096));
-    #line 18096 "vuc.vu"
-    if ((vu_len(((*v_n).f_kids).len) < 3)) {
-        #line 18096 "vuc.vu"
-        VU_AT(VU_L(18096));
-        #line 18096 "vuc.vu"
-        {
-            #line 18096 "vuc.vu"
-            vu_str _t9 = vu_str_lit("?", 1);
-            #line 18096 "vuc.vu"
-            return _t9;
-        #line 18096 "vuc.vu"
-        }
-    #line 18096 "vuc.vu"
-    }
-    #line 18097 "vuc.vu"
-    VU_AT(VU_L(18097));
-    #line 18097 "vuc.vu"
-    if ((*v_g).f_par_on) {
-        #line 18097 "vuc.vu"
-        VU_AT(VU_L(18097));
-        #line 18097 "vuc.vu"
-        {
-            #line 18097 "vuc.vu"
-            vu_str _t10 = vu_str_lit("inside a par loop", 17);
-            #line 18097 "vuc.vu"
-            return _t10;
-        #line 18097 "vuc.vu"
-        }
-    #line 18097 "vuc.vu"
-    }
-    #line 18098 "vuc.vu"
-    VU_AT(VU_L(18098));
-    #line 18098 "vuc.vu"
-    if ((*v_g).f_par_omp) {
-        #line 18098 "vuc.vu"
-        VU_AT(VU_L(18098));
-        #line 18098 "vuc.vu"
-        {
-            #line 18098 "vuc.vu"
-            vu_str _t11 = vu_str_lit("par loops are OpenMP's here", 27);
-            #line 18098 "vuc.vu"
-            return _t11;
-        #line 18098 "vuc.vu"
-        }
-    #line 18098 "vuc.vu"
-    }
-    #line 18099 "vuc.vu"
-    VU_AT(VU_L(18099));
-    #line 18099 "vuc.vu"
-    if ((*v_g).f_pm_off) {
-        #line 18099 "vuc.vu"
-        VU_AT(VU_L(18099));
-        #line 18099 "vuc.vu"
-        {
-            #line 18099 "vuc.vu"
-            vu_str _t12 = vu_str_lit("VU_PARMAP=off", 13);
-            #line 18099 "vuc.vu"
-            return _t12;
-        #line 18099 "vuc.vu"
-        }
-    #line 18099 "vuc.vu"
-    }
-    #line 18100 "vuc.vu"
-    VU_AT(VU_L(18100));
-    #line 18100 "vuc.vu"
-    T_Node *v_lp = &(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*v_n).f_kids, 1, VU_L(18100))).f_kids, 0, VU_L(18100)));
-    #line 18101 "vuc.vu"
-    VU_AT(VU_L(18101));
-    #line 18101 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_lp).f_k, "each", 4))) {
-        #line 18102 "vuc.vu"
-        VU_AT(VU_L(18102));
-        #line 18102 "vuc.vu"
-        vu_str v_t = fn_probe_type(&(*v_g), &(*vu_atn_L_S_Node(&(*v_lp).f_kids, 0, VU_L(18102))));
-        #line 18103 "vuc.vu"
-        VU_AT(VU_L(18103));
-        #line 18103 "vuc.vu"
-        if (({ vu_str _t16 = ({ T_G* _t13 = &(*v_g); vu_str* _t14 = &v_t; vu_str _t15 = fn_tkind(_t13, _t14);  _t15; }); bool _t17 = (!vu_str_eq_lit(&_t16, "list", 4)); drop_Str(&_t16); _t17; })) {
-            #line 18103 "vuc.vu"
-            VU_AT(VU_L(18103));
-            #line 18103 "vuc.vu"
-            {
-                #line 18103 "vuc.vu"
-                vu_str _t18 = vu_str_lit("it doesn't go through a list", 28);
-                #line 18103 "vuc.vu"
-                drop_Str(&v_t);
-                #line 18103 "vuc.vu"
-                return _t18;
-            #line 18103 "vuc.vu"
-            }
-        #line 18103 "vuc.vu"
-        }
-        #line 18101 "vuc.vu"
-        drop_Str(&v_t);
-    #line 18101 "vuc.vu"
-    }
-    #line 18105 "vuc.vu"
-    VU_AT(VU_L(18105));
-    #line 18105 "vuc.vu"
-    T_Node v_body = fn_copy_node(&(*vu_at_L_S_Node(&(*v_lp).f_kids, vu_sub(vu_len(((*v_lp).f_kids).len), 1, VU_L(18105)), VU_L(18105))));
-    #line 18106 "vuc.vu"
-    VU_AT(VU_L(18106));
-    #line 18106 "vuc.vu"
-    int64_t v_at = (-(int64_t)1);
-    #line 18107 "vuc.vu"
-    VU_AT(VU_L(18107));
-    #line 18107 "vuc.vu"
-    {
-        #line 18107 "vuc.vu"
-        int64_t _t19 = 0; int64_t _t20 = vu_len((v_body.f_kids).len);
-        #line 18107 "vuc.vu"
-        if ((_t19 >= _t20 || ((__int128)_t19 + (0) >= 0 && (__int128)_t20 - 1 + (0) < (__int128)((v_body).f_kids).len))) {
-            #line 18107 "vuc.vu"
-            for (int64_t v_k = _t19; v_k < _t20; v_k++) {
-                #line 18108 "vuc.vu"
-                VU_AT(VU_L(18108));
-                #line 18108 "vuc.vu"
-                if (((*(&(v_body.f_kids).data[v_k])).f_id == (*v_n).f_prec)) {
-                    #line 18108 "vuc.vu"
-                    VU_AT(VU_L(18108));
-                    #line 18108 "vuc.vu"
-                    v_at = v_k;
-                #line 18108 "vuc.vu"
-                }
-            #line 18107 "vuc.vu"
-            }
-        #line 18107 "vuc.vu"
-        }
-        #line 18107 "vuc.vu"
-        else {
-            #line 18107 "vuc.vu"
-            for (int64_t v_k = _t19; v_k < _t20; v_k++) {
-                #line 18108 "vuc.vu"
-                VU_AT(VU_L(18108));
-                #line 18108 "vuc.vu"
-                if (((*vu_atn_L_S_Node(&v_body.f_kids, v_k, VU_L(18108))).f_id == (*v_n).f_prec)) {
-                    #line 18108 "vuc.vu"
-                    VU_AT(VU_L(18108));
-                    #line 18108 "vuc.vu"
-                    v_at = v_k;
-                #line 18108 "vuc.vu"
-                }
-            #line 18107 "vuc.vu"
-            }
-        #line 18107 "vuc.vu"
-        }
-    #line 18107 "vuc.vu"
-    }
-    #line 18109 "vuc.vu"
-    VU_AT(VU_L(18109));
-    #line 18109 "vuc.vu"
-    if (((v_at < 0) || (vu_len(((*vu_at_L_S_Node(&v_body.f_kids, v_at, VU_L(18109))).f_kids).len) < 2))) {
-        #line 18109 "vuc.vu"
-        VU_AT(VU_L(18109));
-        #line 18109 "vuc.vu"
-        {
-            #line 18109 "vuc.vu"
-            vu_str _t25 = vu_str_lit("?", 1);
-            #line 18109 "vuc.vu"
-            drop_S_Node(&v_body);
-            #line 18109 "vuc.vu"
-            return _t25;
-        #line 18109 "vuc.vu"
-        }
-    #line 18109 "vuc.vu"
-    }
-    #line 18110 "vuc.vu"
-    VU_AT(VU_L(18110));
-    #line 18110 "vuc.vu"
-    { L_S_Node _t26 = ({ L_S_Node _t28 = {0}; _t28; }); L_S_Node *_t27 = &(*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&v_body.f_kids, v_at, VU_L(18110))).f_kids, 1, VU_L(18110))).f_kids; drop_L_S_Node(_t27); *_t27 = _t26; }
-    #line 18112 "vuc.vu"
-    VU_AT(VU_L(18112));
-    #line 18112 "vuc.vu"
-    if (((!vu_str_eq_lit(&(*v_g).f_fn_now, "", 0)) && ({ T_Node* _t29 = &v_body; vu_str* _t30 = &(*v_g).f_fn_now; bool _t31 = fn_fn_calls(_t29, _t30);  _t31; }))) {
-        #line 18112 "vuc.vu"
-        VU_AT(VU_L(18112));
-        #line 18112 "vuc.vu"
-        {
-            #line 18112 "vuc.vu"
-            vu_str _t37 = ({ vu_str _t32 = vu_str_lit("it calls ", 9); vu_str _t36 = ({ vu_str _t33 = vu_str_lit(", the function it's in", 22); vu_str _t35 = ({ vu_str _t34 = {0}; vu_str_reserve(&_t34, (_t32).len + ((*v_g).f_fn_now).len + (_t33).len); vu_str_cat(&_t34, &_t32); vu_str_cat(&_t34, &(*v_g).f_fn_now); vu_str_cat(&_t34, &_t33); _t34; }); drop_Str(&_t33); _t35; }); drop_Str(&_t32); _t36; });
-            #line 18112 "vuc.vu"
-            drop_S_Node(&v_body);
-            #line 18112 "vuc.vu"
-            return _t37;
-        #line 18112 "vuc.vu"
-        }
-    #line 18112 "vuc.vu"
-    }
-    #line 18113 "vuc.vu"
-    VU_AT(VU_L(18113));
-    #line 18113 "vuc.vu"
-    M3_StrBool v_decls = ({ M3_StrBool _t38 = {0};  _t38; });
-    #line 18114 "vuc.vu"
-    VU_AT(VU_L(18114));
-    #line 18114 "vuc.vu"
-    ({ T_Node* _t39 = &v_body; M3_StrBool* _t40 = &v_decls; fn_unord_decls(_t39, _t40);  });
-    #line 18115 "vuc.vu"
-    VU_AT(VU_L(18115));
-    #line 18115 "vuc.vu"
-    { bool _t41 = true; vu_mset_M3_StrBool(&v_decls, &(*v_lp).f_name, _t41, VU_L(18115)); }
-    #line 18116 "vuc.vu"
-    VU_AT(VU_L(18116));
-    #line 18116 "vuc.vu"
-    vu_str v_w = ({ T_G* _t42 = &(*v_g); T_Node* _t43 = &v_body; M3_StrBool* _t44 = &v_decls; vu_str _t45 = fn_ap_walk(_t42, _t43, _t44);  _t45; });
-    #line 18117 "vuc.vu"
-    VU_AT(VU_L(18117));
-    #line 18117 "vuc.vu"
-    if ((({ vu_str *_t46 = &v_w; bool _t47 = (vu_str_eq_lit(&(*_t46), "", 0)); _t47; }) && ({ T_G* _t48 = &(*v_g); T_Node* _t49 = &(*v_lp); bool _t50 = fn_ph_hoists(_t48, _t49);  _t50; }))) {
-        #line 18117 "vuc.vu"
-        VU_AT(VU_L(18117));
-        #line 18117 "vuc.vu"
-        {
-            #line 18117 "vuc.vu"
-            vu_str _t51 = vu_str_lit("a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it", 109);
-            #line 18117 "vuc.vu"
-            drop_Str(&v_w);
-            #line 18117 "vuc.vu"
-            drop_M3_StrBool(&v_decls);
-            #line 18117 "vuc.vu"
-            drop_S_Node(&v_body);
-            #line 18117 "vuc.vu"
-            return _t51;
-        #line 18117 "vuc.vu"
-        }
-    #line 18117 "vuc.vu"
-    }
-    #line 18118 "vuc.vu"
-    VU_AT(VU_L(18118));
-    #line 18118 "vuc.vu"
-    if (({ vu_str *_t52 = &v_w; bool _t53 = (vu_str_eq_lit(&(*_t52), "", 0)); _t53; })) {
-        #line 18118 "vuc.vu"
-        VU_AT(VU_L(18118));
-        #line 18118 "vuc.vu"
-        {
-            #line 18118 "vuc.vu"
-            vu_str _t57 = ({ T_G* _t54 = &(*v_g); T_Node* _t55 = &(*v_lp); vu_str _t56 = fn_alone_why(_t54, _t55);  _t56; });
-            #line 18118 "vuc.vu"
-            drop_Str(&v_w);
-            #line 18118 "vuc.vu"
-            drop_M3_StrBool(&v_decls);
-            #line 18118 "vuc.vu"
-            drop_S_Node(&v_body);
-            #line 18118 "vuc.vu"
-            return _t57;
-        #line 18118 "vuc.vu"
-        }
-    #line 18118 "vuc.vu"
-    }
-    #line 18119 "vuc.vu"
-    VU_AT(VU_L(18119));
-    #line 18119 "vuc.vu"
-    {
-        #line 18119 "vuc.vu"
-        vu_str _t58 = VU_MV(v_w);
-        #line 18119 "vuc.vu"
-        drop_M3_StrBool(&v_decls);
-        #line 18119 "vuc.vu"
-        drop_S_Node(&v_body);
-        #line 18119 "vuc.vu"
-        return _t58;
-    #line 18119 "vuc.vu"
-    }
-    #line 18093 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 284145314 */
+#include "vuc_seed_tail.h" /* 919208912 */

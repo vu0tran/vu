@@ -161,10 +161,67 @@ Attack rounds:
    compiler's own files are there: `head-*.h`, keyed `.c` files, objects), and `-I` written joined to
    a relative folder isn't made absolute for those batches (as on main).
 
+**The third review: the decision moved to the glue's object.** A third review broke the token scan
+four more ways, and found three older holes, all crashing release builds: any `#` line with two
+quotes read as a linemarker (`#ident "<sysdir>/version.h"` made the rest of the glue the system's);
+a raw string `R"(")"` (gnu11 takes them) desynced the tokens and hid a hook handed to
+`pthread_introspection_hook_install`; `#pragma clang attribute push (__attribute__((constructor)),
+...)` made a hidden constructor; `..` resolved as text, so an include through a symbolic link could
+name a project file as a system header; `extern void rel(void *) __asm__("_free")`; and libc functions
+that free what they're given (hdestroy's keys on macOS, `sl_free(sl, 1)`,
+`DISPATCH_DATA_DESTRUCTOR_FREE`). So the decision is now made on what the linker sees (gs_object):
+- Each compile's scan also compiles the program's C up to and including the glue to an object (`-c`),
+  with that compile's options, at -O0 so nothing is inlined into or out of the glue's functions, and
+  with the -D/-U that give it the predefined macros of the build's own level and of its sanitizers
+  (diffed from `-dM -E`; the sanitizers' instrumentation, a constructor and calls in every function,
+  is left out). A table in its own section (`vukp<tag>`) keeps every glue function the program calls,
+  and the object must show them all or neither mode is kept. llvm-objdump (macOS) or GNU objdump (ELF)
+  gives the symbols, relocations and, for x28, the disassembly. The runtime's own definitions are the
+  names defined before the glue in the program's C (functions, variables, asm labels); code only they
+  refer to (a system header's inline function) is theirs too; everything else is the glue's.
+- **Carving** goes off on a reference from the glue to free, realloc and its kin (by symbol, so asm
+  labels count), the malloc_zone calls that take a buffer, hdestroy, sl_free/sl_delete, dispatch's
+  free and munmap destructors, xdr_free, freezero, the argz/envz family, dlopen/dlsym, an
+  `__interpose` section, or a definition of an allocator's name.
+- **x28** goes off on any constructor or destructor section entry but the runtime's own; a reference
+  to a function not on a list of C library functions known not to call back on another thread
+  (a symbol another part of a split build defines counts as the glue's); an address of the runtime's
+  functions; an address of a glue function, unless it is taken only for the wrappers (the scan makes
+  `vu_thread_create`/`vu_atexit` macros that put the function in a `vuwr<tag>` section), is a
+  `VU_CALLBACK` (placed in a `vucb<tag>` section), or is pure (it calls only leaf functions such as
+  memcmp, strcmp, ctype, and pure glue functions, nothing through a pointer); any instruction writing
+  x28 but a save and restore, unless the function refers to nothing and saves and restores it (code
+  standing for a foreign library, ffi 52); a global function the dynamic linker could take for libc's.
+- The token scan stays, only able to turn a mode off; it now takes a linemarker only as `# <digit>`,
+  and a raw string or a `#pragma` that gives code attributes or sections turns both modes off.
+  Symbolic links in include paths aren't resolved by it: the object doesn't depend on file names.
+- New ffi cases 91-96 (raw string and introspection hook, pragma constructor, asm-labeled free,
+  hdestroy, sl_free, dispatch free) and run_ffi.py checks for `#ident` and the link-and-`..` include,
+  built from the C compiler's own include folder. Each fails (crash, abort, or a wrong mode) on
+  a2c990671's compiler and passes now; the earlier 63-90 pass.
+- Attack round 9 (this redesign against the earlier cases) found five places where the object said
+  more than the glue meant, each fixed: an asm-defined function of the runtime's (`vu_ctx_switch_a64`,
+  a label in a string) and a split build's `VU_G` variables (common symbols, `*COM*`) read as the
+  glue's; clang saving and restoring x28 in a function with a large frame even when it's reserved
+  (vgolint's gl_replace); ctype's `isupper` called, not inlined, at -O0; and the sanitizers'
+  constructor and per-function instrumentation in `--san` builds (now compiled without them, with
+  their macros).
+- Cost: one scan's object is a clang -O0 `-c` of the runtime and glue (about 0.11 s of CPU for
+  vknip's 780 KB, since unused static functions aren't emitted), three objdump runs (0.01 s) and two
+  `-dM -E` runs; a small glue program's build went from 0.50 to 0.64 s of user CPU (3 runs each). One to
+  four scans a build, as before; still nothing cached.
+- All four tools keep both modes. Against origin/main 2a962a45a's compiler, same tool source, 3
+  interleaved runs (median), outputs identical: vknip 3.451G -> 3.123G instructions (-9.5%, cycles
+  -6.3%, 163.4 -> 149.0 MB), vtsc -4.5% (cycles -4.7%, 272.3 -> 255.0 MB), vlint -1.8% (cycles -1.2%,
+  73.4 -> 74.2 MB), vgolint -0.0% (cycles -1.2%, 71.3 -> 71.5 MB).
+- Not testable here: the ELF path (no gcc or GNU objdump on this Mac; section-relative relocations
+  are mapped to the symbol at their place, as gas writes them for static functions). If its object
+  can't be read, neither mode is kept, which is safe but slower.
+
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 139 passed with
+tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 153 passed (after the third review; 139 before it) with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 

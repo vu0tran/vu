@@ -1,0 +1,17 @@
+# attack: a constructor made by `#pragma clang attribute push (__attribute__((constructor)), apply_to = function)`, which makes a string before main: no VU_FTL_X28 (mode 0), and the string was made
+# expect: output 0 20 true
+extern "../glue/attrctor.c":
+  fn mode(ffi: Ffi) -> Int
+  fn early_len(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  print("{mode(ffi)} {early_len(ffi)} {t > 0}")

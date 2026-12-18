@@ -254,5 +254,58 @@ r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
 left = [f for f in os.listdir(os.path.join(edir, 'out')) if f.startswith('.vu_glue_scan')]
 check('glue found next to the --emit-c file is the glue scanned (carving off), and the scan leaves no file there',
       r1[0] == 0 and r1[1].strip() == '36' and not left, f'{r1} {left}')
+# A system include folder named where the token scan reads file names: an #ident line with one in
+# quotes, and an include whose path goes through a symbolic link and back up with .. to a project
+# file in a folder named as a system one. The decision is made on the glue's object, so neither
+# hides the glue's free from it.
+vrc, _, verr = run(['cc', '-E', '-v', '-x', 'c', '/dev/null', '-o', '/dev/null'])
+sysd = []
+on = False
+for ln in verr.split('\n'):
+    if ln.startswith('#include <...> search starts here'):
+        on = True
+    elif ln.startswith('End of search list'):
+        on = False
+    elif on:
+        sysd.append(os.path.normpath(ln.strip().removesuffix(' (framework directory)')))
+sysdir = next((x for x in sysd if os.path.isdir(x) and '/include' in x), '')
+take_free = """static int64_t sy_take(void) {
+    vu_str s = vu_str_from("abcdefghijklmnopqrstuvwxyz0123456789", 36);
+    int64_t n = s.len;
+    SY_RELEASE(s.data);
+    return n;
+}
+"""
+if not sysdir:
+    print('skip  system folder names in the glue: no system include folder found')
+else:
+    idir = os.path.join(work, 'ident')
+    os.makedirs(idir)
+    open(os.path.join(idir, 'main.vu'), 'w').write('extern "ident.c":\n  fn sy_take(ffi: Ffi) -> Int\n\nfn main(ffi: Ffi):\n  print("{sy_take(ffi)}")\n')
+    open(os.path.join(idir, 'ident.c'), 'w').write('#include <stdint.h>\n#include <stdlib.h>\n#ident "' + sysdir + '/version.h"\nstatic void (*sy_rel)(void *) = free;\n#define SY_RELEASE(p) sy_rel(p)\n' + take_free)
+    exe = os.path.join(work, 'ident_exe')
+    rc1, _, e1 = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=idir)
+    r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
+    check('glue after an #ident naming a system header: carving is off', r1[0] == 0 and r1[1].strip() == '36', f'{sysdir} {r1}')
+    # (l points into deep/: l/.. and the ..s after it climb, as written, to /, then down to the system
+    # folder; through the link they stop at work, under which a folder of the same name holds release.h)
+    ldir2 = os.path.join(os.path.realpath(work), 'linkdots')
+    proj = os.path.join(ldir2, 'proj')
+    wdepth = len([c for c in ldir2.split('/') if c])
+    deep = os.path.join(ldir2, *['d'] * (wdepth + 2))
+    os.makedirs(proj)
+    os.makedirs(deep)
+    os.symlink(deep, os.path.join(proj, 'l'))
+    fake = os.path.join(ldir2 + sysdir)
+    os.makedirs(fake)
+    open(os.path.join(fake, 'release.h'), 'w').write('#include <stdlib.h>\nstatic void (*sy_rel)(void *) = free;\n#define SY_RELEASE(p) sy_rel(p)\n')
+    inc = 'l/' + '../' * (wdepth + 2) + sysdir.lstrip('/') + '/release.h'
+    open(os.path.join(proj, 'main.vu'), 'w').write('extern "dots.c":\n  fn sy_take(ffi: Ffi) -> Int\n\nfn main(ffi: Ffi):\n  print("{sy_take(ffi)}")\n')
+    open(os.path.join(proj, 'dots.c'), 'w').write('#include <stdint.h>\n#include "' + inc + '"\n' + take_free)
+    exe = os.path.join(work, 'linkdots_exe')
+    rc1, _, e1 = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=proj)
+    r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
+    check('glue whose header is reached through a link and .. that reads, as written, as a system folder: carving is off',
+          r1[0] == 0 and r1[1].strip() == '36', f'{inc} {r1}')
 print(f'{passed} passed, {failed} failed')
 sys.exit(1 if failed else 0)

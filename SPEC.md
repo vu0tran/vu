@@ -1345,12 +1345,18 @@ other glue still works, without that mode. Direct calls of `pthread_create` and 
 wrappers (macros make them so in that mode), and a function handed to a C library that touches no
 thread state (a qsort comparator that only compares bytes) needs no `VU_CALLBACK`. Whether the glue
 can keep that mode, and the runtime's carved buffers (glue that frees a buffer other than by a direct
-call of `free` or `realloc` can't), is decided on the glue as the C compiler sees it: the build runs
-the preprocessor with the options of every compile that includes it over it, so macros,
-conditionals and includes at any depth count as they will be compiled. Only the C compiler's own
-system headers are left out, by their folder; every other file the glue includes counts as the glue's
-(a vendored header too, whatever it says of itself), and glue with a line directive of its own
-(`#line`) keeps neither.
+call of `free` or `realloc` can't), is decided on the glue as the linker would see it: the build
+compiles the program's C up to and including the glue to an object, with the options of every compile
+that includes it (at -O0, with the predefined macros of the build's own level, so nothing of the glue's
+is inlined away), and reads its symbols and relocations. Carving goes off on any reference to a
+function that frees or reallocates a buffer it's given (free under any name, asm labels too, realloc,
+the zone functions, hdestroy, sl_free, dispatch's free destructor...) or to dlopen/dlsym. The register
+mode goes off on a constructor or destructor, a reference to a C library function not known to call
+nothing back on another thread, a write to x28, or a function's address taken other than for the
+wrappers, `VU_CALLBACK`, or a pure function (one that calls only leaf functions such as memcmp, nothing
+through a pointer). A scan of the preprocessor's output can only turn a mode off, as can a linked
+library; glue with a line directive of its own (`#line`), a raw string or a `#pragma` that gives
+functions attributes keeps neither.
 
 ## Libraries for C and Python
 
