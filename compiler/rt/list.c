@@ -113,6 +113,41 @@ static inline __attribute__((always_inline)) void vu_pushl_@@M@@(@@L@@ *l, @@E@@
     if (l->len == l->cap) { @@L@@ g = *l; vu_grow_@@M@@(&g); *l = g; }
     l->data[l->len++] = v;
 }
+/* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
+   fields): its first buffer has the capacity the site's lists grew to before (*h, noted here), when
+   the thread's free list holds a buffer of that size, so most lists grow no more. The buffer is one
+   already freed, never new memory: while a site's lists are kept (pushed into a list of lists) the
+   free list of that size stays empty and each grows as before, so memory isn't worse. Taken at the
+   first push, so a list left empty takes nothing; out of line, so the function filling the list is
+   compiled as before (inlined, clang compiled bench/llm wordfreq's word loop differently). (Taken where the list is declared instead, Haiku's
+   calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
+   +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
+   tokens each, -11% instructions on top of the one-byte strings.) */
+__attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
+    int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
+    if (c > l->cap && !l->data) {
+#if defined(VU_RGN) && defined(VU_RGNL_@@M@@)
+        if (!vu_rl_@@M@@.on)
+#endif
+        {
+            void *p = vu_ltake((size_t)c * sizeof(@@E@@));
+            if (p) { l->data = (@@E@@ *)p; l->cap = c; return; }
+        }
+    }
+    vu_grow_@@M@@(l);
+    vu_lh_note(h, l->cap, sizeof(@@E@@));
+}
+#endif
+static inline __attribute__((always_inline)) void vu_pushh_@@M@@(@@L@@ *l, @@E@@ v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_@@M@@(l, h);
+    l->data[l->len++] = v;
+}
+static inline __attribute__((always_inline)) void vu_pushlh_@@M@@(@@L@@ *l, @@E@@ v, int64_t *h) {
+    if (l->len == l->cap) { @@L@@ g = *l; vu_growh_@@M@@(&g, h); *l = g; }
+    l->data[l->len++] = v;
+}
 static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
     @@L@@ r = {0};
     if (n > 0 && src.len > 0) {

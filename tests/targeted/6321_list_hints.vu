@@ -1,0 +1,132 @@
+# attack: var xs: [T] = [] filled by pushes takes a freed buffer of the site's learned capacity: lists kept, dropped, reassigned, returned, nested, of structs and bytes
+# expect: output 8950 2934 t0 5 | 2066 | 367,1781,06476,569, | 41 p2 | 5 b4 0 | 31 d0 d30 | 25 130 10 | 1900
+type P:
+  x: Int
+  name: Str
+
+fn toks(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    if s[i] == ' ':
+      i += 1
+      continue
+    var j = i
+    while j < s.len and s[j] != ' ': j += 1
+    out.push(s[i..j])
+    i = j
+  return out
+
+fn nums(n: Int) -> [Int]:
+  var out: [Int] = []
+  var k = 0
+  while k < n:
+    out.push(k * 1000000007)
+    k += 1
+  return out
+
+fn bseq(n: Int) -> [Byte]:
+  var out: [Byte] = []
+  var k = 0
+  while k < n:
+    out.push(byte(65 + k % 26))
+    k += 1
+  return out
+
+fn pts(n: Int) -> [P]:
+  var out: [P] = []
+  var k = 0
+  while k < n:
+    out.push(P(k, "p{k}"))
+    k += 1
+  return out
+
+fn nest(d: Int) -> [[Str]]:
+  var out: [[Str]] = []
+  var k = 0
+  while k < d:
+    out.push(toks("a b{k} c"))
+    k += 1
+  return out
+
+fn deep(n: Int) -> [Str]:
+  var out: [Str] = []
+  if n > 0:
+    let inner = deep(n - 1)
+    for s in inner: out.push(s)
+  out.push("d{n}")
+  return out
+
+fn again(n: Int) -> Int:
+  var xs: [Str] = []
+  var t = 0
+  for r in 0..3:
+    var k = 0
+    while k < n + r:
+      xs.push("{k}")
+      k += 1
+    t += xs.len
+    xs = []
+    xs.push("z")
+    t += xs.len
+  let ys = xs
+  var zs: [Str] = []
+  zs = ys
+  zs.push("w")
+  return t + zs.len
+
+fn work(i: Int) -> Int:
+  let ts = toks("x{i} y z w v u t s r q p o n m l k j i h g f e d c b a {i}")
+  var t = 0
+  for s in ts: t += s.len
+  return t
+
+fn main():
+  var res: [Str] = []
+  var kept: [[Str]] = []
+  var total = 0
+  for r in 0..300:
+    var line = ""
+    for k in 0..(r * 7) % 61: line += "t{k % 10} "
+    let ts = toks(line)
+    total += ts.len
+    if r % 3 == 0: kept.push(ts)
+  var ks = 0
+  for l in kept: ks += l.len
+  res.push("{total} {ks} {kept[1][0]} {kept[99].len}")
+  var ns = 0
+  for n in [0, 1, 3, 4, 5, 40, 2, 200, 7, 0, 129, 1]:
+    let v = nums(n)
+    ns += v.len
+    if v.len > 0: ns += v[v.len - 1] % 1000
+  res.push("{ns}")
+  var bs = ""
+  for n in [3, 17, 0, 64, 5]:
+    let b = bseq(n)
+    bs += "{b.len}"
+    if b.len > 0: bs += "{int(b[b.len - 1])},"
+  res.push(bs)
+  var ps = 0
+  for n in [1, 9, 2, 33]:
+    var p = pts(n)
+    p.push(P(-1, "end"))
+    p.push(P(-2, "start"))
+    p.swap(0, p.len - 1)
+    let q = p.pop()
+    ps += p.len + q.x + p[0].x
+  let p3 = pts(3)
+  res.push("{ps} {p3[2].name}")
+  let nn = nest(5)
+  let n0 = nest(0)
+  res.push("{nn.len} {nn[4][1]} {n0.len}")
+  let dd = deep(30)
+  res.push("{dd.len} {dd[0]} {dd[30]}")
+  res.push("{again(5)} {again(40)} {again(0)}")
+  var outs: [Int] = []
+  for i in 0..64: outs.push(0)
+  par for i in 0..64:
+    outs[i] = work(i)
+  var all = 0
+  for o in outs: all += o
+  res.push("{all}")
+  print(" | ".join(res))

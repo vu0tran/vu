@@ -2448,6 +2448,35 @@ static VU_AINL void *vu_lalloc_in(size_t b) {
 #endif
     return vu_lalloc(b);
 }
+/* A list buffer of b bytes from the thread's free list, or NULL when that list is empty: memory already
+   freed, never new (vu_growh_*). Sanitizer and --malloc builds: malloc's, so the capacity a hint gives
+   is exercised there too. */
+static VU_AINL void *vu_ltake(size_t b) {
+#ifndef VU_MALLOC
+    if (VU_LSIZE(b)) {
+        vu_lpool *lp = vu_lp_p();
+        size_t k = b >> 3;
+        void *p = lp->free[k];
+        if (p) {
+            VU_UNPOISON(p, b);
+            memcpy(&lp->free[k], p, sizeof(void *));
+            lp->num[k]--;
+            return p;
+        }
+    }
+    return NULL;
+#else
+    void *p = malloc(b);
+    if (!p) vu_oom();
+    return p;
+#endif
+}
+/* A site's hint (vu_growh_*): the largest capacity its lists grew to, as long as that is at most
+   VU_LMAX bytes (a free list's sizes). (Relaxed: a site's lists may be made on several threads, and
+   any value one of them stored is a good hint.) */
+static inline void vu_lh_note(int64_t *h, int64_t c, size_t es) {
+    if ((uint64_t)c * es <= VU_LMAX && c > __atomic_load_n(h, __ATOMIC_RELAXED)) __atomic_store_n(h, c, __ATOMIC_RELAXED);
+}
 static VU_AINL void vu_lfree_in(void *p, size_t b) {
     VU_RGN_CHECK(p);
 #ifndef VU_MALLOC
@@ -3630,6 +3659,17 @@ static inline int64_t vu_scan_rel(int64_t len, int64_t v) {
     if (v < -((int64_t)1 << 60) || v > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
     return len - v;
 }
+/* Every one-byte string as static text (cap 0: never freed, and never written: a change copies it
+   first), each byte followed by a 0. A piece, copy or chr() of one byte is a pointer into this table:
+   no buffer, nothing to free (a tokenizer's operators and digits: bench/llm's Haiku calc, whose
+   tokens are all one byte, -15% instructions). 16 bytes of padding after the last, as text that
+   may be read 16 bytes at a time. */
+#define VU_B1_2(n) (n), 0, (n) + 1, 0
+#define VU_B1_8(n) VU_B1_2(n), VU_B1_2((n) + 2), VU_B1_2((n) + 4), VU_B1_2((n) + 6)
+#define VU_B1_32(n) VU_B1_8(n), VU_B1_8((n) + 8), VU_B1_8((n) + 16), VU_B1_8((n) + 24)
+#define VU_B1_128(n) VU_B1_32(n), VU_B1_32((n) + 32), VU_B1_32((n) + 64), VU_B1_32((n) + 96)
+static const uint8_t vu_byte1[512 + 16] __attribute__((aligned(16), unused)) = {VU_B1_128(0), VU_B1_128(128)};
+#define VU_STR1(c) ((vu_str){(uint8_t *)&vu_byte1[2 * (size_t)(uint8_t)(c)], 1, 0})
 /* let x = s[a..b]: those bytes of s, not copied (cap 0: never freed); the compiler has x take a copy
    before s changes */
 static inline vu_str vu_str_view(const vu_str *s, int64_t a, int64_t b, int line) {
@@ -3668,7 +3708,8 @@ __attribute__((noinline)) VU_ONCE vu_str vu_str_piece_g(const vu_str *s, int64_t
     return r;
 }
 #endif
-static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
+/* (vu_str_piece_own: always a buffer of its own, for a string that will grow: var x = s[a..b]) */
+static inline vu_str vu_str_piece_own(const vu_str *s, int64_t a, int64_t n) {
     if ((uint64_t)n - 1 < 16 && (s->cap >= a + 16 || (s->cap != 0 && (s->len >= a + 16 || VU_PAGE_READ16(s->data + a))))) {
         uint8_t *p = vu_spop16();
         if (__builtin_expect(p != NULL, 1)) {
@@ -3678,11 +3719,24 @@ static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
     }
     return vu_str_piece_g(s, a, n);
 }
+/* (a piece of one byte is static text from vu_byte1: no buffer to take or free) */
+static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
+    if (n == 1) return VU_STR1(s->data[a]);
+    return vu_str_piece_own(s, a, n);
+}
 /* s[a..b]: a new string of exactly those bytes */
 static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
     if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
     return vu_str_piece(s, a, b - a);
+}
+/* var x = s[a..b], x = s[a..b]: the same, in a buffer of its own when it can be (x may grow next, as a
+   number padded with zeros does: the copy a one-byte string's first change makes costs more than the
+   buffer) */
+static inline vu_str vu_str_slice_own(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    return vu_str_piece_own(s, a, b - a);
 }
 /* s = s[a..b], s a variable (the assignment drops its old value): the same check as s[a..b]. When s
    owns its buffer the bytes stay in it, moved to the front (s = s[0..k] only shortens it): no
@@ -3863,6 +3917,7 @@ __attribute__((noinline)) VU_ONCE vu_str vu_str_dup_g(const vu_str *s);
 __attribute__((noinline)) VU_ONCE vu_str vu_str_dup_g(const vu_str *s) {
     vu_str r = {0};
     if (s->len <= 0) return r;
+    if (s->len == 1) return VU_STR1(s->data[0]);
     int64_t c = s->len;
     r.data = vu_salloc(&c);
     r.cap = c;
@@ -4078,8 +4133,8 @@ static vu_str vu_chr(int64_t n, int line) {
         vu_fail(line, "chr(%lld): not a Unicode code point (0 to 0x10FFFF, except the surrogates 0xD800 to 0xDFFF)", (long long)n);
     uint8_t b[4];
     int k;
-    if (n < 0x80) { b[0] = (uint8_t)n; k = 1; }
-    else if (n < 0x800) { b[0] = (uint8_t)(0xC0 | (n >> 6)); b[1] = (uint8_t)(0x80 | (n & 0x3F)); k = 2; }
+    if (n < 0x80) return VU_STR1(n);
+    if (n < 0x800) { b[0] = (uint8_t)(0xC0 | (n >> 6)); b[1] = (uint8_t)(0x80 | (n & 0x3F)); k = 2; }
     else if (n < 0x10000) { b[0] = (uint8_t)(0xE0 | (n >> 12)); b[1] = (uint8_t)(0x80 | ((n >> 6) & 0x3F)); b[2] = (uint8_t)(0x80 | (n & 0x3F)); k = 3; }
     else { b[0] = (uint8_t)(0xF0 | (n >> 18)); b[1] = (uint8_t)(0x80 | ((n >> 12) & 0x3F)); b[2] = (uint8_t)(0x80 | ((n >> 6) & 0x3F)); b[3] = (uint8_t)(0x80 | (n & 0x3F)); k = 4; }
     vu_str r = {0};

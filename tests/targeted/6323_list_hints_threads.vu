@@ -1,0 +1,58 @@
+# attack: hinted lists filled on several task threads and in a par for, sent through channels and freed on another thread
+# expect: output 94048 432 658 78400
+fn toks(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c == ' ':
+      i += 1
+      continue
+    if c >= '0' and c <= '9':
+      var j = i
+      while j < s.len and s[j] >= '0' and s[j] <= '9': j += 1
+      out.push(s[i..j])
+      i = j
+    else:
+      out.push(s[i..i + 1])
+      i += 1
+  return out
+
+fn line(k: Int) -> Str:
+  var s = ""
+  let n = (k * 37) % 50
+  for q in 0..n:
+    if (q + k) % 3 == 0: s += "{(q * k) % 1000} "
+    else: s += "+-*/()é"[((q + k) % 6)..((q + k) % 6) + 1]
+  return s
+
+fn worker(id: Int, own out: Chan[[Str]], own sums: Chan[Int]):
+  var t = 0
+  for r in 0..400:
+    let ts = toks(line(id * 1000 + r))
+    for x in ts: t += x.len
+    if r % 50 == 7: out.send(ts)
+  sums.send(t)
+
+fn main() throws:
+  let out: Chan[[Str]] = chan(4)
+  let sums: Chan[Int] = chan(8)
+  for id in 0..6: spawn worker(id, out, sums)
+  var kept = 0
+  var klen = 0
+  for k in 0..48:
+    let ts = out.recv()?
+    kept += ts.len
+    for x in ts: klen += x.len
+  var tot = 0
+  for k in 0..6: tot += sums.recv()?
+  var ps = [0] * 64
+  par for p in 0..64:
+    var c = 0
+    for r in 0..50:
+      let ts = toks(line(p * 77 + r))
+      c += ts.len
+    ps[p] = c
+  var pt = 0
+  for x in ps: pt += x
+  print("{tot} {kept} {klen} {pt}")
