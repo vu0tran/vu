@@ -8,6 +8,7 @@
 import ast
 import tc
 import pkg
+import scan
 import re
 import gc_core
 import gc_r
@@ -44,7 +45,9 @@ fn run(var g: tc.Prog, fs: Fs, var c: gc_core.C, p: pkg.Pkg, sets: [rg_load.RS])
   var any = false
   for s in sets:
     if s.rules.len > 0: any = true
-  if any: walk(&g, fs, &c, sets, &st, root)
+  if any:
+    st.conv = rg_filter.conv_args(g, pi, root)
+    walk(&g, fs, &c, sets, &st, root)
   var nc = 0
   for s in sets: nc += s.crules.len
   if nc == 0: return
@@ -320,7 +323,8 @@ fn walk(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St
     let dead = st.deadcode
     var done = false
     if not dead and b > 0:
-      let cv = gc_core.cval(&g, fs, c, b)
+      var cv = gc_core.cval(&g, fs, c, b)
+      if cv.k != 4: cv = cbool(&g, fs, c, st, b, 0)
       if cv.k == 4:
         st.deadcode = cv.i == 0
         walk(&g, fs, &c, sets, &st, cc)
@@ -394,3 +398,74 @@ fn walk(var g: tc.Prog, fs: Fs, var c: gc_core.C, sets: [rg_load.RS], var st: St
     walk(&g, fs, &c, sets, &st, a)
     walk_list(&g, fs, &c, sets, &st, cc)
   pop(&st)
+
+# ---- constants vgolint's constant folding leaves unknown: comparisons of integer constants built
+# with unsafe.Sizeof (go/types folds them, so ruleguard's deadcode sees them)
+
+fn cbool(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, x: Int, depth: Int) -> tc.Cv:
+  if x <= 0 or depth > 20: return tc.cv_none()
+  let k = g.pk[st.pi].t.k[x]
+  if k == ast.N_PAREN: return cbool(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1)
+  if k != ast.N_BINARY: return tc.cv_none()
+  let op = g.pk[st.pi].t.f[x]
+  if not (op in [scan.T_EQL, scan.T_NEQ, scan.T_LSS, scan.T_LEQ, scan.T_GTR, scan.T_GEQ]): return tc.cv_none()
+  var ok = false
+  let a = cint(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1, &ok)
+  if not ok: return tc.cv_none()
+  let b = cint(&g, fs, c, st, g.pk[st.pi].t.b[x], depth + 1, &ok)
+  if not ok: return tc.cv_none()
+  var r = false
+  if op == scan.T_EQL: r = a == b
+  elif op == scan.T_NEQ: r = a != b
+  elif op == scan.T_LSS: r = a < b
+  elif op == scan.T_LEQ: r = a <= b
+  elif op == scan.T_GTR: r = a > b
+  else: r = a >= b
+  return tc.Cv(4, 1 if r else 0, "")
+
+fn cint(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, x: Int, depth: Int, var ok: Bool) -> Int:
+  ok = false
+  if x <= 0 or depth > 20: return 0
+  let cv = gc_core.cval(&g, fs, c, x)
+  if cv.k == 1:
+    ok = true
+    return cv.i
+  let pi = st.pi
+  let k = g.pk[st.pi].t.k[x]
+  if k == ast.N_PAREN: return cint(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1, &ok)
+  if k == ast.N_BINARY:
+    var ok1 = false
+    let a = cint(&g, fs, c, st, g.pk[st.pi].t.a[x], depth + 1, &ok1)
+    if not ok1: return 0
+    let b = cint(&g, fs, c, st, g.pk[st.pi].t.b[x], depth + 1, &ok1)
+    if not ok1: return 0
+    let op = g.pk[st.pi].t.f[x]
+    ok = true
+    if op == scan.T_ADD: return a + b
+    if op == scan.T_SUB: return a - b
+    if op == scan.T_MUL: return a * b
+    if op == scan.T_QUO and b != 0: return a / b
+    ok = false
+    return 0
+  if k == ast.N_CALL:
+    let args = its(g, pi, g.pk[st.pi].t.b[x])
+    let fun = g.pk[st.pi].t.a[x]
+    if args.len != 1 or g.pk[st.pi].t.k[fun] != ast.N_SELECTOR or g.pk[st.pi].t.names[g.pk[st.pi].t.s[g.pk[st.pi].t.b[fun]]] != "Sizeof": return 0
+    let o = gc_core.obj_of(g, pi, fun)
+    if o < 0 or g.ok[o] != tc.O_BUILTIN: return 0
+    let at = gc_core.ty(&g, fs, c, args[0])
+    let sz = gc_core.sizeof_ok(&g, fs, tc.default_type(at))
+    if sz < 0: return 0
+    ok = true
+    return sz
+  if k == ast.N_IDENT:
+    let o = gc_core.obj_of(g, pi, x)
+    if o < 0 or g.ok[o] != tc.O_CONST or g.opkg[o] != pi: return 0
+    let d = g.odecl[o]
+    if d <= 0 or g.pk[st.pi].t.k[d] != ast.N_VALUESPEC: return 0
+    let names = its(g, pi, g.pk[st.pi].t.a[d])
+    let vals = its(g, pi, g.pk[st.pi].t.c[d])
+    for i in 0..names.len:
+      if names[i] == g.onode[o] and i < vals.len: return cint(&g, fs, c, st, vals[i], depth + 1, &ok)
+    return 0
+  return 0

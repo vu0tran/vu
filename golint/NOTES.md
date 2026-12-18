@@ -42,11 +42,16 @@ this file says where things are. Keep it current when you move things.
 | `revive.vu`, `revive_core.vu` | revive's driver: which rules run (`conf_of`, `all_rules` in revive's order), the setup error (`setup_error`: unknown rule, exclude filters, each rule's `configure`; `cfg.Cfg.rv_err`, printed and exit 7 in main.report, JSON `Report.Error`), rules' `exclude` filters (`parse_filter`, on the absolute path), `//revive:disable` directives and the specify-disable-reason/-rule directives (`intervals`), the confidence cutoff, issues with a line range (`pkg.Issue.endp` -> `proc.Iss.lto`: printed source lines, JSON `LineRange`; `col0`: a line-only position). revive_core: `Fail`, `Ctx` (with the file's source, for Render), the arguments as golangci-lint hands them over (`atype`: the Go type a YAML scalar decodes to, `aint`, `aitems`, `agov`: fmt's %v) |
 | `revive_a.vu`, `revive_b.vu`, `revive_c.vu` | revive's 23 default rules, one function each: naming and comments (a), control flow (b), errors and types (c); `names()` lists each file's rules. revive_c also has revive's own type check as the typed rules see it: `bad_pkg` (no import at all without GOROOT: `std_importable`), `gen_obj` (generated files aren't in revive's package), `tainted` (an expression go/types would leave invalid), `rv_str` |
 | `revive_d.vu` .. `revive_g.vu` | the other 82 rules, each with `configure` (its Configure's error, from an `xx_opts(d, an) -> T throws` parser that `apply` reuses with a default): metrics, files and comments, add-constant (d); naming, imports, style, struct-tag, epoch-naming (e); control flow, identical-*, receivers, defer (f; `go_fmt_src`: Render of a function literal through fparse and the printer, positions hidden, `printer.tabwriter_fprint`); typed calls and API misuse (g; its own invalid-value model `inval`/`bad_vars` and `type_check_fails`, revive's first-caller type error) |
-| `gocritic.vu` | gocritic's driver: `all_checkers` (go-critic v0.15.0's 108 with their tags), `conf_of` (golangci-lint's choice of checkers and its warnings/errors, params lowercased), `run` (per file, each checker, issues "name: text" with `pkg.text_fix` for fixes), `check` (the dispatcher; rule groups' reports sorted by message) |
+| `gocritic.vu` | gocritic's driver: `all_checkers` (go-critic v0.15.0's 108 with their tags), `conf_of` (golangci-lint's choice of checkers and its warnings/errors, params lowercased), `run` (per file, each checker, issues "name: text" with `pkg.text_fix` for fixes), `check` (the dispatcher; rule groups' reports sorted by message). ruleguard with rules: `rg_prepare` (called by main before the run, as golangci-lint builds the linter: the globs, failOn, each file loaded once; the fatal error, the files that loaded and the import paths found importable go into the config tree under `x-vgolint.rg-*`, so the cache key sees them), `rg_sets` (each package loads them again from that list), `check_rg` (the run, then sort.Slice by message: pdqsort), `rg_importable` (go/build's answer and its message: `$GOROOT not set`, the GOPATH entries) |
 | `gc_core.vu` | gocritic's shared helpers: `C` (the file, its nodes, bodies, expressions and statements walked once), `warn`/`warn_fix`, params, types (`ty`, `rec_type`: the type go/types records for an untyped constant), `node_str` (astfmt), `aeq` (astequal), `side_free`, `is_type_expr`, sizes (`sizeof` as gc on arm64) |
 | `gc_a.vu`, `gc_b.vu`, `gc_c.vu`, `gc_d.vu`, `gc_e.vu` | the Go checkers: the 22 default ones (a), the next 14 non-default (b: hugeParam, rangeValCopy, commentedOutCode ...), 21 more (c), appendCombine .. typeUnparen (d), boolExprSimplify on a copied tree (e) |
 | `gc_rx.vu` | quasilyte/regex/syntax (the version go-critic v0.15.0 pins: lexer, Pratt parser, flat tree with spans) and the badRegexp and regexpSimplify checkers on its trees; `vgolint rx-debug FILE` prints the trees of hex-encoded pattern lines, `rx-check` runs both checkers on them; `tools/rxfuzz/` (an oracle program built from the pinned sources, `run.sh`) compares them |
 | `gc_r.vu`, `gc_r2.vu` | the embedded ruleguard rule groups, matched by hand: the default ones (r) and the rest (r2) |
+| `rg_gogrep.vu` | gogrep v0.5.0 (ruleguard's matcher): `transform` (transformSource: tokens back at their offsets, `$x` as `ᐸᐳxᐸᐳv`), `detect` (parseDetectingNode's templates in upstream order), the compiler to `Pat` (op/value/string program, compile.go's ops), the matcher `match_node` (`MS` state with captures, node slices as `SK_*` kinds, the partial statement-list matches, the range clause and header forms) |
+| `rg_load.vu` | ruleguard's rules file loading: irconv (`convert`: matcher functions, doc pragmas, local consts, `Import`, local-function macros; Do, bundles and init mark the file `unsupported`) and the IR loader (`load_file`: parse and dsl import errors, groups filtered by enable/disable and tags, patterns through `rg_gogrep.compile`, every filter's load error, the redefinition check across files); filters live in one arena (`fop`, `fargs`, compiled regexps, type patterns `tm*`) |
+| `rg_filter.vu` | ruleguard's filters (filters.go) and typematch on vgolint's types: `St` (the file, the match, the node path, deadcode, the current function, `conv`: conversion operands that go/types types as the conversion), `ev` (each filter op), `tm_match` (MatchIdentical), `sink_type`, assignability/convertibility, `has_method` (LookupFieldOrMethod) |
+| `rg_run.vu` | the runner: the walk in ast_walker's order (Ident, BasicLit and FieldList pushed but not visited; IndexListExpr not walked; `if` on a constant flips deadcode), rules per node tag (stop at the first report but in blocks, clauses and the file), `render` (renderMessage: captures longest first, `$$`, fixedText, truncation), `Suggest` as a fix of the reported node, comment rules on each comment; `cbool`/`cint` fold the integer comparisons tc's constant folding leaves unknown (unsafe.Sizeof) for deadcode |
+| `rg_data.vu` | ruleguard's stdinfo.PathByName and gogrep's std import table |
 | `deprecated.vu`, `deprdata.vu` | SA1019's deprecation notices |
 | `proc.vu` | exclusions, nolint, sorting, max-issues: what golangci-lint does with issues; nolintlint's candidates and their fixes |
 | `printers.vu`, `htmltpl.vu` | output formats, byte for byte |
@@ -86,7 +91,9 @@ The optional linters from nestif to zerologlint (golangci-lint 2.14.0's second h
 alphabet) each live in one `t2_NAME.vu` (a few under a shorter name: `t2_nonamed` nonamedreturns,
 `t2_parallel` paralleltest, `t2_testable` testableexamples, `t2_testify` testifylint, `t2_wasted`
 wastedassign, `t2_zerolog` zerologlint, `t2_rowserr`, `t2_sqlclose`, `t2_usvdata` usestdlibvars'
-generated tables, `t2_strcase` an ettle/strcase v0.2.0 port). `tail2.vu` is the driver:
+generated tables, `t2_strcase` an ettle/strcase v0.2.0 port, `t2_unqdet` unqueryvet's three
+file-level detectors: n1detector, sqli_scanner and tx_leak_detector, on types.Info when golangci-lint
+loads types and on go/parser's `ast.Ident.Obj` when it doesn't). `tail2.vu` is the driver:
 
 - `names()` (the ones on the syntax and types, run by `run` from main.lint_one with the package's
   `vet.Walk`) and `ssa_names()` (on the SSA: `run_ssa`, sharing the one build per package with
@@ -95,8 +102,9 @@ generated tables, `t2_strcase` an ettle/strcase v0.2.0 port). `tail2.vu` is the 
   lists them all for `implemented()`.
 - Errors golangci-lint stops with: `config_err` (pre-run, e.g. nilnil's checked-types, reassign's
   pattern), `run_err` (the runner's two lines and exit 3: testifylint, sloglint, testpackage,
-  varnamelen), `build_err` (thelper's all-off fatal). `missing(c)` names settings not implemented
-  (unqueryvet's N+1/injection/tx-leak checks), printed with the skipped-linter warning.
+  varnamelen), `build_err` (thelper's all-off fatal). `missing(c)` names settings not implemented,
+  printed with the skipped-linter warning (none left: unqueryvet's `custom-rules` is accepted and,
+  as in golangci-lint, has no effect: only unqueryvet's LSP server reads it).
 - `needs_resolve(c)`: linters that read go/parser's object resolution (`p.pobj`, `p.pdecl`).
 - wsl (v4.7.0, the deprecated linter) is `t2_wsl4.vu`: wsl.go's processor on fparse's go/ast tree,
   file by file, with ast.NewCommentMap rooted at each block or case it looks at (every comment of
@@ -114,7 +122,9 @@ generated tables, `t2_strcase` an ettle/strcase v0.2.0 port). `tail2.vu` is the 
   `pos_for` returns line 0 for it), `glob`, `module_go_minor`/`module_path` (an absolute dir).
 
 Things that bit: golangci-lint's issue sort is pdqsort, not stable; proc.vu emulates it only when
-every issue comes from spancheck or promlinter (doing it for all linters broke revive's order). In
+every issue comes from spancheck, promlinter or gocritic (doing it for all linters broke revive's
+order; gocritic's checkers report in upstream's order, and with every checker on chi and x/net the
+pdqsort order is golangci-lint's where the stable one wasn't). In
 LoadModeSyntax (every enabled linter syntax-only) pass.TypesInfo is nil: unqueryvet's SQL builder
 checks only run when some enabled linter loads types (`t2_unqueryvet.types_loaded`). Settings
 lists that are empty in YAML keep the default slice (mapstructure). Several upstream analyzers

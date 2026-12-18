@@ -6,6 +6,7 @@
 import ast
 import tc
 import rx
+import scan
 import gc_core
 import gc_r
 import rg_gogrep
@@ -36,6 +37,7 @@ type St:
   caps: [rg_gogrep.Cap]
   tmt: {Str: Int}      # typematch's state: types and lengths matched by name
   tml: {Str: Int}
+  conv: {Int: Int} = {}  # conversion operands: the conversion (conv_args)
 
 fn new_st(pi: Int, src: Str, filename: Str, pkgpath: Str) -> St:
   return St(pi, src + "", filename + "", pkgpath + "", {}, [], false, -1, rg_gogrep.new_ms(), rg_gogrep.new_ms(), SK_NODE, [], [], {}, {})
@@ -183,17 +185,60 @@ fn node_is(g: tc.Prog, pi: Int, n: Nd, tag: Int) -> Bool:
 # ---- types
 
 # params.typeofNode: an expression's type (a field's type's), 0 for invalid
-fn type_of(var g: tc.Prog, fs: Fs, c: gc_core.C, x: Int) -> Int:
+fn type_of(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, x: Int) -> Int:
   if x <= 0: return 0
   let k = g.pk[c.pi].t.k[x]
-  if k == ast.N_FIELD: return type_of(&g, fs, c, g.pk[c.pi].t.b[x])
+  if k == ast.N_FIELD: return type_of(&g, fs, c, st, g.pk[c.pi].t.b[x])
   if k == ast.N_KEYVALUE: return 0
   if not gc_core.is_expr(k): return 0
+  # (an untyped operand of a conversion T(x) takes T, or its default type when T isn't a basic
+  # type: go/types' updateExprType)
+  if x in st.conv and (gc_core.untyped(&g, fs, c, x) or untyped_expr(&g, fs, c, x, 0)):
+    let ct = gc_core.ty(&g, fs, c, st.conv[x])
+    let cu = under(&g, fs, ct)
+    if cu > 0 and g.tk[cu] == tc.TY_BASIC and g.tk[ct] != tc.TY_TPARAM: return ct
   return gc_core.rec_type(&g, fs, c, x)
 
-fn type_of_nd(var g: tc.Prog, fs: Fs, c: gc_core.C, n: Nd) -> Int:
+fn type_of_nd(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, n: Nd) -> Int:
   if n.k != SK_NODE: return 0
-  return type_of(&g, fs, c, n.ns[0])
+  return type_of(&g, fs, c, st, n.ns[0])
+
+# an expression go/types leaves untyped until its context types it: untyped constants, and
+# non-constant shifts of one (1 << n)
+fn untyped_expr(var g: tc.Prog, fs: Fs, c: gc_core.C, x: Int, depth: Int) -> Bool:
+  if x <= 0 or depth > 30: return false
+  let k = g.pk[c.pi].t.k[x]
+  if k == ast.N_BASICLIT: return true
+  if k == ast.N_IDENT: return gc_core.untyped(&g, fs, c, x)
+  if k == ast.N_PAREN or k == ast.N_UNARY: return untyped_expr(&g, fs, c, g.pk[c.pi].t.a[x], depth + 1)
+  if k == ast.N_BINARY:
+    let op = g.pk[c.pi].t.f[x]
+    if op == scan.T_SHL or op == scan.T_SHR: return untyped_expr(&g, fs, c, g.pk[c.pi].t.a[x], depth + 1)
+    if op in [scan.T_EQL, scan.T_NEQ, scan.T_LSS, scan.T_LEQ, scan.T_GTR, scan.T_GEQ, scan.T_LAND, scan.T_LOR]: return false
+    return untyped_expr(&g, fs, c, g.pk[c.pi].t.a[x], depth + 1) and untyped_expr(&g, fs, c, g.pk[c.pi].t.b[x], depth + 1)
+  return false
+
+# the conversions' operands (and the untyped parts inside them: parens, unary and arithmetic
+# binary expressions), for type_of
+fn conv_args(g: tc.Prog, pi: Int, root: Int) -> {Int: Int}:
+  var out: {Int: Int} = {}
+  let t = g.pk[pi].t
+  for x in gc_core.sub(g, pi, root):
+    if t.k[x] != ast.N_CALL or t.f[x] == 1: continue
+    let args = ast.items(t, t.b[x])
+    if args.len != 1: continue
+    if not gc_core.is_type_expr(g, pi, gc_core.unparen(g, pi, t.a[x])): continue
+    var stack = [args[0]]
+    while stack.len > 0:
+      let y = stack.pop()
+      out[y] = x
+      let yk = t.k[y]
+      if yk == ast.N_PAREN or yk == ast.N_UNARY: stack.push(t.a[y])
+      elif yk == ast.N_BINARY and (t.f[y] == scan.T_SHL or t.f[y] == scan.T_SHR): stack.push(t.a[y])
+      elif yk == ast.N_BINARY and not (t.f[y] in [scan.T_EQL, scan.T_NEQ, scan.T_LSS, scan.T_LEQ, scan.T_GTR, scan.T_GEQ]):
+        stack.push(t.a[y])
+        stack.push(t.b[y])
+  return out
 
 fn is_tparam(g: tc.Prog, t: Int) -> Bool:
   return t > 0 and g.tk[t] == tc.TY_TPARAM
@@ -213,8 +258,16 @@ fn basic_complex(t: Int) -> Bool:
 fn is_basic(g: tc.Prog, t: Int) -> Bool:
   return t > 0 and g.tk[t] == tc.TY_BASIC
 
+# Type.Underlying() (a type parameter's is its constraint interface: implicit for a constraint
+# that isn't one)
 fn under(var g: tc.Prog, fs: Fs, t: Int) -> Int:
   if t <= 0: return 0
+  if g.tk[t] == tc.TY_TPARAM:
+    let c = g.tb[t]
+    if c <= 0: return g.any_t
+    let cu = tc.under(&g, fs, c)
+    if cu > 0 and g.tk[cu] == tc.TY_IFACE: return cu
+    return g.any_t
   return tc.under(&g, fs, t)
 
 fn identical(var g: tc.Prog, fs: Fs, a: Int, b: Int) -> Bool:
@@ -577,13 +630,13 @@ fn ev(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f: Int) 
   if op == rg_load.F_PURE or op == rg_load.F_CONST or op == rg_load.F_CONST_SLICE or op == rg_load.F_ADDRESSABLE or op == rg_load.F_COMPARABLE:
     if expr_slice(n):
       for x in n.ns:
-        if not pred(&g, fs, c, op, x): return false
+        if not pred(&g, fs, c, st, op, x): return false
       return true
     var x = 0
     if op == rg_load.F_COMPARABLE:
       if n.k == SK_NODE: x = n.ns[0]
     else: x = sub_expr(g, st, v)
-    return pred(&g, fs, c, op, x)
+    return pred(&g, fs, c, st, op, x)
   if op == rg_load.F_TEXT_MATCHES: return rx.matches(rs.frx[f], node_text(g, st, n))
   if op == rg_load.F_NODE_IS: return node_is(g, pi, n, rs.ftag[f])
   if op == rg_load.F_OBJECT_IS:
@@ -615,10 +668,10 @@ fn ev(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f: Int) 
     let o = ident_obj(g, pi, sub_expr(g, st, v))
     return po >= 0 and o == po
   if op == rg_load.F_TYPE_HAS_POINTERS:
-    let ht11 = type_of(&g, fs, c, sub_expr(g, st, v))
+    let ht11 = type_of(&g, fs, c, st, sub_expr(g, st, v))
     return has_pointers(&g, fs, ht11, 0)
   if op == rg_load.F_TYPE_OF_KIND or op == rg_load.F_TYPE_UNDERLYING_OF_KIND:
-    var t = type_of(&g, fs, c, sub_expr(g, st, v))
+    var t = type_of(&g, fs, c, st, sub_expr(g, st, v))
     if op == rg_load.F_TYPE_UNDERLYING_OF_KIND: t = under(&g, fs, t)
     if not is_basic(g, t): return false
     let kind = rs.fkind[f]
@@ -631,19 +684,19 @@ fn ev(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f: Int) 
     if kind == "complex": return basic_complex(t)
     return is_numeric(t)
   if op == rg_load.F_TYPE_IDENTICAL:
-    let a = type_of_nd(&g, fs, c, n)
-    let b = type_of_nd(&g, fs, c, sub_node(st, rs.fsv[args[0]]))
+    let a = type_of_nd(&g, fs, c, st, n)
+    let b = type_of_nd(&g, fs, c, st, sub_node(st, rs.fsv[args[0]]))
     return identical(&g, fs, a, b)
   if op == rg_load.F_TYPE_IS or op == rg_load.F_TYPE_UNDERLYING_IS:
     let p = rs.ftm[f]
     let u = op == rg_load.F_TYPE_UNDERLYING_IS
     if expr_slice(n):
       for x in n.ns:
-        var t = type_of(&g, fs, c, x)
+        var t = type_of(&g, fs, c, st, x)
         if u: t = under(&g, fs, t)
         if not tm_identical(&g, fs, rs, &st, p, t): return false
       return true
-    var t = type_of_nd(&g, fs, c, n)
+    var t = type_of_nd(&g, fs, c, st, n)
     if u: t = under(&g, fs, t)
     return tm_identical(&g, fs, rs, &st, p, t)
   if op == rg_load.F_SINK_TYPE_IS:
@@ -657,11 +710,11 @@ fn ev(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f: Int) 
     let conv = op == rg_load.F_TYPE_CONVERTIBLE
     if expr_slice(n):
       for x in n.ns:
-        let t = type_of(&g, fs, c, x)
+        let t = type_of(&g, fs, c, st, x)
         if conv and not convertible(&g, fs, t, dst): return false
         if not conv and not assignable(&g, fs, t, dst): return false
       return true
-    let t = type_of(&g, fs, c, sub_expr(g, st, v))
+    let t = type_of(&g, fs, c, st, sub_expr(g, st, v))
     if conv: return convertible(&g, fs, t, dst)
     return assignable(&g, fs, t, dst)
   if op == rg_load.F_TYPE_IMPLEMENTS:
@@ -669,13 +722,13 @@ fn ev(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f: Int) 
     if iface <= 0: return false
     if expr_slice(n):
       for x in n.ns:
-        let ht12 = type_of(&g, fs, c, x)
+        let ht12 = type_of(&g, fs, c, st, x)
         if not implements(&g, fs, ht12, iface): return false
       return true
-    let ht13 = type_of(&g, fs, c, sub_expr(g, st, v))
+    let ht13 = type_of(&g, fs, c, st, sub_expr(g, st, v))
     return implements(&g, fs, ht13, iface)
   if op == rg_load.F_TYPE_HAS_METHOD:
-    let t = type_of_nd(&g, fs, c, n)
+    let t = type_of_nd(&g, fs, c, st, n)
     return has_method(&g, fs, t, rs.ftype[f])
   if op == rg_load.F_CONTAINS:
     st.sub.preset = rg_gogrep.copy_caps(st.caps)
@@ -692,12 +745,12 @@ fn ev(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f: Int) 
     return false
   return false
 
-fn pred(var g: tc.Prog, fs: Fs, c: gc_core.C, op: Int, x: Int) -> Bool:
+fn pred(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, op: Int, x: Int) -> Bool:
   if op == rg_load.F_PURE: return gc_core.pure(g, c.pi, x)
   if op == rg_load.F_CONST: return is_constant(&g, fs, c, x)
   if op == rg_load.F_CONST_SLICE: return is_const_slice(&g, fs, c, x)
   if op == rg_load.F_ADDRESSABLE: return x > 0 and is_addressable(&g, fs, c, x)
-  let ht14 = type_of(&g, fs, c, x)
+  let ht14 = type_of(&g, fs, c, st, x)
   return comparable(&g, fs, ht14, 0)
 
 fn obj_is(g: tc.Prog, o: Int, kind: Str) -> Bool:
@@ -786,7 +839,7 @@ fn sink_type(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, e: Int) -> Int:
     break
   if parent <= 0: return 0
   let pk = g.pk[pi].t.k[parent]
-  if pk == ast.N_VALUESPEC: return type_of(&g, fs, c, g.pk[pi].t.b[parent])
+  if pk == ast.N_VALUESPEC: return type_of(&g, fs, c, st, g.pk[pi].t.b[parent])
   if pk == ast.N_RETURN:
     let rs = its(g, pi, g.pk[pi].t.a[parent])
     for ri in 0..rs.len:
@@ -821,7 +874,7 @@ fn sink_type(var g: tc.Prog, fs: Fs, c: gc_core.C, st: St, e: Int) -> Int:
     let r = its(g, pi, g.pk[pi].t.b[parent])
     if l.len != r.len: return 0
     for ri in 0..r.len:
-      if r[ri] == e: return type_of(&g, fs, c, l[ri])
+      if r[ri] == e: return type_of(&g, fs, c, st, l[ri])
     return 0
   if pk == ast.N_COMPOSITE:
     let ht17 = gc_core.ty(&g, fs, c, parent)
@@ -878,18 +931,18 @@ fn ev_binary(var g: tc.Prog, fs: Fs, c: gc_core.C, rs: rg_load.RS, var st: St, f
       let n = sub_node(st, lv)
       if expr_slice(n):
         for x in n.ns:
-          let t = type_of(&g, fs, c, x)
+          let t = type_of(&g, fs, c, st, x)
           if is_tparam(g, t): return false
           let sz = gc_core.sizeof_ok(&g, fs, t)
           if sz < 0 or rop == rg_load.F_STRING or not cmp_int(sz, tok, rs.fiv[rhs]): return false
         return true
-      let t = type_of(&g, fs, c, sub_expr(g, st, lv))
+      let t = type_of(&g, fs, c, st, sub_expr(g, st, lv))
       if is_tparam(g, t): return false
       let sz = gc_core.sizeof_ok(&g, fs, t)
       if sz < 0 or rop == rg_load.F_STRING: return false
       return cmp_int(sz, tok, rs.fiv[rhs])
-    let a = type_of(&g, fs, c, sub_expr(g, st, lv))
-    let b = type_of(&g, fs, c, sub_expr(g, st, rs.fsv[rhs]))
+    let a = type_of(&g, fs, c, st, sub_expr(g, st, lv))
+    let b = type_of(&g, fs, c, st, sub_expr(g, st, rs.fsv[rhs]))
     if is_tparam(g, a) or is_tparam(g, b): return false
     let sa = gc_core.sizeof_ok(&g, fs, a)
     let sb = gc_core.sizeof_ok(&g, fs, b)
