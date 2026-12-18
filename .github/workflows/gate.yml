@@ -70,7 +70,7 @@ jobs:
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
       # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
-      VU_SHARD_LOG: ${{ github.workspace }}/../shard-log
+      VU_SHARD_LOG: ${{ runner.temp }}/shard-log
     steps:
       - uses: actions/checkout@v5
         if: matrix.suites != ''
@@ -146,7 +146,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: shard-times-${{ matrix.part }}
-          path: ${{ github.workspace }}/../shard-log
+          path: ${{ runner.temp }}/shard-log
           retention-days: 14
           if-no-files-found: ignore
 
