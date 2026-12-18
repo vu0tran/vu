@@ -7,6 +7,67 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The checker's parts share its read-only tables; the split rewrites skip functions with no split (vu check -3 to -9%, memory with threads -19 to -27%)
+
+`vu check` and `vu build` check and generate a big program in parts, in parallel (pcheck, pbuild), and
+each part began with `copy(g)`: a deep copy of the whole checker state, G. On vlint (one thread) that
+copy was 9% of `vu check`, and it is why check memory grew with threads (472 MB on one thread, 750 MB
+by default). Per field (timed in an instrumented build): the function table (68 ms), the parsed
+signatures (`psigs`, 60), the file texts (`ftext`, 40), `self_free`, `fstart`, `fdefs`, ...; in build
+also `pscan` (40), `memo_cg` (29), `pw_false`, `ap_fns`.
+
+- Seventeen of G's tables are filled before the parts start and only read by them (the autopar scans,
+  `pw_false`, `memo_cg`, the file texts, `bpred`, `self_free`, `chase_fns`, `ce_fns`, `fn_nodes`,
+  `str_consts`, `fdefs`, `psigs`): they moved into a `GRo` held as `g.ro: [Shared[GRo]]`. A part's
+  `copy(g)` now takes another handle to them; the few writers (before the parts, or after them once the
+  parts' handles are gone) write through `.unique`, which stops the program if a part's handle were
+  still alive. G's remaining copy is mostly the function table, which the parts change.
+- Language: `copy()` of a `Shared` value (wherever it sits: a field, a list, a map, an optional, a
+  variant) gives another handle to the same value when what it holds could be copied itself; it was a
+  compile error. One holding a `SharedMap`, a channel or a function value is still refused, naming the
+  path through it (`S.t.value.ids is a SharedMap[Str, Int]`): adds or sends through the copy would
+  reach the original. `==` on one is still refused.
+- The split rewrites (lfl, hdr, stx, sps, spl and the Str-view vsl pass) each walked every function
+  looking for a `.split` call; one walk after lsh_inline (`rw_scan`) now marks the items that have one
+  (or a slice assigned, for vsl), and the passes skip the rest. On vlint they went from about 290 of the
+  check's ~1700 samples (macOS `sample`, one thread) to 53.
+
+Instructions retired (`/usr/bin/time -l`, best of 2-3) and peak memory, before (origin/vu-fast-twelve)
+and after; `check` is `VU_AUTO_CHECK=off vu check`, `build` an optimized `vu build --emit-c` with
+`CC=true` (the front end and the C generation, not the C compiler); "def" is the default thread count.
+The compiler row is the base's own source for both compilers.
+
+| program | check, 1 thread | check, def | build, 1 thread | build, def |
+|---|---|---|---|---|
+| compiler | 2.18G -> 2.03G (-7.0%), 203 -> 197 MB | 2.29G -> 2.08G (-9.4%), 300 -> 235 MB | 10.99G -> 10.64G (-3.2%), 502 -> 486 MB | 11.19G -> 10.78G (-3.6%), 618 -> 540 MB |
+| golint | 5.56G -> 5.37G (-3.4%), 390 -> 365 MB | 5.86G -> 5.51G (-6.0%), 621 -> 455 MB | 27.56G -> 26.87G (-2.5%), 1214 -> 1142 MB | 28.04G -> 27.11G (-3.3%), 1433 -> 1241 MB |
+| vlint | 6.52G -> 6.05G (-7.3%), 472 -> 445 MB | 6.84G -> 6.23G (-8.9%), 750 -> 547 MB | 47.47G -> 45.41G (-4.3%), 1426 -> 1336 MB | 47.80G -> 45.62G (-4.6%), 1672 -> 1405 MB |
+| vtsc | 3.54G -> 3.30G (-6.8%), 277 -> 267 MB | 3.71G -> 3.40G (-8.2%), 451 -> 342 MB | 25.58G -> 24.64G (-3.7%), 712 -> 685 MB | 25.84G -> 24.80G (-4.1%), 870 -> 747 MB |
+| vknip | 1.42G -> 1.37G (-3.5%), 119 -> 113 MB | 1.50G -> 1.43G (-4.9%), 185 -> 149 MB | 14.24G -> 13.93G (-2.2%), 440 -> 424 MB | 14.37G -> 14.02G (-2.5%), 524 -> 472 MB |
+
+The C is unchanged: `--emit-c` of the compiler's source, golint, vlint, vtsc, vknip, bench/llm/*/*.vu,
+bench/lib/*.vu and bench/workloads/*.vu (93 programs) is byte for byte the old compiler's, after the
+checkout path in `#include` and `#line` lines; a program with errors in two of its parts gives the
+same first error with parts and without (VU_PCHECK, VU_PBUILD).
+
+Attack rounds. 1: copies of a struct holding a Shared (a field and a list element) moved into tasks
+and dropped there, then `.unique` through the original (6280, 6281: works once the copies are gone,
+stops while one lives); found nothing. 2: `copy()` of a Shared itself, of a list, a map, an optional
+and an enum holding one, read after the original handle is gone (6283), and `==` still refused with
+its message (6282); found nothing. 3: the split rewrites on functions that get their split only
+through an inlined helper, a sliced Str var in a function with no split, and functions with neither
+(6284, C compared with the old compiler's); found nothing. 4 (a review of the commit): a Shared
+holding a struct with a SharedMap, or a channel, was copied as a handle, so an add or a send through
+the copy showed through the original, while copying the SharedMap itself was refused; now refused
+the same way (6285-6289: a SharedMap through a struct, a Shared channel alone, through a list, an
+optional and a variant, a Shared inside a Shared, a Shared closure).
+
+Not done (measured or read, didn't pay or didn't fit): the function table is most of what a part
+still copies (~5% of a check) but the parts change it (309 read sites, map iterations among them), so
+sharing it needs an overlay; `wp` is swapped during generation. In build, `stmts`' last-use counting
+(`count_names` per nesting level, `rest_want`'s maps) is ~8%, `pre_scan` 4.5% (`ef_compute` most of
+it), and `cold_else` rescans the function's lines per Int variable: each a few percent, left for later.
+
 ## A negated literal is a constant (no overflow check, no line number in its function's C)
 
 `-1` (and any negated Int literal 0..2^63-1) was emitted as `vu_neg(1, VU_L(line))`: a checked negation at

@@ -1,0 +1,37 @@
+# attack: copy() of a struct holding a Shared value (a field, and in a list) copies the rest and gives another handle to the same value, not a copy of it: the copies read the value, change their own fields, are moved into tasks and dropped there; the original's fields are its own (values from a Python model)
+# expect: output 9 7 base 3 c
+type Tab:
+  m: {Str: Int} = {}
+  name: Str = ""
+
+type Ctx:
+  n: Int = 0
+  tag: Str = ""
+  ro: [Shared[Tab]] = []
+  one: Shared[Tab]
+
+fn look(c: Ctx, k: Str) -> Int:
+  return c.ro[0].value.m.get(k, 0) + c.one.value.m.get(k, 0)
+
+fn work(own c: Ctx, own out: Chan[Int]):
+  out.send(look(c, "a") + c.n)
+
+fn main():
+  var t = Tab()
+  t.m["a"] = 1
+  t.m["b"] = 2
+  t.name = "base"
+  let sh = share(t)
+  var c = Ctx(tag: "c", one: sh.share())
+  c.ro.push(sh.share())
+  let out: Chan[Int] = chan(4)
+  var total = 0
+  for i in 0..3:
+    var w = copy(c)
+    w.n = 1
+    w.tag = "w{i}"
+    spawn work(w, out)
+  for i in 0..3: total += out.recv() else 0
+  let d = copy(c)
+  let k = d.ro.len + d.ro[0].value.m.len + look(d, "b")
+  print("{total} {k} " + d.one.value.name + " {d.ro.len + c.ro.len + c.n + 1} " + c.tag)

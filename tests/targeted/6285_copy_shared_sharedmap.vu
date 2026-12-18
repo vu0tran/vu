@@ -1,0 +1,13 @@
+# attack: copy() of a struct whose Shared field holds a struct with a SharedMap: an add through the copy would show through the original, so it is refused, naming the path through the Shared value
+# expect: reject can't copy S values: S.t.value.ids is a SharedMap[Str, Int], which can't be copied; copy the parts you mean
+type T:
+  ids: SharedMap[Str, Int] = shared_map()
+
+type S:
+  t: Shared[T]
+
+fn main():
+  let base = S(share(T()))
+  let plan = copy(base)
+  let _ = plan.t.value.ids.add("x", 7)
+  print("{base.t.value.ids.get("x", -1)}")

@@ -1,0 +1,28 @@
+# attack: a copy of a struct holding a Shared value is another handle: .unique through the original while the copy lives stops the program (as with s.share()); once the copy is dropped it writes again (values from a Python model)
+# expect: panic a Shared value's .unique used while it has other handles
+type Tab:
+  m: {Str: Int} = {}
+
+type Ctx:
+  ro: [Shared[Tab]] = []
+
+fn put(var c: Ctx, k: Str, v: Int):
+  c.ro[0].unique.m[k] = v
+
+fn total(c: Ctx) -> Int:
+  var s = 0
+  for _, v in c.ro[0].value.m: s += v
+  return s
+
+fn main():
+  var c = Ctx()
+  c.ro.push(share(Tab()))
+  put(&c, "a", 1)
+  if true:
+    let d = copy(c)
+    print("{total(d)}")
+  put(&c, "b", 2)
+  print("{total(c)}")
+  let e = copy(c)
+  put(&c, "c", 3)
+  print("{total(e)}")
