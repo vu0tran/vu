@@ -1,0 +1,63 @@
+# attack: fs.read and fs.list share the open gate (2 places, taken by compare-and-swap): 40 tasks each list a folder of 30 files and read every one, while 2 tasks sit in a FIFO's open (holding both places until a writer comes) and 40 others read a missing file and list a plain file (errors made with a place given back): every result is right, and the readers finish while the FIFO opens still hold their places (each open waits at most about 10 ms, then goes anyway)
+# expect: output files:1200 bytes:11600 errs:80 fifo:ab
+fn one(fs: Fs, d: Str, i: Int) -> Int:
+  let names = fs.list(d) else return -1
+  var n = 0
+  var b = 0
+  for nm in names:
+    if not nm.startswith("f"): continue
+    let s = fs.read(d + "/" + nm) else return -2
+    if s != "file {nm} 0": return -3
+    n += 1
+    b += s.len
+  return n * 100000 + b
+
+fn reader(fs: Fs, own d: Str, i: Int, own out: Chan[Int]):
+  out.send(one(fs, d, i))
+
+fn errs(fs: Fs, own d: Str, own out: Chan[Int]):
+  var n = 0
+  match fs.read(d + "/missing"):
+    ok(_): n += 0
+    err(m): n += 1 if m.endswith("No such file or directory") else 0
+  match fs.list(d + "/f0"):
+    ok(_): n += 0
+    err(m): n += 1 if m.endswith("Not a directory") else 0
+  out.send(n)
+
+fn fifo(fs: Fs, own p: Str, own out: Chan[Str]):
+  out.send(fs.read(p) else "?")
+
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  for k in 0..30:
+    fs.write(d + "/f{k}", "file f{k} 0")?
+  let _ = os.run(["mkfifo", d + "/pa", d + "/pb"])?
+  let fo: Chan[Str] = chan(2)
+  spawn fifo(fs, d + "/pa", fo.share())
+  spawn fifo(fs, d + "/pb", fo.share())
+  os.sleep(0.05)
+  let out: Chan[Int] = chan(40)
+  let eo: Chan[Int] = chan(40)
+  for i in 0..40:
+    spawn reader(fs, d + "", i, out.share())
+    spawn errs(fs, d + "", eo.share())
+  var files = 0
+  var bytes = 0
+  var e = 0
+  for i in 0..40:
+    let r = out.recv()?
+    files += r / 100000
+    bytes += r % 100000
+    e += eo.recv()?
+  fs.write(d + "/pa", "a")?
+  fs.write(d + "/pb", "b")?
+  let x = fo.recv()?
+  let y = fo.recv()?
+  let f = x + y if x < y else y + x
+  for k in 0..30:
+    fs.remove(d + "/f{k}")?
+  fs.remove(d + "/pa")?
+  fs.remove(d + "/pb")?
+  fs.remove(d)?
+  print("files:{files} bytes:{bytes} errs:{e} fifo:{f}")

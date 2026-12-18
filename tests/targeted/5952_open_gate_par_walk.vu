@@ -1,0 +1,60 @@
+# attack: the open gate from a par loop's threads (not tasks: no hand-off, each thread opens itself) and from tasks at once: a tree of 4 x 4 folders with 6 files each is listed and read by a par loop over its 16 leaf folders, by 8 tasks walking it whole, and listed where a folder is missing; the sums agree
+# expect: output par:96/2832 tasks:768/22656 missing:16
+fn walk(fs: Fs, dir: Str, var n: Int, var b: Int):
+  let names = fs.list(dir) else return
+  for nm in names:
+    if nm.endswith("/"): walk(fs, dir + "/" + nm[0..nm.len - 1], &n, &b)
+    else:
+      let s = fs.read(dir + "/" + nm) else ""
+      n += 1
+      b += s.len
+
+fn walker(fs: Fs, own d: Str, own out: Chan[Int]):
+  var n = 0
+  var b = 0
+  walk(fs, d, &n, &b)
+  out.send(n * 1000000 + b)
+
+fn main(fs: Fs) throws:
+  let d = fs.temp_dir()?
+  var leaves: [Str] = []
+  for a in 0..4:
+    for c in 0..4:
+      let l = d + "/a{a}/c{c}"
+      fs.mkdir(l)?
+      for k in 0..6:
+        var t = "a{a} c{c} k{k} "
+        for j in 0..k * 7 + a + c: t += "x"
+        fs.write(l + "/file{k}.txt", t)?
+      leaves.push(l)
+  var sums: [Int] = []
+  for i in 0..leaves.len: sums.push(0)
+  par for i in 0..leaves.len:
+    var n = 0
+    var b = 0
+    walk(fs, leaves[i], &n, &b)
+    sums[i] = n * 1000000 + b
+  var pn = 0
+  var pb = 0
+  for s in sums:
+    pn += s / 1000000
+    pb += s % 1000000
+  let out: Chan[Int] = chan(8)
+  for t in 0..8: spawn walker(fs, d + "", out.share())
+  var tn = 0
+  var tb = 0
+  for t in 0..8:
+    let r = out.recv()?
+    tn += r / 1000000
+    tb += r % 1000000
+  var miss = 0
+  for i in 0..leaves.len:
+    match fs.list(leaves[i] + "/none"):
+      ok(_): miss += 0
+      err(m): miss += 1 if m.endswith("No such file or directory") else 0
+  for l in leaves:
+    for k in 0..6: fs.remove(l + "/file{k}.txt")?
+    fs.remove(l)?
+  for a in 0..4: fs.remove(d + "/a{a}")?
+  fs.remove(d)?
+  print("par:{pn}/{pb} tasks:{tn}/{tb} missing:{miss}")
