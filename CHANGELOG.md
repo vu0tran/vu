@@ -243,6 +243,68 @@ Attacks:
   is unchanged (re-measured).
 
 Suites: run_quick (597, scan, split, lines, stream) 123/123, targeted 2174/2174 (after round 3), TSan (run_mt.sh, clang) 136/136. The full gate was not run here (the machine was shared).
+## The open gate without hand-offs (10 tasks reading 30,000 files on a busy Mac: wall -18% to -49%); where vknip's kernel time goes
+
+On macOS fs.read let at most 2 threads open files at once (the kernel serializes open), through a
+dispatch semaphore. A semaphore hands a freed place to the thread it wakes, and that thread holds it,
+unused, until the scheduler runs it: on a busy machine that is often milliseconds, while an open takes
+about 30 us, so the gate made opens slower than no gate at all. Now the places are a count taken by
+compare-and-swap: a waiter spins briefly, then sleeps on a doorbell (a semaphore rung when a place is
+given back while someone waits) and takes whatever place is free when it runs; it still opens anyway
+after 10 ms. fs.list's opendir goes through the same gate (opening a folder costs what opening a file
+does). Linux has no gate, so nothing changes there.
+
+Measured on a loaded 10-core M1 Max (load average 30-75: medians of alternated runs, user+sys from
+/usr/bin/time -l):
+
+| 10 tasks list a 30,341-file tree and read every file (wr.vu) | wall | user+sys |
+|---|---|---|
+| set 1 (load 70, 12 runs each) | 3.93 -> 1.99 s | 2.27 -> 1.58 s |
+| set 2 (load 50, 7 runs, first version of the change) | 1.53 -> 1.04 s | 2.40 -> 1.65 s |
+| set 3 (load 30-38, 10 runs) | 1.25 -> 1.03 s | 2.09 -> 1.96 s |
+| with no gate at all (VU_OPEN_GATE=0, sets 1-2) | 1.0-2.6 s | 2.2-2.9 s |
+
+The same in C (10 threads, open+fstat+read+close, 5 runs each): semaphore 1.58-3.43 s wall and
+1.75-1.85 CPU-s, the new gate 0.86 s and 1.25, no gate 0.80-1.04 s and 2.6-5.0. Gate 1 and 3 were
+tried: 1 halves the kernel time again but is slower (1.0-1.9 s); 3 is a little faster and costs more
+(2.0 CPU-s). A gate that sleeps on __ulock_wait instead of the doorbell measured the same, and is a
+private call: not kept. Not measured on an idle machine (other agents shared this one throughout).
+
+vknip doesn't change (PATH without node, 10 runs each: 1.19 -> 1.49 s wall median (min 0.83 -> 0.93), 3.48 -> 3.35 CPU-s, 20.5G instructions both): its reads, listings and stats don't go through fs.read or fs.list
+at all. knip/term_glue.c has its own read-ahead threads (3), folder pre-listing (3 threads) and caches,
+and its output is byte-identical. Where its kernel time goes (instructions counted with
+proc_pid_rusage in C probes on the same 30,341-file tree):
+- open is the cost: 115,000 instructions for a file opened again, 245,000 for one not opened yet
+  (stat of the same path: 12,000; fstat 3,800; a read of a small file about 5,000; close 3,600).
+  The rest of the path doesn't matter: openat from a held folder costs the same, so do O_NOFOLLOW,
+  O_EVTONLY and O_SYMLINK, and a deeper path adds little; /dev/null costs 98,000, a file on the
+  sealed system volume 9,000. vknip opens 31,450 files (30,341 + 500 opened twice + configs) and 4,470
+  folders: about 9.4G of its 19G instructions.
+- Folders: opendir+readdir+closedir 359,000 instructions a folder, open+__getdirentries64 with a
+  64 KB buffer 325,000, getattrlistbulk 332,000: not worth a private call. 7,200 opendirs of
+  missing folders (node_modules lookups) cost 7,000 each.
+- Threads: the instructions stay the same with more threads opening at once, but the kernel time
+  grows (C, 30,341 files: 1 thread 0.7-1.0 s sys, 2: 0.8-1.1, 4: 1.0-3.8, 10: 2.1-5.3), since the
+  kernel spins on the lock open takes. With vknip's readers gated through the new gate, or 2
+  readers instead of 3, its time didn't move beyond the noise.
+- vknip's read-ahead reads each file to a read that returns 0 (30,900 extra reads, about 0.1G
+  instructions: 0.6%); left alone (it's vknip's glue).
+
+Attacks: tests/targeted/5951_open_gate_many_tasks.vu (40 tasks list and read 30 files each while two
+tasks sit in a FIFO's open holding both places, 40 more read a missing file and list a plain file:
+the errors keep their errno across the gate) and 5952_open_gate_par_walk.vu (the gate from a par
+loop's threads and from 8 walking tasks at once, and listing missing folders). Round 1 found nothing
+(two mistakes of my own in the tests' expected values). Round 2: both under VU_OPEN_GATE=1, 0, -1,
+abc and 64, and under ThreadSanitizer with gates 2 and 1: same output, no reports. Round 3: 64 tasks
+each read 600 files and list 20 times, then 300 reads in a row must not wait (a place lost from the
+count would make each wait 10 ms): fast under gates 1, 2 and 3. Nothing found.
+bench (reg5: llm programs, lib, workloads, VU_THREADS=1, instructions): no program moved more than
+1.2%, every output the same.
+Review (no correctness bug found) asked for three hardening items, now in: a child forked while other
+threads held places starts with an empty count (pthread_atfork; before, every open in it waited 10 ms:
+not tested, since Vu has no fork, os.run spawns); fs.read keeps open's errno across giving the place
+back, as fs.list does; VU_OPEN_GATE is read with strtol and clamped to 0..4096 (4294967298 was 2
+through atoi). 5951 and 5952 pass, also under VU_OPEN_GATE=4294967298, -5 and 99999999999999999999.
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
