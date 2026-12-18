@@ -75,8 +75,12 @@ VU_ONCE void vu_munslot_@@M@@(@@M@@ *m, int64_t e);
 VU_ONCE void vu_munslot_@@M@@(@@M@@ *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;

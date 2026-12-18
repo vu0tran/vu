@@ -28,7 +28,10 @@ map_so.c (`{Str: V}` with plain and with owned values):
   reaches the small-map scan and the SipHash case by tail calls: `vu_mfind` is a leaf. `m[k] = v` and
   `m[k] = m.get(k, d) + x` (`vu_mput`, `vu_mslot`) probe the same way first and call the insert only
   for a new key (`vu_mput2`, `vu_mslot2`, with `vu_madd`'s body inlined). vu_fhash's two keys are
-  xored with its constants once, at start (`vu_fk`), not on every hash (8 instructions of constants).
+  xored with its constants once, at start (`vu_fk`), not on every hash (8 instructions of constants); until the per-run key is made (and in a program that makes none) they hold the
+  constants alone, so such a program hashes exactly as before (checked in C against the old formula,
+  lengths 0-299, unseeded and seeded). `vu_munslot`'s search for an entry's slot is bounded by the
+  index's size and stops the program with an internal error instead of looping on a corrupt map.
 - A map's index rebuild (`vu_mindex`, at every doubling) no longer copies every entry over itself
   when none was removed.
 

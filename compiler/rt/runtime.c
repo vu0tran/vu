@@ -6253,8 +6253,10 @@ VU_G uint64_t vu_sip_k0, vu_sip_k1;
 /* vu_hash_int's four words, each the per-run key xored with its constant, made once by vu_seed_init:
    computing them in every hash cost 16 instructions of constants on arm64 (vtsc's SharedMap reads). */
 VU_G uint64_t vu_hk[4];
-/* vu_fhash's keys: vu_sip_k0 and vu_sip_k1 xored with its constants once, not at every hash */
-VU_G uint64_t vu_fk[2];
+/* vu_fhash's keys: vu_sip_k0 and vu_sip_k1 xored with its constants once, not at every hash (their
+   values for zero keys until vu_seed_init runs, or in a program built without it, VU_NO_SEED: such a
+   program hashes as it did when the constants were xored in at every hash) */
+VU_G uint64_t vu_fk[2] VU_GI({0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL});
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;

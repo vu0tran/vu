@@ -6254,8 +6254,10 @@ VU_G uint64_t vu_sip_k0, vu_sip_k1;
 /* vu_hash_int's four words, each the per-run key xored with its constant, made once by vu_seed_init:
    computing them in every hash cost 16 instructions of constants on arm64 (vtsc's SharedMap reads). */
 VU_G uint64_t vu_hk[4];
-/* vu_fhash's keys: vu_sip_k0 and vu_sip_k1 xored with its constants once, not at every hash */
-VU_G uint64_t vu_fk[2];
+/* vu_fhash's keys: vu_sip_k0 and vu_sip_k1 xored with its constants once, not at every hash (their
+   values for zero keys until vu_seed_init runs, or in a program built without it, VU_NO_SEED: such a
+   program hashes as it did when the constants were xored in at every hash) */
+VU_G uint64_t vu_fk[2] VU_GI({0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL});
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;
@@ -17168,8 +17170,12 @@ VU_ONCE void vu_munslot_M3_StrInt(M3_StrInt *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrInt(M3_StrInt *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -18223,8 +18229,12 @@ VU_ONCE void vu_munslot_M3_StrS_CV(M3_StrS_CV *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_CV(M3_StrS_CV *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -18771,8 +18781,12 @@ VU_ONCE void vu_munslot_M3_StrStr(M3_StrStr *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrStr(M3_StrStr *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -19381,8 +19395,12 @@ VU_ONCE void vu_munslot_M3_StrBool(M3_StrBool *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrBool(M3_StrBool *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -19929,8 +19947,12 @@ VU_ONCE void vu_munslot_M3_StrL_Str(M3_StrL_Str *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrL_Str(M3_StrL_Str *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -20539,8 +20561,12 @@ VU_ONCE void vu_munslot_M3_StrS_Node(M3_StrS_Node *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_Node(M3_StrS_Node *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -23455,8 +23481,12 @@ VU_ONCE void vu_munslot_M3_StrL_Int(M3_StrL_Int *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrL_Int(M3_StrL_Int *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -23896,8 +23926,12 @@ VU_ONCE void vu_munslot_M3_StrS_SInfo(M3_StrS_SInfo *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_SInfo(M3_StrS_SInfo *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -24337,8 +24371,12 @@ VU_ONCE void vu_munslot_M3_StrS_EInfo(M3_StrS_EInfo *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_EInfo(M3_StrS_EInfo *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -24778,8 +24816,12 @@ VU_ONCE void vu_munslot_M3_StrS_FnInfo(M3_StrS_FnInfo *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_FnInfo(M3_StrS_FnInfo *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -26064,8 +26106,12 @@ VU_ONCE void vu_munslot_M3_StrS_Inst(M3_StrS_Inst *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_Inst(M3_StrS_Inst *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -29694,8 +29740,12 @@ VU_ONCE void vu_munslot_M3_StrS_IFn(M3_StrS_IFn *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_IFn(M3_StrS_IFn *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -31367,8 +31417,12 @@ VU_ONCE void vu_munslot_M3_StrS_IV(M3_StrS_IV *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_IV(M3_StrS_IV *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -34223,8 +34277,12 @@ VU_ONCE void vu_munslot_M3_StrS_RIdx(M3_StrS_RIdx *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_RIdx(M3_StrS_RIdx *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -38461,8 +38519,12 @@ VU_ONCE void vu_munslot_M3_StrS_VRange(M3_StrS_VRange *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_VRange(M3_StrS_VRange *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -39240,8 +39302,12 @@ VU_ONCE void vu_munslot_M3_StrS_SplNeed(M3_StrS_SplNeed *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_SplNeed(M3_StrS_SplNeed *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -41540,8 +41606,12 @@ VU_ONCE void vu_munslot_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, int64_t e)
 VU_ONCE void vu_munslot_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -44347,8 +44417,12 @@ VU_ONCE void vu_munslot_M3_StrS_FnReg(M3_StrS_FnReg *m, int64_t e);
 VU_ONCE void vu_munslot_M3_StrS_FnReg(M3_StrS_FnReg *m, int64_t e) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
-    uint64_t i = m->ents[e].hash & mask;
-    while ((m->idx[i] & em) != want) i = (i + 1) & mask;
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
     for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
         uint32_t s = m->idx[j];
         if (s == 0) break;
@@ -179943,85 +180017,4 @@ VU_FN vu_str fn_autopar_why(T_G *restrict v_g, T_Node *restrict v_pl) {
     #line 17980 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN bool fn_lanes_divide(T_Node *restrict v_e) {
-    #line 17996 "vuc.vu"
-    VU_ENTER("lanes_divide");
-    #line 17997 "vuc.vu"
-    VU_AT(VU_L(17997));
-    #line 17997 "vuc.vu"
-    if (((vu_str_eq_lit(&(*v_e).f_k, "bin", 3)) && ((vu_str_eq_lit(&(*v_e).f_op, "/", 1)) || (vu_str_eq_lit(&(*v_e).f_op, "%", 1))))) {
-        #line 17997 "vuc.vu"
-        VU_AT(VU_L(17997));
-        #line 17997 "vuc.vu"
-        {
-            #line 17997 "vuc.vu"
-            bool _t1 = true;
-            #line 17997 "vuc.vu"
-            return _t1;
-        #line 17997 "vuc.vu"
-        }
-    #line 17997 "vuc.vu"
-    }
-    #line 17998 "vuc.vu"
-    VU_AT(VU_L(17998));
-    #line 17998 "vuc.vu"
-    if (((((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (vu_len(((*v_e).f_kids).len) > 0)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(17998))).f_k, "name", 4))) && (!fn_is_builtin(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(17998))).f_name)))) {
-        #line 17998 "vuc.vu"
-        VU_AT(VU_L(17998));
-        #line 17998 "vuc.vu"
-        {
-            #line 17998 "vuc.vu"
-            bool _t2 = true;
-            #line 17998 "vuc.vu"
-            return _t2;
-        #line 17998 "vuc.vu"
-        }
-    #line 17998 "vuc.vu"
-    }
-    #line 17999 "vuc.vu"
-    VU_AT(VU_L(17999));
-    #line 17999 "vuc.vu"
-    VU_AT(VU_L(17999));
-    #line 17999 "vuc.vu"
-    {
-        #line 17999 "vuc.vu"
-        L_S_Node *_t3 = &(*v_e).f_kids; int64_t _t4 = _t3->len;
-        #line 17999 "vuc.vu"
-        for (int64_t _t5 = 0; _t5 < _t4; _t5++) {
-            #line 17999 "vuc.vu"
-            T_Node *v_k = &_t3->data[_t5];
-            #line 18000 "vuc.vu"
-            VU_AT(VU_L(18000));
-            #line 18000 "vuc.vu"
-            if (fn_lanes_divide(&(*v_k))) {
-                #line 18000 "vuc.vu"
-                VU_AT(VU_L(18000));
-                #line 18000 "vuc.vu"
-                {
-                    #line 18000 "vuc.vu"
-                    bool _t7 = true;
-                    #line 18000 "vuc.vu"
-                    return _t7;
-                #line 18000 "vuc.vu"
-                }
-            #line 18000 "vuc.vu"
-            }
-        #line 17999 "vuc.vu"
-        }
-    #line 17999 "vuc.vu"
-    }
-    #line 18001 "vuc.vu"
-    VU_AT(VU_L(18001));
-    #line 18001 "vuc.vu"
-    {
-        #line 18001 "vuc.vu"
-        bool _t8 = false;
-        #line 18001 "vuc.vu"
-        return _t8;
-    #line 18001 "vuc.vu"
-    }
-    #line 17996 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 3011647586 */
+#include "vuc_seed_tail.h" /* 774937012 */
