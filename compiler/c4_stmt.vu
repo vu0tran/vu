@@ -5363,6 +5363,17 @@ fn s_while(var g: G, n: Node) -> Bool:
   merge(&g, ms)
   return false
 
+# The size of n once a length copy's loops are unrolled lv times (each range loop inside with a body of
+# up to 600 nodes, as cpu_range unrolls them), capped at 1,000,000.
+fn len_unrolled(n: Node, lv: Int) -> Int:
+  var c = 1
+  for i in 0..n.kids.len:
+    var k = len_unrolled(n.kids[i], lv)
+    if n.k == "range" and i == n.kids.len - 1 and node_count(n.kids[i], 0) <= 600: k = k * lv
+    c += k
+    if c > 1000000: return 1000000
+  return c
+
 # How many nodes a statement or expression has (counting stops past 1000).
 fn node_count(n: Node, have: Int) -> Int:
   var c = have + 1
@@ -5749,8 +5760,14 @@ fn cpu_range(var g: G, n: Node) -> Bool:
       # only). The numbers are in the runtime, at the macros.
       var lv = 2
       for _, v in g.const_len: lv = max(lv, v)
-      if node_count(body, 0) <= 200: header = "VU_UNROLL_LEN({lv}) " + header
-      else: header = "VU_UNROLL_LENB({lv}) " + header
+      # (none when the loop, with the loops inside it unrolled too, would come to more than 16,384
+      # nodes: two nested loops of 200 to 600 nodes in a copy for 16 took clang 11.4 s, not 0.28 s, for
+      # a binary 4.6 times as big and no faster; n-body's outer loop comes to 10,245)
+      # (A big one only when its end is known in the copy (len_const): clang can't unroll whole a loop
+      # of passes counted at run time, and said so under -Wpass-failed.)
+      if lv * len_unrolled(body, lv) <= 16384:
+        if node_count(body, 0) <= 200: header = "VU_UNROLL_LEN({lv}) " + header
+        elif len_const(g, n.kids[1], 0) >= 0: header = "VU_UNROLL_LENB({lv}) " + header
     let fl = push_fusable(g, n)
     # (room for the body's pushes made first: presize; in the fused loop below, for the lists other than
     # the one it fills in place (bench/design/par_map builds a, b and c in one loop: a was fused, b and
