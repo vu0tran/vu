@@ -89,6 +89,20 @@ def recv_n(s, n):
     return buf
 
 
+def send_all(s, data):
+    # (sendall on one thread while another reads: Python's SSL socket then sometimes reports a write that
+    # would block (SSL_ERROR_WANT_WRITE, or BlockingIOError from sendall) instead of waiting, and the
+    # thread died with part of the data unsent: send the rest again)
+    view = memoryview(data)
+    while view:
+        try:
+            n = s.send(view)
+        except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError):
+            time.sleep(0.001)
+            continue
+        view = view[n:]
+
+
 def quit_server(srv):
     try:
         s = tls_conn(srv.port)
@@ -111,7 +125,7 @@ try:
     # 3 MB echoed while the client sends and reads at the same time
     data = os.urandom(3 << 20)
     s = tls_conn(srv.port)
-    t = threading.Thread(target=s.sendall, args=(data,))
+    t = threading.Thread(target=send_all, args=(s, data))
     t.start()
     back = recv_n(s, len(data))
     t.join()
