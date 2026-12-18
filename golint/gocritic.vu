@@ -16,6 +16,9 @@ import gc_r2
 import gc_d
 import gc_e
 import gc_rx
+import rg_load
+import goimports
+import rg_run
 from gc_core import C, W
 
 # go-critic's checkers (GetCheckersInfo's order: by name) and their tags.
@@ -96,6 +99,7 @@ type Conf:
   warns: [Str]          # [linters_context] warnings
   err: Str              # an invalid-settings error ("" for none)
   run_err: Str          # the error running it gives (an unknown parameter of an enabled checker)
+  rg: Str = ""          # ruleguard with rules (rg_prepare): "ok", "empty" (no file loaded), "unsupported"
 
 fn has_tag(tags: Str, t: Str) -> Bool:
   for x in tags.split(" "):
@@ -213,6 +217,11 @@ fn conf_of(c: cfg.Cfg) -> Conf:
           else: cf.run_err = "gocritic: checker " + name + " config param " + pk + " doesn't exist, all existing: [" + " ".join(sorted(known)) + "]"
           continue
         cf.params[doc.lower(name) + "." + pk] = d.text[d.kids[pn][j]] + ""
+  cf.rg = doc.str_of(d, doc.at(d, d.root, "x-vgolint.rg-state"), "")
+  let rerr = doc.str_of(d, doc.at(d, d.root, "x-vgolint.rg-err"), "")
+  if cf.run_err == "" and rerr != "":
+    let q = doc.go_quote("gocritic: " + rerr)
+    cf.run_err = q[1..q.len - 1]
   return cf
 
 # The enabled checkers vgolint doesn't have.
@@ -225,15 +234,17 @@ fn skipped(c: cfg.Cfg) -> [Str]:
 
 # ruleguard without a rules file does nothing (go-critic makes no engine); with one it isn't here
 fn active_ok(n: Str, cf: Conf) -> Bool:
-  if n == "ruleguard": return cf.params.get("ruleguard.rules", "") == ""
+  if n == "ruleguard": return cf.params.get("ruleguard.rules", "") == "" or cf.rg == "ok" or cf.rg == "empty"
   return implemented(n)
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var issues: [pkg.Issue]):
   let cf = conf_of(c)
   var active: [Str] = []
   for n in cf.enabled:
-    if active_ok(n, cf) and n != "ruleguard": active.push(n + "")
+    if active_ok(n, cf) and (n != "ruleguard" or cf.rg != ""): active.push(n + "")
   if active.len == 0: return
+  var sets: [rg_load.RS] = []
+  if "ruleguard" in active and cf.rg == "ok": sets = rg_sets(fs, c)
   var rank = 0
   for fi in 0..g.pk[pi].roots.len:
     if fi >= p.srcs.len: break
@@ -250,7 +261,8 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var 
     var seen: {Str: Bool} = {}
     for name in active:
       x.ws = []
-      check(&g, fs, &x, p, name)
+      if name == "ruleguard": check_rg(&g, fs, &x, p, cf.rg, sets)
+      else: check(&g, fs, &x, p, name)
       for w in x.ws:
         let key = "{w.pos}\n" + name + ": " + w.msg
         if key in seen: continue
@@ -371,3 +383,245 @@ fn check(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, name: Str):
     elif name == "syncMapLoadAndDelete": gc_r2.sync_map_load_and_delete(&g, fs, &x, p)
     elif name == "badSyncOnceFunc": gc_r2.bad_sync_once_func(&x, g, p)
     x.ws.sort(by: fn(a, b) => a.msg < b.msg)
+
+# ---- ruleguard with a rules file (go-critic's newRuleguardChecker; rg_load, rg_run)
+
+fn check_rg(var g: tc.Prog, fs: Fs, var x: C, p: pkg.Pkg, state: Str, sets: [rg_load.RS]):
+  if state == "empty":
+    # (every file failed to load: the engine has no rule set)
+    let root = g.pk[x.pi].roots[x.fi]
+    gc_core.warn(&x, g.pk[x.pi].t.pos[root], "execution error: used Run() with an empty rule set; forgot to call Load() first?")
+    return
+  rg_run.run(&g, fs, &x, p, sets)
+  # (sort.Slice by message: pdqsort, not stable)
+  var idx: [Int] = []
+  for i in 0..x.ws.len: idx.push(i)
+  var ws: [W] = []
+  swap(&ws, &x.ws)
+  var msgs: [Str] = []
+  for w in ws: msgs.push(w.msg + "")
+  goimports.pdq_sort(&idx, fn(a, b) => msgs[a] < msgs[b])
+  for i in idx: x.ws.push(W(ws[i].pos, ws[i].msg + "", ws[i].from, ws[i].to, ws[i].repl + ""))
+
+# The rule sets of the files rg_prepare loaded (loaded again: the same answers).
+fn rg_sets(fs: Fs, c: cfg.Cfg) -> [rg_load.RS]:
+  let d = c.d
+  let files = doc.str_of(d, doc.at(d, d.root, "x-vgolint.rg-files"), "")
+  let imps = doc.str_of(d, doc.at(d, d.root, "x-vgolint.rg-imp"), "")
+  var ok: {Str: Bool} = {}
+  for x in imps.split("\n"): ok[x + ""] = true
+  let gf = rg_gf(conf_of(c))
+  var out: [rg_load.RS] = []
+  var prev: {Str: Str} = {}
+  for f in files.split("\n"):
+    if f.len == 0: continue
+    let src = fs.read(f) else ""
+    var r = rg_load.load_file(f, src, gf, prev, fn(p: Str) -> Str => "" if p in ok else "x")
+    if r.err.len > 0: continue
+    for i in 0..r.rs.gname.len: prev[r.rs.gname[i] + ""] = r.rs.gfile[i] + ":{r.rs.gline[i]}"
+    var rs = rg_load.new_rs()
+    swap(&rs, &r.rs)
+    out.push(rs)
+  return out
+
+fn rg_param(cf: Conf, c: cfg.Cfg, key: Str, dflt: Str) -> Str:
+  let pk = "ruleguard." + key
+  if not (pk in cf.params): return dflt
+  var v = cf.params[pk] + ""
+  if v.len >= 2 and (v[0] == '"' or v[0] == '\''): v = v[1..v.len - 1]
+  return v.replace("${{base-path}}", c.base).replace("${{config-path}}", c.cfg_dir)
+
+fn rg_gf(cf: Conf) -> rg_load.GF:
+  var gf = rg_load.GF(true, {}, {}, {}, {})
+  for g0 in rg_param_raw(cf, "disable", "").split(","):
+    let g = g0.strip()
+    if g.startswith("#"): gf.dis_tags[g[1..g.len]] = true
+    else: gf.disabled[g + ""] = true
+  let en = rg_param_raw(cf, "enable", "<all>")
+  if en != "<all>":
+    gf.all = false
+    for g0 in en.split(","):
+      let g = g0.strip()
+      if g.startswith("#"): gf.en_tags[g[1..g.len]] = true
+      else: gf.enabled[g + ""] = true
+  if not ("experimental" in gf.en_tags): gf.dis_tags["experimental"] = true
+  return gf
+
+fn rg_param_raw(cf: Conf, key: Str, dflt: Str) -> Str:
+  let pk = "ruleguard." + key
+  if not (pk in cf.params): return dflt
+  var v = cf.params[pk] + ""
+  if v.len >= 2 and (v[0] == '"' or v[0] == '\''): v = v[1..v.len - 1]
+  return v
+
+# filepath.Match on one path element
+fn glob_match(p: Str, s: Str) -> Bool:
+  if p.len == 0: return s.len == 0
+  let ch = p[0]
+  if ch == '*':
+    var i = 0
+    while i <= s.len:
+      if glob_match(p[1..p.len], s[i..s.len]): return true
+      if i < s.len and s[i] == '/': return false
+      i += 1
+    return false
+  if s.len == 0: return false
+  if ch == '?': return s[0] != '/' and glob_match(p[1..p.len], s[1..s.len])
+  if ch == '[':
+    let e = p[1..p.len].find("]")
+    if e < 0: return false
+    var cls = p[1..1 + e]
+    var neg = false
+    if cls.startswith("^"):
+      neg = true
+      cls = cls[1..cls.len]
+    var hit = false
+    var i = 0
+    while i < cls.len:
+      if i + 2 < cls.len and cls[i + 1] == '-':
+        if s[0] >= cls[i] and s[0] <= cls[i + 2]: hit = true
+        i += 3
+      else:
+        if s[0] == cls[i]: hit = true
+        i += 1
+    if hit == neg: return false
+    return glob_match(p[e + 2..p.len], s[1..s.len])
+  if ch == '\\' and p.len > 1:
+    return s[0] == p[1] and glob_match(p[2..p.len], s[1..s.len])
+  return s[0] == ch and glob_match(p[1..p.len], s[1..s.len])
+
+fn has_meta(p: Str) -> Bool:
+  return p.find("*") >= 0 or p.find("?") >= 0 or p.find("[") >= 0 or p.find("\\") >= 0
+
+# filepath.Glob (meta characters in the last element only)
+fn glob(fs: Fs, pat: Str) -> [Str]:
+  if not has_meta(pat):
+    if fs.exists(pat): return [pat + ""]
+    return []
+  let sl = pat.rfind("/")
+  var dir = "."
+  var base = pat + ""
+  if sl >= 0:
+    dir = pat[0..sl]
+    base = pat[sl + 1..pat.len]
+    if dir == "": dir = "/"
+  if has_meta(dir): return []
+  let names = fs.list(dir) else return []
+  var out: [Str] = []
+  for nm in sorted(names):
+    if glob_match(base, nm):
+      if sl >= 0: out.push(pat[0..sl + 1] + nm)
+      else: out.push(nm + "")
+  return out
+
+# Loads the rules files before the run, as go-critic does when golangci-lint builds the linter: the
+# fatal error (failOn), the files that loaded, the import paths they asked about, into the config
+# tree (x-vgolint.rg-*: in the cache key too).
+fn rg_prepare(os: Os, fs: Fs, var c: cfg.Cfg):
+  if not cfg.is_enabled(c, "gocritic"): return
+  let cf = conf_of(c)
+  if not ("ruleguard" in cf.enabled): return
+  let rules = rg_param(cf, c, "rules", "")
+  if rules == "": return
+  var fail_on = rg_param_raw(cf, "failon", "")
+  if fail_on == "" and rg_param_raw(cf, "failonerror", "false") in ["true", "True", "TRUE", "1", "t", "T"]: fail_on = "all"
+  var conds: {Str: Bool} = {}
+  for k in fail_on.split(","):
+    if k == "": continue
+    if not (k in ["dsl", "import", "all"]):
+      doc.set_path(&c.d, "x-vgolint.rg-err", "ruleguard init error: 'failOnError' flag '" + k + "' is invalid. It must be a comma-separated list and supported values are 'dsl,import,all'")
+      return
+    conds[k + ""] = true
+  let env = os.output(["go", "env", "GOROOT", "GOMODCACHE", "GOPATH"]) else ""
+  let ev = env.split("\n")
+  let goroot = ev[0].strip() if ev.len > 0 else ""
+  let modcache = ev[1].strip() if ev.len > 1 else ""
+  var gopath = os.env("GOPATH")
+  if gopath == "": gopath = os.env("HOME") + "/go"
+  var probe = tc.new_prog(goroot, modcache)
+  tc.read_gomod(fs, &probe, ".")
+  var asked: {Str: Bool} = {}
+  let importable = fn(path: Str) -> Str => rg_importable(fs, probe, gopath, path)
+  let gf = rg_gf(cf)
+  var files: [Str] = []
+  var loaded = 0
+  var prev: {Str: Str} = {}
+  var unsupported = false
+  var h = 2166136261
+  for pat0 in rules.split(","):
+    let pat = pat0.strip()
+    let names = glob(fs, pat)
+    if names.len == 0:
+      doc.set_path(&c.d, "x-vgolint.rg-err", "ruleguard init error: no file matching '" + pat + "'")
+      return
+    for f in names:
+      let src = fs.read(f) else ""
+      for i in 0..src.len: h = ((h ^ int(src[i])) * 16777619) % 4294967296
+      let r = rg_load.load_file(f, src, gf, prev, importable)
+      loaded += 1
+      if r.err.len > 0:
+        let fatal = ("all" in conds) or (("dsl" in conds) and not r.import_err) or (("import" in conds) and r.import_err)
+        if fatal:
+          doc.set_path(&c.d, "x-vgolint.rg-err", "ruleguard init error: " + r.err)
+          return
+        continue
+      if r.rs.unsupported: unsupported = true
+      for i in 0..r.rs.gname.len: prev[r.rs.gname[i] + ""] = r.rs.gfile[i] + ":{r.rs.gline[i]}"
+      files.push(f + "")
+  # (the import paths the loads asked about, importable ones)
+  var imps: [Str] = []
+  for p in rg_imports_of(fs, files):
+    if rg_importable(fs, probe, gopath, p) == "": imps.push(p)
+  var state = "ok"
+  if unsupported: state = "unsupported"
+  elif files.len == 0 and loaded > 0: state = "empty"
+  doc.set_path(&c.d, "x-vgolint.rg-state", state)
+  doc.set_path(&c.d, "x-vgolint.rg-files", "\n".join(files))
+  doc.set_path(&c.d, "x-vgolint.rg-imp", "\n".join(imps))
+  doc.set_path(&c.d, "x-vgolint.rg-hash", "{h}")
+
+# the package paths a rules file may ask about: its imports, and the quoted strings with a dot
+# before a slash or a final name (Type.Implements arguments)
+fn rg_imports_of(fs: Fs, files: [Str]) -> [Str]:
+  var out: [Str] = []
+  var seen: {Str: Bool} = {}
+  for f in files:
+    let src = fs.read(f) else ""
+    var i = 0
+    while i < src.len:
+      let ch = src[i]
+      if ch == '"' or ch == '`':
+        var j = i + 1
+        while j < src.len and src[j] != ch and src[j] != '\n': j += 1
+        let s = src[i + 1..j]
+        var cands: [Str] = [s + ""]
+        var rest = s + ""
+        while rest.rfind(".") > 0:
+          rest = rest[0..rest.rfind(".")]
+          cands.push(rest + "")
+        for x in cands:
+          if x.len > 0 and x.find(" ") < 0 and x.find("$") < 0 and not (x in seen):
+            seen[x + ""] = true
+            out.push(x + "")
+        i = j + 1
+        continue
+      i += 1
+  return out
+
+# go/build's answer for an import path from the current module ("" when it can be imported)
+fn rg_importable(fs: Fs, probe: tc.Prog, gopath: Str, path: Str) -> Str:
+  if path == "C" or path == "unsafe": return ""
+  var dir = ""
+  let first = path.split("/")[0]
+  if first.find(".") < 0:
+    if probe.mod_path.len > 0 and (path == probe.mod_path or path.startswith(probe.mod_path + "/")): dir = tc.pkg_dir(probe, path, false)
+    else: dir = probe.goroot + "/src/" + path
+  else: dir = tc.pkg_dir(probe, path, false)
+  if dir.len > 0 and fs.exists(dir):
+    let names = fs.list(dir) else []
+    for nm in names:
+      if nm.endswith(".go"): return ""
+  var msg = "can't find import: \"" + path + "\": cannot find package \"" + path + "\" in any of:\n\t($GOROOT not set)"
+  for gp in gopath.split(":"):
+    if gp.len > 0: msg += "\n\t" + gp + "/src/" + path + " (from $GOPATH)"
+  return msg

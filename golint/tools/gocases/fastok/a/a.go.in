@@ -1,0 +1,14 @@
+package a
+
+import "os"
+
+// F is exported.
+func F() int {
+	x := 2
+	return x
+}
+
+// G is exported.
+func G() { os.Remove("y"); os.Remove("x") }
+
+func h() int { return F() }

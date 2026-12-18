@@ -1,0 +1,57 @@
+# attack: matches that can be empty (findall, sub and split step past them: the anchored DFA's first step with nothing cut off), NUL and U+10FFFF as literals and in ranges, a newline inside a range (\t-\r), a big alphabet (150 non-ASCII characters in classes and as 75 alternatives); finditer, sub and split agree with Python's re
+# expect: output 13 2 0:1 15:15 [<><>b<> <> <><>\0<>b<>􏿿<>\t<>c<>\r<>\n<>] [||b| | ||\0|b|􏿿|\t|c|\r|\n|] / 8 0 0:0 13:13 [<>ab<>  <>a<>\0<>b<>􏿿\t<>c<>\r\n] [|ab|  |a|\0|b|􏿿\t|c|\r\n] / 5 0 1:1 15:15 [a<>b <> a\0b􏿿<>\tc\r<>\n<>] [a|b | a\0b􏿿|\tc\r|\n|] / 12 2 0:2 15:15 [<><> <> <>a<>\0<>b<>􏿿<>\t<>c<>\r<>\n<>] [|| | |a|\0|b|􏿿|\t|c|\r|\n|] / 8 5 0:2 13:13 [<><>  <><>\0<><>􏿿\t<><>\r\n] [||  ||\0||􏿿\t||\r\n] / 2 0 14:14 15:15 [ab  a\0b􏿿\tc\r<>\n<>] [ab  a\0b􏿿\tc\r|\n|] / 1 0 0:0 0:0 [<>ab  a\0b􏿿\tc\r\n] [|ab  a\0b􏿿\tc\r\n] / 11 5 0:0 15:15 [<>a<>b<><>a<>\0<>b<>􏿿<><>c<><>] [|a|b||a|\0|b|􏿿||c||] / 13 2 0:1 15:15 [<><>b<> <> <><>\0<>b<>􏿿<>\t<>c<>\r<>\n<>] [|a|||b|| || |a|||\0||b||􏿿||\t||c||\r||\n||] / 2 0 14:14 15:15 [ab  a\0b􏿿\tc\r<>\n<>] [ab  a\0b􏿿\tc\r|\n|] / 2 5 5:6 7:11 [ab  a<>b<>\tc\r\n] [ab  a|b|\tc\r\n] / 1 1 5:6 5:6 [ab  a<>b􏿿\tc\r\n] [ab  a|b􏿿\tc\r\n] / 2 3 11:12 13:15 [ab  a\0b􏿿<>c<>] [ab  a\0b􏿿|c|] / 1 4 7:11 7:11 [ab  a\0b<>\tc\r\n] [ab  a\0b|\tc\r\n] / 0 0 - [ab  a\0b􏿿\tc\r\n] [ab  a\0b􏿿\tc\r\n] / 2:46 2 114 2:46 47:117 [xx<> <>ab\n] [xx| |ab\n] / 2:4 28 56 2:4 113:115 [xx<>Е<>п<>ѩ<>ғ<>ҽ<>ӧ<>ԑ<>Ի<>ե<>֏<>ֹ Џ<>Е<>Л<>С<>Ч<>Э<>г<>й<>п<>х<>ы<>ё<>ї<>ѝ<>ѣ<>ѩ<>ѯ<>ѵab\n] [xx|Е|п|ѩ|ғ|ҽ|ӧ|ԑ|Ի|ե|֏|ֹ Џ|Е|Л|С|Ч|Э|г|й|п|х|ы|ё|ї|ѝ|ѣ|ѩ|ѯ|ѵab\n] / - 0 0 - [xxЀЕЪпєѩѾғҨҽӒӧӼԑԦԻՐեպ֏ֹ֤ ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵab\n] [xxЀЕЪпєѩѾғҨҽӒӧӼԑԦԻՐեպ֏ֹ֤ ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵab\n] / 0:2 3 34 0:2 117:120 [<>ЀЕЪпєѩѾғ<>ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵ<>] [|ЀЕЪпєѩѾғ|ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵ|]
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn esc(t: Str) -> Str:
+  return t.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\0", "\\0")
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  if ops.find("x") >= 0: out.push("[" + esc(re.sub(r, s, "<>")) + "]")
+  if ops.find("y") >= 0: out.push("[" + esc("|".join(re.split(r, s))) + "]")
+  return " ".join(out)
+
+fn main():
+  var out: [Str] = []
+  out.push(one("a*", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("\\b", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("\\B", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("(?:ab)?", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("[a-z]*\\b", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("$", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("^", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("\\s*", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("(a|)", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("x?$", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("\0|􏿿", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("[\0-]", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("[\t-\r]+", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("[^\0-]+", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one(".\\Z", "ab  a\0b􏿿\tc\r\n", "ixy"))
+  out.push(one("[ЀЃІЉЌЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵѸѻѾҁ҄҇ҊҍҐғҖҙҜҟҢҥҨҫҮұҴҷҺҽӀӃӆӉӌӏӒӕӘӛӞӡӤӧӪӭӰӳӶӹӼӿԂԅԈԋԎԑԔԗԚԝԠԣԦԩԬԯԲԵԸԻԾՁՄՇՊՍՐՓՖՙ՜՟բեըիծձմշպսրփֆ։֌֏ְֳֶֹּֿ֛֤֧֪֭֒֕֘֞֡]+", "xxЀЕЪпєѩѾғҨҽӒӧӼԑԦԻՐեպ֏ֹ֤ ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵab\n", "sixy"))
+  out.push(one("(?:Ѐ|І|Ќ|В|И|О|Ф|Ъ|а|ж|м|т|ш|ю|є|њ|Ѡ|Ѧ|Ѭ|Ѳ|Ѹ|Ѿ|҄|Ҋ|Ґ|Җ|Ҝ|Ң|Ҩ|Ү|Ҵ|Һ|Ӏ|ӆ|ӌ|Ӓ|Ә|Ӟ|Ӥ|Ӫ|Ӱ|Ӷ|Ӽ|Ԃ|Ԉ|Ԏ|Ԕ|Ԛ|Ԡ|Ԧ|Ԭ|Բ|Ը|Ծ|Մ|Պ|Ր|Ֆ|՜|բ|ը|ծ|մ|պ|ր|ֆ|֌|֒|֘|֞|֤|֪|ְ|ֶ|ּ)+", "xxЀЕЪпєѩѾғҨҽӒӧӼԑԦԻՐեպ֏ֹ֤ ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵab\n", "sixy"))
+  out.push(one("[ЀЉВЛФЭжпшёњѣѬѵѾ҇ҐҙҢҫҴҽӆӏӘӡӪӳӼԅԎԗԠԩԲԻՄՍՖ՟ըձպփ֌ְֹ֧֕֞]{{2}}", "xxЀЕЪпєѩѾғҨҽӒӧӼԑԦԻՐեպ֏ֹ֤ ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵab\n", "sixy"))
+  out.push(one("[^ЀЃІЉЌЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵѸѻѾҁ҄҇ҊҍҐғ]+", "xxЀЕЪпєѩѾғҨҽӒӧӼԑԦԻՐեպ֏ֹ֤ ЏВЕИЛОСФЧЪЭагжймптхшыюёєїњѝѠѣѦѩѬѯѲѵab\n", "sixy"))
+  print(" / ".join(out))

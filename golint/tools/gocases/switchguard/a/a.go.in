@@ -1,0 +1,9 @@
+package a
+
+// F is exported.
+func F(a any) {
+	switch &a := a.(type) {
+	case int:
+		_ = a
+	}
+}
