@@ -1,0 +1,34 @@
+# attack: lists of 0..255 sent on a channel, moved to a task, through a generic own parameter and pushed into a [[Int]]: each leaves at full width
+# expect: output 1002196 124500
+fn total(own xs: [Int], own out: Chan[Int]):
+  var s = 0
+  for v in xs: s += v
+  out.send(s)
+
+fn idv[T](own x: T) -> T:
+  return x
+
+fn main():
+  let n = 1000
+  var a: [Int] = [0] * n
+  for i in 0..n: a[i] = (i * 13) % 256
+  let ch: Chan[[Int]] = chan(2)
+  ch.send(a)
+  let got = ch.recv() else []
+  var b: [Int] = [0] * n
+  for i in 0..n: b[i] = (i * 17) % 250
+  let out: Chan[Int] = chan(1)
+  spawn total(b, out)
+  let tb = out.recv() else -1
+  var c: [Int] = [0] * n
+  for i in 0..n: c[i] = (i * 19) % 240
+  let c2 = idv(c)
+  var d: [Int] = [0] * n
+  for i in 0..n: d[i] = (i * 23) % 230
+  var ls: [[Int]] = []
+  ls.push(d)
+  var s = 0
+  for v in got: s += v
+  for v in c2: s += v * 3
+  for v in ls[0]: s += v * 5
+  print("{s} {tb}")

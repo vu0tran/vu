@@ -1,0 +1,27 @@
+# attack: a par loop reads its own elements of two grids kept at 1 and 2 bytes (127/-128, 32767/-32768 at the edges) while writing an 8-byte list
+# expect: output 1090564948 127 -128 32767 -32768
+fn main():
+  let n = 200000
+  var a: [Int] = [0] * n
+  var b: [Int] = [0] * n
+  for i in 0..n:
+    a[i] = i % 256 - 128
+    b[i] = (i * 7) % 65536 - 32768
+  a[127 + 128] = 127
+  b[5] = 32767
+  var out: [Int] = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] * 3 + b[i] % 1000 + a[i] * a[i]
+  var s = 0
+  for i in 0..n: s += out[i]
+  var mx = -1000
+  var mn = 1000
+  for i in 0..n:
+    mx = max(mx, a[i])
+    mn = min(mn, a[i])
+  var bx = -100000
+  var bn = 100000
+  for i in 0..n:
+    bx = max(bx, b[i])
+    bn = min(bn, b[i])
+  print("{s} {mx} {mn} {bx} {bn}")

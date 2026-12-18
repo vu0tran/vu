@@ -1,0 +1,17 @@
+# attack: a match arm binding named like a const: the value bound, not the const, goes into the list
+# expect: output 70000 1 90000
+const K = 3
+
+type Shape:
+  Sq(side: Int)
+  Pt
+
+fn main():
+  let n = 1000
+  var xs: [Int] = [0] * n
+  let sh = [Sq(70000), Pt, Sq(90000)]
+  for i in 0..3:
+    match sh[i]:
+      Sq(K): xs[i] = K
+      Pt: xs[i] = 1
+  print("{xs[0]} {xs[1]} {xs[2]}")

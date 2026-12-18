@@ -1,0 +1,20 @@
+# attack: a callee whose parameter nv and var k are named like the caller's literal-only vars nv and k, k reassigned nv * 300
+# expect: output 599700000 2100 1 2
+fn h(nv: Int) -> Int:
+  var k = nv % 2
+  k = nv * 300
+  return k
+
+fn main():
+  let n = 2000
+  var xs: [Int] = [0] * n
+  var nv = 0
+  var k = 0
+  for i in 0..n:
+    if i % 3 == 0:
+      nv = 1
+      k = 2
+    xs[i] = h(i)
+  var s = 0
+  for j in 0..n: s += xs[j]
+  print("{s} {xs[7]} {nv} {k}")

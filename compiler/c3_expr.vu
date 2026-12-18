@@ -137,12 +137,14 @@ fn nl_place(var g: G, e: Node, b: Place, i: Str) -> Place:
   if k != "":
     wk = w + ", " + k
     sfx = "k"
+  # (an unsigned width, read by vu_natf: nl_sz)
+  if nl_sz(w) != w: sfx = "f"
   rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
   if e.id in g.plain_idx:
     var at = g.plain_idx[e.id] + ""
     if at == "*": at = i + ""
     return Place(true, b.root, "vu_nat" + sfx + "(" + b.code + ".p, " + wk + ", " + at + ")", "Int", false, b.ro, "", "", w, b.code, at, true, k)
-  if g.spec: return Place(true, b.root, "vu_vf_nget(&" + b.code + ", " + w + ", " + i + ", " + g.spec_flag + ")", "Int", false, b.ro, "", "", w, b.code, i, false, k)
+  if g.spec: return Place(true, b.root, "vu_vf_nget" + sfx + "(&" + b.code + ", " + w + ", " + i + ", " + g.spec_flag + ")", "Int", false, b.ro, "", "", w, b.code, i, false, k)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
   return Place(true, b.root, "vu_nget" + sfx + "(&" + b.code + ", " + wk + ", " + i + ", {lnc(e.line)})", "Int", false, b.ro, "", "", w, b.code, i, false, k)
 
@@ -267,6 +269,13 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
   if not (v in g.par_owned): g.par_owned[v] = e.line
   let l = var_lv(g, v)
   let ix = g.vars[i].cname + ""
+  # (an [Int] kept at a fixed width, which a par loop's passes only read, nl_par_reads: its element read
+  # as nl_place reads it, unchecked when the loop's check before its threads start passed)
+  if g.vars[v].nlw != "":
+    let w = g.vars[v].nlw + ""
+    if not nl_const(w): err(g, e.line, "internal error: a par loop reads a list kept narrow")
+    let rf = "f" if nl_sz(w) != w else ""
+    return Place(true, pv, "(" + g.par_ok + " ? vu_nat" + rf + "((" + l + ").p, " + w + ", " + ix + ") : vu_nget" + rf + "(&" + l + ", " + w + ", " + ix + ", {lnc(e.line)}))", "Int", false, false, "", "", w, l, ix, false, "")
   if g.par_row: return Place(true, pv, "(" + l + ").data[" + ix + "]", inner_of(vty), false, false)
   return Place(true, pv, "(*(" + g.par_ok + " ? &(" + l + ").data[" + ix + "] : vu_at_" + mg(g, vty) + "(&" + l + ", " + ix + ", {lnc(e.line)})))", inner_of(vty), false, false)
 
@@ -1439,7 +1448,9 @@ fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, 
 # load in it safe. The C compiler can then turn
 # an if on it into a select: bench/llm life by Opus, `if s == 3 or (s == 2 and cur[mid + c] == 1)`
 # on a random grid, 0.173G -> 0.063G cycles (branch mispredictions), Rust 0.139G.
-fn eager_side(l: Node, r: Node, rc: Str) -> Bool:
+fn eager_side(l: Node, r: Node, rc0: Str) -> Bool:
+  # (an unchecked read of a list kept at a fixed width, vu_nat(xs.p, 0, i), is a load as xs.data[i] is)
+  let rc = nl_fixed_loads(rc0)
   if rc.len > 240 or rc.find("vu_", 0) >= 0 or rc.find("fn_", 0) >= 0 or rc.find("({{", 0) >= 0: return false
   if rc.find("/", 0) >= 0 or rc.find("%", 0) >= 0 or rc.find("?", 0) >= 0 or rc.find("<<", 0) >= 0 or rc.find(">>", 0) >= 0: return false
   # (nor a short-circuit of its own: computing one eagerly adds its branches, it doesn't remove one;
@@ -1463,6 +1474,46 @@ fn eager_side(l: Node, r: Node, rc: Str) -> Bool:
   for n, _ in rn:
     if n in ln: return false
   return true
+
+# rc with each unchecked read of a list kept at a fixed width (vu_nat(NAME.p, W, I), W 0, 1 or 2:
+# nl_place) written as the load it is, NAME.p[I] (for eager_side, which reads only its shape)
+fn nl_fixed_loads(rc: Str) -> Str:
+  if rc.find("vu_nat(", 0) < 0 and rc.find("vu_natf(", 0) < 0: return rc
+  var out = ""
+  var i = 0
+  while i < rc.len:
+    var at = rc.find("vu_nat(", i)
+    var fl = 7
+    let atf = rc.find("vu_natf(", i)
+    if atf >= 0 and (at < 0 or atf < at):
+      at = atf
+      fl = 8
+    if at < 0:
+      out += rc[i..rc.len]
+      break
+    out += rc[i..at]
+    var j = at + fl
+    while j < rc.len and (is_name_start(rc[j]) or (rc[j] >= '0' and rc[j] <= '9')): j += 1
+    # (its width a digit, 0, 1 or 2, or 8, 9 or 10 for the unsigned ones: nl_sz)
+    var we = j + 5
+    if j + 6 <= rc.len and rc[j + 4..j + 6] == "10": we = j + 6
+    let ok = j > at + fl and we + 2 <= rc.len and rc[j..j + 4] == ".p, " and nl_const(rc[j + 4..we]) and rc[we..we + 2] == ", "
+    if not ok: return rc
+    out += rc[at + fl..j] + ".p["
+    i = we + 2
+    # (the index, to the parenthesis that closes the call)
+    var depth = 0
+    var k = i
+    while k < rc.len:
+      if rc[k] == '(': depth += 1
+      elif rc[k] == ')':
+        if depth == 0: break
+        depth -= 1
+      k += 1
+    if k >= rc.len: return rc
+    out += rc[i..k] + "]"
+    i = k + 1
+  return out
 
 fn eager_names(e: Node, var out: {Str: Bool}):
   if e.k == "name": out[e.name] = true

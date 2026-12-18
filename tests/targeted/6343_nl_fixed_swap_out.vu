@@ -1,0 +1,27 @@
+# attack: swap of a small-valued grid with a var parameter holding 3000000000, and with a list of big values: neither may be kept narrow, the values all survive
+# expect: output 5000000 3000000000 70000 35000 1 1 3465000 99 200000
+fn step(var out: [Int], n: Int) -> Str:
+  var g: [Int] = [0] * n
+  for i in 0..n / 100:
+    for j in 0..100: g[i * 100 + j] = j % 2
+  swap(&g, &out)
+  g[0] = 5000000
+  return "{g[0]} {g[1]} {g.len}"
+
+fn main():
+  var o: [Int] = [7] * 70000
+  o[1] = 3000000000
+  let first = step(&o, 70000)
+  var s = 0
+  for x in o: s += x
+  let second = "{s} {o[1]} {o[3]}"
+  var p: [Int] = []
+  for i in 0..70000: p.push(i * 40000)
+  var q: [Int] = [0] * 70000
+  for i in 0..700:
+    for j in 0..100: q[i * 100 + j] = j
+  swap(&p, &q)
+  var t = 0
+  for x in p: t += x
+  for x in q: t += x % 1000
+  print("{first} {second} {t} {p[99]} {q[5]}")

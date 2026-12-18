@@ -1,0 +1,14 @@
+# attack: a parameter named min holding a function: the range walk took min(i % 10, 5) for the built-in's range (0..5), and mul's results were stored in a byte
+# expect: output 0 45000
+fn mul(a: Int, b: Int) -> Int:
+  return a * b * 1000
+
+fn run(min: fn(Int, Int) -> Int):
+  let n = 1000
+  var xs: [Int] = [0] * n
+  for i in 0..n:
+    xs[i] = min(i % 10, 5)
+  print("{xs[0]} {xs[9]}")
+
+fn main():
+  run(mul)

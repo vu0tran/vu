@@ -7,6 +7,186 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Fixed-width grids read by parallel loops, unsigned widths, helpers' early returns (v2 lives: -14% cycles, 2.3x less memory)
+
+The fixed-width lists of the round below stopped at a loop the compiler may run on threads: a list
+such a loop reads wasn't narrow at all (the scan refused any mention inside an auto-parallel
+wrapper), so v2_vu/life and v2_vu_haiku/life, whose generation loop is wrapped as a parallel map,
+kept both grids at 8 bytes.
+
+**Changed** (c4_stmt.vu, c3_expr.vu, c3b_calls.vu, c4d_scan.vu, c2_types.vu, rt/runtime.c):
+
+- A list whose facts fit a fixed width (`nl_fc`, set before the block's narrow scan) may be read by a
+  `par for` and by the parallel forms of a map, reduction, find or pipeline (`nl_par_reads`: only
+  `x[i]` and `x.len`; no binding of the name, no closure, `&`, spawn or store that mentions it). A
+  wrapper whose as-written loop reads it so but whose parallel form does more keeps the as-written
+  loop (`nl_par_why`, consulted by every wrapper's why-function, maps' included). The parallel chunk
+  functions and the outlined else-blocks (`cold_else`) capture it as a `vu_nl`; a par loop's element
+  reads go through `par_elem` at the fixed width.
+- `eager_side` (an `and`/`or` whose right side is one cheap load becomes `&`/`|`) refused narrow
+  reads, since they are calls: with life's grid at a byte its `alive and (n == 2 or n == 3)` turned
+  into branches, and v2_vu/life took 2.6x the cycles (0.1445G against 0.0556G). A fixed-width read
+  (`vu_nat(x.p, W, i)` with a constant W) is now judged as the plain load it is (`nl_fixed_loads`).
+- Unsigned widths: a list whose range starts at 0 or more is kept at 1 byte up to 255, 2 up to 65535,
+  4 up to 2^32-1 (width codes 8, 9, 10; `nl_sz` gives the bytes). Only lists the block doesn't sort,
+  pop or pass to a function (vu_nsort, vu_npop and the copies made for a callee, `nl_spec`, know the
+  signed widths only); those keep the signed width. The unsigned reads are in their own
+  `vu_natf`/`vu_ngetf`/`vu_nfitsf`, not in `vu_nat`'s switch: there they cost every list whose width
+  changes at run time (bench/llm vu/topo +1.9% instructions, +9% cycles, all for nothing it used).
+  The prefetchers (`vu_mpfn`, `VU_GPF_IXN`) and the bulk loops (`bulk_var`) don't take an unsigned list.
+- Helpers' results: the range walk narrows a value after `if c: return/break/continue` (the
+  condition is false below it, when none of its names is assigned in the function) and through `or`
+  when it's false, in element-facts walks as well as loop bodies. `fn clamp(x): if x < 0: return 0;
+  if x > 200: return 200; return x` gives 0..200, not -300..4695.
+
+**Measured** (instructions retired / cycles from `/usr/bin/time -l`, best of 3; 400x400 grid, 60
+generations; Rust is bench/llm/rs and rs_haiku):
+
+| program | threads | instructions | cycles | memory | Rust |
+|---|---|---|---|---|---|
+| v2_vu/life | 1 | 0.2990G -> 0.3063G (+2.4%) | 0.0554 -> 0.0471 (-15%) | 3.9 -> 1.7 MB | 0.6332G / 0.1300 / 1.5 MB |
+| v2_vu/life | default | 0.2990G -> 0.3064G (+2.5%) | 0.0559 -> 0.0471 (-16%) | 3.9 -> 1.7 MB | |
+| v2_vu_haiku/life | 1 | 0.3017G -> 0.3062G (+1.5%) | 0.0552 -> 0.0475 (-14%) | 4.6 -> 1.8 MB | 0.6880G / 0.0969 / 1.6 MB |
+| v2_vu_haiku/life | default | 0.3016G -> 0.3062G (+1.5%) | 0.0552 -> 0.0472 (-14%) | 4.6 -> 1.8 MB | |
+
+The outputs are identical, and the C after the runtime is byte for byte the same for every other
+program in bench/llm, bench/lib and bench/workloads (their binaries' code, checked for topo,
+dijkstra, life, calc and knucleotide, too: the runtime's new functions are unused there). The
+grids hold 0 and 1, so the unsigned widths change no bench program; nor do the helpers' early returns.
+
+**Attack rounds** (tests/targeted/6370-6389; each new C path through tests/try.sh, and the par ones
+under `CC=clang --tsan` with `VU_THREADS=8`):
+
+1. Par reads of fixed lists at their edges (127/-128, 32767/-32768), a map wrapper reading a fixed
+   grid, the eager `&` on a fixed read, a swapped pair read by a par loop, a user's `par for` reading a
+   fixed list. **Found** (all build failures of the new path, no wrong output): the outlined
+   else-block copied a `vu_nl` into an `L_Int`; a map wrapper chose its parallel form since `pm_why`
+   didn't ask about narrow lists; a `par for` read `.data` of a `vu_nl` (`par_elem`). Fixed.
+2. Unsigned edges (255/256, 65535/65536, 2^32-1), a clamp helper, pushes, sort/pop/pass falling back
+   to signed, a swapped unsigned pair read by a par loop, a move from an 8-byte list (copy down), a
+   loop's spare buffer. **Found**: the unsigned cases in `vu_nat`'s shared switch cost the topos and two
+   dijkstras 1.5-3.5% more instructions, vu/topo 9% more cycles (moved into `vu_natf`); the prefetch and bulk
+   paths read with `vu_nat` and would have read an unsigned byte as signed (excluded); a `.pop()` inside
+   a nested block wasn't seen by the top-level test (`nl_calls_method`). No wrong output reached a test.
+3. Sources that must not be bounded: a list written through a var parameter, a value changed through
+   `&` after its bound, a `break` out of a loop, a `while true`, a par loop's `+ 1` of 255, negative
+   `%`, a big `>>`, lists sent on a channel, moved to a task, through a generic `own` parameter, pushed
+   into a `[[Int]]`. Nothing found.
+4. (An independent review.) **Found**: a silent truncation. `rp_call` walks a callee's body with the
+   callee's own parameters, binders and assigned names, but with the caller's literal-only vars
+   (`c.lits`, ef_lit_vars over the caller): a callee's `var nv = v % 2; nv = 1000 + v` named like a
+   caller's `var nv` that only takes 0 and 1 took the caller's hull (the `let` case reads `c.lits`
+   before it looks at `assigned`), the reassignment wasn't followed, and `h(i)` was -1..1, so
+   `xs[i] = h(i)` kept xs at a byte and printed `-24 -19` for `1000 1005`. The hole was on vu-agent-k
+   too (a while loop: `2820` for `7498500`); the auto-parallel reads above made it reachable from an
+   ordinary `xs[i] = helper(i)` for loop. Fixed at the root: the walk of a callee swaps in the
+   callee's own literal-only vars, computed over the callee. Audited every table the walk reads:
+   `bound`, `assigned` and `env` were already the callee's; `hyp`, `flow`, the loop variable,
+   steady values, `lmod`'s reads, `divs` and elem_iv's are read only at depth 0; `lmod.remove` and
+   `ewrites` by a callee's name only lose or widen facts; the VScan's sets only make names unknown.
+   Tests 6382-6389 (same-named vars and parameters, reassignment, nested callees, recursion, `+=`,
+   `&`, a branch): 6382-6385, 6387 and 6389 failed before (6383 and 6389 on vu-agent-k too); 6386
+   (recursion) and 6388 (`&`) were already right, as the list wasn't kept at a fixed width. The C of
+   every bench program is unchanged.
+
+**Not done**:
+
+- The dijkstras' lists: their values come from the input (node ids, and `head`/`nxt` indexes up to the
+  edge count), so no range proves a width; they need a width that changes at run time, which they
+  have when the lists are narrow at all.
+- `[[Int]]` rows: the one bench user, workloads/life, passes its `[[Int]]` grid to `step` and
+  `regions`, so the rows' facts would have to cross functions; not worth it for one program.
+
+## [Int] grids proven small are kept at 1, 2 or 4 bytes from the start (Game of Life: -3 to -11% cycles, half the memory)
+
+A narrow `[Int]` (one the rest of its block only indexes, pushes to, sorts and loops over) started at 8
+bytes an element and moved down only once it had 2^20 elements (`VU_NL_MIN`), with loop copies per
+width. Every Game of Life in `bench/llm` keeps two 400x400 grids of 0s and 1s: 160,000 elements, far
+under the threshold, so they stayed 8 bytes (1.28 MB each, where Rust's are `u8`). Most of them also
+weren't narrow at all: each generation ends with `swap(&g, &nx)` or `g = ng`, and the scan refused a
+list passed with `&` or assigned.
+
+**Changed** (c4_stmt.vu, c3b_calls.vu, rt/runtime.c):
+
+- `nl_fixed`: of a block's narrow lists, those whose every value is proven to fit (`elem_facts`, the
+  per-function element ranges: their `[c] * n` or `[]` start, every `xs[i] = e` and push, with swapped
+  and moved pairs sharing one range) are kept at the width that holds the range (1, 2 or 4 bytes,
+  signed), from the start and whatever their size: no `VU_NL_MIN`, no loop copies, no width variable.
+  Stores and pushes (`vu_nsetf`, `vu_npushf`, `vu_nrepf`) store without a test; builds with `VU_TRACE`
+  or `VU_MALLOC` (`vu run`, `--debug`, `--san`, `--malloc`) check every one against the proof and stop
+  with an internal error instead of truncating.
+- `swap(&x, &y)` and `x = y` of two lists are allowed in a narrow list's block when both are fixed at
+  the same width (`nl_swap_other`, `nl_move_other`); a list moved into a fixed one from an 8-byte list
+  that the proof also covers (a list declared in an inner block that isn't narrow) is copied down
+  (`vu_nl_from8`), and the other way up (`vu_nl_to8`). A pair whose other half isn't fixed at the same
+  width drops both (a fixpoint over the block's pairs), as before.
+- `rp_assigned` (the names a range walk won't follow) counts names passed with `&`: `var x = 1;
+  bump(&x); g[i] = x` gave `g` the range 1..1 (found by attack round 1, below).
+
+**Measured** (instructions retired / cycles from `/usr/bin/time -l`, best of 3, `VU_THREADS=1`; the
+default thread count gave the same numbers within 1%; peak memory; the outputs are identical, and the
+C after the runtime is byte for byte the same for every other program in bench/llm, bench/lib and
+bench/workloads):
+
+| program | instructions | cycles | memory | Rust (instructions / cycles / memory) |
+|---|---|---|---|---|
+| vu/life | 0.3181G -> 0.3215G (+1.1%) | 0.1220 -> 0.1111 (-9%) | 4.4 -> 2.2 MB | 0.6333G / 0.1316 / 2.1 MB |
+| vu_haiku/life | 0.3114G -> 0.3192G (+2.5%) | 0.1152 -> 0.1026 (-11%) | 4.3 -> 2.1 MB | 0.6886G / 0.0990 / 2.2 MB |
+| vu_sonnet/life | 0.3755G -> 0.3633G (-3.2%) | 0.0696 -> 0.0678 (-2.6%) | 4.3 -> 2.1 MB | 2.0131G / 0.2966 / 2.3 MB |
+| v2_vu_sonnet/life | 0.3630G -> 0.3609G (-0.6%) | 0.1374 -> 0.1322 (-3.8%) | 4.3 -> 2.1 MB | |
+| workloads/calc | 3.4872G -> 3.4568G (-0.9%) | 1.335 -> 1.313 (-1.7%) | 2.0 -> 2.0 MB | |
+
+Two lives retire more instructions: arm64 loads two 8-byte Ints with one `ldp`, and has no paired
+byte load, so eight neighbour reads become eight `ldrsb` plus their address adds; the cycles still
+drop (the two grids, 2.56 MB at 8 bytes, are 320 KB at 1 byte). Haiku's life went from 1.16x
+Rust's cycles to 1.04x.
+
+**Attack rounds** (tests/targeted/6340-6362; each new C path through tests/try.sh: ASan, UBSan, LSan,
+the gate's warnings):
+
+1. Widths at their edges (127/-128, 128/255, 256/-32768, 32767/32768, 65535/2^31-1, -2^31/2^31),
+   pushes after the proof, escapes into returns, structs and maps, swaps with a var parameter,
+   methods (`+=`, `.swap`, `.copy_within`, `.sort`, `.pop`), par loops, closures, ranges that could
+   overflow the analysis (`k % 3 * 2^61`, `1 << (k % 40)`), and a var passed with `&`. **Found**: the
+   last. elem_facts took `x`'s initial value as its range though `bump(&x)` added 1000, so the grid was
+   kept at a byte and 1001 came back as -23 (the `--san` build stopped with the internal error).
+   Fixed in `rp_assigned` (6352).
+2. for-in and enumerate over fixed grids, ragged `[[Int]]`, a grid moved to another name and written
+   1000000, a while loop with a break, sibling blocks declaring the same name with different ranges,
+   one helper called at 1, 2, 4 and 8 bytes, a fixed list given an 8-byte list by a move (the copy
+   down). Nothing found.
+3. Self-move (`g = g`), a three-way rotation through a loop-local list, a fixed-looking list then given
+   `[7000000] * n`. Nothing found.
+4. (An independent review.) **Found**: the range walk (`rp_name`, `rp_call`) read a name it doesn't
+   bind as the const or the built-in of that name. elem_facts runs before a function's parameters
+   are declared (pre_scan), and parameters were never in its `env`, so `const K = 3; fn run(K: Int)`
+   gave `xs[i] = K` the range 3..3 and `run(100000)` stored 100000 in a byte (-96); a parameter named
+   `min` holding a function was taken for the built-in (`0 -56` for `0 45000`). The same hole was on
+   main, where these element ranges remove bounds checks: a parameter `K` named like `const K = 1`,
+   stored in `xs` and then used as `ys[xs[i]]`, read past a 10-element list instead of stopping with
+   index 12 out of bounds. Fixed at the root: every name the code walked binds anywhere (the
+   function's parameters, lets, loop variables, match arms, if and while bindings, closures' and nested
+   functions' parameters; `rp_binders`, over every node but uses, fields and consts) is never a const or
+   a built-in, in elem_facts, in a callee's walk and in the loop proofs (`rp_try`). While-let, match-arm,
+   closure-parameter and callee if-let bindings named like a const weren't reachable (those walks
+   don't follow them) and are tests now too (6356-6362). The C of every bench program is unchanged.
+
+**Tried, not kept**:
+
+- vu_haiku and v2_vu_sonnet dijkstra (1M-element edge lists, 74.2 and 62.8 MB, Rust 53.5 and 55.0):
+  their lists aren't narrow because the main loop is wrapped as a parallel search (parfind), and a list
+  such a loop reads isn't narrowed when the loop does enough work to be worth threads, even when the
+  search can never run in chunks (it assigns the distances). Narrowing them anyway (a static "never
+  parallel" test) saved memory (74.2 -> 67.6 MB, 62.8 -> 56.1 MB) and cycles (-7%) but cost +7.9% and
+  +10.6% instructions (the loop copies per width, `vu_ngetk`); and dropping the 64K start for pushes
+  (narrow only at `VU_NL_MIN`) gave the memory back (67.6 -> 74.4 MB).
+- Restrict pointers for the fixed lists' data (as `vu_rp` does for 8-byte ones): no change.
+
+**Not done**: v2_vu's and v2_vu_haiku's lives write their next grid with a loop the compiler may run
+in parallel chunks (parmap), which narrow lists don't support; `[[Int]]` rows; unsigned widths (0..255
+in a byte); bounds through helpers' return values. In bench/, 16 `[Int]`s are now fixed; 77 narrow
+lists have no range proof (values pushed from input or computed without a bound).
+
 ## One-byte strings without a buffer, and a list's first buffer sized by its site
 
 Where the time went (instructions retired, `/usr/bin/time -l`, VU_THREADS=1, best of 3, inputs as in

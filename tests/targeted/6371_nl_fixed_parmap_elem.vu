@@ -1,0 +1,44 @@
+# attack: loops the compiler may run on threads (an element loop with an inner loop, a map, an Int sum, a search) read a grid kept at one byte; one map pushes onto a grid kept narrow (it stays on one thread)
+# expect: output 7218025 3400 5374 -1 29999
+fn main():
+  let h = 3000
+  let w = 400
+  var g: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w: g[r * w + c] = (r * 31 + c * 17) % 7 - 3
+  # an element loop at its counter, with an inner loop: worth threads
+  var rows: [Int] = [0] * h
+  for r in 0..h:
+    var s = 0
+    for c in 0..w: s += g[r * w + c] * g[r * w + (c + 1) % w]
+    rows[r] = s
+  # a map: pushes onto a list of its own
+  var big: [Int] = []
+  for r in 0..h:
+    var m = 0
+    for c in 0..w: m = max(m, g[r * w + c] + c)
+    big.push(m + r)
+  # an Int sum
+  var tot = 0
+  for i in 0..h * w: tot += g[i] * g[i] * (i % 5)
+  # a search
+  var at = -1
+  for r in 0..h:
+    var k = 0
+    for c in 0..w: k += g[r * w + c]
+    if k > 100000:
+      at = r
+      break
+  # a map that pushes onto a grid kept at a byte
+  var sm: [Int] = []
+  for r in 0..h:
+    var k = 0
+    for c in 0..w: k += g[r * w + c]
+    sm.push(k % 100)
+  var s1 = 0
+  for x in rows: s1 += x
+  var s2 = 0
+  for x in big: s2 += x
+  var s3 = 0
+  for x in sm: s3 += x
+  print("{s1 + tot} {big[h - 1]} {s2 % 10007} {at} {s3 + sm.len * 10}")

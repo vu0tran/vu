@@ -1,0 +1,28 @@
+# attack: a grid of 0..220 at an unsigned byte given an 8-byte list (copied down, vu_nl_from8) and then moved to another unsigned one
+# expect: output 9451322 221 220 2 742449
+fn keep(var ls: [[Int]], xs: [Int]):
+  ls.push(copy(xs))
+
+fn main():
+  let h = 280
+  let w = 250
+  var g: [Int] = [0] * (h * w)
+  var saved: [[Int]] = []
+  for step in 0..3:
+    var ng: [Int] = [0] * (h * w)
+    for r in 0..h:
+      for c in 0..w:
+        if (r + c + step) % 3 == 0: ng[r * w + c] = 200 + step * 10
+        else: ng[r * w + c] = (r * c + step) % 190 + g.len % 2
+    keep(&saved, ng)
+    g = ng
+  var s = 0
+  for i in 0..h * w: s += g[i]
+  var t = 0
+  for l in saved: t += l[7]
+  var back: [Int] = [5] * 3
+  if s > 0:
+    back = g
+  var bs = 0
+  for i in 0..back.len: bs = (bs * 7 + back[i]) % 1000003
+  print("{s} {t} {back[1]} {back[0]} {bs}")
